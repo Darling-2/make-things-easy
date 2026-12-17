@@ -44,7 +44,8 @@ ALLOWED_TRANSITIONS = {
         QuadPhase.AGGREGATING.value, QuadPhase.FAILED.value,
     },
     QuadPhase.EXECUTING.value: {
-        QuadPhase.AGGREGATING.value, QuadPhase.FAILED.value,
+        QuadPhase.AGGREGATING.value, QuadPhase.WAITING_CHILDREN.value,
+        QuadPhase.FAILED.value,
     },
     QuadPhase.AGGREGATING.value: {
         QuadPhase.MACRO_PLANNING.value, QuadPhase.FAILED.value,
@@ -100,6 +101,11 @@ class QuadUnit:
     execution_mode: str = "standard"
     #: 双相流转模式：FORWARD（正向探索/拆解）⇄ REVERSE（反向构建/逐层收敛）。
     phase_mode: str = "FORWARD"
+    #: Unit 工作契约（kind/deliverable/acceptance/interface/budget/risk/ports）。
+    #: 旧记录缺失时为空 dict，调度/验证不得把缺失猜成已声明。
+    spec: dict = field(default_factory=dict)
+    #: 完成交接（decisions/assumptions/risks/open_questions/evidence）。
+    handoff: dict = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict) -> "QuadUnit":
@@ -118,6 +124,7 @@ class QuadUnit:
             "superseded_by": "", "infra_streak": 0, "last_infra_at": "",
             "context_handoff": {}, "session_usage": {},
             "execution_mode": "standard", "phase_mode": "FORWARD",
+            "spec": {}, "handoff": {},
         }
         return cls(**{k: d.get(k, default) for k, default in defaults.items()})
 
@@ -143,6 +150,7 @@ class QuadUnit:
             "infra_streak": self.infra_streak, "last_infra_at": self.last_infra_at,
             "context_handoff": self.context_handoff, "session_usage": self.session_usage,
             "execution_mode": self.execution_mode, "phase_mode": self.phase_mode,
+            "spec": self.spec, "handoff": self.handoff,
         }
 
     @property

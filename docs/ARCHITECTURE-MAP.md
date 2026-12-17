@@ -41,6 +41,9 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/runner.py` | 推进器入口：恢复暂停、消费人工介入、按容量并行路由容器 Topic |
 | `flow/quad_runner.py` | Quad 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合 |
 | `flow/quad_decomposition.py` | 拆分契约 v2：C1 task purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
+| `flow/quad_delegation.py` | 自适应委派经济学、动态委派协议与子契约校验（默认 solo） |
+| `flow/quad_handoff.py` | typed handoff 解析：决策/假设/风险/未决问题/证据 |
+| `contracts/unit_spec.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_runner.py` | 旧容器链执行器（兼容，不用于新任务） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
 | `flow/roles.py` | 可派角色注册表（`_RUNNABLE`） |
@@ -50,7 +53,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | 模块 | 职责 |
 |---|---|
 | `store/topic.py` | Topic 元数据、事件、相位、租约 |
-| `store/quad.py` | Quad Unit 持久化、CAS、子节点创建、依赖校验、调度就绪 |
+| `store/quad.py` | Quad Unit 持久化、CAS、子节点创建/append 波次、依赖校验、调度就绪、spec/handoff 落盘 |
 | `contracts/unit.py` / `contracts/topic.py` | Unit/Topic 数据形状 |
 | `contracts/brief.py` | 任务书契约：模糊目标 → 交付物/验收标准/约束/默认假设/rubric/DoD（零依赖纯函数） |
 | `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |

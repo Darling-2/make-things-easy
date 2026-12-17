@@ -73,9 +73,9 @@ flowchart TD
 
 ## 状态推进和同步规则
 
-Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING`。C1 出计划；正向期允许只规划 explorer（父级容器的反向整合 executor 在子节点交付后动态生成）；C2 只判**前期探索**，没有探索任务就跳过；C4 只判“继续拆 / 转执行 / 收尾”，不是终审。叶子进入 `EXECUTING`（`phase_mode=REVERSE`），执行完过 **E1** 再回到 C3/C4。`QuadUnit.execution_mode` 支持 `direct`（单会话探+写+自测，跳过 C2/E1/C3 模型审查，只留客观校验）/`standard`（并行 Worker+汇总；单任务且客观验收通过跳过冗余 C3 组装审查）/`full`（完整闸门并强制跨模型家族盲审）。拆分不再有固定树深：只有至少 2 个可独立交付的子目标、且剩余 Unit 预算足够时才允许拆；深度由资源预算和实际分解自然决定，`unit.max_depth=0` 即此模式。全项目只有根节点在提交给用户前跑一次 **F1** 独立终审；F1 缺陷定位到子 Unit 时统一走 `quad_rework.reject_child()` 严格逐层打回直接子节点（禁止跨层穿透），连续两次相同 `error_fingerprint` 或打回超次触发软挂起并上报 Topic Manager。C1/C4 的拆分声明另由 `flow/quad_decomposition.py` 做确定性结构闸：C1 的未知项必须落到 explorer task，task 必须有 purpose/deliverable；`write_set`、`serial_reason`/`parallel_reason` 与字段长度上限已降级为软提示 warnings；验收双轨（代码/工程类 `verify_commands`，调研/设计/文档类结构化 `rubric`）；C4 细分必须同时给出 `children`（kind/deliverable/acceptance）与 `aspects` 项目解剖覆盖矩阵，无孤儿分支、构建类树必须有验收责任方，依赖引用/重名/自依赖/兄弟环在规划期预检。损坏的 plan/decision 会带原因重建；已创建但未进入等待的子 Unit 重入时直接恢复等待；已进入 EXECUTING 后禁止再拆（拆分必须在执行前决定）。结构拒绝先落 feedback 再记轮次，回合耗尽才升级。调度器对退役依赖/子节点直接结构化失败（不再无声等待）；聚合按路径去重并写 `task_runs` 审计摘要；C1 计划可声明 `verify_timeout_s`（60..1200），规划提示词附项目工作区文件清单。取消、人工介入、重试、失败和交付状态属于旁路/终态，具体状态以 `contracts/unit.py` 和 `flow/quad_runner.py` 为准。
+Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING`。C1 出计划；正向期允许只规划 explorer（父级容器的反向整合 executor 在子节点交付后动态生成）；C2 只判**前期探索**，没有探索任务就跳过；C4 只判“继续拆 / 转执行 / 收尾”，不是终审。叶子进入 `EXECUTING`（`phase_mode=REVERSE`），执行完过 **E1** 再回到 C3/C4。`QuadUnit.execution_mode` 支持 `direct`（单会话探+写+自测，跳过 C2/E1/C3 模型审查，只留客观校验）/`standard`（并行 Worker+汇总；单任务且客观验收通过跳过冗余 C3 组装审查）/`full`（完整闸门并强制跨模型家族盲审）。拆分不再有固定树深：Macro 拆分要求至少 2 个可独立交付的子目标且剩余 Unit 预算足够；执行期动态委派允许 lead executor 剥离 1 个可隔离子问题（每波 ≤6、每 Unit ≤3 波、子契约含 deliverable/acceptance/interface/independence、`budget_share` 合计 ≤0.85），父级转 `WAITING_CHILDREN` 后恢复原任务整合。深度由资源预算和实际分解自然决定，`unit.max_depth=0` 即此模式。默认 solo，拆分必须证明并行/上下文隔离/风险隔离收益超过协调成本；`direct` 必须有可执行验收，rubric-only 升 `standard`。探索计划声明 `unknowns` 或 explorer 输出 `PLAN_CHANGE:` 时，C4 转执行前必须基于证据 confirm/revise executor 计划。`QuadUnit.spec/handoff` 保存 typed 工作契约与决策/假设/风险/未决问题/证据交接。全项目只有根节点在提交给用户前跑一次 **F1** 独立终审；F1 缺陷定位到子 Unit 时统一走 `quad_rework.reject_child()` 严格逐层打回直接子节点（禁止跨层穿透），连续两次相同 `error_fingerprint` 或打回超次触发软挂起并上报 Topic Manager。C1/C4 的拆分声明另由 `flow/quad_decomposition.py` 做确定性结构闸：C1 的未知项必须落到 explorer task，task 必须有 purpose/deliverable；`write_set`、`serial_reason`/`parallel_reason` 与字段长度上限已降级为软提示 warnings；验收双轨（代码/工程类 `verify_commands`，调研/设计/文档类结构化 `rubric`）；C4 细分必须同时给出 `children`（kind/deliverable/acceptance）与 `aspects` 项目解剖覆盖矩阵（现状/环境/工具/参考项目/实现/验证/交付），无孤儿分支、构建类树必须有验收责任方，依赖引用/重名/自依赖/兄弟环在规划期预检。损坏的 plan/decision 会带原因重建；已创建但未进入等待的子 Unit 重入时直接恢复等待；已进入 EXECUTING 后 Macro 层不再事后改树，但 executor 可走动态委派追加新波次；`create_children(append=True)` 保留既有子树，默认幂等语义仍供崩溃恢复。隔离 task 改动验绿才合入共享主线。结构拒绝先落 feedback 再记轮次，回合耗尽才升级。调度器对退役依赖/子节点直接结构化失败（不再无声等待）；聚合按路径去重并写 `task_runs` 审计摘要；C1 计划可声明 `verify_timeout_s`（60..1200），规划提示词附项目工作区文件清单。取消、人工介入、重试、失败和交付状态属于旁路/终态，具体状态以 `contracts/unit.py` 和 `flow/quad_runner.py` 为准。
 
-子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级只有在子级全部终结后才恢复，失败子项会收敛为父级失败，而非无限等待。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
+子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级在子级全部终结后恢复；单个子失败先局部隔离、健康兄弟继续，父级收到 `partial_delivery` 缺口清单后换策略重试（新子 Unit 以 `replaces_unit_id` 替代并退役旧失败分支）或显式降级，F1 评分卡仍拒绝未替代的失败成员。就绪队列按下游解锁数、阶段、深度、创建序做关键路径优先排序。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
 
 ## 任务书与交付标准（模糊目标 → 标准化交付）
 
@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（104 个，[A14] 会核对这张表）
+### 14.1 单测清单（105 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -253,11 +253,12 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_quad_artifacts.py` | SQLite FTS 工件检索与带审计的 inspect_artifact 逃生舱 |
 | `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
 | `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：双轨验收、软提示 warnings、孤儿分支、验收责任、兄弟契约与早发布声明 |
+| `test_quad_delegation.py` | 自适应委派经济学、动态单子节点委派与父级恢复、探索后 replan、typed spec/handoff、预算预留、失败子隔离/替代重试、验绿才合入 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
 | `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |
 | `test_quad_sandbox.py` | Quad OS 隔离 fail-closed |
-| `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/direct 快车道/反向整合动态生成/乐观并发/损坏计划与决策恢复/已建子树恢复/执行后再拆闸 |
+| `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/direct 快车道/反向整合动态生成/乐观并发/损坏计划与决策恢复/已建子树恢复/Macro 执行后不改树 |
 | `test_quad_drafts.py` | Quad 控制台真实 JS 函数：草稿/选区/焦点/滚动、Unit 隔离与发送清理 |
 | `test_react_baseline.py` | 单 agent 外部基线 |
 | `test_rebuttal.py` | 申辩通道与强制裁决 |

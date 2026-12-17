@@ -1,10 +1,10 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.64.0（2026-12-17）
+版本：agent-stack 6.65.0（2026-12-18）
 
 ## 规模
 
-- `tests/unit/`：**104 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**105 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -14,7 +14,7 @@
 
 | 组 | 代表文件 | 钉住什么 |
 |---|---|---|
-| Quad 单元树 | `test_quad_unit.py`、`test_quad_cross_deps.py`、`test_quad_decomposition.py`、`test_quad_escalation.py`、`test_quad_targeted_rework.py`、`test_quad_intervention.py`、`test_quad_artifacts.py`、`test_quad_sandbox.py` | 九态/CAS、C1/C2/E1/C3/C4/F1、项目级共享工作区、写集不相交并行、每层探索+执行与父级集成、动态 Unit 预算/深度、跨父级依赖与隐式等待环、C1/C4 拆分契约（未知项/并行理由/覆盖矩阵）、升级重开、F1 定向返工与旧证据失效、干预、工件检索、OS 隔离 |
+| Quad 单元树 | `test_quad_unit.py`、`test_quad_cross_deps.py`、`test_quad_decomposition.py`、`test_quad_escalation.py`、`test_quad_targeted_rework.py`、`test_quad_intervention.py`、`test_quad_artifacts.py`、`test_quad_sandbox.py`、`test_quad_delegation.py` | 九态/CAS、C1/C2/E1/C3/C4/F1、项目级共享工作区、写集不相交并行、每层探索+执行与父级集成、动态 Unit 预算/深度、跨父级依赖与隐式等待环、C1/C4 拆分契约（未知项/并行理由/覆盖矩阵）、升级重开、F1 定向返工与旧证据失效、干预、工件检索、OS 隔离、自适应动态委派/探索后 replan/typed handoff/失败隔离替代 |
 | 容器执行 | `test_unit_runner.py`、`test_unit_state.py`、`test_unit_tasks.py`、`test_unit_aggregation.py`、`test_unit_acceptance.py`、`test_unit_ledger.py` | 兼容容器链、状态机、task DAG/并行、聚合、验收剧本、交付包契约 |
 | 交付与回执 | `test_delivery_outbox.py`、`test_delivery_dispatch.py`、`test_delivery_chain.py`、`test_delivery_close.py`、`test_delivery_completeness.py`、`test_request_delivery_concurrency.py`、`test_task_brief_delivery.py` | 回执幂等/租约 fencing/退避/确认、请求身份与配额并发、交付完整性与链接安全、Quad 关单收口、Unit 聚合产物收集、叶树回收、任务书/确定性交付评分卡/F1 打回/结果卡与交付包 |
 | 上下文预算 | `test_child_context_budget.py`、`test_blackboard.py`、`test_quad_artifacts.py` | 2400 字符硬预算、黑板/工件引用、FTS 检索 |

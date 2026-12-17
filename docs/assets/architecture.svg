@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="620" viewBox="0 0 1280 620" role="img" aria-label="Agent Stack architecture: entry points, control plane, isolated workspace, pluggable execution shell and delivery">
+  <rect width="1280" height="620" fill="#f5f0e6"/>
+  <rect x="0.5" y="0.5" width="1279" height="619" fill="none" stroke="#d8cfbf"/>
+
+  <!-- header -->
+  <rect x="64" y="44" width="8" height="8" fill="#a8432a"/>
+  <text x="82" y="54" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="1.5" fill="#6b6256">ARCHITECTURE / AT A GLANCE</text>
+  <text x="62" y="98" font-family="Georgia, 'Times New Roman', serif" font-size="34" font-weight="700" fill="#1c1a17">One control plane. Isolated workspace. Deterministic gates.</text>
+
+  <!-- entry row -->
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+    <rect x="64" y="126" width="272" height="56" rx="4" fill="#fbf8f1" stroke="#cfc5b4"/>
+    <text x="84" y="151" font-size="14" font-weight="600" fill="#1c1a17">CLI</text>
+    <text x="84" y="169" font-size="11" fill="#7a7063">bin/agent-stack · scripts/flow.py</text>
+
+    <rect x="352" y="126" width="272" height="56" rx="4" fill="#fbf8f1" stroke="#cfc5b4"/>
+    <text x="372" y="151" font-size="14" font-weight="600" fill="#1c1a17">HTTP Gateway</text>
+    <text x="372" y="169" font-size="11" fill="#7a7063">scripts/agent-gateway.py :9300</text>
+
+    <rect x="640" y="126" width="272" height="56" rx="4" fill="#fbf8f1" stroke="#cfc5b4"/>
+    <text x="660" y="151" font-size="14" font-weight="600" fill="#1c1a17">Chat plugin</text>
+    <text x="660" y="169" font-size="11" fill="#7a7063">Hermes tools · messages</text>
+
+    <rect x="928" y="126" width="272" height="56" rx="4" fill="#fbf8f1" stroke="#cfc5b4"/>
+    <text x="948" y="151" font-size="14" font-weight="600" fill="#1c1a17">Autonomy loop</text>
+    <text x="948" y="169" font-size="11" fill="#7a7063">manager · explorer · proposals</text>
+  </g>
+
+  <!-- entry connectors -->
+  <g stroke="#b7ac9b" stroke-width="1.4" fill="none">
+    <path d="M 200 182 V 202 H 1064 V 182"/>
+    <path d="M 640 202 V 218"/>
+  </g>
+  <path d="M 640 218 L 635 209 L 645 209 Z" fill="#b7ac9b"/>
+
+  <!-- control plane band -->
+  <rect x="64" y="222" width="1152" height="120" rx="4" fill="#efe8db" stroke="#cfc5b4"/>
+  <text x="84" y="244" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" letter-spacing="1.3" fill="#6b6256">CONTROL PLANE / SINGLE FLOW LOOP / ONE LEASE</text>
+
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+    <rect x="84" y="262" width="204" height="58" rx="4" fill="#fbf8f1" stroke="#1c1a17" stroke-width="1.2"/>
+    <text x="186" y="286" text-anchor="middle" font-size="13.5" font-weight="600" fill="#1c1a17">Intake</text>
+    <text x="186" y="304" text-anchor="middle" font-size="10.5" fill="#7a7063">validate · quota · Topic + root Unit</text>
+
+    <rect x="304" y="262" width="204" height="58" rx="4" fill="#fbf8f1" stroke="#1c1a17" stroke-width="1.2"/>
+    <text x="406" y="286" text-anchor="middle" font-size="13.5" font-weight="600" fill="#1c1a17">Flow loop</text>
+    <text x="406" y="304" text-anchor="middle" font-size="10.5" fill="#7a7063">dependencies · capacity · state</text>
+
+    <rect x="524" y="262" width="204" height="58" rx="4" fill="#fbf8f1" stroke="#1c1a17" stroke-width="1.2"/>
+    <text x="626" y="286" text-anchor="middle" font-size="13.5" font-weight="600" fill="#1c1a17">Quad Runner</text>
+    <text x="626" y="304" text-anchor="middle" font-size="10.5" fill="#7a7063">recursive unit tree · write_set</text>
+
+    <rect x="744" y="262" width="204" height="58" rx="4" fill="#a8432a" stroke="#a8432a"/>
+    <text x="846" y="286" text-anchor="middle" font-size="13.5" font-weight="600" fill="#fbf8f1">Deterministic gates</text>
+    <text x="846" y="304" text-anchor="middle" font-size="10.5" fill="#f2d9d0">C1 · C2 · E1 · C3 · C4 · F1</text>
+
+    <rect x="964" y="262" width="232" height="58" rx="4" fill="#fbf8f1" stroke="#1c1a17" stroke-width="1.2"/>
+    <text x="1080" y="286" text-anchor="middle" font-size="13.5" font-weight="600" fill="#1c1a17">Delivery</text>
+    <text x="1080" y="304" text-anchor="middle" font-size="10.5" fill="#7a7063">deliverables · idempotent receipts</text>
+  </g>
+
+  <g stroke="#8c8273" stroke-width="1.3" fill="none">
+    <path d="M 288 291 H 300"/>
+    <path d="M 508 291 H 520"/>
+    <path d="M 728 291 H 740"/>
+    <path d="M 948 291 H 960"/>
+  </g>
+  <g fill="#8c8273">
+    <path d="M 300 291 L 292 287 L 292 295 Z"/>
+    <path d="M 520 291 L 512 287 L 512 295 Z"/>
+    <path d="M 740 291 L 732 287 L 732 295 Z"/>
+    <path d="M 960 291 L 952 287 L 952 295 Z"/>
+  </g>
+
+  <!-- section label -->
+  <line x1="64" y1="370" x2="1216" y2="370" stroke="#d8cfbf"/>
+  <text x="64" y="392" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" letter-spacing="1.3" fill="#8c8273">EXECUTION SURFACES</text>
+
+  <!-- left panel: workspace -->
+  <rect x="64" y="408" width="552" height="136" rx="4" fill="#fbf8f1" stroke="#cfc5b4"/>
+  <text x="84" y="434" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" letter-spacing="1.2" fill="#6b6256">ISOLATED TOPIC WORKSPACE</text>
+  <text x="84" y="458" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13" fill="#1c1a17">&lt;topics&gt;/&lt;topic&gt;/workspace — one workspace shared by the whole unit tree</text>
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11.5" fill="#4d463d">
+    <rect x="84" y="472" width="4" height="4" fill="#a8432a"/>
+    <text x="98" y="479">write_set path locks — non-overlapping tasks run in parallel, overlapping tasks queue</text>
+    <rect x="84" y="494" width="4" height="4" fill="#a8432a"/>
+    <text x="98" y="501">git commits gated by write_set; transcripts and captures stored per Topic</text>
+    <rect x="84" y="516" width="4" height="4" fill="#a8432a"/>
+    <text x="98" y="523">deliverables collected per unit under deliverables/&lt;topic&gt;/files/units/</text>
+  </g>
+
+  <!-- right panel: execution shell -->
+  <rect x="640" y="408" width="576" height="136" rx="4" fill="#fbf8f1" stroke="#cfc5b4"/>
+  <text x="660" y="434" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" letter-spacing="1.2" fill="#6b6256">PLUGGABLE EXECUTION SHELL</text>
+  <text x="660" y="458" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13" fill="#1c1a17">agents/shell.py — switch backends in config/agents.json, keep the flow unchanged</text>
+  <g font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" fill="#1c1a17" text-anchor="middle">
+    <rect x="660" y="472" width="118" height="28" rx="3" fill="#f5f0e6" stroke="#b7ac9b"/>
+    <text x="719" y="490">CLI</text>
+    <rect x="790" y="472" width="118" height="28" rx="3" fill="#f5f0e6" stroke="#b7ac9b"/>
+    <text x="849" y="490">HTTP agent</text>
+    <rect x="920" y="472" width="132" height="28" rx="3" fill="#f5f0e6" stroke="#b7ac9b"/>
+    <text x="986" y="490">File mailbox</text>
+    <rect x="1064" y="472" width="132" height="28" rx="3" fill="#f5f0e6" stroke="#b7ac9b"/>
+    <text x="1130" y="490">API agent</text>
+  </g>
+  <text x="660" y="523" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7a7063">roles: explorer · planner · executor · assembler · checker (control-plane invoked)</text>
+
+  <!-- delivery band -->
+  <rect x="64" y="560" width="1152" height="34" rx="4" fill="#efe8db" stroke="#cfc5b4"/>
+  <text x="84" y="582" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#6b6256">OUTPUTS: deliverables/&lt;topic&gt;/ · delivery-outbox (lease · retry · backoff · ack) · system-owned transcripts</text>
+  <text x="1196" y="582" text-anchor="end" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#8c8273">LINUX FULL · MACOS/WINDOWS CONTROL PLANE</text>
+</svg>

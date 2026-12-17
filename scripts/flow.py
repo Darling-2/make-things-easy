@@ -370,7 +370,7 @@ def cmd_run(args) -> int:
             print(json.dumps(
                 {"ok": False, "topic": args.topic,
                  "why": "已有推进器在开车（租约被占）：单次推进不启动；"
-                        "要手动推先停 agent-flow.service"},
+                        "要手动推先停 agent-flow 服务"},
                 ensure_ascii=False))
             return 1
         try:
@@ -393,7 +393,7 @@ def cmd_run(args) -> int:
         print(json.dumps(
             {"ok": False,
              "why": "已有推进器在开车（租约被占）：单次推进不启动；"
-                    "要手动推先停 agent-flow.service"},
+                    "要手动推先停 agent-flow 服务"},
             ensure_ascii=False))
         return 1
     try:

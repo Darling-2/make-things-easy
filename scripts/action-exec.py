@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -52,7 +53,7 @@ from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 RULES = STACK / "config" / "actions.json"
 
 # 出现这些字符就拒绝：它们的语义依赖 shell，token 匹配挡不住

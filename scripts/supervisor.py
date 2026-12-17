@@ -53,7 +53,7 @@ from agent_stack.ports import state as PSTATE  # 唯一状态实现
 from agent_stack.ops import engine as EN  # 该看着哪个推进器（唯一事实源）
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 LIFE = HOME / "life"
 EVENTS = LIFE / "events"
 STATE = LIFE / "supervisor.json"

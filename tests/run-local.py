@@ -56,6 +56,10 @@ EXTERNAL_DEPS = {
                                      "外部 Hermes 运行时的消息库"),
     "test-acceptance.py": ("~/.hermes/autonomous/agent_communication.py",
                            "外部 Hermes 运行时的消息库"),
+    "test-core.py": ("~/.hermes/autonomous/agent_communication.py",
+                     "外部 Hermes 运行时的消息库"),
+    "test-modules.py": ("~/.hermes/autonomous/agent_communication.py",
+                        "外部 Hermes 运行时的消息库"),
     "test-wiring.py": ("~/.hermes/autonomous/agent_communication.py",
                        "外部 Hermes 运行时的消息库（agent-bridge 装载）"),
     "test-limits-knobs-real.py": (

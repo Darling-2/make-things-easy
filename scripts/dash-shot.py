@@ -23,6 +23,7 @@ Telegram 的 bot 只能发文字和文件，**不能内嵌网页**。想在手�
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -32,7 +33,7 @@ from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 CHROME = HOME / ".hermes" / "tools" / "chromium-1208" / "chrome-linux" / "chrome"
 PORT = 9200
 

@@ -43,7 +43,7 @@ from datetime import date
 from pathlib import Path
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 CONFIG = STACK / "config"
 ENV = CONFIG / "stack.env"
 PRIVATE_ENV = CONFIG / "private" / "secrets.env"  # 敏感密钥分区：优先于旧版 stack.env

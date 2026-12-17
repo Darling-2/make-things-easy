@@ -212,10 +212,16 @@ check("旧的定时器已停用（不能再用 timer 驱动）",
 from agent_stack.ops import engine as _EN                # noqa: E402
 _bus = _EN.has_bus()
 _r = _EN.resolve()
-check("推进器被启用（串行常驻会话）",
-      (not _bus) or (not _r["degraded"] and _r["unit"] in _EN.LOOP_UNITS),
-      (_r["why"] or f'{_r["unit"]} enabled={_bus}') if _bus
-      else "（本机无 systemd 用户总线，跳过运行时校验）")
+_flow_unit = _EN.ENGINE_UNITS.get("flow", "agent-flow.service")
+_loop_state, _bus_loop = _unit_state("is-enabled", _flow_unit)
+if not _bus or not _bus_loop:
+    print("  – 跳过运行时校验（本机无 systemd 用户总线）")
+elif _loop_state in ("", "not-found"):
+    print(f"  – 跳过运行时校验（本机未安装 {_flow_unit}，非部署环境）")
+else:
+    check("推进器被启用（串行常驻会话）",
+          (not _r["degraded"] and _r["unit"] in _EN.LOOP_UNITS),
+          _r["why"] or f'{_r["unit"]} enabled={_bus}')
 
 
 _bsrc = (SCRIPTS / "agent-bridge.py").read_text(encoding="utf-8")

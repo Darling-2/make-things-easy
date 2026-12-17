@@ -38,7 +38,7 @@ import urllib.request
 from pathlib import Path
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 CONFIG = STACK / "config" / "models.json"
 LEASES = HOME / ".hermes" / "state" / "model-leases"
 SRC = STACK / "src"
@@ -195,7 +195,7 @@ def direct_models() -> set[str]:
         return _DIRECT_CACHE["ids"]
     out: set[str] = set()
     try:
-        reg = json.loads((HOME / "agent-stack" / "config" / "providers.json").read_text(encoding="utf-8"))
+        reg = json.loads((STACK / "config" / "providers.json").read_text(encoding="utf-8"))
         if str(reg.get("egress") or ""):
             _DIRECT_CACHE.update({"ts": now, "ids": out})
             return out

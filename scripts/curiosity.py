@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -46,7 +47,7 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 TOPICS = HOME / "topics"
 LIFE = HOME / "life"
 KNOWLEDGE = LIFE / "knowledge"

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from datetime import datetime, timedelta
@@ -33,7 +34,7 @@ HOME = Path.home()
 LIFE = HOME / "life"
 TOPICS = HOME / "topics"
 REPORTS = LIFE / "reports"
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 
 OK_STATES = ("succeeded", "done")
 BAD_STATES = ("stalled", "failed", "failed_retryable", "blocked")

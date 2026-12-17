@@ -571,7 +571,7 @@ def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
 
     # 1. 交接包（崩溃也能重建，所以失败不阻断抢占）
     try:
-        sys.path.insert(0, str(HOME / "agent-stack" / "scripts"))
+        sys.path.insert(0, str(_REPO / "scripts"))
         import handoff as HF
         ws = HOME / "topics" / (topic or "demo") / "workspace"
         rc, msg = HF.scribe(task, topic or "demo",

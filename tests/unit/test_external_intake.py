@@ -100,7 +100,9 @@ def panel_unit(unit: dict, **external) -> None:
 
 def _write_panel(doc: dict) -> None:
     global _pad
-    _pad += 1
+    # 每次至少多 64 字节：true/false 之类长度差不能把增量抵消，
+    # 否则在 Windows 粗粒度 mtime 下会撞上同一个 (mtime_ns, size) 签名。
+    _pad += 64
     LIM.LIMITS_FILE.write_text(
         json.dumps({**doc, "__pad": "x" * _pad}, ensure_ascii=False),
         encoding="utf-8")

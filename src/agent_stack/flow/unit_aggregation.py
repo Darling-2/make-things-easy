@@ -75,10 +75,18 @@ def _fd_real_path(fd: int) -> str:
             path = path[4:]
         return path
     if sys.platform == "darwin":
-        import fcntl
-        buf = bytearray(4096)
-        fcntl.fcntl(fd, fcntl.F_GETPATH, buf)
-        return bytes(buf).split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+        # Python 的 fcntl.fcntl 只接受整数参数，macOS 的 F_GETPATH（50）
+        # 需要传入可写缓冲区；直接经 libc 调用，失败时保持 fail-closed。
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fcntl.restype = ctypes.c_int
+        libc.fcntl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        buf = ctypes.create_string_buffer(4096)
+        rc = libc.fcntl(fd, 50, ctypes.cast(buf, ctypes.c_void_p))
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return buf.value.decode("utf-8", "surrogateescape")
     try:
         return os.readlink(f"/proc/self/fd/{fd}")
     except OSError as exc:

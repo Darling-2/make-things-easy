@@ -15,10 +15,11 @@ import os
 import sys
 from pathlib import Path
 
-__all__ = ["MemoryReading", "CpuReading", "CpuTimes",
-           "memory_status", "cpu_times", "process_peak_mb",
+__all__ = ["MemoryReading", "CpuReading", "CpuTimes", "PsiReading",
+           "memory_status", "cpu_times", "psi_pressure", "process_peak_mb",
            "linux_memory_from_text", "linux_cpu_times_from_text",
-           "macos_memory_from_counts", "macos_cpu_times_from_ticks"]
+           "linux_psi_from_text", "macos_memory_from_counts",
+           "macos_cpu_times_from_ticks"]
 
 
 class MemoryReading(int):
@@ -80,6 +81,80 @@ class CpuTimes:
         self.idle = max(0, int(idle))
         self.total = max(0, int(total))
         self.source = str(source)
+
+
+class PsiReading:
+    """Linux PSI 可选只读采集；无 PSI 内核/非 Linux 时 known=False 静默降级。"""
+
+    def __init__(self, *, cpu_some: float | None = None,
+                 memory_some: float | None = None,
+                 memory_full: float | None = None,
+                 source: str = "unknown", reason: str = "") -> None:
+        self.cpu_some = cpu_some
+        self.memory_some = memory_some
+        self.memory_full = memory_full
+        self.source = str(source or "unknown")
+        self.reason = str(reason or "")
+        self.known = cpu_some is not None or memory_some is not None
+
+    @property
+    def high(self) -> bool:
+        """高压判据：memory full some-avg10 ≥ 25 或 cpu some-avg10 ≥ 70。"""
+        if not self.known:
+            return False
+        mem = max(self.memory_full or 0.0, self.memory_some or 0.0)
+        cpu = self.cpu_some or 0.0
+        return mem >= 25.0 or cpu >= 70.0
+
+    def as_dict(self) -> dict:
+        return {"known": self.known, "cpu_some_avg10": self.cpu_some,
+                "memory_some_avg10": self.memory_some,
+                "memory_full_avg10": self.memory_full,
+                "high": self.high, "source": self.source,
+                "reason": self.reason}
+
+
+def linux_psi_from_text(cpu_text: str = "", memory_text: str = "") -> PsiReading:
+    """解析 /proc/pressure/{cpu,memory} 文本（some/full avg10）。"""
+    def _avg10(text: str, kind: str) -> float | None:
+        for line in str(text or "").splitlines():
+            parts = line.split()
+            if not parts or parts[0] != kind:
+                continue
+            for token in parts[1:]:
+                if token.startswith("avg10="):
+                    try:
+                        return max(0.0, float(token.split("=", 1)[1]))
+                    except ValueError:  # noqa: swallow（单字段坏值按未知处理，其余字段照读）
+                        return None
+        return None
+
+    cpu_some = _avg10(cpu_text, "some")
+    mem_some = _avg10(memory_text, "some")
+    mem_full = _avg10(memory_text, "full")
+    if cpu_some is None and mem_some is None and mem_full is None:
+        return PsiReading(source="/proc/pressure", reason="PSI 文件缺失或字段无效")
+    return PsiReading(cpu_some=cpu_some, memory_some=mem_some,
+                      memory_full=mem_full, source="/proc/pressure", reason="")
+
+
+def psi_pressure(platform_name: str | None = None) -> PsiReading:
+    """Linux PSI 可选只读采集；其他平台/无 PSI 内核静默降级 known=False。"""
+    name = platform_name or sys.platform
+    if not str(name).startswith("linux"):
+        return PsiReading(source=f"{name}:psi_unavailable",
+                          reason=f"平台 {name} 无 PSI，降级为内存/CPU 指标")
+    cpu_path = Path("/proc/pressure/cpu")
+    mem_path = Path("/proc/pressure/memory")
+    if not cpu_path.exists() and not mem_path.exists():
+        return PsiReading(source="/proc/pressure",
+                          reason="内核未启用 PSI（/proc/pressure 不存在）")
+    try:
+        cpu_text = cpu_path.read_text(encoding="utf-8") if cpu_path.exists() else ""
+        mem_text = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
+    except OSError as exc:
+        return PsiReading(source="/proc/pressure", reason=f"读取失败：{exc}")
+    return linux_psi_from_text(cpu_text, mem_text)
 
 
 def _unknown_memory(source: str, reason: str) -> MemoryReading:

@@ -326,6 +326,29 @@ class ProcessPeakTests(unittest.TestCase):
                            f"mb={LIVE.last_rss_mb()}")
         LIVE.reset_last_rss()
 
+    def test_linux_psi_parser_and_priority_pressure_throttle(self):
+        psi = PR.linux_psi_from_text(
+            "some avg10=72.50 avg60=10.00 avg300=1.00 total=1\n",
+            "some avg10=5.00 avg60=1.00 avg300=0.10 total=1\n"
+            "full avg10=30.00 avg60=5.00 avg300=0.50 total=1\n")
+        self.assertTrue(psi.known)
+        self.assertTrue(psi.high)
+        self.assertAlmostEqual(psi.cpu_some or 0.0, 72.5)
+        self.assertAlmostEqual(psi.memory_full or 0.0, 30.0)
+        self.assertFalse(PR.psi_pressure("win32").known)
+        with patch.object(CAP, "psi_pressure", return_value=psi), \
+                patch.object(CAP, "session_cost", return_value=(320, "x")):
+            with CAP.priority_scope(CAP.PRIORITY_TOPIC):
+                n, why = CAP.system_slots(4, cpu=10.0, avail_mb=4096,
+                                          active=1, cap=4)
+            self.assertEqual(n, 0)
+            self.assertIn("PSI", why)
+            with CAP.priority_scope(CAP.PRIORITY_TASK):
+                n2, why2 = CAP.system_slots(4, cpu=10.0, avail_mb=4096,
+                                            active=1, cap=4)
+            self.assertEqual(n2, 1)
+            self.assertIn("PSI", why2)
+
     def test_wait_session_operator_timeout_without_pidfd(self):
         # 无 fd 可等（非 Linux / 旧内核）时也必须按 operator_timeout 醒来并
         # 杀掉整个进程组，不能被一次无期限 proc.wait() 绕过。

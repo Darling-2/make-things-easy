@@ -73,7 +73,7 @@ flowchart TD
 
 ## 状态推进和同步规则
 
-Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING`。C1 出计划；C2 只判**前期探索**，没有探索任务就跳过；C4 只判“继续拆 / 转执行 / 收尾”，不是终审。叶子进入 `EXECUTING`，执行完过 **E1** 再回到 C3/C4。拆分不再有固定树深：只有至少 2 个可独立交付的子目标、且剩余 Unit 预算足够时才允许拆；深度由资源预算和实际分解自然决定，`unit.max_depth=0` 即此模式。全项目只有根节点在提交给用户前跑一次 **F1** 独立终审。C1/C4 的拆分声明另由 `flow/quad_decomposition.py` 做确定性结构闸：C1 的未知项必须落到 explorer task，每个 task 必须有 purpose/deliverable 与非空 write_set，可并行的 task 若串行必须写 `serial_reason`；C4 细分必须同时给出 `children`（kind/deliverable/acceptance）与 `aspects` 项目解剖覆盖矩阵（现状/环境/工具/参考项目/实现/验证/交付），无孤儿分支、构建类树必须有验收责任方，依赖引用/重名/自依赖/兄弟环在规划期预检。损坏的 plan/decision 会带原因重建；已创建但未进入等待的子 Unit 重入时直接恢复等待；已进入 EXECUTING 后禁止再拆（拆分必须在执行前决定）。结构拒绝先落 feedback 再记轮次，回合耗尽才升级。调度器对退役依赖/子节点直接结构化失败（不再无声等待）；聚合按路径去重并写 `task_runs` 审计摘要；C1 计划可声明 `verify_timeout_s`（60..1200），规划提示词附项目工作区文件清单。取消、人工介入、重试、失败和交付状态属于旁路/终态，具体状态以 `contracts/unit.py` 和 `flow/quad_runner.py` 为准。
+Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING`。C1 出计划；正向期允许只规划 explorer（父级容器的反向整合 executor 在子节点交付后动态生成）；C2 只判**前期探索**，没有探索任务就跳过；C4 只判“继续拆 / 转执行 / 收尾”，不是终审。叶子进入 `EXECUTING`（`phase_mode=REVERSE`），执行完过 **E1** 再回到 C3/C4。`QuadUnit.execution_mode` 支持 `direct`（单会话探+写+自测，跳过 C2/E1/C3 模型审查，只留客观校验）/`standard`（并行 Worker+汇总；单任务且客观验收通过跳过冗余 C3 组装审查）/`full`（完整闸门并强制跨模型家族盲审）。拆分不再有固定树深：只有至少 2 个可独立交付的子目标、且剩余 Unit 预算足够时才允许拆；深度由资源预算和实际分解自然决定，`unit.max_depth=0` 即此模式。全项目只有根节点在提交给用户前跑一次 **F1** 独立终审；F1 缺陷定位到子 Unit 时统一走 `quad_rework.reject_child()` 严格逐层打回直接子节点（禁止跨层穿透），连续两次相同 `error_fingerprint` 或打回超次触发软挂起并上报 Topic Manager。C1/C4 的拆分声明另由 `flow/quad_decomposition.py` 做确定性结构闸：C1 的未知项必须落到 explorer task，task 必须有 purpose/deliverable；`write_set`、`serial_reason`/`parallel_reason` 与字段长度上限已降级为软提示 warnings；验收双轨（代码/工程类 `verify_commands`，调研/设计/文档类结构化 `rubric`）；C4 细分必须同时给出 `children`（kind/deliverable/acceptance）与 `aspects` 项目解剖覆盖矩阵，无孤儿分支、构建类树必须有验收责任方，依赖引用/重名/自依赖/兄弟环在规划期预检。损坏的 plan/decision 会带原因重建；已创建但未进入等待的子 Unit 重入时直接恢复等待；已进入 EXECUTING 后禁止再拆（拆分必须在执行前决定）。结构拒绝先落 feedback 再记轮次，回合耗尽才升级。调度器对退役依赖/子节点直接结构化失败（不再无声等待）；聚合按路径去重并写 `task_runs` 审计摘要；C1 计划可声明 `verify_timeout_s`（60..1200），规划提示词附项目工作区文件清单。取消、人工介入、重试、失败和交付状态属于旁路/终态，具体状态以 `contracts/unit.py` 和 `flow/quad_runner.py` 为准。
 
 子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级只有在子级全部终结后才恢复，失败子项会收敛为父级失败，而非无限等待。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
 
@@ -106,7 +106,14 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 隔离与交付边界
 
-一个 Topic 只有一个**项目级工作区**（`<topics>/<topic>/workspace`）：所有 Unit 的探索、执行和父级整合都在同一棵树上，不再为每个 Unit/task 建 worktree。写会话按 `write_set` 加路径锁：**写集不相交的 task/Unit 可以并行，相交的排队**；聚合/证据读取用独占快照锁，避免读到一半被写。不同 Topic 有独立工作区和锁目录，文件层互不影响。sandbox 限制执行进程访问宿主环境；Checker、write-set 和提交逻辑在变更进入共享历史之前做审查。write-set 当前是**提交/合并闸门**，不能被描述成工作区内部的逐路径操作系统权限。对非代码任务，文件工件也应有明确的创建、验证、引用和回收策略。
+一个 Topic 有一个**项目级主工作区**（`<topics>/<topic>/workspace`），但每个微计划 task 默认在独立轻量临时 worktree/分支中构建（隔离并发写），合并阶段先跑确定性 `git merge`：无冲突直接过并记录真实变更清单，真冲突交单元内汇总 Agent（assembler）解决；无法建隔离树时才回退共享路径。`write_set` 已降级为**软性防撞分工建议**，不再是硬拦截；并行执行按 `ready_wave` 默认并行与 `runtime/capacity` 实测槽位控制并发度。聚合/证据读取仍用独占快照锁避免读到一半。不同 Topic 有独立工作区和锁目录，文件层互不影响。sandbox 限制执行进程访问宿主环境；Checker、冻结区与提交逻辑在变更进入共享历史之前做审查。对非代码任务，文件工件也应有明确的创建、验证、引用和回收策略。
+
+## 三层递进可见性、契约协作与树外治理
+
+- **Unit 目录三分区**：`private/`（Worker 原始草稿，永不对外）、`forward_out/`（`summary.md` 核心摘要 ≤2KB + `details/` 明细）、`reverse_out/`（`manifest.md` 交付说明 + `artifacts/` 代码与程序产出）、`contracts/`（父节点托管的兄弟接口契约）。
+- **三层递进摄入（Tiered Ingestion）**：`flow/context_budget.py` 按当前模型窗口动态比例计算预算（`min(window*0.15, soft_cap)`，已删除固定 2400 字符常量）。Tier 1 常驻注入祖先链摘要/直接子节点摘要与兄弟接口契约（硬预算 `TIER1_MAX_CHARS=2048`）；Tier 2 在 Prompt 中给出链条强相关文件推荐清单（祖先 `forward_out/details/`、直接子节点 `reverse_out/artifacts/` 与自测日志）；Tier 3 保留全树物理只读可寻址，提供全局 FTS5 `search_archive` 与带审计 `inspect_artifact`（CLI `scripts/quad-archive.py`），所有调用写入 `transcripts/*.jsonl` 审计。`forward_out/details/`、`reverse_out/manifest.md`、`contracts/current.json` 落盘后自动增量进入 Topic 级 FTS5 索引。
+- **LCA 契约与 Early Publish**：跨分支 `depends_on` 在创建子节点时自动上浮到最近公共祖先（LCA）的 `contracts/current.json` 注册 `lca_dependency` 契约；提供方承诺接口验绿后立即发布 `contracts/exports/<key>/export.json` READY，消费方调度器无需等待整棵提供方子树即可提前解除等待进入构建。ContractCR 支持正向兄弟协商（最多 2 轮），升版前经 `ag_contract.validate_contract_update` 确定性相容性门禁；批准升 v2 后仅精准刷新绑定旧版本的受影响分支，僵局交 Topic Manager 仲裁。
+- **树外 Topic Manager 治理闭环**：失败升级、ContractCR 僵局与打回触顶写入 `governance/requests/`；`flow/quad_governance.poll_pending_requests` 在 autonomy / manager_patrol 自动轮询，交 `Manager.propose_governance()` 裁决，再经 `quad_intervention.submit_governance` 落入安全点指令队列，由 `quad_runner.step()` 的 `apply_pending_governance()` 原子消费 `inject_directive` / `prune_and_replan` / `force_split` / `force_merge` / `arbitrate_contract`。注入的治理硬约束在 `_micro_planning`、`_task_prompt`、`_macro_planning` Prompt 中以独立高亮区块呈现；仅无解或预算熔断时停机上报。
 
 ## 并发准入
 
@@ -129,6 +136,10 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   不同 Topic（2）。`priority_scope` 在线程内声明层级，
   `acquire_session_slot` 在槽位释放时按优先级发槽；低优先级仍可在余额里
   跑满，只在抢槽时让位。
+- **Linux PSI 可选压力**：`runtime/platform_resources.psi_pressure()` 只读采集
+  `/proc/pressure/cpu` 与 `/proc/pressure/memory`；Windows/无 PSI 内核静默降级为
+  现有内存/CPU 指标。PSI 高压时优先压低低优先级（其他 Topic/后台 RSI）会话槽，
+  高优先级 task/unit 受限放行。
 
 `session_budget()` 与 `acquire_session_slot()` 是原子执行点：即使三层同时
 看到余额，真正起会话时也会在槽位上再判一次，不会超发。一个会话结束就释放

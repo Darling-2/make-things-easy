@@ -447,7 +447,8 @@ def _process_contract_cr(ctx: QuadContext, u: QuadUnit) -> bool:
 
 def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
                       manifest: list[dict], run_rows: dict,
-                      report_text: str, evidence_text: str) -> None:
+                      report_text: str, evidence_text: str,
+                      assembler_draft: str = "") -> None:
     """落盘三分区：private 原始草稿、forward_out 正向汇总、reverse_out 反向构建。"""
     from agent_stack.flow import context_budget as CB
     from agent_stack.flow import unit_aggregation as UA
@@ -465,12 +466,23 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
             safe_tid = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(tid))
             _write_text(drafts / f"{safe_tid}.md", output[:8000])
     # forward_out/：正向汇总产物（summary.md 控制在 ~2KB + details/ 存全文）。
+    # 融合 assembler 提炼的高密度核心结论 + _canonical_report 确定性事实锚点。
     fwd = zones["forward_out"]
     (fwd / "details").mkdir(parents=True, exist_ok=True)
-    summary_body = report_text or "(no forward summary)"
-    _write_text(fwd / "summary.md", summary_body[:CB.TIER1_MAX_CHARS])
+    canonical = (report_text or "(no forward summary)").strip()
+    draft = str(assembler_draft or "").strip()
+    limit = CB.TIER1_MAX_CHARS
+    if draft:
+        sep = "\n\n---\n【确定性事实锚点】\n"
+        draft_budget = max(320, min(len(draft), limit // 2))
+        canon_budget = max(200, limit - draft_budget - len(sep))
+        summary_body = (draft[:draft_budget] + sep + canonical[:canon_budget])[:limit]
+    else:
+        summary_body = canonical[:limit]
+    _write_text(fwd / "summary.md", summary_body)
     for name, body in (
             ("report.md", report_text), ("evidence.json", evidence_text),
+            ("report.draft.md", draft),
             ("manifest.json", json.dumps({"files": manifest}, ensure_ascii=False,
                                          sort_keys=True)),
             ("task_runs.json", json.dumps(run_rows, ensure_ascii=False,
@@ -510,6 +522,14 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
         lines.append(f"- {tid}: status={row.get('status')} "
                      f"verify={str(row.get('verify') or '')[:160]}")
     _write_text(rev / "manifest.md", "\n".join(lines) + "\n")
+    # 三分区落盘后自动增量进入 Topic 级 FTS5 索引（Tier 3 可检索）。
+    try:
+        from agent_stack.flow import quad_artifacts as QA
+        QA.index_unit_tree(topic_dir, u.unit_id)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（索引失败留痕，不阻断汇总）
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.artifacts.index_error",
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
 
 
 def _dependency_scope(ctx: QuadContext, u: QuadUnit
@@ -627,6 +647,27 @@ def _human_text(ctx: QuadContext, surface: str = "") -> str:
         kept.append(piece)
         used += len(piece)
     return "\n".join(reversed(kept))
+
+
+def _governance_text(u: QuadUnit, limit: int = 1600) -> str:
+    """Topic Manager 注入的治理硬约束：独立高亮区块，不埋在原始 JSON 里。"""
+    rows = list((u.inherit_context or {}).get("governance_directives") or [])
+    if not rows:
+        return ""
+    lines = ["【治理硬约束 · Topic Manager 注入（最高优先级，必须遵守）】"]
+    for row in rows[-8:]:
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("instruction") or "").strip()
+        if not text:
+            continue
+        who = str(row.get("who") or "topic-manager")
+        rid = str(row.get("request_id") or "")
+        tag = f"{who}，{rid}" if rid else who
+        lines.append(f"- （{tag}）{text[:500]}")
+    if len(lines) == 1:
+        return ""
+    return _cap("\n".join(lines), limit)
 
 
 def _ensure_brief(ctx: QuadContext) -> dict:
@@ -779,7 +820,8 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         f"你是 {role}。当前 Unit 目标：{u.goal}\n"
         f"父树契约：{contract}\n"
         f"继承约束：{_context_text(u)}\n人工指令：{_human_text(ctx, 'execute')}\n"
-        f"本 task ID：{task['id']}\n本任务：{task['goal']}\n"
+        + ((_governance_text(u) + "\n") if _governance_text(u) else "")
+        + f"本 task ID：{task['id']}\n本任务：{task['goal']}\n"
         f"本任务 purpose：{task.get('purpose', '')}\n"
         f"本任务交付物：{task.get('deliverable', '')}\n"
         f"允许写集：{task['write_set']}\n"
@@ -793,6 +835,16 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                              limit=3600)
     if visibility:
         prompt += "\n\n" + visibility
+    sibling_contracts = list((u.inherit_context or {}).get("sibling_contracts") or [])
+    if sibling_contracts:
+        prompt += (
+            "\n\n【兄弟接口契约与 ContractCR 提交规范】\n"
+            + json.dumps(sibling_contracts, ensure_ascii=False, sort_keys=True)[:1800]
+            + "\n如发现父级所定接口不合理：在当前工作区根目录写 contract_cr.json，"
+              "必填字段 {\"provider_id\":\"...\",\"consumer_id\":\"...\","
+              "\"interface_name\":\"...\",\"base_version\":\"1\","
+              "\"diff\":{\"set\":{\"字段\":\"新值\"}},\"reason\":\"为什么需要改\"}；"
+              "引擎会在正向汇总前触发最多 2 轮兄弟协商，升级 v2 后精准刷新受影响分支。")
     brief = _brief_text(ctx, limit=900)
     if brief:
         prompt += ("\n任务书对齐（Topic 级交付合同；本 task 的产物必须服务这些"
@@ -824,6 +876,25 @@ def _producer_families(models: list[str]) -> str:
 
 def _primary_producer(models: list[str]) -> str:
     return next((str(model) for model in models if str(model or "").strip()), "")
+
+
+def _available_model_families() -> set[str]:
+    """当前可用模型家族集合（供跨家族盲审默认策略与单家族降级判定）。"""
+    try:
+        from agent_stack.gateways.model import policy as MP
+        rows = MP.entries()
+    except Exception:  # noqa: BLE001  # noqa: swallow（策略表不可读时按未知家族处理）
+        return set()
+    families: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("state") or "ok") in {"no_key", "gone", "unlisted", "dead"}:
+            continue
+        fam = str(row.get("family") or "").strip()
+        if fam:
+            families.add(fam)
+    return families
 
 
 def _cap(text, limit: int) -> str:
@@ -954,12 +1025,33 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     _ensure_running(ctx, u)
     _reserve_call(ctx, u, label)
     u = ctx.store.load(u.unit_id)
-    # 默认（require_independent_checker=false）只保留“生产者 ≠ 检查者”的
-    # 流程分离，不强制换模型家族；置 true 才恢复跨家族盲审。
-    independent = bool(getattr(ctx, "require_independent_checker", False) and (
-        label in {"C2", "E1", "C3", "C4", "F1"} or producer_model))
+    # 三档盲审策略：
+    # - full：强制跨家族盲审（若环境仅单家族可用，记录显式 warn 并降级）；
+    # - standard：环境配置 ≥2 个模型家族时默认启用跨家族盲审；单家族显式 warn 降级；
+    # - direct：通常不走 _check（已跳过 C2/C3），保留配置口径。
+    mode = str(getattr(u, "execution_mode", "standard") or "standard")
+    families = _available_model_families()
+    multi_family = len(families) >= 2
+    single_family = len(families) == 1
     if require_independent is not None:
-        independent = bool(require_independent)
+        want_independent = bool(require_independent)
+    elif mode == "full":
+        want_independent = True
+    elif mode == "direct":
+        want_independent = bool(getattr(ctx, "require_independent_checker", False))
+    else:
+        want_independent = bool(getattr(ctx, "require_independent_checker", False)
+                                or multi_family)
+    independent = want_independent
+    if independent and single_family:
+        independent = False
+        try:
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.checker.family_degraded", "gate": label,
+                "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离",
+                "families": sorted(families)})
+        except Exception:  # noqa: BLE001  # noqa: swallow（降级告警事件失败不影响检查执行）
+            pass
     kwargs = {"gate": gate, "producer_model": producer_model,
               "require_independent": independent,
               "avoid_family": not independent}
@@ -1254,7 +1346,8 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             "为当前 Unit 生成 phase1_plan.json。\n"
             f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
             f"人工指令：{_human_text(ctx, 'plan')}\n"
-            "【任务书（Topic 级可验收合同；本 Unit 的规划、交付物与验收"
+            + ((_governance_text(u) + "\n") if _governance_text(u) else "")
+            + "【任务书（Topic 级可验收合同；本 Unit 的规划、交付物与验收"
             "命令必须逐条对齐它）】\n" + (brief_block or "（无）") + "\n"
             "按三步做，不要跳步：\n"
             "1) 先拆问题，不先拆文件：把目标改写成一句可验收的话；列出已知事实"
@@ -2382,7 +2475,8 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         encoding="utf-8", errors="replace") if (agg / "evidence.json").is_file() else "")
     # 三分区落盘：private 草稿永不对外；forward_out/reverse_out 供双向可见性装配。
     _write_unit_zones(ctx, u, agg=agg, manifest=manifest, run_rows=run_rows,
-                      report_text=report_text, evidence_text=evidence_text)
+                      report_text=report_text, evidence_text=evidence_text,
+                      assembler_draft=out)
     if direct:
         _ensure_running(ctx, u)
         u = ctx.store.transition(u.unit_id, QuadPhase.MACRO_PLANNING.value)
@@ -2396,6 +2490,20 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         "nonexistent additional parts."
         if len(tasks) == 1 else
         "Multi-task Unit: verify interface/file/claim consistency and end-to-end integration.")
+    # 三档差异（保持向后兼容）：
+    # - direct：前面已跳过 assembler/C3 模型审查，只保留客观校验；
+    # - standard：多 Worker 并行 + 汇总推进；单 task 且客观验收已通过时跳过
+    #   重复的 C3 组装模型审查（assembler 已生成报告，确定性证据齐全）；
+    # - full：完整执行所有闸门，并在 _check 中强制跨模型家族盲审。
+    mode_name = str(u.execution_mode or "standard")
+    if mode_name == "standard" and len(tasks) == 1:
+        _settle_human(ctx, _human_scopes_for_surface("assembly"))
+        _ensure_running(ctx, u)
+        u = ctx.store.transition(u.unit_id, QuadPhase.MACRO_PLANNING.value)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.phase", "to": u.phase,
+            "reason": "standard 单任务且客观验收通过，跳过冗余 C3 组装模型审查"})
+        return FlowAction.ADVANCE.value, "standard 单任务汇总完成，进入宏观规划"
     draft_text = ((agg / "report.draft.md").read_text(
         encoding="utf-8", errors="replace") if (agg / "report.draft.md").is_file() else "(none)")
     material = (
@@ -2491,7 +2599,8 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
                 f"当前阶段：{u.phase}，mode：{u.mode or '（未设置）'}\n"
                 f"人工指令：{_human_text(ctx, 'plan')}\n"
-                "【任务书（Topic 级可验收合同；收尾/拆分/转执行都必须对齐"
+                + ((_governance_text(u) + "\n") if _governance_text(u) else "")
+                + "【任务书（Topic 级可验收合同；收尾/拆分/转执行都必须对齐"
                 "其交付物与验收标准）】\n" + (brief_block or "（无）") + "\n"
                 f"当前汇总：{report.read_text(encoding='utf-8', errors='replace')[:4000] if report.exists() else ''}\n"
                 f"可依赖的已有 Unit（跨父级；只能引用这些 ID；不能引用祖先/失败/退役；"
@@ -2663,6 +2772,8 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 from agent_stack.flow import quad_contracts as QC
                 QC.finalize_contracts(ctx.store, fresh.unit_id, decision,
                                       children, made)
+                from agent_stack.flow import quad_artifacts as QA
+                QA.index_unit_tree(ctx.topics.dir(ctx.topic), fresh.unit_id)
             except Exception as exc:  # noqa: BLE001  # noqa: swallow（契约区失败留痕，不阻断子树推进）
                 ctx.store.append_event(fresh.unit_id, {
                     "event": "unit.contracts.error",
@@ -2842,16 +2953,30 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return _reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
     if target:
         try:
-            plan = QR.build_plan(
-                ctx.store, u.unit_id, target,
+            # F1 统一走 reject_child 严格逐层打回：只能打回直接子节点，深层目标
+            # 逐层传导；同错误指纹/打回超次触发软着陆并升级 Topic Manager。
+            by_id = {row.unit_id: row for row in ctx.store.list()}
+            direct = QR._direct_child_on_path(by_id, u.unit_id, target)
+            defects = list(verdict.get("issues") or [])[:12]
+            reasons = [str(x) for x in (verdict.get("reasons") or [])[:6]]
+            ticket = QR.make_reject_ticket(
+                u.unit_id, direct, gate="F1", target_unit=target,
+                defects=defects, failure_logs=reasons,
+                unmet_goals=[f"{d.get('where', '')}: {d.get('what', '')}"
+                             for d in defects if isinstance(d, dict)],
+                reason="F1 终审定位到子 Unit，需要逐层修复",
+                evidence=[f"nodes/{u.unit_id}/checks/F1.json"])
+            applied = QR.reject_child(
+                ctx.store, u.unit_id, direct, ticket, root_id=u.unit_id,
                 acting_attempt=str(u.active_attempt_id or ""),
-                reason="F1 终审定位到子 Unit，需要定向修复",
-                evidence=[f"nodes/{u.unit_id}/checks/F1.json"],
+                acting_unit=u.unit_id,
+                request_id=QR.request_id_for(u, target, f1_round),
                 consumed_f1_round=f1_round)
-            plan["request_id"] = QR.request_id_for(u, target, f1_round)
-            plan["defects"] = list(verdict.get("issues") or [])[:12]
-            applied = QR.apply(ctx.store, plan,
-                               acting_attempt=str(u.active_attempt_id or ""))
+            if applied.get("escalated"):
+                _bump_round(ctx, u.unit_id, "F1")
+                return FlowAction.STAY.value, (
+                    "F1 打回触顶已软挂起并通知 Topic Manager："
+                    + str(applied.get("reason") or "")[:160])
             if applied.get("abandoned"):
                 return FlowAction.STAY.value, (
                     "定向返工计划因 CAS 变化作废，下一拍按最新状态重建："
@@ -2861,7 +2986,8 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 ctx.topics.set_phase(
                     ctx.topic, TopicPhase.RUNNING.value, control_state="active",
                     terminal_outcome="", failed_at_phase="", closed_reason="")
-            return FlowAction.STAY.value, f"F1 缺陷已定向到 {target}，等待重新执行"
+            return FlowAction.STAY.value, (
+                f"F1 缺陷已逐层打回直接子 Unit {direct}（目标 {target}），等待重新执行")
         except QR.TargetedReworkConflict as exc:
             # 并发人工干预/另一轮推进：不能当产品缺陷烧 F1 轮次，下一拍重算。
             ctx.store.append_event(u.unit_id, {
@@ -2968,6 +3094,12 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             refs.append(QA.index_file(topic_dir, child.unit_id, report, kind="report"))
         if evidence.is_file():
             refs.append(QA.index_file(topic_dir, child.unit_id, evidence, kind="evidence"))
+        try:
+            QA.index_unit_tree(topic_dir, child.unit_id)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（子分区索引失败留痕，不阻断汇总）
+            ctx.store.append_event(child.unit_id, {
+                "event": "unit.artifacts.index_error",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
         summary = report.read_text(encoding="utf-8", errors="replace")[:500] if report.is_file() else ""
         manifest = _read_json(n / "manifest.json", {}).get("files", [])
         child_results.append({"unit_id": child.unit_id, "goal": child.goal,

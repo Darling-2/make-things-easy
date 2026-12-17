@@ -1077,12 +1077,18 @@ class QuadStepTests(unittest.TestCase):
         ctx = QuadContext(self.store, name, "root", self.llm_factory(), session,
                           checker, max_check_rounds=2, max_units=10, max_depth=2)
         run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        from agent_stack.flow import quad_runner as _QR
+        multi_family = len(_QR._available_model_families()) >= 2
         for gate in ("execute", "assembly"):
             call = next(c for c in calls if c.get("gate") == gate)
             self.assertEqual(call.get("producer_model"), "producer-x")
-            # 暂时不强制换模型家族；流程上的“生产者≠检查者”仍在。
-            self.assertFalse(call.get("require_independent"))
-            self.assertTrue(call.get("avoid_family"))
+            # 新策略：环境 ≥2 模型家族时默认跨家族盲审；单家族/未知时保持流程分离。
+            if multi_family:
+                self.assertTrue(call.get("require_independent"))
+                self.assertFalse(call.get("avoid_family"))
+            else:
+                self.assertFalse(call.get("require_independent"))
+                self.assertTrue(call.get("avoid_family"))
         self.assertIn(("assembler", True, "file"), fresh_flags)
         self.assertIn(("executor", False, None), fresh_flags)
         e1_material = next(text for gate, text, _kw in materials if gate == "execute")
@@ -1969,6 +1975,81 @@ class QuadStepTests(unittest.TestCase):
                             for t in plan["tasks"]), plan)
         self.assertTrue((self.store.dir(name) / "workspace" / "reverse" / "root"
                          / "integration.md").is_file())
+
+
+    def test_standard_single_task_skips_redundant_c3_model_gate(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        name = self.topic()
+        gates = []
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                return {"execution_mode": "standard", "mode": "executing",
+                        "tasks": [{
+                            "id": "build", "kind": "executor", "purpose": "build",
+                            "goal": "root", "deliverable": "root.txt",
+                            "write_set": ["root.txt"],
+                            "verify_commands": ["test -s root.txt"]}]}
+            return {"subdivide": False, "reason": "leaf", "children": []}
+
+        def session(role, prompt, cwd, **kw):
+            if role == "executor":
+                (Path(cwd) / "root.txt").write_text("root\n", encoding="utf-8")
+            elif role == "assembler":
+                (Path(cwd) / "report.md").write_text("summary\n", encoding="utf-8")
+            return 0, "DONE"
+
+        def checker(material, **kw):
+            gates.append(kw.get("gate"))
+            return {"verdict": "pass", "reasons": []}
+
+        ctx = QuadContext(self.store, name, "root", llm, session, checker,
+                          max_check_rounds=2, max_units=10, max_depth=2)
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=40)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        self.assertNotIn("assembly", gates)
+        self.assertIn("execute", gates)
+        self.assertIn("final", gates)
+
+    def test_full_mode_forces_cross_family_and_single_family_warns_degrade(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        unit = qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        unit = qs.update("root", expected_rev=unit.rev, execution_mode="full")
+        seen = []
+        ctx = self.context(name, checker=lambda material, **kw: (
+            seen.append(kw) or {"verdict": "pass", "reasons": []}))
+        with patch.object(QR, "_available_model_families",
+                          return_value={"fam-a", "fam-b"}):
+            QR._check(ctx, qs.load("root"), "C1", "plan", "m", "producer")
+        self.assertTrue(seen[-1]["require_independent"])
+        self.assertFalse(seen[-1]["avoid_family"])
+        with patch.object(QR, "_available_model_families", return_value={"fam-a"}):
+            QR._check(ctx, qs.load("root"), "C1", "plan", "m", "producer")
+        self.assertFalse(seen[-1]["require_independent"])
+        events = [json.loads(x) for x in
+                  (self.store.dir(name) / "nodes" / "root" / "events.jsonl")
+                  .read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertTrue(any(e.get("event") == "unit.checker.family_degraded"
+                            for e in events), events[-5:])
+
+    def test_tier1_summary_merges_assembler_draft_and_canonical_facts(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        ctx = self.context(name)
+        node = self.store.dir(name) / "nodes" / "root"
+        agg = node / "phase3_aggregated"
+        agg.mkdir(parents=True, exist_ok=True)
+        QR._write_unit_zones(
+            ctx, qs.load("root"), agg=agg, manifest=[], run_rows={},
+            report_text="## 结论\n确定性事实锚点", evidence_text="{}",
+            assembler_draft="高密度核心结论：" + "要点" * 1200)
+        summary = (node / "forward_out" / "summary.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(summary), 2048)
+        self.assertIn("高密度核心结论", summary)
+        self.assertIn("确定性事实锚点", summary)
 
 
 if __name__ == "__main__":

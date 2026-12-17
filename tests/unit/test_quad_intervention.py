@@ -961,6 +961,59 @@ class QuadInterventionTests(unittest.TestCase):
             "force_split")
         self.assertEqual(parse_governance_decision({"action": "bogus"})["action"], "")
 
+    def test_governance_request_auto_polled_by_manager_and_prompt_highlight(self):
+        from agent_stack.flow import quad_governance as QG
+        class FakeLLM:
+            def complete_json(self, prompt, **kw):
+                return {"action": "inject_directive", "reason": "补测试",
+                        "instruction": "必须补充失败路径回归测试"}
+        QG.request_review(self.store, "qi", "root", kind="reject_limit",
+                          ticket={"error_fingerprint": "fp1"}, reason="触顶",
+                          request_id="reject-limit-test")
+        results = QG.poll_pending_requests(self.store, topic="qi",
+                                           llm=FakeLLM(), limit=2)
+        self.assertTrue(results and results[0].get("status") == "governance_queued",
+                        results)
+        QI.apply_pending_governance(self.store, "qi")
+        root = self.qs.load("root")
+        directives = root.inherit_context.get("governance_directives") or []
+        self.assertTrue(any("失败路径回归测试" in str(x.get("instruction"))
+                            for x in directives), directives)
+        # 治理硬约束必须在 Prompt 中独立高亮呈现，而不是埋在 JSON 里。
+        highlighted = QR._governance_text(root)
+        self.assertIn("治理硬约束", highlighted)
+        self.assertIn("失败路径回归测试", highlighted)
+        reqs = QG.list_requests(self.store, "qi")
+        self.assertEqual(reqs[0]["status"], "handled")
+
+    def test_contracts_cr_incompatible_is_rejected_by_deterministic_gate(self):
+        from agent_stack.flow import quad_contracts as QC
+        made = self.qs.create_children("root", [
+            {"unit_id": "a", "name": "a", "goal": "A"},
+            {"unit_id": "b", "name": "b", "goal": "B"},
+        ])
+        decision = {"contracts": [{
+            "provider_id": "a", "consumer_id": "b", "interface_name": "api",
+            "interface": {"name": "api", "params": [], "returns": "string"},
+        }]}
+        specs = [{"name": "a", "unit_id": "a"}, {"name": "b", "unit_id": "b"}]
+        QC.finalize_contracts(self.qs, "root", decision, specs, made)
+        cr = QC.submit_contract_cr(self.qs, "a", {
+            "provider_id": "a", "consumer_id": "b", "interface_name": "api",
+            "base_version": 1, "reason": "改坏返回类型",
+            "diff": {"set": {"interface": {
+                "name": "api", "params": [], "returns": "bogus_type"}}},
+            "cr_id": "cr-bad"})
+        for uid in cr["affected_units"]:
+            self.qs.record_cr_review("root", "cr-bad", uid, "approve", "ok")
+        out = QC.process_contract_crs(self.qs, "root")
+        self.assertTrue(out)
+        bad = self.qs.list_contract_crs("root")[0]
+        self.assertEqual(bad["status"], "reviewing")
+        self.assertTrue(bad.get("compatibility_violations"), bad)
+        self.assertEqual(self.qs.read_contract_bundle("root")["version"], 1)
+        self.assertEqual(self.qs.load("a").epoch, 0)
+
     def test_contracts_cr_bump_refreshes_only_bound_branch_and_early_publish(self):
         from agent_stack.flow import quad_contracts as QC
         made = self.qs.create_children("root", [

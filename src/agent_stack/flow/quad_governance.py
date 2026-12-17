@@ -350,8 +350,35 @@ def resolve_request(store, topic: str, request_id: str, *,
     return out
 
 
+def poll_pending_requests(store, *, topic: str = "", llm=None,
+                          limit: int = 3, who: str = "topic-manager") -> list[dict]:
+    """自动轮询 governance/requests 待审请求：交 Manager 决策并落安全点队列。"""
+    if topic:
+        topics = [topic]
+    else:
+        try:
+            topics = [t.name for t in store.list()
+                      if getattr(t, "engine_version", "") == "quad_step_v1"]
+        except Exception:  # noqa: BLE001  # noqa: swallow（列 Topic 失败时返回空，下一拍重试）
+            return []
+    results: list[dict] = []
+    for name in topics:
+        pending = list_requests(store, name, status="pending")
+        for row in pending[:max(0, int(limit))]:
+            rid = str(row.get("request_id") or "")
+            if not rid:
+                continue
+            try:
+                out = resolve_request(store, name, rid, llm=llm, who=who)
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（单条请求失败不阻断其余轮询）
+                out = {"ok": False, "status": "poll_error",
+                       "error": f"{type(exc).__name__}: {exc}"[:300]}
+            results.append({"topic": name, "request_id": rid, **out})
+    return results
+
+
 __all__ = [
     "GOVERNANCE_ACTIONS", "FINAL_ACTIONS", "request_review", "list_requests",
     "budget_circuit_open", "escalation_material", "handle_escalation",
-    "resolve_request",
+    "resolve_request", "poll_pending_requests",
 ]

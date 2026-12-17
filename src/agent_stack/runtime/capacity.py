@@ -44,7 +44,7 @@ __all__ = ["plan", "describe", "plan_parallelism", "cpu_percent",
            "topic_target", "wave_target", "session_budget",
            "acquire_session_slot", "release_session_slot",
            "active_sessions", "admission_snapshot", "api_pressure",
-           "set_api_pressure_reader",
+           "psi_pressure", "set_api_pressure_reader",
            "priority_scope", "current_priority",
            "PRIORITY_TASK", "PRIORITY_UNIT", "PRIORITY_TOPIC",
            "CAPACITY_DEFERRED_RC"]
@@ -443,6 +443,15 @@ def cpu_percent(interval: float = 0.15) -> PR.CpuReading:
     return reading
 
 
+def psi_pressure():
+    """Linux PSI 可选只读压力；非 Linux/无 PSI 内核返回 known=False 并降级。"""
+    try:
+        return PR.psi_pressure()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（PSI 采集失败降级为现有内存/CPU 指标）
+        return PR.PsiReading(source="psi_error",
+                             reason=f"{type(exc).__name__}: {exc}")
+
+
 def system_slots(requested: int, *, cpu: float | None = None,
                  avail_mb: int | None = None, active: int | None = None,
                  cap: int | None = None) -> tuple[int, str]:
@@ -552,9 +561,24 @@ def system_slots(requested: int, *, cpu: float | None = None,
     n = min(requested, remaining)
     if not mem_known:
         n = min(n, UNKNOWN_MAX_NEW)
+    psi_note = ""
+    try:
+        psi = psi_pressure()
+        if psi.known and psi.high:
+            # 高压力（memory full/ some 或 cpu some 高）时优先压低低优先级
+            # （其他 Topic / 后台 RSI）会话槽；高优先级 task/unit 仍可受限放行。
+            if current_priority() >= PRIORITY_TOPIC:
+                return 0, (f"PSI 高压（mem={max(psi.memory_full or 0.0, psi.memory_some or 0.0):.0f}, "
+                           f"cpu={psi.cpu_some or 0.0:.0f}）→ 压低低优先级"
+                           f"（其他 Topic/后台）会话槽，维持当前 {active} 路")
+            n = min(n, 1) if active > 0 else n
+            psi_note = (f"｜PSI 高压（mem={max(psi.memory_full or 0.0, psi.memory_some or 0.0):.0f}, "
+                        f"cpu={psi.cpu_some or 0.0:.0f}）→ 高优先级受限放行 {n} 路")
+    except Exception:  # noqa: BLE001  # noqa: swallow（PSI 不可用时静默降级为现有内存/CPU 指标）
+        psi_note = ""
     return n, (f"{budget}｜活跃 {active}｜剩余 {remaining}｜"
                f"CPU {cpu_value:.0f}%＜{CPU_LIMIT_PCT:.0f}% → 放行 {n} 路"
-               f"{unknown_suffix}")
+               f"{psi_note}{unknown_suffix}")
 
 
 def topic_target(requested: int, *, cpu: float | None = None,

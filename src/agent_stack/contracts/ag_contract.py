@@ -1075,6 +1075,54 @@ def apply_contract_cr(contract: dict, cr: dict) -> dict:
     return out
 
 
+def validate_contract_update(base: dict, updated: dict) -> list[str]:
+    """ContractCR 升版前的确定性相容性门禁；空 = 允许自动升版。
+
+    规则：
+      1. 身份三元组（provider/consumer/interface_name）不可变更；
+      2. 版本号必须严格递增；
+      3. 若带结构化 spec（interface/artifact/check）必须过 validate_spec；
+      4. 若新旧均含 interface/spec，按 compat(base, updated) 验证向后相容；
+      5. 若带 assumes/guarantees，按 AGContract 方向做 compat(base, updated)；
+      6. fields 若为列表，必须是字符串且不得删除旧必填字段（只允许新增/保留）。
+    """
+    bad: list[str] = []
+    if not isinstance(base, dict) or not isinstance(updated, dict):
+        return ["contract.shape_invalid"]
+    for key in ("provider_id", "consumer_id", "interface_name"):
+        old, new = str(base.get(key) or ""), str(updated.get(key) or "")
+        if not new:
+            bad.append(f"contract.missing_{key}")
+        elif old and old != new:
+            bad.append(f"contract.identity_changed:{key}:{old}->{new}")
+    old_v = contract_version_number(base.get("version", 1)) or 1
+    new_v = contract_version_number(updated.get("version", 1)) or 0
+    if new_v <= old_v:
+        bad.append(f"contract.version_not_incremented:{old_v}->{new_v}")
+    for key in ("interface", "artifact", "check", "spec"):
+        spec = updated.get(key)
+        if isinstance(spec, dict):
+            bad.extend(_prefixed(validate_spec(spec), f"contract.{key}"))
+    base_if = base.get("interface") if isinstance(base.get("interface"), dict) else None
+    new_if = updated.get("interface") if isinstance(updated.get("interface"), dict) else None
+    if base_if is not None and new_if is not None:
+        bad.extend(_prefixed(compat(base_if, new_if), "contract.interface_incompatible"))
+    if ("assumes" in updated or "guarantees" in updated) and (
+            "assumes" in base or "guarantees" in base):
+        bad.extend(_prefixed(compat(base, updated), "contract.incompatible"))
+    old_fields = base.get("fields")
+    new_fields = updated.get("fields")
+    if new_fields is not None:
+        if not isinstance(new_fields, list) or any(
+                not isinstance(x, str) or not x.strip() for x in new_fields):
+            bad.append("contract.fields_invalid")
+        elif isinstance(old_fields, list):
+            missing = sorted({str(x) for x in old_fields} - {str(x) for x in new_fields})
+            if missing:
+                bad.append(f"contract.fields_removed:{missing}")
+    return bad
+
+
 __all__ = [
     "DEFAULT_MAX_DEPTH", "ARTIFACT_KINDS", "ARTIFACT_FORMATS",
     "SKELETON_SCOPES", "CONTRACT_STATUSES",
@@ -1082,5 +1130,5 @@ __all__ = [
     "key_dir_name", "parse_type", "evidence_payload", "compute_evidence_sha256",
     "InterfaceSpec", "ArtifactSpec", "CheckSpec", "AGContract", "SkeletonSpec",
     "validate_spec", "compat", "validate_contract_cr", "apply_contract_cr",
-    "contract_version_number",
+    "contract_version_number", "validate_contract_update",
 ]

@@ -73,6 +73,38 @@ class QuadArtifactTests(unittest.TestCase):
             self.assertEqual(out["results"][0]["source_unit"], "u1")
             self.assertTrue((topic / "transcripts" / "archive-search.jsonl").is_file())
 
+    def test_index_unit_tree_covers_details_manifest_contracts_and_audits(self):
+        with tempfile.TemporaryDirectory(prefix="quad-tree-index-") as tmp:
+            topic = Path(tmp)
+            base = topic / "nodes" / "u1"
+            (base / "forward_out" / "details").mkdir(parents=True)
+            (base / "reverse_out").mkdir(parents=True)
+            (base / "contracts").mkdir(parents=True)
+            (base / "private").mkdir(parents=True)
+            (base / "forward_out" / "details" / "design.md").write_text(
+                "鉴权令牌刷新采用双令牌轮换设计。", encoding="utf-8")
+            (base / "reverse_out" / "manifest.md").write_text(
+                "交付清单：auth 模块与 refresh_token 接口。", encoding="utf-8")
+            (base / "contracts" / "current.json").write_text(
+                '{"contracts":[{"interface_name":"auth_token"}]}', encoding="utf-8")
+            (base / "private" / "draft.md").write_text(
+                "私有草稿不应进入索引：鉴权令牌刷新", encoding="utf-8")
+            refs = QA.index_unit_tree(topic, "u1")
+            uris = {r["uri"] for r in refs}
+            self.assertIn("topic-artifact:u1/forward_out/details/design.md", uris)
+            self.assertIn("topic-artifact:u1/reverse_out/manifest.md", uris)
+            self.assertIn("topic-artifact:u1/contracts/current.json", uris)
+            self.assertFalse(any("private/" in u for u in uris), uris)
+            found = QA.search_archive(topic, "鉴权令牌刷新", top_k=5)
+            self.assertTrue(any("forward_out/details/design.md" in r["uri"]
+                                for r in found["results"]), found)
+            detail = QA.inspect_artifact(topic, "u1",
+                                         "forward_out/details/design.md",
+                                         "核对令牌刷新设计")
+            self.assertIn("双令牌轮换", detail["content"])
+            audit = (topic / "transcripts" / "inspect.jsonl").read_text(encoding="utf-8")
+            self.assertIn("核对令牌刷新设计", audit)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

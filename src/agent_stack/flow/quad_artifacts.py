@@ -45,14 +45,29 @@ def _connect(topic_dir: Path) -> sqlite3.Connection:
     return db
 
 
-def index_file(topic_dir: Path, unit_id: str, path: Path, *, kind: str) -> dict:
-    """Index one allowlisted completed Unit report/evidence/summary file."""
+_INDEX_KINDS = frozenset({
+    "report", "evidence", "summary", "manifest", "details", "contracts",
+})
+_MAX_INDEX_BYTES = 400_000
+
+
+def _index_uri(topic_dir: Path, unit_id: str, path: Path) -> str:
+    """保持旧 phase3 report/evidence URI 兼容，其余按 Unit 内相对路径唯一化。"""
     path = Path(path)
-    if path.name not in _ALLOWED_INDEX_NAMES or kind not in {"report", "evidence"}:
-        raise ValueError("only report.md/evidence.json/summary.md/manifest.md can enter the artifact index")
-    body = path.read_text(encoding="utf-8", errors="replace")[:100_000]
+    try:
+        base = (Path(topic_dir) / "nodes" / str(unit_id)).resolve()
+        rel = path.resolve().relative_to(base).as_posix()
+    except (OSError, ValueError):
+        rel = path.name
+    if rel in {"phase3_aggregated/report.md", "phase3_aggregated/evidence.json"}:
+        return f"topic-artifact:{unit_id}/{path.name}"
+    return f"topic-artifact:{unit_id}/{rel}"
+
+
+def _index_body(topic_dir: Path, unit_id: str, uri: str, kind: str,
+                body: str) -> dict:
+    body = str(body or "")[:_MAX_INDEX_BYTES]
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    uri = f"topic-artifact:{unit_id}/{path.name}"
     db = _connect(topic_dir)
     try:
         with db:
@@ -63,6 +78,100 @@ def index_file(topic_dir: Path, unit_id: str, path: Path, *, kind: str) -> dict:
     finally:
         db.close()
     return {"uri": uri, "sha256": digest, "kind": kind, "source_unit": unit_id}
+
+
+def _curated_path(path: Path) -> bool:
+    parts = {p.lower() for p in path.parts}
+    name = path.name.lower()
+    if name in _ALLOWED_INDEX_NAMES:
+        return True
+    if name == "current.json" and "contracts" in parts:
+        return True
+    if path.suffix.lower() not in {".md", ".json"}:
+        return False
+    return ("forward_out" in parts and "details" in parts) or (
+        "reverse_out" in parts and "artifacts" in parts)
+
+
+def index_file(topic_dir: Path, unit_id: str, path: Path, *, kind: str) -> dict:
+    """Index one allowlisted Unit report/evidence/summary/details/contract file."""
+    path = Path(path)
+    if not _curated_path(path) or kind not in _INDEX_KINDS:
+        raise ValueError("only report.md/evidence.json/summary.md/manifest.md "
+                         "and curated forward_out/details|reverse_out|contracts files "
+                         "can enter the artifact index")
+    if path.suffix.lower() in {".md", ".json", ".txt"}:
+        raw = path.read_bytes()[:_MAX_INDEX_BYTES]
+        if b"\x00" in raw[:4096]:
+            raise ValueError("binary file cannot enter the artifact index")
+        body = raw.decode("utf-8", errors="replace")
+    else:
+        raise ValueError("only text artifacts can enter the artifact index")
+    uri = _index_uri(Path(topic_dir), unit_id, path)
+    return _index_body(Path(topic_dir), unit_id, uri, kind, body)
+
+
+def index_unit_tree(topic_dir: Path | str, unit_id: str) -> list[dict]:
+    """增量索引一个 Unit 的 forward_out/reverse_out/contracts 与旧 phase3 产物。
+
+    安全边界：只扫描白名单目录；排除 private/、会话转录、.git、密钥、超大二进制。
+    """
+    topic = Path(topic_dir)
+    uid = str(unit_id or "").strip()
+    if not uid or not _UNIT_ID.fullmatch(uid):
+        return []
+    base = (topic / "nodes" / uid).resolve()
+    if not base.is_dir():
+        return []
+    candidates: list[tuple[Path, str]] = []
+    for rel, kind in (
+            ("forward_out/summary.md", "summary"),
+            ("reverse_out/manifest.md", "manifest"),
+            ("contracts/current.json", "contracts"),
+            ("phase3_aggregated/report.md", "report"),
+            ("phase3_aggregated/evidence.json", "evidence")):
+        candidates.append((base / rel, kind))
+    for sub, kind in (("forward_out/details", "details"),
+                      ("reverse_out/artifacts", "details")):
+        directory = base / sub
+        if directory.is_dir():
+            for path in sorted(directory.rglob("*")):
+                if path.is_file() and path.suffix.lower() in {".md", ".json"}:
+                    candidates.append((path, kind))
+    refs: list[dict] = []
+    for path, kind in candidates:
+        try:
+            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(base) or not resolved.is_file():
+                continue
+            if resolved.stat().st_size > _MAX_INDEX_BYTES:
+                continue
+            if resolved.stat().st_nlink != 1:
+                continue
+            raw = resolved.read_bytes()
+            if b"\x00" in raw[:4096]:
+                continue
+            body = raw.decode("utf-8", errors="replace")
+            uri = _index_uri(topic, uid, resolved)
+            refs.append(_index_body(topic, uid, uri, kind, body))
+        except (OSError, ValueError):  # noqa: swallow（单个文件不可读/不安全时跳过，其余照索引）
+            continue
+    return refs
+
+
+def index_topic_tree(topic_dir: Path | str) -> list[dict]:
+    """扫描整个 Topic 的 Unit 目录做增量 FTS5 索引。"""
+    topic = Path(topic_dir)
+    nodes = topic / "nodes"
+    if not nodes.is_dir():
+        return []
+    out: list[dict] = []
+    for directory in sorted(p for p in nodes.iterdir() if p.is_dir()):
+        if _UNIT_ID.fullmatch(directory.name):
+            out.extend(index_unit_tree(topic, directory.name))
+    return out
 
 
 def retrieve(topic_dir: Path, query: str, *, top_k: int = 4,
@@ -195,4 +304,5 @@ def search_archive(topic_dir: Path | str, query: str, *, top_k: int = 6,
             "audit_ref": audit_ref}
 
 
-__all__ = ["index_file", "retrieve", "inspect_artifact", "search_archive"]
+__all__ = ["index_file", "index_unit_tree", "index_topic_tree", "retrieve",
+           "inspect_artifact", "search_archive"]

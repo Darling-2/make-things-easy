@@ -721,6 +721,15 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     from agent_stack.agents.manager import Manager, to_findings
 
     log = log or (lambda m: None)
+    # 先消费树外治理待审请求（升级/僵局/打回触顶），再跑常规流程体检。
+    governed = []
+    try:
+        from agent_stack.flow import quad_governance as QG
+        governed = QG.poll_pending_requests(store, limit=3, who="topic-manager")
+        if governed:
+            log(f"  · 树外治理待审请求处理 {len(governed)} 条")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断体检）
+        log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
     log("  · 管理者体检…")
     rep = Manager().review_flow(material=digest(store), cwd=_stack(),
                                 store=store, log=log)
@@ -742,7 +751,8 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     log(f"  · 管理者结论={rep.get('verdict')}，新增提议 {len(added)} 条")
     return {"kind": "manager", "verdict": rep.get("verdict"),
             "problems": rep.get("problems") or [],
-            "proposals": added, "model": rep.get("_model", "")}
+            "proposals": added, "model": rep.get("_model", ""),
+            "governance": governed}
 
 
 def note_explorer_proposals(props: list[dict], *, log=None) -> int:
@@ -1421,6 +1431,20 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                 return rt
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动重试坏了不该拖死整条自主线，下一轮再来）
             log(f"  ! 自动重试失败：{type(exc).__name__}: {exc}")
+
+        # 树外治理待审请求轮询：不依赖 2h 巡检节律，每轮自主先消费。
+        try:
+            from agent_stack.flow import quad_governance as QG
+            governed = QG.poll_pending_requests(store, limit=2, who="autonomy")
+            if governed:
+                st = load_state()
+                st["last_at"] = now()
+                st["last_kind"] = "governance"
+                st["last_result"] = f"治理请求 {len(governed)} 条"
+                _save(st)
+                return {"kind": "governance", "results": governed}
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断自主线）
+            log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
 
         idle, why = _idle(store, cfg)
         if not idle and not force:

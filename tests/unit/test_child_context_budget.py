@@ -52,6 +52,48 @@ def main() -> int:
         zero = CB.bounded_child_results(rows, max_chars=0)
         check("零预算不丢节点", len(zero) == len(rows))
         check("零预算摘要为空", all(x["summary"] == "" for x in zero))
+
+        # 动态预算：按模型窗口比例 min(window*0.15, soft_cap)，不再固定 2400。
+        budget = CB.dynamic_max_chars(soft_cap=12000)
+        check("动态预算在软上限内", 256 <= budget <= 12000, str(budget))
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ctx-vis-") as tmp:
+            topic = Path(tmp)
+            for uid, zone, name, body in (
+                    ("root", "forward_out", "summary.md", "根正向摘要"),
+                    ("parent", "forward_out", "summary.md", "父正向摘要"),
+                    ("child", "forward_out", "summary.md", "子正向摘要"),
+                    ("child", "reverse_out", "manifest.md", "子反向清单"),
+                    ("parent", "forward_out/details", "research.md", "父深层调研"),
+                    ("child", "reverse_out/artifacts", "src.py", "print('x')")):
+                path = topic / "nodes" / uid / zone / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+            fwd = CB.assemble_visibility(topic, unit_id="leaf",
+                                         ancestors=["parent", "root"],
+                                         parent_id="parent", phase="forward",
+                                         max_chars=4000)
+            fwd_text = CB.render_visibility(fwd)
+            check("正向可见含祖先摘要", "父正向摘要" in fwd_text and "根正向摘要" in fwd_text)
+            check("正向不可见子节点", "子正向摘要" not in fwd_text)
+            check("Tier 2 推荐清单含祖先 details",
+                  "node:parent/forward_out/details/research.md" in fwd["recommended_files"])
+            check("Tier 3 提示含 search_archive/inspect_artifact",
+                  "search_archive" in fwd_text and "inspect_artifact" in fwd_text)
+            rev = CB.assemble_visibility(topic, unit_id="parent",
+                                         ancestors=["root"], children=["child"],
+                                         parent_id="root", phase="reverse",
+                                         max_chars=4000)
+            rev_text = CB.render_visibility(rev)
+            check("反向可见含自身与直接子摘要",
+                  "父正向摘要" in rev_text and "子正向摘要" in rev_text
+                  and "子反向清单" in rev_text)
+            check("Tier 2 推荐清单含子节点 artifacts",
+                  "node:child/reverse_out/artifacts/src.py" in rev["recommended_files"])
+            zones = CB.ensure_unit_zones(topic, "leaf")
+            check("三分区目录齐全",
+                  all((zones[z]).is_dir() for z in ("private", "forward_out",
+                                                    "reverse_out", "contracts")))
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

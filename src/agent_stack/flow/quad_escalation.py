@@ -105,6 +105,20 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
         "event": "unit.escalated", "escalation_id": esc_id,
         "cause": cause, "gate": label, "failed_from_phase": failed_from,
     })
+    # 失败升级直接路由给树外 Topic Manager（无人值守自动治理闭环）。
+    try:
+        from agent_stack.flow import quad_governance as QG
+        QG.request_review(
+            ctx.topics, ctx.topic, fresh.unit_id, kind="escalation",
+            ticket={"escalation_id": esc_id, "cause": cause, "gate": label,
+                    "failed_from_phase": failed_from},
+            reason=str(reason or "")[:500],
+            request_id=f"escalation-{esc_id}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（路由失败不破坏升级记录本身）
+        ctx.store.append_event(fresh.unit_id, {
+            "event": "unit.manager.routed_failed",
+            "escalation_id": esc_id,
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
     return failed, saved
 
 

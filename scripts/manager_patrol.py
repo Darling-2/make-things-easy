@@ -62,10 +62,11 @@ PATROL_DIR = LIFE / "patrol"
 STACK = Path(__file__).resolve().parent.parent
 
 #: 动作上限——巡检是纠偏不是接管，一轮改太多说明该升级而不是继续改
-CAPS = {"retry": 2, "intervene": 2, "escalate": 2}
+CAPS = {"retry": 2, "intervene": 2, "escalate": 2, "govern": 2}
 #: 异常最小年龄（小时）：比这新的异常可能是引擎正在处理，抢跑会重复派发
 MIN_AGE_H = {"never_dispatched": 2.0, "closed_unfinished": 1.0,
-             "stale_running": 3.0, "stalled_burnout": 2.0}
+             "stale_running": 3.0, "stalled_burnout": 2.0,
+             "quad_escalation": 0.0}
 
 
 def _rounds_of(w) -> int:
@@ -179,7 +180,31 @@ def scan(store: TopicStore) -> list[dict]:
                     "age_h": round(_age_h(t.updated_at), 1),
                 })
 
-    # ⑤ 转人工积压：needs-human 里躺了 48h+ 的（走 StatePort 行级读）
+        # ⑤ Quad 失败升级：等待树外 Topic Manager 自动治理裁决
+        if getattr(t, "engine_version", "") == "quad_step_v1":
+            try:
+                from agent_stack.store.quad import QuadStore
+                qs = QuadStore(store, t.name)
+                for unit in qs.list():
+                    for record in qs.list_escalations(unit.unit_id):
+                        if record.get("status") != "open":
+                            continue
+                        esc_age = _age_h(record.get("created_at"))
+                        out.append({
+                            "signal": "quad_escalation", "topic": t.name,
+                            "ws": [unit.unit_id], "unit_id": unit.unit_id,
+                            "escalation_id": record.get("escalation_id"),
+                            "detail": (f"Unit {unit.unit_id} 失败升级 "
+                                       f"{record.get('escalation_id')} "
+                                       f"cause={record.get('cause')} "
+                                       f"gate={record.get('gate')} "
+                                       f"reason={str(record.get('reason') or '')[:120]}"),
+                            "age_h": round(esc_age, 2),
+                        })
+            except Exception:  # noqa: swallow（Quad 账本读不到：这一信号跳过，其余照扫）
+                pass
+
+    # ⑥ 转人工积压：needs-human 里躺了 48h+ 的（走 StatePort 行级读）
     if (LIFE / "needs-human.jsonl").exists():
         try:
             for row in PSTATE.JsonState(LIFE).read_lines(
@@ -218,9 +243,12 @@ def report_text(anoms: list[dict]) -> str:
                  f"age={a['age_h']}h — {a['detail']}")
     L.append("")
     L.append("你是管理者。对每条异常输出一个决策，严格 JSON 数组（不要多余文字）：")
-    L.append('[{"topic":"...","ws":["..."],"action":"retry|intervene|escalate|watch",'
-             '"prompt":"interven 时给执行者的一句话指导，其余留空","why":"一句话理由"}]')
-    L.append("规则：action 必须是四个之一；有把握自动修的才 retry/intervene；"
+    L.append('[{"topic":"...","ws":["..."],"action":"retry|intervene|govern|escalate|watch",'
+             '"prompt":"interven/govern 时给执行者的一句话指导，其余留空",'
+             '"why":"一句话理由"}]')
+    L.append("规则：action 必须是五个之一；有把握自动修的才 retry/intervene；"
+             "quad_escalation 用 govern 交给树外 Topic Manager 自动治理"
+             "（注入约束/局部剪枝重拆/改粒度/接口拍板），仅在无解或预算熔断时停机上报；"
              "当前不该动的 watch。escalate **只用于需要用户授权的步骤**"
              "（上传视频/对外发布/花钱/动账号），其余异常一律不许交人——"
              "修不了就 watch 留证。一次最多 3 条非 watch 决策。"
@@ -264,7 +292,7 @@ def decide(text: str) -> list[dict]:
     data = json.loads(raw[a:b + 1])
     if not isinstance(data, list):
         raise RuntimeError("决策不是数组")
-    legal = {"retry", "intervene", "escalate", "watch"}
+    legal = {"retry", "intervene", "escalate", "watch", "govern"}
     return [d for d in data if isinstance(d, dict) and d.get("action") in legal
             and d.get("topic")]
 
@@ -273,7 +301,7 @@ def execute(decisions: list[dict], store: TopicStore, *,
             exec_ok: bool = True) -> list[dict]:
     """程序执行白名单动作。每类有上限；每动作在对应 topic 留痕。"""
     rows: list[dict] = []
-    used: dict[str, int] = {"retry": 0, "intervene": 0, "escalate": 0}
+    used: dict[str, int] = {"retry": 0, "intervene": 0, "escalate": 0, "govern": 0}
     rows_by_name = {t.name: t for t in store.list()}
     for d in decisions:
         act = str(d.get("action") or "")
@@ -284,7 +312,7 @@ def execute(decisions: list[dict], store: TopicStore, *,
                "why": why, "done": False, "note": ""}
 
         # ── 硬边界（拒绝不计上限）────────────────────────────
-        if act not in ("retry", "intervene", "escalate", "watch"):
+        if act not in ("retry", "intervene", "escalate", "watch", "govern"):
             row["note"] = "非法动作"
         elif t is None:
             row["note"] = "topic 不存在"
@@ -295,6 +323,10 @@ def execute(decisions: list[dict], store: TopicStore, *,
         elif act == "watch":
             row["done"] = True
             row["note"] = "记录在案，不动手"
+        elif act == "govern" and getattr(t, "engine_version", "") != "quad_step_v1":
+            row["action"] = "watch"
+            row["done"] = True
+            row["note"] = "非 Quad Topic 不走树外治理，降级 watch"
         elif act == "escalate" and not _is_auth(why + " " + name):
             # 授权闸（2026-11-07 口径）：唯一合法的"等人"是等授权。
             # 非授权类异常交人=把自动能做的事推给人——降级为记录在案。
@@ -328,6 +360,17 @@ def execute(decisions: list[dict], store: TopicStore, *,
                               "target": target}, who="manager-patrol")
                 row["done"] = bool(r.get("ok"))
                 row["note"] = str(r.get("why") or r.get("error") or "已介入")[:120]
+            elif act == "govern":
+                from agent_stack.flow import quad_governance as QG
+                unit_id = str(d.get("unit_id") or (d.get("ws") or [""])[0] or "")
+                escalation_id = str(d.get("escalation_id") or "")
+                decision = None
+                if isinstance(d.get("governance"), dict):
+                    decision = d["governance"]
+                r = QG.handle_escalation(store, name, unit_id, escalation_id,
+                                         decision=decision, who="manager-patrol")
+                row["done"] = bool(r.get("ok"))
+                row["note"] = str(r.get("status") or r.get("error") or "")[:120]
             elif act == "escalate":
                 from agent_stack.store.outbox import Outbox
                 files = [p for w in store.load_workstreams(name) if w.ok

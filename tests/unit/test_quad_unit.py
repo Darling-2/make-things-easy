@@ -1547,15 +1547,19 @@ class QuadStepTests(unittest.TestCase):
         self.assertIn("u1a1", goals)
         self.assertEqual(goals["u1a1"].phase, "COMPLETED")
 
-    def test_committed_stray_file_is_rejected_before_merge(self):
+    def test_committed_stray_file_is_accepted_optimistically(self):
+        """write_set 降级为软指引：越界改动被真实记录并纳入交付清单，不再硬拒绝。"""
         from agent_stack.flow.quad_runner import run_once
         name = self.topic()
         result = run_once(name, topics=self.store,
                           ctx=self.context(name, stray=True), max_steps=30)
-        self.assertEqual(result["outcome"], "FAILED")
-        root = self.QuadStore(self.store, name).load("root")
-        self.assertIn("写集外文件", root.failure_reason)
-        self.assertFalse((self.store.dir(name) / "workspace" / "extra.txt").exists())
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        ws = self.store.dir(name) / "workspace"
+        self.assertTrue((ws / "extra.txt").is_file())
+        node = self.store.dir(name) / "nodes" / "root"
+        manifest = json.loads(
+            (node / "phase3_aggregated" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("extra.txt", [x["path"] for x in manifest["files"]])
 
     def test_runner_drives_quad_root_to_closed(self):
         from agent_stack.flow import quad_runner, runner
@@ -1876,6 +1880,94 @@ class QuadStepTests(unittest.TestCase):
             res2 = QR.run_once(name2, topics=self.store, ctx=ctx2, max_steps=10)
         self.assertEqual(res2["steps"], 1, f"容量闸暂缓仍空转：{res2['steps']}")
         self.assertEqual(self.store.load(name2).phase, "running")
+
+
+    def test_direct_execution_mode_skips_c2_c3(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        name = self.topic()
+        gates = []
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                return {"execution_mode": "direct", "mode": "executing", "tasks": [
+                    {"id": "build", "kind": "executor", "purpose": "build",
+                     "goal": "root", "deliverable": "root.txt",
+                     "write_set": ["root.txt"],
+                     "verify_commands": ["test -s root.txt"]}]}
+            return {"subdivide": False, "reason": "leaf", "children": []}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "executor":
+                (cwd / "root.txt").write_text("root\n", encoding="utf-8")
+            return 0, "DONE"
+
+        def checker(material, **kw):
+            gates.append(kw.get("gate"))
+            return {"verdict": "pass", "reasons": []}
+
+        ctx = QuadContext(self.store, name, "root", llm, session, checker,
+                          max_check_rounds=2, max_units=10, max_depth=2)
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        self.assertEqual(gates, ["plan", "macro", "final"])
+        self.assertEqual(self.QuadStore(self.store, name).load("root").execution_mode,
+                         "direct")
+
+    def test_forward_only_container_generates_reverse_executor(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        name = self.topic()
+
+        def llm(prompt, *, kind="", **kw):
+            goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+            if kind == "plan":
+                if goal == "root":
+                    # 正向只规划探索任务；反向整合 executor 等子节点交付后再生成。
+                    return {"mode": "executing", "tasks": [
+                        {"id": "research", "kind": "explorer", "purpose": "discover",
+                         "goal": "root-research", "deliverable": "notes.md",
+                         "write_set": ["root.research.md"], "verify_commands": []}]}
+                return {"mode": "executing", "tasks": [
+                    {"id": "research", "kind": "explorer", "purpose": "discover",
+                     "goal": goal + "-research", "deliverable": "notes.md",
+                     "write_set": [goal + ".research.md"], "verify_commands": []},
+                    {"id": "build", "kind": "executor", "purpose": "build",
+                     "goal": goal, "deliverable": goal + ".txt",
+                     "write_set": [goal + ".txt"],
+                     "verify_commands": ["test -s " + goal + ".txt"]}]}
+            if goal == "root":
+                return _tree([_child("u1"), _child("u2")], reason="split")
+            return {"subdivide": False, "reason": "leaf", "children": []}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                m = re.search(r"允许写集：\[(.*?)\]", prompt)
+                for rel in (re.findall(r"'([^']+)'", m.group(1)) if m else []):
+                    (cwd / rel).write_text("research\n", encoding="utf-8")
+            elif role == "executor":
+                if "反向整合" in prompt:
+                    target = cwd / "reverse" / "root" / "integration.md"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("integration\n", encoding="utf-8")
+                else:
+                    goal = re.search(r"本任务：(\S+)", prompt).group(1)
+                    (cwd / (goal + ".txt")).write_text(goal + "\n", encoding="utf-8")
+            elif role == "assembler":
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = QuadContext(self.store, name, "root", llm, session,
+                          self.checker_factory(), max_check_rounds=2,
+                          max_units=10, max_depth=2)
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=100)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        plan = json.loads((self.store.dir(name) / "nodes" / "root"
+                           / "phase1_plan.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(t.get("id") == "reverse-integrate"
+                            for t in plan["tasks"]), plan)
+        self.assertTrue((self.store.dir(name) / "workspace" / "reverse" / "root"
+                         / "integration.md").is_file())
 
 
 if __name__ == "__main__":

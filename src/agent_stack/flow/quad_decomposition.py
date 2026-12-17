@@ -146,11 +146,13 @@ def _unique_nonempty(rows: list[dict], key: str, label: str) -> tuple[list[str],
 
 def tree_problems(decision: dict, *, parent_goal: str = "",
                   existing_unit_ids: set[str] | None = None,
-                  allowed_unit_ids: set[str] | None = None) -> list[str]:
+                  allowed_unit_ids: set[str] | None = None,
+                  warnings: list[str] | None = None) -> list[str]:
     """C4 细分决策的确定性契约。返回问题列表；空列表 = 结构上可落地。
 
     只检查“声明是否完整、互相引用是否成立”；某个子目标是否真的必要、
     aspect 是否覆盖充分，交给 C4 Checker 判断。
+    字段长度 / JSON 体积等“官僚上限”降级为 warnings（仅记录，不打回）。
 
     `existing_unit_ids`：本 Topic 已有的 Unit ID，用来拦子单元重名。
     `allowed_unit_ids`：跨父级依赖允许引用的 Unit ID（不含祖先/失败/退役）。
@@ -159,15 +161,19 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
     if not tree_schema_active(decision):
         return []
     bad: list[str] = []
+    soft: list[str] = warnings if warnings is not None else []
+
+    def warn(message: str) -> None:
+        soft.append(message)
+
     reason = _text(decision.get("reason"))
     if not reason:
         bad.append("C4 决策缺 reason：必须说明为什么拆 / 转执行 / 收尾")
     elif len(reason) > MAX_REASON:
-        bad.append(f"C4 reason 超过 {MAX_REASON} 字符，请收敛成可执行的短句")
+        warn(f"C4 reason 超过 {MAX_REASON} 字符（建议收敛，不阻塞）")
     size = len(json.dumps(decision, ensure_ascii=False, sort_keys=True))
     if size > MAX_TREE_JSON:
-        bad.append(f"C4 决策 JSON 超过 {MAX_TREE_JSON} 字符（当前 {size}）；"
-                   "长材料放文件，决策只保留结构化字段")
+        warn(f"C4 决策 JSON 超过 {MAX_TREE_JSON} 字符（当前 {size}）；建议长材料放文件")
     if not _flag(decision.get("subdivide")):
         return bad
 
@@ -204,13 +210,13 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
         goal = _text(child.get("goal"))
         if not goal:
             bad.append(f"{label} 缺 goal")
-        elif len(goal) > MAX_GOAL:
-            bad.append(f"{label} 的 goal 超过 {MAX_GOAL} 字符，请收敛")
         elif goal == _text(parent_goal):
             bad.append(f"{label} 的 goal 与父目标完全相同，没有产生分解")
         elif goal in goals:
             bad.append(f"子目标重复：{goal}")
         else:
+            if len(goal) > MAX_GOAL:
+                warn(f"{label} 的 goal 超过 {MAX_GOAL} 字符（建议收敛，不阻塞）")
             goals.append(goal)
         kind = _text(child.get("kind")).lower()
         if kind not in CHILD_KINDS:
@@ -221,12 +227,12 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
         if not deliverable:
             bad.append(f"{label} 缺 deliverable（这一块最终可检查的产物）")
         elif len(deliverable) > MAX_DELIVERABLE:
-            bad.append(f"{label} 的 deliverable 超过 {MAX_DELIVERABLE} 字符，请收敛")
+            warn(f"{label} 的 deliverable 超过 {MAX_DELIVERABLE} 字符（建议收敛，不阻塞）")
         acceptance = _text(child.get("acceptance"))
         if not acceptance:
             bad.append(f"{label} 缺 acceptance（可观察的验收方式）")
         elif len(acceptance) > MAX_ACCEPTANCE:
-            bad.append(f"{label} 的 acceptance 超过 {MAX_ACCEPTANCE} 字符，请收敛")
+            warn(f"{label} 的 acceptance 超过 {MAX_ACCEPTANCE} 字符（建议收敛，不阻塞）")
         raw_deps = child.get("depends_on")
         if raw_deps is None:
             deps = []
@@ -273,6 +279,70 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
             elif (allowed_unit_ids is not None
                   and dep not in sibling_refs and dep not in allowed):
                 bad.append(f"{label} 的依赖不存在或不可引用：{dep}")
+
+    # 兄弟接口契约区（v1）与跨深度早发布承诺（可选）。
+    known_refs = set(sibling_refs) | {label for label in deps_by_child}
+    export_keys: dict[str, str] = {}
+    for i, child in enumerate(children, 1):
+        if not isinstance(child, dict):
+            continue
+        label = _text(child.get("name")) or f"第 {i} 个子单元"
+        exports = child.get("exports")
+        if exports is not None:
+            if not isinstance(exports, list):
+                bad.append(f"{label} 的 exports 必须是数组")
+            else:
+                for j, item in enumerate(exports, 1):
+                    if not isinstance(item, dict):
+                        bad.append(f"{label} 的 exports 第 {j} 项必须是对象")
+                        continue
+                    key = _text(item.get("key"))
+                    if not key or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", key):
+                        bad.append(f"{label} 的 exports 第 {j} 项 key 非法：{key!r}")
+                    elif key in export_keys:
+                        bad.append(f"export key 重复：{key}（{export_keys[key]} 与 {label}）")
+                    else:
+                        export_keys[key] = label
+        consume = child.get("consume_exports")
+        if consume is not None:
+            if not isinstance(consume, list):
+                bad.append(f"{label} 的 consume_exports 必须是数组")
+            else:
+                for j, item in enumerate(consume, 1):
+                    if not isinstance(item, dict):
+                        bad.append(f"{label} 的 consume_exports 第 {j} 项必须是对象")
+                        continue
+                    key = _text(item.get("key"))
+                    src = _text(item.get("from"))
+                    if not key:
+                        bad.append(f"{label} 的 consume_exports 第 {j} 项缺 key")
+                    if not src or src not in known_refs:
+                        bad.append(f"{label} 的 consume_exports 第 {j} 项 from 不存在：{src!r}")
+                    elif src in (own_refs.get(label) or {label}):
+                        bad.append(f"{label} 不允许消费自己的导出：{key}")
+    raw_contracts = decision.get("contracts")
+    if raw_contracts is not None:
+        if not isinstance(raw_contracts, list):
+            bad.append("C4 决策的 contracts 必须是数组")
+        else:
+            seen_contracts: set[tuple] = set()
+            for i, item in enumerate(raw_contracts, 1):
+                if not isinstance(item, dict):
+                    bad.append(f"contracts 第 {i} 项必须是对象")
+                    continue
+                provider = _text(item.get("provider_id"))
+                consumer = _text(item.get("consumer_id"))
+                iface = _text(item.get("interface_name"))
+                if not provider or provider not in known_refs:
+                    bad.append(f"contracts 第 {i} 项 provider_id 不存在：{provider!r}")
+                if not consumer or consumer not in known_refs:
+                    bad.append(f"contracts 第 {i} 项 consumer_id 不存在：{consumer!r}")
+                if not iface:
+                    bad.append(f"contracts 第 {i} 项缺 interface_name")
+                triple = (provider, consumer, iface)
+                if triple in seen_contracts:
+                    bad.append(f"contracts 第 {i} 项重复：{provider}->{consumer}:{iface}")
+                seen_contracts.add(triple)
 
     # 兄弟依赖环：A 等 B、B 等 A。create_children 会做全图环检测，
     # 但规划期发现可以带反馈重拆，而不是硬失败。
@@ -337,7 +407,7 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
         if not question:
             bad.append(f"{label} 缺 question（这个方面要回答/准备什么）")
         elif len(question) > MAX_QUESTION:
-            bad.append(f"{label} 的 question 超过 {MAX_QUESTION} 字符，请收敛")
+            warn(f"{label} 的 question 超过 {MAX_QUESTION} 字符（建议收敛，不阻塞）")
         status = _text(aspect.get("status")).lower()
         if status not in ASPECT_STATUSES:
             bad.append(f"{label} 的 status={status!r} 不在 {sorted(ASPECT_STATUSES)}")
@@ -345,7 +415,7 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
         owner = _text(aspect.get("owner"))
         evidence = _text(aspect.get("evidence"))
         if len(evidence) > MAX_EVIDENCE:
-            bad.append(f"{label} 的 evidence 超过 {MAX_EVIDENCE} 字符，请收敛")
+            warn(f"{label} 的 evidence 超过 {MAX_EVIDENCE} 字符（建议收敛，不阻塞）")
         if status == "covered_by_child":
             if not owner:
                 bad.append(f"{label} 标为 covered_by_child 但缺 owner")
@@ -416,15 +486,19 @@ def _independence_pairs(tasks: list[dict]) -> list[tuple[str, str]]:
     return pairs
 
 
-def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
-    """C1 计划的结构契约。只在新 schema 的计划上启用。"""
+def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]]:
+    """C1 计划的硬问题与软提示（warnings）。"""
     if not micro_schema_active(plan):
-        return []
+        return [], []
     bad: list[str] = []
+    soft: list[str] = []
+
+    def warn(message: str) -> None:
+        soft.append(message)
+
     size = len(json.dumps(plan, ensure_ascii=False, sort_keys=True))
     if size > MAX_PLAN_JSON:
-        bad.append(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；"
-                   "长材料放 write_set 文件，计划只保留结构化字段")
+        warn(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；建议长材料放文件")
     if "verify_timeout_s" in plan:
         raw_timeout = plan.get("verify_timeout_s")
         try:
@@ -436,6 +510,7 @@ def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
             bad.append(f"verify_timeout_s 必须是 {MIN_VERIFY_TIMEOUT}.."
                        f"{MAX_VERIFY_TIMEOUT} 的整数")
     by_id = {task["id"]: task for task in tasks}
+    from agent_stack.flow.unit_tasks import task_track
 
     for task in tasks:
         tid = task["id"]
@@ -449,27 +524,43 @@ def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
         if not deliverable:
             bad.append(f"{tid} 缺 deliverable（本 task 最终可检查的产物）")
         elif len(deliverable) > MAX_TASK_DELIVERABLE:
-            bad.append(f"{tid} 的 deliverable 超过 {MAX_TASK_DELIVERABLE} 字符，请收敛")
+            warn(f"{tid} 的 deliverable 超过 {MAX_TASK_DELIVERABLE} 字符（建议收敛，不阻塞）")
         if not task.get("write_set"):
-            bad.append(f"{tid} 缺 write_set（交付/证据必须落盘才能进 manifest）")
+            # write_set 降级为软分工建议：允许空，仅提示减少冲突概率。
+            warn(f"{tid} 未声明 write_set（软指引；不阻塞，冲突由乐观合并处理）")
+        track = task_track(task)
+        given = [str(c).strip() for c in (task.get("verify_commands") or [])
+                 if str(c).strip()]
+        rubric = [str(r).strip() for r in (task.get("rubric") or []) if str(r).strip()]
         if task["kind"] == "executor":
             from agent_stack.flow import plan_check as PC
-            given = [str(c).strip() for c in (task.get("verify_commands") or [])
-                     if str(c).strip()]
-            if not given:
-                bad.append(f"{tid} 缺 verify_commands（executor 必须声明至少一条"
-                           "可执行、能失败的验收命令；不能只靠执行者自述）")
+            if track == "command":
+                if not given:
+                    bad.append(f"{tid} 缺 verify_commands（代码/工程类 executor 必须声明"
+                               "至少一条可执行、能失败的验收命令；不能只靠执行者自述）")
+                else:
+                    # 非空只是形状。恒真命令（echo/true/`|| echo` 兜底）、占位 URL、
+                    # 语法坏掉的 python -c 都不能作为验收证据；Quad 路径不过
+                    # ensure_verify，这里是唯一的确定性拦截点。
+                    for c in given:
+                        why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
+                               or PC._malformed_verify(c))
+                        if why:
+                            bad.append(f"{tid} 的 verify_commands 有一条无效命令"
+                                       f"（{why}）：{c[:80]!r}；要能失败、非占位、"
+                                       "语法可解析的验收命令")
             else:
-                # 非空只是形状。恒真命令（echo/true/`|| echo` 兜底）、占位 URL、
-                # 语法坏掉的 python -c 都不能作为验收证据；Quad 路径不过
-                # ensure_verify，这里是唯一的确定性拦截点。
-                for c in given:
-                    why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
-                           or PC._malformed_verify(c))
-                    if why:
-                        bad.append(f"{tid} 的 verify_commands 有一条无效命令"
-                                   f"（{why}）：{c[:80]!r}；要能失败、非占位、"
-                                   "语法可解析的验收命令")
+                if not rubric and not given:
+                    bad.append(f"{tid} 缺 rubric（调研/设计/文档类 executor 用结构化"
+                               "证据核验清单；不再要求无意义的 grep 命令）")
+        elif given:
+            from agent_stack.flow import plan_check as PC
+            for c in given:
+                why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
+                       or PC._malformed_verify(c))
+                if why:
+                    bad.append(f"{tid} 的 verify_commands 有一条无效命令"
+                               f"（{why}）：{c[:80]!r}")
 
     unknowns = plan.get("unknowns")
     if unknowns is not None:
@@ -491,7 +582,7 @@ def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
                 if not question:
                     bad.append(f"未知项 {uid} 缺 question")
                 elif len(question) > MAX_UNKNOWN_QUESTION:
-                    bad.append(f"未知项 {uid} 的 question 超过 {MAX_UNKNOWN_QUESTION} 字符")
+                    warn(f"未知项 {uid} 的 question 超过 {MAX_UNKNOWN_QUESTION} 字符（不阻塞）")
                 area = _text(item.get("area")).lower()
                 if area and area not in UNKNOWN_AREAS:
                     bad.append(f"未知项 {uid} 的 area={area!r} 不在词表")
@@ -512,12 +603,18 @@ def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
     enabled, _cap = plan_parallelism(plan)
     parallel_cfg = plan.get("parallelism")
     parallel_cfg = parallel_cfg if isinstance(parallel_cfg, dict) else {}
-    raw_cap = plan.get("max_parallel", parallel_cfg.get("max", 1))
+    explicit_parallel = ("parallel_enabled" in plan) or ("enabled" in parallel_cfg)
+    raw_cap = plan.get("max_parallel",
+                       parallel_cfg.get("max", 8 if enabled else 1))
     try:
         cap_value = int(raw_cap)
     except (TypeError, ValueError):
         cap_value = 0
     pairs = _independence_pairs(tasks)
+
+    def _parallel(task: dict) -> bool:
+        return _flag(task.get("parallel", True))
+
     if enabled:
         if isinstance(raw_cap, bool) or not 1 <= cap_value <= 8:
             bad.append("max_parallel 必须是 1..8 的整数")
@@ -525,21 +622,51 @@ def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
             bad.append("parallel_enabled=true 但 max_parallel<2")
         parallel_reason = _text(plan.get("parallel_reason"))
         if not parallel_reason:
-            bad.append("声明并行但缺 parallel_reason：写清哪两个 task 真正可并行、收益是什么")
+            warn("声明并行但缺 parallel_reason（软提示：建议写清可并行收益）")
         elif len(parallel_reason) > MAX_PARALLEL_REASON:
-            bad.append(f"parallel_reason 超过 {MAX_PARALLEL_REASON} 字符，请收敛")
+            warn(f"parallel_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
         marked = [(a, b) for a, b in pairs
-                  if by_id[a].get("parallel") and by_id[b].get("parallel")]
-        if not marked:
+                  if _parallel(by_id[a]) and _parallel(by_id[b])]
+        if not marked and explicit_parallel:
             bad.append("声明并行但没有两个写集不相交、互不依赖且标记 parallel 的 task")
+        elif not marked and pairs:
+            serial_reason = _text(plan.get("serial_reason"))
+            if not serial_reason:
+                warn("存在可并行的 task 但未写 serial_reason（软提示，不阻塞；"
+                     f"例如：{pairs[:3]}）")
+            elif len(serial_reason) > MAX_PARALLEL_REASON:
+                warn(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
     elif pairs:
         serial_reason = _text(plan.get("serial_reason"))
         if not serial_reason:
-            bad.append("存在可并行的 task，但没有 serial_reason；不要无理由串行，"
-                       f"例如：{pairs[:3]}")
+            warn("存在可并行的 task 但未写 serial_reason（软提示，不阻塞；"
+                 f"例如：{pairs[:3]}）")
         elif len(serial_reason) > MAX_PARALLEL_REASON:
-            bad.append(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符，请收敛")
+            warn(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
+    return bad, soft
+
+
+def micro_problems(plan: dict, tasks: list[dict], *,
+                   warnings: list[str] | None = None) -> list[str]:
+    """C1 计划的结构硬契约；官僚字段与长度上限进入 warnings 不打回。"""
+    bad, soft = _micro_analysis(plan, tasks)
+    if warnings is not None:
+        warnings.extend(soft)
     return bad
+
+
+def micro_warnings(plan: dict, tasks: list[dict]) -> list[str]:
+    """C1 计划的软提示（字段长度、缺失理由等），仅记录日志。"""
+    _bad, soft = _micro_analysis(plan, tasks)
+    return soft
+
+
+def tree_warnings(decision: dict, **kwargs) -> list[str]:
+    """C4 决策的软提示（字段长度 / JSON 体积）。"""
+    soft: list[str] = []
+    kwargs.pop("warnings", None)
+    tree_problems(decision, warnings=soft, **kwargs)
+    return soft
 
 
 __all__ = [
@@ -548,4 +675,5 @@ __all__ = [
     "EXECUTOR_PURPOSES", "UNKNOWN_AREAS", "PLAN_MAX_TOKENS", "TREE_MAX_TOKENS",
     "MAX_CHILDREN", "MAX_ASPECTS", "MAX_TREE_JSON", "MAX_PLAN_JSON",
     "tree_schema_active", "micro_schema_active", "tree_problems", "micro_problems",
+    "micro_warnings", "tree_warnings",
 ]

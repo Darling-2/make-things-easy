@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from agent_stack.flow.unit_tasks import (TaskPlanError, normalize_plan,
                                          plan_parallelism, plan_verify_timeout,
-                                         ready_wave)
+                                         ready_wave, normalize_execution_mode)
 
 
 def task(i, *, kind="executor", deps=None, writes=None, parallel=True):
@@ -106,6 +106,38 @@ def test_verify_timeout_normalization():
     assert plan_verify_timeout({"verify_timeout_s": 10}) == 60
     assert plan_verify_timeout({"verify_timeout_s": "9999"}) == 1200
     assert plan_verify_timeout({"verify_timeout_s": True}) == 120
+
+
+def test_forward_only_plan_without_executor_is_allowed():
+    rows = normalize_plan({"tasks": [
+        task("probe", kind="explorer", writes=["notes.md"])]})
+    assert [t["kind"] for t in rows] == ["explorer"]
+    assert rows[0]["parallel"] is True
+
+
+def test_ready_wave_defaults_to_parallel_and_explorers_run_together():
+    rows = normalize_plan({"tasks": [
+        task("e1", kind="explorer", writes=["same.md"]),
+        task("e2", kind="explorer", writes=["same.md"]),
+        task("x", kind="executor", writes=["same.py"]),
+        task("y", kind="executor", writes=["same.py"]),
+    ]})
+    enabled, cap = plan_parallelism({})
+    assert enabled is True and cap >= 2
+    assert [x["id"] for x in ready_wave(rows, kind="explorer", completed=set())] == ["e1", "e2"]
+    # 写集重叠的执行任务仍按软分工串行提示（单 wave 先取一个）。
+    assert [x["id"] for x in ready_wave(rows, kind="executor", completed=set(),
+                                        parallel_enabled=True, max_parallel=4)] == ["x"]
+
+
+def test_execution_mode_normalization_three_tiers():
+    executor = [task("build", kind="executor", writes=["out.txt"])]
+    explorer = [task("probe", kind="explorer", writes=["notes.md"])]
+    assert normalize_execution_mode({"execution_mode": "full"}, executor) == "full"
+    assert normalize_execution_mode({"fast_path": True}, executor) == "direct"
+    assert normalize_execution_mode({}, executor) == "direct"
+    assert normalize_execution_mode({"execution_mode": "direct"}, explorer) == "standard"
+    assert normalize_execution_mode({}, explorer + executor) == "standard"
 
 
 if __name__ == "__main__":

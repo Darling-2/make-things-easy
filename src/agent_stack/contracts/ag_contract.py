@@ -1001,11 +1001,86 @@ def _compat_artifact(a: dict, g: dict) -> list[str]:
     return out
 
 
+# ── 兄弟接口契约变更请求（ContractCR）────────────────────────────────
+CR_DIFF_KEYS = frozenset(("set", "remove", "contract", "note"))
+
+
+def contract_version_number(version) -> int:
+    """把版本号归一成正整数（'1' / 1 / 'v2' 都接受；非法返回 0）。"""
+    if isinstance(version, bool):
+        return 0
+    raw = str(version if version is not None else "").strip().lower()
+    if raw.startswith("v"):
+        raw = raw[1:]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def validate_contract_cr(cr: dict) -> list[str]:
+    """校验子 Unit 提交的 ContractCR（diff + 理由）结构；fail-closed。"""
+    if not isinstance(cr, dict):
+        return ["contract_cr 必须是对象"]
+    bad: list[str] = []
+    for key in ("provider_id", "consumer_id", "interface_name"):
+        value = cr.get(key)
+        if not isinstance(value, str) or not value.strip():
+            bad.append(f"contract_cr 缺 {key}")
+    if not isinstance(cr.get("reason"), str) or not cr["reason"].strip():
+        bad.append("contract_cr 缺 reason（为什么需要改接口）")
+    diff = cr.get("diff")
+    if not isinstance(diff, dict) or not diff:
+        bad.append("contract_cr 缺非空 diff")
+    else:
+        unknown = sorted(set(diff) - CR_DIFF_KEYS)
+        if unknown:
+            bad.append(f"contract_cr diff 含未知键：{unknown}")
+        if "set" in diff and not isinstance(diff["set"], dict):
+            bad.append("contract_cr diff.set 必须是对象")
+        if "contract" in diff and not isinstance(diff["contract"], dict):
+            bad.append("contract_cr diff.contract 必须是对象")
+    base = contract_version_number(cr.get("base_version", 1))
+    if base <= 0:
+        bad.append("contract_cr base_version 必须是正整数")
+    affected = cr.get("affected_units")
+    if affected is not None and (
+            not isinstance(affected, list)
+            or any(not isinstance(x, str) or not x.strip() for x in affected)):
+        bad.append("contract_cr affected_units 必须是字符串列表")
+    return bad
+
+
+def apply_contract_cr(contract: dict, cr: dict) -> dict:
+    """把 ContractCR 的 diff 应用到契约并递增版本号（纯函数）。"""
+    out = dict(contract or {})
+    diff = cr.get("diff") if isinstance(cr, dict) else {}
+    diff = diff if isinstance(diff, dict) else {}
+    if isinstance(diff.get("contract"), dict):
+        out.update(diff["contract"])
+    if isinstance(diff.get("set"), dict):
+        out.update(diff["set"])
+    for key in diff.get("remove") or []:
+        out.pop(str(key), None)
+    out["provider_id"] = str(cr.get("provider_id") or out.get("provider_id") or "")
+    out["consumer_id"] = str(cr.get("consumer_id") or out.get("consumer_id") or "")
+    out["interface_name"] = str(cr.get("interface_name") or out.get("interface_name") or "")
+    out["key"] = contract_key(out["provider_id"], out["consumer_id"],
+                              out["interface_name"])
+    base = contract_version_number(out.get("version", 1)) or 1
+    out["version"] = str(base + 1)
+    if "evidence_sha256" in out:
+        out["evidence_sha256"] = compute_evidence_sha256(out)
+    return out
+
+
 __all__ = [
     "DEFAULT_MAX_DEPTH", "ARTIFACT_KINDS", "ARTIFACT_FORMATS",
     "SKELETON_SCOPES", "CONTRACT_STATUSES",
     "canonical_json", "sha256_hex", "contract_key", "key_display",
     "key_dir_name", "parse_type", "evidence_payload", "compute_evidence_sha256",
     "InterfaceSpec", "ArtifactSpec", "CheckSpec", "AGContract", "SkeletonSpec",
-    "validate_spec", "compat",
+    "validate_spec", "compat", "validate_contract_cr", "apply_contract_cr",
+    "contract_version_number",
 ]

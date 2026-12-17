@@ -52,14 +52,27 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   `unit_kind=container`、`total_units`、`terminal_outcome`。
 - **Unit 九态**：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING →
   MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`。
-  C1 微观计划；C2 只判**前期探索**；E1 判执行产物；C3 聚合；C4 只判“继续拆/转执行/收尾”；
-  F1 是**根节点交付前唯一一次独立终审**。每个 Unit 的 C1 必须同时规划 explorer 和
-  executor：父 Unit 在子 Unit 完成后运行自己的 executor，读取子交付并产出父级
-  集成/交付文件，不只做转发。失败/返工有结构化缺陷与轮次上限。
-- **隔离与并行**：一个 Topic 一个项目级工作区（`<topics>/<topic>/workspace`），
-  不再给每个 Unit/task 开 worktree。写会话按 `write_set` 加路径锁：**写集不相交的
-  task/Unit 真正并行，相交的才排队**；快照读取独占工作区。不同 Topic 有独立工作区
-  和锁目录，互不影响。规划/审查等 read-only 阶段始终可并行。
+  C1 微观计划（正向允许只规划 explorer；父级反向整合 executor 在子 Unit 交付后按
+  真实产出动态生成）；C2 只判**前期探索**；E1 判执行产物；C3 聚合；C4 只判
+  “继续拆/转执行/收尾”；F1 是**根节点交付前唯一一次独立终审**。`QuadUnit.execution_mode`
+  支持 `direct`（单会话探+写+自测，跳过 C2/C3 冗余审查，只留客观校验）/`standard`/`full`；
+  C1/C4 的字段长度与 `serial_reason`/`parallel_reason` 为软提示 warnings，不打回重写；
+  代码/工程类走 `verify_commands`，调研/设计/文档类走结构化 `rubric`。失败/返工有
+  结构化缺陷与轮次上限；任意层父级通过 `quad_rework.reject_child` 严格逐层打回
+  **直接子节点**（禁止跨层穿透，深层目标逐层传导），同指纹/超次触顶时安全点暂停并
+  唤醒树外 Topic Manager（连续两次相同 `error_fingerprint` 即软挂起分支），不直接判整棵树死刑。
+- **隔离与并行**：一个 Topic 一个项目级工作区（`<topics>/<topic>/workspace`）。
+  同阶段无依赖 task **默认并行**（真实并发度由 capacity 准入控制）；写集 `write_set`
+  降级为**软分工建议**，并行波内每个 task 使用轻量临时 worktree/分支乐观并发，合并阶段
+  先确定性 git merge，无冲突直接过并记录真实变更清单，真撞车由单元内汇总 Agent 解决。
+  不同 Topic 有独立工作区和锁目录，互不影响。规划/审查等 read-only 阶段始终可并行。
+- **可见性与契约**：Unit 目录三分区 `private/`（永不对外）、`forward_out/`（summary +
+  details）、`reverse_out/`（manifest + artifacts），父节点持有 `contracts/` 兄弟接口契约；
+  `context_budget` 按当前模型窗口动态比例装配三层递进摄入（Tier 1 常驻摘要/契约、Tier 2
+  强相关文件推荐清单、Tier 3 全树只读可寻址 + 全局 FTS5 `search_archive` 与带审计的
+  `inspect_artifact` 逃生舱），硬编码 2400 已废弃。ContractCR 正向协商上限 2 轮，
+  升级到 v2 只精准刷新绑定旧版本的受影响分支；跨深度依赖支持 LCA 的
+  `contracts/exports/<key>` 契约级提前发布（READY 即可提前消费）。
 - **动态预算**：`unit.dynamic_budget=true` 时 `max_total_units=0` 由 Topic 的真实
   calls/tokens/时长推导；`max_depth=0` 不设固定树深。拆分要求至少 2 个可独立交付的
   子目标，并检查剩余 Unit 预算。父等子、子等叔、叔等父都是等待边，创建时检查隐式环。
@@ -73,7 +86,12 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   同 Unit task > 同 Topic Unit > 其他 Topic。
   `session_budget` / `acquire_session_slot` 是原子执行点。
 - **依赖**：`depends_on` 可引用本 Topic 已存在的 Unit（跨父级）；未知 ID、祖先、
-  失败/退役 Unit、自依赖与环全部 fail-closed。
+  失败/退役 Unit、自依赖与环全部 fail-closed。跨深度依赖可配合 `contracts/exports`
+  做契约级提前发布：承诺接口验绿即 READY，消费分支不必死等整棵子树。
+- **树外治理**：Quad 失败升级/契约僵局/打回触顶路由给树外 Topic Manager
+  （`flow/quad_governance.py` + `agents/manager.py`），经 `quad_intervention` 安全点
+  指令队列自动执行 `inject_directive` / `prune_and_replan` / `force_split` / `force_merge` /
+  `arbitrate_contract`；仅无解或全局预算熔断时停机上报。
 - **交付**：根 Unit 终态时 `deliverables.collect` 收口到 `~/deliverables/<topic>/`，
   从各 Unit 的 `phase3_aggregated/manifest.json` 收产物到 `files/units/<unit_id>/...`；
   外部来源同时写 `delivery-outbox`，按 `reply_to` 供原会话取回。
@@ -184,7 +202,7 @@ systemd、Hermes/Gateway 生产联调仍须在 Linux / Pi 上复跑。非 Linux 
 
 ## 9. 当前主要缺口（2026-12-11）
 
-- F1 已支持通过 `target_unit` 定向重开**单个已完成叶子**：祖先与传递依赖下游进入同一 epoch/CAS 闭包，受影响容器等待并重新整合孩子，旧聚合/task/子交付上下文按请求归档并清除；部分提交冲突会显式失败升级，不会静默放弃剩余闭包。任意阶段/多目标/直接指定容器目标的自由跨 Unit 路由仍未实现，非法目标走现有升级。
+- 逐层打回已泛化为任意层父级 `reject_child(parent, direct_child, ticket)`：只允许打回直接子节点，深层目标逐层传导；祖先与传递依赖下游进入同一 epoch/CAS 闭包，受影响容器等待并重新整合孩子，旧聚合/task/子交付上下文按请求归档并清除；同错误指纹/打回超次触顶时安全点暂停并交 Topic Manager 裁决；部分提交冲突显式失败升级，不会静默放弃剩余闭包。多目标自由路由仍走现有升级。
 - C1/C2/E1/C3/C4/F1 仍共用 checker 接口，角色/模型隔离不足；跨家族盲审默认关闭
   （`unit.require_independent_checker=false`），恢复前只能靠“控制面独立调用”保证流程分离。
 - `write_set` 是提交/合并闸，不是运行期文件系统 ACL。

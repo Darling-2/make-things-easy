@@ -239,14 +239,14 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_process_port.py` | ports.process 跨平台原语：判活、终止子进程、负载形态、磁盘余量 |
 | `test_promotion.py` | 叶子提升 fail-closed |
 | `test_proposal_lineage.py` | 提案血统账幂等 |
-| `test_quad_artifacts.py` | SQLite FTS 工件检索 |
+| `test_quad_artifacts.py` | SQLite FTS 工件检索与带审计的 inspect_artifact 逃生舱 |
 | `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
-| `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：未知项、并行串行理由、孤儿分支、验收责任 |
+| `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：双轨验收、软提示 warnings、孤儿分支、验收责任、兄弟契约与早发布声明 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
-| `test_quad_targeted_rework.py` | F1→已完成叶子的 target_unit 校验、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
-| `test_quad_intervention.py` | Quad 干预安全点/归档/级联 |
+| `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
+| `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |
 | `test_quad_sandbox.py` | Quad OS 隔离 fail-closed |
-| `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/损坏计划与决策恢复/已建子树恢复/执行后再拆闸 |
+| `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/direct 快车道/反向整合动态生成/乐观并发/损坏计划与决策恢复/已建子树恢复/执行后再拆闸 |
 | `test_quad_drafts.py` | Quad 控制台真实 JS 函数：草稿/选区/焦点/滚动、Unit 隔离与发送清理 |
 | `test_react_baseline.py` | 单 agent 外部基线 |
 | `test_rebuttal.py` | 申辩通道与强制裁决 |

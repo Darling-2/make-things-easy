@@ -911,5 +911,96 @@ class QuadInterventionTests(unittest.TestCase):
         self.assertIn(":e1:executor", observed["session"][1])
 
 
+    def test_governance_inject_directive_and_prune_replan(self):
+        from agent_stack.flow import quad_governance as QG
+        self.executing()
+        self.plan()
+        QI.submit_governance(self.store, "qi", "root", "inject_directive",
+                             {"instruction": "必须补充证据"}, request_id="gov-inj")
+        results = QI.apply_pending_governance(self.store, "qi")
+        self.assertTrue(any(r["status"] == "applied" for r in results), results)
+        root = self.qs.load("root")
+        directives = root.inherit_context.get("governance_directives") or []
+        self.assertTrue(any("必须补充证据" in str(x.get("instruction"))
+                            for x in directives), directives)
+        QI.submit_governance(self.store, "qi", "root", "prune_and_replan",
+                             {"instruction": "剪枝后重拆"}, request_id="gov-prune")
+        QI.apply_pending_governance(self.store, "qi")
+        fresh = self.qs.load("root")
+        self.assertEqual(fresh.phase, QuadPhase.MICRO_PLANNING.value)
+        self.assertEqual(fresh.epoch, 1)
+        self.assertTrue(QG.list_requests(self.store, "qi") == [])
+
+    def test_escalation_routes_to_manager_and_auto_governs(self):
+        from types import SimpleNamespace
+        from agent_stack.flow import quad_escalation as QE
+        from agent_stack.flow import quad_governance as QG
+        from agent_stack.agents.manager import parse_governance_decision
+        u = self.qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        u = self.qs.update("root", expected_rev=u.rev, rounds={"C1": 2})
+        ctx = SimpleNamespace(store=self.qs, topics=self.store, topic="qi",
+                              max_check_rounds=2)
+        failed, record = QE.exhausted(
+            ctx, u, label="C1", reason="C1 exhausted",
+            verdict={"verdict": "reject", "reasons": ["bad"]})
+        pending = QG.list_requests(self.store, "qi", status="pending")
+        self.assertTrue(any(r.get("kind") == "escalation" for r in pending), pending)
+        out = QG.handle_escalation(
+            self.store, "qi", "root", record["escalation_id"],
+            decision={"action": "inject_directive", "reason": "补证据",
+                      "instruction": "先补失败路径测试"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["status"], "governance_queued")
+        self.assertEqual(self.qs.load("root").phase, QuadPhase.MICRO_PLANNING.value)
+        QI.apply_pending_governance(self.store, "qi")
+        root = self.qs.load("root")
+        self.assertTrue(any("先补失败路径测试" in str(x.get("instruction"))
+                            for x in (root.inherit_context.get("governance_directives") or [])))
+        self.assertEqual(parse_governance_decision(
+            '{"action":"force_split","reason":"r","split":{"parts":2}}')["action"],
+            "force_split")
+        self.assertEqual(parse_governance_decision({"action": "bogus"})["action"], "")
+
+    def test_contracts_cr_bump_refreshes_only_bound_branch_and_early_publish(self):
+        from agent_stack.flow import quad_contracts as QC
+        made = self.qs.create_children("root", [
+            {"unit_id": "a", "name": "a", "goal": "A"},
+            {"unit_id": "b", "name": "b", "goal": "B"},
+            {"unit_id": "c", "name": "c", "goal": "C"},
+        ])
+        decision = {
+            "contracts": [{"provider_id": "a", "consumer_id": "b",
+                           "interface_name": "api"}],
+        }
+        specs = [
+            {"name": "a", "unit_id": "a", "exports": [{"key": "api"}]},
+            {"name": "b", "unit_id": "b",
+             "consume_exports": [{"from": "a", "key": "api"}]},
+            {"name": "c", "unit_id": "c"},
+        ]
+        QC.finalize_contracts(self.qs, "root", decision, specs, made)
+        bundle = self.qs.read_contract_bundle("root")
+        self.assertEqual(bundle["version"], 1)
+        b = self.qs.load("b")
+        self.assertEqual(b.inherit_context["export_deps"],
+                         [{"from": "a", "key": "api"}])
+        cr = QC.submit_contract_cr(self.qs, "a", {
+            "provider_id": "a", "consumer_id": "b", "interface_name": "api",
+            "base_version": 1, "reason": "补充字段",
+            "diff": {"set": {"fields": ["x"]}}, "cr_id": "cr-1"})
+        self.assertEqual(cr["status"], "reviewing")
+        for uid in cr["affected_units"]:
+            self.qs.record_cr_review("root", "cr-1", uid, "approve", "ok")
+        resolved = QC.process_contract_crs(self.qs, "root")
+        self.assertTrue(any(r.get("status") == "applied" for r in resolved), resolved)
+        self.assertEqual(self.qs.read_contract_bundle("root")["version"], 2)
+        self.assertEqual(self.qs.load("a").epoch, 1)
+        self.assertEqual(self.qs.load("b").epoch, 1)
+        self.assertEqual(self.qs.load("c").epoch, 0)
+        self.qs.publish_export("a", "api", {"ok": True}, consumer_ids=["b"])
+        self.assertIsNotNone(QC.export_dep_satisfied(self.qs, self.qs.load("b"), "a"))
+        self.assertIsNotNone(self.qs.export_ready("a", "api", "b"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

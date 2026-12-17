@@ -114,7 +114,7 @@ class TargetedReworkTests(unittest.TestCase):
     def test_invalid_targets_do_not_change_any_unit(self):
         self.tree()
         before = {u.unit_id: (u.rev, u.epoch, u.phase) for u in self.qs.list()}
-        cases = ["missing", "parent", "root"]
+        cases = ["missing", "root"]
         for target in cases:
             with self.subTest(target=target), self.assertRaises(QR.TargetedReworkError):
                 self.plan(target)
@@ -419,6 +419,53 @@ class TargetedReworkTests(unittest.TestCase):
                               .read_text(encoding="utf-8"))
             self.assertEqual(runs["tasks"]["build"]["status"], "completed")
             self.assertEqual(runs["tasks"]["build"]["commit"], "new")
+
+    def test_reject_child_strict_direct_and_deep_cascade(self):
+        self.tree()
+        # 跨层穿透物理禁止：root 不能直接打回孙子 target。
+        with self.assertRaises(QR.TargetedReworkError):
+            QR.reject_child(self.qs, "root", "target",
+                            {"reason": "cross-layer", "defects": []})
+        # 深层目标由 root 打回直接子 parent，逐层传导到 target。
+        out = QR.reject_child(
+            self.qs, "root", "parent",
+            {"target_unit": "target", "reason": "deep defect",
+             "defects": [{"where": "a.txt", "what": "bad", "fix": "fix"}]},
+            request_id="req-deep")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self.qs.load("target").phase, QuadPhase.EXECUTING.value)
+        self.assertEqual(self.qs.load("parent").phase,
+                         QuadPhase.WAITING_CHILDREN.value)
+        self.assertEqual(self.qs.load("root").phase,
+                         QuadPhase.WAITING_CHILDREN.value)
+        self.assertEqual(self.qs.load("sibling").phase, QuadPhase.COMPLETED.value)
+        self.assertEqual(self.qs.load("sibling").epoch, 0)
+        journal = json.loads(QR._journal_path(self.qs, "req-deep").read_text())
+        self.assertEqual(len(journal["reject_chain"]), 2)
+        self.assertEqual(journal["reject_chain"][0],
+                         {"parent_id": "root", "child_id": "parent"})
+        self.assertEqual(journal["reject_chain"][1],
+                         {"parent_id": "parent", "child_id": "target"})
+
+    def test_reject_child_bounded_loop_escalates_to_manager(self):
+        self.tree()
+        ticket = {"reason": "same failure", "defects": [{"what": "bad"}]}
+        first = QR.reject_child(self.qs, "parent", "target", ticket)
+        self.assertTrue(first["ok"], first)
+        # 模拟新一轮交付完成：受影响闭包都回到 COMPLETED 后再次打回。
+        for unit in self.qs.list():
+            if unit.phase != QuadPhase.COMPLETED.value:
+                self.qs._write(type(unit).from_dict(
+                    {**unit.to_dict(), "phase": QuadPhase.COMPLETED.value}))
+        # 连续两次相同错误指纹即触顶：软挂起分支并上报 Topic Manager。
+        second = QR.reject_child(self.qs, "parent", "target", ticket)
+        self.assertFalse(second["ok"])
+        self.assertTrue(second["escalated"])
+        self.assertIn("连续相同错误指纹", second["reason"])
+        from agent_stack.flow import quad_governance as QG
+        pending = QG.list_requests(self.topics, self.name, status="pending")
+        self.assertTrue(any(r.get("kind") == "reject_limit" for r in pending),
+                        pending)
 
     def test_legacy_units_plan_default_kind_is_invalidated(self):
         self.tree()

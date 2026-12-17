@@ -1,19 +1,33 @@
-"""父级上下文预算：把子 Unit 交付压成有界摘要 + 工件引用。
+"""上下文预算与双向精确可见性装配。
 
-子交付报告本身可以很长，但父级真正需要的是"结论 + 可回查的引用"。
-全量报告留在子节点 `phase3_aggregated/report.md`，进入父级上下文的只有
-固定预算内的摘要与工件引用。预算是硬上限：先压摘要，仍超就逐步压元数据，
-宁可少写几个字段，也不让上下文字符数随子节点数量线性膨胀。
+默认只把干净的策展摘要（forward_out/summary.md、reverse_out/manifest.md）
+喂给模型以保 Attention；深层明细留在只读路径，需要时由审计逃生舱
+（quad_artifacts.inspect_artifact / retrieve）按需查阅并记入审计。
+
+预算不再硬编码 2400 字符：按当前分配模型窗口的动态比例
+``min(model_window_chars * 0.15, soft_cap)`` 计算，模型窗口越大可用预算越大。
 """
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
+#: 兼容旧调用方的名字；默认预算现在由模型窗口动态推导，不再固定 2400。
 DEFAULT_MAX_CHARS = 2400
-PER_CHILD_MAX = 500
+LEGACY_PER_CHILD_MAX = 500
+PER_CHILD_MAX = LEGACY_PER_CHILD_MAX
 GOAL_MAX = 120
 ENV_MAX_CHARS = "AGENT_STACK_CHILD_CONTEXT_MAX_CHARS"
+ENV_WINDOW_CHARS = "AGENT_STACK_MODEL_WINDOW_CHARS"
+ENV_SOFT_CAP = "AGENT_STACK_CHILD_CONTEXT_SOFT_CAP"
+ENV_MODEL = "AGENT_STACK_CHILD_CONTEXT_MODEL"
+
+#: 动态预算比例与软上限（字符）。软上限仍可由环境变量覆盖。
+WINDOW_RATIO = 0.15
+DEFAULT_SOFT_CAP = 12000
+#: 粗略换算：1 token ≈ 4 字符（只用于预算推导，不参与计费）。
+CHARS_PER_TOKEN = 4
 
 
 def _clip(text: str, limit: int) -> str:
@@ -21,6 +35,42 @@ def _clip(text: str, limit: int) -> str:
     if limit <= 0:
         return ""
     return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
+
+
+def model_window_tokens() -> int:
+    """当前分配模型的上下文窗口（token）。读面板/环境，失败回退 131072。"""
+    try:
+        from agent_stack.agents import context as CTX
+        return max(1024, int(CTX.tracker().window or CTX.DEFAULT_WINDOW))
+    except Exception:  # noqa: BLE001  # noqa: swallow（预算推导失败回退默认窗口）
+        return 131072
+
+
+def model_window_chars(model: str = "") -> int:
+    """当前分配模型窗口折算成字符数；环境变量可显式注入（测试/特殊模型）。"""
+    raw = os.environ.get(ENV_WINDOW_CHARS)
+    if raw:
+        try:
+            return max(1024, int(raw))
+        except (TypeError, ValueError):  # noqa: swallow（环境变量写坏时回退面板窗口）
+            pass
+    # 若配置了具体模型的窗口表，可在此扩展；当前使用统一面板窗口。
+    _ = model
+    return max(1024, model_window_tokens() * CHARS_PER_TOKEN)
+
+
+def dynamic_max_chars(model: str = "", *, soft_cap: int | None = None,
+                      ratio: float = WINDOW_RATIO) -> int:
+    """按模型窗口动态计算子交付摘要总预算：min(window*ratio, soft_cap)。"""
+    if soft_cap is None:
+        raw = os.environ.get(ENV_SOFT_CAP)
+        try:
+            soft_cap = int(raw) if raw else DEFAULT_SOFT_CAP
+        except (TypeError, ValueError):
+            soft_cap = DEFAULT_SOFT_CAP
+    soft_cap = max(256, int(soft_cap))
+    window = model_window_chars(model)
+    return max(256, min(int(window * max(0.01, float(ratio))), soft_cap))
 
 
 def _shape(row: dict, goal_max: int, artifacts_max: int | None,
@@ -46,21 +96,32 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
 
 def bounded_child_results(results: list[dict], *,
                           max_chars: int | None = None,
-                          per_child_max: int = PER_CHILD_MAX) -> list[dict]:
+                          per_child_max: int | None = None,
+                          model: str = "") -> list[dict]:
     """返回可安全放进父级 prompt 的子交付摘要。
 
     保留每个子节点的身份与（预算内的）工件引用；只压缩 summary 和元数据。
     全量内容由调用方写到 `child_deliverables.json`，并在上下文中给出 ref。
-    `max_chars` 缺省读 `AGENT_STACK_CHILD_CONTEXT_MAX_CHARS`，再缺省 2400。
+    `max_chars` 缺省读 `AGENT_STACK_CHILD_CONTEXT_MAX_CHARS`，再缺省按当前
+    模型窗口动态推导（min(window*0.15, soft_cap)）。
     """
     if max_chars is None:
-        try:
-            max_chars = int(os.environ.get(ENV_MAX_CHARS, DEFAULT_MAX_CHARS))
-        except (TypeError, ValueError):
-            max_chars = DEFAULT_MAX_CHARS
+        raw = os.environ.get(ENV_MAX_CHARS)
+        if raw:
+            try:
+                max_chars = int(raw)
+            except (TypeError, ValueError):
+                max_chars = None
+        if max_chars is None:
+            max_chars = dynamic_max_chars(model or os.environ.get(ENV_MODEL, ""))
+    max_chars = int(max_chars)
     rows = [dict(x or {}) for x in (results or [])]
     if not rows:
         return []
+    if per_child_max is None:
+        # 动态份额：总预算在若干子节点间均分，避免固定 500 把关键结论截废。
+        per_child_max = max(200, min(4000, max_chars // max(1, min(len(rows), 8))))
+    per_child_max = int(per_child_max)
     # 从完整元数据开始；超预算就逐级压：目标→工件/文件/模型数量→只留身份。
     stages = (
         (GOAL_MAX, None, None, None),
@@ -74,14 +135,218 @@ def bounded_child_results(results: list[dict], *,
     for stage in stages:
         base = [_shape(row, *stage) for row in rows]
         base_len = len(json.dumps(base, ensure_ascii=False, sort_keys=True))
-        if base_len <= int(max_chars):
+        if base_len <= max_chars:
             break
-    remaining = max(0, int(max_chars) - base_len)
-    share = min(int(per_child_max), remaining // len(rows)) if remaining else 0
+    remaining = max(0, max_chars - base_len)
+    share = min(per_child_max, remaining // len(rows)) if remaining else 0
     for row, out in zip(rows, base):
         out["summary"] = _clip(str(row.get("summary") or ""), max(0, share))
     return base
 
 
-__all__ = ["DEFAULT_MAX_CHARS", "ENV_MAX_CHARS", "PER_CHILD_MAX",
-           "bounded_child_results"]
+# ── 三分区目录与双向可见性装配 ─────────────────────────────────────
+#: Unit 目录三分区（nodes/<unit_id>/ 下）：
+#:   private/     单元内多 Worker 原始草稿，永不对外；
+#:   forward_out/ 正向汇总产物：summary.md + details/；
+#:   reverse_out/ 反向构建与逐层汇总产物：manifest.md + artifacts/；
+#:   contracts/   仅父节点持有，存放直接子节点的兄弟接口约定。
+ZONES = ("private", "forward_out", "reverse_out", "contracts")
+
+
+def node_dir(topic_dir: Path | str, unit_id: str) -> Path:
+    return Path(topic_dir) / "nodes" / str(unit_id)
+
+
+def ensure_unit_zones(topic_dir: Path | str, unit_id: str) -> dict[str, Path]:
+    """创建 Unit 三分区（+ contracts）目录，返回路径表。"""
+    base = node_dir(topic_dir, unit_id)
+    out = {}
+    for zone in ZONES:
+        path = base / zone
+        path.mkdir(parents=True, exist_ok=True)
+        out[zone] = path
+    return out
+
+
+def _read_text(path: Path, limit: int) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        return _clip(path.read_text(encoding="utf-8", errors="replace"), limit)
+    except OSError:
+        return ""
+
+
+def _unit_summary(topic_dir: Path, unit_id: str, zone: str,
+                  limit: int) -> dict | None:
+    base = node_dir(topic_dir, unit_id) / zone
+    name = "summary.md" if zone == "forward_out" else "manifest.md"
+    path = base / name
+    text = _read_text(path, limit)
+    if not text:
+        return None
+    details = sorted(
+        str(p.relative_to(base)).replace("\\", "/")
+        for p in base.rglob("*") if p.is_file())[:24]
+    return {"unit_id": str(unit_id), "zone": zone,
+            "ref": f"node:{unit_id}/{zone}/{name}", "text": text,
+            "details": details}
+
+
+def _contracts_for(topic_dir: Path, parent_id: str,
+                   unit_id: str = "", limit: int = 2400) -> list[dict]:
+    """父节点 contracts/ 下与指定子节点相关的接口契约（仅接口可见）。"""
+    if not parent_id:
+        return []
+    base = node_dir(topic_dir, parent_id) / "contracts"
+    if not base.is_dir():
+        return []
+    out: list[dict] = []
+    for path in sorted(base.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（坏契约文件跳过，其余契约仍装配）
+            continue
+        rows = data.get("contracts") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            rows = [data] if isinstance(data, dict) else []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            parties = {str(row.get("provider_id") or ""),
+                       str(row.get("consumer_id") or "")}
+            if unit_id and parties and unit_id not in parties:
+                continue
+            out.append({
+                "ref": f"node:{parent_id}/contracts/{path.name}",
+                "version": row.get("version", data.get("version") if isinstance(data, dict) else 1),
+                "contract": row,
+            })
+            if len(out) >= 12:
+                return out
+    _ = limit
+    return out
+
+
+def _zone_files(topic: Path, unit_id: str, subdir: str,
+                limit: int = 12) -> list[str]:
+    """列出某 Unit 分区子目录下的只读文件引用（Tier 2 推荐清单）。"""
+    base = node_dir(topic, unit_id) / subdir
+    if not base.is_dir():
+        return []
+    out: list[str] = []
+    for path in sorted(p for p in base.rglob("*") if p.is_file()):
+        rel = str(path.relative_to(node_dir(topic, unit_id))).replace("\\", "/")
+        out.append(f"node:{unit_id}/{rel}")
+        if len(out) >= limit:
+            break
+    return out
+
+
+def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
+                        ancestors: list[str] | None = None,
+                        children: list[str] | None = None,
+                        parent_id: str = "", phase: str = "forward",
+                        max_chars: int | None = None,
+                        model: str = "") -> dict:
+    """三层递进式信息摄入（Tier 1/2/3）装配器。
+
+    Tier 1（必看/常驻）：正向=祖先链 forward_out/summary.md + 父级 contracts/；
+    反向=本级任务书摘要 + 祖先摘要 + 直接子节点（仅 1 层）summary.md 与
+    reverse_out/manifest.md。
+    Tier 2（优先推荐查阅）：链条强相关文件清单（祖先 forward_out/details、
+    直接子节点 reverse_out/artifacts 与 forward_out/details 自测日志）。
+    Tier 3（备查深挖）：全树物理只读可寻址 + 全局 FTS5 search_archive /
+    带审计的 inspect_artifact，不设物理屏蔽。
+    """
+    topic = Path(topic_dir)
+    budget = int(max_chars) if max_chars is not None else dynamic_max_chars(model)
+    per_item = max(300, budget // max(1, len(ancestors or []) + len(children or []) + 2))
+    items: list[dict] = []
+    details: list[str] = []
+    recommended: list[str] = []
+    ancestors = list(ancestors or [])
+    children = list(children or [])
+    if phase == "reverse":
+        if unit_id:
+            own = _unit_summary(topic, unit_id, "forward_out", per_item)
+            if own:
+                items.append(own)
+                details.extend(f"node:{unit_id}/forward_out/details/{x}"
+                               for x in own["details"])
+            recommended.extend(_zone_files(topic, unit_id, "forward_out/details", 8))
+        for cid in children[:24]:
+            for zone in ("forward_out", "reverse_out"):
+                row = _unit_summary(topic, cid, zone, max(200, per_item // 2))
+                if row:
+                    items.append(row)
+                    details.extend(f"node:{cid}/{zone}/{x}" for x in row["details"])
+            recommended.extend(_zone_files(topic, cid, "reverse_out/artifacts", 10))
+            recommended.extend(_zone_files(topic, cid, "forward_out/details", 6))
+    for aid in ancestors[:24]:
+        row = _unit_summary(topic, aid, "forward_out", max(300, per_item // 2))
+        if row:
+            items.append(row)
+            details.extend(f"node:{aid}/forward_out/details/{x}"
+                           for x in row["details"])
+        recommended.extend(_zone_files(topic, aid, "forward_out/details", 10))
+    contracts = _contracts_for(topic, parent_id or (ancestors[-1] if ancestors else ""),
+                               unit_id=unit_id)
+    # 预算硬约束：逐项压缩，宁可少给文本也不让可见性随树深线性膨胀。
+    used = len(json.dumps(contracts, ensure_ascii=False, sort_keys=True))
+    for item in items:
+        left = max(0, budget - used)
+        item["text"] = _clip(item["text"], min(len(item["text"]), left))
+        used += len(item["text"])
+    recommended = list(dict.fromkeys(recommended))[:40]
+    return {
+        "phase": phase, "unit_id": unit_id, "budget_chars": budget,
+        "items": items, "contracts": contracts,
+        "details": details[:48],
+        "recommended_files": recommended,
+        "tier2_hint": "遇到接口背景或实现疑问，优先通过 read_file 查阅此清单。",
+        "tier3_hint": (
+            "全树所有历史与文件物理只读可寻址；疑难杂症/多模块深层冲突时，"
+            "可用 search_archive(query) 全局 FTS5 搜索或 "
+            "inspect_artifact(unit_id, path, reason) 自主深挖，系统记录审计。"),
+        "read_only_hint": (
+            "详情为只读路径；需要时用 inspect_artifact(unit_id, path, reason) "
+            "或 search_archive(query) 按需查阅并留审计（Tier 3 全树可读）。"),
+    }
+
+
+def render_visibility(view: dict, *, limit: int = 0) -> str:
+    """把三层可见性视图渲染成可注入 prompt 的文本块。"""
+    if not view:
+        return ""
+    lines = [f"【Tier 1 · 必看常驻 · {('反向' if view.get('phase') == 'reverse' else '正向')}"
+             f"可见性视图 · 预算 {view.get('budget_chars')} 字符】"]
+    for item in view.get("items") or []:
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        lines.append(f"\n### {item.get('ref')}\n{text}")
+    contracts = view.get("contracts") or []
+    if contracts:
+        lines.append("\n### 兄弟接口契约（仅接口可见）\n"
+                     + json.dumps(contracts, ensure_ascii=False, sort_keys=True)[:2400])
+    recommended = view.get("recommended_files") or []
+    if recommended:
+        lines.append("\n【Tier 2 · 优先推荐查阅层】\n"
+                     + str(view.get("tier2_hint") or "优先通过 read_file 查阅：")
+                     + "\n" + "\n".join(f"- {x}" for x in recommended[:24]))
+    details = view.get("details") or []
+    if details and not recommended:
+        lines.append("\n### 只读详情路径（按需查阅）\n" + "\n".join(f"- {x}" for x in details[:16]))
+    lines.append("\n【Tier 3 · 备查深挖逃生舱】\n"
+                 + str(view.get("tier3_hint") or view.get("read_only_hint") or ""))
+    text = "\n".join(lines)
+    return _clip(text, limit) if limit else text
+
+
+__all__ = [
+    "DEFAULT_MAX_CHARS", "ENV_MAX_CHARS", "PER_CHILD_MAX", "ZONES",
+    "bounded_child_results", "dynamic_max_chars", "model_window_chars",
+    "model_window_tokens", "ensure_unit_zones", "node_dir",
+    "assemble_visibility", "render_visibility", "WINDOW_RATIO", "DEFAULT_SOFT_CAP",
+]

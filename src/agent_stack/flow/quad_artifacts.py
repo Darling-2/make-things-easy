@@ -6,9 +6,15 @@ environment configuration, and credentials are deliberately out of scope.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
+
+_ALLOWED_INDEX_NAMES = {"report.md", "evidence.json", "summary.md", "manifest.md"}
+_UNIT_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _terms(text: str) -> str:
@@ -40,10 +46,10 @@ def _connect(topic_dir: Path) -> sqlite3.Connection:
 
 
 def index_file(topic_dir: Path, unit_id: str, path: Path, *, kind: str) -> dict:
-    """Index one allowlisted completed Unit report/evidence file by content hash."""
+    """Index one allowlisted completed Unit report/evidence/summary file."""
     path = Path(path)
-    if path.name not in {"report.md", "evidence.json"} or kind not in {"report", "evidence"}:
-        raise ValueError("only report.md and evidence.json can enter the artifact index")
+    if path.name not in _ALLOWED_INDEX_NAMES or kind not in {"report", "evidence"}:
+        raise ValueError("only report.md/evidence.json/summary.md/manifest.md can enter the artifact index")
     body = path.read_text(encoding="utf-8", errors="replace")[:100_000]
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     uri = f"topic-artifact:{unit_id}/{path.name}"
@@ -90,4 +96,103 @@ def retrieve(topic_dir: Path, query: str, *, top_k: int = 4,
         db.close()
 
 
-__all__ = ["index_file", "retrieve"]
+def _safe_inspect_path(topic_dir: Path, unit_id: str, rel: str) -> Path:
+    """校验只读检查路径：Tier 3 全树可寻址，拒绝逃逸/链接/硬链接。
+
+    - unit_id 为具体 Unit 且 path 不以 nodes/ 开头：路径相对 nodes/<unit_id>/；
+    - unit_id 为 "" / "*" / "-" 或 path 以 nodes/ 开头：路径相对整个 Topic 目录。
+    """
+    topic = Path(topic_dir)
+    uid = str(unit_id or "").strip()
+    raw = str(rel or "").replace("\\", "/").strip()
+    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError(f"path 必须是相对路径：{rel!r}")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or not parts:
+        raise ValueError(f"path 越界：{rel!r}")
+    topic_wide = uid in {"", "*", "-"} or parts[0] == "nodes"
+    if topic_wide:
+        base = topic.resolve(strict=True)
+    else:
+        if not _UNIT_ID.fullmatch(uid):
+            raise ValueError(f"unit_id 非法：{unit_id!r}")
+        base = (topic / "nodes" / uid).resolve(strict=True)
+    target = base
+    for part in parts:
+        target = target / part
+        if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+            raise ValueError(f"path 不允许符号链接/junction：{rel!r}")
+    resolved = target.resolve()
+    if not resolved.is_relative_to(base):
+        raise ValueError(f"path 逃逸只读根目录：{rel!r}")
+    return resolved
+
+
+def _append_audit(topic: Path, log_name: str, record: dict) -> str:
+    try:
+        from agent_stack.store.topic import now as _now
+        record.setdefault("ts", _now())
+    except Exception:  # noqa: BLE001  # noqa: swallow（审计时间戳拿不到不阻断只读查看）
+        record.setdefault("ts", "")
+    log_dir = topic / "transcripts"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with open(log_dir / log_name, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+    return f"transcripts/{log_name}"
+
+
+def inspect_artifact(topic_dir: Path | str, unit_id: str, path: str,
+                     reason: str = "", *, caller: str = "",
+                     max_chars: int = 12000) -> dict:
+    """审计逃生舱：按需只读翻看深层明细或全树任意文件，并记入 transcript 审计。
+
+    默认提示只喂策展摘要保 Attention；Agent 排错时可以显式调用本工具，
+    每次调用写入 ``<topic>/transcripts/inspect.jsonl``（含调用方/理由/哈希）。
+    """
+    topic = Path(topic_dir)
+    reason = str(reason or "").strip()
+    if not reason:
+        raise ValueError("inspect_artifact 必须填写 reason（为什么需要看深层文件）")
+    target = _safe_inspect_path(topic, unit_id, path)
+    fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError(f"只允许读取普通单链接文件：{path!r}")
+        data = stream.read()
+    body = data.decode("utf-8", errors="replace")
+    digest = hashlib.sha256(data).hexdigest()
+    audit = {
+        "event": "artifact.inspect", "unit_id": str(unit_id), "path": str(path),
+        "reason": reason[:500], "caller": str(caller or "")[:120],
+        "bytes": len(data), "sha256": digest,
+        "truncated": len(body) > int(max_chars),
+    }
+    audit_ref = _append_audit(topic, "inspect.jsonl", audit)
+    limit = max(256, int(max_chars))
+    return {
+        "ok": True, "unit_id": str(unit_id), "path": str(path),
+        "bytes": len(data), "sha256": digest,
+        "content": body[:limit],
+        "truncated": len(body) > limit,
+        "audit_ref": audit_ref,
+    }
+
+
+def search_archive(topic_dir: Path | str, query: str, *, top_k: int = 6,
+                   max_chars: int = 4000, caller: str = "") -> dict:
+    """Tier 3 全局 FTS5 搜索逃生舱：检索 Topic 工件索引并记入审计。"""
+    topic = Path(topic_dir)
+    rows = retrieve(topic, query, top_k=top_k, max_chars=max_chars)
+    audit = {
+        "event": "archive.search", "query": str(query or "")[:300],
+        "top_k": int(top_k), "hits": len(rows), "caller": str(caller or "")[:120],
+    }
+    audit_ref = _append_audit(topic, "archive-search.jsonl", audit)
+    return {"ok": True, "query": str(query or ""), "results": rows,
+            "audit_ref": audit_ref}
+
+
+__all__ = ["index_file", "retrieve", "inspect_artifact", "search_archive"]

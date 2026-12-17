@@ -1,7 +1,7 @@
 # 仓库地图：哪份是源码，哪份是历史
 
 > 目的：避免把旧发布副本、运行快照或 patch/staging 工作区当成当前源码。
-> **唯一权威源码是当前仓库**（版本以 `pyproject.toml` 为准，当前为 v6.63.0）。
+> **唯一权威源码是当前仓库**（版本以 `pyproject.toml` 为准，当前为 v6.64.0）。
 
 ## 1. 当前仓库的权威入口
 
@@ -41,6 +41,7 @@ systemd 服务模板、离线测试、无密钥配置样例与公开文档。
 python3 tests/run-local.py
 python3 scripts/lint.py
 python3 scripts/docscheck.py
+python3 scripts/privacy-scan.py
 python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ./bin/agent-stack doctor

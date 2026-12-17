@@ -1,0 +1,556 @@
+"""交付标准：确定性评分卡 + 统一结果卡（RESULT.md）。
+
+为什么需要它
+------------
+"模型说做完了"不是证据，"报告写得漂亮"也不是。交付要成为可审计的
+标准件，需要三件事同时成立：
+
+1. **交付物真实存在且可校验**：evidence.json 的 manifest 每一项都有
+   sha256/bytes，且与磁盘上的聚合快照逐字节一致。
+2. **报告结构标准化**：汇总报告必须包含 结论 / 交付物 / 验证 / 限制
+   四节；限制不能为空——诚实交付是标准的一部分。
+3. **可复现的验收信号**：有运行级验收输出（phase2 Verify Output 或
+   task_runs 里 verify_ok=true），不以自述代替。
+
+评分卡（delivery_scorecard_v1）在根 F1 前由控制面计算，写进 F1 材料
+与证据；用户在 ``agent-stack result <topic>`` 与交付包 ``RESULT.md``
+里看到的是同一份结论。判不了 ≠ 正常：没有真实聚合证据时状态是
+``not_evaluated``，不冒充 ready。
+
+本模块只读账本/文件（evaluate/result_card），写盘只有 save_scorecard。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+from agent_stack.contracts.brief import brief_summary, validate_brief
+from agent_stack.flow import task_brief as TB
+from agent_stack.store.jsonio import atomic_json, read_json
+
+SCORECARD_JSON = "delivery_scorecard.json"
+SCORECARD_SCHEMA = "delivery_scorecard_v1"
+RESULT_MD = "RESULT.md"
+RESULT_SCHEMA = "delivery_result_v1"
+
+#: 报告标准四节 → 标题别名（大小写不敏感；中文按包含匹配）。
+SECTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "conclusion": ("结论", "总结", "摘要", "summary", "conclusion"),
+    "deliverables": ("交付物", "产物", "变更", "deliverables", "files",
+                     "changes"),
+    "verification": ("验证", "验收", "verification", "evidence"),
+    "limitations": ("限制", "已知限制", "风险", "limitations", "known issues"),
+}
+SECTION_LABELS = {
+    "conclusion": "结论",
+    "deliverables": "交付物",
+    "verification": "验证",
+    "limitations": "限制",
+}
+
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_H1_RE = re.compile(r"^#\s+")
+_H2_RE = re.compile(r"^##\s+(.*)$")
+_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _text(value, limit: int = 0) -> str:
+    body = str(value or "").strip()
+    if limit > 0 and len(body) > limit:
+        return body[: max(0, limit - 16)] + "…（已截断）"
+    return body
+
+
+def _clean_heading(raw: str) -> str:
+    return re.sub(r"[`*_#]", "", str(raw or "")).strip()
+
+
+def parse_sections(text: str) -> dict[str, str]:
+    """按二级标题抽取报告的标准四节内容（缺失的节不出现在结果里）。"""
+    out: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in str(text or "").splitlines():
+        if _H1_RE.match(line) and not _H2_RE.match(line):
+            current = None
+            continue
+        m = _H2_RE.match(line)
+        if m:
+            heading = _clean_heading(m.group(1)).lower()
+            current = None
+            for key, aliases in SECTION_ALIASES.items():
+                if any(a.lower() in heading for a in aliases):
+                    current = key
+                    out.setdefault(key, [])
+                    break
+            continue
+        if current is not None:
+            out[current].append(line)
+    return {k: "\n".join(v).strip() for k, v in out.items()}
+
+
+def _check(cid: str, title: str, ok: bool, detail: str = "", *,
+           required: bool = True, applicable: bool = True) -> dict:
+    return {
+        "id": cid, "title": title, "ok": bool(ok), "detail": _text(detail, 400),
+        "required": bool(required), "applicable": bool(applicable),
+    }
+
+
+def _safe_agg_file(agg: Path, rel: str) -> Path | None:
+    """manifest 里的相对路径 → agg 内真实文件；越界/符号链接返回 None。"""
+    raw = str(rel or "").strip()
+    if not raw or raw.startswith(("/", "\\")) or ".." in raw:
+        return None
+    if re.match(r"^[A-Za-z]:", raw):
+        return None
+    target = agg / raw
+    try:
+        if target.is_symlink():
+            return None
+        resolved = target.resolve()
+        root = agg.resolve()
+        if not resolved.is_relative_to(root):
+            return None
+        if not target.is_file():
+            return None
+        return target
+    except OSError:
+        return None
+
+
+def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
+    tdir = store.dir(topic)
+    agg = tdir / "nodes" / root_id / "phase3_aggregated"
+    checks: list[dict] = []
+
+    brief = TB.load_brief(store, topic)
+    brief_problems = validate_brief(brief) if brief else ["brief.missing"]
+    checks.append(_check(
+        "brief", "任务书完整（目标/交付物/验收标准/rubric/DoD）",
+        bool(brief) and not brief_problems,
+        "；".join(brief_problems[:3]) if brief_problems else
+        f"类型={brief.get('task_type')} 交付物={len(brief.get('deliverables') or [])}"))
+
+    report_path = agg / "report.md"
+    report = ""
+    try:
+        report = report_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        report = ""
+    checks.append(_check("report", "汇总报告存在且非空", bool(report.strip()),
+                         f"{len(report)} 字符" if report.strip() else "缺少 report.md"))
+
+    sections = parse_sections(report)
+    missing_sections = [SECTION_LABELS[k] for k in SECTION_LABELS
+                        if not _text(sections.get(k))]
+    checks.append(_check(
+        "report_sections", "报告含标准四节（结论/交付物/验证/限制）",
+        not missing_sections,
+        ("缺少：" + "、".join(missing_sections)) if missing_sections
+        else "四节齐全"))
+
+    evidence_path = agg / "evidence.json"
+    evidence = None
+    try:
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        evidence = None
+    evidence_ok = (isinstance(evidence, dict)
+                   and isinstance(evidence.get("manifest"), list)
+                   and isinstance(evidence.get("scope"), dict))
+    checks.append(_check(
+        "evidence", "聚合证据完整（scope + manifest）", evidence_ok,
+        "evidence.json 可读" if evidence_ok else "evidence.json 缺失或形状不合法"))
+
+    manifest = evidence.get("manifest") if isinstance(evidence, dict) else None
+    manifest = manifest if isinstance(manifest, list) else []
+    artifact_problems: list[str] = []
+    if not manifest:
+        artifact_problems.append("manifest 为空（没有任何可校验产物）")
+    for i, row in enumerate(manifest[:200]):
+        if not isinstance(row, dict):
+            artifact_problems.append(f"manifest[{i}] 不是对象")
+            continue
+        rel = str(row.get("path") or "")
+        sha = str(row.get("sha256") or "")
+        size = row.get("bytes")
+        if not rel:
+            artifact_problems.append(f"manifest[{i}] 缺 path")
+            continue
+        if not _SHA_RE.match(sha):
+            artifact_problems.append(f"{rel} 缺合法 sha256")
+            continue
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            artifact_problems.append(f"{rel} bytes 不合法")
+            continue
+        target = _safe_agg_file(agg, rel)
+        if target is None:
+            artifact_problems.append(f"{rel} 在聚合快照中不存在或路径越界")
+            continue
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            artifact_problems.append(f"{rel} 读取失败：{type(exc).__name__}")
+            continue
+        if len(data) != size:
+            artifact_problems.append(f"{rel} 字节数与 manifest 不一致")
+        elif hashlib.sha256(data).hexdigest() != sha:
+            artifact_problems.append(f"{rel} sha256 与 manifest 不一致")
+        if len(artifact_problems) >= 6:
+            break
+    checks.append(_check(
+        "artifacts", "交付物已落盘且逐字节可校验", not artifact_problems,
+        "；".join(artifact_problems[:4]) if artifact_problems
+        else f"{len(manifest)} 个产物 sha256 校验通过"))
+
+    phase2 = str(evidence.get("phase2") or "") if isinstance(evidence, dict) else ""
+    verify_text = ""
+    if "## Verify Output" in phase2:
+        verify_text = phase2.split("## Verify Output", 1)[1].split(
+            "## Diff", 1)[0].strip()
+    runs = evidence.get("task_runs") if isinstance(evidence, dict) else None
+    run_rows = [r for r in (runs.values() if isinstance(runs, dict) else [])
+                if isinstance(r, dict)]
+    has_verify_material = bool(verify_text) or bool(run_rows)
+    if not has_verify_material:
+        checks.append(_check(
+            "verification", "存在可复现的验收信号（运行级）", False,
+            "未记录 phase2 验收输出或 task_runs（判不了，不当作已通过）",
+            required=True, applicable=False))
+    else:
+        failed_rows = [r for r in run_rows
+                       if r.get("verify_ok") is False
+                       and str(r.get("status") or "") == "completed"]
+        any_ok = bool(verify_text) or any(r.get("verify_ok") is True
+                                          for r in run_rows)
+        verify_ok = any_ok and not failed_rows
+        detail = ("phase2 验收输出存在" if verify_text else "") + (
+            ("；" if verify_text and run_rows else "")
+            + f"task_runs {len(run_rows)} 条")
+        if failed_rows:
+            detail += f"；{len(failed_rows)} 个已完成任务验收未通过"
+        checks.append(_check("verification", "存在可复现的验收信号（运行级）",
+                             verify_ok, detail))
+
+    tree_ok, tree_detail = _tree_check(store, topic, root_id)
+    checks.append(_check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail))
+    return checks
+
+
+def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str]:
+    try:
+        from agent_stack.store.quad import QuadStore
+        units = QuadStore(store, topic).list()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到账本=判不了，按不通过报给终审）
+        return False, f"Unit 账本读不出：{type(exc).__name__}: {exc}"
+    if not units:
+        return False, "没有 Unit 账本记录"
+    root = next((u for u in units if u.unit_id == root_id), None)
+    active = [u for u in units
+              if u.control_state != "retired" and not str(u.superseded_by or "")]
+    failed = [u.unit_id for u in active if u.phase == "FAILED"]
+    if failed:
+        return False, "存在失败 Unit：" + "、".join(failed[:4])
+    if root is not None and root.children_ids:
+        by_id = {u.unit_id: u for u in units}
+        unfinished = []
+        for cid in root.children_ids:
+            child = by_id.get(cid)
+            if child is None:
+                unfinished.append(f"{cid}(缺失)")
+            elif (child.control_state != "retired"
+                  and not str(child.superseded_by or "")
+                  and child.phase != "COMPLETED"):
+                unfinished.append(f"{cid}({child.phase})")
+        if unfinished:
+            return False, "根子 Unit 未全部完成：" + "、".join(unfinished[:4])
+    return True, f"{len(active)} 个活跃 Unit 均无失败终态"
+
+
+def evaluate(store, topic: str, *, unit_id: str = "") -> dict:
+    """确定性交付评分卡。只读；不调模型。"""
+    if not store.exists(topic):
+        return {
+            "schema": SCORECARD_SCHEMA, "topic": topic, "unit_id": unit_id,
+            "applicable": False, "status": "not_evaluated", "score": None,
+            "checks": [], "failures": [], "generated_at": _now(),
+        }
+    t = store.load(topic)
+    root_id = str(unit_id or t.root_topic_id or t.unit_id or "").strip()
+    agg = store.dir(topic) / "nodes" / root_id / "phase3_aggregated"
+    has_evidence = bool(root_id) and (agg / "evidence.json").is_file()
+    has_brief = bool(TB.load_brief(store, topic))
+    applicable = has_evidence and has_brief
+    base = {
+        "schema": SCORECARD_SCHEMA, "topic": topic, "unit_id": root_id,
+        "applicable": applicable, "generated_at": _now(),
+    }
+    if not applicable:
+        why = ("没有真实聚合证据（evidence.json）" if not has_evidence
+               else "缺少任务书（brief.json），无法对照验收标准")
+        return {**base, "status": "not_evaluated", "score": None,
+                "checks": [], "failures": [],
+                "detail": why + "；不冒充 ready"}
+    checks = _evaluate_checks(store, topic, root_id)
+    counted = [c for c in checks if c.get("required") and c.get("applicable")]
+    failures = [c["id"] for c in counted if not c["ok"]]
+    passed = len(counted) - len(failures)
+    score = int(round(100 * passed / len(counted))) if counted else None
+    status = "needs_work" if failures else "ready"
+    return {**base, "status": status, "score": score, "checks": checks,
+            "failures": failures,
+            "summary": _scorecard_summary(status, score, failures)}
+
+
+def _scorecard_summary(status: str, score, failures: list[str]) -> str:
+    if status == "not_evaluated":
+        return "未评估：没有聚合证据"
+    if status == "ready":
+        return f"交付标准全部通过（{score} 分）"
+    return f"交付标准未达标（{score} 分）：{', '.join(failures[:6])}"
+
+
+def scorecard_prompt_text(card: dict) -> str:
+    """给 F1 终审的评分卡文本（判不了就写明判不了）。"""
+    if not isinstance(card, dict) or not card.get("applicable"):
+        return "交付标准评分卡：未评估（没有真实聚合证据，不冒充通过）"
+    lines = [
+        f"交付标准评分卡：{card.get('status')}（{card.get('score')} 分）"
+        "——以下为控制面确定性检查结果，终审必须逐项核对；任何必需项未过不得 accept。"
+    ]
+    for c in card.get("checks") or []:
+        if not isinstance(c, dict):
+            continue
+        if not c.get("applicable", True):
+            mark = "— 判不了"
+        else:
+            mark = "✓" if c.get("ok") else "✗"
+        lines.append(f"- [{mark}] {c.get('title')}：{c.get('detail')}")
+    return "\n".join(lines)
+
+
+def save_scorecard(store, topic: str, card: dict) -> Path:
+    target = store.dir(topic)
+    target.mkdir(parents=True, exist_ok=True)
+    path = target / SCORECARD_JSON
+    atomic_json(path, card, indent=2, sort_keys=True, trailing_newline=True)
+    return path
+
+
+def load_scorecard(store, topic: str) -> dict:
+    path = store.dir(topic) / SCORECARD_JSON
+    if not path.is_file():
+        return {}
+    try:
+        data = read_json(path, None, errors="replace")
+    except Exception:  # noqa: BLE001  # noqa: swallow（评分卡读不出=没有有效记录，调用方会重算或留空）
+        return {}
+    if not isinstance(data, dict) or data.get("schema") != SCORECARD_SCHEMA:
+        return {}
+    return data
+
+
+def limitations_from_report(report: str) -> list[str]:
+    body = parse_sections(report).get("limitations") or ""
+    out: list[str] = []
+    for line in body.splitlines():
+        m = _BULLET_RE.match(line)
+        text = _text(m.group(1) if m else line, 240)
+        if not text or text in {"（无）", "无", "none", "None"}:
+            continue
+        if text not in out:
+            out.append(text)
+    if not out and body.strip():
+        out.append(_text(body, 240))
+    return out[:8]
+
+
+def result_card(store, topic: str) -> dict:
+    """统一结果卡（CLI / 控制台 / RESULT.md 共用，只读）。"""
+    from agent_stack.flow import deliverables as DLV
+
+    if not store.exists(topic):
+        return {"schema": RESULT_SCHEMA, "ok": False, "topic": topic,
+                "why": f"topic 不存在：{topic}"}
+    t = store.load(topic)
+    brief = TB.load_brief(store, topic)
+    scorecard = load_scorecard(store, topic) or evaluate(store, topic)
+    manifest = DLV.load_manifest(topic) or {}
+    files = []
+    for row in (manifest.get("files") or [])[:200]:
+        if not isinstance(row, dict):
+            continue
+        files.append({
+            "path": str(row.get("path") or ""),
+            "bytes": row.get("bytes"),
+            "sha256": str(row.get("sha256") or ""),
+            "source": str(row.get("source") or ""),
+        })
+    root_id = str(t.root_topic_id or t.unit_id or "")
+    report_path = (store.dir(topic) / "nodes" / root_id
+                   / "phase3_aggregated" / "report.md")
+    report = ""
+    try:
+        report = report_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        try:
+            report = (store.dir(topic) / "report.md").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            report = ""
+    delivery_dir = str(DLV.delivery_dir(topic))
+    ready = bool(manifest)
+    if t.phase == "closed":
+        next_steps = [
+            f"打开交付包：{delivery_dir}/README.md 与 RESULT.md",
+            "按 manifest.json 校验文件 sha256（命令见 README.md）",
+        ]
+    elif t.phase in ("failed", "quarantined"):
+        next_steps = [
+            f"查看失败原因与升级记录：agent-stack topic status {topic}",
+            f"查看任务书与评分卡：agent-stack brief {topic}",
+        ]
+    else:
+        next_steps = [
+            f"查看进度：agent-stack topic status {topic}",
+            f"完成后查看结果：agent-stack result {topic}",
+        ]
+    return {
+        "schema": RESULT_SCHEMA,
+        "ok": True,
+        "topic": topic,
+        "goal": t.goal,
+        "phase": t.phase,
+        "outcome": str(t.terminal_outcome or ""),
+        "closed_reason": str(t.closed_reason or ""),
+        "brief": brief_summary(brief) if brief else {},
+        "scorecard": scorecard,
+        "delivery": {
+            "ready": ready,
+            "dir": delivery_dir,
+            "files": len(files),
+            "bytes": sum(int(f.get("bytes") or 0) for f in files
+                         if isinstance(f.get("bytes"), int)),
+            "completeness": manifest.get("completeness") or {},
+            "report": str((manifest.get("report") or {}).get("path") or ""),
+            "collected_at": str(manifest.get("collected_at") or ""),
+        },
+        "files": files,
+        "verification": manifest.get("verify") or {},
+        "limitations": limitations_from_report(report),
+        "next_steps": next_steps,
+        "generated_at": _now(),
+    }
+
+
+def render_result_md(card: dict) -> str:
+    """人读结果卡（交付包 RESULT.md / CLI result）。"""
+    c = card if isinstance(card, dict) else {}
+    brief = c.get("brief") or {}
+    scorecard = c.get("scorecard") or {}
+    delivery = c.get("delivery") or {}
+    lines = [
+        f"# 交付结果卡 · {c.get('topic') or ''}",
+        "",
+        f"> {str(c.get('goal') or '').strip()}",
+        "",
+        "## 结论",
+        "",
+        f"- 状态：`{c.get('phase') or '?'}`"
+        + (f"（{c.get('outcome')}）" if c.get("outcome") else ""),
+        "- 结局：" + (c.get("closed_reason") or "尚未结束"),
+    ]
+    if brief.get("task_type"):
+        lines.append(f"- 任务类型：`{brief.get('task_type')}`"
+                     f"（来源：{brief.get('source') or 'deterministic'}）")
+    if scorecard.get("applicable"):
+        lines.append(f"- 交付标准：**{scorecard.get('status')}**"
+                     f"（{scorecard.get('score')} 分）")
+    else:
+        lines.append("- 交付标准：未评估（尚无聚合证据）")
+    if delivery.get("ready"):
+        comp = delivery.get("completeness") or {}
+        lines.append(
+            f"- 交付包：`{delivery.get('dir')}` · {delivery.get('files')} 个文件"
+            + (f" · 完整性 `{comp.get('status')}`" if comp else ""))
+    else:
+        lines.append("- 交付包：尚未收口（关闭后自动生成）")
+
+    if brief:
+        lines += ["", "## 系统如何理解你的目标（任务书）", ""]
+        for d in brief.get("deliverables") or []:
+            if isinstance(d, dict):
+                lines.append(f"- `{d.get('id')}` {d.get('name')}")
+        if brief.get("assumption_count"):
+            lines.append(f"- 默认假设 {brief.get('assumption_count')} 条、"
+                         f"待澄清 {brief.get('clarification_count')} 条"
+                         "（完整内容见 BRIEF.md）")
+
+    checks = scorecard.get("checks") if isinstance(scorecard, dict) else None
+    if checks:
+        lines += ["", "## 交付标准评分卡", "",
+                  "| 检查 | 结果 | 说明 |", "|---|---|---|"]
+        for row in checks:
+            if not isinstance(row, dict):
+                continue
+            mark = ("—" if not row.get("applicable", True)
+                    else ("✓" if row.get("ok") else "✗"))
+            detail = str(row.get("detail") or "").replace("|", "\\|")
+            lines.append(f"| {row.get('title')} | {mark} | {detail[:160]} |")
+
+    files = c.get("files") or []
+    if files:
+        lines += ["", "## 交付物清单", "",
+                  "| 文件 | 大小 | sha256 |", "|---|---|---|"]
+        for f in files[:60]:
+            if not isinstance(f, dict):
+                continue
+            lines.append(
+                f"| `{f.get('path')}` | {f.get('bytes')} B | "
+                f"`{str(f.get('sha256') or '')[:16]}…` |")
+        if len(files) > 60:
+            lines.append(f"| …另有 {len(files) - 60} 个文件 | | |")
+
+    verify = c.get("verification") or {}
+    gates = verify.get("gates") if isinstance(verify, dict) else None
+    if gates:
+        lines += ["", "## 验证证据（闸门）", ""]
+        for g in gates[:12]:
+            if isinstance(g, dict):
+                mark = "✓" if g.get("passed") else "✗"
+                lines.append(f"- [{mark}] {g.get('gate')}"
+                             + (f"（{g.get('failures')} 条缺陷）"
+                                if g.get("failures") else ""))
+
+    limits = c.get("limitations") or []
+    lines += ["", "## 已知限制", ""]
+    lines += [f"- {x}" for x in limits] or ["- （报告未列出限制；请核对 report.md）"]
+    lines += ["", "## 下一步", ""]
+    lines += [f"- {x}" for x in (c.get("next_steps") or [])] or ["- （无）"]
+    lines += ["", f"_生成于 {c.get('generated_at') or ''}；"
+                  "机器可读结果见 manifest.json 与 delivery_scorecard.json。_", ""]
+    return "\n".join(lines)
+
+
+def render_result_from_store(store, topic: str) -> str:
+    card = result_card(store, topic)
+    if not card.get("ok"):
+        return f"✗ {card.get('why') or '无法读取结果'}\n"
+    return render_result_md(card)
+
+
+__all__ = [
+    "SCORECARD_JSON", "SCORECARD_SCHEMA", "RESULT_MD", "RESULT_SCHEMA",
+    "SECTION_ALIASES", "SECTION_LABELS", "parse_sections", "evaluate",
+    "scorecard_prompt_text", "save_scorecard", "load_scorecard",
+    "limitations_from_report", "result_card", "render_result_md",
+    "render_result_from_store",
+]

@@ -1764,6 +1764,10 @@ def delivery(store: TopicStore, name: str, *, preview_limit: int = 12000) -> dic
         "files": files,
         "missing": (m or {}).get("missing") or [],
         "source_epic": str((m or {}).get("source_epic") or ""),
+        "result": (m or {}).get("result"),
+        "brief": (m or {}).get("brief"),
+        "brief_file": (m or {}).get("brief_file"),
+        "scorecard": (m or {}).get("scorecard"),
         "readme": readme,
         "report": report,
         "why": "" if m else ("项目还没交付" if t.phase != "closed"
@@ -1795,6 +1799,9 @@ def _delivery_brief(store: TopicStore, name: str) -> dict:
         "audit": m.get("audit"),
         "verify": verify,
         "leaf_output_files": leaf_out,
+        "result_ready": bool(m.get("result")),
+        "brief_ready": bool(m.get("brief_file")),
+        "scorecard_status": (m.get("scorecard") or {}).get("status") or "",
         "why": "" if m else "尚未收集",
     }
 
@@ -1830,9 +1837,13 @@ def delivery_file(store: TopicStore, name: str, rel: str) -> dict:
 
 
 def topic_detail(store: TopicStore, name: str) -> dict:
+    from agent_stack.flow import delivery_standard as DS
     from agent_stack.flow import intervention as IV
+    from agent_stack.flow import task_brief as TB
 
     t = store.load(name)
+    brief_info = TB.summary(store, name)
+    scorecard_info = DS.load_scorecard(store, name)
     wss = store.load_workstreams(name)
     ws_dir = store.dir(name) / "workspace"
     report = ""
@@ -1890,6 +1901,10 @@ def topic_detail(store: TopicStore, name: str) -> dict:
         "report": report,
         "files": _tree(ws_dir),
         "delivery": _delivery_brief(store, name),
+        # 任务书（系统如何理解目标）与交付标准评分卡（确定性检查）。
+        # 只读已落盘文件：不在详情页重算哈希，避免拖慢控制台。
+        "brief": brief_info,
+        "scorecard": scorecard_info,
     }
 
 
@@ -3088,7 +3103,7 @@ def diagnostics(store: TopicStore | None = None) -> dict:
 
 # ── 指标导出 ────────────────────────────────────────────────
 #: 与 pyproject.toml 的 [project] version 同步；test_metrics 钉住两者一致。
-_VERSION = "6.63.0"
+_VERSION = "6.64.0"
 
 
 def metrics() -> str:

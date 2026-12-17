@@ -128,3 +128,18 @@ Hermes/模型端到端联调仍以目标部署环境复跑为准。
 - 提交前仍应执行 `docs/SECURITY_AND_GITHUB_ZH.md` 的上传前检查，并在目标 GitHub
   仓库确认最终提交、Actions 日志与 Git 历史中没有敏感值。
 
+### 发布卫生闸门（2026-12-17 补充）
+
+- 新增 `src/agent_stack/ops/privacy.py` 与 `scripts/privacy-scan.py`：把
+  「上传前检查」落成可重复执行的确定性闸门（私钥块、token 前缀、Bearer 令牌、
+  个人 home 路径、私网 IP、真实邮箱、被跟踪的敏感文件名）；证据脱敏，默认扫
+  Git 跟踪文件，支持 `--staged` / `--all` / `--json` / `--stack`。
+- 接入 CI（`.github/workflows/ci.yml`）、PR 模板与 `AGENTS.md` / README /
+  TESTING-INVENTORY / SECURITY 文档；单测 `tests/unit/test_privacy_scan.py`
+  钉住每类规则能报、占位符不误报、证据不回显原值、真实仓库 0 命中。
+- 修正 `SECURITY.md` 中「tracked files 泄漏扫描」的不准确描述（原 `doctor`
+  只扫模型可见配置文件），并重写 Issue 模板，明确禁止粘贴密钥、`?t=` 令牌、
+  私密日志与个人信息。
+- 全仓扫描结果：548 个跟踪文件 0 命中（唯一命中的是 `ag_contract.py` 注释里
+  的 `C:/Users/...` 省略写法，已归入占位符白名单）。
+

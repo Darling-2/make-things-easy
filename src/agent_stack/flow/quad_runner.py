@@ -452,6 +452,29 @@ def _human_text(ctx: QuadContext, surface: str = "") -> str:
     return "\n".join(reversed(kept))
 
 
+def _ensure_brief(ctx: QuadContext) -> dict:
+    """读 Topic 级任务书；缺失时确定性补建（幂等，不调模型）。"""
+    from agent_stack.flow import task_brief as TB
+    try:
+        brief = TB.load_brief(ctx.topics, ctx.topic)
+        if not brief:
+            brief = TB.ensure_brief(ctx.topics, ctx.topic)
+        return brief if isinstance(brief, dict) else {}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（任务书补建失败不阻断推进，C1/F1 仍按目标原文走并留痕）
+        ctx.store.append_event(ctx.root_id, {
+            "event": "topic.brief.error",
+            "why": f"{type(exc).__name__}: {exc}"[:200]})
+        return {}
+
+
+def _brief_text(ctx: QuadContext, limit: int = 1600) -> str:
+    brief = _ensure_brief(ctx)
+    if not brief:
+        return ""
+    from agent_stack.contracts.brief import brief_prompt_text
+    return brief_prompt_text(brief, limit=limit)
+
+
 def apply_pending_human(topics: TopicStore, topic: str, *, log=None) -> list[str]:
     """把人工介入队列（flow.intervention）送进 Quad 台账。
 
@@ -585,6 +608,10 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         f"允许写集：{task['write_set']}\n验收命令：{task['verify_commands']}\n"
         "只做本 task。不要改写其它并行 task 的文件；完成后输出结论、证据和 DONE。"
     )
+    brief = _brief_text(ctx, limit=900)
+    if brief:
+        prompt += ("\n任务书对齐（Topic 级交付合同；本 task 的产物必须服务这些"
+                   "交付物与验收标准）：\n" + brief)
     if feedback:
         prompt += "\n检查者要求返工本 task：\n" + feedback
         prompt += ("\n如认为缺陷判断不成立，可在末尾追加 `REBUTTAL_JSON:`，JSON 字段为"
@@ -832,6 +859,27 @@ def _record_forced_reject(ctx: QuadContext, u: QuadUnit, label: str,
     return updated
 
 
+def _record_verdict_no_round(ctx: QuadContext, u: QuadUnit, label: str,
+                             verdict: dict) -> None:
+    """记录确定性拒绝（不预先烧轮次：F1 的轮次在判定被消费时统一记）。"""
+    uid = u.unit_id
+    for attempt in range(4):
+        fresh = ctx.store.load(uid)
+        _ensure_running(ctx, fresh)
+        rec = dict(fresh.checks)
+        rec[label] = verdict
+        try:
+            ctx.store.update(uid, expected_rev=fresh.rev, checks=rec)
+            break
+        except RuntimeError as exc:
+            if "CAS" not in str(exc) or attempt == 3:
+                raise
+    _write_json(_node_dir(ctx, uid) / "checks" / f"{label}.json", verdict)
+    ctx.store.append_event(uid, {
+        "event": f"check.{label}", "passed": False, "infra": False,
+        "forced": True, "reasons": list(verdict.get("reasons") or [])[:6]})
+
+
 def _bump_round(ctx: QuadContext, uid: str, label: str) -> int:
     """在最新记录上记一轮检查失败（CAS 冲突时重读重试，不覆盖并发写入）。"""
     for attempt in range(4):
@@ -954,11 +1002,14 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             knowledge = ""
         _ensure_running(ctx, u)
         _write_text(knowledge_path, knowledge)
+        brief_block = _brief_text(ctx, limit=1400)
         prompt = (
             "你是 Micro-Planner，也是当前 Unit 的工作分解设计者。"
             "为当前 Unit 生成 phase1_plan.json。\n"
             f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
             f"人工指令：{_human_text(ctx, 'plan')}\n"
+            "【任务书（Topic 级可验收合同；本 Unit 的规划、交付物与验收"
+            "命令必须逐条对齐它）】\n" + (brief_block or "（无）") + "\n"
             "按三步做，不要跳步：\n"
             "1) 先拆问题，不先拆文件：把目标改写成一句可验收的话；列出已知事实"
             "（继承约束/父级报告/工作区里已有的实现）；列出仍未知、且会影响实现"
@@ -1056,8 +1107,11 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                        extra=_plan_advisories(tasks))
     knowledge = (knowledge_path.read_text(encoding="utf-8", errors="replace")
                  if knowledge_path.exists() else "")
+    brief_block = _brief_text(ctx, limit=1400)
     material = (json.dumps(plan, ensure_ascii=False, sort_keys=True)
-                + "\n\nKnowledge Sources:\n" + knowledge)
+                + "\n\nKnowledge Sources:\n" + knowledge
+                + "\n\n## 任务书（交付合同，C1 必须核对计划是否对齐）\n"
+                + (brief_block or "（无）"))
     verdict, passed, infra = _check(ctx, u, "C1", "plan", material,
                                     ctx.planner_model)
     if infra:
@@ -1755,18 +1809,51 @@ def _declared_files(wt: Path, declared: str):
 
 
 def _canonical_report(goal: str, scope: dict, manifest: list[dict],
-                      phase2_text: str) -> str:
+                      phase2_text: str, *, brief: dict | None = None,
+                      missing: list | None = None) -> str:
+    """控制面生成的确定性汇总报告（标准四节：结论/交付物/验证/限制）。
+
+    只陈述 evidence 可核对的事实：文件哈希、任务数、验收输出；不编造
+    命令输出或时间戳。四节结构是交付标准评分卡的确定性检查项。
+    """
     verify = ""
     if "## Verify Output" in phase2_text:
-        verify = phase2_text.split("## Verify Output", 1)[1].split("## Diff", 1)[0].strip()
-    files = "\n".join(f"- {x['path']} · {x['bytes']} bytes · sha256={x['sha256']}"
-                      for x in manifest) or "- (no files)"
+        verify = phase2_text.split("## Verify Output", 1)[1].split(
+            "## Diff", 1)[0].strip()
+    files = "\n".join(
+        f"- `{x['path']}` · {x['bytes']} bytes · sha256={x['sha256']}"
+        for x in manifest) or "- （无产物文件）"
+    scope_bits = (f"task_count={scope['task_count']}；"
+                  f"write_set={json.dumps(scope['write_set'], ensure_ascii=False)}")
+    conclusion = (f"{goal}：本单元完成 {scope['task_count']} 个任务，"
+                  f"产出 {len(manifest)} 个文件。")
+    if missing:
+        conclusion += f" 有 {len(missing)} 项声明未产出（见「限制」）。"
+    alignment = ""
+    if isinstance(brief, dict) and brief.get("deliverables"):
+        rows = []
+        for d in brief.get("deliverables") or []:
+            if isinstance(d, dict):
+                rows.append(f"- [{d.get('id')}] {d.get('name')}：验收 = "
+                            f"{d.get('acceptance')}")
+        if rows:
+            alignment = ("\n\n### 任务书交付物对齐（Topic 级合同）\n"
+                         + "\n".join(rows))
+    limits = []
+    for row in missing or []:
+        if isinstance(row, dict):
+            limits.append(f"- 声明未产出：`{row.get('path')}` — "
+                          f"{row.get('why') or ''}")
+    if not limits:
+        limits.append("- 无已知未完成项；未在 evidence.json 中列出的内容不视为已验证。")
     return (
-        f"# Unit Delivery Report\n\n## Goal\n{goal}\n\n"
-        f"## Scope\ntask_count={scope['task_count']}\n"
-        f"write_set={json.dumps(scope['write_set'], ensure_ascii=False)}\n\n"
-        f"## Files\n{files}\n\n## Verification Evidence\n"
-        + (verify or "See Phase 2 Deliverable in evidence.json.") + "\n")
+        f"# 交付报告 · {goal}\n\n"
+        f"## 结论\n{conclusion}\n范围：{scope_bits}\n\n"
+        f"## 交付物\n{files}{alignment}\n\n"
+        f"## 验证\n"
+        + (verify or "验收输出见 evidence.json（本报告不编造命令输出）。")
+        + "\n\n"
+        f"## 限制\n" + "\n".join(limits) + "\n")
 
 
 def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
@@ -1842,10 +1929,15 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     _write_json(agg / "evidence.json", evidence)
     feedback = _feedback_path(ctx, u, QuadPhase.AGGREGATING.value)
     human = _human_text(ctx, "assembly")
+    brief_block = _brief_text(ctx, limit=1200)
     assembler_prompt = (
         f"汇总 Unit {u.unit_id} 的交付。目标：{u.goal}\n"
         "只读取 evidence.json，写一份简短 report.md。只能陈述 evidence.json 中可核对的"
-        "文件、哈希和验收事实；不要执行命令，不要编造命令输出、时间戳或额外验证。")
+        "文件、哈希和验收事实；不要执行命令，不要编造命令输出、时间戳或额外验证。\n"
+        "报告必须使用标准结构（二级标题）：## 结论 / ## 交付物 / ## 验证 / ## 限制；"
+        "「限制」必须诚实写明未完成项或已知边界。\n"
+        + ("任务书（汇总必须对齐其交付物与验收标准）：\n" + brief_block + "\n"
+           if brief_block else ""))
     if human:
         assembler_prompt += ("\n人工指令（必须落实进 report.md；与 evidence.json 冲突时"
                              "以事实为准并写明）：\n" + _cap(human, 1500))
@@ -1858,7 +1950,8 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     _ensure_running(ctx, u)
     _write_text(agg / "report.draft.md", out)
     _write_text(agg / "report.md",
-                _canonical_report(u.goal, scope, manifest, evidence["phase2"]))
+                _canonical_report(u.goal, scope, manifest, evidence["phase2"],
+                                  brief=_ensure_brief(ctx), missing=missing))
     models = sorted(set([*(u.producer_models or []), model])) if model else list(u.producer_models or [])
     u = ctx.store.update(u.unit_id, expected_rev=u.rev, producer_models=models)
     scope_note = (
@@ -1877,6 +1970,8 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         "# C3 Control-Plane Evidence\n"
         + f"Integration scope: {scope_note}\n"
         + "\n## Human Directives\n" + (_cap(human, 1500) or "(none)")
+        + "\n\n## 任务书（交付合同，C3 必须核对报告是否对齐）\n"
+        + (brief_block or "（无）")
         + "\n\n## report.md\n" + _cap(report_text, 3000)
         + "\n\n## evidence.json\n" + evidence_text
         + "\n\n## Assembler Draft\n" + _cap(draft_text, 8000)
@@ -1952,12 +2047,15 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 candidates = _dependency_candidates(ctx, u)
             except Exception:  # noqa: BLE001  # noqa: swallow（候选读不到不挡规划，只是少了跨父级提示）
                 candidates = []
+            brief_block = _brief_text(ctx, limit=1400)
             prompt = (
                 "你是 Macro-Planner，也是这棵项目结构树的架构师。"
                 "决定当前 Unit 是否继续细分，以及整棵树下一步怎么走。\n"
                 f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
                 f"当前阶段：{u.phase}，mode：{u.mode or '（未设置）'}\n"
                 f"人工指令：{_human_text(ctx, 'plan')}\n"
+                "【任务书（Topic 级可验收合同；收尾/拆分/转执行都必须对齐"
+                "其交付物与验收标准）】\n" + (brief_block or "（无）") + "\n"
                 f"当前汇总：{report.read_text(encoding='utf-8', errors='replace')[:4000] if report.exists() else ''}\n"
                 f"可依赖的已有 Unit（跨父级；只能引用这些 ID；不能引用祖先/失败/退役；"
                 f"不得成环）：{json.dumps(candidates, ensure_ascii=False, sort_keys=True)}\n"
@@ -2027,13 +2125,17 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                    if report.exists() else "")
     evidence_text = (evidence.read_text(encoding="utf-8", errors="replace")
                      if evidence.exists() else "")
+    brief_block = _brief_text(ctx, limit=1400)
     material = (
         json.dumps(decision, ensure_ascii=False, sort_keys=True)
+        + "\n\n## 任务书（交付合同，C4 必须核对决策是否对齐）\n"
+        + (brief_block or "（无）")
         + "\n\n## Delivery Report\n" + report_text
         + "\n\n## Evidence\n" + evidence_text)
     macro_evidence = (
         "## Delivery Report\n" + _cap(report_text, 2400)
-        + "\n\n## Evidence\n" + _cap(evidence_text, 2600))
+        + "\n\n## Evidence\n" + _cap(evidence_text, 2600)
+        + "\n\n## 任务书\n" + (brief_block or "（无）"))
     producer_models = [ctx.planner_model, *(u.producer_models or [])]
     verdict, passed, infra = _check(
         ctx, u, "C4", "macro", material, _primary_producer(producer_models),
@@ -2175,9 +2277,30 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                      if evidence.is_file() else "")
     tree_text = json.dumps(units, ensure_ascii=False, sort_keys=True)
     human = _human_text(ctx, "final")
+    from agent_stack.flow import delivery_standard as DS
+    _ensure_brief(ctx)
+    brief_block = _brief_text(ctx, limit=1800)
+    scorecard = DS.evaluate(ctx.topics, ctx.topic, unit_id=u.unit_id)
+    try:
+        DS.save_scorecard(ctx.topics, ctx.topic, scorecard)
+    except OSError as exc:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.delivery.scorecard_error",
+            "why": f"{type(exc).__name__}: {exc}"[:200]})
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.delivery.scorecard",
+        "status": scorecard.get("status"), "score": scorecard.get("score"),
+        "failures": list(scorecard.get("failures") or [])[:6]})
+    scorecard_text = DS.scorecard_prompt_text(scorecard)
     material = (
         "# Final Delivery Review\n\n## Root Goal\n" + _cap(str(u.goal or ""), 800)
         + "\n\n## Human Directives\n" + (_cap(human, 1500) or "(none)")
+        + "\n\n## 任务书（用户目标的可验收合同；逐条核对交付物与验收标准）\n"
+        + (brief_block or "(none)")
+        + "\n\n## 交付标准评分卡（控制面确定性检查）\n" + scorecard_text
+        + "\n\n## 终审判据补充：必须逐条核对任务书的交付物与质量 rubric；"
+          "任一必需交付物无证据、rubric 未达标、或评分卡有必需项未过，"
+          "一律 reject（存疑不放行）。"
         + "\n\n## Root Report\n" + _cap(report_text, 4200)
         + "\n\n## Root Evidence\n" + _cap(evidence_text, 4200)
         + "\n\n## Unit Tree\n```json\n" + _cap(tree_text, 8000)
@@ -2186,13 +2309,40 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     _write_text(node / "final_review_material.md", material)
     final_evidence = ("## Root Evidence\n" + _cap(evidence_text, 5000)
                       + "\n\n## Human Directives\n"
-                      + (_cap(human, 1500) or "(none)"))
+                      + (_cap(human, 1500) or "(none)")
+                      + "\n\n## 任务书\n" + (brief_block or "(none)")
+                      + "\n\n## 交付标准评分卡\n" + scorecard_text)
     producer_models = list(u.producer_models or [])
-    verdict, passed, infra = _check(
-        ctx, u, "F1", "final", material,
-        _primary_producer(producer_models),
-        exclude_family_extra=_producer_families(producer_models),
-        evidence=final_evidence, count_round=False)
+    if scorecard.get("applicable") and scorecard.get("failures"):
+        # 确定性交付标准未达标：不烧一次模型终审，直接带结构化缺陷打回。
+        failures = set(scorecard.get("failures") or [])
+        reasons, issues = [], []
+        for row in scorecard.get("checks") or []:
+            if not isinstance(row, dict) or row.get("id") not in failures:
+                continue
+            reasons.append(f"{row.get('title')}：{row.get('detail')}")
+            issues.append({
+                "where": f"delivery_scorecard.{row.get('id')}",
+                "what": row.get("detail") or row.get("title"),
+                "fix": "按任务书补齐该交付标准后重跑（见 BRIEF.md）",
+            })
+        verdict = {
+            "verdict": "reject",
+            "reasons": (reasons or ["交付标准评分卡未通过"])[:6],
+            "issues": issues[:12],
+            "deterministic": True,
+            "scorecard": {"status": scorecard.get("status"),
+                          "score": scorecard.get("score"),
+                          "failures": sorted(failures)},
+        }
+        _record_verdict_no_round(ctx, u, "F1", verdict)
+        passed, infra = False, False
+    else:
+        verdict, passed, infra = _check(
+            ctx, u, "F1", "final", material,
+            _primary_producer(producer_models),
+            exclude_family_extra=_producer_families(producer_models),
+            evidence=final_evidence, count_round=False)
     if infra:
         return FlowAction.STAY.value, "F1 没跑成（infra，不烧轮数）"
     if passed:

@@ -40,6 +40,9 @@ from agent_stack.flow.unit_acceptance import acceptance_strength
 REPORT_FILES = ("ASSEMBLY-REPORT.md",)
 #: 报告副本在交付包里的文件名
 REPORT_COPY = "report.md"
+BRIEF_COPY = "BRIEF.md"
+SCORECARD_COPY = "scorecard.json"
+RESULT_COPY = "RESULT.md"
 README = "README.md"
 MANIFEST = "manifest.json"
 FILES_DIR = "files"
@@ -548,6 +551,7 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
     # 汇总报告副本：workspace 里有 ASSEMBLY-REPORT.md，topic 根有 report.md。
     # 两者都在交付包里各放一份：report.md 是人打开就先看到的那一页。
     report_entry: dict | None = None
+    report_body = ""
     report_src = tdir / "report.md"
     report_from_agg = False
     if not report_src.is_file() and quad_units:
@@ -571,6 +575,7 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
                              "report_failed")
             if body.strip():
                 atomic_text(dest / REPORT_COPY, body)
+                report_body = body
                 report_entry = {"path": REPORT_COPY, "bytes": (dest / REPORT_COPY).stat().st_size,
                                 "sha256": sha256_file(dest / REPORT_COPY)}
         except (OSError, ValueError) as exc:  # 链接/硬链接/读取变化也按报告不可信处理
@@ -583,10 +588,6 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
             (dest / REPORT_COPY).unlink(missing_ok=True)
         except OSError:  # noqa: swallow（删不掉旧报告：manifest 已标明没有）
             pass
-
-    keep = {f["path"] for f in files} | ({REPORT_COPY} if report_entry else set())
-    keep |= {README, MANIFEST}
-    removed = _prune(dest, keep, _old_paths(old))
 
     if audit is None:
         audit = _audit_from_events(tdir)
@@ -664,6 +665,33 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
                       "why": str(x.get("why") or "")[:300]}
                      for x in missing[:8]],
     }
+    # 任务书 / 交付标准评分卡 / 结果卡：交付包要能直接回答"用户要什么、
+    # 系统理解成什么、交付了什么、验没验过、还差什么"。没有的就不写、
+    # 不编造（旧项目回填时这些字段可以是 None）。
+    from agent_stack.contracts.brief import brief_summary, brief_to_markdown
+    from agent_stack.flow import task_brief as TB
+    from agent_stack.flow import delivery_standard as DS
+    brief = TB.load_brief(store, topic)
+    card = DS.load_scorecard(store, topic) or DS.evaluate(store, topic)
+    brief_entry = None
+    if brief:
+        try:
+            atomic_text(dest / BRIEF_COPY, brief_to_markdown(brief))
+            brief_entry = {"path": BRIEF_COPY,
+                           "bytes": (dest / BRIEF_COPY).stat().st_size,
+                           "sha256": sha256_file(dest / BRIEF_COPY)}
+        except OSError as exc:
+            log(f"  ! BRIEF.md 副本失败：{exc}")
+    card_entry = None
+    if isinstance(card, dict) and (card.get("applicable") or card.get("checks")):
+        try:
+            atomic_text(dest / SCORECARD_COPY,
+                        json.dumps(card, ensure_ascii=False, indent=1) + "\n")
+            card_entry = {"path": SCORECARD_COPY,
+                          "bytes": (dest / SCORECARD_COPY).stat().st_size,
+                          "sha256": sha256_file(dest / SCORECARD_COPY)}
+        except OSError as exc:
+            log(f"  ! scorecard.json 副本失败：{exc}")
     manifest = {
         "version": 2,
         "topic": topic,
@@ -692,10 +720,51 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
         "completeness": completeness,
         "quad_units": quad_units,
         "report": report_entry or None,
+        "brief": brief_summary(brief) if brief else None,
+        "brief_file": brief_entry,
+        "scorecard": ({**card, "file": card_entry}
+                      if card_entry and isinstance(card, dict) else None),
+        "result": None,
         "commit": _git_head(ws_dir),
         "dir": str(dest),
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    result_card = {
+        "schema": DS.RESULT_SCHEMA, "ok": True, "topic": topic,
+        "goal": manifest["goal"], "phase": manifest["phase"],
+        "outcome": str(meta.get("terminal_outcome")
+                       or getattr(t, "terminal_outcome", "") or ""),
+        "closed_reason": manifest["closed_reason"],
+        "brief": manifest.get("brief") or {},
+        "scorecard": card if isinstance(card, dict) else {},
+        "delivery": {
+            "ready": True, "dir": str(dest), "files": len(files),
+            "bytes": sum(int(f.get("bytes") or 0) for f in files),
+            "completeness": completeness,
+            "report": REPORT_COPY if report_entry else "",
+            "collected_at": manifest["collected_at"],
+        },
+        "files": files,
+        "verification": verify or {},
+        "limitations": DS.limitations_from_report(report_body),
+        "next_steps": [
+            f"打开 {dest}/README.md 与 RESULT.md 查看交付说明",
+            "按 manifest.json 校验每个文件的 sha256（命令见 README.md）",
+        ],
+        "generated_at": manifest["collected_at"],
+    }
+    try:
+        atomic_text(dest / RESULT_COPY, DS.render_result_md(result_card))
+        manifest["result"] = {
+            "path": RESULT_COPY,
+            "bytes": (dest / RESULT_COPY).stat().st_size,
+            "sha256": sha256_file(dest / RESULT_COPY),
+        }
+    except OSError as exc:
+        log(f"  ! RESULT.md 生成失败：{exc}")
+    keep = {f["path"] for f in files} | ({REPORT_COPY} if report_entry else set())
+    keep |= {README, MANIFEST, BRIEF_COPY, SCORECARD_COPY, RESULT_COPY}
+    removed = _prune(dest, keep, _old_paths(old))
 
     atomic_text(dest / README, _render_readme(manifest))
     atomic_text(dest / MANIFEST,
@@ -763,6 +832,15 @@ def _render_readme(m: dict) -> str:
                      f"（topics/{m.get('topic')}/workspace）")
     if m.get("source_epic"):
         lines.append(f"- Epic：{m.get('source_epic')}")
+    _card = m.get("scorecard") or {}
+    if _card:
+        _status = str(_card.get("status") or "?")
+        _score = _card.get("score")
+        lines.append(f"- 交付标准：**{_status}**"
+                     + (f"（{_score} 分）" if _score is not None else ""))
+        if _card.get("failures"):
+            lines.append("- 未达标项：" + "、".join(
+                str(x) for x in (_card.get("failures") or [])[:6]))
     leaf_out = [f for f in (m.get("files") or [])
                 if f.get("source") == "leaf_worktree"]
     if leaf_out:
@@ -781,8 +859,14 @@ def _render_readme(m: dict) -> str:
         "## 从这里看",
         "",
         "- `README.md` —— 本说明（人读）",
+        "- `RESULT.md` —— 结果卡：任务书、评分卡、产物、限制与下一步"
+        if m.get("result") else "- `RESULT.md` —— 无（结果卡生成失败）",
         "- `report.md` —— 汇总报告"
         if m.get("report") else "- `report.md` —— 无（汇总阶段没有落盘报告）",
+        "- `BRIEF.md` —— 任务书：系统如何理解目标与验收标准"
+        if m.get("brief_file") else "- `BRIEF.md` —— 无（历史项目未生成任务书）",
+        "- `scorecard.json` —— 交付标准评分卡（确定性检查）"
+        if m.get("scorecard") else "- `scorecard.json` —— 无（未评估）",
         "- `files/` —— 最终产物副本，保留工作区相对路径",
         "- `manifest.json` —— 机器清单：每个文件的字节数、sha256、来源工作流",
         "",

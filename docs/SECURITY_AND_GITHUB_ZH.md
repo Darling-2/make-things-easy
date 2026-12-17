@@ -33,11 +33,28 @@
 
 ## 上传前检查
 
+先跑自动化闸门（与 CI 同一个脚本，命中即退出 1，证据已脱敏）：
+
+```bash
+python3 scripts/privacy-scan.py            # 扫 Git 跟踪的文件（GitHub 上可见的那份）
+python3 scripts/privacy-scan.py --staged   # 只扫暂存区（pre-commit）
+python3 scripts/privacy-scan.py --all      # 扫工作目录全部文件（含未跟踪）
+```
+
+规则住在 `src/agent_stack/ops/privacy.py`：私钥块、常见 token 前缀、`Bearer` 令牌、
+个人 home 路径（`/home/<name>`、`/Users/<name>`、`C:\Users\<name>`）、私网 IP、
+真实邮箱、以及被跟踪的敏感文件名（`.env`、`config/private/`、`config/stack.env`、
+`secrets/`、`topics/`、`life/`、`deliverables/`、`*.pem`/`*.key`/`*.db`/`*.log` 等）。
+`example.com` / `.invalid` / `/home/user` 这类占位符放行；报告只显示脱敏片段
+（token 前 4 位、邮箱 `a***@domain`、路径 `/home/***`），不会把敏感值写进公开 CI 日志。
+
+自动化闸门查的是"形状明确"的泄漏；仍然需要人眼确认的步骤：
+
 1. 审查 `git status --short` 和 `git diff --cached --stat`，确认只有预期源码与通用文档。
-2. 搜索高熵密钥、常见 token 前缀、私网 IP、个人 home 路径、真实邮箱、聊天内容和可识别主题名。
-3. 检查图片、日志、测试 fixture、Git 历史、子模块和大文件；截图也可能包含个人数据。
-4. 运行离线测试与静态检查，确认没有意外访问 live 服务。
-5. 如果敏感值曾进入 Git 历史，删除当前文件不够；应轮换密钥并清理历史后再公开。
+2. 除上述正则覆盖外，再检查图片、日志、测试 fixture、Git 历史、子模块和大文件；
+   截图也可能包含个人数据。
+3. 运行离线测试与静态检查，确认没有意外访问 live 服务。
+4. 如果敏感值曾进入 Git 历史，删除当前文件不够；应轮换密钥并清理历史后再公开。
 
 本目录是新生成的发布副本，不包含 Pi `.git` 历史。上传前仍应在目标 GitHub 仓库检查最终提交和 Actions 日志。
 

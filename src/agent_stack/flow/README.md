@@ -29,7 +29,8 @@
 
 | 文件 | 职责 |
 |---|---|
-| `deliverables.py` | 交付包收集（含 Quad 按 Unit 分区） |
+| `deliverables.py` | 交付包收集（含 Quad 按 Unit 分区；RESULT/BRIEF/scorecard 入包） |
+| `delivery_standard.py` | 确定性交付评分卡 + 统一结果卡（F1 前置闸、`RESULT.md`） |
 | `delivery_dispatch.py` | 终态收口、回执入箱、投递 |
 | `delivery_gate.py` | 交付闸 |
 
@@ -49,7 +50,8 @@
 
 | 文件 | 职责 |
 |---|---|
-| `intake.py` | 统一入口、打标签、复杂度闸 |
+| `intake.py` | 统一入口、打标签、复杂度闸；提交即落任务书 |
+| `task_brief.py` | 任务书生命周期（`brief.json` / `BRIEF.md`）：确定性构建、幂等落盘、读取 |
 | `engine_router.py` | Quad / legacy 路由 |
 | `roles.py` | 可派角色注册表 |
 | `slots.py` / `budget.py` | 槽位、预算账本 |

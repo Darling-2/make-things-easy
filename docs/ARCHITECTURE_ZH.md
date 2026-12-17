@@ -77,6 +77,33 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级只有在子级全部终结后才恢复，失败子项会收敛为父级失败，而非无限等待。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
 
+## 任务书与交付标准（模糊目标 → 标准化交付）
+
+用户只给一句高级指令时，系统不再让 C1/C4/F1 各自从原文里猜"要交付
+什么、怎样算达标"：
+
+- **任务书（`contracts/brief.py` + `flow/task_brief.py`）**：Intake 提交时
+  确定性构建并幂等落盘 `<topics>/<topic>/brief.json` 与 `BRIEF.md`：
+  任务类型、交付物清单（每项带可检查验收标准）、显式约束、非目标、
+  默认假设、不阻塞的待澄清问题（附默认答案）、质量 rubric 与
+  Definition of Done；外部 `delivery` 契约的 requirements 合并进交付物。
+  任务书不调用模型、不随轮次重写——同一目标得到同一份合同。
+- **主线对齐**：C1 微观计划、C4 宏观决策、task 执行提示词、C3 汇总与
+  F1 终审都携带同一份任务书；`_canonical_report` 输出标准四节
+  （结论 / 交付物 / 验证 / 限制），限制必须诚实写明未产出项。
+- **确定性交付评分卡（`flow/delivery_standard.py`）**：根 F1 调用模型前，
+  控制面先检查任务书完整、报告四节齐全、聚合证据可读、产物 sha256 与
+  聚合快照逐字节一致、存在运行级验收信号、Unit 树无失败成员。必需项
+  未达标时**不调用模型终审**，直接带结构化缺陷打回并按既有 F1 轮次/
+  定向返工路径处理；评分卡写入 `delivery_scorecard.json` 并进入 F1
+  材料/证据。没有真实聚合证据时状态是 `not_evaluated`（判不了 ≠ 正常）。
+- **交付包与结果卡**：`flow/deliverables.py` 收口时写入 `RESULT.md`
+  （人读结果卡：目标理解/产物/验证/评分卡/限制/下一步）、`BRIEF.md`、
+  `scorecard.json`；`manifest.json` 增加 `brief`/`scorecard`/`result`
+  字段。用户用 `agent-stack brief <topic>` 看系统如何理解目标，用
+  `agent-stack result <topic>` 看交付结果卡；控制台项目交付视图同步
+  展示结果卡/任务书/评分卡入口。
+
 ## 隔离与交付边界
 
 一个 Topic 只有一个**项目级工作区**（`<topics>/<topic>/workspace`）：所有 Unit 的探索、执行和父级整合都在同一棵树上，不再为每个 Unit/task 建 worktree。写会话按 `write_set` 加路径锁：**写集不相交的 task/Unit 可以并行，相交的排队**；聚合/证据读取用独占快照锁，避免读到一半被写。不同 Topic 有独立工作区和锁目录，文件层互不影响。sandbox 限制执行进程访问宿主环境；Checker、write-set 和提交逻辑在变更进入共享历史之前做审查。write-set 当前是**提交/合并闸门**，不能被描述成工作区内部的逐路径操作系统权限。对非代码任务，文件工件也应有明确的创建、验证、引用和回收策略。
@@ -145,7 +172,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（102 个，[A14] 会核对这张表）
+### 14.1 单测清单（104 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -208,6 +235,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_needs_human_actions.py` | 待人工动作契约 |
 | `test_paper_datasets.py` | paper 数据集适配器 |
 | `test_patch_selfheal.py` | 供应链自愈契约 |
+| `test_privacy_scan.py` | 发布卫生扫描：密钥/个人信息/敏感文件命中、占位符放行、证据脱敏、真实仓库干净 |
 | `test_process_port.py` | ports.process 跨平台原语：判活、终止子进程、负载形态、磁盘余量 |
 | `test_promotion.py` | 叶子提升 fail-closed |
 | `test_proposal_lineage.py` | 提案血统账幂等 |
@@ -240,6 +268,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |
 | `test_topic_tag_callback.py` | TopicTag 回执字段往返 |
+| `test_task_brief_delivery.py` | 任务书确定性构建/落盘幂等、交付标准评分卡（sha 篡改/缺节/未评估）、F1 确定性打回不烧模型、结果卡与交付包、CLI brief/result |
 | `test_transcripts.py` | 转录只追加/截断/产物哈希/槽位名安全 |
 | `test_turnaround.py` | 链上下文/探索预检/角色切换 |
 | `test_unit_acceptance.py` | 容器验收剧本 |

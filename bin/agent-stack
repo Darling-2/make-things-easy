@@ -1453,7 +1453,8 @@ cmd_enter() {
   hdr "从这里开始"
   echo "  agent-stack tell <agent> \"话\"    给另一个 agent 写 prompt"
   echo "  agent-stack inbox <agent>        看某人收件箱"
-  echo "  agent-stack submit \"你的目标\"    提交受审的多智能体任务"
+  echo "  agent-stack submit \"你的目标\"    提交任务（自动生成任务书并进入 Unit 树）"
+  echo "  agent-stack result <topic>       看交付结果卡（产物/验证/限制）"
   echo "  agent-stack tasks                看任务进度与 agent 对话"
   echo "  agent-stack tiers                看/切模型档位"
   echo "  agent-stack doctor               自检（升级后先跑这个）"
@@ -1486,7 +1487,9 @@ agent-stack — 多智能体系统
     report [--json]        今日报告（改了什么、要不要回滚）
 
   交任务 · 会花 token
-    submit "目标"          提交新目标到 Quad-Step Unit 树（推荐）
+    submit "目标"          提交新目标到 Quad-Step Unit 树（推荐）；自动生成任务书
+    brief <topic>          看系统如何理解你的目标（交付物/验收标准/默认假设）
+    result <topic>         看交付结果卡（产物/验证/评分卡/限制/下一步）
     task "目标"            submit 的兼容别名；可选 [--topic 名字]
     topic <子命令>         项目隔离：new / list / status / pause / resume / enqueue
     tell <agent> "话"      给某个 agent 写 prompt（事件驱动，非定时）
@@ -2025,6 +2028,9 @@ PY
   # 交付物集中地：每个项目一个文件夹（README/report/files/manifest）。
   delivery) shift; python3 "$STACK/scripts/flow.py" delivery "$@" ;;
   submit)  shift; python3 "$STACK/scripts/flow.py" submit "$@" ;;
+  # 用户视角的两个简单命令：看系统如何理解目标（任务书）、看最终交付结果卡。
+  brief)   shift; python3 "$STACK/scripts/flow.py" brief "$@" ;;
+  result)  shift; python3 "$STACK/scripts/flow.py" result "$@" ;;
   stack)   shift; python3 "$STACK/scripts/flow.py" "${@:-status}" ;;
   # 人工介入：网页端同一套规则（flow/intervention.py），CLI 只是另一个入口。
   intervene)   shift; python3 "$STACK/scripts/flow.py" intervene "$@" ;;

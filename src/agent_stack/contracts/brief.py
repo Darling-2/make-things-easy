@@ -1,0 +1,629 @@
+"""任务书（Task Brief）契约：把一句模糊的高级目标变成可验收的交付合同。
+
+为什么需要它
+------------
+用户只给一句高级指令时，系统此前只有 ``topic.goal`` 一句原文：
+C1 规划、C4 拆分、F1 终审各自从这句原文里"猜"交付物与验收标准，
+同一个目标在不同阶段可能被理解成不同的东西，最终交付质量取决于
+模型当轮的即兴发挥。
+
+任务书把"我理解你要什么"显式化、标准化：
+
+  · 目标（objective）与任务类型（task_type）
+  · 交付物清单（deliverables）：每项都带可检查的验收标准
+  · 约束 / 非目标 / 默认假设 / 待澄清问题（不阻塞，写明默认答案）
+  · 质量评分标准（quality_rubric）与完成定义（definition_of_done）
+
+本模块是**纯函数**：不读文件、不调模型、不写状态（零依赖）。
+确定性构建：同一目标与交付契约得到同一份任务书（created_at 由调用方
+传入时完全确定）。外部调用方传入的 delivery 契约会合并进交付物，
+保证既有外部验收要求不丢。
+
+写者从严、读者宽容：``build_brief`` 产出完整形状；``validate_brief``
+是写前 fail-closed 校验，返回稳定违规码列表（空 = 通过）。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from .base import Contract
+
+__all__ = [
+    "BRIEF_SCHEMA",
+    "TASK_TYPES",
+    "RUBRIC_DIMENSIONS",
+    "TaskBrief",
+    "build_brief",
+    "validate_brief",
+    "brief_to_markdown",
+    "brief_prompt_text",
+    "brief_summary",
+]
+
+BRIEF_SCHEMA = "task_brief_v1"
+
+#: 任务类型词表。不是"阶段"，而是"这一单最终交付什么"。
+TASK_TYPES = (
+    "code_change",   # 改代码 / 修 bug / 重构 / 升级
+    "build_tool",    # 做一个工具 / 应用 / 服务 / 系统
+    "research",      # 调研 / 对比 / 评估 / 综述
+    "analysis",      # 数据分析 / 指标 / 报表
+    "doc",           # 文档 / 手册 / 教程
+    "automation",    # 自动化流程 / 批处理 / 定时任务
+    "ops",           # 部署 / 运维 / 配置 / 监控
+    "design",        # 架构 / 方案 / 接口设计
+    "general",       # 无法归类时的通用交付
+)
+
+#: 通用质量维度（所有任务类型都适用）。type-specific 维度追加在后面。
+RUBRIC_DIMENSIONS = (
+    "correctness",
+    "completeness",
+    "verification",
+    "usability",
+    "honesty",
+)
+
+_TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "code_change": (
+        "修复", "修 bug", "bug", "报错", "重构", "升级", "优化", "迁移",
+        "实现", "新增", "接入", "改造", "fix", "refactor", "upgrade",
+        "migrate", "patch", "implement", "debug",
+    ),
+    "build_tool": (
+        "做一个", "做个", "开发一个", "开发", "构建一个", "搭建", "新建",
+        "工具", "应用", "系统", "平台", "网站", "cli", "脚本", "机器人",
+        "bot", "tool", "app", "service", "build", "create",
+    ),
+    "research": (
+        "调研", "研究", "对比", "比较", "评估", "综述", "论文", "调查",
+        "竞品", "可行性", "research", "survey", "compare", "evaluate",
+        "benchmark", "review",
+    ),
+    "analysis": (
+        "分析", "统计", "指标", "报表", "可视化", "数据", "洞察",
+        "analyze", "analysis", "metric", "dashboard", "dataset",
+    ),
+    "doc": (
+        "文档", "说明书", "手册", "教程", "指南", "readme", "wiki",
+        "documentation", "guide", "manual", "tutorial",
+    ),
+    "automation": (
+        "自动化", "定时", "批量", "流水线", "工作流", "pipeline",
+        "automate", "workflow", "batch", "cron", "schedule",
+    ),
+    "ops": (
+        "部署", "运维", "配置", "监控", "备份", "恢复", "安装", "上线",
+        "deploy", "ops", "monitor", "backup", "install", "configure",
+    ),
+    "design": (
+        "架构", "设计", "方案", "原型", "接口设计", "数据模型",
+        "architecture", "design", "prototype", "schema",
+    ),
+}
+
+#: 约束句提取：句子含这些词才视为"用户明确提出的约束"。
+_CONSTRAINT_RE = re.compile(
+    r"必须|不要|不能|不得|禁止|仅|只|限制|不超过|至少|要求|兼容|"
+    r"使用|采用|保留|避免|不许|务必|"
+    r"\bmust\b|\bshould\b|\bwithout\b|\bonly\b|\bno\s+\w+|\buse\s+\w+|"
+    r"\bkeep\b|\bavoid\b",
+    re.I,
+)
+_CLAUSE_SPLIT = re.compile(r"[。；;！!？?\n]+")
+_TITLE_CAP = 48
+_MAX_CONSTRAINTS = 8
+_MAX_CLAUSE = 180
+
+_TYPE_DELIVERABLES: dict[str, list[dict]] = {
+    "code_change": [
+        {"id": "d1", "name": "变更产物", "required": True,
+         "description": "完成目标所需的代码/配置修改，范围与任务书一致",
+         "acceptance": "变更文件存在、可定位，且相关测试或验收命令通过"},
+        {"id": "d2", "name": "验证证据", "required": True,
+         "description": "可复现的测试/验收命令与真实结果",
+         "acceptance": "至少一条可执行验收命令返回成功并记录在 evidence.json"},
+        {"id": "d3", "name": "变更与使用说明", "required": True,
+         "description": "改了什么、如何验证、兼容性影响与限制",
+         "acceptance": "汇总报告包含结论/交付物/验证/限制四节且与证据一致"},
+    ],
+    "build_tool": [
+        {"id": "d1", "name": "可运行产物", "required": True,
+         "description": "可直接运行/打开的核心工具或应用",
+         "acceptance": "按使用说明启动后能完成目标描述的核心动作"},
+        {"id": "d2", "name": "使用说明", "required": True,
+         "description": "安装/启动/输入输出/最小示例",
+         "acceptance": "新用户照说明可复现一次完整使用"},
+        {"id": "d3", "name": "验证证据", "required": True,
+         "description": "端到端运行或测试的真实结果",
+         "acceptance": "至少一条运行级验收命令返回成功并记录在 evidence.json"},
+        {"id": "d4", "name": "限制与风险", "required": True,
+         "description": "已知边界、未完成项与使用风险",
+         "acceptance": "汇总报告的「限制」节明确写出"},
+    ],
+    "research": [
+        {"id": "d1", "name": "调研报告", "required": True,
+         "description": "结构化的结论、依据与对比",
+         "acceptance": "每个关键结论都有可核对的来源或证据"},
+        {"id": "d2", "name": "来源清单", "required": True,
+         "description": "引用来源/文件/数据的位置",
+         "acceptance": "来源可定位、可复核，不编造出处"},
+        {"id": "d3", "name": "建议与限制", "required": True,
+         "description": "可执行的建议、适用条件与不确定性",
+         "acceptance": "汇总报告给出明确建议并写明限制"},
+    ],
+    "analysis": [
+        {"id": "d1", "name": "分析结果", "required": True,
+         "description": "数据、指标与核心结论",
+         "acceptance": "结论可由数据与脚本复算"},
+        {"id": "d2", "name": "方法与复现", "required": True,
+         "description": "统计口径、处理步骤与脚本",
+         "acceptance": "按步骤可复现同一结果"},
+        {"id": "d3", "name": "结论与限制", "required": True,
+         "description": "结论、假设与数据局限",
+         "acceptance": "汇总报告写明限制与未覆盖范围"},
+    ],
+    "doc": [
+        {"id": "d1", "name": "文档产物", "required": True,
+         "description": "完成目标所需的文档/手册/指南",
+         "acceptance": "文档文件存在且覆盖任务书要求的主题"},
+        {"id": "d2", "name": "准确性与链接校验", "required": True,
+         "description": "描述与现状一致，示例可运行、链接有效",
+         "acceptance": "文档中引用的路径/命令/链接可核对"},
+        {"id": "d3", "name": "使用示例与限制", "required": True,
+         "description": "最小可用示例与已知限制",
+         "acceptance": "示例可照做，限制在报告中写明"},
+    ],
+    "automation": [
+        {"id": "d1", "name": "自动化流程", "required": True,
+         "description": "可重复执行的脚本/流水线/配置",
+         "acceptance": "按说明运行一次可完成预期动作"},
+        {"id": "d2", "name": "运行与回滚说明", "required": True,
+         "description": "如何触发、如何停止、如何回滚",
+         "acceptance": "说明覆盖运行、失败处理与回滚"},
+        {"id": "d3", "name": "验证证据", "required": True,
+         "description": "试运行或断言的真实结果",
+         "acceptance": "至少一条可执行验收命令返回成功并记录在 evidence.json"},
+    ],
+    "ops": [
+        {"id": "d1", "name": "配置/部署变更", "required": True,
+         "description": "完成目标所需的环境或配置改动",
+         "acceptance": "变更可定位、可复现"},
+        {"id": "d2", "name": "验证与回滚", "required": True,
+         "description": "变更后的验证步骤与失败回滚路径",
+         "acceptance": "验证命令通过，回滚步骤明确"},
+        {"id": "d3", "name": "操作说明", "required": True,
+         "description": "执行步骤、影响范围与注意事项",
+         "acceptance": "接手人可按说明操作"},
+    ],
+    "design": [
+        {"id": "d1", "name": "设计方案", "required": True,
+         "description": "架构/接口/数据模型设计及边界",
+         "acceptance": "方案覆盖目标与约束，边界清晰"},
+        {"id": "d2", "name": "关键决策与权衡", "required": True,
+         "description": "备选方案、取舍理由与风险",
+         "acceptance": "每个关键决策有理由与代价说明"},
+        {"id": "d3", "name": "落地与验收路径", "required": True,
+         "description": "如何实现、如何验证达成目标",
+         "acceptance": "给出可执行的实施与验收步骤"},
+    ],
+    "general": [
+        {"id": "d1", "name": "主要交付物", "required": True,
+         "description": "直接满足目标的产物",
+         "acceptance": "产物存在、可定位、覆盖目标"},
+        {"id": "d2", "name": "验证证据", "required": True,
+         "description": "可复现的验证命令与结果",
+         "acceptance": "至少一条可执行验收命令返回成功并记录在 evidence.json"},
+        {"id": "d3", "name": "使用与交接说明", "required": True,
+         "description": "如何使用、如何复现、有哪些限制",
+         "acceptance": "汇总报告包含结论/交付物/验证/限制四节"},
+    ],
+}
+
+_COMMON_RUBRIC: list[dict] = [
+    {"dimension": "correctness", "label": "正确性",
+     "bar": "交付物满足任务书目标与约束，关键断言有可核对证据"},
+    {"dimension": "completeness", "label": "完整性",
+     "bar": "任务书列出的交付物全部产出且可定位"},
+    {"dimension": "verification", "label": "可验证性",
+     "bar": "有可执行、能失败的验收命令与真实结果，不以自述代替"},
+    {"dimension": "usability", "label": "可用性",
+     "bar": "用户可按说明直接使用、复现或接手"},
+    {"dimension": "honesty", "label": "诚实性",
+     "bar": "未验证项、限制与风险明确写出，不夸大"},
+]
+
+_TYPE_RUBRIC: dict[str, list[dict]] = {
+    "code_change": [
+        {"dimension": "maintainability", "label": "可维护性",
+         "bar": "改动集中、复用现有能力、有测试或验收覆盖"},
+    ],
+    "build_tool": [
+        {"dimension": "maintainability", "label": "可维护性",
+         "bar": "结构清晰、边界明确、有可重复的验证方式"},
+    ],
+    "research": [
+        {"dimension": "sourcing", "label": "来源可核对",
+         "bar": "关键结论有可追溯来源或数据依据"},
+        {"dimension": "actionability", "label": "可执行性",
+         "bar": "给出明确建议或下一步，并说明适用条件"},
+    ],
+    "analysis": [
+        {"dimension": "reproducibility", "label": "可复现性",
+         "bar": "口径、步骤与脚本足以复算同一结果"},
+    ],
+    "doc": [
+        {"dimension": "accuracy", "label": "准确性",
+         "bar": "描述与代码/现状一致，示例可运行"},
+    ],
+    "automation": [
+        {"dimension": "safety", "label": "安全可回滚",
+         "bar": "变更可验证、可停止、可回滚，不破坏现有能力"},
+    ],
+    "ops": [
+        {"dimension": "safety", "label": "安全可回滚",
+         "bar": "变更可验证、可回滚，不破坏现有能力"},
+    ],
+    "design": [
+        {"dimension": "feasibility", "label": "可落地性",
+         "bar": "方案有明确边界、依赖与验收路径"},
+    ],
+    "general": [],
+}
+
+_DEFAULT_CONSTRAINTS = (
+    "在现有项目与运行环境内交付，不引入未授权的外部依赖",
+    "不破坏现有可用功能；如有破坏性变更必须在限制中说明",
+)
+
+_DEFAULT_ASSUMPTIONS = (
+    "用户未逐项指定实现方式：按当前项目/环境的标准做法推进",
+    "无法实时向用户确认的细节采用任务书中的默认假设，并记录在案",
+    "验收以可复现证据为准，不以执行者自述为准",
+)
+
+_DEFAULT_CLARIFICATIONS = (
+    {"question": "目标未指定运行/技术环境？",
+     "default_assumption": "沿用当前仓库与系统环境（跨平台优先、标准库优先）",
+     "blocking": False},
+    {"question": "目标未指定量化验收阈值？",
+     "default_assumption": "按质量评分标准全部达标，并附可复现验收证据",
+     "blocking": False},
+    {"question": "目标未指定交付形式？",
+     "default_assumption": "可运行/可阅读的产物 + 使用说明 + 验证与限制报告",
+     "blocking": False},
+)
+
+_DOD = (
+    "任务书列出的必需交付物全部产出，并可在交付包或工作区定位",
+    "验收命令已真实执行且结果为通过（evidence.json 可核对）",
+    "汇总报告包含 结论/交付物/验证/限制 四节，且内容与证据一致",
+    "限制与未验证项已明确写出，无隐瞒",
+    "最终交付经独立终审（F1）通过",
+)
+
+
+@dataclass(frozen=True)
+class TaskBrief(Contract):
+    """任务书数据形状。字段全部带默认值，历史文件可容忍缺字段。"""
+
+    schema: str = BRIEF_SCHEMA
+    title: str = ""
+    objective: str = ""
+    task_type: str = "general"
+    deliverables: list = field(default_factory=list)
+    constraints: list = field(default_factory=list)
+    non_goals: list = field(default_factory=list)
+    assumptions: list = field(default_factory=list)
+    clarifications: list = field(default_factory=list)
+    quality_rubric: list = field(default_factory=list)
+    definition_of_done: list = field(default_factory=list)
+    source: str = "deterministic"
+    created_at: str = ""
+
+
+def _clean(text) -> str:
+    return " ".join(str(text or "").split()).strip()
+
+
+def _title(goal: str) -> str:
+    first = re.split(r"[。；;！!？?\n]", goal.strip())[0].strip()
+    text = first or goal.strip()
+    if len(text) > _TITLE_CAP:
+        return text[: _TITLE_CAP - 1].rstrip() + "…"
+    return text
+
+
+def detect_task_type(goal: str) -> str:
+    """按关键词命中数判定任务类型；同分按词表顺序优先。"""
+    text = str(goal or "").lower()
+    best, best_hits = "general", 0
+    for kind in TASK_TYPES:
+        if kind == "general":
+            continue
+        hits = sum(1 for kw in _TYPE_KEYWORDS.get(kind, ())
+                   if kw.lower() in text)
+        if hits > best_hits:
+            best, best_hits = kind, hits
+    return best
+
+
+def extract_constraints(goal: str) -> list[str]:
+    """从目标原文提取用户明确写出的约束句（不臆造、不改写）。"""
+    out: list[str] = []
+    for sentence in _CLAUSE_SPLIT.split(str(goal or "")):
+        sentence = _clean(sentence)
+        if not sentence:
+            continue
+        match = _CONSTRAINT_RE.search(sentence)
+        if not match:
+            continue
+        # 去掉约束标记之前的铺垫（"帮我做一个……工具，必须跨平台" → "必须跨平台"）。
+        head = sentence[:match.start()]
+        cut = max(head.rfind("，"), head.rfind(","), head.rfind("："),
+                  head.rfind(":"))
+        text = sentence[cut + 1:].strip() if cut >= 0 else sentence
+        if not text or len(text) > _MAX_CLAUSE:
+            continue
+        if text not in out:
+            out.append(text)
+        if len(out) >= _MAX_CONSTRAINTS:
+            break
+    return out
+
+
+def _merge_delivery(deliverables: list[dict], delivery) -> list[dict]:
+    """把外部交付契约里的 requirements 合并成交付物（保持向后兼容）。"""
+    if not isinstance(delivery, dict):
+        return deliverables
+    rows: list[tuple[str, str, str]] = []
+    reqs = delivery.get("requirements")
+    if isinstance(reqs, list):
+        for i, req in enumerate(reqs, 1):
+            if isinstance(req, dict):
+                rid = _clean(req.get("id")) or f"req-{i}"
+                text = _clean(req.get("text")) or _clean(req.get("name"))
+                cmd = _clean(req.get("cmd"))
+                if text:
+                    rows.append((rid, text, cmd or text))
+            elif isinstance(req, str) and req.strip():
+                rows.append((f"req-{i}", _clean(req), _clean(req)))
+    else:
+        for i, (key, value) in enumerate(delivery.items()):
+            k = _clean(key)
+            if not k or k in {"intake_cutover", "source_epic", "milestone",
+                              "project", "open_ended"}:
+                continue
+            if isinstance(value, str) and value.strip():
+                rows.append((k, _clean(value), _clean(value)))
+    if not rows:
+        return deliverables
+    known = {d.get("id") for d in deliverables if isinstance(d, dict)}
+    merged = [dict(d) for d in deliverables if isinstance(d, dict)]
+    for rid, text, acceptance in rows:
+        did = f"ext:{rid}"
+        if did in known:
+            continue
+        merged.append({
+            "id": did, "name": text[:80], "required": True,
+            "description": text,
+            "acceptance": acceptance,
+            "external": True,
+        })
+    return merged
+
+
+def build_brief(goal: str, *, delivery=None, task_type: str = "",
+                now: str = "") -> dict:
+    """确定性构建任务书（不调用模型、不读文件）。"""
+    raw = str(goal or "").strip()
+    kind = task_type if task_type in TASK_TYPES else detect_task_type(raw)
+    constraints = extract_constraints(raw)
+    if not constraints:
+        constraints = list(_DEFAULT_CONSTRAINTS)
+    deliverables = [dict(x) for x in _TYPE_DELIVERABLES.get(
+        kind, _TYPE_DELIVERABLES["general"])]
+    deliverables = _merge_delivery(deliverables, delivery)
+    rubric = [dict(x) for x in _COMMON_RUBRIC] + [
+        dict(x) for x in _TYPE_RUBRIC.get(kind, [])]
+    clarifications = [dict(x) for x in _DEFAULT_CLARIFICATIONS]
+    if isinstance(delivery, dict) and delivery.get("open_ended"):
+        clarifications.append({
+            "question": "开放性目标如何判定真正达成？",
+            "default_assumption": "以可观察现实结果与独立验收证据为准，不以文件存在为准",
+            "blocking": False,
+        })
+    created = now or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "schema": BRIEF_SCHEMA,
+        "title": _title(raw) or "未命名目标",
+        "objective": raw,
+        "task_type": kind,
+        "deliverables": deliverables,
+        "constraints": constraints,
+        "non_goals": [
+            "任务书未明确要求、且对达成目标非必需的范围扩展",
+            "未经授权的账号、付费或对外发布动作",
+        ],
+        "assumptions": list(_DEFAULT_ASSUMPTIONS),
+        "clarifications": clarifications,
+        "quality_rubric": rubric,
+        "definition_of_done": list(_DOD),
+        "source": "deterministic+delivery" if (
+            isinstance(delivery, dict) and delivery) else "deterministic",
+        "created_at": created,
+    }
+
+
+def validate_brief(brief) -> list[str]:
+    """fail-closed 校验：返回稳定违规码列表（空 = 通过）。"""
+    if not isinstance(brief, dict):
+        return ["brief.not_dict"]
+    bad: list[str] = []
+    if _clean(brief.get("schema")) != BRIEF_SCHEMA:
+        bad.append("schema.invalid")
+    if not _clean(brief.get("objective")):
+        bad.append("objective.empty")
+    if _clean(brief.get("task_type")) not in TASK_TYPES:
+        bad.append("task_type.invalid")
+    deliverables = brief.get("deliverables")
+    if not isinstance(deliverables, list) or not deliverables:
+        bad.append("deliverables.empty")
+    else:
+        seen: set[str] = set()
+        for i, row in enumerate(deliverables, 1):
+            if not isinstance(row, dict):
+                bad.append(f"deliverables[{i}].not_dict")
+                continue
+            did = _clean(row.get("id"))
+            if not did:
+                bad.append(f"deliverables[{i}].id.empty")
+            elif did in seen:
+                bad.append(f"deliverables[{i}].id.duplicate")
+            else:
+                seen.add(did)
+            if not _clean(row.get("name")):
+                bad.append(f"deliverables[{i}].name.empty")
+            if not _clean(row.get("acceptance")):
+                bad.append(f"deliverables[{i}].acceptance.empty")
+    rubric = brief.get("quality_rubric")
+    if not isinstance(rubric, list) or not rubric:
+        bad.append("quality_rubric.empty")
+    else:
+        for i, row in enumerate(rubric, 1):
+            if not isinstance(row, dict):
+                bad.append(f"quality_rubric[{i}].not_dict")
+            elif not _clean(row.get("dimension")) or not _clean(row.get("bar")):
+                bad.append(f"quality_rubric[{i}].incomplete")
+    dod = brief.get("definition_of_done")
+    if not isinstance(dod, list) or not dod:
+        bad.append("definition_of_done.empty")
+    for key in ("constraints", "non_goals", "assumptions", "clarifications"):
+        if not isinstance(brief.get(key), list):
+            bad.append(f"{key}.not_list")
+    return bad
+
+
+def brief_summary(brief) -> dict:
+    """紧凑摘要（控制台/事件/交付 manifest 用）。"""
+    if not isinstance(brief, dict) or not brief:
+        return {}
+    return {
+        "title": _clean(brief.get("title"))[:120],
+        "task_type": _clean(brief.get("task_type")),
+        "source": _clean(brief.get("source")),
+        "deliverable_count": len(brief.get("deliverables") or []),
+        "deliverables": [
+            {"id": _clean(x.get("id")), "name": _clean(x.get("name"))[:80]}
+            for x in (brief.get("deliverables") or []) if isinstance(x, dict)
+        ][:12],
+        "rubric": [
+            {"dimension": _clean(x.get("dimension")),
+             "label": _clean(x.get("label")),
+             "bar": _clean(x.get("bar"))[:160]}
+            for x in (brief.get("quality_rubric") or []) if isinstance(x, dict)
+        ][:12],
+        "assumption_count": len(brief.get("assumptions") or []),
+        "clarification_count": len(brief.get("clarifications") or []),
+    }
+
+
+def _cell(value, limit: int = 120) -> str:
+    text = _clean(value).replace("|", "\\|")
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def brief_to_markdown(brief) -> str:
+    """人读任务书（落盘 BRIEF.md / 交付包 BRIEF.md）。"""
+    b = brief if isinstance(brief, dict) else {}
+    lines = [
+        f"# 任务书 · {_clean(b.get('title')) or '未命名目标'}",
+        "",
+        f"> 类型：`{_clean(b.get('task_type')) or 'general'}` ｜ "
+        f"来源：{_clean(b.get('source')) or 'deterministic'} ｜ "
+        f"生成：{_clean(b.get('created_at'))}",
+        "",
+        "## 目标",
+        "",
+        _clean(b.get("objective")) or "（空）",
+        "",
+        "## 交付物",
+        "",
+        "| ID | 交付物 | 说明 | 验收标准 |",
+        "|---|---|---|---|",
+    ]
+    for d in b.get("deliverables") or []:
+        if not isinstance(d, dict):
+            continue
+        lines.append(
+            f"| {_cell(d.get('id'), 24)} | {_cell(d.get('name'), 60)} "
+            f"| {_cell(d.get('description'), 120)} "
+            f"| {_cell(d.get('acceptance'), 140)} |")
+    lines += ["", "## 约束", ""]
+    constraints = b.get("constraints") or []
+    lines += [f"- {_clean(x)}" for x in constraints] or ["- （无显式约束）"]
+    lines += ["", "## 非目标", ""]
+    non_goals = b.get("non_goals") or []
+    lines += [f"- {_clean(x)}" for x in non_goals] or ["- （无）"]
+    lines += ["", "## 默认假设（无法实时确认时按此推进）", ""]
+    assumptions = b.get("assumptions") or []
+    lines += [f"- {_clean(x)}" for x in assumptions] or ["- （无）"]
+    lines += ["", "## 待澄清问题（不阻塞，已采用默认答案）", ""]
+    clar = b.get("clarifications") or []
+    if clar:
+        for row in clar:
+            if not isinstance(row, dict):
+                continue
+            lines.append(f"- {_clean(row.get('question'))} → 默认："
+                         f"{_clean(row.get('default_assumption'))}")
+    else:
+        lines.append("- （无）")
+    lines += ["", "## 质量评分标准（Rubric）", "",
+              "| 维度 | 达标线 |", "|---|---|"]
+    for row in b.get("quality_rubric") or []:
+        if not isinstance(row, dict):
+            continue
+        label = _clean(row.get("label"))
+        dim = _clean(row.get("dimension"))
+        name = f"{label}（{dim}）" if label else dim
+        lines.append(f"| {_cell(name, 80)} | {_cell(row.get('bar'), 160)} |")
+    lines += ["", "## 完成定义（Definition of Done）", ""]
+    dod = b.get("definition_of_done") or []
+    lines += [f"- [ ] {_clean(x)}" for x in dod] or ["- （无）"]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def brief_prompt_text(brief, limit: int = 2200) -> str:
+    """给规划/执行/终审提示词的紧凑任务书（有界）。"""
+    if not isinstance(brief, dict) or not brief:
+        return ""
+    parts = [
+        # 不写 "目标：" 前缀：各提示词里 "目标：<unit goal>" 是 Unit 级锚点，
+        # 任务书是 Topic 级合同；同前缀会让"按目标定位当前 Unit"的解析串线。
+        f"任务书 objective：{_clean(brief.get('objective'))}",
+        f"任务类型：{_clean(brief.get('task_type'))}",
+    ]
+    dels = [d for d in (brief.get("deliverables") or []) if isinstance(d, dict)]
+    if dels:
+        parts.append("交付物（逐条对齐）：")
+        for d in dels[:10]:
+            parts.append(
+                f"- [{_clean(d.get('id'))}] {_clean(d.get('name'))}："
+                f"{_clean(d.get('description'))}；验收：{_clean(d.get('acceptance'))}")
+    cons = [str(x) for x in (brief.get("constraints") or []) if str(x).strip()]
+    if cons:
+        parts.append("约束：" + "；".join(_clean(x) for x in cons[:6]))
+    rubric = [r for r in (brief.get("quality_rubric") or [])
+              if isinstance(r, dict)]
+    if rubric:
+        parts.append("质量评分标准：" + "；".join(
+            f"{_clean(r.get('label')) or _clean(r.get('dimension'))}="
+            f"{_clean(r.get('bar'))}" for r in rubric[:8]))
+    text = "\n".join(parts)
+    if len(text) > limit:
+        text = text[: max(0, limit - 24)] + "\n…（完整任务书见 BRIEF.md）"
+    return text

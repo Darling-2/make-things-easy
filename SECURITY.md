@@ -11,13 +11,16 @@ exploitable findings.
 - **Keys never enter git.** Secrets live in the private partition
   `config/private/secrets.env` (dir 0700 / file 0600, gitignored; legacy
   `config/stack.env` still read at lower priority); `config/providers.json`
-  routes only. `bin/agent-stack`
-  runs a leak scan that fails the check when key-looking strings appear in
-  tracked files. Sandboxes mask the private partition so commands run by
+  routes only. `scripts/privacy-scan.py` scans every Git-tracked file for
+  key-shaped tokens, private keys, personal home paths, private IPs, real
+  email addresses and sensitive filenames; it exits 1 on a hit and runs in CI
+  (unit test `tests/unit/test_privacy_scan.py` also pins the real repo to
+  zero findings). Sandboxes mask the private partition so commands run by
   models cannot read it.
-- **LAN-facing by default.** The console (`:9200`) and Telegram bridge are
-  meant for your LAN. Do not port-forward them. Console actions are
-  rate-limited per IP and token-gated (`?t=<DASH_TOKEN>`).
+- **Loopback by default.** The console (`:9200`) and the agent gateway
+  (`:9300`) bind to loopback unless a token is configured — do not
+  port-forward them unauthenticated. Console actions are rate-limited per IP
+  and token-gated (`?t=<DASH_TOKEN>`).
 - **Authorization-only human gate.** The autonomy loop may modify itself,
   restart itself, and re-plan itself. It must stop for a human only on
   outward side effects: publishing to external repos, creating accounts,

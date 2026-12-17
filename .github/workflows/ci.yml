@@ -40,3 +40,5 @@ jobs:
         run: python scripts/arch-map.py --check
       - name: 文档一致性
         run: python scripts/docscheck.py
+      - name: 发布卫生扫描（密钥/个人信息）
+        run: python scripts/privacy-scan.py

@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.63.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.64.0-informational)](CHANGELOG.md)
 [![GitHub stars](https://img.shields.io/github/stars/Darling-2/make-things-easy?style=flat&logo=github&color=a8432a)](https://github.com/Darling-2/make-things-easy/stargazers)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -34,6 +34,7 @@ It is not a group chat of agents. A single control plane owns the state machine,
 - **Own transcripts and evidence** — every session's prompt, output, usage and declared artifacts are recorded by the system; switching agents never loses the conversation.
 - **Idempotent external delivery** — terminal Topics collect artifacts, and external requests get receipts from a persistent delivery outbox with retry, backoff and acknowledgement.
 - **Zero runtime dependencies** — Python standard library only, Python ≥ 3.10. Linux has full capabilities; macOS and Windows run the control plane, orchestration, data layer and external drivers.
+- **Task brief → auditable delivery** — a vague goal is turned into a deterministic Task Brief (deliverables, acceptance criteria, constraints, default assumptions, quality rubric, definition of done). C1/C4/F1 align to that same contract; a deterministic delivery scorecard gates final review; every delivery ships `RESULT.md`, `BRIEF.md`, `report.md`, `scorecard.json` and `manifest.json`.
 
 ## Why Agent Stack?
 
@@ -95,6 +96,9 @@ flowchart TD
 | **Project workspace** | One workspace per Topic (`<topics>/<topic>/workspace`), shared by the whole unit tree. |
 | **Execution shell** | `src/agent_stack/agents/shell.py` — default CLI, or HTTP agent / file mailbox / built-in API agent (`config/agents.json`). |
 | **Transcripts & captures** | Prompt, output, usage, rc and declared artifacts for every session, stored by the system (`store/transcripts.py`). |
+| **Task Brief** | Deterministic contract built at intake (`brief.json` / `BRIEF.md`): task type, deliverables with acceptance criteria, constraints, default assumptions, quality rubric and definition of done. C1/C4/F1 align to it. |
+| **Delivery scorecard** | Deterministic pre-F1 gate (`flow/delivery_standard.py`): brief present, report has 结论/交付物/验证/限制, evidence readable, artifact sha256 matches, run-level verification signal, no failed units. Required failures reject without spending a model review. |
+| **Result card** | `RESULT.md` in every delivery package: what the system understood, what it produced, verification and scorecard, known limitations, next steps. Read it with `agent-stack result <topic>`. |
 | **Delivery outbox** | Persistent, idempotent external receipts with lease, retry, backoff and ack (`store/delivery_outbox.py`). |
 
 ## Design invariants
@@ -120,6 +124,7 @@ cd make-things-easy
 python3 tests/run-local.py          # full portable regression suite (script-style, not pytest)
 python3 scripts/lint.py             # syntax / undefined names / swallow-annotation checks
 python3 scripts/docscheck.py        # docs ↔ CLI consistency + single version source
+python3 scripts/privacy-scan.py     # release hygiene: no keys / personal data in tracked files
 python3 scripts/arch-map.py --check # layering, roles, entrypoints
 python3 tests/test-architecture.py  # AST layering lock + doc link checks
 ```
@@ -135,7 +140,19 @@ python3 scripts/agent-inbox.py list --channel worker           # file mailbox fo
 python3 scripts/agent-dashboard.py --port 9200                 # web console (loopback only by default)
 ```
 
-### 3. Configure real model access
+### 3. Submit a goal and read the result card
+
+```bash
+python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" \
+  --origin human --name my-task
+python3 scripts/flow.py brief my-task          # how the system understood the goal (BRIEF.md)
+python3 scripts/flow.py result my-task         # delivery result card (RESULT.md view; --json for machines)
+python3 scripts/flow.py result my-task --json
+```
+
+After the flow loop closes the topic, `~/deliverables/my-task/` contains `RESULT.md` (result card), `BRIEF.md` (task brief), `report.md`, `scorecard.json`, `manifest.json` and `files/`. The same commands are available through `./bin/agent-stack submit|brief|result` on Linux.
+
+### 4. Configure real model access
 
 Nothing model-related ships with the repository. Copy the example and fill in your own OpenAI-compatible endpoint:
 
@@ -229,7 +246,7 @@ Deep documentation is currently written in **Chinese** — English translations 
 
 ## Project status and scope
 
-- **Version 6.63.0** — active development. This is a source release for review and self-hosting, **not a turnkey product**: bring your own model endpoint, and follow [config/README.md](config/README.md) on the target machine.
+- **Version 6.64.0** — active development. This is a source release for review and self-hosting, **not a turnkey product**: bring your own model endpoint, and follow [config/README.md](config/README.md) on the target machine.
 - **Verification scope** — the portable test suite runs on any OS, while Linux-only and external-dependency cases are skipped with an explicit reason on macOS / Windows; the CI workflow (`.github/workflows/ci.yml`) runs Linux, macOS and Windows jobs. See the Actions tab for the current CI result, and [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md) for what each gate does and does not prove. Linux/Pi full regression and real end-to-end model runs remain the authority.
 - **Known gaps** — the project is explicit about its boundaries: see [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md). The audit documents, not this page, are the authority on what is and is not production-ready.
 - **What is never in this repo** — API keys, runtime state, personal profiles, chat logs or user data. Secrets live in the gitignored `config/private/` partition.

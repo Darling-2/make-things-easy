@@ -1,10 +1,10 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.63.0（2026-12-17）
+版本：agent-stack 6.64.0（2026-12-17）
 
 ## 规模
 
-- `tests/unit/`：**102 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**104 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -16,7 +16,7 @@
 |---|---|---|
 | Quad 单元树 | `test_quad_unit.py`、`test_quad_cross_deps.py`、`test_quad_decomposition.py`、`test_quad_escalation.py`、`test_quad_targeted_rework.py`、`test_quad_intervention.py`、`test_quad_artifacts.py`、`test_quad_sandbox.py` | 九态/CAS、C1/C2/E1/C3/C4/F1、项目级共享工作区、写集不相交并行、每层探索+执行与父级集成、动态 Unit 预算/深度、跨父级依赖与隐式等待环、C1/C4 拆分契约（未知项/并行理由/覆盖矩阵）、升级重开、F1 定向返工与旧证据失效、干预、工件检索、OS 隔离 |
 | 容器执行 | `test_unit_runner.py`、`test_unit_state.py`、`test_unit_tasks.py`、`test_unit_aggregation.py`、`test_unit_acceptance.py`、`test_unit_ledger.py` | 兼容容器链、状态机、task DAG/并行、聚合、验收剧本、交付包契约 |
-| 交付与回执 | `test_delivery_outbox.py`、`test_delivery_dispatch.py`、`test_delivery_chain.py`、`test_delivery_close.py`、`test_delivery_completeness.py`、`test_request_delivery_concurrency.py` | 回执幂等/租约 fencing/退避/确认、请求身份与配额并发、交付完整性与链接安全、Quad 关单收口、Unit 聚合产物收集、叶树回收 |
+| 交付与回执 | `test_delivery_outbox.py`、`test_delivery_dispatch.py`、`test_delivery_chain.py`、`test_delivery_close.py`、`test_delivery_completeness.py`、`test_request_delivery_concurrency.py`、`test_task_brief_delivery.py` | 回执幂等/租约 fencing/退避/确认、请求身份与配额并发、交付完整性与链接安全、Quad 关单收口、Unit 聚合产物收集、叶树回收、任务书/确定性交付评分卡/F1 打回/结果卡与交付包 |
 | 上下文预算 | `test_child_context_budget.py`、`test_blackboard.py`、`test_quad_artifacts.py` | 2400 字符硬预算、黑板/工件引用、FTS 检索 |
 | 外部接入 | `test_external_intake.py`、`test_external_tools.py`、`test_external_projection.py`、`tests/test-contract.py`、`tests/test-contracts.py` | 打标签/抢占/幂等、9 个外部工具、Quad 树投影、契约兼容 |
 | Agent 后端与转录 | `test_agent_drivers.py`、`test_agent_gateway.py`、`test_agent_shell.py`、`test_transcripts.py` | 驱动选择、信箱/HTTP 契约、Agent 壳与默认 API agent、跨平台执行、沙箱策略、对话与产物留存 |
@@ -43,8 +43,14 @@ python3 tests/run-local.py delivery   # 按子串过滤
 python3 tests/test-architecture.py    # A1–A14 架构与测试纪律
 python3 scripts/lint.py
 python3 scripts/docscheck.py
+python3 scripts/privacy-scan.py       # 发布卫生：密钥/个人信息/敏感文件名（CI 同款闸门）
 python3 scripts/arch-map.py --check
 ```
+
+`privacy-scan.py` 是 `docs/SECURITY_AND_GITHUB_ZH.md`「上传前检查」的自动化版本：
+默认扫 Git 跟踪的文件（= GitHub 上真正可见的那份），`--staged` 用于 pre-commit，
+`--all` 扫工作目录全部文件；命中退出 1，证据脱敏后打印。它的单测
+`tests/unit/test_privacy_scan.py` 既钉住每类规则能报，也钉住真实仓库当前 0 命中。
 
 `run-local.py` 会在运行前后快照本机配置（`config/limits.json`、`runtime.json`、
 `agents.json`、`life.json`、`stack.env`、`config/private/secrets.env`）：任何测试改写或新建这些文件，都会

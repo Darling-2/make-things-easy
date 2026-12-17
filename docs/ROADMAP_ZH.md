@@ -1,5 +1,11 @@
 # 完善路线图
 
+> 更新（6.64.0，2026-12-17）：模糊目标 → 标准化交付——确定性任务书
+> （`contracts/brief.py` / `flow/task_brief.py`）贯穿 C1/C4/执行/C3/F1；
+> 确定性交付标准评分卡（`flow/delivery_standard.py`）在 F1 前拦截缺件/缺节/
+> 哈希不符/无验收信号并直接打回（不烧模型终审）；交付包新增 `RESULT.md`
+> 结果卡、`BRIEF.md`、`scorecard.json`；新增 `agent-stack brief/result` 入口。
+>
 > 更新（6.61.0，2026-12-11）：Unit 内外生命周期优化——C1 规划附工作区清单、
 > 验收超时可声明、聚合 manifest 去重 + task_runs 审计、退役依赖/子节点
 > fail-closed、F1 排除退役单元、深树遍历改显式栈。

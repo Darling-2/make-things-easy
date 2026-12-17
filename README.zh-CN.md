@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.63.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.64.0-informational)](CHANGELOG.md)
 [![GitHub stars](https://img.shields.io/github/stars/Darling-2/make-things-easy?style=flat&logo=github&color=a8432a)](https://github.com/Darling-2/make-things-easy/stargazers)
 
 [English](README.md) · **简体中文**
@@ -34,6 +34,7 @@ Agent Stack 是一个自托管的 LLM 任务**交付系统**。提交一条目�
 - **系统自有转录与证据**：每一轮的提示词、输出、用量和声明的产物都由系统记录（`store/transcripts.py`）；换 agent 不会丢对话。
 - **幂等外部交付**：Topic 终态时收口交付物，外部请求通过持久化 delivery outbox 拿到回执——带租约、重试、退避与确认。
 - **零运行时依赖**：只用 Python 标准库，Python ≥ 3.10。Linux 拥有完整能力；macOS / Windows 可跑控制面、编排、数据层与外部驱动。
+- **任务书 → 可审计交付**：一句模糊目标会被落成确定性任务书（交付物、验收标准、约束、默认假设、质量 rubric、完成定义）；C1/C4/F1 对齐同一份合同，确定性交付评分卡把守终审；每个交付包都带 `RESULT.md`、`BRIEF.md`、`report.md`、`scorecard.json` 与 `manifest.json`。
 
 ## 为什么是 Agent Stack？
 
@@ -95,6 +96,9 @@ flowchart TD
 | **项目工作区** | 一个 Topic 一个工作区（`<topics>/<topic>/workspace`），整棵单元树共用。 |
 | **执行壳** | `src/agent_stack/agents/shell.py`——默认 CLI，或 HTTP agent / 文件信箱 / 内置 API agent（`config/agents.json`）。 |
 | **转录与捕获** | 每一轮会话的提示词、输出、用量、rc 与声明的产物，由系统保存（`store/transcripts.py`）。 |
+| **任务书（Task Brief）** | 提交时确定性生成的交付合同（`brief.json` / `BRIEF.md`）：任务类型、交付物与验收标准、约束、默认假设、质量 rubric 与完成定义；C1/C4/F1 都对齐它。 |
+| **交付标准评分卡** | F1 前的确定性闸（`flow/delivery_standard.py`）：任务书完整、报告含 结论/交付物/验证/限制、聚合证据可读、产物 sha256 逐字节一致、有运行级验收信号、无失败 Unit；必需项未过直接打回，不烧模型终审。 |
+| **结果卡** | 每个交付包里的 `RESULT.md`：系统如何理解目标、交付了什么、验证与评分卡、已知限制、下一步；用 `agent-stack result <topic>` 查看。 |
 | **Delivery outbox** | 持久化、幂等的外部回执：租约、重试、退避与确认（`store/delivery_outbox.py`）。 |
 
 ## 设计不变量
@@ -120,6 +124,7 @@ cd make-things-easy
 python3 tests/run-local.py          # 可移植全量回归（脚本式测试，不用 pytest）
 python3 scripts/lint.py             # 语法 / 未定义名 / 吞异常注解检查
 python3 scripts/docscheck.py        # 文档 ↔ CLI 一致性 + 版本单一事实源
+python3 scripts/privacy-scan.py     # 发布卫生：Git 跟踪文件里无密钥 / 个人信息
 python3 scripts/arch-map.py --check # 分层方向、角色覆盖、入口存在
 python3 tests/test-architecture.py  # AST 分层锁 + 文档链接检查
 ```
@@ -135,7 +140,19 @@ python3 scripts/agent-inbox.py list --channel worker           # 系统外 agent
 python3 scripts/agent-dashboard.py --port 9200                 # 网页控制台（默认仅回环）
 ```
 
-### 3. 配置真实模型接入
+### 3. 提交目标并读取结果卡
+
+```bash
+python3 scripts/flow.py submit "做一个能自动整理桌面文件的工具，必须跨平台" \
+  --origin human --name my-task
+python3 scripts/flow.py brief my-task          # 系统如何理解目标（BRIEF.md）
+python3 scripts/flow.py result my-task         # 交付结果卡（RESULT.md 视图；--json 给机器读）
+python3 scripts/flow.py result my-task --json
+```
+
+流程关闭 Topic 后，`~/deliverables/my-task/` 里会有 `RESULT.md`（结果卡）、`BRIEF.md`（任务书）、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`。Linux 上同一组命令也通过 `./bin/agent-stack submit|brief|result` 提供。
+
+### 4. 配置真实模型接入
 
 仓库里不包含任何模型配置。复制样例，填自己的 OpenAI 兼容端点：
 
@@ -227,7 +244,7 @@ chmod 600 config/private/secrets.env
 
 ## 项目状态与边界
 
-- **版本 6.63.0** — 活跃开发中。这是可审阅、可自托管的源码发布，**不是解压即用的成品**：模型端点需要自备，目标机器上按 [config/README.md](config/README.md) 重建配置。
+- **版本 6.64.0** — 活跃开发中。这是可审阅、可自托管的源码发布，**不是解压即用的成品**：模型端点需要自备，目标机器上按 [config/README.md](config/README.md) 重建配置。
 - **验证范围** — 可移植测试集在任何系统上都能跑；Linux 专属与外部依赖用例在 macOS / Windows 会带原因跳过，由 CI 工作流（`.github/workflows/ci.yml`）的 Linux、macOS、Windows 任务覆盖。当前 CI 结果看 Actions 页；每个闸门证明了什么、没证明什么见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)。Linux/Pi 全量回归与真实端到端模型运行仍是最终依据。
 - **已知缺口** — 项目对自身边界是明示的：见 [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。哪些已就绪、哪些没有，以审计文档为准，而不是这一页。
 - **仓库里永远不会有** — API 密钥、运行状态、个人配置、聊天记录或用户数据。密钥放在被 git 忽略的 `config/private/` 分区。

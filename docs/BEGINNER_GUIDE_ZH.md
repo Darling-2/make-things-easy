@@ -12,7 +12,7 @@
 
 ### 1. Intake：登记、限流、建立工作区
 
-外部 `stack_submit` 先经过 Gateway 的准入、配额与请求检查，再进入 `flow.intake.submit`。CLI 和自主提案使用同一 Intake，只是来源标签不同。Intake 创建 Topic 元数据、工作目录和 Quad 根单元，初始状态为 `INIT`，并返回 Topic 受理信息。
+外部 `stack_submit` 先经过 Gateway 的准入、配额与请求检查，再进入 `flow.intake.submit`。CLI 和自主提案使用同一 Intake，只是来源标签不同。Intake 创建 Topic 元数据、工作目录和 Quad 根单元（初始状态 `INIT`），并由 `flow/task_brief.py` 确定性生成**任务书** `brief.json` / `BRIEF.md`：任务类型、交付物与验收标准、约束、默认假设、质量 rubric 与完成定义。之后 C1/C4/F1 都对照同一份合同；用户可用 `agent-stack brief <topic>` 查看系统如何理解目标。
 
 ### 2. 唯一执行循环领取任务
 
@@ -38,7 +38,7 @@ Quad runner 找出当前可运行单元，检查取消/人工介入状态与依�
 
 ### 6. 最终审查、关闭 Topic、呈现结果
 
-根节点完成聚合与 C4 决策后，先跑一次 **F1 交付前终审**（全项目唯一一次独立终审）。F1 通过后，Topic 状态被更新为完成或失败，系统先把交付包集中到 `~/deliverables/<topic>/`，再把摘要、产物哈希和验证结论写进 `delivery-outbox`。外部入口用 `stack_deliveries(reply_to)` 取回执，因此不需要反复轮询 Topic 或去控制台翻记录。
+根节点完成聚合与 C4 决策后，先跑一次 **F1 交付前终审**（全项目唯一一次独立终审）。F1 之前，控制面的 `flow/delivery_standard.py` 先算确定性交付评分卡：任务书完整、报告含标准四节（结论/交付物/验证/限制）、聚合证据可读、产物 sha256 逐字节一致、存在运行级验收信号、Unit 树无失败成员；必需项未达标会直接带缺陷打回，不烧一次模型终审。F1 通过后，Topic 状态被更新为完成或失败，系统先把交付包集中到 `~/deliverables/<topic>/`（含 `RESULT.md` 结果卡、`BRIEF.md` 任务书、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`），再把摘要、产物哈希和验证结论写进 `delivery-outbox`。用户用 `agent-stack result <topic>` 直接看结果卡；外部入口用 `stack_deliveries(reply_to)` 取回执，因此不需要反复轮询 Topic 或去控制台翻记录。
 
 ## 角色与服务各做什么
 

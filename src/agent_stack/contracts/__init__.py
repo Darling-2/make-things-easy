@@ -11,6 +11,17 @@ Defect / ReviewRound / HandoffPackage。
 from __future__ import annotations
 
 from .base import SCHEMA_VERSION, Contract, _from_dict, to_json
+from .brief import (
+    BRIEF_SCHEMA,
+    TASK_TYPES,
+    TaskBrief,
+    brief_prompt_text,
+    brief_summary,
+    brief_to_markdown,
+    build_brief,
+    detect_task_type,
+    validate_brief,
+)
 from .enums import (
     P0,
     P1,
@@ -75,4 +86,8 @@ __all__ = [
     "DueTask", "Event", "Health", "LedgerEntry", "Message", "ModelRef",
     "Defect", "ReviewRound", "Verdict", "Target", "Task", "Topic", "TopicTag",
     "Workstream", "WorkstreamResult", "VERDICTS", "Intervention",
+    # 任务书（模糊目标 → 可验收交付合同）
+    "BRIEF_SCHEMA", "TASK_TYPES", "TaskBrief", "build_brief",
+    "validate_brief", "brief_to_markdown", "brief_prompt_text",
+    "brief_summary", "detect_task_type",
 ]

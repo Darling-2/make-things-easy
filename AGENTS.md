@@ -95,6 +95,9 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 你要找 | 去哪 |
 |---|---|
 | 入口路由（Quad / 旧引擎） | `flow/intake.py`、`flow/engine_router.py` |
+| 任务书（模糊目标 → 可验收交付合同） | `contracts/brief.py`、`flow/task_brief.py`（`brief.json` / `BRIEF.md`） |
+| 交付标准评分卡 / 结果卡（F1 确定性闸） | `flow/delivery_standard.py`（`delivery_scorecard.json` / `RESULT.md`） |
+| 用户结果入口 | `scripts/flow.py`（`result` / `brief`）、`bin/agent-stack`（`result` / `brief`）、`apps/console.py` |
 | Quad 主循环 / C1/C2/E1/C3/C4/F1 | `flow/quad_runner.py` |
 | 拆分契约（purpose/deliverable/aspects/并行理由） | `flow/quad_decomposition.py` |
 | 项目级工作区 / 写集锁 | `flow/workspace.py` |
@@ -167,6 +170,7 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 python3 tests/run-local.py            # 全量本地回归（汇总行给出 通过/失败/跳过）
 python3 scripts/lint.py               # 语法/未定义名/吞异常（标准库实现，无外网依赖）
 python3 scripts/docscheck.py          # 文档↔CLI 一致 + 路径存在 + 版本单一事实源
+python3 scripts/privacy-scan.py       # 发布卫生：密钥/个人信息/敏感文件名（Git 跟踪文件，0 命中=过）
 python3 scripts/arch-map.py --check   # 分层方向/角色覆盖/入口存在（0 项失败=过）
 python3 tests/test-architecture.py    # AST 分层锁 + 测试纪律
 ./bin/agent-stack doctor              # 部署体检（含 running_stale）

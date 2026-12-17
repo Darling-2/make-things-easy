@@ -4270,10 +4270,16 @@ function renderDelivery(d) {
   const auditLine = verdict
     ? `终审 ${verdict}${audit.auditor_model ? " · " + audit.auditor_model : ""}`
     : "";
+  const sc = d.scorecard || {};
+  const scLine = sc.status
+    ? `交付标准 ${sc.status}${sc.score != null ? " · " + sc.score + " 分" : ""}`
+    : "";
   const head = `<div class="dlv-top">
-      <div class="dlv-path">${esc(d.dir || "")}${auditLine ? `<br>${esc(auditLine)}` : ""}${d.closed_reason ? `<br>${esc(d.closed_reason)}` : ""}</div>
+      <div class="dlv-path">${esc(d.dir || "")}${auditLine ? `<br>${esc(auditLine)}` : ""}${scLine ? `<br>${esc(scLine)}` : ""}${d.closed_reason ? `<br>${esc(d.closed_reason)}` : ""}</div>
       <div class="dlv-acts">
         <button data-dlv-path="README.md">交付说明</button>
+        ${d.result ? '<button data-dlv-path="RESULT.md">结果卡</button>' : ""}
+        ${d.brief_file ? '<button data-dlv-path="BRIEF.md">任务书</button>' : ""}
         ${d.report ? '<button data-dlv-path="report.md">汇总报告</button>' : ""}
       </div></div>`;
   const rows = files.map((f) => {

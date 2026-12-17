@@ -35,7 +35,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 
 | 模块 | 职责 |
 |---|---|
-| `flow/intake.py` | 人类/外部/自主统一入口，打标签、优先级、复杂度闸 |
+| `flow/intake.py` | 人类/外部/自主统一入口，打标签、优先级、复杂度闸；提交即落任务书 |
+| `flow/task_brief.py` | 任务书生命周期：确定性构建/幂等落盘/读取（`brief.json` + `BRIEF.md`） |
 | `flow/engine_router.py` | 按 `engine_version` 路由 Quad / 旧容器链 |
 | `flow/runner.py` | 推进器入口：恢复暂停、消费人工介入、按容量并行路由容器 Topic |
 | `flow/quad_runner.py` | Quad 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合 |
@@ -51,6 +52,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `store/topic.py` | Topic 元数据、事件、相位、租约 |
 | `store/quad.py` | Quad Unit 持久化、CAS、子节点创建、依赖校验、调度就绪 |
 | `contracts/unit.py` / `contracts/topic.py` | Unit/Topic 数据形状 |
+| `contracts/brief.py` | 任务书契约：模糊目标 → 交付物/验收标准/约束/默认假设/rubric/DoD（零依赖纯函数） |
 | `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |
 | `flow/budget.py` / `flow/slots.py` | 预算账本、角色槽位 |
 | `flow/quad_escalation.py` / `flow/escalation.py` | 失败升级、重开、缺陷路由 |
@@ -77,7 +79,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 
 | 模块 | 职责 |
 |---|---|
-| `flow/deliverables.py` | 交付包收集（含 Quad `files/units/<uid>/...`） |
+| `flow/deliverables.py` | 交付包收集（含 Quad `files/units/<uid>/...`）；写入 RESULT/BRIEF/scorecard |
+| `flow/delivery_standard.py` | 确定性交付标准评分卡 + 统一结果卡（`RESULT.md` / `result_card`）；必需项未过直接打回 F1 |
 | `flow/delivery_dispatch.py` | 终态收口、回执入箱、投递 |
 | `flow/delivery_gate.py` | 交付闸 |
 | `store/delivery_outbox.py` | 回执行、幂等、退避、确认 |
@@ -114,13 +117,14 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `ops/engine.py` | 唯一 driver 租约 |
 | `ops/checker.py` / `reviewlog.py` | 检查者调用与评审账 |
 | `ops/docscheck.py` / `hygiene.py` | 文档/卫生闸 |
+| `ops/privacy.py` | 发布前密钥/个人信息扫描（`scripts/privacy-scan.py` 的核心） |
 | `ops/loopd.py` / `manager.py` | 常驻壳与管理巡检 |
 
 ## 4. 一次任务的拓扑
 
 ```
 入口（人/外部/自主）
-  → flow/intake.py（打标签、优先级、复杂度闸）
+  → flow/intake.py（打标签、优先级、复杂度闸；flow/task_brief.py 落任务书）
   → flow/engine_router.py（quad_step_v1 / legacy）
   → flow/quad_runner.py
        C1 计划（每个 Unit 必须同时有 explorer + executor）
@@ -129,8 +133,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
          ├─ 拆分子 Unit（≥2 个独立子目标、动态 Unit 预算、全局等待 DAG）
          └─ 执行（task DAG、项目级工作区、写集并行、沙箱、E1）
   → 父级执行：读取子交付，产出父级自己的集成/交付文件（不是只转发）
-  → 根节点 F1 交付前终审（全项目唯一一次）
-  → flow/deliverables.py（收口）
+  → 根节点 F1 交付前终审（全项目唯一一次；flow/delivery_standard.py 确定性评分卡先过）
+  → flow/deliverables.py（收口：RESULT.md / BRIEF.md / scorecard.json / manifest.json）
   → flow/delivery_dispatch.py + store/delivery_outbox.py（外部回执）
 ```
 
@@ -167,6 +171,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `tests/test-architecture.py` | AST 分层锁、A13 不测替身、A14 单测清单、A15 文档链接 |
 | `scripts/lint.py` | 语法、未定义名、吞异常注解 |
 | `scripts/docscheck.py` | 文档 ↔ CLI 一致、路径存在、版本单一事实源 |
+| `scripts/privacy-scan.py` | 发布前密钥/个人信息/敏感文件名扫描（Git 跟踪文件） |
 | `tests/run-local.py` | 离线回归；Linux/Pi 上跑全量 |
 
 ## 8. 后续结构演进（未执行）

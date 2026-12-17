@@ -7,6 +7,8 @@
     run --loop                       常驻循环（systemd 用）：认领跨引擎租约、
                                      认急停旗、写心跳，空转间隔看面板 flow.tick_s
     submit "目标" [--origin human|external|manager|autonomous]
+    brief NAME [--json]              看/补建任务书：系统如何理解目标与验收标准
+    result NAME [--json]             看交付结果卡：产物/验证/评分卡/限制/下一步
     status                           系统总览（与外部 Hermes 看到的一致）
     topics [--phase P]                topic 列表
     workstreams NAME                 某 topic 的工作流
@@ -412,17 +414,81 @@ def cmd_run(args) -> int:
 
 def cmd_submit(args) -> int:
     from agent_stack.flow import intake
+    from agent_stack.flow import task_brief as TB
     from agent_stack.contracts import Origin
     origin = args.origin
     if origin not in {x.value for x in Origin}:
         print(f"未知来源：{origin}", file=sys.stderr)
         return 2
+    store = _store()
     r = intake.submit(args.goal, origin=origin, skip_complexity_gate=args.force,
                       submitted_by=args.by or os.environ.get("USER", "cli"),
-                      channel="cli", name=args.name or "", store=_store())
-    print(json.dumps({"ok": True, "topic": r.topic.name,
-                      "phase": r.topic.phase, "priority": r.priority,
-                      "preempted": r.preempted}, ensure_ascii=False))
+                      channel="cli", name=args.name or "", store=store)
+    brief = TB.summary(store, r.topic.name)
+    brief_path = str(store.dir(r.topic.name) / TB.BRIEF_MD)
+    payload = {"ok": True, "topic": r.topic.name,
+               "phase": r.topic.phase, "priority": r.priority,
+               "preempted": r.preempted, "brief": brief,
+               "brief_path": brief_path,
+               "next": f"agent-stack result {r.topic.name}"}
+    human = False
+    try:
+        human = bool(sys.stdout.isatty()) and not getattr(args, "json", False)
+    except Exception:  # noqa: BLE001  # noqa: swallow（判不了 tty 就按机器输出，脚本解析不受影响）
+        human = False
+    if not human:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    print(f"✓ 已受理：{r.topic.name}")
+    print(f"  目标：{args.goal}")
+    if brief:
+        names = "、".join(x.get("name") or x.get("id") or ""
+                          for x in (brief.get("deliverables") or [])[:6])
+        print(f"  任务书：{brief_path}")
+        print(f"          类型 {brief.get('task_type') or 'general'} · "
+              f"交付物 {brief.get('deliverable_count', 0)} 项"
+              + (f"（{names}）" if names else ""))
+    print(f"  看系统如何理解目标：agent-stack brief {r.topic.name}")
+    print(f"  看进度：agent-stack topic status {r.topic.name}")
+    print(f"  完成后看结果卡：agent-stack result {r.topic.name}")
+    return 0
+
+
+def cmd_brief(args) -> int:
+    """查看（必要时补建）任务书：系统如何理解目标与验收标准。"""
+    from agent_stack.contracts.brief import brief_to_markdown
+    from agent_stack.flow import task_brief as TB
+    store = _store()
+    name = args.name
+    if not store.exists(name):
+        print(json.dumps({"ok": False, "why": f"topic 不存在：{name}"},
+                         ensure_ascii=False))
+        return 1
+    brief = TB.load_brief(store, name) or TB.ensure_brief(store, name)
+    if args.json:
+        print(json.dumps({"ok": True, "topic": name, "brief": brief,
+                          "path": str(TB.brief_path(store, name))},
+                         ensure_ascii=False, indent=1))
+        return 0
+    print(brief_to_markdown(brief))
+    print(f"任务书文件：{TB.brief_path(store, name)}")
+    return 0
+
+
+def cmd_result(args) -> int:
+    """统一结果卡：目标理解 / 交付物 / 验证 / 评分卡 / 限制 / 下一步。"""
+    from agent_stack.flow import delivery_standard as DS
+    store = _store()
+    name = args.name
+    if not store.exists(name):
+        print(json.dumps({"ok": False, "why": f"topic 不存在：{name}"},
+                         ensure_ascii=False))
+        return 1
+    card = DS.result_card(store, name)
+    if args.json:
+        print(json.dumps(card, ensure_ascii=False, indent=1))
+        return 0
+    print(DS.render_result_md(card))
     return 0
 
 
@@ -705,11 +771,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("submit", help="提交目标")
     p.add_argument("--force", action="store_true", help="跳过复杂度闸门（简单目标直接给 Hermes）")
+    p.add_argument("--json", action="store_true", help="机器可读输出（非终端默认）")
     p.add_argument("goal")
     p.add_argument("--origin", default="human")
     p.add_argument("--by", default="")
     p.add_argument("--name", default="")
     p.set_defaults(fn=cmd_submit)
+
+    p = sub.add_parser("result", help="查看 topic 的交付结果卡（人读；--json 机器读）")
+    p.add_argument("name")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_result)
+
+    p = sub.add_parser("brief", help="查看/补建任务书：系统如何理解目标与验收标准")
+    p.add_argument("name")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_brief)
 
     p = sub.add_parser("retry", help="把人处理过的判死 topic 放回队列（只接 failed）")
     p.add_argument("name")

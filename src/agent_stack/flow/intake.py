@@ -96,6 +96,12 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
                 else "unit_container")})
     elif delivery:
         log(f"  ⬡ {tname} 已有交付契约，幂等续提不改写")
+    # 任务书：把一句高级目标落成可验收的交付合同（目标/交付物/验收标准/
+    # 默认假设/质量 rubric/DoD）。确定性构建、幂等落盘；C1/C4/F1 与交付包
+    # 都从同一份合同对齐，避免同一目标在不同阶段被理解成不同的东西。
+    from agent_stack.flow import task_brief as TB
+    TB.ensure_brief(store, tname, goal=goal,
+                    delivery=dict(cur.delivery or {}), log=log)
     uid = str(cur.unit_id or "") or uuid.uuid4().hex
     if not created and cur.engine_version == QUAD_ENGINE \
             and str(cur.unit_id or "").strip():

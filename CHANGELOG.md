@@ -6,6 +6,31 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.64.0] — 2026-12-17
+
+### 升级（任务书 + 交付标准 + 结果卡：模糊高级目标 → 标准化交付）
+
+- **任务书（Task Brief）**：提交目标时由确定性构建器把一句高级指令落成
+  可验收合同（`brief.json` + `BRIEF.md`）：任务类型、交付物清单与逐项
+  验收标准、显式约束、非目标、默认假设、不阻塞的待澄清问题（附默认答案）、
+  质量 rubric 与 Definition of Done；外部 `delivery` 契约合并进交付物。
+  同一目标得到同一份合同，不靠模型重写，避免验收标准随轮次漂移。
+- **任务书进入主线**：C1 微观计划 / C4 宏观决策 / 任务执行提示词 / C3
+  汇总 / F1 终审都携带同一份任务书并逐条对齐；`_canonical_report` 升级为
+  标准四节（结论 / 交付物 / 验证 / 限制），限制必须诚实写明未产出项。
+- **确定性交付标准评分卡**（`flow/delivery_standard.py`）：根 F1 前由控制面
+  校验任务书完整、报告四节、聚合证据、产物 sha256 逐字节一致、运行级验收
+  信号、Unit 树无失败成员；必需项未达标直接带结构化缺陷打回（不烧一次
+  模型终审），评分卡写入 F1 材料/证据与 `delivery_scorecard.json`。
+- **交付包与结果卡**：`~/deliverables/<topic>/` 新增 `RESULT.md`（结果卡：
+  目标理解/产物/验证/评分卡/限制/下一步）、`BRIEF.md`、`scorecard.json`；
+  `manifest.json` 带 brief/scorecard/result 字段；README 与控制台交付视图
+  同步展示。
+- **用户入口简化**：`agent-stack submit "目标"` 返回任务书摘要与下一步；
+  新增 `agent-stack brief <topic>`（看系统如何理解目标）与
+  `agent-stack result <topic> [--json]`（看最终交付结果卡）。
+- 版本 6.64.0；新增单测 `tests/unit/test_task_brief_delivery.py`。
+
 ## [6.63.0] — 2026-12-17
 
 ### 修复（主干：暂停空转、退避死码、波次不确定性）

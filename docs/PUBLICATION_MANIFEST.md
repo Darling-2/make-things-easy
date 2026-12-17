@@ -94,13 +94,15 @@ bwrap、真实 git worktree 与 Linux 全量回归仍以 Pi/Linux 为准。
 文档/迁移 fixture，以及需要处理的深层旧流程交付传播、Quad 最终验收和过期
 checker 测试替身。6.54.0 已补齐 `tests/fixtures/old-topic`、架构文档单测清单、
 外部工具测试的新工具集合，并修正发布副本的合影例外清单；这些是发布边界修复，
-不等同 Linux 全量复跑。当前 GitHub CI 配置会运行全量测试，因此在 Linux 上复跑并
-解决或正式分类剩余失败前，不应把 CI 状态描述为通过。
+不等同 Linux 全量复跑。2026-12-17 整理后，GitHub Actions CI
+（`.github/workflows/ci.yml`）已在 Ubuntu、macOS、Windows 的 Python 3.12 上通过：
+可移植离线回归 + 静态检查 + 架构锁 + 文档一致性。Linux/Pi 真机全量回归与真实
+Hermes/模型端到端联调仍以目标部署环境复跑为准。
 
 发布副本已清理 `__pycache__`/`.pyc`/`.localtest`（6.54.0）。但真实配置没有
 纳入包，不能声称解压后开箱即连模型；部署仍须在目标机器配置并验证。
 
-这是一份源码完整度较高、配置脱敏的审阅/开发包，不是已经通过公开 CI 的
+这是一份源码完整度较高、配置脱敏的审阅/开发包，不是已完成真实端到端生产验证的
 稳定发行版，也不是解压即运行的发行包。
 
 ## 最终脱敏整理（2026-12-17）
@@ -117,6 +119,12 @@ checker 测试替身。6.54.0 已补齐 `tests/fixtures/old-topic`、架构文�
 - `config/stack.env.example` 补全核心网关、控制台、直连供应商与消息平台的全部
   占位键名，真实值统一放 `config/private/secrets.env`（目录 700 / 文件 600，已忽略）。
 - 清理全部 `__pycache__` 与 `.pyc`；修正 systemd 模板中失效的架构文档链接。
+- 重写中英文 README，替换横幅并新增 `docs/assets/architecture.svg`，补充 Why、
+  Configuration、FAQ、Roadmap 与项目状态说明，便于首次访问者快速理解。
+- CI 改为 Python 3.12 × Linux/macOS/Windows 矩阵（`fail-fast: false`），安装
+  PyYAML 与测试用 Git 身份；修复脚本对 `~/agent-stack` 的硬编码路径、注入式测试
+  在 Linux 沙箱下的夹具、macOS `F_GETPATH` 读取、Windows 文件缓存测试时间粒度、
+  R1 历史评测臂入口，以及部署专属检查在 CI 环境中的显式跳过。
 - 提交前仍应执行 `docs/SECURITY_AND_GITHUB_ZH.md` 的上传前检查，并在目标 GitHub
   仓库确认最终提交、Actions 日志与 Git 历史中没有敏感值。
 

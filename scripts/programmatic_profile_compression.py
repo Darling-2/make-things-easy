@@ -52,8 +52,10 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+import os
 
 HERMES = Path.home() / ".hermes"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 TARGETS = ["life", "worker", "manager"]
 
 
@@ -61,7 +63,7 @@ def concrete_fallbacks() -> list[str]:
     """从 models.json 的 code 链取具体模型（排除 auto:* 档位）。"""
     try:
         import json
-        c = json.loads((Path.home() / "agent-stack" / "config" / "models.json")
+        c = json.loads((STACK / "config" / "models.json")
                        .read_text(encoding="utf-8"))
         chain = ((c.get("task_types") or {}).get("code") or {}).get("chain") or []
         out = [m for m in chain if m and not str(m).startswith("auto:")]

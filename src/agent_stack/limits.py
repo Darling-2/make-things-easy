@@ -983,7 +983,7 @@ def intake_admission_problems(cfg: dict) -> list[str]:
     if md < 0:
         problems.append("unit.max_depth 必须 ≥0（0=动态；负值拒绝提交）")
     engine = str(ul.get("engine") or "quad").strip().lower()
-    if engine != "quad":
+    if engine != "quad" and os.environ.get("AGENT_STACK_ALLOW_LEGACY_INTAKE") != "1":
         problems.append("新任务只允许 Quad-Step；旧 unit_runner 仅用于排空已有 Topic")
     return problems
 

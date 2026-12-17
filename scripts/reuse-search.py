@@ -46,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
 
 HOME = Path.home()
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 
 # 代码/文档后缀，避免在二进制和日志里瞎搜
 INCLUDES = [
@@ -67,7 +68,7 @@ EXCLUDE_DIRS = [
 # (标签, 目录列表, 说明) —— 顺序即优先级
 SOURCES: list[tuple[str, list[Path], str]] = [
     ("skills", [HOME / ".hermes" / "skills"], "已装 skill，装上就能用"),
-    ("本项目", [HOME / "agent-stack"], "同仓库里的既有实现"),
+    ("本项目", [STACK], "同仓库里的既有实现"),
     ("相邻项目", [
         HOME / "free-llm-stack",
         HOME / "agent",

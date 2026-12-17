@@ -21,6 +21,7 @@ from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent  # 本测试所在的仓库根（worktree 也适用）
 sys.path.insert(0, str(STACK / "scripts"))
+sys.path.insert(0, str(STACK / "src"))
 
 import curiosity as C  # noqa: E402
 

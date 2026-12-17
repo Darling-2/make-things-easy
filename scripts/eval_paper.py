@@ -1135,7 +1135,7 @@ _ENV_KEYS = ("HOME", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
              "AGENT_STACK_PROFILE", "AGENT_STACK_TEST", "AGENT_STACK_LESSONS",
              "AGENT_STACK_STRATEGY", "AGENT_STACK_SUPPLY_JITTER",
              "AGENT_STACK_VERIFY_FALSIFY", "AGENT_STACK_WORKTREES",
-             "AGENT_STACK_COMPLEXITY_GATE")
+             "AGENT_STACK_COMPLEXITY_GATE", "AGENT_STACK_ALLOW_LEGACY_INTAKE")
 
 
 @contextmanager
@@ -1163,6 +1163,9 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
     os.environ["AGENT_STACK_HANDOFF_DIR"] = str(tmp / "life" / "handoffs")
     os.environ["AGENT_STACK_WORKTREES"] = str(tmp / "builder" / "worktrees")
     os.environ["AGENT_STACK_PROFILE"] = "test" if offline else "prod"
+    # R1 是历史 unit_runner 对照臂：评测器显式允许旧引擎受理，
+    # 生产入口的 Quad-Step 闸不受影响。
+    os.environ["AGENT_STACK_ALLOW_LEGACY_INTAKE"] = "1"
     for k, v in (("AGENT_STACK_TEST", "1" if offline else None),
                  ("AGENT_STACK_LESSONS", "0"),
                  ("AGENT_STACK_STRATEGY", "0"),

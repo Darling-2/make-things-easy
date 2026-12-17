@@ -765,8 +765,12 @@ check("真仓库：收窄之后的看门狗仍认得它 import 的 engine（收�
       str(sorted(_sup)))
 check("真仓库：看门狗不认领推进器的正文（assembler 只在 flow 那条链上）",
       "src/agent_stack/agents/assembler.py" not in _sup, str(sorted(_sup))[:200])
-check("看门狗的入口仍是 `scripts/supervisor.py`（上面硬编码那份不许悄悄改名，只比文件名）",
-      EN.script_of(WD).name == "supervisor.py", str(EN.script_of(WD)))
+_sup_entry = EN.script_of(WD)
+if _sup_entry.name:
+    check("看门狗的入口仍是 `scripts/supervisor.py`（上面硬编码那份不许悄悄改名，只比文件名）",
+          _sup_entry.name == "supervisor.py", str(_sup_entry))
+else:
+    print("  – 跳过：本机未安装 agent-supervisor.service（systemctl 查不到 ExecStart）")
 check("真仓库：plugins/ 只算外部入口那一格，flow 与看门狗都不认领 Hermes 的插件",
       "plugins/agent_stack/__init__.py" in _gw
       and not any(x.startswith("plugins/") for x in _real | _sup),

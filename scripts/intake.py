@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -40,7 +41,7 @@ from agent_stack.ports import state as PSTATE  # noqa: E402  唯一状态实现
 
 HOME = Path.home()
 TOPICS = HOME / "topics"
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 
 # 动作词：出现这些基本可以判定"这是一件要做的事"，不是提问
 TASK_VERBS = (

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -99,28 +100,40 @@ check("大写/下划线（不是合法 Debian 包名）→ 拒绝", _bad3.get("o
       str(_bad3)[:160])
 
 print("\n[3] apt：危险包在 priv-exec 这一层被拦（真跑，只走拒绝路径）")
-_DANGER = ["linux-image-6.1.0", "systemd", "libc6", "sudo", "openssh-server",
-           "docker-ce", "grub2-common", "init"]
-for _p in _DANGER:
-    r = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "apt-install", _p],
-                       capture_output=True, text=True, timeout=30)
-    _why = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
-    check(f"拒绝 {_p}", r.returncode == 3 and "拒绝" in (_why[0] if _why else ""),
-          f"rc={r.returncode} {_why[:1]}")
+_priv = Path("/usr/local/bin/priv-exec")
+_can_sudo = False
+if _priv.is_file() and shutil.which("sudo"):
+    try:
+        _can_sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True,
+                                   text=True, timeout=15).returncode == 0
+    except Exception:  # noqa: BLE001（无 sudo / 超时 = 未部署环境，跳过真机集成项）
+        _can_sudo = False
+if _priv.is_file() and _can_sudo:
+    _DANGER = ["linux-image-6.1.0", "systemd", "libc6", "sudo", "openssh-server",
+               "docker-ce", "grub2-common", "init"]
+    for _p in _DANGER:
+        r = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "apt-install", _p],
+                           capture_output=True, text=True, timeout=30)
+        _why = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        check(f"拒绝 {_p}", r.returncode == 3 and "拒绝" in (_why[0] if _why else ""),
+              f"rc={r.returncode} {_why[:1]}")
 
-r2 = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "apt-install",
-                     "foo;rm -rf /"], capture_output=True, text=True, timeout=30)
-check("非法包名在 priv-exec 里也拦（两层都拦，不是只有一层）",
-      r2.returncode == 3, f"rc={r2.returncode}")
+    r2 = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "apt-install",
+                         "foo;rm -rf /"], capture_output=True, text=True, timeout=30)
+    check("非法包名在 priv-exec 里也拦（两层都拦，不是只有一层）",
+          r2.returncode == 3, f"rc={r2.returncode}")
 
-print("\n[4] 回滚记录：动手之前就要写下来")
-r3 = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "apt-list"],
-                    capture_output=True, text=True, timeout=30)
-check("apt-list 可读（只读动作不需要额外权限）", r3.returncode == 0,
-      f"rc={r3.returncode}")
-check("回滚日志文件存在（装过东西就一定有记录）",
-      (Path.home() / "life" / "apt-rollback.log").exists(),
-      "没有 ~/life/apt-rollback.log")
+    print("\n[4] 回滚记录：动手之前就要写下来")
+    r3 = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "apt-list"],
+                        capture_output=True, text=True, timeout=30)
+    check("apt-list 可读（只读动作不需要额外权限）", r3.returncode == 0,
+          f"rc={r3.returncode}")
+    check("回滚日志文件存在（装过东西就一定有记录）",
+          (Path.home() / "life" / "apt-rollback.log").exists(),
+          "没有 ~/life/apt-rollback.log")
+else:
+    print("  （跳过：未安装 /usr/local/bin/priv-exec 或当前环境无免密 sudo——"
+          "部署机/真机集成项）")
 
 print("\n[5] 提示词里不能再写着「不要装包」")
 _life = (STACK / "scripts" / "life.py").read_text(encoding="utf-8")

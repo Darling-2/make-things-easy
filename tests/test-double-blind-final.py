@@ -72,7 +72,7 @@ def _stub(pairs: dict[str, str]) -> None:
     box = {"i": 0}
 
     def fake_choose(producer_model="", gate="execute", need_cross_family=True,
-                    exclude_family_extra=""):
+                    exclude_family_extra="", **kw):
         _capt.append({"producer_model": producer_model, "gate": gate,
                       "extra": exclude_family_extra})
         m = seq[min(box["i"], len(seq) - 1)][0]

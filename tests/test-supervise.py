@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-STACK = Path.home() / "agent-stack"
+STACK = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(STACK / "scripts"))
 sys.path.insert(0, str(STACK / "src"))
 

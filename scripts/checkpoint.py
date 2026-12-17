@@ -32,6 +32,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,7 @@ import priv as PRIV  # noqa: E402  特权动作唯一通路（docker 组已摘�
 
 HOME = Path.home()
 HERMES = HOME / ".hermes"
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 UNITS = HOME / ".config" / "systemd" / "user"
 ROOT = HOME / "life" / "checkpoints"
 

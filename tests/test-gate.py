@@ -109,7 +109,7 @@ check("全是恒真 → 判不通过（不是「没验证所以通过」）", ok
 check("不通过的理由写明了是「恒真」",
       any("恒真" in d for d in det1), str(det1))
 
-ok2, det2 = L.run_checks(["true", "test -f config/life.json"])
+ok2, det2 = L.run_checks(["true", "test -f config/limits.json"])
 check("混着给 → 只跑能失败的那条，且通过", ok2 is True, str(det2))
 check("被剔掉的那条也留痕（审计能看到证据被削过）",
       any("恒真" in d for d in det2), str(det2))
@@ -139,8 +139,15 @@ _f3 = L.normalize_targets(_p3)
 check("已经是对的 → 不动", _p3["targets"][0]["dest"] == "tests/t.py" and not _f3,
       str((_p3, _f3)))
 
-check("归一之后 classify_risk 认得出来（tests/ 是 guarded 不是 defer）",
-      L.classify_risk({"targets": [{"dest": "tests/t.py"}]}) == "guarded")
+_orig_cfg = L.cfg
+L.cfg = lambda: {"risk_policy": {"auto": ["docs/"],
+                                 "guarded": ["tests/", "scripts/"],
+                                 "defer": ["*"]}}
+try:
+    check("归一之后 classify_risk 认得出来（tests/ 是 guarded 不是 defer）",
+          L.classify_risk({"targets": [{"dest": "tests/t.py"}]}) == "guarded")
+finally:
+    L.cfg = _orig_cfg
 
 print("\n[实现者的 cwd 必须和提示词说的一致]")
 # 实测 2026-11-02 05:51：提示词写「当前工作目录：<attempt>/artifact」，

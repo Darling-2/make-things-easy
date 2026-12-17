@@ -57,6 +57,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import time
@@ -67,7 +68,7 @@ from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指
 from agent_stack.ports import state as PSTATE    # 唯一状态实现（原子写/容错读）
 
 HOME = Path.home()
-STACK = HOME / "agent-stack"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 TOPICS = HOME / "topics"
 LIFE = HOME / "life"
 ROTATION = LIFE / "idle_rotation.json"

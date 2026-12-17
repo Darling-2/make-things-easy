@@ -31,7 +31,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = []
+dev = ["pyyaml"]
 
 # [project.scripts] 移除：真入口是 bin/agent-stack（bash），
 # pip install 的 python 入口会与 bash 版同名冲突

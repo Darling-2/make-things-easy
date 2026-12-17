@@ -147,7 +147,9 @@ def save(task_id: str, fields: dict) -> tuple[int, str]:
     # **存相对路径**，指纹按 workspace 算。原来把相对路径解析成 ~/agent-stack 的
     # 绝对路径，导致 topic 的 workspace（或 worktree）里的文件永远"不存在"——
     # 校验必然失败。相对路径还能跨 worktree 复用（同一任务在不同 worktree 里跑）。
-    root = Path(str(fields.get("workspace") or (HOME / "agent-stack"))).expanduser()
+    root = Path(str(fields.get("workspace")
+                    or (Path(os.environ.get("AGENT_STACK_ROOT")
+                             or Path(__file__).resolve().parent.parent)))).expanduser()
     for item in (fields.get("files") or []):
         rel = str(item)
         q = Path(rel).expanduser()
@@ -272,7 +274,7 @@ def main() -> int:
         prog = HOME / "topics" / args.topic / "progress.jsonl"
         lt = {}
         try:
-            sys.path.insert(0, str(HOME / "agent-stack" / "scripts"))
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
             import topic as _tp
             lt = (_tp.ledger_load(args.topic).get("tasks") or {}).get(args.task) or {}
         except Exception:  # noqa: BLE001  # noqa: swallow（读不到任务账本就用空 dict：交接包少一格任务状态，交接本身照写）

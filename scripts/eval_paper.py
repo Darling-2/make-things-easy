@@ -1181,9 +1181,11 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
     from agent_stack import config as CFG
     from agent_stack import wiring
     from agent_stack import limits as LIM
+    from agent_stack.core import execution as EXEC
     saved_cfg = {k: getattr(CFG, k) for k in
                  ("HOME", "STACK", "TOPICS", "LIFE", "HERMES", "CONFIG")}
     saved_limits = LIM.LIMITS_FILE
+    saved_exec_cache = EXEC._CACHE
     saved_usage = None
     try:
         from agent_stack.gateways.model import usage as USG
@@ -1200,6 +1202,10 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
     CFG.HERMES = tmp / ".hermes"
     LIM.LIMITS_FILE = CFG.CONFIG / "limits.json"
     LIM._MERGED.clear()
+    # fake 评测器使用注入式会话执行器，不产生 Hermes state.db；
+    # 关闭 OS 沙箱（live 模式保持真实 runtime 配置）。
+    EXEC._CACHE = ({"engine": "hermes", "sandbox": "off",
+                    "session_id_regex": ""} if offline else None)
     wiring.install(os.environ["AGENT_STACK_PROFILE"], home=tmp)
     try:
         yield tmp
@@ -1213,6 +1219,7 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
             setattr(CFG, k, v)
         LIM.LIMITS_FILE = saved_limits
         LIM._MERGED.clear()
+        EXEC._CACHE = saved_exec_cache
         if saved_usage is not None:
             try:
                 from agent_stack.gateways.model import usage as USG

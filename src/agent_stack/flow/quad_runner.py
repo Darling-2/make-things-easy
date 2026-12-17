@@ -464,10 +464,11 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
         if output:
             safe_tid = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(tid))
             _write_text(drafts / f"{safe_tid}.md", output[:8000])
-    # forward_out/：正向汇总产物（summary.md + details/）。
+    # forward_out/：正向汇总产物（summary.md 控制在 ~2KB + details/ 存全文）。
     fwd = zones["forward_out"]
     (fwd / "details").mkdir(parents=True, exist_ok=True)
-    _write_text(fwd / "summary.md", report_text or "(no forward summary)")
+    summary_body = report_text or "(no forward summary)"
+    _write_text(fwd / "summary.md", summary_body[:CB.TIER1_MAX_CHARS])
     for name, body in (
             ("report.md", report_text), ("evidence.json", evidence_text),
             ("manifest.json", json.dumps({"files": manifest}, ensure_ascii=False,
@@ -1169,11 +1170,14 @@ def _maybe_reject_child(ctx: QuadContext, u: QuadUnit, verdict: dict,
     except QR.TargetedReworkError:
         return None
     defects = list(verdict.get("issues") or [])[:12]
-    ticket = {
-        "gate": gate, "target_unit": target, "defects": defects,
-        "reason": "；".join(str(x) for x in (verdict.get("reasons") or [])[:6]),
-        "evidence": [f"nodes/{u.unit_id}/checks/{gate}.json"],
-    }
+    reasons = [str(x) for x in (verdict.get("reasons") or [])[:6]]
+    ticket = QR.make_reject_ticket(
+        u.unit_id, direct, gate=gate, target_unit=target, defects=defects,
+        failure_logs=reasons,
+        unmet_goals=[f"{d.get('where', '')}: {d.get('what', '')}"
+                     for d in defects if isinstance(d, dict)],
+        reason="；".join(reasons),
+        evidence=[f"nodes/{u.unit_id}/checks/{gate}.json"])
     try:
         result = QR.reject_child(
             ctx.store, u.unit_id, direct, ticket, root_id=ctx.root_id,
@@ -1385,7 +1389,8 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         # 弹性快车道：单会话探+写+自测，跳过 C2/C3 冗余审查，只保留客观校验。
         _ensure_running(ctx, u)
         u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
-                                 mode=QuadPhase.EXECUTING.value)
+                                 mode=QuadPhase.EXECUTING.value,
+                                 phase_mode="REVERSE")
         ctx.store.append_event(u.unit_id, {
             "event": "unit.phase", "to": u.phase, "execution_mode": "direct",
             "tasks": len(tasks), "parallel_enabled": parallel_enabled,
@@ -1396,7 +1401,7 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     # aggregation/macro review before a leaf can enter execution.
     mode = QuadPhase.EXPLORING.value
     _ensure_running(ctx, u)
-    u = ctx.store.transition(u.unit_id, mode, mode=mode)
+    u = ctx.store.transition(u.unit_id, mode, mode=mode, phase_mode="FORWARD")
     ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": mode,
         "tasks": len(tasks), "parallel_enabled": parallel_enabled,
         "max_parallel": max_parallel, "execution_mode": execution_mode})
@@ -2602,7 +2607,8 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         current = ctx.store.load(u.unit_id)
         if current.phase != QuadPhase.EXECUTING.value:
             current = ctx.store.transition(current.unit_id, QuadPhase.EXECUTING.value,
-                                           mode=QuadPhase.EXECUTING.value)
+                                           mode=QuadPhase.EXECUTING.value,
+                                           phase_mode="REVERSE")
         ctx.store.append_event(current.unit_id, {"event": "unit.rework.scheduled",
                                                   "gate": "C4", "targets": targets})
         return _reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
@@ -2670,7 +2676,9 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return FlowAction.ADVANCE.value, f"C4 通过，等待 {len(made)} 个子 Unit"
     if u.mode != QuadPhase.EXECUTING.value:
         _ensure_running(ctx, u)
-        u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value, mode=QuadPhase.EXECUTING.value)
+        u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
+                                 mode=QuadPhase.EXECUTING.value,
+                                 phase_mode="REVERSE")
         ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": u.phase, "reason": "leaf execution"})
         _settle_human(ctx, _human_scopes_for_surface("plan"))
         return FlowAction.ADVANCE.value, "C4 确认叶子，进入执行阶段"
@@ -2989,7 +2997,8 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     # 正向只规划探索任务的容器：现在看着子节点真实产出动态补反向整合 executor。
     reverse_generated = _ensure_reverse_plan(ctx, u, children)
     u = ctx.store.load(u.unit_id)
-    u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value, mode=QuadPhase.EXECUTING.value)
+    u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
+                             mode=QuadPhase.EXECUTING.value, phase_mode="REVERSE")
     ctx.store.append_event(u.unit_id, {"event": "unit.children.integrated",
                                        "children": [x.unit_id for x in children],
                                        "reverse_plan_generated": reverse_generated,
@@ -3198,7 +3207,8 @@ def _step_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     try:
         if u.phase == QuadPhase.INIT.value:
             _ensure_running(ctx, u)
-            u = ctx.store.transition(u.unit_id, QuadPhase.MICRO_PLANNING.value)
+            u = ctx.store.transition(u.unit_id, QuadPhase.MICRO_PLANNING.value,
+                                     phase_mode="FORWARD")
             ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": u.phase})
             action, why = FlowAction.ADVANCE.value, "Unit 受理，进入微观规划"
         else:

@@ -80,6 +80,14 @@ def main() -> int:
                   "node:parent/forward_out/details/research.md" in fwd["recommended_files"])
             check("Tier 3 提示含 search_archive/inspect_artifact",
                   "search_archive" in fwd_text and "inspect_artifact" in fwd_text)
+            check("Tier 1 核心摘要预算 ≤ 2KB",
+                  fwd["tier1_budget_chars"] <= CB.TIER1_MAX_CHARS
+                  and fwd["tier1_chars"] <= CB.TIER1_MAX_CHARS,
+                  str(fwd.get("tier1_chars")))
+            check("build_tiered_context 语义别名可用",
+                  CB.build_tiered_context(topic, unit_id="leaf",
+                                          ancestors=["parent"],
+                                          phase="forward")["phase"] == "forward")
             rev = CB.assemble_visibility(topic, unit_id="parent",
                                          ancestors=["root"], children=["child"],
                                          parent_id="root", phase="reverse",

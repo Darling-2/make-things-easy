@@ -1911,8 +1911,9 @@ class QuadStepTests(unittest.TestCase):
         result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
         self.assertEqual(result["outcome"], "COMPLETED", result)
         self.assertEqual(gates, ["plan", "macro", "final"])
-        self.assertEqual(self.QuadStore(self.store, name).load("root").execution_mode,
-                         "direct")
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(root.execution_mode, "direct")
+        self.assertEqual(root.phase_mode, "REVERSE")
 
     def test_forward_only_container_generates_reverse_executor(self):
         from agent_stack.flow.quad_runner import QuadContext, run_once

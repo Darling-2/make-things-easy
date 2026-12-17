@@ -1000,6 +1000,9 @@ class QuadInterventionTests(unittest.TestCase):
         self.qs.publish_export("a", "api", {"ok": True}, consumer_ids=["b"])
         self.assertIsNotNone(QC.export_dep_satisfied(self.qs, self.qs.load("b"), "a"))
         self.assertIsNotNone(self.qs.export_ready("a", "api", "b"))
+        export_file = (self.store.dir("qi") / "nodes" / "root" / "contracts"
+                       / "exports" / "api" / "export.json")
+        self.assertTrue(export_file.is_file(), export_file)
 
 
 if __name__ == "__main__":

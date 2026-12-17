@@ -763,7 +763,18 @@ class QuadStore:
         return self._unit_dir(parent_id) / "contracts"
 
     @staticmethod
+    def _export_dir(key: str) -> str:
+        """exports/<key>/ 目录名：正常 key 直接可读，异常字符加哈希防冲突。"""
+        raw = str(key or "")
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-")[:60]
+        if safe == raw and safe:
+            return safe
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        return f"{safe or 'export'}-{digest}"
+
+    @staticmethod
     def _export_name(key: str) -> str:
+        """旧版扁平导出文件名（读取兼容用）。"""
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key or "")).strip("._-")[:60]
         digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:12]
         return f"{safe or 'export'}-{digest}.json"
@@ -887,7 +898,8 @@ class QuadStore:
             "payload_sha256": _json_fingerprint(dict(payload or {})),
             "published_at": now(),
         }
-        path = self.contracts_dir(lca) / "exports" / self._export_name(key)
+        path = (self.contracts_dir(lca) / "exports" / self._export_dir(key)
+                / "export.json")
         with self._locked():
             self._atomic(path, record)
         self.append_event(provider, {"event": "unit.export.published",
@@ -896,9 +908,13 @@ class QuadStore:
         return record
 
     def read_export(self, lca_id: str, key: str) -> dict | None:
-        path = self.contracts_dir(lca_id) / "exports" / self._export_name(key)
-        data = self._read(path)
-        return data if isinstance(data, dict) and data.get("key") else None
+        base = self.contracts_dir(lca_id) / "exports"
+        for path in (base / self._export_dir(key) / "export.json",
+                     base / self._export_name(key)):
+            data = self._read(path)
+            if isinstance(data, dict) and data.get("key"):
+                return data
+        return None
 
     def export_ready(self, provider_id: str, key: str,
                      consumer_id: str = "") -> dict | None:
@@ -930,7 +946,8 @@ class QuadStore:
         if not directory.is_dir():
             return []
         rows = []
-        for path in sorted(directory.glob("*.json")):
+        paths = list(directory.glob("*/export.json")) + list(directory.glob("*.json"))
+        for path in sorted(paths):
             data = self._read(path)
             if isinstance(data, dict) and data.get("key"):
                 rows.append(data)

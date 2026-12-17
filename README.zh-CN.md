@@ -4,19 +4,23 @@
 
 **递归单元式多智能体交付系统：把一条目标变成一棵单元树，在隔离工作区里执行，用确定性闸门逐层验证，最后交付真实产物。**
 
+[![CI](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
 [![Version](https://img.shields.io/badge/version-6.63.0-informational)](CHANGELOG.md)
+[![GitHub stars](https://img.shields.io/github/stars/Darling-2/make-things-easy?style=flat&logo=github&color=a8432a)](https://github.com/Darling-2/make-things-easy/stargazers)
 
 [English](README.md) · **简体中文**
 
 [![Agent Stack 横幅](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
+[概览](#概览) · [为什么是 Agent Stack](#为什么是-agent-stack) · [架构一览](#架构一览) · [快速开始](#快速开始) · [配置](#配置) · [常见问题](#常见问题) · [文档](#文档)
+
 </div>
 
-## 这是什么
+## 概览
 
 Agent Stack 是一个自托管的 LLM 任务**交付系统**。提交一条目标，系统把它登记为 **Topic**，围绕它建立一棵递归的 **Quad Unit** 树：根单元先探索并决定是否拆分，叶子单元在隔离的项目工作区里执行，每一次交接都要通过确定性闸门，才会被汇报为"完成"。
 
@@ -30,6 +34,33 @@ Agent Stack 是一个自托管的 LLM 任务**交付系统**。提交一条目�
 - **系统自有转录与证据**：每一轮的提示词、输出、用量和声明的产物都由系统记录（`store/transcripts.py`）；换 agent 不会丢对话。
 - **幂等外部交付**：Topic 终态时收口交付物，外部请求通过持久化 delivery outbox 拿到回执——带租约、重试、退避与确认。
 - **零运行时依赖**：只用 Python 标准库，Python ≥ 3.10。Linux 拥有完整能力；macOS / Windows 可跑控制面、编排、数据层与外部驱动。
+
+## 为什么是 Agent Stack？
+
+大多数 Agent 框架优化的是**对话**；Agent Stack 优化的是**可审计的交付**。
+
+| | 典型 Agent 循环 | Agent Stack |
+|---|---|---|
+| **工作单元** | 一段不断变长的聊天记录 | 明确的 `Topic` + 递归 `Quad Unit` 状态机 |
+| **工作区** | 所有任务共用一个目录 | 每个 Topic 独立工作区，按 `write_set` 加路径锁 |
+| **"完成"** | 模型自己说完成了 | 确定性闸门 C1 → C2 → E1 → C3 → C4 → F1 |
+| **落权** | Agent 自己决定提交或合并 | 控制面掌握验收命令、提交与收口 |
+| **证据** | 日志散落在各个工具里 | 系统自有转录、产物哈希与验收账本 |
+| **交付** | 发完即忘的消息 | 交付包 + 带重试与确认的幂等回执 |
+| **后端** | 绑定某一个运行时 | 可插拔执行壳：CLI / HTTP / 信箱 / API agent |
+
+**适合：** 长链路代码修改与重构、多步骤调研分析、需要审计痕迹的运维任务，以及任何"请拿出证据"的工作流。
+
+**不适合：** 单轮聊天、简单问答，或希望开箱即用的 SaaS 产品。Agent Stack 是给愿意自己掌控运行时的团队用的自托管基础设施。
+
+## 架构一览
+
+![Agent Stack 架构一览](docs/assets/architecture.svg)
+
+- **入口**：CLI、HTTP 网关、聊天插件与自主循环都走同一个 Intake。
+- **控制面**：唯一 flow 循环持有单一租约；依赖、容量与状态转移都在这里判定。
+- **执行面**：一侧是 Topic 级隔离工作区，另一侧是可插拔执行壳。
+- **产出**：交付包、系统自有转录与幂等交付回执。
 
 ## 工作方式
 
@@ -76,7 +107,7 @@ flowchart TD
 
 ## 快速开始
 
-**要求**：Python ≥ 3.10；无任何第三方依赖——运行时只用标准库。
+**要求**：Python ≥ 3.10；运行时无任何第三方依赖——只用标准库。安装器的配置校验（`lib/apply-config.py`）另需 PyYAML；在 Linux 上计划运行 `install.sh` 或安装器测试时，先执行 `python3 -m pip install pyyaml`。
 
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
@@ -93,7 +124,7 @@ python3 scripts/arch-map.py --check # 分层方向、角色覆盖、入口存在
 python3 tests/test-architecture.py  # AST 分层锁 + 文档链接检查
 ```
 
-> Windows 上用 `python` 代替 `python3`。依赖 Linux 专有接口（bwrap、systemd、`/proc`）或外部 Hermes 运行时的用例会显示为*跳过*——CI 的 Linux 任务会跑它们。
+> Windows 上用 `python` 代替 `python3`。依赖 Linux 专有接口（bwrap、systemd、`/proc`）或外部 Hermes 运行时的用例会带原因显示为*跳过*——CI 工作流会在 Linux、macOS、Windows 上运行同一套测试。
 
 ### 2. 不装 systemd，直接起控制面
 
@@ -126,6 +157,19 @@ chmod 600 config/private/secrets.env
 | **Linux** | 完整能力：bwrap 沙箱（fail-closed）、systemd 用户服务、`install.sh`、worktree 与提交闸门。 |
 | **macOS / Windows** | 控制面、Quad 编排、数据层与外部驱动。因为 bwrap 只有 Linux 有，`sandbox: "auto"` 会显式降级（日志与转录留痕）——只对可信任务使用；需要强制隔离时设 `"required"` 并在 Linux 上运行。 |
 
+## 配置
+
+| 文件 | 用途 | 安全默认 |
+|---|---|---|
+| `config/stack.env.example` | 全部密钥与端点变量模板 | 复制为 `config/private/secrets.env`（0700/0600，已忽略） |
+| `config/agents.example.json` | 各角色执行壳后端 | 复制为 `config/agents.json`；默认 CLI |
+| `config/life.example.json` | 自主循环策略与限额 | 复制为 `config/life.json`；默认关闭自动集成 |
+| `config/runtime.json` | CLI 引擎模板与沙箱策略 | `sandbox: "auto"`（Linux fail-closed，其他平台留痕降级） |
+| `config/limits.json` | 并发、预算、闸门与面板旋钮 | 已提交安全默认值；需要时本机覆盖 |
+| `config/providers.json`、`config/models.json` | 供应商注册表与模型路由 | 不含密钥，只做路由 |
+
+密钥永远不要写进被跟踪的文件。`config/private/` 已被 git 忽略，沙箱也会遮蔽它，模型跑出的命令读不到。
+
 ## 仓库地图
 
 | 路径 | 内容 |
@@ -144,6 +188,26 @@ chmod 600 config/private/secrets.env
 | `config/` | 通用配置与 `*.example` 模板（无密钥） |
 | `systemd/` | Linux 用户服务模板 |
 | `tests/` | 脚本式离线测试（不含 live 探针） |
+
+## 常见问题
+
+**可以直接上生产吗？**
+这是可审阅、可自托管的源码发布，不是开箱即用的成品。Linux 具备完整能力，macOS / Windows 可跑控制面与编排。哪些已就绪、哪些尚未证明，以 [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) 为准。
+
+**必须装 Hermes 吗？**
+不必须。Hermes 是默认 CLI 后端，但执行壳（`src/agent_stack/agents/shell.py`）可以把角色路由到 HTTP agent、系统外文件信箱或内置的 OpenAI 兼容 API agent；流程层与角色层不写死 Hermes。
+
+**支持哪些模型供应商？**
+任何 OpenAI 兼容端点都可以通过 `GATEWAY_URL` / `GATEWAY_KEY` 接入；[config/stack.env.example](config/stack.env.example) 也列出了可选直连供应商的占位键名。供应商注册表与模型目录在 `config/providers.json` 与 `config/models.json`，仓库不含任何密钥。
+
+**Windows / macOS 能跑吗？**
+可以跑控制面、Quad 编排、数据层与外部驱动。bwrap 提供的操作系统隔离只有 Linux 有；其他平台 `sandbox: "auto"` 会显式降级，并在日志与转录里留痕。需要严格隔离时，在 Linux 上设 `sandbox: "required"`。
+
+**密钥放在哪里？**
+放在 `config/private/secrets.env`（目录 0700、文件 0600，已被 git 忽略）或进程环境变量里。`config/stack.env.example` 只有占位键名。详见 [docs/SECURITY_AND_GITHUB_ZH.md](docs/SECURITY_AND_GITHUB_ZH.md)。
+
+**怎么参与贡献？**
+欢迎补深度文档的英文翻译、闸门的确定性负向测试、在 Linux 上运行平台相关测试、新增执行驱动或改进文档。先看 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 文档
 
@@ -164,9 +228,18 @@ chmod 600 config/private/secrets.env
 ## 项目状态与边界
 
 - **版本 6.63.0** — 活跃开发中。这是可审阅、可自托管的源码发布，**不是解压即用的成品**：模型端点需要自备，目标机器上按 [config/README.md](config/README.md) 重建配置。
-- **验证范围** — 可移植测试集在任何系统上都能跑；Linux 专属与外部依赖用例在 macOS / Windows 显示为跳过，由 CI 工作流（`.github/workflows/ci.yml`）的 Linux、macOS、Windows 任务覆盖。当前 CI 结果看 Actions 页；每个闸门证明了什么、没证明什么见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)。Linux/Pi 全量回归与真实端到端模型运行仍是最终依据。
+- **验证范围** — 可移植测试集在任何系统上都能跑；Linux 专属与外部依赖用例在 macOS / Windows 会带原因跳过，由 CI 工作流（`.github/workflows/ci.yml`）的 Linux、macOS、Windows 任务覆盖。当前 CI 结果看 Actions 页；每个闸门证明了什么、没证明什么见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)。Linux/Pi 全量回归与真实端到端模型运行仍是最终依据。
 - **已知缺口** — 项目对自身边界是明示的：见 [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。哪些已就绪、哪些没有，以审计文档为准，而不是这一页。
 - **仓库里永远不会有** — API 密钥、运行状态、个人配置、聊天记录或用户数据。密钥放在被 git 忽略的 `config/private/` 分区。
+
+### 路线图重点
+
+- C1–F1 各闸门独立契约，以及更强的角色/模型隔离。
+- 类型化预算估算与可重复的大型任务基准。
+- Linux / Raspberry Pi 全量回归与真实端到端验证。
+- 更多执行驱动与跨平台故障注入测试。
+
+完整计划见 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。
 
 ## 安全
 
@@ -179,6 +252,8 @@ chmod 600 config/private/secrets.env
 ## 许可证
 
 [MIT](LICENSE) © agent-stack contributors
+
+网页控制台内置的 Light UI 来自 Lancer / pi-gui（MIT），署名见 [dashboard/vendor/light-ui/NOTICE](dashboard/vendor/light-ui/NOTICE)。
 
 ---
 

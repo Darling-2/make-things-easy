@@ -2,21 +2,25 @@
 
 # Agent Stack
 
-**Recursive multi-agent orchestration: turn one goal into a tree of units, execute it in an isolated workspace, verify every step, and ship real deliverables.**
+**Turn one goal into a tree of units, execute in an isolated workspace, verify every step, and ship real deliverables.**
 
+[![CI](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
 [![Version](https://img.shields.io/badge/version-6.63.0-informational)](CHANGELOG.md)
+[![GitHub stars](https://img.shields.io/github/stars/Darling-2/make-things-easy?style=flat&logo=github&color=a8432a)](https://github.com/Darling-2/make-things-easy/stargazers)
 
 **English** · [简体中文](README.zh-CN.md)
 
 [![Agent Stack banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
+[Overview](#overview) · [Why Agent Stack](#why-agent-stack) · [Architecture](#architecture-at-a-glance) · [Quick start](#quick-start) · [Configuration](#configuration) · [FAQ](#faq) · [Docs](#documentation)
+
 </div>
 
-## What is Agent Stack?
+## Overview
 
 Agent Stack is a self-hosted **delivery system** for LLM-driven work. You submit one goal; the system registers it as a **Topic**, builds a recursive **Quad Unit** tree around it, lets leaf units execute inside an isolated project workspace, and verifies every hand-off with deterministic gates before anything is reported as done.
 
@@ -30,6 +34,33 @@ It is not a group chat of agents. A single control plane owns the state machine,
 - **Own transcripts and evidence** — every session's prompt, output, usage and declared artifacts are recorded by the system; switching agents never loses the conversation.
 - **Idempotent external delivery** — terminal Topics collect artifacts, and external requests get receipts from a persistent delivery outbox with retry, backoff and acknowledgement.
 - **Zero runtime dependencies** — Python standard library only, Python ≥ 3.10. Linux has full capabilities; macOS and Windows run the control plane, orchestration, data layer and external drivers.
+
+## Why Agent Stack?
+
+Most agent frameworks optimize for *conversation*. Agent Stack optimizes for *delivery you can audit*.
+
+| | Typical agent loop | Agent Stack |
+|---|---|---|
+| **Work unit** | One chat transcript that keeps growing | Explicit `Topic` + recursive `Quad Unit` state machine |
+| **Workspace** | One shared directory for everything | One isolated workspace per Topic, path-locked by `write_set` |
+| **"Done"** | The model says it is done | Deterministic gates C1 → C2 → E1 → C3 → C4 → F1 |
+| **Authority** | The agent decides what to commit or merge | The control plane owns verify commands, commits and closure |
+| **Evidence** | Logs scattered across tools | System-owned transcripts, artifact hashes and acceptance ledgers |
+| **Delivery** | Fire-and-forget messages | Deliverables + idempotent outbox receipts with retry and ack |
+| **Backends** | Tightly coupled to one runtime | Pluggable execution shell: CLI, HTTP, mailbox or API agent |
+
+**Good fit for:** long-running coding and refactoring tasks, multi-step research and analysis, operations work that needs an audit trail, and any workflow where "show me the evidence" matters.
+
+**Not a good fit for:** single-turn chat, simple Q&A, or teams looking for a turnkey SaaS product. Agent Stack is self-hosted infrastructure for people who want to own the runtime.
+
+## Architecture at a glance
+
+![Agent Stack architecture at a glance](docs/assets/architecture.svg)
+
+- **Entry points** — CLI, HTTP gateway, chat plugin and autonomy loop all go through the same Intake.
+- **Control plane** — one flow loop owns a single lease; dependencies, capacity and state transitions are enforced in one place.
+- **Execution surfaces** — an isolated per-Topic workspace on one side, a pluggable execution shell on the other.
+- **Outputs** — deliverables, system-owned transcripts and an idempotent delivery outbox.
 
 ## How it works
 
@@ -76,7 +107,7 @@ Three rules are treated as bugs when violated, not style preferences:
 
 ## Quick start
 
-**Requirements:** Python ≥ 3.10. No third-party packages — the runtime is standard library only.
+**Requirements:** Python ≥ 3.10. No third-party packages are needed for the runtime — it is standard library only. The installer's config check (`lib/apply-config.py`) also uses PyYAML; install it with `python3 -m pip install pyyaml` if you plan to run `install.sh` or the installer tests on Linux.
 
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
@@ -93,7 +124,7 @@ python3 scripts/arch-map.py --check # layering, roles, entrypoints
 python3 tests/test-architecture.py  # AST layering lock + doc link checks
 ```
 
-> On Windows use `python` instead of `python3`. Tests that need Linux-only interfaces (bwrap, systemd, `/proc`) or an external Hermes runtime are reported as *skipped* — the CI workflow runs them on Linux.
+> On Windows use `python` instead of `python3`. Tests that need Linux-only interfaces (bwrap, systemd, `/proc`) or an external Hermes runtime are reported as *skipped* with a reason — the CI workflow runs the same suite on Linux, macOS and Windows.
 
 ### 2. Try the control plane without systemd
 
@@ -126,6 +157,19 @@ chmod 600 config/private/secrets.env
 | **Linux** | Full capability: bwrap sandbox (fail-closed), systemd user units, `install.sh`, worktree and commit gates. |
 | **macOS / Windows** | Control plane, Quad orchestration, data layer and external drivers. `sandbox: "auto"` explicitly degrades (logged and recorded in transcripts) because bwrap is Linux-only — use only for trusted tasks, or set `sandbox: "required"` on Linux. |
 
+## Configuration
+
+| File | Purpose | Safe default |
+|---|---|---|
+| `config/stack.env.example` | Template for all secrets and endpoint variables | Copy to `config/private/secrets.env` (0700/0600, gitignored) |
+| `config/agents.example.json` | Execution shell backends per role | Copy to `config/agents.json`; default is CLI |
+| `config/life.example.json` | Autonomy loop policy and limits | Copy to `config/life.json`; auto-integration off |
+| `config/runtime.json` | CLI engine template and sandbox policy | `sandbox: "auto"` (Linux fail-closed, other platforms log degradation) |
+| `config/limits.json` | Concurrency, budgets, gates and panel knobs | Safe defaults committed; override locally if needed |
+| `config/providers.json`, `config/models.json` | Provider registry and model routing | No keys; routing only |
+
+Secrets never belong in tracked files. `config/private/` is gitignored, and the sandbox masks it so model-run commands cannot read it.
+
 ## Repository map
 
 | Path | Contents |
@@ -144,6 +188,26 @@ chmod 600 config/private/secrets.env
 | `config/` | Generic configuration and `*.example` templates (no secrets) |
 | `systemd/` | Linux user service templates |
 | `tests/` | Script-style offline tests (no live probes) |
+
+## FAQ
+
+**Is this production-ready?**
+It is a source release for review and self-hosting, not a turnkey product. Linux has the full capability set; macOS and Windows run the control plane and orchestration. See [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) for the honest boundary of what is and is not proven.
+
+**Do I need Hermes to run it?**
+No. Hermes is the default CLI backend, but the execution shell (`src/agent_stack/agents/shell.py`) can route roles to an HTTP agent, an out-of-process file mailbox, or the built-in OpenAI-compatible API agent. The flow and role layers do not hardcode Hermes.
+
+**Which model providers are supported?**
+Any OpenAI-compatible endpoint through `GATEWAY_URL` / `GATEWAY_KEY`, plus optional direct provider keys listed in [config/stack.env.example](config/stack.env.example). The provider registry and model catalog live in `config/providers.json` and `config/models.json`; no keys are included.
+
+**Does it run on Windows and macOS?**
+Yes, for the control plane, Quad orchestration, data layer and external drivers. OS isolation via bwrap is Linux-only; on other platforms `sandbox: "auto"` degrades explicitly and records the degradation in logs and transcripts. Use `sandbox: "required"` on Linux when strict isolation is needed.
+
+**Where do secrets live?**
+In `config/private/secrets.env` (directory 0700, file 0600, gitignored) or process environment variables. `config/stack.env.example` contains placeholder names only. See [docs/SECURITY_AND_GITHUB_ZH.md](docs/SECURITY_AND_GITHUB_ZH.md).
+
+**How can I contribute?**
+English translations of the deep Chinese docs, deterministic negative tests for gates, Linux runs of platform-specific tests, new execution drivers and documentation improvements are all valuable. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
@@ -166,9 +230,18 @@ Deep documentation is currently written in **Chinese** — English translations 
 ## Project status and scope
 
 - **Version 6.63.0** — active development. This is a source release for review and self-hosting, **not a turnkey product**: bring your own model endpoint, and follow [config/README.md](config/README.md) on the target machine.
-- **Verification scope** — the portable test suite runs on any OS, while Linux-only and external-dependency cases are skipped on macOS / Windows; the CI workflow (`.github/workflows/ci.yml`) runs Linux, macOS and Windows jobs. See the Actions tab for the current CI result, and [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md) for what each gate does and does not prove. Linux/Pi full regression and real end-to-end model runs remain the authority.
+- **Verification scope** — the portable test suite runs on any OS, while Linux-only and external-dependency cases are skipped with an explicit reason on macOS / Windows; the CI workflow (`.github/workflows/ci.yml`) runs Linux, macOS and Windows jobs. See the Actions tab for the current CI result, and [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md) for what each gate does and does not prove. Linux/Pi full regression and real end-to-end model runs remain the authority.
 - **Known gaps** — the project is explicit about its boundaries: see [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md). The audit documents, not this page, are the authority on what is and is not production-ready.
 - **What is never in this repo** — API keys, runtime state, personal profiles, chat logs or user data. Secrets live in the gitignored `config/private/` partition.
+
+### Roadmap highlights
+
+- Independent contracts and stronger role/model separation for C1–F1 gates.
+- Typed budget estimation and repeatable benchmarks for larger tasks.
+- Full Linux / Raspberry Pi regression and real end-to-end validation.
+- More execution drivers and cross-platform failure-injection tests.
+
+See [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) for the full plan.
 
 ## Security
 
@@ -182,6 +255,8 @@ Issues and PRs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_
 
 [MIT](LICENSE) © agent-stack contributors
 
+The web console vendors Light UI from Lancer / pi-gui under MIT; see [dashboard/vendor/light-ui/NOTICE](dashboard/vendor/light-ui/NOTICE) for attribution.
+
 ---
 
-If this project is useful to you, a star helps others find it.
+If this project is useful to you, a star helps more builders find it.

@@ -1,87 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="300" viewBox="0 0 1280 300" role="img" aria-label="Agent Stack — recursive multi-agent delivery system">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0b1220"/>
-      <stop offset="0.55" stop-color="#0e1628"/>
-      <stop offset="1" stop-color="#111b2e"/>
-    </linearGradient>
-    <radialGradient id="glow1" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#6366f1" stop-opacity="0.32"/>
-      <stop offset="1" stop-color="#6366f1" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glow2" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#0ea5e9" stop-opacity="0.2"/>
-      <stop offset="1" stop-color="#0ea5e9" stop-opacity="0"/>
-    </radialGradient>
-    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
-      <circle cx="1" cy="1" r="1" fill="#1e293b"/>
-    </pattern>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="Agent Stack — recursive multi-agent delivery system">
+  <rect width="1280" height="320" fill="#f5f0e6"/>
+  <rect x="0.5" y="0.5" width="1279" height="319" fill="none" stroke="#d8cfbf"/>
 
-  <rect width="1280" height="300" rx="18" fill="url(#bg)"/>
-  <rect width="1280" height="300" rx="18" fill="url(#dots)"/>
-  <circle cx="140" cy="20" r="270" fill="url(#glow1)"/>
-  <circle cx="1120" cy="280" r="250" fill="url(#glow2)"/>
-  <rect x="1" y="1" width="1278" height="298" rx="17" fill="none" stroke="#1f2937"/>
+  <!-- left: identity -->
+  <rect x="64" y="46" width="8" height="8" fill="#a8432a"/>
+  <text x="82" y="56" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12" letter-spacing="1.6" fill="#6b6256">AGENT STACK / v6.63.0 / MIT</text>
 
-  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
-    <!-- left block: title + tagline + pipeline -->
-    <rect x="60" y="40" width="134" height="26" rx="13" fill="#1e293b" stroke="#334155"/>
-    <text x="127" y="58" text-anchor="middle" font-size="12.5" font-weight="600" fill="#93c5fd" letter-spacing="0.5">v6.63.0 · MIT</text>
+  <text x="62" y="140" font-family="Georgia, 'Times New Roman', serif" font-size="66" font-weight="700" fill="#1c1a17" letter-spacing="-1.5">Agent Stack</text>
+  <text x="65" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="20" fill="#4d463d">Recursive multi-agent delivery system</text>
+  <text x="65" y="207" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="15" fill="#7a7063">One goal → a tree of units → verified deliverables.</text>
 
-    <text x="60" y="128" font-size="58" font-weight="800" fill="#f8fafc" letter-spacing="-1">Agent Stack</text>
-    <text x="62" y="164" font-size="21" fill="#94a3b8">Recursive multi-agent delivery system</text>
-    <text x="62" y="192" font-size="17" fill="#64748b">One goal → a tree of units → verified deliverables.</text>
+  <line x1="64" y1="234" x2="690" y2="234" stroke="#d8cfbf"/>
+  <text x="64" y="262" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#6b6256">C1 PLAN · C2 EXPLORE · E1 EXECUTE · C3 AGGREGATE · C4 DECIDE · F1 FINAL</text>
+  <text x="64" y="288" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#8c8273">PYTHON STANDARD LIBRARY ONLY · PLUGGABLE EXECUTION SHELL</text>
 
-    <!-- pipeline chips -->
-    <g font-size="15" font-weight="600" text-anchor="middle">
-      <rect x="62" y="212" width="100" height="36" rx="18" fill="#111c33" stroke="#334155"/>
-      <text x="112" y="235" fill="#cbd5e1">Explore</text>
-      <text x="179" y="236" font-size="16" fill="#475569" font-weight="400">→</text>
-      <rect x="196" y="212" width="132" height="36" rx="18" fill="#111c33" stroke="#334155"/>
-      <text x="262" y="235" fill="#cbd5e1">Decompose</text>
-      <text x="345" y="236" font-size="16" fill="#475569" font-weight="400">→</text>
-      <rect x="362" y="212" width="104" height="36" rx="18" fill="#111c33" stroke="#334155"/>
-      <text x="414" y="235" fill="#cbd5e1">Execute</text>
-      <text x="483" y="236" font-size="16" fill="#475569" font-weight="400">→</text>
-      <rect x="500" y="212" width="88" height="36" rx="18" fill="#111c33" stroke="#334155"/>
-      <text x="544" y="235" fill="#cbd5e1">Verify</text>
-      <text x="605" y="236" font-size="16" fill="#475569" font-weight="400">→</text>
-      <rect x="622" y="212" width="96" height="36" rx="18" fill="#111c33" stroke="#334155"/>
-      <text x="670" y="235" fill="#cbd5e1">Deliver</text>
-    </g>
+  <!-- divider -->
+  <line x1="728" y1="48" x2="728" y2="272" stroke="#d8cfbf"/>
 
-    <text x="62" y="280" font-size="13" fill="#64748b">Deterministic gates: C1 plan · C2 explore · E1 execute · C3 aggregate · C4 decide · F1 final</text>
+  <!-- right: recursive unit tree -->
+  <text x="1020" y="42" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" letter-spacing="1.4" fill="#8c8273">RECURSIVE UNIT TREE</text>
 
-    <!-- right block: recursive unit tree -->
-    <g stroke="#475569" stroke-width="1.8" fill="none" stroke-linejoin="round">
-      <path d="M 1030 90 V 110 H 930 V 132"/>
-      <path d="M 1030 90 V 110 H 1130 V 132"/>
-      <path d="M 930 174 V 192 H 882 V 212"/>
-      <path d="M 930 174 V 192 H 978 V 212"/>
-      <path d="M 1130 174 V 192 H 1082 V 212"/>
-      <path d="M 1130 174 V 192 H 1178 V 212"/>
-    </g>
-
-    <rect x="950" y="44" width="160" height="46" rx="12" fill="#1e1b4b" stroke="#8b5cf6" stroke-width="1.6"/>
-    <text x="1030" y="72" text-anchor="middle" font-size="15" font-weight="600" fill="#ede9fe">Root Unit</text>
-
-    <rect x="870" y="132" width="120" height="42" rx="10" fill="#0c2438" stroke="#38bdf8" stroke-width="1.5"/>
-    <text x="930" y="158" text-anchor="middle" font-size="14" font-weight="600" fill="#e0f2fe">Unit</text>
-    <rect x="1070" y="132" width="120" height="42" rx="10" fill="#0c2438" stroke="#38bdf8" stroke-width="1.5"/>
-    <text x="1130" y="158" text-anchor="middle" font-size="14" font-weight="600" fill="#e0f2fe">Unit</text>
-
-    <g text-anchor="middle" font-size="12.5" font-weight="600" fill="#d1fae5">
-      <rect x="844" y="212" width="76" height="36" rx="9" fill="#0c2a22" stroke="#34d399" stroke-width="1.4"/>
-      <text x="882" y="235">task</text>
-      <rect x="940" y="212" width="76" height="36" rx="9" fill="#0c2a22" stroke="#34d399" stroke-width="1.4"/>
-      <text x="978" y="235">task</text>
-      <rect x="1044" y="212" width="76" height="36" rx="9" fill="#0c2a22" stroke="#34d399" stroke-width="1.4"/>
-      <text x="1082" y="235">task</text>
-      <rect x="1140" y="212" width="76" height="36" rx="9" fill="#0c2a22" stroke="#34d399" stroke-width="1.4"/>
-      <text x="1178" y="235">task</text>
-    </g>
-
-    <text x="1030" y="280" text-anchor="middle" font-size="12.5" fill="#64748b">split → recurse → verify → integrate</text>
+  <g stroke="#b7ac9b" stroke-width="1.5" fill="none" stroke-linejoin="round">
+    <path d="M 1020 96 V 120 H 910 V 148"/>
+    <path d="M 1020 120 H 1130 V 148"/>
+    <path d="M 910 186 V 208 H 840 V 232"/>
+    <path d="M 910 208 H 940 V 232"/>
+    <path d="M 1130 186 V 208 H 1080 V 232"/>
+    <path d="M 1130 208 H 1180 V 232"/>
   </g>
+
+  <rect x="940" y="54" width="160" height="42" rx="4" fill="#a8432a"/>
+  <text x="1020" y="80" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#fbf8f1">Root Unit</text>
+
+  <rect x="840" y="148" width="140" height="38" rx="4" fill="#fbf8f1" stroke="#1c1a17" stroke-width="1.3"/>
+  <text x="910" y="172" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1c1a17">Unit</text>
+  <rect x="1060" y="148" width="140" height="38" rx="4" fill="#fbf8f1" stroke="#1c1a17" stroke-width="1.3"/>
+  <text x="1130" y="172" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1c1a17">Unit</text>
+
+  <g fill="#fbf8f1" stroke="#b7ac9b" stroke-width="1.2">
+    <rect x="804" y="232" width="72" height="32" rx="4"/>
+    <rect x="904" y="232" width="72" height="32" rx="4"/>
+    <rect x="1044" y="232" width="72" height="32" rx="4"/>
+    <rect x="1144" y="232" width="72" height="32" rx="4"/>
+  </g>
+  <g text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" fill="#6b6256">
+    <text x="840" y="252">task</text>
+    <text x="940" y="252">task</text>
+    <text x="1080" y="252">task</text>
+    <text x="1180" y="252">task</text>
+  </g>
+
+  <text x="1020" y="296" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#8c8273">split → recurse → verify → integrate</text>
 </svg>

@@ -13,10 +13,8 @@ import json
 import os
 from pathlib import Path
 
-#: 兼容旧调用方的名字；默认预算现在由模型窗口动态推导，不再固定 2400。
-DEFAULT_MAX_CHARS = 2400
-LEGACY_PER_CHILD_MAX = 500
-PER_CHILD_MAX = LEGACY_PER_CHILD_MAX
+#: 默认预算由当前模型窗口动态推导（min(window*0.15, soft_cap)），
+#: 不再保留固定 2400 字符截断常量。
 GOAL_MAX = 120
 ENV_MAX_CHARS = "AGENT_STACK_CHILD_CONTEXT_MAX_CHARS"
 ENV_WINDOW_CHARS = "AGENT_STACK_MODEL_WINDOW_CHARS"
@@ -356,7 +354,7 @@ def render_visibility(view: dict, *, limit: int = 0) -> str:
 
 
 __all__ = [
-    "DEFAULT_MAX_CHARS", "ENV_MAX_CHARS", "PER_CHILD_MAX", "ZONES",
+    "ENV_MAX_CHARS", "ZONES",
     "bounded_child_results", "dynamic_max_chars", "model_window_chars",
     "model_window_tokens", "ensure_unit_zones", "node_dir",
     "assemble_visibility", "build_tiered_context", "render_visibility",

@@ -43,8 +43,10 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 def write_atomic(p: Path, obj) -> None:
     """和线上写配置一样的姿势：临时文件 + os.replace（原子）。"""
     tmp = p.with_suffix(".tmp")
+    # Windows 的 mtime 粒度可达 ~15.6ms：写入前先跨过一个 tick，
+    # 否则等长改写可能撞上同一个 (mtime_ns, size) 签名。
+    time.sleep(0.05)
     tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-    time.sleep(0.01)  # 极端情况下同一纳秒写完并 stat，签名可能撞车；测试里不给它撞的机会
     tmp.replace(p)
 
 
@@ -103,8 +105,8 @@ try:
     t.write_text("K=old\n", encoding="utf-8")
     FC.forget(t)
     check("读到内容", "K=old" in FC.text_view(t), repr(FC.text_view(t)))
+    time.sleep(0.05)  # 跨过 Windows 粗粒度 mtime tick（等长改写）
     t.write_text("K=new\n", encoding="utf-8")
-    time.sleep(0.01)
     check("改写后立刻读到新值", "K=new" in FC.text_view(t), repr(FC.text_view(t)))
     check("缺文件返回空串（不抛）", FC.text_view(TMP / "nope.env", "") == "")
 

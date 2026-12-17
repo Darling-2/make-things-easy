@@ -291,6 +291,9 @@ def _build_reject_plan(qs: QuadStore, *, root_id: str, parent_id: str,
             "inherit_context": context,
             "mode": QuadPhase.EXECUTING.value if phase == QuadPhase.EXECUTING.value
             else unit.mode,
+            "phase_mode": ("REVERSE" if phase in {
+                QuadPhase.WAITING_CHILDREN.value, QuadPhase.EXECUTING.value}
+                else "FORWARD"),
             "macro_subdivision_used": bool(unit.children_ids)
             if phase == QuadPhase.WAITING_CHILDREN.value
             else unit.macro_subdivision_used,
@@ -454,6 +457,35 @@ def _escalate_reject(qs: QuadStore, parent_id: str, child_id: str,
             "reason": reason}
 
 
+def make_reject_ticket(parent_id: str, child_id: str, *, defects: list | None = None,
+                       failure_logs: list | None = None,
+                       unmet_goals: list | None = None,
+                       error_fingerprint: str = "", gate: str = "",
+                       reason: str = "", target_unit: str = "",
+                       evidence: list | None = None) -> dict:
+    """构造标准 RejectTicket：失败日志 + 未满足目标 + error_fingerprint。"""
+    ticket = {
+        "gate": str(gate or ""), "reason": str(reason or "")[:1000],
+        "defects": list(defects or [])[:12],
+        "failure_logs": [str(x)[:800] for x in (failure_logs or [])[:12]],
+        "unmet_goals": [str(x)[:500] for x in (unmet_goals or [])[:12]],
+        "evidence": [str(x)[:500] for x in (evidence or [])[:8]],
+        "parent_id": str(parent_id or ""), "child_id": str(child_id or ""),
+    }
+    if target_unit:
+        ticket["target_unit"] = str(target_unit)
+    fp = str(error_fingerprint or "").strip()
+    if not fp:
+        fp = _json_fingerprint({
+            "parent_id": ticket["parent_id"], "child_id": ticket["child_id"],
+            "target_unit": ticket.get("target_unit", ""),
+            "defects": ticket["defects"], "failure_logs": ticket["failure_logs"],
+            "unmet_goals": ticket["unmet_goals"], "reason": ticket["reason"],
+        })[:32]
+    ticket["error_fingerprint"] = fp
+    return ticket
+
+
 def reject_child(qs: QuadStore, parent_id: str, child_id: str,
                  ticket: dict | None = None, *, root_id: str = "",
                  acting_attempt: str = "", acting_unit: str = "",
@@ -488,14 +520,25 @@ def reject_child(qs: QuadStore, parent_id: str, child_id: str,
         if node is None or not node.parent_id:
             raise TargetedReworkError(f"跨层打回被拒绝：{target} 不在 {child_id} 子树内")
         probe = node.parent_id
+    if defects and not ticket.get("defects"):
+        ticket["defects"] = list(defects)[:12]
+    if evidence and not ticket.get("evidence"):
+        ticket["evidence"] = [str(x)[:500] for x in list(evidence)[:8]]
+    ticket.setdefault("failure_logs",
+                      [str(x)[:800] for x in (ticket.get("failure_logs")
+                                              or ticket.get("evidence") or [])[:12]])
+    ticket.setdefault("unmet_goals",
+                      [str(x)[:500] for x in (ticket.get("unmet_goals")
+                                              or ticket.get("defects") or [])[:12]])
     if not ticket.get("error_fingerprint"):
-        material = {"child_id": child_id, "target_unit": target,
-                    "defects": ticket.get("defects") or defects or [],
+        material = {"parent_id": parent_id, "child_id": child_id,
+                    "target_unit": target,
+                    "defects": ticket.get("defects") or [],
+                    "failure_logs": ticket.get("failure_logs") or [],
+                    "unmet_goals": ticket.get("unmet_goals") or [],
                     "reason": reason or ticket.get("reason") or ""}
         ticket["error_fingerprint"] = _json_fingerprint(material)[:32]
     fp = str(ticket["error_fingerprint"])
-    if defects and not ticket.get("defects"):
-        ticket["defects"] = list(defects)[:12]
     ticket["parent_id"] = parent_id
     ticket["child_id"] = child_id
     ticket.setdefault("target_unit", target)
@@ -847,6 +890,6 @@ def recover_pending(qs: QuadStore) -> list[dict]:
 
 __all__ = [
     "TargetedReworkError", "TargetedReworkConflict", "target_from_verdict",
-    "build_plan", "reject_child", "reject_history", "apply",
-    "request_id_for", "recover_pending",
+    "build_plan", "reject_child", "make_reject_ticket", "reject_history",
+    "apply", "request_id_for", "recover_pending",
 ]

@@ -700,6 +700,7 @@ def _resume(store: TopicStore, topic: str, unit_id: str, *, request_id: str,
             updates[uid].update({
                 "epoch": int(current.epoch) + 1, "children_ids": [],
                 "checks": {}, "rounds": {}, "mode": "", "worktree": "",
+                "phase_mode": "FORWARD",
                 "producer_models": [], "failure_reason": "",
                 "macro_subdivision_used": False, "context_handoff": {},
                 "session_usage": {},

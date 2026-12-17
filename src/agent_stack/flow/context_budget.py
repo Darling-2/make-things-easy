@@ -26,6 +26,8 @@ ENV_MODEL = "AGENT_STACK_CHILD_CONTEXT_MODEL"
 #: 动态预算比例与软上限（字符）。软上限仍可由环境变量覆盖。
 WINDOW_RATIO = 0.15
 DEFAULT_SOFT_CAP = 12000
+#: Tier 1（必看/常驻）硬预算：核心摘要注入控制在 ~2KB，保护 Attention。
+TIER1_MAX_CHARS = 2048
 #: 粗略换算：1 token ≈ 4 字符（只用于预算推导，不参与计费）。
 CHARS_PER_TOKEN = 4
 
@@ -261,7 +263,8 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     """
     topic = Path(topic_dir)
     budget = int(max_chars) if max_chars is not None else dynamic_max_chars(model)
-    per_item = max(300, budget // max(1, len(ancestors or []) + len(children or []) + 2))
+    tier1_budget = min(budget, TIER1_MAX_CHARS)
+    per_item = max(200, tier1_budget // max(1, len(ancestors or []) + len(children or []) + 2))
     items: list[dict] = []
     details: list[str] = []
     recommended: list[str] = []
@@ -277,14 +280,14 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
             recommended.extend(_zone_files(topic, unit_id, "forward_out/details", 8))
         for cid in children[:24]:
             for zone in ("forward_out", "reverse_out"):
-                row = _unit_summary(topic, cid, zone, max(200, per_item // 2))
+                row = _unit_summary(topic, cid, zone, max(180, per_item // 2))
                 if row:
                     items.append(row)
                     details.extend(f"node:{cid}/{zone}/{x}" for x in row["details"])
             recommended.extend(_zone_files(topic, cid, "reverse_out/artifacts", 10))
             recommended.extend(_zone_files(topic, cid, "forward_out/details", 6))
     for aid in ancestors[:24]:
-        row = _unit_summary(topic, aid, "forward_out", max(300, per_item // 2))
+        row = _unit_summary(topic, aid, "forward_out", max(200, per_item // 2))
         if row:
             items.append(row)
             details.extend(f"node:{aid}/forward_out/details/{x}"
@@ -292,15 +295,17 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
         recommended.extend(_zone_files(topic, aid, "forward_out/details", 10))
     contracts = _contracts_for(topic, parent_id or (ancestors[-1] if ancestors else ""),
                                unit_id=unit_id)
-    # 预算硬约束：逐项压缩，宁可少给文本也不让可见性随树深线性膨胀。
-    used = len(json.dumps(contracts, ensure_ascii=False, sort_keys=True))
+    # Tier 1 硬预算：核心摘要总长 ≤ ~2KB；明细走 Tier 2 清单与 Tier 3 逃生舱。
+    used = 0
     for item in items:
-        left = max(0, budget - used)
+        left = max(0, tier1_budget - used)
         item["text"] = _clip(item["text"], min(len(item["text"]), left))
         used += len(item["text"])
     recommended = list(dict.fromkeys(recommended))[:40]
     return {
         "phase": phase, "unit_id": unit_id, "budget_chars": budget,
+        "tier1_budget_chars": tier1_budget,
+        "tier1_chars": used,
         "items": items, "contracts": contracts,
         "details": details[:48],
         "recommended_files": recommended,
@@ -315,12 +320,18 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     }
 
 
+def build_tiered_context(topic_dir: Path | str, **kwargs) -> dict:
+    """Tier 1/2/3 递进式信息摄入装配器（assemble_visibility 的语义别名）。"""
+    return assemble_visibility(topic_dir, **kwargs)
+
+
 def render_visibility(view: dict, *, limit: int = 0) -> str:
     """把三层可见性视图渲染成可注入 prompt 的文本块。"""
     if not view:
         return ""
     lines = [f"【Tier 1 · 必看常驻 · {('反向' if view.get('phase') == 'reverse' else '正向')}"
-             f"可见性视图 · 预算 {view.get('budget_chars')} 字符】"]
+             f"可见性视图 · Tier1 预算 {view.get('tier1_budget_chars', view.get('budget_chars'))} 字符"
+             f" / 动态窗口预算 {view.get('budget_chars')} 字符】"]
     for item in view.get("items") or []:
         text = str(item.get("text") or "").strip()
         if not text:
@@ -348,5 +359,6 @@ __all__ = [
     "DEFAULT_MAX_CHARS", "ENV_MAX_CHARS", "PER_CHILD_MAX", "ZONES",
     "bounded_child_results", "dynamic_max_chars", "model_window_chars",
     "model_window_tokens", "ensure_unit_zones", "node_dir",
-    "assemble_visibility", "render_visibility", "WINDOW_RATIO", "DEFAULT_SOFT_CAP",
+    "assemble_visibility", "build_tiered_context", "render_visibility",
+    "WINDOW_RATIO", "DEFAULT_SOFT_CAP", "TIER1_MAX_CHARS",
 ]

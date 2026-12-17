@@ -98,6 +98,8 @@ class QuadUnit:
     #: 弹性执行模式：direct = 单会话探+写+自测（跳过 C2/C3 冗余审查，只留客观校验）；
     #: standard = 默认完整闸门；full = 强制走完 C1→Explore→C2→C3→C4。
     execution_mode: str = "standard"
+    #: 双相流转模式：FORWARD（正向探索/拆解）⇄ REVERSE（反向构建/逐层收敛）。
+    phase_mode: str = "FORWARD"
 
     @classmethod
     def from_dict(cls, d: dict) -> "QuadUnit":
@@ -115,7 +117,7 @@ class QuadUnit:
             "pause_id": "", "active_attempt_id": "", "replan_pending": False,
             "superseded_by": "", "infra_streak": 0, "last_infra_at": "",
             "context_handoff": {}, "session_usage": {},
-            "execution_mode": "standard",
+            "execution_mode": "standard", "phase_mode": "FORWARD",
         }
         return cls(**{k: d.get(k, default) for k, default in defaults.items()})
 
@@ -140,7 +142,7 @@ class QuadUnit:
             "replan_pending": self.replan_pending, "superseded_by": self.superseded_by,
             "infra_streak": self.infra_streak, "last_infra_at": self.last_infra_at,
             "context_handoff": self.context_handoff, "session_usage": self.session_usage,
-            "execution_mode": self.execution_mode,
+            "execution_mode": self.execution_mode, "phase_mode": self.phase_mode,
         }
 
     @property

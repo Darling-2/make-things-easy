@@ -446,6 +446,10 @@ class TargetedReworkTests(unittest.TestCase):
                          {"parent_id": "root", "child_id": "parent"})
         self.assertEqual(journal["reject_chain"][1],
                          {"parent_id": "parent", "child_id": "target"})
+        ticket = journal.get("ticket") or {}
+        self.assertIn("error_fingerprint", ticket)
+        self.assertIn("failure_logs", ticket)
+        self.assertIn("unmet_goals", ticket)
 
     def test_reject_child_bounded_loop_escalates_to_manager(self):
         self.tree()

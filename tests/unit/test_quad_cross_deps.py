@@ -51,6 +51,16 @@ def main() -> int:
             c = q.create_children(B, [{"name": "C", "goal": "C",
                                        "depends_on": [A]}])[0]
             check("跨父级依赖落盘", c.depends_on == [A], str(c.depends_on))
+            bundle = q.read_contract_bundle("root1")
+            check("跨分支依赖上浮 LCA 契约",
+                  any(row.get("provider_id") == A
+                      and row.get("consumer_id") == c.unit_id
+                      and row.get("kind") == "lca_dependency"
+                      for row in bundle.get("contracts") or []),
+                  str(bundle.get("contracts")))
+            check("子节点持有 LCA 契约引用",
+                  bool(c.inherit_context.get("lca_contracts_ref")),
+                  str(c.inherit_context))
 
             # 同批 name 依赖仍然可用
             xy = q.create_children(J, [

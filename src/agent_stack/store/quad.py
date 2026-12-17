@@ -667,6 +667,34 @@ class QuadStore:
             broken_children = {k: v for k, v in missing_children.items() if v}
             if broken_children:
                 raise ValueError(f"既有 Unit 子节点缺失：{broken_children}")
+            # LCA 依赖上浮：跨分支 depends_on 统一在最近公共祖先 contracts/ 注册契约。
+            from agent_stack.contracts import ag_contract as AGC
+            existing_by_id = {row.unit_id: row for row in existing_units}
+            existing_by_id[parent.unit_id] = parent
+
+            def _lca_existing(left_id: str, right_id: str) -> str:
+                def _chain(start: str) -> list[str]:
+                    out: list[str] = []
+                    seen_chain: set[str] = set()
+                    cur = start
+                    while cur and cur not in seen_chain:
+                        seen_chain.add(cur)
+                        out.append(cur)
+                        node = existing_by_id.get(cur)
+                        cur = node.parent_id if node is not None else None
+                    return out
+
+                left_chain, right_chain = _chain(left_id), _chain(right_id)
+                common = set(left_chain) & set(right_chain)
+                if not common:
+                    return parent.unit_id
+                return max(common, key=lambda uid: (
+                    len(left_chain) - left_chain.index(uid)
+                    if uid in left_chain else 0,
+                    -len(existing_by_id.get(uid).children_ids or [])
+                    if existing_by_id.get(uid) else 0))
+
+            lca_contracts: dict[str, list[dict]] = {}
             # Validate the entire sibling DAG before writing any child row.
             for seq, (uid, name, raw) in enumerate(prepared, 1):
                 raw_deps = raw.get("depends_on") or []
@@ -696,6 +724,27 @@ class QuadStore:
                                      or parent.goal),
                     "parent_goal": parent.goal,
                 }
+                cross_contracts = []
+                for dep in deps:
+                    if dep not in existing:
+                        continue
+                    lca = _lca_existing(parent.unit_id, dep)
+                    if lca == parent.unit_id:
+                        continue
+                    iface = f"lca:{dep}->{uid}"
+                    contract = {
+                        "provider_id": dep, "consumer_id": uid,
+                        "interface_name": iface, "version": "1",
+                        "kind": "lca_dependency",
+                        "key": AGC.contract_key(dep, uid, iface),
+                    }
+                    cross_contracts.append(contract)
+                    lca_contracts.setdefault(lca, []).append(contract)
+                if cross_contracts:
+                    context["lca_contracts"] = cross_contracts
+                    context["lca_contracts_ref"] = (
+                        f"node:{_lca_existing(parent.unit_id, cross_contracts[0]['provider_id'])}"
+                        "/contracts/current.json")
                 rec = QuadUnit(
                     unit_id=uid, topic_id=self.topic, parent_id=parent.unit_id,
                     goal=str(raw["goal"]), phase=QuadPhase.INIT.value,
@@ -744,6 +793,33 @@ class QuadStore:
                 self._recover_children_transaction_locked()
                 raise
             marker.unlink(missing_ok=True)
+            # 写入 LCA contracts/（与子节点创建同一事务成功后落地，原子覆盖）。
+            for lca_id, contracts in lca_contracts.items():
+                base = self.contracts_dir(lca_id)
+                bundle = self._read(base / "current.json")
+                if not isinstance(bundle, dict) or not isinstance(
+                        bundle.get("contracts"), list):
+                    bundle = {"version": 1, "parent_id": lca_id,
+                              "contracts": [], "exports": [], "updated_at": now()}
+                rows = [dict(x) for x in bundle["contracts"]]
+                existing_triples = {
+                    (str(c.get("provider_id") or ""), str(c.get("consumer_id") or ""),
+                     str(c.get("interface_name") or ""))
+                    for c in rows if isinstance(c, dict)}
+                added = 0
+                for contract in contracts:
+                    triple = (contract["provider_id"], contract["consumer_id"],
+                              contract["interface_name"])
+                    if triple not in existing_triples:
+                        rows.append(contract)
+                        existing_triples.add(triple)
+                        added += 1
+                if added:
+                    version = int(bundle.get("version") or 1)
+                    bundle.update({"contracts": rows, "updated_at": now()})
+                    self._atomic(base / "versions" / f"interface-v{version}.json",
+                                 bundle)
+                    self._atomic(base / "current.json", bundle)
             fsync_dir(self.root)
         return made
 

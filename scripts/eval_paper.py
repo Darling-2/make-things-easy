@@ -1312,11 +1312,39 @@ def _drive(store, topic_name: str, ctx, home: Path, prefixes: list[str],
 
 
 def _submit(store, task: dict, arm: str, topic_name: str, log):
-    """R1 走现役容器入口；S0/C0 在调用前就必须已被拒绝。"""
+    """R1 走历史 unit_runner 对照臂；S0/C0 在调用前就必须已被拒绝。
+
+    生产入口自 2026-11-19 起只允许 Quad-Step；R1 作为论文历史对照臂，
+    直接构造 legacy container Topic（与旧 intake 相同的首戳形状），
+    由 engine_router 按 unit_id 路由到 unit_runner。生产路径不经过这里。
+    """
     from agent_stack.flow import intake
     arm_intake_cutover(arm)
+    goal = str(task.get("goal") or "")
+    if arm == "R1":
+        import uuid
+        from agent_stack.contracts import TopicPhase
+        from agent_stack.store.topic import tag_for
+        tag = tag_for("human", submitted_by=SUBMITTER,
+                      note=f"paper-eval:{arm}:{task.get('id', '')}")
+        store.create(topic_name, goal, tag)
+        try:
+            store.ensure_workspace(topic_name)
+        except OSError as exc:
+            raise RuntimeError(f"建工作区失败：{exc}") from exc
+        uid = uuid.uuid4().hex
+        extra: dict = {"unit_kind": "container", "unit_id": uid,
+                       "root_topic_id": uid, "depth": 0,
+                       "engine_version": "unit_runner_v1"}
+        if task.get("delivery"):
+            extra["delivery"] = dict(task.get("delivery") or {})
+        store.set_phase(topic_name, TopicPhase.RECEIVED.value, **extra)
+        t = store.load(topic_name)
+        return intake.IntakeResult(topic=t, created=True,
+                                   priority=t.priority, preempted=[],
+                                   source="unit_container")
     return intake.submit(
-        str(task.get("goal") or ""), origin="human", submitted_by=SUBMITTER,
+        goal, origin="human", submitted_by=SUBMITTER,
         note=f"paper-eval:{arm}:{task.get('id', '')}",
         name=topic_name, store=store,
         skip_complexity_gate=False,

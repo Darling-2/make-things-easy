@@ -163,9 +163,16 @@ def home_ctx():
         d.mkdir(parents=True, exist_ok=True)
     clock = FakeClock()
     wiring.install("test", home=home, clock_port=clock)
+    # 注入式执行器不写 Hermes state.db；测试夹具显式关闭 OS 沙箱，
+    # 与 Windows/macOS 上的降级路径一致。沙箱本身由 test_quad_sandbox 独立验证。
+    from agent_stack.core import execution as EXEC
+    _prev_exec_cache = EXEC._CACHE
+    EXEC._CACHE = {"engine": "hermes", "sandbox": "off",
+                   "session_id_regex": ""}
     try:
         yield home
     finally:
+        EXEC._CACHE = _prev_exec_cache
         UR.SESSION_QUIESCENT = None
         _reset_sessions()
         for k, v in saved.items():

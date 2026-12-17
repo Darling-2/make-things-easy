@@ -792,8 +792,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
 
         sid = ""
         if session or sandbox:
-            deadline = (time.monotonic() + 2.0
-                        if (sandbox and not _is_injected()) else 0.0)
+            deadline = time.monotonic() + 2.0 if sandbox else 0.0
             while True:
                 sid = (resume_id if sandbox and resumed and session_exists(resume_id)
                        else latest_session_id(t_start, str(cwd)))
@@ -805,9 +804,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 # 可以把会话 id 打在输出里；配置正则就抓一次，抓不到不伪造。
                 from agent_stack.core import execution as _exec
                 sid = _exec.session_id_from_output(out)
-            # 注入式测试执行器不会写 Hermes state.db，也没有 session id；
-            # 生产路径（_runner is None）仍严格拒绝没有持久化会话的成功。
-            if sandbox and not sid and not _is_injected():
+            if sandbox and not sid:
                 detail = (out or "").strip()[-300:]
                 error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
                          + (f"：{detail}" if detail else ""))

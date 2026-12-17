@@ -189,9 +189,11 @@ except Exception as exc:  # noqa: BLE001
     listing = ""
     print(f"      （跳过 P6：{type(exc).__name__}）")
 
-if listing.strip():
+if listing.strip() and Path("/usr/local/bin/priv-exec").exists():
     check("P6 没有 NOPASSWD: ALL", "NOPASSWD: ALL" not in listing)
     check("P6 priv-exec 在免密白名单里", "priv-exec" in listing)
+elif listing.strip():
+    print("  – 跳过 P6：本机未安装 /usr/local/bin/priv-exec（非部署环境/CI）")
 
 
 

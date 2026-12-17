@@ -92,13 +92,17 @@ def test_tree_legacy_decision_without_schema_is_untouched():
     assert QD.tree_problems({"subdivide": True, "children": [{"name": "a"}]}) == []
 
 
-def test_micro_rejects_unexplained_serialization():
+def test_micro_unexplained_serialization_is_warning_only():
     tasks = [task("a", "executor", writes=["a.txt"]),
              task("b", "executor", writes=["b.txt"])]
     plan = {"schema": QD.MICRO_SCHEMA, "tasks": []}
-    assert any("serial_reason" in x for x in QD.micro_problems(plan, tasks))
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("serial_reason" in x for x in warnings), warnings
     plan["serial_reason"] = "两者都要写同一个外部服务，必须串行"
-    assert QD.micro_problems(plan, tasks) == []
+    warnings2 = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings2) == []
+    assert not any("serial_reason" in x for x in warnings2), warnings2
 
 
 def test_micro_dependency_and_write_conflict_allow_serial():
@@ -147,11 +151,13 @@ def test_micro_executor_needs_deliverable_and_purpose():
     assert any("不匹配" in x for x in QD.micro_problems(plan, tasks))
 
 
-def test_micro_requires_write_set_for_every_task():
+def test_micro_missing_write_set_is_soft_guidance():
     tasks = [task("probe", "explorer", writes=[]),
              task("build", "executor", writes=["out.txt"])]
-    problems = QD.micro_problems({"schema": QD.MICRO_SCHEMA}, tasks)
-    assert any("probe" in x and "write_set" in x for x in problems), problems
+    warnings = []
+    assert QD.micro_problems({"schema": QD.MICRO_SCHEMA}, tasks,
+                             warnings=warnings) == []
+    assert any("probe" in x and "write_set" in x for x in warnings), warnings
 
 
 def test_micro_executor_requires_verify_commands():
@@ -228,18 +234,22 @@ def test_tree_caps_children_and_aspects():
     assert any("aspects 最多" in x for x in QD.tree_problems(tree(kids, aspects)))
 
 
-def test_tree_rejects_overlong_fields():
+def test_tree_overlong_fields_are_warnings():
     kids = [child("frontend"), child("backend")]
     kids[0]["goal"] = "x" * (QD.MAX_GOAL + 1)
-    assert any("goal 超过" in x for x in QD.tree_problems(tree(kids, valid_aspects(kids))))
+    warnings = []
+    assert QD.tree_problems(tree(kids, valid_aspects(kids)), warnings=warnings) == []
+    assert any("goal 超过" in x for x in warnings), warnings
 
 
-def test_micro_rejects_overlong_reason_and_invalid_parallelism():
+def test_micro_overlong_reason_is_warning_but_parallelism_contract_hard():
     tasks = [task("a", "executor", writes=["a.txt"]),
              task("b", "executor", writes=["b.txt"])]
     plan = {"schema": QD.MICRO_SCHEMA,
             "serial_reason": "x" * (QD.MAX_PARALLEL_REASON + 1)}
-    assert any("serial_reason 超过" in x for x in QD.micro_problems(plan, tasks))
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("serial_reason 超过" in x for x in warnings), warnings
     plan = {"schema": QD.MICRO_SCHEMA, "parallel_enabled": True,
             "max_parallel": "abc", "parallel_reason": "独立"}
     parallel = [task("a", "executor", writes=["a"], parallel=True),
@@ -247,16 +257,20 @@ def test_micro_rejects_overlong_reason_and_invalid_parallelism():
     assert any("1..8" in x for x in QD.micro_problems(plan, parallel))
 
 
-def test_plan_and_tree_size_caps():
+def test_plan_and_tree_size_caps_are_warnings():
     tasks = [task("a", "executor", writes=["a"]),
              task("b", "executor", writes=["b"])]
     plan = {"schema": QD.MICRO_SCHEMA, "serial_reason": "两者共享外部服务",
             "padding": "x" * QD.MAX_PLAN_JSON}
-    assert any("JSON 超过" in x for x in QD.micro_problems(plan, tasks))
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("JSON 超过" in x for x in warnings), warnings
     kids = [child("frontend"), child("backend")]
     decision = tree(kids, valid_aspects(kids))
     decision["padding"] = "x" * QD.MAX_TREE_JSON
-    assert any("JSON 超过" in x for x in QD.tree_problems(decision))
+    tree_warnings = []
+    assert QD.tree_problems(decision, warnings=tree_warnings) == []
+    assert any("JSON 超过" in x for x in tree_warnings), tree_warnings
 
 
 def test_micro_rejects_invalid_verify_timeout():

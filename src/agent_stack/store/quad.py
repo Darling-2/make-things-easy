@@ -755,6 +755,187 @@ class QuadStore:
             f.flush()
             os.fsync(f.fileno())
 
+    # ── 兄弟接口契约区 / CR 协商 / 跨深度早发布 ─────────────────────
+    def _unit_dir(self, unit_id: str) -> Path:
+        return self.root / self._safe_id(unit_id)
+
+    def contracts_dir(self, parent_id: str) -> Path:
+        return self._unit_dir(parent_id) / "contracts"
+
+    @staticmethod
+    def _export_name(key: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key or "")).strip("._-")[:60]
+        digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:12]
+        return f"{safe or 'export'}-{digest}.json"
+
+    def write_contract_bundle(self, parent_id: str, contracts: list[dict], *,
+                              version: int = 1, exports: list | None = None) -> dict:
+        """父级托管 contracts/ 契约区：写当前版本 + 版本归档。"""
+        pid = self._safe_id(parent_id)
+        rows = [dict(x) for x in (contracts or []) if isinstance(x, dict)]
+        for row in rows:
+            row.setdefault("version", str(version))
+        bundle = {
+            "version": int(version), "parent_id": pid,
+            "contracts": rows, "exports": list(exports or []),
+            "updated_at": now(),
+        }
+        base = self.contracts_dir(pid)
+        with self._locked():
+            self._atomic(base / "versions" / f"interface-v{int(version)}.json", bundle)
+            self._atomic(base / "current.json", bundle)
+        self.append_event(pid, {"event": "unit.contracts.published",
+                                "version": int(version),
+                                "contracts": len(rows)})
+        return bundle
+
+    def read_contract_bundle(self, parent_id: str) -> dict:
+        data = self._read(self.contracts_dir(parent_id) / "current.json")
+        return data if isinstance(data, dict) else {}
+
+    def save_contract_cr(self, parent_id: str, cr: dict) -> dict:
+        pid = self._safe_id(parent_id)
+        cr_id = self._safe_id(str(cr.get("cr_id") or cr.get("request_id") or ""))
+        out = {**dict(cr), "cr_id": cr_id, "parent_id": pid,
+               "updated_at": now()}
+        with self._locked():
+            self._atomic(self.contracts_dir(pid) / "crs" / f"{cr_id}.json", out)
+        return out
+
+    def list_contract_crs(self, parent_id: str) -> list[dict]:
+        directory = self.contracts_dir(parent_id) / "crs"
+        if not directory.is_dir():
+            return []
+        rows = []
+        for path in sorted(directory.glob("*.json")):
+            data = self._read(path)
+            if isinstance(data, dict) and data.get("cr_id"):
+                rows.append(data)
+        return rows
+
+    def record_cr_review(self, parent_id: str, cr_id: str, unit_id: str,
+                         decision: str, reason: str = "") -> dict:
+        pid = self._safe_id(parent_id)
+        cid = self._safe_id(cr_id)
+        uid = self._safe_id(unit_id)
+        if decision not in {"approve", "reject", "abstain"}:
+            raise ValueError(f"CR 审阅结论非法：{decision!r}")
+        path = self.contracts_dir(pid) / "crs" / f"{cid}.json"
+        with self._locked():
+            cr = self._read(path)
+            if not cr:
+                raise KeyError(f"ContractCR 不存在：{pid}/{cid}")
+            reviews = dict(cr.get("reviews") or {})
+            reviews[uid] = {"decision": decision, "reason": str(reason or "")[:500],
+                            "at": now()}
+            cr["reviews"] = reviews
+            cr["updated_at"] = now()
+            self._atomic(path, cr)
+        return cr
+
+    def find_lca(self, unit_ids: list[str]) -> str:
+        """返回一组 Unit 的最低公共祖先（LCA）；单元素返回其父（无父则自身）。"""
+        ids = [self._safe_id(x) for x in unit_ids if str(x or "").strip()]
+        if not ids:
+            raise ValueError("find_lca 需要至少一个 unit_id")
+        units = {u.unit_id: u for u in self.list()}
+        chains: list[list[str]] = []
+        for uid in ids:
+            if uid not in units:
+                raise KeyError(f"Unit 不存在：{uid}")
+            chain: list[str] = []
+            cur = uid
+            seen: set[str] = set()
+            while cur and cur not in seen:
+                seen.add(cur)
+                chain.append(cur)
+                parent = units.get(cur).parent_id if cur in units else None
+                if not parent:
+                    break
+                cur = parent
+            chains.append(chain)
+        common = set(chains[0])
+        for chain in chains[1:]:
+            common &= set(chain)
+        if not common:
+            raise ValueError(f"Unit 没有公共祖先：{ids}")
+        depth: dict[str, int] = {}
+        for chain in chains:
+            for idx, uid in enumerate(chain):
+                depth[uid] = max(depth.get(uid, 0), len(chain) - 1 - idx)
+        return max(common, key=lambda uid: (depth.get(uid, 0),
+                                            -len(units[uid].children_ids or [])))
+
+    def publish_export(self, provider_id: str, key: str, payload: dict | None = None,
+                       *, consumer_ids: list[str] | None = None,
+                       status: str = "ready", version: int = 1) -> dict:
+        """契约级提前发布：在 LCA 的 contracts/exports/<key> 写 READY。"""
+        provider = self._safe_id(provider_id)
+        key = str(key or "").strip()
+        if not key:
+            raise ValueError("export key 不能为空")
+        consumers = [self._safe_id(x) for x in (consumer_ids or [])]
+        if consumers:
+            lca = self.find_lca([provider, *consumers])
+        else:
+            unit = self.load(provider)
+            lca = unit.parent_id or provider
+        record = {
+            "version": int(version), "key": key, "status": str(status),
+            "provider_id": provider, "consumer_ids": consumers,
+            "lca_id": lca, "payload": dict(payload or {}),
+            "payload_sha256": _json_fingerprint(dict(payload or {})),
+            "published_at": now(),
+        }
+        path = self.contracts_dir(lca) / "exports" / self._export_name(key)
+        with self._locked():
+            self._atomic(path, record)
+        self.append_event(provider, {"event": "unit.export.published",
+                                     "key": key, "lca_id": lca,
+                                     "status": record["status"]})
+        return record
+
+    def read_export(self, lca_id: str, key: str) -> dict | None:
+        path = self.contracts_dir(lca_id) / "exports" / self._export_name(key)
+        data = self._read(path)
+        return data if isinstance(data, dict) and data.get("key") else None
+
+    def export_ready(self, provider_id: str, key: str,
+                     consumer_id: str = "") -> dict | None:
+        """若 provider 对 key 的承诺已验绿发布 READY，返回导出记录。"""
+        provider = self._safe_id(provider_id)
+        key = str(key or "").strip()
+        if not key:
+            return None
+        lca = ""
+        if consumer_id:
+            try:
+                lca = self.find_lca([provider, self._safe_id(consumer_id)])
+            except (ValueError, KeyError):
+                return None
+        else:
+            try:
+                unit = self.load(provider)
+                lca = unit.parent_id or provider
+            except KeyError:
+                return None
+        record = self.read_export(lca, key)
+        if record and record.get("provider_id") == provider \
+                and record.get("status") == "ready":
+            return record
+        return None
+
+    def list_exports(self, lca_id: str) -> list[dict]:
+        directory = self.contracts_dir(lca_id) / "exports"
+        if not directory.is_dir():
+            return []
+        rows = []
+        for path in sorted(directory.glob("*.json")):
+            data = self._read(path)
+            if isinstance(data, dict) and data.get("key"):
+                rows.append(data)
+        return rows
+
     def tree_view(self, root_id: str) -> dict:
         def node(uid: str) -> dict:
             u = self.load(uid)

@@ -1,8 +1,10 @@
-"""C1 单元内 task DAG 契约与可选并行 wave 计划。
+"""C1 单元内 task DAG 契约与默认并行 wave 计划。
 
 只负责把规划输出变成可调度、可拒绝的确定性数据；不调用模型、不执行任务。
-探索和执行可以有多个 task。C1 显式允许并行且 task 本身标记 parallel 时才并行，
-依赖、阶段顺序和写集冲突始终优先于并行度。
+正向（FORWARD）期允许只规划探索任务，父级容器的反向整合 executor 推迟到
+子 Unit 交付后再动态生成；叶子简单任务可用 direct 模式单会话直通。
+同阶段无依赖的 task 默认并发，真实并发度交给 runtime/capacity 控制；
+依赖、阶段顺序和写集冲突始终优先于并行度（write_set 仅作软分工建议）。
 """
 from __future__ import annotations
 
@@ -22,12 +24,22 @@ _MAX_DEPS = 64
 _MAX_VERIFY = 50
 _MAX_WRITE_SET = 200
 _MAX_TASKS = 32
+_MAX_RUBRIC = 32
 
 #: 验收命令默认/允许超时。长构建或全量回归必须在计划里显式声明，
 #: 否则 120 秒会把“还没跑完”误判成“验收失败”。
 DEFAULT_VERIFY_TIMEOUT = 120
 MIN_VERIFY_TIMEOUT = 60
 MAX_VERIFY_TIMEOUT = 1200
+
+#: 并行默认：不显式关闭就允许并发；实际能开几路由容量准入决定。
+DEFAULT_PARALLEL_ENABLED = True
+DEFAULT_MAX_PARALLEL = 8
+
+#: 调研/设计/文档类任务走结构化 rubric（证据核验清单），不逼模型写无意义
+#: 的 grep 命令；代码/工程类任务仍走可执行命令验证。
+RUBRIC_PURPOSES = frozenset({"discover", "reference", "design", "deliver"})
+COMMAND_PURPOSES = frozenset({"environment", "build", "verify", "integrate"})
 
 
 def _flag(value) -> bool:
@@ -49,13 +61,18 @@ def _plain(value, *, field: str, task_id: str) -> str:
 
 
 def plan_parallelism(plan: dict) -> tuple[bool, int]:
-    """C1 计划的并行开关与并行度。**唯一归一化点**，调用方不要再各自 int()。"""
+    """C1 计划的并行开关与并行度。**唯一归一化点**，调用方不要再各自 int()。
+
+    未声明时默认开启并行（`parallel_enabled=True`），并行度默认 8；
+    真正并发数仍由 runtime/capacity 的实测资源槽位与 task 依赖决定。
+    """
     if not isinstance(plan, dict):
         return False, 1
     cfg = plan.get("parallelism")
     cfg = cfg if isinstance(cfg, dict) else {}
-    enabled = _flag(plan.get("parallel_enabled", cfg.get("enabled", False)))
-    raw = plan.get("max_parallel", cfg.get("max", 1))
+    enabled = _flag(plan.get("parallel_enabled",
+                             cfg.get("enabled", DEFAULT_PARALLEL_ENABLED)))
+    raw = plan.get("max_parallel", cfg.get("max", DEFAULT_MAX_PARALLEL))
     if isinstance(raw, bool):
         cap = 1
     else:
@@ -99,11 +116,74 @@ def _relative_write_set(raw, task_id: str) -> list[str]:
     return out
 
 
+def _rubric(raw, task_id: str) -> list[str]:
+    """结构化证据核验清单（调研/设计/文档类任务的验收轨道）。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise TaskPlanError(f"{task_id}: rubric 必须是列表")
+    if len(raw) > _MAX_RUBRIC:
+        raise TaskPlanError(f"{task_id}: rubric 最多 {_MAX_RUBRIC} 项")
+    out: list[str] = []
+    for i, item in enumerate(raw, 1):
+        if isinstance(item, dict):
+            text = (item.get("check") or item.get("item") or item.get("criterion")
+                    or item.get("what") or "")
+            text = str(text).strip()
+        elif isinstance(item, str):
+            text = item.strip()
+        else:
+            raise TaskPlanError(f"{task_id}: rubric 第 {i} 项必须是字符串或对象")
+        if text and text not in out:
+            out.append(text[:_MAX_TEXT])
+    return out
+
+
+def task_track(task: dict) -> str:
+    """验收轨道：command（可执行命令）或 rubric（结构化证据核验清单）。"""
+    if [str(c).strip() for c in (task.get("verify_commands") or []) if str(c).strip()]:
+        return "command"
+    if [str(r).strip() for r in (task.get("rubric") or []) if str(r).strip()]:
+        return "rubric"
+    purpose = str(task.get("purpose") or "").strip().lower()
+    if task.get("kind") == "explorer" or purpose in RUBRIC_PURPOSES:
+        return "rubric"
+    return "command"
+
+
+#: 三档弹性快车道：direct（强模型/清晰小任务一步直通）、
+#: standard（多 Worker 并发 + 汇总）、full（完整四步微循环）。
+EXECUTION_MODES = frozenset({"direct", "standard", "full"})
+
+
+def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
+    """把 C1 计划归一为三档执行模式；direct 仅在存在 executor 任务时生效。"""
+    raw = str((plan or {}).get("execution_mode") or "").strip().lower()
+    if raw in EXECUTION_MODES:
+        mode = raw
+    elif bool((plan or {}).get("fast_path")):
+        mode = "direct"
+    elif len(tasks) == 1 and tasks[0].get("kind") == "executor":
+        mode = "direct"
+    else:
+        mode = "standard"
+    if mode == "direct" and (
+            not any(t.get("kind") == "executor" for t in tasks)
+            or any(t.get("kind") == "explorer" for t in tasks)):
+        # direct = 单会话探+写+自测；带 explorer 的混合计划退回 standard，
+        # 避免静默跳过探索任务。
+        return "standard"
+    return mode
+
+
 def normalize_plan(plan: dict) -> list[dict]:
     """标准化并验证 C1 tasks。
 
-    每个 Unit 必须同时有 explorer 和 executor 两段；executor 负责交付本
-    Unit 自己的目标（父 Unit 在子 Unit 完成后做集成），不允许只有子叶执行。
+    正向期允许只规划探索任务（或简单任务直通）；不再强制每个 Unit 在 C1
+    就同时写死 explorer 与 executor。父级容器的反向整合 executor 在子 Unit
+    交付、父级唤醒进入反向阶段后由引擎按真实产出动态生成。
     """
     if not isinstance(plan, dict):
         raise TaskPlanError("plan 必须是 JSON object")
@@ -162,6 +242,8 @@ def normalize_plan(plan: dict) -> list[dict]:
                 cmd = cmd.strip()
                 if cmd and cmd not in verify:
                     verify.append(cmd[:_MAX_TEXT])
+        rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
+                         or item.get("acceptance_rubric"), task_id)
         tasks.append({
             "id": task_id, "kind": kind, "goal": goal[:_MAX_TEXT],
             # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
@@ -172,23 +254,13 @@ def normalize_plan(plan: dict) -> list[dict]:
                                   task_id=task_id)[:_MAX_TEXT],
             "write_set": _relative_write_set(item.get("write_set"), task_id),
             "verify_commands": verify,
+            "rubric": rubric,
             "depends_on": deps,
-            "parallel": _flag(item.get("parallel", False)),
+            # 默认允许并行；显式 parallel:false 才串行。
+            "parallel": _flag(item.get("parallel", True)),
         })
-    # 每个 Unit 都必须有自己的“探索 → 执行”两段：
-    #   · explorer 提供资料/可能性，executor 交付本 Unit 的目标；
-    #   · 父 Unit 的 executor 在子 Unit 完成后运行，负责把子结果集成为父交付。
-    # 只有最底层子叶执行、父级只做转发，不满足这条契约。
-    kinds = {t["kind"] for t in tasks}
-    if "explorer" not in kinds:
-        raise TaskPlanError(
-            "每个 Unit 必须至少规划 1 个 explorer task（提供资料/可能性）")
-    if "executor" not in kinds:
-        raise TaskPlanError(
-            "每个 Unit 必须至少规划 1 个 executor task（交付本 Unit 的目标）")
-    if not any(t["kind"] == "executor" and t["write_set"] for t in tasks):
-        raise TaskPlanError("至少 1 个 executor task 必须有非空 write_set（本 Unit 的交付文件）")
-
+    # 正向期只规划探索任务或简单任务直通都是合法的；不再硬性要求
+    # 同时存在 explorer + executor。只保留 task DAG 的结构安全校验。
     by_id = {t["id"]: t for t in tasks}
     for task in tasks:
         unknown = [d for d in task["depends_on"] if d not in by_id]
@@ -218,8 +290,15 @@ def normalize_plan(plan: dict) -> list[dict]:
 
 
 def ready_wave(tasks: list[dict], *, kind: str, completed: set[str],
-               parallel_enabled: bool, max_parallel: int = 1) -> list[dict]:
-    """返回一个稳定 wave；写集相交的任务不能同 wave。"""
+               parallel_enabled: bool = True,
+               max_parallel: int = DEFAULT_MAX_PARALLEL) -> list[dict]:
+    """返回一个稳定 wave。
+
+    默认并行：同阶段无依赖的探索任务全部默认并发；执行任务写集不重叠
+    （或未声明写集）默认并发，显式 `parallel: false` 才串行。写集仅作
+    软分工建议——冲突留给乐观合并与汇总 Agent 解决，真实并发度由容量准入
+    决定，不在这里硬卡死。
+    """
     pending = [t for t in tasks if t["kind"] == kind and t["id"] not in completed]
     ready = [t for t in pending if set(t["depends_on"]).issubset(completed)]
     if not ready:
@@ -233,16 +312,20 @@ def ready_wave(tasks: list[dict], *, kind: str, completed: set[str],
             cap = 1
     cap = max(1, min(8, cap))
     first = ready[0]
-    if not _flag(parallel_enabled) or not first["parallel"] or cap <= 1:
+    if not _flag(parallel_enabled) or cap <= 1 or not _flag(first.get("parallel", True)):
         return [first]
     wave = [first]
-    writes = list(first["write_set"])
+    writes = list(first.get("write_set") or [])
     for task in ready[1:]:
         if len(wave) >= cap:
             break
-        if not task["parallel"]:
+        if not _flag(task.get("parallel", True)):
             continue
-        candidate = list(task["write_set"])
+        if kind == "explorer":
+            wave.append(task)
+            writes.extend(task.get("write_set") or [])
+            continue
+        candidate = list(task.get("write_set") or [])
         if not WP.write_sets_overlap(writes, candidate):
             wave.append(task)
             writes.extend(candidate)
@@ -258,4 +341,6 @@ def task_result(task_id: str, *, status: str, output: str = "",
 
 __all__ = ["TaskPlanError", "normalize_plan", "plan_parallelism",
            "plan_verify_timeout", "DEFAULT_VERIFY_TIMEOUT", "ready_wave",
-           "task_result"]
+           "task_result", "task_track", "normalize_execution_mode",
+           "EXECUTION_MODES", "RUBRIC_PURPOSES", "COMMAND_PURPOSES",
+           "DEFAULT_PARALLEL_ENABLED", "DEFAULT_MAX_PARALLEL"]

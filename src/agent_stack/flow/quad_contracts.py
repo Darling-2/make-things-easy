@@ -1,0 +1,498 @@
+"""兄弟接口契约区、正向 CR 协商与跨深度契约级早发布。
+
+- 父级托管 contracts/：C4 拆分时输出兄弟接口契约 v1，子 Unit 正向期仅接口可见。
+- ContractCR：子 Unit 正向探索期可提交 diff + 理由；引擎通知受影响兄弟审阅，
+  上限 2 轮；升级到 v2 时按版本号仅精准刷新绑定 v1 的受影响分支；僵局交
+  Topic Manager 仲裁。
+- 跨深度依赖：保留 store/quad.py 的全局等待环检测作为安全网，同时在 LCA 的
+  contracts/exports/<key> 做契约级提前发布：单个接口产出并验绿即 READY，
+  让另一分支提前消费，不必死等整棵子树。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+
+from agent_stack.contracts import ag_contract as AGC
+from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
+from agent_stack.store.quad import QuadStore, _json_fingerprint
+from agent_stack.store.topic import now
+
+MAX_CR_ROUNDS = 2
+
+
+def _name(spec: dict) -> str:
+    return str(spec.get("name") or spec.get("unit_id") or "").strip()
+
+
+def _resolve_ref(ref: str, name_to_id: dict[str, str]) -> str:
+    ref = str(ref or "").strip()
+    return name_to_id.get(ref, ref)
+
+
+def build_bundle(decision: dict, children: list[dict],
+                 made: list | None = None) -> dict:
+    """从 C4 决策与已创建子 Unit 生成契约 v1 与导出承诺。"""
+    name_to_id: dict[str, str] = {}
+    specs = [c for c in (children or []) if isinstance(c, dict)]
+    made_rows = list(made or [])
+    for idx, spec in enumerate(specs):
+        name = _name(spec)
+        uid = str(spec.get("unit_id") or "").strip()
+        if not uid and idx < len(made_rows):
+            uid = str(getattr(made_rows[idx], "unit_id", "") or "")
+        if name and uid:
+            name_to_id[name] = uid
+        if uid:
+            name_to_id[uid] = uid
+    contracts: list[dict] = []
+    for row in decision.get("contracts") or []:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        item["provider_id"] = _resolve_ref(item.get("provider_id", ""), name_to_id)
+        item["consumer_id"] = _resolve_ref(item.get("consumer_id", ""), name_to_id)
+        item["version"] = str(item.get("version") or "1")
+        item.setdefault("key", AGC.contract_key(
+            item["provider_id"], item["consumer_id"],
+            item.get("interface_name", "")))
+        contracts.append(item)
+    exports: list[dict] = []
+    consume_by_child: dict[str, list[dict]] = {}
+    for spec in specs:
+        name = _name(spec)
+        uid = name_to_id.get(name) or name_to_id.get(str(spec.get("unit_id") or "")) or name
+        for item in spec.get("exports") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                continue
+            exports.append({
+                "key": key, "provider_id": uid, "provider_name": name,
+                "artifact": str(item.get("artifact") or ""),
+                "interface": item.get("interface") if isinstance(item.get("interface"), dict) else {},
+                "consumers": [],
+            })
+        for item in spec.get("consume_exports") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            src = _resolve_ref(item.get("from", ""), name_to_id)
+            if key and src:
+                consume_by_child.setdefault(uid, []).append({"from": src, "key": key})
+    # 把消费方补进 export.consumers，并补默认兄弟接口契约。
+    for exp in exports:
+        for cid, items in consume_by_child.items():
+            for item in items:
+                if item["key"] == exp["key"] and item["from"] == exp["provider_id"]:
+                    if cid not in exp["consumers"]:
+                        exp["consumers"].append(cid)
+                    if not any(c.get("provider_id") == exp["provider_id"]
+                               and c.get("consumer_id") == cid
+                               and c.get("interface_name") == exp["key"]
+                               for c in contracts):
+                        contracts.append({
+                            "provider_id": exp["provider_id"], "consumer_id": cid,
+                            "interface_name": exp["key"], "version": "1",
+                            "kind": "export", "key": AGC.contract_key(
+                                exp["provider_id"], cid, exp["key"]),
+                        })
+    # 兄弟依赖默认生成一条接口契约（仅接口可见）。
+    for spec in specs:
+        name = _name(spec)
+        uid = name_to_id.get(name) or name_to_id.get(str(spec.get("unit_id") or "")) or name
+        for dep in spec.get("depends_on") or []:
+            provider = _resolve_ref(dep, name_to_id)
+            if not provider or provider == uid:
+                continue
+            if any(c.get("provider_id") == provider and c.get("consumer_id") == uid
+                   for c in contracts):
+                continue
+            contracts.append({
+                "provider_id": provider, "consumer_id": uid,
+                "interface_name": f"dep:{name or uid}", "version": "1",
+                "kind": "dependency", "key": AGC.contract_key(
+                    provider, uid, f"dep:{name or uid}"),
+            })
+    return {"version": 1, "contracts": contracts, "exports": exports,
+            "name_to_id": name_to_id, "consume_by_child": consume_by_child}
+
+
+def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
+                       children: list[dict], made: list) -> dict:
+    """写父级 contracts/ 并把兄弟接口/导出承诺挂到各子 Unit inherit_context。"""
+    bundle = build_bundle(decision, children, made)
+    saved = qs.write_contract_bundle(
+        parent_id, bundle["contracts"], version=1, exports=bundle["exports"])
+    name_to_id = bundle["name_to_id"]
+    made_by_id = {u.unit_id: u for u in made}
+    for spec in children:
+        if not isinstance(spec, dict):
+            continue
+        uid = name_to_id.get(_name(spec)) or name_to_id.get(str(spec.get("unit_id") or ""))
+        if not uid or uid not in made_by_id:
+            continue
+        unit = qs.load(uid)
+        visible = [
+            c for c in saved["contracts"]
+            if uid in {c.get("provider_id"), c.get("consumer_id")}
+        ]
+        promises = [
+            {"key": e["key"], "artifact": e.get("artifact", ""),
+             "consumers": list(e.get("consumers") or [])}
+            for e in saved["exports"] if e.get("provider_id") == uid
+        ]
+        export_deps = list(bundle["consume_by_child"].get(uid) or [])
+        context = dict(unit.inherit_context or {})
+        context.update({
+            "sibling_contracts": visible,
+            "contracts_ref": f"node:{parent_id}/contracts/current.json",
+            "contract_version": 1,
+            "export_promises": promises,
+            "export_deps": export_deps,
+        })
+        qs.update(uid, expected_rev=unit.rev, inherit_context=context)
+    return saved
+
+
+def _contract_triple(row: dict) -> tuple[str, str, str]:
+    return (str(row.get("provider_id") or ""), str(row.get("consumer_id") or ""),
+            str(row.get("interface_name") or ""))
+
+
+def _affected_units(qs: QuadStore, parent_id: str, triple: tuple[str, str, str],
+                    extra: list[str] | None = None) -> list[str]:
+    parent = qs.load(parent_id)
+    involved = {triple[0], triple[1]}
+    out = []
+    for cid in parent.children_ids or []:
+        unit = qs.load(cid)
+        ctx = unit.inherit_context or {}
+        rows = ctx.get("sibling_contracts") or []
+        if cid in involved or any(_contract_triple(r) == triple for r in rows if isinstance(r, dict)):
+            out.append(cid)
+    for uid in extra or []:
+        if uid and uid not in out and uid in (parent.children_ids or []):
+            out.append(uid)
+    return out
+
+
+def cr_id_for(parent_id: str, cr: dict) -> str:
+    material = {"parent_id": parent_id, "provider_id": cr.get("provider_id"),
+                "consumer_id": cr.get("consumer_id"),
+                "interface_name": cr.get("interface_name"),
+                "base_version": cr.get("base_version", 1),
+                "diff": cr.get("diff"), "reason": cr.get("reason")}
+    return "cr-" + _json_fingerprint(material)[:24]
+
+
+def submit_contract_cr(qs: QuadStore, unit_id: str, cr: dict) -> dict:
+    """子 Unit 正向探索期提交 ContractCR；返回待审阅/僵局记录。"""
+    bad = AGC.validate_contract_cr(cr)
+    if bad:
+        raise ValueError("ContractCR 非法：" + "；".join(bad[:6]))
+    unit = qs.load(unit_id)
+    parent_id = str(unit.parent_id or "")
+    if not parent_id:
+        raise ValueError("根 Unit 没有兄弟契约可协商")
+    bundle = qs.read_contract_bundle(parent_id)
+    contracts = bundle.get("contracts") or []
+    triple = (str(cr["provider_id"]), str(cr["consumer_id"]),
+              str(cr["interface_name"]))
+    match = next((c for c in contracts
+                  if _contract_triple(c) == triple), None)
+    if match is None:
+        raise ValueError(f"ContractCR 指向不存在的契约：{triple}")
+    base_version = AGC.contract_version_number(cr.get("base_version", 1))
+    current_version = AGC.contract_version_number(match.get("version", 1)) or 1
+    if base_version != current_version:
+        raise ValueError(
+            f"ContractCR base_version 过期：{base_version} != {current_version}")
+    cr_id = str(cr.get("cr_id") or cr.get("request_id") or cr_id_for(parent_id, cr))
+    existing = {row.get("cr_id"): row for row in qs.list_contract_crs(parent_id)}
+    if cr_id in existing:
+        return existing[cr_id]
+    rounds = [row for row in existing.values()
+              if _contract_triple(row) == triple
+              and row.get("status") in {"reviewing", "proposed", "stalemate"}]
+    if len(rounds) >= MAX_CR_ROUNDS:
+        record = {
+            **dict(cr), "cr_id": cr_id, "status": "stalemate",
+            "round": len(rounds) + 1, "reviews": {},
+            "affected_units": _affected_units(qs, parent_id, triple),
+            "reason_stalemate": f"ContractCR 已达 {MAX_CR_ROUNDS} 轮上限，交 Topic Manager 拍板",
+        }
+        saved = qs.save_contract_cr(parent_id, record)
+        try:
+            from agent_stack.flow import quad_governance as QG
+            QG.request_review(qs.topics, qs.topic, parent_id,
+                              kind="contract_stalemate", ticket=saved,
+                              reason=record["reason_stalemate"])
+        except Exception:  # noqa: BLE001  # noqa: swallow（治理模块失败仍保留 CR 僵局状态）
+            qs.append_event(parent_id, {"event": "unit.contract_cr.stalemate",
+                                        "cr_id": cr_id})
+        return saved
+    record = {
+        **dict(cr), "cr_id": cr_id, "status": "reviewing",
+        "round": len(rounds) + 1, "reviews": {},
+        "affected_units": _affected_units(qs, parent_id, triple),
+        "created_at": now(),
+    }
+    saved = qs.save_contract_cr(parent_id, record)
+    for uid in saved["affected_units"]:
+        qs.append_event(uid, {"event": "unit.contract_cr.requested",
+                              "cr_id": cr_id, "round": saved["round"],
+                              "interface": list(triple)})
+    return saved
+
+
+def _refresh_branch(qs: QuadStore, parent_id: str, uid: str,
+                    contracts: list[dict], version: int,
+                    request: dict) -> bool:
+    """按版本号精准刷新绑定旧契约版本的受影响分支。"""
+    from agent_stack.flow import quad_intervention as QI
+    unit = qs.load(uid)
+    ctx = dict(unit.inherit_context or {})
+    if AGC.contract_version_number(ctx.get("contract_version", 1)) != int(request.get("old_version") or 1):
+        return False
+    if unit.control_state == ControlState.RETIRED.value:
+        return False
+    try:
+        QI._archive_unit(qs.topics, qs.topic, uid, request)
+    except Exception:  # noqa: BLE001  # noqa: swallow（归档失败不阻断契约刷新）
+        pass
+    visible = [c for c in contracts
+               if uid in {c.get("provider_id"), c.get("consumer_id")}]
+    ctx.update({
+        "sibling_contracts": visible,
+        "contract_version": int(version),
+        "contracts_ref": f"node:{parent_id}/contracts/current.json",
+    })
+    ctx.pop("child_deliverables", None)
+    ctx.pop("child_deliverables_ref", None)
+    ctx.pop("child_deliverables_count", None)
+    node = qs.root / uid
+    for name in ("checks", "phase3_aggregated", "task_feedback",
+                 "forward_out", "reverse_out", "private"):
+        path = node / name
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    for name in ("phase1_plan.json", "phase2_deliverable.md",
+                 "phase4_subdivision.json", "task_runs.json"):
+        (node / name).unlink(missing_ok=True)
+    phase = (QuadPhase.WAITING_CHILDREN.value if unit.children_ids
+             else QuadPhase.MICRO_PLANNING.value)
+    d = unit.to_dict()
+    d.update({
+        "phase": phase, "epoch": int(unit.epoch) + 1, "rev": int(unit.rev) + 1,
+        "checks": {}, "rounds": {}, "mode": "", "failure_reason": "",
+        "replan_pending": False, "infra_streak": 0, "last_infra_at": "",
+        "inherit_context": ctx,
+        "macro_subdivision_used": bool(unit.children_ids),
+        "schedule_state": (ScheduleState.BLOCKED.value if unit.children_ids
+                           else ScheduleState.READY.value),
+        "blocked_by": list(unit.children_ids or []),
+    })
+    qs._write(type(unit).from_dict(d))
+    qs.append_event(uid, {"event": "unit.contracts.refreshed",
+                          "parent_id": parent_id, "version": int(version),
+                          "old_version": request.get("old_version"),
+                          "cr_id": request.get("cr_id")})
+    return True
+
+
+def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
+                        approve: bool, reason: str = "",
+                        actor: str = "engine") -> dict:
+    """拍板一个 ContractCR：批准则升级 v2 并精准刷新受影响分支。"""
+    crs = {row.get("cr_id"): row for row in qs.list_contract_crs(parent_id)}
+    cr = crs.get(cr_id)
+    if not cr:
+        raise KeyError(f"ContractCR 不存在：{parent_id}/{cr_id}")
+    if cr.get("status") in {"applied", "rejected"}:
+        return cr
+    bundle = qs.read_contract_bundle(parent_id)
+    contracts = [dict(c) for c in (bundle.get("contracts") or [])]
+    triple = (str(cr.get("provider_id")), str(cr.get("consumer_id")),
+              str(cr.get("interface_name")))
+    if not approve:
+        cr.update({"status": "rejected", "resolved_at": now(),
+                   "resolved_by": actor, "resolution_reason": str(reason or "")[:500]})
+        saved = qs.save_contract_cr(parent_id, cr)
+        qs.append_event(parent_id, {"event": "unit.contract_cr.rejected",
+                                    "cr_id": cr_id, "by": actor})
+        return saved
+    old_version = int(bundle.get("version") or 1)
+    new_version = old_version + 1
+    replaced = False
+    for idx, row in enumerate(contracts):
+        if _contract_triple(row) == triple:
+            contracts[idx] = AGC.apply_contract_cr(row, cr)
+            contracts[idx]["version"] = str(new_version)
+            replaced = True
+            break
+    if not replaced:
+        raise ValueError(f"契约不存在：{triple}")
+    saved_bundle = qs.write_contract_bundle(
+        parent_id, contracts, version=new_version,
+        exports=bundle.get("exports") or [])
+    affected = list(cr.get("affected_units") or _affected_units(qs, parent_id, triple))
+    request = {"request_id": f"contract-{cr_id}", "parent_id": parent_id,
+               "cr_id": cr_id, "old_version": old_version,
+               "new_version": new_version, "who": actor,
+               "decision": "contract_cr", "created_at": now()}
+    refreshed = []
+    for uid in affected:
+        if _refresh_branch(qs, parent_id, uid, saved_bundle["contracts"],
+                           new_version, request):
+            refreshed.append(uid)
+    cr.update({
+        "status": "applied", "resolved_at": now(), "resolved_by": actor,
+        "resolution_reason": str(reason or "")[:500],
+        "new_version": new_version, "refreshed_units": refreshed,
+    })
+    saved = qs.save_contract_cr(parent_id, cr)
+    qs.append_event(parent_id, {"event": "unit.contract_cr.applied",
+                                "cr_id": cr_id, "version": new_version,
+                                "refreshed": refreshed, "by": actor})
+    return saved
+
+
+def process_contract_crs(qs: QuadStore, parent_id: str) -> list[dict]:
+    """收集受影响兄弟的审阅响应并推进 CR（批准/拒绝/僵局）。"""
+    if not parent_id:
+        return []
+    # 兄弟可通过节点文件 contract_review_response.json 提交审阅结论。
+    parent = qs.load(parent_id)
+    for cid in parent.children_ids or []:
+        path = qs.root / cid / "contract_review_response.json"
+        if not path.is_file():
+            continue
+        try:
+            resp = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（坏审阅响应跳过，CR 保持待审阅）
+            continue
+        cr_id = str(resp.get("cr_id") or "").strip()
+        decision = str(resp.get("decision") or "").strip().lower()
+        if cr_id and decision in {"approve", "reject", "abstain"}:
+            try:
+                qs.record_cr_review(parent_id, cr_id, cid, decision,
+                                    str(resp.get("reason") or ""))
+            except (KeyError, ValueError):  # noqa: swallow（CR 已被裁决时丢弃迟到审阅）
+                pass
+            path.unlink(missing_ok=True)
+    results: list[dict] = []
+    for cr in qs.list_contract_crs(parent_id):
+        if cr.get("status") != "reviewing":
+            continue
+        affected = list(cr.get("affected_units") or [])
+        reviews = cr.get("reviews") or {}
+        decisions = [str((reviews.get(uid) or {}).get("decision") or "")
+                     for uid in affected]
+        if any(d == "reject" for d in decisions):
+            results.append(resolve_contract_cr(
+                qs, parent_id, cr["cr_id"], approve=False,
+                reason="受影响兄弟审阅拒绝", actor="siblings"))
+            continue
+        if affected and all(d == "approve" for d in decisions):
+            results.append(resolve_contract_cr(
+                qs, parent_id, cr["cr_id"], approve=True,
+                reason="受影响兄弟一致通过", actor="siblings"))
+            continue
+        if int(cr.get("round") or 1) >= MAX_CR_ROUNDS:
+            cr["status"] = "stalemate"
+            cr["reason_stalemate"] = "ContractCR 审阅僵局，交 Topic Manager 拍板"
+            saved = qs.save_contract_cr(parent_id, cr)
+            try:
+                from agent_stack.flow import quad_governance as QG
+                QG.request_review(qs.topics, qs.topic, parent_id,
+                                  kind="contract_stalemate", ticket=saved,
+                                  reason=cr["reason_stalemate"])
+            except Exception:  # noqa: BLE001  # noqa: swallow（治理请求失败保留僵局状态）
+                qs.append_event(parent_id, {"event": "unit.contract_cr.stalemate",
+                                            "cr_id": cr["cr_id"]})
+            results.append(saved)
+    return results
+
+
+def pending_cr_text(qs: QuadStore, unit_id: str, limit: int = 1200) -> str:
+    """给子 Unit 提示其需要审阅的 ContractCR（正向协商通道）。"""
+    unit = qs.load(unit_id)
+    parent_id = str(unit.parent_id or "")
+    if not parent_id:
+        return ""
+    rows = [cr for cr in qs.list_contract_crs(parent_id)
+            if cr.get("status") == "reviewing"
+            and unit_id in (cr.get("affected_units") or [])
+            and unit_id not in (cr.get("reviews") or {})]
+    if not rows:
+        return ""
+    lines = ["【待审阅的兄弟接口 ContractCR（上限 2 轮）】"]
+    for cr in rows[:3]:
+        lines.append(
+            f"- cr_id={cr.get('cr_id')} round={cr.get('round')} "
+            f"接口={cr.get('provider_id')}→{cr.get('consumer_id')}:"
+            f"{cr.get('interface_name')} 理由={str(cr.get('reason') or '')[:160]} "
+            f"diff={json.dumps(cr.get('diff') or {}, ensure_ascii=False)[:400]}")
+    lines.append(
+        "如同意/反对，请在当前 Unit 节点写 contract_review_response.json："
+        "{\"cr_id\":\"...\",\"decision\":\"approve|reject\",\"reason\":\"...\"}；"
+        "也可提交自己的 ContractCR（contract_cr.json，含 diff + 理由）。")
+    return "\n".join(lines)[:limit]
+
+
+def publish_unit_exports(qs: QuadStore, unit, workspace_dir: Path | str | None = None
+                         ) -> list[dict]:
+    """把 Unit 已验绿的承诺接口发布到 LCA contracts/exports/<key>（READY）。"""
+    promises = list((unit.inherit_context or {}).get("export_promises") or [])
+    if not promises:
+        return []
+    published = []
+    for item in promises:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        payload: dict = {"unit_id": unit.unit_id, "key": key}
+        artifact = str(item.get("artifact") or "").strip()
+        if artifact and workspace_dir is not None:
+            path = Path(workspace_dir) / artifact
+            try:
+                if not path.is_file():
+                    continue
+                data = path.read_bytes()
+                payload.update({"artifact": artifact,
+                                "sha256": hashlib.sha256(data).hexdigest(),
+                                "bytes": len(data)})
+            except OSError:  # noqa: swallow（导出产物读不到时跳过该 key，等待下次任务验绿）
+                continue
+        elif artifact:
+            payload["artifact"] = artifact
+        record = qs.publish_export(
+            unit.unit_id, key, payload,
+            consumer_ids=list(item.get("consumers") or []), status="ready")
+        published.append(record)
+    return published
+
+
+def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
+    """早发布消费：unit 对 dep_id 的承诺接口全部 READY 即可提前解除等待。"""
+    deps = [x for x in ((unit.inherit_context or {}).get("export_deps") or [])
+            if isinstance(x, dict) and str(x.get("from") or "") == str(dep_id)]
+    if not deps:
+        return False
+    return all(qs.export_ready(dep_id, str(x.get("key") or ""), unit.unit_id)
+               is not None for x in deps)
+
+
+__all__ = [
+    "MAX_CR_ROUNDS", "build_bundle", "finalize_contracts", "submit_contract_cr",
+    "resolve_contract_cr", "process_contract_crs", "pending_cr_text",
+    "publish_unit_exports", "export_dep_satisfied", "cr_id_for",
+]

@@ -50,6 +50,58 @@ FLOW_SCHEMA = """只输出 JSON：
 }"""
 
 
+GOVERNANCE_SCHEMA = """只输出 JSON（不要多余文字）：
+{
+  "action": "inject_directive|prune_and_replan|force_split|force_merge|arbitrate_contract|keep_failed|escalate_human",
+  "reason": "一句话理由（带证据）",
+  "instruction": "注入给规划/执行者的具体约束或重拆指令",
+  "target_units": ["需要局部剪枝的 Unit ID"],
+  "split": {"parts": 3, "note": "强行改粒度要求"},
+  "merge_units": ["需要合并/退役的 Unit ID"],
+  "parent_id": "契约僵局时的父 Unit ID",
+  "cr_id": "ContractCR ID（arbitrate_contract 时）",
+  "approve": true
+}"""
+
+_GOVERNANCE_ACTIONS = frozenset({
+    "inject_directive", "prune_and_replan", "force_split", "force_merge",
+    "arbitrate_contract", "keep_failed", "escalate_human",
+})
+
+
+def parse_governance_decision(raw) -> dict:
+    """解析 Topic Manager 治理决策；非法形状返回 `{"action": ""}`。"""
+    from agent_stack.agents.planner import extract_json
+    if isinstance(raw, dict):
+        obj = raw
+    else:
+        body = extract_json(str(raw or ""))
+        if not body:
+            return {"action": "", "reason": "", "parse_error": "没有 JSON"}
+        try:
+            obj = json.loads(body)
+        except ValueError as exc:
+            return {"action": "", "reason": "", "parse_error": str(exc)}
+    if not isinstance(obj, dict):
+        return {"action": "", "reason": "", "parse_error": "不是对象"}
+    action = str(obj.get("action") or "").strip().lower()
+    if action not in _GOVERNANCE_ACTIONS:
+        return {"action": "", "reason": str(obj.get("reason") or ""),
+                "parse_error": f"非法 action：{action!r}"}
+    out = dict(obj)
+    out["action"] = action
+    out["reason"] = str(obj.get("reason") or obj.get("why") or "").strip()[:1000]
+    out["instruction"] = str(obj.get("instruction") or obj.get("prompt") or "").strip()[:2000]
+    out["target_units"] = [str(x) for x in (obj.get("target_units") or [])
+                           if str(x or "").strip()][:12]
+    out["merge_units"] = [str(x) for x in (obj.get("merge_units") or [])
+                          if str(x or "").strip()][:12]
+    out["parent_id"] = str(obj.get("parent_id") or "").strip()
+    out["cr_id"] = str(obj.get("cr_id") or "").strip()
+    out["approve"] = bool(obj.get("approve", True))
+    return out
+
+
 def parse_flow_report(raw: str) -> dict:
     """解析管理者报告。解析不了返回 `{"verdict": "unknown"}`——
     **不返回 healthy**：解析失败不等于系统健康。"""
@@ -258,6 +310,36 @@ class Manager(Agent):
         self._save_last(rep, rep["_raw"], rep["_model"])
         return rep
 
+    def propose_governance(self, material: str, *, llm=None, log=None) -> dict:
+        """树外 Topic Manager 治理裁决：无解/预算熔断才交人，否则自动纠偏。"""
+        log = log or (lambda m: None)
+        fn = getattr(llm, "complete_json", None) if llm is not None else None
+        if fn is None:
+            try:
+                from agent_stack.gateways import model as _MODEL
+                fn = _MODEL.complete_json
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（网关不可用=治理裁决失败，保留升级）
+                raise RuntimeError(f"治理模型不可用：{type(exc).__name__}: {exc}") from exc
+        prompt = (f"{self.prompt()}\n\n---\n\n"
+                  "# 你正在作为树外 Topic Manager 裁决 Quad 升级/僵局\n"
+                  f"# 账本材料（由控制面采集，不是模型自述）\n{material}\n\n"
+                  "# 规则\n"
+                  "优先用自动治理动作恢复推进：注入约束、局部剪枝重拆、强行改粒度、"
+                  "接口僵局拍板。只有当确实无解或材料显示预算熔断时才选 "
+                  "keep_failed / escalate_human。不要编造材料里没有的事实。\n\n"
+                  f"# 输出\n{GOVERNANCE_SCHEMA}")
+        try:
+            d = fn(prompt, kind="ops", agent="manager",
+                   max_tokens=1200, timeout=180) or {}
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（上游失败=保留升级待下一班）
+            raise RuntimeError(f"治理模型调用失败：{type(exc).__name__}: {exc}") from exc
+        decision = parse_governance_decision(
+            d if isinstance(d, dict) else str(d))
+        if not decision.get("action"):
+            log(f"  ! 治理决策解析失败：{decision.get('parse_error', '?')}")
+            raise RuntimeError(f"治理决策无效：{decision.get('parse_error', '')}")
+        return decision
+
     @staticmethod
     def _save_last(rep: dict, raw: str, model: str) -> None:
         try:
@@ -273,5 +355,5 @@ class Manager(Agent):
             pass
 
 
-__all__ = ["Manager", "parse_flow_report", "to_findings",
-           "FLOW_SCHEMA"]
+__all__ = ["Manager", "parse_flow_report", "parse_governance_decision",
+           "to_findings", "FLOW_SCHEMA", "GOVERNANCE_SCHEMA"]

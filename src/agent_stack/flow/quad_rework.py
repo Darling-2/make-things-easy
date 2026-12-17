@@ -73,7 +73,7 @@ def _write_journal(qs: QuadStore, journal: dict) -> None:
 
 
 def _check_reopenable(qs: QuadStore, unit, *, root_id: str,
-                      acting_attempt: str) -> None:
+                      acting_attempt: str, acting_unit: str = "") -> None:
     uid = unit.unit_id
     if str(unit.topic_id or "") != qs.topic:
         raise TargetedReworkError(f"Unit 不属于当前 Topic：{uid}")
@@ -82,54 +82,113 @@ def _check_reopenable(qs: QuadStore, unit, *, root_id: str,
     if unit.control_state != ControlState.RUNNING.value:
         raise TargetedReworkError(f"Unit 控制态不可自动重开：{uid}/{unit.control_state}")
     active = str(unit.active_attempt_id or "")
-    if active and not (uid == root_id and acting_attempt and active == acting_attempt):
+    allowed_actor = uid == root_id or (acting_unit and uid == acting_unit)
+    if active and not (allowed_actor and acting_attempt and active == acting_attempt):
         raise TargetedReworkError(f"Unit 有活跃执行会话：{uid}")
 
 
-def build_plan(qs: QuadStore, root_id: str, target: str, *,
-               acting_attempt: str = "", reason: str = "",
-               evidence: list[str] | None = None,
-               consumed_f1_round: int | None = None) -> dict:
-    """计算并校验影响闭包；不修改 Unit、不清理文件。
+#: 有界防死循环：同一条父→子边连续相同错误 / 总打回次数上限。
+MAX_REJECTS_PER_EDGE = 3
+MAX_SAME_FINGERPRINT = 2
 
-    ``consumed_f1_round`` 非空时，把本次 F1 失败计数并入根 Unit 的同一笔
-    CAS；这样“重开已提交、轮次还没加”的崩溃窗口不会多给一次自动返工。
-    """
+
+def _direct_child_on_path(by_id: dict, parent_id: str, target: str) -> str:
+    """返回 parent 到 target 路径上的直接子节点；不满足树关系即拒绝。"""
+    if target == parent_id:
+        raise TargetedReworkError("不能把目标本身作为自己的子节点打回")
+    current = by_id.get(target)
+    if current is None:
+        raise TargetedReworkError(f"目标 Unit 不存在：{target}")
+    seen = {target}
+    while current.parent_id and current.parent_id != parent_id:
+        parent = by_id.get(current.parent_id)
+        if parent is None:
+            raise TargetedReworkError(f"目标祖先不存在：{current.parent_id}")
+        if parent.unit_id in seen:
+            raise TargetedReworkError(f"目标祖先链存在环：{parent.unit_id}")
+        seen.add(parent.unit_id)
+        current = parent
+    if current.parent_id != parent_id:
+        raise TargetedReworkError(f"目标不在 {parent_id} 的子树内：{target}")
+    return current.unit_id
+
+
+def _build_reject_plan(qs: QuadStore, *, root_id: str, parent_id: str,
+                       child_id: str, target: str, ticket: dict,
+                       acting_attempt: str = "", acting_unit: str = "",
+                       reason: str = "", evidence: list[str] | None = None,
+                       consumed_f1_round: int | None = None) -> dict:
+    """严格逐层打回的闭包计划：只允许打回直接子节点，深层目标逐层传导。"""
     units = qs.list()
     by_id = {u.unit_id: u for u in units}
-    root_id = qs._safe_id(root_id)
-    target = qs._safe_id(target)
-    if root_id not in by_id:
-        raise TargetedReworkError(f"根 Unit 不存在：{root_id}")
+    parent_id = qs._safe_id(parent_id)
+    child_id = qs._safe_id(child_id)
+    target = qs._safe_id(target or child_id)
+    if parent_id not in by_id:
+        raise TargetedReworkError(f"父 Unit 不存在：{parent_id}")
+    if child_id not in by_id:
+        raise TargetedReworkError(f"子 Unit 不存在：{child_id}")
+    parent = by_id[parent_id]
+    child = by_id[child_id]
+    if child.parent_id != parent_id or child_id not in (parent.children_ids or []):
+        raise TargetedReworkError(
+            f"严格逐层打回：{child_id} 不是 {parent_id} 的直接子节点（禁止跨层穿透）")
+    # 目标必须在直接子节点的子树内；深层目标由本层逐层传导到下一层。
+    path = [target]
+    cur = target
+    while cur != child_id:
+        node = by_id.get(cur)
+        if node is None:
+            raise TargetedReworkError(f"深层目标不存在：{cur}")
+        if not node.parent_id or node.parent_id not in by_id:
+            raise TargetedReworkError(f"深层目标不在 {child_id} 子树内：{target}")
+        cur = node.parent_id
+        path.append(cur)
+    path.reverse()  # child_id ... target
     if target not in by_id:
         raise TargetedReworkError(f"target_unit 不存在：{target}")
     target_unit = by_id[target]
+    if not root_id:
+        # 根 = 从 target 向上走到 parent_id=None 的节点。
+        probe = target_unit
+        seen_probe = {probe.unit_id}
+        while probe.parent_id:
+            nxt = by_id.get(probe.parent_id)
+            if nxt is None:
+                raise TargetedReworkError(f"祖先不存在：{probe.parent_id}")
+            if nxt.unit_id in seen_probe:
+                raise TargetedReworkError(f"祖先链存在环：{nxt.unit_id}")
+            seen_probe.add(nxt.unit_id)
+            probe = nxt
+        root_id = probe.unit_id
+    root_id = qs._safe_id(root_id)
+    if root_id not in by_id:
+        raise TargetedReworkError(f"根 Unit 不存在：{root_id}")
+
     _check_reopenable(qs, target_unit, root_id=root_id,
-                      acting_attempt=acting_attempt)
+                      acting_attempt=acting_attempt, acting_unit=acting_unit)
     if target_unit.phase != QuadPhase.COMPLETED.value:
         raise TargetedReworkError(
-            f"target_unit 必须已完成：{target}/{target_unit.phase}")
-    if target_unit.children_ids:
-        raise TargetedReworkError(f"target_unit 不是叶子，拒绝自动重开容器：{target}")
+            f"被打回目标必须已完成：{target}/{target_unit.phase}")
 
     ancestors: list[str] = []
     seen = {target}
     current = target_unit
     while current.parent_id:
-        parent = current.parent_id
-        if parent in seen:
-            raise TargetedReworkError(f"target 祖先链存在环：{parent}")
-        if parent not in by_id:
-            raise TargetedReworkError(f"target 祖先不存在：{parent}")
-        ancestors.append(parent)
-        seen.add(parent)
-        current = by_id[parent]
+        p = current.parent_id
+        if p in seen:
+            raise TargetedReworkError(f"target 祖先链存在环：{p}")
+        if p not in by_id:
+            raise TargetedReworkError(f"target 祖先不存在：{p}")
+        ancestors.append(p)
+        seen.add(p)
+        current = by_id[p]
     if ancestors[-1:] != [root_id] or current.unit_id != root_id:
         raise TargetedReworkError("target 不在当前根 Unit 树内")
     for uid in ancestors:
         unit = by_id[uid]
         _check_reopenable(qs, unit, root_id=root_id,
-                          acting_attempt=acting_attempt)
+                          acting_attempt=acting_attempt, acting_unit=acting_unit)
         if unit.phase not in _ALLOWED_ANCESTOR_PHASES:
             raise TargetedReworkError(
                 f"祖先当前阶段不能安全撤销完成：{uid}/{unit.phase}")
@@ -143,32 +202,31 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
             if uid in ancestors:
                 continue
             seen_chain = {uid}
-            current = by_id[uid]
-            while current.parent_id:
-                parent = current.parent_id
-                if parent in seen_chain:
-                    raise TargetedReworkError(f"下游祖先链存在环：{parent}")
-                if parent not in by_id:
-                    raise TargetedReworkError(f"下游祖先不存在：{parent}")
-                seen_chain.add(parent)
-                if parent not in affected:
-                    unit = by_id[parent]
+            current_local = by_id[uid]
+            while current_local.parent_id:
+                p = current_local.parent_id
+                if p in seen_chain:
+                    raise TargetedReworkError(f"下游祖先链存在环：{p}")
+                if p not in by_id:
+                    raise TargetedReworkError(f"下游祖先不存在：{p}")
+                seen_chain.add(p)
+                if p not in affected:
+                    unit = by_id[p]
                     _check_reopenable(qs, unit, root_id=root_id,
-                                      acting_attempt=acting_attempt)
+                                      acting_attempt=acting_attempt,
+                                      acting_unit=acting_unit)
                     if unit.phase not in _ALLOWED_ANCESTOR_PHASES:
                         raise TargetedReworkError(
-                            f"下游祖先当前阶段不能撤销完成：{parent}/{unit.phase}")
-                    ancestors.append(parent)
-                    affected.add(parent)
+                            f"下游祖先当前阶段不能撤销完成：{p}/{unit.phase}")
+                    ancestors.append(p)
+                    affected.add(p)
                     added = True
-                current = by_id[parent]
-            if current.unit_id != root_id:
+                current_local = by_id[p]
+            if current_local.unit_id != root_id:
                 raise TargetedReworkError(f"下游不在当前根 Unit 树内：{uid}")
         return added
 
-    # 下游依赖方与下游祖先会互相扩大闭包：branch 因 down 被加入后，依赖
-    # branch 的 consumer 也必须失效；consumer 的祖先又可能带来新的依赖方。
-    # 交替扫描到不动点，不能只在传递依赖结束后补一次祖先。
+    # 下游依赖方与下游祖先会互相扩大闭包：交替扫描到不动点。
     changed = True
     while changed:
         changed = add_downstream_ancestors()
@@ -177,20 +235,18 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
             if uid in affected or not affected.intersection(unit.depends_on or []):
                 continue
             _check_reopenable(qs, unit, root_id=root_id,
-                              acting_attempt=acting_attempt)
+                              acting_attempt=acting_attempt,
+                              acting_unit=acting_unit)
             if unit.phase != QuadPhase.COMPLETED.value:
                 raise TargetedReworkError(
                     f"下游不是已完成态，拒绝合并返工：{uid}/{unit.phase}")
             affected.add(uid)
             changed = True
 
-    # 所有要失效 task 状态的 Unit 都必须有可规范化的 C1 计划。旧格式
-    # units/parts、缺省 kind/agent 也由同一 normalize_plan 识别。
+    # 所有要失效 task 状态的 Unit 都必须有可规范化的 C1 计划。
     from agent_stack.flow.unit_tasks import normalize_plan
     task_ids: dict[str, dict[str, list[str]]] = {}
     for uid in affected:
-        # 祖先/下游容器重新整合孩子后仍会跑自己的 executor，因此同样必须
-        # 有可识别的 C1 task；不能因为它们当前是容器就跳过失效与校验。
         plan_path = qs.root / uid / "phase1_plan.json"
         try:
             raw_plan = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -209,9 +265,6 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
     updates: dict[str, dict] = {}
     for uid in affected:
         unit = by_id[uid]
-        # 下游本身也可能是容器：它不仅是“依赖目标的下游”，还是其父链上的
-        # 整合者。只要有孩子，就必须先等孩子的新版本并重新生成子交付上下文，
-        # 不能带着旧 child_deliverables 直接跑自己的 executor。
         if uid in ancestors or unit.children_ids:
             phase = QuadPhase.WAITING_CHILDREN.value
         else:
@@ -219,7 +272,6 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
         phases[uid] = phase
         rounds = dict(unit.rounds or {})
         if uid == root_id:
-            # F1 轮次是自动返工的总预算，不能随 epoch 清零。
             rounds = {"F1": int(rounds.get("F1") or 0)}
             if consumed_f1_round is not None:
                 rounds["F1"] = max(rounds["F1"], int(consumed_f1_round))
@@ -239,8 +291,6 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
             "inherit_context": context,
             "mode": QuadPhase.EXECUTING.value if phase == QuadPhase.EXECUTING.value
             else unit.mode,
-            # WAITING_CHILDREN 的恢复由 children_ids 决定；macro_subdivision_used
-            # 保持为 True，防止异常回到 MACRO_PLANNING 时重复拆已经存在的子树。
             "macro_subdivision_used": bool(unit.children_ids)
             if phase == QuadPhase.WAITING_CHILDREN.value
             else unit.macro_subdivision_used,
@@ -254,7 +304,6 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
             return x not in by_id or simulated.get(x, by_id[x].phase) \
                 != QuadPhase.COMPLETED.value
 
-        # 与 _refresh_schedule 同口径：跨父级依赖和未完成孩子都是等待边。
         blockers = [x for x in (unit.depends_on or []) if incomplete(x)]
         if phases[uid] == QuadPhase.WAITING_CHILDREN.value:
             blockers.extend(x for x in unit.children_ids if incomplete(x))
@@ -262,17 +311,226 @@ def build_plan(qs: QuadStore, root_id: str, target: str, *,
         updates[uid]["schedule_state"] = (
             ScheduleState.BLOCKED.value if blockers else ScheduleState.READY.value)
 
-    plan = {
-        "version": 1, "root_id": root_id, "target_unit": target,
+    reject_chain = [{"parent_id": (parent_id if i == 0 else path[i - 1]),
+                     "child_id": node} for i, node in enumerate(path)]
+    return {
+        "version": 2, "root_id": root_id, "target_unit": target,
+        "entry_parent_id": parent_id, "entry_child_id": child_id,
+        "acting_unit": acting_unit or parent_id,
+        "reject_chain": reject_chain,
+        "ticket": dict(ticket or {}),
+        "error_fingerprint": str((ticket or {}).get("error_fingerprint") or ""),
+        "gate": str((ticket or {}).get("gate") or ""),
         "affected_unit_ids": sorted(affected, key=lambda x: (by_id[x].created_seq, x)),
         "ancestor_ids": ancestors, "phases": phases,
         "expected_revs": expected_revs, "expected_epochs": expected_epochs,
         "task_ids": task_ids,
         "updates": updates, "reason": str(reason or "")[:1000],
         "evidence": [str(x)[:500] for x in (evidence or [])[:8]],
+        "defects": list((ticket or {}).get("defects") or [])[:12],
         "status": "prepared", "created_at": now(),
     }
-    return plan
+
+
+def build_plan(qs: QuadStore, root_id: str, target: str, *,
+               acting_attempt: str = "", reason: str = "",
+               evidence: list[str] | None = None,
+               consumed_f1_round: int | None = None,
+               ticket: dict | None = None) -> dict:
+    """兼容入口：从 root 发起严格逐层打回（深层目标传导到直接子节点）。
+
+    只接受 root 子树内的目标；容器目标不再被拒绝，而是由对应直接子节点
+    先承接，必要时逐层向下传导。物理上每一步都只打回直接子节点。
+    """
+    units = qs.list()
+    by_id = {u.unit_id: u for u in units}
+    root_id = qs._safe_id(root_id)
+    target = qs._safe_id(target)
+    if root_id not in by_id:
+        raise TargetedReworkError(f"根 Unit 不存在：{root_id}")
+    if target not in by_id:
+        raise TargetedReworkError(f"target_unit 不存在：{target}")
+    if target == root_id:
+        raise TargetedReworkError("不能打回根 Unit 本身")
+    direct = _direct_child_on_path(by_id, root_id, target)
+    t = dict(ticket or {})
+    t.setdefault("target_unit", target)
+    return _build_reject_plan(
+        qs, root_id=root_id, parent_id=root_id, child_id=direct,
+        target=target, ticket=t, acting_attempt=acting_attempt,
+        acting_unit=root_id, reason=reason, evidence=evidence,
+        consumed_f1_round=consumed_f1_round)
+
+
+def _history_path(qs: QuadStore, parent_id: str) -> Path:
+    return qs.root / qs._safe_id(parent_id) / "reject_history.json"
+
+
+def reject_history(qs: QuadStore, parent_id: str) -> dict:
+    data = qs._read(_history_path(qs, parent_id))
+    if not isinstance(data, dict) or not isinstance(data.get("edges"), dict):
+        return {"edges": {}}
+    return data
+
+
+def _record_reject_history(qs: QuadStore, parent_id: str, child_id: str,
+                           ticket_id: str, fingerprint: str,
+                           request_id: str = "") -> None:
+    history = reject_history(qs, parent_id)
+    rows = history["edges"].setdefault(child_id, [])
+    if not isinstance(rows, list):
+        rows = []
+        history["edges"][child_id] = rows
+    if any(isinstance(r, dict) and r.get("ticket_id") == ticket_id for r in rows):
+        return
+    rows.append({"ticket_id": ticket_id, "request_id": request_id,
+                 "error_fingerprint": fingerprint, "at": now()})
+    history["edges"][child_id] = rows[-50:]
+    qs._atomic(_history_path(qs, parent_id), history)
+
+
+def _reject_limit_reason(qs: QuadStore, parent_id: str, child_id: str,
+                         fingerprint: str, *, max_rejects: int = MAX_REJECTS_PER_EDGE,
+                         max_same: int = MAX_SAME_FINGERPRINT) -> str:
+    rows = (reject_history(qs, parent_id).get("edges") or {}).get(child_id) or []
+    if not isinstance(rows, list):
+        return ""
+    if len(rows) >= max(1, int(max_rejects)):
+        return f"打回次数超限：{len(rows)}/{max_rejects}（{parent_id}→{child_id}）"
+    same = 0
+    for row in reversed(rows):
+        if isinstance(row, dict) and row.get("error_fingerprint") == fingerprint:
+            same += 1
+        else:
+            break
+    # 含本次待签发 RejectTicket：连续两次报相同错误指纹即触顶。
+    if same + 1 >= max(1, int(max_same)):
+        return (f"连续相同错误指纹超限：{same + 1}/{max_same}"
+                f"（{parent_id}→{child_id} fp={fingerprint[:12]}）")
+    return ""
+
+
+def _ticket_path(qs: QuadStore, parent_id: str, request_id: str) -> Path:
+    return qs.root / qs._safe_id(parent_id) / "reject_tickets" / f"{qs._safe_id(request_id)}.json"
+
+
+def _escalate_reject(qs: QuadStore, parent_id: str, child_id: str,
+                     ticket: dict, request_id: str, reason: str) -> dict:
+    """触顶软着陆：不判整棵树死刑，安全点暂停并唤醒树外 Topic Manager。"""
+    from agent_stack.flow import quad_intervention as QI
+
+    record = {
+        "version": 1, "request_id": request_id, "parent_id": parent_id,
+        "child_id": child_id, "status": "escalated", "reason": reason[:500],
+        "ticket": dict(ticket or {}), "created_at": now(),
+        "history": reject_history(qs, parent_id).get("edges", {}).get(child_id, []),
+    }
+    qs._atomic(_ticket_path(qs, parent_id, request_id), record)
+    qs.append_event(parent_id, {
+        "event": "unit.reject.escalated", "request_id": request_id,
+        "child_id": child_id, "why": reason[:300],
+        "error_fingerprint": str((ticket or {}).get("error_fingerprint") or "")[:64]})
+    try:
+        QI.request_pause(qs.topics, qs.topic, parent_id,
+                         request_id=f"guard-{request_id}"[:96],
+                         who="reject-guard")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（暂停失败仍保留治理请求与事件，下一拍重试）
+        qs.append_event(parent_id, {
+            "event": "unit.reject.pause_failed",
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+    try:
+        from agent_stack.flow import quad_governance as QG
+        QG.request_review(qs.topics, qs.topic, parent_id,
+                          kind="reject_limit", ticket=record,
+                          reason=reason)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理模块不可用时事件仍留痕）
+        qs.append_event(parent_id, {
+            "event": "unit.manager.requested", "kind": "reject_limit",
+            "request_id": request_id,
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+    return {"ok": False, "escalated": True, "request_id": request_id,
+            "parent_id": parent_id, "child_id": child_id,
+            "error_fingerprint": str((ticket or {}).get("error_fingerprint") or ""),
+            "reason": reason}
+
+
+def reject_child(qs: QuadStore, parent_id: str, child_id: str,
+                 ticket: dict | None = None, *, root_id: str = "",
+                 acting_attempt: str = "", acting_unit: str = "",
+                 request_id: str = "", reason: str = "",
+                 evidence: list[str] | None = None,
+                 defects: list | None = None,
+                 consumed_f1_round: int | None = None,
+                 max_rejects: int = MAX_REJECTS_PER_EDGE,
+                 max_same: int = MAX_SAME_FINGERPRINT) -> dict:
+    """通用逐层打回：parent 只能打回自己的直接子节点（child_id）。"""
+    ticket = dict(ticket or {})
+    parent_id = qs._safe_id(parent_id)
+    child_id = qs._safe_id(child_id)
+    units = qs.list()
+    by_id = {u.unit_id: u for u in units}
+    if parent_id not in by_id:
+        raise TargetedReworkError(f"父 Unit 不存在：{parent_id}")
+    if child_id not in by_id:
+        raise TargetedReworkError(f"子 Unit 不存在：{child_id}")
+    parent = by_id[parent_id]
+    child = by_id[child_id]
+    if child.parent_id != parent_id or child_id not in (parent.children_ids or []):
+        raise TargetedReworkError(
+            f"严格逐层打回：{child_id} 不是 {parent_id} 的直接子节点（禁止跨层穿透）")
+    target = str(ticket.get("target_unit") or ticket.get("descendant_target")
+                 or child_id).strip()
+    target = qs._safe_id(target)
+    # 目标必须在 child 子树内。
+    probe = target
+    while probe != child_id:
+        node = by_id.get(probe)
+        if node is None or not node.parent_id:
+            raise TargetedReworkError(f"跨层打回被拒绝：{target} 不在 {child_id} 子树内")
+        probe = node.parent_id
+    if not ticket.get("error_fingerprint"):
+        material = {"child_id": child_id, "target_unit": target,
+                    "defects": ticket.get("defects") or defects or [],
+                    "reason": reason or ticket.get("reason") or ""}
+        ticket["error_fingerprint"] = _json_fingerprint(material)[:32]
+    fp = str(ticket["error_fingerprint"])
+    if defects and not ticket.get("defects"):
+        ticket["defects"] = list(defects)[:12]
+    ticket["parent_id"] = parent_id
+    ticket["child_id"] = child_id
+    ticket.setdefault("target_unit", target)
+    rid = str(request_id or ticket.get("request_id") or ticket.get("ticket_id")
+              or "").strip()
+    if not rid:
+        rid = "rej-" + _json_fingerprint({
+            "topic": qs.topic, "parent": parent_id, "child": child_id,
+            "target": target, "fp": fp,
+            "child_rev": int(child.rev), "child_epoch": int(child.epoch)})[:24]
+    rid = qs._safe_id(rid)
+    ticket["ticket_id"] = str(ticket.get("ticket_id") or rid)
+    ticket["request_id"] = rid
+    limit = _reject_limit_reason(qs, parent_id, child_id, fp,
+                                 max_rejects=max_rejects, max_same=max_same)
+    if limit:
+        return _escalate_reject(qs, parent_id, child_id, ticket, rid, limit)
+    plan = _build_reject_plan(
+        qs, root_id=root_id, parent_id=parent_id, child_id=child_id,
+        target=target, ticket=ticket, acting_attempt=acting_attempt,
+        acting_unit=acting_unit or parent_id,
+        reason=reason or str(ticket.get("reason") or ""),
+        evidence=evidence if evidence is not None else ticket.get("evidence"),
+        consumed_f1_round=consumed_f1_round)
+    plan["request_id"] = rid
+    plan["defects"] = list(ticket.get("defects") or [])[:12]
+    plan["reject_edge"] = {
+        "parent_id": parent_id, "child_id": child_id,
+        "ticket_id": ticket["ticket_id"], "error_fingerprint": fp,
+    }
+    result = apply(qs, plan, acting_attempt=acting_attempt)
+    if result.get("ok"):
+        result.update({"parent_id": parent_id, "child_id": child_id,
+                       "error_fingerprint": fp, "request_id": rid})
+    return result
 
 
 def finalize_fingerprint(plan: dict) -> dict:
@@ -366,13 +624,17 @@ def _cleanup(qs: QuadStore, journal: dict) -> None:
             # 属于新 epoch 的工作，恢复收尾时不能再按旧 journal 清掉。
             continue
         node = qs.root / uid
-        for name in ("checks", "phase3_aggregated", "task_feedback"):
+        for name in ("checks", "phase3_aggregated", "task_feedback",
+                     "forward_out", "reverse_out", "private"):
             path = node / name
             if path.is_symlink() or path.is_file() \
                 or getattr(path, "is_junction", lambda: False)():
                 path.unlink(missing_ok=True)
             elif path.exists():
                 shutil.rmtree(path)
+        for name in ("visibility_forward.json", "visibility_reverse.json",
+                     "phase1_warnings.json"):
+            (node / name).unlink(missing_ok=True)
         if unit.children_ids:
             (node / "child_deliverables.json").unlink(missing_ok=True)
             # 祖先恢复后应等待既有子树，不能按旧 C4 决策重新创建孩子。
@@ -423,7 +685,8 @@ def _apply_locked(qs: QuadStore, journal: dict, *, acting_attempt: str) -> dict:
                 f"定向返工 CAS 冲突：{uid} expected rev={expected_revs[uid]}/"
                 f"epoch={expected_epochs[uid]} actual={rec.rev}/{rec.epoch}")
         _check_reopenable(qs, rec, root_id=journal["root_id"],
-                          acting_attempt=acting_attempt)
+                          acting_attempt=acting_attempt,
+                          acting_unit=str(journal.get("acting_unit") or ""))
         pending.append(uid)
     for uid in pending:
         rec = recs[uid]
@@ -511,6 +774,28 @@ def apply(qs: QuadStore, journal: dict, *, acting_attempt: str = "") -> dict:
                     "reason": journal["reason"][:300],
                     "evidence": journal["evidence"], "who": "quad-f1",
                 })
+        edge = journal.get("reject_edge")
+        if isinstance(edge, dict) and edge.get("parent_id") and edge.get("child_id"):
+            _record_reject_history(
+                qs, str(edge["parent_id"]), str(edge["child_id"]),
+                str(edge.get("ticket_id") or request_id),
+                str(edge.get("error_fingerprint") or ""),
+                request_id=request_id)
+            try:
+                ticket = dict(journal.get("ticket") or {})
+                ticket.update({"status": "applied", "request_id": request_id,
+                               "parent_id": edge.get("parent_id"),
+                               "child_id": edge.get("child_id"),
+                               "error_fingerprint": edge.get("error_fingerprint"),
+                               "applied_at": now()})
+                qs._atomic(_ticket_path(qs, str(edge["parent_id"]), request_id),
+                           {"version": 1, "request_id": request_id,
+                            "parent_id": edge.get("parent_id"),
+                            "child_id": edge.get("child_id"),
+                            "status": "applied", "ticket": ticket,
+                            "created_at": journal.get("created_at") or now()})
+            except Exception:  # noqa: BLE001  # noqa: swallow（ticket 审计副本写失败不影响已提交的重开）
+                pass
         journal["status"] = "done"
         journal["completed_at"] = now()
         _write_journal(qs, journal)
@@ -562,5 +847,6 @@ def recover_pending(qs: QuadStore) -> list[dict]:
 
 __all__ = [
     "TargetedReworkError", "TargetedReworkConflict", "target_from_verdict",
-    "build_plan", "apply", "request_id_for", "recover_pending",
+    "build_plan", "reject_child", "reject_history", "apply",
+    "request_id_for", "recover_pending",
 ]

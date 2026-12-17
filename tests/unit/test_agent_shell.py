@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Agent 壳：系统只调用 agent，壳把 agent / API 的差异包在里面。
+
+钉住四件事：
+  · 壳是驱动的一种，`DRIVERS.build(role)` 返回的仍是 agent（对系统透明）；
+  · 指定 agent → 委托；只有 api → 默认 agent 包住模型 API；
+  · 默认 agent 的单轮、工具循环、路径越界与错误上报；
+  · 会话层经由壳跑通“只有 API”的角色，并把 shell/backend 写进转录。
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_stack.agents import drivers as DRIVERS  # noqa: E402
+from agent_stack.agents import shell as SHELL  # noqa: E402
+from agent_stack.agents.drivers.api_agent import ApiAgent  # noqa: E402
+from agent_stack.agents.drivers.base import RunRequest  # noqa: E402
+from agent_stack.agents.drivers.http import HttpDriver  # noqa: E402
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    if not cond:
+        raise AssertionError(f"{name} {detail}".strip() or name)
+
+
+class _ApiHandler(BaseHTTPRequestHandler):
+    script: list[str] = []
+    calls: list[dict] = []
+
+    def log_message(self, fmt, *args):  # noqa: N802
+        return
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.calls.append({"path": self.path, "body": body})
+        if self.path == "/fail":
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"boom")
+            return
+        content = self.script.pop(0) if self.script else "DONE"
+        payload = {"id": f"api-{len(self.calls)}",
+                   "model": body.get("model") or "m",
+                   "choices": [{"message": {"content": content}}],
+                   "usage": {"prompt_tokens": 3, "completion_tokens": 4}}
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def _serve() -> tuple[HTTPServer, int, threading.Thread]:
+    server = HTTPServer(("127.0.0.1", 0), _ApiHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, server.server_address[1], thread
+
+
+def _agents_cfg(path: Path, cfg: dict) -> tuple:
+    old = DRIVERS._config_path, DRIVERS._CACHE
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    DRIVERS._config_path = lambda: path
+    DRIVERS._CACHE = None
+    return old
+
+
+def _restore(old: tuple) -> None:
+    DRIVERS._config_path, DRIVERS._CACHE = old
+
+
+def test_shell_resolution(tmp: Path) -> None:
+    cfg = tmp / "agents.json"
+    old = _agents_cfg(cfg, {
+        "default": "cli",
+        "roles": {
+            "http-role": {"driver": "shell-http"},
+            "api-role": {"driver": "shell-api"},
+            "cli-role": {"driver": "shell-cli"},
+            "empty-role": {"driver": "shell-empty"},
+        },
+        "drivers": {
+            "http-agent": {"type": "http",
+                           "endpoint": "http://127.0.0.1:1/x"},
+            "api-model": {"type": "api",
+                          "endpoint": "http://127.0.0.1:1/v1",
+                          "model": "m"},
+            "shell-http": {"type": "shell", "agent": "http-agent"},
+            "shell-api": {"type": "shell", "api": "api-model"},
+            "shell-cli": {"type": "shell", "agent": "cli"},
+            "shell-empty": {"type": "shell"},
+        },
+    })
+    try:
+        default = SHELL.resolve("nothing")
+        check("默认壳走 CLI", default.kind == "cli", default.kind)
+        check("默认壳名", default.meta.get("shell") == "default", str(default.meta))
+
+        shell_http = SHELL.resolve("http-role")
+        check("壳内 HTTP 是 driver", shell_http.kind == "driver",
+              shell_http.kind)
+        check("壳内是 HTTP agent",
+              isinstance(shell_http.driver, HttpDriver),
+              str(type(shell_http.driver)))
+        check("壳后端标注 agent",
+              shell_http.meta.get("backend") == "agent", str(shell_http.meta))
+        check("壳名可见", shell_http.meta.get("shell") == "shell-http")
+
+        shell_api = SHELL.resolve("api-role")
+        check("只有 API 时是默认 agent",
+              isinstance(shell_api.driver, ApiAgent),
+              str(type(shell_api.driver)))
+        check("壳后端标注 api",
+              shell_api.meta.get("backend") == "api-default-agent",
+              str(shell_api.meta))
+
+        shell_cli = SHELL.resolve("cli-role")
+        check("壳里也可以是 CLI", shell_cli.kind == "cli", shell_cli.kind)
+        check("CLI 壳标注 agent-cli",
+              shell_cli.meta.get("backend") == "agent-cli", str(shell_cli.meta))
+
+        try:
+            SHELL.resolve("empty-role")
+            raise AssertionError("空壳应报错")
+        except DRIVERS.DriverConfigError:
+            pass
+        rows = {row["name"]: row for row in DRIVERS.describe()["drivers"]}
+        check("描述里有壳", rows.get("shell-api", {}).get("type") == "shell",
+              str(rows))
+    finally:
+        _restore(old)
+
+
+def test_api_agent_single(tmp: Path) -> None:
+    server, port, _ = _serve()
+    try:
+        _ApiHandler.calls = []
+        _ApiHandler.script = ["DONE single"]
+        agent = ApiAgent("api", {"endpoint": f"http://127.0.0.1:{port}/v1",
+                                 "model": "m", "tools": "none",
+                                 "timeout_s": 5})
+        result = agent.run(RunRequest(role="planner", prompt="写计划", cwd=tmp))
+        check("单轮 rc=0", result.rc == 0, str(result.error))
+        check("单轮输出", result.out == "DONE single", result.out)
+        check("单轮用量", (result.input_tokens, result.output_tokens) == (3, 4))
+        check("单轮会话 id", result.session_id == "api-1", result.session_id)
+        check("默认 agent 标注",
+              result.meta.get("backend") == "api-default-agent", str(result.meta))
+        sent = _ApiHandler.calls[-1]["body"]
+        check("无工具时不注入协议", "工具协议" not in sent["messages"][-1]["content"],
+              sent["messages"][-1]["content"][:80])
+        check("模型名进请求体", sent.get("model") == "m", str(sent))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_agent_tools(tmp: Path) -> None:
+    server, port, _ = _serve()
+    try:
+        _ApiHandler.calls = []
+        _ApiHandler.script = [
+            '{"tool":"write_file","args":{"path":"out.txt","content":"hello"}}',
+            "DONE",
+        ]
+        agent = ApiAgent("api", {"endpoint": f"http://127.0.0.1:{port}/v1",
+                                 "model": "m", "tools": "files",
+                                 "timeout_s": 5})
+        result = agent.run(RunRequest(role="executor", prompt="写文件", cwd=tmp))
+        check("工具循环成功", result.rc == 0, str(result.error))
+        check("工具循环输出", result.out == "DONE", result.out)
+        check("文件已写入",
+              (tmp / "out.txt").read_text(encoding="utf-8") == "hello")
+        check("步数=2", result.meta.get("steps") == 2, str(result.meta))
+        check("用量累计", (result.input_tokens, result.output_tokens) == (6, 8))
+        check("对话含工具结果", len(result.conversation) == 4,
+              str(result.conversation))
+        first = _ApiHandler.calls[0]["body"]["messages"][-1]["content"]
+        check("开启工具时注入协议", "工具协议" in first, first[:80])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_agent_path_guard(tmp: Path) -> None:
+    server, port, _ = _serve()
+    try:
+        work = tmp / "ws"
+        work.mkdir()
+        _ApiHandler.calls = []
+        _ApiHandler.script = [
+            '{"tool":"write_file","args":{"path":"../escape.txt","content":"x"}}',
+            "DONE",
+        ]
+        agent = ApiAgent("api", {"endpoint": f"http://127.0.0.1:{port}/v1",
+                                 "model": "m", "tools": "files",
+                                 "timeout_s": 5})
+        result = agent.run(RunRequest(role="executor", prompt="越界", cwd=work))
+        check("越界不落盘", not (tmp / "escape.txt").exists())
+        check("越界如实报告",
+              any("路径越界" in str(m.get("content"))
+                  for m in result.conversation), str(result.conversation))
+        check("模型仍可收尾", result.out == "DONE", result.out)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_agent_error(tmp: Path) -> None:
+    server, port, _ = _serve()
+    try:
+        agent = ApiAgent("api", {"endpoint": f"http://127.0.0.1:{port}/fail",
+                                 "model": "m", "timeout_s": 5})
+        result = agent.run(RunRequest(role="planner", prompt="x", cwd=tmp))
+        check("HTTP 错误如实失败", result.rc == 1, str(result.rc))
+        check("错误带状态码", "HTTP 500" in result.error, result.error)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_session_uses_api_shell(tmp: Path) -> None:
+    from agent_stack.agents import session as S
+    from agent_stack.ports.session import SessionStore
+    from agent_stack.runtime import shutdown as SHUTDOWN
+    from agent_stack.store import transcripts as TR
+
+    server, port, _ = _serve()
+    cfg = tmp / "agents.json"
+    old = _agents_cfg(cfg, {
+        "default": "cli",
+        "roles": {"planner": {"driver": "planner-shell"}},
+        "drivers": {
+            "planner-api": {"type": "api",
+                            "endpoint": f"http://127.0.0.1:{port}/v1",
+                            "model": "m", "tools": "none",
+                            "timeout_s": 5},
+            "planner-shell": {"type": "shell", "api": "planner-api"},
+        },
+    })
+    SHUTDOWN.clear()
+    S.set_llm(None, None)
+    try:
+        _ApiHandler.calls = []
+        _ApiHandler.script = ["DONE plan"]
+        topics = tmp / "shell-topics"
+        store = SessionStore(topics)
+        result = S.run("planner", "写计划", tmp, timeout=10,
+                       session=("shell-t", "planner:p"), store=store)
+        check("会话经由壳成功", result.rc == 0, str(result.error))
+        check("输出来自默认 agent", result.out == "DONE plan", result.out)
+        rows = TR.entries(topics, "shell-t", "planner:p")
+        check("转录已落账", len(rows) == 1, str(rows))
+        meta = rows[0].get("meta") or {}
+        check("转录记录了壳", meta.get("shell") == "planner-shell", str(meta))
+        check("转录记录了后端",
+              meta.get("backend") == "api-default-agent", str(meta))
+    finally:
+        server.shutdown()
+        server.server_close()
+        _restore(old)
+        S.set_llm(None, None)
+        SHUTDOWN.clear()
+
+
+def main() -> int:
+    try:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            test_shell_resolution(tmp)
+            test_api_agent_single(tmp)
+            test_api_agent_tools(tmp)
+            test_api_agent_path_guard(tmp)
+            test_api_agent_error(tmp)
+            test_session_uses_api_shell(tmp)
+        print("全部通过")
+        return 0
+    except AssertionError as exc:
+        print(f"✗ {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

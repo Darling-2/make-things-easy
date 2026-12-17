@@ -1,0 +1,5 @@
+name: agent-stack-tools
+version: 1.0.0
+description: "把 agent-stack 的多智能体能力暴露成 Hermes 原生工具：agent_tell / agent_room / agent_read / agent_inbox / agent_status / agent_list。装了 agent-stack 后，任何入口（CLI、企业微信、Telegram、子 agent）都能直接指挥其他 agent。"
+author: agent-stack
+kind: backend

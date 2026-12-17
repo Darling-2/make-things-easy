@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-stack"
+# 版本口径（用户 2026-11-07 定）：一个系统一个版本——这里与 git tag 的
+# v6.x 系列同步（6.2.0 = v6.2 系列），不再用 0.x 的"打包版本"说另一套话。
+# apps/console.py 的 _VERSION 与此同步，tests/unit/test_metrics.py 钉住两者。
+version = "6.63.0"
+description = "可跨平台的多智能体交付系统：递归单元编排 / 可插拔 agent 后端 / 交付与转录"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+keywords = ["multi-agent", "orchestration", "recursive", "delivery",
+            "agent-runtime", "raspberry-pi"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+# 运行期只用标准库。这是刻意的：4GB 设备上每多一个依赖都是一种风险，
+# 而且这些脚本要在最小系统上也能跑起来做恢复。
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+
+# [project.scripts] 移除：真入口是 bin/agent-stack（bash），
+# pip install 的 python 入口会与 bash 版同名冲突
+
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# 本仓库不用 pytest 跑测试，这一段的职责只是"别让 pytest 自作主张收集我们"。
+# tests/ 是脚本式测试：每个文件自带 check()、模块级执行、结尾 `sys.exit(1)`。
+# pytest 在收集阶段 import 第一个文件时就会撞上那个 exit —— 实测
+# `python3 -m pytest tests/unit --collect-only` 报 INTERNALERROR、0 个测试、
+# 白跑 95 秒，看起来像"测试坏了"，其实是收集方式不对。
+# 真正的入口是 `python3 tests/run-local.py`（逐文件子进程跑 + 汇总）。
+[tool.pytest.ini_options]
+addopts = "--ignore=tests"
+# 根目录这些是 agent 改写文件时的就地备份，里面是修复前的崩溃快照；
+# 它们带 test_*.py，不忽略的话任何收集器都会去 import 旧代码。
+norecursedirs = "src_tmp src_tmp_Both src_tmp_x tmp-target tmp2 .localtest"
+

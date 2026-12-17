@@ -1,0 +1,2034 @@
+<!doctype html>
+<!-- 演示模式：打开 /obs?demo=1（页面会明确标注「演示数据」） -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>观测台 · agent-stack</title>
+<link rel="stylesheet" href="/vendor/light-ui/running-border.css">
+<style>
+  :root {
+    --bg: #0b0f15;
+    --panel: #111821;
+    --panel-2: #151e2a;
+    --panel-3: #1a2532;
+    --line: #243244;
+    --line-soft: #1c2837;
+    --text: #d8e3f2;
+    --dim: #8090a6;
+    --faint: #5d6b7e;
+    --accent: #58b7c9;
+    --ok: #5fbf8f;
+    --warn: #e0a458;
+    --bad: #d96c8a;
+    --pm: #8a7dff;
+    --job-0: #2789c3;
+    --job-1: #8a7dff;
+    --job-2: #e0a458;
+    --job-3: #5fbf8f;
+    --job-4: #d96c8a;
+    --job-5: #58b7c9;
+    --job-6: #b58bd6;
+    --job-7: #9aa65a;
+    --radius: 7px;
+    --topbar-h: 88px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 70% -10%, #172232 0%, var(--bg) 55%);
+    color: var(--text);
+    font: 13px/1.45 -apple-system, "Segoe UI", Roboto, "Noto Sans SC", "PingFang SC", sans-serif;
+    overflow: hidden;
+  }
+  button { font: inherit; color: inherit; }
+  button:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--dim); }
+  .faint { color: var(--faint); }
+  .nowrap { white-space: nowrap; }
+
+  /* ── 顶栏 ───────────────────────────────────────────── */
+  #topbar {
+    min-height: var(--topbar-h);
+    padding: 9px 14px 8px;
+    border-bottom: 1px solid var(--line);
+    background: rgba(13, 19, 27, .88);
+    backdrop-filter: blur(6px);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    position: relative;
+    z-index: 5;
+  }
+  .top-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 650; letter-spacing: .04em; }
+  .brand b { font-size: 14px; }
+  .live {
+    display: inline-flex; align-items: center; gap: 5px;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 1px 8px 1px 7px; font-size: 10px; letter-spacing: .12em;
+    color: var(--ok);
+  }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 7px var(--ok); }
+  .live.paused { color: var(--warn); }
+  .live.paused .live-dot { background: var(--warn); box-shadow: 0 0 7px var(--warn); }
+  .live.error { color: var(--bad); }
+  .live.error .live-dot { background: var(--bad); box-shadow: 0 0 7px var(--bad); }
+  .stats { display: flex; align-items: stretch; gap: 7px; flex-wrap: wrap; }
+  .stat {
+    border: 1px solid var(--line-soft); background: var(--panel);
+    border-radius: var(--radius); padding: 3px 9px; min-width: 72px;
+  }
+  .stat .k { display: block; font-size: 9px; letter-spacing: .08em; color: var(--faint); }
+  .stat .v { display: block; font: 600 13px/1.2 var(--mono); color: var(--text); }
+  .stat.warn .v { color: var(--warn); }
+  .stat.ok .v { color: var(--ok); }
+  .spacer { flex: 1 1 auto; }
+  .controls { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 10px; cursor: pointer;
+    color: var(--dim); font-size: 11px;
+  }
+  .btn:hover { color: var(--text); border-color: #354963; }
+  .btn.on { color: var(--accent); border-color: #2f5968; background: #10242a; }
+  .btn[hidden] { display: none; }
+  .chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    border: 1px solid var(--line-soft); border-radius: 999px;
+    padding: 1px 7px; font-size: 10px; color: var(--dim);
+    background: #101720; max-width: 100%;
+  }
+  .chip .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
+  .chip.active { color: var(--ok); border-color: #24493c; }
+  .chip.active .dot { background: var(--ok); }
+  .chip.inactive { color: var(--faint); }
+  .chip.warn { color: var(--warn); border-color: #4b3a22; }
+  .chip.warn .dot { background: var(--warn); }
+  .chip.bad { color: var(--bad); border-color: #4a2633; }
+  .chip.bad .dot { background: var(--bad); }
+  .chip.demo { color: var(--warn); border-color: #5a4426; background: #241b10; letter-spacing: .08em; }
+  #demo-banner {
+    display: none;
+    align-items: center; gap: 8px;
+    padding: 4px 10px; border-radius: 5px;
+    background: #241b10; border: 1px solid #5a4426; color: var(--warn);
+    font-size: 11px;
+  }
+  #demo-banner.show { display: flex; }
+  #err-line { display: none; color: var(--bad); font-size: 11px; }
+  #err-line.show { display: block; }
+
+  /* ── 三栏 ───────────────────────────────────────────── */
+  #main {
+    display: grid;
+    grid-template-columns: 286px minmax(320px, 1fr) minmax(380px, 1.15fr);
+    height: calc(100vh - var(--topbar-h) - 30px);
+    min-height: 0;
+  }
+  .panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: rgba(13, 19, 27, .35); }
+  .panel + .panel { border-left: 1px solid var(--line); }
+  .panel-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 11px 7px; border-bottom: 1px solid var(--line-soft);
+    font-size: 10px; letter-spacing: .12em; color: var(--faint);
+    text-transform: uppercase; flex: 0 0 auto;
+  }
+  .panel-head .count { color: var(--dim); letter-spacing: 0; }
+  .scroll { overflow: auto; min-height: 0; }
+  .scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+  .scroll::-webkit-scrollbar-thumb { background: #26364a; border-radius: 4px; }
+  .scroll::-webkit-scrollbar-track { background: transparent; }
+  .empty { padding: 26px 16px; color: var(--faint); text-align: center; font-size: 12px; }
+
+  /* 左栏 job 列表 */
+  #jobs-list { padding: 7px; display: flex; flex-direction: column; gap: 6px; }
+  .job-item {
+    width: 100%; text-align: left; cursor: pointer;
+    border: 1px solid var(--line-soft); border-left: 3px solid var(--job-color, var(--line));
+    background: var(--panel); border-radius: 6px; padding: 7px 8px 6px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .job-item:hover { background: var(--panel-2); }
+  .job-item.selected { background: #16202d; border-color: #35506c; border-left-color: var(--job-color, var(--accent)); }
+  .job-item.needs-human { border-left-color: var(--warn); }
+  .job-line { display: flex; align-items: flex-start; gap: 6px; }
+  .job-goal {
+    flex: 1 1 auto; font-size: 12px; line-height: 1.35; color: var(--text);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    word-break: break-word;
+  }
+  .job-id { font: 10px/1.2 var(--mono); color: var(--faint); overflow-wrap: anywhere; }
+  .job-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 10px; color: var(--dim); }
+  .job-meta b { color: var(--text); font-weight: 500; }
+  .badge {
+    display: inline-flex; align-items: center; border-radius: 999px;
+    padding: 0 6px; font-size: 9px; letter-spacing: .03em;
+    border: 1px solid var(--line); color: var(--dim); white-space: nowrap;
+    flex: 0 0 auto;
+  }
+  .badge.ok { color: var(--ok); border-color: #24493c; background: #102019; }
+  .badge.warn { color: var(--warn); border-color: #4b3a22; background: #21190f; }
+  .badge.bad { color: var(--bad); border-color: #4a2633; background: #211116; }
+  .badge.active { color: var(--accent); border-color: #2f5968; background: #10242a; }
+  #system-panel {
+    margin: 6px 7px 10px; padding: 7px 8px; border-top: 1px solid var(--line-soft);
+    display: flex; flex-direction: column; gap: 5px; font-size: 10px; color: var(--dim);
+  }
+  #system-panel .sys-row { display: flex; gap: 6px; align-items: baseline; }
+  #system-panel .sys-k { color: var(--faint); flex: 0 0 54px; }
+  #system-panel .sys-v { color: var(--dim); overflow-wrap: anywhere; }
+
+  /* 中栏对话 */
+  #chat-body { padding: 10px 12px 22px; display: flex; flex-direction: column; gap: 8px; }
+  .job-head {
+    border: 1px solid var(--line-soft); background: var(--panel);
+    border-radius: var(--radius); padding: 8px 10px; margin-bottom: 2px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .job-head h2 { margin: 0; font-size: 13px; line-height: 1.35; font-weight: 600; overflow-wrap: anywhere; }
+  .job-head .meta { display: flex; gap: 7px; flex-wrap: wrap; font-size: 10px; color: var(--dim); }
+  .bubble {
+    width: fit-content; max-width: 88%; border: 1px solid var(--line);
+    border-radius: 8px; background: var(--panel); padding: 7px 9px 6px;
+    display: flex; flex-direction: column; gap: 4px; cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+  .bubble.left { align-self: flex-start; border-top-left-radius: 2px; }
+  .bubble.right { align-self: flex-end; border-top-right-radius: 2px; background: #15192a; border-color: #2a3050; }
+  .bubble.selected { box-shadow: 0 0 0 1px #35506c inset; }
+  .bubble-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 10px; color: var(--dim); }
+  .bubble-head .route { font: 600 10px/1.2 var(--mono); color: var(--text); }
+  .bubble-head .seq { font: 10px/1.2 var(--mono); color: var(--faint); }
+  .model-chip {
+    display: inline-flex; align-items: center; border-radius: 4px;
+    border: 1px solid #2c4356; background: #10202a; color: var(--accent);
+    padding: 0 4px; font: 9px/1.5 var(--mono); max-width: 150px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .bubble .summary {
+    margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--text);
+    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+    overflow: hidden; white-space: pre-wrap; word-break: break-word;
+  }
+  .bubble.expanded .summary { display: block; }
+  .bubble .sub { font-size: 10px; color: var(--faint); }
+  .ev-chips { display: flex; flex-wrap: wrap; gap: 3px; }
+  .ev-chip {
+    border: 1px solid var(--line-soft); border-radius: 4px;
+    padding: 0 5px; font: 9.5px/1.6 var(--mono); color: var(--dim);
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  details.box {
+    border-top: 1px dashed var(--line-soft); padding-top: 4px;
+    font-size: 10px; color: var(--dim);
+  }
+  details.box > summary { cursor: pointer; color: var(--faint); }
+  details.box > summary:hover { color: var(--dim); }
+  .kv { display: flex; gap: 7px; padding: 1px 0; }
+  .kv .k { flex: 0 0 72px; color: var(--faint); }
+  .kv .v { flex: 1 1 auto; color: var(--dim); overflow-wrap: anywhere; white-space: pre-wrap; }
+  .kv .v.ok { color: var(--ok); }
+  .kv .v.warn { color: var(--warn); }
+  .kv .v.bad { color: var(--bad); }
+  .delivery-card {
+    margin-top: 4px; border: 1px solid var(--line); border-left: 3px solid var(--job-color, var(--accent));
+    background: var(--panel-2); border-radius: 6px; padding: 7px 9px;
+    display: flex; flex-direction: column; gap: 3px; font-size: 11px;
+  }
+  .delivery-card .title { font-weight: 600; color: var(--text); }
+  .delivery-card .meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 10px; color: var(--dim); }
+
+  /* 右栏工作树 */
+  #tree-scroll { position: relative; padding: 8px 10px 28px; }
+  #tree-columns { display: flex; align-items: flex-start; gap: 12px; min-height: 100%; }
+  .tree-column {
+    flex: 0 0 268px; width: 268px; border: 1px solid var(--line-soft);
+    border-radius: 8px; background: rgba(17, 24, 33, .72); overflow: hidden;
+  }
+  .tree-column.selected { border-color: #35506c; box-shadow: 0 0 0 1px #35506c inset; }
+  .tree-col-head {
+    display: flex; flex-direction: column; gap: 2px;
+    padding: 6px 8px 5px; border-bottom: 1px solid var(--line-soft);
+    position: sticky; top: 0; background: #101821; z-index: 2;
+  }
+  .tree-col-head .goal { font-size: 11px; color: var(--text); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tree-col-head .meta { display: flex; gap: 6px; align-items: center; font-size: 9px; color: var(--dim); }
+  .tree-col-head .swatch { width: 7px; height: 7px; border-radius: 2px; background: var(--job-color, var(--accent)); flex: 0 0 auto; }
+  .tree-track { position: relative; }
+  .tree-edges { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+  .tree-node {
+    position: absolute; width: 208px; min-height: 44px;
+    text-align: left; cursor: pointer; overflow: hidden;
+    border: 1px solid var(--line); border-left: 3px solid var(--job-color, var(--accent));
+    border-radius: 6px; background: #121a24; padding: 4px 7px 4px 8px;
+    display: flex; flex-direction: column; gap: 1px;
+  }
+  .tree-node:hover { background: #172231; border-color: #35506c; }
+  .tree-node .route { font: 600 9.5px/1.35 var(--mono); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree-node .line2 { font-size: 9px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree-node .line2 .kind { color: var(--faint); }
+  .tree-node.running { border-color: var(--job-color, var(--accent)); background: #14202b; }
+  .tree-node.status-ok { border-left-color: var(--ok); }
+  .tree-node.status-bad { border-left-color: var(--bad); }
+  .tree-node.status-warn { border-left-color: var(--warn); }
+  .tree-delivery {
+    position: absolute; width: 208px; text-align: left; cursor: pointer;
+    border: 1px dashed #35506c; border-radius: 6px; background: #101a24;
+    padding: 5px 8px; display: flex; flex-direction: column; gap: 1px;
+  }
+  .tree-delivery:hover { background: #16222e; }
+  .tree-delivery .route { font-size: 10px; color: var(--accent); }
+  .tree-delivery .line2 { font-size: 9px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* 底部活动条 */
+  #event-strip {
+    height: 30px; border-top: 1px solid var(--line); background: #0e141c;
+    display: flex; align-items: center; gap: 10px; padding: 0 12px;
+    overflow: hidden; font-size: 10px; color: var(--faint);
+  }
+  #event-strip .label { letter-spacing: .1em; flex: 0 0 auto; color: var(--faint); }
+  #event-strip .feed { display: flex; gap: 14px; overflow: hidden; white-space: nowrap; }
+  #event-strip .ev { color: var(--dim); }
+  #event-strip .ev b { color: var(--faint); font-weight: 500; margin-right: 4px; }
+
+  /* 抽屉 */
+  .drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: 400px; max-width: 94vw;
+    background: #0f151d; border-left: 1px solid #2c3d52; z-index: 60;
+    box-shadow: -18px 0 50px rgba(0, 0, 0, .45);
+    display: flex; flex-direction: column;
+  }
+  .drawer[hidden] { display: none; }
+  .drawer-head {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 10px 12px; border-bottom: 1px solid var(--line);
+  }
+  .drawer-head h2 { flex: 1 1 auto; margin: 0; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+  .drawer-body { padding: 10px 12px 28px; overflow: auto; display: flex; flex-direction: column; gap: 7px; }
+  .drawer-body .summary-full { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; color: var(--text); }
+  .drawer-body h3 { margin: 7px 0 2px; font-size: 10px; letter-spacing: .1em; color: var(--faint); font-weight: 600; }
+  .drawer-body ul { margin: 0; padding-left: 16px; color: var(--dim); }
+  .drawer-body li { margin: 1px 0; overflow-wrap: anywhere; }
+  .drawer-body .empty-line { color: var(--faint); font-size: 10px; }
+
+  @media (max-width: 900px) {
+    body { overflow: auto; }
+    #main { grid-template-columns: 1fr; height: auto; }
+    .panel { max-height: 62vh; border-left: 0 !important; border-top: 1px solid var(--line); }
+    #jobs-panel { max-height: 38vh; }
+    #chat-body { max-height: 56vh; overflow: auto; }
+    #tree-columns { min-height: 320px; }
+    .drawer { width: 100%; max-width: 100%; }
+  }
+  /* ── 折叠层：次要信息默认收起，但一律可达（收起 ≠ 删除） ── */
+  #main[data-tree="off"] { grid-template-columns: 286px minmax(320px, 1fr); }
+  #main[data-tree="off"] #tree-panel { display: none; }
+  .fold { display: inline-flex; align-items: center; }
+  .fold > summary {
+    list-style: none; cursor: pointer; padding: 4px 9px; border: 1px solid var(--line);
+    border-radius: 7px; font-size: 11px; color: var(--dim); background: rgba(20, 28, 40, .6);
+    white-space: nowrap;
+  }
+  .fold > summary::-webkit-details-marker { display: none; }
+  .fold > summary::before { content: "▸ "; color: var(--faint); }
+  .fold[open] > summary::before { content: "▾ "; }
+  .fold .fold-body {
+    position: absolute; right: 10px; top: calc(var(--topbar-h) - 6px); z-index: 40;
+    display: flex; gap: 6px; padding: 8px; border: 1px solid var(--line);
+    border-radius: 9px; background: #0e1520; box-shadow: 0 10px 26px rgba(0,0,0,.5);
+  }
+  .chips[hidden] { display: none; }
+
+  /* ── 限额抽屉 ── */
+  .lim-mask { position: fixed; inset: 0; background: rgba(4, 7, 12, .62); z-index: 60; }
+  .lim-mask[hidden], .lim-drawer[hidden] { display: none; }
+  .lim-drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: min(660px, 96vw); z-index: 61;
+    display: flex; flex-direction: column; background: #0c121b;
+    border-left: 1px solid var(--line); box-shadow: -18px 0 44px rgba(0,0,0,.55);
+  }
+  .lim-head { display: flex; align-items: center; gap: 10px; padding: 11px 13px; border-bottom: 1px solid var(--line); }
+  .lim-head h2 { flex: 1 1 auto; margin: 0; font-size: 13px; letter-spacing: .08em; }
+  .lim-body { padding: 12px 13px 40px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .lim-usage { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .lim-usage .u { border: 1px solid var(--line-soft); border-radius: 8px; padding: 7px 9px; }
+  .lim-usage .u .k { font-size: 9.5px; letter-spacing: .1em; color: var(--faint); text-transform: uppercase; }
+  .lim-usage .u .v { font-size: 17px; font-weight: 650; margin-top: 2px; }
+  .lim-presets { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  .lim-presets .btn.on { border-color: var(--accent); color: var(--accent); background: rgba(80, 160, 255, .12); }
+  .lim-group { border: 1px solid var(--line-soft); border-radius: 10px; overflow: hidden; }
+  .lim-group > summary {
+    cursor: pointer; list-style: none; padding: 8px 11px; font-size: 10.5px;
+    letter-spacing: .12em; text-transform: uppercase; color: var(--faint); background: rgba(20,28,40,.5);
+  }
+  .lim-group > summary::-webkit-details-marker { display: none; }
+  .lim-group > summary::before { content: "▸ "; }
+  .lim-group[open] > summary::before { content: "▾ "; }
+  .lim-rows { padding: 6px 11px 10px; display: flex; flex-direction: column; gap: 9px; }
+  .lim-row { display: grid; grid-template-columns: 1fr 168px 74px; gap: 9px; align-items: center; }
+  .lim-row .name { font-size: 12px; }
+  .lim-row .help { display: block; font-size: 10.5px; color: var(--faint); margin-top: 2px; }
+  .lim-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .lim-row input.lim-list {
+    width: 100%; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 6px; color: var(--text); font: inherit; font-size: 11px;
+    padding: 3px 6px; font-variant-numeric: tabular-nums;
+  }
+  .lim-row input[type="number"] {
+    width: 100%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px;
+    background: #0a1017; color: var(--text); font: inherit; font-size: 12px;
+  }
+  .lim-row .num { font-size: 11.5px; color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
+  .lim-row.danger .name { color: #ffcc66; }
+  .lim-switch { position: relative; width: 40px; height: 20px; }
+  .lim-switch input { opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; position: absolute; z-index: 2; }
+  .lim-switch .track { position: absolute; inset: 0; border-radius: 999px; background: #24303f; border: 1px solid var(--line); }
+  .lim-switch .knob { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--dim); transition: .15s; }
+  .lim-switch input:checked ~ .track { background: rgba(80,160,255,.3); }
+  .lim-switch input:checked ~ .knob { left: 23px; background: var(--accent); }
+  .lim-note { font-size: 11px; color: var(--faint); line-height: 1.55; }
+  .lim-safety { font-size: 11px; color: var(--dim); border-left: 2px solid var(--line); padding-left: 9px; }
+  .lim-audit { font-size: 11px; color: var(--dim); }
+  .lim-audit li { margin: 2px 0; }
+  @media (max-width: 760px) { .lim-row { grid-template-columns: 1fr; } .lim-usage { grid-template-columns: repeat(2, 1fr); } }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; animation-duration: .001ms !important; }
+  }
+</style>
+</head>
+<body>
+
+<header id="topbar">
+  <div class="top-row">
+    <div class="brand">
+      <b>AGENT STACK · 观测台</b>
+      <span id="live" class="live"><span class="live-dot"></span><span id="live-text">LIVE</span></span>
+      <span id="last-update" class="faint mono"></span>
+    </div>
+    <div class="stats">
+      <div class="stat"><span class="k">活跃 JOB</span><span class="v" id="stat-active">0</span></div>
+      <div class="stat"><span class="k">运行角色</span><span class="v" id="stat-running">0</span></div>
+      <div class="stat"><span class="k">今日 TOKENS</span><span class="v" id="stat-tokens">0</span></div>
+      <div class="stat warn"><span class="k">待人工</span><span class="v" id="stat-human">0</span></div>
+      <div class="stat"><span class="k">今日尝试</span><span class="v" id="stat-attempts">–</span></div>
+      <div class="stat"><span class="k">推进器</span><span class="v" id="stat-stage">–</span></div>
+      <div class="stat"><span class="k">投递</span><span class="v" id="stat-delivery">–</span></div>
+      <div class="stat"><span class="k">队列 H/W</span><span class="v" id="stat-queue">0/0</span></div>
+    </div>
+    <div class="spacer"></div>
+    <div class="controls">
+      <button id="btn-limits" class="btn" type="button" title="限额面板：一天几次 / 冷却 / 并发 / 思考深度，改完下一轮生效">限额</button>
+      <button id="btn-tree" class="btn" type="button" title="显示/收起工作树面板">工作树</button>
+      <button id="btn-focus" class="btn" type="button" title="只显示选中 job 的树">聚焦</button>
+      <button id="btn-pause" class="btn" type="button">暂停</button>
+      <button id="btn-refresh" class="btn" type="button">刷新</button>
+      <details class="fold">
+        <summary>次要</summary>
+        <div class="fold-body">
+          <button id="btn-demo" class="btn" type="button" title="切换内置演示数据">演示</button>
+          <button id="btn-lightfx" class="btn" type="button" hidden
+                  title="演示模式下每约 2 秒从气泡/模型芯片发一条同色光线到对应树节点">光效</button>
+          <button id="btn-services" class="btn" type="button" title="显示/收起服务状态条">服务条</button>
+        </div>
+      </details>
+    </div>
+  </div>
+  <div class="chips" id="services" hidden></div>
+  <div id="demo-banner">演示数据（非真实账本/线程）· 用于检查视觉与交互，不代表系统当前状态</div>
+  <div id="err-line"></div>
+</header>
+
+<div id="main">
+  <aside id="jobs-panel" class="panel">
+    <div class="panel-head"><span>任务 · JOBS</span><span class="count" id="jobs-count"></span></div>
+    <div class="scroll" id="jobs-scroll">
+      <div id="jobs-list"></div>
+      <div id="system-panel"></div>
+    </div>
+  </aside>
+
+  <section id="chat-panel" class="panel">
+    <div class="panel-head"><span>对话 · THREAD</span><span class="count" id="chat-count"></span></div>
+    <div class="scroll" id="chat-scroll">
+      <div id="chat-body"></div>
+    </div>
+  </section>
+
+  <section id="tree-panel" class="panel">
+    <div class="panel-head"><span>工作树 · GITREE</span><span class="count" id="tree-count"></span></div>
+    <div class="scroll" id="tree-scroll">
+      <div id="tree-columns"></div>
+    </div>
+  </section>
+</div>
+
+<div id="event-strip">
+  <span class="label">活动</span>
+  <div class="feed" id="event-feed"></div>
+</div>
+
+<aside id="drawer" class="drawer" hidden aria-label="节点详情">
+  <div class="drawer-head">
+    <h2 id="drawer-title">节点</h2>
+    <button id="drawer-close" class="btn" type="button">关闭</button>
+  </div>
+  <div id="drawer-body" class="drawer-body"></div>
+</aside>
+
+<aside id="lim-mask" class="lim-mask" hidden></aside>
+<aside id="lim-drawer" class="lim-drawer" hidden aria-label="限额面板">
+  <div class="lim-head">
+    <h2>限额 · LIMITS</h2>
+    <span id="lim-mode" class="faint mono"></span>
+    <span id="lim-status" class="lim-note"></span>
+    <button id="lim-close" class="btn" type="button">关闭</button>
+  </div>
+  <div class="lim-body" id="lim-body">
+    <div class="lim-note">读取中…</div>
+  </div>
+</aside>
+
+<script src="/vendor/light-ui/light-ui.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var JOB_COLORS = ["#2789c3", "#8a7dff", "#e0a458", "#5fbf8f",
+                    "#d96c8a", "#58b7c9", "#b58bd6", "#9aa65a"];
+  var POLL_MS = 2000;
+  var state = {
+    data: null,
+    selected: null,
+    focus: false,
+    paused: false,
+    demo: false,
+    etag: "",
+    seen: new Map(),
+    flown: new Set(),
+    initialized: false,
+    timer: 0,
+    light: null,
+    reduced: false,
+    drawer: null,
+    lastSelected: null,
+    centerPending: false,
+    demoLight: true,
+    demoLightTimer: 0,
+    demoLightRound: 0,
+    demoLightSeq: 0,
+    demoLightFlights: []
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) { node.setAttribute(k, String(attrs[k])); });
+    }
+    return node;
+  }
+
+  function clear(node) {
+    if (node) node.replaceChildren();
+  }
+
+  function fmtNum(n) {
+    var v = Number(n) || 0;
+    return String(v);
+  }
+
+  function fmtTokens(n) {
+    var v = Number(n) || 0;
+    if (v >= 1000000) return (v / 1000000).toFixed(1) + "M";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "k";
+    return String(v);
+  }
+
+  function fmtElapsed(seconds) {
+    var s = Math.max(0, Number(seconds) || 0);
+    if (s < 60) return s + "s";
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + "m " + (s % 60) + "s";
+    var h = Math.floor(m / 60);
+    return h + "h " + (m % 60) + "m";
+  }
+
+  function fmtTime(ts) {
+    var s = String(ts || "");
+    if (!s) return "—";
+    if (s.indexOf("T") > 0) s = s.replace("T", " ");
+    return s.length >= 19 ? s.slice(11, 19) : s;
+  }
+
+  function stateClass(value) {
+    var s = String(value || "").toLowerCase();
+    if (s === "ok" || s === "done" || s === "succeeded" || s === "active" || s === "pass") return "ok";
+    if (s === "failed" || s === "error" || s === "expired" || s === "bad") return "bad";
+    if (s === "blocked" || s === "needs_human" || s === "partial" || s === "warn" || s === "unavailable") return "warn";
+    if (s === "running" || s === "queued" || s === "claimed") return "active";
+    return "";
+  }
+
+  function jobColor(job) {
+    if (job && job.color) return job.color;
+    var id = String((job && job.id) || "");
+    var h = 0;
+    for (var i = 0; i < id.length; i++) h = ((h << 5) - h + id.charCodeAt(i)) | 0;
+    return JOB_COLORS[Math.abs(h) % JOB_COLORS.length];
+  }
+
+  function selectedJob() {
+    if (!state.data || !state.data.jobs) return null;
+    for (var i = 0; i < state.data.jobs.length; i++) {
+      if (state.data.jobs[i].id === state.selected) return state.data.jobs[i];
+    }
+    return null;
+  }
+
+  function nodeById(job, id) {
+    if (!job || !job.nodes) return null;
+    for (var i = 0; i < job.nodes.length; i++) {
+      if (job.nodes[i].id === id) return job.nodes[i];
+    }
+    return null;
+  }
+
+  function cssValue(value) { return String(value || "").replace(/[\r\n"\\]/g, ""); }
+
+  function maxSeq(job) {
+    var m = 0;
+    (job.nodes || []).forEach(function (n) { m = Math.max(m, Number(n.seq) || 0); });
+    return m;
+  }
+
+  // ── 数据轮询 ───────────────────────────────────────────
+  function startTimer() {
+    stopTimer();
+    state.timer = window.setInterval(poll, POLL_MS);
+  }
+
+  function stopTimer() {
+    if (state.timer) {
+      window.clearInterval(state.timer);
+      state.timer = 0;
+    }
+  }
+
+  async function poll() {
+    if (state.paused || state.demo || document.hidden) return;
+    try {
+      var headers = {};
+      if (state.etag) headers["If-None-Match"] = state.etag;
+      var res = await fetch("/api/obs", { cache: "no-store", headers: headers });
+      if (res.status === 304) {
+        setError("");
+        return;
+      }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state.etag = res.headers.get("ETag") || "";
+      applySnapshot(await res.json());
+      setError("");
+    } catch (err) {
+      setError("连接失败：" + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  function setError(msg) {
+    var line = $("err-line");
+    var live = $("live");
+    var text = $("live-text");
+    if (!line) return;
+    line.textContent = msg || "";
+    line.classList.toggle("show", !!msg);
+    if (msg) {
+      live.classList.add("error");
+      live.classList.remove("paused");
+      text.textContent = "ERROR";
+    } else {
+      live.classList.remove("error");
+      if (state.paused) {
+        live.classList.add("paused");
+        text.textContent = "PAUSED";
+      } else {
+        live.classList.remove("paused");
+        text.textContent = "LIVE";
+      }
+    }
+  }
+
+  function setLive() {
+    var live = $("live");
+    var text = $("live-text");
+    live.classList.remove("error");
+    if (state.paused) {
+      live.classList.add("paused");
+      text.textContent = "PAUSED";
+    } else {
+      live.classList.remove("paused");
+      text.textContent = "LIVE";
+    }
+  }
+
+  // ── 快照应用 ───────────────────────────────────────────
+  function applySnapshot(data) {
+    if (!data || typeof data !== "object") return;
+    var previousSelection = state.selected;
+    var selectedBefore = selectedJob();
+    var selectedOldMax = selectedBefore ? maxSeq(selectedBefore) : 0;
+    state.data = data;
+    state.demo = !!data.demo;
+
+    if (!state.selected || !data.jobs.some(function (j) { return j.id === state.selected; })) {
+      state.selected = data.jobs.length ? data.jobs[0].id : null;
+    }
+
+    var first = !state.initialized;
+    var freshByJob = [];
+    (data.jobs || []).forEach(function (job) {
+      var current = maxSeq(job);
+      var old = state.seen.get(job.id);
+      if (first || old === undefined) {
+        state.seen.set(job.id, current);
+      } else if (current > old) {
+        var fresh = (job.nodes || []).filter(function (n) { return Number(n.seq) > old; });
+        if (fresh.length) freshByJob.push({ job: job, nodes: fresh });
+        state.seen.set(job.id, current);
+      }
+    });
+
+    state.initialized = true;
+    var selectedJobNow = selectedJob();
+    var selectedNew = selectedJobNow && maxSeq(selectedJobNow) > selectedOldMax;
+    var selectionChanged = previousSelection !== state.selected;
+    renderAll(selectionChanged, selectedNew);
+    if (selectionChanged) state.centerPending = true;
+    if (state.centerPending) centerSelectedColumn();
+
+    if (!first && freshByJob.length) {
+      var mine = null;
+      for (var i = 0; i < freshByJob.length; i++) {
+        if (freshByJob[i].job.id === state.selected) mine = freshByJob[i];
+      }
+      if (mine) emitNewNodes(mine.job, mine.nodes);
+    }
+  }
+
+  function renderAll(selectionChanged, selectedNew) {
+    renderTopbar();
+    renderJobs();
+    renderChat(selectionChanged, selectedNew);
+    renderTree();
+    renderEvents();
+    renderSystem();
+    renderDemoFlag();
+    $("last-update").textContent = state.data && state.data.now ? state.data.now : "";
+    setLive();
+  }
+
+  function renderDemoFlag() {
+    var banner = $("demo-banner");
+    banner.classList.toggle("show", !!state.demo);
+    $("btn-demo").classList.toggle("on", !!state.demo);
+    var lightBtn = $("btn-lightfx");
+    lightBtn.hidden = !state.demo;
+    lightBtn.classList.toggle("on", !!state.demo && state.demoLight);
+  }
+
+  function renderTopbar() {
+    var data = state.data || {};
+    var health = data.health || {};
+    var jobs = data.jobs || [];
+    var runningRoles = 0;
+    jobs.forEach(function (job) {
+      (job.nodes || []).forEach(function (n) { if (n.running) runningRoles += 1; });
+    });
+    var tokens = health.tokens_today || {};
+    var queue = health.queue || {};
+    $("stat-active").textContent = fmtNum(health.running_jobs || 0);
+    $("stat-running").textContent = fmtNum(runningRoles);
+    $("stat-tokens").textContent = fmtTokens((Number(tokens.input) || 0) + (Number(tokens.output) || 0));
+    $("stat-tokens").title = "input " + fmtTokens(tokens.input) + " / output " + fmtTokens(tokens.output) + " / calls " + fmtNum(tokens.calls);
+    $("stat-human").textContent = fmtNum(health.needs_human || 0);
+    $("stat-queue").textContent = fmtNum(queue.human || 0) + "/" + fmtNum(queue.worker || 0);
+
+    var box = $("services");
+    clear(box);
+    (data.services || []).forEach(function (svc) {
+      var cls = "chip";
+      var stateText = String(svc.state || "inactive");
+      if (stateText === "active") cls += " active";
+      else if (stateText === "failed") cls += " bad";
+      else if (stateText === "activating" || stateText === "deactivating") cls += " warn";
+      else cls += " inactive";
+      var chip = el("span", cls);
+      chip.append(el("span", "dot"), el("span", "", String(svc.unit || "?")));
+      chip.append(el("span", "faint", stateText));
+      // 推进器两个都列并标出"该谁开"：只列一个的话，切换那天的双跑在顶栏
+      // 上完全看不见——两个 unit 都 active，但看不出来本应只有一个在开车。
+      if (svc.loop) {
+        chip.append(el("span", "faint", svc.expected ? "该开" : "备用"));
+      }
+      box.append(chip);
+    });
+    if (!data.services || !data.services.length) {
+      box.append(el("span", "chip inactive", "服务状态不可用"));
+    }
+    if (state.demo) {
+      box.append(el("span", "chip demo", "演示数据"));
+    }
+  }
+
+  function renderJobs() {
+    var data = state.data || {};
+    var list = $("jobs-list");
+    clear(list);
+    var jobs = data.jobs || [];
+    $("jobs-count").textContent = jobs.length ? jobs.length + " 个" : "";
+    if (!jobs.length) {
+      list.append(el("div", "empty", state.demo ? "演示数据为空" : "等待 v2 任务"));
+      return;
+    }
+    jobs.forEach(function (job) {
+      var btn = el("button", "job-item" + (job.id === state.selected ? " selected" : "")
+        + (String(job.state) === "needs_human" ? " needs-human" : ""));
+      btn.type = "button";
+      btn.style.setProperty("--job-color", jobColor(job));
+      btn.setAttribute("aria-label", "选择任务 " + String(job.goal || job.id));
+      var line = el("div", "job-line");
+      line.append(el("span", "job-goal", String(job.goal || "(无目标)")));
+      line.append(el("span", "badge " + stateClass(job.state), String(job.state || "?")));
+      btn.append(line);
+      btn.append(el("div", "job-id", String(job.id || "")));
+      var meta = el("div", "job-meta");
+      meta.append(el("span", "", (job.tier || "—") + " · " + (job.priority || "—")));
+      meta.append(el("span", "", "阶段 " + (job.stage || "—")));
+      meta.append(el("span", "", fmtElapsed(job.elapsed)));
+      var tok = job.tokens || {};
+      meta.append(el("span", "", "tok " + fmtTokens((Number(tok.input) || 0) + (Number(tok.output) || 0))));
+      if (job.attempts) meta.append(el("span", "", "尝试 " + fmtNum(job.attempts)));
+      btn.append(meta);
+      btn.addEventListener("click", function () { selectJob(job.id); });
+      list.append(btn);
+    });
+  }
+
+  function renderSystem() {
+    var box = $("system-panel");
+    clear(box);
+    var data = state.data || {};
+    var life = data.life || {};
+    var lifeState = life.state || {};
+    var loopState = life.loop || {};
+    var attempts = life.attempts || [];
+    var topics = data.topics || [];
+    var v1 = data.v1 || {};
+
+    function row(k, v) {
+      var r = el("div", "sys-row");
+      r.append(el("span", "sys-k", k));
+      r.append(el("span", "sys-v", v));
+      box.append(r);
+    }
+
+    row("生命", "cycles " + fmtNum(lifeState.cycles) + " · " + (loopState.stage || "—")
+      + " · 尝试 " + fmtNum(attempts.length));
+    if (attempts.length) {
+      var a = attempts[0];
+      row("最近", String(a.id || "?") + " · " + (a.state || "未知") + " · " + String(a.at || ""));
+    }
+    if (topics.length) {
+      row("topic", topics.slice(0, 5).map(function (t) {
+        var q = t.queue || {};
+        return String(t.topic || "?") + " h" + fmtNum(q.human) + " q" + fmtNum(q.queued);
+      }).join(" · "));
+    }
+    var q = v1.queue || {};
+    row("v1 队列", "human " + fmtNum(q.human) + " · worker " + fmtNum(q.worker)
+      + " · 完成 " + fmtNum((v1.tasks || {}).completed));
+  }
+
+  function selectJob(id) {
+    if (!id || state.selected === id) return;
+    state.selected = id;
+    if (!state.seen.has(id)) {
+      var job = selectedJob();
+      state.seen.set(id, job ? maxSeq(job) : 0);
+    }
+    state.centerPending = true;
+    renderJobs();
+    renderChat(true, false);
+    renderTree();
+    centerSelectedColumn();
+  }
+
+  // ── 中栏对话 ───────────────────────────────────────────
+  function renderChat(selectionChanged, selectedNew) {
+    var scroll = $("chat-scroll");
+    var oldTop = scroll.scrollTop;
+    var nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
+    var body = $("chat-body");
+    clear(body);
+    var job = selectedJob();
+    if (!job) {
+      $("chat-count").textContent = "";
+      body.append(el("div", "empty", state.demo ? "演示数据为空" : "等待 v2 任务"));
+      return;
+    }
+    $("chat-count").textContent = (job.nodes || []).length + " 条";
+    body.style.setProperty("--job-color", jobColor(job));
+
+    var head = el("div", "job-head");
+    head.append(el("h2", "", String(job.goal || "(无目标)")));
+    var meta = el("div", "meta");
+    meta.append(el("span", "badge " + stateClass(job.state), String(job.state || "?")));
+    meta.append(el("span", "", job.id || ""));
+    meta.append(el("span", "", (job.tier || "—") + " / " + (job.priority || "—")));
+    meta.append(el("span", "", "阶段 " + (job.stage || "—")));
+    meta.append(el("span", "", "耗时 " + fmtElapsed(job.elapsed)));
+    var tok = job.tokens || {};
+    meta.append(el("span", "", "tokens " + fmtTokens(tok.input) + "↓ " + fmtTokens(tok.output) + "↑"));
+    meta.append(el("span", "", "尝试 " + fmtNum(job.attempts)));
+    head.append(meta);
+    body.append(head);
+
+    var nodes = job.nodes || [];
+    if (!nodes.length) {
+      body.append(el("div", "empty", "该 job 还没有线程消息"));
+    }
+    nodes.forEach(function (node) {
+      body.append(bubbleFor(job, node));
+    });
+    if (job.delivery && Object.keys(job.delivery).length) {
+      body.append(deliveryCard(job));
+    }
+    if (selectionChanged || selectedNew || nearBottom) {
+      scroll.scrollTop = scroll.scrollHeight;
+    } else {
+      scroll.scrollTop = oldTop;
+    }
+  }
+
+  function bubbleFor(job, node) {
+    var bubble = el("article", "bubble " + (node.from === "pm" ? "right" : "left"));
+    bubble.tabIndex = 0;
+    bubble.setAttribute("role", "button");
+    bubble.setAttribute("aria-expanded", "false");
+    bubble.dataset.bubble = node.id;
+    bubble.style.setProperty("--job-color", jobColor(job));
+
+    var head = el("div", "bubble-head");
+    head.append(el("span", "route", String(node.from || "?") + " → " + String(node.to || "?")));
+    head.append(el("span", "badge " + stateClass(node.status), String(node.kind || "?") + " / " + String(node.status || "?")));
+    if (node.model || node.family) {
+      var chip = el("span", "model-chip", String(node.family || node.model));
+      chip.dataset.modelFor = node.id;
+      chip.title = String(node.model || node.family || "");
+      head.append(chip);
+    }
+    head.append(el("span", "seq", "#" + fmtNum(node.seq) + " · " + fmtTime(node.at)));
+    bubble.append(head);
+
+    var summary = el("p", "summary", String(node.summary || "(无摘要)"));
+    bubble.append(summary);
+
+    var subBits = [];
+    if (node.round) subBits.push("round " + node.round);
+    if (node.task) subBits.push("task " + node.task);
+    if (node.tokens) {
+      var t = node.tokens;
+      subBits.push("tok " + fmtTokens(t.input) + "↓ " + fmtTokens(t.output) + "↑");
+    }
+    if (node.has_session) subBits.push("session 已脱敏");
+    if (node.resume) subBits.push("resume");
+    if (node.truncated) subBits.push("截断");
+    if (subBits.length) bubble.append(el("div", "sub", subBits.join(" · ")));
+
+    if (node.evidence && node.evidence.length) {
+      var ev = el("div", "ev-chips");
+      node.evidence.forEach(function (x) {
+        var c = el("span", "ev-chip", String(x));
+        c.title = String(x);
+        ev.append(c);
+      });
+      bubble.append(ev);
+    }
+
+    var extras = extraPairs(node);
+    if (extras.length) {
+      var details = el("details", "box");
+      details.append(el("summary", "", "证据 / 未覆盖 / 阻塞 / 交接"));
+      details.append(pairsBox(extras));
+      bubble.append(details);
+    }
+
+    bubble.addEventListener("click", function (ev) {
+      if (ev.target.closest("details")) return;
+      var open = bubble.classList.toggle("expanded");
+      bubble.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    bubble.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        if (ev.target.closest("details")) return;
+        ev.preventDefault();
+        var open = bubble.classList.toggle("expanded");
+        bubble.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+    });
+    return bubble;
+  }
+
+  function extraPairs(node) {
+    var pairs = [];
+    if (node.uncovered) pairs.push(["未覆盖", node.uncovered]);
+    if (node.blockers && node.blockers.length) pairs.push(["阻塞", node.blockers.join("\n")]);
+    if (node.artifacts && node.artifacts.length) pairs.push(["产物", node.artifacts.join("\n")]);
+    if (node.next) pairs.push(["下一步", node.next]);
+    if (node.handoff) pairs.push(["交接", node.handoff]);
+    if (node.model) pairs.push(["模型", node.model]);
+    if (node.family) pairs.push(["家族", node.family]);
+    if (node.tokens) pairs.push(["tokens", "in " + fmtNum(node.tokens.input) + " / out " + fmtNum(node.tokens.output) + " / calls " + fmtNum(node.tokens.calls)]);
+    pairs.push(["会话", node.has_session ? "已脱敏（存在会话）" : "无"]);
+    pairs.push(["state", node.state || "info"]);
+    if (node.depth !== undefined) pairs.push(["depth/parent", String(node.depth) + " / " + String(node.parent || "—")]);
+    return pairs;
+  }
+
+  function pairsBox(pairs) {
+    var box = el("div");
+    pairs.forEach(function (p) {
+      var row = el("div", "kv");
+      row.append(el("span", "k", p[0]));
+      row.append(el("span", "v", p[1]));
+      box.append(row);
+    });
+    return box;
+  }
+
+  function deliveryCard(job) {
+    var d = job.delivery || {};
+    var card = el("div", "delivery-card");
+    card.style.setProperty("--job-color", jobColor(job));
+    card.append(el("div", "title", "交付 · " + String(d.state || job.state || "?")));
+    var meta = el("div", "meta");
+    if (d.tier) meta.append(el("span", "", "tier " + d.tier));
+    if (d.at) meta.append(el("span", "", String(d.at)));
+    if (d.tokens) {
+      var t = d.tokens;
+      meta.append(el("span", "", "tok " + fmtTokens(t.input) + "↓ " + fmtTokens(t.output) + "↑"));
+    }
+    if (d.commits && d.commits.length) meta.append(el("span", "", "commits " + d.commits.length));
+    card.append(meta);
+    if (d.reason) card.append(el("div", "muted", String(d.reason)));
+    var tasks = d.tasks || [];
+    if (tasks.length) {
+      var details = el("details", "box");
+      details.append(el("summary", "", "任务 " + tasks.length + " 项"));
+      var box = el("div");
+      tasks.forEach(function (t) {
+        var row = el("div", "kv");
+        row.append(el("span", "k", String(t.id || "?")));
+        row.append(el("span", "v", String(t.state || "?") + " · " + String(t.goal || "")));
+        box.append(row);
+      });
+      details.append(box);
+      card.append(details);
+    }
+    return card;
+  }
+
+  // ── 右栏工作树 ─────────────────────────────────────────
+  function renderTree() {
+    var scroll = $("tree-scroll");
+    var oldLeft = scroll.scrollLeft;
+    var oldTop = scroll.scrollTop;
+    var columns = $("tree-columns");
+    clear(columns);
+    var data = state.data || {};
+    var jobs = data.jobs || [];
+    var shown = state.focus && state.selected
+      ? jobs.filter(function (j) { return j.id === state.selected; })
+      : jobs;
+    $("tree-count").textContent = shown.length ? shown.length + " 列" : "";
+    if (!shown.length) {
+      columns.append(el("div", "empty", state.demo ? "演示数据为空" : "等待 v2 任务"));
+      return;
+    }
+    shown.forEach(function (job) { columns.append(treeColumn(job)); });
+    scroll.scrollLeft = oldLeft;
+    scroll.scrollTop = oldTop;
+  }
+
+  function treeColumn(job) {
+    var column = el("section", "tree-column" + (job.id === state.selected ? " selected" : ""));
+    column.dataset.column = job.id;
+    column.style.setProperty("--job-color", jobColor(job));
+
+    var head = el("div", "tree-col-head");
+    var meta = el("div", "meta");
+    meta.append(el("span", "swatch"), el("span", "", String(job.id || "")),
+      el("span", "badge " + stateClass(job.state), String(job.state || "?")));
+    head.append(meta);
+    head.append(el("div", "goal", String(job.goal || "(无目标)")));
+    column.append(head);
+
+    var nodes = job.nodes || [];
+    var step = 58;
+    var baseY = 12;
+    var deliveryGap = job.delivery && Object.keys(job.delivery).length ? 62 : 18;
+    var height = Math.max(180, baseY + nodes.length * step + deliveryGap + 10);
+    var width = 248;
+    var track = el("div", "tree-track");
+    track.style.height = height + "px";
+    track.style.width = width + "px";
+
+    var positions = {};
+    nodes.forEach(function (node, idx) {
+      var depth = Math.max(0, Math.min(3, Number(node.depth) || 0));
+      positions[node.id] = {
+        x: 12 + depth * 22,
+        y: baseY + idx * step
+      };
+    });
+
+    var svg = svgEl("svg", { "class": "tree-edges", width: width, height: height, viewBox: "0 0 " + width + " " + height });
+    var edges = job.edges || [];
+    var seenEdges = {};
+    edges.forEach(function (edge) {
+      var key = String(edge.from || "") + ">" + String(edge.to || "");
+      if (seenEdges[key]) return;
+      seenEdges[key] = true;
+      var a = positions[edge.from];
+      var b = positions[edge.to];
+      if (!a || !b) return;
+      var x1 = a.x + 8, y1 = a.y + 14, x2 = b.x + 8, y2 = b.y + 8;
+      var path = svgEl("path", {
+        d: "M " + x1 + " " + y1 + " C " + (x1 + 20) + " " + y1 + ", " + (x2 - 20) + " " + y2 + ", " + x2 + " " + y2,
+        fill: "none",
+        stroke: jobColor(job),
+        "stroke-width": "1.25",
+        "stroke-opacity": "0.55"
+      });
+      svg.append(path);
+    });
+    track.append(svg);
+
+    nodes.forEach(function (node, idx) {
+      var pos = positions[node.id];
+      var btn = el("button", "tree-node status-" + stateClass(node.status) + (node.running ? " running" : ""));
+      btn.type = "button";
+      btn.dataset.anchor = node.id;
+      btn.style.setProperty("--job-color", jobColor(job));
+      btn.style.left = pos.x + "px";
+      btn.style.top = pos.y + "px";
+      btn.setAttribute("aria-label", "节点 #" + node.seq + " " + node.from + " 到 " + node.to);
+      btn.append(el("span", "route", String(node.from || "?") + " → " + String(node.to || "?")));
+      var line2 = el("span", "line2");
+      line2.append(el("span", "kind", String(node.kind || "?") + "/" + String(node.status || "?")));
+      line2.append(document.createTextNode(" · " + String(node.summary || "").slice(0, 44)));
+      btn.append(line2);
+      if (node.running) {
+        var border = svgEl("svg", { "class": "light-running-border", "aria-hidden": "true" });
+        border.append(svgEl("rect", { x: "0", y: "0", width: "100%", height: "100%", rx: "6" }));
+        btn.append(border);
+      }
+      btn.addEventListener("click", function () {
+        selectJob(job.id);
+        openNodeDrawer(job, node);
+      });
+      track.append(btn);
+    });
+
+    if (job.delivery && Object.keys(job.delivery).length) {
+      var d = job.delivery;
+      var card = el("button", "tree-delivery");
+      card.type = "button";
+      card.style.left = "12px";
+      card.style.top = (baseY + nodes.length * step) + "px";
+      card.append(el("span", "route", "交付 · " + String(d.state || "?")));
+      var dc = d.tasks && d.tasks.length ? "任务 " + d.tasks.length + " · " : "";
+      card.append(el("span", "line2", dc + String(d.reason || d.at || "")));
+      card.addEventListener("click", function () {
+        selectJob(job.id);
+        openDeliveryDrawer(job);
+      });
+      track.append(card);
+    }
+    column.append(track);
+    return column;
+  }
+
+  function centerSelectedColumn() {
+    var scroll = $("tree-scroll");
+    var column = scroll.querySelector(".tree-column.selected");
+    if (!column) return;
+    var target = column.offsetLeft - Math.max(0, (scroll.clientWidth - column.offsetWidth) / 2);
+    scroll.scrollLeft = Math.max(0, target);
+    state.centerPending = false;
+  }
+
+  function emitNewNodes(job, nodes) {
+    if (!state.light || !nodes.length) return;
+    var batch = nodes.length > 12 ? nodes.slice(-12) : nodes;
+    window.requestAnimationFrame(function () {
+      batch.forEach(function (node) {
+        var key = job.id + ":" + node.seq;
+        if (state.flown.has(key)) return;
+        var target = document.querySelector('[data-anchor="' + cssValue(node.id) + '"]');
+        var source = document.querySelector('[data-model-for="' + cssValue(node.id) + '"]')
+          || document.querySelector('[data-bubble="' + cssValue(node.id) + '"]');
+        if (!target || !source) return;
+        state.flown.add(key);
+        try {
+          target.scrollIntoView({ block: "nearest", inline: "nearest" });
+          state.light.emit({
+            id: "evt-" + job.id + "-" + node.seq,
+            source: source,
+            target: target,
+            color: jobColor(job),
+            duration: 1200
+          });
+        } catch (err) {
+          // 锚点消失/重复事件不应影响看板。
+        }
+      });
+    });
+  }
+
+  // ── 演示光效 ───────────────────────────────────────────
+  // 演示数据没有新 seq，光效不会自己出现；这里每 1.8–2.2s 主动挑一个
+  // 演示节点，从模型 chip/气泡发一条同色光线到对应树节点。真实模式仍只由
+  // emitNewNodes 在**新** seq 时发射，互不影响。
+  function demoNodeVisible(node) {
+    if (!node || !node.isConnected) return false;
+    if (typeof node.getClientRects === "function" && !node.getClientRects().length) return false;
+    var box = node.getBoundingClientRect();
+    if (!(box.width > 0 && box.height > 0)) return false;
+    return box.bottom > 0 && box.right > 0 &&
+      box.top < window.innerHeight && box.left < window.innerWidth;
+  }
+
+  function demoAnchorPair(nodeId) {
+    var key = cssValue(nodeId);
+    var target = document.querySelector('[data-anchor="' + key + '"]');
+    var source = document.querySelector('[data-model-for="' + key + '"]')
+      || document.querySelector('[data-bubble="' + key + '"]');
+    if (!demoNodeVisible(target) || !demoNodeVisible(source)) return null;
+    return { source: source, target: target };
+  }
+
+  function demoNodeColor(source) {
+    var color = "";
+    try {
+      color = window.getComputedStyle(source).getPropertyValue("--job-color").trim();
+    } catch (err) {
+      color = "";
+    }
+    return color || JOB_COLORS[0];
+  }
+
+  function demoLightTick() {
+    if (!state.demo || state.paused || document.hidden || !state.demoLight || !state.light) return;
+    var nodes = document.querySelectorAll("[data-model-for], [data-bubble]");
+    var ids = [];
+    var seen = {};
+    for (var i = 0; i < nodes.length; i += 1) {
+      var id = nodes[i].dataset.modelFor || nodes[i].dataset.bubble || "";
+      if (!id || seen[id]) continue;
+      seen[id] = true;
+      if (demoAnchorPair(id)) ids.push(id);
+    }
+    if (!ids.length) return; // 锚点还没渲染/已滚出视口：本轮跳过，不报错。
+    var pick = ids[Math.floor(Math.random() * ids.length)];
+    var pair = demoAnchorPair(pick);
+    if (!pair) return;
+    try {
+      var handle = state.light.emit({
+        id: "demo-" + state.demoLightRound + "-" + (state.demoLightSeq += 1),
+        source: pair.source,
+        target: pair.target,
+        color: demoNodeColor(pair.source),
+        duration: 1400
+      });
+      state.demoLightFlights.push(handle);
+      if (state.demoLightFlights.length > 8) state.demoLightFlights.shift().cancel();
+    } catch (err) {
+      // 演示失败不能影响看板。
+    }
+  }
+
+  function stopDemoLight() {
+    if (state.demoLightTimer) {
+      window.clearInterval(state.demoLightTimer);
+      state.demoLightTimer = 0;
+    }
+    state.demoLightFlights.forEach(function (handle) {
+      try { handle.cancel(); } catch (err) { /* 已落地 */ }
+    });
+    state.demoLightFlights = [];
+  }
+
+  function startDemoLight() {
+    stopDemoLight();
+    if (!state.demo || state.paused || document.hidden || !state.demoLight || !state.light) return;
+    state.demoLightRound += 1;
+    // 每轮固定一个 1.8–2.2s 的间隔；先立即示范一条，便于一眼看到效果。
+    var period = 1800 + Math.floor(Math.random() * 401);
+    demoLightTick();
+    state.demoLightTimer = window.setInterval(demoLightTick, period);
+  }
+
+  // ── 活动条 ─────────────────────────────────────────────
+  function renderEvents() {
+    var feed = $("event-feed");
+    clear(feed);
+    var events = (state.data && state.data.events) || [];
+    var shown = events.slice(0, 12);
+    if (!shown.length) {
+      feed.append(el("span", "ev", "暂无事件"));
+      return;
+    }
+    shown.forEach(function (ev) {
+      var item = el("span", "ev");
+      item.append(el("b", "", String(ev.source || "?")));
+      item.append(document.createTextNode(String(ev.text || "")));
+      item.title = String(ev.ts || "") + " · " + String(ev.job || "") + " " + String(ev.topic || "");
+      feed.append(item);
+    });
+  }
+
+  // ── 抽屉 ───────────────────────────────────────────────
+  function openNodeDrawer(job, node) {
+    state.drawer = { type: "node", job: job, node: node };
+    $("drawer-title").textContent = "节点 #" + fmtNum(node.seq) + " · " + String(node.from || "?") + " → " + String(node.to || "?");
+    var body = $("drawer-body");
+    clear(body);
+    body.append(el("div", "summary-full", String(node.summary || "(无摘要)")));
+    body.append(pairsBox([
+      ["job", job.id],
+      ["目标", job.goal || ""],
+      ["at", node.at || ""],
+      ["kind/status", String(node.kind || "?") + " / " + String(node.status || "?")],
+      ["round/task", String(node.round || 0) + " / " + String(node.task || "—")],
+      ["depth/parent", String(node.depth) + " / " + String(node.parent || "—")],
+      ["running", node.running ? "是" : "否"],
+      ["model", node.model || "—"],
+      ["family", node.family || "—"],
+      ["tokens", "in " + fmtNum(node.tokens && node.tokens.input) + " / out " + fmtNum(node.tokens && node.tokens.output) + " / calls " + fmtNum(node.tokens && node.tokens.calls)],
+      ["会话", node.has_session ? "已脱敏（存在会话）" : "无"],
+      ["resume", node.resume ? "是" : "否"],
+      ["truncated", node.truncated ? "是" : "否"],
+      ["handoff", node.handoff || "—"]
+    ]));
+    listBlock(body, "证据", node.evidence);
+    block(body, "未覆盖", node.uncovered);
+    listBlock(body, "阻塞", node.blockers);
+    listBlock(body, "产物", node.artifacts);
+    block(body, "下一步", node.next);
+    $("drawer").hidden = false;
+    $("drawer-close").focus();
+  }
+
+  function openDeliveryDrawer(job) {
+    state.drawer = { type: "delivery", job: job, node: null };
+    var d = job.delivery || {};
+    $("drawer-title").textContent = "交付 · " + String(job.goal || job.id);
+    var body = $("drawer-body");
+    clear(body);
+    body.append(el("div", "summary-full", String(d.reason || "（无交付说明）")));
+    body.append(pairsBox([
+      ["job", job.id],
+      ["state", d.state || "—"],
+      ["tier", d.tier || "—"],
+      ["at", d.at || "—"],
+      ["partial", d.partial ? "是" : "否"],
+      ["tokens", d.tokens ? ("in " + fmtNum(d.tokens.input) + " / out " + fmtNum(d.tokens.output) + " / calls " + fmtNum(d.tokens.calls)) : "—"],
+      ["commits", (d.commits || []).join(", ") || "—"]
+    ]));
+    var tasks = d.tasks || [];
+    if (tasks.length) {
+      body.append(el("h3", "", "任务"));
+      var ul = el("ul");
+      tasks.forEach(function (t) {
+        ul.append(el("li", "", String(t.id || "?") + " · " + String(t.state || "?") + " · " + String(t.goal || "")));
+      });
+      body.append(ul);
+    }
+    listBlock(body, "证据", d.evidence);
+    $("drawer").hidden = false;
+    $("drawer-close").focus();
+  }
+
+  function block(parent, title, text) {
+    if (!text) return;
+    parent.append(el("h3", "", title));
+    parent.append(el("div", "summary-full", String(text)));
+  }
+
+  function listBlock(parent, title, items) {
+    if (!items || !items.length) return;
+    parent.append(el("h3", "", title));
+    var ul = el("ul");
+    items.forEach(function (x) { ul.append(el("li", "", String(x))); });
+    parent.append(ul);
+  }
+
+  function closeDrawer() {
+    $("drawer").hidden = true;
+    state.drawer = null;
+  }
+
+  // ── 演示数据 ───────────────────────────────────────────
+  function demoNode(jobId, seq, from, to, kind, status, summary, extra) {
+    var e = extra || {};
+    return {
+      seq: seq,
+      id: jobId + ":" + seq,
+      at: "2026-11-01T12:00:" + String(seq).padStart(2, "0"),
+      from: from,
+      to: to,
+      kind: kind,
+      status: status,
+      round: e.round || 1,
+      task: e.task || "t-demo",
+      summary: summary,
+      evidence: e.evidence || [],
+      uncovered: e.uncovered || "",
+      blockers: e.blockers || [],
+      artifacts: e.artifacts || [],
+      next: e.next || "",
+      session_id: "",
+      has_session: !!e.has_session,
+      model: e.model || "",
+      family: e.family || "",
+      tokens: e.tokens || { input: 0, output: 0, calls: 0 },
+      resume: false,
+      handoff: e.handoff || "",
+      truncated: false,
+      parent: e.parent || null,
+      depth: e.depth === undefined ? 1 : e.depth,
+      running: !!e.running
+    };
+  }
+
+  function demoJobs() {
+    var jobs = [];
+    var single = "demo-single";
+    var singleNodes = [
+      demoNode(single, 1, "pm", "planner", "dispatch", "info", "拆解目标：读设计稿，产出 3 条候选改法。", { depth: 1, model: "planner-a", family: "A", tokens: { input: 1200, output: 340, calls: 1 } }),
+      demoNode(single, 2, "planner", "pm", "report", "ok", "已给出 3 条改法，推荐第二条；证据：docs/plan.md。", { depth: 2, parent: single + ":1", model: "planner-a", family: "A", has_session: true, tokens: { input: 1800, output: 520, calls: 2 }, evidence: ["docs/plan.md:12"] }),
+      demoNode(single, 3, "pm", "human", "decision", "ok", "交付 1/1 成功；等待验收。", { depth: 0, parent: single + ":2", tokens: { input: 0, output: 0, calls: 0 } })
+    ];
+    jobs.push({
+      id: single, goal: "单线：补一段 README 用法说明", tier: "T1", priority: "P2",
+      state: "done", stage: "done", topic: "demo", created_at: "2026-11-01 11:50:00",
+      started_at: "2026-11-01 11:50:02", finished_at: "2026-11-01 11:56:00", elapsed: 358,
+      attempts: 1, pid: 0, color: JOB_COLORS[0], tokens: { input: 3000, output: 860, calls: 3 },
+      nodes: singleNodes, edges: [
+        { from: single + ":1", to: single + ":2" },
+        { from: single + ":2", to: single + ":3" }
+      ],
+      delivery: { state: "done", tier: "T1", at: "2026-11-01 11:56:00", tasks: [{ id: "t1", state: "succeeded", goal: "README 用法说明" }], tokens: { input: 3000, output: 860, calls: 3 }, commits: ["demo0f01"], evidence: ["docs/README.md:40"] }
+    });
+
+    var fork = "demo-fork";
+    var forkNodes = [
+      demoNode(fork, 1, "pm", "planner", "dispatch", "info", "规划实现与审查两条路径。", { depth: 1, model: "planner-b", family: "B", tokens: { input: 900, output: 210, calls: 1 } }),
+      demoNode(fork, 2, "planner", "pm", "report", "ok", "计划：先改代码，再独立审查。", { depth: 2, parent: fork + ":1", model: "planner-b", family: "B", tokens: { input: 1300, output: 330, calls: 1 } }),
+      demoNode(fork, 3, "pm", "executor", "dispatch", "info", "在 worktree 实现改动，保留证据。", { depth: 1, parent: fork + ":1", model: "exec-c", family: "C", tokens: { input: 600, output: 90, calls: 1 } }),
+      demoNode(fork, 4, "pm", "auditor", "dispatch", "info", "独立审查：只读，验证边界与回滚。", { depth: 1, parent: fork + ":1", model: "audit-d", family: "D", tokens: { input: 500, output: 70, calls: 1 } }),
+      demoNode(fork, 5, "executor", "pm", "report", "ok", "改动完成：2 个文件，未跟踪文件已纳入保护。", { depth: 2, parent: fork + ":3", model: "exec-c", family: "C", has_session: true, tokens: { input: 2600, output: 720, calls: 2 }, evidence: ["scripts/x.py:88", "tests/test-x.py:12"] }),
+      demoNode(fork, 6, "auditor", "pm", "report", "ok", "审查通过；残余风险：TOCTOU 已在文档记录。", { depth: 2, parent: fork + ":4", model: "audit-d", family: "D", has_session: true, running: true, tokens: { input: 3100, output: 640, calls: 2 }, evidence: ["review: P1=0"] })
+    ];
+    jobs.push({
+      id: fork, goal: "分叉：并行实现 + 盲审", tier: "T1", priority: "P1",
+      state: "running", stage: "audit", topic: "demo", created_at: "2026-11-01 11:58:00",
+      started_at: "2026-11-01 11:58:03", finished_at: "", elapsed: 122,
+      attempts: 1, pid: 4242, color: JOB_COLORS[1], tokens: { input: 9000, output: 2060, calls: 8 },
+      nodes: forkNodes, edges: [
+        { from: fork + ":1", to: fork + ":2" },
+        { from: fork + ":1", to: fork + ":3" },
+        { from: fork + ":1", to: fork + ":4" },
+        { from: fork + ":3", to: fork + ":5" },
+        { from: fork + ":4", to: fork + ":6" }
+      ],
+      delivery: {}
+    });
+
+    var merge = "demo-merge";
+    var mergeNodes = [
+      demoNode(merge, 1, "pm", "executor", "dispatch", "info", "实现修复并跑定向测试。", { depth: 1, model: "exec-c", family: "C", tokens: { input: 800, output: 120, calls: 1 } }),
+      demoNode(merge, 2, "pm", "tester", "dispatch", "info", "独立跑测试脚本，不允许自证。", { depth: 1, parent: merge + ":1", model: "test-e", family: "E", tokens: { input: 500, output: 60, calls: 1 } }),
+      demoNode(merge, 3, "executor", "pm", "report", "ok", "实现完成，定向测试通过。", { depth: 2, parent: merge + ":1", model: "exec-c", family: "C", has_session: true, tokens: { input: 2400, output: 610, calls: 2 }, evidence: ["tests/test-obs.py:1"] }),
+      demoNode(merge, 4, "tester", "pm", "report", "blocked", "部分用例失败：2 个断言不满足，需要人工确认。", { depth: 2, parent: merge + ":2", model: "test-e", family: "E", has_session: true, tokens: { input: 1500, output: 280, calls: 2 }, blockers: ["test-obs.py::parent 规则 2 条失败"], uncovered: "未覆盖移动端布局" }),
+      demoNode(merge, 5, "pm", "human", "decision", "blocked", "交付 1/2 成功；已置 needs_human。", { depth: 0, parent: merge + ":4", tokens: { input: 0, output: 0, calls: 0 } })
+    ];
+    jobs.push({
+      id: merge, goal: "合并：修复失败用例，等待人工处置", tier: "T2", priority: "P0",
+      state: "needs_human", stage: "needs_human", topic: "demo", created_at: "2026-11-01 11:40:00",
+      started_at: "2026-11-01 11:40:05", finished_at: "2026-11-01 11:48:10", elapsed: 485,
+      attempts: 2, pid: 0, color: JOB_COLORS[4], tokens: { input: 5200, output: 1070, calls: 6 },
+      nodes: mergeNodes, edges: [
+        { from: merge + ":1", to: merge + ":3" },
+        { from: merge + ":2", to: merge + ":4" },
+        { from: merge + ":3", to: merge + ":5" },
+        { from: merge + ":4", to: merge + ":5" }
+      ],
+      delivery: { state: "partial", partial: true, tier: "T2", at: "2026-11-01 11:48:10", reason: "2 个断言失败，需人工确认", tasks: [{ id: "t1", state: "succeeded", goal: "修复" }, { id: "t2", state: "failed", goal: "回归" }], tokens: { input: 5200, output: 1070, calls: 6 }, commits: ["demo0f02"], evidence: ["tests/test-obs.py:200"] }
+    });
+    return jobs;
+  }
+
+  function demoSnapshot() {
+    var jobs = demoJobs();
+    jobs.sort(function (a, b) {
+      function tier(j) { return j.state === "needs_human" ? 0 : (j.state === "running" || j.state === "queued" ? 1 : 2); }
+      return tier(a) - tier(b);
+    });
+    var events = [];
+    jobs.forEach(function (job) {
+      (job.nodes || []).forEach(function (n) {
+        events.push({
+          ts: n.at,
+          source: "team",
+          job: job.id,
+          topic: job.topic,
+          kind: n.kind + "/" + n.status,
+          text: n.from + "→" + n.to + " " + n.summary
+        });
+      });
+    });
+    events.push({ ts: "2026-11-01 11:59:00", source: "life", job: "", topic: "", kind: "reject", text: "life 尝试 20261101-115900 · reject" });
+    events.push({ ts: "2026-11-01 11:59:10", source: "queue", job: "", topic: "", kind: "message", text: "bridge→human 演示回执" });
+    return {
+      now: "2026-11-01 12:00:00",
+      services: [
+        // 推进器两个都列：真快照就是这么给的（`loop`/`expected` 两个标记），
+        // 演示数据少一个引擎的话，切过去那天页面会显示"没装"这种误导形状。
+        { unit: "agent-conductor", state: "active", loop: true, expected: true },
+        { unit: "agent-flow", state: "inactive", loop: true, expected: false },
+        { unit: "agent-supervisor", state: "active" },
+        { unit: "hermes-gateway", state: "active" },
+        { unit: "hermes-dashboard", state: "active" },
+        { unit: "agent-bridge.path", state: "active" },
+        { unit: "agent-dashboard", state: "active" }
+      ],
+      health: {
+        running_jobs: 1,
+        needs_human: 1,
+        queue: { human: 2, worker: 3 },
+        tokens_today: { input: 125000, output: 23000, calls: 88 }
+      },
+      jobs: jobs,
+      topics: [{ topic: "demo", delivery: jobs[0].delivery, queue: { human: 2, queued: 1 } }],
+      life: {
+        state: { cycles: 12, last_run: "2026-11-01 11:59:00", last_integrated_at: "2026-11-01 11:20:00", muted: false, integrated: [] },
+        loop: { stage: "idle", done: 30, fails: 0, at: "2026-11-01 11:59:30" },
+        attempts: [{ id: "20261101-115900", state: "reject", at: "2026-11-01 11:59:00" }]
+      },
+      v1: {
+        queue: { human: 2, worker: 3 },
+        tasks: { completed: 30 },
+        messages: [{ ts: "2026-11-01T11:59:10", from: "team", to: "human", content: "演示回执", ts_epoch: 0 }]
+      },
+      events: events,
+      demo: true
+    };
+  }
+
+  // ── 控制 / 生命周期 ────────────────────────────────────
+  function setDemo(on) {
+    state.demo = !!on;
+    stopDemoLight();
+    state.etag = "";
+    state.initialized = false;
+    state.seen.clear();
+    state.flown.clear();
+    state.selected = null;
+    state.lastSelected = null;
+    var url = new URL(window.location.href);
+    if (on) url.searchParams.set("demo", "1");
+    else url.searchParams.delete("demo");
+    window.history.replaceState(null, "", url.toString());
+    if (on) {
+      stopTimer();
+      applySnapshot(demoSnapshot());
+      startDemoLight();
+    } else {
+      state.data = null;
+      $("chat-body").replaceChildren();
+      $("tree-columns").replaceChildren();
+      $("jobs-list").replaceChildren();
+      startTimer();
+      poll();
+    }
+    renderDemoFlag();
+  }
+
+  function togglePause() {
+    state.paused = !state.paused;
+    $("btn-pause").textContent = state.paused ? "继续" : "暂停";
+    $("btn-pause").classList.toggle("on", state.paused);
+    if (state.light) {
+      if (state.paused) state.light.pause();
+      else state.light.resume();
+    }
+    if (state.paused) stopDemoLight();
+    else startDemoLight();
+    setLive();
+    if (!state.paused) poll();
+  }
+
+  function toggleFocus() {
+    state.focus = !state.focus;
+    $("btn-focus").textContent = state.focus ? "全部" : "聚焦";
+    $("btn-focus").classList.toggle("on", state.focus);
+    renderTree();
+    if (state.focus) {
+      state.centerPending = true;
+      centerSelectedColumn();
+    }
+  }
+
+  function onVisibility() {
+    if (document.hidden) {
+      stopDemoLight();
+      if (state.light) state.light.pause();
+      return;
+    }
+    if (state.light) state.light.resume();
+    if (state.demo) startDemoLight();
+    else if (!state.paused) poll();
+  }
+
+  function init() {
+    state.demo = new URLSearchParams(window.location.search).get("demo") === "1";
+    state.reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (window.LancerLight && window.LancerLight.createLightLayer) {
+      try {
+        state.light = window.LancerLight.createLightLayer(document.body);
+      } catch (err) {
+        state.light = null;
+      }
+    }
+    $("btn-pause").addEventListener("click", togglePause);
+    $("btn-refresh").addEventListener("click", function () {
+      if (state.demo) {
+        applySnapshot(demoSnapshot());
+        startDemoLight();
+      } else poll();
+    });
+    $("btn-demo").addEventListener("click", function () { setDemo(!state.demo); });
+    $("btn-lightfx").addEventListener("click", function () {
+      state.demoLight = !state.demoLight;
+      if (state.demoLight) startDemoLight();
+      else stopDemoLight();
+      renderDemoFlag();
+    });
+    $("btn-focus").addEventListener("click", toggleFocus);
+    $("drawer-close").addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") closeDrawer();
+    });
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("beforeunload", function () {
+      stopDemoLight();
+      stopTimer();
+      if (state.light) state.light.destroy();
+    });
+    if (state.demo) {
+      applySnapshot(demoSnapshot());
+      startDemoLight();
+    } else {
+      startTimer();
+      poll();
+    }
+    renderDemoFlag();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+</script>
+<script>
+/* 限额面板 + 折叠层。独立一个 IIFE：不碰上面主看板的 state，也不依赖它的渲染时机。 */
+(function () {
+  "use strict";
+
+  // "外部接入"排在最后：这两行管的是**外人**能不能往系统里写，不是自用节流。
+  var GROUP_ORDER = ["每日额度", "冷却与间隔", "循环节律", "时间预算", "模型选择", "并发与深度", "外部接入"];
+  var OPEN_BY_DEFAULT = { "每日额度": true, "并发与深度": true };
+  var STAGE_CN = {
+    budget: "被额度挡住", idle: "空闲", deferred: "让路", sleep: "休眠中",
+    running: "在跑", infra: "上游故障", manual: "待人工", project: "项目",
+    integrate: "落地", audit: "审计", propose: "提案", implement: "实现", observe: "观察"
+  };
+
+  var data = null, pollTimer = null, saveSeq = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+
+  function fmtVal(row) {
+    var v = row.value;
+    if (row.bool) return v ? "开" : "关";
+    if (v === 0 && /per_day|every|backlog/.test(row.path)) return "不限量";
+    return v + (row.unit ? " " + row.unit : "");
+  }
+
+  function post(body, done) {
+    fetch("/api/limits", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = JSON.parse(t); } catch (e) { j = { ok: false, error: t }; }
+        done(r.ok && j && j.ok !== false, j);
+      });
+    }).catch(function (e) { done(false, { error: String(e) }); });
+  }
+
+  function status(msg, bad) {
+    var s = $("lim-status");
+    s.textContent = msg;
+    s.style.color = bad ? "#ff8f8f" : "var(--faint)";
+  }
+
+  function usageBlock() {
+    var u = (data && data.usage) || {}, l = (data && data.ledger) || {};
+    var wrap = el("div", "lim-usage");
+    var cells = [
+      ["今日尝试", u.attempts_today, "轮"],
+      ["今日落地", u.integrations_today, "次"],
+      ["模型调用", l.today, "次"],
+      ["推进器", STAGE_CN[u.stage] || u.stage || "–", ""]
+    ];
+    cells.forEach(function (c) {
+      var box = el("div", "u");
+      box.appendChild(el("div", "k", c[0]));
+      box.appendChild(el("div", "v", (c[1] === undefined || c[1] === null) ? "–" : c[1] + (c[2] ? " " + c[2] : "")));
+      wrap.appendChild(box);
+    });
+    // 数据读不懂时不能让数字假装干净：这两个计数只在非 0 时出现，
+    // 因为「0 条坏数据」是噪声，而「有 N 条读不懂」意味着上面那几个数
+    // 可能比真实值少——判断额度用没用完正是用它，必须标出来。
+    var bad = (l.bad_rows || 0) + (data.audit_bad_lines || 0);
+    if (bad > 0) {
+      wrap.appendChild(el("div", "lim-note",
+        "⚠ 有 " + bad + " 条记录读不懂（账本 " + (l.bad_rows || 0) +
+        " / 改动记录 " + (data.audit_bad_lines || 0) + "）——上面的数可能偏低"));
+    }
+    return wrap;
+  }
+
+  function presetBlock() {
+    var wrap = el("div", "lim-presets");
+    wrap.appendChild(el("span", "lim-note", "一键预设"));
+    var rows = (data && data.preset_rows) || ((data && data.schema) || []).length || 0;
+    var cov = (data && data.preset_coverage) || {};
+    var ex = (data && data.preset_exempt) || [];
+    var exNames = ex.map(function (e) { return e.label; }).join("、");
+    // 后端还没重启、拿不到覆盖数的时候，宁可只说"换成这一组值"，
+    // 也不要显示一个现编的 0/0 —— 那正是本面板反复在治的"看起来改了"。
+    function cover(n) {
+      var c = cov[n];
+      return (rows && c) ? "覆盖面板 " + c + "/" + rows + " 行" : "整套换成这一组值";
+    }
+    Object.keys((data && data.presets) || {}).forEach(function (name) {
+      var b = el("button", "btn" + (data.mode === name ? " on" : ""), {
+        unrestricted: "不限量", balanced: "均衡", quiet: "安静"
+      }[name] || name);
+      b.type = "button";
+      b.title = data.presets[name] + "\n\n" + cover(name) +
+        (exNames ? "；唯一不跟着动的：" + exNames +
+          "\n（" + ex.map(function (e) { return e.label + "：" + e.why; }).join("；") + "）"
+          : "");
+      b.addEventListener("click", function () {
+        if (!window.confirm("整套切到「" + b.textContent + "」？\n\n" +
+            cover(name) + "。" +
+            (exNames ? "\n不跟着切换的只有：" + exNames + "。" : "") +
+            "\n\n" + data.presets[name])) return;
+        status("切换中…");
+        post({ preset: name }, function (ok, res) {
+          status(ok ? "已切换：" + cover(name) + "，下一轮生效"
+                    : "切换失败：" + (res && res.error));
+          if (ok) load();
+        });
+      });
+      wrap.appendChild(b);
+    });
+    return wrap;
+  }
+
+  function rowBlock(row) {
+    var line = el("div", "lim-row" + (row.path === "models.free_only" ? " danger" : ""));
+    var name = el("div", "name");
+    name.appendChild(el("b", null, row.label));
+    if (row.help) name.appendChild(el("span", "help", row.help));
+    line.appendChild(name);
+
+    var control = el("div");
+    if (row.list) {
+      // 阶梯：一列数，滑块表达不了。逗号分隔，失焦即存。
+      var txt = document.createElement("input");
+      txt.type = "text";
+      txt.className = "lim-list";
+      txt.value = (row.value || []).join(", ");
+      txt.title = "逗号分隔的秒数阶梯（每级 " + row.list_min + "–" + row.list_max + "）";
+      txt.addEventListener("change", function () { save(row.path, txt.value); });
+      control.appendChild(txt);
+      control.appendChild(el("div", "num", (row.value || []).join(" → ") + " 秒"));
+    } else if (row.bool) {
+      var sw = el("label", "lim-switch");
+      var inp = document.createElement("input");
+      inp.type = "checkbox";
+      inp.checked = !!row.value;
+      var track = el("span", "track"), knob = el("span", "knob");
+      sw.appendChild(inp); sw.appendChild(track); sw.appendChild(knob);
+      control.appendChild(sw);
+      inp.addEventListener("change", function () { save(row.path, inp.checked); });
+    } else if (row.min !== null && row.max !== null) {
+      var frag = document.createDocumentFragment();
+      var range = document.createElement("input");
+      range.type = "range";
+      range.min = String(row.min); range.max = String(row.max);
+      range.step = (row.max - row.min) > 40 ? "1" : "0.5";
+      range.value = String(row.value);
+      var num = document.createElement("input");
+      num.type = "number";
+      num.min = String(row.min); num.max = String(row.max);
+      num.step = range.step; num.value = String(row.value);
+      range.addEventListener("input", function () { num.value = range.value; queue(row.path, range.value); });
+      num.addEventListener("change", function () { range.value = num.value; save(row.path, num.value); });
+      frag.appendChild(range); frag.appendChild(num);
+      control.style.display = "grid";
+      control.style.gridTemplateColumns = "1fr 74px";
+      control.style.gap = "6px";
+      control.appendChild(frag);
+    } else {
+      control.appendChild(el("span", "num", fmtVal(row)));
+    }
+    line.appendChild(control);
+    line.appendChild(el("div", "num", fmtVal(row)));
+    return line;
+  }
+
+  var pending = {};
+  function queue(path, v) { pending[path] = v; }
+  function save(path, v) {
+    var seq = ++saveSeq;
+    status("保存中…");
+    post({ path: path, value: v }, function (ok, res) {
+      if (ok) {
+        status("已保存 " + path + " → " + (res.value === 0 ? "不限量" : res.value) + "（下一轮生效）");
+        if (seq >= saveSeq) load(true);
+      } else {
+        status("被拒绝：" + (res && res.error), true);
+        load(true);
+      }
+    });
+  }
+
+  function hermesBlock() {
+    // 面板说 150，Hermes 配置里还是 40 —— 那滑块就是假的。这一栏专门用来戳穿它。
+    var ht = (data && data.hermes_turns) || {};
+    var want = {};
+    (data.schema || []).forEach(function (r) { want[r.path] = r.value; });
+    var pairs = [
+      ["主配置 agent.max_turns", (ht.main || {})["agent.max_turns"], want["turns.agent_max_turns"]],
+      ["life 角色 max_turns", (ht.life || {})["agent.max_turns"], want["turns.life_profile_max_turns"]],
+      ["worker 角色 max_turns", (ht.worker || {})["agent.max_turns"], want["turns.worker_profile_max_turns"]],
+      ["manager 角色 max_turns", (ht.manager || {})["agent.max_turns"], want["turns.manager_profile_max_turns"]],
+      ["子 agent 并发", (ht.main || {})["delegation.max_concurrent_children"], want["turns.max_concurrent_children"]],
+      ["委派最大迭代", (ht.main || {})["delegation.max_iterations"], want["turns.delegation_max_iterations"]]
+    ];
+    var d = el("details", "lim-group");
+    var bad = pairs.filter(function (p) { return p[1] !== undefined && p[2] !== undefined && Number(p[1]) !== Number(p[2]); }).length;
+    d.appendChild(el("summary", null, "已落到 Hermes · " + (bad ? bad + " 项不一致" : "全部一致")));
+    var box = el("div", "lim-rows");
+    pairs.forEach(function (p) {
+      var row = el("div", "lim-note");
+      var okv = p[1] === undefined ? "?" : p[1];
+      row.textContent = p[0] + "：Hermes " + okv + " / 面板 " + (p[2] === undefined ? "?" : p[2]) +
+        (String(okv) === String(p[2]) ? " ✓" : " ✗");
+      if (String(okv) !== String(p[2])) row.style.color = "#ffcc66";
+      box.appendChild(row);
+    });
+    box.appendChild(el("div", "lim-note", "不一致时在下方改一次任意 turns.* 旋钮或切一次预设即可重新下发（写入前自动备份 .bak.limits）。"));
+    d.appendChild(box);
+    return d;
+  }
+
+  function groupBlock(group, rows) {
+    var d = el("details", "lim-group");
+    if (OPEN_BY_DEFAULT[group]) d.open = true;
+    var sum = el("summary", null, group + " · " + rows.length);
+    d.appendChild(sum);
+    var box = el("div", "lim-rows");
+    rows.forEach(function (r) { box.appendChild(rowBlock(r)); });
+    d.appendChild(box);
+    return d;
+  }
+
+  function safetyBlock() {
+    var d = el("details", "lim-group");
+    d.appendChild(el("summary", null, "不随限额变动的护栏"));
+    var box = el("div", "lim-rows");
+    (data.safety_untouched || []).forEach(function (t) { box.appendChild(el("div", "lim-safety", t)); });
+    box.appendChild(el("div", "lim-note",
+      "调限额不会削弱这些：冻结区、落地白名单、跨家族双盲审计、沙箱与特权白名单都不在本面板里。"));
+    d.appendChild(box);
+    return d;
+  }
+
+  function auditBlock() {
+    var list = (data.audit || []);
+    var d = el("details", "lim-group");
+    d.appendChild(el("summary", null, "改动记录 · " + list.length));
+    var box = el("div", "lim-rows");
+    var ul = el("ul", "lim-audit");
+    list.slice(0, 12).forEach(function (a) {
+      var val = typeof a.value === "object" ? JSON.stringify(a.value).slice(0, 90) + "…" : a.value;
+      ul.appendChild(el("li", null, a.ts + " · " + a.who + " · " + a.path + " = " + val));
+    });
+    box.appendChild(ul);
+    d.appendChild(box);
+    return d;
+  }
+
+  function render(keepScroll) {
+    var body = $("lim-body");
+    var y = keepScroll ? body.scrollTop : 0;
+    while (body.firstChild) body.removeChild(body.firstChild);
+    body.appendChild(el("div", "lim-note",
+      "这里是全系统唯一节流面板。改完**下一轮生效**，不用重启服务。"))
+    body.appendChild(usageBlock());
+    body.appendChild(presetBlock());
+    var byGroup = {};
+    (data.schema || []).forEach(function (r) {
+      (byGroup[r.group] = byGroup[r.group] || []).push(r);
+    });
+    GROUP_ORDER.forEach(function (g) {
+      if (byGroup[g] && byGroup[g].length) body.appendChild(groupBlock(g, byGroup[g]));
+    });
+    // 后端新增一组而前端 GROUP_ORDER 没跟上时，**不能把旋钮静默吞掉**。
+    // 面板上看不见 = 这个旋钮等于不存在——那就是"假旋钮"的前端版本。
+    Object.keys(byGroup).forEach(function (g) {
+      if (GROUP_ORDER.indexOf(g) < 0 && byGroup[g].length) {
+        body.appendChild(groupBlock(g, byGroup[g]));
+      }
+    });
+    body.appendChild(hermesBlock());
+    body.appendChild(safetyBlock());
+    body.appendChild(auditBlock());
+    body.scrollTop = y;
+    $("lim-mode").textContent = "模式 " + (data.mode || "?") + (data.saved_at ? " · 存于 " + data.saved_at : "");
+    // 顶栏那两个"最重要"的数，顺手同步
+    if ($("stat-attempts")) $("stat-attempts").textContent = data.usage ? data.usage.attempts_today : "–";
+    if ($("stat-stage")) $("stat-stage").textContent = data.usage ? (STAGE_CN[data.usage.stage] || data.usage.stage) : "–";
+    if ($("stat-delivery")) $("stat-delivery").textContent = deliveryText(data.delivery);
+  }
+
+  // 投递链路：agent 之间到底能不能互相说话。
+  // 这一格报的是"守门人（supervisor）最新一次的判定"，不是消息数量：
+  // 2026-11-02 实测过 path 单元一直 active、而 agent-bridge.service 的
+  // journal 全空的情形——"单元在"和"事件传得下去"是两件事，只看数量
+  // 永远看不出静默断链。判据太旧（守门人自己没跑）也说不出"活"。
+  function deliveryText(d) {
+    if (!d || !d.measured) return "未知";
+    if (typeof d.age_s === "number" && d.age_s > 900) return "守门人没心跳";
+    if (d.broken) return d.never_invoked ? "断（从未启动）" : "断（敲门无人应）";
+    return "活";
+  }
+
+  function load(keepScroll) {
+    fetch("/api/limits", { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.ok !== true) { status("限额面板读不到：" + (j && j.error), true); return; }
+        var pendingPaths = Object.keys(pending);
+        data = j;
+        pendingPaths.forEach(function (p) { if (pending[p] !== undefined) save(p, pending[p]); delete pending[p]; });
+        render(keepScroll);
+      })
+      .catch(function (e) { status("读不到 /api/limits：" + e, true); });
+  }
+
+  function openDrawer() { $("lim-drawer").hidden = false; $("lim-mask").hidden = false; load(); }
+  function closeDrawer() { $("lim-drawer").hidden = true; $("lim-mask").hidden = true; }
+
+  function init() {
+    $("btn-limits").addEventListener("click", openDrawer);
+    $("lim-close").addEventListener("click", closeDrawer);
+    $("lim-mask").addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDrawer(); });
+
+    // 折叠层：工作树、服务条。默认收起次要信息，点一下全回来。
+    var main = $("main");
+    var restoreTree = null;
+    try { restoreTree = localStorage.getItem("obs.tree"); } catch (e) { restoreTree = null; }
+    if (main) main.dataset.tree = restoreTree === "on" ? "on" : "off";
+    $("btn-tree").addEventListener("click", function () {
+      if (!main) return;
+      main.dataset.tree = main.dataset.tree === "off" ? "on" : "off";
+      try { localStorage.setItem("obs.tree", main.dataset.tree); } catch (e) { /* 隐私模式写不了就算了 */ }
+    });
+    var svc = $("services"), restoreSvc = null;
+    try { restoreSvc = localStorage.getItem("obs.services"); } catch (e) { restoreSvc = null; }
+    if (svc) svc.hidden = restoreSvc !== "on";
+    $("btn-services").addEventListener("click", function () {
+      if (!svc) return;
+      svc.hidden = !svc.hidden;
+      try { localStorage.setItem("obs.services", svc.hidden ? "off" : "on"); } catch (e) { /* 同上 */ }
+    });
+
+    load();
+    // #limits 直接打开面板：`agent-stack dash` 给的链接、以及无头截图都要这个入口
+    if (location.hash === "#limits") openDrawer();
+    pollTimer = setInterval(function () {
+      if (!$("lim-drawer").hidden) load(true);
+      else fetch("/api/limits", { cache: "no-store", credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (j && j.ok && j.usage) {
+            if ($("stat-attempts")) $("stat-attempts").textContent = j.usage.attempts_today;
+            if ($("stat-stage")) $("stat-stage").textContent = STAGE_CN[j.usage.stage] || j.usage.stage;
+            if ($("stat-delivery")) $("stat-delivery").textContent = deliveryText(j.delivery);
+          }
+        }).catch(function () { /* 轮询失败不影响看板 */ });
+    }, 20000);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
+</script>
+</body>
+</html>

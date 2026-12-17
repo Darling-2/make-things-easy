@@ -1,0 +1,36 @@
+[Unit]
+Description=常驻监督（事件驱动：进程退出 / 配置变更 / 心跳 / 磁盘 / 网关）
+Documentation=file://%h/agent-stack/docs/ARCHITECTURE_ZH.md
+# 不依赖 conductor：它挂了正是需要监督者的时候
+After=default.target
+# 重启风暴保护：10 分钟内最多 10 次，超了 systemd 会停下来等人看
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=%h/agent-stack
+ExecStartPre=/usr/bin/sleep 20
+ExecStart=/usr/bin/python3 -u %h/agent-stack/scripts/supervisor.py
+
+# 监督者自己必须常驻：它死了就没人看 conductor 了。
+# 这是整个系统里唯一用 Restart=always 的单元——因为它是"最后一层"。
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-supervisor
+
+# 它只做观察和"调用既有恢复逻辑"，不直接改业务状态：
+#   · 进程退出     → systemctl start/reset-failed（pidfd 事件，不轮询）
+#   · 心跳停止     → SIGTERM（让 conductor 优雅退出，systemd 拉起）
+#   · 配置变更     → 调 recover.py --status 校验
+#   · 网关不可达   → 连续 3 次失败后调 recover.py
+#   · 磁盘 < 2GB   → queue-gc + 记事件
+# 同类动作每小时最多 3 次，防止"重启风暴"比故障本身更糟。
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""checkpoint.py — 独立于被修改组件的恢复基线
+
+为什么必须独立
+--------------
+如果恢复机制依赖自主循环，那么"改坏 life.py"就等于"失去恢复能力"——
+正好是最需要恢复的那种情况。
+
+所以这个脚本只依赖 Python 标准库和 tar，不 import 项目里任何模块，
+也不经过 Hermes。哪怕 agent 把自己整个改崩了，人只要一条命令就能回到上一个检查点。
+
+它保存什么
+----------
+1. **配置**：~/.hermes/config.yaml、各 profile 的 config.yaml、SOUL.md、agent-hooks/
+2. **systemd 用户单元**：~/.config/systemd/user/*.service|timer|path
+3. **cron 任务定义**：~/.hermes/cron/jobs.json（只存定义，不存执行历史）
+4. **仓库**：git HEAD + 未提交改动的 patch（代码本体由 git 保存，不重复打包）
+5. **清单**：每个文件的 sha256，用于 verify 和差异对比
+
+用法
+----
+    checkpoint.py create [--label 说明]     建一个检查点
+    checkpoint.py list                      列出所有检查点
+    checkpoint.py verify <id>               校验某个检查点是否完整
+    checkpoint.py diff <id>                 当前状态与检查点的差异
+    checkpoint.py restore <id> [--dry-run]  恢复到该检查点
+    checkpoint.py prune --keep 20           只保留最近 N 个
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+
+import priv as PRIV  # noqa: E402  特权动作唯一通路（docker 组已摘）
+
+HOME = Path.home()
+HERMES = HOME / ".hermes"
+STACK = HOME / "agent-stack"
+UNITS = HOME / ".config" / "systemd" / "user"
+ROOT = HOME / "life" / "checkpoints"
+
+# 要备份的绝对路径（文件或目录）
+TARGETS = [
+    HERMES / "config.yaml",
+    HERMES / "SOUL.md",
+    HERMES / "auth.json",
+    HERMES / "agent-hooks",
+    HERMES / "cron" / "jobs.json",
+    UNITS,
+    STACK / "config",
+]
+
+# 目录型目标里排除的东西。
+# 注意 "*.pyc" 是 glob，用 `part in EXCLUDE` 永远匹配不到——原来那行是死代码，
+# 结果 .pyc 每次都被打进包里（几十 MB 的无用字节）。
+EXCLUDE = {"__pycache__", ".git", "node_modules"}
+EXCLUDE_GLOB = ("*.pyc", "*.pyo")
+
+
+def _excluded(p: Path) -> bool:
+    if any(part in EXCLUDE for part in p.parts):
+        return True
+    return any(fnmatch.fnmatch(p.name, pat) for pat in EXCLUDE_GLOB)
+
+
+def _sha(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect() -> list[tuple[Path, Path]]:
+    """返回 [(绝对路径, 相对路径)]，相对路径用于 tar 内布局。"""
+    items: list[tuple[Path, Path]] = []
+    for t in TARGETS:
+        if t.is_file():
+            items.append((t, Path(str(t).lstrip("/"))))
+        elif t.is_dir():
+            for p in t.rglob("*"):
+                if not p.is_file():
+                    continue
+                if _excluded(p):
+                    continue
+                items.append((p, Path(str(p).lstrip("/"))))
+    # 各 profile 的配置和 SOUL
+    for prof in (HERMES / "profiles").glob("*/"):
+        for name in ("config.yaml", "SOUL.md"):
+            f = prof / name
+            if f.is_file():
+                items.append((f, Path(str(f).lstrip("/"))))
+    return items
+
+
+def _git(*args: str) -> str:
+    try:
+        r = PEXEC.run(["git", "-C", str(STACK), *args],
+                           capture_output=True, text=True, timeout=30)
+        return (r.stdout or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def create(label: str = "") -> str:
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    d = ROOT / ts
+    d.mkdir(parents=True, exist_ok=True)
+
+    items = _collect()
+    manifest = {"id": ts, "label": label, "created_at": datetime.now().isoformat(timespec="seconds"),
+                "files": [], "git": {}}
+
+    with tarfile.open(d / "files.tar.gz", "w:gz") as tar:
+        for src, rel in items:
+            tar.add(src, arcname=str(rel))
+            manifest["files"].append({"path": str(src), "sha256": _sha(src), "size": src.stat().st_size})
+
+    # 仓库：HEAD + 未提交改动（代码本体交给 git，不重复打包）
+    manifest["git"] = {
+        "head": _git("rev-parse", "HEAD"),
+        "branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
+        "dirty": bool(_git("status", "--porcelain")),
+    }
+    patch = _git("diff", "HEAD")
+    if patch:
+        (d / "working.patch").write_text(patch, encoding="utf-8")
+        manifest["git"]["patch_bytes"] = len(patch)
+
+    # 容器运行参数：`docker update` 改坏内存上限 / 重启策略后，光有文件备份
+    # 还原不了——这些参数不在任何文件里，只在 docker 的运行时状态里。
+    # 所以快照一份 `docker inspect`，由 recover.py 负责比对与还原。
+    try:
+        def _run(args: list[str], timeout: int = 20) -> str:
+            """checkpoint.py 里没有通用的 _sh，这里自带一个。
+            第一版直接调 _sh → NameError 被 except 吞掉 → 快照永远不生成，
+            而日志只说"容器快照失败"，很容易看漏。"""
+            r = PEXEC.run(args, capture_output=True, text=True, timeout=timeout)
+            return (r.stdout or "") if r.returncode == 0 else ""
+
+        # priv-exec docker-ps 输出 "名字\t状态"，取第一列。
+        # 只快照白名单内的容器——priv-exec 对白名单外的 inspect 会拒绝，
+        # 与其让每个容器都失败一次，不如在生成快照时就过滤干净。
+        rows = _run(PRIV.docker(["docker", "ps"])).splitlines()
+        names = [r.split("\t")[0].strip() for r in rows if r.strip()]
+        names = [n for n in names if PRIV.is_allowed_container(n)]
+        if names:
+            ins = {}
+            for n in names[:12]:
+                raw = _run(PRIV.docker(["docker", "inspect", n]), timeout=20)
+                if raw:
+                    try:
+                        ins[n] = json.loads(raw)[0]
+                    except Exception:  # noqa: BLE001  # noqa: swallow（某个容器 inspect 输出不是 JSON 就跳过它，快照里少这台容器）
+                        continue
+            if ins:
+                (d / "containers.json").write_text(
+                    json.dumps(ins, ensure_ascii=False), encoding="utf-8")
+                manifest["containers"] = sorted(ins)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! 容器快照失败：{exc}")
+
+    (d / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    latest = ROOT / "latest"
+    if latest.is_symlink() or latest.exists():
+        latest.unlink()
+    latest.symlink_to(d.name)
+
+    print(f"✓ 检查点 {ts}：{len(manifest['files'])} 个文件"
+          f"{'（含未提交改动 ' + str(manifest['git'].get('patch_bytes', 0)) + ' 字节）' if patch else ''}")
+    print(f"  位置：{d}")
+    return ts
+
+
+def _load(cid: str) -> tuple[Path, dict]:
+    d = ROOT / cid
+    if not (d / "manifest.json").exists():
+        raise SystemExit(f"没有这个检查点：{cid}")
+    return d, json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+
+
+def verify(cid: str) -> bool:
+    """校验检查点能不能用。
+
+    这里必须**真的重算 sha256**，不能只比文件名。
+    原因：`restore()` 拿 verify() 当唯一闸门，然后把 tar 里的字节直接
+    `write_bytes` 写回 config.yaml / SOUL.md / systemd 单元。一个被截断
+    或损坏、但文件名齐全的包能骗过"只看名字"的检查，于是**恢复动作本身
+    变成故障源**——这是这套自愈机制里最不该出错的一环。
+    manifest 里本来就存了 sha256（`diff` 在用），只是没在校验时用上。
+    """
+    d, m = _load(cid)
+    want: dict[str, str] = {}
+    for f in m["files"]:
+        want[str(f["path"]).lstrip("/")] = f.get("sha256") or ""
+
+    bad: list[str] = []
+    checked = 0
+    links = 0
+    names: set[str] = set()
+    try:
+        with tarfile.open(d / "files.tar.gz") as tar:
+            for mem in tar:
+                rel = mem.name.lstrip("./").lstrip("/")
+                names.add(rel)
+                # 符号链接（systemd 的 *.wants/ 里全是）在 tar 里不是普通文件，
+                # 没有内容可比。只确认它存在，不参与 sha256 比对——
+                # 否则每个正常的检查点都会被判成"12 个文件缺失"。
+                if not mem.isfile():
+                    links += 1
+                    continue
+                expect = want.get(rel)
+                if expect is None:
+                    continue
+                fh = tar.extractfile(mem)
+                if fh is None:
+                    bad.append(f"{rel}（读不出内容）")
+                    continue
+                h = hashlib.sha256()
+                for chunk in iter(lambda: fh.read(1 << 16), b""):
+                    h.update(chunk)
+                checked += 1
+                if expect and h.hexdigest() != expect:
+                    bad.append(f"{rel}（内容与记录不符，可能被截断）")
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        # 包本身坏了（截断/gzip 校验失败）。必须当成"不可用"，
+        # 而不是抛 traceback 让调用方当成脚本崩了。
+        print(f"✗ 检查点 {cid} 的包无法读取：{type(exc).__name__}: {exc}")
+        print("   这个检查点不能用来恢复。用 checkpoint.py list 找更早的一个。")
+        return False
+
+    for rel in want:
+        if rel and rel not in names:
+            bad.append(f"{rel}（tar 里缺失）")
+
+    if bad:
+        print(f"✗ 检查点 {cid} 不完整：{len(bad)} 处问题")
+        for b in bad[:6]:
+            print(f"    {b}")
+        return False
+    print(f"✓ 检查点 {cid} 完整：{checked} 个文件逐一校验 sha256"
+          f"{f'，{links} 个链接' if links else ''}，"
+          f"git {m['git'].get('head', '?')[:8]}")
+    return True
+
+
+def diff(cid: str) -> None:
+    _d, m = _load(cid)
+    changed, missing = [], []
+    for f in m["files"]:
+        p = Path(f["path"])
+        if not p.exists():
+            missing.append(str(p))
+        elif _sha(p) != f["sha256"]:
+            changed.append(str(p))
+    head = _git("rev-parse", "HEAD")
+    dirty = _git("status", "--porcelain")
+    print(f"相对检查点 {cid}：")
+    print(f"  受管文件改动 {len(changed)}，缺失 {len(missing)}")
+    # 仓库代码由 git 保存，单独报（否则"改动 0"会误导）
+    print(f"  仓库未提交改动 {len(dirty.splitlines()) if dirty else 0} 个文件")
+    for x in changed[:8]:
+        print(f"    ~ {x}")
+    for x in missing[:8]:
+        print(f"    - {x}")
+    if head and head != m["git"].get("head"):
+        print(f"  git HEAD 变了：{m['git'].get('head','?')[:8]} → {head[:8]}")
+
+
+def restore(cid: str, dry_run: bool = False) -> int:
+    d, m = _load(cid)
+    if not verify(cid):
+        return 1
+
+    print(f"{'[dry-run] ' if dry_run else ''}恢复到检查点 {cid}")
+    restored = 0
+    with tarfile.open(d / "files.tar.gz") as tar:
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            dest = Path("/") / member.name
+            if dry_run:
+                restored += 1
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as src:  # type: ignore[union-attr]
+                dest.write_bytes(src.read())
+            restored += 1
+    print(f"  已还原 {restored} 个文件")
+
+    head = m["git"].get("head")
+    cur = _git("rev-parse", "HEAD")
+    if head and head != cur:
+        if dry_run:
+            print(f"  [dry-run] 会 git reset --hard {head[:8]}")
+        else:
+            PEXEC.run(["git", "-C", str(STACK), "reset", "--hard", head],
+                           capture_output=True)
+            print(f"  git 已回到 {head[:8]}")
+        patch = d / "working.patch"
+        if patch.exists() and not dry_run:
+            PEXEC.run(["git", "-C", str(STACK), "apply", str(patch)],
+                           capture_output=True)
+            print("  未提交改动已重新应用")
+
+    if not dry_run:
+        PEXEC.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        print("  systemd 已 reload")
+    return 0
+
+
+def resolve_id(cid: str) -> str:
+    """把 "" 或 "latest" 解析成最新的检查点 ID。
+
+    不要依赖 latest 符号链接：早期创建的检查点没有这个链接，
+    而且 prune 之后也可能指向不存在的目录。直接按 mtime 取最新的最稳。
+    """
+    cid = (cid or "").strip()
+    if cid and cid != "latest":
+        return cid
+    dirs = sorted([p for p in ROOT.iterdir() if p.is_dir()],
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    return dirs[0].name if dirs else ""
+
+
+def prune(keep: int = 20) -> None:
+    dirs = sorted([p for p in ROOT.iterdir() if p.is_dir()],
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in dirs[keep:]:
+        shutil.rmtree(old, ignore_errors=True)
+        print(f"  删除旧检查点 {old.name}")
+    # 重新指向现存最新的一个，避免 latest 悬空
+    if dirs:
+        latest = ROOT / "latest"
+        try:
+            if latest.is_symlink() or latest.exists():
+                latest.unlink()
+            latest.symlink_to(dirs[0].name)
+        except Exception:  # noqa: BLE001  # noqa: swallow（latest 软链建不上不影响快照本体已落盘，下次 checkpoint 再建）
+            pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="独立恢复基线")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("create"); c.add_argument("--label", default="")
+    sub.add_parser("list")
+    v = sub.add_parser("verify"); v.add_argument("id", nargs="?", default="latest")
+    df = sub.add_parser("diff"); df.add_argument("id", nargs="?", default="latest")
+    r = sub.add_parser("restore"); r.add_argument("id", nargs="?", default="latest")
+    r.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("prune"); p.add_argument("--keep", type=int, default=20)
+    args = ap.parse_args()
+
+    ROOT.mkdir(parents=True, exist_ok=True)
+
+    if args.cmd == "create":
+        create(args.label); return 0
+    if args.cmd == "list":
+        dirs = sorted([x for x in ROOT.iterdir() if x.is_dir()], reverse=True)
+        if not dirs:
+            print("还没有检查点"); return 0
+        for x in dirs[:20]:
+            try:
+                m = json.loads((x / "manifest.json").read_text(encoding="utf-8"))
+                print(f"  {x.name}  {len(m['files']):>4} 文件  "
+                      f"{m['git'].get('head','?')[:8]}  {m.get('label','')}")
+            except Exception:  # noqa: BLE001
+                print(f"  {x.name}  （损坏）")
+        return 0
+    if args.cmd == "verify":
+        cid = resolve_id(args.id)
+        if not cid:
+            print("没有任何检查点")
+            return 1
+        return 0 if verify(cid) else 1
+    if args.cmd == "diff":
+        diff(resolve_id(args.id)); return 0
+    if args.cmd == "restore":
+        return restore(resolve_id(args.id), args.dry_run)
+    if args.cmd == "prune":
+        prune(args.keep); return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

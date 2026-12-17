@@ -1,0 +1,40 @@
+{
+  "idle_split": {
+    "p1": 0.9,
+    "p2": 0.1
+  },
+  "p2_floor_ratio": 0.05,
+  "window_hours": 24,
+  "max_concurrent": "auto",
+  "max_concurrent_ceiling": 24,
+  "per_model_concurrent": 1,
+  "mem_floor_mb": 300,
+  "mem_reserve_mb": 300,
+  "grace_s": 20,
+  "cooldown_s": 15,
+  "admit_backoff_h": 2,
+  "role_caps": {
+    "planner": 4,
+    "executor": 8,
+    "explorer": 8,
+    "assembler": 4,
+    "checker": 1,
+    "scribe": 1,
+    "manager": 1
+  },
+  "p2_tasks": [
+    "queue-gc",
+    "log-gc",
+    "mem-hotspot",
+    "dir-check"
+  ],
+  "privileged_backlog": [
+    "调整容器内存限额（需 docker 资源参数）",
+    "swap 调优（需 root）",
+    "systemd 单元修改（需 recover 覆盖单元文件）"
+  ],
+  "task_budget": {
+    "max_seconds": 0,
+    "max_tokens": 40000
+  }
+}

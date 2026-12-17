@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from agent_stack.contracts import WorkstreamState
+from agent_stack.contracts.delivery import validate_envelope
+from agent_stack.flow.workspace import topic_workspace
+from agent_stack.ports.state import JsonState
+
+RECORD = "unit-acceptance.json"
+GATES = ("assembly", "merged_verify", "final_review")
+
+
+def _sha(value) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def _file_sha(root: Path, rel: str) -> str:
+    target = root / rel
+    if root.is_symlink() or target.is_symlink() \
+            or not target.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"artifact_path_escape:{rel}")
+    for parent in target.parents:
+        if parent == root:
+            break
+        if parent.is_symlink():
+            raise ValueError(f"artifact_symlink:{rel}")
+    if target.stat().st_nlink != 1:
+        raise ValueError(f"artifact_hardlink:{rel}")
+    return hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+#: 存在性判据：只证明"文件/路径在"，不证明"能用"。
+#: 词表口径（程序可判，不是语义猜测）：test/[/ls/stat 的元查询类命中
+#: existence；其余（pytest/curl/python/构建/运行类）一律 behavioral——
+#: 宁可把 grep -q 这类内容检查算成 behavioral 的高估侧，也不把运行类
+#: 误标成"已验证存在"。混合 = mixed（有行为也有存在性，弱项按存在性算）。
+_EXISTENCE_RE = re.compile(
+    r"^(?:sudo\s+)?(?:test|\[)\s+(?:-[a-zA-Z]+\s+)*-[fdesxwre]\b"
+    r"|^ls\s|^stat\s")
+
+
+def acceptance_strength(commands) -> str:
+    """验收命令强度分级（2026-11-21 第一性审计）："能用"必须被运行级判据
+    验证——`test -f x.py` 只证明文件在，不证明它能跑。
+
+    返回 "behavioral"（全部运行类）/ "existence"（全部存在性）/ "mixed"
+    （混合——弱项按存在性算）/ "none"（无验收）。纯文档单元用 existence
+    合法；代码/服务单元的 weak 由检查者材料与 manifest 透出（不硬拒——
+    弱模型可能写不出更强判据，拒收只会死循环，透出让裁决者知情）。
+    """
+    cmds = [str(c).strip() for c in (commands or []) if str(c).strip()]
+    if not cmds:
+        return "none"
+    kinds = {"existence" if _EXISTENCE_RE.match(c) else "behavioral"
+             for c in cmds}
+    if kinds == {"existence"}:
+        return "existence"
+    if kinds == {"behavioral"}:
+        return "behavioral"
+    return "mixed"
+
+
+def delivery_round(envelope: dict) -> int:
+    generations = [n["rework_round"] for n in envelope.get("notes") or []
+                   if isinstance(n, dict) and "rework_round" in n]
+    if not generations:
+        return 0
+    if len(generations) != 1 or type(generations[0]) is not int or generations[0] < 0:
+        raise ValueError("invalid_delivery_generation")
+    return generations[0]
+
+
+def snapshot(ctx) -> dict:
+    store, unit, bb = ctx.store, ctx.unit, ctx.bb
+    topic = store.load(unit)
+    workspace = topic_workspace(unit)
+    roster = store.roster_join_set(unit)
+    required = {r["unit_id"]: r for r in roster}
+    rows = {w.unit_id: w for w in store.load_workstreams(unit)}
+    children = {store.load(c).unit_id: store.load(c)
+                for c in topic.children if store.exists(c)}
+    failures, accepted, evidence = [], [], []
+    plan_path = store.dir(unit) / "unit_plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    if not roster:
+        failures.append({"id": unit, "note": "empty_join_set"})
+    for uid, entry in required.items():
+        row = rows.get(uid) if entry["unit_kind"] == "workstream" else children.get(uid)
+        if row is None:
+            failures.append({"id": uid, "note": "roster_member_missing"})
+            continue
+        if entry["unit_kind"] == "workstream":
+            identity = {"state": row.state, "commands": row.verify_commands,
+                        "write_set": row.write_set, "pins": row.contract_pins,
+                        "rework_round": row.rework_round}
+            succeeded = row.state == WorkstreamState.SUCCEEDED.value
+            label = row.id
+        else:
+            identity = {"phase": row.phase, "outcome": row.terminal_outcome,
+                        "rev": row.rev}
+            succeeded = row.phase == "closed" and row.terminal_outcome == "succeeded"
+            label = row.name
+        item = {"unit_id": uid, "identity": identity}
+        evidence.append(item)
+        if not succeeded:
+            failures.append({"id": label, "note": "member_not_succeeded"})
+            continue
+        try:
+            env = bb.read_delivery(uid)
+            problems = validate_envelope(env)
+            if problems or not env.get("files"):
+                raise ValueError("invalid_delivery:" + ";".join(problems))
+            if env.get("unit_kind") != entry["unit_kind"]:
+                raise ValueError("delivery_kind_mismatch")
+            paths = [f["path"] for f in env["files"]]
+            if len(paths) != len(set(paths)):
+                raise ValueError("duplicate_delivery_path")
+            if entry["unit_kind"] == "workstream" and set(paths) != set(row.write_set):
+                raise ValueError("delivery_write_set_mismatch")
+            if entry["unit_kind"] == "workstream" and delivery_round(env) != row.rework_round:
+                raise ValueError("delivery_generation_stale")
+            item["delivery"] = env
+            item["files"] = {rel: _file_sha(workspace, rel) for rel in paths}
+            item["file_modes"] = {rel: (workspace / rel).stat().st_mode & 0o777
+                                  for rel in paths}
+            if any(item["files"][f["path"]] != f["sha256"] for f in env["files"]):
+                raise ValueError("delivery_sha_mismatch")
+            accepted.append(uid)
+        except (OSError, ValueError, RuntimeError) as exc:
+            failures.append({"id": label, "note": str(exc)[:300]})
+    contracts = []
+    for edge in plan.get("edges") or []:
+        current = bb.read_current(edge["key"])
+        contracts.append({"key": edge["key"], "current": current})
+        if current is None:
+            failures.append({"id": unit, "note": "contract_not_committed"})
+    report = store.dir(unit) / "report.md"
+    report_sha = hashlib.sha256(report.read_bytes()).hexdigest() if report.is_file() else ""
+    assembly_sha = _file_sha(workspace, "ASSEMBLY-REPORT.md") \
+        if (workspace / "ASSEMBLY-REPORT.md").exists() else ""
+    pin = _sha({"roster": roster, "evidence": evidence, "contracts": contracts,
+                "skeleton": bb.read_skeleton(), "plan": plan,
+                "delivery": topic.delivery, "goal": topic.goal,
+                "report": report_sha, "assembly_report": assembly_sha})
+    return {"pin": pin, "failures": failures, "accepted": accepted}
+
+
+def record(ctx, gate: str, passed: bool, *, before: dict | None = None,
+           failures: list | None = None) -> dict:
+    if gate not in GATES:
+        raise ValueError(f"unknown_acceptance_gate:{gate}")
+    current = snapshot(ctx)
+    problems = list(failures or [])
+    if before is not None and before["pin"] != current["pin"]:
+        passed = False
+        problems.append({"id": ctx.unit, "note": "evidence_changed_during_gate"})
+    state = JsonState(ctx.store.dir(ctx.unit))
+    path = ctx.store.dir(ctx.unit) / RECORD
+    # 损坏账本 fail-closed（2026-11-22 深检实锤：'{truncated-json' 直接崩掉
+    # 整拍推进——record 是相位推进的必经点，读崩=容器卡死）。读不出/形状不对
+    # =「没有有效的已过闸证据」：按空账重记，闸门语义不松（passed 由本次
+    # snapshot 真算，不由旧账继承）。
+    records: dict = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            loaded = None  # noqa: swallow（损坏账本读不出=无有效已过闸证据；fail-closed 重记，崩拍比丢证据更危险）
+        if isinstance(loaded, dict):
+            records = loaded
+    rec = {"pin": current["pin"], "passed": bool(passed), "failures": problems}
+    if records.get(gate) != rec:
+        records[gate] = rec
+        if not state.write(RECORD, records):
+            raise OSError("acceptance_record_not_durable")
+        ctx.store.append_event(ctx.unit, {"event": "unit.acceptance", "gate": gate, **rec})
+    return rec
+
+
+def problems(ctx, gates=GATES) -> tuple[dict, list[dict]]:
+    current = snapshot(ctx)
+    records = JsonState(ctx.store.dir(ctx.unit)).read(RECORD, {})
+    failures = list(current["failures"])
+    if not isinstance(records, dict):
+        records = {}
+    for gate in gates:
+        rec = records.get(gate) or {}
+        if not isinstance(rec, dict) or rec.get("passed") is not True \
+                or rec.get("pin") != current["pin"]:
+            failures.append({"id": gate, "note": "acceptance_missing_failed_or_stale"})
+    return current, failures

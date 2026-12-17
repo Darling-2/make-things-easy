@@ -1,0 +1,5 @@
+{
+  "engine": "hermes",
+  "sandbox": "auto",
+  "session_id_regex": ""
+}

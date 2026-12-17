@@ -1,0 +1,33 @@
+{
+  "frozen": [
+    "config/frozen.json",
+    "config/actions.json",
+    "scripts/recover.py",
+    "tests/invariants-*.py",
+    "tests/test-core.py",
+    ".git/hooks/**",
+    "config/scheduler.json",
+    "scripts/sandbox.py",
+    "scripts/priv.py",
+    "bin/agent-stack",
+    "scripts/idle.py",
+    "scripts/curiosity.py",
+    "src/agent_stack/llm/**",
+    "src/agent_stack/gateways/model/**",
+    "src/agent_stack/runtime/**",
+    "src/agent_stack/config.py",
+    "src/agent_stack/core/messages.py",
+    "src/agent_stack/core/outcome.py",
+    "src/agent_stack/contracts/**",
+    "src/agent_stack/ports/**",
+    "src/agent_stack/agents/checker.py",
+    "src/agent_stack/ops/checker.py",
+    "src/agent_stack/core/capabilities.py",
+    "src/agent_stack/flow/review_loop.py",
+    "src/agent_stack/flow/plan_check.py",
+    "src/agent_stack/flow/final_review.py",
+    "roles/checker.md",
+    "config/limits.json",
+    "config/golden/**"
+  ]
+}

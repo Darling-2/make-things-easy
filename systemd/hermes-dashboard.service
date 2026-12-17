@@ -1,0 +1,21 @@
+[Unit]
+Description=Hermes Web Dashboard - 会话/配置/密钥可视化管理
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment="HERMES_HOME=%h/.hermes"
+ExecStartPre=/usr/bin/sleep 90
+ExecStart=%h/.local/bin/hermes dashboard --skip-build --port 9119 --host 0.0.0.0 --no-open
+Restart=always
+RestartSec=15
+MemoryMax=512M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hermes-dashboard
+
+[Install]
+WantedBy=default.target

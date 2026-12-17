@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""arch-map —— 把"架构"变成一条命令，而不是一段会漂移的文档。
+
+    arch-map                人看的树
+    arch-map --json         机器读（控制台/测试用）
+    arch-map --check        只判定：分层方向、角色覆盖、入口存在。退出码即结论
+
+为什么要有它
+------------
+文档会漂移。2026-11-01 实测：README 说 scripts/ 有 39 个 Python，实际 50 个；
+说 11 个单元全 active，实际两个 disabled。要判断"文档说的对不对"，只能回到
+代码本身。这个脚本读 AST 与目录，不读文档——它输出的就是"现在的架构"。
+
+三条判据（`--check`）
+--------------------
+1. **分层方向**：contracts → ports → runtime → gateways → agents → flow →
+   apps，任何一条反向 import 都算失败。
+2. **角色覆盖**：`contracts.AgentRole` 里的每个角色，`roles/` 下都有同名
+   提示词；需要模块的角色（可派工作流角色 + 控制面岗位）在 `agents/` 下
+   有同名模块。`scribe` 是历史词表（职责已并入 assembler），只保留提示词
+   存档，不再要求一个永远不会被派发的模块。
+3. **入口存在**：控制台列出的入口文件必须真的在仓库里。
+
+它不判断"设计好不好"——那需要人。它只回答"代码是不是还长成我们以为的样子"。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_ROOT / "src"))
+
+LAYERS = ["contracts", "ports", "runtime", "gateways", "agents", "flow",
+          "apps"]
+RANK = {n: i for i, n in enumerate(LAYERS)}
+
+
+def _src() -> Path:
+    return _ROOT / "src" / "agent_stack"
+
+
+def _imports(path: Path) -> set[str]:
+    import ast
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        mod = ""
+        if isinstance(n, ast.ImportFrom) and n.module:
+            mod = n.module
+        elif isinstance(n, ast.Import):
+            mod = n.names[0].name if n.names else ""
+        if mod.startswith("agent_stack."):
+            out.add(mod.split(".")[1])
+    return out
+
+
+def scan() -> dict:
+    from agent_stack.apps import console as C
+    data = C.architecture()
+    # 方向判定用真实 import 重新算一遍（console 的 edges 是计数，方向要单独判）
+    bad: list[dict] = []
+    for p in _src().rglob("*.py"):
+        try:
+            me = p.relative_to(_src()).parts[0]
+        except ValueError:  # noqa: swallow（不在 src 之下的文件算不出层名，跳过它）
+            continue
+        if me not in RANK:
+            continue
+        for other in _imports(p):
+            if other not in RANK or other == me:
+                continue
+            if RANK[other] > RANK[me]:
+                bad.append({"file": p.relative_to(_src()).as_posix(),
+                            "from": me, "to": other,
+                            "why": f"{me}({RANK[me]}) → {other}({RANK[other]}) 向上"})
+    data["violations"] = bad
+    return data
+
+
+def check(data: dict) -> list[str]:
+    from agent_stack.contracts import AgentRole
+
+    fails: list[str] = []
+    for v in data.get("violations") or []:
+        fails.append(f"分层反向：{v['file']} {v['why']}")
+    for r in AgentRole:
+        name = r.value
+        # scribe 的历史职责已并入 assembler（flow/roles.py 的可派表里没有它）：
+        # 只要求 roles/scribe.md 存档，不要求一个永远不会被实例化的模块。
+        if name not in {"scribe"} and not (_src() / "agents" / f"{name}.py").exists():
+            # handoff 是会话派生逻辑，落在 agents/handoff.py；它不在 DISPATCHABLE 里
+            fails.append(f"角色缺模块：agents/{name}.py")
+        # handoff 的 roles/handoff.md 是机制说明（它不是可派发岗位），
+        # 但同样必须存在：8 个枚举值一个都不能少文档。
+        if not (_ROOT / "roles" / f"{name}.md").exists():
+            fails.append(f"角色缺提示词：roles/{name}.md")
+    for e in data.get("entrypoints") or []:
+        if not (_ROOT / e["path"]).exists():
+            fails.append(f"入口不存在：{e['path']}")
+    for must in ("src/agent_stack/flow/intervention.py",
+                 "src/agent_stack/flow/autonomy.py",
+                 "src/agent_stack/apps/console.py",
+                 "dashboard/console.html"):
+        if not (_ROOT / must).exists():
+            fails.append(f"v4 组件缺失：{must}")
+    return fails
+
+
+def show(data: dict) -> None:
+    print("agent-stack · 模块图（读代码，不读文档）\n")
+    for l in data["layers"]:
+        print(f"  {l['name']:<11} {l['files']:>3} 文件 {l['lines']:>6} 行  {l['desc']}")
+        mods = ", ".join(f"{m['name']}({m['lines']})" for m in l["modules"][:8])
+        if mods:
+            print(f"              {mods}")
+    print("\n  层间依赖：")
+    for k, v in sorted((data.get("edges") or {}).items(), key=lambda x: -x[1]):
+        print(f"    {k} × {v}")
+    print("\n  角色：")
+    for r in data.get("roles") or []:
+        print(f"    {r['role']:<10} {r['desc']}")
+    print("\n  入口：")
+    for e in data.get("entrypoints") or []:
+        print(f"    {e['path']:<28} {e['desc']}")
+    if data.get("violations"):
+        print("\n  ✗ 分层反向：")
+        for v in data["violations"]:
+            print(f"    {v['file']}  {v['why']}")
+    else:
+        print("\n  ✓ 没有反向依赖")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="arch-map")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    args = ap.parse_args(argv)
+    data = scan()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+        return 0
+    if args.check:
+        fails = check(data)          # 只算一次：判定与退出码必须来自同一份结果
+        for f in fails:
+            print("  ✗ " + f)
+        print(f"\n{'通过' if not fails else '失败'}：{len(fails)} 项失败")
+        return 0 if not fails else 1
+    show(data)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

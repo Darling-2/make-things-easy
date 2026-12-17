@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""session —— 起一个 agent 会话扮演某个角色。**这是全系统唯一的会话入口。**
+
+v6.55 起，会话后端是可插拔的（`agents/drivers/`）：
+  · `cli`（默认）—— Hermes 或 `config/runtime.json` 的任意 argv 模板；
+  · `http` —— 任意 HTTP agent 端点；
+  · `mailbox` —— 文件信箱，重 agent 在系统外取任务、写结果。
+流程层（flow）与角色层（agents/*.py）完全不知道后端是哪一种。每轮结束
+都会把提示词、输出、用量与产物写进 `store/transcripts` 的转录账本，
+因此对话与文件不再只存在于 Hermes 的 state.db 里。
+
+来历
+----
+v2 里这段逻辑在 `scripts/pipeline.py::run_role`（约 140 行），
+`life.py` 与 `agent-bridge.py` 各自又写了一份近似的启动代码。
+三份的差别不是有意的：
+  · `pipeline` 带 `--provider`，`bridge` 早期不带（模型名发错供应商，先失败再回退）；
+  · `life` 不记会话 id，于是每轮都开新会话，"接着上次干"从未生效；
+  · `bridge` 不注入 `AGENT_STACK_DEPTH`，深度闸门在它这条路上失效。
+一份逻辑写三遍，三份就会分叉，而分叉只在故障时才暴露。
+
+这里收成一份，`pipeline.run_role` / `life` / `bridge` 后续都改为调用它。
+
+设计要点
+--------
+1. **模型从策略取，不让 profile 默认值决定**。不传 `-m` 的话所有角色都用
+   profile 默认模型，"并发 agent 用不同模型"就成了一句空话。
+2. **租约键每实例一份**。`role#pid#inst`：同一个进程跑两个执行者线程时，
+   只按 `role#pid` 记会让两边拿到同一个模型（违反每模型并发 ≤1）。
+3. **判活交给会话账本**，不用墙钟猜（见 `runtime/liveness.py`）。
+4. **续不上就换新会话重跑一次**，不让任务失败——记忆断了不该等于活干不成。
+
+可测试性
+--------
+`set_runner()` 注入一个假的执行器，`set_llm()` 注入一个假的模型策略，
+测试里就能在不启动 hermes、不连网关的情况下验证：
+argv 拼对没有、provider 带没带、会话 id 记没记、token 计量读没读。
+"""
+
+from __future__ import annotations
+
+# flow 层注入的用量桥（agents 不 import flow，注入反转依赖）：
+# 会话结束拿到真实 tin/tout 后回调一次——预算账本的写入方。
+USAGE_SINK = None
+
+
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+# 会话 IO 边界（会话 id 持久化 / token 计量 / 模型租约协议）已下沉到 ports。
+# agents 层只负责"扮演一个角色起一次会话"的编排，不再自己实现 IO。
+from agent_stack.ports.session import (
+    SessionStore,
+    latest_session_id,
+    session_exists,
+    topics_root,
+    usage,
+)
+from agent_stack.runtime import shutdown as SHUTDOWN
+# 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
+from agent_stack.runtime.paths import stack_root as _stack_root
+
+# ── 结果 ────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class SessionResult:
+    """一次会话调用的完整结论。
+
+    比 v2 的 `(rc, out, model)` 三元组多了三样，每一样都有明确用途：
+      · `session_id` —— 续跑与交接的锚点
+      · `input_tokens` / `output_tokens` —— 上下文预算的判据（不是轮数）
+      · `resumed` —— 区分"接着干"和"重开"，排查记忆断裂时唯一线索
+    """
+
+    rc: int = 1
+    out: str = ""
+    model: str = ""
+    session_id: str = ""
+    resumed: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+    elapsed: float = 0.0
+    error: str = ""
+    #: **这一轮是我们自己叫停的**：要么在停止之后被闸门拦下（没起进程），
+    #: 要么子进程被停止信号打死（rc<0 且停止旗已立）。
+    #: 它既不是"产物不合格"也不是"上游挂了"：调用方要靠这一格决定
+    #: 不记账、不写缺陷、不重试、不换模型。见 `runtime/shutdown.py`。
+    stopped: bool = False
+    #: API/资源闸暂缓：会话没起，不是停止，也不是产物失败。
+    deferred: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.rc == 0
+
+
+# ── 可注入的依赖 ─────────────────────────────────────────────
+# LLMPort / ProvidersPort 协议见 ports.session（IO 边界统一定义在那里）。
+Runner = Callable[..., tuple[int, str]]
+"""`(cmd, cwd, env, timeout, since, session_id) -> (rc, out)`"""
+
+_runner: Runner | None = None
+_llm: Any = None
+_providers: Any = None
+_log: Callable[[str], None] = lambda m: None
+
+
+def set_runner(fn: Runner | None) -> None:
+    """注入执行器。`None` 恢复默认（走 `runtime.liveness.wait_session`）。"""
+    global _runner
+    _runner = fn
+
+
+def set_llm(llm: Any, providers: Any = None) -> None:
+    """注入模型策略。测试里用假实现，生产里传 `agent_stack.gateways.model`。"""
+    global _llm, _providers
+    _llm = llm
+    _providers = providers
+
+
+def set_logger(fn: Callable[[str], None] | None) -> None:
+    global _log
+    _log = fn or (lambda m: None)
+
+
+def _get_runner() -> Runner:
+    if _runner is not None:
+        return _runner
+    from agent_stack.runtime import liveness as LIVE
+
+
+    def _default(cmd, cwd, env, timeout=0, since=None, session_id=""):
+        # Linux 用会话账本判活（pidfd/inotify/lease）；其他平台没有这些
+        # 内核接口，退回"跑命令 + 超时收尸"的可移植执行器。两条路都返回
+        # `(rc, out)`，上层不需要知道差别。
+        if not sys.platform.startswith("linux"):
+            from agent_stack.agents.drivers import local as LOCAL
+            return LOCAL.run_process(cmd, cwd, env, timeout=timeout)
+        return LIVE.wait_session(
+            cmd, cwd, env,
+            profile=_execution_profile(),
+            since=since if since is not None else time.time(),
+            session_cwd=str(cwd),
+            session_id=session_id,
+            operator_timeout=timeout,
+            log_fn=_log,
+        )
+
+    return _default
+
+
+def _get_llm():
+    if _llm is not None:
+        return _llm, _providers
+    from agent_stack.gateways import model as LLM
+    return LLM, LLM.providers
+
+
+# ── 转录：每轮都留下"对话 + 产物"，与后端无关 ─────────────────
+def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
+                prompt: str, out: str, rc: int, model: str = "",
+                session_id: str = "", input_tokens: int = 0,
+                output_tokens: int = 0, elapsed: float = 0.0,
+                error: str = "", note: str = "", files: list | None = None,
+                cwd: Path | str = "", conversation: list | None = None,
+                meta: dict | None = None,
+                log: Callable[[str], None] | None = None) -> None:
+    log = log or _log
+    base = Path(root).expanduser()
+    if not base.is_absolute():
+        # 相对根只出现在测试的假存储里（FakeSessionStore 默认 "."）；
+        # 在那里落盘会把转录写进当前工作目录，污染仓库。生产根的
+        # `topics_root()` 一定是绝对路径。
+        return
+    try:
+        from agent_stack.store import transcripts as TR
+        entry = TR.record(
+            base, topic or "_adhoc", key or role, role=role, driver=driver,
+            prompt=prompt, output=out, rc=rc, model=model,
+            session_id=session_id, input_tokens=input_tokens,
+            output_tokens=output_tokens, elapsed=elapsed, error=error,
+            note=note, files=list(files or []), cwd=cwd,
+            conversation=list(conversation or []),
+            meta={**(meta or {}), "sandbox": (meta or {}).get("sandbox", "")})
+        for skip in entry.get("skipped_files") or []:
+            log(f"  ! 产物未纳入转录：{skip.get('source')}（{skip.get('why')}）")
+        if entry.get("_write_error"):
+            log(f"  ! 转录写入失败：{entry['_write_error']}")
+    except Exception as exc:  # noqa: BLE001
+        # 转录是旁路：写不进去只丢一段记录，不能把跑完的会话判成失败。
+        log(f"  ! 转录写入失败（{type(exc).__name__}: {exc}）")
+
+
+def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
+                    timeout: int, difficulty: str, session, store,
+                    model: str, log: Callable[[str], None], fresh: bool,
+                    fresh_note: str, resume_id: str, topic_k: str, skey: str,
+                    sandbox: bool, toolsets: str,
+                    shell_meta: dict | None = None) -> SessionResult:
+    """走壳里的外部 agent（HTTP / 信箱 / 默认 agent + API）。
+
+    隔离、模型与用量由对方负责；`shell_meta` 记录这一轮由哪个壳、哪种
+    后端执行，写进转录供排查。
+    """
+    from agent_stack.agents.drivers.base import RunRequest
+
+    started = time.time()
+    shell_meta = dict(shell_meta or {})
+    shell_name = str(shell_meta.get("shell") or "")
+    backend = str(shell_meta.get("backend") or driver.name)
+    label = f"{driver.name}" + (
+        f"（壳 {shell_name}/{backend}）" if shell_name else "")
+    model = model or str(getattr(driver, "default_model", "") or "")
+    if sandbox:
+        log(f"  ! {role} 走壳内外部 agent {label}："
+            f"隔离由对方运行时提供，本机不再套 bwrap")
+    req = RunRequest(role=role, prompt=prompt, cwd=cwd, timeout=timeout,
+                     model=model, resume=resume_id, topic=topic_k, key=skey,
+                     difficulty=difficulty, toolsets=toolsets or "")
+    try:
+        res = driver.run(req)
+    except Exception as exc:  # noqa: BLE001
+        elapsed = round(time.time() - started, 1)
+        error = f"驱动 {driver.name} 执行失败：{type(exc).__name__}: {exc}"
+        log(f"  ! {error}")
+        _transcribe(root=(getattr(store, "root", None) or topics_root()),
+                    role=role, driver=driver.name, topic=topic_k, key=skey,
+                    prompt=prompt, out="", rc=1, model=model,
+                    elapsed=elapsed, error=error, cwd=cwd,
+                    meta={**shell_meta,
+                          "driver_error": type(exc).__name__}, log=log)
+        return SessionResult(rc=1, error=error, elapsed=elapsed)
+
+    elapsed = float(res.elapsed or round(time.time() - started, 1))
+    sid = str(res.session_id or "")
+    if sid and session:
+        try:
+            (store or SessionStore(topics_root())).record(
+                topic_k, skey, sid, res.model or model,
+                ((fresh_note or "handoff") if fresh
+                 else ("resumed" if resume_id else "new")))
+        except Exception as exc:  # noqa: BLE001
+            log(f"  ! 会话槽记录失败（{type(exc).__name__}: {exc}）")
+    note = "stopped" if res.stopped else ("handoff" if fresh else "")
+    _transcribe(root=(getattr(store, "root", None) or topics_root()),
+                role=role, driver=driver.name, topic=topic_k, key=skey,
+                prompt=prompt, out=res.out, rc=res.rc,
+                model=res.model or model, session_id=sid,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens, elapsed=elapsed,
+                error=res.error, note=note, files=res.files, cwd=cwd,
+                conversation=res.conversation,
+                meta={**res.meta, **shell_meta, "sandbox": "external"},
+                log=log)
+    if USAGE_SINK is not None:
+        try:
+            USAGE_SINK(role=role, cwd=str(cwd), tin=int(res.input_tokens),
+                       tout=int(res.output_tokens), model=str(res.model or model))
+        except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路）
+            pass
+    log(f"  ← {role}（{label}）结束 rc={res.rc}"
+        f"（{elapsed}s，输出 {len(res.out or '')} 字）")
+    return SessionResult(rc=res.rc, out=res.out, model=res.model or model,
+                         session_id=sid,
+                         resumed=bool(resume_id and sid and sid == resume_id),
+                         input_tokens=res.input_tokens,
+                         output_tokens=res.output_tokens, elapsed=elapsed,
+                         error=res.error, stopped=res.stopped)
+
+
+# ── 会话存储 / 用量计量 ─────────────────────────────────────
+# SessionStore / as_session_store / usage / default_dbs / latest_session_id
+# 已下沉到 ports.session（IO 边界）。本模块只 import 使用，不再实现。
+
+
+def _looks_like_resume_failure(out: str) -> bool:
+    """输出像不像"这条会话续不上"。
+
+    只认明确措辞，不用模糊的 `"resume" in out`：任务正文里出现 resume 这个词
+    的概率不低（"resume the work"），误判会白烧一整轮执行。
+    """
+    t = (out or "").lower()
+    return any(k in t for k in (
+        "no such session", "session not found", "unknown session",
+        "invalid session", "could not find session", "cannot find session",
+        "failed to resume", "cannot resume", "can't resume", "resume failed",
+    ))
+
+
+#: 上游"这次没跑成"的措辞。只认明确信号，不用模糊的 `"error" in out`：
+#: 任务正文里出现 error 这个词的概率不低，误判会白换一次模型。
+_UPSTREAM_MARKS = (
+    "rate-limited", "rate limited", "429", "too many requests",
+    "temporarily unavailable", "no available", "all attempts",
+    "502 bad gateway", "503 service", "504 gateway", "overloaded",
+    "quota exceeded", "insufficient quota", "connection refused",
+)
+
+
+def _looks_like_upstream(out: str) -> bool:
+    t = (out or "").lower()
+    return any(k in t for k in _UPSTREAM_MARKS)
+
+
+#: 模型偶发把整轮回答吐成一个 `<audio …>` 标签（2026-11-04 多次实测；
+#: 2026-11-12 的 scribe 实测又出现一次：49k 字全是把提示词塞进
+#: openai.fm 的音频 URL）。这类回答 rc=0，但**一个字的产物都没有**；
+#: 不识别就会被当成"这一轮成功但什么都没写"，随后把失败记到产物头上。
+_AUDIO_ONLY_RE = re.compile(r"^\s*<audio\b[\s\S]*?</audio>\s*$", re.I)
+
+#: 另一类 rc=0 垃圾：freellmapi 桥到 Copilot 消费版，上游撞墙时回一段
+#: 消费版 App 推广文案（HTTP 200/rc=0），同样没有任何产物。2026-11-12
+#: worker state.db 实测 sonar-reasoning 连回 4 次。这些是完整的消费版
+#: 推广短语，不会出现在真实产物里，故与 `_looks_like_upstream` 同口径
+#: 用特征短语子串匹配（不是模糊的单词）。
+_CANNED_SPAM_MARKS = (
+    "copilot moved to a new app",
+    "your request was not processed",
+    "install the new copilot app",
+)
+
+
+def _looks_like_garbage(out: str) -> bool:
+    """rc=0 但输出不是可用的回答：整段音频标签，或上游 canned 消费版垃圾。
+
+    音频只认**整段**：正文里正常引用一段 `<audio>` 不算——executor/scribe
+    的交付里不会整篇都是音频元素；而一个整段音频标签一定不是文件内容。
+    canned 垃圾认特征短语：整轮回答就是这段消费版推广文案，命中即无产物。
+    """
+    t = (out or "").strip()
+    if not t:
+        return False
+    if _AUDIO_ONLY_RE.match(t):
+        return True
+    low = t.lower()
+    return any(k in low for k in _CANNED_SPAM_MARKS)
+
+
+# ── 主入口 ──────────────────────────────────────────────────
+#: 角色 → 任务类型（config/models.json task_types 的键）。供给层按 kind
+#: 学质量：同一个模型做 review 常败做 code 很稳是常态——不把 kind 带到
+#: 选型，"按请求匹配"就只剩难度上限这一根轴。模块级（2026-11-13，原来是
+#: run() 里的局部表）：workstream 的返工换模型同样要按角色取 kind——两处
+#: 硬编码 kind="code" 让 scribe/explorer 的换人拿着**编码**排行选人，
+#: research 池里的候选顺序完全对不上。词汇表只留这一份。
+ROLE_KIND: dict = {"planner": "plan", "executor": "code",
+                   # 汇总者的主产物是长文交付报告 + 集成结论，按 plan 的
+                   # 长上下文/判断力选型；集成测试本身由执行者兜底。
+                   "assembler": "plan", "explorer": "research",
+                   "scribe": "research", "checker": "review",
+                   "manager": "ops", "handoff": "ops"}
+
+
+def run(role: str, prompt: str, cwd: Path | str, *,
+        timeout: int = 0,
+        difficulty: str = "normal",
+        session: tuple[str, str] | None = None,
+        store: SessionStore | None = None,
+        inst: str = "",
+        model: str = "",
+        toolsets: str | None = None,
+        fresh: bool = False,
+        fresh_note: str = "",
+        log_fn: Callable[[str], None] | None = None,
+        sandbox: bool = False,
+        ) -> SessionResult:
+    """起一个会话，并先拿**全局会话槽**（跨项目共享的内存/CPU 边界）。
+
+    多项目并行时，topic/wave 可以放得很开；真正限制同时活着几个 hermes
+    会话的是这个槽位管理器，而不是每个调用点的估算。槽位随会话结束释放；
+    内存低于 300MB 或 CPU≥90% 且有会话在跑时，新会话等待而不是失败；
+    API 已观测饱和时立即暂缓，不占模型租约、不起进程。
+    """
+    from agent_stack.runtime import capacity as CAP
+    # 壳里若是外部 agent / 默认 API agent，不经过本机模型层；壳里若是
+    # CLI（含默认 Hermes），仍需模型层。配置坏时交给 _run_inner 报真因。
+    external = False
+    try:
+        from agent_stack.agents import shell as SHELL
+        external = SHELL.resolve(role).external
+    except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _run_inner fail-closed 报出，这里只决定要不要模型层）
+        external = True
+    if _llm is None and not external:
+        try:
+            _get_llm()
+        except Exception as exc:  # noqa: BLE001（模型层没装好=会话失败）
+            return SessionResult(rc=1, error=f"模型层不可用：{exc}")
+    managed = False
+    try:
+        held = CAP.acquire_session_slot()
+        managed = True
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（槽位管理器坏了不挡会话）
+        log = log_fn or _log
+        log(f"  ! 会话槽管理器不可用，按无限制继续：{type(exc).__name__}: {exc}")
+        held = True      # 降级为"不受槽位管理"，不要误判成停止
+    if not held:
+        if not SHUTDOWN.requested() and CAP.api_pressure()[0] == "saturated":
+            return SessionResult(rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                                 error="API 饱和：暂缓新会话")
+        return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
+                             error="停止中：未取得会话槽")
+    try:
+        return _run_inner(
+            role, prompt, cwd, timeout=timeout, difficulty=difficulty,
+            session=session, store=store, inst=inst, model=model,
+            toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
+            log_fn=log_fn, sandbox=sandbox)
+    finally:
+        if managed:
+            try:
+                CAP.release_session_slot()
+            except Exception:  # noqa: BLE001  # noqa: swallow（释放失败最多少一个槽）
+                pass
+
+
+def _run_inner(role: str, prompt: str, cwd: Path | str, *,
+        timeout: int = 0,
+        difficulty: str = "normal",
+        session: tuple[str, str] | None = None,
+        store: SessionStore | None = None,
+        inst: str = "",
+        model: str = "",
+        toolsets: str | None = None,
+        fresh: bool = False,
+        fresh_note: str = "",
+        log_fn: Callable[[str], None] | None = None,
+        sandbox: bool = False,
+        ) -> SessionResult:
+    """起一个会话。返回 `SessionResult`。
+
+    `session=(topic, key)` 时自动续上上次那条；没有就新开。
+    `fresh=True` 时**不续**旧会话，但仍把新会话 id 记到同一个 `(topic,key)`
+    槽——这是交接（handoff）专用的：旧会话已接近窗口上限，续它只会更糟，
+    于是开一条全新会话**代替**它；记到同一个槽，后续轮次 `get` 到的就是
+    新会话，不会再次读到旧的、再次触发交接（那会是死循环）。
+    `fresh_note` 只改账本里那条记录的"原因"（默认写 `handoff`）。调用方
+    换人不换原因会看不清是谁开的这条会话。
+    `model` 显式指定时不再走策略（用于固定模型的场景，如自检）。
+    """
+    log = log_fn or _log
+    # **参数校验放在最前**：一次会话一旦起起来就有真副作用（state.db 里会
+    # 多一条会话、可能写文件）。空串必须在碰任何东西之前被拦下。
+    # 角色 → 任务类型：见模块级 ROLE_KIND（单一事实源，2026-11-13 从局部
+    # 表提升——workstream 返工换模型也要按角色取 kind）。
+    kind = ROLE_KIND.get(str(role or ""), "")
+
+    if toolsets is not None and not str(toolsets).strip():
+        raise ValueError(
+            "toolsets 不能传空串：hermes 的 -t 不接受空值，空串会被当成\"没给\" "
+            "从而带上全量工具。要角色默认传 None；要无工具的模型调用请走 "
+            "gateways.model.complete_json。（实测 2026-11-04：`-t ""` 带着 "
+            "terminal 跑掉了规划的 195k token 会话，`-t none` 则 rc=2 被拒）")
+
+    # **停止中不许起新会话。** 这一条在所有副作用之前：不起进程、不占模型租约、
+    # 不读角色提示词、不写会话账本。为什么查在这里而不是查在各处循环里，
+    # 见 `runtime/shutdown.py` 开头那段实测日志（2026-11-04 08:57:59：SIGTERM
+    # 之后返工环又起了一个新会话，主进程越过 TimeoutStopUSec 被 SIGKILL）。
+    # 这里拦的是**v3 的副作用**；真正 fork 前的最后一道在通路层
+    # （`runtime/liveness.wait_session`），因为 v2 的三条老通路不经过这里。
+    if SHUTDOWN.requested():
+        log(f"  ⇢ 停止中，不起 {role} 会话（{SHUTDOWN.reason()}）")
+        return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
+                             error=f"停止中：{SHUTDOWN.reason()}")
+
+    # **cwd 必须解析成绝对路径。**
+    # 相对路径（尤其是默认的 `"."`）会让 `wait_session` 的 `session_cwd`
+    # 与 hermes 记在 `sessions.cwd` 里的真实路径对不上，于是判活永远
+    # 找不到这条会话——进程早就退出了，`wait_session` 还在等 pidfd/inotify，
+    # 表现为"规划中…"卡十几分钟没有下一行日志。实测踩过一次。
+    cwd = Path(cwd).expanduser().resolve()
+    t_start = time.time()
+
+    topic_k, skey = session if session else ("", "")
+    resume_id = "" if fresh else (
+        (store or SessionStore(topics_root())).get(topic_k, skey)
+        if session else "")
+    if resume_id:
+        log(f"  · {role} 续会话 {resume_id}")
+
+    # 角色提示词只拼给**新会话**。注释和实现曾经是两回事：原来这行
+    # 无条件拼，续上的会话里本来就有它——base.act 在续会话时也拼了一份
+    # 自己的（`self.prompt()`），于是每个续会话的角色提示词都发两遍，
+    # 实测一次会话多出近千字节的重复身份说明。fresh/resume 的判定必须
+    # 在拼接之前完成，所以这段挪到了 resume_id 计算之后。
+    from agent_stack.core import capabilities as CAP
+    sysmsg = "" if resume_id else CAP.role_prompt(role, _stack_root())
+    full = f"{sysmsg}\n\n---\n\n{prompt}" if sysmsg else prompt
+
+    # ① 后端选择：配置把某个角色交给外部驱动时，从这里分出去。
+    #    CLI 驱动返回 None，走下面逐字节不变的 Hermes / argv 模板路径。
+    #    外部驱动拿到的是 `full`（含角色身份），与 CLI 新会话看到的一致。
+    try:
+        from agent_stack.agents import shell as SHELL
+        decision = SHELL.resolve(role)
+    except Exception as exc:  # noqa: BLE001
+        return SessionResult(rc=1, error=f"agent 壳配置错误：{exc}")
+    if decision.external:
+        return _run_via_driver(
+            decision.driver, role=role, prompt=full, cwd=cwd, timeout=timeout,
+            difficulty=difficulty, session=session, store=store, model=model,
+            log=log, fresh=fresh, fresh_note=fresh_note,
+            resume_id=resume_id, topic_k=topic_k, skey=skey,
+            sandbox=sandbox, toolsets=toolsets or "",
+            shell_meta=decision.meta)
+    shell_meta = decision.meta
+
+    # ② 沙箱策略：Linux 默认 fail-closed；无 bwrap 的平台按配置显式降级。
+    sandbox_note = ""
+    if sandbox:
+        from agent_stack.core import sandbox_policy as SPOLICY
+        enabled, required, sandbox_why = SPOLICY.decision()
+        if required:
+            from agent_stack.runtime import sandbox as SANDBOX
+            try:
+                SANDBOX.require_quad_sandbox()
+            except SANDBOX.SandboxUnavailable as exc:
+                return SessionResult(rc=1, out=str(exc), error=str(exc))
+        if not enabled:
+            log(f"  ! {role} 沙箱按平台策略关闭：{sandbox_why}")
+            sandbox = False
+            sandbox_note = "off"
+        else:
+            sandbox_note = "on"
+
+    # 模型：显式给了就用给的，否则走策略
+    hp = ""
+    # 租约键**只算一次**：acquire / 心跳续租 / finally 释放必须用同一个键。
+    # 没有 session 槽位的并发调用（探索扇出）用随机后缀，保证每个会话
+    # 拿到不同的模型；有槽位时用槽位名，续会话仍粘住同一个模型。
+    # 租约键必须带 **topic**：不同项目里的同名工作流（都叫 assembler:assembly）
+    # 如果只用 role#pid#skey，会被策略当成同一个 agent，三个项目拿到同一个
+    # 模型并互相覆盖 hold——多项目并行时这是"每模型并发=1"失效的直接原因。
+    _slot = inst or (f"{topic_k}:{skey}" if session else uuid.uuid4().hex[:8])
+    hold_key = f"{role}#{os.getpid()}#{_slot}"
+    if model:
+        _, provs = _get_llm()
+        try:
+            hp = provs.hermes_provider_of(model) if provs else ""
+        except Exception:
+            hp = ""
+    else:
+        llm, provs = _get_llm()
+        # **亲和按工作流槽位隔离，不按角色全局粘住。**
+        # 原来的 `role:executor` 是全局键：一个角色在某个项目里碰巧用了
+        # nemotron-lightning，之后所有项目的所有 executor 都会优先回它，
+        # 导致 700+ 个免费模型里只有少数几个被反复调用、额度很快打满。
+        # 现在同一 (topic, workstream) 内仍然粘住（避免重 prime 上下文），
+        # 不同项目/不同工作流各自选型，模型池自然分散。
+        # **没有会话槽位就没有亲和**：发现扇出、life、bridge 这类一次性
+        # 调用不该留下 `role:explorer` 这种全局粘性——那会让"某个项目的
+        # 一个 agent 上次用过某模型"变成所有项目/所有 agent 的默认首选。
+        # 亲和只在同一 (topic, workstream) 槽位内有效；模型本身从不被
+        # affinity 占用，其他 agent 随时可以 acquire 它（占用只看 hold 租约）。
+        # handoff（fresh=True，真交接）不受模型亲和影响（2026-11-14 用户
+        # 口径）：交接是新会话新开始，选型按当前池况重新判断。续会话
+        # （非 fresh）保持 (topic, workstream) 槽位粘性，避免重 prime。
+        affinity = (f"ws:{topic_k}:{skey}:{role}"
+                    if session and not fresh else "")
+        from agent_stack.runtime import capacity as _CAP
+        try:
+            e = llm.acquire(hold_key, difficulty=difficulty,
+                            affinity=affinity, hermes_only=True,
+                            kind=kind)
+            model = str((e or {}).get("model") or "")
+            if model and provs:
+                try:
+                    hp = provs.hermes_provider_of(model)
+                except Exception:
+                    hp = ""
+        except Exception as exc:
+            # 策略取模型失败 ≠ "可以用 profile 默认模型"：退回 profile 默认
+            # 会绕过并发=1 的租约和免费硬闸（默认指向什么都由 profile 说了算）。
+            # 这是一个暂缓条件（资源/策略暂时给不出模型），不烧任务轮数。
+            log(f"  ! 取模型失败，暂缓本轮（不退回 profile 默认）："
+                f"{type(exc).__name__}: {exc}")
+            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                                 error=f"取模型失败：{type(exc).__name__}: {exc}")
+        if not model:
+            log("  ! 策略没有可独占的模型（全部被占/冷却/被闸门挡住），"
+                "暂缓本轮（不退回 profile 默认：那会绕过并发=1 与免费硬闸）")
+            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                                 error="没有可独占的模型：暂缓本轮")
+    if model:
+        log(f"  · {role} 用 {model}（难度 {difficulty}）")
+
+
+    tool_str = CAP.role_toolsets(role) if toolsets is None else toolsets.strip()
+
+    def _build(use_resume: str, use_model: str = "", use_provider: str = "") -> list[str]:
+        # v6.5 执行引擎适配缝：config/runtime.json engine=command 时改走
+        # 自定义 argv 模板（docs/RUNTIME-ADAPTER.md）；缺省/坏档逐字节
+        # 等价下面的 hermes 出厂路径。
+        from agent_stack.core import execution as _exec
+        custom = _exec.custom_argv(profile=_execution_profile(), tools=tool_str,
+                                   prompt=(prompt if use_resume else full),
+                                   model=use_model, provider=use_provider,
+                                   resume=use_resume)
+        if custom is not None:
+            return custom
+        c = [_hermes_bin(), "--profile", _execution_profile(), "-t", tool_str]
+        if use_resume:
+            # --no-restore-cwd：会话里记的 cwd 是上一轮的 worktree，
+            # 而 worktree 每轮都会被重建。不关掉恢复，hermes 会 cd 到
+            # 一个可能已经不存在的目录。
+            c += ["--resume", use_resume, "--no-restore-cwd"]
+        c += ["-z", (prompt if use_resume else full)]
+        if use_model:
+            c += ["-m", use_model]
+            # **必须带 --provider**：不带的话 hermes 会把模型名发给它的
+            # 默认 provider，对方不认识这个模型名 → 先失败再回退，白等一轮。
+            if use_provider:
+                c += ["--provider", use_provider]
+        return c
+
+    env = {**os.environ, "PYTHONUNBUFFERED": "1",
+           "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
+    provider_env: dict[str, str] = {}
+    try:
+        _, provs = _get_llm()
+        if provs:
+            provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
+            env.update(provider_env)
+    except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
+        pass
+
+    runner_env = env
+    if sandbox:
+        allowed = {
+            "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+            "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV", "TMPDIR",
+            "AGENT_STACK_HOME", "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
+            *provider_env,
+        }
+        runner_env = {k: v for k, v in env.items() if k in allowed}
+        runner_env[SANDBOX.SANDBOXED_ENV] = "1"
+        runner_env["AGENT_STACK_SANDBOX_POLICY"] = "quad-v1"
+        runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    runner = _get_runner()
+    llm, _ = _get_llm()
+
+    # 心跳：会话在跑就续租。不续的话租约 2 分钟被回收，另一个 agent 会拿到
+    # 同一个模型——那正是"并发用不同模型"要避免的。反过来会话停了这个线程
+    # 也停，租约自动过期，优质模型不会被一个不干活的会话长期占着。
+    stop_hb = threading.Event()
+
+    def _heartbeat() -> None:
+        try:
+            interval = getattr(getattr(llm, "policy", None), "HOLD_HEARTBEAT", 30)
+        except Exception:  # noqa: BLE001  # noqa: swallow（拿不到旋钮就用出厂间隔，不值得让心跳线程起不来）
+            interval = 30
+        miss = 0
+        while not stop_hb.wait(interval):
+            try:
+                if not llm.renew(hold_key):
+                    return
+                miss = 0
+            except Exception as exc:
+                # 续"不上"和续"报错"是两件事：不上是租约确实没了（别人可以拿这个
+                # 模型），报错时租约可能已经过期而我们还在跑。静默吞掉 = 没有任何
+                # 人知道"并发用同一模型"的保护已经不在了。
+                miss += 1
+                if miss in (1, 20):
+                    log(f"  ! 模型租约续租异常 ×{miss}（并发保护可能已失效）："
+                        f"{type(exc).__name__}: {exc}")
+
+    hb = threading.Thread(target=_heartbeat, daemon=True)
+    if model and not _is_injected():
+        hb.start()
+
+    # 清掉本线程上一轮会话的峰值样本：非 Linux 的本地执行器把采样回填在
+    # 线程本地量里，本轮若没测到（启动失败/被闸门挡住）读到的必须是 0，
+    # 不能把上一轮的值再记一次。
+    try:
+        from agent_stack.runtime import liveness as _LIVE0
+        _reset = getattr(_LIVE0, "reset_last_rss", None)
+        if callable(_reset):
+            _reset()
+    except Exception:  # noqa: BLE001  # noqa: swallow（清不掉残留样本：最坏把一条旧峰值重复记一次，不阻断会话）
+        pass
+
+    def _execute(argv: list[str], limit: int, since: float, sid: str) -> tuple[int, str]:
+        if sandbox:
+            argv, note = SANDBOX.wrap_quad(argv, cwd, profile=_execution_profile())
+            log(f"  · {role} 会话隔离：{note}")
+        return runner(argv, cwd, runner_env, limit, since, sid)
+
+    try:
+        log(f"  → {role} 会话启动（cwd={cwd}）")
+        rc, out = _execute(_build(resume_id, model, hp), timeout, t_start, resume_id)
+        log(f"  ← {role} 会话结束 rc={rc} "
+            f"（{round(time.time() - t_start, 1)}s，输出 {len(out or '')} 字）")
+        # **负 rc + 停止旗 = 我们自己把这个会话打死的**。systemd 的
+        # `KillMode=control-group` 会把子进程一起 SIGTERM，实测 journal 里
+        # 就是 `rc=-15`。它既不是上游故障，也不该触发换模型。
+        killed_by_us = rc < 0 and SHUTDOWN.requested()
+
+        # **上游把这一轮打回来了 → 换一个家族再试一次。**
+        # 为什么必须换家族而不是"同一个模型再来一次"：429/额度耗尽不是
+        # 抖动，是"这家现在不给"。实测 2026-11-04 17:10 的探索会话：
+        # qwen-3.8-27b 走 llmhub，三次重试全是 rate-limited，403 秒后
+        # rc=2 交白卷——而同一时刻 gemini-3.6-flash / nemotron 都活着。
+        # 只换会话不换模型，等于让同一个人拿着同一张欠费卡再刷一次。
+        # 注入 runner 的测试默认不换模型（没有可用的假 llm 时会去碰真网关）；
+        # 显式注入了 llm 的测试则允许，这样这条路径本身也能被单测。
+        # **换人不能重新领一份完整预算。** 一次会话的 timeout 是"这件事
+        # 最多花多久"，不是"每个模型各花这么久"。实测 2026-11-04 17:21：
+        # nemotron 159s 失败 → 换 gpt-oss-120b 又跑满 420s → 总耗时 580s，
+        # 外层 900s 的探索窗口被吃掉三分之二，而两次都没产出。
+        # 这里把 deadline 钉在第一次调用之前，换人只能用剩下的时间。
+        deadline = (t_start + timeout) if timeout and timeout > 0 else 0.0
+        garbage = bool(rc == 0 and _looks_like_garbage(out))
+        if garbage:
+            log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+        if (model and not killed_by_us
+                and ((rc != 0 and _looks_like_upstream(out)) or garbage)
+                and (_llm is not None or not _is_injected())):
+            fam = ""
+            try:
+                _, provs2 = _get_llm()
+                fam = provs2.family(model) if provs2 else ""
+            except Exception:  # noqa: BLE001
+                fam = ""
+            try:
+                llm.report_failure(model, "model" if garbage else "gateway",
+                                   (out or "")[:200])
+            except Exception:  # noqa: swallow（上报失败不该挡住换人）
+                pass
+            try:
+                llm.release(hold_key)
+            except Exception:  # noqa: swallow（释放失败也会到期回收）
+                pass
+            alt = ""
+            try:
+                e2 = llm.acquire(hold_key, difficulty=difficulty, kind=kind,
+                                 affinity=(f"ws:{topic_k}:{skey}:{role}"
+                                           if session else ""),
+                                 hermes_only=True, exclude_family=fam)
+                alt = str((e2 or {}).get("model") or "")
+            except Exception as exc:  # noqa: BLE001
+                log(f"  ! 换模型失败：{type(exc).__name__}: {exc}")
+            left = int(deadline - time.time()) if deadline else 0
+            if alt and alt != model and (not deadline or left >= 60):
+                hp2 = ""
+                try:
+                    _, provs2 = _get_llm()
+                    hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
+                except Exception:  # noqa: BLE001
+                    hp2 = ""
+                log(f"  ↻ {'模型输出不可用' if garbage else '上游不可用'}"
+                    f"（{model}），换 {alt} 重试一次"
+                    f"（家族 {fam or '?'} 已排除）")
+                model, hp = alt, hp2
+                t_start = time.time()
+                # 新会话而不是续：旧会话绑的是那个已经欠费的模型，
+                # 而且它没有产出任何可继承的东西。
+                resume_id = ""
+                rc, out = _execute(_build("", model, hp),
+                                   (left if deadline else timeout), t_start, "")
+                log(f"  ← {role} 换模型后结束 rc={rc} "
+                    f"（{round(time.time() - t_start, 1)}s，"
+                    f"输出 {len(out or '')} 字）")
+                if rc == 0 and _looks_like_garbage(out):
+                    # 换人后仍是垃圾回答（音频标签/canned 垃圾）：如实判失败。
+                    # rc=0 会让上层以为"这一轮成功了只是没写文件"，下一轮再把
+                    # 失败记到产物上。
+                    rc = 1
+                    log("  ! 换模型后仍是垃圾回答（音频标签/canned 垃圾）：如实记这一轮失败")
+        resumed = bool(resume_id)
+        # 续不上就换新会话重跑一次，而不是让整个任务失败。
+        # 会话可能被 prune、profile 换库、或 id 属于另一个 profile；
+        # 这些都不是任务的错，记忆断了不该等于活干不成。
+        if (resume_id and not killed_by_us and rc != 0
+                and _looks_like_resume_failure(out)):
+            log(f"  ! 会话 {resume_id} 续不上（{out.strip()[:80]}），改用新会话重跑")
+            t_start = time.time()
+            # 新会话仍用策略选出的模型/供应商：原来是 _build("") 把
+            # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
+            rc, out = _execute(_build("", model, hp), timeout, t_start, "")
+            resume_id, resumed = "", False
+        if rc != 0 and model and not killed_by_us:
+            try:
+                llm.report_failure(model, "gateway", out[:200])
+            except Exception:  # noqa: swallow（失败上报尽力而为，不能盖住真正的会话结果）
+                pass
+
+        sid = ""
+        if session or sandbox:
+            deadline = time.monotonic() + 2.0 if sandbox else 0.0
+            while True:
+                sid = (resume_id if sandbox and resumed and session_exists(resume_id)
+                       else latest_session_id(t_start, str(cwd)))
+                if sid or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+            if not sid:
+                # 没有 Hermes state.db 的执行引擎（claude/codex/自研 runner）
+                # 可以把会话 id 打在输出里；配置正则就抓一次，抓不到不伪造。
+                from agent_stack.core import execution as _exec
+                sid = _exec.session_id_from_output(out)
+            if sandbox and not sid:
+                detail = (out or "").strip()[-300:]
+                error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
+                         + (f"：{detail}" if detail else ""))
+                log(f"  ! {error}")
+                return SessionResult(rc=1, out=error, model=model,
+                                     resumed=resumed, elapsed=round(time.time() - t_start, 1),
+                                     error=error)
+            if sid and session:
+                (store or SessionStore(topics_root())).record(
+                    topic_k, skey, sid, model,
+                    ((fresh_note or "handoff") if fresh
+                     else ("resumed" if resumed else "new")))
+
+        tin, tout = usage(sid) if sid else (0, 0)
+        if USAGE_SINK is not None:
+            try:
+                USAGE_SINK(role=role, cwd=str(cwd), tin=int(tin),
+                           tout=int(tout), model=str(model))
+            except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
+                pass
+        elapsed = round(time.time() - t_start, 1)
+        # 会话结束后先把这一轮写进系统自己的转录账本：Hermes 的 state.db
+        # 之外也必须留住"谁、用什么模型、看了什么、说了什么、产出了什么"。
+        _transcribe(
+            root=(getattr(store, "root", None) or topics_root()),
+            role=role, driver="cli", topic=topic_k, key=skey,
+            prompt=full, out=(out or ""), rc=int(rc), model=model,
+            session_id=sid, input_tokens=tin, output_tokens=tout,
+            elapsed=elapsed,
+            error=("" if int(rc) == 0 else str(out or "")[:400]),
+            note=("stopped" if killed_by_us else
+                  ("sandbox-off" if sandbox_note == "off" else "")),
+            cwd=cwd, meta={**shell_meta,
+                           "sandbox": sandbox_note or "off",
+                           "resumed": resumed}, log=log)
+        return SessionResult(rc=rc, out=out, model=model, session_id=sid,
+                             resumed=resumed, input_tokens=tin,
+                             output_tokens=tout, stopped=killed_by_us,
+                             elapsed=elapsed)
+    except Exception as exc:
+        return SessionResult(rc=1, out=f"{type(exc).__name__}: {exc}",
+                             model=model, session_id=resume_id,
+                             elapsed=round(time.time() - t_start, 1),
+                             error=f"{type(exc).__name__}: {exc}")
+    finally:
+        stop_hb.set()
+        # 实测 RSS 喂给准入层（V5-D6）：子进程的 VmHWM 在 reap 前才读得到，
+        # 这里进程刚退（或正被杀）——读不到就是 0，admission 会忽略。
+        # 只认默认 liveness 执行器：注入的测试 runner 不产生真实子进程，
+        # 不能把线程里上一轮的残留值再记一遍。
+        if _runner is None:
+            try:
+                from agent_stack.runtime import admission as ADM
+                from agent_stack.runtime import liveness as _LIVE
+                # 线程本地量：并发会话不会互相串味；结束/超时/被杀都算样本。
+                read = getattr(_LIVE, "last_rss_mb", None)
+                mb = read() if callable(read) else getattr(
+                    _LIVE, "last_session_rss_mb", 0.0)
+                if mb > 0:
+                    ADM.observe(role, mb)
+            except Exception:  # noqa: swallow（采样失败 = 少一条样本）
+                pass
+        try:
+            llm.release(hold_key)
+        except Exception:  # noqa: swallow（不释放也会被租约到期回收）
+            pass
+
+
+def _is_injected() -> bool:
+    return _runner is not None
+
+
+_PROFILE_CACHE: str | None = None
+
+
+def _execution_profile() -> str:
+    """栈的会话固定跑在哪个 hermes profile（适配契约的单一事实源）。
+
+    读 `config/hermes-profiles.json`（execution_profile / role_overrides），
+    读不到退回出厂契约 "worker"——**热路径，读一次缓存**。hermes 的 profile
+    决定工具集/MCP/会话库，模型由调用方逐次 `-m` 指定，与 profile 无关。
+    """
+    global _PROFILE_CACHE
+    if _PROFILE_CACHE is None:
+        try:
+            from pathlib import Path
+            cfg = Path(__file__).resolve().parents[3] / "config" / "hermes-profiles.json"
+            import json as _json
+            d = _json.loads(cfg.read_text(encoding="utf-8"))
+            _PROFILE_CACHE = str(d.get("execution_profile") or "worker")
+        except Exception:  # noqa: swallow（契约文件读不到退回出厂 profile：会话照常起，只是丢了自定义映射）
+            _PROFILE_CACHE = "worker"
+    return _PROFILE_CACHE
+
+
+def _hermes_bin() -> str:
+    # v6.5：bin 解析进执行引擎适配缝（env > 配置 bin > 出厂路径），见 core/execution
+    from agent_stack.core import execution as _exec
+    return _exec.engine_bin()

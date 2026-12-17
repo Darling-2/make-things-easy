@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""golden v2 并排对照 —— 同题重放 vs 原始账本的机械指标对比。
+
+用法：
+  python3 scripts/eval_compare.py <原topic> <重放topic> [--md]
+
+只读账本、零模型调用。指标（对齐 eval_baseline 的口径）：
+  · 总耗时（h）：created_at → updated_at
+  · 轮数：meta.rounds 各阶段之和（infra_streak 除外，与 note_integrated 同口径）
+  · 工作流：ok/total（succeeded 记 ok）
+  · infra 事件：events.jsonl 里 infra 类行数（上游不可用/VERIFY_ENV/建 worktree）
+  · 结局：终审通过 / 跳过续做 / failed…
+
+v6.3 立的约：replay 闭环后与原账本并排，这是"系统变好/变坏"的第一份
+可判定证据。重放未闭环时也能跑（标 in-flight），但结论要等终审。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_stack.store.topic import TopicStore  # noqa: E402
+
+_INFRA_RX = re.compile(
+    r"上游不可用|HTTP 50[23]|\b429\b|VERIFY_ENV|rc=127|建 worktree|"
+    r"无合并基线|index\.lock|基建", re.I)
+
+
+def _ts(v: str) -> datetime | None:
+    try:
+        return datetime.strptime(str(v or ""), "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+
+
+def metrics(store: TopicStore, name: str) -> dict:
+    t = next((x for x in store.list() if x.name == name), None)
+    if t is None:
+        return {"name": name, "missing": True}
+    d = store.dir(name)
+    meta: dict = {}
+    try:
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # noqa: swallow（meta 缺 = 指标留空）
+        pass
+    c, u = _ts(meta.get("created_at")), _ts(meta.get("updated_at"))
+    hours = round((u - c).total_seconds() / 3600, 1) if c and u else None
+    rounds = sum(int(v) for k, v in (meta.get("rounds") or {}).items()
+                 if isinstance(v, (int, float)) and k != "infra_streak")
+    ok = total = 0
+    try:
+        wss = store.load_workstreams(name)
+        total = len(wss)
+        ok = sum(1 for w in wss if w.ok)
+    except Exception:  # noqa: swallow（读不出工作流 = 0/0）
+        pass
+    infra = 0
+    try:
+        for ln in (d / "events.jsonl").read_text(encoding="utf-8").splitlines():
+            if ln.strip() and _INFRA_RX.search(ln):
+                infra += 1
+    except OSError:  # noqa: swallow（没有事件文件 = 0）
+        pass
+    return {"name": name, "phase": t.phase, "hours": hours, "rounds": rounds,
+            "ws_ok": ok, "ws_total": total, "infra_events": infra,
+            "closed_reason": str(meta.get("closed_reason") or "")[:80],
+            "missing": False}
+
+
+def _row(m: dict) -> str:
+    if m.get("missing"):
+        return f"| {m['name']} | （账本里不存在） | | | | |"
+    return (f"| {m['name'][:52]} | {m.get('phase','')} | {m.get('hours','?')}h "
+            f"| {m.get('rounds','?')} | {m.get('ws_ok','?')}/{m.get('ws_total','?')} "
+            f"| {m.get('infra_events','?')} |")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("original")
+    ap.add_argument("replay")
+    ap.add_argument("--md", action="store_true", help="输出 markdown 表")
+    a = ap.parse_args()
+    store = TopicStore()
+    o, r = metrics(store, a.original), metrics(store, a.replay)
+    if a.md:
+        print("| topic | 相位 | 耗时 | 轮数 | ws ok | infra 事件 |")
+        print("|---|---|---|---|---|---|")
+        print(_row(o))
+        print(_row(r))
+    else:
+        print(json.dumps({"original": o, "replay": r}, ensure_ascii=False,
+                         indent=1))
+    if not o.get("missing") and not r.get("missing"):
+        d_h = (r.get("hours") or 0) - (o.get("hours") or 0)
+        d_r = (r.get("rounds") or 0) - (o.get("rounds") or 0)
+        d_i = (r.get("infra_events") or 0) - (o.get("infra_events") or 0)
+        print(f"\nΔ 重放-原始：耗时 {d_h:+.1f}h ｜ 轮数 {d_r:+d} ｜ "
+              f"infra 事件 {d_i:+d}")
+        if r.get("phase") not in ("closed",):
+            print("⚠ 重放未闭环（%s）——以上是中途快照，结论等终审"
+                  % r.get("phase"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

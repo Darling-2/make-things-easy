@@ -1,0 +1,127 @@
+{
+  "mode": "unrestricted",
+  "flow": {
+    "wave_concurrency": 64
+  },
+  "attempt_budget": {
+    "per_day": 0,
+    "pacing": false,
+    "min_burst": 0
+  },
+  "integrations_per_day": 0,
+  "explorer_backlog_per_day": 0,
+  "defer_when_user_busy": true,
+  "user_busy_grace_s": 120,
+  "self_review_every": 0,
+  "due": {
+    "scale": 0.75
+  },
+  "restarts": {
+    "per_hour": 12
+  },
+  "timeout_budget": {
+    "implement_s": 7200,
+    "propose_s": 1800,
+    "audit_s": 1800,
+    "explore_note_s": 1800,
+    "explore_note_min_interval_s": 300
+  },
+  "models": {
+    "respect_provider_quota": true,
+    "hot_calls_per_window": 0,
+    "window_s": 3600,
+    "free_only": true,
+    "paid_allow": [],
+    "affinity_max_wait_s": 90,
+    "cooldown_steps_s": [
+      45,
+      120,
+      240,
+      420
+    ]
+  },
+  "concurrency": {
+    "max_concurrent": "auto",
+    "ceiling": 4,
+    "system_budget_mb": 4096,
+    "session_mb": 0,
+    "per_model_concurrent": 1,
+    "cooldown_s": 15,
+    "admit_backoff_h": 2.0,
+    "role_caps": {
+      "planner": 4,
+      "executor": 8,
+      "explorer": 8,
+      "assembler": 4,
+      "checker": 1,
+      "scribe": 1,
+      "manager": 1
+    }
+  },
+  "turns": {
+    "agent_max_turns": 150,
+    "life_profile_max_turns": 80,
+    "worker_profile_max_turns": 80,
+    "manager_profile_max_turns": 80,
+    "delegation_max_iterations": 500,
+    "max_concurrent_children": 8,
+    "code_execution_max_tool_calls": 100,
+    "recursion_max_depth": 5,
+    "session_max_children": 8
+  },
+  "bridge": {
+    "max_runs_per_hour": 0
+  },
+  "explorer": {
+    "promote_per_round": 4,
+    "collect_per_round": 24
+  },
+  "gating": {
+    "mute_after_manual": 4,
+    "muted_ttl_hours": 1,
+    "starvation_after_rounds": 4,
+    "starvation_after_hours": 3
+  },
+  "pipeline": {
+    "max_rework": 8,
+    "stall_rounds": 5,
+    "max_replan": 4,
+    "max_questions": 4,
+    "plan_cap_t0": 4,
+    "plan_cap_t1": 8,
+    "plan_cap_t2": 16,
+    "max_handoffs": 20
+  },
+  "external": {
+    "submit_enabled": true,
+    "submit_per_day": 0
+  },
+  "autonomy": {
+    "auto_retry_max": 3
+  },
+  "unit": {
+    "max_depth": 0,
+    "max_total_units": 0,
+    "dynamic_budget": true,
+    "require_independent_checker": false,
+    "turnaround": true,
+    "contracts": true,
+    "b3_gate_passed": true,
+    "max_repair": 3,
+    "max_supplement": 2,
+    "contract_revision_cap": 3,
+    "digest_max_tokens": 1200,
+    "digest_supplement_max_tokens": 600,
+    "topic_max_calls": 3000,
+    "topic_max_tokens": 10000000,
+    "topic_max_active_wall_h": 72,
+    "session_timeout_s": 900,
+    "infra_pause_streak": 3,
+    "budget_soft_ratio": 0.8,
+    "budget_suspend_max_h": 72,
+    "depth_override": [],
+    "adapt_promotion": true,
+    "intake_cutover": true,
+    "wave_size": 3
+  }
+}

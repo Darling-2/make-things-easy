@@ -1,0 +1,305 @@
+/* base.css — agent-stack 三张页面（控制台 / 观测台 / 旧看板）共用的设计系统。
+
+   为什么要有这一个文件：三页原先各写一套配色（obs 与 console 是同一套蓝灰，
+   flow 是 GitHub 深色系），同一个"在跑"在三个页面上是三种颜色。运维界面里
+   颜色只承担一件事——状态。状态色分叉，就等于读表要先问"这是哪张表"。
+   所以：**颜色只在这一处定义**，页面只许引用、不许重定义
+   （tests/unit/test_dashboard_assets.py 机器核对）。
+
+   数字用窄体（Liberation/Nimbus Sans Narrow，本机 fc-list 实测存在）：
+   这台机器的界面是仪表板，读数比正文重要，窄体在同一行里塞得下更多数字，
+   而且不需要下载任何字体（页面必须无外链）。
+*/
+
+:root {
+  /* 底与面：石墨带一点青绿，不是中性近黑——纯黑底会让状态色看起来像装饰 */
+  --bg: #0a1013;
+  --panel: #101a1f;
+  --panel-2: #16232b;
+  --panel-3: #1d2d36;
+  --line: #24363f;
+  --line-soft: #18262d;
+  --edge: rgba(190, 226, 236, .055);   /* 面板上沿的一道亮边，代替满屏投影 */
+
+  --text: #e6eef1;
+  --dim: #97aab5;
+  --faint: #647887;
+
+  /* 状态：只有四个。青=在动，苔=成了，琥珀=要人，锈红=死了/急停 */
+  --flow: #4fb6ae;
+  --ok: #7fb86a;
+  --warn: #d9a257;
+  --bad: #d9647a;
+  --accent: var(--flow);          /* 旧页面里的名字，保持可用 */
+  --pm: #8f8ac0;                  /* 模型名等"身份"色，不参与状态判断 */
+
+  /* 工牌色：obs 给每个 job 一个身份色。降饱和，避免和状态色抢注意力 */
+  --job-0: #3f8fa8; --job-1: #7d78ad; --job-2: #b98d4f; --job-3: #6ea35f;
+  --job-4: #b25c71; --job-5: #4fb6ae; --job-6: #9c7bb0; --job-7: #8b9457;
+
+  --f-ui: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC",
+          "Microsoft YaHei", system-ui, sans-serif;
+  --f-num: "Liberation Sans Narrow", "Nimbus Sans Narrow",
+           "DejaVu Sans Condensed", "Arial Narrow", var(--f-ui);
+  --mono: "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono CJK SC",
+          ui-monospace, Menlo, Consolas, monospace;
+
+  /* 三档圆角，按层级给，不是所有东西一个数 */
+  --r-chip: 3px;
+  --r-ctl: 6px;
+  --r-zone: 10px;
+
+  --topbar-h: 52px;
+  --nav-w: 176px;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.55 var(--f-ui);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 底纹：极淡的一格网格，只在最深处可见。给"机舱"感，不抢读数 */
+body::before {
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(1100px 520px at 78% -12%, #12262c 0%, transparent 60%),
+    repeating-linear-gradient(90deg, var(--line-soft) 0 1px, transparent 1px 96px);
+  opacity: .5;
+}
+body > * { position: relative; z-index: 1; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: var(--flow); }
+
+:focus-visible { outline: 2px solid var(--flow); outline-offset: 1px; border-radius: 2px; }
+::selection { background: rgba(79, 182, 174, .3); }
+
+/* ── 文字角色 ─────────────────────────────────────────────── */
+.mono { font-family: var(--mono); }
+.mono-s { font-family: var(--mono); font-size: 11px; }
+.num { font-family: var(--f-num); font-variant-numeric: tabular-nums; }
+.dim { color: var(--dim); }
+.faint { color: var(--faint); }
+.muted { color: var(--dim); }
+.nowrap { white-space: nowrap; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+.accent { color: var(--flow); }
+
+/* 标题不追大写、不加字距眉标：中文没有大小写，拉丁眉标是通用模板的痕迹 */
+h1, h2, h3, h4 { margin: 0; font-weight: 600; }
+
+/* ── 顶栏 ─────────────────────────────────────────────────── */
+.topbar {
+  height: var(--topbar-h);
+  display: flex; align-items: center; gap: 14px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, #101c22 0%, #0c151a 100%);
+  position: relative; z-index: 20;
+}
+.brand { display: flex; align-items: baseline; gap: 9px; }
+.brand b { font: 700 15px/1 var(--f-num); letter-spacing: .06em; }
+.brand .tag { font-size: 10.5px; color: var(--faint); letter-spacing: .04em; }
+.live {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11px; color: var(--ok);
+  border: 1px solid var(--line); border-radius: 999px;
+  padding: 1px 8px 1px 7px; background: #0d1a1c;
+}
+.live.paused { color: var(--warn); }
+.live.error { color: var(--bad); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok);
+  box-shadow: 0 0 7px var(--ok); }
+.dot.off { background: var(--warn); box-shadow: 0 0 7px var(--warn); }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok);
+  box-shadow: 0 0 7px var(--ok); }
+.live.paused .live-dot { background: var(--warn); box-shadow: 0 0 7px var(--warn); }
+.live.error .live-dot { background: var(--bad); box-shadow: 0 0 7px var(--bad); }
+
+.stats { display: flex; align-items: center; gap: 18px; margin-left: auto; flex-wrap: wrap; }
+.stat { display: flex; flex-direction: column; line-height: 1.1; }
+.stat .k { font-size: 10.5px; color: var(--faint); }
+.stat .v { font: 600 17px/1.15 var(--f-num); font-variant-numeric: tabular-nums; }
+.stat.warn .v { color: var(--warn); }
+.stat.ok .v { color: var(--ok); }
+.spacer { flex: 1 1 auto; }
+.controls { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* ── 面板与分区 ───────────────────────────────────────────── */
+/* 注意：这里**不碰 .panel**。flow.html 的 .panel 是"标题条 + 无内边距外壳"
+   的盒子模型（标题自己带 padding），套上统一的内边距会把它的标题条挤歪。 */
+.zone, .card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-top-color: #2a3d47;
+  border-radius: var(--r-zone);
+  padding: 12px 14px;
+  box-shadow: inset 0 1px 0 var(--edge);
+}
+.card h3, .zone h3 {
+  font-size: 12.5px; color: var(--dim); font-weight: 600;
+  display: flex; align-items: baseline; gap: 8px;
+  margin-bottom: 9px;
+}
+.card h3 .r, .zone h3 .r {
+  margin-left: auto; font-weight: 400; font-size: 11px; color: var(--faint);
+}
+.grid { display: grid; gap: 12px; }
+.g4 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.g2 { grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.kv { display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+  padding: 4px 0; border-bottom: 1px solid var(--line-soft); }
+.kv:last-child { border-bottom: 0; }
+.kv .k { color: var(--dim); flex: none; }
+.kv .v { text-align: right; word-break: break-word; font-variant-numeric: tabular-nums; }
+
+.big { font: 600 30px/1.05 var(--f-num); font-variant-numeric: tabular-nums;
+  letter-spacing: -.01em; }
+.sub { font-size: 11px; color: var(--faint); margin-left: 3px; }
+
+/* 读不到 ≠ 0：问号单独一种写法，免得"缺数"被读成"没发生" */
+.unknown { color: var(--faint); border-bottom: 1px dashed var(--faint); }
+
+/* ── 控件 ─────────────────────────────────────────────────── */
+.btn {
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: var(--r-ctl); padding: 4px 11px; color: var(--text);
+  font-size: 12px; transition: border-color .12s, color .12s;
+}
+.btn:hover { border-color: var(--flow); color: #cdefee; }
+.btn.primary { background: #123032; border-color: #2b6065; color: #bfeeea; }
+.btn.danger { border-color: #5a2b3a; color: #f0b3c6; }
+.btn.danger:hover { border-color: var(--bad); color: #ffd3df; }
+.btn.act, .btn.on { background: #123032; border-color: #2b6065; color: var(--flow); }
+.btn:disabled { opacity: .4; cursor: not-allowed; }
+.btn:focus-visible { outline: 2px solid var(--flow); outline-offset: 1px; }
+
+.seg { display: inline-flex; border: 1px solid var(--line);
+  border-radius: var(--r-ctl); overflow: hidden; background: #0d161b; }
+.seg button { background: transparent; border: 0; padding: 4px 11px;
+  color: var(--dim); font-size: 12px; }
+.seg button.on { background: var(--panel-3); color: var(--text); }
+
+input[type=text], input[type=number], select, textarea {
+  background: #0b1418; border: 1px solid var(--line);
+  border-radius: var(--r-ctl); padding: 5px 8px; outline: none; color: var(--text);
+}
+input:focus, select:focus, textarea:focus { border-color: var(--flow); }
+textarea { min-height: 86px; resize: vertical; font-family: var(--mono); font-size: 12px; }
+label.f { display: block; font-size: 11px; color: var(--faint); margin: 9px 0 3px; }
+
+.switch { width: 38px; height: 20px; border-radius: 999px; background: #223038;
+  border: 1px solid var(--line); position: relative; flex: none; cursor: pointer; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px;
+  height: 14px; border-radius: 50%; background: var(--dim); transition: .15s; }
+.switch.on { background: #123032; border-color: #2b6065; }
+.switch.on::after { left: 20px; background: var(--flow); }
+
+/* ── 标签：状态与来源 ─────────────────────────────────────── */
+.pill, .chip {
+  font-size: 10.5px; padding: 1px 7px; border-radius: var(--r-chip);
+  border: 1px solid var(--line); color: var(--dim); white-space: nowrap;
+  background: #0d161b;
+}
+.chip { border-radius: 999px; }
+.pill.p0 { border-color: #6b2b3c; color: #f0a9bd; }
+.pill.p1 { border-color: #5d4a2a; color: #eccb8f; }
+.pill.p2 { border-color: #2f4a5c; color: #9fd3e3; }
+.pill.p3 { border-color: var(--line); color: var(--dim); }
+.chip .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
+.chip.active { color: var(--ok); border-color: #2c4f3d; }
+.chip.active .dot { background: var(--ok); }
+.chip.inactive { color: var(--faint); }
+.chip.warn { color: var(--warn); border-color: #4b3a22; }
+.chip.warn .dot { background: var(--warn); }
+.chip.bad { color: var(--bad); border-color: #4a2633; }
+.chip.bad .dot { background: var(--bad); }
+.chip.demo { color: var(--warn); border-color: #5a4426; background: #241b10; }
+
+.phase {
+  font-size: 10.5px; padding: 1px 7px; border-radius: var(--r-chip);
+  border: 1px solid var(--line); font-family: var(--f-ui); background: #0d161b;
+}
+.ph-running, .ph-assembling, .ph-final_review, .ph-planning, .ph-discovering,
+.ph-received, .ph-tagged, .ph-merging, .ph-dispatched { color: #9fd3e3; border-color: #2f4a5c; }
+.ph-closed { color: var(--ok); border-color: #2c4f3d; }
+.ph-failed { color: var(--bad); border-color: #5a2b3a; }
+.ph-paused { color: var(--warn); border-color: #5d4a2a; }
+.ph-legacy { color: var(--faint); }
+
+/* ── 表格与列表 ───────────────────────────────────────────── */
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 11px; color: var(--faint); font-weight: 500;
+  padding: 6px 8px; border-bottom: 1px solid var(--line); }
+td { padding: 7px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: var(--panel-2); }
+.scroll { overflow: auto; }
+
+.svc { display: flex; align-items: center; gap: 8px; padding: 5px 0;
+  border-bottom: 1px solid var(--line-soft); }
+.svc:last-child { border-bottom: 0; }
+.svc .u { font-family: var(--mono); font-size: 11px; }
+.svc .d { color: var(--faint); font-size: 10.5px; margin-left: auto; text-align: right;
+  max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sdot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
+.sdot.active { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.sdot.failed { background: var(--bad); box-shadow: 0 0 6px var(--bad); }
+.sdot.inactive { background: #35434d; }
+
+.evline { font-family: var(--mono); font-size: 11px; padding: 3px 0; color: var(--dim);
+  border-bottom: 1px solid var(--line-soft); }
+.evline:last-child { border-bottom: 0; }
+.evline b { color: var(--text); font-weight: 500; }
+
+/* ── 仪表条：把"多少"画出来，而不是只写个数 ───────────────── */
+.meter { height: 4px; border-radius: 2px; background: #1b2932; overflow: hidden;
+  margin-top: 5px; }
+.meter i { display: block; height: 100%; border-radius: 2px; background: var(--flow); }
+.meter i.warn { background: var(--warn); }
+.meter i.bad { background: var(--bad); }
+.meter i.ok { background: var(--ok); }
+
+/* ── 空态与提示 ───────────────────────────────────────────── */
+.empty { color: var(--faint); padding: 22px 16px; text-align: center; font-size: 12px; }
+.empty b { display: block; color: var(--dim); font-weight: 500; margin-bottom: 4px; }
+.note { font-size: 11.5px; color: var(--faint); margin-top: 6px; line-height: 1.6; }
+
+.toast { position: fixed; right: 16px; bottom: 16px; z-index: 100; display: flex;
+  flex-direction: column; gap: 8px; }
+.toast div { background: var(--panel-3); border: 1px solid var(--line);
+  border-left: 3px solid var(--flow); padding: 8px 12px;
+  border-radius: var(--r-ctl); max-width: 460px; font-size: 12px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .45); }
+.toast div.bad { border-left-color: var(--bad); }
+.toast div.ok { border-left-color: var(--ok); }
+
+/* ── 滚动条 ───────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: #0c151a; }
+::-webkit-scrollbar-thumb { background: #26363f; border-radius: 6px;
+  border: 2px solid #0c151a; }
+::-webkit-scrollbar-thumb:hover { background: #334854; }
+
+/* ── 运行边框（light-ui 的 running-border.css 之外，页面自己的呼吸动效） */
+@keyframes breathe {
+  0%, 100% { box-shadow: 0 0 0 rgba(79, 182, 174, 0); }
+  50% { box-shadow: 0 0 10px rgba(79, 182, 174, .35); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001s !important; animation-iteration-count: 1 !important;
+    transition-duration: .001s !important; scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,40 @@
+{
+ "name": "old-shape-topic",
+ "goal": "旧账迁移夹具：验证 B0b 字段补默认",
+ "phase": "closed",
+ "tag": {
+  "origin": "human",
+  "submitted_by": "local-user",
+  "channel": "cli",
+  "note": ""
+ },
+ "created_at": "2026-11-01 08:00:00",
+ "updated_at": "2026-11-02 09:30:00",
+ "rounds": {
+  "planning": 2,
+  "executing": 3,
+  "final_review": 1
+ },
+ "paused_by": "",
+ "paused_at_phase": "",
+ "paused_at": "",
+ "parent": "",
+ "finding_id": "",
+ "final_commit": "abc1234",
+ "closed_reason": "终审通过",
+ "failed_at_phase": "",
+ "auto_retries": 0,
+ "auto_backoff_s": 0,
+ "auto_lesson_at": "",
+ "ascent_done": "",
+ "ascent_phases": {},
+ "recovery_resets": 0,
+ "recovery_replanned": false,
+ "quarantine_reason": "",
+ "queue_boost": "",
+ "last_started_at": "",
+ "assembly_model": "gpt-oss-120b",
+ "human_feedback": {},
+ "review_feedback": {},
+ "delivery": {}
+}

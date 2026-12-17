@@ -1,0 +1,1012 @@
+{
+  "models": {
+    "google::gemini-2.5-flash": {
+      "rpm": 10,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-2.5-flash-lite": {
+      "rpm": 15,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::codestral-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "cohere::command-r-plus-08-2024": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "zhipu::glm-4.5-flash": {
+      "tpd": 1000000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "groq::openai/gpt-oss-120b": {
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 8000,
+      "tpd": 200000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "groq::openai/gpt-oss-20b": {
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 8000,
+      "tpd": 200000,
+      "daily_reset": "utc",
+      "source": "https://console.groq.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::command-a-03-2025": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "google::gemini-3.1-flash-lite-preview": {
+      "rpm": 10,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-3-flash-preview": {
+      "rpm": 10,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "openrouter::google/gemma-4-31b-it:free": {
+      "rpm": 20,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "https://openrouter.ai/docs/api_reference/limits",
+      "scope": "model"
+    },
+    "openrouter::google/gemma-4-26b-a4b-it:free": {
+      "rpm": 20,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "https://openrouter.ai/docs/api_reference/limits",
+      "scope": "model"
+    },
+    "openrouter::nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {
+      "rpm": 20,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "https://openrouter.ai/docs/api_reference/limits",
+      "scope": "model"
+    },
+    "zhipu::glm-4.7-flash": {
+      "tpd": 1000000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "nvidia::nvidia/nemotron-3-super-120b-a12b": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "llm7::codestral-latest": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-3.5-flash": {
+      "rpm": 5,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "https://ai.google.dev/gemini-api/docs/rate-limits",
+      "scope": "model"
+    },
+    "mistral::ministral-8b-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "cohere::command-a-reasoning-08-2025": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::command-r-08-2024": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "google::gemma-4-31b-it": {
+      "rpm": 15,
+      "rpd": 1000,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemma-4-26b-a4b-it": {
+      "rpm": 15,
+      "rpd": 1000,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::Qwen3.5-397B-A17B": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::gpt-oss-120b": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::Meta-Llama-3_3-70B-Instruct": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-3.1-flash-lite": {
+      "rpm": 15,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "cohere::command-a-plus-05-2026": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::command-a-vision-07-2025": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "ovh::gpt-oss-20b": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "bazaarlink::auto:free": {
+      "rpm": 10,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "cohere::c4ai-aya-expanse-32b": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::c4ai-aya-vision-32b": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::north-mini-code-1-0": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::command-r7b-12-2024": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "groq::allam-2-7b": {
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 6000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::mistral-code-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::ministral-14b-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::Qwen3.6-27B": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::Qwen2.5-VL-72B-Instruct": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::Mistral-Small-3.2-24B-Instruct-2506": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "aion::aion-labs/aion-3.0": {
+      "rpm": 15,
+      "tpm": 20000,
+      "tpd": 20000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "aion::aion-labs/aion-3.0-mini": {
+      "rpm": 15,
+      "tpm": 20000,
+      "tpd": 20000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "aion::aion-labs/aion-2.0": {
+      "rpm": 15,
+      "tpm": 20000,
+      "tpd": 20000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "aion::aion-labs/aion-rp-llama-3.1-8b": {
+      "rpm": 15,
+      "tpm": 20000,
+      "tpd": 20000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "requesty::nvidia/nemotron-3-ultra-550b-a55b": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "requesty::google/gemma-4-31b-it": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "nvidia::openai/gpt-oss-20b": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "nvidia::nvidia/nemotron-3-ultra-550b-a55b": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "cohere::command-a-translate-08-2025": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "sealion::aisingapore/Qwen-SEA-LION-v4.5-27B-IT": {
+      "rpm": 10,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "sealion::aisingapore/Qwen-SEA-LION-v4-32B-IT": {
+      "rpm": 10,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "sealion::aisingapore/Gemma-SEA-LION-v4-27B-IT": {
+      "rpm": 10,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "sealion::aisingapore/Llama-SEA-LION-v3-70B-IT": {
+      "rpm": 10,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "requesty::nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-3.6-flash": {
+      "rpm": 5,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "https://ai.google.dev/gemini-api/docs/rate-limits",
+      "scope": "model"
+    },
+    "google::gemini-3.5-flash-lite": {
+      "rpm": 15,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "nvidia::google/diffusiongemma-26b-a4b-it": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "llm7::default": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "ovh::Qwen3.5-9B": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "nvidia::poolside/laguna-xs-2.1": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3.5-397B-A17B": {
+      "rpd": 100,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3-235B-A22B-Instruct-2507": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3-235B-A22B-Thinking-2507": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3-Next-80B-A3B-Instruct": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3-Next-80B-A3B-Thinking": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3-Coder-30B-A3B-Instruct": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::Qwen/Qwen3-VL-235B-A22B-Instruct": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::deepseek-ai/DeepSeek-V4-Pro": {
+      "rpd": 100,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::ZhipuAI/GLM-5.2": {
+      "rpd": 100,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::ZhipuAI/GLM-4.7-Flash": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "modelscope::MiniMax/MiniMax-M3": {
+      "rpd": 100,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "llm7::mistral-Nemo-Instruct-2407": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "bazaarlink::deepseek/deepseek-v4-flash-0731free:free": {
+      "rpm": 10,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "bazaarlink::qwen/qwen3.7-flash:free": {
+      "rpm": 10,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-robotics-er-2-preview": {
+      "rpm": 10,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "cohere::tiny-aya-global": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::tiny-aya-earth": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::tiny-aya-fire": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::tiny-aya-water": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "openrouter::nvidia/nemotron-3.5-lightning:free": {
+      "rpm": 20,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "https://openrouter.ai/docs/api_reference/limits",
+      "scope": "model"
+    },
+    "requesty::nvidia/muse-glimmer-30b": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "requesty::nvidia/nemotron-3.5-lightning-30b-a3b": {
+      "rpd": 200,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-3.7-flash": {
+      "rpm": 5,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "https://ai.google.dev/gemini-api/docs/rate-limits",
+      "scope": "model"
+    },
+    "nvidia::nvidia/nemotron-3.5-lightning-30b-a3b": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "mistral::codestral-2508": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::mistral-code-fim-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::ministral-3b-2512": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::ministral-3b-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::ministral-8b-2512": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::ministral-14b-2512": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::voxtral-small-2507": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "mistral::voxtral-small-latest": {
+      "rpm": 2,
+      "tpm": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "nvidia::nvidia/riva-translate-4b-instruct-v2": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "nvidia::nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "unorouter::glm-5.3:free": {
+      "rpm": 1,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "unorouter::glm-5.3-flash:free": {
+      "rpm": 1,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "groq::qwen/qwen3.8-27b": {
+      "rpm": 30,
+      "rpd": 250,
+      "tpm": 7000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-3.8-flash": {
+      "rpm": 5,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "https://ai.google.dev/gemini-api/docs/rate-limits",
+      "scope": "model"
+    },
+    "cohere::command-r7b-arabic-02-2025": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "ovh::Qwen3.8-27B": {
+      "rpm": 2,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-flash-latest": {
+      "rpm": 10,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "google::gemini-flash-lite-latest": {
+      "rpm": 10,
+      "rpd": 20,
+      "tpm": 250000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "cohere::north-small-translate-09-2026": {
+      "rpm": 20,
+      "rpd": 33,
+      "tpm": 100000,
+      "daily_reset": "utc",
+      "source": "https://docs.cohere.com/docs/rate-limits",
+      "scope": "model"
+    },
+    "airforce::gpt-oss-20b": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::rnj-1": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::llama-instant": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::unmoderated-gpt": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::codestral-2508": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::codestral-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::mistral-code-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::mistral-code-fim-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::ministral-3b-2512": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::ministral-3b-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::ministral-8b-2512": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::ministral-8b-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::ministral-14b-2512": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::ministral-14b-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::open-mistral-nemo": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::open-mistral-nemo-2407": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::mistral-tiny-2407": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::mistral-tiny-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::voxtral-small-2507": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "airforce::voxtral-small-latest": {
+      "rpm": 1,
+      "rpd": 1000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::auto": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::groq/openai/gpt-oss-120b": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::groq/openai/gpt-oss-20b": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::groq/groq/compound-mini": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::nvidia/nvidia/nemotron-3-super-120b-a12b": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::openrouter/nvidia/nemotron-3-super-120b-a12b:free": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::codestral/codestral-latest": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::chat/ch.at": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::google/gemini-2.5-flash": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::google/gemini-3.1-flash-lite": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::cloudflare/@cf/ibm-granite/granite-4.0-h-micro": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "dreamprompting::cloudflare-vision/@cf/meta/llama-4-scout-17b-16e-instruct": {
+      "rpm": 100,
+      "rpd": 5000,
+      "tpd": 500000,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "sealion::aisingapore/Nemotron-SEA-LION-v4.8-120B-A12B": {
+      "rpm": 10,
+      "daily_reset": "utc",
+      "source": "freeapi.db",
+      "scope": "model"
+    },
+    "nvidia::z-ai/glm-5.3-flash": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "nvidia::stepfun-ai/step-5-preview": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "openrouter::nvidia/nemotron-3.5-super-vl:free": {
+      "rpm": 20,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "https://openrouter.ai/docs/api_reference/limits",
+      "scope": "model"
+    },
+    "openrouter::recursive/flint-v1.0:free": {
+      "rpm": 20,
+      "rpd": 50,
+      "daily_reset": "utc",
+      "source": "https://openrouter.ai/docs/api_reference/limits",
+      "scope": "model"
+    },
+    "nvidia::minimaxai/minimax-m3.1-flash": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    },
+    "nvidia::nvidia/nemotron-3.5-bolt-e4b": {
+      "rpm": 40,
+      "daily_reset": "utc",
+      "source": "https://build.nvidia.com/",
+      "scope": "model"
+    }
+  }
+}

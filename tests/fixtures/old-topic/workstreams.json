@@ -1,0 +1,19 @@
+{
+ "workstreams": [
+  {
+   "id": "ws-1",
+   "part": "p1",
+   "agent": "executor",
+   "goal": "写迁移文档",
+   "state": "done",
+   "rounds": 2,
+   "write_set": ["docs/notes.md"],
+   "evidence": "旧账夹具：交付完成",
+   "depends_on": [],
+   "requirement_ids": [],
+   "approval": "",
+   "last_defects": [],
+   "model": "gpt-oss-120b"
+  }
+ ]
+}

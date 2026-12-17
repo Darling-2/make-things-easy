@@ -1,0 +1,269 @@
+{
+  "actions": {
+    "user-service-restart": {
+      "cmd": [
+        "systemctl",
+        "--user",
+        "restart",
+        "{unit}"
+      ],
+      "risk": "guarded",
+      "timeout": 90,
+      "why": "重启本项目自己的用户级单元，或 xdg-desktop-portal 这一类桌面门户服务。为什么从枚举改成模式：用户 2026-11-02 要求别让它老是因为权限卡住。实测那次真阻塞就是「2 个单元处于 failed 状态」，而失败的是 xdg-desktop-portal* —— 重启它不需要 root（systemctl --user），只是名字不在枚举里，于是被判成需要 sudo 级权限。枚举和现实一定会漂移：机器上会新装服务、会话会换桌面环境。所以改成「我们自己的一批 + 门户服务」这个形状，形状之内不再需要人。边界：排除 agent-conductor（重启它等于把自己这一轮掐了，会变成自毁循环）；dbus / systemd 这类会话底座不在模式内——重启它们会掀掉整个会话。",
+      "slots_re": {
+        "unit": "^(?!agent-conductor(\\.service)?$)(xdg-desktop-portal[A-Za-z0-9@._-]*|hermes-[a-z0-9-]+|agent-[a-z0-9-]+|bot-[a-z0-9-]+)(\\.service|\\.timer)?$"
+      }
+    },
+    "user-service-start": {
+      "cmd": [
+        "systemctl",
+        "--user",
+        "start",
+        "{unit}"
+      ],
+      "slots": {
+        "unit": [
+          "hermes-gateway",
+          "hermes-dashboard",
+          "agent-dashboard",
+          "agent-task-runtime",
+          "agent-bridge",
+          "bot-desktop",
+          "bot-novnc"
+        ]
+      },
+      "risk": "guarded",
+      "timeout": 90,
+      "why": "拉起本项目的用户级服务。"
+    },
+    "user-daemon-reload": {
+      "cmd": [
+        "systemctl",
+        "--user",
+        "daemon-reload"
+      ],
+      "risk": "guarded",
+      "timeout": 30,
+      "why": "改过 unit 文件后重新加载，幂等且可逆。"
+    },
+    "user-timer-restart": {
+      "cmd": [
+        "systemctl",
+        "--user",
+        "restart",
+        "{unit}"
+      ],
+      "slots": {
+        "unit": [
+          "agent-life-loop.timer",
+          "agent-model-refresh.timer"
+        ]
+      },
+      "risk": "guarded",
+      "timeout": 60,
+      "why": "重启定时器，不涉及服务本身。"
+    },
+    "logrotate-run": {
+      "cmd": [
+        "logrotate",
+        "{conf}"
+      ],
+      "slots": {
+        "conf": [
+          "/etc/logrotate.conf"
+        ]
+      },
+      "risk": "guarded",
+      "timeout": 120,
+      "why": "手动触发一次轮转。配置本身由检查点保护。"
+    },
+    "journal-vacuum": {
+      "cmd": [
+        "journalctl",
+        "--vacuum-size={size}"
+      ],
+      "slots": {
+        "size": [
+          "50M",
+          "100M",
+          "200M"
+        ]
+      },
+      "risk": "guarded",
+      "timeout": 120,
+      "why": "清理旧 journal。只允许几个固定上限，不接受任意值。"
+    },
+    "apt-install-approved": {
+      "cmd": [
+        "apt-get",
+        "install",
+        "-y",
+        "{pkg}"
+      ],
+      "slots": {
+        "pkg": [
+          "bubblewrap",
+          "jq",
+          "curl",
+          "python3-yaml",
+          "logrotate",
+          "rsync",
+          "sqlite3",
+          "shellcheck"
+        ]
+      },
+      "sudo": true,
+      "risk": "guarded",
+      "timeout": 300,
+      "why": "安装预先批准的基础工具。包名必须精确匹配，不接受通配。"
+    },
+    "docker-restart-approved": {
+      "cmd": [
+        "docker",
+        "restart",
+        "{container}"
+      ],
+      "slots": {
+        "container": [
+          "freellmapi",
+          "g4f",
+          "magpie",
+          "omniroute",
+          "omniroute-shim"
+        ]
+      },
+      "risk": "guarded",
+      "timeout": 180,
+      "why": "重启本项目的容器。原来这条没有 sudo，而当前用户不在 docker 组，所以它一直执行不了（白名单写着能做、实际必然 permission denied）。sudoers 里已有这五个容器的 NOPASSWD restart。",
+      "sudo": true
+    },
+    "docker-update-memory": {
+      "cmd": [
+        "/usr/local/bin/priv-exec",
+        "docker-update-memory",
+        "{container}",
+        "{bytes}"
+      ],
+      "slots": {
+        "container": [
+          "freellmapi",
+          "g4f",
+          "magpie",
+          "omniroute",
+          "omniroute-shim"
+        ],
+        "bytes": [
+          "134217728",
+          "201326592",
+          "268435456",
+          "402653184",
+          "536870912",
+          "805306368",
+          "1073741824",
+          "1610612736",
+          "2147483648"
+        ]
+      },
+      "sudo": true,
+      "risk": "guarded",
+      "timeout": 120,
+      "why": "给容器降内存上限（128MiB..2GiB，九档枚举，不接受任意值）。走 priv-exec 而不是直接 docker：它是特权动作的唯一入口，自带参数校验并记 /var/log/priv-exec.log，比绕过它直接 sudo docker 多一层审计。这不是扩权——sudoers 和 priv-exec 里本来就有这个能力，只是从来没登记进白名单。"
+    },
+    "user-service-status": {
+      "cmd": [
+        "systemctl",
+        "--user",
+        "is-active",
+        "{unit}"
+      ],
+      "risk": "readonly",
+      "timeout": 15,
+      "why": "只读：查服务是否 active。验证命令必须能用这个，否则任何计划都无法证明生效。 ｜ 2026-11-02：unit 从枚举改成模式（理由见 user-service-restart）。",
+      "slots_re": {
+        "unit": "^(?!agent-conductor(\\.service)?$)(xdg-desktop-portal[A-Za-z0-9@._-]*|hermes-[a-z0-9-]+|agent-[a-z0-9-]+|bot-[a-z0-9-]+)(\\.service|\\.timer)?$"
+      }
+    },
+    "user-service-enabled": {
+      "cmd": [
+        "systemctl",
+        "--user",
+        "is-enabled",
+        "{unit}"
+      ],
+      "risk": "readonly",
+      "timeout": 15,
+      "why": "只读：查服务是否开机自启。 ｜ 2026-11-02：unit 从枚举改成模式（理由见 user-service-restart）。",
+      "slots_re": {
+        "unit": "^(?!agent-conductor(\\.service)?$)(xdg-desktop-portal[A-Za-z0-9@._-]*|hermes-[a-z0-9-]+|agent-[a-z0-9-]+|bot-[a-z0-9-]+)(\\.service|\\.timer)?$"
+      }
+    },
+    "container-status": {
+      "cmd": [
+        "/usr/local/bin/priv-exec",
+        "docker-inspect",
+        "{container}"
+      ],
+      "slots": {
+        "container": [
+          "freellmapi",
+          "g4f",
+          "magpie",
+          "omniroute",
+          "omniroute-shim"
+        ]
+      },
+      "risk": "readonly",
+      "timeout": 20,
+      "why": "查容器状态。必须走 priv-exec：当前用户不在 docker 组（docker 组等价 root，10-30 已摘除），直连 docker 会被拒。",
+      "sudo": true
+    },
+    "dashboard-health": {
+      "cmd": [
+        "curl",
+        "-sf",
+        "http://127.0.0.1:9200/api/state"
+      ],
+      "risk": "readonly",
+      "timeout": 20,
+      "why": "只读：打一下看板 API，证明服务真的能响应（比 is-active 更实在）。"
+    },
+    "apt-install": {
+      "cmd": [
+        "/usr/local/bin/priv-exec",
+        "apt-install",
+        "{pkg}"
+      ],
+      "slots_re": {
+        "pkg": "^[a-z0-9][a-z0-9+.-]{1,60}$"
+      },
+      "sudo": true,
+      "risk": "guarded",
+      "timeout": 600,
+      "why": "自主装系统包。用户 2026-11-02 明确要求给它这个权限：原来白名单只认 8 个预批准包，遇到缺库只能判 manual 交给人，等于把人变成包管理器。放开的方式不是把 slots 改成通配，而是**两层**：这一层只校验包名形状（Debian 合法字符，防注入/防被当成 apt 选项），真正拦『装了会搞坏机器』的是 priv-exec 的 denylist（内核/glibc/init/sudo/ssh/docker），并且 priv-exec 在动手前先把精确回滚命令写进 ~/life/apt-rollback.log。"
+    },
+    "apt-remove": {
+      "cmd": [
+        "/usr/local/bin/priv-exec",
+        "apt-remove",
+        "{pkg}"
+      ],
+      "slots_re": {
+        "pkg": "^[a-z0-9][a-z0-9+.-]{1,60}$"
+      },
+      "sudo": true,
+      "risk": "guarded",
+      "timeout": 600,
+      "why": "回滚 apt-install。装错了要能退回去，否则『可逆』是句空话。"
+    },
+    "apt-list": {
+      "cmd": [
+        "/usr/local/bin/priv-exec",
+        "apt-list"
+      ],
+      "sudo": true,
+      "risk": "readonly",
+      "timeout": 20,
+      "why": "只读：看装过什么、回滚命令是什么。"
+    }
+  }
+}

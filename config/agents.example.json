@@ -1,0 +1,41 @@
+{
+  "default": "cli",
+  "roles": {},
+  "drivers": {
+    "cli": {
+      "type": "cli"
+    },
+    "mailbox": {
+      "type": "mailbox",
+      "channel": "worker",
+      "root": "~/agent-stack-mailbox",
+      "poll_s": 1.0,
+      "timeout_s": 3600
+    },
+    "http-agent": {
+      "type": "http",
+      "mode": "envelope",
+      "endpoint": "http://127.0.0.1:3000/agent",
+      "timeout_s": 600
+    },
+    "api-model": {
+      "type": "api",
+      "mode": "openai",
+      "endpoint": "http://127.0.0.1:3001/v1/chat/completions",
+      "model": "",
+      "api_key_env": "AGENT_API_KEY",
+      "tools": "none",
+      "max_steps": 8,
+      "timeout_s": 600
+    },
+    "shell-with-agent": {
+      "type": "shell",
+      "agent": "http-agent",
+      "api": "api-model"
+    },
+    "shell-api-only": {
+      "type": "shell",
+      "api": "api-model"
+    }
+  }
+}

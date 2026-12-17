@@ -1,0 +1,61 @@
+# scripts — 脚本分类
+
+`scripts/` 同时承载现役入口、运维工具、评测工具和旧兼容库。**按类别找，不要按文件名猜。**
+
+## 1. 现役入口（systemd / CLI / 用户命令）
+
+| 脚本 | 用途 |
+|---|---|
+| `flow.py` | Topic/Unit CLI：run/status/topics/workstreams/delivery/deliveries/handoff |
+| `autonomy.py` | 自主探索服务入口 |
+| `agent-dashboard.py` | 控制台 HTTP :9200 |
+| `agent-bridge.py` | 外部消息桥 |
+| `supervisor.py` | 服务监督 |
+| `manager.py` / `manager_patrol.py` | 管理者巡检 |
+| `system_manager.py` | 系统 Manager |
+| `system_status.py` | 系统状态快照 |
+| `due.py` / `maintenance.py` | 到期任务与维护 |
+
+### 1.1 外部 agent 接入（按需启动，不进 systemd）
+
+| 脚本 | 用途 |
+|---|---|
+| `agent-gateway.py` | 面向任意系统/agent 的 HTTP 接口 :9300（提交/拓扑/转录/回执） |
+| `agent-inbox.py` | 系统外 agent 的信箱 CLI（list / show / complete） |
+
+这两个是**可选接口**：不配置 `config/agents.json` 时系统仍走默认 CLI，
+不会因为没启动它们而缺失能力。
+
+## 2. 运维 / 恢复 / 安全
+
+`backup.py`、`recover.py`、`checkpoint.py`、`health.py`、`liveness.py`、
+`bootstrap-check.py`、`security-audit.py`、`hygiene.py`、`tidy.py`、
+`queue-gc.py`、`canary.py`、`skills-audit.py`。
+
+## 3. 模型供给
+
+`build-model-catalog.py`、`model-allocator.py`、`model-learn.py`、
+`model-rateplan.py`、`model-stats.py`、`model-supply-sync.py`、
+`providers-status.py`、`policy-status.py`、`refresh-models.py`、`selftest.py`。
+
+## 4. 评测 / 研究
+
+`eval_*.py`、`paper_*.py`、`react_baseline.py`、`freeze_benchmark.py`、
+`mast_annotate.py`、`dep_check.py`、`build_graph.py`。
+
+## 5. 开发 / 兼容 / 一次性工具
+
+`fake-hermes.py`、`dash-shot.py`、`dash-text.py`、`patch-rsi.py`、
+`patch-selfheal.py`、`propagate-soul.py`、`sync-profile.py`、`switch-tier.sh`、
+`priv-exec`、`_shell.py`、`sandbox.py`、`priv.py`、`msgtypes.py` 等。
+
+> `scripts/` 不是废弃目录：`pipeline.py`、`life.py`、`manager.py`、
+> `dispatch.py`、`delegation.py` 等旧库仍有现役引用（迁移债）。删前必须
+> `grep` 全仓引用；不要把"看起来旧"当"可以删"。
+
+## 规则
+
+- 新的一次性工具放 `scripts/` 并在此登记；不要把它接进 systemd 或 `bin/agent-stack`。
+- 新现役入口必须同时更新 `bin/agent-stack` 帮助、systemd 模板（如需要）和
+  `docs/ARCHITECTURE_ZH.md` / 本文件。
+- 脚本里的路径使用 `STACK = Path(__file__).resolve().parents[1]`，不要硬编码本机路径。

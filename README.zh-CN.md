@@ -1,0 +1,185 @@
+<div align="center">
+
+# Agent Stack
+
+**递归单元式多智能体交付系统：把一条目标变成一棵单元树，在隔离工作区里执行，用确定性闸门逐层验证，最后交付真实产物。**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
+[![Version](https://img.shields.io/badge/version-6.63.0-informational)](CHANGELOG.md)
+
+[English](README.md) · **简体中文**
+
+[![Agent Stack 横幅](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
+
+</div>
+
+## 这是什么
+
+Agent Stack 是一个自托管的 LLM 任务**交付系统**。提交一条目标，系统把它登记为 **Topic**，围绕它建立一棵递归的 **Quad Unit** 树：根单元先探索并决定是否拆分，叶子单元在隔离的项目工作区里执行，每一次交接都要通过确定性闸门，才会被汇报为"完成"。
+
+它不是一群 Agent 的自由聊天。状态机、工作区、预算、提示词、转录与最终交付都由单一控制面掌握——模型自己说"做完了"不算证据。
+
+- **递归计划树**：根单元先探索，判断目标是否能拆成 ≥ 2 个可独立交付的子目标，子单元继续递归。深度与单元数由真实的 calls / tokens / 时长预算推导，不设固定树深。
+- **一个 Topic 一个隔离工作区**：所有单元共用 `<topics>/<topic>/workspace`；写会话声明 `write_set`，写集不相交的任务真正并行，相交的排队。
+- **确定性验证闸门**：C1 微观计划 → C2 探索审查 → E1 产物审查 → C3 聚合 → C4 拆/做/收决策 → F1 根级终审。闸门失败产生结构化缺陷与有界返工，不会静默成功。
+- **程序负责落权**：验收命令、状态转移、提交/合并、交付收口都由控制面执行；生产者不能给自己派审查。
+- **可插拔执行壳**：默认 CLI 后端（Hermes / argv 模板），也可以在 `config/agents.json` 里把角色换成 HTTP agent、系统外文件信箱，或内置的 OpenAI 兼容 API agent——流程与角色层不动。
+- **系统自有转录与证据**：每一轮的提示词、输出、用量和声明的产物都由系统记录（`store/transcripts.py`）；换 agent 不会丢对话。
+- **幂等外部交付**：Topic 终态时收口交付物，外部请求通过持久化 delivery outbox 拿到回执——带租约、重试、退避与确认。
+- **零运行时依赖**：只用 Python 标准库，Python ≥ 3.10。Linux 拥有完整能力；macOS / Windows 可跑控制面、编排、数据层与外部驱动。
+
+## 工作方式
+
+```mermaid
+flowchart TD
+  G["目标 — CLI · HTTP Gateway · 聊天插件 · 自主循环"] --> I["Intake — 校验、配额，创建 Topic + 根 Unit"]
+  I --> R["根 Unit — C1 微观计划 → 探索 → C2 → 聚合 → C3 → C4 宏观决策"]
+  R -->|"拆成 ≥ 2 个可独立交付的子目标"| C["子 Unit — 递归"]
+  R -->|"原子任务，或预算到界"| L["叶 Unit — 执行 → E1 审查 → 在 write_set 内提交"]
+  C --> A["叶子执行；每个父级整合子交付物"]
+  L --> A
+  A --> F["根级 F1 交付前终审（全程唯一一次）"]
+  F --> D["交付包 + 幂等交付回执"]
+```
+
+1. **Intake** 把目标登记为 Topic（状态、预算、工作区、转录），并创建处于 `INIT` 的根 Unit。
+2. **唯一执行循环**（`scripts/flow.py --loop`，单一 `agent-flow` 服务）领取可运行的单元，检查依赖与容量，推进状态机。
+3. **先探索再拆分**：单元依次经过 C1 微观计划 → 探索 → C2 审查 → 聚合 + C3 → C4 宏观决策。C4 只判"继续拆 / 转执行 / 收尾"，不是终审。
+4. **拆分或执行**：容器创建子单元并等待；叶子进入 `EXECUTING`，产出工件、通过 **E1**，并在自己的 `write_set` 内提交。兄弟单元可以声明 `depends_on`（含跨父级引用），构成全局等待 DAG，创建时检查环与隐式死锁。
+5. **逐层向上整合**：每个父单元在子单元完成后运行自己的执行器——读取子交付，产出父级自己的集成产物，而不是只做转发。
+6. **终审与交付**：根节点跑唯一一次 **F1** 终审，随后 Topic 关闭：交付物收口到 `~/deliverables/<topic>/`，外部调用方收到幂等回执。
+
+## 60 秒读懂核心概念
+
+| 概念 | 含义 |
+|---|---|
+| **Topic** | 一条提交的目标：状态、预算、隔离工作区与转录（`received → tagged → running → closed / failed`，另有 `paused / quarantined`）。 |
+| **Quad Unit** | 递归计划树的一个节点。`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`；容器负责拆分，叶子负责执行。 |
+| **闸门 C1 / C2 / E1 / C3 / C4** | C1 微观计划；C2 只判前期探索；E1 只判执行产物；C3 聚合；C4 决定拆 / 做 / 收。 |
+| **F1** | 根节点在交付前唯一一次独立终审。 |
+| **`write_set`** | 任务声明会改动的路径。它是提交/合并闸门与路径锁——让不相交任务并行、相交任务排队；不是操作系统级权限（ACL）。 |
+| **项目工作区** | 一个 Topic 一个工作区（`<topics>/<topic>/workspace`），整棵单元树共用。 |
+| **执行壳** | `src/agent_stack/agents/shell.py`——默认 CLI，或 HTTP agent / 文件信箱 / 内置 API agent（`config/agents.json`）。 |
+| **转录与捕获** | 每一轮会话的提示词、输出、用量、rc 与声明的产物，由系统保存（`store/transcripts.py`）。 |
+| **Delivery outbox** | 持久化、幂等的外部回执：租约、重试、退避与确认（`store/delivery_outbox.py`）。 |
+
+## 设计不变量
+
+下面三条违反即 bug，不是风格问题：
+
+1. **生产与判断分离**：检查者由控制面调用，生产者不能给自己派审查。
+2. **程序负责落权**：验收命令、状态转移、提交/合并、交付收口由控制面执行；模型自报"完成"不算证据。
+3. **失败不是成功**：有界救援 / 重试 / 重规划后仍无进展 → 隔离归档，不伪造交付；读不到的值写 `null`，不写 `0`。
+
+## 快速开始
+
+**要求**：Python ≥ 3.10；无任何第三方依赖——运行时只用标准库。
+
+```bash
+git clone https://github.com/Darling-2/make-things-easy.git
+cd make-things-easy
+```
+
+### 1. 跑离线闸门（不需要密钥和网络）
+
+```bash
+python3 tests/run-local.py          # 可移植全量回归（脚本式测试，不用 pytest）
+python3 scripts/lint.py             # 语法 / 未定义名 / 吞异常注解检查
+python3 scripts/docscheck.py        # 文档 ↔ CLI 一致性 + 版本单一事实源
+python3 scripts/arch-map.py --check # 分层方向、角色覆盖、入口存在
+python3 tests/test-architecture.py  # AST 分层锁 + 文档链接检查
+```
+
+> Windows 上用 `python` 代替 `python3`。依赖 Linux 专有接口（bwrap、systemd、`/proc`）或外部 Hermes 运行时的用例会显示为*跳过*——CI 的 Linux 任务会跑它们。
+
+### 2. 不装 systemd，直接起控制面
+
+```bash
+python3 scripts/flow.py run                                    # 推进一步流程
+python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>   # 给程序和 agent 用的 HTTP 接口
+python3 scripts/agent-inbox.py list --channel worker           # 系统外 agent 的文件信箱
+python3 scripts/agent-dashboard.py --port 9200                 # 网页控制台（默认仅回环）
+```
+
+### 3. 配置真实模型接入
+
+仓库里不包含任何模型配置。复制样例，填自己的 OpenAI 兼容端点：
+
+```bash
+mkdir -p config/private && chmod 700 config/private
+cp config/stack.env.example config/private/secrets.env
+chmod 600 config/private/secrets.env
+# 编辑 config/private/secrets.env：GATEWAY_URL、GATEWAY_KEY、DASH_TOKEN 等
+```
+
+- [config/README.md](config/README.md) 说明每个配置文件及其安全默认值。
+- 可选的角色后端：复制 `config/agents.example.json` → `config/agents.json`。
+- 自主实现者线：复制 `config/life.example.json` → `config/life.json`（默认关闭自动集成）。
+
+### 平台支持
+
+| 平台 | 能力 |
+|---|---|
+| **Linux** | 完整能力：bwrap 沙箱（fail-closed）、systemd 用户服务、`install.sh`、worktree 与提交闸门。 |
+| **macOS / Windows** | 控制面、Quad 编排、数据层与外部驱动。因为 bwrap 只有 Linux 有，`sandbox: "auto"` 会显式降级（日志与转录留痕）——只对可信任务使用；需要强制隔离时设 `"required"` 并在 Linux 上运行。 |
+
+## 仓库地图
+
+| 路径 | 内容 |
+|---|---|
+| `src/agent_stack/flow/` | Intake、调度、Quad 运行器、C1–F1 闸门、升级、交付、兼容 |
+| `src/agent_stack/contracts/` | 数据形状：Topic、QuadUnit、Verdict、Defect …（零依赖） |
+| `src/agent_stack/agents/` | 角色适配器、执行壳（`shell.py`）与其驱动 |
+| `src/agent_stack/gateways/` | 模型路由、外部提交与投影、agent 消息队列 |
+| `src/agent_stack/runtime/` | 并发准入、沙箱、特权、生命周期 |
+| `src/agent_stack/store/` | Topic / Quad / handoff / delivery-outbox / transcripts 持久化 |
+| `src/agent_stack/apps/` | 控制台数据层（只读） |
+| `src/agent_stack/ops/` | 引擎判定、租约、审计、文档与卫生检查 |
+| `scripts/`, `bin/` | CLI 入口、运维、诊断、安装脚本 |
+| `dashboard/` | 网页控制台静态资源 |
+| `roles/`, `skills/`, `hooks/`, `plugins/` | 角色提示、复用技能、hooks、Hermes 插件入口 |
+| `config/` | 通用配置与 `*.example` 模板（无密钥） |
+| `systemd/` | Linux 用户服务模板 |
+| `tests/` | 脚本式离线测试（不含 live 探针） |
+
+## 文档
+
+- [docs/README.md](docs/README.md) — 完整文档索引
+- [AGENTS.md](AGENTS.md) — 给在本仓库工作的 AI agent 的单一入口
+- [docs/BEGINNER_GUIDE_ZH.md](docs/BEGINNER_GUIDE_ZH.md) — 一条消息如何变成最终交付
+- [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md) — 架构、拓扑与执行时序
+- [docs/ARCHITECTURE-MAP.md](docs/ARCHITECTURE-MAP.md) — 域、模块归属、依赖方向
+- [docs/adr/README.md](docs/adr/README.md) — 架构决策记录（ADR）
+- [docs/AGENT-ADAPTER.md](docs/AGENT-ADAPTER.md) — 任何 CLI / HTTP / 系统外 agent 如何接入
+- [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) — CLI 引擎模板与沙箱策略
+- [docs/EXTERNAL-HERMES-GUIDE.md](docs/EXTERNAL-HERMES-GUIDE.md) — 外部提交、拓扑与回执
+- [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md) — 测试分组、运行方式与平台边界
+- [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) — 审计：能力、已知缺陷与限制
+- [docs/SECURITY_AND_GITHUB_ZH.md](docs/SECURITY_AND_GITHUB_ZH.md) — 安全边界与发布检查
+- [CHANGELOG.md](CHANGELOG.md) — 版本历史
+
+## 项目状态与边界
+
+- **版本 6.63.0** — 活跃开发中。这是可审阅、可自托管的源码发布，**不是解压即用的成品**：模型端点需要自备，目标机器上按 [config/README.md](config/README.md) 重建配置。
+- **验证范围** — 可移植测试集在任何系统上都能跑；Linux 专属与外部依赖用例在 macOS / Windows 显示为跳过，由 CI 工作流（`.github/workflows/ci.yml`）的 Linux、macOS、Windows 任务覆盖。当前 CI 结果看 Actions 页；每个闸门证明了什么、没证明什么见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)。Linux/Pi 全量回归与真实端到端模型运行仍是最终依据。
+- **已知缺口** — 项目对自身边界是明示的：见 [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。哪些已就绪、哪些没有，以审计文档为准，而不是这一页。
+- **仓库里永远不会有** — API 密钥、运行状态、个人配置、聊天记录或用户数据。密钥放在被 git 忽略的 `config/private/` 分区。
+
+## 安全
+
+见 [SECURITY.md](SECURITY.md)：安全姿态与部署加固清单（服务默认只监听回环、控制台令牌门禁、沙箱 fail-closed、密钥隔离）。
+
+## 贡献
+
+欢迎 Issue 和 PR——见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。适合的贡献包括：深度文档的英文翻译、针对闸门的确定性负向测试、在 Linux 上运行平台相关测试。
+
+## 许可证
+
+[MIT](LICENSE) © agent-stack contributors
+
+---
+
+如果这个项目对你有用，点个 Star 能让更多人找到它。

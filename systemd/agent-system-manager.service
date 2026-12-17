@@ -1,0 +1,24 @@
+[Unit]
+Description=Agent Stack 独立系统 Manager（观测与自主改进立项）
+Documentation=file://%h/agent-stack/docs/系统运行手册-当前实现与验收状态.md
+After=hermes-gateway.service agent-flow.service
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-stack
+Environment=PYTHONUNBUFFERED=1
+Environment=AGENT_STACK_ROOT=%h/agent-stack
+ExecStart=/usr/bin/python3 %h/agent-stack/scripts/system_manager.py --interval 300
+Restart=on-failure
+RestartSec=60
+MemoryHigh=250M
+MemoryMax=500M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-system-manager
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

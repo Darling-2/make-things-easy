@@ -1,0 +1,30 @@
+# 文档索引
+
+项目主页：[English](../README.md) · [简体中文](../README.zh-CN.md)
+
+## 入门
+
+- [新手指南：一条消息如何变成最终交付](BEGINNER_GUIDE_ZH.md)
+- [开发入口：给冷启动 AI agent 的单一入口](../AGENTS.md)
+- [系统运行手册：当前实现与验收状态](系统运行手册-当前实现与验收状态.md)
+
+## 架构与契约
+
+- [系统架构和运行拓扑](ARCHITECTURE_ZH.md)
+- [架构地图：域、模块、放置规则](ARCHITECTURE-MAP.md)
+- [架构决策记录（ADR）](adr/README.md)
+- [Agent 接入契约：任何运行时都能当执行者](AGENT-ADAPTER.md)
+- [CLI 引擎适配：runtime.json](RUNTIME-ADAPTER.md)
+- [外部 Hermes 接入指南](EXTERNAL-HERMES-GUIDE.md)
+
+## 现状与路线
+
+- [系统审计发现：能力、缺陷与限制](AUDIT_FINDINGS_ZH.md)
+- [工程完善路线图](ROADMAP_ZH.md)
+
+## 测试、发布与仓库
+
+- [测试清单与验证边界](TESTING-INVENTORY.md)
+- [仓库地图：哪份是源码，哪份是历史](PROJECT-MAP.md)
+- [安全配置与公开发布](SECURITY_AND_GITHUB_ZH.md)
+- [本发布包清单](PUBLICATION_MANIFEST.md)

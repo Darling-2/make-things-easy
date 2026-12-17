@@ -1,0 +1,63 @@
+{
+  "task_types": {
+    "code": {
+      "desc": "写代码、改脚本、修 bug",
+      "chain": [
+        "qwen/qwen3.8-27b",
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ]
+    },
+    "research": {
+      "desc": "查资料、读文档、比对方案",
+      "chain": [
+        "gpt-oss-120b",
+        "gemini-3.6-flash",
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ]
+    },
+    "review": {
+      "desc": "审计、复核、盲审——必须和 code 不同家族",
+      "chain": [
+        "openai/gpt-oss-120b",
+        "gpt-oss-120b",
+        "gemini-3.6-flash"
+      ]
+    },
+    "ops": {
+      "desc": "运维、排障、看日志",
+      "chain": [
+        "qwen/qwen3.8-27b"
+      ]
+    },
+    "chat": {
+      "desc": "短问答、起标题、压缩",
+      "chain": [
+        "qwen/qwen3.8-27b"
+      ]
+    }
+  },
+  "agents": {
+    "worker": "code",
+    "researcher": "research",
+    "life": "code",
+    "auditor": "review",
+    "manager": "review",
+    "dispatcher": "chat",
+    "human": "chat"
+  },
+  "refresh": {
+    "max_age_days": 7,
+    "probe_timeout_s": 45,
+    "last_probed_at": "2026-11-26T10:56:57"
+  },
+  "policy": {
+    "free_only": true,
+    "paid_allow": [
+      "openai/gpt-oss-120b"
+    ]
+  },
+  "usage": {
+    "window_s": 3600,
+    "hot_calls": 30
+  }
+}

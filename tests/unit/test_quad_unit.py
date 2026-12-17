@@ -1,0 +1,1882 @@
+#!/usr/bin/env python3
+"""Quad-Step Unit 树回归：九态、CAS、顺序依赖、C1-C4 与写集边界。"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from agent_stack.contracts.unit import QuadPhase
+
+
+def _task(tid, kind, goal, *, purpose, write=None, verify=None, deps=None,
+          deliverable=None, parallel=False):
+    """测试用 C1 task：带 micro_plan_v2 的 purpose/deliverable。"""
+    writes = list(write or [])
+    verify_cmds = list(verify) if verify is not None else (
+        [] if kind == "explorer" else ([f"test -s {writes[0]}"] if writes else ["true"]))
+    return {"id": tid, "kind": kind, "goal": goal, "purpose": purpose,
+            "deliverable": deliverable or f"{goal} 可检查产物",
+            "write_set": writes, "verify_commands": verify_cmds,
+            "depends_on": list(deps or []), "parallel": parallel}
+
+
+def _plan(tasks, *, parallel=False, max_parallel=1, **extra):
+    out = {"schema": "micro_plan_v2", "mode": "executing",
+           "parallel_enabled": parallel, "max_parallel": max_parallel,
+           "tasks": tasks}
+    out.update(extra)
+    return out
+
+
+def _child(name, goal=None, *, kind="build", deps=None):
+    return {"name": name, "goal": goal or name, "kind": kind,
+            "deliverable": f"{name} 可检查产物",
+            "acceptance": f"{name} 验收通过", "depends_on": list(deps or [])}
+
+
+_ASPECT_OF_CHILD = {
+    "discover": "reference",
+    "environment": "environment",
+    "design": "architecture",
+    "build": "implementation",
+    "verify": "verification",
+    "integrate": "implementation",
+    "deliver": "delivery",
+}
+
+
+def _tree(children, *, reason="split"):
+    """测试用 C4 决策：children + aspects 覆盖矩阵都满足 decomposition_v2。"""
+    aspects = []
+    for i, child in enumerate(children, 1):
+        aspects.append({
+            "id": f"a{i}",
+            "kind": _ASPECT_OF_CHILD.get(child.get("kind", "build"), "implementation"),
+            "question": f"{child['name']} 负责什么",
+            "status": "covered_by_child",
+            "owner": child["name"],
+            "evidence": "",
+        })
+    if not any(x["kind"] in {"situation", "environment", "toolchain", "reference"}
+               for x in aspects):
+        aspects.append({"id": "context", "kind": "situation",
+                        "question": "现状与已有实现",
+                        "status": "resolved", "owner": "",
+                        "evidence": "父级 C2/C3 汇总已给出当前事实"})
+    if not any(x["kind"] == "verification" for x in aspects):
+        aspects.append({"id": "verify", "kind": "verification",
+                        "question": "验收责任",
+                        "status": "covered_by_parent", "owner": "",
+                        "evidence": "父级 E1/C3 集成验收"})
+    return {"schema": "decomposition_v2", "subdivide": True,
+            "reason": reason, "aspects": aspects, "children": children}
+
+
+class _HandoffStore:
+    def __init__(self, current="old-sid", history=None):
+        self.current = current
+        self._history = history if isinstance(history, Exception) else list(history or [])
+
+    def get(self, topic, key):
+        return self.current
+
+    def history(self, topic, key):
+        if isinstance(self._history, Exception):
+            raise self._history
+        return list(self._history)
+
+
+class QuadStepTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="quad-unit-test-")
+        cls.home = Path(cls.tmp.name)
+        cls.saved = {k: os.environ.get(k) for k in (
+            "AGENT_STACK_HOME", "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
+            "AGENT_STACK_WORKTREES", "AGENT_STACK_TEST")}
+        os.environ["AGENT_STACK_HOME"] = str(cls.home)
+        os.environ["AGENT_STACK_TOPICS"] = str(cls.home / "topics")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(cls.home / "life")
+        os.environ["AGENT_STACK_WORKTREES"] = str(cls.home / "worktrees")
+        os.environ["AGENT_STACK_TEST"] = "1"
+
+    @classmethod
+    def tearDownClass(cls):
+        for k, v in cls.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        from agent_stack.store.topic import TopicStore, tag_for
+        from agent_stack.store.quad import QuadStore
+        self.TopicStore = TopicStore
+        self.tag_for = tag_for
+        self.QuadStore = QuadStore
+        self.store = TopicStore()
+        self.seq = 0
+        if os.name == "nt":
+            # Windows lacks a POSIX command interpreter; these cases test the
+            # workflow orchestration, not shell behavior.
+            # 验收本身。Linux 上仍走真实 WS.verify。
+            from agent_stack.flow import workspace as WS
+            self._verify_patch = patch.object(
+                WS, "verify", return_value=(True, "windows fake"))
+            self._verify_patch.start()
+            self.addCleanup(self._verify_patch.stop)
+
+    def topic(self, name="quad", goal="root"):
+        self.seq += 1
+        name = f"{self._testMethodName}-{name}-{self.seq}"
+        self.store.create(name, goal, self.tag_for("human"))
+        self.store.ensure_workspace(name)
+        self.store.set_phase(name, "received", engine_version="quad_step_v1",
+                             unit_id="root", root_topic_id="root")
+        self.QuadStore(self.store, name).init_root("root", goal, {"root_goal": goal})
+        return name
+
+    @staticmethod
+    def llm_factory(children=None, task_kind="executor"):
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                goal = next(g for g in ("u1", "u2", "u3", "root")
+                            if f"目标：{g}" in prompt)
+                # 每个 Unit 都必须有探索 + 执行两段（父 Unit 也一样）。
+                return {"mode": "executing", "tasks": [
+                    {"id": "research", "kind": "explorer",
+                     "purpose": "discover", "goal": goal + "-research",
+                     "deliverable": goal + " 的研究结论",
+                     "write_set": [goal + ".research.md"],
+                     "verify_commands": []},
+                    {"id": "build", "kind": "executor",
+                     "purpose": "build", "goal": goal,
+                     "deliverable": goal + ".txt",
+                     "write_set": [goal + ".txt"],
+                     "verify_commands": ["test -s " + goal + ".txt"]},
+                ]}
+            if kind == "macro":
+                if children is not None and "目标：root" in prompt:
+                    return _tree([_child(c["name"], c.get("goal"),
+                                         deps=c.get("depends_on"))
+                                  for c in children], reason="split")
+                return {"subdivide": False, "reason": "leaf", "children": []}
+            raise AssertionError(kind)
+        return llm
+
+    @staticmethod
+    def session_factory(stray=False):
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "executor":
+                m = re.search(r"本任务：(\w+)", prompt)
+                goal = m.group(1) if m else "root"
+                (cwd / (goal + ".txt")).write_text(goal + "\n", encoding="utf-8")
+                (cwd / "progress.jsonl").write_text("{\"step\": 1}\n", encoding="utf-8")
+                if stray:
+                    (cwd / "extra.txt").write_text("outside write set\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "-A"], cwd=cwd, check=True,
+                                   capture_output=True)
+                    subprocess.run(["git", "-c", "user.name=probe", "-c",
+                                    "user.email=probe@local", "commit", "-qm",
+                                    "child commits stray"], cwd=cwd, check=True,
+                                   capture_output=True)
+            elif role == "explorer":
+                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
+                for rel in paths:
+                    (cwd / rel).write_text("research\n", encoding="utf-8")
+            elif role == "assembler":
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            else:
+                raise AssertionError(role)
+            return 0, "DONE"
+        return session
+
+    @staticmethod
+    def checker_factory(verdict="pass", infra=False):
+        def checker(*a, **kw):
+            return {"verdict": "error" if infra else verdict,
+                    "infra": infra, "reasons": [] if verdict == "pass" else ["bad"]}
+        return checker
+
+    def context(self, name, *, children=None, checker=None, stray=False,
+                task_kind="executor", max_depth=2,
+                require_independent_checker=False):
+        from agent_stack.flow.quad_runner import QuadContext
+        return QuadContext(
+            topics=self.store, topic=name, root_id="root",
+            llm=self.llm_factory(children, task_kind=task_kind),
+            session=self.session_factory(stray),
+            checker=checker or self.checker_factory(),
+            max_check_rounds=2, max_units=10, max_depth=max_depth,
+            require_independent_checker=require_independent_checker,
+        )
+
+    def test_missing_sandbox_does_not_reserve_model_call(self):
+        from agent_stack.core import sandbox_policy as SP
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.runtime import sandbox as SB
+        name = self.topic()
+        ctx = self.context(name)
+        # 策略显式要求隔离：这条不变量与平台无关（Windows 上 auto 会降级，
+        # 那是另一条已由 test_agent_drivers 覆盖的行为）。
+        with patch.object(SB, "BWRAP", None), \
+                patch.object(SP, "decision", return_value=(True, True, "test")):
+            with self.assertRaisesRegex(QR.QuadInfra, "沙箱不可用"):
+                QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+        self.assertEqual(ctx.store.load("root").usage.get("calls", 0), 0)
+
+    def executing(self, name):
+        qs = self.QuadStore(self.store, name)
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        return qs.transition("root", QuadPhase.EXECUTING.value,
+                             mode=QuadPhase.EXECUTING.value)
+
+    def test_session_timeout_is_passed_to_hermes(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        self.executing(name)
+        observed = {}
+        def session(role, prompt, cwd, **kw):
+            observed.update(kw)
+            return 0, "DONE"
+        ctx = self.context(name)
+        ctx.session = session
+        with patch("agent_stack.runtime.sandbox.require_quad_sandbox"):
+            QR._run_session(ctx, ctx.store.load("root"), "executor", "work",
+                            self.home, "")
+        self.assertEqual(observed["timeout"], 900)
+
+    def test_planner_error_payloads_are_infra_not_product_decisions(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("micro-error")
+        qs = self.QuadStore(self.store, name)
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        ctx = self.context(name)
+        ctx.llm = lambda *a, **k: {"verdict": "error", "error": "429 rate_limit"}
+        with self.assertRaisesRegex(QR.QuadInfra, "无效计划"):
+            QR._micro_planning(ctx, qs.load("root"))
+        self.assertNotIn("C1", qs.load("root").rounds)
+
+        name2 = self.topic("macro-error")
+        qs2 = self.QuadStore(self.store, name2)
+        for phase in (QuadPhase.MICRO_PLANNING.value, QuadPhase.EXECUTING.value,
+                      QuadPhase.AGGREGATING.value, QuadPhase.MACRO_PLANNING.value):
+            qs2.transition("root", phase)
+        ctx2 = self.context(name2)
+        ctx2.llm = lambda *a, **k: {"verdict": "error", "error": "429 rate_limit"}
+        with self.assertRaisesRegex(QR.QuadInfra, "无效决定"):
+            QR._macro_planning(ctx2, qs2.load("root"))
+        self.assertNotIn("C4", qs2.load("root").rounds)
+
+    def test_infra_streak_opens_circuit_and_success_resets_it(self):
+        from agent_stack.contracts import PausedBy
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        self.executing(name)
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "executing", "tasks": [
+                {"id": "research", "kind": "explorer", "purpose": "discover",
+                 "goal": "root-research", "deliverable": "研究结论",
+                 "write_set": ["root.research.md"], "verify_commands": []},
+                {"id": "t", "kind": "executor", "purpose": "build",
+                 "goal": "root", "deliverable": "root.txt",
+                 "write_set": ["root.txt"],
+                 "verify_commands": ["test -s root.txt"]}]}), encoding="utf-8")
+        def broken(role, prompt, cwd, **kw):
+            raise RuntimeError("upstream unavailable")
+        ctx = self.context(name)
+        ctx.session = broken
+        with patch("agent_stack.runtime.sandbox.require_quad_sandbox"):
+            QR.step(name, topics=self.store, ctx=ctx)
+            QR.step(name, topics=self.store, ctx=ctx)
+            self.assertEqual(self.store.load(name).phase, "running")
+            QR.step(name, topics=self.store, ctx=ctx)
+        topic = self.store.load(name)
+        self.assertEqual(topic.phase, "paused")
+        self.assertEqual(topic.paused_by, PausedBy.INFRA.value)
+        self.assertEqual(self.QuadStore(self.store, name).load("root").infra_streak, 3)
+        self.assertIn(PausedBy.INFRA.value, PausedBy.cooldown())
+        from agent_stack.flow.intake import resume_paused
+        self.assertIn(name, resume_paused(self.store, cooldown_s=0))
+        self.assertEqual(self.store.load(name).phase, "running")
+
+        name2 = self.topic("reset")
+        u = self.QuadStore(self.store, name2).load("root")
+        self.QuadStore(self.store, name2).update("root", expected_rev=u.rev,
+                                                 infra_streak=2)
+        QR.step(name2, topics=self.store, ctx=self.context(name2))
+        self.assertEqual(self.QuadStore(self.store, name2).load("root").infra_streak, 0)
+
+    def test_check_verdict_merges_into_fresh_rev_after_concurrent_write(self):
+        """checker 返回时 Unit 记录 rev 已被并发写入推进：结论要合并进最新
+        记录，而不是拿调用前的快照撞 CAS 丢掉整份判定。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        def checker(material, **kw):
+            cur = qs.load("root")
+            qs.update("root", expected_rev=cur.rev, last_infra_at="2026-01-01T00:00:00Z")
+            return {"verdict": "reject", "reasons": ["需要返工"]}
+        ctx = self.context(name, checker=checker)
+        verdict, passed, infra = QR._check(ctx, qs.load("root"), "C1", "plan",
+                                           "material", "")
+        self.assertFalse(passed)
+        self.assertFalse(infra)
+        fresh = qs.load("root")
+        self.assertEqual((fresh.checks.get("C1") or {}).get("verdict"), "reject")
+        self.assertEqual(int((fresh.rounds or {}).get("C1") or 0), 1)
+        self.assertEqual(fresh.last_infra_at, "2026-01-01T00:00:00Z")
+
+    def test_micro_planner_always_retrieves_knowledge_without_extra_model_call(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        prompts = []
+        materials = []
+        base_llm = self.llm_factory()
+        def llm(prompt, **kw):
+            prompts.append(prompt)
+            return base_llm(prompt, **kw)
+        def checker(material, **kw):
+            materials.append(material)
+            return {"verdict": "pass", "reasons": []}
+        ctx = self.context(name, checker=checker)
+        ctx.llm = llm
+        workspace = self.store.dir(name) / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / "existing.txt").write_text("x", encoding="utf-8")
+        with patch("agent_stack.flow.autonomy.knowledge_context",
+                   return_value="- sandbox：先验证真实边界") as recall:
+            QR._micro_planning(ctx, qs.load("root"))
+        recall.assert_called_once()
+        self.assertIn("不可信外部材料", prompts[0])
+        self.assertIn("先验证真实边界", prompts[0])
+        self.assertIn("existing.txt", prompts[0])
+        self.assertIn("Knowledge Sources", materials[0])
+        self.assertIn("先验证真实边界", materials[0])
+        self.assertEqual(qs.load("root").usage.get("calls"), 2)
+        self.assertEqual((self.store.dir(name) / "nodes" / "root"
+                          / "phase1_knowledge.md").read_text(encoding="utf-8"),
+                         "- sandbox：先验证真实边界")
+
+    def test_knowledge_failure_is_fail_open(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        ctx = self.context(name)
+        with patch("agent_stack.flow.autonomy.knowledge_context",
+                   side_effect=OSError("knowledge unreadable")):
+            QR._micro_planning(ctx, qs.load("root"))
+        self.assertEqual(qs.load("root").phase, QuadPhase.EXPLORING.value)
+        self.assertEqual((self.store.dir(name) / "nodes" / "root"
+                          / "phase1_knowledge.md").read_text(encoding="utf-8"), "")
+
+    def test_knowledge_context_honors_limit_and_skips_index(self):
+        from agent_stack.flow import autonomy as A
+        kdir = Path(os.environ["AGENT_STACK_LIFE_DIR"]) / "knowledge"
+        kdir.mkdir(parents=True, exist_ok=True)
+        (kdir / "INDEX.md").write_text("sandbox index", encoding="utf-8")
+        (kdir / "sandbox-a.md").write_text("sandbox lesson A", encoding="utf-8")
+        (kdir / "sandbox-b.md").write_text("sandbox lesson B", encoding="utf-8")
+        text = A.knowledge_context("sandbox", limit=1, max_chars=500)
+        self.assertNotIn("INDEX", text)
+        self.assertEqual(text.count("\n- "), 1)
+
+    def test_context_limit_handoff_preserves_sandbox_and_accounts_calls(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.agents import handoff as HF
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("handoff")
+        self.executing(name)
+        store = _HandoffStore()
+        budget = SimpleNamespace(should_handoff=True, input_tokens=131072, window=131072)
+        pkg = object()
+        summary = SimpleNamespace(rc=0, out='{"next_step":"continue"}', model="model-a",
+                                  session_id="old-sid", elapsed=1.0)
+
+        def session(role, prompt, cwd, **kw):
+            self.assertTrue(kw["sandbox"])
+            self.assertFalse(kw["fresh"])
+            return summary
+
+        def rotate(**kw):
+            self.assertTrue(kw["sandbox"])
+            self.assertEqual(kw["toolsets"], "terminal")
+            self.assertEqual(kw["model"], "model-a")
+            store.current = "new-sid"
+            return SimpleNamespace(rc=0, out="DONE", model="model-a",
+                                   session_id="new-sid", elapsed=2.0)
+
+        ctx = self.context(name)
+        ctx.session = session
+        with patch.object(QR, "_session_store", return_value=store), \
+                patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)), \
+                patch.object(HF, "next_seq", return_value=1), \
+                patch.object(HF, "load", return_value=None), \
+                patch.object(HF, "summarize", side_effect=lambda **kw: (
+                    kw["resume"]("old-sid", "summarize", 30), pkg)[1]) as summarize, \
+                patch.object(HF, "save") as save, \
+                patch.object(HF, "rotate", side_effect=rotate), \
+                patch("agent_stack.ports.session.usage", return_value=(100, 10)):
+            out, model = QR._run_session(
+                ctx, ctx.store.load("root"), "executor", "work", self.home,
+                "model-a", toolsets="terminal",
+                task={"goal": "root", "write_set": ["root.txt"],
+                      "verify_commands": ["test -s root.txt"]})
+        self.assertEqual((out, model), ("DONE", "model-a"))
+        root = ctx.store.load("root")
+        self.assertEqual(root.usage.get("calls"), 2)
+        self.assertEqual(root.context_handoff["status"], "done")
+        self.assertEqual(root.context_handoff["new_sid"], "new-sid")
+        self.assertEqual(summarize.call_args.kwargs["verify_results"], {})
+        self.assertEqual(save.call_args.kwargs["base"],
+                         self.store.dir(name) / "nodes" / "root" / "handoffs")
+
+    def test_handoff_cap_blocks_without_starting_session(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("handoff-cap")
+        self.executing(name)
+        store = _HandoffStore(history=[{"note": "handoff"}] * 3)
+        budget = SimpleNamespace(should_handoff=True, input_tokens=999999, window=1000)
+        ctx = self.context(name)
+        with patch.object(QR, "_session_store", return_value=store), \
+                patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)):
+            with self.assertRaisesRegex(QR.QuadBudgetExceeded, "context_handoffs"):
+                QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+        self.assertEqual(ctx.store.load("root").usage.get("calls", 0), 0)
+
+    def test_unknown_handoff_rotation_fails_closed(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("handoff-unknown")
+        self.executing(name)
+        qs = self.QuadStore(self.store, name)
+        qs.update("root", expected_rev=qs.load("root").rev, context_handoff={
+            "status": "rotating", "old_sid": "old-sid", "seq": 1,
+            "task_id": "root-e0-executor", "epoch": 0})
+        store = _HandoffStore()
+        budget = SimpleNamespace(should_handoff=True, input_tokens=999999, window=1000)
+        ctx = self.context(name)
+        with patch.object(QR, "_session_store", return_value=store), \
+                patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)):
+            with self.assertRaisesRegex(QR.QuadInfra, "结果不确定"):
+                QR._run_session(ctx, qs.load("root"), "executor", "work", self.home)
+
+    def test_handoff_history_read_failure_blocks(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("handoff-history")
+        self.executing(name)
+        store = _HandoffStore(history=OSError("ledger unreadable"))
+        budget = SimpleNamespace(should_handoff=True, input_tokens=999999, window=1000)
+        ctx = self.context(name)
+        with patch.object(QR, "_session_store", return_value=store), \
+                patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)):
+            with self.assertRaisesRegex(QR.QuadInfra, "交接历史读失败"):
+                QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+
+    def test_resumed_session_usage_records_delta_not_cumulative_total(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("usage-delta")
+        self.executing(name)
+        store = _HandoffStore()
+        budget = SimpleNamespace(should_handoff=False, input_tokens=0, window=1000)
+        outputs = iter([
+            SimpleNamespace(rc=0, out="DONE", model="m", session_id="old-sid",
+                            input_tokens=150, output_tokens=20, elapsed=1.0),
+            SimpleNamespace(rc=0, out="DONE", model="m", session_id="old-sid",
+                            input_tokens=200, output_tokens=30, elapsed=1.0),
+        ])
+        ctx = self.context(name)
+        ctx.session = lambda *a, **k: next(outputs)
+        with patch.object(QR, "_session_store", return_value=store), \
+                patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)), \
+                patch("agent_stack.ports.session.usage",
+                      side_effect=[(100, 10), (150, 20), (150, 20), (200, 30)]):
+            QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+            QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+        root = ctx.store.load("root")
+        self.assertEqual(root.usage.get("tokens_in"), 100)
+        self.assertEqual(root.usage.get("tokens_out"), 20)
+        self.assertEqual(root.session_usage["old-sid"],
+                         {"input_tokens": 200, "output_tokens": 30})
+
+    def test_handoff_rotate_forwards_sandbox_policy(self):
+        from agent_stack.agents import handoff as HF
+        pkg = SimpleNamespace(render=lambda: "package", reason="context", seq=1)
+        with patch("agent_stack.agents.session.run") as run:
+            HF.rotate(role="executor", cwd=self.home, pkg=pkg,
+                      session=("topic", "key"), toolsets="terminal",
+                      model="model-a", sandbox=True)
+        self.assertTrue(run.call_args.kwargs["sandbox"])
+        self.assertEqual(run.call_args.kwargs["toolsets"], "terminal")
+        self.assertEqual(run.call_args.kwargs["model"], "model-a")
+
+    def test_new_session_id_after_resume_failure_uses_fresh_usage_baseline(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("usage-new-sid")
+        self.executing(name)
+        store = _HandoffStore()
+        budget = SimpleNamespace(should_handoff=False, input_tokens=0, window=1000)
+        result = SimpleNamespace(rc=0, out="DONE", model="m", session_id="new-sid",
+                                 input_tokens=50, output_tokens=5, elapsed=1.0)
+        ctx = self.context(name)
+        ctx.session = lambda *a, **k: result
+        with patch.object(QR, "_session_store", return_value=store),                 patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)),                 patch("agent_stack.ports.session.usage",
+                      side_effect=[(100, 10), (50, 5)]):
+            QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+        root = ctx.store.load("root")
+        self.assertEqual(root.usage.get("tokens_in"), 50)
+        self.assertEqual(root.usage.get("tokens_out"), 5)
+        self.assertEqual(root.session_usage["new-sid"],
+                         {"input_tokens": 50, "output_tokens": 5})
+
+    def test_saved_handoff_package_is_reused_after_restart(self):
+        from agent_stack.agents import context as CTX
+        from agent_stack.agents import handoff as HF
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic("handoff-recover")
+        self.executing(name)
+        qs = self.QuadStore(self.store, name)
+        qs.update("root", expected_rev=qs.load("root").rev, context_handoff={
+            "status": "saved", "old_sid": "old-sid", "seq": 1,
+            "task_id": "root-e0-executor", "epoch": 0})
+        store = _HandoffStore()
+        budget = SimpleNamespace(should_handoff=True, input_tokens=999999, window=1000)
+        pkg = object()
+
+        def rotate(**kw):
+            store.current = "new-sid"
+            return SimpleNamespace(rc=0, out="DONE", model="m",
+                                   session_id="new-sid", elapsed=1.0)
+
+        ctx = self.context(name)
+        with patch.object(QR, "_session_store", return_value=store),                 patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)),                 patch.object(HF, "load", return_value=pkg),                 patch.object(HF, "summarize", side_effect=AssertionError("must reuse")),                 patch.object(HF, "rotate", side_effect=rotate),                 patch("agent_stack.ports.session.usage", return_value=(0, 0)):
+            out, _ = QR._run_session(ctx, qs.load("root"), "executor", "work", self.home)
+        self.assertEqual(out, "DONE")
+        self.assertEqual(qs.load("root").context_handoff["status"], "done")
+
+    def test_child_creation_rejects_id_collision_without_partial_rows(self):
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        with self.assertRaisesRegex(ValueError, "id 已存在"):
+            qs.create_children("root", [
+                {"unit_id": "new_child", "name": "new", "goal": "new goal"},
+                {"unit_id": "root", "name": "collision", "goal": "collision"},
+            ])
+        self.assertEqual(qs.load("root").children_ids, [])
+        self.assertNotIn("new_child", {u.unit_id for u in qs.list()})
+
+    def test_child_creation_rejects_dependency_cycle_before_writes(self):
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        with self.assertRaisesRegex(ValueError, "等待环"):
+            qs.create_children("root", [
+                {"unit_id": "child_a", "name": "a", "goal": "A",
+                 "depends_on": ["b"]},
+                {"unit_id": "child_b", "name": "b", "goal": "B",
+                 "depends_on": ["a"]},
+            ])
+        self.assertEqual(qs.load("root").children_ids, [])
+        self.assertEqual([u.unit_id for u in qs.list()], ["root"])
+
+    def test_nine_states_legal_transitions_and_cas(self):
+        from agent_stack.contracts.unit import ALLOWED_TRANSITIONS, QuadPhase
+        self.assertEqual(set(ALLOWED_TRANSITIONS), {p.value for p in QuadPhase})
+        name = self.topic()
+        q = self.QuadStore(self.store, name)
+        with self.assertRaises(ValueError):
+            q.transition("root", QuadPhase.EXECUTING.value)
+        root = q.transition("root", QuadPhase.MICRO_PLANNING.value)
+        with self.assertRaises(RuntimeError):
+            q.update("root", expected_rev=root.rev + 1, mode="executing")
+        with self.assertRaises(ValueError):
+            q.update("root", phase=QuadPhase.EXECUTING.value)
+
+    def test_unit1_then_unit2_then_unit3_with_wakeups(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        children = [
+            {"name": "u1", "goal": "u1", "depends_on": []},
+            {"name": "u2", "goal": "u2", "depends_on": ["u1"]},
+            {"name": "u3", "goal": "u3", "depends_on": ["u2"]},
+        ]
+        result = run_once(name, topics=self.store, ctx=self.context(name, children=children),
+                          max_steps=100)
+        self.assertEqual(result["outcome"], "COMPLETED")
+        self.assertEqual([x["goal"] for x in result["tree"]["children"]], ["u1", "u2", "u3"])
+        self.assertTrue(all(x["phase"] == "COMPLETED" for x in result["tree"]["children"]))
+        events = []
+        for path in (self.store.dir(name) / "nodes").glob("*/events.jsonl"):
+            events.extend(json.loads(line)["event"] for line in path.read_text().splitlines())
+        self.assertGreaterEqual(events.count("unit.wakeup"), 3)
+        for unit in result["tree"]["children"]:
+            node = self.store.dir(name) / "nodes" / unit["unit_id"]
+            self.assertTrue((node / "phase1_plan.json").is_file())
+            self.assertTrue((node / "phase2_deliverable.md").is_file())
+            self.assertTrue((node / "phase3_aggregated" / "manifest.json").is_file())
+            self.assertTrue((node / "phase4_subdivision.json").is_file())
+
+    def test_aggregation_rejects_symlink_and_hardlink_sources(self):
+        from agent_stack.flow import quad_runner as QR
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                name = self.topic(f"artifact-{kind}")
+                self.executing(name)
+                qs = self.QuadStore(self.store, name)
+                u = qs.transition("root", QuadPhase.AGGREGATING.value)
+                node = self.store.dir(name) / "nodes" / "root"
+                (node / "phase1_plan.json").write_text(json.dumps({
+                    "mode": "aggregating", "tasks": [
+                        {"id": "research", "kind": "explorer", "purpose": "discover",
+                         "goal": "root-research", "deliverable": "研究结论",
+                         "write_set": ["research.md"], "verify_commands": []},
+                        {"id": "t", "kind": "executor", "purpose": "build",
+                         "goal": "root", "deliverable": "escape/secret.txt",
+                         "write_set": ["escape/secret.txt"],
+                         "verify_commands": ["test -s escape/secret.txt"]}]}),
+                    encoding="utf-8")
+                outside = self.home / f"outside-{kind}.txt"
+                outside.write_text("HOST-SECRET", encoding="utf-8")
+                from agent_stack.flow import workspace as WS
+                wt = WS.ensure_project_workspace(name)
+                (wt / "escape").mkdir(parents=True)
+                target = wt / "escape" / "secret.txt"
+                if kind == "symlink":
+                    target.symlink_to(outside)
+                else:
+                    os.link(outside, target)
+                qs.update("root", expected_rev=u.rev, worktree=str(wt),
+                          mode="aggregating")
+                ctx = self.context(name)
+                with patch.object(QR, "_run_session", return_value=("DONE", "m")), \
+                        patch.object(QR, "_check", return_value=({}, True, False)):
+                    with self.assertRaisesRegex(ValueError, "export_"):
+                        QR._aggregating(ctx, qs.load("root"))
+                self.assertFalse((node / "phase3_aggregated" / "escape" /
+                                  "secret.txt").exists())
+
+    def test_aggregation_dedupes_shared_write_paths(self):
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.flow import workspace as WS
+        name = self.topic()
+        self.executing(name)
+        qs = self.QuadStore(self.store, name)
+        u = qs.transition("root", QuadPhase.AGGREGATING.value)
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "aggregating", "tasks": [
+                {"id": "research", "kind": "explorer", "goal": "research",
+                 "write_set": ["research.md"], "verify_commands": []},
+                {"id": "a", "kind": "executor", "goal": "a",
+                 "write_set": ["same.txt"], "verify_commands": []},
+                {"id": "b", "kind": "executor", "goal": "b",
+                 "write_set": ["same.txt"], "verify_commands": []},
+            ]}), encoding="utf-8")
+        wt = WS.ensure_project_workspace(name)
+        (wt / "research.md").write_text("r\n", encoding="utf-8")
+        (wt / "same.txt").write_text("s\n", encoding="utf-8")
+        qs.update("root", expected_rev=u.rev, worktree=str(wt), mode="aggregating")
+        ctx = self.context(name)
+        with patch.object(QR, "_run_session", return_value=("DONE", "m")), \
+                patch.object(QR, "_check", return_value=({}, True, False)):
+            QR._aggregating(ctx, qs.load("root"))
+        agg = node / "phase3_aggregated"
+        manifest = json.loads((agg / "manifest.json").read_text(encoding="utf-8"))
+        paths = [x["path"] for x in manifest["files"]]
+        self.assertEqual(paths.count("same.txt"), 1)
+        evidence = json.loads((agg / "evidence.json").read_text(encoding="utf-8"))
+        self.assertIn("task_runs", evidence)
+
+    def test_structured_review_defect_routes_to_matching_task(self):
+        from agent_stack.flow.quad_runner import _review_targets
+        tasks = [
+            {"id": "docs", "kind": "executor", "write_set": ["docs/guide.md"]},
+            {"id": "tests", "kind": "executor", "write_set": ["tests/test_flow.py"]},
+            {"id": "research", "kind": "explorer", "write_set": ["research.md"]},
+        ]
+        verdict = {"issues": [{"where": "tests/test_flow.py:42",
+                                "what": "缺少边界用例", "fix": "补充失败路径断言"}]}
+        self.assertEqual([x["id"] for x in _review_targets(
+            verdict, tasks, kind="executor")], ["tests"])
+
+    def test_unmapped_review_defect_reopens_whole_stage(self):
+        from agent_stack.flow.quad_runner import _review_targets
+        tasks = [{"id": "a", "kind": "executor", "write_set": ["a.py"]},
+                 {"id": "b", "kind": "executor", "write_set": ["b.py"]}]
+        self.assertEqual([x["id"] for x in _review_targets(
+            {"reasons": ["缺少整体集成"]}, tasks, kind="executor")], ["a", "b"])
+
+    def test_final_review_excludes_retired_units(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        made = qs.create_children("root", [_child("u1"), _child("u2")])
+        retired = qs.load(made[1].unit_id)
+        qs.update(retired.unit_id, expected_rev=retired.rev,
+                  control_state="retired")
+        materials = []
+
+        def checker(material, **kw):
+            materials.append(material)
+            return {"verdict": "pass", "reasons": []}
+
+        ctx = self.context(name, checker=checker)
+        action, why = QR._final_review(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        self.assertIn("u1", materials[0])
+        self.assertNotIn("u2", materials[0])
+
+    def test_refresh_schedule_fails_on_retired_dependency_and_child(self):
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        made = qs.create_children("root", [
+            _child("u1"),
+            _child("u2", deps=["u1"]),
+        ])
+        retired = qs.load(made[0].unit_id)
+        qs.update(retired.unit_id, expected_rev=retired.rev,
+                  control_state="retired")
+        ctx = self.context(name)
+        QR._refresh_schedule(ctx)
+        root = qs.load("root")
+        self.assertEqual(root.phase, QuadPhase.FAILED.value)
+        self.assertIn("退役", root.failure_reason)
+        dependent = qs.load(made[1].unit_id)
+        self.assertEqual(dependent.phase, QuadPhase.FAILED.value)
+        self.assertIn("退役", dependent.failure_reason)
+        causes = {x.get("cause") for x in qs.list_escalations(dependent.unit_id)}
+        self.assertIn("dependency_retired", causes)
+
+    def test_c1_rejection_exhausts_to_failed(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        result = run_once(name, topics=self.store,
+                          ctx=self.context(name, checker=self.checker_factory("reject")),
+                          max_steps=10)
+        self.assertEqual(result["outcome"], "FAILED")
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(root.rounds.get("C1"), 2)
+        self.assertIn("C1", root.failure_reason)
+
+    def test_c1_to_c4_rejections_are_bounded(self):
+        from agent_stack.flow.quad_runner import run_once
+        for label, gate in (("C1", "plan"), ("E1", "execute"),
+                            ("C3", "assembly"), ("C4", "macro")):
+            with self.subTest(check=label):
+                name = self.topic()
+                def checker(*a, _gate=gate, **kw):
+                    if kw.get("gate") == _gate:
+                        return {"verdict": "reject", "reasons": ["blocked"]}
+                    return {"verdict": "pass", "reasons": []}
+                result = run_once(name, topics=self.store,
+                                  ctx=self.context(name, checker=checker), max_steps=30)
+                self.assertEqual(result["outcome"], "FAILED")
+                root = self.QuadStore(self.store, name).load("root")
+                self.assertEqual(root.rounds.get(label), 2, root.failure_reason)
+
+    def test_c4_incomplete_split_is_replanned_before_failure(self):
+        """C4 结构不完整先退回重规划；回合耗尽才升级失败，不是一次判死。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        macro_calls = []
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                goal = next(g for g in ("u1", "u2", "u3", "root")
+                            if f"目标：{g}" in prompt)
+                return _plan([
+                    _task("research", "explorer", goal + "-research",
+                          purpose="discover", write=[goal + ".research.md"]),
+                    _task("build", "executor", goal, purpose="build",
+                          write=[goal + ".txt"], deliverable=goal + ".txt"),
+                ])
+            macro_calls.append(prompt)
+            return {"subdivide": True, "reason": "split", "children": [
+                {"name": "fe", "goal": "frontend"},
+                {"name": "be", "goal": "backend"},
+            ]}
+
+        ctx = self.context(name, checker=self.checker_factory())
+        ctx.llm = llm
+        ctx.max_check_rounds = 2
+        root = self.QuadStore(self.store, name).load("root")
+        for _ in range(20):
+            QR.step(name, topics=self.store, ctx=ctx)
+            root = self.QuadStore(self.store, name).load("root")
+            if root.rounds.get("C4") == 1:
+                break
+        self.assertEqual(root.phase, QuadPhase.MACRO_PLANNING.value)
+        feedback = (self.store.dir(name) / "nodes" / "root"
+                    / "macro_planning_feedback.txt")
+        self.assertTrue(feedback.is_file())
+        self.assertIn("aspects", feedback.read_text(encoding="utf-8"))
+        for _ in range(20):
+            QR.step(name, topics=self.store, ctx=ctx)
+            root = self.QuadStore(self.store, name).load("root")
+            if root.phase == QuadPhase.FAILED.value:
+                break
+        self.assertEqual(root.phase, QuadPhase.FAILED.value)
+        self.assertEqual(root.rounds.get("C4"), 2)
+        self.assertGreaterEqual(len(macro_calls), 2)
+        record = self.QuadStore(self.store, name).list_escalations("root")[0]
+        self.assertEqual(record["cause"], "subdivision_rejected")
+        self.assertEqual(record["failed_from_phase"], QuadPhase.MACRO_PLANNING.value)
+
+    def test_rejected_subdivision_replans_instead_of_executing(self):
+        """C4 否掉的是“怎么拆”时，应留在宏观规划重拆，而不是推去执行。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        rejects = {"left": 1}
+
+        def checker(material, **kw):
+            if kw.get("gate") == "macro" and rejects["left"] > 0:
+                rejects["left"] -= 1
+                return {"verdict": "reject", "reasons": ["覆盖矩阵不完整"]}
+            return {"verdict": "pass", "reasons": []}
+
+        ctx = self.context(name, checker=checker)
+        ctx.llm = self.llm_factory(children=[{"name": "u1", "goal": "u1"},
+                                             {"name": "u2", "goal": "u2"}])
+        root = self.QuadStore(self.store, name).load("root")
+        for _ in range(20):
+            QR.step(name, topics=self.store, ctx=ctx)
+            root = self.QuadStore(self.store, name).load("root")
+            if root.rounds.get("C4") == 1:
+                break
+        self.assertEqual(root.phase, QuadPhase.MACRO_PLANNING.value)
+        self.assertFalse(root.children_ids)
+        for _ in range(60):
+            QR.step(name, topics=self.store, ctx=ctx)
+            root = self.QuadStore(self.store, name).load("root")
+            if root.children_ids:
+                break
+        self.assertTrue(root.children_ids, root.failure_reason)
+
+    def test_corrupt_macro_decision_is_regenerated(self):
+        """损坏的 C4 决策不能被当成 subdivide:false 悄悄跳过。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        for phase in (QuadPhase.MICRO_PLANNING.value, QuadPhase.EXPLORING.value,
+                      QuadPhase.AGGREGATING.value, QuadPhase.MACRO_PLANNING.value):
+            qs.transition("root", phase)
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase4_subdivision.json").write_text("{not-json", encoding="utf-8")
+        ctx = self.context(name)
+        ctx.llm = lambda prompt, *, kind="", **kw: (
+            {"subdivide": False, "reason": "leaf"} if kind == "macro" else {})
+        action, why = QR._macro_planning(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        decision = json.loads((node / "phase4_subdivision.json").read_text(
+            encoding="utf-8"))
+        self.assertFalse(decision["subdivide"])
+        self.assertEqual(decision["schema"], "decomposition_v2")
+        events = [json.loads(line)["event"] for line in
+                  (node / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertIn("unit.decision.corrupt", events)
+
+    def test_c4_unknown_dependency_replans_before_child_creation(self):
+        """未知依赖是规划问题：先退回重规划，不能等到 create_children 硬失败。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                goal = next(g for g in ("u1", "u2", "u3", "root")
+                            if f"目标：{g}" in prompt)
+                return _plan([
+                    _task("research", "explorer", goal + "-research",
+                          purpose="discover", write=[goal + ".research.md"]),
+                    _task("build", "executor", goal, purpose="build",
+                          write=[goal + ".txt"], deliverable=goal + ".txt"),
+                ])
+            return _tree([_child("fe", deps=["ghost"]), _child("be")])
+
+        ctx = self.context(name)
+        ctx.llm = llm
+        ctx.max_check_rounds = 2
+        root = self.QuadStore(self.store, name).load("root")
+        for _ in range(20):
+            QR.step(name, topics=self.store, ctx=ctx)
+            root = self.QuadStore(self.store, name).load("root")
+            if root.rounds.get("C4") == 1:
+                break
+        self.assertEqual(root.phase, QuadPhase.MACRO_PLANNING.value)
+        feedback = (self.store.dir(name) / "nodes" / "root"
+                    / "macro_planning_feedback.txt")
+        self.assertIn("依赖不存在或不可引用", feedback.read_text(encoding="utf-8"))
+        for _ in range(20):
+            QR.step(name, topics=self.store, ctx=ctx)
+            root = self.QuadStore(self.store, name).load("root")
+            if root.phase == QuadPhase.FAILED.value:
+                break
+        self.assertEqual(root.phase, QuadPhase.FAILED.value)
+        self.assertIn("依赖不存在或不可引用", root.failure_reason)
+        self.assertFalse(root.children_ids)
+
+    def test_legacy_plan_without_schema_is_accepted(self):
+        """旧版本落盘计划没有 v2 字段，仍必须可调度，不能因升级卡死。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "executing", "tasks": [
+                {"id": "research", "kind": "explorer", "goal": "research",
+                 "write_set": ["research.md"], "verify_commands": []},
+                {"id": "build", "kind": "executor", "goal": "build",
+                 "write_set": ["build.txt"], "verify_commands": []},
+            ]}), encoding="utf-8")
+        ctx = self.context(name)
+        action, why = QR._micro_planning(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        self.assertEqual(qs.load("root").phase, QuadPhase.EXPLORING.value)
+        plan = json.loads((node / "phase1_plan.json").read_text(encoding="utf-8"))
+        self.assertNotIn("schema", plan)
+
+    def test_created_children_are_recovered_without_replanning(self):
+        """create_children 已提交但等待未落：重入时必须恢复等待，不能重规划出新树。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        for phase in (QuadPhase.MICRO_PLANNING.value, QuadPhase.EXPLORING.value,
+                      QuadPhase.AGGREGATING.value, QuadPhase.MACRO_PLANNING.value):
+            qs.transition("root", phase)
+        made = qs.create_children("root", [_child("u1"), _child("u2")])
+        ctx = self.context(name)
+        ctx.llm = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("已创建子树后不允许重新规划"))
+        action, why = QR._macro_planning(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        root = qs.load("root")
+        self.assertEqual(root.phase, QuadPhase.WAITING_CHILDREN.value)
+        self.assertTrue(root.macro_subdivision_used)
+        self.assertEqual(root.blocked_by, [x.unit_id for x in made])
+
+    def test_corrupt_plan_is_rebuilt(self):
+        """损坏的 C1 计划不能直接崩推进器；带原因重写后可继续。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase1_plan.json").write_text("{not-json", encoding="utf-8")
+        ctx = self.context(name)
+        ctx.llm = lambda prompt, *, kind="", **kw: _plan([
+            _task("research", "explorer", "root-research", purpose="discover",
+                  write=["root.research.md"]),
+            _task("build", "executor", "root", purpose="build",
+                  write=["root.txt"], deliverable="root.txt"),
+        ]) if kind == "plan" else {}
+        action, why = QR._micro_planning(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        plan = json.loads((node / "phase1_plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan.get("schema"), "micro_plan_v2")
+        self.assertEqual(qs.load("root").phase, QuadPhase.EXPLORING.value)
+
+    def test_split_is_rejected_after_execution(self):
+        """拆分必须在执行前决定；执行后只能收尾/返工，避免父级不再整合子交付。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        for phase in (QuadPhase.MICRO_PLANNING.value, QuadPhase.EXPLORING.value,
+                      QuadPhase.AGGREGATING.value):
+            qs.transition("root", phase)
+        u = qs.transition("root", QuadPhase.MACRO_PLANNING.value,
+                          mode=QuadPhase.EXECUTING.value)
+        ctx = self.context(name)
+        problem = QR._split_children_problem(
+            ctx, u, _tree([_child("frontend"), _child("backend")]))
+        self.assertIn("已进入执行阶段", problem)
+
+    def test_c2_discovery_rejection_is_bounded(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        def checker(*a, **kw):
+            if kw.get("gate") == "discovery":
+                return {"verdict": "reject", "reasons": ["blocked"]}
+            return {"verdict": "pass", "reasons": []}
+        result = run_once(name, topics=self.store,
+                          ctx=self.context(name, checker=checker,
+                                           task_kind="explorer"), max_steps=30)
+        self.assertEqual(result["outcome"], "FAILED")
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(root.rounds.get("C2"), 2, root.failure_reason)
+
+    def test_infra_does_not_burn_product_rounds(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        result = run_once(name, topics=self.store,
+                          ctx=self.context(name, checker=self.checker_factory(infra=True)),
+                          max_steps=5)
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(root.phase, "MICRO_PLANNING")
+        self.assertNotIn("C1", root.rounds)
+        self.assertNotEqual(result["outcome"], "FAILED")
+
+    def test_c2_c3_receive_real_producer_identity(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        name = self.topic()
+        calls = []
+        fresh_flags = []
+        def session(role, prompt, cwd, **kw):
+            fresh_flags.append((role, bool(kw.get("fresh")), kw.get("toolsets")))
+            cwd = Path(cwd)
+            if role == "explorer":
+                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
+                for rel in paths:
+                    (cwd / rel).write_text("research\n", encoding="utf-8")
+            elif role == "executor":
+                (cwd / "root.txt").write_text("root\n", encoding="utf-8")
+            else:
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return SimpleNamespace(rc=0, out="DONE", model="producer-x")
+        materials = []
+        def checker(material, **kw):
+            calls.append(kw)
+            materials.append((kw.get("gate"), material, kw))
+            return {"verdict": "pass", "reasons": []}
+        ctx = QuadContext(self.store, name, "root", self.llm_factory(), session,
+                          checker, max_check_rounds=2, max_units=10, max_depth=2)
+        run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        for gate in ("execute", "assembly"):
+            call = next(c for c in calls if c.get("gate") == gate)
+            self.assertEqual(call.get("producer_model"), "producer-x")
+            # 暂时不强制换模型家族；流程上的“生产者≠检查者”仍在。
+            self.assertFalse(call.get("require_independent"))
+            self.assertTrue(call.get("avoid_family"))
+        self.assertIn(("assembler", True, "file"), fresh_flags)
+        self.assertIn(("executor", False, None), fresh_flags)
+        e1_material = next(text for gate, text, _kw in materials if gate == "execute")
+        e1_kw = next(kw for gate, _text, kw in materials if gate == "execute")
+        self.assertIn("## Unit Goal", e1_material)
+        self.assertIn("## Task Specs", e1_material)
+        self.assertIn("## Artifact Evidence", e1_material)
+        self.assertIn("root.txt", e1_material)
+        self.assertIn("## Verify Output", e1_material)
+        self.assertLess(e1_material.index("## Verify Output"), e1_material.index("## Diff"))
+        self.assertLess(e1_material.index("## Diff"), 12000)
+        e1_evidence = e1_kw.get("evidence", "")
+        self.assertIn("## Artifact Evidence", e1_evidence)
+        self.assertIn("## Verify Output", e1_evidence)
+        self.assertIn("## Diff", e1_evidence)
+        self.assertIn("+root", e1_evidence)
+        self.assertIn("root.txt", e1_evidence)
+        c3_material = next(text for gate, text, _kw in materials if gate == "assembly")
+        c3_evidence = next(kw.get("evidence", "") for gate, _text, kw in materials
+                           if gate == "assembly")
+        c3_last_evidence = [kw.get("evidence", "") for gate, _text, kw in materials
+                            if gate == "assembly"][-1]
+        self.assertIn("# C3 Control-Plane Evidence", c3_material)
+        self.assertIn("## evidence.json", c3_material)
+        self.assertIn('"phase2"', c3_material)
+        self.assertIn('"task_count"', c3_material)
+        self.assertIn("Multi-task Unit", c3_material)
+        self.assertNotIn("## Assembler Output", c3_material)
+        for evidence in (c3_evidence, c3_last_evidence):
+            self.assertIn("## Manifest", evidence)
+            self.assertIn("## Task Runs", evidence)
+            self.assertIn("## Phase 2 Verify Output", evidence)
+        self.assertIn("root.txt", c3_last_evidence)
+        macro_material = next(text for gate, text, _kw in materials if gate == "macro")
+        self.assertIn("## Delivery Report", macro_material)
+        self.assertIn("## Evidence", macro_material)
+        macro_kw = next(kw for gate, _text, kw in materials if gate == "macro")
+        self.assertIn("## Delivery Report", macro_kw.get("evidence", ""))
+        self.assertIn("## Evidence", macro_kw.get("evidence", ""))
+        final_material = next(text for gate, text, _kw in materials if gate == "final")
+        self.assertIn("# Final Delivery Review", final_material)
+        self.assertIn("## Root Report", final_material)
+        final_kw = next(kw for gate, _text, kw in materials if gate == "final")
+        self.assertIn("## Root Evidence", final_kw.get("evidence", ""))
+
+    def test_stage_evidence_survives_long_inherit_context(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        root = qs.load("root")
+        qs.update("root", expected_rev=root.rev,
+                  inherit_context={"parent_report": "x" * 30000})
+        captured = []
+        def checker(material, **kw):
+            captured.append((kw.get("gate"), material, kw))
+            return {"verdict": "pass", "reasons": []}
+        ctx = QuadContext(self.store, name, "root", self.llm_factory(),
+                          self.session_factory(), checker,
+                          max_check_rounds=2, max_units=10, max_depth=2)
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        e1_material = next(text for gate, text, _kw in captured if gate == "execute")
+        e1_kw = next(kw for gate, _text, kw in captured if gate == "execute")
+        self.assertLess(e1_material.index("## Verify Output"), 12000)
+        self.assertLess(e1_material.index("## Diff"), 12000)
+        evidence = e1_kw.get("evidence", "")
+        self.assertIn("## Verify Output", evidence)
+        self.assertIn("## Diff", evidence)
+        self.assertIn("+root", evidence)
+        self.assertIn("root.txt", evidence)
+        c3_kw_all = [kw for gate, _text, kw in captured if gate == "assembly"]
+        c3_last = c3_kw_all[-1].get("evidence", "")
+        self.assertIn("## Phase 2 Verify Output", c3_last)
+        self.assertIn("root.txt", c3_last)
+        final_kw = next(kw for gate, _text, kw in captured if gate == "final")
+        self.assertIn("## Root Evidence", final_kw.get("evidence", ""))
+
+    def test_c1_rejects_executor_without_verify_commands(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        name = self.topic()
+        seen_gates = []
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                return {"mode": "executing", "tasks": [
+                    {"id": "research", "kind": "explorer", "purpose": "discover",
+                     "goal": "root-research", "deliverable": "研究",
+                     "write_set": ["root.research.md"], "verify_commands": []},
+                    {"id": "build", "kind": "executor", "purpose": "build",
+                     "goal": "root", "deliverable": "root.txt",
+                     "write_set": ["root.txt"], "verify_commands": []},
+                ]}
+            return {"subdivide": False, "reason": "leaf", "children": []}
+        def checker(material, **kw):
+            seen_gates.append(kw.get("gate"))
+            return {"verdict": "pass", "reasons": []}
+        ctx = QuadContext(self.store, name, "root", llm, self.session_factory(),
+                          checker, max_check_rounds=2, max_units=10, max_depth=2)
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=8)
+        self.assertEqual(result["outcome"], "FAILED")
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertIn("verify_commands", root.failure_reason or "")
+        self.assertNotIn("plan", seen_gates)
+
+    def test_independent_checker_flag_can_be_enabled(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        seen = []
+        def checker(material, **kw):
+            seen.append(kw)
+            return {"verdict": "pass", "reasons": []}
+        ctx = self.context(name, checker=checker,
+                           require_independent_checker=True)
+        run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        for gate in ("execute", "assembly", "macro", "final"):
+            call = next(c for c in seen if c.get("gate") == gate)
+            self.assertTrue(call.get("require_independent"), gate)
+            self.assertFalse(call.get("avoid_family"), gate)
+
+    def test_all_units_share_one_project_workspace(self):
+        from agent_stack.flow.quad_runner import run_once
+        from agent_stack.flow import workspace as WS
+        name = self.topic()
+        children = [{"name": "u1", "goal": "u1"},
+                    {"name": "u2", "goal": "u2"}]
+        result = run_once(name, topics=self.store,
+                          ctx=self.context(name, children=children), max_steps=60)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        ws = WS.topic_workspace(name)
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(Path(root.worktree), ws)
+        for child in root.children_ids:
+            self.assertEqual(Path(self.QuadStore(self.store, name)
+                                  .load(child).worktree), ws)
+        for rel in ("root.txt", "u1.txt", "u2.txt"):
+            self.assertTrue((ws / rel).is_file(), rel)
+
+    def test_disjoint_writes_run_in_parallel(self):
+        from agent_stack.flow.quad_runner import run_once
+        from agent_stack.flow import workspace as WS
+        name = self.topic()
+        barrier = threading.Barrier(2)
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                return {"parallel_enabled": True, "max_parallel": 2,
+                        "parallel_reason": "a 与 b 写集不相交且无依赖，可并行",
+                        "tasks": [
+                    {"id": "research", "kind": "explorer", "purpose": "discover",
+                     "goal": "research", "deliverable": "研究结论",
+                     "write_set": ["research.md"], "verify_commands": []},
+                    {"id": "a", "kind": "executor", "purpose": "build",
+                     "goal": "a", "deliverable": "a.txt",
+                     "write_set": ["a.txt"], "verify_commands": ["test -s a.txt"],
+                     "parallel": True},
+                    {"id": "b", "kind": "executor", "purpose": "build",
+                     "goal": "b", "deliverable": "b.txt",
+                     "write_set": ["b.txt"], "verify_commands": ["test -s b.txt"],
+                     "parallel": True},
+                ]}
+            return {"subdivide": False, "reason": "leaf", "children": []}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                (cwd / "research.md").write_text("research\n", encoding="utf-8")
+            elif role == "executor":
+                # 两个写集不相交的 task 必须能同时到达这里；串行会超时。
+                barrier.wait(timeout=5)
+                goal = re.search(r"本任务：(\S+)", prompt).group(1)
+                (cwd / f"{goal}.txt").write_text(goal + "\n", encoding="utf-8")
+            elif role == "assembler":
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = self.context(name)
+        ctx.llm = llm
+        ctx.session = session
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        ws = WS.topic_workspace(name)
+        self.assertTrue((ws / "a.txt").is_file())
+        self.assertTrue((ws / "b.txt").is_file())
+
+    def test_wave_budget_pause_keeps_finished_sibling_result(self):
+        """并行波里一个 task 撞预算硬闸时，已提交的兄弟 task 必须逐个落盘；
+        否则放宽预算恢复后整波重跑：重复会话、重复提交。"""
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.flow.quad_runner import QuadContext
+        from agent_stack.flow import workspace as WS
+        name = self.topic()
+        self.executing(name)
+        qs = self.QuadStore(self.store, name)
+        node = self.store.dir(name) / "nodes" / "root"
+        node.mkdir(parents=True, exist_ok=True)
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "executing", "parallel_enabled": True, "max_parallel": 2,
+            "tasks": [
+                {"id": "research", "kind": "explorer", "purpose": "discover",
+                 "goal": "root-research", "deliverable": "研究结论",
+                 "write_set": ["research.md"], "verify_commands": []},
+                {"id": "a", "kind": "executor", "purpose": "build",
+                 "goal": "a", "deliverable": "a.txt", "write_set": ["a.txt"],
+                 "verify_commands": ["test -s a.txt"], "parallel": True},
+                {"id": "b", "kind": "executor", "purpose": "build",
+                 "goal": "b", "deliverable": "b.txt", "write_set": ["b.txt"],
+                 "verify_commands": ["test -s b.txt"], "parallel": True},
+            ]}), encoding="utf-8")
+        # 只够一次会话预留的调用预算：并行波里一个 task 通过预留并完成提交，
+        # 另一个 task 的预留必然撞闸（QuadBudgetExceeded）。
+        self.store.set_phase(name, "received", budget={"topic_max_calls": 1,
+                             "topic_max_tokens": 0, "topic_max_active_wall_h": 0,
+                             "max_total_units": 10})
+        calls = {}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "executor":
+                goal = re.search(r"本任务：(\S+)", prompt).group(1)
+                calls[goal] = calls.get(goal, 0) + 1
+                (cwd / f"{goal}.txt").write_text(goal + "\n", encoding="utf-8")
+                return SimpleNamespace(rc=0, out="DONE", model="producer-x")
+            if role == "assembler":
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = QuadContext(self.store, name, "root", self.llm_factory(), session,
+                          self.checker_factory(), max_check_rounds=2,
+                          max_units=10, max_depth=2)
+        with self.assertRaises(QR.QuadBudgetExceeded):
+            QR._explore_or_execute(ctx, qs.load("root"))
+        runs = json.loads((node / "task_runs.json").read_text(
+            encoding="utf-8"))["tasks"]
+        done = [tid for tid in ("a", "b")
+                if runs.get(tid, {}).get("status") == "completed"]
+        self.assertEqual(len(done), 1, runs)
+        winner = done[0]
+        loser = "b" if winner == "a" else "a"
+        self.assertNotEqual(runs[loser].get("status"), "completed")
+        events = [json.loads(line) for line in
+                  (node / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        done_ids = {e.get("task_id") for e in events
+                    if e.get("event") == "unit.task.completed"}
+        self.assertEqual(done_ids, {winner})
+        ws = WS.topic_workspace(name)
+        self.assertTrue((ws / f"{winner}.txt").is_file())
+        self.assertEqual(list(calls), [winner])
+
+        # 放宽预算后恢复：只补跑没完成的那个 task，已提交的不再重跑。
+        self.store.set_phase(name, "received", budget={"topic_max_calls": 0,
+                             "topic_max_tokens": 0, "topic_max_active_wall_h": 0,
+                             "max_total_units": 10})
+        result = QR.run_once(name, topics=self.store, ctx=ctx, max_steps=20)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        self.assertEqual(calls, {"a": 1, "b": 1})
+        self.assertTrue((ws / "a.txt").is_file())
+        self.assertTrue((ws / "b.txt").is_file())
+
+    def test_parent_executes_with_child_deliverables(self):
+        from agent_stack.flow.quad_runner import run_once
+        from agent_stack.flow import workspace as WS
+        name = self.topic()
+        prompts = {}
+
+        def tasks(goal, research, build, write):
+            return {"mode": "executing", "tasks": [
+                {"id": "research", "kind": "explorer", "purpose": "discover",
+                 "goal": research, "deliverable": research + ".md",
+                 "write_set": [research + ".md"], "verify_commands": []},
+                {"id": "build", "kind": "executor", "purpose": "integrate",
+                 "goal": build, "deliverable": write,
+                 "write_set": [write], "verify_commands": ["test -s " + write]},
+            ]}
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+                if goal == "root":
+                    return tasks("root", "root-research", "system-build", "system.txt")
+                return tasks(goal, goal + "-research", goal + "-build",
+                             goal + ".txt")
+            goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+            if goal == "root":
+                return _tree([_child("frontend"), _child("backend")],
+                             reason="split")
+            return {"subdivide": False, "reason": "leaf", "children": []}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                goal = re.search(r"本任务：(\S+)", prompt).group(1)
+                (cwd / f"{goal}.md").write_text("research\n", encoding="utf-8")
+            elif role == "executor":
+                goal = re.search(r"本任务：(\S+)", prompt).group(1)
+                prompts[goal] = prompt
+                if goal == "system-build":
+                    (cwd / "system.txt").write_text("system\n", encoding="utf-8")
+                else:
+                    part = goal.split("-", 1)[0]
+                    (cwd / f"{part}.txt").write_text(part + "\n", encoding="utf-8")
+            elif role == "assembler":
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = self.context(name)
+        ctx.llm = llm
+        ctx.session = session
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=80)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        ws = WS.topic_workspace(name)
+        for rel in ("root-research.md", "frontend.txt", "backend.txt", "system.txt"):
+            self.assertTrue((ws / rel).is_file(), rel)
+        self.assertIn("frontend", prompts["system-build"])
+        self.assertIn("backend", prompts["system-build"])
+        self.assertIn("parent_brief", prompts["frontend-build"])
+        self.assertIn("parent_brief", prompts["backend-build"])
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(set(root.checks), {"C1", "C2", "C3", "C4", "E1", "F1"})
+        child_rows = {self.QuadStore(self.store, name).load(x).goal:
+                      self.QuadStore(self.store, name).load(x)
+                      for x in root.children_ids}
+        contract = child_rows["frontend"].inherit_context.get("child_contract") or {}
+        self.assertEqual(contract.get("kind"), "build")
+        self.assertTrue(contract.get("deliverable"))
+        self.assertTrue(contract.get("acceptance"))
+        tree = self.QuadStore(self.store, name).tree_view("root")
+        frontend_node = next(x for x in tree["children"] if x["goal"] == "frontend")
+        self.assertEqual(frontend_node["child_contract"].get("kind"), "build")
+        for child in root.children_ids:
+            self.assertEqual(set(self.QuadStore(self.store, name).load(child).checks),
+                             {"C1", "C2", "C3", "C4", "E1"})
+
+    def test_same_path_writes_serialize(self):
+        from agent_stack.flow.workspace import ensure_project_workspace, project_write_lock
+        ws = ensure_project_workspace("lock-same")
+        order = []
+        def hold(tag):
+            with project_write_lock(ws, ["same.txt"]):
+                order.append(("enter", tag))
+                time.sleep(0.15)
+                order.append(("exit", tag))
+        threads = [threading.Thread(target=hold, args=(x,)) for x in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual(len(order), 4, order)
+        self.assertIn(order[0][1], {"a", "b"})
+        self.assertEqual(order[0][1], order[1][1], order)
+        self.assertEqual(order[2][1], order[3][1], order)
+        self.assertNotEqual(order[0][1], order[2][1], order)
+
+    def test_different_topics_do_not_block_each_other(self):
+        from agent_stack.flow.workspace import ensure_project_workspace, project_write_lock
+        ws1 = ensure_project_workspace("lock-topic-a")
+        ws2 = ensure_project_workspace("lock-topic-b")
+        barrier = threading.Barrier(2)
+        entered = []
+        def hold(ws, tag):
+            with project_write_lock(ws, ["same.txt"]):
+                entered.append(tag)
+                barrier.wait(timeout=5)
+        threads = [threading.Thread(target=hold, args=(ws1, "a")),
+                   threading.Thread(target=hold, args=(ws2, "b"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual(sorted(entered), ["a", "b"], entered)
+
+    def test_c2_is_exploration_only_and_e1_is_execution(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        gates = []
+        def checker(material, **kw):
+            gates.append(kw.get("gate"))
+            return {"verdict": "pass", "reasons": []}
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                return {"mode": "executing", "tasks": [
+                    {"id": "research", "kind": "explorer", "purpose": "discover",
+                     "goal": "research", "deliverable": "research.md",
+                     "write_set": ["research.md"], "verify_commands": []},
+                    {"id": "build", "kind": "executor", "purpose": "build",
+                     "goal": "build", "deliverable": "build.txt",
+                     "write_set": ["build.txt"],
+                     "verify_commands": ["test -s build.txt"]},
+                ]}
+            return {"subdivide": False, "reason": "leaf", "children": []}
+        ctx = self.context(name, checker=checker)
+        ctx.llm = llm
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        self.assertEqual(gates, ["plan", "discovery", "assembly", "macro",
+                                 "execute", "assembly", "macro", "final"])
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(set(root.checks), {"C1", "C2", "C3", "C4", "E1", "F1"})
+
+    def test_dynamic_unit_budget_stops_at_resource_cap(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+                return {"mode": "executing", "tasks": [
+                    {"id": "research", "kind": "explorer",
+                     "purpose": "discover", "goal": goal + "-research",
+                     "deliverable": goal + " 的研究结论",
+                     "write_set": [goal + ".research.md"],
+                     "verify_commands": []},
+                    {"id": "t", "kind": "executor", "purpose": "build",
+                     "goal": goal, "deliverable": goal + ".txt",
+                     "write_set": [goal + ".txt"],
+                     "verify_commands": ["test -s " + goal + ".txt"]}]}
+            goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+            if goal == "root":
+                return _tree([_child("u1"), _child("u2"), _child("u3")],
+                             reason="root")
+            if goal == "u1":
+                return _tree([_child("u1a"), _child("u1b")], reason="u1")
+            return {"subdivide": False, "reason": "leaf", "children": []}
+        ctx = self.context(name)
+        ctx.llm = llm
+        ctx.max_units = 4
+        ctx.max_depth = 0
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=40)
+        self.assertEqual(result["outcome"], "FAILED")
+        reasons = [u.failure_reason for u in self.QuadStore(self.store, name).list()]
+        self.assertTrue(any("Unit 预算不足" in r for r in reasons), reasons)
+
+    def test_dynamic_depth_can_exceed_old_fixed_two(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        def llm(prompt, *, kind="", **kw):
+            if kind == "plan":
+                goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+                return {"mode": "executing", "tasks": [
+                    {"id": "research", "kind": "explorer",
+                     "purpose": "discover", "goal": goal + "-research",
+                     "deliverable": goal + " 的研究结论",
+                     "write_set": [goal + ".research.md"],
+                     "verify_commands": []},
+                    {"id": "t", "kind": "executor", "purpose": "build",
+                     "goal": goal, "deliverable": goal + ".txt",
+                     "write_set": [goal + ".txt"],
+                     "verify_commands": ["test -s " + goal + ".txt"]}]}
+            goal = prompt.split("目标：", 1)[1].split("\n", 1)[0].strip()
+            if goal == "root":
+                return _tree([_child("u1"), _child("u2")], reason="root")
+            if goal == "u1":
+                return _tree([_child("u1a"), _child("u1b")], reason="u1")
+            if goal == "u1a":
+                return _tree([_child("u1a1"), _child("u1a2")], reason="u1a")
+            return {"subdivide": False, "reason": "leaf", "children": []}
+        ctx = self.context(name)
+        ctx.llm = llm
+        ctx.max_units = 20
+        ctx.max_depth = 0
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=120)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        goals = {u.goal: u for u in self.QuadStore(self.store, name).list()}
+        self.assertIn("u1a1", goals)
+        self.assertEqual(goals["u1a1"].phase, "COMPLETED")
+
+    def test_committed_stray_file_is_rejected_before_merge(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        result = run_once(name, topics=self.store,
+                          ctx=self.context(name, stray=True), max_steps=30)
+        self.assertEqual(result["outcome"], "FAILED")
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertIn("写集外文件", root.failure_reason)
+        self.assertFalse((self.store.dir(name) / "workspace" / "extra.txt").exists())
+
+    def test_runner_drives_quad_root_to_closed(self):
+        from agent_stack.flow import quad_runner, runner
+        from agent_stack.store.topic import TopicStore
+        self.store = TopicStore(root=self.home / "runner-topics")
+        name = self.topic()
+        ctx = self.context(name)
+        with patch.object(quad_runner, "default_context", return_value=ctx):
+            for _ in range(40):
+                runner.run_once(store=self.store)
+        self.assertEqual(self.store.load(name).phase, "closed")
+        self.assertEqual(self.store.load(name).terminal_outcome, "succeeded")
+
+    def test_internal_quad_close_collects_deliverables(self):
+        """内部 Quad Topic 不入回执箱，但根 Unit 终态同一拍必须收口交付包。"""
+        from agent_stack.flow import quad_runner
+        from agent_stack.flow import deliverables as DLV
+        from agent_stack.store import delivery_outbox as O
+        name = self.topic()
+        result = quad_runner.run_once(name, topics=self.store,
+                                      ctx=self.context(name), max_steps=40)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        t = self.store.load(name)
+        self.assertEqual(t.phase, "closed")
+        self.assertNotEqual(t.tag.origin, "external")
+        manifest_path = DLV.delivery_dir(name) / DLV.MANIFEST
+        self.assertTrue(manifest_path.is_file(), "内部 Quad Topic 关单未收口交付包")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        paths = [str(f.get("path") or "") for f in manifest.get("files") or []]
+        self.assertIn("files/units/root/root.txt", paths, paths)
+        self.assertEqual([r for r in O.list(topic=name, limit=10)], [])
+
+    def test_failed_finalize_is_retried_by_runner(self):
+        from agent_stack.flow import delivery_dispatch as DD, runner
+        from agent_stack.store import delivery_outbox as O
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore(root=self.home / ("recover-topics-" + self._testMethodName))
+        name = "recover-" + self._testMethodName
+        store.create(name, "目标：recover", self.tag_for(
+            "external", submitted_by="tester", request_id="req-recover",
+            reply_to="telegram:42"))
+        store.set_phase(name, "closed", terminal_outcome="succeeded",
+                        closed_reason="done")
+        pending = store.dir(name) / "delivery-finalize-pending.json"
+        marker = store.dir(name) / "delivery-finalized.json"
+        with patch.object(DD, "_finalize_topic_locked",
+                          side_effect=OSError("index unreadable")):
+            with self.assertRaises(OSError):
+                DD.finalize_topic(store, name, collect=False)
+        self.assertTrue(pending.is_file())
+        self.assertFalse(marker.is_file())
+        saved = json.loads(pending.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("attempts"), 1)
+        self.assertIn("index unreadable", saved.get("last_error", ""))
+        self.assertEqual(saved.get("collect"), False)
+        env = {"AGENT_STACK_DELIVERY_OUTBOX": str(self.home / "recover-outbox")}
+        with patch.dict(os.environ, env):
+            runner.run_once(store=store)
+            self.assertFalse(pending.exists())
+            self.assertTrue(marker.is_file())
+            rows = O.list(topic=name, limit=10)
+            self.assertEqual(len(rows), 1, rows)
+            self.assertEqual(rows[0].get("state"), O.DELIVERED)
+            self.assertEqual(rows[0].get("request_id"), "req-recover")
+            self.assertEqual(rows[0].get("reply_to"), "telegram:42")
+            runner.run_once(store=store)
+            self.assertEqual(len(O.list(topic=name, limit=10)), 1)
+
+    def test_console_and_cli_expose_quad_tree(self):
+        from agent_stack.apps import console
+        import flow
+        name = self.topic()
+        detail = console.topic_detail(self.store, name)
+        self.assertEqual(detail["engine_version"], "quad_step_v1")
+        self.assertEqual(detail["quad_tree"]["unit_id"], "root")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = flow.cmd_tree(type("Args", (), {"topic": name})(), store=self.store)
+        self.assertEqual(rc, 0)
+        self.assertIn("phase=INIT", buf.getvalue())
+
+    def test_call_budget_pauses_and_resume_preserves_unit_phase(self):
+        from agent_stack.flow import quad_runner
+        name = self.topic()
+        self.store.set_phase(name, "received", budget={"topic_max_calls": 2,
+                             "topic_max_tokens": 0, "topic_max_active_wall_h": 0,
+                             "max_total_units": 10})
+        ctx = self.context(name)
+        quad_runner.run_once(name, topics=self.store, ctx=ctx, max_steps=10)
+        root = self.QuadStore(self.store, name).load("root")
+        # 每个 Unit 都有探索任务；预算先卡在探索阶段。
+        self.assertEqual(root.phase, "EXPLORING")
+        self.assertEqual(root.usage["calls"], 2)
+        self.assertEqual(self.store.load(name).phase, "paused")
+        self.assertEqual(self.store.load(name).paused_by, "flow:budget")
+        rev = root.rev
+        self.store.set_phase(name, "running", paused_by="", paused_at_phase="",
+                             control_state="active", budget_state="ok",
+                             budget={"topic_max_calls": 10, "topic_max_tokens": 0,
+                                     "topic_max_active_wall_h": 0, "max_total_units": 10})
+        self.assertEqual(self.QuadStore(self.store, name).load("root").rev, rev)
+        quad_runner.step(name, topics=self.store, ctx=ctx)
+        self.assertEqual(self.QuadStore(self.store, name).load("root").phase,
+                         "AGGREGATING")
+
+    def test_token_budget_pauses_after_real_session_usage(self):
+        from agent_stack.flow import quad_runner
+        from agent_stack.flow.quad_runner import QuadContext
+        name = self.topic()
+        self.store.set_phase(name, "received", budget={"max_calls": 0,
+                             "topic_max_tokens": 5, "topic_max_active_wall_h": 0,
+                             "max_total_units": 10})
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                for rel in (re.findall(r"'([^']+)'", match.group(1)) if match else []):
+                    (cwd / rel).write_text("research\n", encoding="utf-8")
+            elif role == "executor":
+                (cwd / "root.txt").write_text("root\n", encoding="utf-8")
+            else:
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return SimpleNamespace(rc=0, out="DONE", model="producer-x",
+                                   input_tokens=3, output_tokens=3, elapsed=1.0)
+        ctx = QuadContext(self.store, name, "root", self.llm_factory(), session,
+                          self.checker_factory(), max_check_rounds=2,
+                          max_units=10, max_depth=2)
+        quad_runner.run_once(name, topics=self.store, ctx=ctx, max_steps=10)
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(root.usage["tokens_in"] + root.usage["tokens_out"], 6)
+        self.assertEqual(self.store.load(name).phase, "paused")
+
+    def test_active_wall_budget_pauses_after_session(self):
+        from agent_stack.flow import quad_runner
+        from agent_stack.flow.quad_runner import QuadContext
+        name = self.topic()
+        self.store.set_phase(name, "received", budget={"topic_max_calls": 0,
+                             "topic_max_tokens": 0, "topic_max_active_wall_h": 0.0001,
+                             "max_total_units": 10})
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                for rel in (re.findall(r"'([^']+)'", match.group(1)) if match else []):
+                    (cwd / rel).write_text("research\n", encoding="utf-8")
+            elif role == "executor":
+                (cwd / "root.txt").write_text("root\n", encoding="utf-8")
+            else:
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return SimpleNamespace(rc=0, out="DONE", model="producer-x", elapsed=1.0)
+        ctx = QuadContext(self.store, name, "root", self.llm_factory(), session,
+                          self.checker_factory(), max_check_rounds=2,
+                          max_units=10, max_depth=2)
+        quad_runner.run_once(name, topics=self.store, ctx=ctx, max_steps=10)
+        self.assertGreaterEqual(self.QuadStore(self.store, name).load("root").usage["active_s"], 1.0)
+        self.assertEqual(self.store.load(name).phase, "paused")
+        self.assertEqual(self.store.load(name).budget_state, "suspended")
+
+    def test_planner_budget_exceeded_is_not_rewrapped_as_infra(self):
+        """规划调用的兜底 except 不能把预算硬闸（QuadInfra 子类）改写成普通
+        QuadInfra：那会让 step 记成 infra 连败，而不是暂停预算等人工放行。"""
+        from agent_stack.flow import quad_runner as QR
+        budget = {"topic_max_calls": 1, "topic_max_tokens": 0,
+                  "topic_max_active_wall_h": 0, "max_total_units": 10}
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        self.store.set_phase(name, "received", budget=budget)
+        qs.adjust_usage("root", calls=1)  # 已用满 1 次；下一次预留即撞闸
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        ctx = self.context(name)
+        with self.assertRaises(QR.QuadBudgetExceeded):
+            QR._micro_planning(ctx, qs.load("root"))
+        action, why = QR.step(name, topics=self.store, ctx=ctx)
+        self.assertEqual(action, "stay")
+        self.assertIn("budget", why)
+        t = self.store.load(name)
+        self.assertEqual(t.phase, "paused")
+        self.assertEqual(t.paused_by, "flow:budget")
+        self.assertEqual(t.budget_state, "suspended")
+        root = qs.load("root")
+        self.assertEqual(root.infra_streak, 0)
+        self.assertEqual(root.phase, QuadPhase.MICRO_PLANNING.value)
+
+        name2 = self.topic()
+        qs2 = self.QuadStore(self.store, name2)
+        self.store.set_phase(name2, "received", budget=budget)
+        qs2.adjust_usage("root", calls=1)
+        for phase in (QuadPhase.MICRO_PLANNING.value, QuadPhase.EXPLORING.value,
+                      QuadPhase.AGGREGATING.value, QuadPhase.MACRO_PLANNING.value):
+            qs2.transition("root", phase)
+        ctx2 = self.context(name2)
+        with self.assertRaises(QR.QuadBudgetExceeded):
+            QR._macro_planning(ctx2, qs2.load("root"))
+
+    def test_cancel_quad_child_pauses_root_without_rewriting_unit_phase(self):
+        from agent_stack.flow import cancel_queue, runner
+        from agent_stack.store.topic import TopicStore
+        self.store = TopicStore(root=self.home / "cancel-topics")
+        name = self.topic()
+        q = self.QuadStore(self.store, name)
+        child = q.create_children("root", [{"name": "u1", "goal": "u1"}])[0]
+        req = cancel_queue.submit(self.store.dir(name) / "blackboard", child.unit_id,
+                                  reason="test", by="unit-test")
+        runner._route_container_phases(
+            self.store, runner.Context(store=self.store, log=lambda m: None))
+        self.assertEqual(self.store.load(name).phase, "paused")
+        self.assertEqual(self.store.load(name).paused_by, "flow:manual")
+        self.assertEqual(q.load(child.unit_id).phase, "INIT")
+        rows = cancel_queue.view(self.store.dir(name) / "blackboard")
+        self.assertEqual(rows[0]["status"], "done")
+        self.assertEqual(rows[0]["request_id"], req["request_id"])
+
+    def test_engine_router_keeps_legacy_topics_on_old_engine(self):
+        from agent_stack.flow import engine_router, quad_runner, unit_runner
+        name = self.topic()
+        with patch.object(quad_runner, "step", return_value=("advance", "quad")) as qstep:
+            self.assertEqual(engine_router.step(name, store=self.store),
+                             ("advance", "quad"))
+            qstep.assert_called_once()
+        legacy = self.store.create("legacy-router", "old", self.tag_for("human"))
+        self.store.set_phase(legacy.name, "received", unit_id="old-root",
+                             root_topic_id="old-root")
+        with patch.object(unit_runner, "step", return_value=("advance", "legacy")) as lstep:
+            self.assertEqual(engine_router.step(legacy.name, store=self.store),
+                             ("advance", "legacy"))
+            lstep.assert_called_once()
+
+    def test_pause_cycles_recorded_on_pause_and_cleared_on_advance(self):
+        """连续自暂停周期真实接线：预算暂停记 1；重复暂停不叠加；advance 清零。"""
+        from agent_stack.flow import intake as INTAKE
+        from agent_stack.flow import quad_runner
+        name = self.topic()
+        self.store.set_phase(name, "received", budget={"topic_max_calls": 2,
+                             "topic_max_tokens": 0, "topic_max_active_wall_h": 0,
+                             "max_total_units": 10})
+        ctx = self.context(name)
+        quad_runner.run_once(name, topics=self.store, ctx=ctx, max_steps=10)
+        t = self.store.load(name)
+        self.assertEqual(t.phase, "paused")
+        self.assertEqual(t.paused_by, "flow:budget")
+        self.assertEqual(
+            int((t.rounds or {}).get(INTAKE.PAUSE_CYCLES, 0) or 0), 1,
+            f"预算暂停未记 pause_cycles：{t.rounds}")
+        # 恢复并放宽预算：下一步真 advance → 连续暂停周期清零
+        self.store.set_phase(name, "running", paused_by="", paused_at_phase="",
+                             control_state="active", budget_state="ok",
+                             budget={"topic_max_calls": 10, "topic_max_tokens": 0,
+                                     "topic_max_active_wall_h": 0, "max_total_units": 10})
+        quad_runner.step(name, topics=self.store, ctx=ctx)
+        t2 = self.store.load(name)
+        self.assertEqual(
+            int((t2.rounds or {}).get(INTAKE.PAUSE_CYCLES, 0) or 0), 0,
+            f"advance 后 pause_cycles 未清零：{t2.rounds}")
+
+        name3 = self.topic("infra")
+        ctx3 = self.context(name3)
+        quad_runner._pause_for_infra(ctx3, "root", 3, "测试")
+        quad_runner._pause_for_infra(ctx3, "root", 3, "测试")
+        t3 = self.store.load(name3)
+        self.assertEqual(t3.paused_by, "flow:infra")
+        self.assertEqual(
+            int((t3.rounds or {}).get(INTAKE.PAUSE_CYCLES, 0) or 0), 1,
+            f"重复 infra 暂停重复计周期：{t3.rounds}")
+
+    def test_project_topic_paused_is_idempotent(self):
+        """暂停投影稳态不重写 topic（updated_at/paused_at 不漂移）。"""
+        from agent_stack.contracts import PausedBy
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        self.store.set_phase(name, "paused", paused_by=PausedBy.MANUAL.value,
+                             paused_at_phase="received")
+        ctx = self.context(name)
+        QR._project_topic(ctx)
+        t1 = self.store.load(name)
+        with patch.object(self.store, "set_phase",
+                          wraps=self.store.set_phase) as sp:
+            QR._project_topic(ctx)
+            QR._project_topic(ctx)
+        self.assertEqual(sp.call_count, 0, "暂停投影稳态仍重写 topic")
+        t2 = self.store.load(name)
+        self.assertEqual((t2.paused_at, t2.updated_at),
+                         (t1.paused_at, t1.updated_at))
+
+    def test_wave_lead_and_fatal_are_deterministic(self):
+        from itertools import permutations
+        from agent_stack.flow import quad_runner as QR
+        rows = [
+            ("u1", ("stay", "子 Unit 等待依赖"), ""),
+            ("u2", ("advance", "推进"), ""),
+            ("u3", ("stay", "预算硬闸"), "budget"),
+            ("u4", ("stay", "人工干预"), "pause"),
+        ]
+        leads = {QR._wave_lead(list(p))[0][0] for p in permutations(rows)}
+        fatals = {QR._wave_fatal(list(p)) for p in permutations(rows)}
+        self.assertEqual(leads, {"u2"}, "波首选结果随完成顺序漂移")
+        self.assertEqual(fatals, {("u4", "pause")},
+                         "致命 kind 裁决随完成顺序漂移（pause 优先于 budget）")
+        stay_budget = [rows[0], rows[2]]
+        self.assertEqual(
+            {QR._wave_fatal(list(p)) for p in permutations(stay_budget)},
+            {("u3", "budget")}, "单一致命 kind 裁决不稳定")
+
+    def test_run_once_stops_on_unchanged_stay(self):
+        """STAY 且树/投影/用量都没动 → 立即收手（不再空转 max_steps 次）。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        self.store.set_phase(name, "paused", paused_by="flow:manual",
+                             paused_at_phase="received")
+        ctx = self.context(name)
+        res = QR.run_once(name, topics=self.store, ctx=ctx, max_steps=10)
+        self.assertEqual(res["steps"], 1, f"暂停 topic 空转：{res['steps']}")
+
+        name2 = self.topic("gate")
+        ctx2 = self.context(name2)
+        with patch("agent_stack.runtime.capacity.wave_target",
+                   return_value=(0, "资源闸门测试")):
+            QR.step(name2, topics=self.store, ctx=ctx2)  # 首拍投影 received→running
+            res2 = QR.run_once(name2, topics=self.store, ctx=ctx2, max_steps=10)
+        self.assertEqual(res2["steps"], 1, f"容量闸暂缓仍空转：{res2['steps']}")
+        self.assertEqual(self.store.load(name2).phase, "running")
+
+
+if __name__ == "__main__":
+    unittest.main()

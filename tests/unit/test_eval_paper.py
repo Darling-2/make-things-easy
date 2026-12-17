@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""eval_paper 单测 —— paper-2027 P1 评测器（零真额度，fresh HOME，fake 全链）。
+
+钉住的行为（PREREGISTRATION.md R2/R4/R5/R6/R8.3 + 模块 docstring）：
+  [A] Wilson 95% CI 边界：空分母 (0,0)；0%/100% 占比上/下界不越 [0,1]；
+      点估计落在区间内
+  [B] bootstrap 配对差：seed 钉死 → 同输入同输出（R5 预注册纪律）；
+      区间有序且含点估计邻域
+  [C] fake 执行器全链：3 task × R1 现役容器臂 × k=2 = 6 runs；
+      S0/C0 经典臂已退役，必须 fail-fast；统计段用明确标注的历史臂夹具
+  [D] collect 指标（纯函数）：臂级 first_pass/逃逸率与 Wilson 区间、
+      单位交付 token、pass^k、题×臂配对 bootstrap、pivot、R3 剔除候选
+  [E] collect CLI 子进程：--json 与表格两种形态 rc=0
+  [F] R6 预算帽：--budget-tokens=1 → 评测器 watchdog 触帽终止，
+      censored=True、终态停在帽前相位（不假装 closed）
+  [G] R0 不可行路径：apply_arm_overlay/run_one 显式 NotImplementedError；
+      CLI run --arm R0 rc=2 并说明待 B3
+  [H] annotate：MAST 骨架生成（每交付一行）+ --check 一致性
+      （合法通过；类别/模式错配拒绝）
+  [I] run-matrix（E2 扩展）：断点续跑（预置半份 runs.jsonl → 只补缺格、
+      二次调用全跳过）+ 失败隔离（注入单格崩溃 → 记缺不炸矩阵）
+  [I2] run-matrix CLI：fake 端到端（逐格进度+汇总）、R0 保持
+      NotImplementedError 语义（rc=2 待 B3）、未知臂 rc=2
+  [J] report（E2 扩展）：main.tex booktabs 主表（基线 \textbf）、
+      ablation.tex（R0 缺席注释占位）、三张 stdlib SVG 头部/形状合法、
+      summary.json 机读数字、全产物逐字节确定性
+  [J2] SVG 生成器纯函数：坐标计算与字符串渲染分离（域合法/确定性/
+      矩形计数可复算）
+  [K] 配对置换检验：seed 钉死确定性、方向性 p、恒等对 p=1.0、基准反转
+      mean_diff 反号、小置换预算仍确定
+  [L] Cohen's d（配对）：d_z=均差/差值标准差、退化输入 → None
+  [M] 功效分析：两比例样本量正态近似（0.6→0.3=42、0.8→0.4=23 教科书例）
+      + 达成功效回算 + power CLI
+  [N] collect 扩展：permutation/cohen_d/pass_k_by_arm 入 --json、
+      透视带逃逸原始分子/分母（esc_num/esc_den）、表格输出新节
+
+全程 fake 执行器（剧本注入面接管 complete_json/会话执行器/租约 LLM），
+零真模型调用；每 run fresh tempfile HOME（run_env 隔离，退出还原）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+os.environ.setdefault("AGENT_STACK_TEST", "1")
+for _k in ("AGENT_STACK_LESSONS", "AGENT_STACK_STRATEGY",
+           "AGENT_STACK_SUPPLY_JITTER", "AGENT_STACK_VERIFY_FALSIFY",
+           "AGENT_STACK_COMPLEXITY_GATE"):
+    os.environ[_k] = "0"
+
+from _fixtures import Harness  # noqa: E402
+
+import eval_paper as EP  # noqa: E402
+
+h = Harness("eval_paper（paper-2027 P1 评测器）")
+
+VERIFY_T1 = "test -s report.md && grep -Eq '^#{1,3} ' report.md && [ \"$(wc -l < report.md)\" -ge 4 ]"
+VERIFY_T2 = "test -s notes.md && grep -q '设计' notes.md && grep -q '风险' notes.md"
+VERIFY_T3 = "test -s data.json && grep -q '\"ok\"' data.json"
+
+TASKS = [
+    {"id": "t1", "goal": "写一份带标题的交付报告 report.md（至少 4 行，含验证结论）",
+     "acceptance": {"verify_commands": [VERIFY_T1]},
+     "artifacts": [{"path": "report.md",
+                    "content": "# 交付报告 t1\n\n## 概述\n报告正文，"
+                               "由评测剧本生成。\n\n## 验证结论\n"
+                               "标题结构、行数与验收命令均通过。\n"}],
+     "finding_id": "paper-eval-f1"},
+    {"id": "t2", "goal": "整理设计说明 notes.md：设计一节、风险一节，落盘可验证",
+     "acceptance": {"verify_commands": [VERIFY_T2]},
+     "artifacts": [{"path": "notes.md",
+                    "content": "# 设计说明 t2\n\n## 设计\n方案与取舍。\n\n"
+                               "## 风险\n已知风险与缓解。\n"}],
+     "finding_id": "paper-eval-f2"},
+    {"id": "t3", "goal": "产出机器可读结果 data.json，字段含 ok 与统计",
+     "acceptance": {"verify_commands": [VERIFY_T3]},
+     "artifacts": [{"path": "data.json",
+                    "content": "{\"ok\": true, \"count\": 3, \"note\": "
+                               "\"paper-eval 剧本产物\"}\n"}],
+     "finding_id": "paper-eval-f3"},
+]
+
+REQUIRED_ROW_KEYS = ("run_id", "task", "arm", "k", "run_ts", "config_sha",
+                     "phase", "first_pass", "in_tok", "out_tok", "cache_read",
+                     "calls", "duration_s", "censored", "defects")
+
+
+def _spec(task: dict, arm: str, k: int, **kw) -> dict:
+    d = {"task": task, "arm": arm, "k": k, "budget_tokens": None,
+         "executor": "fake", "repo_root": str(ROOT)}
+    d.update(kw)
+    return d
+
+
+print("\n[A] Wilson 95% CI 边界（纯函数）")
+h.check("空分母 → (0,0)", EP.wilson_ci(0, 0) == (0.0, 0.0))
+lo0, hi0 = EP.wilson_ci(0, 5)
+h.check("0/5：下界 0、上界在 (0,1)", lo0 == 0.0 and 0.0 < hi0 < 1.0)
+lo1, hi1 = EP.wilson_ci(5, 5)
+h.check("5/5：下界 >0、上界 ≤1（Wilson 对 p̂=1 的解析上界恰为 1）",
+        hi1 <= 1.0 and lo1 > 0.0)
+lo2, hi2 = EP.wilson_ci(3, 10)
+h.check("3/10：0<下界≤0.3≤上界<1", 0.0 < lo2 <= 0.3 <= hi2 < 1.0)
+
+print("\n[B] bootstrap 配对差：seed 钉死确定性（R5）")
+diffs = [0.1, 0.35, 0.5, 0.62, 0.88, 0.22]
+c1 = EP.bootstrap_ci(diffs)
+c2 = EP.bootstrap_ci(diffs)
+c3 = EP.bootstrap_ci(diffs, seed=987654321)
+h.check("同 seed 两次调用完全一致", c1 == c2)
+h.check("区间有序", c1[0] <= c1[1])
+h.check("区间含样本均值邻域", c1[0] <= 0.445 <= c1[1] or abs(c1[0] - 0.445) < 0.15)
+h.check("换 seed 结果不同（重采样真在动）", c1 != c3)
+
+print("\n[C] fake 执行器全链：3 task × R1 × k=2 → 6 runs")
+tmp_root = Path(tempfile.mkdtemp(prefix="paper-eval-test-"))
+tasks_file = tmp_root / "tasks.json"
+tasks_file.write_text(json.dumps({"tasks": TASKS}, ensure_ascii=False),
+                      encoding="utf-8")
+r1_file = tmp_root / "runs-r1.jsonl"
+runs_file = tmp_root / "runs-stats-fixture.jsonl"
+rows: list[dict] = []
+try:
+    for k in (1, 2):
+        for task in TASKS:
+            rows.append(EP.run_one(_spec(task, "R1", k)))
+    for r in rows:
+        EP._append_row(str(r1_file), r)
+    # S0/C0 只作为 collect/report 的历史臂统计夹具，不再执行已退役经典管线。
+    for r in rows:
+        for arm in ("S0", "C0"):
+            fixture = dict(r)
+            fixture["arm"] = arm
+            fixture["run_id"] = "fixture-" + r["run_id"] + "-" + arm
+            EP._append_row(str(runs_file), fixture)
+    h.check("R1 6 runs 全部产出", len(rows) == 6)
+    h.check("行含协议必填字段", all(all(k in r for k in REQUIRED_ROW_KEYS)
+                                   for r in rows))
+    h.check("R1 全部交付（phase=closed）",
+            all(r["arm"] == "R1" and r["phase"] == "closed" for r in rows))
+    h.check("first_pass 全真（无 topic.retried）",
+            all(r["first_pass"] is True for r in rows))
+    h.check("config_sha 是 64 位十六进制（R8.3 快照）",
+            all(len(r["config_sha"]) == 64
+                and all(ch in "0123456789abcdef" for ch in r["config_sha"])
+                for r in rows))
+    h.check("config_sha 前后一致（fake 不动供给表）",
+            all(r["config_sha"] == r["config_sha_post"] for r in rows))
+    h.check("计量列全正（in/out/cache/calls 经 cwd 前缀归因）",
+            all(r["in_tok"] > 0 and r["out_tok"] > 0 and r["cache_read"] > 0
+                and r["calls"] > 0 for r in rows))
+    h.check("censored 全 False（默认帽未触）",
+            all(r["censored"] is False for r in rows))
+    h.check("defects 是列表", all(isinstance(r["defects"], list) for r in rows))
+    h.check("run_id 唯一", len({r["run_id"] for r in rows}) == 6)
+    h.check("R1 runs.jsonl 只追加成行（6 行）",
+            len(r1_file.read_text(encoding="utf-8").strip().splitlines()) == 6)
+    h.check("历史臂统计夹具 12 行（不冒充经典执行）",
+            len(runs_file.read_text(encoding="utf-8").strip().splitlines()) == 12)
+
+    print("\n[D] collect 指标（纯函数，读 runs.jsonl）")
+    back = [json.loads(ln) for ln in
+            runs_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    s0 = [r for r in back if r["arm"] == "S0"]
+    m = EP.arm_metrics(s0)
+    h.check("S0：n=6、交付 6", m["n"] == 6 and m["delivered"] == 6)
+    h.check("S0：first_pass=1.0 且区间与 wilson_ci(6,6) 一致",
+            m["first_pass"] == 1.0
+            and m["first_pass_ci"] == [round(x, 4)
+                                       for x in EP.wilson_ci(6, 6)])
+    h.check("S0：逃逸率 0.0", m["escaped_rate"] == 0.0)
+    tok_sums = sorted(r["in_tok"] + r["out_tok"] for r in s0)
+    h.check("S0：token 均值/中位与行内合计一致",
+            abs(m["tok_all_mean"] - sum(tok_sums) / 6) < 0.5
+            and m["tok_all_median"] == (tok_sums[2] + tok_sums[3]) / 2)
+    h.check("cache_read 拆列合计>0", m["cache_read_total"] > 0)
+    pk = EP.pass_k(back, 2)
+    h.check("pass^2 = 1.0（6 组全过）", pk["pass_k"] == 1.0
+            and len(pk["groups"]) == 6)
+    pv = EP.pivot(back)
+    h.check("pivot：3 题 × 2 臂，每格 n=2",
+            len(pv) == 3 and all(set(cells) == {"S0", "C0"} for cells in
+                                 pv.values())
+            and all(c["n"] == 2 for cells in pv.values()
+                    for c in cells.values()))
+    pb = EP.paired_bootstrap(back, "first_pass", "C0")
+    s0pb = next(d for d in pb if d["arm"] == "S0")
+    h.check("配对差 S0−C0：3 题、均值 0（两臂全 1.0）",
+            s0pb["n_tasks"] == 3 and s0pb["mean_diff"] == 0.0)
+    h.check("R3 剔除候选为空", EP.exclude_candidates(back) == [])
+
+    print("\n[E] collect CLI 子进程（stdout 表 + --json）")
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "collect", "--runs", str(runs_file), "--json"],
+        capture_output=True, text=True)
+    h.check("--json rc=0", proc.returncode == 0, proc.stderr[-300:])
+    try:
+        doc = json.loads(proc.stdout)
+        ok_json = set(doc["arms"]) == {"S0", "C0"} and doc["n"] == 12
+    except Exception as exc:  # noqa: BLE001（解析失败要进断言细节，不静默）
+        doc = {}
+        ok_json = False
+        print(f"      解析失败：{type(exc).__name__}: {exc}")
+    h.check("--json 输出可解析且臂齐", ok_json)
+    proc2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "collect", "--runs", str(runs_file)],
+        capture_output=True, text=True)
+    h.check("表格形态 rc=0 且含臂行", proc2.returncode == 0
+            and "S0" in proc2.stdout and "C0" in proc2.stdout)
+
+    print("\n[F] R6 预算帽：budget_tokens=1 → watchdog 触帽终止")
+    crow = EP.run_one(_spec(TASKS[0], "R1", 1, budget_tokens=1))
+    h.check("censored=True 且未交付（不假装 closed）",
+            crow["censored"] is True and crow["phase"] != "closed")
+    h.check("触帽前已有真实计量", crow["in_tok"] + crow["out_tok"] > 0)
+    EP._append_row(str(tmp_root / "runs-censored.jsonl"), crow)
+
+    print("\n[G] R0 不可行路径（显式 NotImplementedError，待 B3）")
+    try:
+        EP.apply_arm_overlay({"unit": {}}, "R0", None)
+        h.check("apply_arm_overlay(R0) 抛错", False)
+    except NotImplementedError:
+        h.check("apply_arm_overlay(R0) 抛 NotImplementedError", True)
+    try:
+        EP.run_one(_spec(TASKS[0], "R0", 1))
+        h.check("run_one(R0) 抛错", False)
+    except NotImplementedError:
+        h.check("run_one(R0) 抛 NotImplementedError", True)
+    proc3 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run", "--task", str(tasks_file), "--arm", "R0",
+         "--executor", "fake", "--k", "1", "--out",
+         str(tmp_root / "runs-r0.jsonl")],
+        capture_output=True, text=True)
+    h.check("CLI run --arm R0 rc=2", proc3.returncode == 2)
+    h.check("报错说明待 B3", "B3" in proc3.stderr and "R0" in proc3.stderr)
+
+    print("\n[G2] S0/C0 经典臂退役：入口与 CLI 都必须 fail-fast")
+    for arm in ("S0", "C0"):
+        try:
+            EP.apply_arm_overlay({"unit": {}}, arm, None)
+            h.check(f"apply_arm_overlay({arm}) 拒绝", False)
+        except ValueError as exc:
+            h.check(f"apply_arm_overlay({arm}) 明确退役",
+                    arm in str(exc) and "退役" in str(exc), str(exc))
+        try:
+            EP.run_one(_spec(TASKS[0], arm, 1))
+            h.check(f"run_one({arm}) 拒绝", False)
+        except ValueError as exc:
+            h.check(f"run_one({arm}) 明确退役",
+                    arm in str(exc) and "退役" in str(exc), str(exc))
+    proc_retired = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run", "--task", str(tasks_file), "--arm", "S0",
+         "--executor", "fake", "--k", "1", "--out",
+         str(tmp_root / "runs-retired.jsonl")],
+        capture_output=True, text=True)
+    h.check("CLI run --arm S0 rc=2", proc_retired.returncode == 2)
+    h.check("报错说明经典臂已退役",
+            "S0" in proc_retired.stderr and "退役" in proc_retired.stderr)
+
+    print("\n[H] annotate：MAST 骨架生成 + --check 一致性")
+    csv_path = tmp_root / "mast-skeleton.csv"
+    proc4 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "annotate", "--runs", str(runs_file), "--out", str(csv_path)],
+        capture_output=True, text=True)
+    h.check("annotate rc=0", proc4.returncode == 0, proc4.stderr[-300:])
+    lines = csv_path.read_text(encoding="utf-8").strip().splitlines()
+    h.check("骨架行数 = 交付数 12 + 表头", len(lines) == 13)
+    filled = tmp_root / "mast-filled.csv"
+    out_lines = [lines[0]]
+    for ln in lines[1:]:
+        cells = ln.split(",")
+        cells[4] = "C1"        # mast_category
+        cells[5] = "1.1"       # mast_pattern（与 C1 配对合法）
+        cells[6] = "major"
+        cells[7] = "A"
+        out_lines.append(",".join(cells))
+    filled.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    proc5 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "annotate", "--check", str(filled)],
+        capture_output=True, text=True)
+    h.check("--check 合法 CSV rc=0", proc5.returncode == 0, proc5.stdout[-200:])
+    bad = tmp_root / "mast-bad.csv"
+    bad_lines = [lines[0]]
+    for ln in lines[1:]:
+        cells = ln.split(",")
+        cells[4] = "C3"
+        cells[5] = "2.1"       # 2.1 属 C2，与行内 C3 错配
+        cells[7] = "A"
+        bad_lines.append(",".join(cells))
+    bad.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+    proc6 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "annotate", "--check", str(bad)],
+        capture_output=True, text=True)
+    h.check("--check 类别错配 rc=1", proc6.returncode == 1)
+
+    print("\n[I] run-matrix：断点续跑 + 失败隔离（one_fn 注入，进程内离线）")
+    mfile = tmp_root / "runs-matrix.jsonl"
+    seed_rows = [r for r in rows if r["arm"] == "R1" and r["task"] == "t1"]
+    for r in seed_rows:        # 预置半份：t1/R1 的 k=1、k=2 两格视为已完成
+        EP._append_row(str(mfile), r)
+    m_tasks = [TASKS[0], TASKS[1]]
+    s1 = EP.run_matrix(m_tasks, ["R1"], 2, budget_tokens=None,
+                       executor="fake", out=str(mfile), one_fn=EP.run_one)
+    h.check("预置 2 格 → 只补跑 2 格（ran=2 skipped=2 failed=0）",
+            s1["ran"] == 2 and s1["skipped"] == 2 and s1["failed"] == 0)
+    h.check("续跑后文件 4 行（预置 2 + 新跑 2，不重复）",
+            len(mfile.read_text(encoding="utf-8").strip().splitlines()) == 4)
+    s2 = EP.run_matrix(m_tasks, ["R1"], 2, budget_tokens=None,
+                       executor="fake", out=str(mfile), one_fn=EP.run_one)
+    h.check("二次调用全跳过（ran=0 skipped=4 failed=0）",
+            s2["ran"] == 0 and s2["skipped"] == 4 and s2["failed"] == 0)
+    h.check("二次调用不再追加行",
+            len(mfile.read_text(encoding="utf-8").strip().splitlines()) == 4)
+
+    def _flaky(spec):
+        if spec["task"]["id"] == "t2" and spec["k"] == 2:
+            raise RuntimeError("注入的单格崩溃")
+        return EP.run_one(spec)
+
+    mfile2 = tmp_root / "runs-matrix2.jsonl"
+    s3 = EP.run_matrix(m_tasks, ["R1"], 2, budget_tokens=None,
+                       executor="fake", out=str(mfile2), one_fn=_flaky)
+    h.check("单格崩溃被隔离：failed=1、其余 3 格照跑",
+            s3["failed"] == 1 and s3["ran"] == 3 and s3["skipped"] == 0)
+    h.check("崩溃格不写行（文件 3 行）",
+            len(mfile2.read_text(encoding="utf-8").strip().splitlines()) == 3)
+
+    print("\n[I2] run-matrix CLI：fake 端到端 + R0/未知臂 fail-fast")
+    mfile3 = tmp_root / "runs-matrix3.jsonl"
+    proc7 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run-matrix", "--task", str(tasks_file), "--arms", "R1",
+         "--k", "1", "--executor", "fake", "--out", str(mfile3)],
+        capture_output=True, text=True)
+    h.check("run-matrix CLI fake 端到端 rc=0", proc7.returncode == 0,
+            proc7.stderr[-400:])
+    h.check("3 任务 × 1 臂 × k1 → 3 行",
+            len(mfile3.read_text(encoding="utf-8").strip().splitlines()) == 3)
+    h.check("stderr 有逐格进度与汇总", "[1/3]" in proc7.stderr
+            and "汇总" in proc7.stderr)
+    proc8 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run-matrix", "--task", str(tasks_file), "--arms", "R1,R0",
+         "--k", "1", "--executor", "fake", "--out",
+         str(tmp_root / "runs-r0m.jsonl")],
+        capture_output=True, text=True)
+    h.check("arms 含 R0 → rc=2（NotImplementedError 语义保持）",
+            proc8.returncode == 2)
+    h.check("报错说明待 B3", "B3" in proc8.stderr and "R0" in proc8.stderr)
+    proc9 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run-matrix", "--task", str(tasks_file), "--arms", "S0,XX",
+         "--k", "1", "--executor", "fake", "--out",
+         str(tmp_root / "runs-xm.jsonl")],
+        capture_output=True, text=True)
+    h.check("未知臂 rc=2", proc9.returncode == 2)
+    proc_retired_matrix = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run-matrix", "--task", str(tasks_file), "--arms", "S0,R1",
+         "--k", "1", "--executor", "fake", "--out",
+         str(tmp_root / "runs-retired-m.jsonl")],
+        capture_output=True, text=True)
+    h.check("run-matrix 含退役臂 → rc=2", proc_retired_matrix.returncode == 2)
+    h.check("矩阵报错说明 S0 已退役",
+            "S0" in proc_retired_matrix.stderr and "退役" in proc_retired_matrix.stderr)
+
+    print("\n[J] report：booktabs 主表/消融表 + 3 张 stdlib SVG + summary.json")
+    rdir = tmp_root / "report"
+    proc10 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "report", "--runs", str(runs_file), "--outdir", str(rdir),
+         "--base", "C0", "--k", "2"],
+        capture_output=True, text=True)
+    h.check("report CLI rc=0", proc10.returncode == 0, proc10.stderr[-400:])
+    main_tex = (rdir / "main.tex").read_text(encoding="utf-8")
+    h.check("main.tex：booktabs 三件套 + 基线臂 \\textbf 加粗",
+            all(t in main_tex for t in ("\\toprule", "\\midrule",
+                                        "\\bottomrule"))
+            and "\\textbf{C0}" in main_tex)
+    data_rows = [ln for ln in main_tex.splitlines()
+                 if ln.startswith(("\\textbf{C0}", "S0"))]
+    h.check("main.tex 数据行数 = 臂数 2", len(data_rows) == 2)
+    abl_tex = (rdir / "ablation.tex").read_text(encoding="utf-8")
+    h.check("ablation.tex：R0 缺席 → 注释行占位并注明待 B3",
+            "% R0 (recursive, no contracts)" in abl_tex and "B3" in abl_tex)
+    svg_names = ("fig-cost-accuracy.svg", "fig-ablation.svg",
+                 "fig-capture-levels.svg")
+    svgs = {n: (rdir / n).read_text(encoding="utf-8") for n in svg_names}
+    h.check("三张 SVG 头部合法（<?xml + <svg xmlns= + </svg>）",
+            all(s.startswith("<?xml")
+                and '<svg xmlns="http://www.w3.org/2000/svg"' in s
+                and s.rstrip().endswith("</svg>") for s in svgs.values()))
+    h.check("pareto SVG：散点数 = 臂数 2",
+            svgs["fig-cost-accuracy.svg"].count("<circle") == 2)
+    h.check("capture SVG：三段标签齐（root/checking/merged_verify）",
+            all(s in svgs["fig-capture-levels.svg"]
+                for s in ("root", "checking", "merged_verify")))
+    summ = json.loads((rdir / "summary.json").read_text(encoding="utf-8"))
+    h.check("summary.json：n=12、双臂、统计键齐"
+            "（permutation/cohen_d/pass_k_by_arm）",
+            summ["n"] == 12 and set(summ["arms"]) == {"S0", "C0"}
+            and isinstance(summ["permutation"], list)
+            and isinstance(summ["cohen_d"], list)
+            and isinstance(summ["pass_k_by_arm"], dict))
+    pv0 = next(iter(summ["pivot"].values()))
+    h.check("summary.json 透视带逃逸原始分子/分母",
+            all("esc_num" in c and "esc_den" in c for c in pv0.values()))
+    rdir2 = tmp_root / "report2"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "report", "--runs", str(runs_file), "--outdir", str(rdir2),
+         "--base", "C0", "--k", "2"], capture_output=True, text=True)
+    same = all((rdir / n).read_bytes() == (rdir2 / n).read_bytes()
+               for n in (*svg_names, "main.tex", "ablation.tex",
+                         "summary.json"))
+    h.check("report 全产物逐字节确定性（无随机/时间元素）", same)
+
+    print("\n[J2] SVG 生成器纯函数：坐标/渲染分离、域合法、确定性")
+    pts = EP.scatter_coords([{"arm": "A", "x": 100.0, "y": 0.5},
+                             {"arm": "B", "x": 900.0, "y": 1.0}],
+                            w=640, h=420, m=56)
+    h.check("scatter_coords：像素落在绘图区内且两次调用相等",
+            all(56 <= p["cx"] <= 584 and 56 <= p["cy"] <= 364 for p in pts)
+            and pts == EP.scatter_coords(
+                [{"arm": "A", "x": 100.0, "y": 0.5},
+                 {"arm": "B", "x": 900.0, "y": 1.0}], w=640, h=420, m=56))
+    h.check("y=1 → cy 顶到上边界（比例域 [0,1] 钉死）", pts[1]["cy"] == 56)
+    s1svg = EP.render_scatter_svg(pts)
+    h.check("render_scatter_svg 两次逐字节一致",
+            s1svg == EP.render_scatter_svg(pts))
+    bars = EP.bar_coords([{"arm": "A", "value": 0.25},
+                          {"arm": "B", "value": 1.0}], w=640, h=420, m=56)
+    bsvg = EP.render_bar_svg(bars)
+    h.check("bar SVG：矩形数 = 背景1+条数2，且逐字节一致",
+            bsvg.count("<rect") == 3 and bsvg == EP.render_bar_svg(bars))
+    st = EP.stacked_coords(
+        {"S0": {"root": 1, "checking": 2, "merged_verify": 3},
+         "C0": {"root": 0, "checking": 1, "merged_verify": 1}})
+    ssvg = EP.render_stacked_svg(st)
+    h.check("stacked SVG：矩形数 = 背景1+段5+图例3，且逐字节一致",
+            ssvg.count("<rect") == 9 and ssvg == EP.render_stacked_svg(st))
+    h.check("stacked totals 透明（分母 = 引用总数）",
+            st["totals"] == {"C0": 2, "S0": 6})
+
+    print("\n[K] 配对置换检验：seed 钉死确定性 + p 值语义")
+    perm_rows = []
+    for i in range(8):
+        perm_rows.append({"task": f"p{i}", "arm": "C0", "phase": "closed",
+                          "first_pass": False, "defects": []})
+        perm_rows.append({"task": f"p{i}", "arm": "R1", "phase": "closed",
+                          "first_pass": True,
+                          "defects": [{"source": "final_review"}]})
+    pr1 = EP.paired_permutation(perm_rows, "escaped", "C0")
+    pr2 = EP.paired_permutation(perm_rows, "escaped", "C0")
+    r1d = next(d for d in pr1 if d["arm"] == "R1")
+    h.check("同 seed 两次完全一致（确定性）且 mean_diff=+1.0",
+            pr1 == pr2 and r1d["mean_diff"] == 1.0)
+    h.check("8 题全正向差 → p<0.01（方向性显著）",
+            r1d["p_value"] is not None and 0.0 < r1d["p_value"] < 0.01)
+    pr3 = EP.paired_permutation(perm_rows, "escaped", "R1")
+    c0d = next(d for d in pr3 if d["arm"] == "C0")
+    h.check("基准反转 → mean_diff 反号（−1.0）", c0d["mean_diff"] == -1.0)
+    same_rows = []
+    for i in range(3):
+        for arm in ("C0", "R1"):
+            same_rows.append({"task": f"s{i}", "arm": arm,
+                              "phase": "closed", "first_pass": True,
+                              "defects": []})
+    pr4 = EP.paired_permutation(same_rows, "escaped", "C0")
+    h.check("恒等对（差全 0）→ p=1.0",
+            next(d for d in pr4 if d["arm"] == "R1")["p_value"] == 1.0)
+    pr5 = EP.paired_permutation(perm_rows, "escaped", "C0", n_perm=199)
+    h.check("小置换预算仍确定且 p∈(0,1]",
+            pr5 == EP.paired_permutation(perm_rows, "escaped", "C0",
+                                         n_perm=199)
+            and 0.0 < pr5[0]["p_value"] <= 1.0)
+
+    print("\n[L] Cohen's d（配对）")
+    diffs_b = [0.1, 0.35, 0.5, 0.62, 0.88, 0.22]
+    d = EP.cohen_d_paired(diffs_b)
+    h.check("d = 均差/差值标准差（n−1，4 位舍入，与 statistics.stdev 一致）",
+            d is not None
+            and d == round(statistics.fmean(diffs_b)
+                           / statistics.stdev(diffs_b), 4))
+    h.check("常数差（sd=0）/空/单点 → None（不冒充 0 效应）",
+            EP.cohen_d_paired([1.0, 1.0, 1.0]) is None
+            and EP.cohen_d_paired([]) is None
+            and EP.cohen_d_paired([0.5]) is None)
+    h.check("负效应 → d 为负", EP.cohen_d_paired([-0.3, -0.5, -0.4]) < 0)
+
+    print("\n[M] 功效分析：两比例样本量近似（教科书例对照，R5 口径钉死）")
+    h.check("required_n(0.6→0.3) == 42/臂（经典教科书例）",
+            EP.required_n_two_proportions(0.6, 0.3) == 42)
+    h.check("required_n(0.8→0.4) == 23/臂",
+            EP.required_n_two_proportions(0.8, 0.4) == 23)
+    h.check("微小效应（0.6→0.59）→ n>5000（爆炸方向正确）",
+            EP.required_n_two_proportions(0.6, 0.59) > 5000)
+    h.check("n=42 → 达成功效 ≈0.80（±0.02）",
+            abs(EP.achieved_power_two_proportions(0.6, 0.3, 42) - 0.80)
+            <= 0.02)
+    h.check("功效随 n 单调增且 n=10 明显不足",
+            EP.achieved_power_two_proportions(0.6, 0.3, 10)
+            < EP.achieved_power_two_proportions(0.6, 0.3, 42) <= 1.0
+            and EP.achieved_power_two_proportions(0.6, 0.3, 10) < 0.5)
+    proc12 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "power", "--p0", "0.6", "--p1", "0.3", "--k", "50"],
+        capture_output=True, text=True)
+    h.check("power CLI rc=0 且含所需 42 与现有 50 的达标判定",
+            proc12.returncode == 0 and "42" in proc12.stdout
+            and "50" in proc12.stdout and "达标" in proc12.stdout,
+            proc12.stderr[-200:])
+
+    print("\n[N] collect 扩展：permutation/cohen_d/透视透明化")
+    proc13 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "collect", "--runs", str(runs_file), "--json"],
+        capture_output=True, text=True)
+    doc2 = json.loads(proc13.stdout)
+    h.check("collect --json 含 permutation/cohen_d/pass_k_by_arm 且 p∈[0,1]",
+            isinstance(doc2.get("permutation"), list)
+            and isinstance(doc2.get("cohen_d"), list)
+            and isinstance(doc2.get("pass_k_by_arm"), dict)
+            and all(0.0 <= d["p_value"] <= 1.0
+                    for d in doc2["permutation"]
+                    if d["p_value"] is not None))
+    h.check("collect --json 透视单元格带 esc_num/esc_den",
+            all("esc_num" in c and "esc_den" in c
+                for cells in doc2["pivot"].values()
+                for c in cells.values()))
+    proc14 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "collect", "--runs", str(runs_file)],
+        capture_output=True, text=True)
+    h.check("collect 表格含置换检验/Cohen/透视节",
+            proc14.returncode == 0 and "置换" in proc14.stdout
+            and "Cohen" in proc14.stdout and "透视" in proc14.stdout)
+finally:
+    shutil.rmtree(tmp_root, ignore_errors=True)
+
+sys.exit(h.summary())

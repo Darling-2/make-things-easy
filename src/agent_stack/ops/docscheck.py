@@ -1,0 +1,363 @@
+"""docscheck — 文档与代码不一致的确定性扫描（规范之家）。
+
+家史
+----
+原是 `life.py` 里的一段自审逻辑，2026-10 抽成 `scripts/docscheck.py`
+叶子模块（explorer 的 docs-drift 规则要用，直连 life 会构成导入环）。
+2026-11-15 再晋升到 `src/agent_stack/ops/`：**终审材料也要用它的
+stale-doc 检查**（ops/hygiene.scan_workspace），而 src 不能反向 import
+scripts——扫描核心必须住在 src 层，scripts 侧留兼容薄壳
+（`scripts/docscheck.py` 转发全部旧名字，旧导入方一行不用改）。
+
+这个模块只依赖标准库和 `agent_stack.ports`，src 与 scripts 谁都可以依赖。
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from agent_stack.ports import exec as PEXEC
+
+#: 仓库根。本文件在 src/agent_stack/ops/ 下，parents[3] = 仓库根
+#: （ops → agent_stack → src → 仓库）。默认值只在"调用方没传 stack"时用；
+#: 测试/worktree 场景必须显式传（见 docs_mismatches 的 stack 契约）。
+STACK = Path(__file__).resolve().parents[3]
+
+HOME = Path.home()
+
+
+def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
+    """找出文档里写的、实际不成立的命令/参数。
+
+    为什么需要它：原来的"自审"只给一句宽泛指令（"在 docs 里找一条写着但不成立
+    的说明"），模型找不到就**编一条**——实测编出了"文档里写了 --config 参数"，
+    而 USER-GUIDE.md 里根本没有这个参数，evidence 字段是空的。
+
+    现在改成确定性扫描：从 bin/agent-stack 取出真实子命令和真实选项，
+    再逐行核对 docs/*.md 里出现的 `agent-stack <子命令>` 和 `--flag`。
+    找到的每一条都带 文件:行号 和原文，不需要模型判断。
+
+    `stack`：仓库根，默认本仓库。**必须可传**——`life.docs_mismatches()`
+    的调用方（含 `tests/test-core.py`）会 monkeypatch `life.STACK` 指到当前
+    worktree；如果这里写死自己的 STACK，那个契约就断了（假文档写进 worktree、
+    扫描却去主仓库，永远抓不到）。抽出模块时踩过这一次。
+    """
+    base = stack or STACK
+    out: list[dict] = []
+    binf = base / "bin" / "agent-stack"
+    if not binf.exists():
+        out += stale_doc_paths(limit, stack=base)
+        return out
+    try:
+        src = binf.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        out += stale_doc_paths(limit, stack=base)
+        return out
+
+    subs: set[str] = set()
+    for line in src.splitlines():
+        m = re.match(r"^\s{2}([a-z][a-z0-9|_-]*)\)", line)
+        if m:
+            subs.update(x for x in m.group(1).split("|") if x)
+    if not subs:
+        out += stale_doc_paths(limit, stack=base)
+        return out
+
+    # 真实选项：从 --help 输出里取，避免把注释里的示例当成事实
+    flags: set[str] = set()
+    try:
+        r = PEXEC.run([str(binf), "--help"], capture_output=True, text=True, timeout=20)
+        flags = set(re.findall(r"--[a-z][a-z0-9-]+", (r.stdout or "") + (r.stderr or "")))
+    except Exception:  # noqa: BLE001  # noqa: swallow（--help 跑不动就留空 flags：下面 `if flags:` 整段跳过，不误报也不假通过）
+        pass
+
+    docs = base / "docs"
+    for f in sorted(docs.glob("*.md")):
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个文档读不到就跳过它，其余 md 照样核对）
+            continue
+        for i, line in enumerate(lines, 1):
+            for m in re.finditer(r"(?:\./)?bin/agent-stack\s+([a-z][a-z0-9-]*)", line):
+                sub = m.group(1)
+                if sub in subs or sub in ("--help",):
+                    continue
+                out.append({
+                    "id": "docs-mismatch",
+                    "severity": "low",
+                    "title": f"文档里的子命令 `{sub}` 不存在（{f.name}:{i}）",
+                    "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
+                                f"但 bin/agent-stack 只支持：{', '.join(sorted(subs))}",
+                    "measurable": f"grep -n 'bin/agent-stack {sub}' docs/{f.name} 无输出；"
+                                  "且 ./bin/agent-stack --help 仍正常",
+                })
+                if len(out) >= limit:
+                    return out
+            if flags:
+                for m in re.finditer(r"bin/agent-stack[^`\n]*?(--[a-z][a-z0-9-]+)", line):
+                    flag = m.group(1)
+                    if flag in flags or flag in ("--help", "--version"):
+                        continue
+                    out.append({
+                        "id": "docs-mismatch",
+                        "severity": "low",
+                        "title": f"文档里的选项 `{flag}` 不存在（{f.name}:{i}）",
+                        "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
+                                    f"但 --help 里没有 {flag}（实际选项：{', '.join(sorted(flags))[:200]}）",
+                        "measurable": f"grep -n '{flag}' docs/{f.name} 无输出；"
+                                      "且 ./bin/agent-stack --help 仍正常",
+                    })
+                    if len(out) >= limit:
+                        return out
+    out += stale_doc_paths(limit - len(out), stack=base)
+    return out
+
+
+#: 只查这些前缀下的**文件**引用（目录生灭频繁，不查）。
+_DOC_PATH_PREFIXES = (
+    "src/", "scripts/", "bin/", "lib/", "plugins/", "hooks/",
+    "tests/", "config/", "docs/", "dashboard/", "systemd/",
+)
+_DOC_PATH_SUFFIXES = (".py", ".sh", ".md", ".yaml", ".yml", ".json",
+                      ".html", ".toml", ".service")
+_DOC_PATH_RE = re.compile(
+    r"`((" + "|".join(p[:-1] for p in _DOC_PATH_PREFIXES)
+    + r")/?[A-Za-z0-9_./-]+\.(?:"
+    + "|".join(s[1:] for s in _DOC_PATH_SUFFIXES) + r"))`")
+
+
+def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
+    """docs/*.md 反引号里引用的仓库文件，必须真的存在。
+
+    为什么需要它：文档腐烂最常见的形态不是"整篇过期"，而是文件改名/
+    搬家之后引用悄悄失效。实测 2026-11-15：SELF-EVOLUTION.md 引用
+    `scripts/freeze-benchmark.py`（连字符），实际文件是下划线；
+    EXTERNAL-HERMES-GUIDE.md 引用早已不存在的 `scripts/verify_hook.sh`。
+    照着幽灵路径操作必然踩空，而这类失效原来只查 CLI 子命令/选项，
+    查不到普通文件引用。
+
+    误报控制：只认反引号包裹的、以仓库已知目录开头的路径；存在性检查
+    就地完成，不需要模型判断。
+    """
+    if limit <= 0:
+        return []
+    base = stack or STACK
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for f in sorted((base / "docs").glob("*.md")):
+        try:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001  # noqa: swallow（单篇读不到就跳过，其余文档照样核对）
+            continue
+        for m in _DOC_PATH_RE.finditer(txt):
+            path = m.group(1)
+            key = (f.name, path)
+            if key in seen:
+                continue
+            seen.add(key)
+            if (base / path).exists():
+                continue
+            line_no = txt[:m.start()].count("\n") + 1
+            out.append({
+                "id": "docs-stale-path",
+                "severity": "low",
+                "title": f"文档引用的文件不存在：`{path}`（{f.name}:{line_no}）",
+                "evidence": f"{f.name}:{line_no} 引用 `{path}`，仓库里没有这个文件"
+                             "（改名/搬家后引用没跟上——找到现在的位置改过去，"
+                             "或删掉这句）",
+                "measurable": f"grep -n '{path}' docs/{f.name} 无输出；"
+                              "且引用的现存文件数只增不减",
+            })
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _last_ts(base: Path, paths: list[str]) -> int:
+    """一批路径的最近修改时间（有 git 用提交时间，没有就退回 mtime）。
+
+    为什么优先 git：工作区 checkout/复制会把 mtime 全部刷新，mtime 会把
+    "文档比代码旧"这条事实洗掉。git 提交时间是内容事实，不受复制影响。
+    """
+    if not paths:
+        return 0
+    if (base / ".git").exists():
+        try:
+            r = PEXEC.run(["git", "-C", str(base), "log", "-1",
+                           "--format=%ct", "--", *paths], timeout=20)
+            if r.rc == 0 and (r.out or "").strip().isdigit():
+                return int(r.out.strip())
+        except Exception:  # noqa: BLE001  # noqa: swallow（git 读不到就退回 mtime，不影响存在性检查）
+            pass
+    newest = 0
+    for rel in paths:
+        try:
+            newest = max(newest, int((base / rel).stat().st_mtime))
+        except OSError:  # noqa: swallow（单个文件 stat 失败就少一个时间样本）
+            continue
+    return newest
+
+
+def referenced_paths(text: str) -> list[str]:
+    """文档反引号里引用的仓库文件路径（去重、保序）。"""
+    out: list[str] = []
+    for m in _DOC_PATH_RE.finditer(text or ""):
+        p = m.group(1)
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def stale_source_docs(limit: int = 8, stack: Path | None = None) -> list[dict]:
+    """引用的代码比文档新 → 文档可能已经过期（报告型，不拦门）。
+
+    这是五类长期失控里"文档过期"的**内容层**检查：`stale_doc_paths` 只能
+    发现文件改名/删除，发现不了"文件还在、行为已经变了，文档没跟"。判据
+    是内容时间：文档覆盖的源文件最近一次提交晚于文档本身，说明代码先动了。
+    不自动判错——文档可能仍然正确——所以只进侦察报告与终审材料，由人或
+    终审决定是补文档、归档还是明确保留。
+    """
+    if limit <= 0:
+        return []
+    base = stack or STACK
+    docs = sorted((base / "docs").glob("*.md"))
+    out: list[dict] = []
+    for f in docs:
+        try:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001  # noqa: swallow（单篇读不到就跳过，其余文档照样核对）
+            continue
+        refs = [p for p in referenced_paths(txt) if (base / p).is_file()]
+        if not refs:
+            continue
+        doc_ts = _last_ts(base, [f"docs/{f.name}"])
+        src_ts = _last_ts(base, refs)
+        if doc_ts and src_ts > doc_ts:
+            out.append({
+                "id": "docs-stale-source",
+                "severity": "low",
+                "title": f"文档可能过期：{f.name} 引用的代码在它之后改过",
+                "evidence": f"{f.name} 覆盖 {len(refs)} 个仓库文件"
+                            f"（如 {refs[0]}），这些文件的最近提交晚于文档——"
+                            "文件还在不代表说明还对",
+                "measurable": f"更新 docs/{f.name} 使其与当前实现一致，"
+                              "或把它移到归档目录并注明已被哪份文档取代",
+            })
+            if len(out) >= limit:
+                break
+    return out
+
+
+#: 这些名字是入口/索引，不作为"孤儿文档"提名。
+_DOC_INDEX_NAMES = {"readme.md", "index.md", "summary.md", "readme"}
+
+
+def orphan_docs(limit: int = 6, stack: Path | None = None) -> list[dict]:
+    """docs 下没有任何其他文档引用的页面 = 归档候选。
+
+    文档只增不减的典型后果：旧方案文档没人删、也没人看，后来的人（和
+    下一轮 AI）在检索时把它当成现状。孤儿不等于该删——但至少该有人决定
+    "保留/归档/删除"，而不是让它无限堆积。
+    """
+    if limit <= 0:
+        return []
+    base = stack or STACK
+    all_docs = sorted((base / "docs").glob("*.md"))
+    docs = [p for p in all_docs if p.name.lower() not in _DOC_INDEX_NAMES]
+    if not docs:
+        return []
+    # 语料**必须含索引本体**（docs/README.md 等）：索引是文档的唯一正门，
+    # "被索引引用"就是"有入口"——原实现把索引排除出语料，导致自己给出的
+    # 修复建议（「在 docs 索引/README 里加链接」）永远无效，凡只被索引
+    # 引用的文档全部误判孤儿（2026-11-22 实锤：9 篇全在索引里挂着链接）。
+    corpus: dict[str, str] = {}
+    for p in [*(base.glob("*.md")), *all_docs]:
+        try:
+            corpus[p.name] = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001  # noqa: swallow（单篇读不到就少一份引用语料）
+            continue
+    out: list[dict] = []
+    for p in docs:
+        referenced = any(p.name in txt
+                         for name, txt in corpus.items() if name != p.name)
+        if not referenced:
+            out.append({
+                "id": "docs-orphan",
+                "severity": "low",
+                "title": f"孤儿文档（没有任何其他文档引用）：{p.name}",
+                "evidence": "docs/ 下没有入口指向它——读者/AI 检索时找不到，"
+                            "它却继续占着'现状'的位置",
+                "measurable": f"在 docs 索引/README 里加链接，或归档/删除 docs/{p.name}",
+            })
+            if len(out) >= limit:
+                break
+    return out
+
+
+def version_drift(stack: Path | None = None) -> list[dict]:
+    """版本单一事实源核对：pyproject / __init__ / CHANGELOG 三处必须同值。
+
+    为什么是闸门不是约定：__init__.__version__ 曾长期停在 0.2.0 而
+    pyproject 已到 6.24.0——没有检查核对时，这种漂移靠人眼发现不了。
+    """
+    base = Path(stack) if stack else STACK
+    pats = (
+        ("pyproject.toml", re.compile(r'^version\s*=\s*"([^"]+)"', re.M)),
+        ("src/agent_stack/__init__.py",
+         re.compile(r'^__version__\s*=\s*"([^"]+)"', re.M)),
+        ("CHANGELOG.md", re.compile(r"^## \[([0-9][^\]]*)\]", re.M)),
+    )
+    out: list[dict] = []
+    seen: dict[str, str] = {}
+    for rel, pat in pats:
+        p = base / rel
+        if not p.is_file():
+            out.append({"where": rel, "evidence": "文件不存在，无法核对版本"})
+            continue
+        m = pat.search(p.read_text(encoding="utf-8"))
+        if not m:
+            out.append({"where": rel, "evidence": "找不到版本声明"})
+            continue
+        seen[rel] = m.group(1)
+    if len(set(seen.values())) > 1:
+        detail = "；".join(f"{rel}={v}" for rel, v in seen.items())
+        for rel in seen:
+            out.append({"where": rel, "evidence": f"三处版本不一致：{detail}"})
+    return out
+
+
+def main(argv: list[str]) -> int:
+    """命令行入口：让这份检查**有一个能跑的调法**。
+
+    裸跑什么都不做、退出码 0，是最坏的一种"看起来有闸门"：文档里写一句
+    `python3 scripts/docscheck.py`，它永远绿，但它什么都没核对。
+    所以这里给它自己的输出与退出码。
+    """
+    limit = 200
+    stack = None
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--limit":
+            limit = int(args.pop(0))
+        elif a == "--stack":
+            stack = Path(args.pop(0))
+        elif a in ("--help", "-h"):
+            print("用法: docscheck.py [--limit N] [--stack DIR]\n"
+                  "核对 docs/*.md 里写的 bin/agent-stack 子命令与 --选项 是否真的存在；"
+                  "核对 pyproject/__init__/CHANGELOG 版本单一事实源。有不一致退出 1。")
+            return 0
+
+    found = docs_mismatches(limit, stack)
+    drift = version_drift(stack)
+    if not found:
+        print("文档与 CLI 一致（子命令与选项都能在 bin/agent-stack 找到）")
+    for m in found:
+        print(f"✗ {m['title']}")
+        print(f"    {m['evidence'][:220]}")
+    if found:
+        print(f"\n共 {len(found)} 处文档写了不存在的命令/选项")
+    for d in drift:
+        print(f"✗ 版本漂移：{d['where']}")
+        print(f"    {d['evidence']}")
+    return 1 if (found or drift) else 0

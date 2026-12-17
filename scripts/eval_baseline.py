@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""交付质量基线：评估回归 harness 的第一块地基。
+
+对标结论（2026-11-07）：agent-stack 缺的不是回放数据（events/sessions/reports
+都在），是**消费这些数据的评测器**。本工具做第一步——只读账本，零模型额度，
+把「系统交付质量到底怎么样」从印象变成可跟踪的数字：
+
+1. 一次通过率：closed 里多少没进过 failed（retrial 没接手过）？
+2. 交付效率：created→closed 的中位耗时、平均终审轮数
+3. 质量构成：终审通过 vs 跳过续做（部分交付）的比例
+4. 上游损耗：plan/assembly/execute 的 infra 事件占比（烧掉的重试）
+5. golden 雏形：每条 closed 的 goal/判据数/工作流成败/耗时/结局 → 存
+   eval/baseline-<日期>.json，回放评测器（下一步）直接消费这个文件。
+
+用法：python3 scripts/eval_baseline.py [--json]
+"""
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_stack.store.topic import TopicStore          # noqa: E402
+
+LIFE = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life"
+
+
+def _events_of(name: str) -> list[dict]:
+    """事件账走 StatePort 读（分层棘轮：账本 IO 不许直接 json.loads）。"""
+    p = Path.home() / "topics" / name / "events.jsonl"
+    if os.environ.get("AGENT_STACK_TOPICS"):
+        p = Path(os.environ["AGENT_STACK_TOPICS"]) / name / "events.jsonl"
+    from agent_stack.ports import state as PSTATE
+    return PSTATE.JsonState(p.parent).read_lines(p.name)
+
+
+def _hours_between(a: str, b: str) -> float | None:
+    """两个 '%Y-%m-%d %H:%M:%S' 时间戳之间的小时数；解析不了给 None。"""
+    try:
+        ta = datetime.strptime(a, "%Y-%m-%d %H:%M:%S").timestamp()
+        tb = datetime.strptime(b, "%Y-%m-%d %H:%M:%S").timestamp()
+        return max(0.0, (tb - ta) / 3600.0)
+    except (ValueError, TypeError):
+        return None
+
+
+def collect() -> dict:
+    store = TopicStore()
+    closed, failed_now, live = [], 0, 0
+    goldens: list[dict] = []
+    for t in store.list():
+        if t.phase == "legacy":
+            continue
+        evs = _events_of(t.name)
+        if t.phase == "closed":
+            closed.append(t)
+        elif t.phase == "failed":
+            failed_now += 1
+        else:
+            live += 1
+
+    gates = {"auto_retry": 0, "auto_retry_infra": 0, "noop_stop": 0,
+             "verify_env": 0, "replan_topics": 0, "weak_verify": 0,
+             "replan_zero_progress": 0, "review_rounds": 0,
+             "review_new": 0, "review_persistent": 0, "review_fixed": 0,
+             "review_drift_topics": 0}
+    try:
+        from agent_stack.ports import state as PSTATE
+        for row in PSTATE.JsonState(LIFE).read_lines("autonomy.jsonl"):
+            k = str(row.get("kind", ""))
+            if k == "auto_retry":
+                gates["auto_retry"] += 1
+            elif k == "auto_retry_infra":
+                gates["auto_retry_infra"] += 1
+            elif k == "replan" and str(row.get("reason") or "") == "zero_progress":
+                gates["replan_zero_progress"] += 1
+    except Exception:  # noqa: BLE001  # noqa: swallow（自愈账读不到：该栏留 0）
+        pass
+
+    retried = set()
+    infra = {"plan": 0, "assembly": 0, "execute": 0}
+    for t in closed:
+        evs = _events_of(t.name)
+        kinds = [e.get("event", "") for e in evs]
+        if "topic.retried" in kinds:
+            retried.add(t.name)
+        gates["weak_verify"] += kinds.count("verify.weak")
+        for k in infra:
+            infra[k] = sum(1 for e in evs if e.get("event", "").endswith(".infra"))
+        wss = []
+        try:
+            wss = store.load_workstreams(t.name)
+        except Exception:  # noqa: swallow（工作流账读不到：golden 行少 ws 统计，主字段仍在）
+            pass
+        ok_n = sum(1 for w in wss if w.state == "succeeded")
+        goldens.append({
+            "topic": t.name,
+            "goal": str(t.goal or "")[:300],
+            "ending": t.closed_reason or "",
+            "first_pass": t.name not in retried,
+            "hours": (round(_hours_between(t.created_at or "",
+                                           t.updated_at or ""), 1)
+                      if _hours_between(t.created_at or "",
+                                        t.updated_at or "") is not None
+                      else None),
+            "rounds": sum(int(v or 0) if isinstance(v, (int, float)) else
+                          sum((v or {}).values() if isinstance(v, dict) else [0])
+                          for v in (t.rounds or {}).values()),
+            "ws_ok": ok_n, "ws_total": len(wss),
+            "events": len(evs),
+        })
+
+    # ── 闸与自愈的命中账（2026-11-12）：优化是否在起作用，每晚一行可判。
+    # 来源全部是机械账本：自愈重试看 autonomy.jsonl 的 kind，空转止损/
+    # verify 环境/重规划看 topic 的 ws evidence 与相位轮数。
+    for t in store.list():
+        if t.phase == "legacy":
+            continue
+        try:
+            wss_all = store.load_workstreams(t.name)
+        except Exception:  # noqa: BLE001  # noqa: swallow（账读不到：跳过该 topic）
+            wss_all = []
+        if any("快速止损" in str(w.evidence or "") for w in wss_all):
+            gates["noop_stop"] += 1
+        if any("VERIFY_ENV" in str(w.evidence or "")
+               or "verify 命令不可执行" in str(w.evidence or "")
+               for w in wss_all):
+            gates["verify_env"] += 1
+        try:
+            if int((t.rounds or {}).get("planning", 0) or 0) > 1:
+                gates["replan_topics"] += 1
+        except (TypeError, ValueError):  # noqa: swallow（rounds 新旧混写）
+            pass
+        # 评审噪音/收敛（v6.24）：多轮审查到底是在收敛，还是 reviewer
+        # 每轮换一批新问题（review target drift）。只看 pass/fail 看不到。
+        _drift = False
+        for e in _events_of(t.name):
+            if not str(e.get("event", "")).endswith(".review"):
+                continue
+            for row in ((e.get("metrics") or {}).get("rounds") or []):
+                try:
+                    gates["review_rounds"] += 1
+                    gates["review_new"] += int(row.get("new") or 0)
+                    gates["review_persistent"] += int(row.get("persistent") or 0)
+                    gates["review_fixed"] += int(row.get("fixed") or 0)
+                    if int(row.get("new") or 0) > 0 and int(row.get("fixed") or 0) == 0:
+                        _drift = True
+                except (TypeError, ValueError):  # noqa: swallow（坏指标行不聚合：该轮 new/fixed 计数少一行，收敛趋势统计不完整，但不影响交付判定）
+                    pass
+        if _drift:
+            gates["review_drift_topics"] += 1
+
+    # 近 7 天闭环（流量口径的分母）：updated_at 是 "%Y-%m-%d %H:%M:%S"，
+    # 字符串比较即时间比较。updated_at 缺失/坏值的 topic 不进最近口径——
+    # 宁缺毋滥，不猜。
+    recent_cut = (datetime.now() - timedelta(days=7)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    recent_closed = [t for t in closed
+                     if str(t.updated_at or "") >= recent_cut]
+
+    n = len(closed)
+    hours = sorted(g["hours"] for g in goldens if g["hours"] is not None)
+    base = {
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "closed_total": n,
+        "first_pass_rate": round(sum(1 for g in goldens if g["first_pass"]) / n, 3)
+        if n else None,
+        "skip_continue_rate": round(
+            sum(1 for g in goldens if "跳过续做" in str(g["ending"])) / n, 3)
+        if n else None,
+        "median_hours": round(statistics.median(hours), 1) if hours else None,
+        "median_rounds": statistics.median([g["rounds"] for g in goldens])
+        if goldens else None,
+        "infra_events": sum(infra.values()),
+        "failed_now": failed_now, "live_now": live,
+        # ── 流量口径（2026-11-13）：库存口径（全部历史 closed）会被旧政策
+        # 时代的跳过永远压住——修复上线后新行为要等库存稀释几个月才可见。
+        # 近 7 天口径回答「系统现在怎么样」，库存口径回答「历史累计怎么样」，
+        # 两个都如实报，控制台双卡并列。closed_reason 里的结局字符串与
+        # skip_continue_rate 同一判据。
+        "closed_recent": len(recent_closed),
+        "skip_continue_recent": round(
+            sum(1 for t in recent_closed
+                if "跳过续做" in str(t.closed_reason or ""))
+            / len(recent_closed), 3) if recent_closed else None,
+        "gates": gates,
+        "goldens": sorted(goldens, key=lambda g: g["hours"] or 0),
+    }
+    return base
+
+
+def main() -> int:
+    base = collect()
+    if "--json" in sys.argv:
+        print(json.dumps(base, ensure_ascii=False, indent=2))
+    else:
+        print(f"交付质量基线（{base['at']}）")
+        print(f"  已闭环 {base['closed_total']} ｜ 在跑 {base['live_now']} ｜ "
+              f"failed {base['failed_now']}")
+        print(f"  一次通过率 {base['first_pass_rate']} ｜ "
+              f"跳过续做占 {base['skip_continue_rate']}")
+        _scr = base.get("skip_continue_recent")
+        print(f"  近 7 天闭环 {base.get('closed_recent', 0)} 个｜"
+              f"其中跳过续做 "
+              f"{('%.0f%%' % (_scr * 100)) if _scr is not None else '–'}"
+              f"（流量口径）")
+        print(f"  中位耗时 {base['median_hours']}h ｜ "
+              f"中位轮数 {base['median_rounds']}")
+        print(f"  上游 infra 事件（最近 closed 各自账本合计）"
+              f" {base['infra_events']}")
+        _g = base.get("gates") or {}
+        print(f"  闸命中：自愈重试 {_g.get('auto_retry', 0)}"
+              f"（其中 infra {_g.get('auto_retry_infra', 0)}）｜ "
+              f"空转止损 {_g.get('noop_stop', 0)} ｜ "
+              f"verify 环境 {_g.get('verify_env', 0)} ｜ "
+              f"重规划 topic {_g.get('replan_topics', 0)} ｜ "
+              f"弱验收 {_g.get('weak_verify', 0)} ｜ "
+              f"零进展重规划 {_g.get('replan_zero_progress', 0)}")
+        print(f"  评审收敛：{_g.get('review_rounds', 0)} 轮｜"
+              f"修复 {_g.get('review_fixed', 0)} / 持续 "
+              f"{_g.get('review_persistent', 0)} / 新增 "
+              f"{_g.get('review_new', 0)}｜漂移 topic "
+              f"{_g.get('review_drift_topics', 0)}")
+        slow = base["goldens"][-1] if base["goldens"] else None
+        if slow:
+            _h = round(slow["hours"], 1) if slow["hours"] is not None else "?"
+            print(f"  最慢一单：{slow['topic'][:40]}（{_h}h，"
+                  f"ws {slow['ws_ok']}/{slow['ws_total']}）")
+    out = LIFE / "eval"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"baseline-{datetime.now().strftime('%Y%m%d')}.json").write_text(
+        json.dumps(base, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

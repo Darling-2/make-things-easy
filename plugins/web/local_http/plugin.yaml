@@ -1,0 +1,7 @@
+name: web-local-http
+version: 1.0.0
+description: "Local HTTP web extract — 用标准库直接抓取页面并剥离 HTML，不调用任何第三方服务，零费用。替代 firecrawl / exa / parallel / perplexity / tavily 等付费抓取后端。"
+author: agent-stack
+kind: backend
+provides_web_providers:
+  - local-http

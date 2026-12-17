@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent 间消息投递（一轮处理完即退出）
+After=hermes-gateway.service
+
+[Service]
+Type=oneshot
+Environment=PYTHONUNBUFFERED=1
+# 日志必须实时可见：stdout 是管道时 Python 默认按 4-8KB 块缓冲，
+# 实测推进器"8 分钟没有任何日志"其实是全部卡在缓冲区里没刷出来。
+WorkingDirectory=%h/agent-stack
+ExecStart=/usr/bin/python3 %h/agent-stack/scripts/agent-bridge.py --max 3
+# 单条消息最长等 10 分钟；一轮最多 3 条 → 30 分钟上限
+TimeoutStartSec=1800
+# 同一时间只允许一个实例（避免并发重复投递）
+RemainAfterExit=no
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-bridge

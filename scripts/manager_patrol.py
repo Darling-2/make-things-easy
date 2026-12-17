@@ -391,6 +391,17 @@ def main() -> int:
     ap.add_argument("--report", action="store_true", help="只打印异常报告")
     a = ap.parse_args()
     store = TopicStore()
+    # 树外治理待审请求自动轮询：升级/契约僵局/打回触顶 → Manager 决策 → 安全点队列。
+    gov_results = []
+    if __import__("os").environ.get("AGENT_STACK_PATROL_EXEC", "1") != "0":
+        try:
+            from agent_stack.flow import quad_governance as QG
+            gov_results = QG.poll_pending_requests(store, limit=3,
+                                                   who="manager-patrol")
+            if gov_results:
+                print(f"树外治理待审请求处理 {len(gov_results)} 条")
+        except Exception as exc:  # noqa: swallow（治理轮询失败不阻断巡检主流程）
+            print(f"治理轮询失败：{type(exc).__name__}: {exc}")
     anoms = scan(store)
     if a.report:
         print(report_text(anoms))
@@ -399,7 +410,8 @@ def main() -> int:
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     PATROL_DIR.mkdir(parents=True, exist_ok=True)
     rec: dict = {"at": datetime.now().isoformat(timespec="seconds"),
-                 "anomalies": anoms, "decisions": [], "executed": []}
+                 "anomalies": anoms, "decisions": [], "executed": [],
+                 "governance": gov_results}
 
     if not anoms:
         print(f"巡检干净（{stamp}）")

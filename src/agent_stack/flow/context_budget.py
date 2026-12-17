@@ -304,17 +304,25 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
         "phase": phase, "unit_id": unit_id, "budget_chars": budget,
         "tier1_budget_chars": tier1_budget,
         "tier1_chars": used,
+        "topic_dir": str(topic),
         "items": items, "contracts": contracts,
         "details": details[:48],
         "recommended_files": recommended,
-        "tier2_hint": "遇到接口背景或实现疑问，优先通过 read_file 查阅此清单。",
+        "tier2_hint": (
+            "遇到接口背景或实现疑问，优先通过 read_file 查阅此清单"
+            "（路径形如 node:<unit_id>/<相对路径>）。"),
         "tier3_hint": (
             "全树所有历史与文件物理只读可寻址；疑难杂症/多模块深层冲突时，"
-            "可用 search_archive(query) 全局 FTS5 搜索或 "
-            "inspect_artifact(unit_id, path, reason) 自主深挖，系统记录审计。"),
+            "可用全局 FTS5 搜索或带审计 inspect 自主深挖（必须填写 reason）：\n"
+            f"- python3 scripts/quad-archive.py search --topic {topic} --query \"关键词\"\n"
+            f"- python3 scripts/quad-archive.py inspect --topic {topic} "
+            "--unit <unit_id> --path forward_out/details/report.md "
+            "--reason \"为什么需要查看\"\n"
+            "（函数入口：search_archive(topic_dir, query)；"
+            "inspect_artifact(topic_dir, unit_id, path, reason)）。"),
         "read_only_hint": (
-            "详情为只读路径；需要时用 inspect_artifact(unit_id, path, reason) "
-            "或 search_archive(query) 按需查阅并留审计（Tier 3 全树可读）。"),
+            "详情为只读路径；需要时用 inspect_artifact 或 search_archive "
+            "按需查阅并留审计（Tier 3 全树可读）。"),
     }
 
 

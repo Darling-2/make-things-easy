@@ -330,13 +330,49 @@ def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
     old_version = int(bundle.get("version") or 1)
     new_version = old_version + 1
     replaced = False
+    candidate_row = None
     for idx, row in enumerate(contracts):
         if _contract_triple(row) == triple:
-            contracts[idx] = AGC.apply_contract_cr(row, cr)
-            contracts[idx]["version"] = str(new_version)
+            candidate_row = AGC.apply_contract_cr(row, cr)
+            candidate_row["version"] = str(new_version)
+            violations = AGC.validate_contract_update(row, candidate_row)
+            if violations:
+                # 确定性相容性门禁：不兼容拒绝自动升版，退回协商或交 Topic Manager。
+                round_no = int(cr.get("round") or 1)
+                cr["compatibility_violations"] = list(violations)[:12]
+                if round_no >= MAX_CR_ROUNDS:
+                    cr.update({
+                        "status": "stalemate",
+                        "reason_stalemate": "ContractCR 不相容且协商轮次耗尽："
+                                            + "；".join(violations[:4]),
+                        "round": round_no,
+                    })
+                    saved_cr = qs.save_contract_cr(parent_id, cr)
+                    try:
+                        from agent_stack.flow import quad_governance as QG
+                        QG.request_review(qs.topics, qs.topic, parent_id,
+                                          kind="contract_stalemate", ticket=saved_cr,
+                                          reason=cr["reason_stalemate"])
+                    except Exception:  # noqa: BLE001  # noqa: swallow（治理请求失败保留僵局状态）
+                        qs.append_event(parent_id, {
+                            "event": "unit.contract_cr.stalemate",
+                            "cr_id": cr_id})
+                else:
+                    cr.update({
+                        "status": "reviewing", "round": round_no + 1,
+                        "reviews": {},
+                        "last_incompatible_at": now(),
+                    })
+                    saved_cr = qs.save_contract_cr(parent_id, cr)
+                qs.append_event(parent_id, {
+                    "event": "unit.contract_cr.incompatible", "cr_id": cr_id,
+                    "round": cr.get("round"), "status": cr["status"],
+                    "violations": list(violations)[:8]})
+                return saved_cr
+            contracts[idx] = candidate_row
             replaced = True
             break
-    if not replaced:
+    if not replaced or candidate_row is None:
         raise ValueError(f"契约不存在：{triple}")
     saved_bundle = qs.write_contract_bundle(
         parent_id, contracts, version=new_version,

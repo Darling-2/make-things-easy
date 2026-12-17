@@ -471,6 +471,35 @@ class TargetedReworkTests(unittest.TestCase):
         self.assertTrue(any(r.get("kind") == "reject_limit" for r in pending),
                         pending)
 
+    def test_f1_rejects_direct_child_and_soft_lands_on_same_fingerprint(self):
+        from agent_stack.flow import quad_runner as RUN
+        from agent_stack.flow.quad_runner import QuadContext
+        self.tree()
+        verdict = {"verdict": "reject", "reasons": ["sibling bad"],
+                   "target_unit": "sibling",
+                   "issues": [{"target_unit": "sibling", "what": "bad"}]}
+        ctx = QuadContext(topics=self.topics, topic=self.name, root_id="root",
+                          llm=lambda *a, **kw: {},
+                          session=lambda *a, **kw: (0, ""),
+                          checker=lambda *a, **kw: verdict,
+                          max_check_rounds=5)
+        action, why = RUN._final_review(ctx, self.qs.load("root"))
+        self.assertEqual(action, "stay", why)
+        self.assertEqual(self.qs.load("sibling").phase, QuadPhase.EXECUTING.value)
+        self.assertEqual(self.qs.load("parent").phase, QuadPhase.COMPLETED.value)
+        # 模拟修复完成但同错误再次出现：第二次相同指纹触发软着陆上报。
+        for uid in ("root", "sibling"):
+            unit = self.qs.load(uid)
+            self.qs._write(type(unit).from_dict(
+                {**unit.to_dict(), "phase": QuadPhase.COMPLETED.value}))
+        action, why = RUN._final_review(ctx, self.qs.load("root"))
+        self.assertEqual(action, "stay", why)
+        self.assertIn("打回触顶", why)
+        from agent_stack.flow import quad_governance as QG
+        pending = QG.list_requests(self.topics, self.name, status="pending")
+        self.assertTrue(any(r.get("kind") == "reject_limit" for r in pending),
+                        pending)
+
     def test_legacy_units_plan_default_kind_is_invalidated(self):
         self.tree()
         node = self.qs.root / "target"

@@ -9,3 +9,4 @@
 | [0002](0002-single-driver-lease.md) | 单 driver 租约 | Accepted |
 | [0003](0003-delivery-outbox.md) | 外部交付回执箱 | Accepted |
 | [0004](0004-cross-parent-dependencies.md) | 跨父级依赖与隐式等待环 | Accepted |
+| [0005](0005-adaptive-unit-delegation.md) | 自适应 Unit 委派（活树而非静态 WBS） | Accepted |

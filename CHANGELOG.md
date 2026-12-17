@@ -6,6 +6,30 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.65.0] — 2026-12-18
+
+### 升级（自适应 Unit 树：从静态 WBS 到活树委派）
+
+- **默认 solo、按收益拆分**：新增 `flow/quad_delegation.py` 委派经济学与
+  子契约校验；只有并行、上下文隔离或风险隔离收益超过协调成本才拆，
+  拒绝按角色拆分与父目标复述。执行期 lead executor 可用
+  `DELEGATION_JSON` 动态追加子 Unit（允许单子节点、每波 ≤6、每 Unit
+  ≤3 波），父级等待后恢复原任务整合；子预算份额合计 ≤0.85。
+- **探索证据改变计划**：计划声明 `unknowns` 或 explorer 输出
+  `PLAN_CHANGE:` 时，转执行前 confirm/revise executor；无未知时不付
+  replan 固定税。direct 必须有可执行验收，rubric-only 升 standard；
+  客观验收失败不再调用无权豁免的 checker；`NO_CHANGE` 合法。
+- **typed spec/handoff**：`QuadUnit.spec/handoff` 保存工作契约与
+  决策/假设/风险/未决问题/证据；assembler 结构化综合成为正式报告。
+  继承上下文改为字段优先级与总预算有界装配。
+- **失败局部化与验绿才合入**：隔离改动验收失败不进共享主线；子失败
+  不熔断健康兄弟，父级以 `replaces_unit_id` 换策略重试并退役旧分支；
+  未替代失败仍被 F1 拒绝。就绪队列按下游解锁/阶段/深度优先。
+- **容量口径修复**：`session_budget` 与 `system_slots` 统一走
+  `hardware_allowance_mb()`，消除低内存下准入矛盾。
+- 版本 6.65.0；新增单测 `tests/unit/test_quad_delegation.py`（12 项）；
+  深度审计见 `docs/UNIT_TREE_REDESIGN_ZH.md` 与 ADR-0005。
+
 ## [6.64.0] — 2026-12-17
 
 ### 升级（任务书 + 交付标准 + 结果卡：模糊高级目标 → 标准化交付）

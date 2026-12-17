@@ -8,7 +8,7 @@
 
 面向 Linux / Raspberry Pi（macOS / Windows 可跑控制面、Quad 编排与外部驱动；
 非 Linux 的 `sandbox: auto` 会显式关闭 OS 隔离，限可信任务）的
-**递归单元式多智能体交付系统**（agent-stack v6.63）。
+**递归单元式多智能体交付系统**（agent-stack v6.65）。
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，
 根节点在提交给用户前做一次 F1 终审后关闭。
@@ -55,7 +55,14 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   C1 微观计划（正向允许只规划 explorer；父级反向整合 executor 在子 Unit 交付后按
   真实产出动态生成）；C2 只判**前期探索**；E1 判执行产物；C3 聚合；C4 只判
   “继续拆/转执行/收尾”；F1 是**根节点交付前唯一一次独立终审**。`QuadUnit.execution_mode`
-  支持 `direct`（单会话探+写+自测，跳过 C2/C3 冗余审查，只留客观校验）/`standard`/`full`；
+  支持 `direct`（单会话探+写+自测，跳过 C2/C3 冗余审查，但必须有可执行
+  `verify_commands`；rubric-only 自动升 `standard`）/`standard`/`full`。默认 solo：
+  只有并行、上下文隔离或风险隔离收益超过协调成本才拆。执行期 lead executor 可用
+  `DELEGATION_JSON` 动态追加子 Unit（允许单子节点、每波 ≤6、每 Unit ≤3 波），
+  父级等待后恢复原任务整合；探索声明 `unknowns` 或输出 `PLAN_CHANGE:` 时，
+  executor 计划必须先经证据 confirm/revise。`QuadUnit.spec/handoff` 是一等
+  工作契约与交接（deliverable/acceptance/interface/budget/risk/ports；
+  decisions/assumptions/risks/open_questions/evidence），不再只藏在自由文本里；
   C1/C4 的字段长度与 `serial_reason`/`parallel_reason` 为软提示 warnings，不打回重写；
   代码/工程类走 `verify_commands`，调研/设计/文档类走结构化 `rubric`。失败/返工有
   结构化缺陷与轮次上限；任意层父级通过 `quad_rework.reject_child` 严格逐层打回
@@ -63,8 +70,11 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   唤醒树外 Topic Manager（连续两次相同 `error_fingerprint` 即软挂起分支），不直接判整棵树死刑。
 - **隔离与并行**：一个 Topic 一个项目级工作区（`<topics>/<topic>/workspace`）。
   同阶段无依赖 task **默认并行**（真实并发度由 capacity 准入控制）；写集 `write_set`
-  降级为**软分工建议**，并行波内每个 task 使用轻量临时 worktree/分支乐观并发，合并阶段
-  先确定性 git merge，无冲突直接过并记录真实变更清单，真撞车由单元内汇总 Agent 解决。
+  降级为**软分工建议**，并行波内每个 task 使用轻量临时 worktree/分支乐观并发；
+  隔离改动**验绿才合入**共享主线，验收失败不污染兄弟分支。合并阶段先确定性
+  git merge，无冲突直接过并记录真实变更清单，真撞车由单元内汇总 Agent 解决。
+  子 Unit 失败先局部隔离：健康兄弟继续，父级拿到 `partial_delivery` 后必须
+  换策略重试（`replaces_unit_id` 替代退役旧分支）或显式降级，不能藏失败。
   不同 Topic 有独立工作区和锁目录，互不影响。规划/审查等 read-only 阶段始终可并行。
 - **可见性与契约**：Unit 目录三分区 `private/`（永不对外）、`forward_out/`（summary +
   details）、`reverse_out/`（manifest + artifacts），父节点持有 `contracts/` 兄弟接口契约；
@@ -74,8 +84,11 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   升级到 v2 只精准刷新绑定旧版本的受影响分支；跨深度依赖支持 LCA 的
   `contracts/exports/<key>` 契约级提前发布（READY 即可提前消费）。
 - **动态预算**：`unit.dynamic_budget=true` 时 `max_total_units=0` 由 Topic 的真实
-  calls/tokens/时长推导；`max_depth=0` 不设固定树深。拆分要求至少 2 个可独立交付的
-  子目标，并检查剩余 Unit 预算。父等子、子等叔、叔等父都是等待边，创建时检查隐式环。
+  calls/tokens/时长推导；`max_depth=0` 不设固定树深。Macro 拆分要求至少 2 个
+  可独立交付的子目标；执行期动态委派允许剥离 1 个可隔离子问题。Planner 可见
+  预算信封，动态子 Unit `budget_share` 合计 ≤0.85，父级保留 ≥15% 整合/验证/返工。
+  就绪队列按下游解锁数、阶段、深度与创建序排序，不再纯前序。父等子、子等叔、
+  叔等父都是等待边，创建时检查隐式环。
 - **并发统一准入**：多 Topic / 同 Topic 多 Unit / 同 Unit 多 task 三层都问
   `runtime/capacity.system_slots`，最小占用单位是 agent 会话。设计上限 =
   `concurrency.system_budget_mb`（默认 4GB）÷ **实测会话峰值**（`admission`
@@ -118,6 +131,9 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 用户结果入口 | `scripts/flow.py`（`result` / `brief`）、`bin/agent-stack`（`result` / `brief`）、`apps/console.py` |
 | Quad 主循环 / C1/C2/E1/C3/C4/F1 | `flow/quad_runner.py` |
 | 拆分契约（purpose/deliverable/aspects/并行理由） | `flow/quad_decomposition.py` |
+| 自适应委派经济学 / 动态委派协议 | `flow/quad_delegation.py` |
+| typed Unit spec / handoff | `contracts/unit_spec.py`、`flow/quad_handoff.py` |
+| Unit 树深度审计与改造边界 | `docs/UNIT_TREE_REDESIGN_ZH.md`、`docs/adr/0005-adaptive-unit-delegation.md` |
 | 项目级工作区 / 写集锁 | `flow/workspace.py` |
 | 统一并发准入（CPU/内存/API/系统上限） | `runtime/capacity.py` |
 | 旧容器链 | `flow/unit_runner.py` |

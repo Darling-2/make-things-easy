@@ -1,5 +1,10 @@
 # 完善路线图
 
+> 更新（6.65.0，2026-12-18）：Unit 树自适应化——默认 solo/收益拆分、
+> 执行期动态委派、探索后 replan、typed spec/handoff、失败局部化与
+> 验绿才合入已落地；下一步不是新增闸门，而是带工具 planner、typed
+> ports 真校验、legacy 退役与同预算单 agent 对照基准。
+>
 > 更新（6.64.0，2026-12-17）：模糊目标 → 标准化交付——确定性任务书
 > （`contracts/brief.py` / `flow/task_brief.py`）贯穿 C1/C4/执行/C3/F1；
 > 确定性交付标准评分卡（`flow/delivery_standard.py`）在 F1 前拦截缺件/缺节/

@@ -1,0 +1,11 @@
+{
+  "hermes": {
+    "pyproject": "~/.hermes/hermes-agent/pyproject.toml",
+    "bin": "~/.hermes/hermes-agent/.hermes/bin/hermes",
+    "restart_units": [
+      "hermes-gateway",
+      "hermes-dashboard"
+    ],
+    "dashboard_url": "http://127.0.0.1:9119"
+  }
+}

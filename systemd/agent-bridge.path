@@ -1,0 +1,24 @@
+[Unit]
+Description=Agent 间消息投递（事件驱动，靠发信方敲门）
+After=hermes-gateway.service
+# 注意：这里没有定时器。
+
+[Path]
+# ⚠ inotify **不递归**：PathModified 只监听这个目录本身的**内容变化**
+# （新增/删除/改名直接子项），看不见 message_queue/<agent>/xxx.json 这种
+# 孙子文件。2026-11-02 实测过：往子目录写消息，本单元一次都没触发，
+# agent-bridge.service 的 journal 是全空的——投递层写好了却从没跑过。
+# PathUpdated= 与 PathNewGlob= 在这台机的 systemd 259 上直接被判非法单元。
+#
+# 所以触发靠"发信方敲门"：agent_communication.send_message() 写完消息后
+# 在本目录里**新建** .wake（直接子项，create 事件必然触发）。
+# 新增发信路径时必须走 send_message/broadcast，否则消息会静静躺在队列里。
+PathModified=%h/.hermes/autonomous/message_queue
+# 目录被整体替换时也能捕获
+PathChanged=%h/.hermes/autonomous/message_queue
+Unit=agent-bridge.service
+# 首次安装时队列目录还不存在；目录不在，监听就是个空壳
+MakeDirectory=true
+
+[Install]
+WantedBy=default.target

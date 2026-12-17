@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent 活动看板（实时显示每个 agent 在干什么）
+After=hermes-gateway.service
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+# 日志必须实时可见：stdout 是管道时 Python 默认按 4-8KB 块缓冲，
+# 实测推进器"8 分钟没有任何日志"其实是全部卡在缓冲区里没刷出来。
+WorkingDirectory=%h/agent-stack
+ExecStartPre=/usr/bin/sleep 10
+ExecStart=/usr/bin/python3 %h/agent-stack/scripts/agent-dashboard.py --port 9200 --bind 0.0.0.0
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-dashboard
+MemoryHigh=400M
+
+[Install]
+WantedBy=default.target

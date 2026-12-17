@@ -1,0 +1,551 @@
+"""Quad 拆分契约：C1 族内 task 分解、C4 族间 Unit 树覆盖。
+
+为什么单独一层
+--------------
+提示词决定“模型应该想什么”，这一层决定“什么才算一份完整的拆分声明”。
+语义判断（拆得对不对、覆盖够不够）仍由独立 Checker 负责；程序只检查
+声明之间是否自洽、可调度、可追溯：
+
+  · C4 细分必须同时给出 children（WBS 工作包）与 aspects（项目解剖覆盖矩阵）。
+    每个 aspect 要么由某个子单元认领，要么由父级集成关负责，要么已有证据
+    解决，要么明确不适用。这样树不是“随便列几个 goal”，而是能追溯到
+    现状 / 环境 / 工具 / 参考项目 / 实现 / 验证 / 交付。
+  · C1 必须把“还不掌握的事实”映射到 explorer task；同一阶段里写集不相交、
+    互不依赖的 task 若被串行化，必须写 serial_reason；声明并行必须真的
+    至少有两个可并行 task。
+
+本模块是纯函数：不读文件、不调用模型、不写状态。
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from agent_stack.core import workspace_paths as WP
+from agent_stack.flow.unit_tasks import (plan_parallelism,
+                                         MIN_VERIFY_TIMEOUT, MAX_VERIFY_TIMEOUT)
+
+#: 新生成计划的 schema 标记。旧版本落盘的 plan/decision 没有这个标记，
+#: 仍按旧契约调度（兼容运行中的 Topic）；新生成的必须满足本模块。
+TREE_SCHEMA = "decomposition_v2"
+MICRO_SCHEMA = "micro_plan_v2"
+
+#: 子 Unit 的工作性质。kind 不是阶段，而是“这一块交付什么”。
+CHILD_KINDS = frozenset({
+    "discover",     # 调研 / 侦察 / 对比
+    "environment",  # 运行、构建、部署环境与工具准备
+    "design",       # 架构、接口、数据形状设计
+    "build",        # 实现可交付产物
+    "verify",       # 独立验证 / 验收剧本
+    "integrate",    # 多来源集成
+    "deliver",      # 打包、文档、发布
+})
+
+#: 项目解剖面。C4 用它们回答“这棵树有没有漏掉项目成立所需的东西”。
+ASPECT_KINDS = frozenset({
+    "situation",     # 现状、已有实现、数据与约束
+    "environment",   # OS / 运行时 / 构建 / 部署环境
+    "toolchain",     # 工具、版本、安装与使用方式
+    "reference",     # 成熟项目 / 标准 / 竞品 / 许可证
+    "architecture",  # 组件、边界、数据流
+    "interface",     # 前后端 / 模块 / API 契约
+    "implementation",# 实现切片
+    "verification",  # 验收方式与证据责任方
+    "delivery",      # 打包、文档、交接
+    "constraint",    # 权限、合规、预算、人工决策
+})
+
+ASPECT_STATUSES = frozenset({
+    "covered_by_child",   # 由某个子 Unit 负责
+    "covered_by_parent",  # 由父级集成 / E1 / C3 负责
+    "resolved",           # 已有报告、文件、证据解决
+    "not_applicable",     # 与本目标无关，必须写理由
+})
+
+#: 只要树里有这些子单元，就必须交代“现状/环境/工具/参考”与“验证”。
+BUILD_CHILD_KINDS = frozenset({"build", "integrate", "deliver"})
+CONTEXT_ASPECTS = frozenset({"situation", "environment", "toolchain", "reference"})
+
+TASK_PURPOSES = frozenset({
+    "discover", "environment", "reference", "design",
+    "build", "verify", "integrate", "deliver",
+})
+EXPLORER_PURPOSES = frozenset({"discover", "environment", "reference", "design"})
+EXECUTOR_PURPOSES = frozenset({"environment", "build", "verify", "integrate", "deliver"})
+UNKNOWN_AREAS = frozenset({
+    "situation", "environment", "toolchain", "reference",
+    "architecture", "interface", "risk",
+})
+
+#: 规划 JSON 比一次判断大得多；默认 1500 会被截断，截断表现为“模型没给 JSON”。
+PLAN_MAX_TOKENS = 4096
+TREE_MAX_TOKENS = 4096
+
+#: “已解决 / 不适用 / 父级负责”不能只写一个词。低于这个长度视为没写。
+_MIN_REASON = 8
+
+#: 一次拆分的硬上限。预算会先限制 Unit 总数；这里防的是没有预算上限时
+#: 模型一次吐出几十个子节点，把树和上下文同时撑爆。
+MAX_CHILDREN = 12
+MAX_ASPECTS = 24
+
+#: 字段长度上限。超过就拒绝并让规划者收敛，不静默截断语义。
+MAX_GOAL = 800
+MAX_DELIVERABLE = 600
+MAX_ACCEPTANCE = 600
+MAX_QUESTION = 400
+MAX_EVIDENCE = 1200
+MAX_REASON = 1200
+MAX_UNKNOWN_QUESTION = 400
+MAX_TASK_DELIVERABLE = 600
+MAX_PARALLEL_REASON = 600
+
+#: 决策/计划的整体 JSON 上限。Checker 材料默认截断到 12000 字符；如果
+#: 决策本身就把预算吃光，覆盖矩阵会在检查者那里被截掉——这等于没交。
+MAX_TREE_JSON = 10000
+MAX_PLAN_JSON = 9000
+
+
+def tree_schema_active(decision: dict) -> bool:
+    return (isinstance(decision, dict)
+            and _text(decision.get("schema")).lower() == TREE_SCHEMA)
+
+
+def micro_schema_active(plan: dict) -> bool:
+    return (isinstance(plan, dict)
+            and _text(plan.get("schema")).lower() == MICRO_SCHEMA)
+
+
+def _text(value) -> str:
+    return str(value or "").strip()
+
+
+def _flag(value) -> bool:
+    """布尔读法：JSON true / 字符串 "true"/"1" 都算开。"""
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _unique_nonempty(rows: list[dict], key: str, label: str) -> tuple[list[str], list[str]]:
+    values: list[str] = []
+    problems: list[str] = []
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            problems.append(f"第 {i} 个{label}不是对象")
+            continue
+        value = _text(row.get(key))
+        if not value:
+            problems.append(f"第 {i} 个{label}缺 {key}")
+        elif value in values:
+            problems.append(f"{label} {key} 重复：{value}")
+        else:
+            values.append(value)
+    return values, problems
+
+
+def tree_problems(decision: dict, *, parent_goal: str = "",
+                  existing_unit_ids: set[str] | None = None,
+                  allowed_unit_ids: set[str] | None = None) -> list[str]:
+    """C4 细分决策的确定性契约。返回问题列表；空列表 = 结构上可落地。
+
+    只检查“声明是否完整、互相引用是否成立”；某个子目标是否真的必要、
+    aspect 是否覆盖充分，交给 C4 Checker 判断。
+
+    `existing_unit_ids`：本 Topic 已有的 Unit ID，用来拦子单元重名。
+    `allowed_unit_ids`：跨父级依赖允许引用的 Unit ID（不含祖先/失败/退役）。
+    传 None 表示没有上下文可查（纯单测），只检查同一批子节点之间的依赖。
+    """
+    if not tree_schema_active(decision):
+        return []
+    bad: list[str] = []
+    reason = _text(decision.get("reason"))
+    if not reason:
+        bad.append("C4 决策缺 reason：必须说明为什么拆 / 转执行 / 收尾")
+    elif len(reason) > MAX_REASON:
+        bad.append(f"C4 reason 超过 {MAX_REASON} 字符，请收敛成可执行的短句")
+    size = len(json.dumps(decision, ensure_ascii=False, sort_keys=True))
+    if size > MAX_TREE_JSON:
+        bad.append(f"C4 决策 JSON 超过 {MAX_TREE_JSON} 字符（当前 {size}）；"
+                   "长材料放文件，决策只保留结构化字段")
+    if not _flag(decision.get("subdivide")):
+        return bad
+
+    children = decision.get("children")
+    if not isinstance(children, list):
+        return bad + ["C4 细分决策的 children 必须是数组"]
+    if len(children) < 2:
+        bad.append("细分至少需要 2 个可独立交付的子目标；拒绝线性拆链")
+    if len(children) > MAX_CHILDREN:
+        bad.append(f"一次细分最多 {MAX_CHILDREN} 个子单元；更多目标请拆成两层")
+    existing = set(existing_unit_ids or ())
+    allowed = set(allowed_unit_ids or ())
+
+    names, name_problems = _unique_nonempty(children, "name", "子单元")
+    bad.extend(name_problems)
+    goals: list[str] = []
+    deliverables: dict[str, str] = {}
+    child_kinds: set[str] = set()
+    deps_by_child: dict[str, list[str]] = {}
+    own_refs: dict[str, set[str]] = {}
+    sibling_refs: set[str] = set(names)
+    for i, child in enumerate(children, 1):
+        if not isinstance(child, dict):
+            continue
+        label = _text(child.get("name")) or f"第 {i} 个子单元"
+        name = _text(child.get("name"))
+        if name and existing and name in existing:
+            bad.append(f"{label} 与已有 Unit ID 重名；子单元 name 必须唯一")
+        sibling_id = _text(child.get("unit_id"))
+        if sibling_id:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", sibling_id):
+                bad.append(f"{label} 的 unit_id 非法：{sibling_id!r}")
+            sibling_refs.add(sibling_id)
+        goal = _text(child.get("goal"))
+        if not goal:
+            bad.append(f"{label} 缺 goal")
+        elif len(goal) > MAX_GOAL:
+            bad.append(f"{label} 的 goal 超过 {MAX_GOAL} 字符，请收敛")
+        elif goal == _text(parent_goal):
+            bad.append(f"{label} 的 goal 与父目标完全相同，没有产生分解")
+        elif goal in goals:
+            bad.append(f"子目标重复：{goal}")
+        else:
+            goals.append(goal)
+        kind = _text(child.get("kind")).lower()
+        if kind not in CHILD_KINDS:
+            bad.append(f"{label} 的 kind={kind!r} 不在 {sorted(CHILD_KINDS)}")
+        else:
+            child_kinds.add(kind)
+        deliverable = _text(child.get("deliverable"))
+        if not deliverable:
+            bad.append(f"{label} 缺 deliverable（这一块最终可检查的产物）")
+        elif len(deliverable) > MAX_DELIVERABLE:
+            bad.append(f"{label} 的 deliverable 超过 {MAX_DELIVERABLE} 字符，请收敛")
+        acceptance = _text(child.get("acceptance"))
+        if not acceptance:
+            bad.append(f"{label} 缺 acceptance（可观察的验收方式）")
+        elif len(acceptance) > MAX_ACCEPTANCE:
+            bad.append(f"{label} 的 acceptance 超过 {MAX_ACCEPTANCE} 字符，请收敛")
+        raw_deps = child.get("depends_on")
+        if raw_deps is None:
+            deps = []
+        elif not isinstance(raw_deps, list):
+            bad.append(f"{label} 的 depends_on 必须是数组")
+            deps = []
+        else:
+            if len(raw_deps) > 16:
+                bad.append(f"{label} 的 depends_on 最多 16 项")
+            deps = []
+            for j, dep in enumerate(raw_deps, 1):
+                if not isinstance(dep, str):
+                    bad.append(f"{label} 的 depends_on 第 {j} 项必须是字符串")
+                    continue
+                dep = dep.strip()
+                if not dep:
+                    continue
+                if dep in deps:
+                    bad.append(f"{label} 的 depends_on 重复：{dep}")
+                else:
+                    deps.append(dep)
+        deps_by_child[name or label] = deps
+        own_refs[name or label] = {x for x in (name, sibling_id) if x}
+        constraints = child.get("constraints")
+        if constraints is not None and not isinstance(constraints, dict):
+            bad.append(f"{label} 的 constraints 必须是对象")
+        affinity = child.get("session_affinity")
+        if affinity is not None and not isinstance(affinity, str):
+            bad.append(f"{label} 的 session_affinity 必须是字符串")
+        if deliverable and kind in BUILD_CHILD_KINDS:
+            key = deliverable.replace("\\", "/").lower()
+            if key in deliverables:
+                bad.append(f"{label} 与 {deliverables[key]} 的 deliverable 相同：拆分重叠")
+            else:
+                deliverables[key] = label
+
+    # 依赖引用：只能指向同一批子节点（name/unit_id）或上下文允许的已有 Unit。
+    # 未知 ID、自依赖、依赖祖先/失败/退役都必须在规划期拦下，不能等到
+    # create_children 才硬失败。
+    for label, deps in deps_by_child.items():
+        for dep in deps:
+            if dep in (own_refs.get(label) or {label}):
+                bad.append(f"{label} 不允许自依赖")
+            elif (allowed_unit_ids is not None
+                  and dep not in sibling_refs and dep not in allowed):
+                bad.append(f"{label} 的依赖不存在或不可引用：{dep}")
+
+    # 兄弟依赖环：A 等 B、B 等 A。create_children 会做全图环检测，
+    # 但规划期发现可以带反馈重拆，而不是硬失败。
+    ref_to_child: dict[str, str] = {}
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        name = _text(child.get("name"))
+        if not name:
+            continue
+        ref_to_child[name] = name
+        sibling_id = _text(child.get("unit_id"))
+        if sibling_id:
+            ref_to_child[sibling_id] = name
+    graph = {label: [ref_to_child[d] for d in deps if d in ref_to_child]
+             for label, deps in deps_by_child.items()}
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _visit(node: str) -> None:
+        if node in visiting:
+            bad.append(f"子单元依赖成环：{node}")
+            return
+        if node in visited:
+            return
+        visiting.add(node)
+        for dep in graph.get(node, []):
+            _visit(dep)
+        visiting.remove(node)
+        visited.add(node)
+
+    for node in graph:
+        _visit(node)
+
+    aspects = decision.get("aspects")
+    if not isinstance(aspects, list) or not aspects:
+        return bad + ["C4 细分必须给出 aspects 覆盖矩阵（现状/环境/工具/参考/实现/验证…）"]
+    if len(aspects) > MAX_ASPECTS:
+        bad.append(f"aspects 最多 {MAX_ASPECTS} 项；覆盖矩阵要收敛，不是清单越长越好")
+
+    aspect_ids: set[str] = set()
+    aspect_kinds: set[str] = set()
+    owned: set[str] = set()
+    for i, aspect in enumerate(aspects, 1):
+        if not isinstance(aspect, dict):
+            bad.append(f"第 {i} 个 aspect 不是对象")
+            continue
+        aid = _text(aspect.get("id"))
+        label = aid or f"第 {i} 个 aspect"
+        if not aid:
+            bad.append(f"{label} 缺 id")
+        elif aid in aspect_ids:
+            bad.append(f"aspect id 重复：{aid}")
+        else:
+            aspect_ids.add(aid)
+        kind = _text(aspect.get("kind")).lower()
+        if kind not in ASPECT_KINDS:
+            bad.append(f"{label} 的 kind={kind!r} 不在项目解剖词表")
+        else:
+            aspect_kinds.add(kind)
+        question = _text(aspect.get("question"))
+        if not question:
+            bad.append(f"{label} 缺 question（这个方面要回答/准备什么）")
+        elif len(question) > MAX_QUESTION:
+            bad.append(f"{label} 的 question 超过 {MAX_QUESTION} 字符，请收敛")
+        status = _text(aspect.get("status")).lower()
+        if status not in ASPECT_STATUSES:
+            bad.append(f"{label} 的 status={status!r} 不在 {sorted(ASPECT_STATUSES)}")
+            continue
+        owner = _text(aspect.get("owner"))
+        evidence = _text(aspect.get("evidence"))
+        if len(evidence) > MAX_EVIDENCE:
+            bad.append(f"{label} 的 evidence 超过 {MAX_EVIDENCE} 字符，请收敛")
+        if status == "covered_by_child":
+            if not owner:
+                bad.append(f"{label} 标为 covered_by_child 但缺 owner")
+            elif owner not in names:
+                bad.append(f"{label} 的 owner={owner!r} 不是本次 children 的 name")
+            else:
+                owned.add(owner)
+        elif status == "covered_by_parent":
+            if len(evidence) < _MIN_REASON:
+                bad.append(f"{label} 标为 covered_by_parent 但没写清父级如何验收")
+        elif status == "resolved":
+            if len(evidence) < _MIN_REASON:
+                bad.append(f"{label} 标为 resolved 但没有可核对 evidence")
+        else:  # not_applicable
+            if len(evidence) < _MIN_REASON:
+                bad.append(f"{label} 标为 not_applicable 但没写理由")
+
+    if names:
+        orphans = [name for name in names if name not in owned]
+        if orphans:
+            bad.append(f"没有 aspect 认领的子单元：{orphans}（树上有孤儿分支）")
+
+    if child_kinds & BUILD_CHILD_KINDS:
+        if not aspect_kinds & CONTEXT_ASPECTS:
+            bad.append("要构建的树必须交代现状/环境/工具/参考项目之一"
+                       "（aspects 缺 context 面）")
+        verify = [a for a in aspects if isinstance(a, dict)
+                  and _text(a.get("kind")).lower() == "verification"]
+        if not verify:
+            bad.append("要构建的树必须交代 verification：由子单元、父级集成"
+                       "还是已有证据负责")
+        elif all(_text(a.get("status")).lower() == "not_applicable" for a in verify):
+            bad.append("构建类树的 verification 不能标 not_applicable："
+                       "至少要有验收责任方")
+    return bad
+
+
+def _independence_pairs(tasks: list[dict]) -> list[tuple[str, str]]:
+    """同一阶段内写集不相交、互不依赖的 task 对。"""
+    by_id = {task["id"]: task for task in tasks}
+    closures: dict[str, set[str]] = {}
+
+    def closure(task_id: str) -> set[str]:
+        if task_id in closures:
+            return closures[task_id]
+        seen: set[str] = set()
+        stack = list(by_id[task_id].get("depends_on") or [])
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in by_id:
+                continue
+            seen.add(cur)
+            stack.extend(by_id[cur].get("depends_on") or [])
+        closures[task_id] = seen
+        return seen
+
+    pairs: list[tuple[str, str]] = []
+    for i, left in enumerate(tasks):
+        for right in tasks[i + 1:]:
+            if left["kind"] != right["kind"]:
+                continue
+            if left["id"] in closure(right["id"]) or right["id"] in closure(left["id"]):
+                continue
+            if WP.write_sets_overlap(left.get("write_set") or [],
+                                     right.get("write_set") or []):
+                continue
+            pairs.append((left["id"], right["id"]))
+    return pairs
+
+
+def micro_problems(plan: dict, tasks: list[dict]) -> list[str]:
+    """C1 计划的结构契约。只在新 schema 的计划上启用。"""
+    if not micro_schema_active(plan):
+        return []
+    bad: list[str] = []
+    size = len(json.dumps(plan, ensure_ascii=False, sort_keys=True))
+    if size > MAX_PLAN_JSON:
+        bad.append(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；"
+                   "长材料放 write_set 文件，计划只保留结构化字段")
+    if "verify_timeout_s" in plan:
+        raw_timeout = plan.get("verify_timeout_s")
+        try:
+            timeout_value = int(raw_timeout)
+        except (TypeError, ValueError):
+            timeout_value = 0
+        if (isinstance(raw_timeout, bool)
+                or not MIN_VERIFY_TIMEOUT <= timeout_value <= MAX_VERIFY_TIMEOUT):
+            bad.append(f"verify_timeout_s 必须是 {MIN_VERIFY_TIMEOUT}.."
+                       f"{MAX_VERIFY_TIMEOUT} 的整数")
+    by_id = {task["id"]: task for task in tasks}
+
+    for task in tasks:
+        tid = task["id"]
+        purpose = _text(task.get("purpose")).lower()
+        allowed = EXPLORER_PURPOSES if task["kind"] == "explorer" else EXECUTOR_PURPOSES
+        if purpose not in TASK_PURPOSES:
+            bad.append(f"{tid} 缺 purpose（{sorted(TASK_PURPOSES)}）")
+        elif purpose not in allowed:
+            bad.append(f"{tid} 的 purpose={purpose!r} 与 kind={task['kind']} 不匹配")
+        deliverable = _text(task.get("deliverable"))
+        if not deliverable:
+            bad.append(f"{tid} 缺 deliverable（本 task 最终可检查的产物）")
+        elif len(deliverable) > MAX_TASK_DELIVERABLE:
+            bad.append(f"{tid} 的 deliverable 超过 {MAX_TASK_DELIVERABLE} 字符，请收敛")
+        if not task.get("write_set"):
+            bad.append(f"{tid} 缺 write_set（交付/证据必须落盘才能进 manifest）")
+        if task["kind"] == "executor":
+            from agent_stack.flow import plan_check as PC
+            given = [str(c).strip() for c in (task.get("verify_commands") or [])
+                     if str(c).strip()]
+            if not given:
+                bad.append(f"{tid} 缺 verify_commands（executor 必须声明至少一条"
+                           "可执行、能失败的验收命令；不能只靠执行者自述）")
+            else:
+                # 非空只是形状。恒真命令（echo/true/`|| echo` 兜底）、占位 URL、
+                # 语法坏掉的 python -c 都不能作为验收证据；Quad 路径不过
+                # ensure_verify，这里是唯一的确定性拦截点。
+                for c in given:
+                    why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
+                           or PC._malformed_verify(c))
+                    if why:
+                        bad.append(f"{tid} 的 verify_commands 有一条无效命令"
+                                   f"（{why}）：{c[:80]!r}；要能失败、非占位、"
+                                   "语法可解析的验收命令")
+
+    unknowns = plan.get("unknowns")
+    if unknowns is not None:
+        if not isinstance(unknowns, list):
+            bad.append("unknowns 必须是数组")
+        else:
+            if len(unknowns) > 24:
+                bad.append("unknowns 最多 24 项；先收敛到会阻断实现的关键未知")
+            seen: set[str] = set()
+            for i, item in enumerate(unknowns, 1):
+                if not isinstance(item, dict):
+                    bad.append(f"第 {i} 个未知项不是对象")
+                    continue
+                uid = _text(item.get("id")) or f"u{i}"
+                if uid in seen:
+                    bad.append(f"未知项 id 重复：{uid}")
+                seen.add(uid)
+                question = _text(item.get("question"))
+                if not question:
+                    bad.append(f"未知项 {uid} 缺 question")
+                elif len(question) > MAX_UNKNOWN_QUESTION:
+                    bad.append(f"未知项 {uid} 的 question 超过 {MAX_UNKNOWN_QUESTION} 字符")
+                area = _text(item.get("area")).lower()
+                if area and area not in UNKNOWN_AREAS:
+                    bad.append(f"未知项 {uid} 的 area={area!r} 不在词表")
+                probe = _text(item.get("resolved_by"))
+                if probe:
+                    target = by_id.get(probe)
+                    if target is None:
+                        bad.append(f"未知项 {uid} 的 resolved_by={probe!r} 不是本计划的 task")
+                    elif target["kind"] != "explorer":
+                        bad.append(f"未知项 {uid} 必须由 explorer task 查明；{probe} 是 executor")
+                elif not any(t["kind"] == "explorer" for t in tasks):
+                    bad.append(f"未知项 {uid} 没有安排探索 task；"
+                               "当前计划里也没有 explorer，等于带着未验证假设开工")
+                else:
+                    bad.append(f"未知项 {uid} 没有安排探索 task；"
+                               "把 resolved_by 指向本计划里的 explorer task")
+
+    enabled, _cap = plan_parallelism(plan)
+    parallel_cfg = plan.get("parallelism")
+    parallel_cfg = parallel_cfg if isinstance(parallel_cfg, dict) else {}
+    raw_cap = plan.get("max_parallel", parallel_cfg.get("max", 1))
+    try:
+        cap_value = int(raw_cap)
+    except (TypeError, ValueError):
+        cap_value = 0
+    pairs = _independence_pairs(tasks)
+    if enabled:
+        if isinstance(raw_cap, bool) or not 1 <= cap_value <= 8:
+            bad.append("max_parallel 必须是 1..8 的整数")
+        elif cap_value < 2:
+            bad.append("parallel_enabled=true 但 max_parallel<2")
+        parallel_reason = _text(plan.get("parallel_reason"))
+        if not parallel_reason:
+            bad.append("声明并行但缺 parallel_reason：写清哪两个 task 真正可并行、收益是什么")
+        elif len(parallel_reason) > MAX_PARALLEL_REASON:
+            bad.append(f"parallel_reason 超过 {MAX_PARALLEL_REASON} 字符，请收敛")
+        marked = [(a, b) for a, b in pairs
+                  if by_id[a].get("parallel") and by_id[b].get("parallel")]
+        if not marked:
+            bad.append("声明并行但没有两个写集不相交、互不依赖且标记 parallel 的 task")
+    elif pairs:
+        serial_reason = _text(plan.get("serial_reason"))
+        if not serial_reason:
+            bad.append("存在可并行的 task，但没有 serial_reason；不要无理由串行，"
+                       f"例如：{pairs[:3]}")
+        elif len(serial_reason) > MAX_PARALLEL_REASON:
+            bad.append(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符，请收敛")
+    return bad
+
+
+__all__ = [
+    "TREE_SCHEMA", "MICRO_SCHEMA", "CHILD_KINDS", "ASPECT_KINDS",
+    "ASPECT_STATUSES", "TASK_PURPOSES", "EXPLORER_PURPOSES",
+    "EXECUTOR_PURPOSES", "UNKNOWN_AREAS", "PLAN_MAX_TOKENS", "TREE_MAX_TOKENS",
+    "MAX_CHILDREN", "MAX_ASPECTS", "MAX_TREE_JSON", "MAX_PLAN_JSON",
+    "tree_schema_active", "micro_schema_active", "tree_problems", "micro_problems",
+]

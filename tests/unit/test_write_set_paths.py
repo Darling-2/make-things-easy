@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Directory-aware write_set semantics across planning, locks, git and aggregation."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_stack.contracts.unit import QuadPhase
+from agent_stack.flow import plan_check as PC
+from agent_stack.flow import quad_decomposition as QD
+from agent_stack.flow import unit_tasks as UT
+from agent_stack.flow import workspace as WS
+
+
+def _task(tid: str, writes: list[str], *, kind: str = "executor") -> dict:
+    return {"id": tid, "kind": kind, "goal": tid, "depends_on": [],
+            "write_set": writes, "parallel": True}
+
+
+class WriteSetPathTests(unittest.TestCase):
+    def test_normalization_and_path_containment_are_component_based(self):
+        from agent_stack.core import workspace_paths as WP
+
+        self.assertEqual(WP.normalize_write_path("./docs\\guide.md"), "docs/guide.md")
+        self.assertEqual(WP.normalize_write_path("docs//nested/./a.py"),
+                         "docs/nested/a.py")
+        self.assertTrue(WP.path_contains("src", "src/a.py"))
+        self.assertTrue(WP.path_contains("src/", "src/sub/dir"))
+        self.assertTrue(WP.paths_overlap("./src", "src\\a.py"))
+        self.assertTrue(WP.paths_overlap("src/a.py", "src"))
+        self.assertFalse(WP.paths_overlap("docs", "docs2/a.md"))
+        self.assertFalse(WP.paths_overlap("src/a.py", "src2/a.py"))
+        self.assertFalse(PC.write_set_intersect(["docs"], ["./docs2\\a.md"]))
+        self.assertTrue(PC.write_set_intersect(["src"], ["src/a.py"]))
+
+    def test_absolute_parent_and_empty_paths_fail_closed(self):
+        from agent_stack.core import workspace_paths as WP
+
+        bad = ["/etc/passwd", "//server/share/x", r"C:\Windows\system.ini",
+               "C:relative.ini", "../escape", "src/../../escape",
+               "src/../escape", "", ".", "./"]
+        for raw in bad:
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    WP.normalize_write_path(raw)
+        with tempfile.TemporaryDirectory(prefix="write-set-invalid-") as tmp:
+            with self.assertRaises(ValueError):
+                with WS.project_write_lock(Path(tmp) / "ws", ["../escape"]):
+                    pass
+
+        good = {"id": "p1", "role": "executor", "part": "p1",
+                "write_set": ["./docs\\a.md"],
+                "verify_commands": ["test -s docs/a.md"]}
+        self.assertNotIn("p1", PC.check_plan([good]))
+        for raw in (r"C:\outside\a.py", "../escape", ""):
+            bad_task = {**good, "write_set": [raw]}
+            self.assertIn("p1", PC.check_plan([bad_task]), raw)
+
+    def test_ready_wave_and_quad_independence_use_containment(self):
+        rows = [_task("dir", ["src"]), _task("child", ["./src\\a.py"]),
+                _task("near", ["docs2"])]
+        wave = UT.ready_wave(rows, kind="executor", completed=set(),
+                             parallel_enabled=True, max_parallel=4)
+        self.assertEqual([t["id"] for t in wave], ["dir", "near"])
+
+        reverse = [_task("child", ["src/a.py"]), _task("dir", ["src"]),
+                   _task("near", ["src2"])]
+        wave = UT.ready_wave(reverse, kind="executor", completed=set(),
+                             parallel_enabled=True, max_parallel=4)
+        self.assertEqual([t["id"] for t in wave], ["child", "near"])
+
+        pairs = QD._independence_pairs(rows)
+        self.assertNotIn(("dir", "child"), pairs)
+        self.assertIn(("dir", "near"), pairs)
+        self.assertIn(("child", "near"), pairs)
+
+    def test_normalize_plan_accepts_dot_slash_and_rejects_windows_absolute(self):
+        plan = {"tasks": [
+            {**_task("research", ["research.md"], kind="explorer"),
+             "purpose": "discover", "deliverable": "research"},
+            {**_task("build", ["./src\\a.py"]),
+             "purpose": "build", "deliverable": "a.py"},
+        ]}
+        tasks = UT.normalize_plan(plan)
+        self.assertEqual(tasks[1]["write_set"], ["src/a.py"])
+        bad = json.loads(json.dumps(plan))
+        bad["tasks"][1]["write_set"] = [r"C:\outside\a.py"]
+        with self.assertRaises(UT.TaskPlanError):
+            UT.normalize_plan(bad)
+
+
+class WorkspaceWriteLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="write-set-lock-")
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name) / "topic" / "workspace"
+
+    def test_nested_write_sets_serialize_in_both_orders(self):
+        for first_paths, second_paths in ((["src"], ["./src\\a.py"]),
+                                          (["src/a.py"], ["src"])):
+            with self.subTest(first=first_paths, second=second_paths):
+                first_entered = threading.Event()
+                release_first = threading.Event()
+                second_entered = threading.Event()
+                errors = []
+
+                def first():
+                    try:
+                        with WS.project_write_lock(self.ws, first_paths):
+                            first_entered.set()
+                            self.assertTrue(release_first.wait(3))
+                    except BaseException as exc:  # pragma: no cover - assertion relay
+                        errors.append(exc)
+                        first_entered.set()
+
+                def second():
+                    try:
+                        with WS.project_write_lock(self.ws, second_paths):
+                            second_entered.set()
+                    except BaseException as exc:  # pragma: no cover - assertion relay
+                        errors.append(exc)
+                        second_entered.set()
+
+                t1 = threading.Thread(target=first, daemon=True)
+                t2 = threading.Thread(target=second, daemon=True)
+                t1.start()
+                self.assertTrue(first_entered.wait(3))
+                t2.start()
+                nested_overlap = second_entered.wait(0.15)
+                release_first.set()
+                t1.join(5)
+                t2.join(5)
+                self.assertFalse(nested_overlap,
+                                 "nested write sets entered concurrently")
+                self.assertFalse(t1.is_alive() or t2.is_alive())
+                self.assertEqual(errors, [])
+                self.assertTrue(second_entered.is_set())
+
+    def test_similar_prefix_but_disjoint_write_sets_run_in_parallel(self):
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def hold(path):
+            try:
+                with WS.project_write_lock(self.ws, [path]):
+                    barrier.wait(timeout=3)
+            except BaseException as exc:  # pragma: no cover - assertion relay
+                errors.append(exc)
+
+        threads = [threading.Thread(target=hold, args=(path,), daemon=True)
+                   for path in ("docs", "docs2/a.md")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(6)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+
+
+class DirectoryCommitTests(unittest.TestCase):
+    def test_stray_check_and_real_git_commit_cover_directory_children(self):
+        with tempfile.TemporaryDirectory(prefix="write-set-git-") as tmp:
+            ws = Path(tmp)
+            WS.ensure_git(ws)
+            (ws / "docs" / "nested").mkdir(parents=True)
+            (ws / "docs" / "guide.md").write_text("guide\n", encoding="utf-8")
+            (ws / "docs" / "nested" / "new.md").write_text("new\n", encoding="utf-8")
+            (ws / "docs2").mkdir()
+            (ws / "docs2" / "outside.md").write_text("outside\n", encoding="utf-8")
+
+            changed = WS.changed_files(ws)
+            self.assertEqual(WS.stray_files(changed, ["./docs"]), ["docs2/outside.md"])
+            ok, detail = WS.commit_paths(ws, ["docs"], {"goal": "docs"})
+            self.assertTrue(ok, detail)
+            committed = subprocess.run(
+                ["git", "show", "--pretty=format:", "--name-only", "HEAD"],
+                cwd=ws, capture_output=True, text=True, check=True).stdout.split()
+            self.assertEqual(sorted(committed),
+                             ["docs/guide.md", "docs/nested/new.md"])
+            self.assertTrue((ws / "docs2" / "outside.md").is_file())
+            self.assertIn("docs2/outside.md", WS.changed_files(ws))
+
+            (ws / "docs" / "later.txt").write_text("later\n", encoding="utf-8")
+            ok, detail = WS.commit_paths(ws, ["docs/"], {"goal": "later"})
+            self.assertTrue(ok, detail)
+            head_files = subprocess.run(
+                ["git", "show", "--pretty=format:", "--name-only", "HEAD"],
+                cwd=ws, capture_output=True, text=True, check=True).stdout.split()
+            self.assertEqual(head_files, ["docs/later.txt"])
+            ok, detail = WS.commit_paths(ws, ["docs"], {"goal": "idempotent"})
+            self.assertTrue(ok, detail)
+            self.assertIn("无需新提交", detail)
+
+    def test_commit_rejects_parent_escape(self):
+        with tempfile.TemporaryDirectory(prefix="write-set-git-bad-") as tmp:
+            ws = Path(tmp)
+            WS.ensure_git(ws)
+            with self.assertRaises(ValueError):
+                WS.commit_paths(ws, ["../outside"], {"goal": "bad"})
+
+
+class DirectoryAggregationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="write-set-agg-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.env = patch.dict(os.environ, {
+            "AGENT_STACK_HOME": str(self.home),
+            "AGENT_STACK_TOPICS": str(self.home / "topics"),
+            "AGENT_STACK_LIFE_DIR": str(self.home / "life"),
+            "AGENT_STACK_WORKTREES": str(self.home / "worktrees"),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.store.topic import TopicStore, tag_for
+        self.store = TopicStore(self.home / "topics")
+        self.qs = QuadStore
+        self.name = "directory-aggregation"
+        self.store.create(self.name, "directory artifacts", tag_for("human"))
+        self.store.set_phase(self.name, "received", engine_version="quad_step_v1",
+                             unit_id="root", root_topic_id="root")
+        qs = QuadStore(self.store, self.name)
+        qs.init_root("root", "directory artifacts", {})
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        qs.transition("root", QuadPhase.EXECUTING.value)
+        self.u = qs.transition("root", QuadPhase.AGGREGATING.value)
+        self.node = self.store.dir(self.name) / "nodes" / "root"
+        self.wt = WS.ensure_project_workspace(self.name)
+
+    def _plan(self, write_set):
+        plan = {"mode": "aggregating", "tasks": [
+            {"id": "research", "kind": "explorer", "purpose": "discover",
+             "goal": "research", "deliverable": "research.md",
+             "write_set": ["research.md"], "verify_commands": []},
+            {"id": "docs", "kind": "executor", "purpose": "build",
+             "goal": "docs", "deliverable": "docs",
+             "write_set": write_set, "verify_commands": []},
+        ]}
+        (self.node / "phase1_plan.json").write_text(
+            json.dumps(plan), encoding="utf-8")
+
+    def _run_aggregation(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx = QR.QuadContext(topics=self.store, topic=self.name, root_id="root",
+                             llm=None, session=None, checker=None)
+        with patch.object(QR, "_run_session", return_value=("draft", "m")), \
+                patch.object(QR, "_check", return_value=({}, True, False)):
+            QR._aggregating(ctx, self.qs(self.store, self.name).load("root"))
+
+    def test_aggregation_expands_directory_and_hashes_real_files(self):
+        self._plan(["./docs\\"])
+        (self.wt / "docs" / "nested").mkdir(parents=True)
+        payloads = {"docs/a.txt": b"a\n",
+                    "docs/nested/b.md": b"b\n"}
+        for rel, data in payloads.items():
+            path = self.wt / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        self._run_aggregation()
+        agg = self.node / "phase3_aggregated"
+        manifest = json.loads((agg / "manifest.json").read_text(encoding="utf-8"))
+        rows = {row["path"]: row for row in manifest["files"]}
+        self.assertEqual(set(rows), set(payloads))
+        for rel, data in payloads.items():
+            self.assertEqual(rows[rel]["bytes"], len(data))
+            self.assertEqual(rows[rel]["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual((agg / rel).read_bytes(), data)
+
+    def test_directory_symlink_escape_is_rejected(self):
+        self._plan(["docs"])
+        (self.wt / "docs").mkdir()
+        outside = self.home / "outside-secret.txt"
+        outside.write_text("HOST-SECRET", encoding="utf-8")
+        try:
+            (self.wt / "docs" / "aaa-link").symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"当前 Windows 环境不能创建符号链接：{exc}")
+        with self.assertRaisesRegex(ValueError, "export_"):
+            self._run_aggregation()
+        self.assertFalse(any(
+            path.is_file() and path.read_bytes() == b"HOST-SECRET"
+            for path in (self.node / "phase3_aggregated").rglob("*")))
+
+
+if __name__ == "__main__":
+    unittest.main()

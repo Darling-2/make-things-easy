@@ -1,0 +1,2052 @@
+#!/usr/bin/env bash
+# agent-stack — 多智能体系统入口
+#
+# 设计：本命令不替换 hermes。普通 `hermes` 保持原样可用；
+# 想用多智能体复杂系统时才进这里。所有定制通过 ~/agent-stack 管理，
+# Hermes 升级后跑一次 `agent-stack install` 即可恢复。
+set -uo pipefail
+
+STACK="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}"
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
+DASH_PORT=9119
+
+c_dim=$'\033[2m'; c_b=$'\033[1m'; c_g=$'\033[32m'; c_y=$'\033[33m'; c_r=$'\033[31m'; c_0=$'\033[0m'
+if [ ! -t 1 ]; then c_dim=""; c_b=""; c_g=""; c_y=""; c_r=""; c_0=""; fi
+
+hr() { printf '%s\n' "${c_dim}────────────────────────────────────────────────────────${c_0}"; }
+hdr() { printf '\n%s%s%s\n' "$c_b" "$*" "$c_0"; }
+ok() { printf '  %s✓%s %s\n' "$c_g" "$c_0" "$*"; }
+warn() { printf '  %s!%s %s\n' "$c_y" "$c_0" "$*"; }
+bad() { printf '  %s✗%s %s\n' "$c_r" "$c_0" "$*"; }
+
+# `systemctl --user` 要先有 XDG_RUNTIME_DIR 和总线地址。非登录 shell 里
+# （cron、functest、不带 -t 的 ssh、CI）这两个常常是空的，systemctl 根本连不上。
+# 原来写的是 `systemctl --user is-active "$1" 2>/dev/null || echo inactive`：
+# 连不上 → 报 "inactive" → doctor 在六个单元全活的时候报红。
+# 自检说假话比没有自检更糟，它训练人去忽略红叉。现在分不清就说"查不到"。
+svc_state() {
+  local u="$1" s=""
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] ||
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+  s="$(systemctl --user is-active "$u" 2>/dev/null)"
+  case "$s" in
+    active|inactive|activating|deactivating|failed) printf '%s\n' "$s" ;;
+    "") printf 'unknown\n' ;;
+    *) printf '%s\n' "$s" ;;
+  esac
+}
+sys_state() { systemctl is-active "$1" 2>/dev/null || echo inactive; }
+# 急停标记：自主循环的 conductor 启动时会看它，有就立刻正常退出（不工作）。
+# 所有"服务没起来"的判断都必须先问这一句，否则急停期间 status/doctor 会
+# 把**按设计停着**的服务报成红叉——那会让人以为系统坏了，从而去"修"它。
+halted() { [ -f "$HOME/life/HALTED" ]; }
+
+# ── 推进器"现在该谁开车"：唯一判定住在 src/agent_stack/ops/engine.py ──
+#
+# CLI 这里只负责**问**，不负责决定。以前这几个名字是直接写在 shell 里的
+# （`agent-conductor.service` 出现在 halt/resume/doctor/conductor 六处），
+# 于是 `switch flow` 之后 status 还在盯 conductor、halt 停不掉真正在跑的那个、
+# doctor 报"推进器没启用"而 v3 跑得好好的。两份事实源迟早分叉，而分叉的表现
+# 是**命令说停了其实没停**。
+#
+# 兜底值 `engine.DEFAULT_ENGINE` 同一个数：
+# 只在 `import agent_stack` 本身失败时才走到这里，那一刻整个仓库已经不可用，
+# 停着不动作比"报一个错的单元名"安全。
+_engine_q() {
+  # 追加而不是覆盖 PYTHONPATH：顶上已经导出了 $STACK/src，这里再钉一次是
+  # 给"从别的目录、别的环境调进来"的情况兜底；直接赋值会把别人加的路径抹掉。
+  PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}" python3 -c "$1" 2>/dev/null
+}
+loop_unit()    { _engine_q 'from agent_stack.ops import engine as EN; print(EN.loop_unit())'      || echo agent-flow.service; }
+loop_engine()   { _engine_q 'from agent_stack.ops import engine as EN; print(EN.resolve()["engine"])'; }
+loop_has_bus()  { _engine_q 'from agent_stack.ops import engine as EN; print(EN.has_bus())'; }
+loop_engines()  { _engine_q 'from agent_stack.ops import engine as EN; print(" ".join(EN.ENGINE_UNITS))'; }
+loop_persona() { _engine_q 'from agent_stack.ops import engine as EN; print(EN.persona_for(EN.loop_unit()))' || echo flow; }
+loop_state()   { _engine_q 'from agent_stack.ops import engine as EN; print(EN.state_file())'     || echo "$HOME/life/flow.json"; }
+# 所有推进器单元（不停"该开的那个"，而是**在跑的都停**：急停时如果双跑，
+# 只停一个等于没停）。
+loop_units_all() { _engine_q 'from agent_stack.ops import engine as EN
+print(" ".join(EN.LOOP_UNITS))' || echo agent-flow.service; }
+# 租约现在真的在谁手里（"意图"与"事实"分叉时只有这个说得清）
+loop_holder()  { _engine_q 'from agent_stack.ops import engine as EN
+d = EN.holder()
+print("%s pid=%s 自 %s" % (d.get("loop") or "?", d.get("pid") or "?", d.get("at") or "?") if d else "没人占着")'; }
+# resolve 的降级原因（双跑/两个都启用/没总线）。空串 = 判定是干净的。
+loop_why()     { _engine_q 'from agent_stack.ops import engine as EN
+r = EN.resolve()
+print(r["why"] if r["degraded"] else "")'; }
+# 看门狗（监督者）的单元名。它也"知道该谁开车"，所以这个名字同样只许住在
+# engine.py —— CLI 问，不写死。
+loop_watchdog() { local u; u="$(_engine_q 'from agent_stack.ops import engine as EN; print(EN.WATCHDOG_UNIT)')"; echo "${u:-agent-supervisor.service}"; }
+# 某个正在跑的服务，是不是**起来之后代码又被改过**（部署 ≠ 生效）。
+# 单元名走环境变量而不是拼进 Python 源码：拼进去就没法检查"CLI 里不许出现
+# 单元名"这条规矩了，而且今天的答案来自 engine，明天就可能来自参数。
+# 输出 `状态<TAB>一句话`；问不出来输出空串。
+loop_stale() {
+  AGENT_STACK_UNIT="$1" _engine_q 'import os
+from agent_stack.ops import engine as EN
+r = EN.running_stale(os.environ["AGENT_STACK_UNIT"])
+print("%s\t%s" % (r["state"], r["msg"]))'
+}
+# 该被问一句"你跑的是不是当前代码"的那些常驻单元（推进器 / 看门狗 /
+# 入口在外面但 import 我们代码的那些）。名单住在 `engine.resident_units()`，
+# 不在这里写死：单元名的唯一事实源是 engine，shell 只负责问——写死过一次，
+# 代价是 `switch` 之后 status 还盯着上一任；而只问 `LOADED_UNITS` 过一次，
+# 代价是改了 `src/` 之后 doctor 对着跑旧代码的推进器打全绿。
+resident_stale() {
+  _engine_q 'from agent_stack.ops import engine as EN
+for u in EN.resident_units():
+    r = EN.running_stale(u)
+    print("%s\t%s\t%s" % (u, r["state"], r["msg"]))'
+}
+# 打一行看门狗新旧（先 watchdog_probe 填好 WD_*）。返回 0 = 跑的是旧代码。
+watchdog_say() {
+  local short; short="$(basename "${WD_UNIT:-?}" .service)"
+  case "${WD_STATE:-}" in
+    stale)   warn "看门狗 $short 跑的是**旧代码**：$WD_MSG"; return 0 ;;
+    current) printf '  看门狗: %s 跑的是当前代码\n' "$short" ;;
+    stopped) printf '  看门狗: %s 没有主进程（推进器退出时没人负责拉起）\n' "$short" ;;
+    unknown) printf '  看门狗: %s 新旧无从判定：%s\n' "$short" "$WD_MSG" ;;
+    *)       printf '  看门狗: %s 问不出来（agent_stack 不可导入？见 agent-stack doctor）\n' "$short" ;;
+  esac
+  return 1
+}
+watchdog_probe() { WD_UNIT="$(loop_watchdog)"; WD_STATE=""; WD_MSG=""
+  IFS=$'\t' read -r WD_STATE WD_MSG <<<"$(loop_stale "$WD_UNIT")"; }
+
+# ─────────────────────────── status ───────────────────────────
+cmd_report() {
+  # 长时间运行后的复盘：一轮看完"它干了什么、身体怎么样、有没有变好"。
+  local days="${1:-1}"
+  echo
+  echo "═══ 自主运行复盘（最近 ${days} 天）═══"
+  echo
+  echo "── 它做了什么 ──"
+  python3 "$STACK/scripts/metrics.py" --days "$days" 2>/dev/null | sed -n '2,12p'
+  echo
+  echo "── 身体怎么样 ──"
+  python3 "$STACK/scripts/health.py" --digest "$days" 2>/dev/null | sed -n '3,12p'
+  echo
+  echo "── 最近 5 轮的结论 ──"
+  python3 - "$days" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timedelta
+days = int(sys.argv[1])
+cut = datetime.now() - timedelta(days=days)
+rows = []
+for f in sorted((pathlib.Path.home()/'life'/'archive').glob('*.jsonl')):
+    for line in f.read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            r = json.loads(line)
+            if datetime.strptime(r.get('ts',''), '%Y-%m-%d %H:%M:%S') >= cut:
+                rows.append(r)
+        except Exception:
+            pass
+if not rows:
+    print("  （还没有记录）")
+for r in rows[-5:]:
+    mark = "✓ 已落地" if r.get('integrated') else "·"
+    print(f"  {mark} {r.get('ts','')[5:16]}  {str(r.get('verdict')):<7} {(r.get('problem') or '')[:44]}")
+PY
+  echo
+  echo "── 下次定时 ──"
+  # 推进器是常驻会话，不是定时器——显示它的进度而不是下次触发时间
+  _cd_state="$(loop_state)"
+  if [ -f "$_cd_state" ]; then
+    python3 - "$_cd_state" "$(loop_persona)" <<'PY' 2>/dev/null | sed 's/^/  /'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(f"推进器（{sys.argv[2]}）：已完成 {d.get('done', 0)} 件，"
+      f"连续失败 {d.get('fails', 0)}，最近一步 {d.get('stage', '?')}")
+PY
+    _w="$(loop_why)"; [ -n "$_w" ] && printf '  ⚠ %s\n' "$_w"
+  fi
+  python3 "$STACK/scripts/due.py" status 2>/dev/null | sed -n '1,6p' | sed 's/^/  /'
+  echo
+}
+
+cmd_health() {
+  # 长期健康档案：只记录不动作。--digest N 看最近 N 天汇总。
+  # 裸数字当成天数：`agent-stack health 3` 和 `health --digest 3` 等价。
+  if [ "$#" -eq 0 ]; then
+    python3 "$STACK/scripts/health.py" --digest 7
+  elif [ "$#" -eq 1 ] && printf '%s' "$1" | grep -qE '^[0-9]+$'; then
+    python3 "$STACK/scripts/health.py" --digest "$1"
+  else
+    python3 "$STACK/scripts/health.py" "$@"
+  fi
+}
+
+cmd_status() {
+  hdr "服务"
+  local all_ok=1
+  if halted; then
+    warn "系统处于急停状态（$HOME/life/HALTED）——自主循环按设计停着，不是故障"
+    echo "      恢复：agent-stack resume"
+  fi
+  # agent-task-runtime 已停用（旧版 Hermes 任务运行时，激活白名单只放 2026-10-19
+  # 的两个任务，队列常年为空）。单元文件保留，需要时 enable 即可。
+  for u in hermes-gateway hermes-dashboard bot-desktop bot-x11vnc bot-novnc; do
+    local s; s="$(svc_state "$u")"
+    if [ "$s" = "active" ]; then ok "$(printf '%-20s %s' "$u" "$s")"; else bad "$(printf '%-20s %s' "$u" "$s")"; all_ok=0; fi
+  done
+  # 事件驱动：path unit 在监听就算正常，不需要常驻进程
+  local p; p="$(svc_state agent-bridge.path)"
+  if [ "$p" = "active" ]; then
+    ok "$(printf '%-20s %s' agent-bridge.path 'active (inotify 监听中)')"
+  elif halted; then
+    warn "$(printf '%-20s %s' agent-bridge.path '急停中（按设计停着）')"
+  else
+    bad "$(printf '%-20s %s' agent-bridge.path "$p")"; all_ok=0
+  fi
+  # 常驻推进器与监督者：定时器退役后，这两个才是"自主循环在不在跑"的答案。
+  #
+  # 两个推进器单元**都列**并标出该谁开：只列"该开的那个"的话，双跑在 status
+  # 上长得和正常一模一样（备用那个压根不显示），而双跑是这套系统里最贵的故障。
+  # 名单从 `ops/engine.py` 问，不在这里抄一份。
+  local _want="$(loop_unit)" _loops _holder _why
+  _loops="$(_engine_q 'from agent_stack.ops import engine as EN
+print(" ".join(u.removesuffix(".service") for u in EN.LOOP_UNITS))')"
+  for u in ${_loops:-agent-flow} agent-supervisor; do
+    local c; c="$(svc_state "$u.service")"
+    local is_loop=0
+    case " $_loops " in *" $u "*) is_loop=1 ;; esac
+    if [ "$is_loop" = 1 ] && [ "$u.service" != "$_want" ]; then
+      # 备用引擎：停着才是对的，所以它 inactive 不算红叉；active 就是双跑。
+      if [ "$c" = "active" ]; then
+        bad "$(printf '%-26s %s' "$u（备用）" 'active —— 两个推进器同在跑')"; all_ok=0
+      else
+        ok "$(printf '%-26s %s' "$u（备用）" "$c")"
+      fi
+      continue
+    fi
+    local label="$u"
+    [ "$is_loop" = 1 ] && label="$u（该它开）"
+    if [ "$c" = "active" ]; then
+      ok "$(printf '%-26s %s' "$label" "$c")"
+    elif halted; then
+      warn "$(printf '%-26s %s' "$label" '急停中（按设计停着）')"
+    else
+      bad "$(printf '%-26s %s' "$label" "$c")"; all_ok=0
+    fi
+  done
+  echo "      租约（谁真的在推 topic）：$(loop_holder)"
+  _why="$(loop_why)"
+  [ -n "$_why" ] && warn "推进器判定降级：$_why"
+  # 定时 RSI 已停用，改由任务完成事件触发
+  if [ "$(svc_state agent-rsi-loop)" = "active" ]; then
+    warn "$(printf '%-20s %s' agent-rsi-loop 'active（旧定时模式仍在跑，建议停用）')"
+  else
+    ok "$(printf '%-20s %s' agent-rsi-loop 'inactive (已改为事件驱动)')"
+  fi
+  local x; x="$(sys_state xrdp)"
+  if [ "$x" = "active" ]; then ok "$(printf '%-20s %s' xrdp "$x")"; else warn "$(printf '%-20s %s' xrdp "$x")"; fi
+
+  # 自主循环的"成绩单"。没有这一段，status 只回答"服务活着吗"，
+  # 回答不了"它最近做的事质量如何"——而那才是用户真正关心的。
+  hdr "自主循环"
+  python3 "$STACK/scripts/autonomy.py" --status 2>/dev/null | head -12
+  if [ -f "$HOME/life/fitness.jsonl" ]; then
+    hdr "落地评分"
+    python3 "$STACK/scripts/fitness.py" show 2>/dev/null | head -5
+  else
+    echo "  还没有落地评分记录（下一次落地后开始累积）"
+  fi
+  local _nh=0
+  if [ -f "$HOME/life/needs-human.jsonl" ]; then
+    _nh="$(python3 - "$HOME/life/needs-human.jsonl" <<'PYNH'
+import json
+import pathlib
+import sys
+from datetime import datetime
+p = pathlib.Path(sys.argv[1])
+nowkey = datetime.now().strftime("%Y-%m-%d %H:%M")
+n = 0
+for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    try:
+        row = json.loads(line)
+    except ValueError:
+        continue
+    if not row.get("resolved") and not (str(row.get("snooze_until") or "") > nowkey):
+        n += 1
+print(n)
+PYNH
+)"
+  fi
+  [ "${_nh:-0}" -gt 0 ] && warn "待人工处理：$_nh 条（agent-stack needs-human）"
+
+  hdr "模型链路"
+  python3 - <<'PY' 2>/dev/null
+import yaml, pathlib
+p = pathlib.Path.home() / ".hermes" / "config.yaml"
+c = yaml.safe_load(p.read_text()) or {}
+m = c.get("model") or {}
+print(f"  主模型   {m.get('default')}  ({m.get('provider')})")
+fb = c.get("fallback_providers") or []
+print(f"  兜底     {len(fb)} 层: " + " → ".join(f"{e.get('provider')}/{e.get('model')}" for e in fb))
+PY
+
+  hdr "网关栈"
+  python3 - <<'PY' 2>/dev/null
+import json, pathlib, urllib.request
+
+env = {}
+for _p in (pathlib.Path.home()/"agent-stack"/"config"/"stack.env",
+           pathlib.Path.home()/"agent-stack"/"config"/"private"/"secrets.env"):
+    if _p.exists():
+        for line in _p.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                if v.strip():
+                    env[k.strip()] = v.strip()
+
+def probe(url, key=""):
+    try:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            # 4KB/8KB 会把 /v1/models 截断（290 个模型约 130KB），
+            # 模型数就永远显示成个位数
+            return True, r.read(262144).decode("utf-8", "replace")
+    except Exception:
+        return False, ""
+
+def count_models(body):
+    try:
+        d = json.loads(body)
+        data = d.get("data") or d.get("models") or []
+        if isinstance(data, list):
+            return len(data)
+    except Exception:
+        pass
+    return body.count('"id"')
+
+rows = []
+ok, b = probe("http://127.0.0.1:3425/v1/models", env.get("MAGPIE_KEY", ""))
+rows.append(("magpie", 3425, "模型管理", ok, count_models(b) if ok else 0))
+ok2, b2 = probe("http://127.0.0.1:3001/v1/models", env.get("GATEWAY_KEY", ""))
+rows.append(("FreeLLMAPI", 3001, "路由/故障转移", ok2, count_models(b2) if ok2 else 0))
+ok3, _ = probe("http://127.0.0.1:20128/")
+rows.append(("OmniRoute", 20128, "备用免费池", ok3, 0))
+
+for name, port, role, up, n in rows:
+    mark = "✓" if up else "✗"
+    extra = f"{n} 模型" if n else ("在线" if up else "离线")
+    print(f"  {mark} {name:<12}:{port:<6}{role:<16}{extra}")
+PY
+
+  hdr "免费后端"
+  python3 - <<'PY' 2>/dev/null
+import yaml, pathlib
+for name, p in [("主profile", pathlib.Path.home()/".hermes"/"config.yaml"),
+                ("worker",   pathlib.Path.home()/".hermes"/"profiles"/"worker"/"config.yaml")]:
+    if not p.exists(): continue
+    c = yaml.safe_load(p.read_text()) or {}
+    w = c.get("web") or {}; b = c.get("browser") or {}
+    print(f"  {name:<10} web={w.get('search_backend')}/{w.get('extract_backend')}  browser={b.get('cloud_provider')}")
+PY
+
+  hdr "网关上游"
+  # 走 priv-exec：docker 组已摘，直连 socket 会失败。
+  # 以前这里是 `docker ps | grep`，摘组后会误报"容器未运行"——
+  # 而 doctor 误报会让人去重启本来好好的容器。
+  if sudo -n /usr/local/bin/priv-exec docker-ps 2>/dev/null | cut -f1 | grep -qx freellmapi; then
+    python3 - <<'PY' 2>/dev/null
+import os, sqlite3, pathlib
+raw = os.environ.get("FREELLMAPI_DB", "").strip()
+db = pathlib.Path(raw).expanduser() if raw else None
+if db and db.exists():
+    c = sqlite3.connect(db)
+    rows = c.execute("select platform,label,status from api_keys where enabled=1 order by id").fetchall()
+    print(f"  已启用 {len(rows)} 个：" + ", ".join(r[0] for r in rows))
+    c.close()
+else:
+    print("  上游明细未显示（可选：设置 FREELLMAPI_DB 指向本机 FreeLLMAPI 数据库）")
+PY
+  else
+    warn "FreeLLMAPI 容器未运行"
+  fi
+
+  hdr "旧 RSI 历史（只读归档）"
+  python3 - <<'PY' 2>/dev/null
+import json, pathlib
+home = pathlib.Path.home()
+st = home / "life" / "state.json"
+d = {}
+if st.exists():
+    try:
+        d = json.loads(st.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+print(f"  轮次     {d.get('cycles', 0)}")
+print(f"  上次运行 {d.get('last_run') or '从未'}")
+print(f"  上次落地 {d.get('last_integrated_at') or '从未'}")
+integ = d.get("integrated") or []
+print(f"  累计落地 {len(integ)} 次（自主改代码合入主线）")
+# 另一个"落地"必须分开报：flow 的 topic 交付记在 autonomy.json 的
+# landed_total（判据是终审通过 → CLOSED），和上面那本账数的是两件事。
+# 2026-11-06 实测：这里写 16、autonomy.json 写 67，同一个词两个口径，
+# 而看 status 的人无法知道自己在看哪一个——这比数字难看点更有害。
+a = {}
+try:
+    a = json.loads((home / "life" / "autonomy.json").read_text(encoding="utf-8"))
+except Exception:
+    a = {}
+org = a.get("landed_by_origin") or {}
+if a:
+    print(f"  topic 落地 {a.get('landed_total', 0)} 个"
+          f"（自主立项 {org.get('autonomous', 0)} / 人开 {org.get('human', 0)}）"
+          f"｜最近 {(a.get('landed_last') or {}).get('topic') or '无'}")
+arch = sorted((home / "life" / "archive").glob("*.jsonl"))
+last = {}
+if arch:
+    lines = arch[-1].read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    if lines:
+        try:
+            last = json.loads(lines[-1])
+        except Exception:
+            last = {}
+if last:
+    print(f"  最近结论 {last.get('verdict')} / 落地={last.get('integrated')} / {(last.get('problem') or '')[:36]}")
+else:
+    print("  最近结论 （还没跑过）")
+PY
+
+  hdr "资源"
+  free -m | awk 'NR==2{printf "  内存   可用 %sMB / %sMB\n", $7, $2}'
+  awk '{printf "  温度   %.1f°C\n", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null
+  uptime | sed 's/.*load/  负载   /'
+  echo
+}
+
+# ─────────────────────────── doctor ───────────────────────────
+cmd_doctor() {
+  hdr "agent-stack 自检"
+  local fail=0
+
+  # 1. 配置段是否还在。**直接从 apply-config.py 的 OWNED 读**，不再手抄一份——
+  # 手抄必然漂移：2026-11-02 加了 model 段（主模型出口），doctor 还按旧的
+  # 十段检查，打印"10 个段齐全"，看起来全绿，实际上根本没验 model。
+  local missing=""
+  local owned
+  owned="$(python3 - "$STACK/lib/apply-config.py" <<'PY'
+import re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except OSError:
+    print("")
+else:
+    m = re.search(r"OWNED = \[(.*?)\]", text, re.S)
+    print(" ".join(re.findall(r'"([A-Za-z0-9_-]+)"', m.group(1))) if m else "")
+PY
+)"
+  if [ -z "$owned" ]; then
+    bad "读不出 apply-config.py 的 OWNED 列表"; fail=1
+  fi
+  for key in $owned; do
+    grep -qE "^${key}:" "$HERMES_HOME/config.yaml" 2>/dev/null || missing="$missing $key"
+  done
+  if [ -z "$missing" ]; then
+    ok "主配置 $(echo $owned | wc -w) 个段齐全"
+  else
+    bad "主配置缺段:$missing → 跑 agent-stack install"; fail=1
+  fi
+
+  # 2. profile 是否**真的**同步
+  #
+  # 原来只 `grep ^providers:`：段存在只能证明复制过，证明不了
+  # `request_timeout_seconds` / `stale_timeout_seconds` / `agent.turn_liveness`
+  # 写进去了。实测 2026-11-02 worker/life 都有 providers 段、但三个 provider
+  # 一个超时键都没有——上游不回包时子 agent 会无限等，而 doctor 全绿。
+  # 现在把判据交给 sync-profile.py --check（它读的是写完后的真实文件）。
+  if [ -f "$STACK/scripts/sync-profile.py" ]; then
+    local _sout; _sout="$(mktemp)"
+    if python3 "$STACK/scripts/sync-profile.py" --check >"$_sout" 2>&1; then
+      ok "所有 profile 配置一致（providers / 请求超时 / turn_liveness）"
+    else
+      bad "profile 配置未对齐（子 agent 可能无限等上游）→ 跑 sync-profile.py"; fail=1
+      sed -n '1,12p' "$_sout" | sed 's/^/      /'
+    fi
+    rm -f "$_sout"
+  else
+    bad "缺 scripts/sync-profile.py → agent-stack install"; fail=1
+  fi
+
+  # 2b. 一次性 profile（life/worker/manager）必须是"程序化会话"形态。
+  #
+  # sync-profile 会把主 profile 的 fallback_providers / auxiliary 抄过去，
+  # 而一次性会话开着压缩/复盘/auto:* 回退时，辅助模型窗口一小就会把整轮
+  # 判成 "conversation too long"，产物为空。这个体检原来没有入口，
+  # 只有主 profile 的 doctor 全绿——实测 manager 第一版就栽在这里。
+  if [ -f "$STACK/scripts/programmatic_profile_compression.py" ]; then
+    local _pout; _pout="$(mktemp)"
+    if python3 "$STACK/scripts/programmatic_profile_compression.py" --check >"$_pout" 2>&1; then
+      ok "一次性 profile 已关闭交互式辅助调用（无 auto:* 回退）"
+    else
+      bad "一次性 profile 形态漂移（辅助调用/auto:* 回退会把会话判 error）→ 跑 programmatic_profile_compression.py"; fail=1
+      sed -n '1,12p' "$_pout" | sed 's/^/      /'
+    fi
+    rm -f "$_pout"
+  else
+    bad "缺 scripts/programmatic_profile_compression.py → agent-stack install"; fail=1
+  fi
+
+  # 3. 插件是否在用户目录（注意：必须直接在 ~/.hermes/plugins/<name>/ 这一层）
+  if [ -f "$HERMES_HOME/hermes-agent/plugins/web/local_http/provider.py" ]; then
+    ok "本地抓取插件在位（用户目录）"
+  else
+    bad "本地抓取插件缺失 → agent-stack install"; fail=1
+  fi
+
+  # 3b. 用户插件必须登记到 plugins.enabled 才会加载
+  if [ -f "$HERMES_HOME/plugins/agent_stack/__init__.py" ]; then
+    ok "agent_stack 工具插件在位（用户目录）"
+  else
+    bad "agent_stack 工具插件缺失 → agent-stack install"; fail=1
+  fi
+  # 插件是"复制安装"不是软链：改了仓库里的插件而不重装，运行时装的仍是旧的一份。
+  # 这一条不是洁癖——委派闸门曾出现"源码四处都改了、~/.hermes 里那份还在按
+  # 深度 3 / 子进程 2 拒绝"，而只查文件在不在的体检全绿。
+  _drift=0
+  _check_drift() {  # $1=源目录 $2=安装目录 $3=名字
+    [ -d "$1" ] || return 0
+    [ -d "$2" ] || return 0
+    local f
+    for f in "$1"/*.py "$1"/plugin.yaml; do
+      [ -f "$f" ] || continue
+      if ! cmp -s "$f" "$2/$(basename "$f")"; then
+        bad "$3 安装副本与仓库不一致（$(basename "$f")）→ agent-stack install"; _drift=1; fail=1
+      fi
+    done
+  }
+  _check_drift "$STACK/plugins/agent_stack" "$HERMES_HOME/plugins/agent_stack" "agent_stack 工具插件"
+  _check_drift "$STACK/plugins/web/local_http" "$HERMES_HOME/hermes-agent/plugins/web/local_http" "本地抓取插件"
+  [ "$_drift" = 0 ] && ok "两处复制安装的插件与仓库逐字节一致"
+
+  # 逐字节一致还不够。插件跑在 hermes 那个**长命进程**里，而它 import 的是我们
+  # 仓库的 `src/`——盘上是新版、服务在跑、副本与仓库一致，三条同时成立时内存里
+  # 那份仍可能是旧的（2026-11-04 实测：`gateways/external/api.py` 的 `_HOWTO`
+  # 落盘 6 分钟，hermes-gateway 照旧答旧的一套）。这一格只能问进程年龄，
+  # 而且**推进器自己也在被问的名单里**：同一轮实测里 `agents/base.py` 已经
+  # 落盘，agent-flow 还是两小时前的那份内存，而这一格只问了外部单元，
+  # 于是 doctor 打着"全部通过"。报黄不报红：它说的不是"坏了"，是"改动还没
+  # 生效、该重启谁"。做成红灯会让每次部署都红，而红叉一多人就学着忽略红叉
+  # ——那条教训已经写在看门狗那一行头上。
+  _loaded_out="$(resident_stale)"
+  if [ -z "$_loaded_out" ]; then
+    warn "常驻单元的进程新旧问不出来（agent_stack 不可导入？见上面几行）"
+  else
+    while IFS=$'\t' read -r lu ls lm; do
+      case "$ls" in
+        current) ok "$lu 跑的是当前代码" ;;
+        stale)   warn "$lu 跑的是**旧代码**：$lm" ;;
+        stopped) printf '  %s·%s %s 没在跑（谈不上代码新旧）\n' "$c_dim" "$c_0" "$lu" ;;
+        *)       warn "$lu 新旧无从判定：$lm" ;;
+      esac
+    done <<<"$_loaded_out"
+  fi
+
+  # 闸门真正的来源是面板；安装副本里再出现硬编码的上限就是漂移。
+  if grep -qE '^MAX_(DEPTH|CHILDREN) *= *int\(os\.environ' "$HERMES_HOME/plugins/agent_stack/__init__.py" 2>/dev/null; then
+    bad "插件里还留着硬编码的委派上限（面板管不到它）→ agent-stack install"; fail=1
+  else
+    ok "委派上限只由面板 turns.recursion_max_depth / turns.session_max_children 决定"
+  fi
+
+  if grep -qE '^\s+-\s*agent-stack-tools\s*$' "$HERMES_HOME/config.yaml" 2>/dev/null; then
+    ok "agent_stack 插件已登记到 plugins.enabled"
+  else
+    bad "agent_stack 插件未登记（agent 看不到 agent_tell 等工具）→ agent-stack install"; fail=1
+  fi
+
+  # 3c. 复用闭环：入口（搜）+ 出口（沉淀）+ 三处质检
+  local miss_skill=""
+  for s in reuse-first skill-capture; do
+    [ -f "$HERMES_HOME/skills/$s/SKILL.md" ] || miss_skill="$miss_skill $s"
+  done
+  if [ -z "$miss_skill" ]; then
+    ok "复用闭环 skill 在位（入口 reuse-first / 出口 skill-capture）"
+  else
+    bad "缺 skill:$miss_skill → agent-stack install"; fail=1
+  fi
+
+  local miss_hook=""
+  for h in reuse-gate.sh skill-gate.sh topic-nudge.sh; do
+    [ -x "$HERMES_HOME/agent-hooks/$h" ] || miss_hook="$miss_hook $h"
+  done
+  if [ -z "$miss_hook" ]; then
+    ok "三个 hook 在位（写文件前递资料 / 建 skill 前质检 / 话题开始提醒）"
+  else
+    bad "缺 hook:$miss_hook → agent-stack install"; fail=1
+  fi
+
+  if grep -q 'reuse-gate.sh' "$HERMES_HOME/config.yaml" 2>/dev/null \
+     && grep -q 'skill-gate.sh' "$HERMES_HOME/config.yaml" 2>/dev/null \
+     && grep -q 'topic-nudge.sh' "$HERMES_HOME/config.yaml" 2>/dev/null; then
+    ok "三个 hook 都已挂到 config.yaml"
+  else
+    bad "hooks 段没挂全（闸门不生效）→ agent-stack install"; fail=1
+  fi
+  # 出口的提醒机制必须开着，否则沉淀永远等不到时机
+  if grep -qE '^\s*creation_nudge_interval:\s*[1-9]' "$HERMES_HOME/config.yaml" 2>/dev/null; then
+    ok "skill 沉淀提醒（creation_nudge）已开启"
+  else
+    warn "creation_nudge_interval 为 0 或缺失（干完活不会提醒沉淀）"
+  fi
+  local soul_missing=""
+  for f in "$HERMES_HOME/SOUL.md" "$HERMES_HOME"/profiles/*/SOUL.md; do
+    [ -f "$f" ] || continue
+    grep -q '复用优先（硬性）' "$f" 2>/dev/null || soul_missing="$soul_missing $(basename "$(dirname "$f")")"
+  done
+  if [ -z "$soul_missing" ]; then
+    ok "所有 profile 的 SOUL.md 都带复用优先规则"
+  else
+    bad "这些 profile 的 SOUL.md 缺规则:$soul_missing → agent-stack install"; fail=1
+  fi
+  # skill 索引按 profile 独立，子 agent 的目录里也要有一份
+  local skill_missing=""
+  for d in "$HERMES_HOME"/profiles/*/; do
+    [ -d "$d" ] || continue
+    [ -f "$d/skills/reuse-first/SKILL.md" ] || skill_missing="$skill_missing $(basename "$d")"
+  done
+  if [ -z "$skill_missing" ]; then
+    ok "所有 profile 都能看到 reuse-first skill"
+  else
+    bad "这些 profile 缺 reuse-first skill:$skill_missing → agent-stack install"; fail=1
+  fi
+
+  # 3d. 自主循环（观察→提议→实现→盲审→集成）
+  if [ -f "$STACK/scripts/life.py" ] && [ -f "$STACK/config/life.json" ]; then
+    ok "life loop 脚本与配置在位"
+  else
+    bad "life loop 缺失 → agent-stack install"; fail=1
+  fi
+  if [ -d "$HERMES_HOME/profiles/life" ]; then
+    ok "life profile 在位（实现者身份独立）"
+  else
+    bad "缺 profile 'life'（实现者会退回默认身份）→ agent-stack install"; fail=1
+  fi
+  # 推进器：问"该谁开"，不问"conductor 在不在"。切到 v3 之后按老名字检查，
+  # doctor 会报"推进器未启用"而系统跑得好好的——假红叉比没检查更糟，
+  # 因为它教人忽略这一行。
+  local _want="$(loop_unit)" _why
+  if systemctl --user is-enabled "$_want" >/dev/null 2>&1; then
+    ok "自主推进器已启用（$_want，常驻会话，不是定时器）"
+  else
+    warn "$_want 未启用（自主循环不会自己跑；恢复：systemctl --user enable --now agent-flow）"
+  fi
+  _why="$(loop_why)"
+  [ -n "$_why" ] && { warn "推进器判定降级：$_why"; fail=1; }
+  printf '      租约：%s\n' "$(loop_holder)"
+  # 审计必须跨模型，同家族等于自己给自己打分
+  python3 - "$STACK/config/life.json" <<'PY'
+import json, sys
+try:
+    c = json.loads(open(sys.argv[1], encoding="utf-8").read())
+except Exception:
+    sys.exit(0)
+a, b = c.get("proposer_model", ""), c.get("auditor_model", "")
+fam = lambda m: m.split("/")[0].split("-")[0].split(":")[0]
+if a and b and fam(a) == fam(b):
+    print("  \033[33m!\033[0m 提议与审计同家族（%s / %s），盲审会失真" % (a, b))
+else:
+    print("  \033[32m✓\033[0m 盲审跨模型：proposer=%s auditor=%s" % (a, b))
+PY
+
+  # 3e. 模型分配：按任务类型分链 + 并发错峰 + 跨家族盲审
+  if [ -f "$STACK/config/models.json" ]; then
+    ok "模型分配表在位（按任务类型分链）"
+  else
+    bad "缺 config/models.json（多 agent 会撞同一个模型）→ agent-stack install"; fail=1
+  fi
+  python3 - "$STACK/config/models.json" <<'PY' || fail=1
+import json, sys, re, datetime
+try:
+    c = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+def fam(m):
+    if not m:
+        return ""
+    if m.startswith("auto:"):
+        return "auto"
+    b = m.split("/")[0] if "/" in m else m
+    return re.split(r"[-.\d]", b)[0].lower()
+tts = c.get("task_types") or {}
+code = (tts.get("code") or {}).get("chain") or []
+rev = (tts.get("review") or {}).get("chain") or []
+if code and rev and fam(code[0]) == fam(rev[0]):
+    print("  \033[31m✗\033[0m review 与 code 链头同家族（%s），盲审会失真" % code[0])
+    sys.exit(1)
+else:
+    print("  \033[32m✓\033[0m 盲审跨家族：code=%s / review=%s" % (code[0] if code else "-", rev[0] if rev else "-"))
+ts = (c.get("refresh") or {}).get("last_probed_at")
+if ts:
+    try:
+        age = (datetime.datetime.now() - datetime.datetime.fromisoformat(ts)).days
+        if age > 7:
+            print("  \033[33m!\033[0m 模型链 %d 天未重排 → refresh-models.py --probe" % age)
+        else:
+            print("  \033[32m✓\033[0m 模型链 %d 天前重排过" % age)
+    except Exception:
+        pass
+PY
+
+  # 3f. 优先级：用户任务优先，后台让路
+  if [ -f "$STACK/scripts/user-activity.py" ]; then
+    ok "用户活跃探测器在位"
+  else
+    bad "缺 user-activity.py（后台无法判断该不该让路）→ agent-stack install"; fail=1
+  fi
+  python3 - "$STACK" <<'PY'
+import json, sys
+from pathlib import Path
+stack = Path(sys.argv[1])
+# 真值在限额面板，不在 life.json：life.cfg() 是 DEFAULTS ← life.json ← 面板覆盖。
+# 原来这里直接读 life.json，于是面板把每日上限归 0 之后，体检还在播报文件里
+# 那个早已不生效的 12，还把"0 = 不封顶"当成一条警告念出来——自主循环听见了
+# 就照着把限制加回文件（2026-11-02 实际发生过）。体检说谎是会改变系统行为的。
+try:
+    sys.path.insert(0, str(stack / "src"))
+    from agent_stack import limits as L
+    cap = int(L.get("attempt_budget.per_day") or 0)
+    defer = bool(L.get("defer_when_user_busy"))
+    grace = int(L.get("user_busy_grace_s") or 0)
+    src = "面板"
+except Exception:  # noqa: BLE001  # noqa: swallow（面板读不到时退回兜底副本，体检要继续给得出数）
+    try:
+        l = json.loads((stack / "config" / "life.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（副本也坏了就按"没设"报）
+        l = {}
+    cap = int(l.get("max_attempts_per_day", 0) or 0)
+    defer = bool(l.get("defer_when_user_busy", True))
+    grace = int(l.get("user_busy_grace_s", 120) or 0)
+    src = "life.json（面板读不到）"
+if defer:
+    print("  \033[32m✓\033[0m 自主循环：你在用时整轮让路（回看 %ds，来源 %s）" % (grace, src))
+else:
+    print("  \033[33m!\033[0m 自主循环：让路已关——后台探索会跟你的交互会话抢网关")
+if cap > 0:
+    print("  \033[32m✓\033[0m 每日尝试上限 %d 次（0=不封顶，在面板 attempt_budget.per_day 改）" % cap)
+else:
+    print("  \033[32m✓\033[0m 每日尝试不封顶：只管内存、上游 429 与风险分级")
+PY
+
+  # 3g. 自主循环的安全边界
+  if command -v bwrap >/dev/null 2>&1; then
+    ok "bubblewrap 可用（实现者可做文件系统隔离）"
+  else
+    warn "没有 bwrap：实现阶段无隔离（apt install bubblewrap）"
+  fi
+  python3 - "$STACK/config/life.json" <<'PYEOF'
+import json, sys
+try:
+    c = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if c.get("sandbox", True):
+    print("  \033[32m✓\033[0m 实现阶段沙箱开启（仓库/配置 overlay，写入不落盘）")
+else:
+    print("  \033[31m✗\033[0m 实现阶段沙箱已关闭：agent 能改真实文件")
+rp = c.get("risk_policy") or {}
+if c.get("auto_integrate") and rp.get("guarded"):
+    print("  \033[32m✓\033[0m 自主执行开启：A 类直接落地，B 类先检查点+失败回滚，C 类拒绝")
+elif c.get("auto_integrate"):
+    print("  \033[33m!\033[0m auto_integrate=on 但没有 risk_policy（所有改动同等对待）")
+else:
+    print("  \033[33m!\033[0m 自动集成关闭：所有改动都要人工确认（自主性受限）")
+PYEOF
+
+  # 3h. Hermes 自身 cron（agent 型，按次烧大量 token）
+  python3 - <<'PYEOF'
+import json, pathlib
+p = pathlib.Path.home()/'.hermes'/'cron'/'jobs.json'
+try:
+    d = json.loads(p.read_text())
+    jobs = d if isinstance(d, list) else d.get('jobs', [])
+except Exception:
+    raise SystemExit(0)
+on = [j for j in jobs if j.get('enabled')]
+if len(on) <= 1:
+    print("  \033[32m✓\033[0m Hermes cron 启用 %d 个（无重复自查）" % len(on))
+else:
+    names = ", ".join(str(j.get('name',''))[:22] for j in on[:3])
+    print("  \033[33m!\033[0m Hermes cron 启用 %d 个：%s …（agent 型任务按次烧 token，建议 pause）" % (len(on), names))
+PYEOF
+
+  # 3h2. token 护栏（2026-10-30 加）——这三个开关是实测出来的三个黑洞，
+  #      任何一个被改回去都会让系统在几天内烧掉几千万 token。
+  python3 - "$STACK/scripts/agent-bridge.py" <<'PYEOF'
+import sys, pathlib, yaml
+bridge = pathlib.Path(sys.argv[1])
+cfg = yaml.safe_load((pathlib.Path.home()/".hermes"/"config.yaml").read_text()) or {}
+bad = []
+
+k = cfg.get("kanban") or {}
+if k.get("dispatch_in_gateway"):
+    bad.append("kanban.dispatch_in_gateway=true（失败任务会被每分钟重派，每次一整轮会话）")
+
+c = cfg.get("compression") or {}
+if int(c.get("max_attempts") or 3) > 1:
+    bad.append("compression.max_attempts>1（压不动还会连付多次）")
+if int(c.get("protect_last_n") or 20) > 10:
+    bad.append("compression.protect_last_n>10（消息少时压缩必然空转）")
+
+src = bridge.read_text(encoding="utf-8") if bridge.exists() else ""
+if "LITE_TOOLSETS" not in src:
+    bad.append("bridge 缺轻量通道（短消息会付满 2 万 token 的技能索引）")
+if "MAX_RUNS_PER_HOUR" not in src:
+    bad.append("bridge 缺小时熔断（消息环路会无限起会话）")
+
+if bad:
+    for b in bad:
+        print("  \033[33m!\033[0m token 护栏: " + b)
+else:
+    print("  \033[32m✓\033[0m token 护栏在位（kanban 不自动重派 / 压缩只试一次 / 短消息走轻量通道 / 有小时熔断）")
+PYEOF
+
+  # 3h4. 恢复路径必须独立于主执行器，且真的在跑。
+  #      2026-11-01 起**不再由 timer 触发**：定时器不知道任务跑没跑完、
+  #      人在不在用，而且每次都是短命进程。改由 agent-supervisor 在
+  #      "网关连续不可达 / conductor 心跳超龄"时调 recover.py。
+  #      所以这里查的是 supervisor 在不在，不是 agent-recover.timer。
+  if [ -f "$STACK/scripts/recover.py" ]; then
+    if [ "$(svc_state agent-supervisor.service)" = "active" ]; then
+      ok "独立恢复路径在跑（agent-supervisor 事件驱动 → recover.py）"
+    else
+      warn "agent-supervisor 未运行：主执行器卡死/配置改坏时没人兜底"
+    fi
+  else
+    bad "缺 scripts/recover.py → 没有独立恢复路径"; fail=1
+  fi
+
+  # 3a. 服务健康
+  #      doctor 原来**完全没有服务检查**（只有 status 有），
+  #      所以 agent-dashboard 挂掉时 doctor 仍报"全部通过"——
+  #      死人开关演练时差点因此错误地取消回滚定时器。只有 canary 抓到了。
+  #
+  #      2026-11-01：定时器全部退役（改由推进器空闲时问 due.py），
+  #      这里的清单原来还写着 agent-model-refresh.timer / agent-recover.timer，
+  #      于是**每次 doctor 都报红**——一个永远为红的自检等于没有自检。
+  #      现在只查真实存在的常驻单元。
+  #
+  #      推进器那一项取 `loop_unit()`（当前该开车的那个），不写死 conductor：
+  #      写死之后切到 v3 的第二天这一行就永远红了，而"永远红的一行"教会人的
+  #      是忽略 doctor 的输出——和上面那些退役 timer 造成的后果一模一样。
+  local down="" unseen="" st _want="$(loop_unit)"
+  for u in hermes-gateway hermes-dashboard agent-dashboard \
+           agent-bridge.path "$_want" agent-supervisor.service; do
+    st="$(svc_state "$u")"
+    [ "$st" = "active" ] || down="$down $u"
+    [ "$st" = "unknown" ] && unseen="$unseen $u"
+  done
+  if [ -n "$unseen" ]; then
+    # 连状态都取不到，就没有资格说人家没跑
+    bad "查不到这些常驻单元的状态（user 总线不可达？）：$unseen"; fail=1
+  elif [ -z "$down" ]; then
+    ok "6 个常驻单元全部 active"
+  elif halted; then
+    warn "急停中，按设计停着：$down"
+  else
+    bad "未运行：$down"; fail=1
+  fi
+
+  # 3a2. 到期维护真的有人做吗
+  #      `due.py` 不是服务，它是"推进器空闲时问一句"的一张表，所以它断了不会
+  #      变红——只会安静地不再跑。实测 2026-11-04 18:00：推进器切到 v3 之后
+  #      这张表没有任何调用点，备份超期 63h、夜间汇总 49h、队列 GC 63h、
+  #      模型清单 115h，而 doctor 一路"全部通过"、心跳正常、topic 照走。
+  #      "推进器活着"和"推进器尽到了维护责任"是两件事，这里验后者。
+  #
+  #      判红用**超过一个整周期**：刚刚到期可能只是这一轮没轮到，
+  #      而超过一整个周期只有一种解释——没有人在问这张表。
+  local due_rows due_say due_now due_fail
+  due_rows="$(python3 "$STACK/scripts/due.py" status --json 2>/dev/null)"
+  due_now="$(svc_state agent-due.service)"
+  due_say="$(DUE_ROWS="$due_rows" python3 - <<'PY'
+import json, os
+raw = os.environ.get("DUE_ROWS") or ""
+try:
+    rows = json.loads(raw)
+except Exception as exc:
+    # 走 ERR 而不是让这段判断凭空消失：`python3 -` 的 stdin 是程序本身，
+    # 数据只能从环境来，所以"读不到"在这里是一个必须说出口的结果。
+    print(f"ERR|到期表读不出来（{type(exc).__name__}: {exc}）")
+else:
+    if not isinstance(rows, list) or not rows:
+        print("ERR|到期表是空的")
+    else:
+        def _h(v):
+            return "从未" if v is None else f"{v:.0f}h"
+        late = [(r["name"], r.get("overdue_h")) for r in rows
+                if r.get("due") and (r.get("overdue_h") is None
+                                     or r["overdue_h"] >= r["every_h"])]
+        pend = [r["name"] for r in rows if r.get("due")]
+        if late:
+            print("BAD|" + "、".join(f"{n} 已超 {_h(o)}" for n, o in late))
+        else:
+            print(f"OK|{len(rows)} 项都在周期内"
+                  + (f"（{len(pend)} 项等下一轮空闲：{'、'.join(pend)}）" if pend else ""))
+PY
+)"
+  case "$due_say" in
+    BAD\|*)
+      # 分两种：**积压**（有人在做，只是一次做一件）和**没人做**（钩子断了）。
+      # 不分会得到一个假红叉：一件 3600 秒的全量探活正在跑时其余几件当然还超期着，
+      # 而这时喊"钩子断了"会让人去查一条本来没问题的线路——查两次之后就再也不信这一行。
+      if [ "$due_now" = "active" ] || [ "$due_now" = "activating" ]; then
+        warn "到期维护积压：${due_say#BAD|}｜agent-due 正在跑一件（一次只派一件，跑完就轮到它们）"
+      else
+        bad "到期维护没人做：${due_say#BAD|}（推进器没派出去？看 journalctl --user -u agent-flow | grep 到期维护）"
+        fail=1
+      fi ;;
+    ERR\|*)
+      bad "到期维护查不了：${due_say#ERR|}"; fail=1 ;;
+    OK\|*)
+      if [ "$due_now" = "active" ] || [ "$due_now" = "activating" ]; then
+        ok "到期维护有人做：${due_say#OK|}｜正在跑一件（journalctl --user -u agent-due 看进度）"
+      else
+        ok "到期维护有人做：${due_say#OK|}"
+      fi ;;
+    *)
+      bad "到期维护判定为空"; fail=1 ;;
+  esac
+
+  # 3a3. 跑过但**失败**的维护
+  #      上面那一节管"没人跑"，这一节管"跑了但红了"：`due.json` 记的是最近一次的 rc，
+  #      所以这里说的一定是最近那次。维护失败本身不是正确性问题（下一轮还会再试），
+  #      但 `drift_check` 失败的含义是"仓库与设备不一致"——那是这个项目反复踩的
+  #      "改了没投递"，只有红叉才拦得住。
+  local due_fail
+  due_fail="$(DUE_ROWS="$due_rows" python3 - <<'PY'
+import json, os
+try:
+    rows = json.loads(os.environ.get("DUE_ROWS") or "[]")
+except Exception:  # noqa: BLE001 （读不出就交给上面 3a2 那节报，这里不重复喊）
+    rows = []
+print(" ".join(f"{r['name']}(rc={r['last_rc']})" for r in rows
+               if isinstance(r.get("last_rc"), int) and r["last_rc"] != 0))
+PY
+)"
+  case "$due_fail" in
+    *drift_check*)
+      bad "投递≠生效：仓库里的 config/单元/skill 与设备上的不一致（$due_fail）→ 跑 agent-stack install"
+      fail=1 ;;
+    *) [ -n "$due_fail" ] && warn "最近一次维护失败：$due_fail（journalctl --user -u agent-due 看输出）" ;;
+  esac
+
+  # 3h5. 静态检查：未定义名字 / 吞异常 / 语法
+  #      这三类是我在这个项目里反复犯的错（args.cmd 写成 a.cmd、
+  #      调不存在的 _sh()、f-string 里嵌双引号），而且都不一定能让测试变红。
+  if [ -f "$STACK/scripts/lint.py" ]; then
+    lint_out="$(python3 "$STACK/scripts/lint.py" 2>&1)"
+    if [ $? -eq 0 ]; then
+      # lint 自己的成功行已经带 ✓，这里再套一层会变成
+      # "✓ 静态检查通过（✓ 静态检查通过（61 个文件））"——把它的前缀剥掉。
+      ok "$(printf '%s' "$lint_out" | head -1 | sed 's/^[[:space:]]*✓[[:space:]]*//')"
+    else
+      bad "静态检查有问题："; printf '%s\n' "$lint_out" | sed 's/^/      /' | head -8; fail=1
+    fi
+  else
+    warn "缺 scripts/lint.py，跳过静态检查"
+  fi
+
+  # 3h5a. 长期卫生报告（报告型，不拦门）：死代码候选 / 小重复 / 魔法数字 /
+  #       前端样式重合。增长由 lint 的 dup-logic 与 docscheck 拦着；存量
+  #       每次体检给一行数——发现项全文落 ~/life/hygiene/。
+  if [ -f "$STACK/scripts/hygiene.py" ]; then
+    hyg_out="$(python3 "$STACK/scripts/hygiene.py" --summary 2>&1)"
+    if [ $? -eq 0 ] && [ -n "$hyg_out" ]; then
+      ok "$(printf '%s' "$hyg_out" | head -1 | sed 's/^[[:space:]]*✓[[:space:]]*//')"
+    else
+      warn "长期卫生报告跑不出来 → python3 scripts/hygiene.py 看全文"
+    fi
+  fi
+
+  # 3h5b. 文档 ↔ CLI 一致性
+  #      这份扫描 2026-10 就抽成了 `scripts/docscheck.py`，但只有两个库调用方
+  #      （explorer 的 docs-drift 规则、life），**没有任何人跑过它的结论**：
+  #      文档里写"agent-stack foo"而 foo 不存在时，除了正好去敲那条命令的人，
+  #      没人会知道。检查没有调用点就等于没有检查（同一条教训见 3h 的 install --check）。
+  if [ -f "$STACK/scripts/docscheck.py" ]; then
+    dc_out="$(python3 "$STACK/scripts/docscheck.py" --limit 5 2>&1)"
+    if [ $? -eq 0 ]; then
+      ok "$(printf '%s' "$dc_out" | head -1 | sed 's/^[[:space:]]*✓[[:space:]]*//')"
+    else
+      bad "文档写了不存在的命令/选项："; printf '%s\n' "$dc_out" | sed 's/^/      /' | head -8; fail=1
+    fi
+  else
+    warn "缺 scripts/docscheck.py，跳过文档一致性检查"
+  fi
+
+  # 3h5c. 主仓 stray：主仓不该有 untracked 文件。
+  #      epic 切片把交付物写进主仓（该落在 ~/topics/<t>/workspace 的
+  #      worktree 里）是一周内实锤两次的病（ASSEMBLY-REPORT.md、
+  #      stray-scripts）——它们不在任何账本里、不进任何提交，合并后
+  #      就成了"改了这份忘了那份"的漂移源。untracked（排除 .gitignore
+  #      的运行产物）出现 = 有人越界写了主仓。
+  if git -C "$STACK" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _stray="$(git -C "$STACK" status --porcelain 2>/dev/null | grep '^??' | head -5)"
+    if [ -n "$_stray" ]; then
+      bad "主仓有 untracked 文件（越界写入？应落在 topic workspace）："
+      printf '%s\n' "$_stray" | sed 's/^/      /'
+      fail=1
+    else
+      ok "主仓无 untracked 文件（stray 闸）"
+    fi
+  fi
+
+  # 3h5d. 环境漂移闸：python 解析到的 agent_stack 必须在主仓。
+  #      epic 切片在 worktree 里做 editable 安装会劫持全局解析——
+  #      实锤 2026-11-16：worktree 的 .pth 按字母序排在主仓 .pth 之前，
+  #      全系统所有新起的 python 进程（due 任务/静态检查）崩了 10h+，
+  #      而 18:11 启动的 flow 靠内存里的旧代码照常跑—— doctor 之前
+  #      完全看不见这类"环境层"故障。
+  _resolved="$(python3 -c 'import agent_stack as _a; print(getattr(_a, "__file__", "") or "")' 2>/dev/null)"
+  case "$_resolved" in
+    "$STACK"/src/*) ok "agent_stack 解析在主仓（环境无漂移）" ;;
+    "") bad "agent_stack 导入失败（python 环境坏了）→ python3 -c 'import agent_stack' 看报错"; fail=1 ;;
+    *) bad "agent_stack 解析到仓库之外（worktree/安装劫持？）：$_resolved → 删掉 site-packages 里指向该处的 .pth"; fail=1 ;;
+  esac
+
+  # 3h6. 权限边界（第 9 步的核心，2026-10-30 补齐）
+  #      为什么单独一节：doctor 之前**完全没有提权检查**，所以
+  #      `<user> ALL=(ALL) NOPASSWD: ALL` 和 docker 组这两条存在了整整
+  #      一个多月，doctor 一路"全部通过"。有 priv-exec 的参数白名单在，
+  #      看起来像做了权限收紧，其实一条 `sudo -n bash` 就绕过去了。
+  if command -v sudo >/dev/null 2>&1; then
+    sl="$(sudo -n -l 2>&1 || true)"
+    if printf '%s' "$sl" | grep -q "NOPASSWD: ALL"; then
+      bad "sudoers 里有 NOPASSWD: ALL —— priv-exec 白名单形同虚设"; fail=1
+    else
+      ok "sudoers 无 NOPASSWD: ALL"
+    fi
+    if printf '%s' "$sl" | grep -q "priv-exec"; then
+      ok "priv-exec 在免密白名单里（特权通路可用）"
+    else
+      bad "priv-exec 不在免密白名单 —— 恢复/巡检会全部失效"; fail=1
+    fi
+    # 白名单在 ≠ 包装器在。`/usr/local/bin/priv-exec` 从来不由 install.sh 装
+    # （install.sh 一句 sudo 都没有，见 docs/PRIVILEGE-NOTES.md 第 1 步），
+    # 所以它是"手工装过一次之后没人再核对"的那类东西：仓库里的
+    # `scripts/priv-exec` 改了参数白名单，设备上那份不会跟着变，而 sudoers
+    # 只允许跑那个绝对路径 —— 于是**真正的闸门是设备上的旧副本**。
+    if [ ! -x /usr/local/bin/priv-exec ]; then
+      bad "/usr/local/bin/priv-exec 不存在 —— 按 docs/PRIVILEGE-NOTES.md 第 1 步装"; fail=1
+    elif cmp -s /usr/local/bin/priv-exec "$STACK/scripts/priv-exec"; then
+      ok "部署的 priv-exec 与仓库一致"
+    else
+      bad "部署的 priv-exec 与 scripts/priv-exec **不一致**（跑的是旧白名单）"; fail=1
+      printf '%s\n' "      核对差异：diff /usr/local/bin/priv-exec $STACK/scripts/priv-exec" \
+                    "      更新：    sudo cp $STACK/scripts/priv-exec /usr/local/bin/priv-exec" \
+                    | sed 's/^/      /'
+    fi
+  fi
+
+  # 3h7. 模型供应商（多供应商）
+  #      为什么单独一条：加第二家供应商之后，"某家没配密钥"会表现为
+  #      "模型偶尔用不了"，很难和限流区分。这里显式报出来。
+  if [ -f "$STACK/scripts/providers-status.py" ]; then
+    pstat="$(python3 "$STACK/scripts/providers-status.py" 2>&1)"
+    # 必须按**字段**判断（列定义见 providers-status.py）：
+    #   2 usable / 3 has_key / 8 required / 9 route / 10 global egress
+    # 2026-11-02 起是**单一出口**（egress=gateway）：所有模型请求（含
+    # agent 会话）都从网关出网，nvidia 不再直连。所以只有出口那条链路
+    # 的凭据是必需的；nous/amd/nvidia 没配直连密钥只是目录项，不是故障。
+    # 把"缺直连密钥"报成红灯笼会让 doctor 永远红着，真问题就被淹了。
+    egress="$(printf '%s\n' "$pstat" | awk -F'\t' 'NR==1{print $10}')"
+    missing="$(printf '%s\n' "$pstat" | awk -F'\t' '$8=="1" && $2!="True"{print $1}')"
+    if [ -n "$egress" ]; then
+      dormant="$(printf '%s\n' "$pstat" | awk -F'\t' -v eg="$egress" \
+        '$1!=eg && $3=="False" && $8!="1"{print $1}' | tr '\n' ' ')"
+      if [ -n "$missing" ]; then
+        bad "统一出口 $egress 不可用（缺密钥，所有模型请求都会失败）：$missing"
+        fail=1
+      else
+        ok "模型供应商：$(printf '%s' "$pstat" | awk -F'\t' '{printf "%s(%s) ", $1, ($4=="0" && $5=="True" ? "兜底" : $4"个chat")}')"
+        ok "统一出口：所有模型请求 → $egress（直连供应商只保留目录）"
+      fi
+      [ -n "$dormant" ] && ok "未配直连密钥的目录项（请求仍经 $egress）：$dormant"
+    else
+      # 旧口径：没有全局出口时，每家的凭据都要能支撑自己的模型。
+      dormant="$(printf '%s\n' "$pstat" | awk -F'\t' '$2=="True" && $3=="False" && $7=="" && $8!="1"{print $1}')"
+      routed="$(printf '%s' "$pstat" | awk -F'\t' '$2=="True" && $3=="False" && $7!=""{printf "%s→%s ", $1, $7}')"
+      if [ -n "$missing" ]; then
+        bad "有供应商缺密钥（该家供 agent 会话的模型会全部失败）：$missing"
+        fail=1
+      else
+        ok "模型供应商：$(printf '%s' "$pstat" | awk -F'\t' '{printf "%s(%s) ", $1, ($4=="0" && $5=="True" ? "兜底" : $4"个chat")}')"
+      fi
+      [ -n "$routed" ] && ok "直连未配密钥，已自动改走 fallback：$routed"
+      [ -n "$dormant" ] && warn "直连供应商未配密钥，其直连模型已停用（不影响网关）：$dormant"
+    fi
+  fi
+
+  # 3h8. 调用策略（能力优先 / 冷却 / 并发去重）
+  if [ -f "$STACK/scripts/policy-status.py" ]; then
+    pst="$(python3 "$STACK/scripts/policy-status.py" 2>&1)"
+    if printf '%s' "$pst" | grep -q "^ERR"; then
+      bad "调用策略不可用：$(printf '%s' "$pst" | head -1)"
+      fail=1
+    else
+      ptop="$(printf '%s' "$pst" | awk -F'\t' '$1=="TOP"{print $2}')"
+      pcool="$(printf '%s' "$pst" | awk -F'\t' '$1=="COOLING"{print $2}')"
+      ptotal="$(printf '%s' "$pst" | awk -F'\t' '$1=="TOTAL"{print $2}')"
+      pheld="$(printf '%s' "$pst" | awk -F'\t' '$1=="HELD"{print $2}')"
+      pstale="$(printf '%s' "$pst" | awk -F'\t' '$1=="STALE"{print $2}')"
+      ok "调用策略：$ptotal 个候选，冷却中 $pcool，占用 $pheld（卡住 $pstale）｜头部 $ptop"
+      # 卡住的持有 = 进程还在但没心跳。超过 90s 就该被释放了，
+      # 还留着说明 reap 没跑到——这是个需要人看一眼的信号。
+      if [ "${pstale:-0}" -gt 0 ]; then
+        warn "有 $pstale 个租约卡住（进程活着但没续租），2 分钟内会自动释放"
+      fi
+    fi
+  fi
+
+  if id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+    bad "当前用户在 docker 组 —— docker socket 等价 root"; fail=1
+  else
+    ok "当前用户不在 docker 组"
+  fi
+
+  # 组变更只对**新登录**生效。systemd --user 管理器是开机时起的，
+  # 它带着旧组，所有用户服务都继承 —— 所以摘组后必须重启才真正生效。
+  # 这一条只 warn：重启是运维动作，不该让 doctor 变成必须重启才通过。
+  dgid="$(getent group docker 2>/dev/null | cut -d: -f3)"
+  if [ -n "$dgid" ]; then
+    hold=0
+    for p in /proc/[0-9]*; do
+      [ -r "$p/status" ] || continue
+      awk -v g="$dgid" '/^Groups:/{for(i=2;i<=NF;i++) if($i==g) f=1} END{exit(f?0:1)}' \
+        "$p/status" 2>/dev/null && hold=$((hold+1))
+    done
+    if [ "$hold" -gt 0 ]; then
+      warn "有 $hold 个进程仍持有 docker 组（组变更只对新登录生效，重启后清除）"
+    else
+      ok "没有进程持有 docker 组"
+    fi
+  fi
+
+  # 3i. 系统动作白名单（自主执行系统级操作的唯一扩权入口）
+  python3 - "$STACK/config/actions.json" <<'PYEOF'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    acts = d.get("actions") or {}
+except Exception:
+    print("  \033[33m!\033[0m 缺 config/actions.json：系统级动作一律不可自主执行")
+    raise SystemExit(0)
+ro = [k for k, v in acts.items() if v.get("risk") == "readonly"]
+rw = [k for k, v in acts.items() if v.get("risk") != "readonly"]
+if not ro:
+    print("  \033[33m!\033[0m 白名单没有只读验证规则（计划无法自证生效）")
+elif rw:
+    print("  \033[32m✓\033[0m 系统动作白名单：%d 条可执行 / %d 条只读验证" % (len(rw), len(ro)))
+else:
+    print("  \033[33m!\033[0m 白名单只有只读规则，没有可执行动作")
+PYEOF
+
+  # 4. 付费后端是否被钉死
+  python3 - <<'PY' || fail=1
+import sys, yaml, pathlib
+p = pathlib.Path.home()/".hermes"/"config.yaml"
+c = yaml.safe_load(p.read_text()) or {}
+w = c.get("web") or {}; b = c.get("browser") or {}
+bad = []
+if w.get("search_backend") in (None, "nous", "firecrawl", "exa", "parallel", "tavily", "perplexity"):
+    bad.append(f"search_backend={w.get('search_backend')}")
+if w.get("extract_backend") in ("nous", "firecrawl", "exa", "parallel", "tavily", "perplexity"):
+    bad.append(f"extract_backend={w.get('extract_backend')}")
+if b.get("cloud_provider") not in (None, "local"):
+    bad.append(f"browser.cloud_provider={b.get('cloud_provider')}")
+if bad:
+    print("  \033[31m✗\033[0m 付费后端未钉死: " + ", ".join(bad)); sys.exit(1)
+print("  \033[32m✓\033[0m 付费后端已避开（search=%s extract=%s browser=%s）"
+      % (w.get("search_backend"), w.get("extract_backend"), b.get("cloud_provider")))
+PY
+
+  # 5. vendored 源码有没有被改过
+  local reg="$HERMES_HOME/hermes-agent/agent/web_search_registry.py"
+  if [ -f "$reg" ] && grep -q '^_LEGACY_PREFERENCE = ("firecrawl"' "$reg" 2>/dev/null; then
+    ok "vendored 源码未被改动（原厂顺序）"
+  elif [ -f "$reg" ]; then
+    warn "vendored 源码可能被改过，建议还原（本项目不依赖源码修改）"
+  fi
+
+  # 6. 密钥是否泄漏到模型可见文件
+  local leak=0
+  for f in "$HERMES_HOME/config.yaml" "$HERMES_HOME/.env" "$HERMES_HOME/SOUL.md"; do
+    [ -f "$f" ] || continue
+    grep -qE 'gsk_|sk-or-|AIza' "$f" 2>/dev/null && { bad "疑似密钥出现在 $f"; leak=1; fail=1; }
+  done
+  [ "$leak" = "0" ] && ok "配置文件无明文密钥"
+
+  # hermes 适配契约：栈会话固定跑的 profile 必须带 MCP/子agent/浏览器配置
+  _pc="$(_engine_q '
+import json
+from pathlib import Path
+from agent_stack import config as CFG
+cfg = json.loads((CFG.CONFIG / "hermes-profiles.json").read_text(encoding="utf-8"))
+prof = cfg.get("execution_profile") or "worker"
+import yaml
+d = yaml.safe_load((Path.home() / ".hermes" / "profiles" / prof / "config.yaml").read_text(encoding="utf-8")) or {}
+mcp = sorted((d.get("mcp_servers") or {}).keys())
+want = cfg.get("required_profile_settings", {}).get("mcp_servers", [])
+miss = [m for m in want if m not in mcp]
+def _find(d, key):
+    if isinstance(d, dict):
+        if key in d:
+            return d[key]
+        for v in d.values():
+            r = _find(v, key)
+            if r is not None:
+                return r
+    return None
+
+sub = _find(d, "subagent_auto_approve")
+print(f"{prof}|{miss}|{sub}")
+' 2>/dev/null)"
+  if [ -n "$_pc" ]; then
+    _pp="${_pc%%|*}"; _rest="${_pc#*|}"; _pmiss="${_rest%%|*}"; _psub="${_rest##*|}"
+    if [ "$_pmiss" = "[]" ] && [ "$_psub" = "True" ]; then
+      ok "hermes 适配契约：$_pp profile（MCP=filesystem+git，子agent 自动批准）"
+    else
+      bad "hermes 适配契约不满足：$_pp profile 缺 MCP=$_pmiss 或 subagent_auto_approve=$_psub"
+    fi
+  else
+    warn "读不到 profile 契约（config/hermes-profiles.json）——栈会话退回 worker 出厂值"
+  fi
+
+  cmd_unit
+
+  echo
+  if [ "$fail" = "0" ]; then
+    printf '%s全部通过%s\n' "$c_g" "$c_0"
+  else
+    printf '%s有问题，见上面标红的项。多数情况跑一次 agent-stack install 即可修复%s\n' "$c_y" "$c_0"
+  fi
+  return "$fail"
+}
+
+# ─────────────────────────── tiers ───────────────────────────
+cmd_tiers() {
+  # switch-tier.sh 是 shell 脚本，别拿 python3 去跑它（旧版就是那么写的，
+  # python3 报语法错、退出码非零，再靠 || 兜回 bash，白起一个进程）
+  local s="$STACK/scripts/switch-tier.sh"
+  if [ ! -f "$s" ]; then bad "缺少 $s"; return 1; fi
+  bash "$s" "$@"
+}
+
+# ─────────────────────────── tasks ───────────────────────────
+cmd_tasks() {
+  hdr "任务账本"
+  # 读 ~/topics/*/ledger.json，不是 hermes kanban。
+  # 系统在 2026-10-30 之后把任务状态放进了 topic 账本，kanban 那条路
+  # 早就不写了——原来这里转发 `hermes kanban list`，输出永远是
+  # "(no matching tasks)" 加两句英文提示，等于告诉用户"你没有任务"。
+  python3 - "$HOME/topics" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+if not root.is_dir():
+    print("  （还没有任何 topic）")
+    raise SystemExit(0)
+
+rows = []
+for d in sorted(root.iterdir()):
+    led = d / "ledger.json"
+    if not led.is_file():
+        continue
+    try:
+        tasks = (json.loads(led.read_text(encoding="utf-8")) or {}).get("tasks") or {}
+    except Exception:  # noqa: BLE001
+        continue
+    states = [str(v.get("state") or "") for v in tasks.values()]
+    pend = sum(1 for s in states if s == "pending")
+    run = sum(1 for s in states if s == "running")
+    done = sum(1 for s in states if s == "succeeded")
+    fail = sum(1 for s in states if s.startswith("failed"))
+    last = max([str(v.get("updated_at") or "") for v in tasks.values()] or [""])
+    rows.append((d.name, pend, run, done, fail, last[:16] or "—"))
+
+if not rows:
+    print("  （还没有任何账本）")
+    raise SystemExit(0)
+
+for name, pend, run, done, fail, last in rows:
+    print(f"  {name:<12} 待办 {pend} / 进行中 {run} / 已完成 {done} / 失败 {fail}   最近 {last}")
+PY
+  echo
+  echo "  某个项目的详情: agent-stack topic status <topic>"
+  echo "  自主推进器:     agent-stack loop status（司机是谁由 systemd enable 状态决定）"
+}
+
+# ─────────────────────────── keys ───────────────────────────
+cmd_keys() {
+  case "${1:-list}" in
+    list|"") bash "$STACK/scripts/add-key.sh" --list ;;
+    test)    bash "$STACK/scripts/add-key.sh" --test ;;
+    login)   bash "$STACK/scripts/login.sh" "${2:-}" ;;
+    *)       bash "$STACK/scripts/add-key.sh" "$@" ;;
+  esac
+}
+
+# ─────────────────────────── 消息 ───────────────────────────
+cmd_tell() {
+  if [ $# -lt 2 ]; then
+    hdr "用法"
+    echo "  agent-stack tell <agent> \"<一句话>\"     给某个 agent 写 prompt"
+    echo "  agent-stack tell '*' \"<一句话>\"        广播"
+    echo "  agent-stack inbox <agent>               看某人收件箱"
+    echo "  agent-stack agents                      列出所有 agent"
+    echo
+    echo "  ${c_dim}消息落到 ~/.hermes/autonomous/message_queue/，"
+    echo "  systemd path unit 立刻触发投递，不是定时轮询。${c_0}"
+    return 0
+  fi
+  python3 "$STACK/scripts/tell.py" send "$1" "$2" "${@:3}"
+}
+
+cmd_inbox()  { python3 "$STACK/scripts/tell.py" inbox "${1:?用法: agent-stack inbox <agent> [--unread] [--mark-read]}" "${@:2}"; }
+cmd_agents() { python3 "$STACK/scripts/tell.py" agents; }
+
+cmd_bridge() {
+  hdr "消息投递（手动跑一轮）"
+  python3 "$STACK/scripts/agent-bridge.py" "$@"
+}
+
+# ─────────────────────────── RSI ───────────────────────────
+cmd_rsi() {
+  local mode="${1:-status}"
+  case "$mode" in
+    review)
+      hdr "立即复盘（跳过时间闸门）"
+      ( cd "$HOME/.hermes/autonomous" && python3 rsi_loop.py review ) 2>&1 | tail -20
+      ;;
+    plan)
+      hdr "立即推进一个目标"
+      ( cd "$HOME/.hermes/autonomous" && python3 rsi_loop.py plan ) 2>&1 | tail -20
+      ;;
+    status|"")
+      hdr "RSI 状态"
+      python3 - <<'PY' 2>/dev/null
+import json, pathlib
+p = pathlib.Path.home()/".hermes"/"autonomous"/"rsi-state.json"
+c = pathlib.Path.home()/".hermes"/"autonomous"/"rsi-event-counter.json"
+if p.exists():
+    s = json.loads(p.read_text())
+    print(f"  tick 次数     {s.get('ticks', 0)}")
+    print(f"  目标游标      {s.get('goal_index', 0)}")
+import time
+if p.exists():
+    s = json.loads(p.read_text())
+    for k, label in (("last_review","上次复盘"), ("last_plan","上次派活")):
+        v = s.get(k, 0)
+        print(f"  {label}      {int((time.time()-v)/60)} 分钟前" if v else f"  {label}      从未")
+if c.exists():
+    import os
+    n = json.loads(c.read_text()).get("n", 0)
+    thr = int(os.environ.get("RSI_REVIEW_EVERY_N", "10"))
+    print(f"  完成计数      {n}/{thr}（到阈值自动触发复盘）")
+PY
+      echo
+      echo "  事件驱动：每完成 10 个任务自动复盘，不再靠定时器"
+      echo "  （阈值由 RSI_REVIEW_EVERY_N 控制，见 agent-bridge.py；"
+      echo "   轻量通道的短消息不计入，否则一串「收到」就能顶起一轮复盘）"
+      echo "  手动触发：agent-stack rsi review"
+      ;;
+    *) bad "用法: agent-stack rsi [status|review|plan]" ;;
+  esac
+}
+
+# ─────────────────────────── 看板 ───────────────────────────
+cmd_dash() {
+  local ip; ip="$(hostname -I | awk '{print $1}')"
+  local tok; tok="${AGENT_DASH_TOKEN:-}"
+  [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/private/secrets.env" 2>/dev/null | cut -d= -f2- || true)"
+  [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/stack.env" 2>/dev/null | cut -d= -f2- || true)"
+  case "${1:-open}" in
+    open|"")
+      local st; st="$(svc_state agent-dashboard)"
+      if [ "$st" != "active" ]; then
+        warn "看板未运行，正在拉起…"
+        systemctl --user start agent-dashboard 2>/dev/null; sleep 2
+      fi
+      hdr "Agent 活动看板"
+      if [ -n "$tok" ]; then
+        # 带令牌的地址：首次打开会种 cookie，之后可以直接用不带参数的地址
+        echo "  http://$ip:9200/?t=$tok"
+        echo
+        echo "  ${c_dim}看板会把消息原文和模型 prompt 吐出来，所以要求令牌。"
+        echo "  打开一次后浏览器会记住 cookie，之后 http://$ip:9200 也能进。${c_0}"
+      else
+        echo "  http://$ip:9200"
+        warn "没有配置 DASH_TOKEN——同网段的任何设备都能读到全部对话内容"
+        echo "  修：往 config/private/secrets.env（或旧版 config/stack.env）加一行 DASH_TOKEN=<随机串>，重启 agent-dashboard"
+      fi
+      echo
+      echo "  显示：每个 agent 当前在跑什么 prompt、消息流、任务、RSI、服务、上游"
+      echo "  刷新：每 3 秒自动"
+      echo
+      echo "  在服务器上看终端版：agent-stack dash text"
+      ;;
+    token)
+      echo "$tok"
+      ;;
+    text)
+      python3 "$STACK/scripts/dash-text.py"
+      ;;
+    *) bad "用法: agent-stack dash [open|text|token]" ;;
+  esac
+}
+
+cmd_console() {
+  local ip; ip="$(hostname -I | awk '{print $1}')"
+  local tok; tok="${AGENT_DASH_TOKEN:-}"
+  [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/private/secrets.env" 2>/dev/null | cut -d= -f2- || true)"
+  [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/stack.env" 2>/dev/null | cut -d= -f2- || true)"
+  case "${1:-open}" in
+    open|"")
+      local st; st="$(svc_state agent-dashboard)"
+      if [ "$st" != "active" ]; then
+        warn "控制台服务未运行，正在拉起…"
+        systemctl --user start agent-dashboard 2>/dev/null; sleep 2
+      fi
+      hdr "控制台 v4（Lancer）"
+      if [ -n "$tok" ]; then
+        echo "  http://$ip:9200/console?t=$tok"
+      else
+        echo "  http://$ip:9200/console"
+        warn "没有配置 DASH_TOKEN——同网段任何设备都能提交介入/改设置"
+      fi
+      echo
+      echo "  总览 / 主题 / 架构 / 设置 / 事件。主题详情里可以选定会话、"
+      echo "  写一句纠正，系统会带着这句话重跑受影响的链路。"
+      ;;
+    token) echo "$tok" ;;
+    *) bad "用法: agent-stack console [open|token]" ;;
+  esac
+}
+
+# ─────────────────────────── 进入模式 ───────────────────────────
+cmd_enter() {
+  printf '%s%s╭──────────────────────────────────────────────────────────╮%s\n' "$c_b" "$c_0" ""
+  printf '%s  agent-stack · 多智能体系统%s\n' "$c_b" "$c_0"
+  printf '%s╰──────────────────────────────────────────────────────────╯%s\n' "$c_b" "$c_0"
+
+  local dead=0
+  for u in hermes-gateway bot-desktop bot-novnc; do
+    [ "$(svc_state "$u")" = "active" ] || dead=1
+  done
+  if [ "$dead" = "1" ]; then
+    warn "有服务未启动，正在拉起…"
+    systemctl --user start hermes-gateway bot-desktop bot-novnc 2>/dev/null
+    sleep 3
+  fi
+
+  cmd_status
+
+  hdr "从这里开始"
+  echo "  agent-stack tell <agent> \"话\"    给另一个 agent 写 prompt"
+  echo "  agent-stack inbox <agent>        看某人收件箱"
+  echo "  agent-stack submit \"你的目标\"    提交受审的多智能体任务"
+  echo "  agent-stack tasks                看任务进度与 agent 对话"
+  echo "  agent-stack tiers                看/切模型档位"
+  echo "  agent-stack doctor               自检（升级后先跑这个）"
+  echo
+  echo "  图形桌面  http://$(hostname -I | awk '{print $1}'):6080/vnc.html  (凭据由部署环境配置)"
+  echo "  管理看板  http://$(hostname -I | awk '{print $1}'):${DASH_PORT}        (凭据由部署环境配置)"
+  echo "  Agent看板 http://$(hostname -I | awk '{print $1}'):9200        每个 agent 在干什么"
+  echo
+  echo "  ${c_dim}普通 Hermes 仍然可用：直接敲 hermes${c_0}"
+  echo
+}
+
+cmd_install() { bash "$STACK/install.sh" "$@"; }
+
+cmd_help() {
+  cat <<EOF
+
+agent-stack — 多智能体系统
+
+  不知道从哪开始？
+    agent-stack            拉起服务 + 显示全栈状态（最常用，只读）
+    agent-stack doctor     自检；有红项先跑这个
+
+  看状态 · 只读，不花 token
+    status                 服务 / 模型链路 / 网关 / 资源，一屏看完
+    agents                 每个 agent 在干什么（谁在跑、跑了多久）
+    tasks                  任务账本：待办 / 进行中 / 已完成
+    loop [status]          自主推进器：租约在谁手里、卡在哪一步
+    health [--json]        资源与服务的机器可读快照
+    report [--json]        今日报告（改了什么、要不要回滚）
+
+  交任务 · 会花 token
+    submit "目标"          提交新目标到 Quad-Step Unit 树（推荐）
+    task "目标"            submit 的兼容别名；可选 [--topic 名字]
+    topic <子命令>         项目隔离：new / list / status / pause / resume / enqueue
+    tell <agent> "话"      给某个 agent 写 prompt（事件驱动，非定时）
+    inbox <agent>          看某个 agent 的收件箱
+    room say "..."         群聊；@名字 会让它动手
+
+  诊断与修复
+    doctor                 配置/权限/静态检查对不对（改了配置后跑，不花 token）
+    install                重新应用配置（幂等；Hermes 升级后跑）
+    selftest [models|tiers|burst]   模型链通不通（会花少量 token）
+    route                  现在派活会落到哪个模型（不写租约）
+    review [run|show]      昨天改的东西有没有把系统搞坏（推进器空闲时按 >20h 触发，也可手动）
+    queue-gc               清理过期队列文件
+    backup [--list]        状态备份（每日自动一份；--list 看现有）
+    activity               谁刚才干了什么（--watch 5 实时刷新 / --agent worker）
+    notify --test          推一条测试消息到手机（先接平台）
+    shot                   把观测台截成图发到手机（--page flow 看旧看板）
+    models                 模型稳定性实账（成功率/429/延迟），--hours 24 看一天
+    intake "请求"          分诊：该不该进系统、属于哪个 topic、动哪些文件
+    flow [run|status|topics|workstreams|delivery|deliveries|handoff|phases]
+                           v3 流程：推进一步 / 看阶段 / 看工作流 / 交付物集中 / 读交接包
+    delivery [topic|--all] 交付物集中：~/deliverables/<topic>/（--all 回填，--force 重收）
+    submit "目标"          提交任务（等价 flow submit，默认 origin=human）
+    needs-human            待人工处理的事（系统判断「该你来」的清单）
+    maintenance [--dry-run] 维护：curator / 会话库瘦身 / 供应链扫描 / worktree 回收
+    supervisor             监督者状态 + 到期任务（事件驱动，替代全部定时器）
+    due [status|run|force <name>]  到期维护任务（由推进器空闲时执行）
+    tools                  列出人工工具（按需手动跑，不常驻）
+
+    health 与上面不同：它只采样资源（内存/温度/负载），不做判断，
+    按需手动跑，不会自动写入任何状态。
+
+  四个「体检」的分工见 docs/README.md §5，别混用。
+
+  看板
+    dash [open|text]       浏览器 / 终端
+
+  急停与恢复
+    halt                   急停：停推进器（当前引擎）/ supervisor / 消息桥（做完手上这件就停）
+    halt --now             急停：立刻停，连同正在跑的会话一起杀（双跑时两个都停）
+    halt status            看是否处于急停状态
+    resume                 恢复运行（先桥、再**该开车的那个**推进器、最后 supervisor）
+
+  其他
+    keys [list|test|login <平台>]    上游密钥
+    platform [status|wecom|telegram] 消息平台入口
+    bridge                 手动跑一轮消息投递（正常由 inotify 自动触发）
+    tiers [show|planner|executor|reviewer]  模型档位
+    rsi [status|review|plan]         自我改进
+    loop [start|stop|status|reset]   手动控制推进器
+
+  普通 Hermes 不受影响，直接敲 \`hermes\` 即可。
+  项目目录：$STACK
+  架构文档：docs/ARCHITECTURE-V4.md（当前版）
+EOF
+}
+
+cmd_halt() {
+  local mode="${1:-soft}"
+  local halt="$HOME/life/HALTED"
+
+  if [ "$mode" = "status" ]; then
+    hdr "急停状态"
+    if [ -f "$halt" ]; then
+      bad "系统处于急停状态"
+      python3 - "$halt" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    d = {}
+print(f"      时间：{d.get('at', '?')}")
+print(f"      方式：{d.get('mode', '?')}")
+PY
+      echo "  恢复：agent-stack resume"
+    else
+      ok "系统未急停（正常运行）"
+    fi
+    return 0
+  fi
+
+  hdr "急停"
+
+  # 1. 先写标记。顺序很重要：先落标记，后停服务。
+  # 反过来的话，停服务期间如果有监督者把 conductor 拉起来，它会先干一轮
+  # 才看到标记。
+  mkdir -p "$HOME/life"
+  python3 - "$halt" "$mode" <<'PY'
+import datetime, json, sys
+p, mode = sys.argv[1], sys.argv[2]
+json.dump({
+    "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    "mode": mode,
+    "by": "agent-stack halt",
+}, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+PY
+  ok "已写急停标记 ~/life/HALTED（即使服务被拉起也不会工作）"
+
+# 2. 请求推进器优雅退出：认的是上面那份 HALTED（每轮开工前查一次）。
+  # 光写文件不够：推进器空闲时在 select 上等事件，看不见文件变化。
+  # 必须同时喊一声，它才会立刻重新检查停止标记（否则要等睡满，可能是 6 小时）。
+  python3 "$STACK/scripts/wake.py" halt >/dev/null 2>&1 || true
+
+  # 3. 先停推进器，再停监督者。
+  # 顺序有讲究：监督者会检查服务并重启它们。如果先停监督者、
+  # 而它正好在跑，它跑完时会把 bridge.path 重新拉起来——
+  # 实测 2026-11-01 18:18 就撞上了，halt 报"已停"，两秒后又是 active。
+  #
+  # 名单是"所有推进器单元"而不是"该开车的那个"：急停讲的是什么都没在推，
+  # 切错引擎/双跑时按单名停会留下另一个还在干活，而报告显示"已急停"。
+  if [ "$mode" = "now" ] || [ "$mode" = "--now" ]; then
+    # KillMode=control-group：停服务会连同它拉起的 hermes 会话一起杀掉
+    local _n=0
+    for u in $(loop_units_all); do
+      if systemctl --user is-active "$u" >/dev/null 2>&1; then
+        systemctl --user stop "$u" 2>/dev/null && { ok "已强停 $u（连同正在跑的会话）"; _n=$((_n+1)); }
+      fi
+    done
+    [ "$_n" = 0 ] && ok "没有推进器在跑（无需强停）"
+  else
+    ok "已请求推进器退出（做完手上这件就停；v3 认 HALTED，下一轮不再接活）"
+  fi
+
+  # 4. 停监督者。**这一步不能省**：它会在推进器退出后把它拉起来——
+  # 急停期间那就是在和人对干。业务定时器已全部退役
+  # （systemd/retired/README.md），这里停的是**常驻监督者**。
+  if systemctl --user is-active agent-supervisor.service >/dev/null 2>&1; then
+    systemctl --user stop agent-supervisor.service 2>/dev/null \
+      && ok "已停 agent-supervisor（监督者）"
+  else
+    ok "监督者本来就没在跑"
+  fi
+  # 兼容：机器上若还残留旧定时器，一并停掉
+  local stopped=0
+  for t in agent-recover.timer agent-daily-review.timer \
+           agent-model-refresh.timer agent-model-sweep.timer \
+           agent-maintenance.timer; do
+    if systemctl --user is-active "$t" >/dev/null 2>&1; then
+      systemctl --user stop "$t" 2>/dev/null && { ok "已停残留定时器 $t"; stopped=$((stopped+1)); }
+    fi
+  done
+
+  # 5. 停消息桥（队列里再来的消息不会被处理）
+  systemctl --user stop agent-bridge.path 2>/dev/null
+  systemctl --user is-active agent-bridge.path >/dev/null 2>&1 \
+    || ok "已停 agent-bridge.path"
+
+  # 5.5 Hermes 侧的闸（免费能力，原来没用上）。
+  # `hermes pause` 会停 cron / kanban dispatch / 新 gateway 回合。
+  # 只停 agent-stack 的话，Hermes 自己的定时任务和看板派发还在跑，
+  # 它们同样会调模型、同样会改文件。急停就该是"整机停手"。
+  if command -v "$HOME/.local/bin/hermes" >/dev/null 2>&1; then
+    if "$HOME/.local/bin/hermes" pause >/dev/null 2>&1; then
+      ok "已 hermes pause（cron / kanban dispatch / 新会话）"
+    else
+      warn "hermes pause 未成功（不影响 agent-stack 侧急停）"
+    fi
+  fi
+
+  # 6. 复查：正在收尾的 recover 可能在上面的间隙把服务拉回来
+  sleep 2
+  for u in $(loop_units_all) agent-bridge.path; do
+    if systemctl --user is-active "$u" >/dev/null 2>&1; then
+      systemctl --user stop "$u" 2>/dev/null \
+        && warn "$u 被 recover 拉回来过，已再次停止"
+    fi
+  done
+
+  echo
+  echo "  看板等只读服务没有停（不影响使用）。"
+  echo "  恢复：agent-stack resume"
+}
+
+cmd_resume() {
+  hdr "恢复"
+  local halt="$HOME/life/HALTED"
+
+  if [ ! -f "$halt" ]; then
+    warn "系统本来就没急停，仍然会重新拉起服务"
+  else
+    rm -f "$halt" && ok "已清除急停标记"
+  fi
+
+  # 顺序：先恢复"被动触发"的（path），最后恢复主动干活的推进器。
+  # 反过来的话推进器先跑起来，监督者启动时又去重启它，会打断当前任务。
+  # 定时器已退役：现在恢复的是**常驻监督者**（事件驱动，替代原来的 recover/daily/
+  # model-refresh/model-sweep/maintenance 五个 timer）。
+  # 放在推进器之后启动：让它先看到一个已经在跑的推进器，避免重复拉起。
+
+  # 起来的是**当前该开车的那个**，不是写死的 conductor：
+  # 切到 v3 之后 `resume` 若还去 start conductor，等于在急停恢复这一步
+  # 把系统悄悄切回 v2——而这正是没人会注意到的那种回退。
+  local _want="$(loop_unit)"
+  systemctl --user start agent-bridge.path 2>/dev/null && ok "已恢复 agent-bridge.path（inotify 监听）"
+  systemctl --user start "$_want" 2>/dev/null && ok "已恢复 $_want"
+  systemctl --user start agent-supervisor.service 2>/dev/null \
+    && ok "已恢复 agent-supervisor（事件驱动监督）"
+
+  # Hermes 侧最后解除（和 halt 的顺序相反：先让 agent-stack 起来，
+  # 再放开 Hermes 的 cron/kanban，避免它抢在前面派发）
+  if command -v "$HOME/.local/bin/hermes" >/dev/null 2>&1; then
+    "$HOME/.local/bin/hermes" resume >/dev/null 2>&1 \
+      && ok "已 hermes resume（cron / kanban dispatch）"
+  fi
+
+  sleep 2
+  echo
+  local a; a="$(systemctl --user is-active "$_want" 2>/dev/null)"
+  local p; p="$(systemctl --user is-active agent-bridge.path 2>/dev/null)"
+  if [ "$a" = "active" ] && [ "$p" = "active" ]; then
+    ok "系统已恢复运行（$_want=$a bridge=$p）"
+  else
+    bad "恢复后状态异常：$_want=$a bridge=$p"
+    echo "      看日志：journalctl --user -u $(basename "$_want" .service) -n 30"
+  fi
+  # 服务 active ≠ 真的在开车：租约还在上一任手里时，新引擎会自己退场，
+  # 而 systemd 那边看起来"起好了"。这一句是给"恢复了但没在干活"留的证据。
+  echo "      租约：$(loop_holder)"
+}
+
+
+cmd_unit() {
+  hdr "递归三角单元闸"
+  # unit.* 语义一致性（B4+ 登记债清偿）：load() 的 fail-closed 闸管"能不能
+  # 跑"，doctor 管"配置说话算不算数"。
+  if python3 - <<'PY' 2>/dev/null
+import json, pathlib, sys
+p = pathlib.Path.home() / "agent-stack" / "config" / "limits.json"
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+except Exception as e:
+    print(f"      unit 限额面板读不动：{type(e).__name__}")
+    sys.exit(1)
+u = d.get("unit") or {}
+problems = []
+if u.get("intake_cutover"):
+    for k in ("topic_max_calls", "topic_max_tokens",
+              "topic_max_active_wall_h", "max_total_units"):
+        v = u.get(k)
+        if not (isinstance(v, (int, float)) and v > 0):
+            problems.append(f"cutover 开但 {k} 未配正数（fail-closed 会拒提交）")
+    if int(u.get("max_depth") or 1) > 1 and not u.get("b3_gate_passed"):
+        problems.append("max_depth>1 但 b3_gate_passed=false（深度放开三条件未满足）")
+if u.get("adapt_promotion") and not u.get("b3_gate_passed"):
+    problems.append("adapt_promotion 开但 b3_gate_passed=false（提升触发需评测证据+人审）")
+ws = u.get("wave_size")
+if not (isinstance(ws, int) and 1 <= ws <= 8):
+    problems.append(f"wave_size 必须是 [1,8] 的整数（当前 {ws}）")
+if problems:
+    for x in problems:
+        print(f"      ✗ {x}")
+    sys.exit(1)
+print(f"      cutover={bool(u.get('intake_cutover'))} max_depth="
+      f"{u.get('max_depth', 1)} wave_size={ws} "
+      f"adapt_promotion={bool(u.get('adapt_promotion'))} "
+      f"b3_gate_passed={bool(u.get('b3_gate_passed'))}")
+PY
+  then ok "unit.* 语义一致（容器入口/波次/提升触发/深度三条件）"
+  else bad "unit.* 配置语义问题（明细见上）→ 改 config/limits.json"; fail=1; fi
+}
+
+
+cmd_supervisor() {
+  hdr "监督者"
+  local s; s="$(systemctl --user is-active agent-supervisor.service 2>/dev/null)"
+  if [ "$s" = "active" ]; then ok "agent-supervisor  $s"; else bad "agent-supervisor  $s"; fi
+  python3 - <<'PY' 2>/dev/null
+import json, pathlib
+p = pathlib.Path.home() / "life" / "supervisor.json"
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    print("  还没有状态文件（监督者未启动过）")
+    raise SystemExit
+print(f"  启动于 {d.get('started')}  pid={d.get('pid')}")
+# 监督者盯的是**推进器**，而键名跟着 engine 的表走（loop_unit/loop_pid）：
+# 以前写死 conductor_pid，切到 v3 之后这一行永远显示 None，
+# 而 None 看起来像"监督者没干活"，实际是读错了键。
+print(f"  推进器 {d.get('loop_unit')} pid={d.get('loop_pid')}"
+      f"  gateway pid={d.get('gateway_pid')}  网关可达={d.get('gateway_up')}")
+print(f"  心跳龄 {d.get('last_beat_age')}s   磁盘余 {d.get('disk_free_mb')}MB")
+q = d.get("queue") or {}
+if q:
+    print(f"  队列：{q.get('pending') or 0} 条（其中会触发执行 {q.get('triggering') or 0} 条）"
+          f"  卡住 {q.get('stuck')}  桥日志龄 {q.get('bridge_log_age')}s")
+for a in (d.get("actions") or [])[-5:]:
+    print(f"  最近动作 {a.get('at')} {a.get('do')}")
+PY
+  echo
+  hdr "到期维护（由推进器空闲时执行，不是定时器）"
+  python3 "$STACK/scripts/due.py" status 2>/dev/null
+  echo "  事件日志：tail -f ~/life/events/supervisor.jsonl"
+}
+
+cmd_needs_human() {
+  hdr "待人工处理"
+  python3 - "$HOME/life/needs-human.jsonl" <<'PY'
+import json
+import pathlib
+import sys
+from datetime import datetime
+
+p = pathlib.Path(sys.argv[1])
+rows = []
+if p.is_file():
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:  # noqa: BLE001
+            continue
+
+nowkey = datetime.now().strftime("%Y-%m-%d %H:%M")
+pending = [r for r in rows if not r.get("resolved")
+           and not (str(r.get("snooze_until") or "") > nowkey)]
+settled = len(rows) - len(pending)
+rows = pending
+
+if not rows:
+    print("  （没有未决待办）" + (f"（已处理/挂起 {settled} 件留档在案）" if settled else ""))
+    print()
+    print("  这个文件由自主循环写入：当它判断某件事该人来做")
+    print("  （需要特权 / 碰冻结区 / 需要决策），就会记一条在这里。")
+    raise SystemExit(0)
+
+now = datetime.now()
+for r in rows:
+    first = str(r.get("first_seen") or r.get("at") or "")
+    try:
+        days = (now - datetime.strptime(first[:19], "%Y-%m-%d %H:%M:%S")).days
+        age = f"等了 {days} 天" if days > 0 else "今天"
+    except Exception:  # noqa: BLE001
+        age = "—"
+    print(f"  · {str(r.get('problem') or '（未记录）')[:64]}")
+    print(f"    为什么该你来：{str(r.get('reason') or '')[:110]}")
+    print(f"    {age} · 首次 {first[:16]}")
+    print()
+
+print(f"  未决 {len(rows)} 件（已处理/挂起 {settled} 件留档在案）。"
+      f"控制台「待你处理」卡可直接标记；或处理后从 ~/life/needs-human.jsonl 移除对应行。")
+PY
+
+  # 隔离区透出（2026-11-22 深检：quarantined 容器是死端终态，恢复入口只有
+  # topic set-state/resume——不透出等于 owner 永远不知道有东西等他救）
+  python3 - "$HOME/topics" <<'PYQ'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+rows = []
+for m in root.glob("*/meta.json"):
+    try:
+        d = json.loads(m.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if d.get("phase") == "quarantined":
+        rows.append((str(d.get("updated_at") or ""),
+                     m.parent.name,
+                     str(d.get("quarantine_reason") or "（未记录原因）")))
+rows.sort(reverse=True)
+if rows:
+    print()
+    print(f"  隔离区 quarantined：{len(rows)} 个容器停在死端——这「该你来」")
+    print("    逐个查：./bin/agent-stack topic status <名>")
+    print("    恢复：./bin/agent-stack topic set-state <名> <task> <状态>  或  topic resume <名>")
+    for upd, name, why in rows[:12]:
+        print(f"  · {upd[:16]} {name[:56]}")
+        print(f"    原因：{why[:100]}")
+    if len(rows) > 12:
+        print(f"  …另有 {len(rows) - 12} 个更早的（控制台拓扑页可见全部）")
+PYQ
+}
+
+# ─────────────────────────── task ───────────────────────────
+cmd_task() {
+  # 旧命令兼容别名：所有新任务统一进入 Quad-Step Unit 树。
+  local goal="" name=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --topic|--name)
+        [ $# -ge 2 ] || { bad "$1 需要一个名称"; return 2; }
+        name="$2"; shift 2 ;;
+      --tier|--parallel|--workers|--dry-run)
+        bad "$1 属于已退役的经典 Pipeline；任务现由 Quad-Step 调度，请移除此参数"
+        return 2 ;;
+      -h|--help)
+        hdr "用法"
+        echo "  agent-stack task \"目标\" [--topic 名字]"
+        echo "  等价于 agent-stack submit \"目标\" [--name 名字]"
+        echo "  新任务进入 Quad-Step Unit 树；由唯一推进服务处理。"
+        return 0 ;;
+      --*) bad "未知参数：$1"; return 2 ;;
+      *)
+        if [ -z "$goal" ]; then goal="$1"; else goal="$goal $1"; fi
+        shift ;;
+    esac
+  done
+  if [ -z "$goal" ]; then
+    bad "缺少目标"; echo "  agent-stack submit \"你想让系统做什么\""; return 2
+  fi
+  local args=(submit "$goal" --origin human)
+  [ -n "$name" ] && args+=(--name "$name")
+  python3 "$STACK/scripts/flow.py" "${args[@]}"
+}
+
+cmd_tools() {
+  hdr "人工工具（不常驻，按需手动跑）"
+  cat <<EOF
+  这些脚本没有自动调用方，是给人用的。用法一律 python3 scripts/<名字> --help。
+
+  配置类
+    setup-tiers.py          配置 FreeLLMAPI 三层路由档位（一次性）
+    add-omniroute.py        把 OmniRoute 的 ddgw 模型接入 FreeLLMAPI（一次性）
+    refresh-models.py       重排模型优先链（平时由 due.py 的 model_refresh 到期跑）
+    build-model-catalog.py  重建 config/model-catalog.json
+
+  探活类
+    probe-models.py         实测排序表里每个模型是否真能用，写回 model-rank.json
+    probe-all.py            全量存活测试（平时由 due.py 的 model_sweep 到期跑）
+    probe-top.py            只测链头几个模型（快，日常用这个）
+
+  改代码用
+    safe_edit.py            脚本化修改的唯一入口：命中必须恰好一次
+    lint.py                 静态检查（未定义名字 / 吞异常 / 语法）
+
+  测试桩
+    fake-hermes.py          假模型桩：零 token 跑端到端
+
+  留档（已应用过的一次性补丁）
+    patch-rsi.py            给 rsi_loop.py 加事件驱动入口
+EOF
+}
+
+case "${1:-enter}" in
+  enter|"") cmd_enter ;;
+  version)  grep -m1 '^version' "$STACK/pyproject.toml" | sed 's/version = /agent-stack /' ;;
+  status)   cmd_status ;;
+  health)   shift; cmd_health "$@" ;;
+  report)   shift; cmd_report "$@" ;;
+  doctor)   cmd_doctor ;;
+  install)  shift; cmd_install "$@" ;;
+  tasks) cmd_tasks ;;
+  tell)     shift; cmd_tell "$@" ;;
+  inbox)    shift; cmd_inbox "$@" ;;
+  agents)   cmd_agents ;;
+  bridge)   shift; cmd_bridge "$@" ;;
+  loop)
+    shift
+    _cu="$(loop_unit)"; _cs="$(loop_state)"
+    case "${1:-status}" in
+      start)
+        rm -f "$HOME/life/HALTED"  # stop 写下的旗，start 时清掉
+        systemctl --user start "$_cu"
+        echo "已启动推进器（$_cu）：一个会话，做完一件审查通过才开下一件"
+        ;;
+      stop)
+        touch "$HOME/life/HALTED"
+        # 光写文件不够：喊一声让推进器立刻重查停止标记（否则要等睡满）。
+        python3 "$STACK/scripts/wake.py" halt >/dev/null 2>&1 || true
+        echo "已请求停止：做完当前这件就退（也可以 systemctl --user stop $(basename "$_cu" .service)）"
+        echo "  v3 的 flow 认的是急停旗：agent-stack halt（写 ~/life/HALTED，下一轮不再接活）"
+        ;;
+      status)
+        # 只报当前推进器（单引擎下不存在第二引擎，双跑无从发生）。
+        # 和正常一模一样——而双跑是这套系统里最贵的故障（同批 topic 被踩）。
+        printf '  引擎: %s\n' "$(loop_engine)（$_cu）"
+        printf '  服务: %s（当前该开车的那个）\n' "$(svc_state "$_cu")"
+        printf '  租约: %s\n' "$(loop_holder)"
+        _w="$(loop_why)"; [ -n "$_w" ] && printf '  ⚠ 判定降级: %s\n' "$_w"
+        # 看门狗新旧也在这一屏：`install` 之后服务没重启，代码就没生效，
+        # 而"服务/租约"两行看起来全绿。
+        watchdog_probe; watchdog_say || true
+        python3 - "$_cs" "$_cu" <<'PY'
+import json
+import sys
+
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:  # noqa: BLE001
+    print(f"  进度: （{sys.argv[2]} 还没有状态文件 = 这个推进器没跑过）")
+    raise SystemExit(0)
+
+# 键**照账本上有的原样列**，不在这里写死 done/fails/trips：v2 那本记连续失败与
+# 三振，v3 那本记轮次/步数/异常。写死一份，另一本账就整屏显示 0——比空白更坏。
+_hide = {"at", "pid", "loop", "stage", "note", "topic", "last_fail"}
+shown = {k: v for k, v in d.items() if k not in _hide and v is not None}
+print("  累计: " + ("  ".join(f"{k}={v}" for k, v in sorted(shown.items())) or "（无）"))
+print(f"  最近一步: {d.get('stage', '?')} @ {d.get('at', '?')}")
+print("  注: 这行只在**阶段结束时**写盘。正在跑模型时它会停在上一个阶段，")
+print(f"      不代表卡住。看实时进度：journalctl --user -u {sys.argv[2].removesuffix('.service')} -f")
+if d.get("last_fail"):
+    print(f"  上次未通过: {str(d['last_fail'])[:120]}")
+PY
+        ;;
+      reset)
+        # 连续失败 3 次会主动停下（红灯）。处理完原因后用它恢复。
+        # 只对**有这套计数的引擎**成立：v3 的 fails 是从 topic 账本现算的
+        # （failed 阶段有几个），把状态文件里的数字清零不会让它不失败——
+        # 假装能清是第二种"死配置"，所以这里直接说明该做什么。
+        python3 - "$_cs" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+d = json.loads(p.read_text()) if p.exists() else {}
+if "fails" not in d and "last_fail" not in d:
+    print(f"  {p.name} 里没有连续失败计数（这本账不记它）→ 无需 reset")
+    if d:
+        print(f"  现有键：{', '.join(sorted(d))}")
+    raise SystemExit(0)
+d["fails"] = 0
+d.pop("last_fail", None)
+p.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+print(f"已清零 {p.name} 的连续失败计数")
+PY
+        ;;
+      *) echo "用法: agent-stack loop [start|stop|status|reset]" ;;
+    esac
+    ;;
+  rsi)      shift; cmd_rsi "$@" ;;
+  review)   shift; python3 "$STACK/scripts/daily_review.py" "${@:-run}" ;;
+  dash)     shift; cmd_dash "$@" ;;
+  room)     shift; python3 "$STACK/scripts/room.py" "$@" ;;
+  route)    shift; python3 "$STACK/scripts/model-allocator.py" route "$@" ;;
+  queue-gc) shift; python3 "$STACK/scripts/queue-gc.py" "$@" ;;
+  backup)  shift; python3 "$STACK/scripts/backup.py" "$@" ;;
+  activity|act) shift; python3 "$STACK/scripts/activity.py" "$@" ;;
+  notify)  shift; python3 "$STACK/scripts/notify.py" "$@" ;;
+  shot)    shift; python3 "$STACK/scripts/dash-shot.py" "$@" ;;
+  models|model-stats) shift; python3 "$STACK/scripts/model-stats.py" "$@" ;;
+  intake)  shift; python3 "$STACK/scripts/intake.py" "$@" ;;
+  # v3 流程（按角色/模块组织的控制面）。`flow` 是流程本身，
+  # `submit`/`stack` 是同一套入口的简写——它们都走 gateways/external，
+  # 保证"人提交"与"外部 Hermes 提交"打的是同一套标签与优先级。
+  flow)    shift; python3 "$STACK/scripts/flow.py" "${@:-run}" ;;
+  # 交付物集中地：每个项目一个文件夹（README/report/files/manifest）。
+  delivery) shift; python3 "$STACK/scripts/flow.py" delivery "$@" ;;
+  submit)  shift; python3 "$STACK/scripts/flow.py" submit "$@" ;;
+  stack)   shift; python3 "$STACK/scripts/flow.py" "${@:-status}" ;;
+  # 人工介入：网页端同一套规则（flow/intervention.py），CLI 只是另一个入口。
+  intervene)   shift; python3 "$STACK/scripts/flow.py" intervene "$@" ;;
+  interventions) shift; python3 "$STACK/scripts/flow.py" interventions "$@" ;;
+  # 自主探索驱动器（管理者体检 + 探索者 + 检查者 → 立项）。
+  autonomy) shift; python3 "$STACK/scripts/autonomy.py" "${@:-status}" ;;
+  console)  shift; cmd_console "$@" ;;
+  arch)     shift; python3 "$STACK/scripts/arch-map.py" "$@" ;;
+  maintenance) shift; python3 "$STACK/scripts/maintenance.py" "$@" ;;
+  unit)        cmd_unit ;;
+  supervisor)  cmd_supervisor ;;
+  due)      shift; python3 "$STACK/scripts/due.py" "${@:-status}" ;;
+  selftest|test) shift; python3 "$STACK/scripts/selftest.py" "$@" ;;
+  platform) shift; python3 "$STACK/scripts/messaging-platform.py" "$@" ;;
+  topic)   shift; python3 "$STACK/scripts/topic.py" "$@" ;;
+  task)    shift; cmd_task "$@" ;;
+  tiers)    shift; cmd_tiers "$@" ;;
+  keys)     shift; cmd_keys "$@" ;;
+  halt)     shift; cmd_halt "${1:-soft}" ;;
+  resume)   cmd_resume ;;
+  needs-human|human) cmd_needs_human ;;
+  tools)    cmd_tools ;;
+  help|-h|--help) cmd_help ;;
+  *) bad "未知命令: $1"; echo; cmd_help; exit 1 ;;
+esac

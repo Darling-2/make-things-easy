@@ -1,0 +1,254 @@
+# 架构与运行拓扑
+
+## 部署拓扑
+
+```mermaid
+flowchart LR
+  U[用户 / 聊天渠道] --> H[Hermes Gateway]
+  H -->|普通对话| M[单助手会话]
+  H -->|stack_submit| G[外部任务 Gateway]
+  C[CLI] --> I[Intake]
+  A[自主 Manager / Explorer] --> I
+  G --> I[Intake]
+  I --> T[(TopicStore / QuadStore)]
+  I --> W[Topic 工作区]
+  F[agent-flow.service\n单一执行循环] --> R[Engine Router]
+  R --> Q[Quad Runner]
+  R --> L[旧流程 Runner\n仅兼容存量 Topic]
+  Q <--> T
+  Q --> X[角色会话适配器]
+  X --> MR[模型 Router / Gateway]
+  X --> S[Sandbox + 项目级工作区]
+  S --> CK[C1/C2/E1/C3/C4/F1 / 提交与交付闸门]
+  CK --> Q
+  Q --> D[根交付 / Deliverables]
+  D --> O[控制台 / CLI / Topic 记录]
+  Q --> DO[Delivery Outbox\n幂等回执 / 重试 / 确认]
+  DO --> H
+  H --> MQ[Agent 消息队列]
+  MQ --> B[Bridge path/service]
+  B --> H
+  SV[Supervisor] -. 监测/恢复 .-> F
+  SV -. 监测/恢复 .-> H
+  SV -. 监测/恢复 .-> Q
+```
+
+## 执行后端与跨平台边界
+
+`agents/session.py` 不再直接等同 "起 Hermes"：它先问 `agents/shell.py`
+这一轮由谁执行。默认壳是 `cli`，与历史命令逐字节等价；配置
+`config/agents.example.json` 的本机副本后，壳内可以换成 `http`
+（任意端点）、`mailbox`（系统外文件信箱），或 `api`（默认 agent 包住
+模型 API）。壳的选择结果写进日志与转录，流程层与角色层不感知后端。
+
+每轮结束（含失败）都会写 `store/transcripts`：提示词、输出、模型、用量、
+rc、错误与对方声明的产物（复制到 `<topic>/captures/` 并记 sha256）。
+因此控制台与 HTTP 接口在 Hermes 会话库读不到时仍有对话可看。
+
+沙箱由 `core/sandbox_policy.py` 统一判定：`auto` 在 Linux 上要求 bwrap
+（fail-closed），在无 bwrap 的平台显式降级；`required` 任何平台都要求；
+`off` 明确关闭。降级会写日志与转录，不静默发生。完整契约见
+[AGENT-ADAPTER.md](AGENT-ADAPTER.md)。
+
+## 单 Topic 的树式时序
+
+```mermaid
+flowchart TD
+  U[用户任务] --> I[Intake: 校验 / 配额 / Topic / 根 Unit]
+  I --> R0[根 Unit: INIT]
+  R0 --> P0[微观计划 + C1]
+  P0 --> E0[探索 + C2]
+  E0 --> A0[聚合 + C3]
+  A0 --> M0[宏观决策 + C4]
+  M0 -->|需要继续拆分| C[创建子 Unit / 父级等待]
+  C --> C1[子 Unit 递归探索和拆分]
+  C1 -->|原子任务 / 预算边界| L[叶 Unit: EXECUTING]
+  L --> V[执行 + E1 检查 + 提交]
+  V --> UP[结果、证据、产物回传父级]
+  UP -->|由下向上逐层| AGG[父级集成、执行、C3/C4]
+  AGG -->|仍有父级| UP
+  AGG --> ROOT[根级 F1 交付前终审]
+  ROOT --> END[Topic 完成/失败 + 最终交付]
+```
+
+## 状态推进和同步规则
+
+Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING`。C1 出计划；C2 只判**前期探索**，没有探索任务就跳过；C4 只判“继续拆 / 转执行 / 收尾”，不是终审。叶子进入 `EXECUTING`，执行完过 **E1** 再回到 C3/C4。拆分不再有固定树深：只有至少 2 个可独立交付的子目标、且剩余 Unit 预算足够时才允许拆；深度由资源预算和实际分解自然决定，`unit.max_depth=0` 即此模式。全项目只有根节点在提交给用户前跑一次 **F1** 独立终审。C1/C4 的拆分声明另由 `flow/quad_decomposition.py` 做确定性结构闸：C1 的未知项必须落到 explorer task，每个 task 必须有 purpose/deliverable 与非空 write_set，可并行的 task 若串行必须写 `serial_reason`；C4 细分必须同时给出 `children`（kind/deliverable/acceptance）与 `aspects` 项目解剖覆盖矩阵（现状/环境/工具/参考项目/实现/验证/交付），无孤儿分支、构建类树必须有验收责任方，依赖引用/重名/自依赖/兄弟环在规划期预检。损坏的 plan/decision 会带原因重建；已创建但未进入等待的子 Unit 重入时直接恢复等待；已进入 EXECUTING 后禁止再拆（拆分必须在执行前决定）。结构拒绝先落 feedback 再记轮次，回合耗尽才升级。调度器对退役依赖/子节点直接结构化失败（不再无声等待）；聚合按路径去重并写 `task_runs` 审计摘要；C1 计划可声明 `verify_timeout_s`（60..1200），规划提示词附项目工作区文件清单。取消、人工介入、重试、失败和交付状态属于旁路/终态，具体状态以 `contracts/unit.py` 和 `flow/quad_runner.py` 为准。
+
+子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级只有在子级全部终结后才恢复，失败子项会收敛为父级失败，而非无限等待。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
+
+## 隔离与交付边界
+
+一个 Topic 只有一个**项目级工作区**（`<topics>/<topic>/workspace`）：所有 Unit 的探索、执行和父级整合都在同一棵树上，不再为每个 Unit/task 建 worktree。写会话按 `write_set` 加路径锁：**写集不相交的 task/Unit 可以并行，相交的排队**；聚合/证据读取用独占快照锁，避免读到一半被写。不同 Topic 有独立工作区和锁目录，文件层互不影响。sandbox 限制执行进程访问宿主环境；Checker、write-set 和提交逻辑在变更进入共享历史之前做审查。write-set 当前是**提交/合并闸门**，不能被描述成工作区内部的逐路径操作系统权限。对非代码任务，文件工件也应有明确的创建、验证、引用和回收策略。
+
+## 并发准入
+
+多 Topic、同 Topic 多 Unit、同 Unit 多 task 三层不再各自维护并发目标，全部问
+`runtime/capacity.system_slots`，并且以 **agent 会话**为最小占用单位：
+
+- **系统设计上限**：`concurrency.system_budget_mb`（默认 4GB）÷ **实测会话
+  峰值**（`admission` 从真实子进程 VmHWM 学到的 EMA，取最重角色）=
+  会话槽总数；设备再大也不越过它。`concurrency.session_mb` 默认 0 =
+  按实测自动，只有显式 >0 才人工覆盖。还没测到任何会话时只放 1 路取样，
+  跑完拿到真实峰值后自动扩，不拿默认 MB 冒充。
+- **真实硬件额度**：设备比设计上限宽裕时按设计上限；更紧时只拿
+  “MemAvailable - 300MB 保留线”的 75%，给其他程序/OS 留余量
+  （可用 2GB → 系统最多约 1.3GB，而不是硬塞 4GB）。
+- 当前活跃会话已占满 → 不新增；`MemAvailable ≤ 300MB`、API 饱和、
+  CPU ≥ 90% 且已有活跃会话 → 不新增，已有会话继续；只有零活跃时才允许起
+  1 路探活。
+- 其余情况放行 `min(请求数, 槽总量 - 当前活跃)`，尽量占满。
+- **槽位优先级**：同 Unit 内并行 task（0）> 同 Topic 内并行 Unit（1）>
+  不同 Topic（2）。`priority_scope` 在线程内声明层级，
+  `acquire_session_slot` 在槽位释放时按优先级发槽；低优先级仍可在余额里
+  跑满，只在抢槽时让位。
+
+`session_budget()` 与 `acquire_session_slot()` 是原子执行点：即使三层同时
+看到余额，真正起会话时也会在槽位上再判一次，不会超发。一个会话结束就释放
+槽位；硬件未回落前不会立即回填，避免在临界点抖动。
+
+## 一致性与恢复
+
+持久化状态在 Topic/Quad Store 与文件工件之间流转。执行循环用 lease 避免多主推进，容量账本保护预算，Supervisor 监测服务。外部交付回执走 `delivery-outbox`：Topic 终态时先收口 `~/deliverables/<topic>/`，再按请求身份与 outcome 写幂等回执行并尝试投递；旧 tag 的 `reply_to` 有独立 legacy 身份，长 `request_id` 使用稳定哈希键。发送前抢带随机 token 的租约，迟到 worker 不能覆盖接管者状态；失败指数退避，超过上限转 dead，外部用 `stack_deliveries` 取回、`stack_delivery_ack` 确认。终态同名 Topic 收到新请求时，HTTP/插件入口经 `flow.delivery_dispatch.submit_external` 受理并立即补建该请求的回执，不重开执行。Quad Topic 的交付物从各 Unit 的 `phase3_aggregated/manifest.json` 收集到 `files/units/<unit_id>/...`，根报告作为 `report.md`，根 C1/C2/E1/C3/C4/F1 checks 作为验证证据。对于掉电、进程被杀、重复调用、文件写入与数据库状态不同步等情况，仍需要按路线图补上幂等键、原子事务/Outbox、一致性巡检和恢复演练，不能只凭进程存活判断端到端任务可靠。
+
+## 可观测性：诊断页与深度追踪
+
+控制台第 06 页「诊断」回答的不是"现在在跑什么"（那是总览与运行逻辑），
+而是**"账本、转录、依赖树、交付包与准入是否还自洽，凭什么是这个结论"**。
+
+- 数据层：`src/agent_stack/apps/diagnostics.py`（只读）；控制台入口
+  `apps/console.diagnostics()`；HTTP `GET /api/console/diagnostics`。
+- 每项检查固定返回 `{id, area, title, level, summary, evidence[], paths[],
+  topics[], remedy, source}`。`level` 只有四态：`ok / warn / error / unknown`。
+  **unknown = 判不了，不等于正常**；`warn/error` 必须带 `remedy`（数据层自查）。
+- 九组检查：推进器（判定/租约/心跳/部署新鲜度）、服务、账本（meta/events/
+  workstreams/sessions/孤儿目录/`.tmp` 残留/长时间无更新/本地备份）、依赖树（未知依赖、
+  显式环、`depends_on + 父等子`合并图的隐式死锁、缺失父子、不可达 Unit）、
+  转录（坏行/结构漂移/覆盖关系）、交付与回执（manifest、文件存在性/字节数/
+  sha256、死信与积压）、待处理状态（介入/升级/`needs-human` 待人工）、资源与
+  准入（内存/CPU/磁盘/会话槽/等待者/API 压力/今日模型调用失败率）、配置
+  （limits.json 可解析性）。
+- 扫描预算：最多深扫 80 个最相关主题（在跑优先，其次按更新时间），每主题最多
+  600 个 Unit、事件尾部窗口 2MB/2000 行、转录 800 行；超出时明确标 `partial`
+  或 `truncated`，**不把抽样说成全量**。
+- 每主题审计行（`topics[]`）带事件/转录坏行、Unit 相位分布、介入/升级计数、
+  外部回执计数与**锁探测**（POSIX 下非阻塞试锁：拿到=没有写者，拿不到=有活着的
+  写入者；Windows 不探，写 `null`）。
+- 深度追踪：`GET /api/console/trace?name=<topic>`，把主题事件、`nodes/*/events.jsonl`
+  （以前只在 Unit 详情里可见）、会话槽、经典/Quad 人工介入、每个转录槽最后一行、
+  外部回执与交付收口按时间合并；没有时间戳的行不输出。
+- 外部监控：`/api/metrics` 增加 `agent_stack_diagnostic_checks{level}`、
+  `agent_stack_diagnostic_verdict{verdict}`、`agent_stack_data_bad_lines{kind}`、
+  `agent_stack_capacity_sessions{kind}`（30 秒缓存）。
+- 只读约束：不建目录、不改账本、不启停进程；锁探测只用 `r+` 句柄，不创建文件。
+  单测 `test_diagnostics.py` 用"诊断前后目录集合相等"钉住这一条。
+
+## 附：独立测试与拼接
+
+### 14.1 单测清单（102 个，[A14] 会核对这张表）
+
+| 文件 | 钉住什么 |
+|---|---|
+| `test_acceptance_strength.py` | 验收强度分级：分类器四态 + 检查者材料弱验收提示 + manifest/README |
+| `test_agent_drivers.py` | 驱动选择默认 cli、mailbox 派发/超时、http 两协议、可移植执行、沙箱策略、会话分发落转录 |
+| `test_agent_gateway.py` | Agent HTTP 接口：鉴权、提交、拓扑、转录、未知路由 JSON |
+| `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
+| `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |
+| `test_autonomy.py` | 自主探索驱动器：该跑时真跑、不该跑时真停 |
+| `test_b1_negative.py` | B1 独立负向：攻击契约与黑板 |
+| `test_b2_negative.py` | B2 独立负向：攻击已落地机制，零模型调用 |
+| `test_b3_negative.py` | B3 独立负向：升级/微修/预算 |
+| `test_backup_snapshot.py` | state.db 在线快照可打开 |
+| `test_blackboard.py` | 黑板：零模型、真 kill-9 崩溃矩阵 |
+| `test_budget.py` | 预算账本三态边界与整树聚合 |
+| `test_budget_active.py` | budget active 真口径 |
+| `test_cancel_queue.py` | cancel-subtree 持久队列 |
+| `test_checker_readonly.py` | 检查者复核会话只读且换人仍只读 |
+| `test_child_context_budget.py` | 子交付上下文硬预算 |
+| `test_console_api.py` | 控制台数据层每个数字来自账本 |
+| `test_dashboard_bind.py` | 控制台默认回环、非回环必须配置令牌、`--once` 不启动端口 |
+| `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |
+| `test_delivery_completeness.py` | 缺件/哈希失败/无 sha/空包/链接逃逸/父目录 TOCTOU/旧清单 unknown 与 partial 回执降级 |
+| `test_diagnostics.py` | 体检四态/证据/remedy、坏账本与依赖环、交付哈希、追踪合并、只读 |
+| `test_container_intervention.py` | 容器人工介入：打回/拒绝/留痕 |
+| `test_content_truth.py` | 内容真实性合同 |
+| `test_daily_digest.py` | 每日摘要 dead-man switch |
+| `test_delivery_chain.py` | 交付链观测：静默跳过事件化 |
+| `test_delivery_close.py` | 叶树成果回收 + 验证证据 + 关单收口 |
+| `test_delivery_dispatch.py` | 回执收口/投递/退避/重投 |
+| `test_delivery_outbox.py` | 回执箱幂等/租约更新/退避/确认/清理 |
+| `test_depgraph.py` | 依赖图三种形状 |
+| `test_depth3_bench.py` | depth≥3 确定性回放 |
+| `test_depth_gate.py` | 树深闸与具象化保险带（max_depth=0=动态口径，测试注入拍板值） |
+| `test_due_dispatch.py` | 到期维护派发形状 |
+| `test_dynamic_route.py` | 检查者动态路由留痕 |
+| `test_engine.py` | 引擎判定与跨引擎租约 |
+| `test_escalation.py` | 升级闭环七函数 |
+| `test_eval_paper.py` | paper 评测器零真额度 |
+| `test_evidence_exit.py` | 证据死端出口与事件去重 |
+| `test_execution_adapter.py` | 执行引擎适配缝 |
+| `test_explorer_recall.py` | 探索者召回闸 |
+| `test_external_intake.py` | 外部接入打标签/抢占/幂等 |
+| `test_external_projection.py` | Quad 树投影、回执 API、提交关联 |
+| `test_external_tools.py` | 外部 Hermes 工具面 |
+| `test_features_budget.py` | features 去噪 + budget 僵尸护栏 |
+| `test_flow_logic.py` | 计划校验/调度/优先级/topic 存储 |
+| `test_fresh_attempt.py` | 重建 worktree 同时换会话记忆 |
+| `test_intake_cutover.py` | 入口路由 |
+| `test_iteration_matrix.py` | 加叶/删叶/退役/多轮/新颖闸 |
+| `test_live_gates.py` | 经典机拆除后仍活着的闸 |
+| `test_llm_shim.py` | 兼容壳 |
+| `test_loopd.py` | 常驻推进器外壳 |
+| `test_manager_patrol.py` | 管理者巡检 |
+| `test_mast_annotate.py` | MAST 十四模式标注 |
+| `test_message_queue.py` | agent 间通信网关数据层 |
+| `test_metrics.py` | Prometheus 指标导出 |
+| `test_microfix.py` | 微修闸分类/落账/配额/打回 |
+| `test_migration_b0b.py` | 契约字段迁移 |
+| `test_needs_human_actions.py` | 待人工动作契约 |
+| `test_paper_datasets.py` | paper 数据集适配器 |
+| `test_patch_selfheal.py` | 供应链自愈契约 |
+| `test_process_port.py` | ports.process 跨平台原语：判活、终止子进程、负载形态、磁盘余量 |
+| `test_promotion.py` | 叶子提升 fail-closed |
+| `test_proposal_lineage.py` | 提案血统账幂等 |
+| `test_quad_artifacts.py` | SQLite FTS 工件检索 |
+| `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
+| `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：未知项、并行串行理由、孤儿分支、验收责任 |
+| `test_quad_escalation.py` | Quad 升级/重开负向闸 |
+| `test_quad_targeted_rework.py` | F1→已完成叶子的 target_unit 校验、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
+| `test_quad_intervention.py` | Quad 干预安全点/归档/级联 |
+| `test_quad_sandbox.py` | Quad OS 隔离 fail-closed |
+| `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/损坏计划与决策恢复/已建子树恢复/执行后再拆闸 |
+| `test_quad_drafts.py` | Quad 控制台真实 JS 函数：草稿/选区/焦点/滚动、Unit 隔离与发送清理 |
+| `test_react_baseline.py` | 单 agent 外部基线 |
+| `test_rebuttal.py` | 申辩通道与强制裁决 |
+| `test_reuse_first.py` | 复用优先制度化 |
+| `test_review_effort.py` | 评审投入测量 |
+| `test_review_loop.py` | 生产⇄审查⇄返工环 |
+| `test_request_delivery_concurrency.py` | 配额原子性、请求身份、旧 marker/reply_to、终态新请求、并发回执租约 fencing 与坏行恢复 |
+| `test_role_dispatch.py` | 角色派活闭合性 |
+| `test_route_parallel.py` | 利用率闸驱动并行路由 |
+| `test_sandbox_claim.py` | 沙箱声明内核核验 |
+| `test_sandbox_interp.py` | 沙箱解释器兼容 |
+| `test_secrets_partition.py` | 敏感文件分区：config.secret 优先级、权限体检、沙箱遮罩参数 |
+| `test_session_failover.py` | 会话级模型故障转移 |
+| `test_skills_audit.py` | skill 资产盘点 |
+| `test_slots.py` | role_caps 槽位 |
+| `test_store_handoff.py` | 交接包存储层 |
+| `test_supply.py` | 模型供给自优化 |
+| `test_system_manager.py` | 系统 Manager 有界策略 |
+| `test_time_budget.py` | 时间预算进提示词 |
+| `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |
+| `test_topic_tag_callback.py` | TopicTag 回执字段往返 |
+| `test_transcripts.py` | 转录只追加/截断/产物哈希/槽位名安全 |
+| `test_turnaround.py` | 链上下文/探索预检/角色切换 |
+| `test_unit_acceptance.py` | 容器验收剧本 |
+| `test_unit_aggregation.py` | 真实 store/git/files 聚合 |
+| `test_unit_ledger.py` | 交付包契约/派工信封/黑板面 |
+| `test_unit_runner.py` | 容器编排 FakeLLM 剧本 |
+| `test_unit_state.py` | transition CAS + roster |
+| `test_unit_tasks.py` | task DAG 与可选并行 |
+| `test_write_set_paths.py` | 文件/目录写集包含、嵌套互斥、提交与聚合路径一致性 |
+| `test_version_single_source.py` | 版本单一事实源 |
+| `test_worktree_unity.py` | 探索→执行可见性 |
+

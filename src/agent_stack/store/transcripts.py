@@ -1,0 +1,292 @@
+"""transcripts —— 系统自己的会话转录账本（与 agent 运行时无关）。
+
+为什么需要
+----------
+此前"对话记录"只存在于 Hermes 的 `state.db`：一旦执行引擎换成
+claude / codex / 自研 CLI / HTTP agent / 系统外的人工 agent，系统就只剩
+一个 rc 和一段 stdout，拓扑页点进去是空的。用户要求系统像接口/容器一样
+把 agent 的**结果、文件、对话**留下来——那就必须有一个运行时中立的转录层。
+
+落点（都在 topic 目录内，跟着项目走）：
+
+    <topics>/<topic>/transcripts/<key>.jsonl        每轮一行，只追加
+    <topics>/<topic>/captures/<key>/<stamp>/<file>  对方声明的产物副本
+
+去重与边界：
+  · 单段文本最多 64KB，超出截断并记 `*_truncated`（不丢"发生过"这件事）；
+  · 单文件最多 32MB、单轮最多 100 个文件，超出记在 `skipped` 里；
+  · 追加走跨平台文件锁（Windows 用 msvcrt），并发会话不会互相覆盖。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+from agent_stack.core.hash import sha256_file
+from agent_stack.ports import filelock as FILELOCK
+
+MAX_TEXT = 64 * 1024
+MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+MAX_CAPTURE_FILES = 100
+TRANSCRIPT_DIR = "transcripts"
+CAPTURE_DIR = "captures"
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _stamp() -> str:
+    """captures 子目录名：带微秒，避免同槽位并发轮次撞在同一目录。"""
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def _safe_topic(name: str) -> str:
+    s = "".join(c for c in str(name or "") if c.isalnum() or c in "-_.")
+    return s.strip(".") or "_adhoc"
+
+
+def _safe_key(key: str) -> str:
+    """会话槽名 → 文件名。冒号是槽位分隔符，落盘时换成 `__`。"""
+    s = str(key or "session")
+    s = s.replace(":", "__").replace("/", "-").replace("\\", "-")
+    s = "".join(c for c in s if c.isalnum() or c in "-_.")
+    return s.strip(".") or "session"
+
+
+def transcript_dir(root: Path | str, topic: str) -> Path:
+    return Path(root) / _safe_topic(topic) / TRANSCRIPT_DIR
+
+
+def transcript_path(root: Path | str, topic: str, key: str) -> Path:
+    return transcript_dir(root, topic) / f"{_safe_key(key)}.jsonl"
+
+
+def _clip(text: str) -> tuple[str, bool]:
+    raw = str(text or "")
+    if len(raw) <= MAX_TEXT:
+        return raw, False
+    return raw[:MAX_TEXT], True
+
+
+def _hash(path: Path) -> str:
+    return sha256_file(path)
+
+
+def capture_files(root: Path | str, topic: str, key: str,
+                  files: list[str], *, cwd: str | Path = "",
+                  stamp: str = "") -> tuple[list[dict], list[dict]]:
+    """把驱动声明的产物复制进 topic 的 captures 目录。
+
+    返回 `(captured, skipped)`。`captured` 每项带 name/path/bytes/sha256，
+    写进转录行；`skipped` 记录原因（不存在/超限/超数量），不静默丢。
+    """
+    root = Path(root)
+    safe_topic = _safe_topic(topic)
+    target_root = (root / safe_topic / CAPTURE_DIR / _safe_key(key)
+                   / (stamp or _stamp()))
+    captured: list[dict] = []
+    skipped: list[dict] = []
+    for raw in (files or [])[:MAX_CAPTURE_FILES]:
+        src = Path(os.path.expanduser(str(raw)))
+        if not src.is_absolute() and cwd:
+            src = Path(cwd) / src
+        try:
+            src = src.resolve()
+        except OSError:  # noqa: swallow（路径解析失败按"不存在"处理，原因写进 skipped）
+            skipped.append({"source": str(raw), "why": "路径不可解析"})
+            continue
+        if not src.is_file():
+            skipped.append({"source": str(raw), "why": "不是文件或不存在"})
+            continue
+        if target_root.resolve() in src.parents:
+            skipped.append({"source": str(raw), "why": "已在 captures 内，不重复复制"})
+            continue
+        try:
+            size = src.stat().st_size
+        except OSError as exc:  # noqa: BLE001
+            skipped.append({"source": str(raw),
+                            "why": f"stat 失败：{type(exc).__name__}"})
+            continue
+        if size > MAX_CAPTURE_BYTES:
+            skipped.append({"source": str(raw),
+                            "why": f"超过单文件上限 {MAX_CAPTURE_BYTES} 字节"})
+            continue
+        target_root.mkdir(parents=True, exist_ok=True)
+        dest = target_root / src.name
+        n = 2
+        while dest.exists():
+            dest = target_root / f"{src.stem}-{n}{src.suffix}"
+            n += 1
+        try:
+            shutil.copy2(src, dest)
+            captured.append({"name": dest.name, "path": str(dest),
+                             "source": str(src), "bytes": size,
+                             "sha256": _hash(dest)})
+        except OSError as exc:  # noqa: BLE001
+            skipped.append({"source": str(raw),
+                            "why": f"复制失败：{type(exc).__name__}: {exc}"})
+    for raw in (files or [])[MAX_CAPTURE_FILES:]:
+        skipped.append({"source": str(raw),
+                        "why": f"超过单轮 {MAX_CAPTURE_FILES} 个文件上限"})
+    return captured, skipped
+
+
+def record(root: Path | str, topic: str, key: str, *,
+           role: str, driver: str, prompt: str, output: str,
+           rc: int = 0, model: str = "", session_id: str = "",
+           input_tokens: int = 0, output_tokens: int = 0,
+           elapsed: float = 0.0, error: str = "", note: str = "",
+           files: list[str] | None = None, cwd: str | Path = "",
+           conversation: list[dict] | None = None,
+           meta: dict | None = None) -> dict:
+    """追加一轮转录。返回落盘的条目（含捕获结果）。**永不抛**。
+
+    转录是旁路：写不进去只意味着"控制台少一段对话"，绝不能反过来
+    让一次已经跑完的会话变成失败。
+    """
+    prompt_text, prompt_cut = _clip(prompt)
+    output_text, output_cut = _clip(output)
+    captured: list[dict] = []
+    skipped: list[dict] = []
+    if files:
+        try:
+            captured, skipped = capture_files(root, topic, key, files, cwd=cwd)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（捕获失败降级为"没有文件副本"，转录行照样写）
+            skipped = [{"source": "<all>", "why": f"{type(exc).__name__}: {exc}"}]
+    conv: list[dict] = []
+    for item in (conversation or [])[:500]:
+        if not isinstance(item, dict):
+            continue
+        content, cut = _clip(str(item.get("content") or ""))
+        row = {"role": str(item.get("role") or ""), "content": content,
+               "ts": str(item.get("ts") or "")}
+        if cut:
+            row["truncated"] = True
+        conv.append(row)
+    entry = {
+        "at": _now(), "kind": "session", "role": str(role or ""),
+        "driver": str(driver or "cli"), "model": str(model or ""),
+        "session_id": str(session_id or ""), "rc": int(rc),
+        "elapsed": float(elapsed or 0.0),
+        "input_tokens": max(0, int(input_tokens or 0)),
+        "output_tokens": max(0, int(output_tokens or 0)),
+        "prompt": prompt_text, "output": output_text,
+        "prompt_truncated": prompt_cut, "output_truncated": output_cut,
+        "error": str(error or ""), "note": str(note or ""),
+        "meta": dict(meta or {}), "files": captured,
+    }
+    if conv:
+        entry["conversation"] = conv
+    if skipped:
+        entry["skipped_files"] = skipped
+    path = transcript_path(root, topic, key)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = path.with_suffix(path.suffix + ".lock")
+        with open(lock, "a+") as fh:
+            FILELOCK.lock(fh)
+            try:
+                with path.open("a", encoding="utf-8") as out:
+                    out.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    out.flush()
+                    os.fsync(out.fileno())
+            finally:
+                FILELOCK.unlock(fh)
+    except OSError as exc:  # noqa: BLE001  # noqa: swallow（转录写不进=控制台少一段记录，不能把会话判失败）
+        entry["_write_error"] = f"{type(exc).__name__}: {exc}"
+    return entry
+
+
+def _rows(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return rows
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:  # noqa: swallow（写了一半的坏行跳过：同文件其余轮次照读）
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def entries(root: Path | str, topic: str, key: str, *,
+            limit: int = 200, offset: int = 0) -> list[dict]:
+    """读一个会话槽的转录。offset 从**末尾**数（与控制台会话页一致）。"""
+    rows = _rows(transcript_path(root, topic, key))
+    if offset:
+        rows = rows[:max(0, len(rows) - int(offset))]
+    limit = max(1, int(limit or 200))
+    return rows[-limit:]
+
+
+def count(root: Path | str, topic: str, key: str) -> int:
+    return len(_rows(transcript_path(root, topic, key)))
+
+
+def messages(root: Path | str, topic: str, key: str) -> list[dict]:
+    """把转录展开成控制台认识的 `{role, tool, content, ts}` 消息行。"""
+    rows: list[dict] = []
+    for entry in _rows(transcript_path(root, topic, key)):
+        at = str(entry.get("at") or "")
+        role = str(entry.get("role") or "")
+        who = str(entry.get("driver") or "cli")
+        conv = entry.get("conversation")
+        if isinstance(conv, list) and conv:
+            # 外部 agent 交回了完整对话：以它为准（里面通常已含最终回答），
+            # 不再用轮级 prompt/output 拼一份近似记录。
+            for item in conv:
+                if not isinstance(item, dict):
+                    continue
+                rows.append({
+                    "role": str(item.get("role") or "assistant"),
+                    "tool": who if str(item.get("role")) == "assistant" else "",
+                    "content": str(item.get("content") or ""),
+                    "ts": str(item.get("ts") or at),
+                })
+            continue
+        prompt = str(entry.get("prompt") or "")
+        output = str(entry.get("output") or "")
+        if prompt:
+            rows.append({"role": "user", "tool": "",
+                         "content": f"[{role}] {prompt}", "ts": at})
+        tail = output
+        err = str(entry.get("error") or "")
+        if err and err not in output:
+            tail = (tail + "\n\n" if tail else "") + f"ERROR: {err}"
+        if tail:
+            rows.append({"role": "assistant", "tool": who,
+                         "content": tail, "ts": at})
+    return rows
+
+
+def keys(root: Path | str, topic: str) -> list[dict]:
+    """某 topic 下已有的转录槽（控制台/网关列目录用）。"""
+    d = transcript_dir(root, topic)
+    out: list[dict] = []
+    try:
+        items = sorted(d.glob("*.jsonl"))
+    except OSError:  # noqa: swallow（topic 还没转录：空列表不是错误）
+        return out
+    for path in items:
+        try:
+            size = path.stat().st_size
+        except OSError:  # noqa: swallow（单个文件读不到规格就跳过它，其余照列）
+            size = 0
+        out.append({"key": path.stem, "bytes": size,
+                    "entries": len(_rows(path))})
+    return out
+
+
+__all__ = ["MAX_CAPTURE_BYTES", "MAX_CAPTURE_FILES", "MAX_TEXT",
+           "capture_files", "count", "entries", "keys", "messages",
+           "record", "transcript_dir", "transcript_path"]

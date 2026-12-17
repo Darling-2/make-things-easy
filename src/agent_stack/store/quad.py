@@ -1,0 +1,784 @@
+"""Quad-Step Unit 的持久账本：原子文件、CAS、树与事件。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+from agent_stack.contracts.unit import ControlState, QuadPhase, QuadUnit, ScheduleState
+from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports.state import fsync_dir
+from agent_stack.store.topic import TopicStore, now
+
+
+_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _json_fingerprint(payload: dict) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+class QuadStore:
+    def __init__(self, topics: TopicStore, topic: str):
+        self.topics = topics
+        self.topic = topic
+        self.root = topics.dir(topic) / "nodes"
+        self.lock_path = self.root / ".lock"
+
+    def _safe_id(self, unit_id: str) -> str:
+        uid = str(unit_id or "").strip()
+        if not uid or not _ID.fullmatch(uid):
+            raise ValueError(f"unit_id 非法：{unit_id!r}")
+        return uid
+
+    def _path(self, unit_id: str) -> Path:
+        return self.root / self._safe_id(unit_id) / "unit.json"
+
+    @contextmanager
+    def _locked(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a+", encoding="utf-8") as lock:
+            FILELOCK.lock(lock)
+            try:
+                yield
+            finally:
+                FILELOCK.unlock(lock)
+
+    @contextmanager
+    def intervention_control_locked(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / ".intervention-control.lock", "a+", encoding="utf-8") as lock:
+            FILELOCK.lock(lock)
+            try:
+                yield
+            finally:
+                FILELOCK.unlock(lock)
+
+    @contextmanager
+    def escalation_control_locked(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / ".escalation-control.lock", "a+", encoding="utf-8") as lock:
+            FILELOCK.lock(lock)
+            try:
+                yield
+            finally:
+                FILELOCK.unlock(lock)
+
+    @staticmethod
+    def _read(path: Path) -> dict:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+
+    @staticmethod
+    def _atomic(path: Path, d: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, sort_keys=True, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            fsync_dir(path.parent)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+    def init_root(self, unit_id: str, goal: str,
+                  inherit_context: dict | None = None) -> QuadUnit:
+        uid = self._safe_id(unit_id)
+        with self._locked():
+            path = self._path(uid)
+            if path.exists():
+                return QuadUnit.from_dict(self._read(path))
+            rec = QuadUnit(unit_id=uid, topic_id=self.topic, parent_id=None,
+                           goal=str(goal), inherit_context=dict(inherit_context or {}))
+            self._atomic(path, rec.to_dict())
+            return rec
+
+    def load(self, unit_id: str) -> QuadUnit:
+        d = self._read(self._path(unit_id))
+        if not d:
+            raise KeyError(f"Unit 不存在：{self.topic}/{unit_id}")
+        return QuadUnit.from_dict(d)
+
+    def list(self) -> list[QuadUnit]:
+        marker = self.root / ".children-transaction.json"
+        if marker.exists():
+            with self._locked():
+                self._recover_children_transaction_locked()
+        return self._list_unlocked()
+
+    def _list_unlocked(self) -> list[QuadUnit]:
+        if not self.root.exists():
+            return []
+        out = [QuadUnit.from_dict(self._read(path))
+               for path in sorted(self.root.glob("*/unit.json"))]
+        out.sort(key=lambda u: (u.created_seq, u.unit_id))
+        return out
+
+    def _recover_children_transaction_locked(self) -> None:
+        """Remove only orphan child dirs recorded by an interrupted create transaction."""
+        marker = self.root / ".children-transaction.json"
+        journal = self._read(marker)
+        if not journal:
+            return
+        parent_id = self._safe_id(journal.get("parent_id"))
+        child_ids = [self._safe_id(x) for x in journal.get("child_ids", [])]
+        parent = self.load(parent_id)
+        committed = set(parent.children_ids or [])
+        if not set(child_ids).issubset(committed):
+            for uid in child_ids:
+                if uid in committed:
+                    continue
+                directory = self.root / uid
+                unit_path = directory / "unit.json"
+                if unit_path.exists():
+                    row = QuadUnit.from_dict(self._read(unit_path))
+                    if row.unit_id != uid or row.parent_id != parent_id:
+                        raise RuntimeError(f"子 Unit 事务恢复拒绝删除非本事务目录：{uid}")
+                    shutil.rmtree(directory)
+        marker.unlink(missing_ok=True)
+        fsync_dir(self.root)
+
+    def _write(self, rec: QuadUnit) -> None:
+        self._atomic(self._path(rec.unit_id), rec.to_dict())
+
+    def update(self, unit_id: str, *, expected_rev: int | None = None,
+               **fields) -> QuadUnit:
+        uid = self._safe_id(unit_id)
+        allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
+        unknown = sorted(set(fields) - allowed)
+        if unknown:
+            raise ValueError(f"Unit 更新含未知字段：{unknown}")
+        with self._locked():
+            rec = self.load(uid)
+            if expected_rev is not None and rec.rev != int(expected_rev):
+                raise RuntimeError(
+                    f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+            d = rec.to_dict()
+            d.update(fields)
+            d["rev"] = rec.rev + 1
+            out = QuadUnit.from_dict(d)
+            self._write(out)
+            return out
+
+    def transition(self, unit_id: str, to_phase: str,
+                   *, expected_rev: int | None = None, **fields) -> QuadUnit:
+        uid = self._safe_id(unit_id)
+        to_phase = str(to_phase)
+        allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
+        unknown = sorted(set(fields) - allowed)
+        if unknown:
+            raise ValueError(f"Unit 转移含未知字段：{unknown}")
+        with self._locked():
+            rec = self.load(uid)
+            if not rec.can_transition(to_phase):
+                raise ValueError(
+                    f"非法 Unit 转移：{uid} {rec.phase} → {to_phase}")
+            if expected_rev is not None and rec.rev != int(expected_rev):
+                raise RuntimeError(
+                    f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+            d = rec.to_dict()
+            d.update(fields)
+            d["phase"] = to_phase
+            d["rev"] = rec.rev + 1
+            if to_phase in {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+                d["schedule_state"] = ScheduleState.DONE.value
+                d["blocked_by"] = []
+            out = QuadUnit.from_dict(d)
+            self._write(out)
+            return out
+
+    def _escalation_path(self, unit_id: str, escalation_id: str) -> Path:
+        return self.root / self._safe_id(unit_id) / "escalations" / f"{self._safe_id(escalation_id)}.json"
+
+    def _resolution_path(self, unit_id: str, escalation_id: str,
+                         request_id: str) -> Path:
+        return (self.root / self._safe_id(unit_id) / "escalations"
+                / self._safe_id(escalation_id) / "resolutions"
+                / f"{self._safe_id(request_id)}.json")
+
+    def _validate_escalation(self, unit_id: str, row: dict) -> dict:
+        if not isinstance(row, dict):
+            raise ValueError("升级记录必须是 JSON 对象")
+        uid = self._safe_id(unit_id)
+        esc_id = self._safe_id(row.get("escalation_id"))
+        if row.get("unit_id") != uid or row.get("topic_id") != self.topic:
+            raise ValueError(f"升级记录归属不匹配：{uid}/{esc_id}")
+        payload = {key: row.get(key) for key in (
+            "version", "topic_id", "unit_id", "cause", "gate",
+            "failed_from_phase", "round", "limit", "epoch", "reason",
+            "reasons", "defects", "verdict", "source_unit_ids",
+        )}
+        expected_fingerprint = _json_fingerprint(payload)
+        if row.get("fingerprint") != expected_fingerprint:
+            raise ValueError(f"升级记录指纹不匹配：{uid}/{esc_id}")
+        if esc_id != f"esc-{expected_fingerprint[:24]}":
+            raise ValueError(f"升级记录 ID 与指纹不匹配：{uid}/{esc_id}")
+        if row.get("status") not in {"open", "reopened", "kept_failed"}:
+            raise ValueError(f"升级记录状态非法：{uid}/{esc_id}")
+        if not isinstance(row.get("applied"), bool):
+            raise ValueError(f"升级记录 applied 非法：{uid}/{esc_id}")
+        for key in ("unit_rev", "epoch", "revision"):
+            value = row.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"升级记录 {key} 非法：{uid}/{esc_id}")
+        if row.get("failed_from_phase") not in {
+                x.value for x in QuadPhase} - {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+            raise ValueError(f"升级记录恢复阶段非法：{uid}/{esc_id}")
+        if not isinstance(row.get("cause"), str) or not isinstance(row.get("reason"), str):
+            raise ValueError(f"升级记录原因非法：{uid}/{esc_id}")
+        return row
+
+    def _validate_resolution(self, unit_id: str, escalation_id: str, row: dict) -> dict:
+        if not isinstance(row, dict):
+            raise ValueError("升级决议必须是 JSON 对象")
+        uid = self._safe_id(unit_id)
+        esc_id = self._safe_id(escalation_id)
+        self._safe_id(row.get("request_id"))
+        if row.get("unit_id") != uid or row.get("escalation_id") != esc_id:
+            raise ValueError(f"升级决议归属不匹配：{uid}/{esc_id}")
+        if row.get("topic") != self.topic:
+            raise ValueError(f"升级决议 Topic 不匹配：{uid}/{esc_id}")
+        if not isinstance(row.get("affected"), list) or not row["affected"]:
+            raise ValueError(f"升级决议缺少受影响 Unit：{uid}/{esc_id}")
+        if any(not isinstance(item, dict) for item in row["affected"]):
+            raise ValueError(f"升级决议 affected 非法：{uid}/{esc_id}")
+        targets = [x for x in row["affected"] if x.get("unit_id") == uid
+                   and x.get("escalation_id") == esc_id]
+        if len(targets) != 1:
+            raise ValueError(f"升级决议缺少目标 Unit：{uid}/{esc_id}")
+        target = targets[0]
+        expected_fingerprint = _json_fingerprint({
+            "topic": self.topic, "unit_id": uid, "escalation_id": esc_id,
+            "decision": row.get("decision"), "expected_rev": target.get("expected_rev"),
+            "expected_epoch": target.get("expected_epoch"),
+            "reason": row.get("reason"), "evidence": row.get("evidence"),
+        })
+        if row.get("fingerprint") != expected_fingerprint:
+            raise ValueError(f"升级决议指纹不匹配：{uid}/{esc_id}")
+        if row.get("affected_fingerprint") != _json_fingerprint({"affected": row["affected"]}):
+            raise ValueError(f"升级决议受影响集合指纹不匹配：{uid}/{esc_id}")
+        if row.get("status") not in {"reopening", "keeping_failed", "applied", "kept_failed"}:
+            raise ValueError(f"升级决议状态非法：{uid}/{esc_id}")
+        if row.get("decision") not in {"reopen", "keep_failed"}:
+            raise ValueError(f"升级决议类型非法：{uid}/{esc_id}")
+        for item in row["affected"]:
+            self._safe_id(item.get("unit_id"))
+            self._safe_id(item.get("escalation_id"))
+            for key in ("expected_rev", "expected_epoch"):
+                value = item.get(key)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(f"升级决议 {key} 非法：{uid}/{esc_id}")
+            if item.get("resume_phase") not in {
+                    x.value for x in QuadPhase} - {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+                raise ValueError(f"升级决议恢复阶段非法：{uid}/{esc_id}")
+        return row
+
+    def list_escalations(self, unit_id: str) -> list[dict]:
+        directory = self.root / self._safe_id(unit_id) / "escalations"
+        return [self._validate_escalation(unit_id, self._read(path))
+                for path in sorted(directory.glob("*.json"))]
+
+    def load_escalation(self, unit_id: str, escalation_id: str) -> dict:
+        row = self._read(self._escalation_path(unit_id, escalation_id))
+        if not row:
+            raise KeyError(f"升级记录不存在：{self.topic}/{unit_id}/{escalation_id}")
+        return self._validate_escalation(unit_id, row)
+
+    def list_resolutions(self, unit_id: str, escalation_id: str) -> list[dict]:
+        directory = (self.root / self._safe_id(unit_id) / "escalations"
+                     / self._safe_id(escalation_id) / "resolutions")
+        return [self._validate_resolution(unit_id, escalation_id, self._read(path))
+                for path in sorted(directory.glob("*.json"))]
+
+    def save_escalation(self, unit_id: str, record: dict, *,
+                        expected_revision: int | None = None) -> dict:
+        uid = self._safe_id(unit_id)
+        record = self._validate_escalation(uid, record)
+        esc_id = self._safe_id(record.get("escalation_id"))
+        with self._locked():
+            path = self._escalation_path(uid, esc_id)
+            existing = self._read(path)
+            revision = int((existing or {}).get("revision") or 0)
+            if existing and existing.get("fingerprint") != record.get("fingerprint"):
+                raise RuntimeError(f"升级记录指纹冲突：{uid}/{esc_id}")
+            if expected_revision is not None and revision != int(expected_revision):
+                raise RuntimeError(
+                    f"升级记录 CAS 冲突：{uid}/{esc_id} expected={expected_revision} actual={revision}")
+            out = dict(record)
+            out["revision"] = revision + 1
+            self._atomic(path, out)
+            return out
+
+    def save_resolution(self, unit_id: str, escalation_id: str,
+                        resolution: dict, *, expected_revision: int | None = None) -> dict:
+        uid = self._safe_id(unit_id)
+        esc_id = self._safe_id(escalation_id)
+        request_id = self._safe_id(resolution.get("request_id"))
+        resolution = self._validate_resolution(uid, esc_id, resolution)
+        with self._locked():
+            path = self._resolution_path(uid, esc_id, request_id)
+            existing = self._read(path)
+            revision = int((existing or {}).get("revision") or 0)
+            if existing and existing.get("fingerprint") != resolution.get("fingerprint"):
+                raise RuntimeError(f"升级决议指纹冲突：{uid}/{esc_id}/{request_id}")
+            if expected_revision is not None and revision != int(expected_revision):
+                raise RuntimeError(
+                    f"升级决议 CAS 冲突：{uid}/{esc_id}/{request_id} "
+                    f"expected={expected_revision} actual={revision}")
+            out = dict(resolution)
+            out["revision"] = revision + 1
+            self._atomic(path, out)
+            return out
+
+    def fail_with_escalation(self, unit_id: str, record: dict, *,
+                             expected_rev: int) -> tuple[QuadUnit, dict]:
+        uid = self._safe_id(unit_id)
+        esc_id = self._safe_id(record.get("escalation_id"))
+        record = self._validate_escalation(uid, record)
+        unit_rev = int(record.get("unit_rev") or 0)
+        if unit_rev != int(expected_rev) + 1:
+            raise ValueError("升级记录的 Unit revision 不匹配")
+        with self._locked():
+            rec = self.load(uid)
+            path = self._escalation_path(uid, esc_id)
+            existing = self._read(path)
+            if existing:
+                if existing.get("fingerprint") != record.get("fingerprint"):
+                    raise RuntimeError(f"升级记录指纹冲突：{uid}/{esc_id}")
+                if (rec.phase == QuadPhase.FAILED.value and rec.rev == unit_rev
+                        and int(rec.epoch) == int(record.get("epoch") or 0)):
+                    if not existing.get("applied"):
+                        existing = dict(existing, applied=True,
+                                        revision=int(existing.get("revision") or 0) + 1)
+                        self._atomic(path, existing)
+                    return rec, existing
+                if rec.rev != unit_rev - 1 or not rec.can_transition(QuadPhase.FAILED.value):
+                    raise RuntimeError(f"升级记录无法恢复：{uid}/{esc_id} rev={rec.rev}")
+            else:
+                if rec.rev != int(expected_rev):
+                    raise RuntimeError(
+                        f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+                if int(record.get("epoch") or 0) != int(rec.epoch):
+                    raise RuntimeError(f"升级记录 epoch 冲突：{uid}/{esc_id}")
+                if record.get("failed_from_phase") != rec.phase:
+                    raise RuntimeError(f"升级记录失败阶段不匹配：{uid}/{esc_id}")
+                existing = dict(record, applied=False, revision=0)
+                self._atomic(path, existing)
+            d = rec.to_dict()
+            d.update(phase=QuadPhase.FAILED.value, rev=rec.rev + 1,
+                     schedule_state=ScheduleState.DONE.value, blocked_by=[],
+                     active_attempt_id="",
+                     failure_reason=str(record.get("reason") or "")[:500])
+            failed = QuadUnit.from_dict(d)
+            self._write(failed)
+            existing = dict(existing, applied=True,
+                            revision=int(existing.get("revision") or 0) + 1)
+            self._atomic(path, existing)
+            return failed, existing
+
+    def wait_for_children(self, unit_id: str, *, expected_rev: int) -> QuadUnit:
+        uid = self._safe_id(unit_id)
+        with self._locked():
+            rec = self.load(uid)
+            if rec.rev != int(expected_rev):
+                raise RuntimeError(
+                    f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+            if rec.phase != QuadPhase.MACRO_PLANNING.value or not rec.children_ids:
+                raise RuntimeError(f"Unit 无已提交子节点可等待：{uid}/{rec.phase}")
+            if rec.control_state != ControlState.RUNNING.value:
+                raise RuntimeError(f"Unit 已被干预封锁：{uid}")
+            d = rec.to_dict()
+            d.update(phase=QuadPhase.WAITING_CHILDREN.value, rev=rec.rev + 1,
+                     macro_subdivision_used=True,
+                     schedule_state=ScheduleState.BLOCKED.value,
+                     blocked_by=list(rec.children_ids))
+            out = QuadUnit.from_dict(d)
+            self._write(out)
+            return out
+
+    def complete_unit(self, unit_id: str, *, expected_rev: int) -> QuadUnit:
+        uid = self._safe_id(unit_id)
+        with self._locked():
+            rec = self.load(uid)
+            if rec.rev != int(expected_rev):
+                raise RuntimeError(
+                    f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+            if rec.phase != QuadPhase.MACRO_PLANNING.value:
+                raise RuntimeError(f"Unit 不在终审阶段：{uid}/{rec.phase}")
+            if rec.control_state != ControlState.RUNNING.value or rec.pause_id:
+                raise RuntimeError(f"Unit 已被干预封锁，不能完成：{uid}")
+            d = rec.to_dict()
+            d.update(phase=QuadPhase.COMPLETED.value, rev=rec.rev + 1,
+                     schedule_state=ScheduleState.DONE.value, blocked_by=[],
+                     control_state=ControlState.RUNNING.value, pause_id="",
+                     active_attempt_id="")
+            out = QuadUnit.from_dict(d)
+            self._write(out)
+            return out
+
+    def reopen_many(self, expected_revs: dict[str, int],
+                    updates: dict[str, dict], *, expected_epochs: dict[str, int],
+                    resume_phases: dict[str, str]) -> dict[str, QuadUnit]:
+        ids = {self._safe_id(x) for x in expected_revs}
+        if set(updates) != ids or set(expected_epochs) != ids or set(resume_phases) != ids:
+            raise ValueError("受控重开的 expected_revs/updates/epochs/phases 不一致")
+        allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
+        nonterminal = set(QuadPhase) - {QuadPhase.COMPLETED, QuadPhase.FAILED}
+        with self._locked():
+            recs = {uid: self.load(uid) for uid in ids}
+            pending = set()
+            for uid, rec in recs.items():
+                unknown = sorted(set(updates[uid]) - allowed)
+                if unknown:
+                    raise ValueError(f"Unit 更新含未知字段：{unknown}")
+                if resume_phases[uid] not in {x.value for x in nonterminal}:
+                    raise ValueError(f"重开阶段不是可运行阶段：{uid}/{resume_phases[uid]}")
+                if rec.rev == int(expected_revs[uid]):
+                    if int(rec.epoch) != int(expected_epochs[uid]):
+                        raise RuntimeError(f"Unit epoch 冲突：{uid}")
+                    if rec.phase != QuadPhase.FAILED.value or rec.active_attempt_id:
+                        raise RuntimeError(f"只有空闲 FAILED Unit 可受控重开：{uid}")
+                    if rec.control_state != ControlState.RUNNING.value:
+                        raise RuntimeError(f"Unit 控制态不允许重开：{uid}/{rec.control_state}")
+                    pending.add(uid)
+                elif (int(rec.epoch) == int(expected_epochs[uid]) + 1
+                      and rec.rev >= int(expected_revs[uid]) + 1):
+                    continue
+                else:
+                    raise RuntimeError(
+                        f"Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}")
+            out = {}
+            for uid, rec in recs.items():
+                if uid not in pending:
+                    out[uid] = rec
+                    continue
+                d = rec.to_dict()
+                d.update(updates[uid])
+                d.update(phase=resume_phases[uid], rev=rec.rev + 1)
+                fresh = QuadUnit.from_dict(d)
+                self._write(fresh)
+                out[uid] = fresh
+            return out
+
+    def resume_many(self, expected_revs: dict[str, int],
+                    updates: dict[str, dict], *, expected_epochs: dict[str, int],
+                    resume_phases: dict[str, str], replan: bool = False) -> dict[str, QuadUnit]:
+        ids = {self._safe_id(x) for x in expected_revs}
+        if set(updates) != ids or set(expected_epochs) != ids or set(resume_phases) != ids:
+            raise ValueError("恢复 Unit 的 expected_revs/updates/epochs/phases 不一致")
+        allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
+        with self._locked():
+            recs = {uid: self.load(uid) for uid in ids}
+            pending = set()
+            for uid, rec in recs.items():
+                unknown = sorted(set(updates[uid]) - allowed)
+                if unknown:
+                    raise ValueError(f"Unit 更新含未知字段：{unknown}")
+                if resume_phases[uid] not in {x.value for x in QuadPhase} - {
+                        QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+                    raise ValueError(f"恢复阶段不是可运行阶段：{uid}/{resume_phases[uid]}")
+                if rec.rev == int(expected_revs[uid]):
+                    if rec.control_state != ControlState.PAUSED.value:
+                        raise RuntimeError(f"Unit 不是 paused，不能恢复：{uid}")
+                    if int(rec.epoch) != int(expected_epochs[uid]):
+                        raise RuntimeError(f"Unit epoch 冲突：{uid}")
+                    pending.add(uid)
+                else:
+                    if (rec.rev >= int(expected_revs[uid]) + 1
+                            and int(rec.epoch) >= int(expected_epochs[uid]) + (1 if replan else 0)
+                            and rec.pause_id == ""
+                            and rec.control_state == ControlState.RUNNING.value):
+                        continue
+                    raise RuntimeError(
+                        f"Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}")
+            out = {}
+            for uid, rec in recs.items():
+                if uid not in pending:
+                    out[uid] = rec
+                    continue
+                d = rec.to_dict()
+                d.update(updates[uid])
+                d.update(phase=resume_phases[uid], rev=rec.rev + 1)
+                fresh = QuadUnit.from_dict(d)
+                self._write(fresh)
+                out[uid] = fresh
+            return out
+
+    def _cas_many(self, expected_revs: dict[str, int],
+                  updates: dict[str, dict], *, replan: bool = False) -> dict[str, QuadUnit]:
+        ids = {self._safe_id(x) for x in expected_revs}
+        if set(updates) != ids:
+            raise ValueError("批量 CAS 的 expected_revs 与 updates 不一致")
+        allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
+        with self._locked():
+            recs = {uid: self.load(uid) for uid in ids}
+            for uid, rec in recs.items():
+                if rec.rev != int(expected_revs[uid]):
+                    raise RuntimeError(
+                        f"Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}")
+                unknown = sorted(set(updates[uid]) - allowed)
+                if unknown:
+                    raise ValueError(f"Unit 更新含未知字段：{unknown}")
+                if replan and rec.control_state != "paused":
+                    raise RuntimeError(f"Unit 未暂停，不能重规划：{uid} control={rec.control_state}")
+            out = {}
+            for uid, rec in recs.items():
+                d = rec.to_dict()
+                d.update(updates[uid])
+                d["rev"] = rec.rev + 1
+                if replan:
+                    d["phase"] = QuadPhase.MICRO_PLANNING.value
+                fresh = QuadUnit.from_dict(d)
+                self._write(fresh)
+                out[uid] = fresh
+            return out
+
+    def cas_many(self, expected_revs: dict[str, int],
+                 updates: dict[str, dict]) -> dict[str, QuadUnit]:
+        """Atomically apply control-field CAS updates across a Unit closure."""
+        return self._cas_many(expected_revs, updates)
+
+    def replan_many(self, expected_revs: dict[str, int],
+                    updates: dict[str, dict]) -> dict[str, QuadUnit]:
+        """Atomically return paused Units to MICRO_PLANNING with fresh revisions."""
+        return self._cas_many(expected_revs, updates, replan=True)
+
+    def record_session_usage(self, unit_id: str, sid: str, *,
+                             input_tokens: int, output_tokens: int) -> dict:
+        uid = self._safe_id(unit_id)
+        key = str(sid or "")
+        with self._locked():
+            rec = self.load(uid)
+            records = dict(rec.session_usage or {})
+            previous = records.get(key) or {}
+            total = {
+                "input_tokens": max(int(input_tokens),
+                                    int(previous.get("input_tokens") or 0)),
+                "output_tokens": max(int(output_tokens),
+                                     int(previous.get("output_tokens") or 0)),
+            }
+            if key:
+                unchanged = (
+                    int(previous.get("input_tokens") or 0) == total["input_tokens"]
+                    and int(previous.get("output_tokens") or 0) == total["output_tokens"])
+                if unchanged:
+                    # 同一会话的尾部复查会重复上报同一组用量；不写盘的幂等
+                    # 返回避免把 rev 推进得比事实快（也是无谓 CAS 冲突的来源）。
+                    return total
+                records[key] = total
+                d = rec.to_dict()
+                d.update(session_usage=records, rev=rec.rev + 1)
+                self._write(QuadUnit.from_dict(d))
+            return total
+
+    def adjust_usage(self, root_id: str, *, calls: int = 0, tokens_in: int = 0, tokens_out: int = 0, active_s: float = 0.0, budgets: dict | None = None) -> dict:
+        """Atomically reserve and record root budget across concurrent Unit workers."""
+        with self._locked():
+            rec = self.load(root_id); usage = dict(rec.usage or {})
+            usage["calls"] = int(usage.get("calls") or 0) + int(calls)
+            usage["tokens_in"] = int(usage.get("tokens_in") or 0) + int(tokens_in)
+            usage["tokens_out"] = int(usage.get("tokens_out") or 0) + int(tokens_out)
+            usage["active_s"] = float(usage.get("active_s") or 0) + max(0.0, float(active_s))
+            cap = float((budgets or {}).get("topic_max_calls") or 0)
+            if calls and cap > 0 and usage["calls"] > cap:
+                usage["calls"] -= int(calls)
+                raise RuntimeError(f"budget:calls={usage['calls']:g}/{cap:g}")
+            d=rec.to_dict(); d.update(usage=usage, rev=rec.rev+1); self._write(QuadUnit.from_dict(d))
+            return usage
+
+    def create_children(self, parent_id: str, specs: list[dict],
+                        *, max_units: int = 0) -> list[QuadUnit]:
+        parent_id = self._safe_id(parent_id)
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("子 Unit 列表必须是非空数组")
+        prepared = []
+        seen = set()
+        names = set()
+        name_to_id = {}
+        for raw in specs:
+            if not isinstance(raw, dict) or not str(raw.get("goal") or "").strip():
+                raise ValueError(f"子 Unit 规格缺 goal：{raw!r}")
+            uid = str(raw.get("unit_id") or "").strip()
+            if not uid:
+                from uuid import uuid4
+                uid = uuid4().hex
+            self._safe_id(uid)
+            if uid in seen:
+                raise ValueError(f"子 Unit id 重复：{uid}")
+            seen.add(uid)
+            name = str(raw.get("name") or uid).strip()
+            if not name or name in names:
+                raise ValueError(f"子 Unit 名称为空或重复：{name!r}")
+            names.add(name)
+            name_to_id[name] = uid
+            prepared.append((uid, name, raw))
+        with self._locked():
+            self._recover_children_transaction_locked()
+            parent = self.load(parent_id)
+            if parent.control_state != ControlState.RUNNING.value:
+                raise RuntimeError(f"父 Unit 已被干预封锁，不能创建子节点：{parent_id}")
+            if parent.children_ids:
+                return [self.load(x) for x in parent.children_ids]
+            existing_units = self._list_unlocked()
+            existing = {row.unit_id for row in existing_units}
+            name_collisions = sorted(names & existing)
+            if name_collisions:
+                raise ValueError(f"子 Unit 名称与已有 Unit ID 冲突：{name_collisions[:6]}")
+            collisions = sorted(seen & existing)
+            if collisions:
+                raise ValueError(f"子 Unit id 已存在：{collisions[:6]}")
+            if max_units and len(existing_units) + len(prepared) > int(max_units):
+                raise ValueError("Quad Unit 总数超过 max_total_units")
+            base_seq = len(existing_units)
+            made = []
+            # 祖先集合：子 Unit 依赖祖先会形成"父等子、子等父"的等待环。
+            ancestors: set[str] = set()
+            cursor = parent
+            while cursor.parent_id:
+                ancestors.add(cursor.parent_id)
+                cursor = self.load(cursor.parent_id)
+            # 全局依赖图：既有 Unit + 本批新子节点。跨父级依赖只允许指向
+            # 已存在的 Unit；未知 ID 仍然 fail-closed（不能依赖未来节点）。
+            graph = {row.unit_id: list(row.depends_on or [])
+                     for row in existing_units}
+            missing_existing = {row.unit_id: [d for d in (row.depends_on or [])
+                                              if d not in existing]
+                                for row in existing_units}
+            broken = {k: v for k, v in missing_existing.items() if v}
+            if broken:
+                raise ValueError(f"既有 Unit 依赖缺失：{broken}")
+            missing_children = {
+                row.unit_id: [c for c in (row.children_ids or [])
+                              if c not in existing]
+                for row in existing_units}
+            broken_children = {k: v for k, v in missing_children.items() if v}
+            if broken_children:
+                raise ValueError(f"既有 Unit 子节点缺失：{broken_children}")
+            # Validate the entire sibling DAG before writing any child row.
+            for seq, (uid, name, raw) in enumerate(prepared, 1):
+                raw_deps = raw.get("depends_on") or []
+                if not isinstance(raw_deps, list):
+                    raise ValueError(f"子 Unit 依赖必须是列表：{name}")
+                deps = [name_to_id.get(str(d), str(d)) for d in raw_deps]
+                unknown = [d for d in deps if d not in seen and d not in existing]
+                if unknown:
+                    raise ValueError(f"子 Unit 依赖不存在：{unknown}")
+                if uid in deps or len(deps) != len(set(deps)):
+                    raise ValueError(f"子 Unit 自依赖或重复依赖：{uid}")
+                for dep in deps:
+                    if dep == parent.unit_id or dep in ancestors:
+                        raise ValueError(
+                            f"子 Unit 不能依赖祖先（会形成等待环）：{dep}")
+                    if dep in existing:
+                        row = self.load(dep)
+                        if row.control_state == ControlState.RETIRED.value:
+                            raise ValueError(f"子 Unit 不能依赖已退役 Unit：{dep}")
+                        if row.phase == QuadPhase.FAILED.value:
+                            raise ValueError(f"子 Unit 不能依赖失败 Unit：{dep}")
+                graph[uid] = deps
+                context = {
+                    **dict(parent.inherit_context or {}),
+                    **dict(raw.get("constraints") or {}),
+                    "root_goal": str((parent.inherit_context or {}).get("root_goal")
+                                     or parent.goal),
+                    "parent_goal": parent.goal,
+                }
+                rec = QuadUnit(
+                    unit_id=uid, topic_id=self.topic, parent_id=parent.unit_id,
+                    goal=str(raw["goal"]), phase=QuadPhase.INIT.value,
+                    inherit_context=context, depends_on=deps,
+                    session_affinity=str(raw.get("session_affinity") or ""),
+                    created_seq=base_seq + seq,
+                )
+                made.append(rec)
+            # 父等子也是等待边：把既有 children_ids 与新父边并入同一张图，
+            # 才能抓到「父等子、子等叔、叔等父」这类隐式死锁。
+            for row in existing_units:
+                for child in row.children_ids:
+                    if child in existing:
+                        graph.setdefault(row.unit_id, []).append(child)
+            graph.setdefault(parent.unit_id, []).extend(u.unit_id for u in made)
+            visiting, visited = set(), set()
+            def visit(uid: str) -> None:
+                if uid in visiting:
+                    raise ValueError(f"子 Unit 等待环：{uid}")
+                if uid in visited:
+                    return
+                visiting.add(uid)
+                for dep in graph.get(uid, []):
+                    visit(dep)
+                visiting.remove(uid)
+                visited.add(uid)
+            for uid in graph:
+                visit(uid)
+
+            marker = self.root / ".children-transaction.json"
+            self._atomic(marker, {"parent_id": parent_id,
+                                  "child_ids": [u.unit_id for u in made]})
+            try:
+                for rec in made:
+                    if self._path(rec.unit_id).exists():
+                        raise ValueError(f"子 Unit id 已存在：{rec.unit_id}")
+                    self._write(rec)
+                latest = self.load(parent_id)
+                if latest.children_ids:
+                    raise RuntimeError("父 Unit 已被另一事务创建子节点")
+                d = latest.to_dict()
+                d["children_ids"] = [u.unit_id for u in made]
+                d["rev"] = latest.rev + 1
+                self._write(QuadUnit.from_dict(d))
+            except Exception:
+                self._recover_children_transaction_locked()
+                raise
+            marker.unlink(missing_ok=True)
+            fsync_dir(self.root)
+        return made
+
+    def append_event(self, unit_id: str, event: dict) -> None:
+        path = self.root / self._safe_id(unit_id) / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now(), **event}, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def tree_view(self, root_id: str) -> dict:
+        def node(uid: str) -> dict:
+            u = self.load(uid)
+            return {
+                "unit_id": u.unit_id, "goal": u.goal, "phase": u.phase,
+                "schedule_state": u.schedule_state, "blocked_by": u.blocked_by,
+                "depends_on": u.depends_on, "children": [node(x) for x in u.children_ids],
+                "checks": u.checks, "failure_reason": u.failure_reason,
+                # 父树给这一支的职责契约（kind/deliverable/acceptance）；
+                # 控制台/外部投影不用再自己解析 inherit_context。
+                "child_contract": dict((u.inherit_context or {}).get("child_contract")
+                                       or {}),
+                "control_state": u.control_state, "epoch": u.epoch,
+                "pause_id": u.pause_id, "active_attempt_id": u.active_attempt_id,
+                "replan_pending": u.replan_pending, "superseded_by": u.superseded_by,
+                "infra_streak": u.infra_streak, "last_infra_at": u.last_infra_at,
+                "context_handoff": u.context_handoff,
+                "escalations": [{
+                    "escalation_id": x.get("escalation_id"),
+                    "status": x.get("status"), "cause": x.get("cause"),
+                    "gate": x.get("gate"), "round": x.get("round"),
+                    "limit": x.get("limit"), "created_at": x.get("created_at"),
+                    "failed_from_phase": x.get("failed_from_phase"),
+                    "resolution_request_id": x.get("resolution_request_id"),
+                } for x in self.list_escalations(uid)],
+            }
+        return node(root_id)

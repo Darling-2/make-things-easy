@@ -1,0 +1,501 @@
+"""把 Topic 终态交付写进回执箱，并投递到外部入口。
+
+与 `flow.deliverables` 的分工：
+· deliverables 负责"把产物集中成一个可校验的包"；
+· 本模块负责"把这个包的存在、摘要和校验清单告诉提交者"。
+
+投递是 at-least-once：默认 sink 写 `delivery-outbox/sent/<id>.json`，
+可选 hook（`AGENT_STACK_DELIVERY_HOOK`）接收该 JSON 的路径做真正的
+渠道发送。hook 失败按指数退避重试，超过上限转 dead，不静默丢。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from agent_stack.store import delivery_outbox as OUTBOX
+from agent_stack.store.jsonio import atomic_json, read_json_object
+from agent_stack.store.topic import TopicPhase, TopicStore, now
+
+
+def _summary(dest: Path) -> str:
+    for name in ("report.md", "README.md", "ASSEMBLY-REPORT.md"):
+        path = dest / name
+        try:
+            body = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:  # noqa: swallow（报告文件缺失时继续找下一个候选）
+            continue
+        if body:
+            return body[:1200]
+    return ""
+
+
+def _artifacts(manifest: dict | None) -> list[dict]:
+    out: list[dict] = []
+    for entry in (manifest or {}).get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        out.append({"path": str(entry.get("path") or ""),
+                    "bytes": int(entry.get("bytes") or 0),
+                    "sha256": str(entry.get("sha256") or ""),
+                    "source": str(entry.get("source") or "")})
+        if len(out) >= OUTBOX.ARTIFACT_LIMIT:
+            break
+    report = (manifest or {}).get("report")
+    if isinstance(report, dict) and len(out) < OUTBOX.ARTIFACT_LIMIT:
+        out.append({"path": str(report.get("path") or "report.md"),
+                    "bytes": int(report.get("bytes") or 0),
+                    "sha256": str(report.get("sha256") or ""),
+                    "source": "report"})
+    return out
+
+
+def _identity(key: str, request: dict | None, tag_value: str) -> str:
+    """回执身份取值：请求索引行显式带了该键（哪怕空串 = 匿名请求）就以它
+    为准，不能回落到 Topic tag 上的另一个请求身份（同名匿名与具名请求共用
+    一个 reply_to 时，匿名行曾被填成具名请求的 request_id）；只有整条请求
+    未知（request=None，如直接调 build_payload）时才从 tag 读。"""
+    if isinstance(request, dict) and key in request:
+        return str(request.get(key) or "")
+    return str(tag_value or "")
+
+
+def build_payload(store: TopicStore, topic: str, *,
+                  manifest: dict | None = None,
+                  outcome: str = "", error: str = "",
+                  request: dict | None = None) -> dict:
+    """把终态 Topic 变成一行可投递的回执。只读，不写。
+
+    `request` 来自 external_requests 索引；同一 Topic 的不同请求只替换
+    request_id/reply_to，共享同一份目标、摘要、产物和验证结论。
+    """
+    if manifest is None:
+        try:
+            from agent_stack.flow import deliverables as DLV
+            manifest = DLV.load_manifest(topic)
+        except Exception:  # noqa: BLE001
+            manifest = None
+    t = store.load(topic)
+    dest = Path(str((manifest or {}).get("dir")
+                    or (store.dir(topic) / "workspace")))
+    summary = _summary(dest) if dest.is_dir() else ""
+    if not summary:
+        summary = str(t.closed_reason or error or t.goal or "")[:1200]
+    resolved = str(outcome or t.terminal_outcome or
+                   ("succeeded" if t.phase == TopicPhase.CLOSED.value
+                    else "failed")).lower()
+    raw_completeness = (manifest or {}).get("completeness")
+    completeness = dict(raw_completeness) if isinstance(raw_completeness, dict) else {}
+    if not str(completeness.get("status") or ""):
+        completeness = {"status": "unknown", "complete": False}
+    # 任务终态与交付完整性是两件事：任务可以成功执行，但登记产物缺失时，
+    # 对提交者必须如实降为 partial；任务本来 failed/cancelled 则不美化。
+    if resolved == "succeeded" and completeness.get("status") != "complete":
+        resolved = "partial"
+    if completeness.get("status") != "complete":
+        examples = completeness.get("examples") or []
+        paths = [str(x.get("path") or "") for x in examples[:3]
+                 if isinstance(x, dict) and x.get("path")]
+        if completeness.get("status") == "unknown":
+            warning = "[交付完整性：旧清单未记录完整性状态，不能视为已验证完整]\n"
+        else:
+            warning = (f"[交付完整性：{completeness.get('status')}，"
+                       f"问题 {int(completeness.get('issue_count') or 0)} 项"
+                       + (f"；例如 {', '.join(paths)}" if paths else "")
+                       + "]\n")
+        summary = warning + summary
+    return {
+        "topic": t.name,
+        "outcome": resolved,
+        "completeness": completeness or {"status": "unknown"},
+        "request_id": _identity("request_id", request, t.tag.request_id),
+        "reply_to": _identity("reply_to", request, t.tag.reply_to),
+        "goal": str(t.goal or ""),
+        "summary": summary,
+        "artifacts": _artifacts(manifest),
+        "verify": (manifest or {}).get("verify"),
+        "delivery_dir": str((manifest or {}).get("dir") or ""),
+    }
+
+
+def _marker_path(store: TopicStore, topic: str) -> Path:
+    return store.dir(topic) / "delivery-finalized.json"
+
+
+def _pending_path(store: TopicStore, topic: str) -> Path:
+    return store.dir(topic) / "delivery-finalize-pending.json"
+
+
+def _marker_key(t) -> str:
+    return f"{t.phase}|{t.terminal_outcome}|{int(t.epoch or 0)}"
+
+
+def _read_marker(path: Path) -> dict:
+    return read_json_object(path)
+
+
+def _write_marker(path: Path, data: dict) -> None:
+    # marker 丢了只会让收口重跑一次（幂等）；半截 JSON 会让下一次读不到 key。
+    atomic_json(path, data)
+
+
+def default_sink(row: dict) -> dict:
+    """默认投递：写 sent 副本；有 hook 时把 JSON 路径交给 hook。"""
+    path = OUTBOX.save_sent(row)
+    hook = str(os.environ.get("AGENT_STACK_DELIVERY_HOOK") or "").strip()
+    if hook:
+        result = subprocess.run([hook, str(path)], capture_output=True,
+                                text=True, timeout=30)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"delivery hook rc={result.returncode}: "
+                f"{(result.stderr or result.stdout or '').strip()[:300]}")
+    return {"path": str(path), "hook": bool(hook)}
+
+
+_FINALIZE_LOCKS: dict[str, threading.RLock] = {}
+_FINALIZE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _finalize_lock(store: TopicStore, topic: str):
+    """同一 Topic 的收口串行；不同 Topic 不互相等待慢 sink。"""
+    from agent_stack.ports import filelock as FILELOCK
+
+    path = store.dir(topic) / ".delivery-finalize.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(store.root / topic)
+    with _FINALIZE_LOCKS_GUARD:
+        lock = _FINALIZE_LOCKS.setdefault(key, threading.RLock())
+    with lock:
+        with open(path, "a+", encoding="utf-8") as fh:
+            FILELOCK.lock(fh)
+            try:
+                yield
+            finally:
+                FILELOCK.unlock(fh)
+
+
+def dispatch_one(row: dict, store: TopicStore | None = None, *,
+                 sink=None, owner: str = "") -> dict:
+    """投递一行；发送前抢占行级租约，避免并发重复调用外部 sink。"""
+    store = store or TopicStore()
+    item = str(row.get("id") or "")
+    claimed = OUTBOX.claim(
+        item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}")
+    if claimed is None:
+        return OUTBOX.load(item) or row
+    row = claimed
+    token = str((row.get("delivery_lease") or {}).get("token") or "")
+    try:
+        evidence = (sink or default_sink)(row)
+        row, applied = OUTBOX.try_mark_delivered(
+            item, evidence=json.dumps(evidence, ensure_ascii=False),
+            lease_token=token)
+        if not applied:
+            # 租约已过期并被其他 worker 接管；只有本人完成 delivered
+            # 迁移才能记 sent，不能把接管者的状态当成自己的结果。
+            return row
+        store.append_event(str(row.get("topic") or ""), {
+            "event": "delivery.sent", "id": row["id"],
+            "state": row["state"], "attempts": row["attempts"]})
+        return row
+    except Exception as exc:  # noqa: BLE001
+        try:
+            row, applied = OUTBOX.try_mark_attempt(
+                item, f"{type(exc).__name__}: {exc}", lease_token=token)
+        except Exception:  # noqa: BLE001（记账失败也要释放自己的租约）
+            OUTBOX.release_claim(item, token)
+            raise
+        if not applied:
+            # 旧 token 的失败记账被拒绝；即使接管者已经完成投递或退避，
+            # 也不能把对方的 state/last_error 写成自己的 retry/dead。
+            return row
+        event = "delivery.dead" if row.get("state") == OUTBOX.DEAD else "delivery.retry"
+        store.append_event(str(row.get("topic") or ""), {
+            "event": event, "id": row["id"], "attempts": row["attempts"],
+            "why": str(row.get("last_error") or "")[:240]})
+        return row
+
+
+def submit_external(goal: str, *, store: TopicStore | None = None,
+                    sink=None, **kwargs):
+    """外部提交的应用层编排：受理请求；若落入终态 Topic，立即补回执。
+
+    gateways 层不得反向 import flow，因此由 HTTP/插件入口调用本函数。
+    收口失败只写审计事件，不把已经受理的提交改成失败；后续对账仍可重试。
+    """
+    from agent_stack.gateways.external import api as EXT
+
+    store = store or TopicStore()
+    result = EXT.submit(goal, store=store, **kwargs)
+    topic = str(result.topic or "")
+    if result.ok and topic:
+        try:
+            row = store.load(topic)
+            if row.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+                finalize_topic(store, topic, collect=False, sink=sink)
+        except Exception as exc:  # noqa: BLE001（回执可由对账/CLI 重试，提交本身已成功）
+            try:
+                store.append_event(topic, {
+                    "event": "delivery.finalize_after_submit_failed",
+                    "request_id": str(kwargs.get("request_id") or "")[:200],
+                    "why": f"{type(exc).__name__}: {exc}"[:240]})
+            except Exception:  # noqa: BLE001  # noqa: swallow（审计写入失败只丢这次补记，不覆盖提交成功和原收口异常；后续对账仍可重试回执）
+                pass
+    return result
+
+
+def finalize_topic(store: TopicStore, topic: str, *, force: bool = False,
+                   collect: bool = True, sink=None) -> dict:
+    """Topic 终态收口：集中交付 → 入回执箱 → 立即尝试投递。
+
+    默认只对外部来源或显式 `reply_to` 的 Topic 入箱；内部 Topic 由
+    deliverable 页面/CLI 查看，不需要回执。`force=True` 用于 CLI 补发。
+    幂等：同一 phase/outcome/epoch/request_id 只收口一次；重开后再关闭会
+    重新入箱。同一 Topic 的多个 request_id 分别生成回执行，返回首个/主行，
+    其余行也会入箱并尝试投递。
+    失败时写持久 pending 标记并原样抛出，由 runner 对账/下一拍自动重试。
+    """
+    try:
+        with _finalize_lock(store, topic):
+            out = _finalize_topic_locked(
+                store, topic, force=force, collect=collect, sink=sink)
+    except Exception as exc:  # noqa: BLE001
+        _mark_pending(store, topic, collect=collect, error=exc)
+        raise
+    _clear_pending(store, topic)
+    return out
+
+
+def _mark_pending(store: TopicStore, topic: str, *, collect: bool,
+                  error: BaseException) -> None:
+    path = _pending_path(store, topic)
+    previous = _read_marker(path)
+    try:
+        _write_marker(path, {
+            "topic": topic,
+            "collect": bool(collect),
+            "attempts": int(previous.get("attempts") or 0) + 1,
+            "last_error": f"{type(error).__name__}: {error}"[:300],
+            "first_failed_at": previous.get("first_failed_at") or now(),
+            "updated_at": now(),
+        })
+    except Exception:  # noqa: BLE001  # noqa: swallow（pending 标记写失败不能掩盖原始收口异常，下一拍仍由收口点或对账重试）
+        pass
+
+
+def _clear_pending(store: TopicStore, topic: str) -> None:
+    try:
+        _pending_path(store, topic).unlink(missing_ok=True)
+    except OSError:  # noqa: swallow（清理失败时 pending 残留只会让下一拍幂等重试一次，不影响已完成的收口）
+        pass
+
+
+def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
+                           collect: bool, sink=None) -> dict:
+    from agent_stack.store import external_requests as REQ
+
+    t = store.load(topic)
+    if t.phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+        return {}
+    requests = REQ.for_topic(store, topic)
+    if not requests and (str(t.tag.request_id or "") or str(t.tag.reply_to or "")):
+        # 旧 Topic 尚未经过新 intake：从 tag 构造与索引一致的稳定身份，
+        # 但不落索引；之后迁移为 legacy key 时不会换 ID 重发。
+        old_rid = str(t.tag.request_id or "")
+        old_reply = str(t.tag.reply_to or "")
+        identity = old_rid or (REQ.legacy_key(topic, old_reply) if old_reply else topic)
+        requests = [{"request_id": old_rid, "reply_to": old_reply,
+                     "request_key": identity}]
+    if not force and str(t.tag.origin) != "external" and not requests:
+        # 内部 Topic 不入回执箱，但"关单即收口"同样属于终态流程：Quad 内部
+        # Topic 不经过 unit_runner 的关单显式 collect，只靠这里收口。失败
+        # 原样上抛 → finalize_topic 写 pending 标记，由对账/回填重试，不能
+        # 静默跳过留下空交付包。
+        if collect:
+            from agent_stack.flow import deliverables as DLV
+            try:
+                DLV.collect(store, topic)
+            except Exception as exc:  # noqa: BLE001
+                store.append_event(topic, {
+                    "event": "delivery.collect_failed",
+                    "why": f"{type(exc).__name__}: {exc}"[:240]})
+                raise
+        return {}
+    marker = _marker_path(store, topic)
+    key = _marker_key(t)
+    previous = _read_marker(marker)
+    prior_rows = previous.get("rows") or []
+    if not isinstance(prior_rows, list):
+        prior_rows = []
+    prior_by_rid = {}
+    prior_row_ids = {str(x.get("id") or "") for x in prior_rows
+                     if isinstance(x, dict) and x.get("id")}
+    if previous.get("id"):
+        prior_row_ids.add(str(previous["id"]))
+    # 旧 marker 可能只有顶层 id，或 rows 只有 {request_id,id}。以持久化
+    # outbox 行为准补齐 idempotency_key/request_key/legacy 别名；不能只信
+    # marker 摘要，否则旧回执在迁移后会重复入箱、重复 sink。
+    prior_records = [x for x in prior_rows if isinstance(x, dict)]
+    prior_records.extend({"id": row_id} for row_id in prior_row_ids)
+    for x in prior_records:
+        row_id = str(x.get("id") or "")
+        saved = OUTBOX.load(row_id) if row_id else {}
+        source = {**x, **saved}
+        keys = {str(source.get("request_key") or ""),
+                str(source.get("idempotency_key") or ""),
+                str(source.get("request_id") or "")}
+        reply = str(source.get("reply_to") or x.get("reply_to") or "")
+        source_rid = str(source.get("request_id") or "")
+        if reply and not source_rid:
+            # 只有匿名/旧 tag 才以 reply_to 作为稳定身份。不同具名请求可能
+            # 来自同一会话，不能共用 legacy 别名，否则 B 会被 A 的回执吞掉。
+            keys.add(REQ.legacy_key(topic, reply))
+        if not source_rid and not reply:
+            keys.add(topic)
+        for identity in keys:
+            if identity and row_id:
+                prior_by_rid[identity] = row_id
+    # 完全没有 request_id 的内部/旧调用仍使用 Topic 级单 marker。
+    if not requests and previous.get("key") == key and previous.get("id") and not force:
+        row = OUTBOX.load(str(previous["id"]))
+        if row:
+            return row
+    manifest = None
+    if collect:
+        from agent_stack.flow import deliverables as DLV
+        try:
+            manifest = DLV.collect(store, topic)
+        except Exception as exc:  # noqa: BLE001
+            store.append_event(topic, {
+                "event": "delivery.collect_failed",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+            # fail-closed：收口失败不能改用上一版 manifest 生成回执——那会把
+            # 陈旧交付（旧产物/旧完整性）说成这一次的交付。上抛后由
+            # finalize_topic 写 pending 标记，对账重试收口。
+            raise
+    else:
+        try:
+            from agent_stack.flow import deliverables as DLV
+            manifest = DLV.load_manifest(topic)
+        except Exception:  # noqa: BLE001
+            manifest = None
+    # 显式给 {} 而不是 None：build_payload 对 None 会再读一次磁盘清单，
+    # collect 明确没有产出（无 workspace）时不能把上一版 manifest 捞回来。
+    manifest = manifest if isinstance(manifest, dict) else {}
+    requests = requests or [{"request_id": "", "reply_to": ""}]
+    rows = []
+    for request in requests:
+        rid = str(request.get("request_id") or "")
+        identity = str(request.get("request_key") or rid)
+        if not force and previous.get("key") == key and identity in prior_by_rid:
+            existing = OUTBOX.load(prior_by_rid[identity])
+            if existing:
+                rows.append(existing)
+                continue
+        payload = build_payload(store, topic, manifest=manifest, request=request)
+        # 空外部 request_id 的 legacy 请求也必须有独立幂等身份，否则会与
+        # 同 Topic 的其他空 ID/新请求共用 delivery_id(topic, "", outcome)。
+        delivery_key = identity or payload["request_id"] or topic
+        row = OUTBOX.enqueue(
+            topic, outcome=payload["outcome"],
+            request_id=payload["request_id"], reply_to=payload["reply_to"],
+            idempotency_key=delivery_key,
+            summary=payload["summary"], artifacts=payload["artifacts"],
+            verify=payload["verify"], delivery_dir=payload["delivery_dir"],
+            goal=payload["goal"], completeness=payload.get("completeness"))
+        store.append_event(topic, {"event": "delivery.queued", "id": row["id"],
+                                   "request_id": rid,
+                                   "request_key": identity,
+                                   "outcome": row.get("outcome"),
+                                   "reply_to": row.get("reply_to"),
+                                   "artifacts": len(row.get("artifacts") or [])})
+        if row.get("state") == OUTBOX.QUEUED:
+            row = dispatch_one(row, store, sink=sink)
+        rows.append(row)
+    primary = rows[0] if rows else {}
+    # 在锁内重读当前 marker，只合并本 key 的请求；其他 epoch/key 的历史
+    # 记录保留，不能用本次 rows 覆盖掉。
+    latest = _read_marker(marker)
+    merged: dict[str, dict] = {}
+    if latest.get("key") == key:
+        for item in latest.get("rows") or []:
+            if isinstance(item, dict):
+                merged[str(item.get("request_id") or item.get("request_key") or "")] = item
+    for request, row in zip(requests, rows):
+        identity = str(request.get("request_key") or row.get("request_id") or "")
+        merged[identity] = {
+            "request_id": str(row.get("request_id") or ""),
+            "request_key": identity,
+            "id": row.get("id", ""), "outcome": row.get("outcome", "")}
+    _write_marker(marker, {
+        "key": key, "id": primary.get("id", ""),
+        "outcome": primary.get("outcome"), "at": now(),
+        "rows": list(merged.values()),
+    })
+    return primary
+
+
+def retry_pending_finalize(store: TopicStore | None = None, *, limit: int = 8,
+                           sink=None) -> dict:
+    """对账：重试上次收口失败的终态 Topic；单个失败不影响其余。"""
+    store = store or TopicStore()
+    recovered, failed, skipped = 0, 0, 0
+    topics: list[dict] = []
+    paths = sorted(Path(store.root).glob("*/delivery-finalize-pending.json"))
+    for path in paths[:max(0, int(limit))]:
+        topic = path.parent.name
+        pending = _read_marker(path)
+        try:
+            t = store.load(topic)
+            if t.phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+                # Topic 已重开/仍在运行：旧 pending 不再适用，等下次关单
+                # 收口时重新落盘，不能拿旧的失败标记干扰运行中的任务。
+                _clear_pending(store, topic)
+                skipped += 1
+                topics.append({"topic": topic, "status": "skipped",
+                               "why": f"phase={t.phase}"})
+                continue
+            out = finalize_topic(store, topic,
+                                 collect=bool(pending.get("collect", True)),
+                                 sink=sink)
+            if out:
+                recovered += 1
+                topics.append({"topic": topic, "status": "recovered",
+                               "id": str(out.get("id") or ""),
+                               "outcome": str(out.get("outcome") or "")})
+            else:
+                skipped += 1
+                topics.append({"topic": topic, "status": "skipped",
+                               "why": "not_applicable"})
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            topics.append({"topic": topic, "status": "failed",
+                           "why": f"{type(exc).__name__}: {exc}"[:200]})
+    return {"ok": True, "recovered": recovered, "failed": failed,
+            "skipped": skipped, "topics": topics, "pending": len(paths)}
+
+
+def dispatch_due(store: TopicStore | None = None, *, limit: int = 16,
+                 sink=None) -> dict:
+    """投递所有到期的回执。单个失败不影响其余。"""
+    store = store or TopicStore()
+    sent, failed = 0, 0
+    for row in OUTBOX.due(limit=limit):
+        out = dispatch_one(row, store, sink=sink)
+        if out.get("state") == OUTBOX.DELIVERED:
+            sent += 1
+        else:
+            failed += 1
+    return {"ok": True, "sent": sent, "failed": failed,
+            "queued": len(OUTBOX.list(state=OUTBOX.QUEUED, limit=10_000))}
+
+
+__all__ = ["build_payload", "default_sink", "dispatch_due", "dispatch_one",
+           "finalize_topic", "retry_pending_finalize"]

@@ -1,0 +1,11 @@
+# Architecture Decision Records
+
+记录已经落地、会影响后续结构的关键决策。新决策按编号追加；不要改写历史，
+被推翻时新增一条并在旧条目上标 `Superseded by ADR-xxxx`。
+
+| 编号 | 决策 | 状态 |
+|---|---|---|
+| [0001](0001-recursive-quad-unit-engine.md) | 递归 Quad 单元引擎 | Accepted |
+| [0002](0002-single-driver-lease.md) | 单 driver 租约 | Accepted |
+| [0003](0003-delivery-outbox.md) | 外部交付回执箱 | Accepted |
+| [0004](0004-cross-parent-dependencies.md) | 跨父级依赖与隐式等待环 | Accepted |

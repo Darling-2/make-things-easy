@@ -1,0 +1,25 @@
+{
+  "gateway_url": "http://127.0.0.1:3001/v1",
+  "proposer_model": "",
+  "auditor_model": "",
+  "implementer_profile": "life",
+  "max_integrations_per_day": 0,
+  "auto_integrate": false,
+  "allowed_paths": [],
+  "allowed_absolute": [],
+  "implement_timeout": 1800,
+  "implement_operator_timeout": 0,
+  "audit_timeout": 180,
+  "max_attempts_per_day": 0,
+  "retry_after_hours": 24,
+  "sandbox": true,
+  "risk_policy": {
+    "auto": [],
+    "guarded": [],
+    "defer": ["*"]
+  },
+  "smoke_hermes": false,
+  "implement_toolsets": [],
+  "muted_findings": [],
+  "muted_ttl_hours": 0
+}

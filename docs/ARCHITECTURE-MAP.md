@@ -1,0 +1,177 @@
+# 架构地图（Architecture Map）
+
+> 这是**企业级结构说明**：哪个域负责什么、依赖往哪走、新代码放哪里。
+> 运行细节看 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md)；操作看
+> [系统运行手册](系统运行手册-当前实现与验收状态.md)。
+
+## 1. 六个限界上下文
+
+| 上下文 | 职责 | 代码位置 |
+|---|---|---|
+| 控制面（Control） | 入口、路由、调度、状态机、C1/C2/E1/C3/C4/F1、交付收口 | `src/agent_stack/flow/`、`src/agent_stack/store/` |
+| 执行面（Execution） | 角色会话、项目级工作区、沙箱、提交闸 | `agents/`、`runtime/`、`flow/workspace.py` |
+| 模型供给（Supply） | provider、选模、额度、冷却、计量 | `gateways/model/` |
+| 外部接入（External） | 外部提交、拓扑投影、回执 | `gateways/external/`、`plugins/agent_stack/` |
+| 观测面（Observability） | 控制台、事件、指标、审计、维护 | `apps/`、`ops/`、`dashboard/`、`scripts/` |
+| 内容资源（Resources） | 角色提示、技能、hooks、服务模板、配置样例 | `roles/`、`skills/`、`hooks/`、`systemd/`、`config/` |
+
+## 2. 依赖方向（硬规则）
+
+```
+contracts → ports → runtime → gateways → agents → flow → apps
+                         ↘ store（横切：只被上层调用）
+                         ↘ ops（横切：只读/治理，不反向依赖 flow 业务）
+```
+
+- 只能向下依赖；向上依赖由 `scripts/arch-map.py --check` 和
+  `tests/test-architecture.py` 的 AST 检查拒绝。
+- `contracts` 零依赖；`ports` 是唯一 IO 副作用收口；`flow` 不直接读环境/网络。
+- `store` 只做持久化，不含业务判断；`ops` 只做判定/审计/治理。
+- 新模块必须带一层归属；禁止在 `flow/` 根继续堆无域名的工具文件。
+
+## 3. 模块登记（按域）
+
+### 控制面 · 入口与调度
+
+| 模块 | 职责 |
+|---|---|
+| `flow/intake.py` | 人类/外部/自主统一入口，打标签、优先级、复杂度闸 |
+| `flow/engine_router.py` | 按 `engine_version` 路由 Quad / 旧容器链 |
+| `flow/runner.py` | 推进器入口：恢复暂停、消费人工介入、按容量并行路由容器 Topic |
+| `flow/quad_runner.py` | Quad 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合 |
+| `flow/quad_decomposition.py` | 拆分契约 v2：C1 task purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
+| `flow/unit_runner.py` | 旧容器链执行器（兼容，不用于新任务） |
+| `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
+| `flow/roles.py` | 可派角色注册表（`_RUNNABLE`） |
+
+### 控制面 · 状态与治理
+
+| 模块 | 职责 |
+|---|---|
+| `store/topic.py` | Topic 元数据、事件、相位、租约 |
+| `store/quad.py` | Quad Unit 持久化、CAS、子节点创建、依赖校验、调度就绪 |
+| `contracts/unit.py` / `contracts/topic.py` | Unit/Topic 数据形状 |
+| `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |
+| `flow/budget.py` / `flow/slots.py` | 预算账本、角色槽位 |
+| `flow/quad_escalation.py` / `flow/escalation.py` | 失败升级、重开、缺陷路由 |
+| `flow/quad_intervention.py` / `flow/intervention.py` | 人工暂停/打回/急停 |
+| `flow/quad_artifacts.py` | 工件登记、SQLite FTS 检索 |
+| `flow/context_budget.py` | 父级上下文硬预算 |
+
+### 执行面
+
+| 模块 | 职责 |
+|---|---|
+| `agents/*.py` | 角色适配，不知道流程 |
+| `agents/session.py` | 会话入口：经壳执行、模型、超时、故障转移、转录落账 |
+| `agents/shell.py` | 统一执行壳：默认 CLI，壳内可换 agent / API |
+| `agents/drivers/` | 壳内后端：`cli`（Hermes/argv）· `http` · `mailbox` · `api`（默认 agent）· `transport` |
+| `core/execution.py` | CLI 引擎模板、bin 解析、`session_id_regex` |
+| `core/sandbox_policy.py` | 沙箱策略：Linux fail-closed，其他平台显式降级 |
+| `flow/workspace.py` | 项目级工作区、写锁、提交/合并、write-set 校验 |
+| `runtime/sandbox.py` | bwrap 沙箱，fail-closed |
+| `runtime/capacity.py` / `admission.py` | 并发/内存准入 |
+| `flow/unit_aggregation.py` / `unit_acceptance.py` | 单元聚合、验收剧本 |
+
+### 交付面
+
+| 模块 | 职责 |
+|---|---|
+| `flow/deliverables.py` | 交付包收集（含 Quad `files/units/<uid>/...`） |
+| `flow/delivery_dispatch.py` | 终态收口、回执入箱、投递 |
+| `flow/delivery_gate.py` | 交付闸 |
+| `store/delivery_outbox.py` | 回执行、幂等、退避、确认 |
+| `store/transcripts.py` | 与运行时无关的对话/产物转录与捕获 |
+| `store/jsonio.py` | 原子读写原语（JSON/文本；临时文件 → fsync → replace → 目录刷盘），回执箱/外部信箱/流程状态共用 |
+
+### 模型供给
+
+| 模块 | 职责 |
+|---|---|
+| `gateways/model/providers.py` | provider 注册表 |
+| `gateways/model/policy.py` | 按 kind 排行、家族排除、策略 |
+| `gateways/model/rateplan.py` | 额度/限速/冷却 |
+| `gateways/model/supply.py` | 免费池探活、供给自优化 |
+| `gateways/model/usage.py` | 调用账本/计量 |
+
+### 外部接入
+
+| 模块 | 职责 |
+|---|---|
+| `gateways/external/intake.py` | 外部提交、幂等、`request_id`/`reply_to` |
+| `gateways/external/api.py` | 状态、Topic、Quad 树、回执、提交 |
+| `gateways/message/queue.py` | agent 间消息队列 |
+| `plugins/agent_stack/__init__.py` | 9 个 `stack_*` 工具 |
+| `scripts/agent-gateway.py` | 面向任意系统/agent 的 HTTP 接口（:9300） |
+| `scripts/agent-inbox.py` | 系统外 agent 的信箱命令行（取任务/写结果） |
+
+### 观测面
+
+| 模块 | 职责 |
+|---|---|
+| `apps/console.py` | 控制台只读数据层 |
+| `apps/activity.py` | 活动流水 |
+| `ops/engine.py` | 唯一 driver 租约 |
+| `ops/checker.py` / `reviewlog.py` | 检查者调用与评审账 |
+| `ops/docscheck.py` / `hygiene.py` | 文档/卫生闸 |
+| `ops/loopd.py` / `manager.py` | 常驻壳与管理巡检 |
+
+## 4. 一次任务的拓扑
+
+```
+入口（人/外部/自主）
+  → flow/intake.py（打标签、优先级、复杂度闸）
+  → flow/engine_router.py（quad_step_v1 / legacy）
+  → flow/quad_runner.py
+       C1 计划（每个 Unit 必须同时有 explorer + executor）
+         → Explorer + C2（资料/可能性）
+         → 聚合 + C3 → C4 宏观决策
+         ├─ 拆分子 Unit（≥2 个独立子目标、动态 Unit 预算、全局等待 DAG）
+         └─ 执行（task DAG、项目级工作区、写集并行、沙箱、E1）
+  → 父级执行：读取子交付，产出父级自己的集成/交付文件（不是只转发）
+  → 根节点 F1 交付前终审（全项目唯一一次）
+  → flow/deliverables.py（收口）
+  → flow/delivery_dispatch.py + store/delivery_outbox.py（外部回执）
+```
+
+## 5. 新代码放哪里
+
+| 你要加 | 放哪 | 规则 |
+|---|---|---|
+| 新角色 | `agents/<role>.py` + `roles/<role>.md` + `flow/roles.py::_RUNNABLE` | 角色不知道流程；流程里不出现 `if role ==` |
+| 新执行后端 | `agents/drivers/<name>.py` + `agents/drivers/__init__.py` 注册 + `config/agents.example.json` | 实现 `Driver.run(RunRequest) -> RunResult`；失败如实、停止不伪装 |
+| 新壳规则 | `agents/shell.py` | 壳只回答“这一轮谁执行”；未知/空配置 fail-closed，不静默换人 |
+| 新阶段/检查 | `flow/` 对应域 + `contracts/` 数据形状 | 先定合约，再写状态机；配负向测试 |
+| 新模型策略 | `gateways/model/policy.py` 或 `supply.py` | 只通过 ports 发请求；不绕过额度账本 |
+| 新存储 | `store/` + `contracts/` | 原子写、幂等键、失败可见 |
+| 新外部工具 | `gateways/external/api.py` + `plugins/agent_stack/` 或 `scripts/agent-gateway.py` | 先只读，写入口必须显式、可审计 |
+| 新控制台页 | `apps/console.py` + `dashboard/` | 只读数据层；动作走受限 API |
+| 新运维脚本 | `scripts/` 对应类别 + `bin/agent-stack` 或 systemd | 不把一次性脚本塞进运行时 |
+| 新测试 | `tests/unit/` 或 `tests/` | 登记到 `ARCHITECTURE_ZH.md §14.1`；不测替身 |
+
+## 6. 命名与放置约定
+
+- `quad_*`：递归 Unit 引擎专属；`unit_*`：容器/单元执行；`*_gate`：闸门；`*_dispatch`：出站投递。
+- `legacy` / `workstream`：旧链兼容，不用于新功能；`runner.py` 是推进器入口，
+  不是旧状态机（经典十相位机已于 2026-11-19 移出）。
+- 一个文件一个职责；模块顶部必须有 docstring，说明"为什么存在"。
+- 禁止在 `flow/`、`store/` 根新增无域名的杂项文件；先归域，再落文件。
+- 资源目录（`roles/`、`skills/`、`hooks/`、`plugins/`）按 Hermes 约定保留在根；
+  它们的路径被运行时读取，不要随意搬动。
+
+## 7. 治理闸
+
+| 闸 | 检查什么 |
+|---|---|
+| `scripts/arch-map.py --check` | 分层方向、组件与角色覆盖、入口存在 |
+| `tests/test-architecture.py` | AST 分层锁、A13 不测替身、A14 单测清单、A15 文档链接 |
+| `scripts/lint.py` | 语法、未定义名、吞异常注解 |
+| `scripts/docscheck.py` | 文档 ↔ CLI 一致、路径存在、版本单一事实源 |
+| `tests/run-local.py` | 离线回归；Linux/Pi 上跑全量 |
+
+## 8. 后续结构演进（未执行）
+
+当前 `flow/` 仍是一个较大的编排层；下一步可按 Quad / Delivery / Legacy / Quality
+四个子域拆成 `flow/quad/`、`flow/delivery/`、`flow/legacy/`、`flow/quality/`，
+并在旧路径保留一层短期 re-export 兼容。该拆分涉及大量 import 与测试路径，
+必须在 Linux 全量回归可跑时进行，不能只凭静态检查落地。

@@ -1,0 +1,284 @@
+"""agent 间通信网关 —— 队列的**数据层**。
+
+范围声明（诚实，不假装）
+------------------------
+这里放的是"消息长什么样、落在哪、怎么认领、怎么回写状态"。
+**投递循环仍在 `scripts/agent-bridge.py`**（1523 行）——它同时管进程生命周期、
+会话拉起、深度闸门与小时熔断，混了 `runtime/` 的职责。把它整体搬进来
+需要先拆进程管理，那是迁移第 4 步的事。
+
+所以这个模块现在做两件事：
+1. 给新代码（`flow/`、`gateways/external`）一个**稳定、可测**的队列接口，
+   不用 import 1523 行的 bridge；
+2. 把队列的**磁盘契约**写成代码，让"消息有哪几个键"这件事只有一处定义。
+
+磁盘契约
+--------
+```
+~/.hermes/autonomous/message_queue/<recipient>/<message_id>.json
+```
+基础字段（第三方 `agent_communication.py` 写的）：
+`sender / recipient / type / content / timestamp / priority / message_id / read`
+
+控制面追加的字段（bridge 与 tell 写的）：
+`state / claimed_at / attempts / worker / worker_pid / started_at /
+ finished_at / error / verify_commands`
+
+**只有 `request` 与 `task_assignment` 会拉起会话**。这条口径写在
+`contracts.MessageType.triggering()` 里，本模块只引用，不重定义——
+重定义过一次，后果是 backlog 恒为 0、队列"看起来永远健康"。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from agent_stack.contracts import MessageType
+from agent_stack.store.jsonio import atomic_json
+
+# 队列里"活着"的状态：这些消息正在被处理，GC 不许动
+LIVE_STATES = {"claimed", "running"}
+# 终态：不会再被重试
+DONE_STATES = {"succeeded", "failed_terminal"}
+
+
+def queue_root() -> Path:
+    return Path(os.environ.get("AGENT_STACK_QUEUE")
+                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+                    / ".hermes" / "autonomous" / "message_queue"))
+
+
+@dataclass(frozen=True)
+class QueuedMessage:
+    """一条队列消息。`raw` 保留原样，回写时用它做基底——
+    丢掉未知字段会让第三方写的键（比如平台回执）消失。"""
+
+    recipient: str = ""
+    message_id: str = ""
+    sender: str = ""
+    type: str = MessageType.REQUEST.value
+    content: str = ""
+    priority: str = "normal"
+    timestamp: str = ""
+    read: bool = False
+    state: str = ""
+    attempts: int = 0
+    path: Path | None = None
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def triggering(self) -> bool:
+        return self.type in MessageType.triggering()
+
+    @property
+    def live(self) -> bool:
+        return self.state in LIVE_STATES
+
+    @classmethod
+    def from_file(cls, p: Path) -> "QueuedMessage | None":
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(d, dict):
+            return None
+        return cls(
+            recipient=str(d.get("recipient") or p.parent.name),
+            message_id=str(d.get("message_id") or p.stem),
+            sender=str(d.get("sender") or ""),
+            type=str(d.get("type") or MessageType.REQUEST.value),
+            content=str(d.get("content") or ""),
+            priority=str(d.get("priority") or "normal"),
+            timestamp=str(d.get("timestamp") or ""),
+            read=bool(d.get("read")),
+            state=str(d.get("state") or ""),
+            attempts=int(d.get("attempts") or 0),
+            path=p, raw=d,
+        )
+
+
+# ── 读 ──────────────────────────────────────────────────────
+def inbox(recipient: str, *, limit: int = 50,
+          root: Path | None = None) -> list[QueuedMessage]:
+    """某个收件箱的消息，按时间倒序（最新在前）。坏文件跳过，不报错。"""
+    d = (root or queue_root()) / str(recipient)
+    out: list[QueuedMessage] = []
+    try:
+        files = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime,
+                       reverse=True)
+    except OSError:
+        return out
+    for p in files[:limit]:
+        m = QueuedMessage.from_file(p)
+        if m is not None:
+            out.append(m)
+    return out
+
+
+def pending(recipient: str, *, root: Path | None = None) -> list[QueuedMessage]:
+    """可执行的触发类消息：未读、未认领、类型会拉起会话。"""
+    return [m for m in inbox(recipient, limit=200, root=root)
+            if m.triggering and not m.read and not m.state]
+
+
+def counts(root: Path | None = None) -> dict[str, int]:
+    r = root or queue_root()
+    out: dict[str, int] = {}
+    try:
+        for p in sorted(r.iterdir()):
+            if p.is_dir():
+                out[p.name] = len(list(p.glob("*.json")))
+    except OSError:  # noqa: swallow（队列根不可读时返回空统计）
+        pass
+    return out
+
+
+# ── 写 ──────────────────────────────────────────────────────
+def _atomic(p: Path, d: dict) -> None:
+    atomic_json(p, d)
+
+
+def send(recipient: str, content: str, *, sender: str = "agent-stack",
+         type: str = MessageType.REQUEST.value, priority: str = "normal",
+         extra: dict | None = None, root: Path | None = None) -> QueuedMessage:
+    """投一条消息。
+
+    **必须写 `.wake`**：`agent-bridge.path` 用 inotify 监听队列目录，
+    而 inotify 对该目录的**非递归**监听看不到子目录里新写的文件。
+    不敲门的话消息会一直躺在队列里，直到别的原因触发一次投递——
+    表现为"消息发出去了但对方一直没动"。
+    """
+    r = root or queue_root()
+    mid = str(uuid.uuid4())
+    d = {
+        "sender": str(sender),
+        "recipient": str(recipient),
+        "type": str(type),
+        "content": str(content),
+        "priority": str(priority),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S",
+                                   time.gmtime()) + ".000000+00:00",
+        "message_id": mid,
+        "read": False,
+    }
+    if extra:
+        d.update({k: v for k, v in extra.items() if k not in d})
+    p = r / str(recipient) / f"{mid}.json"
+    _atomic(p, d)
+    wake(root=r)
+    return QueuedMessage.from_file(p) or QueuedMessage(recipient=recipient,
+                                                       message_id=mid)
+
+
+#: 敲门静默失败只报一次（同一个进程里）。见 `wake()`。
+_WAKE_QUIET = False
+
+
+def wake(root: Path | None = None) -> bool:
+    """敲门：先删后建 `.wake`，产生一次 inotify IN_CREATE。
+
+    **不能只 write_text**。systemd 的 path 单元对队列目录是**非递归**监听，
+    子目录里新写的消息文件它看不见；能可靠触发的只有"在被监听目录里**新建**
+    一个直接子项"。而对已存在的文件 write_text 是**原地改内容**（modify，
+    不是 create）——2026-11-02 实测这正是"send_message 一路返回成功、
+    agent-bridge 的 journal 却一片空白"的根因。所以每次先 unlink 再 write，
+    保证产生 create 事件，与运行时 `agent_communication._wake()` 同一套纪律。
+    敲门坏了不该拖累发消息，所以不抛——但**必须让 stderr 看得见**：
+    2026-11-02 那次"send_message 一路返回成功、agent-bridge 的 journal 却
+    一片空白"就是这条通道静默失败的样子。同一进程只报一次，避免刷屏。
+    """
+    global _WAKE_QUIET
+    r = root or queue_root()
+    try:
+        r.mkdir(parents=True, exist_ok=True)
+        p = r / ".wake"
+        try:
+            p.unlink()
+        except FileNotFoundError:  # noqa: BLE001  # noqa: swallow（没敲过就没有可删的）
+            pass
+        p.write_text(str(time.time()), encoding="utf-8")
+        return True
+    except OSError as exc:
+        if not _WAKE_QUIET:
+            _WAKE_QUIET = True
+            print(f"! 敲门文件写不进 {r}（{type(exc).__name__}: {exc}）"
+                  f"——消息要等到下一次轮询才被看见（本进程只报这一次）",
+                  file=sys.stderr)
+        return False
+
+
+def mark_read(m: QueuedMessage) -> bool:
+    """标记已读。**先 mark_read 再执行**（claim-then-execute）：
+    反过来会让一条跑不通的消息被反复认领。"""
+    if m.path is None:
+        return False
+    d = dict(m.raw)
+    d["read"] = True
+    try:
+        _atomic(m.path, d)
+        return True
+    except OSError:
+        return False
+
+
+def set_state(m: QueuedMessage, state: str, **fields) -> bool:
+    """回写状态。`raw` 做基底，未知字段保留。"""
+    if m.path is None:
+        return False
+    d = dict(m.raw)
+    d["state"] = str(state)
+    d.update({k: v for k, v in fields.items() if v is not None})
+    try:
+        _atomic(m.path, d)
+        return True
+    except OSError:
+        return False
+
+
+# ── 委派深度 ────────────────────────────────────────────────
+_HOPS_MARK = "[[hops:"
+
+
+def hops_of(content: str) -> int:
+    """从正文前 40 字符里读 `[[hops:N]]`。没有就 0。
+
+    只读前 40 字符：正文里提到这个标记（比如讨论它）不该被当成深度。
+    """
+    head = str(content or "")[:40]
+    if not head.startswith(_HOPS_MARK):
+        return 0
+    try:
+        return int(head[len(_HOPS_MARK):head.index("]]")])
+    except (ValueError, IndexError):
+        return 0
+
+
+def strip_hops(content: str) -> str:
+    """去掉标记，返回正文。**只剥开头那一个**，不剥正文里的。"""
+    s = str(content or "")
+    if not s.startswith(_HOPS_MARK):
+        return s
+    i = s.find("]]")
+    return s[i + 2:].lstrip() if i >= 0 else s
+
+
+def with_hops(content: str, depth: int) -> str:
+    return f"{_HOPS_MARK}{max(0, int(depth))}]] " + strip_hops(content)
+
+
+def max_depth(default: int = 5) -> int:
+    try:
+        return int(os.environ.get("AGENT_STACK_MAX_DEPTH", "") or default)
+    except ValueError:
+        return default
+
+
+__all__ = ["LIVE_STATES", "DONE_STATES", "QueuedMessage", "queue_root",
+           "inbox", "pending", "counts", "send", "wake", "mark_read",
+           "set_state", "hops_of", "strip_hops", "with_hops", "max_depth"]

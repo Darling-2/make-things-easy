@@ -1,0 +1,734 @@
+"""Quad Unit 人工干预：安全点暂停、归档、重规划与级联。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import stat
+import uuid
+from pathlib import Path
+
+from agent_stack.contracts import PausedBy
+from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
+from agent_stack.ports import exec as PEXEC
+from agent_stack.ports.state import fsync_dir
+from agent_stack.store.jsonio import atomic_json
+from agent_stack.store.quad import QuadStore
+from agent_stack.store.topic import TopicPhase, TopicStore, now
+
+_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+_LIVE_FILES = (
+    "phase1_plan.json", "phase1_knowledge.md", "phase2_deliverable.md",
+    "phase4_subdivision.json", "task_runs.json",
+)
+_LIVE_DIRS = ("checks", "phase3_aggregated", "blackboard", "handoffs", "task_feedback")
+
+
+class QuadInterventionError(RuntimeError):
+    pass
+
+
+class QuadInterventionConflict(QuadInterventionError):
+    pass
+
+
+def _safe_id(value: str) -> str:
+    out = str(value or "").strip()
+    if not _ID.fullmatch(out):
+        raise QuadInterventionError(f"request_id 非法：{value!r}")
+    return out
+
+
+def _atomic_json(path: Path, data: dict) -> None:
+    atomic_json(path, data, indent=2, sort_keys=True, trailing_newline=True)
+
+
+def _node_dir(store: TopicStore, topic: str, unit_id: str) -> Path:
+    return store.dir(topic) / "nodes" / unit_id
+
+
+def _request_path(store: TopicStore, topic: str, unit_id: str,
+                  request_id: str) -> Path:
+    return _node_dir(store, topic, unit_id) / "interventions" / request_id / "request.json"
+
+
+def _load_request(store: TopicStore, topic: str, unit_id: str,
+                  request_id: str) -> dict:
+    path = _request_path(store, topic, unit_id, request_id)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise QuadInterventionError(f"干预请求不存在：{topic}/{unit_id}/{request_id}") from exc
+
+
+def _descendants(qs: QuadStore, unit_id: str) -> set[str]:
+    found: set[str] = set()
+
+    def visit(uid: str) -> None:
+        for child in qs.load(uid).children_ids:
+            if child not in found:
+                found.add(child)
+                visit(child)
+
+    visit(unit_id)
+    return found
+
+
+def _closure(qs: QuadStore, target: str, discard: bool) -> list[str]:
+    """一次干预要锁住的 Unit 集合。
+
+    纯暂停（discard=False）只锁目标 + **非终态**后代：终态单元没有可停的
+    东西，把它扫进 affected 会被改成 PAUSED，而恢复时它的 resume_phase
+    仍是 COMPLETED/FAILED，`resume_many` 直接拒绝——整个 Topic 从此既不能
+    恢复也不能继续。退休单元同理不进任何闭包（退休是终局，不能复活）。
+    带 instruction 的重规划（discard=True）锁 target 与传递依赖者（含终态：
+    它们会被整体回退重做），但不碰退休单元。
+    """
+    if not discard:
+        candidates = {target, *_descendants(qs, target)}
+    else:
+        units = qs.list()
+        candidates = {target}
+        changed = True
+        while changed:
+            changed = False
+            for unit in units:
+                if unit.unit_id not in candidates and candidates.intersection(unit.depends_on):
+                    candidates.add(unit.unit_id)
+                    changed = True
+    keep = []
+    for uid in candidates:
+        unit = qs.load(uid)
+        if unit.control_state == ControlState.RETIRED.value:
+            continue
+        if uid != target and unit.terminal and not discard:
+            continue
+        keep.append(uid)
+    return sorted(keep, key=lambda x: (qs.load(x).created_seq, x))
+
+
+def _project_root_pause(store: TopicStore, topic: str) -> None:
+    t = store.load(topic)
+    if not t.unit_id:
+        return
+    root = QuadStore(store, topic).load(t.unit_id)
+    if root.control_state in {
+        ControlState.REQUESTED.value, ControlState.PAUSING.value,
+        ControlState.PAUSED.value,
+    }:
+        if t.phase != TopicPhase.PAUSED.value:
+            store.set_phase(topic, TopicPhase.PAUSED.value,
+                            paused_by=PausedBy.MANUAL.value,
+                            paused_at_phase=t.phase, control_state="suspended")
+
+
+def _copy_file(src: Path, dst: Path) -> bool:
+    metadata = src.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
+def _copy_tree_safe(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in sorted(src.iterdir()):
+        metadata = child.lstat()
+        target = dst / child.name
+        if stat.S_ISDIR(metadata.st_mode):
+            _copy_tree_safe(child, target)
+        elif stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+            _copy_file(child, target)
+
+
+def _archive_unit(store: TopicStore, topic: str, unit_id: str,
+                  request: dict) -> Path:
+    qs = QuadStore(store, topic)
+    unit = qs.load(unit_id)
+    node = _node_dir(store, topic, unit_id)
+    archive = node / "interventions" / request["request_id"] / "archive" / unit_id
+    archive.mkdir(parents=True, exist_ok=True)
+    for name in ("unit.json", "events.jsonl", *_LIVE_FILES):
+        src = node / name
+        if src.is_file():
+            _copy_file(src, archive / name)
+    for name in _LIVE_DIRS:
+        src = node / name
+        if src.is_dir() and not src.is_symlink():
+            _copy_tree_safe(src, archive / name)
+    for src in node.glob("*_feedback.txt"):
+        if src.is_file():
+            _copy_file(src, archive / src.name)
+    if unit.worktree and Path(unit.worktree).is_dir():
+        wt = Path(unit.worktree)
+        head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+                         capture_output=True, text=True)
+        diff = PEXEC.run(["git", "diff", "--binary", "HEAD"], cwd=str(wt),
+                         capture_output=True, text=True)
+        (archive / "worktree.head").write_text(
+            (head.stdout or "").strip() + "\n", encoding="utf-8")
+        (archive / "worktree.patch").write_text(diff.stdout or "", encoding="utf-8")
+        plan_path = node / "phase1_plan.json"
+        write_set: list[str] = []
+        if plan_path.is_file():
+            try:
+                plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                for task in plan.get("tasks") or plan.get("units") or plan.get("parts") or []:
+                    if isinstance(task, dict):
+                        write_set.extend(str(x) for x in (task.get("write_set") or []))
+            except (OSError, ValueError):
+                write_set = []
+        for rel in sorted(set(write_set)):
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                continue
+            src = wt / rel_path
+            try:
+                src.resolve().relative_to(wt.resolve())
+            except (OSError, ValueError):  # noqa: swallow（单个链接目标不可解析时跳过，绝不复制逃逸文件）
+                continue
+            if src.is_file() and not src.is_symlink() and src.stat().st_nlink == 1:
+                _copy_file(src, archive / "files" / rel_path)
+    _atomic_json(archive / "request.json", request)
+    manifest = []
+    for path in sorted(p for p in archive.rglob("*") if p.is_file()):
+        manifest.append({"path": str(path.relative_to(archive)),
+                         "bytes": path.stat().st_size,
+                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    _atomic_json(archive / "manifest.json", {"files": manifest})
+    fsync_dir(archive)
+    return archive
+
+
+def _clean_live(store: TopicStore, topic: str, unit_id: str) -> None:
+    node = _node_dir(store, topic, unit_id)
+    for name in _LIVE_FILES:
+        (node / name).unlink(missing_ok=True)
+    for name in _LIVE_DIRS:
+        path = node / name
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.exists():
+            shutil.rmtree(path)
+    for path in node.glob("*_feedback.txt"):
+        path.unlink(missing_ok=True)
+
+
+def _discard(store: TopicStore, topic: str, target: str,
+             request: dict) -> None:
+    qs = QuadStore(store, topic)
+    affected = set(request["affected_unit_ids"])
+    descendants: set[str] = set()
+    for uid in affected:
+        descendants.update(_descendants(qs, uid))
+    retired = descendants - affected
+    for uid in sorted(affected | retired):
+        _archive_unit(store, topic, uid, request)
+    for uid in sorted(affected | retired):
+        _clean_live(store, topic, uid)
+    expected = {uid: qs.load(uid).rev for uid in retired}
+    if expected:
+        qs.cas_many(expected, {
+            uid: {"control_state": ControlState.RETIRED.value,
+                  "schedule_state": ScheduleState.DONE.value,
+                  "blocked_by": [], "active_attempt_id": "",
+                  "superseded_by": target}
+            for uid in retired
+        })
+        for uid in retired:
+            qs.append_event(uid, {"event": "unit.intervention.retired",
+                                  "request_id": request["request_id"],
+                                  "superseded_by": target})
+    expected = {uid: qs.load(uid).rev for uid in affected}
+    updates = {}
+    for uid in affected:
+        unit = qs.load(uid)
+        context = dict(unit.inherit_context or {})
+        context["child_deliverables"] = [
+            row for row in context.get("child_deliverables") or []
+            if not isinstance(row, dict) or row.get("unit_id") not in retired
+        ]
+        updates[uid] = {
+            "control_state": ControlState.PAUSING.value,
+            "schedule_state": ScheduleState.BLOCKED.value,
+            "blocked_by": ["intervention"], "children_ids": [],
+            "depends_on": [x for x in unit.depends_on if x not in retired],
+            "checks": {}, "rounds": {}, "mode": "", "worktree": "",
+            "producer_models": [], "failure_reason": "",
+            "macro_subdivision_used": False, "replan_pending": True,
+            "active_attempt_id": "", "inherit_context": context,
+        }
+    qs.cas_many(expected, updates)
+
+
+def _ensure_pause_requested(qs: QuadStore, request: dict) -> list[str]:
+    affected = list(request["affected_unit_ids"])
+    target = qs.load(request["unit_id"])
+    if target.terminal or target.control_state == ControlState.RETIRED.value:
+        with qs.escalation_control_locked():
+            for uid in affected:
+                current = qs.load(uid)
+                records = (qs.list_escalations(uid)
+                           if current.phase == QuadPhase.FAILED.value else [])
+                if current.control_state == ControlState.RETIRED.value:
+                    if current.pause_id:
+                        updated = qs.update(uid, expected_rev=current.rev, pause_id="")
+                    else:
+                        updated = current
+                else:
+                    updated = qs.update(uid, expected_rev=current.rev, pause_id="",
+                                        control_state=ControlState.RUNNING.value,
+                                        schedule_state=(ScheduleState.DONE.value if current.terminal
+                                                        else ScheduleState.READY.value),
+                                        blocked_by=[])
+                for record in records:
+                    if record.get("status") == "open" and record.get("applied"):
+                        qs.save_escalation(uid, {**record, "unit_rev": updated.rev},
+                                           expected_revision=int(record.get("revision") or 0))
+        cancelled = {**request, "status": "cancelled", "affected_unit_ids": []}
+        _atomic_json(_request_path(qs.topics, qs.topic, request["unit_id"],
+                                   request["request_id"]), cancelled)
+        return []
+    effective = []
+    for uid in affected:
+        unit = qs.load(uid)
+        if unit.terminal or unit.control_state == ControlState.RETIRED.value:
+            continue
+        effective.append(uid)
+    if effective != affected:
+        request["affected_unit_ids"] = effective
+        _atomic_json(_request_path(qs.topics, qs.topic, request["unit_id"],
+                                   request["request_id"]), request)
+    affected = effective
+    expected = {}
+    for uid in affected:
+        unit = qs.load(uid)
+        if (unit.pause_id == request["request_id"] and unit.control_state in {
+                ControlState.REQUESTED.value, ControlState.PAUSING.value,
+                ControlState.PAUSED.value}):
+            continue
+        expected[uid] = unit.rev
+    if expected:
+        qs.cas_many(expected, {
+            uid: {"control_state": ControlState.REQUESTED.value,
+                  "pause_id": request["request_id"],
+                  "schedule_state": ScheduleState.BLOCKED.value,
+                  "blocked_by": ["intervention"], "replan_pending": False}
+            for uid in expected
+        })
+        for uid in expected:
+            qs.append_event(uid, {"event": "unit.intervention.requested",
+                                  "request_id": request["request_id"],
+                                  "discard": bool(request.get("discard")),
+                                  "who": request.get("who") or "human",
+                                  "recovered": True})
+    return [uid for uid in affected if qs.load(uid).control_state in {
+        ControlState.REQUESTED.value, ControlState.PAUSING.value}]
+
+
+def _supersede_pause_requests(store: TopicStore, topic: str, unit_ids: list[str],
+                              keep_id: str) -> None:
+    for unit_id in unit_ids:
+        directory = _node_dir(store, topic, unit_id) / "interventions"
+        for path in sorted(directory.glob("*/request.json")):
+            try:
+                request = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):  # noqa: swallow（坏旧请求不阻断新干预，由 advance_pending 单独报告）
+                continue
+            if request.get("request_id") == keep_id:
+                continue
+            if request.get("status") in {"resumed", "cancelled", "superseded"}:
+                continue
+            _atomic_json(path, {**request, "status": "superseded",
+                                "superseded_at": now()})
+
+
+def request_pause(store: TopicStore, topic: str, unit_id: str, *,
+                  instruction: str = "", request_id: str = "",
+                  who: str = "human") -> dict:
+    qs = QuadStore(store, topic)
+    with qs.intervention_control_locked():
+        return _request_pause(store, topic, unit_id, instruction=instruction,
+                              request_id=request_id, who=who)
+
+
+def _request_pause(store: TopicStore, topic: str, unit_id: str, *,
+                   instruction: str = "", request_id: str = "",
+                   who: str = "human") -> dict:
+    t = store.load(topic)
+    if t.engine_version != "quad_step_v1":
+        raise QuadInterventionError(f"不是 Quad Topic：{topic}")
+    qs = QuadStore(store, topic)
+    unit = qs.load(unit_id)
+    if unit.terminal or unit.control_state == ControlState.RETIRED.value:
+        raise QuadInterventionError(f"Unit 已终态或退休，不能暂停：{unit_id}")
+    rid = _safe_id(request_id or uuid.uuid4().hex)
+    instruction = str(instruction or "").strip()
+    fingerprint = hashlib.sha256(
+        (unit_id + "\n" + instruction).encode("utf-8")).hexdigest()
+    path = _request_path(store, topic, unit_id, rid)
+    if path.exists():
+        existing = _load_request(store, topic, unit_id, rid)
+        if existing.get("fingerprint") != fingerprint:
+            raise QuadInterventionConflict(
+                f"request_id 已用于不同干预：{rid}")
+        if existing.get("status") in {"cancelled", "resumed", "superseded"}:
+            raise QuadInterventionConflict(f"干预请求已结束：{rid}")
+        _ensure_pause_requested(qs, existing)
+        return advance(store, topic, unit_id, request=existing)
+    affected = _closure(qs, unit_id, bool(instruction))
+    supersede_ids = set(affected)
+    if instruction:
+        for uid in affected:
+            supersede_ids.update(_descendants(qs, uid))
+    _supersede_pause_requests(store, topic, sorted(supersede_ids), rid)
+    request = {
+        "version": 1, "request_id": rid, "topic": topic, "unit_id": unit_id,
+        "instruction": instruction, "discard": bool(instruction),
+        "fingerprint": fingerprint, "affected_unit_ids": affected,
+        "epoch": unit.epoch, "created_at": now(), "who": str(who or "human"),
+    }
+    _atomic_json(path, request)
+    expected = {uid: qs.load(uid).rev for uid in affected}
+    try:
+        qs.cas_many(expected, {
+            uid: {"control_state": ControlState.REQUESTED.value,
+                  "pause_id": rid, "schedule_state": ScheduleState.BLOCKED.value,
+                  "blocked_by": ["intervention"], "replan_pending": False}
+            for uid in affected
+        })
+    except RuntimeError as exc:
+        raise QuadInterventionConflict(str(exc)) from exc
+    for uid in affected:
+        qs.append_event(uid, {"event": "unit.intervention.requested",
+                              "request_id": rid, "discard": bool(instruction),
+                              "who": request["who"]})
+    result = advance(store, topic, unit_id)
+    _project_root_pause(store, topic)
+    return result
+
+
+def advance(store: TopicStore, topic: str, unit_id: str, *,
+            request: dict | None = None) -> dict:
+    qs = QuadStore(store, topic)
+    unit = qs.load(unit_id)
+    if request is None:
+        if unit.control_state not in {
+                ControlState.REQUESTED.value, ControlState.PAUSING.value,
+        }:
+            return status(store, topic, unit_id)
+        request = _load_request(store, topic, unit_id, unit.pause_id)
+    elif request.get("unit_id") != unit_id or request.get("topic") != topic:
+        raise QuadInterventionConflict("干预请求归属不匹配")
+    if request.get("status") in {"cancelled", "resumed", "superseded"}:
+        return status(store, topic, unit_id)
+    affected = list(request["affected_unit_ids"])
+    if not any(qs.load(uid).control_state in {
+            ControlState.REQUESTED.value, ControlState.PAUSING.value}
+            for uid in affected):
+        return status(store, topic, unit_id)
+    if any(qs.load(uid).active_attempt_id for uid in affected):
+        expected = {uid: qs.load(uid).rev for uid in affected}
+        qs.cas_many(expected, {
+            uid: {"control_state": ControlState.PAUSING.value}
+            for uid in affected
+        })
+        _project_root_pause(store, topic)
+        return status(store, topic, unit_id)
+    if request.get("discard"):
+        descendants = set()
+        for uid in affected:
+            descendants.update(_descendants(qs, uid))
+        quiesce = {}
+        for uid in descendants:
+            current = qs.load(uid)
+            if current.terminal or current.control_state == ControlState.RETIRED.value:
+                continue
+            if (current.control_state != ControlState.PAUSED.value
+                    or current.schedule_state != ScheduleState.BLOCKED.value):
+                quiesce[uid] = current.rev
+        if quiesce:
+            qs.cas_many(quiesce, {
+                uid: {"control_state": ControlState.PAUSED.value,
+                      "schedule_state": ScheduleState.BLOCKED.value,
+                      "blocked_by": ["intervention"], "replan_pending": False}
+                for uid in quiesce
+            })
+        if any(qs.load(uid).active_attempt_id for uid in descendants):
+            expected = {uid: qs.load(uid).rev for uid in affected}
+            qs.cas_many(expected, {
+                uid: {"control_state": ControlState.PAUSING.value}
+                for uid in affected
+            })
+            _project_root_pause(store, topic)
+            return status(store, topic, unit_id)
+        expected = {uid: qs.load(uid).rev for uid in affected}
+        qs.cas_many(expected, {
+            uid: {"control_state": ControlState.PAUSING.value}
+            for uid in affected
+        })
+        _discard(store, topic, unit_id, request)
+    expected = {uid: qs.load(uid).rev for uid in affected}
+    qs.cas_many(expected, {
+        uid: {"control_state": ControlState.PAUSED.value,
+              "schedule_state": ScheduleState.BLOCKED.value,
+              "blocked_by": ["intervention"],
+              "replan_pending": bool(request.get("discard"))}
+        for uid in affected
+    })
+    for uid in affected:
+        qs.append_event(uid, {"event": "unit.intervention.paused",
+                              "request_id": request["request_id"],
+                              "archive": str(_node_dir(store, topic, uid)
+                                             / "interventions"
+                                             / request["request_id"] / "archive" / uid)
+                              if request.get("discard") else ""})
+    _project_root_pause(store, topic)
+    return status(store, topic, unit_id)
+
+
+def recover_stale_attempts(store: TopicStore, topic: str) -> int:
+    qs = QuadStore(store, topic)
+    recovered = 0
+    for unit in qs.list():
+        if not unit.active_attempt_id:
+            continue
+        qs.update(unit.unit_id, expected_rev=unit.rev, active_attempt_id="")
+        qs.append_event(unit.unit_id, {"event": "unit.attempt.recovered",
+                                       "attempt_id": unit.active_attempt_id,
+                                       "reason": "flow_restart"})
+        recovered += 1
+    return recovered
+
+
+def advance_pending(store: TopicStore, topic: str) -> None:
+    qs = QuadStore(store, topic)
+    with qs.intervention_control_locked():
+        return _advance_pending(store, topic)
+
+
+def _advance_pending(store: TopicStore, topic: str) -> None:
+    qs = QuadStore(store, topic)
+    seen: set[str] = set()
+    for path in sorted(qs.root.glob("*/interventions/*/resume.json")):
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise QuadInterventionError(f"恢复日志不可读：{path}") from exc
+        if journal.get("topic") == topic and journal.get("status") == "resuming":
+            _finish_resume(store, topic, journal["unit_id"], journal)
+    for path in sorted(qs.root.glob("*/interventions/*/request.json")):
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（坏请求文件由真实控制态扫描和 step 错误账兜底）
+            continue
+        if request.get("topic") != topic or request.get("status") in {
+                "cancelled", "resumed", "superseded"}:
+            continue
+        key = (str(request.get("unit_id") or ""),
+               str(request.get("request_id") or ""))
+        if not all(key) or key in seen:
+            continue
+        seen.add(key)
+        pending = _ensure_pause_requested(qs, request)
+        if pending:
+            advance(store, topic, request["unit_id"], request=request)
+    for unit in qs.list():
+        if unit.control_state not in {
+            ControlState.REQUESTED.value, ControlState.PAUSING.value,
+        }:
+            continue
+        key = unit.pause_id or unit.unit_id
+        if key in seen:
+            continue
+        seen.add(key)
+        if unit.pause_id:
+            stale = _load_request(store, topic, unit.unit_id, unit.pause_id)
+            if stale.get("status") in {"cancelled", "resumed", "superseded"}:
+                qs.update(unit.unit_id, expected_rev=unit.rev, pause_id="",
+                          control_state=ControlState.RUNNING.value,
+                          schedule_state=ScheduleState.READY.value, blocked_by=[],
+                          replan_pending=False)
+                continue
+        advance(store, topic, unit.unit_id)
+
+
+def _resume_path(store: TopicStore, topic: str, unit_id: str,
+                 request_id: str) -> Path:
+    return _node_dir(store, topic, unit_id) / "interventions" / request_id / "resume.json"
+
+
+def _resume_fingerprint(journal: dict) -> str:
+    payload = {key: journal.get(key) for key in (
+        "request_id", "topic", "unit_id", "who", "steer", "replan",
+        "affected", "updates",
+    )}
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _finish_resume(store: TopicStore, topic: str, unit_id: str,
+                   journal: dict) -> dict:
+    if journal.get("topic") != topic or journal.get("unit_id") != unit_id:
+        raise QuadInterventionConflict("恢复日志归属不匹配")
+    if journal.get("fingerprint") != _resume_fingerprint(journal):
+        raise QuadInterventionConflict("恢复日志指纹不匹配")
+    request_path = _request_path(store, topic, unit_id, journal["request_id"])
+    if request_path.exists():
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        _atomic_json(request_path, {**request, "status": "resumed"})
+    if journal.get("status") in {"applied", "superseded"}:
+        return status(store, topic, unit_id)
+    if journal.get("status") != "resuming":
+        raise QuadInterventionConflict("恢复日志状态非法")
+    qs = QuadStore(store, topic)
+    affected = list(journal.get("affected") or [])
+    if not affected:
+        raise QuadInterventionConflict("恢复日志缺少受影响 Unit")
+    if any(qs.load(x["unit_id"]).pause_id not in {"", journal["request_id"]}
+           for x in affected):
+        journal = {**journal, "status": "superseded", "superseded_at": now()}
+        _atomic_json(_resume_path(store, topic, unit_id, journal["request_id"]), journal)
+        return status(store, topic, unit_id)
+    runnable = {x.value for x in QuadPhase} - {QuadPhase.COMPLETED.value,
+                                               QuadPhase.FAILED.value}
+    live = [x for x in affected if x.get("resume_phase") in runnable]
+    # 旧版本暂停闭包会扫进终态后代（resume_phase=COMPLETED/FAILED），
+    # resume_many 会因阶段不可运行而永久拒绝。终态单元没有可恢复的工作：
+    # 幂等地把被误停的控制态还原成 RUNNING/DONE，再恢复其余 Unit。
+    terminal = [x for x in affected if x.get("resume_phase") not in runnable]
+    for item in terminal:
+        uid = item["unit_id"]
+        rec = qs.load(uid)
+        want_rev = int(item["expected_rev"])
+        if (rec.rev >= want_rev + 1 and rec.pause_id == ""
+                and rec.control_state == ControlState.RUNNING.value):
+            continue
+        if rec.rev != want_rev or rec.control_state != ControlState.PAUSED.value:
+            raise QuadInterventionConflict(
+                f"终态 Unit 恢复 CAS 冲突：{uid} rev={rec.rev} expected={want_rev}")
+        qs.cas_many({uid: rec.rev}, {uid: {
+            "control_state": ControlState.RUNNING.value,
+            "schedule_state": ScheduleState.DONE.value,
+            "blocked_by": [], "pause_id": "", "replan_pending": False,
+            "active_attempt_id": ""}})
+    if live:
+        expected = {x["unit_id"]: int(x["expected_rev"]) for x in live}
+        epochs = {x["unit_id"]: int(x["expected_epoch"]) for x in live}
+        phases = {x["unit_id"]: x["resume_phase"] for x in live}
+        qs.resume_many(expected, {k: journal["updates"][k] for k in expected},
+                       expected_epochs=epochs, resume_phases=phases,
+                       replan=bool(journal.get("replan")))
+    for item in affected:
+        qs.append_event(item["unit_id"], {
+            "event": "unit.intervention.resumed", "request_id": journal["request_id"],
+            "who": journal["who"], "replan": bool(journal.get("replan")),
+            "steer": bool(journal.get("steer")),
+        })
+    topic_row = store.load(topic)
+    if topic_row.unit_id in expected and topic_row.phase == TopicPhase.PAUSED.value:
+        store.set_phase(topic, TopicPhase.RUNNING.value,
+                        paused_by="", paused_at_phase="", control_state="active")
+        store.append_event(topic, {"event": "topic.resumed", "to": "running",
+                                   "who": journal["who"], "by": "quad"})
+    journal = {**journal, "status": "applied", "applied_at": now()}
+    _atomic_json(_resume_path(store, topic, unit_id, journal["request_id"]), journal)
+    return status(store, topic, unit_id)
+
+
+def resume(store: TopicStore, topic: str, unit_id: str, *, request_id: str,
+           expected_epoch: int, steer: str = "", who: str = "human") -> dict:
+    qs = QuadStore(store, topic)
+    with qs.intervention_control_locked():
+        return _resume(store, topic, unit_id, request_id=request_id,
+                       expected_epoch=expected_epoch, steer=steer, who=who)
+
+
+def _resume(store: TopicStore, topic: str, unit_id: str, *, request_id: str,
+            expected_epoch: int, steer: str = "", who: str = "human") -> dict:
+    rid = _safe_id(request_id)
+    path = _resume_path(store, topic, unit_id, rid)
+    if path.exists():
+        journal = json.loads(path.read_text(encoding="utf-8"))
+        if journal.get("fingerprint") != _resume_fingerprint(journal):
+            raise QuadInterventionConflict("恢复日志指纹不匹配")
+        return _finish_resume(store, topic, unit_id, journal)
+    qs = QuadStore(store, topic)
+    unit = qs.load(unit_id)
+    if unit.control_state != ControlState.PAUSED.value:
+        raise QuadInterventionError(
+            f"Unit 不是 paused：{unit_id} control={unit.control_state}")
+    if unit.pause_id != rid:
+        raise QuadInterventionConflict(f"pause_id 不匹配：{unit.pause_id} != {rid}")
+    if int(unit.epoch) != int(expected_epoch):
+        raise QuadInterventionConflict(
+            f"epoch 不匹配：actual={unit.epoch} expected={expected_epoch}")
+    request = _load_request(store, topic, unit_id, rid)
+    steer = str(steer or "").strip()
+    if steer and not request.get("discard"):
+        raise QuadInterventionConflict("纯暂停不带 instruction；带 steer 重规划请重新 pause --instruction")
+    affected_ids = list(request["affected_unit_ids"])
+    affected = []
+    updates = {}
+    for uid in affected_ids:
+        current = qs.load(uid)
+        if current.control_state != ControlState.PAUSED.value or current.pause_id != rid:
+            raise QuadInterventionConflict(f"受影响 Unit 未暂停：{uid}")
+        affected.append({"unit_id": uid, "expected_rev": current.rev,
+                         "expected_epoch": int(current.epoch),
+                         "resume_phase": (QuadPhase.MICRO_PLANNING.value
+                                          if request.get("discard") else current.phase)})
+        updates[uid] = {
+            "control_state": ControlState.RUNNING.value,
+            "schedule_state": ScheduleState.READY.value, "blocked_by": [],
+            "pause_id": "", "replan_pending": False, "active_attempt_id": "",
+        }
+        if request.get("discard"):
+            updates[uid].update({
+                "epoch": int(current.epoch) + 1, "children_ids": [],
+                "checks": {}, "rounds": {}, "mode": "", "worktree": "",
+                "producer_models": [], "failure_reason": "",
+                "macro_subdivision_used": False, "context_handoff": {},
+                "session_usage": {},
+            })
+    if request.get("discard"):
+        context = dict(unit.inherit_context or {})
+        history = list(context.get("human_interventions") or [])
+        history.append({"request_id": rid, "epoch": int(unit.epoch) + 1,
+                        "instruction": steer or request.get("instruction", ""),
+                        "who": str(who or "human")})
+        context["human_interventions"] = history
+        updates[unit_id]["inherit_context"] = context
+    journal = {
+        "version": 1, "request_id": rid, "topic": topic, "unit_id": unit_id,
+        "who": str(who or "human"), "steer": steer,
+        "replan": bool(request.get("discard")), "status": "resuming",
+        "affected": affected, "updates": updates, "created_at": now(),
+    }
+    journal["fingerprint"] = _resume_fingerprint(journal)
+    _atomic_json(path, journal)
+    return _finish_resume(store, topic, unit_id, journal)
+
+
+def status(store: TopicStore, topic: str, unit_id: str) -> dict:
+    qs = QuadStore(store, topic)
+    unit = qs.load(unit_id)
+    request = (_load_request(store, topic, unit_id, unit.pause_id)
+               if unit.pause_id else {})
+    affected = list(request.get("affected_unit_ids") or [unit_id])
+    return {
+        "ok": True, "topic": topic, "unit_id": unit_id,
+        "request_id": unit.pause_id, "phase": unit.phase,
+        "control_state": unit.control_state, "epoch": unit.epoch,
+        "replan_pending": unit.replan_pending,
+        "active_attempt_id": unit.active_attempt_id,
+        "discard": bool(request.get("discard")),
+        "affected_unit_ids": affected,
+        "archive_path": str(_node_dir(store, topic, unit_id) / "interventions"
+                            / unit.pause_id / "archive" / unit_id)
+                        if unit.pause_id and request.get("discard") else "",
+    }

@@ -1,0 +1,2140 @@
+#!/usr/bin/env python3
+"""eval_paper —— paper-2027 P1 主实验评测器（预注册协议 PREREGISTRATION.md 的落地）。
+
+干什么
+------
+把协议 R2 变体矩阵逐 run 执行、按 R6 运行纪律收割、按 R4 指标汇总：
+
+    python3 scripts/eval_paper.py run --task <tasks.json> --arm R1 --k 2 \
+        [--executor live|fake] [--budget-tokens N] [--out <runs.jsonl>]
+    python3 scripts/eval_paper.py run-matrix --task <tasks.json> \
+        --arms R1 --k 5 [--budget-tokens N] [--executor live|fake] \
+        [--out <runs.jsonl>]
+    python3 scripts/eval_paper.py collect --runs <runs.jsonl> [--base C0] [--json]
+    python3 scripts/eval_paper.py power --p0 0.6 --p1 0.3 [--n 50]   # --k 同义
+    python3 scripts/eval_paper.py report --runs <runs.jsonl> --outdir <dir> \
+        [--base C0] [--k 5]
+    python3 scripts/eval_paper.py annotate --runs <runs.jsonl> --out <csv>
+    python3 scripts/eval_paper.py annotate --check <csv>
+
+协议映射（docs/research/paper-2027/PREREGISTRATION.md）
+----------------------------------------------------
+R2 变体矩阵 → 臂配置：
+  S0  单 agent 经典臂：**已于 2026-11-19 随经典管道退役**。历史数据仍可
+      collect/report；新执行显式 RetiredArmError，禁止改标 R1 充当基线。
+  C0  平铺 MAS 经典臂：**已于 2026-11-19 随 epic/经典管道退役**。历史数据
+      仍可 collect/report；新执行显式 RetiredArmError。
+  R1  递归+契约：历史对照臂，staged config 固定 unit.engine=legacy →
+      unit_runner。生产新任务默认 Quad-Step；两者不混标、不互换。
+  R0  递归−契约（消融）：**不可行，显式 NotImplementedError，待 B3**。
+      核对结论（HEAD 78802db）：`unit.contracts` 在 flow 层没有任何消费者
+      （全仓 grep 只有 limits.py 的闸读它）；容器路径无条件跑契约事务
+      （unit_runner._h_interface_refining 提案→校验→commit），且
+      _h_execution_dispatching.ready() 硬性要求每个消费边
+      bb.read_current(key) 已 committed 才派发——config-only 关不掉。
+      协议 R2 的备案近似（「契约闸退化为警告模式」）同样需要改 unit_runner
+      代码，归 B3。论文按协议如实声明。
+
+R6 运行纪律：
+  · 预算帽：run 前 --budget-tokens（缺省取该臂 limits.json 的
+    unit.topic_max_tokens，0=不限）写入臂 overlay；**帽由评测器自己执法**——
+    系统侧的 budget 消费者（budget_tick）属 B3（当前 HEAD 的 budget 首戳
+    只记账不执法），评测器在每个推进步边界读 sessions 水位（token_mark
+    同口径），in+out ≥ 帽 → 终止该 run、censored=true 如实入账，不删除。
+  · 失败不重跑：每个 run 一次机会，工具不做重试。
+  · 运行数据只追加 runs.jsonl（append-only），collect 只读。
+
+R8.3 供给漂移防线：每 run 前后快照该臂 staged config 的 model-rank.json
+  sha256 → config_sha / config_sha_post 两列入行。
+
+R4 成本口径：sessions 总表（in/out/cache_read 分列）为主账，calls.jsonl
+  仅作调用数与失败率辅助——与 B0a U7 拍板一致。
+
+E2 扩展（在 run/collect/annotate 之上，不改既有行为）
+----------------------------------------------------
+run-matrix：全矩阵驱动（tasks×arms×k 笛卡尔积）——①断点续跑：读已有
+  runs.jsonl 的 (task,arm,k) 格，已完成的跳过（R6 失败不重跑：续跑只补
+  没跑过的格，已跑过的格哪怕失败也绝不重试）；②每 run 独立子进程失败
+  隔离（一格崩不炸矩阵，崩格记缺）；③逐格进度到 stderr；④结束打汇总。
+  R0 臂保持 run 子命令同语义（NotImplementedError → rc=2）。
+统计扩展（collect 内）：①配对置换检验（同题跨臂配对、符号翻转置换、
+  10k 置换、seed 钉死、双侧 p；R5 纪律——只对主指标 escaped 报 p，次指标
+  不做 p 声明）；②配对 Cohen's d（d_z=均差/差值标准差）；③功效分析辅助
+  `power --p0 --p1 [--n]`（两比例检验每臂所需 n 的正态近似，α=0.05 双侧/
+  power=0.8 钉死为预注册口径）；④collect 透视带逃逸率原始分子/分母
+  （esc_num/esc_den）——MAST 标注前的机械口径透明化。
+report：runs.jsonl → 论文级材料到 --outdir：main.tex（booktabs 主表：
+  臂×{first_pass+CI, 逃逸率+CI, token 均值/中位, pass^k}，基线臂 \textbf）、
+  ablation.tex（消融表骨架，R0 缺席时注释行占位并注明）、三张 stdlib SVG
+  （cost-accuracy Pareto 散点/消融条形/缺陷捕获层级三段堆叠——坐标计算与
+  SVG 字符串渲染分离的可测纯函数，输出确定性：无时间戳无随机）、
+  summary.json（机读全部数字，供论文重绘）。
+
+隔离与控制变量
+--------------
+每 run：fresh AGENT_STACK_HOME（tempfile）+ 该臂 config overlay（staged 副本，
+不动仓库 config）+ **供给池共享**：模型池/供给配置从主 HOME 的仓库 config/
+整目录复制（models.json/model-rank.json/model-supply.json/providers.json/
+stack.env/life.json 等）——供给池共享 = 控制变量（臂间唯一允许差异 =
+R2 变体开关），同池同闸同限额，臂间 token 差才可归因于编排层。
+会话账（state.db）按 cwd 前缀归因：经典链 <topics>/<topic>、容器链
+<worktrees>/<root>/main（B0a 报告的 worktrees/<topic> 前缀法）。
+
+执行器两模式
+------------
+live：真供给，intake.submit → runner.step/unit_runner.step 逐相位推进，
+  每步边界过预算帽。代码路径完整、真跑会烧真额度——**pilot 才启用**，
+  测试与 CI 一律 fake（本文件在 tests/unit/test_eval_paper.py 全程离线）。
+fake：接管 gateways.model.complete_json + agents.session 执行器 + 会话租约
+  LLM，零模型调用全链离线。R1 剧本由 task spec 的 artifacts/acceptance
+  机械生成单原子容器计划（executor 真写文件、verify 命令真跑）；S0/C0
+  不再提供执行剧本。缺剧本的 kind 直接抛——宁可红也不许静默漂移。
+
+tasks.json 形状（R3 适配器交付物：goal/acceptance/预算帽）
+--------------------------------------------------------
+    {"tasks": [{
+        "id": "q1",
+        "goal": "……",
+        "acceptance": {"verify_commands": ["test -s report.md && …"]},
+        "artifacts": [{"path": "report.md", "content": "……"}],   # fake 剧本用
+        "delivery": {"acceptance": [...]},                        # 可选交付契约
+        "finding_id": "paper-f1",                                 # 可选：跳过探索
+        "budget_tokens": 5000000                                  # 可选逐题帽
+    }]}
+
+live 模式进程模型：`run` 子命令对每个 run 重开一个子进程
+（--_run-one 隐藏子命令），env 级 fresh HOME 天然隔离 config 模块全局、
+并让会话子进程继承同一份 HOME——pilot 在常驻系统旁边跑也不串账。
+fake 模式同走该路径；测试另有进程内 run_one() 直调（隔离靠模块属性
+重绑+还原，语义与子进程等价）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+_SELF = Path(__file__).resolve()
+# 与 eval_scripted.py/lint.py 同款 sys.path 手术（先移除再置顶）：site-packages
+# 的 .pth 会把主仓 src 追加在 sys.path 末尾，worktree 的 editable 安装指向
+# 的路径按字母序更靠前——"已在就跳过"会让本仓 src 被劫持（2026-11-16 实锤）。
+_SRC = _SELF.parents[1] / "src"
+if str(_SRC) in sys.path:
+    sys.path.remove(str(_SRC))
+sys.path.insert(0, str(_SRC))
+
+REPO = _SELF.parents[1]
+#: R8.3 供给表快照的对象（协议点名的文件）。
+RANK_FILE = "model-rank.json"
+#: R5 统计方案钉死的参数：bootstrap 10k 重采样、seed 预注册（改 seed = 改协议）。
+BOOTSTRAP_N = 10000
+BOOTSTRAP_SEED = 20271117
+WILSON_Z = 1.96
+#: 配对置换检验（E2 扩展）：同一 10k 预算、同一预注册 seed；p 值只对主指标
+#: 报（R5：次指标不做 p 值声明，只报效应量）。
+PERMUTATION_N = 10000
+#: 两比例检验样本量近似的钉死口径（R5 样本量预估：α=0.05 双侧、power=0.8）。
+#: 改口径 = 改协议，须先改 PREREGISTRATION——函数会拒绝其他取值。
+POWER_ALPHA = 0.05
+POWER_TARGET = 0.8
+Z_ALPHA = 1.959964    # Φ⁻¹(1−α/2)，α=0.05 双侧
+Z_BETA = 0.841621     # Φ⁻¹(power)，power=0.8
+#: 缺陷捕获层级（R4 次指标）：按捕获阶段自早到晚排序（堆叠图自下而上）。
+CAPTURE_STAGES = ("root", "checking", "merged_verify")
+#: R2 变体矩阵的臂集合。R0 仅作显式报错占位（见模块 docstring）。
+ARMS = ("S0", "C0", "R1", "R0")
+#: 终态相位集合（经典链与容器链同值；paused/quarantined 也算停住）。
+TERMINAL_PHASES = {"closed", "failed", "paused", "quarantined"}
+DEFAULT_OUT = str(Path.home() / "life" / "eval" / "paper" / "runs.jsonl")
+SUBMITTER = "eval-paper"
+
+# MAST 三类十四模式（Cemri et al. 2025, "Why Do Multi-Agent LLM Systems
+# Fail?", arXiv 2503.13601）。标注本体人工，本表只做格式与一致性检查。
+MAST_CATEGORIES = {
+    "C1": "Specification and System Issues",
+    "C2": "Inter-Agent Misalignment",
+    "C3": "Task Verification and Termination Issues",
+}
+MAST_PATTERNS = {
+    "1.1": ("C1", "unclear or ambiguous specification"),
+    "1.2": ("C1", "incomplete specification"),
+    "1.3": ("C1", "wrong or non-compliant specification"),
+    "1.4": ("C1", "unfeasible step under the environment"),
+    "2.1": ("C2", "ignored instructions"),
+    "2.2": ("C2", "information loss between agents"),
+    "2.3": ("C2", "information not transmitted"),
+    "2.4": ("C2", "information not updated after context change"),
+    "2.5": ("C2", "action taken out of order or out of context"),
+    "2.6": ("C2", "duplicate or conflicting actions"),
+    "3.1": ("C3", "premature termination"),
+    "3.2": ("C3", "no or incomplete verification"),
+    "3.3": ("C3", "weak verification (checks existence, not logic)"),
+    "3.4": ("C3", "erroneous or misleading verification"),
+}
+
+
+class RetiredArmError(ValueError):
+    """历史实验臂仍可汇总，但不能再启动已删除的经典执行路径。"""
+
+
+class R0NotImplemented(NotImplementedError):
+    """R0（递归−契约消融）在当前 HEAD 不可行的显式报错。
+
+    核对结论与 B3 指针见模块 docstring。协议 R2 允许该臂缺席，
+    论文按「消融不可行」如实声明，而不是假装跑了一个伪 R0。
+    """
+
+
+# ── 纯指标函数（R4/R5；全部可离线单测）────────────────────────
+
+def wilson_ci(k: int, n: int, z: float = WILSON_Z) -> tuple[float, float]:
+    """比例的 Wilson 95% CI（R5）。n<=0 返回 (0,0)——空分母不是 0% 也不是 100%。"""
+    if n <= 0:
+        return (0.0, 0.0)
+    p = k / n
+    denom = 1.0 + z * z / n
+    center = p + z * z / (2.0 * n)
+    # 标准 Wilson 记法：中心 = p̂ + z²/2n，半宽 = z·√(p̂(1−p̂)/n + z²/4n²)，
+    # 两者同除 (1 + z²/n)。注意只有第一项带 /n——曾把 z²/4n² 也除过 n，
+    # 0/5 的下界会跑出 0.12（正确恒为 0）。
+    spread = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n))
+    return (max(0.0, (center - spread) / denom),
+            min(1.0, (center + spread) / denom))
+
+
+def bootstrap_ci(diffs: list[float], *, n_resample: int = BOOTSTRAP_N,
+                 seed: int = BOOTSTRAP_SEED) -> tuple[float, float]:
+    """配对差的 bootstrap percentile CI（R5：10k 重采样、seed 钉死）。"""
+    if not diffs:
+        return (0.0, 0.0)
+    rng = random.Random(seed)
+    means = []
+    m = len(diffs)
+    for _ in range(max(1, int(n_resample))):
+        s = 0.0
+        for _i in range(m):
+            s += diffs[rng.randrange(m)]
+        means.append(s / m)
+    means.sort()
+    lo = means[int(0.025 * (len(means) - 1))]
+    hi = means[int(0.975 * (len(means) - 1))]
+    return (lo, hi)
+
+
+def _passed(row: dict) -> bool:
+    """单 run 的 pass 判定：终态 closed 即交付（partial 与 failed 都不算）。"""
+    return str(row.get("phase") or "") == "closed"
+
+
+def _escaped(row: dict) -> bool:
+    """R4 主指标的机械口径：**交付了却带着终审/验收后缺陷**。
+
+    逃逸 = phase==closed 且（合并后复验失败过 ∨ 终审未一次通过 ∨
+    交付闸 bounce>0）。判据全部来自账本持久事实：
+    · merge.verify 事件 ok=false（flow/runner.py:1179）——验收后复验发现缺陷；
+    · rounds.final_review ≥ 2——runner.py:1356 对**每次**终审裁决都 bump，
+      一次通过 closed 的题恒为 1，≥2 说明至少被打回过一次（终审真抓到过缺陷）；
+    · rounds.gate_bounces ≥ 1（runner.py:1296）——确定性交付闸发现过缺陷。
+    defects[] 是给 MAST 标注的逐条引用，与这里的布尔同源。
+    """
+    if not _passed(row):
+        return False
+    for d in (row.get("defects") or []):
+        if str(d.get("source") or "") in ("merge.verify", "final_review",
+                                          "delivery_gate"):
+            return True
+    return False
+
+
+def arm_metrics(rows: list[dict]) -> dict:
+    """按臂汇总（R4）：first_pass 率、缺陷逃逸率、单位交付 token。"""
+    n = len(rows)
+    fp = sum(1 for r in rows if r.get("first_pass"))
+    esc = sum(1 for r in rows if _escaped(r))
+    deliv = [r for r in rows if _passed(r)]
+    toks = sorted(int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
+                  for r in rows)
+    dtoks = sorted(int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
+                   for r in deliv)
+    fp_lo, fp_hi = wilson_ci(fp, n)
+    esc_lo, esc_hi = wilson_ci(esc, len(deliv))
+    return {
+        "arm": str(rows[0].get("arm")) if rows else "",
+        "n": n,
+        "delivered": len(deliv),
+        "censored": sum(1 for r in rows if r.get("censored")),
+        "first_pass": round(fp / n, 4) if n else None,
+        "first_pass_ci": [round(fp_lo, 4), round(fp_hi, 4)],
+        "escaped_rate": round(esc / len(deliv), 4) if deliv else None,
+        "escaped_ci": [round(esc_lo, 4), round(esc_hi, 4)],
+        "tok_all_mean": round(statistics.fmean(toks), 1) if toks else None,
+        "tok_all_median": statistics.median(toks) if toks else None,
+        "tok_deliv_mean": round(statistics.fmean(dtoks), 1) if dtoks else None,
+        "tok_deliv_median": statistics.median(dtoks) if dtoks else None,
+        "cache_read_total": sum(int(r.get("cache_read") or 0) for r in rows),
+        "calls_total": sum(int(r.get("calls") or 0) for r in rows),
+    }
+
+
+def pass_k(rows: list[dict], k: int) -> dict:
+    """pass^k（R4）：按题×臂分组，组内前 k 个 run 全 closed 才算过；
+    返回逐组明细与总均值（组数 <1 返回 None）。"""
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        key = (str(r.get("task") or ""), str(r.get("arm") or ""))
+        groups.setdefault(key, []).append(r)
+    per = {}
+    vals = []
+    for (task, arm), rs in sorted(groups.items()):
+        rs = sorted(rs, key=lambda x: str(x.get("run_ts") or ""))[:max(1, k)]
+        ok = all(_passed(r) for r in rs)
+        vals.append(1.0 if ok else 0.0)
+        per[f"{task}/{arm}"] = {"k_used": len(rs), "pass": ok}
+    return {"k": int(k), "groups": per,
+            "pass_k": round(statistics.fmean(vals), 4) if vals else None}
+
+
+def _paired_task_diffs(rows: list[dict], metric: str,
+                       base_arm: str) -> dict[str, list[float]]:
+    """题级配对差的共享底座（bootstrap/置换/Cohen's d 三家用同一口径）。
+
+    配对单位 = 题：题内两臂各取全部 run 的均值作该臂的题级分值，
+    差 = 臂 − base。题目缺席任一臂则不配对（宁缺毋假）。
+    metric ∈ first_pass|escaped（escaped 的机械口径见 _escaped）。
+    返回 {arm: [题级差, …]}（arm ≠ base，差按题名排序）。
+    """
+    get = _escaped if metric == "escaped" else (lambda r: bool(r.get("first_pass")))
+    by_task: dict[str, dict[str, list[float]]] = {}
+    for r in rows:
+        by_task.setdefault(str(r.get("task") or ""), {}) \
+            .setdefault(str(r.get("arm") or ""), []).append(1.0 if get(r) else 0.0)
+    out: dict[str, list[float]] = {}
+    for task, per_arm in sorted(by_task.items()):
+        if base_arm not in per_arm:
+            continue
+        base_v = statistics.fmean(per_arm[base_arm])
+        for arm in sorted(per_arm):
+            if arm == base_arm:
+                continue
+            out.setdefault(arm, []).append(
+                statistics.fmean(per_arm[arm]) - base_v)
+    return out
+
+
+def paired_bootstrap(rows: list[dict], metric: str, base_arm: str,
+                     *, seed: int = BOOTSTRAP_SEED) -> list[dict]:
+    """题×臂配对差 bootstrap CI（R5）。配对口径见 _paired_task_diffs。"""
+    out = []
+    for arm, diffs in sorted(_paired_task_diffs(rows, metric, base_arm).items()):
+        lo, hi = bootstrap_ci(diffs, seed=seed)
+        out.append({"metric": metric, "arm": arm, "vs": base_arm,
+                    "n_tasks": len(diffs),
+                    "mean_diff": round(statistics.fmean(diffs), 4) if diffs else None,
+                    "ci": [round(lo, 4), round(hi, 4)]})
+    return out
+
+
+def paired_permutation(rows: list[dict], metric: str, base_arm: str, *,
+                       n_perm: int = PERMUTATION_N,
+                       seed: int = BOOTSTRAP_SEED) -> list[dict]:
+    """配对置换检验（E2 统计扩展）：同题跨臂配对、符号翻转置换、双侧 p。
+
+    每题的配对差 d_i 在 H0（臂间无差）下分布对称 → 对每个 d_i 独立随机
+    翻号构成精确置换零分布；统计量 = 均值差；双侧
+    p = (1 + #{|perm| ≥ |obs|}) / (1 + n_perm)（分子加一防 p=0，置换检验
+    标准做法）。seed 分轨：rng 以 seed|metric|arm|base 播种 → 每臂的 p
+    只依赖自己的配对差，往矩阵里加臂/删臂不改变已报的 p（预注册纪律：
+    结果不随报告范围漂移）。
+    R5 纪律：collect/report 只对主指标（escaped）调用本函数报 p；次指标
+    只报效应量（Cohen's d + bootstrap CI），不做 p 值声明。
+    """
+    out = []
+    for arm, diffs in sorted(_paired_task_diffs(rows, metric, base_arm).items()):
+        if not diffs:
+            out.append({"metric": metric, "arm": arm, "vs": base_arm,
+                        "n_tasks": 0, "mean_diff": None, "p_value": None})
+            continue
+        obs = statistics.fmean(diffs)
+        rng = random.Random(f"{seed}|{metric}|{arm}|{base_arm}")
+        hits = 0
+        m = len(diffs)
+        n_eff = max(1, int(n_perm))
+        for _ in range(n_eff):
+            s = 0.0
+            for d in diffs:
+                s += d if rng.random() < 0.5 else -d
+            if abs(s / m) >= abs(obs) - 1e-12:
+                hits += 1
+        out.append({"metric": metric, "arm": arm, "vs": base_arm,
+                    "n_tasks": m, "mean_diff": round(obs, 4),
+                    "p_value": round((1 + hits) / (1 + n_eff), 5)})
+    return out
+
+
+def cohen_d_paired(diffs: list[float]) -> float | None:
+    """配对 Cohen's d（d_z = 均差 / 差值标准差，n−1 口径）。
+
+    样本 <2 或差值恒定（sd=0，恒等对）时未定义 → None——不冒充 0 效应。
+    """
+    if len(diffs) < 2:
+        return None
+    sd = statistics.stdev(diffs)
+    if sd == 0:
+        return None
+    return round(statistics.fmean(diffs) / sd, 4)
+
+
+def paired_cohen_d(rows: list[dict], metric: str, base_arm: str) -> list[dict]:
+    """逐臂配对 Cohen's d（效应量，次指标的 R5 合规报告形态）。"""
+    out = []
+    for arm, diffs in sorted(_paired_task_diffs(rows, metric, base_arm).items()):
+        out.append({"metric": metric, "arm": arm, "vs": base_arm,
+                    "n_tasks": len(diffs), "d": cohen_d_paired(diffs)})
+    return out
+
+
+def normal_cdf(x: float) -> float:
+    """标准正态 CDF（stdlib-only：math.erf）。功效近似用。"""
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _check_power_odds(alpha: float, power: float | None = None) -> None:
+    """功效分析口径闸：只放行预注册口径（改口径 = 改协议，先改协议文件）。"""
+    if abs(alpha - POWER_ALPHA) > 1e-9:
+        raise ValueError(f"alpha={alpha}：功效分析钉死预注册口径 α=0.05 双侧"
+                         "（R5）；改口径须先改 PREREGISTRATION")
+    if power is not None and abs(power - POWER_TARGET) > 1e-9:
+        raise ValueError(f"power={power}：功效分析钉死预注册口径 power=0.8"
+                         "（R5）；改口径须先改 PREREGISTRATION")
+
+
+def required_n_two_proportions(p0: float, p1: float, *,
+                               alpha: float = POWER_ALPHA,
+                               power: float = POWER_TARGET) -> int:
+    """两比例检验每臂所需样本量（正态近似，经典教科书公式）：
+
+        n = [ z_{α/2}·√(2p̄q̄) + z_β·√(p0q0+p1q1) ]² / (p1−p0)²，p̄=(p0+p1)/2
+
+    教科书对照：p0=0.6→p1=0.3（α=0.05 双侧、power=0.8）→ 42/臂；
+    p0=0.8→p1=0.4 → 23/臂。向上取整。协议 R5 的预估口径
+    （逃逸率 ~60%→30%，即相对降 50%）落点 = 42 ≤ 50/臂（10 题×k=5）达标。
+    """
+    for v in (p0, p1):
+        if not 0.0 <= v <= 1.0:
+            raise ValueError(f"比例越界：{v}（须 ∈ [0,1]）")
+    _check_power_odds(alpha, power)
+    d = float(p1) - float(p0)
+    if abs(d) < 1e-12:
+        raise ValueError("p0==p1：零效应，样本量近似无定义")
+    pbar = (p0 + p1) / 2.0
+    num = (Z_ALPHA * math.sqrt(2.0 * pbar * (1.0 - pbar))
+           + Z_BETA * math.sqrt(p0 * (1.0 - p0) + p1 * (1.0 - p1)))
+    return int(math.ceil(num * num / (d * d)))
+
+
+def achieved_power_two_proportions(p0: float, p1: float, n_per_arm: int, *,
+                                   alpha: float = POWER_ALPHA) -> float:
+    """给定每臂 n 的达成功效（正态近似，与样本量公式同口径的上尾项；
+    下尾项 ~10⁻⁵ 量级忽略）：
+
+        power ≈ Φ( (|Δ|·√n − z_{α/2}·√(2p̄q̄)) / √(p0q0+p1q1) )
+
+    教科书对照：p0=0.6→p1=0.3、n=42 → ≈0.80。零效应按定义返回 α。"""
+    if n_per_arm is None or int(n_per_arm) <= 0:
+        return 0.0
+    for v in (p0, p1):
+        if not 0.0 <= v <= 1.0:
+            raise ValueError(f"比例越界：{v}（须 ∈ [0,1]）")
+    _check_power_odds(alpha)
+    d = abs(float(p1) - float(p0))
+    if d < 1e-12:
+        return float(alpha)
+    pbar = (p0 + p1) / 2.0
+    denom = math.sqrt(p0 * (1.0 - p0) + p1 * (1.0 - p1))
+    x = (d * math.sqrt(int(n_per_arm))
+         - Z_ALPHA * math.sqrt(2.0 * pbar * (1.0 - pbar))) / denom
+    return round(normal_cdf(x), 4)
+
+
+def pivot(rows: list[dict]) -> dict:
+    """按臂×题透视表（R4 次指标的解读底表）。
+
+    E2 扩展：每格带逃逸率的**原始分子/分母**（esc_num/esc_den/escape_rate
+    = 交付中逃逸数/交付数）——MAST 标注前的机械口径全透明：标注只解释
+    分子里"真缺陷"的占比，不改变分母，任何人可从 runs.jsonl 复算。
+    """
+    out: dict[str, dict[str, dict]] = {}
+    for r in rows:
+        task = str(r.get("task") or "")
+        arm = str(r.get("arm") or "")
+        cell = out.setdefault(task, {}).setdefault(arm, {"n": 0, "delivered": 0,
+                                                         "first_pass": 0,
+                                                         "escaped": 0, "tok": 0})
+        cell["n"] += 1
+        cell["delivered"] += 1 if _passed(r) else 0
+        cell["first_pass"] += 1 if r.get("first_pass") else 0
+        cell["escaped"] += 1 if _escaped(r) else 0
+        cell["tok"] += int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
+    for cells in out.values():
+        for c in cells.values():
+            c["esc_num"] = c["escaped"]
+            c["esc_den"] = c["delivered"]
+            c["escape_rate"] = (round(c["escaped"] / c["delivered"], 4)
+                                if c["delivered"] else None)
+    return out
+
+
+def capture_levels(rows: list[dict]) -> dict[str, dict[str, int]]:
+    """缺陷捕获层级分布（R4 次指标「捕获前移」的底表；report 的堆叠图数据）。
+
+    按 defects[] 引用的 source 归三层（自早到晚，见 CAPTURE_STAGES）：
+      root          ← ws.last_defects（工作流内自检抓到）
+      checking      ← final_review / delivery_gate（终审/交付闸抓到）
+      merged_verify ← merge.verify（合并后复验抓到）
+    计数对象 = 全部 run 的缺陷引用条数（含未交付 run——未交付的缺陷被
+    更早抓到同样说明捕获前移）；未来新增的 source 落 other，不进三段
+    堆叠但保留在 JSON 里（不静默丢账）。
+    """
+    stage_of = {"merge.verify": "merged_verify", "final_review": "checking",
+                "delivery_gate": "checking", "ws.last_defects": "root"}
+    out: dict[str, dict[str, int]] = {}
+    for r in rows:
+        arm = str(r.get("arm") or "")
+        cells = out.setdefault(arm, {s: 0 for s in CAPTURE_STAGES})
+        cells.setdefault("other", 0)
+        for d in (r.get("defects") or []):
+            stage = stage_of.get(str(d.get("source") or ""), "other")
+            cells[stage] = cells.get(stage, 0) + 1
+    return out
+
+
+def exclude_candidates(rows: list[dict], tries: int = 3) -> list[str]:
+    """R3 剔除规则：任一臂 tries 次内全部 infra 失败的题 → 标记剔除候选。
+
+    收割行带 infra_events 计数；一臂内 n<=tries 且全部 run 满足
+    (未交付 且 infra_events>0) → 该题记入候选（是否剔除由分析者按账定夺，
+    本工具只标记）。
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        groups.setdefault((str(r.get("task") or ""), str(r.get("arm") or "")),
+                          []).append(r)
+    flagged: set[str] = set()
+    for (task, _arm), rs in groups.items():
+        if len(rs) > tries:
+            continue
+        if all((not _passed(r)) and int(r.get("infra_events") or 0) > 0
+               for r in rs):
+            flagged.add(task)
+    return sorted(flagged)
+
+
+# ── SVG 生成（stdlib-only；坐标计算与字符串渲染分离，可测纯函数）──
+# 确定性纪律：不含时间戳/随机元素——同输入逐字节同输出（report 产物可
+# 复现、可 diff，论文重绘走 summary.json 的机读数字）。
+
+_SVG_NS = "http://www.w3.org/2000/svg"
+_SVG_COLORS = {"root": "#2a9d8f", "checking": "#e9c46a",
+               "merged_verify": "#e76f51"}
+_SVG_POINT = "#264653"
+_SVG_BAR = "#457b9d"
+
+
+def _xml_esc(s) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def scatter_coords(data: list[dict], *, w: int = 640, h: int = 420,
+                   m: int = 56) -> list[dict]:
+    """数据→像素坐标的纯计算（与 SVG 字符串渲染分离，可单测）。
+
+    data: [{"arm": str, "x": float(token 中位), "y": float(first_pass)}]。
+    域钉死：y∈[0,1]（比例的天然域，出界裁剪），x∈[0, max·1.15]
+    （max≤0 兜底 1，单点不退化）——无随机元素，同输入恒同输出。
+    """
+    xmax = max((float(d.get("x") or 0.0) for d in data), default=0.0)
+    xmax = xmax * 1.15 if xmax > 0 else 1.0
+    x0, y0, x1, y1 = float(m), float(h - m), float(w - m), float(m)
+    out = []
+    for d in data:
+        x = float(d.get("x") or 0.0)
+        y = max(0.0, min(1.0, float(d.get("y") or 0.0)))
+        cx = x0 + (x / xmax) * (x1 - x0)
+        cy = y0 - y * (y0 - y1)
+        out.append({"arm": str(d.get("arm") or ""), "x": x, "y": y,
+                    "cx": round(cx, 1), "cy": round(cy, 1)})
+    return out
+
+
+def render_scatter_svg(pts: list[dict], *, w: int = 640, h: int = 420,
+                       m: int = 56,
+                       xlabel: str = "tokens per run (median, in+out)",
+                       ylabel: str = "first-pass rate") -> str:
+    """散点渲染（纯字符串组装）：输入必须是 scatter_coords 的像素坐标。"""
+    x0, y0, x1, y1 = float(m), float(h - m), float(w - m), float(m)
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+             f'<svg xmlns="{_SVG_NS}" width="{w}" height="{h}" '
+             f'viewBox="0 0 {w} {h}" role="img">',
+             f'  <title>cost-accuracy Pareto: {_xml_esc(xlabel)} vs '
+             f'{_xml_esc(ylabel)}</title>',
+             f'  <rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>']
+    for v in (0.0, 0.25, 0.5, 0.75, 1.0):
+        cy = y0 - v * (y0 - y1)
+        parts.append(f'  <line x1="{x0:.1f}" y1="{cy:.1f}" x2="{x1:.1f}" '
+                     f'y2="{cy:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        parts.append(f'  <text x="{m - 8:.1f}" y="{cy + 4:.1f}" '
+                     f'text-anchor="end" font-size="12" fill="#333333">'
+                     f'{v:.2f}</text>')
+    parts.append(f'  <line x1="{x0:.1f}" y1="{y0:.1f}" x2="{x1:.1f}" '
+                 f'y2="{y0:.1f}" stroke="#333333" stroke-width="1.5"/>')
+    parts.append(f'  <line x1="{x0:.1f}" y1="{y0:.1f}" x2="{x0:.1f}" '
+                 f'y2="{y1:.1f}" stroke="#333333" stroke-width="1.5"/>')
+    ymid = (y0 + y1) / 2.0
+    parts.append(f'  <text x="{(x0 + x1) / 2.0:.1f}" y="{h - 12:.1f}" '
+                 f'text-anchor="middle" font-size="13" fill="#333333">'
+                 f'{_xml_esc(xlabel)}</text>')
+    parts.append(f'  <text x="14" y="{ymid:.1f}" text-anchor="middle" '
+                 f'font-size="13" fill="#333333" '
+                 f'transform="rotate(-90 14 {ymid:.1f})">'
+                 f'{_xml_esc(ylabel)}</text>')
+    for p in pts:
+        cx, cy = float(p["cx"]), float(p["cy"])
+        label = f'{p["arm"]} ({p["x"]:.0f}, {p["y"]:.2f})'
+        anchor = "end" if cx > w - 170 else "start"
+        lx = cx - 10.0 if anchor == "end" else cx + 10.0
+        parts.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="5" '
+                     f'fill="{_SVG_POINT}"/>')
+        parts.append(f'  <text x="{lx:.1f}" y="{cy - 10.0:.1f}" '
+                     f'text-anchor="{anchor}" font-size="12" fill="#111111">'
+                     f'{_xml_esc(label)}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def bar_coords(data: list[dict], *, w: int = 640, h: int = 420,
+               m: int = 56) -> list[dict]:
+    """条形图坐标（纯计算）：value∈[0,1] → 底边对齐的像素矩形（出界裁剪）。"""
+    n = max(1, len(data))
+    plot_w, plot_h = float(w - 2 * m), float(h - 2 * m)
+    bw = plot_w / n * 0.55
+    out = []
+    for i, d in enumerate(data):
+        v = max(0.0, min(1.0, float(d.get("value") or 0.0)))
+        cx = m + plot_w * (i + 0.5) / n
+        bh = v * plot_h
+        out.append({"arm": str(d.get("arm") or ""), "value": v,
+                    "x": round(cx - bw / 2.0, 1), "y": round(h - m - bh, 1),
+                    "w": round(bw, 1), "h": round(bh, 1)})
+    return out
+
+
+def render_bar_svg(bars: list[dict], *, w: int = 640, h: int = 420,
+                   m: int = 56, title: str = "first-pass rate by arm",
+                   ylabel: str = "first-pass rate") -> str:
+    """条形渲染（纯字符串组装）：输入必须是 bar_coords 的像素矩形。"""
+    y0, y1 = float(h - m), float(m)
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+             f'<svg xmlns="{_SVG_NS}" width="{w}" height="{h}" '
+             f'viewBox="0 0 {w} {h}" role="img">',
+             f'  <title>{_xml_esc(title)}</title>',
+             f'  <rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>']
+    for v in (0.0, 0.5, 1.0):
+        cy = y0 - v * (y0 - y1)
+        parts.append(f'  <line x1="{m}" y1="{cy:.1f}" x2="{w - m}" '
+                     f'y2="{cy:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        parts.append(f'  <text x="{m - 8}" y="{cy + 4:.1f}" text-anchor="end" '
+                     f'font-size="12" fill="#333333">{v:.2f}</text>')
+    parts.append(f'  <line x1="{m}" y1="{y0:.1f}" x2="{w - m}" y2="{y0:.1f}" '
+                 f'stroke="#333333" stroke-width="1.5"/>')
+    parts.append(f'  <text x="{w / 2.0:.1f}" y="20" text-anchor="middle" '
+                 f'font-size="14" fill="#111111">{_xml_esc(title)}</text>')
+    parts.append(f'  <text x="14" y="{(y0 + y1) / 2.0:.1f}" text-anchor="middle" '
+                 f'font-size="12" fill="#333333" '
+                 f'transform="rotate(-90 14 {(y0 + y1) / 2.0:.1f})">'
+                 f'{_xml_esc(ylabel)}</text>')
+    for b in bars:
+        parts.append(f'  <rect x="{b["x"]:.1f}" y="{b["y"]:.1f}" '
+                     f'width="{b["w"]:.1f}" height="{b["h"]:.1f}" '
+                     f'fill="{_SVG_BAR}"/>')
+        parts.append(f'  <text x="{b["x"] + b["w"] / 2.0:.1f}" '
+                     f'y="{b["y"] - 6:.1f}" text-anchor="middle" '
+                     f'font-size="12" fill="#111111">{b["value"]:.2f}</text>')
+        parts.append(f'  <text x="{b["x"] + b["w"] / 2.0:.1f}" '
+                     f'y="{y0 + 16:.1f}" text-anchor="middle" font-size="12" '
+                     f'fill="#111111">{_xml_esc(b["arm"])}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def stacked_coords(data: dict[str, dict[str, int]], *, w: int = 640,
+                   h: int = 420, m: int = 56) -> dict:
+    """三段堆叠坐标（纯计算）：{arm: {stage: count}} → 每臂一根柱。
+
+    自下而上按 CAPTURE_STAGES（root→checking→merged_verify，捕获自早到晚）
+    堆叠；高度按各臂缺陷引用总数线性缩放（max 兜底 1 防除零）。零计数的
+    段不出矩形（确定性：段集合由输入决定）。
+    """
+    arms = sorted(data)
+    totals = {a: sum(int((data[a] or {}).get(s) or 0) for s in CAPTURE_STAGES)
+              for a in arms}
+    tmax = max(totals.values(), default=0)
+    tmax = tmax if tmax > 0 else 1
+    scale = (h - 2.0 * m) / tmax
+    n = max(1, len(arms))
+    bw = (w - 2.0 * m) / n * 0.55
+    segs = []
+    for i, a in enumerate(arms):
+        cx = m + (w - 2.0 * m) * (i + 0.5) / n
+        y_cursor = h - m
+        for s in CAPTURE_STAGES:
+            c = int((data[a] or {}).get(s) or 0)
+            if c <= 0:
+                continue
+            sh = c * scale
+            y_cursor -= sh
+            segs.append({"arm": a, "stage": s, "count": c,
+                         "x": round(cx - bw / 2.0, 1), "y": round(y_cursor, 1),
+                         "w": round(bw, 1), "h": round(sh, 1)})
+    return {"arms": arms, "segments": segs, "totals": totals, "ymax": tmax}
+
+
+def render_stacked_svg(st: dict, *, w: int = 640, h: int = 420, m: int = 56,
+                       title: str = "defect capture stage distribution"
+                       ) -> str:
+    """堆叠渲染（纯字符串组装）：输入必须是 stacked_coords 的输出。"""
+    y0 = float(h - m)
+    ymax = int(st.get("ymax") or 1)
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+             f'<svg xmlns="{_SVG_NS}" width="{w}" height="{h}" '
+             f'viewBox="0 0 {w} {h}" role="img">',
+             f'  <title>{_xml_esc(title)}</title>',
+             f'  <rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>']
+    step = max(1, math.ceil(ymax / 4))
+    for v in range(0, ymax + 1, step):
+        cy = y0 - v * ((h - 2.0 * m) / ymax)
+        parts.append(f'  <line x1="{m}" y1="{cy:.1f}" x2="{w - m}" '
+                     f'y2="{cy:.1f}" stroke="#dddddd" stroke-width="1"/>')
+        parts.append(f'  <text x="{m - 8}" y="{cy + 4:.1f}" text-anchor="end" '
+                     f'font-size="12" fill="#333333">{v}</text>')
+    parts.append(f'  <line x1="{m}" y1="{y0:.1f}" x2="{w - m}" y2="{y0:.1f}" '
+                 f'stroke="#333333" stroke-width="1.5"/>')
+    parts.append(f'  <text x="{w / 2.0:.1f}" y="20" text-anchor="middle" '
+                 f'font-size="14" fill="#111111">{_xml_esc(title)}</text>')
+    for seg in st.get("segments") or []:
+        color = _SVG_COLORS.get(str(seg["stage"]), "#888888")
+        parts.append(f'  <rect x="{seg["x"]:.1f}" y="{seg["y"]:.1f}" '
+                     f'width="{seg["w"]:.1f}" height="{seg["h"]:.1f}" '
+                     f'fill="{color}"/>')
+    totals = st.get("totals") or {}
+    coords = {a: m + (w - 2.0 * m) * (i + 0.5) / max(1, len(st.get("arms") or [1]))
+              for i, a in enumerate(st.get("arms") or [])}
+    for a, t in sorted(totals.items()):
+        cx = coords.get(a, m)
+        parts.append(f'  <text x="{cx:.1f}" y="{y0 + 16:.1f}" '
+                     f'text-anchor="middle" font-size="12" fill="#111111">'
+                     f'{_xml_esc(a)} ({t})</text>')
+    lx = w - m - 168
+    for j, s in enumerate(CAPTURE_STAGES):
+        ly = 34 + j * 18
+        parts.append(f'  <rect x="{lx}" y="{ly}" width="12" height="12" '
+                     f'fill="{_SVG_COLORS[s]}"/>')
+        parts.append(f'  <text x="{lx + 18}" y="{ly + 10}" font-size="12" '
+                     f'fill="#111111">{s}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+# ── 臂配置（R2）───────────────────────────────────────────────
+
+def arm_intake_cutover(arm: str) -> bool:
+    """R1=true；S0/C0 经典执行已退役；R0 仍需 B3 契约旁路。"""
+    if arm == "R1":
+        return True
+    if arm in ("S0", "C0"):
+        raise RetiredArmError(_RETIRED_MSG.format(arm=arm))
+    if arm == "R0":
+        raise R0NotImplemented(_R0_MSG)
+    raise ValueError(f"未知臂 {arm!r}（可选：{'/'.join(ARMS)}）")
+
+
+_RETIRED_MSG = (
+    "{arm} 依赖的单工作流/epic 经典管道已于 2026-11-19 退役；"
+    "不得把 R1 容器运行改标成经典基线。该臂仅保留历史 runs.jsonl 的"
+    "collect/report 支持，新执行请使用 R1。")
+
+
+_R0_MSG = (
+    "R0（递归−契约消融）在 HEAD 78802db 不可行：unit.contracts 在 flow 层无"
+    "消费者，unit_runner 容器路径硬编码契约事务且 execution_dispatching "
+    "ready() 硬性要求契约 committed——config-only 关不掉，协议 R2 的"
+    "「警告模式」近似也要改 unit_runner 代码。待 B3 落地契约旁路后再启用该臂。")
+
+
+def apply_arm_overlay(limits_doc: dict, arm: str,
+                      budget_tokens: int | None) -> dict:
+    """在 limits.json 副本上落该臂 overlay（返回新 dict，不改入参）。
+
+    预算帽（R6）：budget_tokens 给定且 >0 → unit.topic_max_tokens 覆盖；
+    帽写进 config 是为了账面一致（容器链的首戳预算账从这里读），真正的
+    执法在评测器 watchdog（系统侧消费者属 B3）。
+    """
+    if arm == "R0":
+        raise R0NotImplemented(_R0_MSG)
+    doc = json.loads(json.dumps(limits_doc, ensure_ascii=False))
+    unit = doc.get("unit") if isinstance(doc.get("unit"), dict) else {}
+    unit["intake_cutover"] = arm_intake_cutover(arm)
+    if budget_tokens is not None and int(budget_tokens) > 0:
+        unit["topic_max_tokens"] = int(budget_tokens)
+    doc["unit"] = unit
+    return doc
+
+
+# ── config staging（隔离 + 供给池共享）────────────────────────
+
+from paper_common import sha256_file as _sha256_file  # 共享助手（paper_common，lint dup 闸）
+
+def stage_config(repo_root: Path, cfg_dir: Path, arm: str,
+                 budget_tokens: int | None, *, offline: bool) -> tuple[str, str]:
+    """把仓库 config/ 整目录复制进 run 的 staged config 并落臂 overlay。
+
+    模型池/供给配置（models.json / model-rank.json / model-supply.json /
+    providers.json / stack.env / life.json …）**原样共享** = 控制变量；
+    只允许 limits.json 承载臂差异。返回 (config_sha, config_sha_post) 的
+    前半——供给表（model-rank.json）sha 在 overlay 后计算。
+
+    offline=True（fake 执行器）：providers 的 key_file 重定向到临时副本、
+    stack.env 写离线假密钥（密钥永不被用，complete_json 已被剧本接管）、
+    model-rank.json 顶部插固定裁判/生产者条目——与 eval_scripted.offline_config
+    同思路（那边还有 golden 双轨专用条目，这里是评测专用，两份各自显式）。
+    """
+    src = repo_root / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    for p in sorted(src.glob("*.json")):
+        shutil.copyfile(p, cfg_dir / p.name)
+    env_src = src / "stack.env"
+    if offline:
+        reg = json.loads((cfg_dir / "providers.json").read_text(encoding="utf-8"))
+        keys = []
+        for name, spec in (reg.get("providers") or {}).items():
+            ke = str(spec.get("key_env") or "")
+            if ke:
+                keys.append(f"{ke}=offline-eval-key")
+            kf = spec.get("key_file")
+            if isinstance(kf, dict) and kf.get("path"):
+                path = cfg_dir / f"{name}-auth.json"
+                fld = str(kf.get("field") or "access_token")
+                path.write_text(json.dumps({fld: "offline-eval-key"}),
+                                encoding="utf-8")
+                kf["path"] = str(path)
+        (cfg_dir / "providers.json").write_text(
+            json.dumps(reg, ensure_ascii=False), encoding="utf-8")
+        (cfg_dir / "stack.env").write_text("\n".join(keys) + "\n",
+                                           encoding="utf-8")
+        rank = cfg_dir / RANK_FILE
+        d = json.loads(rank.read_text(encoding="utf-8"))
+        entries = list(d.get("entries") or [])
+        entries.insert(0, {
+            "model": "paper-eval-auditor", "provider": "gateway",
+            "group": "paperevalauditor", "score": 99.0,
+            "score_src": "paper-eval", "family": "paper-eval-aud",
+            "tier": "strong", "free": True, "alive": True, "state": "ok",
+            "source": "paper-eval",
+            "note": "eval_paper fake 固定裁判（score 99，仅存在于 staged 副本）"})
+        entries.insert(1, {
+            "model": "paper-eval-producer", "provider": "gateway",
+            "group": "paperevalproducer", "score": 20.0,
+            "score_src": "paper-eval", "family": "paper-eval-prod",
+            "tier": "light", "free": True, "alive": True, "state": "ok",
+            "source": "paper-eval",
+            "note": "eval_paper fake 固定生产者（score 20，仅供家族解析）"})
+        d["entries"] = entries
+        rank.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    elif env_src.is_file():
+        # live：密钥原样进 staged 副本（网关/上游要用真供给）。
+        shutil.copyfile(env_src, cfg_dir / "stack.env")
+    priv_src = src / "private" / "secrets.env"
+    if not offline and priv_src.is_file():
+        (cfg_dir / "private").mkdir(exist_ok=True)
+        shutil.copyfile(priv_src, cfg_dir / "private" / "secrets.env")
+    limits_doc = json.loads((cfg_dir / "limits.json").read_text(encoding="utf-8"))
+    overlay = apply_arm_overlay(limits_doc, arm, budget_tokens)
+    # 论文 R1 是历史“递归+契约”对照，固定旧契约引擎；生产新任务用 Quad-Step。
+    overlay.setdefault("unit", {})["engine"] = "legacy"
+    (cfg_dir / "limits.json").write_text(
+        json.dumps(overlay, ensure_ascii=False, indent=1), encoding="utf-8")
+    sha = _sha256_file(cfg_dir / RANK_FILE)
+    return sha, sha
+
+
+# ── 计量收割（R4 成本口径 + cwd 前缀归因）─────────────────────
+
+def state_dbs_under(home: Path) -> list[Path]:
+    """与 config.state_dbs() 同布局（config.py:69），但锚定给定 HOME。
+
+    为什么不用 config.state_dbs()：那个读 config.HERMES 模块全局（import 时
+    定死），评测器的每 run fresh HOME 需要显式传——主库 + profiles/* 的库
+    全要扫（漏 profile 库 = token 恒 0，config.py 的实测教训）。
+    """
+    hermes = home / ".hermes"
+    out = [hermes / "state.db"]
+    prof = hermes / "profiles"
+    if prof.is_dir():
+        out += sorted(p / "state.db" for p in prof.iterdir()
+                      if (p / "state.db").exists())
+    return [p for p in out if p.exists()]
+
+
+def usage_since_mark(home: Path, mark_rowid: int,
+                     cwd_prefixes: list[str]) -> dict:
+    """水位之后新增会话的用量；cwd_prefixes 非空时按前缀归因。
+
+    与 usage.tokens_since_mark（usage.py:52）同一 SQL 口径，多了
+    cache_read 拆列（R4 的成本口径）。注意：cwd 前缀归因只覆盖**在题
+    工作区/worktree 里跑的会话**——指挥进程内直发的 planner/checker 模型
+    调用在真系统里 cwd 不带题前缀，会被前缀滤掉；预算帽因此用
+    usage_since_mark_global（全量口径）执法，收割行用前缀口径（协议
+    点名的 worktrees/<topic> 归因法）。空前缀 = 全量（fresh HOME 里
+    该 run 是唯一租户，全量就是它的全部消耗）。
+    """
+    agg = {"in_tok": 0, "out_tok": 0, "cache_read": 0, "calls": 0, "n": 0}
+    if cwd_prefixes:
+        cond = " or ".join(["cwd like ?"] * len(cwd_prefixes))
+        sql = ("select coalesce(sum(input_tokens),0),"
+               " coalesce(sum(output_tokens),0),"
+               " coalesce(sum(cache_read_tokens),0),"
+               " coalesce(sum(api_call_count),0),"
+               f" count(*) from sessions where rowid > ? and ({cond})")
+        params: tuple = (mark_rowid, *(f"{p}%" for p in cwd_prefixes))
+    else:
+        sql = ("select coalesce(sum(input_tokens),0),"
+               " coalesce(sum(output_tokens),0),"
+               " coalesce(sum(cache_read_tokens),0),"
+               " coalesce(sum(api_call_count),0),"
+               " count(*) from sessions where rowid > ?")
+        params = (mark_rowid,)
+    for db in state_dbs_under(home):
+        try:
+            c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            r = c.execute(sql, params).fetchone()
+            c.close()
+            agg["in_tok"] += int(r[0])
+            agg["out_tok"] += int(r[1])
+            agg["cache_read"] += int(r[2])
+            agg["calls"] += int(r[3])
+            agg["n"] += int(r[4])
+        except Exception as exc:  # noqa: BLE001（单库读不动 = 该库按 0 计并出声，usage.tokens_since_mark 同宽容）
+            print(f"  (usage) {db} 读不动：{type(exc).__name__}",
+                  file=sys.stderr)
+            continue
+    return agg
+
+
+def usage_since_mark_global(home: Path, mark_rowid: int) -> dict:
+    """全量口径（不滤 cwd）——R6 预算帽的执法读数。"""
+    return usage_since_mark(home, mark_rowid, [])
+
+
+def calls_window(home: Path, t0: float, t1: float) -> dict:
+    """calls.jsonl 在 [t0,t1] 窗口内的调用数与失败率（辅助口径，B0a U7）。
+    local=1（rateplan 闸拦下、没发上游）与探活行不计——usage.today 同口径。
+    """
+    from agent_stack.ports import state as PSTATE
+    try:
+        rows = PSTATE.JsonState(home / ".hermes" / "state" / "llm") \
+            .read_lines("calls.jsonl")
+    except Exception as exc:  # noqa: BLE001（账读不到 = 空窗口，不拦收割）
+        print(f"  (calls) 账读不到：{type(exc).__name__}", file=sys.stderr)
+        rows = []
+    live = [r for r in rows
+            if t0 <= float(r.get("ts") or 0) <= t1
+            and not r.get("probe") and not r.get("local")]
+    n = len(live)
+    fail = sum(1 for r in live if not r.get("ok"))
+    return {"calls": n, "fail": fail,
+            "fail_rate": round(fail / n, 4) if n else None}
+
+
+def fake_usage_row(home: Path, cwd: str, model: str, i: int) -> None:
+    """fake 执行器的计量注入：一次 scripted 调用 = 一行会话账 + 一行调用账。
+
+    写进 run 自己的 fresh HOME（.hermes/state.db 与 calls.jsonl），列名与
+    真库一致——收割侧的 SQL/前缀归因代码走的是**真路径**。token 数按
+    调用序号确定性生成（测试断言可复算），量级贴近真实小会话。
+    """
+    hermes = home / ".hermes"
+    hermes.mkdir(parents=True, exist_ok=True)
+    db = hermes / "state.db"
+    c = sqlite3.connect(str(db))
+    c.execute(
+        "create table if not exists sessions ("
+        " id text primary key, started_at real, ended_at real,"
+        " model text, input_tokens integer default 0, output_tokens integer default 0,"
+        " cache_read_tokens integer default 0, cache_write_tokens integer default 0,"
+        " api_call_count integer default 0, cwd text)")
+    in_tok = 1200 + 13 * i
+    out_tok = 380 + 7 * i
+    cache = 900 + 11 * i
+    c.execute(
+        "insert or replace into sessions (id, started_at, ended_at, model,"
+        " input_tokens, output_tokens, cache_read_tokens, api_call_count, cwd)"
+        " values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (f"fake-{i}", time.time(), time.time(), model,
+         in_tok, out_tok, cache, 1, cwd))
+    c.commit()
+    c.close()
+    from agent_stack.ports import state as PSTATE
+    PSTATE.JsonState(hermes / "state" / "llm").append("calls.jsonl", {
+        "ts": time.time(), "attempt_id": f"fake-{i}", "model": model,
+        "prov": "paper-eval", "agent": "fake", "kind": "chat", "ok": 1,
+        "ms": 10, "err": "", "probe": 0, "in_tok": in_tok, "out_tok": out_tok,
+        "local": 0, "token_usage_known": 1,
+        "operation_id": "", "operation_attempt": 0})
+
+
+# ── fake 剧本注入面（eval_scripted 同族）──────────────────────
+
+def fake_scripts_for(task: dict) -> dict:
+    """生成 R1 单原子容器剧本：executor 真写 artifacts，验收命令真跑。"""
+    arts = list(task.get("artifacts") or
+                [{"path": "report.md",
+                  "content": f"# {task.get('id', 'task')} 交付\n\n正文。\n"
+                             f"\n## 验证结论\n验收命令按剧本通过。\n"}])
+    paths = [str(a.get("path") or f"artifact-{i}.txt")
+             for i, a in enumerate(arts)]
+    verifies = [str(v) for v in
+                ((task.get("acceptance") or {}).get("verify_commands") or [])]
+    plan = {
+        "skeleton": {"artifacts": [
+            {"id": "a1", "producer": "u1", "kind": "doc",
+             "depends_on": [], "write_set": paths, "satisfies": ["req-1"],
+             "scope": "internal"},
+        ]},
+        "units": [
+            {"unit_kind": "workstream", "name": "u1",
+             "goal": str(task.get("goal") or ""),
+             "contract_key": "iface-main", "acceptance": verifies,
+             "write_set": paths,
+             "irreducible_reason": "单个原子交付，验收可独立运行",
+             "depends_on": []},
+        ],
+        "requirements": ["req-1"],
+    }
+    verdict = json.dumps({"verdict": "pass", "confidence": 1.0,
+                          "reasons": ["paper-eval 剧本：终审复核通过"]},
+                         ensure_ascii=False)
+    return {
+        "plan": plan,
+        "review": {"verdict": "pass", "confidence": 1.0,
+                   "reasons": ["paper-eval 剧本：闸门复核通过"]},
+        "macro": {"subdivide": False, "reason": "单原子任务无需细分", "children": []},
+        "sessions": {
+            "executor": {
+                "out": "paper-eval 剧本：产物已写出\nDONE",
+                "writes": {a["path"]: str(a.get("content") or "")
+                           for a in arts},
+            },
+            "assembler": {
+                "out": "paper-eval 剧本：汇总完成\nDONE",
+                "writes": {"ASSEMBLY-REPORT.md":
+                           "# 汇总报告\n\n## 验证\n"
+                           "集成验证通过：产物已合并，验收命令通过。\n"},
+            },
+            "checker": {"out": verdict},
+        },
+    }
+
+
+class PaperScriptedGateway:
+    """接管 gateways.model.complete_json（planner/闸/容器 head planner 共用缝）。
+
+    分派次序：(kind, agent) 命中剧本 → kind 命中；其余直接抛——
+    回放/评测宁可红也不许静默漂移（eval_scripted 同纪律）。
+    每次调用写一行 fake 计量（sessions + calls.jsonl）。
+    """
+
+    def __init__(self, scripts: dict, home: Path, counters: dict):
+        self.scripts = scripts
+        self.home = home
+        self.counters = counters
+
+    def complete_json(self, prompt, **kw):
+        kind = str(kw.get("kind") or "")
+        agent = str(kw.get("agent") or "")
+        self.counters["model_calls"] = self.counters.get("model_calls", 0) + 1
+        i = int(self.counters["model_calls"])
+        cwd = str(self.counters.get("cwd_attribution") or self.home)
+        fake_usage_row(self.home, cwd, agent, i)
+        spec = (self.scripts.get("by_agent") or {}).get(agent)
+        if spec is not None:
+            return json.loads(json.dumps(spec))
+        if kind in self.scripts:
+            return json.loads(json.dumps(self.scripts[kind]))
+        raise RuntimeError(
+            f"paper-eval 剧本没有 kind={kind!r}（agent={agent!r}）的应答")
+
+
+class PaperScriptedRunner:
+    """接管 agents.session 执行器：按 AGENT_STACK_SELF 角色分派剧本并写产物；
+    会话级的 fake 计量以会话 cwd 落账（cwd 前缀归因的真路径）。"""
+
+    def __init__(self, scripts: dict, home: Path, counters: dict):
+        self.scripts = scripts
+        self.home = home
+        self.counters = counters
+
+    def __call__(self, cmd, cwd, env, timeout=0, since=None, session_id=""):
+        role = str((env or {}).get("AGENT_STACK_SELF") or "")
+        spec = (self.scripts.get("sessions") or {}).get(role)
+        if spec is None:
+            raise RuntimeError(f"paper-eval 剧本没有角色 {role!r} 的会话脚本")
+        self.counters["sessions"] = self.counters.get("sessions", 0) + 1
+        i = int(self.counters["sessions"])
+        fake_usage_row(self.home, str(cwd), "paper-eval-producer", i)
+        for rel, content in (spec.get("writes") or {}).items():
+            f = Path(cwd) / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(str(content), encoding="utf-8")
+        return 0, str(spec.get("out") or "")
+
+
+class PaperFakeLeaseLLM:
+    """session.set_llm 注入的最小租约策略（eval_scripted.FakeLeaseLLM 同形状）：
+    acquire 恒返固定生产者名——终审要求已知生产者家族，名字经 staged
+    model-rank.json 里的 paper-eval-producer 条目解析。"""
+
+    def acquire(self, hold_key, **kw):
+        return {"model": "paper-eval-producer"}
+
+    def renew(self, hold_key):
+        return True
+
+    def report_failure(self, model, provider, reason):
+        print(f"  (paper-eval) report_failure {model}: {str(reason)[:80]}",
+              file=sys.stderr)
+
+
+# ── 每 run 隔离上下文 ─────────────────────────────────────────
+
+_ENV_KEYS = ("HOME", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
+             "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
+             "AGENT_STACK_QUEUE", "AGENT_STACK_HANDOFF_DIR",
+             "AGENT_STACK_PROFILE", "AGENT_STACK_TEST", "AGENT_STACK_LESSONS",
+             "AGENT_STACK_STRATEGY", "AGENT_STACK_SUPPLY_JITTER",
+             "AGENT_STACK_VERIFY_FALSIFY", "AGENT_STACK_WORKTREES",
+             "AGENT_STACK_COMPLEXITY_GATE")
+
+
+@contextmanager
+def run_env(tmp: Path, *, executor: str, repo_root: Path):
+    """fresh HOME + 模块属性重绑（config/limits/usage）+ wiring 还原。
+
+    与 eval_scripted.replay_env 同族，差异：① AGENT_STACK_ROOT 显式指向
+    真仓库——roles/*.md 提示词经 runtime.paths.stack_root() 在调用时读 env，
+    live 模式缺提示词是真实质量损失（fake 模式剧本不消费提示词，无害）；
+    ② config 模块的 HOME/TOPICS/LIFE/HERMES/CONFIG 六个模块全局一并重绑
+    （usage/会话账的路径锚点）；③ limits.LIMITS_FILE 重绑到 staged overlay
+    （limits.py 用文件位置自己算根，不吃 config.CONFIG）；④ live 模式不设
+    AGENT_STACK_TEST（真跑不得走测试豁免），fake 模式设 1。
+    """
+    offline = executor == "fake"
+    saved = {k: os.environ.get(k) for k in _ENV_KEYS}
+    tmp.mkdir(parents=True, exist_ok=True)
+    queue = tmp / ".hermes" / "autonomous" / "message_queue"
+    os.environ["HOME"] = str(tmp)
+    os.environ["AGENT_STACK_HOME"] = str(tmp)
+    os.environ["AGENT_STACK_ROOT"] = str(repo_root)
+    os.environ["AGENT_STACK_TOPICS"] = str(tmp / "topics")
+    os.environ["AGENT_STACK_LIFE_DIR"] = str(tmp / "life")
+    os.environ["AGENT_STACK_QUEUE"] = str(queue)
+    os.environ["AGENT_STACK_HANDOFF_DIR"] = str(tmp / "life" / "handoffs")
+    os.environ["AGENT_STACK_WORKTREES"] = str(tmp / "builder" / "worktrees")
+    os.environ["AGENT_STACK_PROFILE"] = "test" if offline else "prod"
+    for k, v in (("AGENT_STACK_TEST", "1" if offline else None),
+                 ("AGENT_STACK_LESSONS", "0"),
+                 ("AGENT_STACK_STRATEGY", "0"),
+                 ("AGENT_STACK_SUPPLY_JITTER", "0"),
+                 ("AGENT_STACK_VERIFY_FALSIFY", "0"),
+                 ("AGENT_STACK_COMPLEXITY_GATE", None)):
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    for d in (tmp / "topics", queue, tmp / "life" / "handoffs"):
+        d.mkdir(parents=True, exist_ok=True)
+    from agent_stack import config as CFG
+    from agent_stack import wiring
+    from agent_stack import limits as LIM
+    saved_cfg = {k: getattr(CFG, k) for k in
+                 ("HOME", "STACK", "TOPICS", "LIFE", "HERMES", "CONFIG")}
+    saved_limits = LIM.LIMITS_FILE
+    saved_usage = None
+    try:
+        from agent_stack.gateways.model import usage as USG
+        saved_usage = USG.STORE
+    except Exception as exc:  # noqa: BLE001（usage 不可用 = 计量侧降级，live 收割另有 sqlite 直读）
+        print(f"  (usage) import 失败：{type(exc).__name__}", file=sys.stderr)
+    # config 的六个根锚全部指到 tmp（原值只用于还原）；STACK 指向 tmp 下
+    # 不存在的路径没关系——CONFIG 单独指 tmp/config，消费方读的是 CONFIG。
+    CFG.CONFIG = tmp / "config"
+    CFG.HOME = tmp
+    CFG.STACK = tmp / "agent-stack"
+    CFG.TOPICS = tmp / "topics"
+    CFG.LIFE = tmp / "life"
+    CFG.HERMES = tmp / ".hermes"
+    LIM.LIMITS_FILE = CFG.CONFIG / "limits.json"
+    LIM._MERGED.clear()
+    wiring.install(os.environ["AGENT_STACK_PROFILE"], home=tmp)
+    try:
+        yield tmp
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for k, v in saved_cfg.items():
+            setattr(CFG, k, v)
+        LIM.LIMITS_FILE = saved_limits
+        LIM._MERGED.clear()
+        if saved_usage is not None:
+            try:
+                from agent_stack.gateways.model import usage as USG
+                USG.STORE = saved_usage
+            except Exception as exc:  # noqa: BLE001（还原失败要出声，不静默吞）
+                print(f"  (usage) 还原失败：{type(exc).__name__}",
+                      file=sys.stderr)
+        wiring.install("prod")
+
+
+# ── 执行器 ────────────────────────────────────────────────────
+
+def _budget_cap(budget_tokens: int | None, home: Path) -> int | None:
+    """run 的 token 帽（R6）：CLI >0 优先，否则 staged limits 的
+    topic_max_tokens（0=未配=不限）。返回 None 表示不限。"""
+    if budget_tokens is not None and int(budget_tokens) > 0:
+        return int(budget_tokens)
+    try:
+        doc = json.loads((home / "config" / "limits.json")
+                         .read_text(encoding="utf-8"))
+        v = int(((doc.get("unit") or {}).get("topic_max_tokens")) or 0)
+        return v if v > 0 else None
+    except Exception as exc:  # noqa: BLE001（limits 读不到 = 不设帽并出声，不静默）
+        print(f"  (budget) limits 读不到：{type(exc).__name__}", file=sys.stderr)
+        return None
+
+
+def _mark_rowid(home: Path) -> int:
+    """运行前 token 水位（usage.token_mark 同口径，但按显式 HOME）。"""
+    mark = 0
+    for db in state_dbs_under(home):
+        try:
+            c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            r = c.execute("select coalesce(max(rowid),0) from sessions") \
+                .fetchone()
+            c.close()
+            mark = max(mark, int(r[0]))
+        except Exception as exc:  # noqa: BLE001（库还没有 = 水位 0）
+            print(f"  (usage) {db} 无表：{type(exc).__name__}", file=sys.stderr)
+    return mark
+
+
+def _cwd_prefixes(topics_root: Path, worktrees_root: Path,
+                  topic: str) -> list[str]:
+    """cwd 归因前缀：经典链的题工作区 + 容器链的 worktree 树
+    （B0a 报告的 worktrees/<topic> 前缀法）。"""
+    return [str(topics_root / topic), str(worktrees_root / topic)]
+
+
+def _terminal(topic_name: str, store) -> bool:
+    try:
+        return store.load(topic_name).phase in TERMINAL_PHASES
+    except Exception as exc:  # noqa: BLE001（meta 读不动 = 视为停住，收割现有账）
+        print(f"  (drive) {topic_name} load 失败：{type(exc).__name__}",
+              file=sys.stderr)
+        return True
+
+
+def _is_container(store, topic_name: str) -> bool:
+    """D2 路由同判据：unit_id 戳（不是 unit_kind，contracts/topic.py 默认值陷阱）。"""
+    return bool(str(store.load(topic_name).unit_id or "").strip())
+
+
+def _drive(store, topic_name: str, ctx, home: Path, prefixes: list[str],
+           cap: int | None, mark: int, *, max_steps: int, log) -> dict:
+    """逐相位推进到终态/帽/步尽。每步边界过预算帽（R6 watchdog）。
+
+    经典 topic 走 runner.step（eval_scripted 同款单题驱动，绕开 run_once 的
+    容量门——评测要的是这个 run 自己跑完，不是跟生产队列抢调度）；容器
+    topic 走 unit_runner.step（D2 路由钩子的单题版）。
+    """
+    from agent_stack.flow import runner as R
+    from agent_stack.flow import engine_router as ENGINE
+    steps = 0
+    censored = False
+    why = ""
+    while steps < max_steps:
+        if _terminal(topic_name, store):
+            break
+        try:
+            if _is_container(store, topic_name):
+                act, why = ENGINE.step(topic_name, store=store)
+            else:
+                act, why = R.step(topic_name, ctx)
+        except Exception as exc:  # noqa: BLE001（单步异常 = 该 run 停在这里如实收割，不重跑——R6）
+            log(f"  ! step 异常：{type(exc).__name__}: {exc}")
+            break
+        steps += 1
+        if cap is not None:
+            u = usage_since_mark_global(home, mark)
+            if u["in_tok"] + u["out_tok"] >= cap:
+                censored = True
+                why = f"预算帽触发（in+out={u['in_tok'] + u['out_tok']} ≥ {cap}）"
+                log(f"  ⛔ {why}")
+                break
+    return {"steps": steps, "censored": censored, "why": why}
+
+
+def _submit(store, task: dict, arm: str, topic_name: str, log):
+    """R1 走现役容器入口；S0/C0 在调用前就必须已被拒绝。"""
+    from agent_stack.flow import intake
+    arm_intake_cutover(arm)
+    return intake.submit(
+        str(task.get("goal") or ""), origin="human", submitted_by=SUBMITTER,
+        note=f"paper-eval:{arm}:{task.get('id', '')}",
+        name=topic_name, store=store,
+        skip_complexity_gate=False,
+        delivery=(task.get("delivery") or None),
+        log=log)
+
+
+def _install_fake(scripts: dict, home: Path, counters: dict):
+    """fake 执行器注入：complete_json + 会话执行器 + 租约 LLM 三个缝全接管。"""
+    from agent_stack.gateways import model as GWM
+    from agent_stack.agents import session as SESS
+    gw = PaperScriptedGateway(scripts, home, counters)
+    runner = PaperScriptedRunner(scripts, home, counters)
+    saved_gw = GWM.complete_json
+    GWM.complete_json = gw.complete_json
+    SESS.set_runner(runner)
+    SESS.set_llm(PaperFakeLeaseLLM(), None)
+    return (GWM, saved_gw, SESS)
+
+
+# ── 收割 ──────────────────────────────────────────────────────
+
+def harvest(store, topic_name: str, home: Path, prefixes: list[str],
+            mark: int, t0: float, *, censored: bool, executor: str,
+            arm: str, task_id: str, k: int, config_sha: str,
+            config_sha_post: str, budget_tokens: int | None) -> dict:
+    """run 终态后读账：meta/events/workstreams + usage + calls → 一行 JSON。
+
+    first_pass 口径对齐 scripts/eval_baseline.py:106：events.jsonl 里没有
+    topic.retried 事件（retrial 没接手过）。
+    缺陷引用 defects[]：合并后复验（merge.verify 事件 ok=false）、终审轮数
+    （closed 但 final_review rounds>0）、交付闸 bounce、工作流 last_defects
+    ——前两个进逃逸判定，全部供 MAST 标注引用。
+    """
+    from agent_stack.ports import state as PSTATE
+    tdir = store.dir(topic_name)
+    t = store.load(topic_name)
+    meta: dict = {}
+    try:
+        meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001（meta 缺 = 事件账兜底）
+        print(f"  (harvest) meta 读不到：{type(exc).__name__}", file=sys.stderr)
+    try:
+        events = PSTATE.JsonState(tdir).read_lines("events.jsonl")
+    except Exception as exc:  # noqa: BLE001（事件账缺 = 空表）
+        print(f"  (harvest) events 读不到：{type(exc).__name__}", file=sys.stderr)
+        events = []
+    kinds = [str(e.get("event") or "") for e in events]
+    rounds = meta.get("rounds") if isinstance(meta.get("rounds"), dict) else {}
+
+    def _round(key: str) -> int:
+        try:
+            return int(rounds.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    ws_rows = []
+    try:
+        doc = json.loads((tdir / "workstreams.json").read_text(
+            encoding="utf-8"))
+        ws_rows = [r for r in (doc.get("workstreams") or [])
+                   if isinstance(r, dict)]
+    except Exception as exc:  # noqa: BLE001（工作流账缺 = 缺陷引用少一源）
+        print(f"  (harvest) workstreams 读不到：{type(exc).__name__}",
+              file=sys.stderr)
+
+    defects: list[dict] = []
+    for e in events:
+        if str(e.get("event") or "") == "merge.verify" and not e.get("ok"):
+            defects.append({"source": "merge.verify", "ts": e.get("ts", "")})
+    # runner.py:1356 每次终审裁决（过/打回）都 bump：一次通过恒为 1。
+    # ≥2 = 至少一次打回 = 终审真发现过缺陷 → 入缺陷引用与逃逸判定。
+    if _round("final_review") >= 2:
+        defects.append({"source": "final_review",
+                        "rounds": _round("final_review")})
+    if _round("gate_bounces") > 0:
+        defects.append({"source": "delivery_gate",
+                        "bounces": _round("gate_bounces")})
+    for r in ws_rows:
+        for d in (r.get("last_defects") or [])[:6]:
+            defects.append({"source": "ws.last_defects",
+                            "ws": str(r.get("id") or ""), "text": str(d)[:200]})
+
+    u = usage_since_mark(home, mark, prefixes)
+    cw = calls_window(home, t0, time.time())
+    infra = sum(1 for k in kinds if k.endswith(".infra"))
+    row = {
+        "run_id": f"{task_id}-{arm}-{int(k):02d}-"
+                  f"{datetime.now().strftime('%Y%m%dT%H%M%S')}",
+        "task": task_id,
+        "arm": arm,
+        "k": int(k),
+        "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "config_sha": config_sha,
+        "config_sha_post": config_sha_post,
+        "executor": executor,
+        "topic": topic_name,
+        "phase": str(t.phase or ""),
+        "outcome": str(getattr(t, "terminal_outcome", "") or "") or
+                   str(meta.get("closed_reason") or "")[:80],
+        "first_pass": "topic.retried" not in kinds,
+        "in_tok": u["in_tok"],
+        "out_tok": u["out_tok"],
+        "cache_read": u["cache_read"],
+        "calls": u["calls"],
+        "call_fail_rate": cw["fail_rate"],
+        "duration_s": round(time.time() - t0, 1),
+        "censored": bool(censored),
+        "infra_events": infra,
+        "budget_tokens": budget_tokens,
+        "defects": defects,
+    }
+    return row
+
+
+# ── 单 run 全链 ───────────────────────────────────────────────
+
+def run_one(spec: dict) -> dict:
+    """跑一个 run（task×arm×k 的一格）并返回收割行。
+
+    spec：{task:{...}, arm, k, budget_tokens, executor, repo_root}。
+    隔离：fresh HOME + staged config（供给池共享，臂 overlay 唯一差异）+
+    limits/usage/config 模块锚重绑。fake 接管三个注入缝；live 用真供给。
+    R0/已退役经典臂在进入隔离前就显式拒绝（不烧任何资源）。
+    """
+    task = dict(spec.get("task") or {})
+    arm = str(spec.get("arm") or "")
+    if arm not in ARMS:
+        raise ValueError(f"未知臂 {arm!r}（可选：{'/'.join(ARMS)}）")
+    if arm in ("S0", "C0"):
+        raise RetiredArmError(_RETIRED_MSG.format(arm=arm))
+    if arm == "R0":
+        raise R0NotImplemented(_R0_MSG)
+    executor = str(spec.get("executor") or "fake")
+    if executor not in ("fake", "live"):
+        raise ValueError(f"未知执行器 {executor!r}（fake|live）")
+    if executor == "live":
+        # pilot 才启用：真供给真额度。留在主进程跑（run 子命令会给每个
+        # run 单独开子进程），这里只负责代码路径完整性。
+        pass
+    budget_tokens = spec.get("budget_tokens")
+    repo_root = Path(spec.get("repo_root") or REPO)
+    task_id = str(task.get("id") or f"task-{int(time.time())}")
+    k = int(spec.get("k") or 0)
+    tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-{arm}-k{k}-"))
+    log = lambda m: print(m, file=sys.stderr)  # noqa: E731（收割日志走 stderr，stdout 只留 JSON 行）
+    with run_env(tmp, executor=executor, repo_root=repo_root) as home:
+        cfg_dir = home / "config"
+        sha, sha_post = stage_config(repo_root, cfg_dir, arm, budget_tokens,
+                                     offline=(executor == "fake"))
+        t0 = time.time()
+        mark = _mark_rowid(home)
+        topics_root = home / "topics"
+        wt_root = Path(os.environ["AGENT_STACK_WORKTREES"])
+        topic_name = f"paper-{task_id}-{arm.lower()}-k{k}".lower()
+        store = _new_store(topics_root)
+        cap = _budget_cap(budget_tokens, home)
+        scripts = fake_scripts_for(task) if executor == "fake" else {}
+        counters: dict = {}
+        restore = None
+        prefixes = _cwd_prefixes(topics_root, wt_root, topic_name)
+        drive = {"steps": 0, "censored": False, "why": "未提交"}
+        if executor == "fake":
+            restore = _install_fake(scripts, home, counters)
+        try:
+            ir = _submit(store, task, arm, topic_name, log)
+            topic_name = ir.topic.name
+            if not ir.ok:
+                raise RuntimeError(f"提交失败：{topic_name}")
+            prefixes = _cwd_prefixes(topics_root, wt_root, topic_name)
+            # fake 计量的 cwd 归因锚：指挥进程内直发的模型调用（planner/
+            # 闸裁判）在真系统里记在会话库时挂的是调用方 cwd——剧本侧用题
+            # 工作区充当，使收割的前缀归因覆盖全部 fake 行。
+            counters["cwd_attribution"] = str(topics_root / topic_name
+                                              / "workspace")
+            if str(task.get("finding_id") or ""):
+                store.set_phase(topic_name, "received",
+                                finding_id=str(task["finding_id"]))
+            from agent_stack.flow import runner as R
+            ctx = R.Context(store=store, log=log,
+                            limits={**dict(R.DEFAULTS), **dict(R.panel_limits())})
+            drive = _drive(store, topic_name, ctx, home, prefixes, cap, mark,
+                           max_steps=int(spec.get("max_steps") or 80), log=log)
+            if drive["censored"]:
+                # R6：触帽即终止（不再推进）；相位停在触发步，如实入账。
+                pass
+        finally:
+            if restore is not None:
+                gwm, saved_gw, sess = restore
+                gwm.complete_json = saved_gw
+                sess.set_runner(None)
+                sess.set_llm(None)
+        # config_sha_post：run 结束后重读 staged 供给表（R8.3 前后对照）。
+        sha_post = _sha256_file(cfg_dir / RANK_FILE)
+        row = harvest(store, topic_name, home, prefixes, mark, t0,
+                      censored=drive["censored"], executor=executor, arm=arm,
+                      task_id=task_id, k=k, config_sha=sha,
+                      config_sha_post=sha_post, budget_tokens=budget_tokens)
+    if executor == "fake":
+        shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        print(f"  (paper-eval) live run HOME 保留在 {tmp}（排查用）",
+              file=sys.stderr)
+    return row
+
+
+def _new_store(topics_root: Path):
+    from agent_stack.store.topic import TopicStore
+    return TopicStore(topics_root)
+
+
+# ── 全矩阵驱动（E2 扩展：断点续跑 + 失败隔离）─────────────────
+
+def _run_one_subprocess(spec: dict) -> tuple[bool, dict | None, int]:
+    """子进程跑一个 run（cmd_run / run_matrix 共用）。
+
+    每 run 一个子进程：config 模块全局、hermes 子进程 env、供给层缓存
+    全部天然归零（R6 一 run 一机会，不做重试）。失败隔离：rc!=0 时把
+    子进程尾部日志打上 stderr 并返回 (False, None, rc)——不抛、不重试，
+    调用方决定记缺继续还是停。
+    """
+    with tempfile.TemporaryDirectory(prefix="paper-spec-") as sd:
+        sp = Path(sd) / "spec.json"
+        sp.write_text(json.dumps(spec, ensure_ascii=False),
+                      encoding="utf-8")
+        # 层规 L1：执行走唯一端口（ExecPort）；run 的真额度时长可达小时级（预算帽内），timeout 显式放大。
+        from agent_stack.ports import exec as PEXEC
+        proc = PEXEC.run(
+            [sys.executable, str(_SELF), "--_run-one", str(sp)],
+            timeout=21600)
+    if proc.returncode != 0:
+        print(proc.stderr[-2000:], file=sys.stderr)
+        return False, None, proc.returncode
+    line = [ln for ln in proc.stdout.splitlines() if ln.strip()][-1]
+    return True, json.loads(line), proc.returncode
+
+
+def done_keys(out: str) -> set[tuple[str, str, int]]:
+    """断点续跑的已完成格集合：既有 runs.jsonl 里的 (task, arm, k)。
+
+    坏行 fail loud（宁可不续跑也不静默丢账）——runs.jsonl 是 append-only
+    的账本，账读不通说明上一轮写坏了，必须人来处置。
+    """
+    p = Path(out).expanduser()
+    if not p.exists():
+        return set()
+    keys: set[tuple[str, str, int]] = set()
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        row = json.loads(ln)
+        keys.add((str(row.get("task") or ""), str(row.get("arm") or ""),
+                  int(row.get("k") or 0)))
+    return keys
+
+
+def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
+               budget_tokens: int | None, executor: str, out: str,
+               max_steps: int = 80, one_fn=None, log=None) -> dict:
+    """全矩阵驱动（R2×R3×R5 的 tasks×arms×k 笛卡尔积）。
+
+    · 断点续跑：out 已有的 (task,arm,k) 格跳过——只补没跑过的格。
+    · 失败隔离：每格独立执行（缺省子进程；one_fn 可注入供测试/进程内
+      直跑），一格崩不炸矩阵，崩格记缺（R6：失败不重跑）。
+    · 进度逐格到 stderr，结束打汇总（返回 dict 供 CLI 打印与测试断言）。
+    """
+    for arm in arms:
+        arm_intake_cutover(arm)
+    if one_fn is None:
+        one_fn = _run_one_subprocess
+    if log is None:
+        log = lambda m: print(m, file=sys.stderr)  # noqa: E731（进度走 stderr）
+    done = done_keys(out)
+    cells = []
+    for task in tasks:
+        tb = task.get("budget_tokens")
+        cap = int(tb) if tb is not None else budget_tokens
+        for arm in arms:
+            for i in range(1, max(1, int(k)) + 1):
+                cells.append((task, arm, i, cap))
+    total = len(cells)
+    n_done = sum(1 for t, a, i, _c in cells
+                 if (str(t.get("id") or ""), a, i) in done)
+    log(f"paper-eval run-matrix：tasks={len(tasks)} arms={'+'.join(arms)} "
+        f"k={k} executor={executor} 共 {total} 格（断点续跑：{n_done} 格"
+        f"已完成将跳过）→ {Path(out).expanduser()}")
+    n_ran = n_skip = n_fail = 0
+    for idx, (task, arm, i, cap) in enumerate(cells, 1):
+        task_id = str(task.get("id") or "")
+        if (task_id, arm, i) in done:
+            n_skip += 1
+            log(f"[{idx}/{total}] {task_id}/{arm}/k{i} ↷ 已完成（断点续跑跳过）")
+            continue
+        spec = {"task": task, "arm": arm, "k": i, "budget_tokens": cap,
+                "executor": executor, "repo_root": str(REPO),
+                "max_steps": max_steps}
+        try:
+            res = one_fn(spec)
+            if isinstance(res, tuple):    # _run_one_subprocess 的 (ok, row, rc)
+                ok, row = bool(res[0]), res[1]
+            else:                          # 注入 one_fn 的契约：返回 row 或 None
+                row, ok = res, res is not None
+        except Exception as exc:  # noqa: BLE001（一格崩 = 隔离记缺，矩阵继续）
+            log(f"  ! {task_id}/{arm}/k{i} 执行器异常："
+                f"{type(exc).__name__}: {exc}")
+            ok, row = False, None
+        if not ok:
+            n_fail += 1
+            log(f"[{idx}/{total}] {task_id}/{arm}/k{i} ✗ 本 run 记缺"
+                "（R6：失败不重跑）")
+            continue
+        _append_row(out, row)
+        n_ran += 1
+        log(f"[{idx}/{total}] {task_id}/{arm}/k{i} ✓ {row.get('run_id')} "
+            f"phase={row.get('phase')} "
+            f"tok={row.get('in_tok')}+{row.get('out_tok')}")
+    summary = {"total": total, "ran": n_ran, "skipped": n_skip,
+               "failed": n_fail, "out": str(Path(out).expanduser())}
+    log(f"paper-eval run-matrix 汇总：{total} 格 = 新跑 {n_ran}"
+        f"（失败记缺 {n_fail}）+ 断点续跑跳过 {n_skip} → {summary['out']}")
+    return summary
+
+
+# ── CLI ───────────────────────────────────────────────────────
+
+def load_tasks(path: str) -> list[dict]:
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    tasks = doc.get("tasks") if isinstance(doc, dict) else doc
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError(f"{path} 里没有 tasks[]")
+    for t in tasks:
+        if not str(t.get("id") or ""):
+            raise ValueError("task 缺 id")
+        if not str(t.get("goal") or "").strip():
+            raise ValueError(f"task {t['id']} 缺 goal")
+    return tasks
+
+
+def _append_row(out: str, row: dict) -> None:
+    p = Path(out).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _run_one_child(spec_path: str) -> int:
+    """--_run-one 隐藏子命令：读 spec 文件、跑一个 run、stdout 输出一行 JSON。
+
+    日志全走 stderr，stdout 最后一行才是收割 JSON——父进程只 append 该行。
+    """
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    row = run_one(spec)
+    print(json.dumps(row, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_run(a) -> int:
+    # 臂先过 R2 映射：退役臂/R0 在父进程 fail-fast（不开任何子进程）。
+    if a.arm not in ARMS:
+        print(f"未知臂 {a.arm!r}（可选：{'/'.join(ARMS)}）", file=sys.stderr)
+        return 2
+    arm_intake_cutover(a.arm)
+    tasks = load_tasks(a.task)
+    budget = a.budget_tokens
+    rows_out = Path(a.out).expanduser()
+    print(f"paper-eval run：arm={a.arm} executor={a.executor} k={a.k} "
+          f"tasks={len(tasks)} out={rows_out}", file=sys.stderr)
+    for task in tasks:
+        for i in range(1, max(1, int(a.k)) + 1):
+            tb = task.get("budget_tokens")
+            cap = int(tb) if tb is not None else budget
+            spec = {"task": task, "arm": a.arm, "k": i,
+                    "budget_tokens": cap, "executor": a.executor,
+                    "repo_root": str(REPO)}
+            ok, row, rc = _run_one_subprocess(spec)
+            if not ok:
+                print(f"  ✗ {task['id']} k={i}：子进程 rc={rc}"
+                      "（R6：不重跑，本 run 记缺）", file=sys.stderr)
+                continue
+            _append_row(str(rows_out), row)
+            print(f"  ✓ {row['run_id']} phase={row['phase']} "
+                  f"fp={row['first_pass']} tok={row['in_tok']}+{row['out_tok']}"
+                  f" censored={row['censored']}", file=sys.stderr)
+    return 0
+
+
+def cmd_run_matrix(a) -> int:
+    # 臂先过校验与 R2 映射：未知臂/R0 都在父进程 fail-fast（不开任何子进程）。
+    arms = [s.strip().upper() for s in str(a.arms).split(",") if s.strip()]
+    if not arms:
+        print("arms 为空（如 --arms S0,C0,R1）", file=sys.stderr)
+        return 2
+    bad = [x for x in arms if x not in ARMS]
+    if bad:
+        print(f"未知臂 {'/'.join(bad)}（可选：{'/'.join(ARMS)}）",
+              file=sys.stderr)
+        return 2
+    for arm in arms:
+        arm_intake_cutover(arm)   # 退役臂/R0 → main 统一解释，rc=2
+    tasks = load_tasks(a.task)
+    s = run_matrix(tasks, arms, a.k, budget_tokens=a.budget_tokens,
+                   executor=a.executor, out=a.out)
+    # 有格失败 → rc=1 让 pilot/CI 看见（驱动本身成功不代表矩阵完整）。
+    return 1 if s["failed"] else 0
+
+
+from paper_common import load_jsonl_rows as _load_rows  # 共享助手（paper_common，lint dup 闸）
+
+def build_report(rows: list[dict], base: str, k: int) -> dict:
+    """collect / report 共用的报告底座（全部数字的一次性计算，只读输入）。
+
+    R5 纪律落点：permutation（p 值）只算主指标 escaped；first_pass 等
+    次指标只给效应量（Cohen's d + bootstrap CI），不做 p 值声明。
+    """
+    return {
+        "n": len(rows),
+        "base": base,
+        "k": int(k),
+        "arms": {arm: arm_metrics([r for r in rows
+                                   if str(r.get("arm")) == arm])
+                 for arm in sorted({str(r.get("arm")) for r in rows})},
+        "pass_k": pass_k(rows, int(k)),
+        "pass_k_by_arm": {arm: pass_k([r for r in rows
+                                       if str(r.get("arm")) == arm],
+                                      int(k))["pass_k"]
+                          for arm in sorted({str(r.get("arm")) for r in rows})},
+        "paired_bootstrap": (paired_bootstrap(rows, "first_pass", base)
+                             + paired_bootstrap(rows, "escaped", base)),
+        "permutation": paired_permutation(rows, "escaped", base),
+        "cohen_d": (paired_cohen_d(rows, "first_pass", base)
+                    + paired_cohen_d(rows, "escaped", base)),
+        "pivot": pivot(rows),
+        "capture_levels": capture_levels(rows),
+        "exclude_candidates": exclude_candidates(rows),
+        "seed": BOOTSTRAP_SEED, "bootstrap_n": BOOTSTRAP_N,
+        "permutation_n": PERMUTATION_N,
+    }
+
+
+def cmd_collect(a) -> int:
+    rows = _load_rows(a.runs)
+    arms = sorted({str(r.get("arm")) for r in rows})
+    report = build_report(rows, a.base, int(a.k))
+    report["runs"] = str(a.runs)
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+        return 0
+    print(f"paper-eval collect：{len(rows)} runs（{a.runs}）")
+    print(f"{'臂':4s} {'n':>3s} {'交付':>4s} {'cens':>4s} {'first_pass':>16s} "
+          f"{'逃逸率':>16s} {'tok均值':>10s} {'tok中位':>10s} {'cache':>9s} "
+          f"{'calls':>7s}")
+    for arm in arms:
+        m = report["arms"][arm]
+        fp = "-" if m["first_pass"] is None else f"{m['first_pass']:.3f}"
+        es = "-" if m["escaped_rate"] is None else f"{m['escaped_rate']:.3f}"
+        print(f"{arm:4s} {m['n']:3d} {m['delivered']:4d} {m['censored']:4d} "
+              f"{fp:>7s}[{m['first_pass_ci'][0]:.2f},{m['first_pass_ci'][1]:.2f}] "
+              f"{es:>7s}[{m['escaped_ci'][0]:.2f},{m['escaped_ci'][1]:.2f}] "
+              f"{str(m['tok_all_mean']):>10s} {str(m['tok_all_median']):>10s} "
+              f"{m['cache_read_total']:9d} {m['calls_total']:7d}")
+    pk = report["pass_k"]
+    print(f"pass^{pk['k']} = {pk['pass_k']}（{len(pk['groups'])} 组：题×臂）")
+    for d in report["paired_bootstrap"]:
+        if d["mean_diff"] is None:
+            continue
+        print(f"  配对差 {d['metric']}: {d['arm']}−{d['vs']} = "
+              f"{d['mean_diff']:+.3f} [{d['ci'][0]:+.3f},{d['ci'][1]:+.3f}] "
+              f"（{d['n_tasks']} 题，bootstrap seed={report['seed']}）")
+    for d in report["permutation"]:
+        if d.get("p_value") is None:
+            continue
+        print(f"  配对置换检验（主指标 escaped，R5 只对主指标报 p）："
+              f"{d['arm']}−{d['vs']} p={d['p_value']:.4f} "
+              f"（{d['n_tasks']} 题，{report['permutation_n']} 置换 "
+              f"seed={report['seed']}）")
+    for d in report["cohen_d"]:
+        dv = "--" if d.get("d") is None else f"{d['d']:+.2f}"
+        print(f"  Cohen's d（配对）{d['metric']}: {d['arm']}−{d['vs']} "
+              f"d={dv}（{d['n_tasks']} 题）")
+    if report["exclude_candidates"]:
+        print(f"  ⚠ R3 剔除候选（任一臂 3 次内全 infra 失败）："
+              f"{'、'.join(report['exclude_candidates'])}")
+    print("题×臂 透视（逃逸率原始分子/分母，MAST 标注前口径）：")
+    for task in sorted(report["pivot"]):
+        cells = report["pivot"][task]
+        seg = " | ".join(
+            f"{arm} 逃逸 {c['esc_num']}/{c['esc_den']}"
+            f" fp {c['first_pass']}/{c['n']}"
+            for arm, c in sorted(cells.items()))
+        print(f"  {task}: {seg}")
+    return 0
+
+
+# ── 论文级产物（E2 扩展：booktabs 表 + stdlib SVG + summary.json）──
+
+REPORT_TABLES = {"main": "main.tex", "ablation": "ablation.tex"}
+REPORT_FIGS = {"pareto": "fig-cost-accuracy.svg",
+               "ablation": "fig-ablation.svg",
+               "capture_levels": "fig-capture-levels.svg"}
+
+
+def _fmt_pct(x, nd: int = 1) -> str:
+    """比例→百分比字符串（×100）；None → '--'（空分母不冒充 0%）。"""
+    return "--" if x is None else f"{100.0 * float(x):.{nd}f}"
+
+
+def _fmt_num(x, nd: int = 1) -> str:
+    return "--" if x is None else f"{float(x):.{nd}f}"
+
+
+def main_table_tex(rep: dict) -> str:
+    """主表（booktabs）：臂×{first_pass+CI, 逃逸率+CI, token 均值/中位, pass^k}。
+
+    基线臂 \\textbf 加粗、排首行；百分比口径（×100）；CI = Wilson 95%
+    （R5）；逃逸率分母 = 交付数（R4）。基线臂序 = 首行，其余按臂名排序。
+    """
+    base = str(rep.get("base") or "C0")
+    k = int(rep.get("k") or 0)
+    arms_map = rep.get("arms") or {}
+    order = [base] + sorted(a for a in arms_map if a != base)
+    rows = []
+    for arm in order:
+        m = arms_map.get(arm) or {}
+        name = f"\\textbf{{{arm}}} (baseline)" if arm == base else arm
+        fpci = m.get("first_pass_ci") or [None, None]
+        esci = m.get("escaped_ci") or [None, None]
+        pk = (rep.get("pass_k_by_arm") or {}).get(arm)
+        rows.append(
+            f"{name} & {m.get('n', 0)} & "
+            f"{_fmt_pct(m.get('first_pass'))} [{_fmt_pct(fpci[0])}, "
+            f"{_fmt_pct(fpci[1])}] & "
+            f"{_fmt_pct(m.get('escaped_rate'))} [{_fmt_pct(esci[0])}, "
+            f"{_fmt_pct(esci[1])}] & "
+            f"{_fmt_num(m.get('tok_all_mean'))} & "
+            f"{_fmt_num(m.get('tok_all_median'))} & "
+            f"{_fmt_num(pk, 3)} \\\\")
+    head = (
+        "% paper-eval report 主表（booktabs；scripts/eval_paper.py report 生成）。\n"
+        f"% 数据 = runs.jsonl 的 {rep.get('n', 0)} runs；除 pass$^k$ 外均为百分比口径（×100）。\n"
+        "% 统计：Wilson 95% CI；逃逸率分母 = 交付数；配对检验/效应量见 summary.json。\n"
+        "\\begin{table}[t]\n\\centering\n"
+        "\\caption{Equal-budget comparison across orchestration arms "
+        f"(runs={rep.get('n', 0)}, k={k}).}}\n"
+        "\\label{tab:paper-eval-main}\n\\small\n"
+        "\\begin{tabular}{lrrrrrr}\n\\toprule\n"
+        "Arm & $n$ & First-pass [\\%] & Escape rate [\\%] & "
+        "Tok.\\ mean & Tok.\\ median & Pass$^{k}$ \\\\\n"
+        "\\midrule\n")
+    return (head + "\n".join(rows)
+            + "\n\\bottomrule\n\\end{tabular}\n\\end{table}\n")
+
+
+def ablation_table_tex(rep: dict) -> str:
+    """消融表骨架（协议 R2）：S0/C0/R1/R0 逐行；缺席臂以注释行占位并注明。
+
+    不伪造数值：R0（递归−契约）在契约旁路落地（B3）前缺席，占位行保持
+    LaTeX 注释形态，论文按协议如实声明。Δ escape = 臂 − 基线（百分点）。
+    """
+    base = str(rep.get("base") or "C0")
+    arms_map = rep.get("arms") or {}
+    labels = {"S0": "S0 (single agent)",
+              "C0": "C0 (flat MAS, baseline)",
+              "R1": "R1 (recursive + contracts)",
+              "R0": "R0 (recursive, no contracts)"}
+    esc0 = ((arms_map.get(base) or {}).get("escaped_rate"))
+    lines = []
+    for arm in ("S0", "C0", "R1", "R0"):
+        m = arms_map.get(arm)
+        name = f"\\textbf{{{labels[arm]}}}" if arm == base else labels[arm]
+        if m is None:
+            lines.append(f"% {name} & -- & -- & -- \\\\"
+                         f"   <- {arm} 缺席：本 runs.jsonl 无该臂数据")
+            continue
+        esc = m.get("escaped_rate")
+        delta = (None if esc is None or esc0 is None
+                 else round(100.0 * (esc - esc0), 1))
+        dstr = "--" if delta is None else f"{delta:+.1f}"
+        lines.append(f"{name} & {_fmt_pct(m.get('first_pass'))} & "
+                     f"{_fmt_pct(esc)} & {dstr} \\\\")
+    note = ""
+    if "R0" not in arms_map:
+        note = ("% 注：R0（递归−契约消融）缺席 = 契约旁路待 B3；协议 R2 允许\n"
+                "% 缺席并如实声明，占位注释行在 B3 落地后由真实数据替换。\n")
+    head = (
+        "% paper-eval report 消融表骨架（booktabs；Δ escape 相对基线，百分点）。\n"
+        + note +
+        "\\begin{table}[t]\n\\centering\n"
+        "\\caption{Ablation skeleton: recursive decomposition with vs.\\ "
+        "without contracts.}\n"
+        "\\label{tab:paper-eval-ablation}\n\\small\n"
+        "\\begin{tabular}{lrrr}\n\\toprule\n"
+        "Variant & First-pass [\\%] & Escape rate [\\%] & "
+        "$\\Delta$ escape [pp] \\\\\n"
+        "\\midrule\n")
+    return (head + "\n".join(lines)
+            + "\n\\bottomrule\n\\end{tabular}\n\\end{table}\n")
+
+
+def cmd_report(a) -> int:
+    """runs.jsonl → 论文级材料：2 tex + 3 SVG + summary.json（全确定性）。"""
+    rows = _load_rows(a.runs)
+    rep = build_report(rows, a.base, int(a.k))
+    rep["runs"] = str(a.runs)
+    outdir = Path(a.outdir).expanduser()
+    outdir.mkdir(parents=True, exist_ok=True)
+    # 图数据（纯函数）：① Pareto 散点（x=token 中位，y=first_pass）
+    # ② 消融条形（first_pass） ③ 缺陷捕获层级三段堆叠。
+    pareto = scatter_coords([
+        {"arm": arm, "x": m.get("tok_all_median") or 0,
+         "y": m.get("first_pass") or 0.0}
+        for arm, m in sorted(rep["arms"].items())])
+    abl = bar_coords([
+        {"arm": arm, "value": m.get("first_pass") or 0.0}
+        for arm, m in sorted(rep["arms"].items())])
+    st = stacked_coords(rep["capture_levels"])
+    arts = {
+        REPORT_TABLES["main"]: main_table_tex(rep),
+        REPORT_TABLES["ablation"]: ablation_table_tex(rep),
+        REPORT_FIGS["pareto"]: render_scatter_svg(
+            pareto, xlabel="tokens per run (median, in+out)",
+            ylabel="first-pass rate"),
+        REPORT_FIGS["ablation"]: render_bar_svg(
+            abl, title=f"first-pass rate by arm (k={rep['k']})"),
+        REPORT_FIGS["capture_levels"]: render_stacked_svg(
+            st, title="defect capture stage distribution"),
+    }
+    for name, content in arts.items():
+        (outdir / name).write_text(content, encoding="utf-8", newline="\n")
+    rep["files"] = {"tables": dict(REPORT_TABLES),
+                    "figures": dict(REPORT_FIGS)}
+    (outdir / "summary.json").write_text(
+        json.dumps(rep, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+        encoding="utf-8", newline="\n")
+    print(f"paper-eval report：{len(rows)} runs → {outdir}")
+    for name in sorted(arts):
+        print(f"  {name}")
+    print("  summary.json（机读全部数字，供论文重绘）")
+    return 0
+
+
+def cmd_power(a) -> int:
+    """功效分析辅助（R5 样本量预估）：两比例检验每臂所需 n 的正态近似。"""
+    p0, p1 = float(a.p0), float(a.p1)
+    try:
+        req = required_n_two_proportions(p0, p1)
+    except ValueError as exc:
+        print(f"paper-eval power：{exc}", file=sys.stderr)
+        return 2
+    print(f"paper-eval power：两比例检验样本量近似"
+          f"（α={POWER_ALPHA} 双侧、power={POWER_TARGET:.2f}，钉死预注册口径）")
+    print(f"  p0={p0:g} → p1={p1:g}（|Δ|={abs(p1 - p0):g}）"
+          f"→ 每臂所需交付数 n ≈ {req}")
+    if a.n is not None and int(a.n) > 0:
+        n = int(a.n)
+        ap = achieved_power_two_proportions(p0, p1, n)
+        verdict = "达标" if n >= req else "不足"
+        cmp = ">=" if n >= req else "<"
+        print(f"  现有每臂 n={n}：达成功效 ≈ {ap:.3f}"
+              f"（{verdict}：n {cmp} {req}）")
+    print(f"  协议 R5 参照：检测逃逸率 0.6→0.3（相对降 50%）需每臂 "
+          f"≥{required_n_two_proportions(0.6, 0.3)} 交付"
+          "（10 题×k=5=50/臂 达标）")
+    return 0
+
+
+def cmd_annotate(a) -> int:
+    if a.check:
+        return _annotate_check(a.check)
+    rows = _load_rows(a.runs)
+    out = Path(a.out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    import csv as _csv
+    n = 0
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        w = _csv.writer(f)
+        w.writerow(["run_id", "task", "arm", "defect_ref", "mast_category",
+                    "mast_pattern", "severity", "annotator", "agree", "notes"])
+        for r in rows:
+            if not _passed(r):
+                continue          # 只标注交付（R4：缺陷逃逸率的分母）
+            defects = list(r.get("defects") or [])
+            if not defects:
+                w.writerow([r["run_id"], r["task"], r["arm"], "-",
+                            "", "", "", "", "", ""])
+                n += 1
+                continue
+            for j, d in enumerate(defects):
+                ref = f"defects[{j}]:" + json.dumps(d, ensure_ascii=False)[:140]
+                w.writerow([r["run_id"], r["task"], r["arm"], ref,
+                            "", "", "", "", "", ""])
+                n += 1
+    print(f"paper-eval annotate：标注骨架 {n} 行 → {out}")
+    print("  列说明：mast_category∈C1/C2/C3，mast_pattern∈1.1…3.4（MAST"
+          " 三类十四模式），双标注各写一行 annotator=A/B，分歧用 agree=0 标记")
+    return 0
+
+
+def _annotate_check(csv_path: str) -> int:
+    import csv as _csv
+    problems = []
+    valid_keys = set(MAST_CATEGORIES)
+    with open(csv_path, encoding="utf-8", newline="") as f:
+        rd = _csv.DictReader(f)
+        for i, r in enumerate(rd, 2):
+            cat = str(r.get("mast_category") or "").strip()
+            pat = str(r.get("mast_pattern") or "").strip()
+            ann = str(r.get("annotator") or "").strip()
+            if not ann:
+                problems.append(f"行{i}: 缺 annotator")
+            if cat or pat:
+                if cat not in valid_keys:
+                    problems.append(f"行{i}: mast_category={cat!r} 不是 "
+                                    f"{'/'.join(sorted(valid_keys))}")
+                if pat not in MAST_PATTERNS:
+                    problems.append(f"行{i}: mast_pattern={pat!r} 不是 14 模式之一")
+                elif MAST_PATTERNS[pat][0] != cat:
+                    problems.append(f"行{i}: 模式 {pat} 属于 "
+                                    f"{MAST_PATTERNS[pat][0]}，与行内 {cat} 不一致")
+    if problems:
+        print(f"paper-eval annotate --check：{len(problems)} 处不一致")
+        for p in problems[:20]:
+            print(f"  {p}")
+        return 1
+    print("paper-eval annotate --check：一致（类别/模式归属/标注人齐备）")
+    return 0
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="eval_paper",
+        description="paper-2027 P1 评测器：R2 变体矩阵执行/R6 纪律收割/R4 指标汇总")
+    sub = p.add_subparsers(dest="cmd")
+    pr = sub.add_parser("run", help="逐 run 执行并收割（追加 runs.jsonl）")
+    pr.add_argument("--task", required=True, help="tasks.json 路径")
+    pr.add_argument("--arm", required=True,
+                    help="R1=递归+契约（现役） | S0/C0=经典臂已退役（rc=2） | "
+                         "R0=不可用（NotImplementedError，待 B3 契约旁路）")
+    pr.add_argument("--k", type=int, default=2, help="每题重复次数（R5 主实验 ≥5）")
+    pr.add_argument("--executor", default="fake", choices=["fake", "live"],
+                    help="fake=剧本离线（默认，测试/CI）；live=真供给真额度"
+                         "（**pilot 才启用**，会烧真额度）")
+    pr.add_argument("--budget-tokens", type=int, default=None,
+                    help="该臂每 run token 帽（R6；缺省取 staged limits 的 "
+                         "unit.topic_max_tokens，0=不限）")
+    pr.add_argument("--out", default=DEFAULT_OUT,
+                    help="runs.jsonl（只追加；默认 ~/life/eval/paper/runs.jsonl）")
+    pc = sub.add_parser("collect", help="指标汇总（stdout 表 + --json 机器可读）")
+    pc.add_argument("--runs", required=True, help="runs.jsonl 路径")
+    pc.add_argument("--base", default="C0", help="配对差的基准臂（默认 C0）")
+    pc.add_argument("--k", type=int, default=2, help="pass^k 的 k")
+    pc.add_argument("--json", action="store_true", help="只输出机器可读 JSON")
+    pm = sub.add_parser("run-matrix",
+                        help="全矩阵驱动（tasks×arms×k）：断点续跑+失败隔离")
+    pm.add_argument("--task", required=True, dest="task",
+                    help="tasks.json 路径")
+    pm.add_argument("--arms", required=True,
+                    help="逗号分隔臂列表（现役 R1；S0/C0 退役与 R0 均 rc=2）")
+    pm.add_argument("--k", type=int, default=2,
+                    help="每题重复次数（R5 主实验 ≥5）")
+    pm.add_argument("--executor", default="fake", choices=["fake", "live"],
+                    help="fake=剧本离线（默认，测试/CI）；live=真供给真额度"
+                         "（**pilot 才启用**，会烧真额度）")
+    pm.add_argument("--budget-tokens", type=int, default=None,
+                    help="每 run token 帽（R6；缺省取 staged limits 的 "
+                         "unit.topic_max_tokens，0=不限）")
+    pm.add_argument("--out", default=DEFAULT_OUT,
+                    help="runs.jsonl（只追加；默认 ~/life/eval/paper/runs.jsonl）")
+    ppow = sub.add_parser("power",
+                          help="功效分析辅助：两比例检验每臂所需 n 的正态近似"
+                               "（α=0.05 双侧、power=0.8 钉死）")
+    ppow.add_argument("--p0", type=float, required=True,
+                      help="基线比例（如逃逸率 0.6）")
+    ppow.add_argument("--p1", type=float, required=True,
+                      help="目标比例（如 0.3）")
+    ppow.add_argument("--n", "--k", dest="n", type=int, default=None,
+                      help="现有每臂交付数（可选；给出则报达成功效与达标判定）")
+    prep = sub.add_parser("report",
+                          help="runs.jsonl → 论文级材料：booktabs 主表/消融表"
+                               "+3 张 stdlib SVG+summary.json（全确定性）")
+    prep.add_argument("--runs", required=True, help="runs.jsonl 路径")
+    prep.add_argument("--outdir", required=True, help="产物输出目录")
+    prep.add_argument("--base", default="C0",
+                      help="基线臂（主表加粗/配对差的对照，默认 C0）")
+    prep.add_argument("--k", type=int, default=2, help="pass^k 的 k")
+    pa = sub.add_parser("annotate", help="MAST 标注辅助（骨架生成/一致性检查）")
+    pa.add_argument("--runs", default="", help="runs.jsonl 路径（生成骨架）")
+    pa.add_argument("--out", default="", help="骨架 CSV 输出路径")
+    pa.add_argument("--check", default="", help="对已填 CSV 做一致性检查")
+    p.add_argument("--_run-one", dest="run_one_spec", default="")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    a = _parse_args(list(sys.argv[1:]) if argv is None else list(argv))
+    try:
+        if a.run_one_spec:
+            return _run_one_child(a.run_one_spec)
+        if a.cmd == "run":
+            return cmd_run(a)
+        if a.cmd == "run-matrix":
+            return cmd_run_matrix(a)
+        if a.cmd == "collect":
+            return cmd_collect(a)
+        if a.cmd == "power":
+            return cmd_power(a)
+        if a.cmd == "report":
+            return cmd_report(a)
+        if a.cmd == "annotate":
+            return cmd_annotate(a)
+    except RetiredArmError as exc:
+        print(f"经典实验臂已退役：{exc}", file=sys.stderr)
+        return 2
+    except R0NotImplemented as exc:
+        print(f"R0 不可用：{exc}", file=sys.stderr)
+        print("  该臂待 B3 落地契约旁路（unit_runner 需支持 contracts=false"
+              " 的容器路径或契约警告模式）；协议 R2 允许缺席并如实声明。",
+              file=sys.stderr)
+        return 2
+    _parse_args(["--help"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

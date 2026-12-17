@@ -1,0 +1,123 @@
+#!/bin/bash
+# priv-exec — 特权动作的唯一入口（root 拥有，agent 不可写）
+#
+# 为什么需要它
+# ------------
+# `docker` 组等价于 root：能 `docker run -v /:/host` 挂载宿主根目录。
+# 实测：bwrap 沙箱里 `sudo` 会被 no_new_privs 挡住（rc=1），
+# 但 `docker ps` 照样成功（rc=0）——**docker 组完全绕过沙箱**。
+# 所以只要 agent 在 docker 组，冻结区/预算/恢复在物理上都拦不住它。
+#
+# 设计
+# ----
+# sudoers.d 只放这一个脚本；脚本内部按子命令做参数校验。
+# 每个动作都是"可逆、有边界"的：查状态、改内存上限、重启指定容器。
+# 所有调用记 syslog + /var/log/priv-exec.log，非白名单动作也记。
+set -uo pipefail
+
+DOCKER=/usr/bin/docker
+LOG=/var/log/priv-exec.log
+ALLOWED="freellmapi g4f magpie omniroute omniroute-shim"
+MEM_MIN=134217728      # 128MiB
+MEM_MAX=2147483648     # 2GiB
+
+# apt 装包：**允许任意包名，但拦住"装了会把这台机器搞坏"的那一类**。
+#
+# 为什么放开：用户明确要求"自主下载 pip / apt 安装的权限"。原来白名单只认
+# 8 个预批准包，于是自主循环遇到"缺个库"只能判 manual 交给人——这不是安全，
+# 是把人变成了包管理器。真正该拦的不是"新包"，是"动了它系统就起不来"。
+#
+# 拦的是三类：
+#   ① 内核 / 引导 / init：装错或升级失败直接开不了机
+#   ② libc / glibc / sudo / sshd：动态链接器和唯一入口，动它们等于自断手脚
+#   ③ 容器与虚拟化（docker/containerd/qemu）：本机 docker 组已等价 root，
+#      再让 agent 装/换 docker 就是给它 root 的另一条路
+# 其余一律放行，并**记下精确的回滚命令**（apt-get remove --purge），
+# 出事能退回去。装包本身不改仓库、不改冻结区，风险是"系统可用性"，
+# 所以这里守的是可用性，不是仓库完整性。
+PKG_DENY_RE='^(linux-.*|linux$|linux-image.*|linux-headers.*|grub.*|grub2.*|systemd|systemd-sysv|init$|initramfs-tools|libc6|libc-bin|libc6-dev|glibc-.*|sudo|openssh-server|openssh-client|sshd|docker.*|containerd.*|runc|qemu.*|kvm.*|libvirt.*)$'
+PKG_OK_RE='^[a-z0-9][a-z0-9+.-]{1,60}$'
+APT_ROLLBACK=${AGENT_STACK_HOME:-$HOME}/life/apt-rollback.log
+
+log() {
+  local line
+  line="$(date '+%F %T') [$USER] $*"
+  logger -t priv-exec "$*" 2>/dev/null || true
+  printf '%s\n' "$line" >> "$LOG" 2>/dev/null || true
+}
+
+deny() { log "DENIED: $*"; printf '拒绝：%s\n' "$*" >&2; exit 3; }
+
+ok_container() {
+  case " $ALLOWED " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  docker-ps)
+    log "docker-ps"
+    exec "$DOCKER" ps -a --format '{{.Names}}\t{{.Status}}'
+    ;;
+  docker-stats)
+    log "docker-stats"
+    exec "$DOCKER" stats --no-stream --format '{{.Name}}\t{{.MemUsage}}'
+    ;;
+  docker-inspect)
+    [ $# -eq 1 ] || deny "docker-inspect 需要恰好 1 个容器名"
+    ok_container "$1" || deny "容器不在白名单：$1"
+    log "docker-inspect $1"
+    exec "$DOCKER" inspect "$1"
+    ;;
+  docker-update-memory)
+    [ $# -eq 2 ] || deny "用法：docker-update-memory <容器> <字节>"
+    ok_container "$1" || deny "容器不在白名单：$1"
+    case "$2" in ''|*[!0-9]*) deny "内存值必须是纯数字字节数：$2" ;; esac
+    if [ "$2" -lt "$MEM_MIN" ] || [ "$2" -gt "$MEM_MAX" ]; then
+      deny "内存值越界（$MEM_MIN..$MEM_MAX）：$2"
+    fi
+    log "docker-update-memory $1 $2"
+    exec "$DOCKER" update --memory "$2" "$1"
+    ;;
+  docker-restart)
+    [ $# -eq 1 ] || deny "docker-restart 需要恰好 1 个容器名"
+    ok_container "$1" || deny "容器不在白名单：$1"
+    log "docker-restart $1"
+    exec "$DOCKER" restart "$1"
+    ;;
+  apt-install)
+    [ $# -ge 1 ] || deny "用法：apt-install <包名> [包名...]"
+    pkgs=""
+    for p in "$@"; do
+      # 包名只允许 Debian 合法字符，且不能以 - 开头（防被当成 apt 选项）
+      printf '%s' "$p" | grep -Eq "$PKG_OK_RE" || deny "包名不合法：$p"
+      printf '%s' "$p" | grep -Eq "$PKG_DENY_RE" && \
+        deny "这个包会动到系统底座（内核/glibc/init/sudo/ssh/docker），拒绝：$p"
+      pkgs="$pkgs $p"
+    done
+    pkgs="${pkgs# }"
+    log "apt-install $pkgs"
+    # **先记回滚，再动手**。装完再写就晚了：装到一半失败时没有记录可依。
+    printf '%s apt-install %s -> 回滚：apt-get remove --purge -y %s\n' \
+      "$(date '+%F %T')" "$pkgs" "$pkgs" >> "$APT_ROLLBACK" 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y \
+      --no-install-recommends $pkgs
+    ;;
+  apt-remove)
+    [ $# -ge 1 ] || deny "用法：apt-remove <包名> [包名...]"
+    for p in "$@"; do
+      printf '%s' "$p" | grep -Eq "$PKG_OK_RE" || deny "包名不合法：$p"
+    done
+    log "apt-remove $*"
+    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get remove --purge -y "$@"
+    ;;
+  apt-list)
+    # 只读：刚装了什么、还剩什么可回滚
+    log "apt-list"
+    tail -n 20 "$APT_ROLLBACK" 2>/dev/null || echo "（没有 apt 安装记录）"
+    ;;
+  *)
+    deny "未知子命令：${cmd:-（空）}"
+    ;;
+esac

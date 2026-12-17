@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 全量回归（零外部依赖）
+        run: python tests/run-local.py
+      - name: 静态检查
+        run: python scripts/lint.py
+      - name: 架构与测试纪律
+        run: python tests/test-architecture.py
+      - name: 架构自检（分层/角色/入口）
+        run: python scripts/arch-map.py --check
+      - name: 文档一致性
+        run: python scripts/docscheck.py

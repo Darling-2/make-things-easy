@@ -1,0 +1,1135 @@
+{
+  "default": "gateway",
+  "egress": "gateway",
+  "providers": {
+    "gateway": {
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:3001/v1",
+      "key_env": "GATEWAY_KEY",
+      "hermes_provider": "llmhub",
+      "priority": 100,
+      "notes": "本地 FreeLLMAPI 网关（**聚合器**，不是供应商）。背后 11 个上游：aihorde / aisense / groq / halx / keenable / kilo / nvidia / ovh / parallel / g4f-keyless / omniroute-ddgw。目录 680 个启用模型，647 个 paid=0（免费）。",
+      "upstreams": [
+        "aihorde",
+        "aisense",
+        "groq",
+        "halx",
+        "keenable",
+        "kilo",
+        "nvidia",
+        "ovh",
+        "parallel",
+        "g4f",
+        "omniroute"
+      ],
+      "models": []
+    },
+    "nous": {
+      "kind": "openai",
+      "base_url": "https://inference-api.nousresearch.com/v1",
+      "key_file": {
+        "path": "~/.hermes/shared/nous_auth.json",
+        "field": "access_token"
+      },
+      "hermes_provider": "",
+      "priority": 90,
+      "notes": "Nous Portal 免费池（:free）。2026-11-13 实测：只剩 3 个 :free 模型（upstage/solar-mini4:free、stepfun/step-3.7-flash:free、meituan/longcat-2.5:free）；旧的 poolside/reflection/ornith 已不在免费池，已从声明中移除。凭据是 Hermes 的 nous agent_key（~1h 过期，由 hermes keepalive 刷新），由部署环境中的同步脚本定期同步进本地网关的自定义端点（label=nous-portal-free, base_url=https://inference-api.nousresearch.com/v1）。",
+      "models": [
+        {
+          "id": "upstage/solar-mini4:free",
+          "family": "upstage",
+          "tier": "fast",
+          "chat": true,
+          "score": 35.0,
+          "note": "2026-11-13 实测仍在 Nous 免费池（:free）"
+        },
+        {
+          "id": "stepfun/step-3.7-flash:free",
+          "family": "stepfun",
+          "tier": "fast",
+          "chat": true,
+          "score": 40.0,
+          "note": "2026-11-13 实测仍在 Nous 免费池（:free）"
+        },
+        {
+          "id": "meituan/longcat-2.5:free",
+          "family": "meituan",
+          "tier": "fast",
+          "chat": true,
+          "score": 38.0,
+          "note": "2026-11-13 新出现在 Nous 免费池（:free）"
+        }
+      ]
+    },
+    "amd": {
+      "kind": "openai",
+      "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+      "key_env": "AMD_API_KEY",
+      "priority": 90,
+      "notes": "AMD Radeon 模型目录（15 个，10 个可 chat）。限速按模型并发算，超了 429。2026-11-02 起 hermes **不再声明 amd provider**，也不再注入 AMD_API_KEY：这些模型名在网关目录里存在，会话带 --provider llmhub 即可使用。base_url 只作来源说明，egress=gateway 时不会直连。",
+      "models": [
+        {
+          "id": "Qwen3.8-27B",
+          "family": "qwen",
+          "tier": "strong",
+          "chat": true,
+          "latency_s": 13.6
+        },
+        {
+          "id": "DeepSeek-V4-Flash",
+          "family": "deepseek",
+          "tier": "strong",
+          "chat": true,
+          "latency_s": 15.6
+        },
+        {
+          "id": "Gemma-4-31B-IT",
+          "family": "gemma",
+          "tier": "strong",
+          "chat": true,
+          "latency_s": 1.7
+        },
+        {
+          "id": "MiniCPM-V-4.7-35B-A3B",
+          "family": "minicpm",
+          "tier": "strong",
+          "chat": true,
+          "latency_s": 1.0
+        },
+        {
+          "id": "Qwen3.8-Flash-Next",
+          "family": "qwen",
+          "tier": "fast",
+          "chat": true,
+          "latency_s": 1.6
+        },
+        {
+          "id": "MiMo-V2.6-Flash",
+          "family": "mimo",
+          "tier": "fast",
+          "chat": true,
+          "latency_s": 2.3
+        },
+        {
+          "id": "MiniCPM5-2B",
+          "family": "minicpm",
+          "tier": "fast",
+          "chat": true,
+          "latency_s": 0.5
+        },
+        {
+          "id": "MiniCPM-V-4.7-1B",
+          "family": "minicpm",
+          "tier": "fast",
+          "chat": true,
+          "latency_s": 0.6
+        },
+        {
+          "id": "DeepSeek-V4.1-Flash",
+          "family": "deepseek",
+          "tier": "fast",
+          "chat": true,
+          "busy": true
+        },
+        {
+          "id": "GLM-5.3-Flash",
+          "family": "glm",
+          "tier": "fast",
+          "chat": true,
+          "busy": true
+        },
+        {
+          "id": "Clef",
+          "family": "amd",
+          "chat": false
+        },
+        {
+          "id": "d3",
+          "family": "amd",
+          "chat": false
+        },
+        {
+          "id": "d3-flash",
+          "family": "amd",
+          "chat": false
+        },
+        {
+          "id": "MinerU2.5-Pro",
+          "family": "amd",
+          "chat": false
+        },
+        {
+          "id": "OmniVoice",
+          "family": "amd",
+          "chat": false
+        }
+      ],
+      "hermes_provider": ""
+    },
+    "nvidia": {
+      "kind": "openai",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "key_env": "NVAPI_KEY",
+      "fallback": "gateway",
+      "hermes_provider": "",
+      "priority": 90,
+      "notes": "NVIDIA 模型目录（元数据/归属标签）。**不再直连**：base_url 与 NVAPI_KEY 只在 egress 为空时才有意义，而当前 egress=gateway，请求一律发往本地聚合网关。2026-11-02 复核：`nvidia/nemotron-3-ultra-550b-a55b` 等名字经网关可正常返回；未配置 NVAPI_KEY 时直连不可用。",
+      "models": [
+        {
+          "id": "nvidia/nemotron-3-ultra-550b-a55b",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "strong",
+          "score": 46.4,
+          "params_b": 550.0
+        },
+        {
+          "id": "nvidia/nemotron-4-340b-instruct",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 42.2,
+          "params_b": 340.0
+        },
+        {
+          "id": "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 41.4,
+          "params_b": 253.0
+        },
+        {
+          "id": "nvidia/nemotron-3-super-120b-a12b",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 41.0,
+          "params_b": 120.0
+        },
+        {
+          "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 41.0,
+          "params_b": 120.0
+        },
+        {
+          "id": "writer/palmyra-creative-122b",
+          "family": "palmyra",
+          "chat": true,
+          "tier": "mid",
+          "score": 39.0,
+          "params_b": 122.0
+        },
+        {
+          "id": "mistralai/mistral-large-4-1t-a52b",
+          "family": "mistral",
+          "chat": true,
+          "tier": "mid",
+          "score": 38.8,
+          "params_b": 52.0
+        },
+        {
+          "id": "nvidia/llama-3.1-nemotron-70b-instruct",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 38.1,
+          "params_b": 70.0
+        },
+        {
+          "id": "writer/palmyra-fin-70b-32k",
+          "family": "palmyra",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.6,
+          "params_b": 70.0
+        },
+        {
+          "id": "writer/palmyra-med-70b",
+          "family": "palmyra",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.6,
+          "params_b": 70.0
+        },
+        {
+          "id": "writer/palmyra-med-70b-32k",
+          "family": "palmyra",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.6,
+          "params_b": 70.0
+        },
+        {
+          "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.4,
+          "params_b": 30.0
+        },
+        {
+          "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.4,
+          "params_b": 30.0
+        },
+        {
+          "id": "nvidia/llama-3.1-nemotron-51b-instruct",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.2,
+          "params_b": 51.0
+        },
+        {
+          "id": "meta/codellama-70b",
+          "family": "llama",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.1,
+          "params_b": 70.0
+        },
+        {
+          "id": "meta/llama2-70b",
+          "family": "llama",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.1,
+          "params_b": 70.0
+        },
+        {
+          "id": "nvidia/llama3-chatqa-1.5-70b",
+          "family": "llama",
+          "chat": true,
+          "tier": "mid",
+          "score": 37.1,
+          "params_b": 70.0
+        },
+        {
+          "id": "meta/muse-glimmer-30b",
+          "family": "muse",
+          "chat": true,
+          "tier": "mid",
+          "score": 36.9,
+          "params_b": 30.0
+        },
+        {
+          "id": "openai/gpt-oss-20b",
+          "family": "gpt-oss",
+          "chat": true,
+          "tier": "mid",
+          "score": 36.8,
+          "params_b": 20.0
+        },
+        {
+          "id": "google/gemma-4-31b-it",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 35.9,
+          "params_b": 31.0
+        },
+        {
+          "id": "nvidia/nemotron-nano-3-30b-a3b",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "fast",
+          "score": 35.9,
+          "params_b": 30.0
+        },
+        {
+          "id": "google/diffusiongemma-26b-a4b-it",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 35.5,
+          "params_b": 26.0
+        },
+        {
+          "id": "ibm/granite-34b-code-instruct",
+          "family": "granite",
+          "chat": true,
+          "tier": "fast",
+          "score": 35.2,
+          "params_b": 34.0
+        },
+        {
+          "id": "mistralai/mixtral-8x22b-v0.1",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 35.1,
+          "params_b": 22.0
+        },
+        {
+          "id": "moonshotai/kimi-k2.6",
+          "family": "kimi",
+          "chat": true,
+          "tier": "fast",
+          "score": 35.1
+        },
+        {
+          "id": "mistralai/codestral-22b-instruct-v0.1",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 34.6,
+          "params_b": 22.0
+        },
+        {
+          "id": "mistralai/mistral-large",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.6
+        },
+        {
+          "id": "mistralai/mistral-large-2-instruct",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.6
+        },
+        {
+          "id": "google/gemma-3-12b-it",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.5,
+          "params_b": 12.0
+        },
+        {
+          "id": "bigcode/starcoder2-15b",
+          "family": "bigcode",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.1,
+          "params_b": 15.0
+        },
+        {
+          "id": "minimaxai/minimax-m3.1-flash",
+          "family": "minimax",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.1
+        },
+        {
+          "id": "poolside/laguna-xs-2.1",
+          "family": "poolside",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.1
+        },
+        {
+          "id": "nv-mistralai/mistral-nemo-12b-instruct",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 33.0,
+          "params_b": 12.0
+        },
+        {
+          "id": "stepfun-ai/step-5-preview",
+          "family": "step",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.6
+        },
+        {
+          "id": "z-ai/glm-5.3-flash",
+          "family": "glm",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.6
+        },
+        {
+          "id": "deepseek-ai/deepseek-v4.1-flash",
+          "family": "deepseek",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.1
+        },
+        {
+          "id": "google/codegemma-1.1-7b",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.1,
+          "params_b": 7.0
+        },
+        {
+          "id": "google/codegemma-7b",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.1,
+          "params_b": 7.0
+        },
+        {
+          "id": "nvidia/nemotron-3.5-bolt-e4b",
+          "family": "nemotron",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.1,
+          "params_b": 4.0
+        },
+        {
+          "id": "deepseek-ai/deepseek-coder-6.7b-instruct",
+          "family": "deepseek",
+          "chat": true,
+          "tier": "fast",
+          "score": 32.0,
+          "params_b": 6.7
+        },
+        {
+          "id": "nvidia/mistral-nemo-minitron-8b-8k-instruct",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.9,
+          "params_b": 8.0
+        },
+        {
+          "id": "microsoft/phi-3.5-moe-instruct",
+          "family": "phi",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.6
+        },
+        {
+          "id": "mistralai/mistral-7b-instruct-v0.3",
+          "family": "mistral",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.6,
+          "params_b": 7.0
+        },
+        {
+          "id": "ibm/granite-3.0-8b-instruct",
+          "family": "granite",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.4,
+          "params_b": 8.0
+        },
+        {
+          "id": "ibm/granite-8b-code-instruct",
+          "family": "granite",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.4,
+          "params_b": 8.0
+        },
+        {
+          "id": "nvidia/cosmos-reason2-8b",
+          "family": "nvidia",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.4,
+          "params_b": 8.0
+        },
+        {
+          "id": "01-ai/yi-large",
+          "family": "yi",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.1
+        },
+        {
+          "id": "ai21labs/jamba-1.5-large-instruct",
+          "family": "jamba",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.1
+        },
+        {
+          "id": "aisingapore/sea-lion-7b-instruct",
+          "family": "sea-lion",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.1,
+          "params_b": 7.0
+        },
+        {
+          "id": "databricks/dbrx-instruct",
+          "family": "dbrx",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.1
+        },
+        {
+          "id": "zyphra/zamba2-7b-instruct",
+          "family": "zamba",
+          "chat": true,
+          "tier": "fast",
+          "score": 31.1,
+          "params_b": 7.0
+        },
+        {
+          "id": "google/gemma-3-4b-it",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 30.6,
+          "params_b": 4.0
+        },
+        {
+          "id": "nvidia/riva-translate-4b-instruct",
+          "family": "riva",
+          "chat": true,
+          "tier": "fast",
+          "score": 29.6,
+          "params_b": 4.0
+        },
+        {
+          "id": "nvidia/riva-translate-4b-instruct-v2",
+          "family": "riva",
+          "chat": true,
+          "tier": "fast",
+          "score": 29.6,
+          "params_b": 4.0
+        },
+        {
+          "id": "ibm/granite-3.0-3b-a800m-instruct",
+          "family": "granite",
+          "chat": true,
+          "tier": "fast",
+          "score": 28.9,
+          "params_b": 3.0
+        },
+        {
+          "id": "google/gemma-2b",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 28.8,
+          "params_b": 2.0
+        },
+        {
+          "id": "google/recurrentgemma-2b",
+          "family": "gemma",
+          "chat": true,
+          "tier": "fast",
+          "score": 28.8,
+          "params_b": 2.0
+        },
+        {
+          "id": "adept/fuyu-8b",
+          "family": "adept",
+          "chat": false,
+          "kind": "vision"
+        },
+        {
+          "id": "google/deplot",
+          "family": "google",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "meta/llama-3.2-11b-vision-instruct",
+          "family": "llama",
+          "chat": false,
+          "kind": "vision"
+        },
+        {
+          "id": "meta/llama-3.2-90b-vision-instruct",
+          "family": "llama",
+          "chat": false,
+          "kind": "vision"
+        },
+        {
+          "id": "meta/llama-guard-4-12b",
+          "family": "llama",
+          "chat": false,
+          "kind": "guard"
+        },
+        {
+          "id": "microsoft/kosmos-2",
+          "family": "microsoft",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "microsoft/phi-3-vision-128k-instruct",
+          "family": "phi",
+          "chat": false,
+          "kind": "vision"
+        },
+        {
+          "id": "nvidia/ai-synthetic-video-detector",
+          "family": "nvidia",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "nvidia/embed-qa-4",
+          "family": "nvidia",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/ising-calibration-1.5-31b",
+          "family": "nvidia",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "nvidia/llama-3.1-nemoguard-8b-content-safety",
+          "family": "llama",
+          "chat": false,
+          "kind": "guard"
+        },
+        {
+          "id": "nvidia/llama-3.1-nemoguard-8b-topic-control",
+          "family": "llama",
+          "chat": false,
+          "kind": "guard"
+        },
+        {
+          "id": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "guard"
+        },
+        {
+          "id": "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+          "family": "llama",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/llama-3.2-nv-embedqa-1b-v1",
+          "family": "llama",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/llama-nemotron-embed-vl-1b-v2",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/nemotron-3-embed-1b",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/nemotron-3.5-content-safety",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "guard"
+        },
+        {
+          "id": "nvidia/nemotron-3.5-embed-1b",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/nemotron-3.5-embed-8b",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/nemotron-4-340b-reward",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "nvidia/nemotron-parse",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "nvidia/nemotron-parse-2.0",
+          "family": "nemotron",
+          "chat": false,
+          "kind": "parse"
+        },
+        {
+          "id": "nvidia/neva-22b",
+          "family": "nvidia",
+          "chat": false,
+          "kind": "vision"
+        },
+        {
+          "id": "nvidia/nv-embedqa-mistral-7b-v2",
+          "family": "mistral",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/nvclip",
+          "family": "nvidia",
+          "chat": false,
+          "kind": "embedding"
+        },
+        {
+          "id": "nvidia/vila",
+          "family": "nvidia",
+          "chat": false,
+          "kind": "vision"
+        },
+        {
+          "id": "snowflake/arctic-embed-l",
+          "family": "snowflake",
+          "chat": false,
+          "kind": "embedding"
+        }
+      ]
+    },
+    "g4f": {
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "keyless": true,
+      "hermes_provider": "",
+      "dynamic": true,
+      "priority": 10,
+      "models": [],
+      "notes": "本地 g4f（gpt4free）反代，:8080，**不需要密钥**（实测 /v1/models 直接 200）。把一批抓取型上游包成 OpenAI 接口。模型名与网关大量重叠（272 个里 201 个同名），所以**按名字永远不选它**（priority 最低 + 不声明模型），只能靠显式 `provider='g4f'` 走到。定位是**兜底**：网关整个挂掉时还有东西可用。可靠性明显低于网关，不要当主力——它返回 HTML 垃圾/空正文的比例比网关高得多。",
+      "probe": {
+        "timeout": 30,
+        "prompt": "只回复两个字：正常"
+      }
+    },
+    "magpie": {
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:3425/v1",
+      "key_env": "MAGPIE_KEY",
+      "hermes_provider": "",
+      "dynamic": true,
+      "direct": true,
+      "role": "provider",
+      "priority": 20,
+      "models": [
+        {
+          "id": "freellmapi/auto:executor",
+          "family": "magpie",
+          "tier": "strong",
+          "chat": true,
+          "score": 51.0,
+          "role_routed": true,
+          "free": true,
+          "ctx": 131072,
+          "note": "magpie 角色路由伪模型：底层模型由 magpie 自己挑（主供入口）"
+        },
+        {
+          "id": "freellmapi/auto:planner",
+          "family": "magpie",
+          "tier": "strong",
+          "chat": true,
+          "score": 50.8,
+          "role_routed": true,
+          "free": true,
+          "ctx": 131072,
+          "note": "同上，planner 位"
+        },
+        {
+          "id": "freellmapi/auto:reviewer",
+          "family": "magpie",
+          "tier": "strong",
+          "chat": true,
+          "score": 50.6,
+          "role_routed": true,
+          "free": true,
+          "ctx": 131072,
+          "note": "同上，reviewer 位"
+        }
+      ],
+      "notes": "本地 magpie 网关（ghcr.io/yetone/magpie），:3425，`Authorization: Bearer <MAGPIE_KEY>`。**当前配置将 magpie 作为主要模型供应商**（原 role=manager 故意不进排序表的设计作废）。它暴露 3 个角色路由伪模型 `auto:executor/planner/reviewer`（这些伪模型本体是 llmhub 目录的，magpie 代理之），底层模型由 magpie 的路由规则挑。`direct: true`：伪模型名只存在于 magpie，不能被 egress 重定向到 llmhub（否则 404）。跨家族盲审时 exclude_family=magpie 会把三个伪模型一起排除、落到真实模型——第二裁判的多样性保留。hermes 会话仍走 llmhub（没有 hermes_provider）；free_only 照常生效（伪模型 free:true）。上游接入全用官方机制：OpenRouter 预设 + 只暴露 :free + auto-include + refresh-every + routing=free（见部署环境中的接入脚本与 Magpie 文档）。",
+      "probe": {
+        "timeout": 25,
+        "prompt": "只回复两个字：正常"
+      }
+    },
+    "openrouter": {
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:3425/v1",
+      "key_env": "MAGPIE_KEY",
+      "hermes_provider": "",
+      "direct": true,
+      "priority": 90,
+      "models": [
+        {
+          "id": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+          "family": "nemotron",
+          "tier": "strong",
+          "chat": true,
+          "score": 47.0,
+          "free": true,
+          "ctx": 1000000,
+          "note": "与 llmhub 的 nvidia 副本同底座；OpenRouter 独立 50 次/天额度"
+        },
+        {
+          "id": "openrouter/nvidia/nemotron-3.5-lightning:free",
+          "family": "nemotron",
+          "tier": "strong",
+          "chat": true,
+          "score": 46.5,
+          "free": true,
+          "ctx": 1000000
+        },
+        {
+          "id": "openrouter/nvidia/nemotron-3.5-super-vl:free",
+          "family": "nemotron",
+          "tier": "strong",
+          "chat": true,
+          "score": 45.0,
+          "free": true,
+          "ctx": 1000000,
+          "note": "视觉语言"
+        },
+        {
+          "id": "openrouter/dots-studio/dots-3-note-preview:free",
+          "family": "dots",
+          "tier": "strong",
+          "chat": true,
+          "score": 44.0,
+          "free": true,
+          "ctx": 512000
+        },
+        {
+          "id": "openrouter/google/gemma-4-31b-it:free",
+          "family": "gemma",
+          "tier": "fast",
+          "chat": true,
+          "score": 42.0,
+          "free": true,
+          "ctx": 262144
+        },
+        {
+          "id": "openrouter/google/gemma-4-26b-a4b-it:free",
+          "family": "gemma",
+          "tier": "fast",
+          "chat": true,
+          "score": 41.0,
+          "free": true,
+          "ctx": 262144
+        },
+        {
+          "id": "openrouter/recursive/flint-v1.0:free",
+          "family": "flint",
+          "tier": "fast",
+          "chat": true,
+          "score": 40.0,
+          "free": true,
+          "ctx": 262144
+        },
+        {
+          "id": "openrouter/xingchen-agi/xing4.0-29b-a4b:free",
+          "family": "xingchen",
+          "tier": "fast",
+          "chat": true,
+          "score": 39.5,
+          "free": true,
+          "ctx": 262144
+        },
+        {
+          "id": "openrouter/cohere/north-mini-code:free",
+          "family": "cohere",
+          "tier": "fast",
+          "chat": true,
+          "score": 39.0,
+          "free": true,
+          "ctx": 256000,
+          "note": "代码向"
+        },
+        {
+          "id": "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+          "family": "nemotron",
+          "tier": "fast",
+          "chat": true,
+          "score": 38.0,
+          "free": true,
+          "ctx": 256000,
+          "note": "推理型"
+        },
+        {
+          "id": "openrouter/liquid/lfm-2.5-2.6b:free",
+          "family": "liquid",
+          "tier": "fast",
+          "chat": true,
+          "score": 35.0,
+          "free": true,
+          "ctx": 65536,
+          "note": "2.6B 小模型，末位兜底"
+        }
+      ],
+      "notes": "OpenRouter 免费层，**经 magpie 官方机制接入**（2026-11-06）：预设 provider add + 只暴露 :free + auto-include + refresh-every 1d + routing=free（免费优先）。key（OPENROUTER_API_KEY）在 stack.env 备份、在 magpie 的 providers.json 生效。免费额度 20 RPM / 50 请求/天（rateplan.json 的 openrouter 条目对 label 层生效——这些调用是真出网到 OpenRouter 的，出口硬闸照常拦）。与 llmhub 同底座模型同 group（group_of 已剥 openrouter/ 前缀），冷却/家族判断跨供应商一致。"
+    },
+    "llm7": {
+      "kind": "openai",
+      "base_url": "https://api.llm7.io/v1",
+      "keyless": true,
+      "direct": true,
+      "priority": 85,
+      "models": [
+        {
+          "id": "DeepSeek-V4-Flash-0731",
+          "family": "deepseek",
+          "tier": "fast",
+          "chat": true,
+          "score": 38.0,
+          "free": true,
+          "note": "LLM7 免 key 层；实测 503 频繁，末位兜底"
+        },
+        {
+          "id": "GLM-5.3-Flash",
+          "family": "glm",
+          "tier": "fast",
+          "chat": true,
+          "score": 37.0,
+          "free": true
+        }
+      ],
+      "notes": "LLM7.io 免 key 免费层（无需卡、无需翻墙）：官方口径 100K tokens/天、250 请求/时、60 RPM。**定位：末位兜底**——网关和 magpie 全冷却时还有东西可试，失败由冷却机制兜住，不参与正常选型（score 压在 38 以下）。要放宽就注册拿 token 填 LLM7_TOKEN（本条目暂未声明 key_env，keyless 即用）。"
+    },
+    "groq": {
+      "kind": "openai",
+      "base_url": "https://api.groq.com/openai/v1",
+      "key_env": "GROQ_API_KEY",
+      "direct": true,
+      "priority": 90,
+      "models": [
+        {
+          "id": "llama-3.3-70b-versatile",
+          "family": "llama",
+          "tier": "strong",
+          "chat": true,
+          "score": 44.0,
+          "free": true,
+          "note": "以控制台实际可列为准，配 key 后跑 catalog 校正"
+        },
+        {
+          "id": "gpt-oss-120b",
+          "family": "gpt-oss",
+          "tier": "strong",
+          "chat": true,
+          "score": 46.0,
+          "free": true
+        },
+        {
+          "id": "llama-3.1-8b-instant",
+          "family": "llama",
+          "tier": "fast",
+          "chat": true,
+          "score": 36.0,
+          "free": true
+        }
+      ],
+      "notes": "Groq 官方免费层（~30 RPM / ~1000 请求/天 / 8K TPM，rateplan.json 有同规则条目）。**注册即活**：去 console.groq.com 拿 key → `echo 'GROQ_API_KEY=gsk_...' >> config/private/secrets.env` → 重启即进候选。320+ tok/s 全场最快，适合高频小任务。allow_paid 缺省 false：Groq 的付费模型（如 openai/gpt-oss-120b 挂牌版）被硬闸拦住，只有 free:true 的进候选。",
+      "fallback": "gateway"
+    },
+    "mistral": {
+      "kind": "openai",
+      "base_url": "https://api.mistral.ai/v1",
+      "key_env": "MISTRAL_API_KEY",
+      "direct": true,
+      "priority": 90,
+      "models": [
+        {
+          "id": "mistral-small-latest",
+          "family": "mistral",
+          "tier": "strong",
+          "chat": true,
+          "score": 43.0,
+          "free": true,
+          "note": "Experiment 免费层可用（1 RPS/key 全模型共享）"
+        },
+        {
+          "id": "codestral-latest",
+          "family": "codestral",
+          "tier": "strong",
+          "chat": true,
+          "score": 44.0,
+          "free": true,
+          "note": "代码向"
+        },
+        {
+          "id": "mistral-large-latest",
+          "family": "mistral",
+          "tier": "strong",
+          "chat": true,
+          "score": 45.0,
+          "free": true
+        }
+      ],
+      "notes": "Mistral La Plateforme Experiment 免费层（~10 亿 tokens/月池，429 少限制宽）。**注册即活**：console.mistral.ai 拿 key（需同意数据用于训练）→ stack.env 加 MISTRAL_API_KEY。"
+    },
+    "siliconflow": {
+      "kind": "openai",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "key_env": "SILICONFLOW_API_KEY",
+      "direct": true,
+      "priority": 90,
+      "models": [
+        {
+          "id": "Qwen/Qwen2.5-7B-Instruct",
+          "family": "qwen",
+          "tier": "fast",
+          "chat": true,
+          "score": 36.0,
+          "free": true,
+          "note": "永久免费档（L0）；全清单以控制台为准"
+        },
+        {
+          "id": "THUDM/glm-4-9b-chat",
+          "family": "glm",
+          "tier": "fast",
+          "chat": true,
+          "score": 36.0,
+          "free": true
+        },
+        {
+          "id": "deepseek-ai/DeepSeek-V3",
+          "family": "deepseek",
+          "tier": "strong",
+          "chat": true,
+          "score": 44.0,
+          "free": false,
+          "note": "收费示例——allow_paid 未开，硬闸会拦；只作占位说明"
+        }
+      ],
+      "notes": "硅基流动国内免费模型最多的平台（需手机号实名）。**注册即活**：siliconflow.cn 拿 key → stack.env 加 SILICONFLOW_API_KEY。"
+    },
+    "zhipu": {
+      "kind": "openai",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "key_env": "ZHIPU_API_KEY",
+      "direct": true,
+      "priority": 90,
+      "models": [
+        {
+          "id": "GLM-4-Flash-250414",
+          "family": "glm",
+          "tier": "fast",
+          "chat": true,
+          "score": 40.0,
+          "free": true,
+          "note": "长期免费，128K 上下文，支持工具调用"
+        },
+        {
+          "id": "GLM-4V-Flash",
+          "family": "glm",
+          "tier": "fast",
+          "chat": true,
+          "score": 38.0,
+          "free": true,
+          "note": "视觉免费档"
+        }
+      ],
+      "notes": "智谱 GLM-Flash 免费档（国内直连、质量上乘）。**注册即活**：open.bigmodel.cn 拿 key → stack.env 加 ZHIPU_API_KEY。z.ai 的 GLM Coding Plan 用户可直接用 magpie 的 Z.ai/智谱预设接入（见 docs/MAGPIE.md）。"
+    }
+  }
+}

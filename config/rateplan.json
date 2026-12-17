@@ -1,0 +1,157 @@
+{
+  "providers": {
+    "gateway": {
+      "source": "本地 llmhub（FreeLLMAPI 聚合器，:3001）",
+      "rpm": null,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "notes": "聚合器本体：背后 11 个上游的额度在各自上游头上，llmhub 自己没有公开的聚合限额。这里不设限——对全部流量设一个假上限只会误伤。上游里查得到官方数的（groq/nvidia 等）单独建条目。"
+    },
+    "nvidia": {
+      "source": "https://forums.developer.nvidia.com/t/request-more-4-000-credits-option-on-build-nvidia.com/344567（试用档改按模型限速的公告脉络）+ 社区实测口径",
+      "rpm": 40,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "retry_after": true,
+      "notes": "NIM 试用档 ~40 RPM（社区口径；官方 2025-09 起取消统一的 1000 credits，改按模型限速，无静态总表）。观测先验 supply.PROVIDER_PRIOR_SPACING['nvidia']=1.5s 与此一致（60/40）。｜scope=model（每模型独立）",
+      "scope": "model"
+    },
+    "amd": {
+      "source": "providers.json 的 amd 条目（按模型并发上限，超了 429）",
+      "rpm": null,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "notes": "限速形态是'按模型并发上限'而不是次数窗口——次数闸对它无效，撞了 429 换模型比等同一个有效（providers.json 里的既定结论）。等官方给出可引用的并发数再补。｜scope=model（每模型独立）",
+      "scope": "model"
+    },
+    "nous": {
+      "source": "https://inference-api.nousresearch.com（未公布免费层限额表）",
+      "rpm": null,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "notes": "Nous Portal 只有 6 个 :free 模型，未公布免费层 RPM/RPD。观测节奏归 supply.py 学。"
+    },
+    "g4f": {
+      "source": "g4f 反代（:8080，抓取路由，无官方额度概念）",
+      "rpm": null,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "notes": "抓取型反代：上游是各网站匿名额度，规则不可声明。429 抖动由冷却阶梯+supply 观测兜底。"
+    },
+    "magpie": {
+      "source": "本地 magpie（ghcr.io/yetone/magpie，:3425，主供入口）",
+      "rpm": null,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "notes": "2026-11-06 起是主要模型供应商（role=provider，auto:executor/planner/reviewer 置顶候选）。本机回环不设限——它背后上游的真实额度由 magpie 自己的 quotas 机制管（/v1/magpie/quotas，当前未配置）；上游是 freellmapi（自动发现）+ OpenRouter 免费层（官方 CLI 接入）。"
+    },
+    "groq": {
+      "source": "https://console.groq.com/docs/rate-limits（官方已取消静态表，按账号在控制台看；数字为第三方实测口径 benchlm.ai/free-tier/groq）",
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 8000,
+      "tpd": null,
+      "daily_reset": "utc",
+      "retry_after": true,
+      "notes": "免费层 ~30 RPM / ~1000 RPD / 8K TPM（gpt-oss-120b 等；每模型限额不同，这里是保守公共值）。全场速度最快（320+ tok/s），适合高频小任务。｜2026 复核：官方已取消静态表按账号控制台看，社区口径日上限收紧中；gpt-oss-120b 为池内主力，其 429 冷却走 RPD 感知（1000/天，utc 重置）。｜scope=model（每模型独立）",
+      "scope": "model"
+    },
+    "openrouter": {
+      "source": "https://openrouter.ai/docs/api_reference/limits（官方）",
+      "rpm": 20,
+      "rpd": 50,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "utc",
+      "retry_after": true,
+      "models": {
+        "openrouter/free": {
+          "rpm": 20,
+          "rpd": 50
+        }
+      },
+      "notes": "免费层 :free 模型 20 RPM / 50 RPD；一次性充值 $10 解锁 1000 RPD（本机未充值口径，按 50 计）。经 kilo 标签的 openrouter/free 条目消费——429 见底时走 RPD 感知冷却到 UTC 重置，别再分钟级反复撞。｜scope=model（每模型独立）",
+      "scope": "model"
+    },
+    "mistral": {
+      "source": "https://docs.mistral.ai/admin/billing-usage/usage-limits（官方）+ 社区实测",
+      "rpm": 60,
+      "rpd": 2000,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "utc",
+      "retry_after": false,
+      "notes": "官方免费层 ~1 RPS（=60 RPM）/2000 RPD，按组织计。本机 mistral 走 ovh/ddgw 社区中继非官方直连——数字作 label 层压位参考，实际节奏仍由 supply.py 学。｜scope=shared（全厂商共用池）",
+      "scope": "shared"
+    },
+    "cohere": {
+      "source": "https://cohere.com（trial key：1000 次/月，20 chat RPM，仅非商业）",
+      "rpm": 20,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "utc",
+      "notes": "trial key 20 RPM；月度 1000 次折算不出可靠的'每日'口径，不设 rpd。256K 上下文，适合 RAG 原型。"
+    },
+    "google": {
+      "source": "https://aistudio.google.com/docs/rate-limits（官方已不公布统一表，按项目在控制台看）",
+      "rpm": 10,
+      "rpd": 200,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "utc",
+      "notes": "免费 tier 已知区间 5-15 RPM / 20-1500 RPD（波动频繁），这里取保守中值。配额按 project 计。太平洋时间 0 点重置（≈UTC 8 点，按 utc 近似会早拦最多 8 小时——保守方向，可接受）。"
+    },
+    "modelscope": {
+      "source": "https://modelscope.cn（魔搭 API 免费额度说明：总 2000 次/天，单模型 200-500 次/天）",
+      "rpm": null,
+      "rpd": 400,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "local",
+      "notes": "总账 2000/天但单模型只有 200-500/天；标签层按单模型保守值 400 写。按北京时间（local）重置。官方明示不保证速率、勿用于生产。"
+    },
+    "cloudflare": {
+      "source": "https://developers.cloudflare.com/workers-ai/platform/pricing",
+      "rpm": null,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "utc",
+      "notes": "按 10000 Neurons/天计费而不是请求数，次数闸表达不了（Neuron 折算依模型而异）。免费层留给轻量任务；上下文普遍 2K-8K。"
+    },
+    "llm7": {
+      "source": "https://llm7.io（官方口径：100K tokens/天、250 请求/时、60 RPM；2026-11-06 实测 /models 可用但 chat 端 503 频繁）",
+      "rpm": 60,
+      "rpd": 6000,
+      "tpm": null,
+      "tpd": 100000,
+      "daily_reset": "utc",
+      "notes": "免 key 免费层（250 请求/时折算 rpd 上限 6000 保守值）。定位末位兜底，放最低档；要放宽注册拿 token。"
+    },
+    "siliconflow": {
+      "source": "https://api-docs.siliconflow.cn/docs/userguide/faqs/rate-limit-and-upgradation",
+      "rpm": 1000,
+      "rpd": null,
+      "tpm": 50000,
+      "tpd": null,
+      "daily_reset": "local",
+      "notes": "L0（月消费 <¥50）免费模型：聊天类 RPM 1000-10000 / TPM 5万-500万（按模型），取保守下限。按北京时间重置。免费清单随平台变，配 key 后校正。"
+    },
+    "zhipu": {
+      "source": "https://docs.bigmodel.cn/cn/api/rate-limit",
+      "rpm": 60,
+      "rpd": null,
+      "tpm": null,
+      "tpd": null,
+      "daily_reset": "local",
+      "notes": "GLM-Flash 免费档并发按模型独立（社区经验免费版并发 ~200 以内安全），次数无官方静态表——保守 rpm 60 起步，配 key 后按控制台校正。按北京时间重置。"
+    }
+  }
+}

@@ -1,0 +1,122 @@
+# 发布目录清单
+
+## 收录
+
+- 当前 Pi 工作树的核心 Python 包、角色、技能、插件、hooks、dashboard 静态界面、CLI/运维脚本和 Linux 服务模板。
+- 与源码配套的离线测试（排除了 live probes、端到端实时 Agent loop、外部模型冒烟脚本及个人研究测试/数据）。
+- 通用 `config/stack.env.example`，只含变量名和空值/回环地址。
+- 为公开发布新写的中文 README、入门运行说明、架构图、审计清单、路线图和安全指南。
+- 6.54.0 增补：`AGENTS.md`（冷启动 AI 入口）、`SECURITY.md`、`CODE_OF_CONDUCT.md`、
+  `.github` 的 PR/Issue 模板、`docs/TESTING-INVENTORY.md`、`docs/PROJECT-MAP.md`、
+  外部 Hermes 接入指南，以及 Quad 跨父级依赖/交付回执相关代码与测试。
+- 6.55.0 增补：统一执行壳（`agents/shell.py`：默认 CLI，壳内可换 agent/API）、
+  默认 API agent（`agents/drivers/api_agent.py`）、可插拔执行后端
+  （`agents/drivers/` + `config/agents.example.json`）、系统自有转录
+  （`store/transcripts.py`）、HTTP 接口（`scripts/agent-gateway.py`）、
+  系统外信箱助手（`scripts/agent-inbox.py`）、跨平台沙箱策略
+  （`core/sandbox_policy.py`），以及 `docs/AGENT-ADAPTER.md`、
+  `docs/RUNTIME-ADAPTER.md` 与对应单测。
+- 6.56.0 增补：项目级单工作区 + 写集并行（`flow/workspace.py`）、每层探索+执行、
+  父级集成交付、C2/E1 分关、C4 改为宏观决策、根节点 F1 交付前终审、动态 Unit
+  预算/深度，以及对应的 Quad 回归与文档更新。
+- 6.57.0 增补：C1/C4 拆分契约（`flow/quad_decomposition.py`）——C1 未知项→
+  explorer、purpose/deliverable、并行/串行理由；C4 children + aspects 项目解剖
+  覆盖矩阵、孤儿分支与验收责任检查；子单元 contract 随树传递；拆错先退回
+  重规划。新增 `tests/unit/test_quad_decomposition.py`。
+- 6.58.0 加固：C1/C4 输入归一化与上限（task/children/aspects 数量、字段长度）、
+  每个 task 的 write_set/deliverable 必须落盘、依赖引用/重名/自依赖/兄弟环预检、
+  损坏 plan/decision 自动重建、已创建子树恢复等待、执行后禁止再拆；`tree_view`
+  暴露 `child_contract`，新增 plan/decision 损坏与子树恢复事件。
+- 6.61.0 优化：C1 规划附项目工作区清单；`verify_timeout_s`（60..1200）可声明；
+  聚合 manifest 按路径去重并写 `task_runs` 审计摘要；调度器对退役依赖/子节点
+  fail-closed；F1 终审排除退役/被替代 Unit；`_preorder` 改显式栈支持深树。
+
+## 排除
+
+- `.git` 历史、`.venv`、缓存、数据库、模型/Provider 实际配置、`stack.env`、运行目录、Topic、日志、真实交付物和本机 profile。
+- 私人研究与自主提案、历史架构归档、草稿截图、Pi 机器文档、个人模型管理/密钥查看脚本、桌面 Bot 服务、live 探针。
+- Pi 工作树中未跟踪的个人研究提案文件。
+
+## 发布副本中的通用化改动
+
+- 将 `scripts/system_status.py` 的 Topic 根目录改为读取 `AGENT_STACK_TOPICS` 或 `AGENT_STACK_HOME`，否则按用户 home 推导。
+- 将日报 Dashboard URL 改为 `AGENT_STACK_DASHBOARD_URL`，默认使用 loopback。
+- 移除公开 installer 从个人相邻 FreeLLM 数据库读取网关密钥的行为，只允许显式环境/本机安全配置。
+- 在保留源码副本中，将 systemd home 路径改为 `%h`，移除测试/技能文档里的个人路径和桌面认证信息。
+- 新建 `.gitignore`，覆盖本机凭据、运行数据、状态库、日志和 Python 缓存。
+
+## 验证边界
+
+2026-12-11（6.56.0）本地 Windows 环境已跑通：`test_quad_unit.py` 44 项、
+`test_quad_escalation.py` 43 项、`test_unit_tasks.py`、`test-unit-gate.py` 50 项、
+`test_console_api.py` 123 项、`test_delivery_close.py` 12 项、`test_quad_cross_deps.py`，
+以及 lint/docscheck/arch-map。这些用例覆盖共享项目工作区、写集不相交并行、
+每层探索+执行与父级集成、C2/E1 分关、C4/F1、动态预算/深度和检查者开关；
+bwrap、真实 git worktree 与 Linux 全量回归仍以 Pi/Linux 为准。
+
+2026-12-11（6.57.0）本地 Windows 环境已跑通：`test_quad_unit.py` 46 项、
+`test_quad_decomposition.py` 11 项、`test_quad_escalation.py` 43 项、
+`test_unit_tasks.py`、`test_console_api.py`，以及 lint/docscheck/arch-map/
+`test-architecture.py`。新增覆盖 C4 结构不完整退回重规划、C4 语义拒绝留在宏观
+规划重拆、子单元 contract 传参、C1 并行/串行理由与未知项映射；Windows 上
+`fcntl` 相关用例仍按既有边界跳过/报错，Linux 全量回归以 Pi 为准。
+
+2026-12-11（6.58.0）本地 Windows 环境已跑通：`test_quad_unit.py` 52 项、
+`test_quad_decomposition.py` 19 项、`test_quad_escalation.py` 43 项、
+`test_unit_tasks.py`、`test_console_api.py`、`test_external_projection.py`、
+`test_delivery_close.py`、`test_delivery_dispatch.py`、`test_migration_b0b.py`，
+以及 lint/docscheck/arch-map/`test-architecture.py`。新增覆盖损坏 C4 决策重建、
+未知依赖退回重规划、已创建子树恢复等待、执行后禁止再拆、旧版无 schema 计划
+兼容、非法命令/依赖/并行度与 task 上限。Windows 上 `fcntl` 相关用例仍按既有
+边界跳过/报错，Linux 全量回归以 Pi 为准。
+
+2026-12-11（6.61.0）本地 Windows 环境已跑通：`test_quad_unit.py` 55 项、
+`test_quad_decomposition.py` 20 项、`test_quad_escalation.py` 43 项、
+`test_unit_tasks.py` 7 项、`test_console_api.py`、`test_depth_gate.py`、
+`test_external_projection.py`、`test_delivery_close.py`、`test_delivery_dispatch.py`、
+`test_migration_b0b.py`，以及 lint/docscheck/arch-map/`test-architecture.py`。
+新增覆盖 C1 工作区清单、验收超时归一化、聚合 manifest 去重、task_runs 审计、
+退役依赖/子节点调度失败、F1 退役过滤与深树遍历。Windows 上 `fcntl` 相关用例
+仍按既有边界跳过/报错，Linux 全量回归以 Pi 为准。
+
+2026-12-11（6.55.0）本地 Windows 环境已跑通新增单测：`test_agent_drivers.py`、
+`test_agent_gateway.py`、`test_transcripts.py`、`test_execution_adapter.py`，
+以及 6.54.0 的 `test_delivery_outbox.py`、`test_delivery_dispatch.py`、
+`test_external_projection.py`、`test_child_context_budget.py`、
+`test_topic_tag_callback.py`、`test_quad_cross_deps.py` 和既有的版本单一事实源
+与指标测试。
+这些测试覆盖回执幂等/退避/确认、Quad 关单收口与真实产物收集、外部拓扑投影、
+父级上下文预算、跨父级依赖与隐式等待环；它们**不等于** Pi/Linux 上的全量回归，
+也不替代真实 Hermes/Gateway 联调。
+
+6.52.3 发布副本的公开记录是 **141 通过 / 14 失败 / 0 跳过**（11-26 清单，
+未随 6.53.1/6.54.0 更新）。失败原因包括发布时排除的本机配置/退役文件/旧架构
+文档/迁移 fixture，以及需要处理的深层旧流程交付传播、Quad 最终验收和过期
+checker 测试替身。6.54.0 已补齐 `tests/fixtures/old-topic`、架构文档单测清单、
+外部工具测试的新工具集合，并修正发布副本的合影例外清单；这些是发布边界修复，
+不等同 Linux 全量复跑。当前 GitHub CI 配置会运行全量测试，因此在 Linux 上复跑并
+解决或正式分类剩余失败前，不应把 CI 状态描述为通过。
+
+发布副本已清理 `__pycache__`/`.pyc`/`.localtest`（6.54.0）。但真实配置没有
+纳入包，不能声称解压后开箱即连模型；部署仍须在目标机器配置并验证。
+
+这是一份源码完整度较高、配置脱敏的审阅/开发包，不是已经通过公开 CI 的
+稳定发行版，也不是解压即运行的发行包。
+
+## 最终脱敏整理（2026-12-17）
+
+- 移除 `tests/functest.sh` 中硬编码的网关密钥，改为从环境变量或
+  `config/private/secrets.env` / `config/stack.env` 读取；同时移除已不在发布包内的
+  `keys-view.py` 检查项。
+- 移除 `bin/agent-stack` / `scripts/agent-dashboard.py` 的默认 magpie 口令，
+  改为未配置时留空；`doctor` 不再默认读取个人目录下的 FreeLLMAPI 数据库，
+  仅在显式设置 `FREELLMAPI_DB` 时显示上游明细。
+- 移除 `.github/FUNDING.yml` 中的个人 GitHub 账号，改为占位模板。
+- 清理文档、配置、测试与脚本中的个人路径、个人用户名、内网 IP 与个人设备标识；
+  `docs/PROJECT-MAP.md` 重写为不含本机路径的仓库地图。
+- `config/stack.env.example` 补全核心网关、控制台、直连供应商与消息平台的全部
+  占位键名，真实值统一放 `config/private/secrets.env`（目录 700 / 文件 600，已忽略）。
+- 清理全部 `__pycache__` 与 `.pyc`；修正 systemd 模板中失效的架构文档链接。
+- 提交前仍应执行 `docs/SECURITY_AND_GITHUB_ZH.md` 的上传前检查，并在目标 GitHub
+  仓库确认最终提交、Actions 日志与 Git 历史中没有敏感值。
+

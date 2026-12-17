@@ -1,0 +1,44 @@
+[Unit]
+Description=agent-stack v3 流程驱动（按角色/模块组织的控制面；与 agent-conductor 二选一）
+Documentation=file://%h/agent-stack/docs/ARCHITECTURE_ZH.md
+# **不要和 agent-conductor 同时启用**：两个循环会抢同一批 topic
+# （都读 ~/topics/*/meta.json），表现为同一个 topic 被两个进程各推一步、
+# 阶段来回跳、返工计数被对方拨快。
+#
+# 这条注释**拦不住任何东西**，所以真正的互斥在内核：`scripts/flow.py run --loop`
+# 起来第一件事是认领 `~/life/loop.lease`（flock），拿不到就退 0。两个都误启用
+# 时结果是"该开车的那个照常跑，另一个自行退出"，而不是并行踩脚。
+# 切换用 `agent-stack switch <flow|legacy>`（原子地 enable/disable + start/stop）。
+After=hermes-gateway.service
+# 推进器要调模型，网关没起来就先别起（与 agent-conductor 同一理由）。
+# 重启风暴保护：10 分钟内最多 5 次。
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-stack
+Environment=PYTHONUNBUFFERED=1
+Environment=AGENT_STACK_ROOT=%h/agent-stack
+# 空转间隔**不在这里写死**：以前是 `--interval 60`，面板看不见它、切档也动不了它。
+# 现在读统一限额面板的 `flow.tick_s`（网页端改了下一轮生效）；真要在这个单元里
+# 钉一个数，写 `Environment=FLOW_TICK_S=30`，它优先于面板。
+ExecStartPre=/usr/bin/sleep 30
+ExecStart=/usr/bin/python3 %h/agent-stack/scripts/flow.py run --loop
+Restart=on-failure
+RestartSec=15
+# 内存护栏（2026-11-07 企业级）：MemoryHigh 触发节流（容量闸capacity.py 照常工作），MemoryMax 是保护**整机**的最后一道——4GB 板上推进器 cgroup（含子会话）吃穿内存会连累 sshd 和网关。
+MemoryHigh=1800M
+MemoryMax=2600M
+# 退 0 的情况（租约被另一个引擎占着、急停旗在）不会被重拉——这是要的：
+# `Restart=on-failure` 只重拉非 0 退出，双跑才不会变成"每隔几秒撞一次锁"。
+# 不设 MemoryMax：并发上限由 runtime/capacity.py 按真实内存算，
+# 在这里再钉一个数字会让"按设备能力调度"变成"按配置调度"。
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-flow
+# 一轮可能包含真模型会话，stop 要给足收尾时间（与 agent-conductor 一致）
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

@@ -76,6 +76,21 @@ def _hash(path: Path) -> str:
     return sha256_file(path)
 
 
+_SENSITIVE_PARTS = {".ssh", ".aws", ".gnupg", ".config"}
+_SENSITIVE_NAMES = {".env", "id_rsa", "id_ed25519", "credentials",
+                    ".netrc", ".npmrc", ".pypirc"}
+_SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
+
+
+def _sensitive_path(src: Path) -> bool:
+    parts = {part.lower() for part in src.parts}
+    name = src.name.lower()
+    return bool(parts & _SENSITIVE_PARTS or name in _SENSITIVE_NAMES
+                or src.suffix.lower() in _SENSITIVE_SUFFIXES
+                or "secret" in name or "token" in name
+                or name.startswith(".env."))
+
+
 def capture_files(root: Path | str, topic: str, key: str,
                   files: list[str], *, cwd: str | Path = "",
                   stamp: str = "") -> tuple[list[dict], list[dict]]:
@@ -98,6 +113,9 @@ def capture_files(root: Path | str, topic: str, key: str,
             src = src.resolve()
         except OSError:  # noqa: swallow（路径解析失败按"不存在"处理，原因写进 skipped）
             skipped.append({"source": str(raw), "why": "路径不可解析"})
+            continue
+        if _sensitive_path(src):
+            skipped.append({"source": str(raw), "why": "敏感路径拒绝捕获"})
             continue
         if not src.is_file():
             skipped.append({"source": str(raw), "why": "不是文件或不存在"})
@@ -123,6 +141,7 @@ def capture_files(root: Path | str, topic: str, key: str,
             n += 1
         try:
             shutil.copy2(src, dest)
+            dest.chmod(0o600)
             captured.append({"name": dest.name, "path": str(dest),
                              "source": str(src), "bytes": size,
                              "sha256": _hash(dest)})

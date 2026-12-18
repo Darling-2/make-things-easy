@@ -6,6 +6,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.68.0] — 2026-12-18
+
+- Attempt 策略阶梯：缺陷指纹归一化计数，首次保留会话、第二次强制新会话并换策略、第三次禁止原样重试（委派/重规划/降级）。
+- 安全：transcript capture 拒绝敏感路径（.ssh/.aws/.env/密钥文件等）且副本 0600；dashboard Sec-Fetch 跨站拒绝、cookie SameSite=Strict。
+- 基准真实 adapter：`quad-bench.py --mode command --adapter-cmd` 隔离工作区运行、隐藏验收后置、未知 tokens 记 null；附 12 任务 pilot manifest（harness 校准用，不代表能力结论）。
+
 ## [6.67.0] — 2026-12-18
 
 - 子树预算信封：`budget_share` 沿路径相乘下沉为 calls/tokens/时长配额，per-Unit 用量记账，达 85% 软上限禁止新动态委派并提示收敛，父级整合/验证保留 15%；macro 拆分同步校验份额合计。

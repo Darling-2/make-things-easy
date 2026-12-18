@@ -26,6 +26,7 @@ from agent_stack.flow import quad_handoff as QH
 from agent_stack.flow import quad_intervention as QI
 from agent_stack.flow import budget_envelope as BE
 from agent_stack.flow import planner_evidence as PE
+from agent_stack.flow import attempt_strategy as AS
 from agent_stack.limits import as_bool
 from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 from agent_stack.store.quad import QuadStore
@@ -1326,15 +1327,24 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         f"- {d.get('where','')}: {d.get('what','')} 修复：{d.get('fix','')}"
         for d in defects if isinstance(d, dict))
     feedback = rendered or "；".join(str(x) for x in verdict.get("reasons") or [])
+    fp = AS.fingerprint(feedback)
     for task in targets:
         tid = task["id"]
         previous = dict(runs.get(tid) or {})
-        previous.update({"status": "needs_rework", "review_gate": label})
+        history = list(previous.get("attempt_fingerprints") or [])
+        strategy = AS.ladder(history.count(fp))
+        history.append(fp)
+        previous.update({"status": "needs_rework", "review_gate": label,
+                         "attempt_fingerprints": history[-12:],
+                         "attempt_level": strategy["level"]})
         runs[tid] = previous
         _write_json(node / "task_feedback" / f"{task['kind']}-{tid}.json", {
             "kind": "checker_rework", "gate": label, "task_id": tid,
             "round": int((ctx.store.load(u.unit_id).rounds or {}).get(label) or 0),
-            "defects": defects, "feedback": feedback,
+            "defects": defects,
+            "feedback": feedback + "\n【策略阶梯】" + strategy["guidance"],
+            "attempt_fingerprint": fp, "attempt_level": strategy["level"],
+            "fresh_session": strategy["fresh_session"],
         })
     _write_json(_task_state_path(ctx, u), {"tasks": runs})
     return [t["id"] for t in targets]
@@ -1926,8 +1936,10 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     feedback_text = (feedback_file.read_text(encoding="utf-8", errors="replace")
                      if feedback_file.is_file() else "")
     prompt = _task_prompt(ctx, ctx.store.load(u.unit_id), role, task, feedback_text)
+    fresh = '"fresh_session": true' in feedback_text
     out, model = _run_session(ctx, ctx.store.load(u.unit_id), role,
-                              prompt, wt, u.session_affinity, task=task)
+                              prompt, wt, u.session_affinity, task=task,
+                              fresh=fresh)
     verify = "not_required"
     ok = True
     if task.get("verify_commands"):

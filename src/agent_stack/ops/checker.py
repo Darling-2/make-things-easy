@@ -487,6 +487,15 @@ def normalize(v: dict, *, producer_model: str = "", auditor: str = "",
         out["audited_at"] = now
     route = str(out.get("route_to") or "").strip().lower()
     out["route_to"] = route if route in _ROUTES else ""
+    for key in ("confidence", "evidence_coverage"):
+        try:
+            value = float(out.get(key))
+        except (TypeError, ValueError):
+            value = None
+        out[key] = max(0.0, min(1.0, value)) if value is not None else None
+    uncertainties = out.get("uncertainties")
+    out["uncertainties"] = ([str(x)[:300] for x in uncertainties[:12]]
+                            if isinstance(uncertainties, list) else [])
     return out
 
 
@@ -558,6 +567,9 @@ GATE_SYS = (
 GATE_SCHEMA = """只输出 JSON：
 {"verdict":"accept|revise|abandon",
  "route_to":"（可选）revise 时若缺陷的根因是'缺调研/缺别的工种'，指名下一棒：explorer|executor|planner|assembler，留空=原生产者返工",
+ "confidence":0.0,
+ "evidence_coverage":0.0,
+ "uncertainties":["材料未覆盖或无法确认的点"],
  "reasons":["为什么这样判；方向与既有工作重复时，指明和哪一条重复"],
  "complete":true|false,
  "defects":[{"where":"具体位置","what":"具体问题","fix":"怎么改",

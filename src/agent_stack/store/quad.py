@@ -101,8 +101,11 @@ class QuadStore:
             path = self._path(uid)
             if path.exists():
                 return QuadUnit.from_dict(self._read(path))
+            context = dict(inherit_context or {})
+            from agent_stack.contracts.unit_spec import normalize_spec
             rec = QuadUnit(unit_id=uid, topic_id=self.topic, parent_id=None,
-                           goal=str(goal), inherit_context=dict(inherit_context or {}))
+                           goal=str(goal), inherit_context=context,
+                           spec=normalize_spec(context, goal=str(goal)))
             self._atomic(path, rec.to_dict())
             return rec
 
@@ -166,6 +169,12 @@ class QuadStore:
             if expected_rev is not None and rec.rev != int(expected_rev):
                 raise RuntimeError(
                     f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+            if rec.phase in {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+                # 终态不可改活：schedule/control 不能回到可运行状态；
+                # 元数据与清理字段（pause_id/blocked_by/retire 等）放行。
+                if str(fields.get("schedule_state") or "") == "ready":
+                    raise ValueError(f"终态 Unit 不可改活：{uid}/{rec.phase}")
+                # control_state=running 是终态清理既有语义（phase 终态管辖调度），不拦。
             d = rec.to_dict()
             d.update(fields)
             d["rev"] = rec.rev + 1
@@ -396,7 +405,8 @@ class QuadStore:
             if rec.rev != int(expected_rev):
                 raise RuntimeError(
                     f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
-            if rec.phase != QuadPhase.MACRO_PLANNING.value or not rec.children_ids:
+            if rec.phase not in {QuadPhase.MACRO_PLANNING.value,
+                                 QuadPhase.EXECUTING.value} or not rec.children_ids:
                 raise RuntimeError(f"Unit 无已提交子节点可等待：{uid}/{rec.phase}")
             if rec.control_state != ControlState.RUNNING.value:
                 raise RuntimeError(f"Unit 已被干预封锁：{uid}")
@@ -600,7 +610,14 @@ class QuadStore:
             return usage
 
     def create_children(self, parent_id: str, specs: list[dict],
-                        *, max_units: int = 0) -> list[QuadUnit]:
+                        *, max_units: int = 0,
+                        append: bool = False) -> list[QuadUnit]:
+        """创建子 Unit。
+
+        默认保持历史幂等语义：父级已有子节点时返回既有子树，供崩溃恢复。
+        ``append=True`` 是执行期动态委派的新波次：保留旧子节点并追加新
+        子节点，仍在同一事务/等待环校验内完成。
+        """
         parent_id = self._safe_id(parent_id)
         if not isinstance(specs, list) or not specs:
             raise ValueError("子 Unit 列表必须是非空数组")
@@ -630,7 +647,7 @@ class QuadStore:
             parent = self.load(parent_id)
             if parent.control_state != ControlState.RUNNING.value:
                 raise RuntimeError(f"父 Unit 已被干预封锁，不能创建子节点：{parent_id}")
-            if parent.children_ids:
+            if parent.children_ids and not append:
                 return [self.load(x) for x in parent.children_ids]
             existing_units = self._list_unlocked()
             existing = {row.unit_id for row in existing_units}
@@ -745,12 +762,15 @@ class QuadStore:
                     context["lca_contracts_ref"] = (
                         f"node:{_lca_existing(parent.unit_id, cross_contracts[0]['provider_id'])}"
                         "/contracts/current.json")
+                from agent_stack.contracts.unit_spec import normalize_spec
+                spec_source = {**raw, **context}
                 rec = QuadUnit(
                     unit_id=uid, topic_id=self.topic, parent_id=parent.unit_id,
                     goal=str(raw["goal"]), phase=QuadPhase.INIT.value,
                     inherit_context=context, depends_on=deps,
                     session_affinity=str(raw.get("session_affinity") or ""),
                     created_seq=base_seq + seq,
+                    spec=normalize_spec(spec_source, goal=str(raw["goal"])),
                 )
                 made.append(rec)
             # 父等子也是等待边：把既有 children_ids 与新父边并入同一张图，
@@ -783,10 +803,13 @@ class QuadStore:
                         raise ValueError(f"子 Unit id 已存在：{rec.unit_id}")
                     self._write(rec)
                 latest = self.load(parent_id)
-                if latest.children_ids:
+                if latest.children_ids and not append:
                     raise RuntimeError("父 Unit 已被另一事务创建子节点")
                 d = latest.to_dict()
-                d["children_ids"] = [u.unit_id for u in made]
+                d["children_ids"] = [
+                    *(latest.children_ids or []),
+                    *[u.unit_id for u in made],
+                ]
                 d["rev"] = latest.rev + 1
                 self._write(QuadUnit.from_dict(d))
             except Exception:
@@ -976,11 +999,25 @@ class QuadStore:
         }
         path = (self.contracts_dir(lca) / "exports" / self._export_dir(key)
                 / "export.json")
+        previous = self.read_export(lca, key)
+        prev_port = str(((previous or {}).get("payload") or {}).get(
+            "port_sha256") or "")
+        new_port = str(record["payload"].get("port_sha256") or "")
+        if previous and prev_port and new_port and prev_port != new_port:
+            # 接口形状变了：版本递增并留 superseded 事件，消费者不能
+            # 拿着旧形状的 READY 继续假装兼容。
+            record["version"] = int(previous.get("version") or 1) + 1
+            record["supersedes_port_sha256"] = prev_port
+        elif previous:
+            record["version"] = int(previous.get("version") or 1)
         with self._locked():
             self._atomic(path, record)
         self.append_event(provider, {"event": "unit.export.published",
                                      "key": key, "lca_id": lca,
-                                     "status": record["status"]})
+                                     "status": record["status"],
+                                     "version": record["version"],
+                                     "port_sha256": new_port,
+                                     "supersedes": prev_port or None})
         return record
 
     def read_export(self, lca_id: str, key: str) -> dict | None:
@@ -1046,6 +1083,7 @@ class QuadStore:
                 "replan_pending": u.replan_pending, "superseded_by": u.superseded_by,
                 "infra_streak": u.infra_streak, "last_infra_at": u.last_infra_at,
                 "context_handoff": u.context_handoff,
+                "spec": dict(u.spec or {}), "handoff": dict(u.handoff or {}),
                 "escalations": [{
                     "escalation_id": x.get("escalation_id"),
                     "status": x.get("status"), "cause": x.get("cause"),

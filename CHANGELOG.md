@@ -6,6 +6,95 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.74.0] — 2026-12-18
+
+- 核心：调度连续补位（任一 Unit 完成立即补入下一个 ready 并重读复核，fatal 信号停补），替代波次屏障。
+- 文档：README 中英文重写——设计哲学、核心机制、安全边界、v6.65–v6.74 变更与诚实边界完整说明。
+
+## [6.73.1] — 2026-12-18
+
+- 修复：脱敏测试的假密钥改为动态构造，不再触发 privacy scan。
+
+## [6.73.0] — 2026-12-18
+
+- 全系统：转录落盘脱敏（api_key/token/password/Bearer/私钥形态不进账本，prompt/output/conversation/error 全覆盖）。
+- 全系统：attempt ledger 跨进程文件锁防并发丢行；新增校准消费者 `recommend()`（成功率+单位成功成本，样本不足不下结论）。
+
+## [6.72.0] — 2026-12-18
+
+- 全系统：验证/假设命令沙箱默认无网络（`--unshare-net`，先探测内核支持，嵌套环境不支持时显式不加而非全线失败）；确需网络显式 `allow_network=True`。Agent 会话保留网络（模型 API）。
+- 全系统：typed port 指纹变化使旧 READY 失效——重发布形状变化时版本递增并记 supersedes，消费者可声明 `expected_port_sha256`，形状不对不再假兼容；同形状重发布保持版本。
+
+## [6.71.0] — 2026-12-18
+
+- 核心：规划调查回路。Micro/Macro Planner 不再是一次性 JSON：证据不足时可先输出 `investigate` 请求，控制面回读工作区内有界只读摘录/搜索命中（敏感路径与逃逸拒绝、总量封顶、最多 2 轮），再基于证据正式分解。
+- 核心：调度价值+老化评分（下游解锁×10 + 阶段 + 深度 − 等待老化），低扇出 Unit 不再无限饥饿。
+- 核心：预算软上限降级动作落地——根子树超 85% 后并行 wave 压到 1 串行收敛，保留整合/终审预算，并记 degradation 事件。
+
+## [6.70.2] — 2026-12-18
+
+- CI 修复续：architecture legacy import 棘轮路径改 as_posix 归一化（Windows 反斜杠导致误报扩散）。
+
+## [6.70.1] — 2026-12-18
+
+- CI 修复续：hardening 测试改从 `flow/quad_bench.py` 加载（Ubuntu CI 唯一失败项）；`scripts/quad-bench.py` 转发导出公共函数保持兼容。
+
+## [6.70.0] — 2026-12-18
+
+- CI 修复：终态守卫收窄为只拦 schedule_state=ready 改活（兼容终态清理/legacy journal 自愈）；outbox claim 恢复人工重投语义（自动调度由 due() 尊重退避）；quad-bench 实现迁入 `flow/quad_bench.py`，scripts 只留薄入口（layering 闸门）；bench 测试与 pilot 验收改跨平台 Python 命令（Windows 可跑）。
+
+## [6.69.0] — 2026-12-18
+
+- 可靠性守卫：outbox claim 尊重退避、空 token 不能清他人租约、已投递回执不能打成 dead；终态 Unit 不可经 update 改活（retire+superseded 例外）。
+- Legacy drain 观测：`scripts/legacy-drain.py` 统计活跃 legacy topic，给出删除就绪判据（只观测不迁移）。
+- 入口清单 `docs/ENTRYPOINTS.md` + `scripts/entrypoint-check.py` 校验；模型生成数据 `config/model-provenance.json` 哈希清单与 drift 检查。
+
+## [6.68.0] — 2026-12-18
+
+- Attempt 策略阶梯：缺陷指纹归一化计数，首次保留会话、第二次强制新会话并换策略、第三次禁止原样重试（委派/重规划/降级）。
+- 安全：transcript capture 拒绝敏感路径（.ssh/.aws/.env/密钥文件等）且副本 0600；dashboard Sec-Fetch 跨站拒绝、cookie SameSite=Strict。
+- 基准真实 adapter：`quad-bench.py --mode command --adapter-cmd` 隔离工作区运行、隐藏验收后置、未知 tokens 记 null；附 12 任务 pilot manifest（harness 校准用，不代表能力结论）。
+
+## [6.67.0] — 2026-12-18
+
+- 子树预算信封：`budget_share` 沿路径相乘下沉为 calls/tokens/时长配额，per-Unit 用量记账，达 85% 软上限禁止新动态委派并提示收敛，父级整合/验证保留 15%；macro 拆分同步校验份额合计。
+- 规划证据包：Micro/Macro/replan 规划器获得确定性工作区索引、测试清单、兄弟 spec/handoff 与失败史（有界、带哈希、不读文件体）。
+- 合并复验：隔离分支合入主线后在新主线上重跑 verify，失败退回合并前 HEAD；共享回退路径验红改动回滚不提交，隔离失败留痕。
+
+## [6.66.0] — 2026-12-18
+
+- 全仓硬化：verify 沙箱 `--clearenv` + `.git` 只读 bind + 扩大 secret 遮罩；冻结清单损坏 fail-closed、大小写不敏感匹配并补 sandbox/runtime/workspace/quad/store/gateway/dashboard 等自保面；源码树根路径回退，任意 clone 不再把冻结清单读成不存在。
+- Gateway 增加 Host/Origin/Sec-Fetch 与 JSON Content-Type 校验，阻断回环 CSRF/DNS rebinding；治理 approve 缺省改为 False；动态委派 signals 必填、写集前缀重叠判定。
+- Typed port v2：JSON schema 子集与 Python symbol/参数校验、producer_task 绑定、port 指纹与消费者期望版本；声明 typed interface 后 artifact 形状不对不能假 READY。
+- 测量面：checker confidence/evidence_coverage/uncertainties 只记录不拦截；attempt ledger 记录 task/checker 成本与结果供校准；新增 `scripts/quad-bench.py` 同预算 Quad/single 基准骨架（隐藏验收、任务族、配对统计，fake harness 不冒充能力结论）。
+- Tier3 archive 提示改绝对路径，审计不可写时显式 `audit_unavailable`；legacy import 与裸 `quad_step_v1` 架构棘轮；生成模型数据标记 linguist-generated。
+- CI/run-local：环境白名单、临时 HOME/XDG/Git 配置、单文件超时；CI 最小权限、并发取消、Python 3.10/3.11/3.12 与闸门 always。容量测试夹具不再受宿主 MemAvailable 随机影响。
+- 新增 `tests/unit/test_hardening_v266.py`（6 项负向/契约测试）。
+
+## [6.65.0] — 2026-12-18
+
+### 升级（自适应 Unit 树：从静态 WBS 到活树委派）
+
+- **默认 solo、按收益拆分**：新增 `flow/quad_delegation.py` 委派经济学与
+  子契约校验；只有并行、上下文隔离或风险隔离收益超过协调成本才拆，
+  拒绝按角色拆分与父目标复述。执行期 lead executor 可用
+  `DELEGATION_JSON` 动态追加子 Unit（允许单子节点、每波 ≤6、每 Unit
+  ≤3 波），父级等待后恢复原任务整合；子预算份额合计 ≤0.85。
+- **探索证据改变计划**：计划声明 `unknowns` 或 explorer 输出
+  `PLAN_CHANGE:` 时，转执行前 confirm/revise executor；无未知时不付
+  replan 固定税。direct 必须有可执行验收，rubric-only 升 standard；
+  客观验收失败不再调用无权豁免的 checker；`NO_CHANGE` 合法。
+- **typed spec/handoff**：`QuadUnit.spec/handoff` 保存工作契约与
+  决策/假设/风险/未决问题/证据；assembler 结构化综合成为正式报告。
+  继承上下文改为字段优先级与总预算有界装配。
+- **失败局部化与验绿才合入**：隔离改动验收失败不进共享主线；子失败
+  不熔断健康兄弟，父级以 `replaces_unit_id` 换策略重试并退役旧分支；
+  未替代失败仍被 F1 拒绝。就绪队列按下游解锁/阶段/深度优先。
+- **容量口径修复**：`session_budget` 与 `system_slots` 统一走
+  `hardware_allowance_mb()`，消除低内存下准入矛盾。
+- 版本 6.65.0；新增单测 `tests/unit/test_quad_delegation.py`（12 项）；
+  深度审计见 `docs/UNIT_TREE_REDESIGN_ZH.md` 与 ADR-0005。
+
 ## [6.64.0] — 2026-12-17
 
 ### 升级（任务书 + 交付标准 + 结果卡：模糊高级目标 → 标准化交付）

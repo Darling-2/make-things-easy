@@ -175,6 +175,14 @@ def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
         # direct = 单会话探+写+自测；带 explorer 的混合计划退回 standard，
         # 避免静默跳过探索任务。
         return "standard"
+    if mode == "direct" and any(
+            t.get("kind") == "executor"
+            and not [c for c in (t.get("verify_commands") or [])
+                     if str(c).strip()]
+            for t in tasks):
+        # direct 跳过模型审查的前提是客观验收存在。rubric-only 只能证明
+        # 执行者自述符合清单，不能零审查直通；升为 standard 保留 E1。
+        return "standard"
     return mode
 
 

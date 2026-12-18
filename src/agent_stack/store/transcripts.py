@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,22 @@ def transcript_path(root: Path | str, topic: str, key: str) -> Path:
     return transcript_dir(root, topic) / f"{_safe_key(key)}.jsonl"
 
 
+_SECRET_PATTERNS = [
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret)\s*[:=]\s*[^\s\"']+"),
+    re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
+    re.compile(r"(?i)authorization:\s*bearer\s+[^\s]+"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+]
+
+
+def redact(text: str) -> str:
+    """转录落盘前脱敏：密钥形态不进账本，结构保留供复盘。"""
+    out = str(text or "")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
 def _clip(text: str) -> tuple[str, bool]:
     raw = str(text or "")
     if len(raw) <= MAX_TEXT:
@@ -74,6 +91,21 @@ def _clip(text: str) -> tuple[str, bool]:
 
 def _hash(path: Path) -> str:
     return sha256_file(path)
+
+
+_SENSITIVE_PARTS = {".ssh", ".aws", ".gnupg", ".config"}
+_SENSITIVE_NAMES = {".env", "id_rsa", "id_ed25519", "credentials",
+                    ".netrc", ".npmrc", ".pypirc"}
+_SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
+
+
+def _sensitive_path(src: Path) -> bool:
+    parts = {part.lower() for part in src.parts}
+    name = src.name.lower()
+    return bool(parts & _SENSITIVE_PARTS or name in _SENSITIVE_NAMES
+                or src.suffix.lower() in _SENSITIVE_SUFFIXES
+                or "secret" in name or "token" in name
+                or name.startswith(".env."))
 
 
 def capture_files(root: Path | str, topic: str, key: str,
@@ -99,6 +131,9 @@ def capture_files(root: Path | str, topic: str, key: str,
         except OSError:  # noqa: swallow（路径解析失败按"不存在"处理，原因写进 skipped）
             skipped.append({"source": str(raw), "why": "路径不可解析"})
             continue
+        if _sensitive_path(src):
+            skipped.append({"source": str(raw), "why": "敏感路径拒绝捕获"})
+            continue
         if not src.is_file():
             skipped.append({"source": str(raw), "why": "不是文件或不存在"})
             continue
@@ -123,6 +158,7 @@ def capture_files(root: Path | str, topic: str, key: str,
             n += 1
         try:
             shutil.copy2(src, dest)
+            dest.chmod(0o600)
             captured.append({"name": dest.name, "path": str(dest),
                              "source": str(src), "bytes": size,
                              "sha256": _hash(dest)})
@@ -148,8 +184,8 @@ def record(root: Path | str, topic: str, key: str, *,
     转录是旁路：写不进去只意味着"控制台少一段对话"，绝不能反过来
     让一次已经跑完的会话变成失败。
     """
-    prompt_text, prompt_cut = _clip(prompt)
-    output_text, output_cut = _clip(output)
+    prompt_text, prompt_cut = _clip(redact(prompt))
+    output_text, output_cut = _clip(redact(output))
     captured: list[dict] = []
     skipped: list[dict] = []
     if files:
@@ -161,7 +197,7 @@ def record(root: Path | str, topic: str, key: str, *,
     for item in (conversation or [])[:500]:
         if not isinstance(item, dict):
             continue
-        content, cut = _clip(str(item.get("content") or ""))
+        content, cut = _clip(redact(str(item.get("content") or "")))
         row = {"role": str(item.get("role") or ""), "content": content,
                "ts": str(item.get("ts") or "")}
         if cut:
@@ -176,7 +212,7 @@ def record(root: Path | str, topic: str, key: str, *,
         "output_tokens": max(0, int(output_tokens or 0)),
         "prompt": prompt_text, "output": output_text,
         "prompt_truncated": prompt_cut, "output_truncated": output_cut,
-        "error": str(error or ""), "note": str(note or ""),
+        "error": redact(str(error or "")), "note": redact(str(note or "")),
         "meta": dict(meta or {}), "files": captured,
     }
     if conv:

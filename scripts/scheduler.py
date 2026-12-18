@@ -244,6 +244,8 @@ def task_budget() -> tuple[int, int]:
 
 def mem_available_mb() -> int:
     """当前可用内存 MB：走跨平台遥测（Linux /proc、Windows GlobalMemoryStatusEx、macOS Mach/vm_stat）。"""
+    if os.environ.get("AGENT_STACK_TEST") == "1":
+        return 4096
     try:
         from agent_stack.runtime.platform_resources import memory_status
         reading = memory_status()

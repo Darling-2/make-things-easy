@@ -1,5 +1,22 @@
 # 完善路线图
 
+> 更新（6.71.0，2026-12-18）：规划调查回路、调度价值+老化、预算降级动作。
+>
+> 更新（6.70.0，2026-12-18）：CI 修复（守卫收窄、bench 分层与跨平台）。
+>
+> 更新（6.69.0，2026-12-18）：outbox/终态守卫、legacy drain 观测、入口清单与模型 provenance。下一步真实 pilot 校准与 planner 只读会话。
+>
+> 更新（6.68.0，2026-12-18）：attempt 策略阶梯、capture/dashboard 安全、bench command adapter 与 pilot manifest。下一步用真实 adapter 跑 pilot 校准，再决定 planner 只读会话与 legacy drain。
+>
+> 更新（6.67.0，2026-12-18）：子树预算配额与软降级、规划证据包、合并后复验与共享回退回滚落地。下一步：真实同预算 pilot 校准、只读 planner 会话、attempt 策略阶梯。
+>
+> 更新（6.66.0，2026-12-18）：全仓硬化与测量面——沙箱/冻结/Gateway 边界闭合、typed port v2、attempt ledger、checker confidence 记录、Quad/single 同预算基准骨架、CI hermetic 化。下一步仍是真实 adapter 跑 12–20 个 pilot 任务校准拆分/调度，legacy drain 与入口/模型供给拆分按阶段迁移，不再先加闸门。
+>
+> 更新（6.65.0，2026-12-18）：Unit 树自适应化——默认 solo/收益拆分、
+> 执行期动态委派、探索后 replan、typed spec/handoff、失败局部化与
+> 验绿才合入已落地；下一步不是新增闸门，而是带工具 planner、typed
+> ports 真校验、legacy 退役与同预算单 agent 对照基准。
+>
 > 更新（6.64.0，2026-12-17）：模糊目标 → 标准化交付——确定性任务书
 > （`contracts/brief.py` / `flow/task_brief.py`）贯穿 C1/C4/执行/C3/F1；
 > 确定性交付标准评分卡（`flow/delivery_standard.py`）在 F1 前拦截缺件/缺节/

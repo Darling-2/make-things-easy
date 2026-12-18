@@ -28,6 +28,17 @@
     "src/agent_stack/flow/final_review.py",
     "roles/checker.md",
     "config/limits.json",
-    "config/golden/**"
+    "config/golden/**",
+    "config/runtime.json",
+    "src/agent_stack/core/sandbox_policy.py",
+    "src/agent_stack/flow/workspace.py",
+    "src/agent_stack/flow/quad_*.py",
+    "src/agent_stack/store/**",
+    "src/agent_stack/agents/session.py",
+    "src/agent_stack/agents/drivers/**",
+    "scripts/agent-gateway.py",
+    "scripts/agent-dashboard.py",
+    "src/agent_stack/apps/console.py",
+    "src/agent_stack/ops/privacy.py"
   ]
 }

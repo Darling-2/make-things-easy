@@ -515,6 +515,40 @@ for _p in _md_files:
                 _dead.append(f"{_p.relative_to(STACK)}:{_ln} → {_t}")
 check("没有指向不存在文件的 markdown 链接", not _dead, "; ".join(_dead[:6]))
 
+print("\n[A16] legacy 与 engine identity 防扩散")
+_LEGACY_IMPORT_ALLOW = {
+    "src/agent_stack/flow/assembly.py", "src/agent_stack/flow/delivery_gate.py",
+    "src/agent_stack/flow/engine_router.py", "src/agent_stack/flow/final_review.py",
+    "src/agent_stack/flow/intake.py", "src/agent_stack/flow/runner.py",
+    "scripts/flow.py", "scripts/life.py",
+    "src/agent_stack/contracts/__init__.py",
+    "src/agent_stack/flow/unit_runner.py",
+}
+_legacy_hits = set()
+for _p in py_files(SRC) + py_files(SCRIPTS):
+    try:
+        _tree = ast.parse(_p.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError:
+        continue
+    for _node in ast.walk(_tree):
+        _mods = []
+        if isinstance(_node, ast.Import):
+            _mods = [a.name for a in _node.names]
+        elif isinstance(_node, ast.ImportFrom):
+            _mods = [_node.module or ""]
+            _mods += [f"{_node.module}.{a.name}" for a in _node.names]
+        if any(any(part in {"unit_runner", "workstream", "pipeline"}
+                   for part in mod.split(".")) for mod in _mods):
+            _legacy_hits.add(_p.relative_to(STACK).as_posix())
+check("legacy import 调用方不扩散", _legacy_hits <= _LEGACY_IMPORT_ALLOW,
+      str(sorted(_legacy_hits - _LEGACY_IMPORT_ALLOW)))
+_bare_engine = sum(
+    _p.read_text(encoding="utf-8", errors="replace").count('"quad_step_v1"')
+    for _p in py_files(SRC) + py_files(SCRIPTS)
+    if _p.name != "engine_router.py")
+check("裸 quad_step_v1 数量只减不增（棘轮 29）", _bare_engine <= 29,
+      str(_bare_engine))
+
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

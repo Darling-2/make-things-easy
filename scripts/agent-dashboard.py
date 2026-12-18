@@ -936,6 +936,9 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _origin_ok(self) -> bool:
+        if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() in (
+                "cross-site", "same-site"):
+            return False
         origin = (self.headers.get("Origin") or self.headers.get("Referer") or "").strip()
         host = (self.headers.get("Host") or "").strip()
         if not origin or not host:
@@ -1041,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
         """v6.5.4 登录入口：私有网段内、无需已有令牌。
 
         限速 10 次/5 分钟/IP（防口令爆破）；hmac 常数时间比较；成功种与
-        ?t= 同款的 dash_token cookie（HttpOnly+SameSite=Lax，30 天）。
+        ?t= 同款的 dash_token cookie（HttpOnly+SameSite=Strict，30 天）。
         """
         import hmac
 
@@ -1089,7 +1092,7 @@ class Handler(BaseHTTPRequestHandler):
                                    ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8",
                    [("Set-Cookie", f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; "
-                                   f"SameSite=Lax; Max-Age=2592000")])
+                                   f"SameSite=Strict; Max-Age=2592000")])
 
     def _client_ok(self) -> bool:
         """谁能看这个看板：私有网段 + 令牌两道门。"""
@@ -1307,7 +1310,7 @@ class Handler(BaseHTTPRequestHandler):
                 _dest += "?" + urllib.parse.urlencode(_q)
             self._send(302, b"", "text/plain",
                        [("Location", _dest),
-                        ("Set-Cookie", f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")])
+                        ("Set-Cookie", f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
             return
         if page == "/api/limits":
             body = json.dumps(_limits_payload(), ensure_ascii=False).encode()

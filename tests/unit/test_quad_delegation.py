@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""动态委派：拆分经济学、契约校验、执行期 spawn 与父级恢复整合。"""
+from __future__ import annotations
+
+import json
+import re
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+
+class DelegationPolicyTests(unittest.TestCase):
+    def test_solo_is_default_when_coupling_is_high(self):
+        from agent_stack.flow.quad_delegation import assess
+        decision = assess({
+            "independent_slices": 0.9, "coupling": 0.9,
+            "shared_state": 0.9, "interface_clarity": 0.2,
+        })
+        self.assertEqual(decision.shape, "solo")
+        self.assertEqual(decision.execution_mode, "direct")
+
+    def test_fanout_requires_independence_and_clear_interface(self):
+        from agent_stack.flow.quad_delegation import assess
+        decision = assess({
+            "independent_slices": 0.9, "coupling": 0.1,
+            "shared_state": 0.1, "interface_clarity": 0.9,
+            "context_load": 0.5, "verifiability": 0.9,
+        })
+        self.assertEqual(decision.shape, "fanout")
+        self.assertGreater(decision.net_value, 0)
+        self.assertEqual(decision.verification, "objective")
+
+    def test_role_only_and_parent_restatement_are_rejected(self):
+        from agent_stack.flow.quad_delegation import validate_children
+        problems = validate_children([{
+            "name": "checker", "goal": "完成整个复杂系统交付",
+            "kind": "checker", "deliverable": "审查意见",
+            "acceptance": "审查通过", "interface": "输入产物输出意见",
+            "independence": "只读审查不改代码",
+        }], parent_goal="完成整个复杂系统交付")
+        self.assertTrue(any("角色" in x for x in problems), problems)
+        self.assertTrue(any("复述父目标" in x for x in problems), problems)
+
+    def test_parse_requires_explicit_contract(self):
+        from agent_stack.flow.quad_delegation import parse_delegation_request
+        request, problems = parse_delegation_request("也许可以拆分一下")
+        self.assertIsNone(request)
+        self.assertEqual(problems, [])
+        request, problems = parse_delegation_request(
+            'DELEGATION_JSON: {"reason":"太短","children":[]}')
+        self.assertIsNone(request)
+        self.assertTrue(problems)
+
+    def test_budget_share_reserves_parent_integration(self):
+        from agent_stack.flow.quad_delegation import validate_children
+        problems = validate_children([{
+            "name": "big", "goal": "独立完成一个边界清楚的子系统模块",
+            "kind": "build", "deliverable": "模块代码",
+            "acceptance": "模块测试通过", "interface": "输入规格输出模块",
+            "independence": "写集独立不改父级产物", "budget_share": 0.9,
+        }], parent_goal="完成整个产品")
+        self.assertTrue(any("15%" in x for x in problems), problems)
+
+    def test_typed_handoff_and_spec_preserve_semantics(self):
+        from agent_stack.contracts.unit_spec import normalize_spec
+        from agent_stack.flow.quad_handoff import build_handoff
+        handoff = build_handoff(
+            "## 结论\n### 决策\n- 采用接口 A\n### 假设\n- 上游稳定\n"
+            "## 交付物\n- a.md\n## 验证\n- test 通过\n"
+            "## 限制\n### 风险\n- 限流未知\n### 未决问题\n- 是否需要缓存",
+            manifest=[{"path": "a.md", "sha256": "abc", "bytes": 3}],
+            task_runs={"build": {"status": "completed", "verify": "ok"}})
+        self.assertEqual(handoff["decisions"], ["采用接口 A"])
+        self.assertEqual(handoff["assumptions"], ["上游稳定"])
+        self.assertEqual(handoff["risks"], ["限流未知"])
+        self.assertEqual(handoff["open_questions"], ["是否需要缓存"])
+        self.assertTrue(handoff["complete"])
+        spec = normalize_spec({"child_contract": {
+            "kind": "build", "deliverable": "a.md", "acceptance": "测试通过",
+            "interface": "规格到文件", "independence": "写集独立"},
+            "budget_share": 0.3}, goal="构建 A")
+        self.assertEqual(spec["schema"], "unit_spec_v1")
+        self.assertEqual(spec["budget_share"], 0.3)
+
+    def test_spec_ports_handoff_bad_bytes_and_ready_direction(self):
+        from types import SimpleNamespace
+        from agent_stack.contracts.unit import QuadUnit
+        from agent_stack.contracts.unit_spec import normalize_spec
+        from agent_stack.flow.quad_handoff import build_handoff
+        from agent_stack.flow.quad_runner import _ready_priority
+        spec = normalize_spec({"ports": {"inputs": ["spec.md"],
+                                         "outputs": ["api.md"]}})
+        self.assertEqual(spec["ports"]["outputs"][0]["name"], "api.md")
+        handoff = build_handoff(
+            "## 结论\n- done", manifest=[{"path": "a", "bytes": "bad"}])
+        self.assertEqual(handoff["deliverables"][0]["bytes"], 0)
+        root = QuadUnit("root", "t", None, "root", phase="WAITING_CHILDREN",
+                        children_ids=["leaf"], created_seq=1)
+        leaf = QuadUnit("leaf", "t", "root", "leaf", phase="EXECUTING",
+                        created_seq=2)
+        ctx = SimpleNamespace(store=SimpleNamespace(
+            list=lambda: [root, leaf]))
+        ordered = _ready_priority(ctx, [root, leaf])
+        self.assertEqual([u.unit_id for u in ordered], ["leaf", "root"])
+
+    def test_direct_rubric_only_is_promoted_to_standard(self):
+        from agent_stack.flow.unit_tasks import normalize_execution_mode
+        tasks = [{"id": "doc", "kind": "executor", "verify_commands": [],
+                  "rubric": ["结论有证据"]}]
+        self.assertEqual(
+            normalize_execution_mode({"execution_mode": "direct"}, tasks),
+            "standard")
+        tasks[0]["verify_commands"] = ["test -s report.md"]
+        self.assertEqual(
+            normalize_execution_mode({"execution_mode": "direct"}, tasks),
+            "direct")
+
+
+class DynamicDelegationIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="quad-delegation-test-")
+        cls.home = Path(cls.tmp.name)
+        cls.saved = {k: os.environ.get(k) for k in (
+            "AGENT_STACK_HOME", "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
+            "AGENT_STACK_WORKTREES", "AGENT_STACK_TEST")}
+        os.environ["AGENT_STACK_HOME"] = str(cls.home)
+        os.environ["AGENT_STACK_TOPICS"] = str(cls.home / "topics")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(cls.home / "life")
+        os.environ["AGENT_STACK_WORKTREES"] = str(cls.home / "worktrees")
+        os.environ["AGENT_STACK_TEST"] = "1"
+
+    @classmethod
+    def tearDownClass(cls):
+        for key, value in cls.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        cls.tmp.cleanup()
+
+    def test_executor_delegates_then_parent_resumes_and_integrates(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.store.topic import TopicStore, tag_for
+
+        store = TopicStore()
+        name = "dynamic-delegation"
+        goal = "build root deliverable"
+        store.create(name, goal, tag_for("human"))
+        store.ensure_workspace(name)
+        store.set_phase(name, "received", engine_version="quad_step_v1",
+                        unit_id="root", root_topic_id="root")
+        QuadStore(store, name).init_root("root", goal, {"root_goal": goal})
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "macro":
+                return {"subdivide": False, "reason": "leaf", "children": []}
+            self.assertEqual(kind, "plan")
+            if "核实外部 API" in prompt:
+                return {"execution_mode": "direct", "mode": "executing",
+                        "tasks": [{
+                            "id": "api", "kind": "executor",
+                            "purpose": "deliver",
+                            "goal": "核实外部 API 的限流与错误语义",
+                            "deliverable": "api.md",
+                            "write_set": ["api.md"],
+                            "verify_commands": ["test -s api.md"],
+                        }]}
+            return {"execution_mode": "direct", "mode": "executing",
+                    "tasks": [{
+                        "id": "build", "kind": "executor", "purpose": "build",
+                        "goal": goal, "deliverable": "root.txt",
+                        "write_set": ["root.txt"],
+                        "verify_commands": ["test -s root.txt"],
+                    }]}
+
+        root_calls = []
+        delegation = {
+            "reason": "外部 API 语义可独立只读核实，并行隔离收益大于协调成本",
+            "parent_retains": "整合 API 证据并完成 root.txt 最终交付",
+            "signals": {
+                "independent_slices": 0.8, "coupling": 0.2,
+                "shared_state": 0.2, "interface_clarity": 0.8,
+                "context_load": 0.6, "uncertainty": 0.4,
+                "verifiability": 0.8, "risk": 0.4,
+            },
+            "children": [{
+                "name": "api-evidence",
+                "goal": "核实外部 API 的限流与错误语义",
+                "kind": "discover", "deliverable": "api.md 证据表",
+                "acceptance": "每项结论可由 api.md 复核",
+                "interface": "输入 API 问题，输出 api.md",
+                "independence": "只读核实，不修改 root 共享产物",
+                "budget_share": 0.3,
+            }],
+        }
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            self.assertEqual(role, "executor")
+            if "本任务：核实外部 API" in prompt:
+                (cwd / "api.md").write_text("rate limit evidence\n",
+                                            encoding="utf-8")
+                return 0, "DONE"
+            root_calls.append(prompt)
+            if len(root_calls) == 1:
+                (cwd / "root.txt").write_text("partial\n", encoding="utf-8")
+                return 0, "DELEGATION_JSON: " + json.dumps(
+                    delegation, ensure_ascii=False)
+            self.assertIn("child_deliverables", prompt)
+            (cwd / "root.txt").write_text("final with api evidence\n",
+                                          encoding="utf-8")
+            return 0, "DONE"
+
+        def checker(material, **kw):
+            return {"verdict": "pass", "reasons": []}
+
+        ctx = QuadContext(store, name, "root", llm, session, checker,
+                          max_check_rounds=2, max_units=10, max_depth=3)
+        result = run_once(name, topics=store, ctx=ctx, max_steps=40)
+        events = store.dir(name) / "nodes" / "root" / "events.jsonl"
+        self.assertEqual(result["outcome"], "COMPLETED",
+                         (result, events.read_text(encoding="utf-8") if events.exists() else ""))
+        quad = QuadStore(store, name)
+        root = quad.load("root")
+        self.assertEqual(len(root.children_ids), 1)
+        child = quad.load(root.children_ids[0])
+        self.assertEqual(child.phase, "COMPLETED")
+        self.assertEqual(root.inherit_context.get("delegation_waves"), 1)
+        self.assertEqual(len(root_calls), 2)
+
+    def test_create_children_append_keeps_existing_subtree(self):
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.store.topic import TopicStore, tag_for
+
+        store = TopicStore()
+        name = "append-children"
+        store.create(name, "root", tag_for("human"))
+        store.ensure_workspace(name)
+        store.set_phase(name, "received", engine_version="quad_step_v1",
+                        unit_id="root", root_topic_id="root")
+        quad = QuadStore(store, name)
+        quad.init_root("root", "root", {"root_goal": "root"})
+        first = quad.create_children(
+            "root", [{"name": "a", "goal": "first child"}])
+        second = quad.create_children(
+            "root", [{"name": "b", "goal": "second child"}], append=True)
+        root = quad.load("root")
+        self.assertEqual(root.children_ids,
+                         [first[0].unit_id, second[0].unit_id])
+
+    def _make_topic(self, name, goal):
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.store.topic import TopicStore, tag_for
+        store = TopicStore()
+        store.create(name, goal, tag_for("human"))
+        store.ensure_workspace(name)
+        store.set_phase(name, "received", engine_version="quad_step_v1",
+                        unit_id="root", root_topic_id="root")
+        QuadStore(store, name).init_root("root", goal, {"root_goal": goal})
+        return store
+
+    def test_exploration_evidence_replans_executor(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        from agent_stack.store.quad import QuadStore
+        name, goal = "exploration-replan", "build researched deliverable"
+        store = self._make_topic(name, goal)
+
+        def llm(prompt, *, kind="", **kw):
+            if "EXPLORATION_REPLAN" in prompt:
+                return {"action": "revise",
+                        "reason": "探索证明旧接口不可用，必须改写新文件",
+                        "tasks": [{
+                            "id": "build-new", "kind": "executor",
+                            "purpose": "build", "goal": "build new deliverable",
+                            "deliverable": "new.txt", "write_set": ["new.txt"],
+                            "verify_commands": ["test -s new.txt"],
+                            "rubric": [], "depends_on": ["probe"],
+                            "parallel": True}]}
+            if kind == "macro":
+                return {"subdivide": False, "reason": "leaf", "children": []}
+            return {"execution_mode": "standard", "mode": "executing",
+                    "unknowns": [{"id": "u1", "area": "environment",
+                                  "question": "接口是否可用",
+                                  "resolved_by": "probe"}],
+                    "tasks": [
+                        {"id": "probe", "kind": "explorer",
+                         "purpose": "discover", "goal": "probe interface",
+                         "deliverable": "research.md",
+                         "write_set": ["research.md"],
+                         "verify_commands": [], "rubric": ["证据可复核"],
+                         "depends_on": [], "parallel": True},
+                        {"id": "build-old", "kind": "executor",
+                         "purpose": "build", "goal": "build old deliverable",
+                         "deliverable": "old.txt", "write_set": ["old.txt"],
+                         "verify_commands": ["test -s old.txt"],
+                         "rubric": [], "depends_on": ["probe"],
+                         "parallel": True}]}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                (cwd / "research.md").write_text("old API removed\n", encoding="utf-8")
+                return 0, "PLAN_CHANGE: old API removed"
+            if role == "assembler":
+                (cwd / "report.md").write_text(
+                    "## 结论\n### 决策\n- 改用新接口\n## 交付物\n- research.md\n"
+                    "## 验证\n- 证据已核对\n## 限制\n### 风险\n- 无\n",
+                    encoding="utf-8")
+                return 0, "DONE"
+            self.assertIn("build new deliverable", prompt)
+            (cwd / "new.txt").write_text("new\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = QuadContext(store, name, "root", llm, session,
+                          lambda *a, **kw: {"verdict": "pass", "reasons": []},
+                          max_check_rounds=2, max_units=10, max_depth=3)
+        result = run_once(name, topics=store, ctx=ctx, max_steps=50)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        workspace = store.dir(name) / "workspace"
+        self.assertTrue((workspace / "new.txt").is_file())
+        self.assertFalse((workspace / "old.txt").exists())
+        root = QuadStore(store, name).load("root")
+        self.assertEqual(root.inherit_context["exploration_replan"]["action"],
+                         "revise")
+        self.assertEqual(root.handoff["decisions"], ["改用新接口"])
+
+    def test_failed_child_is_isolated_for_parent_decision(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        from agent_stack.store.quad import QuadStore
+        name, goal = "partial-child-failure", "integrate two modules"
+        store = self._make_topic(name, goal)
+        children = [
+            {"name": "good", "goal": "build good module", "kind": "build",
+             "deliverable": "good.txt", "acceptance": "good.txt exists",
+             "depends_on": []},
+            {"name": "bad", "goal": "build bad module", "kind": "build",
+             "deliverable": "bad.txt", "acceptance": "bad.txt exists",
+             "depends_on": []},
+        ]
+        aspects = [
+            {"id": "a1", "kind": "implementation", "question": "模块实现",
+             "status": "covered_by_child", "owner": "good", "evidence": ""},
+            {"id": "a2", "kind": "implementation", "question": "坏模块实现",
+             "status": "covered_by_child", "owner": "bad", "evidence": ""},
+            {"id": "a3", "kind": "situation", "question": "现状",
+             "status": "resolved", "owner": "",
+             "evidence": "父级探索报告 research.md 已确认两个模块边界"},
+            {"id": "a4", "kind": "verification", "question": "验收",
+             "status": "covered_by_parent", "owner": "",
+             "evidence": "父级 E1/C3 检查子交付文件与集成报告"},
+        ]
+
+        def llm(prompt, *, kind="", **kw):
+            if kind == "macro":
+                if "目标：integrate two modules" in prompt:
+                    return {"schema": "decomposition_v2", "subdivide": True,
+                            "reason": "two independent modules",
+                            "aspects": aspects, "children": children}
+                return {"subdivide": False, "reason": "leaf", "children": []}
+            if "retry bad module" in prompt:
+                return {"execution_mode": "direct", "mode": "executing",
+                        "tasks": [{"id": "bad-retry", "kind": "executor",
+                                   "purpose": "build", "goal": "retry bad module",
+                                   "deliverable": "bad.txt",
+                                   "write_set": ["bad.txt"],
+                                   "verify_commands": ["test -s bad.txt"]}]}
+            if "build good module" in prompt:
+                return {"execution_mode": "direct", "mode": "executing",
+                        "tasks": [{"id": "good", "kind": "executor",
+                                   "purpose": "build", "goal": "build good module",
+                                   "deliverable": "good.txt",
+                                   "write_set": ["good.txt"],
+                                   "verify_commands": ["test -s good.txt"]}]}
+            if "build bad module" in prompt:
+                return {"execution_mode": "direct", "mode": "executing",
+                        "tasks": [{"id": "bad", "kind": "executor",
+                                   "purpose": "build", "goal": "build bad module",
+                                   "deliverable": "bad.txt",
+                                   "write_set": ["bad.txt"],
+                                   "verify_commands": ["test -s missing.txt"]}]}
+            return {"execution_mode": "standard", "mode": "executing",
+                    "tasks": [{"id": "probe", "kind": "explorer",
+                               "purpose": "discover", "goal": "probe modules",
+                               "deliverable": "research.md",
+                               "write_set": ["research.md"],
+                               "verify_commands": [], "rubric": ["证据可复核"]}]}
+
+        partial_calls = []
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                (cwd / "research.md").write_text("two modules\n", encoding="utf-8")
+            elif role == "assembler":
+                (cwd / "report.md").write_text(
+                    "## 结论\n- 已汇总\n## 交付物\n- research.md\n"
+                    "## 验证\n- 已核对\n## 限制\n- 见部分交付\n",
+                    encoding="utf-8")
+            elif "本任务：retry bad module" in prompt:
+                (cwd / "bad.txt").write_text("bad retry\n", encoding="utf-8")
+            elif ('"partial_delivery":' in prompt
+                    or '"partial_delivery_resolved":' in prompt):
+                partial_calls.append(prompt)
+                if len(partial_calls) == 1:
+                    failed_id = re.search(
+                        r'"failed": \[{"failure_reason".*?"unit_id": "([^"]+)"',
+                        prompt).group(1)
+                    return 0, "DELEGATION_JSON: " + json.dumps({
+                        "reason": "失败模块可隔离换策略重试，收益大于协调成本",
+                        "parent_retains": "整合 good 与 retry 结果并完成交付",
+                        "signals": {"independent_slices": 0.8, "coupling": 0.2,
+                                    "shared_state": 0.2, "interface_clarity": 0.8,
+                                    "context_load": 0.5, "uncertainty": 0.3,
+                                    "verifiability": 0.9, "risk": 0.3},
+                        "children": [{
+                            "name": "bad-retry", "goal": "retry bad module",
+                            "kind": "build", "deliverable": "bad.txt",
+                            "acceptance": "bad.txt exists and is non-empty",
+                            "interface": "输入模块规格，输出 bad.txt",
+                            "independence": "只写 bad.txt，不改 good 模块",
+                            "budget_share": 0.3,
+                            "replaces_unit_id": failed_id}]},
+                        ensure_ascii=False)
+                target = cwd / "reverse" / "root" / "integration.md"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("integrated good and retried bad\n",
+                                  encoding="utf-8")
+            elif "本任务：build good module" in prompt:
+                (cwd / "good.txt").write_text("good\n", encoding="utf-8")
+            elif "本任务：build bad module" in prompt:
+                (cwd / "bad.txt").write_text("bad\n", encoding="utf-8")
+            else:
+                raise AssertionError(prompt[:500])
+            return 0, "DONE"
+
+        ctx = QuadContext(store, name, "root", llm, session,
+                          lambda *a, **kw: {"verdict": "pass", "reasons": []},
+                          max_check_rounds=2, max_units=10, max_depth=3)
+        result = run_once(name, topics=store, ctx=ctx, max_steps=80)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        quad = QuadStore(store, name)
+        root = quad.load("root")
+        phases = sorted(quad.load(x).phase for x in root.children_ids)
+        self.assertEqual(phases, ["COMPLETED", "COMPLETED", "FAILED"])
+        replaced = [quad.load(x) for x in root.children_ids
+                    if quad.load(x).superseded_by]
+        self.assertEqual(len(replaced), 1)
+        self.assertNotIn("partial_delivery", root.inherit_context)
+        self.assertEqual(
+            len(root.inherit_context["partial_delivery_resolved"]["failed"]), 1)
+        self.assertTrue((store.dir(name) / "workspace" / "good.txt").is_file())
+        # 验绿才合入：只有 retry 的 bad.txt 进入共享主线。
+        self.assertEqual(
+            (store.dir(name) / "workspace" / "bad.txt").read_text(encoding="utf-8"),
+            "bad retry\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

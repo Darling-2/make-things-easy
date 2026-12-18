@@ -411,18 +411,25 @@ try:
         stJ.append_event("afail", {"event": "plan.review",
                                    "defects": ["目标点名的产物没被写集覆盖"]})
         rJ = A.retrial_tick(stJ)
-        check("failed 被自动重试（回到失败阶段）",
-              rJ.get("topic") == "afail"
-              and stJ.load("afail").phase == TopicPhase.PLANNING.value,
+        # legacy 引擎已删除：intake.retry 对 legacy 明确拒绝，自动重试
+        # 不得把账本 topic 假装推进回失败阶段（Quad 失败走
+        # quad-escalation-resolve 受控重开，不走这条 legacy 路）。
+        check("legacy failed 被明确拒绝不推进（引擎已删）",
+              rJ.get("topic") != "afail"
+              and stJ.load("afail").phase == TopicPhase.FAILED.value,
               str(rJ))
         tJ = stJ.load("afail")
         check("缺陷清单进了 review_feedback（生产者开跑即见）",
               "产物没被写集覆盖" in (tJ.review_feedback or {}).get("plan", ""),
               str(tJ.review_feedback))
-        check("重试计数 +1", int(tJ.auto_retries) == 1, str(tJ.auto_retries))
-        check("流水有 auto_retry 行",
-              "auto_retry" in (Path(os.environ["AGENT_STACK_LIFE_DIR"])
-                               / "autonomy.jsonl").read_text(encoding="utf-8"), "")
+        check("legacy 拒绝不烧重试计数且进冷却",
+              int(tJ.auto_retries) == 0
+              and int(tJ.auto_backoff_s or 0)
+              >= int(A._limits()["auto_retry_cooldown_s"]),
+              f"{tJ.auto_retries}/{tJ.auto_backoff_s}")
+        check("流水有 auto_retry_refused 行（拒绝留痕不静默）",
+              "auto_retry_refused" in (Path(os.environ["AGENT_STACK_LIFE_DIR"])
+                                       / "autonomy.jsonl").read_text(encoding="utf-8"), "")
         # 上限分支要"failed 且 auto_retries>=max"才走得到——tick1 重试后
         # afail 已回到 planning（不再是候选），所以这里另造一条直达人心的。
         # 2026-11-07 跳过续做口径：无可交付 → 计数重置 + 指数冷却，
@@ -482,9 +489,18 @@ try:
               "")
         check("人按『人工终止』的失败永不自动碰",
               not A.retrial_tick(_failed_manual(stJ)).get("topic"), "")
-        # 拒收不堵队列（2026-11-10）：intake.retry 拒收（老账缺
-        # failed_at_phase 且 rounds 也推不出）只跳过它自己，后面的
-        # failed 仍被重试——旧版直接 return，一个老账挡死整条自愈线。
+        # 拒收不堵队列（2026-11-10）：intake.retry 拒收只跳过它自己，
+        # 后面的候选仍被逐个处理——旧版直接 return，一个老账挡死整条
+        # 自愈线。legacy 删除后所有 legacy 候选都会被拒收，核心行为
+        # 变成：同 tick 内每个候选都被拒收留痕+进冷却，无一被堵在
+        # 队首后面；Quad 盖戳的 failed 则完全不进这条 legacy 路
+        # （受控重开归 quad-escalation-resolve），也不堵队列。
+        stJ.create("qfail", "目标 Q", tag_for("autonomous"))
+        stJ.set_phase("qfail", TopicPhase.FAILED.value,
+                      failed_at_phase=TopicPhase.PLANNING.value,
+                      closed_reason="规划多轮未通过",
+                      engine_version="quad_step_v1",
+                      updated_at="2099-01-02 00:00:00")
         stJ.create("anophase", "目标 W", tag_for("autonomous"))
         stJ.set_phase("anophase", TopicPhase.FAILED.value,
                       closed_reason="规划多轮未通过",
@@ -494,8 +510,22 @@ try:
                       failed_at_phase=TopicPhase.PLANNING.value,
                       closed_reason="规划多轮未通过")
         rX = A.retrial_tick(stJ)
-        check("拒收的候选不堵队列：后面的 failed 仍被自动重试",
-              rX.get("topic") == "afail9", str(rX))
+        refused_topics = {
+            json.loads(ln).get("topic")
+            for ln in (Path(os.environ["AGENT_STACK_LIFE_DIR"])
+                       / "autonomy.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and json.loads(ln).get("kind") == "auto_retry_refused"}
+        check("拒收的候选不堵队列：后面的 failed 仍被逐个拒收进冷却",
+              {"anophase", "afail9"} <= refused_topics
+              and int(stJ.load("afail9").auto_backoff_s or 0)
+              >= int(A._limits()["auto_retry_cooldown_s"])
+              and stJ.load("afail9").phase == TopicPhase.FAILED.value,
+              f"{rX} refused={sorted(refused_topics)}")
+        check("Quad 盖戳 failed 不进 legacy 自动重试（不碰也不堵）",
+              "qfail" not in refused_topics
+              and stJ.load("qfail").phase == TopicPhase.FAILED.value
+              and int(stJ.load("qfail").auto_retries or 0) == 0,
+              str(stJ.load("qfail").phase))
         check("拒收留了痕（autonomy.jsonl 有 refused 行）",
               "auto_retry_refused" in (Path(os.environ["AGENT_STACK_LIFE_DIR"])
                                        / "autonomy.jsonl").read_text(encoding="utf-8"),

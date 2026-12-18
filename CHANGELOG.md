@@ -6,6 +6,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.76.0] — 2026-12-18
+
+- 便携插件架构（docs/PORTABLE_PLUGIN_ZH.md）：agent 注册表按 PATH 发现本机 claude/codex/hermes 等、每 Unit spec.agent 路由（Unit>角色>默认，降级显式标记）、外部模型供应聚合适配 magpie/LiteLLM/任意 OpenAI 兼容端点（只认协议不存密钥）。任意设备、任意 agent/API、厂商升级不锁死。
+
 ## [6.75.0] — 2026-12-18
 
 - 复用外部优点（见 docs/EXTERNAL_REUSE_ZH.md）：Magentic-One 进展账本停滞评估、AI Scientist 提议新颖性去重（manager/explorer 共用）、ROMA/WriteHERE 认知类型标注进 Unit spec。

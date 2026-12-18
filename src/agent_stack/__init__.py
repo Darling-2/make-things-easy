@@ -25,4 +25,4 @@ model-allocator.py / lib/apply-config.py / bridge.run_agent），
 冷启动地图见仓库根 AGENTS.md；现状架构全文见 docs/ARCHITECTURE-V4.md。
 """
 
-__version__ = "6.75.0"
+__version__ = "6.76.0"

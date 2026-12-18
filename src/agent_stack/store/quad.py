@@ -169,6 +169,19 @@ class QuadStore:
             if expected_rev is not None and rec.rev != int(expected_rev):
                 raise RuntimeError(
                     f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+            if rec.phase in {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+                retire = (fields.get("control_state") == "retired"
+                          and fields.get("superseded_by"))
+                resurrect = {"schedule_state", "control_state"} & set(fields)
+                allowed_terminal = {"superseded_by", "handoff", "usage",
+                                    "session_usage", "producer_models"}
+                if retire:
+                    allowed_terminal |= {"control_state"}
+                    resurrect -= {"control_state"}
+                if resurrect or set(fields) - allowed_terminal:
+                    raise ValueError(
+                        f"终态 Unit 不可经 update 改活：{uid}/{rec.phase} "
+                        f"fields={sorted(fields)}")
             d = rec.to_dict()
             d.update(fields)
             d["rev"] = rec.rev + 1

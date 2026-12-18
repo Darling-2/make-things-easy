@@ -6,6 +6,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.69.0] — 2026-12-18
+
+- 可靠性守卫：outbox claim 尊重退避、空 token 不能清他人租约、已投递回执不能打成 dead；终态 Unit 不可经 update 改活（retire+superseded 例外）。
+- Legacy drain 观测：`scripts/legacy-drain.py` 统计活跃 legacy topic，给出删除就绪判据（只观测不迁移）。
+- 入口清单 `docs/ENTRYPOINTS.md` + `scripts/entrypoint-check.py` 校验；模型生成数据 `config/model-provenance.json` 哈希清单与 drift 检查。
+
 ## [6.68.0] — 2026-12-18
 
 - Attempt 策略阶梯：缺陷指纹归一化计数，首次保留会话、第二次强制新会话并换策略、第三次禁止原样重试（委派/重规划/降级）。

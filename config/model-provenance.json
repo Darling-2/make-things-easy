@@ -1,0 +1,19 @@
+{
+  "schema": "model_provenance_v1",
+  "generated_at": "2026-12-18T06:10:01.225993+00:00",
+  "generator": "scripts/model-provenance.py",
+  "files": {
+    "model-rank.json": {
+      "sha256": "71eaae59e951b9dfebf4a0c0d7958f98a7418c8d963f675724629c7a9e94554e",
+      "bytes": 596620
+    },
+    "model-rank-kind.json": {
+      "sha256": "de59cb810b185629b06aec5fdd1a8f5bb77febc031eeaf2de3124abc8b578cc6",
+      "bytes": 64688
+    },
+    "model-limits.json": {
+      "sha256": "f7df01e0d06525e3bca5b0a0513114ce687f8dea47c19f74ee9d6a9eecde7bde",
+      "bytes": 25096
+    }
+  }
+}

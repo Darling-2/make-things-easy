@@ -1,5 +1,7 @@
 # 完善路线图
 
+> 更新（6.69.0，2026-12-18）：outbox/终态守卫、legacy drain 观测、入口清单与模型 provenance。下一步真实 pilot 校准与 planner 只读会话。
+>
 > 更新（6.68.0，2026-12-18）：attempt 策略阶梯、capture/dashboard 安全、bench command adapter 与 pilot manifest。下一步用真实 adapter 跑 pilot 校准，再决定 planner 只读会话与 legacy drain。
 >
 > 更新（6.67.0，2026-12-18）：子树预算配额与软降级、规划证据包、合并后复验与共享回退回滚落地。下一步：真实同预算 pilot 校准、只读 planner 会话、attempt 策略阶梯。

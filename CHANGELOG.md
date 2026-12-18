@@ -6,6 +6,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.70.1] — 2026-12-18
+
+- CI 修复续：hardening 测试改从 `flow/quad_bench.py` 加载（Ubuntu CI 唯一失败项）；`scripts/quad-bench.py` 转发导出公共函数保持兼容。
+
 ## [6.70.0] — 2026-12-18
 
 - CI 修复：终态守卫收窄为只拦 schedule_state=ready 改活（兼容终态清理/legacy journal 自愈）；outbox claim 恢复人工重投语义（自动调度由 due() 尊重退避）；quad-bench 实现迁入 `flow/quad_bench.py`，scripts 只留薄入口（layering 闸门）；bench 测试与 pilot 验收改跨平台 Python 命令（Windows 可跑）。

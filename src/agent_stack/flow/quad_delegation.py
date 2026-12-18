@@ -231,7 +231,13 @@ def validate_children(children, *, parent_goal="", allow_single=True,
                 problems.append(f"{left_name} 与 {right_name} 的 goal 高度重叠")
     for i, (left_name, left_writes) in enumerate(write_sets):
         for right_name, right_writes in write_sets[i + 1:]:
-            overlap = sorted(left_writes & right_writes)
+            def norm_write(x):
+                return _text(x).replace("\\", "/").strip("/").casefold()
+            overlap = sorted(
+                f"{a}~{b}" for a in left_writes for b in right_writes
+                if norm_write(a) == norm_write(b)
+                or norm_write(a).startswith(norm_write(b) + "/")
+                or norm_write(b).startswith(norm_write(a) + "/"))
             if overlap:
                 problems.append(f"{left_name} 与 {right_name} 写集重叠：{overlap[:4]}")
     return problems
@@ -258,10 +264,10 @@ def parse_delegation_request(text):
     if len(_text(request.get("parent_retains"))) < 8:
         problems.append("委派必须说明父 agent 保留的整合责任")
     signals = request.get("signals")
-    if signals is not None and not isinstance(signals, dict):
-        problems.append("signals 必须是对象")
+    if not isinstance(signals, dict):
+        problems.append("signals 必须是对象；省略信号不能绕过 solo 判定")
     decision = assess(signals if isinstance(signals, dict) else None)
-    if isinstance(signals, dict) and decision.shape == "solo":
+    if decision.shape == "solo":
         problems.append(
             "自报信号不支持拆分（耦合/共享状态过高或接口不清）："
             + "；".join(decision.rationale))

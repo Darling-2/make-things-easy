@@ -201,7 +201,8 @@ assembler 收到有界 task output，并被要求综合决策、假设、风险�
   spec/handoff、探索后 replan、失败子隔离/替代重试与验绿才合入。
 - `tests/unit/test_unit_tasks.py`、`test_quad_decomposition.py`、
   `test_quad_cross_deps.py`、`test_budget.py` 通过。
-- `tests/unit/test_quad_unit.py` 68 项全量通过（88.6s）。
+- `tests/unit/test_quad_unit.py` 71 项全量通过；v6.66 新增
+  `test_hardening_v266.py` 6 项。
 
 其余仓库闸门结果以提交 PR 描述为准；本文不预先声称全量通过。
 
@@ -212,24 +213,24 @@ assembler 收到有界 task output，并被要求综合决策、假设、风险�
 1. **带工具的 planner**：只读文件/搜索/探查命令的会话，而非单次 JSON；
    同时注入兄弟状态、深度成本和历史成本估计。当前 replan 已让探索证据
    改变计划，但 planner 本身仍无工具。
-2. **typed ports 真校验**：spec 已保存 ports/interface，但依赖 READY
-   仍未对 artifact schema/version 做接口形状校验。
+2. **typed ports 扩面**：v6.66 已落地 port_v2 的 JSON schema 子集、
+   Python symbol/参数、producer_task、指纹与期望版本校验；CLI/HTTP
+   contract command 的控制面执行与更完整 schema 仍待补。
 3. **共享回退路径验绿才提交**：隔离 worktree 已验绿才合入；无法建隔离树
    时的共享工作区路径仍可能先提交后返工。
 4. **预算信封完整下沉**：动态委派已有份额与 15% 预留；Macro 子树配额、
    任务类型成本估计、触顶自动降级（小模型/砍可选分支）未完成。
 5. **调度价值密度**：当前是下游解锁/阶段/深度启发式；价值、预估成本、
    等待老化与事件驱动补位未校准。
-6. **上下文工具真注册**：typed handoff 与有界继承已落地；Tier3
-   `search_archive`/`inspect_artifact` 是否真注册到 agent 会话仍需核实，
-   未注册就应删除提示词许诺。
+6. **上下文工具会话级验证**：v6.66 已把 Tier3 提示改为绝对脚本路径，
+   审计不可写显式降级；仍需在真实 Hermes/沙箱会话里证明 agent 能调用。
 7. **legacy 冻结与平面拆分**：unit_runner/pipeline/life 只修崩溃，
    给旧在飞 Topic 设排空期限后整链删除；内核与 model-supply、ops-life、
    paper-eval、dashboard 分包或分仓；入口收口为一个 Python CLI；
    生成数据移出 git；配置面收口。
-8. **真实基准**：给评测框架加 Quad 臂，题型换成真正需要分解的任务
-   （多文件重构、跨源调研、长链运维），同预算对强单 agent 基线，
-   记录质量、token、延迟、重试、产物采用率和验证结果。
+8. **真实基准**：v6.66 已有 `scripts/quad-bench.py` manifest/fake
+   harness/配对统计与 attempt ledger；仍需真实 adapter 跑 12–20 个
+   pilot 任务，同预算对强单 agent 基线后才能声称分解收益。
 
 ## 外部依据
 

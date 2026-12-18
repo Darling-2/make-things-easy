@@ -1151,6 +1151,19 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
             if "CAS" not in str(exc) or attempt == 3:
                 raise
     _write_json(_node_dir(ctx, uid) / "checks" / f"{label}.json", verdict)
+    try:
+        from agent_stack.flow.attempt_ledger import append_attempt
+        append_attempt(ctx.topics.dir(ctx.topic), {
+            "arm": "quad_adaptive", "unit_id": uid, "gate": label,
+            "kind": "checker", "model": verdict.get("auditor_model") or "",
+            "model_family": verdict.get("auditor_family") or "",
+            "execution_mode": mode, "verdict": verdict.get("verdict") or "",
+            "confidence": verdict.get("confidence"),
+            "evidence_coverage": verdict.get("evidence_coverage"),
+            "verify_ok": passed, "rework": not passed and not infra,
+            "spec": u.spec or {}})
+    except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
+        pass
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
                                  "reasons": list(verdict.get("reasons") or [])[:6]})
@@ -2412,6 +2425,18 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 event = "unit.task.completed" if ok else "unit.task.verify_failed"
                 if result.get("policy_rejected"):
                     event = "unit.task.policy_rejected"
+                try:
+                    from agent_stack.flow.attempt_ledger import append_attempt
+                    append_attempt(ctx.topics.dir(ctx.topic), {
+                        "arm": "quad_adaptive", "unit_id": u.unit_id,
+                        "task_id": task_id, "kind": role,
+                        "model": result.get("model") or "",
+                        "execution_mode": u.execution_mode,
+                        "verify_ok": ok, "rework": not ok,
+                        "adopted": bool(result.get("merged") or result.get("committed")),
+                        "spec": u.spec or {}})
+                except Exception:  # noqa: swallow（attempt 账本失败不阻断任务落盘）
+                    pass
                 ctx.store.append_event(u.unit_id, {
                     "event": event, "task_id": task_id, "kind": role,
                     "capacity": capacity_reason,
@@ -2421,8 +2446,9 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                     completed.add(task_id)
                     try:
                         from agent_stack.flow import quad_contracts as QC
-                        QC.publish_unit_exports(ctx.store,
-                                                ctx.store.load(u.unit_id), wt)
+                        QC.publish_unit_exports(
+                            ctx.store, ctx.store.load(u.unit_id), wt,
+                            producer_task=task_id)
                     except Exception as exc:  # noqa: BLE001  # noqa: swallow（早发布失败留痕，不阻断任务完成）
                         ctx.store.append_event(u.unit_id, {
                             "event": "unit.export.publish_error",

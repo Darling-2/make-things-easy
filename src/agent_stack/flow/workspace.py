@@ -958,15 +958,21 @@ def frozen_patterns(frozen: Path | None = None) -> list[str]:
     是纯函数模块，不该自己去读文件，所以由调用方把清单注入。读法只此一处，
     免得两处解析出的清单形状不一致（少读一个 key 就是一条静默的漏拦）。
     """
-    p = frozen or (_stack_root() / "config" / "frozen.json")
-    try:
-        return [str(x) for x in
-                (json.loads(Path(p).read_text(encoding="utf-8")) or {})
-                .get("frozen") or []]
-    except (OSError, ValueError):
-        # 读不到清单时返回空（放行）。这是**已知的取舍**：
-        # 拦住一切会让系统在配置损坏时完全停摆，而放行至少还能跑。
-        return []
+    candidates = [Path(frozen)] if frozen else [
+        _stack_root() / "config" / "frozen.json",
+        Path(__file__).resolve().parents[3] / "config" / "frozen.json",
+    ]
+    for p in candidates:
+        try:
+            patterns = [str(x) for x in
+                        (json.loads(p.read_text(encoding="utf-8")) or {})
+                        .get("frozen") or []]
+        except (OSError, ValueError):  # noqa: swallow（尝试源码树冻结清单，仍失败则下方 fail-closed）
+            continue
+        if patterns:
+            return patterns
+    # fail-closed：冻结清单损坏/缺失时宁可暂停自主落地，也不能静默拆闸。
+    return ["**"]
 
 
 def frozen_hit(paths: list[str], frozen: Path | None = None) -> list[str]:

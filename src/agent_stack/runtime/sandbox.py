@@ -144,7 +144,8 @@ def secret_mask_args() -> list[str]:
     from .. import config
     out: list[str] = []
     masked: list[Path] = []
-    for d in (config.private_dir(), config.STACK / "secrets"):
+    home = Path.home()
+    for d in (config.private_dir(), config.STACK / "secrets", home / ".ssh", home / ".aws", home / ".gnupg", home / ".config" / "gh"):
         try:
             if d.is_dir() and d.resolve() not in [m.resolve() for m in masked]:
                 masked.append(d)
@@ -209,7 +210,7 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
         pydeps = None
 
     argv = [
-        BWRAP,
+        BWRAP, "--clearenv",
         "--ro-bind", "/", "/",
         "--dev", "/dev", "--proc", "/proc",
         "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
@@ -218,8 +219,15 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
         "--setenv", SANDBOXED_ENV, "1",
         "--chdir", str(wd),
     ]
+    for key in ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ"):
+        if os.environ.get(key):
+            argv += ["--setenv", key, os.environ[key]]
     if writable_wd:
         argv += ["--bind", str(wd), str(wd)]
+        git_dir = Path(wd) / ".git"
+        if git_dir.exists():
+            # verify 是模型命令；.git 可写等于给宿主 git 埋 hook/config 逃逸。
+            argv += ["--ro-bind", str(git_dir), str(git_dir)]
     else:
         argv += ["--ro-bind", str(wd), str(wd)]
     if pydeps is not None:

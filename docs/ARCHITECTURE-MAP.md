@@ -42,8 +42,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/quad_runner.py` | Quad 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合 |
 | `flow/quad_decomposition.py` | 拆分契约 v2：C1 task purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
 | `flow/quad_delegation.py` | 自适应委派经济学、动态委派协议与子契约校验（默认 solo） |
-| `flow/quad_handoff.py` | typed handoff 解析：决策/假设/风险/未决问题/证据 |
-| `contracts/unit_spec.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
+| `flow/quad_handoff.py、flow/attempt_ledger.py` | typed handoff 解析：决策/假设/风险/未决问题/证据 |
+| `contracts/unit_spec.py、contracts/port.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_runner.py` | 旧容器链执行器（兼容，不用于新任务） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
 | `flow/roles.py` | 可派角色注册表（`_RUNNABLE`） |

@@ -244,10 +244,13 @@ def _append_audit(topic: Path, log_name: str, record: dict) -> str:
     except Exception:  # noqa: BLE001  # noqa: swallow（审计时间戳拿不到不阻断只读查看）
         record.setdefault("ts", "")
     log_dir = topic / "transcripts"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with open(log_dir / log_name, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        fh.flush()
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / log_name, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+    except OSError:
+        return ""
     return f"transcripts/{log_name}"
 
 
@@ -287,6 +290,7 @@ def inspect_artifact(topic_dir: Path | str, unit_id: str, path: str,
         "content": body[:limit],
         "truncated": len(body) > limit,
         "audit_ref": audit_ref,
+        "audit_status": "recorded" if audit_ref else "audit_unavailable",
     }
 
 
@@ -301,7 +305,8 @@ def search_archive(topic_dir: Path | str, query: str, *, top_k: int = 6,
     }
     audit_ref = _append_audit(topic, "archive-search.jsonl", audit)
     return {"ok": True, "query": str(query or ""), "results": rows,
-            "audit_ref": audit_ref}
+            "audit_ref": audit_ref,
+            "audit_status": "recorded" if audit_ref else "audit_unavailable"}
 
 
 __all__ = ["index_file", "index_unit_tree", "index_topic_tree", "retrieve",

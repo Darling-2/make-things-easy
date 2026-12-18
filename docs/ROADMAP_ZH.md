@@ -1,5 +1,7 @@
 # 完善路线图
 
+> 更新（6.70.0，2026-12-18）：CI 修复（守卫收窄、bench 分层与跨平台）。
+>
 > 更新（6.69.0，2026-12-18）：outbox/终态守卫、legacy drain 观测、入口清单与模型 provenance。下一步真实 pilot 校准与 planner 只读会话。
 >
 > 更新（6.68.0，2026-12-18）：attempt 策略阶梯、capture/dashboard 安全、bench command adapter 与 pilot manifest。下一步用真实 adapter 跑 pilot 校准，再决定 planner 只读会话与 legacy drain。

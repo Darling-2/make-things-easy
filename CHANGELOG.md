@@ -6,6 +6,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.70.0] — 2026-12-18
+
+- CI 修复：终态守卫收窄为只拦 schedule_state=ready 改活（兼容终态清理/legacy journal 自愈）；outbox claim 恢复人工重投语义（自动调度由 due() 尊重退避）；quad-bench 实现迁入 `flow/quad_bench.py`，scripts 只留薄入口（layering 闸门）；bench 测试与 pilot 验收改跨平台 Python 命令（Windows 可跑）。
+
 ## [6.69.0] — 2026-12-18
 
 - 可靠性守卫：outbox claim 尊重退避、空 token 不能清他人租约、已投递回执不能打成 dead；终态 Unit 不可经 update 改活（retire+superseded 例外）。

@@ -204,8 +204,7 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0) -> dict | None:
         until = float(lease.get("until_ts") or 0) if isinstance(lease, dict) else 0
         if row.get("state") != QUEUED or until > now:
             return
-        if float(row.get("next_attempt_ts") or 0) > now:
-            return  # 退避未到期不能靠 claim 绕过
+        # claim 是显式投递（可人工重投绕过退避）；自动调度走 due() 过滤退避。
         row["delivery_lease"] = {
             "owner": str(owner), "token": uuid.uuid4().hex,
             "until_ts": now + max(5.0, ttl_s)}

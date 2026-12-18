@@ -6,6 +6,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.70.2] — 2026-12-18
+
+- CI 修复续：architecture legacy import 棘轮路径改 as_posix 归一化（Windows 反斜杠导致误报扩散）。
+
 ## [6.70.1] — 2026-12-18
 
 - CI 修复续：hardening 测试改从 `flow/quad_bench.py` 加载（Ubuntu CI 唯一失败项）；`scripts/quad-bench.py` 转发导出公共函数保持兼容。

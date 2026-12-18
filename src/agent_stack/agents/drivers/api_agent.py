@@ -163,6 +163,10 @@ class ApiAgent:
                 command = str(args.get("command") or "").strip()
                 if not command:
                     return "ERROR: run_command 需要 command"
+                from agent_stack.runtime.sandbox import refuse_reason
+                why = refuse_reason(command)
+                if why:
+                    return f"ERROR: 命令被拒绝：{why}"
                 from agent_stack.ports import exec as P_EXEC
                 result = P_EXEC.run(command, cwd=req.cwd, timeout=60,
                                     shell=True)

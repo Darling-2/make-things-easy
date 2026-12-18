@@ -16,6 +16,32 @@ from __future__ import annotations
 
 import os
 import shlex
+
+MAX_OUTPUT_CHARS = 2_000_000
+
+
+def _cap(text: str) -> str:
+    text = text or ""
+    if len(text) > MAX_OUTPUT_CHARS:
+        return text[:MAX_OUTPUT_CHARS] + "\n[输出截断：超过上限]"
+    return text
+
+
+def _preexec_limits():  # pragma: no cover - 子进程内执行
+    try:
+        import resource
+        # 内存 2GB、CPU 600s、文件 512MB、进程数 512：防 fork bomb/吃满。
+        for res, lim in ((resource.RLIMIT_AS, 2 << 30),
+                         (resource.RLIMIT_CPU, 600),
+                         (resource.RLIMIT_FSIZE, 512 << 20),
+                         (resource.RLIMIT_NPROC, 512)):
+            try:
+                resource.setrlimit(res, (lim, lim))
+            except Exception:  # noqa: BLE001,S110  # noqa: swallow（单项限额设置失败不阻断命令执行，其余限额仍生效）
+                pass
+    except Exception:  # noqa: BLE001,S110  # noqa: swallow（无 resource 模块的平台跳过限额，命令仍受超时与输出上限约束）
+        pass
+
 import signal
 import subprocess
 import time
@@ -159,6 +185,7 @@ class SubprocessExec:
                 encoding="utf-8",
                 errors="replace",       # 中文输出遇坏字节不能让整轮失败
                 start_new_session=True,  # 超时才能杀整组
+                preexec_fn=_preexec_limits if os.name == "posix" else None,
             )
         except FileNotFoundError:
             return ExecResult(127, "", f"命令不存在：{argv[0]}", False,
@@ -169,8 +196,8 @@ class SubprocessExec:
 
         try:
             out, err = p.communicate(input=stdin, timeout=tmo or None)
-            return ExecResult(p.returncode, (out or "").strip(),
-                              (err or "").strip(), False,
+            return ExecResult(p.returncode, _cap((out or "").strip()),
+                              _cap((err or "").strip()), False,
                               round(time.time() - t0, 2))
         except subprocess.TimeoutExpired:
             _kill_tree(p.pid)

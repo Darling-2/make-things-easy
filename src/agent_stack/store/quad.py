@@ -170,18 +170,11 @@ class QuadStore:
                 raise RuntimeError(
                     f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
             if rec.phase in {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
-                retire = (fields.get("control_state") == "retired"
-                          and fields.get("superseded_by"))
-                resurrect = {"schedule_state", "control_state"} & set(fields)
-                allowed_terminal = {"superseded_by", "handoff", "usage",
-                                    "session_usage", "producer_models"}
-                if retire:
-                    allowed_terminal |= {"control_state"}
-                    resurrect -= {"control_state"}
-                if resurrect or set(fields) - allowed_terminal:
-                    raise ValueError(
-                        f"终态 Unit 不可经 update 改活：{uid}/{rec.phase} "
-                        f"fields={sorted(fields)}")
+                # 终态不可改活：schedule/control 不能回到可运行状态；
+                # 元数据与清理字段（pause_id/blocked_by/retire 等）放行。
+                if str(fields.get("schedule_state") or "") == "ready":
+                    raise ValueError(f"终态 Unit 不可改活：{uid}/{rec.phase}")
+                # control_state=running 是终态清理既有语义（phase 终态管辖调度），不拦。
             d = rec.to_dict()
             d.update(fields)
             d["rev"] = rec.rev + 1

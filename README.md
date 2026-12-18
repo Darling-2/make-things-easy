@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.69.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.70.0-informational)](CHANGELOG.md)
 [![GitHub stars](https://img.shields.io/github/stars/Darling-2/make-things-easy?style=flat&logo=github&color=a8432a)](https://github.com/Darling-2/make-things-easy/stargazers)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -246,7 +246,7 @@ Deep documentation is currently written in **Chinese** — English translations 
 
 ## Project status and scope
 
-- **Version 6.69.0** — active development. This is a source release for review and self-hosting, **not a turnkey product**: bring your own model endpoint, and follow [config/README.md](config/README.md) on the target machine.
+- **Version 6.70.0** — active development. This is a source release for review and self-hosting, **not a turnkey product**: bring your own model endpoint, and follow [config/README.md](config/README.md) on the target machine.
 - **Verification scope** — the portable test suite runs on any OS, while Linux-only and external-dependency cases are skipped with an explicit reason on macOS / Windows; the CI workflow (`.github/workflows/ci.yml`) runs Linux, macOS and Windows jobs. See the Actions tab for the current CI result, and [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md) for what each gate does and does not prove. Linux/Pi full regression and real end-to-end model runs remain the authority.
 - **Known gaps** — the project is explicit about its boundaries: see [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md). The audit documents, not this page, are the authority on what is and is not production-ready.
 - **What is never in this repo** — API keys, runtime state, personal profiles, chat logs or user data. Secrets live in the gitignored `config/private/` partition.

@@ -15,7 +15,7 @@ from agent_stack.flow import attempt_strategy as AS  # noqa: E402
 from agent_stack.store.transcripts import capture_files  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
-    "quad_bench", ROOT / "scripts" / "quad-bench.py")
+    "quad_bench", ROOT / "src" / "agent_stack" / "flow" / "quad_bench.py")
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 
@@ -50,11 +50,11 @@ class BenchTests(unittest.TestCase):
         manifest = {"budget": {"tokens": 1000, "wall_s": 30, "tool_calls": 10},
                     "tasks": [{"id": "t1", "family": "coupled_negative",
                                "prompt": "create out.txt with done",
-                               "hidden_acceptance": "test \"$(cat out.txt)\" = done",
+                               "hidden_acceptance": f"{sys.executable} -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('out.txt').read_text()=='done' else 1)\"",
                                "setup_files": {}}]}
         rows = bench.command_run(
             manifest, ["single_lead"],
-            "printf done > out.txt; echo '{\"tokens\": 42}' > bench_usage.json")
+            f"{sys.executable} -c \"import json,pathlib; pathlib.Path('out.txt').write_text('done'); pathlib.Path('bench_usage.json').write_text(json.dumps({{'tokens':42}}))\"")
         self.assertTrue(rows[0]["passed"])
         self.assertEqual(rows[0]["tokens"], 42)
         self.assertEqual(rows[0]["mode"], "command")

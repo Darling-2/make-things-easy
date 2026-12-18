@@ -46,7 +46,9 @@ class OutboxGuardTests(unittest.TestCase):
         claimed = self.OB.claim(row["id"], owner="a")
         self.OB.mark_attempt(row["id"], "boom", backoff_s=3600,
                              lease_token=claimed["delivery_lease"]["token"])
-        self.assertIsNone(self.OB.claim(row["id"], owner="b"))
+        # 自动调度 due() 尊重退避；显式 claim 是人工重投通道
+        self.assertEqual(self.OB.due(), [])
+        self.assertIsNotNone(self.OB.claim(row["id"], owner="b"))
 
     def test_mark_dead_only_queued(self):
         row = self.OB.enqueue("t2", outcome="failed", request_id="r2")

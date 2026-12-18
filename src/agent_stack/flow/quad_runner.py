@@ -4309,9 +4309,28 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 return uid, (FlowAction.STAY.value,
                              f"Unit 步骤异常：{type(exc).__name__}: {exc}"), kind
         outcomes = []
+        # 连续补位而非波次屏障：任一 Unit 完成立即补入下一个 ready，
+        # 慢 Unit 不再拖住整波；出现 fatal 信号则停止补位、先处理暂停。
+        from concurrent.futures import FIRST_COMPLETED, wait
+        queue = list(ready[wave:])
         with ThreadPoolExecutor(max_workers=wave, thread_name_prefix="quad-unit") as pool:
-            futures = [pool.submit(run_candidate, unit) for unit in ready[:wave]]
-            outcomes = [future.result() for future in as_completed(futures)]
+            pending = {pool.submit(run_candidate, unit) for unit in ready[:wave]}
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    outcomes.append(future.result())
+                fatal_now = any(kind in {"pause", "budget", "infra_pause",
+                                         "error_pause"}
+                                for _uid, _res, kind in outcomes)
+                while queue and not fatal_now and len(pending) < wave:
+                    nxt = queue.pop(0)
+                    try:
+                        fresh = ctx.store.load(nxt.unit_id)
+                    except Exception:  # noqa: BLE001  # noqa: swallow（补位前重读失败则跳过该 Unit，下一拍再调度）
+                        continue
+                    if fresh.terminal or fresh.schedule_state != ScheduleState.READY.value:
+                        continue
+                    pending.add(pool.submit(run_candidate, fresh))
         if any(row[1][0] == FlowAction.ADVANCE.value for row in outcomes):
             # 有 Unit 真正 advance（含 INIT→MICRO_PLANNING）→ 连续暂停周期清零。
             INTAKE.clear_pause_cycles(ctx.topics, ctx.topic)

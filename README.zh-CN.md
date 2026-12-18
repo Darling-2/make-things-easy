@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.70.2-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.71.0-informational)](CHANGELOG.md)
 [![GitHub stars](https://img.shields.io/github/stars/Darling-2/make-things-easy?style=flat&logo=github&color=a8432a)](https://github.com/Darling-2/make-things-easy/stargazers)
 
 [English](README.md) · **简体中文**
@@ -244,7 +244,7 @@ chmod 600 config/private/secrets.env
 
 ## 项目状态与边界
 
-- **版本 6.70.2** — 活跃开发中。这是可审阅、可自托管的源码发布，**不是解压即用的成品**：模型端点需要自备，目标机器上按 [config/README.md](config/README.md) 重建配置。
+- **版本 6.71.0** — 活跃开发中。这是可审阅、可自托管的源码发布，**不是解压即用的成品**：模型端点需要自备，目标机器上按 [config/README.md](config/README.md) 重建配置。
 - **验证范围** — 可移植测试集在任何系统上都能跑；Linux 专属与外部依赖用例在 macOS / Windows 会带原因跳过，由 CI 工作流（`.github/workflows/ci.yml`）的 Linux、macOS、Windows 任务覆盖。当前 CI 结果看 Actions 页；每个闸门证明了什么、没证明什么见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)。Linux/Pi 全量回归与真实端到端模型运行仍是最终依据。
 - **已知缺口** — 项目对自身边界是明示的：见 [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。哪些已就绪、哪些没有，以审计文档为准，而不是这一页。
 - **仓库里永远不会有** — API 密钥、运行状态、个人配置、聊天记录或用户数据。密钥放在被 git 忽略的 `config/private/` 分区。

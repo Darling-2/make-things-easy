@@ -165,7 +165,12 @@ try:
     rows = MP.execute(decisions, st)
     by = {(r["action"], r["topic"]): r for r in rows}
     r_retry = by.get(("retry", "p-failed"), {})
-    check("[D] retry 走 intake.retry 闸", r_retry.get("done") is True,
+    # legacy 引擎已删除：retry 仍走 intake.retry 闸，但闸对 legacy
+    # topic 明确拒绝——巡检不得把账本 topic 假装救回流程。
+    check("[D] retry 走 intake.retry 闸且 legacy 被明确拒绝",
+          r_retry.get("done") is False
+          and "legacy" in r_retry.get("note", "")
+          and st.load("p-failed").phase == TopicPhase.FAILED.value,
           str(r_retry))
     check("[D] 非法动作被拒", "非法动作" in by.get(
         ("frobnicate", "p-failed"), {}).get("note", ""))
@@ -173,13 +178,19 @@ try:
         ("retry", "不存在"), {}).get("note", ""))
     check("[D] watch 记录不动手", by.get(("watch", "p-idle"), {}).get("done")
           is True)
-    evs = [e for e in st.load("p-failed").to_dict().get("events", [])
-           if isinstance(e, dict)] if hasattr(st.load("p-failed"), "to_dict") else []
-    # 留痕从事件账断言（append_event 的落点）
-    ledger = (st.dir("p-failed") / "events.jsonl")
-    check("[D] 动作留痕进事件账",
+    # 留痕从事件账断言（append_event 的落点）：只有真执行了的动作
+    # （done）才留 patrol.action；被闸拒绝的 retry 不冒充已执行。
+    # 本批 done 动作是 p-closed 的 escalate（非授权降级 watch 落行）。
+    ledger = (st.dir("p-closed") / "events.jsonl")
+    check("[D] 动作留痕进事件账（done 动作）",
           ledger.exists() and "patrol.action" in ledger.read_text(encoding="utf-8"),
           ledger.read_text(encoding="utf-8")[:100] if ledger.exists() else "无账")
+    failed_ledger = (st.dir("p-failed") / "events.jsonl")
+    check("[D] 被拒 retry 不留 patrol.action（不冒充已执行）",
+          not failed_ledger.exists()
+          or "patrol.action" not in failed_ledger.read_text(encoding="utf-8"),
+          failed_ledger.read_text(encoding="utf-8")[:100]
+          if failed_ledger.exists() else "无账")
 
     # 上限降级：3 个 retry 决策，CAPS=2 → 第 3 个降级 escalate
     st.create("p-r1", "r1", tag_for("human", submitted_by="t"))

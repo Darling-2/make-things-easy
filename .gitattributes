@@ -10,3 +10,7 @@
 # 二进制
 *.png  binary
 *.gz   binary
+
+config/model-rank.json linguist-generated=true
+config/model-rank-kind.json linguist-generated=true
+config/model-limits.json linguist-generated=true

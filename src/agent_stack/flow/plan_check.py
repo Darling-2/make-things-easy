@@ -85,13 +85,15 @@ def frozen_match(paths: list[str], patterns: list[str]) -> list[str]:
     `./config/frozen.json` 或反斜杠，不归一就匹配不上——于是"不许改冻结清单
     本身"这条恰好被绕过。
     """
-    pats = [norm_rel(p) for p in (patterns or []) if str(p or "").strip()]
+    pats = [norm_rel(p).casefold() for p in (patterns or [])
+            if str(p or "").strip()]
     hits: list[str] = []
     for x in (paths or []):
         rel = norm_rel(x)
         if not rel:
             continue
-        if any(fnmatch.fnmatch(rel, p) or rel == p for p in pats):
+        folded = rel.casefold()
+        if any(fnmatch.fnmatch(folded, p) or folded == p for p in pats):
             hits.append(rel)
     return hits
 

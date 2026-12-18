@@ -204,6 +204,7 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0) -> dict | None:
         until = float(lease.get("until_ts") or 0) if isinstance(lease, dict) else 0
         if row.get("state") != QUEUED or until > now:
             return
+        # claim 是显式投递（可人工重投绕过退避）；自动调度走 due() 过滤退避。
         row["delivery_lease"] = {
             "owner": str(owner), "token": uuid.uuid4().hex,
             "until_ts": now + max(5.0, ttl_s)}
@@ -222,8 +223,8 @@ def _lease_ok(row: dict, token: str) -> bool:
 
 def release_claim(item: str, token: str = "") -> dict:
     def apply(row):
-        if token and not _lease_ok(row, token):
-            return
+        if not token or not _lease_ok(row, token):
+            return  # 空 token 不能清掉他人租约
         row.pop("delivery_lease", None)
     return _update(item, apply)
 
@@ -296,6 +297,8 @@ def try_mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
 
 def mark_dead(item: str, error: str) -> dict:
     def apply(row):
+        if row.get("state") != QUEUED:
+            return  # 已投递/已确认的回执不能被打成 dead
         row.update(state=DEAD, dead_at=_now(), last_error=str(error or "")[:1000],
                    next_attempt_ts=0.0)
     return _update(item, apply)

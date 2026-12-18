@@ -226,7 +226,7 @@ def _apply_decision(store, topic: str, unit_id: str, escalation_id: str,
         "merge_units": list(decision.get("merge_units") or []),
         "parent_id": str(decision.get("parent_id") or ""),
         "cr_id": str(decision.get("cr_id") or ""),
-        "approve": bool(decision.get("approve", True)),
+        "approve": bool(decision.get("approve", False)),
     }
     directive = QI.submit_governance(
         store, topic, unit_id, action, payload,
@@ -297,7 +297,7 @@ def resolve_request(store, topic: str, request_id: str, *,
             except Exception as exc:  # noqa: BLE001  # noqa: swallow（管理者不可用保留请求）
                 return {"ok": False, "status": "manager_unavailable",
                         "error": f"{type(exc).__name__}: {exc}"[:300]}
-        approve = bool(decision.get("approve", True))
+        approve = bool(decision.get("approve", False))
         try:
             from agent_stack.flow import quad_contracts as QC
             saved = QC.resolve_contract_cr(

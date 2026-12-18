@@ -1,0 +1,310 @@
+"""Unit 委派经济学与动态委派协议。
+
+旧 Quad 树把拆分当阶段仪式：每个 Unit 先规划、审查、探索、聚合、再
+宏观规划；执行后发现可隔离子问题时却禁止再拆。这同时犯两个错误：
+不该拆时切碎强 agent 的连贯上下文，该拆时又只能塞回一个会话。
+
+本模块只做确定性判断，不调用模型、不写状态：默认 solo，拆分必须证明
+收益大于协调成本；子 Unit 必须是可独立交付的契约，而不是角色碎片；
+执行者可用显式 DELEGATION_JSON 在工作中动态委派。分数是透明启发式，
+用于迫使规划者回答耦合/接口/上下文/验证问题，并供真实基准校准。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+
+MAX_DYNAMIC_CHILDREN = 6
+MAX_DELEGATION_WAVES = 3
+WORK_SHAPES = frozenset({
+    "solo", "scout_solo", "fanout", "pipeline", "tree", "tournament",
+})
+_ROLE_ONLY_KINDS = frozenset({
+    "explorer", "planner", "executor", "assembler", "checker", "manager",
+    "scribe", "handoff", "researcher", "reviewer",
+})
+_DELEGATION_MARKER = "DELEGATION_JSON:"
+
+
+def _clamp(value: object, default: float = 0.0) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, number))
+
+
+def _text(value: object) -> str:
+    return str(value or "").strip()
+
+
+@dataclass(frozen=True)
+class WorkSignals:
+    """决定是否拆分的最小信号集，全部归一到 0..1，描述工作而非角色。"""
+
+    independent_slices: float = 0.0
+    coupling: float = 0.5
+    shared_state: float = 0.5
+    interface_clarity: float = 0.5
+    context_load: float = 0.3
+    uncertainty: float = 0.3
+    verifiability: float = 0.5
+    risk: float = 0.3
+    irreversibility: float = 0.2
+    latency_pressure: float = 0.3
+    budget_pressure: float = 0.3
+
+    @classmethod
+    def from_dict(cls, raw: dict | None) -> "WorkSignals":
+        raw = raw if isinstance(raw, dict) else {}
+        return cls(**{
+            name: _clamp(raw.get(name), getattr(cls, name))
+            for name in cls.__dataclass_fields__
+        })
+
+
+@dataclass(frozen=True)
+class DelegationDecision:
+    shape: str
+    execution_mode: str
+    verification: str
+    split_benefit: float
+    coordination_cost: float
+    net_value: float
+    max_children: int
+    rationale: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def verification_level(signals: WorkSignals) -> str:
+    """验证强度由风险决定，不由阶段数量决定；客观验证优先于模型审查。"""
+    exposure = signals.risk * (0.45 + 0.55 * signals.irreversibility)
+    judgement_gap = 1.0 - signals.verifiability
+    if exposure >= 0.55 or (exposure >= 0.35 and judgement_gap >= 0.6):
+        return "objective+independent_review"
+    if signals.verifiability >= 0.65:
+        return "objective"
+    if exposure >= 0.22 or judgement_gap >= 0.65:
+        return "objective+targeted_review"
+    return "objective_or_rubric"
+
+
+def assess(raw_signals: dict | WorkSignals | None) -> DelegationDecision:
+    """决定工作形状。默认 solo；拆分必须跨过协调成本门槛。"""
+    s = (raw_signals if isinstance(raw_signals, WorkSignals)
+         else WorkSignals.from_dict(raw_signals))
+    benefit = (
+        0.34 * s.independent_slices * (1.0 - s.coupling)
+        + 0.22 * s.context_load
+        + 0.16 * s.uncertainty * s.independent_slices
+        + 0.14 * s.latency_pressure * s.independent_slices
+        + 0.14 * s.risk * s.interface_clarity
+    )
+    cost = (
+        0.34 * s.coupling
+        + 0.24 * s.shared_state
+        + 0.22 * (1.0 - s.interface_clarity)
+        + 0.20 * s.budget_pressure
+    )
+    net = round(benefit - cost, 4)
+    rationale: list[str] = []
+
+    if (s.risk >= 0.7 and s.verifiability <= 0.4
+            and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7):
+        shape, mode, max_children = "tournament", "standard", 3
+        rationale.append("高风险且难客观判定：独立多路尝试的信息价值高于细拆")
+    elif (s.independent_slices >= 0.65 and s.coupling <= 0.45
+            and s.interface_clarity >= 0.6 and net > 0.02):
+        if s.context_load >= 0.75 and s.uncertainty >= 0.55:
+            shape, mode, max_children = "tree", "standard", 6
+            rationale.append("独立切片仍有高上下文/高不确定性，允许递归所有权")
+        else:
+            shape, mode, max_children = "fanout", "standard", 6
+            rationale.append("切片独立、耦合低、接口清楚：并行收益大于协调成本")
+    elif (s.independent_slices >= 0.45 and s.coupling >= 0.6
+            and s.interface_clarity >= 0.65):
+        shape, mode, max_children = "pipeline", "standard", 4
+        rationale.append("切片存在但强耦合：按依赖串行交接，不伪装并行")
+    elif s.uncertainty >= 0.65 and s.context_load < 0.85:
+        shape, mode, max_children = "scout_solo", "direct", 0
+        rationale.append("未知会改变路线：先由同一 lead agent 侦察，再决定是否拆")
+    else:
+        shape, mode, max_children = "solo", "direct", 0
+        rationale.append("拆分收益未证明大于交接、汇总和上下文损失：单 lead agent 直通")
+
+    if s.budget_pressure >= 0.75 and shape in {"tree", "tournament"}:
+        shape, mode, max_children = "fanout", "standard", 3
+        rationale.append("预算压力高：限制递归/多路尝试的协调与调用成本")
+    if s.coupling >= 0.8 and shape in {"fanout", "tree"}:
+        shape, mode, max_children = "solo", "direct", 0
+        rationale.append("共享状态过强：拆开会制造接口猜测和合并冲突")
+
+    return DelegationDecision(
+        shape=shape,
+        execution_mode=mode,
+        verification=verification_level(s),
+        split_benefit=round(benefit, 4),
+        coordination_cost=round(cost, 4),
+        net_value=net,
+        max_children=max_children,
+        rationale=rationale,
+    )
+
+def _bigrams(text: str) -> set[str]:
+    compact = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", text.lower())
+    if len(compact) < 2:
+        return {compact} if compact else set()
+    return {compact[i:i + 2] for i in range(len(compact) - 1)}
+
+
+def _similarity(left: str, right: str) -> float:
+    a, b = _bigrams(left), _bigrams(right)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def validate_children(children, *, parent_goal="", allow_single=True,
+                      require_charter=True):
+    """校验子 Unit 契约；动态委派允许单个可隔离子问题。"""
+    problems = []
+    if not isinstance(children, list) or not children:
+        return ["children 必须是非空数组"]
+    if len(children) > MAX_DYNAMIC_CHILDREN:
+        problems.append(f"一次委派最多 {MAX_DYNAMIC_CHILDREN} 个子 Unit")
+    if not allow_single and len(children) < 2:
+        problems.append("本次拆分至少需要 2 个子 Unit")
+    names = set()
+    goals = []
+    write_sets = []
+    budget_total = 0.0
+    for index, child in enumerate(children, 1):
+        if not isinstance(child, dict):
+            problems.append(f"第 {index} 个子 Unit 不是对象")
+            continue
+        name = _text(child.get("name")) or f"child-{index}"
+        if name in names:
+            problems.append(f"子 Unit name 重复：{name}")
+        names.add(name)
+        goal = _text(child.get("goal"))
+        if len(goal) < 8:
+            problems.append(f"{name}: goal 太短，无法形成独立责任边界")
+        if parent_goal and _similarity(goal, parent_goal) >= 0.92:
+            problems.append(f"{name}: goal 几乎复述父目标，没有产生分解")
+        goals.append((name, goal))
+        kind = _text(child.get("kind")).lower()
+        if kind in _ROLE_ONLY_KINDS:
+            problems.append(f"{name}: kind={kind} 是角色不是交付物；按产物拆分")
+        if require_charter:
+            for field_name, label in (
+                ("deliverable", "deliverable（交什么）"),
+                ("acceptance", "acceptance（怎样判定完成）"),
+                ("interface", "interface（输入/输出/边界）"),
+                ("independence", "independence（为何可独立推进）"),
+            ):
+                if len(_text(child.get(field_name))) < 2:
+                    problems.append(f"{name}: 缺少 {label}")
+        share = child.get("budget_share")
+        if share is not None:
+            try:
+                value = float(share)
+            except (TypeError, ValueError):
+                problems.append(f"{name}: budget_share 不是数字")
+            else:
+                if not 0.03 <= value <= 0.85:
+                    problems.append(f"{name}: budget_share 必须在 0.03..0.85")
+                budget_total += value
+        raw_write = child.get("write_set") or []
+        if isinstance(raw_write, list):
+            write_sets.append((name, {_text(x) for x in raw_write if _text(x)}))
+    if budget_total > 0.85:
+        problems.append(
+            f"子 Unit budget_share 合计 {budget_total:.2f} 超过 0.85；"
+            "父级至少保留 15% 给整合、验证与返工")
+    for i, (left_name, left_goal) in enumerate(goals):
+        for right_name, right_goal in goals[i + 1:]:
+            if _similarity(left_goal, right_goal) >= 0.82:
+                problems.append(f"{left_name} 与 {right_name} 的 goal 高度重叠")
+    for i, (left_name, left_writes) in enumerate(write_sets):
+        for right_name, right_writes in write_sets[i + 1:]:
+            def norm_write(x):
+                return _text(x).replace("\\", "/").strip("/").casefold()
+            overlap = sorted(
+                f"{a}~{b}" for a in left_writes for b in right_writes
+                if norm_write(a) == norm_write(b)
+                or norm_write(a).startswith(norm_write(b) + "/")
+                or norm_write(b).startswith(norm_write(a) + "/"))
+            if overlap:
+                problems.append(f"{left_name} 与 {right_name} 写集重叠：{overlap[:4]}")
+    return problems
+
+
+def parse_delegation_request(text):
+    """解析输出尾部的 DELEGATION_JSON；普通闲聊不触发调度。"""
+    raw = str(text or "")
+    pos = raw.rfind(_DELEGATION_MARKER)
+    if pos < 0:
+        return None, []
+    payload = raw[pos + len(_DELEGATION_MARKER):].strip()
+    payload = re.sub(r"^```(?:json)?\s*", "", payload)
+    payload = re.sub(r"\s*```$", "", payload)
+    try:
+        request = json.loads(payload)
+    except (TypeError, ValueError) as exc:
+        return None, [f"DELEGATION_JSON 不是合法 JSON：{exc}"]
+    if not isinstance(request, dict):
+        return None, ["DELEGATION_JSON 必须是对象"]
+    problems = []
+    if len(_text(request.get("reason"))) < 12:
+        problems.append("委派必须说明为何收益大于单 agent 继续做的协调成本")
+    if len(_text(request.get("parent_retains"))) < 8:
+        problems.append("委派必须说明父 agent 保留的整合责任")
+    signals = request.get("signals")
+    if not isinstance(signals, dict):
+        problems.append("signals 必须是对象；省略信号不能绕过 solo 判定")
+    decision = assess(signals if isinstance(signals, dict) else None)
+    if decision.shape == "solo":
+        problems.append(
+            "自报信号不支持拆分（耦合/共享状态过高或接口不清）："
+            + "；".join(decision.rationale))
+    problems.extend(validate_children(request.get("children")))
+    if problems:
+        return None, problems
+    request = dict(request)
+    request["decision"] = decision.to_dict()
+    return request, []
+
+
+def guidance_text() -> str:
+    """给 planner / lead agent 的短引导：放大自主性，同时约束拆分质量。"""
+    return (
+        "【Unit 委派原则】默认由一个 lead agent 连贯完成；拆分不是仪式，"
+        "必须证明并行/上下文隔离/风险隔离收益大于交接与汇总成本。"
+        "按可独立验收的产物和清晰接口拆，不按 explorer/planner/checker "
+        "等角色拆。耦合强、共享隐含状态多、接口说不清时不要拆，先侦察或"
+        "由同一 agent 推进。执行中发现可隔离子问题时，可以动态委派："
+        "在输出末尾追加 DELEGATION_JSON: {\"reason\":\"为何值得拆\","
+        "\"parent_retains\":\"父级保留的整合责任\",\"signals\":{"
+        "\"independent_slices\":0.8,\"coupling\":0.2,\"shared_state\":0.2,"
+        "\"interface_clarity\":0.8,\"context_load\":0.6,\"uncertainty\":0.4,"
+        "\"verifiability\":0.8,\"risk\":0.4},\"children\":[{\"name\":\"...\","
+        "\"goal\":\"...\",\"kind\":\"build|discover|design|verify|integrate|deliver\","
+        "\"deliverable\":\"...\",\"acceptance\":\"...\",\"interface\":\"输入/输出/边界\","
+        "\"independence\":\"为何可独立推进\",\"budget_share\":0.3}]}。"
+        "子 Unit 完成后你会恢复原任务并负责整合；不要用委派逃避验收，"
+        "也不要把父目标原样转交。若 partial_delivery 显示失败子 Unit，"
+        "可用新子 Unit 换策略重试，并在该 child 写 "
+        "replaces_unit_id=<失败子 Unit ID>；旧失败分支会被替代并退役，"
+        "不能靠降级交付把失败藏起来。"
+    )
+
+
+__all__ = [
+    "MAX_DELEGATION_WAVES", "MAX_DYNAMIC_CHILDREN", "WORK_SHAPES",
+    "WorkSignals", "DelegationDecision", "assess", "verification_level",
+    "validate_children", "parse_delegation_request", "guidance_text",
+]

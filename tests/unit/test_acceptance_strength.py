@@ -33,7 +33,6 @@ os.environ["AGENT_STACK_TOPICS"] = str(Path(_HOME) / "topics")
 from agent_stack.contracts import Workstream, WorkstreamState  # noqa: E402
 from agent_stack.flow import deliverables as DLV  # noqa: E402
 from agent_stack.flow.unit_acceptance import acceptance_strength  # noqa: E402
-from agent_stack.flow.unit_runner import UnitContext  # noqa: E402
 from agent_stack.flow.workstream import WorkUnit  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 

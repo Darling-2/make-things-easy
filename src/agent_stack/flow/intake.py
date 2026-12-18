@@ -437,6 +437,8 @@ def retry(store: TopicStore, name: str, *, phase: str = "",
     t = store.load(name)
     if t.engine_version == "quad_step_v1":
         return False, "Quad Topic 必须通过 quad-escalation-resolve 受控重开"
+    return False, ("legacy 引擎已删除：该 Topic 只保留账本，不能重试推进；"
+                   "请以 Quad 重新提交")
     if t.phase not in (TopicPhase.FAILED.value, TopicPhase.QUARANTINED.value):
         return False, (f"{name} 现在是 {t.phase}，不是 failed。"
                        "在跑的不接（会被两条路径同时推进），"
@@ -444,12 +446,8 @@ def retry(store: TopicStore, name: str, *, phase: str = "",
 
     if t.phase == TopicPhase.QUARANTINED.value and by != "human":
         return False, "隔离的 topic 只能由人明确重试"
-    container = bool(str(t.unit_id or "").strip())
+    container = False
     retry_phases = RETRY_PHASES
-    if container:
-        # 与路由使用同一张相位表；共享相位合法，经典专有相位绝不接收。
-        from agent_stack.flow.unit_runner import CONTAINER_HANDLERS
-        retry_phases = set(CONTAINER_HANDLERS) - {TopicPhase.CLOSED.value}
     target = str(phase or t.failed_at_phase or "").strip()
     # 容器显式指定非法阶段时直接拒绝，不能靠 rounds 兜底掩盖错误请求。
     if target not in retry_phases and not (container and phase):

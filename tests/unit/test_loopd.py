@@ -221,7 +221,6 @@ from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 os.environ["AGENT_STACK_TOPICS"] = str(tmp / "topics")
 import flow as FLOW  # noqa: E402
 import agent_stack.flow.runner as RUN  # noqa: E402
-import agent_stack.flow.unit_runner as URUN  # noqa: E402
 import agent_stack.flow.quad_runner as QRUN  # noqa: E402
 
 _st = TopicStore()
@@ -246,7 +245,6 @@ def _run_cli(topic="", steps=0):
 
 _calls: list[str] = []
 _real_run = RUN.run_once
-_real_urun = URUN.run_once
 _real_qrun = QRUN.run_once
 
 
@@ -263,7 +261,6 @@ try:
     flag.parent.mkdir(parents=True, exist_ok=True)
     flag.write_text("{}", encoding="utf-8")
     RUN.run_once = _spy("run_once", [])
-    URUN.run_once = _spy("unit_run_once", {})
     QRUN.run_once = _spy("quad_run_once", {})
     rc, payload, _ = _run_cli()
     check("急停旗在 → flow run 拒绝（rc=1，ok=False，why 说明急停）",
@@ -278,11 +275,11 @@ try:
     check("急停拒绝前没调用任何推进器", _calls == [], str(_calls))
     flag.unlink()
 
-    # ② legacy_classic topic → 显式退役说明（不是已删 R.run_topic 的 AttributeError）
+    # ② legacy topic → 显式退役说明（不是已删 R.run_topic 的 AttributeError）
     rc, payload, raw = _run_cli(topic="classic-legacy")
-    check("legacy_classic topic → 显式退役说明（不是 AttributeError）",
+    check("legacy topic → 显式退役说明（不是 AttributeError）",
           rc == 1 and payload.get("ok") is False
-          and "legacy_classic" in str(payload.get("why"))
+          and "legacy" in str(payload.get("why"))
           and "AttributeError" not in raw,
           raw[-200:])
 
@@ -348,7 +345,6 @@ try:
         _probe.close()
 finally:
     RUN.run_once = _real_run
-    URUN.run_once = _real_urun
     QRUN.run_once = _real_qrun
 
 print("\n" + "=" * 52)

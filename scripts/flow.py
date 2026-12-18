@@ -357,13 +357,13 @@ def cmd_run(args) -> int:
         topic = st.load(args.topic)
         from agent_stack.flow import engine_router as ENGINE
         engine = ENGINE.engine_of(topic)
-        if engine == "legacy_classic":
+        if engine != "quad":
             # 经典相位机已整体拆除（见 CHANGELOG）：旧 topic 只剩账本，
             # 没有推进器。旧代码在这里调已删除的 R.run_topic 会炸
             # AttributeError——显式说清，不给假入口。
             print(json.dumps(
                 {"ok": False, "topic": args.topic,
-                 "why": "legacy_classic 引擎已退役（经典相位机已拆除）："
+                 "why": "legacy 引擎已退役删除（Quad 为唯一引擎）："
                         "该 topic 只保留账本，不再有推进器"},
                 ensure_ascii=False))
             return 1
@@ -376,13 +376,9 @@ def cmd_run(args) -> int:
                 ensure_ascii=False))
             return 1
         try:
-            if engine == "quad":
-                from agent_stack.flow import quad_runner
-                quad_runner.run_once(args.topic, max_steps=args.steps or 40,
-                                     topics=st)
-            else:
-                from agent_stack.flow import unit_runner as UR
-                UR.run_once(args.topic, max_steps=args.steps or 40)
+            from agent_stack.flow import quad_runner
+            quad_runner.run_once(args.topic, max_steps=args.steps or 40,
+                                 topics=st)
             after = st.load(args.topic)
         finally:
             lease.close()

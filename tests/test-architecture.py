@@ -519,10 +519,8 @@ print("\n[A16] legacy 与 engine identity 防扩散")
 _LEGACY_IMPORT_ALLOW = {
     "src/agent_stack/flow/assembly.py", "src/agent_stack/flow/delivery_gate.py",
     "src/agent_stack/flow/engine_router.py", "src/agent_stack/flow/final_review.py",
-    "src/agent_stack/flow/intake.py", "src/agent_stack/flow/runner.py",
-    "scripts/flow.py", "scripts/life.py",
+    "scripts/life.py",
     "src/agent_stack/contracts/__init__.py",
-    "src/agent_stack/flow/unit_runner.py",
 }
 _legacy_hits = set()
 for _p in py_files(SRC) + py_files(SCRIPTS):

@@ -75,8 +75,6 @@ EXTERNAL_DEPS = {
 PLATFORM_SKIP = {
     "test_react_baseline.py": "基准验收命令用 POSIX test/grep",
     "test_eval_paper.py": "基准任务/验收命令按 Linux 运行时设计",
-    "test_depth3_bench.py": ("三层容器台跑 git worktree 合并链路（父级导入子交付）；"
-                            "Windows 上 import_children 未完成，需 Linux/Pi 复跑"),
     "test-supervise.py": "依赖 Linux pidfd 与 /proc 进程观测、POSIX sleep 命令",
     "invariants-multiagent.py": ("依赖 Linux 沙箱隔离（tmpfs/bind）与 POSIX 命令"
                                  "（grep/cat/bash）"),

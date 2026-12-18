@@ -280,42 +280,42 @@ def sect_e():
         restore_config()
 
 
-# ── [F] runner 钩子路由 ─────────────────────────────────────────
+# ── [F] runner 钩子路由（Quad 唯一引擎）─────────────────────────
 def sect_f():
-    print("\n[F] runner 钩子：容器路由给 unit_runner.step；异常 → unit:error")
+    print("\n[F] runner 钩子：Quad 路由；legacy 明确不推进")
     with home_ctx():
         sandbox_config(copy.deepcopy(CFG_ON))
-        import uuid
         from agent_stack.store.topic import TopicStore, tag_for
         from agent_stack.flow import runner as RN
-        from agent_stack.flow import unit_runner as UR
+        from agent_stack.flow import engine_router as ENGINE
         store = TopicStore()
         name = "cut-hook"
         store.create(name, "交付报告", tag_for("human", submitted_by="t"))
-        store.set_phase(name, TopicPhase.RECEIVED.value)
-        uid = uuid.uuid4().hex
-        store.transition_topic(name, TopicPhase.RECEIVED.value,
-                               TopicPhase.SKELETON_PLANNING.value,
-                               unit_kind="container", unit_id=uid,
-                               root_topic_id=uid, depth=0,
-                               budget={"max_calls": 100,
-                                       "max_tokens": 100000,
-                                       "max_active_wall_h": 2.0,
-                                       "max_total_units": 10})
+        store.set_phase(name, TopicPhase.RECEIVED.value,
+                        engine_version="quad_step_v1", unit_id="root-1")
         calls: list = []
         ctx = RN.Context(store=store, log=lambda m: None,
                          limits={**RN.DEFAULTS})
-        with patch.object(UR, "step",
-                          side_effect=lambda n, ctx=None:
+        with patch.object(ENGINE, "step",
+                          side_effect=lambda n, store=None:
                           calls.append(n) or (FlowAction.ADVANCE.value, "替身")):
             RN._route_container_phases(store, ctx)
-        check("容器被路由给 unit_runner.step", name in calls, str(calls))
-        with patch.object(UR, "step", side_effect=RuntimeError("替身炸")):
+        check("Quad 容器被路由给 engine_router.step", name in calls, str(calls))
+        legacy = "cut-legacy"
+        store.create(legacy, "旧任务", tag_for("human", submitted_by="t"))
+        store.set_phase(legacy, TopicPhase.RECEIVED.value, unit_id="old-1")
+        calls.clear()
+        with patch.object(ENGINE, "step",
+                          side_effect=lambda n, store=None:
+                          calls.append(n) or (FlowAction.ADVANCE.value, "替身")):
             RN._route_container_phases(store, ctx)
-        t2 = store.load(name)
-        check("容器异常 → paused_by=unit:error 不炸循环",
-              t2.paused_by == "unit:error" or t2.phase != "dead",
-              f"{t2.paused_by}|{t2.phase}")
+        check("legacy topic 不被推进（引擎已删）", legacy not in calls,
+              str(calls))
+        try:
+            ENGINE.step(legacy, store=store)
+            check("legacy step 明确报错", False, "未抛错")
+        except ENGINE.LegacyEngineRetiredError:
+            check("legacy step 明确报错", True)
         restore_config()
 
 

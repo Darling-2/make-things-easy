@@ -15,12 +15,13 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests" / "unit"))
 sys.path.insert(0, str(ROOT))
 
 from agent_stack.contracts import PausedBy  # noqa: E402
 from agent_stack.flow import cancel_queue as CQ  # noqa: E402
-from agent_stack.flow import unit_runner as UR  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
 
@@ -35,7 +36,7 @@ def _events(store, name):
 class CancelQueueTests(unittest.TestCase):
     def setUp(self):
         """每个用例独立临时 home（复用 test_unit_runner 的 home_ctx）。"""
-        from test_unit_runner import home_ctx
+        from _home_ctx import home_ctx
         self._home = home_ctx()
         self.home = self._home.__enter__()
 
@@ -93,7 +94,8 @@ class CancelQueueTests(unittest.TestCase):
         store, root, child = self.build()
         q = self.queue_root(store, root)
         CQ.submit(q, "unit-ghost-404")
-        ctx = UR.default_context(root, store=store)
+        ctx = SimpleNamespace(store=store, unit=root,
+                              bb=SimpleNamespace(root=self.queue_root(store, root)))
         self.assertEqual(CQ.consume(ctx), 1)
         rows = CQ.view(q)
         self.assertEqual(rows[0]["status"], "rejected")
@@ -108,7 +110,8 @@ class CancelQueueTests(unittest.TestCase):
                                terminal_outcome="failed")
         q = self.queue_root(store, root)
         CQ.submit(q, "unit-child-0001")
-        ctx = UR.default_context(root, store=store)
+        ctx = SimpleNamespace(store=store, unit=root,
+                              bb=SimpleNamespace(root=self.queue_root(store, root)))
         self.assertEqual(CQ.consume(ctx), 1)
         rows = CQ.view(q)
         self.assertEqual(rows[0]["status"], "done")
@@ -119,7 +122,8 @@ class CancelQueueTests(unittest.TestCase):
         store.set_phase(child, "executing", unit_id="unit-child-0001")
         q = self.queue_root(store, root)
         CQ.submit(q, "unit-child-0001", reason="用户取消")
-        ctx = UR.default_context(root, store=store)
+        ctx = SimpleNamespace(store=store, unit=root,
+                              bb=SimpleNamespace(root=self.queue_root(store, root)))
         self.assertEqual(CQ.consume(ctx), 1)
         c = store.load(child)
         self.assertEqual(c.phase, "paused")
@@ -141,26 +145,12 @@ class CancelQueueTests(unittest.TestCase):
         CQ.submit(q, "unit-child-0001")
         reqs = CQ.view(q)
         CQ._append(q, CQ._verdict(reqs[0], "accepted", ""))  # 崩溃点：verdict 后、动作前
-        ctx = UR.default_context(root, store=store)
+        ctx = SimpleNamespace(store=store, unit=root,
+                              bb=SimpleNamespace(root=self.queue_root(store, root)))
         self.assertEqual(CQ.consume(ctx), 1)
         self.assertEqual(store.load(child).phase, "paused")
         rows = CQ.view(q)
         self.assertEqual(rows[0]["status"], "done")
-
-    def test_step_hook_drains_queue(self):
-        """step 顶部消费：控制面动作先于控制态检查——paused 的根也能消费。"""
-        store, root, child = self.build()
-        store.set_phase(child, "executing", unit_id="unit-child-0001")
-        # 根先被人工暂停（控制态非 active），取消仍要能消费
-        store.transition_topic(root, store.load(root).phase, "paused",
-                               paused_by=PausedBy.MANUAL.value)
-        q = self.queue_root(store, root)
-        CQ.submit(q, "unit-child-0001")
-        ctx = UR.default_context(root, store=store)
-        UR.step(root, ctx)
-        self.assertEqual(store.load(child).phase, "paused")
-        self.assertEqual(store.load(child).paused_by,
-                         PausedBy.MANUAL.value)
 
     # ── CLI ──
 

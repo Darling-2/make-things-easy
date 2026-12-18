@@ -1,7 +1,7 @@
 """推进器入口 —— 每个 tick 选容器 Topic、并行路由到对应引擎。
 
 本文件只负责三件事：恢复被暂停的 Topic、消费人工介入、把每个可运行的
-容器 Topic 交给 `engine_router.step`（Quad / 旧容器链）。经典十相位机已整体
+Quad Topic 交给 `engine_router.step`（唯一引擎）。经典十相位机已整体
 移出（2026-11-19），`panel_limits` 只保留容器调度仍读取的旋钮。
 
 **让位只在阶段边界检查**。不在阶段中间让位：中间让位会留下半个产物
@@ -120,7 +120,7 @@ class Context:
 
 # 经典 10 相位机已整体移出（2026-11-19，Git 历史可查）。
 # 本文件只剩递归容器的驱动核心：Context/run_once/_route_container_
-# phases/triage_orphans。生产路径：intake → 容器 → unit_runner。
+# phases/triage_orphans。生产路径：intake → Quad。
 
 def triage_orphans(store: TopicStore, *, log=None) -> int:
     """重启 triage（checkpoint 最小版）：把孤儿 running 工作流拨回 pending。
@@ -153,79 +153,6 @@ def triage_orphans(store: TopicStore, *, log=None) -> int:
             n += 1
             log and log(f"  ⏱ triage：{t.name}/{w.id} running→pending")
     return n
-
-
-def _apply_container_intervention(store: TopicStore, t, *, log=None) -> None:
-    """容器人工介入（B5 深升级，登记缺口清偿）：
-
-    - scope=workstream + target=ws → **叶子打回带人话意见**：复用
-      microfix.bounce（CAS→revising→rework_round+1→exec-rework-N 信封，
-      意见进 materials=下次派发的 seed_feedback）；RUNNING 叶子诚实拒
-      （在飞无安全点，等它终态再介入）；blocked/stalled/cancelled 不复活
-      （bounce 终态闸同款）。
-    - 其他 scope（topic/plan/…）→ 意见存 human_feedback+事件（台账
-      可见，控制台时间线可读）；自动注入派发上下文=TODO-B5-r3。
-    applied/rejected 全留痕（人的话不能"已应用但从未送达"）。
-    """
-    from agent_stack.flow import microfix as MF
-    from agent_stack.flow import unit_runner as UR
-    from agent_stack.contracts import InterventionScope
-    from agent_stack.store.topic import now as _now
-    log = log or (lambda m: None)
-    for iv in IV.pending(store, t.name):
-        if iv.scope == InterventionScope.WORKSTREAM.value \
-                and str(iv.target or "").strip():
-            # 预解析 ws 行：bounce 按 unit_id 落信封（传 ws id 会落错键）；
-            # RUNNING 叶子在飞无安全点 → 诚实拒（等终态再介入）。
-            rows0 = store.load_workstreams(t.name)
-            row0 = next((w for w in rows0
-                         if str(w.id or "") == str(iv.target)
-                         or str(w.unit_id or "") == str(iv.target)), None)
-            if row0 is None:
-                IV.mark(store, t.name, iv.id,
-                        error="bounce 拒：no_workstream", applied_at=_now())
-                store.append_event(t.name, {
-                    "event": "intervention.rejected", "id": iv.id,
-                    "why": "bounce:no_workstream"})
-                log(f"  ⊘ 介入 {iv.id} 被拒：找不到叶子 {iv.target}")
-                continue
-            if str(row0.state) == WorkstreamState.RUNNING.value:
-                IV.mark(store, t.name, iv.id,
-                        error="bounce 拒：叶子在飞（无安全点），等终态再介入",
-                        applied_at=_now())
-                store.append_event(t.name, {
-                    "event": "intervention.rejected", "id": iv.id,
-                    "why": "bounce:ws_running"})
-                log(f"  ⊘ 介入 {iv.id} 被拒：叶子 {iv.target} 在飞")
-                continue
-            ctx = UR.default_context(t.name, store=store)
-            res = MF.bounce(ctx, str(row0.unit_id or row0.id), {
-                "where": str(row0.id), "category": "human",
-                "issue": str(iv.prompt or "")[:300]})
-            if res.get("bounced"):
-                IV.mark(store, t.name, iv.id, applied_at=_now())
-                store.append_event(t.name, {
-                    "event": "intervention.bounced", "id": iv.id,
-                    "ws": str(iv.target), "round": res.get("round")})
-                log(f"  ☂ 介入 {iv.id}：叶子 {iv.target} 已打回"
-                    f"（第 {res.get('round')} 轮带人话意见）")
-            else:
-                why = str(res.get("reason") or res.get("why") or "unknown")
-                IV.mark(store, t.name, iv.id,
-                        error=f"bounce 拒：{why}", applied_at=_now())
-                store.append_event(t.name, {
-                    "event": "intervention.rejected", "id": iv.id,
-                    "why": f"bounce:{why}"})
-                log(f"  ⊘ 介入 {iv.id} 被拒：bounce:{why}")
-        else:
-            fb = dict(t.human_feedback or {})
-            fb[f"human:{iv.id}"] = str(iv.prompt or "")[:500]
-            store.set_phase(t.name, t.phase, human_feedback=fb)
-            IV.mark(store, t.name, iv.id, applied_at=_now())
-            store.append_event(t.name, {
-                "event": "intervention.applied", "id": iv.id,
-                "scope": iv.scope, "mode": iv.mode})
-            log(f"  ☂ 介入 {iv.id} 已存账（{iv.scope}：意见进台账）")
 
 
 def _route_container_phases(store: TopicStore,
@@ -273,7 +200,7 @@ def _route_container_phases(store: TopicStore,
     out: list[tuple[str, str]] = []
     routable = []
     for t in store.open_topics():
-        if ENGINE.engine_of(t) == "legacy_classic":
+        if ENGINE.engine_of(t) != "quad":
             continue
         if t.phase == TopicPhase.PAUSED.value:
             # open_topics 只排除终态，暂停仍在其中；容量与批量路由只算
@@ -281,7 +208,7 @@ def _route_container_phases(store: TopicStore,
             continue
         routable.append(t)
     paused_controlled = [t for t in store.list(phase=TopicPhase.PAUSED.value)
-                         if ENGINE.engine_of(t) != "legacy_classic"]
+                         if ENGINE.engine_of(t) == "quad"]
     if not routable and not paused_controlled:
         return []
     from agent_stack.runtime import capacity as CAP
@@ -400,9 +327,15 @@ def run_once(*, store: TopicStore | None = None, log=None,
                             "event": "intervention.apply_error",
                             "why": f"{type(exc).__name__}: {exc}"[:240]})
                 continue
-            # 容器人工介入（B5 深升级）：叶子打回带人话意见 / 话题级存账。
-            if IV.pending(store, t.name):
-                _apply_container_intervention(store, t, log=ctx.log)
+            # legacy 引擎已删除：介入明确拒绝留痕，不静默吞。
+            for iv in IV.pending(store, t.name):
+                from agent_stack.store.topic import now as _now
+                IV.mark(store, t.name, iv.id,
+                        error="legacy 引擎已删除，介入无法执行",
+                        applied_at=_now())
+                store.append_event(t.name, {
+                    "event": "intervention.rejected", "id": iv.id,
+                    "why": "legacy_engine_deleted"})
             continue
         if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value) \
                 and IV.pending(store, t.name):

@@ -393,30 +393,6 @@ class CapacityPressureTests(unittest.TestCase):
         self.assertTrue(assembly.deferred)
         self.assertFalse(assembly.stopped)
 
-    def test_quad_assembly_deferral_does_not_charge_round_or_record_failure(self):
-        from agent_stack.flow import assembly as assembly_mod
-        from agent_stack.flow import unit_aggregation as aggregation_mod
-        from agent_stack.flow import unit_runner as runner
-
-        store = Mock()
-        store.load.return_value = Mock(children=[], goal="goal", rounds={})
-        store.load_workstreams.return_value = []
-        ctx = Mock(store=store, unit="unit")
-        deferred = assembly_mod.AssemblyResult(deferred=True, note="API saturated")
-        with patch.object(runner.ACCEPTANCE, "problems", return_value=({}, True)), \
-                patch.object(runner, "_children_terminal", return_value=[]), \
-                patch.object(runner, "_read_plan", return_value={}), \
-                patch.object(runner, "topic_workspace", return_value=ROOT), \
-                patch.object(runner, "_flow_rounds", side_effect=lambda key: 3), \
-                patch.object(aggregation_mod, "import_children", return_value=([], [])), \
-                patch.object(assembly_mod, "run", return_value=deferred), \
-                patch.object(runner.ACCEPTANCE, "record") as record:
-            action, why = runner._h_assembling(ctx)
-        self.assertEqual(action, runner.FlowAction.STAY.value)
-        self.assertIn("不烧轮次", why)
-        store.bump_round.assert_not_called()
-        record.assert_not_called()
-
     def test_model_layer_registers_reader(self):
         import agent_stack.gateways.model as model
         importlib.reload(model)

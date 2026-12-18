@@ -26,7 +26,7 @@ class EnterpriseTests(unittest.TestCase):
             d = json.loads(p.read_text()); d["phase"] = "COMPLETED"; d["schedule_state"] = "done"
             p.write_text(json.dumps(d))
             with self.assertRaises(ValueError):
-                store.update("root", spec={"agent": "claude"})
+                store.update("root", children_ids=["x"])
             store.update("root", failure_reason="note")  # cleanup allowed
             bad = Path(td) / "nodes" / "bad" / "unit.json"; bad.parent.mkdir()
             bad.write_text("{broken")

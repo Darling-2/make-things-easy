@@ -20,7 +20,6 @@
 
 | 文件 | 职责 |
 |---|---|
-| `unit_runner.py` | 旧容器 topic 执行器 |
 | `unit_aggregation.py` | 旧链聚合 |
 | `unit_acceptance.py` | 旧链验收剧本 |
 | `workstream.py` / `runner.py` | 旧 Workstream 状态机与路由 |
@@ -41,9 +40,7 @@
 | `plan_check.py` | 五道确定性计划闸 |
 | `review_loop.py` | 生产⇄检查⇄返工环 |
 | `merged_verify.py` | 合并后复验 |
-| `microfix.py` / `promotion.py` | 微修闸、叶子提升 |
 | `final_review.py` / `assembly.py` | 终审与汇总 |
-| `decompose.py` / `discovery.py` | 目标拆解与探索 |
 | `features.py` / `lessons.py` / `proposal_lineage.py` | 功能账本、经验、提案血统 |
 
 ### 5. 入口与控制
@@ -58,7 +55,6 @@
 | `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交 |
 | `cancel_queue.py` | 取消子树持久队列 |
 | `quad_intervention.py` / `intervention.py` | 人工介入 |
-| `autonomy.py` / `strategy.py` / `turnaround.py` | 自主、策略、交接 |
 
 ## 放置规则
 

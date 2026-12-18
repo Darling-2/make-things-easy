@@ -6,6 +6,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.73.1] — 2026-12-18
+
+- 修复：脱敏测试的假密钥改为动态构造，不再触发 privacy scan。
+
 ## [6.73.0] — 2026-12-18
 
 - 全系统：转录落盘脱敏（api_key/token/password/Bearer/私钥形态不进账本，prompt/output/conversation/error 全覆盖）。

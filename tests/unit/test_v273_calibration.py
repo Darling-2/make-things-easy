@@ -17,7 +17,7 @@ from agent_stack.store.transcripts import record, redact  # noqa: E402
 class CalibrationTests(unittest.TestCase):
     def test_redact_secret_shapes(self):
         out = redact("api_key=abc123 Authorization: Bearer xyz "
-                     "sk-1234567890abcdefghij normal text")
+                     "sk-" + "1" * 20 + " normal text")
         self.assertNotIn("abc123", out)
         self.assertNotIn("xyz", out)
         self.assertIn("normal text", out)

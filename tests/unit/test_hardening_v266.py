@@ -93,7 +93,7 @@ class HardeningTests(unittest.TestCase):
 
     def test_quad_bench_manifest_and_pairing(self):
         spec = importlib.util.spec_from_file_location(
-            "quad_bench", ROOT / "scripts" / "quad-bench.py")
+            "quad_bench", ROOT / "src" / "agent_stack" / "flow" / "quad_bench.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         manifest = {

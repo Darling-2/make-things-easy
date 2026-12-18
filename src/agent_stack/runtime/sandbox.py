@@ -134,6 +134,29 @@ def _quad_boundary_verified() -> bool:
             and _root_is_read_only())
 
 
+_NETNS_OK: bool | None = None
+
+
+def _netns_ok() -> bool:
+    """Probe once: some nested/container kernels reject loopback setup
+    for --unshare-net; adding the flag blindly would fail every verify."""
+    global _NETNS_OK
+    if _NETNS_OK is None:
+        if not BWRAP:
+            _NETNS_OK = False
+        else:
+            try:
+                probe = subprocess.run(
+                    [BWRAP, "--ro-bind", "/", "/", "--unshare-net",
+                     "--die-with-parent", "--", "/bin/true"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10)
+                _NETNS_OK = probe.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                _NETNS_OK = False
+    return _NETNS_OK
+
+
 def secret_mask_args() -> list[str]:
     """bwrap 参数：把敏感文件分区遮出沙箱（目录 → 空 tmpfs，文件 → /dev/null）。
 
@@ -168,7 +191,8 @@ def secret_mask_args() -> list[str]:
 
 
 def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
-         read_only_paths: tuple[Path, ...] = ()) -> tuple[list[str], str]:
+         read_only_paths: tuple[Path, ...] = (),
+         allow_network: bool = False) -> tuple[list[str], str]:
     """把一条 shell 命令包成 bwrap argv。
 
     返回 (argv, 说明)。说明用于日志：沙箱生效 / 未装 bwrap 已降级。
@@ -219,6 +243,10 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
         "--setenv", SANDBOXED_ENV, "1",
         "--chdir", str(wd),
     ]
+    if not allow_network and _netns_ok():
+        # 验证/假设命令默认无网络：验收只该检查产物，不该外联、
+        # 下载或把工作区内容发出去。确需网络的调用方显式 opt-in。
+        argv.append("--unshare-net")
     for key in ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ"):
         if os.environ.get(key):
             argv += ["--setenv", key, os.environ[key]]
@@ -289,6 +317,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
               writable_files: tuple[Path, ...] = (),
               tmpfs_paths: tuple[Path, ...] = (),
               strict: bool = False, writable_pydeps: bool = False,
+              allow_network: bool = True,
               ) -> tuple[list[str], str]:
     """Wrap a process argv; strict mode adds userns/cap-drop and never degrades."""
     if not argv:
@@ -327,6 +356,8 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     if strict:
         out += ["--unshare-user", "--unshare-ipc", "--unshare-uts",
                 "--cap-drop", "ALL"]
+    if not allow_network and _netns_ok():
+        out.append("--unshare-net")
     for path in tmpfs_paths:
         raw = Path(path).expanduser()
         if not raw.is_dir():

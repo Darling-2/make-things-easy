@@ -1,5 +1,7 @@
 # 完善路线图
 
+> 更新（6.67.0，2026-12-18）：子树预算配额与软降级、规划证据包、合并后复验与共享回退回滚落地。下一步：真实同预算 pilot 校准、只读 planner 会话、attempt 策略阶梯。
+>
 > 更新（6.66.0，2026-12-18）：全仓硬化与测量面——沙箱/冻结/Gateway 边界闭合、typed port v2、attempt ledger、checker confidence 记录、Quad/single 同预算基准骨架、CI hermetic 化。下一步仍是真实 adapter 跑 12–20 个 pilot 任务校准拆分/调度，legacy drain 与入口/模型供给拆分按阶段迁移，不再先加闸门。
 >
 > 更新（6.65.0，2026-12-18）：Unit 树自适应化——默认 solo/收益拆分、

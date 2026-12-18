@@ -8,7 +8,7 @@
 
 面向 Linux / Raspberry Pi（macOS / Windows 可跑控制面、Quad 编排与外部驱动；
 非 Linux 的 `sandbox: auto` 会显式关闭 OS 隔离，限可信任务）的
-**递归单元式多智能体交付系统**（agent-stack v6.66）。
+**递归单元式多智能体交付系统**（agent-stack v6.67）。
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，
 根节点在提交给用户前做一次 F1 终审后关闭。
@@ -86,7 +86,8 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 - **动态预算**：`unit.dynamic_budget=true` 时 `max_total_units=0` 由 Topic 的真实
   calls/tokens/时长推导；`max_depth=0` 不设固定树深。Macro 拆分要求至少 2 个
   可独立交付的子目标；执行期动态委派允许剥离 1 个可隔离子问题。Planner 可见
-  预算信封，动态子 Unit `budget_share` 合计 ≤0.85，父级保留 ≥15% 整合/验证/返工。
+  预算信封与确定性证据包（工作区索引/测试/兄弟 spec/失败史），子 Unit `budget_share`
+  合计 ≤0.85 并下沉为子树 calls/tokens/时长配额，达软上限禁止新委派，父级保留 ≥15%。
   就绪队列按下游解锁数、阶段、深度与创建序排序，不再纯前序。父等子、子等叔、
   叔等父都是等待边，创建时检查隐式环。
 - **并发统一准入**：多 Topic / 同 Topic 多 Unit / 同 Unit 多 task 三层都问
@@ -134,6 +135,7 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 自适应委派经济学 / 动态委派协议 | `flow/quad_delegation.py` |
 | typed Unit spec / handoff / port | `contracts/unit_spec.py`、`contracts/port.py`、`flow/quad_handoff.py` |
 | attempt 校准账本 / 同预算基准 | `flow/attempt_ledger.py`、`scripts/quad-bench.py` |
+| 子树预算配额 / 规划证据包 | `flow/budget_envelope.py`、`flow/planner_evidence.py` |
 | Unit 树深度审计与改造边界 | `docs/UNIT_TREE_REDESIGN_ZH.md`、`docs/adr/0005-adaptive-unit-delegation.md` |
 | 项目级工作区 / 写集锁 | `flow/workspace.py` |
 | 统一并发准入（CPU/内存/API/系统上限） | `runtime/capacity.py` |

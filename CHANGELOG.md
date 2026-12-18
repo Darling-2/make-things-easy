@@ -6,6 +6,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.67.0] — 2026-12-18
+
+- 子树预算信封：`budget_share` 沿路径相乘下沉为 calls/tokens/时长配额，per-Unit 用量记账，达 85% 软上限禁止新动态委派并提示收敛，父级整合/验证保留 15%；macro 拆分同步校验份额合计。
+- 规划证据包：Micro/Macro/replan 规划器获得确定性工作区索引、测试清单、兄弟 spec/handoff 与失败史（有界、带哈希、不读文件体）。
+- 合并复验：隔离分支合入主线后在新主线上重跑 verify，失败退回合并前 HEAD；共享回退路径验红改动回滚不提交，隔离失败留痕。
+
 ## [6.66.0] — 2026-12-18
 
 - 全仓硬化：verify 沙箱 `--clearenv` + `.git` 只读 bind + 扩大 secret 遮罩；冻结清单损坏 fail-closed、大小写不敏感匹配并补 sandbox/runtime/workspace/quad/store/gateway/dashboard 等自保面；源码树根路径回退，任意 clone 不再把冻结清单读成不存在。

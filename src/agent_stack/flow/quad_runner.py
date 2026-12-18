@@ -24,6 +24,8 @@ from agent_stack.flow import quad_delegation as QDL
 from agent_stack.flow import quad_escalation as QE
 from agent_stack.flow import quad_handoff as QH
 from agent_stack.flow import quad_intervention as QI
+from agent_stack.flow import budget_envelope as BE
+from agent_stack.flow import planner_evidence as PE
 from agent_stack.limits import as_bool
 from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 from agent_stack.store.quad import QuadStore
@@ -68,6 +70,8 @@ def _hard_budget_reason(budgets: dict, usage: dict) -> str:
 def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str) -> None:
     try:
         cur = ctx.store.adjust_usage(ctx.root_id, calls=1, budgets=_budgets(ctx))
+        if u.unit_id != ctx.root_id:
+            ctx.store.adjust_usage(u.unit_id, calls=1)
     except RuntimeError as exc:
         if str(exc).startswith("budget:"):
             raise QuadBudgetExceeded(str(exc).split(":", 1)[1]) from exc
@@ -80,6 +84,9 @@ def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
                   tokens_out: int = 0, active_s: float = 0.0) -> None:
     cur = ctx.store.adjust_usage(ctx.root_id, tokens_in=tokens_in,
                                  tokens_out=tokens_out, active_s=active_s)
+    if u.unit_id != ctx.root_id:
+        ctx.store.adjust_usage(u.unit_id, tokens_in=tokens_in,
+                               tokens_out=tokens_out, active_s=active_s)
     why = _hard_budget_reason(_budgets(ctx), cur)
     if why:
         raise QuadBudgetExceeded(why)
@@ -230,8 +237,18 @@ def _budget_envelope_text(ctx: QuadContext, u: QuadUnit) -> str:
         usage = root.usage or {}
     except Exception:  # noqa: BLE001  # noqa: swallow（预算展示失败不阻断规划）
         usage = {}
+    try:
+        budgets = _budgets(ctx)
+        env = BE.envelope(ctx.store.list(), u.unit_id, {
+            "calls": budgets["topic_max_calls"],
+            "tokens": budgets["topic_max_tokens"],
+            "active_s": budgets["topic_max_active_wall_h"] * 3600})
+        quota = (f"本子树 share={env['share']:.3f}，已用={env['spent']}，"
+                 f"配额={env['caps']}。{env['degradation']}")
+    except Exception:  # noqa: BLE001  # noqa: swallow（配额展示失败不阻断规划）
+        quota = ""
     return (
-        "【预算信封】"
+        "【预算信封】" + quota +
         f"Unit 总预算={total or '未设硬上限'}，剩余可建={remaining if remaining is not None else '未设'}，"
         f"当前深度={_depth(ctx, u) if u.parent_id else 0}，"
         f"已用 calls={usage.get('calls', 0)}，tokens_in={usage.get('tokens_in', 0)}，"
@@ -267,6 +284,9 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
         return "子目标不能与父目标完全相同（没有产生任何分解）"
     if ctx.max_depth and _depth(ctx, u) + 1 > ctx.max_depth:
         return f"已达到显式树深上限 {ctx.max_depth}（这是运维止损覆盖，不是默认值）"
+    share_problem = BE.children_share_problem(children)
+    if share_problem:
+        return share_problem
     remaining = _remaining_unit_budget(ctx)
     if remaining is not None and len(children) > remaining:
         total = _unit_total_budget(ctx)
@@ -851,6 +871,19 @@ def _workspace_listing(ctx: QuadContext, limit: int = 200) -> str:
     return "\n".join(rows)
 
 
+def _planner_evidence_text(ctx: QuadContext, u: QuadUnit) -> str:
+    from agent_stack.flow import workspace as WS
+    try:
+        units = ctx.store.list()
+        siblings = [x for x in units if x.parent_id == u.parent_id
+                    and x.unit_id != u.unit_id] if u.parent_id else []
+        failures = [x.failure_reason for x in units if x.failure_reason]
+        pack = PE.evidence_pack(WS.topic_workspace(ctx.topic), siblings, failures)
+        return PE.evidence_text(pack)
+    except Exception:  # noqa: BLE001  # noqa: swallow（证据包失败不阻断规划）
+        return ""
+
+
 def _feedback_path(ctx: QuadContext, u: QuadUnit, phase: str) -> Path:
     return _node_dir(ctx, u.unit_id) / f"{phase.lower()}_feedback.txt"
 
@@ -1415,7 +1448,7 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         brief_block = _brief_text(ctx, limit=1400)
         prompt = (
             "你是 Micro-Planner，也是当前 Unit 的工作分解设计者。"
-            + _budget_envelope_text(ctx, u) + QDL.guidance_text()
+            + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u) + QDL.guidance_text()
             + "为当前 Unit 生成 phase1_plan.json。\n"
             f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
             f"人工指令：{_human_text(ctx, 'plan')}\n"
@@ -1635,7 +1668,7 @@ def _record_session_usage(ctx: QuadContext, u: QuadUnit, sid: str,
             u.unit_id, sid, input_tokens=total_in, output_tokens=total_out)
         total_in = int(total["input_tokens"])
         total_out = int(total["output_tokens"])
-    _record_usage(ctx, ctx.store.load(ctx.root_id),
+    _record_usage(ctx, u,
                   tokens_in=max(0, total_in - baseline[0]),
                   tokens_out=max(0, total_out - baseline[1]),
                   active_s=float(getattr(result, "elapsed", 0.0) or 0.0))
@@ -1923,6 +1956,23 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                 "policy_rejected": True, "isolated": isolated,
                 "branch": branch, "worktree_path": str(wt)}
 
+    if not isolated and not ok and task.get("verify_commands"):
+        # 共享回退路径没有隔离分支可丢弃：验红改动必须回滚，不能先提交
+        # 进共享主线再等返工，兄弟 task 会依赖已知坏代码。
+        from agent_stack.ports import exec as _PE
+        status = _PE.run(["git", "status", "--porcelain"], cwd=str(wt),
+                         capture_output=True, text=True)
+        changed = [line[3:].strip() for line in (status.stdout or "").splitlines()
+                   if len(line) > 3]
+        WS.restore_paths(wt, list(task.get("write_set") or []) + changed, base_ref)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.task.shared_verify_rolled_back",
+            "task_id": task["id"], "changed": changed[:12]})
+        return {"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
+                "output": out, "model": model, "verify_ok": False,
+                "verify": verify, "committed": False, "isolated": False,
+                "branch": branch, "worktree_path": str(wt),
+                "changed_files": changed}
     task_commit = {"id": f"{u.unit_id}-e{u.epoch}-task-{task['id']}",
                    "goal": task["goal"], "write_set": task.get("write_set") or []}
     # base_ref..HEAD + 工作区改动一起纳入真实变更清单（允许执行者自行 commit）。
@@ -1947,10 +1997,39 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     result = {"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
               "output": out, "model": model, "verify_ok": ok, "verify": verify,
               "committed": True, "commit": commit,
+              "verify_commands": list(task.get("verify_commands") or []),
               "changed_files": changed_files}
     if isolated:
         result.update({"isolated": True, "branch": branch,
                        "worktree_path": str(wt)})
+    return result
+
+
+def _reverify_merged(ctx: QuadContext, u: QuadUnit, wt: Path,
+                     result: dict, pre_head: str) -> dict:
+    """合并后在新主线上复验：隔离树验绿不等于与兄弟改动组合后仍绿。
+
+    复验失败则把主线退回合并前 HEAD（合并提交是控制面刚做的，退回
+    不丢任何已验收工作），task 标 verify 失败走返工。
+    """
+    commands = list(result.get("verify_commands") or [])
+    if not commands or result.get("no_change"):
+        return result
+    from agent_stack.flow import workspace as WS
+    ok, detail = WS.verify({"verify_commands": commands}, wt)
+    if ok:
+        result["merge_reverify"] = "passed"
+        return result
+    from agent_stack.ports import exec as PEXEC
+    if pre_head:
+        PEXEC.run(["git", "reset", "--hard", pre_head], cwd=str(wt),
+                  capture_output=True)
+    result.update({"committed": False, "merged": False, "verify_ok": False,
+                   "merge_reverify": "failed",
+                   "verify": f"merge reverify failed, mainline rolled back: {detail[:400]}"})
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.task.merge_reverify_failed",
+        "task_id": result.get("task_id")})
     return result
 
 
@@ -1976,13 +2055,17 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             "task_id": result.get("task_id")})
         return result
     msg = f"pipe: merge {u.unit_id}/{result.get('task_id')}"
+    from agent_stack.ports import exec as PEXEC
+    pre = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+                    capture_output=True, text=True)
+    pre_head = (pre.stdout or "").strip()
     merged = WS.merge_isolated_branch(wt, branch, msg)
     if merged.get("status") == "merged":
         result["changed_files"] = list(dict.fromkeys(
             [*(result.get("changed_files") or []), *(merged.get("changed") or [])]))
         result["merged"] = True
         WS.remove_isolated_tree(wt, path, branch)
-        return result
+        return _reverify_merged(ctx, u, wt, result, pre_head)
     if merged.get("status") == "conflict":
         # 真撞车：保留冲突标记，交给单元内汇总 Agent（assembler）解决。
         left = WS.merge_isolated_branch(wt, branch, msg, leave_conflicts=True)
@@ -2009,7 +2092,7 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
                     "event": "unit.task.merge_conflict_resolved",
                     "task_id": result.get("task_id"), "conflicts": conflicts[:12]})
                 WS.remove_isolated_tree(wt, path, branch)
-                return result
+                return _reverify_merged(ctx, u, wt, result, pre_head)
             detail = detail or "冲突未解决"
         except (QuadPauseRequested, QuadBudgetExceeded):
             WS.abort_conflict_merge(wt)
@@ -2089,6 +2172,16 @@ def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
             spec["_source_task"] = task["id"]
             spec["_request"] = request
             children.append(spec)
+    try:
+        budgets = _budgets(ctx)
+        env = BE.envelope(ctx.store.list(), fresh.unit_id, {
+            "calls": budgets["topic_max_calls"],
+            "tokens": budgets["topic_max_tokens"],
+            "active_s": budgets["topic_max_active_wall_h"] * 3600})
+        if env["soft_exceeded"]:
+            problems.append(env["degradation"])
+    except Exception:  # noqa: BLE001  # noqa: swallow（配额读取失败不误杀委派，硬预算仍在）
+        pass
     if waves >= QDL.MAX_DELEGATION_WAVES:
         problems.append(
             f"动态委派已达 {QDL.MAX_DELEGATION_WAVES} 波上限；先整合现有结果或升级重规划")
@@ -2350,7 +2443,11 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 try:
                     task_wt, branch = WS.make_isolated_tree(
                         wt, ctx.topic, u.unit_id, str(task.get("id") or ""))
-                except Exception:  # noqa: BLE001  # noqa: swallow（无法建隔离树时退回共享路径）
+                except Exception as exc:  # noqa: BLE001  # noqa: swallow（无法建隔离树时退回共享路径，但必须留痕）
+                    ctx.store.append_event(u.unit_id, {
+                        "event": "unit.task.isolation_fallback_shared",
+                        "task_id": task.get("id"),
+                        "why": f"{type(exc).__name__}: {exc}"[:200]})
                     task_wt, branch = wt, ""
                 if branch:
                     head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
@@ -2970,7 +3067,7 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
         "你是当前 Unit 的 lead planner。探索已经完成，现在必须基于证据"
         "确认或修订尚未执行的 executor 计划。不要为了显得勤奋而改计划；"
         "原计划仍成立就 confirm。证据改变了路线、接口、写集或验收时才 revise。\n"
-        + _budget_envelope_text(ctx, u) + QDL.guidance_text()
+        + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u) + QDL.guidance_text()
         + f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
         f"未知项：{json.dumps(unknowns, ensure_ascii=False)}\n"
         f"探索输出：{json.dumps(explorer_outputs, ensure_ascii=False)}\n"
@@ -3074,7 +3171,7 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             brief_block = _brief_text(ctx, limit=1400)
             prompt = (
                 "你是 Macro-Planner，也是这棵项目结构树的架构师。"
-                + _budget_envelope_text(ctx, u) + QDL.guidance_text()
+                + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u) + QDL.guidance_text()
                 + "决定当前 Unit 是否继续细分，以及整棵树下一步怎么走。\n"
                 f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
                 f"当前阶段：{u.phase}，mode：{u.mode or '（未设置）'}\n"

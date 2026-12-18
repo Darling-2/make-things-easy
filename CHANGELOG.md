@@ -6,6 +6,11 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.75.0] — 2026-12-18
+
+- 复用外部优点（见 docs/EXTERNAL_REUSE_ZH.md）：Magentic-One 进展账本停滞评估、AI Scientist 提议新颖性去重（manager/explorer 共用）、ROMA/WriteHERE 认知类型标注进 Unit spec。
+- 文档：外部对照分析——本系统缺点排序、他人优点与复用/不复用决策、护城河与下一步。
+
 ## [6.74.0] — 2026-12-18
 
 - 核心：调度连续补位（任一 Unit 完成立即补入下一个 ready 并重读复核，fatal 信号停补），替代波次屏障。

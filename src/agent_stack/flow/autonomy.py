@@ -735,11 +735,13 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
                                 store=store, log=log)
     findings = to_findings(rep, author="manager")
     st = load_state()
-    have = {p.get("problem") for p in st.get("proposals") or []}
+    have = [str(p.get("problem") or "") for p in st.get("proposals") or []]
+    from agent_stack.flow.progress_ledger import novelty
     added = []
     for f in findings:
-        if f.problem in have:
+        if not novelty(f.problem, have)["novel"]:
             continue
+        have.append(f.problem)
         added.append({**f.to_dict(), "used_at": ""})
     st["proposals"] = (st.get("proposals") or []) + added
     st["last_manager_at"] = now()
@@ -785,8 +787,13 @@ def note_explorer_proposals(props: list[dict], *, log=None) -> int:
     if not clean:
         return 0
     st = load_state()
-    have = {p.get("problem") for p in st.get("proposals") or []}
-    added = [p for p in clean if p["problem"] not in have]
+    have = [str(p.get("problem") or "") for p in st.get("proposals") or []]
+    from agent_stack.flow.progress_ledger import novelty
+    added = []
+    for p in clean:
+        if novelty(p["problem"], have)["novel"]:
+            added.append(p)
+            have.append(p["problem"])
     if not added:
         return 0
     st["proposals"] = (st.get("proposals") or []) + added

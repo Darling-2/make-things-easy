@@ -4,7 +4,7 @@
 
   <!-- left: identity -->
   <rect x="64" y="46" width="8" height="8" fill="#a8432a"/>
-  <text x="82" y="56" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12" letter-spacing="1.6" fill="#6b6256">AGENT STACK / v6.74.0 / MIT</text>
+  <text x="82" y="56" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12" letter-spacing="1.6" fill="#6b6256">AGENT STACK / v6.75.0 / MIT</text>
 
   <text x="62" y="140" font-family="Georgia, 'Times New Roman', serif" font-size="66" font-weight="700" fill="#1c1a17" letter-spacing="-1.5">Agent Stack</text>
   <text x="65" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="20" fill="#4d463d">Recursive multi-agent delivery system</text>

@@ -556,6 +556,11 @@ def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
                      or record.get("version") or "")
         if expected and actual != expected:
             return False
+        expected_port = str(dep.get("expected_port_sha256") or "")
+        actual_port = str((record.get("payload") or {}).get(
+            "port_sha256") or "")
+        if expected_port and actual_port != expected_port:
+            return False
     return True
 
 

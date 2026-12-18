@@ -999,11 +999,25 @@ class QuadStore:
         }
         path = (self.contracts_dir(lca) / "exports" / self._export_dir(key)
                 / "export.json")
+        previous = self.read_export(lca, key)
+        prev_port = str(((previous or {}).get("payload") or {}).get(
+            "port_sha256") or "")
+        new_port = str(record["payload"].get("port_sha256") or "")
+        if previous and prev_port and new_port and prev_port != new_port:
+            # 接口形状变了：版本递增并留 superseded 事件，消费者不能
+            # 拿着旧形状的 READY 继续假装兼容。
+            record["version"] = int(previous.get("version") or 1) + 1
+            record["supersedes_port_sha256"] = prev_port
+        elif previous:
+            record["version"] = int(previous.get("version") or 1)
         with self._locked():
             self._atomic(path, record)
         self.append_event(provider, {"event": "unit.export.published",
                                      "key": key, "lca_id": lca,
-                                     "status": record["status"]})
+                                     "status": record["status"],
+                                     "version": record["version"],
+                                     "port_sha256": new_port,
+                                     "supersedes": prev_port or None})
         return record
 
     def read_export(self, lca_id: str, key: str) -> dict | None:

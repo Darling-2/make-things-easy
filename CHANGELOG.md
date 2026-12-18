@@ -6,6 +6,11 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.72.0] — 2026-12-18
+
+- 全系统：验证/假设命令沙箱默认无网络（`--unshare-net`，先探测内核支持，嵌套环境不支持时显式不加而非全线失败）；确需网络显式 `allow_network=True`。Agent 会话保留网络（模型 API）。
+- 全系统：typed port 指纹变化使旧 READY 失效——重发布形状变化时版本递增并记 supersedes，消费者可声明 `expected_port_sha256`，形状不对不再假兼容；同形状重发布保持版本。
+
 ## [6.71.0] — 2026-12-18
 
 - 核心：规划调查回路。Micro/Macro Planner 不再是一次性 JSON：证据不足时可先输出 `investigate` 请求，控制面回读工作区内有界只读摘录/搜索命中（敏感路径与逃逸拒绝、总量封顶、最多 2 轮），再基于证据正式分解。

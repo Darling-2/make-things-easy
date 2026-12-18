@@ -8,7 +8,7 @@
 
 面向 Linux / Raspberry Pi（macOS / Windows 可跑控制面、Quad 编排与外部驱动；
 非 Linux 的 `sandbox: auto` 会显式关闭 OS 隔离，限可信任务）的
-**递归单元式多智能体交付系统**（agent-stack v6.71）。
+**递归单元式多智能体交付系统**（agent-stack v6.72）。
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，
 根节点在提交给用户前做一次 F1 终审后关闭。

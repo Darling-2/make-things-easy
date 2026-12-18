@@ -3103,7 +3103,7 @@ def diagnostics(store: TopicStore | None = None) -> dict:
 
 # ── 指标导出 ────────────────────────────────────────────────
 #: 与 pyproject.toml 的 [project] version 同步；test_metrics 钉住两者一致。
-_VERSION = "6.73.1"
+_VERSION = "6.74.0"
 
 
 def metrics() -> str:

@@ -180,7 +180,7 @@ class QuadStore:
                 # reopen_many 协议推进，children/spec/goal 等结构字段封锁。
                 if str(fields.get("schedule_state") or "") == "ready":
                     raise ValueError(f"终态 Unit 不可改活：{uid}/{rec.phase}")
-                structural = {"children_ids", "depends_on", "spec", "goal",
+                structural = {"children_ids", "depends_on",
                               "epoch", "parent_id", "inherit_context",
                               "worktree", "mode", "execution_mode",
                               "phase_mode", "session_affinity", "handoff"}

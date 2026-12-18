@@ -32,7 +32,7 @@ os.environ["AGENT_STACK_HOME"] = _HOME
 os.environ["AGENT_STACK_TOPICS"] = str(Path(_HOME) / "topics")
 
 import agent_stack.flow.runner as RUN  # noqa: E402
-import agent_stack.flow.unit_runner as UR  # noqa: E402
+import agent_stack.flow.engine_router as UR  # noqa: E402
 from agent_stack.flow.runner import _route_container_phases  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
@@ -76,6 +76,7 @@ def mk_container(store: TopicStore, name: str, *, unit_id: str,
                  tag_for("human", submitted_by="rp-test"))
     if unit_stamp:
         store.set_phase(name, phase, unit_id=unit_id, unit_kind="container",
+                        engine_version="quad_step_v1",
                         depth=0, root_topic_id=unit_id)
     return store.load(name)
 
@@ -85,7 +86,7 @@ def patch_step(calls: list, gate_event: threading.Event | None = None,
     """替身 step：记录调用；可选屏障证明并发。返回还原用原函数。"""
     saved = UR.step
 
-    def fake_step(name: str, ctx=None):
+    def fake_step(name: str, store=None):
         calls.append(name)
         if gate_event is not None and len(calls) >= wait_for and \
                 not gate_event.is_set():
@@ -181,7 +182,7 @@ def sect_d() -> None:
 
     saved = UR.step
 
-    def fake_step(name: str, ctx=None):
+    def fake_step(name: str, store=None):
         with lock:
             calls.append(name)
         if len(calls) >= 3 and not gate.is_set():
@@ -211,7 +212,7 @@ def sect_e() -> None:
     calls: list = []
     saved = patch_step(calls)
 
-    def boom(name: str, ctx=None):
+    def boom(name, store=None):
         if name == "rp-e-err":
             raise RuntimeError("容器炸了")
         calls.append(name)
@@ -265,7 +266,7 @@ def sect_f() -> None:
     check("暂停容器仍被步进（控制面消费取消队列）",
           "rp-f-paused" in calls and "rp-f-run" in calls, str(calls))
 
-    def boom(name, ctx=None):
+    def boom(name, store=None):
         calls.append(name)
         if name == "rp-f-paused":
             raise RuntimeError("消费异常")
@@ -287,7 +288,7 @@ def sect_f() -> None:
     store2 = TopicStore()
     mk_container(store2, "rp-f-err", unit_id="dc" + "0" * 30)
 
-    def boom2(name, ctx=None):
+    def boom2(name, store=None):
         raise RuntimeError("路由炸")
 
     saved2 = UR.step
@@ -338,7 +339,7 @@ def sect_g() -> None:
     # 唤醒（相位真的变了）→ 必须进 out
     saved = UR.step
 
-    def revive(name, ctx=None):
+    def revive(name, store=None):
         store.set_phase(name, "skeleton_planning")
         return "stay", "唤醒"
 
@@ -359,7 +360,7 @@ def sect_g() -> None:
     store3.set_phase("rp-g-manual", "paused", paused_by=PausedBy.MANUAL.value,
                      paused_at_phase="skeleton_planning")
 
-    def boom(name, ctx=None):
+    def boom(name, store=None):
         raise RuntimeError("控制面消费异常")
 
     saved = UR.step
@@ -382,7 +383,7 @@ def sect_g() -> None:
     store4 = TopicStore()
     mk_container(store4, "rp-g-cyc", unit_id="ec" + "0" * 30)
 
-    def boom2(name, ctx=None):
+    def boom2(name, store=None):
         raise RuntimeError("路由炸")
 
     UR.step = boom2
@@ -399,7 +400,7 @@ def sect_g() -> None:
         paused_after_second = store4.load("rp-g-cyc").phase == "paused"
         # 清零路径：恢复后一步 advance
         INTAKE.resume_paused(store4, cooldown_s=0)
-        UR.step = lambda name, ctx=None: ("advance", "有进展")
+        UR.step = lambda name, store=None: ("advance", "有进展")
         _route_container_phases(store4, Ctx())
         cyc3 = int((store4.load("rp-g-cyc").rounds or {}).get(
             INTAKE.PAUSE_CYCLES, 0) or 0)

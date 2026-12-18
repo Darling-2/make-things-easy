@@ -36,7 +36,7 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   runtime/     沙箱(bwrap)、特权、容量、会话判活、优雅停止
   gateways/    model(选模/额度/计量) · message(agent 间队列) · external(外部提交与投影)
   agents/      一角色一文件，不知道流程；shell.py 是执行壳，drivers/ 是壳内后端
-  flow/        编排：quad_runner/unit_runner、C1/C2/E1/C3/C4/F1、升级/干预、交付、自主、兼容
+  flow/        编排：quad_runner（唯一引擎）、C1/C2/E1/C3/C4/F1、升级/干预、交付、自主、兼容
   apps/        控制台数据层（只读）
   ops/         引擎判定、租约、节律、审计、文档/卫生检查
   store/       topic / quad unit / handoff / delivery-outbox / transcripts 持久化
@@ -139,7 +139,6 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | Unit 树深度审计与改造边界 | `docs/UNIT_TREE_REDESIGN_ZH.md`、`docs/adr/0005-adaptive-unit-delegation.md` |
 | 项目级工作区 / 写集锁 | `flow/workspace.py` |
 | 统一并发准入（CPU/内存/API/系统上限） | `runtime/capacity.py` |
-| 旧容器链 | `flow/unit_runner.py` |
 | Unit 状态机 / 子节点创建 / 依赖校验 | `store/quad.py`、`contracts/unit.py` |
 | 升级、失败重开、缺陷路由 | `flow/quad_escalation.py`、`flow/escalation.py` |
 | 人工介入 / 暂停 / 急停 | `flow/quad_intervention.py`、`flow/intervention.py` |

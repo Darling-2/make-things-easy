@@ -1329,27 +1329,9 @@ def _submit(store, task: dict, arm: str, topic_name: str, log):
     arm_intake_cutover(arm)
     goal = str(task.get("goal") or "")
     if arm == "R1":
-        import uuid
-        from agent_stack.contracts import TopicPhase
-        from agent_stack.store.topic import tag_for
-        tag = tag_for("human", submitted_by=SUBMITTER,
-                      note=f"paper-eval:{arm}:{task.get('id', '')}")
-        store.create(topic_name, goal, tag)
-        try:
-            store.ensure_workspace(topic_name)
-        except OSError as exc:
-            raise RuntimeError(f"建工作区失败：{exc}") from exc
-        uid = uuid.uuid4().hex
-        extra: dict = {"unit_kind": "container", "unit_id": uid,
-                       "root_topic_id": uid, "depth": 0,
-                       "engine_version": "unit_runner_v1"}
-        if task.get("delivery"):
-            extra["delivery"] = dict(task.get("delivery") or {})
-        store.set_phase(topic_name, TopicPhase.RECEIVED.value, **extra)
-        t = store.load(topic_name)
-        return intake.IntakeResult(topic=t, created=True,
-                                   priority=t.priority, preempted=[],
-                                   source="unit_container")
+        raise RuntimeError(
+            "R1 历史 unit_runner 对照臂已随 legacy 引擎删除而退役："
+            "不再能运行，只保留历史结果")
     return intake.submit(
         goal, origin="human", submitted_by=SUBMITTER,
         note=f"paper-eval:{arm}:{task.get('id', '')}",

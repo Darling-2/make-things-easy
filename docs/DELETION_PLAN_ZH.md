@@ -10,13 +10,14 @@
 | scripts/omniroute-shim.py | 自研模型代理与 magpie/LiteLLM 聚合设计冲突；且无鉴权开放代理是安全洞。供应聚合外包后无存在理由 |
 | bin/agent-stack 个人机器残留（bot-desktop/bot-novnc/VNC 桌面） | 作者个人设备残留，与多 agent 系统无关，裸命令副作用来源 |
 | bin 帮助中不存在的工具/文档引用（setup-tiers/add-omniroute/probe-*/ARCHITECTURE-V4） | 指向已删文件，帮助不可信 |
+| flow/unit_runner.py（legacy Unit 引擎，2812 行）+ 18 个 legacy 专属测试 + scripts/eval_depth3.py | 用户确认无在跑任务（2026-12-19）；Quad 成为唯一引擎，legacy Topic 推进/重试/介入明确报错或拒绝留痕，不静默。home_ctx 夹具抽到 tests/unit/_home_ctx.py 保留 |
+| scripts/eval_paper.py R1 历史对照臂 | 依赖已删 legacy 引擎，明确退役报错，只保留历史结果 |
 
 ## 待删（条件成熟即删，不再修）
 
 | 对象 | 规模 | 删除条件 |
 |---|---|---|
-| flow/unit_runner.py（legacy Unit 引擎） | 2812 行 | 用户真实设备 legacy-drain 显示无在飞 legacy topic。注意：本机 deletion_ready=true 是空环境假象，不能据此删——删了会 stranded 真实在飞任务 |
-| scripts/pipeline.py（经典管道） | 2967 行 | life.py 不再引用其 run_role/overlay；经典 topic 已退役 |
+| scripts/pipeline.py（经典管道） | 2967 行 | **保留（证据）**：life.py 自治落地路径核心依赖——run_project 调 PL.run(topic, goal, tier) 同步落地、PL.decide_tier 分级、_toothless 调 toothless_verify（已在 plan_check 有源，pipeline 仅转发）。删它会伤探索者/管理者自治核心；待自治落地改走 Quad intake 后再删 |
 | scripts/life.py 与 autonomy 的 Hermes 耦合段 | 4666 行 | 自治线改走执行壳/driver 后，Hermes 专属段删除；自治本身保留（探索者/管理者是设计核心） |
 | quad_step_v1 字符串分支（32 处） | — | legacy 引擎删除后统一为单一引擎标识 |
 | config/model-rank.json 等生成数据入库（584K） | — | 供应外包 magpie/LiteLLM 后，本地模型排序数据移出仓库 |

@@ -1778,8 +1778,8 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "done")
         self.assertEqual(rows[0]["request_id"], req["request_id"])
 
-    def test_engine_router_keeps_legacy_topics_on_old_engine(self):
-        from agent_stack.flow import engine_router, quad_runner, unit_runner
+    def test_engine_router_rejects_legacy_topics_explicitly(self):
+        from agent_stack.flow import engine_router, quad_runner
         name = self.topic()
         with patch.object(quad_runner, "step", return_value=("advance", "quad")) as qstep:
             self.assertEqual(engine_router.step(name, store=self.store),
@@ -1788,10 +1788,10 @@ class QuadStepTests(unittest.TestCase):
         legacy = self.store.create("legacy-router", "old", self.tag_for("human"))
         self.store.set_phase(legacy.name, "received", unit_id="old-root",
                              root_topic_id="old-root")
-        with patch.object(unit_runner, "step", return_value=("advance", "legacy")) as lstep:
-            self.assertEqual(engine_router.step(legacy.name, store=self.store),
-                             ("advance", "legacy"))
-            lstep.assert_called_once()
+        with self.assertRaises(engine_router.LegacyEngineRetiredError):
+            engine_router.step(legacy.name, store=self.store)
+        with self.assertRaises(engine_router.LegacyEngineRetiredError):
+            engine_router.tree_view(legacy.name, store=self.store)
 
     def test_pause_cycles_recorded_on_pause_and_cleared_on_advance(self):
         """连续自暂停周期真实接线：预算暂停记 1；重复暂停不叠加；advance 清零。"""

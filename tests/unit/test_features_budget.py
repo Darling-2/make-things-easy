@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests" / "unit"))
 
 from agent_stack.flow import budget as BUD  # noqa: E402
@@ -25,7 +26,7 @@ from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
 class FeaturesDedupeTests(unittest.TestCase):
     def setUp(self):
-        from test_unit_runner import home_ctx
+        from _home_ctx import home_ctx
         self._home = home_ctx()
         self.home = self._home.__enter__()
 
@@ -75,7 +76,7 @@ class FeaturesDedupeTests(unittest.TestCase):
 
 class BudgetZombieGuardTests(unittest.TestCase):
     def setUp(self):
-        from test_unit_runner import home_ctx
+        from _home_ctx import home_ctx
         self._home = home_ctx()
         self.home = self._home.__enter__()
 

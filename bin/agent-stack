@@ -189,7 +189,7 @@ cmd_status() {
   fi
   # agent-task-runtime 已停用（旧版 Hermes 任务运行时，激活白名单只放 2026-10-19
   # 的两个任务，队列常年为空）。单元文件保留，需要时 enable 即可。
-  for u in hermes-gateway hermes-dashboard bot-desktop bot-x11vnc bot-novnc; do
+  for u in hermes-gateway hermes-dashboard; do
     local s; s="$(svc_state "$u")"
     if [ "$s" = "active" ]; then ok "$(printf '%-20s %s' "$u" "$s")"; else bad "$(printf '%-20s %s' "$u" "$s")"; all_ok=0; fi
   done
@@ -1439,12 +1439,12 @@ cmd_enter() {
   printf '%s╰──────────────────────────────────────────────────────────╯%s\n' "$c_b" "$c_0"
 
   local dead=0
-  for u in hermes-gateway bot-desktop bot-novnc; do
+  for u in hermes-gateway; do
     [ "$(svc_state "$u")" = "active" ] || dead=1
   done
   if [ "$dead" = "1" ]; then
     warn "有服务未启动，正在拉起…"
-    systemctl --user start hermes-gateway bot-desktop bot-novnc 2>/dev/null
+    systemctl --user start hermes-gateway 2>/dev/null
     sleep 3
   fi
 
@@ -1459,7 +1459,6 @@ cmd_enter() {
   echo "  agent-stack tiers                看/切模型档位"
   echo "  agent-stack doctor               自检（升级后先跑这个）"
   echo
-  echo "  图形桌面  http://$(hostname -I | awk '{print $1}'):6080/vnc.html  (凭据由部署环境配置)"
   echo "  管理看板  http://$(hostname -I | awk '{print $1}'):${DASH_PORT}        (凭据由部署环境配置)"
   echo "  Agent看板 http://$(hostname -I | awk '{print $1}'):9200        每个 agent 在干什么"
   echo
@@ -1543,7 +1542,7 @@ agent-stack — 多智能体系统
 
   普通 Hermes 不受影响，直接敲 \`hermes\` 即可。
   项目目录：$STACK
-  架构文档：docs/ARCHITECTURE-V4.md（当前版）
+  架构文档：docs/ARCHITECTURE_ZH.md（当前版）
 EOF
 }
 
@@ -1903,15 +1902,10 @@ cmd_tools() {
   这些脚本没有自动调用方，是给人用的。用法一律 python3 scripts/<名字> --help。
 
   配置类
-    setup-tiers.py          配置 FreeLLMAPI 三层路由档位（一次性）
-    add-omniroute.py        把 OmniRoute 的 ddgw 模型接入 FreeLLMAPI（一次性）
     refresh-models.py       重排模型优先链（平时由 due.py 的 model_refresh 到期跑）
     build-model-catalog.py  重建 config/model-catalog.json
 
   探活类
-    probe-models.py         实测排序表里每个模型是否真能用，写回 model-rank.json
-    probe-all.py            全量存活测试（平时由 due.py 的 model_sweep 到期跑）
-    probe-top.py            只测链头几个模型（快，日常用这个）
 
   改代码用
     safe_edit.py            脚本化修改的唯一入口：命中必须恰好一次

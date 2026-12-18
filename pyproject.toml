@@ -7,7 +7,7 @@ name = "agent-stack"
 # 版本口径（用户 2026-11-07 定）：一个系统一个版本——这里与 git tag 的
 # v6.x 系列同步（6.2.0 = v6.2 系列），不再用 0.x 的"打包版本"说另一套话。
 # apps/console.py 的 _VERSION 与此同步，tests/unit/test_metrics.py 钉住两者。
-version = "6.76.0"
+version = "6.77.0"
 description = "可跨平台的多智能体交付系统：递归单元编排 / 可插拔 agent 后端 / 交付与转录"
 readme = "README.md"
 license = {file = "LICENSE"}

@@ -6,6 +6,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.77.0] — 2026-12-19
+
+- 企业级硬化第一批（代码级审计驱动）：每 Unit agent 路由接进派发主路径；反馈学习环接线（停滞评估+校准 advisory 落事件）；checker 低置信度 pass 降返工；终态结构字段封锁；坏 unit.json 隔离不砖全树；Unit 状态枚举/类型校验+未知字段前向保留；事件账加锁；入口脚本执行位；omniroute-shim 改回环绑定。
+
 ## [6.76.0] — 2026-12-18
 
 - 便携插件架构（docs/PORTABLE_PLUGIN_ZH.md）：agent 注册表按 PATH 发现本机 claude/codex/hermes 等、每 Unit spec.agent 路由（Unit>角色>默认，降级显式标记）、外部模型供应聚合适配 magpie/LiteLLM/任意 OpenAI 兼容端点（只认协议不存密钥）。任意设备、任意 agent/API、厂商升级不锁死。

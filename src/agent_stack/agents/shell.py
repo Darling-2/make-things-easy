@@ -78,8 +78,27 @@ def _ref(ref, drivers_cfg: dict, shell: str) -> tuple[str, dict]:
     return name, inline
 
 
-def resolve(role: str) -> ShellDecision:
-    """按角色解析壳。配置错误抛 `DriverConfigError`（fail-closed）。"""
+def resolve(role: str, agent: str = "") -> ShellDecision:
+    """按角色解析壳；agent 非空时按名选驱动（每 Unit 指定 agent）。
+
+    指定名必须在配置 drivers 中声明，或是已知 CLI 名；未知名字
+    fail-closed，绝不静默换人。配置错误抛 `DriverConfigError`。
+    """
+    if agent:
+        drivers_cfg = dict(DRIVERS.config().get("drivers") or {})
+        name, opts = _ref(str(agent), drivers_cfg, f"unit-agent:{role}")
+        typ = str(opts.get("type") or name).strip().lower()
+        if typ == "shell":
+            raise DRIVERS.DriverConfigError(
+                f"Unit 指定 agent {agent!r} 不能是 shell（禁止嵌套）")
+        driver = DRIVERS.build_named(name, opts)
+        if driver is None:
+            return ShellDecision(
+                "cli", None,
+                {"shell": "unit", "backend": "agent-cli", "agent": name})
+        return ShellDecision(
+            "driver", driver,
+            {"shell": "unit", "backend": typ, "agent": name})
     name, opts = DRIVERS.select(role)
     typ = str(opts.get("type") or name).strip().lower()
     if typ != "shell":

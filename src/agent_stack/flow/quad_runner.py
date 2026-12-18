@@ -1183,6 +1183,14 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     verdict = verdict if isinstance(verdict, dict) else {}
     infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
     passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
+    # 低置信度 pass 不与高置信度同权：checker 自报 confidence<0.5 时
+    # pass 降为 rework（无 confidence 字段的旧/假判定不惩罚）。
+    _conf = verdict.get("confidence")
+    if passed and isinstance(_conf, (int, float)) and _conf < 0.5:
+        passed = False
+        verdict = {**verdict, "low_confidence_downgrade": True,
+                   "reasons": list(verdict.get("reasons") or []) + [
+                       f"checker 置信度过低（{_conf}），pass 降为返工复核"]}
     # checker 是长模型调用；返回后必须把结论合并进**最新**的 Unit 记录。
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
@@ -1219,6 +1227,26 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
             "verify_ok": passed, "rework": not passed and not infra,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
+        pass
+    # 反馈学习环接线：账本不再只写不读——每次判定后做停滞评估与
+    # 校准建议，advisory 落事件供调度/委派/人工决策引用。
+    try:
+        from agent_stack.flow.attempt_ledger import read_attempts, recommend
+        from agent_stack.flow.progress_ledger import assess as _assess
+        _rows = read_attempts(ctx.topics.dir(ctx.topic))
+        _prog = _assess([{"outcome": "pass" if r.get("verify_ok") else "fail",
+                          "defect_fingerprint": str(r.get("gate") or "")}
+                         for r in _rows])
+        if _prog.get("stall"):
+            ctx.store.append_event(uid, {
+                "event": "unit.progress.stall", "gate": label,
+                "action": _prog.get("action"), "reasons": _prog.get("reasons")})
+        _rec = recommend(_rows)
+        if _rec.get("recommendation"):
+            ctx.store.append_event(uid, {
+                "event": "unit.calibration.advisory", "gate": label,
+                "recommendation": _rec.get("recommendation")})
+    except Exception:  # noqa: BLE001  # noqa: swallow（学习环 advisory 失败不阻断判定）
         pass
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
@@ -1889,6 +1917,17 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
             kw["toolsets"] = toolsets
         if model:
             kw["model"] = model
+        unit_agent = str((u.spec or {}).get("agent") or "")
+        if unit_agent:
+            import inspect as _inspect
+            try:
+                params = _inspect.signature(ctx.session).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "agent" in params or any(
+                    v.kind == _inspect.Parameter.VAR_KEYWORD
+                    for v in params.values()):
+                kw["agent"] = unit_agent
         result = ctx.session(role, prompt, cwd, **kw)
     except Exception as exc:
         raise QuadInfra(f"{role} 会话没跑成：{type(exc).__name__}: {exc}") from exc

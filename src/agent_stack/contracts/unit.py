@@ -106,6 +106,8 @@ class QuadUnit:
     spec: dict = field(default_factory=dict)
     #: 完成交接（decisions/assumptions/risks/open_questions/evidence）。
     handoff: dict = field(default_factory=dict)
+    #: 未知字段保留（前向兼容：新版写的数据被旧版读改写不丢字段）。
+    extra: dict = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict) -> "QuadUnit":
@@ -126,7 +128,33 @@ class QuadUnit:
             "execution_mode": "standard", "phase_mode": "FORWARD",
             "spec": {}, "handoff": {},
         }
-        return cls(**{k: d.get(k, default) for k, default in defaults.items()})
+        if not isinstance(d, dict):
+            raise ValueError(f"Unit 记录不是 dict：{type(d).__name__}")
+        values = {k: d.get(k, default) for k, default in defaults.items()}
+        # 枚举域校验：坏数据在入口拒绝，不进调度层靠散落 if 兜底。
+        if values["phase"] not in {p.value for p in QuadPhase}:
+            raise ValueError(f"Unit phase 非法：{values['phase']!r}")
+        if values["schedule_state"] not in {p.value for p in ScheduleState}:
+            raise ValueError(
+                f"Unit schedule_state 非法：{values['schedule_state']!r}")
+        if values["control_state"] not in {p.value for p in ControlState}:
+            raise ValueError(
+                f"Unit control_state 非法：{values['control_state']!r}")
+        for key in ("children_ids", "depends_on", "blocked_by",
+                    "producer_models"):
+            if not isinstance(values[key], list):
+                raise ValueError(f"Unit {key} 不是 list")
+        for key in ("inherit_context", "checks", "rounds", "usage",
+                    "context_handoff", "session_usage", "spec", "handoff"):
+            if not isinstance(values[key], dict):
+                raise ValueError(f"Unit {key} 不是 dict")
+        # 轴间不变量：终态不得 ready；retired 不得 ready。
+        if values["phase"] in {QuadPhase.COMPLETED.value,
+                               QuadPhase.FAILED.value} and \
+                values["schedule_state"] == ScheduleState.READY.value:
+            values["schedule_state"] = ScheduleState.DONE.value
+        extra = {k: v for k, v in d.items() if k not in defaults}
+        return cls(**values, extra=extra)
 
     def to_dict(self) -> dict:
         return {
@@ -151,6 +179,7 @@ class QuadUnit:
             "context_handoff": self.context_handoff, "session_usage": self.session_usage,
             "execution_mode": self.execution_mode, "phase_mode": self.phase_mode,
             "spec": self.spec, "handoff": self.handoff,
+            **{k: v for k, v in (self.extra or {}).items()},
         }
 
     @property

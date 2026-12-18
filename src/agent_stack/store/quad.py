@@ -125,8 +125,13 @@ class QuadStore:
     def _list_unlocked(self) -> list[QuadUnit]:
         if not self.root.exists():
             return []
-        out = [QuadUnit.from_dict(self._read(path))
-               for path in sorted(self.root.glob("*/unit.json"))]
+        out = []
+        self.corrupt_units: list[str] = []
+        for path in sorted(self.root.glob("*/unit.json")):
+            try:
+                out.append(QuadUnit.from_dict(self._read(path)))
+            except Exception:  # noqa: BLE001  # noqa: swallow（坏文件隔离：一个叶子损坏不砖全树，清单供上层报告）
+                self.corrupt_units.append(str(path))
         out.sort(key=lambda u: (u.created_seq, u.unit_id))
         return out
 
@@ -170,11 +175,19 @@ class QuadStore:
                 raise RuntimeError(
                     f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
             if rec.phase in {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
-                # 终态不可改活：schedule/control 不能回到可运行状态；
-                # 元数据与清理字段（pause_id/blocked_by/retire 等）放行。
+                # 终态不可改活、不可改结构：交付证据与树结构在终态后
+                # 不得被悄悄改写。只放行清理/退役类字段；epoch 只能经
+                # reopen_many 协议推进，children/spec/goal 等结构字段封锁。
                 if str(fields.get("schedule_state") or "") == "ready":
                     raise ValueError(f"终态 Unit 不可改活：{uid}/{rec.phase}")
-                # control_state=running 是终态清理既有语义（phase 终态管辖调度），不拦。
+                structural = {"children_ids", "depends_on", "spec", "goal",
+                              "epoch", "parent_id", "inherit_context",
+                              "worktree", "mode", "execution_mode",
+                              "phase_mode", "session_affinity", "handoff"}
+                bad = sorted(set(fields) & structural)
+                if bad:
+                    raise ValueError(
+                        f"终态 Unit 结构字段不可改：{uid}/{rec.phase} {bad}")
             d = rec.to_dict()
             d.update(fields)
             d["rev"] = rec.rev + 1
@@ -850,9 +863,14 @@ class QuadStore:
         path = self.root / self._safe_id(unit_id) / "events.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": now(), **event}, ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+            FILELOCK.lock(f)
+            try:
+                f.write(json.dumps({"ts": now(), **event},
+                                   ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            finally:
+                FILELOCK.unlock(f)
 
     # ── 兄弟接口契约区 / CR 协商 / 跨深度早发布 ─────────────────────
     def _unit_dir(self, unit_id: str) -> Path:

@@ -6,6 +6,11 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.73.0] — 2026-12-18
+
+- 全系统：转录落盘脱敏（api_key/token/password/Bearer/私钥形态不进账本，prompt/output/conversation/error 全覆盖）。
+- 全系统：attempt ledger 跨进程文件锁防并发丢行；新增校准消费者 `recommend()`（成功率+单位成功成本，样本不足不下结论）。
+
 ## [6.72.0] — 2026-12-18
 
 - 全系统：验证/假设命令沙箱默认无网络（`--unshare-net`，先探测内核支持，嵌套环境不支持时显式不加而非全线失败）；确需网络显式 `allow_network=True`。Agent 会话保留网络（模型 API）。

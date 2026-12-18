@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.75.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.76.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 

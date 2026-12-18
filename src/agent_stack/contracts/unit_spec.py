@@ -54,6 +54,7 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
     return {
         "schema": SPEC_SCHEMA,
         "kind": str(pick("kind") or ""),
+        "agent": str(pick("agent") or ""),
         "cognitive_type": cognitive_type(str(pick("kind") or ""),
                                          str(goal or pick("goal") or "")),
         "goal": str(goal or pick("goal") or ""),

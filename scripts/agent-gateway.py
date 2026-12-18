@@ -149,6 +149,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _request_guard_ok(self) -> bool:
+        host = str(self.headers.get("Host") or "").strip().lower()
+        host_name = host.rsplit(":", 1)[0].strip("[]") if host else ""
+        if host_name not in {"127.0.0.1", "localhost", "::1"}:
+            # 配置了 token 且部署在非回环时，Host 仍须是 IP/localhost，
+            # 避免 DNS rebinding 把攻击者域名伪装成本地服务。
+            try:
+                import ipaddress
+                ipaddress.ip_address(host_name)
+            except ValueError:
+                return False
+        origin = str(self.headers.get("Origin") or "").strip().lower()
+        if origin and not any(origin.startswith(x) for x in (
+                "http://127.0.0.1", "http://localhost", "http://[::1]",
+                "https://127.0.0.1", "https://localhost", "https://[::1]")):
+            return False
+        fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").lower()
+        if fetch_site in {"cross-site", "same-site"}:
+            return False
+        return True
+
     def _authorized(self) -> bool:
         token = str(getattr(self.server, "token", "") or "")
         if not token:
@@ -180,6 +201,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 路由 ──────────────────────────────────────────────
     def do_GET(self) -> None:  # noqa: N802
+        if not self._request_guard_ok():
+            self._send(403, {"ok": False, "error": "请求来源不被允许"})
+            return
         if not self._authorized():
             self._send(401, {"ok": False, "error": "未授权：需要 token"})
             return
@@ -193,6 +217,13 @@ class Handler(BaseHTTPRequestHandler):
                              "error": f"{type(exc).__name__}: {exc}"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._request_guard_ok():
+            self._send(403, {"ok": False, "error": "请求来源不被允许"})
+            return
+        ctype = str(self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in ctype:
+            self._send(415, {"ok": False, "error": "POST 必须使用 application/json"})
+            return
         if not self._authorized():
             self._send(401, {"ok": False, "error": "未授权：需要 token"})
             return

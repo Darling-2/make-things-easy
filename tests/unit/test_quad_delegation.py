@@ -95,7 +95,7 @@ class DelegationPolicyTests(unittest.TestCase):
         from agent_stack.flow.quad_runner import _ready_priority
         spec = normalize_spec({"ports": {"inputs": ["spec.md"],
                                          "outputs": ["api.md"]}})
-        self.assertEqual(spec["ports"]["outputs"], ["api.md"])
+        self.assertEqual(spec["ports"]["outputs"][0]["name"], "api.md")
         handoff = build_handoff(
             "## 结论\n- done", manifest=[{"path": "a", "bytes": "bad"}])
         self.assertEqual(handoff["deliverables"][0]["bytes"], 0)

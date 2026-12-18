@@ -314,8 +314,8 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
         "tier3_hint": (
             "全树所有历史与文件物理只读可寻址；疑难杂症/多模块深层冲突时，"
             "可用全局 FTS5 搜索或带审计 inspect 自主深挖（必须填写 reason）：\n"
-            f"- python3 scripts/quad-archive.py search --topic {topic} --query \"关键词\"\n"
-            f"- python3 scripts/quad-archive.py inspect --topic {topic} "
+            f"- python3 {Path(__file__).resolve().parents[3] / 'scripts' / 'quad-archive.py'} search --topic {topic} --query \"关键词\"\n"
+            f"- python3 {Path(__file__).resolve().parents[3] / 'scripts' / 'quad-archive.py'} inspect --topic {topic} "
             "--unit <unit_id> --path forward_out/details/report.md "
             "--reason \"为什么需要查看\"\n"
             "（函数入口：search_archive(topic_dir, query)；"

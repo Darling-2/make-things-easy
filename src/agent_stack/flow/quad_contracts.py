@@ -16,6 +16,7 @@ import shutil
 from pathlib import Path
 
 from agent_stack.contracts import ag_contract as AGC
+from agent_stack.contracts.port import normalize_port, port_fingerprint, validate_port_artifact
 from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
 from agent_stack.store.quad import QuadStore, _json_fingerprint
 from agent_stack.store.topic import now
@@ -70,11 +71,14 @@ def build_bundle(decision: dict, children: list[dict],
             key = str(item.get("key") or "").strip()
             if not key:
                 continue
+            port = normalize_port({**item, "name": key})
             exports.append({
                 "key": key, "provider_id": uid, "provider_name": name,
-                "artifact": str(item.get("artifact") or ""),
-                "interface": item.get("interface") if isinstance(item.get("interface"), dict) else {},
-                "consumers": [],
+                "artifact": port["artifact"],
+                "interface": port["interface"], "port": port,
+                "port_sha256": port_fingerprint(port),
+                "producer_task": port["producer_task"],
+                "version": port["version"], "consumers": [],
             })
         for item in spec.get("consume_exports") or []:
             if not isinstance(item, dict):
@@ -82,7 +86,12 @@ def build_bundle(decision: dict, children: list[dict],
             key = str(item.get("key") or "").strip()
             src = _resolve_ref(item.get("from", ""), name_to_id)
             if key and src:
-                consume_by_child.setdefault(uid, []).append({"from": src, "key": key})
+                dep = {"from": src, "key": key}
+                expected = str(item.get("expected_version")
+                               or item.get("version") or "")
+                if expected:
+                    dep["expected_version"] = expected
+                consume_by_child.setdefault(uid, []).append(dep)
     # 把消费方补进 export.consumers，并补默认兄弟接口契约。
     for exp in exports:
         for cid, items in consume_by_child.items():
@@ -142,6 +151,10 @@ def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
         ]
         promises = [
             {"key": e["key"], "artifact": e.get("artifact", ""),
+             "interface": e.get("interface") or {}, "port": e.get("port") or {},
+             "port_sha256": e.get("port_sha256") or "",
+             "producer_task": e.get("producer_task") or "",
+             "version": e.get("version") or "1",
              "consumers": list(e.get("consumers") or [])}
             for e in saved["exports"] if e.get("provider_id") == uid
         ]
@@ -482,8 +495,8 @@ def pending_cr_text(qs: QuadStore, unit_id: str, limit: int = 1200) -> str:
     return "\n".join(lines)[:limit]
 
 
-def publish_unit_exports(qs: QuadStore, unit, workspace_dir: Path | str | None = None
-                         ) -> list[dict]:
+def publish_unit_exports(qs: QuadStore, unit, workspace_dir: Path | str | None = None,
+                         *, producer_task: str = "") -> list[dict]:
     """把 Unit 已验绿的承诺接口发布到 LCA contracts/exports/<key>（READY）。"""
     promises = list((unit.inherit_context or {}).get("export_promises") or [])
     if not promises:
@@ -495,8 +508,19 @@ def publish_unit_exports(qs: QuadStore, unit, workspace_dir: Path | str | None =
         key = str(item.get("key") or "").strip()
         if not key:
             continue
-        payload: dict = {"unit_id": unit.unit_id, "key": key}
-        artifact = str(item.get("artifact") or "").strip()
+        port = normalize_port(item.get("port") or item)
+        if port["producer_task"] and producer_task != port["producer_task"]:
+            continue
+        problems = validate_port_artifact(port, workspace_dir)
+        # 旧自由文本 export 保持兼容：没有 typed interface 时仍可由整 Unit
+        # 验绿发布；一旦声明 typed port，就必须真校验，不能假 READY。
+        if problems and (port["interface"] or port["kind"] != "text"):
+            continue
+        payload: dict = {"unit_id": unit.unit_id, "key": key,
+                         "port": port, "port_sha256": port_fingerprint(port),
+                         "version": port["version"],
+                         "producer_task": producer_task}
+        artifact = str(item.get("artifact") or port["artifact"] or "").strip()
         if artifact and workspace_dir is not None:
             path = Path(workspace_dir) / artifact
             try:
@@ -523,8 +547,16 @@ def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
             if isinstance(x, dict) and str(x.get("from") or "") == str(dep_id)]
     if not deps:
         return False
-    return all(qs.export_ready(dep_id, str(x.get("key") or ""), unit.unit_id)
-               is not None for x in deps)
+    for dep in deps:
+        record = qs.export_ready(dep_id, str(dep.get("key") or ""), unit.unit_id)
+        if record is None:
+            return False
+        expected = str(dep.get("expected_version") or "")
+        actual = str((record.get("payload") or {}).get("version")
+                     or record.get("version") or "")
+        if expected and actual != expected:
+            return False
+    return True
 
 
 __all__ = [

@@ -1,6 +1,8 @@
 """Unit 工作契约归一化（contracts 层，零依赖）。"""
 from __future__ import annotations
 
+from agent_stack.contracts.port import normalize_ports
+
 SPEC_SCHEMA = "unit_spec_v1"
 
 
@@ -44,9 +46,11 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
         "uncertainty": pick("uncertainty"),
         "write_set": [str(x) for x in write_set if str(x).strip()][:32],
         "ports": {
-            "inputs": (ports.get("inputs") if isinstance(ports.get("inputs"), list)
-                       else pick("inputs") if isinstance(pick("inputs"), list) else []),
-            "outputs": (ports.get("outputs") if isinstance(ports.get("outputs"), list)
-                        else pick("outputs") if isinstance(pick("outputs"), list) else []),
+            "inputs": normalize_ports(
+                ports.get("inputs") if isinstance(ports.get("inputs"), list)
+                else pick("inputs")),
+            "outputs": normalize_ports(
+                ports.get("outputs") if isinstance(ports.get("outputs"), list)
+                else pick("outputs")),
         },
     }

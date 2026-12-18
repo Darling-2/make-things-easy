@@ -6,6 +6,16 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.66.0] — 2026-12-18
+
+- 全仓硬化：verify 沙箱 `--clearenv` + `.git` 只读 bind + 扩大 secret 遮罩；冻结清单损坏 fail-closed、大小写不敏感匹配并补 sandbox/runtime/workspace/quad/store/gateway/dashboard 等自保面；源码树根路径回退，任意 clone 不再把冻结清单读成不存在。
+- Gateway 增加 Host/Origin/Sec-Fetch 与 JSON Content-Type 校验，阻断回环 CSRF/DNS rebinding；治理 approve 缺省改为 False；动态委派 signals 必填、写集前缀重叠判定。
+- Typed port v2：JSON schema 子集与 Python symbol/参数校验、producer_task 绑定、port 指纹与消费者期望版本；声明 typed interface 后 artifact 形状不对不能假 READY。
+- 测量面：checker confidence/evidence_coverage/uncertainties 只记录不拦截；attempt ledger 记录 task/checker 成本与结果供校准；新增 `scripts/quad-bench.py` 同预算 Quad/single 基准骨架（隐藏验收、任务族、配对统计，fake harness 不冒充能力结论）。
+- Tier3 archive 提示改绝对路径，审计不可写时显式 `audit_unavailable`；legacy import 与裸 `quad_step_v1` 架构棘轮；生成模型数据标记 linguist-generated。
+- CI/run-local：环境白名单、临时 HOME/XDG/Git 配置、单文件超时；CI 最小权限、并发取消、Python 3.10/3.11/3.12 与闸门 always。容量测试夹具不再受宿主 MemAvailable 随机影响。
+- 新增 `tests/unit/test_hardening_v266.py`（6 项负向/契约测试）。
+
 ## [6.65.0] — 2026-12-18
 
 ### 升级（自适应 Unit 树：从静态 WBS 到活树委派）

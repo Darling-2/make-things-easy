@@ -155,8 +155,23 @@ def main(argv: list[str]) -> int:
         print(f"没有匹配 {pattern!r} 的测试")
         return 1
 
+    _allow = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+              "LANG", "LC_ALL", "TERM", "TZ")
     env = {
-        **os.environ,
+        **{k: os.environ[k] for k in _allow if k in os.environ},
+        "HOME": str(ROOT / ".localtest" / "home"),
+        "USERPROFILE": str(ROOT / ".localtest" / "home"),
+        "XDG_CONFIG_HOME": str(ROOT / ".localtest" / "xdg-config"),
+        "XDG_CACHE_HOME": str(ROOT / ".localtest" / "xdg-cache"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": str(ROOT / ".localtest" / "gitconfig"),
+        "GIT_AUTHOR_NAME": "agent-stack-test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "agent-stack-test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+        "PYTHONHASHSEED": "0",
         # 教训提炼（flow/lessons）会发真模型调用：全量回归一律离线。
         # 单独测提炼时直跑该测试文件并显式 os.environ["AGENT_STACK_LESSONS"]="1"。
         "AGENT_STACK_LESSONS": "0",
@@ -214,10 +229,18 @@ def main(argv: list[str]) -> int:
         home.mkdir(parents=True, exist_ok=True)
         topics_dir.mkdir(parents=True, exist_ok=True)
         env_t = {**env, "AGENT_STACK_HOME": str(home),
-                 "AGENT_STACK_TOPICS": str(topics_dir)}
-        r = subprocess.run([sys.executable, str(f)], cwd=str(ROOT), env=env_t,
-                           capture_output=True, text=True,
-                           encoding="utf-8", errors="replace")
+                 "AGENT_STACK_TOPICS": str(topics_dir),
+                 "HOME": str(home), "USERPROFILE": str(home)}
+        try:
+            r = subprocess.run(
+                [sys.executable, str(f)], cwd=str(ROOT), env=env_t,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace",
+                timeout=int(os.environ.get("AGENT_STACK_TEST_TIMEOUT_S", "300")))
+        except subprocess.TimeoutExpired as exc:
+            failed.append((f.name, "timeout",
+                           f"单文件超时：{exc.timeout}s"))
+            continue
         out = (r.stdout or "") + (r.stderr or "")
         if r.returncode == 0:
             passed.append(f.name)

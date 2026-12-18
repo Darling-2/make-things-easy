@@ -101,8 +101,9 @@ _schema_body = GATE.GATE_SCHEMA.replace('{"verdict"', '{\n "verdict"').split("\n
 # 顶层键每行一条、恰好一个前导空格；defects 内嵌键缩进 13 格，不会命中。
 top_keys = set(re.findall(r'^ "(\w+)":', _schema_body, re.M))
 check("schema 只含有消费者的键",
-      top_keys == {"verdict", "route_to", "reasons", "complete",
-                   "defects", "suggestions"},
+      top_keys == {"verdict", "route_to", "confidence",
+                   "evidence_coverage", "uncertainties", "reasons",
+                   "complete", "defects", "suggestions"},
       str(sorted(top_keys)))
 check("GATE_HELP 不再教被丢弃的 next_step，改走 suggestions",
       "next_step" not in GATE._GATE_HELP and "suggestions" in GATE._GATE_HELP)

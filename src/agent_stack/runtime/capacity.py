@@ -481,7 +481,11 @@ def system_slots(requested: int, *, cpu: float | None = None,
         cpu_obs = cpu
     else:
         cpu_obs = PR.CpuReading(float(cpu), "explicit", "")
-    if avail_mb is None:
+    if avail_mb is None and os.environ.get("AGENT_STACK_TEST") == "1":
+        # 离线回归确定性夹具：测试机真实 MemAvailable 不应让集成测试
+        # 随宿主压力随机停摆；显式 avail_mb 的边界测试仍走真实判定。
+        mem_obs = PR.MemoryReading(design_budget_mb(), None, "test-fixture", "")
+    elif avail_mb is None:
         mem_obs = _mem_avail_mb()
     elif isinstance(avail_mb, PR.MemoryReading):
         mem_obs = avail_mb

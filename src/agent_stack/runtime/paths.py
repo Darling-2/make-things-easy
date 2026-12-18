@@ -28,9 +28,18 @@ def home() -> Path:
 
 
 def stack_root() -> Path:
-    """agent-stack 仓库根：AGENT_STACK_ROOT 显式指定，否则 <home>/agent-stack。"""
-    return Path(os.environ.get("AGENT_STACK_ROOT")
-                or (home() / "agent-stack"))
+    """agent-stack 仓库根：显式 env > 源码树 > <home>/agent-stack。
+
+    源码树回退避免在任意 clone/worktree 里把冻结清单等安全配置读成
+    不存在；旧 fail-open 曾把这个路径错误长期掩盖成“没有冻结区”。
+    """
+    explicit = os.environ.get("AGENT_STACK_ROOT")
+    if explicit:
+        return Path(explicit)
+    source_root = Path(__file__).resolve().parents[3]
+    if (source_root / "config" / "frozen.json").is_file():
+        return source_root
+    return home() / "agent-stack"
 
 
 def life_dir() -> Path:

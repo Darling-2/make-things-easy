@@ -539,7 +539,7 @@ for _p in py_files(SRC) + py_files(SCRIPTS):
             _mods += [f"{_node.module}.{a.name}" for a in _node.names]
         if any(any(part in {"unit_runner", "workstream", "pipeline"}
                    for part in mod.split(".")) for mod in _mods):
-            _legacy_hits.add(str(_p.relative_to(STACK)))
+            _legacy_hits.add(_p.relative_to(STACK).as_posix())
 check("legacy import 调用方不扩散", _legacy_hits <= _LEGACY_IMPORT_ALLOW,
       str(sorted(_legacy_hits - _LEGACY_IMPORT_ALLOW)))
 _bare_engine = sum(

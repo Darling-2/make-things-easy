@@ -6,6 +6,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.71.0] — 2026-12-18
+
+- 核心：规划调查回路。Micro/Macro Planner 不再是一次性 JSON：证据不足时可先输出 `investigate` 请求，控制面回读工作区内有界只读摘录/搜索命中（敏感路径与逃逸拒绝、总量封顶、最多 2 轮），再基于证据正式分解。
+- 核心：调度价值+老化评分（下游解锁×10 + 阶段 + 深度 − 等待老化），低扇出 Unit 不再无限饥饿。
+- 核心：预算软上限降级动作落地——根子树超 85% 后并行 wave 压到 1 串行收敛，保留整合/终审预算，并记 degradation 事件。
+
 ## [6.70.2] — 2026-12-18
 
 - CI 修复续：architecture legacy import 棘轮路径改 as_posix 归一化（Windows 反斜杠导致误报扩散）。

@@ -13,6 +13,9 @@ import argparse
 import hashlib
 import json
 import statistics
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 ARMS = ("single_lead", "quad_direct", "quad_adaptive", "flat_fanout")
@@ -71,6 +74,70 @@ def fake_run(manifest: dict, arms: list[str]) -> list[dict]:
     return rows
 
 
+def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]:
+    """真实 adapter：每 arm 在隔离临时工作区跑外部命令，隐藏验收后置执行。
+
+    adapter 命令模板可用 {arm} {task_id} {workspace} {prompt_file}；
+    它只拿到 prompt，拿不到 hidden_acceptance。结果行记录 wall 与
+    验收成败；tokens/tool_calls 由 adapter 在 workspace 写
+    bench_usage.json（{tokens, tool_calls, model}）时采信，否则记 null，
+    不把未知写成 0。
+    """
+    rows = []
+    budget = manifest["budget"]
+    for task in manifest["tasks"]:
+        for arm in arms:
+            started = time.monotonic()
+            failure = ""
+            with tempfile.TemporaryDirectory(prefix="quad-bench-") as td:
+                ws = Path(td)
+                for rel, content in (task.get("setup_files") or {}).items():
+                    target = ws / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(str(content), encoding="utf-8")
+                prompt_file = ws / "prompt.md"
+                prompt_file.write_text(str(task["prompt"]), encoding="utf-8")
+                cmd = (adapter_cmd.replace("{arm}", arm)
+                       .replace("{task_id}", task["id"])
+                       .replace("{workspace}", str(ws))
+                       .replace("{prompt_file}", str(prompt_file)))
+                try:
+                    proc = subprocess.run(cmd, shell=True, cwd=ws,
+                                          timeout=float(budget["wall_s"]),
+                                          capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        failure = f"adapter rc={proc.returncode}: {proc.stderr[-200:]}"
+                except subprocess.TimeoutExpired:
+                    failure = "adapter timeout"
+                usage = {}
+                usage_file = ws / "bench_usage.json"
+                if usage_file.is_file():
+                    try:
+                        usage = json.loads(usage_file.read_text(encoding="utf-8"))
+                    except ValueError:
+                        usage = {}
+                passed = False
+                if not failure:
+                    verify = subprocess.run(
+                        str(task["hidden_acceptance"]), shell=True, cwd=ws,
+                        timeout=120, capture_output=True, text=True)
+                    passed = verify.returncode == 0
+                    if not passed:
+                        failure = "hidden_acceptance_failed"
+                rows.append({
+                    "schema": "quad_bench_result_v1", "task_id": task["id"],
+                    "family": task["family"], "arm": arm, "mode": "command",
+                    "score": 1.0 if passed else 0.0, "passed": passed,
+                    "tokens": usage.get("tokens"),
+                    "wall_s": round(time.monotonic() - started, 3),
+                    "tool_calls": usage.get("tool_calls"),
+                    "budget": budget, "model": usage.get("model", "unknown"),
+                    "supply_snapshot": usage.get("supply_snapshot", "unknown"),
+                    "failure_reason": failure,
+                })
+    return rows
+
+
 def paired_summary(rows: list[dict], baseline: str = "single_lead") -> dict:
     by_task: dict[str, dict[str, dict]] = {}
     for row in rows:
@@ -86,8 +153,11 @@ def paired_summary(rows: list[dict], baseline: str = "single_lead") -> dict:
                                / len(arm_rows), 4) if arm_rows else 0,
             "mean_score": round(statistics.fmean(
                 float(r["score"]) for r in arm_rows), 4) if arm_rows else 0,
-            "mean_tokens": round(statistics.fmean(
-                float(r["tokens"]) for r in arm_rows), 1) if arm_rows else 0,
+            "mean_tokens": (round(statistics.fmean(
+                float(r["tokens"]) for r in arm_rows
+                if isinstance(r.get("tokens"), (int, float))), 1)
+                if any(isinstance(r.get("tokens"), (int, float))
+                       for r in arm_rows) else None),
             "paired_score_diff_vs_baseline": (
                 round(statistics.fmean(diffs), 4) if diffs else None),
             "paired_n": len(diffs),
@@ -99,7 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Quad/single 同预算基准")
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--arms", default="single_lead,quad_adaptive")
-    parser.add_argument("--mode", choices=("fake",), default="fake")
+    parser.add_argument("--mode", choices=("fake", "command"), default="fake")
+    parser.add_argument("--adapter-cmd", default="")
     parser.add_argument("--out", default="")
     args = parser.parse_args(argv)
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -113,7 +184,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "problems": [f"未知 arm：{arms}"]},
                          ensure_ascii=False))
         return 2
-    rows = fake_run(manifest, arms)
+    if args.mode == "command" and not args.adapter_cmd:
+        print(json.dumps({"ok": False, "problems": ["command 模式必须给 --adapter-cmd"]},
+                         ensure_ascii=False))
+        return 2
+    rows = (command_run(manifest, arms, args.adapter_cmd)
+            if args.mode == "command" else fake_run(manifest, arms))
     result = {"ok": True, "mode": args.mode, "rows": rows,
               "summary": paired_summary(rows)}
     text = json.dumps(result, ensure_ascii=False, indent=2)

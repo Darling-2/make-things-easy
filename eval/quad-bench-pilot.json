@@ -1,0 +1,117 @@
+{
+  "budget": {
+    "tokens": 200000,
+    "wall_s": 1800,
+    "tool_calls": 200
+  },
+  "tasks": [
+    {
+      "id": "pilot-01",
+      "family": "parallel_breadth",
+      "prompt": "在工作区完成任务 1：创建 out-1.txt，内容为 done-1，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-1.txt)\" = done-1",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-02",
+      "family": "coupled_negative",
+      "prompt": "在工作区完成任务 2：创建 out-2.txt，内容为 done-2，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-2.txt)\" = done-2",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-03",
+      "family": "interface_evolution",
+      "prompt": "在工作区完成任务 3：创建 out-3.txt，内容为 done-3，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-3.txt)\" = done-3",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-04",
+      "family": "fault_injection",
+      "prompt": "在工作区完成任务 4：创建 out-4.txt，内容为 done-4，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-4.txt)\" = done-4",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-05",
+      "family": "long_context",
+      "prompt": "在工作区完成任务 5：创建 out-5.txt，内容为 done-5，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-5.txt)\" = done-5",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-06",
+      "family": "parallel_breadth",
+      "prompt": "在工作区完成任务 6：创建 out-6.txt，内容为 done-6，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-6.txt)\" = done-6",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-07",
+      "family": "coupled_negative",
+      "prompt": "在工作区完成任务 7：创建 out-7.txt，内容为 done-7，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-7.txt)\" = done-7",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-08",
+      "family": "interface_evolution",
+      "prompt": "在工作区完成任务 8：创建 out-8.txt，内容为 done-8，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-8.txt)\" = done-8",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-09",
+      "family": "fault_injection",
+      "prompt": "在工作区完成任务 9：创建 out-9.txt，内容为 done-9，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-9.txt)\" = done-9",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-10",
+      "family": "long_context",
+      "prompt": "在工作区完成任务 10：创建 out-10.txt，内容为 done-10，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-10.txt)\" = done-10",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-11",
+      "family": "parallel_breadth",
+      "prompt": "在工作区完成任务 11：创建 out-11.txt，内容为 done-11，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-11.txt)\" = done-11",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    },
+    {
+      "id": "pilot-12",
+      "family": "coupled_negative",
+      "prompt": "在工作区完成任务 12：创建 out-12.txt，内容为 done-12，并确保现有文件不被破坏。",
+      "hidden_acceptance": "test \"$(cat out-12.txt)\" = done-12",
+      "setup_files": {
+        "README.md": "pilot workspace\n"
+      }
+    }
+  ]
+}

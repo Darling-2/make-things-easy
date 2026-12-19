@@ -1312,7 +1312,13 @@ cmd_tell() {
 }
 
 cmd_inbox()  { python3 "$STACK/scripts/tell.py" inbox "${1:?用法: agent-stack inbox <agent> [--unread] [--mark-read]}" "${@:2}"; }
-cmd_agents() { python3 "$STACK/scripts/tell.py" agents; }
+cmd_agents() {
+  python3 "$STACK/scripts/tell.py" agents
+  echo
+  # 本机能力发现：已装 agent（registry.discover）+ magpie/LiteLLM 网关健康
+  # （external_gateway.probe）。只读探测，网关没起如实报未响应。
+  PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m agent_stack.apps.discovery
+}
 
 cmd_bridge() {
   hdr "消息投递（手动跑一轮）"

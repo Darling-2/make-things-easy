@@ -219,6 +219,9 @@ import io  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
 os.environ["AGENT_STACK_TOPICS"] = str(tmp / "topics")
+# flow run 有后端可用性闸（后端缺失明确拒绝推进）：本节用 mock 推进器，
+# 声明一个真实可执行的 CLI 后端，避免在无 Hermes 的机器上被闸拦下。
+os.environ["HERMES_BIN"] = sys.executable
 import flow as FLOW  # noqa: E402
 import agent_stack.flow.runner as RUN  # noqa: E402
 import agent_stack.flow.quad_runner as QRUN  # noqa: E402

@@ -417,7 +417,7 @@ _c6 = EX.collect(limit=6, with_reuse=False)
 _c40 = EX.collect(limit=40, with_reuse=False)
 check("collect 的 limit 真的能放大候选池（不是只截断）",
       len(_c40) > len(_c6) * 3, f"6→{len(_c6)}, 40→{len(_c40)}")
-check("放大的候选全都可落地（没有判据的不进 pipeline）",
+check("放大的候选全都可落地（没有判据的不进 Quad）",
       all(x["actionable"] for x in _c40),
       str([x["problem"][:30] for x in _c40 if not x["actionable"]][:3]))
 

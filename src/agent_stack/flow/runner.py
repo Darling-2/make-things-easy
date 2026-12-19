@@ -72,7 +72,7 @@ def panel_limits() -> dict:
     不是模块 import 时——"网页端改完下一轮生效"是这一整套面板的既定语义
     （见 `limits.overlay_pipeline` 的同一段说明）。
 
-    面板读失败就退回 `DEFAULTS`，和 `pipeline._cap` 同一个写法：这一层是循环
+    面板读失败就退回 `DEFAULTS`：这一层是循环
     的心脏，一次 `AttributeError` 不该让整晚的推进停摆。（`limits.load()` 对
     **坏文件**已经返回 SAFE_FALLBACK，这里挡的是比那更糟的意外——比如面板
     模块本身被改动后抛异常。）

@@ -12,12 +12,12 @@
 | bin 帮助中不存在的工具/文档引用（setup-tiers/add-omniroute/probe-*/ARCHITECTURE-V4） | 指向已删文件，帮助不可信 |
 | flow/unit_runner.py（legacy Unit 引擎，2812 行）+ 18 个 legacy 专属测试 + scripts/eval_depth3.py | 用户确认无在跑任务（2026-12-19）；Quad 成为唯一引擎，legacy Topic 推进/重试/介入明确报错或拒绝留痕，不静默。home_ctx 夹具抽到 tests/unit/_home_ctx.py 保留 |
 | scripts/eval_paper.py R1 历史对照臂 | 依赖已删 legacy 引擎，明确退役报错，只保留历史结果 |
+| scripts/pipeline.py（经典管道，2967 行） | 自治落地改走 Quad intake：life.run_project 经 intake.submit(origin=autonomous) 立项 + quad_runner.run_once 推进，topic phase/terminal_outcome/paused_by 映射回旧 rc 语义（closed=0、部分/未收口=2、上游/后端不可用=4、failed=1）；decide_tier 迁移到 flow/tier.py，_toothless 直用 flow/plan_check；随之删除无消费者的面板旋钮 pipeline.stall_rounds/plan_cap_t0-t2/max_questions。Quad 成为唯一交付引擎 |
 
 ## 待删（条件成熟即删，不再修）
 
 | 对象 | 规模 | 删除条件 |
 |---|---|---|
-| scripts/pipeline.py（经典管道） | 2967 行 | **保留（证据）**：life.py 自治落地路径核心依赖——run_project 调 PL.run(topic, goal, tier) 同步落地、PL.decide_tier 分级、_toothless 调 toothless_verify（已在 plan_check 有源，pipeline 仅转发）。删它会伤探索者/管理者自治核心；待自治落地改走 Quad intake 后再删 |
 | scripts/life.py 与 autonomy 的 Hermes 耦合段 | 4666 行 | 自治线改走执行壳/driver 后，Hermes 专属段删除；自治本身保留（探索者/管理者是设计核心） |
 | quad_step_v1 字符串分支（32 处） | — | legacy 引擎删除后统一为单一引擎标识 |
 | config/model-rank.json 等生成数据入库（584K） | — | 供应外包 magpie/LiteLLM 后，本地模型排序数据移出仓库 |

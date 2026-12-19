@@ -3,9 +3,10 @@
 
 这一支锁三件事，都是"看起来有、其实没接上"的那类错：
 
-1. **`judge_pair()` 必须被生产路径调用**。它写好了、导出了、注释写着
-   "最终合并前"——但 2026-11-03 之前**没有任何生产代码调它**，只在测试里跑。
-   双盲停在函数里，没停在链路上。这里钉住 `deliver()` 一定会走终审。
+1. ~~`judge_pair()` 必须被生产路径调用~~（原钉住经典 pipeline 的
+   `deliver()` 终审接线；pipeline 删除后 Quad F1 是根节点终审，
+   `judge_pair` 目前无生产调用方——双裁判能力保留在 checker，
+   是否接进 F1 是独立决策，不在本测试假装已接线）。
 2. **第二个裁判不能把生产者的家族从排除名单里丢掉**。原来第二轮把
    `producer_model` 换成第一个裁判，生产者家族就此不再被排除——
    "双盲"的第二双眼睛可以正好是被审者自己的家族。
@@ -16,20 +17,13 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(STACK / "scripts"))
 sys.path.insert(0, str(STACK / "src"))
-
-if not sys.platform.startswith("linux"):
-    print(f"SKIP: 需要 Linux（pipeline 依赖 fcntl），当前 {sys.platform}")
-    sys.exit(0)
 
 from agent_stack.ops import checker as CK  # noqa: E402
 from agent_stack import llm as _LLM  # noqa: E402
-import pipeline as PL  # noqa: E402
 
 P = F = 0
 FAILED: list[str] = []
@@ -135,111 +129,6 @@ finally:
     _restore()
 check("extra 原样传到 choose_auditor", _capt and _capt[0]["extra"] == "qwen,glm",
       json.dumps(_capt, ensure_ascii=False))
-
-print("\n[D] 接线证明：deliver() 一定会跑主题级终审")
-_tmp = Path(tempfile.mkdtemp(prefix="final-audit-"))
-_old_topics = PL.TOPICS
-_old_home = PL.HOME
-_ok_pair = CK.judge_pair
-_ok_send = getattr(PL, "notify", None)
-try:
-    PL.TOPICS = _tmp
-    # 交付会往 ~/life/reports 落一份人读的报告：测试里把它引到临时目录，
-    # 不然每次跑回归都往生产数据里丢一个文件。
-    PL.HOME = _tmp
-    calls: list[dict] = []
-
-    def spy_pair(material, **kw):
-        calls.append({"material": material, **kw})
-        return {"verdict": "accept", "auditors": [
-            {"model": A1, "family": CK.model_family(A1), "verdict": "accept"},
-            {"model": A2, "family": CK.model_family(A2), "verdict": "accept"}]}
-
-    CK.judge_pair = spy_pair
-    tdir = _tmp / "t-demo"
-    (tdir / "tasks").mkdir(parents=True)
-    (tdir / "workspace").mkdir()
-    (tdir / "tasks" / "t1-000000-verify.json").write_text(json.dumps({
-        "producer_model": PRODUCER, "producer_family": CK.model_family(PRODUCER),
-        "unresolved": ["未覆盖并发写同一 index 的情况"]}), encoding="utf-8")
-    res = [{"id": "t1", "goal": "写一个报告", "state": "succeeded",
-            "rounds": 1, "duration": 3.0, "note": "验证+盲审通过"}]
-    text = PL.deliver("t-demo", "写报告", res, "light",
-                      {"input": 1, "output": 2, "calls": 3})
-    check("终审真的被调用（不是只在函数里存在）", len(calls) == 1, str(len(calls)))
-    check("交付正文里看得见终审结论", "终审" in text and "独立性=cross" in text,
-          text[-300:])
-    _rec = json.loads((tdir / "final-audit.json").read_text(encoding="utf-8"))
-    check("终审记录落盘且 blind=cross", _rec.get("blind") == "cross",
-          json.dumps(_rec, ensure_ascii=False)[:200])
-    _fams = {CK.model_family(PRODUCER)}
-    _covered = {x for x in str(calls[0].get("exclude_family_extra") or "").split(",") if x}
-    if calls[0].get("producer_model"):
-        _covered.add(CK.model_family(calls[0]["producer_model"]))
-    check("终审把**全部**生产者家族挡在外面（代表模型 + extra 合起来）",
-          _fams <= _covered, f"extra={calls[0].get('exclude_family_extra')!r} "
-                             f"rep={calls[0].get('producer_model')!r}")
-    check("终审用高 rank 档（gate=final）", calls[0].get("gate") == "final",
-          str(calls[0].get("gate")))
-    check("未解决项进了终审材料", "并发写同一 index" in calls[0]["material"],
-          calls[0]["material"][-200:])
-
-    print("\n[E] 独立性不许说谎")
-    rec_path = tdir / "final-audit.json"
-
-    def run_pair(auds):
-        calls.clear()
-        CK.judge_pair = lambda material, **kw: {
-            "verdict": "accept", "auditors": auds}
-        PL.final_blind_audit("t-demo", "写报告", res)
-        return json.loads(rec_path.read_text(encoding="utf-8"))
-
-    r = run_pair([{"model": A1, "family": "gpt-oss", "verdict": "accept"},
-                  {"model": "glm-4x", "family": "glm", "verdict": "accept"}])
-    check("两个裁判之一是生产者同家族 → self",
-          run_pair([{"model": PRODUCER, "family": PFAM, "verdict": "accept"},
-                    {"model": A2, "family": "gemini", "verdict": "accept"}])["blind"] == "self")
-    check("两个裁判彼此同家族 → self（同一双眼睛看两遍）",
-          run_pair([{"model": A1, "family": "gpt-oss", "verdict": "accept"},
-                    {"model": "gpt-mini", "family": "gpt-oss", "verdict": "accept"}])["blind"] == "self")
-    check("只有一个裁判 → unknown（不能声称双盲）",
-          run_pair([{"model": A1, "family": "gpt-oss", "verdict": "accept"}])["blind"] == "unknown")
-    check("家族查不到 → unknown",
-          run_pair([{"model": "x", "family": "", "verdict": "accept"},
-                    {"model": "y", "family": "gemini", "verdict": "accept"}])["blind"] == "unknown")
-    check("两族互异且都不在生产者里 → cross", r["blind"] == "cross", json.dumps(r)[:200])
-
-    print("\n[F] 没合并任何任务时不烧裁判")
-    calls.clear()
-    CK.judge_pair = spy_pair
-    _v = PL.final_blind_audit("t-demo", "写报告",
-                              [{"id": "t1", "goal": "g", "state": "failed",
-                                "rounds": 1, "duration": 1.0, "note": ""}])
-    check("全失败 → 跳过终审（verdict=skipped）", _v.get("verdict") == "skipped",
-          json.dumps(_v, ensure_ascii=False)[:160])
-    check("跳过时一次模型都没调", not calls, str(len(calls)))
-
-    print("\n[G] 终审不放行时必须写在人看到的那一份里")
-    CK.judge_pair = lambda material, **kw: {
-        "verdict": "revise", "disagreement": True,
-        "auditors": [{"model": A1, "family": "gpt-oss", "verdict": "accept"},
-                     {"model": A2, "family": "gemini", "verdict": "revise"}],
-        "reasons": ["两个家族裁判意见相反"]}
-    _t2 = PL.deliver("t-demo", "写报告", res, "light",
-                     {"input": 1, "output": 2, "calls": 3})
-    check("正文点名'需复核'", "需复核" in _t2, _t2[-300:])
-    check("正文带上未放行的理由", "意见相反" in _t2, _t2[-300:])
-finally:
-    PL.TOPICS = _old_topics
-    PL.HOME = _old_home
-    CK.judge_pair = _ok_pair
-
-print("\n[H] 静态：生产路径里必须真的引用 judge_pair")
-_src = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
-check("pipeline.py 调用 CK.judge_pair（而不是只 import 了 checker）",
-      "CK.judge_pair(" in _src, "找不到调用")
-check("deliver() 里调 final_blind_audit",
-      "final_blind_audit(topic, goal, results)" in _src, "找不到调用")
 
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")

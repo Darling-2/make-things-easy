@@ -353,6 +353,21 @@ def cmd_run(args) -> int:
             ensure_ascii=False))
         return 1
 
+    # 后端缺失时明确报错，不进推进器制造 phase=running 假象（会话必死、
+    # 只会烧 infra 连败计数）。顺序在急停/legacy/租约之后：那些显式
+    # 拒绝的原因更具体，不被后端问题掩盖。常驻 --loop 不拦：等后端恢复。
+    def _backend_refusal() -> bool:
+        from agent_stack.agents import shell as SHELL
+        backend = SHELL.backend_status()
+        if backend["ok"]:
+            return False
+        print(json.dumps(
+            {"ok": False, "topic": args.topic, "backend": backend,
+             "why": f"agent 后端不可用，拒绝推进：{backend['why']}",
+             "hint": backend["hint"]},
+            ensure_ascii=False))
+        return True
+
     if args.topic:
         topic = st.load(args.topic)
         from agent_stack.flow import engine_router as ENGINE
@@ -376,6 +391,8 @@ def cmd_run(args) -> int:
                 ensure_ascii=False))
             return 1
         try:
+            if _backend_refusal():
+                return 1
             from agent_stack.flow import quad_runner
             quad_runner.run_once(args.topic, max_steps=args.steps or 40,
                                  topics=st)
@@ -395,6 +412,8 @@ def cmd_run(args) -> int:
             ensure_ascii=False))
         return 1
     try:
+        if _backend_refusal():
+            return 1
         out = R.run_once(store=st, log=_log,
                          limits={"max_steps": args.steps} if args.steps else None)
     finally:
@@ -422,11 +441,29 @@ def cmd_submit(args) -> int:
                       channel="cli", name=args.name or "", store=store)
     brief = TB.summary(store, r.topic.name)
     brief_path = str(store.dir(r.topic.name) / TB.BRIEF_MD)
-    payload = {"ok": True, "topic": r.topic.name,
+    # 首次使用闭环：受理 ≠ 在跑。明确给出推进路径（单次 run / 常驻
+    # daemon），并当场检查 agent 后端是否可用——后端缺失时明确报错
+    # （ok=False + rc=1 + 修法），不让用户对着 phase=received 猜，
+    # 更不伪造 running。
+    from agent_stack.agents import shell as SHELL
+    backend = SHELL.backend_status()
+    advance = {
+        "run": f"python3 scripts/flow.py run --topic {r.topic.name}",
+        "daemon": "python3 scripts/flow.py run --loop"
+                  "（或 systemctl --user start agent-flow）",
+        "result": f"agent-stack result {r.topic.name}",
+        "note": "常驻 daemon 在跑时会自动接手推进；单次 run 推进一轮"
+                "（租约被 daemon 占时 run 会明确拒绝，不会双跑）",
+    }
+    payload = {"ok": bool(backend["ok"]), "topic": r.topic.name,
                "phase": r.topic.phase, "priority": r.priority,
                "preempted": r.preempted, "brief": brief,
-               "brief_path": brief_path,
-               "next": f"agent-stack result {r.topic.name}"}
+               "brief_path": brief_path, "backend": backend,
+               "advance": advance,
+               "next": advance["run"] if backend["ok"] else backend["hint"]}
+    if not backend["ok"]:
+        payload["error"] = (f"agent 后端不可用，topic 已受理（phase="
+                            f"{r.topic.phase}）但不会推进：{backend['why']}")
     human = False
     try:
         human = bool(sys.stdout.isatty()) and not getattr(args, "json", False)
@@ -434,8 +471,15 @@ def cmd_submit(args) -> int:
         human = False
     if not human:
         print(json.dumps(payload, ensure_ascii=False))
-        return 0
-    print(f"✓ 已受理：{r.topic.name}")
+        return 0 if backend["ok"] else 1
+    if not backend["ok"]:
+        print(f"✗ 已受理但无法推进：{r.topic.name}（phase={r.topic.phase}）")
+        print(f"  原因：{backend['why']}")
+        print(f"  修法：{backend['hint']}")
+        print(f"  修好后推进：{advance['run']}")
+        print(f"  或常驻推进：{advance['daemon']}")
+        return 1
+    print(f"✓ 已受理：{r.topic.name}（phase={r.topic.phase}，尚未推进）")
     print(f"  目标：{args.goal}")
     if brief:
         names = "、".join(x.get("name") or x.get("id") or ""
@@ -444,6 +488,8 @@ def cmd_submit(args) -> int:
         print(f"          类型 {brief.get('task_type') or 'general'} · "
               f"交付物 {brief.get('deliverable_count', 0)} 项"
               + (f"（{names}）" if names else ""))
+    print(f"  推进一轮：{advance['run']}")
+    print(f"  常驻推进：{advance['daemon']}（已在跑则自动接手）")
     print(f"  看系统如何理解目标：agent-stack brief {r.topic.name}")
     print(f"  看进度：agent-stack topic status {r.topic.name}")
     print(f"  完成后看结果卡：agent-stack result {r.topic.name}")

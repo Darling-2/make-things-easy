@@ -36,6 +36,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | 模块 | 职责 |
 |---|---|
 | `flow/intake.py` | 人类/外部/自主统一入口，打标签、优先级、复杂度闸；提交即落任务书 |
+| `flow/tier.py` | 任务分级 T0/T1/T2 确定性判定（原经典 pipeline 判据，自治落地分级用） |
 | `flow/task_brief.py` | 任务书生命周期：确定性构建/幂等落盘/读取（`brief.json` + `BRIEF.md`） |
 | `flow/engine_router.py` | 按 `engine_version` 路由 Quad / 旧容器链 |
 | `flow/runner.py` | 推进器入口：恢复暂停、消费人工介入、按容量并行路由容器 Topic |

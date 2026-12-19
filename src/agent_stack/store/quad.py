@@ -607,20 +607,86 @@ class QuadStore:
                 self._write(QuadUnit.from_dict(d))
             return total
 
-    def adjust_usage(self, root_id: str, *, calls: int = 0, tokens_in: int = 0, tokens_out: int = 0, active_s: float = 0.0, budgets: dict | None = None) -> dict:
-        """Atomically reserve and record root budget across concurrent Unit workers."""
+    def adjust_usage(self, root_id: str, *, calls: int = 0, tokens_in: int = 0,
+                     tokens_out: int = 0, active_s: float = 0.0,
+                     reserve_tokens: int = 0, reserve_active_s: float = 0.0,
+                     budgets: dict | None = None) -> dict:
+        """原子记账 + 并行预留（硬预算闸的唯一执行点）。
+
+        预留语义：派发前以 ``reserve_tokens`` / ``reserve_active_s`` 按估算
+        占用 ``usage.reserved_tokens`` / ``reserved_active_s``；带 ``budgets``
+        时在同一把锁内校验 ``实际 + 已预留 + 本次预留 ≤ 硬上限``，超限整笔
+        拒绝（不落盘）并抛 ``budget:<dim>=<total>/<cap>``——并行派发因此
+        不能靠"都还没结算"一起冲过上限。估算大于剩余额度时预留被封顶到
+        剩余额度（小帽不误杀第一路派发，但第二路并行必然被拒）；剩余额度
+        ≤0 时拒绝新派发（fail-closed）。完成后以负的 reserve_* 释放预留、
+        同时记实际 tokens/active_s 结算差额；结算不带 budgets——实际已经
+        花掉，必须如实入账，超限由调用方在结算后判定暂停。
+
+        返回的 dict 额外带瞬时键 ``reserved_tokens_delta`` /
+        ``reserved_active_s_delta``（本次实际生效的预留增量，封顶后可能
+        小于请求值），不落盘；调用方结算时按它释放，保证不多不少。
+        """
         with self._locked():
             rec = self.load(root_id); usage = dict(rec.usage or {})
-            usage["calls"] = int(usage.get("calls") or 0) + int(calls)
-            usage["tokens_in"] = int(usage.get("tokens_in") or 0) + int(tokens_in)
-            usage["tokens_out"] = int(usage.get("tokens_out") or 0) + int(tokens_out)
-            usage["active_s"] = float(usage.get("active_s") or 0) + max(0.0, float(active_s))
-            cap = float((budgets or {}).get("topic_max_calls") or 0)
-            if calls and cap > 0 and usage["calls"] > cap:
-                usage["calls"] -= int(calls)
-                raise RuntimeError(f"budget:calls={usage['calls']:g}/{cap:g}")
-            d=rec.to_dict(); d.update(usage=usage, rev=rec.rev+1); self._write(QuadUnit.from_dict(d))
-            return usage
+            for key in ("calls", "tokens_in", "tokens_out", "reserved_tokens"):
+                usage[key] = int(usage.get(key) or 0)
+            for key in ("active_s", "reserved_active_s"):
+                usage[key] = float(usage.get(key) or 0)
+            budgets = budgets or {}
+            # 先算封顶后的生效预留（只在带 budgets 且该维有硬上限时封顶；
+            # 无上限时全额预留，结算照常释放，账面仍可审计）。
+            eff_tokens = int(reserve_tokens)
+            cap_tokens = float(budgets.get("topic_max_tokens") or 0)
+            if eff_tokens > 0 and cap_tokens > 0:
+                remaining = cap_tokens - (usage["tokens_in"]
+                                          + usage["tokens_out"]
+                                          + usage["reserved_tokens"])
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"budget:tokens={usage['tokens_in'] + usage['tokens_out'] + usage['reserved_tokens']:g}"
+                        f"/{cap_tokens:g}")
+                eff_tokens = min(eff_tokens, int(remaining))
+            eff_active = float(reserve_active_s)
+            cap_active = float(budgets.get("topic_max_active_wall_h") or 0) * 3600.0
+            if eff_active > 0 and cap_active > 0:
+                remaining_s = cap_active - (usage["active_s"]
+                                            + usage["reserved_active_s"])
+                if remaining_s <= 0:
+                    raise RuntimeError(
+                        f"budget:active_s={usage['active_s'] + usage['reserved_active_s']:g}"
+                        f"/{cap_active:g}")
+                eff_active = min(eff_active, remaining_s)
+            new = dict(usage)
+            new["calls"] += int(calls)
+            new["tokens_in"] += int(tokens_in)
+            new["tokens_out"] += int(tokens_out)
+            new["active_s"] += max(0.0, float(active_s))
+            # 释放不得把预留打成负数（重复结算/崩溃恢复时钳到 0）。
+            new["reserved_tokens"] = max(0, usage["reserved_tokens"] + eff_tokens)
+            new["reserved_active_s"] = max(
+                0.0, usage["reserved_active_s"] + eff_active)
+            cap_calls = float(budgets.get("topic_max_calls") or 0)
+            if calls and cap_calls > 0 and new["calls"] > cap_calls:
+                raise RuntimeError(
+                    f"budget:calls={usage['calls']:g}/{cap_calls:g}")
+            if eff_tokens > 0 and cap_tokens > 0:
+                total = (new["tokens_in"] + new["tokens_out"]
+                         + new["reserved_tokens"])
+                if total > cap_tokens:
+                    raise RuntimeError(f"budget:tokens={total:g}/{cap_tokens:g}")
+            if eff_active > 0 and cap_active > 0:
+                total_s = new["active_s"] + new["reserved_active_s"]
+                if total_s > cap_active:
+                    raise RuntimeError(
+                        f"budget:active_s={total_s:g}/{cap_active:g}")
+            d = rec.to_dict()
+            d.update(usage=new, rev=rec.rev + 1)
+            self._write(QuadUnit.from_dict(d))
+            out = dict(new)
+            out["reserved_tokens_delta"] = eff_tokens
+            out["reserved_active_s_delta"] = eff_active
+            return out
 
     def create_children(self, parent_id: str, specs: list[dict],
                         *, max_units: int = 0,

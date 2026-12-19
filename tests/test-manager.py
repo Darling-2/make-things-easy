@@ -39,8 +39,8 @@ check("去掉绝对安装路径",
 check("docs/ 不算共享路径", MGR.shared_hits(["docs/X.md"]) == [])
 check("tests/ 不算共享路径（不触发全局审查）",
       MGR.shared_hits(["tests/test-x.py"]) == [])
-check("scripts/pipeline.py 是共享路径",
-      MGR.shared_hits(["scripts/pipeline.py"]) == ["scripts/pipeline.py"])
+check("scripts/life.py 是共享路径",
+      MGR.shared_hits(["scripts/life.py"]) == ["scripts/life.py"])
 check("普通新脚本不算共享路径（不靠关键词扩大影响面）",
       MGR.shared_hits(["scripts/new-tool.py"]) == [])
 check("src/agent_stack 是共享路径",
@@ -60,12 +60,12 @@ check("同一任务写两次不算冲突", MGR.same_plan_conflicts(
 print("\n[3] 跨 topic 在飞冲突")
 _snap = {"topics": [
     {"name": "other", "in_flight": [
-        {"id": "t9", "state": "running", "write_set": ["scripts/pipeline.py"]}]},
+        {"id": "t9", "state": "running", "write_set": ["scripts/life.py"]}]},
     {"name": "self", "in_flight": [
-        {"id": "t1", "state": "running", "write_set": ["scripts/pipeline.py"]}]},
+        {"id": "t1", "state": "running", "write_set": ["scripts/life.py"]}]},
 ]}
 _c = MGR.cross_topic_conflicts(
-    "task", {"write_set": ["scripts/pipeline.py"]}, _snap, "self")
+    "task", {"write_set": ["scripts/life.py"]}, _snap, "self")
 check("只报别的 topic，不报自己", len(_c) == 1 and _c[0]["topic"] == "other",
       str(_c))
 check("不同文件不算冲突", MGR.cross_topic_conflicts(

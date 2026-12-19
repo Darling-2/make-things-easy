@@ -84,12 +84,7 @@
   },
   "pipeline": {
     "max_rework": 8,
-    "stall_rounds": 5,
     "max_replan": 4,
-    "max_questions": 4,
-    "plan_cap_t0": 4,
-    "plan_cap_t1": 8,
-    "plan_cap_t2": 16,
     "max_handoffs": 20
   },
   "external": {

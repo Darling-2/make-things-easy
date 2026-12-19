@@ -109,7 +109,6 @@ def main() -> int:
         fake.write_text(json.dumps(node, ensure_ascii=False), encoding="utf-8")
         L.__dict__.pop("_memo", None)
 
-    import pipeline as PL
     import handoff as HD
     import due as DUE
     import supervisor as SUP
@@ -120,14 +119,14 @@ def main() -> int:
     # （手抄清单正是两个坏旋钮溜过去的原因）。
     probed: set[str] = set()
 
+    # pipeline.* 旋钮消费者：life 抢救（max_rework）、escalation
+    # （max_replan）、handoff（max_handoffs）；其余经典 pipeline 旋钮
+    # 已随 pipeline 删除。探针读 overlay（调用时读面板，不固化）。
     for path, name, probe in (
-        ("pipeline.max_rework", "max_rework", lambda: PL._cap("max_rework")),
-        ("pipeline.stall_rounds", "stall_rounds", lambda: PL._cap("stall_rounds")),
-        ("pipeline.max_replan", "max_replan", lambda: PL._cap("max_replan")),
-        ("pipeline.max_questions", "max_questions", lambda: PL._cap("max_questions")),
-        ("pipeline.plan_cap_t0", "plan_cap_t0", lambda: PL._cap("plan_cap_t0")),
-        ("pipeline.plan_cap_t1", "plan_cap_t1", lambda: PL._cap("plan_cap_t1")),
-        ("pipeline.plan_cap_t2", "plan_cap_t2", lambda: PL._cap("plan_cap_t2")),
+        ("pipeline.max_rework", "max_rework",
+         lambda: L.overlay_pipeline()["max_rework"]),
+        ("pipeline.max_replan", "max_replan",
+         lambda: L.overlay_pipeline()["max_replan"]),
     ):
         put(path, 11)
         probed.add(path)
@@ -600,8 +599,8 @@ def main() -> int:
     # ── 3. 面板不可用 → 退回旧常量，不是退回 0/崩溃 ──
     real = L.overlay_pipeline
     L.overlay_pipeline = lambda: (_ for _ in ()).throw(RuntimeError("面板坏了"))
-    check("pipeline 面板坏了仍有退路", PL._cap("max_rework") == PL.MAX_REWORK,
-          str(PL._cap("max_rework")))
+    check("pipeline 面板坏了仍有退路（life 抢救退回 1 次）",
+          LF._salvage_cap() == 1, str(LF._salvage_cap()))
     L.overlay_pipeline = real
     L.overlay_due = lambda: (_ for _ in ()).throw(RuntimeError("面板坏了"))
     check("due 面板坏了退回 1.0", DUE._scale() == 1.0, str(DUE._scale()))

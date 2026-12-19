@@ -1698,6 +1698,73 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(root.usage["tokens_in"] + root.usage["tokens_out"], 6)
         self.assertEqual(self.store.load(name).phase, "paused")
 
+    def test_parallel_reservation_blocks_second_dispatch_and_settles(self):
+        """硬预算闸负向：第一路预留占满 token 额度后，第二路并行派发
+        必须 fail-closed 被拒（不能靠未结算一起冲过上限）；结算释放
+        差额后额度归还、预留归零。wall 维度同理。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        self.store.set_phase(name, "received", budget={
+            "topic_max_calls": 0, "topic_max_tokens": 1000,
+            "topic_max_active_wall_h": 10 / 3600, "max_total_units": 10})
+        ctx = self.context(name)
+        root = ctx.store.load("root")
+        first = QR._reserve_call(ctx, root, "executor",
+                                 est_tokens=800, est_wall_s=8.0)
+        self.assertEqual(first["tokens"], 800)
+        usage = ctx.store.load("root").usage
+        self.assertEqual(usage["reserved_tokens"], 800)
+        self.assertEqual(usage["reserved_active_s"], 8.0)
+        # 第二路估算 800 > 剩余 200：预留封顶到剩余仍可派发，但再来
+        # 一路时剩余额度为 0，必须拒绝且不落 calls 账。
+        second = QR._reserve_call(ctx, root, "executor",
+                                  est_tokens=800, est_wall_s=8.0)
+        self.assertEqual(second["tokens"], 200)
+        calls_before = ctx.store.load("root").usage["calls"]
+        with self.assertRaises(QR.QuadBudgetExceeded):
+            QR._reserve_call(ctx, root, "executor",
+                             est_tokens=100, est_wall_s=1.0)
+        self.assertEqual(ctx.store.load("root").usage["calls"], calls_before)
+        # 结算：实际小于估算，差额释放，预留归零，实际如实入账。
+        QR._record_usage(ctx, root, tokens_in=100, tokens_out=50,
+                         active_s=2.0, reservation=first)
+        QR._record_usage(ctx, root, tokens_in=10, tokens_out=0,
+                         active_s=1.0, reservation=second)
+        usage = ctx.store.load("root").usage
+        self.assertEqual(usage["reserved_tokens"], 0)
+        self.assertEqual(usage["reserved_active_s"], 0.0)
+        self.assertEqual(usage["tokens_in"] + usage["tokens_out"], 160)
+        self.assertEqual(usage["active_s"], 3.0)
+        # 释放后可再次派发。
+        third = QR._reserve_call(ctx, root, "llm",
+                                 est_tokens=100, est_wall_s=1.0)
+        QR._settle_reservation(ctx, root, third, active_s=0.5)
+        self.assertEqual(ctx.store.load("root").usage["reserved_tokens"], 0)
+
+    def test_settle_over_estimate_records_actual_and_pauses(self):
+        """实际超过估算并越过硬上限：实际如实入账 + QuadBudgetExceeded，
+        不藏账；预留同时释放干净。"""
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        self.store.set_phase(name, "received", budget={
+            "topic_max_calls": 0, "topic_max_tokens": 100,
+            "topic_max_active_wall_h": 0, "max_total_units": 10})
+        ctx = self.context(name)
+        root = ctx.store.load("root")
+        reservation = QR._reserve_call(ctx, root, "executor",
+                                       est_tokens=40000, est_wall_s=300.0)
+        # 估算被剩余额度封顶（小帽不误杀第一路）。
+        self.assertEqual(reservation["tokens"], 100)
+        with self.assertRaises(QR.QuadBudgetExceeded):
+            QR._record_usage(ctx, root, tokens_in=90, tokens_out=30,
+                             active_s=1.0, reservation=reservation)
+        usage = ctx.store.load("root").usage
+        self.assertEqual(usage["tokens_in"] + usage["tokens_out"], 120)
+        self.assertEqual(usage["reserved_tokens"], 0)
+        # 已越上限：新派发 fail-closed。
+        with self.assertRaises(QR.QuadBudgetExceeded):
+            QR._reserve_call(ctx, root, "llm", est_tokens=1, est_wall_s=0.0)
+
     def test_active_wall_budget_pauses_after_session(self):
         from agent_stack.flow import quad_runner
         from agent_stack.flow.quad_runner import QuadContext

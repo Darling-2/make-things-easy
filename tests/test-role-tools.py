@@ -70,7 +70,7 @@ def _argv_of(role: str, **kw) -> list[str]:
 
 
 print("\n[1] 每个角色都能起带工具的会话")
-# pipeline 角色也走同一条路：explorer/scribe/checker 不是"只出文本的通路"，
+# 任务线角色也走同一条路：explorer/scribe/checker 不是"只出文本的通路"，
 # 它们要有和 executor 一样的工具集（能力不因角色而降级）。
 for _role in sorted(CAP.PIPELINE_ROLES | CAP.LIFE_ROLES):
     _a = _argv_of(_role)

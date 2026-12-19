@@ -511,10 +511,9 @@ _NEGATIVE = frozenset({"reject", "revise", "abandon"})
 def classify(v: dict) -> str:
     """裁决 → `pass` / `reject` / `manual` / `infra`。
 
-    比 `pipeline.classify_audit()` 多一个 `manual`：`outcome.py` 里
+    比原经典 pipeline 的三分法多一个 `manual`：`outcome.py` 里
     `manual` 是 `NOT_FAILURE`（"这事该人来"），而三分法会把它兜底成
     `reject`，于是"需要人"被当成"产物不合格"要求返工。
-    目前 pipeline 的提示词只允许 pass|reject，所以还没触发——但
     `life` 的归档里有 9 条 `manual`，说明这个判定真实存在。
 
     闸门的 `accept/revise/abandon` 也在这里归一：`accept` → `pass`，

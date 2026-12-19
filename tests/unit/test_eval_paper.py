@@ -34,6 +34,10 @@
       + 达成功效回算 + power CLI
   [N] collect 扩展：permutation/cohen_d/pass_k_by_arm 入 --json、
       透视带逃逸原始分子/分母（esc_num/esc_den）、表格输出新节
+  [O] Q1 现役 Quad 臂 fake 全链：临时 store 提交 → Quad 推进 closed →
+      隐藏验收后置真跑 → 账本行含 tokens/wall_s/tool_calls 与同预算
+      budget{tokens,wall_s,tool_calls}，标注 fake 非能力分数；隐藏验收
+      失败如实 passed=false；run-matrix --arms Q1 CLI 可跑
 
 全程 fake 执行器（剧本注入面接管 complete_json/会话执行器/租约 LLM），
 零真模型调用；每 run fresh tempfile HOME（run_env 隔离，退出还原）。
@@ -594,6 +598,56 @@ try:
     h.check("collect 表格含置换检验/Cohen/透视节",
             proc14.returncode == 0 and "置换" in proc14.stdout
             and "Cohen" in proc14.stdout and "透视" in proc14.stdout)
+
+    print("\n[O] Q1 现役 Quad 臂 fake 全链 + 隐藏验收 + 同预算账本")
+    q1_task = {"id": "q1t", "goal": "完成交付任务",
+               "acceptance": {"verify_commands": ["test -s report.md"]},
+               "artifacts": [{"path": "report.md",
+                              "content": "# 报告\n\n正文 done。\n"}],
+               "hidden_acceptance": "grep -q done report.md",
+               "budget_wall_s": 600, "budget_tool_calls": 100}
+    q1 = EP.run_one(_spec(q1_task, "Q1", 1, budget_tokens=1000000))
+    h.check("Q1 fake 全链 closed/COMPLETED",
+            q1["phase"] == "closed" and q1["root_phase"] == "COMPLETED",
+            str({k: q1.get(k) for k in ("phase", "root_phase",
+                                        "failure_reason")}))
+    h.check("Q1 隐藏验收后置真跑通过",
+            q1["hidden_acceptance_passed"] is True and q1["passed"] is True)
+    h.check("Q1 账本行含 tokens/wall/tool_calls 同预算字段",
+            q1["tokens"] == q1["in_tok"] + q1["out_tok"] > 0
+            and q1["wall_s"] > 0 and q1["tool_calls"] > 0
+            and q1["budget"] == {"tokens": 1000000, "wall_s": 600.0,
+                                 "tool_calls": 100}, str(q1.get("budget")))
+    h.check("Q1 fake 标注明确（非能力分数）",
+            q1["mode"] == "fake" and q1["fake"] is True
+            and q1["capability_claim"] is False
+            and q1["model"] == "fake-quad")
+    h.check("Q1 行含协议必填字段",
+            all(k in q1 for k in REQUIRED_ROW_KEYS))
+    q1_bad = EP.run_one(_spec(
+        {**q1_task, "id": "q1bad",
+         "hidden_acceptance": "grep -q NOT-PRESENT report.md"},
+        "Q1", 1, budget_tokens=1000000))
+    h.check("Q1 隐藏验收失败如实入账（不冒充通过）",
+            q1_bad["hidden_acceptance_passed"] is False
+            and q1_bad["passed"] is False and q1_bad["score"] == 0.0)
+    q1_file = tmp_root / "tasks-q1.json"
+    q1_file.write_text(json.dumps({"tasks": [q1_task]}, ensure_ascii=False),
+                       encoding="utf-8")
+    q1_out = tmp_root / "runs-q1.jsonl"
+    proc15 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run-matrix", "--task", str(q1_file), "--arms", "Q1",
+         "--k", "1", "--executor", "fake", "--budget-tokens", "1000000",
+         "--out", str(q1_out)], capture_output=True, text=True)
+    q1_rows = [json.loads(ln) for ln in
+               q1_out.read_text(encoding="utf-8").splitlines() if ln.strip()] \
+        if q1_out.exists() else []
+    h.check("run-matrix --arms Q1 CLI 可跑并落账一行",
+            proc15.returncode == 0 and len(q1_rows) == 1
+            and q1_rows[0]["arm"] == "Q1"
+            and q1_rows[0]["phase"] == "closed",
+            proc15.stderr[-300:])
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)
 

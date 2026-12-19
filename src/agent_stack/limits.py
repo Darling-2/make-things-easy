@@ -101,16 +101,13 @@ RANGE = {
     "gating.muted_ttl_hours": (1, 720),
     "gating.starvation_after_rounds": (1, 999),
     "gating.starvation_after_hours": (1, 168),
-    # 迭代深度：一个任务允许返工几轮、重规划几次、追问几条、拆几个任务。
+    # 迭代深度：一个任务允许返工几轮、重规划几次、交接几次。
+    # （stall/plan_cap/max_questions 的消费者经典 pipeline 已删除，
+    # 旋钮随之删除——面板上留着调不动的旋钮就是假旋钮。）
     # 这些不是次数额度，是**思考深度**的上限——原来全是模块级常量，
     # 面板改不动，也就等于「系统有多努力」是写死的。
     "pipeline.max_rework": (1, 20),
-    "pipeline.stall_rounds": (1, 20),
     "pipeline.max_replan": (0, 10),
-    "pipeline.max_questions": (1, 10),
-    "pipeline.plan_cap_t0": (1, 32),
-    "pipeline.plan_cap_t1": (1, 32),
-    "pipeline.plan_cap_t2": (1, 64),
     "pipeline.max_handoffs": (1, 50),
     "models.affinity_max_wait_s": (0, 600),
     # 限速计划闸的"最多等几秒"：窗口满了时，剩余等待 ≤ 该值就等一下再发
@@ -329,18 +326,8 @@ LABELS: dict[str, dict] = {
                                       "help": "旧值 6，与轮数取「或」。"},
     "pipeline.max_rework": {"label": "checker 打回后允许返工几轮", "unit": "轮", "group": "并发与深度",
                             "help": "旧值 3（模块常量）。这是「一条路走不通之前允许试几次」，直接决定复杂任务的成功率。"},
-    "pipeline.stall_rounds": {"label": "连续几轮零产出算 stalled", "unit": "轮", "group": "并发与深度",
-                              "help": "旧值 3。判据是**进展**不是时长，所以这条是「还能不能再挤出一点产出」的容忍度。"},
     "pipeline.max_replan": {"label": "任务级重规划次数", "unit": "次", "group": "并发与深度",
                             "help": "旧值 1。0 = 拆错了也只能认。"},
-    "pipeline.max_questions": {"label": "执行者可向规划者追问几条", "unit": "条", "group": "并发与深度",
-                               "help": "旧值 2。问不到点上就硬做，是产物跑偏的主要来源。"},
-    "pipeline.plan_cap_t0": {"label": "T0 任务数上限", "unit": "个", "group": "并发与深度",
-                             "help": "旧值 3。规划粒度的上限，不是并发度（并发由内存实时算）。卡太小会**悄悄缩小目标**。"},
-    "pipeline.plan_cap_t1": {"label": "T1 任务数上限", "unit": "个", "group": "并发与深度",
-                             "help": "旧值 5。"},
-    "pipeline.plan_cap_t2": {"label": "T2 任务数上限", "unit": "个", "group": "并发与深度",
-                             "help": "旧值 8。"},
     "pipeline.max_handoffs": {"label": "同一任务最多交接几次", "unit": "次", "group": "并发与深度",
                               "help": "旧值 5（R8：达上限必须改策略）。"},
     "due.scale": {"label": "周期维护节律乘数", "unit": "倍", "group": "循环节律",
@@ -466,10 +453,8 @@ PRESETS: dict[str, dict] = {
             # 面板拖到 8 也够不到这条路（delegation.* 只影响 hermes 内部）。
             "turns.recursion_max_depth": 5, "turns.session_max_children": 8,
             # 深度/持久度：不限量不只是"多跑几轮"，更是"每轮啃得更狠"。
-            "pipeline.max_rework": 8, "pipeline.stall_rounds": 5,
-            "pipeline.max_replan": 6, "pipeline.max_questions": 4,
-            "pipeline.plan_cap_t0": 4, "pipeline.plan_cap_t1": 8,
-            "pipeline.plan_cap_t2": 16, "pipeline.max_handoffs": 20,
+            "pipeline.max_rework": 8,
+            "pipeline.max_replan": 6, "pipeline.max_handoffs": 20,
             "models.affinity_max_wait_s": 90,
             "models.cooldown_steps_s": [45, 120, 240, 420],
             "due.scale": 0.75, "restarts.per_hour": 12,
@@ -542,10 +527,8 @@ PRESETS: dict[str, dict] = {
             "turns.delegation_max_iterations": 400,
             "turns.code_execution_max_tool_calls": 80,
             "turns.recursion_max_depth": 4, "turns.session_max_children": 6,
-            "pipeline.max_rework": 5, "pipeline.stall_rounds": 4,
-            "pipeline.max_replan": 4, "pipeline.max_questions": 3,
-            "pipeline.plan_cap_t0": 4, "pipeline.plan_cap_t1": 8,
-            "pipeline.plan_cap_t2": 16, "pipeline.max_handoffs": 12,
+            "pipeline.max_rework": 5,
+            "pipeline.max_replan": 4, "pipeline.max_handoffs": 12,
             "models.affinity_max_wait_s": 60,
             "models.cooldown_steps_s": [45, 120, 240, 420],
             "due.scale": 1.0, "restarts.per_hour": 6,
@@ -606,10 +589,8 @@ PRESETS: dict[str, dict] = {
             "turns.code_execution_max_tool_calls": 30,
             "turns.recursion_max_depth": 3, "turns.session_max_children": 3,
             # 安静 = 少动手也少费劲：返工/重规划/拆分一起收窄，省的是模型调用。
-            "pipeline.max_rework": 2, "pipeline.stall_rounds": 2,
-            "pipeline.max_replan": 2, "pipeline.max_questions": 2,
-            "pipeline.plan_cap_t0": 3, "pipeline.plan_cap_t1": 5,
-            "pipeline.plan_cap_t2": 8, "pipeline.max_handoffs": 5,
+            "pipeline.max_rework": 2,
+            "pipeline.max_replan": 2, "pipeline.max_handoffs": 5,
             "models.affinity_max_wait_s": 30,
             "models.cooldown_steps_s": [60, 180, 360, 720],
             "due.scale": 1.5, "restarts.per_hour": 3,
@@ -725,9 +706,7 @@ SAFE_FALLBACK: dict[str, object] = {
     "explorer": {"promote_per_round": 1, "collect_per_round": 8},
     "gating": {"mute_after_manual": 2, "muted_ttl_hours": 24,
                "starvation_after_rounds": 6, "starvation_after_hours": 6},
-    "pipeline": {"max_rework": 5, "stall_rounds": 4, "max_replan": 4,
-                 "max_questions": 3, "plan_cap_t0": 4, "plan_cap_t1": 8,
-                 "plan_cap_t2": 16, "max_handoffs": 12},
+    "pipeline": {"max_rework": 5, "max_replan": 4, "max_handoffs": 12},
     # v3 流程预算的兜底是这一份里**唯一不取"不限量一侧"**的组，理由和其他组相反：
     # 其余键挡住的是"今天还能不能再干一件"，这里的键乘的是"一件干多深"。
     # 面板读不到时给 20 轮 × 400 步，不是"循环不会停摆"，是"对着一个坏上游
@@ -1408,23 +1387,18 @@ def overlay_models_policy() -> dict:
 
 
 def overlay_pipeline() -> dict:
-    """pipeline 的迭代深度旋钮。
+    """任务线迭代深度旋钮（键名保留 pipeline 前缀，面板/配置兼容）。
 
-    这一组是整套系统里最贴近「变聪明」的旋钮：返工几轮、重规划几次、
-    追问几条、拆几个任务。它们原来是 pipeline.py / handoff.py 的模块常量，
-    面板看不见、也就永远调不动——「系统有多努力」被写死在代码里了。
+    返工几轮（life 零产物抢救）、重规划几次（flow/escalation）、
+    交接几次（handoff）。它们原来是模块常量，面板看不见、也就永远
+    调不动——「系统有多努力」被写死在代码里了。
 
-    **必须调用时读**，不能在 import 时固化：pipeline 由 conductor 在进程内调用，
+    **必须调用时读**，不能在 import 时固化：消费者在长驻进程内调用，
     import 时取值会让"改完下一轮生效"变成"改完重启才生效"。
     """
     return {
         "max_rework": get("pipeline.max_rework"),
-        "stall_rounds": get("pipeline.stall_rounds"),
         "max_replan": get("pipeline.max_replan"),
-        "max_questions": get("pipeline.max_questions"),
-        "plan_cap_t0": get("pipeline.plan_cap_t0"),
-        "plan_cap_t1": get("pipeline.plan_cap_t1"),
-        "plan_cap_t2": get("pipeline.plan_cap_t2"),
         "max_handoffs": get("pipeline.max_handoffs"),
     }
 

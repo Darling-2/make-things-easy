@@ -17,7 +17,7 @@
 3. topic 账本可读
 4. handoff 检查点可读
 5. scheduler 自检
-6. pipeline 可导入
+6. Quad intake / 分级 / 计划检查可导入
 7. recover 只读检查
 8. 看板 API 可达（带令牌）
 
@@ -61,7 +61,7 @@ def tasks() -> list[tuple[str, str, str, int]]:
         ("topic", "账本可读", "python3 scripts/topic.py list", 30),
         ("handoff", "检查点可读", "python3 scripts/handoff.py list", 30),
         ("sched", "调度器自检", "python3 scripts/scheduler.py selftest", 30),
-        ("pipe", "流水线可导入", "python3 -c 'import sys;sys.path.insert(0,\"scripts\");import pipeline'", 30),
+        ("quad", "Quad 入口可导入", "python3 -c 'import sys;sys.path.insert(0,\"src\");from agent_stack.flow import intake, quad_runner, tier, plan_check'", 30),
         ("recover", "恢复路径只读", "python3 scripts/recover.py --status", 60),
         ("dash", "看板 API", f"curl -sf -m 10 'http://127.0.0.1:9200/api/state?t={tok}'", 20),
     ]

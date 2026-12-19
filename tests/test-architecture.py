@@ -137,14 +137,13 @@ check("model-allocator 不再自拼 chat 请求",
 check("探活只有一处实现（allocator 走 LLM.health）", "LLM.health(" in alloc)
 
 print("\n[A2] 应用层不再互相依赖拿模型能力")
-pipe = (SCRIPTS / "pipeline.py").read_text(encoding="utf-8")
-check("pipeline 不再 import life",
-      not re.search(r"^import life", pipe, re.M), "仍有一行 import life")
-check("pipeline 的 pick_model 委托中间件",
-      "LLM.pick(task_type, exclude_family)" in pipe)
-check("pipeline 的盲审走 LLM.review", "LLM.review(" in pipe)
-check("pipeline 不再解析 allocator 的文本输出",
-      "model-allocator.py" not in pipe)
+check("经典 pipeline.py 已删除（自治落地改走 Quad intake）",
+      not (SCRIPTS / "pipeline.py").exists())
+_life_src = (SCRIPTS / "life.py").read_text(encoding="utf-8")
+check("life 不再 import pipeline",
+      not re.search(r"^\s*(import pipeline|from pipeline)", _life_src, re.M))
+check("life 自治落地经 intake.submit + quad_runner",
+      "intake.submit(" in _life_src and "quad_runner.run_once(" in _life_src)
 
 life = (SCRIPTS / "life.py").read_text(encoding="utf-8")
 check("life.chat 是薄壳（委托 LLM.chat_as）", "LLM.chat_as(" in life)
@@ -519,7 +518,6 @@ print("\n[A16] legacy 与 engine identity 防扩散")
 _LEGACY_IMPORT_ALLOW = {
     "src/agent_stack/flow/assembly.py", "src/agent_stack/flow/delivery_gate.py",
     "src/agent_stack/flow/engine_router.py", "src/agent_stack/flow/final_review.py",
-    "scripts/life.py",
     "src/agent_stack/contracts/__init__.py",
 }
 _legacy_hits = set()

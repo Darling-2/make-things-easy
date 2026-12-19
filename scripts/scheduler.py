@@ -233,8 +233,8 @@ def task_budget() -> tuple[int, int]:
     零产物，重跑三轮结果必然一样。用一个必然失败的阈值去衡量任务，
     得到的只是"全部超时"，不是任何有用信息。
 
-    真正该管的是「有没有进展」，那由 pipeline 的 stalled 判据负责：
-    连续 N 轮零产物就停，而不是每轮砍一刀。
+    真正该管的是「有没有进展」，那由 Quad 的轮次上限与升级判据负责，
+    而不是每轮砍一刀。
     """
     c = cfg().get("task_budget") or {}
     raw = c.get("max_seconds")

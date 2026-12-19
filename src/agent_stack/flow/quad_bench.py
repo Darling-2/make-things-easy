@@ -17,7 +17,9 @@ import tempfile
 import time
 from pathlib import Path
 
-ARMS = ("single_lead", "quad_direct", "quad_adaptive", "flat_fanout")
+#: Q1 与 eval_paper 的现役 Quad 臂同名（同预算账本口径）；fake 模式
+#: 只验证 harness 形状，不代表能力（见 fake_run）。
+ARMS = ("single_lead", "quad_direct", "quad_adaptive", "flat_fanout", "Q1")
 FAMILIES = ("parallel_breadth", "coupled_negative", "interface_evolution",
             "fault_injection", "long_context")
 

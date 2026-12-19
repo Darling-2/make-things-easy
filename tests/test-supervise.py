@@ -14,8 +14,8 @@
 这正是之前能挂 10 分钟的原因）。请求有截止时间，进程就一定会自己结束。
 
 外面这层只做一件事：等它结束（pidfd，内核事件，无轮询）。
-另外提供 proc_report()，用来回答"它现在到底在干什么"——读 /proc 里的事实，
-不是"多久没动静"。
+（原 pipeline 的 proc_cpu_seconds/proc_report 诊断已随 pipeline 删除，
+不再有现役调用方；会话死活判定在 runtime/liveness。）
 """
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ import time
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(STACK / "scripts"))
 sys.path.insert(0, str(STACK / "src"))
 
 P = F = 0
@@ -43,29 +42,9 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
-import pipeline as PL  # noqa: E402
+from agent_stack.runtime import liveness as PL  # noqa: E402  实现源
 
 CWD = Path("/tmp")
-
-print("\n[A] CPU 时间读取（诊断用，不再用来判死活）")
-check("不存在的 pid 返回 -1", PL.proc_cpu_seconds(999999) < 0,
-      str(PL.proc_cpu_seconds(999999)))
-
-import subprocess  # noqa: E402
-
-p = subprocess.Popen(["sleep", "5"])
-time.sleep(0.3)
-idle_cpu = PL.proc_cpu_seconds(p.pid)
-check("睡眠进程 CPU 基本为 0", 0 <= idle_cpu < 0.5, str(idle_cpu))
-
-busy = subprocess.Popen([sys.executable, "-c",
-                         "import time\nt=time.time()\nwhile time.time()-t<2: pass"])
-time.sleep(1.2)
-busy_cpu = PL.proc_cpu_seconds(busy.pid)
-check("忙碌进程 CPU 明显增长", busy_cpu > 0.5, str(busy_cpu))
-busy.wait()
-p.kill()
-p.wait()
 
 print("\n[B] 正常命令")
 rc, out = PL.supervise([sys.executable, "-c", "print('hello')"], CWD, {})
@@ -100,47 +79,15 @@ check("模块里不再有 SILENT_LIMIT_S", not hasattr(PL, "SILENT_LIMIT_S"))
 check("模块里不再有 STUCK_MIN_CPU_S", not hasattr(PL, "STUCK_MIN_CPU_S"))
 check("模块里不再有 STUCK_AFTER_S", not hasattr(PL, "STUCK_AFTER_S"))
 
-print("\n[F] proc_report：回答「它在干什么」，答案必须是事实")
-r = PL.proc_report(999999)
-check("不存在的 pid → alive=False（确定事实，不是猜）", r["alive"] is False, str(r))
-
-q = subprocess.Popen(["sleep", "20"])
-time.sleep(0.4)
-r2 = PL.proc_report(q.pid)
-check("活着的进程 → alive=True", r2["alive"] is True, str(r2))
-check("能说出进程状态（R/S/D/Z）", r2["state"] in ("R", "S", "D", "T"), str(r2))
-check("能说出卡在哪个内核函数", bool(r2["wchan"]), str(r2))
-check("把内核等待点翻译成人话", bool(r2["doing"]), str(r2))
-check("能数出线程数", r2["threads"] >= 1, str(r2))
-q.kill()
-q.wait()
-r3 = PL.proc_report(q.pid)
-check("进程退出后 alive=False", r3["alive"] is False, str(r3))
-
-print("\n[G] 接线：run_role 用的是 supervise，不是 subprocess.run(timeout=)")
-import ast as _ast  # noqa: E402
-
-src = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
-_rr = next((n for n in _ast.parse(src).body
-            if isinstance(n, _ast.FunctionDef) and n.name == "run_role"), None)
-_calls = []
-if _rr is not None:
-    for node in _ast.walk(_rr):
-        if isinstance(node, _ast.Call):
-            fn = node.func
-            name = getattr(fn, "id", None) or getattr(fn, "attr", None)
-            if name:
-                _calls.append((name, {kw.arg for kw in node.keywords}))
-check("run_role 调 supervise", any(n == "supervise" for n, _ in _calls),
-      "找到的调用：" + ", ".join(sorted({n for n, _ in _calls}))[:80])
-check("supervise 收到 timeout 关键字",
-      any(n == "supervise" and "timeout" in kws for n, kws in _calls))
-check("不再有 HARD_CAP_S 那种业务上限", "HARD_CAP_S" not in src,
+print("\n[G] 接线：会话执行走 wait_session，不是 subprocess.run(timeout=)")
+_sess_src = (STACK / "src" / "agent_stack" / "agents" / "session.py").read_text(
+    encoding="utf-8")
+check("agents/session 调 LIVE.wait_session", "LIVE.wait_session(" in _sess_src)
+check("不再有 HARD_CAP_S 那种业务上限", "HARD_CAP_S" not in _sess_src,
       "还留着固定墙钟上限")
-check("执行者传的是预算值（0=不设）", "timeout=_secs" in src)
 
 print("\n[H] 等子进程用的是 pidfd（内核事件），不是轮询")
-# 实现已经收口到 `liveness.wait_session`（pipeline.supervise 只是兼容别名），
+# 实现在 `liveness.wait_session`（supervise 只是兼容别名），
 # v3 起实现在 `src/agent_stack/runtime/liveness.py`，`scripts/liveness.py`
 # 只剩一行整模块替换。**不变量不变**（等待必须用内核事件，不许 sleep 轮询），
 # 但检查点必须跟着代码走——继续读壳文件会得到"通过"，而那个"通过"

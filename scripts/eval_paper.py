@@ -5,10 +5,10 @@
 ------
 把协议 R2 变体矩阵逐 run 执行、按 R6 运行纪律收割、按 R4 指标汇总：
 
-    python3 scripts/eval_paper.py run --task <tasks.json> --arm R1 --k 2 \
+    python3 scripts/eval_paper.py run --task <tasks.json> --arm Q1 --k 2 \
         [--executor live|fake] [--budget-tokens N] [--out <runs.jsonl>]
     python3 scripts/eval_paper.py run-matrix --task <tasks.json> \
-        --arms R1 --k 5 [--budget-tokens N] [--executor live|fake] \
+        --arms Q1 --k 5 [--budget-tokens N] [--executor live|fake] \
         [--out <runs.jsonl>]
     python3 scripts/eval_paper.py collect --runs <runs.jsonl> [--base C0] [--json]
     python3 scripts/eval_paper.py power --p0 0.6 --p1 0.3 [--n 50]   # --k 同义
@@ -25,7 +25,14 @@ R2 变体矩阵 → 臂配置：
   C0  平铺 MAS 经典臂：**已于 2026-11-19 随 epic/经典管道退役**。历史数据
       仍可 collect/report；新执行显式 RetiredArmError。
   R1  递归+契约：历史对照臂，staged config 固定 unit.engine=legacy →
-      unit_runner。生产新任务默认 Quad-Step；两者不混标、不互换。
+      unit_runner。legacy 引擎已删除，新执行显式退役报错，只留历史数据。
+  Q1  现役 Quad 臂（唯一可新跑的臂）：intake.submit 建 Quad Topic（临时
+      store）→ quad_runner 推进 → 隐藏验收（task.hidden_acceptance，
+      不进 goal/计划/prompt）后置执行 → 账本行含 tokens/wall_s/tool_calls
+      与同预算字段 budget{tokens,wall_s,tool_calls}。fake 模式用确定性
+      fake llm/session/checker 注入 QuadContext 真推进全链，行内
+      mode=fake / capability_claim=false——只验证 harness 与账本形状，
+      **不是真实能力分数**；live 模式走 default_context 真供给。
   R0  递归−契约（消融）：**不可行，显式 NotImplementedError，待 B3**。
       核对结论（HEAD 78802db）：`unit.contracts` 在 flow 层没有任何消费者
       （全仓 grep 只有 limits.py 的闸读它）；容器路径无条件跑契约事务
@@ -154,8 +161,9 @@ Z_ALPHA = 1.959964    # Φ⁻¹(1−α/2)，α=0.05 双侧
 Z_BETA = 0.841621     # Φ⁻¹(power)，power=0.8
 #: 缺陷捕获层级（R4 次指标）：按捕获阶段自早到晚排序（堆叠图自下而上）。
 CAPTURE_STAGES = ("root", "checking", "merged_verify")
-#: R2 变体矩阵的臂集合。R0 仅作显式报错占位（见模块 docstring）。
-ARMS = ("S0", "C0", "R1", "R0")
+#: R2 变体矩阵的臂集合。Q1 是现役 Quad 臂（唯一可新跑）；R0 仅作显式
+#: 报错占位，S0/C0/R1 已退役只留历史数据（见模块 docstring）。
+ARMS = ("S0", "C0", "R1", "R0", "Q1")
 #: 终态相位集合（经典链与容器链同值；paused/quarantined 也算停住）。
 TERMINAL_PHASES = {"closed", "failed", "paused", "quarantined"}
 DEFAULT_OUT = str(Path.home() / "life" / "eval" / "paper" / "runs.jsonl")
@@ -761,8 +769,9 @@ def render_stacked_svg(st: dict, *, w: int = 640, h: int = 420, m: int = 56,
 # ── 臂配置（R2）───────────────────────────────────────────────
 
 def arm_intake_cutover(arm: str) -> bool:
-    """R1=true；S0/C0 经典执行已退役；R0 仍需 B3 契约旁路。"""
-    if arm == "R1":
+    """Q1/R1=true（R1 新执行在 _submit 处退役报错）；S0/C0 经典执行已
+    退役；R0 仍需 B3 契约旁路。"""
+    if arm in ("R1", "Q1"):
         return True
     if arm in ("S0", "C0"):
         raise RetiredArmError(_RETIRED_MSG.format(arm=arm))
@@ -774,7 +783,7 @@ def arm_intake_cutover(arm: str) -> bool:
 _RETIRED_MSG = (
     "{arm} 依赖的单工作流/epic 经典管道已于 2026-11-19 退役；"
     "不得把 R1 容器运行改标成经典基线。该臂仅保留历史 runs.jsonl 的"
-    "collect/report 支持，新执行请使用 R1。")
+    "collect/report 支持，新执行请使用现役 Quad 臂 Q1。")
 
 
 _R0_MSG = (
@@ -872,8 +881,9 @@ def stage_config(repo_root: Path, cfg_dir: Path, arm: str,
         shutil.copyfile(priv_src, cfg_dir / "private" / "secrets.env")
     limits_doc = json.loads((cfg_dir / "limits.json").read_text(encoding="utf-8"))
     overlay = apply_arm_overlay(limits_doc, arm, budget_tokens)
-    # 论文 R1 是历史“递归+契约”对照，固定旧契约引擎；生产新任务用 Quad-Step。
-    overlay.setdefault("unit", {})["engine"] = "legacy"
+    # 论文 R1 是历史“递归+契约”对照，固定旧契约引擎；Q1 是现役 Quad 臂。
+    overlay.setdefault("unit", {})["engine"] = (
+        "quad" if arm == "Q1" else "legacy")
     (cfg_dir / "limits.json").write_text(
         json.dumps(overlay, ensure_ascii=False, indent=1), encoding="utf-8")
     sha = _sha256_file(cfg_dir / RANK_FILE)
@@ -1449,6 +1459,227 @@ def harvest(store, topic_name: str, home: Path, prefixes: list[str],
     return row
 
 
+# ── Q1 现役 Quad 臂 ───────────────────────────────────────────
+
+#: fake 会话的确定性计量（每会话固定）：只验证账本形状，不是能力证据。
+_Q1_FAKE_SESSION_TOKENS = (120, 40)
+_Q1_FAKE_SESSION_ELAPSED_S = 0.05
+
+
+def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
+                       counters: dict):
+    """确定性 fake QuadContext：fake llm 给单 executor 原子计划（真写
+    artifacts、verify 命令真跑）、macro 不拆分、checker 恒 pass。
+
+    隐藏验收（task.hidden_acceptance）**不**进入计划/prompt，只在推进
+    结束后由评测器在工作区后置执行——与 quad_bench 同纪律。
+    """
+    from types import SimpleNamespace
+
+    from agent_stack.flow.quad_runner import QuadContext
+    arts = list(task.get("artifacts") or
+                [{"path": "report.md",
+                  "content": f"# {task.get('id', 'task')} 交付\n\n正文。\n"}])
+    paths = [str(a.get("path") or f"artifact-{i}.txt")
+             for i, a in enumerate(arts)]
+    verifies = [str(v) for v in
+                ((task.get("acceptance") or {}).get("verify_commands") or [])]
+    goal = str(task.get("goal") or "")
+
+    def llm(prompt, **kw):
+        counters["llm_calls"] = counters.get("llm_calls", 0) + 1
+        kind = str(kw.get("kind") or "")
+        if kind == "plan":
+            return {"schema": "micro_plan_v2", "mode": "executing",
+                    "parallel_enabled": False, "max_parallel": 1,
+                    "tasks": [{"id": "build", "kind": "executor",
+                               "purpose": "build", "goal": goal,
+                               "deliverable": "、".join(paths),
+                               "write_set": paths,
+                               "verify_commands": verifies or ["true"],
+                               "depends_on": [], "parallel": False}]}
+        if kind == "macro":
+            return {"subdivide": False, "reason": "单原子任务无需细分",
+                    "children": []}
+        raise RuntimeError(f"Q1 fake 剧本没有 kind={kind!r} 的应答")
+
+    def session(role, prompt, cwd, **kw):
+        counters["sessions"] = counters.get("sessions", 0) + 1
+        cwd = Path(cwd)
+        if role == "executor":
+            for a in arts:
+                f = cwd / str(a["path"])
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(str(a.get("content") or ""), encoding="utf-8")
+        elif role == "assembler":
+            (cwd / "ASSEMBLY-REPORT.md").write_text(
+                "# 汇总报告\n\n## 结论\nfake 汇总。\n\n## 交付物\n见 manifest。\n"
+                "\n## 验证\n验收命令真跑。\n\n## 限制\nfake harness。\n",
+                encoding="utf-8")
+        elif role == "explorer":
+            (cwd / "research.md").write_text("research\n", encoding="utf-8")
+        else:
+            raise RuntimeError(f"Q1 fake 剧本没有角色 {role!r} 的会话脚本")
+        return SimpleNamespace(
+            rc=0, out="Q1 fake 剧本：产物已写出\nDONE", model="fake-quad",
+            input_tokens=_Q1_FAKE_SESSION_TOKENS[0],
+            output_tokens=_Q1_FAKE_SESSION_TOKENS[1],
+            elapsed=_Q1_FAKE_SESSION_ELAPSED_S,
+            session_id=f"q1-fake-{counters['sessions']}")
+
+    def checker(*a, **kw):
+        counters["checker_calls"] = counters.get("checker_calls", 0) + 1
+        return {"verdict": "pass", "confidence": 1.0,
+                "reasons": ["Q1 fake 剧本：闸门复核通过"]}
+
+    return QuadContext(topics=store, topic=topic_name, root_id=root_id,
+                       llm=llm, session=session, checker=checker,
+                       max_check_rounds=2, max_units=10, max_depth=2)
+
+
+def _hidden_acceptance(task: dict, workspace: Path) -> bool | None:
+    """隐藏验收后置执行：task.hidden_acceptance（命令字符串或列表）在
+    任务工作区真跑；未配置返回 None（不冒充通过，passed 退回看终态）。"""
+    raw = task.get("hidden_acceptance")
+    cmds = [str(raw)] if isinstance(raw, str) and raw.strip() else (
+        [str(c) for c in raw if str(c).strip()]
+        if isinstance(raw, list) else [])
+    if not cmds:
+        return None
+    from agent_stack.ports import exec as PEXEC
+    for cmd in cmds:
+        proc = PEXEC.run(cmd, cwd=str(workspace), timeout=120, shell=True)
+        if proc.returncode != 0:
+            return False
+    return True
+
+
+def _run_one_quad(spec: dict, task: dict, *, executor: str,
+                  budget_tokens, repo_root: Path, task_id: str,
+                  k: int, log) -> dict:
+    """Q1 单 run：临时 store 提交 Quad topic → 推进 → 隐藏验收 → 账本行。
+
+    同预算字段 budget{tokens, wall_s, tool_calls} 与实测 tokens/wall_s/
+    tool_calls 同行入账（quad_bench 同口径）；wall/tool 帽由评测器在
+    推进步边界执法（censored 如实入账），token 帽经 staged limits 进
+    Topic 预算、由 Quad 硬预算闸执法。fake 行标注 mode=fake /
+    capability_claim=false，不代表真实能力。
+    """
+    from agent_stack.flow import intake, quad_runner
+    tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-Q1-k{k}-"))
+    budget_wall = spec.get("budget_wall_s", task.get("budget_wall_s"))
+    budget_tools = spec.get("budget_tool_calls",
+                            task.get("budget_tool_calls"))
+    with run_env(tmp, executor=executor, repo_root=repo_root) as home:
+        cfg_dir = home / "config"
+        sha, _ = stage_config(repo_root, cfg_dir, "Q1", budget_tokens,
+                              offline=(executor == "fake"))
+        t0 = time.time()
+        store = _new_store(home / "topics")
+        topic_name = f"paper-{task_id}-q1-k{k}".lower()
+        ir = intake.submit(
+            str(task.get("goal") or ""), origin="human",
+            submitted_by=SUBMITTER, note=f"paper-eval:Q1:{task_id}",
+            name=topic_name, store=store,
+            delivery=(task.get("delivery") or None), log=log)
+        topic_name = ir.topic.name
+        if not ir.ok:
+            raise RuntimeError(f"Q1 提交失败：{topic_name}")
+        root_id = str(store.load(topic_name).unit_id or "")
+        counters: dict = {}
+        if executor == "fake":
+            ctx = _quad_fake_context(store, topic_name, root_id, task,
+                                     counters)
+        else:
+            ctx = quad_runner.default_context(topic_name, topics=store)
+        cap = _budget_cap(budget_tokens, home)
+        steps = 0
+        censored = False
+        why = ""
+        max_steps = int(spec.get("max_steps") or 80)
+        while steps < max_steps:
+            if store.load(topic_name).phase in TERMINAL_PHASES:
+                break
+            if ctx.store.load(root_id).terminal:
+                break
+            quad_runner.step(topic_name, topics=store, ctx=ctx)
+            steps += 1
+            usage = ctx.store.load(root_id).usage or {}
+            tokens_now = (int(usage.get("tokens_in") or 0)
+                          + int(usage.get("tokens_out") or 0))
+            tools_now = (sum(int(counters.get(x) or 0) for x in
+                             ("llm_calls", "sessions", "checker_calls"))
+                         if executor == "fake"
+                         else int(usage.get("calls") or 0))
+            if cap is not None and tokens_now >= cap:
+                censored, why = True, f"token 预算帽触发（{tokens_now} ≥ {cap}）"
+                break
+            if budget_wall and time.time() - t0 >= float(budget_wall):
+                censored, why = True, f"wall 预算帽触发（≥{budget_wall}s）"
+                break
+            if budget_tools and tools_now >= int(budget_tools):
+                censored, why = True, f"tool_calls 预算帽触发（{tools_now} ≥ {budget_tools}）"
+                break
+        topic = store.load(topic_name)
+        root = ctx.store.load(root_id)
+        usage = root.usage or {}
+        workspace = store.dir(topic_name) / "workspace"
+        hidden = _hidden_acceptance(task, workspace)
+        in_tok = int(usage.get("tokens_in") or 0)
+        out_tok = int(usage.get("tokens_out") or 0)
+        tool_calls = (sum(int(counters.get(x) or 0) for x in
+                          ("llm_calls", "sessions", "checker_calls"))
+                      if executor == "fake"
+                      else int(usage.get("calls") or 0))
+        passed = bool(hidden) if hidden is not None else (
+            topic.phase == "closed")
+        sha_post = _sha256_file(cfg_dir / RANK_FILE)
+        row = {
+            "run_id": f"{task_id}-Q1-{k:02d}-"
+                      f"{datetime.now().strftime('%Y%m%dT%H%M%S')}",
+            "task": task_id, "arm": "Q1", "k": int(k),
+            "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "config_sha": sha, "config_sha_post": sha_post,
+            "executor": executor, "mode": executor,
+            "fake": executor == "fake",
+            "capability_claim": executor != "fake",
+            "topic": topic_name, "phase": str(topic.phase or ""),
+            "outcome": str(getattr(topic, "terminal_outcome", "") or ""),
+            "root_phase": str(root.phase or ""),
+            "first_pass": topic.phase == "closed"
+                          and int((root.rounds or {}).get("F1") or 0) <= 1,
+            "passed": passed, "score": 1.0 if passed else 0.0,
+            "hidden_acceptance_passed": hidden,
+            "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
+            "tokens": in_tok + out_tok,
+            "calls": int(usage.get("calls") or 0),
+            "tool_calls": tool_calls,
+            "call_fail_rate": 0.0,
+            "duration_s": round(time.time() - t0, 3),
+            "wall_s": round(time.time() - t0, 3),
+            "active_s": round(float(usage.get("active_s") or 0), 3),
+            "budget": {"tokens": cap,
+                       "wall_s": (float(budget_wall)
+                                  if budget_wall else None),
+                       "tool_calls": (int(budget_tools)
+                                      if budget_tools else None)},
+            "budget_tokens": budget_tokens,
+            "censored": censored, "censor_why": why,
+            "infra_events": 0, "steps": steps, "defects": [],
+            "model": "fake-quad" if executor == "fake" else "live",
+            "supply_snapshot": "fake" if executor == "fake" else sha,
+            "failure_reason": ("" if passed else
+                               why or str(root.failure_reason or "")
+                               or f"phase={topic.phase}"),
+        }
+    if executor == "fake":
+        shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        print(f"  (paper-eval) Q1 live run HOME 保留在 {tmp}（排查用）",
+              file=sys.stderr)
+    return row
+
+
 # ── 单 run 全链 ───────────────────────────────────────────────
 
 def run_one(spec: dict) -> dict:
@@ -1478,8 +1709,13 @@ def run_one(spec: dict) -> dict:
     repo_root = Path(spec.get("repo_root") or REPO)
     task_id = str(task.get("id") or f"task-{int(time.time())}")
     k = int(spec.get("k") or 0)
-    tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-{arm}-k{k}-"))
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731（收割日志走 stderr，stdout 只留 JSON 行）
+    if arm == "Q1":
+        return _run_one_quad(spec, task, executor=executor,
+                             budget_tokens=budget_tokens,
+                             repo_root=repo_root, task_id=task_id, k=k,
+                             log=log)
+    tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-{arm}-k{k}-"))
     with run_env(tmp, executor=executor, repo_root=repo_root) as home:
         cfg_dir = home / "config"
         sha, sha_post = stage_config(repo_root, cfg_dir, arm, budget_tokens,
@@ -1724,7 +1960,7 @@ def cmd_run_matrix(a) -> int:
     # 臂先过校验与 R2 映射：未知臂/R0 都在父进程 fail-fast（不开任何子进程）。
     arms = [s.strip().upper() for s in str(a.arms).split(",") if s.strip()]
     if not arms:
-        print("arms 为空（如 --arms S0,C0,R1）", file=sys.stderr)
+        print("arms 为空（如 --arms Q1）", file=sys.stderr)
         return 2
     bad = [x for x in arms if x not in ARMS]
     if bad:
@@ -1897,10 +2133,11 @@ def ablation_table_tex(rep: dict) -> str:
     labels = {"S0": "S0 (single agent)",
               "C0": "C0 (flat MAS, baseline)",
               "R1": "R1 (recursive + contracts)",
-              "R0": "R0 (recursive, no contracts)"}
+              "R0": "R0 (recursive, no contracts)",
+              "Q1": "Q1 (Quad, current)"}
     esc0 = ((arms_map.get(base) or {}).get("escaped_rate"))
     lines = []
-    for arm in ("S0", "C0", "R1", "R0"):
+    for arm in ("S0", "C0", "R1", "R0", "Q1"):
         m = arms_map.get(arm)
         name = f"\\textbf{{{labels[arm]}}}" if arm == base else labels[arm]
         if m is None:
@@ -2069,7 +2306,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pr = sub.add_parser("run", help="逐 run 执行并收割（追加 runs.jsonl）")
     pr.add_argument("--task", required=True, help="tasks.json 路径")
     pr.add_argument("--arm", required=True,
-                    help="R1=递归+契约（现役） | S0/C0=经典臂已退役（rc=2） | "
+                    help="Q1=现役 Quad 臂（fake 为 harness 自检，非能力分数） | "
+                         "S0/C0/R1=已退役（只留历史数据） | "
                          "R0=不可用（NotImplementedError，待 B3 契约旁路）")
     pr.add_argument("--k", type=int, default=2, help="每题重复次数（R5 主实验 ≥5）")
     pr.add_argument("--executor", default="fake", choices=["fake", "live"],
@@ -2090,7 +2328,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pm.add_argument("--task", required=True, dest="task",
                     help="tasks.json 路径")
     pm.add_argument("--arms", required=True,
-                    help="逗号分隔臂列表（现役 R1；S0/C0 退役与 R0 均 rc=2）")
+                    help="逗号分隔臂列表（如 --arms Q1；S0/C0/R1 退役、R0 rc=2）")
     pm.add_argument("--k", type=int, default=2,
                     help="每题重复次数（R5 主实验 ≥5）")
     pm.add_argument("--executor", default="fake", choices=["fake", "live"],

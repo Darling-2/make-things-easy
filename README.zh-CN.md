@@ -109,6 +109,7 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
+python3 scripts/flow.py run --topic my-task   # 推进一轮（submit 会打印此路径；或 run --loop / agent-flow 常驻）
 python3 scripts/flow.py brief my-task
 python3 scripts/flow.py result my-task
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>

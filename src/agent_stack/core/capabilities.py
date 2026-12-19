@@ -17,7 +17,7 @@
 不在"能不能用工具"。能力不是权限边界——真正的边界是 worktree + 验证 +
 盲审 + 合并（见 docs/ROLE-CAPABILITIES.md）。
 
-只依赖标准库：这个模块会被 pipeline / life / 测试同时 import，
+只依赖标准库：这个模块会被 life / flow / 测试同时 import，
 不能把任何第三方依赖带进加载期。
 """
 from __future__ import annotations

@@ -81,7 +81,8 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 
 ### Measurement
 - Append-only attempt ledger (locked, bounded fields, spec hashed) plus `recommend()` calibration by success rate and tokens per success; insufficient samples produce no recommendation.
-- `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive` and `flat_fanout` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape only; pilot tasks are calibration placeholders, not capability evidence.
+- `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive`, `flat_fanout` and `Q1` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape only; pilot tasks are calibration placeholders, not capability evidence.
+- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm (S0/C0/R1 retired, R0 pending): it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` — harness evidence, not capability scores. Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
 
 ## Safety boundaries
 
@@ -109,6 +110,7 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" --origin human --name my-task
+python3 scripts/flow.py run --topic my-task   # advance one round (submit prints this path; or run --loop / agent-flow daemon)
 python3 scripts/flow.py brief my-task     # how the system understood the goal
 python3 scripts/flow.py result my-task    # delivery result card (--json for machines)
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
@@ -149,7 +151,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | `dashboard/`, `roles/`, `skills/`, `config/`, `systemd/` | Web console, role prompts, skills, config templates, service units |
 | `tests/` | Script-style offline tests with negative cases for gates |
 
-Legacy note: the classic pipeline/unit container remains for compatibility, frozen by import ratchets and observed by `scripts/legacy-drain.py`; new work goes through Quad. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
+Legacy note: the classic pipeline and legacy unit engine are deleted; Quad is the sole delivery engine, and `scripts/legacy-drain.py` only observes leftover legacy topic records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
 
 ## What changed in v6.65–v6.74
 

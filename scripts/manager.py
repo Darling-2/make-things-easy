@@ -521,7 +521,7 @@ def review(scope: str, payload: dict, *, topic: str = "", diff: str = "",
                 # 通过"，记 block 等于把一次计划内的重启写成管理者的结论，
                 # 还会在复核记录里留一条假判决。所以给 stopped、**不写记录**，
                 # 账本由调用方在收尾时一并保持原状
-                # （见 `pipeline.run_one` 的"收工时不作结论"）。
+                # （收工时不作结论，与任务线同一口径）。
                 return {**head, "verdict": "stopped", "skipped": True,
                         "model": used,
                         "reasons": [f"停止中：管理者复核未跑"

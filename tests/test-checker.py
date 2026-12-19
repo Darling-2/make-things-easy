@@ -576,8 +576,8 @@ check("带仓库名前缀也认（agent-stack/scripts/life.py）",
       L.is_critical({"targets": [{"dest": "agent-stack/scripts/life.py"}]}) is True)
 check("src/agent_stack/ops/checker.py 也是（改它就能给自己挑软裁判）",
       L.is_critical({"targets": [{"dest": "src/agent_stack/ops/checker.py"}]}) is True)
-check("scripts/pipeline.py 也是（任务线的闸门）",
-      L.is_critical({"targets": [{"dest": "scripts/pipeline.py"}]}) is True)
+check("src/agent_stack/flow/plan_check.py 也是（任务线的闸门）",
+      L.is_critical({"targets": [{"dest": "src/agent_stack/flow/plan_check.py"}]}) is True)
 check("tests/x.py 不是", L.is_critical({"targets": [{"dest": "tests/x.py"}]}) is False)
 check("空 targets 不崩", L.is_critical({}) is False)
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,41 +58,116 @@ def _budgets(ctx: QuadContext) -> dict:
 
 
 def _hard_budget_reason(budgets: dict, usage: dict) -> str:
+    """实际 + 在途预留是否已越过硬上限（预留也算占用：并行未结算的
+    派发已经承诺了这部分额度，新派发不得再把它算作可用）。"""
     caps = (("calls", "topic_max_calls"), ("tokens", "topic_max_tokens"),
             ("active_s", "topic_max_active_wall_h"))
     for key, cap_key in caps:
         cap = float(budgets.get(cap_key) or 0)
-        used = usage["tokens_in"] + usage["tokens_out"] if key == "tokens" else usage[key]
-        if key == "active_s":
+        if key == "tokens":
+            used = (int(usage.get("tokens_in") or 0)
+                    + int(usage.get("tokens_out") or 0)
+                    + int(usage.get("reserved_tokens") or 0))
+        elif key == "active_s":
+            used = (float(usage.get("active_s") or 0)
+                    + float(usage.get("reserved_active_s") or 0))
             cap *= 3600.0
+        else:
+            used = float(usage.get(key) or 0)
         if cap > 0 and used > cap:
             return f"{key}={used:g}/{cap:g}"
     return ""
 
 
-def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str) -> None:
+#: 派发前预留估算（硬预算闸）：会话是长调用，估算取得比单次 LLM/审查大。
+#: 估算只决定"并行时先占多少额度"，不冒充实际用量——结算按实际释放差额。
+#: 估算大于剩余额度时 store 封顶到剩余额度；剩余额度 ≤0 拒绝新派发。
+_EST_SESSION_TOKENS = 40_000
+_EST_SESSION_WALL_S = 300.0
+_EST_LLM_TOKENS = 8_000
+_EST_LLM_WALL_S = 60.0
+_SESSION_ROLES = {"explorer", "executor", "assembler", "planner"}
+
+#: phase3_aggregated 根目录的控制面保留文件名：同名交付物快照须改存
+#: _snapshot/（见 _aggregating），否则被聚合报告覆盖后 F1 校验必失败。
+_AGG_RESERVED = {"report.md", "report.draft.md", "evidence.json",
+                 "manifest.json", "handoff.json"}
+
+
+def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
+                  est_tokens: int | None = None,
+                  est_wall_s: float | None = None) -> dict:
+    """派发前原子预留 calls + 估算 tokens/wall；超硬上限 fail-closed。
+
+    返回预留票据 ``{role, tokens, active_s}``（生效值，可能被剩余额度
+    封顶）；派发结束必须经 ``_record_usage(..., reservation=票据)`` 或
+    ``_settle_reservation`` 结算释放——每个派发点都用 try/finally 包住，
+    异常路径也不泄漏预留（进程被杀的残留预留会计入占用，属已知限制：
+    人工放行时需同时上调预算或清理 root usage 的 reserved_*）。
+    """
+    if est_tokens is None:
+        est_tokens = (_EST_SESSION_TOKENS if role in _SESSION_ROLES
+                      else _EST_LLM_TOKENS)
+    if est_wall_s is None:
+        est_wall_s = (_EST_SESSION_WALL_S if role in _SESSION_ROLES
+                      else _EST_LLM_WALL_S)
     try:
-        cur = ctx.store.adjust_usage(ctx.root_id, calls=1, budgets=_budgets(ctx))
+        cur = ctx.store.adjust_usage(
+            ctx.root_id, calls=1, reserve_tokens=int(est_tokens),
+            reserve_active_s=float(est_wall_s), budgets=_budgets(ctx))
         if u.unit_id != ctx.root_id:
             ctx.store.adjust_usage(u.unit_id, calls=1)
     except RuntimeError as exc:
         if str(exc).startswith("budget:"):
             raise QuadBudgetExceeded(str(exc).split(":", 1)[1]) from exc
         raise
-    ctx.store.append_event(u.unit_id, {"event": "unit.budget.reserve", "role": role,
-                                       "calls": cur["calls"]})
+    reservation = {"role": role,
+                   "tokens": int(cur.get("reserved_tokens_delta") or 0),
+                   "active_s": float(cur.get("reserved_active_s_delta") or 0)}
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.budget.reserve", "role": role, "calls": cur["calls"],
+        "reserved_tokens": reservation["tokens"],
+        "reserved_active_s": reservation["active_s"]})
+    return reservation
 
 
 def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
-                  tokens_out: int = 0, active_s: float = 0.0) -> None:
-    cur = ctx.store.adjust_usage(ctx.root_id, tokens_in=tokens_in,
-                                 tokens_out=tokens_out, active_s=active_s)
+                  tokens_out: int = 0, active_s: float = 0.0,
+                  reservation: dict | None = None) -> None:
+    """结算：释放预留 + 记实际（同一笔原子调整），差额自动归还额度池。
+
+    实际超过估算且越过硬上限时实际仍如实入账，然后抛
+    QuadBudgetExceeded 暂停后续派发（不把已花的钱藏起来）。
+    """
+    res = reservation or {}
+    cur = ctx.store.adjust_usage(
+        ctx.root_id, tokens_in=tokens_in, tokens_out=tokens_out,
+        active_s=active_s,
+        reserve_tokens=-int(res.get("tokens") or 0),
+        reserve_active_s=-float(res.get("active_s") or 0))
     if u.unit_id != ctx.root_id:
         ctx.store.adjust_usage(u.unit_id, tokens_in=tokens_in,
                                tokens_out=tokens_out, active_s=active_s)
+    if reservation:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.budget.settle", "role": str(res.get("role") or ""),
+            "reserved_tokens": int(res.get("tokens") or 0),
+            "actual_tokens": int(tokens_in) + int(tokens_out),
+            "reserved_active_s": float(res.get("active_s") or 0),
+            "actual_active_s": float(active_s)})
     why = _hard_budget_reason(_budgets(ctx), cur)
     if why:
         raise QuadBudgetExceeded(why)
+
+
+def _settle_reservation(ctx: QuadContext, u: QuadUnit,
+                        reservation: dict | None, *, active_s: float) -> None:
+    """无实际 token 回报的派发（LLM/审查缝不回 usage）的结算：释放全部
+    token 预留，只把实测 wall 记入 active_s。token 实际未知写 0 入账
+    是既有口径（会话账才是 token 主账），预留只作并行派发闸。"""
+    if reservation:
+        _record_usage(ctx, u, active_s=max(0.0, float(active_s)),
+                      reservation=reservation)
 
 
 def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
@@ -104,8 +180,13 @@ def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
 
 def _call_llm(ctx: QuadContext, u: QuadUnit, prompt: str, **kw):
     _ensure_running(ctx, u)
-    _reserve_call(ctx, u, "llm")
-    result = ctx.llm(prompt, **kw)
+    reservation = _reserve_call(ctx, u, "llm")
+    started = time.monotonic()
+    try:
+        result = ctx.llm(prompt, **kw)
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
     _ensure_running(ctx, u)
     return result
 
@@ -579,7 +660,7 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
         lines.append(f"- `{rel}` · {item.get('bytes')} bytes · "
                      f"sha256={item.get('sha256')}")
         try:
-            data = UA._read(agg, rel)
+            data = UA._read(agg, str(item.get("snapshot") or rel))
             dst = UA._path(art, rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
             if dst.exists():
@@ -1138,7 +1219,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            evidence: str = "",
            count_round: bool = True) -> tuple[dict, bool, bool]:
     _ensure_running(ctx, u)
-    _reserve_call(ctx, u, label)
+    reservation = _reserve_call(ctx, u, label)
     u = ctx.store.load(u.unit_id)
     # 三档盲审策略：
     # - full：强制跨家族盲审（若环境仅单家族可用，记录显式 warn 并降级）；
@@ -1176,10 +1257,14 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
         # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
         kwargs["evidence"] = str(evidence)
+    started = time.monotonic()
     try:
         verdict = ctx.checker(material, **kwargs)
     except Exception as exc:
         raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
     verdict = verdict if isinstance(verdict, dict) else {}
     infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
     passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
@@ -1713,7 +1798,8 @@ def _usage_baseline(ctx: QuadContext, u: QuadUnit, sid: str) -> tuple[int, int]:
 
 
 def _record_session_usage(ctx: QuadContext, u: QuadUnit, sid: str,
-                          result, baseline: tuple[int, int]) -> None:
+                          result, baseline: tuple[int, int],
+                          reservation: dict | None = None) -> None:
     from agent_stack.ports import session as PSESSION
     fresh = ctx.store.load(u.unit_id)
     records = dict(fresh.session_usage or {})
@@ -1731,7 +1817,8 @@ def _record_session_usage(ctx: QuadContext, u: QuadUnit, sid: str,
     _record_usage(ctx, u,
                   tokens_in=max(0, total_in - baseline[0]),
                   tokens_out=max(0, total_out - baseline[1]),
-                  active_s=float(getattr(result, "elapsed", 0.0) or 0.0))
+                  active_s=float(getattr(result, "elapsed", 0.0) or 0.0),
+                  reservation=reservation)
 
 
 def _handoff_count(store, topic: str, key: str) -> int:
@@ -1794,9 +1881,11 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
 
         def _resume(sid: str, summary_prompt: str, timeout: int):
             _ensure_running(ctx, u)
-            _reserve_call(ctx, ctx.store.load(ctx.root_id), "handoff-summary")
+            reservation = _reserve_call(
+                ctx, ctx.store.load(ctx.root_id), "handoff-summary")
             baseline = _usage_baseline(ctx, u, sid)
             result = None
+            started = time.monotonic()
             try:
                 result = ctx.session(
                     role, summary_prompt, cwd, timeout=min(int(timeout), ctx.session_timeout_s),
@@ -1804,7 +1893,12 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
                     fresh=False, toolsets=toolsets, model=model)
             finally:
                 if result is not None:
-                    _record_session_usage(ctx, u, sid, result, baseline)
+                    _record_session_usage(ctx, u, sid, result, baseline,
+                                          reservation=reservation)
+                else:
+                    _settle_reservation(
+                        ctx, u, reservation,
+                        active_s=time.monotonic() - started)
             rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
             if rc != 0:
                 return None
@@ -1813,8 +1907,15 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
         class _SummaryLLM:
             def complete_json(self, summary_prompt: str, **kw):
                 _ensure_running(ctx, u)
-                _reserve_call(ctx, ctx.store.load(ctx.root_id), "handoff-summary")
-                return ctx.llm(summary_prompt, **kw)
+                reservation = _reserve_call(
+                    ctx, ctx.store.load(ctx.root_id), "handoff-summary")
+                started = time.monotonic()
+                try:
+                    return ctx.llm(summary_prompt, **kw)
+                finally:
+                    _settle_reservation(
+                        ctx, u, reservation,
+                        active_s=time.monotonic() - started)
 
         constraints = [f"只能改：{', '.join(spec.get('write_set') or []) or '（未指定）'}",
                        _context_text(u)]
@@ -1836,15 +1937,22 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
     _ensure_running(ctx, u)
     _set_handoff(ctx, u, "rotating", old_sid=old_sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
-    _reserve_call(ctx, ctx.store.load(ctx.root_id), "handoff-rotate")
-    result = HF.rotate(
-        role=role, cwd=cwd, pkg=pkg, store=store,
-        log=lambda message: ctx.store.append_event(
-            u.unit_id, {"event": "unit.handoff.note", "note": str(message)[:240]}),
-        timeout=ctx.session_timeout_s, session=session, toolsets=toolsets,
-        model=model, sandbox=sandbox)
+    reservation = _reserve_call(ctx, ctx.store.load(ctx.root_id),
+                                "handoff-rotate")
+    started = time.monotonic()
+    try:
+        result = HF.rotate(
+            role=role, cwd=cwd, pkg=pkg, store=store,
+            log=lambda message: ctx.store.append_event(
+                u.unit_id, {"event": "unit.handoff.note", "note": str(message)[:240]}),
+            timeout=ctx.session_timeout_s, session=session, toolsets=toolsets,
+            model=model, sandbox=sandbox)
+    except Exception:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
+        raise
     _record_session_usage(ctx, u, str(getattr(result, "session_id", "") or ""),
-                          result, (0, 0))
+                          result, (0, 0), reservation=reservation)
     _ensure_running(ctx, u)
     rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
     sid = str(getattr(result, "session_id", "") or "")
@@ -1905,9 +2013,10 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
                 return str(result[1]), ""
             return (str(getattr(result, "out", "") or ""),
                     str(getattr(result, "model", "") or ""))
-    _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
+    reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     baseline = _usage_baseline(ctx, u, sid)
     result = None
+    started = time.monotonic()
     try:
         kw = {"timeout": ctx.session_timeout_s, "fresh": fresh,
               "session": session, "store": store, "sandbox": not external}
@@ -1935,7 +2044,11 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
         if result is not None:
             result_sid = str(getattr(result, "session_id", "") or sid)
             _record_session_usage(ctx, u, result_sid, result,
-                                  baseline if result_sid == sid else (0, 0))
+                                  baseline if result_sid == sid else (0, 0),
+                                  reservation=reservation)
+        else:
+            _settle_reservation(ctx, u, reservation,
+                                active_s=time.monotonic() - started)
     _ensure_running(ctx, u)
     if isinstance(result, tuple):
         rc, out = int(result[0]), str(result[1])
@@ -2895,15 +3008,26 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                     continue
                 seen_paths.add(rel)
                 data = UA._read(wt, rel)
-                dst = UA._path(agg, rel)
+                # agg 根目录的保留名（report.md/evidence.json/…）随后会被
+                # 控制面自己的聚合报告覆盖：同名交付物（如最常见的
+                # report.md）的快照改存 _snapshot/ 下，manifest 用
+                # snapshot 字段指明实际位置，path 仍是交付物原路径。
+                # 否则 F1 逐字节校验永远对不上，任务被误判失败。
+                snapshot = rel
+                if rel in _AGG_RESERVED or rel.startswith("_snapshot/"):
+                    snapshot = "_snapshot/" + rel
+                dst = UA._path(agg, snapshot)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.unlink(missing_ok=True)
                 fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                              | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
-                manifest.append({"path": rel, "bytes": len(data),
-                                 "sha256": hashlib.sha256(data).hexdigest()})
+                row = {"path": rel, "bytes": len(data),
+                       "sha256": hashlib.sha256(data).hexdigest()}
+                if snapshot != rel:
+                    row["snapshot"] = snapshot
+                manifest.append(row)
 
         for task in tasks:
             for raw_declared in task.get("write_set") or []:

@@ -49,7 +49,7 @@
 `patch-selfheal.py`、`propagate-soul.py`、`sync-profile.py`、`switch-tier.sh`、
 `priv-exec`、`_shell.py`、`sandbox.py`、`priv.py`、`msgtypes.py` 等。
 
-> `scripts/` 不是废弃目录：`pipeline.py`、`life.py`、`manager.py`、
+> `scripts/` 不是废弃目录：`life.py`、`manager.py`、
 > `dispatch.py`、`delegation.py` 等旧库仍有现役引用（迁移债）。删前必须
 > `grep` 全仓引用；不要把"看起来旧"当"可以删"。
 

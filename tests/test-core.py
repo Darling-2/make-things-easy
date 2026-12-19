@@ -290,12 +290,12 @@ def test_frozen() -> None:
     # 执行者在 worktree 里根本建不出这个文件，验证永远不过，白烧三轮返工。
     check(".git/hooks/* 被拦（点开头不能丢）", hit(".git/hooks/pre-commit"))
     check("./.git/hooks/* 也被拦", hit("./.git/hooks/pre-commit"))
-    check("pipeline.frozen_hit 同样拦得住（两条线一个口径）",
-          bool(load("pl-frozen", STACK / "scripts" / "pipeline.py")
-               .frozen_hit([".git/hooks/pre-commit"])))
-    check("pipeline 也拦得住带 ./ 的写法",
-          bool(load("pl-frozen2", STACK / "scripts" / "pipeline.py")
-               .frozen_hit(["./.git/hooks/pre-commit"])))
+    sys.path.insert(0, str(STACK / "src"))
+    from agent_stack.flow import workspace as _WS
+    check("workspace.frozen_hit 同样拦得住（两条线一个口径）",
+          bool(_WS.frozen_hit([".git/hooks/pre-commit"])))
+    check("workspace 也拦得住带 ./ 的写法",
+          bool(_WS.frozen_hit(["./.git/hooks/pre-commit"])))
     # 正常可改路径不能误伤
     check("scripts/life.py 不拦", not hit("scripts/life.py"))
     check("docs/ 不拦", not hit("docs/OPS-CHEATSHEET.md"))

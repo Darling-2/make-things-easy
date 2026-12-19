@@ -159,7 +159,9 @@ try:
     check("结论是 degraded", out.get("verdict") == "degraded", str(out))
     s = A.load_state()
     pend = [p for p in s.get("proposals") or [] if not p.get("used_at")]
-    check("提议入库（提议 + 可执行问题都入）", len(pend) == 2, str(s.get("proposals")))
+    check("提议入库（提议 + 可执行问题 + 内部指标提议都入，origin_kind=internal）",
+          len(pend) >= 2 and all(p.get("origin_kind") == "internal" for p in pend),
+          str(s.get("proposals")))
     check("两类都带证据/出处", all(p.get("evidence") for p in pend), str(pend))
 
     # 下一轮（不再体检）应该用这条提议当种子

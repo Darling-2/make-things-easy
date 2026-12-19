@@ -23,7 +23,7 @@
 """
 from __future__ import annotations
 
-from . import clock, event, exec, process, session, state   # noqa: F401
+from . import clock, event, exec, obslog, process, session, state   # noqa: F401
 from .clock import ClockPort, FakeClock, SystemClock      # noqa: F401
 from .event import EventPort, FileEvent                    # noqa: F401
 from .exec import ExecPort, ExecResult, SubprocessExec      # noqa: F401

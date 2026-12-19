@@ -53,6 +53,7 @@ from pathlib import Path
 from agent_stack.contracts import Origin, TopicPhase, WorkstreamState
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import obslog as OBS
 from agent_stack.ports import process as PPROC
 from agent_stack.ports.state import JsonState
 from agent_stack.runtime.paths import home, life_dir
@@ -1519,6 +1520,9 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                 st["last_retry_topic"] = rt["topic"]
                 st["last_retry_kind"] = rt.get("kind", "auto_retry")
                 _save(st)
+                OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                              kind="retrial", topic=str(rt.get("topic") or ""))
+                OBS.counter("autonomy_ticks", {"kind": "retrial"})
                 return rt
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动重试坏了不该拖死整条自主线，下一轮再来）
             log(f"  ! 自动重试失败：{type(exc).__name__}: {exc}")
@@ -1557,6 +1561,11 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                 st["last_result"] = f"{sp['proposed']} 条战略提案"
                 st["count_today"] = int(st.get("count_today") or 0) + 1
                 _save(st)
+                OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                              kind="strategy", proposals=int(sp["proposed"]))
+                OBS.counter("autonomy_ticks", {"kind": "strategy"})
+                OBS.counter("autonomy_proposals", {"kind": "strategy"},
+                            value=int(sp["proposed"]))
                 return {"kind": "strategy", **sp}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（提案坏了继续探索）
             log(f"  ! 战略提案失败：{type(exc).__name__}: {exc}")
@@ -1620,6 +1629,21 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         elif kind == "explorer":
             st["explorer_count_today"] = int(st.get("explorer_count_today") or 0) + 1
         _save(st)
+        # 结构化 tick 结果（obslog）：提议数/topic 是聚合面，提议原文不进日志。
+        _proposals = out.get("proposals")
+        OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                      level=OBS.WARNING if out.get("error") else OBS.INFO,
+                      kind=kind, topic=str(out.get("topic") or ""),
+                      proposals=(len(_proposals)
+                                 if isinstance(_proposals, list)
+                                 else _proposals),
+                      error=bool(out.get("error")))
+        OBS.counter("autonomy_ticks", {"kind": kind})
+        _n_proposals = (len(_proposals) if isinstance(_proposals, list)
+                        else _proposals if isinstance(_proposals, int) else 0)
+        if _n_proposals > 0:
+            OBS.counter("autonomy_proposals", {"kind": kind},
+                        value=_n_proposals)
         return out
 
 

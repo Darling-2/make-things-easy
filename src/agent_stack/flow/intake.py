@@ -27,6 +27,7 @@ from agent_stack.contracts import (
     PausedBy, Topic, TopicPhase, WorkstreamState)
 from agent_stack.limits import intake_admission, unit_budget
 from agent_stack.ports import clock as CLOCK
+from agent_stack.ports import obslog as OBS
 from agent_stack.store.topic import (
     TopicStore, parse_ts, resolve_topic_name, slug, tag_for)
 
@@ -178,14 +179,28 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
     cur = store.load(tname) if store.exists(tname) else None
     # 判别用 unit_id，**不是 unit_kind**（dataclass 默认值陷阱）。
     if cur is not None and not str(cur.unit_id or "").strip():
+        OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
+                      level=OBS.WARNING,
+                      topic=tname, origin=str(origin),
+                      reason="legacy_ledger_collision")
+        OBS.counter("intake_rejected", {"reason": "legacy_ledger_collision"})
         raise ValueError(
             f"目标名 {tname} 撞上非容器的旧账（旧系统已退役，旧账在"
             " ~/topics-archive/）：换名字或先归档清理。")
     # 新名字，或撞上的本来就是容器（幂等续提）→ 容器路径。
-    return _submit_container(
+    result = _submit_container(
         store, goal, origin=origin, submitted_by=submitted_by,
         channel=channel, note=note, name=name,
         delivery=delivery, ul=ul, log=log)
+    # 结构化受理事件（obslog）：goal 原文不进日志，只记 topic 与路由事实。
+    OBS.log_event(OBS.get_logger(__name__), "intake.accepted",
+                  topic=result.topic.name, created=result.created,
+                  origin=str(origin), priority=result.priority,
+                  preempted=len(result.preempted), source=result.source)
+    OBS.counter("intake_accepted",
+                {"origin": str(origin),
+                 "created": str(result.created).lower()})
+    return result
 
     # 经典单-topic 创建路径已随旧系统退役（2026-11-19）：上面的路由
     # 要么返回容器 IntakeResult，要么 fail-closed 抛错，不再有第三条路。

@@ -30,6 +30,7 @@ from agent_stack.flow import planner_evidence as PE
 from agent_stack.flow import planner_investigation as PI
 from agent_stack.flow import attempt_strategy as AS
 from agent_stack.limits import as_bool
+from agent_stack.ports import obslog as OBS
 from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 from agent_stack.store.quad import QuadStore
 from agent_stack.store.topic import TopicPhase, TopicStore, now
@@ -1387,6 +1388,16 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
                                  "reasons": list(verdict.get("reasons") or [])[:6]})
+    # 结构化检查判定事件（obslog）：infra 判定抬 WARNING 默认可见；
+    # reasons 原文只留账本，日志只记判定形状供聚合。
+    OBS.log_event(OBS.get_logger(__name__), "quad.check.verdict",
+                  level=OBS.WARNING if infra else OBS.INFO,
+                  topic=ctx.topic, unit_id=uid, gate=label,
+                  passed=passed, infra=infra, mode=mode,
+                  family_degraded=family_degraded)
+    OBS.counter("quad_check_verdicts",
+                {"gate": label,
+                 "verdict": "infra" if infra else "pass" if passed else "reject"})
     if infra and streak >= ctx.infra_pause_streak:
         raise QuadInfra(f"{label} checker 连续基础设施失败 {streak} 次")
     return verdict, passed, infra
@@ -4251,6 +4262,7 @@ def _ready_priority(ctx: QuadContext, ready: list[QuadUnit]) -> list[QuadUnit]:
 def _step_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     if u.control_state in {"requested", "pausing", "paused", "retired"}:
         raise QuadPauseRequested(f"Unit 被干预封锁：{u.unit_id}")
+    from_phase = u.phase
     attempt_id = uuid.uuid4().hex
     fields = {"schedule_state": ScheduleState.RUNNING.value,
               "active_attempt_id": attempt_id}
@@ -4291,6 +4303,15 @@ def _step_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                              **extra)
         ctx.store.append_event(u.unit_id, {"event": "unit.step", "phase": fresh.phase,
                                            "action": action, "why": why[:200]})
+        # 结构化阶段转移事件（obslog）：与 unit.step 账本事件同事实、
+        # 不同受众——账本给复盘，日志/计数给聚合告警。why 原文不进日志。
+        OBS.log_event(OBS.get_logger(__name__), "quad.unit.step",
+                      topic=ctx.topic, unit_id=u.unit_id,
+                      from_phase=from_phase, to_phase=fresh.phase,
+                      action=action)
+        OBS.counter("quad_unit_steps",
+                    {"from_phase": from_phase, "to_phase": fresh.phase,
+                     "action": action})
         return action, why
     finally:
         fresh = ctx.store.load(u.unit_id)
@@ -4506,8 +4527,16 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 with CAP.priority_scope(CAP.PRIORITY_UNIT):
                     return uid, _step_unit(ctx, unit), ""
             except QuadPauseRequested as exc:
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind="pause")
+                OBS.counter("quad_unit_isolated", {"kind": "pause"})
                 return uid, (FlowAction.STAY.value, str(exc)), "pause"
             except QuadBudgetExceeded as exc:
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind="budget")
+                OBS.counter("quad_unit_isolated", {"kind": "budget"})
                 return uid, (FlowAction.STAY.value, str(exc)), "budget"
             except QuadInfra as exc:
                 fresh = ctx.store.load(uid)
@@ -4517,6 +4546,10 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 ctx.store.append_event(uid, {"event": "unit.infra", "streak": streak,
                                              "why": str(exc)[:240]})
                 kind = "infra_pause" if streak >= ctx.infra_pause_streak else "infra"
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind=kind, streak=streak)
+                OBS.counter("quad_unit_isolated", {"kind": kind})
                 return uid, (FlowAction.STAY.value, str(exc)), kind
             except Exception as exc:
                 fresh = ctx.store.load(uid)
@@ -4527,6 +4560,11 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 ctx.store.append_event(uid, {"event": "unit.error",
                     "error": f"{type(exc).__name__}: {exc}", "streak": streak})
                 kind = "error_pause" if streak >= ctx.error_pause_streak else "error"
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind=kind, streak=streak,
+                              error_type=type(exc).__name__)
+                OBS.counter("quad_unit_isolated", {"kind": kind})
                 return uid, (FlowAction.STAY.value,
                              f"Unit 步骤异常：{type(exc).__name__}: {exc}"), kind
         outcomes = []

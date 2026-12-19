@@ -1522,7 +1522,7 @@ agent-stack — 多智能体系统
                            v3 流程：推进一步 / 看阶段 / 看工作流 / 交付物集中 / 读交接包
     delivery [topic|--all] 交付物集中：~/deliverables/<topic>/（--all 回填，--force 重收）
     submit "目标"          提交任务（等价 flow submit，默认 origin=human）
-    needs-human            待人工处理的事（系统判断「该你来」的清单）
+    needs-human [list|resolve|snooze|retry|recover]  待人工清单与隔离区：编号一键处置
     maintenance [--dry-run] 维护：curator / 会话库瘦身 / 供应链扫描 / worktree 回收
     supervisor             监督者状态 + 到期任务（事件驱动，替代全部定时器）
     due [status|run|force <name>]  到期维护任务（由推进器空闲时执行）
@@ -1795,84 +1795,9 @@ PY
 }
 
 cmd_needs_human() {
-  hdr "待人工处理"
-  python3 - "$HOME/life/needs-human.jsonl" <<'PY'
-import json
-import pathlib
-import sys
-from datetime import datetime
-
-p = pathlib.Path(sys.argv[1])
-rows = []
-if p.is_file():
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            rows.append(json.loads(line))
-        except Exception:  # noqa: BLE001
-            continue
-
-nowkey = datetime.now().strftime("%Y-%m-%d %H:%M")
-pending = [r for r in rows if not r.get("resolved")
-           and not (str(r.get("snooze_until") or "") > nowkey)]
-settled = len(rows) - len(pending)
-rows = pending
-
-if not rows:
-    print("  （没有未决待办）" + (f"（已处理/挂起 {settled} 件留档在案）" if settled else ""))
-    print()
-    print("  这个文件由自主循环写入：当它判断某件事该人来做")
-    print("  （需要特权 / 碰冻结区 / 需要决策），就会记一条在这里。")
-    raise SystemExit(0)
-
-now = datetime.now()
-for r in rows:
-    first = str(r.get("first_seen") or r.get("at") or "")
-    try:
-        days = (now - datetime.strptime(first[:19], "%Y-%m-%d %H:%M:%S")).days
-        age = f"等了 {days} 天" if days > 0 else "今天"
-    except Exception:  # noqa: BLE001
-        age = "—"
-    print(f"  · {str(r.get('problem') or '（未记录）')[:64]}")
-    print(f"    为什么该你来：{str(r.get('reason') or '')[:110]}")
-    print(f"    {age} · 首次 {first[:16]}")
-    print()
-
-print(f"  未决 {len(rows)} 件（已处理/挂起 {settled} 件留档在案）。"
-      f"控制台「待你处理」卡可直接标记；或处理后从 ~/life/needs-human.jsonl 移除对应行。")
-PY
-
-  # 隔离区透出（2026-11-22 深检：quarantined 容器是死端终态，恢复入口只有
-  # topic set-state/resume——不透出等于 owner 永远不知道有东西等他救）
-  python3 - "$HOME/topics" <<'PYQ'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-rows = []
-for m in root.glob("*/meta.json"):
-    try:
-        d = json.loads(m.read_text(encoding="utf-8"))
-    except Exception:
-        continue
-    if d.get("phase") == "quarantined":
-        rows.append((str(d.get("updated_at") or ""),
-                     m.parent.name,
-                     str(d.get("quarantine_reason") or "（未记录原因）")))
-rows.sort(reverse=True)
-if rows:
-    print()
-    print(f"  隔离区 quarantined：{len(rows)} 个容器停在死端——这「该你来」")
-    print("    逐个查：./bin/agent-stack topic status <名>")
-    print("    恢复：./bin/agent-stack topic set-state <名> <task> <状态>  或  topic resume <名>")
-    for upd, name, why in rows[:12]:
-        print(f"  · {upd[:16]} {name[:56]}")
-        print(f"    原因：{why[:100]}")
-    if len(rows) > 12:
-        print(f"  …另有 {len(rows) - 12} 个更早的（控制台拓扑页可见全部）")
-PYQ
+  # 人工干预闭环：编号/动作/审计的唯一实现在 flow/human_actions.py，
+  # CLI 只转发（list/resolve/snooze/retry/recover，缺省 list）。
+  python3 -m agent_stack.flow.human_actions "$@"
 }
 
 # ─────────────────────────── task ───────────────────────────
@@ -2058,7 +1983,7 @@ PY
   keys)     shift; cmd_keys "$@" ;;
   halt)     shift; cmd_halt "${1:-soft}" ;;
   resume)   cmd_resume ;;
-  needs-human|human) cmd_needs_human ;;
+  needs-human|human) shift; cmd_needs_human "$@" ;;
   tools)    cmd_tools ;;
   help|-h|--help) cmd_help ;;
   *) bad "未知命令: $1"; echo; cmd_help; exit 1 ;;

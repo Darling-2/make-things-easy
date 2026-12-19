@@ -228,6 +228,14 @@ def _minimal_system_args() -> list[str]:
     out = ["--tmpfs", "/"]
     for path in _SYSTEM_RO_PATHS:
         out += ["--ro-bind-try", path, path]
+    # 当前 Python 解释器前缀（CI 在 /opt/hostedtoolcache、venv 在任意处）：
+    # verify 命令常以 sys.executable 调用，不挂则 127。只读挂前缀本身，
+    # 不放开 /opt 全盘。
+    import sys as _sys
+    _prefix = str(Path(_sys.prefix).resolve())
+    if _prefix not in _SYSTEM_RO_PATHS and not any(
+            _prefix.startswith(sp + "/") for sp in _SYSTEM_RO_PATHS):
+        out += ["--ro-bind-try", _prefix, _prefix]
     out += [
         "--dev", "/dev", "--proc", "/proc",
         # resolv.conf 在 systemd-resolved 机器上是指向这里的符号链接；

@@ -15,19 +15,23 @@
 1. **词表拦截**：出现 sudo/su/pkexec/docker/systemctl 之类，直接判不通过。
    便宜、可读、失败原因明确。但它只是"别写这种命令"，不是边界。
 
-2. **bwrap（默认拒绝 / 最小可见）**：verify 路径（`wrap()` 与非 strict 的
-   `wrap_argv()`）不再 `--ro-bind / /` 全盘只读——那等于宿主文件系统
-   全部可读、只靠 secret mask 打补丁。改为 tmpfs 根 + 只读绑定系统必需
-   路径（/usr、/lib、/lib64、/bin、/sbin 与 /etc 必需子集）+ 工作目录 +
-   pydeps + 调用方显式给的 read_only_paths，HOME 指向 tmpfs 里的
-   /tmp/home。没被点名的宿主路径在沙箱里**不存在**，不是"存在但遮住"。
-   这一层同时挡提权动作本身（no_new_privs）。
+2. **bwrap（默认拒绝 / 最小可见）**：所有路径（verify 的 `wrap()`、
+   `wrap_argv()` 的 strict 与非 strict）都不再 `--ro-bind / /` 全盘
+   只读——那等于宿主文件系统全部可读、只靠 secret mask 打补丁。改为
+   tmpfs 根 + 只读绑定系统必需路径（/usr、/lib、/lib64、/bin、/sbin
+   与 /etc 必需子集）+ 当前 Python 前缀 + 工作目录 + pydeps + 调用方
+   显式给的 read_only_paths。没被点名的宿主路径在沙箱里**不存在**，
+   不是"存在但遮住"。这一层同时挡提权动作本身（no_new_privs）。
 
-   例外：strict Quad 路径（`wrap_argv(strict=True)` / `wrap_quad()`）
-   保留 `--ro-bind / /` + secret mask。agent 的工具链闭包（Hermes 本体、
-   profile、宿主解释器/Node 等）不在调用方枚举里，最小可见会直接让
-   agent 起不来；该路径靠 userns/cap-drop + 密钥遮罩 + profile 分区
-   收口，取舍写在 `wrap_argv` 的 docstring 里。
+   strict Quad 路径（`wrap_argv(strict=True)` / `wrap_quad()`）在此
+   之上加 userns/ipc/uts 隔离与 cap-drop，并自动挂**工具链闭包**：
+   agent CLI 二进制所在目录（及符号链接目标、venv 根、shebang
+   解释器目录）+ `AGENT_STACK_SANDBOX_RO_PATHS` 显式点名的只读
+   路径 + profile 分区（tmpfs/只读/可写文件逐个点名）。闭包解析
+   不了或点名路径不存在时**明确降级**：note 明示 + obslog
+   `sandbox.strict.degraded` 事件 + 计数，仍保持最小可见，
+   **绝不静默回退全盘只读**。strict 保留宿主 HOME 环境变量（profile
+   路径靠它解析），但 HOME 下只有被点名的子树存在。
 
 网络：`allow_network=False` 时优先 `--unshare-net`；netns 不可用时
 **不静默开网**——返回 note 明示"警告：网络未隔离"，且
@@ -58,6 +62,12 @@ REQUIRE_NETNS_ENV = "AGENT_STACK_REQUIRE_NETNS"
 
 #: 最小可见沙箱里的 HOME：tmpfs /tmp 下的空目录，宿主 HOME 不可见。
 SANDBOX_HOME = "/tmp/home"
+
+#: strict 路径额外只读挂载的显式点名清单（os.pathsep 分隔）。
+#: agent 工具链若不在二进制目录/Python 前缀/系统路径里（如 nvm 的
+#: Node、~/.local/share 里的运行时），部署方在这里点名——点名才可见，
+#: 不存在或写了根目录则明确降级（见 wrap_argv），不静默放宽。
+TOOLCHAIN_RO_ENV = "AGENT_STACK_SANDBOX_RO_PATHS"
 
 #: 最小可见时只读绑定的系统必需路径（存在才挂，--ro-bind-try）。
 #: /usr 承载 python/git/sh 本体与库；/lib*/bin/sbin 是 usrmerge 前的
@@ -183,7 +193,7 @@ def _netns_ok() -> bool:
         else:
             try:
                 probe = subprocess.run(
-                    [BWRAP, "--ro-bind", "/", "/", "--unshare-net",
+                    [BWRAP, *_minimal_system_args(), "--unshare-net",
                      "--die-with-parent", "--", "/bin/true"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     timeout=10)
@@ -261,11 +271,11 @@ def _reject_root_path(path: Path, what: str) -> None:
 def secret_mask_args() -> list[str]:
     """bwrap 参数：把敏感文件分区遮出沙箱（目录 → 空 tmpfs，文件 → /dev/null）。
 
-    只供仍挂全盘只读的路径使用（strict Quad 与 scripts/ 里的旧沙箱）：
+    只供仍挂全盘只读的旧路径使用（scripts/ 里的旧沙箱）：
     `--ro-bind / /` 默认让沙箱内能读宿主上的 API 密钥与个人信息；
     bwrap 后挂覆盖先挂，所以这些参数必须排在 `--ro-bind / /` 之后。
     只遮实际存在的路径——挂不存在的挂载点 bwrap 会直接失败。
-    最小可见路径（wrap / 非 strict wrap_argv）不需要它：没点名的
+    最小可见路径（wrap / wrap_argv 含 strict）不需要它：没点名的
     宿主路径根本不进沙箱，再挂遮罩只会凭空造出同名空目录。
     """
     from .. import config
@@ -421,8 +431,9 @@ def require_quad_sandbox() -> None:
         return
     try:
         probe = subprocess.run(
-            [BWRAP, "--ro-bind", "/", "/", "--unshare-user", "--unshare-pid",
-             "--cap-drop", "ALL", "--die-with-parent", "--", "/bin/true"],
+            [BWRAP, *_minimal_system_args(), "--unshare-user",
+             "--unshare-pid", "--cap-drop", "ALL",
+             "--die-with-parent", "--", "/bin/true"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         raise SandboxUnavailable(
@@ -434,27 +445,149 @@ def require_quad_sandbox() -> None:
     _USERNS_OK = True
 
 
+def _covered_by_system_ro(path: str) -> bool:
+    return any(path == sp or path.startswith(sp + "/")
+               for sp in _SYSTEM_RO_PATHS)
+
+
+def _closure_dirs(exe: Path) -> list[Path]:
+    """一个可执行文件的工具链闭包目录（只读挂载候选）。
+
+    - 二进制所在目录（按调用路径与符号链接目标各一份：`~/.local/bin/
+      hermes` → 真身在别处时两边都要在，链接才解析得了）；
+    - venv 根：目标在 `<venv>/bin/` 且 `<venv>/pyvenv.cfg` 存在时挂
+      整个 venv（只挂 bin 会让解释器找不到 lib）；
+    - Node 布局：`<prefix>/bin/node` 旁有 `<prefix>/lib/node_modules`
+      时补挂 lib；
+    - shebang 解释器目录：脚本首行 `#!/path/to/interp`（`/usr/bin/env`
+      形式靠 PATH 里的系统路径，不额外挂）。
+    系统必需路径已覆盖的目录不重复挂；根目录永不挂。
+    """
+    out: list[Path] = []
+
+    def _add(p: Path) -> None:
+        s = str(p)
+        if s == "/" or _covered_by_system_ro(s):
+            return
+        if p not in out:
+            out.append(p)
+
+    candidates = [exe]
+    try:
+        resolved = exe.resolve()
+    except OSError:  # noqa: swallow（解析失败只用调用路径本身的目录）
+        resolved = exe
+    if resolved != exe:
+        candidates.append(resolved)
+    for cand in candidates:
+        _add(cand.parent)
+        prefix = cand.parent.parent
+        if cand.parent.name in ("bin", "sbin"):
+            if (prefix / "pyvenv.cfg").is_file():
+                _add(prefix)
+            if (prefix / "lib" / "node_modules").is_dir():
+                _add(prefix / "lib")
+    try:
+        with open(resolved, "rb") as fh:
+            head = fh.readline(256).decode("utf-8", "replace")
+    except OSError:  # noqa: swallow（二进制读不了就没有 shebang 可解析）
+        head = ""
+    if head.startswith("#!"):
+        interp = head[2:].strip().split()
+        if interp and interp[0].startswith("/") \
+                and Path(interp[0]).name != "env":
+            _add(Path(interp[0]).parent)
+    return out
+
+
+def _toolchain_closure(argv: list[str], wd: Path,
+                       ) -> tuple[list[Path], list[str]]:
+    """strict 路径的工具链闭包 + 降级警告。
+
+    闭包 = argv[0] 的二进制目录闭包（见 `_closure_dirs`）+
+    `TOOLCHAIN_RO_ENV` 显式点名的只读路径。解析不了/不存在/点名
+    根目录都不放宽可见性：跳过该项并记一条降级警告，由调用方
+    进 note 与 obslog 事件——agent 可能因此起不来，但失败是显式
+    的，绝不静默回退全盘只读。
+    """
+    warnings: list[str] = []
+    paths: list[Path] = []
+    raw0 = str(argv[0]) if argv else ""
+    exe: Path | None = None
+    if "/" in raw0:
+        cand = Path(raw0).expanduser()
+        if not cand.is_absolute():
+            cand = wd / cand
+        if cand.exists():
+            exe = cand
+        else:
+            warnings.append(f"agent 可执行文件不存在：{raw0}，未挂其工具链目录")
+    elif raw0:
+        found = shutil.which(raw0)
+        if found:
+            exe = Path(found)
+        else:
+            warnings.append(
+                f"agent 可执行文件不在 PATH：{raw0}，未挂其工具链目录")
+    if exe is not None:
+        paths += _closure_dirs(exe)
+    for entry in (os.environ.get(TOOLCHAIN_RO_ENV) or "").split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        p = Path(entry).expanduser()
+        if str(p) == "/":
+            warnings.append(f"{TOOLCHAIN_RO_ENV} 点名根目录被拒绝：{entry}")
+        elif not p.exists():
+            warnings.append(f"{TOOLCHAIN_RO_ENV} 点名路径不存在：{entry}")
+        elif not _covered_by_system_ro(str(p)):
+            paths.append(p)
+    # 去重 + 被已挂目录覆盖的不重复挂（后挂覆盖先挂，同内容无意义）。
+    deduped: list[Path] = []
+    for p in paths:
+        s = str(p)
+        if any(s == str(q) or s.startswith(str(q) + "/") for q in deduped):
+            continue
+        deduped.append(p)
+    return deduped, warnings
+
+
+def _emit_strict_degraded(warnings: list[str]) -> None:
+    """strict 降级留痕：结构化事件 + 计数（WARNING 级默认可见）。"""
+    from ..ports import obslog
+    obslog.log_event(obslog.get_logger(__name__), "sandbox.strict.degraded",
+                     level=obslog.WARNING, reasons=warnings,
+                     fallback="minimal-visibility")
+    obslog.counter("sandbox_strict_degraded")
+
+
 def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
               read_only_paths: tuple[Path, ...] = (),
               writable_files: tuple[Path, ...] = (),
               tmpfs_paths: tuple[Path, ...] = (),
+              toolchain_paths: tuple[Path, ...] = (),
               strict: bool = False, writable_pydeps: bool = False,
               allow_network: bool = True,
               ) -> tuple[list[str], str]:
-    """Wrap a process argv; strict mode adds userns/cap-drop and never degrades.
+    """Wrap a process argv in the default-deny minimal-visibility sandbox.
 
-    可见性取舍：
-      - **非 strict** 与 verify 路径一样最小可见（tmpfs 根 + 系统必需
-        路径 + wd/pydeps/read_only_paths/writable_files/tmpfs_paths，
-        HOME=/tmp/home）。可执行文件与它的工具链必须在这些路径里，
-        否则调用方用 read_only_paths 点名——这是默认拒绝的本意。
-      - **strict（Quad agent）保留 `--ro-bind / /` + secret mask**：
-        agent 进程的闭包（Hermes 本体与 profile、宿主解释器/Node、
-        ~/.local 工具链）不在调用方枚举里，最小可见会让 agent 直接
-        起不来，且逐个枚举闭包随宿主安装方式漂移、不可靠。该路径的
-        边界是 userns/cap-drop + 密钥遮罩 + profile 分区（tmpfs/
-        只读/可写文件逐个点名），不是文件系统不可见——这是已知且
-        显式的弱于 verify 路径之处，不假装等价。
+    可见性（strict 与非 strict 同一地基）：tmpfs 根 + 系统必需路径 +
+    当前 Python 前缀 + wd/pydeps/read_only_paths/writable_files/
+    tmpfs_paths。没被点名的宿主路径不存在，不靠 secret mask 打补丁。
+
+    strict（Quad agent）额外：
+      - userns/ipc/uts 隔离 + cap-drop，且 bwrap/userns 不可用时
+        fail-closed（`require_quad_sandbox`），从不无隔离降级；
+      - 自动挂工具链闭包（argv[0] 二进制目录/符号链接目标/venv 根/
+        shebang 解释器 + `TOOLCHAIN_RO_ENV` 点名路径 +
+        `toolchain_paths`），挂载排在 tmpfs_paths 之前，profile 的
+        tmpfs/可写文件仍能覆盖其上；
+      - 闭包解析不了、点名路径不存在/为根目录时明确降级：note 明示
+        + obslog `sandbox.strict.degraded` 事件，仍最小可见，
+        绝不静默回退 `--ro-bind / /` 全盘只读；
+      - 保留宿主 HOME 环境变量（agent profile 路径靠它解析），但
+        HOME 下只有被点名的子树存在；HOME 未设置时指向 /tmp/home。
+    非 strict 的 HOME 指向 tmpfs 里的 /tmp/home，宿主 HOME 不可见。
     """
     if not argv:
         raise ValueError("argv 不能为空")
@@ -474,10 +607,9 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     if not BWRAP:
         _net_args, net_warn = _network_args(allow_network)
         return [str(x) for x in argv], _note("未安装 bwrap，命令未隔离", net_warn)
-    if not strict:
-        _reject_root_path(wd, "wd")
-        for path in (*read_only_paths, *tmpfs_paths):
-            _reject_root_path(Path(path), "read_only_paths/tmpfs_paths")
+    _reject_root_path(wd, "wd")
+    for path in (*read_only_paths, *tmpfs_paths, *toolchain_paths):
+        _reject_root_path(Path(path), "read_only/tmpfs/toolchain_paths")
     net_args, net_warn = _network_args(allow_network)
 
     pydeps = Path.home() / "life" / "pydeps"
@@ -489,26 +621,38 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     elif not pydeps.exists():
         pydeps = None
 
+    warnings: list[str] = []
+    closure: list[Path] = []
     if strict:
-        out = [
-            BWRAP,
-            "--ro-bind", "/", "/",
-            "--dev", "/dev", "--proc", "/proc",
-            "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
-            "--tmpfs", "/tmp",
-            "--unshare-pid", "--new-session", "--die-with-parent",
-            "--setenv", SANDBOXED_ENV, "1",
-            "--chdir", str(wd),
-            "--unshare-user", "--unshare-ipc", "--unshare-uts",
-            "--cap-drop", "ALL",
-        ]
+        closure, warnings = _toolchain_closure([str(x) for x in argv], wd)
+        for path in toolchain_paths:
+            raw = Path(path).expanduser()
+            if not raw.exists():
+                warnings.append(f"工具链路径不存在：{raw}")
+            elif not _covered_by_system_ro(str(raw)) \
+                    and raw not in closure:
+                closure.append(raw)
+
+    out = [BWRAP, *_minimal_system_args(),
+           "--unshare-pid", "--new-session", "--die-with-parent",
+           "--setenv", SANDBOXED_ENV, "1",
+           "--chdir", str(wd)]
+    if strict:
+        out += ["--unshare-user", "--unshare-ipc", "--unshare-uts",
+                "--cap-drop", "ALL"]
+        if not os.environ.get("HOME"):
+            out += ["--setenv", "HOME", SANDBOX_HOME]
+        elif os.environ["HOME"] != "/":
+            # HOME 目录本身要在沙箱里存在（profile 等子树挂在它下面）；
+            # 目录是空的 tmpfs 节点，宿主 HOME 内容不因此可见。
+            out += ["--dir", os.environ["HOME"]]
     else:
-        out = [BWRAP, *_minimal_system_args(),
-               "--unshare-pid", "--new-session", "--die-with-parent",
-               "--setenv", SANDBOXED_ENV, "1",
-               "--setenv", "HOME", SANDBOX_HOME,
-               "--chdir", str(wd)]
+        out += ["--setenv", "HOME", SANDBOX_HOME]
     out += net_args
+    # 工具链闭包先挂：tmpfs_paths（如 profile）与可写文件后挂覆盖，
+    # 否则只读的 installs 会把 leases tmpfs 盖回去。
+    for path in closure:
+        out += ["--ro-bind", str(path), str(path)]
     for path in tmpfs_paths:
         raw = Path(path).expanduser()
         if not raw.is_dir():
@@ -529,17 +673,27 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         if raw.is_symlink() or not raw.is_file():
             raise SandboxUnavailable(f"Quad 可写文件不是普通文件：{raw}")
         out += ["--bind", str(raw.resolve()), str(raw)]
-    if strict:
-        # 全盘只读才需要密钥遮罩；最小可见下密钥路径不存在。
-        out += secret_mask_args()
-    else:
-        out += ["--remount-ro", "/"]
+    # 最小可见下密钥路径根本不存在，不需要 secret mask；根收口只读。
+    out += ["--remount-ro", "/"]
     out += [str(x) for x in argv]
+    if strict:
+        note = "bwrap 已隔离（strict 最小可见）"
+        if warnings:
+            _emit_strict_degraded(warnings)
+            note += ("（降级：" + "；".join(warnings)
+                     + "；仍最小可见，未回退全盘）")
+        return out, _note(note, net_warn)
     return out, _note("bwrap 已隔离", net_warn)
 
 
 def wrap_quad(argv: list[str], wd: Path, *, profile: str) -> tuple[list[str], str]:
-    """Keep the host read-only while persisting Hermes state and isolating runtime files."""
+    """Strict minimal-visibility Quad sandbox for a Hermes profile.
+
+    可见面只有：系统必需路径 + Python 前缀 + agent 二进制工具链闭包 +
+    Hermes installs（只读，leases tmpfs 与锁文件覆盖其上）+ 本 profile
+    分区（运行时 tmpfs、配置只读、state.db 等可写文件）+ workspace
+    （.git 只读）。宿主其余路径（含其他 profile、~/.ssh）不存在。
+    """
     profile_path = Path(str(profile))
     if profile_path.is_absolute() or len(profile_path.parts) != 1 or profile in {".", ".."}:
         raise SandboxUnavailable(f"Quad 隔离不可用：非法 profile 名：{profile!r}")
@@ -580,6 +734,10 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str) -> tuple[list[str], st
     git = Path(wd) / ".git"
     if git.exists():
         ro = (git, *ro)
+    # Hermes 运行时本体在 installs 下（pm-runtime/environments），
+    # 作为工具链闭包只读挂入；leases tmpfs 与锁的可写绑定后挂覆盖。
+    installs = home / ".hermes" / "installs"
+    toolchain = (installs,) if installs.is_dir() else ()
     return wrap_argv(argv, wd, read_only_paths=ro, writable_files=writable,
-                     tmpfs_paths=(pdir, *leases), strict=True,
-                     writable_pydeps=False)
+                     tmpfs_paths=(pdir, *leases), toolchain_paths=toolchain,
+                     strict=True, writable_pydeps=False)

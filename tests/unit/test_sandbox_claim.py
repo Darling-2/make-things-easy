@@ -72,7 +72,7 @@ def _mounts(argv, flag):
 
 
 class MinimalVisibilityTests(unittest.TestCase):
-    """默认拒绝：verify / 非 strict 不再全盘只读，netns 降级不静默。
+    """默认拒绝：verify / strict / 非 strict 都不全盘只读，降级不静默。
 
     以 argv 构造断言为主（bwrap 在部分主机不可用）；最后一项在
     bwrap 真能建命名空间时做真实执行核验。
@@ -164,15 +164,78 @@ class MinimalVisibilityTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("HOME") + 1], SB.SANDBOX_HOME)
         self.assertIn("网络未隔离", note)
 
-    def test_wrap_argv_strict_keeps_host_read_only(self):
-        # strict Quad 的显式取舍：agent 工具链闭包不可枚举，保留全盘
-        # 只读 + 密钥遮罩（见 wrap_argv docstring），不假装最小可见。
+    def test_wrap_argv_strict_is_minimal_not_full_host(self):
+        # strict Quad 同样默认拒绝最小可见：无全盘只读、无 secret mask，
+        # 叠加 userns/cap-drop；/bin/true 在系统路径内无降级。
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
-                patch.object(SB, "_USERNS_OK", True):
+                patch.object(SB, "_USERNS_OK", True), \
+                patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}):
             argv, note = SB.wrap_argv(["/bin/true"], self.wd, strict=True)
-        self.assertIn(("/", "/"), _mounts(argv, "--ro-bind"))
-        self.assertIn("--cap-drop", argv)
-        self.assertEqual(note, "bwrap 已隔离")
+        for flag in ("--ro-bind", "--bind", "--ro-bind-try"):
+            self.assertNotIn(("/", "/"), _mounts(argv, flag), flag)
+        self.assertEqual(argv[argv.index("--tmpfs") + 1], "/")
+        for flag in ("--unshare-user", "--unshare-ipc", "--unshare-uts",
+                     "--cap-drop"):
+            self.assertIn(flag, argv)
+        self.assertIn(("/",), [(argv[i + 1],) for i, a in enumerate(argv)
+                                if a == "--remount-ro"])
+        self.assertEqual(note, "bwrap 已隔离（strict 最小可见）")
+
+    def test_strict_mounts_toolchain_closure(self):
+        # agent 二进制目录 + 符号链接目标目录 + venv 根都进闭包只读挂载。
+        venv = Path(self._tmp.name) / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+        exe = venv / "bin" / "myagent"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        exe.chmod(0o755)
+        linkbin = Path(self._tmp.name) / "linkbin"
+        linkbin.mkdir()
+        (linkbin / "myagent").symlink_to(exe)
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True), \
+                patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}):
+            argv, note = SB.wrap_argv([str(linkbin / "myagent")], self.wd,
+                                      strict=True)
+        ro = _mounts(argv, "--ro-bind")
+        self.assertIn((str(linkbin), str(linkbin)), ro)
+        self.assertIn((str(venv / "bin"), str(venv / "bin")), ro)
+        self.assertIn((str(venv), str(venv)), ro)
+        self.assertNotIn("降级", note)
+
+    def test_strict_unresolvable_agent_degrades_explicitly(self):
+        # 负向：闭包解析不了 → note 明示降级 + obslog 事件 + 计数，
+        # 且仍然最小可见（不回退全盘）。
+        from agent_stack.ports import obslog
+        before = obslog.counters().get(
+            "agent_stack_sandbox_strict_degraded_total", 0)
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True), \
+                patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}):
+            argv, note = SB.wrap_argv(["no-such-agent-xyz"], self.wd,
+                                      strict=True)
+        self.assertIn("降级", note)
+        self.assertIn("未回退全盘", note)
+        for flag in ("--ro-bind", "--bind", "--ro-bind-try"):
+            self.assertNotIn(("/", "/"), _mounts(argv, flag), flag)
+        after = obslog.counters().get(
+            "agent_stack_sandbox_strict_degraded_total", 0)
+        self.assertEqual(after, before + 1)
+
+    def test_strict_env_ro_paths_named_only(self):
+        # 显式点名路径挂入；点名根目录/不存在路径拒绝并降级明示。
+        extra = Path(self._tmp.name) / "runtime"
+        extra.mkdir()
+        env_val = os.pathsep.join(
+            ["/", str(Path(self._tmp.name) / "missing"), str(extra)])
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True), \
+                patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: env_val}):
+            argv, note = SB.wrap_argv(["/bin/true"], self.wd, strict=True)
+        self.assertIn((str(extra), str(extra)), _mounts(argv, "--ro-bind"))
+        self.assertNotIn(("/", "/"), _mounts(argv, "--ro-bind"))
+        self.assertIn("降级", note)
+        self.assertIn("根目录被拒绝", note)
 
     @unittest.skipUnless(SB.BWRAP, "bwrap 未安装（非目标机）")
     def test_real_minimal_execution(self):

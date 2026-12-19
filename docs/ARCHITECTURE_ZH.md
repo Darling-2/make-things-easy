@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（99 个，[A14] 会核对这张表）
+### 14.1 单测清单（100 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -193,6 +193,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
 | `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |
 | `test_autonomy.py` | 自主探索驱动器：该跑时真跑、不该跑时真停 |
+| `test_autonomy_roles.py` | 自主双角色：探索者向外研究管线、管理者向内指标提议、去重与降级 |
 | `test_b1_negative.py` | B1 独立负向：攻击契约与黑板 |
 | `test_backup_snapshot.py` | state.db 在线快照可打开 |
 | `test_blackboard.py` | 黑板：零模型、真 kill-9 崩溃矩阵 |

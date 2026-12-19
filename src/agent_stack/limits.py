@@ -153,7 +153,11 @@ RANGE = {
     # 自主探索驱动器（flow/autonomy.py）。这几条以前不存在：v3 的自主线
     # 只有"有人 submit 一条 origin=autonomous 的 topic"才会动，等于没有自主。
     "autonomy.interval_s": (300, 86400),
+    "autonomy.explorer_every_s": (300, 86400),
     "autonomy.manager_every_s": (1800, 604800),
+    "autonomy.explorer_max_per_day": (0, 200),
+    "autonomy.manager_max_per_day": (0, 200),
+    "autonomy.explorer_fetch_budget": (0, 100),
     "autonomy.max_per_day": (0, 200),
     "autonomy.idle_grace_s": (0, 86400),
     "autonomy.discovery_rounds": (1, 6),
@@ -194,9 +198,19 @@ LABELS: dict[str, dict] = {
     "autonomy.interval_s": {"label": "两轮探索的间隔", "unit": "秒", "group": "自主探索",
                             "help": "一次探索会起 2~3 个会话（探索/检查）。"
                                     "太勤会挤占主线额度，太懒则系统不进化。"},
+    "autonomy.explorer_every_s": {"label": "探索者外部研究间隔", "unit": "秒", "group": "自主探索",
+                                  "help": "探索者向外：按能力缺口上网查 GitHub/论文/文档，"
+                                          "与自身对比产出 adopt/adapt/reject 提议。"},
     "autonomy.manager_every_s": {"label": "管理者体检间隔", "unit": "秒", "group": "自主探索",
-                                 "help": "管理者只读地检查流程/设备/架构，产出提议。"
-                                         "提议不会直接立项，必须经探索者与检查者。"},
+                                 "help": "管理者向内：读自身指标与流程/设备/架构，产出内部提议。"
+                                         "提议不会直接立项，必须经检查者与 Quad intake。"},
+    "autonomy.explorer_max_per_day": {"label": "探索者每天轮次上限", "unit": "次/天", "group": "自主探索",
+                                      "help": "0 = 不限量。与管理者配额分开，互不挤占。"},
+    "autonomy.manager_max_per_day": {"label": "管理者每天轮次上限", "unit": "次/天", "group": "自主探索",
+                                     "help": "0 = 不限量。与探索者配额分开，互不挤占。"},
+    "autonomy.explorer_fetch_budget": {"label": "探索者每轮取数配额", "unit": "次", "group": "自主探索",
+                                       "help": "每轮外部研究最多发几次源请求（限速+缓存另计）。"
+                                               "高强度但有界。"},
     "autonomy.max_per_day": {"label": "每天自主立项上限", "unit": "次/天", "group": "自主探索",
                              "help": "0 = 不限量（仍受间隔与空闲判据约束）。"},
     "autonomy.idle_grace_s": {"label": "主线空闲多久才自主", "unit": "秒", "group": "自主探索",
@@ -502,7 +516,9 @@ PRESETS: dict[str, dict] = {
             # 自主探索：不限量档 = 10 分钟一轮、体检每小时一次、每天不封顶。
             # 仍然受"主线空闲"约束——那不是额度，是优先级。
             "autonomy.enabled": True, "autonomy.interval_s": 600,
-            "autonomy.manager_every_s": 3600, "autonomy.max_per_day": 0,
+            "autonomy.explorer_every_s": 600, "autonomy.manager_every_s": 3600,
+            "autonomy.explorer_max_per_day": 0, "autonomy.manager_max_per_day": 0,
+            "autonomy.explorer_fetch_budget": 12, "autonomy.max_per_day": 0,
             "autonomy.idle_grace_s": 300, "autonomy.discovery_rounds": 4,
             "autonomy.auto_retry": True, "autonomy.auto_retry_max": 2,
             "autonomy.auto_retry_cooldown_s": 600, "autonomy.lessons": True,
@@ -565,7 +581,9 @@ PRESETS: dict[str, dict] = {
             "flow.handoff_compress_limit": 2,
             "external.submit_enabled": True, "external.submit_per_day": 0,
             "autonomy.enabled": True, "autonomy.interval_s": 3600,
-            "autonomy.manager_every_s": 21600, "autonomy.max_per_day": 12,
+            "autonomy.explorer_every_s": 3600, "autonomy.manager_every_s": 21600,
+            "autonomy.explorer_max_per_day": 12, "autonomy.manager_max_per_day": 4,
+            "autonomy.explorer_fetch_budget": 6, "autonomy.max_per_day": 12,
             "autonomy.idle_grace_s": 600, "autonomy.discovery_rounds": 2,
             "autonomy.auto_retry": True, "autonomy.auto_retry_max": 1,
             "autonomy.auto_retry_cooldown_s": 1800, "autonomy.lessons": True,
@@ -630,7 +648,9 @@ PRESETS: dict[str, dict] = {
             # 的路径。关掉是明确的省额度动作，不是把间隔调长——调长仍然会在
             # 你专心用机器的时候突然起三个会话。
             "autonomy.enabled": False, "autonomy.interval_s": 7200,
-            "autonomy.manager_every_s": 86400, "autonomy.max_per_day": 3,
+            "autonomy.explorer_every_s": 86400, "autonomy.manager_every_s": 86400,
+            "autonomy.explorer_max_per_day": 1, "autonomy.manager_max_per_day": 1,
+            "autonomy.explorer_fetch_budget": 2, "autonomy.max_per_day": 3,
             "autonomy.idle_grace_s": 1800, "autonomy.discovery_rounds": 1,
             "autonomy.auto_retry": False, "autonomy.auto_retry_max": 1,
             "autonomy.auto_retry_cooldown_s": 3600, "autonomy.lessons": False,
@@ -698,7 +718,9 @@ SAFE_FALLBACK: dict[str, object] = {
     # 放在 SAFE_FALLBACK 里不只是"兜底"——它同时是 `apply_preset` 的合法
     # 顶层段清单（`test-limits.py` 断言预设不许新增未知段）。缺了它，
     # 三档预设写 `autonomy.*` 就会被判成"往面板里塞野键"。
-    "autonomy": {"enabled": True, "interval_s": 3600, "manager_every_s": 21600,
+    "autonomy": {"enabled": True, "interval_s": 3600, "explorer_every_s": 3600,
+                 "manager_every_s": 21600, "explorer_max_per_day": 12,
+                 "manager_max_per_day": 4, "explorer_fetch_budget": 6,
                  "max_per_day": 12, "idle_grace_s": 600,
                  "discovery_rounds": 2, "auto_retry": True,
                  "auto_retry_max": 1, "auto_retry_cooldown_s": 1800,

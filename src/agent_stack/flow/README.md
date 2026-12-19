@@ -51,6 +51,7 @@
 | `task_brief.py` | 任务书生命周期（`brief.json` / `BRIEF.md`）：确定性构建、幂等落盘、读取 |
 | `engine_router.py` | Quad / legacy 路由 |
 | `roles.py` | 可派角色注册表 |
+| `autonomy.py` / `autonomy_roles.py` | 自主双角色：探索者向外（外部研究→adopt/adapt/reject 提议）、管理者向内（内部指标→改进提议），统一队列经 Quad intake |
 | `slots.py` / `budget.py` | 槽位、预算账本 |
 | `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交 |
 | `cancel_queue.py` | 取消子树持久队列 |

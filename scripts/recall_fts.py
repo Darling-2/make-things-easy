@@ -13,7 +13,7 @@
   · `messages_fts_trigram`  trigram（中文，**要求查询串 ≥3 个字**）
 
 所以这里不重新造分词器，只做三件事：
-1. 跨 **所有 profile** 的库查（pipeline 的执行者跑在 `worker` profile 下，
+1. 跨 **所有 profile** 的库查（任务线执行者跑在 `worker` profile 下，
    主库 `state.db` 里根本没有那段对话——实测 check_drift 的 71 条命中全在
    `profiles/worker/state.db`）。
 2. 中英文分别走对应的索引；中文按 3 字滑窗切。

@@ -26,7 +26,10 @@
       "api_key_env": "AGENT_API_KEY",
       "tools": "none",
       "max_steps": 8,
-      "timeout_s": 600
+      "timeout_s": 600,
+      "opts": {
+        "mcp": true
+      }
     },
     "shell-with-agent": {
       "type": "shell",
@@ -36,6 +39,63 @@
     "shell-api-only": {
       "type": "shell",
       "api": "api-model"
+    },
+    "claude": {
+      "type": "cli",
+      "capabilities": [
+        "code",
+        "write",
+        "search",
+        "tools"
+      ]
+    },
+    "codex": {
+      "type": "cli",
+      "capabilities": [
+        "code",
+        "write",
+        "search",
+        "tools"
+      ]
+    },
+    "magpie": {
+      "type": "api",
+      "mode": "openai",
+      "endpoint": "http://127.0.0.1:3425/v1/chat/completions",
+      "model": "",
+      "api_key_env": "MAGPIE_API_KEY",
+      "tools": "none",
+      "max_steps": 8,
+      "timeout_s": 600,
+      "opts": {
+        "mcp": true
+      }
+    },
+    "litellm": {
+      "type": "api",
+      "mode": "openai",
+      "endpoint": "http://127.0.0.1:4000/v1/chat/completions",
+      "model": "",
+      "api_key_env": "LITELLM_API_KEY",
+      "tools": "none",
+      "max_steps": 8,
+      "timeout_s": 600,
+      "opts": {
+        "mcp": true
+      }
+    }
+  },
+  "mcp_servers": {
+    "filesystem": {
+      "enabled": false,
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "."
+      ],
+      "env": {},
+      "timeout_s": 30
     }
   }
 }

@@ -14,7 +14,7 @@ flowchart LR
   I --> W[Topic 工作区]
   F[agent-flow.service\n单一执行循环] --> R[Engine Router]
   R --> Q[Quad Runner]
-  R --> L[旧流程 Runner\n仅兼容存量 Topic]
+  R --> L[legacy Topic\n明确拒绝已退役]
   Q <--> T
   Q --> X[角色会话适配器]
   X --> MR[模型 Router / Gateway]
@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（112 个，[A14] 会核对这张表）
+### 14.1 单测清单（103 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -193,12 +193,10 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
 | `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |
 | `test_autonomy.py` | 自主探索驱动器：该跑时真跑、不该跑时真停 |
+| `test_autonomy_roles.py` | 自主双角色：探索者向外研究管线、管理者向内指标提议、去重与降级 |
 | `test_b1_negative.py` | B1 独立负向：攻击契约与黑板 |
-| `test_b2_negative.py` | B2 独立负向：攻击已落地机制，零模型调用 |
-| `test_b3_negative.py` | B3 独立负向：升级/微修/预算 |
 | `test_backup_snapshot.py` | state.db 在线快照可打开 |
 | `test_blackboard.py` | 黑板：零模型、真 kill-9 崩溃矩阵 |
-| `test_budget.py` | 预算账本三态边界与整树聚合 |
 | `test_budget_active.py` | budget active 真口径 |
 | `test_cancel_queue.py` | cancel-subtree 持久队列 |
 | `test_checker_readonly.py` | 检查者复核会话只读且换人仍只读 |
@@ -208,22 +206,15 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |
 | `test_delivery_completeness.py` | 缺件/哈希失败/无 sha/空包/链接逃逸/父目录 TOCTOU/旧清单 unknown 与 partial 回执降级 |
 | `test_diagnostics.py` | 体检四态/证据/remedy、坏账本与依赖环、交付哈希、追踪合并、只读 |
-| `test_container_intervention.py` | 容器人工介入：打回/拒绝/留痕 |
-| `test_content_truth.py` | 内容真实性合同 |
 | `test_daily_digest.py` | 每日摘要 dead-man switch |
-| `test_delivery_chain.py` | 交付链观测：静默跳过事件化 |
-| `test_delivery_close.py` | 叶树成果回收 + 验证证据 + 关单收口 |
 | `test_delivery_dispatch.py` | 回执收口/投递/退避/重投 |
 | `test_delivery_outbox.py` | 回执箱幂等/租约更新/退避/确认/清理 |
 | `test_depgraph.py` | 依赖图三种形状 |
-| `test_depth3_bench.py` | depth≥3 确定性回放 |
-| `test_depth_gate.py` | 树深闸与具象化保险带（max_depth=0=动态口径，测试注入拍板值） |
 | `test_due_dispatch.py` | 到期维护派发形状 |
 | `test_dynamic_route.py` | 检查者动态路由留痕 |
 | `test_engine.py` | 引擎判定与跨引擎租约 |
 | `test_escalation.py` | 升级闭环七函数 |
 | `test_eval_paper.py` | paper 评测器零真额度 |
-| `test_evidence_exit.py` | 证据死端出口与事件去重 |
 | `test_execution_adapter.py` | 执行引擎适配缝 |
 | `test_explorer_recall.py` | 探索者召回闸 |
 | `test_external_intake.py` | 外部接入打标签/抢占/幂等 |
@@ -233,7 +224,6 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_flow_logic.py` | 计划校验/调度/优先级/topic 存储 |
 | `test_fresh_attempt.py` | 重建 worktree 同时换会话记忆 |
 | `test_intake_cutover.py` | 入口路由 |
-| `test_iteration_matrix.py` | 加叶/删叶/退役/多轮/新颖闸 |
 | `test_live_gates.py` | 经典机拆除后仍活着的闸 |
 | `test_llm_shim.py` | 兼容壳 |
 | `test_loopd.py` | 常驻推进器外壳 |
@@ -241,18 +231,25 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_mast_annotate.py` | MAST 十四模式标注 |
 | `test_message_queue.py` | agent 间通信网关数据层 |
 | `test_metrics.py` | Prometheus 指标导出 |
-| `test_microfix.py` | 微修闸分类/落账/配额/打回 |
 | `test_migration_b0b.py` | 契约字段迁移 |
 | `test_needs_human_actions.py` | 待人工动作契约 |
 | `test_paper_datasets.py` | paper 数据集适配器 |
 | `test_patch_selfheal.py` | 供应链自愈契约 |
 | `test_privacy_scan.py` | 发布卫生扫描：密钥/个人信息/敏感文件命中、占位符放行、证据脱敏、真实仓库干净 |
 | `test_process_port.py` | ports.process 跨平台原语：判活、终止子进程、负载形态、磁盘余量 |
-| `test_promotion.py` | 叶子提升 fail-closed |
 | `test_proposal_lineage.py` | 提案血统账幂等 |
 | `test_quad_artifacts.py` | SQLite FTS 工件检索与带审计的 inspect_artifact 逃生舱 |
 | `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
 | `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：双轨验收、软提示 warnings、孤儿分支、验收责任、兄弟契约与早发布声明 |
+| `test_v678_reuse.py` | v6.78 OTel gen_ai 导出/registry+probe 接线 |
+| `test_v679_closure.py` | 探索者模型 analyzer 降级防伪造、MCP 工具注入审计、校准有界调阈回滚、install opt-in/config validate |
+| `test_v680_human.py` | needs-human 编号动作 resolve/snooze/retry、隔离一键恢复幂等、人工审计账 |
+| `test_v680_obslog.py` | 结构化 JSON 日志脱敏/级别、进程内计数器与 Prometheus 导出、接线事件 |
+| `test_mcp_client.py` | MCP stdio JSON-RPC client（initialize/list/call/超时/结构化错误） |
+| `test_checker_independence.py` | checker 独立家族默认要求/单家族降级阈值/evidence 降级 |
+| `test_v677_enterprise.py` | v6.77 终态结构锁/坏Unit隔离/状态校验 |
+| `test_v676_portable.py` | v6.76 agent 注册表/每Unit路由/外部网关 |
+| `test_v675_reuse.py` | v6.75 进展账本停滞/提议新颖性/认知类型 |
 | `test_v273_calibration.py` | v6.73 转录脱敏/attempt 校准 |
 | `test_v272_system.py` | v6.72 沙箱网络策略/端口指纹失效 |
 | `test_v271_investigation.py` | v6.71 规划调查回路 |
@@ -264,18 +261,16 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
 | `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |
-| `test_quad_sandbox.py` | Quad OS 隔离 fail-closed |
+| `test_quad_sandbox.py` | Quad OS 隔离 fail-closed、strict 最小可见真实文件系统边界 |
 | `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/direct 快车道/反向整合动态生成/乐观并发/损坏计划与决策恢复/已建子树恢复/Macro 执行后不改树 |
 | `test_quad_drafts.py` | Quad 控制台真实 JS 函数：草稿/选区/焦点/滚动、Unit 隔离与发送清理 |
 | `test_react_baseline.py` | 单 agent 外部基线 |
-| `test_rebuttal.py` | 申辩通道与强制裁决 |
-| `test_reuse_first.py` | 复用优先制度化 |
 | `test_review_effort.py` | 评审投入测量 |
 | `test_review_loop.py` | 生产⇄审查⇄返工环 |
 | `test_request_delivery_concurrency.py` | 配额原子性、请求身份、旧 marker/reply_to、终态新请求、并发回执租约 fencing 与坏行恢复 |
 | `test_role_dispatch.py` | 角色派活闭合性 |
 | `test_route_parallel.py` | 利用率闸驱动并行路由 |
-| `test_sandbox_claim.py` | 沙箱声明内核核验 |
+| `test_sandbox_claim.py` | 沙箱声明内核核验、默认拒绝最小可见（verify/strict）、工具链闭包与降级事件 |
 | `test_sandbox_interp.py` | 沙箱解释器兼容 |
 | `test_secrets_partition.py` | 敏感文件分区：config.secret 优先级、权限体检、沙箱遮罩参数 |
 | `test_session_failover.py` | 会话级模型故障转移 |
@@ -289,14 +284,10 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_topic_tag_callback.py` | TopicTag 回执字段往返 |
 | `test_task_brief_delivery.py` | 任务书确定性构建/落盘幂等、交付标准评分卡（sha 篡改/缺节/未评估）、F1 确定性打回不烧模型、结果卡与交付包、CLI brief/result |
 | `test_transcripts.py` | 转录只追加/截断/产物哈希/槽位名安全 |
-| `test_turnaround.py` | 链上下文/探索预检/角色切换 |
-| `test_unit_acceptance.py` | 容器验收剧本 |
 | `test_unit_aggregation.py` | 真实 store/git/files 聚合 |
 | `test_unit_ledger.py` | 交付包契约/派工信封/黑板面 |
-| `test_unit_runner.py` | 容器编排 FakeLLM 剧本 |
 | `test_unit_state.py` | transition CAS + roster |
 | `test_unit_tasks.py` | task DAG 与可选并行 |
 | `test_write_set_paths.py` | 文件/目录写集包含、嵌套互斥、提交与聚合路径一致性 |
 | `test_version_single_source.py` | 版本单一事实源 |
-| `test_worktree_unity.py` | 探索→执行可见性 |
 

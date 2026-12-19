@@ -8,11 +8,11 @@
 
 面向 Linux / Raspberry Pi（macOS / Windows 可跑控制面、Quad 编排与外部驱动；
 非 Linux 的 `sandbox: auto` 会显式关闭 OS 隔离，限可信任务）的
-**递归单元式多智能体交付系统**（agent-stack v6.74）。
+**递归单元式多智能体交付系统**（agent-stack v6.80）。
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，
 根节点在提交给用户前做一次 F1 终审后关闭。
-新任务默认走 Quad 引擎（`unit.intake_cutover=true`）；旧 Topic/Workstream 执行器只做兼容。
+Quad 是唯一引擎（`unit.intake_cutover=true`）；legacy unit 引擎与经典 pipeline 已删除，legacy topic 明确拒绝不假装执行。
 
 **系统经由“壳”使用 agent**（`agents/shell.py`）：默认壳是 CLI（Hermes /
 argv 模板，行为与旧版一致）；壳里可以换成 `http`（任意 HTTP agent）、
@@ -22,8 +22,7 @@ argv 模板，行为与旧版一致）；壳里可以换成 `http`（任意 HTTP
 
 三条不变量（违反即 bug，不是"风格问题"）：
 
-1. **生产与判断分离**：检查者由控制面调用，生产者不能给自己派审查；跨模型家族盲审
-   暂未强制（`unit.require_independent_checker=false`，打开后恢复“生产者家族不得自审”）。
+1. **生产与判断分离**：检查者由控制面调用，生产者不能给自己派审查；standard/full 默认要求跨模型家族盲审，单家族明确降级并提高阈值。
 2. **程序负责落权**：验收命令、状态转移、提交/合并、交付收口由控制面执行；模型自报"完成"不算证据。
 3. **失败不是成功**：有界救援/重试/重规划后仍无进展 → 隔离归档，不伪造交付；读不到的数写 `null` 不写 `0`。
 
@@ -36,7 +35,7 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   runtime/     沙箱(bwrap)、特权、容量、会话判活、优雅停止
   gateways/    model(选模/额度/计量) · message(agent 间队列) · external(外部提交与投影)
   agents/      一角色一文件，不知道流程；shell.py 是执行壳，drivers/ 是壳内后端
-  flow/        编排：quad_runner/unit_runner、C1/C2/E1/C3/C4/F1、升级/干预、交付、自主、兼容
+  flow/        编排：quad_runner（唯一引擎）、C1/C2/E1/C3/C4/F1、升级/干预、交付、自主、兼容
   apps/        控制台数据层（只读）
   ops/         引擎判定、租约、节律、审计、文档/卫生检查
   store/       topic / quad unit / handoff / delivery-outbox / transcripts 持久化
@@ -135,11 +134,10 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 自适应委派经济学 / 动态委派协议 | `flow/quad_delegation.py` |
 | typed Unit spec / handoff / port | `contracts/unit_spec.py`、`contracts/port.py`、`flow/quad_handoff.py` |
 | attempt 校准账本 / 同预算基准 | `flow/attempt_ledger.py`、`scripts/quad-bench.py` |
-| 子树预算配额 / 规划证据包 / 策略阶梯 | `flow/budget_envelope.py`、`flow/planner_evidence.py`、`flow/planner_investigation.py`、`flow/attempt_strategy.py` |
+| 子树预算配额 / 规划证据包 / 策略阶梯 | `flow/budget_envelope.py`、`flow/planner_evidence.py`、`flow/planner_investigation.py`、`flow/attempt_strategy.py`、`flow/progress_ledger.py` |
 | Unit 树深度审计与改造边界 | `docs/UNIT_TREE_REDESIGN_ZH.md`、`docs/adr/0005-adaptive-unit-delegation.md` |
 | 项目级工作区 / 写集锁 | `flow/workspace.py` |
 | 统一并发准入（CPU/内存/API/系统上限） | `runtime/capacity.py` |
-| 旧容器链 | `flow/unit_runner.py` |
 | Unit 状态机 / 子节点创建 / 依赖校验 | `store/quad.py`、`contracts/unit.py` |
 | 升级、失败重开、缺陷路由 | `flow/quad_escalation.py`、`flow/escalation.py` |
 | 人工介入 / 暂停 / 急停 | `flow/quad_intervention.py`、`flow/intervention.py` |
@@ -222,8 +220,7 @@ systemd、Hermes/Gateway 生产联调仍须在 Linux / Pi 上复跑。非 Linux 
 ## 9. 当前主要缺口（2026-12-11）
 
 - 逐层打回已泛化为任意层父级 `reject_child(parent, direct_child, ticket)`：只允许打回直接子节点，深层目标逐层传导；祖先与传递依赖下游进入同一 epoch/CAS 闭包，受影响容器等待并重新整合孩子，旧聚合/task/子交付上下文按请求归档并清除；同错误指纹/打回超次触顶时安全点暂停并交 Topic Manager 裁决；部分提交冲突显式失败升级，不会静默放弃剩余闭包。多目标自由路由仍走现有升级。
-- C1/C2/E1/C3/C4/F1 仍共用 checker 接口，角色/模型隔离不足；跨家族盲审默认关闭
-  （`unit.require_independent_checker=false`），恢复前只能靠“控制面独立调用”保证流程分离。
+- C1/C2/E1/C3/C4/F1 仍共用 checker 接口，角色/模型隔离不足；standard/full 已默认要求跨家族盲审，单家族降级事件+阈值提高；direct 保持配置口径。
 - `write_set` 是提交/合并闸，不是运行期文件系统 ACL。
 - 动态 Unit 预算已按真实 calls/tokens/时长推导，仍缺任务类型驱动的更细估算与大型任务基准。
 - 项目级单工作区的写集锁按路径粒度工作；真正冲突的写仍会排队。跨 Topic 的

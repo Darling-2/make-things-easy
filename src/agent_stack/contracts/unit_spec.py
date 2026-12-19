@@ -5,6 +5,24 @@ from agent_stack.contracts.port import normalize_ports
 
 SPEC_SCHEMA = "unit_spec_v1"
 
+_COGNITIVE_HINTS = (
+    ("search", ("search", "research", "investigat", "explore", "调研", "搜索", "探索", "查")),
+    ("code", ("code", "implement", "fix", "refactor", "build", "开发", "实现", "修复", "重构")),
+    ("write", ("write", "report", "doc", "draft", "写作", "报告", "文档")),
+)
+
+
+def cognitive_type(kind: str, goal: str = "") -> str:
+    """借鉴 ROMA/WriteHERE 的 type specification：分解时标注认知类型。
+
+    think/write/search/code 四类，供选模与 effort 路由；未知归 think。
+    """
+    text = f"{kind} {goal}".lower()
+    for name, hints in _COGNITIVE_HINTS:
+        if any(h in text for h in hints):
+            return name
+    return "think"
+
 
 def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
     """把子 Unit 契约归一成一等 spec；旧记录缺字段时保持空值而非编造。"""
@@ -36,6 +54,9 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
     return {
         "schema": SPEC_SCHEMA,
         "kind": str(pick("kind") or ""),
+        "agent": str(pick("agent") or ""),
+        "cognitive_type": cognitive_type(str(pick("kind") or ""),
+                                         str(goal or pick("goal") or "")),
         "goal": str(goal or pick("goal") or ""),
         "deliverable": str(pick("deliverable") or ""),
         "acceptance": str(pick("acceptance") or ""),

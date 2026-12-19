@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests" / "unit"))
 
 from agent_stack.flow import budget as BUD  # noqa: E402
@@ -51,7 +52,7 @@ class MultiProfileDbTests(unittest.TestCase):
                                msg="跨库求和 600+1200s=0.5h")
 
     def setUp(self):
-        from test_unit_runner import home_ctx
+        from _home_ctx import home_ctx
         self._home = home_ctx()
         self.home = self._home.__enter__()
 
@@ -61,7 +62,7 @@ class MultiProfileDbTests(unittest.TestCase):
 
 class BudgetActiveTests(unittest.TestCase):
     def setUp(self):
-        from test_unit_runner import home_ctx
+        from _home_ctx import home_ctx
         self._home = home_ctx()
         self.home = self._home.__enter__()
 

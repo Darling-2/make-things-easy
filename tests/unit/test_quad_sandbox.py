@@ -97,6 +97,10 @@ class QuadSandboxTests(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertIn(str(self.wt / ".git"), argv)
         self.assertIn(str(self.db), argv)
+        # strict 最小可见：没有任何把宿主根挂进沙箱的 bind
+        for i, a in enumerate(argv):
+            if a in ("--ro-bind", "--bind", "--ro-bind-try"):
+                self.assertNotEqual((argv[i + 1], argv[i + 2]), ("/", "/"))
         self.assertFalse(any(argv[i] == "--bind" and argv[i + 1].endswith("/pydeps")
                              for i in range(len(argv) - 1)))
         self.assertIn("已隔离", note)
@@ -147,10 +151,13 @@ class QuadSandboxTests(unittest.TestCase):
             'ln "$2" "$1/hardlink"; h=$?; '
             'printf "%s %s %s %s %s %s %s %s\\n" "$a" "$b" "$c" "$d" "$e" "$f" "$g" "$h"'
         )
-        argv, _ = SB.wrap_quad(
-            ["/bin/sh", "-c", script, "sh", str(self.wt), str(self.outside),
-             str(self.wt / ".git"), str(self.db), str(self.config),
-             str(self.profile)], self.wt, profile="worker")
+        try:
+            argv, _ = SB.wrap_quad(
+                ["/bin/sh", "-c", script, "sh", str(self.wt), str(self.outside),
+                 str(self.wt / ".git"), str(self.db), str(self.config),
+                 str(self.profile)], self.wt, profile="worker")
+        except SB.SandboxUnavailable as exc:
+            self.skipTest(f"bwrap 本机建不了命名空间：{exc}")
         result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         codes = result.stdout.strip().split()

@@ -14,14 +14,9 @@ import tempfile
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(STACK / "scripts"))
 sys.path.insert(0, str(STACK / "src"))
 
-if not sys.platform.startswith("linux"):
-    print(f"SKIP: 需要 Linux（pipeline 依赖 fcntl），当前 {sys.platform}")
-    sys.exit(0)
-
-import pipeline as PL  # noqa: E402
+from agent_stack.flow import workspace as PL  # noqa: E402  实现源（原 pipeline 转发）
 
 P = F = 0
 FAILED: list[str] = []
@@ -68,7 +63,7 @@ check("标准 `' M path'` 也不会切错",
       str(PL._parse_porcelain(" M tracked.py\n")))
 
 print("\n[2] 临时仓库：未跟踪文件必须出现在 changed_files")
-_td = Path(tempfile.mkdtemp(prefix="pipe-diff-"))
+_td = Path(tempfile.mkdtemp(prefix="ws-diff-"))
 try:
     git(_td, "init", "-q")
     (_td / "tracked.py").write_text("x = 1\n", encoding="utf-8")

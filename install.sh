@@ -3,9 +3,11 @@
 #
 # 幂等：跑多少次结果一样。Hermes 升级后重跑本脚本即可恢复全部定制。
 #
-#   ./install.sh              # 安装/修复
+#   ./install.sh              # 安装/修复（自治默认不开启）
 #   ./install.sh --check      # 只检查，不写入
 #   ./install.sh --no-systemd # 跳过 systemd 单元
+#   ./install.sh --with-autonomy    # opt-in：enable 自治探索服务
+#   ./install.sh --without-autonomy # 显式 disable 自治探索服务
 set -uo pipefail
 
 STACK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,12 +15,16 @@ HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
 CHECK_ONLY=0
 NO_SYSTEMD=0
+WITH_AUTONOMY=0
+WITHOUT_AUTONOMY=0
 FAILED=0
 
 for arg in "$@"; do
   case "$arg" in
     --check) CHECK_ONLY=1 ;;
     --no-systemd) NO_SYSTEMD=1 ;;
+    --with-autonomy) WITH_AUTONOMY=1 ;;
+    --without-autonomy) WITHOUT_AUTONOMY=1 ;;
     -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   esac
 done
@@ -305,7 +311,7 @@ _check_units() {
     elif [ "$(readlink -f "$t" 2>/dev/null)" = "/dev/null" ]; then
       say "  – 单元 $name 已被 systemctl mask（人为退役，不算分叉）"
       continue
-    elif ! cmp -s "$u" "$t"; then
+    elif ! cmp -s "$u" "$t" && ! sed "s|%h/agent-stack|$STACK|g" "$u" | cmp -s - "$t"; then
       msg="单元内容分叉：$name（安装件与仓库不是同一份）"
     fi
     if [ -n "$msg" ]; then
@@ -331,7 +337,10 @@ if [ "$NO_SYSTEMD" = "0" ] && [ "$CHECK_ONLY" = "0" ] && [ -d "$STACK/systemd" ]
   # 只复制 .service 的安装是不完整的。
   for u in "$STACK"/systemd/*.service "$STACK"/systemd/*.timer "$STACK"/systemd/*.path; do
     [ -f "$u" ] || continue
-    cp "$u" "$UNIT_DIR/" && copied=$((copied + 1))
+    # 仓库单元用 %h/agent-stack 占位；安装时渲染成实际克隆路径，
+    # 克隆到任意目录都成立（路径由文件位置推导，不写死 ~/agent-stack）。
+    sed "s|%h/agent-stack|$STACK|g" "$u" > "$UNIT_DIR/$(basename "$u")" \
+      && copied=$((copied + 1))
   done
   systemctl --user daemon-reload 2>/dev/null
   ok "已复制 $copied 个单元到 $UNIT_DIR"
@@ -353,17 +362,26 @@ if [ "$NO_SYSTEMD" = "0" ] && [ "$CHECK_ONLY" = "0" ] && [ -d "$STACK/systemd" ]
   LOOP_UNIT=$(cd "$STACK" && PYTHONPATH="$STACK/src" python3 -c \
       'from agent_stack.ops import engine as EN; print(EN.ENGINE_UNITS[EN.DEFAULT_ENGINE])' \
       2>/dev/null || echo "agent-flow.service")
-  # agent-autonomy 默认启用：它是"没人要求也会干活"的那条线，用户明确要。
-  # 关掉是 `systemctl --user disable --now agent-autonomy`，或面板
-  # autonomy.enabled=false（后者只跳过轮次，不进程退出）。
-  for u in agent-bridge.path agent-dashboard.service bot-desktop.service \
-           bot-x11vnc.service hermes-dashboard.service \
-           "$LOOP_UNIT" agent-supervisor.service agent-autonomy.service \
+  # 自治 opt-in：agent-autonomy 是"没人要求也会干活、花 token"的那条
+  # 线，安装默认**不** enable（单元照装）；--with-autonomy 才开启，
+  # --without-autonomy 显式关闭。默认重装不改变已有自治状态。
+  for u in agent-bridge.path agent-dashboard.service \
+           hermes-dashboard.service \
+           "$LOOP_UNIT" agent-supervisor.service \
            agent-system-manager.service; do
     [ -f "$UNIT_DIR/$u" ] || continue
     systemctl --user enable "$u" >/dev/null 2>&1 && enabled=$((enabled + 1))
   done
-  ok "已 enable $enabled 个单元（开机自启；推进器=$LOOP_UNIT，另一个只装不启用）"
+  if [ "$WITH_AUTONOMY" = "1" ] && [ -f "$UNIT_DIR/agent-autonomy.service" ]; then
+    systemctl --user enable agent-autonomy.service >/dev/null 2>&1 \
+      && enabled=$((enabled + 1)) && ok "自治已 opt-in 开启（agent-autonomy）"
+  elif [ "$WITHOUT_AUTONOMY" = "1" ]; then
+    systemctl --user disable --now agent-autonomy.service >/dev/null 2>&1
+    ok "自治已显式关闭（agent-autonomy disable）"
+  else
+    say "  · 自治未开启（默认 opt-in：./install.sh --with-autonomy 开启）"
+  fi
+  ok "已 enable $enabled 个单元（开机自启；推进器=$LOOP_UNIT）"
 else
   # 走到这里只有两种可能：--no-systemd，或者检查模式（上面已经核过内容了）。
   # 以前这里无条件打印"跳过"，于是 --check 对 systemd 单元一个字都没说。

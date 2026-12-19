@@ -21,7 +21,22 @@ from pathlib import Path
 
 # 允许测试把整棵树指向临时目录（不污染生产数据）
 HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-STACK = Path(os.environ.get("AGENT_STACK_ROOT") or (HOME / "agent-stack"))
+
+
+def _stack() -> Path:
+    """仓库根：显式 env > 测试 HOME 隔离 > 文件位置推导（runtime.paths）。
+
+    不再写死 ~/agent-stack：克隆到任意目录、任意设备都成立。
+    """
+    if os.environ.get("AGENT_STACK_ROOT"):
+        return Path(os.environ["AGENT_STACK_ROOT"])
+    if os.environ.get("AGENT_STACK_HOME"):
+        return HOME / "agent-stack"
+    from agent_stack.runtime.paths import stack_root
+    return stack_root()
+
+
+STACK = _stack()
 TOPICS = HOME / "topics"
 LIFE = HOME / "life"
 HERMES = HOME / ".hermes"

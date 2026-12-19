@@ -216,9 +216,28 @@ def main() -> int:
         (tdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
 
-        # ── M8 流水线：分级 / 调度 / 验证 / 合并 ─────────────
-        print("\n[M8] 流水线控制面")
-        pl = load("pl2", STACK / "scripts" / "pipeline.py")
+        # ── M8 任务线：分级 / 调度 / 验证 / 合并 ─────────────
+        # 实现源在 src（tier/plan_check/workspace），经典 pipeline 已删除。
+        print("\n[M8] 任务线控制面")
+        sys.path.insert(0, str(STACK / "src"))
+        from agent_stack.flow import plan_check as _pc
+        from agent_stack.flow import tier as _tier
+        from agent_stack.flow import workspace as _wsmod
+
+        class _PL:  # 仅聚合现役实现源，不造替身行为
+            decide_tier = staticmethod(_tier.decide_tier)
+            schedule = staticmethod(_pc.schedule)
+            write_set_intersect = staticmethod(_pc.write_set_intersect)
+            verify = staticmethod(_wsmod.verify)
+            commit_worktree = staticmethod(_wsmod.commit_worktree)
+            merge = staticmethod(_wsmod.merge)
+
+            @staticmethod
+            def make_worktree(ws, topic, tid):
+                return _wsmod.make_worktree(
+                    ws, topic, tid, root=Path(tempfile.mkdtemp()) / "wt")
+
+        pl = _PL
 
         # 分级：模糊默认 T1，显式可覆盖
         check("模糊目标默认 T1", pl.decide_tier("随便做点什么")[0] == "T1")
@@ -250,13 +269,6 @@ def main() -> int:
             bad = {"verify_commands": ["grep -q nope ok.txt"]}
             ok, ev = pl.verify(bad, vt)
             check("验证不过被拦", not ok, ev[:60])
-            # 关键：验证不过时**不会**进检查者。用源码顺序断言守住这个顺序，
-            # 因为一旦 audit 跑到 verify 前面，就会拿跑不起来的产物去问模型。
-            src = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
-            i_verify = src.index("vok, ev = verify(task, wd)")
-            i_audit = src.index("v = audit(task, wd, ev, em)")
-            check("检查者在验证器之后被调用", i_verify < i_audit,
-                  f"verify@{i_verify} audit@{i_audit}")
         finally:
             shutil.rmtree(vt, ignore_errors=True)
 
@@ -522,10 +534,9 @@ def main() -> int:
             shutil.rmtree(stmp, ignore_errors=True)
 
 
-        # ── M11 调度器与 pipeline 的接线 ─────────────────────
+        # ── M11 调度器接线（P0 / 用量预算）──────────────────
         print("\n[M11] 调度器接线")
         sc3 = load("sc3", STACK / "scripts" / "scheduler.py")
-        pl3 = load("pl3", STACK / "scripts" / "pipeline.py")
         itmp = Path(tempfile.mkdtemp())
         old_topics, old_sched3, old_usage3 = sc3.HOME, sc3.SCHED, sc3.USAGE
         try:
@@ -558,25 +569,11 @@ def main() -> int:
             check("response 回执不算 P0（否则永久堵死调度）",
                   okp4 and "1 条" in whyp4, whyp4)
 
-            # 调度器拒绝时 pipeline 必须不开工（不烧模型调用）
-            sc3.SCHED = itmp / "sched.json"
-            sc3.USAGE = itmp / "usage.jsonl"
-            old_can = sc3.can_start
-            sc3.can_start = lambda role="executor": (False, "内存 100MB < 下限 600MB")
-            old_pl_sched = pl3.SCHED
-            pl3.SCHED = sc3
-            try:
-                rc = pl3.run("demo", "随便做点什么", "T1")
-                check("调度器拒绝时 pipeline 不开工", rc == 1, f"rc={rc}")
-            finally:
-                pl3.SCHED = old_pl_sched
-                sc3.can_start = old_can
-
             # 用量记账按优先级分类，能反映到 9:1
             sc3.note_usage("P1", 81000)
             sc3.note_usage("P2", 9000)
             r = sc3.ratio_state()
-            check("pipeline 用量能进 9:1 预算", abs(r["p2_share"] - 0.1) < 0.01,
+            check("任务线用量能进 9:1 预算", abs(r["p2_share"] - 0.1) < 0.01,
                   f"{r['p2_share']:.3f}")
         finally:
             sc3.HOME, sc3.SCHED, sc3.USAGE = old_topics, old_sched3, old_usage3

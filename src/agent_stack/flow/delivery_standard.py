@@ -191,7 +191,8 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             artifact_problems.append(f"{rel} bytes 不合法")
             continue
-        target = _safe_agg_file(agg, rel)
+        # 与 agg 保留名同名的交付物快照在 _snapshot/ 下（manifest.snapshot）。
+        target = _safe_agg_file(agg, str(row.get("snapshot") or rel))
         if target is None:
             artifact_problems.append(f"{rel} 在聚合快照中不存在或路径越界")
             continue

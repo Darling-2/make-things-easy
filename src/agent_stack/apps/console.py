@@ -289,6 +289,8 @@ def _needs_human(*, limit: int = 12) -> dict:
     """
     from collections import deque
 
+    from agent_stack.flow import human_actions as HA
+
     out: dict = {"count": None, "items": [], "unreadable": ""}
     p = life_dir() / "needs-human.jsonl"
     try:
@@ -307,7 +309,8 @@ def _needs_human(*, limit: int = 12) -> dict:
                 if until and until > nowkey:
                     continue
                 pending += 1
-                items.append({"at": d.get("at") or "", "first_seen": d.get("first_seen") or "",
+                items.append({"id": HA.item_id(d, pending),
+                              "at": d.get("at") or "", "first_seen": d.get("first_seen") or "",
                               "problem": str(d.get("problem") or "")[:160],
                               "reason": str(d.get("reason") or "")[:300],
                               "needs": str(d.get("needs") or "")[:200],
@@ -317,7 +320,13 @@ def _needs_human(*, limit: int = 12) -> dict:
                               "sig": str(d.get("sig") or ""),
                               "blocked_by": str(d.get("blocked_by") or "")[:200]})
         out["count"] = pending
-        out["items"] = list(items)
+        kept = list(items)
+        # 可执行动作只读透出（编号/动作口径与 CLI needs-human 同源：
+        # flow.human_actions）；retry 只在关联 topic 确可恢复时出现。
+        store = TopicStore() if any(i.get("topic") for i in kept) else None
+        for it in kept:
+            it["actions"] = HA.actions_for(it, store)
+        out["items"] = kept
     except FileNotFoundError:  # noqa: swallow（没有这本账 = 确实没有待人工）
         out["count"] = 0
     except OSError as exc:
@@ -3103,7 +3112,7 @@ def diagnostics(store: TopicStore | None = None) -> dict:
 
 # ── 指标导出 ────────────────────────────────────────────────
 #: 与 pyproject.toml 的 [project] version 同步；test_metrics 钉住两者一致。
-_VERSION = "6.74.0"
+_VERSION = "6.80.0"
 
 
 def metrics() -> str:
@@ -3210,6 +3219,13 @@ def metrics() -> str:
 
     out.append("# TYPE agent_stack_build_info gauge")
     out.append(f'agent_stack_build_info{{version="{_VERSION}"}} 1')
+    try:
+        from agent_stack.ports import obslog
+        snap = obslog.snapshot().strip()
+        if snap:
+            out.append(snap)
+    except Exception as exc:  # noqa: swallow（进程内计数器读不到：少一节，不编 0）
+        out.append(f"# obslog unreadable: {type(exc).__name__}")
     return "\n".join(out) + "\n"
 
 

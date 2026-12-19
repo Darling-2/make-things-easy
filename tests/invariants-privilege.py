@@ -10,7 +10,7 @@
   2. 运行用户在 docker 组 → socket 等价 root，而 no_new_privs 拦的是提权，
      不是"用别人的特权 socket"
 
-更糟的是 pipeline.verify() 用 `shell=True` 执行**规划者模型**给的
+更糟的是经典 pipeline 的 verify() 用 `shell=True` 执行**规划者模型**给的
 verify_commands。实测一条 `sudo -n id > /tmp/pwn.txt` 就把 root 拿到手
 ——完整链路是"模型 → 任意 shell → root"。
 
@@ -73,7 +73,15 @@ for c in MUST_ALLOW:
 argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
 if SBX.BWRAP:
     check("P2 bwrap 生效时 argv 以 bwrap 开头", Path(argv[0]).name == "bwrap")
-    check("P2 根目录只读绑定", "--ro-bind" in argv and "/" in argv)
+    # 默认拒绝/最小可见：tmpfs 根 + 系统必需路径只读，绝不全盘只读绑定
+    _root_binds = [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
+                   if a in ("--ro-bind", "--bind", "--ro-bind-try")
+                   and i + 2 < len(argv)]
+    check("P2 最小可见（tmpfs 根、无 ro-bind / /）",
+          "--tmpfs" in argv and ("/", "/") not in _root_binds
+          and ("/usr", "/usr") in _root_binds, str(_root_binds[:4]))
+    check("P2 HOME 指向 tmpfs 空目录",
+          "HOME" in argv and argv[argv.index("HOME") + 1] == "/tmp/home")
     check("P2 有 no_new_privs（bwrap 恒设）",
           "--unshare-pid" in argv and "--die-with-parent" in argv)
     check("P2 只读模式下不 bind 工作目录", "--bind" not in argv)
@@ -81,20 +89,18 @@ else:
     check("P2 未装 bwrap 时明确降级（不静默）", "未隔离" in _note)
 
 
-# ── P3 pipeline.verify 与 life.run_checks 都经过沙箱 ───────────
-# v3 起 `verify()` 的实现在 `src/agent_stack/flow/workspace.py`，
-# `scripts/pipeline.py` 只剩一行转发。**不变量不变**（模型命令必须进沙箱），
-# 但检查点必须跟着代码走——继续 grep pipeline.py 会得到"通过"，
-# 而那个"通过"什么也没证明。
-src_pipe = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
+# ── P3 workspace.verify 与 life.run_checks 都经过沙箱 ───────────
+# `verify()` 的实现在 `src/agent_stack/flow/workspace.py`（经典
+# pipeline 已删除）。**不变量不变**（模型命令必须进沙箱），
+# 检查点跟着代码走。
 src_life = (STACK / "scripts" / "life.py").read_text(encoding="utf-8")
 _ws_path = STACK / "src" / "agent_stack" / "flow" / "workspace.py"
 src_ws = _ws_path.read_text(encoding="utf-8") if _ws_path.exists() else ""
 check("P3 verify 实现文件存在", bool(src_ws), str(_ws_path))
 check("P3 verify 用 SANDBOX.wrap", "SANDBOX.wrap(" in src_ws)
 check("P3 verify 先过 refuse_reason", "SANDBOX.refuse_reason(" in src_ws)
-check("P3 pipeline 确实转发了 verify（不是自己另写一份）",
-      "_WS.verify(" in src_pipe)
+check("P3 pipeline.py 已删除（无第二份 verify 执行体）",
+      not (STACK / "scripts" / "pipeline.py").exists())
 check("P3 life.run_checks 用 SANDBOX.wrap", "SANDBOX.wrap(" in src_life)
 check("P3 life.run_checks 先过 refuse_reason", "SANDBOX.refuse_reason(" in src_life)
 
@@ -122,7 +128,7 @@ def shell_true_calls(path: Path, func: str) -> list[int]:
     return hits
 
 
-h1 = shell_true_calls(STACK / "scripts" / "pipeline.py", "verify")
+h1 = shell_true_calls(_ws_path, "verify")
 h2 = shell_true_calls(STACK / "scripts" / "life.py", "run_checks")
 check("P3 verify 里没有 shell=True 直跑模型命令", h1 == [], f"行 {h1}")
 check("P3 run_checks 里没有 shell=True 直跑模型命令", h2 == [], f"行 {h2}")
@@ -247,10 +253,10 @@ for _rel in ("scripts/sandbox.py", "scripts/priv.py", "bin/agent-stack"):
 
 
 # ── P9 所有"执行模型命令"的位置都进沙箱 ────────────────────────
-# 2026-10-30 的教训：先修了 pipeline.verify，漏了 agent-bridge 的预验证
+# 2026-10-30 的教训：先修了任务线 verify，漏了 agent-bridge 的预验证
 # 和 handoff 的包校验——同一个模式，两处漏网。**边界只挡住一半的路等于没挡**。
 # 所以这里不逐个函数断言，而是按"文件里不许有裸 shell"来扫。
-MODEL_CMD_FILES = ["pipeline.py", "life.py", "agent-bridge.py", "handoff.py"]
+MODEL_CMD_FILES = ["life.py", "agent-bridge.py", "handoff.py"]
 for _name in MODEL_CMD_FILES:
     _p = STACK / "scripts" / _name
     _src = _p.read_text(encoding="utf-8")
@@ -267,15 +273,6 @@ for _name in MODEL_CMD_FILES:
                         and _kw.value.value is True):
                     _hits.append(_n.lineno)
     check(f"P9 {_name} 无 shell=True（模型命令不走裸 shell）", not _hits, f"行 {_hits}")
-
-# `pipeline.py` 的 verify 已搬到 `flow/workspace.py`，所以"走沙箱"这条
-# 在那边断言（见 P3）。这里断言的是**它没有绕过转发自己跑命令**：
-# 如果哪天有人在 pipeline 里重新写一段 `PEXEC.run(argv...)` 跑
-# verify_commands，这条会红——那是把沙箱绕开的经典方式。
-check("P9 pipeline.py 转发 verify 而不是自己跑",
-      "_WS.verify(" in src_pipe)
-check("P9 pipeline.py 里没有残留的 verify 执行体",
-      "SANDBOX.wrap(c, wd)" not in src_pipe)
 
 _bridge_tree = ast.parse(src_bridge)
 _checked = set()

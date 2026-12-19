@@ -7,6 +7,7 @@
 set -uo pipefail
 
 STACK="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export AGENT_STACK_ROOT="${AGENT_STACK_ROOT:-$STACK}"
 export PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
@@ -189,7 +190,7 @@ cmd_status() {
   fi
   # agent-task-runtime 已停用（旧版 Hermes 任务运行时，激活白名单只放 2026-10-19
   # 的两个任务，队列常年为空）。单元文件保留，需要时 enable 即可。
-  for u in hermes-gateway hermes-dashboard bot-desktop bot-x11vnc bot-novnc; do
+  for u in hermes-gateway hermes-dashboard; do
     local s; s="$(svc_state "$u")"
     if [ "$s" = "active" ]; then ok "$(printf '%-20s %s' "$u" "$s")"; else bad "$(printf '%-20s %s' "$u" "$s")"; all_ok=0; fi
   done
@@ -291,11 +292,12 @@ PY
 
   hdr "网关栈"
   python3 - <<'PY' 2>/dev/null
-import json, pathlib, urllib.request
+import json, os, pathlib, urllib.request
 
+_stack = pathlib.Path(os.environ["AGENT_STACK_ROOT"])
 env = {}
-for _p in (pathlib.Path.home()/"agent-stack"/"config"/"stack.env",
-           pathlib.Path.home()/"agent-stack"/"config"/"private"/"secrets.env"):
+for _p in (_stack/"config"/"stack.env",
+           _stack/"config"/"private"/"secrets.env"):
     if _p.exists():
         for line in _p.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
@@ -1312,7 +1314,13 @@ cmd_tell() {
 }
 
 cmd_inbox()  { python3 "$STACK/scripts/tell.py" inbox "${1:?用法: agent-stack inbox <agent> [--unread] [--mark-read]}" "${@:2}"; }
-cmd_agents() { python3 "$STACK/scripts/tell.py" agents; }
+cmd_agents() {
+  python3 "$STACK/scripts/tell.py" agents
+  echo
+  # 本机能力发现：已装 agent（registry.discover）+ magpie/LiteLLM 网关健康
+  # （external_gateway.probe）。只读探测，网关没起如实报未响应。
+  PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m agent_stack.apps.discovery
+}
 
 cmd_bridge() {
   hdr "消息投递（手动跑一轮）"
@@ -1439,12 +1447,12 @@ cmd_enter() {
   printf '%s╰──────────────────────────────────────────────────────────╯%s\n' "$c_b" "$c_0"
 
   local dead=0
-  for u in hermes-gateway bot-desktop bot-novnc; do
+  for u in hermes-gateway; do
     [ "$(svc_state "$u")" = "active" ] || dead=1
   done
   if [ "$dead" = "1" ]; then
     warn "有服务未启动，正在拉起…"
-    systemctl --user start hermes-gateway bot-desktop bot-novnc 2>/dev/null
+    systemctl --user start hermes-gateway 2>/dev/null
     sleep 3
   fi
 
@@ -1459,7 +1467,6 @@ cmd_enter() {
   echo "  agent-stack tiers                看/切模型档位"
   echo "  agent-stack doctor               自检（升级后先跑这个）"
   echo
-  echo "  图形桌面  http://$(hostname -I | awk '{print $1}'):6080/vnc.html  (凭据由部署环境配置)"
   echo "  管理看板  http://$(hostname -I | awk '{print $1}'):${DASH_PORT}        (凭据由部署环境配置)"
   echo "  Agent看板 http://$(hostname -I | awk '{print $1}'):9200        每个 agent 在干什么"
   echo
@@ -1481,6 +1488,8 @@ agent-stack — 多智能体系统
   看状态 · 只读，不花 token
     status                 服务 / 模型链路 / 网关 / 资源，一屏看完
     agents                 每个 agent 在干什么（谁在跑、跑了多久）
+    config validate|show   配置校验 / 生效配置一屏（密钥只报有无）
+    mcp tools|call         MCP 工具清单 / 经控制面审计调用
     tasks                  任务账本：待办 / 进行中 / 已完成
     loop [status]          自主推进器：租约在谁手里、卡在哪一步
     health [--json]        资源与服务的机器可读快照
@@ -1513,7 +1522,7 @@ agent-stack — 多智能体系统
                            v3 流程：推进一步 / 看阶段 / 看工作流 / 交付物集中 / 读交接包
     delivery [topic|--all] 交付物集中：~/deliverables/<topic>/（--all 回填，--force 重收）
     submit "目标"          提交任务（等价 flow submit，默认 origin=human）
-    needs-human            待人工处理的事（系统判断「该你来」的清单）
+    needs-human [list|resolve|snooze|retry|recover]  待人工清单与隔离区：编号一键处置
     maintenance [--dry-run] 维护：curator / 会话库瘦身 / 供应链扫描 / worktree 回收
     supervisor             监督者状态 + 到期任务（事件驱动，替代全部定时器）
     due [status|run|force <name>]  到期维护任务（由推进器空闲时执行）
@@ -1543,7 +1552,7 @@ agent-stack — 多智能体系统
 
   普通 Hermes 不受影响，直接敲 \`hermes\` 即可。
   项目目录：$STACK
-  架构文档：docs/ARCHITECTURE-V4.md（当前版）
+  架构文档：docs/ARCHITECTURE_ZH.md（当前版）
 EOF
 }
 
@@ -1717,7 +1726,8 @@ cmd_unit() {
   # 跑"，doctor 管"配置说话算不算数"。
   if python3 - <<'PY' 2>/dev/null
 import json, pathlib, sys
-p = pathlib.Path.home() / "agent-stack" / "config" / "limits.json"
+import os
+p = pathlib.Path(os.environ["AGENT_STACK_ROOT"]) / "config" / "limits.json"
 try:
     d = json.loads(p.read_text(encoding="utf-8"))
 except Exception as e:
@@ -1785,84 +1795,9 @@ PY
 }
 
 cmd_needs_human() {
-  hdr "待人工处理"
-  python3 - "$HOME/life/needs-human.jsonl" <<'PY'
-import json
-import pathlib
-import sys
-from datetime import datetime
-
-p = pathlib.Path(sys.argv[1])
-rows = []
-if p.is_file():
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            rows.append(json.loads(line))
-        except Exception:  # noqa: BLE001
-            continue
-
-nowkey = datetime.now().strftime("%Y-%m-%d %H:%M")
-pending = [r for r in rows if not r.get("resolved")
-           and not (str(r.get("snooze_until") or "") > nowkey)]
-settled = len(rows) - len(pending)
-rows = pending
-
-if not rows:
-    print("  （没有未决待办）" + (f"（已处理/挂起 {settled} 件留档在案）" if settled else ""))
-    print()
-    print("  这个文件由自主循环写入：当它判断某件事该人来做")
-    print("  （需要特权 / 碰冻结区 / 需要决策），就会记一条在这里。")
-    raise SystemExit(0)
-
-now = datetime.now()
-for r in rows:
-    first = str(r.get("first_seen") or r.get("at") or "")
-    try:
-        days = (now - datetime.strptime(first[:19], "%Y-%m-%d %H:%M:%S")).days
-        age = f"等了 {days} 天" if days > 0 else "今天"
-    except Exception:  # noqa: BLE001
-        age = "—"
-    print(f"  · {str(r.get('problem') or '（未记录）')[:64]}")
-    print(f"    为什么该你来：{str(r.get('reason') or '')[:110]}")
-    print(f"    {age} · 首次 {first[:16]}")
-    print()
-
-print(f"  未决 {len(rows)} 件（已处理/挂起 {settled} 件留档在案）。"
-      f"控制台「待你处理」卡可直接标记；或处理后从 ~/life/needs-human.jsonl 移除对应行。")
-PY
-
-  # 隔离区透出（2026-11-22 深检：quarantined 容器是死端终态，恢复入口只有
-  # topic set-state/resume——不透出等于 owner 永远不知道有东西等他救）
-  python3 - "$HOME/topics" <<'PYQ'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-rows = []
-for m in root.glob("*/meta.json"):
-    try:
-        d = json.loads(m.read_text(encoding="utf-8"))
-    except Exception:
-        continue
-    if d.get("phase") == "quarantined":
-        rows.append((str(d.get("updated_at") or ""),
-                     m.parent.name,
-                     str(d.get("quarantine_reason") or "（未记录原因）")))
-rows.sort(reverse=True)
-if rows:
-    print()
-    print(f"  隔离区 quarantined：{len(rows)} 个容器停在死端——这「该你来」")
-    print("    逐个查：./bin/agent-stack topic status <名>")
-    print("    恢复：./bin/agent-stack topic set-state <名> <task> <状态>  或  topic resume <名>")
-    for upd, name, why in rows[:12]:
-        print(f"  · {upd[:16]} {name[:56]}")
-        print(f"    原因：{why[:100]}")
-    if len(rows) > 12:
-        print(f"  …另有 {len(rows) - 12} 个更早的（控制台拓扑页可见全部）")
-PYQ
+  # 人工干预闭环：编号/动作/审计的唯一实现在 flow/human_actions.py，
+  # CLI 只转发（list/resolve/snooze/retry/recover，缺省 list）。
+  python3 -m agent_stack.flow.human_actions "$@"
 }
 
 # ─────────────────────────── task ───────────────────────────
@@ -1903,15 +1838,10 @@ cmd_tools() {
   这些脚本没有自动调用方，是给人用的。用法一律 python3 scripts/<名字> --help。
 
   配置类
-    setup-tiers.py          配置 FreeLLMAPI 三层路由档位（一次性）
-    add-omniroute.py        把 OmniRoute 的 ddgw 模型接入 FreeLLMAPI（一次性）
     refresh-models.py       重排模型优先链（平时由 due.py 的 model_refresh 到期跑）
     build-model-catalog.py  重建 config/model-catalog.json
 
   探活类
-    probe-models.py         实测排序表里每个模型是否真能用，写回 model-rank.json
-    probe-all.py            全量存活测试（平时由 due.py 的 model_sweep 到期跑）
-    probe-top.py            只测链头几个模型（快，日常用这个）
 
   改代码用
     safe_edit.py            脚本化修改的唯一入口：命中必须恰好一次
@@ -1937,6 +1867,8 @@ case "${1:-enter}" in
   tell)     shift; cmd_tell "$@" ;;
   inbox)    shift; cmd_inbox "$@" ;;
   agents)   cmd_agents ;;
+  mcp)      shift; python3 -m agent_stack.gateways.mcp_tools "$@" ;;
+  config)   shift; python3 -m agent_stack.apps.config_cli "$@" ;;
   bridge)   shift; cmd_bridge "$@" ;;
   loop)
     shift
@@ -2051,7 +1983,7 @@ PY
   keys)     shift; cmd_keys "$@" ;;
   halt)     shift; cmd_halt "${1:-soft}" ;;
   resume)   cmd_resume ;;
-  needs-human|human) cmd_needs_human ;;
+  needs-human|human) shift; cmd_needs_human "$@" ;;
   tools)    cmd_tools ;;
   help|-h|--help) cmd_help ;;
   *) bad "未知命令: $1"; echo; cmd_help; exit 1 ;;

@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.74.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.80.0-informational)](CHANGELOG.md)
 
 [English](README.md) · **简体中文**
 
@@ -109,6 +109,7 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
+python3 scripts/flow.py run --topic my-task   # 推进一轮（submit 会打印此路径；或 run --loop / agent-flow 常驻）
 python3 scripts/flow.py brief my-task
 python3 scripts/flow.py result my-task
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
@@ -149,7 +150,11 @@ chmod 600 config/private/secrets.env
 | `dashboard/`、`roles/`、`skills/`、`config/`、`systemd/` | Web 控制台、角色提示、技能、配置模板、服务单元 |
 | `tests/` | 脚本式离线测试，闸门带负向用例 |
 
-Legacy 说明：经典 pipeline/unit 容器为兼容保留，被 import 棘轮冻结、由 `scripts/legacy-drain.py` 观测；新工作走 Quad。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
+Legacy 说明：经典 pipeline 与 legacy unit 引擎已删除，Quad 是唯一交付引擎，`scripts/legacy-drain.py` 只观测遗留 legacy topic 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
+
+## v6.75–v6.80 做了什么
+
+外部复用批次（进展账本停滞评估、提议新颖性去重、认知类型）；便携插件架构（agent 注册表发现、每 Unit agent 路由、magpie/LiteLLM 网关预设）；企业级硬化（每 Unit 派发接线、反馈环、checker 置信、终态锁、坏 Unit 隔离）；删除设计冲突旧件（omniroute shim、legacy unit 引擎、经典 pipeline，Quad 成为唯一引擎）；OTel gen_ai 导出与 agent/gateway 发现；自治落地走 Quad intake、Q1 同预算基准臂（仅 fake executor）、token/wall 硬预算闸、首次使用闭环；MCP client 与工具面注入审计；checker 跨家族独立默认要求；探索者向外/管理者向内自主双角色与模型 analyzer；校准有界自动调阈；人工干预闭环（needs-human 编号动作、隔离一键恢复）；结构化 JSON 观测与 Prometheus 导出；verify 与 strict Quad agent 会话同为默认拒绝最小可见沙箱（工具链闭包显式挂载，降级是明确事件，绝不静默回退全盘）。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/PR2_SUMMARY_ZH.md](docs/PR2_SUMMARY_ZH.md)。
 
 ## v6.65–v6.74 做了什么
 
@@ -159,8 +164,8 @@ Legacy 说明：经典 pipeline/unit 容器为兼容保留，被 import 棘轮�
 
 - 尚无同预算单 agent 对照实测：机制设计有原理依据，优越性**尚未**被测量。先用真实 adapter 跑 bench pilot，再谈收益。
 - 规划调查是控制面摘录回读，不是自由工具会话；委派/调度/预算评分是待校准启发式。
-- 沙箱：verify 命令在内核支持时无网络；文件系统非 default-deny，API/classic/外部执行路径隔离弱于 Quad 会话。
-- Legacy 删除、平面拆分、CLI 整合、生成数据移出仓库是等 drain 证据的路线图项，未完成。
+- 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与 scripts/ 旧 overlay 会话隔离仍较弱。
+- Legacy 引擎与经典 pipeline 已删除；平面拆分、CLI 整合、生成数据移出仓库仍是路线图项，未完成。
 - 这是自托管源码发布，不是开箱产品；边界以审计与路线图为准：[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md)、[docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。
 
 ## 文档

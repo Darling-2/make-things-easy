@@ -273,11 +273,81 @@ def test_session_uses_api_shell(tmp: Path) -> None:
         SHUTDOWN.clear()
 
 
+def test_backend_status_and_submit_advance(tmp: Path) -> None:
+    """首次使用闭环：后端缺失明确报错（不伪造 running）；后端可用时
+    submit 输出明确推进路径（run 命令 + daemon）。"""
+    import contextlib
+    import io
+    import os
+    from types import SimpleNamespace
+    cfg = tmp / "agents-backend.json"
+    old = _agents_cfg(cfg, {"default": "cli", "roles": {}, "drivers": {}})
+    saved = {k: os.environ.get(k) for k in
+             ("HERMES_BIN", "AGENT_STACK_HOME", "AGENT_STACK_TOPICS",
+              "AGENT_STACK_LIFE_DIR", "AGENT_STACK_TEST")}
+    try:
+        os.environ["HERMES_BIN"] = str(tmp / "no-such-agent-bin")
+        status = SHELL.backend_status()
+        check("CLI 后端缺失被明确判定", status["ok"] is False, str(status))
+        check("缺失原因与修法齐备",
+              "不存在" in status["why"] and "doctor" in status["hint"],
+              str(status))
+        # flow submit：topic 受理但后端缺失 → ok=False/rc=1/推进路径齐备，
+        # phase 如实 received，不出现 running 假象。
+        home = tmp / "home"
+        os.environ["AGENT_STACK_HOME"] = str(home)
+        os.environ["AGENT_STACK_TOPICS"] = str(home / "topics")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(home / "life")
+        os.environ["AGENT_STACK_TEST"] = "1"
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import flow as FLOW
+        args = SimpleNamespace(goal="完成交付任务", origin="human",
+                               force=False, by="test", name="first-use",
+                               json=True)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = FLOW.cmd_submit(args)
+        payload = json.loads(buf.getvalue())
+        check("后端缺失 submit rc=1 且 ok=False",
+              rc == 1 and payload["ok"] is False, str(payload)[:300])
+        check("submit 不伪造 running",
+              payload["phase"] == "received", str(payload["phase"]))
+        check("submit 给出 run/daemon 推进路径",
+              "flow.py run --topic first-use" in payload["advance"]["run"]
+              and "run --loop" in payload["advance"]["daemon"],
+              str(payload["advance"]))
+        check("submit 错误说明含修法",
+              "后端不可用" in payload["error"] and payload["next"],
+              str(payload.get("error")))
+        # 后端可用（指向真实可执行文件）→ ok=True/next 是 run 命令。
+        os.environ["HERMES_BIN"] = sys.executable
+        check("CLI 后端可用判定", SHELL.backend_status()["ok"] is True)
+        args2 = SimpleNamespace(goal="另一个交付任务", origin="human",
+                                force=False, by="test", name="first-use-2",
+                                json=True)
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = FLOW.cmd_submit(args2)
+        payload2 = json.loads(buf2.getvalue())
+        check("后端可用 submit ok 且 next=run 命令",
+              rc2 == 0 and payload2["ok"] is True
+              and "flow.py run --topic first-use-2" in payload2["next"],
+              str(payload2)[:300])
+    finally:
+        _restore(old)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
             test_shell_resolution(tmp)
+            test_backend_status_and_submit_advance(tmp)
             test_api_agent_single(tmp)
             test_api_agent_tools(tmp)
             test_api_agent_path_guard(tmp)

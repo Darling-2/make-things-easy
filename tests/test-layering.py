@@ -136,7 +136,7 @@ for want in ("src/agent_stack/contracts/**", "src/agent_stack/ports/**",
 
 print("\n[L4] 契约与端口不许依赖领域模块（否则又变成一张网）")
 # contracts 包只能 import 标准库 + 自己的子模块；ports 只能 import 标准库 + 自己
-_FORBID = r"^\s*(from|import)\s+(life|pipeline|topic|agent_bridge|agent_stack\.(agents|flow|gateways))"
+_FORBID = r"^\s*(from|import)\s+(life|topic|agent_bridge|agent_stack\.(agents|flow|gateways))"
 _cfiles = sorted((STACK / "src" / "agent_stack" / "contracts").glob("*.py"))
 check("contracts 包至少有一个模块", bool(_cfiles), "目录为空说明搬迁没做对")
 _bad = []
@@ -147,7 +147,7 @@ check("contracts/** 不依赖领域模块", not _bad, f"发现反向依赖：{_b
 
 _psrc = (STACK / "src" / "agent_stack" / "ports" / "exec.py").read_text(encoding="utf-8")
 check("exec.py 不依赖领域模块",
-      not re.search(r"^\s*(from|import)\s+(life|pipeline|topic)", _psrc, re.M),
+      not re.search(r"^\s*(from|import)\s+(life|topic)", _psrc, re.M),
       "发现反向依赖")
 
 print("\n[L5] 端口可以被替换（组合根/测试要能注入）")

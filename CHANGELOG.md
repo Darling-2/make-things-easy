@@ -6,6 +6,40 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.80.0] — 2026-12-20
+
+- 人工干预闭环：needs-human 带稳定编号的一键动作（resolve/snooze/retry/recover），隔离区一键恢复不用内部参数，全部动作审计落账，控制台与 CLI 同源。
+- 结构化观测地基：JSON 事件日志（脱敏、永不抛、失败可见）+ Prometheus 指标导出，阶段转移/判定/隔离/intake/autonomy 接线。
+- strict agent 沙箱改默认拒绝最小可见：Quad 会话不再全盘只读，只挂系统必需路径、Python 前缀、agent 二进制工具链闭包（符号链接目标/venv 根/shebang 解释器）、显式只读路径与 profile 分区；闭包不可用时明确降级事件（note + `sandbox.strict.degraded`），绝不静默回退全盘。
+- 文档：PR #2 合并材料 `docs/PR2_SUMMARY_ZH.md`；README 中英文同步 v6.75–v6.80。
+
+## [6.79.0] — 2026-12-19
+
+- 自主双角色按定义重构：探索者向外（GitHub/arXiv/文档三源研究管线、adopt/adapt/reject 结构化提议、无来源拒绝入库、无网明确降级），管理者向内（attempt 账本/失败模式/checker 分歧/停滞/代码规模指标提议）；节奏与配额分离，提议统一队列去重经审查后 Quad 落地。探索者深度对比接模型 analyzer（防伪造来源，确定性评估降级）。
+- MCP 工具面注入：发现的工具进 api_agent 工具表与 CLI agent 提示清单，调用经控制面审计落账。
+- 校准有界自动调阈：样本门槛+信号阈+双封顶+留痕+可回滚，委派与调度真读校准值。
+- 产品面：install 自治改 opt-in、路径全部推导删硬编码、`config validate/show`。
+
+## [6.78.0] — 2026-12-19
+
+- 删除设计冲突旧件不修：omniroute-shim、个人残留、legacy unit 引擎与孤儿模块、经典 pipeline（净删约 1.5 万行），Quad 成为唯一引擎，legacy topic 明确拒绝不假装；自治落地改走 Quad intake。
+- 复用成熟协议：OTel gen_ai span 导出、agent/gateway 发现（registry + magpie/LiteLLM probe）、MCP stdio JSON-RPC client。
+- 权责与可控：checker 跨家族独立默认要求（单家族降级提阈）、evidence coverage 降级、verify/非 strict 沙箱默认拒绝最小可见、token/wall 硬预算闸（并行预留、超限 fail-closed）、exec 资源限额与 ApiAgent 命令拒绝。
+- 首次使用闭环：submit 输出推进路径，后端缺失明确报错不伪造 running；Q1 同预算基准臂可跑（fake executor，capability_claim=false，真实 pilot 未跑）。
+
+## [6.77.0] — 2026-12-19
+
+- 企业级硬化第一批（代码级审计驱动）：每 Unit agent 路由接进派发主路径；反馈学习环接线（停滞评估+校准 advisory 落事件）；checker 低置信度 pass 降返工；终态结构字段封锁；坏 unit.json 隔离不砖全树；Unit 状态枚举/类型校验+未知字段前向保留；事件账加锁；入口脚本执行位；omniroute-shim 改回环绑定。
+
+## [6.76.0] — 2026-12-18
+
+- 便携插件架构（docs/PORTABLE_PLUGIN_ZH.md）：agent 注册表按 PATH 发现本机 claude/codex/hermes 等、每 Unit spec.agent 路由（Unit>角色>默认，降级显式标记）、外部模型供应聚合适配 magpie/LiteLLM/任意 OpenAI 兼容端点（只认协议不存密钥）。任意设备、任意 agent/API、厂商升级不锁死。
+
+## [6.75.0] — 2026-12-18
+
+- 复用外部优点（见 docs/EXTERNAL_REUSE_ZH.md）：Magentic-One 进展账本停滞评估、AI Scientist 提议新颖性去重（manager/explorer 共用）、ROMA/WriteHERE 认知类型标注进 Unit spec。
+- 文档：外部对照分析——本系统缺点排序、他人优点与复用/不复用决策、护城河与下一步。
+
 ## [6.74.0] — 2026-12-18
 
 - 核心：调度连续补位（任一 Unit 完成立即补入下一个 ready 并重读复核，fatal 信号停补），替代波次屏障。

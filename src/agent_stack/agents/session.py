@@ -369,6 +369,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
         fresh_note: str = "",
         log_fn: Callable[[str], None] | None = None,
         sandbox: bool = False,
+        agent: str = "",
         ) -> SessionResult:
     """起一个会话，并先拿**全局会话槽**（跨项目共享的内存/CPU 边界）。
 
@@ -383,7 +384,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
     external = False
     try:
         from agent_stack.agents import shell as SHELL
-        external = SHELL.resolve(role).external
+        external = SHELL.resolve(role, agent=agent).external
     except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _run_inner fail-closed 报出，这里只决定要不要模型层）
         external = True
     if _llm is None and not external:
@@ -410,7 +411,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
             role, prompt, cwd, timeout=timeout, difficulty=difficulty,
             session=session, store=store, inst=inst, model=model,
             toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
-            log_fn=log_fn, sandbox=sandbox)
+            log_fn=log_fn, sandbox=sandbox, agent=agent)
     finally:
         if managed:
             try:
@@ -428,6 +429,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         model: str = "",
         toolsets: str | None = None,
         fresh: bool = False,
+        agent: str = "",
         fresh_note: str = "",
         log_fn: Callable[[str], None] | None = None,
         sandbox: bool = False,
@@ -497,7 +499,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     #    外部驱动拿到的是 `full`（含角色身份），与 CLI 新会话看到的一致。
     try:
         from agent_stack.agents import shell as SHELL
-        decision = SHELL.resolve(role)
+        decision = SHELL.resolve(role, agent=agent)
     except Exception as exc:  # noqa: BLE001
         return SessionResult(rc=1, error=f"agent 壳配置错误：{exc}")
     if decision.external:
@@ -509,6 +511,22 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             sandbox=sandbox, toolsets=toolsets or "",
             shell_meta=decision.meta)
     shell_meta = decision.meta
+
+    # CLI agent 的 MCP 工具清单：声明了启用的 MCP server 才注入
+    # （发现结果进程内缓存 5 分钟）；调用走 `agent-stack mcp call`
+    # 过控制面审计，agent 不自己拉 server。无声明零开销零污染。
+    try:
+        from agent_stack.gateways.mcp_tools import cached_surface
+        from agent_stack.gateways.mcp_tools import tool_prompt_block
+        _surface = cached_surface()
+        if _surface.servers or _surface.errors:
+            _block = tool_prompt_block(_surface.tools(),
+                                       errors=_surface.errors,
+                                       cli_hint=True)
+            if _block:
+                full = f"{full}\n\n{_block}"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
+        log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
 
     # ② 沙箱策略：Linux 默认 fail-closed；无 bwrap 的平台按配置显式降级。
     sandbox_note = ""

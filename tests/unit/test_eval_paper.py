@@ -6,21 +6,22 @@
       点估计落在区间内
   [B] bootstrap 配对差：seed 钉死 → 同输入同输出（R5 预注册纪律）；
       区间有序且含点估计邻域
-  [C] fake 执行器全链：3 task × R1 现役容器臂 × k=2 = 6 runs；
-      S0/C0 经典臂已退役，必须 fail-fast；统计段用明确标注的历史臂夹具
+  [C] 全部执行臂已退役（S0/C0 经典、R1 legacy unit_runner；R0 待 B3）：
+      新执行必须明确报错，禁止改标充当现役臂；统计段用明确标注的
+      历史臂夹具（3 task × R1 × k=2 = 6 行）
   [D] collect 指标（纯函数）：臂级 first_pass/逃逸率与 Wilson 区间、
       单位交付 token、pass^k、题×臂配对 bootstrap、pivot、R3 剔除候选
   [E] collect CLI 子进程：--json 与表格两种形态 rc=0
-  [F] R6 预算帽：--budget-tokens=1 → 评测器 watchdog 触帽终止，
-      censored=True、终态停在帽前相位（不假装 closed）
+  [F] R6 预算帽账面：censored 行入 collect 计数且不算交付；
+      带预算帽的新执行同样因臂退役被拒（不假装触帽 run）
   [G] R0 不可行路径：apply_arm_overlay/run_one 显式 NotImplementedError；
       CLI run --arm R0 rc=2 并说明待 B3
   [H] annotate：MAST 骨架生成（每交付一行）+ --check 一致性
       （合法通过；类别/模式错配拒绝）
   [I] run-matrix（E2 扩展）：断点续跑（预置半份 runs.jsonl → 只补缺格、
       二次调用全跳过）+ 失败隔离（注入单格崩溃 → 记缺不炸矩阵）
-  [I2] run-matrix CLI：fake 端到端（逐格进度+汇总）、R0 保持
-      NotImplementedError 语义（rc=2 待 B3）、未知臂 rc=2
+  [I2] run-matrix CLI：R1 退役逐格记缺（rc=1、汇总可见、不写行）、
+      R0 保持 NotImplementedError 语义（rc=2 待 B3）、未知臂 rc=2
   [J] report（E2 扩展）：main.tex booktabs 主表（基线 \textbf）、
       ablation.tex（R0 缺席注释占位）、三张 stdlib SVG 头部/形状合法、
       summary.json 机读数字、全产物逐字节确定性
@@ -33,6 +34,10 @@
       + 达成功效回算 + power CLI
   [N] collect 扩展：permutation/cohen_d/pass_k_by_arm 入 --json、
       透视带逃逸原始分子/分母（esc_num/esc_den）、表格输出新节
+  [O] Q1 现役 Quad 臂 fake 全链：临时 store 提交 → Quad 推进 closed →
+      隐藏验收后置真跑 → 账本行含 tokens/wall_s/tool_calls 与同预算
+      budget{tokens,wall_s,tool_calls}，标注 fake 非能力分数；隐藏验收
+      失败如实 passed=false；run-matrix --arms Q1 CLI 可跑
 
 全程 fake 执行器（剧本注入面接管 complete_json/会话执行器/租约 LLM），
 零真模型调用；每 run fresh tempfile HOME（run_env 隔离，退出还原）。
@@ -103,6 +108,27 @@ def _spec(task: dict, arm: str, k: int, **kw) -> dict:
     return d
 
 
+def _fixture_row(task: dict, arm: str, k: int, **kw) -> dict:
+    """历史臂 runs.jsonl 夹具行（明确标注：不是新执行产出）。
+
+    全部执行臂退役后，collect/report/matrix 的统计与续跑逻辑只能用
+    历史行形状验证；字段与 harvest() 的行契约对齐（REQUIRED_ROW_KEYS）。
+    """
+    sha = "a" * 64
+    row = {"run_id": f"fixture-{task['id']}-{arm.lower()}-k{k}",
+           "task": task["id"], "arm": arm, "k": k,
+           "run_ts": "2026-11-19 00:00:00", "config_sha": sha,
+           "config_sha_post": sha, "executor": "fake",
+           "topic": f"paper-{task['id']}-{arm.lower()}-k{k}",
+           "phase": "closed", "outcome": "", "first_pass": True,
+           "in_tok": 1000 + 10 * k, "out_tok": 200 + k,
+           "cache_read": 50, "calls": 5, "call_fail_rate": 0.0,
+           "duration_s": 1.0, "censored": False, "infra_events": 0,
+           "budget_tokens": None, "defects": []}
+    row.update(kw)
+    return row
+
+
 print("\n[A] Wilson 95% CI 边界（纯函数）")
 h.check("空分母 → (0,0)", EP.wilson_ci(0, 0) == (0.0, 0.0))
 lo0, hi0 = EP.wilson_ci(0, 5)
@@ -123,7 +149,7 @@ h.check("区间有序", c1[0] <= c1[1])
 h.check("区间含样本均值邻域", c1[0] <= 0.445 <= c1[1] or abs(c1[0] - 0.445) < 0.15)
 h.check("换 seed 结果不同（重采样真在动）", c1 != c3)
 
-print("\n[C] fake 执行器全链：3 task × R1 × k=2 → 6 runs")
+print("\n[C] R1 臂已退役：新执行明确报错；统计用历史夹具 3 task × R1 × k=2")
 tmp_root = Path(tempfile.mkdtemp(prefix="paper-eval-test-"))
 tasks_file = tmp_root / "tasks.json"
 tasks_file.write_text(json.dumps({"tasks": TASKS}, ensure_ascii=False),
@@ -132,9 +158,15 @@ r1_file = tmp_root / "runs-r1.jsonl"
 runs_file = tmp_root / "runs-stats-fixture.jsonl"
 rows: list[dict] = []
 try:
+    try:
+        EP.run_one(_spec(TASKS[0], "R1", 1))
+        h.check("run_one(R1) 拒绝（legacy 引擎已删）", False)
+    except RuntimeError as exc:
+        h.check("run_one(R1) 明确退役报错",
+                "R1" in str(exc) and "退役" in str(exc), str(exc))
     for k in (1, 2):
         for task in TASKS:
-            rows.append(EP.run_one(_spec(task, "R1", k)))
+            rows.append(_fixture_row(task, "R1", k))
     for r in rows:
         EP._append_row(str(r1_file), r)
     # S0/C0 只作为 collect/report 的历史臂统计夹具，不再执行已退役经典管线。
@@ -144,10 +176,10 @@ try:
             fixture["arm"] = arm
             fixture["run_id"] = "fixture-" + r["run_id"] + "-" + arm
             EP._append_row(str(runs_file), fixture)
-    h.check("R1 6 runs 全部产出", len(rows) == 6)
+    h.check("历史 R1 夹具 6 行", len(rows) == 6)
     h.check("行含协议必填字段", all(all(k in r for k in REQUIRED_ROW_KEYS)
                                    for r in rows))
-    h.check("R1 全部交付（phase=closed）",
+    h.check("历史 R1 夹具全部交付（phase=closed）",
             all(r["arm"] == "R1" and r["phase"] == "closed" for r in rows))
     h.check("first_pass 全真（无 topic.retried）",
             all(r["first_pass"] is True for r in rows))
@@ -157,7 +189,7 @@ try:
                 for r in rows))
     h.check("config_sha 前后一致（fake 不动供给表）",
             all(r["config_sha"] == r["config_sha_post"] for r in rows))
-    h.check("计量列全正（in/out/cache/calls 经 cwd 前缀归因）",
+    h.check("计量列全正（夹具行形状与 harvest 契约一致）",
             all(r["in_tok"] > 0 and r["out_tok"] > 0 and r["cache_read"] > 0
                 and r["calls"] > 0 for r in rows))
     h.check("censored 全 False（默认帽未触）",
@@ -221,11 +253,20 @@ try:
     h.check("表格形态 rc=0 且含臂行", proc2.returncode == 0
             and "S0" in proc2.stdout and "C0" in proc2.stdout)
 
-    print("\n[F] R6 预算帽：budget_tokens=1 → watchdog 触帽终止")
-    crow = EP.run_one(_spec(TASKS[0], "R1", 1, budget_tokens=1))
-    h.check("censored=True 且未交付（不假装 closed）",
-            crow["censored"] is True and crow["phase"] != "closed")
-    h.check("触帽前已有真实计量", crow["in_tok"] + crow["out_tok"] > 0)
+    print("\n[F] R6 预算帽账面：censored 入账不算交付；新执行仍退役拒绝")
+    try:
+        EP.run_one(_spec(TASKS[0], "R1", 1, budget_tokens=1))
+        h.check("带预算帽 run_one(R1) 拒绝", False)
+    except RuntimeError as exc:
+        h.check("带预算帽也不假装触帽 run（退役报错）",
+                "退役" in str(exc), str(exc))
+    crow = _fixture_row(TASKS[0], "R1", 1, censored=True, phase="running",
+                        budget_tokens=1)
+    cm = EP.arm_metrics([crow])
+    h.check("censored=True 入 collect 计数且未交付（不假装 closed）",
+            cm["censored"] == 1 and cm["delivered"] == 0
+            and crow["phase"] != "closed")
+    h.check("触帽行带计量列", crow["in_tok"] + crow["out_tok"] > 0)
     EP._append_row(str(tmp_root / "runs-censored.jsonl"), crow)
 
     print("\n[G] R0 不可行路径（显式 NotImplementedError，待 B3）")
@@ -317,14 +358,17 @@ try:
     for r in seed_rows:        # 预置半份：t1/R1 的 k=1、k=2 两格视为已完成
         EP._append_row(str(mfile), r)
     m_tasks = [TASKS[0], TASKS[1]]
+    def _fake_one(spec):
+        return _fixture_row(spec["task"], spec["arm"], spec["k"])
+
     s1 = EP.run_matrix(m_tasks, ["R1"], 2, budget_tokens=None,
-                       executor="fake", out=str(mfile), one_fn=EP.run_one)
+                       executor="fake", out=str(mfile), one_fn=_fake_one)
     h.check("预置 2 格 → 只补跑 2 格（ran=2 skipped=2 failed=0）",
             s1["ran"] == 2 and s1["skipped"] == 2 and s1["failed"] == 0)
     h.check("续跑后文件 4 行（预置 2 + 新跑 2，不重复）",
             len(mfile.read_text(encoding="utf-8").strip().splitlines()) == 4)
     s2 = EP.run_matrix(m_tasks, ["R1"], 2, budget_tokens=None,
-                       executor="fake", out=str(mfile), one_fn=EP.run_one)
+                       executor="fake", out=str(mfile), one_fn=_fake_one)
     h.check("二次调用全跳过（ran=0 skipped=4 failed=0）",
             s2["ran"] == 0 and s2["skipped"] == 4 and s2["failed"] == 0)
     h.check("二次调用不再追加行",
@@ -333,7 +377,7 @@ try:
     def _flaky(spec):
         if spec["task"]["id"] == "t2" and spec["k"] == 2:
             raise RuntimeError("注入的单格崩溃")
-        return EP.run_one(spec)
+        return _fake_one(spec)
 
     mfile2 = tmp_root / "runs-matrix2.jsonl"
     s3 = EP.run_matrix(m_tasks, ["R1"], 2, budget_tokens=None,
@@ -343,17 +387,18 @@ try:
     h.check("崩溃格不写行（文件 3 行）",
             len(mfile2.read_text(encoding="utf-8").strip().splitlines()) == 3)
 
-    print("\n[I2] run-matrix CLI：fake 端到端 + R0/未知臂 fail-fast")
+    print("\n[I2] run-matrix CLI：R1 退役逐格记缺 + R0/未知臂 fail-fast")
     mfile3 = tmp_root / "runs-matrix3.jsonl"
     proc7 = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
          "run-matrix", "--task", str(tasks_file), "--arms", "R1",
          "--k", "1", "--executor", "fake", "--out", str(mfile3)],
         capture_output=True, text=True)
-    h.check("run-matrix CLI fake 端到端 rc=0", proc7.returncode == 0,
-            proc7.stderr[-400:])
-    h.check("3 任务 × 1 臂 × k1 → 3 行",
-            len(mfile3.read_text(encoding="utf-8").strip().splitlines()) == 3)
+    h.check("run-matrix CLI R1 退役 → rc=1（格失败记缺）",
+            proc7.returncode == 1, proc7.stderr[-400:])
+    h.check("退役格不写行（无 runs 或 0 行）",
+            not mfile3.exists()
+            or not mfile3.read_text(encoding="utf-8").strip())
     h.check("stderr 有逐格进度与汇总", "[1/3]" in proc7.stderr
             and "汇总" in proc7.stderr)
     proc8 = subprocess.run(
@@ -553,6 +598,56 @@ try:
     h.check("collect 表格含置换检验/Cohen/透视节",
             proc14.returncode == 0 and "置换" in proc14.stdout
             and "Cohen" in proc14.stdout and "透视" in proc14.stdout)
+
+    print("\n[O] Q1 现役 Quad 臂 fake 全链 + 隐藏验收 + 同预算账本")
+    q1_task = {"id": "q1t", "goal": "完成交付任务",
+               "acceptance": {"verify_commands": ["test -s report.md"]},
+               "artifacts": [{"path": "report.md",
+                              "content": "# 报告\n\n正文 done。\n"}],
+               "hidden_acceptance": "grep -q done report.md",
+               "budget_wall_s": 600, "budget_tool_calls": 100}
+    q1 = EP.run_one(_spec(q1_task, "Q1", 1, budget_tokens=1000000))
+    h.check("Q1 fake 全链 closed/COMPLETED",
+            q1["phase"] == "closed" and q1["root_phase"] == "COMPLETED",
+            str({k: q1.get(k) for k in ("phase", "root_phase",
+                                        "failure_reason")}))
+    h.check("Q1 隐藏验收后置真跑通过",
+            q1["hidden_acceptance_passed"] is True and q1["passed"] is True)
+    h.check("Q1 账本行含 tokens/wall/tool_calls 同预算字段",
+            q1["tokens"] == q1["in_tok"] + q1["out_tok"] > 0
+            and q1["wall_s"] > 0 and q1["tool_calls"] > 0
+            and q1["budget"] == {"tokens": 1000000, "wall_s": 600.0,
+                                 "tool_calls": 100}, str(q1.get("budget")))
+    h.check("Q1 fake 标注明确（非能力分数）",
+            q1["mode"] == "fake" and q1["fake"] is True
+            and q1["capability_claim"] is False
+            and q1["model"] == "fake-quad")
+    h.check("Q1 行含协议必填字段",
+            all(k in q1 for k in REQUIRED_ROW_KEYS))
+    q1_bad = EP.run_one(_spec(
+        {**q1_task, "id": "q1bad",
+         "hidden_acceptance": "grep -q NOT-PRESENT report.md"},
+        "Q1", 1, budget_tokens=1000000))
+    h.check("Q1 隐藏验收失败如实入账（不冒充通过）",
+            q1_bad["hidden_acceptance_passed"] is False
+            and q1_bad["passed"] is False and q1_bad["score"] == 0.0)
+    q1_file = tmp_root / "tasks-q1.json"
+    q1_file.write_text(json.dumps({"tasks": [q1_task]}, ensure_ascii=False),
+                       encoding="utf-8")
+    q1_out = tmp_root / "runs-q1.jsonl"
+    proc15 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "run-matrix", "--task", str(q1_file), "--arms", "Q1",
+         "--k", "1", "--executor", "fake", "--budget-tokens", "1000000",
+         "--out", str(q1_out)], capture_output=True, text=True)
+    q1_rows = [json.loads(ln) for ln in
+               q1_out.read_text(encoding="utf-8").splitlines() if ln.strip()] \
+        if q1_out.exists() else []
+    h.check("run-matrix --arms Q1 CLI 可跑并落账一行",
+            proc15.returncode == 0 and len(q1_rows) == 1
+            and q1_rows[0]["arm"] == "Q1"
+            and q1_rows[0]["phase"] == "closed",
+            proc15.stderr[-300:])
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)
 

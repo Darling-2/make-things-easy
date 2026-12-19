@@ -70,6 +70,15 @@ class ApiAgent:
         tools = str(opts.get("tools") or "none").strip().lower()
         self.tools = tools if tools in ("none", "files", "full") else "none"
         self.max_steps = max(1, int(opts.get("max_steps") or 8))
+        # MCP 工具面：opts.mcp=true/auto 时把配置声明的 MCP server
+        # 工具注入工具表（调用经控制面审计）。默认关：复制样例配置
+        # 不自动拉起外部进程，与 mcp_servers.enabled 同口径。
+        mcp_opt = opts.get("mcp")
+        self.mcp_enabled = mcp_opt is True or str(
+            mcp_opt or "").strip().lower() in ("true", "auto", "on")
+        self._mcp_surface = opts.get("_mcp_surface")  # 测试注入
+        self._mcp_tools: list[dict] = []
+        self._mcp_errors: list[str] = []
 
     # ── 协议 ────────────────────────────────────────────────
     def _body(self, req: RunRequest, messages: list[dict]) -> dict:
@@ -116,12 +125,41 @@ class ApiAgent:
         return max(1, int(min(self.timeout_s, left)))
 
     # ── 工具 ────────────────────────────────────────────────
+    def _mcp(self):
+        """惰性建 MCP 工具面并发现。失败留痕不抛（降级为无 MCP 工具）。"""
+        if self._mcp_surface is None:
+            from agent_stack.gateways.mcp_tools import surface_from_config
+            self._mcp_surface = surface_from_config()
+        if not self._mcp_tools and not self._mcp_errors:
+            self._mcp_tools = self._mcp_surface.tools()
+            self._mcp_errors = list(self._mcp_surface.errors)
+        return self._mcp_surface
+
     def _allowed_tools(self) -> set[str]:
         if self.tools == "full":
-            return _FULL_TOOLS
-        if self.tools == "files":
-            return _FILES_TOOLS
-        return set()
+            allowed = set(_FULL_TOOLS)
+        elif self.tools == "files":
+            allowed = set(_FILES_TOOLS)
+        else:
+            allowed = set()
+        if self.mcp_enabled:
+            self._mcp()
+            allowed |= {t["name"] for t in self._mcp_tools}
+        return allowed
+
+    def _tool_help(self, tools: set[str]) -> str:
+        help_text = _TOOL_HELP if tools - {
+            t["name"] for t in self._mcp_tools} else ""
+        if self.mcp_enabled and (self._mcp_tools or self._mcp_errors):
+            from agent_stack.gateways.mcp_tools import tool_prompt_block
+            block = tool_prompt_block(self._mcp_tools,
+                                      errors=self._mcp_errors)
+            if block:
+                help_text += (
+                    "\n" + block + "\n调用 MCP 工具同样只输出一个 JSON："
+                    '\n  {"tool": "mcp__<server>__<tool>", '
+                    '"args": {<参数>}}\n')
+        return help_text
 
     def _resolve(self, req: RunRequest, raw: str) -> Path:
         cwd = Path(req.cwd).resolve()
@@ -132,6 +170,15 @@ class ApiAgent:
         return target
 
     def _tool(self, req: RunRequest, name: str, args: dict) -> str:
+        if name.startswith("mcp__"):
+            if not self.mcp_enabled:
+                return "ERROR: MCP 工具未开启（驱动配置 mcp 需要 true）"
+            surface = self._mcp()
+            if name not in {t["name"] for t in self._mcp_tools}:
+                return f"ERROR: 未发现的 MCP 工具 {name}（不在工具清单内）"
+            payload = surface.call(name, args,
+                                   actor=f"api_agent:{req.role}")
+            return surface.result_text(payload)
         try:
             if name == "read_file":
                 path = self._resolve(req, str(args.get("path") or ""))
@@ -163,6 +210,10 @@ class ApiAgent:
                 command = str(args.get("command") or "").strip()
                 if not command:
                     return "ERROR: run_command 需要 command"
+                from agent_stack.runtime.sandbox import refuse_reason
+                why = refuse_reason(command)
+                if why:
+                    return f"ERROR: 命令被拒绝：{why}"
                 from agent_stack.ports import exec as P_EXEC
                 result = P_EXEC.run(command, cwd=req.cwd, timeout=60,
                                     shell=True)
@@ -182,7 +233,8 @@ class ApiAgent:
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
         tools = self._allowed_tools()
-        prompt = req.prompt + (_TOOL_HELP if tools else "")
+        prompt = req.prompt + (self._tool_help(tools) if tools
+                               or self._mcp_errors else "")
         messages.append({"role": "user", "content": prompt})
         # 总预算：调用方给了就用它的；没给就按一次 API 超时封顶，
         # 不让工具循环把 8 次 600 秒叠成 80 分钟。

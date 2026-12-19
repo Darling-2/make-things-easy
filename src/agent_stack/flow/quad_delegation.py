@@ -93,8 +93,18 @@ def verification_level(signals: WorkSignals) -> str:
     return "objective_or_rubric"
 
 
-def assess(raw_signals: dict | WorkSignals | None) -> DelegationDecision:
-    """决定工作形状。默认 solo；拆分必须跨过协调成本门槛。"""
+def assess(raw_signals: dict | WorkSignals | None,
+           thresholds: dict | None = None) -> DelegationDecision:
+    """决定工作形状。默认 solo；拆分必须跨过协调成本门槛。
+
+    ``thresholds`` 为校准层（flow/calibration）有界自调的门槛：
+    ``delegation_net_threshold`` / ``fanout_min_slices``。None 时用
+    设计默认值（与校准 DEFAULTS 一致）；校准只在有界区间内移动，
+    本函数仍是确定性的。
+    """
+    thr = thresholds or {}
+    net_threshold = float(thr.get("delegation_net_threshold", 0.02))
+    fanout_min = float(thr.get("fanout_min_slices", 0.65))
     s = (raw_signals if isinstance(raw_signals, WorkSignals)
          else WorkSignals.from_dict(raw_signals))
     benefit = (
@@ -117,8 +127,8 @@ def assess(raw_signals: dict | WorkSignals | None) -> DelegationDecision:
             and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7):
         shape, mode, max_children = "tournament", "standard", 3
         rationale.append("高风险且难客观判定：独立多路尝试的信息价值高于细拆")
-    elif (s.independent_slices >= 0.65 and s.coupling <= 0.45
-            and s.interface_clarity >= 0.6 and net > 0.02):
+    elif (s.independent_slices >= fanout_min and s.coupling <= 0.45
+            and s.interface_clarity >= 0.6 and net > net_threshold):
         if s.context_load >= 0.75 and s.uncertainty >= 0.55:
             shape, mode, max_children = "tree", "standard", 6
             rationale.append("独立切片仍有高上下文/高不确定性，允许递归所有权")
@@ -266,7 +276,13 @@ def parse_delegation_request(text):
     signals = request.get("signals")
     if not isinstance(signals, dict):
         problems.append("signals 必须是对象；省略信号不能绕过 solo 判定")
-    decision = assess(signals if isinstance(signals, dict) else None)
+    try:
+        from agent_stack.flow import calibration as CAL
+        thresholds = CAL.current()
+    except Exception:  # noqa: BLE001  # noqa: swallow（校准层不可用回落设计门槛，委派判定不被拖垮）
+        thresholds = None
+    decision = assess(signals if isinstance(signals, dict) else None,
+                      thresholds=thresholds)
     if decision.shape == "solo":
         problems.append(
             "自报信号不支持拆分（耦合/共享状态过高或接口不清）："

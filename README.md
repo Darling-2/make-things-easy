@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.74.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.80.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -81,7 +81,8 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 
 ### Measurement
 - Append-only attempt ledger (locked, bounded fields, spec hashed) plus `recommend()` calibration by success rate and tokens per success; insufficient samples produce no recommendation.
-- `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive` and `flat_fanout` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape only; pilot tasks are calibration placeholders, not capability evidence.
+- `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive`, `flat_fanout` and `Q1` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape only; pilot tasks are calibration placeholders, not capability evidence.
+- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm (S0/C0/R1 retired, R0 pending): it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` — harness evidence, not capability scores. Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
 
 ## Safety boundaries
 
@@ -109,6 +110,7 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" --origin human --name my-task
+python3 scripts/flow.py run --topic my-task   # advance one round (submit prints this path; or run --loop / agent-flow daemon)
 python3 scripts/flow.py brief my-task     # how the system understood the goal
 python3 scripts/flow.py result my-task    # delivery result card (--json for machines)
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
@@ -149,7 +151,11 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | `dashboard/`, `roles/`, `skills/`, `config/`, `systemd/` | Web console, role prompts, skills, config templates, service units |
 | `tests/` | Script-style offline tests with negative cases for gates |
 
-Legacy note: the classic pipeline/unit container remains for compatibility, frozen by import ratchets and observed by `scripts/legacy-drain.py`; new work goes through Quad. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
+Legacy note: the classic pipeline and legacy unit engine are deleted; Quad is the sole delivery engine, and `scripts/legacy-drain.py` only observes leftover legacy topic records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
+
+## What changed in v6.75–v6.80
+
+External-reuse batch (progress-ledger stall detection, proposal novelty dedup, cognitive types); portable plugin architecture (agent registry discovery, per-Unit agent routing, magpie/LiteLLM gateway presets); enterprise hardening (per-Unit dispatch wired, feedback loop, checker confidence, terminal lock, corrupt-Unit isolation); deletion of design-conflicting legacy (omniroute shim, legacy unit engine, classic pipeline — Quad is the sole engine); OTel gen_ai export and agent/gateway discovery; autonomy landing via Quad intake, Q1 equal-budget bench arm (fake executor only), hard token/wall budget gate, first-use closure; MCP client and tool-surface injection with audit; checker cross-family independence by default; explorer-outward / manager-inward autonomy roles with model analyzer; bounded calibration auto-tuning; human intervention closure (numbered needs-human actions, one-click quarantine recovery); structured JSON observability with Prometheus export; default-deny minimal-visibility sandbox for verify and strict Quad agent sessions alike (toolchain closure mounted explicitly, degradation is an explicit event, never a silent full-disk fallback). See [CHANGELOG.md](CHANGELOG.md) and [docs/PR2_SUMMARY_ZH.md](docs/PR2_SUMMARY_ZH.md).
 
 ## What changed in v6.65–v6.74
 
@@ -159,8 +165,8 @@ Adaptive dynamic delegation and typed handoff; whole-project hardening (sandbox 
 
 - No equal-budget single-agent benchmark result yet: mechanism design is principled, superiority is **not** yet measured. Run the bench pilot with a real adapter before claiming gains.
 - Planner investigation is control-plane excerpt readback, not a free tool session. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
-- Sandbox: network is off for verify commands where the kernel supports it; filesystem is not default-deny, and API/classic/external execution paths have weaker isolation than Quad sessions.
-- Legacy deletion, plane split, CLI consolidation and generated-data removal are roadmap items gated on drain evidence, not done.
+- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and the legacy scripts/ overlay sessions still have weaker isolation.
+- Legacy engine and classic pipeline are deleted; plane split, CLI consolidation and generated-data removal remain roadmap items, not done.
 - This is a self-hosted source release for review, not a turnkey product. Audit and roadmap docs are the authority on boundaries: [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md), [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md).
 
 ## Documentation

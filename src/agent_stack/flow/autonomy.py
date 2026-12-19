@@ -8,6 +8,13 @@ DISCOVERING，而全仓库没有一处会创建这种 topic——于是整条自
 `flow submit --origin autonomous` 这一条人工命令能触发，等于没有自主。
 管理者 agent（`agents/manager.py`）同样：写好了、能跑，但没有任何调度入口。
 
+双角色分工（2026-12-19 用户定义，管线在 `flow/autonomy_roles.py`）：
+- **探索者向外**：高强度上网者。按自身能力缺口生成研究任务，取
+  GitHub/论文/文档外部资料与自身对比，产出 adopt/adapt/reject 结构化提议。
+- **管理者向内**：监控自身指标（attempt/失败模式/预算/checker 分歧/
+  停滞/代码规模），向内思考产出内部改进提议。
+两者提议同队列、来源字段区分 external/internal，统一经检查者→Quad intake。
+
 这个模块把两者接上，并且刻意做成**独立进程**（`agent-autonomy.service`），
 不塞进 flow 循环：
 
@@ -46,6 +53,7 @@ from pathlib import Path
 from agent_stack.contracts import Origin, TopicPhase, WorkstreamState
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import obslog as OBS
 from agent_stack.ports import process as PPROC
 from agent_stack.ports.state import JsonState
 from agent_stack.runtime.paths import home, life_dir
@@ -74,7 +82,13 @@ DEFAULT_SEEDS = (
 DEFAULTS = {
     "enabled": True,
     "interval_s": 3600,
+    # 双角色各自节奏与配额：探索者高强度上网（默认每小时一轮外部研究），
+    # 管理者向内体检更稀疏（6 小时）；每日配额分开，互不挤占。
+    "explorer_every_s": 3600,
     "manager_every_s": 21600,
+    "explorer_max_per_day": 12,
+    "manager_max_per_day": 4,
+    "explorer_fetch_budget": 6,
     "max_per_day": 12,
     "idle_grace_s": 600,
     "discovery_rounds": 2,
@@ -126,7 +140,9 @@ def _limits() -> dict:
         out["auto_retry"] = bool(L.get("autonomy.auto_retry",
                                        DEFAULTS["auto_retry"]))
         out["lessons"] = bool(L.get("autonomy.lessons", DEFAULTS["lessons"]))
-        for k in ("interval_s", "manager_every_s", "max_per_day",
+        for k in ("interval_s", "explorer_every_s", "manager_every_s",
+                  "explorer_max_per_day", "manager_max_per_day",
+                  "explorer_fetch_budget", "max_per_day",
                   "idle_grace_s", "discovery_rounds",
                   "auto_retry_max", "auto_retry_cooldown_s"):
             v = L.get(f"autonomy.{k}", DEFAULTS[k])
@@ -166,7 +182,10 @@ def _blank() -> dict:
     # 必须同时加在这里**，否则写入成功、读回即丢——产出账第一次实测就是这么
     # 静默归零的（2026-11-05，写进去了、load 回来没了，像没发生过）。
     return {"last_at": "", "last_kind": "", "last_result": "", "last_topic": "",
-            "last_manager_at": "", "day": "", "count_today": 0,
+            "last_manager_at": "", "last_explorer_at": "",
+            "explorer_count_today": 0, "manager_count_today": 0,
+            "research_cursor": 0,
+            "day": "", "count_today": 0,
             "proposals": [], "seed_cursor": 0, "history": [],
             #: 已经拿来当过探索种子的失败 topic。退休名单只增不减（截尾 20 条），
             #: 人手动重试某条 topic 时会把它从 FAILED 挪走，名单留着不影响。
@@ -528,6 +547,8 @@ def _daily_ok(st: dict, cfg: dict) -> tuple[bool, str]:
     if st.get("day") != day:
         st["day"] = day
         st["count_today"] = 0
+        st["explorer_count_today"] = 0
+        st["manager_count_today"] = 0
         _save(st)  # tick 后续会重载状态，跨日清零必须先落盘
     cap = int(cfg["max_per_day"] or 0)
     if cap and int(st.get("count_today") or 0) >= cap:
@@ -734,25 +755,85 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     rep = Manager().review_flow(material=digest(store), cwd=_stack(),
                                 store=store, log=log)
     findings = to_findings(rep, author="manager")
+    # 向内自省（确定性指标提议）：与模型体检互补——模型看摘要，
+    # 指标规则看账本数字；两路提议同标 origin_kind=internal 入同一队列。
+    from agent_stack.flow import autonomy_roles as AR
+    metrics = AR.collect_internal_metrics(store, stack_root=_stack())
+    internal = AR.internal_proposals(metrics)
     st = load_state()
-    have = {p.get("problem") for p in st.get("proposals") or []}
-    added = []
+    raw = []
     for f in findings:
-        if f.problem in have:
-            continue
-        added.append({**f.to_dict(), "used_at": ""})
-    st["proposals"] = (st.get("proposals") or []) + added
+        d = f.to_dict()
+        d.setdefault("root_cause", "")
+        p = AR.normalize_proposal(d, origin_kind="internal", author="manager")
+        if p:
+            raw.append(p)
+    queue, added = AR.enqueue(st.get("proposals") or [], raw + internal)
+    st["proposals"] = queue
     st["last_manager_at"] = now()
     _save(st)
-    _log_row({"kind": "manager", "verdict": rep.get("verdict"),
+    _log_row({"kind": "manager", "origin_kind": "internal",
+              "verdict": rep.get("verdict"),
               "problems": len(rep.get("problems") or []),
-              "proposals": len(added), "model": rep.get("_model", ""),
+              "proposals": len(added),
+              "internal_metric_proposals": len(internal),
+              "attempts": metrics.get("attempts"),
+              "model": rep.get("_model", ""),
               "parse_error": rep.get("parse_error", "")})
     log(f"  · 管理者结论={rep.get('verdict')}，新增提议 {len(added)} 条")
-    return {"kind": "manager", "verdict": rep.get("verdict"),
+    return {"kind": "manager", "origin_kind": "internal",
+            "verdict": rep.get("verdict"),
             "problems": rep.get("problems") or [],
-            "proposals": added, "model": rep.get("_model", ""),
+            "proposals": added, "metrics": metrics,
+            "model": rep.get("_model", ""),
             "governance": governed}
+
+
+def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
+                  log=None) -> dict:
+    """探索者向外一轮：能力缺口 → 外部研究 → 结构化提议入队。
+
+    只产提议不立项：提议经 `_pick_seed` → discovery 检查者 → Quad
+    intake 落地。无网明确降级（degraded=True），不伪造外部证据；
+    内部指标的 weak_themes 喂给研究任务排序（向内问题、向外找答案）。
+    """
+    from agent_stack.flow import autonomy_roles as AR
+    log = log or (lambda m: None)
+    cfg = _limits()
+    st = load_state()
+    metrics = AR.collect_internal_metrics(store, stack_root=_stack())
+    cache = life_dir() / "research" / "cache"
+    if analyzer is None and os.environ.get(
+            "AGENT_STACK_EXPLORER_ANALYZER", "").strip().lower() \
+            != "deterministic":
+        # 默认深度对比走执行壳模型会话（有界：每任务一次、600s 封顶）；
+        # 模型不可用自动降级确定性评估并标注。显式 env 可关回纯确定性。
+        analyzer = AR.make_model_analyzer(log=log)
+    out = AR.explorer_research(
+        metrics=metrics, cursor=int(st.get("research_cursor") or 0),
+        fetcher=fetcher, analyzer=analyzer,
+        fetch_budget=int(cfg.get("explorer_fetch_budget") or 6),
+        cache_dir=cache, log=log)
+    queue, added = AR.enqueue(st.get("proposals") or [], out["proposals"])
+    st["proposals"] = queue
+    st["research_cursor"] = out["next_cursor"]
+    st["last_explorer_at"] = now()
+    _save(st)
+    _log_row({"kind": "explorer", "origin_kind": "external",
+              "tasks": [t["theme"] for t in out["tasks"]],
+              "fetches": out["fetches"], "proposals": len(added),
+              "degraded": out["degraded"],
+              "analyzer_mode": out.get("analyzer_mode", ""),
+              "analyzer_calls": out.get("analyzer_calls", 0),
+              "analyzer_fallbacks": out.get("analyzer_fallbacks", 0),
+              "errors": out["errors"][:4]})
+    log(f"  · 探索者外部研究：{len(out['tasks'])} 个主题、"
+        f"取数 {out['fetches']} 次、新增提议 {len(added)} 条"
+        + ("（降级：外部源不可达）" if out["degraded"] else ""))
+    return {"kind": "explorer", "origin_kind": "external",
+            "proposals": added, "degraded": out["degraded"],
+            "analyzer_mode": out.get("analyzer_mode", ""),
+            "errors": out["errors"], "tasks": out["tasks"]}
 
 
 def note_explorer_proposals(props: list[dict], *, log=None) -> int:
@@ -765,31 +846,33 @@ def note_explorer_proposals(props: list[dict], *, log=None) -> int:
     空字段/非字典直接丢。
     """
     log = log or (lambda m: None)
+    from agent_stack.flow import autonomy_roles as AR
     clean: list[dict] = []
-    for i, p in enumerate(props or []):
+    for p in props or []:
         if not isinstance(p, dict):
             continue
-        problem = str(p.get("problem") or "").strip()
-        proposal = str(p.get("proposal") or "").strip()
-        if not problem or not proposal:
-            continue
-        clean.append({
-            "id": (f"m-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{i}"),
-            "source": "explorer", "author": "explorer",
-            "problem": problem[:1200], "proposal": proposal[:1200],
-            "evidence": [str(x) for x in (p.get("evidence") or []) if str(x).strip()][:6],
-            "expected_benefit": str(p.get("expected_benefit") or "")[:600],
-            "risks": [str(x) for x in (p.get("risks") or []) if str(x).strip()][:6],
-            "used_at": "",
-        })
+        raw = dict(p)
+        if not raw.get("sources"):
+            raw["sources"] = [str(x) for x in (raw.get("evidence") or [])
+                              if str(x).strip().startswith("http")]
+        # 顺带提议若无外部来源，仍按 external 入队但标注来源缺失：
+        # 它来自探索会话本身，检查者会核证据；与 explorer_tick 的
+        # 硬来源要求区分（那里是管线产出，这里是会话顺带发现）。
+        if not raw["sources"]:
+            raw["sources"] = [{"kind": "session", "url": "about:explorer-session",
+                               "title": "探索会话顺带发现（待检查者核证据）",
+                               "fetched_at": ""}]
+        np = AR.normalize_proposal(raw, origin_kind="external",
+                                   author="explorer")
+        if np:
+            clean.append(np)
     if not clean:
         return 0
     st = load_state()
-    have = {p.get("problem") for p in st.get("proposals") or []}
-    added = [p for p in clean if p["problem"] not in have]
+    queue, added = AR.enqueue(st.get("proposals") or [], clean)
     if not added:
         return 0
-    st["proposals"] = (st.get("proposals") or []) + added
+    st["proposals"] = queue
     _save(st)
     _log_row({"kind": "explorer_proposals", "added": len(added),
               "problems": [p["problem"][:80] for p in added]})
@@ -814,11 +897,20 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
         for p in st.get("proposals") or []:
             if p.get("used_at") or p.get("source") != src:
                 continue
+            srcs = "；".join(str(x.get("url") or "") for x in
+                             (p.get("sources") or []) if isinstance(x, dict))
             seed = (f"{p.get('problem', '')}\n\n"
                     f"提议：{p.get('proposal', '')}\n"
-                    f"证据：{'；'.join(p.get('evidence') or [])}\n"
-                    "请核实这条提议：它是否真的成立、有没有更简单的做法、"
-                    "会不会弄坏现有系统。")
+                    f"来源类型：{p.get('origin_kind') or src}"
+                    + (f"｜复用方式：{p.get('reuse_mode')}" if p.get("reuse_mode") else "")
+                    + (f"\n与自身差异：{p.get('diff_vs_self')}" if p.get("diff_vs_self") else "")
+                    + (f"\n根因假设：{p.get('root_cause')}" if p.get("root_cause") else "")
+                    + f"\n证据：{'；'.join(p.get('evidence') or [])}"
+                    + (f"\n外部来源：{srcs}" if srcs else "")
+                    + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
+                    + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
+                    + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
+                      "会不会弄坏现有系统。落地统一经 Quad intake。")
             return seed, src, str(p.get("id") or ""), ""
 
     # ── 交付后增量探索（2026-11-14 用户维度类比）────────────────
@@ -1428,6 +1520,9 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                 st["last_retry_topic"] = rt["topic"]
                 st["last_retry_kind"] = rt.get("kind", "auto_retry")
                 _save(st)
+                OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                              kind="retrial", topic=str(rt.get("topic") or ""))
+                OBS.counter("autonomy_ticks", {"kind": "retrial"})
                 return rt
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动重试坏了不该拖死整条自主线，下一轮再来）
             log(f"  ! 自动重试失败：{type(exc).__name__}: {exc}")
@@ -1466,6 +1561,11 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                 st["last_result"] = f"{sp['proposed']} 条战略提案"
                 st["count_today"] = int(st.get("count_today") or 0) + 1
                 _save(st)
+                OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                              kind="strategy", proposals=int(sp["proposed"]))
+                OBS.counter("autonomy_ticks", {"kind": "strategy"})
+                OBS.counter("autonomy_proposals", {"kind": "strategy"},
+                            value=int(sp["proposed"]))
                 return {"kind": "strategy", **sp}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（提案坏了继续探索）
             log(f"  ! 战略提案失败：{type(exc).__name__}: {exc}")
@@ -1480,20 +1580,37 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
             if age < int(cfg["interval_s"]):
                 return {"skipped": f"距上轮 {int(age)}s < {cfg['interval_s']}s"}
 
-        # 体检与探索共用一个"最近一次"，但体检更稀疏。
-        need_manager = True
-        lm = st.get("last_manager_at") or ""
-        if lm:
+        # 双角色各自节奏与每日配额：管理者向内（稀疏）、探索者向外
+        # （高强度）、discover 立项消费提议队列。到期且未超配额者先跑；
+        # 都不到期时跑 discover 消费已有提议。
+        def _due(last_key, every_key):
+            last = st.get(last_key) or ""
+            if not last:
+                return True
             try:
-                need_manager = (time.time() - datetime.strptime(
-                    lm, "%Y-%m-%d %H:%M:%S").timestamp()
-                    >= int(cfg["manager_every_s"]))
+                return (time.time() - datetime.strptime(
+                    last, "%Y-%m-%d %H:%M:%S").timestamp()
+                    >= int(cfg.get(every_key) or 0))
             except ValueError:
-                need_manager = True
-        kind = "manager" if need_manager else "discover"
+                return True
+
+        def _quota(count_key, cap_key):
+            cap = int(cfg.get(cap_key) or 0)
+            return not cap or int(st.get(count_key) or 0) < cap
+
+        if _due("last_manager_at", "manager_every_s") and \
+                _quota("manager_count_today", "manager_max_per_day"):
+            kind = "manager"
+        elif "explorer_every_s" in cfg and \
+                _due("last_explorer_at", "explorer_every_s") and \
+                _quota("explorer_count_today", "explorer_max_per_day"):
+            kind = "explorer"
+        else:
+            kind = "discover"
 
         try:
             out = (manager_tick(store, log=log) if kind == "manager"
+                   else explorer_tick(store, log=log) if kind == "explorer"
                    else discover_tick(store, log=log))
         except Exception as exc:  # noqa: BLE001
             # 自主线自己坏了不该把进程带死：记一行、下一轮再来。
@@ -1507,7 +1624,26 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                                 or out.get("error") or "")[:200]
         st["last_topic"] = str(out.get("topic") or "")
         st["count_today"] = int(st.get("count_today") or 0) + 1
+        if kind == "manager":
+            st["manager_count_today"] = int(st.get("manager_count_today") or 0) + 1
+        elif kind == "explorer":
+            st["explorer_count_today"] = int(st.get("explorer_count_today") or 0) + 1
         _save(st)
+        # 结构化 tick 结果（obslog）：提议数/topic 是聚合面，提议原文不进日志。
+        _proposals = out.get("proposals")
+        OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                      level=OBS.WARNING if out.get("error") else OBS.INFO,
+                      kind=kind, topic=str(out.get("topic") or ""),
+                      proposals=(len(_proposals)
+                                 if isinstance(_proposals, list)
+                                 else _proposals),
+                      error=bool(out.get("error")))
+        OBS.counter("autonomy_ticks", {"kind": kind})
+        _n_proposals = (len(_proposals) if isinstance(_proposals, list)
+                        else _proposals if isinstance(_proposals, int) else 0)
+        if _n_proposals > 0:
+            OBS.counter("autonomy_proposals", {"kind": kind},
+                        value=_n_proposals)
         return out
 
 
@@ -1546,6 +1682,7 @@ def main_loop(*, interval: int = 60, log=None) -> int:
     return 0
 
 
-__all__ = ["tick", "manager_tick", "discover_tick", "digest", "status",
+__all__ = ["tick", "manager_tick", "explorer_tick", "discover_tick",
+           "digest", "status",
            "load_state", "main_loop", "DEFAULTS", "DEFAULT_SEEDS",
            "state_path"]

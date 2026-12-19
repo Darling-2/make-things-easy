@@ -23,7 +23,7 @@ sys.path.insert(0, str(STACK / "scripts"))
 sys.path.insert(0, str(STACK / "src"))
 
 if not sys.platform.startswith("linux"):
-    print(f"SKIP: 需要 Linux（pipeline 依赖 fcntl），当前 {sys.platform}")
+    print(f"SKIP: 需要 Linux（依赖 fcntl），当前 {sys.platform}")
     sys.exit(0)
 
 import dispatch as DS  # noqa: E402  scripts/dispatch.py（IO）

@@ -165,7 +165,7 @@ def new(name: str, role: str = "worker", goal: str = "") -> tuple[int, str]:
         # 软链接，不搬迁。这样"空闲优化"仍然操作原来的 ~/life 与 ~/agent-stack。
         ws = d / "workspace"
         for src, alias in ((HOME / "life", "life"),
-                           (HOME / "agent-stack", "agent-stack")):
+                           (Path(__file__).resolve().parent.parent, "agent-stack")):
             link = ws / alias
             if not link.exists() and src.exists():
                 link.symlink_to(src)
@@ -486,7 +486,7 @@ def add_task(name: str, tid: str, role: str, goal: str, verify: list[str],
 
     与 enqueue 的区别：enqueue 是"交给 bridge 去执行"，会落一个 queue/*.json；
     add_task 是"控制面自己执行，但要让账本知道有这个任务"。
-    控制面（pipeline）需要账本，因为：书记员要从账本取 verify_commands、
+    控制面需要账本，因为：书记员要从账本取 verify_commands、
     看板要能看到任务状态、set_state 要求任务存在。
     如果这里也落队列文件，bridge 会把它再执行一遍——重复执行。
     """
@@ -604,7 +604,7 @@ def compare(name: str) -> tuple[bool, str]:
 def drift(name: str, against: str = "") -> int:
     """对比 topic 工作区与"活的"仓库，看分叉了多少。
 
-    为什么需要：`pipeline` 改的是 `topics/<t>/workspace`（一份副本），
+    为什么需要：任务线改的是 `topics/<t>/workspace`（一份副本），
     而真正在跑的是 `~/agent-stack`。两者不会自动同步——实测 2026-11-01：
     arch 项目"验证+盲审通过并合并"的 `scripts/check_drift.py` 只存在于副本里，
     主仓库根本没有；两份代码已分叉 57 个文件。日志写着"合并成功"，
@@ -614,7 +614,8 @@ def drift(name: str, against: str = "") -> int:
     必须由人看过 diff 再决定。
     """
     ws = topic_dir(name) / "workspace"
-    live = Path(against).expanduser() if against else Path.home() / "agent-stack"
+    live = (Path(against).expanduser() if against
+            else Path(__file__).resolve().parent.parent)
     if not (ws / ".git").exists() and not (ws / ".git").is_file():
         print(f"{name} 没有 workspace 仓库：{ws}")
         return 1

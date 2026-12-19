@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ from agent_stack.flow import planner_evidence as PE
 from agent_stack.flow import planner_investigation as PI
 from agent_stack.flow import attempt_strategy as AS
 from agent_stack.limits import as_bool
+from agent_stack.ports import obslog as OBS
 from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 from agent_stack.store.quad import QuadStore
 from agent_stack.store.topic import TopicPhase, TopicStore, now
@@ -57,41 +59,116 @@ def _budgets(ctx: QuadContext) -> dict:
 
 
 def _hard_budget_reason(budgets: dict, usage: dict) -> str:
+    """实际 + 在途预留是否已越过硬上限（预留也算占用：并行未结算的
+    派发已经承诺了这部分额度，新派发不得再把它算作可用）。"""
     caps = (("calls", "topic_max_calls"), ("tokens", "topic_max_tokens"),
             ("active_s", "topic_max_active_wall_h"))
     for key, cap_key in caps:
         cap = float(budgets.get(cap_key) or 0)
-        used = usage["tokens_in"] + usage["tokens_out"] if key == "tokens" else usage[key]
-        if key == "active_s":
+        if key == "tokens":
+            used = (int(usage.get("tokens_in") or 0)
+                    + int(usage.get("tokens_out") or 0)
+                    + int(usage.get("reserved_tokens") or 0))
+        elif key == "active_s":
+            used = (float(usage.get("active_s") or 0)
+                    + float(usage.get("reserved_active_s") or 0))
             cap *= 3600.0
+        else:
+            used = float(usage.get(key) or 0)
         if cap > 0 and used > cap:
             return f"{key}={used:g}/{cap:g}"
     return ""
 
 
-def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str) -> None:
+#: 派发前预留估算（硬预算闸）：会话是长调用，估算取得比单次 LLM/审查大。
+#: 估算只决定"并行时先占多少额度"，不冒充实际用量——结算按实际释放差额。
+#: 估算大于剩余额度时 store 封顶到剩余额度；剩余额度 ≤0 拒绝新派发。
+_EST_SESSION_TOKENS = 40_000
+_EST_SESSION_WALL_S = 300.0
+_EST_LLM_TOKENS = 8_000
+_EST_LLM_WALL_S = 60.0
+_SESSION_ROLES = {"explorer", "executor", "assembler", "planner"}
+
+#: phase3_aggregated 根目录的控制面保留文件名：同名交付物快照须改存
+#: _snapshot/（见 _aggregating），否则被聚合报告覆盖后 F1 校验必失败。
+_AGG_RESERVED = {"report.md", "report.draft.md", "evidence.json",
+                 "manifest.json", "handoff.json"}
+
+
+def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
+                  est_tokens: int | None = None,
+                  est_wall_s: float | None = None) -> dict:
+    """派发前原子预留 calls + 估算 tokens/wall；超硬上限 fail-closed。
+
+    返回预留票据 ``{role, tokens, active_s}``（生效值，可能被剩余额度
+    封顶）；派发结束必须经 ``_record_usage(..., reservation=票据)`` 或
+    ``_settle_reservation`` 结算释放——每个派发点都用 try/finally 包住，
+    异常路径也不泄漏预留（进程被杀的残留预留会计入占用，属已知限制：
+    人工放行时需同时上调预算或清理 root usage 的 reserved_*）。
+    """
+    if est_tokens is None:
+        est_tokens = (_EST_SESSION_TOKENS if role in _SESSION_ROLES
+                      else _EST_LLM_TOKENS)
+    if est_wall_s is None:
+        est_wall_s = (_EST_SESSION_WALL_S if role in _SESSION_ROLES
+                      else _EST_LLM_WALL_S)
     try:
-        cur = ctx.store.adjust_usage(ctx.root_id, calls=1, budgets=_budgets(ctx))
+        cur = ctx.store.adjust_usage(
+            ctx.root_id, calls=1, reserve_tokens=int(est_tokens),
+            reserve_active_s=float(est_wall_s), budgets=_budgets(ctx))
         if u.unit_id != ctx.root_id:
             ctx.store.adjust_usage(u.unit_id, calls=1)
     except RuntimeError as exc:
         if str(exc).startswith("budget:"):
             raise QuadBudgetExceeded(str(exc).split(":", 1)[1]) from exc
         raise
-    ctx.store.append_event(u.unit_id, {"event": "unit.budget.reserve", "role": role,
-                                       "calls": cur["calls"]})
+    reservation = {"role": role,
+                   "tokens": int(cur.get("reserved_tokens_delta") or 0),
+                   "active_s": float(cur.get("reserved_active_s_delta") or 0)}
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.budget.reserve", "role": role, "calls": cur["calls"],
+        "reserved_tokens": reservation["tokens"],
+        "reserved_active_s": reservation["active_s"]})
+    return reservation
 
 
 def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
-                  tokens_out: int = 0, active_s: float = 0.0) -> None:
-    cur = ctx.store.adjust_usage(ctx.root_id, tokens_in=tokens_in,
-                                 tokens_out=tokens_out, active_s=active_s)
+                  tokens_out: int = 0, active_s: float = 0.0,
+                  reservation: dict | None = None) -> None:
+    """结算：释放预留 + 记实际（同一笔原子调整），差额自动归还额度池。
+
+    实际超过估算且越过硬上限时实际仍如实入账，然后抛
+    QuadBudgetExceeded 暂停后续派发（不把已花的钱藏起来）。
+    """
+    res = reservation or {}
+    cur = ctx.store.adjust_usage(
+        ctx.root_id, tokens_in=tokens_in, tokens_out=tokens_out,
+        active_s=active_s,
+        reserve_tokens=-int(res.get("tokens") or 0),
+        reserve_active_s=-float(res.get("active_s") or 0))
     if u.unit_id != ctx.root_id:
         ctx.store.adjust_usage(u.unit_id, tokens_in=tokens_in,
                                tokens_out=tokens_out, active_s=active_s)
+    if reservation:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.budget.settle", "role": str(res.get("role") or ""),
+            "reserved_tokens": int(res.get("tokens") or 0),
+            "actual_tokens": int(tokens_in) + int(tokens_out),
+            "reserved_active_s": float(res.get("active_s") or 0),
+            "actual_active_s": float(active_s)})
     why = _hard_budget_reason(_budgets(ctx), cur)
     if why:
         raise QuadBudgetExceeded(why)
+
+
+def _settle_reservation(ctx: QuadContext, u: QuadUnit,
+                        reservation: dict | None, *, active_s: float) -> None:
+    """无实际 token 回报的派发（LLM/审查缝不回 usage）的结算：释放全部
+    token 预留，只把实测 wall 记入 active_s。token 实际未知写 0 入账
+    是既有口径（会话账才是 token 主账），预留只作并行派发闸。"""
+    if reservation:
+        _record_usage(ctx, u, active_s=max(0.0, float(active_s)),
+                      reservation=reservation)
 
 
 def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
@@ -104,8 +181,13 @@ def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
 
 def _call_llm(ctx: QuadContext, u: QuadUnit, prompt: str, **kw):
     _ensure_running(ctx, u)
-    _reserve_call(ctx, u, "llm")
-    result = ctx.llm(prompt, **kw)
+    reservation = _reserve_call(ctx, u, "llm")
+    started = time.monotonic()
+    try:
+        result = ctx.llm(prompt, **kw)
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
     _ensure_running(ctx, u)
     return result
 
@@ -156,7 +238,8 @@ class QuadContext:
     max_units: int = 0
     #: 0 = 不设固定树深；正数 = 显式覆盖，只用于测试/运维止损。
     max_depth: int = 0
-    #: 暂不强制检查者换模型家族。置 True 才恢复“生产者家族不得自审”。
+    #: standard/full 默认要求检查者换模型家族；此配置只决定 direct
+    #: （及显式覆盖缺席时 direct 的口径），不再是 standard 的开关。
     require_independent_checker: bool = False
     planner_model: str = ""
     session_timeout_s: int = 900
@@ -579,7 +662,7 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
         lines.append(f"- `{rel}` · {item.get('bytes')} bytes · "
                      f"sha256={item.get('sha256')}")
         try:
-            data = UA._read(agg, rel)
+            data = UA._read(agg, str(item.get("snapshot") or rel))
             dst = UA._path(art, rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
             if dst.exists():
@@ -1138,33 +1221,44 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            evidence: str = "",
            count_round: bool = True) -> tuple[dict, bool, bool]:
     _ensure_running(ctx, u)
-    _reserve_call(ctx, u, label)
+    reservation = _reserve_call(ctx, u, label)
     u = ctx.store.load(u.unit_id)
     # 三档盲审策略：
-    # - full：强制跨家族盲审（若环境仅单家族可用，记录显式 warn 并降级）；
-    # - standard：环境配置 ≥2 个模型家族时默认启用跨家族盲审；单家族显式 warn 降级；
-    # - direct：通常不走 _check（已跳过 C2/C3），保留配置口径。
+    # - standard/full：默认要求跨家族盲审，不再以环境是否已配置
+    #   ≥2 个模型家族为前提（多家族时真独立，单家族时显式降级）；
+    # - direct：通常不走 _check（已跳过 C2/C3），保留配置口径；
+    # - 单家族降级不是免费通过：同家族隔离 + 更高的 pass 阈值
+    #   （confidence / evidence_coverage 均 0.75，见下方降级判定），
+    #   且 verdict 标注 family_degraded，事后能看出这次审查打了折。
+    # 家族集合为空（策略表不可读/未登记）不算单家族：仍按独立要求
+    # 交给 checker 选人，选不到独立裁判由 checker 层判 infra，
+    # 不在这里预先降级成同家族自审。
     mode = str(getattr(u, "execution_mode", "standard") or "standard")
     families = _available_model_families()
-    multi_family = len(families) >= 2
     single_family = len(families) == 1
     if require_independent is not None:
         want_independent = bool(require_independent)
-    elif mode == "full":
-        want_independent = True
     elif mode == "direct":
         want_independent = bool(getattr(ctx, "require_independent_checker", False))
     else:
-        want_independent = bool(getattr(ctx, "require_independent_checker", False)
-                                or multi_family)
-    independent = want_independent
-    if independent and single_family:
-        independent = False
+        want_independent = True
+    family_degraded = bool(want_independent and single_family)
+    independent = want_independent and not family_degraded
+    # pass 阈值：降级时双双抬到 0.75；未降级时 confidence 沿用 0.5，
+    # evidence_coverage 仅 standard/full（及降级）设 0.5，direct 不加闸。
+    confidence_threshold = 0.75 if family_degraded else 0.5
+    evidence_threshold = (0.75 if family_degraded
+                          else 0.5 if mode != "direct" else None)
+    if family_degraded:
         try:
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.checker.family_degraded", "gate": label,
-                "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离",
-                "families": sorted(families)})
+                "mode": mode,
+                "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离，"
+                          "pass 阈值提高（confidence/evidence_coverage ≥0.75）",
+                "families": sorted(families),
+                "confidence_threshold": confidence_threshold,
+                "evidence_threshold": evidence_threshold})
         except Exception:  # noqa: BLE001  # noqa: swallow（降级告警事件失败不影响检查执行）
             pass
     kwargs = {"gate": gate, "producer_model": producer_model,
@@ -1176,13 +1270,54 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
         # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
         kwargs["evidence"] = str(evidence)
+    started = time.monotonic()
     try:
         verdict = ctx.checker(material, **kwargs)
     except Exception as exc:
         raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
     verdict = verdict if isinstance(verdict, dict) else {}
     infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
     passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
+    if family_degraded:
+        # 无论 pass/reject/infra 都标注：这次判定没有独立家族背书。
+        verdict = {**verdict, "family_degraded": True}
+    # 低置信度/低证据覆盖的 pass 不与高置信度同权：checker 自报
+    # confidence 或 evidence_coverage 低于阈值时 pass 降为 rework。
+    # 阈值 standard/full 为 0.5、单家族降级时为 0.75（见上方）。
+    # 无字段（缺席/None/非数值）的旧/假判定不惩罚——量不到 ≠ 低；
+    # 显式报 0.0 才是低。两项可同时触发，标注与 reasons 都保留。
+    if passed:
+        def _reported(key: str) -> float | None:
+            value = verdict.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return float(value)
+
+        _downgrades: dict[str, bool] = {}
+        _extra_reasons: list[str] = []
+        _conf = _reported("confidence")
+        if _conf is not None and _conf < confidence_threshold:
+            _downgrades["low_confidence_downgrade"] = True
+            _extra_reasons.append(
+                f"checker 置信度过低（{_conf} < {confidence_threshold}），"
+                "pass 降为返工复核")
+        _coverage = _reported("evidence_coverage")
+        if (evidence_threshold is not None and _coverage is not None
+                and _coverage < evidence_threshold):
+            _downgrades["low_evidence_downgrade"] = True
+            _extra_reasons.append(
+                f"checker 证据覆盖过低（{_coverage} < {evidence_threshold}），"
+                "pass 降为返工复核")
+        if _downgrades:
+            passed = False
+            _reasons = verdict.get("reasons")
+            _reasons = (list(_reasons) if isinstance(_reasons, (list, tuple))
+                        else [str(_reasons)] if _reasons else [])
+            verdict = {**verdict, **_downgrades,
+                       "reasons": _reasons + _extra_reasons}
     # checker 是长模型调用；返回后必须把结论合并进**最新**的 Unit 记录。
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
@@ -1214,15 +1349,55 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
             "kind": "checker", "model": verdict.get("auditor_model") or "",
             "model_family": verdict.get("auditor_family") or "",
             "execution_mode": mode, "verdict": verdict.get("verdict") or "",
+            "shape": str((u.spec or {}).get("shape") or ""),
             "confidence": verdict.get("confidence"),
             "evidence_coverage": verdict.get("evidence_coverage"),
             "verify_ok": passed, "rework": not passed and not infra,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
         pass
+    # 反馈学习环闭环：账本不再只写不读——停滞评估落事件；校准层
+    # 按证据有界自动调委派/调度阈值（样本门槛+幅度上限+留痕+
+    # 可回滚，见 flow/calibration.py），调整落事件可追溯。
+    try:
+        from agent_stack.flow import calibration as CAL
+        from agent_stack.flow.attempt_ledger import read_attempts, recommend
+        from agent_stack.flow.progress_ledger import assess as _assess
+        _rows = read_attempts(ctx.topics.dir(ctx.topic))
+        _prog = _assess([{"outcome": "pass" if r.get("verify_ok") else "fail",
+                          "defect_fingerprint": str(r.get("gate") or "")}
+                         for r in _rows])
+        if _prog.get("stall"):
+            ctx.store.append_event(uid, {
+                "event": "unit.progress.stall", "gate": label,
+                "action": _prog.get("action"), "reasons": _prog.get("reasons")})
+        _rec = recommend(_rows)
+        if _rec.get("best_arm"):
+            ctx.store.append_event(uid, {
+                "event": "unit.calibration.advisory", "gate": label,
+                "best_arm": _rec.get("best_arm"), "note": _rec.get("note")})
+        _tuned = CAL.tune(_rows)
+        if _tuned.get("changed"):
+            ctx.store.append_event(uid, {
+                "event": "unit.calibration.tuned", "gate": label,
+                "changes": _tuned.get("changes"),
+                "reason": _tuned.get("reason"),
+                "version": _tuned.get("version")})
+    except Exception:  # noqa: BLE001  # noqa: swallow（学习环失败不阻断判定，阈值保持上次值）
+        pass
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
                                  "reasons": list(verdict.get("reasons") or [])[:6]})
+    # 结构化检查判定事件（obslog）：infra 判定抬 WARNING 默认可见；
+    # reasons 原文只留账本，日志只记判定形状供聚合。
+    OBS.log_event(OBS.get_logger(__name__), "quad.check.verdict",
+                  level=OBS.WARNING if infra else OBS.INFO,
+                  topic=ctx.topic, unit_id=uid, gate=label,
+                  passed=passed, infra=infra, mode=mode,
+                  family_degraded=family_degraded)
+    OBS.counter("quad_check_verdicts",
+                {"gate": label,
+                 "verdict": "infra" if infra else "pass" if passed else "reject"})
     if infra and streak >= ctx.infra_pause_streak:
         raise QuadInfra(f"{label} checker 连续基础设施失败 {streak} 次")
     return verdict, passed, infra
@@ -1685,7 +1860,8 @@ def _usage_baseline(ctx: QuadContext, u: QuadUnit, sid: str) -> tuple[int, int]:
 
 
 def _record_session_usage(ctx: QuadContext, u: QuadUnit, sid: str,
-                          result, baseline: tuple[int, int]) -> None:
+                          result, baseline: tuple[int, int],
+                          reservation: dict | None = None) -> None:
     from agent_stack.ports import session as PSESSION
     fresh = ctx.store.load(u.unit_id)
     records = dict(fresh.session_usage or {})
@@ -1703,7 +1879,8 @@ def _record_session_usage(ctx: QuadContext, u: QuadUnit, sid: str,
     _record_usage(ctx, u,
                   tokens_in=max(0, total_in - baseline[0]),
                   tokens_out=max(0, total_out - baseline[1]),
-                  active_s=float(getattr(result, "elapsed", 0.0) or 0.0))
+                  active_s=float(getattr(result, "elapsed", 0.0) or 0.0),
+                  reservation=reservation)
 
 
 def _handoff_count(store, topic: str, key: str) -> int:
@@ -1766,9 +1943,11 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
 
         def _resume(sid: str, summary_prompt: str, timeout: int):
             _ensure_running(ctx, u)
-            _reserve_call(ctx, ctx.store.load(ctx.root_id), "handoff-summary")
+            reservation = _reserve_call(
+                ctx, ctx.store.load(ctx.root_id), "handoff-summary")
             baseline = _usage_baseline(ctx, u, sid)
             result = None
+            started = time.monotonic()
             try:
                 result = ctx.session(
                     role, summary_prompt, cwd, timeout=min(int(timeout), ctx.session_timeout_s),
@@ -1776,7 +1955,12 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
                     fresh=False, toolsets=toolsets, model=model)
             finally:
                 if result is not None:
-                    _record_session_usage(ctx, u, sid, result, baseline)
+                    _record_session_usage(ctx, u, sid, result, baseline,
+                                          reservation=reservation)
+                else:
+                    _settle_reservation(
+                        ctx, u, reservation,
+                        active_s=time.monotonic() - started)
             rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
             if rc != 0:
                 return None
@@ -1785,8 +1969,15 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
         class _SummaryLLM:
             def complete_json(self, summary_prompt: str, **kw):
                 _ensure_running(ctx, u)
-                _reserve_call(ctx, ctx.store.load(ctx.root_id), "handoff-summary")
-                return ctx.llm(summary_prompt, **kw)
+                reservation = _reserve_call(
+                    ctx, ctx.store.load(ctx.root_id), "handoff-summary")
+                started = time.monotonic()
+                try:
+                    return ctx.llm(summary_prompt, **kw)
+                finally:
+                    _settle_reservation(
+                        ctx, u, reservation,
+                        active_s=time.monotonic() - started)
 
         constraints = [f"只能改：{', '.join(spec.get('write_set') or []) or '（未指定）'}",
                        _context_text(u)]
@@ -1808,15 +1999,22 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
     _ensure_running(ctx, u)
     _set_handoff(ctx, u, "rotating", old_sid=old_sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
-    _reserve_call(ctx, ctx.store.load(ctx.root_id), "handoff-rotate")
-    result = HF.rotate(
-        role=role, cwd=cwd, pkg=pkg, store=store,
-        log=lambda message: ctx.store.append_event(
-            u.unit_id, {"event": "unit.handoff.note", "note": str(message)[:240]}),
-        timeout=ctx.session_timeout_s, session=session, toolsets=toolsets,
-        model=model, sandbox=sandbox)
+    reservation = _reserve_call(ctx, ctx.store.load(ctx.root_id),
+                                "handoff-rotate")
+    started = time.monotonic()
+    try:
+        result = HF.rotate(
+            role=role, cwd=cwd, pkg=pkg, store=store,
+            log=lambda message: ctx.store.append_event(
+                u.unit_id, {"event": "unit.handoff.note", "note": str(message)[:240]}),
+            timeout=ctx.session_timeout_s, session=session, toolsets=toolsets,
+            model=model, sandbox=sandbox)
+    except Exception:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
+        raise
     _record_session_usage(ctx, u, str(getattr(result, "session_id", "") or ""),
-                          result, (0, 0))
+                          result, (0, 0), reservation=reservation)
     _ensure_running(ctx, u)
     rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
     sid = str(getattr(result, "session_id", "") or "")
@@ -1877,9 +2075,10 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
                 return str(result[1]), ""
             return (str(getattr(result, "out", "") or ""),
                     str(getattr(result, "model", "") or ""))
-    _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
+    reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     baseline = _usage_baseline(ctx, u, sid)
     result = None
+    started = time.monotonic()
     try:
         kw = {"timeout": ctx.session_timeout_s, "fresh": fresh,
               "session": session, "store": store, "sandbox": not external}
@@ -1889,6 +2088,17 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
             kw["toolsets"] = toolsets
         if model:
             kw["model"] = model
+        unit_agent = str((u.spec or {}).get("agent") or "")
+        if unit_agent:
+            import inspect as _inspect
+            try:
+                params = _inspect.signature(ctx.session).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "agent" in params or any(
+                    v.kind == _inspect.Parameter.VAR_KEYWORD
+                    for v in params.values()):
+                kw["agent"] = unit_agent
         result = ctx.session(role, prompt, cwd, **kw)
     except Exception as exc:
         raise QuadInfra(f"{role} 会话没跑成：{type(exc).__name__}: {exc}") from exc
@@ -1896,7 +2106,11 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
         if result is not None:
             result_sid = str(getattr(result, "session_id", "") or sid)
             _record_session_usage(ctx, u, result_sid, result,
-                                  baseline if result_sid == sid else (0, 0))
+                                  baseline if result_sid == sid else (0, 0),
+                                  reservation=reservation)
+        else:
+            _settle_reservation(ctx, u, reservation,
+                                active_s=time.monotonic() - started)
     _ensure_running(ctx, u)
     if isinstance(result, tuple):
         rc, out = int(result[0]), str(result[1])
@@ -2856,15 +3070,26 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                     continue
                 seen_paths.add(rel)
                 data = UA._read(wt, rel)
-                dst = UA._path(agg, rel)
+                # agg 根目录的保留名（report.md/evidence.json/…）随后会被
+                # 控制面自己的聚合报告覆盖：同名交付物（如最常见的
+                # report.md）的快照改存 _snapshot/ 下，manifest 用
+                # snapshot 字段指明实际位置，path 仍是交付物原路径。
+                # 否则 F1 逐字节校验永远对不上，任务被误判失败。
+                snapshot = rel
+                if rel in _AGG_RESERVED or rel.startswith("_snapshot/"):
+                    snapshot = "_snapshot/" + rel
+                dst = UA._path(agg, snapshot)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.unlink(missing_ok=True)
                 fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                              | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
-                manifest.append({"path": rel, "bytes": len(data),
-                                 "sha256": hashlib.sha256(data).hexdigest()})
+                row = {"path": rel, "bytes": len(data),
+                       "sha256": hashlib.sha256(data).hexdigest()}
+                if snapshot != rel:
+                    row["snapshot"] = snapshot
+                manifest.append(row)
 
         for task in tasks:
             for raw_declared in task.get("write_set") or []:
@@ -4013,13 +4238,20 @@ def _ready_priority(ctx: QuadContext, ready: list[QuadUnit]) -> list[QuadUnit]:
     }
     seqs = [int(u.created_seq or 0) for u in ready]
     oldest = min(seqs) if seqs else 0
+    try:
+        from agent_stack.flow import calibration as CAL
+        downstream_weight = float(CAL.current().get(
+            "scheduling_downstream_weight", 10.0))
+    except Exception:  # noqa: BLE001  # noqa: swallow（校准层不可用回落设计权重，调度不被拖垮）
+        downstream_weight = 10.0
 
     def score(u: QuadUnit) -> float:
         # Value density + aging: downstream unlocks dominate, but a unit
         # waiting far behind the oldest ready seq eventually outranks
         # fresh high-fanout work, so nothing starves indefinitely.
+        # downstream 权重由校准层按返工率有界自调（5~20）。
         age = max(0, int(u.created_seq or 0) - oldest)
-        return (downstream(u.unit_id) * 10.0
+        return (downstream(u.unit_id) * downstream_weight
                 + (7 - phase_rank.get(u.phase, 7)) * 2.0
                 + depth(u) * 1.0
                 - age * 0.5)
@@ -4030,6 +4262,7 @@ def _ready_priority(ctx: QuadContext, ready: list[QuadUnit]) -> list[QuadUnit]:
 def _step_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     if u.control_state in {"requested", "pausing", "paused", "retired"}:
         raise QuadPauseRequested(f"Unit 被干预封锁：{u.unit_id}")
+    from_phase = u.phase
     attempt_id = uuid.uuid4().hex
     fields = {"schedule_state": ScheduleState.RUNNING.value,
               "active_attempt_id": attempt_id}
@@ -4070,6 +4303,15 @@ def _step_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                              **extra)
         ctx.store.append_event(u.unit_id, {"event": "unit.step", "phase": fresh.phase,
                                            "action": action, "why": why[:200]})
+        # 结构化阶段转移事件（obslog）：与 unit.step 账本事件同事实、
+        # 不同受众——账本给复盘，日志/计数给聚合告警。why 原文不进日志。
+        OBS.log_event(OBS.get_logger(__name__), "quad.unit.step",
+                      topic=ctx.topic, unit_id=u.unit_id,
+                      from_phase=from_phase, to_phase=fresh.phase,
+                      action=action)
+        OBS.counter("quad_unit_steps",
+                    {"from_phase": from_phase, "to_phase": fresh.phase,
+                     "action": action})
         return action, why
     finally:
         fresh = ctx.store.load(u.unit_id)
@@ -4285,8 +4527,16 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 with CAP.priority_scope(CAP.PRIORITY_UNIT):
                     return uid, _step_unit(ctx, unit), ""
             except QuadPauseRequested as exc:
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind="pause")
+                OBS.counter("quad_unit_isolated", {"kind": "pause"})
                 return uid, (FlowAction.STAY.value, str(exc)), "pause"
             except QuadBudgetExceeded as exc:
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind="budget")
+                OBS.counter("quad_unit_isolated", {"kind": "budget"})
                 return uid, (FlowAction.STAY.value, str(exc)), "budget"
             except QuadInfra as exc:
                 fresh = ctx.store.load(uid)
@@ -4296,6 +4546,10 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 ctx.store.append_event(uid, {"event": "unit.infra", "streak": streak,
                                              "why": str(exc)[:240]})
                 kind = "infra_pause" if streak >= ctx.infra_pause_streak else "infra"
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind=kind, streak=streak)
+                OBS.counter("quad_unit_isolated", {"kind": kind})
                 return uid, (FlowAction.STAY.value, str(exc)), kind
             except Exception as exc:
                 fresh = ctx.store.load(uid)
@@ -4306,6 +4560,11 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 ctx.store.append_event(uid, {"event": "unit.error",
                     "error": f"{type(exc).__name__}: {exc}", "streak": streak})
                 kind = "error_pause" if streak >= ctx.error_pause_streak else "error"
+                OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
+                              level=OBS.WARNING, topic=ctx.topic,
+                              unit_id=uid, kind=kind, streak=streak,
+                              error_type=type(exc).__name__)
+                OBS.counter("quad_unit_isolated", {"kind": kind})
                 return uid, (FlowAction.STAY.value,
                              f"Unit 步骤异常：{type(exc).__name__}: {exc}"), kind
         outcomes = []

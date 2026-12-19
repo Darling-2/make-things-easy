@@ -101,16 +101,13 @@ RANGE = {
     "gating.muted_ttl_hours": (1, 720),
     "gating.starvation_after_rounds": (1, 999),
     "gating.starvation_after_hours": (1, 168),
-    # 迭代深度：一个任务允许返工几轮、重规划几次、追问几条、拆几个任务。
+    # 迭代深度：一个任务允许返工几轮、重规划几次、交接几次。
+    # （stall/plan_cap/max_questions 的消费者经典 pipeline 已删除，
+    # 旋钮随之删除——面板上留着调不动的旋钮就是假旋钮。）
     # 这些不是次数额度，是**思考深度**的上限——原来全是模块级常量，
     # 面板改不动，也就等于「系统有多努力」是写死的。
     "pipeline.max_rework": (1, 20),
-    "pipeline.stall_rounds": (1, 20),
     "pipeline.max_replan": (0, 10),
-    "pipeline.max_questions": (1, 10),
-    "pipeline.plan_cap_t0": (1, 32),
-    "pipeline.plan_cap_t1": (1, 32),
-    "pipeline.plan_cap_t2": (1, 64),
     "pipeline.max_handoffs": (1, 50),
     "models.affinity_max_wait_s": (0, 600),
     # 限速计划闸的"最多等几秒"：窗口满了时，剩余等待 ≤ 该值就等一下再发
@@ -156,7 +153,11 @@ RANGE = {
     # 自主探索驱动器（flow/autonomy.py）。这几条以前不存在：v3 的自主线
     # 只有"有人 submit 一条 origin=autonomous 的 topic"才会动，等于没有自主。
     "autonomy.interval_s": (300, 86400),
+    "autonomy.explorer_every_s": (300, 86400),
     "autonomy.manager_every_s": (1800, 604800),
+    "autonomy.explorer_max_per_day": (0, 200),
+    "autonomy.manager_max_per_day": (0, 200),
+    "autonomy.explorer_fetch_budget": (0, 100),
     "autonomy.max_per_day": (0, 200),
     "autonomy.idle_grace_s": (0, 86400),
     "autonomy.discovery_rounds": (1, 6),
@@ -197,9 +198,19 @@ LABELS: dict[str, dict] = {
     "autonomy.interval_s": {"label": "两轮探索的间隔", "unit": "秒", "group": "自主探索",
                             "help": "一次探索会起 2~3 个会话（探索/检查）。"
                                     "太勤会挤占主线额度，太懒则系统不进化。"},
+    "autonomy.explorer_every_s": {"label": "探索者外部研究间隔", "unit": "秒", "group": "自主探索",
+                                  "help": "探索者向外：按能力缺口上网查 GitHub/论文/文档，"
+                                          "与自身对比产出 adopt/adapt/reject 提议。"},
     "autonomy.manager_every_s": {"label": "管理者体检间隔", "unit": "秒", "group": "自主探索",
-                                 "help": "管理者只读地检查流程/设备/架构，产出提议。"
-                                         "提议不会直接立项，必须经探索者与检查者。"},
+                                 "help": "管理者向内：读自身指标与流程/设备/架构，产出内部提议。"
+                                         "提议不会直接立项，必须经检查者与 Quad intake。"},
+    "autonomy.explorer_max_per_day": {"label": "探索者每天轮次上限", "unit": "次/天", "group": "自主探索",
+                                      "help": "0 = 不限量。与管理者配额分开，互不挤占。"},
+    "autonomy.manager_max_per_day": {"label": "管理者每天轮次上限", "unit": "次/天", "group": "自主探索",
+                                     "help": "0 = 不限量。与探索者配额分开，互不挤占。"},
+    "autonomy.explorer_fetch_budget": {"label": "探索者每轮取数配额", "unit": "次", "group": "自主探索",
+                                       "help": "每轮外部研究最多发几次源请求（限速+缓存另计）。"
+                                               "高强度但有界。"},
     "autonomy.max_per_day": {"label": "每天自主立项上限", "unit": "次/天", "group": "自主探索",
                              "help": "0 = 不限量（仍受间隔与空闲判据约束）。"},
     "autonomy.idle_grace_s": {"label": "主线空闲多久才自主", "unit": "秒", "group": "自主探索",
@@ -329,18 +340,8 @@ LABELS: dict[str, dict] = {
                                       "help": "旧值 6，与轮数取「或」。"},
     "pipeline.max_rework": {"label": "checker 打回后允许返工几轮", "unit": "轮", "group": "并发与深度",
                             "help": "旧值 3（模块常量）。这是「一条路走不通之前允许试几次」，直接决定复杂任务的成功率。"},
-    "pipeline.stall_rounds": {"label": "连续几轮零产出算 stalled", "unit": "轮", "group": "并发与深度",
-                              "help": "旧值 3。判据是**进展**不是时长，所以这条是「还能不能再挤出一点产出」的容忍度。"},
     "pipeline.max_replan": {"label": "任务级重规划次数", "unit": "次", "group": "并发与深度",
                             "help": "旧值 1。0 = 拆错了也只能认。"},
-    "pipeline.max_questions": {"label": "执行者可向规划者追问几条", "unit": "条", "group": "并发与深度",
-                               "help": "旧值 2。问不到点上就硬做，是产物跑偏的主要来源。"},
-    "pipeline.plan_cap_t0": {"label": "T0 任务数上限", "unit": "个", "group": "并发与深度",
-                             "help": "旧值 3。规划粒度的上限，不是并发度（并发由内存实时算）。卡太小会**悄悄缩小目标**。"},
-    "pipeline.plan_cap_t1": {"label": "T1 任务数上限", "unit": "个", "group": "并发与深度",
-                             "help": "旧值 5。"},
-    "pipeline.plan_cap_t2": {"label": "T2 任务数上限", "unit": "个", "group": "并发与深度",
-                             "help": "旧值 8。"},
     "pipeline.max_handoffs": {"label": "同一任务最多交接几次", "unit": "次", "group": "并发与深度",
                               "help": "旧值 5（R8：达上限必须改策略）。"},
     "due.scale": {"label": "周期维护节律乘数", "unit": "倍", "group": "循环节律",
@@ -466,10 +467,8 @@ PRESETS: dict[str, dict] = {
             # 面板拖到 8 也够不到这条路（delegation.* 只影响 hermes 内部）。
             "turns.recursion_max_depth": 5, "turns.session_max_children": 8,
             # 深度/持久度：不限量不只是"多跑几轮"，更是"每轮啃得更狠"。
-            "pipeline.max_rework": 8, "pipeline.stall_rounds": 5,
-            "pipeline.max_replan": 6, "pipeline.max_questions": 4,
-            "pipeline.plan_cap_t0": 4, "pipeline.plan_cap_t1": 8,
-            "pipeline.plan_cap_t2": 16, "pipeline.max_handoffs": 20,
+            "pipeline.max_rework": 8,
+            "pipeline.max_replan": 6, "pipeline.max_handoffs": 20,
             "models.affinity_max_wait_s": 90,
             "models.cooldown_steps_s": [45, 120, 240, 420],
             "due.scale": 0.75, "restarts.per_hour": 12,
@@ -517,7 +516,9 @@ PRESETS: dict[str, dict] = {
             # 自主探索：不限量档 = 10 分钟一轮、体检每小时一次、每天不封顶。
             # 仍然受"主线空闲"约束——那不是额度，是优先级。
             "autonomy.enabled": True, "autonomy.interval_s": 600,
-            "autonomy.manager_every_s": 3600, "autonomy.max_per_day": 0,
+            "autonomy.explorer_every_s": 600, "autonomy.manager_every_s": 3600,
+            "autonomy.explorer_max_per_day": 0, "autonomy.manager_max_per_day": 0,
+            "autonomy.explorer_fetch_budget": 12, "autonomy.max_per_day": 0,
             "autonomy.idle_grace_s": 300, "autonomy.discovery_rounds": 4,
             "autonomy.auto_retry": True, "autonomy.auto_retry_max": 2,
             "autonomy.auto_retry_cooldown_s": 600, "autonomy.lessons": True,
@@ -542,10 +543,8 @@ PRESETS: dict[str, dict] = {
             "turns.delegation_max_iterations": 400,
             "turns.code_execution_max_tool_calls": 80,
             "turns.recursion_max_depth": 4, "turns.session_max_children": 6,
-            "pipeline.max_rework": 5, "pipeline.stall_rounds": 4,
-            "pipeline.max_replan": 4, "pipeline.max_questions": 3,
-            "pipeline.plan_cap_t0": 4, "pipeline.plan_cap_t1": 8,
-            "pipeline.plan_cap_t2": 16, "pipeline.max_handoffs": 12,
+            "pipeline.max_rework": 5,
+            "pipeline.max_replan": 4, "pipeline.max_handoffs": 12,
             "models.affinity_max_wait_s": 60,
             "models.cooldown_steps_s": [45, 120, 240, 420],
             "due.scale": 1.0, "restarts.per_hour": 6,
@@ -582,7 +581,9 @@ PRESETS: dict[str, dict] = {
             "flow.handoff_compress_limit": 2,
             "external.submit_enabled": True, "external.submit_per_day": 0,
             "autonomy.enabled": True, "autonomy.interval_s": 3600,
-            "autonomy.manager_every_s": 21600, "autonomy.max_per_day": 12,
+            "autonomy.explorer_every_s": 3600, "autonomy.manager_every_s": 21600,
+            "autonomy.explorer_max_per_day": 12, "autonomy.manager_max_per_day": 4,
+            "autonomy.explorer_fetch_budget": 6, "autonomy.max_per_day": 12,
             "autonomy.idle_grace_s": 600, "autonomy.discovery_rounds": 2,
             "autonomy.auto_retry": True, "autonomy.auto_retry_max": 1,
             "autonomy.auto_retry_cooldown_s": 1800, "autonomy.lessons": True,
@@ -606,10 +607,8 @@ PRESETS: dict[str, dict] = {
             "turns.code_execution_max_tool_calls": 30,
             "turns.recursion_max_depth": 3, "turns.session_max_children": 3,
             # 安静 = 少动手也少费劲：返工/重规划/拆分一起收窄，省的是模型调用。
-            "pipeline.max_rework": 2, "pipeline.stall_rounds": 2,
-            "pipeline.max_replan": 2, "pipeline.max_questions": 2,
-            "pipeline.plan_cap_t0": 3, "pipeline.plan_cap_t1": 5,
-            "pipeline.plan_cap_t2": 8, "pipeline.max_handoffs": 5,
+            "pipeline.max_rework": 2,
+            "pipeline.max_replan": 2, "pipeline.max_handoffs": 5,
             "models.affinity_max_wait_s": 30,
             "models.cooldown_steps_s": [60, 180, 360, 720],
             "due.scale": 1.5, "restarts.per_hour": 3,
@@ -649,7 +648,9 @@ PRESETS: dict[str, dict] = {
             # 的路径。关掉是明确的省额度动作，不是把间隔调长——调长仍然会在
             # 你专心用机器的时候突然起三个会话。
             "autonomy.enabled": False, "autonomy.interval_s": 7200,
-            "autonomy.manager_every_s": 86400, "autonomy.max_per_day": 3,
+            "autonomy.explorer_every_s": 86400, "autonomy.manager_every_s": 86400,
+            "autonomy.explorer_max_per_day": 1, "autonomy.manager_max_per_day": 1,
+            "autonomy.explorer_fetch_budget": 2, "autonomy.max_per_day": 3,
             "autonomy.idle_grace_s": 1800, "autonomy.discovery_rounds": 1,
             "autonomy.auto_retry": False, "autonomy.auto_retry_max": 1,
             "autonomy.auto_retry_cooldown_s": 3600, "autonomy.lessons": False,
@@ -717,7 +718,9 @@ SAFE_FALLBACK: dict[str, object] = {
     # 放在 SAFE_FALLBACK 里不只是"兜底"——它同时是 `apply_preset` 的合法
     # 顶层段清单（`test-limits.py` 断言预设不许新增未知段）。缺了它，
     # 三档预设写 `autonomy.*` 就会被判成"往面板里塞野键"。
-    "autonomy": {"enabled": True, "interval_s": 3600, "manager_every_s": 21600,
+    "autonomy": {"enabled": True, "interval_s": 3600, "explorer_every_s": 3600,
+                 "manager_every_s": 21600, "explorer_max_per_day": 12,
+                 "manager_max_per_day": 4, "explorer_fetch_budget": 6,
                  "max_per_day": 12, "idle_grace_s": 600,
                  "discovery_rounds": 2, "auto_retry": True,
                  "auto_retry_max": 1, "auto_retry_cooldown_s": 1800,
@@ -725,9 +728,7 @@ SAFE_FALLBACK: dict[str, object] = {
     "explorer": {"promote_per_round": 1, "collect_per_round": 8},
     "gating": {"mute_after_manual": 2, "muted_ttl_hours": 24,
                "starvation_after_rounds": 6, "starvation_after_hours": 6},
-    "pipeline": {"max_rework": 5, "stall_rounds": 4, "max_replan": 4,
-                 "max_questions": 3, "plan_cap_t0": 4, "plan_cap_t1": 8,
-                 "plan_cap_t2": 16, "max_handoffs": 12},
+    "pipeline": {"max_rework": 5, "max_replan": 4, "max_handoffs": 12},
     # v3 流程预算的兜底是这一份里**唯一不取"不限量一侧"**的组，理由和其他组相反：
     # 其余键挡住的是"今天还能不能再干一件"，这里的键乘的是"一件干多深"。
     # 面板读不到时给 20 轮 × 400 步，不是"循环不会停摆"，是"对着一个坏上游
@@ -984,7 +985,7 @@ def intake_admission_problems(cfg: dict) -> list[str]:
         problems.append("unit.max_depth 必须 ≥0（0=动态；负值拒绝提交）")
     engine = str(ul.get("engine") or "quad").strip().lower()
     if engine != "quad" and os.environ.get("AGENT_STACK_ALLOW_LEGACY_INTAKE") != "1":
-        problems.append("新任务只允许 Quad-Step；旧 unit_runner 仅用于排空已有 Topic")
+        problems.append("新任务只允许 Quad-Step（唯一引擎；legacy 已删除）")
     return problems
 
 
@@ -1408,23 +1409,18 @@ def overlay_models_policy() -> dict:
 
 
 def overlay_pipeline() -> dict:
-    """pipeline 的迭代深度旋钮。
+    """任务线迭代深度旋钮（键名保留 pipeline 前缀，面板/配置兼容）。
 
-    这一组是整套系统里最贴近「变聪明」的旋钮：返工几轮、重规划几次、
-    追问几条、拆几个任务。它们原来是 pipeline.py / handoff.py 的模块常量，
-    面板看不见、也就永远调不动——「系统有多努力」被写死在代码里了。
+    返工几轮（life 零产物抢救）、重规划几次（flow/escalation）、
+    交接几次（handoff）。它们原来是模块常量，面板看不见、也就永远
+    调不动——「系统有多努力」被写死在代码里了。
 
-    **必须调用时读**，不能在 import 时固化：pipeline 由 conductor 在进程内调用，
+    **必须调用时读**，不能在 import 时固化：消费者在长驻进程内调用，
     import 时取值会让"改完下一轮生效"变成"改完重启才生效"。
     """
     return {
         "max_rework": get("pipeline.max_rework"),
-        "stall_rounds": get("pipeline.stall_rounds"),
         "max_replan": get("pipeline.max_replan"),
-        "max_questions": get("pipeline.max_questions"),
-        "plan_cap_t0": get("pipeline.plan_cap_t0"),
-        "plan_cap_t1": get("pipeline.plan_cap_t1"),
-        "plan_cap_t2": get("pipeline.plan_cap_t2"),
         "max_handoffs": get("pipeline.max_handoffs"),
     }
 

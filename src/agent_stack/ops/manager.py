@@ -4,7 +4,7 @@
 ------------
 原来"管理者"只有 `scheduler.py`：它决定优先级、并发、抢占，是**确定性策略**。
 这没错，但它回答不了"这次改动会不会影响别的 topic / 共享接口 / 服务启动路径"。
-实测 2026-11-02：一个只在单文件上通过的改动，可能改到 `pipeline.py` 的共享
+实测 2026-11-02：一个只在单文件上通过的改动，可能改到任务线共享模块的共享
 接口，而流水线里没有任何一处会抬头看整个系统。
 
 这个模块只做三件事（不碰 IO，方便单测）：
@@ -13,7 +13,7 @@
   3. `parse_verdict()`  —— 只接受 approve/rework/block，解析失败一律 fail-closed。
 
 真正的 IO（采集快照、起会话、写记录）在 `scripts/manager.py`。
-依赖方向：pipeline/life → scripts/manager.py → ops/manager.py；
+依赖方向：life → scripts/manager.py → ops/manager.py；
 反过来不成立，避免又长成一张网。
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ SHARED_PREFIXES = (
 )
 SHARED_SCRIPTS = {
     "agent-bridge.py", "conductor.py", "health.py", "life.py", "liveness.py",
-    "manager.py", "pipeline.py", "priv.py", "recover.py", "sandbox.py",
+    "manager.py", "priv.py", "recover.py", "sandbox.py",
     "scheduler.py", "supervisor.py", "sync-profile.py", "topic.py",
 }
 # 这些目录只影响单个交付物，不触发全局审查。

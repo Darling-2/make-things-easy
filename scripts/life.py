@@ -78,7 +78,8 @@ HERMES = HOME / ".hermes"
 # 状态根可被 AGENT_STACK_LIFE_DIR 覆盖：测试和沙箱验证必须能写到别处。
 # 默认值不变（~/life），生产行为不受影响。
 LIFE = Path(os.environ.get("AGENT_STACK_LIFE_DIR") or (HOME / "life"))
-STACK = Path(os.environ.get("AGENT_STACK_ROOT") or (HOME / "agent-stack"))
+STACK = Path(os.environ.get("AGENT_STACK_ROOT")
+             or Path(__file__).resolve().parent.parent)
 CONFIG = STACK / "config" / "life.json"
 STATE = LIFE / "state.json"
 FINDINGS = LIFE / "findings"
@@ -1088,7 +1089,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     停止中一个进程都不起。**通路层 `liveness.wait_session` 也会查同一面旗**，
     这里拦的是更早的一步：不建可写目录（角色默认那个也要建）、不拼几百字节的
     提示词、不进 bwrap 参数拼装。模型租约不在这一层占，由调用方与
-    `pipeline.run_role` 各自管。
+    Quad 执行壳各自管。
     rc 用 `runtime/shutdown.STOPPED_RC`，`rc<0 = 没跑起来` 的既有语义正好接得住。
     """
     if SHUTDOWN.requested():
@@ -1113,7 +1114,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     # **盲审不能和实现者共用一个 profile。**
     # 实现者用 `life` profile，`state.db` 里存着完整执行会话；审计带工具后
     # 如果也绑 `profiles/life`，它可以直接读那个库，`attempts/` 的 tmpfs
-    # 就白遮了。审计改用 worker profile（pipeline 用的那个），它看不到
+    # 就白遮了。审计改用 worker profile（任务线执行者用的那个），它看不到
     # life 实现者的历史；每条审计都是 `-z` 新会话，也不续审计自己的历史。
     profile = ("worker" if role == "audit"
                else str(cfg().get("implementer_profile") or "life"))
@@ -1326,7 +1327,7 @@ def implement_prompt(proposal: dict, aid: str) -> str:
 def _salvage_cap() -> int:
     """零产物抢救几次——跟着面板 `pipeline.max_rework` 走，但硬顶 2 次。
 
-    pipeline 的返工可以放很宽（波内是若干小任务）；这里是 life 自己的改造路径，
+    任务线的返工可以放很宽（波内是若干小任务）；这里是 life 自己的改造路径，
     一次会话就是几十分钟加一串模型调用，同一个 attempt 里连试 7 次不叫"更努力"，
     叫把整条链路堵死。所以取 `max_rework - 1` 与 2 的较小值：
     「不限量」给 2 次，「安静」给 1 次，预设真的会改变这里的行为。
@@ -1638,7 +1639,7 @@ def review_text(payload: str, model: str, timeout: int = 180,
                 max_tokens: int = 3000) -> dict:
     """通用的盲审调用：把一段**已经组装好的**材料交给另一个模型判。
 
-    抽出来的原因：pipeline（控制面）也要盲审，但它的产物不在 attempts/ 目录里，
+    抽出来的原因：控制面其他路径也要盲审，但它的产物不在 attempts/ 目录里，
     不能直接调 audit(aid)。复制一份审计逻辑会有两份会漂移的提示词——
     所以只抽"调用 + 解析 + 重试一次"这层，材料由调用方组装。
 
@@ -1704,7 +1705,7 @@ def judge_lost_input(verdict: dict, parts: list[str]) -> bool:
 # 所以不是拆闸，是**换更重的闸**。
 CRITICAL_TARGETS = (
     "scripts/life.py",                      # 自主循环的审计器 + 落地器
-    "scripts/pipeline.py",                  # 任务线的闸门（toothless_verify / check_plan）
+    "src/agent_stack/flow/plan_check.py",   # 任务线的闸门（toothless_verify / check_plan）
     "src/agent_stack/ops/checker.py",       # **选裁判的人**——改它就能给自己挑软裁判
 )
 
@@ -2123,8 +2124,8 @@ def _norm_rel(p: str) -> str:
 
     **只剥 `./` 前缀，不能写 `.lstrip("./")`**：lstrip 剥的是字符集合，
     会把开头的点一起吃掉，`./.git/hooks/pre-commit` → `git/hooks/pre-commit`，
-    于是冻结区里的 `.git/hooks/**` 永远匹配不上。pipeline.norm_rel() 是同一份
-    逻辑（两个模块不能互相 import：life 只在使用处延迟 import pipeline）。
+    于是冻结区里的 `.git/hooks/**` 永远匹配不上。`flow/plan_check.norm_rel`
+    是同一份逻辑（life 这里保留本地实现，避免模块级拉起 flow）。
     """
     s = str(p or "").strip().replace("\\", "/")
     while s.startswith("./"):
@@ -2189,12 +2190,12 @@ BASELINE_KEY = "test_baseline"
 def _toothless(cmd: str) -> str:
     """这条验证命令能不能失败？不能就返回原因。
 
-    判定口径只有一份（`pipeline.toothless_verify`），这里延迟 import ——
-    life 与 pipeline 不能模块级互相 import（两个脚本互相依赖会成环）。
+    判定口径只有一份（`flow/plan_check.toothless_verify`），直用源实现；
+    经典 pipeline 删除前这里经它转发，转发层没了判定不变。
     """
     try:
-        import pipeline as PIPE
-        return PIPE.toothless_verify(cmd)
+        from agent_stack.flow import plan_check as PC
+        return PC.toothless_verify(cmd)
     except Exception:  # noqa: BLE001  # noqa: swallow（判定不可用时不拦，回归门控仍在）
         return ""
 
@@ -2207,7 +2208,7 @@ def run_checks(cmds: list[str], timeout: int = 120) -> tuple[bool, list[str]]:
     # **先剔掉恒真的验证命令。**
     #
     # 自主循环这条路上原来完全没有这道判定（`toothless_verify` 只接在
-    # pipeline 上），于是提案模型给自己的验收标准可以是一条永远通过的命令。
+    # 经典任务线上），于是提案模型给自己的验收标准可以是一条永远通过的命令。
     # 实测 2026-11-02 04:45：
     #     python3 -c "import yaml; c=yaml.safe_load(open('config/sections/agent.yaml'));
     #                 print(c.get('implementation_timeout','NOT_SET'))"
@@ -2264,7 +2265,7 @@ def canary_snapshot(out: Path | None = None) -> dict:
     文件放回去跑 `canary check` 是 8/8 全过。`invariants` 本来就依赖运行时
     状态（调度器/总线/委派文件），并发时偶尔会抖。
 
-    读结果走 `JsonState`（`life` 与 pipeline 的 JSON 读写有硬上限，
+    读结果走 `JsonState`（`life` 的 JSON 读写有硬上限，
     见 test-layering L2）。
     """
     tgt = out or PRE_CANARY
@@ -2482,7 +2483,7 @@ def recall_similar(problem: str, k: int = 3) -> str:
     原来只有第一路，它只回答"以前怎么做的"；回答不了"上次怎么失败的、
     报了什么错、试过哪几条路"——而后者对写提案更有用。
     第二路直接走 Hermes 已建好的 `messages_fts` / `messages_fts_trigram`
-    （跨所有 profile，因为 pipeline 的执行者跑在 worker 下），只读、失败即降级。
+    （跨所有 profile，因为任务线执行者跑在 worker 下），只读、失败即降级。
     """
     parts: list[str] = []
     try:
@@ -3882,17 +3883,89 @@ def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
     return out
 
 
+def _quad_rc(topic) -> int:
+    """Quad topic 状态 → 旧 pipeline rc 语义（life 推进器的既有契约）。
+
+      0  closed 且完整交付（terminal_outcome 非 partial）
+      2  部分交付 / 仍在推进未收口 / 预算·让位·人工暂停——不计失败、
+         不涨 done（指标不虚高），下一轮复盘同目标幂等续提继续推进
+      4  上游/后端不可用（paused_by=flow:upstream / flow:infra）——
+         不是失败，一次 502 不该记进三振
+      1  failed / quarantined（非 partial）/ cancelled——真失败
+
+    `topic` 可为 Topic 对象或 dict（账本形状），只读 phase /
+    terminal_outcome / paused_by 三格。
+    """
+    def _g(key: str) -> str:
+        v = topic.get(key) if isinstance(topic, dict) else getattr(topic, key, "")
+        return str(v or "")
+    phase, outcome, paused_by = _g("phase"), _g("terminal_outcome"), _g("paused_by")
+    if outcome == "partial":
+        return 2
+    if phase == "closed" or outcome == "succeeded":
+        return 0
+    if phase == "paused" and paused_by in ("flow:upstream", "flow:infra"):
+        return 4
+    if phase in ("failed", "quarantined") or outcome in ("failed", "cancelled"):
+        return 1
+    return 2
+
+
+def _quad_topic_name(topic: str, goal: str, store) -> str:
+    """自治落地的 Quad topic 名：优先复用项目名，撞账则派生稳定名。
+
+    项目 topic 本身多半是旧账（无 unit_id）或目标与本次改进不同——
+    `intake.submit(name=topic)` 会 fail-closed 拒绝撞名/旧账。派生名带
+    goal 短哈希：同一改进重提落同一 topic（幂等续跑），不同改进各开
+    一条，不覆盖项目账本。
+    """
+    from agent_stack.store.topic import goal_key
+    if not store.exists(topic):
+        return topic
+    cur = store.load(topic)
+    if str(cur.unit_id or "").strip() and goal_key(cur.goal) == goal_key(goal):
+        return topic
+    digest = hashlib.sha256(str(goal or "").strip().encode("utf-8")).hexdigest()
+    return f"{topic}-auto-{digest[:8]}"
+
+
+def _drive_quad(name: str, store) -> None:
+    """同步推进一轮 Quad（run_once），不与常驻推进器双驱动。
+
+    引擎租约被别的进程持有（flow daemon 在开车）→ 只提交不推进，
+    daemon 的 tick 会接手；租约在本进程手里（conductor/life 是司机）
+    或无人持有 → 自己推进。无人持有时先认领、推完释放，免得推进中途
+    daemon 上位踩同一 topic。
+    """
+    from agent_stack.flow import quad_runner
+    from agent_stack.ops import engine as EN
+    from agent_stack.ops import loopd as LOOPD
+    lease = LOOPD.acquire("life-project", log=print)
+    if lease is None:
+        holder = EN.holder()
+        if int(holder.get("pid") or 0) != os.getpid():
+            print(f"[project] 推进器租约在 pid={holder.get('pid')} 手里，"
+                  f"{name} 已提交，交常驻推进器")
+            return
+        quad_runner.run_once(name, topics=store)
+        return
+    try:
+        quad_runner.run_once(name, topics=store)
+    finally:
+        lease.close()
+
+
 def run_project(topic: str, dry_run: bool = False) -> dict:
-    """复盘一个项目，并把最有价值的一条改进交给 pipeline 落地。
+    """复盘一个项目，并把最有价值的一条改进交给 Quad 落地。
 
     两步分开是刻意的：
       1. 复盘（一次轻量模型调用）→ 产出 review-*.md + ideas.jsonl
-      2. 落地（走 pipeline）→ worktree / 验证 / 盲审 / 合并
+      2. 落地（走 Quad intake）→ origin=autonomous 立项 + run_once 推进；
+         经典 pipeline 已删除，Quad 是唯一交付引擎
 
     如果复盘认为"已经做到位"，就**不动手**——不为了消耗预算而制造工作。
     """
     import idle as IDLE
-    import pipeline as PL
 
     c = cfg()
     # **topic 被暂停/删掉了，就别再复盘它。**
@@ -3955,58 +4028,80 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
 
     top = ideas[0]
     goal = str(top.get("goal") or top.get("title") or "")
-    print(f"[project] 交给 pipeline：{goal[:100]}")
+    print(f"[project] 交给 Quad：{goal[:100]}")
     if dry_run:
         print("[project] dry-run：不实际落地")
         return {"stage": "project", "topic": topic, "ok": True,
                 "acted": False, "would_run": goal}
     # **tier 不该由这里硬编码。**
     #
-    # 原来写死 "T1"：于是带「重构」「多个文件」的目标也按 T1 跑，
-    # 而 pipeline 自己明明有 decide_tier(goal) 的判据——等于把分级这件事
-    # 在调用点架空。优先用 topic meta 里显式登记的 tier（人可以指定），
-    # 没有就让 pipeline 的同一套规则判。两者都没有时传空串，
-    # pipeline.run 自己还会再 decide 一次（保持兼容）。
+    # 原来写死 "T1"：于是带「重构」「多个文件」的目标也按 T1 跑。
+    # 优先用 topic meta 里显式登记的 tier（人可以指定），没有就用
+    # `flow/tier.decide_tier` 的同一套规则判（原 pipeline 判据，已迁移）。
+    # tier 记进 intake note 供回溯；Quad 的拆分深度由分解闸按目标本身
+    # 决定，不消费这个调度标签。
+    from agent_stack.flow.tier import decide_tier
     _tier = ""
     try:
         _meta = PSTATE.JsonState(HOME / "topics").read(f"{topic}/meta.json", {}) or {}
         _tier = str(_meta.get("tier") or "").strip()
     except Exception:  # noqa: BLE001  # noqa: swallow（没有 meta/tier 就走规则判定）
         _tier = ""
-    if _tier not in ("T0", "T1", "T2"):
-        _tier = PL.decide_tier(goal)[0]
-    print(f"[project] 分级 {_tier}")
+    _tier, _tier_why = decide_tier(goal, _tier)
+    print(f"[project] 分级 {_tier}（{_tier_why}）")
 
-    # **必须兜住**：pipeline 里任何异常都不该让整个生命循环退出。
-    # 实测（2026-10-31 00:38）：pipeline 抛 TypeError，life 进程直接 exit 1，
-    # systemd 把服务标成 failed，之后 39 分钟什么都没干。
-    # 一个任务失败是**数据**，不是服务故障。
+    # **必须兜住**：落地路径任何异常都不该让整个生命循环退出。
+    # 实测（2026-10-31 00:38）：经典 pipeline 抛 TypeError，life 进程
+    # 直接 exit 1，systemd 把服务标成 failed，之后 39 分钟什么都没干。
+    # 一个任务失败是**数据**，不是服务故障。Quad 路径同理兜住。
+    quad_name = ""
+    acted = False
     try:
-        rc = PL.run(topic, goal, _tier)
+        from agent_stack.flow import intake
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore()
+        quad_name = _quad_topic_name(topic, goal, store)
+        ir = intake.submit(
+            goal, origin="autonomous", submitted_by="life-project-review",
+            channel="life", note=f"project:{topic} tier:{_tier}",
+            name=quad_name, store=store, skip_complexity_gate=True,
+            log=print)
+        quad_name = ir.topic.name
+        acted = True
+        _drive_quad(quad_name, store)
+        after = store.load(quad_name)
+        rc = _quad_rc(after)
+        print(f"[project] Quad {quad_name} phase={after.phase} "
+              f"outcome={after.terminal_outcome or '-'} "
+              f"paused_by={after.paused_by or '-'} → rc={rc}")
     except Exception as exc:  # noqa: BLE001
         import traceback
         traceback.print_exc()
-        print(f"[project] pipeline 抛异常：{type(exc).__name__}: {exc}")
+        print(f"[project] Quad 落地抛异常：{type(exc).__name__}: {exc}")
         return {"stage": "project", "topic": topic, "ok": False,
-                "acted": False, "error": f"{type(exc).__name__}: {exc}"}
-    print(f"[project] pipeline rc={rc}")
+                "acted": acted, "quad_topic": quad_name,
+                "error": f"{type(exc).__name__}: {exc}"}
     if rc == 0:
-        return {"stage": "project", "topic": topic, "ok": True, "acted": True}
+        return {"stage": "project", "topic": topic, "ok": True, "acted": True,
+                "quad_topic": quad_name}
     if rc == 4:
-        # 上游不可用（所有 provider 连续失败 / 限流 / 连接错误）。
+        # 上游/后端不可用（Quad 因 flow:upstream / flow:infra 暂停）。
         # **不是失败**：一次 502 不该记进三振，更不该把推进器停 30 分钟。
-        # pipeline 在规划阶段识别出这类回复时返回 4。
         return {"stage": "infra", "topic": topic, "ok": False, "acted": False,
-                "reason": "规划阶段上游不可用"}
+                "quad_topic": quad_name,
+                "reason": f"Quad 推进上游/后端不可用（paused_by={after.paused_by}）"}
     if rc == 2:
-        # 部分完成：至少有一个任务合并成功了，但也有任务没过。
+        # 部分交付或仍在推进未收口（terminal_outcome=partial、预算/让位
+        # 暂停、run_once 步数用尽还没关单）。
         #
-        # 实测 2026-11-01：arch 的 check_drift.py 第 1 轮越界被拦（改了
-        # docs/ARCHITECTURE.md）、第 2 轮验证+盲审通过并**合并成功**，pipeline 返回 2。
-        # 原来 `ok = rc == 0` 把它判成失败，于是"实际落地了"的轮次也计进三振。
-        # 单列 partial：不计失败，也不涨 done（指标不虚高）。
-        return {"stage": "partial", "topic": topic, "ok": False, "acted": True}
-    return {"stage": "project", "topic": topic, "ok": False, "acted": True}
+        # 原来 `ok = rc == 0` 把"实际落地了一部分"判成失败，于是落地了
+        # 的轮次也计进三振。单列 partial：不计失败，也不涨 done
+        # （指标不虚高）。下一轮复盘提出同一目标时会幂等续提同一
+        # Quad topic 继续推进，不重复立项。
+        return {"stage": "partial", "topic": topic, "ok": False, "acted": True,
+                "quad_topic": quad_name}
+    return {"stage": "project", "topic": topic, "ok": False, "acted": True,
+            "quad_topic": quad_name}
 
 
 def run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
@@ -4242,10 +4337,10 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
             print(f"          （降权 {_cand.get('penalty')}：{_cand['penalty_reason']}）")
         print(f"          证据：{str(_cand.get('evidence') or '')[:150]}")
 
-        # ── 项目复盘：走 pipeline，**不走 life 的自改路径** ──
+        # ── 项目复盘：走 Quad intake，**不走 life 的自改路径** ──
         # 自改路径改的是 agent-stack 仓库本身（检查点→执行→验证→回滚）；
-        # 项目改进改的是 topics/<t>/workspace，必须经过 worktree / 验证 /
-        # 跨家族盲审 / 合并，否则等于绕开整套验收。
+        # 项目改进改的是 topics/<t>/workspace，必须经过 Quad 的隔离工作区 /
+        # 验证 / 盲审 / 合并，否则等于绕开整套验收。
         if kind == "project" and _cand.get("topic"):
             r = run_project(_cand["topic"], dry_run)
         elif kind == "curiosity":

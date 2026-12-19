@@ -432,7 +432,9 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
                     expected = entry.get("sha256")
                     size = entry.get("bytes")
                     try:
-                        data = UA._read(agg, rel)
+                        # 保留名同名交付物的快照在 _snapshot/（manifest.snapshot）。
+                        data = UA._read(
+                            agg, str(entry.get("snapshot") or rel))
                     except FileNotFoundError:
                         note_missing({"path": out_rel,
                                       "why": "聚合清单登记但文件不存在"}, "missing")

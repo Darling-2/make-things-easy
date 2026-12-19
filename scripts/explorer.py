@@ -365,7 +365,7 @@ def collect(limit: int = 0, with_reuse: bool = True) -> list[dict]:
 
     每条会带 `actionable`：有没有**可执行**的验证命令。没有的条目
     （`swallowed`/`duplicate`/`docs-drift`/`topic-retro` 的 `verify_for()` 是空）
-    **不该进 pipeline**——进去了就是一次无法判定的改动。把这件事显式标出来，
+    **不该进 Quad 落地**——进去了就是一次无法判定的改动。把这件事显式标出来，
     比假装"发现→落地"通着要诚实。
     """
     items: list[dict] = []
@@ -403,7 +403,7 @@ def collect(limit: int = 0, with_reuse: bool = True) -> list[dict]:
 def verify_for(item: dict) -> list[str]:
     """把 backlog 条目的 metric 翻译成**可执行**的验证命令。
 
-    没有这一步，"落地"就没有判据——pipeline 要求 verify_commands 非空。
+    没有这一步，"落地"就没有判据——落地路径要求 verify_commands 非空。
     按规则类型给最小可执行的检查：
       untested  → 函数名必须出现在 tests/ 里
       swallowed → 该文件该行附近必须有 log/print

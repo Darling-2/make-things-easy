@@ -78,8 +78,27 @@ def _ref(ref, drivers_cfg: dict, shell: str) -> tuple[str, dict]:
     return name, inline
 
 
-def resolve(role: str) -> ShellDecision:
-    """按角色解析壳。配置错误抛 `DriverConfigError`（fail-closed）。"""
+def resolve(role: str, agent: str = "") -> ShellDecision:
+    """按角色解析壳；agent 非空时按名选驱动（每 Unit 指定 agent）。
+
+    指定名必须在配置 drivers 中声明，或是已知 CLI 名；未知名字
+    fail-closed，绝不静默换人。配置错误抛 `DriverConfigError`。
+    """
+    if agent:
+        drivers_cfg = dict(DRIVERS.config().get("drivers") or {})
+        name, opts = _ref(str(agent), drivers_cfg, f"unit-agent:{role}")
+        typ = str(opts.get("type") or name).strip().lower()
+        if typ == "shell":
+            raise DRIVERS.DriverConfigError(
+                f"Unit 指定 agent {agent!r} 不能是 shell（禁止嵌套）")
+        driver = DRIVERS.build_named(name, opts)
+        if driver is None:
+            return ShellDecision(
+                "cli", None,
+                {"shell": "unit", "backend": "agent-cli", "agent": name})
+        return ShellDecision(
+            "driver", driver,
+            {"shell": "unit", "backend": typ, "agent": name})
     name, opts = DRIVERS.select(role)
     typ = str(opts.get("type") or name).strip().lower()
     if typ != "shell":
@@ -126,4 +145,61 @@ def resolve(role: str) -> ShellDecision:
         f"壳 {name!r} 既没有 agent 也没有 api：拒绝起会话")
 
 
-__all__ = ["ShellDecision", "resolve"]
+def backend_status(role: str = "executor") -> dict:
+    """首次使用闭环的后端可用性判定：现在派发一轮会话，有没有 agent 能跑？
+
+    只做廉价确定性检查（不真起会话、不烧额度）：壳/驱动配置可解析；
+    CLI 后端的可执行文件存在且可执行（argv 模板取首 token，Hermes 取
+    ``engine_bin()``）；http/api 驱动配了 endpoint；mailbox 配了信箱根
+    （外部 worker 是否在监听无法廉价判定，如实标注 unverified）。
+    返回 ``{ok, backend, why, hint}``——ok=False 时 why/hint 必须能让
+    用户直接照着修，而不是提交后对着 phase=received 猜。
+    """
+    try:
+        decision = resolve(role)
+    except Exception as exc:  # noqa: BLE001（配置错误就是后端缺失的一种）
+        return {"ok": False, "backend": "unresolved",
+                "why": f"agent 后端配置不可解析：{exc}",
+                "hint": "检查 config/agents.json（样例 config/agents.example.json）"
+                        "后重试；或运行 agent-stack doctor"}
+    backend = str(decision.meta.get("backend") or decision.kind)
+    if decision.external and decision.driver is not None:
+        driver = decision.driver
+        endpoint = str(getattr(driver, "endpoint", "") or "")
+        if backend in ("http", "api", "api-default-agent") or endpoint:
+            if not endpoint:
+                return {"ok": False, "backend": backend,
+                        "why": f"{backend} 驱动未配置 endpoint",
+                        "hint": "在 config/agents.json 给该驱动填 endpoint，"
+                                "或改回 cli 后端"}
+            return {"ok": True, "backend": backend,
+                    "why": f"{backend} 驱动已配置 endpoint（未探活）",
+                    "hint": ""}
+        root = getattr(driver, "root", None)
+        if root is not None:
+            return {"ok": True, "backend": backend,
+                    "why": f"mailbox 信箱 {root}（外部 worker 是否在监听未验证）",
+                    "hint": ""}
+        return {"ok": True, "backend": backend,
+                "why": f"{backend} 驱动已解析（未探活）", "hint": ""}
+    # CLI 后端：可执行文件必须真实存在，否则会话必死、topic 假装在跑。
+    import os
+    import shutil
+    from pathlib import Path
+
+    from agent_stack.core import execution as EXEC
+    argv = EXEC.custom_argv(profile="default", tools="", prompt="")
+    exe = str(argv[0]) if argv else EXEC.engine_bin()
+    found = shutil.which(exe) if "/" not in exe else (
+        exe if os.access(Path(exe).expanduser(), os.X_OK) else None)
+    if not found:
+        return {"ok": False, "backend": backend,
+                "why": f"CLI agent 可执行文件不存在或不可执行：{exe}",
+                "hint": "安装 Hermes（或设 HERMES_BIN 指向 agent CLI），"
+                        "或在 config/agents.json 配置 http/mailbox/api 驱动；"
+                        "检查：agent-stack doctor"}
+    return {"ok": True, "backend": backend,
+            "why": f"CLI agent 可执行：{found}", "hint": ""}
+
+
+__all__ = ["ShellDecision", "backend_status", "resolve"]

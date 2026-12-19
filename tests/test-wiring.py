@@ -7,17 +7,20 @@
 前者全绿而后者断了，系统就是"一堆能跑的函数，但没人把它们连起来"——
 这个项目真实发生过两次（调度器、topic 队列）。
 
-接线测试不需要模型，所以可以进 functest、每次提交都跑。
+经典 pipeline ↔ scheduler / 账本 / 阶段 A 的接线段已随 pipeline 删除；
+自治落地的新接线是 life.run_project → intake.submit(origin=autonomous)
+→ quad_runner.run_once，topic 状态按 _quad_rc 映射回旧 rc 语义
+（0 成功 / 2 部分 / 4 上游不可用 / 1 失败），这里逐条钉住。
 """
 from __future__ import annotations
 
 import importlib.util
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent  # 本测试所在的仓库根（worktree 也适用）
+sys.path.insert(0, str(STACK / "scripts"))
+sys.path.insert(0, str(STACK / "src"))
 PASS, FAIL = [], []
 
 
@@ -35,204 +38,133 @@ def load(name: str, path: Path):
 
 def main() -> int:
     print("=" * 60)
-    print("[接线] pipeline ↔ scheduler")
-    pl = load("pl", STACK / "scripts" / "pipeline.py")
-    sc = load("sc", STACK / "scripts" / "scheduler.py")
+    print("[接线] life 自治落地 → Quad intake")
+    life_src = (STACK / "scripts" / "life.py").read_text(encoding="utf-8")
+    check("life 不再 import pipeline",
+          "import pipeline" not in life_src, "经典 pipeline 已删除")
+    check("run_project 经 intake.submit 立项",
+          "intake.submit(" in life_src and 'origin="autonomous"' in life_src)
+    check("提交后经 quad_runner.run_once 推进",
+          "quad_runner.run_once(" in life_src)
+    check("分级走 flow/tier.decide_tier",
+          "from agent_stack.flow.tier import decide_tier" in life_src)
+    check("_toothless 直用 plan_check",
+          "from agent_stack.flow import plan_check as PC" in life_src
+          and "PC.toothless_verify(cmd)" in life_src)
+    check("pipeline.py 文件已删除",
+          not (STACK / "scripts" / "pipeline.py").exists())
 
-    calls: list[str] = []
-    orig = {k: getattr(sc, k) for k in ("can_start", "prio_of", "register",
-                                        "unregister", "p0_pending", "note_usage",
-                                        "task_budget")}
-    try:
-        # 全部打桩成记录器，**任何真实副作用都不发生**
-        def rec(name, ret):
-            def f(*a, **k):
-                calls.append(name)
-                return ret(*a, **k) if callable(ret) else ret
-            return f
+    print("\n[行为] _quad_rc：Quad 状态 → 旧 rc 语义")
+    life = load("life_wiring", STACK / "scripts" / "life.py")
+    cases = [
+        ({"phase": "closed", "terminal_outcome": "succeeded"}, 0, "closed 完整交付"),
+        ({"phase": "closed", "terminal_outcome": ""}, 0, "closed 无 outcome"),
+        ({"phase": "closed", "terminal_outcome": "partial"}, 2, "closed 部分交付"),
+        ({"phase": "quarantined", "terminal_outcome": "partial"}, 2,
+         "预算隔离 partial"),
+        ({"phase": "running", "terminal_outcome": ""}, 2, "仍在推进未收口"),
+        ({"phase": "received", "terminal_outcome": ""}, 2, "已提交待推进"),
+        ({"phase": "paused", "paused_by": "flow:budget"}, 2, "预算暂停"),
+        ({"phase": "paused", "paused_by": "flow:fair"}, 2, "让位暂停"),
+        ({"phase": "paused", "paused_by": "flow:manual"}, 2, "人工暂停"),
+        ({"phase": "paused", "paused_by": "flow:upstream"}, 4, "上游不可用"),
+        ({"phase": "paused", "paused_by": "flow:infra"}, 4, "后端基础设施故障"),
+        ({"phase": "failed", "terminal_outcome": "failed"}, 1, "failed"),
+        ({"phase": "quarantined", "terminal_outcome": ""}, 1, "隔离非 partial"),
+        ({"phase": "failed", "terminal_outcome": "cancelled"}, 1, "cancelled"),
+    ]
+    for topic, want, why in cases:
+        got = life._quad_rc(topic)
+        check(f"{why} → rc={want}", got == want, f"got {got} {topic}")
 
-        sc.can_start = rec("can_start", lambda role="executor": (False, "桩：拒绝"))
-        sc.prio_of = rec("prio_of", lambda *a, **k: "P1")
-        sc.register = rec("register", lambda *a, **k: (True, "ok"))
-        sc.unregister = rec("unregister", lambda *a, **k: (True, "ok"))
-        sc.p0_pending = rec("p0_pending", lambda: (False, "无 P0"))
-        sc.note_usage = rec("note_usage", lambda *a, **k: None)
-        sc.task_budget = rec("task_budget", lambda: (300, 40000))
-        pl.SCHED = sc
+    print("\n[行为] _quad_topic_name：复用项目名 / 撞账派生稳定名")
 
-        # 必须先建 topic：pipeline.run() 开头就检查 meta.json，
-        # 不存在会直接 return 1，根本走不到 can_start（第一版就栽在这，
-        # 于是"调度器被调用"这条假通过——因为 rc=1 恰好也等于期望值）。
-        # **必须改 pl.TP 的 ROOT，不是另外 load 一份的**。
-        # 第一版 load("tp") 得到的是另一个模块对象，pipeline 内部
-        # `import topic as TP` 引用的是它自己的那份，改 ROOT 改错了对象 →
-        # 测试往真实的 ~/topics 里写了一个只有 .lock 的空目录（wiringdemo）。
-        tmp = Path(tempfile.mkdtemp())
-        old_pl_root = pl.TP.ROOT
-        old_pl_topics = pl.TOPICS
-        pl.TP.ROOT = tmp / "topics"
-        pl.TOPICS = pl.TP.ROOT
-        pl.TP.new("wiringdemo")
-        try:
-            rc = pl.run("wiringdemo", "随便做点什么", "T1")
-        finally:
-            pl.TP.ROOT = old_pl_root
-            pl.TOPICS = old_pl_topics
-            shutil.rmtree(tmp, ignore_errors=True)
-        check("pipeline 调用了 scheduler.can_start", "can_start" in calls, str(calls))
-        check("调度器拒绝时 pipeline 不开工（rc=1）", rc == 1, f"rc={rc}")
+    class _T:
+        def __init__(self, goal="", unit_id=""):
+            self.goal, self.unit_id = goal, unit_id
 
-        # 顺序断言：先 can_start，再 prio_of（不能先分级后问资源）
-        if "can_start" in calls and "prio_of" in calls:
-            check("can_start 在 prio_of 之前",
-                  calls.index("can_start") < calls.index("prio_of"), str(calls))
+    class _Store:
+        def __init__(self, topics):
+            self.topics = topics
 
-        # 执行路径上的接线：注册/回收/查 P0/记用量 都必须在源码里出现
-        pipe_src = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
-        for fn, why in (("SCHED.register(", "执行前注册实例"),
-                        ("SCHED.unregister(", "执行后回收实例"),
-                        ("SCHED.p0_pending(", "步骤边界查 P0"),
-                        ("SCHED.note_usage(", "任务结束记用量")):
-            check(f"pipeline 源码含 {fn}（{why}）", fn in pipe_src, "缺失")
-    finally:
-        for k, v in orig.items():
-            setattr(sc, k, v)
-        pl.SCHED = sc
+        def exists(self, name):
+            return name in self.topics
+
+        def load(self, name):
+            return self.topics[name]
+
+    check("项目名未被占用 → 直接用",
+          life._quad_topic_name("proj", "改进目标", _Store({})) == "proj")
+    check("同名同目标且是 Quad 容器 → 复用（幂等续提）",
+          life._quad_topic_name(
+              "proj", "改进目标",
+              _Store({"proj": _T("改进目标", "u1")})) == "proj")
+    derived = life._quad_topic_name(
+        "proj", "改进目标", _Store({"proj": _T("项目原目标", "")}))
+    check("撞旧账/不同目标 → 派生名", derived.startswith("proj-auto-"), derived)
+    check("派生名稳定（同目标重提同名）",
+          derived == life._quad_topic_name(
+              "proj", "改进目标", _Store({"proj": _T("项目原目标", "")})))
+    check("不同目标派生名不同",
+          derived != life._quad_topic_name(
+              "proj", "另一个改进", _Store({"proj": _T("项目原目标", "")})))
+
+    print("\n[行为] decide_tier 迁移后语义不变")
+    from agent_stack.flow.tier import decide_tier
+    check("显式优先", decide_tier("改一行", "T2")[0] == "T2")
+    check("含重构 → T2", decide_tier("重构调度器")[0] == "T2")
+    check("含改一行 → T0", decide_tier("改一行注释")[0] == "T0")
+    check("模糊默认 T1", decide_tier("看看项目")[0] == "T1")
 
     # ── 越界判定 ────────────────────────────────────────────
     # 2026-10-31 实测：执行者按 roles/executor.md 的要求追加了
     # progress.jsonl，被越界检查判成"改了不允许改的文件"，白烧一轮。
     # 角色提示词和控制面不能互相打架。
-    print("[接线] 越界判定（stray_files）")
+    print("\n[接线] 越界判定（stray_files）")
+    from agent_stack.flow import workspace as WS
     check("写 progress.jsonl 不算越界",
-          pl.stray_files(["progress.jsonl"], ["docs/SELF-REVIEW.md"]) == [],
-          str(pl.stray_files(["progress.jsonl"], ["docs/SELF-REVIEW.md"])))
+          WS.stray_files(["progress.jsonl"], ["docs/SELF-REVIEW.md"]) == [],
+          str(WS.stray_files(["progress.jsonl"], ["docs/SELF-REVIEW.md"])))
     check("write_set 内的文件不算越界",
-          pl.stray_files(["docs/SELF-REVIEW.md"], ["docs/SELF-REVIEW.md"]) == [])
+          WS.stray_files(["docs/SELF-REVIEW.md"], ["docs/SELF-REVIEW.md"]) == [])
     check("改 write_set 之外的文件仍算越界",
-          pl.stray_files(["scripts/life.py"], ["docs/SELF-REVIEW.md"])
+          WS.stray_files(["scripts/life.py"], ["docs/SELF-REVIEW.md"])
           == ["scripts/life.py"])
     check(".git 内部变动不算越界",
-          pl.stray_files([".git/index"], ["docs/X.md"]) == [])
-
-    # ── 计划解析 ────────────────────────────────────────────
-    # 抽 _parse_plan 是为了"write_set 全空时重规划一次"，抽取本身不能改行为。
-    print("[接线] 计划解析（_parse_plan）")
-    _raw = ('{"tasks":[{"id":"t1","goal":"写文档","write_set":["docs/A.md"],'
-            '"verify_commands":["test -s docs/A.md"],"difficulty":"LIGHT"},'
-            '{"id":"t2","goal":"没有验证命令","write_set":["x"],"verify_commands":[]}]}')
-    _t = pl._parse_plan(_raw, 5)
-    # 2026-11-02：不再丢弃"没写 verify 的任务"。调研任务本来就不该由 planner
-    # 硬编验证命令（它没读文件），丢弃等于把整类 explorer 任务静默删掉。
-    # 现在交给 ensure_verify 按角色兜底（报告存在 + 至少一个标题）。
-    check("没有 verify 的任务也保留（交给 ensure_verify）", len(_t) == 2, str(len(_t)))
-    check("difficulty 归一化成小写", _t[0]["difficulty"] == "light", _t[0]["difficulty"])
-    check("write_set 原样保留", _t[0]["write_set"] == ["docs/A.md"], str(_t[0]["write_set"]))
-    check("缺 role → executor", all(x["role"] == "executor" for x in _t),
-          str([x["role"] for x in _t]))
-    _t, _mode = pl._parse_plan(
-        '{"mode":"research","tasks":[{"id":"t1","role":"explorer",'
-        '"goal":"调研","write_set":["docs/research/x.md"],'
-        '"verify_commands":["grep -q x docs/research/x.md"]}]}', 5,
-        with_mode=True)
-    check("mode=research 被解析出来", _mode == "research", _mode)
-    check("role=explorer 被保留", _t[0]["role"] == "explorer", str(_t[0]))
+          WS.stray_files([".git/index"], ["docs/X.md"]) == [])
 
     print("\n[接线] bridge ↔ topic 队列")
-    br = load("br", STACK / "scripts" / "agent-bridge.py")
     br_src = (STACK / "scripts" / "agent-bridge.py").read_text(encoding="utf-8")
-    check("bridge 有 _pass_topics", hasattr(br, "_pass_topics"))
+    try:
+        br = load("br", STACK / "scripts" / "agent-bridge.py")
+        check("bridge 有 _pass_topics", hasattr(br, "_pass_topics"))
+    except (Exception, SystemExit) as exc:  # noqa: BLE001  # 外部 Hermes 消息库缺失时只查源码接线
+        print(f"  · bridge 装载跳过（{type(exc).__name__}: {exc}），只查源码")
+        check("bridge 有 _pass_topics（源码）", "def _pass_topics" in br_src)
     check("主循环调用了 _pass_topics", "_pass_topics(dry_run" in br_src)
     check("bridge 检查消息类型（I3）", "TRIGGERING" in br_src)
     check("bridge 检查账本终态", "账本已是" in br_src)
 
-    print("\n[接线] pipeline ↔ 账本 / 交接")
-    pipe_src2 = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
-    for fn, why in (("TP.add_task(", "规划后登记账本"),
-                    ("TP.set_state(", "结束时更新账本"),
-                    ("HANDOFF.triggers(", "检查交接触发器"),
-                    ("HANDOFF.save_pkg(", "写交接包")):
-        check(f"pipeline 源码含 {fn}（{why}）", fn in pipe_src2, "缺失")
-
-    print("\n[接线] 阶段 A / 方案审查 / 结构化记录")
-    for fn, why in (("assess(", "阶段 A 目标评估"),
-                    ("plan_review(", "第二类检查：方案审查"),
-                    ("write_verify_record(", "结构化检查记录")):
-        check(f"pipeline 源码含 {fn}（{why}）", fn in pipe_src2, "缺失")
-    check("pipeline 源码含 worth_doing 守卫",
-          'if not asmt.get("worth_doing", True):' in pipe_src2, "守卫缺失")
-
-    # 行为验证：阶段 A 判 false 时必须**不开工**（return 3），且不调 plan()。
-    # 只断言源码里有字符串不够——那只能证明"写了这句话"，不能证明它拦得住。
     print("\n[行为] 盲审结果三分类（上游故障 ≠ 产物不合格）")
     # 实测（2026-10-30 23:25）：上游 "All models exhausted" 被当成 reject，
     # 执行者被要求返工两轮，而产物本身已经验证通过。这条必须锁住。
-    pl_cls = load("pl_cls", STACK / "scripts" / "pipeline.py")
-    check("pass → pass",
-          pl_cls.classify_audit({"verdict": "pass"}) == "pass")
-    check("reject → reject",
-          pl_cls.classify_audit({"verdict": "reject"}) == "reject")
+    from agent_stack.ops import checker as CK
+    check("pass → pass", CK.classify({"verdict": "pass"}) == "pass")
+    check("reject → reject", CK.classify({"verdict": "reject"}) == "reject")
     check("error（上游 429）→ infra",
-          pl_cls.classify_audit({"verdict": "error",
-                                 "reasons": ["__ERROR__ HTTP 429"]}) == "infra")
+          CK.classify({"verdict": "error",
+                       "reasons": ["__ERROR__ HTTP 429"]}) == "infra")
     check("空 verdict → infra（没给出判断，不能据此认定产物有问题）",
-          pl_cls.classify_audit({}) == "infra")
-    # 上游故障的两种形态都要能识别：执行者 rc!=0 且输出里有 429/5xx，
-    # 以及检查者 verdict=error。
+          CK.classify({}) == "infra")
     check("执行者 429 → 判为上游故障",
-          pl_cls.is_upstream_failure(
+          WS.is_upstream_failure(
               2, "No reply: every provider in the fallback chain kept failing"))
     check("执行者 HTTP 502 → 判为上游故障",
-          pl_cls.is_upstream_failure(2, "__ERROR__ HTTP 502: upstream_error"))
+          WS.is_upstream_failure(2, "__ERROR__ HTTP 502: upstream_error"))
     check("执行者正常失败 → 不是上游故障",
-          not pl_cls.is_upstream_failure(1, "BLOCKED: 缺少依赖"))
+          not WS.is_upstream_failure(1, "BLOCKED: 缺少依赖"))
     check("执行成功 → 不是上游故障",
-          not pl_cls.is_upstream_failure(0, ""))
-
-    src_infra = (STACK / "scripts" / "pipeline.py").read_text(encoding="utf-8")
-    check("执行者上游故障不消耗返工轮次（rounds -= 1）",
-          "rounds -= 1" in src_infra)
-    check("执行者上游故障有重试上限", "exec_infra >= 3" in src_infra)
-    check("盲审原地重试（不回到外层循环重跑执行者）",
-          "for _try in range(3)" in src_infra)
-    check("盲审重试用尽后不消耗轮次", "未消耗返工轮次" in src_infra)
-
-    print("\n[行为] 阶段 A 判不值得做 → 不开工")
-    # 不要在这里 import tempfile / importlib：它们在模块级已导入，
-    # 在函数内再 import 一次会把整个函数内的名字变成局部变量，
-    # 导致前面已有的 tempfile.mkdtemp() 抛 UnboundLocalError。
-    # （这类变量遮蔽在这个项目里已经踩过 5 次，写进 ENGINEERING-DISCIPLINE。）
-    pl = load("pl_wiretest", STACK / "scripts" / "pipeline.py")
-    tmp_topics = Path(tempfile.mkdtemp(prefix="wire-a-"))
-    tname = "user-wiretest"
-    (tmp_topics / tname / "workspace").mkdir(parents=True)
-    (tmp_topics / tname / "meta.json").write_text('{"name": "%s"}' % tname,
-                                                 encoding="utf-8")
-    real_topics, real_assess, real_plan = pl.TOPICS, pl.assess, pl.plan
-    # 也要把调度器桩掉：这条用例验的是"阶段 A 判 false → rc=3"的接线，
-    # 不该因为**测试那一刻机器内存紧张**而失败。实测 2026-11-02：
-    # 并发跑着 3 个会话时 MemAvailable 降到 1202MB，调度器拒绝开工，
-    # rc 变成 1，用例红——而代码一行没错。测试不能依赖运行时资源。
-    real_can_start = pl.SCHED.can_start
-    pl.SCHED.can_start = lambda *a, **k: (True, "测试桩：放行")
-    called = {"plan": 0}
-
-    def fake_plan(*a, **k):
-        called["plan"] += 1
-        return 0, [], ""
-
-    try:
-        pl.TOPICS = tmp_topics
-        pl.assess = lambda *a, **k: {"worth_doing": False, "reason": "已被现有能力覆盖"}
-        pl.plan = fake_plan
-        rc = pl.run(tname, "重复的事", "T1")
-    finally:
-        pl.TOPICS, pl.assess, pl.plan = real_topics, real_assess, real_plan
-        pl.SCHED.can_start = real_can_start
-
-    check("阶段 A 判 false 时返回 3", rc == 3, f"实际 rc={rc}")
-    check("阶段 A 判 false 时没有进入规划", called["plan"] == 0,
-          f"plan 被调用 {called['plan']} 次")
+          not WS.is_upstream_failure(0, ""))
 
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} / 失败 {len(FAIL)}")

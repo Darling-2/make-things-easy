@@ -1348,15 +1348,18 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
             "kind": "checker", "model": verdict.get("auditor_model") or "",
             "model_family": verdict.get("auditor_family") or "",
             "execution_mode": mode, "verdict": verdict.get("verdict") or "",
+            "shape": str((u.spec or {}).get("shape") or ""),
             "confidence": verdict.get("confidence"),
             "evidence_coverage": verdict.get("evidence_coverage"),
             "verify_ok": passed, "rework": not passed and not infra,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
         pass
-    # 反馈学习环接线：账本不再只写不读——每次判定后做停滞评估与
-    # 校准建议，advisory 落事件供调度/委派/人工决策引用。
+    # 反馈学习环闭环：账本不再只写不读——停滞评估落事件；校准层
+    # 按证据有界自动调委派/调度阈值（样本门槛+幅度上限+留痕+
+    # 可回滚，见 flow/calibration.py），调整落事件可追溯。
     try:
+        from agent_stack.flow import calibration as CAL
         from agent_stack.flow.attempt_ledger import read_attempts, recommend
         from agent_stack.flow.progress_ledger import assess as _assess
         _rows = read_attempts(ctx.topics.dir(ctx.topic))
@@ -1368,11 +1371,18 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
                 "event": "unit.progress.stall", "gate": label,
                 "action": _prog.get("action"), "reasons": _prog.get("reasons")})
         _rec = recommend(_rows)
-        if _rec.get("recommendation"):
+        if _rec.get("best_arm"):
             ctx.store.append_event(uid, {
                 "event": "unit.calibration.advisory", "gate": label,
-                "recommendation": _rec.get("recommendation")})
-    except Exception:  # noqa: BLE001  # noqa: swallow（学习环 advisory 失败不阻断判定）
+                "best_arm": _rec.get("best_arm"), "note": _rec.get("note")})
+        _tuned = CAL.tune(_rows)
+        if _tuned.get("changed"):
+            ctx.store.append_event(uid, {
+                "event": "unit.calibration.tuned", "gate": label,
+                "changes": _tuned.get("changes"),
+                "reason": _tuned.get("reason"),
+                "version": _tuned.get("version")})
+    except Exception:  # noqa: BLE001  # noqa: swallow（学习环失败不阻断判定，阈值保持上次值）
         pass
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
@@ -4217,13 +4227,20 @@ def _ready_priority(ctx: QuadContext, ready: list[QuadUnit]) -> list[QuadUnit]:
     }
     seqs = [int(u.created_seq or 0) for u in ready]
     oldest = min(seqs) if seqs else 0
+    try:
+        from agent_stack.flow import calibration as CAL
+        downstream_weight = float(CAL.current().get(
+            "scheduling_downstream_weight", 10.0))
+    except Exception:  # noqa: BLE001  # noqa: swallow（校准层不可用回落设计权重，调度不被拖垮）
+        downstream_weight = 10.0
 
     def score(u: QuadUnit) -> float:
         # Value density + aging: downstream unlocks dominate, but a unit
         # waiting far behind the oldest ready seq eventually outranks
         # fresh high-fanout work, so nothing starves indefinitely.
+        # downstream 权重由校准层按返工率有界自调（5~20）。
         age = max(0, int(u.created_seq or 0) - oldest)
-        return (downstream(u.unit_id) * 10.0
+        return (downstream(u.unit_id) * downstream_weight
                 + (7 - phase_rank.get(u.phase, 7)) * 2.0
                 + depth(u) * 1.0
                 - age * 0.5)

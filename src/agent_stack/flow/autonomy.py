@@ -802,6 +802,12 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
     st = load_state()
     metrics = AR.collect_internal_metrics(store, stack_root=_stack())
     cache = life_dir() / "research" / "cache"
+    if analyzer is None and os.environ.get(
+            "AGENT_STACK_EXPLORER_ANALYZER", "").strip().lower() \
+            != "deterministic":
+        # 默认深度对比走执行壳模型会话（有界：每任务一次、600s 封顶）；
+        # 模型不可用自动降级确定性评估并标注。显式 env 可关回纯确定性。
+        analyzer = AR.make_model_analyzer(log=log)
     out = AR.explorer_research(
         metrics=metrics, cursor=int(st.get("research_cursor") or 0),
         fetcher=fetcher, analyzer=analyzer,
@@ -816,12 +822,16 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
               "tasks": [t["theme"] for t in out["tasks"]],
               "fetches": out["fetches"], "proposals": len(added),
               "degraded": out["degraded"],
+              "analyzer_mode": out.get("analyzer_mode", ""),
+              "analyzer_calls": out.get("analyzer_calls", 0),
+              "analyzer_fallbacks": out.get("analyzer_fallbacks", 0),
               "errors": out["errors"][:4]})
     log(f"  · 探索者外部研究：{len(out['tasks'])} 个主题、"
         f"取数 {out['fetches']} 次、新增提议 {len(added)} 条"
         + ("（降级：外部源不可达）" if out["degraded"] else ""))
     return {"kind": "explorer", "origin_kind": "external",
             "proposals": added, "degraded": out["degraded"],
+            "analyzer_mode": out.get("analyzer_mode", ""),
             "errors": out["errors"], "tasks": out["tasks"]}
 
 

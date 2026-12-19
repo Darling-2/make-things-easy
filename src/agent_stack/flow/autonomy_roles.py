@@ -11,12 +11,14 @@
 ``origin_kind=external|internal``；提议不直接立项，统一经
 ``_pick_seed`` → discovery 检查者 → Quad intake 落地（生产/判断分离）。
 
-本模块是确定性管线，不调模型：
+本模块是确定性管线 + 一个有界模型缝：
 - 探索者：能力缺口 → 结构化研究任务 → 协议化 fetcher（可注入）取外部
-  资料（限速 + 缓存 + 来源标注）→ 对比分析（可注入 analyzer，默认
-  确定性相关性评估）→ 结构化提议（adopt/adapt/reject）。
-  无网 / fetcher 失败 = 明确降级（``degraded=True`` + 原因），
-  **绝不伪造外部证据**。
+  资料（限速 + 缓存 + 来源标注）→ 对比分析 → 结构化提议
+  （adopt/adapt/reject）。对比分析默认走执行壳模型会话做深度对比
+  （:func:`make_model_analyzer`，每任务至多一次会话、文档/字符有界）；
+  模型不可用/输出不可解析/引用了未取到的来源时，明确降级到确定性
+  相关性评估并在提议 ``analyzer`` 字段标注，**绝不伪造外部证据**。
+  无网 / fetcher 失败 = 明确降级（``degraded=True`` + 原因）。
 - 管理者：读自身指标（attempt 账本、失败模式、预算、checker 分歧、
   停滞、代码规模/复杂度）→ 阈值规则产出内部提议（证据数字 + 根因假设）。
   指标不足时不硬凑提议。
@@ -97,6 +99,9 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         "cost": str(raw.get("cost") or raw.get("effort") or "")[:200],
         "risks": risks[:6],
         "theme": str(raw.get("theme") or "")[:80],
+        # 分析器来源：model / deterministic / deterministic-fallback:<因>。
+        # 深度对比与保底评估的产出质量不同，检查者必须能区分。
+        "analyzer": str(raw.get("analyzer") or "")[:80],
         "used_at": "",
     }
 
@@ -144,7 +149,7 @@ CAPABILITY_GAPS = (
      "Q1 基准臂骨架（fake 数据，未实测）"),
     ("tool-protocol", "工具协议生态接入",
      "model context protocol MCP tools agent",
-     "MCP stdio client（未注入提示词）"),
+     "MCP stdio client + 工具面注入 agent（审计调用）"),
 )
 
 
@@ -336,8 +341,167 @@ def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
             "risks": ["外部方案与 stdlib-only/不锁死原则冲突时必须 reject",
                       "许可证不清晰不得 adopt"],
             "theme": task["theme"],
+            "analyzer": "deterministic",
         })
     return out
+
+
+# ── 探索者：模型深度对比 analyzer（执行壳会话，有界 + 降级）──
+_ANALYZER_SCHEMA = """只输出一个 JSON 数组（不要解释文字），每项：
+{"problem": "能力缺口与外部方案的差距（具体）",
+ "proposal": "adopt/adapt/reject 后具体做什么",
+ "reuse_mode": "adopt|adapt|reject",
+ "diff_vs_self": "外部方案与自身现状的实质差异",
+ "evidence": ["引用文档编号与关键事实，如 [1] 许可证 MIT、活跃维护"],
+ "source_indexes": [1],
+ "expected_benefit": "预期收益（尽量量化）",
+ "cost": "small|medium|large",
+ "risks": ["许可证/依赖/锁死/维护风险"]}
+铁律：
+- 只能引用下面给出的文档（source_indexes 填编号）；编造来源 = 整条作废。
+- adopt 只给许可证清晰、维护活跃、且不破坏 stdlib-only/不锁死原则的方案；
+  拿不准就 adapt（借鉴想法自己实现）或 reject（写清不学理由）。
+- 最多 4 条；没有值得学的就输出 []，不要凑数。"""
+
+
+def _analyzer_prompt(task: dict, docs: list[dict], max_chars: int) -> str:
+    lines = [
+        "你是探索者：拿外部资料与自身系统对比，判断什么值得学习复用。",
+        f"# 能力缺口\n{task['gap']}",
+        f"# 自身现状（对比基线）\n{task['baseline']}",
+        f"# 问题\n{task['question']}",
+        "# 外部文档（只能引用这些）",
+    ]
+    for i, d in enumerate(docs, 1):
+        lines.append(f"[{i}] ({d.get('kind')}) {d.get('title') or ''}\n"
+                     f"    {d.get('url')}\n"
+                     f"    {str(d.get('summary') or '')[:400]}")
+    lines.append(f"# 输出\n{_ANALYZER_SCHEMA}")
+    return "\n\n".join(lines)[:max_chars]
+
+
+def _parse_analyzer_output(text: str) -> list[dict] | None:
+    """模型输出 → 提议 dict 列表。解析不了返回 None（调用方降级）。"""
+    s = (text or "").strip()
+    m = re.search(r"```(?:json)?\s*(.+?)```", s, re.S)
+    if m:
+        s = m.group(1).strip()
+    i, j = s.find("["), s.rfind("]")
+    if not (0 <= i < j):
+        # 容忍 {"proposals": [...]} 形状
+        i, j = s.find("{"), s.rfind("}")
+        if not (0 <= i < j):
+            return None
+    try:
+        obj = json.loads(s[i:j + 1])
+    except ValueError:  # noqa: swallow（模型输出坏 JSON=降级信号，调用方走确定性评估）
+        return None
+    if isinstance(obj, dict):
+        obj = obj.get("proposals")
+    if not isinstance(obj, list):
+        return None
+    return [x for x in obj if isinstance(x, dict)]
+
+
+def _default_model_runner(prompt: str, *, timeout_s: int) -> str:
+    """经执行壳起一次 explorer 会话（任意 agent/API，壳决定谁跑）。
+
+    会话失败/停止/暂缓一律抛 RuntimeError，由 analyzer 转降级——
+    模型层不可用不是探索者停摆的理由，确定性评估还能产出提议。
+    """
+    from agent_stack.agents import session as S
+    from agent_stack.runtime.paths import stack_root
+    res = S.run("explorer", prompt, stack_root(), session=None,
+                timeout=timeout_s)
+    if res.stopped or res.deferred or res.rc != 0 or not (res.out or "").strip():
+        raise RuntimeError(
+            f"模型会话不可用 rc={res.rc} {res.error or ''}".strip())
+    return res.out
+
+
+def make_model_analyzer(*, runner=None, max_docs: int = 8,
+                        max_chars: int = 12000, timeout_s: int = 600,
+                        max_proposals: int = 4, log=None):
+    """深度对比 analyzer：模型会话优先，确定性评估降级。
+
+    预算有界：每研究任务至多一次模型会话（``runner(prompt)->str``，
+    可注入供测试）、至多 ``max_docs`` 篇文档、提示词 ``max_chars``
+    字符、至多 ``max_proposals`` 条提议。防伪造：提议引用的
+    ``source_indexes`` 必须落在实际取到的文档内，越界/无引用整条
+    丢弃；sources 由管线按编号回填真实文档，模型写什么 URL 都不算。
+    返回的 callable 带 ``mode``/``calls``/``fallbacks`` 属性供留痕。
+    """
+    log = log or (lambda m: None)
+    run = runner or (lambda p: _default_model_runner(p, timeout_s=timeout_s))
+
+    def analyze(task: dict, docs: list[dict]) -> list[dict]:
+        bounded = list(docs or [])[:max(1, int(max_docs))]
+        if not bounded:
+            analyze.mode = "deterministic"
+            return _default_analyzer(task, bounded)
+        analyze.calls += 1
+        try:
+            raw_items = _parse_analyzer_output(
+                run(_analyzer_prompt(task, bounded, int(max_chars))))
+            if raw_items is None:
+                raise RuntimeError("模型输出不是 JSON 数组")
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（降级是设计路径，原因标注进提议不静默）
+            analyze.fallbacks += 1
+            analyze.mode = f"deterministic-fallback:{type(exc).__name__}"
+            log(f"  ! 探索者模型对比降级：{exc}")
+            out = _default_analyzer(task, bounded)
+            for p in out:
+                p["analyzer"] = analyze.mode
+                p.setdefault("risks", []).append(
+                    f"模型深度对比不可用（{exc}），本条为确定性相关性评估")
+            return out
+        out = []
+        for item in raw_items[:max(1, int(max_proposals))]:
+            idx = item.get("source_indexes") or item.get("sources") or []
+            picked = []
+            for x in idx if isinstance(idx, list) else [idx]:
+                try:
+                    n = int(x)
+                except (TypeError, ValueError):  # noqa: swallow（非编号引用不算证据，跳过该引用）
+                    continue
+                if 1 <= n <= len(bounded):
+                    picked.append(bounded[n - 1])
+            if not picked:
+                continue  # 无可核对来源 = 伪造风险，整条丢弃不修补
+            mode = str(item.get("reuse_mode") or "").strip().lower()
+            if mode not in REUSE_MODES:
+                continue  # 模型没给出明确复用判定，不替它猜
+            out.append({
+                "problem": str(item.get("problem") or ""),
+                "proposal": str(item.get("proposal") or ""),
+                "evidence": [str(e) for e in (item.get("evidence") or [])][:6]
+                            or [f"{d['kind']} {d['url']}" for d in picked],
+                "sources": picked,
+                "diff_vs_self": str(item.get("diff_vs_self") or ""),
+                "reuse_mode": mode,
+                "expected_benefit": str(item.get("expected_benefit") or ""),
+                "cost": str(item.get("cost") or "medium"),
+                "risks": [str(r) for r in (item.get("risks") or [])][:6],
+                "theme": task["theme"],
+                "analyzer": "model",
+            })
+        if not out and raw_items:
+            # 模型给了东西但全被防伪造闸丢掉：这是信号不是空结果，
+            # 降级产出并标注，不让一轮研究白跑也不放行伪造。
+            analyze.fallbacks += 1
+            analyze.mode = "deterministic-fallback:unverifiable-sources"
+            log("  ! 探索者模型提议全无可核对来源，降级确定性评估")
+            out = _default_analyzer(task, bounded)
+            for p in out:
+                p["analyzer"] = analyze.mode
+            return out
+        analyze.mode = "model"
+        return out
+
+    analyze.mode = "model"
+    analyze.calls = 0
+    analyze.fallbacks = 0
+    return analyze
 
 
 def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
@@ -378,6 +542,9 @@ def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
     degraded = not proposals and bool(errors)
     return {"proposals": proposals, "degraded": degraded,
             "errors": errors, "tasks": tasks, "fetches": used,
+            "analyzer_mode": str(getattr(analyzer, "mode", "deterministic")),
+            "analyzer_calls": int(getattr(analyzer, "calls", 0) or 0),
+            "analyzer_fallbacks": int(getattr(analyzer, "fallbacks", 0) or 0),
             "next_cursor": int(cursor or 0) + len(tasks)}
 
 
@@ -558,5 +725,5 @@ def internal_proposals(metrics: dict) -> list[dict]:
 
 __all__ = ["CAPABILITY_GAPS", "FetchError", "HttpFetcher",
            "normalize_proposal", "enqueue", "research_tasks",
-           "explorer_research", "collect_internal_metrics",
-           "internal_proposals"]
+           "explorer_research", "make_model_analyzer",
+           "collect_internal_metrics", "internal_proposals"]

@@ -101,7 +101,8 @@ def _existing_context(store: TopicStore) -> tuple[str, set[str]]:
 
 
 def _project_context() -> str:
-    root = Path(os.environ.get("AGENT_STACK_ROOT") or (home() / "agent-stack"))
+    from agent_stack.runtime.paths import stack_root
+    root = stack_root()
     lines = []
     try:
         from agent_stack.ports import exec as PEXEC

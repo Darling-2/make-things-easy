@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（100 个，[A14] 会核对这张表）
+### 14.1 单测清单（101 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -242,6 +242,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
 | `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：双轨验收、软提示 warnings、孤儿分支、验收责任、兄弟契约与早发布声明 |
 | `test_v678_reuse.py` | v6.78 OTel gen_ai 导出/registry+probe 接线 |
+| `test_v679_closure.py` | 探索者模型 analyzer 降级防伪造、MCP 工具注入审计、校准有界调阈回滚、install opt-in/config validate |
 | `test_mcp_client.py` | MCP stdio JSON-RPC client（initialize/list/call/超时/结构化错误） |
 | `test_checker_independence.py` | checker 独立家族默认要求/单家族降级阈值/evidence 降级 |
 | `test_v677_enterprise.py` | v6.77 终态结构锁/坏Unit隔离/状态校验 |

@@ -78,7 +78,8 @@ HERMES = HOME / ".hermes"
 # 状态根可被 AGENT_STACK_LIFE_DIR 覆盖：测试和沙箱验证必须能写到别处。
 # 默认值不变（~/life），生产行为不受影响。
 LIFE = Path(os.environ.get("AGENT_STACK_LIFE_DIR") or (HOME / "life"))
-STACK = Path(os.environ.get("AGENT_STACK_ROOT") or (HOME / "agent-stack"))
+STACK = Path(os.environ.get("AGENT_STACK_ROOT")
+             or Path(__file__).resolve().parent.parent)
 CONFIG = STACK / "config" / "life.json"
 STATE = LIFE / "state.json"
 FINDINGS = LIFE / "findings"

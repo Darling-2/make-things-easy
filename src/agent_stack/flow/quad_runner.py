@@ -237,7 +237,8 @@ class QuadContext:
     max_units: int = 0
     #: 0 = 不设固定树深；正数 = 显式覆盖，只用于测试/运维止损。
     max_depth: int = 0
-    #: 暂不强制检查者换模型家族。置 True 才恢复“生产者家族不得自审”。
+    #: standard/full 默认要求检查者换模型家族；此配置只决定 direct
+    #: （及显式覆盖缺席时 direct 的口径），不再是 standard 的开关。
     require_independent_checker: bool = False
     planner_model: str = ""
     session_timeout_s: int = 900
@@ -1222,30 +1223,41 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     reservation = _reserve_call(ctx, u, label)
     u = ctx.store.load(u.unit_id)
     # 三档盲审策略：
-    # - full：强制跨家族盲审（若环境仅单家族可用，记录显式 warn 并降级）；
-    # - standard：环境配置 ≥2 个模型家族时默认启用跨家族盲审；单家族显式 warn 降级；
-    # - direct：通常不走 _check（已跳过 C2/C3），保留配置口径。
+    # - standard/full：默认要求跨家族盲审，不再以环境是否已配置
+    #   ≥2 个模型家族为前提（多家族时真独立，单家族时显式降级）；
+    # - direct：通常不走 _check（已跳过 C2/C3），保留配置口径；
+    # - 单家族降级不是免费通过：同家族隔离 + 更高的 pass 阈值
+    #   （confidence / evidence_coverage 均 0.75，见下方降级判定），
+    #   且 verdict 标注 family_degraded，事后能看出这次审查打了折。
+    # 家族集合为空（策略表不可读/未登记）不算单家族：仍按独立要求
+    # 交给 checker 选人，选不到独立裁判由 checker 层判 infra，
+    # 不在这里预先降级成同家族自审。
     mode = str(getattr(u, "execution_mode", "standard") or "standard")
     families = _available_model_families()
-    multi_family = len(families) >= 2
     single_family = len(families) == 1
     if require_independent is not None:
         want_independent = bool(require_independent)
-    elif mode == "full":
-        want_independent = True
     elif mode == "direct":
         want_independent = bool(getattr(ctx, "require_independent_checker", False))
     else:
-        want_independent = bool(getattr(ctx, "require_independent_checker", False)
-                                or multi_family)
-    independent = want_independent
-    if independent and single_family:
-        independent = False
+        want_independent = True
+    family_degraded = bool(want_independent and single_family)
+    independent = want_independent and not family_degraded
+    # pass 阈值：降级时双双抬到 0.75；未降级时 confidence 沿用 0.5，
+    # evidence_coverage 仅 standard/full（及降级）设 0.5，direct 不加闸。
+    confidence_threshold = 0.75 if family_degraded else 0.5
+    evidence_threshold = (0.75 if family_degraded
+                          else 0.5 if mode != "direct" else None)
+    if family_degraded:
         try:
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.checker.family_degraded", "gate": label,
-                "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离",
-                "families": sorted(families)})
+                "mode": mode,
+                "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离，"
+                          "pass 阈值提高（confidence/evidence_coverage ≥0.75）",
+                "families": sorted(families),
+                "confidence_threshold": confidence_threshold,
+                "evidence_threshold": evidence_threshold})
         except Exception:  # noqa: BLE001  # noqa: swallow（降级告警事件失败不影响检查执行）
             pass
     kwargs = {"gate": gate, "producer_model": producer_model,
@@ -1268,14 +1280,43 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     verdict = verdict if isinstance(verdict, dict) else {}
     infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
     passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
-    # 低置信度 pass 不与高置信度同权：checker 自报 confidence<0.5 时
-    # pass 降为 rework（无 confidence 字段的旧/假判定不惩罚）。
-    _conf = verdict.get("confidence")
-    if passed and isinstance(_conf, (int, float)) and _conf < 0.5:
-        passed = False
-        verdict = {**verdict, "low_confidence_downgrade": True,
-                   "reasons": list(verdict.get("reasons") or []) + [
-                       f"checker 置信度过低（{_conf}），pass 降为返工复核"]}
+    if family_degraded:
+        # 无论 pass/reject/infra 都标注：这次判定没有独立家族背书。
+        verdict = {**verdict, "family_degraded": True}
+    # 低置信度/低证据覆盖的 pass 不与高置信度同权：checker 自报
+    # confidence 或 evidence_coverage 低于阈值时 pass 降为 rework。
+    # 阈值 standard/full 为 0.5、单家族降级时为 0.75（见上方）。
+    # 无字段（缺席/None/非数值）的旧/假判定不惩罚——量不到 ≠ 低；
+    # 显式报 0.0 才是低。两项可同时触发，标注与 reasons 都保留。
+    if passed:
+        def _reported(key: str) -> float | None:
+            value = verdict.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return float(value)
+
+        _downgrades: dict[str, bool] = {}
+        _extra_reasons: list[str] = []
+        _conf = _reported("confidence")
+        if _conf is not None and _conf < confidence_threshold:
+            _downgrades["low_confidence_downgrade"] = True
+            _extra_reasons.append(
+                f"checker 置信度过低（{_conf} < {confidence_threshold}），"
+                "pass 降为返工复核")
+        _coverage = _reported("evidence_coverage")
+        if (evidence_threshold is not None and _coverage is not None
+                and _coverage < evidence_threshold):
+            _downgrades["low_evidence_downgrade"] = True
+            _extra_reasons.append(
+                f"checker 证据覆盖过低（{_coverage} < {evidence_threshold}），"
+                "pass 降为返工复核")
+        if _downgrades:
+            passed = False
+            _reasons = verdict.get("reasons")
+            _reasons = (list(_reasons) if isinstance(_reasons, (list, tuple))
+                        else [str(_reasons)] if _reasons else [])
+            verdict = {**verdict, **_downgrades,
+                       "reasons": _reasons + _extra_reasons}
     # checker 是长模型调用；返回后必须把结论合并进**最新**的 Unit 记录。
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。

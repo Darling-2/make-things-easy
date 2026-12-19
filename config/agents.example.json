@@ -75,5 +75,18 @@
       "max_steps": 8,
       "timeout_s": 600
     }
+  },
+  "mcp_servers": {
+    "filesystem": {
+      "enabled": false,
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "."
+      ],
+      "env": {},
+      "timeout_s": 30
+    }
   }
 }

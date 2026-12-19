@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（96 个，[A14] 会核对这张表）
+### 14.1 单测清单（97 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -240,6 +240,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_quad_artifacts.py` | SQLite FTS 工件检索与带审计的 inspect_artifact 逃生舱 |
 | `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
 | `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：双轨验收、软提示 warnings、孤儿分支、验收责任、兄弟契约与早发布声明 |
+| `test_v678_reuse.py` | v6.78 OTel gen_ai 导出/registry+probe 接线 |
 | `test_v677_enterprise.py` | v6.77 终态结构锁/坏Unit隔离/状态校验 |
 | `test_v676_portable.py` | v6.76 agent 注册表/每Unit路由/外部网关 |
 | `test_v675_reuse.py` | v6.75 进展账本停滞/提议新颖性/认知类型 |

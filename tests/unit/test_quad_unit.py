@@ -1078,17 +1078,18 @@ class QuadStepTests(unittest.TestCase):
                           checker, max_check_rounds=2, max_units=10, max_depth=2)
         run_once(name, topics=self.store, ctx=ctx, max_steps=30)
         from agent_stack.flow import quad_runner as _QR
-        multi_family = len(_QR._available_model_families()) >= 2
+        single_family = len(_QR._available_model_families()) == 1
         for gate in ("execute", "assembly"):
             call = next(c for c in calls if c.get("gate") == gate)
             self.assertEqual(call.get("producer_model"), "producer-x")
-            # 新策略：环境 ≥2 模型家族时默认跨家族盲审；单家族/未知时保持流程分离。
-            if multi_family:
-                self.assertTrue(call.get("require_independent"))
-                self.assertFalse(call.get("avoid_family"))
-            else:
+            # 策略：standard 默认要求跨家族盲审（不以多家族配置为前提）；
+            # 仅当环境恰好只有单家族可用时才显式降级为同家族隔离。
+            if single_family:
                 self.assertFalse(call.get("require_independent"))
                 self.assertTrue(call.get("avoid_family"))
+            else:
+                self.assertTrue(call.get("require_independent"))
+                self.assertFalse(call.get("avoid_family"))
         self.assertIn(("assembler", True, "file"), fresh_flags)
         self.assertIn(("executor", False, None), fresh_flags)
         e1_material = next(text for gate, text, _kw in materials if gate == "execute")

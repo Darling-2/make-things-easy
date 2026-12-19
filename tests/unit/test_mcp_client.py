@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""MCP 工具协议客户端（gateways/mcp）：stdio JSON-RPC 2.0。
+
+用一个真的子进程 fake server（临时脚本，标准库）钉协议面，
+不测替身：
+
+  1. initialize 握手（protocolVersion/clientInfo）+
+     notifications/initialized 真的发到了对端；
+  2. tools/list 分页（nextCursor）+ 通知/错 id 响应不串话；
+  3. tools/call 参数与 env 真的传到对端；isError 是结果不是异常；
+  4. JSON-RPC error → 结构化 McpError（code/server/kind）；
+  5. 超时 → McpTimeoutError，且进程被清理（不等 server 睡完）；
+  6. server 崩溃/起不来 → transport 错误带 stderr 尾部；
+  7. 配置声明 load_mcp_servers：跳过 enabled:false、坏声明报错。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_stack.gateways import mcp  # noqa: E402
+
+FAKE_SERVER = r'''
+import json, os, sys, time
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "normal"
+seen = []
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+if mode == "crash":
+    sys.stderr.write("fake server exploded on boot\n")
+    sys.exit(3)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    seen.append(method)
+    if "id" not in msg:
+        continue
+    rid = msg["id"]
+    params = msg.get("params") or {}
+    if method == "initialize":
+        if mode == "badinit":
+            send({"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": -32600, "message": "bad handshake"}})
+            continue
+        assert params["protocolVersion"] == "2024-11-05", params
+        assert params["clientInfo"]["name"] == "agent-stack", params
+        assert "capabilities" in params, params
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fake", "version": "0"}}})
+    elif method == "tools/list":
+        if mode == "slow":
+            time.sleep(30)
+        if not params.get("cursor"):
+            # 先发一条通知和一条错 id 的响应：客户端必须按 id 匹配，
+            # 不能把它们当成这次 tools/list 的答案。
+            send({"jsonrpc": "2.0",
+                  "method": "notifications/tools/list_changed"})
+            send({"jsonrpc": "2.0", "id": 99999,
+                  "result": {"tools": [{"name": "stale"}]}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [{"name": "echo", "description": "回声",
+                           "inputSchema": {"type": "object"}}],
+                "nextCursor": "page2"}})
+        else:
+            assert params["cursor"] == "page2", params
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [{"name": "boom", "description": "会报错",
+                           "inputSchema": {"type": "object"}}]}})
+    elif method == "tools/call":
+        name = params.get("name")
+        if name == "echo":
+            payload = {"arguments": params.get("arguments"),
+                       "seen": list(seen),
+                       "marker": os.environ.get("MCP_TEST_MARKER", "")}
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text",
+                             "text": json.dumps(payload)}],
+                "isError": False}})
+        elif name == "tool_error":
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": "文件不存在"}],
+                "isError": True}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602, "message": f"unknown tool {name}",
+                "data": {"tool": name}}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "error": {
+            "code": -32601, "message": f"no method {method}"}})
+'''
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    if not cond:
+        raise AssertionError(f"{name} {detail}".strip() or name)
+    print(f"  ✓ {name}")
+
+
+def server_cfg(script: Path, mode: str = "normal", **extra) -> dict:
+    cfg = {"name": "fake", "command": sys.executable,
+           "args": [str(script), mode],
+           "env": {"MCP_TEST_MARKER": "from-config"},
+           "timeout_s": 10}
+    cfg.update(extra)
+    return cfg
+
+
+def expect_mcp_error(name: str, fn, *, kind: str,
+                     code: int | None = None) -> mcp.McpError:
+    try:
+        fn()
+    except mcp.McpError as exc:
+        check(name, exc.kind == kind and exc.code == code,
+              f"kind={exc.kind} code={exc.code} msg={exc}")
+        return exc
+    raise AssertionError(f"{name}：没有抛 McpError")
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="mcp-test-"))
+    script = tmp / "fake_mcp_server.py"
+    script.write_text(FAKE_SERVER, encoding="utf-8")
+    try:
+        # ── 配置声明 ──────────────────────────────────────────
+        check("无 mcp_servers 键 → {}（没声明不是错误）",
+              mcp.load_mcp_servers({"drivers": {}}) == {})
+        loaded = mcp.load_mcp_servers({"mcp_servers": {
+            "filesystem": {"command": "npx", "args": ["-y", "srv"],
+                           "env": {"A": 1}},
+            "off": {"enabled": False, "command": "npx"},
+        }})
+        check("enabled:false 跳过、其余归一化",
+              list(loaded) == ["filesystem"]
+              and loaded["filesystem"]["env"] == {"A": "1"}
+              and loaded["filesystem"]["timeout_s"] == 30.0,
+              f"{loaded}")
+        expect_mcp_error(
+            "缺 command 的声明报错（不静默丢）",
+            lambda: mcp.load_mcp_servers(
+                {"mcp_servers": {"x": {"args": []}}}),
+            kind="config")
+        expect_mcp_error(
+            "args 非字符串数组报错",
+            lambda: mcp.load_mcp_servers(
+                {"mcp_servers": {"x": {"command": "npx",
+                                       "args": "srv"}}}),
+            kind="config")
+        example = json.loads(
+            (ROOT / "config" / "agents.example.json")
+            .read_text(encoding="utf-8"))
+        check("样例配置含 filesystem 示例且默认关（加载为空）",
+              "filesystem" in example.get("mcp_servers", {})
+              and mcp.load_mcp_servers(example) == {})
+        example["mcp_servers"]["filesystem"]["enabled"] = True
+        on = mcp.load_mcp_servers(example)
+        check("样例打开后可归一化",
+              on["filesystem"]["command"] == "npx"
+              and "@modelcontextprotocol/server-filesystem"
+              in on["filesystem"]["args"], f"{on}")
+
+        # ── 发现：握手 + 分页 + id 匹配 ───────────────────────
+        tools = mcp.discover_tools(server_cfg(script))
+        check("tools/list 跟随分页拿到全部工具",
+              [t["name"] for t in tools] == ["echo", "boom"],
+              f"{tools}")
+        check("工具标注来源 server 且保留 inputSchema",
+              all(t["server"] == "fake" for t in tools)
+              and tools[0]["inputSchema"] == {"type": "object"})
+
+        # ── 调用：参数/env/握手顺序真到对端 ──────────────────
+        result = mcp.call_tool(server_cfg(script), "echo",
+                               {"path": "a.txt", "n": 2})
+        payload = json.loads(result["content"][0]["text"])
+        check("tools/call 参数原样到达",
+              payload["arguments"] == {"path": "a.txt", "n": 2},
+              f"{payload}")
+        check("env 声明传到 server 进程",
+              payload["marker"] == "from-config", f"{payload}")
+        check("握手顺序 initialize → initialized → call",
+              payload["seen"] == ["initialize",
+                                  "notifications/initialized",
+                                  "tools/call"], f"{payload['seen']}")
+
+        # ── 会话级：server_info / 通知 / isError / RPC 错误 ───
+        with mcp.McpClient(server_cfg(script)) as client:
+            check("initialize 结果留存 server_info/protocol",
+                  client.server_info.get("name") == "fake"
+                  and client.protocol_version == "2024-11-05")
+            client.list_tools()
+            check("server 通知被收下不串话",
+                  [n.get("method") for n in client.notifications]
+                  == ["notifications/tools/list_changed"],
+                  f"{client.notifications}")
+            err_result = client.call_tool("tool_error")
+            check("isError=true 是结果不是异常",
+                  err_result.get("isError") is True)
+            exc = expect_mcp_error(
+                "未知工具 → McpError 带 code/server/kind",
+                lambda: client.call_tool("nope"),
+                kind="rpc", code=-32602)
+            check("错误结构化字段完整",
+                  exc.server == "fake"
+                  and exc.data == {"tool": "nope"}
+                  and exc.to_dict()["ok"] is False, f"{exc.to_dict()}")
+
+        # ── 超时：结构化错误 + 进程清理 ───────────────────────
+        started = time.monotonic()
+        exc = expect_mcp_error(
+            "server 不响应 → McpTimeoutError",
+            lambda: mcp.discover_tools(server_cfg(script, "slow"),
+                                       timeout=0.3),
+            kind="timeout")
+        elapsed = time.monotonic() - started
+        check("超时后进程被清理（不等 server 睡完 30s）",
+              isinstance(exc, mcp.McpTimeoutError) and elapsed < 10,
+              f"elapsed={elapsed:.1f}s")
+
+        # ── 崩溃 / 握手错误 / 起不来 ──────────────────────────
+        exc = expect_mcp_error(
+            "server 启动即崩 → transport 错误",
+            lambda: mcp.discover_tools(server_cfg(script, "crash")),
+            kind="transport")
+        check("崩溃错误带 stderr 尾部便于定位",
+              "exploded on boot" in str(exc), f"{exc}")
+        expect_mcp_error(
+            "initialize 返回 error → rpc 错误带 code",
+            lambda: mcp.discover_tools(server_cfg(script, "badinit")),
+            kind="rpc", code=-32600)
+        expect_mcp_error(
+            "command 不存在 → transport 错误",
+            lambda: mcp.discover_tools(
+                {"name": "ghost",
+                 "command": str(tmp / "no-such-binary-xyz")}),
+            kind="transport")
+
+        print("全部通过")
+        return 0
+    except AssertionError as exc:
+        print(f"✗ {exc}")
+        return 1
+    finally:
+        for child in tmp.iterdir():
+            child.unlink()
+        tmp.rmdir()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

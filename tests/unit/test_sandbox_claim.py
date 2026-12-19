@@ -8,7 +8,10 @@ B0a 实锤：env 可静默解除沙箱——NSpid 多层（bwrap --unshare-pid �
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -60,6 +63,135 @@ class SandboxClaimTests(unittest.TestCase):
             self.skipTest("bwrap 未安装（非目标机）")
         argv, _ = SB.wrap("true", Path("/tmp"))
         self.assertEqual(argv[0], SB.BWRAP)
+
+
+def _mounts(argv, flag):
+    """argv 里 flag 的 (src, dst) 对。"""
+    return [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
+            if a == flag and i + 2 < len(argv)]
+
+
+class MinimalVisibilityTests(unittest.TestCase):
+    """默认拒绝：verify / 非 strict 不再全盘只读，netns 降级不静默。
+
+    以 argv 构造断言为主（bwrap 在部分主机不可用）；最后一项在
+    bwrap 真能建命名空间时做真实执行核验。
+    """
+
+    def setUp(self):
+        self._old = {k: os.environ.pop(k, None)
+                     for k in (SB.SANDBOXED_ENV, SB.REQUIRE_NETNS_ENV)}
+        self._tmp = tempfile.TemporaryDirectory()
+        self.wd = Path(self._tmp.name) / "wd"
+        self.wd.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        for k, v in self._old.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+    def _wrap(self, netns=True, **kw):
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_netns_ok", return_value=netns):
+            return SB.wrap("true", self.wd, **kw)
+
+    def test_verify_argv_is_minimal_not_full_host(self):
+        argv, note = self._wrap()
+        # 负向：没有任何把宿主根挂进沙箱的 bind
+        for flag in ("--ro-bind", "--bind", "--ro-bind-try"):
+            self.assertNotIn(("/", "/"), _mounts(argv, flag), flag)
+        # tmpfs 根 + 系统必需路径只读 + 根收口只读
+        self.assertIn("--tmpfs", argv)
+        self.assertEqual(argv[argv.index("--tmpfs") + 1], "/")
+        for path in ("/usr", "/lib", "/lib64", "/bin", "/sbin",
+                     "/etc/ssl", "/etc/resolv.conf", "/etc/passwd",
+                     "/etc/group"):
+            self.assertIn((path, path), _mounts(argv, "--ro-bind-try"), path)
+        self.assertIn(("/",), [(argv[i + 1],) for i, a in enumerate(argv)
+                                if a == "--remount-ro"])
+        # HOME 是 tmpfs 里的空目录，宿主 HOME 不进 argv
+        home_i = argv.index("HOME")
+        self.assertEqual(argv[home_i - 1], "--setenv")
+        self.assertEqual(argv[home_i + 1], SB.SANDBOX_HOME)
+        self.assertNotIn(str(Path.home()), argv)
+        # wd 与 pydeps 仍挂（点名可见），netns 可用时真隔离、无警告
+        self.assertIn((str(self.wd), str(self.wd)), _mounts(argv, "--bind"))
+        self.assertIn("--unshare-net", argv)
+        self.assertEqual(note, "bwrap 已隔离")
+
+    def test_verify_read_only_paths_still_mounted(self):
+        extra = Path(self._tmp.name) / "material"
+        extra.mkdir()
+        argv, _ = self._wrap(read_only_paths=(extra,))
+        self.assertIn((str(extra), str(extra)), _mounts(argv, "--ro-bind"))
+
+    def test_netns_unavailable_warns_in_note_not_silent(self):
+        argv, note = self._wrap(netns=False)
+        self.assertNotIn("--unshare-net", argv)
+        self.assertTrue(note.startswith("bwrap 已隔离"), note)
+        self.assertIn("警告", note)
+        self.assertIn("网络未隔离", note)
+
+    def test_require_netns_refuses_when_unavailable(self):
+        os.environ[SB.REQUIRE_NETNS_ENV] = "1"
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_netns_ok", return_value=False):
+            with self.assertRaises(SB.SandboxUnavailable):
+                SB.wrap("true", self.wd)
+            # 显式允许联网是调用方的 opt-in，不受 REQUIRE 影响
+            _argv, note = SB.wrap("true", self.wd, allow_network=True)
+        self.assertEqual(note, "bwrap 已隔离")
+
+    def test_allow_network_opt_in_has_no_warning(self):
+        argv, note = self._wrap(netns=False, allow_network=True)
+        self.assertNotIn("--unshare-net", argv)
+        self.assertEqual(note, "bwrap 已隔离")
+
+    def test_root_as_workspace_is_refused(self):
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"):
+            with self.assertRaises(SB.SandboxUnavailable):
+                SB.wrap("true", Path("/"))
+
+    def test_wrap_argv_non_strict_is_minimal(self):
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_netns_ok", return_value=False):
+            argv, note = SB.wrap_argv(["/bin/true"], self.wd,
+                                      allow_network=False)
+        for flag in ("--ro-bind", "--bind", "--ro-bind-try"):
+            self.assertNotIn(("/", "/"), _mounts(argv, flag), flag)
+        self.assertEqual(argv[argv.index("HOME") + 1], SB.SANDBOX_HOME)
+        self.assertIn("网络未隔离", note)
+
+    def test_wrap_argv_strict_keeps_host_read_only(self):
+        # strict Quad 的显式取舍：agent 工具链闭包不可枚举，保留全盘
+        # 只读 + 密钥遮罩（见 wrap_argv docstring），不假装最小可见。
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True):
+            argv, note = SB.wrap_argv(["/bin/true"], self.wd, strict=True)
+        self.assertIn(("/", "/"), _mounts(argv, "--ro-bind"))
+        self.assertIn("--cap-drop", argv)
+        self.assertEqual(note, "bwrap 已隔离")
+
+    @unittest.skipUnless(SB.BWRAP, "bwrap 未安装（非目标机）")
+    def test_real_minimal_execution(self):
+        secret = Path(self._tmp.name) / "secret.txt"
+        secret.write_text("must-not-be-visible\n", encoding="utf-8")
+        probe_argv, _ = SB.wrap("true", self.wd)
+        probe = subprocess.run(probe_argv, capture_output=True, text=True,
+                               timeout=30)
+        if probe.returncode != 0:
+            self.skipTest(f"bwrap 本机建不了命名空间：{probe.stderr[:160]}")
+        git_check = "git --version >/dev/null && " if shutil.which("git") else ""
+        cmd = (f"test \"$HOME\" = {SB.SANDBOX_HOME} && "
+               "python3 -c 'import ssl' && " + git_check +
+               "test ! -e ../secret.txt && touch ok")
+        argv, _ = SB.wrap(cmd, self.wd)
+        result = subprocess.run(argv, capture_output=True, text=True,
+                                timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.wd / "ok").exists())
 
 
 if __name__ == "__main__":

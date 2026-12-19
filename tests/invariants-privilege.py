@@ -73,7 +73,15 @@ for c in MUST_ALLOW:
 argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
 if SBX.BWRAP:
     check("P2 bwrap 生效时 argv 以 bwrap 开头", Path(argv[0]).name == "bwrap")
-    check("P2 根目录只读绑定", "--ro-bind" in argv and "/" in argv)
+    # 默认拒绝/最小可见：tmpfs 根 + 系统必需路径只读，绝不全盘只读绑定
+    _root_binds = [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
+                   if a in ("--ro-bind", "--bind", "--ro-bind-try")
+                   and i + 2 < len(argv)]
+    check("P2 最小可见（tmpfs 根、无 ro-bind / /）",
+          "--tmpfs" in argv and ("/", "/") not in _root_binds
+          and ("/usr", "/usr") in _root_binds, str(_root_binds[:4]))
+    check("P2 HOME 指向 tmpfs 空目录",
+          "HOME" in argv and argv[argv.index("HOME") + 1] == "/tmp/home")
     check("P2 有 no_new_privs（bwrap 恒设）",
           "--unshare-pid" in argv and "--die-with-parent" in argv)
     check("P2 只读模式下不 bind 工作目录", "--bind" not in argv)

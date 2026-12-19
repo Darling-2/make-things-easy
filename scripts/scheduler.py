@@ -74,8 +74,7 @@ STATE = HOME / ".hermes" / "state"
 SCHED = STATE / "scheduler.json"
 USAGE = STATE / "usage-class.jsonl"
 # 配置也读自己仓库里的：worktree 测试改的参数要真的生效
-CONF = ((_REPO if (_REPO / "config" / "scheduler.json").exists()
-         else HOME / "agent-stack") / "config" / "scheduler.json")
+CONF = _REPO / "config" / "scheduler.json"
 
 # 默认配置（真实值以 config/scheduler.json 为准，该文件在冻结区）
 DEFAULTS = {

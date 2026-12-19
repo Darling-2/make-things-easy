@@ -512,6 +512,22 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             shell_meta=decision.meta)
     shell_meta = decision.meta
 
+    # CLI agent 的 MCP 工具清单：声明了启用的 MCP server 才注入
+    # （发现结果进程内缓存 5 分钟）；调用走 `agent-stack mcp call`
+    # 过控制面审计，agent 不自己拉 server。无声明零开销零污染。
+    try:
+        from agent_stack.gateways.mcp_tools import cached_surface
+        from agent_stack.gateways.mcp_tools import tool_prompt_block
+        _surface = cached_surface()
+        if _surface.servers or _surface.errors:
+            _block = tool_prompt_block(_surface.tools(),
+                                       errors=_surface.errors,
+                                       cli_hint=True)
+            if _block:
+                full = f"{full}\n\n{_block}"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
+        log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
+
     # ② 沙箱策略：Linux 默认 fail-closed；无 bwrap 的平台按配置显式降级。
     sandbox_note = ""
     if sandbox:

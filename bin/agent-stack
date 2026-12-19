@@ -7,6 +7,7 @@
 set -uo pipefail
 
 STACK="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export AGENT_STACK_ROOT="${AGENT_STACK_ROOT:-$STACK}"
 export PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
@@ -291,11 +292,12 @@ PY
 
   hdr "网关栈"
   python3 - <<'PY' 2>/dev/null
-import json, pathlib, urllib.request
+import json, os, pathlib, urllib.request
 
+_stack = pathlib.Path(os.environ["AGENT_STACK_ROOT"])
 env = {}
-for _p in (pathlib.Path.home()/"agent-stack"/"config"/"stack.env",
-           pathlib.Path.home()/"agent-stack"/"config"/"private"/"secrets.env"):
+for _p in (_stack/"config"/"stack.env",
+           _stack/"config"/"private"/"secrets.env"):
     if _p.exists():
         for line in _p.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
@@ -1486,6 +1488,8 @@ agent-stack — 多智能体系统
   看状态 · 只读，不花 token
     status                 服务 / 模型链路 / 网关 / 资源，一屏看完
     agents                 每个 agent 在干什么（谁在跑、跑了多久）
+    config validate|show   配置校验 / 生效配置一屏（密钥只报有无）
+    mcp tools|call         MCP 工具清单 / 经控制面审计调用
     tasks                  任务账本：待办 / 进行中 / 已完成
     loop [status]          自主推进器：租约在谁手里、卡在哪一步
     health [--json]        资源与服务的机器可读快照
@@ -1722,7 +1726,8 @@ cmd_unit() {
   # 跑"，doctor 管"配置说话算不算数"。
   if python3 - <<'PY' 2>/dev/null
 import json, pathlib, sys
-p = pathlib.Path.home() / "agent-stack" / "config" / "limits.json"
+import os
+p = pathlib.Path(os.environ["AGENT_STACK_ROOT"]) / "config" / "limits.json"
 try:
     d = json.loads(p.read_text(encoding="utf-8"))
 except Exception as e:
@@ -1937,6 +1942,8 @@ case "${1:-enter}" in
   tell)     shift; cmd_tell "$@" ;;
   inbox)    shift; cmd_inbox "$@" ;;
   agents)   cmd_agents ;;
+  mcp)      shift; python3 -m agent_stack.gateways.mcp_tools "$@" ;;
+  config)   shift; python3 -m agent_stack.apps.config_cli "$@" ;;
   bridge)   shift; cmd_bridge "$@" ;;
   loop)
     shift

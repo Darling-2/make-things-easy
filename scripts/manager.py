@@ -126,8 +126,7 @@ from agent_stack.ports import state as PSTATE  # noqa: E402  唯一状态读写�
 from agent_stack.runtime import shutdown as SHUTDOWN  # noqa: E402  进程级停止旗
 
 HOME = Path.home()
-STACK = Path(os.environ.get("AGENT_STACK_HOME") or (_REPO if (_REPO / "config").is_dir()
-                                                    else HOME / "agent-stack"))
+STACK = Path(os.environ.get("AGENT_STACK_ROOT") or _REPO)
 HERMES = HOME / ".hermes"
 TOPICS = HOME / "topics"
 LIFE = HOME / "life"

@@ -26,7 +26,10 @@
       "api_key_env": "AGENT_API_KEY",
       "tools": "none",
       "max_steps": 8,
-      "timeout_s": 600
+      "timeout_s": 600,
+      "opts": {
+        "mcp": true
+      }
     },
     "shell-with-agent": {
       "type": "shell",
@@ -63,7 +66,10 @@
       "api_key_env": "MAGPIE_API_KEY",
       "tools": "none",
       "max_steps": 8,
-      "timeout_s": 600
+      "timeout_s": 600,
+      "opts": {
+        "mcp": true
+      }
     },
     "litellm": {
       "type": "api",
@@ -73,7 +79,10 @@
       "api_key_env": "LITELLM_API_KEY",
       "tools": "none",
       "max_steps": 8,
-      "timeout_s": 600
+      "timeout_s": 600,
+      "opts": {
+        "mcp": true
+      }
     }
   },
   "mcp_servers": {

@@ -1,0 +1,240 @@
+"""校准自动调阈 —— attempt 账本证据驱动、严格有界的阈值自调。
+
+此前 recommend() 只是建议（且接线读错了键，等于死代码）。自进化
+要求闭环：证据 → 调整 → 留痕 → 可回滚。本模块是唯一调整入口，
+四道硬闸防失控：
+
+1. **样本门槛**：对比组各 ``MIN_N`` 条以上才动；证据不足 = 不调，
+   不是按噪声调。
+2. **幅度上限**：单次步长与绝对区间双封顶（``BOUNDS``/``STEP``），
+   阈值永远在设计区间内，调不飞。
+3. **变更留痕**：每次调整 append 到状态 ``history``（旧值/新值/
+   样本数/理由/账本指纹）；无变化也记 ``checked`` 结论。
+4. **可回滚**：:func:`rollback` 回到任一历史版本并留痕；状态文件
+   损坏 = 回落默认值 + 显式标注，绝不带着坏阈值跑。
+
+调整对象（委派/调度阈值）：
+- ``delegation_net_threshold``：委派净收益门槛。拆分形状（fanout/
+  tree/pipeline/tournament）成功率显著优于 solo → 降门槛（更愿意
+  拆）；显著劣于 → 升门槛（更保守）。
+- ``fanout_min_slices``：fanout 独立切片下限，与上同向微调。
+- ``scheduling_downstream_weight``：调度下游解锁权重。返工率高
+  说明阻塞多 → 升权重（先做解锁者）；返工率低 → 向默认回归。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+__all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "current", "tune", "rollback",
+           "state_path"]
+
+DEFAULTS = {
+    "delegation_net_threshold": 0.02,
+    "fanout_min_slices": 0.65,
+    "scheduling_downstream_weight": 10.0,
+}
+BOUNDS = {
+    "delegation_net_threshold": (0.0, 0.10),
+    "fanout_min_slices": (0.50, 0.85),
+    "scheduling_downstream_weight": (5.0, 20.0),
+}
+STEP = {
+    "delegation_net_threshold": 0.01,
+    "fanout_min_slices": 0.03,
+    "scheduling_downstream_weight": 1.0,
+}
+MIN_N = 20
+_SPLIT_SHAPES = ("fanout", "tree", "pipeline", "tournament")
+# 成功率差小于此视为无信号：不为噪声调阈。
+_SIGNAL = 0.10
+
+
+def state_path() -> Path:
+    raw = os.environ.get("AGENT_STACK_CALIBRATION", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    from agent_stack.runtime.paths import life_dir
+    return life_dir() / "calibration.json"
+
+
+def _clamp(key: str, value: float) -> float:
+    lo, hi = BOUNDS[key]
+    return round(min(hi, max(lo, float(value))), 4)
+
+
+def _load(path: Path | None = None) -> tuple[dict, str]:
+    """(state, note)。坏文件回落默认并标注，不抛不猜。"""
+    path = path or state_path()
+    state = {"version": 0, "values": dict(DEFAULTS), "history": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:  # noqa: swallow（首次运行无状态文件=默认值，非异常）
+        return state, "default:no-state"
+    except (OSError, ValueError) as exc:  # noqa: swallow（坏状态回落默认，note 显式标注）
+        return state, f"default:corrupt-state:{type(exc).__name__}"
+    if not isinstance(raw, dict) or not isinstance(raw.get("values"), dict):
+        return state, "default:corrupt-state:shape"
+    values = dict(DEFAULTS)
+    for key in DEFAULTS:
+        try:
+            values[key] = _clamp(key, float(raw["values"].get(
+                key, DEFAULTS[key])))
+        except (TypeError, ValueError):  # noqa: swallow（单键坏值回落该键默认，其余保留）
+            values[key] = DEFAULTS[key]
+    state = {"version": int(raw.get("version") or 0), "values": values,
+             "history": list(raw.get("history") or [])[-50:]}
+    return state, "loaded"
+
+
+def current(path: Path | None = None) -> dict:
+    """当前生效阈值（消费者读这个；坏状态自动回落默认）。"""
+    state, _note = _load(path)
+    return dict(state["values"])
+
+
+def _save(state: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _shape_stats(rows: list[dict]) -> dict:
+    groups: dict[str, list[dict]] = {"solo": [], "split": []}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        shape = str(row.get("shape") or "")
+        if shape == "solo" or shape == "scout_solo":
+            groups["solo"].append(row)
+        elif shape in _SPLIT_SHAPES:
+            groups["split"].append(row)
+    out = {}
+    for name, items in groups.items():
+        n = len(items)
+        ok = sum(1 for r in items if r.get("outcome") == "completed"
+                 or r.get("verdict") == "pass")
+        out[name] = {"n": n, "success_rate": (ok / n) if n else None}
+    return out
+
+
+def _fingerprint(rows: list[dict]) -> str:
+    blob = json.dumps(
+        [[r.get("shape"), r.get("outcome"), r.get("verdict")]
+         for r in (rows or []) if isinstance(r, dict)],
+        ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def tune(rows: list[dict], *, path: Path | None = None,
+         min_n: int = MIN_N, now: float | None = None) -> dict:
+    """按账本证据有界调阈。返回 {changed, values, changes, reason,...}。
+
+    同一账本指纹重复 tune 不重复调整（防同一批证据推多次）。
+    """
+    path = path or state_path()
+    state, note = _load(path)
+    values = dict(state["values"])
+    stats = _shape_stats(rows)
+    fp = _fingerprint(rows)
+    history = list(state["history"])
+    if history and history[-1].get("fingerprint") == fp \
+            and history[-1].get("kind") == "tune":
+        return {"changed": False, "values": values, "changes": {},
+                "reason": "同一账本指纹已调过，不重复调整",
+                "stats": stats, "version": state["version"],
+                "state_note": note}
+    changes: dict[str, dict] = {}
+    reasons: list[str] = []
+    solo, split = stats["solo"], stats["split"]
+    if solo["n"] >= min_n and split["n"] >= min_n:
+        diff = split["success_rate"] - solo["success_rate"]
+        if abs(diff) >= _SIGNAL:
+            direction = -1 if diff > 0 else 1  # 拆分更好→降门槛
+            for key in ("delegation_net_threshold", "fanout_min_slices"):
+                new = _clamp(key, values[key] + direction * STEP[key])
+                if new != values[key]:
+                    changes[key] = {"from": values[key], "to": new}
+                    values[key] = new
+            reasons.append(
+                f"拆分成功率 {split['success_rate']:.2f}(n={split['n']}) "
+                f"vs solo {solo['success_rate']:.2f}(n={solo['n']})，"
+                f"差 {diff:+.2f} → 委派门槛{'降' if diff > 0 else '升'}")
+        else:
+            reasons.append(
+                f"拆分/solo 成功率差 {diff:+.2f} 小于信号阈 {_SIGNAL}，不调")
+    else:
+        reasons.append(
+            f"样本不足（solo n={solo['n']}，split n={split['n']}，"
+            f"门槛各 {min_n}），不调")
+    # 调度权重：返工率信号（全部行）。
+    judged = [r for r in (rows or []) if isinstance(r, dict)
+              and r.get("verdict") in ("pass", "rework", "fail")]
+    if len(judged) >= min_n:
+        rework_rate = sum(1 for r in judged
+                          if r["verdict"] == "rework") / len(judged)
+        key = "scheduling_downstream_weight"
+        if rework_rate >= 0.30:
+            new = _clamp(key, values[key] + STEP[key])
+            why = f"返工率 {rework_rate:.2f}≥0.30，先做解锁者"
+        elif rework_rate <= 0.10 and values[key] > DEFAULTS[key]:
+            new = _clamp(key, values[key] - STEP[key])
+            why = f"返工率 {rework_rate:.2f}≤0.10，权重向默认回归"
+        else:
+            new, why = values[key], ""
+        if new != values[key]:
+            changes[key] = {"from": values[key], "to": new}
+            values[key] = new
+            reasons.append(why)
+    entry = {"kind": "tune", "at": int(now or time.time()),
+             "fingerprint": fp, "changes": changes,
+             "reason": "；".join(reasons), "stats": stats,
+             "values": dict(values)}
+    history.append(entry)
+    new_state = {"version": state["version"] + 1, "values": values,
+                 "history": history[-50:]}
+    try:
+        _save(new_state, path)
+        persisted = True
+    except OSError as exc:  # noqa: swallow（落盘失败如实标注 persisted=False，内存值仍返回）
+        persisted = False
+        reasons.append(f"状态落盘失败：{exc}")
+    return {"changed": bool(changes), "values": values,
+            "changes": changes, "reason": "；".join(reasons),
+            "stats": stats, "version": new_state["version"],
+            "persisted": persisted, "state_note": note}
+
+
+def rollback(*, path: Path | None = None, steps: int = 1,
+             now: float | None = None) -> dict:
+    """回滚到 ``steps`` 次调整前的阈值，并留痕（回滚本身也可追溯）。"""
+    path = path or state_path()
+    state, note = _load(path)
+    history = list(state["history"])
+    tunes = [h for h in history if h.get("kind") in ("tune", "rollback")]
+    if len(tunes) <= max(1, int(steps)):
+        values = dict(DEFAULTS)
+        target = "defaults"
+    else:
+        values = dict(tunes[-1 - max(1, int(steps))].get("values")
+                      or DEFAULTS)
+        target = f"history[-{1 + max(1, int(steps))}]"
+    values = {k: _clamp(k, values.get(k, DEFAULTS[k])) for k in DEFAULTS}
+    entry = {"kind": "rollback", "at": int(now or time.time()),
+             "fingerprint": "", "changes": {
+                 k: {"from": state["values"][k], "to": values[k]}
+                 for k in DEFAULTS if state["values"][k] != values[k]},
+             "reason": f"回滚 {steps} 步 → {target}",
+             "values": dict(values)}
+    history.append(entry)
+    new_state = {"version": state["version"] + 1, "values": values,
+                 "history": history[-50:]}
+    _save(new_state, path)
+    return {"changed": bool(entry["changes"]), "values": values,
+            "changes": entry["changes"], "reason": entry["reason"],
+            "version": new_state["version"], "state_note": note}

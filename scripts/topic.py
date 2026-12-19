@@ -165,7 +165,7 @@ def new(name: str, role: str = "worker", goal: str = "") -> tuple[int, str]:
         # 软链接，不搬迁。这样"空闲优化"仍然操作原来的 ~/life 与 ~/agent-stack。
         ws = d / "workspace"
         for src, alias in ((HOME / "life", "life"),
-                           (HOME / "agent-stack", "agent-stack")):
+                           (Path(__file__).resolve().parent.parent, "agent-stack")):
             link = ws / alias
             if not link.exists() and src.exists():
                 link.symlink_to(src)
@@ -614,7 +614,8 @@ def drift(name: str, against: str = "") -> int:
     必须由人看过 diff 再决定。
     """
     ws = topic_dir(name) / "workspace"
-    live = Path(against).expanduser() if against else Path.home() / "agent-stack"
+    live = (Path(against).expanduser() if against
+            else Path(__file__).resolve().parent.parent)
     if not (ws / ".git").exists() and not (ws / ".git").is_file():
         print(f"{name} 没有 workspace 仓库：{ws}")
         return 1

@@ -14,7 +14,7 @@ flowchart LR
   I --> W[Topic 工作区]
   F[agent-flow.service\n单一执行循环] --> R[Engine Router]
   R --> Q[Quad Runner]
-  R --> L[旧流程 Runner\n仅兼容存量 Topic]
+  R --> L[legacy Topic\n明确拒绝已退役]
   Q <--> T
   Q --> X[角色会话适配器]
   X --> MR[模型 Router / Gateway]
@@ -261,7 +261,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
 | `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |
-| `test_quad_sandbox.py` | Quad OS 隔离 fail-closed |
+| `test_quad_sandbox.py` | Quad OS 隔离 fail-closed、strict 最小可见真实文件系统边界 |
 | `test_quad_unit.py` | Quad 九态/CAS/依赖/C1/C2/E1/C3/C4/F1/共享工作区/动态预算/direct 快车道/反向整合动态生成/乐观并发/损坏计划与决策恢复/已建子树恢复/Macro 执行后不改树 |
 | `test_quad_drafts.py` | Quad 控制台真实 JS 函数：草稿/选区/焦点/滚动、Unit 隔离与发送清理 |
 | `test_react_baseline.py` | 单 agent 外部基线 |
@@ -270,7 +270,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_request_delivery_concurrency.py` | 配额原子性、请求身份、旧 marker/reply_to、终态新请求、并发回执租约 fencing 与坏行恢复 |
 | `test_role_dispatch.py` | 角色派活闭合性 |
 | `test_route_parallel.py` | 利用率闸驱动并行路由 |
-| `test_sandbox_claim.py` | 沙箱声明内核核验 |
+| `test_sandbox_claim.py` | 沙箱声明内核核验、默认拒绝最小可见（verify/strict）、工具链闭包与降级事件 |
 | `test_sandbox_interp.py` | 沙箱解释器兼容 |
 | `test_secrets_partition.py` | 敏感文件分区：config.secret 优先级、权限体检、沙箱遮罩参数 |
 | `test_session_failover.py` | 会话级模型故障转移 |

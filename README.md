@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.77.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.80.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -153,6 +153,10 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 
 Legacy note: the classic pipeline and legacy unit engine are deleted; Quad is the sole delivery engine, and `scripts/legacy-drain.py` only observes leftover legacy topic records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
 
+## What changed in v6.75–v6.80
+
+External-reuse batch (progress-ledger stall detection, proposal novelty dedup, cognitive types); portable plugin architecture (agent registry discovery, per-Unit agent routing, magpie/LiteLLM gateway presets); enterprise hardening (per-Unit dispatch wired, feedback loop, checker confidence, terminal lock, corrupt-Unit isolation); deletion of design-conflicting legacy (omniroute shim, legacy unit engine, classic pipeline — Quad is the sole engine); OTel gen_ai export and agent/gateway discovery; autonomy landing via Quad intake, Q1 equal-budget bench arm (fake executor only), hard token/wall budget gate, first-use closure; MCP client and tool-surface injection with audit; checker cross-family independence by default; explorer-outward / manager-inward autonomy roles with model analyzer; bounded calibration auto-tuning; human intervention closure (numbered needs-human actions, one-click quarantine recovery); structured JSON observability with Prometheus export; default-deny minimal-visibility sandbox for verify and strict Quad agent sessions alike (toolchain closure mounted explicitly, degradation is an explicit event, never a silent full-disk fallback). See [CHANGELOG.md](CHANGELOG.md) and [docs/PR2_SUMMARY_ZH.md](docs/PR2_SUMMARY_ZH.md).
+
 ## What changed in v6.65–v6.74
 
 Adaptive dynamic delegation and typed handoff; whole-project hardening (sandbox env/`.git`, frozen fail-closed, gateway checks, typed ports, checker confidence, attempt ledger, bench skeleton, CI isolation); subtree budget quotas and planner evidence; merge re-verify and shared rollback; attempt strategy ladder, capture/dashboard hardening, bench command adapter; outbox/terminal guards, legacy-drain observability, entrypoint manifest, model provenance; CI repair across three OSes; planner investigation loop, scheduling value+aging, budget degradation action; sandbox network policy and port fingerprint invalidation; transcript redaction and calibration consumer; continuous-refill scheduling. See [CHANGELOG.md](CHANGELOG.md) and [docs/UNIT_TREE_REDESIGN_ZH.md](docs/UNIT_TREE_REDESIGN_ZH.md).
@@ -161,8 +165,8 @@ Adaptive dynamic delegation and typed handoff; whole-project hardening (sandbox 
 
 - No equal-budget single-agent benchmark result yet: mechanism design is principled, superiority is **not** yet measured. Run the bench pilot with a real adapter before claiming gains.
 - Planner investigation is control-plane excerpt readback, not a free tool session. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
-- Sandbox: network is off for verify commands where the kernel supports it; filesystem is not default-deny, and API/classic/external execution paths have weaker isolation than Quad sessions.
-- Legacy deletion, plane split, CLI consolidation and generated-data removal are roadmap items gated on drain evidence, not done.
+- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and the legacy scripts/ overlay sessions still have weaker isolation.
+- Legacy engine and classic pipeline are deleted; plane split, CLI consolidation and generated-data removal remain roadmap items, not done.
 - This is a self-hosted source release for review, not a turnkey product. Audit and roadmap docs are the authority on boundaries: [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md), [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md).
 
 ## Documentation

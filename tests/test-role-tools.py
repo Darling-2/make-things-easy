@@ -79,8 +79,12 @@ for _role in sorted(CAP.PIPELINE_ROLES | CAP.LIFE_ROLES):
     _ts = _a[_a.index("-t") + 1] if "-t" in _a else ""
     check(f"{_role}：toolset 是全量（{CAP.FULL_TOOLSETS.split(',')[0]}…）",
           _ts == CAP.role_toolsets(_role), _ts)
-    check(f"{_role}：沙箱仍在（--ro-bind / /）",
-          "--ro-bind" in _a and "/" in _a, "没有只读根，等于没隔离")
+    _full = [(_a[i + 1], _a[i + 2]) for i, x in enumerate(_a)
+             if x in ("--ro-bind", "--bind", "--ro-bind-try")
+             and i + 2 < len(_a)]
+    check(f"{_role}：沙箱最小可见（tmpfs 根、无全盘只读）",
+          ("--tmpfs" in _a and "/" in _a and ("/", "/") not in _full),
+          f"全盘挂载={_full}")
 
 print("\n[1b] hermes 会话库要持久（profile 目录 bind 回真实盘）")
 _prof = str(L.cfg().get("implementer_profile") or "life")
@@ -115,11 +119,11 @@ for _role in ("propose", "audit", "explore"):
     check(f"{_role}：--chdir 是仓库根", _i >= 0 and _a[_i + 1] == str(STACK),
           _a[_i + 1] if _i >= 0 else "没有 --chdir")
 
-print("\n[3] 盲审的边界：attempts 被遮掉，仓库没被遮")
+print("\n[3] 盲审的边界：attempts 不挂载，仓库没被遮")
 _a = _argv_of("audit")
 _masked = [ _a[i + 1] for i, x in enumerate(_a) if x == "--tmpfs" ]
-check("audit：attempts 被 --tmpfs 遮掉",
-      str(L.ATTEMPTS) in _masked, str(_masked))
+check("audit：attempts 不挂进沙箱（最小可见下不存在）",
+      str(L.ATTEMPTS) not in _a, str(_masked))
 check("audit：没有把仓库遮掉", str(STACK) not in _masked, str(_masked))
 _a = _argv_of("audit")
 _i = _a.index("--profile") if "--profile" in _a else -1
@@ -128,8 +132,12 @@ check("audit 用独立 profile（看不到实现者的 state.db）",
       _prof_audit == "worker", _prof_audit)
 _p = _argv_of("propose")
 _pm = [_p[i + 1] for i, x in enumerate(_p) if x == "--tmpfs"]
-check("propose：不遮 attempts（它不参与盲审，遮了就没法看历史）",
-      str(L.ATTEMPTS) not in _pm, str(_pm))
+_propose_ro = [(_p[i + 1], _p[i + 2]) for i, x in enumerate(_p)
+               if x == "--ro-bind" and i + 2 < len(_p)]
+check("propose：attempts 显式只读挂入（它不参与盲审，要看历史）",
+      (str(L.ATTEMPTS), str(L.ATTEMPTS)) in _propose_ro
+      if L.ATTEMPTS.exists() else str(L.ATTEMPTS) not in _pm,
+      str(_propose_ro))
 
 print("\n[4] 可写目录靠 --bind 单独挂，不靠 cwd")
 _tmp = Path(tempfile.mkdtemp(prefix="notes-"))

@@ -28,6 +28,9 @@
          padding:5px 11px;font-size:12px;cursor:pointer}
   button:hover{border-color:var(--blue);color:var(--blue)}
   button.act{background:#0d1c2e;border-color:var(--blue);color:var(--blue)}
+  a.home{background:#21262d;color:var(--fg);border:1px solid var(--line);border-radius:6px;
+         padding:5px 11px;font-size:12px;text-decoration:none}
+  a.home:hover{border-color:var(--blue);color:var(--blue)}
   main{padding:14px 20px;display:grid;gap:14px;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr)}
   @media(max-width:1100px){main{grid-template-columns:1fr}}
   .panel{background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}
@@ -101,6 +104,7 @@
   <div class="stat">边 <b id="nEdge">0</b></div>
   <div class="stat">刷新 <b id="ts">—</b></div>
   <div class="spacer"></div>
+  <a class="home" href="/console">← 控制台</a>
   <button id="pause">暂停</button>
   <button id="reset">清除筛选</button>
 </header>

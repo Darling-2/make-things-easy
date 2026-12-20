@@ -67,7 +67,8 @@ def gateway_url() -> str:
 def private_dir() -> Path:
     """敏感文件分区：密钥、令牌、个人信息只放这里（默认 `<config>/private/`）。
 
-    `.gitignore` 已排除它；沙箱（runtime.sandbox.secret_mask_args）会把它遮住，
+    `.gitignore` 已排除它；沙箱默认拒绝最小可见，没点名的路径不存在，
+    仓库被显式挂入时它经 `sandbox.secret_partition_paths` 在树内遮掉，
     模型写出来的命令读不到。AGENT_STACK_PRIVATE_DIR 可把分区挪出配置目录。
     """
     raw = os.environ.get("AGENT_STACK_PRIVATE_DIR", "").strip()

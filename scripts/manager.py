@@ -45,7 +45,8 @@ import topic as TOPIC  # noqa: E402
 from agent_stack import llm as LLM  # noqa: E402
 from agent_stack.core import capabilities as CAP  # noqa: E402
 from agent_stack.ops import manager as MGR  # noqa: E402
-from agent_stack.runtime.sandbox import secret_mask_args as _sandbox_secret_masks  # noqa: E402
+from agent_stack.runtime.sandbox import secret_partition_paths  # noqa: E402
+from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402
 
 
 # v2「全局影响复核」岗位的提示词，**冻结副本**（2026-11-04 从 roles/manager.md
@@ -339,7 +340,6 @@ def snapshot() -> dict:
 
 
 # ── 审查会话 ────────────────────────────────────────────────────
-BWRAP = shutil.which("bwrap")
 
 
 def _ensure_profile() -> Path:
@@ -369,24 +369,32 @@ def _ensure_profile() -> Path:
 
 
 def _sandbox(pdir: Path, inner: list[str]) -> list[str]:
-    if not BWRAP or os.environ.get("AGENT_STACK_MANAGER_SANDBOX") == "0":
-        return inner
-    return [
-        BWRAP,
-        "--ro-bind", "/", "/",
-        "--dev", "/dev", "--proc", "/proc",
-        "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
-        # 整个 ~/.hermes 是 overlay：读到主配置，但改了不落盘。
-        "--overlay-src", str(HERMES), "--tmp-overlay", str(HERMES),
-        # 只有 manager 自己的 profile 真实可写（存会话状态）。
-        "--bind", str(pdir), str(pdir),
-        # 仓库也是 overlay：审查者**物理上改不了**代码。
-        "--overlay-src", str(STACK), "--tmp-overlay", str(STACK),
-        "--tmpfs", "/tmp",
-        "--unshare-pid", "--new-session", "--die-with-parent",
-        "--chdir", str(STACK),
-    ] + _sandbox_secret_masks() + inner
+    """manager 审查会话的最小可见包装（见 sandbox.wrap_overlay_session）。
 
+    显式可见面只有：系统必需 + hermes 工具链闭包 + `~/.hermes` 与
+    仓库 overlay（读主配置/代码，改了不落盘）+ manager 自己的
+    profile 真实可写（存会话状态）。仓库密钥分区与其它 profile
+    在树内遮掉——审查者读不到执行者的会话库，也改不了代码；
+    没点名的宿主路径（~/.ssh、其它项目）不存在。没装 bwrap 或
+    `AGENT_STACK_MANAGER_SANDBOX=0` 时明确降级（stderr + obslog
+    事件），不静默裸跑、更不回退全盘只读。
+    """
+    hide = list(secret_partition_paths(STACK))
+    try:
+        hide += [p for p in (HERMES / "profiles").iterdir()
+                 if p.name != MANAGER_PROFILE]
+    except OSError:  # noqa: swallow（profiles 还不存在就没有别的会话库可遮）
+        pass
+    argv, note = wrap_overlay_session(
+        inner, wd=STACK,
+        overlay_paths=(HERMES, STACK),
+        writable_paths=(pdir,),
+        hide_paths=tuple(hide),
+        enabled=os.environ.get("AGENT_STACK_MANAGER_SANDBOX") != "0",
+        label="manager")
+    if "降级" in note or "未隔离" in note:
+        print(f"  ! manager 会话沙箱{note}", file=sys.stderr)
+    return argv
 
 def _session(prompt: str, log_fn=print,
              exclude_family: str = "") -> tuple[str, str, bool]:

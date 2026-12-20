@@ -257,5 +257,237 @@ class MinimalVisibilityTests(unittest.TestCase):
         self.assertTrue((self.wd / "ok").exists())
 
 
+
+class OverlaySessionTests(unittest.TestCase):
+    """overlay 会话（life/manager/topic）默认拒绝最小可见 + 降级留痕。
+
+    负向钉子：宿主 secret 路径不进沙箱、显式树内密钥分区/其它
+    profile 被遮、降级必有 note + obslog 事件，绝不回退全盘只读。
+    """
+
+    def setUp(self):
+        self._old = {k: os.environ.pop(k, None)
+                     for k in (SB.SANDBOXED_ENV, SB.REQUIRE_NETNS_ENV)}
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.repo = base / "repo"
+        (self.repo / "config" / "private").mkdir(parents=True)
+        (self.repo / "config" / "private" / "secrets.env").write_text(
+            "TOPSECRET\n", encoding="utf-8")
+        (self.repo / ".env").write_text("ENVSECRET\n", encoding="utf-8")
+        (self.repo / "f.txt").write_text("repo\n", encoding="utf-8")
+        self.hermes = base / "hermes"
+        self.profile = self.hermes / "profiles" / "life"
+        self.other_profile = self.hermes / "profiles" / "worker"
+        self.profile.mkdir(parents=True)
+        self.other_profile.mkdir(parents=True)
+        (self.other_profile / "state.db").write_text(
+            "other-history\n", encoding="utf-8")
+        self.ws = base / "ws"
+        self.ws.mkdir()
+        self.host_secret = base / "host-secret.txt"
+        self.host_secret.write_text("HOSTSECRET\n", encoding="utf-8")
+        bindir = base / "bin"
+        bindir.mkdir()
+        self.exe = bindir / "hermes"
+        self.exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.exe.chmod(0o755)
+        self.hide = (*SB.secret_partition_paths(self.repo),
+                     self.other_profile)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        for k, v in self._old.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+    def _wrap(self, overlay_ok=True, **kw):
+        kw.setdefault("wd", self.ws)
+        kw.setdefault("overlay_paths", (self.hermes, self.repo))
+        kw.setdefault("writable_paths", (self.profile, self.ws))
+        kw.setdefault("hide_paths", self.hide)
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_overlay_ok", return_value=overlay_ok), \
+                patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}):
+            return SB.wrap_overlay_session([str(self.exe), "-z", "p"], **kw)
+
+    def _assert_no_full_host(self, argv):
+        for flag in ("--ro-bind", "--bind", "--ro-bind-try",
+                     "--overlay-src", "--tmp-overlay"):
+            self.assertNotIn(("/", "/"), _mounts(argv, flag), flag)
+        for i, a in enumerate(argv):
+            if a in ("--overlay-src", "--tmp-overlay"):
+                self.assertNotEqual(argv[i + 1], "/", a)
+
+    def test_overlay_argv_minimal_not_full_host(self):
+        argv, note = self._wrap(env={"PIP_TARGET": "/x/pydeps"})
+        self._assert_no_full_host(argv)
+        self.assertEqual(argv[argv.index("--tmpfs") + 1], "/")
+        overlays = [argv[i + 1] for i, a in enumerate(argv)
+                    if a == "--tmp-overlay"]
+        self.assertIn(str(self.repo), overlays)
+        self.assertIn(str(self.hermes), overlays)
+        # 工具链闭包：agent 二进制目录只读挂入
+        self.assertIn((str(self.exe.parent), str(self.exe.parent)),
+                      _mounts(argv, "--ro-bind"))
+        # 可写点真实 bind；树内密钥分区/其它 profile 被遮
+        self.assertIn((str(self.profile), str(self.profile)),
+                      _mounts(argv, "--bind"))
+        tmpfs = [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs"]
+        self.assertIn(str(self.repo / "config" / "private"), tmpfs)
+        self.assertIn(str(self.other_profile), tmpfs)
+        self.assertIn(("/dev/null", str(self.repo / ".env")),
+                      _mounts(argv, "--ro-bind"))
+        self.assertIn("PIP_TARGET", argv)
+        self.assertNotIn("降级", note)
+        self.assertIn("overlay 最小可见", note)
+
+    def test_overlay_unsupported_degrades_to_readonly_explicitly(self):
+        from agent_stack.ports import obslog
+        before = obslog.counters().get(
+            "agent_stack_sandbox_overlay_degraded_total", 0)
+        argv, note = self._wrap(overlay_ok=False)
+        self._assert_no_full_host(argv)
+        self.assertNotIn("--overlay-src", argv)
+        self.assertIn((str(self.repo), str(self.repo)),
+                      _mounts(argv, "--ro-bind"))
+        self.assertIn("降级", note)
+        self.assertIn("未回退全盘", note)
+        after = obslog.counters().get(
+            "agent_stack_sandbox_overlay_degraded_total", 0)
+        self.assertEqual(after, before + 1)
+
+    def test_overlay_missing_and_root_paths_degrade(self):
+        argv, note = self._wrap(
+            read_only_paths=(Path("/"), Path(self._tmp.name) / "missing"))
+        self._assert_no_full_host(argv)
+        self.assertIn("降级", note)
+        self.assertIn("根目录被拒绝", note)
+        self.assertIn("不存在", note)
+
+    def test_overlay_disabled_or_no_bwrap_is_explicit_not_silent(self):
+        from agent_stack.ports import obslog
+        before = obslog.counters().get(
+            "agent_stack_sandbox_overlay_degraded_total", 0)
+        argv, note = self._wrap(enabled=False)
+        self.assertEqual(argv, [str(self.exe), "-z", "p"])
+        self.assertIn("未隔离", note)
+        with patch.object(SB, "BWRAP", None):
+            argv, note = SB.wrap_overlay_session(
+                [str(self.exe)], wd=self.ws, label="t")
+        self.assertEqual(argv, [str(self.exe)])
+        self.assertIn("未隔离", note)
+        after = obslog.counters().get(
+            "agent_stack_sandbox_overlay_degraded_total", 0)
+        self.assertEqual(after, before + 2)
+
+    @unittest.skipUnless(SB.BWRAP, "bwrap 未安装（非目标机）")
+    def test_overlay_real_execution_secret_invisible(self):
+        probe_argv, _ = SB.wrap("true", self.ws)
+        probe = subprocess.run(probe_argv, capture_output=True, text=True,
+                               timeout=30)
+        if probe.returncode != 0:
+            self.skipTest(f"bwrap 本机建不了命名空间：{probe.stderr[:160]}")
+        cmd = (
+            f"cat {self.repo}/f.txt && "
+            f"test ! -e {self.host_secret} && "
+            f"test ! -e {self.repo}/config/private/secrets.env && "
+            f"test ! -s {self.repo}/.env && "
+            f"test -z \"$(ls -A {self.other_profile})\" && "
+            f"touch {self.ws}/ok && touch {self.profile}/session && "
+            "echo done")
+        argv, _note = SB.wrap_overlay_session(
+            ["/bin/sh", "-c", cmd], wd=self.ws,
+            overlay_paths=(self.hermes, self.repo),
+            writable_paths=(self.profile, self.ws),
+            hide_paths=self.hide, label="test")
+        result = subprocess.run(argv, capture_output=True, text=True,
+                                timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("done", result.stdout)
+        for secret in ("HOSTSECRET", "TOPSECRET", "ENVSECRET",
+                       "other-history"):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertTrue((self.ws / "ok").exists())
+        self.assertTrue((self.profile / "session").exists())
+
+    def test_scripts_overlay_sessions_not_full_host(self):
+        """life/manager/topic 三处会话 argv 都不再全盘只读。"""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import life as LIFE_MOD
+        import manager as MGR_MOD
+        import topic as TOPIC_MOD
+        base = Path(self._tmp.name)
+        home = base / "home"
+        (home / ".local" / "bin").mkdir(parents=True)
+        exe = home / ".local" / "bin" / "hermes"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        exe.chmod(0o755)
+        hermes = home / ".hermes"
+        for name in ("life", "worker", "manager"):
+            (hermes / "profiles" / name).mkdir(parents=True)
+        stack = base / "stack"
+        (stack / "config" / "private").mkdir(parents=True)
+        attempt = base / "attempt"
+        (attempt / "artifact").mkdir(parents=True)
+        topics = base / "topics"
+        (topics / "A" / "workspace").mkdir(parents=True)
+        (topics / "A" / "ledger.json").write_text("{}", encoding="utf-8")
+
+        saved = []
+        def _set(mod, name, value):
+            saved.append((mod, name, getattr(mod, name)))
+            setattr(mod, name, value)
+        try:
+            for mod in (LIFE_MOD, MGR_MOD):
+                _set(mod, "HOME", home)
+                _set(mod, "HERMES", hermes)
+                _set(mod, "STACK", stack)
+            _set(LIFE_MOD, "LIFE", base / "life")
+            _set(LIFE_MOD, "cfg", lambda: {
+                "sandbox": True, "implementer_profile": "life",
+                "implement_toolsets": ""})
+            _set(TOPIC_MOD, "ROOT", topics)
+            with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                    patch.object(SB, "_overlay_ok", return_value=True), \
+                    patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}):
+                life_argv = LIFE_MOD.sandboxed_cmd(
+                    "life", "p", "m", attempt)
+                mgr_argv = MGR_MOD._sandbox(
+                    hermes / "profiles" / "manager",
+                    [str(exe), "--profile", "manager", "-z", "p"])
+                topic_argv = TOPIC_MOD.sandbox_cmd(
+                    "A", ["/bin/true"])
+                seen = []
+                _set(LIFE_MOD.LIVE, "wait_session",
+                     lambda argv, *a, **k: (seen.append(list(argv))
+                                            or (0, "{}")))
+                LIFE_MOD.agent_session("x", role="audit", model="m")
+                audit_argv = seen[0]
+        finally:
+            for mod, name, value in reversed(saved):
+                setattr(mod, name, value)
+        for argv in (life_argv, mgr_argv, topic_argv, audit_argv):
+            self._assert_no_full_host(argv)
+            self.assertEqual(argv[0], "/usr/bin/bwrap")
+        for argv in (life_argv, mgr_argv, audit_argv):
+            overlays = [argv[i + 1] for i, a in enumerate(argv)
+                        if a == "--tmp-overlay"]
+            self.assertIn(str(stack), overlays)
+            self.assertIn(str(hermes), overlays)
+            tmpfs = [argv[i + 1] for i, a in enumerate(argv)
+                     if a == "--tmpfs"]
+            self.assertIn(str(stack / "config" / "private"), tmpfs)
+        # 审计看不到实现者 profile；topic 只读账本目录 + 可写 workspace
+        audit_tmpfs = [audit_argv[i + 1] for i, a in enumerate(audit_argv)
+                       if a == "--tmpfs"]
+        self.assertIn(str(hermes / "profiles" / "life"), audit_tmpfs)
+        self.assertIn((str(topics / "A"), str(topics / "A")),
+                      _mounts(topic_argv, "--ro-bind"))
+        self.assertIn((str(topics / "A" / "workspace"),
+                       str(topics / "A" / "workspace")),
+                      _mounts(topic_argv, "--bind"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

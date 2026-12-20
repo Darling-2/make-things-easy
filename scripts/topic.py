@@ -56,7 +56,7 @@ from datetime import datetime
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（跨平台）
-from agent_stack.runtime.sandbox import secret_mask_args as _sandbox_secret_masks  # noqa: E402  沙箱遮住密钥分区
+from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402  默认拒绝最小可见沙箱
 
 HOME = Path.home()
 ROOT = HOME / "topics"
@@ -739,41 +739,30 @@ def main() -> int:
 
 
 # ── 沙箱：只让当前 topic 可写，其它 topic 不可见 ──────────────
-BWRAP = shutil.which("bwrap")
 
 
 def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[str]:
     """把命令关进"只能看到这个 topic"的沙箱。
 
-    做法：
-      --ro-bind / /          整个根只读（系统文件、其它项目都改不了）
-      --tmpfs ~/topics       用空 tmpfs **盖住整个 topics 树**
-      --ro-bind <d> <d>      再把当前 topic 目录只读挂回来（能看 ledger，不能改）
-      --bind <ws> <ws>       只有 workspace 可写
+    默认拒绝最小可见（`sandbox.wrap_overlay_session`）：tmpfs 根 +
+    系统必需 + 工具链闭包，只叠显式点名的当前 topic 目录（只读，
+    能看 ledger 不能改）与 workspace（唯一可写）。其它 topic、
+    `~/.ssh` 等没点名的宿主路径在沙箱里**不存在**——`ls ~/topics`
+    只看得到当前 topic 一个名字，连其它 topic 的存在都读不到。
 
-    为什么用 tmpfs 盖住而不是逐个 bind /dev/null：tmpfs 是"什么都不存在"，
-    比"存在但是空的"更接近隔离语义——`ls ~/topics` 在沙箱里看到的是空目录，
-    连其它 topic 的名字都读不到。
-
-    没装 bwrap 时退化为不隔离并告警（与 life.sandboxed_cmd 的策略一致）。
+    没装 bwrap 时明确降级为不隔离并告警 + obslog 事件（与
+    life.sandboxed_cmd 同一口径），绝不静默回退全盘只读。
     """
     d = topic_dir(name)
     ws = d / "workspace"
-    if not BWRAP:
-        print("  ! 未找到 bwrap，topic 隔离未生效", file=sys.stderr)
-        return argv
-    return [
-        BWRAP,
-        "--ro-bind", "/", "/",
-        "--dev", "/dev", "--proc", "/proc",
-        "--tmpfs", str(ROOT),
-        "--ro-bind", str(d), str(d),
-        "--bind", str(ws), str(ws),
-        "--tmpfs", "/tmp",
-        "--unshare-pid", "--new-session", "--die-with-parent",
-        "--chdir", str(workdir or ws),
-    ] + _sandbox_secret_masks() + argv
-
+    cmd, note = wrap_overlay_session(
+        argv, wd=Path(workdir) if workdir else ws,
+        read_only_paths=(d,),
+        writable_paths=(ws,),
+        label=f"topic-{name}")
+    if "降级" in note or "未隔离" in note:
+        print(f"  ! topic 隔离沙箱{note}", file=sys.stderr)
+    return cmd
 
 if __name__ == "__main__":
     sys.exit(main())

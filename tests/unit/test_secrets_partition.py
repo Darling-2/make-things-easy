@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""敏感文件分区：config.secret 优先级 / 权限体检 / 沙箱遮罩参数。"""
+"""敏感文件分区：config.secret 优先级 / 权限体检 / 沙箱树内遮分区。"""
 from __future__ import annotations
 
 import os
@@ -92,28 +92,41 @@ class SecretsPartitionTests(unittest.TestCase):
         self._write(self.priv / "secrets.env", "GATEWAY_KEY=top-secret-value\n")
         self.assertEqual(config.secret_permission_issues(), [])
 
-    def test_sandbox_mask_args(self):
-        self.assertEqual(sandbox.secret_mask_args(), [])
+    def test_secret_partition_paths(self):
+        # 全盘只读 + secret mask 已删除：最小可见下没点名路径不存在，
+        # 仓库被显式挂入时靠 secret_partition_paths 在树内遮分区。
+        self.assertFalse(hasattr(sandbox, "secret_mask_args"))
+        paths = sandbox.secret_partition_paths(self.stack)
+        self.assertIn(self.priv, paths)
+        self.assertIn(self.stack / "secrets", paths)
+        self.assertIn(self.stack / ".env", paths)
+        self.assertIn(self.cfg / "stack.env", paths)
+
+    def test_secret_partitions_hidden_inside_overlay_tree(self):
         self._write(self.cfg / "stack.env", "GATEWAY_KEY=x\n")
         self._write(self.stack / ".env", "A=1\n")
         (self.stack / "secrets").mkdir(parents=True)
         self._write(self.priv / "secrets.env", "GATEWAY_KEY=y\n")
-        args = sandbox.secret_mask_args()
-        self.assertIn(["--tmpfs", str(self.priv)], _mounts(args, "--tmpfs", 1))
+        ws = self.base / "ws"
+        ws.mkdir()
+        with patch.object(sandbox, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(sandbox, "_overlay_ok", return_value=True):
+            argv, _note = sandbox.wrap_overlay_session(
+                ["/bin/true"], wd=ws, overlay_paths=(self.stack,),
+                writable_paths=(ws,),
+                hide_paths=sandbox.secret_partition_paths(self.stack),
+                label="test")
+        self.assertIn(["--tmpfs", str(self.priv)],
+                      _mounts(argv, "--tmpfs", 1))
         self.assertIn(["--tmpfs", str(self.stack / "secrets")],
-                      _mounts(args, "--tmpfs", 1))
+                      _mounts(argv, "--tmpfs", 1))
         self.assertIn(["--ro-bind", "/dev/null", str(self.cfg / "stack.env")],
-                      _mounts(args, "--ro-bind", 2))
+                      _mounts(argv, "--ro-bind", 2))
         self.assertIn(["--ro-bind", "/dev/null", str(self.stack / ".env")],
-                      _mounts(args, "--ro-bind", 2))
-        self.assertNotIn(str(self.priv / "secrets.env"), " ".join(args))
-
-    def test_sandbox_mask_without_private_dir(self):
-        self._write(self.cfg / "stack.env", "GATEWAY_KEY=x\n")
-        args = sandbox.secret_mask_args()
-        self.assertIn(["--ro-bind", "/dev/null", str(self.cfg / "stack.env")],
-                      _mounts(args, "--ro-bind", 2))
-        self.assertFalse(any("private" in a for a in args))
+                      _mounts(argv, "--ro-bind", 2))
+        # 没有任何全盘只读挂载
+        self.assertNotIn(["--ro-bind", "/", "/"],
+                         _mounts(argv, "--ro-bind", 2))
 
     def test_gateway_endpoint(self):
         with patch.dict(os.environ, {"GATEWAY_URL": "", "GATEWAY_KEY": ""}):

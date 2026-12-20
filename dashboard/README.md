@@ -2,22 +2,38 @@
 
 无构建步骤，纯静态文件 + 标准库 HTTP 服务。
 
-| 文件 | 用途 |
-|---|---|
-| `console.html` | 主控制台：10 个页签、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪） |
-| `base.css` | 控制台共享设计令牌与布局 |
-| `flow.html` | 流程视图 |
-| `obs.html` | 观测/指标视图 |
-| `manifest.webmanifest`、`icon-*.png` | PWA 图标与清单 |
-| `vendor/light-ui/` | 本地 vendored UI 组件（含 LICENSE/NOTICE） |
+## 入口（唯一）
+
+**`/console` 是唯一入口**（PWA `start_url`、登录跳转、`agent-stack dash`
+打印的地址都指它）。`/flow`（实时拓扑）与 `/obs`（观测台）是功能不与
+控制台重叠的命名子视图，从控制台侧栏「实时」组进入，子视图顶栏可返回
+`/console`；不要再新增并列入口页。
+
+旧路径由 `scripts/agent-dashboard.py` 的 `LEGACY_REDIRECTS` 302 到规范
+路由并保留查询串：`/`、`/index.html`、`/console.html` → `/console`，
+`/flow.html` → `/flow`，`/obs.html` → `/obs`。无引用的拼写别名
+`/consolea` 已退役（404）。路由表唯一事实源是服务脚本的
+`PAGE_ROUTES` / `LEGACY_REDIRECTS`，本表只作说明。
+
+| 文件 | 路由 | 用途 |
+|---|---|---|
+| `console.html` | `/console` | 主控制台（唯一入口）：10 个页签、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪） |
+| `flow.html` | `/flow` | 子视图：agent 消息拓扑 + 消息流 + 活动流（`/api/flow`、`/api/activity`） |
+| `obs.html` | `/obs` | 子视图：观测台 jobs/对话/工作树 + 限额抽屉（`/api/obs`、`/api/limits`）；`scripts/dash-shot.py` 的单文件快照直接读此文件，勿改名 |
+| `manifest.webmanifest`、`icon-*.png` | 同名路径 | PWA 图标与清单（`start_url=/console`） |
+| `vendor/light-ui/` | `/vendor/light-ui/*` | 本地 vendored UI 组件（含 LICENSE/NOTICE） |
+
+各页样式内联在自身 HTML 里（零外链、离线可用）；曾经声称三页共享的
+`base.css` 无任何页面引用，已删除，不要恢复成「共享」名义的死文件。
 
 ## 服务方式
 
 ```bash
 python3 scripts/agent-dashboard.py --port 9200
+# 打开 http://127.0.0.1:9200/console
 ```
 
-`scripts/agent-dashboard.py` 读取本目录的 `console.html` / `base.css`，
+`scripts/agent-dashboard.py` 按 `PAGE_ROUTES` 读取本目录页面，
 数据来自 `apps/console.py` 的只读数据层。控制台动作走受限 API，按 IP 限速，
 不是无鉴权的写入口。
 
@@ -25,5 +41,6 @@ python3 scripts/agent-dashboard.py --port 9200
 
 - 不要在这里放业务逻辑；数据组装在 `apps/console.py`。
 - 不要引入需要构建步骤的前端框架；目标是 4GB 设备也能直接跑。
-- 新增页签要同步 `apps/console.py` 的数据端点与 `docs/ARCHITECTURE_ZH.md`。
+- 新增页签要同步 `apps/console.py` 的数据端点与 `docs/ARCHITECTURE_ZH.md`；
+  新增页面先证明控制台页签装不下，再登记进 `PAGE_ROUTES` 与本表。
 - vendored 代码保留 LICENSE/NOTICE，不修改上游版权头。

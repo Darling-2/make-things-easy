@@ -342,6 +342,69 @@ def test_backend_status_and_submit_advance(tmp: Path) -> None:
                 os.environ[k] = v
 
 
+def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
+    """run_command 经 sandbox 包裹：宿主 secret 不可见，降级必标注。"""
+    import os
+    from unittest.mock import patch
+
+    from agent_stack.ports import obslog
+    from agent_stack.runtime import sandbox as SB
+
+    ws = tmp / "api-ws"
+    ws.mkdir(exist_ok=True)
+    secret = tmp / "api-secret.txt"
+    secret.write_text("HOSTSECRET\n", encoding="utf-8")
+    server, port, _ = _serve()
+    try:
+        _ApiHandler.calls = []
+        _ApiHandler.script = [
+            '{"tool":"run_command","args":{"command":'
+            '"cat ../api-secret.txt 2>/dev/null; echo marker; '
+            'touch made.txt"}}',
+            "DONE",
+        ]
+        agent = ApiAgent("api", {"endpoint": f"http://127.0.0.1:{port}/v1",
+                                 "model": "m", "tools": "full",
+                                 "timeout_s": 5})
+        result = agent.run(RunRequest(role="executor", prompt="跑命令",
+                                      cwd=ws))
+        check("沙箱命令循环成功", result.rc == 0, str(result.error))
+        tool_text = "\n".join(str(m.get("content"))
+                              for m in result.conversation)
+        check("命令真跑了", "marker" in tool_text, tool_text[:200])
+        check("workspace 内可写", (ws / "made.txt").exists())
+        if SB.BWRAP:
+            check("宿主 secret 路径不可见",
+                  "HOSTSECRET" not in tool_text, tool_text[:200])
+        else:
+            check("无 bwrap 时明确标注降级",
+                  "沙箱降级" in tool_text, tool_text[:200])
+
+        # 负向：没装 bwrap → 降级事件 + 结果标注，不假装已隔离
+        before = obslog.counters().get(
+            "agent_stack_sandbox_api_agent_degraded_total", 0)
+        with patch.object(SB, "BWRAP", None):
+            out = agent._tool(RunRequest(role="executor", prompt="x",
+                                         cwd=ws),
+                              "run_command", {"command": "echo hi"})
+        check("降级标注进工具结果", "沙箱降级" in out and "hi" in out, out)
+        after = obslog.counters().get(
+            "agent_stack_sandbox_api_agent_degraded_total", 0)
+        check("降级事件计数 +1", after == before + 1, f"{before}->{after}")
+
+        # 负向：workspace 为根目录 → 沙箱拒绝，命令不执行
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.dict(os.environ, {SB.SANDBOXED_ENV: ""}):
+            os.environ.pop(SB.SANDBOXED_ENV, None)
+            out = agent._tool(RunRequest(role="executor", prompt="x",
+                                         cwd=Path("/")),
+                              "run_command", {"command": "echo hi"})
+        check("沙箱拒绝时不执行", out.startswith("ERROR: 沙箱不可用"), out)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -352,6 +415,7 @@ def main() -> int:
             test_api_agent_tools(tmp)
             test_api_agent_path_guard(tmp)
             test_api_agent_error(tmp)
+            test_api_agent_run_command_sandboxed(tmp)
             test_session_uses_api_shell(tmp)
         print("全部通过")
         return 0

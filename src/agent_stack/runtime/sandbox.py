@@ -33,6 +33,16 @@
    **绝不静默回退全盘只读**。strict 保留宿主 HOME 环境变量（profile
    路径靠它解析），但 HOME 下只有被点名的子树存在。
 
+   overlay 会话（`wrap_overlay_session`，life/manager/topic 的 agent
+   会话）同一地基：tmpfs 根 + 系统必需 + Python 前缀 + 工具链闭包，
+   再叠调用方显式点名的 overlay 树（如 `~/.hermes`、仓库——写入进
+   临时层、退出即丢）、只读路径与可写路径；显式树内的密钥分区与
+   其它 profile 由 `hide_paths` 在树内遮掉。bwrap 不支持 overlay
+   （<0.10）时 overlay 树降级为只读绑定；闭包解析不了、点名路径
+   缺失/为根、沙箱被关或没装 bwrap 时一律明确降级（note 明示 +
+   obslog `sandbox.overlay.degraded` 事件 + 计数），**绝不静默回退
+   `--ro-bind / /` 全盘只读**——全盘 + secret mask 的旧形状已删除。
+
 网络：`allow_network=False` 时优先 `--unshare-net`；netns 不可用时
 **不静默开网**——返回 note 明示"警告：网络未隔离"，且
 `AGENT_STACK_REQUIRE_NETNS=1` 时直接拒绝（raise SandboxUnavailable）。
@@ -268,40 +278,64 @@ def _reject_root_path(path: Path, what: str) -> None:
             f"沙箱最小可见拒绝把宿主根目录挂入沙箱（{what}={path}）")
 
 
-def secret_mask_args() -> list[str]:
-    """bwrap 参数：把敏感文件分区遮出沙箱（目录 → 空 tmpfs，文件 → /dev/null）。
+def emit_degraded(event: str, reasons: list[str], *, fallback: str) -> None:
+    """沙箱降级留痕：结构化事件 + 计数（WARNING 级默认可见）。
 
-    只供仍挂全盘只读的旧路径使用（scripts/ 里的旧沙箱）：
-    `--ro-bind / /` 默认让沙箱内能读宿主上的 API 密钥与个人信息；
-    bwrap 后挂覆盖先挂，所以这些参数必须排在 `--ro-bind / /` 之后。
-    只遮实际存在的路径——挂不存在的挂载点 bwrap 会直接失败。
-    最小可见路径（wrap / wrap_argv 含 strict）不需要它：没点名的
-    宿主路径根本不进沙箱，再挂遮罩只会凭空造出同名空目录。
+    所有降级路径共用：strict 闭包、overlay 会话、ApiAgent shell。
+    降级可以发生，但不能静默——事件名稳定，原因进 fields。
+    """
+    from ..ports import obslog
+    obslog.log_event(obslog.get_logger(__name__), event,
+                     level=obslog.WARNING, reasons=list(reasons),
+                     fallback=fallback)
+    obslog.counter(event.replace(".", "_"))
+
+
+def secret_partition_paths(stack: Path) -> tuple[Path, ...]:
+    """显式挂载树（仓库 overlay/只读）内必须遮掉的密钥分区。
+
+    最小可见下没点名的宿主路径根本不存在，不需要全盘 mask；但仓库
+    本身被显式挂入时，树内的 `config/private/`、`secrets/`、`.env`、
+    `config/stack.env` 会跟着进来——调用方把这里返回的路径传给
+    `wrap_overlay_session(hide_paths=...)` 在树内遮掉。不存在的路径
+    也照样返回：hide 只对被挂载覆盖且存在的路径生效，其余跳过。
     """
     from .. import config
-    out: list[str] = []
-    masked: list[Path] = []
-    home = Path.home()
-    for d in (config.private_dir(), config.STACK / "secrets", home / ".ssh", home / ".aws", home / ".gnupg", home / ".config" / "gh"):
-        try:
-            if d.is_dir() and d.resolve() not in [m.resolve() for m in masked]:
-                masked.append(d)
-        except OSError:  # noqa: swallow（路径解析不了说明它不在，跳过该挂载）
-            continue
-    for d in masked:
-        out += ["--tmpfs", str(d)]
-    files = [config.CONFIG / "stack.env", config.STACK / ".env"]
-    if not masked:
-        files.append(config.private_dir() / "secrets.env")
-    for f in files:
-        try:
-            rp = f.resolve()
-            in_masked = any(rp == m.resolve() or m.resolve() in rp.parents for m in masked)
-            if not in_masked and f.is_file():
-                out += ["--ro-bind", "/dev/null", str(f)]
-        except OSError:  # noqa: swallow（同：不存在/解析失败的路径不挂）
-            continue
-    return out
+    stack = Path(stack).expanduser()
+    out: list[Path] = []
+    # private_dir() 可能被 env 挪到别处；默认位置 stack/config/private
+    # 里若还留着旧密钥同样要遮，两处都列。
+    for p in (config.private_dir(), stack / "config" / "private",
+              stack / "secrets", stack / ".env",
+              stack / "config" / "stack.env"):
+        if p not in out:
+            out.append(p)
+    return tuple(out)
+
+
+_OVERLAY_OK: bool | None = None
+
+
+def _overlay_ok() -> bool:
+    """本机 bwrap 是否支持 `--overlay-src/--tmp-overlay`（0.10+）。
+
+    探一次 `--help` 并缓存。旧 bwrap 上 overlay 参数会让整个会话
+    以 "Unknown option" 起不来；`wrap_overlay_session` 据此把
+    overlay 树降级为只读绑定并明确留痕，而不是拼一条必死的 argv。
+    """
+    global _OVERLAY_OK
+    if _OVERLAY_OK is None:
+        if not BWRAP:
+            _OVERLAY_OK = False
+        else:
+            try:
+                probe = subprocess.run(
+                    [BWRAP, "--help"], capture_output=True, text=True,
+                    timeout=10)
+                _OVERLAY_OK = "--overlay-src" in (probe.stdout or "")
+            except (OSError, subprocess.SubprocessError):
+                _OVERLAY_OK = False
+    return _OVERLAY_OK
 
 
 def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
@@ -410,7 +444,7 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
         ]
     for path in read_only_paths:
         argv += ["--ro-bind", str(path), str(path)]
-    # 不挂 secret_mask_args：最小可见下密钥路径根本不存在（见其 docstring）。
+    # 最小可见下密钥路径根本不存在，无需 mask 打补丁。
     # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载
     # （wd、/tmp）不受影响。
     argv += ["--remount-ro", "/", "/bin/sh", "-c", cmd]
@@ -553,12 +587,142 @@ def _toolchain_closure(argv: list[str], wd: Path,
 
 
 def _emit_strict_degraded(warnings: list[str]) -> None:
-    """strict 降级留痕：结构化事件 + 计数（WARNING 级默认可见）。"""
-    from ..ports import obslog
-    obslog.log_event(obslog.get_logger(__name__), "sandbox.strict.degraded",
-                     level=obslog.WARNING, reasons=warnings,
-                     fallback="minimal-visibility")
-    obslog.counter("sandbox_strict_degraded")
+    """strict 降级留痕（见 emit_degraded）。"""
+    emit_degraded("sandbox.strict.degraded", warnings,
+                  fallback="minimal-visibility")
+
+
+def wrap_overlay_session(
+        argv: list[str], *, wd: Path,
+        overlay_paths: tuple[Path, ...] = (),
+        read_only_paths: tuple[Path, ...] = (),
+        writable_paths: tuple[Path, ...] = (),
+        hide_paths: tuple[Path, ...] = (),
+        env: dict[str, str] | None = None,
+        enabled: bool = True,
+        allow_network: bool = True,
+        label: str = "overlay") -> tuple[list[str], str]:
+    """overlay agent 会话的默认拒绝最小可见包装（life/manager/topic）。
+
+    地基与 `wrap`/`wrap_argv` 同一份：tmpfs 根 + 系统必需路径 +
+    当前 Python 前缀 + 工具链闭包（argv[0] 二进制目录/符号链接
+    目标/venv 根/shebang + `TOOLCHAIN_RO_ENV` 点名）。在此之上只
+    叠调用方显式点名的东西，挂载顺序即覆盖顺序：
+
+      overlay_paths   `--overlay-src X --tmp-overlay X`：看起来可写、
+                      写入进临时层退出即丢（`~/.hermes` 配置、仓库）。
+                      bwrap 不支持 overlay 时降级为只读绑定（更严，
+                      不是更松），并明确降级留痕。
+      read_only_paths 只读绑定（topic 目录、探索者要读的归档等）。
+      writable_paths  真实可写绑定（profile 会话库、notes、attempt、
+                      pydeps、topic workspace）；排在 overlay/只读
+                      之后，子路径可写覆盖父树只读。
+      hide_paths      显式树内要遮掉的子树（密钥分区、其它 profile、
+                      盲审的 attempts）：目录换空 tmpfs、文件换
+                      /dev/null。没被任何挂载覆盖的 hide 路径在
+                      最小可见下本就不存在，直接跳过不造空节点。
+
+    没被点名的宿主路径（`~/.ssh`、其它项目、`/etc` 其余部分……）
+    在沙箱里**不存在**。保留宿主 HOME 环境变量（profile 路径靠它
+    解析），但 HOME 下只有被点名的子树存在。
+
+    降级一律明确、绝不静默全盘：`enabled=False`（运维显式关）或
+    没装 bwrap 时原样返回 inner argv，note 明示未隔离 + obslog
+    `sandbox.overlay.degraded` 事件；闭包解析不了、点名路径缺失/
+    为根目录、overlay 不受支持时跳过/收紧该项，note 明示降级 +
+    同一事件，仍保持最小可见。返回 `(argv, note)`，调用方把含
+    「降级/未隔离」的 note 打给人看。
+    """
+    if not argv:
+        raise ValueError("argv 不能为空")
+    inner = [str(x) for x in argv]
+    wd = Path(wd).expanduser()
+    if not enabled or not BWRAP:
+        why = ("沙箱被显式关闭（enabled=False）" if not enabled
+               else "未安装 bwrap")
+        reasons = [f"{label} 会话未隔离：{why}"]
+        emit_degraded("sandbox.overlay.degraded", reasons,
+                      fallback="unsandboxed-explicit")
+        return inner, f"未隔离（降级：{why}；{label} 会话裸跑）"
+    if os.environ.get(SANDBOXED_ENV) and _in_pid_namespace():
+        _net_args, net_warn = _network_args(allow_network, nested=True)
+        return inner, _note("已在沙箱内（外层已隔离），不重复套娃", net_warn)
+    _reject_root_path(wd, "wd")
+    net_args, net_warn = _network_args(allow_network)
+
+    warnings: list[str] = []
+    closure, closure_warnings = _toolchain_closure(inner, wd)
+    warnings += closure_warnings
+
+    def _named(paths: tuple[Path, ...], what: str) -> list[Path]:
+        out: list[Path] = []
+        for raw in paths:
+            p = Path(raw).expanduser()
+            if str(p) == "/":
+                warnings.append(f"{what} 点名根目录被拒绝：{raw}")
+            elif not p.exists():
+                warnings.append(f"{what} 路径不存在，未挂载：{p}")
+            elif p not in out:
+                out.append(p)
+        return out
+
+    overlays = _named(overlay_paths, "overlay_paths")
+    read_only = _named(read_only_paths, "read_only_paths")
+    writable = _named(writable_paths, "writable_paths")
+    overlay_supported = _overlay_ok()
+    if overlays and not overlay_supported:
+        warnings.append(
+            "本机 bwrap 不支持 overlay，overlay 树降级为只读绑定："
+            + "、".join(str(p) for p in overlays))
+
+    out = [BWRAP, *_minimal_system_args(),
+           "--unshare-pid", "--new-session", "--die-with-parent",
+           "--setenv", SANDBOXED_ENV, "1",
+           "--chdir", str(wd)]
+    home = os.environ.get("HOME") or ""
+    if home and home != "/":
+        # HOME 目录节点要在沙箱里存在（点名子树挂在它下面）；
+        # 节点是空的，宿主 HOME 内容不因此可见。
+        out += ["--dir", home]
+    out += net_args
+    mounted: list[Path] = [Path(p) for p in _SYSTEM_RO_PATHS]
+    for path in closure:
+        out += ["--ro-bind", str(path), str(path)]
+        mounted.append(path)
+    for path in overlays:
+        if overlay_supported:
+            out += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
+        else:
+            out += ["--ro-bind", str(path), str(path)]
+        mounted.append(path)
+    for path in read_only:
+        out += ["--ro-bind", str(path), str(path)]
+        mounted.append(path)
+    for path in writable:
+        out += ["--bind", str(path), str(path)]
+        mounted.append(path)
+    for raw in hide_paths:
+        p = Path(raw).expanduser()
+        if str(p) == "/" or not p.exists():
+            continue  # 不存在 = 没什么可遮；根目录永不挂
+        if not any(p == m or m in p.parents for m in mounted):
+            continue  # 没被点名挂载覆盖：最小可见下本就不存在
+        if p.is_dir():
+            out += ["--tmpfs", str(p)]
+        else:
+            out += ["--ro-bind", "/dev/null", str(p)]
+    for key, value in (env or {}).items():
+        out += ["--setenv", str(key), str(value)]
+    # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载不受影响。
+    out += ["--remount-ro", "/"]
+    out += inner
+    note = "bwrap 已隔离（overlay 最小可见）"
+    if warnings:
+        emit_degraded("sandbox.overlay.degraded", warnings,
+                      fallback="minimal-visibility")
+        note += ("（降级：" + "；".join(warnings)
+                 + "；仍最小可见，未回退全盘）")
+    return out, _note(note, net_warn)
 
 
 def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
@@ -673,7 +837,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         if raw.is_symlink() or not raw.is_file():
             raise SandboxUnavailable(f"Quad 可写文件不是普通文件：{raw}")
         out += ["--bind", str(raw.resolve()), str(raw)]
-    # 最小可见下密钥路径根本不存在，不需要 secret mask；根收口只读。
+    # 最小可见下密钥路径根本不存在；根收口只读。
     out += ["--remount-ro", "/"]
     out += [str(x) for x in argv]
     if strict:

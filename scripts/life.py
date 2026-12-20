@@ -29,7 +29,7 @@
 过程，只能看到我们塞进 prompt 的那几段。这是用架构保证盲审，不是用提示词。
 
 **2026-11-02 已变更**：盲审优先走带工具的会话（裁判要能核对"这个函数
-到底存不存在"），但 `attempts/` 用 `--tmpfs` **物理遮掉**——"看不到过程"
+到底存不存在"），但 `attempts/` **根本不挂进沙箱**——"看不到过程"
 这条保证没变，只是从"没有工具"换成了"工具看得见仓库、看不见 attempts"。
 会话不可用时仍退回这条无工具的 HTTP 直连路径。
 
@@ -1051,27 +1051,79 @@ ROLE_SESSIONS: dict[str, dict] = {
 }
 
 
-def _profile_bind(profile: str) -> list[str]:
-    """把 hermes profile 目录 bind 回真实文件系统，返回 bwrap 参数。
+def _profile_dir(profile: str) -> Path | None:
+    """hermes profile 目录（真实可写点），建不出来返回 None。
 
-    为什么要单独 bind：沙箱对 `~/.hermes` 用的是
-    `--overlay-src + --tmp-overlay`——写入进临时层，进程退出即消失。
-    这对配置是好事（会话改不了真实配置），对**会话库**却是灾难：
-    state.db 里的历史和 `--resume` 每轮都丢，"会话记忆"只剩下提示词里的
-    一句话。实测：同一角色每次都在新会话里重新 prime，慢且贵。
-    只把 profiles/<name> 这一个子目录 bind 成真实可写，其余 `~/.hermes`
-    仍然 overlay——配置依旧改不动。
+    为什么要单独可写：沙箱对 `~/.hermes` 用 overlay——写入进临时层，
+    进程退出即消失。这对配置是好事（会话改不了真实配置），对**会话库**
+    却是灾难：state.db 里的历史和 `--resume` 每轮都丢，"会话记忆"只剩下
+    提示词里的一句话。实测：同一角色每次都在新会话里重新 prime，慢且贵。
+    只把 profiles/<name> 这一个子目录真实可写，其余 `~/.hermes` 仍然
+    overlay——配置依旧改不动，其它 profile 由 `_session_hide` 遮掉。
 
-    建不出来就返回空：宁可丢会话记忆，也不让一次 mkdir 失败拖垮整轮。
+    建不出来就返回 None：宁可丢会话记忆，也不让一次 mkdir 失败拖垮整轮。
     """
     if not profile:
-        return []
+        return None
     p = HERMES / "profiles" / profile
     try:
         p.mkdir(parents=True, exist_ok=True)
     except OSError:
-        return []
-    return ["--bind", str(p), str(p)]
+        return None
+    return p
+
+
+def _session_hide(profile: str) -> tuple[Path, ...]:
+    """显式挂载树内要遮掉的：仓库密钥分区 + 其它 hermes profile。
+
+    最小可见下没点名的宿主路径不存在，但仓库与 `~/.hermes` 是显式
+    overlay 进来的，树内的密钥分区和**别的角色的会话库**会跟着进来
+    ——盲审审计若能读实现者 profile 的 state.db，attempts 遮得再严
+    也白搭。hide 在树内把它们换成空 tmpfs / /dev/null。
+    """
+    hide = list(SANDBOX.secret_partition_paths(STACK))
+    try:
+        hide += [p for p in (HERMES / "profiles").iterdir()
+                 if p.name != profile]
+    except OSError:  # noqa: swallow（profiles 还不存在就没有别的会话库可遮）
+        pass
+    return tuple(hide)
+
+
+def _pydeps_env() -> tuple[Path | None, dict[str, str]]:
+    """pip 可写点 `~/life/pydeps` + 环境。建不出来返回 (None, {})。
+
+    PYTHONPATH 只保留沙箱里真可见的条目（相对路径、仓库与 pydeps
+    之下）；指向宿主其它位置的条目在最小可见下本就不存在，留着
+    只会误导 import 失败的排查。
+    """
+    pydeps = HOME / "life" / "pydeps"
+    try:
+        pydeps.mkdir(parents=True, exist_ok=True)
+    except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了，不是致命错）
+        return None, {}
+    _pp = str(pydeps)
+    _roots = (_pp, str(STACK))
+    _old = os.environ.get("PYTHONPATH") or ""
+    _keep = [e for e in (_old.split(":") if _old else [])
+             if e and e != _pp
+             and (not e.startswith("/")
+                  or any(e == r or e.startswith(r + "/") for r in _roots))]
+    return pydeps, {
+        "PYTHONPATH": ":".join([_pp, *_keep]),
+        # PIP_TARGET 让 `pip install x` 直接落到 pydeps，不用记 --target；
+        # 关掉缓存和版本检查，否则会去写只读的 ~/.cache 而报错。
+        "PIP_TARGET": _pp,
+        "PIP_NO_CACHE_DIR": "1",
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        # Debian/Ubuntu 的 pip 会以 PEP 668（externally-managed-environment）
+        # 拒绝一切安装，**哪怕已经设了 PIP_TARGET**。而 PIP_TARGET 指向的
+        # 是我们自己的 `~/life/pydeps`，根本没碰系统 site-packages——
+        # 这个检查在这里保护的是"别改系统 python"，而我们要改的不是它。
+        # 不放开的话，提示词写着"可以 pip install"、沙箱也挂好了可写目录，
+        # 实际一条都装不进去（实测 2026-11-02 14:5x）。
+        "PIP_BREAK_SYSTEM_PACKAGES": "1",
+    }
 
 
 def agent_session(prompt: str, *, role: str, model: str = "",
@@ -1080,8 +1132,9 @@ def agent_session(prompt: str, *, role: str, model: str = "",
                   workdir: Path | None = None) -> tuple[str, int]:
     """起一个**带工具**的会话，返回 (输出, rc)。rc<0 表示没跑起来。
 
-    沙箱和实现者那条一样（`--ro-bind /` + overlay），差别只在多挂一个可写
-    目录、以及用 `--tmpfs` 遮掉不该看的路径。
+    沙箱和实现者那条一样（默认拒绝最小可见 + 显式 overlay，见
+    `sandbox.wrap_overlay_session`），差别只在多挂一个可写目录、
+    以及遮掉不该看的路径（attempts、密钥分区、其它 profile）。
 
     `timeout` **不是存活判据**，只是显式运维上限（默认 0 = 不设）。
     正常结束 / 卡死由 `liveness.wait_session` 读会话账本判定。
@@ -1113,8 +1166,9 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     hermes = str(HOME / ".local" / "bin" / "hermes")
     # **盲审不能和实现者共用一个 profile。**
     # 实现者用 `life` profile，`state.db` 里存着完整执行会话；审计带工具后
-    # 如果也绑 `profiles/life`，它可以直接读那个库，`attempts/` 的 tmpfs
-    # 就白遮了。审计改用 worker profile（任务线执行者用的那个），它看不到
+    # 如果也绑 `profiles/life`，它可以直接读那个库，`attempts/` 不挂载
+    # 就白遮了（其它 profile 另由 _session_hide 在树内遮掉）。
+    # 审计改用 worker profile（任务线执行者用的那个），它看不到
     # life 实现者的历史；每条审计都是 `-z` 新会话，也不续审计自己的历史。
     profile = ("worker" if role == "audit"
                else str(cfg().get("implementer_profile") or "life"))
@@ -1129,7 +1183,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     #
     # 实测 2026-11-02 15:28：探索者第一版报告开头写「`ls scripts/` 报 No such
     # file，`tests/` 也不存在，`flow-check.py` 在全盘找不到」——它说的是真话，
-    # 因为 cwd 被设成了 `~/life/notes`。仓库是 `--ro-bind` 挂着的，绝对路径能读，
+    # 因为 cwd 被设成了 `~/life/notes`。仓库是显式 overlay 挂着的，绝对路径能读，
     # 但相对路径全废。**给了工具却给错工作目录，等于工具没用。**
     # 可写目录靠 `--bind` 单独挂，不靠 cwd。
     wd = workdir or STACK
@@ -1138,48 +1192,26 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     except OSError:
         wd = LIFE
 
-    if not cfg().get("sandbox", True) or not BWRAP:
-        argv = inner
-    else:
-        pydeps = HOME / "life" / "pydeps"
-        try:
-            pydeps.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pydeps = None
-        argv = [
-            BWRAP,
-            "--ro-bind", "/", "/",
-            "--dev", "/dev", "--proc", "/proc",
-            "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
-            "--overlay-src", str(HOME / ".hermes"),
-            "--tmp-overlay", str(HOME / ".hermes"),
-            # 会话库要真的落盘：`~/.hermes` 整体是 overlay（退出即丢），
-            # 只把 profiles/<name> 这一个子目录 bind 成真实可写。
-            # 顺序必须在 `~/.hermes` 的 overlay **之后**，否则会被它盖掉。
-            *_profile_bind(profile),
-            "--overlay-src", str(STACK), "--tmp-overlay", str(STACK),
-            "--tmpfs", "/tmp",
-            "--unshare-pid", "--new-session", "--die-with-parent",
-            "--chdir", str(wd),
-        ]
-        for h in hide:
-            # 遮掉：换成空 tmpfs，路径还在但里面什么都没有
-            argv += ["--tmpfs", str(h)]
-        if target is not None:
-            argv += ["--bind", str(target), str(target)]
-        if pydeps is not None:
-            _pp = str(pydeps)
-            _old = os.environ.get("PYTHONPATH") or ""
-            argv += [
-                "--bind", _pp, _pp,
-                "--setenv", "PYTHONPATH", _pp + (":" + _old if _old else ""),
-                "--setenv", "PIP_TARGET", _pp,
-                "--setenv", "PIP_NO_CACHE_DIR", "1",
-                "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
-                "--setenv", "PIP_BREAK_SYSTEM_PACKAGES", "1",
-            ]
-        argv += SANDBOX.secret_mask_args()
-        argv += inner
+    pydeps, sandbox_env = _pydeps_env()
+    writable_paths = tuple(
+        p for p in (_profile_dir(profile), target, pydeps) if p is not None)
+    # 角色要读的宿主路径显式点名只读挂入，不再靠全盘只读顺带可见：
+    # 探索者读归档与 needs-human，提案者读 attempts 历史；盲审审计
+    # 恰恰相反，attempts 不挂载（沙箱里不存在，见 ROLE_SESSIONS）。
+    _role_read = {"explore": (LIFE / "archive", NEEDS_HUMAN),
+                  "propose": (ATTEMPTS,)}.get(role, ())
+    read_only = tuple(p for p in _role_read if p.exists())
+    argv, note = SANDBOX.wrap_overlay_session(
+        inner, wd=wd,
+        overlay_paths=(HERMES, STACK),
+        read_only_paths=read_only,
+        writable_paths=writable_paths,
+        hide_paths=(*hide, *_session_hide(profile)),
+        env=sandbox_env,
+        enabled=bool(cfg().get("sandbox", True)),
+        label=f"life-{role}")
+    if "降级" in note or "未隔离" in note:
+        print(f"            ! {role} 会话沙箱{note}")
     t_start = time.time()
     try:
         rc, out = LIVE.wait_session(
@@ -1207,7 +1239,7 @@ def explore_report(aid: str = "") -> str:
     让它带着工具把"我看了什么、为什么这些都不能做、下一步该动哪块"写成
     一份人可读的报告，比睡 30 分钟有价值。
 
-    边界：只写 `~/life/notes/`，不动仓库（`--ro-bind` + overlay）。
+    边界：只写 `~/life/notes/`，不动仓库（最小可见 + 仓库 overlay）。
     频率由 `explore_note_hours` 控制（默认 6 小时一次），否则每个空转轮次
     都会写一份，把额度烧在"总结自己没事做"上。
     """
@@ -1569,7 +1601,7 @@ def implement(proposal: dict, aid: str) -> dict:
 # ── 4. audit（盲审）───────────────────────────────────────────
 AUDIT_SYS = (
     "你是一名独立审计员。你没有看到提案者的推理过程，也没有看到实现者的对话记录；"
-    "`attempts/` 目录被**物理遮掉**（你不是靠自律不看）——这是刻意的，避免被说服。"
+    "`attempts/` 目录**不在沙箱里**（你不是靠自律不看）——这是刻意的，避免被说服。"
     "2026-11-02 起你有 file/terminal 工具：可以读仓库核对事实，"
     "但仍**必须只依据产物与验证证据判断**，不许去翻提案/实现过程，"
     "也不得以「我无法访问文件系统」为由驳回。"
@@ -1976,7 +2008,7 @@ def audit(aid: str) -> dict:
         _why = ""
         for cand in (_pick["candidates"] or [{"model": _aud, "provider": ""}])[:2]:
             _m = str(cand.get("model") or _aud)
-            # **裁判也能用工具**，但只读、且 `attempts/` 被 `--tmpfs` 遮掉。
+            # **裁判也能用工具**，但只读、且 `attempts/` 不挂进沙箱。
             #
             # 盲审要挡的是"看见提案者/实现者的推理过程"，不是"看见仓库"。
             # 反过来，能读文件它才能核对"这个函数到底存不存在"——
@@ -3352,7 +3384,6 @@ def seen_problems(limit: int = 40) -> list[str]:
 
 
 # ── 主流程 ────────────────────────────────────────────────────
-BWRAP = shutil.which("bwrap")
 USER_ACTIVITY = STACK / "scripts" / "user-activity.py"
 
 
@@ -3414,15 +3445,18 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
     agent 应该怎么操作，不是它**能够**操作什么。它有 terminal 工具，
     技术上可以改 config.yaml、删 state、改 systemd 单元。
 
-    方案：bubblewrap 的 overlay。
-      --ro-bind / /            整个根只读
+    方案：bubblewrap 默认拒绝最小可见 + overlay（`wrap_overlay_session`）。
+      tmpfs 根 + 系统必需 + 工具链闭包
+                               没点名的宿主路径不存在（~/.ssh、其它项目）
       --overlay-src X --tmp-overlay X
                                ~/.hermes 和仓库"看起来可写"，但写入进临时层，
-                               进程退出即消失——真实文件一个字节都不会变
-      --bind <attempt> <attempt>  只有这次尝试的目录是真的可写
+                               进程退出即消失——真实文件一个字节都不会变；
+                               树内密钥分区与其它 profile 被遮掉
+      --bind <attempt> <attempt>  只有这次尝试的目录（与 profile 会话库、
+                               pydeps）是真的可写
 
-    实测：沙箱内能成功 append config.yaml（假象），退出后真实文件 md5 不变。
-    没装 bwrap 时降级为不隔离，并在日志里明确警告。
+    没装 bwrap / 沙箱被关 / overlay 不受支持时明确降级（日志警告 +
+    obslog 事件），绝不静默回退全盘只读。
     """
     hermes = str(HOME / ".local" / "bin" / "hermes")
     inner = [hermes, "--profile", profile]
@@ -3438,65 +3472,30 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
     if model:
         inner += ["-m", model]
 
-    if not cfg().get("sandbox", True) or not BWRAP:
-        if not BWRAP:
-            print("            ! 未找到 bwrap，实现者**未隔离**（安装 bubblewrap 可启用）")
-        return inner
-
-    # **pip 的可写点。** 这条路径（实现者）原来没有它——`sandbox.wrap` 那份
-    # 加了，但实现者用的是这个函数里另写的一份 bwrap 参数。于是提示词说
-    # "可以 pip install"，实际 `~` 只读、连 target 都建不出来。
-    # 用户 2026-11-02 追问"为什么 pip 还没有权限"，指的就是这个。
-    pydeps = HOME / "life" / "pydeps"
-    try:
-        pydeps.mkdir(parents=True, exist_ok=True)
-    except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了，不是致命错）
-        pydeps = None
-
-    cmd = [
-        BWRAP,
-        "--ro-bind", "/", "/",
-        "--dev", "/dev", "--proc", "/proc",
-        "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
-        "--overlay-src", str(HOME / ".hermes"), "--tmp-overlay", str(HOME / ".hermes"),
-        # 实现者的**会话库**要持久：否则每一轮实现都在新会话里重新 prime，
-        # 记忆断掉、成本变高。只 bind profile 子目录，配置仍是 overlay。
-        *_profile_bind(profile),
-        "--overlay-src", str(STACK), "--tmp-overlay", str(STACK),
-        "--bind", str(workdir), str(workdir),
-        "--tmpfs", "/tmp",
-        "--unshare-pid", "--new-session", "--die-with-parent",
-        # **cwd 必须是 `artifact/`，不是 attempt 目录。**
-        #
-        # 提示词里写的是"当前工作目录：<attempt>/artifact"，而这里原来
-        # `--chdir` 到 attempt 目录——两处不一致。实测 2026-11-02 05:51：
-        # 实现者按提示词在"当前目录"建了 `tests/test-gen-gc.py`，实际落到了
-        # `<attempt>/tests/`，而收集产物只看 `<attempt>/artifact/`，
-        # 于是 `rc=0 产物=[] 自测=有` —— 活干完了，被判成"没有产出"。
-        # 说法和实际必须一致，否则模型再听话也没用。
-        "--chdir", str(workdir / "artifact"),
-    ]
-    cmd += SANDBOX.secret_mask_args()
-    if pydeps is not None:
-        _pp = str(pydeps)
-        _old = os.environ.get("PYTHONPATH") or ""
-        cmd += [
-            "--bind", _pp, _pp,
-            "--setenv", "PYTHONPATH", _pp + (":" + _old if _old else ""),
-            # PIP_TARGET 让 `pip install x` 直接落到 pydeps（不用记 --target）；
-            # 关掉缓存，否则会去写只读的 ~/.cache 而报错。
-            "--setenv", "PIP_TARGET", _pp,
-            "--setenv", "PIP_NO_CACHE_DIR", "1",
-            "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
-            # Debian/Ubuntu 的 pip 会以 PEP 668（externally-managed-environment）
-            # 拒绝一切安装，**哪怕已经设了 PIP_TARGET**。而 PIP_TARGET 指向的
-            # 是我们自己的 `~/life/pydeps`，根本没碰系统 site-packages——
-            # 这个检查在这里保护的是"别改系统 python"，而我们要改的不是它。
-            # 不放开的话，提示词写着"可以 pip install"、沙箱也挂好了可写目录，
-            # 实际一条都装不进去（实测 2026-11-02 14:5x）。
-            "--setenv", "PIP_BREAK_SYSTEM_PACKAGES", "1",
-        ]
-    return cmd + inner
+    # **pip 的可写点**与实现者会话共用 `_pydeps_env` 一份（用户
+    # 2026-11-02 追问"为什么 pip 还没有权限"——原来这条路径另写一份
+    # bwrap 参数、漏了 pydeps；现在两条路径同一包装，不再各写一份）。
+    pydeps, sandbox_env = _pydeps_env()
+    writable_paths = tuple(
+        p for p in (_profile_dir(profile), workdir, pydeps)
+        if p is not None)
+    # **cwd 必须是 `artifact/`，不是 attempt 目录。**提示词里写的是
+    # "当前工作目录：<attempt>/artifact"，而这里原来 `--chdir` 到
+    # attempt 目录——实测 2026-11-02 05:51 实现者按提示词建了
+    # `tests/test-gen-gc.py`，实际落到 `<attempt>/tests/`，收集产物
+    # 只看 `<attempt>/artifact/`，于是"活干完了被判没产出"。
+    # 说法和实际必须一致，否则模型再听话也没用。
+    cmd, note = SANDBOX.wrap_overlay_session(
+        inner, wd=workdir / "artifact",
+        overlay_paths=(HERMES, STACK),
+        writable_paths=writable_paths,
+        hide_paths=_session_hide(profile),
+        env=sandbox_env,
+        enabled=bool(cfg().get("sandbox", True)),
+        label="life-implementer")
+    if "降级" in note or "未隔离" in note:
+        print(f"            ! 实现者沙箱{note}（安装 bubblewrap 可启用隔离）")
+    return cmd
 
 
 def user_busy() -> tuple[bool, str]:

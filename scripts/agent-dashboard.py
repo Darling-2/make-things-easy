@@ -67,7 +67,19 @@ TASKS = AUTONOMOUS / "tasks"
 BRIDGE_LOG = AUTONOMOUS / "logs" / "agent-bridge.log"
 RSI_STATE = AUTONOMOUS / "rsi-state.json"
 RSI_COUNTER = AUTONOMOUS / "rsi-event-counter.json"
-DASH_HTML = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
+DASH_DIR = Path(__file__).resolve().parent.parent / "dashboard"
+
+# 页面路由的唯一事实源（dashboard 收敛）：**一个入口** /console（控制台，
+# manifest / 登录跳转 / `agent-stack dash` 打印的地址都指它），/flow 与 /obs
+# 是从控制台导航可达的命名子视图（功能与控制台不重叠：消息拓扑+活动流、
+# 观测台+限额抽屉，且 dash-shot.py 依赖 obs.html 文件与 /flow 路由）。
+# 旧路径一律 302 到规范路由并保留查询串；无任何引用的拼写别名 /consolea
+# 已退役（404），不再当入口维护。
+PAGE_ROUTES = {"/console": "console.html", "/flow": "flow.html",
+               "/obs": "obs.html"}
+LEGACY_REDIRECTS = {"/": "/console", "/index.html": "/console",
+                    "/console.html": "/console", "/flow.html": "/flow",
+                    "/obs.html": "/obs"}
 
 SERVICES = [
     "hermes-gateway", "hermes-dashboard",
@@ -1267,18 +1279,43 @@ class Handler(BaseHTTPRequestHandler):
                                        ensure_ascii=False).encode(),
                        "application/json; charset=utf-8")
 
+    def _redirect_page(self, dest: str, query: list, *,
+                       set_cookie: bool) -> None:
+        """302 到规范页面路由：保留深链查询键；种 cookie 时摘掉 t。"""
+        q = [(k, v) for k, v in query if k != "t"] if set_cookie else query
+        if q:
+            dest += "?" + urllib.parse.urlencode(q)
+        extra = [("Location", dest)]
+        if set_cookie:
+            extra.append(("Set-Cookie",
+                          f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; "
+                          "SameSite=Strict; Max-Age=2592000"))
+        self._send(302, b"", "text/plain", extra)
+
     def _get(self) -> None:
         if not self._network_ok():
             self._send(403, b"forbidden: only loopback / private networks", "text/plain")
+            return
+        page = self.path.split("?")[0]
+        query = urllib.parse.parse_qsl(
+            urllib.parse.urlparse(self.path).query, keep_blank_values=True)
+        # 不能拿 `"t=" in self.path` 当判断：`project=` 的末尾正好是 `t=`，
+        # 带 project 的深链会被误判成令牌请求。按查询键名精确判断。
+        has_token_param = any(k == "t" for k, _ in query)
+        # 旧路径 → 规范路由（LEGACY_REDIRECTS）：重定向本身不吐数据，
+        # 鉴权在落点页面再判；带对令牌时顺手种 cookie 并摘掉 t，
+        # 否则查询串原样保留（含 demo/tab/topic 等深链键）。
+        if page in LEGACY_REDIRECTS:
+            self._redirect_page(LEGACY_REDIRECTS[page], query,
+                                set_cookie=bool(DASH_TOKEN)
+                                and self._token_ok())
             return
         if DASH_TOKEN and not self._token_ok():
             # v6.5.4：HTML 页面给出**可用的入口**而不是光秃秃的 401——
             # 其他设备打开网址直接输口令即可进入（登录页自校验+种 cookie，
             # 限速 10 次/5 分钟/IP，常数时间比较）。API 路径保持 401 明文，
             # 采集器/脚本按协议拿令牌。
-            page = self.path.split("?")[0]
-            if page in ("/", "", "/console", "/console.html", "/consolea",
-                        "/flow", "/flow.html", "/obs", "/obs.html"):
+            if page in PAGE_ROUTES:
                 self._send(200, LOGIN_PAGE_HTML.encode("utf-8"),
                            "text/html; charset=utf-8")
                 return
@@ -1286,31 +1323,11 @@ class Handler(BaseHTTPRequestHandler):
                            "（POST /api/console/login 或 ?t=）".encode(),
                        "text/plain; charset=utf-8")
             return
-        # 首次用 ?t= 打开页面：种 cookie，之后就不用在 URL 里带令牌了。
-        # 只对 HTML 页面做跳转——API 带 ?t= 时应直接返回数据，
-        # 否则 `curl /api/state?t=xxx` 会拿到一个 302 而不是 JSON。
-        page = self.path.split("?")[0]
-        _q_all = urllib.parse.parse_qsl(
-            urllib.parse.urlparse(self.path).query, keep_blank_values=True)
-        # 不能拿 `"t=" in self.path` 当判断：`project=` 的末尾正好是 `t=`，
-        # 带 project 的深链会被误判成令牌请求，然后摘掉不存在的 t 再跳回原
-        # URL，浏览器直接 ERR_TOO_MANY_REDIRECTS。按查询键名精确判断。
-        _has_token = any(k == "t" for k, _ in _q_all)
-        if DASH_TOKEN and _has_token and page in ("/", "",
-                                                  "/flow", "/flow.html",
-                                                  "/obs", "/obs.html",
-                                                  "/console", "/console.html", "/consolea"):
-            # 跳回**用户请求的那一页**，不要一律跳首页——否则 `/flow?t=xxx`
-            # 会把人送回旧看板。令牌参数要摘掉，但其余查询键（tab/theme/topic）
-            # 必须原样保留：控制台的深链靠它们定位视图，不能因为一次种 cookie
-            # 的跳转就退回总览。
-            _q = [(k, v) for k, v in _q_all if k != "t"]
-            _dest = "/" if page in ("/", "", "/index.html") else page
-            if _q:
-                _dest += "?" + urllib.parse.urlencode(_q)
-            self._send(302, b"", "text/plain",
-                       [("Location", _dest),
-                        ("Set-Cookie", f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
+        # 首次用 ?t= 打开规范页面：种 cookie 并跳回同一页（摘 t、留深链键），
+        # 之后 URL 里不用带令牌。只对 HTML 页面做——API 带 ?t= 直接返回数据，
+        # 否则 `curl /api/state?t=xxx` 会拿到 302 而不是 JSON。
+        if DASH_TOKEN and has_token_param and page in PAGE_ROUTES:
+            self._redirect_page(page, query, set_cookie=True)
             return
         if page == "/api/limits":
             body = json.dumps(_limits_payload(), ensure_ascii=False).encode()
@@ -1327,26 +1344,23 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(OBS.obs_snapshot(), ensure_ascii=False).encode()
             self._send(200, body, "application/json; charset=utf-8",
                        [("ETag", etag)] if etag else None)
-        elif page == "/base.css":
-            # 三页共用的设计系统单独一条路由：样式分叉的后果是"同一个状态
-            # 三种颜色"，那比样式丑更糟。只按名字取这一个文件，不给目录遍历。
-            f = DASH_HTML.parent / "base.css"
-            self._send_static(f, "text/css; charset=utf-8", ASSET_CACHE)
+        elif page in PAGE_ROUTES:
+            # 唯一入口 /console + 子视图 /flow、/obs（见 PAGE_ROUTES）。
+            # 用 page（已剥查询串）判断：?tab=/?demo= 深链也必须命中。
+            self._send_static(DASH_DIR / PAGE_ROUTES[page],
+                              "text/html; charset=utf-8", HTML_CACHE)
         elif page in ("/vendor/light-ui/light-ui.js",
                       "/vendor/light-ui/running-border.css"):
             name = page.rsplit("/", 1)[-1]
-            f = DASH_HTML.parent / "vendor" / "light-ui" / name
+            f = DASH_DIR / "vendor" / "light-ui" / name
             ctype = ("text/javascript; charset=utf-8" if name.endswith(".js")
                      else "text/css; charset=utf-8")
             self._send_static(f, ctype, ASSET_CACHE)
-        elif page in ("/obs", "/obs.html"):
-            f = DASH_HTML.parent / "obs.html"
-            self._send_static(f, "text/html; charset=utf-8", HTML_CACHE)
         elif page in ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png"):
-            # PWA 资产（v6.5.4）：手机"添加到主屏幕"用。同 base.css 的
-            # 安全取法：只按名字取这几个文件，不给目录遍历。
+            # PWA 资产（v6.5.4）：手机"添加到主屏幕"用。只按名字取这
+            # 几个文件，不给目录遍历。
             name = page.rsplit("/", 1)[-1]
-            f = DASH_HTML.parent / name
+            f = DASH_DIR / name
             ctype = ("application/manifest+json; charset=utf-8"
                      if name.endswith(".webmanifest") else "image/png")
             self._send_static(f, ctype, ASSET_CACHE)
@@ -1580,9 +1594,6 @@ class Handler(BaseHTTPRequestHandler):
             body = self._api_body(page, lambda: json.dumps(
                 CONSOLE.settings(), ensure_ascii=False).encode())
             self._send(200, body, "application/json; charset=utf-8")
-        elif page in ("/console", "/console.html", "/consolea"):
-            f = DASH_HTML.parent / "console.html"
-            self._send_static(f, "text/html; charset=utf-8", HTML_CACHE)
         elif self.path.startswith("/api/activity"):
             # "哪个 agent 干了什么、内容是什么"——会话库 messages 表里的原始动作。
             # 逻辑在 agent_stack.apps.activity（同一份数据也给 CLI 和 Telegram 用）。
@@ -1600,24 +1611,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/flow"):
             body = json.dumps(flow_snapshot(), ensure_ascii=False).encode()
             self._send(200, body, "application/json; charset=utf-8")
-        elif page in ("/flow", "/flow.html"):
-            f = DASH_HTML.parent / "flow.html"
-            self._send_static(f, "text/html; charset=utf-8", HTML_CACHE)
         elif self.path.startswith("/api/state"):
             body = json.dumps(snapshot(), ensure_ascii=False).encode()
             self._send(200, body, "application/json; charset=utf-8")
-        elif page in ("/", "/index.html"):
-            # 首页 = 观测台。旧看板还在 /flow，不删——它上面的"活动流"面板
-            # 是新加的，两张页面各有所长，链接互通。
-            # 首页 = **控制台 v4**（总览/主题/架构/设置/事件）。观测台还在
-            # /obs、旧看板在 /flow：它们回答"每个 agent 此刻在干什么"，
-            # 控制台回答"整个系统什么状态、我要改哪里"。日常入口给控制台。
-            # 用 page（已剥掉查询串）判断：带 ?tab=/theme= 的深链也必须命中，
-            # 不能因为 URL 里有查询参数就掉到 404。
-            con = DASH_HTML.parent / "console.html"
-            obs = DASH_HTML.parent / "obs.html"
-            f = con if con.is_file() else (obs if obs.is_file() else DASH_HTML)
-            self._send_static(f, "text/html; charset=utf-8", HTML_CACHE)
         else:
             self._send(404, b"not found", "text/plain")
 

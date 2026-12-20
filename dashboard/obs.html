@@ -99,6 +99,7 @@
   .btn:hover { color: var(--text); border-color: #354963; }
   .btn.on { color: var(--accent); border-color: #2f5968; background: #10242a; }
   .btn[hidden] { display: none; }
+  a.btn { text-decoration: none; }
   .chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .chip {
     display: inline-flex; align-items: center; gap: 4px;
@@ -426,6 +427,7 @@
     </div>
     <div class="spacer"></div>
     <div class="controls">
+      <a class="btn" href="/console" title="返回控制台（唯一入口）">← 控制台</a>
       <button id="btn-limits" class="btn" type="button" title="限额面板：一天几次 / 冷却 / 并发 / 思考深度，改完下一轮生效">限额</button>
       <button id="btn-tree" class="btn" type="button" title="显示/收起工作树面板">工作树</button>
       <button id="btn-focus" class="btn" type="button" title="只显示选中 job 的树">聚焦</button>

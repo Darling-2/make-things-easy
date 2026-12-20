@@ -513,8 +513,38 @@ try:
     codecss, _hc, _bc = req(f"/vendor/light-ui/running-border.css?t={TOKEN}")
     check("vendor running-border.css 可加载", codecss == 200, str(codecss))
 
-    checker, _hroot, _broot = req("/", {"Cookie": f"dash_token={TOKEN}"})
-    check("/ 兼容", checker == 200, str(checker))
+    # dashboard 收敛：/console 是唯一入口，旧路径 302 到规范路由并保留
+    # 深链查询键；带对令牌的旧路径顺手种 cookie 并摘掉 t。
+    _ck = {"Cookie": f"dash_token={TOKEN}"}
+    for _old, _dest in (("/", "/console"), ("/index.html", "/console"),
+                        ("/console.html", "/console"),
+                        ("/flow.html", "/flow"), ("/obs.html", "/obs")):
+        _c, _h, _b = req(_old, _ck)
+        check(f"旧路径 {_old} → 302 {_dest}",
+              _c == 302 and _h.get("Location") == _dest,
+              f"{_c} {_h.get('Location')}")
+    _c, _h, _b = req("/?tab=logic&topic=x", _ck)
+    check("旧路径重定向保留深链查询键",
+          _c == 302 and _h.get("Location") == "/console?tab=logic&topic=x",
+          f"{_c} {_h.get('Location')}")
+    _c, _h, _b = req(f"/obs.html?demo=1&t={TOKEN}")
+    check("旧路径带令牌 → 种 cookie、摘 t、留 demo",
+          _c == 302 and _h.get("Location") == "/obs?demo=1"
+          and f"dash_token={TOKEN}" in (_h.get("Set-Cookie") or ""),
+          f"{_c} {_h.get('Location')}")
+    _c, _h, _b = req("/console.html")
+    check("无令牌旧路径先重定向（落点再给登录页）",
+          _c == 302 and _h.get("Location") == "/console",
+          f"{_c} {_h.get('Location')}")
+    _c, _h, _b = req("/console")
+    check("无令牌 /console 给登录页", _c == 200
+          and "DASH_TOKEN" in _b.decode("utf-8", "replace"), str(_c))
+    _c, _h, _b = req("/consolea", _ck)
+    check("/consolea 已退役 → 404", _c == 404, str(_c))
+    _c, _h, _b = req("/base.css", _ck)
+    check("/base.css 已删除 → 404", _c == 404, str(_c))
+    checker, _hroot, _broot = req("/console", _ck)
+    check("/console 唯一入口 200", checker == 200, str(checker))
     check("HTML 带 CSP 与点击劫持防护",
           "default-src 'self'" in (_hroot.get("Content-Security-Policy") or "")
           and "frame-ancestors 'none'" in (_hroot.get("Content-Security-Policy") or "")
@@ -522,13 +552,21 @@ try:
           and _hroot.get("X-Content-Type-Options") == "nosniff",
           str(_hroot))
     etag = _hroot.get("ETag")
-    code304, h304, body304 = req("/", {"Cookie": f"dash_token={TOKEN}",
-                                       "If-None-Match": etag or ""})
+    code304, h304, body304 = req("/console", {**_ck,
+                                              "If-None-Match": etag or ""})
     check("HTML 条件缓存返回 304", code304 == 304 and body304 == b""
           and h304.get("ETag") == etag
           and h304.get("Cache-Control") == "private,no-cache", str((code304, h304)))
-    codeflow, _hf, _bf = req("/flow", {"Cookie": f"dash_token={TOKEN}"})
-    check("/flow 兼容", codeflow == 200, str(codeflow))
+    codeflow, _hf, _bflow = req("/flow", _ck)
+    check("/flow 子视图 200", codeflow == 200, str(codeflow))
+    codeobs, _ho, _bobs = req("/obs", _ck)
+    check("/obs 子视图 200", codeobs == 200, str(codeobs))
+    check("控制台导航可达子视图",
+          'href="/flow"' in _broot.decode("utf-8", "replace")
+          and 'href="/obs"' in _broot.decode("utf-8", "replace"))
+    check("子视图可返回唯一入口",
+          'href="/console"' in _bflow.decode("utf-8", "replace")
+          and 'href="/console"' in _bobs.decode("utf-8", "replace"))
     codestate, _hs, _bs = req(f"/api/state?t={TOKEN}")
     check("/api/state 兼容", codestate == 200, str(codestate))
     c413, _h413, _b413 = post(f"/api/console/action?t={TOKEN}", b"x" * 70000)
@@ -648,6 +686,13 @@ check("200 HTML 不伪装成模型网关存活", all(not row["up"] and row["mode
 html_path = ROOT / "dashboard" / "obs.html"
 html = html_path.read_text(encoding="utf-8")
 check("obs.html 存在", html_path.is_file())
+check("base.css 死文件已删", not (ROOT / "dashboard" / "base.css").exists())
+check("PAGE_ROUTES 文件齐全且为唯一页面表",
+      set(DASH.PAGE_ROUTES) == {"/console", "/flow", "/obs"}
+      and all((DASH.DASH_DIR / f).is_file()
+              for f in DASH.PAGE_ROUTES.values())
+      and set(DASH.LEGACY_REDIRECTS.values()) <= set(DASH.PAGE_ROUTES)
+      and not (set(DASH.LEGACY_REDIRECTS) & set(DASH.PAGE_ROUTES)))
 check("禁止把数据拼进 innerHTML", "innerHTML" not in html)
 check("引用 light-ui.js", "/vendor/light-ui/light-ui.js" in html)
 check("引用 running-border.css", "/vendor/light-ui/running-border.css" in html)

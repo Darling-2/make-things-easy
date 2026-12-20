@@ -13,6 +13,14 @@ agent、只给了一个模型 API，就用这里的默认 agent：系统把角�
     files  read_file / write_file / list_dir，路径限制在 cwd 内
     full   files + run_command（命令带超时，输出截断）
 
+`run_command` 不是裸 shell：命令经 `runtime.sandbox.wrap` 包裹——
+默认拒绝最小可见（tmpfs 根 + 系统必需 + Python 前缀，workspace
+可写、`.git` 只读、pydeps 可写），默认不联网；执行走
+`ports/exec`（超时杀进程组 + rlimit 资源限额 + 输出上限）。
+不可沙箱时（没装 bwrap、netns 不可用等）明确降级：obslog
+`sandbox.api_agent.degraded` 事件 + 工具结果里标注「沙箱降级」，
+不假装已隔离；沙箱拒绝（如 workspace 为根目录）则不执行。
+
 默认 agent 不假装自己是完整的外部 agent：它不联网、不装依赖、不越界。
 需要这些能力时，把壳里的 `agent` 指向真正的 agent（CLI / HTTP / 信箱）。
 """
@@ -210,15 +218,36 @@ class ApiAgent:
                 command = str(args.get("command") or "").strip()
                 if not command:
                     return "ERROR: run_command 需要 command"
-                from agent_stack.runtime.sandbox import refuse_reason
-                why = refuse_reason(command)
+                from agent_stack.runtime import sandbox as SANDBOX
+                why = SANDBOX.refuse_reason(command)
                 if why:
                     return f"ERROR: 命令被拒绝：{why}"
+                # 模型给的命令关进默认拒绝最小可见沙箱：只有 workspace
+                # （可写、.git 只读）+ 系统必需 + pydeps 可见，宿主
+                # secret 路径不存在；默认不联网。执行走 ports/exec，
+                # 资源限额（rlimit/超时杀组/输出上限）复用其地基。
+                try:
+                    argv, note = SANDBOX.wrap(
+                        command, Path(req.cwd), writable_wd=True,
+                        allow_network=False)
+                except SANDBOX.SandboxUnavailable as exc:
+                    SANDBOX.emit_degraded(
+                        "sandbox.api_agent.degraded",
+                        [f"run_command 沙箱拒绝执行：{exc}"],
+                        fallback="refused")
+                    return f"ERROR: 沙箱不可用，命令未执行：{exc}"
+                degraded = not note.startswith(
+                    ("bwrap 已隔离", "已在沙箱内")) or "警告" in note
+                if degraded:
+                    SANDBOX.emit_degraded(
+                        "sandbox.api_agent.degraded",
+                        [f"run_command 沙箱降级：{note}"],
+                        fallback="explicit-degraded")
                 from agent_stack.ports import exec as P_EXEC
-                result = P_EXEC.run(command, cwd=req.cwd, timeout=60,
-                                    shell=True)
+                result = P_EXEC.run(argv, cwd=req.cwd, timeout=60)
                 text = (result.all or "")[:MAX_TOOL_OUTPUT]
-                return f"rc={result.rc}\n{text}"
+                label = f"[沙箱降级：{note}]\n" if degraded else ""
+                return f"{label}rc={result.rc}\n{text}"
         except (OSError, ValueError) as exc:
             return f"ERROR: {type(exc).__name__}: {exc}"
         return f"ERROR: 未知工具 {name}"

@@ -31,7 +31,9 @@ import time
 from pathlib import Path
 
 from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
-from agent_stack.agents.drivers.transport import auth_headers, post_json
+from agent_stack.agents.drivers.transport import (
+    TRANSIENT_STATUS, auth_headers, openai_content, post_json)
+from agent_stack.core import token_budget as _TB
 from agent_stack.core.jsonx import extract_json
 from agent_stack.runtime import shutdown as SHUTDOWN
 
@@ -106,7 +108,11 @@ class ApiAgent:
         self.system_prompt = str(opts.get("system_prompt") or "")
         self.timeout_s = max(1, int(opts.get("timeout_s") or 600))
         self.temperature = opts.get("temperature")
-        self.max_tokens = int(opts.get("max_tokens") or 0)
+        # 未配置时用统一档（core.token_budget.API_AGENT_TOKENS）：原来
+        # 不发 max_tokens = 吃供应商默认（常 4096），推理模型 reasoning
+        # 烧完就空/截断，且截断的工具 JSON 被当最终答复。显式配置优先；
+        # 超过小模型上限时重试环会降档（shrink）。
+        self.max_tokens = int(opts.get("max_tokens") or _TB.API_AGENT_TOKENS)
         tools = str(opts.get("tools") or "none").strip().lower()
         self.tools = tools if tools in ("none", "files", "full") else "none"
         self.max_steps = max(1, int(opts.get("max_steps") or 8))
@@ -121,14 +127,16 @@ class ApiAgent:
         self._mcp_errors: list[str] = []
 
     # ── 协议 ────────────────────────────────────────────────
-    def _body(self, req: RunRequest, messages: list[dict]) -> dict:
+    def _body(self, req: RunRequest, messages: list[dict],
+              max_tokens: int | None = None) -> dict:
         model = req.model or self.model
         if self.mode == "openai":
             body = {"model": model, "messages": messages, "stream": False}
             if self.temperature is not None:
                 body["temperature"] = self.temperature
-            if self.max_tokens > 0:
-                body["max_tokens"] = self.max_tokens
+            tokens = self.max_tokens if max_tokens is None else max_tokens
+            if tokens > 0:
+                body["max_tokens"] = tokens
             return body
         return {
             "protocol": PROTOCOL, "role": req.role, "model": model,
@@ -138,22 +146,24 @@ class ApiAgent:
 
     @staticmethod
     def _parse(data: dict) -> tuple[str, int, int, str, str]:
-        """返回 `(content, tin, tout, session_id, error)`。"""
-        if isinstance(data.get("choices"), list):
-            try:
-                message = data["choices"][0]["message"]
-                content = message.get("content")
-                if not isinstance(content, str):
-                    return "", 0, 0, "", "响应缺少 message.content"
-            except (IndexError, KeyError, TypeError):
-                return "", 0, 0, "", "响应缺少 choices[0].message.content"
-        else:
-            content = data.get("output", data.get("stdout",
-                                                   data.get("text", "")))
-            if not isinstance(content, str):
-                return "", 0, 0, "", "响应字段 output 必须是字符串"
+        """返回 `(content, tin, tout, session_id, error)`。
+
+        openai 形状走 transport.openai_content（与 http 驱动、网关同
+        口径）：空串/纯空白/只有 reasoning = EMPTY、finish_reason=
+        length = TRUNCATED，都不是成功——空串原来在这里是 rc=0。
+        envelope 形状的空 output 同理判 EMPTY，不伪装完成。
+        """
         tin, tout = usage_tokens(data)
         sid = str(data.get("id") or data.get("session_id") or "")
+        if isinstance(data.get("choices"), list):
+            content, error = openai_content(data)
+            return content, tin, tout, sid, error
+        content = data.get("output", data.get("stdout",
+                                               data.get("text", "")))
+        if not isinstance(content, str):
+            return "", tin, tout, sid, "响应字段 output 必须是字符串"
+        if not content.strip():
+            return "", tin, tout, sid, "EMPTY: 上游返回空内容"
         return content, tin, tout, sid, ""
 
     def _call_timeout(self, deadline: float) -> int:
@@ -320,6 +330,7 @@ class ApiAgent:
                                        "backend": "api-default-agent"})
             content, tin, tout, call_sid, parse_error = "", 0, 0, "", ""
             status = 0
+            cur_tokens = self.max_tokens
             for _try in range(3):
                 limit = self._call_timeout(deadline)
                 if not limit:
@@ -332,9 +343,27 @@ class ApiAgent:
                         meta={"protocol": PROTOCOL, "backend": "api-default-agent",
                               "tools": self.tools, "steps": step})
                 status, data, error = post_json(
-                    self.endpoint, self._body(req, messages),
+                    self.endpoint, self._body(req, messages, cur_tokens),
                     headers=auth_headers(self.headers, self.api_key_env),
                     timeout=limit)
+                if data is None and _try < 2 \
+                        and deadline - time.time() > 3 and (
+                            status in TRANSIENT_STATUS
+                            or _TB.is_token_limit_error(
+                                f"HTTP {status}: {error}")):
+                    # 瞬态（429/5xx/网络）有界重试；max_tokens 超小模型
+                    # 上限则降档重试。原来两者都是一次判死整轮。
+                    if _TB.is_token_limit_error(f"HTTP {status}: {error}"):
+                        nxt = _TB.shrink(cur_tokens)
+                        if nxt >= cur_tokens:
+                            pass    # 降无可降：落到下面如实报错
+                        else:
+                            cur_tokens = nxt
+                            continue
+                    elif status in TRANSIENT_STATUS:
+                        time.sleep(min(1.5 * (_try + 1),
+                                       (deadline - time.time()) / 4))
+                        continue
                 if data is None:
                     return RunResult(
                         rc=1, out=last, model=req.model or self.model,
@@ -350,9 +379,13 @@ class ApiAgent:
                 sid = call_sid or sid
                 if not parse_error:
                     break
-                if parse_error == "响应缺少 message.content" and _try < 2:
-                    # 免费推理模型偶发只返回 reasoning、content 为空：同一步重试，
-                    # 不把已完成的工具成果整轮判死（否则 explorer 反复从头再来）。
+                if parse_error.startswith(("EMPTY:", "TRUNCATED:")) \
+                        and _try < 2 and deadline - time.time() > 3:
+                    # 推理模型偶发只返回 reasoning / 预算被烧完截断：
+                    # 同一步升档重试（有界），不把已完成的工具成果整轮
+                    # 判死（否则 explorer 反复从头再来），也不把半截
+                    # 工具 JSON 当最终答复。
+                    cur_tokens = _TB.escalate(cur_tokens)
                     time.sleep(1.5)
                     continue
                 break

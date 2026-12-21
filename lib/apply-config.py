@@ -29,7 +29,8 @@ import json
 import sys
 from pathlib import Path
 
-STACK = Path(__file__).resolve().parent.parent
+STACK = Path(os.environ.get("AGENT_STACK_ROOT")
+             or Path(__file__).resolve().parent.parent).expanduser()
 SECTIONS_DIR = STACK / "config" / "sections"
 ENV_FILE = STACK / "config" / "stack.env"
 PRIVATE_ENV_FILE = STACK / "config" / "private" / "secrets.env"

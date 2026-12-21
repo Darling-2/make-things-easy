@@ -32,8 +32,12 @@ _CACHE: dict | None = None
 
 
 def _config_path() -> Path:
-    """config/runtime.json 的位置（仓库根下；测试可 monkeypatch 本函数）。"""
-    return Path(__file__).resolve().parents[3] / "config" / "runtime.json"
+    """config/runtime.json 的位置（测试可 monkeypatch 本函数）。
+
+    唯一推导在 runtime.paths：手写 parents[3] 不认 AGENT_STACK_ROOT，
+    ROOT 指向另一棵树时引擎配置与 config_cli 校验的那份分叉。"""
+    from agent_stack.runtime.paths import config_file
+    return config_file("runtime.json")
 
 
 def config(*, reload: bool = False) -> dict:

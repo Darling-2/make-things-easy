@@ -901,15 +901,16 @@ _PROFILE_CACHE: str | None = None
 def _execution_profile() -> str:
     """栈的会话固定跑在哪个 hermes profile（适配契约的单一事实源）。
 
-    读 `config/hermes-profiles.json`（execution_profile / role_overrides），
+    读 `config/hermes-profiles.json`（本机文件，不入库，样例
+    `config/hermes-profiles.example.json`；execution_profile），
     读不到退回出厂契约 "worker"——**热路径，读一次缓存**。hermes 的 profile
     决定工具集/MCP/会话库，模型由调用方逐次 `-m` 指定，与 profile 无关。
     """
     global _PROFILE_CACHE
     if _PROFILE_CACHE is None:
         try:
-            from pathlib import Path
-            cfg = Path(__file__).resolve().parents[3] / "config" / "hermes-profiles.json"
+            from agent_stack.runtime.paths import config_file
+            cfg = config_file("hermes-profiles.json")
             import json as _json
             d = _json.loads(cfg.read_text(encoding="utf-8"))
             _PROFILE_CACHE = str(d.get("execution_profile") or "worker")

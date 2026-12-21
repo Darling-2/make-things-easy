@@ -21,18 +21,58 @@ from pathlib import Path
 from agent_stack.core import filecache
 from agent_stack.store.jsonio import atomic_json
 
-STACK = Path(__file__).resolve().parents[2]
-LIMITS_FILE = STACK / "config" / "limits.json"
-# 自主循环的兜底副本：面板可读时它被 overlay_life() 覆盖，面板读不到时它就是真值。
-# 所以这里的值必须和面板保持一致，否则"限额面板上关掉的那条限制"会在
-# 一次读不到面板的时候自己回来。见 apply_life()。
-LIFE_CFG = STACK / "config" / "life.json"
-AUDIT_LOG = Path.home() / "life" / "limits-audit.jsonl"
-HERMES = Path.home() / ".hermes"
-HERMES_CFG = HERMES / "config.yaml"
-HERMES_LIFE = HERMES / "profiles" / "life" / "config.yaml"
-HERMES_WORKER = HERMES / "profiles" / "worker" / "config.yaml"
-HERMES_MANAGER = HERMES / "profiles" / "manager" / "config.yaml"
+# 路径唯一推导在 runtime.paths，调用时求值、不在 import 时冻结。
+# 旧版 STACK=parents[2] + Path.home()：不认 AGENT_STACK_ROOT /
+# AGENT_STACK_HOME——bin/agent-stack 注入的 ROOT 指向另一棵树时面板
+# 读写的是源码树那份 limits.json（与 config_cli 校验的那份分叉），
+# 隔离环境（只设 AGENT_STACK_HOME）里审计日志/Hermes 配置还会写进
+# 真 ~/life、~/.hermes。外部显式赋值（测试重绑 LIMITS_FILE 等）即
+# 覆盖：赋值进模块命名空间后内部解析器优先认它，删掉赋值恢复动态。
+from agent_stack.runtime.paths import config_file as _config_file
+from agent_stack.runtime.paths import home as _home
+from agent_stack.runtime.paths import stack_root as _stack_root
+
+
+def _path(name: str) -> Path:
+    """路径常量解析：显式重绑 > runtime.paths 动态推导。"""
+    override = globals().get(name)
+    if override is not None:
+        return Path(override)
+    if name == "STACK":
+        return _stack_root()
+    if name == "LIMITS_FILE":
+        return _config_file("limits.json")
+    # 自主循环的兜底副本：面板可读时它被 overlay_life() 覆盖，面板读不到
+    # 时它就是真值。所以这里的值必须和面板保持一致，否则"限额面板上
+    # 关掉的那条限制"会在一次读不到面板的时候自己回来。见 apply_life()。
+    if name == "LIFE_CFG":
+        return _config_file("life.json")
+    if name == "AUDIT_LOG":
+        return _home() / "life" / "limits-audit.jsonl"
+    hermes = _home() / ".hermes"
+    if name == "HERMES":
+        return hermes
+    if name == "HERMES_CFG":
+        return hermes / "config.yaml"
+    profile = {"HERMES_LIFE": "life", "HERMES_WORKER": "worker",
+               "HERMES_MANAGER": "manager"}.get(name)
+    if profile:
+        return hermes / "profiles" / profile / "config.yaml"
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_PATH_NAMES = ("STACK", "LIMITS_FILE", "LIFE_CFG", "AUDIT_LOG", "HERMES",
+               "HERMES_CFG", "HERMES_LIFE", "HERMES_WORKER", "HERMES_MANAGER")
+
+
+def __getattr__(name: str):
+    if name in _PATH_NAMES:
+        return _path(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_PATH_NAMES))
 
 # 硬地板：防止有人把间隔设成 0 之后闸门退化成忙等。
 # 这些不是「额度」，是「别把自己的日志刷爆」的下界。**单位与字段本身一致**
@@ -1034,7 +1074,7 @@ def _raw_view() -> dict:
     测试里一行 `view["__poison__"]=1` 就把野键写进了 limits.json。
     盘上该有什么，只能由"文件里有什么 + 这次要改什么"决定。
     """
-    raw = filecache.json_view(LIMITS_FILE, None)
+    raw = filecache.json_view(_path("LIMITS_FILE"), None)
     return copy.deepcopy(raw) if isinstance(raw, dict) else {}
 
 
@@ -1051,12 +1091,13 @@ def load() -> dict:
     组合不成套时 raise UnitGateError，违规项全部列出；AGENT_STACK_TEST=1 的
     测试上下文豁免。默认配置（全关/全零）零违规。
     """
-    sig = filecache.signature(LIMITS_FILE)
+    limits_file = _path("LIMITS_FILE")
+    sig = filecache.signature(limits_file)
     if sig is None:
         return copy.deepcopy(SAFE_FALLBACK)
     # 键里带上路径：只按签名会在"两个不同文件恰好同一纳秒、同一字节数"时串台。
     # 概率极低，但串台的后果是读到手艺错的额度上限，不值得省这一点字典空间。
-    key = (str(LIMITS_FILE), sig)
+    key = (str(limits_file), sig)
     hit = _MERGED.get(key)
     if hit is not None:
         return hit
@@ -1228,7 +1269,8 @@ def apply_life() -> dict:
     只改 overlay 映射到的那几个键；其余内容与注释原样保留。
     """
     try:
-        data = json.loads(LIFE_CFG.read_text(encoding="utf-8"))
+        life_cfg = _path("LIFE_CFG")
+        data = json.loads(life_cfg.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("life.json 不是对象")
     except (OSError, ValueError):
@@ -1263,13 +1305,13 @@ def apply_life() -> dict:
             "面板可读时以面板为准（overlay_life / overlay_idle 覆盖），面板读不到时才用这里的值。"
             "改这里不会生效，要改请到网页端限额面板改。面板每次写入都会把这些键刷成当时的面板值，"
             "所以两条路都不会出现「文件写着限额、系统其实不限量」那种假象。")
-        _backup(LIFE_CFG)
-        _atomic_write(data, LIFE_CFG)
+        _backup(life_cfg)
+        _atomic_write(data, life_cfg)
     return {"ok": True, "changed": changed, "keys": len(changed)}
 
 
 def _atomic_write(data: dict, dest: Path | None = None) -> None:
-    dest = dest or LIMITS_FILE
+    dest = dest or _path("LIMITS_FILE")
     data.setdefault("_saved_at", "")
     data["_saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     atomic_json(dest, data, indent=2, trailing_newline=True)
@@ -1277,8 +1319,9 @@ def _atomic_write(data: dict, dest: Path | None = None) -> None:
 
 def _audit(path: str, val, who: str) -> None:
     try:
-        AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with AUDIT_LOG.open("a", encoding="utf-8") as f:
+        audit_log = _path("AUDIT_LOG")
+        audit_log.parent.mkdir(parents=True, exist_ok=True)
+        with audit_log.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                                 "who": who, "path": path, "value": val},
                                ensure_ascii=False) + "\n")
@@ -1512,15 +1555,15 @@ def apply_turns() -> dict:
     _DELEG = [("delegation", "max_iterations", "turns.delegation_max_iterations"),
               ("delegation", "max_concurrent_children", "turns.max_concurrent_children")]
     targets = {
-        HERMES_CFG: [
+        _path("HERMES_CFG"): [
             ("agent", "max_turns", "turns.agent_max_turns"),
             ("code_execution", "max_tool_calls", "turns.code_execution_max_tool_calls"),
             ("delegation", "max_iterations", "turns.delegation_max_iterations"),
             ("delegation", "max_concurrent_children", "turns.max_concurrent_children"),
         ],
-        HERMES_LIFE: [("agent", "max_turns", "turns.life_profile_max_turns"), *_DELEG],
-        HERMES_WORKER: [("agent", "max_turns", "turns.worker_profile_max_turns"), *_DELEG],
-        HERMES_MANAGER: [("agent", "max_turns", "turns.manager_profile_max_turns"), *_DELEG],
+        _path("HERMES_LIFE"): [("agent", "max_turns", "turns.life_profile_max_turns"), *_DELEG],
+        _path("HERMES_WORKER"): [("agent", "max_turns", "turns.worker_profile_max_turns"), *_DELEG],
+        _path("HERMES_MANAGER"): [("agent", "max_turns", "turns.manager_profile_max_turns"), *_DELEG],
     }
     changed: list[dict] = []
     for path, rules in targets.items():

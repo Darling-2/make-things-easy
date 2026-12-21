@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 from pathlib import Path
 
 SCHEMA = "attempt_ledger_v1"
@@ -25,9 +27,16 @@ _FIELDS = (
 def _bounded(value):
     if isinstance(value, str):
         return value[:500]
-    if isinstance(value, (int, float, bool)) or value is None:
+    if isinstance(value, float):
+        # NaN/Infinity 不是合法 JSON 数：写进去账本就成了只有
+        # Python 能读的方言，校准统计也会被 NaN 污染。未知写 None。
+        return value if math.isfinite(value) else None
+    if isinstance(value, (int, bool)) or value is None:
         return value
     return str(value)[:500]
+
+
+_EXTRA_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 
 
 def append_attempt(topic_dir: Path | str, row: dict) -> bool:
@@ -35,6 +44,21 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
         topic = Path(topic_dir)
         topic.mkdir(parents=True, exist_ok=True)
         clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
+        # 未知标量字段有界保留：新校准维度先落账、后接消费者，
+        # 不能因为白名单没更新就静默丢数据。spec 只存哈希（见下），
+        # schema/spec_sha256 是账本自己的键，不许调用方冒充。
+        extra = 0
+        for key, value in row.items():
+            if extra >= 16:
+                break
+            if key in _FIELDS or key in ("spec", "schema", "spec_sha256"):
+                continue
+            if not isinstance(key, str) or not _EXTRA_KEY.match(key):
+                continue
+            if isinstance(value, (dict, list, tuple, set)):
+                continue
+            clean[key] = _bounded(value)
+            extra += 1
         clean["schema"] = SCHEMA
         spec = row.get("spec")
         if spec is not None:

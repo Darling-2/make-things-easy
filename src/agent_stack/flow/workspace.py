@@ -958,16 +958,18 @@ def frozen_patterns(frozen: Path | None = None) -> list[str]:
     是纯函数模块，不该自己去读文件，所以由调用方把清单注入。读法只此一处，
     免得两处解析出的清单形状不一致（少读一个 key 就是一条静默的漏拦）。
     """
+    # 单一事实源：ROOT 指向的树没有 frozen.json 时走下方 fail-closed，
+    # 不再悄悄回退源码树那份（两份清单谁生效取决于文件是否存在，
+    # 正是路径分叉的静默形态）。
     candidates = [Path(frozen)] if frozen else [
         _stack_root() / "config" / "frozen.json",
-        Path(__file__).resolve().parents[3] / "config" / "frozen.json",
     ]
     for p in candidates:
         try:
             patterns = [str(x) for x in
                         (json.loads(p.read_text(encoding="utf-8")) or {})
                         .get("frozen") or []]
-        except (OSError, ValueError):  # noqa: swallow（尝试源码树冻结清单，仍失败则下方 fail-closed）
+        except (OSError, ValueError):  # noqa: swallow（冻结清单读不到则下方 fail-closed）
             continue
         if patterns:
             return patterns

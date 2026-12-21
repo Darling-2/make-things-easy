@@ -71,4 +71,45 @@ def post_json(endpoint: str, payload: dict, *, headers: dict | None = None,
     return status, data, ""
 
 
-__all__ = ["MAX_BODY", "auth_headers", "post_json"]
+def openai_content(data: dict) -> tuple[str, str]:
+    """OpenAI 兼容响应 → `(正文, 错误)`。错误为空串才算拿到正文。
+
+    两个驱动（api_agent / http openai 模式）共用这一道守卫，口径与
+    网关一致（gateways/model/gateway.py 的 EMPTY/TRUNCATED）：
+      · finish_reason=length → `TRUNCATED: ...`（半截正文不放行，
+        截断的工具 JSON 被当最终答复是最危险的伪装）；
+      · content 缺失/None/空串/纯空白/只有 reasoning → `EMPTY: ...`
+        （空串原来在 api_agent 里是 rc=0 成功、None 在 http 里被
+        str() 成 "None" 当正文，都是失败伪装）；
+      · content 是多模态分片列表 → 只拼 text 分片。
+    """
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices \
+            or not isinstance(choices[0], dict):
+        return "", "EMPTY: 响应缺少 choices[0].message.content"
+    choice = choices[0]
+    message = choice.get("message") if isinstance(
+        choice.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text") or "") for part in content
+            if isinstance(part, dict) and part.get("type") in (None, "text"))
+    text = content if isinstance(content, str) else ""
+    finish = str(choice.get("finish_reason") or "").strip().lower()
+    if finish == "length":
+        return "", (f"TRUNCATED: 输出被 max_tokens 截断"
+                    f"（finish_reason=length，正文 {len(text)} 字）")
+    if not text.strip():
+        return "", (f"EMPTY: 上游返回空内容"
+                    f"（finish_reason={finish or '无'}）")
+    return text, ""
+
+
+#: 瞬态 HTTP 状态：模型调用无副作用，有界重试安全。4xx（429 除外）
+#: 是参数/鉴权问题，重试只会再错一次。
+TRANSIENT_STATUS = frozenset({0, 429, 500, 502, 503, 504})
+
+
+__all__ = ["MAX_BODY", "auth_headers", "post_json", "openai_content",
+           "TRANSIENT_STATUS"]

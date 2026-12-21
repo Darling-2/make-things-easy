@@ -19,6 +19,7 @@ import uuid
 from email.utils import parsedate_to_datetime
 
 from . import providers, usage
+from ...core import token_budget as _TB
 
 # 错误用前缀标记而不是抛异常：调用方遍布 pipeline/life/curiosity，
 # 每一处都要 try/except 会把主干逻辑埋掉。约定：返回以 __ERROR__ 开头的
@@ -39,6 +40,17 @@ RATEPLAN_MARK = f"{ERR} RATEPLAN"
 #: "完全杜绝使用付费模型的可能，默认不用，除非特别开启对应供应商的。"
 #: 换人有意义（换一个免费的就能发）→ `_is_down` 判 True。
 PAID_MARK = f"{ERR} PAID_BLOCKED"
+
+#: 空内容标记：HTTP 200 但正文为空（reasoning 烧完 / choices 为空）。
+#: 与 TRUNCATED 分开：空可能是预算被 reasoning 吃光，也可能是模型真给不出。
+EMPTY_MARK = f"{ERR} EMPTY"
+
+#: 截断标记：finish_reason=length，输出被 max_tokens 切断（可能带半截正文）。
+#: 这是**预算问题不是模型故障**：上层先有界升档重试（core.token_budget
+#: .escalate），升无可升才换候选，且不给模型设冷却——把预算不足记成
+#: 模型能力不行，会把一圈健康模型逐个打进冷却。半截正文绝不放行：
+#: 截断的 JSON/裁决被当完整结果往下传，比报错危险得多。
+TRUNCATED_MARK = f"{ERR} TRUNCATED"
 
 # 429/5xx 才判"这个模型现在不能用"；其它 4xx 多半是参数问题。
 # 这条口径从 model-allocator 继承，**不要改**——误杀一个可用模型，
@@ -250,8 +262,24 @@ class _Client:
                     in_tok, out_tok = map(int, values)
             except (KeyError, TypeError, ValueError, OverflowError):
                 print("model response usage unavailable; token quota remains unknown", file=sys.stderr)
-            text = _strip_think((d.get("choices") or [{}])[0]
-                                .get("message", {}).get("content") or "")
+            choices = d.get("choices") if isinstance(d, dict) else None
+            choice = choices[0] if isinstance(choices, list) and choices \
+                and isinstance(choices[0], dict) else {}
+            message = choice.get("message") if isinstance(
+                choice.get("message"), dict) else {}
+            content = message.get("content")
+            if isinstance(content, list):
+                # 多模态分片形状：只拼 text 分片，其余分片不是正文。
+                content = "".join(
+                    str(part.get("text") or "") for part in content
+                    if isinstance(part, dict)
+                    and part.get("type") in (None, "text"))
+            text = _strip_think(content if isinstance(content, str) else "")
+            finish = str(choice.get("finish_reason") or "").strip().lower()
+            if finish == "length" and not allow_empty:
+                return (f"{TRUNCATED_MARK} 输出被 max_tokens={max_tokens} "
+                        f"截断（finish_reason=length，正文 {len(text)} 字）",
+                        in_tok, out_tok)
             if _looks_like_garbage(text):
                 return f"{ERR} BAD_BODY 上游返回了 HTML/垃圾内容：{text[:80]}", in_tok, out_tok
             # 空回复**不是成功**。推理模型会把 token 全花在思考上，正文为空；
@@ -264,7 +292,9 @@ class _Client:
             # `allow_empty` 只给 `health()` 用：max_tokens=4 的 ping 对推理模型
             # 天然是空的，那不是"不能用"——把可用模型误杀的代价是任务白跑一轮。
             if not text.strip() and not allow_empty:
-                return f"{ERR} EMPTY 上游返回空内容", in_tok, out_tok
+                return (f"{EMPTY_MARK} 上游返回空内容"
+                        f"（finish_reason={finish or '无'}，"
+                        f"max_tokens={max_tokens}）", in_tok, out_tok)
             return text, in_tok, out_tok
         except urllib.error.HTTPError as e:
             # 429 带 Retry-After 头时，把它变成错误串里的 `cool=N`：
@@ -350,7 +380,7 @@ class Gateway:
         self.default_timeout = default_timeout
 
     def chat(self, model: str, prompt: str, system: str = "",
-             max_tokens: int = 2000, timeout: int | None = None,
+             max_tokens: int = _TB.TEXT_TOKENS, timeout: int | None = None,
              temperature: float = 0.2, allow_empty: bool = False,
              agent: str = "", kind: str = "chat", probe: bool = False,
              provider: str = "") -> str:
@@ -420,7 +450,7 @@ class Gateway:
         不可用。其它 4xx 多半是"参数不对"（比如 max_tokens 太小），
         不代表模型挂了——误杀一个可用模型，代价是任务白跑。
         """
-        out = self.chat(model, "ping", max_tokens=4, timeout=timeout,
+        out = self.chat(model, "ping", max_tokens=_TB.PROBE_TOKENS, timeout=timeout,
                         allow_empty=True, agent="health", kind="probe",
                         probe=True)
         if not out.startswith(ERR):

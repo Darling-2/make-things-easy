@@ -56,7 +56,7 @@ from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import obslog as OBS
 from agent_stack.ports import process as PPROC
 from agent_stack.ports.state import JsonState
-from agent_stack.runtime.paths import home, life_dir
+from agent_stack.runtime.paths import home, life_dir, stack_root
 from agent_stack.store.topic import TopicStore, now
 
 STATE_NAME = "autonomy.json"
@@ -100,20 +100,9 @@ DEFAULTS = {
 }
 
 
-def _stack() -> Path:
-    """仓库根。**先认 env，再认本文件的位置**。
-
-    只认 `AGENT_STACK_HOME/agent-stack` 是错的：测试、`--once` 手工运行、
-    以及任何把 home 指到临时目录的场景都会得到一个不存在的路径，而
-    "摘要里少一段"不会报错——管理者于是永远看不到模块规模。
-    """
-    env = os.environ.get("AGENT_STACK_ROOT")
-    if env:
-        return Path(env)
-    here = Path(__file__).resolve().parents[3]
-    if (here / "src").is_dir():
-        return here
-    return home() / "agent-stack"
+# 仓库根唯一推导在 runtime.paths（旧版这里复制了一份，源码树标记用
+# src/ 而 paths 用 config/frozen.json，两份判据迟早分叉）。
+_stack = stack_root
 
 
 def _research_cwd() -> Path:

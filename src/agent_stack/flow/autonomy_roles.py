@@ -65,7 +65,24 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         v = raw.get(key) or []
         if isinstance(v, str):
             v = [v]
-        return [str(x).strip()[:width] for x in v if str(x).strip()][:cap]
+        out = []
+        for x in v if isinstance(v, (list, tuple)) else []:
+            if isinstance(x, dict):
+                # dict 条目取文本键，不把 Python repr 当证据存进队列。
+                x = next((x[k] for k in ("url", "path", "text", "evidence",
+                                         "problem", "title")
+                          if str(x.get(k) or "").strip()), "")
+            text = str(x or "").strip()
+            if text:
+                out.append(text[:width])
+            if len(out) >= cap:
+                break
+        return out
+
+    def dicts(key, cap):
+        v = raw.get(key)
+        return [dict(x) for x in v[:cap] if isinstance(x, dict)] \
+            if isinstance(v, list) else []
 
     sources = []
     for s in (raw.get("sources") or [])[:8]:
@@ -75,10 +92,11 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
                 "url": str(s["url"]).strip()[:600],
                 "title": str(s.get("title") or "")[:200],
                 "fetched_at": str(s.get("fetched_at") or "")[:32],
+                "snippet": str(s.get("snippet") or "")[:600],
             })
         elif isinstance(s, str) and s.strip().startswith("http"):
             sources.append({"kind": "web", "url": s.strip()[:600],
-                            "title": "", "fetched_at": ""})
+                            "title": "", "fetched_at": "", "snippet": ""})
     if origin_kind == "external" and not sources:
         return None  # 外部提议无来源 = 不可核对，拒绝入库
     risks = ls("risks")
@@ -102,7 +120,20 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         # 分析器来源：model / deterministic / deterministic-fallback:<因>。
         # 深度对比与保底评估的产出质量不同，检查者必须能区分。
         "analyzer": str(raw.get("analyzer") or "")[:80],
-        "used_at": "",
+        # Finding 形状字段保真：manager 的 Finding.to_dict() 经这里入队，
+        # 以前 alternatives/touched_paths/new_dimensions/producer_model/
+        # extra_proposals/streams 全被丢掉，检查者看不到备选与影响面，
+        # 立项审查也排除不了生产者家族。
+        "alternatives": ls("alternatives"),
+        "touched_paths": ls("touched_paths", cap=16, width=300),
+        "new_dimensions": ls("new_dimensions"),
+        "producer_model": str(raw.get("producer_model") or "")[:120],
+        "created_at": str(raw.get("created_at") or "")[:32],
+        "effort": str(raw.get("effort") or "")[:32],
+        "extra_proposals": dicts("extra_proposals", 2),
+        "streams": dicts("streams", 8),
+        # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
+        "used_at": str(raw.get("used_at") or "")[:32],
     }
 
 

@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ... import config
 from ...ports import JsonState
+from ...core import token_budget as _TB
 from ...ports import filelock as FILELOCK
 
 STORE = JsonState(config.HERMES / "state" / "llm")
@@ -156,7 +157,8 @@ def probe_one(model: str, timeout: int = 25, provider: str = "") -> dict:
 
     t0 = time.monotonic()
     try:
-        out = gateway().chat(model, PROBE_PROMPT, max_tokens=4, timeout=timeout,
+        out = gateway().chat(model, PROBE_PROMPT, max_tokens=_TB.PROBE_TOKENS,
+                             timeout=timeout,
                              allow_empty=True, agent="health", kind="probe",
                              probe=True, provider=provider)
     except Exception as exc:  # noqa: BLE001  # 一个模型探挂不能带走整批

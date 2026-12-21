@@ -31,7 +31,7 @@ from pathlib import Path
 
 from agent_stack import __version__ as _VERSION
 from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import home, life_dir
+from agent_stack.runtime.paths import home, life_dir, stack_root
 from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 
@@ -117,12 +117,7 @@ def _invalidate_cache() -> None:
         _TTL.clear()
 
 
-def _stack() -> Path:
-    env = os.environ.get("AGENT_STACK_ROOT")
-    if env:
-        return Path(env)
-    here = Path(__file__).resolve().parents[3]
-    return here if (here / "src").is_dir() else home() / "agent-stack"
+_stack = stack_root  # 单一事实源：ROOT > 源码树 > <home>/agent-stack
 
 
 def _sh(argv: list[str], timeout: float = 6.0) -> tuple[int, str]:
@@ -304,6 +299,8 @@ def _needs_human(*, limit: int = 12) -> dict:
                     d = json.loads(ln)
                 except ValueError:  # noqa: swallow（写了一半的 JSON 坏行跳过）
                     continue
+                if not isinstance(d, dict):
+                    continue  # 非对象行不是待办，不能让它拖垮第一屏
                 if d.get("resolved"):
                     continue
                 until = str(d.get("snooze_until") or "")
@@ -2448,9 +2445,18 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             return {"ok": True, "phase": back}
 
         if act == "retry":
-            # 网页点击是**人**的明确动作。`intake.retry` 对 quarantined 只认
-            # `by=human`；把 `who=web` 原样传进去会让按钮弹出一句"只能由人
-            # 明确重试"——而那正是人刚刚做的事。渠道留在 note 里，不冒充身份。
+            # 隔离区 topic 的"放回"与 CLI `needs-human recover` 同源：
+            # 走 human_actions.recover（CAS + 审计账本）。以前这里调
+            # intake.retry，而它对 Quad/legacy 一律拒绝——按钮永远失败。
+            # 非隔离 topic 仍走 intake.retry 拿可读的拒绝原因。
+            if store.exists(name) and store.load(name).phase == \
+                    TopicPhase.QUARANTINED.value:
+                from agent_stack.flow import human_actions as HA
+                out = HA.recover(name,
+                                 phase=str(payload.get("phase") or ""),
+                                 who=who or "web", store=store)
+                return {**out, "why": "" if out.get("ok")
+                        else str(out.get("why") or "")}
             ok, why = intake.retry(store, name,
                                    phase=str(payload.get("phase") or ""),
                                    by="human", note=f"web:{who}")
@@ -2484,13 +2490,24 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             return {"ok": True, "phase": TopicPhase.CLOSED.value,
                     "outcome": outcome}
 
-        if act == "nh_do":
-            # 与 CLI `agent-stack needs-human` 同源：按稳定编号（H<序号>-<短码>）
-            # 调 flow.human_actions 的 resolve/snooze/retry，账本与审计口径一致。
+        if act in ("nh_do", "nh_resolve", "nh_snooze"):
+            # 与 CLI `agent-stack needs-human` 同源：全部委托
+            # flow.human_actions（resolve/snooze/retry/recover），
+            # 账本与审计口径一致。旧 nh_resolve/nh_snooze 按 sig 的
+            # 直写双轨已删——它绕过审计、重复 resolve 覆盖收据、
+            # 同 sig 多行全改；现在只是把 sig 当编号别名转发
+            # （human_actions 本就认完整 sig），旧客户端不中断。
             from agent_stack.flow import human_actions as HA
 
-            op = str(payload.get("op") or "").strip()
-            iid = str(payload.get("id") or "").strip()
+            if act == "nh_do":
+                op = str(payload.get("op") or "").strip()
+                iid = str(payload.get("id") or "").strip()
+            else:
+                op = "resolve" if act == "nh_resolve" else "snooze"
+                iid = str(payload.get("sig") or "").strip()
+                if not (8 <= len(iid) <= 40) or not all(
+                        c in "0123456789abcdef" for c in iid):
+                    return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
             if op == "resolve":
                 return HA.resolve(iid, note=str(payload.get("note") or ""),
                                   who=who or "web")
@@ -2501,44 +2518,16 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                     hours = 168
                 return HA.snooze(iid, f"{hours}h", who=who or "web")
             if op == "retry":
-                return HA.retry(iid, who=who or "web")
+                return HA.retry(iid,
+                                phase=str(payload.get("phase") or ""),
+                                who=who or "web", store=store)
+            if op == "recover":
+                # 隔离区一键恢复（Q 编号或 topic 名），与 CLI recover
+                # 对齐；以前控制台没有这个动作，隔离只能去敲 CLI。
+                return HA.recover(iid,
+                                  phase=str(payload.get("phase") or ""),
+                                  who=who or "web", store=store)
             return {"ok": False, "why": f"未知待人工动作：{op!r}"}
-
-        if act in ("nh_resolve", "nh_snooze"):
-            # 待人工清单的处置按钮：resolved=人已处理（收据留档在行内；
-            # 供应链扫描按 sig 全表去重——标记后不重报，除非版本集合再变）；
-            # snooze=认了当前风险挂起一段（到期自动回屏）。sig 是行主键。
-            sig = str(payload.get("sig") or "").strip()
-            if not (8 <= len(sig) <= 40) or not all(
-                    c in "0123456789abcdef" for c in sig):
-                return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
-            from agent_stack.ports import state as _PS
-
-            hit = {"n": 0}
-
-            def _nh_mut(rows):
-                out = []
-                for r in rows:
-                    if str(r.get("sig") or "") == sig:
-                        hit["n"] += 1
-                        if act == "nh_resolve":
-                            r["resolved"] = {
-                                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "by": who,
-                                "note": str(payload.get("note") or "")[:800]}
-                        else:
-                            hours = min(max(int(payload.get("hours") or 24), 1), 168)
-                            r["snooze_until"] = time.strftime(
-                                "%Y-%m-%d %H:%M",
-                                time.localtime(time.time() + hours * 3600))
-                    out.append(r)
-                return out
-
-            _PS.JsonState(life_dir()).update_lines("needs-human.jsonl", _nh_mut)
-            if not hit["n"]:
-                return {"ok": False, "why": f"没找到 sig={sig} 的待办行"}
-            return {"ok": True, "sig": sig,
-                    "what": "resolved" if act == "nh_resolve" else "snoozed"}
 
         if act in ("prioritize", "deprioritize"):
             # 队列调序：同优先级内提前/恢复 FIFO。只动排序不动优先级——

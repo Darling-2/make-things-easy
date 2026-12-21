@@ -30,6 +30,13 @@ TIER1_MAX_CHARS = 2048
 CHARS_PER_TOKEN = 4
 
 
+def _quad_archive() -> Path:
+    """scripts/quad-archive.py：仓库根走 runtime.paths 唯一推导
+    （手写 parents[3] 不认 AGENT_STACK_ROOT，提示里给的命令会指错树）。"""
+    from agent_stack.runtime.paths import stack_root
+    return stack_root() / "scripts" / "quad-archive.py"
+
+
 def _clip(text: str, limit: int) -> str:
     text = str(text or "").strip()
     if limit <= 0:
@@ -314,8 +321,8 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
         "tier3_hint": (
             "全树所有历史与文件物理只读可寻址；疑难杂症/多模块深层冲突时，"
             "可用全局 FTS5 搜索或带审计 inspect 自主深挖（必须填写 reason）：\n"
-            f"- python3 {Path(__file__).resolve().parents[3] / 'scripts' / 'quad-archive.py'} search --topic {topic} --query \"关键词\"\n"
-            f"- python3 {Path(__file__).resolve().parents[3] / 'scripts' / 'quad-archive.py'} inspect --topic {topic} "
+            f"- python3 {_quad_archive()} search --topic {topic} --query \"关键词\"\n"
+            f"- python3 {_quad_archive()} inspect --topic {topic} "
             "--unit <unit_id> --path forward_out/details/report.md "
             "--reason \"为什么需要查看\"\n"
             "（函数入口：search_archive(topic_dir, query)；"

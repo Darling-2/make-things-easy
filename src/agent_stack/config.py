@@ -24,14 +24,13 @@ HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
 
 
 def _stack() -> Path:
-    """仓库根：显式 env > 测试 HOME 隔离 > 文件位置推导（runtime.paths）。
+    """仓库根：唯一推导在 runtime.paths（ROOT env > 源码树 > <home>/agent-stack）。
 
-    不再写死 ~/agent-stack：克隆到任意目录、任意设备都成立。
+    旧版在这里多一条「设了 AGENT_STACK_HOME 就推 <home>/agent-stack」：
+    克隆不在 ~/agent-stack 又显式设了 HOME 时，本模块读一份不存在的
+    config，而走 stack_root() 的模块读真配置——两份真值。已删，隔离
+    测试按既有约定同时钉 AGENT_STACK_ROOT。
     """
-    if os.environ.get("AGENT_STACK_ROOT"):
-        return Path(os.environ["AGENT_STACK_ROOT"])
-    if os.environ.get("AGENT_STACK_HOME"):
-        return HOME / "agent-stack"
     from agent_stack.runtime.paths import stack_root
     return stack_root()
 

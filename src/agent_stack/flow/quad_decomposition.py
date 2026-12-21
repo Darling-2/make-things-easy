@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 
+from agent_stack.core import token_budget as _TB
 from agent_stack.core import workspace_paths as WP
 from agent_stack.flow.unit_tasks import (plan_parallelism,
                                          MIN_VERIFY_TIMEOUT, MAX_VERIFY_TIMEOUT)
@@ -77,11 +78,11 @@ UNKNOWN_AREAS = frozenset({
     "architecture", "interface", "risk",
 })
 
-#: 规划 JSON 比一次判断大得多；默认 1500 会被截断，截断表现为“模型没给 JSON”。
-#: 推理模型的 reasoning tokens 也计入 max_tokens：真实规划/复规划提示词约
-#: 1.1-1.3 万字符，4096 会被推理耗尽而返回空内容，这里留足 16384。
-PLAN_MAX_TOKENS = 16384
-TREE_MAX_TOKENS = 16384
+#: 规划 JSON 比一次判断大得多。推理模型的 reasoning tokens 也计入
+#: max_tokens：真实规划/复规划提示词约 1.1-1.3 万字符，4096 会被推理
+#: 耗尽而返回空内容。数值收口在 core.token_budget（全系统一档）。
+PLAN_MAX_TOKENS = _TB.PLAN_TOKENS
+TREE_MAX_TOKENS = _TB.PLAN_TOKENS
 
 #: “已解决 / 不适用 / 父级负责”不能只写一个词。低于这个长度视为没写。
 _MIN_REASON = 8

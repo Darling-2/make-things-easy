@@ -34,6 +34,7 @@ import os
 import re
 from pathlib import Path
 
+from agent_stack.core import token_budget as _TB
 from agent_stack.core.jsonx import extract_json
 from agent_stack.store.topic import now
 
@@ -202,7 +203,7 @@ def distill(store, name: str, *, kind: str, life_dir: Path,
         ask = "\n\n只输出 JSON：\n" + LESSON_SCHEMA
         raw = llm(_facts_text(facts) + ask,
                   kind="review", agent="lessons",
-                  system=_SYS, max_tokens=700, timeout=90)
+                  system=_SYS, max_tokens=_TB.LESSON_TOKENS, timeout=180)
         # complete_json 的返回形状有过漂移（str / dict 都出现过）：两种都接，
         # 判定统一走 _validate——不在这里挑食。
         obj = _as_obj(raw)
@@ -213,7 +214,7 @@ def distill(store, name: str, *, kind: str, life_dir: Path,
                       + f"\n\n上一次输出被拒：{why}。修正后只输出 JSON：\n"
                       + LESSON_SCHEMA,
                       kind="review", agent="lessons",
-                      system=_SYS, max_tokens=700, timeout=90)
+                      system=_SYS, max_tokens=_TB.LESSON_TOKENS, timeout=180)
             lesson, why = _validate(_as_obj(raw))
         if not lesson:
             out["why"] = why

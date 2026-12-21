@@ -189,6 +189,12 @@ def list_pending(*, life: Path | None = None,
             "kind": str(row.get("kind") or ""),
             "by": str(row.get("by") or ""),
             "sig": str(row.get("sig") or ""),
+            # 与控制台 _needs_human 同字段集：blocked_by 是"卡在谁那"
+            # 的唯一说明，dead_key/snooze_until 是定位与回屏依据，
+            # CLI 清单以前把它们丢掉，两边看到的不是同一条待办。
+            "blocked_by": str(row.get("blocked_by") or ""),
+            "dead_key": str(row.get("dead_key") or ""),
+            "snooze_until": str(row.get("snooze_until") or ""),
             "actions": actions_for(row, store),
         })
     return {"count": len(items), "items": items,

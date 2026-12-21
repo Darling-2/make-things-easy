@@ -2763,17 +2763,13 @@ function renderOverview(o) {
         const tag = x.kind === "exhausted-escalation" ? `<span class="pill p1">自动已尽力 · 上升</span> `
           : (x.by === "program-fallback" ? `<span class="pill">程序降级</span> ` : "");
         const prob = String(x.problem || "").replace(/^topic「[^」]*」s*/, "");
-        const sig = String(x.sig || "");
-        const acts = (Array.isArray(x.actions) && x.id) ? x.actions : (sig ? ["resolve", "snooze"] : []);
-        const nhLabels = { resolve: tr("已处理", "Resolve"), snooze: tr("挂起 7 天", "Snooze 7d"), retry: tr("重试恢复", "Retry") };
+        // 动作只认后端给的 id/actions（与 CLI needs-human 同源）；
+        // 旧 sig 直写双轨已删，无 id 就不渲染按钮，不猜处置路径。
+        const acts = (Array.isArray(x.actions) && x.id) ? x.actions : [];
+        const nhLabels = { resolve: tr("已处理", "Resolve"), snooze: tr("挂起 7 天", "Snooze 7d"), retry: tr("重试恢复", "Retry"), recover: tr("放回流程", "Recover") };
         const nhBtns = acts.length ? `<div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          ${x.id ? `<span class="pill">${esc(x.id)}</span>` : ""}
-          ${acts.map((op) => (x.id
-            ? `<button class="btn${op === "resolve" ? " primary" : ""}" onclick="nhDo('${jsArg(op)}','${jsArg(x.id)}')">${esc(nhLabels[op] || op)}</button>`
-            : (op === "resolve"
-              ? `<button class="btn primary" onclick="nhAct('nh_resolve','${jsArg(sig)}')">${esc(nhLabels.resolve)}</button>`
-              : op === "snooze"
-                ? `<button class="btn" onclick="nhAct('nh_snooze','${jsArg(sig)}')">${esc(nhLabels.snooze)}</button>` : ""))).join("")}</div>` : "";
+          <span class="pill">${esc(x.id)}</span>
+          ${acts.map((op) => `<button class="btn${op === "resolve" ? " primary" : ""}" onclick="nhDo('${jsArg(op)}','${jsArg(x.id)}')">${esc(nhLabels[op] || op)}</button>`).join("")}</div>` : "";
         return `<div class="li" title="${esc(x.reason || "")}">
           <div class="lt"><div class="l1">${x.topic ? `<button class="linkish" onclick="openTopic('${jsArg(x.topic)}')">${esc(x.topic)}</button>` : esc(x.topic || "队列级问题")}</div>
             <div class="l2">${tag}${esc(prob)}</div>${x.needs ? `<div class="l3">${esc(x.needs)}</div>` : ""}${x.blocked_by ? `<div class="l3">⏸ ${esc(x.blocked_by)}</div>` : ""}${nhBtns}</div>${x.topic ? CHEV : ""}</div>`;
@@ -2863,13 +2859,8 @@ async function dismissProposal(id) {
   await act({ action: "strategy_dismiss", item: id });
 }
 
-async function nhAct(kind, sig) {
-  // 待人工处置（旧 sig 口径，保留兼容）：已处理=resolved；挂起=168h 后自动回屏
-  await act({ action: kind, sig, hours: 168 });
-}
-
 async function nhDo(op, id) {
-  // 待人工处置（与 CLI needs-human 同源，按稳定编号）：resolve / snooze(168h) / retry
+  // 待人工处置（与 CLI needs-human 同源，按稳定编号）：resolve / snooze(168h) / retry / recover
   const payload = { action: "nh_do", op, id };
   if (op === "snooze") payload.hours = 168;
   await act(payload);
@@ -4076,8 +4067,10 @@ function _treeQueueControls(t) {
       ? `<button class="btn sm" title="恢复先进先出" onclick="act({action:'deprioritize',topic:'${jsArg(t.name)}'})">↺ 复原</button>`
       : `<button class="btn sm" title="提前到同优先级队首" onclick="act({action:'prioritize',topic:'${jsArg(t.name)}'})">↑ 提前</button>`;
   }
-  if (["failed", "quarantined"].includes(t.phase)) {
-    return `<button class="btn sm primary" title="${t.phase === "quarantined" ? "人工明确放回流程" : "放回队列重跑"}" onclick="act({action:'retry',topic:'${jsArg(t.name)}'})">放回</button>`;
+  if (t.phase === "quarantined") {
+    // 隔离放回与 CLI needs-human recover 同源（CAS+审计）；failed
+    // 没有一键放回路径（intake.retry 一律拒绝），不给假按钮。
+    return `<button class="btn sm primary" title="人工明确放回流程" onclick="nhDo('recover','${jsArg(t.name)}')">放回</button>`;
   }
   return "";
 }

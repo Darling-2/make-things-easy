@@ -354,5 +354,48 @@ class HumanActionsTest(unittest.TestCase):
                     os.environ[k] = v
 
 
+    # [J] 控制台 recover 与旧 sig 别名单轨：都走 human_actions+审计
+    def test_j_console_recover_alias_and_topic_retry(self):
+        from agent_stack.apps import console as CON
+        old = {k: os.environ.get(k)
+               for k in ("AGENT_STACK_LIFE_DIR", "AGENT_STACK_TOPICS")}
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(self.life)
+        os.environ["AGENT_STACK_TOPICS"] = str(self.store.root)
+        try:
+            self._topic("stuck-quad")
+            r = CON.action({"action": "nh_do", "op": "recover",
+                            "id": "stuck-quad"}, who="web")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(self.store.load("stuck-quad").phase, "running")
+            # 旧 nh_resolve 别名：委托同一动作面，审计留痕、重复 already
+            self._write([{"sig": "d" * 12, "problem": "旧客户端"}])
+            r2 = CON.action({"action": "nh_resolve", "sig": "d" * 12,
+                             "note": "ok"}, who="web")
+            self.assertTrue(r2["ok"], r2)
+            r3 = CON.action({"action": "nh_resolve", "sig": "d" * 12},
+                            who="web")
+            self.assertEqual(r3.get("result"), "already", r3)
+            self.assertTrue(any(x.get("action") == "resolve"
+                                and x.get("who") == "web"
+                                for x in self._audit_rows()))
+            # topic retry 按钮路径：隔离 topic 真能放回（不再恒失败）
+            self._topic("stuck-again")
+            r4 = CON.action({"action": "retry", "topic": "stuck-again"},
+                            who="web")
+            self.assertTrue(r4["ok"], r4)
+            self.assertEqual(self.store.load("stuck-again").phase,
+                             "running")
+            # 非 dict 账本行不拖垮 _needs_human
+            with self.ledger.open("a", encoding="utf-8") as fh:
+                fh.write('["not", "a", "dict"]\n')
+            self.assertEqual(CON._needs_human()["count"], 0)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()

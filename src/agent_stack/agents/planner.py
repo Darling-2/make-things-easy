@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 from agent_stack.contracts import AgentRole, Workstream
 from agent_stack.agents.base import Agent, AgentTask, common_rules
+from agent_stack.core import token_budget as _TB
 from agent_stack.runtime.paths import stack_root
 
 # 可被派活的角色。**不含 checker / manager / handoff**：
@@ -433,12 +434,11 @@ def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
     )
 
 
-#: 一份计划的 JSON 有多长。`complete_json` 默认 1500，那是给"一个判断"用的；
-#: 20 个部分 × 每部分约 200 token 会**被截断**，而截断的 JSON 解析不出来，
-#: 表现为"模型没给出 JSON"——把额度问题误判成能力问题。v6.23 每个部分
-#: 多了方案五要素、顶层多了 stack 声明，预算相应上调（截断的代价是整份
-#: 计划作废 + 一次重试，比多给 2k token 贵得多）。
-PLAN_MAX_TOKENS = 7200
+#: 一份计划的 JSON 有多长。20 个部分 × 每部分约 200 token，加上推理
+#: 模型的 reasoning 也计入 max_tokens——7200 是非推理口径的旧值，会被
+#: reasoning 烧完而截断，表现为"模型没给出 JSON"（额度问题误判成能力
+#: 问题）。与 quad 规划同一档，数值收口在 core.token_budget。
+PLAN_MAX_TOKENS = _TB.PLAN_TOKENS
 
 #: 工作区清单的行数上限。再多对拆分没有信息量，只是在烧上下文。
 _LISTING_LIMIT = 200

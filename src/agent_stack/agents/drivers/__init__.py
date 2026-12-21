@@ -41,11 +41,12 @@ class DriverConfigError(RuntimeError):
 def _config_path() -> Path:
     """config/agents.json 的位置（测试可 monkeypatch 本函数）。
 
-    本文件在 src/agent_stack/agents/drivers/__init__.py，仓库根是 parents[4]
-    （drivers → agents → agent_stack → src → 仓库根）。原先写 parents[3]
-    会落到 src/config/agents.json，导致 config/agents.json 永远读不到。
-    """
-    return Path(__file__).resolve().parents[4] / "config" / "agents.json"
+    走 runtime.paths 的唯一推导：手写 parents[N] 在 v6.80.1 已错过一次
+    （parents[3] 落到 src/config/），且不认 AGENT_STACK_ROOT——
+    config_cli/mcp_tools 按 ROOT 校验/读取的 agents.json 与驱动实际读的
+    会是两份。"""
+    from agent_stack.runtime.paths import config_file
+    return config_file("agents.json")
 
 
 def config(*, reload: bool = False) -> dict:

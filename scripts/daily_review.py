@@ -38,7 +38,8 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
 
 HOME = Path.home()
-STACK = Path(__file__).resolve().parent.parent
+STACK = Path(os.environ.get("AGENT_STACK_ROOT")
+             or Path(__file__).resolve().parent.parent).expanduser()
 LIFE = Path(os.environ.get("AGENT_STACK_LIFE_DIR") or (HOME / "life"))
 REPORTS = LIFE / "reports"
 STATE = REPORTS / ".last.json"

@@ -38,6 +38,8 @@ from agent_stack.contracts import (
 )
 from dataclasses import replace as _replace
 
+from agent_stack.runtime.paths import stack_root
+
 #: 动态路由的语义说明（inspect 提示词内嵌）。口径三处同步：本常量、
 #: ops/checker.py GATE_SCHEMA 的 route_to 字段说明、roles/checker.md「返工时
 #: 可用 route_to 指名」。2026-11-13 深检：三处只写了两处——工作流审查用的
@@ -120,6 +122,11 @@ def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdic
         round=round_no,
         cross_family=bool(raw.get("cross_family")),
         producer_model=str(raw.get("producer_model") or ""),
+        # effort/shallow 是 Verdict 契约字段（评审投入与深度下限）：
+        # dict 入口不带过来，落盘的裁决就永远查不到评审深度。
+        effort=dict(raw["effort"]) if isinstance(raw.get("effort"), dict)
+        else {},
+        shallow=bool(raw.get("shallow")),
         route_to=raw["route_to"],
     )
 
@@ -145,7 +152,7 @@ def _file_key(where: str, cwd=None) -> str:
     path = path.replace("\\", "/")
     path = re.sub(r"(?::\d+(?::\d+)?(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", path)
     path = posixpath.normpath(path)
-    root = str(cwd or Path(__file__).resolve().parents[3]).replace("\\", "/").rstrip("/")
+    root = str(cwd or stack_root()).replace("\\", "/").rstrip("/")
     if path.casefold().startswith(root.casefold() + "/"):
         path = path[len(root) + 1:]
     # 没有工作区上下文的绝对路径仍变成规范的 root-relative 形态。

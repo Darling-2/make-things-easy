@@ -157,7 +157,10 @@ class QuadUnit:
         return cls(**values, extra=extra)
 
     def to_dict(self) -> dict:
+        # extra 先铺、已知字段覆盖：extra 里混入同名键不许冒充字段值
+        # （手工构造 QuadUnit(extra={"phase": ...}) 曾能改写 phase）。
         return {
+            **{k: v for k, v in (self.extra or {}).items()},
             "unit_id": self.unit_id, "topic_id": self.topic_id,
             "parent_id": self.parent_id, "goal": self.goal,
             "phase": self.phase, "inherit_context": self.inherit_context,
@@ -179,7 +182,6 @@ class QuadUnit:
             "context_handoff": self.context_handoff, "session_usage": self.session_usage,
             "execution_mode": self.execution_mode, "phase_mode": self.phase_mode,
             "spec": self.spec, "handoff": self.handoff,
-            **{k: v for k, v in (self.extra or {}).items()},
         }
 
     @property

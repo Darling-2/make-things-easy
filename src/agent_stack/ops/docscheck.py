@@ -18,12 +18,16 @@ from pathlib import Path
 
 from agent_stack.ports import exec as PEXEC
 
-#: 仓库根。本文件在 src/agent_stack/ops/ 下，parents[3] = 仓库根
-#: （ops → agent_stack → src → 仓库）。默认值只在"调用方没传 stack"时用；
-#: 测试/worktree 场景必须显式传（见 docs_mismatches 的 stack 契约）。
-STACK = Path(__file__).resolve().parents[3]
+#: 仓库根走 runtime.paths 唯一推导（手写 parents[3] 不认
+#: AGENT_STACK_ROOT、安装布局下指向 site-packages 上层）。默认值只在
+#: "调用方没传 stack"时用；测试/worktree 场景必须显式传（见
+#: docs_mismatches 的 stack 契约）。
+from agent_stack.runtime.paths import home as _home
+from agent_stack.runtime.paths import stack_root as _stack_root
 
-HOME = Path.home()
+STACK = _stack_root()
+
+HOME = _home()
 
 
 def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:

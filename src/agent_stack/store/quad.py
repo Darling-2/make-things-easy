@@ -842,7 +842,10 @@ class QuadStore:
                         f"node:{_lca_existing(parent.unit_id, cross_contracts[0]['provider_id'])}"
                         "/contracts/current.json")
                 from agent_stack.contracts.unit_spec import normalize_spec
-                spec_source = {**raw, **context}
+                # 子 Unit 自己的字段优先于继承 context：反过来会让
+                # 父级 inherit_context 里的 child_contract/kind 等
+                # 盖掉本子的声明，spec 记成父级的职责。
+                spec_source = {**context, **raw}
                 rec = QuadUnit(
                     unit_id=uid, topic_id=self.topic, parent_id=parent.unit_id,
                     goal=str(raw["goal"]), phase=QuadPhase.INIT.value,

@@ -79,6 +79,9 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
                 "path": path,
                 "sha256": str(row.get("sha256") or "")[:64],
                 "bytes": max(0, size),
+                # snapshot 是内容与原路径不一致时的真实落点，丢掉它
+                # 父级按 path 找文件会拿到另一份内容还不自知。
+                "snapshot": str(row.get("snapshot") or "")[:300],
             })
     handoff["deliverables"] = deliverables[:24]
     verification = []
@@ -90,6 +93,10 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
             "status": str(row.get("status") or "")[:40],
             "verify": str(row.get("verify") or "")[:300],
             "commit": str(row.get("commit") or "")[:64],
+            # model/error 保真：谁产的、失败为什么，是父级整合与
+            # 跨家族审查的输入，不能只剩 status 一个词。
+            "model": str(row.get("model") or "")[:120],
+            "error": str(row.get("error") or "")[:300],
         })
     handoff["verification"] = verification[:24]
     handoff["complete"] = bool(

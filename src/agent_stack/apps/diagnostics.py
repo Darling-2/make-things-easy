@@ -1442,7 +1442,7 @@ def _config_checks(checks: list[dict]) -> None:
         _check(checks, "config.limits", "config", "面板配置", "unknown",
                "config/limits.json 尚未生成：下一轮会用出厂默认值",
                paths=[_rel(path)],
-               remedy="在设置页保存一次，或从 config/limits.example.json 复制",
+               remedy="在设置页保存一次生成（仓库内 config/limits.json 是出厂基线，无 example 副本）",
                source="config/limits.json")
         return
     data, err = _read_json(path)

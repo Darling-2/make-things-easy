@@ -34,6 +34,7 @@ from datetime import datetime
 
 from agent_stack.contracts import Finding
 from agent_stack.agents.base import Agent, AgentTask
+from agent_stack.core import token_budget as _TB
 
 FLOW_SCHEMA = """只输出 JSON：
 {
@@ -254,7 +255,7 @@ class Manager(Agent):
                   f"# 输出\n{FLOW_SCHEMA}")
         try:
             d = fn(prompt, kind="ops", agent="manager",
-                   max_tokens=1600, timeout=180) or {}
+                   max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（快速路径失败=退回工具会话）
             (log or (lambda m: None))(
                 f"  ! 管理者快速体检失败，退回工具会话：{type(exc).__name__}: {exc}")
@@ -330,7 +331,7 @@ class Manager(Agent):
                   f"# 输出\n{GOVERNANCE_SCHEMA}")
         try:
             d = fn(prompt, kind="ops", agent="manager",
-                   max_tokens=1200, timeout=180) or {}
+                   max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（上游失败=保留升级待下一班）
             raise RuntimeError(f"治理模型调用失败：{type(exc).__name__}: {exc}") from exc
         decision = parse_governance_decision(

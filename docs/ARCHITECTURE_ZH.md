@@ -183,13 +183,14 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（103 个，[A14] 会核对这张表）
+### 14.1 单测清单（105 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
 | `test_acceptance_strength.py` | 验收强度分级：分类器四态 + 检查者材料弱验收提示 + manifest/README |
 | `test_agent_drivers.py` | 驱动选择默认 cli、mailbox 派发/超时、http 两协议、可移植执行、沙箱策略、会话分发落转录 |
 | `test_agent_gateway.py` | Agent HTTP 接口：鉴权、提交、拓扑、转录、未知路由 JSON |
+| `test_config_paths.py` | 配置路径唯一推导：ROOT/HOME 优先级、drivers/execution/limits/supply/session/frozen 同树、重绑优先、~ 展开 |
 | `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
 | `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |
 | `test_autonomy.py` | 自主探索驱动器：该跑时真跑、不该跑时真停 |
@@ -280,6 +281,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_supply.py` | 模型供给自优化 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
+| `test_token_budget.py` | token 预算单一事实源、EMPTY/TRUNCATED 区分、有界升/降档重试、驱动空响应不伪装 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |
 | `test_topic_tag_callback.py` | TopicTag 回执字段往返 |
 | `test_task_brief_delivery.py` | 任务书确定性构建/落盘幂等、交付标准评分卡（sha 篡改/缺节/未评估）、F1 确定性打回不烧模型、结果卡与交付包、CLI brief/result |

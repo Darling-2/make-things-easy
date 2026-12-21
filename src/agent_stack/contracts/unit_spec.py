@@ -40,6 +40,17 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
                     return value
         return ""
 
+    def text(*keys: str) -> str:
+        """文本字段规整：模型偶尔把 acceptance/deliverable 写成列表，
+        str(list) 会把 Python repr 塞进契约；逐项拼接才是原意。"""
+        value = pick(*keys)
+        if isinstance(value, (list, tuple)):
+            return "；".join(str(x).strip() for x in value
+                             if str(x).strip())[:2000]
+        if isinstance(value, dict):
+            return ""
+        return str(value or "")
+
     budget_share = pick("budget_share")
     try:
         budget_share = float(budget_share) if budget_share != "" else None
@@ -53,15 +64,20 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
         write_set = []
     return {
         "schema": SPEC_SCHEMA,
+        # name/shape 保真：shape 是 attempt 账本与校准层分组的键
+        # （quad_runner 读 u.spec.shape），以前 normalize 在这里丢掉，
+        # 校准的 shape 统计永远是空组。
+        "name": text("name"),
+        "shape": text("shape"),
         "kind": str(pick("kind") or ""),
         "agent": str(pick("agent") or ""),
         "cognitive_type": cognitive_type(str(pick("kind") or ""),
                                          str(goal or pick("goal") or "")),
         "goal": str(goal or pick("goal") or ""),
-        "deliverable": str(pick("deliverable") or ""),
-        "acceptance": str(pick("acceptance") or ""),
-        "interface": str(pick("interface") or ""),
-        "independence": str(pick("independence") or ""),
+        "deliverable": text("deliverable"),
+        "acceptance": text("acceptance"),
+        "interface": text("interface"),
+        "independence": text("independence"),
         "budget_share": budget_share,
         "risk": pick("risk"),
         "uncertainty": pick("uncertainty"),

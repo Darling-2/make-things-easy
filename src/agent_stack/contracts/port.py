@@ -19,9 +19,14 @@ def normalize_port(raw) -> dict:
     if isinstance(raw, str):
         return {"schema": PORT_SCHEMA, "name": raw.strip(), "kind": "text",
                 "version": "1", "artifact": "", "producer_task": "",
-                "verify_commands": [], "interface": {}}
+                "verify_commands": [], "interface": {}, "description": ""}
     raw = raw if isinstance(raw, dict) else {}
-    interface = raw.get("interface") if isinstance(raw.get("interface"), dict) else {}
+    interface = dict(raw.get("interface")) if isinstance(
+        raw.get("interface"), dict) else {}
+    # 顶层 schema（JSON schema 子集）是常见写法：不折进 interface
+    # 就会被丢掉，validate_port_artifact 拿空 interface 校验等于放行。
+    if isinstance(raw.get("schema"), dict):
+        interface.setdefault("schema", raw["schema"])
     kind = str(raw.get("kind") or interface.get("kind") or "text").lower()
     if kind not in _KINDS:
         kind = "text"
@@ -37,6 +42,10 @@ def normalize_port(raw) -> dict:
         "verify_commands": [str(x) for x in cmds if str(x).strip()][:8]
         if isinstance(cmds, list) else [],
         "interface": interface,
+        # 描述性字段保真：消费者靠 description 判断要不要提前开工，
+        # 丢掉它 port 就只剩名字。未知键仍不透传（形状封闭）。
+        "description": str(raw.get("description")
+                           or interface.get("description") or "")[:600],
     }
 
 

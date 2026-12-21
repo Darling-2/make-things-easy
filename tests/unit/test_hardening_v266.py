@@ -91,6 +91,45 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(summary["groups"]["quad_adaptive"]["success"], 1)
             self.assertIn("0.8", summary["confidence_buckets"])
 
+    def test_field_fidelity_port_attempt_checker_spec_handoff(self):
+        from agent_stack.contracts.port import normalize_port
+        from agent_stack.contracts.unit_spec import normalize_spec
+        from agent_stack.flow.quad_handoff import build_handoff
+        port = normalize_port({"name": "api", "kind": "json",
+                               "artifact": "api.json",
+                               "description": "给消费者的接口",
+                               "schema": {"type": "object",
+                                          "required": ["id"]}})
+        self.assertEqual(port["description"], "给消费者的接口")
+        self.assertEqual(port["interface"]["schema"]["required"], ["id"])
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(append_attempt(td, {
+                "arm": "x", "confidence": float("nan"),
+                "new_dimension": "fanout", "nested": {"a": 1},
+                "schema": "forged"}))
+            row = read_attempts(td)[0]
+            self.assertEqual(row["new_dimension"], "fanout")
+            self.assertIsNone(row["confidence"])
+            self.assertNotIn("nested", row)
+            self.assertEqual(row["schema"], "attempt_ledger_v1")
+        v = normalize({"verdict": "pass", "producer_model": "gpt-x",
+                       "confidence": float("nan")})
+        self.assertEqual(v["producer_model"], "gpt-x")
+        self.assertIsNone(v["confidence"])
+        spec = normalize_spec({"name": "child-a", "shape": "fanout",
+                               "acceptance": ["测试通过", "文档更新"]})
+        self.assertEqual((spec["name"], spec["shape"]),
+                         ("child-a", "fanout"))
+        self.assertEqual(spec["acceptance"], "测试通过；文档更新")
+        handoff = build_handoff(
+            "## 决策\n- 用 A",
+            manifest=[{"path": "a.md", "bytes": 1, "snapshot": "snap/a.md"}],
+            task_runs={"build": {"status": "failed", "model": "m1",
+                                 "error": "boom"}})
+        self.assertEqual(handoff["deliverables"][0]["snapshot"], "snap/a.md")
+        self.assertEqual(handoff["verification"][0]["model"], "m1")
+        self.assertEqual(handoff["verification"][0]["error"], "boom")
+
     def test_quad_bench_manifest_and_pairing(self):
         spec = importlib.util.spec_from_file_location(
             "quad_bench", ROOT / "src" / "agent_stack" / "flow" / "quad_bench.py")

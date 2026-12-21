@@ -367,21 +367,28 @@ class HumanActionsTest(unittest.TestCase):
                             "id": "stuck-quad"}, who="web")
             self.assertTrue(r["ok"], r)
             self.assertEqual(self.store.load("stuck-quad").phase, "running")
-            # 旧 nh_resolve 别名：委托同一动作面，审计留痕、重复 already
+            # sig 作 nh_do id：审计留痕、重复 already；旧别名已删
             self._write([{"sig": "d" * 12, "problem": "旧客户端"}])
-            r2 = CON.action({"action": "nh_resolve", "sig": "d" * 12,
-                             "note": "ok"}, who="web")
+            r2 = CON.action({"action": "nh_do", "op": "resolve",
+                             "id": "d" * 12, "note": "ok"}, who="web")
             self.assertTrue(r2["ok"], r2)
-            r3 = CON.action({"action": "nh_resolve", "sig": "d" * 12},
-                            who="web")
+            r3 = CON.action({"action": "nh_do", "op": "resolve",
+                             "id": "d" * 12}, who="web")
+            self.assertFalse(CON.action(
+                {"action": "nh_resolve", "sig": "d" * 12},
+                who="web")["ok"])
             self.assertEqual(r3.get("result"), "already", r3)
             self.assertTrue(any(x.get("action") == "resolve"
                                 and x.get("who") == "web"
                                 for x in self._audit_rows()))
-            # topic retry 按钮路径：隔离 topic 真能放回（不再恒失败）
+            # 隔离放回走 nh_do recover（console retry op 已删：与
+            # recover 重复且非隔离恒拒绝，是死 API）
             self._topic("stuck-again")
-            r4 = CON.action({"action": "retry", "topic": "stuck-again"},
-                            who="web")
+            self.assertFalse(CON.action(
+                {"action": "retry", "topic": "stuck-again"},
+                who="web")["ok"])
+            r4 = CON.action({"action": "nh_do", "op": "recover",
+                             "id": "stuck-again"}, who="web")
             self.assertTrue(r4["ok"], r4)
             self.assertEqual(self.store.load("stuck-again").phase,
                              "running")

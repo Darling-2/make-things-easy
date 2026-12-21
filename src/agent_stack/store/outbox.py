@@ -170,7 +170,8 @@ class Outbox:
         except Exception:  # noqa: BLE001  # noqa: swallow（看板提示清不掉不影响审批结果）
             pass
 
-    def decide(self, topic: str, item: str, *, approved: bool) -> dict:
+    def decide(self, topic: str, item: str, *, approved: bool,
+               who: str = "human") -> dict:
         if len(item) != 16 or any(c not in "0123456789abcdef" for c in item):
             raise ValueError("outbox id 无效")
         path = self.store.dir(topic) / "outbox" / f"{item}.json"
@@ -194,8 +195,10 @@ class Outbox:
                     if digest != entry["sha256"]:
                         raise ValueError("产物已改变，旧审批包不能放行")
             row.update(state="approved" if approved else "rejected",
-                       decided_at=now(), executed=False)
+                       decided_at=now(), decided_by=str(who or "human"),
+                       executed=False)
         self._needs_human_remove(topic, item)
         self.store.append_event(topic, {"event": "outbox.decided", "id": item,
-                                       "approved": approved, "executed": False})
+                                       "approved": approved, "executed": False,
+                                       "who": str(who or "human")})
         return self.store._read(path, {})

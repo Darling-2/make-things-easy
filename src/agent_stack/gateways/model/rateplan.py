@@ -84,12 +84,22 @@ COVERAGE = {
     "labels_are_upstreams": False,
 }
 
-# 与 providers.json / model-supply.json 同一处 config/。
-RATEPLAN_FILE = config.CONFIG / "rateplan.json"
+# 与 providers.json / model-supply.json 同一处 config/。不在 import
+# 时冻结 config.CONFIG：__getattr__ 调用时求值，显式赋值优先。
 #: 逐模型限额（由 scripts/model-supply-sync.py 从网关 freeapi.db 生成）。
 #: 上游把 RPM/RPD/TPM/TPD 写在模型级而不是供应商级（Google/Groq/NVIDIA
 #: 都是按模型限速），只靠 rateplan 的手写供应商条目会漏掉绝大多数模型。
-MODEL_LIMITS_FILE = config.CONFIG / "model-limits.json"
+def _config_path(name: str, filename: str):
+    override = globals().get(name)
+    return override if override is not None else config.CONFIG / filename
+
+
+def __getattr__(name: str):
+    if name == "RATEPLAN_FILE":
+        return _config_path(name, "rateplan.json")
+    if name == "MODEL_LIMITS_FILE":
+        return _config_path(name, "model-limits.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 压位强度：打满的条目统一 +100 个位次——比 supply/latency/reliability 的
 # 任何软力都大（它们是 ±个位数），但仍是"排序"而不是"剔除"：真没别的
@@ -218,7 +228,7 @@ def rpd_cooldown_seconds(model: str, provider: str = "") -> int:
 
 def _plan_path() -> object:
     env = os.environ.get("AGENT_STACK_RATEPLAN_FILE")
-    return Path(env) if env else RATEPLAN_FILE
+    return Path(env) if env else _config_path("RATEPLAN_FILE", "rateplan.json")
 
 
 def load() -> dict:
@@ -236,7 +246,7 @@ def _providers() -> dict:
 
 
 def _model_limits() -> dict:
-    d = filecache.json_view(MODEL_LIMITS_FILE, None)
+    d = filecache.json_view(_config_path("MODEL_LIMITS_FILE", "model-limits.json"), None)
     if not isinstance(d, dict):
         return {}
     m = d.get("models")
@@ -1024,7 +1034,7 @@ def status() -> dict:
     except Exception:  # noqa: BLE001  # noqa: swallow（面板读不到就如实报 null）
         knob = {"enabled": None, "max_wait_s": None}
     return {"file": str(_plan_path()), "knob": knob, "providers": provs,
-            "model_limits": {"file": str(MODEL_LIMITS_FILE),
+            "model_limits": {"file": str(_config_path("MODEL_LIMITS_FILE", "model-limits.json")),
                              "count": len(_model_limits())},
             "coverage": dict(COVERAGE)}
 

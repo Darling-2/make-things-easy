@@ -808,7 +808,6 @@ SAFE_FALLBACK: dict[str, object] = {
              "wave_size": 1,
              "max_total_units": 40, "max_repair": 3, "max_supplement": 2,
              "contract_revision_cap": 3,
-             "digest_max_tokens": 1200, "digest_supplement_max_tokens": 600,
              "topic_max_calls": 0, "topic_max_tokens": 0,
              "topic_max_active_wall_h": 0.0,
              "session_timeout_s": 900, "infra_pause_streak": 3,
@@ -831,8 +830,11 @@ SAFE_FALLBACK: dict[str, object] = {
 # depth_override）的唯一消费者：改面板文件里这些键的值会改变 load() 的结果
 # （放行 or 抛 UnitGateError），这条行为变化由 tests/test-unit-gate.py 钉住。
 # 其余键（max_repair / max_supplement / contract_revision_cap /
-# digest_max_tokens / digest_supplement_max_tokens / budget_soft_ratio /
-# budget_suspend_max_h）本批纯数据落位，B1/B2 消费者出现时再进面板表位。
+# budget_soft_ratio / budget_suspend_max_h）消费者在 flow 层。
+# digest_max_tokens / digest_supplement_max_tokens 已删：全仓无消费点，
+# digest 注入截断早已由 flow/context_budget 动态口径接管，留着是
+# 会撒谎的旋钮（改它什么都不发生）。旧面板文件残留同名键会被合并
+# 透传但无人读，下次保存即消失。
 
 #: 闸内的缺省口径：键缺省时按「未配置」处理——开关=关、预算=0（0=未配，
 #: 不是不限量）、max_depth=1（单层，不触发规则③）。与 SAFE_FALLBACK["unit"]

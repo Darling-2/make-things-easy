@@ -65,6 +65,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life
+from agent_stack.core import token_budget as _TB
 from agent_stack.ports import state as PSTATE    # 唯一状态实现（原子写/容错读）
 
 HOME = Path.home()
@@ -406,7 +407,7 @@ def project_review(topic: str, chat) -> dict | None:
         "- 不要提需要大内存/GPU 的方案；\n"
         "- 每条建议都必须能在本机用命令行验证（verify 是一条能跑的命令）。\n\n"
         + PROJECT_SCHEMA)
-    raw = chat(prompt, max_tokens=2400)
+    raw = chat(prompt, max_tokens=_TB.JSON_TOKENS)
     if not raw or str(raw).startswith("__ERROR__"):
         return None
     parsed = extract_json(raw)

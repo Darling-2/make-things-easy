@@ -249,9 +249,6 @@ def snapshot(store: TopicStore, root_name: str) -> dict:
             "active_h_estimated": estimated, "per_topic": per}
 
 
-HERMES_DB = Path.home() / ".hermes" / "state.db"
-
-
 def _hermes_dbs(root=None) -> list:
     """hermes 会话库全集（真口径必须扫全）。
 
@@ -259,7 +256,8 @@ def _hermes_dbs(root=None) -> list:
     2026-11-20 实锤：SSO 13.25h 活跃全在 worker 库、顶层库 0 条——
     只读顶层 = 真口径恒 0，预算三态被毒化。root 供测试注入。
     """
-    home = Path(root) if root else Path.home() / ".hermes"
+    from agent_stack.runtime.paths import hermes_dir
+    home = Path(root) if root else hermes_dir()
     out = [home / "state.db"]
     prof = home / "profiles"
     if prof.is_dir():

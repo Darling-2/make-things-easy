@@ -4060,19 +4060,53 @@ function selectProject(name) {
 // 项目头部的队列控制：提前/复原/放回三个控制面动作在这里落地——
 // 它就是"这个项目现在怎么办"的地方，不要求人先回主题表。
 function _treeQueueControls(t) {
+  const out = [];
   const boostable = t.priority === 0 && TREE_LIVE.includes(t.phase)
     && !["closed", "failed", "legacy", "paused", "quarantined"].includes(t.phase);
   if (boostable) {
-    return t.queue_boost
+    out.push(t.queue_boost
       ? `<button class="btn sm" title="恢复先进先出" onclick="act({action:'deprioritize',topic:'${jsArg(t.name)}'})">↺ 复原</button>`
-      : `<button class="btn sm" title="提前到同优先级队首" onclick="act({action:'prioritize',topic:'${jsArg(t.name)}'})">↑ 提前</button>`;
+      : `<button class="btn sm" title="提前到同优先级队首" onclick="act({action:'prioritize',topic:'${jsArg(t.name)}'})">↑ 提前</button>`);
   }
   if (t.phase === "quarantined") {
     // 隔离放回与 CLI needs-human recover 同源（CAS+审计）；failed
     // 没有一键放回路径（intake.retry 一律拒绝），不给假按钮。
-    return `<button class="btn sm primary" title="人工明确放回流程" onclick="nhDo('recover','${jsArg(t.name)}')">放回</button>`;
+    out.push(`<button class="btn sm primary" title="人工明确放回流程" onclick="nhDo('recover','${jsArg(t.name)}')">放回</button>`);
   }
-  return "";
+  // topic 级 pause/resume 只对非 Quad 成立（Quad 在 Unit 上暂停，
+  // 服务端对 Quad topic 明确拒绝）；close 对所有未终态成立。
+  // 以前这三个 op 只有 API 没有按钮，人工终止/暂停只能敲 CLI。
+  const isQuad = t.engine_version === "quad_step_v1";
+  if (!isQuad && TREE_LIVE.includes(t.phase) && t.phase !== "paused")
+    out.push(`<button class="btn sm" title="人工暂停该主题" onclick="act({action:'pause',topic:'${jsArg(t.name)}'})">暂停</button>`);
+  if (!isQuad && t.phase === "paused")
+    out.push(`<button class="btn sm primary" title="恢复到暂停前阶段" onclick="act({action:'resume',topic:'${jsArg(t.name)}'})">恢复</button>`);
+  if (!["closed", "legacy"].includes(t.phase))
+    out.push(`<button class="btn sm" title="人工终止并收口交付" onclick="closeTopic('${jsArg(t.name)}')">终止</button>`);
+  return out.join("");
+}
+async function closeTopic(name) {
+  if (!confirm(`终止主题「${name}」？将按 cancelled 收口并生成交付回执，不可撤销。`)) return;
+  await act({ action: "close", topic: name, reason: "人工终止（控制台）" });
+}
+// Quad 未决议升级的人工决议：reopen 必须带证据（服务端校验），
+// keep_failed 保留失败。expected_rev/epoch 用详情里的 Unit 本体
+// 做 CAS——页面过期时服务端冲突拒绝，不盲决议。
+async function resolveEscalation(unitId, escalationId, decision, rev, epoch) {
+  const reason = prompt(decision === "reopen"
+    ? "重开理由（必填）：说明为什么现在能继续"
+    : "保留失败理由（必填）");
+  if (!reason) return;
+  let evidence = [];
+  if (decision === "reopen") {
+    const ev = prompt("证据（必填，逗号分隔的路径/引用）");
+    if (!ev) return;
+    evidence = ev.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  await act({ action: "quad_escalation_resolve", topic: state.project,
+    unit_id: unitId, escalation_id: escalationId, decision,
+    request_id: "web-" + Date.now(), expected_rev: rev,
+    expected_epoch: epoch, reason, evidence });
 }
 // 递归三角单元 meta pills（B0b 字段；全部默认值时什么都不渲染——
 // 今天视觉零变化，递归引擎 B2 接线后自动点亮，不用再改前端）。
@@ -5982,7 +6016,16 @@ function renderQuadInterventions(detail) {
       <div class="quad-meta">${esc(item.created_at || "")} · ${esc(item.who || "human")} · ${item.discard ? "归档旧计划并重规划" : "纯暂停"}</div>
       <p>${esc(item.instruction || "未附带指令")}</p><div class="quad-meta">影响单元：${esc((item.affected_unit_ids || []).join("、") || item.unit_id || "—")}</div></article>`;
   }).join("");
-  return `<section class="quad-evidence-section"><h3>人工介入</h3>
+  const openEsc = (detail.escalations || []).filter((e) => e.status === "open");
+  const escHtml = openEsc.length ? `<h3>未决议升级 · ${openEsc.length}</h3>` + openEsc.map((e) =>
+    `<article class="quad-intervention"><div class="quad-task-top"><b>${esc(e.escalation_id || "")}</b><span class="pill">open</span></div>
+      <div class="quad-meta">${esc(e.created_at || "")} · ${esc(e.cause || "")} · gate ${esc(e.gate || "")} · 轮 ${esc(e.round ?? "")}/${esc(e.limit ?? "")}</div>
+      <p>${esc(e.reason || "")}</p>
+      <div style="display:flex;gap:8px;margin-top:6px">
+        <button class="btn sm primary" onclick="resolveEscalation('${jsArg(u.unit_id)}','${jsArg(e.escalation_id)}','reopen',${Number(u.rev || 0)},${Number(u.epoch || 0)})">带证据重开</button>
+        <button class="btn sm" onclick="resolveEscalation('${jsArg(u.unit_id)}','${jsArg(e.escalation_id)}','keep_failed',${Number(u.rev || 0)},${Number(u.epoch || 0)})">保留失败</button>
+      </div></article>`).join("") : "";
+  return `<section class="quad-evidence-section">${escHtml}<h3>人工介入</h3>
     <p class="quad-hil-note">提交的指令会在安全边界生效；带指令的暂停会归档旧计划并重新规划。所有请求保留审计记录。</p>
     ${renderQuadComposer(detail)}
     <h3>请求历史 · ${(detail.interventions || []).length}${detail.interventions_truncated ? "+" : ""}</h3>

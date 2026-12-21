@@ -2076,6 +2076,9 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
         "events_truncated": events_truncated,
         "interventions": interventions,
         "interventions_truncated": interventions_truncated,
+        # 未决议升级（open）供控制台决议按钮：expected_rev/epoch 取
+        # unit 本体（to_dict），这里只给决议所需的 id/cause/status。
+        "escalations": qs.list_escalations(unit_id),
         "sessions": unit_sessions,
         "read_errors": read_errors,
     }
@@ -2364,7 +2367,15 @@ def settings() -> dict:
 
 # ── 动作 ────────────────────────────────────────────────────
 def _action(payload: dict, *, who: str = "web") -> dict:
-    """控制台写动作实现；公开入口负责失效缓存。"""
+    """控制台写动作实现；公开入口负责失效缓存。
+
+    身份口径（审计不可冒充）：`who` 只由服务端调用方给（dashboard
+    handler 在令牌校验后固定传 "web"；CLI/测试传自己的主体名）。
+    请求体里的 author/who/origin/submitted_by 一律忽略——它们是
+    客户端自报，落进审计账本就等于允许冒充他人/冒充 autonomous
+    来源改优先级。submit 的 origin 因此固定 human（控制台就是
+    人工操作面），author/submitted_by 固定为服务端 who。
+    """
     from agent_stack.flow import intake, intervention as IV
 
     store = TopicStore()
@@ -2378,7 +2389,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                            target=str(payload.get("target") or ""),
                            prompt=str(payload.get("prompt") or ""),
                            mode=str(payload.get("mode") or "steer"),
-                           author=str(payload.get("author") or who))
+                           author=who)
             return {"ok": not iv.error, "id": iv.id, "why": iv.error,
                     "intervention": iv.to_dict()}
 
@@ -2389,7 +2400,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 store, name, unit_id,
                 instruction=str(payload.get("instruction") or ""),
                 request_id=str(payload.get("request_id") or ""),
-                who=str(payload.get("author") or who))
+                who=who)
 
         if act == "quad_resume":
             from agent_stack.flow import quad_intervention as QI
@@ -2399,7 +2410,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 request_id=str(payload.get("request_id") or ""),
                 expected_epoch=int(payload.get("expected_epoch") or 0),
                 steer=str(payload.get("steer") or ""),
-                who=str(payload.get("author") or who))
+                who=who)
 
         if act == "quad_escalation_resolve":
             from agent_stack.flow import quad_escalation as QE
@@ -2415,7 +2426,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 expected_rev=int(payload.get("expected_rev") or 0),
                 expected_epoch=int(payload.get("expected_epoch") or 0),
                 reason=str(payload.get("reason") or ""), evidence=evidence,
-                who=str(payload.get("author") or who))
+                who=who)
 
         if act == "pause":
             t = store.load(name)
@@ -2443,24 +2454,6 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             store.append_event(name, {"event": "topic.resumed", "to": back,
                                       "who": who, "by": "human"})
             return {"ok": True, "phase": back}
-
-        if act == "retry":
-            # 隔离区 topic 的"放回"与 CLI `needs-human recover` 同源：
-            # 走 human_actions.recover（CAS + 审计账本）。以前这里调
-            # intake.retry，而它对 Quad/legacy 一律拒绝——按钮永远失败。
-            # 非隔离 topic 仍走 intake.retry 拿可读的拒绝原因。
-            if store.exists(name) and store.load(name).phase == \
-                    TopicPhase.QUARANTINED.value:
-                from agent_stack.flow import human_actions as HA
-                out = HA.recover(name,
-                                 phase=str(payload.get("phase") or ""),
-                                 who=who or "web", store=store)
-                return {**out, "why": "" if out.get("ok")
-                        else str(out.get("why") or "")}
-            ok, why = intake.retry(store, name,
-                                   phase=str(payload.get("phase") or ""),
-                                   by="human", note=f"web:{who}")
-            return {"ok": ok, "phase": why if ok else "", "why": "" if ok else why}
 
         if act == "close":
             t = store.load(name)
@@ -2490,24 +2483,16 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             return {"ok": True, "phase": TopicPhase.CLOSED.value,
                     "outcome": outcome}
 
-        if act in ("nh_do", "nh_resolve", "nh_snooze"):
+        if act == "nh_do":
             # 与 CLI `agent-stack needs-human` 同源：全部委托
             # flow.human_actions（resolve/snooze/retry/recover），
-            # 账本与审计口径一致。旧 nh_resolve/nh_snooze 按 sig 的
-            # 直写双轨已删——它绕过审计、重复 resolve 覆盖收据、
-            # 同 sig 多行全改；现在只是把 sig 当编号别名转发
-            # （human_actions 本就认完整 sig），旧客户端不中断。
+            # 账本与审计口径一致。旧 nh_resolve/nh_snooze sig 别名
+            # 已删（dashboard 只发 nh_do，留别名就是死 API 面；
+            # human_actions 本就认完整 sig 作 id）。
             from agent_stack.flow import human_actions as HA
 
-            if act == "nh_do":
-                op = str(payload.get("op") or "").strip()
-                iid = str(payload.get("id") or "").strip()
-            else:
-                op = "resolve" if act == "nh_resolve" else "snooze"
-                iid = str(payload.get("sig") or "").strip()
-                if not (8 <= len(iid) <= 40) or not all(
-                        c in "0123456789abcdef" for c in iid):
-                    return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
+            op = str(payload.get("op") or "").strip()
+            iid = str(payload.get("id") or "").strip()
             if op == "resolve":
                 return HA.resolve(iid, note=str(payload.get("note") or ""),
                                   who=who or "web")
@@ -2548,8 +2533,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             goal = str(payload.get("goal") or "").strip()
             if not goal:
                 return {"ok": False, "why": "目标为空"}
-            r = intake.submit(goal, origin=str(payload.get("origin") or "human"),
-                              submitted_by=str(payload.get("author") or who),
+            r = intake.submit(goal, origin="human", submitted_by=who,
                               channel="console", store=store)
             return {"ok": True, "topic": r.topic.name, "phase": r.topic.phase,
                     "priority": r.priority, "preempted": r.preempted}
@@ -2563,22 +2547,13 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             from agent_stack import limits as L
             return L.apply_preset(str(payload.get("preset") or ""), who=who)
 
-        if act == "autonomy_tick":
-            from agent_stack.flow import autonomy as A
-            return {"ok": True, "result": A.tick(force=bool(payload.get("force")))}
-
-        if act == "autonomy_toggle":
-            from agent_stack import limits as L
-            return L.set_value("autonomy.enabled",
-                               bool(payload.get("enabled")), who=who)
-
         if act in ("outbox_approve", "outbox_reject"):
             from agent_stack.store.outbox import Outbox
             item = str(payload.get("item") or "").strip()
             if not name or not item:
                 return {"ok": False, "why": "审批必须指定 topic 和 item"}
             data = Outbox(store).decide(
-                name, item, approved=(act == "outbox_approve"))
+                name, item, approved=(act == "outbox_approve"), who=who)
             return {"ok": True, "topic": name, "id": item,
                     "state": data.get("state")}
 

@@ -194,7 +194,7 @@ class _Client:
         why_paid = paid_block_reason(model, self.name)
         if why_paid:
             return f"{ERR} {why_paid}"
-        from .attempts import current
+        from .attempts import current, usage_collector
         budget = current.get()
         if budget is not None and not budget.take():
             return f"{ERR} {budget.deny_message()}"
@@ -232,6 +232,12 @@ class _Client:
             except Exception as exc:
                 print(f"model ledger write failed: {type(exc).__name__}", file=sys.stderr)
             finally:
+                # 用量接缝：真发过 HTTP 的尝试把上游 usage 累进派发点
+                # 的收集器（探活不计——不是派发成本）。未知 usage 计
+                # unknown，不冒充 0。
+                collector = usage_collector.get()
+                if collector is not None and not probe:
+                    collector.record(in_tok, out_tok)
                 try:
                     rateplan.release(attempt_id, in_tok=in_tok, out_tok=out_tok)
                 except Exception as exc:

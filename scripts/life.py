@@ -62,6 +62,7 @@ from agent_stack import llm as LLM  # 模型中间件（唯一模型入口）
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 from agent_stack.core import capabilities as CAP  # noqa: E402  角色能力唯一来源
 from agent_stack.core.jsonx import extract_json  # 纯 JSON 解析，住 core 层
+from agent_stack.core import token_budget as _TB  # noqa: E402  预算单一事实源
 from agent_stack.core import outcome as OUT  # noqa: E402  "成功"的唯一定义
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import filelock as FILELOCK  # 跨平台文件锁
@@ -186,7 +187,7 @@ def write_json(p: Path, d: dict) -> None:
 
 
 def chat(model: str, prompt: str, timeout: int, system: str = "",
-         max_tokens: int = 2000) -> str:
+         max_tokens: int = _TB.TEXT_TOKENS) -> str:
     """兼容壳：真正的实现在 `agent_stack.llm.gateway`。
 
     为什么留这个壳：life 内部还有 6 处调它，一次性全改会把这次重构的
@@ -1668,7 +1669,7 @@ def ground_truth() -> str:
 
 
 def review_text(payload: str, model: str, timeout: int = 180,
-                max_tokens: int = 3000) -> dict:
+                max_tokens: int = _TB.JUDGE_TOKENS) -> dict:
     """通用的盲审调用：把一段**已经组装好的**材料交给另一个模型判。
 
     抽出来的原因：控制面其他路径也要盲审，但它的产物不在 attempts/ 目录里，
@@ -2020,7 +2021,7 @@ def audit(aid: str) -> dict:
             if not got:
                 got = LLM.complete_json(prompt, kind="review", agent="audit",
                                         model=_m,
-                                        system=AUDIT_SYS, max_tokens=3000,
+                                        system=AUDIT_SYS, max_tokens=_TB.JUDGE_TOKENS,
                                         timeout=c["audit_timeout"]) or {}
             if CHECKER.classify(got) != "infra":
                 return (got,
@@ -3781,7 +3782,7 @@ def run_curiosity(seed_id: str = "", dry_run: bool = False) -> dict:
         seed = next((s for s in CUR.seeds() if s["id"] == seed_id), None)
     print(f"[curiosity] 种子：{(seed or {}).get('id') or '（自动挑最久没碰的）'}")
 
-    def _chat(prompt: str, timeout: int = 180, max_tokens: int = 1100) -> str:
+    def _chat(prompt: str, timeout: int = 180, max_tokens: int = _TB.JSON_TOKENS) -> str:
         return chat(c["proposer_model"], prompt, timeout,
                     "只输出 JSON 对象，不要任何其他内容。", max_tokens=max_tokens)
 
@@ -3842,7 +3843,7 @@ def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
         print("[hypothesis] dry-run：不实际执行")
         return {"stage": "hypothesis", "ok": True, "dry_run": True}
 
-    def _judge(prompt: str, timeout: int = 90, max_tokens: int = 300) -> str:
+    def _judge(prompt: str, timeout: int = 90, max_tokens: int = _TB.JSON_TOKENS) -> str:
         return chat(cfg()["proposer_model"], prompt, timeout,
                     "只输出 JSON 对象，不要任何其他内容。", max_tokens=max_tokens)
 
@@ -3983,7 +3984,7 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
     # 于是 `timeout_budget.explore_note_s` 改了没有任何地方读它。
     _nt = int(c.get("explore_note_timeout") or 900)
 
-    def _chat(prompt: str, timeout: int = 0, max_tokens: int = 2400) -> str:
+    def _chat(prompt: str, timeout: int = 0, max_tokens: int = _TB.JSON_TOKENS) -> str:
         return chat(c["proposer_model"], prompt, timeout or _nt,
                     "只输出 JSON 对象，不要任何其他内容。", max_tokens=max_tokens)
 

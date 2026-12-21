@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""待人工处置动作（console.action nh_resolve/nh_snooze）的契约。
+"""待人工处置动作（console.action nh_do resolve/snooze）的契约。
+旧 nh_resolve/nh_snooze sig 别名已删（死 API），sig 作 id 传入。
 
   [A] resolve：行内打 resolved 标记（收据留档）、渲染层不再计数；
   [B] snooze：snooze_until 未到→隐藏；过期→回屏；
@@ -73,7 +74,7 @@ class NeedsHumanActionsTest(unittest.TestCase):
     def test_a_resolve_marks_and_hides(self):
         self._write([{"sig": _sig("a"), "problem": "供应链：pillow CRITICAL",
                       "needs": "人的决定"}])
-        r = CON.action({"action": "nh_resolve", "sig": _sig("a"),
+        r = CON.action({"action": "nh_do", "op": "resolve", "id": _sig("a"),
                         "note": "升级完成"}, who="web")
         self.assertTrue(r["ok"], r)
         rows = self._rows()
@@ -87,7 +88,7 @@ class NeedsHumanActionsTest(unittest.TestCase):
     # [B] snooze：挂起隐藏、过期回屏
     def test_b_snooze_and_expiry(self):
         self._write([{"sig": _sig("b"), "problem": "x"}])
-        r = CON.action({"action": "nh_snooze", "sig": _sig("b"), "hours": 24},
+        r = CON.action({"action": "nh_do", "op": "snooze", "id": _sig("b"), "hours": 24},
                        who="web")
         self.assertTrue(r["ok"], r)
         self.assertEqual(CON._needs_human()["count"], 0)
@@ -97,7 +98,7 @@ class NeedsHumanActionsTest(unittest.TestCase):
         self._write(rows)
         self.assertEqual(CON._needs_human()["count"], 1)
         # hours 越界被钳到 168
-        r2 = CON.action({"action": "nh_snooze", "sig": _sig("b"), "hours": 9999},
+        r2 = CON.action({"action": "nh_do", "op": "snooze", "id": _sig("b"), "hours": 9999},
                         who="web")
         self.assertTrue(r2["ok"])
         until = self._rows()[0]["snooze_until"]
@@ -109,9 +110,9 @@ class NeedsHumanActionsTest(unittest.TestCase):
     def test_c_invalid_and_unknown_sig(self):
         self._write([{"sig": _sig("c"), "problem": "y"}])
         before = self.ledger.read_text(encoding="utf-8")
-        r1 = CON.action({"action": "nh_resolve", "sig": "zzz"}, who="web")
+        r1 = CON.action({"action": "nh_do", "op": "resolve", "id": "zzz"}, who="web")
         self.assertFalse(r1["ok"])
-        r2 = CON.action({"action": "nh_resolve", "sig": _sig("nope")},
+        r2 = CON.action({"action": "nh_do", "op": "resolve", "id": _sig("nope")},
                         who="web")
         self.assertFalse(r2["ok"])
         self.assertEqual(self.ledger.read_text(encoding="utf-8"), before)
@@ -119,7 +120,7 @@ class NeedsHumanActionsTest(unittest.TestCase):
     # [D] sig 留在文件里（供应链扫描的全表去重不被破坏）
     def test_d_sig_still_present_for_dedup(self):
         self._write([{"sig": _sig("d"), "problem": "z"}])
-        CON.action({"action": "nh_resolve", "sig": _sig("d")}, who="web")
+        CON.action({"action": "nh_do", "op": "resolve", "id": _sig("d")}, who="web")
         sigs = {str(r.get("sig")) for r in self._rows()}
         self.assertIn(_sig("d"), sigs)
 

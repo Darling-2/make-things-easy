@@ -57,6 +57,25 @@ def fsync_dir(path: Path | str) -> None:
         os.close(fd)
 
 
+def store_resolver(root_fn, module_globals: dict, name: str = "STORE"):
+    """动态 JsonState 解析器：root 调用时求值（不 import 冻结），
+    同 root 缓存同一实例（patch.object 契约），模块全局显式赋值
+    `name` 优先（测试/eval 注入），删掉赋值恢复动态。"""
+    cache: dict = {}
+
+    def resolve():
+        override = module_globals.get(name)
+        if override is not None:
+            return override
+        root = Path(root_fn())
+        if root not in cache:
+            cache.clear()
+            cache[root] = JsonState(root)
+        return cache[root]
+
+    return resolve
+
+
 class JsonState:
     """基于文件的实现。`root` 下的相对路径即 `name`（可含子目录）。"""
 

@@ -44,6 +44,7 @@ import scheduler as SCHED  # noqa: E402
 import topic as TOPIC  # noqa: E402
 from agent_stack import llm as LLM  # noqa: E402
 from agent_stack.core import capabilities as CAP  # noqa: E402
+from agent_stack.core import token_budget as _TB  # noqa: E402
 from agent_stack.ops import manager as MGR  # noqa: E402
 from agent_stack.runtime.sandbox import secret_partition_paths  # noqa: E402
 from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402
@@ -484,7 +485,7 @@ def _session(prompt: str, log_fn=print,
             prompt, kind="review", agent="manager",
             exclude_family=exclude_family,
             system=MANAGER_REVIEW_SYS,
-            max_tokens=2600, timeout=180) or {}
+            max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
     except Exception as exc:  # noqa: BLE001
         return f'{{"verdict":"block","reasons":["manager 调用失败：{type(exc).__name__}"]}}', \
             "unavailable", degraded

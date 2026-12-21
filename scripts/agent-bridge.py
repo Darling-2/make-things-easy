@@ -59,7 +59,9 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（跨平台）
 from agent_stack.runtime import shutdown as SHUTDOWN  # 进程级停止旗（v2/v3 同一面）
 
-AUTONOMOUS = Path.home() / ".hermes" / "autonomous"
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+
+AUTONOMOUS = _hermes_dir() / "autonomous"
 sys.path.insert(0, str(AUTONOMOUS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import liveness as LIVE  # noqa: E402  进程/会话死活判定（不用秒表猜）

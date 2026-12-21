@@ -134,7 +134,8 @@ def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
 
 def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
                   tokens_out: int = 0, active_s: float = 0.0,
-                  reservation: dict | None = None) -> None:
+                  reservation: dict | None = None,
+                  usage_known: bool | None = None) -> None:
     """结算：释放预留 + 记实际（同一笔原子调整），差额自动归还额度池。
 
     实际超过估算且越过硬上限时实际仍如实入账，然后抛
@@ -155,20 +156,32 @@ def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
             "reserved_tokens": int(res.get("tokens") or 0),
             "actual_tokens": int(tokens_in) + int(tokens_out),
             "reserved_active_s": float(res.get("active_s") or 0),
-            "actual_active_s": float(active_s)})
+            "actual_active_s": float(active_s),
+            # usage_known=False：上游没回报 usage，actual 只是已知
+            # 部分的下界，不冒充完整实际（用量接缝诚实标注）。
+            "usage_known": usage_known})
     why = _hard_budget_reason(_budgets(ctx), cur)
     if why:
         raise QuadBudgetExceeded(why)
 
 
 def _settle_reservation(ctx: QuadContext, u: QuadUnit,
-                        reservation: dict | None, *, active_s: float) -> None:
-    """无实际 token 回报的派发（LLM/审查缝不回 usage）的结算：释放全部
-    token 预留，只把实测 wall 记入 active_s。token 实际未知写 0 入账
-    是既有口径（会话账才是 token 主账），预留只作并行派发闸。"""
+                        reservation: dict | None, *, active_s: float,
+                        collector=None) -> None:
+    """派发结算：有收集器就按网关回报的真实 usage 入账（LLM/checker
+    派发以前一律记 0，硬预算在真实路径上系统性偏低）；无收集器
+    （会话失败等无回报路径）释放全部预留、只记实测 wall。收集器
+    里有未知 usage 尝试时 usage_known=False 如实标注下界。"""
     if reservation:
-        _record_usage(ctx, u, active_s=max(0.0, float(active_s)),
-                      reservation=reservation)
+        if collector is not None:
+            _record_usage(ctx, u, tokens_in=collector.tokens_in,
+                          tokens_out=collector.tokens_out,
+                          active_s=max(0.0, float(active_s)),
+                          reservation=reservation,
+                          usage_known=collector.known)
+        else:
+            _record_usage(ctx, u, active_s=max(0.0, float(active_s)),
+                          reservation=reservation)
 
 
 def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
@@ -180,14 +193,17 @@ def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
 
 
 def _call_llm(ctx: QuadContext, u: QuadUnit, prompt: str, **kw):
+    from agent_stack.gateways.model.attempts import collect_usage
     _ensure_running(ctx, u)
     reservation = _reserve_call(ctx, u, "llm")
     started = time.monotonic()
-    try:
-        result = ctx.llm(prompt, **kw)
-    finally:
-        _settle_reservation(ctx, u, reservation,
-                            active_s=time.monotonic() - started)
+    with collect_usage() as collector:
+        try:
+            result = ctx.llm(prompt, **kw)
+        finally:
+            _settle_reservation(ctx, u, reservation,
+                                active_s=time.monotonic() - started,
+                                collector=collector)
     _ensure_running(ctx, u)
     return result
 
@@ -1270,14 +1286,17 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
         # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
         kwargs["evidence"] = str(evidence)
+    from agent_stack.gateways.model.attempts import collect_usage
     started = time.monotonic()
-    try:
-        verdict = ctx.checker(material, **kwargs)
-    except Exception as exc:
-        raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
-    finally:
-        _settle_reservation(ctx, u, reservation,
-                            active_s=time.monotonic() - started)
+    with collect_usage() as collector:
+        try:
+            verdict = ctx.checker(material, **kwargs)
+        except Exception as exc:
+            raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
+        finally:
+            _settle_reservation(ctx, u, reservation,
+                                active_s=time.monotonic() - started,
+                                collector=collector)
     verdict = verdict if isinstance(verdict, dict) else {}
     infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
     passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
@@ -1971,16 +1990,19 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
 
         class _SummaryLLM:
             def complete_json(self, summary_prompt: str, **kw):
+                from agent_stack.gateways.model.attempts import collect_usage
                 _ensure_running(ctx, u)
                 reservation = _reserve_call(
                     ctx, ctx.store.load(ctx.root_id), "handoff-summary")
                 started = time.monotonic()
-                try:
-                    return ctx.llm(summary_prompt, **kw)
-                finally:
-                    _settle_reservation(
-                        ctx, u, reservation,
-                        active_s=time.monotonic() - started)
+                with collect_usage() as collector:
+                    try:
+                        return ctx.llm(summary_prompt, **kw)
+                    finally:
+                        _settle_reservation(
+                            ctx, u, reservation,
+                            active_s=time.monotonic() - started,
+                            collector=collector)
 
         constraints = [f"只能改：{', '.join(spec.get('write_set') or []) or '（未指定）'}",
                        _context_text(u)]

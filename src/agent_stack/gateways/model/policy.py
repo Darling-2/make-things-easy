@@ -930,7 +930,17 @@ def _by_economy(rows: list[dict], kind: str, difficulty: str) -> list[dict]:
 
 
 #: per-kind 排行表（config/model-rank-kind.json，多榜合成见该文件 _synthesis）
-KIND_RANK_FILE = config.CONFIG / "model-rank-kind.json"
+# 不在 import 时冻结 config.CONFIG：__getattr__ 调用时求值，
+# 显式赋值优先。内部引用经 _kind_rank_file()。
+def _kind_rank_file():
+    override = globals().get("KIND_RANK_FILE")
+    return override if override is not None else config.CONFIG / "model-rank-kind.json"
+
+
+def __getattr__(name: str):
+    if name == "KIND_RANK_FILE":
+        return _kind_rank_file()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 #: 中档优先的分数带（2026-11-13 用户口径："不要任何 agent 都优先高 rank，
 #: 应该先优先用中档位的，必要的用高 rank"）。
@@ -985,7 +995,7 @@ def _by_kind_rank(rows: list[dict], kind: str) -> list[dict]:
         return rows
     try:
         path = Path(os.environ.get("AGENT_STACK_KIND_RANK_FILE")
-                    or KIND_RANK_FILE)
+                    or _kind_rank_file())
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # noqa: swallow（表读不到=原行为）
         return rows

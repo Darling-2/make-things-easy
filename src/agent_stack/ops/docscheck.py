@@ -25,9 +25,14 @@ from agent_stack.ports import exec as PEXEC
 from agent_stack.runtime.paths import home as _home
 from agent_stack.runtime.paths import stack_root as _stack_root
 
-STACK = _stack_root()
-
-HOME = _home()
+# 不在 import 时冻结：__getattr__ 调用时求值（显式赋值优先，
+# scripts/docscheck 薄壳与 test-hygiene-gate 的 STACK 断言不变）。
+def __getattr__(name: str):
+    if name == "STACK":
+        return _stack_root()
+    if name == "HOME":
+        return _home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
@@ -46,7 +51,7 @@ def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
     worktree；如果这里写死自己的 STACK，那个契约就断了（假文档写进 worktree、
     扫描却去主仓库，永远抓不到）。抽出模块时踩过这一次。
     """
-    base = stack or STACK
+    base = stack or globals().get("STACK") or _stack_root()
     out: list[dict] = []
     binf = base / "bin" / "agent-stack"
     if not binf.exists():
@@ -145,7 +150,7 @@ def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
     """
     if limit <= 0:
         return []
-    base = stack or STACK
+    base = stack or globals().get("STACK") or _stack_root()
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for f in sorted((base / "docs").glob("*.md")):
@@ -223,7 +228,7 @@ def stale_source_docs(limit: int = 8, stack: Path | None = None) -> list[dict]:
     """
     if limit <= 0:
         return []
-    base = stack or STACK
+    base = stack or globals().get("STACK") or _stack_root()
     docs = sorted((base / "docs").glob("*.md"))
     out: list[dict] = []
     for f in docs:
@@ -265,7 +270,7 @@ def orphan_docs(limit: int = 6, stack: Path | None = None) -> list[dict]:
     """
     if limit <= 0:
         return []
-    base = stack or STACK
+    base = stack or globals().get("STACK") or _stack_root()
     all_docs = sorted((base / "docs").glob("*.md"))
     docs = [p for p in all_docs if p.name.lower() not in _DOC_INDEX_NAMES]
     if not docs:
@@ -304,7 +309,7 @@ def version_drift(stack: Path | None = None) -> list[dict]:
     为什么是闸门不是约定：__init__.__version__ 曾长期停在 0.2.0 而
     pyproject 已到 6.24.0——没有检查核对时，这种漂移靠人眼发现不了。
     """
-    base = Path(stack) if stack else STACK
+    base = Path(stack) if stack else (globals().get("STACK") or _stack_root())
     pats = (
         ("pyproject.toml", re.compile(r'^version\s*=\s*"([^"]+)"', re.M)),
         ("src/agent_stack/__init__.py",

@@ -26,7 +26,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-HERMES = Path.home() / ".hermes"
+# 不在 import 时冻结 Path.home()：隔离环境（AGENT_STACK_HOME）下
+# 旧版仍读真 ~/.hermes。__getattr__ 调用时走 runtime.paths；
+# 显式赋值 HERMES 仍优先（测试注入）。
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+
+
+def __getattr__(name: str):
+    if name == "HERMES":
+        return _hermes_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 工具 → 用哪个参数当"对象"，以及怎么描述
 _TOOL_HINT = {
@@ -44,7 +53,7 @@ _TOOL_HINT = {
 
 def profile_dbs(hermes: Path | None = None) -> list[tuple[str, Path]]:
     """所有 profile 的会话库。名字取目录名（worker / life / default …）。"""
-    root = Path(hermes or HERMES) / "profiles"
+    root = Path(hermes or globals().get("HERMES") or _hermes_dir()) / "profiles"
     out: list[tuple[str, Path]] = []
     try:
         for p in sorted(root.iterdir()):

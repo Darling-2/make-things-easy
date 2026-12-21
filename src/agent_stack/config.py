@@ -19,8 +19,18 @@ import json
 import os
 from pathlib import Path
 
-# 允许测试把整棵树指向临时目录（不污染生产数据）
-HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+# 路径常量不在 import 时冻结（第二梯队收敛）：HOME/STACK/TOPICS/
+# LIFE/HERMES/CONFIG 经模块 __getattr__ 调用时求值，唯一推导在
+# runtime.paths。旧版 import 时定死——进程内改 AGENT_STACK_HOME/
+# ROOT（测试隔离、eval overlay）后，本模块仍读真 ~/ 与源码树，
+# 与走 paths 的模块分叉。外部显式赋值（eval/test 重绑 CONFIG 等）
+# 即覆盖：赋值进模块命名空间后解析器优先认它，删掉恢复动态。
+from agent_stack.runtime.paths import config_dir as _config_dir
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+from agent_stack.runtime.paths import home as _home
+from agent_stack.runtime.paths import life_dir as _life_dir
+from agent_stack.runtime.paths import stack_root as _stack_root
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 
 
 def _stack() -> Path:
@@ -31,15 +41,29 @@ def _stack() -> Path:
     config，而走 stack_root() 的模块读真配置——两份真值。已删，隔离
     测试按既有约定同时钉 AGENT_STACK_ROOT。
     """
-    from agent_stack.runtime.paths import stack_root
-    return stack_root()
+    return _stack_root()
 
 
-STACK = _stack()
-TOPICS = HOME / "topics"
-LIFE = HOME / "life"
-HERMES = HOME / ".hermes"
-CONFIG = STACK / "config"
+def _path(name: str) -> Path:
+    override = globals().get(name)
+    if override is not None:
+        return Path(override)
+    return {"HOME": _home, "STACK": _stack_root, "TOPICS": _topics_dir,
+            "LIFE": _life_dir, "HERMES": _hermes_dir,
+            "CONFIG": _config_dir}[name]()
+
+
+_PATH_NAMES = ("HOME", "STACK", "TOPICS", "LIFE", "HERMES", "CONFIG")
+
+
+def __getattr__(name: str):
+    if name in _PATH_NAMES:
+        return _path(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_PATH_NAMES))
 
 
 def _read_json(p: Path, default: dict) -> dict:
@@ -51,12 +75,12 @@ def _read_json(p: Path, default: dict) -> dict:
 
 def life_cfg() -> dict:
     """自主循环配置（含 gateway_url / proposer_model / 各种上限）。"""
-    return _read_json(CONFIG / "life.json", {})
+    return _read_json(_path("CONFIG") / "life.json", {})
 
 
 def models_cfg() -> dict:
     """模型分配表：task_types.<kind>.chain 是候选模型列表。"""
-    return _read_json(CONFIG / "models.json", {})
+    return _read_json(_path("CONFIG") / "models.json", {})
 
 
 def gateway_url() -> str:
@@ -73,12 +97,12 @@ def private_dir() -> Path:
     raw = os.environ.get("AGENT_STACK_PRIVATE_DIR", "").strip()
     if raw:
         return Path(raw).expanduser()
-    return CONFIG / "private"
+    return _path("CONFIG") / "private"
 
 
 def secret_files() -> list[Path]:
     """密钥文件，按优先级：私有分区 secrets.env → 旧版 stack.env。"""
-    return [private_dir() / "secrets.env", CONFIG / "stack.env"]
+    return [private_dir() / "secrets.env", _path("CONFIG") / "stack.env"]
 
 
 def _secret_from_files(name: str) -> str:
@@ -162,7 +186,7 @@ def gateway_key() -> str:
 
 
 def leases_dir() -> Path:
-    return HERMES / "state" / "model-leases"
+    return _path("HERMES") / "state" / "model-leases"
 
 
 
@@ -173,8 +197,8 @@ def state_dbs() -> list[Path]:
     `~/.hermes/profiles/worker/state.db`，不在主库里。
     实测踩过：只读主库时 token 恒为 0。
     """
-    out = [HERMES / "state.db"]
-    prof = HERMES / "profiles"
+    out = [_path("HERMES") / "state.db"]
+    prof = _path("HERMES") / "profiles"
     if prof.is_dir():
         out += sorted(p / "state.db" for p in prof.iterdir()
                       if (p / "state.db").exists())

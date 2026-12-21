@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""v6.82 整系统闭环：审计遗留五项 + token 用量接缝。
+
+  [A] scripts 层无裸 max_tokens 数值（全走 core.token_budget）
+  [B] console 身份不可冒充：payload author/origin/who 被忽略
+  [C] import 冻结路径第二梯队：env 改了路径跟随、重绑优先
+  [D] limits digest 旋钮已删（无消费点不留会撒谎的旋钮）
+  [E] dashboard op 全有入口、死 op 已删
+  [F] token 用量接缝：网关 usage → 收集器 → Quad 预算结算
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+
+class V682Closure(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="v682-")
+        cls.home = Path(cls.tmp.name)
+        cls.saved = {k: os.environ.get(k) for k in (
+            "AGENT_STACK_HOME", "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
+            "AGENT_STACK_ROOT")}
+        os.environ["AGENT_STACK_HOME"] = str(cls.home)
+        os.environ["AGENT_STACK_TOPICS"] = str(cls.home / "topics")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(cls.home / "life")
+        os.environ.pop("AGENT_STACK_ROOT", None)
+
+    @classmethod
+    def tearDownClass(cls):
+        for k, v in cls.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        cls.tmp.cleanup()
+
+    # [A] scripts 裸预算扫描（负向：新写裸数字即红）
+    def test_a_scripts_no_bare_max_tokens(self):
+        pat = re.compile(
+            r"max_tokens\s*[:=]\s*(?:int\s*=\s*)?\d"
+            r"|\"max_tokens\":\s*\d"
+            r"|chat\(prompt,\s*\d+,\s*\d+\)")
+        bad = []
+        for f in sorted((ROOT / "scripts").glob("*.py")):
+            for i, ln in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                if pat.search(ln):
+                    bad.append(f"{f.name}:{i}:{ln.strip()}")
+        self.assertEqual(bad, [])
+        from agent_stack.core import token_budget as TB
+        self.assertGreater(TB.ADVISOR_TOKENS, 360)   # 旧 360 推理必空
+        self.assertIn("ADVISOR_TOKENS", TB.__all__)
+        self.assertIn("SMOKE_TOKENS", TB.__all__)
+
+    # [B] 伪造 who/author/origin 不生效
+    def test_b_console_identity_not_spoofable(self):
+        from agent_stack.apps import console as CON
+        from agent_stack.store.topic import TopicStore
+        r = CON.action({"action": "submit", "goal": "伪造身份测试目标",
+                        "author": "mallory", "who": "mallory",
+                        "origin": "autonomous",
+                        "submitted_by": "mallory"}, who="web")
+        self.assertTrue(r["ok"], r)
+        store = TopicStore()
+        t = store.load(r["topic"])
+        self.assertEqual(t.tag.origin, "human")        # 不是 autonomous
+        self.assertEqual(t.tag.submitted_by, "web")    # 不是 mallory
+        # intervene 的 author 同样只认服务端 who
+        r2 = CON.action({"action": "intervene", "topic": r["topic"],
+                         "scope": "topic", "prompt": "补充说明",
+                         "author": "mallory"}, who="web")
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(r2["intervention"]["author"], "web")
+        # 死 op 已删（负向）
+        for dead in ("retry", "autonomy_tick", "autonomy_toggle",
+                     "nh_resolve", "nh_snooze"):
+            out = CON.action({"action": dead, "topic": r["topic"]}, who="web")
+            self.assertFalse(out["ok"], (dead, out))
+
+    # [C] 冻结路径第二梯队跟随 env
+    def test_c_frozen_paths_follow_env(self):
+        from agent_stack import config
+        from agent_stack.apps import activity
+        from agent_stack.gateways.model import policy, probe, rateplan, usage
+        from agent_stack.ops import docscheck
+        from agent_stack.runtime import liveness
+        other = self.home / "other-home"
+        tree = self.home / "other-tree"
+        (tree / "config").mkdir(parents=True)
+        with patch.dict(os.environ, {"AGENT_STACK_HOME": str(other),
+                                     "AGENT_STACK_ROOT": str(tree)}):
+            self.assertEqual(config.HOME, other)
+            self.assertEqual(config.HERMES, other / ".hermes")
+            self.assertEqual(config.TOPICS, other / "topics")
+            self.assertEqual(config.STACK, tree)
+            self.assertEqual(config.CONFIG, tree / "config")
+            self.assertEqual(activity.HERMES, other / ".hermes")
+            self.assertEqual(liveness.HOME, other)
+            self.assertEqual(liveness.PROFILES,
+                             other / ".hermes" / "profiles")
+            self.assertEqual(docscheck.STACK, tree)
+            self.assertEqual(docscheck.HOME, other)
+            self.assertEqual(policy.KIND_RANK_FILE,
+                             tree / "config" / "model-rank-kind.json")
+            self.assertEqual(rateplan.RATEPLAN_FILE,
+                             tree / "config" / "rateplan.json")
+            self.assertEqual(rateplan.MODEL_LIMITS_FILE,
+                             tree / "config" / "model-limits.json")
+            self.assertEqual(usage.STORE.root,
+                             other / ".hermes" / "state" / "llm")
+            self.assertEqual(probe.STORE.root,
+                             other / ".hermes" / "state" / "llm")
+            # 同路径同一实例（patch.object 契约）
+            self.assertIs(usage.STORE, usage.STORE)
+        # 显式重绑优先，删掉恢复动态
+        config.CONFIG = self.home / "rebound"
+        try:
+            self.assertEqual(config.CONFIG, self.home / "rebound")
+        finally:
+            del config.CONFIG
+        self.assertEqual(config.CONFIG, ROOT / "config")
+
+    # [D] digest 旋钮删除
+    def test_d_digest_knobs_deleted(self):
+        from agent_stack import limits as L
+        self.assertNotIn("digest_max_tokens", L.SAFE_FALLBACK["unit"])
+        self.assertNotIn("digest_supplement_max_tokens",
+                         L.SAFE_FALLBACK["unit"])
+        disk = json.loads((ROOT / "config" / "limits.json")
+                          .read_text(encoding="utf-8"))
+        self.assertNotIn("digest_max_tokens", disk["unit"])
+        with self.assertRaises(KeyError):
+            L.set_value("unit.digest_max_tokens", 10, who="test")
+
+    # [E] console op 与 dashboard 入口对照
+    def test_e_dashboard_ops_have_entries(self):
+        console = (ROOT / "src/agent_stack/apps/console.py").read_text(
+            encoding="utf-8")
+        html = (ROOT / "dashboard/console.html").read_text(encoding="utf-8")
+        acts = set(re.findall(r'act == "([a-z_]+)"', console))
+        for m in re.finditer(r'act in \(([^)]*)\)', console):
+            acts |= set(re.findall(r'"([a-z_]+)"', m.group(1)))
+        self.assertTrue(acts)
+        missing = [a for a in sorted(acts) if a not in html]
+        self.assertEqual(missing, [], f"无 dashboard 入口的 op: {missing}")
+
+    # [F] 用量接缝：收集器 + 网关回报 + Quad 结算
+    def test_f_usage_seam(self):
+        from agent_stack.gateways.model.attempts import collect_usage
+        from agent_stack.gateways.model import gateway as GW
+        # 网关层：真发 HTTP 的尝试累进收集器，未知 usage 如实计
+        client = GW._Client("http://127.0.0.1:9", "k", "test")
+        with patch.object(GW, "paid_block_reason", return_value=""), \
+                patch("agent_stack.gateways.model.rateplan.gate",
+                      return_value=""), \
+                patch("agent_stack.gateways.model.rateplan.release"), \
+                patch.object(GW.usage, "record"), \
+                patch.object(client, "_post",
+                             return_value=("ok", 100, 40)):
+            with collect_usage() as col:
+                out = client.post("m", [{"role": "user", "content": "x"}],
+                                  100, 10, 0.2)
+            self.assertEqual(out, "ok")
+            self.assertEqual((col.tokens_in, col.tokens_out, col.calls),
+                             (100, 40, 1))
+            self.assertTrue(col.known)
+            with patch.object(client, "_post",
+                              return_value=("ok", None, None)):
+                with collect_usage() as col2:
+                    client.post("m", [{"role": "user", "content": "x"}],
+                                100, 10, 0.2)
+            self.assertFalse(col2.known)
+            self.assertEqual(col2.unknown_calls, 1)
+            # 探活不计派发成本
+            with collect_usage() as col3:
+                client.post("m", [{"role": "user", "content": "x"}],
+                            100, 10, 0.2, probe=True)
+            self.assertEqual(col3.calls, 0)
+
+        # Quad 层：_call_llm 结算真实 usage 到根 Unit（以前记 0）
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.gateways.model.attempts import usage_collector
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.store.topic import TopicStore, tag_for
+        store = TopicStore()
+        name = "v682-usage"
+        store.create(name, "用量结算", tag_for("human"))
+        store.ensure_workspace(name)
+        store.set_phase(name, "received", engine_version="quad_step_v1",
+                        unit_id="root", root_topic_id="root")
+        QuadStore(store, name).init_root("root", "用量结算", {})
+
+        def fake_llm(prompt, **kw):
+            col = usage_collector.get()
+            assert col is not None, "派发点没挂收集器"
+            col.record(1000, 500)      # 模拟网关回报
+            col.record(None, None)     # 一次未知 usage
+            return {"ok": True}
+
+        ctx = QR.QuadContext(topics=store, topic=name, root_id="root",
+                             llm=fake_llm, session=lambda *a, **k: (0, ""),
+                             checker=lambda *a, **k: {"verdict": "pass"})
+        root = ctx.store.load("root")
+        out = QR._call_llm(ctx, root, "规划")
+        self.assertEqual(out, {"ok": True})
+        usage = ctx.store.load("root").usage
+        self.assertEqual(usage["tokens_in"], 1000)
+        self.assertEqual(usage["tokens_out"], 500)
+        self.assertEqual(usage.get("reserved_tokens", 0), 0)
+        events = [json.loads(ln) for ln in
+                  (ctx.store.root / "root" / "events.jsonl")
+                  .read_text(encoding="utf-8").splitlines() if ln.strip()]
+        settle = [e for e in events if e.get("event") == "unit.budget.settle"]
+        self.assertTrue(settle)
+        self.assertEqual(settle[-1]["actual_tokens"], 1500)
+        self.assertIs(settle[-1]["usage_known"], False)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

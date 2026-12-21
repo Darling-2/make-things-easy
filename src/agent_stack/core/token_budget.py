@@ -40,6 +40,13 @@ MANAGER_TOKENS = 8192
 LESSON_TOKENS = 8192
 #: 战略提案 JSON（多条提案列表）。
 STRATEGY_TOKENS = 8192
+#: 调度顾问（scripts/dispatch）：热路径短 JSON，8s 超时封顶墙钟；档位
+#: 比 JSON 档低是**延迟语义**不是省钱——但 360 的旧值对推理模型等于
+#: 必空（reasoning 先烧完），1024 给短判断留 reasoning 余量。
+ADVISOR_TOKENS = 1024
+#: 网关冒烟自检（scripts/selftest 路由/工具/连打）：故意小输出验通路，
+#: 不是生产判断；与 PROBE 的区别是要看见 tool_calls/正文形状。
+SMOKE_TOKENS = 80
 #: 默认 API agent / HTTP openai 驱动一回合：可能要写整个文件（write_file
 #: 的 content 在 JSON 里），按规划档给；配置显式给了 max_tokens 就用配置的。
 API_AGENT_TOKENS = 16384
@@ -89,6 +96,7 @@ def is_token_limit_error(text: str) -> bool:
 __all__ = [
     "PROBE_TOKENS", "TEXT_TOKENS", "JSON_TOKENS", "JUDGE_TOKENS",
     "PLAN_TOKENS", "HANDOFF_TOKENS", "MANAGER_TOKENS", "LESSON_TOKENS",
-    "STRATEGY_TOKENS", "API_AGENT_TOKENS", "ESCALATION_CAP",
+    "STRATEGY_TOKENS", "ADVISOR_TOKENS", "SMOKE_TOKENS",
+    "API_AGENT_TOKENS", "ESCALATION_CAP",
     "SHRINK_FLOOR", "escalate", "shrink", "is_token_limit_error",
 ]

@@ -29,6 +29,7 @@ from pathlib import Path
 STACK = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(STACK / "src"))
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
+from agent_stack.core import token_budget as _TB
 
 TIERS = ["auto:planner", "auto:executor", "auto:reviewer"]
 TOOLS = [{
@@ -109,7 +110,7 @@ def cmd_models(_args) -> int:
         code, body, via = post("chat/completions", {
             "model": m,
             "messages": [{"role": "user", "content": "say ok"}],
-            "max_tokens": 8,
+            "max_tokens": _TB.PROBE_TOKENS,
         }, timeout=45)
         dt = time.time() - t0
         if code == 200 and isinstance(body, dict) and body.get("choices"):
@@ -134,7 +135,7 @@ def cmd_tiers(_args) -> int:
         for label, tools in (("纯文本", False), ("带工具", True)):
             body = {"model": tier,
                     "messages": [{"role": "user", "content": "What is the weather in Beijing? Use the tool."}],
-                    "max_tokens": 80}
+                    "max_tokens": _TB.SMOKE_TOKENS}
             if tools:
                 body["tools"] = TOOLS
             t0 = time.time()
@@ -168,7 +169,7 @@ def cmd_burst(args) -> int:
         code, resp, via = post("chat/completions", {
             "model": "auto:executor",
             "messages": [{"role": "user", "content": f"第{i}次：用一个词回答"}],
-            "max_tokens": 20,
+            "max_tokens": _TB.SMOKE_TOKENS,
             "tools": TOOLS,
         })
         dt = time.time() - t0

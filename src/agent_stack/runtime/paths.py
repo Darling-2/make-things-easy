@@ -69,3 +69,14 @@ def config_dir() -> Path:
 def config_file(name: str) -> Path:
     """config/<name>：所有配置文件的唯一路径入口。"""
     return config_dir() / name
+
+
+def hermes_dir() -> Path:
+    """Hermes 个人目录 <home>/.hermes：调用时求值认 AGENT_STACK_HOME，
+    不许各模块 import 时 Path.home() 冻结（隔离环境会读真 ~/.hermes）。"""
+    return home() / ".hermes"
+
+
+def topics_dir() -> Path:
+    """topics 根 <home>/topics（同上，调用时求值）。"""
+    return home() / "topics"

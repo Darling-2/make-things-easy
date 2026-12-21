@@ -366,7 +366,8 @@ def _chmod_quiet(path: Path, mode: int) -> None:
 def run(*, root=None, check: bool = False, force: bool = False,
         upgrade: bool = False, import_mcp=None,
         which=None, opener=None, environ=None,
-        timeout: float = 2.0) -> dict:
+        timeout: float = 2.0, smoke: bool = False,
+        smoke_timeout: float = 60.0, smoke_out=None) -> dict:
     """执行（或 --check 预演）bootstrap。返回结构化结果供 render/--json。
 
     ``upgrade`` 迁移现有 agents.json 到当前 schema；``import_mcp``
@@ -380,10 +381,14 @@ def run(*, root=None, check: bool = False, force: bool = False,
     base, mode = _root(root, environ)
     # 传原始 root 而非解析后的 base：discovery 自行解析，形态标注
     # 与 bootstrap 一致（传 base 会被误标 explicit）。
+    # 冒烟是 discovery 的 opt-in 真机留证，bootstrap 只转发：
+    # 默认不跑（费 token/起进程）；--smoke-out 给了即隐含开启。
     matrix = discovery.report(which=which, opener=opener,
                               gateways=BOOTSTRAP_GATEWAYS,
                               timeout=timeout, root=root,
-                              environ=environ)
+                              environ=environ,
+                              smoke=smoke or bool(smoke_out),
+                              smoke_timeout=smoke_timeout)
     actions: list[dict] = materialize_resources(base, check=check)
 
     # ── agents.json：存在绝不覆盖，--force 先备份；
@@ -536,6 +541,15 @@ def run(*, root=None, check: bool = False, force: bool = False,
             "探测+配置生成，跑任务需 clone 仓库或等 flow console "
             "entry point 入包",
         ]
+    if smoke_out:
+        if check:
+            actions.append({"path": str(smoke_out),
+                            "action": "would_write_smoke_out",
+                            "detail": "--check 只读预演，冒烟留证不落盘"})
+        else:
+            written = discovery.write_smoke_out(matrix, smoke_out)
+            actions.append({"path": written, "action": "smoke_out",
+                            "detail": "冒烟留证 JSON（无密钥/完整输出）"})
     warnings = list(import_warnings)
     if mcp_import.get("imported"):
         warnings.append(
@@ -591,6 +605,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--import-mcp", default="", metavar="PATH",
                         help="导入生态 .mcp.json 的 server 声明"
                              "（一律 disabled，同名跳过不覆盖）")
+    parser.add_argument("--smoke", action="store_true",
+                        help="opt-in 真机冒烟（转发 discovery：CLI 模板"
+                             "最小提示 + 活网关最小 chat + MCP 数工具；"
+                             "费 token/起进程，默认不跑）")
+    parser.add_argument("--smoke-timeout", type=float, default=60.0,
+                        metavar="秒", help="冒烟单项超时（默认 60）")
+    parser.add_argument("--smoke-out", default="", metavar="PATH",
+                        help="冒烟留证 JSON 写到 PATH（给了即隐含 "
+                             "--smoke；--check 时不落盘）")
     parser.add_argument("--json", action="store_true", help="机器可读输出")
     parser.add_argument("--root", default="",
                         help="配置根（默认：仓库布局优先，包安装形态落 "
@@ -599,7 +622,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = run(root=args.root or None, check=args.check,
                      force=args.force, upgrade=args.upgrade,
-                     import_mcp=args.import_mcp or None)
+                     import_mcp=args.import_mcp or None,
+                     smoke=args.smoke,
+                     smoke_timeout=args.smoke_timeout,
+                     smoke_out=args.smoke_out or None)
     except ValueError as exc:
         print(f"✗ {exc}")
         return 2
@@ -608,6 +634,9 @@ def main(argv: list[str] | None = None) -> int:
                          default=str))
     else:
         print(render(result))
+    smoke = (result.get("matrix") or {}).get("smoke") or {}
+    if smoke.get("ran") and (smoke.get("summary") or {}).get("failed"):
+        return 1
     return 0
 
 

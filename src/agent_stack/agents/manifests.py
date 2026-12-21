@@ -45,7 +45,7 @@ BUILTIN: dict[str, dict] = {
     },
     "codex": {
         "commands": ["codex"],
-        "argv_template": ["codex", "exec", "{prompt}",
+        "argv_template": ["codex", "exec", "--skip-git-repo-check", "{prompt}",
                           {"when": "model",
                            "argv": ["-m", "{model}"]}],
         "capabilities": ["code", "write", "search", "tools"],

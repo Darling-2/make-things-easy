@@ -10,6 +10,14 @@ Ollama 网关活没活（带鉴权探测，密钥只报有无）、agents.json �
 默认只读且不起子进程：``probe=True`` 才逐个跑 agent ``--version``，
 ``probe_mcp=True`` 才真拉起已启用的 MCP server 数工具。旧字段
 ``agents`` / ``gateways`` 形状不变，其余分区为增补。
+
+冒烟（``smoke=True``，CLI ``--smoke``）是 opt-in 的真机留证：
+逐个已发现 CLI agent 用 manifest 模板跑最小提示、每个活网关发
+一条最小 chat、每个已启用 MCP server 数工具，结果进
+``matrix["smoke"]``。它费 token、起进程，所以默认绝不跑——
+未显式开启时 smoke 分区如实标 skipped，不伪装已验证。内置
+manifest 模板的 ``builtin-unverified`` 与真网关/MCP 实连，
+靠用户在自己机器上跑一次冒烟留证（``--smoke-out`` 存 JSON）。
 """
 from __future__ import annotations
 
@@ -17,9 +25,15 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 #: pip/pipx 分发必须带齐的出厂资源（相对资源根）。核过运行时读者：
@@ -227,11 +241,263 @@ def _probe_version(agent: dict, timeout: float) -> dict:
                 "error": f"{type(exc).__name__}: {exc}"}
 
 
+
+#: 冒烟提示：不含任何用户数据，只证明模板/登录态/供给链能往返。
+SMOKE_PROMPT = "只回复 OK，不要做任何其他事。Reply with exactly: OK"
+SMOKE_DEFAULT_TIMEOUT = 60.0
+_EXCERPT = 200
+
+
+def _excerpt(text: str) -> str:
+    return " ".join(str(text or "").split())[:_EXCERPT]
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """超时杀整个进程组（CLI agent 常再拉子进程，只杀父进程会留孤儿）。"""
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:  # noqa: swallow（进程可能已自行退出，杀不到不算冒烟失败）
+        pass
+
+
+def _smoke_cli_agent(agent: dict, timeout: float) -> dict:
+    """一个已发现 CLI agent 的冒烟：manifest 模板真渲染、真执行。
+
+    在临时空目录跑（不碰用户工作区），不重试。native（hermes）
+    无 argv 模板——它走原生会话形状，冒烟如实标 skipped，
+    不拿模板路径冒充原生路径已验证。
+    """
+    manifest = agent.get("manifest") or {}
+    row = {"name": str(agent.get("name") or ""),
+           "command": str(agent.get("command") or ""),
+           "template_source": str(manifest.get("template_source") or ""),
+           "status": "failed", "rc": None, "elapsed_s": None,
+           "reply_ok": False, "output_excerpt": "",
+           "stderr_excerpt": "", "error": ""}
+    tmpl = manifest.get("argv_template") or []
+    if manifest.get("native") or not tmpl:
+        row["status"] = "skipped"
+        row["error"] = "native agent 无 argv 模板（走原生会话形状），模板冒烟不适用"
+        return row
+    try:
+        from agent_stack.core.execution import render_template
+        argv = render_template(list(tmpl), prompt=SMOKE_PROMPT)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（模板渲染失败是冒烟结果）
+        row["error"] = f"模板渲染失败：{type(exc).__name__}: {exc}"
+        return row
+    if not argv:
+        row["error"] = "模板渲染出空 argv"
+        return row
+    # 模板头是命令名，发现结果是绝对路径：用发现路径执行，
+    # 不依赖冒烟进程的 PATH 与发现时一致。
+    if row["command"]:
+        argv[0] = row["command"]
+    env = {**os.environ, **(manifest.get("env") or {})}
+    started = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-stack-smoke-") as td:
+            proc = subprocess.Popen(
+                argv, cwd=td, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=(os.name == "posix"))
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc)
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except Exception:  # noqa: swallow（杀后收尸失败，超时结论不变）
+                    out, err = "", ""
+                row["elapsed_s"] = round(time.monotonic() - started, 3)
+                row["error"] = f"超时 {timeout}s 已杀进程组（不重试）"
+                row["output_excerpt"] = _excerpt(out)
+                row["stderr_excerpt"] = _excerpt(err)
+                return row
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（起不来是冒烟结果）
+        row["elapsed_s"] = round(time.monotonic() - started, 3)
+        row["error"] = f"{type(exc).__name__}: {exc}"
+        return row
+    row["elapsed_s"] = round(time.monotonic() - started, 3)
+    row["rc"] = proc.returncode
+    row["output_excerpt"] = _excerpt(out)
+    row["stderr_excerpt"] = _excerpt(err)
+    row["reply_ok"] = "OK" in (out or "").upper()
+    if proc.returncode == 0 and (out or "").strip():
+        row["status"] = "ok"
+    elif proc.returncode == 0:
+        row["error"] = "rc=0 但无输出：不算成功回复"
+    else:
+        row["error"] = f"rc={proc.returncode}"
+    return row
+
+
+def _chat_endpoint(base_url: str) -> str:
+    """网关 base_url → chat endpoint。路径后缀从预设生成器取
+    （单一事实源在 external_gateway），不在此再写一份。"""
+    from agent_stack.gateways.model import external_gateway
+    ref = external_gateway.resolve("ollama")
+    suffix = external_gateway.driver_defaults("ollama")["endpoint"][
+        len(ref["base_url"]):]
+    return str(base_url or "").rstrip("/") + suffix
+
+
+def _smoke_gateway(gw: dict, timeout: float, *, opener=None,
+                   root=None, environ=None) -> dict:
+    """一个网关预设的冒烟：活网关选第一个模型发最小 chat。
+
+    未响应/无模型/要密钥但没配 → skipped 并说明，不发请求。
+    密钥只进请求头，永不进报告行。
+    """
+    from agent_stack.gateways.model import external_gateway
+    row = {"gateway": str(gw.get("gateway") or ""),
+           "base_url": str(gw.get("base_url") or ""),
+           "status": "failed", "model": "", "http_status": None,
+           "elapsed_s": None, "reply_ok": False,
+           "output_excerpt": "", "error": ""}
+    if not gw.get("ok"):
+        row["status"] = "skipped"
+        row["error"] = "网关未响应（见 gateways 分区），不发 chat"
+        return row
+    models = [str(m) for m in (gw.get("models") or []) if str(m)]
+    if not models:
+        row["status"] = "skipped"
+        row["error"] = "网关活着但 /models 无模型可选"
+        return row
+    key_env = str(gw.get("key_env") or "")
+    if key_env and not gw.get("key_present"):
+        row["status"] = "skipped"
+        row["error"] = f"要密钥但 {key_env} 未配置，不发 chat"
+        return row
+    row["model"] = models[0]
+    key = (external_gateway.read_key(key_env, root=root, environ=environ)
+           if key_env else "")
+    payload = {"model": row["model"],
+               "messages": [{"role": "user", "content": SMOKE_PROMPT}],
+               "max_tokens": 16, "stream": False}
+    req = urllib.request.Request(
+        _chat_endpoint(row["base_url"]),
+        data=json.dumps(payload).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 **({"Authorization": f"Bearer {key}"} if key else {})})
+    open_fn = opener or urllib.request.urlopen
+    started = time.monotonic()
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            row["http_status"] = int(getattr(resp, "status", 200) or 200)
+            body = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        row["elapsed_s"] = round(time.monotonic() - started, 3)
+        row["http_status"] = int(exc.code)
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: swallow（错误体读不到只报状态码）
+            detail = ""
+        row["error"] = f"HTTP {exc.code}"
+        row["output_excerpt"] = _excerpt(detail)
+        return row
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（连不上是冒烟结果）
+        row["elapsed_s"] = round(time.monotonic() - started, 3)
+        row["error"] = f"{type(exc).__name__}: {exc}"
+        return row
+    row["elapsed_s"] = round(time.monotonic() - started, 3)
+    try:
+        data = json.loads(body)
+        content = ((data.get("choices") or [{}])[0]
+                   .get("message") or {}).get("content")
+    except Exception:  # noqa: swallow（非 JSON 响应按无回复处理并留摘录）
+        content = None
+    if isinstance(content, list):
+        content = "".join(str(part.get("text") or "")
+                          for part in content if isinstance(part, dict))
+    text = str(content or "")
+    row["output_excerpt"] = _excerpt(text or body)
+    row["reply_ok"] = "OK" in text.upper()
+    if row["http_status"] == 200 and text.strip():
+        row["status"] = "ok"
+    else:
+        row["error"] = (f"HTTP {row['http_status']} 但无回复内容"
+                        if row["http_status"] == 200
+                        else f"HTTP {row['http_status']}")
+    return row
+
+
+def _smoke_mcp_rows(section: dict) -> list[dict]:
+    rows = []
+    for s in section.get("servers") or []:
+        if not s.get("enabled"):
+            rows.append({"name": s.get("name", ""), "status": "skipped",
+                         "tools": None,
+                         "error": "disabled：冒烟不启用未授权 server"})
+        elif s.get("error"):
+            rows.append({"name": s.get("name", ""), "status": "failed",
+                         "tools": None, "error": s["error"]})
+        else:
+            rows.append({"name": s.get("name", ""), "status": "ok",
+                         "tools": s.get("tools"), "error": ""})
+    return rows
+
+
+def run_smoke(agents: list, gateways: list, agents_cfg: dict, *,
+              timeout: float = SMOKE_DEFAULT_TIMEOUT, opener=None,
+              root=None, environ=None,
+              mcp_section: dict | None = None) -> dict:
+    """opt-in 冒烟全量：CLI 模板 + 网关最小 chat + MCP 数工具。
+
+    只在调用方显式要求时跑（费 token/起进程）。每项独立成败，
+    一项失败不拖垮其余；不重试（冒烟证明的是此刻这条链）。
+    """
+    timeout = max(float(timeout or SMOKE_DEFAULT_TIMEOUT), 0.1)
+    cli = [_smoke_cli_agent(a, timeout) for a in agents or []]
+    gws = [_smoke_gateway(g, timeout, opener=opener, root=root,
+                          environ=environ) for g in gateways or []]
+    section = mcp_section
+    if section is None or not section.get("probed"):
+        section = _mcp_section(agents_cfg or {}, probe_mcp=True,
+                               timeout=timeout)
+    mcp = _smoke_mcp_rows(section)
+    rows = cli + gws + mcp
+    return {
+        "ran": True,
+        "prompt": SMOKE_PROMPT,
+        "timeout_s": timeout,
+        "cli": cli, "gateways": gws, "mcp": mcp,
+        "summary": {
+            "ok": sum(1 for r in rows if r["status"] == "ok"),
+            "failed": sum(1 for r in rows if r["status"] == "failed"),
+            "skipped": sum(1 for r in rows if r["status"] == "skipped"),
+        },
+    }
+
+
+def write_smoke_out(matrix: dict, path) -> str:
+    """冒烟留证 JSON：平台 + smoke 分区（摘录封顶、无密钥、
+    无完整输出）。返回写入路径。"""
+    doc = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "platform": matrix.get("platform") or {},
+        "install": matrix.get("install") or {},
+        "smoke": matrix.get("smoke") or {},
+    }
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(doc, ensure_ascii=False, indent=2,
+                                 default=str) + "\n", encoding="utf-8")
+    return str(target)
+
+
 def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
            timeout: float = 2.0, root=None, probe: bool = False,
-           probe_mcp: bool = False, environ=None) -> dict:
+           probe_mcp: bool = False, environ=None,
+           smoke: bool = False,
+           smoke_timeout: float = SMOKE_DEFAULT_TIMEOUT) -> dict:
     """能力矩阵。gateways 默认保持 magpie/litellm（旧口径）；
-    bootstrap 传 ("magpie", "litellm", "ollama") 全探。"""
+    bootstrap 传 ("magpie", "litellm", "ollama") 全探。
+    ``smoke=True`` 才跑 opt-in 冒烟（费 token/起进程）；默认
+    smoke 分区如实标 skipped。"""
     from agent_stack.agents import registry
     from agent_stack.gateways.model import external_gateway
     which_fn = which or shutil.which
@@ -248,6 +514,20 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
             gw, timeout=timeout, opener=opener, root=base,
             environ=environ))
     agents_cfg, cfg_error = _read_agents_config(base)
+    mcp = _mcp_section(agents_cfg, probe_mcp=probe_mcp,
+                       timeout=timeout)
+    if smoke:
+        smoke_section = run_smoke(
+            agents, probes, agents_cfg, timeout=smoke_timeout,
+            opener=opener, root=base, environ=environ,
+            mcp_section=mcp if probe_mcp else None)
+    else:
+        smoke_section = {
+            "ran": False,
+            "skipped": "未显式 --smoke：冒烟费 token/起进程，默认不跑",
+            "cli": [], "gateways": [], "mcp": [],
+            "summary": {"ok": 0, "failed": 0, "skipped": 0},
+        }
     res_root = resource_root()
     return {
         "install": {
@@ -259,8 +539,8 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
         "platform": _platform(which_fn),
         "agents": agents,
         "gateways": probes,
-        "mcp": _mcp_section(agents_cfg, probe_mcp=probe_mcp,
-                            timeout=timeout),
+        "mcp": mcp,
+        "smoke": smoke_section,
         "config": _config_section(base, agents_cfg, cfg_error),
     }
 
@@ -325,6 +605,46 @@ def render(rep: dict) -> str:
                              f" {s.get('command', '')}{tools}{err}")
         else:
             lines.append("MCP server：未声明（agents.json mcp_servers 为空）")
+    smoke = rep.get("smoke") or {}
+    if smoke:
+        if not smoke.get("ran"):
+            lines.append(f"冒烟：未跑（{smoke.get('skipped', '')}）")
+        else:
+            summ = smoke.get("summary") or {}
+            lines.append(
+                f"冒烟（opt-in 真机留证，单项超时 "
+                f"{smoke.get('timeout_s')}s）：ok {summ.get('ok', 0)} / "
+                f"失败 {summ.get('failed', 0)} / "
+                f"跳过 {summ.get('skipped', 0)}")
+            def _secs(r):
+                return (f"{r['elapsed_s']}s"
+                        if r.get("elapsed_s") is not None else "-")
+
+            for r in smoke.get("cli") or []:
+                lines.append(
+                    f"  cli {r.get('name', ''):<10} {r.get('status')} "
+                    f"rc={r.get('rc')} {_secs(r)} "
+                    f"[{r.get('template_source', '')}]"
+                    + (f" 回复：{r['output_excerpt']}"
+                       if r.get("output_excerpt") else "")
+                    + (f" ({r['error']})" if r.get("error") else "")
+                    + (f" stderr：{r['stderr_excerpt']}"
+                       if r.get("status") == "failed"
+                       and r.get("stderr_excerpt") else ""))
+            for r in smoke.get("gateways") or []:
+                lines.append(
+                    f"  网关 {r.get('gateway', ''):<10} {r.get('status')} "
+                    f"model={r.get('model') or '-'} "
+                    f"http={r.get('http_status')} {_secs(r)}"
+                    + (f" 回复：{r['output_excerpt']}"
+                       if r.get("output_excerpt") else "")
+                    + (f" ({r['error']})" if r.get("error") else ""))
+            for r in smoke.get("mcp") or []:
+                lines.append(
+                    f"  mcp {r.get('name', ''):<10} {r.get('status')}"
+                    + (f" 工具 {r['tools']} 个"
+                       if r.get("tools") is not None else "")
+                    + (f" ({r['error']})" if r.get("error") else ""))
     cfg = rep.get("config") or {}
     if cfg:
         aj = cfg.get("agents_json") or {}
@@ -350,6 +670,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="逐个跑 agent --version（起子进程）")
     parser.add_argument("--probe-mcp", action="store_true",
                         help="真拉起已启用 MCP server 数工具")
+    parser.add_argument("--smoke", action="store_true",
+                        help="opt-in 真机冒烟：CLI 模板最小提示 + "
+                             "活网关最小 chat + MCP 数工具"
+                             "（费 token/起进程，默认不跑）")
+    parser.add_argument("--smoke-timeout", type=float,
+                        default=SMOKE_DEFAULT_TIMEOUT, metavar="秒",
+                        help="冒烟单项超时（默认 60）")
+    parser.add_argument("--smoke-out", default="", metavar="PATH",
+                        help="冒烟留证 JSON 写到 PATH（无密钥/完整输出；"
+                             "给了即隐含 --smoke）")
     parser.add_argument("--root", default="",
                         help="仓库根（默认文件位置推导）")
     parser.add_argument("--gateways", default="magpie,litellm,ollama",
@@ -357,11 +687,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     names = tuple(n.strip() for n in args.gateways.split(",") if n.strip())
     rep = report(gateways=names, root=args.root or None,
-                 probe=args.probe, probe_mcp=args.probe_mcp)
+                 probe=args.probe, probe_mcp=args.probe_mcp,
+                 smoke=args.smoke or bool(args.smoke_out),
+                 smoke_timeout=args.smoke_timeout)
+    if args.smoke_out:
+        print(f"冒烟留证已写 {write_smoke_out(rep, args.smoke_out)}")
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
     else:
         print(render(rep))
+    smoke = rep.get("smoke") or {}
+    if smoke.get("ran") and (smoke.get("summary") or {}).get("failed"):
+        return 1
     return 0
 
 

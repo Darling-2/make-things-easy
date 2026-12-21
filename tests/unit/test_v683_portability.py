@@ -879,6 +879,122 @@ def test_supply_unification(tmp: Path) -> None:
         server.server_close()
 
 
+
+def test_smoke_opt_in(tmp: Path) -> None:
+    """冒烟 opt-in：默认不跑；假 CLI 成功/失败/超时三态；假网关
+    最小 chat；密钥不进报告；留证 JSON 无完整输出。"""
+    from agent_stack.apps import discovery as DISC
+
+    # 默认不冒烟：matrix smoke 分区如实标 skipped，不起进程不发请求
+    rep = DISC.report(which=lambda n: None, gateways=(), root=tmp)
+    check("默认不冒烟", rep["smoke"]["ran"] is False
+          and "未显式" in rep["smoke"]["skipped"], str(rep["smoke"]))
+
+    def fake_agent(name: str, body: str) -> dict:
+        script = tmp / f"{name}.py"
+        script.write_text(body, encoding="utf-8")
+        manifest = MANIFESTS.manifest_for(name, {
+            "command": sys.executable,
+            "argv_template": [sys.executable, str(script), "{prompt}"]})
+        return {"name": name, "command": sys.executable,
+                "manifest": manifest}
+
+    agents = [
+        fake_agent("fake-ok", "print('OK')\n"),
+        fake_agent("fake-bad",
+                   "import sys; print('boom', file=sys.stderr); "
+                   "sys.exit(3)\n"),
+        fake_agent("fake-slow", "import time; time.sleep(30)\n"),
+        {"name": "hermes", "command": "/bin/hermes",
+         "manifest": MANIFESTS.manifest_for("hermes")},
+    ]
+
+    seen: dict = {}
+
+    class _Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {
+                "content": "OK"}}]}).encode()
+
+    def fake_opener(req, timeout=None):
+        seen["url"] = req.full_url
+        seen["auth"] = req.get_header("Authorization")
+        seen["payload"] = json.loads(req.data.decode())
+        seen["timeout"] = timeout
+        return _Resp()
+
+    gateways = [
+        {"gateway": "magpie", "ok": True,
+         "base_url": "http://127.0.0.1:9/v1", "models": ["m1", "m2"],
+         "key_env": "MAGPIE_KEY", "key_present": True},
+        {"gateway": "litellm", "ok": False,
+         "base_url": "http://127.0.0.1:4000/v1", "models": [],
+         "key_env": "LITELLM_API_KEY", "key_present": False},
+        {"gateway": "ollama", "ok": True,
+         "base_url": "http://127.0.0.1:11434/v1", "models": [],
+         "key_env": "", "key_present": False},
+        {"gateway": "openrouter", "ok": True,
+         "base_url": "https://openrouter.ai/api/v1",
+         "models": ["x/y"], "key_env": "OPENROUTER_API_KEY",
+         "key_present": False},
+    ]
+    smoke = DISC.run_smoke(
+        agents, gateways,
+        {"mcp_servers": {"off-one": {"command": "nope",
+                                     "enabled": False}}},
+        timeout=0.6, opener=fake_opener,
+        environ={"MAGPIE_KEY": "smoke-secret-value"})
+    cli = {r["name"]: r for r in smoke["cli"]}
+    check("假 CLI 冒烟成功", cli["fake-ok"]["status"] == "ok"
+          and cli["fake-ok"]["rc"] == 0
+          and cli["fake-ok"]["reply_ok"] is True
+          and cli["fake-ok"]["elapsed_s"] is not None, str(cli))
+    check("假 CLI 冒烟失败如实", cli["fake-bad"]["status"] == "failed"
+          and cli["fake-bad"]["rc"] == 3
+          and "boom" in cli["fake-bad"]["stderr_excerpt"], str(cli))
+    check("假 CLI 冒烟超时杀组", cli["fake-slow"]["status"] == "failed"
+          and "超时" in cli["fake-slow"]["error"]
+          and cli["fake-slow"]["elapsed_s"] < 10, str(cli))
+    check("native 冒烟跳过不冒充", cli["hermes"]["status"] == "skipped",
+          str(cli))
+    gws = {r["gateway"]: r for r in smoke["gateways"]}
+    check("假网关最小 chat 成功", gws["magpie"]["status"] == "ok"
+          and gws["magpie"]["model"] == "m1"
+          and gws["magpie"]["http_status"] == 200, str(gws))
+    check("chat 请求形状", seen["url"].endswith("/v1/chat/completions")
+          and seen["payload"]["model"] == "m1"
+          and seen["payload"]["max_tokens"] <= 16
+          and seen["auth"] == "Bearer smoke-secret-value", str(seen))
+    check("网关跳过三态", gws["litellm"]["status"] == "skipped"
+          and gws["ollama"]["status"] == "skipped"
+          and gws["openrouter"]["status"] == "skipped", str(gws))
+    check("disabled MCP 冒烟跳过",
+          smoke["mcp"][0]["status"] == "skipped", str(smoke["mcp"]))
+    check("汇总计数", smoke["summary"] == {"ok": 2, "failed": 2,
+                                           "skipped": 5},
+          str(smoke["summary"]))
+    check("密钥不进冒烟报告",
+          "smoke-secret-value" not in json.dumps(smoke))
+    out = tmp / "smoke-evidence.json"
+    DISC.write_smoke_out({"platform": {"os": "test"}, "smoke": smoke},
+                         out)
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    check("留证 JSON 形状", doc["smoke"]["ran"] is True
+          and "generated_at" in doc
+          and "smoke-secret-value" not in out.read_text(encoding="utf-8"))
+    rendered = DISC.render({"smoke": smoke})
+    check("冒烟人读渲染", "冒烟" in rendered and "fake-ok" in rendered,
+          rendered)
+
+
 def main() -> int:
     test_manifests()
     print("  ✓ manifest 清单/覆盖/用户文件/校验")
@@ -920,6 +1036,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         test_supply_unification(Path(td))
     print("  ✓ 供给统一（secrets 同源/provider 引用/空 model 不发）")
+    with tempfile.TemporaryDirectory() as td:
+        test_smoke_opt_in(Path(td))
+    print("  ✓ 冒烟 opt-in（假 CLI 三态/假网关/默认不跑/留证）")
     print("全部通过")
     return 0
 

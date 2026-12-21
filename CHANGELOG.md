@@ -18,7 +18,8 @@
 - 配置 schema 版本与迁移：agents.json 带 `schema_version`（当前 1，bootstrap 生成即写）；无版本旧格式兼容，未来版本运行时 fail-closed 拒绝猜测；`bootstrap --upgrade` 迁移现有配置（补版本、MAGPIE_API_KEY→MAGPIE_KEY、opts.mcp 上提，先备份、幂等）；config validate 报告版本状态（缺失警告、未来版本报错）。
 - .mcp.json 生态导入：`bootstrap --import-mcp <path>` 合并 stdio/HTTP server 声明，一律 disabled 待人工启用，同名跳过不覆盖，明文密钥警告点名不报值，agents.json 不存在时先生成再合并，--check 只预演。
 - 供给定义收口：api 驱动条目支持 `provider` 引用预设（magpie/litellm/ollama/openrouter），endpoint/api_key_env 运行时从预设补、显式字段优先、未知 provider fail-closed；bootstrap 生成的网关驱动改 provider 形态不再硬编码 endpoint；api/http 驱动密钥与主路同源（环境 → secrets.env → stack.env，此前只读环境变量）；空 model 不发请求，错误给出可选模型获取方式。
-- 未证明：内置 CLI 模板未逐家真机验证；真网关/真 MCP server 实连待真机冒烟（本地假网关/假 server 契约测试已覆盖路径）。
+- 真机冒烟工具：`discovery --smoke`（bootstrap `--smoke` 转发）opt-in 留证——已发现 CLI agent 用 manifest 模板跑最小提示（临时空目录、超时杀进程组、不重试）、活网关最小 chat、已启用 MCP 数工具，结果进矩阵 smoke 分区，`--smoke-out` 存无密钥/无完整输出的留证 JSON；默认绝不跑（费 token/起进程），未开启如实标 skipped。
+- 未证明：内置 CLI 模板未逐家真机验证；真网关/真 MCP server 实连待真机冒烟（本地假网关/假 server 契约测试已覆盖路径，`--smoke` 已备好一键留证但仓库内尚无真机留证）。
 
 ## [6.80.1] — 2026-12-21
 

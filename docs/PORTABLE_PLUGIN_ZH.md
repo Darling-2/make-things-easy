@@ -71,7 +71,7 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
 `template_source="builtin-unverified"`——未经逐家真机验证；
 `discovery --probe` 的版本探测只证明二进制在、版本可读，
 不证明 flag 语义与登录态。厂商改 flag 时改配置覆盖即可，
-不等系统发版。非 Hermes 本机 CLI 自带模型供给：不占本机模型
+不等系统发版。真机留证靠 opt-in 冒烟（见下「真机冒烟」）。非 Hermes 本机 CLI 自带模型供给：不占本机模型
 租约，但仍套本机沙箱（隔离责任不外包给 agent 自觉）。
 
 ## 厂商更新免疫（能力探测与参数协商）
@@ -115,13 +115,33 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   `scripts/flow.py run` 单步推进、gateway/dashboard 独立起。
 - 数据根可配（AGENT_STACK_HOME/TOPICS），仓库不存运行状态。
 
+## 真机冒烟（把「未证明」一键变成留证）
+
+`python3 -m agent_stack.apps.discovery --smoke`（或
+`python3 scripts/bootstrap.py --smoke` 转发同一实现）：
+逐个已发现 CLI agent 用 manifest 模板在临时空目录跑最小提示
+（只回复 OK，不含用户数据）、每个活网关选第一个模型发一条
+最小 chat、每个已启用 MCP server 数工具，结果进能力矩阵
+`smoke` 分区（rc/耗时/回复摘录封顶 200 字/成败跳过汇总）。
+冒烟费 token、起进程，所以默认绝不跑——未显式 `--smoke` 时
+分区如实标 skipped。单项超时 `--smoke-timeout`（默认 60 秒，
+超时杀进程组、不重试）；`--smoke-out <path>` 存留证 JSON
+（平台 + smoke 分区，无密钥、无完整输出，给了即隐含
+`--smoke`）。任一项失败退出码 1。native agent（hermes）无
+argv 模板，冒烟标 skipped 不冒充原生路径已验证；disabled
+的 MCP server 不会被冒烟启用。
+
 ## 未证明项（如实）
 
 - 内置 CLI 模板未逐家真机验证（见上）；Claude/Codex 同树混跑
-  已有假二进制端到端测试，真机混跑待实测。
+  已有假二进制端到端测试，真机混跑待实测。在装有这些 CLI 的
+  机器上跑一次 `--smoke --smoke-out` 即可留证，仓库内尚无
+  此类留证文件。
 - magpie/LiteLLM/Ollama 带鉴权 probe 与参数协商经本地假网关
-  契约测试验证；真网关实连只剩端口/密钥冒烟，尚未在真机留证。
-- MCP 真第三方 server（如 npx filesystem）未做默认 CI 冒烟；
+  契约测试验证；真网关最小 chat 已可由 `--smoke` 留证，
+  尚未在真机跑过。
+- MCP 真第三方 server（如 npx filesystem）未做默认 CI 冒烟
+  （`--smoke` 只数已启用 server 的工具，不自动启用）；
   协议层与 env 隔离经真子进程假 server 验证。
 - pip/pipx 分发已做：wheel 经 data-files 带 config/roles/dashboard
   出厂资源（share/agent-stack），`agent-stack-bootstrap` entry point

@@ -91,11 +91,18 @@ class MinimalVisibilityTests(unittest.TestCase):
         self._old = {k: os.environ.pop(k, None)
                      for k in (SB.SANDBOXED_ENV, SB.REQUIRE_NETNS_ENV)}
         self._tmp = tempfile.TemporaryDirectory()
+        self._old_life = os.environ.get("AGENT_STACK_LIFE_DIR")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(
+            Path(self._tmp.name) / "life")
         self.wd = Path(self._tmp.name) / "wd"
         self.wd.mkdir()
 
     def tearDown(self):
         self._tmp.cleanup()
+        if self._old_life is None:
+            os.environ.pop("AGENT_STACK_LIFE_DIR", None)
+        else:
+            os.environ["AGENT_STACK_LIFE_DIR"] = self._old_life
         for k, v in self._old.items():
             os.environ.pop(k, None)
             if v is not None:
@@ -129,6 +136,71 @@ class MinimalVisibilityTests(unittest.TestCase):
         self.assertIn((str(self.wd), str(self.wd)), _mounts(argv, "--bind"))
         self.assertIn("--unshare-net", argv)
         self.assertEqual(note, "bwrap 已隔离")
+
+    def test_pydeps_isolated_per_topic_and_after_stdlib(self):
+        # 不同 topic/workspace 的 pydeps 互不相同；旧共享目录不挂入；
+        # pydeps 本身不进 PYTHONPATH（bootstrap 插到 stdlib 之后），
+        # 顺序 bootstrap > wd > 可见条目，投毒 json.py 遮蔽不了 stdlib。
+        wd_a = Path(self._tmp.name) / "topics" / "alpha" / "workspace"
+        wd_b = Path(self._tmp.name) / "topics" / "beta" / "workspace"
+        wd_a.mkdir(parents=True)
+        wd_b.mkdir(parents=True)
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_netns_ok", return_value=True):
+            argv_a, _ = SB.wrap("true", wd_a)
+            argv_b, _ = SB.wrap("true", wd_b)
+            argv_key, _ = SB.wrap("true", self.wd, pydeps_key="alpha")
+        env_a, env_b = _setenvs(argv_a), _setenvs(argv_b)
+        pydeps_a, pydeps_b = env_a[SB.PYDEPS_ENV], env_b[SB.PYDEPS_ENV]
+        self.assertNotEqual(pydeps_a, pydeps_b)
+        self.assertIn("by-topic", pydeps_a)
+        self.assertEqual(_setenvs(argv_key)[SB.PYDEPS_ENV], pydeps_a)
+        legacy = str(Path(os.environ["AGENT_STACK_LIFE_DIR"]) / "pydeps")
+        for argv in (argv_a, argv_b):
+            for flag in ("--bind", "--ro-bind", "--ro-bind-try"):
+                self.assertNotIn((legacy, legacy), _mounts(argv, flag))
+        self.assertIn((pydeps_a, pydeps_a), _mounts(argv_a, "--bind"))
+        self.assertEqual(env_a["PIP_TARGET"], pydeps_a)
+        pythonpath = env_a["PYTHONPATH"].split(os.pathsep)
+        self.assertNotIn(pydeps_a, pythonpath)
+        self.assertTrue(pythonpath[0].endswith("/.bootstrap"), pythonpath)
+        self.assertEqual(pythonpath[1], str(wd_a))
+        bootstrap = Path(pythonpath[0]) / "sitecustomize.py"
+        self.assertIn("sys.path.insert(_idx, _pydeps)",
+                      bootstrap.read_text(encoding="utf-8"))
+        # 真跑解释器语义：pydeps 里放投毒 json.py，import json 仍是
+        # stdlib；pydeps 独有包仍可 import（bootstrap 插在 stdlib 后）。
+        Path(pydeps_a, "json.py").write_text(
+            "raise RuntimeError('poisoned')\n", encoding="utf-8")
+        Path(pydeps_a, "only_here_pkg.py").write_text(
+            "VALUE = 42\n", encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": env_a["PYTHONPATH"],
+               SB.PYDEPS_ENV: pydeps_a}
+        out = subprocess.run(
+            [sys.executable, "-c",
+             "import json, only_here_pkg; "
+             "print(json.dumps({'v': only_here_pkg.VALUE}))"],
+            cwd=wd_a, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('"v": 42', out.stdout)
+
+    def test_wrap_argv_pydeps_isolated_and_ordered(self):
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_netns_ok", return_value=True):
+            argv, _ = SB.wrap_argv(
+                ["/bin/true"], self.wd, writable_pydeps=True,
+                pydeps_key="gamma",
+                env={"PYTHONPATH": "/usr/lib/extra"})
+        env = _setenvs(argv)
+        pydeps = env[SB.PYDEPS_ENV]
+        self.assertIn("by-topic", pydeps)
+        self.assertIn((pydeps, pydeps), _mounts(argv, "--bind"))
+        self.assertEqual(env["PIP_TARGET"], pydeps)
+        pythonpath = env["PYTHONPATH"].split(os.pathsep)
+        self.assertNotIn(pydeps, pythonpath)
+        self.assertTrue(pythonpath[0].endswith("/.bootstrap"), pythonpath)
+        self.assertEqual(pythonpath[1], str(self.wd))
+        self.assertIn("/usr/lib/extra", pythonpath)
 
     def test_verify_read_only_paths_still_mounted(self):
         extra = Path(self._tmp.name) / "material"

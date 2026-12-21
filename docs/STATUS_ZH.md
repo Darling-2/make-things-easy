@@ -180,19 +180,30 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 
 - 沙箱**全路径默认拒绝最小可见**（`runtime/sandbox.py`）：verify、
   非 strict、strict Quad agent 会话、overlay 会话
-  （`wrap_overlay_session`，life/manager/topic，v6.81 分支）、
-  ApiAgent shell 全部 tmpfs 根 + 系统必需路径 + Python 前缀 +
-  工具链闭包（argv[0] 目录/符号链接目标/venv 根/shebang 解释器）+
-  显式点名只读路径；宿主 secret 路径不存在而非遮罩；降级一律
-  note + obslog 事件，绝不静默回退全盘。默认断网（netns 探针，
-  不可用显式警告，`AGENT_STACK_REQUIRE_NETNS=1` 时拒绝）。
-- exec 资源限额（输出上限、POSIX rlimits）；ApiAgent 命令拒绝清单 +
-  沙箱包裹；transcript 落盘脱敏；capture 拒绝敏感路径且副本 0600。
-- 状态可靠性：原子写（临时文件→fsync→replace→目录刷盘）、CAS、
-  文件锁、事件账加锁、attempt 账本跨进程锁；outbox 回执幂等/退避。
+  （`wrap_overlay_session`，life/manager/topic）、ApiAgent shell、
+  MCP server 全部 tmpfs 根 + 系统必需路径 + Python 前缀 +
+  工具链闭包 + 显式点名路径；宿主 secret 路径不存在而非遮罩。
+  **env 同样默认拒绝**：所有包裹 `--clearenv` + 安全白名单 +
+  调用方显式声明清单（只带模型出口密钥），宿主密钥不进沙箱；
+  命名路径 canonicalize，symlink→根/HOME 本身/密钥分区拒绝。
+  降级 fail-closed：ApiAgent/MCP 无沙箱默认拒绝执行，运维 opt-in
+  才裸跑并落事件，绝不静默回退全盘。详见
+  [RELIABILITY_SECURITY_ZH.md](RELIABILITY_SECURITY_ZH.md)。
+- exec 资源硬限额（流式截断、timeout 必正、rlimit 可见、
+  `RLIMIT_CORE=0`、进程身份校验）；ApiAgent 文件工具拒 `.git/` 与
+  敏感名；transcript 脱敏单点化（JSON 形/JWT/DSN/Cookie 全补）、
+  capture 包含性 fail-closed、0600/0700。
+- 状态可靠性：原子写、CAS、文件锁；坏账抛 `CorruptStoreError`
+  + 隔离副本绝不静默覆盖；审批单向状态机 + 过期 + `decided_by`；
+  intake 原子受理（候选锁 + journal 崩溃续完 + 幂等键，外部入口
+  同锁同 journal 同磁盘闸）；预算预留租约（id/owner/TTL 回收、
+  幂等结算、实际 usage 入账、全局日账熔断）；哈希链审计先行
+  落账；宿主 git 全仓硬化（`ports/gitcmd.py`）。
+- 无人值守：进度心跳判停滞死锁、磁盘水位闸 + `DISK-LOW` 旗
+  （autonomy 读旗暂停新活）、账本轮转。
 - 首次使用闭环：submit 输出推进路径，后端缺失明确报错不伪造
-  running；`config validate/show` 逐条点名坏配置，密钥只报有无；
-  路径全部由文件位置推导，无硬编码 `~/agent-stack`。
+  running；`config validate` 逐条点名坏配置，坏配置抛
+  `ConfigError` 不静默回落；路径全部由文件位置推导。
 
 ### 4.6 结构化 / 自进化
 
@@ -264,7 +275,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 - CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS，
   Python 3.12）跑全量回归 + 静态闸门。PR #2 合并前 head 的 CI
   run 50522224724 全绿后合并；PR #3 head 的 CI run 50635521846
-  全绿（2026-12-20 核实）。
+  全绿（2026-12-20 核实）。可靠性与安全线 PR #5 的 CI 结果
+  以该 PR 三平台 check 为准，本文不预写结论。
 - 本地 VM 全量套件有已知环境基线失败（bwrap proc 挂载不允许、
   git wrapper 剥 `core.autocrlf`、`~/.ssh` 存在假设等），本地不宣称
   全绿，以 CI 三平台为准。
@@ -283,23 +295,25 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
    设备端到端验证；strict/overlay 沙箱下真实 Hermes 会话未真机跑过
    （证据为 argv 断言 + 等价手工 bwrap + CI 边界测试；overlay 真实
    执行需 bwrap ≥0.10 复跑）。
-3. **LLM token 用量接缝缺失**：硬预算闸与基准的 token 数在真实
-   模型路径上还不完整；被杀进程的预留需人工清理。
+3. **LLM token 用量接缝未实机验证**：结算已带实际 usage（无
+   usage 按估算入账绝不记 0）、预留租约自动回收；但真实模型/
+   checker 返回的 usage 字段形状未实机验证，估算精度未证明。
 4. **产品面半成品**：bash CLI 未换 Python；dashboard 三个大 HTML
    未收敛为一；配置仍 16 个文件；生成模型数据（model-rank 等）
    仍在 git 内；4 个无接线脚本待决策；
    `entrypoint-check.py` 扫不存在的 `deploy/`，systemd 交叉校验无效。
 5. **CI 覆盖面**：workflow 仍是旧版（仅 Python 3.12；改进版因
    集成缺 workflow 写权限未推上，需人工放置 patch）。
-6. **观测深度**：计数器进程内聚合、重启清零；OTel 是导出不是实时
-   管线；默认 WARNING 下 INFO 事件不可见。
+6. **观测深度**：事件已落持久化文件跨进程聚合、关键事件默认
+   可见、attempt 带时间戳 OTel 可算真实 start；但 OTel 仍是导出
+   不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
 7. **校准信号单一**：只有成功率差+返工率两路；真实数据积累前
    自动调阈基本不触发。
 
 ## 9. 下一步（按证据价值排序）
 
 1. 真实 agent 同预算 pilot：Q1 live adapter vs 单 agent 基线，
-   隐藏验收，先补 LLM token 用量接缝让预算/基准数字真实。
+   隐藏验收；同时实机核对真实模型 usage 字段形状。
 2. magpie/LiteLLM 实机联调：本地起网关、probe 模型、一个 Unit
    经网关路由，留证据。
 3. 合并 PR #3 后发 v6.81（版本号、CHANGELOG、README 同步）。

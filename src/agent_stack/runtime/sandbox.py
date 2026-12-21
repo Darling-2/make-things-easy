@@ -59,12 +59,15 @@ env 由调用方 Popen 决定，note 明示未隔离。
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
 from pathlib import Path
+
+from agent_stack.runtime import paths as PATHS
 
 BWRAP = shutil.which("bwrap")
 
@@ -156,6 +159,147 @@ def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
         out += ["--setenv", key, value]
     return out
 
+
+
+#: pydeps 隔离目录的环境指针。只由沙箱层 setenv 写入（后写覆盖
+#: 调用方 env 声明），bootstrap 据此把隔离目录插到 stdlib 之后。
+PYDEPS_ENV = "AGENT_STACK_PYDEPS"
+_PYDEPS_BOOTSTRAP = "\n".join([
+    "# Control-plane pydeps bootstrap (mounted read-only).",
+    "# PYTHONPATH entries always precede the standard library, so a",
+    "# writable package dir there lets a planted json.py shadow stdlib.",
+    "# This sitecustomize inserts per-topic pydeps after stdlib entries:",
+    "# workspace/PYTHONPATH and stdlib win; pydeps only supplies the rest.",
+    "import os",
+    "import sys",
+    "import sysconfig",
+    "",
+    "_pydeps = os.environ.get('AGENT_STACK_PYDEPS') or ''",
+    "if _pydeps and _pydeps not in sys.path:",
+    "    _stdlib = set()",
+    "    for _key in ('stdlib', 'platstdlib'):",
+    "        try:",
+    "            _stdlib.add(os.path.realpath(sysconfig.get_path(_key)))",
+    "        except Exception:",
+    "            pass",
+    "    _idx = 0",
+    "    for _i, _entry in enumerate(sys.path):",
+    "        try:",
+    "            _real = os.path.realpath(_entry or os.getcwd())",
+    "        except Exception:",
+    "            continue",
+    "        if _real in _stdlib or any(",
+    "                _real.startswith(_root + os.sep) for _root in _stdlib):",
+    "            _idx = _i + 1",
+    "    sys.path.insert(_idx, _pydeps)",
+    "",
+])
+
+
+def _pydeps_root() -> Path:
+    return PATHS.life_dir() / "pydeps"
+
+
+def _pydeps_identity(wd: Path, pydeps_key: str = "") -> tuple[str, str]:
+    """(类别, 隔离键)：显式 topic 优先，其次 wd 里的 topics/<name>。
+
+    键只进哈希/清洗后的目录名，调用方给什么都不能路径穿越到别的
+    topic 的目录。没有 topic 身份时按 canonical wd 哈希隔离——
+    不同 workspace 互不可见，同一 workspace 的 verify/实现者共享。
+    """
+    key = str(pydeps_key or "").strip()
+    if key:
+        return "by-topic", f"topic:{key}"
+    resolved = Path(wd).expanduser().resolve()
+    parts = resolved.parts
+    for i, part in enumerate(parts[:-1]):
+        if part == "topics" and parts[i + 1]:
+            return "by-topic", f"topic:{parts[i + 1]}"
+    return "by-workspace", f"wd:{resolved}"
+
+
+def pydeps_dir(wd: Path, pydeps_key: str = "") -> Path:
+    """本 topic/workspace 专属的 pydeps 目录（不创建）。
+
+    旧共享 ``~/life/pydeps`` 本身不再挂入沙箱：任一 topic 在里面
+    放一个 ``json.py``，之后所有 topic 的 verify/agent 都会先
+    import 到投毒版。旧包不迁移、不只读兼容挂载——兼容挂载等于
+    继续跨 topic 读投毒面；需要时在隔离目录里重装（pip 习惯不变，
+    PIP_TARGET 自动指向隔离目录）。
+    """
+    category, identity = _pydeps_identity(Path(wd), pydeps_key)
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", identity.split(":", 1)[-1])
+    slug = slug.strip(".-")[:40] or "workspace"
+    return _pydeps_root() / category / f"{slug}-{digest}"
+
+
+def _pydeps_bootstrap_dir() -> Path | None:
+    """只读 bootstrap 目录（sitecustomize.py），控制面生成并校验内容。
+
+    内容被改过就重写；建不出来返回 None，调用方不挂 pydeps 也不
+    把它塞回 PYTHONPATH 前段（宁可包不可见，不可遮蔽 stdlib）。
+    """
+    root = _pydeps_root() / ".bootstrap"
+    target = root / "sitecustomize.py"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            current = target.read_text(encoding="utf-8")
+        except OSError:
+            current = ""
+        if current != _PYDEPS_BOOTSTRAP:
+            tmp = root / f".sitecustomize.{os.getpid()}.tmp"
+            tmp.write_text(_PYDEPS_BOOTSTRAP, encoding="utf-8")
+            os.replace(tmp, target)
+    except OSError:  # noqa: swallow（bootstrap 建不出来就不挂 pydeps）
+        return None
+    return root
+
+
+def _prepare_pydeps(wd: Path, pydeps_key: str = "", *,
+                    create: bool) -> tuple[Path, Path] | None:
+    """(隔离 pydeps, bootstrap)；create=False 且目录不存在时返回 None。"""
+    bootstrap = _pydeps_bootstrap_dir()
+    if bootstrap is None:
+        return None
+    pydeps = pydeps_dir(Path(wd), pydeps_key)
+    if create:
+        try:
+            pydeps.mkdir(parents=True, exist_ok=True)
+        except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了）
+            return None
+    elif not pydeps.is_dir():
+        return None
+    return pydeps, bootstrap
+
+
+def _pydeps_env_args(pydeps: Path, bootstrap: Path, wd: Path,
+                     existing_pythonpath: str = "",
+                     visible_roots: tuple[Path, ...] = (),
+                     writable: bool = False) -> list[str]:
+    """pydeps env：bootstrap > wd > 可见 PYTHONPATH；pydeps 本身不进
+    PYTHONPATH（bootstrap 把它插到 stdlib 之后）。"""
+    roots = [str(wd), str(bootstrap), *_SYSTEM_RO_PATHS,
+             *(str(p) for p in visible_roots)]
+    keep: list[str] = []
+    for entry in (existing_pythonpath or "").split(os.pathsep):
+        if not entry or entry in (str(pydeps), str(bootstrap), str(wd)):
+            continue
+        if entry.startswith("/") and not any(
+                entry == r or entry.startswith(r.rstrip("/") + "/")
+                for r in roots):
+            continue
+        if entry not in keep:
+            keep.append(entry)
+    pythonpath = os.pathsep.join([str(bootstrap), str(wd), *keep])
+    out = ["--setenv", "PYTHONPATH", pythonpath,
+           "--setenv", PYDEPS_ENV, str(pydeps),
+           "--setenv", "PIP_NO_CACHE_DIR", "1",
+           "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1"]
+    if writable:
+        out += ["--setenv", "PIP_TARGET", str(pydeps)]
+    return out
 
 def _home_roots() -> tuple[Path, ...]:
     """宿主 HOME 的几种口径（env HOME / Path.home / AGENT_STACK_HOME）。"""
@@ -475,7 +619,8 @@ def _overlay_ok() -> bool:
 
 def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
          read_only_paths: tuple[Path, ...] = (),
-         allow_network: bool = False) -> tuple[list[str], str]:
+         allow_network: bool = False,
+         pydeps_key: str = "") -> tuple[list[str], str]:
     """把一条 shell 命令包成 bwrap argv。
 
     返回 (argv, 说明)。说明用于日志：沙箱生效 / 未装 bwrap 已降级。
@@ -483,12 +628,13 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
       - pipeline 的 worktree 要给测试写临时文件 → 可写
       - life 在仓库根跑验证 → 只读（避免模型借验证之名改仓库）
 
-    **`~/life/pydeps` 是一个额外的可写点**（只在 writable_wd=True 时）：
-    用户要求"自主 pip 安装"的权限。pip 装包不需要 root，所以它不是权限问题
-    而是沙箱问题——宿主 `~` 不进最小可见沙箱，pip 连 target 都建不出来。
-    给它一个专用目录，好处是**完全可逆**（rm -rf 就退回去了），
-    也不会污染系统 python。验证命令那条路径（writable_wd=False）只能读不能装，
-    避免"用验证之名顺手改环境"。
+    **隔离 pydeps 是一个额外的可写点**（只在 writable_wd=True 时）：
+    用户要求"自主 pip 安装"的权限。目录按 topic（`pydeps_key` 或
+    wd 里的 ``topics/<name>``）/workspace 派生，旧共享
+    ``~/life/pydeps`` 不再挂入——跨 topic 投毒面直接切断，旧包需
+    在隔离目录重装。pydeps 不进 PYTHONPATH 前段：只读 bootstrap
+    的 sitecustomize 把它插到 stdlib 之后，投毒 ``json.py`` 遮蔽
+    不了 stdlib。验证路径（writable_wd=False）只能读不能装。
 
     最小可见的代价（显式取舍）：宿主工具链里不在 /usr 等系统路径、
     也不在 wd/pydeps/read_only_paths 里的东西（~/.local/bin、/opt、
@@ -528,11 +674,7 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
     # 下载或把工作区内容发出去。确需网络的调用方显式 opt-in。
     net_args, net_warn = _network_args(allow_network)
 
-    pydeps = Path.home() / "life" / "pydeps"
-    try:
-        pydeps.mkdir(parents=True, exist_ok=True)
-    except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了，不是致命错）
-        pydeps = None
+    prepared = _prepare_pydeps(Path(wd), pydeps_key, create=True)
 
     # env 契约：--clearenv + 安全白名单（PATH 已清洗）；宿主 HOME
     # 不可见，HOME 指向 tmpfs 里的空目录，工具写 ~/.cache 落 tmpfs。
@@ -548,33 +690,18 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
             argv += ["--ro-bind", str(git_dir), str(git_dir)]
     else:
         argv += ["--ro-bind", str(wd), str(wd)]
-    if pydeps is not None:
-        # 先只读挂上（让验证命令也能 import 已装的包），
-        # 实现者那条路径再覆盖成可写。bwrap 是"后挂的覆盖先挂的"。
-        argv += ["--ro-bind-try", str(pydeps), str(pydeps)]
+    if prepared is not None:
+        pydeps, bootstrap = prepared
+        # bootstrap 只读；隔离 pydeps 先只读、实现者路径再覆盖可写。
+        argv += ["--ro-bind", str(bootstrap), str(bootstrap),
+                 "--ro-bind-try", str(pydeps), str(pydeps)]
         if writable_wd:
             argv += ["--bind", str(pydeps), str(pydeps)]
-        _pp = str(pydeps)
-        # 宿主 PYTHONPATH 只保留沙箱里真可见的条目（相对路径按 wd 解析、
-        # 空条目=cwd、以及 wd/pydeps/read_only/系统路径之下的绝对路径）；
-        # 指向宿主其它位置的条目在最小可见下本就不存在，留着只会误导
-        # import 失败的排查。
-        _roots = [str(wd), _pp, *_SYSTEM_RO_PATHS,
-                  *(str(p) for p in read_only_paths)]
-        _old = os.environ.get("PYTHONPATH") or ""
-        _keep = [e for e in (_old.split(":") if _old else [])
-                 if not e.startswith("/")
-                 or any(e == r or e.startswith(r.rstrip("/") + "/")
-                        for r in _roots)]
-        argv += [
-            "--setenv", "PYTHONPATH",
-            ":".join([_pp, *(e for e in _keep if e != _pp)]),
-            # PIP_TARGET 让 `pip install x` 直接落到 pydeps，不用记 --target；
-            # 关掉缓存和版本检查，否则会去写只读的 ~/.cache 而报错。
-            "--setenv", "PIP_TARGET", _pp,
-            "--setenv", "PIP_NO_CACHE_DIR", "1",
-            "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
-        ]
+        argv += _pydeps_env_args(
+            pydeps, bootstrap, Path(wd),
+            os.environ.get("PYTHONPATH") or "",
+            visible_roots=tuple(Path(p) for p in read_only_paths),
+            writable=writable_wd)
     for dst, src in read_only_resolved:
         argv += ["--ro-bind", str(src), str(dst)]
     # 最小可见下密钥路径根本不存在，无需 mask 打补丁。
@@ -927,6 +1054,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
               strict: bool = False, writable_pydeps: bool = False,
               allow_network: bool = True,
               env: dict[str, str] | None = None,
+              pydeps_key: str = "",
               ) -> tuple[list[str], str]:
     """Wrap a process argv in the default-deny minimal-visibility sandbox.
 
@@ -975,14 +1103,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         _reject_root_path(Path(path), "read_only/tmpfs/toolchain_paths")
     net_args, net_warn = _network_args(allow_network)
 
-    pydeps = Path.home() / "life" / "pydeps"
-    if writable_pydeps:
-        try:
-            pydeps.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pydeps = None
-    elif not pydeps.exists():
-        pydeps = None
+    prepared = _prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
 
     warnings: list[str] = []
     closure: list[tuple[Path, Path]] = []
@@ -1034,10 +1155,20 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         if not raw.exists():
             raise ValueError(f"沙箱只读路径不存在：{raw}")
         out += ["--ro-bind", str(raw.resolve()), str(raw)]
-    if pydeps is not None:
-        out += ["--ro-bind-try", str(pydeps), str(pydeps)]
+    if prepared is not None:
+        pydeps, bootstrap = prepared
+        out += ["--ro-bind", str(bootstrap), str(bootstrap),
+                "--ro-bind-try", str(pydeps), str(pydeps)]
         if writable_pydeps:
             out += ["--bind", str(pydeps), str(pydeps)]
+        # 后写 setenv 覆盖 env 声明里的 PYTHONPATH/PIP_TARGET：顺序
+        # bootstrap > wd > 声明的可见条目，pydeps 由 bootstrap 插到
+        # stdlib 之后，不再排 PYTHONPATH 第一遮蔽 stdlib。
+        out += _pydeps_env_args(
+            pydeps, bootstrap, wd,
+            str((env or {}).get("PYTHONPATH") or ""),
+            visible_roots=tuple(Path(p) for p in read_only_paths),
+            writable=writable_pydeps)
     for path in writable_files:
         raw = Path(path).expanduser()
         if raw.is_symlink() or not raw.is_file():
@@ -1057,7 +1188,8 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
 
 
 def wrap_quad(argv: list[str], wd: Path, *, profile: str,
-              env: dict[str, str] | None = None) -> tuple[list[str], str]:
+              env: dict[str, str] | None = None,
+              pydeps_key: str = "") -> tuple[list[str], str]:
     """Strict minimal-visibility Quad sandbox for a Hermes profile.
 
     可见面只有：系统必需路径 + Python 前缀 + agent 二进制工具链闭包 +
@@ -1111,4 +1243,5 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str,
     toolchain = (installs,) if installs.is_dir() else ()
     return wrap_argv(argv, wd, read_only_paths=ro, writable_files=writable,
                      tmpfs_paths=(pdir, *leases), toolchain_paths=toolchain,
-                     strict=True, writable_pydeps=False, env=env)
+                     strict=True, writable_pydeps=False, env=env,
+                     pydeps_key=pydeps_key)

@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 from agent_stack.ports import state as PSTATE    # noqa: E402  唯一状态实现
 from agent_stack.ops import engine as EN         # noqa: E402  谁在开车，唯一判定处
 
@@ -73,8 +74,12 @@ def _tasks_since(cutoff: float) -> tuple[list[tuple], list[tuple]]:
 
 def _commits_since(cutoff: float) -> list[str]:
     since = datetime.fromtimestamp(cutoff).strftime("%Y-%m-%d %H:%M")
-    r = PEXEC.run(["git", "-C", str(STACK), "log", f"--since={since}",
-                   "--oneline", "--no-merges"], timeout=15)
+    try:
+        r = GITCMD.run(["log", f"--since={since}",
+                        "--oneline", "--no-merges"], cwd=STACK, timeout=15)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return []
     return [ln.strip() for ln in (r.out or "").splitlines() if ln.strip()]
 
 

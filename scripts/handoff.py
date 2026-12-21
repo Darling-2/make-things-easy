@@ -44,6 +44,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sandbox as SANDBOX  # noqa: E402  模型命令的执行边界
@@ -514,8 +515,13 @@ def scribe(task_id: str, topic: str, progress: Path, workspace: Path,
 
     changed: list[str] = []
     try:
-        r = PEXEC.run(["git", "-C", str(workspace), "diff", "--name-only", "HEAD"],
-                           capture_output=True, text=True, timeout=20)
+        # workspace 是 agent 可写的，diff 走 gitcmd 硬化防 textconv 执行
+        try:
+            r = GITCMD.run(["diff", "--name-only", "HEAD"],
+                           cwd=workspace, timeout=20)
+        except GITCMD.GitConfigDanger as exc:
+            print(f"! {exc}", file=sys.stderr)
+            r = PEXEC.ExecResult(127, "", str(exc))
         for rel in (r.stdout or "").splitlines():
             if rel.strip():
                 changed.append(f"{rel.strip()} {_sha(workspace / rel.strip()) or 'missing'}")

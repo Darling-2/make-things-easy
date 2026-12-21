@@ -64,6 +64,7 @@ from agent_stack.core import capabilities as CAP  # noqa: E402  角色能力唯�
 from agent_stack.core.jsonx import extract_json  # 纯 JSON 解析，住 core 层
 from agent_stack.core import outcome as OUT  # noqa: E402  "成功"的唯一定义
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import filelock as FILELOCK  # 跨平台文件锁
 from agent_stack.ports import process as PPROC  # 跨平台负载/判活
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
@@ -143,6 +144,23 @@ def gateway_key() -> str:
 def sh(cmd: list[str], timeout: int = 20) -> str:
     """走 ExecPort（唯一执行实现）。失败返回空串是历史语义，新代码请用 PEXEC.run 取 rc。"""
     return PEXEC.run(cmd, timeout=timeout).out
+
+
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_out(args: list[str], timeout: int = 20) -> str:
+    """只读 git 查询的 sh 形态：失败/被拒返回空串（历史语义）。"""
+    return _gitrun(args, cwd=STACK, timeout=timeout).out
 
 
 def _sp():
@@ -650,7 +668,7 @@ def repo_inventory(limit: int = 90) -> str:
     结果实现者在文件系统里找不到东西，白跑四分钟）。
     把事实摆在它面前，比事后审计驳回便宜得多。
     """
-    out = sh(["git", "-C", str(STACK), "ls-files"], timeout=10)
+    out = _git_out(["ls-files"], timeout=10)
     files = [f for f in out.splitlines()
              if any(f.startswith(p) for p in cfg()["allowed_paths"])]
     if len(files) > limit:
@@ -1666,7 +1684,7 @@ def ground_truth() -> str:
     # 完整清单 244 行 / 约 6KB，比一份被截断的清单有用得多：截断的清单会让
     # 审计员**系统性地**把真文件判成编造。这里也补上 tests/ 和 src/，
     # 否则"改了 tests/x.py"同样无从核对。
-    files = sh(["git", "-C", str(STACK), "ls-files",
+    files = _git_out(["ls-files",
                 "scripts/", "docs/", "config/", "hooks/", "skills/", "bin/",
                 "tests/", "src/"], timeout=10)
     return (
@@ -2911,8 +2929,7 @@ def _drop_new_files(applied: list[str]) -> list[str]:
         f = STACK / p
         if not f.is_file():
             continue
-        r = PEXEC.run(["git", "-C", str(STACK), "ls-files", "--error-unmatch", p],
-                           capture_output=True)
+        r = _gitrun(["ls-files", "--error-unmatch", p], cwd=STACK)
         if r.returncode == 0:
             continue                     # 本来就在 git 里 → 不是这次新建的
         try:
@@ -2936,8 +2953,7 @@ def rollback(cp_id: str, applied: list[str]) -> str:
                         + (f"，并删掉新建的 {', '.join(gone)}" if gone else ""))
         except Exception as exc:  # noqa: BLE001
             print(f"            ! 检查点回滚失败：{exc}")
-    PEXEC.run(["git", "-C", str(STACK), "checkout", "--", *applied],
-                   capture_output=True)
+    _gitrun(["checkout", "--", *applied], cwd=STACK)
     gone = _drop_new_files(applied)
     return ("已用 git checkout 回滚"
             + (f"，并删掉新建的 {', '.join(gone)}" if gone else ""))
@@ -3034,9 +3050,8 @@ def target_modified(rel: str) -> bool:
     只拒绝一种情况：**这次要写的文件本身有未提交改动**——那才会覆盖别人的工作。
     """
     try:
-        r = PEXEC.run(
-            ["git", "-C", str(STACK), "diff", "HEAD", "--quiet", "--", rel],
-            capture_output=True, timeout=10)
+        r = _gitrun(["diff", "HEAD", "--quiet", "--", rel],
+                    cwd=STACK, timeout=10)
         return r.returncode == 1      # 1 = 有差异；0 = 相同；其它 = 出错
     except Exception:  # noqa: BLE001  # 判不了就不拦（回归门控仍在）
         return False
@@ -3209,11 +3224,10 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     #
     # 一次尝试一个分支（life/<attempt>）：历史可追溯、可单独 revert。
     # merge 用 --no-ff 保留边界，自主改动在 git log 里永远是独立的一笔。
-    base = sh(["git", "-C", str(STACK), "rev-parse", "--abbrev-ref", "HEAD"]) or "main"
+    base = _git_out(["rev-parse", "--abbrev-ref", "HEAD"]) or "main"
     branch = f"life/{aid}"
 
-    r = PEXEC.run(["git", "-C", str(STACK), "checkout", "-q", "-b", branch],
-                       capture_output=True, text=True)
+    r = _gitrun(["checkout", "-q", "-b", branch], cwd=STACK)
     if r.returncode != 0:
         why = rollback(cp_id, applied)
         return {"applied": False,
@@ -3233,37 +3247,33 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     # 留下一个诚实的空提交，而不是把别人的改动拉进来凑数。
     repo_paths = [str(a) for a in applied
                   if a and not str(a).startswith(("~", "/"))]
-    PEXEC.run(["git", "-C", str(STACK), "add", "-A", "--", *repo_paths],
-              capture_output=True)
-    r = PEXEC.run(
-        ["git", "-C", str(STACK), "-c", "user.name=life", "-c", "user.email=life@local",
+    _gitrun(["add", "-A", "--", *repo_paths], cwd=STACK)
+    r = _gitrun(
+        ["-c", "user.name=life", "-c", "user.email=life@local",
          "commit", "-q"] + (["--allow-empty"] if not repo_paths else []) +
-        ["-m", msg],
-        capture_output=True, text=True,
-    )
+        ["-m", msg], cwd=STACK)
     if r.returncode != 0:
         # 先回主线再回滚：rollback 用的是 `git checkout --`，它作用于**当前分支**。
         # 留在 life 分支上会把文件恢复成「刚提交的内容」，等于没回滚。
-        PEXEC.run(["git", "-C", str(STACK), "checkout", "-q", base], capture_output=True)
+        _gitrun(["checkout", "-q", base], cwd=STACK)
         why = rollback(cp_id, applied)
-        PEXEC.run(["git", "-C", str(STACK), "branch", "-D", branch], capture_output=True)
+        _gitrun(["branch", "-D", branch], cwd=STACK)
         return {"applied": False, "why": f"git commit 失败：{(r.stderr or '')[:100]}（{why}）"}
 
     # 回主线合并。冲突说明主线在审批期间被动过——宁可拒绝，不自动解冲突：
     # 自动解冲突等于让模型替人决定两份改动的语义，这一步不该自动化。
-    PEXEC.run(["git", "-C", str(STACK), "checkout", "-q", base], capture_output=True)
-    r = PEXEC.run(
-        ["git", "-C", str(STACK), "-c", "user.name=life", "-c", "user.email=life@local",
+    _gitrun(["checkout", "-q", base], cwd=STACK)
+    r = _gitrun(
+        ["-c", "user.name=life", "-c", "user.email=life@local",
          "merge", "--no-ff", "-q", "-m", f"merge: 自主改动 {branch}", branch],
-        capture_output=True, text=True,
-    )
+        cwd=STACK)
     if r.returncode != 0:
-        PEXEC.run(["git", "-C", str(STACK), "merge", "--abort"], capture_output=True)
+        _gitrun(["merge", "--abort"], cwd=STACK)
         why = rollback(cp_id, applied)
         return {"applied": False,
                 "why": f"合并失败（主线在审批期间变动）：{(r.stderr or '')[:100]}（{why}）"}
 
-    head = sh(["git", "-C", str(STACK), "rev-parse", "--short", "HEAD"])
+    head = _git_out(["rev-parse", "--short", "HEAD"])
     st.setdefault("integrated", []).append({
         "date": today, "attempt": aid, "files": applied, "commit": head,
         "at": now(), "risk": risk, "checkpoint": cp_id,
@@ -4638,10 +4648,10 @@ def revert(attempt_id: str) -> int:
     if not rec:
         print(f"没有 attempt {attempt_id} 的落地记录")
         return 1
-    r = PEXEC.run(
-        ["git", "-C", str(STACK), "revert", "--no-edit", rec["commit"]],
-        capture_output=True, text=True,
-    )
+    # revert 要落新提交：身份显式给（硬化关全局配置，不靠用户 gitconfig）
+    r = _gitrun(
+        ["-c", "user.name=life", "-c", "user.email=life@local",
+         "revert", "--no-edit", rec["commit"]], cwd=STACK)
     if r.returncode != 0:
         print(f"回滚失败：{(r.stderr or r.stdout)[:200]}")
         return 1

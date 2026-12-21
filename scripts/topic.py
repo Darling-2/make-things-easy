@@ -55,6 +55,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（跨平台）
 from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402  默认拒绝最小可见沙箱
 
@@ -640,8 +641,11 @@ def drift(name: str, against: str = "") -> int:
     if len(lines) > 20:
         print(f"  … 另 {len(lines) - 20} 处")
     for label, d in (("副本", ws), ("主仓库", live)):
-        r2 = PEXEC.run(["git", "-C", str(d), "rev-parse", "--short", "HEAD"],
-                            capture_output=True, text=True)
+        try:
+            r2 = GITCMD.run(["rev-parse", "--short", "HEAD"], cwd=d)
+        except GITCMD.GitConfigDanger as exc:
+            print(f"! {exc}", file=sys.stderr)
+            r2 = PEXEC.ExecResult(127, "", str(exc))
         print(f"  {label} HEAD：{(r2.stdout or '').strip() or '（读不到）'}")
     print("  提示：副本里的产物不会自动回流；确认无误后由人决定是否搬运。")
     return 0

@@ -23,9 +23,23 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from agent_stack.ports import exec as PEXEC     # noqa: E402
+from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 from agent_stack.ports import state as PSTATE   # noqa: E402
 # 根路径推导的唯一出处（原逐字重复的 _stack/_life，2026-11-15 收编）。
 from agent_stack.runtime.paths import life_dir as _life, stack_root as _stack  # noqa: E402
+
+
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
 
 import freeze_benchmark as FB                   # noqa: E402
 
@@ -41,8 +55,9 @@ def _clone_sandbox(main: Path, ts: str) -> Path:
     """整流程克隆（v6.5 起的旁路模式）：现役系统零接触。"""
     import uuid
     sandbox = Path.home() / f"sbx-evolve-{ts}-{uuid.uuid4().hex[:6]}"
-    r = PEXEC.run(["git", "clone", "--quiet", str(main), str(sandbox)],
-                  timeout=300)
+    # clone 核查源仓库 config（config_root=main）：预置命令型配置不进沙盒
+    r = _gitrun(["clone", "--quiet", str(main), str(sandbox)],
+                config_root=main, timeout=300)
     if not r.ok:
         raise RuntimeError(f"沙盒克隆失败：{r.tail(200)}")
     return sandbox
@@ -52,11 +67,11 @@ def _apply_candidate(sandbox: Path, diff_path: Path) -> tuple[bool, str]:
     """候选改动进沙盒：先 --check 再 apply，动了评测器也会记录（评分仍用
     现役考卷）。"""
     diff = diff_path.read_text(encoding="utf-8")
-    chk = PEXEC.run(["git", "apply", "--check", str(diff_path)],
-                    cwd=sandbox, timeout=60)
+    chk = _gitrun(["apply", "--check", str(diff_path)],
+                  cwd=sandbox, timeout=60)
     if not chk.ok:
         return False, f"候选 diff 不适用于当前 HEAD：{chk.tail(200)}"
-    r = PEXEC.run(["git", "apply", str(diff_path)], cwd=sandbox, timeout=60)
+    r = _gitrun(["apply", str(diff_path)], cwd=sandbox, timeout=60)
     if not r.ok:
         return False, f"应用失败：{r.tail(200)}"
     return True, ""
@@ -128,20 +143,22 @@ def run_candidate(main: Path, diff_path: Path, note: str) -> dict:
 
 
 def _head(main: Path) -> str:
-    r = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=main, timeout=30)
+    r = _gitrun(["rev-parse", "HEAD"], cwd=main, timeout=30)
     return r.stdout.strip() if r.ok else ""
 
 
 def _swap(main: Path, out: Path, diff_path: Path, ts: str) -> dict:
     """自动替换：apply → commit → 重启 → 健康检查，失败自动回滚。"""
     prev = _head(main)
-    r1 = PEXEC.run(["git", "apply", str(diff_path)], cwd=main, timeout=60)
+    r1 = _gitrun(["apply", str(diff_path)], cwd=main, timeout=60)
     if not r1.ok:
         return {"applied": False, "why": r1.tail(200)}
-    PEXEC.run(["git", "add", "-A"], cwd=main, timeout=60)
-    r2 = PEXEC.run(["git", "commit", "-q",
-                    f"self-evolve({ts}): 自动替换（沙盒证明回归 0 失败）"],
-                   cwd=main, timeout=60)
+    _gitrun(["add", "-A"], cwd=main, timeout=60)
+    # commit 身份显式给（硬化关全局配置）；其余参数保持原样
+    r2 = _gitrun(["-c", "user.name=self-evolve",
+                  "-c", "user.email=self-evolve@local", "commit", "-q",
+                  f"self-evolve({ts}): 自动替换（沙盒证明回归 0 失败）"],
+                 cwd=main, timeout=60)
     for unit in ("agent-flow", "agent-autonomy", "agent-dashboard"):
         PEXEC.run(["systemctl", "--user", "restart", unit], timeout=120)
     time.sleep(6)
@@ -149,7 +166,7 @@ def _swap(main: Path, out: Path, diff_path: Path, ts: str) -> dict:
                         "agent-flow", "agent-autonomy", "agent-dashboard"],
                        timeout=30)
     if not health.ok or "inactive" in health.stdout or "failed" in health.stdout:
-        PEXEC.run(["git", "reset", "--hard", prev], cwd=main, timeout=60)
+        _gitrun(["reset", "--hard", prev], cwd=main, timeout=60)
         for unit in ("agent-flow", "agent-autonomy", "agent-dashboard"):
             PEXEC.run(["systemctl", "--user", "restart", unit], timeout=120)
         return {"applied": True, "healthy": False, "rolled_back": True,

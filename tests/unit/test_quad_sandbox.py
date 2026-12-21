@@ -202,7 +202,7 @@ class QuadSandboxTests(unittest.TestCase):
 
         declared: list[dict[str, str]] = []
 
-        def fake_wrap(argv, cwd, *, profile, env=None):
+        def fake_wrap(argv, cwd, *, profile, env=None, pydeps_key=""):
             wrapped.append(list(argv))
             declared.append(dict(env or {}))
             return ["bwrap", *argv], "test isolated"

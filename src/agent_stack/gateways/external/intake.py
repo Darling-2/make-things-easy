@@ -19,13 +19,99 @@ WP2 的分层 AST 锁判违规。
 
 from __future__ import annotations
 
+import hashlib
+import os
+import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 from agent_stack.contracts import Origin, Topic, TopicPhase
 from agent_stack.limits import intake_admission, unit_budget
+from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import obslog as OBS
+from agent_stack.store.jsonio import atomic_json, read_json_object
 from agent_stack.store.topic import (
     TopicStore, resolve_topic_name, slug, tag_for)
+
+#: 与 flow/intake 同一份受理 journal（同文件名、同字段口径）：两条入口
+#: 谁先崩溃，另一条重提都能续完未尽步骤。gateways 不能 import flow
+#: （分层单向），所以锁文件路径/ journal 形状/磁盘闸阈值在这里按同一
+#: 口径实现——改 flow 侧口径时必须同步这里，反之亦然。
+INTAKE_JOURNAL = "intake-journal.json"
+ENV_MIN_FREE_MB = "AGENT_STACK_INTAKE_MIN_FREE_MB"
+ENV_MIN_FREE_PCT = "AGENT_STACK_INTAKE_MIN_FREE_PCT"
+
+
+@contextmanager
+def _candidate_lock(store: TopicStore, candidate: str):
+    """与 flow/intake 同一把候选名提交锁（同一锁文件）。
+
+    外部与人入口同名并发提交在此串行化：resolve/exists/created/stamp
+    全在锁内重做，不双建根 Unit、不互相覆盖。不同候选名互不阻塞。
+    """
+    safe = store.dir(candidate).name
+    path = store.root / ".intake-locks" / f"{safe}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as fh:
+        FILELOCK.lock(fh)
+        try:
+            yield
+        finally:
+            FILELOCK.unlock(fh)
+
+
+def _disk_gate(store: TopicStore, *, candidate: str) -> None:
+    """新受理磁盘水位闸（与 flow/intake 同阈值口径，fail-closed）。
+
+    只闸新 topic：同目标续提/已受理推进不走这里。查不到可用空间
+    按拒绝处理并说明，不假装够。
+    """
+    def _env_float(name: str) -> float | None:  # noqa: dup（分层不允许 gateways import flow，磁盘闸口径与 flow/intake 同形；下沉共享模块后删此副本）
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:  # noqa: swallow（配置写错回退缺省，不静默关闸）
+            return None
+
+    root = Path(store.root)
+    probe = root
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError as exc:
+        raise ValueError(
+            f"磁盘水位查不到（{probe}：{exc}），拒绝新受理；"
+            "先确认数据根可用再提交") from exc
+    mb = _env_float(ENV_MIN_FREE_MB)
+    pct = _env_float(ENV_MIN_FREE_PCT)
+    if mb is not None or pct is not None:
+        need = 0
+        if mb is not None and mb > 0:
+            need = max(need, int(mb * 1024 * 1024))
+        if pct is not None and pct > 0:
+            need = max(need, int(usage.total * pct / 100.0))
+    else:
+        need = min(max(256 * 1024 * 1024, int(usage.total * 0.05)),
+                   1024 * 1024 * 1024)
+    if need <= 0 or usage.free >= need:
+        return
+    OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
+                  level=OBS.WARNING, topic=candidate,
+                  origin=Origin.EXTERNAL.value, reason="disk_low",
+                  free_mb=usage.free // (1024 * 1024),
+                  need_mb=need // (1024 * 1024))
+    OBS.counter("intake_rejected", {"reason": "disk_low"})
+    raise ValueError(
+        f"磁盘低水位：数据根 {probe} 只剩 "
+        f"{usage.free // (1024 * 1024)}MB，低于新受理阈值 "
+        f"{need // (1024 * 1024)}MB；拒绝新受理（已受理 topic "
+        f"推进不受影响）。清理磁盘或调 "
+        f"{ENV_MIN_FREE_MB}/{ENV_MIN_FREE_PCT} 后再提交")
 
 
 @dataclass
@@ -72,7 +158,8 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
     # 查重、配额、Topic 创建与索引登记必须在同一临界区，否则并发重放可能
     # 同时判为 created，或让后到请求覆盖先到请求的回执身份。配额由调用方
     # 传入回调，避免 gateways 层反向依赖外部 API/flow。
-    with REQ.locked(store) as index:
+    candidate = name or slug(goal)
+    with _candidate_lock(store, candidate), REQ.locked(store) as index:
         prior = REQ.get(index, rid)
         if prior is not None:
             if prior.get("goal_sha256") != REQ.goal_digest(goal):
@@ -89,6 +176,27 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
             # 自动 slug 撞不同目标（24 字截断等）→ 稳定后缀另开新 topic。
             tname = resolve_topic_name(store, goal, name)
             created = not store.exists(tname)
+            # 受理 journal 与 flow 入口同一份：未完成且目标不一致
+            # fail-closed 拒绝覆盖；同目标崩溃续提以 journal 的
+            # created 事实为准，未尽步骤（init_root/pause_lower）补完。
+            goal_sha = hashlib.sha256(goal.encode("utf-8")).hexdigest()
+            journal = read_json_object(store.dir(tname) / INTAKE_JOURNAL)
+            resuming = bool(journal) and not journal.get("complete") \
+                and str(journal.get("goal_sha") or "") == goal_sha
+            if journal and not journal.get("complete") and not resuming:
+                raise RuntimeError(
+                    f"topic {tname} 有未完成的受理 journal 且目标不一致；"
+                    "拒绝覆盖，先人工核对 intake-journal.json")
+            if resuming:
+                created = bool(journal.get("created"))
+            else:
+                journal = {"version": 1, "goal_sha": goal_sha,
+                           "created": created, "stage": "started",
+                           "preempt_done": not created, "preempted": [],
+                           "complete": False, "idempotency_key": ""}
+                atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
+            if created and not resuming:
+                _disk_gate(store, candidate=tname)
             if created and quota_check is not None:
                 quota_error = str(quota_check() or "")
                 if quota_error:
@@ -129,11 +237,16 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
                     tname, TopicPhase.RECEIVED.value, engine_version="quad_step_v1",
                     unit_id=uid, root_topic_id=uid, unit_kind="container", depth=0,
                     budget=unit_budget(ul))
+                journal.update(stage="stamped")
+                atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
                 from agent_stack.store.quad import QuadStore
                 QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
+                journal.update(stage="rooted")
+                atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
                 # external 与人同档 P0：提交即抢占在飞工作流（同一优先队列）。
                 # 抢占语义与 flow/intake.submit 完全一致（store 层同一份实现）。
-                store.pause_lower(tname, topic.priority)
+                preempted = store.pause_lower(tname, topic.priority)
+                journal.update(preempt_done=True, preempted=preempted)
             else:
                 # 已存在的 Topic 不重写 goal/相位/交付账——运行中与终态的是
                 # 审计记录，不能被后来同名请求改写。只有还没开跑（received/
@@ -142,6 +255,18 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
                 # 完整多请求关系以 external_requests 索引为准。
                 topic = existing
                 store.ensure_workspace(tname)
+                if resuming and created and not journal.get("preempt_done"):
+                    # 崩溃续提：受理没走完就崩了，补完 init_root 与抢占，
+                    # 不能因为 meta 已存在就把 pause_lower 永久漏掉。
+                    uid = str(topic.unit_id or "").strip()
+                    if uid:
+                        from agent_stack.store.quad import QuadStore
+                        QuadStore(store, tname).init_root(
+                            uid, goal, {"root_goal": goal})
+                    preempted = store.pause_lower(tname, topic.priority)
+                    journal.update(stage="rooted", preempt_done=True,
+                                   preempted=preempted)
+                    topic = store.load(tname)
                 if topic.phase in (TopicPhase.RECEIVED.value,
                                    TopicPhase.TAGGED.value):
                     old = topic.tag
@@ -159,6 +284,10 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
                 # 不会只保留最后一个地址，也不会在 finalize 时丢失当前请求。
                 REQ.add_legacy_reply(index, topic=tname, goal=goal,
                                      reply_to=reply_to, submitted_by=submitted_by)
+        if prior is None:
+            journal.update(stage="complete", complete=True,
+                           preempt_done=True)
+            atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
 
     store.append_event(tname, {"event": "topic.submitted",
                                "origin": Origin.EXTERNAL.value,

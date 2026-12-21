@@ -35,6 +35,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
 
 HOME = Path.home()
@@ -54,10 +55,27 @@ def sh(*args: str, cwd: Path | None = None, timeout: int = 60) -> str:
     return PEXEC.run(list(args), cwd=cwd or STACK, timeout=timeout).out
 
 
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_sh(*args: str, timeout: int = 60) -> str:
+    """git 的 sh 形态，走 gitcmd 硬化；失败/被拒返回空串（历史语义）。"""
+    return _gitrun(list(args), cwd=STACK, timeout=timeout).out
+
+
 # ── 证据收集（全部确定性，不调模型）──────────────────────────
 def commits(since: str) -> list[dict]:
     """窗口内的提交。用 \\x1f 分隔字段、空行分隔提交。"""
-    raw = sh("git", "log", f"--since={since}",
+    raw = _git_sh("log", f"--since={since}",
              "--pretty=format:%h\x1f%an\x1f%ad\x1f%s", "--date=format:%m-%d %H:%M",
              "--name-only")
     out, cur = [], None
@@ -550,7 +568,8 @@ def cmd_run(args) -> int:
                                                                str(x.get("target") or ""))]
         if v.get("system_impact") == "worse" and bad:
             for x in bad:
-                print(f"  自动回滚 {x['target']}：{sh('git', 'revert', '--no-edit', x['target'])}")
+                # revert 落新提交，身份显式给（硬化关全局配置）
+                print(f"  自动回滚 {x['target']}：{_git_sh('-c', 'user.name=daily-review', '-c', 'user.email=daily-review@local', 'revert', '--no-edit', x['target'])}")
     return 0
 
 

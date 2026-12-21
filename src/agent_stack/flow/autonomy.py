@@ -1541,6 +1541,26 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断自主线）
             log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
 
+        # 磁盘低水位旗（supervisor 写 ~/life/DISK-LOW）：暂停开新活
+        # （战略提案/探索者/管理者/discover 立项），在飞的收拾工作
+        # （自动重试、治理轮询，上面已跑）不受影响；旗撤下自动续。
+        # 真闸在 intake 磁盘水位，这里是自治侧的显式信号消费——
+        # 不读旗的话自治会每轮空转尝试立项再被 intake 拒。
+        disk_flag = life_dir() / "DISK-LOW"
+        if disk_flag.exists() and not force:
+            detail = ""
+            try:
+                detail = disk_flag.read_text(encoding="utf-8")[:200]
+            except OSError:  # noqa: swallow（旗内容读不到不影响暂停判定）
+                pass
+            OBS.log_event(OBS.get_logger(__name__), "autonomy.disk_low",
+                          level=OBS.WARNING, flag=str(disk_flag),
+                          detail=detail)
+            OBS.counter("autonomy_ticks", {"kind": "disk_low"})
+            log("  · 磁盘低水位（DISK-LOW 旗在），暂停自主新活；"
+                "在飞工作与自动重试不受影响")
+            return {"skipped": "DISK-LOW（磁盘低水位，暂停自主新活）"}
+
         idle, why = _idle(store, cfg)
         if not idle and not force:
             return {"skipped": why}

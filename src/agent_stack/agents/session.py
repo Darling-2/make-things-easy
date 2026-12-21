@@ -415,7 +415,9 @@ def run(role: str, prompt: str, cwd: Path | str, *,
     finally:
         if managed:
             try:
-                CAP.release_session_slot()
+                # 带 token 释放：只删本会话的跨进程租约，重复/错 token
+                # 不会扣掉别的进程的槽（租约 TTL 是最终兜底）。
+                CAP.release_session_slot(held)
             except Exception:  # noqa: BLE001  # noqa: swallow（释放失败最多少一个槽）
                 pass
 
@@ -709,7 +711,8 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             # 沙箱，bwrap --clearenv 后只带这些 + 安全白名单，宿主
             # 其它密钥不进会话。降级/裸跑时 runner 仍用同一份 env。
             argv, note = SANDBOX.wrap_quad(
-                argv, cwd, profile=_execution_profile(), env=runner_env)
+                argv, cwd, profile=_execution_profile(), env=runner_env,
+                pydeps_key=topic_k)
             log(f"  · {role} 会话隔离：{note}")
         return runner(argv, cwd, runner_env, limit, since, sid)
 

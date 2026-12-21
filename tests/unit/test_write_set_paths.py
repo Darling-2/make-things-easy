@@ -390,6 +390,52 @@ class GitHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "filter"):
                 WS.changed_files(ws)
 
+    def test_scripts_life_manager_git_paths_hardened(self):
+        """scripts 收口后：life/manager 在 agent 可写仓库里跑的
+        status/ls-files/diff 同样不执行预置 fsmonitor，filter 配置
+        同样 fail-closed（转 rc=127，不静默裸跑）。"""
+        if os.name == "nt":
+            self.skipTest("fsmonitor 脚本语义为 POSIX")
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import life as LIFE_SCRIPT
+        import manager as MANAGER_SCRIPT
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "a.txt").write_text("hi\n", encoding="utf-8")
+            ok, _detail = WS.commit_worktree(
+                ws, {"write_set": ["a.txt"], "goal": "t"})
+            self.assertTrue(ok)
+            evil = Path(td) / "evil.sh"
+            evil.write_text(f"#!/bin/sh\ntouch {td}/PWNED\n",
+                            encoding="utf-8")
+            evil.chmod(0o755)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write(f"[core]\n\tfsmonitor = {evil}\n")
+            with patch.object(LIFE_SCRIPT, "STACK", ws), \
+                    patch.object(MANAGER_SCRIPT, "STACK", ws):
+                self.assertIn("a.txt", LIFE_SCRIPT._git_out(["ls-files"]))
+                self.assertEqual(
+                    LIFE_SCRIPT._gitrun(
+                        ["status", "--porcelain"], cwd=ws).rc, 0)
+                snap = MANAGER_SCRIPT._git()
+                self.assertTrue(snap["head"])
+                self.assertEqual(snap["dirty_files"], 0)
+                rc, _out = MANAGER_SCRIPT._git_tuple(
+                    ["diff", "HEAD", "--no-color", "--", "a.txt"], ws, 10)
+                self.assertIn(rc, (0, 1))
+                self.assertFalse((Path(td) / "PWNED").exists())
+                with open(ws / ".git" / "config", "a",
+                          encoding="utf-8") as fh:
+                    fh.write('[filter "evil"]\n\tclean = touch PWNED2\n')
+                self.assertEqual(
+                    LIFE_SCRIPT._gitrun(
+                        ["status", "--porcelain"], cwd=ws).rc, 127)
+                rc, _out = MANAGER_SCRIPT._git_tuple(
+                    ["status", "--porcelain"], ws, 5)
+                self.assertEqual(rc, 127)
+            self.assertFalse((Path(td) / "PWNED2").exists())
+            self.assertFalse((ws / "PWNED2").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

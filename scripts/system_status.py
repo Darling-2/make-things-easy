@@ -84,9 +84,9 @@ def render() -> str:
             version = "?"
     head = ""
     try:
-        from agent_stack.ports import exec as PEXEC
-        head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
-                         timeout=15).stdout.strip()[:12]
+        from agent_stack.ports import gitcmd as GITCMD
+        head = GITCMD.run(["rev-parse", "HEAD"], cwd=ROOT,
+                          timeout=15).stdout.strip()[:12]
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（git 不可用=HEAD 留空）
         head = f"git-error({type(exc).__name__})"
 

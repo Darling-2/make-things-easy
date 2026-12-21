@@ -247,6 +247,7 @@ def _loop(st) -> int:
             ticks += 1
             try:
                 beat.set("tick", f"第 {ticks} 轮")
+                beat.beat()  # 显式进度：主循环走到新一轮报告点
                 # 停止探针要**一路传到编排层的边界**（见 `Context.stop`）。
                 # 只在这里 `while not stop` 是不够的：一次 `run_once` 会把整条
                 # topic 流程（最长 `max_steps`=80 步，每步都可能起真会话）跑完，
@@ -259,6 +260,10 @@ def _loop(st) -> int:
                     # 那件（≥4h 或 2×节律，取小者），派发走 systemd-run 异步，
                     # 不占推进器时间片。空闲路径在下面 run_once 返回之后，
                     # 那边不设门槛、每轮派一件。
+                    # 步骤边界显式推进 progress：长 run_once（多步、
+                    # 每步真会话）期间靠这里证明主循环在干活，防
+                    # supervisor 45 分钟停滞判据误杀合法长轮。
+                    beat.beat()
                     now_ts = time.monotonic()
                     if now_ts - maint_last[0] < 300.0:
                         return ""
@@ -271,6 +276,7 @@ def _loop(st) -> int:
                                  should_stop=lambda: stop.is_set()
                                  or LOOPD.halted(),
                                  maintenance=_busy_maintenance) or []
+                beat.beat()  # run_once 返回 = 一轮推进完成
                 steps += len(out)
                 now_topic = out[0][0] if out else ""
                 LOOPD.write_state({"stage": "running" if out else "idle",
@@ -313,6 +319,7 @@ def _loop(st) -> int:
                 _log("  " + "│".join(
                     traceback.format_exc().strip().splitlines()[-14:]))
                 beat.set("error", f"{type(exc).__name__}"[:120])
+                beat.beat()  # 异常轮也是一轮进展（循环活着在处理）
                 LOOPD.write_state({"stage": "error", "note": str(exc)[:200],
                                    "topic": "", "ticks": ticks, "steps": steps,
                                    "errors": errors})

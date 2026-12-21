@@ -121,6 +121,7 @@ MANAGER_REVIEW_SYS = """你是"全局影响复核者"。
 """
 from agent_stack.ops import engine as EN  # noqa: E402  当前该由哪个推进器开车
 from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 from agent_stack.ports import filelock as FILELOCK  # noqa: E402  跨平台文件锁
 from agent_stack.ports import process as PPROC  # noqa: E402  跨平台负载读数
 from agent_stack.ports import state as PSTATE  # noqa: E402  唯一状态读写实现
@@ -181,8 +182,28 @@ def now() -> str:
 
 
 def _run(cmd: list[str], timeout: float = 8) -> tuple[int, str]:
-    """只读查询（systemctl/git）。走 ExecPort：超时杀整组、永不抛异常。"""
+    """只读查询（systemctl）。走 ExecPort：超时杀整组、永不抛异常。"""
     r = PEXEC.run(cmd, timeout=timeout)
+    return r.rc, r.all
+
+
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_tuple(args: list[str], cwd, timeout: float = 8) -> tuple[int, str]:
+    """只读 git 查询的 _run 形态。仓库是 agent 可写的，status/diff
+    也能触发 fsmonitor/textconv，必须走 gitcmd 硬化；危险配置被拒
+    时 rc=127，调用方原有 rc 判定口径不变。"""
+    r = _gitrun(args, cwd=cwd, timeout=timeout)
     return r.rc, r.all
 
 
@@ -277,13 +298,13 @@ def _sessions() -> list[dict]:
 
 def _git() -> dict:
     out: dict = {}
-    rc, head = _run(["git", "-C", str(STACK), "rev-parse", "--short", "HEAD"], 5)
+    rc, head = _git_tuple(["rev-parse", "--short", "HEAD"], STACK, 5)
     out["head"] = head if rc == 0 else ""
-    rc, st = _run(["git", "-C", str(STACK), "status", "--porcelain"], 8)
+    rc, st = _git_tuple(["status", "--porcelain"], STACK, 8)
     out["dirty_files"] = len([x for x in st.splitlines() if x.strip()]) if rc == 0 else -1
-    rc, lg = _run(["git", "-C", str(STACK), "log", "-5", "--oneline"], 5)
+    rc, lg = _git_tuple(["log", "-5", "--oneline"], STACK, 5)
     out["recent"] = lg.splitlines() if rc == 0 else []
-    rc, wt = _run(["git", "-C", str(STACK), "worktree", "list", "--porcelain"], 5)
+    rc, wt = _git_tuple(["worktree", "list", "--porcelain"], STACK, 5)
     out["worktrees"] = [x[len("worktree "):] for x in wt.splitlines()
                         if x.startswith("worktree ")] if rc == 0 else []
     return out
@@ -651,8 +672,8 @@ def diff_text(wd: Path, paths: list[str], limit: int = 8000) -> str:
     paths = [str(x) for x in (paths or []) if str(x).strip()]
     if not paths:
         return ""
-    rc, out = _run(["git", "-C", str(wd), "diff", "HEAD", "--no-color",
-                    "--", *paths[:20]], 10)
+    rc, out = _git_tuple(["diff", "HEAD", "--no-color",
+                          "--", *paths[:20]], wd, 10)
     body = out if rc in (0, 1) else ""
     for rel in paths[:20]:
         if f" b/{rel}" in body or f"diff --git a/{rel} b/{rel}" in body:
@@ -701,7 +722,7 @@ def main() -> int:
         wd = Path(a.worktree) if a.worktree else Path("")
         changed = []
         if a.worktree:
-            _rc, out = _run(["git", "-C", str(wd), "status", "--porcelain"], 8)
+            _rc, out = _git_tuple(["status", "--porcelain"], wd, 8)
             changed = [x[3:].strip() for x in out.splitlines() if x.strip()]
         v = review_task(a.topic, task, changed,
                         diff=_diff(wd, changed) if a.worktree else "")

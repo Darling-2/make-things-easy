@@ -28,13 +28,19 @@ MemAvailable ≤300MB 时不再新增，已有会话继续；会话结束释放�
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
+import math
 import os
+import secrets
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable
 
+from agent_stack.ports import filelock as FILELOCK
+from agent_stack.runtime import paths as PATHS
 from agent_stack.runtime import platform_resources as PR
 
 __all__ = ["plan", "describe", "plan_parallelism", "cpu_percent",
@@ -43,6 +49,8 @@ __all__ = ["plan", "describe", "plan_parallelism", "cpu_percent",
            "hardware_allowance_mb", "mem_available_mb",
            "topic_target", "wave_target", "session_budget",
            "acquire_session_slot", "release_session_slot",
+           "acquire_session_lease", "renew_session_slot",
+           "capacity_lease_dir", "SessionSlot",
            "active_sessions", "admission_snapshot", "api_pressure",
            "psi_pressure", "set_api_pressure_reader",
            "priority_scope", "current_priority",
@@ -617,27 +625,260 @@ _ACTIVE_SESSIONS = 0
 _WAITERS: list[tuple[int, int]] = []
 _WAIT_SEQ = 0
 
+# 跨进程租约账是权威计数。进程内 _ACTIVE_SESSIONS 只保留为快速路径/
+# 旧测试与旧调用方的本地镜像；flow、autonomy、CLI 即使各起一个进程，
+# 也必须在同一把 flock 临界区里数同一批租约文件，不能各得全额槽。
+# 租约带 owner pid + 不可猜 token + TTL；持有进程用后台线程续租。
+# 进程被杀时 pid 探活可立即回收，pid 复用/非 POSIX 时由 TTL 兜底。
+LEASE_DIR_ENV = "AGENT_STACK_CAPACITY_LEASE_DIR"
+LEASE_TTL_ENV = "AGENT_STACK_CAPACITY_LEASE_TTL_S"
+DEFAULT_ACQUIRE_TIMEOUT_S = 3600.0
+DEFAULT_LEASE_TTL_S = 120.0
+WAITER_STALE_S = 5.0
+AGING_INTERVAL_S = 60.0
+_OWNED_LEASES: dict[str, float] = {}
+_RENEWER_STARTED = False
+
+
+class SessionSlot:
+    """acquire 的兼容返回值：真值语义与旧 bool 相同，另带释放 token。
+
+    旧代码 ``if acquire_session_slot():`` 不受影响；新代码应把返回值
+    原样传给 ``release_session_slot(held)``，或用
+    ``acquire_session_lease()`` 直接拿 token 字符串。
+    """
+
+    __slots__ = ("_held", "token")
+
+    def __init__(self, held: bool, token: str = ""):
+        self._held = bool(held)
+        self.token = str(token or "")
+
+    def __bool__(self) -> bool:
+        return self._held
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, SessionSlot):
+            return self._held == other._held and self.token == other.token
+        if isinstance(other, bool):
+            return self._held == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"SessionSlot({self._held!r}, token={self.token!r})"
+
+def capacity_lease_dir() -> Path:
+    """跨进程容量租约目录。
+
+    ``AGENT_STACK_CAPACITY_LEASE_DIR`` 显式指定优先（测试隔离用它）；
+    否则跟随 life 数据根（``AGENT_STACK_LIFE_DIR`` /
+    ``AGENT_STACK_HOME``，见 runtime.paths），与其它运行账同根。
+    """
+    explicit = os.environ.get(LEASE_DIR_ENV)
+    if explicit:
+        return Path(explicit).expanduser()
+    return PATHS.life_dir() / "capacity-leases"
+
+
+def _lease_ttl_s() -> float:
+    try:
+        ttl = float(os.environ.get(LEASE_TTL_ENV) or DEFAULT_LEASE_TTL_S)
+    except (TypeError, ValueError):
+        ttl = DEFAULT_LEASE_TTL_S
+    if not math.isfinite(ttl) or ttl <= 0:
+        ttl = DEFAULT_LEASE_TTL_S
+    return max(1.0, ttl)
+
+
+def _pid_alive(pid: object) -> bool:
+    try:
+        pid_i = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if pid_i <= 0:
+        return False
+    if pid_i == os.getpid():
+        return True
+    if os.name == "nt":
+        # Windows 没有安全的 kill(pid, 0) 探活口径；靠 TTL 回收，
+        # 绝不为了探活给别的进程发信号。
+        return True
+    try:
+        os.kill(pid_i, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _lease_paths() -> tuple[Path, Path, Path, Path]:
+    root = capacity_lease_dir()
+    return root, root / ".lock", root / "leases", root / "waiters"
+
+
+@contextmanager
+def _lease_lock():
+    root, lock_path, leases, waiters = _lease_paths()
+    leases.mkdir(parents=True, exist_ok=True)
+    waiters.mkdir(parents=True, exist_ok=True)
+    # 锁文件单独存在且永不删除：删锁文件会让两个进程锁住不同 inode，
+    # flock 互斥随之失效。租约/等待者文件才随生命周期增删。
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        FILELOCK.lock(fh)
+        try:
+            yield leases, waiters
+        finally:
+            FILELOCK.unlock(fh)
+
+
+def _read_json_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:  # noqa: swallow（replace 后 tmp 已不存在）
+            pass
+
+
+def _scan_leases_locked(leases: Path, *, purge: bool = True) -> list[dict]:
+    """锁内扫描有效租约；过期/owner 已死/坏文件当场回收（purge 时）。"""
+    now = time.time()
+    valid: list[dict] = []
+    for path in sorted(leases.glob("*.json")):
+        row = _read_json_file(path)
+        token = str((row or {}).get("token") or "")
+        expires = float((row or {}).get("expires_at") or 0)
+        alive = bool(row) and token == path.stem and expires > now \
+            and _pid_alive((row or {}).get("pid"))
+        if alive:
+            valid.append(row)  # type: ignore[arg-type]
+        elif purge:
+            try:
+                path.unlink()
+            except OSError:  # noqa: swallow（下一次扫描再回收）
+                pass
+    return valid
+
+
+def _scan_waiters_locked(waiters: Path, *, purge: bool = True) -> list[dict]:
+    now = time.time()
+    valid: list[dict] = []
+    for path in sorted(waiters.glob("*.json")):
+        row = _read_json_file(path)
+        token = str((row or {}).get("token") or "")
+        heartbeat = float((row or {}).get("heartbeat_at") or 0)
+        alive = bool(row) and token == path.stem \
+            and heartbeat > now - WAITER_STALE_S \
+            and _pid_alive((row or {}).get("pid"))
+        if alive:
+            valid.append(row)  # type: ignore[arg-type]
+        elif purge:
+            try:
+                path.unlink()
+            except OSError:  # noqa: swallow（下一次扫描再回收）
+                pass
+    return valid
+
+
+def _effective_priority(row: dict, now: float | None = None) -> tuple[float, float, str]:
+    """等待越久有效优先级越靠前（数值越小越优先），防低优先级饿死。"""
+    now = time.time() if now is None else now
+    enqueued = float(row.get("enqueued_at") or now)
+    waited = max(0.0, now - enqueued)
+    interval = max(0.001, float(AGING_INTERVAL_S))
+    effective = float(row.get("priority") or 0) - int(waited // interval)
+    return effective, enqueued, str(row.get("token") or "")
+
+
+def _legacy_extra_locked() -> int:
+    """本进程未被租约代表的旧式活跃数（旧调用/测试直接改计数时）。"""
+    return max(0, int(_ACTIVE_SESSIONS) - len(_OWNED_LEASES))
+
+
+def _active_count_locked(leases: Path) -> int:
+    return len(_scan_leases_locked(leases)) + _legacy_extra_locked()
+
+
+def _ensure_renewer() -> None:
+    global _RENEWER_STARTED
+    with _SLOT_COND:
+        if _RENEWER_STARTED:
+            return
+        _RENEWER_STARTED = True
+    thread = threading.Thread(target=_renewer_loop,
+                              name="capacity-lease-renewer", daemon=True)
+    thread.start()
+
+
+def _renewer_loop() -> None:
+    while True:
+        time.sleep(max(0.2, min(30.0, _lease_ttl_s() / 3.0)))
+        with _SLOT_COND:
+            tokens = list(_OWNED_LEASES)
+        for token in tokens:
+            try:
+                renew_session_slot(token)
+            except Exception as exc:  # noqa: BLE001（续租失败留痕，TTL 兜底）
+                _LOG.warning("容量租约续租失败：%s: %s",
+                             type(exc).__name__, exc)
+
+
+def renew_session_slot(token: object) -> bool:
+    """续租本进程持有的槽位；token 不符/租约已回收返回 False。"""
+    token_s = str(getattr(token, "token", token) or "")
+    if len(token_s) != 32 or any(c not in "0123456789abcdef"
+                                  for c in token_s):
+        return False
+    now = time.time()
+    expires = now + _lease_ttl_s()
+    with _lease_lock() as (leases, _waiters):
+        path = leases / f"{token_s}.json"
+        row = _read_json_file(path)
+        if not row or str(row.get("token") or "") != token_s:
+            return False
+        if int(row.get("pid") or 0) != os.getpid():
+            return False
+        row["heartbeat_at"] = now
+        row["expires_at"] = expires
+        _write_json_atomic(path, row)
+    with _SLOT_COND:
+        if token_s in _OWNED_LEASES:
+            _OWNED_LEASES[token_s] = expires
+    return True
+
 
 def session_budget() -> int:
     """当前最多允许几个会话同时活着。0 = 现在一个都不该开。
 
-    会话槽总量 = min(设计上限折算, 硬件额度折算)。设计上限 =
-    `concurrency.system_budget_mb` ÷ 实测会话峰值（`admission` 的 EMA，
-    没有实测时只给 1 路取样）；硬件额度在设备比设计上限更紧时按
-    “可用内存 - 保留线”的 75% 收紧。
-    API 饱和时不再新增（只允许当前活跃数）；CPU ≥90% 的“不新增”由
+    会话槽总量 = min(设计上限折算, 硬件额度折算)。API 饱和时不再
+    新增（只允许当前跨进程活跃数）；CPU ≥90% 的“不新增”由
     acquire_session_slot 运行时判。
     """
     cap = configured_ceiling()
     api_state, _, _ = api_pressure()
     if api_state == "saturated":
-        return min(cap, _ACTIVE_SESSIONS)
+        return min(cap, active_sessions())
     mem = _mem_avail_mb()
     if not getattr(mem, "known", True):
-        # 与 system_slots 一致：无样本仍是 1；有样本也最多 1 个总槽。
         return min(max(0, cap), UNKNOWN_MAX_NEW)
-    # 与 system_slots 同一入口：不显式传读数，避免绕过测试确定性夹具，
-    # 也避免两处准入对同一时刻硬件给出不同答案。
     allowance = hardware_allowance_mb()
     if allowance <= 0:
         return 0
@@ -678,21 +919,28 @@ def _stop_requested() -> bool:
 
 
 def active_sessions() -> int:
-    with _SLOT_COND:
-        return int(_ACTIVE_SESSIONS)
+    """跨进程活跃会话数（租约账权威；账不可用时退回本进程计数）。"""
+    try:
+        with _lease_lock() as (leases, _waiters):
+            return _active_count_locked(leases)
+    except Exception as exc:  # noqa: BLE001（只读快照不能拖垮调用方）
+        _LOG.warning("容量租约账读取失败，活跃数退回本进程计数：%s: %s",
+                     type(exc).__name__, exc)
+        with _SLOT_COND:
+            return int(_ACTIVE_SESSIONS)
 
 
 def admission_snapshot() -> dict:
-    """此刻的准入状态（只读）：活跃会话、排队者、槽总量与每一项理由。
-
-    控制台"诊断"页要回答的不是"上限是多少"，而是**"现在为什么只开了 N 路"**。
-    所以这里把 `system_slots` 内部用到的每个输入都摊开：设计上限、实测会话
-    占用、硬件额度、API 压力、等待队列。任何一个读不到都保留原样（0 表示
-    "没有样本"有专门字段说明），不在这里编一个好看的数。
-    """
-    with _SLOT_COND:
-        active = int(_ACTIVE_SESSIONS)
-        waiters = [(int(p), int(seq)) for p, seq in _WAITERS]
+    """此刻的准入状态（只读）：活跃会话、排队者、槽总量与理由。"""
+    try:
+        with _lease_lock() as (leases, waiters_dir):
+            active = _active_count_locked(leases)
+            waiter_rows = _scan_waiters_locked(waiters_dir)
+        waiters = [(int(r.get("priority") or 0), 0) for r in waiter_rows]
+    except Exception:  # noqa: BLE001  # noqa: swallow（快照降级本进程口径）
+        with _SLOT_COND:
+            active = int(_ACTIVE_SESSIONS)
+            waiters = [(int(p), int(seq)) for p, seq in _WAITERS]
     per, per_why = session_cost()
     api_state, api_score, api_reason = api_pressure()
     mem = _mem_avail_mb()
@@ -719,69 +967,151 @@ def admission_snapshot() -> dict:
         "cpu": cpu.as_dict(),
         "api": {"state": api_state, "score": round(float(api_score), 3),
                 "reason": api_reason},
+        "lease_dir": str(capacity_lease_dir()),
     }
 
 
-def acquire_session_slot(timeout: float = 0,
-                         priority: int | None = None) -> bool:
-    """拿一个会话槽；槽满/内存不足/CPU 触顶时排队，API 饱和时立即拒绝。
+def acquire_session_lease(timeout: float | None = None,
+                          priority: int | None = None) -> str:
+    """拿一个跨进程会话租约，成功返回 token，失败返回空串。
 
-    `priority` 不传时用当前线程 `priority_scope` 声明的值（默认 2=其他 Topic）。
-    槽位竞争按 (priority, 排队序号) 从小到大发槽：高优先级等待者先拿，
-    低优先级继续等；低优先级仍可在余额里跑满，只是抢槽时让位。
-    返回 False = API 饱和、收到停止信号、等待超时或槽位管理器故障。
-    本函数**不向调用方抛异常**：session.py 的旧异常分支会降级成无限制
-    继续，因此内部故障必须在这里变成拒绝并留痕，而不是逃到那个分支。
+    ``timeout=None`` 用有界缺省（1 小时）；``timeout=0`` 只试一次；
+    负数/NaN/inf 视为配置错误并拒绝，不再读成无限等待。等待者登记
+    到同一租约账的 waiters/，按有效优先级发槽：基础优先级越小越先，
+    每等满 ``AGING_INTERVAL_S`` 有效优先级前进一档，低优先级不会被
+    持续到来的高优先级永久饿死。API 饱和/停止信号立即拒绝。
+    本函数不向调用方抛异常：槽位故障变成拒绝并留痕。
     """
     global _ACTIVE_SESSIONS
-    token = None
+    local_token = None
+    waiter_token = secrets.token_hex(16)
+    waiter_path: Path | None = None
     try:
-        deadline = (time.time() + float(timeout)) if timeout and timeout > 0 else 0.0
-        token = _register_waiter(
-            current_priority() if priority is None else int(priority))
+        if timeout is None:
+            timeout_s = DEFAULT_ACQUIRE_TIMEOUT_S
+        else:
+            timeout_s = float(timeout)
+            if not math.isfinite(timeout_s) or timeout_s < 0:
+                raise ValueError(f"capacity timeout 非法：{timeout!r}")
+        deadline = time.monotonic() + timeout_s
+        prio = current_priority() if priority is None else int(priority)
+        local_token = _register_waiter(prio)
+        enqueued_at = time.time()
         while True:
             if _stop_requested():
-                return False
+                return ""
             if api_pressure()[0] == "saturated":
-                return False
-            # 遥测在锁外读：cpu_percent / session_budget 会读系统计数器，
-            # macOS 上还可能退回起子进程（最长 3s 超时）。持着 _SLOT_COND
-            # 做这些会把其他线程的登记/释放/发槽一起卡住。
+                return ""
             cpu = cpu_percent(0.10)
             budget = session_budget()
-            with _SLOT_COND:
-                # unknown 不伪装成 0%：无活跃时允许 1 路探活；已有活跃时
-                # 不新增。已知高 CPU 保持原来的滞回口径。
-                cpu_ok = ((not getattr(cpu, "known", True)
-                          and _ACTIVE_SESSIONS == 0)
+            now = time.time()
+            with _lease_lock() as (leases, waiters):
+                waiter_path = waiters / f"{waiter_token}.json"
+                _write_json_atomic(waiter_path, {
+                    "token": waiter_token,
+                    "pid": os.getpid(),
+                    "priority": prio,
+                    "enqueued_at": enqueued_at,
+                    "heartbeat_at": now,
+                })
+                active = _active_count_locked(leases)
+                waiter_rows = _scan_waiters_locked(waiters)
+                best = min(waiter_rows, key=lambda r: _effective_priority(r, now),
+                           default=None)
+                cpu_ok = ((not getattr(cpu, "known", True) and active == 0)
                           or (getattr(cpu, "known", True)
-                              and (cpu < CPU_LIMIT_PCT or _ACTIVE_SESSIONS == 0)))
-                if (budget > 0 and _ACTIVE_SESSIONS < budget and cpu_ok
-                        and _best_waiter() == token):
-                    _ACTIVE_SESSIONS += 1
-                    return True
-                if deadline and time.time() >= deadline:
-                    return False
-                _SLOT_COND.wait(timeout=1.0)
-    except Exception as exc:  # noqa: BLE001（槽位故障=拒绝，绝不向外抛后被无限放行）
+                              and (cpu < CPU_LIMIT_PCT or active == 0)))
+                if (budget > 0 and active < budget and cpu_ok
+                        and best is not None
+                        and str(best.get("token") or "") == waiter_token):
+                    token = secrets.token_hex(16)
+                    expires = now + _lease_ttl_s()
+                    _write_json_atomic(leases / f"{token}.json", {
+                        "token": token,
+                        "pid": os.getpid(),
+                        "priority": prio,
+                        "created_at": now,
+                        "heartbeat_at": now,
+                        "expires_at": expires,
+                    })
+                    try:
+                        waiter_path.unlink()
+                    except OSError:  # noqa: swallow（等待者残留靠心跳回收）
+                        pass
+                    with _SLOT_COND:
+                        _OWNED_LEASES[token] = expires
+                        _ACTIVE_SESSIONS += 1
+                        _SLOT_COND.notify_all()
+                    _ensure_renewer()
+                    return token
+            if time.monotonic() >= deadline:
+                return ""
+            with _SLOT_COND:
+                _SLOT_COND.wait(timeout=min(
+                    0.25, max(0.0, deadline - time.monotonic())))
+    except Exception as exc:  # noqa: BLE001（槽位故障=拒绝，绝不无限放行）
         _LOG.warning("会话槽管理器不可用，拒绝新会话：%s: %s",
                      type(exc).__name__, exc)
-        return False
+        return ""
     finally:
-        if token is not None:
+        if waiter_path is not None:
             try:
-                _unregister_waiter(token)
-            except Exception as exc:  # noqa: BLE001（注销失败只留痕，不能覆盖返回值）
+                with _lease_lock() as (_leases, _waiters):
+                    waiter_path.unlink()
+            except Exception:  # noqa: BLE001  # noqa: swallow（等待者文件删不掉只会短暂占队，心跳过期后自动回收）
+                pass
+        if local_token is not None:
+            try:
+                _unregister_waiter(local_token)
+            except Exception as exc:  # noqa: BLE001（注销失败只留痕）
                 _LOG.warning("会话槽等待者注销失败：%s: %s",
                              type(exc).__name__, exc)
 
 
-def release_session_slot() -> None:
-    global _ACTIVE_SESSIONS
-    with _SLOT_COND:
-        _ACTIVE_SESSIONS = max(0, _ACTIVE_SESSIONS - 1)
-        _SLOT_COND.notify_all()
+def acquire_session_slot(timeout: float | None = None,
+                         priority: int | None = None) -> SessionSlot:
+    """兼容旧 bool API；返回值带 ``.token``，释放时原样传回。"""
+    token = acquire_session_lease(timeout=timeout, priority=priority)
+    return SessionSlot(bool(token), token)
 
+
+def release_session_slot(token: object = None) -> bool:
+    """释放会话槽。带 token 时只删该租约，错/重复 token 不扣任何槽。
+
+    不带 token 是旧调用兼容口径：只释放本进程最旧的一个自有租约，
+    没有自有租约时才扣本进程旧式计数；绝不扣其它进程的槽。
+    """
+    global _ACTIVE_SESSIONS
+    token_s = str(getattr(token, "token", token) or "")
+    try:
+        if not token_s:
+            with _SLOT_COND:
+                if _OWNED_LEASES:
+                    token_s = next(iter(_OWNED_LEASES))
+                elif _ACTIVE_SESSIONS > 0:
+                    _ACTIVE_SESSIONS -= 1
+                    _SLOT_COND.notify_all()
+                    return True
+                else:
+                    return False
+        if len(token_s) != 32 or any(c not in "0123456789abcdef"
+                                      for c in token_s):
+            return False
+        with _lease_lock() as (leases, _waiters):
+            path = leases / f"{token_s}.json"
+            row = _read_json_file(path)
+            if not row or str(row.get("token") or "") != token_s:
+                return False
+            path.unlink()
+        with _SLOT_COND:
+            owned = _OWNED_LEASES.pop(token_s, None)
+            if owned is not None:
+                _ACTIVE_SESSIONS = max(0, _ACTIVE_SESSIONS - 1)
+            _SLOT_COND.notify_all()
+        return True
+    except Exception as exc:  # noqa: BLE001（释放失败留痕，TTL 兜底回收）
+        _LOG.warning("会话槽释放失败：%s: %s", type(exc).__name__, exc)
+        return False
 
 def _unknown_reason(reading: object, label: str) -> str:
     source = str(getattr(reading, "source", "unknown") or "unknown")

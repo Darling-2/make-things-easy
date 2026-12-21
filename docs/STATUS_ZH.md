@@ -1,10 +1,9 @@
 # 系统现状（STATUS）
 
-> 快照日期：2026-12-20。基于当前代码核实，不抄旧文档。
-> 分支状态：`main` = v6.80.0（PR #2 已合并，merge commit `5136c75`）；
-> `feat/v681-deep-optimization` 在其上叠加 overlay/ApiAgent 沙箱与
-> dashboard 收敛批次，PR #3 待合并，`pyproject.toml` 版本号仍为 6.80.0，
-> v6.81 尚未发版。本文描述的是该分支的代码现状，未合并部分会标注。
+> 快照日期：2026-12-21。基于当前代码核实，不抄旧文档。
+> 分支状态：`main` = v6.80.1（PR #3 已合并，merge commit `a9ae742`；其上叠加
+> v6.80.1 修复批次：驱动配置路径、规划/闸门 token 预算、五要素字段保留、
+> API agent 空回复重试与 Windows 命令护栏、控制台待人工动作接线）。
 
 ## 1. 定位
 
@@ -20,7 +19,7 @@
   （一个 Unit 用 Claude、另一个用 Codex），协议优先于 SDK，不锁厂商。
 - 运行期零第三方依赖：Python ≥3.10 标准库 only（`pyproject.toml`
   `dependencies = []`）。`src/` 175 个 Python 文件、约 6.7 万行；
-  `scripts/` 102 个脚本；`bin/agent-stack` 约 1990 行 bash 入口。
+  `scripts/` 105 个脚本；`bin/agent-stack` 约 1990 行 bash 入口。
 
 三条不变量：
 
@@ -157,7 +156,7 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   （`127.0.0.1:4000`）、ollama、openrouter，只认 OpenAI 兼容协议、
   不存密钥；MCP stdio JSON-RPC client（`gateways/mcp.py`）+ 工具面
   注入（`gateways/mcp_tools.py`，调用经控制面审计）。
-- 仍显重：`scripts/` 102 个脚本（引用分析确认零真死脚本，4 个无接线
+- 仍显重：`scripts/` 105 个脚本（引用分析确认零真死脚本，4 个无接线
   可疑项待决策）；`bin/agent-stack` 仍是约 1990 行 bash；
   dashboard 三页已统一入口但仍是三个大 HTML。
 

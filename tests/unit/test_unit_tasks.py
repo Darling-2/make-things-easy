@@ -140,6 +140,25 @@ def test_execution_mode_normalization_three_tiers():
     assert normalize_execution_mode({}, explorer + executor) == "standard"
 
 
+def test_advisory_fields_survive_normalize_plan():
+    """五要素字段必须保留（plan_advisories 要读）；字符串写法规整成列表。"""
+    build = task("build", kind="executor", writes=["out.txt"])
+    build.update({
+        "edge_cases": "空输入回退默认值",
+        "human_decisions": ["是否启用实盘由人确认"],
+        "docs_impact": "docs/README.md",
+        "cleanup": "无（理由：不替换旧实现）",
+        "shared_context": "接口与命名以 src 现有模块为准",
+    })
+    rows = normalize_plan({"tasks": [build]})
+    row = rows[0]
+    assert row["edge_cases"] == ["空输入回退默认值"], row
+    assert row["human_decisions"] == ["是否启用实盘由人确认"], row
+    assert row["docs_impact"] == "docs/README.md"
+    assert row["cleanup"].startswith("无（理由")
+    assert row["shared_context"].startswith("接口与命名")
+
+
 if __name__ == "__main__":
     test_plan_rejects_missing_dependency_and_cycle()
     test_plan_rejects_unsafe_write_paths()
@@ -148,4 +167,5 @@ if __name__ == "__main__":
     test_parallel_flag_accepts_string_false_and_normalizes()
     test_plan_rejects_too_many_tasks()
     test_verify_timeout_normalization()
+    test_advisory_fields_survive_normalize_plan()
     print("unit task DAG tests passed")

@@ -26,6 +26,7 @@ agent、只给了一个模型 API，就用这里的默认 agent：系统把角�
 """
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -45,6 +46,37 @@ _TOOL_ALIASES = {
 }
 _FILES_TOOLS = {"read_file", "write_file", "list_dir"}
 _FULL_TOOLS = _FILES_TOOLS | {"run_command"}
+
+# Windows 没有 bwrap 时 run_command 会退化为 cmd /c 无隔离执行；这里加一道
+# 保守白名单：只放行工作区内的只读检查与测试类命令，拒绝破坏性/系统/越界/安装
+# 类片段。Linux 上仍有 bwrap 默认拒绝最小可见沙箱，不受此白名单影响。
+_WIN_ALLOW_PREFIXES = (
+    "python ", "python.exe ", "py ", "py.exe ", "pytest ", "python -m ",
+    "dir", "type ", "findstr ", "where ", "echo ", "more ",
+    "ls", "cat ", "head ", "tail ", "wc ", "grep ",
+    "git status", "git diff", "git log", "git show", "git ls-files",
+    "git rev-parse", "git branch", "git config --get", "git grep",
+)
+_WIN_DENY_TOKENS = (
+    "del ", "erase ", "rmdir ", "rd /", "rm -", "format ", "shutdown",
+    "taskkill", "reg add", "reg delete", "net user", "pip install",
+    "curl ", "wget ", "powershell", "pwsh ", "certutil", "bitsadmin",
+    "mshta", "os.system", "subprocess", "shutil.rmtree", "..",
+    "c:\\", "d:\\", "e:\\", "%userprofile%",
+)
+
+
+def _win_command_allowed(command: str) -> str:
+    """Windows 命令护栏：返回拒绝原因（空串 = 放行）。"""
+    low = str(command or "").strip().lower()
+    if not low:
+        return "空命令"
+    if any(tok in low for tok in _WIN_DENY_TOKENS):
+        return "包含被禁止的破坏性/系统/越界/安装片段"
+    if not low.startswith(_WIN_ALLOW_PREFIXES):
+        return "不在 Windows 安全命令白名单内（只允许工作区内只读检查与测试）"
+    return ""
+
 
 _TOOL_HELP = """
 
@@ -222,6 +254,10 @@ class ApiAgent:
                 why = SANDBOX.refuse_reason(command)
                 if why:
                     return f"ERROR: 命令被拒绝：{why}"
+                if os.name == "nt":
+                    win_why = _win_command_allowed(command)
+                    if win_why:
+                        return f"ERROR: 命令被 Windows 安全策略拒绝（{win_why}）：{command[:80]}"
                 # 模型给的命令关进默认拒绝最小可见沙箱：只有 workspace
                 # （可写、.git 只读）+ 系统必需 + pydeps 可见，宿主
                 # secret 路径不存在；默认不联网。执行走 ports/exec，
@@ -282,33 +318,44 @@ class ApiAgent:
                                  conversation=messages,
                                  meta={"protocol": PROTOCOL,
                                        "backend": "api-default-agent"})
-            limit = self._call_timeout(deadline)
-            if not limit:
-                return RunResult(
-                    rc=124, out=last, model=req.model or self.model,
-                    input_tokens=total_in, output_tokens=total_out,
-                    elapsed=round(time.time() - started, 1),
-                    error="默认 agent 超出时间预算",
-                    conversation=messages,
-                    meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                          "tools": self.tools, "steps": step})
-            status, data, error = post_json(
-                self.endpoint, self._body(req, messages),
-                headers=auth_headers(self.headers, self.api_key_env),
-                timeout=limit)
-            if data is None:
-                return RunResult(
-                    rc=1, out=last, model=req.model or self.model,
-                    input_tokens=total_in, output_tokens=total_out,
-                    elapsed=round(time.time() - started, 1), error=error,
-                    conversation=messages,
-                    meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                          "tools": self.tools, "steps": step,
-                          "http_status": status})
-            content, tin, tout, call_sid, parse_error = self._parse(data)
-            total_in += tin
-            total_out += tout
-            sid = call_sid or sid
+            content, tin, tout, call_sid, parse_error = "", 0, 0, "", ""
+            status = 0
+            for _try in range(3):
+                limit = self._call_timeout(deadline)
+                if not limit:
+                    return RunResult(
+                        rc=124, out=last, model=req.model or self.model,
+                        input_tokens=total_in, output_tokens=total_out,
+                        elapsed=round(time.time() - started, 1),
+                        error="默认 agent 超出时间预算",
+                        conversation=messages,
+                        meta={"protocol": PROTOCOL, "backend": "api-default-agent",
+                              "tools": self.tools, "steps": step})
+                status, data, error = post_json(
+                    self.endpoint, self._body(req, messages),
+                    headers=auth_headers(self.headers, self.api_key_env),
+                    timeout=limit)
+                if data is None:
+                    return RunResult(
+                        rc=1, out=last, model=req.model or self.model,
+                        input_tokens=total_in, output_tokens=total_out,
+                        elapsed=round(time.time() - started, 1), error=error,
+                        conversation=messages,
+                        meta={"protocol": PROTOCOL, "backend": "api-default-agent",
+                              "tools": self.tools, "steps": step,
+                              "http_status": status})
+                content, tin, tout, call_sid, parse_error = self._parse(data)
+                total_in += tin
+                total_out += tout
+                sid = call_sid or sid
+                if not parse_error:
+                    break
+                if parse_error == "响应缺少 message.content" and _try < 2:
+                    # 免费推理模型偶发只返回 reasoning、content 为空：同一步重试，
+                    # 不把已完成的工具成果整轮判死（否则 explorer 反复从头再来）。
+                    time.sleep(1.5)
+                    continue
+                break
             if parse_error:
                 return RunResult(
                     rc=1, out=last, model=req.model or self.model,

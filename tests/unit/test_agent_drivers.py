@@ -332,8 +332,12 @@ def test_session_dispatch(tmp: Path) -> None:
             return {}
 
     old_build = DRIVERS.build_named
+    old_cfg_path, old_cache = DRIVERS._config_path, DRIVERS._CACHE
     SHUTDOWN.clear()
     S.set_llm(FakeLLM(), FakeProvs())
+    # 隔离仓库级 config/agents.json：本机若配置了非 cli 默认驱动，不应影响本用例。
+    DRIVERS._config_path = lambda: tmp / "no-agents.json"
+    DRIVERS._CACHE = None
     DRIVERS.build_named = lambda name, opts=None: (
         FakeDriver() if name == "cli" else None)
     try:
@@ -353,8 +357,17 @@ def test_session_dispatch(tmp: Path) -> None:
         check("转录含用量", rows[0].get("input_tokens") == 7, str(rows[0]))
     finally:
         DRIVERS.build_named = old_build
+        DRIVERS._config_path, DRIVERS._CACHE = old_cfg_path, old_cache
         S.set_llm(None, None)
         SHUTDOWN.clear()
+
+
+def test_config_path_points_to_repo_config() -> None:
+    """[回归] config/agents.json 必须解析到仓库根 config/，不是 src/config/。"""
+    path = DRIVERS._config_path()
+    check("agents.json 在仓库 config/ 下",
+          path == ROOT / "config" / "agents.json", str(path))
+    check("路径不落进 src/", "src" not in path.parts, str(path))
 
 
 def test_external_driver_without_model_layer(tmp: Path) -> None:
@@ -432,6 +445,7 @@ def main() -> int:
             test_inbox_cli(tmp)
             test_session_dispatch(tmp)
             test_external_driver_without_model_layer(tmp)
+            test_config_path_points_to_repo_config()
             test_sandbox_policy(tmp)
         print("全部通过")
         return 0

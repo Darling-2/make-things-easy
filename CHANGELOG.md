@@ -6,6 +6,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.80.1] — 2026-12-21
+
+真实运行（免费模型经本机网关跑一个完整外部项目）后暴露并修复的主线问题：
+
+### Fixed
+- `agents/drivers`：`config/agents.json` 路径从 `src/config/` 修正到仓库根 `config/`（少算一层 `parents`），可移植驱动配置真正生效。
+- `flow/quad_decomposition`：规划/复规划 `max_tokens` 4096 → 16384；推理模型的 reasoning tokens 也计入该上限，4096 会在真实规划提示词下耗尽额度返回空内容。
+- `ops/checker`：闸门 judge `max_tokens` 1200 → 8192；C1 计划闸门与 planner 契约对齐（explorer 的 `verify_commands` 可为空，用 rubric + 可检查交付物验收）。
+- `flow/quad_runner`：Micro-Planner 提示词补齐 `unknowns.area` 词表与 task `kind` 约束，减少模型猜词导致的确定性打回。
+- `flow/unit_tasks`：`normalize_plan` 保留五要素字段（`edge_cases`/`human_decisions`/`docs_impact`/`cleanup`/`ui_impact`/`shared_context`），并把列表字段规整为字符串列表，修复补充检查项永远误报“没写”。
+- `agents/drivers/api_agent`：上游偶发空回复（`content=null`，推理模型只吐 reasoning）时同一步最多重试 3 次，不再整轮判死并丢弃已完成的工具成果；Windows 无 bwrap 时 `run_command` 增加保守命令白名单（只放行工作区内只读检查/测试类命令）。
+- `apps/console` + `dashboard/console.html`：控制台“待你处理”接入 `flow.human_actions` 的稳定编号与 `resolve`/`snooze`/`retry` 动作（与 CLI 同源；保留旧 sig 入口兼容）。
+- `flow/intake`：清理 legacy 引擎删除后不可达的 `retry` 旧逻辑，保留统一 fail-closed 拒绝闸。
+- `tests`：隔离仓库级 `config/agents.json` 对单测的影响；新增配置路径、空回复重试、Windows 命令护栏、五要素字段保留、控制台 `nh_do` 回归用例。
+- 文档：为 6.62.0 / 6.53.x 历史文档加“历史快照”提示；修正 `BEGINNER_GUIDE_ZH.md` 的 legacy 描述与 `STATUS_ZH.md` 的脚本数量。
+
 ## [6.80.0] — 2026-12-20
 
 - 人工干预闭环：needs-human 带稳定编号的一键动作（resolve/snooze/retry/recover），隔离区一键恢复不用内部参数，全部动作审计落账，控制台与 CLI 同源。

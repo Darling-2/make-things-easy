@@ -608,7 +608,8 @@ _GATE_ASK = {
     ),
     "plan": (
         "这是一位**规划者**交出的任务拆分，还没开始执行。判断十件事：\n"
-        "1. 每个任务是否**可独立验证**（有没有能跑的验收命令）；\n"
+        "1. 每个任务是否**可独立验证**（executor 用能跑的验收命令或 rubric；\n"
+        "   explorer 的 verify_commands 可为空，但必须有可检查的 deliverable 与 rubric）；\n"
         "2. 拆分是否**多余**（有没有把一件事拆成三件、或两个任务做同一件事）；\n"
         "3. 新建文件前查过**既有实现**没有（与仓库里已有模块同责的，要在计划\n"
         "   里写明为什么不复用、怎么复用——重复造轮子是长期开发的第一死因）；\n"
@@ -625,7 +626,7 @@ _GATE_ASK = {
         "9. **并行/串行决策是否成立**：同一阶段内写集不相交、互不依赖的 task\n"
         "   若被串行化，serial_reason 是否说清真实顺序/共享资源约束？声明并行\n"
         "   是否真有两个可并行 task，parallel_reason 是否说明收益而不是口号？\n"
-        "10. **每个 task 是否有可检查的 deliverable**：executor 的验收命令是否\n"
+        "10. **每个 task 是否有可检查的 deliverable**：executor 的验收命令或 rubric 是否\n"
         "    真的覆盖它交付的东西，而不是只证明文件存在？\n"
     ),
     "execute": (
@@ -742,8 +743,11 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
           arbitration: dict | None = None,
           goal: str = "", evidence: str = "", history: list[str] | None = None,
           memory: list[str] | None = None,
-          timeout: int = 150, max_tokens: int = 1200) -> dict:
+          timeout: int = 150, max_tokens: int = 8192) -> dict:
     """跑一次闸门判定。**跨家族、按档位选裁判，失败即 infra。**
+
+    `max_tokens` 默认 8192：推理模型的 reasoning tokens 也计入该上限，
+    1200/4096 在真实闸门材料（约 6-10KB）下会被推理耗尽而返回空内容/截断 JSON。**
 
     只在候选里换人（最多 2 个），不做全局轮转——闸门的裁判必须是
     "档位内、跨家族"的那几个，换成别的就等于这道闸门没设。

@@ -3,6 +3,25 @@
 目标：不锁死。系统像插件一样装在任何设备上（电脑/服务器/树莓派/容器），
 用这台机器上已有的 agent 与模型供应，厂商与模型升级不影响系统本身。
 
+## 一条命令上手（新用户路径）
+
+```bash
+git clone https://github.com/Darling-2/make-things-easy.git
+cd make-things-easy
+python3 scripts/bootstrap.py --check   # 先看能力矩阵，零写入
+python3 scripts/bootstrap.py           # 生成配置（不覆盖已有文件）
+python3 scripts/flow.py submit "你的第一个任务" --origin human --name my-task
+python3 scripts/flow.py run --topic my-task
+```
+
+bootstrap 做三件事：探测能力矩阵（平台/已装 agent/本地网关/MCP 声明/
+配置状态）、按探测结果生成 config/agents.json（已存在绝不覆盖，
+`--force` 先备份）、config/private/secrets.env 只增不删合并模板键。
+它不装 Hermes、不 enable 自治、不假设 bash/systemd，Windows 同样可跑。
+`install.sh` 是给已装 Hermes 的老部署重新应用定制的脚本，不是新用户
+前置条件。随时可跑 `agent-stack agents` 或
+`python3 -m agent_stack.apps.discovery --json` 看当前设备能力矩阵。
+
 ## 三层解耦
 
 ```
@@ -15,17 +34,63 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
 
 - **控制面不认厂商**：只认工作契约（deliverable/acceptance/interface/ports）
   与执行壳协议（RunRequest/RunResult）。换 agent 不改流程。
-- **Agent 层可发现**：`agents/registry.discover()` 按 PATH 发现本机已装
-  CLI agent；新 agent 在 config/agents.json（样例 config/agents.example.json） 声明 driver 即可接入，
-  不必改代码。描述符 schema 带版本、未知字段容忍，厂商升级加字段不破。
-- **每 Unit 选 agent**：`spec.agent` 指定，优先级 Unit > 角色 > 默认；
-  指定者不可用时走显式 fallback 链并标记 degraded 写进转录，绝不静默换人。
-  例：第一个 Unit 用 claude、第二个用 codex、checker 用 hermes。
+- **Agent 层可发现**：`agents/registry.build_registry()` 合并 PATH
+  发现与 config/agents.json 声明；配置驱动可用性如实判定
+  （endpoint 没配、二进制不在 PATH 都标不可用并给原因）。
+- **每 Unit 选 agent**：`spec.agent` 指定，优先级 Unit > 角色 >
+  `fallbacks` > 默认，经 `registry.route()` 路由；指定者不可用时
+  显式降级（`degraded` + `tried` 链进转录），无 fallback 时
+  fail-closed 点名，绝不静默换人。例：第一个 Unit 用 claude、
+  第二个用 codex、checker 用 hermes——三者 argv 形状各走各的
+  manifest（见下），不是同一个引擎换名字。
 - **供应层外包聚合**：模型池化/协议翻译/额度/故障转移交给成熟项目——
-  magpie（本地网关 :3425，OpenAI/Anthropic/Gemini 三协议，池化订阅计划）
-  或 LiteLLM（100+ provider，proxy :4000），或任意 OpenAI 兼容端点。
-  本系统只做健康探测与模型列表读取（`gateways/model/external_gateway`），
-  不存厂商密钥、不硬编码模型名；新模型发布由网关吸收。
+  magpie（本地网关 :3425）或 LiteLLM（proxy :4000）、Ollama、
+  OpenRouter 或任意 OpenAI 兼容端点。本系统带鉴权探测
+  （`gateways/model/external_gateway.probe`，密钥名统一：
+  magpie=`MAGPIE_KEY`、litellm=`LITELLM_API_KEY`，只报有无不回显），
+  `/models` 元数据（上下文长度/工具支持）存在才记、缺失标 unknown
+  不编造；预设可生成 provider/driver 条目（`provider_entry` /
+  `driver_entry`），不是孤儿展示层。
+
+## CLI agent manifest（加新 agent 零核心改动）
+
+本机 CLI agent 的启动形状是数据（`agents/manifests.py`）：内置清单
+覆盖 claude/codex/gemini/opencode/aider/goose/crush/qwen/kimi/hermes，
+每家一份 `argv_template`（占位符 `{prompt} {model} {resume} …`，
+条件展开 `{"when": "model", "argv": [...]}`）。三级覆盖：
+驱动条目字段 > config/agents.d/<name>.json 用户 manifest > 内置。
+新 CLI agent = 在 agents.json 写一条带 `command`/`argv_template`
+的驱动，或丢一份 agents.d 文件，不改核心代码。模板缺 `{prompt}`
+直接拒绝，不猜提示词传递方式。
+
+诚实标注：内置模板按各工具公开的 headless 用法写，
+`template_source="builtin-unverified"`——未经逐家真机验证；
+`discovery --probe` 的版本探测只证明二进制在、版本可读，
+不证明 flag 语义与登录态。厂商改 flag 时改配置覆盖即可，
+不等系统发版。非 Hermes 本机 CLI 自带模型供给：不占本机模型
+租约，但仍套本机沙箱（隔离责任不外包给 agent 自觉）。
+
+## 厂商更新免疫（能力探测与参数协商）
+
+- **API 参数协商**：网关 400 点名 `temperature`/`tools`/
+  `response_format` 时摘除重试，`max_tokens` 改名
+  `max_completion_tokens`；结论按 (endpoint, model) 缓存，
+  后续请求直接用协商后形状。推理模型拒 temperature、新模型
+  改参数名这类演进自动吸收，不整轮判死。
+- **原生工具调用优先**：ApiAgent 工具开启时发原生 `tools`
+  schema（含 MCP 工具的 inputSchema），`tool_calls` 执行后以
+  `role=tool` 回填；网关拒 tools 时协商降级回文本 JSON 协议。
+  分段 content（列表型）正常拼接；completion id 不再冒充
+  会话续跑锚。
+- **MCP 工具生态**：stdio JSON-RPC client，协议版本协商接受
+  对端新版（缺失才拒）；server 子进程 env 白名单（宿主密钥
+  不全继承，声明里 `${VAR}` 显式引用才给）；工具提示注入
+  参数 schema 摘要；发现缓存键含声明哈希，改配置立即失效；
+  每次调用过控制面审计。远程 MCP（Streamable HTTP）尚未接入，
+  是已知缺口。
+- **描述符/契约带 schema 版本**、未知字段容忍、缺字段不编造；
+  `config validate` 对未知字段、`opts.mcp` 误放、密钥名别名
+  不一致等给出警告点名，不再静默吞坏配置。
 
 ## 任意设备
 
@@ -35,14 +100,25 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   `scripts/flow.py run` 单步推进、gateway/dashboard 独立起。
 - 数据根可配（AGENT_STACK_HOME/TOPICS），仓库不存运行状态。
 
+## 未证明项（如实）
+
+- 内置 CLI 模板未逐家真机验证（见上）；Claude/Codex 同树混跑
+  已有假二进制端到端测试，真机混跑待实测。
+- magpie/LiteLLM/Ollama 带鉴权 probe 与参数协商经本地假网关
+  契约测试验证；真网关实连只剩端口/密钥冒烟，尚未在真机留证。
+- MCP 真第三方 server（如 npx filesystem）未做默认 CI 冒烟；
+  协议层与 env 隔离经真子进程假 server 验证。
+- 分发形态仍是 clone 源码；pip/pipx 打包（package-data 带
+  config/roles/dashboard）未做。
+
 ## 未来裕量（防锁死规则）
 
-1. 协议优先于 SDK：只依赖 OpenAI/Anthropic/Gemini 兼容协议与 CLI argv，
+1. 协议优先于 SDK：只依赖 OpenAI 兼容协议、MCP 与 CLI argv，
    不 import 任何厂商 SDK。
 2. 描述符/契约带 schema 版本、未知字段容忍、缺字段不编造。
-3. 能力协商而非名字判断：按 capabilities/cognitive_type 路由，
-   不写 `if agent == "某厂商"`。
+3. 能力探测与协商优先于名字判断：不写 `if agent == "某厂商"`
+   的流程分支；厂商差异收进 manifest/协商缓存。
 4. 供应与执行双可换：agent 可换、网关可换、模型可换，任一层升级
    不要求其他层改代码；降级必须显式可见。
-5. 新执行形态（A2A/MCP/远程沙箱等）以新 driver type 接入，
+5. 新执行形态（A2A/远程 MCP/远程沙箱等）以新 driver type 接入，
    旧 driver 保持兼容。

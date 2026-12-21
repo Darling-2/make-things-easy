@@ -153,7 +153,8 @@ def test_api_agent_single(tmp: Path) -> None:
         check("单轮 rc=0", result.rc == 0, str(result.error))
         check("单轮输出", result.out == "DONE single", result.out)
         check("单轮用量", (result.input_tokens, result.output_tokens) == (3, 4))
-        check("单轮会话 id", result.session_id == "api-1", result.session_id)
+        check("completion id 不当续跑锚", result.session_id == "",
+              result.session_id)
         check("默认 agent 标注",
               result.meta.get("backend") == "api-default-agent", str(result.meta))
         sent = _ApiHandler.calls[-1]["body"]

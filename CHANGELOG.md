@@ -6,6 +6,15 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 可移植与生态接入（feat/portability-ecosystem）
+
+- per-Unit CLI 混用真接线：CLI agent manifest（内置清单 + `config/agents.d/` 用户文件 + 驱动条目覆盖），claude/codex 等各走各的 argv 模板，不再塌陷成全局 Hermes 引擎；本机已发现 agent 零配置可被 Unit 指定；`registry.route()` 进控制面，fallback 显式降级进转录，无 fallback fail-closed。非 Hermes 本机 CLI 不占模型租约、仍套沙箱。
+- 一键 bootstrap（`scripts/bootstrap.py`）：能力矩阵探测 → 生成 agents.json（不覆盖）→ secrets.env 只增不删；新用户不再以 Hermes/systemd 为前置。discovery 扩为平台/agent/网关/MCP/配置能力矩阵（--json/--probe）。
+- 供给口径统一：网关预设带统一 key_env（magpie=`MAGPIE_KEY`），probe 带鉴权且不回显密钥，/models 元数据保留（缺失标 unknown），预设可生成 provider/driver 条目；样例配置 `opts.mcp` 误放与密钥名不一致修复，config validate 新增未知字段等警告。
+- 厂商更新免疫：ApiAgent 参数协商（temperature/tools 摘除、max_tokens→max_completion_tokens，结论缓存）、原生 tool_calls 优先+文本协议降级、分段 content 拼接、completion id 不再当续跑锚。
+- MCP 生态：server 子进程 env 白名单（宿主密钥不全继承，`${VAR}` 显式引用）、协议版本协商、工具提示注入参数 schema、发现缓存键含声明哈希。
+- 未证明：内置 CLI 模板未逐家真机验证；真网关/真 MCP server 实连待真机冒烟（本地假网关/假 server 契约测试已覆盖路径）。
+
 ## [6.80.1] — 2026-12-21
 
 真实运行（免费模型经本机网关跑一个完整外部项目）后暴露并修复的主线问题：

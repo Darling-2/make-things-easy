@@ -10,10 +10,12 @@ command/args/env，agent 工具面就能发现并调用它的工具，
 不为每个工具写一份适配代码，也不引入第三方 SDK 依赖
 （4GB 设备上每多一个依赖都是一种风险，见 pyproject）。
 
-协议面（protocolVersion 2024-11-05，stdio 传输）
+协议面（请求 protocolVersion 2024-11-05，stdio 传输）
 -------------------------------------------------
 - 一行一条 JSON 消息（换行分隔，消息内不得含裸换行）；
 - ``initialize`` 握手 → ``notifications/initialized`` 通知；
+  协商接受对端返回的 ``protocolVersion`` 并记录（版本不同不硬
+  失败——新版 server 说旧方言通常仍可通话；缺失才算不对端）；
 - ``tools/list``（跟随 ``nextCursor`` 分页）/ ``tools/call``；
 - 请求 id 单调递增、响应按 id 匹配：通知与迟到响应不冒充
   当前请求的答案；server 反向发来的请求（sampling 等本客户端
@@ -35,6 +37,12 @@ command/args/env，agent 工具面就能发现并调用它的工具，
 ``enabled: false`` 的条目在 :func:`load_mcp_servers` 时跳过
 （样例默认关，免得复制样例就自动拉起外部进程）。
 
+子进程环境是**白名单**：只传 PATH/HOME/语言/临时目录等运行必需
+项 + 声明里显式写的 ``env``，宿主的模型密钥等一律不继承——外部
+工具进程没理由拿到全套凭据。声明值里可用 ``${VAR}`` 显式引用
+宿主环境变量（如 ``"env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}``），
+写了才给；未写引用的宿主变量对子进程不存在。
+
 高层函数 :func:`discover_tools` / :func:`call_tool` 每次调用
 起一个新进程、用完即关：无连接池、无常驻状态，失败不留残局。
 需要连续多次调用同一 server 时用 :class:`McpClient` 上下文。
@@ -44,11 +52,13 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 from collections import deque
 
+from agent_stack import __version__ as _SYSTEM_VERSION
 from agent_stack.ports import process as _process
 
 __all__ = [
@@ -57,11 +67,38 @@ __all__ = [
 ]
 
 PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "agent-stack", "version": "1"}
+CLIENT_INFO = {"name": "agent-stack", "version": _SYSTEM_VERSION}
 DEFAULT_TIMEOUT_S = 30.0
 _CLOSE_GRACE_S = 2.0
 _STDERR_TAIL_LINES = 20
 _EOF = object()  # reader 线程的结束哨兵
+
+# 子进程环境白名单：启动器（npx/uvx/python）与 server 本体运行必需
+# 的系统项。密钥类变量（*_KEY/*_TOKEN 等）不在此列，宿主凭据不
+# 因"顺手继承"流进外部工具进程；需要哪把钥匙在声明 env 里点名。
+_BASE_ENV_KEYS = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "TMPDIR", "TEMP", "TMP", "TZ",
+    # Windows 必需项（缺 SystemRoot/USERPROFILE 多数启动器直接起不来）
+    "SystemRoot", "SYSTEMROOT", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "PATHEXT", "COMSPEC", "WINDIR",
+)
+_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _child_env(declared: dict) -> dict:
+    """白名单基础环境 + 声明 env（``${VAR}`` 显式引用宿主变量）。
+
+    引用展开发生在启动时而非归一化时：声明 dict 本身不落密钥值，
+    缓存键/审计看到的仍是 ``${VAR}`` 形状。引用的变量不存在时
+    展开为空串（shell 语义），server 拿空凭据会自己报错留痕，
+    不在这里猜一个默认值。
+    """
+    env = {k: os.environ[k] for k in _BASE_ENV_KEYS if k in os.environ}
+    for key, value in (declared or {}).items():
+        env[str(key)] = _ENV_REF_RE.sub(
+            lambda m: os.environ.get(m.group(1), ""), str(value))
+    return env
 
 
 class McpError(Exception):
@@ -194,15 +231,17 @@ class McpClient:
         self.notifications: list[dict] = []
         self.server_info: dict = {}
         self.server_capabilities: dict = {}
+        # 请求的版本是 PROTOCOL_VERSION；这里记协商结果（对端返回
+        # 什么用什么），两者不同不失败，调用方可据此判断方言。
         self.protocol_version: str = ""
+        self.negotiated_protocol_version: str = ""
 
     # ── 生命周期 ──────────────────────────────────────────────
     def start(self) -> "McpClient":
         """拉起子进程并完成 initialize 握手。失败即清理进程后抛错。"""
         if self._proc is not None:
             return self
-        env = dict(os.environ)
-        env.update(self._cfg["env"])
+        env = _child_env(self._cfg["env"])
         argv = [self._cfg["command"], *self._cfg["args"]]
         popen_kw: dict = {}
         if os.name == "nt":
@@ -425,7 +464,16 @@ class McpClient:
         if not isinstance(result, dict):
             raise McpError(f"initialize 结果不是对象：{result!r}",
                            server=self.name, kind="protocol")
-        self.protocol_version = str(result.get("protocolVersion") or "")
+        negotiated = result.get("protocolVersion")
+        if not isinstance(negotiated, str) or not negotiated.strip():
+            # 缺失 = 对端没在说 MCP（或形状坏了），fail-closed；
+            # 版本与请求不同则接受并记录：协议向前兼容靠协商，
+            # 不靠把新版 server 拒之门外。
+            raise McpError(
+                "initialize 结果缺少 protocolVersion，无法协商",
+                server=self.name, kind="protocol")
+        self.negotiated_protocol_version = negotiated.strip()
+        self.protocol_version = self.negotiated_protocol_version
         info = result.get("serverInfo")
         self.server_info = info if isinstance(info, dict) else {}
         caps = result.get("capabilities")

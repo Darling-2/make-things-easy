@@ -2028,15 +2028,18 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
     return result
 
 
-def _external_driver(role: str) -> bool:
-    """这个角色是否由壳内的外部 agent / API 默认 agent 执行。
+def _external_driver(role: str, agent: str = "") -> bool:
+    """这个角色（或 Unit 指定 agent）是否由外部 agent / API 执行。
 
-    壳里是 CLI（含默认 Hermes）时返回 False：仍按本机会话处理（沙箱、
-    模型层、判活都照旧）。配置错误返回 False，真正的报错留给会话层。
+    壳里是 CLI（含默认 Hermes 与 manifest 本机 CLI）时返回 False：
+    仍按本机会话处理（沙箱照套）。必须带 Unit 的 spec.agent 判定：
+    只按角色判时，Unit 指定 http agent 却被套本机沙箱要求、或指定
+    本机 CLI 却被当外部放行，两层结论互相矛盾。配置错误返回
+    False，真正的报错留给会话层。
     """
     try:
         from agent_stack.agents import shell as SHELL
-        return SHELL.resolve(role).external
+        return SHELL.resolve(role, agent=agent).external
     except Exception:  # noqa: BLE001  # noqa: swallow（配置坏档由会话层 fail-closed 报出，这里只决定沙箱）
         return False
 
@@ -2058,7 +2061,8 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     from agent_stack.runtime import sandbox as SANDBOX
     from agent_stack.core import sandbox_policy as SPOLICY
     _ensure_running(ctx, u)
-    external = _external_driver(role)
+    external = _external_driver(
+        role, str((u.spec or {}).get("agent") or ""))
     required = False if external else SPOLICY.decision()[1]
     if required:
         try:

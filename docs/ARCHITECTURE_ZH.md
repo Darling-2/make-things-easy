@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（103 个，[A14] 会核对这张表）
+### 14.1 单测清单（104 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -245,6 +245,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v679_closure.py` | 探索者模型 analyzer 降级防伪造、MCP 工具注入审计、校准有界调阈回滚、install opt-in/config validate |
 | `test_v680_human.py` | needs-human 编号动作 resolve/snooze/retry、隔离一键恢复幂等、人工审计账 |
 | `test_v680_obslog.py` | 结构化 JSON 日志脱敏/级别、进程内计数器与 Prometheus 导出、接线事件 |
+| `test_v683_portability.py` | per-Unit CLI 混用真接线（manifest/零配置发现/fallback 降级）、网关带鉴权 probe、bootstrap 不覆盖、MCP env 隔离、ApiAgent 参数协商 |
 | `test_mcp_client.py` | MCP stdio JSON-RPC client（initialize/list/call/超时/结构化错误） |
 | `test_checker_independence.py` | checker 独立家族默认要求/单家族降级阈值/evidence 降级 |
 | `test_v677_enterprise.py` | v6.77 终态结构锁/坏Unit隔离/状态校验 |

@@ -23,10 +23,25 @@ agent、只给了一个模型 API，就用这里的默认 agent：系统把角�
 
 默认 agent 不假装自己是完整的外部 agent：它不联网、不装依赖、不越界。
 需要这些能力时，把壳里的 `agent` 指向真正的 agent（CLI / HTTP / 信箱）。
+
+厂商免疫靠**参数协商**不靠写死：OpenAI 兼容网关对
+temperature/max_tokens/tools/response_format 的接受度因模型而异
+（推理模型拒 temperature、要 max_completion_tokens、有的网关
+不支持 tools）。400 且错误文本点名这些参数时，摘除/改名重试
+一次，结论按 (endpoint, model) 进程内缓存，后续请求直接用
+协商后的形状；其他 400 照常报错，不无限重试。tools 被拒时
+降级回文本 JSON 工具协议——提示词里本来就带着它。
+
+工具调用双轨：tools 开启时请求带原生 tools schema（内置文件
+工具 + MCP 工具的 input_schema），模型回 ``tool_calls`` 就执行
+并以 ``role=tool`` 回填；模型回文本 JSON 同样认（老模型/降级
+路径）。无 tools 时不发 tools 字段，行为与纯模型调用一致。
 """
 from __future__ import annotations
 
+import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -78,6 +93,177 @@ def _win_command_allowed(command: str) -> str:
     return ""
 
 
+# 内置工具的原生 schema（OpenAI function calling 形状）。与文本
+# 协议 _TOOL_HELP 描述的是同一批工具，参数名必须一致。
+_BUILTIN_TOOL_SCHEMAS = {
+    "read_file": {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取工作目录内的文件（相对路径）",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    "write_file": {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "把完整内容写入工作目录内的文件（相对路径）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    "list_dir": {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "列出工作目录内某个目录的条目（相对路径）",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": [],
+            },
+        },
+    },
+    "run_command": {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "在沙箱内运行命令（默认不联网，输出截断）",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+}
+
+# 参数协商结论缓存：(endpoint, model) → 调整集合，元素形如
+# "drop:temperature" / "rename:max_tokens"。只缓存**重试成功证明
+# 过**的结论——失败的猜测不进缓存，避免把一次偶发 400 变成
+# 进程生命周期内的永久降级。进程内缓存即可：换设备/重启后
+# 重新协商一次的代价是一次 400，不值得落盘引入陈旧状态。
+_NEGOTIATED: dict[tuple[str, str], frozenset] = {}
+_NEGOTIATED_LOCK = threading.Lock()
+_NEGOTIABLE_DROPS = ("temperature", "tools", "response_format")
+
+
+def _detect_adjustments(body: dict, error_text: str) -> set:
+    """400 错误文本 → 可尝试的调整集合（只动请求里真有的字段）。
+
+    错误文本点名哪个参数就调整哪个；没点名或字段本就不在请求
+    里则无可协商，返回空集让调用方照常报错。max_tokens 被点名
+    一律改名 max_completion_tokens（新模型的参数名），而不是
+    直接摘除丢掉输出上限。
+    """
+    text = str(error_text or "").lower()
+    adjustments: set = set()
+    for field in _NEGOTIABLE_DROPS:
+        if field in body and field in text:
+            adjustments.add(f"drop:{field}")
+    if "max_tokens" in body and (
+            "max_tokens" in text or "max_completion_tokens" in text):
+        adjustments.add("rename:max_tokens")
+    return adjustments
+
+
+def _apply_adjustments(body: dict, adjustments) -> dict:
+    out = dict(body)
+    for adj in adjustments or ():
+        if adj.startswith("drop:"):
+            out.pop(adj[5:], None)
+        elif adj == "rename:max_tokens" and "max_tokens" in out:
+            out["max_completion_tokens"] = out.pop("max_tokens")
+    return out
+
+
+def _content_text(content) -> str | None:
+    """message.content → 文本。字符串原样；分段列表拼 text 段。
+
+    部分网关/多模态模型把 content 回成
+    ``[{"type": "text", "text": ...}, ...]``，只认字符串会把
+    正常回复误判成空回复。拼不出任何文本返回 None（与缺失同
+    口径，调用方走空回复重试）。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (
+                    "text", "output_text"):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts) if parts else None
+    return None
+
+
+def _normalize_tool_calls(message: dict) -> list[dict]:
+    """message.tool_calls（及旧式 function_call）→ 归一化列表。
+
+    每条 ``{id, name, args, args_error, raw}``：raw 是补齐 id 后
+    的原始形状，回填 assistant 消息时原样带回（网关按 id 配对
+    role=tool 结果，形状改了可能被拒）；args 解析失败不抛，
+    标记 args_error 让工具结果回给模型自纠。
+    """
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list) or not raw_calls:
+        legacy = message.get("function_call")
+        if isinstance(legacy, dict) and legacy.get("name"):
+            raw_calls = [{"id": "call_0", "type": "function",
+                          "function": legacy}]
+        else:
+            return []
+    out: list[dict] = []
+    for idx, call in enumerate(raw_calls):
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function")
+        fn = fn if isinstance(fn, dict) else {}
+        name = str(fn.get("name") or call.get("name") or "")
+        if not name:
+            continue
+        call_id = str(call.get("id") or f"call_{idx}")
+        raw_args = fn.get("arguments", call.get("arguments", {}))
+        args: dict = {}
+        args_error = ""
+        if isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    args = parsed
+                else:
+                    args_error = "工具参数不是 JSON 对象"
+            except ValueError:
+                args_error = "工具参数不是合法 JSON"
+        raw = dict(call)
+        raw["id"] = call_id
+        raw.setdefault("type", "function")
+        raw["function"] = {"name": name,
+                           "arguments": raw_args
+                           if isinstance(raw_args, str)
+                           else json.dumps(args, ensure_ascii=False)}
+        out.append({"id": call_id, "name": name, "args": args,
+                    "args_error": args_error, "raw": raw})
+    return out
+
+
 _TOOL_HELP = """
 
 ## 工具协议（仅在需要动手时使用）
@@ -110,9 +296,10 @@ class ApiAgent:
         tools = str(opts.get("tools") or "none").strip().lower()
         self.tools = tools if tools in ("none", "files", "full") else "none"
         self.max_steps = max(1, int(opts.get("max_steps") or 8))
-        # MCP 工具面：opts.mcp=true/auto 时把配置声明的 MCP server
-        # 工具注入工具表（调用经控制面审计）。默认关：复制样例配置
-        # 不自动拉起外部进程，与 mcp_servers.enabled 同口径。
+        # MCP 工具面：驱动条目顶层 mcp=true/auto 时把配置声明的
+        # MCP server 工具注入工具表（调用经控制面审计）。默认关：
+        # 复制样例配置不自动拉起外部进程，与 mcp_servers.enabled
+        # 同口径。（整个驱动条目即 opts，嵌套 opts.mcp 读不到。）
         mcp_opt = opts.get("mcp")
         self.mcp_enabled = mcp_opt is True or str(
             mcp_opt or "").strip().lower() in ("true", "auto", "on")
@@ -121,7 +308,12 @@ class ApiAgent:
         self._mcp_errors: list[str] = []
 
     # ── 协议 ────────────────────────────────────────────────
-    def _body(self, req: RunRequest, messages: list[dict]) -> dict:
+    def _negotiated(self, model: str) -> frozenset:
+        with _NEGOTIATED_LOCK:
+            return _NEGOTIATED.get((self.endpoint, model), frozenset())
+
+    def _body(self, req: RunRequest, messages: list[dict],
+              tool_schemas: list[dict] | None = None) -> dict:
         model = req.model or self.model
         if self.mode == "openai":
             body = {"model": model, "messages": messages, "stream": False}
@@ -129,32 +321,83 @@ class ApiAgent:
                 body["temperature"] = self.temperature
             if self.max_tokens > 0:
                 body["max_tokens"] = self.max_tokens
-            return body
+            if tool_schemas:
+                body["tools"] = tool_schemas
+            # 已协商结论直接套用：同一 (endpoint, model) 不再
+            # 每轮先吃一次 400 才想起这个模型拒什么参数。
+            return _apply_adjustments(body, self._negotiated(model))
         return {
             "protocol": PROTOCOL, "role": req.role, "model": model,
             "messages": messages, "cwd": str(req.cwd),
             "session_id": req.resume, "topic": req.topic, "key": req.key,
         }
 
-    @staticmethod
-    def _parse(data: dict) -> tuple[str, int, int, str, str]:
-        """返回 `(content, tin, tout, session_id, error)`。"""
+    def _post(self, req: RunRequest, messages: list[dict],
+              tool_schemas: list[dict] | None, *,
+              timeout: int) -> tuple[int, dict | None, str]:
+        """一次 POST + 至多一次参数协商重试（仅 OpenAI 模式 400）。
+
+        协商重试成功才把结论写进缓存；重试仍失败则返回重试的
+        错误（更接近真相），结论不缓存。tools 被摘除即降级文本
+        JSON 协议：提示词里带着协议文本，模型照常能调工具。
+        """
+        body = self._body(req, messages, tool_schemas)
+        headers = auth_headers(self.headers, self.api_key_env)
+        status, data, error = post_json(
+            self.endpoint, body, headers=headers, timeout=timeout)
+        if data is not None or status != 400 or self.mode != "openai":
+            return status, data, error
+        adjustments = _detect_adjustments(body, error)
+        if not adjustments:
+            return status, data, error
+        retry_body = _apply_adjustments(body, adjustments)
+        status2, data2, error2 = post_json(
+            self.endpoint, retry_body, headers=headers, timeout=timeout)
+        if data2 is None:
+            return status2, data2, error2
+        model = req.model or self.model
+        with _NEGOTIATED_LOCK:
+            key = (self.endpoint, model)
+            _NEGOTIATED[key] = frozenset(
+                set(_NEGOTIATED.get(key, frozenset())) | adjustments)
+        return status2, data2, error2
+
+    def _parse(self, data: dict) -> tuple[str, int, int, str, str, list]:
+        """返回 `(content, tin, tout, session_id, error, tool_calls)`。
+
+        session_id 口径：OpenAI 模式恒为空——completion 的 ``id``
+        是单次回复编号不是会话锚，拿它续跑只会续到不存在的会话；
+        envelope 模式保留对端给的 ``session_id``（真会话锚）。
+        content 为分段列表时拼 text 段；带 tool_calls 时 content
+        可以为空（模型只发工具调用是正常形状，不是空回复）。
+        """
+        tool_calls: list[dict] = []
         if isinstance(data.get("choices"), list):
             try:
                 message = data["choices"][0]["message"]
-                content = message.get("content")
-                if not isinstance(content, str):
-                    return "", 0, 0, "", "响应缺少 message.content"
+                if not isinstance(message, dict):
+                    raise TypeError("message 不是对象")
             except (IndexError, KeyError, TypeError):
-                return "", 0, 0, "", "响应缺少 choices[0].message.content"
+                return "", 0, 0, "", \
+                    "响应缺少 choices[0].message.content", []
+            tool_calls = _normalize_tool_calls(message)
+            content = _content_text(message.get("content"))
+            if content is None:
+                if not tool_calls:
+                    return "", 0, 0, "", "响应缺少 message.content", []
+                content = ""
         else:
-            content = data.get("output", data.get("stdout",
-                                                   data.get("text", "")))
-            if not isinstance(content, str):
-                return "", 0, 0, "", "响应字段 output 必须是字符串"
+            raw = data.get("output", data.get("stdout",
+                                              data.get("text", "")))
+            content = _content_text(raw)
+            if content is None:
+                return "", 0, 0, "", "响应字段 output 必须是字符串", []
         tin, tout = usage_tokens(data)
-        sid = str(data.get("id") or data.get("session_id") or "")
-        return content, tin, tout, sid, ""
+        if self.mode == "openai":
+            sid = ""
+        else:
+            sid = str(data.get("session_id") or data.get("id") or "")
+        return content, tin, tout, sid, "", tool_calls
 
     def _call_timeout(self, deadline: float) -> int:
         if not deadline:
@@ -186,6 +429,37 @@ class ApiAgent:
             self._mcp()
             allowed |= {t["name"] for t in self._mcp_tools}
         return allowed
+
+    def _tool_schemas(self, tools: set[str]) -> list[dict]:
+        """允许工具 → 原生 tools schema（内置 + MCP input_schema）。
+
+        只在 OpenAI 模式且有工具时非空；envelope 协议形状不变，
+        无工具时请求不带 tools 字段。MCP schema 缺 type 时补
+        object（多数网关要求 parameters.type == "object"）。
+        """
+        if self.mode != "openai" or not tools:
+            return []
+        schemas: list[dict] = []
+        for name in ("read_file", "write_file", "list_dir",
+                     "run_command"):
+            if name in tools:
+                schemas.append(_BUILTIN_TOOL_SCHEMAS[name])
+        for tool in self._mcp_tools:
+            if tool["name"] not in tools:
+                continue
+            params = tool.get("input_schema")
+            params = dict(params) if isinstance(params, dict) else {}
+            params.setdefault("type", "object")
+            params.setdefault("properties", {})
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": str(tool.get("description") or ""),
+                    "parameters": params,
+                },
+            })
+        return schemas
 
     def _tool_help(self, tools: set[str]) -> str:
         help_text = _TOOL_HELP if tools - {
@@ -298,6 +572,7 @@ class ApiAgent:
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
         tools = self._allowed_tools()
+        tool_schemas = self._tool_schemas(tools)
         prompt = req.prompt + (self._tool_help(tools) if tools
                                or self._mcp_errors else "")
         messages.append({"role": "user", "content": prompt})
@@ -319,6 +594,7 @@ class ApiAgent:
                                  meta={"protocol": PROTOCOL,
                                        "backend": "api-default-agent"})
             content, tin, tout, call_sid, parse_error = "", 0, 0, "", ""
+            tool_calls: list[dict] = []
             status = 0
             for _try in range(3):
                 limit = self._call_timeout(deadline)
@@ -331,10 +607,8 @@ class ApiAgent:
                         conversation=messages,
                         meta={"protocol": PROTOCOL, "backend": "api-default-agent",
                               "tools": self.tools, "steps": step})
-                status, data, error = post_json(
-                    self.endpoint, self._body(req, messages),
-                    headers=auth_headers(self.headers, self.api_key_env),
-                    timeout=limit)
+                status, data, error = self._post(
+                    req, messages, tool_schemas, timeout=limit)
                 if data is None:
                     return RunResult(
                         rc=1, out=last, model=req.model or self.model,
@@ -344,7 +618,8 @@ class ApiAgent:
                         meta={"protocol": PROTOCOL, "backend": "api-default-agent",
                               "tools": self.tools, "steps": step,
                               "http_status": status})
-                content, tin, tout, call_sid, parse_error = self._parse(data)
+                (content, tin, tout, call_sid, parse_error,
+                 tool_calls) = self._parse(data)
                 total_in += tin
                 total_out += tout
                 sid = call_sid or sid
@@ -365,6 +640,48 @@ class ApiAgent:
                     meta={"protocol": PROTOCOL, "backend": "api-default-agent",
                           "tools": self.tools, "steps": step})
             last = content
+            if tool_calls:
+                if not tools:
+                    # 没发 tools 字段却回 tool_calls：无工具可执行，
+                    # 如实报错不假装完成（有文本则按文本收尾）。
+                    if not content:
+                        return RunResult(
+                            rc=1, out=last,
+                            model=req.model or self.model,
+                            input_tokens=total_in,
+                            output_tokens=total_out,
+                            elapsed=round(time.time() - started, 1),
+                            error="模型返回 tool_calls 但工具未开启",
+                            conversation=messages,
+                            meta={"protocol": PROTOCOL,
+                                  "backend": "api-default-agent",
+                                  "tools": self.tools, "steps": step})
+                else:
+                    # 原生工具调用：assistant 消息原样带 tool_calls
+                    # 回填，结果逐条 role=tool 按 id 配对。未开启/
+                    # 未知工具不执行，结果里明说让模型自纠。
+                    messages.append({
+                        "role": "assistant",
+                        "content": content or None,
+                        "tool_calls": [c["raw"] for c in tool_calls],
+                    })
+                    for call in tool_calls:
+                        name = _TOOL_ALIASES.get(call["name"],
+                                                 call["name"])
+                        if call["args_error"]:
+                            result_text = f"ERROR: {call['args_error']}"
+                        elif name in tools:
+                            result_text = self._tool(
+                                req, name, call["args"])
+                        else:
+                            result_text = (
+                                f"ERROR: 未知或未开启的工具 {call['name']}")
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": result_text[:MAX_TOOL_OUTPUT],
+                        })
+                    continue
             action = extract_json(content)
             name = str(action.get("tool") or action.get("action") or "") \
                 if isinstance(action, dict) else ""
@@ -385,7 +702,9 @@ class ApiAgent:
                 elapsed=round(time.time() - started, 1),
                 conversation=messages,
                 meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                      "tools": self.tools, "steps": step})
+                      "tools": self.tools, "steps": step,
+                      "negotiated_params": sorted(self._negotiated(
+                          req.model or self.model))})
         return RunResult(
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,

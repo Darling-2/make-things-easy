@@ -97,6 +97,8 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
+python3 scripts/bootstrap.py --check   # 能力矩阵：本机 agent/网关/配置，零写入
+python3 scripts/bootstrap.py           # 按探测生成配置（不覆盖已有文件）
 python3 tests/run-local.py
 python3 scripts/lint.py
 python3 scripts/docscheck.py

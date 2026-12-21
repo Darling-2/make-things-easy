@@ -27,9 +27,7 @@
       "tools": "none",
       "max_steps": 8,
       "timeout_s": 600,
-      "opts": {
-        "mcp": true
-      }
+      "mcp": true
     },
     "shell-with-agent": {
       "type": "shell",
@@ -63,13 +61,11 @@
       "mode": "openai",
       "endpoint": "http://127.0.0.1:3425/v1/chat/completions",
       "model": "",
-      "api_key_env": "MAGPIE_API_KEY",
+      "api_key_env": "MAGPIE_KEY",
       "tools": "none",
       "max_steps": 8,
       "timeout_s": 600,
-      "opts": {
-        "mcp": true
-      }
+      "mcp": true
     },
     "litellm": {
       "type": "api",
@@ -80,9 +76,7 @@
       "tools": "none",
       "max_steps": 8,
       "timeout_s": 600,
-      "opts": {
-        "mcp": true
-      }
+      "mcp": true
     }
   },
   "mcp_servers": {

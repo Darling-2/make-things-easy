@@ -384,7 +384,12 @@ def run(role: str, prompt: str, cwd: Path | str, *,
     external = False
     try:
         from agent_stack.agents import shell as SHELL
-        external = SHELL.resolve(role, agent=agent).external
+        _decision = SHELL.resolve(role, agent=agent)
+        _manifest = (_decision.meta or {}).get("manifest") or {}
+        # 非 Hermes 本机 CLI 自带模型供给：不经过本机模型层租约，
+        # 与外部驱动同口径（隔离仍由本机沙箱负责，见 _run_inner）。
+        external = _decision.external or bool(
+            _manifest.get("argv_template") and not _manifest.get("native"))
     except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _run_inner fail-closed 报出，这里只决定要不要模型层）
         external = True
     if _llm is None and not external:
@@ -511,6 +516,13 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             sandbox=sandbox, toolsets=toolsets or "",
             shell_meta=decision.meta)
     shell_meta = decision.meta
+    _manifest = shell_meta.get("manifest") or {}
+    _manifest_local = bool(_manifest.get("argv_template")
+                           and not _manifest.get("native"))
+    if _manifest_local:
+        log(f"  · {role} 本机 CLI agent：{_manifest.get('name', '')}"
+            f"（模板来源 {_manifest.get('template_source', '')}，"
+            "模型供给归该 agent 自身，不占本机模型租约）")
 
     # CLI agent 的 MCP 工具清单：声明了启用的 MCP server 才注入
     # （发现结果进程内缓存 5 分钟）；调用走 `agent-stack mcp call`
@@ -556,7 +568,11 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     # 模型并互相覆盖 hold——多项目并行时这是"每模型并发=1"失效的直接原因。
     _slot = inst or (f"{topic_k}:{skey}" if session else uuid.uuid4().hex[:8])
     hold_key = f"{role}#{os.getpid()}#{_slot}"
-    if model:
+    if _manifest_local:
+        # 本机 CLI agent 自带供给：显式 model 透传给模板 {model}，
+        # 没给就用 agent 自己的默认，不领本机租约、不查 Hermes provider。
+        model = model or str(_manifest.get("model") or "")
+    elif model:
         _, provs = _get_llm()
         try:
             hp = provs.hermes_provider_of(model) if provs else ""
@@ -615,6 +631,13 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         # 自定义 argv 模板（docs/RUNTIME-ADAPTER.md）；缺省/坏档逐字节
         # 等价下面的 hermes 出厂路径。
         from agent_stack.core import execution as _exec
+        if _manifest_local:
+            return _exec.render_template(
+                list(_manifest.get("argv_template") or []),
+                profile=_execution_profile(), tools=tool_str,
+                prompt=(prompt if use_resume else full),
+                model=use_model, provider=use_provider,
+                resume=use_resume)
         custom = _exec.custom_argv(profile=_execution_profile(), tools=tool_str,
                                    prompt=(prompt if use_resume else full),
                                    model=use_model, provider=use_provider,
@@ -639,13 +662,20 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     env = {**os.environ, "PYTHONUNBUFFERED": "1",
            "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
     provider_env: dict[str, str] = {}
-    try:
-        _, provs = _get_llm()
-        if provs:
-            provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
-            env.update(provider_env)
-    except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
-        pass
+    if _manifest_local:
+        # manifest 声明的 env 才注入；Hermes provider 环境与该 agent
+        # 无关，不往里塞（密钥面最小化）。
+        for k, v in (_manifest.get("env") or {}).items():
+            env[str(k)] = str(v)
+            provider_env[str(k)] = str(v)
+    else:
+        try:
+            _, provs = _get_llm()
+            if provs:
+                provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
+                env.update(provider_env)
+        except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
+            pass
 
     runner_env = env
     if sandbox:
@@ -661,7 +691,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     runner = _get_runner()
-    llm, _ = _get_llm()
+    llm, _ = (None, None) if _manifest_local else _get_llm()
 
     # 心跳：会话在跑就续租。不续的话租约 2 分钟被回收，另一个 agent 会拿到
     # 同一个模型——那正是"并发用不同模型"要避免的。反过来会话停了这个线程
@@ -689,7 +719,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                         f"{type(exc).__name__}: {exc}")
 
     hb = threading.Thread(target=_heartbeat, daemon=True)
-    if model and not _is_injected():
+    if model and llm is not None and not _is_injected():
         hb.start()
 
     # 清掉本线程上一轮会话的峰值样本：非 Linux 的本地执行器把采样回填在
@@ -736,7 +766,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         garbage = bool(rc == 0 and _looks_like_garbage(out))
         if garbage:
             log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
-        if (model and not killed_by_us
+        if (model and llm is not None and not killed_by_us
                 and ((rc != 0 and _looks_like_upstream(out)) or garbage)
                 and (_llm is not None or not _is_injected())):
             fam = ""
@@ -802,7 +832,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
             rc, out = _execute(_build("", model, hp), timeout, t_start, "")
             resume_id, resumed = "", False
-        if rc != 0 and model and not killed_by_us:
+        if rc != 0 and model and llm is not None and not killed_by_us:
             try:
                 llm.report_failure(model, "gateway", out[:200])
             except Exception:  # noqa: swallow（失败上报尽力而为，不能盖住真正的会话结果）
@@ -812,6 +842,8 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         if session or sandbox:
             deadline = time.monotonic() + 2.0 if sandbox else 0.0
             while True:
+                if _manifest_local:
+                    break  # 无 Hermes state.db：只认输出正则，不查账本
                 sid = (resume_id if sandbox and resumed and session_exists(resume_id)
                        else latest_session_id(t_start, str(cwd)))
                 if sid or time.monotonic() >= deadline:
@@ -821,8 +853,9 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 # 没有 Hermes state.db 的执行引擎（claude/codex/自研 runner）
                 # 可以把会话 id 打在输出里；配置正则就抓一次，抓不到不伪造。
                 from agent_stack.core import execution as _exec
-                sid = _exec.session_id_from_output(out)
-            if sandbox and not sid:
+                sid = _exec.session_id_from_output(
+                    out, str(_manifest.get("session_id_regex") or ""))
+            if sandbox and not sid and not _manifest_local:
                 detail = (out or "").strip()[-300:]
                 error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
                          + (f"：{detail}" if detail else ""))
@@ -855,7 +888,11 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             error=("" if int(rc) == 0 else str(out or "")[:400]),
             note=("stopped" if killed_by_us else
                   ("sandbox-off" if sandbox_note == "off" else "")),
-            cwd=cwd, meta={**shell_meta,
+            cwd=cwd, meta={**{k: v for k, v in shell_meta.items()
+                              if k != "manifest"},
+                           "manifest": {k: v for k, v in
+                                        (shell_meta.get("manifest")
+                                         or {}).items() if k != "env"},
                            "sandbox": sandbox_note or "off",
                            "resumed": resumed}, log=log)
         return SessionResult(rc=rc, out=out, model=model, session_id=sid,

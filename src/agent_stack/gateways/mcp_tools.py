@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -211,13 +212,25 @@ def surface_from_config(cfg: dict | None = None, *,
     return McpToolSurface(servers, audit=audit)
 
 
+def _servers_key(servers: dict) -> str:
+    """server 声明内容哈希：改 command/args/env/cwd 立即失效。
+
+    只存哈希不存原文——声明 env 可能带字面密钥，缓存键没理由
+    把它再抄一份进进程状态。
+    """
+    raw = json.dumps(servers or {}, sort_keys=True, ensure_ascii=False,
+                     default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def cached_surface() -> McpToolSurface:
     """进程内有界缓存的工具面（CLI 提示注入用，避免每会话全量发现）。
 
-    发现结果缓存 5 分钟；server 声明变化（key 变）立即失效。
+    发现结果缓存 5 分钟；server 声明内容变化（哈希变）立即失效，
+    不等 TTL——换了 command 还拿旧工具清单是最难查的那种陈旧。
     """
     surface = surface_from_config()
-    key = json.dumps(sorted(surface.servers), sort_keys=True)
+    key = _servers_key(surface.servers)
     now = time.time()
     if _cache["key"] == key and now - _cache["at"] < _DISCOVERY_TTL_S:
         surface._tools = list(_cache["tools"])
@@ -229,6 +242,49 @@ def cached_surface() -> McpToolSurface:
     return surface
 
 
+_MAX_SCHEMA_PARAMS = 12
+_MAX_SCHEMA_CHARS = 240
+
+
+def _schema_summary(schema) -> str:
+    """inputSchema → 有界参数摘要 ``path:string*, n:integer``。
+
+    只给模型真正需要的信息：参数名、类型、是否必填（``*``）。
+    完整 schema 可能嵌套数百行，进提示词是浪费且稀释注意力；
+    原生 tool_calls 路径用的是完整 schema（api_agent），这里是
+    文本协议/CLI 提示的摘要面。schema 缺失/无 properties 声明
+    时返回空串——不知道就不假装"无参数"；properties 显式为空
+    才说无参数。
+    """
+    if not isinstance(schema, dict):
+        return ""
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return ""
+    if not props:
+        return "无参数"
+    required = schema.get("required")
+    required = {str(r) for r in required} if isinstance(
+        required, list) else set()
+    parts: list[str] = []
+    for name, spec in list(props.items())[:_MAX_SCHEMA_PARAMS]:
+        typ = spec.get("type") if isinstance(spec, dict) else None
+        if isinstance(typ, list):
+            typ = "|".join(str(x) for x in typ if x)
+        label = str(name)[:40]
+        if isinstance(typ, str) and typ:
+            label += f":{typ[:24]}"
+        if str(name) in required:
+            label += "*"
+        parts.append(label)
+    if len(props) > _MAX_SCHEMA_PARAMS:
+        parts.append(f"…共 {len(props)} 个参数")
+    summary = ", ".join(parts)
+    if len(summary) > _MAX_SCHEMA_CHARS:
+        summary = summary[:_MAX_SCHEMA_CHARS - 1] + "…"
+    return summary
+
+
 def tool_prompt_block(tools: list[dict], *, errors: list[str] | None = None,
                       cli_hint: bool = False) -> str:
     """工具清单 → 提示词块。无工具且无错误返回空串（不污染提示词）。"""
@@ -236,10 +292,13 @@ def tool_prompt_block(tools: list[dict], *, errors: list[str] | None = None,
         return ""
     lines = ["## MCP 工具（控制面审计调用）"]
     if tools:
-        lines.append("以下外部工具已由控制面发现；调用经控制面审计落账：")
+        lines.append("以下外部工具已由控制面发现；调用经控制面审计落账"
+                     "（参数摘要中 * 表示必填）：")
         for t in tools[:MAX_TOOLS]:
             desc = f" — {t['description']}" if t.get("description") else ""
-            lines.append(f"  - {t['name']}{desc}")
+            summary = _schema_summary(t.get("input_schema"))
+            params = f"（参数：{summary}）" if summary else ""
+            lines.append(f"  - {t['name']}{desc}{params}")
         if cli_hint:
             lines.append(
                 "调用方式：`agent-stack mcp call <工具名> '<JSON 参数>'`"

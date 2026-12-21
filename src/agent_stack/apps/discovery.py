@@ -1,50 +1,262 @@
-"""本机能力发现报告：已装 agent + 外部模型网关健康（只读）。
+"""本机能力发现矩阵：平台 + agent + 网关 + MCP + 配置（只读）。
 
 把 agents/registry.discover 与 gateways/model/external_gateway.probe
-接进生产入口（agent-stack agents）：装了什么 agent、magpie/LiteLLM
-网关活没活、有哪些模型，一眼看清。探测失败是结果不是异常，
-网关没起就如实报 ok=False，不伪造健康。
+接进生产入口（agent-stack agents），并补齐新用户第一眼要回答的
+全部问题：这台机器是什么平台、装了什么 agent、magpie/LiteLLM/
+Ollama 网关活没活（带鉴权探测，密钥只报有无）、agents.json 声明
+了哪些 MCP server、配置与密钥文件在不在。探测失败是结果不是
+异常，网关没起就如实报 ok=False，不伪造健康。
+
+默认只读且不起子进程：``probe=True`` 才逐个跑 agent ``--version``，
+``probe_mcp=True`` 才真拉起已启用的 MCP server 数工具。旧字段
+``agents`` / ``gateways`` 形状不变，其余分区为增补。
 """
 from __future__ import annotations
 
+import json
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _root(root) -> Path:
+    if root:
+        return Path(root)
+    from agent_stack.runtime.paths import stack_root
+    return stack_root()
+
+
+def _platform(which) -> dict:
+    def tool(name):
+        path = which(name)
+        return {"present": bool(path), "path": path or ""}
+
+    return {
+        "os": platform.system() or "unknown",
+        "os_release": platform.release(),
+        "arch": platform.machine() or "unknown",
+        "python": ".".join(str(v) for v in sys.version_info[:3]),
+        "python_executable": sys.executable,
+        "git": tool("git"),
+        "bwrap": tool("bwrap"),
+        "systemd": tool("systemctl"),
+    }
+
+
+def _read_agents_config(root: Path) -> tuple[dict, str]:
+    path = root / "config" / "agents.json"
+    if not path.is_file():
+        return {}, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # noqa: swallow（坏配置进报告，不崩发现）
+        return {}, f"agents.json 不可解析：{exc}"
+    return (data if isinstance(data, dict) else {}), (
+        "" if isinstance(data, dict) else "agents.json 顶层不是对象")
+
+
+def _config_section(root: Path, agents_cfg: dict, cfg_error: str) -> dict:
+    agents_path = root / "config" / "agents.json"
+    secrets_path = root / "config" / "private" / "secrets.env"
+    drivers = agents_cfg.get("drivers")
+    return {
+        "root": str(root),
+        "agents_json": {"exists": agents_path.is_file(),
+                        "path": str(agents_path), "error": cfg_error},
+        "secrets_env": {"exists": secrets_path.is_file(),
+                        "path": str(secrets_path)},
+        "default_driver": str(agents_cfg.get("default") or ""),
+        "drivers": sorted(drivers) if isinstance(drivers, dict) else [],
+    }
+
+
+def _mcp_section(agents_cfg: dict, *, probe_mcp: bool,
+                 timeout: float) -> dict:
+    """MCP 声明面：只报名字与启用状态；probe_mcp 才真起进程数工具。"""
+    raw = agents_cfg.get("mcp_servers")
+    servers = []
+    if isinstance(raw, dict):
+        for name in sorted(raw):
+            decl = raw[name] if isinstance(raw[name], dict) else {}
+            servers.append({
+                "name": str(name),
+                "enabled": decl.get("enabled") is not False,
+                "command": str(decl.get("command") or ""),
+                "tools": None, "error": "",
+            })
+    if probe_mcp and servers:
+        try:
+            from agent_stack.gateways.mcp import (discover_tools,
+                                                  load_mcp_servers)
+            normalized = load_mcp_servers(agents_cfg)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（声明非法进报告逐项标注）
+            for row in servers:
+                if row["enabled"]:
+                    row["error"] = f"{type(exc).__name__}: {exc}"
+            normalized = {}
+        for row in servers:
+            if not row["enabled"] or row["name"] not in normalized:
+                continue
+            try:
+                tools = discover_tools(normalized[row["name"]],
+                                       timeout=max(timeout, 5.0))
+                row["tools"] = len(tools)
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（单个 server 起不来不拖垮矩阵）
+                row["error"] = f"{type(exc).__name__}: {exc}"
+    return {"servers": servers,
+            "declared": len(servers),
+            "enabled": sum(1 for s in servers if s["enabled"]),
+            "probed": bool(probe_mcp)}
+
+
+def _probe_version(agent: dict, timeout: float) -> dict:
+    """有界跑 ``<command> --version``；只证明二进制能报版本。"""
+    command = str(agent.get("command") or "")
+    if not command:
+        return {"ok": False, "version": "", "error": "无 command 路径"}
+    try:
+        from agent_stack.agents import registry
+        probe_cli = getattr(registry, "probe_cli", None)
+        if probe_cli is not None:
+            return dict(probe_cli(command, timeout=timeout))
+    except Exception:  # noqa: swallow（注册表探测不可用时走本地有界探测）
+        pass
+    try:
+        proc = subprocess.run([command, "--version"], capture_output=True,
+                              text=True, timeout=timeout)
+        out = (proc.stdout or proc.stderr or "").strip()
+        return {"ok": proc.returncode == 0,
+                "version": out.splitlines()[0][:120] if out else "",
+                "error": ""}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
+        return {"ok": False, "version": "",
+                "error": f"{type(exc).__name__}: {exc}"}
+
 
 def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
-           timeout: float = 2.0) -> dict:
+           timeout: float = 2.0, root=None, probe: bool = False,
+           probe_mcp: bool = False, environ=None) -> dict:
+    """能力矩阵。gateways 默认保持 magpie/litellm（旧口径）；
+    bootstrap 传 ("magpie", "litellm", "ollama") 全探。"""
     from agent_stack.agents import registry
     from agent_stack.gateways.model import external_gateway
-    agents = registry.discover(which=which) if which else registry.discover()
+    which_fn = which or shutil.which
+    base = _root(root)
+    agents = registry.discover(which=which_fn)
+    if probe:
+        for agent in agents:
+            if not agent.get("probe"):
+                agent["probe"] = _probe_version(agent, timeout)
     probes = []
     for name in gateways:
         gw = external_gateway.resolve(name)
-        probes.append(external_gateway.probe(gw, timeout=timeout,
-                                             opener=opener))
-    return {"agents": agents, "gateways": probes}
+        probes.append(external_gateway.probe(
+            gw, timeout=timeout, opener=opener, root=base,
+            environ=environ))
+    agents_cfg, cfg_error = _read_agents_config(base)
+    return {
+        "platform": _platform(which_fn),
+        "agents": agents,
+        "gateways": probes,
+        "mcp": _mcp_section(agents_cfg, probe_mcp=probe_mcp,
+                            timeout=timeout),
+        "config": _config_section(base, agents_cfg, cfg_error),
+    }
 
 
 def render(rep: dict) -> str:
-    lines = ["本机 agent（PATH 发现）:"]
+    lines = []
+    plat = rep.get("platform") or {}
+    if plat:
+        def mark(tool):
+            return "有" if (plat.get(tool) or {}).get("present") else "无"
+        lines.append(
+            f"平台：{plat.get('os')} {plat.get('os_release')} "
+            f"({plat.get('arch')}) · Python {plat.get('python')} · "
+            f"git {mark('git')} · bwrap {mark('bwrap')} · "
+            f"systemd {mark('systemd')}")
+    lines.append("本机 agent（PATH 发现）:")
     agents = rep.get("agents") or []
     if agents:
         for a in agents:
+            version = (a.get("probe") or {}).get("version") or ""
             lines.append(f"  {a['name']:<10} {a.get('command', '')} "
-                         f"[{','.join(a.get('capabilities') or [])}]")
+                         f"[{','.join(a.get('capabilities') or [])}]"
+                         + (f" {version}" if version else ""))
     else:
         lines.append("  （未发现已知 CLI agent；可在 config/agents.json 声明）")
-    lines.append("外部模型网关（magpie/LiteLLM 聚合）:")
+    lines.append("外部模型网关（magpie/LiteLLM/Ollama 聚合，带鉴权探测）:")
     for g in rep.get("gateways") or []:
+        key = ""
+        if g.get("key_env"):
+            # 冒号分隔而非等号：避免日志密钥扫描把状态行误判为密钥赋值
+            key = (f" 密钥 {g['key_env']}："
+                   f"{'已配置' if g.get('key_present') else '未配置'}")
         if g.get("ok"):
             models = g.get("models") or []
             lines.append(f"  {g['gateway']:<10} OK {g['base_url']} "
-                         f"模型 {len(models)} 个"
+                         f"模型 {len(models)} 个{key}"
                          + (f"（{', '.join(models[:5])}…）" if models else ""))
         else:
-            lines.append(f"  {g['gateway']:<10} 未响应 {g['base_url']} "
+            lines.append(f"  {g['gateway']:<10} 未响应 {g['base_url']}{key} "
                          f"({g.get('error', '')})")
+            if g.get("hint"):
+                lines.append(f"             ↳ {g['hint']}")
+    mcp = rep.get("mcp") or {}
+    if mcp:
+        servers = mcp.get("servers") or []
+        if servers:
+            lines.append(f"MCP server（声明 {mcp.get('declared', 0)}，"
+                         f"启用 {mcp.get('enabled', 0)}"
+                         f"{'，已探工具数' if mcp.get('probed') else '，未拉起进程'}）:")
+            for s in servers:
+                tools = (f" 工具 {s['tools']} 个"
+                         if s.get("tools") is not None else "")
+                err = f" ({s['error']})" if s.get("error") else ""
+                lines.append(f"  {s['name']:<10} "
+                             f"{'enabled' if s.get('enabled') else 'disabled'}"
+                             f" {s.get('command', '')}{tools}{err}")
+        else:
+            lines.append("MCP server：未声明（agents.json mcp_servers 为空）")
+    cfg = rep.get("config") or {}
+    if cfg:
+        aj = cfg.get("agents_json") or {}
+        se = cfg.get("secrets_env") or {}
+        lines.append(
+            f"配置：agents.json {'存在' if aj.get('exists') else '缺失'}"
+            f"（驱动 {', '.join(cfg.get('drivers') or []) or '无'}"
+            f"{'，默认 ' + cfg['default_driver'] if cfg.get('default_driver') else ''}）"
+            f" · secrets.env {'存在' if se.get('exists') else '缺失'}"
+            "（密钥只报有无）")
+        if aj.get("error"):
+            lines.append(f"  ⚠ {aj['error']}")
     return "\n".join(lines)
 
 
-def main() -> int:
-    print(render(report()))
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(
+        prog="agent-stack agents",
+        description="本机能力矩阵：平台/agent/网关/MCP/配置（只读）")
+    parser.add_argument("--json", action="store_true", help="机器可读输出")
+    parser.add_argument("--probe", action="store_true",
+                        help="逐个跑 agent --version（起子进程）")
+    parser.add_argument("--probe-mcp", action="store_true",
+                        help="真拉起已启用 MCP server 数工具")
+    parser.add_argument("--root", default="",
+                        help="仓库根（默认文件位置推导）")
+    parser.add_argument("--gateways", default="magpie,litellm,ollama",
+                        help="逗号分隔的网关预设名")
+    args = parser.parse_args(argv)
+    names = tuple(n.strip() for n in args.gateways.split(",") if n.strip())
+    rep = report(gateways=names, root=args.root or None,
+                 probe=args.probe, probe_mcp=args.probe_mcp)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(render(rep))
     return 0
 
 

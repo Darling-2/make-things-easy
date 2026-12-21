@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_stack.contracts import MessageType
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
 from agent_stack.store.jsonio import atomic_json
 
 # 队列里"活着"的状态：这些消息正在被处理，GC 不许动
@@ -50,8 +51,7 @@ DONE_STATES = {"succeeded", "failed_terminal"}
 
 def queue_root() -> Path:
     return Path(os.environ.get("AGENT_STACK_QUEUE")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / ".hermes" / "autonomous" / "message_queue"))
+                or (_hermes_dir() / "autonomous" / "message_queue"))
 
 
 @dataclass(frozen=True)

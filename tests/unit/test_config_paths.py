@@ -27,9 +27,28 @@ from agent_stack.agents import session as SESS  # noqa: E402
 from agent_stack.core import execution as EX  # noqa: E402
 from agent_stack.flow import workspace as WS  # noqa: E402
 from agent_stack.gateways.model import supply as SUPPLY  # noqa: E402
+from agent_stack import wiring as WIRING  # noqa: E402
+from agent_stack.agents.drivers import mailbox as MAILBOX  # noqa: E402
+from agent_stack.apps import activity as ACTIVITY  # noqa: E402
+from agent_stack.apps import diagnostics as DIAG  # noqa: E402
+from agent_stack.flow import deliverables as DELIV  # noqa: E402
+from agent_stack.flow import proposal_lineage as PL  # noqa: E402
+from agent_stack.gateways.message import queue as QUEUE  # noqa: E402
+from agent_stack.ops import engine as ENGINE  # noqa: E402
+from agent_stack.ops import manager as OPSMGR  # noqa: E402
+from agent_stack.ports import event as PEVENT  # noqa: E402
+from agent_stack.ports import session as PSESS  # noqa: E402
+from agent_stack.ports import state as PSTATE  # noqa: E402
 from agent_stack.runtime import paths as PATHS  # noqa: E402
+from agent_stack.store import delivery_outbox as DOUTBOX  # noqa: E402
+from agent_stack.store import handoff as HANDOFF  # noqa: E402
+from agent_stack.store.topic import TopicStore  # noqa: E402
 
-_KEYS = ("AGENT_STACK_ROOT", "AGENT_STACK_HOME", "AGENT_STACK_SUPPLY_FILE")
+_KEYS = ("AGENT_STACK_ROOT", "AGENT_STACK_HOME", "AGENT_STACK_SUPPLY_FILE",
+         "AGENT_STACK_LIFE_DIR", "AGENT_STACK_TOPICS", "AGENT_STACK_QUEUE",
+         "AGENT_STACK_HANDOFF_DIR", "AGENT_STACK_DELIVERY_OUTBOX",
+         "AGENT_STACK_DELIVERABLES", "AGENT_STACK_WORKTREES",
+         "AGENT_STACK_MAILBOX")
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -101,6 +120,80 @@ def main() -> int:
             check("Hermes 配置跟随 HOME",
                   LIM.HERMES_CFG
                   == tmp / "personal" / ".hermes" / "config.yaml")
+
+            # 个人目录散点收敛：裸 Path.home() / 手写 env 兜底的默认路径
+            # 全部跟随 AGENT_STACK_HOME（旧版隔离下静默读写真 ~）。
+            for k in _KEYS[3:]:
+                os.environ.pop(k, None)
+            personal = tmp / "personal"
+            check("mailbox 根跟随 HOME",
+                  MAILBOX.default_root() == personal / "agent-stack-mailbox",
+                  str(MAILBOX.default_root()))
+            check("deliverables 根跟随 HOME",
+                  DELIV.root() == personal / "deliverables")
+            check("worktrees 根跟随 HOME",
+                  WS._worktrees_root() == personal / "builder" / "worktrees")
+            check("topic workspace 跟随 HOME",
+                  WS.topic_workspace("t")
+                  == personal / "topics" / "t" / "workspace")
+            check("message queue 跟随 HOME",
+                  QUEUE.queue_root()
+                  == personal / ".hermes" / "autonomous" / "message_queue")
+            check("delivery-outbox 跟随 HOME",
+                  DOUTBOX.root() == personal / "delivery-outbox")
+            check("handoff 跟随 HOME 的 life",
+                  HANDOFF.root() == personal / "life" / "handoffs")
+            check("TopicStore 根跟随 HOME",
+                  TopicStore().root == personal / "topics")
+            check("ports/session topics 跟随 HOME",
+                  PSESS.topics_root() == personal / "topics")
+            check("proposal_lineage life 跟随 HOME（旧死导入兜底不认 HOME）",
+                  PL._life_dir() == personal / "life", str(PL._life_dir()))
+            check("diagnostics _rel 以隔离家为基准",
+                  DIAG._rel(personal / "life" / "x") == "~/life/x",
+                  DIAG._rel(personal / "life" / "x"))
+            check("ops/engine home 跟随 HOME", ENGINE.home() == personal)
+            deps = WIRING.build("test")
+            check("wiring 默认家跟随 HOME",
+                  deps.home == personal
+                  and deps.state.root == personal / "life"
+                  and deps.event.root == personal / "life" / "events",
+                  str(deps.describe()))
+
+            # ports 默认实例惰性求值：import 后再设 HOME 也跟随
+            # （旧版 import 时冻结 Path.home()，这里会写进真 ~/life）。
+            old_state, old_event = PSTATE._default, PEVENT._default
+            try:
+                PSTATE.set_default(None)
+                PEVENT.set_default(None)
+                check("state 默认写跟随 HOME",
+                      PSTATE.write("probe.json", {"a": 1})
+                      and (personal / "life" / "probe.json").is_file()
+                      and PSTATE.read("probe.json") == {"a": 1})
+                ev = PEVENT.emit("probe")
+                check("event 默认写跟随 HOME",
+                      ev is not None
+                      and ev.parent == personal / "life" / "events",
+                      str(ev))
+                # LIFE_DIR 显式指定优先于 HOME/life（与 paths.life_dir 同契约）
+                os.environ["AGENT_STACK_LIFE_DIR"] = str(tmp / "life2")
+                check("state 默认认 LIFE_DIR",
+                      PSTATE.write("probe2.json", {"b": 2})
+                      and (tmp / "life2" / "probe2.json").is_file())
+                check("handoff 认 LIFE_DIR",
+                      HANDOFF.root() == tmp / "life2" / "handoffs")
+                os.environ.pop("AGENT_STACK_LIFE_DIR", None)
+            finally:
+                PSTATE.set_default(old_state)
+                PEVENT.set_default(old_event)
+
+            # 宿主语义保留裸 home：展示脱敏/路径归一化剥的是真实家前缀，
+            # 隔离设置下仍须认真家（跟随 HOME 反而漏用户名/归一化失效）。
+            check("activity 脱敏仍剥真实家",
+                  ACTIVITY._short(str(Path.home() / "x.py")) == "x.py")
+            check("ops/manager 归一化仍认真实家",
+                  OPSMGR.norm_path(str(Path.home()) + "/agent-stack/src/a.py")
+                  == "src/a.py")
 
             # env 里的 ~ 展开（旧版 Path(env) 会把 ~ 当相对目录名）
             os.environ["AGENT_STACK_ROOT"] = "~/some-tree"

@@ -31,7 +31,7 @@ from pathlib import Path
 
 from agent_stack import __version__ as _VERSION
 from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import home, life_dir, stack_root
+from agent_stack.runtime.paths import hermes_dir, home, life_dir, stack_root
 from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 
@@ -386,7 +386,7 @@ def agents_usage() -> dict:
     cutoff = _t.time() - 86400
     # 源 1：calls.jsonl 尾部 512KB（账本 2MB 轮转，尾部即最近的）
     try:
-        p = Path.home() / ".hermes" / "state" / "llm" / "calls.jsonl"
+        p = hermes_dir() / "state" / "llm" / "calls.jsonl"
         with p.open("rb") as f:
             f.seek(0, 2)
             size = f.tell()
@@ -428,6 +428,8 @@ def agents_usage() -> dict:
         out["hermes_ok"] = False
     # 源 2：llmhub request_hourly（只读，24h 汇总）
     try:
+        # 保留裸 Path.home()：free-llm-stack 是宿主上独立部署的外部网关，
+        # 不随 AGENT_STACK_HOME 隔离搬家；跟随会去临时家读空库冒充无流量。
         db = Path.home() / "free-llm-stack" / "flm-data" / "freeapi.db"
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
         try:

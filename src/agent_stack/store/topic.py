@@ -40,6 +40,7 @@ from agent_stack.contracts import (
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports.state import fsync_dir
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 
 WORKSTREAMS_FILE = "workstreams.json"
 #: 长任务功能账本（v6.24，Anthropic harness 口径）：每个 part 的
@@ -160,9 +161,7 @@ class TopicStore:
     def root(self) -> Path:
         if self._root is not None:
             return self._root
-        return Path(os.environ.get("AGENT_STACK_TOPICS")
-                    or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                        / "topics"))
+        return Path(os.environ.get("AGENT_STACK_TOPICS") or _topics_dir())
 
     def dir(self, name: str) -> Path:
         return self.root / _safe(name)

@@ -59,6 +59,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from agent_stack.runtime.paths import home as _home
+
 BWRAP = shutil.which("bwrap")
 
 # 标记"当前进程已经在沙箱里"。父进程 bwrap 用 --setenv 传下来。
@@ -391,6 +393,9 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
     # 下载或把工作区内容发出去。确需网络的调用方显式 opt-in。
     net_args, net_warn = _network_args(allow_network)
 
+    # 保留裸 Path.home()：pydeps 是宿主上共享的 pip 依赖缓存、挂进
+    # 沙箱复用，不随 AGENT_STACK_HOME 隔离搬家（隔离家下重装一遍且
+    # 与宿主缓存分叉）。
     pydeps = Path.home() / "life" / "pydeps"
     try:
         pydeps.mkdir(parents=True, exist_ok=True)
@@ -776,6 +781,9 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         _reject_root_path(Path(path), "read_only/tmpfs/toolchain_paths")
     net_args, net_warn = _network_args(allow_network)
 
+    # 保留裸 Path.home()：pydeps 是宿主上共享的 pip 依赖缓存、挂进
+    # 沙箱复用，不随 AGENT_STACK_HOME 隔离搬家（隔离家下重装一遍且
+    # 与宿主缓存分叉）。
     pydeps = Path.home() / "life" / "pydeps"
     if writable_pydeps:
         try:
@@ -861,7 +869,7 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str) -> tuple[list[str], st
     profile_path = Path(str(profile))
     if profile_path.is_absolute() or len(profile_path.parts) != 1 or profile in {".", ".."}:
         raise SandboxUnavailable(f"Quad 隔离不可用：非法 profile 名：{profile!r}")
-    home = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+    home = _home()
     pdir = home / ".hermes" / "profiles" / str(profile)
     if pdir.is_symlink():
         raise SandboxUnavailable(f"Quad 隔离不可用：Hermes profile 目录为符号链接：{pdir}")

@@ -182,6 +182,73 @@ def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
     return out
 
 
+#: 代码里引用、但**不是本仓文档**的 docs/*.md：目标工作区的交付物路径、
+#: 占位/示例、未入仓的历史协议。逐条写明理由；新增豁免必须同格式，
+#: 不许用通配把真失效引用一起放行。
+_CODE_DOC_REF_ALLOWLIST = {
+    "docs/media-evidence.md": "交付物路径（目标工作区产物，非本仓文档）",
+    "docs/research/landscape.md": "交付物路径（目标工作区产物，非本仓文档）",
+    "docs/X.md": "路径归一化的占位示例",
+    "docs/HEALTH.md": "模型写错路径的示例（basename 兜底说明）",
+    "docs/research/paper-2027/PREREGISTRATION.md":
+        "历史预注册协议未入仓（eval_paper 引用，待其批次处置）",
+}
+_CODE_DOC_REF_RE = re.compile(
+    r"docs/(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-\u4e00-\u9fff]+\.md")
+
+
+def stale_code_doc_refs(limit: int = 200,
+                        stack: Path | None = None) -> list[dict]:
+    """src/ 与 scripts/ 代码引用的 docs/<name>.md，必须真的存在。
+
+    为什么需要它：stale_doc_paths 只查 docs/*.md 反引号里的仓库路径
+    （文档→代码方向），代码→文档方向一直没人查——实测 2026-12-22：
+    system_status 状态卡指向已删的 SELF-EVOLUTION.md（连 T2/T3 口径
+    都过时）、ARCHITECTURE-V4/MODEL-ROUTING/ROLE-CAPABILITIES/
+    RUNBOOK/PRIVILEGE-NOTES 等 8 处失效引用全绿通过 docscheck。
+    状态卡是给自主线/外部 agent 读的"现在"，指错文档 = 直接误导。
+
+    误报控制：只认 docs/<name>.md 形状；交付物/占位/历史协议走上面
+    逐条带理由的豁免表。CHANGELOG 等历史记录不在扫描面（只扫 .py）。
+    """
+    if limit <= 0:
+        return []
+    base = stack or globals().get("STACK") or _stack_root()
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for sub in ("src", "scripts"):
+        for f in sorted((base / sub).rglob("*.py")):
+            if "__pycache__" in f.parts:
+                continue
+            try:
+                txt = f.read_text(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001  # noqa: swallow（单文件读不到跳过，其余照查）
+                continue
+            rel = f.relative_to(base).as_posix()
+            for m in _CODE_DOC_REF_RE.finditer(txt):
+                path = m.group(0)
+                if path in _CODE_DOC_REF_ALLOWLIST:
+                    continue
+                key = (rel, path)
+                if key in seen or (base / path).exists():
+                    continue
+                seen.add(key)
+                line_no = txt[:m.start()].count("\n") + 1
+                out.append({
+                    "id": "code-stale-doc-ref",
+                    "severity": "low",
+                    "title": f"代码引用的文档不存在：`{path}`（{rel}:{line_no}）",
+                    "evidence": f"{rel}:{line_no} 引用 `{path}`，仓库里没有"
+                                "这个文件（文档已删/改名后代码没跟上——"
+                                "改指现行文档，或删掉这句）",
+                    "measurable": f"grep -rn '{path}' src scripts 无输出；"
+                                  "且 python3 scripts/docscheck.py 仍绿",
+                })
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 def _last_ts(base: Path, paths: list[str]) -> int:
     """一批路径的最近修改时间（有 git 用提交时间，没有就退回 mtime）。
 
@@ -358,6 +425,7 @@ def main(argv: list[str]) -> int:
             return 0
 
     found = docs_mismatches(limit, stack)
+    found += stale_code_doc_refs(limit, stack)
     drift = version_drift(stack)
     if not found:
         print("文档与 CLI 一致（子命令与选项都能在 bin/agent-stack 找到）")
@@ -365,7 +433,7 @@ def main(argv: list[str]) -> int:
         print(f"✗ {m['title']}")
         print(f"    {m['evidence'][:220]}")
     if found:
-        print(f"\n共 {len(found)} 处文档写了不存在的命令/选项")
+        print(f"\n共 {len(found)} 处文档/代码引用不一致")
     for d in drift:
         print(f"✗ 版本漂移：{d['where']}")
         print(f"    {d['evidence']}")

@@ -206,26 +206,41 @@ class JsonState:
         return out[-limit:] if limit else out
 
 
-# 默认实例（组合根可替换）
-_default: StatePort = JsonState(Path.home() / "life")
+# 默认实例（组合根可替换）惰性求值：旧版 import 时冻结
+# Path.home()/"life"，进程启动后再设 AGENT_STACK_HOME（隔离测试正是
+# 先 import 再设）状态仍读写真 ~/life。
+# 分层约束：ports 在 arch-map 里低于 runtime，不能 import
+# runtime.paths（向上依赖会被 arch-map/A12 判红），故本地按同一
+# 契约推导；改契约时两处一起改。
+_default: StatePort | None = None
 
 
-def set_default(port: StatePort) -> None:
+def _default_port() -> StatePort:
+    if _default is not None:
+        return _default
+    life = Path(os.environ.get("AGENT_STACK_LIFE_DIR")
+                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+                    / "life")).expanduser()
+    return JsonState(life)
+
+
+def set_default(port: StatePort | None) -> None:
+    """替换默认实现；传 None 恢复惰性默认（按当前 env 推导）。"""
     global _default
     _default = port
 
 
 def read(name: str, default: Any = None) -> Any:
-    return _default.read(name, default)
+    return _default_port().read(name, default)
 
 
 def write(name: str, data: Any) -> bool:
-    return _default.write(name, data)
+    return _default_port().write(name, data)
 
 
 def append(name: str, row: dict) -> bool:
-    return _default.append(name, row)
+    return _default_port().append(name, row)
 
 
 def read_lines(name: str, limit: int | None = None) -> list[dict]:
-    return _default.read_lines(name, limit)
+    return _default_port().read_lines(name, limit)

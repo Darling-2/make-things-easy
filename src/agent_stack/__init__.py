@@ -22,7 +22,7 @@ model-allocator.py / lib/apply-config.py / bridge.run_agent），
 现在所有模型访问都走 `gateways/model`（`llm/` 是它的兼容入口），
 其他模块不再直接碰 HTTP、不再解析别的脚本的输出。
 
-冷启动地图见仓库根 AGENTS.md；现状架构全文见 docs/ARCHITECTURE-V4.md。
+冷启动地图见仓库根 AGENTS.md；现状架构全文见 docs/ARCHITECTURE_ZH.md。
 """
 
 __version__ = "6.80.1"

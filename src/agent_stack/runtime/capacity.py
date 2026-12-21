@@ -45,6 +45,7 @@ __all__ = ["plan", "describe", "plan_parallelism", "cpu_percent",
            "acquire_session_slot", "release_session_slot",
            "active_sessions", "admission_snapshot", "api_pressure",
            "psi_pressure", "set_api_pressure_reader",
+           "api_pressure_fixture",
            "priority_scope", "current_priority",
            "PRIORITY_TASK", "PRIORITY_UNIT", "PRIORITY_TOPIC",
            "CAPACITY_DEFERRED_RC"]
@@ -249,6 +250,25 @@ def set_api_pressure_reader(reader: ApiPressureReader | None) -> None:
         _API_RECOVER_AT = 0.0
 
 
+@contextmanager
+def api_pressure_fixture(state: str = "clear"):
+    """离线确定性夹具：临时把 API 压力钉死为 state，退出还原原 reader。
+
+    fake harness（eval_paper Q1）用：真实供给冷却/饱和是宿主状态，不该
+    让确定性 fake 停在 INIT/EXECUTING；session_budget 与槽位闸直读
+    api_pressure()，ambient 夹具（system_slots）覆盖不到它们。还原走
+    set_api_pressure_reader，清缓存与恢复滞回，不给宿主进程留状态。
+    """
+    with _API_PRESSURE_LOCK:
+        saved = _API_PRESSURE_READER
+    set_api_pressure_reader(
+        lambda: (state, 0.0, "api_pressure_fixture 确定性夹具"))
+    try:
+        yield
+    finally:
+        set_api_pressure_reader(saved)
+
+
 def api_pressure() -> tuple[str, float, str]:
     """Return cached observed API pressure; unknown/read failure never blocks."""
     global _API_PRESSURE_CACHE_AT, _API_PRESSURE_CACHE, _API_RECOVER_AT
@@ -283,6 +303,11 @@ def api_pressure() -> tuple[str, float, str]:
         _API_PRESSURE_CACHE = (state, score, reason)
         _API_PRESSURE_CACHE_AT = now
         return _API_PRESSURE_CACHE
+
+
+# 原始实现身份：TEST 夹具靠它区分「宿主真实读数」与「测试显式 patch
+# 注入」——前者钉死、后者走真实判定（见 system_slots）。
+_API_PRESSURE_IMPL = api_pressure
 
 
 def reset_telemetry_cache_for_tests() -> None:
@@ -452,6 +477,9 @@ def psi_pressure():
                              reason=f"{type(exc).__name__}: {exc}")
 
 
+_PSI_PRESSURE_IMPL = psi_pressure
+
+
 def system_slots(requested: int, *, cpu: float | None = None,
                  avail_mb: int | None = None, active: int | None = None,
                  cap: int | None = None) -> tuple[int, str]:
@@ -473,7 +501,19 @@ def system_slots(requested: int, *, cpu: float | None = None,
     `cap` 只给测试/调用方显式指定槽总量用；生产不传，走两层上限。
     """
     requested = max(0, int(requested or 0))
+    # 离线回归确定性夹具：AGENT_STACK_TEST=1 时宿主压力不进判定——
+    # MemAvailable/CPU/session_cost 已有夹具，PSI、API 饱和、进程内
+    # 活跃会话数此前漏在夹具外：宿主高压（并行批次打满 CPU、供给
+    # 冷却）时 wave=0，eval_paper Q1 fake 根停 INIT 烧满步数、既有
+    # capacity 单测也随宿主 PSI 随机红（cpu some=77 实测）。
+    # PSI/API 按函数身份区分：未被 patch = 宿主真实读数 → 钉死；
+    # 测试显式 patch 注入 → 走真实判定，边界测试不受夹具影响。
+    # active 只在 ambient 调用（cpu/avail_mb/cap 全缺省）时钉 0。
+    test_fixture = os.environ.get("AGENT_STACK_TEST") == "1"
+    ambient_fixture = (test_fixture and cpu is None
+                       and avail_mb is None and cap is None)
     active = max(0, int(active if active is not None
+                       else 0 if ambient_fixture
                        else active_sessions()))
     if cpu is None:
         cpu_obs = cpu_percent(0.10)
@@ -498,7 +538,11 @@ def system_slots(requested: int, *, cpu: float | None = None,
     cpu_known = getattr(cpu_obs, "known", True)
     cpu_value = float(cpu_obs)
     avail_value = int(mem_obs)
-    api_state, api_score, api_reason = api_pressure()
+    if test_fixture and api_pressure is _API_PRESSURE_IMPL:
+        api_state, api_score, api_reason = (
+            "clear", 0.0, "AGENT_STACK_TEST 确定性夹具")
+    else:
+        api_state, api_score, api_reason = api_pressure()
     unknown_notes = []
     if not mem_known:
         unknown_notes.append(_unknown_reason(mem_obs, "可用内存"))
@@ -567,8 +611,11 @@ def system_slots(requested: int, *, cpu: float | None = None,
         n = min(n, UNKNOWN_MAX_NEW)
     psi_note = ""
     try:
-        psi = psi_pressure()
-        if psi.known and psi.high:
+        # TEST 夹具下 PSI 宿主压力不进判定（patch 注入除外，见头注释）。
+        psi = (None if test_fixture
+               and psi_pressure is _PSI_PRESSURE_IMPL
+               else psi_pressure())
+        if psi is not None and psi.known and psi.high:
             # 高压力（memory full/ some 或 cpu some 高）时优先压低低优先级
             # （其他 Topic / 后台 RSI）会话槽；高优先级 task/unit 仍可受限放行。
             if current_priority() >= PRIORITY_TOPIC:

@@ -162,7 +162,7 @@ def _check(root: Path) -> tuple[list[dict], int, int]:
     sdir = root / "systemd"
     units = list(sdir.glob("*.service")) if sdir.exists() else []
     if units:
-        ok(f"systemd 单元 {len(units)} 个（常驻部署用，见 docs/RUNBOOK.md）")
+        ok(f"systemd 单元 {len(units)} 个（常驻部署用，见 docs/README.md 索引的系统运行手册）")
 
     return checks, errors, warnings
 
@@ -189,7 +189,7 @@ def main() -> int:
         print(f"✓ 布局与配置就绪（{warnings} 个警告）")
         print("下一步：")
         print("  1. 密钥：mkdir -p config/private && cp config/stack.env.example config/private/secrets.env && chmod 600 config/private/secrets.env 并填值")
-        print("  2. 常驻：bash install.sh（装 hermes 侧插件），详见 docs/RUNBOOK.md")
+        print("  2. 常驻：bash install.sh（装 hermes 侧插件），详见 docs/README.md 索引的系统运行手册")
         print("  3. 回归：python3 tests/run-local.py（约 15 分钟，零外部依赖）")
         print('  4. 交第一个任务：bin/agent-stack submit "你的目标"')
     return 0 if errors == 0 else 1

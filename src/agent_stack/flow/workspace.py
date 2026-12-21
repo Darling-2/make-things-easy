@@ -35,7 +35,9 @@ from agent_stack.ports import exec as PEXEC
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.runtime import sandbox as SANDBOX
 # 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
+from agent_stack.runtime.paths import home as _home
 from agent_stack.runtime.paths import stack_root as _stack_root
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 from agent_stack.flow import plan_check as PC
 
 # 执行者按角色约定要追加的流水文件。它**不是交付物**，但也不是越界：
@@ -52,8 +54,7 @@ INFRA_PAT = re.compile(
 
 def _worktrees_root() -> Path:
     return Path(os.environ.get("AGENT_STACK_WORKTREES")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "builder" / "worktrees"))
+                or (_home() / "builder" / "worktrees"))
 
 
 def topic_workspace(topic: str) -> Path:
@@ -65,9 +66,7 @@ def topic_workspace(topic: str) -> Path:
 
     AGENT_STACK_TOPICS 显式指定 topics 根（测试隔离用），否则 <home>/topics。
     """
-    root = Path(os.environ.get("AGENT_STACK_TOPICS")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "topics"))
+    root = Path(os.environ.get("AGENT_STACK_TOPICS") or _topics_dir())
     return root / topic / "workspace"
 
 

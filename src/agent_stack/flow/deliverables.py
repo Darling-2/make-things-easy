@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from agent_stack.core.hash import sha256_file
+from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_text, read_json, read_json_object
 from agent_stack.store.topic import TopicStore
 from agent_stack.flow.unit_acceptance import acceptance_strength
@@ -62,8 +63,7 @@ _TEXT_SUFFIX = {
 def root() -> Path:
     """交付物根。AGENT_STACK_DELIVERABLES 供测试/多 home 隔离。"""
     return Path(os.environ.get("AGENT_STACK_DELIVERABLES")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "deliverables"))
+                or (_home() / "deliverables"))
 
 
 def delivery_dir(topic: str) -> Path:

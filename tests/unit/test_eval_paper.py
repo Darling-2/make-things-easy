@@ -38,6 +38,8 @@
       隐藏验收后置真跑 → 账本行含 tokens/wall_s/tool_calls 与同预算
       budget{tokens,wall_s,tool_calls}，标注 fake 非能力分数；隐藏验收
       失败如实 passed=false；run-matrix --arms Q1 CLI 可跑
+  [O2] Q1 fake 抗宿主压力（PSI/API 饱和/活跃占满注入仍 closed，不停
+      INIT）+ minimal 题 closed + 停滞早停且 step 原因入账
   [P] Q1 live preflight（注入探针离线）：全齐就绪；后端/供应探活/预算/
       隐藏验收/usage 接缝任一缺失逐条点名 fail-closed；fake 明确标注
       非 live 就绪；run_one live 不过 preflight 不启动、嵌套结果串格拒绝
@@ -658,6 +660,60 @@ try:
             and q1_rows[0]["arm"] == "Q1"
             and q1_rows[0]["phase"] == "closed",
             proc15.stderr[-300:])
+    print("\n[O2] Q1 fake 抗宿主压力 + minimal 题 + 停滞原因入账（INIT 回归）")
+    from agent_stack.runtime import capacity as _CAP
+    from agent_stack.runtime import platform_resources as _PR
+    _saved_psi = _PR.psi_pressure
+    try:
+        # 宿主高压：PSI 高压（patch 平台层模拟宿主读数）+ 真实供给
+        # 饱和（经 reader 注入，与生产同路径）。fake 是确定性
+        # harness，TEST 准入夹具 + fake 期 api_pressure_fixture 必须
+        # 把它们挡在判定外，否则根 Unit 停 INIT 烧满 80 步（并行
+        # 批次打满宿主时实测，PSI cpu some=77）。
+        _PR.psi_pressure = lambda *a, **kw: _PR.PsiReading(
+            cpu_some=85.0, memory_some=0.0, memory_full=0.0,
+            source="injected")
+        import agent_stack.gateways.model  # noqa: F401（先装真实 reader）
+        _CAP.set_api_pressure_reader(
+            lambda: ("saturated", 1.0, "injected"))
+        q1_pressured = EP.run_one(_spec(q1_task, "Q1", 1,
+                                        budget_tokens=1000000))
+        _reader_restored = _CAP.api_pressure()[0] == "saturated"
+    finally:
+        _PR.psi_pressure = _saved_psi
+        _CAP.set_api_pressure_reader(None)
+    h.check("fake 退出后 API 压力 reader 还原（不给宿主留状态）",
+            _reader_restored)
+    h.check("宿主高压注入下 Q1 fake 仍 closed（不被资源闸停 INIT）",
+            q1_pressured["phase"] == "closed"
+            and q1_pressured["root_phase"] == "COMPLETED",
+            str({k: q1_pressured.get(k) for k in
+                 ("phase", "root_phase", "steps", "failure_reason")}))
+    q1_minimal = EP.run_one(_spec(
+        {"id": "q1min", "goal": "完成交付任务"}, "Q1", 1,
+        budget_tokens=1000000))
+    h.check("minimal 题（无 acceptance/artifacts/隐藏验收）fake closed",
+            q1_minimal["phase"] == "closed"
+            and q1_minimal["hidden_acceptance_passed"] is None,
+            str({k: q1_minimal.get(k) for k in
+                 ("phase", "root_phase", "failure_reason")}))
+    from agent_stack.flow import quad_runner as _QR
+    _saved_step = _QR.step
+    try:
+        _QR.step = lambda *a, **kw: (
+            "stay", "资源闸门暂缓启动 Unit：注入停滞")
+        q1_stalled = EP.run_one(_spec(q1_task, "Q1", 1,
+                                      budget_tokens=1000000))
+    finally:
+        _QR.step = _saved_step
+    h.check("fake 停滞早停（3 步）且原因入账，不静默烧满 80 步",
+            q1_stalled["root_phase"] == "INIT"
+            and q1_stalled["steps"] == 3
+            and "停滞" in q1_stalled["failure_reason"]
+            and "注入停滞" in q1_stalled["failure_reason"]
+            and "注入停滞" in q1_stalled["last_step_why"],
+            str({k: q1_stalled.get(k) for k in
+                 ("phase", "root_phase", "steps", "failure_reason")}))
     print("\n[P] Q1 live preflight：注入探针全齐就绪，缺项逐条点名")
     ok_probes = {
         "backend_status": lambda role: {"ok": True, "backend": "cli",

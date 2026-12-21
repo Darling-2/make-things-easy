@@ -64,6 +64,8 @@ def engine_bin() -> str:
     cfg_bin = str(config().get("bin") or "").strip()
     if cfg_bin:
         return cfg_bin
+    # 保留裸 Path.home()：~/.local/bin 是宿主安装位置，隔离家下没有
+    # 这份二进制；跟随 AGENT_STACK_HOME 只会指向不存在的路径。
     return str(Path.home() / ".local" / "bin" / "hermes")
 
 
@@ -99,8 +101,8 @@ def custom_argv(*, profile: str, tools: str, prompt: str,
     # tidy（builder/prompt-files 超过 24h 的回收）。
     if any("{prompt_file}" in str(e) for e in tmpl):
         import hashlib
-        d = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) \
-            / "builder" / "prompt-files"
+        from agent_stack.runtime.paths import home as _home
+        d = _home() / "builder" / "prompt-files"
         d.mkdir(parents=True, exist_ok=True)
         name = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:24] + ".txt"
         pf = d / name

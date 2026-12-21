@@ -2,17 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 
+from agent_stack.runtime.paths import life_dir as _life_dir
 from agent_stack.store.topic import TopicStore, now
 
 
 def _needs_human_state():
     """needs-human.jsonl 的唯一写入口（带 flock 的读改写）。"""
     from agent_stack.ports import state as PSTATE
-    root = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life"
-    return PSTATE.JsonState(root)
+    return PSTATE.JsonState(_life_dir())
 
 
 def action_digest(action: dict) -> str:

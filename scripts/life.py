@@ -359,7 +359,7 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
                 # 那为什么仍然判 manual：**实现者在 bwrap 沙箱里跑不了 sudo**
                 # （no_new_privs 会挡住，rc=1），而现在没有「特权执行器」这一层。
                 # 所以卡点不是权限，是缺一条非沙箱、只允许调 priv-exec 的执行通道。
-                # 详见 docs/PRIVILEGE-NOTES.md 与 docs/ARCHITECTURE.md §10。
+                # （特权通道缺口的实测记录即上文；旧专题笔记已删，不再引用。）
                 "needs": "docker-resize",
                 "severity": "medium",
                 "title": f"{c['name']} 占 {c['mem_mb']}MB，近 24h 仅 {calls} 次调用",

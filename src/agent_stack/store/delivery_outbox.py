@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_json, read_json_object
 
 QUEUED = "queued"
@@ -43,8 +44,7 @@ ARTIFACT_LIMIT = 24
 def root() -> Path:
     """回执箱根。环境变量供多 home / 测试隔离。"""
     return Path(os.environ.get("AGENT_STACK_DELIVERY_OUTBOX")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "delivery-outbox"))
+                or (_home() / "delivery-outbox"))
 
 
 def _rows_read() -> Path:

@@ -78,6 +78,9 @@ def _short(path: str, n: int = 86) -> str:
     HOME。这不是美化，是让人一眼能判断"它动的是哪个文件"。
     """
     s = str(path or "")
+    # 保留裸 Path.home()：这里剥的是真实宿主家前缀做展示脱敏/缩短，
+    # 活动流里的路径来自宿主进程；用 paths.home() 在隔离环境下反而
+    # 剥不掉真家前缀、把用户名漏进面板。
     home = str(Path.home())
     if s.startswith(home + "/"):
         s = s[len(home) + 1:]

@@ -104,8 +104,9 @@ def render() -> str:
     ]
     lines += [f"  - {x}" for x in _recent_deliveries()]
     lines += [
-        "- 能力边界（详见 docs/SELF-EVOLUTION.md）：T2 稳定"
-        "（单仓库/单交付物/1-2 天/可机器验收），T3 骨架在建",
+        "- 能力边界（详见 docs/STATUS_ZH.md §8）：确定性控制面 + "
+        "任意 agent 执行、Quad 唯一引擎；真实 agent 同预算 pilot 与 "
+        "magpie/LiteLLM/MCP 实机联调未证明，不宣称优于单 agent",
         "- 交互入口：agent-stack flow submit / agent-stack dash / "
         "控制台 :9200（token 在 config/private/secrets.env，兼容旧版 config/stack.env）",
     ]

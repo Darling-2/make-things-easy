@@ -1061,6 +1061,10 @@ def fake_scripts_for(task: dict) -> dict:
              for i, a in enumerate(arts)]
     verifies = [str(v) for v in
                 ((task.get("acceptance") or {}).get("verify_commands") or [])]
+    if not verifies:
+        # 无验收命令的题：兜底必须是**能失败**的产物存在检查——恒真
+        # "true" 会被 C1 判无效命令打回，fake 全链假失败（minimal 题实测）。
+        verifies = [f"test -s {p}" for p in paths]
     plan = {
         "skeleton": {"artifacts": [
             {"id": "a1", "producer": "u1", "kind": "doc",
@@ -1841,6 +1845,10 @@ def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
              for i, a in enumerate(arts)]
     verifies = [str(v) for v in
                 ((task.get("acceptance") or {}).get("verify_commands") or [])]
+    if not verifies:
+        # 无验收命令的题：兜底必须是**能失败**的产物存在检查——恒真
+        # "true" 会被 C1 判无效命令打回，fake 全链假失败（minimal 题实测）。
+        verifies = [f"test -s {p}" for p in paths]
     goal = str(task.get("goal") or "")
 
     def llm(prompt, **kw):
@@ -1853,7 +1861,7 @@ def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
                                "purpose": "build", "goal": goal,
                                "deliverable": "、".join(paths),
                                "write_set": paths,
-                               "verify_commands": verifies or ["true"],
+                               "verify_commands": verifies,
                                "depends_on": [], "parallel": False}]}
         if kind == "macro":
             return {"subdivide": False, "reason": "单原子任务无需细分",
@@ -1960,29 +1968,63 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         censored = False
         why = ""
         max_steps = int(spec.get("max_steps") or 80)
-        while steps < max_steps:
-            if store.load(topic_name).phase in TERMINAL_PHASES:
-                break
-            if ctx.store.load(root_id).terminal:
-                break
-            quad_runner.step(topic_name, topics=store, ctx=ctx)
-            steps += 1
-            usage = ctx.store.load(root_id).usage or {}
-            tokens_now = (int(usage.get("tokens_in") or 0)
-                          + int(usage.get("tokens_out") or 0))
-            tools_now = (sum(int(counters.get(x) or 0) for x in
-                             ("llm_calls", "sessions", "checker_calls"))
-                         if executor == "fake"
-                         else int(usage.get("calls") or 0))
-            if cap is not None and tokens_now >= cap:
-                censored, why = True, f"token 预算帽触发（{tokens_now} ≥ {cap}）"
-                break
-            if budget_wall and time.time() - t0 >= float(budget_wall):
-                censored, why = True, f"wall 预算帽触发（≥{budget_wall}s）"
-                break
-            if budget_tools and tools_now >= int(budget_tools):
-                censored, why = True, f"tool_calls 预算帽触发（{tools_now} ≥ {budget_tools}）"
-                break
+        last_action, last_why = "", ""
+        stall_steps = 0
+        # fake 推进期钉死 API 压力：真实供给饱和是宿主状态，不该让确定性
+        # harness 停 INIT/EXECUTING（session_budget 直读 api_pressure，
+        # ambient 夹具覆盖不到）；live 保持真实准入。退出自动还原 reader。
+        from contextlib import ExitStack
+        with ExitStack() as _stack:
+            if executor == "fake":
+                # 先触发 gateways.model 的 reader 安装（import 副作用），
+                # 否则推进中首次 import 会覆盖 fixture 钉死的 clear reader，
+                # 还原的也会是错的 reader（顺序依赖实测）。
+                import agent_stack.gateways.model  # noqa: F401
+                from agent_stack.runtime.capacity import (
+                    api_pressure_fixture)
+                _stack.enter_context(api_pressure_fixture())
+            while steps < max_steps:
+                if store.load(topic_name).phase in TERMINAL_PHASES:
+                    break
+                if ctx.store.load(root_id).terminal:
+                    break
+                phase_before = str(ctx.store.load(root_id).phase or "")
+                last_action, last_why = quad_runner.step(
+                    topic_name, topics=store, ctx=ctx)
+                steps += 1
+                # 停滞必须可见：step 返回 STAY 且根相位没动 = 资源闸/暂停/
+                # 无就绪 Unit。此前返回值被丢弃，宿主高压时 fake 根停 INIT
+                # 静默烧满 80 步，账本只剩 failure_reason=phase=running。
+                if (str(last_action) == "stay"
+                        and str(ctx.store.load(root_id).phase or "")
+                        == phase_before):
+                    stall_steps += 1
+                    if executor == "fake" and stall_steps >= 3:
+                        why = (f"fake 推进停滞（根停 {phase_before}，"
+                               f"step stay×{stall_steps}：{last_why}）")
+                        break
+                    if executor != "fake":
+                        # live 的 STAY 是合法等待（容量/暂停）：退避等下一拍，
+                        # 不瞬间烧满步数；wall 帽在下方每轮照常执法。
+                        time.sleep(2.0)
+                else:
+                    stall_steps = 0
+                usage = ctx.store.load(root_id).usage or {}
+                tokens_now = (int(usage.get("tokens_in") or 0)
+                              + int(usage.get("tokens_out") or 0))
+                tools_now = (sum(int(counters.get(x) or 0) for x in
+                                 ("llm_calls", "sessions", "checker_calls"))
+                             if executor == "fake"
+                             else int(usage.get("calls") or 0))
+                if cap is not None and tokens_now >= cap:
+                    censored, why = True, f"token 预算帽触发（{tokens_now} ≥ {cap}）"
+                    break
+                if budget_wall and time.time() - t0 >= float(budget_wall):
+                    censored, why = True, f"wall 预算帽触发（≥{budget_wall}s）"
+                    break
+                if budget_tools and tools_now >= int(budget_tools):
+                    censored, why = True, f"tool_calls 预算帽触发（{tools_now} ≥ {budget_tools}）"
+                    break
         topic = store.load(topic_name)
         root = ctx.store.load(root_id)
         usage = root.usage or {}
@@ -2045,11 +2087,15 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
             "budget_tokens": cap,
             "censored": censored, "censor_why": why,
             "infra_events": 0, "steps": steps, "defects": [],
+            "last_step_action": str(last_action or ""),
+            "last_step_why": str(last_why or "")[:300],
             "model": "fake-quad" if executor == "fake" else "live",
             "supply_snapshot": "fake" if executor == "fake" else sha,
             "failure_reason": ("" if passed else
                                why or str(root.failure_reason or "")
-                               or f"phase={topic.phase}"),
+                               or (f"phase={topic.phase} "
+                                   f"root_phase={root.phase} "
+                                   f"last_step={last_action}: {last_why}")),
         }
     if executor == "fake":
         shutil.rmtree(tmp, ignore_errors=True)

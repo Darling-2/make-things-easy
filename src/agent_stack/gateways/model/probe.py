@@ -340,7 +340,7 @@ def ensure(max_age_s: float = DEFAULT_TTL, *, limit: int = 12,
     每个最多等 `timeout` 秒，拿不到锁立刻返回。因为它可能被 `catalog.status()`
     这种"人正在等结果"的路径调用，不能让它卡住。
 
-    真正的"定期全量"靠 `--watch` 常驻或 cron（见 docs/MODEL-ROUTING.md §2）。
+    真正的"定期全量"靠本模块 `--watch` 常驻或 cron（入口见 main）。
     """
     todo = stale(max_age_s)
     if not todo:

@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.runtime.paths import home as _paths_home
 
 #: 引擎名 → 单元名。加一个引擎 = 加一条表项；下游一律从这里取名字。
 ENGINE_UNITS = {"flow": "agent-flow.service"}
@@ -129,7 +130,7 @@ def home() -> Path:
     测试靠 `AGENT_STACK_HOME` 指到临时目录；模块级常量会让"导入之后再设
     环境变量"这条路失效，而聚合器正是先 import 再跑的。
     """
-    return Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+    return _paths_home()  # 唯一推导在 runtime.paths，勿再手写 env 兜底
 
 
 def lease_path() -> Path:

@@ -23,13 +23,13 @@ import re
 from pathlib import Path
 
 from agent_stack.contracts import HandoffPackage
+from agent_stack.runtime.paths import life_dir as _life_dir
 
 
 def root() -> Path:
     """交接包目录。可用 `AGENT_STACK_HANDOFF_DIR` 覆盖（测试注入用）。"""
     return Path(os.environ.get("AGENT_STACK_HANDOFF_DIR")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "life" / "handoffs"))
+                or (_life_dir() / "handoffs"))
 
 
 def _safe_task(task_id: str) -> str:

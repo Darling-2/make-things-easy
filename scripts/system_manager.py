@@ -67,7 +67,7 @@ def _safe_text(value: object, limit: int = 700) -> str:
 
 def _architecture_outline() -> list[str]:
     sections = []
-    for rel in ("docs/ARCHITECTURE-V4.md", "docs/系统运行手册-当前实现与验收状态.md"):
+    for rel in ("docs/ARCHITECTURE_ZH.md", "docs/系统运行手册-当前实现与验收状态.md"):
         path = STACK / rel
         try:
             for line in path.read_text(encoding="utf-8").splitlines():

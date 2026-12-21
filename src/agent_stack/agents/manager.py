@@ -344,10 +344,8 @@ class Manager(Agent):
     @staticmethod
     def _save_last(rep: dict, raw: str, model: str) -> None:
         try:
-            from pathlib import Path
-            import os
-            p = Path(os.environ.get("AGENT_STACK_LIFE_DIR")
-                     or (Path.home() / "life")) / "manager-last.md"
+            from agent_stack.runtime.paths import life_dir
+            p = life_dir() / "manager-last.md"
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(f"# 管理者最近一次原始输出\n\n模型：{model}\n"
                          f"verdict：{rep.get('verdict')}\n\n---\n\n{raw}",

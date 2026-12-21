@@ -225,8 +225,10 @@ def test_gateway_probe_auth_and_metadata() -> None:
     entry = EG.provider_entry("litellm")
     check("预设生成 provider 条目", entry["key_env"] == "LITELLM_API_KEY"
           and entry["direct"] is True)
-    check("驱动条目密钥名统一",
-          EG.driver_entry("magpie")["api_key_env"] == "MAGPIE_KEY")
+    check("驱动条目 provider 引用形态",
+          EG.driver_entry("magpie")["provider"] == "magpie"
+          and "endpoint" not in EG.driver_entry("magpie")
+          and EG.driver_defaults("magpie")["api_key_env"] == "MAGPIE_KEY")
 
 
 def test_bootstrap_no_clobber(tmp: Path) -> None:
@@ -796,6 +798,87 @@ def test_mcp_import(tmp: Path) -> None:
         check("sse 声明拒绝点名", "sse" in str(exc))
 
 
+def test_supply_unification(tmp: Path) -> None:
+    """供给统一：secrets.env 密钥同源 + provider 引用 + 空 model 不发。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from agent_stack.agents.drivers.api_agent import ApiAgent
+    from agent_stack.agents.drivers.base import RunRequest
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a): return
+        def do_POST(self):
+            body = json.loads(self.rfile.read(
+                int(self.headers["Content-Length"])))
+            seen.append((self.headers.get("Authorization"), body))
+            raw = json.dumps({
+                "model": body.get("model"),
+                "choices": [{"message": {"content": "DONE ok"}}],
+                "usage": {"prompt_tokens": 1,
+                          "completion_tokens": 1}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+    private = tmp / "private"
+    private.mkdir()
+    (private / "secrets.env").write_text(
+        "MAGPIE_KEY=from-secrets-file\n", encoding="utf-8")
+    old_env = {k: os.environ.get(k) for k in
+               ("MAGPIE_KEY", "AGENT_STACK_PRIVATE_DIR")}
+    os.environ.pop("MAGPIE_KEY", None)
+    os.environ["AGENT_STACK_PRIVATE_DIR"] = str(private)
+    try:
+        # provider 引用补 endpoint/api_key_env；显式 endpoint 覆盖预设，
+        # 密钥从 secrets.env 读到（os.environ 里没有）。
+        agent = ApiAgent("magpie", {"provider": "magpie",
+                                    "endpoint": endpoint,
+                                    "model": "m", "timeout_s": 5})
+        check("provider 补 api_key_env", agent.api_key_env == "MAGPIE_KEY")
+        check("显式 endpoint 覆盖预设", agent.endpoint == endpoint)
+        r = agent.run(RunRequest(role="executor", prompt="hi", cwd=tmp))
+        check("secrets.env 密钥被 api driver 读到",
+              r.rc == 0 and seen
+              and seen[-1][0] == "Bearer from-secrets-file",
+              f"{r.rc} {r.error} {seen}")
+        check("密钥不进结果", "from-secrets-file" not in
+              json.dumps(r.meta) and "from-secrets-file" not in r.out)
+        # 纯 provider 引用：endpoint 从预设补
+        pure = ApiAgent("litellm", {"provider": "litellm", "model": "m"})
+        check("provider 补 endpoint",
+              pure.endpoint == "http://127.0.0.1:4000/v1/chat/completions"
+              and pure.api_key_env == "LITELLM_API_KEY")
+        # 未知 provider fail-closed 点名
+        try:
+            ApiAgent("x", {"provider": "no-such-gateway", "model": "m"})
+            check("未知 provider 应拒绝", False)
+        except ValueError as exc:
+            check("未知 provider 拒绝点名", "no-such-gateway" in str(exc))
+        # 空 model 不发请求，错误给可选模型获取方式
+        seen.clear()
+        empty = ApiAgent("magpie", {"provider": "magpie",
+                                    "endpoint": endpoint,
+                                    "model": "", "timeout_s": 5})
+        r = empty.run(RunRequest(role="executor", prompt="hi", cwd=tmp))
+        check("空 model 不发请求", r.rc == 1 and not seen, str(seen))
+        check("空 model 错误给获取方式",
+              "bootstrap.py --check" in r.error and "model" in r.error,
+              r.error)
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        server.shutdown()
+        server.server_close()
+
+
 def main() -> int:
     test_manifests()
     print("  ✓ manifest 清单/覆盖/用户文件/校验")
@@ -834,6 +917,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         test_mcp_import(Path(td))
     print("  ✓ .mcp.json 导入 disabled/冲突跳过/明文警告")
+    with tempfile.TemporaryDirectory() as td:
+        test_supply_unification(Path(td))
+    print("  ✓ 供给统一（secrets 同源/provider 引用/空 model 不发）")
     print("全部通过")
     return 0
 

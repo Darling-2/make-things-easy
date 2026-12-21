@@ -93,19 +93,31 @@ def provider_entry(name: str, *, models=None) -> dict:
     return entry
 
 
+def driver_defaults(name: str) -> dict:
+    """预设 → api 驱动的缺省 endpoint/api_key_env（provider 引用展开）。
+
+    agents.json 条目只写 ``"provider": "<name>"``，endpoint 与密钥名
+    在运行时从这里补——预设改端口/改密钥名只改一处，用户配置里
+    不再硬编码 endpoint。未知名字 resolve 直接报错（fail-closed）。
+    """
+    gw = resolve(name)
+    return {"endpoint": gw["base_url"] + "/chat/completions",
+            "api_key_env": gw.get("key_env") or ""}
+
+
 def driver_entry(name: str) -> dict:
     """预设 → 可写入 agents.json ``drivers.<name>`` 的 api 驱动条目。
 
-    model 留空并标注待选：选哪个模型是用户的决定，bootstrap 只把
-    路铺到门口。api_key_env 与预设 key_env 同名（单一事实源）。
+    provider 引用形态：不写 endpoint/api_key_env（运行时由
+    ``driver_defaults`` 从预设补，单一事实源）。model 留空并标注
+    待选：选哪个模型是用户的决定，bootstrap 只把路铺到门口。
     """
     gw = resolve(name)
     return {
         "type": "api",
         "mode": "openai",
-        "endpoint": gw["base_url"] + "/chat/completions",
+        "provider": gw["name"],
         "model": "",
-        "api_key_env": gw.get("key_env") or "",
         "tools": "none",
         "max_steps": 8,
         "timeout_s": 600,

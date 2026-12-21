@@ -283,11 +283,25 @@ class ApiAgent:
     def __init__(self, name: str, opts: dict | None = None) -> None:
         opts = dict(opts or {})
         self.name = name
-        self.endpoint = str(opts.get("endpoint") or "").strip()
+        # provider 引用：endpoint/api_key_env 缺省从 external_gateway
+        # 预设补（单一事实源），条目显式字段优先。未知 provider
+        # 在构造期 fail-closed 点名，不等到发请求才 404。
+        self.provider = str(opts.get("provider") or "").strip().lower()
+        defaults: dict = {}
+        if self.provider:
+            from agent_stack.gateways.model import external_gateway
+            try:
+                defaults = external_gateway.driver_defaults(self.provider)
+            except ValueError as exc:
+                raise ValueError(
+                    f"api 驱动 {name!r} 的 provider 不可用：{exc}") from exc
+        self.endpoint = str(opts.get("endpoint")
+                            or defaults.get("endpoint") or "").strip()
         self.mode = str(opts.get("mode") or "openai").strip().lower()
         self.model = str(opts.get("model") or "")
         self.default_model = self.model
-        self.api_key_env = str(opts.get("api_key_env") or "").strip()
+        self.api_key_env = str(opts.get("api_key_env")
+                               or defaults.get("api_key_env") or "").strip()
         self.headers = dict(opts.get("headers") or {})
         self.system_prompt = str(opts.get("system_prompt") or "")
         self.timeout_s = max(1, int(opts.get("timeout_s") or 600))
@@ -566,8 +580,24 @@ class ApiAgent:
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
         if not self.endpoint:
-            return RunResult(rc=1, error="默认 agent 缺少 API endpoint 配置",
-                             meta={"protocol": PROTOCOL})
+            return RunResult(
+                rc=1,
+                error="api 驱动缺少 endpoint：条目里写 endpoint，"
+                      "或写 provider 引用预设"
+                      "（magpie/litellm/ollama/openrouter）",
+                meta={"protocol": PROTOCOL})
+        if self.mode == "openai" and not (req.model or self.model):
+            # 空 model 不发请求：网关只会回一个看不懂的 400。
+            # 给出拿到可选模型的路（探测面已存在，别让用户猜）。
+            src = (f"provider {self.provider} 的 /models 清单"
+                   if self.provider else "该 endpoint 的 /models 清单")
+            return RunResult(
+                rc=1,
+                error=f"api 驱动 {self.name!r} 未选 model：从{src}里"
+                      "选一个填入 agents.json 驱动条目的 model；"
+                      "可选清单跑 python3 scripts/bootstrap.py --check"
+                      " 或 agent-stack agents 看网关探测结果",
+                meta={"protocol": PROTOCOL, "provider": self.provider})
         messages: list[dict] = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})

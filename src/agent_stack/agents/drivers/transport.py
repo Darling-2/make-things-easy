@@ -7,7 +7,11 @@ POST JSON、都要处理超时/非 2xx/坏 JSON/响应体上限。两份实现�
 "错误响应读不读、body 上限多大"上分叉。收口到这里之后，两份驱动只关心
 自己的协议形状。
 
-只依赖标准库；不读环境变量、不拼 URL，端点由调用方完整给出。
+不拼 URL，端点由调用方完整给出。密钥查找与模型主路同源
+（``config.secret``：进程环境 → private/secrets.env → stack.env），
+此前只读 os.environ，用户把 key 放 secrets.env 时 api/http 驱动
+读不到、主路却读得到——双口径在这里收口。config 是 0 层，
+drivers 向下依赖不违规（test-architecture A4）。
 """
 from __future__ import annotations
 
@@ -21,11 +25,22 @@ MAX_BODY = 4 * 1024 * 1024
 
 def auth_headers(headers: dict | None = None,
                  api_key_env: str = "") -> dict:
-    """JSON 请求头 + 可选 Bearer。密钥只从环境变量取，不落配置。"""
+    """JSON 请求头 + 可选 Bearer。
+
+    密钥按主路口径取：os.environ → config/private/secrets.env →
+    config/stack.env（config.secret 单一入口）。查不到不加头——
+    本地无鉴权网关照常工作。密钥只进请求头，不落日志/转录。
+    """
     out = {"Content-Type": "application/json",
            "Accept": "application/json", **(headers or {})}
     name = str(api_key_env or "").strip()
     key = (os.environ.get(name) or "").strip() if name else ""
+    if name and not key:
+        try:
+            from agent_stack import config as _cfg
+            key = _cfg.secret(name).strip()
+        except Exception:  # noqa: swallow（密钥源不可用=未配置，不加头照常发）
+            key = ""
     if key:
         out.setdefault("Authorization", f"Bearer {key}")
     return out

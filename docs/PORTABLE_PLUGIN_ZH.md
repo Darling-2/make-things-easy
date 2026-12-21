@@ -50,7 +50,11 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   magpie=`MAGPIE_KEY`、litellm=`LITELLM_API_KEY`，只报有无不回显），
   `/models` 元数据（上下文长度/工具支持）存在才记、缺失标 unknown
   不编造；预设可生成 provider/driver 条目（`provider_entry` /
-  `driver_entry`），不是孤儿展示层。
+  `driver_entry`），不是孤儿展示层。api 驱动条目可只写
+  `"provider": "magpie"` 引用预设，endpoint 与密钥名运行时从
+  预设补（显式字段优先，未知 provider 拒绝）；密钥与模型主路
+  同源读取（环境 → secrets.env → stack.env），不再有
+  「主路读得到、api 驱动读不到」的双口径。
 
 ## CLI agent manifest（加新 agent 零核心改动）
 

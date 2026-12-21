@@ -113,6 +113,8 @@ def build_agents_config(matrix: dict) -> dict:
         name = str(gw.get("gateway") or "")
         if not gw.get("ok") or name not in external_gateway.PRESETS:
             continue
+        # provider 引用形态：endpoint/密钥名运行时从预设补，
+        # 生成的配置里不硬编码 endpoint（预设改端口只改一处）。
         drivers[name] = external_gateway.driver_entry(name)
         live_gateways.append(name)
     if cli_names:

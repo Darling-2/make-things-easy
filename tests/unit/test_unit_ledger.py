@@ -239,8 +239,9 @@ check("DispatchRecord to_dict→from_dict 保真",
       DispatchRecord.from_dict(rec_ok()).to_dict() == rec_ok())
 d = env_ok()
 d["zzz_unknown"] = 1
-check("from_dict 丢弃未知字段（宽容反序列化）",
-      DeliveryEnvelope.from_dict(d).to_dict() == env_ok())
+check("from_dict 未知字段 _extra 保真写回（前向兼容，不进已知形状）",
+      DeliveryEnvelope.from_dict(d).to_dict() == d
+      and not hasattr(DeliveryEnvelope.from_dict(d), "zzz_unknown"))
 check("默认构造：全默认值", DeliveryEnvelope().unit_id == ""
       and DispatchRecord().dispatch_id == ""
       and DispatchRecord().write_set == [])

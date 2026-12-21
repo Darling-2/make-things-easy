@@ -43,6 +43,9 @@ os.environ["HOME"] = str(_FAKE_HOME)
 # Windows 的 Path.home() 认 USERPROFILE，不认 HOME：只设 HOME 会让这个
 # 夹具在 Windows 上仍指向真实用户目录（profile_for 于是永远找不到 worker）。
 os.environ["USERPROFILE"] = str(_FAKE_HOME)
+# home 路径收敛后 profile_for 走 paths.hermes_dir()，认 AGENT_STACK_HOME
+# 优先于 HOME（run-local 隔离注入它）；不钉住就会读隔离 home 而非夹具。
+os.environ["AGENT_STACK_HOME"] = str(_FAKE_HOME)
 
 import importlib.util
 
@@ -82,11 +85,13 @@ def test_no_worker_falls_back_to_builtin():
     try:
         os.environ["HOME"] = str(empty_home)
         os.environ["USERPROFILE"] = str(empty_home)
+        os.environ["AGENT_STACK_HOME"] = str(empty_home)
         assert profile_for("whoever") == "default", \
             f"no worker profile -> {profile_for('whoever')!r}"
     finally:
         os.environ["HOME"] = old_home
         os.environ["USERPROFILE"] = old_profile
+        os.environ["AGENT_STACK_HOME"] = str(_FAKE_HOME)
 
 
 def test_exception_input_handling():

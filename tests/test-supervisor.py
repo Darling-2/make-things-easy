@@ -179,9 +179,15 @@ with tempfile.TemporaryDirectory() as td:
     check("刚创建的 .processing 不算卡住", q["stuck"] == 0, str(q))
     check("没有桥日志时返回 -1", q["bridge_log_age"] == -1.0, str(q))
 
-print("\n[S5] 定时器已退役：仓库里不该再有 .timer")
-timers = sorted((STACK / "systemd").glob("*.timer"))
-check("systemd/ 下没有 .timer", not timers, str([t.name for t in timers]))
+print("\n[S5] 定时器已退役：只许 dead-man switch 一个 .timer")
+# 维护类 timer 已被常驻监督+到期条件替代；唯一例外是 daily-digest
+# dead-man switch——它的语义就是"监督者死了也要有人报平安"，不能由
+# 被监督者自己触发，所以必须留在 systemd。新增 timer 先过这道口径。
+timers = sorted(t.name for t in (STACK / "systemd").glob("*.timer"))
+check("systemd/ 下只有 agent-daily-digest.timer",
+      timers == ["agent-daily-digest.timer"], str(timers))
+check("daily-digest timer 指向存在的 service",
+      (STACK / "systemd" / "agent-daily-digest.service").is_file())
 retired_dir = STACK / "systemd" / "retired"
 if retired_dir.is_dir():
     retired = sorted(retired_dir.glob("*.timer"))

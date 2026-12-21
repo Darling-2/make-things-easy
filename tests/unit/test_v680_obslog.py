@@ -200,9 +200,27 @@ class IntakeWiringTests(ObslogCase):
         from _home_ctx import home_ctx
         from agent_stack.flow import intake as IN
 
-        with home_ctx():
-            result = IN.submit("写一份结构化日志地基的验收报告并自测",
-                               origin="human")
+        # home_ctx 的隔离 ROOT 下没有 config/limits.json，受理闸按
+        # SAFE_FALLBACK（intake_cutover=False）fail-closed 拒绝——与
+        # test_intake_cutover 同口径，显式种一份闸开配置再提交。
+        import agent_stack.limits as L
+        orig = L.LIMITS_FILE
+        cfg = Path(self._tmp.name) / "config" / "limits.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"unit": {
+            "intake_cutover": True, "max_depth": 1,
+            "topic_max_calls": 100, "topic_max_tokens": 100000,
+            "topic_max_active_wall_h": 2.0, "max_total_units": 10}}),
+            encoding="utf-8")
+        L.LIMITS_FILE = cfg
+        L._MERGED.clear()
+        try:
+            with home_ctx():
+                result = IN.submit("写一份结构化日志地基的验收报告并自测",
+                                   origin="human")
+        finally:
+            L.LIMITS_FILE = orig
+            L._MERGED.clear()
         self.assertTrue(result.created)
         events = [r for r in self.rows() if r["event"] == "intake.accepted"]
         self.assertEqual(len(events), 1)

@@ -17,9 +17,15 @@ agent、只给了一个模型 API，就用这里的默认 agent：系统把角�
 默认拒绝最小可见（tmpfs 根 + 系统必需 + Python 前缀，workspace
 可写、`.git` 只读、pydeps 可写），默认不联网；执行走
 `ports/exec`（超时杀进程组 + rlimit 资源限额 + 输出上限）。
-不可沙箱时（没装 bwrap、netns 不可用等）明确降级：obslog
-`sandbox.api_agent.degraded` 事件 + 工具结果里标注「沙箱降级」，
-不假装已隔离；沙箱拒绝（如 workspace 为根目录）则不执行。
+不可沙箱时（没装 bwrap、netns 不可用等）**默认拒绝执行**
+（fail-closed）：模型命令裸跑宿主等于把控制面权限交给模型，
+「标注降级后照跑」不是边界。运维显式设
+`AGENT_STACK_ALLOW_UNSANDBOXED_SHELL=1` 才裸跑，且落 obslog
+`sandbox.api_agent.degraded` 事件。Windows 无 bwrap 同理，
+且解释器类命令（python/pytest——模型先 write_file 再执行即
+任意代码）不在只读白名单内。文件工具拒绝 `.git/` 与敏感名
+（.env/*.pem/*.key/config/private 等），write 有大小上限，
+写入走 O_NOFOLLOW 防 symlink 换位。
 
 默认 agent 不假装自己是完整的外部 agent：它不联网、不装依赖、不越界。
 需要这些能力时，把壳里的 `agent` 指向真正的 agent（CLI / HTTP / 信箱）。
@@ -37,6 +43,9 @@ from agent_stack.runtime import shutdown as SHUTDOWN
 
 PROTOCOL = "agent-stack/api@1"
 MAX_READ_BYTES = 256 * 1024
+MAX_WRITE_BYTES = 2 * 1024 * 1024
+#: 运维显式 opt-in 才允许模型命令无沙箱裸跑（见模块 docstring）。
+ALLOW_UNSANDBOXED_ENV = "AGENT_STACK_ALLOW_UNSANDBOXED_SHELL"
 MAX_TOOL_OUTPUT = 8 * 1024
 MAX_LIST_ENTRIES = 200
 
@@ -50,8 +59,10 @@ _FULL_TOOLS = _FILES_TOOLS | {"run_command"}
 # Windows 没有 bwrap 时 run_command 会退化为 cmd /c 无隔离执行；这里加一道
 # 保守白名单：只放行工作区内的只读检查与测试类命令，拒绝破坏性/系统/越界/安装
 # 类片段。Linux 上仍有 bwrap 默认拒绝最小可见沙箱，不受此白名单影响。
+# 解释器（python/py/pytest）不在白名单：模型先 write_file 写脚本
+# 再 `python evil.py` 即任意代码，白名单形同虚设。opt-in 裸跑时
+# 才放行解释器（_win_command_allowed 的 allow_unsafe）。
 _WIN_ALLOW_PREFIXES = (
-    "python ", "python.exe ", "py ", "py.exe ", "pytest ", "python -m ",
     "dir", "type ", "findstr ", "where ", "echo ", "more ",
     "ls", "cat ", "head ", "tail ", "wc ", "grep ",
     "git status", "git diff", "git log", "git show", "git ls-files",
@@ -66,15 +77,59 @@ _WIN_DENY_TOKENS = (
 )
 
 
-def _win_command_allowed(command: str) -> str:
-    """Windows 命令护栏：返回拒绝原因（空串 = 放行）。"""
+_WIN_INTERPRETER_PREFIXES = (
+    "python ", "python.exe ", "py ", "py.exe ", "pytest ",
+    "python -m ", "py -m ",
+)
+
+
+def _win_command_allowed(command: str, *, allow_unsafe: bool = False) -> str:
+    """Windows 命令护栏：返回拒绝原因（空串 = 放行）。
+
+    破坏性片段永远拒绝；解释器类命令仅运维 opt-in 裸跑
+    （allow_unsafe）时放行，默认拒绝。
+    """
     low = str(command or "").strip().lower()
     if not low:
         return "空命令"
     if any(tok in low for tok in _WIN_DENY_TOKENS):
         return "包含被禁止的破坏性/系统/越界/安装片段"
+    if low.startswith(_WIN_INTERPRETER_PREFIXES):
+        if allow_unsafe:
+            return ""
+        return ("解释器命令默认拒绝（模型写文件再执行即任意代码）；"
+                f"确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1")
+    if allow_unsafe:
+        return ""
     if not low.startswith(_WIN_ALLOW_PREFIXES):
-        return "不在 Windows 安全命令白名单内（只允许工作区内只读检查与测试）"
+        return "不在 Windows 安全命令白名单内（只允许工作区内只读检查）"
+    return ""
+
+
+def _unsandboxed_opt_in() -> bool:
+    return os.environ.get(ALLOW_UNSANDBOXED_ENV, "").strip() == "1"
+
+
+# 与 store/transcripts、runtime/sandbox 同口径的敏感面：文件工具
+# 读写都拒绝。.git 整体拒绝——写 .git/hooks/config 等于给宿主
+# 下一次 git 埋裸跑代码，沙箱内 .git 只读防不住文件工具这条路。
+_SENSITIVE_PARTS = {".git", ".ssh", ".aws", ".gnupg", ".kube"}
+_SENSITIVE_NAMES = {".env", "id_rsa", "id_ed25519", "credentials",
+                    "secrets.env", "stack.env"}
+_SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
+
+
+def _sensitive_reason(rel: Path) -> str:
+    parts = [part.lower() for part in rel.parts]
+    if any(part in _SENSITIVE_PARTS for part in parts):
+        return "路径在 .git/密钥目录内，文件工具拒绝读写"
+    if any(a == "config" and b == "private"
+           for a, b in zip(parts, parts[1:])):
+        return "路径在 config/private 密钥分区内，文件工具拒绝读写"
+    name = parts[-1] if parts else ""
+    if (name in _SENSITIVE_NAMES or name.startswith(".env.")
+            or Path(name).suffix in _SENSITIVE_SUFFIXES):
+        return "敏感文件名（凭据类），文件工具拒绝读写"
     return ""
 
 
@@ -207,7 +262,32 @@ class ApiAgent:
         target = (cwd / path).resolve() if not path.is_absolute() else path.resolve()
         if target != cwd and cwd not in target.parents:
             raise ValueError(f"路径越界：{raw}")
+        # 敏感面按未 resolve 的相对形状也判一遍：symlink 指向
+        # .git/hooks 时 resolve 后仍在 .git 内会被抓；反之相对
+        # 路径写 .env 但 resolve 到别名同样拒绝。两口径取并集。
+        rel = target.relative_to(cwd)
+        why = _sensitive_reason(rel) or _sensitive_reason(
+            Path(*[part for part in path.parts
+                   if part not in ("..", ".", "/", "\\")]))
+        if why:
+            raise ValueError(f"{why}：{raw}")
         return target
+
+    @staticmethod
+    def _check_parent_chain(cwd: Path, target: Path) -> None:
+        """写入前逐段校验父目录不是 symlink（防换位把写引出 cwd）。
+
+        resolve 已保证目标在 cwd 内，但 resolve 与 open 之间父目录
+        可被换成 symlink（TOCTOU）。逐段 lstat 拒绝 symlink 父级，
+        最后一跳靠 O_NOFOLLOW；无 O_NOFOLLOW 的平台（Windows）
+        退化为打开前 is_symlink 检查，残余 TOCTOU 窗口明示于报告。
+        """
+        rel = target.relative_to(cwd)
+        cur = cwd
+        for part in rel.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"父目录是符号链接，拒绝写入：{cur}")
 
     def _tool(self, req: RunRequest, name: str, args: dict) -> str:
         if name.startswith("mcp__"):
@@ -224,17 +304,59 @@ class ApiAgent:
                 path = self._resolve(req, str(args.get("path") or ""))
                 if not path.is_file():
                     return f"ERROR: 不是文件：{args.get('path')}"
-                if path.stat().st_size > MAX_READ_BYTES:
-                    return f"ERROR: 文件超过 {MAX_READ_BYTES} 字节上限"
-                return path.read_text(encoding="utf-8", errors="replace")
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(path, flags)
+                try:
+                    if os.fstat(fd).st_size > MAX_READ_BYTES:
+                        return f"ERROR: 文件超过 {MAX_READ_BYTES} 字节上限"
+                    with os.fdopen(fd, "rb") as fh:
+                        fd = -1
+                        data = fh.read(MAX_READ_BYTES + 1)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+                return data.decode("utf-8", "replace")
             if name == "write_file":
                 path = self._resolve(req, str(args.get("path") or ""))
                 content = args.get("content")
                 if not isinstance(content, str):
                     return "ERROR: write_file 需要字符串 content"
-                path.parent.mkdir(parents=True, exist_ok=True)
                 data = content.encode("utf-8")
-                path.write_bytes(data)
+                if len(data) > MAX_WRITE_BYTES:
+                    return (f"ERROR: 内容 {len(data)} 字节超过 "
+                            f"{MAX_WRITE_BYTES} 字节上限，拒绝写入")
+                cwd = Path(req.cwd).resolve()
+                # 未 resolve 的形状也要查：_resolve 已把 symlink
+                # 解析成目标，单看 resolved 路径看不见入口是链接。
+                raw_path = Path(str(args.get("path") or ""))
+                candidate = raw_path if raw_path.is_absolute() \
+                    else cwd / raw_path
+                if candidate.is_symlink():
+                    return (f"ERROR: 目标是符号链接，拒绝写入："
+                            f"{args.get('path')}")
+                cur = cwd
+                for part in raw_path.parts[:-1]:
+                    if part in ("..", ".", "/", "\\"):
+                        continue
+                    cur = cur / part
+                    if cur.is_symlink():
+                        return (f"ERROR: 父目录是符号链接，拒绝写入："
+                                f"{args.get('path')}")
+                self._check_parent_chain(cwd, path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._check_parent_chain(cwd, path)
+                if path.is_symlink():
+                    return f"ERROR: 目标是符号链接，拒绝写入：{args.get('path')}"
+                flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                         | getattr(os, "O_NOFOLLOW", 0))
+                fd = os.open(path, flags, 0o644)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(data)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
                 return f"OK: 写入 {path.name}（{len(data)} 字节）"
             if name == "list_dir":
                 path = self._resolve(req, str(args.get("path") or "."))
@@ -255,7 +377,8 @@ class ApiAgent:
                 if why:
                     return f"ERROR: 命令被拒绝：{why}"
                 if os.name == "nt":
-                    win_why = _win_command_allowed(command)
+                    win_why = _win_command_allowed(
+                        command, allow_unsafe=_unsandboxed_opt_in())
                     if win_why:
                         return f"ERROR: 命令被 Windows 安全策略拒绝（{win_why}）：{command[:80]}"
                 # 模型给的命令关进默认拒绝最小可见沙箱：只有 workspace
@@ -274,11 +397,21 @@ class ApiAgent:
                     return f"ERROR: 沙箱不可用，命令未执行：{exc}"
                 degraded = not note.startswith(
                     ("bwrap 已隔离", "已在沙箱内")) or "警告" in note
+                if degraded and not _unsandboxed_opt_in():
+                    # fail-closed：无沙箱/网络未隔离时模型命令默认
+                    # 不执行。标注后照跑不是边界——裸跑宿主等于把
+                    # 控制面权限交给模型。运维 opt-in 才放行。
+                    SANDBOX.emit_degraded(
+                        "sandbox.api_agent.degraded",
+                        [f"run_command 沙箱不可用已拒绝执行：{note}"],
+                        fallback="refused")
+                    return (f"ERROR: 沙箱不可用，命令未执行（{note}）。"
+                            f"运维确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1")
                 if degraded:
                     SANDBOX.emit_degraded(
                         "sandbox.api_agent.degraded",
-                        [f"run_command 沙箱降级：{note}"],
-                        fallback="explicit-degraded")
+                        [f"run_command 运维 opt-in 无沙箱裸跑：{note}"],
+                        fallback="unsandboxed-opt-in")
                 from agent_stack.ports import exec as P_EXEC
                 result = P_EXEC.run(argv, cwd=req.cwd, timeout=60)
                 text = (result.all or "")[:MAX_TOOL_OUTPUT]

@@ -144,5 +144,194 @@ class BudgetActiveTests(unittest.TestCase):
             self.assertTrue(s2["active_h_estimated"])
 
 
+
+
+class BudgetLeaseTests(unittest.TestCase):
+    """预算预留租约化负向：幂等结算/过期回收/0 上限回退/全局日账/实际用量。"""
+
+    def setUp(self):
+        from _home_ctx import home_ctx
+        self._home = home_ctx()
+        self.home = self._home.__enter__()
+        self.seq = 0
+
+    def tearDown(self):
+        self._home.__exit__(None, None, None)
+
+    def make_ctx(self, budget=None, llm=None, checker=None):
+        from agent_stack.flow.quad_runner import QuadContext
+        from agent_stack.store.quad import QuadStore
+        self.seq += 1
+        name = f"lease-{self.seq}"
+        store = TopicStore(self.home / "topics")
+        store.create(name, "目标", tag_for("human", submitted_by="t"))
+        store.set_phase(name, "received", engine_version="quad_step_v1",
+                        unit_id="root", root_topic_id="root",
+                        budget=budget or {})
+        QuadStore(store, name).init_root("root", "目标", {})
+        ctx = QuadContext(
+            topics=store, topic=name, root_id="root",
+            llm=llm or (lambda prompt, **kw: {"ok": True}),
+            session=lambda *a, **kw: (0, "DONE"),
+            checker=checker or (lambda material, **kw: {"verdict": "pass"}))
+        return ctx
+
+    def usage(self, ctx):
+        return ctx.store.load("root").usage
+
+    def test_duplicate_settle_idempotent_and_unknown_fail_closed(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx = self.make_ctx({"topic_max_calls": 100,
+                             "topic_max_tokens": 100000,
+                             "topic_max_active_wall_h": 10})
+        root = ctx.store.load("root")
+        res = QR._reserve_call(ctx, root, "llm", est_tokens=800,
+                               est_wall_s=8.0)
+        self.assertTrue(res["id"])
+        ledger = self.usage(ctx)["reservations"]
+        self.assertIn(res["id"], ledger)
+        self.assertEqual(ledger[res["id"]]["tokens"], 800)
+        QR._record_usage(ctx, root, tokens_in=100, tokens_out=50,
+                         active_s=1.0, reservation=res)
+        before = dict(self.usage(ctx))
+        # 重复结算：不重复入账、不吃并行者预留。
+        other = QR._reserve_call(ctx, root, "llm", est_tokens=500,
+                                 est_wall_s=5.0)
+        out = QR._record_usage(ctx, root, tokens_in=100, tokens_out=50,
+                               active_s=1.0, reservation=res)
+        self.assertTrue(out["duplicate_settle"])
+        usage = self.usage(ctx)
+        self.assertEqual(usage["tokens_in"], before["tokens_in"])
+        self.assertEqual(usage["reserved_tokens"], 500)
+        # 未知 id 直接调 store：fail-closed 不改账。
+        with self.assertRaises(RuntimeError):
+            ctx.store.adjust_usage(
+                "root", tokens_in=999,
+                settle_reservation_id="no-such-reservation")
+        self.assertEqual(self.usage(ctx)["tokens_in"], before["tokens_in"])
+        QR._settle_reservation(ctx, root, other, active_s=0.1,
+                               result={"usage": {"input_tokens": 10,
+                                                  "output_tokens": 5}})
+        self.assertEqual(self.usage(ctx)["reserved_tokens"], 0)
+
+    def test_expired_reservation_reclaimed_on_next_reserve(self):
+        import os
+        import time
+        from agent_stack.flow import quad_runner as QR
+        ctx = self.make_ctx({"topic_max_calls": 100,
+                             "topic_max_tokens": 1000,
+                             "topic_max_active_wall_h": 10})
+        root = ctx.store.load("root")
+        dead = QR._reserve_call(ctx, root, "executor", est_tokens=900,
+                                est_wall_s=9.0)
+        # 模拟 owner 进程被杀：租约改成已死 pid + 过期时间。
+        usage = dict(self.usage(ctx))
+        entry = dict(usage["reservations"][dead["id"]])
+        entry["owner_pid"] = 999999
+        entry["created_at"] = time.time() - 3 * 3600
+        usage["reservations"] = {dead["id"]: entry}
+        ctx.store.update("root", usage=usage)
+        # 下一次预留先回收：额度恢复（不再永久泄漏），估算入账标注。
+        fresh = QR._reserve_call(ctx, root, "llm", est_tokens=100,
+                                 est_wall_s=1.0)
+        usage = self.usage(ctx)
+        self.assertNotIn(dead["id"], usage["reservations"])
+        self.assertEqual(usage["estimated_tokens"], 900)
+        self.assertEqual(usage["tokens_in"], 900)
+        self.assertEqual(usage["reserved_tokens"], fresh["tokens"])
+        self.assertNotEqual(os.getpid(), 999999)
+
+    def test_zero_missing_nan_caps_fall_back_not_unlimited(self):
+        import math
+        from agent_stack.flow import quad_runner as QR
+        ctx = self.make_ctx({"topic_max_calls": 0, "topic_max_tokens": -5,
+                             "topic_max_active_wall_h": math.nan})
+        budgets = QR._budgets(ctx)
+        self.assertGreater(budgets["topic_max_calls"], 0)
+        self.assertGreater(budgets["topic_max_tokens"], 0)
+        self.assertGreater(budgets["topic_max_active_wall_h"], 0)
+        ctx2 = self.make_ctx({})
+        budgets2 = QR._budgets(ctx2)
+        self.assertEqual(budgets2["topic_max_calls"],
+                         budgets["topic_max_calls"])
+
+    def test_global_daily_cap_rejects_across_topics(self):
+        from agent_stack.flow import quad_runner as QR
+        caps = {"global_daily_max_calls": 2,
+                "global_daily_max_tokens": 100000}
+        with patch.object(QR, "_global_budgets", lambda: caps):
+            ctx1 = self.make_ctx({"topic_max_calls": 100,
+                                  "topic_max_tokens": 100000,
+                                  "topic_max_active_wall_h": 10})
+            ctx2 = self.make_ctx({"topic_max_calls": 100,
+                                  "topic_max_tokens": 100000,
+                                  "topic_max_active_wall_h": 10})
+            r1 = QR._reserve_call(ctx1, ctx1.store.load("root"), "llm",
+                                  est_tokens=10, est_wall_s=0.1)
+            QR._settle_reservation(ctx1, ctx1.store.load("root"), r1,
+                                   active_s=0.1,
+                                   result={"usage": {"total_tokens": 10}})
+            r2 = QR._reserve_call(ctx2, ctx2.store.load("root"), "llm",
+                                  est_tokens=10, est_wall_s=0.1)
+            QR._settle_reservation(ctx2, ctx2.store.load("root"), r2,
+                                   active_s=0.1,
+                                   result={"usage": {"total_tokens": 10}})
+            # 两 Topic 各自远未满额，全局日账已满：第 3 次 fail-closed。
+            with self.assertRaises(QR.QuadBudgetExceeded):
+                QR._reserve_call(ctx1, ctx1.store.load("root"), "llm",
+                                 est_tokens=10, est_wall_s=0.1)
+            # 全局账跟随 store 根（测试隔离，不写真实账）。
+            self.assertTrue(
+                (self.home / "topics" / ".global-budget.json").is_file())
+
+    def test_llm_actual_usage_and_estimated_fallback(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx = self.make_ctx(
+            {"topic_max_calls": 100, "topic_max_tokens": 1000000,
+             "topic_max_active_wall_h": 10},
+            llm=lambda prompt, **kw: {
+                "ok": True,
+                "usage": {"prompt_tokens": 111, "completion_tokens": 22},
+                "attempts": 3})
+        root = ctx.store.load("root")
+        QR._call_llm(ctx, root, "p")
+        usage = self.usage(ctx)
+        self.assertEqual(usage["tokens_in"], 111)
+        self.assertEqual(usage["tokens_out"], 22)
+        # 内部重试 3 次：1 次预留 + 2 extra calls 入账。
+        self.assertEqual(usage["calls"], 3)
+        self.assertEqual(usage["reserved_tokens"], 0)
+
+        ctx2 = self.make_ctx(
+            {"topic_max_calls": 100, "topic_max_tokens": 1000000,
+             "topic_max_active_wall_h": 10},
+            llm=lambda prompt, **kw: {"ok": True})
+        QR._call_llm(ctx2, ctx2.store.load("root"), "p")
+        usage2 = self.usage(ctx2)
+        # 无 usage 回报：按预留估算入账标注 estimated，绝不记 0。
+        self.assertGreater(usage2["tokens_in"], 0)
+        self.assertEqual(usage2["estimated_tokens"], usage2["tokens_in"])
+        self.assertEqual(usage2["reserved_tokens"], 0)
+
+    def test_checker_usage_recorded_and_settle_over_cap_keeps_verdict(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx = self.make_ctx(
+            {"topic_max_calls": 100, "topic_max_tokens": 100,
+             "topic_max_active_wall_h": 10},
+            checker=lambda material, **kw: {
+                "verdict": "pass", "confidence": 0.9,
+                "evidence_coverage": 0.9,
+                "usage": {"input_tokens": 90, "output_tokens": 30}})
+        root = ctx.store.load("root")
+        verdict, passed, infra = QR._check(ctx, root, "C1", "plan", "材料")
+        # 结算超上限不吞已成功的 verdict；熔断标记留给 step 下一拍。
+        self.assertTrue(passed)
+        self.assertFalse(infra)
+        self.assertEqual(verdict["verdict"], "pass")
+        usage = self.usage(ctx)
+        self.assertEqual(usage["tokens_in"] + usage["tokens_out"], 120)
+        self.assertTrue(ctx.budget_exceeded_reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

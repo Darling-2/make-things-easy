@@ -1090,6 +1090,20 @@ def _session_hide(profile: str) -> tuple[Path, ...]:
     return tuple(hide)
 
 
+def _provider_env() -> dict[str, str]:
+    """模型出口密钥（hermes_env 口径）：沙箱 env 显式声明清单。
+
+    沙箱 argv 带 --clearenv，只带安全白名单 + 这里声明的出口密钥；
+    宿主 env 其它密钥不进会话。拿不到返回空——会话靠 profile
+    配置或显式降级，不回退全量 os.environ。
+    """
+    try:
+        return {str(k): str(v)
+                for k, v in (LLM.providers.hermes_env() or {}).items()}
+    except Exception:  # noqa: swallow（拿不到出口密钥就空声明，不全量继承）
+        return {}
+
+
 def _pydeps_env() -> tuple[Path | None, dict[str, str]]:
     """pip 可写点 `~/life/pydeps` + 环境。建不出来返回 (None, {})。
 
@@ -1207,7 +1221,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
         read_only_paths=read_only,
         writable_paths=writable_paths,
         hide_paths=(*hide, *_session_hide(profile)),
-        env=sandbox_env,
+        env={**sandbox_env, **_provider_env()},
         enabled=bool(cfg().get("sandbox", True)),
         label=f"life-{role}")
     if "降级" in note or "未隔离" in note:
@@ -3490,7 +3504,7 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
         overlay_paths=(HERMES, STACK),
         writable_paths=writable_paths,
         hide_paths=_session_hide(profile),
-        env=sandbox_env,
+        env={**sandbox_env, **_provider_env()},
         enabled=bool(cfg().get("sandbox", True)),
         label="life-implementer")
     if "降级" in note or "未隔离" in note:

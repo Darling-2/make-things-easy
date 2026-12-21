@@ -947,14 +947,44 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _host_ok(self) -> bool:
+        """Host 必须是 localhost 或 IP 字面量（防 DNS rebinding）。
+
+        与 agent-gateway.py 的 _request_guard_ok 同口径、各自独立实现
+        （两脚本独立运行，不共享模块）：只看 client IP 挡不住恶意域名
+        二次解析到 127.0.0.1——那时 Origin 与 Host 同为攻击者域名，
+        _origin_ok 的同源比较会一并通过。无 DASH_TOKEN 时本门是唯一
+        防线，所以 GET/POST/登录都必须先过它。解析 Host 头去端口后
+        精确判断，不做前缀匹配（127.0.0.1.evil.com 不是 IP）。
+        """
+        host = (self.headers.get("Host") or "").strip()
+        if not host or any(c in host for c in " \t/@\\"):
+            return False
+        try:
+            target = urllib.parse.urlparse("//" + host)
+            name = (target.hostname or "").lower()
+            _ = target.port  # 端口非法（非数字/越界）在此抛 ValueError
+        except ValueError:
+            return False
+        if name == "localhost":
+            return True
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            return False
+        return True
+
     def _origin_ok(self) -> bool:
         if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() in (
                 "cross-site", "same-site"):
             return False
         origin = (self.headers.get("Origin") or self.headers.get("Referer") or "").strip()
         host = (self.headers.get("Host") or "").strip()
-        if not origin or not host:
+        if not origin:
             return True
+        if not host:
+            # 带 Origin 却没有 Host：无法核验同源，fail-closed。
+            return False
         try:
             source = urllib.parse.urlparse(origin)
             target = urllib.parse.urlparse("//" + host)
@@ -1107,8 +1137,8 @@ class Handler(BaseHTTPRequestHandler):
                                    f"SameSite=Strict; Max-Age=2592000")])
 
     def _client_ok(self) -> bool:
-        """谁能看这个看板：私有网段 + 令牌两道门。"""
-        return self._network_ok() and self._token_ok()
+        """谁能看这个看板：Host 白名单 + 私有网段 + 令牌三道门。"""
+        return self._host_ok() and self._network_ok() and self._token_ok()
 
     def _send(self, code: int, body: bytes, ctype: str, extra: list[tuple[str, str]] | None = None) -> None:
         headers = list(extra or [])
@@ -1195,6 +1225,10 @@ class Handler(BaseHTTPRequestHandler):
             self._server_error(exc)
 
     def _post(self) -> None:
+        if not self._host_ok():
+            self._send(403, b"forbidden: Host must be localhost or an IP literal",
+                       "text/plain")
+            return
         if not self._network_ok():
             self._send(403, b"forbidden: LAN only", "text/plain")
             return
@@ -1293,6 +1327,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(302, b"", "text/plain", extra)
 
     def _get(self) -> None:
+        if not self._host_ok():
+            self._send(403, b"forbidden: Host must be localhost or an IP literal",
+                       "text/plain")
+            return
         if not self._network_ok():
             self._send(403, b"forbidden: only loopback / private networks", "text/plain")
             return

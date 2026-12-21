@@ -9,9 +9,26 @@ print：人能看，机器不能聚合——阶段转移、检查判定、失败
 
 形状
 ----
-每条日志一行 JSON：``{ts, level, logger, event, fields}``。
+每条日志一行 JSON 统一信封：``{ts, ts_utc, pid, level, logger,
+event, fields}``（ts 与 ts_utc 同值，ts 是旧读者的兼容键）。
 ``event`` 是稳定的点分事件名（如 ``quad.check.verdict``），可变信息
 一律进 ``fields``——聚合靠 event+fields，不靠解析自然语言。
+
+持久化事件总线（跨进程聚合）
+------------------------------
+计数器与关键事件同时落共享事件文件：``AGENT_STACK_EVENT_FILE``
+显式指定 > ``AGENT_STACK_LOG_FILE`` > ``<life>/events.jsonl``
+（life 根按 AGENT_STACK_LIFE_DIR / AGENT_STACK_HOME 推导，与
+runtime/paths 同口径镜像——ports 不能反向 import runtime）。
+设 ``AGENT_STACK_EVENT_FILE=off`` 关闭。snapshot()/counters()
+聚合时合并事件文件里**其它进程**的 counter 行（本进程的已在内存，
+按 pid 去重不双计），dashboard 因此能看到 flow/autonomy 进程的
+事件与计数，不再只读自己进程的空计数器。聚合只读文件尾部
+``_AGGREGATE_TAIL_BYTES``，大文件不拖垮 metrics 端点。
+
+关键事件（verdict/intake/autonomy tick/sandbox degraded/隔离）
+在默认 WARNING 下也落事件文件——stderr 安静程度不变，但事实不丢、
+metrics 看得见，不靠改 systemd 单元设级别才可见。
 
 配置（环境变量，进程内幂等；env 变了下一次 get_logger 会重配）
 --------------------------------------------------------------
@@ -39,10 +56,11 @@ ports 之上），所以这里镜像同一组密钥形状模式；改模式时�
 
 指标
 ----
-counter(name, labels) 进程内聚合，snapshot() 导出 Prometheus 文本。
+counter(name, labels) 进程内聚合 + 落事件文件一行 counter 记录，
+snapshot() 导出 Prometheus 文本并合并其它进程的记录（见上）。
 命名复用 apps/console.metrics 的风格：``agent_stack_`` 前缀；
-计数器按 Prometheus 惯例补 ``_total`` 后缀。进程重启计数清零——
-这是进程内地基，跨进程聚合靠外部采集器抓 snapshot，不是账本。
+计数器按 Prometheus 惯例补 ``_total`` 后缀。进程重启内存计数清零，
+但事件文件里的记录还在，聚合窗口内不丢。
 """
 from __future__ import annotations
 
@@ -62,9 +80,19 @@ ERROR = logging.ERROR
 
 ENV_LEVEL = "AGENT_STACK_LOG_LEVEL"
 ENV_FILE = "AGENT_STACK_LOG_FILE"
+ENV_EVENT_FILE = "AGENT_STACK_EVENT_FILE"
 _ROOT_NAME = "agent_stack"
 _DEFAULT_LEVEL = "WARNING"
 _MAX_FIELD_CHARS = 4000
+#: snapshot 聚合事件文件时只读尾部这么多字节（防长跑大文件拖垮端点）。
+_AGGREGATE_TAIL_BYTES = 8 * 1024 * 1024
+#: 默认 WARNING 下也必须落事件文件的关键事件（前缀匹配）。
+#: 这些是「一次运行能否还原」的骨架事实：判定、受理、自治节律、
+#: 沙箱降级、隔离。stderr 是否打印仍由 level 配置决定。
+KEY_EVENT_PREFIXES = (
+    "quad.check.verdict", "quad.unit.isolated", "intake.",
+    "autonomy.tick", "sandbox.",
+)
 
 # 与 store/transcripts._SECRET_PATTERNS 同源镜像（分层原因见模块 docstring）。
 _SECRET_PATTERNS = [
@@ -109,6 +137,11 @@ def _clean(value):
     return redact(str(value))[:_MAX_FIELD_CHARS]
 
 
+def clean_fields(value):
+    """公开的脱敏清洗（audit 等同层模块共用同一口径，不再镜像一份）。"""
+    return _clean(value)
+
+
 def _note_failure() -> None:
     global _failures
     try:
@@ -125,18 +158,30 @@ def failures() -> int:
     return _failures
 
 
+def _envelope(*, event: str, level_name: str, logger_name: str,
+              fields: dict, created: float | None = None) -> dict:
+    """统一事件信封。ts 保留给旧读者，ts_utc/pid 是跨进程聚合的键。"""
+    ts = datetime.fromtimestamp(
+        created if created is not None else datetime.now(timezone.utc).timestamp(),
+        tz=timezone.utc).isoformat()
+    return {
+        "ts": ts,
+        "ts_utc": ts,
+        "pid": os.getpid(),
+        "level": level_name,
+        "logger": logger_name,
+        "event": redact(str(event)),
+        "fields": _clean(fields),
+    }
+
+
 class _JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         event = getattr(record, "obs_event", "") or record.getMessage()
         fields = getattr(record, "obs_fields", None) or {}
-        row = {
-            "ts": datetime.fromtimestamp(
-                record.created, tz=timezone.utc).isoformat(),
-            "level": record.levelname,
-            "logger": record.name,
-            "event": redact(str(event)),
-            "fields": _clean(fields),
-        }
+        row = _envelope(event=str(event), level_name=record.levelname,
+                        logger_name=record.name, fields=fields,
+                        created=record.created)
         return json.dumps(row, ensure_ascii=False, default=str)
 
 
@@ -220,13 +265,76 @@ def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(full)
 
 
+def event_file() -> Path | None:
+    """共享事件文件路径。off 关闭；显式 env > LOG_FILE > <life>/events.jsonl。
+
+    life 根推导与 runtime/paths.life_dir 同口径镜像（ports 不能 import
+    runtime）：AGENT_STACK_LIFE_DIR > AGENT_STACK_HOME/life > ~/life。
+    """
+    explicit = (os.environ.get(ENV_EVENT_FILE) or "").strip()
+    if explicit.lower() in ("off", "none", "0"):
+        return None
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    log_file = (os.environ.get(ENV_FILE) or "").strip()
+    if log_file:
+        return Path(os.path.expanduser(log_file))
+    life = os.environ.get("AGENT_STACK_LIFE_DIR") or str(
+        Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life")
+    return Path(life) / "events.jsonl"
+
+
+def _is_key_event(event: str) -> bool:
+    return str(event).startswith(KEY_EVENT_PREFIXES)
+
+
+def _persist_row(row: dict) -> None:
+    """把一行信封追加进共享事件文件（跨进程 flock + fsync）。失败只计数。"""
+    path = event_file()
+    if path is None:
+        return
+    try:
+        from agent_stack.ports import filelock as _fl
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            _fl.lock(fh)
+            try:
+                fh.write(json.dumps(row, ensure_ascii=False, default=str)
+                         + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            finally:
+                _fl.unlock(fh)
+    except Exception:  # noqa: BLE001  事件总线写失败不拖垮主流程，计数留痕
+        _note_failure()
+
+
 def log_event(logger: logging.Logger, event: str, *,
               level: int = logging.INFO, **fields) -> None:
-    """发一条结构化事件。永不抛；失败计数可见。"""
+    """发一条结构化事件。永不抛；失败计数可见。
+
+    关键事件（KEY_EVENT_PREFIXES）与 WARNING+ 事件另落共享事件文件，
+    默认 WARNING 下 INFO 级判定/受理/tick 也不丢（见模块 docstring）。
+    LOG_FILE 已配置且 handler 会写出时不重复落（同一文件只写一行）。
+    """
     try:
         logger.log(level, "%s", event,
                    extra={"obs_event": str(event), "obs_fields": fields})
     except Exception:  # noqa: BLE001  日志失败不拖垮主流程，计数留痕
+        _note_failure()
+    try:
+        if not (_is_key_event(event) or level >= logging.WARNING):
+            return
+        log_file = (os.environ.get(ENV_FILE) or "").strip()
+        if log_file and not (os.environ.get(ENV_EVENT_FILE) or "").strip():
+            # handler 就是事件文件的写者，level 过滤是运维对该文件的
+            # 选择，不绕过它另写一行；关键事件默认可见走默认事件文件。
+            return
+        _persist_row(_envelope(
+            event=str(event),
+            level_name=logging.getLevelName(level),
+            logger_name=logger.name, fields=fields))
+    except Exception:  # noqa: BLE001  持久化失败不拖垮主流程，计数留痕
         _note_failure()
 
 
@@ -241,8 +349,10 @@ def _metric_name(name: str) -> str:
 
 def counter(name: str, labels: dict | None = None,
             value: float = 1) -> None:
-    """进程内计数器 +value。labels 只放低基数枚举（phase/kind/verdict…），
-    不要放 unit_id/topic 这类高基数字段——那是日志 fields 的活。永不抛。"""
+    """计数器 +value：进程内聚合 + 事件文件一行记录（跨进程可见）。
+
+    labels 只放低基数枚举（phase/kind/verdict…），不要放 unit_id/topic
+    这类高基数字段——那是日志 fields 的活。永不抛。"""
     try:
         lab = tuple(sorted(
             (re.sub(r"[^a-zA-Z0-9_]", "_", str(k)),
@@ -251,14 +361,67 @@ def counter(name: str, labels: dict | None = None,
         key = (_metric_name(name), lab)
         with _lock:
             _counters[key] = _counters.get(key, 0) + float(value)
+        _persist_row(_envelope(
+            event="obslog.counter", level_name="INFO",
+            logger_name=f"{_ROOT_NAME}.obslog",
+            fields={"name": key[0], "labels": dict(lab),
+                    "value": float(value)}))
     except Exception:  # noqa: BLE001  指标失败不拖垮主流程，计数留痕
         _note_failure()
 
 
-def counters() -> dict[str, float]:
-    """计数器当前值（程序内读）：键为 ``name{k="v"}`` 形状。"""
+def _file_counters() -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+    """从事件文件尾部聚合其它进程的 counter 记录（本 pid 已在内存，不双计）。
+
+    坏行跳过（半截行/旧格式事件行不是 counter 记录）；文件不存在或
+    读不了返回空——metrics 少一节诚实缺失，不编 0、不抛。
+    """
+    path = event_file()
+    if path is None:
+        return {}
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > _AGGREGATE_TAIL_BYTES:
+                fh.seek(size - _AGGREGATE_TAIL_BYTES)
+                fh.readline()  # 丢弃可能被截断的首行
+            raw = fh.read()
+    except OSError:
+        return {}
+    out: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if '"obslog.counter"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+            if row.get("event") != "obslog.counter" \
+                    or int(row.get("pid") or 0) == os.getpid():
+                continue
+            fields = row.get("fields") or {}
+            lab = tuple(sorted(
+                (str(k), str(v))
+                for k, v in (fields.get("labels") or {}).items()))
+            key = (_metric_name(str(fields.get("name") or "")), lab)
+            out[key] = out.get(key, 0) + float(fields.get("value") or 0)
+        except (ValueError, TypeError, AttributeError):  # noqa: swallow（坏行只少一个样本，不挡其余聚合）
+            continue
+    return out
+
+
+def _merged_counters() -> list[tuple[tuple[str, tuple], float]]:
     with _lock:
-        items = sorted(_counters.items())
+        merged = dict(_counters)
+    for key, val in _file_counters().items():
+        merged[key] = merged.get(key, 0) + val
+    return sorted(merged.items())
+
+
+def counters() -> dict[str, float]:
+    """计数器当前值（程序内读）：键为 ``name{k="v"}`` 形状。
+
+    含事件文件里其它进程的记录（dashboard 读得到 flow 的计数）。
+    """
+    items = _merged_counters()
     out: dict[str, float] = {}
     for (name, lab), val in items:
         key = name + ("{" + ",".join(f'{k}="{v}"' for k, v in lab) + "}"
@@ -271,9 +434,9 @@ def snapshot() -> str:
     """Prometheus 文本导出（与 console.metrics 同一命名/标签风格）。
 
     没有样本的计数器不出现（不编 0）；失败计数器一旦有失败就出现。
+    合并事件文件中其它进程的 counter 记录（跨进程聚合）。
     """
-    with _lock:
-        items = sorted(_counters.items())
+    items = _merged_counters()
     out: list[str] = []
     current = ""
     for (name, lab), val in items:
@@ -306,5 +469,6 @@ def reset_for_tests() -> None:
             _handler = None
 
 
-__all__ = ["counter", "counters", "failures", "get_logger", "log_event",
+__all__ = ["KEY_EVENT_PREFIXES", "clean_fields", "counter", "counters",
+           "event_file", "failures", "get_logger", "log_event",
            "redact", "reset_for_tests", "snapshot"]

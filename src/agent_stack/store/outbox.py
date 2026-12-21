@@ -3,9 +3,23 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import timedelta
 from pathlib import Path
 
-from agent_stack.store.topic import TopicStore, now
+from agent_stack.store.topic import TopicStore, now, parse_ts
+
+#: 批准有效期默认值（天）。批准是"当时看过这份内容"的授权，不是
+#: 永久通行证：过期未执行必须重新审批。可用构造参数
+#: ``approval_ttl_days`` 或环境变量覆盖；非正值 fail-closed 拒绝，
+#: 不提供"永不过期"档位。
+DEFAULT_APPROVAL_TTL_DAYS = 7.0
+APPROVAL_TTL_ENV = "AGENT_STACK_OUTBOX_APPROVAL_TTL_DAYS"
+
+#: 审批包状态机（单向）：awaiting_approval → approved → (executed)
+#:                                    ↘ rejected
+#:                                    approved → expired（TTL 到期未执行）
+#: 已决/已执行/已过期一律不可再 decide——复活已执行包等于重复对外发送。
+AWAITING = "awaiting_approval"
 
 
 def _needs_human_state():
@@ -22,9 +36,34 @@ def action_digest(action: dict) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+def _check_item(item: str) -> str:
+    """审批包 id 格式闸（decide/mark_executed 同口径）：16 位小写 hex。
+
+    id 直接拼进文件路径，未校验的 ``../../x`` 能改写任意 .json。
+    """
+    item = str(item or "")
+    if len(item) != 16 or any(c not in "0123456789abcdef" for c in item):
+        raise ValueError("outbox id 无效")
+    return item
+
+
 class Outbox:
-    def __init__(self, store: TopicStore):
+    def __init__(self, store: TopicStore,
+                 approval_ttl_days: float | None = None):
         self.store = store
+        if approval_ttl_days is None:
+            raw = os.environ.get(APPROVAL_TTL_ENV, "").strip()
+            try:
+                approval_ttl_days = (float(raw) if raw
+                                     else DEFAULT_APPROVAL_TTL_DAYS)
+            except ValueError:
+                raise ValueError(
+                    f"{APPROVAL_TTL_ENV} 不是数字：{raw!r}") from None
+        ttl = float(approval_ttl_days)
+        if not ttl > 0:  # NaN 一并拒：比较恒 False
+            raise ValueError(
+                f"approval_ttl_days 必须为正数，得到 {approval_ttl_days!r}")
+        self.approval_ttl = timedelta(days=ttl)
 
     def prepare(self, topic: str, reason: str, files: list[str]) -> dict:
         if not self.store.exists(topic):
@@ -86,11 +125,13 @@ class Outbox:
             if not data:
                 data.update(row)
                 created = True
-                self.store.append_event(topic, {
-                    "event": "outbox.prepared", "id": token,
-                    "workstream": workstream, "kind": "external_contact",
-                    "executed": False})
         if created:
+            # 事件在行落盘之后发：先发事件后落盘失败，审计里会有一条
+            # 不存在的审批包。
+            self.store.append_event(topic, {
+                "event": "outbox.prepared", "id": token,
+                "workstream": workstream, "kind": "external_contact",
+                "executed": False})
             # 审批不是"看日志才知道"的事：把它写进看板的待人工清单，
             # 批准/拒绝/执行后再移除。批准前不会起任何会话。
             try:
@@ -118,20 +159,59 @@ class Outbox:
         return [self.store._read(p, {}) for t in topics
                 for p in (self.store.dir(t.name) / "outbox").glob("*.json")]
 
+    def _approval_expired(self, row: dict) -> bool:
+        """批准是否已过期。decided_at 缺失/解析不了按过期算——
+        证明不了新鲜的批准不能放行（fail-closed），不按"未知=有效"。"""
+        decided = parse_ts(str(row.get("decided_at") or ""))
+        current = parse_ts(now())
+        if decided is None or current is None:
+            return True
+        return current - decided > self.approval_ttl
+
+    def _expire(self, topic: str, item: str) -> None:
+        """把过期批准单向推进到 expired 并留事件（只发生一次）。
+
+        锁内复核：并发下已被执行/已决的包不碰；事件在状态落盘后发，
+        重复调用因 state 已变而静默无-op，不刷事件账。
+        """
+        path = self.store.dir(topic) / "outbox" / f"{item}.json"
+        transitioned = False
+        with self.store._locked(path, {}) as row:
+            if (str(row.get("state") or "") == "approved"
+                    and not row.get("executed")
+                    and self._approval_expired(row)):
+                row.update(state="expired", expired_at=now(),
+                           approval_expired=True)
+                transitioned = True
+        if transitioned:
+            self._needs_human_remove(topic, item)
+            self.store.append_event(topic, {
+                "event": "outbox.approval_expired", "id": item,
+                "executed": False})
+
     def approved_for(self, topic: str, workstream: str = "",
                      action: dict | None = None) -> dict:
         """这个工作流（或这个 topic 的任一工作流）已获批准的审批包。
 
         `action` 非空时必须**内容哈希一致**：用户批准的是 A 版正文，
         规划者后来把正文改成 B 版，旧批准不能继续放行。
+        已执行的包不是有效批准（执行完再返回等于允许重复发送）；
+        过期批准转 expired 留痕后同样不放行。
         """
         want = action_digest(action) if action is not None else ""
         for row in self.list(topic):
             if str(row.get("state") or "") != "approved":
                 continue
+            if row.get("executed"):
+                continue
             if workstream and str(row.get("workstream") or "") != workstream:
                 continue
             if want and str(row.get("action_sha256") or "") != want:
+                continue
+            if self._approval_expired(row):
+                item = str(row.get("id") or "")
+                if len(item) == 16:
+                    self._expire(topic, item)
                 continue
             return row
         return {}
@@ -150,10 +230,23 @@ class Outbox:
         return {}
 
     def mark_executed(self, topic: str, item: str, *, evidence: str = "") -> dict:
+        """批准包执行落账：仅 approved 且未执行可迁移（锁内复核）。
+
+        未批准/已拒绝/已过期/重复标记一律抛错——执行标记是"对外动作
+        已发生"的账，账能被任意状态写出来，审批闸就只是装饰。
+        TTL 只闸"开始执行"（approved_for），不闸事后落账：长会话
+        跨过 TTL 后拒绝落账只会让批准留在可复用状态，更危险。
+        """
+        item = _check_item(item)
         path = self.store.dir(topic) / "outbox" / f"{item}.json"
         if not path.exists():
             raise ValueError("outbox 项不存在")
         with self.store._locked(path, {}) as row:
+            state = str(row.get("state") or "")
+            if state != "approved" or row.get("executed"):
+                raise ValueError(
+                    f"outbox 项状态不允许标记执行：state={state or '(空)'} "
+                    f"executed={bool(row.get('executed'))}（id={item}）")
             row.update(executed=True, executed_at=now(),
                        evidence=str(evidence or "")[:1000])
         self._needs_human_remove(topic, item)
@@ -170,23 +263,47 @@ class Outbox:
         except Exception:  # noqa: BLE001  # noqa: swallow（看板提示清不掉不影响审批结果）
             pass
 
-    def decide(self, topic: str, item: str, *, approved: bool) -> dict:
-        if len(item) != 16 or any(c not in "0123456789abcdef" for c in item):
-            raise ValueError("outbox id 无效")
+    def decide(self, topic: str, item: str, *, approved: bool,
+               who: str = "") -> dict:
+        """审批裁决：仅 awaiting_approval 可迁移（锁内复核，并发后写者报错）。
+
+        已批准/已拒绝/已过期/已执行的包再 decide 一律抛错，不复活、
+        不翻转。`who` 是审批人（调用方传认证身份；缺省空串兼容旧
+        调用方），落盘 decided_by 并进事件账。
+        """
+        item = _check_item(item)
         path = self.store.dir(topic) / "outbox" / f"{item}.json"
         if not path.exists():
             raise ValueError("outbox 项不存在")
         with self.store._locked(path, {}) as row:
-            if row.get("action_sha256"):
+            state = str(row.get("state") or "")
+            if state != AWAITING or row.get("executed"):
+                raise ValueError(
+                    f"outbox 项已裁决/已执行，不可重复 decide："
+                    f"state={state or '(空)'} "
+                    f"executed={bool(row.get('executed'))}（id={item}）")
+            # 内容校验只闸批准：拒绝是安全方向，产物已变/已丢时人仍
+            # 必须能把包关掉，否则坏包永久卡在 awaiting。
+            if approved and row.get("action_sha256"):
                 body = json.dumps(row.get("action") or {}, ensure_ascii=False,
                                   sort_keys=True, separators=(",", ":"))
                 digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
                 if digest != row.get("action_sha256"):
                     raise ValueError("审批动作已改变，旧审批包不能放行")
-            else:
+            elif approved:
+                manifest = row.get("manifest")
+                if not isinstance(manifest, list) or not manifest:
+                    raise ValueError(
+                        "审批包 manifest 为空/形状不对，拒绝放行，"
+                        "请重新生成审批包")
                 root = (self.store.dir(topic) / "workspace").resolve()
-                for entry in row.get("manifest", []):
-                    p = (root / entry["path"]).resolve()
+                for entry in manifest:
+                    if (not isinstance(entry, dict)
+                            or not entry.get("path")
+                            or not entry.get("sha256")):
+                        raise ValueError(
+                            "审批包 manifest 条目形状不对，请重新生成审批包")
+                    p = (root / str(entry["path"])).resolve()
                     if not p.is_relative_to(root) or not p.is_file():
                         raise ValueError("产物越界或丢失，请重新生成审批包")
                     with p.open("rb") as stream:
@@ -194,8 +311,11 @@ class Outbox:
                     if digest != entry["sha256"]:
                         raise ValueError("产物已改变，旧审批包不能放行")
             row.update(state="approved" if approved else "rejected",
-                       decided_at=now(), executed=False)
+                       decided_at=now(), decided_by=str(who or "")[:200],
+                       executed=False)
         self._needs_human_remove(topic, item)
-        self.store.append_event(topic, {"event": "outbox.decided", "id": item,
-                                       "approved": approved, "executed": False})
+        self.store.append_event(topic, {
+            "event": "outbox.decided", "id": item, "approved": approved,
+            "executed": False, "who": str(who or "")[:200],
+            "decided_by": str(who or "")[:200]})
         return self.store._read(path, {})

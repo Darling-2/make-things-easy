@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import os
 import platform
@@ -38,6 +39,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -99,6 +101,10 @@ class GatewayServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._slots = threading.BoundedSemaphore(self.max_workers)
+        # 认证失败限速状态挂在 server 实例上（不做模块全局）：重启即清、
+        # 多实例互不串账，测试起新 server 也拿到干净窗口。
+        self._auth_failures: dict[str, deque] = {}
+        self._auth_lock = threading.Lock()
 
     def process_request(self, request, client_address) -> None:
         if not self._slots.acquire(blocking=False):
@@ -139,34 +145,108 @@ class Handler(BaseHTTPRequestHandler):
         line = re.sub(r"(?i)([?&\s](?:t|token)=)[^&\s\"]+", r"\1***", line)
         sys.stderr.write("[gateway] %s - %s\n" % (self.client_address[0], line))
 
-    def _send(self, code: int, obj) -> None:
+    def _send(self, code: int, obj,
+              extra: list[tuple[str, str]] | None = None) -> None:
         body = _json_bytes(obj)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in extra or []:
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _request_guard_ok(self) -> bool:
-        host = str(self.headers.get("Host") or "").strip().lower()
-        host_name = host.rsplit(":", 1)[0].strip("[]") if host else ""
-        if host_name not in {"127.0.0.1", "localhost", "::1"}:
-            # 配置了 token 且部署在非回环时，Host 仍须是 IP/localhost，
-            # 避免 DNS rebinding 把攻击者域名伪装成本地服务。
+        """Host/Origin 守卫，与 agent-dashboard.py 的 _host_ok/_origin_ok
+        同口径、各自独立实现（两脚本独立运行，不共享模块）。
+
+        Host 必须是 localhost 或 IP 字面量：配置了 token 且部署在非回环
+        时也一样，避免 DNS rebinding 把攻击者域名伪装成本地服务。
+        Origin 必须解析 URL 后与 Host 精确同源（scheme/host/port）——
+        前缀匹配会被 http://127.0.0.1.evil.com 绕过，禁止再用。
+        """
+        host = str(self.headers.get("Host") or "").strip()
+        if not host or any(c in host for c in " \t/@\\"):
+            return False
+        try:
+            target = urlparse("//" + host)
+            host_name = (target.hostname or "").lower()
+            host_port = target.port
+        except ValueError:
+            return False
+        if host_name != "localhost":
             try:
-                import ipaddress
                 ipaddress.ip_address(host_name)
             except ValueError:
                 return False
-        origin = str(self.headers.get("Origin") or "").strip().lower()
-        if origin and not any(origin.startswith(x) for x in (
-                "http://127.0.0.1", "http://localhost", "http://[::1]",
-                "https://127.0.0.1", "https://localhost", "https://[::1]")):
-            return False
+        origin = str(self.headers.get("Origin") or "").strip()
+        if origin:
+            try:
+                source = urlparse(origin)
+                origin_name = (source.hostname or "").lower()
+                origin_port = source.port or (
+                    443 if source.scheme == "https" else 80)
+            except ValueError:
+                return False
+            if source.scheme not in ("http", "https") \
+                    or source.username or source.password \
+                    or source.path not in ("", "/") \
+                    or origin_name != host_name:
+                return False
+            # Host 未带端口时按 Origin scheme 的默认端口比对；带了就
+            # 必须与 Origin 端口逐字相等。
+            if host_port is not None and origin_port != host_port:
+                return False
         fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").lower()
         if fetch_site in {"cross-site", "same-site"}:
+            return False
+        return True
+
+    # 认证失败限速：每 IP 10 次/5 分钟（与 dashboard 登录同口径）。
+    _AUTH_FAIL_LIMIT = 10
+    _AUTH_FAIL_WINDOW_S = 300.0
+
+    def _auth_rate_limited(self) -> bool:
+        """窗口内失败已达上限 → True（连正确 token 也先挡，防爆破）。"""
+        if not getattr(self.server, "token", ""):
+            return False
+        now = time.monotonic()
+        with self.server._auth_lock:
+            window = self.server._auth_failures.get(
+                self.client_address[0])
+            if not window:
+                return False
+            while window and now - window[0] > self._AUTH_FAIL_WINDOW_S:
+                window.popleft()
+            return len(window) >= self._AUTH_FAIL_LIMIT
+
+    def _record_auth_result(self, ok: bool) -> None:
+        if not getattr(self.server, "token", ""):
+            return
+        ip = self.client_address[0]
+        with self.server._auth_lock:
+            if ok:
+                self.server._auth_failures.pop(ip, None)
+                return
+            window = self.server._auth_failures.setdefault(ip, deque())
+            now = time.monotonic()
+            while window and now - window[0] > self._AUTH_FAIL_WINDOW_S:
+                window.popleft()
+            window.append(now)
+
+    def _authorized_or_reject(self) -> bool:
+        """限速 + 鉴权一并判定并发出拒绝响应；通过返回 True。"""
+        if self._auth_rate_limited():
+            self._send(429, {"ok": False,
+                             "error": "认证失败过于频繁，5 分钟后重试"},
+                       [("Retry-After", "300")])
+            return False
+        ok = self._authorized()
+        self._record_auth_result(ok)
+        if not ok:
+            self._send(401, {"ok": False, "error": "未授权：需要 token"})
             return False
         return True
 
@@ -204,8 +284,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_guard_ok():
             self._send(403, {"ok": False, "error": "请求来源不被允许"})
             return
-        if not self._authorized():
-            self._send(401, {"ok": False, "error": "未授权：需要 token"})
+        if not self._authorized_or_reject():
             return
         url = urlparse(self.path)
         parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
@@ -224,8 +303,7 @@ class Handler(BaseHTTPRequestHandler):
         if "application/json" not in ctype:
             self._send(415, {"ok": False, "error": "POST 必须使用 application/json"})
             return
-        if not self._authorized():
-            self._send(401, {"ok": False, "error": "未授权：需要 token"})
+        if not self._authorized_or_reject():
             return
         url = urlparse(self.path)
         parts = [unquote(p) for p in url.path.strip("/").split("/") if p]

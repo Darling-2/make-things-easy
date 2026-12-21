@@ -71,6 +71,15 @@ def _mounts(argv, flag):
             if a == flag and i + 2 < len(argv)]
 
 
+def _setenvs(argv):
+    """argv 里 --setenv 的 {name: value}（后写覆盖先写）。"""
+    out = {}
+    for i, a in enumerate(argv):
+        if a == "--setenv" and i + 2 < len(argv):
+            out[argv[i + 1]] = argv[i + 2]
+    return out
+
+
 class MinimalVisibilityTests(unittest.TestCase):
     """默认拒绝：verify / strict / 非 strict 都不全盘只读，降级不静默。
 
@@ -237,6 +246,60 @@ class MinimalVisibilityTests(unittest.TestCase):
         self.assertIn("降级", note)
         self.assertIn("根目录被拒绝", note)
 
+    def test_env_secret_not_in_wrap_argv_explicit_env_carried(self):
+        # 负向：宿主密钥变量不进 wrap_argv（strict/非 strict 都
+        # --clearenv）；显式 env 声明的 provider key 能带入；
+        # PATH 清洗掉空/相对/"." 条目防 cwd 劫持。
+        secret = {"SECRET_TEST_TOKEN": "must-not-leak",
+                  "PATH": ".:/usr/bin:relative:/bin:"}
+        for strict in (False, True):
+            with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                    patch.object(SB, "_USERNS_OK", True), \
+                    patch.dict(os.environ, {**secret,
+                                            SB.TOOLCHAIN_RO_ENV: ""}):
+                argv, _ = SB.wrap_argv(
+                    ["/bin/true"], self.wd, strict=strict,
+                    env={"GATEWAY_KEY": "provider-secret"})
+            self.assertIn("--clearenv", argv)
+            self.assertNotIn("SECRET_TEST_TOKEN", argv)
+            self.assertNotIn("must-not-leak", argv)
+            envs = _setenvs(argv)
+            self.assertEqual(envs.get("GATEWAY_KEY"), "provider-secret")
+            self.assertEqual(envs.get("PATH"), "/usr/bin:/bin")
+            self.assertEqual(envs.get(SB.SANDBOXED_ENV), "1")
+
+    def test_wrap_argv_symlink_to_root_and_home_rejected(self):
+        # 负向：symlink 指向 / 与直接点名 HOME 本身都拒绝（resolve
+        # 后判定，字面检查挡不住 symlink）。
+        link = Path(self._tmp.name) / "root-link"
+        try:
+            link.symlink_to("/", target_is_directory=True)
+        except OSError:
+            self.skipTest("本平台建不了 symlink")
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"):
+            with self.assertRaises(SB.SandboxUnavailable):
+                SB.wrap_argv(["/bin/true"], self.wd,
+                             read_only_paths=(link,))
+            with self.assertRaises(SB.SandboxUnavailable):
+                SB.wrap_argv(["/bin/true"], self.wd,
+                             read_only_paths=(Path.home(),))
+
+    def test_closure_agent_in_home_itself_not_mounted(self):
+        # 负向：agent 直接放在 HOME 下时闭包不挂整个 HOME，降级明示。
+        fake_home = Path(self._tmp.name) / "fakehome"
+        fake_home.mkdir()
+        exe = fake_home / "myagent"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        exe.chmod(0o755)
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True), \
+                patch.dict(os.environ, {"HOME": str(fake_home),
+                                        SB.TOOLCHAIN_RO_ENV: ""}):
+            argv, note = SB.wrap_argv([str(exe)], self.wd, strict=True)
+        self.assertNotIn((str(fake_home), str(fake_home)),
+                         _mounts(argv, "--ro-bind"))
+        self.assertIn("降级", note)
+
     @unittest.skipUnless(SB.BWRAP, "bwrap 未安装（非目标机）")
     def test_real_minimal_execution(self):
         secret = Path(self._tmp.name) / "secret.txt"
@@ -381,6 +444,58 @@ class OverlaySessionTests(unittest.TestCase):
         after = obslog.counters().get(
             "agent_stack_sandbox_overlay_degraded_total", 0)
         self.assertEqual(after, before + 2)
+
+    def test_overlay_env_secret_not_carried_explicit_carried(self):
+        # 负向：overlay 会话 --clearenv，宿主密钥不进；显式声明带入。
+        with patch.dict(os.environ,
+                        {"SECRET_TEST_TOKEN": "must-not-leak"}):
+            argv, _ = self._wrap(env={"GATEWAY_KEY": "provider-secret"})
+        self.assertIn("--clearenv", argv)
+        self.assertNotIn("SECRET_TEST_TOKEN", argv)
+        self.assertNotIn("must-not-leak", argv)
+        self.assertEqual(_setenvs(argv).get("GATEWAY_KEY"),
+                         "provider-secret")
+
+    def test_overlay_symlink_to_root_rejected_all_kinds(self):
+        # 负向：symlink->/ 在 overlay/只读/可写三种点名下都被拒绝，
+        # 宿主根不以任何 bind 形状进 argv，降级明示。
+        link = Path(self._tmp.name) / "root-link"
+        try:
+            link.symlink_to("/", target_is_directory=True)
+        except OSError:
+            self.skipTest("本平台建不了 symlink")
+        for kw in ({"overlay_paths": (link,)},
+                   {"read_only_paths": (link,)},
+                   {"writable_paths": (link,)}):
+            argv, note = self._wrap(**kw)
+            self._assert_no_full_host(argv)
+            self.assertNotIn(str(link),
+                             [dst for _src, dst in
+                              _mounts(argv, "--ro-bind")
+                              + _mounts(argv, "--bind")])
+            self.assertIn("降级", note)
+            self.assertIn("被拒绝", note)
+
+    def test_overlay_writable_symlink_and_home_rejected(self):
+        # 负向：可写 symlink（哪怕指向合法目录）拒绝；HOME 本身拒绝，
+        # HOME 下子树（hermes/profile）仍可挂（_wrap 默认即是）。
+        target = Path(self._tmp.name) / "real-writable"
+        target.mkdir()
+        link = Path(self._tmp.name) / "writable-link"
+        fake_home = Path(self._tmp.name) / "fakehome"
+        fake_home.mkdir()
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("本平台建不了 symlink")
+        argv, note = self._wrap(writable_paths=(link,))
+        self.assertNotIn((str(target), str(link)), _mounts(argv, "--bind"))
+        self.assertIn("符号链接被拒绝", note)
+        with patch.dict(os.environ, {"HOME": str(fake_home)}):
+            argv, note = self._wrap(read_only_paths=(fake_home,))
+        self.assertNotIn((str(fake_home), str(fake_home)),
+                         _mounts(argv, "--ro-bind"))
+        self.assertIn("HOME 本身被拒绝", note)
 
     @unittest.skipUnless(SB.BWRAP, "bwrap 未安装（非目标机）")
     def test_overlay_real_execution_secret_invisible(self):

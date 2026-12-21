@@ -58,7 +58,8 @@ class JsonShapeTests(ObslogCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(set(row),
-                         {"ts", "level", "logger", "event", "fields"})
+                         {"ts", "ts_utc", "pid", "level", "logger",
+                          "event", "fields"})
         self.assertEqual(row["level"], "INFO")
         self.assertEqual(row["logger"], "agent_stack.flow.demo")
         self.assertEqual(row["event"], "quad.unit.step")

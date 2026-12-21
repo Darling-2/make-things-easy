@@ -705,7 +705,11 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
 
     def _execute(argv: list[str], limit: int, since: float, sid: str) -> tuple[int, str]:
         if sandbox:
-            argv, note = SANDBOX.wrap_quad(argv, cwd, profile=_execution_profile())
+            # runner_env 已白名单化（含 provider_env）；显式声明给
+            # 沙箱，bwrap --clearenv 后只带这些 + 安全白名单，宿主
+            # 其它密钥不进会话。降级/裸跑时 runner 仍用同一份 env。
+            argv, note = SANDBOX.wrap_quad(
+                argv, cwd, profile=_execution_profile(), env=runner_env)
             log(f"  · {role} 会话隔离：{note}")
         return runner(argv, cwd, runner_env, limit, since, sid)
 

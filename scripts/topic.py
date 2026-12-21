@@ -755,10 +755,12 @@ def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[
     """
     d = topic_dir(name)
     ws = d / "workspace"
+    # env 显式空声明：沙箱 --clearenv + 安全白名单，宿主密钥不进。
     cmd, note = wrap_overlay_session(
         argv, wd=Path(workdir) if workdir else ws,
         read_only_paths=(d,),
         writable_paths=(ws,),
+        env={},
         label=f"topic-{name}")
     if "降级" in note or "未隔离" in note:
         print(f"  ! topic 隔离沙箱{note}", file=sys.stderr)

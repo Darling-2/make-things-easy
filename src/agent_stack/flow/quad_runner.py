@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -48,14 +49,161 @@ class QuadPauseRequested(RuntimeError):
     """人工干预已封锁当前 Unit；调用方必须停在下一个安全点。"""
 
 
+#: 上限缺省（limits 也读不到时的 fail-closed 保守值，与出厂
+#: config/limits.json 的 unit.topic_max_* 同值）。
+_DEFAULT_TOPIC_MAX_CALLS = 3000
+_DEFAULT_TOPIC_MAX_TOKENS = 10_000_000
+_DEFAULT_TOPIC_MAX_ACTIVE_WALL_H = 72.0
+
+
+def _valid_cap(value: object) -> float:
+    """合法上限 = 有限正数；0/负/NaN/inf/非数字一律 0（未配）。"""
+    try:
+        cap = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return cap if math.isfinite(cap) and cap > 0 else 0.0
+
+
+def _limits_unit() -> dict:
+    try:
+        from agent_stack.limits import load as limits_load
+        unit = limits_load().get("unit")
+        return unit if isinstance(unit, dict) else {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（配置坏时用保守缺省，不不限量）
+        return {}
+
+
 def _budgets(ctx: QuadContext) -> dict:
+    """Topic 硬上限：快照值合法才用；0/缺失/负/NaN 回退 limits 现值，
+    limits 也无合法值时回退保守缺省——**永不不限量**。旧 Topic 带零值/
+    残缺 budget dict 不再永久绕过硬闸；调低 limits 对存量 Topic 的
+    残缺维度同样生效。"""
     raw = dict(ctx.topics.load(ctx.topic).budget or {})
+    ul = _limits_unit()
+
+    def pick(snapshot_keys: tuple[str, ...], limits_key: str,
+             default: float) -> float:
+        for key in snapshot_keys:
+            cap = _valid_cap(raw.get(key))
+            if cap > 0:
+                return cap
+        cap = _valid_cap(ul.get(limits_key))
+        return cap if cap > 0 else default
+
     return {
-        "topic_max_calls": int(raw.get("topic_max_calls", raw.get("max_calls", 0)) or 0),
-        "topic_max_tokens": int(raw.get("topic_max_tokens", raw.get("max_tokens", 0)) or 0),
-        "topic_max_active_wall_h": float(raw.get("topic_max_active_wall_h",
-                                                   raw.get("max_active_wall_h", 0)) or 0),
+        "topic_max_calls": int(pick(
+            ("topic_max_calls", "max_calls"), "topic_max_calls",
+            _DEFAULT_TOPIC_MAX_CALLS)),
+        "topic_max_tokens": int(pick(
+            ("topic_max_tokens", "max_tokens"), "topic_max_tokens",
+            _DEFAULT_TOPIC_MAX_TOKENS)),
+        "topic_max_active_wall_h": float(pick(
+            ("topic_max_active_wall_h", "max_active_wall_h"),
+            "topic_max_active_wall_h", _DEFAULT_TOPIC_MAX_ACTIVE_WALL_H)),
     }
+
+
+def _global_budgets() -> dict:
+    """跨 Topic 全局日上限（calls/tokens）。
+
+    limits unit 段显式 ``global_daily_max_calls`` /
+    ``global_daily_max_tokens`` 合法则用之；未配时取 Topic 上限的 2 倍
+    （保守缺省 6000 calls / 2000 万 tokens 每日）——N 个 Topic 各自
+    满额叠加、自洽每天新建 Topic 刷新额度，都被这一道日闸封住。
+    """
+    ul = _limits_unit()
+    calls = _valid_cap(ul.get("global_daily_max_calls"))
+    tokens = _valid_cap(ul.get("global_daily_max_tokens"))
+    if calls <= 0:
+        base = _valid_cap(ul.get("topic_max_calls")) \
+            or _DEFAULT_TOPIC_MAX_CALLS
+        calls = base * 2
+    if tokens <= 0:
+        base = _valid_cap(ul.get("topic_max_tokens")) \
+            or _DEFAULT_TOPIC_MAX_TOKENS
+        tokens = base * 2
+    return {"global_daily_max_calls": int(calls),
+            "global_daily_max_tokens": int(tokens)}
+
+
+def _extract_usage(result: object) -> tuple[int, int, int, bool]:
+    """从 LLM/checker 返回里提取实际用量。
+
+    返回 ``(tokens_in, tokens_out, extra_calls, found)``。认的形状：
+    dict 的 ``usage``/``_usage`` 子 dict（input_tokens/prompt_tokens/
+    tokens_in、output_tokens/completion_tokens/tokens_out、total_tokens）、
+    dict 顶层 tokens_in/tokens_out、对象属性 usage/input_tokens/
+    output_tokens；内部重试数认 attempts/attempt_count/internal_attempts
+    （>1 的部分计 extra_calls）与 retries。形状不认/数值坏 → found=False，
+    调用方按预留估算入账并标注 estimated，绝不记 0。
+    """
+    def num(value: object) -> int | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            n = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        return int(n) if math.isfinite(n) and n >= 0 else None
+
+    def from_mapping(m: dict) -> tuple[int, int, int, bool] | None:
+        tin = next((num(m[k]) for k in
+                    ("tokens_in", "input_tokens", "prompt_tokens")
+                    if num(m.get(k)) is not None), None)
+        tout = next((num(m[k]) for k in
+                     ("tokens_out", "output_tokens", "completion_tokens")
+                     if num(m.get(k)) is not None), None)
+        total = num(m.get("total_tokens"))
+        if tin is None and tout is None and total is None:
+            return None
+        if tin is None and tout is None:
+            tin, tout = int(total or 0), 0
+        attempts = next((num(m[k]) for k in
+                         ("attempts", "attempt_count", "internal_attempts")
+                         if num(m.get(k)) is not None), None)
+        retries = num(m.get("retries"))
+        extra = 0
+        if attempts is not None and attempts > 1:
+            extra = attempts - 1
+        elif retries:
+            extra = retries
+        return int(tin or 0), int(tout or 0), int(extra), True
+
+    if isinstance(result, dict):
+        for key in ("usage", "_usage"):
+            sub = result.get(key)
+            if isinstance(sub, dict):
+                got = from_mapping(sub)
+                if got is not None:
+                    # 顶层 attempts/retries 与 usage 内取大者（顶层无
+                    # token 字段时 from_mapping 返回 None，单独算重试数）。
+                    attempts = next((num(result[k]) for k in
+                                     ("attempts", "attempt_count",
+                                      "internal_attempts")
+                                     if num(result.get(k)) is not None),
+                                    None)
+                    retries = num(result.get("retries"))
+                    top_extra = (attempts - 1 if attempts and attempts > 1
+                                 else retries or 0)
+                    return (got[0], got[1], max(got[2], int(top_extra)),
+                            True)
+        got = from_mapping(result)
+        if got is not None:
+            return got
+        return 0, 0, 0, False
+    usage = getattr(result, "usage", None)
+    if isinstance(usage, dict):
+        got = from_mapping(usage)
+        if got is not None:
+            return got
+    tin = num(getattr(result, "input_tokens", None))
+    tout = num(getattr(result, "output_tokens", None))
+    if tin is not None or tout is not None:
+        attempts = num(getattr(result, "attempts", None))
+        extra = attempts - 1 if attempts and attempts > 1 else 0
+        return int(tin or 0), int(tout or 0), int(extra), True
+    return 0, 0, 0, False
 
 
 def _hard_budget_reason(budgets: dict, usage: dict) -> str:
@@ -100,11 +248,12 @@ def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
                   est_wall_s: float | None = None) -> dict:
     """派发前原子预留 calls + 估算 tokens/wall；超硬上限 fail-closed。
 
-    返回预留票据 ``{role, tokens, active_s}``（生效值，可能被剩余额度
-    封顶）；派发结束必须经 ``_record_usage(..., reservation=票据)`` 或
-    ``_settle_reservation`` 结算释放——每个派发点都用 try/finally 包住，
-    异常路径也不泄漏预留（进程被杀的残留预留会计入占用，属已知限制：
-    人工放行时需同时上调预算或清理 root usage 的 reserved_*）。
+    票据带 ``id``（uuid）+ owner pid + 创建时间，租约落 root usage 的
+    reservations 账，并同步占跨 Topic 全局日账（同一 id）；派发结束必须
+    经 ``_record_usage(..., reservation=票据)`` 或 ``_settle_reservation``
+    按 id 幂等结算。进程被杀的残留租约由下一次预留对账回收（owner 已死
+    或超 TTL，按估算入账），不再永久泄漏、不用人工清理 reserved_*。
+    预留中途失败（全局/Topic/子 Unit 任一）整笔回滚，不留半账。
     """
     if est_tokens is None:
         est_tokens = (_EST_SESSION_TOKENS if role in _SESSION_ROLES
@@ -112,63 +261,169 @@ def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
     if est_wall_s is None:
         est_wall_s = (_EST_SESSION_WALL_S if role in _SESSION_ROLES
                       else _EST_LLM_WALL_S)
+    rid = uuid.uuid4().hex
+    store = ctx.store
+    global_caps = _global_budgets()
     try:
-        cur = ctx.store.adjust_usage(
-            ctx.root_id, calls=1, reserve_tokens=int(est_tokens),
-            reserve_active_s=float(est_wall_s), budgets=_budgets(ctx))
-        if u.unit_id != ctx.root_id:
-            ctx.store.adjust_usage(u.unit_id, calls=1)
+        g = store.global_reserve(
+            rid, est_tokens=int(est_tokens),
+            cap_calls=global_caps["global_daily_max_calls"],
+            cap_tokens=global_caps["global_daily_max_tokens"],
+            role=role, unit_id=u.unit_id)
     except RuntimeError as exc:
         if str(exc).startswith("budget:"):
             raise QuadBudgetExceeded(str(exc).split(":", 1)[1]) from exc
         raise
-    reservation = {"role": role,
+    try:
+        cur = store.adjust_usage(
+            ctx.root_id, calls=1, reserve_tokens=int(est_tokens),
+            reserve_active_s=float(est_wall_s), budgets=_budgets(ctx),
+            reservation={"id": rid, "role": role, "unit_id": u.unit_id,
+                         "owner_pid": os.getpid(),
+                         "created_at": time.time()})
+        if u.unit_id != ctx.root_id:
+            store.adjust_usage(u.unit_id, calls=1)
+    except BaseException as exc:
+        # 回滚：Topic 租约（若已落）释放 + 全局日账退 calls/预留。
+        try:
+            store.adjust_usage(ctx.root_id, calls=-1,
+                               settle_reservation_id=rid)
+        except Exception:  # noqa: BLE001  # noqa: swallow（租约未落时回滚无事可做，原始异常优先）
+            pass
+        try:
+            store.global_settle(rid, actual_tokens=0, refund_call=True)
+        except Exception:  # noqa: BLE001  # noqa: swallow（全局回滚失败留租约待回收，原始异常优先）
+            pass
+        if isinstance(exc, RuntimeError) \
+                and str(exc).startswith("budget:"):
+            raise QuadBudgetExceeded(str(exc).split(":", 1)[1]) from exc
+        raise
+    reservation = {"id": rid, "role": role,
                    "tokens": int(cur.get("reserved_tokens_delta") or 0),
-                   "active_s": float(cur.get("reserved_active_s_delta") or 0)}
-    ctx.store.append_event(u.unit_id, {
-        "event": "unit.budget.reserve", "role": role, "calls": cur["calls"],
-        "reserved_tokens": reservation["tokens"],
-        "reserved_active_s": reservation["active_s"]})
+                   "active_s": float(cur.get("reserved_active_s_delta") or 0),
+                   "global_tokens": int(g.get("tokens") or 0)}
+    try:
+        for row in cur.get("reclaimed_reservations") or []:
+            store.append_event(ctx.root_id, {
+                "event": "unit.budget.reservation_reclaimed",
+                "reservation_id": row.get("id", ""), "role": row.get("role", ""),
+                "tokens": row.get("tokens", 0),
+                "legacy": bool(row.get("legacy"))})
+        for row in g.get("reclaimed") or []:
+            store.append_event(ctx.root_id, {
+                "event": "unit.budget.global_reservation_reclaimed",
+                "reservation_id": row.get("id", ""),
+                "tokens": row.get("tokens", 0)})
+        store.append_event(u.unit_id, {
+            "event": "unit.budget.reserve", "role": role,
+            "reservation_id": rid, "calls": cur["calls"],
+            "reserved_tokens": reservation["tokens"],
+            "reserved_active_s": reservation["active_s"]})
+    except Exception:  # noqa: BLE001  # noqa: swallow（事件落账失败不能泄漏已生效预留）
+        pass
     return reservation
 
 
 def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
                   tokens_out: int = 0, active_s: float = 0.0,
-                  reservation: dict | None = None) -> None:
-    """结算：释放预留 + 记实际（同一笔原子调整），差额自动归还额度池。
+                  reservation: dict | None = None,
+                  estimated_tokens: int = 0, extra_calls: int = 0,
+                  raise_on_exceed: bool = True) -> dict:
+    """结算：按租约 id 释放预留 + 记实际（同一笔原子调整），差额归还。
 
-    实际超过估算且越过硬上限时实际仍如实入账，然后抛
-    QuadBudgetExceeded 暂停后续派发（不把已花的钱藏起来）。
+    同一票据重复结算幂等（不重复入账、不吃并行者预留）；未知 id 时
+    实际仍如实入账并落事件（租约可能已被回收按估算入账，实际是另一笔
+    真实花费，不能藏）。实际越过硬上限时：默认抛 QuadBudgetExceeded
+    （直接调用方口径）；派发路径传 ``raise_on_exceed=False``——结算在
+    finally 里抛错会吞掉已成功的 verdict/结果，改为落
+    ``unit.budget.exceeded`` 事件 + ctx 标记，由 step 在下一拍暂停
+    后续派发（结果先落盘、预算随后熔断）。
     """
     res = reservation or {}
-    cur = ctx.store.adjust_usage(
-        ctx.root_id, tokens_in=tokens_in, tokens_out=tokens_out,
-        active_s=active_s,
-        reserve_tokens=-int(res.get("tokens") or 0),
-        reserve_active_s=-float(res.get("active_s") or 0))
-    if u.unit_id != ctx.root_id:
-        ctx.store.adjust_usage(u.unit_id, tokens_in=tokens_in,
-                               tokens_out=tokens_out, active_s=active_s)
-    if reservation:
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.budget.settle", "role": str(res.get("role") or ""),
-            "reserved_tokens": int(res.get("tokens") or 0),
-            "actual_tokens": int(tokens_in) + int(tokens_out),
-            "reserved_active_s": float(res.get("active_s") or 0),
-            "actual_active_s": float(active_s)})
+    rid = str(res.get("id") or "")
+    store = ctx.store
+    unknown = False
+    try:
+        cur = store.adjust_usage(
+            ctx.root_id, calls=max(0, int(extra_calls)),
+            tokens_in=tokens_in, tokens_out=tokens_out,
+            active_s=active_s,
+            reserve_tokens=-int(res.get("tokens") or 0),
+            reserve_active_s=-float(res.get("active_s") or 0),
+            settle_reservation_id=rid or None,
+            estimated_tokens=estimated_tokens)
+    except RuntimeError as exc:
+        if not (rid and str(exc).startswith("budget:unknown_reservation")):
+            raise
+        unknown = True
+        cur = store.adjust_usage(
+            ctx.root_id, calls=max(0, int(extra_calls)),
+            tokens_in=tokens_in, tokens_out=tokens_out,
+            active_s=active_s, estimated_tokens=estimated_tokens)
+    duplicate = bool(cur.get("duplicate_settle"))
+    if not duplicate:
+        if u.unit_id != ctx.root_id:
+            store.adjust_usage(
+                u.unit_id, calls=max(0, int(extra_calls)),
+                tokens_in=tokens_in, tokens_out=tokens_out,
+                active_s=active_s, estimated_tokens=estimated_tokens)
+        if rid:
+            try:
+                store.global_settle(
+                    rid, actual_tokens=int(tokens_in) + int(tokens_out),
+                    estimated_tokens=estimated_tokens,
+                    extra_calls=max(0, int(extra_calls)))
+            except Exception:  # noqa: BLE001  # noqa: swallow（全局账结算失败留租约待回收，不吞派发结果）
+                pass
+        if reservation:
+            try:
+                store.append_event(u.unit_id, {
+                    "event": "unit.budget.settle", "role": str(res.get("role") or ""),
+                    "reservation_id": rid,
+                    "reserved_tokens": int(res.get("tokens") or 0),
+                    "actual_tokens": int(tokens_in) + int(tokens_out),
+                    "estimated_tokens": int(estimated_tokens),
+                    "extra_calls": int(extra_calls),
+                    "unknown_reservation": unknown,
+                    "reserved_active_s": float(res.get("active_s") or 0),
+                    "actual_active_s": float(active_s)})
+            except Exception:  # noqa: BLE001  # noqa: swallow（结算事件失败不回滚已入账实际）
+                pass
     why = _hard_budget_reason(_budgets(ctx), cur)
-    if why:
-        raise QuadBudgetExceeded(why)
+    if why and not duplicate:
+        try:
+            store.append_event(ctx.root_id, {
+                "event": "unit.budget.exceeded", "why": why,
+                "reservation_id": rid})
+        except Exception:  # noqa: BLE001  # noqa: swallow（超限事件失败仍靠 ctx 标记与下一拍预留闸熔断）
+            pass
+        ctx.budget_exceeded_reason = why
+        if raise_on_exceed:
+            raise QuadBudgetExceeded(why)
+    return {"duplicate_settle": duplicate, "unknown_reservation": unknown,
+            "budget_exceeded": why, "usage": cur}
 
 
 def _settle_reservation(ctx: QuadContext, u: QuadUnit,
-                        reservation: dict | None, *, active_s: float) -> None:
-    """无实际 token 回报的派发（LLM/审查缝不回 usage）的结算：释放全部
-    token 预留，只把实测 wall 记入 active_s。token 实际未知写 0 入账
-    是既有口径（会话账才是 token 主账），预留只作并行派发闸。"""
-    if reservation:
-        _record_usage(ctx, u, active_s=max(0.0, float(active_s)),
-                      reservation=reservation)
+                        reservation: dict | None, *, active_s: float,
+                        result: object = None) -> dict:
+    """LLM/审查/摘要派发的结算：有实际 usage 按实际入账（含内部重试
+    extra calls）；拿不到 usage 按预留估算全额入账并标注 estimated——
+    token 实际未知绝不记 0 假装没花（旧口径让 token 熔断对 LLM/checker
+    完全失明）。结算超限不抛错吞结果，熔断标记交 step 下一拍暂停。"""
+    if not reservation:
+        return {}
+    tin, tout, extra, found = _extract_usage(result)
+    if found:
+        return _record_usage(ctx, u, tokens_in=tin, tokens_out=tout,
+                             active_s=max(0.0, float(active_s)),
+                             reservation=reservation, extra_calls=extra,
+                             raise_on_exceed=False)
+    est = max(0, int(reservation.get("tokens") or 0))
+    return _record_usage(ctx, u, tokens_in=est, tokens_out=0,
+                         active_s=max(0.0, float(active_s)),
+                         reservation=reservation, estimated_tokens=est,
+                         raise_on_exceed=False)
 
 
 def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
@@ -183,13 +438,16 @@ def _call_llm(ctx: QuadContext, u: QuadUnit, prompt: str, **kw):
     _ensure_running(ctx, u)
     reservation = _reserve_call(ctx, u, "llm")
     started = time.monotonic()
+    result = None
     try:
         result = ctx.llm(prompt, **kw)
     finally:
         _settle_reservation(ctx, u, reservation,
-                            active_s=time.monotonic() - started)
+                            active_s=time.monotonic() - started,
+                            result=result)
     _ensure_running(ctx, u)
     return result
+
 
 
 def _pause_for_budget(ctx: QuadContext, why: str) -> None:
@@ -247,6 +505,9 @@ class QuadContext:
     #: 同一 Unit 连续 N 步抛通用异常（非 infra）即原生暂停，人工 quad_resume
     #: 后才再试；不设的话异常每 tick 原样重跑，空转且刷爆事件账。
     error_pause_streak: int = 3
+    #: 结算后实际越过硬上限的熔断标记：派发结果先落盘，step 下一拍据此
+    #: 暂停后续派发（结算 finally 抛错会吞掉已成功的 verdict/结果）。
+    budget_exceeded_reason: str = ""
 
     @property
     def store(self) -> QuadStore:
@@ -1221,7 +1482,6 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            evidence: str = "",
            count_round: bool = True) -> tuple[dict, bool, bool]:
     _ensure_running(ctx, u)
-    reservation = _reserve_call(ctx, u, label)
     u = ctx.store.load(u.unit_id)
     # 三档盲审策略：
     # - standard/full：默认要求跨家族盲审，不再以环境是否已配置
@@ -1270,14 +1530,18 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
         # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
         kwargs["evidence"] = str(evidence)
+    # 预留紧贴派发：预留与 try 之间不再有可抛错的裸奔窗口泄漏租约。
+    reservation = _reserve_call(ctx, u, label)
     started = time.monotonic()
+    verdict = None
     try:
         verdict = ctx.checker(material, **kwargs)
     except Exception as exc:
         raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
     finally:
         _settle_reservation(ctx, u, reservation,
-                            active_s=time.monotonic() - started)
+                            active_s=time.monotonic() - started,
+                            result=verdict)
     verdict = verdict if isinstance(verdict, dict) else {}
     infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
     passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
@@ -1879,11 +2143,13 @@ def _record_session_usage(ctx: QuadContext, u: QuadUnit, sid: str,
             u.unit_id, sid, input_tokens=total_in, output_tokens=total_out)
         total_in = int(total["input_tokens"])
         total_out = int(total["output_tokens"])
+    _tin, _tout, extra_calls, _found = _extract_usage(result)
     _record_usage(ctx, u,
                   tokens_in=max(0, total_in - baseline[0]),
                   tokens_out=max(0, total_out - baseline[1]),
                   active_s=float(getattr(result, "elapsed", 0.0) or 0.0),
-                  reservation=reservation)
+                  reservation=reservation, extra_calls=extra_calls,
+                  raise_on_exceed=False)
 
 
 def _handoff_count(store, topic: str, key: str) -> int:
@@ -1946,9 +2212,9 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
 
         def _resume(sid: str, summary_prompt: str, timeout: int):
             _ensure_running(ctx, u)
+            baseline = _usage_baseline(ctx, u, sid)
             reservation = _reserve_call(
                 ctx, ctx.store.load(ctx.root_id), "handoff-summary")
-            baseline = _usage_baseline(ctx, u, sid)
             result = None
             started = time.monotonic()
             try:
@@ -1975,12 +2241,15 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
                 reservation = _reserve_call(
                     ctx, ctx.store.load(ctx.root_id), "handoff-summary")
                 started = time.monotonic()
+                result = None
                 try:
-                    return ctx.llm(summary_prompt, **kw)
+                    result = ctx.llm(summary_prompt, **kw)
+                    return result
                 finally:
                     _settle_reservation(
                         ctx, u, reservation,
-                        active_s=time.monotonic() - started)
+                        active_s=time.monotonic() - started,
+                        result=result)
 
         constraints = [f"只能改：{', '.join(spec.get('write_set') or []) or '（未指定）'}",
                        _context_text(u)]
@@ -2078,8 +2347,8 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
                 return str(result[1]), ""
             return (str(getattr(result, "out", "") or ""),
                     str(getattr(result, "model", "") or ""))
-    reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     baseline = _usage_baseline(ctx, u, sid)
+    reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     result = None
     started = time.monotonic()
     try:
@@ -4481,6 +4750,16 @@ def step(topic: str, *, topics: TopicStore | None = None,
     if root.terminal:
         _project_topic(ctx)
         return FlowAction.DONE.value, f"Unit 根已终态：{root.phase}"
+    # 结算熔断：上一拍实际用量越过硬上限时结果已落盘，这里暂停后续
+    # 派发（新进程 ctx 无标记时按账面实际+预留复算，同样熔断）。
+    budget_why = _hard_budget_reason(_budgets(ctx), root.usage or "")
+    if not budget_why:
+        # 人工上调预算后旧熔断标记失效，不误暂停已放行的 Topic。
+        ctx.budget_exceeded_reason = ""
+    if budget_why:
+        _pause_for_budget(ctx, budget_why)
+        _project_topic(ctx)
+        return FlowAction.STAY.value, f"budget:suspended {budget_why}"
     ok, why = _safe_refresh(ctx)
     if not ok:
         return FlowAction.ABORT.value, why

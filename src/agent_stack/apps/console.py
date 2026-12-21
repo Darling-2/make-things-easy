@@ -2373,6 +2373,11 @@ def _action(payload: dict, *, who: str = "web") -> dict:
     store = TopicStore()
     act = str(payload.get("action") or "").strip()
     name = str(payload.get("topic") or "").strip()
+    # 身份只认认证口径：dashboard token 认证后 who="web"，审计身份记
+    # dashboard-token；payload 里的 author 是自报字符串，只作备注，
+    # 永不作为 actor（冒充他人批准/处置的旁路在此关闭）。
+    actor = "dashboard-token" if who in ("web", "") else who
+    claimed_author = str(payload.get("author") or "").strip()
 
     try:
         if act == "intervene":
@@ -2381,7 +2386,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                            target=str(payload.get("target") or ""),
                            prompt=str(payload.get("prompt") or ""),
                            mode=str(payload.get("mode") or "steer"),
-                           author=str(payload.get("author") or who))
+                           author=actor)
             return {"ok": not iv.error, "id": iv.id, "why": iv.error,
                     "intervention": iv.to_dict()}
 
@@ -2392,7 +2397,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 store, name, unit_id,
                 instruction=str(payload.get("instruction") or ""),
                 request_id=str(payload.get("request_id") or ""),
-                who=str(payload.get("author") or who))
+                who=actor)
 
         if act == "quad_resume":
             from agent_stack.flow import quad_intervention as QI
@@ -2402,7 +2407,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 request_id=str(payload.get("request_id") or ""),
                 expected_epoch=int(payload.get("expected_epoch") or 0),
                 steer=str(payload.get("steer") or ""),
-                who=str(payload.get("author") or who))
+                who=actor)
 
         if act == "quad_escalation_resolve":
             from agent_stack.flow import quad_escalation as QE
@@ -2418,7 +2423,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 expected_rev=int(payload.get("expected_rev") or 0),
                 expected_epoch=int(payload.get("expected_epoch") or 0),
                 reason=str(payload.get("reason") or ""), evidence=evidence,
-                who=str(payload.get("author") or who))
+                who=actor)
 
         if act == "pause":
             t = store.load(name)
@@ -2493,52 +2498,43 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             iid = str(payload.get("id") or "").strip()
             if op == "resolve":
                 return HA.resolve(iid, note=str(payload.get("note") or ""),
-                                  who=who or "web")
+                                  who=actor)
             if op == "snooze":
                 try:
                     hours = min(max(int(payload.get("hours") or 168), 1), 168)
                 except (TypeError, ValueError):
                     hours = 168
-                return HA.snooze(iid, f"{hours}h", who=who or "web")
+                return HA.snooze(iid, f"{hours}h", who=actor)
             if op == "retry":
-                return HA.retry(iid, who=who or "web")
+                return HA.retry(iid, who=actor)
             return {"ok": False, "why": f"未知待人工动作：{op!r}"}
 
         if act in ("nh_resolve", "nh_snooze"):
-            # 待人工清单的处置按钮：resolved=人已处理（收据留档在行内；
-            # 供应链扫描按 sig 全表去重——标记后不重报，除非版本集合再变）；
-            # snooze=认了当前风险挂起一段（到期自动回屏）。sig 是行主键。
+            # 旧旁路已删：曾直接改 needs-human.jsonl、完全绕过审计。
+            # 现在与 nh_do 同走 flow.human_actions（sig 定位、审计先行
+            # 落哈希链），返回形状保持 {ok, sig, what} 兼容前端。
             sig = str(payload.get("sig") or "").strip()
             if not (8 <= len(sig) <= 40) or not all(
                     c in "0123456789abcdef" for c in sig):
                 return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
-            from agent_stack.ports import state as _PS
+            from agent_stack.flow import human_actions as HA
 
-            hit = {"n": 0}
-
-            def _nh_mut(rows):
-                out = []
-                for r in rows:
-                    if str(r.get("sig") or "") == sig:
-                        hit["n"] += 1
-                        if act == "nh_resolve":
-                            r["resolved"] = {
-                                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "by": who,
-                                "note": str(payload.get("note") or "")[:800]}
-                        else:
-                            hours = min(max(int(payload.get("hours") or 24), 1), 168)
-                            r["snooze_until"] = time.strftime(
-                                "%Y-%m-%d %H:%M",
-                                time.localtime(time.time() + hours * 3600))
-                    out.append(r)
-                return out
-
-            _PS.JsonState(life_dir()).update_lines("needs-human.jsonl", _nh_mut)
-            if not hit["n"]:
-                return {"ok": False, "why": f"没找到 sig={sig} 的待办行"}
-            return {"ok": True, "sig": sig,
-                    "what": "resolved" if act == "nh_resolve" else "snoozed"}
+            if act == "nh_resolve":
+                out = HA.resolve(sig, note=str(payload.get("note") or ""),
+                                 who=actor)
+                what = "resolved"
+            else:
+                try:
+                    hours = min(max(int(payload.get("hours") or 24), 1), 168)
+                except (TypeError, ValueError):
+                    hours = 24
+                out = HA.snooze(sig, f"{hours}h", who=actor)
+                what = "snoozed"
+            if not out.get("ok"):
+                return {"ok": False, "sig": sig,
+                        "why": str(out.get("why") or "处置失败")}
+            return {"ok": True, "sig": sig, "what": what,
+                    "result": out.get("result") or "ok"}
 
         if act in ("prioritize", "deprioritize"):
             # 队列调序：同优先级内提前/恢复 FIFO。只动排序不动优先级——
@@ -2560,8 +2556,10 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             if not goal:
                 return {"ok": False, "why": "目标为空"}
             r = intake.submit(goal, origin=str(payload.get("origin") or "human"),
-                              submitted_by=str(payload.get("author") or who),
-                              channel="console", store=store)
+                              submitted_by=actor,
+                              channel="console", store=store,
+                              note=(f"claimed_author:{claimed_author}"
+                                    if claimed_author else ""))
             return {"ok": True, "topic": r.topic.name, "phase": r.topic.phase,
                     "priority": r.priority, "preempted": r.preempted}
 
@@ -2589,7 +2587,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             if not name or not item:
                 return {"ok": False, "why": "审批必须指定 topic 和 item"}
             data = Outbox(store).decide(
-                name, item, approved=(act == "outbox_approve"))
+                name, item, approved=(act == "outbox_approve"), who=actor)
             return {"ok": True, "topic": name, "id": item,
                     "state": data.get("state")}
 

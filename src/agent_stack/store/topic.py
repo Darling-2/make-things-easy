@@ -19,6 +19,7 @@ v2 的 `scripts/topic.py`（761 行）拥有 `ledger.json` 与 `queue/`，被 CL
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -69,6 +70,25 @@ _WS_RESERVED = ("state", "rev")
 _ROSTER_REQUIRED = ("unit_id", "unit_kind", "required_for_join",
                     "order_key", "created_seq")
 _ROSTER_KINDS = {"topic", "workstream"}
+
+
+class CorruptStoreError(RuntimeError):
+    """账本文件存在但读不了/形状不对（fail-closed）。
+
+    与"文件不存在"严格区分：不存在可以按 default 新建；存在但坏了
+    说明账本曾经有内容，拿 default 继续等于把整份账静默抹掉。抛出时
+    原件保留不动，坏字节另存一份 ``.corrupt-<ts>-<hash>`` 隔离副本
+    （``quarantine_path``，写不进时为 None 并在消息里说明）。
+    """
+
+    def __init__(self, path: Path, reason: str,
+                 quarantine_path: Path | None = None):
+        self.path = Path(path)
+        self.quarantine_path = quarantine_path
+        msg = f"账本文件损坏，拒绝按空账继续：{self.path}（{reason}）"
+        if quarantine_path is not None:
+            msg += f"；原件保留，隔离副本：{quarantine_path}"
+        super().__init__(msg)
 
 
 class StoreConflictError(RuntimeError):
@@ -183,25 +203,80 @@ class TopicStore:
         return ws
 
     # ── 原子读写 ──────────────────────────────────────────
+    @staticmethod
+    def _quarantine_copy(path: Path, raw: bytes) -> Path | None:
+        """坏账隔离副本：同内容只留一份（hash 入名，重复读不刷屏）。
+
+        原件永不动——恢复/取证靠原件，副本只是防止有人手工"修"掉
+        原件后证据消失。写不进返回 None，调用方仍 fail-closed。
+        """
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        stamp = CLOCK.now().strftime("%Y%m%d%H%M%S")
+        dest = path.with_name(f"{path.name}.corrupt-{stamp}-{digest}")
+        try:
+            if dest.exists():
+                return dest
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
+            fsync_dir(path.parent)
+            return dest
+        except OSError:
+            # 并发隔离同一坏账：对方已写好同名副本即算成功。
+            return dest if dest.exists() else None
+
+    def _read_strict(self, path: Path, default: dict) -> dict:
+        """不存在 → default 深拷贝；存在但坏 → CorruptStoreError。
+
+        坏的口径：读不了（权限/IO/是目录）、非 UTF-8、坏 JSON、
+        JSON 顶层非 dict。绝不把坏账伪装成空账——那正是 meta 一字节
+        损坏就被下一次 set_phase 整份抹掉的事故形状。
+        """
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return copy.deepcopy(default)
+        except OSError as exc:
+            raise CorruptStoreError(
+                path, f"存在但读不了：{type(exc).__name__}: {exc}") from exc
+        try:
+            d = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise CorruptStoreError(
+                path, f"JSON 解析失败：{exc}",
+                self._quarantine_copy(path, raw)) from exc
+        if not isinstance(d, dict):
+            raise CorruptStoreError(
+                path, f"顶层必须是 dict，得到 {type(d).__name__}",
+                self._quarantine_copy(path, raw))
+        return d
+
     @contextmanager
     def _locked(self, path: Path, default: dict):
         """读—改—写，全程 flock。**锁文件与目标文件分开**：
         锁目标文件本身会让 `os.replace` 换掉 inode，后到的进程锁住的是
         一个已经不存在的 inode——它以为自己拿到了锁，其实没有。
+
+        坏账 fail-closed（见 `_read_strict`），不进临界区改写；
+        内容没真变化就不写回——幂等早返回/只读语义操作不该 churn
+        mtime，更不该在磁盘满时把"什么都没改"变成写失败。
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         lock = path.with_suffix(path.suffix + ".lock")
         with open(lock, "a+") as fh:
             FILELOCK.lock(fh)
             try:
-                try:
-                    d = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(d, dict):
-                        d = dict(default)
-                except (OSError, ValueError):
-                    d = dict(default)
+                d = self._read_strict(path, default)
+                before = copy.deepcopy(d)
                 yield d
-                self._atomic(path, d)
+                if d != before:
+                    self._atomic(path, d)
             finally:
                 FILELOCK.unlock(fh)
 
@@ -220,11 +295,8 @@ class TopicStore:
             raise
 
     def _read(self, path: Path, default: dict) -> dict:
-        try:
-            d = json.loads(path.read_text(encoding="utf-8"))
-            return d if isinstance(d, dict) else dict(default)
-        except (OSError, ValueError):
-            return dict(default)
+        """不存在 → default；存在但坏 → CorruptStoreError（不伪装空账）。"""
+        return self._read_strict(path, default)
 
     # ── topic ─────────────────────────────────────────────
     def load(self, name: str) -> Topic:
@@ -421,7 +493,9 @@ class TopicStore:
 
     # ── 功能账本（v6.24）────────────────────────────────────
     def load_feature_list(self, name: str) -> dict:
-        """读 feature-list.json；坏文件/不存在返回空账本，不抛。"""
+        """读 feature-list.json；不存在返回空账本，坏文件 fail-closed 抛
+        CorruptStoreError（旧口径"坏了当空账"会让下一次整表替换抹掉
+        全部功能状态，与 meta 同一条纪律）。"""
         d = self._read(self.dir(name) / FEATURES_FILE, {})
         if not isinstance(d, dict) or not isinstance(d.get("features"), list):
             return {"version": 1, "features": []}
@@ -717,6 +791,7 @@ def resolve_topic_name(store: "TopicStore", goal: str, name: str = "") -> str:
     raise ValueError(f"目标名 {base!r} 撞名且无法分配唯一后缀，请显式指定 name")
 
 
-__all__ = ["TopicStore", "StoreConflictError", "tag_for", "slug",
+__all__ = ["TopicStore", "StoreConflictError", "CorruptStoreError",
+           "tag_for", "slug",
            "goal_key", "resolve_topic_name", "now",
            "WORKSTREAMS_FILE", "META_FILE"]

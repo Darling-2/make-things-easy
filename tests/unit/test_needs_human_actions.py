@@ -4,7 +4,10 @@
   [A] resolve：行内打 resolved 标记（收据留档）、渲染层不再计数；
   [B] snooze：snooze_until 未到→隐藏；过期→回屏；
   [C] sig 非法/未知 → ok=False 不写账；
-  [D] sig 留在文件里（供应链扫描的全表去重不被破坏）。
+  [D] sig 留在文件里（供应链扫描的全表去重不被破坏）；
+  [G] 审计哈希链：intent 先行 + result 补行、seq 单调、篡改可检；
+  [H] 审计落不了账 → 动作拒绝执行（fail-closed），账本不变；
+  [I] payload author 自报不作身份，actor 只认认证口径。
 
 数据全部在临时 AGENT_STACK_LIFE_DIR 下，不碰真 home。
 """
@@ -78,7 +81,7 @@ class NeedsHumanActionsTest(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         rows = self._rows()
         self.assertEqual(len(rows), 1)          # 行还在（去重靠它）
-        self.assertEqual(rows[0]["resolved"]["by"], "web")
+        self.assertEqual(rows[0]["resolved"]["by"], "dashboard-token")
         self.assertIn("升级完成", rows[0]["resolved"]["note"])
         nh = CON._needs_human()
         self.assertEqual(nh["count"], 0)        # 渲染层不再计数
@@ -140,6 +143,43 @@ class NeedsHumanActionsTest(unittest.TestCase):
         nh = CON._needs_human()
         self.assertIsNone(nh["count"])
         self.assertTrue(nh["unreadable"])
+
+    # [G] 审计哈希链：intent/result、seq 单调、篡改一行 verify 报错
+    def test_g_audit_chain_intent_result_and_tamper(self):
+        from agent_stack.ports import audit as PAUDIT
+        self._write([{"sig": _sig("e"), "problem": "x"}])
+        r = CON.action({"action": "nh_resolve", "sig": _sig("e"),
+                        "author": "mallory"}, who="web")
+        self.assertTrue(r["ok"], r)
+        chain = self.life / "audit.jsonl"
+        rows = [json.loads(ln) for ln in
+                chain.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual([x["detail"]["phase"] for x in rows],
+                         ["intent", "result"])
+        self.assertEqual([x["seq"] for x in rows], [1, 2])
+        # [I] 自报 author 不作身份
+        self.assertTrue(all(x["actor"] == "dashboard-token" for x in rows))
+        self.assertEqual(self._rows()[0]["resolved"]["by"],
+                         "dashboard-token")
+        self.assertTrue(PAUDIT.verify(chain)["ok"])
+        # 篡改 result 行的 actor → 链断，verify 指出断点 seq
+        rows[1]["actor"] = "mallory"
+        chain.write_text("".join(json.dumps(x) + "\n" for x in rows),
+                         encoding="utf-8")
+        v = PAUDIT.verify(chain)
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["break_seq"], 2)
+
+    # [H] 审计先行落不了账 → 动作未执行，needs-human 账本不变
+    def test_h_audit_failure_blocks_action(self):
+        self._write([{"sig": _sig("f"), "problem": "x"}])
+        (self.life / "audit.jsonl").mkdir()  # 链账不可写
+        before = self.ledger.read_text(encoding="utf-8")
+        r = CON.action({"action": "nh_resolve", "sig": _sig("f")},
+                       who="web")
+        self.assertFalse(r["ok"], r)
+        self.assertIn("未执行", r["why"])
+        self.assertEqual(self.ledger.read_text(encoding="utf-8"), before)
 
 
 if __name__ == "__main__":

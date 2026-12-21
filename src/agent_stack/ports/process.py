@@ -17,7 +17,7 @@ import os
 import shutil
 import signal
 
-__all__ = ["alive", "terminate", "loadavg", "disk_free_mb"]
+__all__ = ["alive", "terminate", "identity", "loadavg", "disk_free_mb"]
 
 _WIN_API = None
 
@@ -79,8 +79,43 @@ def alive(pid: int) -> bool:
     return True
 
 
-def terminate(pid: int, *, force: bool = False) -> bool:
+def identity(pid: int) -> str | None:
+    """进程身份指纹：Linux 读 /proc/<pid>/stat 的 starttime（第 22 字段，
+    自开机以来的时钟滴答）——pid 会被复用，(pid, starttime) 不会。
+    记下 pid 时同时记 identity，terminate 前传回校验，防误杀复用者。
+    非 Linux / 读不到 → None（未知，不伪造）；调用方拿到 None 时
+    terminate 的身份校验降级为只看 pid，这一点在 terminate 文档明示。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0 or os.name == "nt":
+        return None
+    try:
+        raw = open(f"/proc/{pid}/stat", "rb").read().decode(
+            "utf-8", "replace")
+    except OSError:  # noqa: swallow（进程已不在或无 /proc：身份未知）
+        return None
+    # comm 字段在括号内且可含空格/括号，从最后一个 ')' 后切分：
+    # 其后字段依次是 state(3) ppid(4) ... starttime(22)，下标 19。
+    try:
+        fields = raw.rsplit(")", 1)[1].split()
+        return f"starttime:{fields[19]}"
+    except (IndexError, ValueError):  # noqa: swallow（stat 形状异常：身份未知）
+        return None
+
+
+def terminate(pid: int, *, force: bool = False,
+              expect_identity: str | None = None) -> bool:
     """要求进程退出。返回 True = 信号/终止请求已送达；False = 进程已不在。
+
+    `expect_identity`：记录 pid 时用 `identity(pid)` 取得的指纹。
+    给了就必须在发信号前复核：指纹不符 = pid 已被复用成别的进程，
+    拒绝发信号并抛 OSError（误杀无关进程比没杀掉更糟）。当前平台
+    取不到指纹（非 Linux）时校验降级为只看 pid——降级是明示的，
+    不是假装验过。没给 expect_identity 时行为与旧版一致（只看 pid），
+    新调用方应传。
 
     权限不足等其它失败抛 OSError（不伪装成"已退出"）。`force=False` 在
     POSIX 发 SIGTERM；Windows 上没有对等信号，`taskkill` 优雅关闭只对
@@ -93,6 +128,15 @@ def terminate(pid: int, *, force: bool = False) -> bool:
         return False
     if pid <= 0:
         return False
+    if expect_identity:
+        current = identity(pid)
+        if current is not None and current != expect_identity:
+            raise OSError(
+                f"拒绝终止 pid={pid}：身份指纹不符"
+                f"（期望 {expect_identity}，当前 {current}），"
+                "pid 疑已被复用")
+        if current is None and not alive(pid):
+            return False
     if os.name == "nt":
         from . import exec as _PEXEC
         argv = ["taskkill", "/PID", str(pid), "/T"]

@@ -30,7 +30,14 @@ command/args/env，agent 工具面就能发现并调用它的工具，
                        "args": ["-y",
                                 "@modelcontextprotocol/server-filesystem",
                                 "."],
-                       "env": {}, "timeout_s": 30}}}
+                       "env": {}, "timeout_s": 30,
+                       "allowed_tools": ["write_file"]}}}
+
+``allowed_tools`` 是写类工具的显式放行清单（工具面分级见
+``mcp_tools``）：默认空 = 只读，write/external/destructive 工具
+一律拒绝；列名（工具名或 ``mcp__<server>__<tool>``，``"*"`` 为
+全放行）才允许。server 子进程环境只带安全白名单 + ``env`` 声明
+的键，宿主密钥不随进程继承泄漏给第三方 server。
 
 ``enabled: false`` 的条目在 :func:`load_mcp_servers` 时跳过
 （样例默认关，免得复制样例就自动拉起外部进程）。
@@ -131,6 +138,12 @@ def _normalize(name: str, raw) -> dict:
     if not isinstance(cwd, str):
         raise McpError(f"mcp_servers.{name}.cwd 必须是字符串",
                        server=name, kind="config")
+    allowed_tools = raw.get("allowed_tools") or []
+    if not isinstance(allowed_tools, list) or not all(
+            isinstance(t, str) and t.strip() for t in allowed_tools):
+        raise McpError(
+            f"mcp_servers.{name}.allowed_tools 必须是非空字符串数组",
+            server=name, kind="config")
     return {
         "name": name,
         "command": os.path.expanduser(command.strip()),
@@ -138,7 +151,27 @@ def _normalize(name: str, raw) -> dict:
         "env": {str(k): str(v) for k, v in env.items()},
         "cwd": os.path.expanduser(cwd) if cwd else "",
         "timeout_s": timeout_s,
+        "allowed_tools": [t.strip() for t in allowed_tools],
     }
+
+
+#: server 子进程可继承的宿主环境白名单：只给运行必需的定位/语言/
+#: 临时目录项。GATEWAY_KEY、DASH_TOKEN、云厂商 key 等一律不带——
+#: server 要什么密钥，由配置 ``env`` 显式声明（声明即授权）。
+_ENV_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+    "TMPDIR", "USER", "LOGNAME",
+    # Windows 启动器（npx.cmd 等）必需项
+    "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "APPDATA",
+    "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP",
+)
+
+
+def _server_env(declared: dict) -> dict:
+    """白名单继承 + 配置声明覆盖。绝不全量 dict(os.environ)。"""
+    env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+    env.update(declared or {})
+    return env
 
 
 def load_mcp_servers(cfg: dict) -> dict:
@@ -201,8 +234,7 @@ class McpClient:
         """拉起子进程并完成 initialize 握手。失败即清理进程后抛错。"""
         if self._proc is not None:
             return self
-        env = dict(os.environ)
-        env.update(self._cfg["env"])
+        env = _server_env(self._cfg["env"])
         argv = [self._cfg["command"], *self._cfg["args"]]
         popen_kw: dict = {}
         if os.name == "nt":

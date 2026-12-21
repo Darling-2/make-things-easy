@@ -368,7 +368,8 @@ def _ensure_profile() -> Path:
     return pdir
 
 
-def _sandbox(pdir: Path, inner: list[str]) -> list[str]:
+def _sandbox(pdir: Path, inner: list[str],
+             env: dict[str, str] | None = None) -> list[str]:
     """manager 审查会话的最小可见包装（见 sandbox.wrap_overlay_session）。
 
     显式可见面只有：系统必需 + hermes 工具链闭包 + `~/.hermes` 与
@@ -385,11 +386,14 @@ def _sandbox(pdir: Path, inner: list[str]) -> list[str]:
                  if p.name != MANAGER_PROFILE]
     except OSError:  # noqa: swallow（profiles 还不存在就没有别的会话库可遮）
         pass
+    # env 是显式声明清单（模型出口密钥）：沙箱 --clearenv 后只带
+    # 安全白名单 + 声明项，宿主其它密钥不进审查会话。
     argv, note = wrap_overlay_session(
         inner, wd=STACK,
         overlay_paths=(HERMES, STACK),
         writable_paths=(pdir,),
         hide_paths=tuple(hide),
+        env=env or {},
         enabled=os.environ.get("AGENT_STACK_MANAGER_SANDBOX") != "0",
         label="manager")
     if "降级" in note or "未隔离" in note:
@@ -442,11 +446,15 @@ def _session(prompt: str, log_fn=print,
             pass
     env = {**os.environ, "AGENT_STACK_DEPTH": "1",
            "AGENT_STACK_SELF": "manager"}
+    provider_env: dict[str, str] = {}
     try:
-        env.update(LLM.providers.hermes_env())
+        provider_env = {str(k): str(v) for k, v in
+                        (LLM.providers.hermes_env() or {}).items()}
+        env.update(provider_env)
     except Exception:  # noqa: BLE001  # noqa: swallow（拿不到 provider 环境变量时用已有 env）
         pass
-    argv = _sandbox(pdir, inner)
+    # 沙箱内只声明出口密钥；wait_session 的 env 供降级裸跑路径用。
+    argv = _sandbox(pdir, inner, env=provider_env)
     t0 = time.time()
     try:
         rc, out = LIVE.wait_session(

@@ -59,6 +59,156 @@ class OutboxGuardTests(unittest.TestCase):
         self.assertEqual(self.OB.load(row["id"])["state"], "delivered")
 
 
+class CorruptLedgerAndApprovalStateTests(unittest.TestCase):
+    """状态账 fail-closed + 审批包单向状态机（可靠性批次）。"""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self._old_home = os.environ.get("AGENT_STACK_HOME")
+        os.environ["AGENT_STACK_HOME"] = str(Path(self.td.name) / "home")
+        from agent_stack.store.outbox import Outbox
+        from agent_stack.store.topic import (
+            CorruptStoreError, TopicStore, tag_for)
+        self.CorruptStoreError = CorruptStoreError
+        self.store = TopicStore(Path(self.td.name) / "topics")
+        self.store.create("t1", "目标", tag_for("human"))
+        self.box = Outbox(self.store)
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("AGENT_STACK_HOME", None)
+        else:
+            os.environ["AGENT_STACK_HOME"] = self._old_home
+        self.td.cleanup()
+
+    def _events(self):
+        p = self.store.dir("t1") / "events.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(x) for x in
+                p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_corrupt_meta_raises_quarantines_and_never_overwrites(self):
+        meta = self.store.dir("t1") / "meta.json"
+        meta.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(self.CorruptStoreError):
+            self.store.load("t1")
+        # set_phase 也不许把坏账当空账抹掉
+        with self.assertRaises(self.CorruptStoreError):
+            self.store.set_phase("t1", "running")
+        self.assertEqual(meta.read_text(encoding="utf-8"), "{not json")
+        copies = list(meta.parent.glob("meta.json.corrupt-*"))
+        self.assertEqual(len(copies), 1)  # 同内容重复读只留一份
+        self.assertEqual(copies[0].read_text(encoding="utf-8"), "{not json")
+
+    def test_non_dict_meta_raises(self):
+        meta = self.store.dir("t1") / "meta.json"
+        meta.write_text('["not", "a", "dict"]', encoding="utf-8")
+        with self.assertRaises(self.CorruptStoreError):
+            self.store.load("t1")
+        self.assertEqual(meta.read_text(encoding="utf-8"),
+                         '["not", "a", "dict"]')
+
+    def test_missing_meta_still_defaults(self):
+        # 不存在 ≠ 损坏：旧口径保留（legacy 占位，不抛）
+        t = self.store.load("never-created")
+        self.assertEqual(t.phase, "legacy")
+
+    def test_locked_no_change_does_not_rewrite(self):
+        p = self.store.dir("t1") / "meta.json"
+        before = p.read_bytes()
+        old = time.time() - 3600
+        os.utime(p, (old, old))
+        with self.store._locked(p, {}) as d:
+            _ = d.get("phase")  # 只读语义：无变化
+        self.assertEqual(p.read_bytes(), before)
+        self.assertAlmostEqual(p.stat().st_mtime, old, delta=2)
+        with self.store._locked(p, {}) as d:
+            d["phase"] = "running"  # 真变化才写
+        self.assertGreater(p.stat().st_mtime, old + 60)
+
+    def test_approval_state_machine_and_who(self):
+        action = {"to": "a@example.com", "body": "hello"}
+        row = self.box.prepare_action("t1", "联系", action,
+                                      workstream="ws1")
+        item = row["id"]
+        with self.assertRaises(ValueError):  # 未批准不可标记执行
+            self.box.mark_executed("t1", item)
+        decided = self.box.decide("t1", item, approved=True, who="alice")
+        self.assertEqual(decided["state"], "approved")
+        self.assertEqual(decided["decided_by"], "alice")
+        ev = [e for e in self._events()
+              if e.get("event") == "outbox.decided"]
+        self.assertEqual(ev[-1]["who"], "alice")
+        with self.assertRaises(ValueError):  # 重复 decide 报错，不翻转
+            self.box.decide("t1", item, approved=False, who="bob")
+        self.assertEqual(
+            self.box.approved_for("t1", "ws1", action=action)["id"], item)
+        done = self.box.mark_executed("t1", item, evidence="sent")
+        self.assertTrue(done["executed"])
+        self.assertEqual(done["evidence"], "sent")
+        # 已执行不是有效批准，不可复活、不可重复标记
+        self.assertEqual(self.box.approved_for("t1", "ws1", action=action),
+                         {})
+        with self.assertRaises(ValueError):
+            self.box.decide("t1", item, approved=True)
+        with self.assertRaises(ValueError):
+            self.box.mark_executed("t1", item)
+
+    def test_item_path_traversal_rejected(self):
+        for bad in ("../../x", "..%2f..%2fx", "zzzzzzzzzzzzzzzz", ""):
+            with self.assertRaises(ValueError):
+                self.box.mark_executed("t1", bad)
+            with self.assertRaises(ValueError):
+                self.box.decide("t1", bad, approved=True)
+
+    def test_expired_approval_not_released_and_marked(self):
+        from datetime import datetime, timedelta
+        action = {"to": "b@example.com", "body": "later"}
+        row = self.box.prepare_action("t1", "联系", action,
+                                      workstream="ws2")
+        item = row["id"]
+        self.box.decide("t1", item, approved=True, who="alice")
+        path = self.store.dir("t1") / "outbox" / f"{item}.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["decided_at"] = (datetime.now() - timedelta(days=8)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(self.box.approved_for("t1", "ws2", action=action),
+                         {})
+        after = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(after["state"], "expired")
+        self.assertTrue(after["approval_expired"])
+        self.assertTrue(any(e.get("event") == "outbox.approval_expired"
+                            for e in self._events()))
+        with self.assertRaises(ValueError):
+            self.box.mark_executed("t1", item)
+        with self.assertRaises(ValueError):
+            self.box.decide("t1", item, approved=True)
+
+    def test_rejected_is_terminal(self):
+        action = {"to": "c@example.com", "body": "no"}
+        row = self.box.prepare_action("t1", "联系", action,
+                                      workstream="ws3")
+        self.box.decide("t1", row["id"], approved=False, who="alice")
+        with self.assertRaises(ValueError):
+            self.box.decide("t1", row["id"], approved=True)
+        with self.assertRaises(ValueError):
+            self.box.mark_executed("t1", row["id"])
+        self.assertEqual(
+            self.box.rejected_for("t1", "ws3", action=action)["id"],
+            row["id"])
+
+    def test_corrupt_outbox_row_fails_closed(self):
+        out = self.store.dir("t1") / "outbox"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "0123456789abcdef.json").write_text("{broken",
+                                                  encoding="utf-8")
+        with self.assertRaises(self.CorruptStoreError):
+            self.box.approved_for("t1")
+        self.assertTrue(list(out.glob("*.corrupt-*")))
+
+
 class DrainAndManifestTests(unittest.TestCase):
     def test_legacy_drain_scan(self):
         drain = load_script("legacy_drain", "scripts/legacy-drain.py")

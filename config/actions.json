@@ -93,34 +93,10 @@
       "timeout": 120,
       "why": "清理旧 journal。只允许几个固定上限，不接受任意值。"
     },
-    "apt-install-approved": {
+    "docker-restart": {
       "cmd": [
-        "apt-get",
-        "install",
-        "-y",
-        "{pkg}"
-      ],
-      "slots": {
-        "pkg": [
-          "bubblewrap",
-          "jq",
-          "curl",
-          "python3-yaml",
-          "logrotate",
-          "rsync",
-          "sqlite3",
-          "shellcheck"
-        ]
-      },
-      "sudo": true,
-      "risk": "guarded",
-      "timeout": 300,
-      "why": "安装预先批准的基础工具。包名必须精确匹配，不接受通配。"
-    },
-    "docker-restart-approved": {
-      "cmd": [
-        "docker",
-        "restart",
+        "/usr/local/bin/priv-exec",
+        "docker-restart",
         "{container}"
       ],
       "slots": {
@@ -132,10 +108,10 @@
           "omniroute-shim"
         ]
       },
+      "sudo": true,
       "risk": "guarded",
       "timeout": 180,
-      "why": "重启本项目的容器。原来这条没有 sudo，而当前用户不在 docker 组，所以它一直执行不了（白名单写着能做、实际必然 permission denied）。sudoers 里已有这五个容器的 NOPASSWD restart。",
-      "sudo": true
+      "why": "重启本项目的容器。统一走 priv-exec（特权动作唯一入口，自带容器白名单校验与审计），不再 sudo docker 直达——直达规则绕开 priv-exec 的校验与日志，与唯一通路口径矛盾，已删除。"
     },
     "docker-update-memory": {
       "cmd": [

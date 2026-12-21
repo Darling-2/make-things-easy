@@ -137,6 +137,15 @@ def test_zero_config_discovered(tmp: Path) -> None:
 
 
 def test_fallback_and_fail_closed(tmp: Path) -> None:
+    # fallback 目标必须真可用：放假 codex 进 PATH，不依赖宿主机
+    # 装没装（Ubuntu CI 无 codex 时旧写法把未知 agent 放行）。
+    bindir = tmp / "bin-fallback"
+    bindir.mkdir(exist_ok=True)
+    fake = bindir / "codex"
+    fake.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    fake.chmod(0o755)
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{bindir}:{old_path}"
     old = _cfg(tmp, {"default": "cli",
                      "fallbacks": ["codex"],
                      "drivers": {
@@ -151,6 +160,7 @@ def test_fallback_and_fail_closed(tmp: Path) -> None:
               and d.meta["tried"][0] == "no-such-agent-xyz", str(d.meta))
     finally:
         _restore(old)
+        os.environ["PATH"] = old_path
     old = _cfg(tmp, {"default": "cli", "drivers": {}})
     try:
         try:

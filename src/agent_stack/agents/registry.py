@@ -180,8 +180,10 @@ def route(*, unit_agent: str = "", role_agent: str = "",
     tried: list[str] = []
     for name, source in chain:
         tried.append(name)
-        # 注册表为空（未发现）时不阻断：默认 cli 路径保持历史行为。
-        if not available or name in available or source == "default":
+        # 注册表为空（调用方没做发现）时不阻断：默认 cli 路径保持
+        # 历史行为。注册表非空但无一可用 ≠ 未发现：照常走链，
+        # 否则未知 agent 会被当成可用直接放行（Ubuntu CI 实测）。
+        if not registry or name in available or source == "default":
             return {"agent": name, "source": source,
                     "degraded": bool(unit_agent) and name != str(unit_agent),
                     "tried": tried}

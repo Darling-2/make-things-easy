@@ -1372,6 +1372,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._api_body(page, lambda: json.dumps(
                 CONSOLE.overview(), ensure_ascii=False).encode())
             self._send(200, body, "application/json; charset=utf-8")
+        elif page == "/api/console/cockpit":
+            # 任务驾驶舱：与 CLI `flow.py cockpit` 同一份人读投影
+            # （apps/cockpit TaskCockpit v1），前端只渲染不算状态。
+            from agent_stack.apps import cockpit as _CK
+            body = self._api_body(page, lambda: json.dumps(
+                _CK.snapshot(), ensure_ascii=False).encode())
+            self._send(200, body, "application/json; charset=utf-8")
         elif page == "/api/console/tasks_topology":
             # 每个 任务（epic/topic）一张拓扑：立项→分解→工作流全长在同一张图里，
             # 状态全部来自账本。拓扑 tab 每 5s 拉一次；读不到保持上一帧。

@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（103 个，[A14] 会核对这张表）
+### 14.1 单测清单（104 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -201,6 +201,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_cancel_queue.py` | cancel-subtree 持久队列 |
 | `test_checker_readonly.py` | 检查者复核会话只读且换人仍只读 |
 | `test_child_context_budget.py` | 子交付上下文硬预算 |
+| `test_cockpit.py` | 任务驾驶舱投影/决策卡/人话控制/错误契约/上手体检 |
 | `test_console_api.py` | 控制台数据层每个数字来自账本 |
 | `test_dashboard_bind.py` | 控制台默认回环、非回环必须配置令牌、`--once` 不启动端口 |
 | `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |

@@ -4,7 +4,7 @@
 
 ## 规模
 
-- `tests/unit/`：**103 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**104 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
 - `tests/`：**74 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -25,7 +25,7 @@
 | 运行时/存储 | `test_engine.py`、`test_slots.py`、`test_store_handoff.py`、`test_message_queue.py` | 引擎租约、槽位、预算、交接包、agent 消息 |
 | 跨平台与敏感分区 | `test_process_port.py`、`test_secrets_partition.py`、`test_platform_resources.py` | 进程原语判活/终止跨平台、密钥分区优先级/权限体检/沙箱遮罩、资源遥测 |
 | 运维/发布 | `test_daily_digest.py`、`test_due_dispatch.py`、`test_version_single_source.py`、`test_metrics.py` | 维护、树深闸、版本单一事实源、指标 |
-| 可观测/诊断 | `test_diagnostics.py`、`test_console_api.py` | 体检四态与证据、坏账本/依赖环/交付哈希、深度追踪合并、只读约束 |
+| 可观测/诊断 | `test_diagnostics.py`、`test_console_api.py`、`test_cockpit.py` | 体检四态与证据、坏账本/依赖环/交付哈希、深度追踪合并、只读约束 |
 
 ## 顶层回归
 

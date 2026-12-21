@@ -6,6 +6,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 产品与交互线（feat/product-ux）
+
+- 任务驾驶舱：新增 `apps/cockpit.py` TaskCockpit v1 统一人读投影
+  （在干什么/卡在哪/花多少/还差什么/需要你什么），CLI
+  `flow.py cockpit/watch` 与 dashboard `/api/console/cockpit` 同源；
+  needs-human 翻译成决策卡（选项/后果/不决定的默认结果）。
+- 人话控制：`flow.py pause/resume/steer` 只报任务名，内部
+  unit/pause_id/epoch 系统自解；改目标走 `pause --instruction`。
+- 错误契约：`apps/user_error.py`，用户可见错误必须带下一步命令。
+- 上手：`flow.py setup` 阻塞项快速体检，结论先行只给一条下一步；
+  README 快速开始改为先 setup 再提交，八个动词为人的入口。
+- 文档：新增 `docs/PRODUCT_UX_ZH.md` 契约与未完成项。
+
 ## [6.80.1] — 2026-12-21
 
 真实运行（免费模型经本机网关跑一个完整外部项目）后暴露并修复的主线问题：

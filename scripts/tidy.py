@@ -31,7 +31,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC  # noqa: E402  执行必须走 ExecPort
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 LIFE = HOME / "life"
 TOPICS = Path(os.environ.get("AGENT_STACK_TOPICS") or HOME / "topics")
 WORKTREES = HOME / "builder" / "worktrees"

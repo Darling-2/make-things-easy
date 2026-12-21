@@ -44,7 +44,9 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
 import priv as PRIV  # noqa: E402  特权动作唯一通路（docker 组已摘）
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 HERMES = HOME / ".hermes"
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 UNITS = HOME / ".config" / "systemd" / "user"

@@ -5,6 +5,11 @@ Entrypoints used to be discoverable only by grepping systemd units,
 bin/, scripts/ and plugins. docs/ENTRYPOINTS.md is the manifest; this
 check fails when a listed path disappears or a systemd unit references
 a script that is not in the manifest.
+
+systemd 单元模板在仓库根的 ``systemd/``（*.service/*.timer/*.path），
+ExecStart 形如 ``%h/agent-stack/scripts/autonomy.py``——所以单元侧
+按裸路径匹配，不要求反引号（旧版扫不存在的 ``deploy/`` 且只认反引号，
+交叉校验从未真正跑过）。
 """
 from __future__ import annotations
 
@@ -13,23 +18,43 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "docs" / "ENTRYPOINTS.md"
-_PATH = re.compile(r"`((?:bin|scripts|plugins|dashboard)/[^`\s]+)`")
+# manifest 里入口写在反引号里；单元文件里是裸路径。同一条路径正则，
+# manifest 侧额外要求反引号，避免正文里顺带提到的路径被当成登记。
+_PATH = r"((?:bin|scripts|plugins|dashboard)/[A-Za-z0-9_.\-/]+)"
+_MANIFEST_PATH = re.compile(r"`" + _PATH + r"`")
+# 单元侧 bin/ 只认仓库自己的 bin/agent-stack：ExecStart 里的
+# /usr/bin/python3、%h/.local/bin/hermes 不是仓库入口。
+_UNIT_PATH = re.compile(
+    r"((?:scripts|plugins|dashboard)/[A-Za-z0-9_.\-/]+|bin/agent-stack)")
+_UNIT_GLOBS = ("*.service", "*.timer", "*.path")
 
 
-def check() -> list[str]:
+def check(root: Path | None = None) -> list[str]:
+    root = Path(root) if root is not None else ROOT
     problems = []
-    text = MANIFEST.read_text(encoding="utf-8") if MANIFEST.is_file() else ""
-    listed = set(_PATH.findall(text))
+    manifest = root / "docs" / "ENTRYPOINTS.md"
+    text = manifest.read_text(encoding="utf-8") if manifest.is_file() else ""
+    listed = set(_MANIFEST_PATH.findall(text))
     if not listed:
         return ["docs/ENTRYPOINTS.md 缺失或无入口清单"]
     for rel in sorted(listed):
-        if not (ROOT / rel).exists():
+        if not (root / rel).exists():
             problems.append(f"manifest 入口不存在：{rel}")
-    for unit in sorted((ROOT / "deploy").rglob("*.service")) if (ROOT / "deploy").is_dir() else []:
-        for rel in _PATH.findall(unit.read_text(encoding="utf-8", errors="replace")):
+    unit_dir = root / "systemd"
+    if not unit_dir.is_dir():
+        problems.append("systemd/ 缺失：单元模板目录不存在，交叉校验无从跑起")
+        return problems
+    units = sorted(p for glob in _UNIT_GLOBS for p in unit_dir.glob(glob))
+    if not units:
+        problems.append("systemd/ 下无 *.service/*.timer/*.path 单元模板")
+    for unit in units:
+        body = unit.read_text(encoding="utf-8", errors="replace")
+        for rel in sorted(set(_UNIT_PATH.findall(body))):
+            rel = rel.rstrip(".")
             if rel not in listed:
                 problems.append(f"{unit.name} 引用未登记入口：{rel}")
+            elif not (root / rel).exists():
+                problems.append(f"{unit.name} 引用的入口不存在：{rel}")
     return problems
 
 

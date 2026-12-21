@@ -74,7 +74,9 @@ import liveness as LIVE  # noqa: E402  会话结束/卡死的真实状态判定�
 import manager as MGR_IO  # noqa: E402  系统级管理者（全局影响审查）
 import sandbox as SANDBOX  # noqa: E402  特权动作唯一通路（docker 组已摘）
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 HERMES = HOME / ".hermes"
 # 状态根可被 AGENT_STACK_LIFE_DIR 覆盖：测试和沙箱验证必须能写到别处。
 # 默认值不变（~/life），生产行为不受影响。

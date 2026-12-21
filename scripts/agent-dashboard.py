@@ -60,7 +60,9 @@ obs_snapshot = OBS.obs_snapshot
 obs_etag = OBS.obs_etag
 OBS_SERVICES = OBS.OBS_SERVICES
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 AUTONOMOUS = HOME / ".hermes" / "autonomous"
 QUEUE = AUTONOMOUS / "message_queue"
 TASKS = AUTONOMOUS / "tasks"
@@ -790,7 +792,7 @@ def _supervisor_delivery() -> dict:
     这时候"投递正常"这句话就不该被相信。
     """
     try:
-        f = Path.home() / "life" / "supervisor.json"
+        f = HOME / "life" / "supervisor.json"
         st = read_json(f)
         d = st.get("delivery") or {}
         age = int(time.time() - f.stat().st_mtime) if f.is_file() else None

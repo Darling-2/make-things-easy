@@ -10,6 +10,9 @@
     python3 scripts/eval_paper.py run-matrix --task <tasks.json> \
         --arms Q1 --k 5 [--budget-tokens N] [--executor live|fake] \
         [--out <runs.jsonl>]
+    python3 scripts/eval_paper.py preflight --task <tasks.json> --arm Q1 \
+        --executor live --budget-tokens N --budget-wall-s S \
+        --budget-tool-calls N [--json]   # live pilot 就绪检查（见下）
     python3 scripts/eval_paper.py collect --runs <runs.jsonl> [--base C0] [--json]
     python3 scripts/eval_paper.py power --p0 0.6 --p1 0.3 [--n 50]   # --k 同义
     python3 scripts/eval_paper.py report --runs <runs.jsonl> --outdir <dir> \
@@ -114,6 +117,28 @@ live 模式进程模型：`run` 子命令对每个 run 重开一个子进程
 并让会话子进程继承同一份 HOME——pilot 在常驻系统旁边跑也不串账。
 fake 模式同走该路径；测试另有进程内 run_one() 直调（隔离靠模块属性
 重绑+还原，语义与子进程等价）。
+
+真实 pilot 准备（preflight + equal-budget 报告口径）
+----------------------------------------------------
+`preflight`（函数 live_preflight）是 Q1 live 的确定性就绪检查，逐项
+点名、缺项 fail-closed：agent 后端可用（agents.shell.backend_status）、
+模型供应探活（pick 计划/审查模型 + gateway health 真探一次，极短补全）、
+预算参数齐全为正（tokens/wall_s/tool_calls 逐题解析，live 不接受
+"不限/靠 limits 默认"）、每题隐藏验收存在且未泄漏进 goal、token usage
+接缝可用（usage.token_mark/tokens_since_mark/tokens_known 形状自检）、
+供给 config 文件齐。executor=fake 时明确标注 mode=fake /
+live_ready=false / capability_claim=false，绝不冒充 live 就绪。
+`run`/`run-matrix`/`run_one` 的 live 路径强制先过 preflight，不过不跑
+（父进程过一遍并把结果嵌进 spec，子进程校验嵌套结果与任务/预算匹配；
+直调 run_one 无嵌套结果时自己跑一遍）。
+
+报告口径（quad_bench.equal_budget_audit 单一事实源）：collect/report
+生成前强制审计——fake/未知行混入 live、或已知 budget_tokens 同题各臂
+不一致 → 拒绝出结论（rc=2，不写产物）；capability_claim 仅当全部行
+live + 同预算（已知正数且一致）+ 隐藏验收逐行齐全时为 true，其余
+（纯 fake、预算未知、隐藏验收缺失）只出描述性汇总并逐条列
+withheld 原因。单行 capability_claim 恒 false——同预算是跨臂属性，
+只能由报告层判定。
 """
 from __future__ import annotations
 
@@ -144,6 +169,11 @@ if str(_SRC) in sys.path:
 sys.path.insert(0, str(_SRC))
 
 REPO = _SELF.parents[1]
+
+# equal-budget 报告口径的单一事实源在 quad_bench（纯 stdlib，import 轻）；
+# 本文件只复用，不另写一份判定，避免两处口径漂移。
+from agent_stack.flow.quad_bench import (  # noqa: E402
+    ReportRefusedError, equal_budget_audit, require_reportable)
 #: R8.3 供给表快照的对象（协议点名的文件）。
 RANK_FILE = "model-rank.json"
 #: R5 统计方案钉死的参数：bootstrap 10k 重采样、seed 预注册（改 seed = 改协议）。
@@ -196,6 +226,10 @@ MAST_PATTERNS = {
 
 class RetiredArmError(ValueError):
     """历史实验臂仍可汇总，但不能再启动已删除的经典执行路径。"""
+
+
+class LivePreflightError(ValueError):
+    """Q1 live preflight 未通过：缺项逐条点名，fail-closed 不启动 live run。"""
 
 
 class R0NotImplemented(NotImplementedError):
@@ -1459,6 +1493,329 @@ def harvest(store, topic_name: str, home: Path, prefixes: list[str],
     return row
 
 
+# ── Q1 live preflight（真实 pilot 就绪检查，fail-closed）──────
+
+#: live pilot 供给 config 必备文件（stage_config 整目录复制的对象子集）。
+_PREFLIGHT_CONFIG_FILES = ("limits.json", "model-rank.json",
+                           "providers.json", "models.json")
+#: Quad 会话角色（flow/roles.py::_RUNNABLE）：后端逐角色验，不只验 executor。
+_PREFLIGHT_ROLES = ("explorer", "planner", "executor", "assembler")
+
+
+def _positive_budget(value, *, integer: bool):
+    """预算值归一：正数（integer 时正整数）才算数，bool/0/负/非数 → None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    if integer:
+        return int(num) if num == int(num) else None
+    return num
+
+
+def resolve_task_budgets(task: dict, *, budget_tokens=None,
+                         budget_wall_s=None, budget_tool_calls=None) -> dict:
+    """逐题预算解析：task 自带优先，CLI 兜底；返回归一后的三元组。
+
+    任一维缺失/非正 → 该维 None（live preflight 会逐条点名拒绝；
+    fake 路径不强制，沿用旧行为）。CLI 与 task 同维冲突不在这里裁决，
+    由 live_preflight 点名——静默覆盖会让操作者以为的帽与实际帽不一致。
+    """
+    def pick(task_key, cli_value):
+        value = task.get(task_key)
+        return cli_value if value is None else value
+
+    return {
+        "tokens": _positive_budget(
+            pick("budget_tokens", budget_tokens), integer=True),
+        "wall_s": _positive_budget(
+            pick("budget_wall_s", budget_wall_s), integer=False),
+        "tool_calls": _positive_budget(
+            pick("budget_tool_calls", budget_tool_calls), integer=True),
+    }
+
+
+def _hidden_cmds(task: dict) -> list[str]:
+    raw = task.get("hidden_acceptance")
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, list):
+        return [str(c).strip() for c in raw if str(c).strip()]
+    return []
+
+
+def _default_backend_status(role: str) -> dict:
+    from agent_stack.agents.shell import backend_status
+    return backend_status(role)
+
+
+def _default_pick_model(kind: str) -> str:
+    from agent_stack import llm as LLM
+    return str(LLM.pick(kind) or "")
+
+
+def _default_probe_model(model: str) -> bool:
+    from agent_stack import llm as LLM
+    return bool(LLM.health(model))
+
+
+def _default_token_usage_seam() -> dict:
+    """token usage 接缝形状自检（不读真账、不烧额度）。
+
+    Q1 live 行的 tokens 来自 Quad root usage、成本账来自 calls.jsonl /
+    sessions 水位；接缝函数缺失或 tokens_known 口径坏掉时，pilot 跑完
+    也无法证明同预算实测成本，必须在烧额度前拦下。
+    """
+    missing = []
+    try:
+        from agent_stack.gateways.model import usage as USG
+        for name in ("token_mark", "tokens_since_mark", "tokens_known",
+                     "record"):
+            if not callable(getattr(USG, name, None)):
+                missing.append(f"usage.{name}")
+        if not missing:
+            if USG.tokens_known({"in_tok": 1, "out_tok": 1,
+                                 "token_usage_known": True}) is not True:
+                missing.append("usage.tokens_known(known 应为 True)")
+            if USG.tokens_known({"in_tok": 0, "out_tok": 0,
+                                 "token_usage_known": False}) is not False:
+                missing.append("usage.tokens_known(unknown 应为 False)")
+    except Exception as exc:  # noqa: BLE001（import 失败就是接缝不可用，点名）
+        missing.append(f"usage import: {type(exc).__name__}: {exc}")
+    try:
+        from agent_stack.agents import session as SESS
+        if not callable(getattr(SESS, "run", None)):
+            missing.append("agents.session.run")
+        from agent_stack.flow import quad_runner
+        if not callable(getattr(quad_runner, "default_context", None)):
+            missing.append("quad_runner.default_context")
+    except Exception as exc:  # noqa: BLE001（同上，点名不吞）
+        missing.append(f"session/quad import: {type(exc).__name__}: {exc}")
+    return {"ok": not missing, "missing": missing}
+
+
+def live_preflight(tasks: list[dict], *, arm: str = "Q1",
+                   executor: str = "live", budget_tokens=None,
+                   budget_wall_s=None, budget_tool_calls=None,
+                   repo_root: Path = REPO, probes: dict | None = None) -> dict:
+    """Q1 live adapter 就绪检查：确定性、逐项点名、缺项 fail-closed。
+
+    检查项（顺序固定，problems 与 checks 同序）：
+      arm / executor / tasks 形状 → 逐题预算三元组 → 逐题隐藏验收
+      （存在且未泄漏进 goal/可见验收）→ 供给 config 文件 →
+      agent 后端（backend_status 逐角色）→ 模型供应探活
+      （pick plan/review + health 真探）→ token usage 接缝。
+    executor=fake 时后端/供应/接缝三项明确标注未执行、live_ready=false
+    ——fake 只验证 harness，永远不冒充 live 就绪。
+    probes 可注入同名接缝（backend_status/pick_model/probe_model/
+    token_usage_seam）供离线测试；缺省走真实现（探活会发极短补全）。
+    返回 dict 可 JSON 序列化，可嵌进 run spec 供子进程校验复用。
+    """
+    probes = dict(probes or {})
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    fake = executor == "fake"
+    check("arm", arm == "Q1",
+          f"arm={arm}" if arm == "Q1"
+          else f"arm={arm} 不是现役 Quad 臂 Q1（live pilot 只跑 Q1）")
+    check("executor", executor in ("live", "fake"),
+          "executor=live（真供给）" if executor == "live"
+          else "executor=fake：只验证 harness/账本形状，"
+               "capability_claim=false，不是 live 就绪"
+          if fake else f"executor={executor!r} 未知（fake|live）")
+    tasks = list(tasks or [])
+    ids = [str(t.get("id") or "") for t in tasks if isinstance(t, dict)]
+    check("tasks", bool(tasks) and len(ids) == len(tasks)
+          and all(ids) and len(set(ids)) == len(ids)
+          and all(str(t.get("goal") or "").strip() for t in tasks),
+          f"{len(tasks)} 题：{','.join(ids)}" if tasks
+          else "tasks 为空")
+    # CLI 预算参数本身先验：给了就必须是正数（task 覆盖也不能掩盖误填）。
+    for label, value, integer in (
+            ("budget_tokens", budget_tokens, True),
+            ("budget_wall_s", budget_wall_s, False),
+            ("budget_tool_calls", budget_tool_calls, True)):
+        if value is not None:
+            check(f"budget_param:{label}",
+                  _positive_budget(value, integer=integer) is not None,
+                  f"{label}={value!r}")
+    budgets: dict[str, dict] = {}
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        tid = str(task.get("id") or "?")
+        resolved = resolve_task_budgets(
+            task, budget_tokens=budget_tokens, budget_wall_s=budget_wall_s,
+            budget_tool_calls=budget_tool_calls)
+        budgets[tid] = resolved
+        for dim, cli_value, task_key in (
+                ("tokens", budget_tokens, "budget_tokens"),
+                ("wall_s", budget_wall_s, "budget_wall_s"),
+                ("tool_calls", budget_tool_calls, "budget_tool_calls")):
+            if (cli_value is not None and task.get(task_key) is not None
+                    and _positive_budget(cli_value, integer=dim != "wall_s")
+                    != resolved[dim]):
+                check(f"budget_conflict:{tid}:{dim}", False,
+                      f"CLI {task_key}={cli_value!r} 与 task 自带 "
+                      f"{task.get(task_key)!r} 冲突，拒绝静默覆盖")
+            check(f"budget:{tid}:{dim}", resolved[dim] is not None,
+                  f"{tid} budget {dim}={resolved[dim]}"
+                  if resolved[dim] is not None
+                  else f"{tid} 缺正数 budget {dim}（live 不接受不限/"
+                       "靠 limits 默认，同预算无从证明）")
+        cmds = _hidden_cmds(task)
+        visible = (str(task.get("goal") or "") + "\n"
+                   + json.dumps(task.get("acceptance") or {},
+                                ensure_ascii=False))
+        leaked = [c for c in cmds if c in visible]
+        check(f"hidden_acceptance:{tid}", bool(cmds) and not leaked,
+              f"{tid} 隐藏验收 {len(cmds)} 条（不进 goal/prompt）"
+              if cmds and not leaked
+              else f"{tid} 隐藏验收缺失（hidden_acceptance 为空）"
+              if not cmds
+              else f"{tid} 隐藏验收泄漏进 goal/可见验收：{leaked[0][:80]}")
+    cfg_dir = Path(repo_root) / "config"
+    missing_cfg = [n for n in _PREFLIGHT_CONFIG_FILES
+                   if not (cfg_dir / n).is_file()]
+    check("supply_config", not missing_cfg,
+          f"config/ 供给文件齐（{','.join(_PREFLIGHT_CONFIG_FILES)}）"
+          if not missing_cfg
+          else f"config/ 缺供给文件：{','.join(missing_cfg)}")
+    supply_snapshot = (_sha256_file(cfg_dir / RANK_FILE)
+                       if (cfg_dir / RANK_FILE).is_file() else "")
+    backend: dict[str, dict] = {}
+    models: dict[str, str] = {}
+    if fake:
+        for name in ("agent_backend", "model_supply", "token_usage_seam"):
+            check(name, False,
+                  "fake 模式未执行 live 检查（不冒充 live 就绪）")
+    elif any(not c["ok"] for c in checks):
+        # 确定性检查已判死时不探活烧额度：三项如实标注未执行，
+        # 修完上项重跑 preflight 再验后端/供应/接缝。
+        for name in ("agent_backend", "model_supply", "token_usage_seam"):
+            check(name, False,
+                  "前置确定性检查未通过，未执行（修完上项后重跑 preflight）")
+    else:
+        backend_fn = probes.get("backend_status") or _default_backend_status
+        for role in _PREFLIGHT_ROLES:
+            try:
+                status = dict(backend_fn(role) or {})
+            except Exception as exc:  # noqa: BLE001（探针崩 = 后端不可用，点名）
+                status = {"ok": False, "backend": "unresolved",
+                          "why": f"backend_status 异常："
+                                 f"{type(exc).__name__}: {exc}", "hint": ""}
+            backend[role] = status
+            check(f"agent_backend:{role}", bool(status.get("ok")),
+                  f"{role} backend={status.get('backend')} "
+                  f"{status.get('why', '')}"
+                  + (f"；{status['hint']}" if status.get("hint") else ""))
+        pick_fn = probes.get("pick_model") or _default_pick_model
+        probe_fn = probes.get("probe_model") or _default_probe_model
+        probed: dict[str, bool] = {}
+        for kind in ("plan", "review"):
+            try:
+                model = str(pick_fn(kind) or "")
+            except Exception as exc:  # noqa: BLE001（选模崩 = 供应不可用，点名）
+                model = ""
+                check(f"model_supply:{kind}", False,
+                      f"pick({kind}) 异常：{type(exc).__name__}: {exc}")
+            models[kind] = model
+            if not model:
+                if not any(c["name"] == f"model_supply:{kind}"
+                           for c in checks):
+                    check(f"model_supply:{kind}", False,
+                          f"pick({kind}) 无可用模型（供应池空/全冷却）")
+                continue
+            if model not in probed:
+                try:
+                    probed[model] = bool(probe_fn(model))
+                except Exception as exc:  # noqa: BLE001（探活崩 = 不可用，点名）
+                    probed[model] = False
+                    check(f"model_probe:{model}", False,
+                          f"health({model}) 异常："
+                          f"{type(exc).__name__}: {exc}")
+            check(f"model_supply:{kind}", probed[model],
+                  f"{kind} 模型 {model} 探活"
+                  + ("通过" if probed[model] else "失败（health=false）"))
+        seam_fn = probes.get("token_usage_seam") or _default_token_usage_seam
+        try:
+            seam = seam_fn()
+        except Exception as exc:  # noqa: BLE001（接缝探针崩 = 接缝不可用）
+            seam = {"ok": False,
+                    "missing": [f"{type(exc).__name__}: {exc}"]}
+        if isinstance(seam, bool):
+            seam = {"ok": seam, "missing": [] if seam else ["injected"]}
+        check("token_usage_seam", bool(seam.get("ok")),
+              "token usage 接缝可用（token_mark/tokens_since_mark/"
+              "tokens_known/session.run/default_context）"
+              if seam.get("ok")
+              else "token usage 接缝不可用，缺："
+                   + ", ".join(str(m) for m in seam.get("missing") or []))
+    problems = [f"{c['name']}: {c['detail']}" for c in checks if not c["ok"]]
+    ok = not problems
+    return {"ok": ok, "live_ready": ok, "mode": executor,
+            "fake": fake, "arm": arm, "executor": executor,
+            "capability_claim": False,
+            "checks": checks, "problems": problems,
+            "tasks": ids, "budgets": budgets,
+            "backend": backend, "models": models,
+            "supply_snapshot": supply_snapshot}
+
+
+def require_live_preflight(tasks: list[dict], **kw) -> dict:
+    """live_preflight 的 fail-closed 形态：不过抛 LivePreflightError。"""
+    result = live_preflight(tasks, **kw)
+    if not result["ok"]:
+        raise LivePreflightError(
+            "Q1 live preflight 未通过，拒绝启动 live run（缺项逐条）：\n  - "
+            + "\n  - ".join(result["problems"]))
+    return result
+
+
+def _gate_live_spec(spec: dict, task: dict, *, budget_tokens) -> dict:
+    """run_one live 闸：嵌套 preflight 结果校验复用，否则现跑一遍。
+
+    父进程（cmd_run/run_matrix）过 preflight 后把结果嵌进 spec，子进程
+    只校验它与本格 task/预算匹配（不重复探活烧额度）；嵌套结果对不上
+    = spec 被改过或串格，fail-closed 拒绝，不静默重跑掩盖。
+    """
+    resolved = resolve_task_budgets(
+        task, budget_tokens=budget_tokens,
+        budget_wall_s=spec.get("budget_wall_s"),
+        budget_tool_calls=spec.get("budget_tool_calls"))
+    embedded = spec.get("preflight")
+    if embedded is None:
+        return require_live_preflight(
+            [task], arm="Q1", executor="live", budget_tokens=budget_tokens,
+            budget_wall_s=spec.get("budget_wall_s"),
+            budget_tool_calls=spec.get("budget_tool_calls"),
+            repo_root=Path(spec.get("repo_root") or REPO),
+            probes=spec.get("_preflight_probes"))
+    tid = str(task.get("id") or "")
+    emb_budgets = (embedded.get("budgets") or {}).get(tid) or {}
+    matches = (
+        isinstance(embedded, dict) and embedded.get("ok") is True
+        and embedded.get("mode") == "live"
+        and embedded.get("fake") is False
+        and embedded.get("capability_claim") is False
+        and tid in (embedded.get("tasks") or [])
+        and all(emb_budgets.get(dim) == resolved[dim]
+                for dim in ("tokens", "wall_s", "tool_calls")))
+    if not matches:
+        raise LivePreflightError(
+            f"嵌套 preflight 结果与本格不匹配（task={tid} "
+            f"budgets={resolved}），拒绝启动 live run；"
+            "请重新跑 preflight 后再启动")
+    return embedded
+
+
 # ── Q1 现役 Quad 臂 ───────────────────────────────────────────
 
 #: fake 会话的确定性计量（每会话固定）：只验证账本形状，不是能力证据。
@@ -1556,20 +1913,26 @@ def _hidden_acceptance(task: dict, workspace: Path) -> bool | None:
 
 def _run_one_quad(spec: dict, task: dict, *, executor: str,
                   budget_tokens, repo_root: Path, task_id: str,
-                  k: int, log) -> dict:
+                  k: int, log, preflight: dict | None = None) -> dict:
     """Q1 单 run：临时 store 提交 Quad topic → 推进 → 隐藏验收 → 账本行。
 
     同预算字段 budget{tokens, wall_s, tool_calls} 与实测 tokens/wall_s/
     tool_calls 同行入账（quad_bench 同口径）；wall/tool 帽由评测器在
     推进步边界执法（censored 如实入账），token 帽经 staged limits 进
     Topic 预算、由 Quad 硬预算闸执法。fake 行标注 mode=fake /
-    capability_claim=false，不代表真实能力。
+    capability_claim=false，不代表真实能力；live 行 capability_claim
+    同样恒 false——同预算是跨臂属性，只能由报告层审计后判定，
+    单行只带 preflight 证据与 token_usage_known 供报告层裁决。
     """
     from agent_stack.flow import intake, quad_runner
     tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-Q1-k{k}-"))
-    budget_wall = spec.get("budget_wall_s", task.get("budget_wall_s"))
-    budget_tools = spec.get("budget_tool_calls",
-                            task.get("budget_tool_calls"))
+    resolved = resolve_task_budgets(
+        task, budget_tokens=budget_tokens,
+        budget_wall_s=spec.get("budget_wall_s"),
+        budget_tool_calls=spec.get("budget_tool_calls"))
+    budget_tokens = resolved["tokens"] or budget_tokens
+    budget_wall = resolved["wall_s"]
+    budget_tools = resolved["tool_calls"]
     with run_env(tmp, executor=executor, repo_root=repo_root) as home:
         cfg_dir = home / "config"
         sha, _ = stage_config(repo_root, cfg_dir, "Q1", budget_tokens,
@@ -1642,7 +2005,21 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
             "config_sha": sha, "config_sha_post": sha_post,
             "executor": executor, "mode": executor,
             "fake": executor == "fake",
-            "capability_claim": executor != "fake",
+            "capability_claim": False,
+            "preflight": ({"ok": True, "mode": "live",
+                           "models": preflight.get("models") or {},
+                           "backend": {r: (s or {}).get("backend")
+                                       for r, s in
+                                       (preflight.get("backend")
+                                        or {}).items()},
+                           "supply_snapshot":
+                               preflight.get("supply_snapshot") or ""}
+                          if preflight else None),
+            # live 有调用却零 token = usage 没回账，实测成本未知，
+            # 报告层据此 withheld；fake 是确定性注入计量，恒已知。
+            "token_usage_known": (executor == "fake"
+                                  or in_tok + out_tok > 0
+                                  or int(usage.get("calls") or 0) == 0),
             "topic": topic_name, "phase": str(topic.phase or ""),
             "outcome": str(getattr(topic, "terminal_outcome", "") or ""),
             "root_phase": str(root.phase or ""),
@@ -1663,7 +2040,9 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
                                   if budget_wall else None),
                        "tool_calls": (int(budget_tools)
                                       if budget_tools else None)},
-            "budget_tokens": budget_tokens,
+            # 解析后的实际帽（live 经 preflight 必为正数；fake 缺省时
+            # 回落 staged limits 帽）——报告审计读这个，不读原始入参。
+            "budget_tokens": cap,
             "censored": censored, "censor_why": why,
             "infra_events": 0, "steps": steps, "defects": [],
             "model": "fake-quad" if executor == "fake" else "live",
@@ -1701,20 +2080,22 @@ def run_one(spec: dict) -> dict:
     executor = str(spec.get("executor") or "fake")
     if executor not in ("fake", "live"):
         raise ValueError(f"未知执行器 {executor!r}（fake|live）")
-    if executor == "live":
-        # pilot 才启用：真供给真额度。留在主进程跑（run 子命令会给每个
-        # run 单独开子进程），这里只负责代码路径完整性。
-        pass
     budget_tokens = spec.get("budget_tokens")
     repo_root = Path(spec.get("repo_root") or REPO)
     task_id = str(task.get("id") or f"task-{int(time.time())}")
     k = int(spec.get("k") or 0)
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731（收割日志走 stderr，stdout 只留 JSON 行）
     if arm == "Q1":
+        preflight = None
+        if executor == "live":
+            # 真额度启动前强制就绪检查（后端/供应探活/预算/隐藏验收/
+            # usage 接缝），缺项逐条点名 fail-closed，不烧任何额度。
+            preflight = _gate_live_spec(spec, task,
+                                        budget_tokens=budget_tokens)
         return _run_one_quad(spec, task, executor=executor,
                              budget_tokens=budget_tokens,
                              repo_root=repo_root, task_id=task_id, k=k,
-                             log=log)
+                             log=log, preflight=preflight)
     tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-{arm}-k{k}-"))
     with run_env(tmp, executor=executor, repo_root=repo_root) as home:
         cfg_dir = home / "config"
@@ -1828,16 +2209,29 @@ def done_keys(out: str) -> set[tuple[str, str, int]]:
 
 def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
                budget_tokens: int | None, executor: str, out: str,
-               max_steps: int = 80, one_fn=None, log=None) -> dict:
+               budget_wall_s=None, budget_tool_calls=None,
+               max_steps: int = 80, one_fn=None, log=None,
+               preflight_probes: dict | None = None) -> dict:
     """全矩阵驱动（R2×R3×R5 的 tasks×arms×k 笛卡尔积）。
 
     · 断点续跑：out 已有的 (task,arm,k) 格跳过——只补没跑过的格。
     · 失败隔离：每格独立执行（缺省子进程；one_fn 可注入供测试/进程内
       直跑），一格崩不炸矩阵，崩格记缺（R6：失败不重跑）。
     · 进度逐格到 stderr，结束打汇总（返回 dict 供 CLI 打印与测试断言）。
+    · executor=live 时先整矩阵 preflight（不过一格不跑），结果嵌进
+      每格 spec 供子进程校验，不逐格重复探活。
     """
     for arm in arms:
         arm_intake_cutover(arm)
+    preflight = None
+    if executor == "live":
+        if list(arms) != ["Q1"]:
+            raise LivePreflightError(
+                f"live pilot 只跑现役 Quad 臂 Q1，arms={arms} 拒绝启动")
+        preflight = require_live_preflight(
+            tasks, arm="Q1", executor="live", budget_tokens=budget_tokens,
+            budget_wall_s=budget_wall_s,
+            budget_tool_calls=budget_tool_calls, probes=preflight_probes)
     if one_fn is None:
         one_fn = _run_one_subprocess
     if log is None:
@@ -1864,8 +2258,12 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
             log(f"[{idx}/{total}] {task_id}/{arm}/k{i} ↷ 已完成（断点续跑跳过）")
             continue
         spec = {"task": task, "arm": arm, "k": i, "budget_tokens": cap,
+                "budget_wall_s": budget_wall_s,
+                "budget_tool_calls": budget_tool_calls,
                 "executor": executor, "repo_root": str(REPO),
                 "max_steps": max_steps}
+        if preflight is not None:
+            spec["preflight"] = preflight
         try:
             res = one_fn(spec)
             if isinstance(res, tuple):    # _run_one_subprocess 的 (ok, row, rc)
@@ -1926,6 +2324,34 @@ def _run_one_child(spec_path: str) -> int:
     return 0
 
 
+def cmd_preflight(a) -> int:
+    """Q1 live 就绪检查 CLI：逐项打印，缺项点名，rc=0 就绪 / rc=2 未就绪。
+
+    executor=fake 明确标注 mode=fake、live_ready=false、rc=2——
+    它证明的是"这不是 live"，不是就绪。
+    """
+    tasks = load_tasks(a.task)
+    result = live_preflight(
+        tasks, arm=a.arm, executor=a.executor,
+        budget_tokens=a.budget_tokens, budget_wall_s=a.budget_wall_s,
+        budget_tool_calls=a.budget_tool_calls)
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+    else:
+        print(f"paper-eval preflight：arm={a.arm} executor={a.executor} "
+              f"mode={result['mode']} live_ready={result['live_ready']} "
+              f"capability_claim=false")
+        for c in result["checks"]:
+            print(f"  {'✓' if c['ok'] else '✗'} {c['name']}: {c['detail']}")
+        if result["ok"]:
+            print("结论：live pilot 就绪（仍须同预算矩阵 + 隐藏验收齐全"
+                  "的报告才可 capability_claim=true）")
+        else:
+            print(f"结论：未就绪，{len(result['problems'])} 项缺失"
+                  "（见上 ✗ 逐条），拒绝启动 live run")
+    return 0 if result["ok"] else 2
+
+
 def cmd_run(a) -> int:
     # 臂先过 R2 映射：退役臂/R0 在父进程 fail-fast（不开任何子进程）。
     if a.arm not in ARMS:
@@ -1934,6 +2360,13 @@ def cmd_run(a) -> int:
     arm_intake_cutover(a.arm)
     tasks = load_tasks(a.task)
     budget = a.budget_tokens
+    preflight = None
+    if a.executor == "live":
+        # 父进程先整批 preflight，不过一格不开子进程、不烧额度。
+        preflight = require_live_preflight(
+            tasks, arm=a.arm, executor="live", budget_tokens=budget,
+            budget_wall_s=a.budget_wall_s,
+            budget_tool_calls=a.budget_tool_calls)
     rows_out = Path(a.out).expanduser()
     print(f"paper-eval run：arm={a.arm} executor={a.executor} k={a.k} "
           f"tasks={len(tasks)} out={rows_out}", file=sys.stderr)
@@ -1943,7 +2376,11 @@ def cmd_run(a) -> int:
             cap = int(tb) if tb is not None else budget
             spec = {"task": task, "arm": a.arm, "k": i,
                     "budget_tokens": cap, "executor": a.executor,
+                    "budget_wall_s": a.budget_wall_s,
+                    "budget_tool_calls": a.budget_tool_calls,
                     "repo_root": str(REPO)}
+            if preflight is not None:
+                spec["preflight"] = preflight
             ok, row, rc = _run_one_subprocess(spec)
             if not ok:
                 print(f"  ✗ {task['id']} k={i}：子进程 rc={rc}"
@@ -1971,6 +2408,8 @@ def cmd_run_matrix(a) -> int:
         arm_intake_cutover(arm)   # 退役臂/R0 → main 统一解释，rc=2
     tasks = load_tasks(a.task)
     s = run_matrix(tasks, arms, a.k, budget_tokens=a.budget_tokens,
+                   budget_wall_s=a.budget_wall_s,
+                   budget_tool_calls=a.budget_tool_calls,
                    executor=a.executor, out=a.out)
     # 有格失败 → rc=1 让 pilot/CI 看见（驱动本身成功不代表矩阵完整）。
     return 1 if s["failed"] else 0
@@ -1983,9 +2422,20 @@ def build_report(rows: list[dict], base: str, k: int) -> dict:
 
     R5 纪律落点：permutation（p 值）只算主指标 escaped；first_pass 等
     次指标只给效应量（Cohen's d + bootstrap CI），不做 p 值声明。
+    equal-budget 口径落点：生成前强制审计（quad_bench 单一事实源）——
+    fake/未知混入 live 或已知 budget_tokens 同题各臂不一致 →
+    ReportRefusedError 拒绝出结论；capability_claim 仅 live+同预算+
+    隐藏验收齐全才 true，余者描述性汇总 + withheld 原因逐条带出，
+    数字与口径标注不分离传播。
     """
+    audit = require_reportable(rows)
     return {
         "n": len(rows),
+        "mode": audit["mode"],
+        "fake": audit["mode"] == "fake",
+        "capability_claim": audit["capability_claim"],
+        "conclusion_allowed": audit["conclusion_allowed"],
+        "equal_budget": audit,
         "base": base,
         "k": int(k),
         "arms": {arm: arm_metrics([r for r in rows
@@ -2018,6 +2468,13 @@ def cmd_collect(a) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=1))
         return 0
     print(f"paper-eval collect：{len(rows)} runs（{a.runs}）")
+    audit = report["equal_budget"]
+    print(f"口径：mode={report['mode']} "
+          f"capability_claim={str(report['capability_claim']).lower()} "
+          f"equal_budget={str(audit['equal_budget']).lower()} "
+          f"hidden_complete={str(audit['hidden_complete']).lower()}")
+    for reason in audit["withheld_reasons"]:
+        print(f"  ⚠ 结论 withheld：{reason}")
     print(f"{'臂':4s} {'n':>3s} {'交付':>4s} {'cens':>4s} {'first_pass':>16s} "
           f"{'逃逸率':>16s} {'tok均值':>10s} {'tok中位':>10s} {'cache':>9s} "
           f"{'calls':>7s}")
@@ -2106,12 +2563,26 @@ def main_table_tex(rep: dict) -> str:
             f"{_fmt_num(m.get('tok_all_mean'))} & "
             f"{_fmt_num(m.get('tok_all_median'))} & "
             f"{_fmt_num(pk, 3)} \\\\")
+    audit = rep.get("equal_budget") or {}
+    claim = bool(rep.get("capability_claim"))
+    # caption 不许比证据强：只有 live+同预算+隐藏验收齐全才配叫
+    # Equal-budget comparison；fake/证据不齐明确写 descriptive。
+    caption = ("Equal-budget comparison across orchestration arms "
+               if claim else
+               "Descriptive comparison across orchestration arms "
+               "(capability claim withheld; see summary.json) ")
     head = (
         "% paper-eval report 主表（booktabs；scripts/eval_paper.py report 生成）。\n"
         f"% 数据 = runs.jsonl 的 {rep.get('n', 0)} runs；除 pass$^k$ 外均为百分比口径（×100）。\n"
         "% 统计：Wilson 95% CI；逃逸率分母 = 交付数；配对检验/效应量见 summary.json。\n"
-        "\\begin{table}[t]\n\\centering\n"
-        "\\caption{Equal-budget comparison across orchestration arms "
+        f"% 口径：mode={rep.get('mode', 'unknown')} "
+        f"capability_claim={str(claim).lower()} "
+        f"equal_budget={str(bool(audit.get('equal_budget'))).lower()} "
+        f"hidden_complete={str(bool(audit.get('hidden_complete'))).lower()}\n"
+        + "".join(f"% 结论 withheld：{r}\n"
+                  for r in audit.get("withheld_reasons") or [])
+        + "\\begin{table}[t]\n\\centering\n"
+        f"\\caption{{{caption}"
         f"(runs={rep.get('n', 0)}, k={k}).}}\n"
         "\\label{tab:paper-eval-main}\n\\small\n"
         "\\begin{tabular}{lrrrrrr}\n\\toprule\n"
@@ -2298,6 +2769,20 @@ def _annotate_check(csv_path: str) -> int:
     return 0
 
 
+def _add_budget_args(parser) -> None:
+    """同预算三元组 CLI 参数（run/run-matrix/preflight 共用同一口径）。"""
+    parser.add_argument("--budget-tokens", type=int, default=None,
+                        help="每 run token 帽（R6；live 必须为正数，"
+                             "fake 缺省取 staged limits 的 "
+                             "unit.topic_max_tokens）")
+    parser.add_argument("--budget-wall-s", type=float, default=None,
+                        help="每 run wall 秒帽（live 必须为正数；"
+                             "task 自带 budget_wall_s 优先，冲突拒绝）")
+    parser.add_argument("--budget-tool-calls", type=int, default=None,
+                        help="每 run tool_calls 帽（live 必须为正数；"
+                             "task 自带 budget_tool_calls 优先，冲突拒绝）")
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="eval_paper",
@@ -2313,11 +2798,22 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pr.add_argument("--executor", default="fake", choices=["fake", "live"],
                     help="fake=剧本离线（默认，测试/CI）；live=真供给真额度"
                          "（**pilot 才启用**，会烧真额度）")
-    pr.add_argument("--budget-tokens", type=int, default=None,
-                    help="该臂每 run token 帽（R6；缺省取 staged limits 的 "
-                         "unit.topic_max_tokens，0=不限）")
+    _add_budget_args(pr)
     pr.add_argument("--out", default=DEFAULT_OUT,
                     help="runs.jsonl（只追加；默认 ~/life/eval/paper/runs.jsonl）")
+    ppf = sub.add_parser(
+        "preflight",
+        help="Q1 live pilot 就绪检查（后端/供应探活/预算/隐藏验收/"
+             "usage 接缝，缺项逐条点名 fail-closed；fake 明确标注非就绪）")
+    ppf.add_argument("--task", required=True, help="tasks.json 路径")
+    ppf.add_argument("--arm", default="Q1", help="只支持现役 Quad 臂 Q1")
+    ppf.add_argument("--executor", default="live",
+                     choices=["fake", "live"],
+                     help="live=真就绪检查（含模型探活）；"
+                          "fake=明确标注 mode=fake 非 live 就绪")
+    _add_budget_args(ppf)
+    ppf.add_argument("--json", action="store_true",
+                     help="只输出机器可读 JSON")
     pc = sub.add_parser("collect", help="指标汇总（stdout 表 + --json 机器可读）")
     pc.add_argument("--runs", required=True, help="runs.jsonl 路径")
     pc.add_argument("--base", default="C0", help="配对差的基准臂（默认 C0）")
@@ -2334,9 +2830,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pm.add_argument("--executor", default="fake", choices=["fake", "live"],
                     help="fake=剧本离线（默认，测试/CI）；live=真供给真额度"
                          "（**pilot 才启用**，会烧真额度）")
-    pm.add_argument("--budget-tokens", type=int, default=None,
-                    help="每 run token 帽（R6；缺省取 staged limits 的 "
-                         "unit.topic_max_tokens，0=不限）")
+    _add_budget_args(pm)
     pm.add_argument("--out", default=DEFAULT_OUT,
                     help="runs.jsonl（只追加；默认 ~/life/eval/paper/runs.jsonl）")
     ppow = sub.add_parser("power",
@@ -2369,6 +2863,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.run_one_spec:
             return _run_one_child(a.run_one_spec)
+        if a.cmd == "preflight":
+            return cmd_preflight(a)
         if a.cmd == "run":
             return cmd_run(a)
         if a.cmd == "run-matrix":
@@ -2381,6 +2877,9 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_report(a)
         if a.cmd == "annotate":
             return cmd_annotate(a)
+    except (LivePreflightError, ReportRefusedError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except RetiredArmError as exc:
         print(f"经典实验臂已退役：{exc}", file=sys.stderr)
         return 2

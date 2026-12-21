@@ -24,7 +24,7 @@ self-monitor 的设计是"健康即静默"：不吵人。但这留下一个盲�
 
 用法
 ----
-    daily_digest.py            # 拼摘要并发送（cron 08:30）
+    daily_digest.py            # 拼摘要并发送（systemd agent-daily-digest.timer 每日 08:30）
     daily_digest.py --print    # 只打印不发送（调试）
 """
 from __future__ import annotations

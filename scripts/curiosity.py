@@ -47,7 +47,9 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life
 from agent_stack.core import token_budget as _TB
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 TOPICS = HOME / "topics"
 LIFE = HOME / "life"

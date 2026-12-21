@@ -60,6 +60,9 @@ from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（�
 from agent_stack.runtime import shutdown as SHUTDOWN  # 进程级停止旗（v2/v3 同一面）
 
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+from agent_stack.runtime.paths import home as _paths_home
+from agent_stack.runtime.paths import life_dir as _life_dir
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 
 AUTONOMOUS = _hermes_dir() / "autonomous"
 sys.path.insert(0, str(AUTONOMOUS))
@@ -78,7 +81,7 @@ except Exception as exc:  # noqa: BLE001
     print(f"✗ 无法导入 agent_communication: {exc}", file=sys.stderr)
     sys.exit(1)
 
-HERMES = os.environ.get("HERMES_BIN", str(Path.home() / ".local" / "bin" / "hermes"))
+HERMES = os.environ.get("HERMES_BIN", str(_paths_home() / ".local" / "bin" / "hermes"))
 STACK = Path(__file__).resolve().parent.parent
 LOG = AUTONOMOUS / "logs" / "agent-bridge.log"
 LOCK = AUTONOMOUS / "logs" / "agent-bridge.lock"
@@ -209,7 +212,7 @@ QUEUE = AUTONOMOUS / "message_queue"
 
 # Topic 队列（第 2 步）：~/topics/<t>/queue/<role>/*.json
 # 与旧队列**并存**：旧路径照旧处理，topic 队列额外处理一遍。
-TOPICS = Path.home() / "topics"
+TOPICS = _topics_dir()
 # **只用于"还没记下 pid 就崩了"的兜底**，不是死活判据。
 # 正常路径写进了 `worker_pid`：进程活着就一直等，死了立刻回收。
 STALE_PROCESSING_S = int(os.environ.get("BRIDGE_STALE_PROCESSING_S", "900"))
@@ -494,7 +497,7 @@ def profile_for(agent: str) -> str:
     `capabilities.role_toolsets` 按角色显式给到命令行，未知角色不降级。
     丢的是"这个会话被怎么配置"，所以落到一个真实、被同步的 profile 上。
     """
-    profiles = Path.home() / ".hermes" / "profiles"
+    profiles = _hermes_dir() / "profiles"
     p = profiles / agent
     if p.is_dir():
         return agent
@@ -648,7 +651,7 @@ def session_lock(name: str):
     拿不到锁就等（最多 timeout 秒），等不到返回 None 由调用方决定跳过。
     """
     import time as _t
-    lockdir = Path.home() / ".hermes" / "state" / "session-locks"
+    lockdir = _hermes_dir() / "state" / "session-locks"
     try:
         lockdir.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -1265,7 +1268,7 @@ def main() -> int:
     #    （`--max 3` × 每条 10 分钟），这期间 `systemctl stop`、关机、
     #    `TimeoutStartSec` 都会送信号进来，而 `KillMode=control-group`
     #    会连它刚起的 hermes 一起杀。不接信号就等于"收工时还认领下一条"。
-    _halt = Path.home() / "life" / "HALTED"
+    _halt = _life_dir() / "HALTED"
     SHUTDOWN.install_check(lambda: _halt.exists())
     for _sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(_sig, lambda s, _f: SHUTDOWN.request(f"收到信号 {s}"))

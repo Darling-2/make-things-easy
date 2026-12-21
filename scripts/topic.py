@@ -58,7 +58,9 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（跨平台）
 from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402  默认拒绝最小可见沙箱
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 ROOT = HOME / "topics"
 IDLE = "_idle"
 LEGACY_QUEUE = HOME / ".hermes" / "autonomous" / "message_queue"

@@ -148,7 +148,8 @@ def _check(root: Path) -> tuple[list[dict], int, int]:
         cand = [(os.environ.get("HERMES_BIN") or "").strip(),
                 bin_override,
                 shutil.which("hermes") or "",
-                str(Path.home() / ".local" / "bin" / "hermes")]
+                str(Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
+                / ".local" / "bin" / "hermes")]
         found = next((c for c in cand if c and Path(c).exists()), "")
         if found:
             ok(f"hermes 引擎在位：{found}")

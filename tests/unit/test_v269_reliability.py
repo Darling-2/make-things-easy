@@ -79,6 +79,52 @@ class DrainAndManifestTests(unittest.TestCase):
         check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
         self.assertEqual(check.check(), [])
 
+    def _entrypoint_fixture(self, root, manifest_rows, units):
+        (root / "docs").mkdir(parents=True)
+        (root / "scripts").mkdir()
+        (root / "scripts" / "ok.py").write_text("", encoding="utf-8")
+        (root / "docs" / "ENTRYPOINTS.md").write_text(
+            "\n".join(f"| `{r}` | x |" for r in manifest_rows),
+            encoding="utf-8")
+        if units is not None:
+            (root / "systemd").mkdir()
+            for name, body in units.items():
+                (root / "systemd" / name).write_text(body, encoding="utf-8")
+
+    def test_entrypoint_check_negative_unregistered_unit_script(self):
+        # 负向：单元引用未登记脚本必须红（旧版扫 deploy/ 永远绿）。
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(
+                root, ["scripts/ok.py"],
+                {"a.service": "ExecStart=/usr/bin/python3 "
+                              "%h/agent-stack/scripts/ghost.py\n"})
+            problems = check.check(root)
+            self.assertTrue(any("未登记" in p and "ghost.py" in p
+                                for p in problems), problems)
+
+    def test_entrypoint_check_negative_missing_listed_and_no_systemd(self):
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(root, ["scripts/ok.py", "scripts/gone.py"],
+                                     None)
+            problems = check.check(root)
+            self.assertTrue(any("gone.py" in p for p in problems), problems)
+            self.assertTrue(any("systemd/" in p for p in problems), problems)
+
+    def test_entrypoint_check_positive_fixture(self):
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(
+                root, ["scripts/ok.py"],
+                {"a.service": "ExecStart=/usr/bin/python3 "
+                              "%h/agent-stack/scripts/ok.py\n",
+                 "a.timer": "[Timer]\nOnCalendar=daily\n"})
+            self.assertEqual(check.check(root), [])
+
     def test_model_provenance_check(self):
         prov = load_script("model_provenance", "scripts/model-provenance.py")
         self.assertEqual(prov.main(["--check"]), 0)

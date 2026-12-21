@@ -30,7 +30,9 @@ from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实�
 from agent_stack.ports import state as PSTATE    # noqa: E402  唯一状态实现
 from agent_stack.ops import engine as EN         # noqa: E402  谁在开车，唯一判定处
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 LIFE = HOME / "life"
 TOPICS = HOME / "topics"
 REPORTS = LIFE / "reports"

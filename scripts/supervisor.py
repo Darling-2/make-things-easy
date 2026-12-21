@@ -52,7 +52,9 @@ from agent_stack.ports import process as PPROC  # 跨平台判活/终止/磁盘
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
 from agent_stack.ops import engine as EN  # 该看着哪个推进器（唯一事实源）
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 LIFE = HOME / "life"
 EVENTS = LIFE / "events"

@@ -28,7 +28,9 @@ import errno
 import os
 from pathlib import Path
 
-FIFO = Path.home() / "life" / "wake"
+FIFO = (Path(os.environ.get("AGENT_STACK_LIFE_DIR")
+             or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+                 .expanduser() / "life")) / "wake")
 
 
 def ensure() -> Path:

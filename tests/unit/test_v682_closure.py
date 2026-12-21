@@ -7,6 +7,7 @@
   [D] limits digest 旋钮已删（无消费点不留会撒谎的旋钮）
   [E] dashboard op 全有入口、死 op 已删
   [F] token 用量接缝：网关 usage → 收集器 → Quad 预算结算
+  [G] scripts 无裸 Path.home()：个人目录认 AGENT_STACK_HOME
 """
 from __future__ import annotations
 
@@ -224,6 +225,72 @@ class V682Closure(unittest.TestCase):
         self.assertTrue(settle)
         self.assertEqual(settle[-1]["actual_tokens"], 1500)
         self.assertIs(settle[-1]["usage_known"], False)
+
+    # [G] scripts 路径冻结收尾：裸 Path.home() 不认 AGENT_STACK_HOME，
+    # 隔离环境会读/写真 ~/life、~/.hermes、~/topics。只许作
+    # AGENT_STACK_HOME 的兜底出现（runtime.paths.home 同口径），
+    # 或走 runtime.paths 推导。豁免：eval_paper/react_baseline/
+    # self_evolve/daily_digest 由各自批次负责（daily_digest 的
+    # 异地日志默认落真 ~/.hermes 是既有语义）。
+    def test_g_scripts_no_bare_path_home(self):
+        import ast
+        exempt = {"eval_paper.py", "react_baseline.py",
+                  "self_evolve.py", "daily_digest.py"}
+        bad = []
+        for f in sorted((ROOT / "scripts").glob("*.py")):
+            if f.name in exempt:
+                continue
+            tree = ast.parse(f.read_text(encoding="utf-8"))
+            parents = {c: n for n in ast.walk(tree)
+                       for c in ast.iter_child_nodes(n)}
+            for n in ast.walk(tree):
+                if not (isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Attribute)
+                        and n.func.attr == "home"
+                        and isinstance(n.func.value, ast.Name)
+                        and n.func.value.id == "Path"):
+                    continue
+                # 合法形状：Path(os.environ.get("AGENT_STACK_HOME")
+                # or Path.home())——向上找 Or 且含该 env 读取
+                ok, cur = False, n
+                while cur in parents:
+                    cur = parents[cur]
+                    if isinstance(cur, ast.BoolOp) and isinstance(
+                            cur.op, ast.Or) and any(
+                            isinstance(x, ast.Constant)
+                            and x.value == "AGENT_STACK_HOME"
+                            for x in ast.walk(cur)):
+                        ok = True
+                        break
+                    if isinstance(cur, (ast.Assign, ast.FunctionDef)):
+                        break
+                if not ok:
+                    bad.append(f"{f.name}:{n.lineno}")
+        self.assertEqual(bad, [])
+
+        # 行为：隔离 env 下独立脚本的 HOME/FIFO/MARKER 落隔离根
+        import subprocess
+        code = (
+            "import importlib.util, pathlib, sys\n"
+            "def load(name, path):\n"
+            "    spec = importlib.util.spec_from_file_location(name, path)\n"
+            "    m = importlib.util.module_from_spec(spec)\n"
+            "    spec.loader.exec_module(m); return m\n"
+            f"fit = load('fitness', {str(ROOT / 'scripts' / 'fitness.py')!r})\n"
+            f"wake = load('wake', {str(ROOT / 'scripts' / 'wake.py')!r})\n"
+            f"ua = load('ua', {str(ROOT / 'scripts' / 'user-activity.py')!r})\n"
+            "print(fit.HOME); print(wake.FIFO); print(ua.MARKER)\n")
+        env = {**os.environ, "AGENT_STACK_HOME": str(self.home)}
+        env.pop("AGENT_STACK_LIFE_DIR", None)
+        out = subprocess.run([sys.executable, "-c", code], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.strip().splitlines()
+        self.assertEqual(lines[0], str(self.home))
+        self.assertEqual(lines[1], str(self.home / "life" / "wake"))
+        self.assertEqual(
+            lines[2],
+            str(self.home / ".hermes" / "state" / "user-active.json"))
 
 
 if __name__ == "__main__":

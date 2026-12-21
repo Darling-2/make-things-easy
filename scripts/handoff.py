@@ -48,7 +48,9 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sandbox as SANDBOX  # noqa: E402  模型命令的执行边界
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 ROOT = HOME / ".hermes" / "state" / "handoffs"
 MAX_HANDOFFS = 5
 VERSION = 1

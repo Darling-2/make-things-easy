@@ -23,11 +23,12 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
 
-HOME = Path.home()
+HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 HERMES = HOME / ".hermes"
 
 TIMEOUT = 4.0          # 秒。库被写锁时宁可放弃，不要拖住主循环

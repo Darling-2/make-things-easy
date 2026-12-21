@@ -127,7 +127,9 @@ from agent_stack.ports import process as PPROC  # noqa: E402  跨平台负载读
 from agent_stack.ports import state as PSTATE  # noqa: E402  唯一状态读写实现
 from agent_stack.runtime import shutdown as SHUTDOWN  # noqa: E402  进程级停止旗
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or _REPO)
 HERMES = HOME / ".hermes"
 TOPICS = HOME / "topics"

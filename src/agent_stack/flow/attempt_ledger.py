@@ -9,10 +9,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 SCHEMA = "attempt_ledger_v1"
 _FIELDS = (
+    "ts",
     "arm", "unit_id", "parent_id", "task_id", "kind", "phase", "gate",
     "model", "model_family", "difficulty", "fresh_session", "shape",
     "execution_mode", "calls", "tokens_in", "tokens_out", "wall_s",
@@ -35,6 +37,9 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
         topic = Path(topic_dir)
         topic.mkdir(parents=True, exist_ok=True)
         clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
+        # 时间戳是校准做"调阈前/后"窗口对比的前提；旧行没有 ts
+        # 按基线处理，不伪造。
+        clean.setdefault("ts", int(time.time()))
         clean["schema"] = SCHEMA
         spec = row.get("spec")
         if spec is not None:

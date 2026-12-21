@@ -284,6 +284,25 @@ class Manager(Agent):
             self._save_last(rep, fast_raw, fast_model)
             return rep
 
+        # 无 agent 预检：快速路径已失败且本机没有任何可用后端
+        # （无 Hermes/CLI、无 http/api/mailbox 配置）时，工具会话
+        # 只会两次撞满超时。明确降级返回 unknown，确定性内部
+        # 指标提案照常产出——自主线不该在无 agent 的设备上假死。
+        try:
+            from agent_stack.agents.shell import backend_status
+            backend = backend_status("manager")
+        except Exception:  # noqa: BLE001  # noqa: swallow（预检本身失败不挡原路径）
+            backend = {"ok": True}
+        if not backend.get("ok"):
+            log(f"  ! 管理者无可用 agent 后端，确定性降级："
+                f"{backend.get('why')}（{backend.get('hint')}）")
+            rep = {"verdict": "unknown", "problems": [], "proposals": [],
+                   "observations": [f"无可用 agent：{backend.get('why')}"],
+                   "parse_error": "no-agent-backend", "degraded": True,
+                   "_raw": fast_raw, "_model": fast_model}
+            self._save_last(rep, fast_raw, fast_model)
+            return rep
+
         fb = ""
         rep = {"verdict": "unknown", "problems": [], "proposals": [],
                "observations": []}

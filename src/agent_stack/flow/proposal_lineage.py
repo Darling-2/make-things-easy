@@ -26,12 +26,16 @@ LEDGER_NAME = "lineage.jsonl"
 
 
 def _life_dir() -> Path:
-    """life 根目录。与 flow/autonomy._life 同一契约（env 可覆盖）；
-    惰性导入避免顶层循环依赖，拿不到就按同一 env 契约兜底。"""
+    """life 根目录：与全系统同一事实源 runtime.paths.life_dir。
+
+    此前这里 import 不存在的 autonomy._life，永远走兜底分支
+    （env 或 ~/life），与 life_dir() 的 home 推导不一致时会把
+    血统账写到另一个目录——账在、但没人读得到。
+    """
     try:
-        from agent_stack.flow.autonomy import _life as _aut_life
-        return _aut_life()
-    except Exception:  # noqa: swallow（主定义不可达时按同一 env 契约兜底：血统账少个路径不算失败）
+        from agent_stack.runtime.paths import life_dir
+        return life_dir()
+    except Exception:  # noqa: swallow（路径层不可达时按 env 契约兜底）
         return Path(os.environ.get("AGENT_STACK_LIFE_DIR")
                     or (Path.home() / "life"))
 

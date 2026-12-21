@@ -36,12 +36,52 @@ def main(argv: list[str] | None = None) -> int:
                     help="忽略空闲/节流（排障用；会真的起会话）")
     ap.add_argument("--status", action="store_true", help="打印状态")
     ap.add_argument("--loop", action="store_true", help="常驻循环")
+    ap.add_argument("--evolution", action="store_true",
+                    help="进化账本一页：状态计数/待选评分/战绩/最近结局")
+    ap.add_argument("--calibration", action="store_true",
+                    help="校准阈值状态：当前值/调后评估/历史")
+    ap.add_argument("--calibration-rollback", action="store_true",
+                    help="校准阈值回滚一步（留痕）")
+    ap.add_argument("--reconcile", action="store_true",
+                    help="进化对账：已立项提案的 topic 结局回写账本")
     ap.add_argument("--interval", type=int, default=60,
                     help="常驻模式下多久问一次（秒）")
     ap.add_argument("--json", action="store_true", help="机器可读输出")
     args = ap.parse_args(argv)
 
     from agent_stack.flow import autonomy as A
+
+    if args.evolution:
+        from agent_stack.flow import evolution as EV
+        s = EV.summary()
+        if args.json:
+            print(json.dumps(s, ensure_ascii=False, indent=1))
+        else:
+            print(f"进化账本：共 {s['total']} 条提案 {s['counts']}")
+            print("待选（按评分）：")
+            for p in s["pending_top"]:
+                flag = " [需人批]" if p["needs_human"] else ""
+                print(f"  {p['score']:+.2f} [{p['source']}/{p['theme']}]"
+                      f" {p['problem']}{flag}")
+                print(f"        {p['why']}")
+            print(f"战绩：{json.dumps(s['track_record'], ensure_ascii=False)}")
+            print("最近结局：")
+            for p in s["recent_outcomes"]:
+                print(f"  {p['state']} {p['topic']} {p['problem']}")
+        return 0
+
+    if args.calibration or args.calibration_rollback:
+        from agent_stack.flow import calibration as CAL
+        out = (CAL.rollback() if args.calibration_rollback
+               else CAL.status())
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+
+    if args.reconcile:
+        from agent_stack.store.topic import TopicStore
+        out = A.reconcile_evolution(TopicStore(), log=_log)
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
 
     if args.status:
         st = A.status()
@@ -60,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  待用提议：{len(pend)} 条")
             for p in pend[:5]:
                 print(f"    · {str(p.get('problem'))[:90]}")
+            evo = st.get("evolution") or {}
+            print(f"  进化账本：{evo.get('counts')}（--evolution 看详情）")
         return 0
 
     if args.loop:

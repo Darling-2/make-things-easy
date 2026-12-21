@@ -24,11 +24,12 @@ from agent_stack.ports import obslog as OBS  # noqa: E402
 class ObslogCase(unittest.TestCase):
     def setUp(self):
         self._saved = {k: os.environ.get(k)
-                       for k in (OBS.ENV_LEVEL, OBS.ENV_FILE)}
+                       for k in (OBS.ENV_LEVEL, OBS.ENV_FILE, OBS.ENV_COUNTER_FILE)}
         self._tmp = tempfile.TemporaryDirectory()
         self.log_path = Path(self._tmp.name) / "obs.log"
         os.environ[OBS.ENV_LEVEL] = "INFO"
         os.environ[OBS.ENV_FILE] = str(self.log_path)
+        os.environ[OBS.ENV_COUNTER_FILE] = str(Path(self._tmp.name) / "counters.json")
         OBS.reset_for_tests()
 
     def tearDown(self):

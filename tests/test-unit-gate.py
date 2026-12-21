@@ -290,7 +290,7 @@ try:
         "topic_max_active_wall_h": 0.0, "session_timeout_s": 900,
         "infra_pause_streak": 3, "budget_soft_ratio": 0.8,
         "budget_suspend_max_h": 72, "depth_override": [],
-        "intake_cutover": False, "adapt_promotion": False,
+        "intake_cutover": False, "adapt_promotion": True,
         "wave_size": 1, "dynamic_budget": False,
         "require_independent_checker": False}
     check("SAFE_FALLBACK['unit'] 与任务书 §3 默认值逐键相等",

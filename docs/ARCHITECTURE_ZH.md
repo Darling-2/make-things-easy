@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（106 个，[A14] 会核对这张表）
+### 14.1 单测清单（107 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -191,6 +191,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_agent_drivers.py` | 驱动选择默认 cli、mailbox 派发/超时、http 两协议、可移植执行、沙箱策略、会话分发落转录 |
 | `test_agent_gateway.py` | Agent HTTP 接口：鉴权、提交、拓扑、转录、未知路由 JSON |
 | `test_v682_closure.py` | v6.82 闭环：scripts 预算单一源、console 身份不可冒充、冻结路径第二梯队、digest 旋钮删除、dashboard op 全入口、token 用量接缝结算 |
+| `test_v683_batch.py` | v6.83 批次：promotion 接线默认开有界、计数器持久化重启不清零、quad_runner 拆分同一性 |
 | `test_config_paths.py` | 配置路径唯一推导：ROOT/HOME 优先级、drivers/execution/limits/supply/session/frozen 同树、重绑优先、~ 展开 |
 | `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
 | `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |

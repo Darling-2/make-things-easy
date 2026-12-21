@@ -41,6 +41,9 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/engine_router.py` | 按 `engine_version` 路由 Quad / 旧容器链 |
 | `flow/runner.py` | 推进器入口：恢复暂停、消费人工介入、按容量并行路由容器 Topic |
 | `flow/quad_runner.py` | Quad 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合 |
+| `flow/quad_context.py` | QuadContext 注入面 + 预算硬闸（预留/结算/暂停）+ Unit 总数推导 |
+| `flow/quad_schedule.py` | Topic 投影、就绪/阻塞调度刷新、前序遍历与就绪优先级 |
+| `flow/promotion.py` | ADaPT 提升：失败叶子提升为新子 Unit 再拆（默认开、每父级有界） |
 | `flow/quad_decomposition.py` | 拆分契约 v2：C1 task purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
 | `flow/quad_delegation.py` | 自适应委派经济学、动态委派协议与子契约校验（默认 solo） |
 | `flow/quad_handoff.py`、`flow/attempt_ledger.py` | typed handoff 解析与 attempt 校准账本 |

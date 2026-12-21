@@ -798,10 +798,10 @@ SAFE_FALLBACK: dict[str, object] = {
              "dynamic_budget": False,
              # 暂不强制检查者换模型家族；置 true 才恢复跨家族盲审。
              "require_independent_checker": False,
-             # ADaPT 提升触发（B4-r2，默认关）：tail 收尾遇到「修复耗尽
-             # 的失败叶子」时按 §5.10/B13 提升为子容器再拆。默认关守
-             # golden；评测/放开树显式开启。
-             "adapt_promotion": False,
+             # ADaPT 提升触发（默认开、有界）：父级等待收口时「修复耗尽
+             # 的失败叶子」提升为新子 Unit 再拆（每父级终身 ≤2 次，
+             # promotion.promote_failed_children）；超限回部分交付决策。
+             "adapt_promotion": True,
              # 波次并行（B5 三级并行第一级，默认 1=串行行为不变）：
              # execution_dispatching 一波同时跑几个就绪叶子；
              # 双闸 capacity.wave_target（CPU/内存）+ role_caps 槽位。

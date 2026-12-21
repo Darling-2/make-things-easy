@@ -41,8 +41,10 @@ ports 之上），所以这里镜像同一组密钥形状模式；改模式时�
 ----
 counter(name, labels) 进程内聚合，snapshot() 导出 Prometheus 文本。
 命名复用 apps/console.metrics 的风格：``agent_stack_`` 前缀；
-计数器按 Prometheus 惯例补 ``_total`` 后缀。进程重启计数清零——
-这是进程内地基，跨进程聚合靠外部采集器抓 snapshot，不是账本。
+计数器按 Prometheus 惯例补 ``_total`` 后缀。计数持久化到
+``<life>/counters.json``（``AGENT_STACK_COUNTER_FILE`` 可改路径，
+设 ``off`` 关闭）：重启不清零，多进程增量在文件锁内读-改-写守恒，
+snapshot 按 mtime 刷新他进程的增量。仍不是账本——丢文件即从零计。
 """
 from __future__ import annotations
 
@@ -62,6 +64,7 @@ ERROR = logging.ERROR
 
 ENV_LEVEL = "AGENT_STACK_LOG_LEVEL"
 ENV_FILE = "AGENT_STACK_LOG_FILE"
+ENV_COUNTER_FILE = "AGENT_STACK_COUNTER_FILE"
 _ROOT_NAME = "agent_stack"
 _DEFAULT_LEVEL = "WARNING"
 _MAX_FIELD_CHARS = 4000
@@ -79,6 +82,8 @@ _SENSITIVE_KEY = re.compile(
 _lock = threading.Lock()
 _counters: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
 _failures = 0
+_persist_path_loaded: str | None = None
+_persist_mtime: float = 0.0
 _configured_sig: tuple[str, str] | None = None
 _handler: logging.Handler | None = None
 
@@ -239,9 +244,108 @@ def _metric_name(name: str) -> str:
     return cleaned
 
 
+def _counter_file() -> Path | None:
+    """计数持久化文件：env 指定 > life/counters.json；off 关闭。
+
+    life 推导与 ports/state、ports/event 同一契约（分层原因见彼处注释）。
+    """
+    raw = (os.environ.get(ENV_COUNTER_FILE) or "").strip()
+    if raw.lower() == "off":
+        return None
+    if raw:
+        return Path(os.path.expanduser(raw))
+    life = Path(os.environ.get("AGENT_STACK_LIFE_DIR")
+                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+                    / "life")).expanduser()
+    return life / "counters.json"
+
+
+def _read_counter_file(path: Path) -> dict:
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（坏/缺计数文件按空处理，计数从零重建不阻塞）
+        return {}
+    out = {}
+    for item in row.get("counters") or [] if isinstance(row, dict) else []:
+        try:
+            lab = tuple(sorted((str(k), str(v))
+                               for k, v in (item.get("labels") or {}).items()))
+            out[(str(item["name"]), lab)] = float(item["value"])
+        except Exception:  # noqa: BLE001  # noqa: swallow（坏行跳过，其余计数照常恢复）
+            continue
+    return out
+
+
+def _ensure_loaded_locked() -> None:
+    """持 _lock 调用：首次/路径变更/mtime 变更时从文件恢复计数。
+
+    首次/路径变更/mtime 变更都与文件合并取大——计数只增不减，取大
+    不丢增量也不回退（内存里未持久化的失败计数也保得住）。
+    """
+    global _persist_path_loaded, _persist_mtime
+    path = _counter_file()
+    key = str(path) if path else ""
+    if key != _persist_path_loaded:
+        _persist_path_loaded = key
+        _persist_mtime = 0.0
+        if path is not None:
+            for k, v in _read_counter_file(path).items():
+                if v > _counters.get(k, 0):
+                    _counters[k] = v
+            try:
+                _persist_mtime = path.stat().st_mtime
+            except OSError:
+                _persist_mtime = 0.0
+        return
+    if path is None:
+        return
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:  # noqa: swallow（计数文件暂不存在：无他进程增量可合并，内存值即现状）
+        return
+    if mtime > _persist_mtime:
+        for k, v in _read_counter_file(path).items():
+            if v > _counters.get(k, 0):
+                _counters[k] = v
+        _persist_mtime = mtime
+
+
+def _persist_locked(delta_key, delta_value: float) -> None:
+    """持 _lock 调用：文件锁内读-改-写，跨进程增量守恒；失败只计数。"""
+    global _persist_mtime
+    path = _counter_file()
+    if path is None:
+        return
+    try:
+        from agent_stack.ports import filelock
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            filelock.lock(fh)
+            try:
+                disk = _read_counter_file(path)
+                disk[delta_key] = disk.get(delta_key, 0) + float(delta_value)
+                # 内存里他进程已持久化的值以磁盘为准，避免覆盖回退。
+                for k, v in disk.items():
+                    if v > _counters.get(k, 0):
+                        _counters[k] = v
+                rows = [{"name": name, "labels": dict(lab), "value": val}
+                        for (name, lab), val in sorted(disk.items())]
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                tmp.write_text(json.dumps(
+                    {"version": 1, "counters": rows},
+                    ensure_ascii=False, sort_keys=True), encoding="utf-8")
+                os.replace(tmp, path)
+                _persist_mtime = path.stat().st_mtime
+            finally:
+                filelock.unlock(fh)
+    except Exception:  # noqa: BLE001  持久化失败不拖垮主流程，内存计数照常
+        _note_failure_locked()
+
+
 def counter(name: str, labels: dict | None = None,
             value: float = 1) -> None:
-    """进程内计数器 +value。labels 只放低基数枚举（phase/kind/verdict…），
+    """计数器 +value 并持久化。labels 只放低基数枚举（phase/kind/verdict…），
     不要放 unit_id/topic 这类高基数字段——那是日志 fields 的活。永不抛。"""
     try:
         lab = tuple(sorted(
@@ -250,7 +354,9 @@ def counter(name: str, labels: dict | None = None,
             for k, v in (labels or {}).items()))
         key = (_metric_name(name), lab)
         with _lock:
+            _ensure_loaded_locked()
             _counters[key] = _counters.get(key, 0) + float(value)
+            _persist_locked(key, float(value))
     except Exception:  # noqa: BLE001  指标失败不拖垮主流程，计数留痕
         _note_failure()
 
@@ -258,6 +364,7 @@ def counter(name: str, labels: dict | None = None,
 def counters() -> dict[str, float]:
     """计数器当前值（程序内读）：键为 ``name{k="v"}`` 形状。"""
     with _lock:
+        _ensure_loaded_locked()
         items = sorted(_counters.items())
     out: dict[str, float] = {}
     for (name, lab), val in items:
@@ -273,6 +380,7 @@ def snapshot() -> str:
     没有样本的计数器不出现（不编 0）；失败计数器一旦有失败就出现。
     """
     with _lock:
+        _ensure_loaded_locked()
         items = sorted(_counters.items())
     out: list[str] = []
     current = ""
@@ -291,10 +399,14 @@ def snapshot() -> str:
 
 
 def reset_for_tests() -> None:
-    """清计数器与配置签名（测试隔离用；下一次 get_logger 按 env 重配）。"""
+    """清内存计数与配置签名（测试隔离用；持久化文件保留，下一次读按
+    文件恢复——正好模拟进程重启）。"""
     global _failures, _configured_sig, _handler
+    global _persist_path_loaded, _persist_mtime
     with _lock:
         _counters.clear()
+        _persist_path_loaded = None
+        _persist_mtime = 0.0
         _failures = 0
         _configured_sig = None
         if _handler is not None:

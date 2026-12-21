@@ -18,8 +18,9 @@ fail-closed 闸（先于一切 durable 写）：
   - quiescent 闸：会话未静默拒绝提升（先停再迁）。
   - roster 闸：ws 不在 parent 名册 → 拒（不能退役一个不入册的单元）。
 
-触发接线：TODO(B4-r2)——位置在 escalation 耗尽判定（escalation_budget_left
-双零 → quarantine）与 tail replan 的「单元过大」分类处；本批只落协议+闸+测试。
+触发接线：legacy 触发点随旧引擎删除；现役接线在文件末尾的 Quad 原生
+promote_failed_children（quad_runner._waiting_children 收口时调用，
+unit.adapt_promotion 默认开、每父级终身有界）。
 """
 from __future__ import annotations
 
@@ -265,3 +266,96 @@ def view(bb_root) -> list[dict]:
     """promotion intent 现状（观测用）。"""
     return sorted(read_intents(bb_root),
                   key=lambda x: str(x.get("created_at") or ""))
+
+
+# ── Quad 原生提升（现役接线）────────────────────────────────────────────
+# 上面的 promote() 是 legacy workstream→子 Topic 协议，引擎删除后无调用方；
+# Quad 的等价语义：修复耗尽的失败叶子不直接判父级部分交付，而是提升为
+# 同父级下的新子 Unit（full 模式强制再拆），原失败分支退役留痕。
+# 有界：每父级终身至多 max_promotions 次；确定性 id 保证崩溃重入幂等。
+
+QUAD_MAX_PROMOTIONS_PER_PARENT = 2
+
+
+def _quad_promotion_id(failed_id: str) -> str:
+    return f"promo-{failed_id}"
+
+
+def promote_failed_children(store, parent_id: str, failed_ids: list[str], *,
+                            max_promotions: int = QUAD_MAX_PROMOTIONS_PER_PARENT,
+                            max_units: int = 0) -> list[dict]:
+    """把失败叶子提升为新子 Unit 再拆。返回 [{from,to}]，无可提升返回 []。
+
+    fail-closed：只提升 FAILED、无子节点、未被替代的直接子 Unit；
+    direct 模式叶子不提升（已声明小粒度，失败归父级部分交付决策，
+    不是粒度过大证据）；超过每父级终身上限的剩余失败叶子不提升。
+    """
+    parent = store.load(parent_id)
+    prior = 0
+    for cid in parent.children_ids or []:
+        try:
+            row = store.load(cid)
+        except Exception:  # noqa: BLE001  # noqa: swallow（坏子记录不计入提升配额，调度层另行隔离）
+            continue
+        if str((row.inherit_context or {}).get("promotion_of") or ""):
+            prior += 1
+    out: list[dict] = []
+    for fid in failed_ids:
+        if prior + len(out) >= max(0, int(max_promotions)):
+            break
+        try:
+            failed = store.load(fid)
+        except Exception:  # noqa: BLE001  # noqa: swallow（读不到的失败叶子不提升，不猜状态）
+            continue
+        if (failed.parent_id != parent_id or failed.phase != "FAILED"
+                or failed.children_ids or failed.superseded_by
+                or failed.control_state == "retired"
+                or str(failed.execution_mode or "") == "direct"):
+            continue
+        new_id = _quad_promotion_id(fid)
+        existing = None
+        try:
+            existing = store.load(new_id)
+        except Exception:  # noqa: BLE001  # noqa: swallow（不存在即新建；存在走幂等续做）
+            existing = None
+        if existing is None:
+            spec = dict(failed.spec or {})
+            raw = {
+                "unit_id": new_id,
+                "name": new_id,
+                "goal": failed.goal,
+                "kind": spec.get("kind") or "",
+                "agent": spec.get("agent") or "",
+                "deliverable": spec.get("deliverable") or "",
+                "acceptance": spec.get("acceptance") or "",
+                "interface": spec.get("interface") or "",
+                "write_set": list(spec.get("write_set") or []),
+                "budget_share": spec.get("budget_share"),
+                "shape": "promotion",
+                "constraints": {
+                    "promotion_of": fid,
+                    "promotion_failure_reason":
+                        str(failed.failure_reason or "")[:500],
+                    "promotion_directive": (
+                        "原叶子修复耗尽仍失败，证明粒度过大：本 Unit 必须"
+                        "先拆成更小的可独立交付子目标再执行，不得原样重试。"),
+                },
+            }
+            made = store.create_children(parent_id, [raw], append=True,
+                                         max_units=max_units)
+            existing = made[0]
+            # full 模式：强制走探索→宏观拆分，不许 direct 原样重试。
+            existing = store.update(new_id, expected_rev=existing.rev,
+                                    execution_mode="full")
+        # 退役原失败分支（终态只放行退役类字段）；崩溃重入时补齐。
+        fresh = store.load(fid)
+        if not fresh.superseded_by:
+            store.update(fid, expected_rev=fresh.rev,
+                         superseded_by=new_id, control_state="retired")
+        store.append_event(parent_id, {
+            "event": COMMITTED_EVENT, "from": fid, "to": new_id,
+            "kind": "quad_failed_leaf"})
+        store.append_event(new_id, {
+            "event": "unit.promoted", "from": fid, "goal": failed.goal})
+        out.append({"from": fid, "to": new_id})
+    return out

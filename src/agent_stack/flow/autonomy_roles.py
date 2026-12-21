@@ -777,7 +777,9 @@ def _code_signals(root: Path) -> dict:
             continue
         n = text.count("\n") + 1
         total += n
-        files.append((n, str(p.relative_to(root))))
+        # 路径统一 posix：同一问题在 Windows/Linux 上必须是同一
+        # 身份，否则去重/冷却按分隔符分叉、重复提案。
+        files.append((n, p.relative_to(root).as_posix()))
         try:
             tree = ast.parse(text)
         except SyntaxError:  # noqa: swallow（语法坏文件不计复杂度，lint 会报）

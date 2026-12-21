@@ -1029,6 +1029,21 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
     except Exception:  # noqa: BLE001  # noqa: swallow（指标读不到就不加弱主题分，评分其余分项照常）
         weak = set()
     p = EV.select_next(weak_themes=weak)
+    if p and str(p.get("analyzer") or "") == "deterministic":
+        # 确定性阈值提案（最大文件这类卫生信号）让位于具体的新
+        # 失败：失败现场有根因可查，卫生信号下轮还在。模型综合
+        # 提案与外部提案不受此限（证据更具体）。
+        tried0 = set(st.get("failure_seed") or [])
+        failed0 = [t for t in store.list(phase=TopicPhase.FAILED.value)
+                   if t.name not in tried0]
+        if failed0:
+            t = sorted(failed0,
+                       key=lambda x: (x.updated_at or "", x.name))[-1]
+            return (f"topic `{t.name}` 以「{t.closed_reason or '未知原因'}」"
+                    f"失败在 {t.failed_at_phase or '未知阶段'}。查清根因："
+                    "是模型能力、提示词、流程闸门还是环境限制？"
+                    "给出一个可验证的改进。",
+                    "failure", "", t.name)
     if p:
         src = str(p.get("source") or "explorer")
         srcs = "；".join(str(x.get("url") or "") for x in

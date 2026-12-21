@@ -121,3 +121,14 @@ python3 scripts/eval_paper.py collect \
 
 未做：merge/reparent/split-existing、prune 产物归档、manager
 手术免升级直达、生成式 holdout、双裁判 panel、真实 pilot。
+
+## 第四批（对账闭环 / partial_delivery 降级）
+
+- F1 终局往 attempt 账本记对账行：预测 net/score/estimates
+  vs 实际 tokens/返工/每成功成本/estimate_ratio，同 unit+epoch
+  去重、无预测不编造；`calibration.reconciliation_summary`
+  只读汇总（n<20 不调权重）。评分权重校准从此有数据地基。
+- partial_delivery 结构化：失败子必须有合法处置
+  （degraded/pruned 列未满足清单、replaced_by 指向已完成
+  替代者）才可完成，scorecard 标 `degraded` 不冒充 ready；
+  无处置仍硬拦。不再全有全无，也不再无记录放行。

@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 __all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "current", "tune", "rollback",
-           "state_path"]
+           "state_path", "reconciliation_summary"]
 
 DEFAULTS = {
     "delegation_net_threshold": 0.02,
@@ -107,8 +107,9 @@ def _save(state: dict, path: Path) -> None:
 def _shape_stats(rows: list[dict]) -> dict:
     groups: dict[str, list[dict]] = {"solo": [], "split": []}
     for row in rows or []:
-        if not isinstance(row, dict):
-            continue
+        if not isinstance(row, dict) \
+                or row.get("record_kind") == "reconciliation":
+            continue  # 对账汇总行计入会与 attempt 行双计
         shape = str(row.get("shape") or "")
         if shape == "solo" or shape == "scout_solo":
             groups["solo"].append(row)
@@ -269,3 +270,73 @@ def rollback(*, path: Path | None = None, steps: int = 1,
     return {"changed": bool(entry["changes"]), "values": values,
             "changes": entry["changes"], "reason": entry["reason"],
             "version": new_state["version"], "state_note": note}
+
+
+def _pearson(xs: list[float], ys: list[float]):
+    """Pearson 相关；样本<3 或零方差返回 None（不编造相关性）。"""
+    n = len(xs)
+    if n < 3 or n != len(ys):
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if vx <= 0 or vy <= 0:
+        return None
+    return round(cov / (vx * vy) ** 0.5, 4)
+
+
+def reconciliation_summary(rows: list[dict], *,
+                           min_n: int = MIN_N) -> dict:
+    """预测 vs 实际只读汇总（按 shape）；n<min_n 只报告不调权重。
+
+    消费 record_kind=reconciliation 行：预测误差（estimate_ratio=
+    实际/预测 tokens）、评分/net 与成败相关性、每成功成本。
+    本函数永不写状态——调权重须另走 tune 的样本/步长/留痕纪律，
+    且对账样本达标前权重保持未校准标注。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict) \
+                or row.get("record_kind") != "reconciliation":
+            continue
+        groups.setdefault(str(row.get("shape") or "unknown"),
+                          []).append(row)
+    out = {}
+    for shape, items in sorted(groups.items()):
+        n = len(items)
+        ok = sum(1 for r in items if r.get("outcome") == "completed")
+        ratios = [float(r["estimate_ratio"]) for r in items
+                  if isinstance(r.get("estimate_ratio"), (int, float))]
+        scores = [(float(r["predicted_score"]),
+                   1.0 if r.get("outcome") == "completed" else 0.0)
+                  for r in items
+                  if isinstance(r.get("predicted_score"), (int, float))]
+        nets = [(float(r["predicted_net"]),
+                 1.0 if r.get("outcome") == "completed" else 0.0)
+                for r in items
+                if isinstance(r.get("predicted_net"), (int, float))]
+        actual = [float(r.get("actual_tokens") or 0) for r in items]
+        known = [a for a in actual if a > 0]
+        out[shape] = {
+            "n": n,
+            "success_rate": round(ok / n, 4) if n else None,
+            "mean_estimate_ratio": (round(sum(ratios) / len(ratios), 4)
+                                    if ratios else None),
+            "estimate_coverage": round(len(ratios) / n, 4) if n else None,
+            "score_success_corr": _pearson(
+                [x for x, _ in scores], [y for _, y in scores]),
+            "net_success_corr": _pearson(
+                [x for x, _ in nets], [y for _, y in nets]),
+            "tokens_per_success": (round(sum(known) / ok, 1)
+                                   if known and ok else None),
+            "enough": n >= min_n,
+        }
+    total = sum(v["n"] for v in out.values())
+    return {
+        "shapes": out, "total": total, "min_n": min_n,
+        "weights_adjustable": any(v["enough"] for v in out.values()),
+        "note": ("对账样本达标组可走 tune 纪律调权重"
+                 if any(v["enough"] for v in out.values())
+                 else f"对账样本不足（各组需 ≥{min_n}），只报告不调权重"),
+    }

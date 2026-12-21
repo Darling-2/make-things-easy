@@ -19,6 +19,12 @@ _FIELDS = (
     "tool_calls", "verify_ok", "verdict", "confidence",
     "evidence_coverage", "defect_fingerprint", "adopted", "rework",
     "budget_share", "degradation", "outcome",
+    # 预测 vs 实际对账行（record_kind=reconciliation）：与普通
+    # attempt 行同账本、字段有界标量，汇总时排除防双计。
+    "record_kind", "epoch", "candidate_hash", "children_count",
+    "predicted_net", "predicted_score", "predicted_tokens",
+    "predicted_calls", "actual_tokens", "rework_rounds",
+    "tokens_per_success", "estimate_ratio",
 )
 
 
@@ -59,6 +65,53 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
         return False
 
 
+def append_reconciliation(topic_dir: Path | str, row: dict) -> bool:
+    """对账行防重复：同 unit_id+epoch 只记一行（终态/F1 重入幂等）。
+
+    检查与追加在同一文件锁内完成，避免并发双记。返回 True=已记
+    （含此前已记），False=写失败。
+    """
+    try:
+        topic = Path(topic_dir)
+        topic.mkdir(parents=True, exist_ok=True)
+        path = topic / "attempts.jsonl"
+        from agent_stack.ports import filelock as FILELOCK
+        lock = path.with_suffix(path.suffix + ".lock")
+        with open(lock, "a+") as lock_fh:
+            FILELOCK.lock(lock_fh)
+            try:
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except OSError:  # noqa: swallow（账本不存在=首记）
+                    lines = []
+                for line in lines:
+                    try:
+                        old = json.loads(line)
+                    except ValueError:  # noqa: swallow（坏行跳过继续查其余对账行，防重复不因坏行失效）
+                        continue
+                    if (isinstance(old, dict)
+                            and old.get("record_kind") == "reconciliation"
+                            and str(old.get("unit_id") or "")
+                            == str(row.get("unit_id") or "")
+                            and int(old.get("epoch") or 0)
+                            == int(row.get("epoch") or 0)):
+                        return True
+                clean = {k: _bounded(row.get(k)) for k in _FIELDS
+                         if k in row}
+                clean["schema"] = SCHEMA
+                clean["record_kind"] = "reconciliation"
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(clean, ensure_ascii=False,
+                                        sort_keys=True) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                FILELOCK.unlock(lock_fh)
+        return True
+    except OSError:  # noqa: swallow（账本观测面，写失败返回 False）
+        return False
+
+
 def read_attempts(topic_dir: Path | str) -> list[dict]:
     path = Path(topic_dir) / "attempts.jsonl"
     try:
@@ -81,6 +134,8 @@ def summarize(rows: list[dict]) -> dict:
     groups: dict[str, dict] = {}
     buckets: dict[str, dict] = {}
     for row in rows or []:
+        if row.get("record_kind") == "reconciliation":
+            continue  # 对账行是汇总行，计入会与 attempt 行双计
         key = str(row.get("arm") or row.get("gate") or "unknown")
         g = groups.setdefault(key, {"n": 0, "success": 0, "tokens": 0,
                                     "wall_s": 0.0, "rework": 0})

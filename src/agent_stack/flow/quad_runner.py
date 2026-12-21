@@ -3566,6 +3566,78 @@ def _record_decision_shape(ctx: QuadContext, u: QuadUnit,
 
 
 
+
+def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
+                           outcome: str) -> None:
+    """预测 vs 实际对账一行（同 unit+epoch 幂等，账本观测面）。
+
+    C4 预测（plan_score/economics/children estimates）对实际
+    （子树 usage 合计/返工轮次/成败）。无预测记录不编造——
+    solo/direct 无 plan_score 时只记 shape 与实际成本。
+    """
+    try:
+        from agent_stack.flow.attempt_ledger import append_reconciliation
+        decision = _read_json(
+            _node_dir(ctx, u.unit_id) / "phase4_subdivision.json", {})
+        decision = decision if isinstance(decision, dict) else {}
+        econ = decision.get("economics") or {}
+        score = decision.get("plan_score") or {}
+        children = [c for c in (decision.get("children") or [])
+                    if isinstance(c, dict)]
+        pred_tokens = sum(
+            float((c.get("estimates") or {}).get("tokens") or 0)
+            for c in children) or None
+        pred_calls = sum(
+            float((c.get("estimates") or {}).get("calls") or 0)
+            for c in children) or None
+        units = ctx.store.list()
+        by_id = {x.unit_id: x for x in units}
+        subtree, stack = [], [u.unit_id]
+        while stack:
+            cur = stack.pop()
+            if cur in subtree or cur not in by_id:
+                continue
+            subtree.append(cur)
+            stack.extend(by_id[cur].children_ids or [])
+        actual_tokens = actual_calls = 0
+        rework = 0
+        for uid in subtree:
+            usage = by_id[uid].usage or {}
+            actual_tokens += int(usage.get("tokens_in") or 0) \
+                + int(usage.get("tokens_out") or 0)
+            actual_calls += int(usage.get("calls") or 0)
+            rework += sum(int(v or 0) for v in
+                          (by_id[uid].rounds or {}).values())
+        shape = str((u.spec or {}).get("shape")
+                    or econ.get("shape") or "")
+        append_reconciliation(ctx.topics.dir(ctx.topic), {
+            "arm": "quad_adaptive", "unit_id": u.unit_id,
+            "parent_id": u.parent_id or "", "gate": "F1",
+            "kind": "reconciliation", "epoch": int(u.epoch or 0),
+            "shape": shape, "outcome": outcome,
+            "candidate_hash": str(score.get("candidate_hash") or ""),
+            "children_count": len(children),
+            "predicted_net": econ.get("net_value"),
+            "predicted_score": (score.get("score")
+                                if score.get("eligible") else None),
+            "predicted_tokens": pred_tokens,
+            "predicted_calls": pred_calls,
+            "actual_tokens": actual_tokens,
+            "calls": actual_calls,
+            "tokens_in": int((u.usage or {}).get("tokens_in") or 0),
+            "tokens_out": int((u.usage or {}).get("tokens_out") or 0),
+            "rework_rounds": rework, "rework": bool(rework),
+            "estimate_ratio": (round(actual_tokens / pred_tokens, 4)
+                               if pred_tokens and actual_tokens else None),
+            "tokens_per_success": (actual_tokens
+                                   if outcome == "completed"
+                                   and actual_tokens else None),
+            "verify_ok": outcome == "completed",
+        })
+    except Exception:  # noqa: swallow（对账失败不阻断终审结论）
+        pass
+
+
 def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
                             decision: dict) -> dict:
     """C4 第二候选：触发判定命中且成本封顶允许时生成并二选一。
@@ -4187,6 +4259,7 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         # 根 F1 通过 = 整个 Topic 交付：所有面都已过完，人工意见清槽并
         # 全部记 delivered，账本不留悬账。
         _settle_human(ctx, {"plan", "assembly", "final", "topic"}, clear=True)
+        _record_reconciliation(ctx, u, "completed")
         return FlowAction.ADVANCE.value, "F1 终审通过"
     from agent_stack.flow import quad_rework as QR
 
@@ -4201,6 +4274,7 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         # 根在 F1 前通常仍是 MACRO_PLANNING；若恢复夹具已 COMPLETED，
         # 失败记录必须显式指向可恢复的规划相位。
         _bump_round(ctx, u.unit_id, "F1")
+        _record_reconciliation(ctx, u, "failed")
         fresh = ctx.store.load(u.unit_id)
         if fresh.phase == QuadPhase.COMPLETED.value:
             failed, _ = QE.fail(
@@ -4459,15 +4533,44 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         f"node:{u.unit_id}/child_deliverables.json")
     context["child_deliverables_count"] = len(child_results)
     if failed:
+        # 结构化降级记录：处置（degraded/pruned/replaced_by）默认
+        # 待定，父级/人工填入后 scorecard 才认；无处置硬拦完成。
+        # 已有处置（context/旧文件）按 unit 保留，不被重写冲掉。
+        prior = {}
+        old_partial = context.get("partial_delivery") or _read_json(
+            _node_dir(ctx, u.unit_id) / "partial_delivery.json", {})
+        if isinstance(old_partial, dict):
+            for e in old_partial.get("failed") or []:
+                if isinstance(e, dict) and e.get("unit_id"):
+                    prior[str(e["unit_id"])] = e
+        failed_rows = []
+        for x in failed:
+            prev = prior.get(x.unit_id) or {}
+            spec = dict(x.spec or {})
+            unmet = [str(v).strip() for v in
+                     (prev.get("unmet_acceptance") or []) if str(v).strip()]
+            if not unmet:
+                acc = str(spec.get("acceptance")
+                          or (spec.get("child_contract") or {}).get(
+                              "acceptance") or "").strip()
+                unmet = [acc] if acc else [f"子目标未达成：{x.goal}"]
+            failed_rows.append({
+                "unit_id": x.unit_id, "goal": x.goal,
+                "failure_reason": x.failure_reason, "spec": spec,
+                "disposition": str(prev.get("disposition") or ""),
+                "unmet_acceptance": unmet,
+                "replaced_by": str(prev.get("replaced_by") or ""),
+            })
         partial = {
+            "schema": "partial_delivery_v1", "parent_id": u.unit_id,
             "completed": [x.unit_id for x in children
                           if x.phase == QuadPhase.COMPLETED.value],
-            "failed": [{"unit_id": x.unit_id, "goal": x.goal,
-                        "failure_reason": x.failure_reason,
-                        "spec": dict(x.spec or {})} for x in failed],
+            "failed": failed_rows,
             "parent_decision_required": (
-                "父级必须显式选择：重新委派/换策略/降级交付/剪枝；"
-                "不得把失败子分支当作已完成，也不得原样转发部分结果。"),
+                "父级必须显式选择并落 disposition：degraded（降级交付）"
+                "/pruned（剪枝）/replaced_by（替代者已完成），且列未满足"
+                "验收清单；无结构化处置 scorecard 硬拦，不得把失败子"
+                "分支当作已完成，也不得原样转发部分结果。"),
         }
         context["partial_delivery"] = partial
         _write_json(_node_dir(ctx, u.unit_id) / "partial_delivery.json", partial)

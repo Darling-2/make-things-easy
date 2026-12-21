@@ -20,6 +20,7 @@
 ## 现状与路线
 
 - [系统现状：定位、架构、六目标、版本演进、限制与下一步](STATUS_ZH.md)
+- [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
 - [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
 - [系统审计发现：能力、缺陷与限制](AUDIT_FINDINGS_ZH.md)
 - [工程完善路线图](ROADMAP_ZH.md)

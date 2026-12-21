@@ -757,7 +757,9 @@ class QuadStepTests(unittest.TestCase):
 
         ctx = self.context(name, checker=checker)
         action, why = QR._final_review(ctx, qs.load("root"))
-        self.assertEqual(action, "advance", why)
+        # 无聚合证据：checker pass 不放行（fail-closed）；材料仍须
+        # 排除退役 Unit。
+        self.assertNotEqual(action, "advance", why)
         self.assertIn("u1", materials[0])
         self.assertNotIn("u2", materials[0])
 

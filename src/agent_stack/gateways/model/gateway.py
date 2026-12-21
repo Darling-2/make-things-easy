@@ -221,6 +221,13 @@ class _Client:
                 print(f"model ledger write failed: {type(exc).__name__}", file=sys.stderr)
             finally:
                 try:
+                    from .attempts import current_meter
+                    meter = current_meter.get()
+                    if meter is not None:
+                        meter.record(in_tok, out_tok)
+                except Exception:  # noqa: BLE001  # noqa: swallow（计量失败不拖垮模型调用，账本行仍在）
+                    pass
+                try:
                     rateplan.release(attempt_id, in_tok=in_tok, out_tok=out_tok)
                 except Exception as exc:
                     print(f"model reservation release failed: {type(exc).__name__}", file=sys.stderr)

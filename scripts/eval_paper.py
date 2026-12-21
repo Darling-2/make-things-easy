@@ -33,6 +33,9 @@ R2 变体矩阵 → 臂配置：
       fake llm/session/checker 注入 QuadContext 真推进全链，行内
       mode=fake / capability_claim=false——只验证 harness 与账本形状，
       **不是真实能力分数**；live 模式走 default_context 真供给。
+  S1  单 lead 现役基线臂：同一 session driver/供给/沙箱/总预算，
+      一个 lead 会话循环自检迭代，无分解无 checker。与 Q1 同 staged
+      config（臂间唯一差异 = 编排），equal-budget 对照的对照组。
   R0  递归−契约（消融）：**不可行，显式 NotImplementedError，待 B3**。
       核对结论（HEAD 78802db）：`unit.contracts` 在 flow 层没有任何消费者
       （全仓 grep 只有 limits.py 的闸读它）；容器路径无条件跑契约事务
@@ -163,7 +166,7 @@ Z_BETA = 0.841621     # Φ⁻¹(power)，power=0.8
 CAPTURE_STAGES = ("root", "checking", "merged_verify")
 #: R2 变体矩阵的臂集合。Q1 是现役 Quad 臂（唯一可新跑）；R0 仅作显式
 #: 报错占位，S0/C0/R1 已退役只留历史数据（见模块 docstring）。
-ARMS = ("S0", "C0", "R1", "R0", "Q1")
+ARMS = ("S0", "C0", "R1", "R0", "Q1", "S1")
 #: 终态相位集合（经典链与容器链同值；paused/quarantined 也算停住）。
 TERMINAL_PHASES = {"closed", "failed", "paused", "quarantined"}
 DEFAULT_OUT = str(Path.home() / "life" / "eval" / "paper" / "runs.jsonl")
@@ -294,6 +297,12 @@ def arm_metrics(rows: list[dict]) -> dict:
         "tok_deliv_median": statistics.median(dtoks) if dtoks else None,
         "cache_read_total": sum(int(r.get("cache_read") or 0) for r in rows),
         "calls_total": sum(int(r.get("calls") or 0) for r in rows),
+        "hidden_pass_rate": (round(
+            sum(1 for r in rows if r.get("passed")) / n, 4) if n else None),
+        "tokens_per_success": (
+            round(sum(toks) / sum(1 for r in rows if r.get("passed")), 1)
+            if toks and any(r.get("passed") for r in rows) else None),
+        "usage_unknown": sum(1 for r in rows if r.get("usage_unknown")),
     }
 
 
@@ -321,14 +330,22 @@ def _paired_task_diffs(rows: list[dict], metric: str,
 
     配对单位 = 题：题内两臂各取全部 run 的均值作该臂的题级分值，
     差 = 臂 − base。题目缺席任一臂则不配对（宁缺毋假）。
-    metric ∈ first_pass|escaped（escaped 的机械口径见 _escaped）。
-    返回 {arm: [题级差, …]}（arm ≠ base，差按题名排序）。
+    metric ∈ passed|score|first_pass|escaped。passed/score 是隐藏
+    验收主指标（equal-budget 对照的判读对象）；escaped/first_pass
+    是过程次指标。返回 {arm: [题级差, …]}（差按题名排序）。
     """
-    get = _escaped if metric == "escaped" else (lambda r: bool(r.get("first_pass")))
+    if metric == "escaped":
+        get = _escaped
+    elif metric == "passed":
+        get = lambda r: bool(r.get("passed"))  # noqa: E731
+    elif metric == "score":
+        get = lambda r: float(r.get("score") or 0)  # noqa: E731
+    else:
+        get = lambda r: bool(r.get("first_pass"))  # noqa: E731
     by_task: dict[str, dict[str, list[float]]] = {}
     for r in rows:
         by_task.setdefault(str(r.get("task") or ""), {}) \
-            .setdefault(str(r.get("arm") or ""), []).append(1.0 if get(r) else 0.0)
+            .setdefault(str(r.get("arm") or ""), []).append(float(get(r)))
     out: dict[str, list[float]] = {}
     for task, per_arm in sorted(by_task.items()):
         if base_arm not in per_arm:
@@ -771,7 +788,7 @@ def render_stacked_svg(st: dict, *, w: int = 640, h: int = 420, m: int = 56,
 def arm_intake_cutover(arm: str) -> bool:
     """Q1/R1=true（R1 新执行在 _submit 处退役报错）；S0/C0 经典执行已
     退役；R0 仍需 B3 契约旁路。"""
-    if arm in ("R1", "Q1"):
+    if arm in ("R1", "Q1", "S1"):
         return True
     if arm in ("S0", "C0"):
         raise RetiredArmError(_RETIRED_MSG.format(arm=arm))
@@ -883,7 +900,7 @@ def stage_config(repo_root: Path, cfg_dir: Path, arm: str,
     overlay = apply_arm_overlay(limits_doc, arm, budget_tokens)
     # 论文 R1 是历史“递归+契约”对照，固定旧契约引擎；Q1 是现役 Quad 臂。
     overlay.setdefault("unit", {})["engine"] = (
-        "quad" if arm == "Q1" else "legacy")
+        "quad" if arm in ("Q1", "S1") else "legacy")
     (cfg_dir / "limits.json").write_text(
         json.dumps(overlay, ensure_ascii=False, indent=1), encoding="utf-8")
     sha = _sha256_file(cfg_dir / RANK_FILE)
@@ -1585,6 +1602,7 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         topic_name = ir.topic.name
         if not ir.ok:
             raise RuntimeError(f"Q1 提交失败：{topic_name}")
+        _write_setup_files(task, store.dir(topic_name) / "workspace")
         root_id = str(store.load(topic_name).unit_id or "")
         counters: dict = {}
         if executor == "fake":
@@ -1666,7 +1684,13 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
             "budget_tokens": budget_tokens,
             "censored": censored, "censor_why": why,
             "infra_events": 0, "steps": steps, "defects": [],
-            "model": "fake-quad" if executor == "fake" else "live",
+            "model": ("fake-quad" if executor == "fake" else
+                      ",".join(sorted({str(m) for m in
+                                       [ctx.planner_model,
+                                        *(root.producer_models or [])]
+                                       if str(m or "").strip()})) or "unknown"),
+            "usage_unknown": executor != "fake" and (in_tok + out_tok) == 0,
+            "usage_source": "fake" if executor == "fake" else "control_plane_meter",
             "supply_snapshot": "fake" if executor == "fake" else sha,
             "failure_reason": ("" if passed else
                                why or str(root.failure_reason or "")
@@ -1676,6 +1700,181 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         shutil.rmtree(tmp, ignore_errors=True)
     else:
         print(f"  (paper-eval) Q1 live run HOME 保留在 {tmp}（排查用）",
+              file=sys.stderr)
+    return row
+
+
+def _write_setup_files(task: dict, workspace: Path) -> None:
+    """任务初始文件落工作区（两臂同初始状态）；路径逃逸直接拒绝。"""
+    workspace.mkdir(parents=True, exist_ok=True)
+    for rel, content in (task.get("setup_files") or {}).items():
+        target = (workspace / str(rel)).resolve()
+        if not str(target).startswith(str(workspace.resolve())):
+            raise ValueError(f"setup_files 路径逃逸工作区：{rel!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+
+
+def _visible_verify(task: dict, workspace: Path) -> tuple[bool, str]:
+    cmds = [str(v) for v in
+            ((task.get("acceptance") or {}).get("verify_commands") or [])]
+    if not cmds:
+        return True, ""
+    from agent_stack.ports import exec as PEXEC
+    for cmd in cmds:
+        proc = PEXEC.run(cmd, cwd=str(workspace), timeout=120, shell=True)
+        if proc.returncode != 0:
+            return False, (f"验收命令失败：{cmd}\n"
+                           f"{(proc.stdout or '')[-500:]}{(proc.stderr or '')[-500:]}")
+    return True, ""
+
+
+def _run_one_single(spec: dict, task: dict, *, executor: str,
+                    budget_tokens, repo_root: Path, task_id: str,
+                    k: int, log) -> dict:
+    """S1 单 lead 臂：同一 session driver/供给/沙箱、同一总预算，
+    一个 lead 会话循环（自跑可见验收、自检迭代），无分解无 checker。
+
+    公平的定义是同总预算不是同调用数：Quad 把预算花在规划/审查，
+    single 把同样的钱花在更长执行/自检——这正是要测的分配问题。
+    token 由会话用量计量（累计值取增量），未知用量显式标注；
+    超帽 censored 且按失败计。fake 只验 harness，capability_claim=false。
+    """
+    tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-S1-k{k}-"))
+    budget_wall = spec.get("budget_wall_s", task.get("budget_wall_s"))
+    budget_tools = spec.get("budget_tool_calls",
+                            task.get("budget_tool_calls"))
+    with run_env(tmp, executor=executor, repo_root=repo_root) as home:
+        cfg_dir = home / "config"
+        sha, _ = stage_config(repo_root, cfg_dir, "S1", budget_tokens,
+                              offline=(executor == "fake"))
+        t0 = time.time()
+        workspace = tmp / "workspace"
+        _write_setup_files(task, workspace)
+        goal = str(task.get("goal") or task.get("prompt") or "")
+        verifies = [str(v) for v in
+                    ((task.get("acceptance") or {}).get("verify_commands")
+                     or [])]
+        cap = _budget_cap(budget_tokens, home)
+        max_turns = int(spec.get("max_turns") or 8)
+        in_tok = out_tok = 0
+        prev_cum = (0, 0)
+        turns = 0
+        censored = False
+        why = ""
+        model = "fake-single" if executor == "fake" else "unknown"
+        usage_unknown = False
+        feedback = ""
+        done = False
+        for turn in range(1, max_turns + 1):
+            if cap is not None and in_tok + out_tok >= cap:
+                censored, why = True, f"token 预算帽触发（{in_tok + out_tok} ≥ {cap}）"
+                break
+            if budget_wall and time.time() - t0 >= float(budget_wall):
+                censored, why = True, f"wall 预算帽触发（≥{budget_wall}s）"
+                break
+            if budget_tools and turns >= int(budget_tools):
+                censored, why = True, f"tool_calls 预算帽触发（{turns} ≥ {budget_tools}）"
+                break
+            prompt = (
+                "你是单 lead agent，独立完成以下任务。你可以调查、改代码、"
+                "跑测试、自检迭代；不要拆分给其他 agent。\n"
+                f"目标：{goal}\n"
+                + (f"可见验收命令：{verifies}\n" if verifies else "")
+                + (f"上一轮验收反馈：\n{feedback}\n" if feedback else "")
+                + "完成后输出结论、证据和 DONE。")
+            turns += 1
+            if executor == "fake":
+                for a in (task.get("artifacts") or
+                          [{"path": "report.md",
+                            "content": f"# {task_id} 交付\n\n正文。\n"}]):
+                    f = workspace / str(a["path"])
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(str(a.get("content") or ""),
+                                 encoding="utf-8")
+                in_tok += _Q1_FAKE_SESSION_TOKENS[0]
+                out_tok += _Q1_FAKE_SESSION_TOKENS[1]
+                out_text = "S1 fake 剧本：产物已写出\nDONE"
+            else:
+                from agent_stack.agents import session as SESS
+                from agent_stack.ports import session as PSESSION
+                remaining = (int(float(budget_wall) - (time.time() - t0))
+                             if budget_wall else 900)
+                result = SESS.run(
+                    "executor", prompt, workspace,
+                    timeout=max(30, min(900, remaining)),
+                    session=(f"paper-{task_id}-s1-k{k}", "single-lead"),
+                    store=PSESSION.SessionStore(home / "topics"),
+                    fresh=(turn == 1), sandbox=True,
+                    model=str(spec.get("model") or ""))
+                cum = (int(getattr(result, "input_tokens", 0) or 0),
+                       int(getattr(result, "output_tokens", 0) or 0))
+                if cum == (0, 0):
+                    usage_unknown = True
+                # Hermes 用量是会话累计、外部驱动是单轮 delta：取
+                # max(累计增量, 本轮值) 的保守口径并标注来源。
+                in_tok += max(cum[0] - prev_cum[0], 0) if cum[0] >= prev_cum[0] else cum[0]
+                out_tok += max(cum[1] - prev_cum[1], 0) if cum[1] >= prev_cum[1] else cum[1]
+                prev_cum = (max(prev_cum[0], cum[0]),
+                            max(prev_cum[1], cum[1]))
+                model = str(getattr(result, "model", "") or model)
+                out_text = str(getattr(result, "out", "") or "")
+                if int(getattr(result, "rc", 0) or 0) != 0:
+                    why = f"session rc={result.rc}: {out_text[:200]}"
+                    break
+            ok, feedback = _visible_verify(task, workspace)
+            if ok and "DONE" in out_text:
+                done = True
+                break
+            if ok and not verifies:
+                done = "DONE" in out_text
+                if done:
+                    break
+        hidden = _hidden_acceptance(task, workspace)
+        passed = bool(hidden) if hidden is not None else done
+        if censored:
+            passed = False
+        sha_post = _sha256_file(cfg_dir / RANK_FILE)
+        row = {
+            "run_id": f"{task_id}-S1-{k:02d}-"
+                      f"{datetime.now().strftime('%Y%m%dT%H%M%S')}",
+            "task": task_id, "arm": "S1", "k": int(k),
+            "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "config_sha": sha, "config_sha_post": sha_post,
+            "executor": executor, "mode": executor,
+            "fake": executor == "fake",
+            "capability_claim": executor != "fake" and not usage_unknown,
+            "topic": f"paper-{task_id}-s1-k{k}",
+            "phase": "closed" if passed else "failed",
+            "outcome": "completed" if passed else "failed",
+            "root_phase": "", "first_pass": passed and turns <= 1,
+            "passed": passed, "score": 1.0 if passed else 0.0,
+            "hidden_acceptance_passed": hidden,
+            "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
+            "tokens": in_tok + out_tok, "calls": turns,
+            "tool_calls": turns, "call_fail_rate": 0.0,
+            "duration_s": round(time.time() - t0, 3),
+            "wall_s": round(time.time() - t0, 3), "active_s": 0.0,
+            "budget": {"tokens": cap,
+                       "wall_s": (float(budget_wall)
+                                  if budget_wall else None),
+                       "tool_calls": (int(budget_tools)
+                                      if budget_tools else None)},
+            "budget_tokens": budget_tokens,
+            "censored": censored, "censor_why": why,
+            "infra_events": 0, "steps": turns, "defects": [],
+            "model": model,
+            "supply_snapshot": "fake" if executor == "fake" else sha,
+            "usage_unknown": usage_unknown,
+            "usage_source": "fake" if executor == "fake" else "session_meter",
+            "failure_reason": ("" if passed else
+                               why or feedback[:300]
+                               or "hidden_acceptance_failed"),
+        }
+    if executor == "fake":
+        shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        print(f"  (paper-eval) S1 live run HOME 保留在 {tmp}（排查用）",
               file=sys.stderr)
     return row
 
@@ -1715,6 +1914,11 @@ def run_one(spec: dict) -> dict:
                              budget_tokens=budget_tokens,
                              repo_root=repo_root, task_id=task_id, k=k,
                              log=log)
+    if arm == "S1":
+        return _run_one_single(spec, task, executor=executor,
+                               budget_tokens=budget_tokens,
+                               repo_root=repo_root, task_id=task_id, k=k,
+                               log=log)
     tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-{arm}-k{k}-"))
     with run_env(tmp, executor=executor, repo_root=repo_root) as home:
         cfg_dir = home / "config"
@@ -1843,12 +2047,15 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
     if log is None:
         log = lambda m: print(m, file=sys.stderr)  # noqa: E731（进度走 stderr）
     done = done_keys(out)
+    # ABBA 交错：同题两臂相邻、顺序逐题翻转，防供给漂移/时段效应
+    # 系统性偏向先跑的臂（此前 tasks×arms×k 顺序全臂跑完才换臂）。
     cells = []
-    for task in tasks:
+    for index, task in enumerate(tasks):
         tb = task.get("budget_tokens")
         cap = int(tb) if tb is not None else budget_tokens
-        for arm in arms:
-            for i in range(1, max(1, int(k)) + 1):
+        seq = list(arms) if index % 2 == 0 else list(reversed(arms))
+        for i in range(1, max(1, int(k)) + 1):
+            for arm in seq:
                 cells.append((task, arm, i, cap))
     total = len(cells)
     n_done = sum(1 for t, a, i, _c in cells
@@ -1981,9 +2188,10 @@ from paper_common import load_jsonl_rows as _load_rows  # 共享助手（paper_c
 def build_report(rows: list[dict], base: str, k: int) -> dict:
     """collect / report 共用的报告底座（全部数字的一次性计算，只读输入）。
 
-    R5 纪律落点：permutation（p 值）只算主指标 escaped；first_pass 等
-    次指标只给效应量（Cohen's d + bootstrap CI），不做 p 值声明。
+    主指标 = 隐藏验收 passed（有 passed 字段时）；escaped/first_pass
+    为过程次指标，只给效应量不报 p。无 passed 的历史行回落 escaped。
     """
+    primary = "passed" if any("passed" in r for r in rows) else "escaped"
     return {
         "n": len(rows),
         "base": base,
@@ -1996,10 +2204,13 @@ def build_report(rows: list[dict], base: str, k: int) -> dict:
                                        if str(r.get("arm")) == arm],
                                       int(k))["pass_k"]
                           for arm in sorted({str(r.get("arm")) for r in rows})},
-        "paired_bootstrap": (paired_bootstrap(rows, "first_pass", base)
+        "primary_metric": primary,
+        "paired_bootstrap": (paired_bootstrap(rows, primary, base)
+                             + paired_bootstrap(rows, "first_pass", base)
                              + paired_bootstrap(rows, "escaped", base)),
-        "permutation": paired_permutation(rows, "escaped", base),
-        "cohen_d": (paired_cohen_d(rows, "first_pass", base)
+        "permutation": paired_permutation(rows, primary, base),
+        "cohen_d": (paired_cohen_d(rows, primary, base)
+                    + paired_cohen_d(rows, "first_pass", base)
                     + paired_cohen_d(rows, "escaped", base)),
         "pivot": pivot(rows),
         "capture_levels": capture_levels(rows),
@@ -2041,7 +2252,7 @@ def cmd_collect(a) -> int:
     for d in report["permutation"]:
         if d.get("p_value") is None:
             continue
-        print(f"  配对置换检验（主指标 escaped，R5 只对主指标报 p）："
+        print(f"  配对置换检验（主指标 {report.get('primary_metric')}，只对主指标报 p）："
               f"{d['arm']}−{d['vs']} p={d['p_value']:.4f} "
               f"（{d['n_tasks']} 题，{report['permutation_n']} 置换 "
               f"seed={report['seed']}）")

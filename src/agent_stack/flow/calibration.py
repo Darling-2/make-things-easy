@@ -118,8 +118,18 @@ def _shape_stats(rows: list[dict]) -> dict:
     for name, items in groups.items():
         n = len(items)
         ok = sum(1 for r in items if r.get("outcome") == "completed"
-                 or r.get("verdict") == "pass")
-        out[name] = {"n": n, "success_rate": (ok / n) if n else None}
+                 or r.get("verdict") in ("pass", "accept"))
+        tokens = [float(r.get("tokens_in") or 0)
+                  + float(r.get("tokens_out") or 0) for r in items]
+        known = [t for t in tokens if t > 0]
+        out[name] = {
+            "n": n, "success_rate": (ok / n) if n else None,
+            # 成本归一：只比成功率会奖励烧钱的拆分。无成本数据记
+            # None（未知不写 0），调阈时不拿它当证据。
+            "tokens_per_success": (round(sum(known) / ok, 1)
+                                   if known and ok else None),
+            "cost_coverage": round(len(known) / n, 4) if n else None,
+        }
     return out
 
 
@@ -154,7 +164,20 @@ def tune(rows: list[dict], *, path: Path | None = None,
     solo, split = stats["solo"], stats["split"]
     if solo["n"] >= min_n and split["n"] >= min_n:
         diff = split["success_rate"] - solo["success_rate"]
-        if abs(diff) >= _SIGNAL:
+        # 成本护栏：拆分成功率更高但每成功成本 > solo 的 1.5 倍时
+        # 不降门槛——那是烧钱买成功率，不是分解更高效。
+        cost_block = (
+            diff > 0
+            and split.get("tokens_per_success")
+            and solo.get("tokens_per_success")
+            and split["tokens_per_success"]
+            > 1.5 * solo["tokens_per_success"])
+        if cost_block:
+            reasons.append(
+                f"拆分成功率差 {diff:+.2f} 但每成功成本 "
+                f"{split['tokens_per_success']:.0f} > solo "
+                f"{solo['tokens_per_success']:.0f} 的 1.5 倍，不降门槛")
+        elif abs(diff) >= _SIGNAL:
             direction = -1 if diff > 0 else 1  # 拆分更好→降门槛
             for key in ("delegation_net_threshold", "fanout_min_slices"):
                 new = _clamp(key, values[key] + direction * STEP[key])
@@ -173,11 +196,19 @@ def tune(rows: list[dict], *, path: Path | None = None,
             f"样本不足（solo n={solo['n']}，split n={split['n']}，"
             f"门槛各 {min_n}），不调")
     # 调度权重：返工率信号（全部行）。
-    judged = [r for r in (rows or []) if isinstance(r, dict)
-              and r.get("verdict") in ("pass", "rework", "fail")]
+    # checker 实际词表 accept/revise/reject/abandon 与旧 pass/rework/
+    # fail 统一映射；此前只认旧词表，rework_rate 恒 0、调度权重
+    # 只能单向回归（校准三处断链之一）。
+    _verdict_map = {"pass": "pass", "accept": "pass",
+                    "rework": "rework", "revise": "rework",
+                    "reject": "rework", "fail": "fail",
+                    "abandon": "fail"}
+    judged = [_verdict_map[str(r.get("verdict") or "")]
+              for r in (rows or []) if isinstance(r, dict)
+              and str(r.get("verdict") or "") in _verdict_map]
     if len(judged) >= min_n:
-        rework_rate = sum(1 for r in judged
-                          if r["verdict"] == "rework") / len(judged)
+        rework_rate = sum(1 for v in judged
+                          if v == "rework") / len(judged)
         key = "scheduling_downstream_weight"
         if rework_rate >= 0.30:
             new = _clamp(key, values[key] + STEP[key])

@@ -79,6 +79,13 @@ class ExplorerEvolutionTests(unittest.TestCase):
         props = AR.internal_proposals(metrics)
         self.assertTrue(any("退化" in p["problem"] for p in props))
 
+    def test_code_signal_paths_are_posix(self):
+        # 同一问题跨平台必须同一身份：Windows 反斜杠路径会让
+        # 去重/冷却分叉（CI 实证重复提案抢占失败种子）。
+        code = AR._code_signals(ROOT)
+        for _n, path in code["largest"]:
+            self.assertNotIn("\\", path)
+
     def test_largest_file_unchanged_not_reproposed(self):
         metrics = {"attempts": 0, "failure_modes": [],
                    "checker_disagreements": 0, "tokens_per_attempt": None,

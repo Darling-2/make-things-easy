@@ -371,8 +371,14 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
         check("沙箱命令循环成功", result.rc == 0, str(result.error))
         tool_text = "\n".join(str(m.get("content"))
                               for m in result.conversation)
-        check("命令真跑了", "marker" in tool_text, tool_text[:200])
-        check("workspace 内可写", (ws / "made.txt").exists())
+        if "命令未执行" in tool_text:
+            # netns 不可用（如本机 VM）时降级 fail-closed：命令不跑、
+            # workspace 无产物、secret 更不可见——拒绝本身就是正确结果。
+            check("网络未隔离时拒绝执行且无产物",
+                  not (ws / "made.txt").exists(), tool_text[:200])
+        else:
+            check("命令真跑了", "marker" in tool_text, tool_text[:200])
+            check("workspace 内可写", (ws / "made.txt").exists())
         if SB.BWRAP:
             check("宿主 secret 路径不可见",
                   "HOSTSECRET" not in tool_text, tool_text[:200])
@@ -387,7 +393,7 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
             out = agent._tool(RunRequest(role="executor", prompt="x",
                                          cwd=ws),
                               "run_command", {"command": "echo hi"})
-        check("降级标注进工具结果", "沙箱降级" in out and "hi" in out, out)
+        check("无沙箱默认拒绝执行", "命令未执行" in out, out)
         after = obslog.counters().get(
             "agent_stack_sandbox_api_agent_degraded_total", 0)
         check("降级事件计数 +1", after == before + 1, f"{before}->{after}")
@@ -428,11 +434,13 @@ def test_api_agent_empty_content_retry(tmp: Path) -> None:
 def test_windows_command_guard() -> None:
     """Windows 无 bwrap 时的命令护栏：只放行工作区内只读检查/测试类命令。"""
     from agent_stack.agents.drivers.api_agent import _win_command_allowed
-    for cmd in ("python --version", "python -m unittest discover -s tests",
-                "git status", "dir", "type README.md"):
+    for cmd in ("git status", "dir", "type README.md"):
         check(f"Windows 白名单放行 {cmd}", _win_command_allowed(cmd) == "",
               _win_command_allowed(cmd))
-    for cmd in ("del /s /q x", "pip install pytest",
+    # 解释器命令默认拒绝：模型先 write_file 再 python 执行 = 任意代码，
+    # 前缀白名单挡不住；确需裸跑走 AGENT_STACK_ALLOW_UNSANDBOXED_SHELL。
+    for cmd in ("python --version", "python -m unittest discover -s tests",
+                "del /s /q x", "pip install pytest",
                 'python -c "import os; os.system(\'x\')"',
                 "powershell -c dir", "type ../secret.txt", "cmd /c dir"):
         check(f"Windows 护栏拒绝 {cmd}", bool(_win_command_allowed(cmd)), cmd)

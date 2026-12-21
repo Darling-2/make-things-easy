@@ -14,6 +14,10 @@
 · **落盘优先**：先写行，再投递；进程崩溃不会丢回执。
 · **幂等**：同一 topic / request_id / outcome 只入队一次；重复调用返回原行。
 · **有界重试**：失败按指数退避，超过上限转 dead，保留最后错误，不静默丢。
+  claim 即计一次 attempt（崩溃重投也消耗配额，毒行终会 dead）；
+  claim 默认尊重退避，人工强制重投显式 `force=True`。
+· **坏行隔离**：schema 不合格的行移入 `rows/quarantine/` 并留状态
+  墓碑，不毒死整队列扫描；终态墓碑阻止重 enqueue 复活重投。
 · **两层状态**：`state` 是队列状态（queued/delivered/acked/dead），
   `outcome` 是任务结果（succeeded/partial/failed）；两者不能混。
 · 不存密钥、不存完整报告；summary 有长度上限，产物只留经校验的清单引用。
@@ -21,6 +25,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
+import math
 import os
 import time
 import uuid
@@ -76,6 +83,124 @@ def _read(path: Path) -> dict:
     return read_json_object(path)
 
 
+def _quarantine_dir() -> Path:
+    p = _rows_read() / "quarantine"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _num(value) -> float | None:
+    """有限数值才算数；bool/字符串/NaN/inf 一律视为类型损坏。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _schema_problem(row: dict, expect_id: str = "") -> str:
+    """行 schema 校验。返回问题描述，空串=合格。
+
+    旧实现只看 id 是否相等：`attempts="x"` 这类类型损坏行能混进
+    队列，之后 `float()/int()` 在 list/due/stats 里抛错，**一行坏
+    毒死整队列扫描**。校验在读入口做，坏行隔离而不是抛错。
+    """
+    if not isinstance(row, dict) or not row:
+        return "empty_or_not_object"
+    rid = str(row.get("id") or "")
+    if len(rid) != 16 or any(c not in "0123456789abcdef" for c in rid):
+        return "bad_id"
+    if expect_id and rid != expect_id:
+        return "id_mismatch"
+    if str(row.get("state") or "") not in _STATES:
+        return "bad_state"
+    if not str(row.get("topic") or "").strip():
+        return "bad_topic"
+    for key in ("attempts", "max_attempts", "next_attempt_ts", "created_ts"):
+        if key in row and _num(row.get(key)) is None:
+            return f"bad_{key}"
+    if _num(row.get("attempts")) is not None and _num(row["attempts"]) < 0:
+        return "negative_attempts"
+    if _num(row.get("max_attempts")) is not None \
+            and _num(row["max_attempts"]) < 1:
+        return "bad_max_attempts"
+    return ""
+
+
+def _quarantine_row(path: Path, row: dict, problem: str) -> dict:
+    """把坏行移进 rows/quarantine/ 并留状态墓碑，返回墓碑 dict。
+
+    旧实现把坏行改名留在 rows/ 里，仍匹配 `*.json` glob 成幽灵行；
+    且已 delivered/dead 的行损坏后重 enqueue 会重置 queued 复活
+    重投。墓碑保留损坏前可读的 state（读不出记 unknown），enqueue
+    见墓碑按状态决定：终态不复活、unknown fail-closed。
+    """
+    qdir = _quarantine_dir()
+    stamp = int(time.time() * 1000)
+    dest = qdir / f"{path.stem}.corrupt-{stamp}.json"
+    try:
+        os.replace(path, dest)
+    except OSError:
+        dest = path  # 移不走也留墓碑；list 会再次尝试隔离
+    tombstone = {
+        "id": path.stem,
+        "state": str(row.get("state") or "") if isinstance(row, dict) else "",
+        "topic": str(row.get("topic") or "") if isinstance(row, dict) else "",
+        "quarantined_at": _now(),
+        "problem": problem,
+        "corrupt_file": dest.name,
+    }
+    if tombstone["state"] not in _STATES:
+        tombstone["state"] = "unknown"
+    _atomic(qdir / f"{path.stem}.tombstone.json", tombstone)
+    return tombstone
+
+
+def _tombstone(item: str) -> dict:
+    return _read(_rows_read() / "quarantine" / f"{item}.tombstone.json")
+
+
+def _payload_fingerprint(fields: dict) -> str:
+    """入队 payload 指纹：同 id 异 payload 必须显形，不能静默吞。
+
+    只含身份性字段（收件人/目标/交付目录）；summary 是可再生
+    文本，重复入队改摘要按旧口径幂等返回原行，不算冲突。
+    """
+    body = json.dumps(fields, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _fingerprint_fields(topic: str, outcome: str, request_id: str,
+                        reply_to: str, artifacts, verify,
+                        completeness, delivery_dir: str, goal: str) -> dict:
+    # 指纹只含身份性字段。artifacts/verify/completeness 是证据字段：
+    # 重复入队省略证据（None/空）是合法重试，不算冲突；但两边都
+    # 给了且不一致时在 enqueue 里单独判冲突（见 _evidence_conflict）。
+    return {
+        "topic": topic, "outcome": outcome,
+        "request_id": str(request_id or "")[:200],
+        "reply_to": str(reply_to or "")[:400],
+        "delivery_dir": str(delivery_dir or ""),
+        "goal": str(goal or "")[:600],
+    }
+
+
+def _evidence_conflict(existing: dict, artifacts, verify,
+                       completeness) -> bool:
+    """证据字段两边都非空且不一致 → 冲突；任一省略不算。"""
+    pairs = ((existing.get("artifacts"), (artifacts or [])[:ARTIFACT_LIMIT]),
+             (existing.get("verify"), verify or None),
+             (existing.get("completeness"),
+              completeness or {"status": "unknown"}))
+    for old, new in pairs:
+        if old and new and old != new:
+            # completeness 的 unknown 是缺省占位，不与真实值冲突。
+            if old == {"status": "unknown"} or new == {"status": "unknown"}:
+                continue
+            return True
+    return False
+
+
 def delivery_id(topic: str, request_id: str, outcome: str) -> str:
     raw = f"{topic}|{request_id or topic}|{outcome}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
@@ -96,6 +221,9 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
     if outcome not in {"succeeded", "partial", "failed", "cancelled"}:
         outcome = "failed"
     rid = delivery_id(topic, idempotency_key or request_id, outcome)
+    fingerprint = _payload_fingerprint(_fingerprint_fields(
+        topic, outcome, request_id, reply_to, artifacts, verify,
+        completeness, delivery_dir, goal))
     directory = _rows_dir()
     path = directory / f"{rid}.json"
     # 行级锁覆盖“读旧行/恢复坏行/原子创建”，避免 exists 提前返回空 dict，
@@ -105,11 +233,55 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
         try:
             if path.exists():
                 existing = _read(path)
-                if existing.get("id") == rid:
+                problem = _schema_problem(existing, rid)
+                if not problem:
+                    old_fp = str(existing.get("payload_sha256") or "")
+                    if not old_fp:
+                        # 旧行无指纹：按行内字段现算比对，口径一致。
+                        old_fp = _payload_fingerprint(_fingerprint_fields(
+                            str(existing.get("topic") or ""),
+                            str(existing.get("outcome") or ""),
+                            str(existing.get("request_id") or ""),
+                            str(existing.get("reply_to") or ""),
+                            existing.get("artifacts"),
+                            existing.get("verify"),
+                            existing.get("completeness"),
+                            str(existing.get("delivery_dir") or ""),
+                            str(existing.get("goal") or "")))
+                    if old_fp != fingerprint or _evidence_conflict(
+                            existing, artifacts, verify, completeness):
+                        raise ValueError(
+                            f"delivery {rid} 已存在且 payload 不同"
+                            "（reply_to/goal/证据字段不一致）；"
+                            "同 id 异 payload 不静默覆盖，换 request_id/"
+                            "idempotency_key 或先处理旧行")
                     return existing
-                quarantine = path.with_suffix(
-                    f".corrupt-{int(time.time() * 1000)}.json")
-                os.replace(path, quarantine)
+                tombstone = _quarantine_row(path, existing, problem)
+                if tombstone["state"] in {DELIVERED, ACKED, DEAD}:
+                    # 终态行损坏：墓碑即事实，绝不重置 queued 复活重投。
+                    return {**existing, "id": rid,
+                            "state": tombstone["state"],
+                            "quarantined": True,
+                            "quarantine_problem": problem}
+                if tombstone["state"] == "unknown":
+                    raise ValueError(
+                        f"delivery {rid} 行损坏且原状态不可读，已隔离到 "
+                        f"rows/quarantine/（{problem}）；拒绝按新行复活，"
+                        "请人工确认是否已投递后再处理墓碑")
+                # state=queued 的坏行：尚未投递过，按新行重建安全。
+            else:
+                tombstone = _tombstone(rid)
+                if tombstone:
+                    state = str(tombstone.get("state") or "unknown")
+                    if state in {DELIVERED, ACKED, DEAD}:
+                        return {"id": rid, "topic": topic, "state": state,
+                                "outcome": outcome, "quarantined": True,
+                                "quarantine_problem":
+                                    str(tombstone.get("problem") or "")}
+                    if state == "unknown":
+                        raise ValueError(
+                            f"delivery {rid} 有状态未知的隔离墓碑；"
+                            "拒绝复活，请人工确认后处理 rows/quarantine/")
             row = {
                 "id": rid,
                 "topic": topic,
@@ -134,6 +306,7 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
                 "acked_by": "",
                 "dead_at": "",
                 "last_error": "",
+                "payload_sha256": fingerprint,
             }
             _atomic(path, row)
             return row
@@ -148,16 +321,44 @@ def load(item: str) -> dict:
     return _read(_rows_read() / f"{item}.json")
 
 
-def list(*, state: str = "", reply_to: str = "", topic: str = "",
-         limit: int = 200) -> list[dict]:
-    rows = []
+def _scan_rows() -> list[dict]:
+    """扫全部行；坏行逐行隔离（移 quarantine + 墓碑），不毒死全队。
+
+    隔离在行级锁内做，避免与 enqueue/_update 并发时把对方刚写好
+    的行当坏行移走。文件名不是 16 位 hex 的 .json 不是回执行
+    （如人工放的说明文件），直接跳过不隔离。
+    """
     directory = _rows_read()
     if not directory.is_dir():
         return []
-    for path in directory.glob("*.json"):
-        row = _read(path)
-        if not row:
+    rows = []
+    for path in sorted(directory.glob("*.json")):
+        stem = path.stem
+        if len(stem) != 16 or any(c not in "0123456789abcdef" for c in stem):
             continue
+        row = _read(path)
+        problem = _schema_problem(row, stem)
+        if problem:
+            with open(directory / f"{stem}.lock", "a+",
+                      encoding="utf-8") as lock:
+                FILELOCK.lock(lock)
+                try:
+                    if path.exists():
+                        row = _read(path)
+                        problem = _schema_problem(row, stem)
+                        if problem:
+                            _quarantine_row(path, row, problem)
+                            continue
+                finally:
+                    FILELOCK.unlock(lock)
+        rows.append(row)
+    return rows
+
+
+def list(*, state: str = "", reply_to: str = "", topic: str = "",
+         limit: int = 200) -> list[dict]:
+    rows = []
+    for row in _scan_rows():
         if state and str(row.get("state") or "") != state:
             continue
         if reply_to and str(row.get("reply_to") or "") != reply_to:
@@ -165,15 +366,15 @@ def list(*, state: str = "", reply_to: str = "", topic: str = "",
         if topic and str(row.get("topic") or "") != topic:
             continue
         rows.append(row)
-    rows.sort(key=lambda r: float(r.get("created_ts") or 0), reverse=True)
+    rows.sort(key=lambda r: _num(r.get("created_ts")) or 0.0, reverse=True)
     return rows[:max(1, int(limit))]
 
 
 def due(*, limit: int = 32) -> list[dict]:
     now = time.time()
     rows = [r for r in list(state=QUEUED, limit=10_000)
-            if float(r.get("next_attempt_ts") or 0) <= now]
-    rows.sort(key=lambda r: float(r.get("created_ts") or 0))
+            if (_num(r.get("next_attempt_ts")) or 0.0) <= now]
+    rows.sort(key=lambda r: _num(r.get("created_ts")) or 0.0)
     return rows[:max(1, int(limit))]
 
 
@@ -186,6 +387,11 @@ def _update(item: str, fn) -> dict:
             row = load(item)
             if not row:
                 raise ValueError("delivery 不存在")
+            problem = _schema_problem(row, item)
+            if problem:
+                raise ValueError(
+                    f"delivery {item} 行损坏（{problem}），拒绝在其上"
+                    "做状态迁移；list/enqueue 会隔离它并留墓碑")
             fn(row)
             _atomic(_rows_dir() / f"{item}.json", row)
             return row
@@ -193,18 +399,42 @@ def _update(item: str, fn) -> dict:
             FILELOCK.unlock(fh)
 
 
-def claim(item: str, *, owner: str, ttl_s: float = 120.0) -> dict | None:
-    """原子取得发送租约；已 delivered/acked/dead 或他人租约未到期返回 None。"""
+def claim(item: str, *, owner: str, ttl_s: float = 120.0,
+          force: bool = False) -> dict | None:
+    """原子取得发送租约；已 delivered/acked/dead 或他人租约未到期返回 None。
+
+    三条收紧（审计确认的毒行/绕退避窗口）：
+    · **claim 即计一次 attempt**（预增）：发送后崩溃、租约到期重投
+      也消耗配额，反复崩溃的毒行 attempts 单调增长、终会 dead，
+      不再热重试永生。`mark_attempt` 不再重复计数；显式
+      `release_claim`（确认没发）才退回这一次。
+    · **尊重退避**：`next_attempt_ts` 未到默认拒绝 claim，自动与
+      人工路径同口径；人工强制重投显式传 `force=True`。
+    · attempts 已达上限（上次 claim 后崩溃）→ 本次 claim 直接转
+      dead 并返回 None，不再多发一次。
+    """
     claimed = False
 
     def apply(row):
         nonlocal claimed
         now = time.time()
         lease = row.get("delivery_lease") or {}
-        until = float(lease.get("until_ts") or 0) if isinstance(lease, dict) else 0
+        until = (_num(lease.get("until_ts")) or 0.0) \
+            if isinstance(lease, dict) else 0.0
         if row.get("state") != QUEUED or until > now:
             return
-        # claim 是显式投递（可人工重投绕过退避）；自动调度走 due() 过滤退避。
+        attempts = int(_num(row.get("attempts")) or 0)
+        max_attempts = int(_num(row.get("max_attempts"))
+                           or DEFAULT_MAX_ATTEMPTS)
+        if attempts >= max_attempts:
+            row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0,
+                       last_error=str(row.get("last_error") or
+                                      "attempts 已达上限（claim 后未落账）")[:1000])
+            row.pop("delivery_lease", None)
+            return
+        if not force and (_num(row.get("next_attempt_ts")) or 0.0) > now:
+            return
+        row["attempts"] = attempts + 1
         row["delivery_lease"] = {
             "owner": str(owner), "token": uuid.uuid4().hex,
             "until_ts": now + max(5.0, ttl_s)}
@@ -216,16 +446,21 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0) -> dict | None:
 
 def _lease_ok(row: dict, token: str) -> bool:
     lease = row.get("delivery_lease") or {}
-    return bool(token) and isinstance(lease, dict) \
-        and str(lease.get("token") or "") == token \
-        and float(lease.get("until_ts") or 0) >= time.time()
+    if not token or not isinstance(lease, dict):
+        return False
+    return hmac.compare_digest(str(lease.get("token") or ""), str(token)) \
+        and (_num(lease.get("until_ts")) or 0.0) >= time.time()
 
 
 def release_claim(item: str, token: str = "") -> dict:
+    """释放租约并退回 claim 预增的那一次 attempt（确认未发送）。"""
     def apply(row):
         if not token or not _lease_ok(row, token):
             return  # 空 token 不能清掉他人租约
         row.pop("delivery_lease", None)
+        if row.get("state") == QUEUED:
+            row["attempts"] = max(
+                0, int(_num(row.get("attempts")) or 0) - 1)
     return _update(item, apply)
 
 
@@ -268,11 +503,13 @@ def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
     def apply(row):
         if row.get("state") != QUEUED or not _lease_ok(row, lease_token):
             return False
-        attempts = int(row.get("attempts") or 0) + 1
-        row["attempts"] = attempts
+        # attempts 已在 claim 时预增，这里只落结果不重复计数；
+        # 否则"claim 计数 + 失败计数"会让配额消耗翻倍。
+        attempts = int(_num(row.get("attempts")) or 0)
         row["last_error"] = str(error or "")[:1000]
         row.pop("delivery_lease", None)
-        if attempts >= int(row.get("max_attempts") or DEFAULT_MAX_ATTEMPTS):
+        if attempts >= int(_num(row.get("max_attempts"))
+                           or DEFAULT_MAX_ATTEMPTS):
             row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0)
             return True
         delay = backoff_s if backoff_s is not None else min(
@@ -295,13 +532,33 @@ def try_mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
                          lease_token=lease_token)
 
 
-def mark_dead(item: str, error: str) -> dict:
+def mark_dead(item: str, error: str, *, lease_token: str = "") -> dict:
+    """把一行打成 dead。必须持有有效发送租约。
+
+    旧签名无 token：任何调用方都能在别人发送途中把行打成 dead，
+    发送方随后 mark_delivered 被 fencing 拒绝，回执实际发了却
+    记 dead。兼容口径：仓内无旧调用方；外部调用方先 `claim`
+    拿 token 再 mark_dead（人工处置同理，claim 即处置权）。
+    无/错 token 一律抛 ValueError，不静默无-op。
+    """
+    applied = False
+
     def apply(row):
+        nonlocal applied
         if row.get("state") != QUEUED:
             return  # 已投递/已确认的回执不能被打成 dead
-        row.update(state=DEAD, dead_at=_now(), last_error=str(error or "")[:1000],
+        if not _lease_ok(row, lease_token):
+            raise ValueError(
+                "mark_dead 需要有效 lease_token（先 claim 取得处置权）")
+        row.update(state=DEAD, dead_at=_now(),
+                   last_error=str(error or "")[:1000],
                    next_attempt_ts=0.0)
-    return _update(item, apply)
+        row.pop("delivery_lease", None)
+        applied = True
+    row = _update(item, apply)
+    if not applied and row.get("state") == QUEUED:
+        raise ValueError("mark_dead 未生效：租约无效或已过期")
+    return row
 
 
 def ack(item: str, *, by: str = "external-hermes") -> dict:
@@ -313,6 +570,9 @@ def ack(item: str, *, by: str = "external-hermes") -> dict:
 
 
 def sent_path(item: str) -> Path:
+    item = str(item or "").strip()
+    if len(item) != 16 or any(c not in "0123456789abcdef" for c in item):
+        raise ValueError("delivery id 无效")
     return _sent_dir() / f"{item}.json"
 
 
@@ -330,7 +590,7 @@ def stats() -> dict:
         if state in counts:
             counts[state] += 1
         if state == QUEUED:
-            ts = float(row.get("created_ts") or 0)
+            ts = _num(row.get("created_ts")) or 0.0
             oldest = ts if oldest is None else min(oldest, ts)
     out = {"total": sum(counts.values()), **counts}
     out["oldest_queued_at"] = (
@@ -345,13 +605,12 @@ def prune(*, days: int = 30) -> int:
     directory = _rows_read()
     if not directory.is_dir():
         return 0
-    for path in directory.glob("*.json"):
-        row = _read(path)
+    for row in _scan_rows():
         if str(row.get("state") or "") not in {ACKED, DEAD}:
             continue
-        if float(row.get("created_ts") or 0) > cutoff:
+        if (_num(row.get("created_ts")) or 0.0) > cutoff:
             continue
-        path.unlink(missing_ok=True)
+        (directory / f"{row['id']}.json").unlink(missing_ok=True)
         removed += 1
     return removed
 

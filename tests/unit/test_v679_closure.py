@@ -250,6 +250,80 @@ class ProductSurfaceTests(unittest.TestCase):
             self.assertTrue(any("ghost" in p for p in problems))
             self.assertTrue(any("mcp_servers" in p for p in problems))
 
+    def test_config_validate_fail_closed(self):
+        def problems_for(files: dict) -> list:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "config"
+                cfg.mkdir()
+                for name, data in files.items():
+                    (cfg / name).write_text(
+                        data if isinstance(data, str) else json.dumps(data),
+                        encoding="utf-8")
+                return config_cli.validate(Path(tmp))
+
+        # limits 未知键（拼错旋钮）不再静默跳过
+        probs = problems_for({"limits.json": {"flow": {"tickk_s": 30}}})
+        self.assertTrue(any("未知键" in p and "tickk_s" in p for p in probs),
+                        probs)
+        # limits 区间仍由 limits 自己校验
+        probs = problems_for({"limits.json": {"flow": {"tick_s": 1}}})
+        self.assertTrue(any("tick_s" in p for p in probs), probs)
+        # frozen 空清单拒绝
+        probs = problems_for({"frozen.json": {"frozen": []}})
+        self.assertTrue(any("frozen" in p and "为空" in p for p in probs),
+                        probs)
+        probs = problems_for({"frozen.json": {"frozen": ["/etc/passwd"]}})
+        self.assertTrue(any("相对路径" in p for p in probs), probs)
+        # runtime sandbox 非法枚举拒绝（此前静默当 auto）
+        probs = problems_for({"runtime.json": {"sandbox": "sometimes"}})
+        self.assertTrue(any("sandbox" in p for p in probs), probs)
+        # providers file:// base_url + 明文 key 拒绝
+        probs = problems_for({"providers.json": {
+            "default": "x",
+            "providers": {"x": {"base_url": "file:///etc/passwd",
+                                "api_key": "sk-" + "a" * 20}}}})
+        self.assertTrue(any("base_url" in p for p in probs), probs)
+        self.assertTrue(any("明文" in p for p in probs), probs)
+        # agents endpoint scheme + headers 明文 + MCP env 明文拒绝
+        probs = problems_for({"agents.json": {
+            "default": "api",
+            "drivers": {"api": {
+                "type": "api", "endpoint": "file:///tmp/x",
+                "headers": {"Authorization": "Bearer abcdefghij"}}},
+            "mcp_servers": {"fs": {
+                "enabled": True, "command": "npx",
+                "env": {"SERVICE_API_KEY": "plainsecret123"}}}}})
+        self.assertTrue(any("endpoint" in p for p in probs), probs)
+        self.assertTrue(any("headers" in p for p in probs), probs)
+        self.assertTrue(any("mcp_servers.fs.env" in p for p in probs), probs)
+        # life 开关类型错误拒绝
+        probs = problems_for({"life.json": {"auto_integrate": "yes"}})
+        self.assertTrue(any("auto_integrate" in p for p in probs), probs)
+        # 合法最小配置通过
+        probs = problems_for({
+            "frozen.json": {"frozen": ["config/frozen.json"]},
+            "runtime.json": {"engine": "hermes", "sandbox": "auto"},
+            "providers.json": {"default": "g", "providers": {
+                "g": {"base_url": "http://127.0.0.1:3001/v1",
+                      "key_env": "GATEWAY_KEY"}}},
+            "agents.json": {"default": "cli",
+                            "drivers": {"cli": {"type": "cli"}}}})
+        self.assertEqual(probs, [])
+
+    def test_config_bad_json_not_silent(self):
+        # config._read_json：缺文件用默认，坏文件抛 ConfigError 不回落
+        from agent_stack import config as CFG
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope.json"
+            self.assertEqual(CFG._read_json(missing, {"a": 1}), {"a": 1})
+            bad = Path(tmp) / "life.json"
+            bad.write_text("{坏", encoding="utf-8")
+            with self.assertRaises(CFG.ConfigError):
+                CFG._read_json(bad, {})
+            bad.write_text("[1,2]", encoding="utf-8")
+            with self.assertRaises(CFG.ConfigError):
+                CFG._read_json(bad, {})
+
     def test_paths_derived_not_hardcoded(self):
         for rel in ("scripts/life.py", "scripts/manager.py",
                     "scripts/scheduler.py", "scripts/topic.py",

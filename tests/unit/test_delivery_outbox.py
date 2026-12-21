@@ -39,8 +39,9 @@ def main() -> int:
             check("列表只有一行", len(O.list()) == 1)
             check("due 包含新行", [x["id"] for x in O.due()] == [row["id"]])
 
-            def lease(item: str) -> str:
-                claimed = O.claim(item, owner="unit-test", ttl_s=60)
+            def lease(item: str, *, force: bool = False) -> str:
+                claimed = O.claim(item, owner="unit-test", ttl_s=60,
+                                  force=force)
                 check("先取得发送租约", claimed is not None)
                 return str(claimed["delivery_lease"]["token"])
 
@@ -53,8 +54,11 @@ def main() -> int:
             check("next_attempt 在未来",
                   float(attempted["next_attempt_ts"]) > time.time() + 30)
 
+            check("退避未到 claim 被拒绝（不绕退避）",
+                  O.claim(row["id"], owner="unit-test") is None)
             delivered = O.mark_delivered(
-                row["id"], evidence="sent", lease_token=lease(row["id"]))
+                row["id"], evidence="sent",
+                lease_token=lease(row["id"], force=True))
             check("delivered 状态", delivered["state"] == O.DELIVERED)
             check("delivered_at 有值", bool(delivered["delivered_at"]))
             check("last_error 清空", delivered["last_error"] == "")
@@ -78,7 +82,7 @@ def main() -> int:
             O.mark_attempt(dead["id"], "e1", backoff_s=0,
                            lease_token=lease(dead["id"]))
             dead = O.mark_attempt(dead["id"], "e2", backoff_s=0,
-                                  lease_token=lease(dead["id"]))
+                                  lease_token=lease(dead["id"], force=True))
             check("超过上限转 dead", dead["state"] == O.DEAD, str(dead))
             check("dead 保留最后错误", dead["last_error"] == "e2")
 
@@ -91,6 +95,96 @@ def main() -> int:
             removed = O.prune(days=1)
             check("prune 清理过期 acked/dead", removed == 2, str(removed))
             check("prune 后仅剩 queued", len(O.list()) == 0)
+
+            # ── 租约收紧负向 ──────────────────────────────────
+            # claim 即计 attempt：claim 后崩溃（不落账）重投也消耗
+            # 配额，毒行 attempts 单调增长终会 dead，不热重试永生。
+            poison = O.enqueue("topic-poison", outcome="failed",
+                               max_attempts=2)
+            c1 = O.claim(poison["id"], owner="w1", ttl_s=5)
+            check("claim 预增 attempts", c1["attempts"] == 1, str(c1))
+            # 模拟崩溃：租约过期后另一 worker 接管再崩溃
+            aged = O.load(poison["id"])
+            aged["delivery_lease"]["until_ts"] = time.time() - 1
+            O._atomic(O.root() / "rows" / f"{poison['id']}.json", aged)
+            c2 = O.claim(poison["id"], owner="w2", ttl_s=5)
+            check("崩溃重投 attempts 继续增长", c2["attempts"] == 2, str(c2))
+            aged = O.load(poison["id"])
+            aged["delivery_lease"]["until_ts"] = time.time() - 1
+            O._atomic(O.root() / "rows" / f"{poison['id']}.json", aged)
+            check("attempts 达上限后 claim 转 dead 不再多发",
+                  O.claim(poison["id"], owner="w3") is None
+                  and O.load(poison["id"])["state"] == O.DEAD)
+
+            # release_claim 退回预增（确认未发送不消耗配额）
+            rel = O.enqueue("topic-rel", outcome="succeeded")
+            token = lease(rel["id"])
+            check("claim 后 attempts=1", O.load(rel["id"])["attempts"] == 1)
+            O.release_claim(rel["id"], token)
+            check("release 退回 attempts 且可再 claim",
+                  O.load(rel["id"])["attempts"] == 0
+                  and O.claim(rel["id"], owner="w") is not None)
+
+            # mark_dead 必须持租约 token
+            md = O.enqueue("topic-md", outcome="failed")
+            try:
+                O.mark_dead(md["id"], "人工处置")
+                raise AssertionError("mark_dead 无 token 应被拒绝")
+            except ValueError:
+                pass
+            check("mark_dead 无 token 拒绝且状态不变",
+                  O.load(md["id"])["state"] == O.QUEUED)
+            md_token = lease(md["id"])
+            try:
+                O.mark_dead(md["id"], "人工处置", lease_token="wrong")
+                raise AssertionError("mark_dead 错 token 应被拒绝")
+            except ValueError:
+                pass
+            check("mark_dead 持有效 token 生效",
+                  O.mark_dead(md["id"], "人工处置",
+                              lease_token=md_token)["state"] == O.DEAD)
+
+            # 同 id 异 payload 报错，不静默覆盖
+            pf = O.enqueue("topic-pf", outcome="succeeded",
+                           request_id="r1", reply_to="telegram:1")
+            try:
+                O.enqueue("topic-pf", outcome="succeeded",
+                          request_id="r1", reply_to="telegram:2")
+                raise AssertionError("同 id 异 reply_to 应报错")
+            except ValueError:
+                pass
+            check("同 id 异 payload 报错且原行不变",
+                  O.load(pf["id"])["reply_to"] == "telegram:1")
+
+            # 坏行隔离不毒全队：类型损坏行进 quarantine + 墓碑，
+            # 其余行照常 list/due/stats。
+            bad = O.enqueue("topic-bad", outcome="failed")
+            bad_row = O.load(bad["id"])
+            bad_row["attempts"] = "not-a-number"
+            O._atomic(O.root() / "rows" / f"{bad['id']}.json", bad_row)
+            good = O.enqueue("topic-good", outcome="succeeded")
+            listed = {r["id"] for r in O.list(limit=100)}
+            check("坏行不毒全队扫描",
+                  good["id"] in listed and bad["id"] not in listed
+                  and O.stats()["total"] == len(listed),
+                  f"{listed}")
+            qdir = O.root() / "rows" / "quarantine"
+            check("坏行进 quarantine 并留墓碑",
+                  (qdir / f"{bad['id']}.tombstone.json").is_file()
+                  and not (O.root() / "rows" / f"{bad['id']}.json").exists())
+
+            # 已 delivered 行损坏后重 enqueue 不复活
+            dv = O.enqueue("topic-dv", outcome="succeeded", request_id="r9")
+            O.mark_delivered(dv["id"], lease_token=lease(dv["id"]))
+            dv_row = O.load(dv["id"])
+            dv_row["created_ts"] = "损坏"
+            O._atomic(O.root() / "rows" / f"{dv['id']}.json", dv_row)
+            again_dv = O.enqueue("topic-dv", outcome="succeeded",
+                                 request_id="r9")
+            check("delivered 坏行重 enqueue 不复活 queued",
+                  again_dv["state"] == O.DELIVERED
+                  and again_dv.get("quarantined") is True,
+                  str(again_dv))
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

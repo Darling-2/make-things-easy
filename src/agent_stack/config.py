@@ -43,11 +43,28 @@ HERMES = HOME / ".hermes"
 CONFIG = STACK / "config"
 
 
+class ConfigError(RuntimeError):
+    """配置文件存在但不可用（坏 JSON / 顶层非对象 / 读不了）。
+
+    缺文件是合法的"用默认"，坏文件不是：静默回落默认会让生效配置
+    与文件内容长期不一致，人改了配置以为生效、系统其实在跑出厂值。
+    fail-closed 抛错，调用方要么修文件，要么删掉它明确用默认。
+    """
+
+
 def _read_json(p: Path, default: dict) -> dict:
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001  # noqa: swallow（缺文件/坏 JSON 用默认值）
+    if not p.is_file():
         return dict(default)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(
+            f"配置文件存在但不可解析：{p}（{exc}）；"
+            f"修复它或删除它用默认值，不静默回落") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"配置文件顶层必须是对象：{p}（实际 {type(data).__name__}）")
+    return data
 
 
 def life_cfg() -> dict:
@@ -123,7 +140,7 @@ def gateway_endpoint() -> tuple[str, str]:
     return url, secret("GATEWAY_KEY")
 
 
-def secret_permission_issues() -> list[str]:
+def secret_permission_issues(root: Path | None = None) -> list[str]:
     """POSIX 敏感文件权限体检：group/other 不该有权限位。只报告，不改权限。
 
     Windows 用 ACL 管权限，st_mode 的 0o077 位不适用 → 直接返回空表。
@@ -141,7 +158,10 @@ def secret_permission_issues() -> list[str]:
         if m & 0o077:
             issues.append(f"{p} 权限 {m:o} 过宽（建议 {want}）：chmod {want} {p}")
 
-    pdir = private_dir()
+    # root 给定时查该树下的 config/private（config validate --root 口径），
+    # 不给时查生效分区（含 AGENT_STACK_PRIVATE_DIR 挪位）。
+    pdir = (Path(root) / "config" / "private") if root is not None \
+        else private_dir()
     if pdir.is_dir():
         _check(pdir, "700")
         try:
@@ -151,7 +171,9 @@ def secret_permission_issues() -> list[str]:
         for child in children:
             if child.is_file() and not child.is_symlink():
                 _check(child, "600")
-    for p in secret_files():
+    files = ([pdir / "secrets.env", Path(root) / "config" / "stack.env"]
+             if root is not None else secret_files())
+    for p in files:
         if p.is_file():
             _check(p, "600")
     return issues

@@ -186,8 +186,11 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
     """投递一行；发送前抢占行级租约，避免并发重复调用外部 sink。"""
     store = store or TopicStore()
     item = str(row.get("id") or "")
+    # dispatch_one 是显式投递指定行（人工/即时重试），force 绕退避；
+    # dispatch_due 已走 due() 过滤，不受影响。
     claimed = OUTBOX.claim(
-        item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}")
+        item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}",
+        force=True)
     if claimed is None:
         return OUTBOX.load(item) or row
     row = claimed

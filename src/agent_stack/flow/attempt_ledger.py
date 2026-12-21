@@ -3,12 +3,21 @@
 事件账回答“发生了什么”，attempt ledger 回答“哪种工作方式在什么任务上
 以什么成本成功”。记录 append-only、字段有界；写失败不阻断交付，但返回
 False 供调用方留痕。checker confidence 在此只记录，不拦截。
+
+每行带身份与时间：`attempt_id`（调用方给或生成 uuid）、
+`idempotency_key`（缺省 = attempt_id；同 key 重复 append 不双计，
+重试/重放不会把校准样本灌水）、`ts_utc`（ISO 带时区，记账时刻 =
+attempt 结束时刻；调用方有真实开始时刻可给 `started_ts_utc`）。
+旧行没有这些字段：读取时标注 `_legacy_missing`，不伪造时间/身份，
+且同 key 的历史重复行在读取时去重（保留首行）。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = "attempt_ledger_v1"
@@ -30,12 +39,50 @@ def _bounded(value):
     return str(value)[:500]
 
 
-def append_attempt(topic_dir: Path | str, row: dict) -> bool:
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _existing_keys(path: Path) -> dict[str, dict]:
+    """账里已有的幂等键 → 首行。坏行跳过（与 read_attempts 同口径）。"""
+    out: dict[str, dict] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:  # noqa: swallow（账不存在=无已有键）
+        return out
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:  # noqa: swallow（坏行解析不了就不占幂等键，其余行照常去重）
+            continue
+        if not isinstance(row, dict):
+            continue
+        for key in (row.get("idempotency_key"), row.get("attempt_id")):
+            if key and str(key) not in out:
+                out[str(key)] = row
+    return out
+
+
+def append_attempt_record(topic_dir: Path | str,
+                          row: dict) -> tuple[bool, dict]:
+    """append 一条 attempt，返回 (是否落账, 账面行)。
+
+    幂等：row 带 `idempotency_key`（或 `attempt_id`）且账里已有同键
+    时不重复写，返回 (True, 已有行)——重试调用方拿到的是同一条
+    事实，校准样本不双计。写失败返回 (False, {})，不阻断交付。
+    """
     try:
         topic = Path(topic_dir)
         topic.mkdir(parents=True, exist_ok=True)
         clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
         clean["schema"] = SCHEMA
+        attempt_id = str(row.get("attempt_id") or uuid.uuid4())
+        clean["attempt_id"] = attempt_id[:200]
+        clean["idempotency_key"] = str(
+            row.get("idempotency_key") or attempt_id)[:200]
+        clean["ts_utc"] = str(row.get("ts_utc") or _now_utc())[:64]
+        if row.get("started_ts_utc"):
+            clean["started_ts_utc"] = str(row["started_ts_utc"])[:64]
         spec = row.get("spec")
         if spec is not None:
             material = json.dumps(spec, ensure_ascii=False, sort_keys=True,
@@ -47,6 +94,11 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
         with open(lock, "a+") as lock_fh:
             FILELOCK.lock(lock_fh)
             try:
+                existing = _existing_keys(path)
+                hit = (existing.get(clean["idempotency_key"])
+                       or existing.get(clean["attempt_id"]))
+                if hit is not None:
+                    return True, hit
                 with open(path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(clean, ensure_ascii=False,
                                         sort_keys=True) + "\n")
@@ -54,9 +106,14 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
                     os.fsync(fh.fileno())
             finally:
                 FILELOCK.unlock(lock_fh)
-        return True
+        return True, clean
     except OSError:  # noqa: swallow（账本是观测面，写失败返回 False 不阻断交付）
-        return False
+        return False, {}
+
+
+def append_attempt(topic_dir: Path | str, row: dict) -> bool:
+    ok, _record = append_attempt_record(topic_dir, row)
+    return ok
 
 
 def read_attempts(topic_dir: Path | str) -> list[dict]:
@@ -66,13 +123,26 @@ def read_attempts(topic_dir: Path | str) -> list[dict]:
     except OSError:  # noqa: swallow（账本不存在=尚无 attempt，不伪造记录）
         return []
     rows = []
+    seen: set[str] = set()
     for line in lines:
         try:
             row = json.loads(line)
         except ValueError:  # noqa: swallow（坏行跳过，保留其余 attempt 供校准）
             continue
-        if isinstance(row, dict):
-            rows.append(row)
+        if not isinstance(row, dict):
+            continue
+        # 历史重复行（幂等键上线前重试双写）读取时去重，保留首行，
+        # 校准样本不因旧账重复而灌水。无键旧行无法判定重复，原样保留。
+        keys = {str(row[k]) for k in ("idempotency_key", "attempt_id")
+                if row.get(k)}
+        if keys & seen:
+            continue
+        seen |= keys
+        missing = [k for k in ("ts_utc", "attempt_id") if not row.get(k)]
+        if missing:
+            # 旧行缺时间/身份：标注缺失，绝不伪造（OTel 导出据此写 null）。
+            row = {**row, "_legacy_missing": missing}
+        rows.append(row)
     return rows
 
 

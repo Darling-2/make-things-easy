@@ -295,5 +295,68 @@ class DirectoryAggregationTests(unittest.TestCase):
             for path in (self.node / "phase3_aggregated").rglob("*")))
 
 
+class GitHardeningTests(unittest.TestCase):
+    def _repo(self, td: str) -> Path:
+        ws = Path(td) / "ws"
+        ws.mkdir()
+        WS.ensure_git(ws)
+        return ws
+
+    def test_git_argv_carries_hardening(self):
+        seen = {}
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, **kw):
+            seen["argv"] = argv
+            seen["env"] = kw.get("env") or {}
+            return R()
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            with patch.object(WS.PEXEC, "run", side_effect=fake_run):
+                WS.changed_files(ws)
+        argv = seen["argv"]
+        self.assertEqual(argv[0], "git")
+        joined = " ".join(argv)
+        for needle in ("core.hooksPath=", "core.fsmonitor=",
+                       "core.sshCommand=false", "credential.helper=",
+                       "protocol.ext.allow=never", "commit.gpgsign=false"):
+            self.assertIn(needle, joined)
+        self.assertEqual(seen["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(seen["env"]["GIT_CONFIG_COUNT"], "0")
+        self.assertEqual(seen["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_preset_hooks_path_not_executed(self):
+        if os.name == "nt":
+            self.skipTest("hook 脚本语义为 POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            hooks = Path(td) / "hooks"
+            hooks.mkdir()
+            hook = hooks / "pre-commit"
+            hook.write_text(f"#!/bin/sh\ntouch {td}/PWNED\n",
+                            encoding="utf-8")
+            hook.chmod(0o755)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write(f"[core]\n\thooksPath = {hooks}\n")
+            (ws / "a.txt").write_text("hi", encoding="utf-8")
+            ok, _detail = WS.commit_worktree(
+                ws, {"write_set": ["a.txt"], "goal": "t"})
+            self.assertTrue(ok)
+            self.assertFalse((Path(td) / "PWNED").exists())
+
+    def test_preset_filter_config_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write('[filter "evil"]\n\tclean = touch PWNED\n')
+            with self.assertRaisesRegex(RuntimeError, "filter"):
+                WS.changed_files(ws)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,8 +33,13 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pyyaml"]
 
-# [project.scripts] 移除：真入口是 bin/agent-stack（bash），
-# pip install 的 python 入口会与 bash 版同名冲突
+# console entry point 只放 bootstrap，且不叫 agent-stack——
+# 真入口 bin/agent-stack 是 bash，同名会冲突。pip/pipx 装完先跑
+# agent-stack-bootstrap：探测能力、把出厂资源物化到用户配置目录
+# （~/.config/agent-stack 或平台等价）、生成 agents.json。
+# flow 推进器仍在 scripts/ 未入包，bootstrap 输出里如实标注。
+[project.scripts]
+agent-stack-bootstrap = "agent_stack.apps.bootstrap:main"
 
 
 [tool.setuptools]
@@ -42,6 +47,40 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# 出厂资源在 src/ 之外（config/、roles/、dashboard/），setuptools
+# package-data 只收包内文件、"../" 模式会被静默丢弃（实测），故走
+# data-files 落到 <prefix>/share/agent-stack/，与仓库布局同形；
+# apps/discovery.resource_root() 双路定位（仓库优先、包回落），
+# bootstrap 再物化到用户配置根。清单与 discovery.REQUIRED_RESOURCES
+# 及 MANIFEST.in 三处一致，test_v683_portability 钉住不漂移。
+# skills/ 无 src 运行时读者，不入包。
+[tool.setuptools.package-data]
+agent_stack = ["README.md"]
+
+[tool.setuptools.data-files]
+"share/agent-stack/config" = [
+  "config/actions.json", "config/agents.example.json",
+  "config/frozen.json", "config/life.example.json",
+  "config/limits.json", "config/model-limits.json",
+  "config/model-provenance.json", "config/model-rank-kind.json",
+  "config/model-rank.json", "config/models.json",
+  "config/providers.json", "config/rateplan.json",
+  "config/runtime.json", "config/scheduler.json",
+  "config/selfheal.json", "config/stack.env.example",
+]
+"share/agent-stack/roles" = ["roles/*.md"]
+"share/agent-stack/dashboard" = [
+  "dashboard/console.html", "dashboard/flow.html",
+  "dashboard/obs.html", "dashboard/manifest.webmanifest",
+  "dashboard/icon-192.png", "dashboard/icon-512.png",
+]
+"share/agent-stack/dashboard/vendor/light-ui" = [
+  "dashboard/vendor/light-ui/light-ui.js",
+  "dashboard/vendor/light-ui/running-border.css",
+  "dashboard/vendor/light-ui/LICENSE",
+  "dashboard/vendor/light-ui/NOTICE",
+]
 
 # 本仓库不用 pytest 跑测试，这一段的职责只是"别让 pytest 自作主张收集我们"。
 # tests/ 是脚本式测试：每个文件自带 check()、模块级执行、结尾 `sys.exit(1)`。

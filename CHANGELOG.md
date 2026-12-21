@@ -13,6 +13,8 @@
 - 供给口径统一：网关预设带统一 key_env（magpie=`MAGPIE_KEY`），probe 带鉴权且不回显密钥，/models 元数据保留（缺失标 unknown），预设可生成 provider/driver 条目；样例配置 `opts.mcp` 误放与密钥名不一致修复，config validate 新增未知字段等警告。
 - 厂商更新免疫：ApiAgent 参数协商（temperature/tools 摘除、max_tokens→max_completion_tokens，结论缓存）、原生 tool_calls 优先+文本协议降级、分段 content 拼接、completion id 不再当续跑锚。
 - MCP 生态：server 子进程 env 白名单（宿主密钥不全继承，`${VAR}` 显式引用）、协议版本协商、工具提示注入参数 schema、发现缓存键含声明哈希。
+- 远程 MCP：Streamable HTTP 传输（JSON/SSE 双响应、session id 回带、headers `${VAR}` 显式引用、坏声明 fail-closed），与 stdio 同口径错误分类；工具面零改动可用。
+- 分发形态：pip/pipx 可装（data-files 带 config/roles/dashboard 出厂资源 34 项、MANIFEST.in、entry point `agent-stack-bootstrap`）；包形态 bootstrap 物化资源到用户配置目录只补缺失。flow 推进器未入包，包形态还不能直接跑任务（如实标注）。
 - 未证明：内置 CLI 模板未逐家真机验证；真网关/真 MCP server 实连待真机冒烟（本地假网关/假 server 契约测试已覆盖路径）。
 
 ## [6.80.1] — 2026-12-21

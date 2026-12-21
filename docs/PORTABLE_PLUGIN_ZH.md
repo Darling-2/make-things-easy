@@ -108,8 +108,11 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   契约测试验证；真网关实连只剩端口/密钥冒烟，尚未在真机留证。
 - MCP 真第三方 server（如 npx filesystem）未做默认 CI 冒烟；
   协议层与 env 隔离经真子进程假 server 验证。
-- 分发形态仍是 clone 源码；pip/pipx 打包（package-data 带
-  config/roles/dashboard）未做。
+- pip/pipx 分发已做：wheel 经 data-files 带 config/roles/dashboard
+  出厂资源（share/agent-stack），`agent-stack-bootstrap` entry point
+  物化到用户配置目录并生成配置（本地 venv 实装验证）；但 flow
+  推进器（scripts/、bin/）未入包，包形态还不能直接跑任务，
+  其余入口需 AGENT_STACK_ROOT 指向用户配置目录。
 
 ## 未来裕量（防锁死规则）
 

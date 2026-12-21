@@ -14,18 +14,110 @@ Ollama 网关活没活（带鉴权探测，密钥只报有无）、agents.json �
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
+
+#: pip/pipx 分发必须带齐的出厂资源（相对资源根）。核过运行时读者：
+#: config/*.json 出厂默认（config.py/limits.py/core/execution/
+#: flow/workspace 冻结清单等按 <root>/config 读）、roles/*.md
+#: （core/capabilities.role_prompt）、dashboard 页面与 vendor
+#: （scripts/agent-dashboard.py 按 <root>/dashboard 读）。
+#: skills/ 无 src 运行时读者（是给外部 agent 的技能文档），不入包。
+#: pyproject 的 data-files 与 MANIFEST.in 必须与此清单一致，
+#: test_v683_portability 钉住三处不漂移。
+REQUIRED_RESOURCES = (
+    "config/actions.json", "config/agents.example.json",
+    "config/frozen.json", "config/life.example.json",
+    "config/limits.json", "config/model-limits.json",
+    "config/model-provenance.json", "config/model-rank-kind.json",
+    "config/model-rank.json", "config/models.json",
+    "config/providers.json", "config/rateplan.json",
+    "config/runtime.json", "config/scheduler.json",
+    "config/selfheal.json", "config/stack.env.example",
+    "roles/assembler.md", "roles/checker.md", "roles/executor.md",
+    "roles/explorer.md", "roles/handoff.md", "roles/manager.md",
+    "roles/planner.md", "roles/scribe.md",
+    "dashboard/console.html", "dashboard/flow.html",
+    "dashboard/obs.html", "dashboard/manifest.webmanifest",
+    "dashboard/icon-192.png", "dashboard/icon-512.png",
+    "dashboard/vendor/light-ui/light-ui.js",
+    "dashboard/vendor/light-ui/running-border.css",
+    "dashboard/vendor/light-ui/LICENSE",
+    "dashboard/vendor/light-ui/NOTICE",
+)
+
+
+def _env_get(environ, key: str):
+    """environ 显式给的优先，缺键回落进程环境（部分字典不遮蔽真 env）。"""
+    if environ is not None and key in environ:
+        return environ[key]
+    return os.environ.get(key)
+
+
+def repo_layout_root() -> Path | None:
+    """clone 布局的仓库根；包安装形态下返回 None。
+
+    判据与 runtime/paths.stack_root 同源（config/frozen.json 存在），
+    但不做它的 ~/agent-stack 回落——那正是包形态要区分开的。
+    """
+    source_root = Path(__file__).resolve().parents[3]
+    if (source_root / "config" / "frozen.json").is_file():
+        return source_root
+    return None
+
+
+def packaged_resource_root() -> Path | None:
+    """wheel data-files 落点 <data>/share/agent-stack；不存在返回 None。"""
+    candidates = [Path(sysconfig.get_path("data")) / "share" / "agent-stack",
+                  Path(sys.prefix) / "share" / "agent-stack"]
+    for cand in candidates:
+        if (cand / "config" / "frozen.json").is_file():
+            return cand
+    return None
+
+
+def resource_root() -> Path | None:
+    """出厂资源根：仓库布局优先，包布局（share/agent-stack）回落。"""
+    return repo_layout_root() or packaged_resource_root()
+
+
+def user_config_root(environ=None) -> Path:
+    """包安装形态的用户配置根：平台等价的 ~/.config/agent-stack。
+
+    Windows 用 %APPDATA%，其余 XDG_CONFIG_HOME 或 ~/.config。
+    结构与仓库根同形（其下 config/、roles/、dashboard/），
+    这样 AGENT_STACK_ROOT 指向它时其余模块零改动。
+    """
+    if platform.system() == "Windows":
+        base = _env_get(environ, "APPDATA") or str(
+            Path.home() / "AppData" / "Roaming")
+    else:
+        base = _env_get(environ, "XDG_CONFIG_HOME") or str(
+            Path.home() / ".config")
+    return Path(base) / "agent-stack"
+
+
+def resolve_root(root=None, environ=None) -> tuple[Path, str]:
+    """配置根解析（双路兼容）：显式 > AGENT_STACK_ROOT > 仓库布局
+    > 用户配置目录。返回 (根, 形态 repo|user-config|explicit)。"""
+    if root:
+        return Path(root), "explicit"
+    explicit = str(_env_get(environ, "AGENT_STACK_ROOT") or "").strip()
+    if explicit:
+        return Path(explicit), "explicit"
+    repo = repo_layout_root()
+    if repo is not None:
+        return repo, "repo"
+    return user_config_root(environ), "user-config"
 
 
 def _root(root) -> Path:
-    if root:
-        return Path(root)
-    from agent_stack.runtime.paths import stack_root
-    return stack_root()
+    return resolve_root(root)[0]
 
 
 def _platform(which) -> dict:
@@ -143,7 +235,7 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
     from agent_stack.agents import registry
     from agent_stack.gateways.model import external_gateway
     which_fn = which or shutil.which
-    base = _root(root)
+    base, mode = resolve_root(root, environ)
     agents = registry.discover(which=which_fn)
     if probe:
         for agent in agents:
@@ -156,7 +248,14 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
             gw, timeout=timeout, opener=opener, root=base,
             environ=environ))
     agents_cfg, cfg_error = _read_agents_config(base)
+    res_root = resource_root()
     return {
+        "install": {
+            "mode": mode, "root": str(base),
+            "resource_root": str(res_root) if res_root else "",
+            "resources_present": bool(res_root) and all(
+                (res_root / rel).is_file() for rel in REQUIRED_RESOURCES),
+        },
         "platform": _platform(which_fn),
         "agents": agents,
         "gateways": probes,
@@ -168,6 +267,12 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
 
 def render(rep: dict) -> str:
     lines = []
+    inst = rep.get("install") or {}
+    if inst:
+        lines.append(
+            f"安装形态：{inst.get('mode')} · 配置根 {inst.get('root')} · "
+            f"出厂资源 {inst.get('resource_root') or '未找到'}"
+            f"（{'齐全' if inst.get('resources_present') else '不齐/缺失'}）")
     plat = rep.get("platform") or {}
     if plat:
         def mark(tool):

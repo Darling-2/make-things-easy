@@ -279,10 +279,12 @@ def show(root: Path | None = None) -> str:
         mcp = agents.get("mcp_servers") or {}
         for name in sorted(mcp):
             decl = mcp[name] if isinstance(mcp[name], dict) else {}
+            target = (f"url={decl.get('url')}" if decl.get("url")
+                      else f"command={decl.get('command')}")
             lines.append(
                 f"    mcp {name}: "
                 f"{'enabled' if decl.get('enabled') else 'disabled'}"
-                f" command={decl.get('command')}")
+                f" {target}")
     try:
         from agent_stack import limits as LIM
         values = LIM.all_values()

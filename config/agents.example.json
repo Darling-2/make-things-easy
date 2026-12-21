@@ -90,6 +90,14 @@
       ],
       "env": {},
       "timeout_s": 30
+    },
+    "remote-http-example": {
+      "enabled": false,
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${REMOTE_MCP_TOKEN}"
+      },
+      "timeout_s": 30
     }
   }
 }

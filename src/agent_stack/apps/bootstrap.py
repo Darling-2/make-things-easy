@@ -35,11 +35,50 @@ _FALLBACK_SECRET_KEYS = ("GATEWAY_URL", "GATEWAY_KEY", "MAGPIE_KEY",
                          "DASH_TOKEN")
 
 
-def _root(root) -> Path:
-    if root:
-        return Path(root)
-    from agent_stack.runtime.paths import stack_root
-    return stack_root()
+def _root(root, environ=None) -> tuple[Path, str]:
+    """配置根双路解析：仓库布局优先，包安装形态落用户配置目录
+    （~/.config/agent-stack 或平台等价），形态随结果明说。"""
+    return discovery.resolve_root(root, environ)
+
+
+def materialize_resources(base: Path, *, check: bool = False) -> list[dict]:
+    """把出厂资源补齐到配置根（只补缺失，绝不覆盖用户改动）。
+
+    仓库布局下资源根就是配置根，天然齐全、零动作；包安装形态
+    资源在 share/agent-stack，物化到用户配置根后其余模块按
+    <root>/config、<root>/roles、<root>/dashboard 的老路径即可读。
+    资源根找不到时如实报一条 missing，不伪造齐全。
+    """
+    res = discovery.resource_root()
+    if res is None:
+        return [{"path": str(base), "action": "resources_missing",
+                 "detail": "未找到出厂资源（仓库布局与 share/agent-stack "
+                           "均无 config/frozen.json）；pip 安装形态请确认"
+                           " data-files 已随包安装"}]
+    if res.resolve() == base.resolve():
+        return []
+    missing = [rel for rel in discovery.REQUIRED_RESOURCES
+               if not (base / rel).is_file()]
+    if not missing:
+        return [{"path": str(base), "action": "exists",
+                 "detail": f"出厂资源已齐全（{len(discovery.REQUIRED_RESOURCES)} 项）"}]
+    if check:
+        return [{"path": str(base), "action": "would_materialize",
+                 "detail": f"将从 {res} 补齐 {len(missing)} 项出厂资源"
+                           "（只补缺失，不覆盖）"}]
+    copied = []
+    for rel in missing:
+        src = res / rel
+        if not src.is_file():
+            continue
+        dst = base / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+        copied.append(rel)
+    return [{"path": str(base), "action": "materialized",
+             "detail": f"从 {res} 补齐 {len(copied)}/"
+                       f"{len(discovery.REQUIRED_RESOURCES)} 项出厂资源"
+                       "（只补缺失，不覆盖）"}]
 
 
 def build_agents_config(matrix: dict) -> dict:
@@ -135,12 +174,14 @@ def run(*, root=None, check: bool = False, force: bool = False,
         which=None, opener=None, environ=None,
         timeout: float = 2.0) -> dict:
     """执行（或 --check 预演）bootstrap。返回结构化结果供 render/--json。"""
-    base = _root(root)
+    base, mode = _root(root, environ)
+    # 传原始 root 而非解析后的 base：discovery 自行解析，形态标注
+    # 与 bootstrap 一致（传 base 会被误标 explicit）。
     matrix = discovery.report(which=which, opener=opener,
                               gateways=BOOTSTRAP_GATEWAYS,
-                              timeout=timeout, root=base,
+                              timeout=timeout, root=root,
                               environ=environ)
-    actions: list[dict] = []
+    actions: list[dict] = materialize_resources(base, check=check)
 
     # ── agents.json：存在绝不覆盖，--force 先备份 ──
     agents_path = base / "config" / "agents.json"
@@ -196,12 +237,22 @@ def run(*, root=None, check: bool = False, force: bool = False,
     live = [g["gateway"] for g in matrix.get("gateways") or []
             if g.get("ok")]
     has_backend = bool(matrix.get("agents")) or bool(live)
-    next_steps = [
-        'python3 scripts/flow.py submit "你的第一个目标" '
-        "--origin human --name my-task",
-        "python3 scripts/flow.py run --topic my-task",
-        "python3 scripts/flow.py result my-task",
-    ]
+    if mode == "repo":
+        next_steps = [
+            'python3 scripts/flow.py submit "你的第一个目标" '
+            "--origin human --name my-task",
+            "python3 scripts/flow.py run --topic my-task",
+            "python3 scripts/flow.py result my-task",
+        ]
+    else:
+        # 包形态没有 scripts/ 与 bin/：如实说清，不给跑不通的命令。
+        next_steps = [
+            f"export AGENT_STACK_ROOT={base}  # 其余入口靠它定位配置根"
+            "（Windows: set AGENT_STACK_ROOT=…）",
+            "flow 推进器（scripts/flow.py）尚未入包：当前包形态可完成"
+            "探测+配置生成，跑任务需 clone 仓库或等 flow console "
+            "entry point 入包",
+        ]
     warnings = []
     if not has_backend:
         warnings.append("无可用后端：未发现 CLI agent 且无活网关，"
@@ -209,7 +260,8 @@ def run(*, root=None, check: bool = False, force: bool = False,
     if live:
         warnings.append(f"活网关 {live} 的 api 驱动 model 待选："
                         "填 config/agents.json 对应驱动的 model 后可用")
-    return {"root": str(base), "check": bool(check),
+    return {"root": str(base), "install_mode": mode,
+            "check": bool(check),
             "matrix": matrix, "actions": actions,
             "agents_config": agents_config,
             "has_backend": has_backend, "warnings": warnings,
@@ -218,6 +270,8 @@ def run(*, root=None, check: bool = False, force: bool = False,
 
 def render(result: dict) -> str:
     lines = [discovery.render(result.get("matrix") or {}), "",
+             f"配置根：{result.get('root')}（形态 "
+             f"{result.get('install_mode')}）",
              "bootstrap" + ("（--check 只读预演，未写任何文件）"
                             if result.get("check") else " 动作") + ":"]
     for action in result.get("actions") or []:
@@ -234,7 +288,7 @@ def render(result: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(
-        prog="bootstrap",
+        prog="agent-stack-bootstrap",
         description="一键 bootstrap：能力矩阵 → 生成 agents.json → "
                     "合并 secrets.env 模板键 → 第一个任务命令")
     parser.add_argument("--check", action="store_true",
@@ -243,7 +297,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="agents.json 已存在时先备份 .bak-<时间戳> 再生成")
     parser.add_argument("--json", action="store_true", help="机器可读输出")
     parser.add_argument("--root", default="",
-                        help="仓库根（默认文件位置推导；测试用）")
+                        help="配置根（默认：仓库布局优先，包安装形态落 "
+                             "~/.config/agent-stack 或平台等价目录）")
     args = parser.parse_args(argv)
     result = run(root=args.root or None, check=args.check,
                  force=args.force)

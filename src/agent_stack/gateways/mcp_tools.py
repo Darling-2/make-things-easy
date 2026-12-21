@@ -1,7 +1,8 @@
 """MCP 工具面 —— 把发现的 MCP 工具注入 agent，并让每次调用过控制面审计。
 
 分工（权责分明）：
-- ``gateways/mcp.py`` 只说协议（stdio JSON-RPC）；
+- ``gateways/mcp.py`` 只说协议（stdio / Streamable HTTP JSON-RPC，
+  本模块只认 discover/caller 接口，传输形态无感）；
 - 本模块是**工具面**：从 agents 配置声明发现工具、命名空间化
   （``mcp__<server>__<tool>`` 防同名冲突）、有界缓存发现结果、
   调用统一走 :meth:`McpToolSurface.call` 并落审计账；
@@ -213,10 +214,11 @@ def surface_from_config(cfg: dict | None = None, *,
 
 
 def _servers_key(servers: dict) -> str:
-    """server 声明内容哈希：改 command/args/env/cwd 立即失效。
+    """server 声明内容哈希：改 command/args/env/cwd/url/headers
+    立即失效。
 
-    只存哈希不存原文——声明 env 可能带字面密钥，缓存键没理由
-    把它再抄一份进进程状态。
+    只存哈希不存原文——声明 env/headers 可能带字面密钥，缓存键
+    没理由把它们再抄一份进进程状态。
     """
     raw = json.dumps(servers or {}, sort_keys=True, ensure_ascii=False,
                      default=str)

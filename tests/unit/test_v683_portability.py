@@ -343,6 +343,274 @@ def test_api_param_negotiation(tmp: Path) -> None:
         server.server_close()
 
 
+def test_packaging_resources_and_entry_point(tmp: Path) -> None:
+    """分发形态：资源清单三处一致 + entry point + 物化只补缺失。"""
+    from agent_stack.apps import bootstrap as BS
+    from agent_stack.apps import discovery as DISC
+    # 必需资源在仓库布局下真实存在（清单不是空话）
+    for rel in DISC.REQUIRED_RESOURCES:
+        check(f"必需资源存在 {rel}", (ROOT / rel).is_file())
+    check("资源根仓库优先", DISC.resource_root() == ROOT)
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    check("entry point 存在且不与 bash 同名",
+          'agent-stack-bootstrap = "agent_stack.apps.bootstrap:main"'
+          in pyproject)
+    # data-files 清单覆盖每个必需资源（roles 用 glob，其余逐个点名）
+    for rel in DISC.REQUIRED_RESOURCES:
+        named = f'"{rel}"' in pyproject or (
+            rel.startswith("roles/") and '"roles/*.md"' in pyproject)
+        check(f"pyproject 带资源 {rel}", named)
+    manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    for token in ("config/*.json", "roles/*.md", "dashboard/*.html",
+                  "dashboard/vendor/light-ui/light-ui.js"):
+        check(f"MANIFEST.in 带 {token}", token in manifest)
+    # 用户配置根：XDG 优先
+    uroot = DISC.user_config_root({"XDG_CONFIG_HOME": str(tmp / "xdg")})
+    check("用户配置根走 XDG", uroot == tmp / "xdg" / "agent-stack",
+          str(uroot))
+    # 物化：补齐缺失、绝不覆盖已有改动、--check 不写
+    user_root = tmp / "usercfg"
+    (user_root / "config").mkdir(parents=True)
+    (user_root / "config" / "limits.json").write_text(
+        '{"mine": true}', encoding="utf-8")
+    acts = BS.materialize_resources(user_root, check=True)
+    check("check 只预演", acts[0]["action"] == "would_materialize"
+          and not (user_root / "roles").exists())
+    acts = BS.materialize_resources(user_root)
+    check("物化补齐", acts[0]["action"] == "materialized"
+          and all((user_root / rel).is_file()
+                  for rel in DISC.REQUIRED_RESOURCES))
+    check("物化不覆盖用户改动",
+          (user_root / "config" / "limits.json").read_text()
+          == '{"mine": true}')
+    acts = BS.materialize_resources(user_root)
+    check("齐全后零动作标注", acts[0]["action"] == "exists")
+    # 显式 root 形态标注 + 输出明说配置根
+    def _down(req, timeout):
+        raise OSError("gateway down")
+    result = BS.run(root=user_root, which=lambda c: None, opener=_down)
+    check("形态标注 explicit", result["install_mode"] == "explicit")
+    check("输出明说配置根", str(user_root) in BS.render(result))
+    check("discovery install 分区",
+          result["matrix"]["install"]["mode"] == "explicit"
+          and result["matrix"]["install"]["resources_present"] is True)
+
+
+def test_mcp_http_transport() -> None:
+    """MCP Streamable HTTP：远程 server 与 stdio 同工具面。
+
+    假 server（http.server 线程）钉住：initialize 回
+    Mcp-Session-Id 且后续请求回带、notifications/initialized
+    的 202 无体容忍、tools/list 第一页 SSE（夹通知、多行
+    data）第二页 JSON 分页、headers 的 ${VAR} 发请求时展开
+    （声明里不落明文）、JSON-RPC error 搭 4xx 仍按 rpc 定性、
+    缺 protocolVersion 拒绝、超时结构化、坏声明 fail-closed。
+    """
+    import threading
+    import time as _time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from agent_stack.gateways import mcp as MCP
+
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a): return
+
+        def _send(self, status, body=b"", ctype="application/json",
+                  extra=None):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_DELETE(self):
+            seen.append({"rpc": "DELETE",
+                         "session": self.headers.get("Mcp-Session-Id")})
+            self._send(405)
+
+        def do_POST(self):
+            msg = json.loads(self.rfile.read(
+                int(self.headers["Content-Length"])))
+            method = msg.get("method", "")
+            seen.append({
+                "rpc": method,
+                "session": self.headers.get("Mcp-Session-Id"),
+                "auth": self.headers.get("Authorization"),
+                "accept": self.headers.get("Accept") or "",
+                "proto": self.headers.get("MCP-Protocol-Version"),
+            })
+            rid = msg.get("id")
+            if method == "initialize":
+                if self.path.startswith("/badinit"):
+                    result = {"capabilities": {},
+                              "serverInfo": {"name": "bad"}}
+                else:
+                    result = {"protocolVersion": "2025-03-26",
+                              "capabilities": {"tools": {}},
+                              "serverInfo": {"name": "remote-fake"}}
+                self._send(200, json.dumps(
+                    {"jsonrpc": "2.0", "id": rid,
+                     "result": result}).encode(),
+                    extra={"Mcp-Session-Id": "sess-123"})
+            elif method == "notifications/initialized":
+                self._send(202)
+            elif method == "tools/list":
+                params = msg.get("params") or {}
+                if not params.get("cursor"):
+                    note = json.dumps(
+                        {"jsonrpc": "2.0",
+                         "method": "notifications/tools/list_changed"})
+                    resp_head = ('{"jsonrpc": "2.0", "id": %d,'
+                                 % rid)
+                    resp_tail = json.dumps({"result": {
+                        "tools": [{"name": "echo",
+                                   "description": "回声",
+                                   "inputSchema": {"type": "object"}}],
+                        "nextCursor": "page2"}})[1:]
+                    sse = (f"event: message\ndata: {note}\n\n"
+                           f"data: {resp_head}\ndata: {resp_tail}\n\n")
+                    self._send(200, sse.encode(),
+                               ctype="text/event-stream")
+                else:
+                    check("分页 cursor 到达对端",
+                          params["cursor"] == "page2", str(params))
+                    self._send(200, json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "result": {
+                            "tools": [{"name": "boom",
+                                       "inputSchema":
+                                           {"type": "object"}}]}}).encode())
+            elif method == "tools/call":
+                name = (msg.get("params") or {}).get("name")
+                if name == "slow":
+                    _time.sleep(2)
+                    self._send(200, json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [], "isError": False}}).encode())
+                elif name == "echo":
+                    self._send(200, json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text":
+                                         json.dumps(
+                                             msg["params"]
+                                             ["arguments"])}],
+                            "isError": False}}).encode())
+                else:
+                    # JSON-RPC error 搭在 HTTP 400 上（规范形状）
+                    self._send(400, json.dumps(
+                        {"jsonrpc": "2.0", "id": rid, "error": {
+                            "code": -32602,
+                            "message": f"unknown tool {name}"}}).encode())
+            else:
+                self._send(200, json.dumps(
+                    {"jsonrpc": "2.0", "id": rid, "error": {
+                        "code": -32601,
+                        "message": f"no method {method}"}}).encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    os.environ["REMOTE_MCP_TOKEN_XYZ"] = "sekret-http"
+    try:
+        loaded = MCP.load_mcp_servers({"mcp_servers": {"remote": {
+            "url": f"{base}/mcp",
+            "headers": {"Authorization":
+                        "Bearer ${REMOTE_MCP_TOKEN_XYZ}"},
+            "timeout_s": 5}}})
+        cfg = loaded["remote"]
+        check("url 声明归一化为 http 传输",
+              cfg["transport"] == "http" and cfg["url"] == f"{base}/mcp")
+        check("声明不落明文密钥",
+              cfg["headers"]["Authorization"]
+              == "Bearer ${REMOTE_MCP_TOKEN_XYZ}"
+              and "sekret-http" not in json.dumps(cfg))
+
+        tools = MCP.discover_tools(cfg)
+        check("SSE 第一页 + JSON 第二页分页拿全工具",
+              [t["name"] for t in tools] == ["echo", "boom"]
+              and all(t["server"] == "remote" for t in tools),
+              str(tools))
+        rpcs = [s["rpc"] for s in seen]
+        check("握手顺序 initialize → initialized → list",
+              rpcs[:3] == ["initialize", "notifications/initialized",
+                           "tools/list"], str(rpcs))
+        check("initialize 不带 session、后续回带 Mcp-Session-Id",
+              seen[0]["session"] is None
+              and all(s["session"] == "sess-123"
+                      for s in seen[1:] if s["rpc"] != "DELETE"),
+              str(seen))
+        check("关闭时 DELETE 终止会话（405 容忍）",
+              any(s["rpc"] == "DELETE" and s["session"] == "sess-123"
+                  for s in seen), str(seen))
+        check("${VAR} header 发请求时展开",
+              all(s["auth"] == "Bearer sekret-http" for s in seen
+                  if s["rpc"] != "DELETE"), str(seen))
+        check("Accept 双形状 + 协商版本头回带",
+              "application/json" in seen[0]["accept"]
+              and "text/event-stream" in seen[0]["accept"]
+              and seen[2]["proto"] == "2025-03-26", str(seen))
+
+        result = MCP.call_tool(cfg, "echo", {"path": "a.txt"})
+        check("tools/call 经 HTTP 分发、参数原样到达",
+              json.loads(result["content"][0]["text"])
+              == {"path": "a.txt"}, str(result))
+
+        with MCP.McpClient(cfg) as client:
+            check("McpClient 按 url 形态分发到 HTTP 会话",
+                  isinstance(client, MCP.McpHttpClient)
+                  and client.protocol_version == "2025-03-26"
+                  and client.server_info.get("name") == "remote-fake")
+            try:
+                client.call_tool("nope")
+                check("未知工具应抛错", False)
+            except MCP.McpError as exc:
+                check("JSON-RPC error 搭 4xx 仍按 rpc 定性",
+                      exc.kind == "rpc" and exc.code == -32602,
+                      f"{exc.kind} {exc.code} {exc}")
+
+        try:
+            MCP.discover_tools({**cfg, "url": f"{base}/badinit"})
+            check("缺 protocolVersion 应拒绝", False)
+        except MCP.McpError as exc:
+            check("缺 protocolVersion → protocol 错误（与 stdio 同口径）",
+                  exc.kind == "protocol", f"{exc.kind} {exc}")
+
+        try:
+            MCP.call_tool(cfg, "slow", timeout=0.3)
+            check("慢响应应超时", False)
+        except MCP.McpTimeoutError as exc:
+            check("HTTP 超时 → McpTimeoutError",
+                  exc.kind == "timeout", f"{exc.kind} {exc}")
+
+        bad_decls = [
+            ({"command": "npx", "url": f"{base}/mcp"}, "两者都有"),
+            ({"timeout_s": 5}, "两者都缺"),
+            ({"url": "ftp://example.com/mcp"}, "非 http(s)"),
+            ({"url": "https://user:pw@example.com/mcp"}, "userinfo"),
+            ({"url": f"{base}/mcp", "headers": ["A: b"]}, "headers 非对象"),
+            ({"url": f"{base}/mcp",
+              "headers": {"Accept": "application/json"}}, "保留头"),
+            ({"url": f"{base}/mcp", "args": ["x"]}, "url 带 args"),
+            ({"command": "npx", "headers": {"A": "b"}}, "command 带 headers"),
+        ]
+        for raw, why in bad_decls:
+            try:
+                MCP.load_mcp_servers({"mcp_servers": {"x": raw}})
+                check(f"坏声明拒绝：{why}", False)
+            except MCP.McpError as exc:
+                check(f"坏声明拒绝：{why}",
+                      exc.kind == "config" and "x" in str(exc),
+                      f"{exc.kind} {exc}")
+    finally:
+        os.environ.pop("REMOTE_MCP_TOKEN_XYZ", None)
+        server.shutdown()
+        server.server_close()
+
+
 def main() -> int:
     test_manifests()
     print("  ✓ manifest 清单/覆盖/用户文件/校验")
@@ -370,6 +638,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         test_api_param_negotiation(Path(td))
     print("  ✓ ApiAgent 参数协商 + 分段 content")
+    with tempfile.TemporaryDirectory() as td:
+        test_packaging_resources_and_entry_point(Path(td))
+    print("  ✓ 分发资源清单/entry point/物化只补缺失")
+    test_mcp_http_transport()
+    print("  ✓ MCP Streamable HTTP（JSON/SSE/session/${VAR}/坏声明）")
     print("全部通过")
     return 0
 

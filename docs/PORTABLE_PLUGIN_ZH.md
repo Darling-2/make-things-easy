@@ -82,15 +82,26 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   `role=tool` 回填；网关拒 tools 时协商降级回文本 JSON 协议。
   分段 content（列表型）正常拼接；completion id 不再冒充
   会话续跑锚。
-- **MCP 工具生态**：stdio JSON-RPC client，协议版本协商接受
+- **MCP 工具生态**：stdio 与远程 Streamable HTTP（JSON/SSE
+  双响应、session id 回带）同一 client 面；协议版本协商接受
   对端新版（缺失才拒）；server 子进程 env 白名单（宿主密钥
   不全继承，声明里 `${VAR}` 显式引用才给）；工具提示注入
   参数 schema 摘要；发现缓存键含声明哈希，改配置立即失效；
-  每次调用过控制面审计。远程 MCP（Streamable HTTP）尚未接入，
-  是已知缺口。
-- **描述符/契约带 schema 版本**、未知字段容忍、缺字段不编造；
-  `config validate` 对未知字段、`opts.mcp` 误放、密钥名别名
-  不一致等给出警告点名，不再静默吞坏配置。
+  每次调用过控制面审计。生态 `.mcp.json` 可一键导入：
+  `python3 scripts/bootstrap.py --import-mcp <path>` 合并声明
+  但一律 `enabled: false`（导入外部代码声明不等于授权运行，
+  审查后人工启用），同名冲突跳过不覆盖，env/headers 里的
+  明文密钥警告点名（只报字段不报值），`--check` 可先预演。
+- **配置 schema 版本与迁移**：agents.json 带 `schema_version`
+  （bootstrap 生成即写入，当前 1）；无版本旧格式按 1 兼容，
+  高于本版的未来格式运行时 fail-closed 拒绝猜测。
+  `python3 scripts/bootstrap.py --upgrade` 把现有配置迁移到
+  当前格式（补版本、旧密钥名 `MAGPIE_API_KEY` 归一
+  `MAGPIE_KEY`、`opts.mcp` 误放上提顶层），先备份
+  `.bak-<时间戳>` 再写，幂等、已最新明说无事可做。
+  `config validate` 报告版本状态（缺失=旧格式警告提示迁移，
+  未来版本=错误），并对未知字段、`opts.mcp` 误放、密钥名
+  别名不一致等给出警告点名，不再静默吞坏配置。
 
 ## 任意设备
 

@@ -15,6 +15,8 @@
 - MCP 生态：server 子进程 env 白名单（宿主密钥不全继承，`${VAR}` 显式引用）、协议版本协商、工具提示注入参数 schema、发现缓存键含声明哈希。
 - 远程 MCP：Streamable HTTP 传输（JSON/SSE 双响应、session id 回带、headers `${VAR}` 显式引用、坏声明 fail-closed），与 stdio 同口径错误分类；工具面零改动可用。
 - 分发形态：pip/pipx 可装（data-files 带 config/roles/dashboard 出厂资源 34 项、MANIFEST.in、entry point `agent-stack-bootstrap`）；包形态 bootstrap 物化资源到用户配置目录只补缺失。flow 推进器未入包，包形态还不能直接跑任务（如实标注）。
+- 配置 schema 版本与迁移：agents.json 带 `schema_version`（当前 1，bootstrap 生成即写）；无版本旧格式兼容，未来版本运行时 fail-closed 拒绝猜测；`bootstrap --upgrade` 迁移现有配置（补版本、MAGPIE_API_KEY→MAGPIE_KEY、opts.mcp 上提，先备份、幂等）；config validate 报告版本状态（缺失警告、未来版本报错）。
+- .mcp.json 生态导入：`bootstrap --import-mcp <path>` 合并 stdio/HTTP server 声明，一律 disabled 待人工启用，同名跳过不覆盖，明文密钥警告点名不报值，agents.json 不存在时先生成再合并，--check 只预演。
 - 未证明：内置 CLI 模板未逐家真机验证；真网关/真 MCP server 实连待真机冒烟（本地假网关/假 server 契约测试已覆盖路径）。
 
 ## [6.80.1] — 2026-12-21

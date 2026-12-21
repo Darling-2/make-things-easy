@@ -22,8 +22,8 @@ from agent_stack.runtime.paths import home, life_dir, stack_root
 __all__ = ["validate", "warnings", "show", "main"]
 
 #: agents.json 已知顶层键（其余大概率拼错或放错层级）。
-_AGENTS_TOP_KEYS = {"default", "roles", "drivers", "mcp_servers",
-                    "note", "_note"}
+_AGENTS_TOP_KEYS = {"schema_version", "default", "roles", "drivers",
+                    "fallbacks", "mcp_servers", "note", "_note"}
 #: 驱动条目已知字段（drivers/__init__、shell、api_agent、http、
 #: mailbox、registry 实际读取的并集；新增读取方时同步扩这里）。
 _DRIVER_KEYS = {
@@ -99,6 +99,21 @@ def validate(root: Path | None = None) -> list[str]:
                     problems.append(
                         f"config/agents.json: default 指向未声明驱动 "
                         f"{default!r}")
+            from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
+            version = agents.get("schema_version")
+            if version is not None and (
+                    isinstance(version, bool)
+                    or not isinstance(version, int) or version < 1):
+                problems.append(
+                    "config/agents.json: schema_version 非法："
+                    f"{version!r}（应为正整数，当前 "
+                    f"{AGENTS_SCHEMA_VERSION}）")
+            elif isinstance(version, int) \
+                    and version > AGENTS_SCHEMA_VERSION:
+                problems.append(
+                    f"config/agents.json: schema_version={version} "
+                    f"高于本版支持的 {AGENTS_SCHEMA_VERSION}，"
+                    "运行时会拒绝加载，请升级 agent-stack")
             try:
                 from agent_stack.gateways.mcp import load_mcp_servers
                 load_mcp_servers(agents)
@@ -127,6 +142,12 @@ def warnings(root: Path | None = None) -> list[str]:
     if not isinstance(agents, dict):
         return []
     out: list[str] = []
+    if "schema_version" not in agents:
+        from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
+        out.append(
+            "config/agents.json: 无 schema_version（旧格式，按 "
+            f"{AGENTS_SCHEMA_VERSION} 兼容读取）；跑 "
+            "scripts/bootstrap.py --upgrade 迁移到当前格式")
     for key in sorted(set(agents) - _AGENTS_TOP_KEYS):
         out.append(f"config/agents.json: 未知顶层字段 {key!r}"
                    "（没人读，大概率拼错或放错层级）")
@@ -267,6 +288,14 @@ def show(root: Path | None = None) -> str:
         agents = {}
     if isinstance(agents, dict) and agents:
         drivers = agents.get("drivers") or {}
+        from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
+        version = agents.get("schema_version")
+        lines.append(
+            "  schema_version: "
+            + (f"{version}（本版支持 {AGENTS_SCHEMA_VERSION}）"
+               if version is not None else
+               f"缺失（旧格式，按 {AGENTS_SCHEMA_VERSION} 兼容；"
+               "bootstrap --upgrade 可迁移）"))
         lines.append(f"  default 驱动: {agents.get('default') or '(未设)'}")
         for name in sorted(drivers):
             drv = drivers[name] if isinstance(drivers[name], dict) else {}

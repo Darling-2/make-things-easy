@@ -621,6 +621,181 @@ def test_mcp_http_transport() -> None:
         server.server_close()
 
 
+
+def test_schema_version_and_migration(tmp: Path) -> None:
+    from agent_stack.apps import bootstrap as BS
+    from agent_stack.apps import config_cli as CFGCLI
+
+    cfg = BS.build_agents_config({"agents": [], "gateways": []})
+    check("bootstrap 生成带 schema_version",
+          cfg["schema_version"] == SHELL.AGENTS_SCHEMA_VERSION)
+
+    # 无版本旧格式兼容；未来版本 fail-closed 点名
+    old = _cfg(tmp, {"default": "cli", "drivers": {"cli": {"type": "cli"}}})
+    try:
+        check("无 schema_version 按旧格式兼容",
+              SHELL.load_agents_config()["default"] == "cli"
+              and SHELL.resolve("executor").kind == "cli")
+    finally:
+        _restore(old)
+    old = _cfg(tmp, {"schema_version": 99, "default": "cli",
+                     "drivers": {"cli": {"type": "cli"}}})
+    try:
+        try:
+            SHELL.resolve("executor")
+            check("未来 schema_version 应拒绝", False)
+        except DRIVERS.DriverConfigError as exc:
+            check("未来版本 fail-closed 点名",
+                  "99" in str(exc)
+                  and str(SHELL.AGENTS_SCHEMA_VERSION) in str(exc),
+                  str(exc))
+    finally:
+        _restore(old)
+
+    # 迁移纯函数：三件事 + 不改入参 + 幂等
+    legacy = {"default": "magpie", "drivers": {
+        "magpie": {"type": "api", "endpoint": "http://x/v1",
+                   "model": "m", "api_key_env": "MAGPIE_API_KEY",
+                   "opts": {"mcp": True}},
+        "cli": {"type": "cli"}}}
+    migrated, changes = BS.migrate_agents_config(legacy)
+    check("迁移三件事",
+          migrated["schema_version"] == SHELL.AGENTS_SCHEMA_VERSION
+          and migrated["drivers"]["magpie"]["api_key_env"]
+          == "MAGPIE_KEY"
+          and migrated["drivers"]["magpie"]["mcp"] is True
+          and "opts" not in migrated["drivers"]["magpie"]
+          and len(changes) == 3, str(changes))
+    check("迁移不改入参",
+          "schema_version" not in legacy
+          and legacy["drivers"]["magpie"]["api_key_env"]
+          == "MAGPIE_API_KEY")
+    again, changes2 = BS.migrate_agents_config(migrated)
+    check("迁移幂等", changes2 == [] and again == migrated)
+    try:
+        BS.migrate_agents_config({"schema_version": 99})
+        check("迁移拒绝未来版本", False)
+    except ValueError as exc:
+        check("迁移拒绝未来版本点名", "99" in str(exc))
+
+    # config validate：缺失=警告提示，未来版本=错误
+    (tmp / "config").mkdir(exist_ok=True)
+    agents = tmp / "config" / "agents.json"
+    agents.write_text(json.dumps(
+        {"default": "cli", "drivers": {"cli": {"type": "cli"}}}),
+        encoding="utf-8")
+    check("validate 缺失版本不报错",
+          not any("schema_version" in x
+                  for x in CFGCLI.validate(tmp)))
+    check("warnings 缺失版本提示迁移",
+          any("schema_version" in x and "--upgrade" in x
+              for x in CFGCLI.warnings(tmp)))
+    agents.write_text(json.dumps(
+        {"schema_version": 99, "default": "cli",
+         "drivers": {"cli": {"type": "cli"}}}), encoding="utf-8")
+    check("validate 未来版本报错",
+          any("schema_version=99" in x for x in CFGCLI.validate(tmp)))
+
+    # --upgrade 集成：备份 + 落盘 + 再跑无事可做；--check 不写
+    agents.write_text(json.dumps(legacy), encoding="utf-8")
+
+    def _down(req, timeout):
+        raise OSError("gateway down")
+    preview = BS.run(root=tmp, check=True, upgrade=True,
+                     which=lambda c: None, opener=_down)
+    check("upgrade --check 只预演",
+          preview["upgrade_changes"]
+          and "schema_version" not in json.loads(
+              agents.read_text(encoding="utf-8")))
+    result = BS.run(root=tmp, upgrade=True,
+                    which=lambda c: None, opener=_down)
+    on_disk = json.loads(agents.read_text(encoding="utf-8"))
+    backups = list((tmp / "config").glob("agents.json.bak-*"))
+    check("upgrade 落盘且备份",
+          on_disk["schema_version"] == SHELL.AGENTS_SCHEMA_VERSION
+          and on_disk["drivers"]["magpie"]["mcp"] is True
+          and len(backups) == 1 and result["upgrade_changes"])
+    result2 = BS.run(root=tmp, upgrade=True,
+                     which=lambda c: None, opener=_down)
+    check("upgrade 再跑幂等明说无事",
+          result2["upgrade_changes"] == []
+          and len(list((tmp / "config").glob("agents.json.bak-*"))) == 1)
+
+
+def test_mcp_import(tmp: Path) -> None:
+    from agent_stack.apps import bootstrap as BS
+
+    def _down(req, timeout):
+        raise OSError("gateway down")
+    (tmp / "config").mkdir(parents=True, exist_ok=True)
+    agents = tmp / "config" / "agents.json"
+    agents.write_text(json.dumps({
+        "schema_version": 1, "default": "cli",
+        "drivers": {"cli": {"type": "cli"}},
+        "mcp_servers": {"existing": {"command": "mine",
+                                     "enabled": True}}}),
+        encoding="utf-8")
+    source = tmp / ".mcp.json"
+    source.write_text(json.dumps({"mcpServers": {
+        "existing": {"command": "theirs"},
+        "fs": {"command": "npx", "args": ["-y", "server-fs"],
+               "env": {"API_TOKEN": "plain-secret-value",
+                       "SAFE": "${SAFE_REF}"}},
+        "remote": {"type": "http", "url": "https://example.com/mcp",
+                   "headers": {"Authorization": "Bearer ${TOK}"}},
+    }}), encoding="utf-8")
+
+    preview = BS.run(root=tmp, check=True, import_mcp=source,
+                     which=lambda c: None, opener=_down)
+    check("import --check 不写",
+          preview["mcp_import"]["imported"] == ["fs", "remote"]
+          and "fs" not in json.loads(
+              agents.read_text(encoding="utf-8"))["mcp_servers"])
+    result = BS.run(root=tmp, import_mcp=source,
+                    which=lambda c: None, opener=_down)
+    on_disk = json.loads(agents.read_text(encoding="utf-8"))
+    servers = on_disk["mcp_servers"]
+    check("import 合并且一律 disabled",
+          servers["fs"]["enabled"] is False
+          and servers["remote"]["enabled"] is False
+          and servers["remote"]["url"] == "https://example.com/mcp")
+    check("import 同名冲突跳过不覆盖",
+          result["mcp_import"]["skipped"] == ["existing"]
+          and servers["existing"]["command"] == "mine"
+          and servers["existing"]["enabled"] is True)
+    check("明文密钥警告点名不报值",
+          any("fs.env.API_TOKEN" in w for w in result["warnings"])
+          and not any("plain-secret-value" in w
+                      for w in result["warnings"])
+          and not any("SAFE" in w for w in result["warnings"]))
+    check("导入后备份旧文件",
+          len(list((tmp / "config").glob("agents.json.bak-*"))) == 1)
+
+    # agents.json 不存在：先生成再合并
+    fresh = tmp / "fresh"
+    fresh.mkdir()
+    result3 = BS.run(root=fresh, import_mcp=source,
+                     which=lambda c: None, opener=_down)
+    generated = json.loads(
+        (fresh / "config" / "agents.json").read_text(encoding="utf-8"))
+    check("无 agents.json 先生成再导入",
+          generated["schema_version"] == SHELL.AGENTS_SCHEMA_VERSION
+          and generated["mcp_servers"]["fs"]["enabled"] is False
+          and result3["mcp_import"]["imported"]
+          == ["existing", "fs", "remote"])
+
+    # 坏声明整批拒绝
+    bad = tmp / "bad.mcp.json"
+    bad.write_text(json.dumps({"mcpServers": {"x": {"type": "sse",
+                                                    "url": "https://e"}}}),
+                   encoding="utf-8")
+    try:
+        BS.parse_mcp_import(bad.read_text(encoding="utf-8"))
+        check("sse 声明应拒绝", False)
+    except ValueError as exc:
+        check("sse 声明拒绝点名", "sse" in str(exc))
+
+
 def main() -> int:
     test_manifests()
     print("  ✓ manifest 清单/覆盖/用户文件/校验")
@@ -653,6 +828,12 @@ def main() -> int:
     print("  ✓ 分发资源清单/entry point/物化只补缺失")
     test_mcp_http_transport()
     print("  ✓ MCP Streamable HTTP（JSON/SSE/session/${VAR}/坏声明）")
+    with tempfile.TemporaryDirectory() as td:
+        test_schema_version_and_migration(Path(td))
+    print("  ✓ schema 版本校验/迁移幂等/upgrade 备份")
+    with tempfile.TemporaryDirectory() as td:
+        test_mcp_import(Path(td))
+    print("  ✓ .mcp.json 导入 disabled/冲突跳过/明文警告")
     print("全部通过")
     return 0
 

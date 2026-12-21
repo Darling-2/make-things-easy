@@ -14,14 +14,22 @@
 
 不自动装 Hermes、不 enable 自治、不假设 bash/systemd（Windows
 同样可跑）。``--check`` 只读不写，先看清会发生什么再动手。
+
+另两个生态动作：``--upgrade`` 把现有 agents.json 迁移到当前
+schema 版本（备份后写、幂等）；``--import-mcp <path>`` 把生态
+标准 .mcp.json 的 server 声明合并进来，一律 disabled 待人工
+启用——导入外部代码声明不等于授权运行它。
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
 from agent_stack.apps import discovery
 from agent_stack.gateways.model import external_gateway
 
@@ -119,6 +127,7 @@ def build_agents_config(matrix: dict) -> dict:
                 "（claude/codex/hermes/gemini/opencode/aider…）或起"
                 " magpie/LiteLLM/Ollama 后重跑 bootstrap")
     config = {
+        "schema_version": AGENTS_SCHEMA_VERSION,
         "_note": "由 scripts/bootstrap.py 生成；可手改，重跑 bootstrap "
                  "不会覆盖（--force 先备份）。" + (f" {note}" if note else ""),
         "default": default,
@@ -127,6 +136,188 @@ def build_agents_config(matrix: dict) -> dict:
         "mcp_servers": {},
     }
     return config
+
+
+#: 旧密钥名别名（与 external_gateway.KEY_ENV_ALIASES 同口径，
+#: 迁移时归一；写死一份避免迁移纯函数依赖网关预设表形状）。
+_KEY_ENV_MIGRATIONS = {"MAGPIE_API_KEY": "MAGPIE_KEY"}
+
+
+def migrate_agents_config(cfg: dict) -> tuple[dict, list[str]]:
+    """agents.json 迁移到当前 schema（纯函数，不改入参）。
+
+    做三件事：补 ``schema_version``、旧密钥名别名归一
+    （MAGPIE_API_KEY → MAGPIE_KEY）、``opts.mcp`` 误放上提驱动
+    条目顶层（顶层已有 mcp 时以顶层为准，嵌套的删掉并点名）。
+    返回 (新配置, 变更清单)；已最新时变更为空（幂等）。
+    版本高于当前 = 未来格式，拒绝降级猜测，抛 ValueError。
+    """
+    if not isinstance(cfg, dict):
+        raise ValueError("agents 配置必须是对象")
+    new = copy.deepcopy(cfg)
+    changes: list[str] = []
+    version = new.get("schema_version")
+    if version is None:
+        new["schema_version"] = AGENTS_SCHEMA_VERSION
+        changes.append(f"补 schema_version={AGENTS_SCHEMA_VERSION}"
+                       "（旧格式无版本字段）")
+    elif isinstance(version, bool) or not isinstance(version, int) \
+            or version < 1:
+        raise ValueError(f"schema_version 非法：{version!r}"
+                         f"（应为正整数，当前 {AGENTS_SCHEMA_VERSION}）")
+    elif version > AGENTS_SCHEMA_VERSION:
+        raise ValueError(
+            f"schema_version={version} 高于本版支持的 "
+            f"{AGENTS_SCHEMA_VERSION}：拒绝降级迁移，请升级 agent-stack")
+    elif version < AGENTS_SCHEMA_VERSION:
+        new["schema_version"] = AGENTS_SCHEMA_VERSION
+        changes.append(f"schema_version {version} → "
+                       f"{AGENTS_SCHEMA_VERSION}")
+    for section in ("drivers", "roles"):
+        entries = new.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name in sorted(entries):
+            entry = entries[name]
+            if not isinstance(entry, dict):
+                continue
+            alias = str(entry.get("api_key_env") or "")
+            if alias in _KEY_ENV_MIGRATIONS:
+                entry["api_key_env"] = _KEY_ENV_MIGRATIONS[alias]
+                changes.append(
+                    f"{section}.{name}.api_key_env {alias} → "
+                    f"{_KEY_ENV_MIGRATIONS[alias]}（统一密钥名）")
+            if section != "drivers":
+                continue
+            opts = entry.get("opts")
+            if isinstance(opts, dict) and "mcp" in opts:
+                nested = opts.pop("mcp")
+                if "mcp" in entry:
+                    changes.append(
+                        f"drivers.{name}.opts.mcp 删除（顶层 mcp="
+                        f"{entry['mcp']!r} 为准，嵌套值 {nested!r} "
+                        "此前不生效）")
+                else:
+                    entry["mcp"] = nested
+                    changes.append(
+                        f"drivers.{name}.opts.mcp 上提顶层"
+                        "（ApiAgent 读顶层，嵌套此前不生效）")
+                if not opts:
+                    del entry["opts"]
+    return new, changes
+
+
+#: .mcp.json 声明里保留的字段（其余生态字段如 alwaysAllow 不
+#: 认识就丢弃并警告，不假装支持）。
+_MCP_IMPORT_FIELDS = ("command", "args", "env", "cwd", "url",
+                      "headers", "timeout_s")
+_SECRET_NAME_RE = re.compile(
+    r"(key|token|secret|password|passwd|auth|credential)", re.I)
+_SECRET_VALUE_RE = re.compile(
+    r"^(sk-|sk-ant-|ghp_|gho_|github_pat_|xox[baprs]-|AKIA|AIza|"
+    r"Bearer\s+\S+)", re.I)
+_VAR_REF_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def _plaintext_secret_warnings(name: str, decl: dict) -> list[str]:
+    """env/headers 里像明文密钥的值点名警告（只报字段，不报值）。
+
+    ``${VAR}`` 引用是正道不警告；字段名像密钥或值像已知密钥
+    前缀、且不是引用时警告。宁可多报：导入后是 disabled，
+    人工启用前正好改成引用。
+    """
+    out = []
+    for section in ("env", "headers"):
+        values = decl.get(section)
+        if not isinstance(values, dict):
+            continue
+        for key in sorted(values):
+            value = str(values[key])
+            if not value or _VAR_REF_RE.search(value):
+                continue
+            if _SECRET_NAME_RE.search(str(key)) \
+                    or _SECRET_VALUE_RE.search(value):
+                out.append(
+                    f"mcp {name}.{section}.{key} 像明文密钥"
+                    "（非 ${VAR} 引用）：已导入为 disabled，"
+                    "启用前改成 ${VAR} 引用并轮换该密钥")
+    return out
+
+
+def parse_mcp_import(text: str) -> tuple[dict, list[str]]:
+    """生态 .mcp.json 文本 → ({name: 声明}, 警告清单)。
+
+    声明经 gateways.mcp 归一化校验（坏声明整批拒绝点名，
+    不导入一半）；存回的是原声明的已知字段 + ``enabled: False``
+    ——导入不等于授权运行外部代码，启用必须人工改。
+    """
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f".mcp.json 不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict) \
+            or not isinstance(data.get("mcpServers"), dict):
+        raise ValueError('.mcp.json 形状应为 {"mcpServers": {name: '
+                         "{command/args/env 或 url/headers}}}")
+    from agent_stack.gateways.mcp import McpError, load_mcp_servers
+    decls: dict[str, dict] = {}
+    warnings: list[str] = []
+    for name in sorted(data["mcpServers"]):
+        raw = data["mcpServers"][name]
+        if not isinstance(raw, dict):
+            raise ValueError(f"mcpServers.{name} 必须是对象")
+        typ = str(raw.get("type") or "").strip().lower()
+        if typ in ("sse",):
+            raise ValueError(
+                f"mcpServers.{name} type=sse 本版不支持"
+                "（stdio 或 Streamable HTTP url）")
+        if typ and typ not in ("stdio", "http", "streamable-http"):
+            raise ValueError(f"mcpServers.{name} type={typ!r} 未知")
+        if typ == "stdio" and not raw.get("command"):
+            raise ValueError(f"mcpServers.{name} type=stdio 但无 command")
+        if typ in ("http", "streamable-http") and not raw.get("url"):
+            raise ValueError(f"mcpServers.{name} type={typ} 但无 url")
+        decl = {k: copy.deepcopy(raw[k]) for k in _MCP_IMPORT_FIELDS
+                if k in raw}
+        dropped = sorted(set(raw) - set(_MCP_IMPORT_FIELDS)
+                         - {"type", "enabled", "disabled"})
+        if dropped:
+            warnings.append(f"mcp {name} 未知字段 {dropped} 已丢弃"
+                            "（本版不认识，不假装支持）")
+        try:
+            # enabled=True 强制走归一化校验；存回仍是 disabled。
+            load_mcp_servers({"mcp_servers": {name: {**decl,
+                                                     "enabled": True}}})
+        except McpError as exc:
+            raise ValueError(f"mcpServers.{name} 声明非法：{exc}") \
+                from exc
+        decl["enabled"] = False
+        decls[str(name)] = decl
+        warnings.extend(_plaintext_secret_warnings(str(name), decl))
+    return decls, warnings
+
+
+def merge_mcp_import(cfg: dict, decls: dict) -> tuple[dict, list, list]:
+    """导入声明合并进配置（纯函数）。同名冲突跳过不覆盖。
+
+    返回 (新配置, 已导入名, 跳过名)。
+    """
+    new = copy.deepcopy(cfg)
+    servers = new.get("mcp_servers")
+    if servers is None:
+        servers = {}
+        new["mcp_servers"] = servers
+    if not isinstance(servers, dict):
+        raise ValueError("现有 agents.json mcp_servers 不是对象，"
+                         "拒绝合并导入")
+    imported, skipped = [], []
+    for name in sorted(decls):
+        if name in servers:
+            skipped.append(name)
+            continue
+        servers[name] = copy.deepcopy(decls[name])
+        imported.append(name)
+    return new, imported, skipped
 
 
 def template_secret_keys(root: Path) -> list[str]:
@@ -171,9 +362,19 @@ def _chmod_quiet(path: Path, mode: int) -> None:
 
 
 def run(*, root=None, check: bool = False, force: bool = False,
+        upgrade: bool = False, import_mcp=None,
         which=None, opener=None, environ=None,
         timeout: float = 2.0) -> dict:
-    """执行（或 --check 预演）bootstrap。返回结构化结果供 render/--json。"""
+    """执行（或 --check 预演）bootstrap。返回结构化结果供 render/--json。
+
+    ``upgrade`` 迁移现有 agents.json 到当前 schema；``import_mcp``
+    是 .mcp.json 路径，声明合并为 disabled。两者可同用（一次
+    备份一次写）；与 ``force``（整份重生成）互斥。坏输入抛
+    ValueError 点名，不写一半。
+    """
+    if force and (upgrade or import_mcp):
+        raise ValueError("--force 与 --upgrade/--import-mcp 互斥"
+                         "（重生成会冲掉迁移/导入结果）")
     base, mode = _root(root, environ)
     # 传原始 root 而非解析后的 base：discovery 自行解析，形态标注
     # 与 bootstrap 一致（传 base 会被误标 explicit）。
@@ -183,10 +384,90 @@ def run(*, root=None, check: bool = False, force: bool = False,
                               environ=environ)
     actions: list[dict] = materialize_resources(base, check=check)
 
-    # ── agents.json：存在绝不覆盖，--force 先备份 ──
+    # ── agents.json：存在绝不覆盖，--force 先备份；
+    #    --upgrade/--import-mcp 在现有内容上改，同样先备份 ──
     agents_path = base / "config" / "agents.json"
     agents_config = build_agents_config(matrix)
-    if agents_path.is_file() and not force:
+    upgrade_changes: list[str] = []
+    mcp_import: dict = {}
+    import_warnings: list[str] = []
+    if upgrade or import_mcp:
+        if agents_path.is_file():
+            try:
+                existing_cfg = json.loads(
+                    agents_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"现有 agents.json 不可解析，拒绝迁移/导入：{exc}"
+                ) from exc
+            if not isinstance(existing_cfg, dict):
+                raise ValueError("现有 agents.json 顶层必须是对象，"
+                                 "拒绝迁移/导入")
+            planned = existing_cfg
+        else:
+            # 不存在时先按 bootstrap 生成（当前 schema），再合并。
+            planned = agents_config
+        if upgrade:
+            planned, upgrade_changes = migrate_agents_config(planned)
+        elif isinstance(planned.get("schema_version"), int) \
+                and planned["schema_version"] > AGENTS_SCHEMA_VERSION:
+            raise ValueError(
+                f"现有 agents.json schema_version="
+                f"{planned['schema_version']} 高于本版支持的 "
+                f"{AGENTS_SCHEMA_VERSION}，拒绝导入合并")
+        imported: list[str] = []
+        skipped: list[str] = []
+        if import_mcp:
+            import_path = Path(import_mcp).expanduser()
+            try:
+                import_text = import_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ValueError(f"--import-mcp 读不到 {import_path}："
+                                 f"{exc}") from exc
+            decls, import_warnings = parse_mcp_import(import_text)
+            planned, imported, skipped = merge_mcp_import(planned, decls)
+            mcp_import = {"source": str(import_path),
+                          "imported": imported, "skipped": skipped}
+        agents_config = planned
+        write_needed = (not agents_path.is_file()
+                        or bool(upgrade_changes) or bool(imported))
+        detail_parts = []
+        if upgrade:
+            detail_parts.append(
+                "迁移：" + ("；".join(upgrade_changes)
+                           if upgrade_changes
+                           else "已是当前格式，无事可做"))
+        if import_mcp:
+            detail_parts.append(
+                f"导入 MCP {imported or '（无新增）'}（一律 disabled，"
+                "人工改 enabled:true 才启用）"
+                + (f"；同名跳过不覆盖 {skipped}" if skipped else ""))
+        if check:
+            actions.append({
+                "path": str(agents_path),
+                "action": ("would_create" if not agents_path.is_file()
+                           else "would_backup_and_write"
+                           if write_needed else "exists"),
+                "detail": "；".join(detail_parts)})
+        elif write_needed:
+            detail = "；".join(detail_parts)
+            if agents_path.is_file():
+                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                backup = agents_path.with_name(
+                    f"{agents_path.name}.bak-{stamp}")
+                backup.write_bytes(agents_path.read_bytes())
+                detail += f"；旧文件备份 {backup.name}"
+            agents_path.parent.mkdir(parents=True, exist_ok=True)
+            agents_path.write_text(
+                json.dumps(planned, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+            actions.append({"path": str(agents_path),
+                            "action": "written", "detail": detail})
+        else:
+            actions.append({"path": str(agents_path), "action": "exists",
+                            "detail": "；".join(detail_parts)
+                            + "；未写文件"})
+    elif agents_path.is_file() and not force:
         actions.append({"path": str(agents_path), "action": "exists",
                         "detail": "已存在，不覆盖（--force 先备份再生成）"})
     elif check:
@@ -253,7 +534,11 @@ def run(*, root=None, check: bool = False, force: bool = False,
             "探测+配置生成，跑任务需 clone 仓库或等 flow console "
             "entry point 入包",
         ]
-    warnings = []
+    warnings = list(import_warnings)
+    if mcp_import.get("imported"):
+        warnings.append(
+            f"导入的 MCP server {mcp_import['imported']} 均为 "
+            "disabled：审查声明后人工改 enabled:true 才启用")
     if not has_backend:
         warnings.append("无可用后端：未发现 CLI agent 且无活网关，"
                         "先装 agent 或起网关再提交任务")
@@ -262,6 +547,8 @@ def run(*, root=None, check: bool = False, force: bool = False,
                         "填 config/agents.json 对应驱动的 model 后可用")
     return {"root": str(base), "install_mode": mode,
             "check": bool(check),
+            "upgrade_changes": upgrade_changes,
+            "mcp_import": mcp_import,
             "matrix": matrix, "actions": actions,
             "agents_config": agents_config,
             "has_backend": has_backend, "warnings": warnings,
@@ -295,13 +582,25 @@ def main(argv: list[str] | None = None) -> int:
                         help="只读预演，不写任何文件")
     parser.add_argument("--force", action="store_true",
                         help="agents.json 已存在时先备份 .bak-<时间戳> 再生成")
+    parser.add_argument("--upgrade", action="store_true",
+                        help="迁移现有 agents.json 到当前 schema"
+                             "（补 schema_version、密钥名归一、"
+                             "opts.mcp 上提；先备份，幂等）")
+    parser.add_argument("--import-mcp", default="", metavar="PATH",
+                        help="导入生态 .mcp.json 的 server 声明"
+                             "（一律 disabled，同名跳过不覆盖）")
     parser.add_argument("--json", action="store_true", help="机器可读输出")
     parser.add_argument("--root", default="",
                         help="配置根（默认：仓库布局优先，包安装形态落 "
                              "~/.config/agent-stack 或平台等价目录）")
     args = parser.parse_args(argv)
-    result = run(root=args.root or None, check=args.check,
-                 force=args.force)
+    try:
+        result = run(root=args.root or None, check=args.check,
+                     force=args.force, upgrade=args.upgrade,
+                     import_mcp=args.import_mcp or None)
+    except ValueError as exc:
+        print(f"✗ {exc}")
+        return 2
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2,
                          default=str))

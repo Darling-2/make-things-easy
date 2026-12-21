@@ -35,6 +35,36 @@ from agent_stack.agents import drivers as DRIVERS
 
 _CLI_NAMES = {"cli", "hermes", "command"}
 
+#: agents.json 当前 schema 版本（单一事实源；bootstrap 生成/迁移、
+#: config_cli 校验都引用这里）。无此字段的旧配置按 1 兼容读取；
+#: 高于此版本的配置是未来格式，旧代码拒绝猜测（fail-closed）。
+AGENTS_SCHEMA_VERSION = 1
+
+
+def load_agents_config(cfg: dict | None = None) -> dict:
+    """读 agents 配置并校验 schema_version。
+
+    缺失 = 旧格式，按当前版本兼容；非法类型/小于 1 = 写坏了；
+    高于当前版本 = 未来格式，本版代码不许猜字段语义，直接点名
+    拒绝（升级系统，或用新版 bootstrap 处理后再跑）。
+    """
+    if cfg is None:
+        cfg = DRIVERS.config()
+    if not isinstance(cfg, dict):
+        raise DRIVERS.DriverConfigError("agents 配置必须是对象")
+    version = cfg.get("schema_version", AGENTS_SCHEMA_VERSION)
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or version < 1:
+        raise DRIVERS.DriverConfigError(
+            f"config/agents.json schema_version 非法：{version!r}"
+            f"（应为正整数，当前版本 {AGENTS_SCHEMA_VERSION}）")
+    if version > AGENTS_SCHEMA_VERSION:
+        raise DRIVERS.DriverConfigError(
+            f"config/agents.json schema_version={version} 高于本版"
+            f"支持的 {AGENTS_SCHEMA_VERSION}：拒绝按旧语义猜新格式，"
+            "请升级 agent-stack 后再跑")
+    return cfg
+
 
 @dataclass(frozen=True)
 class ShellDecision:
@@ -123,8 +153,8 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
     fallbacks 时显式降级（meta.degraded=True + tried 链进转录）；
     无 fallback 时 fail-closed 点名，绝不静默换人。
     """
+    cfg = load_agents_config()
     if agent:
-        cfg = DRIVERS.config()
         drivers_cfg = dict(cfg.get("drivers") or {})
         from agent_stack.agents import registry as REGISTRY
         reg = REGISTRY.build_registry(drivers_cfg)
@@ -175,7 +205,7 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
             "driver", driver,
             {"shell": "", "backend": typ, "agent": name})
 
-    drivers_cfg = dict(DRIVERS.config().get("drivers") or {})
+    drivers_cfg = dict(cfg.get("drivers") or {})
     agent_ref = opts.get("agent")
     api_ref = opts.get("api")
     if agent_ref:
@@ -266,4 +296,5 @@ def backend_status(role: str = "executor") -> dict:
             "why": f"CLI agent 可执行：{found}", "hint": ""}
 
 
-__all__ = ["ShellDecision", "backend_status", "resolve"]
+__all__ = ["AGENTS_SCHEMA_VERSION", "ShellDecision", "backend_status",
+           "load_agents_config", "resolve"]

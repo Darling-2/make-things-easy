@@ -17,6 +17,7 @@
 - 错误契约：`apps/user_error.py`，用户可见错误必须带下一步命令。
 - 上手：`flow.py setup` 阻塞项快速体检，结论先行只给一条下一步；
   README 快速开始改为先 setup 再提交，八个动词为人的入口。
+- 验收：`flow.py accept/reject`，打回立链接原交付的返工任务，收据落账。
 - 文档：新增 `docs/PRODUCT_UX_ZH.md` 契约与未完成项。
 
 ## [6.80.1] — 2026-12-21

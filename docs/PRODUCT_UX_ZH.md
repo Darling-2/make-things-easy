@@ -66,14 +66,19 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
 任务命令。只读探测，不写配置不碰密钥。深度体检仍走
 `agent-stack doctor` / diagnostics。
 
+## 验收（apps/acceptance.py）
+
+- `accept <任务>` 记录验收收据（幂等），系统拿到人的结局信号。
+- `reject <任务> --reason "..."` 记录打回收据并立链接原交付的
+  返工任务（原目标+打回原因+原交付位置，在原成果上修正）；
+  原任务保持 closed，终态证据不被改写；同因重复打回幂等。
+
 ## 未完成（诚实标注）
 
 - dashboard 第一屏尚未改成驾驶舱信息架构（待我决定队列 + 任务卡
   在前、系统健康折叠）；本批只落契约与只读路由，避免与并行线
   在 console.html 上冲突。契约稳定后前端接入、flow/obs 降为
   同外壳下钻视图、删演示数据与重复轮询。
-- 人的验收动作（accept / reject 打回并链接原交付）尚未落地；
-  现在不满意只能新开任务。
 - brief 版本化 amendment（改目标使受影响计划失效的显式账本）
   尚未落地；pause --instruction 是当前等价路径。
 - doctor --full 仍是 bash 内部清单；quick 已收敛，full 待迁移

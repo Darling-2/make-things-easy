@@ -914,6 +914,34 @@ def cmd_steer(args) -> int:
     return 0
 
 
+def cmd_accept(args) -> int:
+    from agent_stack.apps import acceptance as AC
+    try:
+        out = AC.accept(_store(), args.topic, note=args.note,
+                        who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    print(json.dumps(out, ensure_ascii=False) if args.json
+          else f"✓ 已验收 {args.topic}（收据已落账）")
+    return 0
+
+
+def cmd_reject(args) -> int:
+    from agent_stack.apps import acceptance as AC
+    try:
+        out = AC.reject(_store(), args.topic, reason=args.reason,
+                        who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ 已打回 {args.topic}，返工任务 {out['rework_task']} 已立项"
+              "（链接原交付，在原成果上修正）")
+        print(f"  盯返工：{out.get('next', '')}")
+    return 0
+
+
 def cmd_setup(args) -> int:
     from agent_stack.apps import onboarding as OB
     report = OB.quick_check()
@@ -1116,6 +1144,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--by", default="")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_steer)
+
+    p = sub.add_parser("accept", help="验收交付：记录接受收据")
+    p.add_argument("topic")
+    p.add_argument("--note", default="")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_accept)
+
+    p = sub.add_parser("reject", help="打回交付：说明原因，立链接原交付的返工任务")
+    p.add_argument("topic")
+    p.add_argument("--reason", required=True,
+                   help="哪里不满意、要改成什么样")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_reject)
 
     args = ap.parse_args(argv)
     return args.fn(args)

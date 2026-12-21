@@ -221,6 +221,9 @@ def _next_actions(state: str, name: str, *, has_decision: bool) -> list[dict]:
 
     if state == "done":
         add("result", "看交付结果", f"python3 scripts/flow.py result {name}")
+        add("accept", "验收通过", f"python3 scripts/flow.py accept {name}")
+        add("reject", "打回返工",
+            f'python3 scripts/flow.py reject {name} --reason "<原因>"')
         return acts
     if state == "failed":
         add("result", "看失败原因与已有成果",

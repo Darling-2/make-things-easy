@@ -16,7 +16,7 @@
 
 ### 2. 唯一执行循环领取任务
 
-`agent-flow.service` 持续运行 `flow.py --loop`。`flow.runner` 选择符合优先级、依赖和容量条件的 Topic，并持有执行 lease，避免两个主循环同时推进同一任务。Engine Router 根据 Topic 的 `engine_version` 把新任务送入 Quad 引擎；迁移前已存在的旧 Topic 仍可由旧 unit/workstream runner 排空。
+`agent-flow.service` 持续运行 `flow.py --loop`。`flow.runner` 选择符合优先级、依赖和容量条件的 Topic，并持有执行 lease，避免两个主循环同时推进同一任务。Engine Router 根据 Topic 的 `engine_version` 把新任务送入 Quad 引擎；legacy 引擎已删除，旧 Topic 只保留账本、不再推进（`intake.retry` 明确拒绝，需要以 Quad 重新提交）。
 
 ### 3. 从根向下探索并决定拆分
 

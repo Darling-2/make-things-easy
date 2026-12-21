@@ -23,8 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from agent_stack.contracts import (
-    PausedBy, Topic, TopicPhase, WorkstreamState)
+from agent_stack.contracts import PausedBy, Topic, TopicPhase
 from agent_stack.limits import intake_admission, unit_budget
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import obslog as OBS
@@ -405,8 +404,8 @@ def should_yield(store: TopicStore, topic: Topic) -> Topic | None:
 
 
 # ── 人处理完判死的 topic，把它放回队列 ───────────────────────
-#: 可以被"重试"送回去的阶段。终态不在其中：CLOSED 是交付完了，
-#: FAILED 是这次要重开的那个状态本身。
+#: 受控重开（quad-escalation-resolve / human_actions.recover）可回到的阶段。
+#: 终态不在其中：CLOSED 是交付完了，FAILED 是这次要重开的那个状态本身。
 RETRY_PHASES = {
     TopicPhase.TAGGED.value, TopicPhase.RECEIVED.value,
     TopicPhase.DISCOVERING.value, TopicPhase.PLANNING.value,
@@ -415,37 +414,20 @@ RETRY_PHASES = {
     TopicPhase.FINAL_REVIEW.value,
 }
 
-#: 重试时一律打回 pending 的工作流状态。`succeeded` 不在里面：那是已经
-#: commit+merge 进工作区的真成果，打回它等于让人白等一轮已经做完的活。
-_RESET_STATES = {x.value for x in WorkstreamState} - {
-    WorkstreamState.SUCCEEDED.value}
-
-
 def retry(store: TopicStore, name: str, *, phase: str = "",
           by: str = "human", note: str = "") -> tuple[bool, str]:
-    """把判死（转人工）的 topic 放回流程。返回 `(成功, 说明/阶段)`。
+    """把判死（转人工）的 topic 放回流程——legacy 引擎删除后只剩拒绝闸。
 
-    为什么必须有这个入口：runner 有 9 处 `→ FAILED`，每一处的话都是
-    "轮数用尽 / 全部失败，**转人工**"。而"转人工"如果没有对应的动作，
-    它就只是一句道歉：人看完之后要么手改 `meta.json`（绕过所有校验，
-    且账本里不会留下"是人动过手"的痕迹），要么重新 submit 一条同目标的
-    topic（旧的那条的账、工作区、分支全留在原地）。两者都不是参与，
-    是绕路。
+    旧实现允许把 failed/quarantined 的 legacy topic 直接改回运行阶段；
+    v6.80 起 legacy 引擎已删除，改回去也没有推进器接它。现在统一 fail-closed：
 
-    三条硬规则：
+    · Quad Topic：必须走 `flow.quad_escalation` 的受控重开
+      （quad-escalation-resolve），由它串行处理 epoch/证据/检查轮数；
+    · 其他（legacy）Topic：只保留账本，明确拒绝，不假装恢复。
 
-    1. **只接 failed。** 正在跑的 topic 不接——那会让同一个 topic 被两条
-       路径同时推进（会话、租约、工作树都会打架）。CLOSED 也不接：交付
-       完成后发现的问题应该是新 topic（新目标、新账），而不是把已合并的
-       历史重新打开。
-    2. **回到哪一步由账本说。** 默认读 `failed_at_phase`（判死那一刻记下
-       的阶段）。老的 topic 没这一格，就**要求人显式指定** `--phase`，
-       不靠从 `closed_reason` 那句中文里猜——猜错一次的代价是一整轮白跑
-       的模型额度。
-    3. **停滞账清零，成果账保留。** `rounds` 是"同一件事反复没进展"的
-       探测仪，不是成绩单；人既然说"再试"，探测仪就该重新计。历史在
-       `events.jsonl` 里，不会被抹掉。工作流里只有 `succeeded` 保留，
-       其余状态打回 `pending` 等重跑。
+    保留这个入口是为了让旧调用方（控制台 retry 按钮、autonomy 自动重试、
+    manager-patrol、`flow.py retry`）拿到同一句可读的拒绝原因，而不是
+    各自判断引擎后静默跳过。返回值仍是 `(成功, 说明/阶段)`。
     """
     if not store.exists(name):
         return False, f"topic 不存在：{name}"
@@ -454,87 +436,6 @@ def retry(store: TopicStore, name: str, *, phase: str = "",
         return False, "Quad Topic 必须通过 quad-escalation-resolve 受控重开"
     return False, ("legacy 引擎已删除：该 Topic 只保留账本，不能重试推进；"
                    "请以 Quad 重新提交")
-    if t.phase not in (TopicPhase.FAILED.value, TopicPhase.QUARANTINED.value):
-        return False, (f"{name} 现在是 {t.phase}，不是 failed。"
-                       "在跑的不接（会被两条路径同时推进），"
-                       "closed 的也不接（交付后发现的问题该开新 topic）")
-
-    if t.phase == TopicPhase.QUARANTINED.value and by != "human":
-        return False, "隔离的 topic 只能由人明确重试"
-    container = False
-    retry_phases = RETRY_PHASES
-    target = str(phase or t.failed_at_phase or "").strip()
-    # 容器显式指定非法阶段时直接拒绝，不能靠 rounds 兜底掩盖错误请求。
-    if target not in retry_phases and not (container and phase):
-        # 老账兜底（自动重试，2026-11-10）：failed_at_phase 没记的老 topic，
-        # 从 rounds 账里推断——rounds 是"同一阶段反复没进展"的计数器，哪个
-        # 阶段的键轮数最大，就是它撞的那堵墙。这是读账本数字，不是从
-        # closed_reason 的中文里猜（[B] 的规矩不变）；rounds 里也有
-        # infra_streak 这类非阶段键，只取本链 retry_phases 的交集。rounds
-        # 也帮不上（真没留下线索）才仍拒绝。
-        try:
-            stages = {}
-            for k, v in dict(t.rounds or {}).items():
-                if k in retry_phases:
-                    stages[k] = (sum(int(x) for x in v.values())
-                                 if isinstance(v, dict) else int(v or 0))
-        except (TypeError, ValueError):
-            stages = {}
-        if stages:
-            target = max(stages, key=lambda k: stages[k])
-    if target not in retry_phases:
-        return False, (f"该回到哪个阶段？failed_at_phase 账本里是"
-                       f"{t.failed_at_phase or '（空，判死时还没记这一格）'}。"
-                       f"请显式传 --phase，可选：{'、'.join(sorted(retry_phases))}")
-
-    wss = store.load_workstreams(name)
-    reset_rows = [w for w in wss if w.state in _RESET_STATES]
-    reset = [w.id for w in reset_rows]
-    if container and reset:
-        # reset 之前读角色/探索状态：需要重走探索的叶子不得直接派执行。
-        # 只回退、不跨过骨架/展开/研究/契约闸；后段重试交回真实派发入口。
-        needs_research = any(
-            w.role_phase == "explorer" or w.state in (
-                WorkstreamState.EXPLORING.value,
-                WorkstreamState.EXPLORER_CHECK.value)
-            for w in reset_rows)
-        late_phases = {TopicPhase.ASSEMBLING.value,
-                       TopicPhase.MERGED_VERIFY.value,
-                       TopicPhase.FINAL_REVIEW.value,
-                       TopicPhase.TAIL_PLANNING.value}
-        if needs_research and target in late_phases | {
-                TopicPhase.INTERFACE_REFINING.value,
-                TopicPhase.EXECUTION_DISPATCHING.value}:
-            target = TopicPhase.RESEARCH_DISPATCHING.value
-        elif target in late_phases:
-            target = TopicPhase.EXECUTION_DISPATCHING.value
-    elif target in ("assembling", "merging", "final_review") and reset:
-        # 经典链有 pending 就回 running：组装/终审/合并不派发工作流。
-        target = "running"
-
-    for w in reset_rows:
-        if container:
-            store.transition_workstream(name, w.id, w.state,
-                                        WorkstreamState.PENDING.value, rounds=0)
-        else:
-            store.update_workstream(name, w.id,
-                                    state=WorkstreamState.PENDING.value, rounds=0)
-
-    extra = {}
-    if t.phase == TopicPhase.QUARANTINED.value:
-        extra = {"recovery_resets": 0, "recovery_replanned": False,
-                 "quarantine_reason": "", "ascent_phases": {}, "ascent_done": ""}
-    extra.update(rounds={}, closed_reason="", failed_at_phase="",
-                 paused_by="", paused_at_phase="")
-    if container:
-        store.transition_topic(name, t.phase, target, paused_at="", **extra)
-    else:
-        store.set_phase(name, target, **extra)
-    store.append_event(name, {"event": "topic.retried", "by": by,
-                              "from": t.phase, "to": target,
-                              "reset_workstreams": reset,
-                              "note": str(note or "")[:200]})
-    return True, target
 
 
 __all__ = ["IntakeResult", "submit", "pause_lower", "resume_paused",

@@ -2764,9 +2764,16 @@ function renderOverview(o) {
           : (x.by === "program-fallback" ? `<span class="pill">程序降级</span> ` : "");
         const prob = String(x.problem || "").replace(/^topic「[^」]*」s*/, "");
         const sig = String(x.sig || "");
-        const nhBtns = sig ? `<div style="margin-top:6px;display:flex;gap:8px">
-          <button class="btn primary" onclick="nhAct('nh_resolve','${jsArg(sig)}')">已处理</button>
-          <button class="btn" onclick="nhAct('nh_snooze','${jsArg(sig)}')">挂起 7 天</button></div>` : "";
+        const acts = (Array.isArray(x.actions) && x.id) ? x.actions : (sig ? ["resolve", "snooze"] : []);
+        const nhLabels = { resolve: tr("已处理", "Resolve"), snooze: tr("挂起 7 天", "Snooze 7d"), retry: tr("重试恢复", "Retry") };
+        const nhBtns = acts.length ? `<div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${x.id ? `<span class="pill">${esc(x.id)}</span>` : ""}
+          ${acts.map((op) => (x.id
+            ? `<button class="btn${op === "resolve" ? " primary" : ""}" onclick="nhDo('${jsArg(op)}','${jsArg(x.id)}')">${esc(nhLabels[op] || op)}</button>`
+            : (op === "resolve"
+              ? `<button class="btn primary" onclick="nhAct('nh_resolve','${jsArg(sig)}')">${esc(nhLabels.resolve)}</button>`
+              : op === "snooze"
+                ? `<button class="btn" onclick="nhAct('nh_snooze','${jsArg(sig)}')">${esc(nhLabels.snooze)}</button>` : ""))).join("")}</div>` : "";
         return `<div class="li" title="${esc(x.reason || "")}">
           <div class="lt"><div class="l1">${x.topic ? `<button class="linkish" onclick="openTopic('${jsArg(x.topic)}')">${esc(x.topic)}</button>` : esc(x.topic || "队列级问题")}</div>
             <div class="l2">${tag}${esc(prob)}</div>${x.needs ? `<div class="l3">${esc(x.needs)}</div>` : ""}${x.blocked_by ? `<div class="l3">⏸ ${esc(x.blocked_by)}</div>` : ""}${nhBtns}</div>${x.topic ? CHEV : ""}</div>`;
@@ -2857,8 +2864,15 @@ async function dismissProposal(id) {
 }
 
 async function nhAct(kind, sig) {
-  // 待人工处置：已处理=resolved（收据留档）；挂起=168h 后自动回屏
+  // 待人工处置（旧 sig 口径，保留兼容）：已处理=resolved；挂起=168h 后自动回屏
   await act({ action: kind, sig, hours: 168 });
+}
+
+async function nhDo(op, id) {
+  // 待人工处置（与 CLI needs-human 同源，按稳定编号）：resolve / snooze(168h) / retry
+  const payload = { action: "nh_do", op, id };
+  if (op === "snooze") payload.hours = 168;
+  await act(payload);
 }
 
 function renderOutbox(x) {

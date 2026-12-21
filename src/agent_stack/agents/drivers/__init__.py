@@ -39,8 +39,13 @@ class DriverConfigError(RuntimeError):
 
 
 def _config_path() -> Path:
-    """config/agents.json 的位置（测试可 monkeypatch 本函数）。"""
-    return Path(__file__).resolve().parents[3] / "config" / "agents.json"
+    """config/agents.json 的位置（测试可 monkeypatch 本函数）。
+
+    本文件在 src/agent_stack/agents/drivers/__init__.py，仓库根是 parents[4]
+    （drivers → agents → agent_stack → src → 仓库根）。原先写 parents[3]
+    会落到 src/config/agents.json，导致 config/agents.json 永远读不到。
+    """
+    return Path(__file__).resolve().parents[4] / "config" / "agents.json"
 
 
 def config(*, reload: bool = False) -> dict:

@@ -29,6 +29,7 @@ from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack import __version__ as _VERSION
 from agent_stack.contracts import PausedBy, TopicPhase
 from agent_stack.runtime.paths import home, life_dir
 from agent_stack.store.jsonio import read_json
@@ -2483,6 +2484,26 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             return {"ok": True, "phase": TopicPhase.CLOSED.value,
                     "outcome": outcome}
 
+        if act == "nh_do":
+            # 与 CLI `agent-stack needs-human` 同源：按稳定编号（H<序号>-<短码>）
+            # 调 flow.human_actions 的 resolve/snooze/retry，账本与审计口径一致。
+            from agent_stack.flow import human_actions as HA
+
+            op = str(payload.get("op") or "").strip()
+            iid = str(payload.get("id") or "").strip()
+            if op == "resolve":
+                return HA.resolve(iid, note=str(payload.get("note") or ""),
+                                  who=who or "web")
+            if op == "snooze":
+                try:
+                    hours = min(max(int(payload.get("hours") or 168), 1), 168)
+                except (TypeError, ValueError):
+                    hours = 168
+                return HA.snooze(iid, f"{hours}h", who=who or "web")
+            if op == "retry":
+                return HA.retry(iid, who=who or "web")
+            return {"ok": False, "why": f"未知待人工动作：{op!r}"}
+
         if act in ("nh_resolve", "nh_snooze"):
             # 待人工清单的处置按钮：resolved=人已处理（收据留档在行内；
             # 供应链扫描按 sig 全表去重——标记后不重报，除非版本集合再变）；
@@ -3111,8 +3132,8 @@ def diagnostics(store: TopicStore | None = None) -> dict:
 
 
 # ── 指标导出 ────────────────────────────────────────────────
-#: 与 pyproject.toml 的 [project] version 同步；test_metrics 钉住两者一致。
-_VERSION = "6.80.0"
+#: `_VERSION` 直接取自 `agent_stack.__version__`（与 pyproject.toml 单一事实源
+#: 一致）；test_metrics 仍钉住它与 pyproject 不漂移。
 
 
 def metrics() -> str:

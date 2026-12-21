@@ -60,6 +60,23 @@ def _plain(value, *, field: str, task_id: str) -> str:
     return str(value).strip()
 
 
+def _text_list(value, *, limit: int = 16) -> list[str]:
+    """把五要素里的列表字段规整成字符串列表（模型偶尔写成单字符串）。"""
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for x in items:
+        if isinstance(x, (dict, list, tuple, set)):
+            continue
+        text = str(x).strip()
+        if text:
+            out.append(text[:_MAX_TEXT])
+        if len(out) >= limit:
+            break
+    return out
+
+
 def plan_parallelism(plan: dict) -> tuple[bool, int]:
     """C1 计划的并行开关与并行度。**唯一归一化点**，调用方不要再各自 int()。
 
@@ -266,6 +283,14 @@ def normalize_plan(plan: dict) -> list[dict]:
             "depends_on": deps,
             # 默认允许并行；显式 parallel:false 才串行。
             "parallel": _flag(item.get("parallel", True)),
+            # 方案五要素字段原样保留：`plan_check.plan_advisories` 要读它们；
+            # 以前在这里丢掉，导致补充检查项对所有计划都报"没写"。
+            "edge_cases": _text_list(item.get("edge_cases")),
+            "human_decisions": _text_list(item.get("human_decisions")),
+            "docs_impact": item.get("docs_impact"),
+            "cleanup": item.get("cleanup"),
+            "ui_impact": item.get("ui_impact"),
+            "shared_context": item.get("shared_context"),
         })
     # 正向期只规划探索任务或简单任务直通都是合法的；不再硬性要求
     # 同时存在 explorer + executor。只保留 task DAG 的结构安全校验。

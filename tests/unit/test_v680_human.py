@@ -309,6 +309,50 @@ class HumanActionsTest(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    # [I] 控制台动作面与 CLI 同源：按稳定编号 nh_do resolve/snooze/retry
+    def test_i_console_nh_do_by_id(self):
+        from agent_stack.apps import console as CON
+        old = {k: os.environ.get(k)
+               for k in ("AGENT_STACK_LIFE_DIR", "AGENT_STACK_TOPICS")}
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(self.life)
+        os.environ["AGENT_STACK_TOPICS"] = str(self.store.root)
+        try:
+            self._write([{"sig": "a" * 12, "problem": "待处理"}])
+            iid = CON._needs_human()["items"][0]["id"]
+            r = CON.action({"action": "nh_do", "op": "resolve", "id": iid,
+                            "note": "web ok"}, who="web")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(CON._needs_human()["count"], 0)
+            self.assertTrue(any(x.get("action") == "resolve"
+                                and x.get("result") == "ok"
+                                for x in self._audit_rows()))
+            # snooze by id
+            self._write([{"sig": "b" * 12, "problem": "挂起"}])
+            iid2 = CON._needs_human()["items"][0]["id"]
+            r2 = CON.action({"action": "nh_do", "op": "snooze", "id": iid2,
+                             "hours": 24}, who="web")
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(CON._needs_human()["count"], 0)
+            # retry by id：隔离 topic 恢复并把条目收口
+            self._topic("stuck-quad")
+            self._write([{"sig": "c" * 12, "problem": "隔离待救",
+                          "topic": "stuck-quad"}])
+            iid3 = CON._needs_human()["items"][0]["id"]
+            r3 = CON.action({"action": "nh_do", "op": "retry", "id": iid3},
+                            who="web")
+            self.assertTrue(r3["ok"], r3)
+            self.assertEqual(self.store.load("stuck-quad").phase, "running")
+            # 未知 op fail-closed
+            r4 = CON.action({"action": "nh_do", "op": "boom", "id": iid3},
+                            who="web")
+            self.assertFalse(r4["ok"])
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -405,6 +405,39 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
         server.server_close()
 
 
+def test_api_agent_empty_content_retry(tmp: Path) -> None:
+    """推理模型偶发只回 reasoning（content=null）：同一步重试，不整轮判死。"""
+    server, port, _ = _serve()
+    try:
+        _ApiHandler.calls = []
+        _ApiHandler.script = [None, "DONE after retry"]
+        agent = ApiAgent("api", {"endpoint": f"http://127.0.0.1:{port}/v1",
+                                 "model": "m", "tools": "none",
+                                 "timeout_s": 10})
+        result = agent.run(RunRequest(role="planner", prompt="空回复重试",
+                                      cwd=tmp))
+        check("空回复重试后成功", result.rc == 0, str(result.error))
+        check("空回复重试输出", result.out == "DONE after retry", result.out)
+        check("同一步重试（共 2 次请求）", len(_ApiHandler.calls) == 2,
+              str(len(_ApiHandler.calls)))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_windows_command_guard() -> None:
+    """Windows 无 bwrap 时的命令护栏：只放行工作区内只读检查/测试类命令。"""
+    from agent_stack.agents.drivers.api_agent import _win_command_allowed
+    for cmd in ("python --version", "python -m unittest discover -s tests",
+                "git status", "dir", "type README.md"):
+        check(f"Windows 白名单放行 {cmd}", _win_command_allowed(cmd) == "",
+              _win_command_allowed(cmd))
+    for cmd in ("del /s /q x", "pip install pytest",
+                'python -c "import os; os.system(\'x\')"',
+                "powershell -c dir", "type ../secret.txt", "cmd /c dir"):
+        check(f"Windows 护栏拒绝 {cmd}", bool(_win_command_allowed(cmd)), cmd)
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -415,6 +448,8 @@ def main() -> int:
             test_api_agent_tools(tmp)
             test_api_agent_path_guard(tmp)
             test_api_agent_error(tmp)
+            test_api_agent_empty_content_retry(tmp)
+            test_windows_command_guard()
             test_api_agent_run_command_sandboxed(tmp)
             test_session_uses_api_shell(tmp)
         print("全部通过")

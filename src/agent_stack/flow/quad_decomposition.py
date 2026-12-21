@@ -78,8 +78,10 @@ UNKNOWN_AREAS = frozenset({
 })
 
 #: 规划 JSON 比一次判断大得多；默认 1500 会被截断，截断表现为“模型没给 JSON”。
-PLAN_MAX_TOKENS = 4096
-TREE_MAX_TOKENS = 4096
+#: 推理模型的 reasoning tokens 也计入 max_tokens：真实规划/复规划提示词约
+#: 1.1-1.3 万字符，4096 会被推理耗尽而返回空内容，这里留足 16384。
+PLAN_MAX_TOKENS = 16384
+TREE_MAX_TOKENS = 16384
 
 #: “已解决 / 不适用 / 父级负责”不能只写一个词。低于这个长度视为没写。
 _MIN_REASON = 8

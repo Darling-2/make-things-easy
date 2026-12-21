@@ -468,6 +468,16 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
             **verdict_econ.to_dict(), "shape": shape,
             "signals": blended, "grounded_evidence": evidence,
         }
+        # 计划评分落决策账本：单候选也记分，预测 vs 实际对账与
+        # 多候选二选一共用同一口径（权重未校准，只作相对比较）。
+        try:
+            from agent_stack.flow import plan_scoring as PS
+            decision["plan_score"] = PS.score_candidate(
+                decision, grounded, parent_goal=str(u.goal or ""))
+            decision["second_candidate"] = PS.should_generate_second(
+                verdict_econ.net_value, blended, len(children), False)
+        except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
+            pass
         coupling = blended.get("coupling", 0.0)
         if coupling >= 0.8:
             problems.append(
@@ -3869,8 +3879,30 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     tree_text = json.dumps(units, ensure_ascii=False, sort_keys=True)
     human = _human_text(ctx, "final")
     from agent_stack.flow import delivery_standard as DS
+    from agent_stack.flow import final_verify as FV
     _ensure_brief(ctx)
     brief_block = _brief_text(ctx, limit=1800)
+    # 干净快照复验：最终形态整体重跑全树 verify + holdout（控制面
+    # 确定性执行，不烧模型）。必须在评分卡前跑，scorecard 的
+    # final_verify 检查项读它的落盘结果；失败走现有确定性打回通道。
+    try:
+        final_verify = FV.run_final_verify(ctx.topics, ctx.topic,
+                                           root_id=u.unit_id)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（复验本身崩=环境问题，记 infra 不冒充产物失败）
+        final_verify = {"ok": False, "evaluated": False, "commands": [],
+                        "env_failure": True, "censored": False,
+                        "detail": f"复验执行异常：{type(exc).__name__}: {exc}"[:200]}
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.delivery.final_verify",
+        "ok": bool(final_verify.get("ok")),
+        "evaluated": bool(final_verify.get("evaluated")),
+        "commands": len(final_verify.get("commands") or []),
+        "holdout_count": int(final_verify.get("holdout_count") or 0),
+        "holdout_sha256": str(final_verify.get("holdout_sha256") or ""),
+        "env_failure": bool(final_verify.get("env_failure")),
+        "censored": bool(final_verify.get("censored")),
+        "degraded": bool(final_verify.get("degraded"))})
+    final_verify_text = FV.prompt_text(final_verify)
     scorecard = DS.evaluate(ctx.topics, ctx.topic, unit_id=u.unit_id)
     try:
         DS.save_scorecard(ctx.topics, ctx.topic, scorecard)
@@ -3889,6 +3921,7 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         + "\n\n## 任务书（用户目标的可验收合同；逐条核对交付物与验收标准）\n"
         + (brief_block or "(none)")
         + "\n\n## 交付标准评分卡（控制面确定性检查）\n" + scorecard_text
+        + "\n\n## 干净快照复验（控制面重跑判据）\n" + final_verify_text
         + "\n\n## 终审判据补充：必须逐条核对任务书的交付物与质量 rubric；"
           "任一必需交付物无证据、rubric 未达标、或评分卡有必需项未过，"
           "一律 reject（存疑不放行）。"
@@ -3902,7 +3935,8 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                       + "\n\n## Human Directives\n"
                       + (_cap(human, 1500) or "(none)")
                       + "\n\n## 任务书\n" + (brief_block or "(none)")
-                      + "\n\n## 交付标准评分卡\n" + scorecard_text)
+                      + "\n\n## 交付标准评分卡\n" + scorecard_text
+                      + "\n\n## 干净快照复验\n" + final_verify_text)
     # 生产者集合取全树 + planner：只排除根 producer_models 会漏掉
     # 子 Unit 执行者与规划者，终审可能与真正生产者同家族。
     producer_models = [ctx.planner_model]
@@ -3917,6 +3951,38 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             if not isinstance(row, dict) or row.get("id") not in failures:
                 continue
             reasons.append(f"{row.get('title')}：{row.get('detail')}")
+            if row.get("id") == "final_verify":
+                # 复验失败逐条带归属喂定向返工；F1 一次只定向一个
+                # target（首个非根失败 Unit），其余只写 where。
+                # holdout 原文不进 issues，防判据经返工反馈泄漏。
+                tree_ids = {r.unit_id for r in ctx.store.list()}
+                target_set = False
+                fv_rows = FV.failures(final_verify) or [
+                    r for r in (final_verify.get("commands") or [])
+                    if isinstance(r, dict) and r.get("censored")]
+                if not fv_rows:
+                    issues.append({
+                        "where": "final_verify",
+                        "what": row.get("detail") or "零判据/复验未过",
+                        "fix": "补齐可执行 verify_commands 或 holdout 判据后重跑终审",
+                    })
+                for fr in fv_rows[:8]:
+                    unit_id = str(fr.get("unit") or "")
+                    issue = {
+                        "where": (f"final_verify.{unit_id or 'holdout'}"
+                                  f".{fr.get('task') or ''}"),
+                        "what": ("holdout 验收未通过（原文隔离）"
+                                 if fr.get("source") == "holdout"
+                                 else f"复验未过 rc={fr.get('rc')}："
+                                      f"{str(fr.get('command') or '')[:120]}"),
+                        "fix": "修复产物使该验收命令在干净快照下通过后重跑终审",
+                    }
+                    if (not target_set and unit_id and unit_id != u.unit_id
+                            and unit_id in tree_ids):
+                        issue["target_unit"] = unit_id
+                        target_set = True
+                    issues.append(issue)
+                continue
             issues.append({
                 "where": f"delivery_scorecard.{row.get('id')}",
                 "what": row.get("detail") or row.get("title"),
@@ -3933,6 +3999,14 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         }
         _record_verdict_no_round(ctx, u, "F1", verdict)
         passed, infra = False, False
+    elif (final_verify.get("env_failure")
+          and not FV.failures(final_verify)
+          and not final_verify.get("censored")):
+        # 判据环境不可执行（rc=127/沙箱不可用）：infra，不烧 F1 轮次，
+        # 也不让 LLM 在判据没跑成时放行。
+        return FlowAction.STAY.value, (
+            "F1 干净快照复验环境失败（infra，不烧轮数）："
+            + str(final_verify.get("detail") or "")[:160])
     else:
         verdict, passed, infra = _check(
             ctx, u, "F1", "final", material,

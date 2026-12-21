@@ -28,6 +28,12 @@ from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 
 BRIEF_JSON = "brief.json"
 BRIEF_MD = "BRIEF.md"
+#: holdout 判据存 topic 私有区（不在 workspace 内，executor 沙箱不可见）；
+#: 与 brief.json 分开存，brief 的一切读者（规划/执行 prompt）都看不到原文。
+HOLDOUT_JSON = "holdout.json"
+HOLDOUT_SCHEMA = "holdout_v1"
+_MAX_HOLDOUT = 32
+_MAX_HOLDOUT_CMD = 2000
 
 
 def brief_path(store, topic: str):
@@ -45,7 +51,85 @@ def load_brief(store, topic: str) -> dict:
         return {}
     if validate_brief(data):
         return {}
+    # 纵深防御：即便旧 brief.json 混入 holdout_commands，读者也拿不到。
+    data = {k: v for k, v in data.items() if k != "holdout_commands"}
     return data
+
+
+def _clean_holdout_commands(delivery) -> list[str]:
+    if not isinstance(delivery, dict):
+        return []
+    raw = delivery.get("holdout_commands")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        cmd = str(item or "").strip()
+        if cmd and len(cmd) <= _MAX_HOLDOUT_CMD and cmd not in out:
+            out.append(cmd)
+        if len(out) >= _MAX_HOLDOUT:
+            break
+    return out
+
+
+def holdout_path(store, topic: str):
+    return store.dir(topic) / HOLDOUT_JSON
+
+
+def load_holdout(store, topic: str) -> dict:
+    """读 holdout 判据（仅控制面终审用）；不存在/损坏返回空 dict。"""
+    path = holdout_path(store, topic)
+    if not path.is_file():
+        return {}
+    try:
+        data = read_json(path, None, errors="replace")
+    except Exception:  # noqa: BLE001  # noqa: swallow（holdout 读不出=没有有效判据，终审按零 holdout 处理）
+        return {}
+    if not isinstance(data, dict) or data.get("schema") != HOLDOUT_SCHEMA:
+        return {}
+    commands = _clean_holdout_commands(
+        {"holdout_commands": data.get("commands")})
+    return {"commands": commands, "sha256": str(data.get("sha256") or ""),
+            "source": str(data.get("source") or "")}
+
+
+def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
+    """把 intake 给定的 holdout_commands 落 topic 私有区并 hash 承诺。
+
+    来源只做用户/intake 给定（delivery.holdout_commands）；生成式
+    holdout（独立 verify 子 Unit / checker 补）不在本批。
+    已有承诺不改写：重提不能偷换判据（与 ensure_brief 同纪律）。
+    事件账本只记 count + sha256，不记命令原文。
+    """
+    existing = load_holdout(store, topic)
+    if existing.get("commands"):
+        return existing
+    commands = _clean_holdout_commands(delivery)
+    if not commands:
+        return {}
+    from agent_stack.flow.final_verify import holdout_sha256
+    record = {
+        "schema": HOLDOUT_SCHEMA,
+        "commands": commands,
+        "sha256": holdout_sha256(commands),
+        "source": "intake",
+    }
+    target = store.dir(topic)
+    target.mkdir(parents=True, exist_ok=True)
+    atomic_json(target / HOLDOUT_JSON, record, indent=2, sort_keys=True,
+                trailing_newline=True)
+    if store.exists(topic):
+        store.append_event(topic, {
+            "event": "topic.holdout.committed",
+            "count": len(commands),
+            "sha256": record["sha256"],
+            "source": "intake",
+        })
+    if log:
+        log(f"  ⬡ holdout 判据：{topic} {len(commands)} 条"
+            f" sha256={record['sha256'][:12]}…（原文隔离）")
+    return {"commands": commands, "sha256": record["sha256"],
+            "source": "intake"}
 
 
 def ensure_brief(store, topic: str, *, goal: str = "", delivery=None,
@@ -55,15 +139,19 @@ def ensure_brief(store, topic: str, *, goal: str = "", delivery=None,
     `goal` 为空时取 topic 账本里的 goal；`delivery` 为 None 时取
     topic.delivery。已有合法任务书直接返回，不重写、不追加事件。
     """
+    t = store.load(topic) if store.exists(topic) else None
+    if delivery is None:
+        delivery = dict(t.delivery or {}) if t else {}
+    # holdout 先落私有区再建任务书；且从 delivery 摘掉，绝不进 brief。
+    ensure_holdout(store, topic, delivery, log=log)
+    delivery = {k: v for k, v in dict(delivery or {}).items()
+                if k != "holdout_commands"}
     existing = load_brief(store, topic)
     if existing:
         return existing
-    t = store.load(topic) if store.exists(topic) else None
     raw = str(goal or (t.goal if t else "") or "").strip()
     if not raw:
         raise ValueError(f"任务书缺少目标：{topic}")
-    if delivery is None:
-        delivery = dict(t.delivery or {}) if t else {}
     brief = build_brief(raw, delivery=delivery)
     problems = validate_brief(brief)
     if problems:
@@ -92,6 +180,8 @@ def brief_text(store, topic: str, *, limit: int = 2200) -> str:
     brief = load_brief(store, topic)
     if not brief:
         return ""
+    # load_brief 已摘 holdout_commands；这里再显式排除，防 prompt 泄漏判据。
+    brief = {k: v for k, v in brief.items() if k != "holdout_commands"}
     return brief_prompt_text(brief, limit=limit)
 
 
@@ -102,6 +192,7 @@ def summary(store, topic: str) -> dict:
 
 
 __all__ = [
-    "BRIEF_JSON", "BRIEF_MD", "brief_path", "load_brief", "ensure_brief",
-    "brief_text", "summary",
+    "BRIEF_JSON", "BRIEF_MD", "HOLDOUT_JSON", "HOLDOUT_SCHEMA",
+    "brief_path", "load_brief", "ensure_brief", "brief_text", "summary",
+    "holdout_path", "load_holdout", "ensure_holdout",
 ]

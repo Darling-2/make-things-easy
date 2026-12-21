@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（104 个，[A14] 会核对这张表）
+### 14.1 单测清单（105 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -257,6 +257,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v268_strategy.py` | v6.68 attempt 策略阶梯、capture 敏感路径拒绝、bench command adapter |
 | `test_v267_envelope.py` | v6.67 子树预算配额/软降级、macro budget_share、规划证据包边界 |
 | `test_hardening_v266.py` | v6.66 安全/能力硬化：verify 沙箱 env/.git、冻结 fail-closed、委派 signals/写集前缀、typed port、checker confidence、attempt ledger、Quad/single 基准骨架 |
+| `test_tree_surgery_scoring.py` | 树手术纯函数（rebalance 守恒/终态冻结、真 prune 不伤兄弟、份额失衡）与多候选计划评分（硬问题淘汰、接地防刷分） |
 | `test_capability_ceiling.py` | 能力上限线：计量缝未知不免费、接地信号压自报、份额真分配、校准词表/成本护栏、bench 预算执法与 claim 门槛、S1 基线臂与 passed 主指标 |
 | `test_quad_delegation.py` | 自适应委派经济学、动态单子节点委派与父级恢复、探索后 replan、typed spec/handoff、预算预留、失败子隔离/替代重试、验绿才合入 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |

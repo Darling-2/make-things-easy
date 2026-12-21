@@ -241,9 +241,53 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
         checks.append(_check("verification", "存在可复现的验收信号（运行级）",
                              verify_ok, detail))
 
+    checks.append(_final_verify_check(store, topic, root_id, brief))
+
     tree_ok, tree_detail = _tree_check(store, topic, root_id)
     checks.append(_check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail))
     return checks
+
+
+def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
+    """干净快照复验检查项：只读 final_verify.json，不在此跑命令。
+
+    F1 在评分前由控制面跑 flow.final_verify 并落盘；本函数把结果
+    翻译成评分卡行。语义：
+    · 无记录 → 判不了（applicable=False），不冒充通过；
+    · 产物失败 / censored → 必需项未过；
+    · 纯环境失败 → 判不了（infra 由 F1 走 STAY，不烧轮次）；
+    · 构建类零判据 → 必需项未过（pass 通道堵死）；
+    · 非构建类零判据 → 判不了（rubric 验收）。
+    """
+    from agent_stack.flow import final_verify as FV
+    result = FV.load_final_verify(store, topic)
+    title = "干净快照复验（最终形态重跑 verify + holdout）"
+    if not result or str(result.get("root_id") or "") not in ("", root_id):
+        return _check("final_verify", title, False,
+                      "尚无干净快照复验记录（判不了，不当作已通过）",
+                      required=True, applicable=False)
+    rows = [r for r in (result.get("commands") or []) if isinstance(r, dict)]
+    detail = str(result.get("detail") or "")
+    if not rows:
+        if result.get("build_like"):
+            return _check("final_verify", title, False,
+                          detail or "构建类树零 verify/holdout 判据")
+        return _check("final_verify", title, False,
+                      detail or "无可执行判据（rubric 类）",
+                      required=True, applicable=False)
+    failed = FV.failures(result)
+    if failed:
+        units = sorted({str(r.get("unit") or "holdout") for r in failed})
+        return _check("final_verify", title, False,
+                      f"{detail}；失败归属：{'、'.join(units[:4])}")
+    if result.get("censored"):
+        return _check("final_verify", title, False,
+                      detail or "复验超时被截断（censored，不标 pass）")
+    if result.get("env_failure"):
+        return _check("final_verify", title, False,
+                      detail or "判据环境不可执行（infra，判不了）",
+                      required=True, applicable=False)
+    return _check("final_verify", title, bool(result.get("ok")), detail)
 
 
 def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str]:

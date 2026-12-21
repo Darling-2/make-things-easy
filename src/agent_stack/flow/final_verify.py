@@ -1,0 +1,428 @@
+"""F1 干净快照复验：最终树形态整体重跑验收命令 + holdout 隔离判据。
+
+为什么需要它
+------------
+任务期 verify 在共享工作区跑、合并后复验只覆盖被合并分支；最后一次
+合并之后，最终交付形态从未整体复验过。F1 此前是单裁判看截断摘要，
+scorecard 的 verification 项只查"验收材料存在"。于是"通过"在交付点
+仍有一段是模型自述。
+
+本模块在 F1 前由控制面确定性执行：
+1. 收集全树 executor task 的 verify_commands（去重、带归属 unit/task）
+   + 任务书 holdout_commands（topic 私有区，executor 不可见）。
+2. 在干净快照里跑：git worktree detach HEAD（共享工作区的未提交残留
+   与 executor 临时文件不进判据），再叠加各 Unit 聚合 manifest 的
+   交付产物（交付形态 = 主线代码 + 聚合产物，与 deliverables 收口
+   口径一致）。非 git / worktree 失败回落当前工作区并标 degraded。
+3. 执行复用 workspace.verify（沙箱 wrap、rc=127 环境分类、
+   ||VERIFY_ENV 防伪造）；逐条调用以保留每条的 rc/归属。
+4. 总超时封顶（topic_verify_timeout × 命令数）；超限标 censored，
+   不标 pass。环境失败（env_failure）与产物失败分开记：前者走
+   infra 不烧 F1 轮次，后者是确定性 reject 并带归属喂定向返工。
+5. 结果落 topic 私有区 final_verify.json，scorecard 读它出检查项；
+   holdout 命令原文不进 F1 材料与返工 issues（只报计数/sha/成败），
+   防判据经返工反馈泄漏给 executor。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+from agent_stack.store.jsonio import atomic_json, read_json
+
+FINAL_VERIFY_JSON = "final_verify.json"
+FINAL_VERIFY_SCHEMA = "final_verify_v1"
+
+#: 任务书类型中"必须有可执行判据"的构建类；零判据时 pass 通道堵死。
+BUILD_TASK_TYPES = {"code_change", "build_tool", "automation", "ops"}
+_BUILD_SPEC_KINDS = {"build", "code", "implement", "fix", "tool"}
+
+_RC_RE = re.compile(r"rc=(-?\d+)")
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _active_units(topics, topic: str) -> list:
+    try:
+        from agent_stack.store.quad import QuadStore
+        units = QuadStore(topics, topic).list()
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不出=收集不到判据，按零判据 fail-closed 上报）
+        return []
+    return [u for u in units
+            if u.control_state != "retired" and not str(u.superseded_by or "")]
+
+
+def collect_verify_commands(topics, topic: str) -> list[dict]:
+    """全树 executor verify_commands + holdout，去重带归属。
+
+    返回 [{command, unit, task, source}]，source=plan|holdout；
+    同命令多处声明只跑一次，归属取首个（units 列全）。
+    """
+    tdir = topics.dir(topic)
+    out: list[dict] = []
+    by_command: dict[str, dict] = {}
+
+    def add(command: str, unit: str, task: str, source: str) -> None:
+        cmd = str(command or "").strip()
+        if not cmd:
+            return
+        row = by_command.get(cmd)
+        if row is not None:
+            if unit and unit not in row["units"]:
+                row["units"].append(unit)
+            return
+        row = {"command": cmd, "unit": unit, "task": task,
+               "source": source, "units": [unit] if unit else []}
+        by_command[cmd] = row
+        out.append(row)
+
+    for unit in _active_units(topics, topic):
+        plan_path = tdir / "nodes" / unit.unit_id / "phase1_plan.json"
+        if not plan_path.is_file():
+            continue
+        plan = read_json(plan_path, {}, errors="replace")
+        if not isinstance(plan, dict):
+            continue
+        tasks = plan.get("tasks")
+        if not isinstance(tasks, list):
+            continue
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            if str(task.get("kind") or "") != "executor":
+                continue
+            for cmd in task.get("verify_commands") or []:
+                add(cmd, unit.unit_id, str(task.get("id") or ""), "plan")
+
+    from agent_stack.flow import task_brief as TB
+    holdout = TB.load_holdout(topics, topic)
+    for cmd in holdout.get("commands") or []:
+        add(cmd, "", "holdout", "holdout")
+    return out
+
+
+def build_like(topics, topic: str, brief: dict | None = None) -> bool:
+    """构建类树判定：任务书类型或任一 Unit spec.kind 表明在造东西。
+
+    构建类零判据 = 没有任何可执行验收，F1 pass 必须堵死；
+    调研/文档类靠 rubric，不在此列。
+    """
+    if brief is None:
+        from agent_stack.flow import task_brief as TB
+        brief = TB.load_brief(topics, topic)
+    if str((brief or {}).get("task_type") or "") in BUILD_TASK_TYPES:
+        return True
+    for unit in _active_units(topics, topic):
+        kind = str((unit.spec or {}).get("kind") or "").strip().lower()
+        if kind in _BUILD_SPEC_KINDS:
+            return True
+    return False
+
+
+def _safe_rel(rel: str) -> str | None:
+    raw = str(rel or "").strip()
+    if not raw or raw.startswith(("/", "\\")) or ".." in raw.split("/"):
+        return None
+    if re.match(r"^[A-Za-z]:", raw):
+        return None
+    return raw
+
+
+def _overlay_artifacts(topics, topic: str, snapshot: Path) -> int:
+    """把各 Unit 聚合 manifest 的交付产物叠加进快照（交付形态）。
+
+    只叠加 manifest 声明且 sha 形状合法的相对路径；越界/符号链接跳过。
+    返回叠加文件数。
+    """
+    tdir = topics.dir(topic)
+    copied = 0
+    for unit in _active_units(topics, topic):
+        agg = tdir / "nodes" / unit.unit_id / "phase3_aggregated"
+        evidence = read_json(agg / "evidence.json", {}, errors="replace")
+        manifest = evidence.get("manifest") if isinstance(evidence, dict) else None
+        if not isinstance(manifest, list):
+            man = read_json(agg / "manifest.json", {}, errors="replace")
+            manifest = man.get("files") if isinstance(man, dict) else None
+        if not isinstance(manifest, list):
+            continue
+        for row in manifest[:200]:
+            if not isinstance(row, dict):
+                continue
+            rel = _safe_rel(str(row.get("path") or ""))
+            src_rel = _safe_rel(str(row.get("snapshot") or row.get("path") or ""))
+            if not rel or not src_rel:
+                continue
+            src = agg / src_rel
+            try:
+                if src.is_symlink() or not src.is_file():
+                    continue
+                if not src.resolve().is_relative_to(agg.resolve()):
+                    continue
+                dst = snapshot / rel
+                if dst.is_symlink():
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                copied += 1
+            except OSError:  # noqa: swallow（单个产物叠加失败不阻断复验，manifest sha 检查另行把关）
+                continue
+    return copied
+
+
+def _copy_snapshot(topics, ws: Path, why: str) -> tuple[Path | None, bool, str, bool]:
+    """降级快照：复制工作区（除 .git）到 topic 私有临时目录。
+
+    不直接在共享工作区跑：verify 命令可能写文件，污染主线；
+    复制后叠加聚合产物，口径与干净快照一致，只是含未提交残留，
+    故 degraded=True 如实标注。
+    """
+    if not ws.is_dir():
+        return None, True, why + "；工作区不存在", False
+    snap = Path(tempfile.mkdtemp(prefix=".final-verify-",
+                                  dir=str(ws.parent)))
+    try:
+        shutil.copytree(ws, snap, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(
+                            ".git", "__pycache__", "*.pyc"))
+    except OSError as exc:
+        shutil.rmtree(snap, ignore_errors=True)
+        return None, True, f"{why}；复制快照失败：{type(exc).__name__}", False
+    return snap, True, why + "，复制工作区快照（降级）", True
+
+
+def _make_snapshot(topics, topic: str) -> tuple[Path | None, bool, str, bool]:
+    """干净快照目录；返回 (path, degraded, detail, owned)。
+
+    优先 git worktree detach HEAD；失败/非 git 回落复制快照
+    （degraded=True，如实标注，不冒充干净快照）。
+    owned=True 的目录由调用方经 _drop_snapshot 清理。
+    """
+    from agent_stack.flow import workspace as WS
+    ws = WS.topic_workspace(topic)
+    if not (ws / ".git").exists():
+        return _copy_snapshot(topics, ws, "工作区非 git")
+    from agent_stack.ports import exec as PEXEC
+    head = PEXEC.run(["git", "rev-parse", "-q", "--verify", "HEAD"],
+                     cwd=str(ws), capture_output=True, text=True)
+    if head.returncode != 0 or not (head.stdout or "").strip():
+        return _copy_snapshot(topics, ws, "工作区 HEAD 未出生")
+    base = topics.dir(topic)
+    base.mkdir(parents=True, exist_ok=True)
+    snap = Path(tempfile.mkdtemp(prefix=".final-verify-", dir=str(base)))
+    snap.rmdir()  # git worktree add 要求目标不存在
+    r = PEXEC.run(["git", "worktree", "add", "-q", "--detach", str(snap), "HEAD"],
+                  cwd=str(ws), capture_output=True, text=True)
+    if r.returncode != 0 or not snap.is_dir():
+        shutil.rmtree(snap, ignore_errors=True)
+        detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
+        return _copy_snapshot(topics, ws, f"worktree 快照失败：{detail}")
+    return snap, False, f"git worktree detach {(head.stdout or '').strip()[:12]}", True
+
+
+def _drop_snapshot(topics, topic: str, snap: Path | None,
+                   degraded: bool, owned: bool) -> None:
+    if snap is None or not owned:
+        return
+    if not degraded:
+        from agent_stack.flow import workspace as WS
+        from agent_stack.ports import exec as PEXEC
+        ws = WS.topic_workspace(topic)
+        PEXEC.run(["git", "worktree", "remove", "--force", str(snap)],
+                  cwd=str(ws), capture_output=True)
+        PEXEC.run(["git", "worktree", "prune"], cwd=str(ws),
+                  capture_output=True)
+    shutil.rmtree(snap, ignore_errors=True)
+
+
+def run_final_verify(topics, topic: str, *, root_id: str = "",
+                     per_command_timeout_s: int | None = None,
+                     total_timeout_s: float | None = None) -> dict:
+    """跑 F1 干净快照复验并落 final_verify.json。控制面确定性执行。"""
+    from agent_stack.flow import task_brief as TB
+    from agent_stack.flow import workspace as WS
+
+    commands = collect_verify_commands(topics, topic)
+    holdout = TB.load_holdout(topics, topic)
+    brief = TB.load_brief(topics, topic)
+    is_build = build_like(topics, topic, brief)
+    per_timeout = int(per_command_timeout_s
+                      or WS.topic_verify_timeout(topics, topic))
+    per_timeout = max(1, per_timeout)
+    total_budget = float(total_timeout_s
+                         if total_timeout_s is not None
+                         else per_timeout * max(1, len(commands)))
+    result: dict = {
+        "schema": FINAL_VERIFY_SCHEMA,
+        "topic": topic,
+        "root_id": root_id,
+        "generated_at": _now(),
+        "build_like": is_build,
+        "holdout_count": len(holdout.get("commands") or []),
+        "holdout_sha256": str(holdout.get("sha256") or ""),
+        "commands": [],
+        "evaluated": False,
+        "ok": False,
+        "degraded": False,
+        "censored": False,
+        "env_failure": False,
+        "detail": "",
+    }
+    if not commands:
+        result["detail"] = ("构建类树零 verify/holdout 判据（判不了，不放行）"
+                            if is_build else "无 verify/holdout 判据（rubric 类）")
+        _save(topics, topic, result)
+        return result
+
+    snap, degraded, snap_detail, snap_owned = _make_snapshot(topics, topic)
+    result["degraded"] = degraded
+    result["snapshot"] = snap_detail
+    rows: list[dict] = []
+    started = time.monotonic()
+    try:
+        if snap is None:
+            result["env_failure"] = True
+            result["detail"] = "工作区不存在，无法复验（环境问题）"
+            result["commands"] = [
+                {**_public_row(c), "rc": None, "ok": False,
+                 "env_failure": True, "censored": False, "duration_s": 0.0,
+                 "detail": "workspace missing"} for c in commands]
+            _save(topics, topic, result)
+            return result
+        overlaid = _overlay_artifacts(topics, topic, snap)
+        result["overlaid_artifacts"] = overlaid
+        for cmd in commands:
+            elapsed = time.monotonic() - started
+            remaining = total_budget - elapsed
+            row = {**_public_row(cmd), "rc": None, "ok": False,
+                   "env_failure": False, "censored": False,
+                   "duration_s": 0.0, "detail": ""}
+            if remaining <= 0:
+                row["censored"] = True
+                row["detail"] = "总超时预算耗尽，未执行（censored，不标 pass）"
+                rows.append(row)
+                continue
+            timeout = max(1, int(min(per_timeout, remaining)))
+            t0 = time.monotonic()
+            ok, detail = WS.verify({"verify_commands": [cmd["command"]]},
+                                   snap, timeout=timeout)
+            row["duration_s"] = round(time.monotonic() - t0, 3)
+            env = str(detail).endswith("||VERIFY_ENV")
+            body = str(detail)[:-len("||VERIFY_ENV")] if env else str(detail)
+            m = _RC_RE.search(body)
+            row["rc"] = int(m.group(1)) if m else (0 if ok else None)
+            row["env_failure"] = env
+            row["censored"] = (not ok and not env
+                               and "TimeoutExpired" in body)
+            row["ok"] = bool(ok) and not env
+            # holdout 原文不进落盘 detail（detail 含命令前 60 字）。
+            row["detail"] = ("" if cmd["source"] == "holdout"
+                             else body[:240])
+            rows.append(row)
+    finally:
+        _drop_snapshot(topics, topic, snap, degraded, snap_owned)
+
+    result["commands"] = rows
+    result["evaluated"] = any(not r["censored"] for r in rows)
+    result["censored"] = any(r["censored"] for r in rows)
+    result["env_failure"] = any(r["env_failure"] for r in rows)
+    result["ok"] = bool(rows) and all(r["ok"] for r in rows)
+    failed = [r for r in rows if not r["ok"] and not r["env_failure"]
+              and not r["censored"]]
+    env_rows = [r for r in rows if r["env_failure"]]
+    if result["ok"]:
+        result["detail"] = f"{len(rows)} 条判据干净快照复验全过"
+    elif failed:
+        result["detail"] = f"{len(failed)}/{len(rows)} 条判据复验未过"
+    elif env_rows:
+        result["detail"] = f"{len(env_rows)} 条判据环境不可执行（infra）"
+    elif result["censored"]:
+        result["detail"] = "复验超时被截断（censored，不标 pass）"
+    if degraded:
+        result["detail"] += "；快照降级（非干净 worktree）"
+    _save(topics, topic, result)
+    return result
+
+
+def _public_row(cmd: dict) -> dict:
+    """落盘行：holdout 只留来源/归属，不留命令原文。"""
+    return {
+        "command": "" if cmd.get("source") == "holdout" else cmd.get("command", ""),
+        "unit": cmd.get("unit", ""),
+        "units": list(cmd.get("units") or []),
+        "task": cmd.get("task", ""),
+        "source": cmd.get("source", "plan"),
+    }
+
+
+def _save(topics, topic: str, result: dict) -> None:
+    target = topics.dir(topic)
+    target.mkdir(parents=True, exist_ok=True)
+    atomic_json(target / FINAL_VERIFY_JSON, result, indent=2, sort_keys=True,
+                trailing_newline=True)
+
+
+def load_final_verify(topics, topic: str) -> dict:
+    path = topics.dir(topic) / FINAL_VERIFY_JSON
+    if not path.is_file():
+        return {}
+    try:
+        data = read_json(path, None, errors="replace")
+    except Exception:  # noqa: BLE001  # noqa: swallow（复验记录读不出=没有有效记录）
+        return {}
+    if not isinstance(data, dict) or data.get("schema") != FINAL_VERIFY_SCHEMA:
+        return {}
+    return data
+
+
+def failures(result: dict) -> list[dict]:
+    """产物失败行（非 env、非 censored），供定向返工 issues。"""
+    return [r for r in (result.get("commands") or [])
+            if isinstance(r, dict) and not r.get("ok")
+            and not r.get("env_failure") and not r.get("censored")]
+
+
+def prompt_text(result: dict) -> str:
+    """给 F1 材料的复验摘要（holdout 不露原文）。"""
+    if not isinstance(result, dict) or not result:
+        return "干净快照复验：未执行"
+    rows = result.get("commands") or []
+    lines = [
+        f"干净快照复验：{'全过' if result.get('ok') else '未全过'}"
+        f"（{sum(1 for r in rows if r.get('ok'))}/{len(rows)} 条，"
+        f"holdout {result.get('holdout_count') or 0} 条"
+        + (f" sha256={str(result.get('holdout_sha256'))[:12]}…"
+           if result.get("holdout_sha256") else "")
+        + ("，快照降级" if result.get("degraded") else "")
+        + "）——控制面确定性重跑，任一产物失败不得 accept。"
+    ]
+    for r in rows[:12]:
+        if not isinstance(r, dict):
+            continue
+        mark = "✓" if r.get("ok") else ("环境" if r.get("env_failure")
+                                        else ("截断" if r.get("censored") else "✗"))
+        label = ("holdout 判据（原文隔离）" if r.get("source") == "holdout"
+                 else str(r.get("command") or "")[:80])
+        lines.append(f"- [{mark}] unit={r.get('unit') or '-'} {label}"
+                     + (f" rc={r.get('rc')}" if r.get("rc") is not None else ""))
+    return "\n".join(lines)
+
+
+def holdout_sha256(commands: list[str]) -> str:
+    payload = json.dumps(list(commands), ensure_ascii=False,
+                         separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+__all__ = [
+    "FINAL_VERIFY_JSON", "FINAL_VERIFY_SCHEMA", "BUILD_TASK_TYPES",
+    "collect_verify_commands", "build_like", "run_final_verify",
+    "load_final_verify", "failures", "prompt_text", "holdout_sha256",
+]

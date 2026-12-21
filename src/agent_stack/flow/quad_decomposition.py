@@ -6,13 +6,12 @@
 语义判断（拆得对不对、覆盖够不够）仍由独立 Checker 负责；程序只检查
 声明之间是否自洽、可调度、可追溯：
 
-  · C4 细分必须同时给出 children（WBS 工作包）与 aspects（项目解剖覆盖矩阵）。
-    每个 aspect 要么由某个子单元认领，要么由父级集成关负责，要么已有证据
-    解决，要么明确不适用。这样树不是“随便列几个 goal”，而是能追溯到
-    现状 / 环境 / 工具 / 参考项目 / 实现 / 验证 / 交付。
-  · C1 必须把“还不掌握的事实”映射到 explorer task；同一阶段里写集不相交、
-    互不依赖的 task 若被串行化，必须写 serial_reason；声明并行必须真的
-    至少有两个可并行 task。
+  · C4 细分的真闸门是 children 契约（依赖/重复/交付/验收）与构建类树的
+    context + verification 责任面；aspects 覆盖矩阵的填表质量（孤儿、owner、
+    evidence、词表）只进 warnings 交 Checker，不因仪式打回整份计划。
+  · C1 的未知项须由任一 task 认领，或显式标 assumption/risk/fallback；
+    purpose 只是路由提示、声明并行无独立对时调度自然串行，均只进 warnings。
+    恒真 verify、缺 deliverable/验收等确定性契约仍硬拒。
 
 本模块是纯函数：不读文件、不调用模型、不写状态。
 """
@@ -381,7 +380,11 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
 
     aspects = decision.get("aspects")
     if not isinstance(aspects, list) or not aspects:
-        return bad + ["C4 细分必须给出 aspects 覆盖矩阵（现状/环境/工具/参考/实现/验证…）"]
+        # aspects 是覆盖提示不是仪式闸：缺失只 warn；但构建类树下面仍会因
+        # 缺 context / verification 责任面硬拒（真闸门不随仪式一起拆）。
+        warn("C4 细分未给出 aspects 覆盖矩阵（现状/环境/工具/参考/实现/验证…；"
+             "软提示，覆盖充分性交 Checker）")
+        aspects = []
     if len(aspects) > MAX_ASPECTS:
         bad.append(f"aspects 最多 {MAX_ASPECTS} 项；覆盖矩阵要收敛，不是清单越长越好")
 
@@ -395,14 +398,14 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
         aid = _text(aspect.get("id"))
         label = aid or f"第 {i} 个 aspect"
         if not aid:
-            bad.append(f"{label} 缺 id")
+            warn(f"{label} 缺 id（软提示，不阻塞）")
         elif aid in aspect_ids:
-            bad.append(f"aspect id 重复：{aid}")
+            warn(f"aspect id 重复：{aid}（软提示，不阻塞）")
         else:
             aspect_ids.add(aid)
         kind = _text(aspect.get("kind")).lower()
         if kind not in ASPECT_KINDS:
-            bad.append(f"{label} 的 kind={kind!r} 不在项目解剖词表")
+            warn(f"{label} 的 kind={kind!r} 不在项目解剖词表（软提示，不阻塞）")
         else:
             aspect_kinds.add(kind)
         question = _text(aspect.get("question"))
@@ -412,7 +415,8 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
             warn(f"{label} 的 question 超过 {MAX_QUESTION} 字符（建议收敛，不阻塞）")
         status = _text(aspect.get("status")).lower()
         if status not in ASPECT_STATUSES:
-            bad.append(f"{label} 的 status={status!r} 不在 {sorted(ASPECT_STATUSES)}")
+            warn(f"{label} 的 status={status!r} 不在 {sorted(ASPECT_STATUSES)}"
+                 "（软提示，不阻塞）")
             continue
         owner = _text(aspect.get("owner"))
         evidence = _text(aspect.get("evidence"))
@@ -420,25 +424,27 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
             warn(f"{label} 的 evidence 超过 {MAX_EVIDENCE} 字符（建议收敛，不阻塞）")
         if status == "covered_by_child":
             if not owner:
-                bad.append(f"{label} 标为 covered_by_child 但缺 owner")
+                warn(f"{label} 标为 covered_by_child 但缺 owner（软提示，不阻塞）")
             elif owner not in names:
-                bad.append(f"{label} 的 owner={owner!r} 不是本次 children 的 name")
+                warn(f"{label} 的 owner={owner!r} 不是本次 children 的 name"
+                     "（软提示，不阻塞）")
             else:
                 owned.add(owner)
         elif status == "covered_by_parent":
             if len(evidence) < _MIN_REASON:
-                bad.append(f"{label} 标为 covered_by_parent 但没写清父级如何验收")
+                warn(f"{label} 标为 covered_by_parent 但没写清父级如何验收"
+                     "（软提示，不阻塞）")
         elif status == "resolved":
             if len(evidence) < _MIN_REASON:
-                bad.append(f"{label} 标为 resolved 但没有可核对 evidence")
+                warn(f"{label} 标为 resolved 但没有可核对 evidence（软提示，不阻塞）")
         else:  # not_applicable
             if len(evidence) < _MIN_REASON:
-                bad.append(f"{label} 标为 not_applicable 但没写理由")
+                warn(f"{label} 标为 not_applicable 但没写理由（软提示，不阻塞）")
 
-    if names:
+    if names and aspects:
         orphans = [name for name in names if name not in owned]
         if orphans:
-            bad.append(f"没有 aspect 认领的子单元：{orphans}（树上有孤儿分支）")
+            warn(f"没有 aspect 认领的子单元：{orphans}（软提示，覆盖交 Checker）")
 
     if child_kinds & BUILD_CHILD_KINDS:
         if not aspect_kinds & CONTEXT_ASPECTS:
@@ -519,9 +525,11 @@ def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]
         purpose = _text(task.get("purpose")).lower()
         allowed = EXPLORER_PURPOSES if task["kind"] == "explorer" else EXECUTOR_PURPOSES
         if purpose not in TASK_PURPOSES:
-            bad.append(f"{tid} 缺 purpose（{sorted(TASK_PURPOSES)}）")
+            warn(f"{tid} 缺 purpose 或不在词表（{sorted(TASK_PURPOSES)}；"
+                 "路由提示，不阻塞）")
         elif purpose not in allowed:
-            bad.append(f"{tid} 的 purpose={purpose!r} 与 kind={task['kind']} 不匹配")
+            warn(f"{tid} 的 purpose={purpose!r} 与 kind={task['kind']} 不匹配"
+                 "（路由提示，不阻塞）")
         deliverable = _text(task.get("deliverable"))
         if not deliverable:
             bad.append(f"{tid} 缺 deliverable（本 task 最终可检查的产物）")
@@ -590,17 +598,17 @@ def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]
                     bad.append(f"未知项 {uid} 的 area={area!r} 不在词表")
                 probe = _text(item.get("resolved_by"))
                 if probe:
-                    target = by_id.get(probe)
-                    if target is None:
+                    # 任一 task 都可认领未知（executor 在实现中查明同样成立），
+                    # 不再强制 explorer；指向不存在的 task 仍是引用错误，硬拒。
+                    if probe not in by_id:
                         bad.append(f"未知项 {uid} 的 resolved_by={probe!r} 不是本计划的 task")
-                    elif target["kind"] != "explorer":
-                        bad.append(f"未知项 {uid} 必须由 explorer task 查明；{probe} 是 executor")
-                elif not any(t["kind"] == "explorer" for t in tasks):
-                    bad.append(f"未知项 {uid} 没有安排探索 task；"
-                               "当前计划里也没有 explorer，等于带着未验证假设开工")
+                elif any(_text(item.get(key))
+                         for key in ("assumption", "risk", "fallback")):
+                    warn(f"未知项 {uid} 无 task 认领，已标 assumption/risk/fallback"
+                         "（软提示，假设是否成立交 Checker）")
                 else:
-                    bad.append(f"未知项 {uid} 没有安排探索 task；"
-                               "把 resolved_by 指向本计划里的 explorer task")
+                    bad.append(f"未知项 {uid} 没有 task 认领，也没有标 "
+                               "assumption/risk/fallback；等于带着未验证假设开工")
 
     enabled, _cap = plan_parallelism(plan)
     parallel_cfg = plan.get("parallelism")
@@ -630,7 +638,8 @@ def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]
         marked = [(a, b) for a, b in pairs
                   if _parallel(by_id[a]) and _parallel(by_id[b])]
         if not marked and explicit_parallel:
-            bad.append("声明并行但没有两个写集不相交、互不依赖且标记 parallel 的 task")
+            warn("声明并行但没有两个写集不相交、互不依赖且标记 parallel 的 task"
+                 "（软提示，调度将自然串行）")
         elif not marked and pairs:
             serial_reason = _text(plan.get("serial_reason"))
             if not serial_reason:

@@ -82,3 +82,27 @@ python3 scripts/eval_paper.py collect \
 - 接地耦合只覆盖 Python 导入图；其他语言回落自报信号。
 - 多候选分解、树手术一等化、F1 干净快照重跑 verify 仍是
   下一批（见审计结论），不在本批冒充完成。
+
+## 第二批（仪式拆除 / F1 真复验 / 树手术 P1 / 计划评分）
+
+- **仪式拆除**：purpose×kind 矩阵、unknowns 必须 explorer、
+  aspects 填表（孤儿/evidence/词表）、parallel 无独立对硬拒绝
+  全部降 warn；真闸门保留（依赖环、恒真 verify、build 树
+  verification+context 责任、children 契约）。unknowns 可由任一
+  task 认领或标 assumption 放行。
+- **F1 干净快照复验**（`flow/final_verify.py`）：最终树形态在
+  git worktree 快照 + 聚合产物上重跑全部 verify 命令，失败
+  确定性打回带归属；纯环境失败走 infra 不烧轮次；build 类
+  零判据堵死 pass。**holdout 隔离**：任务书 `holdout_commands`
+  落 topic 私有区、sha256 承诺、prompt/材料/账本不出现原文。
+- **树手术 P1 纯函数**（`flow/tree_surgery.py`）：rebalance
+  份额守恒/终态冻结、真 prune 只退役目标子树（依赖者阻断
+  报错不静默 discard）、份额失衡检测与调剂提议。store 接线
+  （journal/CAS/安全点）为下一批。
+- **计划评分**（`flow/plan_scoring.py`）：确定性多维评分落
+  C4 决策账本（`plan_score` + `second_candidate` 触发判定）；
+  硬问题候选淘汰、接地信号防自报刷分。权重未校准，只作
+  候选间相对比较；第二候选生成接线等对账数据。
+
+未做：生成式 holdout、双裁判 panel 接线、树手术 store 执行
+接线、第二候选实际生成、真实 pilot（仍未跑）。

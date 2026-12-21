@@ -82,6 +82,22 @@ PAGE_ROUTES = {"/console": "console.html", "/flow": "flow.html",
 LEGACY_REDIRECTS = {"/": "/console", "/index.html": "/console",
                     "/console.html": "/console", "/flow.html": "/flow",
                     "/obs.html": "/obs"}
+# 静态资产白名单（路由 → dashboard/ 下相对路径 + Content-Type）：控制台
+# 样式/脚本已从 console.html 抽出为同源文件（页面只留标记与主题引导），
+# 与 vendored UI、PWA 资产走同一条 _send_static（ETag/条件缓存/符号链接
+# 拒绝）。只按表内精确路由取文件，不给目录遍历；新增资产先登记进本表。
+STATIC_ROUTES = {
+    "/console.css": ("console.css", "text/css; charset=utf-8"),
+    "/console.js": ("console.js", "text/javascript; charset=utf-8"),
+    "/vendor/light-ui/light-ui.js": (
+        "vendor/light-ui/light-ui.js", "text/javascript; charset=utf-8"),
+    "/vendor/light-ui/running-border.css": (
+        "vendor/light-ui/running-border.css", "text/css; charset=utf-8"),
+    "/manifest.webmanifest": (
+        "manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+}
 
 SERVICES = [
     "hermes-gateway", "hermes-dashboard",
@@ -1351,21 +1367,11 @@ class Handler(BaseHTTPRequestHandler):
             # 用 page（已剥查询串）判断：?tab=/?demo= 深链也必须命中。
             self._send_static(DASH_DIR / PAGE_ROUTES[page],
                               "text/html; charset=utf-8", HTML_CACHE)
-        elif page in ("/vendor/light-ui/light-ui.js",
-                      "/vendor/light-ui/running-border.css"):
-            name = page.rsplit("/", 1)[-1]
-            f = DASH_DIR / "vendor" / "light-ui" / name
-            ctype = ("text/javascript; charset=utf-8" if name.endswith(".js")
-                     else "text/css; charset=utf-8")
-            self._send_static(f, ctype, ASSET_CACHE)
-        elif page in ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png"):
-            # PWA 资产（v6.5.4）：手机"添加到主屏幕"用。只按名字取这
-            # 几个文件，不给目录遍历。
-            name = page.rsplit("/", 1)[-1]
-            f = DASH_DIR / name
-            ctype = ("application/manifest+json; charset=utf-8"
-                     if name.endswith(".webmanifest") else "image/png")
-            self._send_static(f, ctype, ASSET_CACHE)
+        elif page in STATIC_ROUTES:
+            # 控制台 css/js、vendored UI、PWA 资产：白名单精确路由
+            # （见 STATIC_ROUTES），鉴权与页面/API 同一道门。
+            rel, ctype = STATIC_ROUTES[page]
+            self._send_static(DASH_DIR / rel, ctype, ASSET_CACHE)
         elif page == "/api/console/pulse":
             body = self._api_body(page, lambda: json.dumps(
                 CONSOLE.pulse(), ensure_ascii=False).encode())

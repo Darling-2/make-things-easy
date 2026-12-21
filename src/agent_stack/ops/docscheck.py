@@ -183,15 +183,13 @@ def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
 
 
 #: 代码里引用、但**不是本仓文档**的 docs/*.md：目标工作区的交付物路径、
-#: 占位/示例、未入仓的历史协议。逐条写明理由；新增豁免必须同格式，
+#: 占位/示例。逐条写明理由；新增豁免必须同格式，
 #: 不许用通配把真失效引用一起放行。
 _CODE_DOC_REF_ALLOWLIST = {
     "docs/media-evidence.md": "交付物路径（目标工作区产物，非本仓文档）",
     "docs/research/landscape.md": "交付物路径（目标工作区产物，非本仓文档）",
     "docs/X.md": "路径归一化的占位示例",
     "docs/HEALTH.md": "模型写错路径的示例（basename 兜底说明）",
-    "docs/research/paper-2027/PREREGISTRATION.md":
-        "历史预注册协议未入仓（eval_paper 引用，待其批次处置）",
 }
 _CODE_DOC_REF_RE = re.compile(
     r"docs/(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-\u4e00-\u9fff]+\.md")
@@ -208,7 +206,7 @@ def stale_code_doc_refs(limit: int = 200,
     RUNBOOK/PRIVILEGE-NOTES 等 8 处失效引用全绿通过 docscheck。
     状态卡是给自主线/外部 agent 读的"现在"，指错文档 = 直接误导。
 
-    误报控制：只认 docs/<name>.md 形状；交付物/占位/历史协议走上面
+    误报控制：只认 docs/<name>.md 形状；交付物/占位走上面
     逐条带理由的豁免表。CHANGELOG 等历史记录不在扫描面（只扫 .py）。
     """
     if limit <= 0:

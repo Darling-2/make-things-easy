@@ -24,6 +24,10 @@
 - [系统审计发现：能力、缺陷与限制](AUDIT_FINDINGS_ZH.md)
 - [工程完善路线图](ROADMAP_ZH.md)
 
+## 研究
+
+- [paper-2027 预注册协议（2026-12-22 历史协议重建：R2/R3/R4/R5/R6/R8.3 代码已实现口径）](research/paper-2027/PREREGISTRATION.md)
+
 ## 测试、发布与仓库
 
 - [测试清单与验证边界](TESTING-INVENTORY.md)

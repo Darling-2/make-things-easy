@@ -13,18 +13,21 @@
 路由并保留查询串：`/`、`/index.html`、`/console.html` → `/console`，
 `/flow.html` → `/flow`，`/obs.html` → `/obs`。无引用的拼写别名
 `/consolea` 已退役（404）。路由表唯一事实源是服务脚本的
-`PAGE_ROUTES` / `LEGACY_REDIRECTS`，本表只作说明。
+`PAGE_ROUTES` / `LEGACY_REDIRECTS` / `STATIC_ROUTES`，本表只作说明。
 
 | 文件 | 路由 | 用途 |
 |---|---|---|
-| `console.html` | `/console` | 主控制台（唯一入口）：10 个页签、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪） |
+| `console.html` | `/console` | 主控制台（唯一入口）：10 个页签、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪）；只留标记与防闪烁主题引导 |
+| `console.css`、`console.js` | `/console.css`、`/console.js` | 控制台专属样式/脚本（从 `console.html` 抽出，同源静态文件、零外链；不是三页共享层） |
 | `flow.html` | `/flow` | 子视图：agent 消息拓扑 + 消息流 + 活动流（`/api/flow`、`/api/activity`） |
 | `obs.html` | `/obs` | 子视图：观测台 jobs/对话/工作树 + 限额抽屉（`/api/obs`、`/api/limits`）；`scripts/dash-shot.py` 的单文件快照直接读此文件，勿改名 |
 | `manifest.webmanifest`、`icon-*.png` | 同名路径 | PWA 图标与清单（`start_url=/console`） |
 | `vendor/light-ui/` | `/vendor/light-ui/*` | 本地 vendored UI 组件（含 LICENSE/NOTICE） |
 
-各页样式内联在自身 HTML 里（零外链、离线可用）；曾经声称三页共享的
-`base.css` 无任何页面引用，已删除，不要恢复成「共享」名义的死文件。
+控制台样式/脚本是同源独立文件，`flow`/`obs` 仍内联在自身 HTML 里
+（零外链、离线可用）；曾经声称三页共享的 `base.css` 无任何页面引用，
+已删除，不要恢复成「共享」名义的死文件。新增静态资产先登记进服务脚本
+`STATIC_ROUTES` 白名单（精确路由，不给目录遍历），再同步本表。
 
 ## 服务方式
 

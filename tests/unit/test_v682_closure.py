@@ -8,6 +8,7 @@
   [E] dashboard op 全有入口、死 op 已删
   [F] token 用量接缝：网关 usage → 收集器 → Quad 预算结算
   [G] scripts 无裸 Path.home()：个人目录认 AGENT_STACK_HOME
+  [H] PREREGISTRATION 豁免已删：协议重建落仓、代码引用有效、缺文件真红
 """
 from __future__ import annotations
 
@@ -147,7 +148,8 @@ class V682Closure(unittest.TestCase):
     def test_e_dashboard_ops_have_entries(self):
         console = (ROOT / "src/agent_stack/apps/console.py").read_text(
             encoding="utf-8")
-        html = (ROOT / "dashboard/console.html").read_text(encoding="utf-8")
+        html = ((ROOT / "dashboard/console.html").read_text(encoding="utf-8")
+                + (ROOT / "dashboard/console.js").read_text(encoding="utf-8"))
         acts = set(re.findall(r'act == "([a-z_]+)"', console))
         for m in re.finditer(r'act in \(([^)]*)\)', console):
             acts |= set(re.findall(r'"([a-z_]+)"', m.group(1)))
@@ -291,6 +293,39 @@ class V682Closure(unittest.TestCase):
         self.assertEqual(
             lines[2],
             str(self.home / ".hermes" / "state" / "user-active.json"))
+
+    # [H] PREREGISTRATION 豁免处置：历史协议按代码已实现口径重建落仓
+    # （2026-12-22），docscheck 豁免表不再放行该路径——引用有效靠
+    # 文件真存在，文件被删/改名必须真红（负向证明闸门没被豁免掏空）。
+    def test_h_preregistration_exemption_removed(self):
+        from agent_stack.ops import docscheck
+        rel = "docs/research/paper-2027/PREREGISTRATION.md"
+        self.assertNotIn(rel, docscheck._CODE_DOC_REF_ALLOWLIST)
+        doc = ROOT / rel
+        self.assertTrue(doc.is_file(), f"{rel} 不存在，代码引用失效")
+        txt = doc.read_text(encoding="utf-8")
+        self.assertIn("历史协议重建", txt)
+        self.assertIn("2026-12-22", txt)
+        for clause in ("## R2 ", "## R3 ", "## R5 "):
+            self.assertIn(clause, txt)
+        # 代码侧引用真指向该路径（不是文档自说自话）
+        eval_src = (ROOT / "scripts" / "eval_paper.py").read_text(
+            encoding="utf-8")
+        self.assertIn(rel, eval_src)
+        # 真实仓库扫描：该引用不再被报失效
+        bad = [m for m in docscheck.stale_code_doc_refs(200, ROOT)
+               if "PREREGISTRATION" in m["title"]]
+        self.assertEqual(bad, [])
+        # 负向：同一引用在缺文件的树里必须被点名（豁免确已删除）
+        with tempfile.TemporaryDirectory() as td:
+            tree = Path(td)
+            (tree / "scripts").mkdir()
+            (tree / "scripts" / "x.py").write_text(
+                f'"""见 {rel} R2。"""\n', encoding="utf-8")
+            found = docscheck.stale_code_doc_refs(200, tree)
+            self.assertTrue(
+                any("PREREGISTRATION" in m["title"] for m in found),
+                f"缺文件未被报，豁免可能还在: {found}")
 
 
 if __name__ == "__main__":

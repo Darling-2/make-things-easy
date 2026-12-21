@@ -467,6 +467,7 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
         decision["economics"] = {
             **verdict_econ.to_dict(), "shape": shape,
             "signals": blended, "grounded_evidence": evidence,
+            "grounded_signals": grounded,
         }
         # 计划评分落决策账本：单候选也记分，预测 vs 实际对账与
         # 多候选二选一共用同一口径（权重未校准，只作相对比较）。
@@ -3564,6 +3565,154 @@ def _record_decision_shape(ctx: QuadContext, u: QuadUnit,
         pass
 
 
+
+def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
+                            decision: dict) -> dict:
+    """C4 第二候选：触发判定命中且成本封顶允许时生成并二选一。
+
+    首候选已过确定性契约+经济学闸。生成带不同透镜 steer，只给
+    首候选形状摘要防锚定；两次评分同接地信号口径，硬问题候选
+    永不胜出；落选与分数落 phase4_candidates.json，胜者继续原
+    流程。成本封顶：预估（prompt/4 + 输出上限）≤ Unit 信封
+    15% 且 ≤ 根预算 2%（未设帽不绑定）；实际成本按 root usage
+    差计量（_planner_call 已走计量缝结算）记入账本。同
+    epoch+首候选 hash 已生成过则跳过，防每拍重烧。
+    """
+    trigger = decision.get("second_candidate") or {}
+    if not trigger.get("generate"):
+        return decision
+    from agent_stack.flow import plan_scoring as PS
+    node = _node_dir(ctx, u.unit_id)
+    candidates_path = node / "phase4_candidates.json"
+    # 账本字段（评分/成本/close_call）不进候选身份，否则胜者落账后
+    # hash 漂移、防重烧守卫失效。
+    identity = {k: v for k, v in decision.items() if k not in {
+        "economics", "plan_score", "second_candidate",
+        "candidate_cost_tokens", "candidates_close_call"}}
+    first_hash = PS.candidate_hash(identity)
+    existing = _read_json(candidates_path, {})
+    if isinstance(existing, dict) \
+            and existing.get("first_hash") == first_hash \
+            and existing.get("epoch") == int(u.epoch):
+        return decision
+    children = decision.get("children") or []
+    shape = str((decision.get("economics") or {}).get("shape") or "")
+    lens = {"fanout": "按风险隔离切分（高风险部分单独成子）",
+            "pipeline": "按交付物切分（每个子交付一个可验收产物）"}.get(
+                shape, "按模块边界切分（沿代码模块/接口边界）")
+    brief_block = _brief_text(ctx, limit=1400)
+    prompt = (
+        "你是 Macro-Planner。已有一份细分方案（只给形状摘要，"
+        "不要照抄），请用不同透镜独立再给一份细分方案供程序"
+        "确定性评分二选一。\n"
+        + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
+        + QDL.guidance_text()
+        + f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
+        + "【任务书】\n" + (brief_block or "（无）") + "\n"
+        + f"首候选形状摘要：shape={shape}，children={len(children)}，"
+        f"kinds={sorted({str(c.get('kind') or '') for c in children if isinstance(c, dict)})}。\n"
+        + f"本候选透镜：{lens}。\n"
+        "每个 child 写 name/goal/kind/deliverable/acceptance/"
+        "interface/independence/write_set/depends_on/estimates，"
+        "并给 signals 自评与 aspects 覆盖矩阵（build 树必须有 "
+        "verification 与 context 面）。子目标互不重叠、合起来覆盖"
+        "父目标，至少 2 个。只输出 JSON：{\"schema\":"
+        "\"decomposition_v2\",\"subdivide\":true,\"reason\":\"...\","
+        "\"signals\":{},\"aspects\":[],\"children\":[]}。"
+    )
+    budgets = _budgets(ctx)
+    root_cap = float(budgets.get("topic_max_tokens") or 0)
+    try:
+        env = BE.envelope(ctx.store.list(), u.unit_id, {
+            "calls": budgets["topic_max_calls"],
+            "tokens": budgets["topic_max_tokens"],
+            "active_s": budgets["topic_max_active_wall_h"] * 3600})
+        envelope_cap = float((env.get("caps") or {}).get("tokens") or 0)
+    except Exception:  # noqa: swallow（信封读不到按未设帽处理，根帽仍绑定）
+        envelope_cap = 0.0
+    estimate = len(prompt) // 4 + QD.TREE_MAX_TOKENS
+    caps = [c for c in (0.15 * envelope_cap if envelope_cap > 0 else 0,
+                        0.02 * root_cap if root_cap > 0 else 0) if c > 0]
+    cap = min(caps) if caps else 0
+    record = {"first_hash": first_hash, "epoch": int(u.epoch),
+              "trigger": trigger, "lens": lens,
+              "candidate_cost_estimate_tokens": estimate,
+              "candidate_cost_cap_tokens": cap or None}
+    if cap and estimate > cap:
+        record.update({"generated": False,
+                       "why": f"预估成本 {estimate} 超封顶 {int(cap)}"})
+        _write_json(candidates_path, record)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.candidates.skipped", "why": record["why"]})
+        return decision
+    root_before = ctx.store.load(ctx.root_id).usage or {}
+    tokens_before = int(root_before.get("tokens_in") or 0) \
+        + int(root_before.get("tokens_out") or 0)
+    kw = {"kind": "macro", "agent": "planner", "timeout": 180,
+          "max_tokens": QD.TREE_MAX_TOKENS}
+    if ctx.planner_model:
+        kw["model"] = ctx.planner_model
+    try:
+        second = _planner_call(ctx, u, prompt, **kw)
+    except (QuadPauseRequested, QuadInfra):
+        raise
+    except Exception as exc:
+        record.update({"generated": False,
+                       "why": f"第二候选没答成：{type(exc).__name__}: {exc}"[:240]})
+        _write_json(candidates_path, record)
+        return decision
+    root_after = ctx.store.load(ctx.root_id).usage or {}
+    cost = max(0, int(root_after.get("tokens_in") or 0)
+               + int(root_after.get("tokens_out") or 0) - tokens_before)
+    if not isinstance(second, dict) \
+            or second.get("subdivide") is not True:
+        record.update({"generated": False, "candidate_cost_tokens": cost,
+                       "why": "第二候选不是细分方案"})
+        _write_json(candidates_path, record)
+        return decision
+    second["schema"] = QD.TREE_SCHEMA
+    problem = _split_children_problem(ctx, u, second)
+    grounded = (decision.get("economics") or {}).get("grounded_signals")
+    first_score = decision.get("plan_score") or PS.score_candidate(
+        decision, grounded, parent_goal=str(u.goal or ""))
+    second_score = PS.score_candidate(
+        second, grounded, parent_goal=str(u.goal or ""))
+    if problem:
+        second_score = {**second_score, "eligible": False,
+                        "score": None,
+                        "hard_problems": [problem]}
+    outcome = PS.pick_winner([first_score, second_score])
+    winner_is_second = bool(outcome.get("winner")) and \
+        outcome["winner"].get("candidate_hash") == \
+        second_score.get("candidate_hash")
+    record.update({
+        "generated": True, "candidate_cost_tokens": cost,
+        "candidates": [
+            {"decision": decision, "score": first_score},
+            {"decision": second, "score": second_score}],
+        "winner_hash": (outcome.get("winner") or {}).get("candidate_hash"),
+        "margin": outcome.get("margin"),
+        "close_call": outcome.get("close_call"),
+    })
+    _write_json(candidates_path, record)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.candidates.scored", "lens": lens,
+        "candidate_cost_tokens": cost,
+        "winner_is_second": winner_is_second,
+        "margin": outcome.get("margin"),
+        "close_call": outcome.get("close_call")})
+    winner = second if winner_is_second else decision
+    winner["candidate_cost_tokens"] = cost
+    if outcome.get("close_call"):
+        winner["candidates_close_call"] = {
+            "margin": outcome.get("margin"),
+            "first_score": first_score.get("score"),
+            "second_score": second_score.get("score"),
+            "note": "两候选分差 <0.05，checker 可否决但改选低分者须说明",
+        }
+    return winner
+
+
 def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     if _process_contract_cr(ctx, u):
@@ -3720,6 +3869,7 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.subdivision.rejected", "why": problem[:300]})
             return FlowAction.STAY.value, f"C4 拆分契约未过，已退回重规划：{problem[:160]}"
+        decision = _maybe_second_candidate(ctx, u, decision)
     if decision.get("economics"):
         # 经济学闸门已把接地信号/净值/份额分配写进 decision；重建
         # checker 材料让审查者看见确定性证据，并落盘决策记录供
@@ -4190,12 +4340,78 @@ def _ensure_reverse_plan(ctx: QuadContext, u: QuadUnit,
     return True
 
 
+
+def _maybe_auto_rebalance(ctx: QuadContext, u: QuadUnit,
+                          children: list) -> None:
+    """份额失衡自动 rebalance（非破坏性）：饥饿子 + 可调剂来源才动。
+
+    走 governance 安全点队列（rebalance_shares）同一执行路径，
+    request_id 由份额提议+epoch 确定性生成，重复检测幂等不重提；
+    无预算帽时算不出消耗比例，share_imbalance 不编造、直接返回。
+    """
+    try:
+        from agent_stack.flow import tree_surgery as TS
+        budgets = _budgets(ctx)
+        root_cap = float(budgets.get("topic_max_tokens") or 0)
+        if root_cap <= 0:
+            return
+        units = ctx.store.list()
+        by_id = {x.unit_id: x for x in units}
+        parent_cap = root_cap * BE.share_path(by_id, u.unit_id)
+        rows = []
+        for child in children:
+            usage = child.usage or {}
+            rows.append({
+                "unit_id": child.unit_id, "phase": child.phase,
+                "control_state": child.control_state,
+                "spec": dict(child.spec or {}),
+                "usage_tokens": int(usage.get("tokens_in") or 0)
+                + int(usage.get("tokens_out") or 0),
+                "parent_cap_tokens": parent_cap,
+            })
+        verdict = TS.share_imbalance(rows)
+        if not verdict.get("imbalanced"):
+            return
+        import hashlib
+        material = json.dumps(
+            {"parent": u.unit_id, "epoch": int(u.epoch),
+             "shares": verdict["proposed_shares"]},
+            ensure_ascii=False, sort_keys=True)
+        rid = "auto-rebalance-" + hashlib.sha256(
+            material.encode("utf-8")).hexdigest()[:20]
+        existing = {r.get("request_id") for r in
+                    QI.list_governance(ctx.topics, ctx.topic)}
+        if rid in existing:
+            return
+        QI.submit_governance(
+            ctx.topics, ctx.topic, u.unit_id, "rebalance_shares",
+            {"shares": verdict["proposed_shares"],
+             "instruction": "份额失衡自动调剂（非破坏性）",
+             "hungry": verdict.get("hungry") or []},
+            request_id=rid, who="control-plane")
+        results = QI.apply_pending_governance(ctx.topics, ctx.topic)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.surgery.auto_rebalance", "request_id": rid,
+            "hungry": verdict.get("hungry") or [],
+            "proposed_shares": verdict["proposed_shares"],
+            "results": [r for r in results
+                        if r.get("request_id") == rid]})
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动调剂失败留痕，不阻断等待推进）
+        try:
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.surgery.auto_rebalance_error",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败也不阻断）
+            pass
+
+
 def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     all_children = [ctx.store.load(x) for x in u.children_ids]
     children = [x for x in all_children
                 if x.control_state != "retired" and not x.superseded_by]
     failed = [x for x in children if x.phase == QuadPhase.FAILED.value]
     if any(not x.terminal for x in children):
+        _maybe_auto_rebalance(ctx, u, children)
         # 失败局部化：一个子分支失败不立刻判整棵树死刑。健康兄弟继续，
         # 全部终态后父级拿到部分交付+缺口清单，再决定重试/换策略/降级。
         return FlowAction.STAY.value, (

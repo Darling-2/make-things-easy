@@ -106,3 +106,18 @@ python3 scripts/eval_paper.py collect \
 
 未做：生成式 holdout、双裁判 panel 接线、树手术 store 执行
 接线、第二候选实际生成、真实 pilot（仍未跑）。
+
+## 第三批接线（树手术执行 / 第二候选生成）
+
+- governance 安全点队列新增 `rebalance_shares`/`prune_subtree`：
+  纯函数计划 ok 才执行，journal 落盘、epoch/rev CAS、同
+  request_id 重放幂等；prune 只退役目标子树、兄弟与已完成
+  产物不动，依赖者阻断报错。份额失衡在等待期自动调剂
+  （确定性 request_id 防重复，失败留痕不阻断）。
+- C4 第二候选实际生成：触发命中时不同透镜 steer、只给形状
+  摘要防锚定、成本封顶（信封 15%/根预算 2% 预估判定、实际
+  计量记账）、两候选同接地信号评分、落选存
+  `phase4_candidates.json`、同 epoch 防重烧。
+
+未做：merge/reparent/split-existing、prune 产物归档、manager
+手术免升级直达、生成式 holdout、双裁判 panel、真实 pilot。

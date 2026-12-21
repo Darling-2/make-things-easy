@@ -32,6 +32,9 @@ _LIVE_DIRS = ("checks", "phase3_aggregated", "blackboard", "handoffs",
 GOVERNANCE_ACTIONS = frozenset({
     "inject_directive", "prune_and_replan", "force_split", "force_merge",
     "arbitrate_contract",
+    # 树手术一等化（第三批）：真 rebalance / 真 prune，语义见
+    # tree_surgery 纯函数；旧 force_*/prune_and_replan 保持兼容不改义。
+    "rebalance_shares", "prune_subtree",
 })
 
 
@@ -811,6 +814,142 @@ def _retire_children(qs: QuadStore, unit_id: str,
     return retired
 
 
+
+def _surgery_journal_path(store: TopicStore, topic: str, unit_id: str,
+                          request_id: str) -> Path:
+    # 不放 governance/ 目录：list_governance glob 会把 journal 当请求。
+    return _node_dir(store, topic, unit_id) / "surgery" / f"{request_id}.json"
+
+
+def _apply_surgery(store: TopicStore, topic: str, request: dict) -> dict:
+    """执行 rebalance_shares / prune_subtree（journal + epoch/rev CAS）。
+
+    纯函数先算计划（tree_surgery），ok 才在单个 store 锁内校验
+    expected rev/epoch 并写入全部受影响 Unit；journal 先落盘
+    （prepared），写完标 done。同 request_id 重放幂等：已达目标
+    状态的 Unit 跳过，CAS 不符且未达目标状态则冲突失败，不部分
+    静默。prune 只退役目标子树并从父 children_ids 摘除，兄弟与
+    子树外已完成产物不动；依赖者阻断在计划层报错。
+    """
+    from agent_stack.flow import tree_surgery as TS
+
+    qs = QuadStore(store, topic)
+    rid = str(request.get("request_id") or "")
+    uid = str(request.get("unit_id") or "")
+    action = str(request.get("action") or "")
+    payload = request.get("payload") or {}
+    journal_path = _surgery_journal_path(store, topic, uid, rid)
+    journal = {}
+    if journal_path.is_file():
+        try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（坏 journal 按新建重算计划）
+            journal = {}
+        if journal.get("status") == "done":
+            return {"request_id": rid, "action": action, "status": "applied",
+                    "result": journal.get("result") or {}, "cached": True}
+
+    parent = qs.load(uid)
+    if int(request.get("epoch") or 0) != int(parent.epoch) \
+            and journal.get("status") != "prepared":
+        raise QuadInterventionConflict(
+            f"手术 epoch 已过期：{uid} request epoch={request.get('epoch')} "
+            f"actual={parent.epoch}；按当前树重新提议")
+    units = qs.list()
+    by_id = {u.unit_id: u for u in units}
+    if action == "rebalance_shares":
+        children = [by_id[c] for c in (parent.children_ids or [])
+                    if c in by_id]
+        plan = TS.rebalance(parent, children, payload.get("shares") or {})
+        if not plan["ok"]:
+            raise QuadInterventionError(
+                "rebalance 计划不合法：" + "；".join(plan["problems"]))
+        affected = [c for c in plan["changed"]]
+        updates = {}
+        for cid in affected:
+            child = by_id[cid]
+            spec = dict(child.spec or {})
+            spec["budget_share"] = plan["shares"][cid]
+            updates[cid] = {"spec": spec}
+        result = {"shares": plan["shares"], "changed": plan["changed"],
+                  "total": plan["total"], "reserve": plan["reserve"]}
+    elif action == "prune_subtree":
+        target = str(payload.get("target_unit") or
+                     (payload.get("target_units") or [""])[0] or "")
+        if parent.terminal:
+            raise QuadInterventionError("父 Unit 已终态，prune 无意义")
+        plan = TS.prune_plan(units, target,
+                             reason=str(payload.get("reason") or
+                                        payload.get("instruction") or ""))
+        if not plan["ok"]:
+            raise QuadInterventionError(
+                "prune 计划不合法：" + "；".join(plan["problems"]))
+        if plan["parent_id"] != uid:
+            raise QuadInterventionError(
+                f"prune 目标 {target} 的父级是 {plan['parent_id']}，"
+                f"不是指令挂载的 {uid}；指令须挂在目标父级")
+        affected = [x for x in plan["retire_ids"]
+                    if x not in plan["already_retired_ids"]]
+        updates = {x: {"control_state": ControlState.RETIRED.value,
+                       "schedule_state": ScheduleState.DONE.value,
+                       "blocked_by": [], "active_attempt_id": "",
+                       "superseded_by": uid} for x in affected}
+        if target in (parent.children_ids or []):
+            updates[uid] = {"children_ids": [
+                c for c in parent.children_ids if c != target]}
+            affected = [*affected, uid]
+        result = {"retire_ids": plan["retire_ids"],
+                  "untouched_sibling_ids": plan["untouched_sibling_ids"],
+                  "preserved_completed_ids":
+                      plan["preserved_completed_ids"]}
+    else:  # pragma: no cover - submit_governance 已校验 action
+        raise QuadInterventionError(f"非法手术动作：{action!r}")
+
+    if journal.get("status") != "prepared":
+        journal = {
+            "version": 1, "request_id": rid, "action": action,
+            "unit_id": uid, "status": "prepared",
+            "expected_revs": {x: by_id[x].rev for x in affected},
+            "expected_epochs": {x: int(by_id[x].epoch) for x in affected},
+            "plan": {k: v for k, v in plan.items() if k != "problems"},
+            "created_at": now(),
+        }
+        _atomic_json(journal_path, journal)
+    expected_revs = journal.get("expected_revs") or {}
+    expected_epochs = journal.get("expected_epochs") or {}
+    with qs._locked():
+        pending = []
+        for x in affected:
+            rec = qs.load(x)
+            fields = updates[x]
+            if all(getattr(rec, k, None) == v for k, v in fields.items()):
+                continue  # 已达目标状态（重放/崩溃恢复），幂等跳过
+            if x in expected_revs and (
+                    rec.rev != int(expected_revs[x])
+                    or int(rec.epoch) != int(expected_epochs.get(x, rec.epoch))):
+                raise QuadInterventionConflict(
+                    f"手术 CAS 冲突：{x} expected rev={expected_revs[x]}/"
+                    f"epoch={expected_epochs.get(x)} actual={rec.rev}/{rec.epoch}")
+            pending.append((rec, fields))
+        for rec, fields in pending:
+            d = rec.to_dict()
+            d.update(fields)
+            d["rev"] = rec.rev + 1
+            qs._write(type(rec).from_dict(d))
+    journal.update({"status": "done", "result": result,
+                    "completed_at": now()})
+    _atomic_json(journal_path, journal)
+    qs.append_event(uid, {"event": f"unit.surgery.{action}",
+                          "request_id": rid, "result": result,
+                          "who": request.get("who")})
+    for x in affected:
+        if x != uid:
+            qs.append_event(x, {"event": f"unit.surgery.{action}",
+                                "request_id": rid, "parent_id": uid})
+    return {"request_id": rid, "action": action, "status": "applied",
+            "result": result}
+
+
 def apply_pending_governance(store: TopicStore, topic: str) -> list[dict]:
     """在安全点执行 Topic Manager 的治理指令（由 flow step 调用）。"""
     qs = QuadStore(store, topic)
@@ -825,6 +964,13 @@ def apply_pending_governance(store: TopicStore, topic: str) -> list[dict]:
             path = _governance_path(store, topic, uid, rid)
             payload = request.get("payload") or {}
             try:
+                if action in {"rebalance_shares", "prune_subtree"}:
+                    out = _apply_surgery(store, topic, request)
+                    _atomic_json(path, {**request, "status": "applied",
+                                        "applied_at": now(),
+                                        "result": out.get("result") or {}})
+                    results.append(out)
+                    continue
                 if action == "inject_directive":
                     unit = qs.load(uid)
                     context = dict(unit.inherit_context or {})

@@ -7,13 +7,14 @@
     event    发一条事件          ← 收口散落的事件文件写入
     clock    取当前时间          ← 让时间相关逻辑可测
     session  会话 id/租约/用量   ← 从 agents 层下沉，收口会话 IO 边界
+    gitcmd   宿主 git 硬化入口   ← agent 可写 workspace 的 git 只走这里
 
 还有三个（ledger / queue / sandbox）现在仍由领域模块自己实现，
 因为它们的语义还在演进；等语义稳定了再抽成端口，**不要为了对称硬抽**。
 
 用法：
-    from agent_stack.ports import exec as PEXEC, state as PSTATE
-    r = PEXEC.run(["git", "status"], cwd=repo, timeout=30)
+    from agent_stack.ports import gitcmd as GITCMD, state as PSTATE
+    r = GITCMD.run(["status"], cwd=repo, timeout=30)
     if not r.ok: ...
     PSTATE.write("conductor.json", {...})
 
@@ -23,7 +24,7 @@
 """
 from __future__ import annotations
 
-from . import clock, event, exec, obslog, process, session, state   # noqa: F401
+from . import clock, event, exec, gitcmd, obslog, process, session, state  # noqa: F401
 from .clock import ClockPort, FakeClock, SystemClock      # noqa: F401
 from .event import EventPort, FileEvent                    # noqa: F401
 from .exec import ExecPort, ExecResult, SubprocessExec      # noqa: F401
@@ -40,7 +41,7 @@ from .session import (                                     # noqa: F401
 from .state import JsonState, StatePort                     # noqa: F401
 
 __all__ = [
-    "exec", "state", "event", "clock", "session", "process",
+    "exec", "state", "event", "clock", "session", "process", "gitcmd",
     "ExecPort", "ExecResult", "SubprocessExec",
     "StatePort", "JsonState",
     "EventPort", "FileEvent",

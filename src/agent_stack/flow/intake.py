@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,6 +102,71 @@ def _payload_sha(goal: str, *, origin: str, submitted_by: str,
 
 def _journal_path(store: TopicStore, tname: str) -> Path:
     return store.dir(tname) / INTAKE_JOURNAL
+
+
+#: 磁盘水位闸配置：`AGENT_STACK_INTAKE_MIN_FREE_MB` 绝对下限、
+#: `AGENT_STACK_INTAKE_MIN_FREE_PCT` 比例下限（任一设 0 关闭该维，
+#: 两维都关 = 关闸）。缺省阈值 = clamp(5% 总量, 256MB, 1GB)：
+#: 小盘按比例、大盘封顶 1GB、tmpfs 测试根不被绝对值误伤。
+ENV_MIN_FREE_MB = "AGENT_STACK_INTAKE_MIN_FREE_MB"
+ENV_MIN_FREE_PCT = "AGENT_STACK_INTAKE_MIN_FREE_PCT"
+
+
+def _disk_threshold(total: int) -> int:
+    def _env_float(name: str) -> float | None:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:  # noqa: swallow（配置写错回退缺省，不静默关闸）
+            return None
+
+    mb = _env_float(ENV_MIN_FREE_MB)
+    pct = _env_float(ENV_MIN_FREE_PCT)
+    if mb is not None or pct is not None:
+        need = 0
+        if mb is not None and mb > 0:
+            need = max(need, int(mb * 1024 * 1024))
+        if pct is not None and pct > 0:
+            need = max(need, int(total * pct / 100.0))
+        return need
+    return min(max(256 * 1024 * 1024, int(total * 0.05)),
+               1024 * 1024 * 1024)
+
+
+def _disk_gate(store: TopicStore, *, candidate: str, origin: str) -> None:
+    """新受理前查数据根可用空间，低水位明确拒绝（fail-closed）。
+
+    只闸**新**受理：已受理 topic 的推进/续提不走这里（调用方判定），
+    磁盘满时把在跑的活也停掉只会留更多半成品。查不到可用空间
+    （路径不存在等）按拒绝处理并说明——判不了就说判不了，不假装够。
+    """
+    root = Path(store.root)
+    probe = root
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError as exc:
+        raise ValueError(
+            f"磁盘水位查不到（{probe}：{exc}），拒绝新受理；"
+            "先确认数据根可用再提交") from exc
+    need = _disk_threshold(usage.total)
+    if need <= 0 or usage.free >= need:
+        return
+    OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
+                  level=OBS.WARNING, topic=candidate,
+                  origin=str(origin), reason="disk_low",
+                  free_mb=usage.free // (1024 * 1024),
+                  need_mb=need // (1024 * 1024))
+    OBS.counter("intake_rejected", {"reason": "disk_low"})
+    raise ValueError(
+        f"磁盘低水位：数据根 {probe} 只剩 "
+        f"{usage.free // (1024 * 1024)}MB，低于新受理阈值 "
+        f"{need // (1024 * 1024)}MB；拒绝新受理（已受理 topic "
+        "推进不受影响）。清理磁盘或调 "
+        f"{ENV_MIN_FREE_MB}/{ENV_MIN_FREE_PCT} 后再提交")
 
 
 def _write_journal(store: TopicStore, tname: str, journal: dict) -> None:
@@ -328,6 +395,11 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
         # 第二个进来时看到的是第一个落完的账，不会双建根 Unit。
         with _candidate_lock(store, candidate):
             cur = store.load(candidate) if store.exists(candidate) else None
+            # 磁盘水位闸只闸新受理：同目标续提/已受理推进不拦，
+            # 新 topic（含 slug 撞名另开、终态后新任务）先过水位。
+            if cur is None or force_new \
+                    or str(cur.goal or "").strip() != goal:
+                _disk_gate(store, candidate=candidate, origin=origin)
             # 判别用 unit_id，**不是 unit_kind**（dataclass 默认值陷阱）。
             if cur is not None and not str(cur.unit_id or "").strip() \
                     and not force_new:

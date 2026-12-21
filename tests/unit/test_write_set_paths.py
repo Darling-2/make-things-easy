@@ -349,6 +349,39 @@ class GitHardeningTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertFalse((Path(td) / "PWNED").exists())
 
+    def test_checker_and_quad_runner_git_paths_hardened(self):
+        """残余裸跑面收口后：checker 只读 status 与 quad_runner show
+        同样不执行预置 fsmonitor，filter 配置同样 fail-closed。"""
+        if os.name == "nt":
+            self.skipTest("fsmonitor 脚本语义为 POSIX")
+        from agent_stack.agents import checker as CHECKER
+        from agent_stack.flow import quad_runner as QR
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "a.txt").write_text("hi\n", encoding="utf-8")
+            ok, _detail = WS.commit_worktree(
+                ws, {"write_set": ["a.txt"], "goal": "t"})
+            self.assertTrue(ok)
+            evil = Path(td) / "evil.sh"
+            evil.write_text(f"#!/bin/sh\ntouch {td}/PWNED\n",
+                            encoding="utf-8")
+            evil.chmod(0o755)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write(f"[core]\n\tfsmonitor = {evil}\n")
+            head, _status = CHECKER._git_state(ws)
+            self.assertTrue(head)
+            diff = QR._task_diff_text(
+                ws, [{"task_id": "t1", "commit": head}])
+            self.assertIn("a.txt", diff)
+            self.assertFalse((Path(td) / "PWNED").exists())
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write('[filter "evil"]\n\tclean = touch PWNED2\n')
+            self.assertEqual(CHECKER._git_state(ws), (None, None))
+            with self.assertRaisesRegex(RuntimeError, "filter"):
+                QR._task_diff_text(ws, [{"task_id": "t1", "commit": head}])
+            self.assertFalse((Path(td) / "PWNED2").exists())
+            self.assertFalse((ws / "PWNED2").exists())
+
     def test_preset_filter_config_refused(self):
         with tempfile.TemporaryDirectory() as td:
             ws = self._repo(td)

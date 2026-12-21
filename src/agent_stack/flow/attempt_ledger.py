@@ -43,14 +43,24 @@ def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _ledger_lines(path: Path) -> list[str]:
+    """全部代（旧→新）的行。轮转后旧样本仍在 `.1`…`.N`，
+    幂等判定与校准读取都必须跨代合并，否则轮转一次就双计/丢样本。
+    """
+    from agent_stack.ops import ledger_rotate as ROT
+    lines: list[str] = []
+    for gen in ROT.generations(path):
+        try:
+            lines.extend(gen.read_text(encoding="utf-8").splitlines())
+        except OSError:  # noqa: swallow（某一代读不了跳过该代，其余照常）
+            continue
+    return lines
+
+
 def _existing_keys(path: Path) -> dict[str, dict]:
     """账里已有的幂等键 → 首行。坏行跳过（与 read_attempts 同口径）。"""
     out: dict[str, dict] = {}
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:  # noqa: swallow（账不存在=无已有键）
-        return out
-    for line in lines:
+    for line in _ledger_lines(path):
         try:
             row = json.loads(line)
         except ValueError:  # noqa: swallow（坏行解析不了就不占幂等键，其余行照常去重）
@@ -94,6 +104,10 @@ def append_attempt_record(topic_dir: Path | str,
         with open(lock, "a+") as lock_fh:
             FILELOCK.lock(lock_fh)
             try:
+                # 轮转与 append 同临界区：超过上限先 rename 旧代，
+                # 新行写进新文件，正在写的行不丢（见 ops.ledger_rotate）。
+                from agent_stack.ops import ledger_rotate as ROT
+                ROT.rotate_if_big(path, already_locked=True)
                 existing = _existing_keys(path)
                 hit = (existing.get(clean["idempotency_key"])
                        or existing.get(clean["attempt_id"]))
@@ -118,10 +132,7 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
 
 def read_attempts(topic_dir: Path | str) -> list[dict]:
     path = Path(topic_dir) / "attempts.jsonl"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:  # noqa: swallow（账本不存在=尚无 attempt，不伪造记录）
-        return []
+    lines = _ledger_lines(path)  # 跨代合并（旧→新），轮转不丢校准样本
     rows = []
     seen: set[str] = set()
     for line in lines:

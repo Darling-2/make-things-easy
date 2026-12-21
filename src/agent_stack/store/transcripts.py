@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -67,85 +66,21 @@ def transcript_path(root: Path | str, topic: str, key: str) -> Path:
     return transcript_dir(root, topic) / f"{_safe_key(key)}.jsonl"
 
 
-_SECRET_KEY = (
-    r"api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"id[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|"
-    r"secret|token|x-api-key|x-auth-token")
-# 脱敏口径单点化：先过 ports.obslog.redact（日志/审计同一地基），再补
-# 转录里常见的 JSON/header/URL/DSN 形状。obslog 在 ports 层不能反向
-# import store，所以扩展模式住在这里；两边共同的形状只维护一份地基，
-# 本表只写增量，新增形状时先想它该不该进 obslog 地基。
-_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
-    # 私钥块整段（含跨行）——必须最先，免得内部行被其它模式切碎。
-    (re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
-        r"-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED]"),
-    # Authorization: Bearer/Basic/Token …（含 JSON 形 "Authorization": "…"）
-    (re.compile(
-        r"(?i)([\"']?authorization[\"']?\s*[:=]\s*[\"']?"
-        r"(?:bearer|basic|token)\s+)[^\s\"',;]+"), r"\1[REDACTED]"),
-    (re.compile(
-        r"(?i)([\"']?authorization[\"']?\s*[:=]\s*[\"'])[^\"']*([\"'])"),
-     r"\1[REDACTED]\2"),
-    # Cookie / Set-Cookie 整行值（会话 cookie 等同凭据）。
-    (re.compile(r"(?im)^([ \t]*[\"']?(?:set-)?cookie[\"']?\s*[:=]\s*)[^\r\n]+"),
-     r"\1[REDACTED]"),
-    (re.compile(
-        r"(?i)([\"'](?:set-)?cookie[\"']\s*:\s*[\"'])[^\"']*([\"'])"),
-     r"\1[REDACTED]\2"),
-    # JSON / 带引号键值："api_key": "…"、'password': '…'、x-api-key: "…"
-    (re.compile(
-        r"(?i)([\"']?(?:" + _SECRET_KEY + r")[\"']?\s*[:=]\s*[\"'])"
-        r"[^\"']*([\"'])"), r"\1[REDACTED]\2"),
-    # 无引号键值：api_key=… / password: …
-    (re.compile(
-        r"(?i)\b((?:" + _SECRET_KEY + r")\s*[:=]\s*)[^\s\"',;}\]]+"),
-     r"\1[REDACTED]"),
-    # URL query 密钥：?key=…&token=…（保留参数名供复盘）
-    (re.compile(
-        r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|"
-        r"token|key|secret|password|auth|signature|sig)=)[^&#\s\"']+"),
-     r"\1[REDACTED]"),
-    # DSN 口令：scheme://user:pass@host
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@\"']+:)[^@\s/\"']+@"),
-     r"\1[REDACTED]@"),
-    # JWT（三段 base64url，eyJ 开头）
-    (re.compile(
-        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
-        r"[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
-    # 已知厂商 token 前缀
-    (re.compile(
-        r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
-        r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
-        r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
-        r"glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
-     "[REDACTED]"),
-]
-
-_SENSITIVE_META_KEY = re.compile(
-    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|"
-    r"password|passwd|secret|token|authorization|cookie|x-api-key)"
-    r"(?:$|[_-])")
-
-
 def redact(text: str) -> str:
-    """转录落盘前脱敏：密钥形态不进账本，结构保留供复盘。
+    """转录落盘前脱敏：直接用 ports.obslog 地基（全仓唯一口径）。
 
-    先过 obslog 地基（与日志/审计同口径），再过本表增量形状
-    （JSON 键值、header、URL query、DSN、JWT）。
+    JSON 键值/header/URL query/DSN/JWT 等形状都在地基里维护，
+    本模块不再留增量副本（副本必与地基漂移）。
     """
-    out = OBSLOG.redact(str(text or ""))
-    for pat, repl in _SECRET_PATTERNS:
-        out = pat.sub(repl, out)
-    return out
+    return OBSLOG.redact(str(text or ""))
 
 
 def _clean_meta(value, _depth: int = 0):
     """meta 递归脱敏：敏感键整值打码，字符串过 redact，容器限深限宽。
 
-    不直接用 obslog.clean_fields：它的敏感键是子串匹配，
-    ``input_tokens`` 这类计数字段会被误打码；这里按词界判键。
+    敏感键判定与 obslog.clean_fields 同一词界口径（input_tokens
+    等计数不误伤）；不用 clean_fields 本身是因为转录的限长/限宽
+    口径不同（64KB/200 项 vs 日志 4000 字）。
     """
     if _depth > 8:
         return "[TRUNCATED]"
@@ -153,7 +88,7 @@ def _clean_meta(value, _depth: int = 0):
         out = {}
         for k, v in list(value.items())[:200]:
             key = redact(str(k))[:200]
-            out[key] = ("[REDACTED]" if _SENSITIVE_META_KEY.search(str(k))
+            out[key] = ("[REDACTED]" if OBSLOG.is_sensitive_key(k)
                         else _clean_meta(v, _depth + 1))
         return out
     if isinstance(value, (list, tuple, set)):

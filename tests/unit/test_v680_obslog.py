@@ -110,6 +110,40 @@ class RedactionTests(ObslogCase):
         self.assertEqual(fields["ordinary"], "visible")
 
 
+    def test_json_jwt_dsn_cookie_shapes_redacted(self):
+        # 地基补齐：JSON 形/JWT/DSN/Cookie/header/URL 密钥在日志侧
+        # 同样打码（此前只在 transcripts 增量里，日志/审计会漏）。
+        jwt = "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12
+        dirty = (
+            '{"api_key": "jsonsecret1", "ok": 1}\n'
+            "Authorization: Basic dXNlcjpwYXNz\n"
+            "Cookie: session=cookiesecret; theme=dark\n"
+            "x-api-key: headersecret\n"
+            "https://x.test/cb?key=urlsecret&ok=1\n"
+            "postgres://user:dsnsecret@db:5432/app\n"
+            f"jwt={jwt}")
+        clean = OBS.redact(dirty)
+        for leaked in ("jsonsecret1", "dXNlcjpwYXNz", "cookiesecret",
+                       "headersecret", "urlsecret", "dsnsecret", jwt):
+            self.assertNotIn(leaked, clean)
+        self.assertIn('"api_key"', clean)
+        self.assertIn("ok=1", clean)
+
+    def test_token_count_fields_not_redacted(self):
+        # 词界判定：input_tokens/output_tokens 是计数不是凭据。
+        cleaned = OBS.clean_fields({
+            "input_tokens": 42, "output_tokens": 7,
+            "api_key": "x", "token_value": "y",
+            "note": "input_tokens=42"})
+        self.assertEqual(cleaned["input_tokens"], 42)
+        self.assertEqual(cleaned["output_tokens"], 7)
+        self.assertEqual(cleaned["api_key"], "[REDACTED]")
+        self.assertEqual(cleaned["token_value"], "[REDACTED]")
+        self.assertIn("input_tokens=42", cleaned["note"])
+        self.assertFalse(OBS.is_sensitive_key("input_tokens"))
+        self.assertTrue(OBS.is_sensitive_key("access_token"))
+
+
 class LevelFilterTests(ObslogCase):
     def test_default_warning_hides_info(self):
         os.environ.pop(OBS.ENV_LEVEL)

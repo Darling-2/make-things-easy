@@ -113,8 +113,8 @@ def _read_text(path: Path, limit: int = 0) -> str:
 def _git_head(ws_dir: Path) -> str:
     """产物真身的 commit。读不到写空串——不猜一个哈希。"""
     try:
-        from agent_stack.ports import exec as PEXEC
-        r = PEXEC.run(["git", "-C", str(ws_dir), "rev-parse", "HEAD"],
+        from agent_stack.ports import gitcmd as GITCMD
+        r = GITCMD.run(["rev-parse", "HEAD"], cwd=str(ws_dir),
                       capture_output=True, text=True, timeout=10)
         return (r.out or "").strip() if r.rc == 0 else ""
     except Exception:  # noqa: BLE001  # noqa: swallow（git 不在/仓库坏：留空）

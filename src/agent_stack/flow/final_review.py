@@ -58,17 +58,15 @@ class FinalResult:
 def _workspace_diff(workspace: Path, merged: list[str],
                     max_chars: int = 12000) -> str:
     """取工作区 git diff 的结构化摘要。每文件截前 40 行，总截 max_chars。"""
-    from agent_stack.ports import exec as PEXEC
+    from agent_stack.ports import gitcmd as GITCMD
     if not (workspace / ".git").is_dir():
         return ""
     try:
-        base = PEXEC.run(
-            ["git", "-C", str(workspace), "merge-base", "HEAD", "main"],
-            timeout=10)
+        base = GITCMD.run(["merge-base", "HEAD", "main"],
+                          cwd=workspace, timeout=10)
         base_ref = base.out.strip() if base.rc == 0 and base.out.strip() else "HEAD~1"
-        r = PEXEC.run(
-            ["git", "-C", str(workspace), "diff", f"{base_ref}..HEAD", "--"],
-            timeout=15)
+        r = GITCMD.run(["diff", f"{base_ref}..HEAD", "--"],
+                       cwd=workspace, timeout=15)
         if r.rc != 0 or not r.out.strip():
             return ""
         lines = r.out.strip().splitlines()
@@ -433,9 +431,9 @@ def merged_files(topic: str, workspace: Path, *, limit: int = 40) -> list[str]:
     从 git 历史取"最近一个 merge commit 带来的文件"。取不到就返回空——
     **不猜**。空清单会让终审看到"未记录"，那比一份错的清单好。
     """
-    from agent_stack.ports import exec as PEXEC
-    r = PEXEC.run(["git", "log", "--name-only", "--pretty=format:", "-1",
-                   "--merges"], cwd=str(workspace),
+    from agent_stack.ports import gitcmd as GITCMD
+    r = GITCMD.run(["log", "--name-only", "--pretty=format:", "-1",
+                    "--merges"], cwd=str(workspace),
                   capture_output=True, text=True)
     if r.returncode != 0:
         return []

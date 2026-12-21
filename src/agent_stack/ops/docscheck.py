@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 
 from agent_stack.ports import exec as PEXEC
+from agent_stack.ports import gitcmd as GITCMD
 
 #: 仓库根。本文件在 src/agent_stack/ops/ 下，parents[3] = 仓库根
 #: （ops → agent_stack → src → 仓库）。默认值只在"调用方没传 stack"时用；
@@ -183,8 +184,8 @@ def _last_ts(base: Path, paths: list[str]) -> int:
         return 0
     if (base / ".git").exists():
         try:
-            r = PEXEC.run(["git", "-C", str(base), "log", "-1",
-                           "--format=%ct", "--", *paths], timeout=20)
+            r = GITCMD.run(["log", "-1", "--format=%ct", "--", *paths],
+                           cwd=str(base), timeout=20)
             if r.rc == 0 and (r.out or "").strip().isdigit():
                 return int(r.out.strip())
         except Exception:  # noqa: BLE001  # noqa: swallow（git 读不到就退回 mtime，不影响存在性检查）

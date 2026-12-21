@@ -31,6 +31,7 @@ from agent_stack.flow import planner_evidence as PE
 from agent_stack.flow import planner_investigation as PI
 from agent_stack.flow import attempt_strategy as AS
 from agent_stack.limits import as_bool
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.ports import obslog as OBS
 from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 from agent_stack.store.quad import QuadStore
@@ -1418,14 +1419,12 @@ def _task_diff_text(wt: Path, stage_rows: list[dict], *, limit: int = 3200) -> s
     再按顺序补给被截断的提交。原来单趟先到先得，前面的任务把预算吃光后，
     后面的任务只剩一句"超出预算未展开"——检查者看不到它们改了什么。
     """
-    from agent_stack.ports import exec as PEXEC
     items: list[tuple[str, str]] = []       # (task_id, body)
     for row in stage_rows:
         commit = str(row.get("commit") or "").strip()
         if not commit:
             continue
-        res = PEXEC.run(
-            ["git", "show", "--format=", "--no-ext-diff", "--unified=3", commit],
+        res = GITCMD.run(["show", "--format=", "--no-ext-diff", "--unified=3", commit],
             cwd=str(wt), capture_output=True, text=True)
         if getattr(res, "returncode", 1) != 0:
             body = f"# task {row.get('task_id')}: 读不到提交 {commit[:12]} 的 diff"
@@ -2403,8 +2402,7 @@ def _self_commit_violation(wt: Path, base_ref: str,
     当前 task 头上。返回 (写集外文件, 本区间全部提交)。
     """
     from agent_stack.flow import workspace as WS
-    from agent_stack.ports import exec as PEXEC
-    log = PEXEC.run(["git", "log", "--format=%H%x09%s", f"{base_ref}..HEAD"],
+    log = GITCMD.run(["log", "--format=%H%x09%s", f"{base_ref}..HEAD"],
                     cwd=str(wt), capture_output=True, text=True)
     if log.returncode != 0:
         raise QuadInfra(f"读不出 task 期间的提交记录：{(log.stderr or '').strip()[:160]}")
@@ -2417,7 +2415,7 @@ def _self_commit_violation(wt: Path, base_ref: str,
         commits.append((commit, subject))
         if subject.startswith("pipe:"):
             continue
-        files = PEXEC.run(["git", "show", "--name-only", "--format=", commit],
+        files = GITCMD.run(["show", "--name-only", "--format=", commit],
                           cwd=str(wt), capture_output=True, text=True)
         if files.returncode != 0:
             raise QuadInfra(f"读不出提交 {commit[:12]} 的文件清单")
@@ -2437,7 +2435,6 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     或独立 worktree（并行波乐观并发）。
     """
     from agent_stack.flow import workspace as WS
-    from agent_stack.ports import exec as PEXEC
 
     _ensure_running(ctx, ctx.store.load(u.unit_id))
     feedback_file = feedback_root / f"{role}-{task['id']}.json"
@@ -2458,9 +2455,9 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     def _reset(detail: str, changed: list[str] | None = None) -> dict:
         """冻结区等策略拒绝：回滚本 task 的改动（隔离树直接丢弃）。"""
         if isolated:
-            PEXEC.run(["git", "reset", "--hard", base_ref], cwd=str(wt),
+            GITCMD.run(["reset", "--hard", base_ref], cwd=str(wt),
                       capture_output=True)
-            PEXEC.run(["git", "clean", "-fd"], cwd=str(wt), capture_output=True)
+            GITCMD.run(["clean", "-fd"], cwd=str(wt), capture_output=True)
         else:
             ok_reset, why = WS.restore_paths(
                 wt, list(task.get("write_set") or []) + list(changed or []),
@@ -2479,8 +2476,7 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     if not isolated and not ok and task.get("verify_commands"):
         # 共享回退路径没有隔离分支可丢弃：验红改动必须回滚，不能先提交
         # 进共享主线再等返工，兄弟 task 会依赖已知坏代码。
-        from agent_stack.ports import exec as _PE
-        status = _PE.run(["git", "status", "--porcelain"], cwd=str(wt),
+        status = GITCMD.run(["status", "--porcelain"], cwd=str(wt),
                          capture_output=True, text=True)
         changed = [line[3:].strip() for line in (status.stdout or "").splitlines()
                    if len(line) > 3]
@@ -2511,7 +2507,7 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                     "changed_files": changed_files, "isolated": isolated,
                     "branch": branch, "worktree_path": str(wt)}
         raise QuadInfra(f"{task['id']} 提交失败：{detail[:200]}")
-    head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+    head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
                      capture_output=True, text=True)
     commit = (head.stdout or "").strip() if head.returncode == 0 else ""
     result = {"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
@@ -2540,9 +2536,8 @@ def _reverify_merged(ctx: QuadContext, u: QuadUnit, wt: Path,
     if ok:
         result["merge_reverify"] = "passed"
         return result
-    from agent_stack.ports import exec as PEXEC
     if pre_head:
-        PEXEC.run(["git", "reset", "--hard", pre_head], cwd=str(wt),
+        GITCMD.run(["reset", "--hard", pre_head], cwd=str(wt),
                   capture_output=True)
     result.update({"committed": False, "merged": False, "verify_ok": False,
                    "merge_reverify": "failed",
@@ -2575,8 +2570,7 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             "task_id": result.get("task_id")})
         return result
     msg = f"pipe: merge {u.unit_id}/{result.get('task_id')}"
-    from agent_stack.ports import exec as PEXEC
-    pre = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+    pre = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
                     capture_output=True, text=True)
     pre_head = (pre.stdout or "").strip()
     merged = WS.merge_isolated_branch(wt, branch, msg)
@@ -2882,9 +2876,6 @@ def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
 
 
 def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
-    # 延迟 import：quad_runner 的模块加载不拉起 subprocess 端口；
-    # 同一函数里多处使用，放在入口一次，避免局部二次 import 的脆弱绑定。
-    from agent_stack.ports import exec as PEXEC
     node = _node_dir(ctx, u.unit_id)
     plan = _read_json(node / "phase1_plan.json", {})
     tasks = _tasks(plan)
@@ -2970,7 +2961,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                         "why": f"{type(exc).__name__}: {exc}"[:200]})
                     task_wt, branch = wt, ""
                 if branch:
-                    head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+                    head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
                                      capture_output=True, text=True)
                     if head.returncode != 0:
                         WS.remove_isolated_tree(wt, task_wt, branch)
@@ -2988,7 +2979,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             # 锁覆盖“读基线 + 会话 + 验收 + 提交”整段：基线必须在锁内读，
             # 否则另一个 Unit 的提交会混进 base_ref..HEAD。
             with WS.project_write_lock(wt, task.get("write_set") or []):
-                head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+                head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
                                  capture_output=True, text=True)
                 if head.returncode != 0:
                     raise QuadInfra(f"{task['id']}: 无法读取项目工作区 HEAD")

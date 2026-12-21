@@ -577,6 +577,36 @@ def sect_i():
         restore_config()
 
 
+def sect_j():
+    print("\n[J] 磁盘水位闸：低水位拒绝新受理、续提不受影响")
+    from collections import namedtuple
+    with home_ctx() as home:
+        sandbox_config(copy.deepcopy(CFG_ON))
+        from agent_stack.flow import intake as IN
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore()
+        usage = namedtuple("usage", "total used free")
+        low = usage(total=100 * 1024**3, used=100 * 1024**3 - 10 * 1024**2,
+                    free=10 * 1024**2)
+        with patch.object(IN.shutil, "disk_usage", return_value=low):
+            err = None
+            try:
+                IN.submit("磁盘满时新任务", origin="human", store=store)
+            except ValueError as exc:
+                err = str(exc)
+            check("低水位新受理被拒绝且说明阈值",
+                  err is not None and "磁盘低水位" in err, str(err))
+            check("被拒的新任务没有建 topic",
+                  not store.exists("磁盘满时新任务"))
+        # 先正常受理，再低水位续提同目标：不拦（已受理推进不受影响）
+        r1 = IN.submit("已受理目标", origin="human", store=store)
+        with patch.object(IN.shutil, "disk_usage", return_value=low):
+            r2 = IN.submit("已受理目标", origin="human", store=store)
+            check("低水位续提已受理目标不被闸拦",
+                  r2.topic.name == r1.topic.name and not r2.created)
+        restore_config()
+
+
 sect_a()
 sect_b()
 sect_b2()
@@ -587,4 +617,5 @@ sect_f()
 sect_g()
 sect_h()
 sect_i()
+sect_j()
 sys.exit(summary())

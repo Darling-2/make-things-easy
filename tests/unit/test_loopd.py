@@ -350,6 +350,85 @@ finally:
     RUN.run_once = _real_run
     QRUN.run_once = _real_qrun
 
+print("\n[7] 进度心跳：心跳新鲜但主循环没进展 = 死锁")
+import time as _time  # noqa: E402
+
+bp = LOOPD.Beat(path=tmp / "life" / "hb-progress.json", loop="flow")
+bp.set("tick", "第 1 轮")
+bp.write()
+dp = json.loads((tmp / "life" / "hb-progress.json").read_text(encoding="utf-8"))
+check("心跳带 progress/boot_id/mono/progress_mono",
+      {"progress", "boot_id", "mono", "progress_mono", "progress_at"} <= set(dp)
+      and dp["progress"] >= 1, str(sorted(dp)))
+p0 = dp["progress"]
+bp.set("tick", "第 1 轮")  # 同 stage 同 note：不推进
+bp.write()
+dp = json.loads((tmp / "life" / "hb-progress.json").read_text(encoding="utf-8"))
+check("同 stage/note 重复 set 不推进 progress（急停等待不伪造进展）",
+      dp["progress"] == p0, str(dp["progress"]))
+check("beat() 自增、beat(n) 设计数",
+      bp.beat() == p0 + 1 and bp.beat(100) == 100 and bp.progress() == 101)
+
+if SUP:
+    now_m, now_w = _time.monotonic(), _time.time()
+    fresh = {"ts": now_w, "mono": now_m, "pid": os.getpid(),
+             "stage": "tick", "progress": 7, "boot_id": "b1",
+             "progress_mono": now_m - 3600}
+    v = SUP.heartbeat_verdict(fresh, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("心跳新鲜但 progress 停滞超阈值 → 判死锁",
+          v["stuck"] and v["reason"] == "progress-stalled"
+          and v["stall_s"] >= 3600, str(v))
+    moving = {**fresh, "progress_mono": now_m - 10}
+    v = SUP.heartbeat_verdict(moving, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("progress 在动 → 不判卡死", not v["stuck"], str(v))
+    halted_hb = {**fresh, "stage": "halted"}
+    v = SUP.heartbeat_verdict(halted_hb, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("急停 stage 豁免 progress 判据（主动不接活不是死锁）",
+          not v["stuck"] and v["reason"].startswith("stage-exempt"), str(v))
+    legacy = {"ts": now_w, "pid": os.getpid(), "stage": "tick"}
+    v = SUP.heartbeat_verdict(legacy, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("旧格式心跳降级旧判据并明示 legacy",
+          v["legacy"] and not v["stuck"], str(v))
+    legacy_old = {"ts": now_w - 3600, "pid": os.getpid(), "stage": "tick"}
+    v = SUP.heartbeat_verdict(legacy_old, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("旧格式心跳停了照样判卡死",
+          v["stuck"] and v["reason"] == "heartbeat-stopped", str(v))
+    jumped = {**moving, "ts": now_w - 86400}  # 墙钟前跳一天，mono 正常
+    v = SUP.heartbeat_verdict(jumped, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("墙钟跳变不误杀（单调钟判据）", not v["stuck"], str(v))
+else:
+    skip("supervisor progress 判据", "supervisor 导入失败")
+
+print("\n[8] 账本轮转：超限 rename 旧代、新行进新文件")
+from agent_stack.ops import ledger_rotate as ROT  # noqa: E402
+
+ev = tmp / "life" / "events.jsonl"
+ev.parent.mkdir(parents=True, exist_ok=True)
+ev.write_text('{"event": "old"}\n' + "x" * 3000 + "\n", encoding="utf-8")
+check("未超限不轮转", ROT.rotate_if_big(ev, limit=10_000, keep=2) is False)
+check("超限轮转且旧代保留",
+      ROT.rotate_if_big(ev, limit=1024, keep=2) is True
+      and (tmp / "life" / "events.jsonl.1").exists()
+      and ev.exists() and ev.stat().st_size == 0)
+with open(ev, "a", encoding="utf-8") as fh:
+    fh.write('{"event": "new"}\n')
+gens = ROT.generations(ev)
+check("轮转后新行进新文件、多代可枚举（旧→新）",
+      gens[-1] == ev and "new" in ev.read_text(encoding="utf-8")
+      and len(gens) >= 2, str(gens))
+ev.write_text("y" * 3000, encoding="utf-8")
+ROT.rotate_if_big(ev, limit=1024, keep=2)
+ev.write_text("z" * 3000, encoding="utf-8")
+ROT.rotate_if_big(ev, limit=1024, keep=2)
+check("保留代数封顶（keep=2 时无 .3）",
+      not (tmp / "life" / "events.jsonl.3").exists())
+
 print("\n" + "=" * 52)
 print(f"通过 {_ok} / 失败 {len(_bad)} / 跳过 {len(_skipped)}")
 for n in _skipped:

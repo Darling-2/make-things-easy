@@ -105,8 +105,8 @@ def _project_context() -> str:
     root = stack_root()
     lines = []
     try:
-        from agent_stack.ports import exec as PEXEC
-        r = PEXEC.run(["git", "-C", str(root), "remote", "-v"], timeout=8)
+        from agent_stack.ports import gitcmd as GITCMD
+        r = GITCMD.run(["remote", "-v"], cwd=str(root), timeout=8)
         if r.rc == 0 and r.out.strip():
             lines.append("# Git remote\n" + r.out.strip()[:500])
     except Exception:  # noqa: BLE001  # noqa: swallow（拿不到 remote 只少一段上下文）

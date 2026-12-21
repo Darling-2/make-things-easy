@@ -29,15 +29,34 @@ command/args/env，agent 工具面就能发现并调用它的工具，
         "filesystem": {"command": "npx",
                        "args": ["-y",
                                 "@modelcontextprotocol/server-filesystem",
-                                "."],
+                                "/data/docs"],
                        "env": {}, "timeout_s": 30,
-                       "allowed_tools": ["write_file"]}}}
+                       "allowed_tools": ["write_file"],
+                       "sandbox_paths": ["/data/docs"],
+                       "read_only_paths": [],
+                       "allow_network": false}}}
 
 ``allowed_tools`` 是写类工具的显式放行清单（工具面分级见
 ``mcp_tools``）：默认空 = 只读，write/external/destructive 工具
 一律拒绝；列名（工具名或 ``mcp__<server>__<tool>``，``"*"`` 为
 全放行）才允许。server 子进程环境只带安全白名单 + ``env`` 声明
-的键，宿主密钥不随进程继承泄漏给第三方 server。
+的键，宿主密钥不随进程继承泄漏给第三方 server。``env`` 值可写
+引用 ``${VAR}`` / ``$VAR`` / ``env:VAR``，启动时从宿主环境展开，
+取不到明确报错（不把字面量传给 server）。
+
+沙箱（默认拒绝最小可见）
+--------------------------
+server 是第三方代码，默认进 bwrap 沙箱（runtime/sandbox
+wrap_overlay_session 同一地基）：可见面 = 系统必需 + 工具链闭包
++ 配置显式声明的路径——``sandbox_paths`` 可写、``read_only_paths``
+只读、声明了 ``cwd`` 时 cwd 可写且为工作目录；没声明的宿主路径
+在沙箱里不存在（filesystem 类工具只能碰声明过的目录）。网络
+默认关（netns），``allow_network: true`` 才开。无 bwrap、或
+netns 不可用且未声明 allow_network 时**拒绝启动**
+（fail-closed，与 ApiAgent shell 同口径）；运维设
+``AGENT_STACK_ALLOW_UNSANDBOXED_MCP=1`` 才放行降级（有 bwrap 时
+仍文件系统隔离、仅网络未隔离；无 bwrap 时裸跑），且落
+``sandbox.mcp.degraded`` 事件。已在外层沙箱内时不套娃。
 
 ``enabled: false`` 的条目在 :func:`load_mcp_servers` 时跳过
 （样例默认关，免得复制样例就自动拉起外部进程）。
@@ -51,17 +70,24 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 from agent_stack.ports import process as _process
 
 __all__ = [
     "PROTOCOL_VERSION", "McpError", "McpTimeoutError", "McpClient",
     "load_mcp_servers", "discover_tools", "call_tool",
+    "ALLOW_UNSANDBOXED_ENV",
 ]
+
+#: 运维显式 opt-in 降级开关：无 bwrap 裸跑 / netns 不可用时
+#: 文件系统隔离但网络未隔离。默认关 = 拒绝启动（fail-closed）。
+ALLOW_UNSANDBOXED_ENV = "AGENT_STACK_ALLOW_UNSANDBOXED_MCP"
 
 PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "agent-stack", "version": "1"}
@@ -144,6 +170,21 @@ def _normalize(name: str, raw) -> dict:
         raise McpError(
             f"mcp_servers.{name}.allowed_tools 必须是非空字符串数组",
             server=name, kind="config")
+    path_fields: dict[str, list[str]] = {}
+    for field in ("sandbox_paths", "read_only_paths"):
+        value = raw.get(field) or []
+        if not isinstance(value, list) or not all(
+                isinstance(t, str) and t.strip() for t in value):
+            raise McpError(
+                f"mcp_servers.{name}.{field} 必须是非空字符串数组",
+                server=name, kind="config")
+        path_fields[field] = [os.path.expanduser(t.strip())
+                              for t in value]
+    allow_network = raw.get("allow_network", False)
+    if not isinstance(allow_network, bool):
+        raise McpError(
+            f"mcp_servers.{name}.allow_network 必须是布尔值",
+            server=name, kind="config")
     return {
         "name": name,
         "command": os.path.expanduser(command.strip()),
@@ -152,6 +193,9 @@ def _normalize(name: str, raw) -> dict:
         "cwd": os.path.expanduser(cwd) if cwd else "",
         "timeout_s": timeout_s,
         "allowed_tools": [t.strip() for t in allowed_tools],
+        "sandbox_paths": path_fields["sandbox_paths"],
+        "read_only_paths": path_fields["read_only_paths"],
+        "allow_network": allow_network,
     }
 
 
@@ -167,11 +211,117 @@ _ENV_ALLOWLIST = (
 )
 
 
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"
+                      r"|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _expand_env(declared: dict, *, server: str = "") -> dict:
+    """配置 env 引用展开：``${VAR}`` / ``$VAR``（可嵌入）/ ``env:VAR``
+    （整值）从宿主环境取值。取不到明确报错——把字面量 ``${VAR}``
+    传给 server 只会变成一个查半天的 401，不如启动时 fail-closed。"""
+    out: dict[str, str] = {}
+    for key, value in (declared or {}).items():
+        text = str(value)
+        if text.startswith("env:"):
+            var = text[4:].strip()
+            if var not in os.environ:
+                raise McpError(
+                    f"mcp env {key} 引用的宿主变量 {var} 未设置",
+                    server=server, kind="config")
+            out[str(key)] = os.environ[var]
+            continue
+
+        def _sub(match: re.Match) -> str:
+            var = match.group(1) or match.group(2)
+            if var not in os.environ:
+                raise McpError(
+                    f"mcp env {key} 引用的宿主变量 {var} 未设置",
+                    server=server, kind="config")
+            return os.environ[var]
+
+        out[str(key)] = _ENV_REF.sub(_sub, text)
+    return out
+
+
 def _server_env(declared: dict) -> dict:
-    """白名单继承 + 配置声明覆盖。绝不全量 dict(os.environ)。"""
+    """白名单继承 + 配置声明（已展开）覆盖。绝不全量 dict(os.environ)。"""
     env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
     env.update(declared or {})
     return env
+
+
+def _unsandboxed_opt_in() -> bool:
+    return os.environ.get(ALLOW_UNSANDBOXED_ENV, "").strip() == "1"
+
+
+def _launch(cfg: dict) -> tuple[list[str], dict, str | None, str]:
+    """server 启动形状：(argv, popen env, popen cwd, 沙箱 note)。
+
+    默认 bwrap 最小可见（见模块 docstring）；无 bwrap / netns
+    不可用且未声明 allow_network 时拒绝启动，运维 opt-in 才降级
+    并落事件。声明 env 先展开引用，展开失败在此 fail-closed。
+    """
+    from agent_stack.runtime import sandbox as SANDBOX
+
+    declared = _expand_env(cfg["env"], server=cfg["name"])
+    inner = [cfg["command"], *cfg["args"]]
+    cwd_declared = cfg["cwd"] or ""
+    if not SANDBOX.BWRAP:
+        if not _unsandboxed_opt_in():
+            raise McpError(
+                "MCP server 沙箱不可用（未安装 bwrap），拒绝启动；"
+                f"运维确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1",
+                server=cfg["name"], kind="transport")
+        SANDBOX.emit_degraded(
+            "sandbox.mcp.degraded",
+            [f"{cfg['name']} server 无 bwrap，运维 opt-in 裸跑"],
+            fallback="unsandboxed-opt-in")
+        return (inner, _server_env(declared), cwd_declared or None,
+                "未隔离（运维 opt-in 裸跑）")
+    # 工作目录：声明了 cwd 才给它（可写绑定）；没声明时沙箱内
+    # 落 /tmp/home（tmpfs），宿主 cwd 不因此可见。
+    def _abs(raw: str) -> Path:
+        path = Path(raw).expanduser()
+        return path if path.is_absolute() else Path.cwd() / path
+
+    wd = _abs(cwd_declared) if cwd_declared else Path(SANDBOX.SANDBOX_HOME)
+    writable = [_abs(p) for p in cfg["sandbox_paths"]]
+    if cwd_declared and wd not in writable:
+        writable.append(wd)
+    try:
+        argv, note = SANDBOX.wrap_overlay_session(
+            inner, wd=wd,
+            read_only_paths=tuple(_abs(p)
+                                  for p in cfg["read_only_paths"]),
+            writable_paths=tuple(writable),
+            hide_paths=SANDBOX.secret_partition_paths(
+                Path(__file__).resolve().parents[3]),
+            env=declared,
+            allow_network=bool(cfg["allow_network"]),
+            label=f"mcp-{cfg['name']}")
+    except (SANDBOX.SandboxUnavailable, ValueError) as exc:
+        raise McpError(f"MCP server 沙箱构造失败：{exc}",
+                       server=cfg["name"], kind="config") from exc
+    if note.startswith("未隔离"):
+        # wrap_overlay 只在 enabled=False/无 bwrap 时这样返回；
+        # 上面已挡无 bwrap，这里是防御性 fail-closed。
+        raise McpError(f"MCP server 未隔离，拒绝启动（{note}）",
+                       server=cfg["name"], kind="transport")
+    if "网络未隔离" in note and not cfg["allow_network"]:
+        if not _unsandboxed_opt_in():
+            raise McpError(
+                "MCP server 网络隔离不可用（netns 不可用），拒绝启动；"
+                "声明 allow_network: true，或运维设 "
+                f"{ALLOW_UNSANDBOXED_ENV}=1 接受降级",
+                server=cfg["name"], kind="transport")
+        SANDBOX.emit_degraded(
+            "sandbox.mcp.degraded",
+            [f"{cfg['name']} server 文件系统已隔离但网络未隔离，"
+             "运维 opt-in 放行"],
+            fallback="net-unsandboxed-opt-in")
+    # popen env 只需够 bwrap 本身起：白名单 + 声明（声明经
+    # --setenv 进沙箱，clearenv 后宿主侧多给也进不去）。
+    return argv, _server_env(declared), None, note
 
 
 def load_mcp_servers(cfg: dict) -> dict:
@@ -224,6 +374,7 @@ class McpClient:
         self._stderr_tail: deque = deque(maxlen=_STDERR_TAIL_LINES)
         self._next_id = 0
         self._write_lock = threading.Lock()
+        self.sandbox_note: str = ""
         self.notifications: list[dict] = []
         self.server_info: dict = {}
         self.server_capabilities: dict = {}
@@ -234,8 +385,7 @@ class McpClient:
         """拉起子进程并完成 initialize 握手。失败即清理进程后抛错。"""
         if self._proc is not None:
             return self
-        env = _server_env(self._cfg["env"])
-        argv = [self._cfg["command"], *self._cfg["args"]]
+        argv, env, popen_cwd, self.sandbox_note = _launch(self._cfg)
         popen_kw: dict = {}
         if os.name == "nt":
             popen_kw["creationflags"] = (
@@ -247,7 +397,7 @@ class McpClient:
             self._proc = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, env=env,
-                cwd=self._cfg["cwd"] or None, text=True,
+                cwd=popen_cwd, text=True,
                 encoding="utf-8", errors="replace", bufsize=1,
                 **popen_kw)
         except OSError as exc:

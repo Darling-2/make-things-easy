@@ -46,13 +46,14 @@ metrics 看得见，不靠改 systemd 单元设级别才可见。
 failures() 可直读。计数器本身是内存 dict，它再失败就无处可记，
 只能吞（这是最后一道，不假装还有兜底）。
 
-脱敏
-----
-字段落日志前脱敏。模式与 store/transcripts.redact 同源，但 ports
-不能反向 import store（分层方向 contracts→ports→…→flow，store 在
-ports 之上），所以这里镜像同一组密钥形状模式；改模式时两处一起改。
-另外 fields 里键名命中 api_key/token/password/secret/authorization
-的整值打码（transcript 是纯文本没有这一层，结构化字段有键可用）。
+脱敏（单点地基）
+----------------
+字段落日志前脱敏。密钥形状模式只维护这一份：store/transcripts、
+ports/audit、gateways/mcp_tools 都复用本模块 redact/clean_fields，
+不再各镜像一份（镜像必漂移，JSON 形密钥曾只在转录侧被堵、日志侧
+漏）。fields 里键名按词界命中 api_key/token/password/secret/
+authorization/cookie 等的整值打码；``input_tokens`` 这类计数字段
+不误伤（词界判定，token 后跟 s 不是敏感键）。
 
 指标
 ----
@@ -94,15 +95,65 @@ KEY_EVENT_PREFIXES = (
     "autonomy.tick", "sandbox.",
 )
 
-# 与 store/transcripts._SECRET_PATTERNS 同源镜像（分层原因见模块 docstring）。
-_SECRET_PATTERNS = [
-    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret)\s*[:=]\s*[^\s\"']+"),
-    re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
-    re.compile(r"(?i)authorization:\s*bearer\s+[^\s]+"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+# 密钥形状模式的唯一地基（transcripts/audit/mcp_tools 共用，见
+# 模块 docstring）。每条带替换串：保留键名/结构供复盘，只打码值。
+_SECRET_KEY = (
+    r"api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"id[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|"
+    r"secret|token|x-api-key|x-auth-token")
+_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
+    # 私钥块整段（含跨行）——必须最先，免得内部行被其它模式切碎。
+    (re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+        r"-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED]"),
+    # Authorization: Bearer/Basic/Token …（含 JSON 形 "Authorization": "…"）
+    (re.compile(
+        r"(?i)([\"']?authorization[\"']?\s*[:=]\s*[\"']?"
+        r"(?:bearer|basic|token)\s+)[^\s\"',;]+"), r"\1[REDACTED]"),
+    (re.compile(
+        r"(?i)([\"']?authorization[\"']?\s*[:=]\s*[\"'])[^\"']*([\"'])"),
+     r"\1[REDACTED]\2"),
+    # Cookie / Set-Cookie 整行值（会话 cookie 等同凭据）。
+    (re.compile(r"(?im)^([ \t]*[\"']?(?:set-)?cookie[\"']?\s*[:=]\s*)[^\r\n]+"),
+     r"\1[REDACTED]"),
+    (re.compile(
+        r"(?i)([\"'](?:set-)?cookie[\"']\s*:\s*[\"'])[^\"']*([\"'])"),
+     r"\1[REDACTED]\2"),
+    # JSON / 带引号键值："api_key": "…"、'password': '…'、x-api-key: "…"
+    (re.compile(
+        r"(?i)([\"']?(?:" + _SECRET_KEY + r")[\"']?\s*[:=]\s*[\"'])"
+        r"[^\"']*([\"'])"), r"\1[REDACTED]\2"),
+    # 无引号键值：api_key=… / password: …
+    (re.compile(
+        r"(?i)\b((?:" + _SECRET_KEY + r")\s*[:=]\s*)[^\s\"',;}\]]+"),
+     r"\1[REDACTED]"),
+    # URL query 密钥：?key=…&token=…（保留参数名供复盘）
+    (re.compile(
+        r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|"
+        r"token|key|secret|password|auth|signature|sig)=)[^&#\s\"']+"),
+     r"\1[REDACTED]"),
+    # DSN 口令：scheme://user:pass@host
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@\"']+:)[^@\s/\"']+@"),
+     r"\1[REDACTED]@"),
+    # JWT（三段 base64url，eyJ 开头）
+    (re.compile(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
+        r"[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    # 已知厂商 token 前缀
+    (re.compile(
+        r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
+        r"github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|"
+        r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
+        r"glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
+     "[REDACTED]"),
 ]
+# 敏感键名按词界判：input_tokens/output_tokens 是计数不是凭据，
+# 子串匹配会误打码；token_value/api_key 这类仍整值打码。
 _SENSITIVE_KEY = re.compile(
-    r"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|authorization)")
+    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|"
+    r"password|passwd|secret|token|authorization|cookie|x-api-key)"
+    r"(?:$|[_-])")
 
 _lock = threading.Lock()
 _counters: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
@@ -112,17 +163,22 @@ _handler: logging.Handler | None = None
 
 
 def redact(text: str) -> str:
-    """密钥形状打码（与 transcripts.redact 同一口径）。"""
+    """密钥形状打码（全仓唯一地基，结构保留供复盘）。"""
     out = str(text or "")
-    for pat in _SECRET_PATTERNS:
-        out = pat.sub("[REDACTED]", out)
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
     return out
+
+
+def is_sensitive_key(key) -> bool:
+    """键名是否敏感（词界判定，input_tokens 等计数不算）。"""
+    return bool(_SENSITIVE_KEY.search(str(key)))
 
 
 def _clean(value):
     """fields 值清洗：键名敏感整值打码，字符串过脱敏+限长，递归容器。"""
     if isinstance(value, dict):
-        return {str(k): ("[REDACTED]" if _SENSITIVE_KEY.search(str(k))
+        return {str(k): ("[REDACTED]" if is_sensitive_key(k)
                          else _clean(v))
                 for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -470,5 +526,5 @@ def reset_for_tests() -> None:
 
 
 __all__ = ["KEY_EVENT_PREFIXES", "clean_fields", "counter", "counters",
-           "event_file", "failures", "get_logger", "log_event",
-           "redact", "reset_for_tests", "snapshot"]
+           "event_file", "failures", "get_logger", "is_sensitive_key",
+           "log_event", "redact", "reset_for_tests", "snapshot"]

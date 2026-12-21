@@ -67,6 +67,39 @@ class CalibrationTests(unittest.TestCase):
                              ["ts_utc", "attempt_id"])  # 标注不伪造
             self.assertNotIn("ts_utc", rows[0])
 
+    def test_ledger_rotation_keeps_generations_and_idempotency(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "attempts.jsonl"
+            # 先写满一"代"（手工造大文件触发轮转阈值）
+            with patch.dict(os.environ,
+                            {"AGENT_STACK_LEDGER_MAX_MB": "0.001",
+                             "AGENT_STACK_LEDGER_KEEP": "2"}):
+                ok, _ = append_attempt_record(
+                    td, {"arm": "x", "idempotency_key": "rot-1",
+                         "calls": 1})
+                self.assertTrue(ok)
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write('{"arm": "pad", "note": "'
+                             + "y" * 2000 + '"}\n')
+                ok, _ = append_attempt_record(
+                    td, {"arm": "x", "idempotency_key": "rot-2",
+                         "calls": 2})
+                self.assertTrue(ok)
+                # 轮转发生：旧代保留、新行进新文件、跨代读取不丢
+                self.assertTrue((Path(td) / "attempts.jsonl.1").exists())
+                keys = {r.get("idempotency_key")
+                        for r in read_attempts(td)}
+                self.assertIn("rot-1", keys)
+                self.assertIn("rot-2", keys)
+                # 轮转后同幂等键重试仍不双计（跨代查键）
+                ok, row = append_attempt_record(
+                    td, {"arm": "x", "idempotency_key": "rot-1",
+                         "calls": 99})
+                self.assertTrue(ok)
+                self.assertEqual(row["calls"], 1)
+
     def test_ledger_append_locked_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             for i in range(5):

@@ -33,6 +33,7 @@ from pathlib import Path
 from agent_stack.core import workspace_paths as WP
 from agent_stack.ports import exec as PEXEC
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.runtime import sandbox as SANDBOX
 # 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
 from agent_stack.runtime.paths import stack_root as _stack_root
@@ -276,138 +277,10 @@ def commit_lock(ws: Path):
 
 
 # ── 宿主 git 硬化 ───────────────────────────────────────────
-# workspace 是 agent 可写目录，.git/config 可能被预置 hooksPath /
-# fsmonitor / sshCommand / filter driver 等：控制面在宿主裸跑 git
-# 等于把预置命令以控制面权限执行。本文件全部 git 调用只走 _git()：
-#   ① -c 覆盖可覆盖的危险标量（hooks/fsmonitor/pager/editor/ssh/
-#      credential/diff.external/alternateRefsCommand/gpg/自动 gc），
-#      命令行 -c 优先级高于 local config，预置值不生效；
-#   ② env 关 system/global 配置（提交身份本文件一律 -c user.*
-#      显式给，不依赖全局配置，故关掉不破合法提交）并钉死
-#      pager/editor/ssh/askpass 与 GIT_CONFIG_COUNT（防 env 注入
-#      配置）；GIT_DIR 等定位变量无法经 PEXEC 删除（env 只叠加），
-#      那是控制面自身环境、非 agent 可写面，不在此列；
-#   ③ -c 覆盖不了的通配族（filter.*/diff.*.command|textconv/
-#      merge.*.driver/include*/submodule.*.update）在 .git/config
-#      里出现即 fail-closed 拒绝执行（filter.lfs 例外：已知合法
-#      用途）。拒绝是 DoS 面不是 RCE 面，宁可停下让人清理。
-_GIT_HARDENING = (
-    "-c", f"core.hooksPath={os.devnull}",
-    "-c", "core.fsmonitor=",
-    "-c", "core.pager=cat",
-    "-c", "core.editor=true",
-    "-c", "core.sshCommand=false",
-    "-c", "core.gitProxy=",
-    "-c", f"core.attributesFile={os.devnull}",
-    "-c", "core.alternateRefsCommand=",
-    "-c", "credential.helper=",
-    "-c", "diff.external=",
-    "-c", "protocol.ext.allow=never",
-    "-c", "commit.gpgsign=false",
-    "-c", "tag.gpgSign=false",
-    "-c", "gc.auto=0",
-    "-c", "maintenance.auto=false",
-)
-
-
-def _git_env() -> dict[str, str]:
-    return {
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_COUNT": "0",
-        "GIT_PAGER": "cat",
-        "PAGER": "cat",
-        "GIT_EDITOR": "true",
-        "GIT_SEQUENCE_EDITOR": "true",
-        "GIT_SSH_COMMAND": "false",
-        "GIT_ASKPASS": "true",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_EXTERNAL_DIFF": "",
-    }
-
-
-def _git_config_path(cwd: Path) -> Path | None:
-    """cwd 仓库的 config 路径（.git 目录 / worktree 的 gitdir 指针
-    + commondir）。找不到返回 None（git 自己会报不是仓库）。"""
-    dot = Path(cwd) / ".git"
-    gitdir = None
-    if dot.is_dir():
-        gitdir = dot
-    elif dot.is_file():
-        try:
-            for line in dot.read_text(encoding="utf-8",
-                                      errors="replace").splitlines():
-                if line.startswith("gitdir:"):
-                    raw = line.split(":", 1)[1].strip()
-                    gitdir = Path(raw) if os.path.isabs(raw) else (
-                        Path(cwd) / raw)
-                    break
-        except OSError:  # noqa: swallow（读不了指针，git 本身会报错）
-            return None
-    if gitdir is None:
-        return None
-    common = gitdir / "commondir"
-    if common.is_file():
-        try:
-            raw = common.read_text(encoding="utf-8",
-                                   errors="replace").strip()
-            base = Path(raw) if os.path.isabs(raw) else gitdir / raw
-            return base / "config"
-        except OSError:  # noqa: swallow（同上，git 本身会报错）
-            return gitdir / "config"
-    return gitdir / "config"
-
-
-def _git_config_danger(cwd: Path) -> str:
-    """-c 覆盖不了的命令执行型配置族，出现即返回拒绝理由。"""
-    cfg = _git_config_path(cwd)
-    if cfg is None or not cfg.is_file():
-        return ""
-    try:
-        text = cfg.read_text(encoding="utf-8", errors="replace")
-    except OSError:  # noqa: swallow（读不了 config 时 git 也跑不起来）
-        return ""
-    section = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        if line.startswith("["):
-            section = line[1:].split("]")[0].strip().lower()
-            head = section.split()[0].strip('"') if section else ""
-            if head in ("include", "includeif"):
-                return f".git/config 含 {head}（可引入外部命令型配置）"
-            continue
-        key = line.split("=", 1)[0].strip().lower()
-        head = section.split()[0].strip('"') if section else ""
-        sub = section[len(head):].strip().strip('"') if section else ""
-        if head == "filter" and sub != "lfs" and key in ("clean", "smudge",
-                                                         "process"):
-            return f".git/config 含 filter.{sub}.{key}（add/checkout 时执行）"
-        if head == "diff" and key in ("command", "textconv"):
-            return f".git/config 含 diff.{sub}.{key}（diff 时执行）"
-        if head == "merge" and key == "driver":
-            return f".git/config 含 merge.{sub}.driver（merge 时执行）"
-        if head == "submodule" and key == "update":
-            value = line.split("=", 1)[1].strip() if "=" in line else ""
-            if value.startswith("!"):
-                return ".git/config 含 submodule update 自定义命令"
-    return ""
-
-
+# 实现下沉 ports/gitcmd（全仓共用）；本文件只保留 _git 薄封装，
+# 调用点不变。硬化口径见 ports/gitcmd.py docstring。
 def _git(args: list[str], *, cwd: Path | str, **kwargs):
-    """本文件唯一的 git 入口：硬化参数 + env + config 危险族拒绝。
-
-    args 是子命令起的参数（不含 "git" 本身）；调用方原有的
-    -c user.* / --literal-pathspecs 排在硬化串之后，照常生效。
-    """
-    danger = _git_config_danger(Path(cwd))
-    if danger:
-        raise RuntimeError(
-            f"拒绝在预置了命令型 git 配置的 workspace 里跑 git：{danger}；"
-            "清理 .git/config 后重试")
-    return PEXEC.run(["git", *_GIT_HARDENING, *args], cwd=str(cwd),
-                     env=_git_env(), **kwargs)
+    return GITCMD.run(args, cwd=cwd, **kwargs)
 
 
 # ── 仓库与 worktree ─────────────────────────────────────────

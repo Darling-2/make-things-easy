@@ -49,23 +49,15 @@ def _audit_path() -> Path:
     return life_dir() / "mcp-audit.jsonl"
 
 
-_SECRET_RE = None
-
-
 def _redact(value) -> str:
-    """参数摘要脱敏：密钥形状的值打码，只留结构供审计追溯。"""
-    global _SECRET_RE
-    if _SECRET_RE is None:
-        import re
-        _SECRET_RE = re.compile(
-            r"(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
-            r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
-            r"Bearer\s+\S+|-----BEGIN [^-]*PRIVATE KEY-----)")
+    """参数摘要脱敏：走 ports.obslog 地基（全仓唯一口径），
+    密钥形状的值打码，只留结构供审计追溯。"""
+    from agent_stack.ports import obslog
     try:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):  # noqa: swallow（不可序列化参数只记类型，不泄露 repr）
         return type(value).__name__
-    return _SECRET_RE.sub("[redacted]", text)[:400]
+    return obslog.redact(text)[:400]
 
 
 _DESTRUCTIVE_VERBS = frozenset({

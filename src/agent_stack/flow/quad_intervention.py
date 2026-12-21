@@ -12,7 +12,7 @@ from pathlib import Path
 
 from agent_stack.contracts import PausedBy
 from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
-from agent_stack.ports import exec as PEXEC
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.ports.state import fsync_dir
 from agent_stack.store.jsonio import atomic_json
 from agent_stack.store.quad import QuadStore
@@ -173,9 +173,9 @@ def _archive_unit(store: TopicStore, topic: str, unit_id: str,
             _copy_file(src, archive / src.name)
     if unit.worktree and Path(unit.worktree).is_dir():
         wt = Path(unit.worktree)
-        head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(wt),
+        head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
                          capture_output=True, text=True)
-        diff = PEXEC.run(["git", "diff", "--binary", "HEAD"], cwd=str(wt),
+        diff = GITCMD.run(["diff", "--binary", "HEAD"], cwd=str(wt),
                          capture_output=True, text=True)
         (archive / "worktree.head").write_text(
             (head.stdout or "").strip() + "\n", encoding="utf-8")

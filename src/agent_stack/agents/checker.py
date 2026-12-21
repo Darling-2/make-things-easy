@@ -190,13 +190,14 @@ def _snapshot_workspace(cwd, log=None) -> Path | None:
     `cp -a`。复制失败返回 None：只读核对原目录，禁用执行工具及 repro 重放。
     """
     from agent_stack.ports import exec as PEXEC
+    from agent_stack.ports import gitcmd as GITCMD
     cwd = Path(cwd)
     if not cwd.is_dir():
         return None
     snap = Path(tempfile.mkdtemp(prefix="review-snap-")) / "ws"
     if (cwd / ".git").exists():
-        r = PEXEC.run(["git", "clone", "--quiet", "--shared",
-                       str(cwd), str(snap)], timeout=120)
+        r = GITCMD.run(["clone", "--quiet", "--shared",
+                        str(cwd), str(snap)], config_root=cwd, timeout=120)
     else:
         r = PEXEC.run(["cp", "-a", str(cwd) + "/.", str(snap)], timeout=300)
     if r.rc != 0:
@@ -215,12 +216,10 @@ def _git_state(cwd) -> tuple:
     假警报（2026-11-12 实测：m4 的终审被判逃逸，而真实代码一个字节没动）。
     只过滤这些**非产物**路径，源码/文档/配置的改动仍然会被抓到。
     """
-    from agent_stack.ports import exec as PEXEC
+    from agent_stack.ports import gitcmd as GITCMD
     try:
-        head = PEXEC.run(["git", "-C", str(cwd), "rev-parse", "HEAD"],
-                         timeout=10)
-        st = PEXEC.run(["git", "-C", str(cwd), "status", "--porcelain"],
-                       timeout=10)
+        head = GITCMD.run(["rev-parse", "HEAD"], cwd=cwd, timeout=10)
+        st = GITCMD.run(["status", "--porcelain"], cwd=cwd, timeout=10)
         lines = [ln for ln in (st.out or "").splitlines()
                  if "__pycache__" not in ln and not ln.rstrip().endswith(".pyc")
                  and "progress.jsonl" not in ln]

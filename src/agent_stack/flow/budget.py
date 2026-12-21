@@ -50,13 +50,13 @@ import hashlib
 import json
 import math
 import os
-import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
 from agent_stack.contracts import PausedBy, TopicPhase
 from agent_stack.flow import intake as INTAKE
 from agent_stack.ports import clock as PCLOCK
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.store.jsonio import atomic_json, read_json
 from agent_stack.store.topic import TopicStore, parse_ts
 
@@ -586,10 +586,10 @@ def tick(ctx: Any) -> dict:
 def _git(repo: Path, args: list[str]) -> tuple[int, str, str]:
     """git 子进程薄壳（cwd=repo，捕获输出；坏环境返回 rc=127 不抛）。"""
     try:
-        r = subprocess.run(["git", *args], cwd=str(repo),
-                           capture_output=True, text=True, timeout=60)
+        r = GITCMD.run(list(args), cwd=str(repo),
+                       capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout or "", r.stderr or ""
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, GITCMD.GitConfigDanger) as exc:
         return 127, "", f"{type(exc).__name__}: {exc}"
 
 

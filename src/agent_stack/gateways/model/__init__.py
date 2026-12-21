@@ -23,7 +23,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 
@@ -247,26 +246,11 @@ def chat_as(model: str, prompt: str, timeout: int = 180, system: str = "",
 
 
 # ── JSON 解析（模型常把 JSON 包在 ``` 里或前后带解释）──────────
-def parse_json(text: str) -> dict:
-    text = (text or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
-    if fence:
-        text = fence.group(1)
-    start = text.find("{")
-    if start < 0:
-        return {}
-    depth = 0
-    for i, ch in enumerate(text[start:], start):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except Exception:  # noqa: BLE001  # noqa: swallow（坏 JSON 当作没给）
-                    return {}
-    return {}
+# 只有一份实现：core.jsonx.extract_json。这里曾经有一份括号配平但不跳
+# 字符串字面量的版本——`{"cmd":"echo ${HOME}"}` 会在字符串里的 } 处
+# 截断成非法 JSON 并静默返回 {}（core/jsonx.py docstring 记录的实测
+# bug 形状）。parse_json 是它的再导出，名字保留给既有调用方。
+from agent_stack.core.jsonx import extract_json as parse_json  # noqa: E402
 
 
 @bounded

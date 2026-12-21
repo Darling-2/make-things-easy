@@ -71,11 +71,11 @@ _GOVERNANCE_ACTIONS = frozenset({
 
 def parse_governance_decision(raw) -> dict:
     """解析 Topic Manager 治理决策；非法形状返回 `{"action": ""}`。"""
-    from agent_stack.agents.planner import extract_json
+    from agent_stack.core.jsonx import find_json_object
     if isinstance(raw, dict):
         obj = raw
     else:
-        body = extract_json(str(raw or ""))
+        body = find_json_object(str(raw or ""))
         if not body:
             return {"action": "", "reason": "", "parse_error": "没有 JSON"}
         try:
@@ -105,8 +105,8 @@ def parse_governance_decision(raw) -> dict:
 def parse_flow_report(raw: str) -> dict:
     """解析管理者报告。解析不了返回 `{"verdict": "unknown"}`——
     **不返回 healthy**：解析失败不等于系统健康。"""
-    from agent_stack.agents.planner import extract_json
-    body = extract_json(raw)
+    from agent_stack.core.jsonx import find_json_object
+    body = find_json_object(raw)
     if not body:
         return {"verdict": "unknown", "problems": [], "proposals": [],
                 "observations": [], "parse_error": "没有 JSON"}

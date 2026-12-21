@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（103 个，[A14] 会核对这张表）
+### 14.1 单测清单（106 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -278,6 +278,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_slots.py` | role_caps 槽位 |
 | `test_store_handoff.py` | 交接包存储层 |
 | `test_supply.py` | 模型供给自优化 |
+| `test_swarm_drivers.py` | Orca 可选 driver 契约（假 CLI）+ scripted 脚本驱动 |
+| `test_swarm_guardrails_flows.py` | guardrails tripwire/fail-closed + 通信权限矩阵/群地址 |
+| `test_swarm_panel_json.py` | JSON 抽取收敛回归 + checker 面板三拓扑 + Agents SDK driver 映射 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |

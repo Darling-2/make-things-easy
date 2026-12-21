@@ -8,6 +8,8 @@
     cli      hermes / 任意 argv 模板（现役默认，行为不变）
     http     任意 HTTP agent 端点（envelope 或 OpenAI 兼容协议）
     mailbox  文件信箱：重 agent 在系统外取任务、写结果
+    orca     stablyai/orca 编排 CLI（可选外部后端，实验性命令面）
+    scripted 确定性脚本假 agent（pilot 对照/回归/故障注入）
 
 配置在 `config/agents.json`（不入库，样例见 `config/agents.example.json`）：
 
@@ -105,12 +107,23 @@ def build_named(name: str, opts: dict | None = None) -> Driver | None:
     if typ == "api":
         from agent_stack.agents.drivers.api_agent import ApiAgent
         return ApiAgent(name, opts)
+    if typ == "orca":
+        from agent_stack.agents.drivers.orca import OrcaDriver
+        return OrcaDriver(name, opts)
+    if typ == "scripted":
+        from agent_stack.agents.drivers.scripted import ScriptedDriver
+        return ScriptedDriver(name, opts)
+    if typ in ("openai_agents", "agents_sdk"):
+        from agent_stack.agents.drivers.openai_agents import OpenAIAgentsDriver
+        return OpenAIAgentsDriver(name, opts)
     if typ == "shell":
         raise DriverConfigError(
             f"驱动 {name!r} 是壳：请用 agents.shell.resolve 解析"
             f"（壳要回答 cli 还是外部 agent，不能当普通驱动构建）")
     raise DriverConfigError(
-        f"驱动 {name!r} 类型未知：{typ!r}（可选 cli / http / mailbox / api / shell）")
+        f"驱动 {name!r} 类型未知：{typ!r}"
+        "（可选 cli / http / mailbox / api / orca / scripted / "
+        "openai_agents / shell）")
 
 
 def build(role: str) -> Driver | None:
@@ -132,7 +145,8 @@ def describe() -> dict:
         typ = str(opts.get("type") or name)
         row = {"name": name, "type": typ}
         for key in ("mode", "endpoint", "channel", "root", "model",
-                    "tools", "agent", "api"):
+                    "tools", "agent", "api", "command", "worktree",
+                    "script_file"):
             if opts.get(key):
                 row[key] = str(opts[key])
         rows.append(row)

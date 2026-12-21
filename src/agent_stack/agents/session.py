@@ -197,6 +197,54 @@ def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
         log(f"  ! 转录写入失败（{type(exc).__name__}: {exc}）")
 
 
+# ── guardrails 接线（swarm 复用第二批）────────────────────────────
+# 默认政策：output 密钥泄漏护栏**开**（确定性、低误报，tripwire 即
+# 本轮判失败且输出脱敏后才落转录/回调用方）；input 注入预筛**只记录
+# 不阻断**（启发式预筛，误杀正常任务的代价高于漏报，见
+# agents/guardrails.py 定位）。环境变量 AGENT_STACK_GUARDRAILS 可调：
+#   off            全部关（行为与接线前一致）
+#   output         只开 output 护栏
+#   input          只开 input 预筛记录
+#   output,input   两者都开（默认）
+# 写了不认识的词：日志警告并按默认处理——配置笔误不能悄悄关掉护栏。
+# 本接线只覆盖外部驱动路径（_run_via_driver）；CLI 路径的输出护栏
+# 待后续批次（其转录本就经 store/transcripts 脱敏落盘）。
+def _guardrail_modes(log: Callable[[str], None]) -> set[str]:
+    raw = os.environ.get("AGENT_STACK_GUARDRAILS", "").strip().lower()
+    if not raw:
+        return {"output", "input"}
+    if raw == "off":
+        return set()
+    modes = {s.strip() for s in raw.split(",") if s.strip()}
+    unknown = modes - {"output", "input"}
+    if unknown:
+        log(f"  ! AGENT_STACK_GUARDRAILS 不认识 {sorted(unknown)}，"
+            "按默认（output+input）处理")
+        return {"output", "input"}
+    return modes
+
+
+def _input_prescreen(prompt: str, log: Callable[[str], None]) -> list[str]:
+    """input 注入预筛：只记录命中理由，永不阻断。返回理由列表。"""
+    from agent_stack.agents import guardrails as G
+    verdict = G.run_guardrails(
+        [G.prompt_injection_guardrail()],
+        G.GuardrailContext(kind=G.INPUT, text=prompt))
+    reasons = verdict.reasons()
+    for r in reasons:
+        log(f"  ! input 预筛命中（只记录不阻断）: {r}")
+    return reasons
+
+
+def _output_guardrail(out: str) -> list[str]:
+    """output 密钥泄漏护栏：返回 tripwire 理由列表，空 = 放行。"""
+    from agent_stack.agents import guardrails as G
+    verdict = G.run_guardrails(
+        [G.secret_leak_guardrail()],
+        G.GuardrailContext(kind=G.OUTPUT, text=out))
+    return verdict.reasons()
+
+
 def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                     timeout: int, difficulty: str, session, store,
                     model: str, log: Callable[[str], None], fresh: bool,
@@ -223,6 +271,8 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     req = RunRequest(role=role, prompt=prompt, cwd=cwd, timeout=timeout,
                      model=model, resume=resume_id, topic=topic_k, key=skey,
                      difficulty=difficulty, toolsets=toolsets or "")
+    modes = _guardrail_modes(log)
+    input_hits = _input_prescreen(prompt, log) if "input" in modes else []
     try:
         res = driver.run(req)
     except Exception as exc:  # noqa: BLE001
@@ -238,6 +288,24 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
         return SessionResult(rc=1, error=error, elapsed=elapsed)
 
     elapsed = float(res.elapsed or round(time.time() - started, 1))
+    # output 护栏在落转录/回调用方**之前**判：tripwire 时本轮判失败，
+    # 输出与对话先脱敏再往下走，密钥原文不进转录、不回上层。
+    guard_hits = _output_guardrail(res.out) if "output" in modes else []
+    out = res.out
+    conversation = res.conversation
+    rc = res.rc
+    error = res.error
+    if guard_hits:
+        from agent_stack.ports.obslog import redact
+        out = redact(out or "")
+        conversation = [
+            {**item, "content": redact(str(item.get("content") or ""))}
+            if isinstance(item, dict) else item
+            for item in (conversation or [])]
+        rc = rc or 1
+        error = (f"{error}；" if error else "") + \
+            "output 护栏 tripwire: " + "；".join(guard_hits)
+        log(f"  ! {role} output 护栏 tripwire，本轮判失败: {guard_hits}")
     sid = str(res.session_id or "")
     if sid and session:
         try:
@@ -248,15 +316,23 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
         except Exception as exc:  # noqa: BLE001
             log(f"  ! 会话槽记录失败（{type(exc).__name__}: {exc}）")
     note = "stopped" if res.stopped else ("handoff" if fresh else "")
+    if guard_hits:
+        note = (note + ";" if note else "") + "guardrail-tripwire"
+    guard_meta = {}
+    if guard_hits:
+        guard_meta["guardrail_tripped"] = guard_hits
+    if input_hits:
+        guard_meta["input_prescreen"] = input_hits
     _transcribe(root=(getattr(store, "root", None) or topics_root()),
                 role=role, driver=driver.name, topic=topic_k, key=skey,
-                prompt=prompt, out=res.out, rc=res.rc,
+                prompt=prompt, out=out, rc=rc,
                 model=res.model or model, session_id=sid,
                 input_tokens=res.input_tokens,
                 output_tokens=res.output_tokens, elapsed=elapsed,
-                error=res.error, note=note, files=res.files, cwd=cwd,
-                conversation=res.conversation,
-                meta={**res.meta, **shell_meta, "sandbox": "external"},
+                error=error, note=note, files=res.files, cwd=cwd,
+                conversation=conversation,
+                meta={**res.meta, **shell_meta, **guard_meta,
+                      "sandbox": "external"},
                 log=log)
     if USAGE_SINK is not None:
         try:
@@ -264,14 +340,14 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                        tout=int(res.output_tokens), model=str(res.model or model))
         except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路）
             pass
-    log(f"  ← {role}（{label}）结束 rc={res.rc}"
-        f"（{elapsed}s，输出 {len(res.out or '')} 字）")
-    return SessionResult(rc=res.rc, out=res.out, model=res.model or model,
+    log(f"  ← {role}（{label}）结束 rc={rc}"
+        f"（{elapsed}s，输出 {len(out or '')} 字）")
+    return SessionResult(rc=rc, out=out, model=res.model or model,
                          session_id=sid,
                          resumed=bool(resume_id and sid and sid == resume_id),
                          input_tokens=res.input_tokens,
                          output_tokens=res.output_tokens, elapsed=elapsed,
-                         error=res.error, stopped=res.stopped)
+                         error=error, stopped=res.stopped)
 
 
 # ── 会话存储 / 用量计量 ─────────────────────────────────────

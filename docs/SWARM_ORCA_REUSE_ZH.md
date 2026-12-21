@@ -45,7 +45,7 @@
 | AG2 | Apache-2.0 | v1.4.1（2026-12-06），约 5.1k★ | Reject 依赖，观察 | 对话式形态与程序权威冲突 |
 | MetaGPT | MIT | 约 71.8k★ 但近一年 1 commit，团队转商业 | Reject | 休眠项目不抄代码；SOP 思想已被更强契约覆盖 |
 | CAMEL | Apache-2.0 | 约 18.1k★，稳定 release 停在 2026-03 | Reject 依赖，Adapt 一点 | Workforce 树形分解+质量阈值思想 |
-| smolagents | Apache-2.0 | v1.26.1（2026-12-16），约 30.9k★ | Adapt / vendoring 候选 | AST 白名单 LocalPythonExecutor 可作无 bwrap 平台降级层（官方明说非安全边界）；后续批次评估 |
+| smolagents | Apache-2.0（LICENSE 原文已核） | v1.26.1（2026-12-16），约 30.9k★ | **Vendoring 已落地** | AST 白名单 LocalPythonExecutor（1831 行、纯标准库）移植为 runtime/ast_executor.py，默认关+显式 opt-in，仅作无 bwrap 降级层，官方明说非安全边界 |
 | Desplega agent-swarm | MIT | 约 1,240★，v2.21.1，TypeScript | Adapt 形态 | 形态最同构（lead 分派 CLI worker、Docker 隔离、review gate）；TS 代码不可复用 |
 | EOS / farhanic017 agent-swarm | **AGPL-3.0 / GPL-3.0** | — | Reject 代码 | 硬线：只能学设计（worktree 锁、council voting），绝不抄 |
 
@@ -66,7 +66,7 @@
 | 记忆与上下文 | 三层摄入+FTS5，无向量、无 tokenizer | Agents SDK Session 四方法 | sqlite3 Session 协议移植；tokenizer 可选适配 | 后续批次 |
 | 状态持久化 | 文件 JSON+CAS/epoch/outbox | LangGraph checkpoint+serde 白名单 | 白名单思想审反序列化面 | 后续批次 |
 | 可观测 | 手写 OTel 形状翻译，无真管线 | Agents SDK span 树；OTel SDK | 可选依赖真管线，账本仍是事实源 | 后续批次 |
-| 沙箱执行 | bwrap default-deny 本体 | smolagents AST 执行器；E2B | AST 执行器仅作无 bwrap 降级，标注非边界 | 评估中 |
+| 沙箱执行 | bwrap default-deny 本体 | smolagents AST 执行器；E2B | AST 执行器仅作无 bwrap 降级，标注非边界 | 已 vendoring（未接线，sandbox.py 其他分支在动） |
 | 模型供应 | 自研 policy/rateplan + external_gateway 只探测 | LiteLLM/magpie 聚合 | 外部进程接入，接通而非再写路由 | 其他线在做 |
 | A2A / agent card | **缺失**（零命中） | A2A 协议 | 描述符对外投影 | 后续批次 |
 | 配置校验 | 16 个 JSON 手写读，无 schema | pydantic/jsonschema | 可选依赖隔离在 config 层 | 后续批次 |
@@ -77,10 +77,11 @@
   Orca/Agents SDK 走可选 driver（惰性 import/外部进程，缺失明确
   失败），guardrails/flows/panel/scripted 均为 stdlib 设计移植，
   JSON 收敛是删代码。安装面不变。
-- 设计移植与代码复制的界线：本批无 vendoring 代码；所有借鉴在
-  模块 docstring 标注来源项目与许可证。smolagents AST 执行器是
-  唯一 vendoring 候选（Apache-2.0，保留署名），单独批次评估，
-  且必须标注“非安全边界、默认关”。
+- 设计移植与代码复制的界线：第一批无 vendoring 代码；所有借鉴在
+  模块 docstring 标注来源项目与许可证。第二批 smolagents AST
+  执行器已 vendoring（Apache-2.0，保留版权声明，改动清单在
+  ast_executor.py 文件头），标注“非安全边界、默认关+显式
+  opt-in”，未接线进 sandbox.py 降级路径。
 - Orca 冲突点：其 worktree 是文件隔离不是安全沙箱，默认给 CLI 加
   跳过确认参数——与本项目 default-deny 取向相反，适配层不传这类
   参数，Orca 后端只用于可信任务，docstring 明示。

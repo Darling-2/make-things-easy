@@ -18,12 +18,12 @@
 - **默认拒绝**：未声明的边一律不许发。通配必须显式写（``*>coordinator``
   或 ``coordinator>*``），不写就没有，不存在隐式全通。
 - **方向性**：``a>b`` 不蕴含 ``b>a``；双向要写两条。
-- **纯逻辑无 IO**：本模块不读配置、不碰队列文件。接线方式：调用方
-  （后续批次）在 ``queue.send`` 之前先 ``policy.can_send(sender,
-  recipient)`` 与 ``validate_message(recipient, type)``，任一拒绝即
-  不入队并把 reason 写进审计；群地址先 ``parse_address`` 再用
+- **纯逻辑无 IO**：本模块不读配置、不碰队列文件。接线（第二批已落）：
+  ``queue.send`` 入队前过 ``policy.check_message``——传 ``policy``
+  参数或设环境变量 ``AGENT_STACK_COMM_FLOWS`` 启用，默认关、关时
+  行为与接线前一致；拒绝抛 ``queue.CommunicationDenied`` 不落盘。
+  群地址展开仍是调用方职责：先 ``parse_address`` 再用
   ``resolve_group`` 展开成员，逐个收件人再过一遍 ``can_send``。
-  本批次只落判定层，不改 queue.py 本体（其他分支在动它）。
 """
 from __future__ import annotations
 

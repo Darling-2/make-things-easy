@@ -40,7 +40,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_stack.contracts import MessageType
+from agent_stack.gateways.message.flows import CommunicationPolicy
 from agent_stack.store.jsonio import atomic_json
+
+
+class CommunicationDenied(PermissionError):
+    """通信权限矩阵拒绝入队。``reason`` 是 flows 给出的人读理由。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _env_policy() -> CommunicationPolicy | None:
+    """环境变量声明的通信矩阵。未设/为空 = 不启用（行为与接线前一致）。
+
+    ``AGENT_STACK_COMM_FLOWS="coordinator>worker,worker>coordinator"``
+    （逗号或分号分隔）。声明写错当场 ValueError——权限配置坏了必须
+    炸出来，不能静默退回全通。
+    """
+    raw = os.environ.get("AGENT_STACK_COMM_FLOWS", "").strip()
+    if not raw:
+        return None
+    flows = [s.strip() for s in raw.replace(";", ",").split(",") if s.strip()]
+    return CommunicationPolicy(flows) if flows else None
 
 # 队列里"活着"的状态：这些消息正在被处理，GC 不许动
 LIVE_STATES = {"claimed", "running"}
@@ -146,14 +169,29 @@ def _atomic(p: Path, d: dict) -> None:
 
 def send(recipient: str, content: str, *, sender: str = "agent-stack",
          type: str = MessageType.REQUEST.value, priority: str = "normal",
-         extra: dict | None = None, root: Path | None = None) -> QueuedMessage:
+         extra: dict | None = None, root: Path | None = None,
+         policy: CommunicationPolicy | None = None) -> QueuedMessage:
     """投一条消息。
 
     **必须写 `.wake`**：`agent-bridge.path` 用 inotify 监听队列目录，
     而 inotify 对该目录的**非递归**监听看不到子目录里新写的文件。
     不敲门的话消息会一直躺在队列里，直到别的原因触发一次投递——
     表现为"消息发出去了但对方一直没动"。
+
+    **通信权限矩阵（可选，默认关）**：传 ``policy`` 或设环境变量
+    ``AGENT_STACK_COMM_FLOWS``（见 ``_env_policy``）后，入队前先过
+    ``flows.CommunicationPolicy.check_message``：未声明的方向边拒绝、
+    完成类消息（worker_done 等）禁止群发，拒绝抛
+    ``CommunicationDenied`` 且不落盘、不敲门。两者都不给时行为与
+    接线前逐字节一致。群地址展开仍是调用方职责（队列按收件人目录
+    落盘，不做成员展开）；群发边须显式声明如 ``sender>@all``。
     """
+    pol = policy if policy is not None else _env_policy()
+    if pol is not None:
+        ok, reason = pol.check_message(str(sender), str(recipient),
+                                       str(type))
+        if not ok:
+            raise CommunicationDenied(reason)
     r = root or queue_root()
     mid = str(uuid.uuid4())
     d = {
@@ -280,5 +318,6 @@ def max_depth(default: int = 5) -> int:
 
 
 __all__ = ["LIVE_STATES", "DONE_STATES", "QueuedMessage", "queue_root",
+           "CommunicationDenied",
            "inbox", "pending", "counts", "send", "wake", "mark_read",
            "set_state", "hops_of", "strip_hops", "with_hops", "max_depth"]

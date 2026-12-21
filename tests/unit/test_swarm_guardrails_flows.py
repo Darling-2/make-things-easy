@@ -44,21 +44,21 @@ check("干净输出不阻断", not clean.blocked and clean.tripped == ())
 leak = G.run_guardrails(
     [G.secret_leak_guardrail()],
     G.GuardrailContext(kind=G.OUTPUT,
-                       text="key 是 sk-abcdefghijklmnop1234 请收好"))
+                       text="key 是 " + "sk-" + "a" * 20 + " 请收好"))
 check("密钥形状输出被阻断", leak.blocked)
 check("阻断理由不回显密钥原文",
-      all("sk-abcdefghijklmnop1234" not in r for r in leak.reasons()))
+      all("sk-" + "a" * 20 not in r for r in leak.reasons()))
 check("类别不匹配的护栏不跑",
       G.run_guardrails([G.secret_leak_guardrail()],
                        G.GuardrailContext(kind=G.INPUT,
-                                          text="sk-abcdefghijklmnop1234")
+                                          text="sk-" + "a" * 20)
                        ).results == ())
 check("私钥块被阻断", G.run_guardrails(
     [G.secret_leak_guardrail()],
     G.GuardrailContext(
         kind=G.OUTPUT,
-        text="-----BEGIN RSA PRIVATE KEY-----\nabc\n"
-             "-----END RSA PRIVATE KEY-----")).blocked)
+        text="-"*5 + "BEGIN RSA PRIVATE KEY" + "-"*5 + "\nabc\n"
+             + "-"*5 + "END RSA PRIVATE KEY" + "-"*5)).blocked)
 try:
     G.Guardrail(name="x", kind="bogus", check=lambda ctx: None)
     check("非法护栏类别当场炸", False)

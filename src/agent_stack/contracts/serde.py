@@ -192,7 +192,7 @@ def stamp_record(tag: str, d: dict, *, where: str = "") -> dict:
 
 def field_validator(*, str_fields=(), int_fields=(), float_fields=(),
                     bool_fields=(), dict_fields=(), list_fields=(),
-                    enum_fields=None) -> Callable:
+                    int_or_dict_fields=(), enum_fields=None) -> Callable:
     """按字段类型表生成记录校验器：只查**出现**的字段（缺字段=旧格式
     补默认的既有纪律），未知字段放行（v2 共存/前向兼容）。
     int 排除 bool（bool 是 int 子类，True 当 rev 是数据坏了）。"""
@@ -219,6 +219,12 @@ def field_validator(*, str_fields=(), int_fields=(), float_fields=(),
         for key in list_fields:
             if key in d and not isinstance(d[key], list):
                 raise ValueError(f"字段 {key} 不是 list：{d[key]!r}")
+        for key in int_or_dict_fields:
+            # 历史两形字段（如 workstream.rounds：int 计数 / dict 分相位）
+            if key in d and not (isinstance(d[key], dict)
+                                 or (isinstance(d[key], int)
+                                     and not isinstance(d[key], bool))):
+                raise ValueError(f"字段 {key} 不是 int/object：{d[key]!r}")
         for key, allowed in enums.items():
             if key in d and d[key] not in allowed:
                 raise ValueError(f"字段 {key} 值非法：{d[key]!r}")

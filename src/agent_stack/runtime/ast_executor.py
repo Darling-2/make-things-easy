@@ -37,13 +37,14 @@ Vendoring 自 huggingface/smolagents（Apache-2.0，LICENSE 原文已核）
 其余求值逻辑与上游逐字一致，未做"顺手优化"——白名单求值器的
 每一处看似冗余的检查都可能是堵某个逃逸口的，改它等于重新审计。
 
-接线说明（本批不接线，sandbox.py 其他分支在动）
+接线说明（第九批已接，见 runtime/ast_fallback.py）
 ------------------------------------------------
-无 bwrap 平台的降级路径（sandbox.py 现状：没装 bwrap 降级为
-"只做词表拦截"并明确标注）未来可在此基础上叠加：仅当部署方
-显式开启、且任务可信等级允许时，用本执行器跑模型给的 Python
-片段，note 必须继续明示"未隔离/非安全边界"，且 strict Quad
-路径（require_quad_sandbox）永远不许降级到本模块。
+仅 api_agent run_command 在 bwrap 已明确降级（本来要裸跑）时，
+把 `python -c` 片段改走本执行器：双键 opt-in
+（AGENT_STACK_AST_FALLBACK=1 + ACK 短语）默认关，降级事件
+留痕、note 明示"未隔离/非真沙箱"；strict Quad 路径
+（require_quad_sandbox）、policy required、session 沙箱早退
+永远不许降级到本模块。
 """
 
 # Copyright 2024 The HuggingFace Inc. team. All rights reserved.

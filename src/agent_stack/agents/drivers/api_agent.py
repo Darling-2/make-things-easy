@@ -20,6 +20,9 @@ agent、只给了一个模型 API，就用这里的默认 agent：系统把角�
 不可沙箱时（没装 bwrap、netns 不可用等）明确降级：obslog
 `sandbox.api_agent.degraded` 事件 + 工具结果里标注「沙箱降级」，
 不假装已隔离；沙箱拒绝（如 workspace 为根目录）则不执行。
+降级时 `python -c` 片段可经 AST 白名单降级层执行（双键
+opt-in、默认关，`runtime/ast_fallback`）——比裸 shell 更严，
+但非真沙箱未隔离，标注里明说；policy required 永不降级。
 
 默认 agent 不假装自己是完整的外部 agent：它不联网、不装依赖、不越界。
 需要这些能力时，把壳里的 `agent` 指向真正的 agent（CLI / HTTP / 信箱）。
@@ -279,6 +282,20 @@ class ApiAgent:
                         "sandbox.api_agent.degraded",
                         [f"run_command 沙箱降级：{note}"],
                         fallback="explicit-degraded")
+                    # AST 白名单降级层（第九批，默认关）：沙箱已降级
+                    # 到裸跑时，python -c 片段可改走白名单求值——
+                    # 比裸 shell 更严，但**非真沙箱、未隔离**，双键
+                    # opt-in 才启用（runtime/ast_fallback）。policy
+                    # required 时永不降级：该 fail-closed 拒绝。
+                    from agent_stack.core import sandbox_policy as SPOLICY
+                    from agent_stack.runtime import ast_fallback as ASTFB
+                    if SPOLICY.mode() == "required" and ASTFB.enabled():
+                        return ("ERROR: 沙箱策略 required 且 bwrap 不可用，"
+                                "命令未执行（AST 降级层不适用于 required）")
+                    fb = ASTFB.try_run_python(command, req.cwd, timeout=60)
+                    if fb is not None:
+                        return (f"[沙箱降级：{fb.note}]\n"
+                                f"rc={fb.rc}\n{fb.output[:MAX_TOOL_OUTPUT]}")
                 from agent_stack.ports import exec as P_EXEC
                 result = P_EXEC.run(argv, cwd=req.cwd, timeout=60)
                 text = (result.all or "")[:MAX_TOOL_OUTPUT]

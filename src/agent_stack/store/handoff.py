@@ -23,6 +23,21 @@ import re
 from pathlib import Path
 
 from agent_stack.contracts import HandoffPackage
+from agent_stack.contracts import serde as SERDE
+
+#: 记录类型标记（第九批 serde 逐面迁移）：新写带 ``_record_type``，
+#: 旧包无标记兼容读但同样过校验。load 的既有契约不变（读不到/
+#: 损坏返回 None 不抛）——校验失败同样返回 None：坏包绝不喂给
+#: 下一个 agent（fail-closed），只是不把恢复路径崩掉。
+HANDOFF_RECORD = "handoff.v1"
+
+SERDE.register_record(HANDOFF_RECORD, SERDE.field_validator(
+    str_fields=("task_id", "role", "topic", "workstream", "created_at",
+                "reason", "goal", "next_step"),
+    int_fields=("seq", "tokens_used", "window"),
+    list_fields=("constraints", "done", "pending", "key_files",
+                 "verify_commands", "decisions", "failed_attempts",
+                 "external_deps", "forbidden", "evidence")))
 
 
 def root() -> Path:
@@ -80,7 +95,9 @@ def save(pkg: HandoffPackage, base: Path | None = None) -> Path:
     d.mkdir(parents=True, exist_ok=True)
     stem = f"{_safe_task(pkg.task_id)}-{pkg.seq:02d}"
     p = d / f"{stem}.json"
-    _replace(p, json.dumps(pkg.to_dict(), ensure_ascii=False, indent=1))
+    stamped = SERDE.stamp_record(HANDOFF_RECORD, pkg.to_dict(),
+                                 where=str(p))
+    _replace(p, json.dumps(stamped, ensure_ascii=False, indent=1))
     _replace(d / f"{stem}.md", pkg.render())
     return p
 
@@ -110,6 +127,10 @@ def load(task_id: str, seq: int = 0, base: Path | None = None) -> HandoffPackage
         return None
     if not isinstance(data, dict):
         return None
+    try:
+        SERDE.check_record(HANDOFF_RECORD, data, where=str(p))
+    except SERDE.SerdeError:
+        return None  # 类型漂移/标记串文件：当没有包，不喂坏包
     return HandoffPackage.from_dict(data)
 
 

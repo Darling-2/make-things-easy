@@ -46,6 +46,7 @@ from pathlib import Path
 
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import process as PPROC
+from agent_stack.ports.obslog import redact as _redact
 
 from ... import config
 from ...core import filecache
@@ -1596,7 +1597,20 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
     （gateway 解析后写进错误串）、本地限速计划闸的窗口剩余
     （rateplan.gate）。"这次该等多久"上游说了算 / 计划算了，比任何猜测
     都准：Retry-After=5 却被阶梯冻 180 秒，是白白少用一个可用模型。
+
+    **落账脱敏在这里收口**（第九批）：`reason` 多半是上游原始输出截断，
+    可能带 api key / token / bearer 形状。冷却信号（`cool=N`、`429`、
+    `resets in`、404、坏回答标记）一律按**原文**解析，解析口径不变；
+    只有写进状态文件 `last_fail` 的那份先过 `ports.obslog.redact`
+    （与护栏/转录同一口径）再截 200 字——先脱敏后截断，密钥跨
+    200 字边界也不会漏半截。收口放在落账处而不是各调用方：
+    `report_failure` 入口脱敏只覆盖它一条路，直调本函数的
+    complete_json / checker / dispatch 等路径此前原样进账本，
+    并被 status/doctor 面读出。model/provider 是标识不是载荷，
+    原样做键（脱敏会破坏兄弟键匹配）；`report_failure` 的入口
+    脱敏保留作纵深，重复脱敏幂等。
     """
+    stored_reason = _redact(str(reason or ""))[:200]
     k = key_of(model, provider or "gateway")
     keys = [k] + [x for x in _sibling_keys(model) if x != k]
     # 共享池语义（2026-11-12）：Mistral 组织级这类全厂商共用限额的家，
@@ -1669,7 +1683,7 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 except Exception:  # noqa: BLE001  # noqa: swallow（计划层读不到：按原宽度冷却）
                     pass
                 rec.update({"fails": n, "cooldown_until": now + w,
-                            "last_fail": (reason or "")[:200], "last_at": now})
+                            "last_fail": stored_reason, "last_at": now})
                 ents[kk] = rec
                 if kk == k:
                     wait = w
@@ -1699,7 +1713,7 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 # 再试一次。成功一次 n 清零，自动回归。
                 w = max(w, min(6 * 3600, 600 * (n - 11)))
             rec.update({"fails": n, "cooldown_until": now + w,
-                        "last_fail": (reason or "")[:200],
+                        "last_fail": stored_reason,
                         "last_at": now})
             ents[kk] = rec
             if kk == k:

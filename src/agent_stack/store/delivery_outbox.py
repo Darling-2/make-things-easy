@@ -21,20 +21,55 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.contracts import serde as SERDE
 from agent_stack.ports import filelock as FILELOCK
-from agent_stack.store.jsonio import atomic_json, read_json_object
+from agent_stack.store.jsonio import atomic_json
 
 QUEUED = "queued"
 DELIVERED = "delivered"
 ACKED = "acked"
 DEAD = "dead"
 _STATES = {QUEUED, DELIVERED, ACKED, DEAD}
+#: 记录类型标记（第九批 serde 逐面迁移）：新写带 ``_record_type``，
+#: 旧行无标记兼容读但同样过校验；坏行明确 SerdeError，不再当空行
+#: 静默跳过（list/prune 隔离进 corrupt_rows 留清单，不砖全箱）。
+DELIVERY_RECORD = "delivery.v1"
+
+
+def _validate_delivery(d: dict) -> None:
+    SERDE.field_validator(
+        str_fields=("id", "topic", "request_id", "idempotency_key",
+                    "reply_to", "goal", "summary", "delivery_dir",
+                    "created_at", "delivered_at", "acked_at", "acked_by",
+                    "dead_at", "last_error", "evidence"),
+        int_fields=("attempts", "max_attempts"),
+        float_fields=("created_ts", "next_attempt_ts"),
+        list_fields=("artifacts",),
+        dict_fields=("completeness", "delivery_lease"),
+        enum_fields={"state": _STATES,
+                     "outcome": {"succeeded", "partial", "failed",
+                                 "cancelled"}})(d)
+    verify = d.get("verify")
+    if verify is not None and not isinstance(verify, dict):
+        raise ValueError(f"字段 verify 不是 object/null：{verify!r}")
+    for i, art in enumerate(d.get("artifacts") or []):
+        if not isinstance(art, dict):
+            raise ValueError(f"artifacts[{i}] 不是 object：{art!r}")
+
+
+SERDE.register_record(DELIVERY_RECORD, _validate_delivery)
+
+#: list/prune 最近一次扫描隔离的坏行（path + 原因），与 quad
+#: corrupt_units 同口径：隔离但留清单，不静默吞。
+corrupt_rows: list[dict] = []
+
 DEFAULT_MAX_ATTEMPTS = 8
 SUMMARY_MAX_CHARS = 2400
 ARTIFACT_LIMIT = 24
@@ -67,13 +102,23 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _atomic(path: Path, data: dict) -> None:
-    """兼容旧调用点；实现住在 store/jsonio（与外部信箱共用一份）。"""
-    atomic_json(path, data)
+def _atomic(path: Path, data: dict) -> dict:
+    """校验+打标记后原子写，返回落盘形状。校验不过落盘前就炸。"""
+    stamped = SERDE.stamp_record(DELIVERY_RECORD, data, where=str(path))
+    atomic_json(path, stamped)
+    return stamped
 
 
 def _read(path: Path) -> dict:
-    return read_json_object(path)
+    """缺失返回 {}；坏 JSON/坏字段 SerdeError（fail-closed，
+    不把坏回执当不存在，更不覆盖写）。"""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise SERDE.SerdeError(f"记录文件坏 JSON：{path}：{exc}") from exc
+    return SERDE.check_record(DELIVERY_RECORD, data, where=str(path))
 
 
 def delivery_id(topic: str, request_id: str, outcome: str) -> str:
@@ -104,7 +149,10 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
         FILELOCK.lock(lock)
         try:
             if path.exists():
-                existing = _read(path)
+                try:
+                    existing = _read(path)
+                except SERDE.SerdeError:
+                    existing = {}  # 坏行走下方隔离重建，证据不抹
                 if existing.get("id") == rid:
                     return existing
                 quarantine = path.with_suffix(
@@ -135,8 +183,7 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
                 "dead_at": "",
                 "last_error": "",
             }
-            _atomic(path, row)
-            return row
+            return _atomic(path, row)
         finally:
             FILELOCK.unlock(lock)
 
@@ -154,8 +201,13 @@ def list(*, state: str = "", reply_to: str = "", topic: str = "",
     directory = _rows_read()
     if not directory.is_dir():
         return []
+    corrupt_rows.clear()
     for path in directory.glob("*.json"):
-        row = _read(path)
+        try:
+            row = _read(path)
+        except SERDE.SerdeError as exc:
+            corrupt_rows.append({"path": str(path), "why": str(exc)})
+            continue
         if not row:
             continue
         if state and str(row.get("state") or "") != state:
@@ -187,8 +239,7 @@ def _update(item: str, fn) -> dict:
             if not row:
                 raise ValueError("delivery 不存在")
             fn(row)
-            _atomic(_rows_dir() / f"{item}.json", row)
-            return row
+            return _atomic(_rows_dir() / f"{item}.json", row)
         finally:
             FILELOCK.unlock(fh)
 
@@ -346,7 +397,10 @@ def prune(*, days: int = 30) -> int:
     if not directory.is_dir():
         return 0
     for path in directory.glob("*.json"):
-        row = _read(path)
+        try:
+            row = _read(path)
+        except SERDE.SerdeError:  # noqa: swallow（坏行不删：prune 只清已确认/已死的旧行，坏行留现场）
+            continue
         if str(row.get("state") or "") not in {ACKED, DEAD}:
             continue
         if float(row.get("created_ts") or 0) > cutoff:

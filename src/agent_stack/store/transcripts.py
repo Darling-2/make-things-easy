@@ -26,12 +26,31 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.contracts import serde as SERDE
 from agent_stack.core.hash import sha256_file
 from agent_stack.ports import filelock as FILELOCK
 
 MAX_TEXT = 64 * 1024
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_CAPTURE_FILES = 100
+#: 记录类型标记（第九批 serde 逐面迁移）：每行转录带
+#: ``_record_type``，旧行无标记兼容读但同样过校验。转录是审计
+#: 旁路、永不抛：坏行（坏 JSON/类型漂移）跳过但计数进
+#: corrupt_count，不静默当没发生，也不砖掉整槽其余轮次。
+TRANSCRIPT_RECORD = "transcript.v1"
+
+SERDE.register_record(TRANSCRIPT_RECORD, SERDE.field_validator(
+    str_fields=("at", "kind", "role", "driver", "model", "session_id",
+                "prompt", "output", "error", "note"),
+    int_fields=("rc", "input_tokens", "output_tokens"),
+    float_fields=("elapsed",),
+    bool_fields=("prompt_truncated", "output_truncated"),
+    dict_fields=("meta",),
+    list_fields=("files", "conversation", "skipped_files")))
+
+#: 最近一次 _rows 扫描跳过的坏行数（审计可见性，非状态）。
+corrupt_count = 0
+
 TRANSCRIPT_DIR = "transcripts"
 CAPTURE_DIR = "captures"
 
@@ -219,6 +238,7 @@ def record(root: Path | str, topic: str, key: str, *,
         entry["conversation"] = conv
     if skipped:
         entry["skipped_files"] = skipped
+    entry = SERDE.stamp_record(TRANSCRIPT_RECORD, entry)
     path = transcript_path(root, topic, key)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,7 +258,9 @@ def record(root: Path | str, topic: str, key: str, *,
 
 
 def _rows(path: Path) -> list[dict]:
+    global corrupt_count
     rows: list[dict] = []
+    corrupt_count = 0
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -248,10 +270,11 @@ def _rows(path: Path) -> list[dict]:
             continue
         try:
             row = json.loads(line)
-        except ValueError:  # noqa: swallow（写了一半的坏行跳过：同文件其余轮次照读）
+            SERDE.check_record(TRANSCRIPT_RECORD, row, where=str(path))
+        except ValueError:  # noqa: swallow（坏行跳过计数：同文件其余轮次照读）
+            corrupt_count += 1
             continue
-        if isinstance(row, dict):
-            rows.append(row)
+        rows.append(row)
     return rows
 
 

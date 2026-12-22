@@ -74,17 +74,22 @@ _ROSTER_KINDS = {"topic", "workstream"}
 #: 记录类型标记（第八批 serde 逐面迁移）：新写带 ``_record_type``，
 #: 旧格式无标记兼容读但同样过校验；坏 JSON/坏字段明确 SerdeError，
 #: 不再静默当空账（旧行为会把损坏 meta 当 legacy topic 并可能覆盖写）。
+FEATURE_RECORD = "feature.v1"
+FEATURES_RECORD = "feature_list.v1"
 TOPIC_RECORD = "topic.v1"
 WORKSTREAM_RECORD = "workstream.v1"
 WORKSTREAMS_RECORD = "workstreams.v1"
 
 
-def _dataclass_validator(cls, *, enum_fields=None, dict_fields=()):
+def _dataclass_validator(cls, *, enum_fields=None, dict_fields=(),
+                         int_or_dict_fields=()):
     """按契约字段注解生成校验器：str/int/float/bool/dict/list 字段
     出现时类型必须对；注解为契约类（如 Topic.tag）按 dict 查。"""
     buckets = {"str": [], "int": [], "float": [], "bool": [],
                "dict": list(dict_fields), "list": []}
     for f in dc_fields(cls):
+        if f.name in int_or_dict_fields:
+            continue
         ann = str(f.type)
         for kind in buckets:
             if ann == kind or ann.startswith(kind + "["):
@@ -96,13 +101,18 @@ def _dataclass_validator(cls, *, enum_fields=None, dict_fields=()):
         str_fields=buckets["str"], int_fields=buckets["int"],
         float_fields=buckets["float"], bool_fields=buckets["bool"],
         dict_fields=buckets["dict"], list_fields=buckets["list"],
-        enum_fields=enum_fields)
+        int_or_dict_fields=int_or_dict_fields, enum_fields=enum_fields)
 
 
+# phase/state 值集含历史遗留值（executing/done 是旧账本真实形状，
+# set_phase 历史上接受自由字符串）：校验防形状漂移，不砖旧账。
 SERDE.register_record(TOPIC_RECORD, _dataclass_validator(
-    Topic, enum_fields={"phase": {x.value for x in TopicPhase} | {""}}))
+    Topic, enum_fields={"phase": {x.value for x in TopicPhase}
+                        | {"", "executing"}}))
 SERDE.register_record(WORKSTREAM_RECORD, _dataclass_validator(
-    Workstream, enum_fields={"state": {x.value for x in WorkstreamState}}))
+    Workstream, int_or_dict_fields=("rounds",),
+    enum_fields={"state": {x.value for x in WorkstreamState}
+                 | {"done", "failed"}}))
 
 
 def _validate_workstreams_file(d: dict) -> None:
@@ -115,6 +125,28 @@ def _validate_workstreams_file(d: dict) -> None:
 
 
 SERDE.register_record(WORKSTREAMS_RECORD, _validate_workstreams_file)
+
+# 功能账本（第九批）：行 status 值集钉死；坏账明确报错，不再静默
+# 当空账本重建（旧行为会把已 passing 的事实整表抹掉重跑）。
+SERDE.register_record(FEATURE_RECORD, SERDE.field_validator(
+    str_fields=("id", "part", "goal", "evidence", "model", "updated_at"),
+    int_fields=("rounds",),
+    list_fields=("verify_commands", "requirement_ids"),
+    enum_fields={"status": {"passing", "failing", "blocked",
+                            "cancelled"}}))
+
+
+def _validate_features_file(d: dict) -> None:
+    SERDE.field_validator(int_fields=("version",),
+                          str_fields=("updated_at",))(d)
+    rows = d.get("features", [])
+    if not isinstance(rows, list):
+        raise ValueError(f"字段 features 不是 list：{rows!r}")
+    for i, row in enumerate(rows):
+        SERDE.check_record(FEATURE_RECORD, row, where=f"features[{i}]")
+
+
+SERDE.register_record(FEATURES_RECORD, _validate_features_file)
 
 
 class StoreConflictError(RuntimeError):
@@ -496,20 +528,24 @@ class TopicStore:
 
     # ── 功能账本（v6.24）────────────────────────────────────
     def load_feature_list(self, name: str) -> dict:
-        """读 feature-list.json；坏文件/不存在返回空账本，不抛。"""
-        d = self._read(self.dir(name) / FEATURES_FILE, {})
-        if not isinstance(d, dict) or not isinstance(d.get("features"), list):
-            return {"version": 1, "features": []}
+        """读 feature-list.json；不存在返回空账本，坏文件 SerdeError
+        （第九批：不再静默当空账——那会抹掉已 passing 的事实）。"""
+        d = self._read(self.dir(name) / FEATURES_FILE,
+                       {"version": 1, "features": []}, FEATURES_RECORD)
+        d.setdefault("version", 1)
+        d.setdefault("features", [])
         return d
 
     def save_feature_list(self, name: str, data: dict) -> None:
         """整表替换功能账本（调用方已把状态同步成事实）。"""
         with self._locked(self.dir(name) / FEATURES_FILE,
-                          {"version": 1, "features": []}) as d:
+                          {"version": 1, "features": []},
+                          FEATURES_RECORD) as d:
             d.clear()
             d.update(data if isinstance(data, dict) else {})
             d["version"] = 1
-            d.setdefault("features", [])
+            d["features"] = [SERDE.stamp_record(FEATURE_RECORD, row)
+                             for row in d.get("features") or []]
             d["updated_at"] = now()
 
     def update_workstream(self, name: str, ws_id: str, **fields) -> Workstream | None:

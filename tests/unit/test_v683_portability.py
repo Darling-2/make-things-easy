@@ -995,6 +995,140 @@ def test_smoke_opt_in(tmp: Path) -> None:
           rendered)
 
 
+def test_export_import_device_migration(tmp: Path) -> None:
+    from agent_stack.apps import bootstrap as BS
+
+    def _down(req, timeout):
+        raise OSError("gateway down")
+
+    # 源设备：agents.json（含明文密钥字段 + 家目录路径）、
+    # agents.d manifest、secrets.env（含假密钥值）
+    src = tmp / "src-device"
+    (src / "config" / "agents.d").mkdir(parents=True)
+    (src / "config" / "private").mkdir(parents=True)
+    fake_secret = "sk-fake-export-secret-12345"
+    (src / "config" / "agents.json").write_text(json.dumps({
+        "schema_version": 1, "default": "codex",
+        "drivers": {
+            "codex": {"type": "cli", "command": "codex"},
+            "api-x": {"type": "api", "provider": "magpie",
+                      "model": "m", "api_key": fake_secret}},
+        "mcp_servers": {"fs": {
+            "enabled": True, "command": "npx",
+            "env": {"FS_TOKEN": fake_secret,
+                    "SAFE_REF": "${MY_TOKEN}"},
+            "cwd": str(Path.home() / "work")}},
+        "fallbacks": [],
+    }), encoding="utf-8")
+    (src / "config" / "agents.d" / "myagent.json").write_text(
+        json.dumps({"commands": ["myagent"],
+                    "argv_template": ["myagent", "run", "{prompt}"],
+                    "capabilities": ["code"]}), encoding="utf-8")
+    (src / "config" / "private" / "secrets.env").write_text(
+        f"MAGPIE_KEY={fake_secret}\nMY_OWN_KEY={fake_secret}\n",
+        encoding="utf-8")
+
+    bundle_path = tmp / "bundle.json"
+    preview = BS.run(root=src, check=True, export=bundle_path,
+                     which=lambda c: "/usr/bin/codex" if c == "codex"
+                     else None, opener=_down)
+    check("export --check 只预演",
+          not bundle_path.exists()
+          and any(a["action"] == "would_export"
+                  for a in preview["actions"]))
+    result = BS.run(root=src, export=bundle_path,
+                    which=lambda c: "/usr/bin/codex" if c == "codex"
+                    else None, opener=_down)
+    text = bundle_path.read_text(encoding="utf-8")
+    bundle = json.loads(text)
+    check("导出包形状", bundle["export_version"] == BS.EXPORT_VERSION
+          and bundle["exported_at"]
+          and bundle["source_platform"]["os"]
+          and bundle["agents_config"]["default"] == "codex"
+          and "myagent.json" in bundle["agent_manifests"]
+          and bundle["secret_keys"] == ["MAGPIE_KEY", "MY_OWN_KEY"]
+          and any(a["name"] == "codex"
+                  for a in bundle["capability"]["agents"]))
+    check("导出不含密钥值", fake_secret not in text
+          and bundle["agents_config"]["drivers"]["api-x"]["api_key"]
+          == ""
+          and result["export"]["redactions"])
+    check("导出路径脱敏", str(Path.home()) not in text
+          and "~/work" in text)
+    check("导出明说密钥重填",
+          any("不含密钥值" in w for w in result["warnings"]))
+
+    # 新设备导入：落盘 + secrets 只补键 + 能力对比缺失点名
+    dst = tmp / "dst-device"
+    dst.mkdir()
+    imported = BS.run(root=dst, import_bundle=bundle_path,
+                      which=lambda c: None, opener=_down)
+    check("导入落盘",
+          json.loads((dst / "config" / "agents.json")
+                     .read_text(encoding="utf-8"))["default"] == "codex"
+          and (dst / "config" / "agents.d" / "myagent.json").is_file()
+          and imported["bundle_import"]["skipped_conflicts"] == [])
+    dst_secrets = (dst / "config" / "private" / "secrets.env") \
+        .read_text(encoding="utf-8")
+    check("导入 secrets 只补空键",
+          "MY_OWN_KEY=\n" in dst_secrets
+          and fake_secret not in dst_secrets)
+    compare = imported["bundle_import"]["capability_compare"]
+    check("能力对比缺失点名 + fallback 建议",
+          "codex" in compare["missing_agents"]
+          and any("codex" in s for s in compare["suggestions"]),
+          str(compare))
+
+    # 再导入：冲突逐项跳过不覆盖；--force 备份后覆盖
+    (dst / "config" / "agents.json").write_text(
+        '{"default": "mine"}', encoding="utf-8")
+    again = BS.run(root=dst, import_bundle=bundle_path,
+                   which=lambda c: None, opener=_down)
+    check("导入冲突跳过不覆盖",
+          json.loads((dst / "config" / "agents.json")
+                     .read_text(encoding="utf-8"))["default"] == "mine"
+          and "config/agents.json"
+          in again["bundle_import"]["skipped_conflicts"])
+    forced = BS.run(root=dst, import_bundle=bundle_path, force=True,
+                    which=lambda c: None, opener=_down)
+    check("导入 --force 备份后覆盖",
+          json.loads((dst / "config" / "agents.json")
+                     .read_text(encoding="utf-8"))["default"] == "codex"
+          and list((dst / "config").glob("agents.json.bak-*"))
+          and forced["bundle_import"]["skipped_conflicts"] == [])
+
+    # --check 导入只预演
+    dst2 = tmp / "dst2"
+    dst2.mkdir()
+    BS.run(root=dst2, check=True, import_bundle=bundle_path,
+           which=lambda c: None, opener=_down)
+    check("import --check 不写",
+          not (dst2 / "config" / "agents.json").exists())
+
+    # 未来版本 / 坏 JSON / 缺字段 fail-closed 点名
+    for bad, needle in (
+            ({**bundle, "export_version": 99}, "99"),
+            ({k: v for k, v in bundle.items()
+              if k != "export_version"}, "export_version"),
+            ({k: v for k, v in bundle.items()
+              if k != "agents_config"}, "agents_config")):
+        bad_path = tmp / "bad.json"
+        bad_path.write_text(json.dumps(bad), encoding="utf-8")
+        try:
+            BS.run(root=dst2, import_bundle=bad_path,
+                   which=lambda c: None, opener=_down)
+            check(f"坏迁移包应拒绝 {needle}", False)
+        except ValueError as exc:
+            check(f"坏迁移包拒绝点名 {needle}", needle in str(exc))
+    bad_path.write_text("{not json", encoding="utf-8")
+    try:
+        BS.run(root=dst2, import_bundle=bad_path,
+               which=lambda c: None, opener=_down)
+        check("坏 JSON 应拒绝", False)
+    except ValueError as exc:
+        check("坏 JSON 拒绝点名", "JSON" in str(exc))
+
+
 def main() -> int:
     test_manifests()
     print("  ✓ manifest 清单/覆盖/用户文件/校验")
@@ -1039,6 +1173,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         test_smoke_opt_in(Path(td))
     print("  ✓ 冒烟 opt-in（假 CLI 三态/假网关/默认不跑/留证）")
+    with tempfile.TemporaryDirectory() as td:
+        test_export_import_device_migration(Path(td))
+    print("  ✓ 设备迁移导出/导入（脱敏/冲突跳过/能力对比）")
     print("全部通过")
     return 0
 

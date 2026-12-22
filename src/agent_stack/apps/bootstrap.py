@@ -19,14 +19,23 @@
 schema 版本（备份后写、幂等）；``--import-mcp <path>`` 把生态
 标准 .mcp.json 的 server 声明合并进来，一律 disabled 待人工
 启用——导入外部代码声明不等于授权运行它。
+
+设备迁移：``--export <path>`` 把可移植配置（agents.json、
+config/agents.d/、secrets.env 键名清单、能力矩阵摘要）打包
+单个 JSON；密钥**值**绝不导出、绝对路径脱敏、不含
+topics/life 运行数据（那是数据迁移，不在本面）。新设备
+``--import <path>`` 落盘（已有文件不覆盖、冲突逐项跳过，
+``--force`` 先备份再覆盖）、secrets 只补空键、导入后与本机
+能力矩阵对比点名缺失 agent。
 """
 from __future__ import annotations
 
 import copy
 import json
 import os
+import platform
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
@@ -322,6 +331,238 @@ def merge_mcp_import(cfg: dict, decls: dict) -> tuple[dict, list, list]:
     return new, imported, skipped
 
 
+#: 设备迁移包版本（与 agents schema_version 独立演进）。
+EXPORT_VERSION = 1
+
+#: 导出时按字段名判定明文密钥（api_key_env 是键**名**不是值，
+#: 不在此列；env/headers 里的同类字段名同样适用）。
+_SECRET_FIELD_RE = re.compile(
+    r"^(api[_-]?key|access[_-]?token|refresh[_-]?token|token|"
+    r"secret|password|passwd|authorization|credential)s?$", re.I)
+
+
+def _secret_key_names(text: str) -> list[str]:
+    """secrets.env 文本 → 键名清单（只取名字，值永不离开本机）。"""
+    keys: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        key = s.split("=", 1)[0].strip()
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _sanitize_export(obj, *, base: Path, path: str,
+                     redactions: list[str]):
+    """导出脱敏（递归纯函数）：明文密钥值抹掉、绝对路径脱敏。
+
+    - 字段名像密钥（api_key/token/secret/password/authorization
+      等）且值不是 ``${VAR}`` 引用的，值替换为空串并点名记录；
+      值像已知密钥前缀（sk-/ghp_ 等）的同样抹掉；
+    - 字符串里的配置根绝对路径 → ``<config-root>``，家目录
+      → ``~``，导出包不带用户名/机器路径。
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            child = f"{path}.{key}" if path else str(key)
+            if isinstance(value, str) and value \
+                    and not _VAR_REF_RE.search(value) \
+                    and (_SECRET_FIELD_RE.match(str(key))
+                         or _SECRET_VALUE_RE.search(value)):
+                redactions.append(child)
+                out[key] = ""
+            else:
+                out[key] = _sanitize_export(
+                    value, base=base, path=child,
+                    redactions=redactions)
+        return out
+    if isinstance(obj, list):
+        return [_sanitize_export(v, base=base, path=f"{path}[]",
+                                 redactions=redactions)
+                for v in obj]
+    if isinstance(obj, str):
+        text = obj
+        for raw, token in ((str(base), "<config-root>"),
+                           (str(Path.home()), "~")):
+            if raw and raw != "/":
+                text = text.replace(raw, token)
+        return text
+    return obj
+
+
+def _capability_summary(matrix: dict) -> dict:
+    """能力矩阵摘要（只留名字/能力/活状态，不留路径与密钥状态）。"""
+    plat = matrix.get("platform") or {}
+    return {
+        "platform": {k: plat.get(k) for k in
+                     ("os", "arch", "python") if plat.get(k)},
+        "agents": [{"name": str(a.get("name") or ""),
+                    "capabilities": list(a.get("capabilities") or [])}
+                   for a in matrix.get("agents") or []
+                   if a.get("name")],
+        "gateways": [{"gateway": str(g.get("gateway") or ""),
+                      "ok": bool(g.get("ok")),
+                      "models": list(g.get("models") or [])}
+                     for g in matrix.get("gateways") or []
+                     if g.get("gateway")],
+    }
+
+
+def build_export(base: Path, matrix: dict) -> tuple[dict, list[str]]:
+    """组装设备迁移包（读配置根，不写）。返回 (包, 脱敏点名)。
+
+    agents.json 不存在 = 还没 bootstrap 过，拒绝导出空包误导
+    新设备；agents.d/ 坏 JSON 点名拒绝，不导出一半。
+    """
+    agents_path = base / "config" / "agents.json"
+    if not agents_path.is_file():
+        raise ValueError(
+            f"无 {agents_path} 可导出：先跑 bootstrap 生成配置再迁移")
+    try:
+        agents_cfg = json.loads(agents_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"agents.json 不可解析，拒绝导出：{exc}") from exc
+    if not isinstance(agents_cfg, dict):
+        raise ValueError("agents.json 顶层必须是对象，拒绝导出")
+    manifests: dict[str, dict] = {}
+    agents_d = base / "config" / "agents.d"
+    if agents_d.is_dir():
+        for path in sorted(agents_d.glob("*.json")):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"config/agents.d/{path.name} 不可解析，"
+                    f"拒绝导出：{exc}") from exc
+            if not isinstance(doc, dict):
+                raise ValueError(
+                    f"config/agents.d/{path.name} 顶层必须是对象，"
+                    "拒绝导出")
+            manifests[path.name] = doc
+    secrets_path = base / "config" / "private" / "secrets.env"
+    try:
+        secret_keys = _secret_key_names(
+            secrets_path.read_text(encoding="utf-8"))
+    except OSError:  # noqa: swallow（无 secrets.env=键清单为空，导入时只补模板键）
+        secret_keys = []
+    redactions: list[str] = []
+    bundle = {
+        "export_version": EXPORT_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "source_platform": {
+            "os": platform.system(), "arch": platform.machine(),
+            "python": platform.python_version()},
+        "agents_config": _sanitize_export(
+            agents_cfg, base=base, path="agents_config",
+            redactions=redactions),
+        "agent_manifests": _sanitize_export(
+            manifests, base=base, path="agent_manifests",
+            redactions=redactions),
+        "secret_keys": secret_keys,
+        "capability": _capability_summary(matrix),
+        "_note": "密钥值未导出（secret_keys 只有键名）；新设备导入后"
+                 "在 config/private/secrets.env 重填。"
+                 "不含 topics/life 运行数据。",
+    }
+    return bundle, redactions
+
+
+def parse_export(text: str) -> dict:
+    """迁移包文本 → 校验后的包。坏 JSON/缺字段/未来版本点名拒绝。"""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"导入文件不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("导入文件顶层必须是对象（bootstrap --export "
+                         "生成的迁移包）")
+    version = data.get("export_version")
+    if version is None:
+        raise ValueError("导入文件缺 export_version：不是 bootstrap "
+                         "迁移包，拒绝猜测格式")
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or version < 1:
+        raise ValueError(f"export_version 非法：{version!r}"
+                         f"（应为正整数，当前 {EXPORT_VERSION}）")
+    if version > EXPORT_VERSION:
+        raise ValueError(
+            f"export_version={version} 高于本版支持的 "
+            f"{EXPORT_VERSION}：拒绝降级导入，请升级 agent-stack")
+    if not isinstance(data.get("agents_config"), dict):
+        raise ValueError("导入文件缺 agents_config 对象")
+    manifests = data.get("agent_manifests") or {}
+    if not isinstance(manifests, dict) or not all(
+            isinstance(v, dict) and k.endswith(".json")
+            and "/" not in k and "\\" not in k
+            for k, v in manifests.items()):
+        raise ValueError("导入文件 agent_manifests 应为 "
+                         "{文件名.json: 对象}（不许路径穿越）")
+    secret_keys = data.get("secret_keys") or []
+    if not isinstance(secret_keys, list) or not all(
+            isinstance(k, str) and re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*", k) for k in secret_keys):
+        raise ValueError("导入文件 secret_keys 应为键名清单"
+                         "（合法环境变量名，不含值）")
+    schema = data["agents_config"].get("schema_version")
+    if isinstance(schema, int) and not isinstance(schema, bool) \
+            and schema > AGENTS_SCHEMA_VERSION:
+        raise ValueError(
+            f"导入的 agents_config schema_version={schema} 高于本版"
+            f"支持的 {AGENTS_SCHEMA_VERSION}，拒绝导入")
+    return data
+
+
+def compare_capability(bundle: dict, matrix: dict) -> dict:
+    """导出时声明 vs 本机能力：缺失 agent/网关点名 + fallback 建议。"""
+    declared = [str(a.get("name") or "")
+                for a in (bundle.get("capability") or {})
+                .get("agents") or [] if a.get("name")]
+    if not declared:
+        drivers = (bundle.get("agents_config") or {}).get("drivers")
+        if isinstance(drivers, dict):
+            declared = sorted(
+                name for name, entry in drivers.items()
+                if isinstance(entry, dict)
+                and entry.get("type") == "cli" and name != "cli")
+    local_agents = sorted(str(a.get("name") or "")
+                          for a in matrix.get("agents") or []
+                          if a.get("name"))
+    missing_agents = [n for n in declared if n not in local_agents]
+    declared_gw = [str(g.get("gateway") or "")
+                   for g in (bundle.get("capability") or {})
+                   .get("gateways") or [] if g.get("ok")]
+    local_live = sorted(str(g.get("gateway") or "")
+                        for g in matrix.get("gateways") or []
+                        if g.get("ok"))
+    missing_gateways = [n for n in declared_gw if n not in local_live]
+    suggestions: list[str] = []
+    for name in missing_agents:
+        if local_agents:
+            suggestions.append(
+                f"agent {name} 本机未发现：装它，或在 agents.json "
+                f"fallbacks 里加本机已有的 {local_agents} 显式降级")
+        elif local_live:
+            suggestions.append(
+                f"agent {name} 本机未发现且无本地 CLI：可先用活网关 "
+                f"{local_live} 的 api 驱动，或装该 CLI")
+        else:
+            suggestions.append(
+                f"agent {name} 本机未发现且无任何后端：先装 CLI "
+                "agent 或起 magpie/LiteLLM/Ollama")
+    for name in missing_gateways:
+        suggestions.append(
+            f"网关 {name} 导出时活着、本机未响应：起该网关并在 "
+            "secrets.env 重填其密钥，或改 default 到本机可用后端")
+    return {"declared_agents": declared,
+            "local_agents": local_agents,
+            "missing_agents": missing_agents,
+            "missing_gateways": missing_gateways,
+            "suggestions": suggestions}
+
+
 def template_secret_keys(root: Path) -> list[str]:
     """模板键清单：只给新用户真正需要的网关/看板键。
 
@@ -365,6 +606,7 @@ def _chmod_quiet(path: Path, mode: int) -> None:
 
 def run(*, root=None, check: bool = False, force: bool = False,
         upgrade: bool = False, import_mcp=None,
+        export=None, import_bundle=None,
         which=None, opener=None, environ=None,
         timeout: float = 2.0, smoke: bool = False,
         smoke_timeout: float = 60.0, smoke_out=None) -> dict:
@@ -372,12 +614,20 @@ def run(*, root=None, check: bool = False, force: bool = False,
 
     ``upgrade`` 迁移现有 agents.json 到当前 schema；``import_mcp``
     是 .mcp.json 路径，声明合并为 disabled。两者可同用（一次
-    备份一次写）；与 ``force``（整份重生成）互斥。坏输入抛
-    ValueError 点名，不写一半。
+    备份一次写）；与 ``force``（整份重生成）互斥。``export`` 把
+    可移植配置打包到路径（只读，不改配置）；``import_bundle``
+    在新设备落盘迁移包（已有文件不覆盖，``force`` 先备份再
+    覆盖）。坏输入抛 ValueError 点名，不写一半。
     """
-    if force and (upgrade or import_mcp):
-        raise ValueError("--force 与 --upgrade/--import-mcp 互斥"
-                         "（重生成会冲掉迁移/导入结果）")
+    if force and (upgrade or import_mcp or export):
+        raise ValueError("--force 与 --upgrade/--import-mcp/--export "
+                         "互斥（重生成会冲掉迁移/导入结果，导出是只读）")
+    if export and (upgrade or import_mcp or import_bundle):
+        raise ValueError("--export 与 --upgrade/--import-mcp/--import "
+                         "互斥（先完成迁移/导入，再单独导出）")
+    if import_bundle and (upgrade or import_mcp):
+        raise ValueError("--import 与 --upgrade/--import-mcp 互斥"
+                         "（导入落盘后再单独迁移/合并）")
     base, mode = _root(root, environ)
     # 传原始 root 而非解析后的 base：discovery 自行解析，形态标注
     # 与 bootstrap 一致（传 base 会被误标 explicit）。
@@ -389,6 +639,22 @@ def run(*, root=None, check: bool = False, force: bool = False,
                               environ=environ,
                               smoke=smoke or bool(smoke_out),
                               smoke_timeout=smoke_timeout)
+    # 导出/导入先完整校验再动任何文件：坏包不写一半。
+    export_bundle: dict = {}
+    export_redactions: list[str] = []
+    import_data: dict = {}
+    capability_compare: dict = {}
+    if export:
+        export_bundle, export_redactions = build_export(base, matrix)
+    if import_bundle:
+        import_path = Path(import_bundle).expanduser()
+        try:
+            import_text = import_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"--import 读不到 {import_path}：{exc}") \
+                from exc
+        import_data = parse_export(import_text)
+        capability_compare = compare_capability(import_data, matrix)
     actions: list[dict] = materialize_resources(base, check=check)
 
     # ── agents.json：存在绝不覆盖，--force 先备份；
@@ -398,7 +664,69 @@ def run(*, root=None, check: bool = False, force: bool = False,
     upgrade_changes: list[str] = []
     mcp_import: dict = {}
     import_warnings: list[str] = []
-    if upgrade or import_mcp:
+    bundle_import: dict = {}
+    if export:
+        # 导出只读：不生成/不改本机配置，只落迁移包文件本身。
+        agents_config = export_bundle["agents_config"]
+        export_path = Path(export).expanduser()
+        detail = (f"export_version={EXPORT_VERSION}，agents.json + "
+                  f"agents.d {len(export_bundle['agent_manifests'])} 份"
+                  f" + 密钥键名 {export_bundle['secret_keys']}"
+                  "（密钥值未导出，新设备重填）"
+                  + (f"；明文密钥已抹掉 {export_redactions}"
+                     if export_redactions else ""))
+        if check:
+            actions.append({"path": str(export_path),
+                            "action": "would_export",
+                            "detail": detail})
+        else:
+            export_path.parent.mkdir(parents=True, exist_ok=True)
+            export_path.write_text(
+                json.dumps(export_bundle, ensure_ascii=False,
+                           indent=2) + "\n", encoding="utf-8")
+            actions.append({"path": str(export_path),
+                            "action": "exported", "detail": detail})
+    elif import_bundle:
+        agents_config = import_data["agents_config"]
+        targets = [(agents_path, import_data["agents_config"])]
+        for name in sorted(import_data.get("agent_manifests") or {}):
+            targets.append((base / "config" / "agents.d" / name,
+                            import_data["agent_manifests"][name]))
+        written, skipped_conflicts = [], []
+        for target, doc in targets:
+            rel = str(target.relative_to(base))
+            if target.is_file() and not force:
+                skipped_conflicts.append(rel)
+                actions.append({
+                    "path": str(target), "action": "skipped_conflict",
+                    "detail": "已有文件不覆盖（--force 先备份再覆盖）"})
+                continue
+            if check:
+                actions.append({
+                    "path": str(target),
+                    "action": ("would_backup_and_write"
+                               if target.is_file() else "would_create"),
+                    "detail": "导入迁移包"})
+                written.append(rel)
+                continue
+            detail = "导入迁移包"
+            if target.is_file():
+                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                backup = target.with_name(f"{target.name}.bak-{stamp}")
+                backup.write_bytes(target.read_bytes())
+                detail += f"；旧文件备份 {backup.name}"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+            written.append(rel)
+            actions.append({"path": str(target), "action": "written",
+                            "detail": detail})
+        bundle_import = {"source": str(import_bundle),
+                         "written": written,
+                         "skipped_conflicts": skipped_conflicts,
+                         "capability_compare": capability_compare}
+    elif upgrade or import_mcp:
         if agents_path.is_file():
             try:
                 existing_cfg = json.loads(
@@ -498,29 +826,34 @@ def run(*, root=None, check: bool = False, force: bool = False,
         actions.append({"path": str(agents_path), "action": "written",
                         "detail": detail})
 
-    # ── secrets.env：只增不删 ──
+    # ── secrets.env：只增不删（导出只读，跳过）──
     secrets_path = base / "config" / "private" / "secrets.env"
-    try:
-        existing = secrets_path.read_text(encoding="utf-8")
-    except OSError:  # noqa: swallow（不存在=新建，读失败按空处理并在动作里标注）
-        existing = ""
-    merged, added = merge_secrets(existing, template_secret_keys(base))
-    if check:
-        actions.append({"path": str(secrets_path),
-                        "action": "would_merge" if added else "exists",
-                        "detail": (f"将追加键 {added}" if added
-                                   else "模板键齐全，不动")})
-    elif added or not secrets_path.is_file():
-        secrets_path.parent.mkdir(parents=True, exist_ok=True)
-        _chmod_quiet(secrets_path.parent, 0o700)
-        secrets_path.write_text(merged, encoding="utf-8")
-        _chmod_quiet(secrets_path, 0o600)
-        actions.append({"path": str(secrets_path),
-                        "action": "merged" if existing else "created",
-                        "detail": f"追加键 {added}（已有键未动）"})
-    else:
-        actions.append({"path": str(secrets_path), "action": "exists",
-                        "detail": "模板键齐全，不动"})
+    if not export:
+        try:
+            existing = secrets_path.read_text(encoding="utf-8")
+        except OSError:  # noqa: swallow（不存在=新建，读失败按空处理并在动作里标注）
+            existing = ""
+        secret_keys = template_secret_keys(base)
+        for key in import_data.get("secret_keys") or []:
+            if key not in secret_keys:
+                secret_keys.append(key)
+        merged, added = merge_secrets(existing, secret_keys)
+        if check:
+            actions.append({"path": str(secrets_path),
+                            "action": "would_merge" if added else "exists",
+                            "detail": (f"将追加键 {added}" if added
+                                       else "模板键齐全，不动")})
+        elif added or not secrets_path.is_file():
+            secrets_path.parent.mkdir(parents=True, exist_ok=True)
+            _chmod_quiet(secrets_path.parent, 0o700)
+            secrets_path.write_text(merged, encoding="utf-8")
+            _chmod_quiet(secrets_path, 0o600)
+            actions.append({"path": str(secrets_path),
+                            "action": "merged" if existing else "created",
+                            "detail": f"追加键 {added}（已有键未动）"})
+        else:
+            actions.append({"path": str(secrets_path), "action": "exists",
+                            "detail": "模板键齐全，不动"})
 
     live = [g["gateway"] for g in matrix.get("gateways") or []
             if g.get("ok")]
@@ -551,6 +884,26 @@ def run(*, root=None, check: bool = False, force: bool = False,
             actions.append({"path": written, "action": "smoke_out",
                             "detail": "冒烟留证 JSON（无密钥/完整输出）"})
     warnings = list(import_warnings)
+    if export:
+        warnings.append(
+            "迁移包不含密钥值：新设备 --import 后在 "
+            "config/private/secrets.env 按键名重填；"
+            "不含 topics/life 运行数据")
+        if export_redactions:
+            warnings.append(
+                f"导出已抹掉明文密钥字段 {export_redactions}："
+                "改成 ${VAR} 引用 + secrets.env 是正道")
+    if bundle_import:
+        warnings.extend(capability_compare.get("suggestions") or [])
+        if bundle_import["skipped_conflicts"]:
+            warnings.append(
+                "导入冲突跳过（已有文件未覆盖）："
+                f"{bundle_import['skipped_conflicts']}；"
+                "确认要覆盖加 --force（先备份）")
+        if import_data.get("secret_keys"):
+            warnings.append(
+                f"secrets.env 已按导出键名补空键 "
+                f"{import_data['secret_keys']}：逐个重填密钥值")
     if mcp_import.get("imported"):
         warnings.append(
             f"导入的 MCP server {mcp_import['imported']} 均为 "
@@ -565,6 +918,11 @@ def run(*, root=None, check: bool = False, force: bool = False,
             "check": bool(check),
             "upgrade_changes": upgrade_changes,
             "mcp_import": mcp_import,
+            "export": ({"path": str(export),
+                        "redactions": export_redactions,
+                        "secret_keys": export_bundle.get("secret_keys")
+                        or []} if export else {}),
+            "bundle_import": bundle_import,
             "matrix": matrix, "actions": actions,
             "agents_config": agents_config,
             "has_backend": has_backend, "warnings": warnings,
@@ -605,6 +963,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--import-mcp", default="", metavar="PATH",
                         help="导入生态 .mcp.json 的 server 声明"
                              "（一律 disabled，同名跳过不覆盖）")
+    parser.add_argument("--export", default="", metavar="PATH",
+                        help="导出设备迁移包到 PATH（agents.json + "
+                             "agents.d + 密钥键名 + 能力摘要；"
+                             "密钥值绝不导出）")
+    parser.add_argument("--import", dest="import_bundle", default="",
+                        metavar="PATH",
+                        help="导入设备迁移包（已有文件不覆盖、冲突"
+                             "跳过，--force 先备份再覆盖；secrets "
+                             "只补空键，导入后对比本机能力）")
     parser.add_argument("--smoke", action="store_true",
                         help="opt-in 真机冒烟（转发 discovery：CLI 模板"
                              "最小提示 + 活网关最小 chat + MCP 数工具；"
@@ -623,6 +990,8 @@ def main(argv: list[str] | None = None) -> int:
         result = run(root=args.root or None, check=args.check,
                      force=args.force, upgrade=args.upgrade,
                      import_mcp=args.import_mcp or None,
+                     export=args.export or None,
+                     import_bundle=args.import_bundle or None,
                      smoke=args.smoke,
                      smoke_timeout=args.smoke_timeout,
                      smoke_out=args.smoke_out or None)

@@ -20,6 +20,7 @@
 - 供给定义收口：api 驱动条目支持 `provider` 引用预设（magpie/litellm/ollama/openrouter），endpoint/api_key_env 运行时从预设补、显式字段优先、未知 provider fail-closed；bootstrap 生成的网关驱动改 provider 形态不再硬编码 endpoint；api/http 驱动密钥与主路同源（环境 → secrets.env → stack.env，此前只读环境变量）；空 model 不发请求，错误给出可选模型获取方式。
 - 真机冒烟工具：`discovery --smoke`（bootstrap `--smoke` 转发）opt-in 留证——已发现 CLI agent 用 manifest 模板跑最小提示（临时空目录、超时杀进程组、不重试）、活网关最小 chat、已启用 MCP 数工具，结果进矩阵 smoke 分区，`--smoke-out` 存无密钥/无完整输出的留证 JSON；默认绝不跑（费 token/起进程），未开启如实标 skipped。
 - 真 MCP server 实连留证：官方 @modelcontextprotocol/server-filesystem（npx）discover 18 工具 + list_directory 调用成功；实连暴露 env 白名单剥掉代理变量会让生态 server 在代理后全灭，白名单补 HTTP(S)_PROXY/CA 等出网必需项。
+- 设备迁移：`bootstrap --export/--import` 单文件迁移包（export_version=1）——agents.json + agents.d/ + secrets 键名清单 + 能力摘要；密钥值绝不导出（明文密钥字段抹掉点名）、路径脱敏；导入冲突跳过不覆盖（--force 先备份）、secrets 只补空键、导入后能力对比缺失点名给 fallback 建议；未来版本 fail-closed。不含 topics/life 数据。
 - 未证明：内置 CLI 模板未逐家真机验证（codex 模板已真机启动、后端在此 VM 超时）；真网关实连待真机冒烟。
 
 ## [6.80.1] — 2026-12-21

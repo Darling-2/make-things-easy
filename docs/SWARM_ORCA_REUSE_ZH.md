@@ -58,6 +58,7 @@
 | 测试替身 | fake executor 散布 | Agents SDK ScriptedModel | scripted driver（脚本回复+调用记录） | 本批落地 |
 | Guardrails | **缺失**（grep guardrail 零命中） | Agents SDK tripwire（并行、熔断） | agents/guardrails.py，预筛非边界，异常 fail-closed | 本批落地 |
 | Agent 间通信 | 文件队列+黑板，无权限矩阵、无群地址 | Agency Swarm flows；Orca 群地址 | gateways/message/flows.py 纯逻辑，默认拒绝未声明边 | 本批落地（queue 接线后续） |
+| Decision gate / escalation | needs-human 只有通知清单，无结构化选项/阻塞语义/线程 | Orca decision gate + escalation/question | flow/decision_gate.py：问题/选项/阻塞 unit/裁决人/超时三策略（hold 默认永不自动放行），can_advance 安全点谓词，ask/reply 线程，默认不镜像 needs-human | 第五批落地（quad_runner 咨询谓词接线后续） |
 | 交接 handoff | typed handoff 靠正则抠小节 | Agents SDK handoff-as-tool+input_filter；Orca worker_done 双 ID | 类型化交接+上下文裁剪，落权留控制面 | 后续批次 |
 | 结构化输出解析 | 四份 JSON 抽取器重复，model 版不跳字符串字面量（已知截断 bug 形状） | —（内部收敛） | 统一 core.jsonx，删三份重复 | 本批落地 |
 | Checker 面板 | 单 checker+跨家族盲审 | kyegomez 投票/辩论裁判/MoA | flow/checker_panel.py 纯逻辑，裁决权留程序侧 | 本批落地（接线后续） |
@@ -65,7 +66,7 @@
 | MCP client | 手写 stdio，协议停在 2024-11-05 | 官方 MCP SDK | 可选依赖隔离或跟进协议版本 | 其他线在做，不重复 |
 | 记忆与上下文 | 三层摄入+FTS5，无向量、无 tokenizer | Agents SDK Session 四方法 | sqlite3 Session 协议移植；tokenizer 可选适配 | 后续批次 |
 | 状态持久化 | 文件 JSON+CAS/epoch/outbox | LangGraph checkpoint+serde 白名单 | 审计：src 无 pickle/marshal/yaml.load/eval/exec，动态 import 均固定表；contracts/serde.py 类型白名单信封 + jsonio.read_json_typed 接线，未注册 tag 明确报错 | 第三批落地 |
-| 可观测 | 手写 OTel 形状翻译，无真管线 | Agents SDK span 树；OTel SDK | 可选依赖真管线，账本仍是事实源 | 后续批次 |
+| 可观测 | 手写 OTel 形状翻译，无真管线 | Agents SDK span 树；OTel SDK | apps/otel_pipeline.py：可选 extras `otel` 真管线（BatchSpanProcessor+OTLP/HTTP，惰性 import），endpoint 显式配置才发、缺 SDK 降级 JSONL 不变、失败有界重试不阻塞；span 类型 agent/generation/function/guardrail/handoff 映射账本/护栏/交接事件，账本仍是事实源 | 第五批落地（真 collector 未联调） |
 | 沙箱执行 | bwrap default-deny 本体 | smolagents AST 执行器；E2B | AST 执行器仅作无 bwrap 降级，标注非边界 | 已 vendoring（未接线，sandbox.py 其他分支在动） |
 | 模型供应 | 自研 policy/rateplan + external_gateway 只探测 | LiteLLM/magpie 聚合 | 外部进程接入，接通而非再写路由 | 其他线在做 |
 | A2A / agent card | **缺失**（零命中） | A2A 协议 | 描述符对外投影 | 后续批次 |

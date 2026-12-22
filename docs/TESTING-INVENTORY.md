@@ -4,7 +4,7 @@
 
 ## 规模
 
-- `tests/unit/`：**133 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**134 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
 - `tests/`：**74 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；

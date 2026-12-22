@@ -233,6 +233,11 @@ def _safe(name: str) -> str:
 class TopicStore:
     def __init__(self, root: Path | str | None = None):
         self._root = Path(root) if root else None
+        #: 最近一次 list() 隔离的坏 topic（name + 原因），与 quad
+        #: corrupt_units / delivery corrupt_rows 同口径：隔离但留
+        #: 清单，不静默吞、不砖全表（第十二批历史账本模拟抓到：
+        #: 一份坏 meta 此前让 list()/open_topics()/控制台全砖）。
+        self.corrupt_topics: list[dict] = []
 
     @property
     def root(self) -> Path:
@@ -444,10 +449,18 @@ class TopicStore:
             dirs = sorted(p for p in self.root.iterdir() if p.is_dir())
         except OSError:
             return out
+        self.corrupt_topics = []
         for p in dirs:
             if not (p / META_FILE).exists():
                 continue
-            t = self.load(p.name)
+            try:
+                t = self.load(p.name)
+            except (SERDE.SerdeError, OSError) as exc:
+                # 单个坏账隔离进清单，其余 topic 照常列出；load(name)
+                # 直读仍 fail-closed 报错，隔离只在批量扫描面。
+                self.corrupt_topics.append(
+                    {"name": p.name, "why": str(exc)})
+                continue
             if phase and t.phase != phase:
                 continue
             out.append(t)

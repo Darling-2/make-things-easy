@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（133 个，[A14] 会核对这张表）
+### 14.1 单测清单（134 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -308,6 +308,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_serde_outbox.py` | 审批包队列 typed 迁移/坏包隔离 |
 | `test_swarm_otel_console.py` | OTel hook 注册 dashboard 关闭路径 |
 | `test_swarm_token_count.py` | tokenizer 可选适配/字符当量口径 |
+| `test_swarm_legacy_ledger.py` | 历史账本旧形状兼容/坏账隔离 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |

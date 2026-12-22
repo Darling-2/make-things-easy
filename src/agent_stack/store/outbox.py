@@ -5,7 +5,44 @@ import json
 import os
 from pathlib import Path
 
+from agent_stack.contracts import serde as SERDE
 from agent_stack.store.topic import TopicStore, now
+
+# 记录类型标记（第十批 serde 逐面迁移）：审批包是安全面——旧口径坏
+# JSON 静默当空账，decide 能把一份损坏的包批成 approved，mark_executed
+# 会覆盖损坏证据。迁移后：新写带 ``_record_type``，旧格式无标记兼容
+# 读但同样过校验；坏账明确 SerdeError 且拒绝覆盖写；list 坏项隔离
+# 进 ``corrupt_items`` 清单（同 quad list 口径），不静默丢、不砖全表。
+# 只校验**信封**字段：``action`` 是任意外部动作 payload，内容不做
+# 形状假设，由 ``action_sha256`` 规范哈希绑定（改一字旧批准失效）；
+# ``manifest`` 条目钉死 path/sha256 两键（decide 复验靠它们）。
+OUTBOX_RECORD = "outbox_item.v1"
+
+_ENVELOPE = SERDE.field_validator(
+    str_fields=("id", "topic", "workstream", "reason", "action_sha256",
+                "prepared_at", "decided_at", "executed_at", "evidence"),
+    bool_fields=("executed",),
+    dict_fields=("action",),
+    list_fields=("manifest",),
+    enum_fields={"state": {"awaiting_approval", "approved", "rejected"},
+                 "kind": {"external_contact"}})
+
+
+def _validate_outbox_item(d: dict) -> None:
+    _ENVELOPE(d)
+    # 核心字段必填：截断成 {} 的包不许被 decide 批成 approved。
+    for key in ("id", "topic", "state"):
+        if not str(d.get(key) or ""):
+            raise ValueError(f"字段 {key} 缺失或为空")
+    for i, entry in enumerate(d.get("manifest") or []):
+        if not isinstance(entry, dict):
+            raise ValueError(f"manifest[{i}] 不是 object：{entry!r}")
+        for key in ("path", "sha256"):
+            if not isinstance(entry.get(key), str) or not entry[key]:
+                raise ValueError(f"manifest[{i}].{key} 缺失或不是 str")
+
+
+SERDE.register_record(OUTBOX_RECORD, _validate_outbox_item)
 
 
 def _needs_human_state():
@@ -25,6 +62,9 @@ def action_digest(action: dict) -> str:
 class Outbox:
     def __init__(self, store: TopicStore):
         self.store = store
+        #: 最近一次 list() 隔离的坏审批包路径（坏账不静默丢，
+        #: 上层可报告；同 QuadStore.corrupt_units 口径）。
+        self.corrupt_items: list[str] = []
 
     def prepare(self, topic: str, reason: str, files: list[str]) -> dict:
         if not self.store.exists(topic):
@@ -50,12 +90,12 @@ class Outbox:
                "state": "awaiting_approval", "manifest": manifest,
                "prepared_at": now(), "executed": False}
         path = self.store.dir(topic) / "outbox" / f"{token}.json"
-        with self.store._locked(path, {}) as data:
+        with self.store._locked(path, {}, OUTBOX_RECORD) as data:
             if not data:
                 data.update(row)
         self.store.append_event(topic, {"event": "outbox.prepared", "id": token,
                                        "files": len(manifest), "executed": False})
-        return self.store._read(path, {})
+        return self.store._read(path, {}, OUTBOX_RECORD)
 
     def prepare_action(self, topic: str, reason: str, action: dict, *,
                        workstream: str = "") -> dict:
@@ -82,7 +122,7 @@ class Outbox:
                "executed": False}
         path = self.store.dir(topic) / "outbox" / f"{token}.json"
         created = False
-        with self.store._locked(path, {}) as data:
+        with self.store._locked(path, {}, OUTBOX_RECORD) as data:
             if not data:
                 data.update(row)
                 created = True
@@ -111,12 +151,27 @@ class Outbox:
                         r.get("dead_key") == dead for r in rows) else [*rows, need])
             except Exception:  # noqa: BLE001  # noqa: swallow（看板提示写不进不影响审批包本身）
                 pass
-        return self.store._read(path, {})
+        return self.store._read(path, {}, OUTBOX_RECORD)
 
     def list(self, topic: str = "") -> list[dict]:
         topics = [self.store.load(topic)] if topic else self.store.list()
-        return [self.store._read(p, {}) for t in topics
-                for p in (self.store.dir(t.name) / "outbox").glob("*.json")]
+        out: list[dict] = []
+        self.corrupt_items = []
+        for t in topics:
+            for p in sorted((self.store.dir(t.name) / "outbox").glob("*.json")):
+                try:
+                    row = self.store._read(p, {}, OUTBOX_RECORD)
+                    # 身份绑定：包内 id/topic 必须与文件名/所在 topic
+                    # 一致，串文件/搬包不许冒充本 topic 的批准。
+                    if row.get("id") != p.stem or row.get("topic") != t.name:
+                        raise SERDE.SerdeError(
+                            f"审批包身份不符：{p} id={row.get('id')!r} "
+                            f"topic={row.get('topic')!r}")
+                except Exception:  # noqa: BLE001  # noqa: swallow（坏包隔离：一个损坏不砖全表，清单供上层报告；隔离即不放行）
+                    self.corrupt_items.append(str(p))
+                    continue
+                out.append(row)
+        return out
 
     def approved_for(self, topic: str, workstream: str = "",
                      action: dict | None = None) -> dict:
@@ -153,13 +208,15 @@ class Outbox:
         path = self.store.dir(topic) / "outbox" / f"{item}.json"
         if not path.exists():
             raise ValueError("outbox 项不存在")
-        with self.store._locked(path, {}) as row:
+        with self.store._locked(path, {}, OUTBOX_RECORD) as row:
+            if row.get("id") != item or row.get("topic") != topic:
+                raise ValueError("审批包身份不符，拒绝标记执行")
             row.update(executed=True, executed_at=now(),
                        evidence=str(evidence or "")[:1000])
         self._needs_human_remove(topic, item)
         self.store.append_event(topic, {"event": "outbox.executed", "id": item,
                                        "executed": True})
-        return self.store._read(path, {})
+        return self.store._read(path, {}, OUTBOX_RECORD)
 
     def _needs_human_remove(self, topic: str, item: str) -> None:
         try:
@@ -176,7 +233,9 @@ class Outbox:
         path = self.store.dir(topic) / "outbox" / f"{item}.json"
         if not path.exists():
             raise ValueError("outbox 项不存在")
-        with self.store._locked(path, {}) as row:
+        with self.store._locked(path, {}, OUTBOX_RECORD) as row:
+            if row.get("id") != item or row.get("topic") != topic:
+                raise ValueError("审批包身份不符，拒绝裁决")
             if row.get("action_sha256"):
                 body = json.dumps(row.get("action") or {}, ensure_ascii=False,
                                   sort_keys=True, separators=(",", ":"))
@@ -198,4 +257,4 @@ class Outbox:
         self._needs_human_remove(topic, item)
         self.store.append_event(topic, {"event": "outbox.decided", "id": item,
                                        "approved": approved, "executed": False})
-        return self.store._read(path, {})
+        return self.store._read(path, {}, OUTBOX_RECORD)

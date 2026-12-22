@@ -27,7 +27,12 @@ Orca 在这里只是一个"把这一轮交给外部 worker 并回收 worker_done
     outcome(succeeded|failed) + files-modified；`failed` 只表示 worker 没能
     做完，活做完但结果差仍是 succeeded（问题写在 body 里）。
   · escalation / question 是阻塞类消息：权限提示只有人能批。本驱动只记录进
-    meta 并继续等，**绝不擅自 approve**。
+    meta 并继续等，**绝不擅自 approve**。第十批核源码确认回推命令面存在
+    （`orchestration approve|deny --dispatch --prompt <approvalId>
+    --reason`，approve 须用户在 Orca 设置开启 coordinator 批准；
+    question 回复走 `send --for <messageId>`）：notice 捕获
+    approvalId/allowedActions/personOnly/messageId 供 decision gate
+    裁决后可选回推（flow 侧开关默认关），驱动本身仍不批准。
 
 与本项目取向的冲突（适配层显式处理，不照搬）：
   · Orca worktree 是文件隔离、不是安全沙箱，worker 仍有进程权限内的文件/
@@ -136,6 +141,27 @@ def _msg_field(msg: dict, *keys: str) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def _approval_payload(msg: dict) -> dict:
+    """escalation 的 approval payload（可能在 payload/approval 嵌套里）。"""
+    for key in ("payload", "approval", "approvalPayload"):
+        value = msg.get(key)
+        if isinstance(value, dict) and (
+                value.get("approvalId") or value.get("allowedActions")):
+            return value
+    return msg
+
+
+def _allowed_actions(msg: dict) -> list[str]:
+    value = _approval_payload(msg).get("allowedActions")
+    if isinstance(value, list):
+        return [str(a) for a in value if str(a) in ("allow", "deny")]
+    return []
+
+
+def _person_only(msg: dict) -> bool:
+    return _approval_payload(msg).get("personOnly") is True
 
 
 def _msg_files(msg: dict) -> list[str]:
@@ -417,7 +443,19 @@ class OrcaDriver:
                             "body": _msg_field(msg, "body")[:500],
                             "task_id": mtid,
                             "dispatch_id": _msg_field(
-                                msg, "dispatchId", "dispatch_id")}
+                                msg, "dispatchId", "dispatch_id"),
+                            # 回推定位字段（第十批）：escalation 的
+                            # approval payload 可能嵌在 payload 里，
+                            # _find_id 容忍形状漂移；缺失留空，
+                            # gate 回推时记 unsupported 不猜。
+                            "approval_id": _find_id(
+                                msg, "approvalId", "approval_id"),
+                            "allowed_actions": _allowed_actions(msg),
+                            "person_only": _person_only(msg),
+                            "message_id": _msg_field(
+                                msg, "messageId", "message_id", "id"),
+                            "thread_id": _msg_field(
+                                msg, "threadId", "thread_id")}
                         self._maybe_gate(notice, req)
                         notices.append(notice)
                 chosen = accepted if accepted is not None else fallback

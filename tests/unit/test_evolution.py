@@ -169,6 +169,21 @@ class EvolutionTest(unittest.TestCase):
         self.assertEqual(s["diagnostics"]["eligible_pending"], 1)
         self.assertEqual(s["diagnostics"]["starvation"], "")
 
+    def test_exploration_bonus_and_stalled(self):
+        fresh = EV.score_proposal(prop("x", "探索问题"), record={},
+                                  frozen=[])
+        tried = EV.score_proposal(
+            prop("x", "探索问题"),
+            record={"theme": {"verification": {"n": 9, "rate": 0.5}}},
+            frozen=[])
+        self.assertGreater(fresh["parts"]["exploration"],
+                           tried["parts"]["exploration"])
+        self.record([prop("s", "停滞问题乙")])
+        EV.mark_selected("s", "topic-stalled", path=self.path)
+        import time as _t
+        s = EV.summary(now=_t.time() + 20 * 86400, path=self.path)
+        self.assertEqual(len(s["diagnostics"]["stalled_in_flight"]), 1)
+
     def test_summary_counts(self):
         self.record([prop("a", "汇总问题壬"), prop("b", "汇总问题癸不同")])
         s = EV.summary(path=self.path)

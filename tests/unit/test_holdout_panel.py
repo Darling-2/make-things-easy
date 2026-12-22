@@ -274,7 +274,7 @@ class PanelWiringTests(HoldoutPanelBase):
         self.assertEqual(root.checks["F1"]["panel_reason"],
                          "degraded_delivery")
 
-    def test_panel_infra_does_not_burn_round(self):
+    def test_panel_infra_falls_back_single_judge(self):
         from agent_stack.flow import delivery_standard as DS
         from agent_stack.flow import final_review as FR
         name, qs = self._ready_topic()
@@ -300,10 +300,11 @@ class PanelWiringTests(HoldoutPanelBase):
         with patch.object(FR, "run", fake_run), \
                 patch.object(DS, "evaluate", degraded_evaluate):
             action, why = QR._final_review(ctx, qs.load("root"))
-        self.assertEqual(action, "stay", why)
-        self.assertIn("infra", why)
+        # panel 供给不可用回落单裁判独立终审（不挂死、不降级放行）；
+        # 单裁判 pass 才 advance，且不烧 F1 轮次。
+        self.assertEqual(action, "advance", why)
         after = int((qs.load("root").rounds or {}).get("F1") or 0)
-        self.assertEqual(after, before, "panel infra 不烧 F1 轮次")
+        self.assertEqual(after, before, "panel infra 回落不烧 F1 轮次")
 
     def test_small_delivery_keeps_single_judge(self):
         from agent_stack.flow import final_review as FR

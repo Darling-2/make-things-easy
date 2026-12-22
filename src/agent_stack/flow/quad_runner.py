@@ -4483,8 +4483,9 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             unit_count=len(units), changed_files=len(set(changed_files)),
             scorecard=scorecard, final_verify=final_verify)
         if panel:
-            # 大树/degraded 交付：双独立家族裁判（第二裁判缺失不
-            # 降级放行）；小任务保持单裁判省成本。
+            # 大树/degraded 交付：双独立家族裁判；panel 供给不可用
+            # （infra）时回落单裁判独立终审并标注，不无限 STAY 挂死，
+            # 也不降级放行——单裁判仍须独立家族且判定照常记账。
             verdict, passed, infra = _panel_final_check(
                 ctx, u, producer_models=producer_models,
                 report=(report_text + "\n\n## 任务书\n" + (brief_block or "(none)")
@@ -4492,6 +4493,16 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                         + "\n\n## 干净快照复验\n" + final_verify_text),
                 merged=sorted(set(changed_files))[:40], human=human,
                 reason=panel_reason)
+            if infra:
+                verdict, passed, infra = _check(
+                    ctx, u, "F1", "final", material,
+                    _primary_producer(producer_models),
+                    exclude_family_extra=_producer_families(producer_models),
+                    evidence=final_evidence, count_round=False,
+                    require_independent=True)
+                if isinstance(verdict, dict):
+                    verdict = dict(verdict)
+                    verdict["panel_fallback"] = panel_reason
         else:
             verdict, passed, infra = _check(
                 ctx, u, "F1", "final", material,
@@ -4618,7 +4629,8 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     targets = _schedule_task_rework(ctx, u, verdict, tasks,
                                     kind="executor", label="F1")
     current = ctx.store.load(u.unit_id)
-    if current.phase != QuadPhase.EXECUTING.value:
+    if current.phase in {QuadPhase.AGGREGATING.value,
+                         QuadPhase.MACRO_PLANNING.value}:
         current = ctx.store.transition(current.unit_id, QuadPhase.EXECUTING.value,
                                        mode=QuadPhase.EXECUTING.value)
     ctx.store.append_event(current.unit_id, {
@@ -4822,16 +4834,15 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 unmet = [acc] if acc else [f"子目标未达成：{x.goal}"]
             disposition = str(prev.get("disposition") or "")
             auto = bool(prev.get("auto"))
-            if not disposition and any(
-                    c.phase == QuadPhase.COMPLETED.value for c in children):
-                # 有健康兄弟完成且父级继续整合 = 显式降级交付：控制面
-                # 自动落 degraded + 未满足清单（审计可见、scorecard 标
-                # degraded），不要求模型/人工再填表才放行；全部子失败
-                # 时不自动处置，仍硬拦。全有全无与无记录放行都不取。
-                disposition, auto = "degraded", True
+            # 不自动落 degraded：父级应先有机会隔离失败分支换策略
+            # 重试（replaced_by）或显式降级；自动处置会短路恢复路径。
+            # 行保持瘦身：完整 spec 会撑爆父级 prompt 预算并截断
+            # unit_id，父级就无法引用失败分支做替代/处置。
             failed_rows.append({
                 "unit_id": x.unit_id, "goal": x.goal,
-                "failure_reason": x.failure_reason, "spec": spec,
+                "failure_reason": x.failure_reason,
+                "kind": str(spec.get("kind") or ""),
+                "deliverable": str(spec.get("deliverable") or ""),
                 "disposition": disposition, "auto": auto,
                 "unmet_acceptance": unmet,
                 "replaced_by": str(prev.get("replaced_by") or ""),

@@ -17,6 +17,7 @@
 
 路由
 ----
+    GET  /.well-known/agent-card.json   A2A Agent Card（只读，同鉴权）
     GET  /v1/health
     GET  /v1/status
     GET  /v1/agents
@@ -250,6 +251,9 @@ class Handler(BaseHTTPRequestHandler):
                            "/v1/deliveries"],
             })
             return
+        if parts == [".well-known", "agent-card.json"]:
+            self._agent_card()
+            return
         if parts == ["v1", "health"]:
             self._send(200, {"ok": True, "version": agent_stack.__version__,
                              "platform": platform.system(),
@@ -282,6 +286,37 @@ class Handler(BaseHTTPRequestHandler):
                                            limit=_limit(query, 50)))
             return
         self._send(404, {"ok": False, "error": f"没有这个路由：{self.path}"})
+
+    def _agent_card(self) -> None:
+        """A2A Agent Card：registry 描述符投影，只读。
+
+        鉴权与全部路由同一口径（do_GET 入口已过 Host/Origin 守卫 +
+        token/回环校验），不为发现入口开免鉴权后门——本服务默认只绑
+        回环、无 token 时只接受直连回环，不要把未配 token 的实例
+        挂公网。description/url 须由部署方经环境变量
+        AGENT_STACK_CARD_DESCRIPTION / AGENT_STACK_CARD_URL 提供，
+        缺了回 503 明说缺什么，不编造介绍或地址冒充已接入 A2A
+        （任务协议本体未实现，见 agent_card.py docstring）。
+        """
+        from agent_stack.agents import registry as REG
+        from agent_stack.gateways.external import agent_card as CARD
+        descriptors = REG.merge_configured(
+            REG.discover(), DRIVERS.config().get("drivers") or {})
+        card, missing = CARD.system_card(
+            descriptors,
+            name=os.environ.get("AGENT_STACK_CARD_NAME", "agent-stack"),
+            description=os.environ.get("AGENT_STACK_CARD_DESCRIPTION", ""),
+            url=os.environ.get("AGENT_STACK_CARD_URL", ""),
+            version=str(agent_stack.__version__))
+        if card is None:
+            self._send(503, {"ok": False,
+                             "error": "Agent Card 未配置完整，缺："
+                                      + ", ".join(missing)
+                                      + "（设 AGENT_STACK_CARD_DESCRIPTION /"
+                                        " AGENT_STACK_CARD_URL）",
+                             "missing": missing})
+            return
+        self._send(200, card)
 
     def _transcripts(self, name: str, query: dict) -> None:
         store = TopicStore()

@@ -88,6 +88,12 @@ def select(role: str) -> tuple[str, dict]:
     return name, opts
 
 
+def _wrap(driver, opts: dict):
+    """opts.session_items 为真时套对话项存储包装层（默认关）。"""
+    from agent_stack.agents.drivers.session_history import maybe_wrap
+    return maybe_wrap(driver, opts)
+
+
 def build_named(name: str, opts: dict | None = None) -> Driver | None:
     """按驱动条目建实例。`None` = 走 CLI（Hermes / argv 模板）原路径。
 
@@ -100,22 +106,22 @@ def build_named(name: str, opts: dict | None = None) -> Driver | None:
         return None
     if typ == "mailbox":
         from agent_stack.agents.drivers.mailbox import MailboxDriver
-        return MailboxDriver(name, opts)
+        return _wrap(MailboxDriver(name, opts), opts)
     if typ == "http":
         from agent_stack.agents.drivers.http import HttpDriver
-        return HttpDriver(name, opts)
+        return _wrap(HttpDriver(name, opts), opts)
     if typ == "api":
         from agent_stack.agents.drivers.api_agent import ApiAgent
-        return ApiAgent(name, opts)
+        return _wrap(ApiAgent(name, opts), opts)
     if typ == "orca":
         from agent_stack.agents.drivers.orca import OrcaDriver
-        return OrcaDriver(name, opts)
+        return _wrap(OrcaDriver(name, opts), opts)
     if typ == "scripted":
         from agent_stack.agents.drivers.scripted import ScriptedDriver
-        return ScriptedDriver(name, opts)
+        return _wrap(ScriptedDriver(name, opts), opts)
     if typ in ("openai_agents", "agents_sdk"):
         from agent_stack.agents.drivers.openai_agents import OpenAIAgentsDriver
-        return OpenAIAgentsDriver(name, opts)
+        return _wrap(OpenAIAgentsDriver(name, opts), opts)
     if typ == "shell":
         raise DriverConfigError(
             f"驱动 {name!r} 是壳：请用 agents.shell.resolve 解析"

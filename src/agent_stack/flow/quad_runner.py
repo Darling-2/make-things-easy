@@ -3180,7 +3180,9 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     else:
         report_body = canonical
     _write_text(agg / "report.md", report_body)
-    handoff = QH.build_handoff(report_body, manifest=manifest, task_runs=run_rows)
+    handoff = QH.build_handoff(report_body, manifest=manifest, task_runs=run_rows,
+                               from_unit=u.unit_id,
+                               to_unit=str(u.parent_id or ""))
     _write_json(agg / "handoff.json", handoff)
     evidence["handoff"] = handoff
     _write_json(agg / "evidence.json", evidence)
@@ -3941,10 +3943,20 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 "why": f"{type(exc).__name__}: {exc}"[:240]})
         summary = report.read_text(encoding="utf-8", errors="replace")[:500] if report.is_file() else ""
         manifest = _read_json(n / "manifest.json", {}).get("files", [])
+        # handoff 协议层裁剪（默认关）：开时父级 summary 换成
+        # filter_handoff 渲染（结论/文件/决策在前，裁剪留痕随
+        # child_deliverables.json 落盘 + integrated 事件计数）；
+        # 关时 summary 与接线前逐字节一致、不多带任何键。
+        filter_trace = None
+        if QH.handoff_filter_enabled():
+            summary, filter_trace = QH.parent_context(
+                dict(child.handoff or {}), from_unit=child.unit_id,
+                to_unit=u.unit_id, summary=summary)
         child_results.append({"unit_id": child.unit_id, "goal": child.goal,
             "phase": child.phase, "failure_reason": child.failure_reason,
             "spec": dict(child.spec or {}), "handoff": dict(child.handoff or {}),
             "summary": summary, "artifacts": refs,
+            **({"handoff_filter": filter_trace} if filter_trace else {}),
             "producer_models": list(child.producer_models or []),
             "deliverable_files": [{"path": x.get("path"), "sha256": x.get("sha256")}
                                   for x in manifest[:8] if isinstance(x, dict)]})
@@ -4000,6 +4012,16 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     ctx.store.append_event(u.unit_id, {"event": "unit.children.integrated",
                                        "children": [x.unit_id for x in children],
                                        "reverse_plan_generated": reverse_generated,
+                                       "handoff_filter": {
+                                           "enabled": QH.handoff_filter_enabled(),
+                                           "dropped": sum(
+                                               len((x.get("handoff_filter") or {})
+                                                   .get("dropped") or [])
+                                               for x in child_results),
+                                           "truncated": sum(
+                                               len((x.get("handoff_filter") or {})
+                                                   .get("truncated") or [])
+                                               for x in child_results)},
                                        "child_context_chars": len(json.dumps(
                                            bounded, ensure_ascii=False, sort_keys=True))})
     return FlowAction.ADVANCE.value, (

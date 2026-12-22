@@ -28,11 +28,11 @@
 完成信号可去重。接收方拿到裁剪后上下文不等于任务完成，仍过
 确定性验证与 checker。
 
-接线点建议（本批不改本体，避开其他分支改动面）：
-``flow/quad_handoff.build_handoff`` 产出后组装 payload，
-父级整合 prompt 用 ``filter_handoff(...).context`` 代替全量报告内嵌；
-Orca driver 的 ``worker_done`` 用 ``validate_worker_done`` +
-``WorkerDoneLedger.claim`` 做重复投递去重。
+接线（第四批已落地）：``flow/quad_handoff.build_handoff`` 附加
+``payload`` 键，父级整合在 ``AGENT_STACK_HANDOFF_FILTER`` 开启时
+用 ``parent_context`` 的裁剪 context 作子节点 summary（默认关）；
+Orca driver 用 ``WorkerDoneLedger.claim`` 做 worker_done 重复
+投递去重（只认第一次，重复记 meta）。
 """
 from __future__ import annotations
 

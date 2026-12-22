@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""swarm 复用第二批接线：flows→queue、guardrails→session 驱动路径。
+"""swarm 复用接线：flows→queue、guardrails→session 驱动与 CLI 两条路径。
 
 钉住的语义（新闸门必须配负向测试，AGENTS.md §7.4）：
   * flows 开关关（默认）→ queue.send 行为与接线前一致，未声明边也放行；
@@ -216,6 +216,115 @@ with tempfile.TemporaryDirectory() as td:
         check("input 预筛转录 meta 留痕",
               bool(rows4 and (rows4[0].get("meta") or {})
                    .get("input_prescreen")), str(rows4)[:200])
+    finally:
+        restore()
+
+print("\n[C] guardrails→session CLI/Hermes 路径")
+
+
+def _run_cli_session(tmp: Path, out: str):
+    """经 session.run 走 CLI 路径一轮（假 runner 返回完整输出）。"""
+    from agent_stack.agents import drivers as DRIVERS
+    from agent_stack.agents import session as S
+    from agent_stack.ports.session import SessionStore
+    from agent_stack.runtime import shutdown as SHUTDOWN
+    from agent_stack.store import transcripts as TR
+
+    class FakeLLM:
+        policy = None
+
+        def acquire(self, *a, **k):
+            return {"model": "m-fake"}
+
+        def renew(self, *a, **k):
+            return True
+
+        def release(self, *a, **k):
+            return None
+
+        def report_failure(self, *a, **k):
+            return None
+
+    class FakeProvs:
+        def hermes_provider_of(self, model):
+            return ""
+
+        def hermes_env(self):
+            return {}
+
+        def family(self, model):
+            return ""
+
+    old_cfg_path, old_cache = DRIVERS._config_path, DRIVERS._CACHE
+    SHUTDOWN.clear()
+    DRIVERS._config_path = lambda: tmp / "no-agents.json"
+    DRIVERS._CACHE = None
+    S.set_llm(FakeLLM(), FakeProvs())
+    S.set_runner(lambda cmd, cwd, env, timeout=0, since=None,
+                 session_id="": (0, out))
+    logs: list[str] = []
+    try:
+        topics = tmp / "topics"
+        store = SessionStore(topics)
+        result = S.run("executor", "干活", tmp, timeout=5,
+                       session=("demo", "executor:cli"), store=store,
+                       log_fn=logs.append)
+        rows = TR.entries(topics, "demo", "executor:cli")
+        return result, rows, logs
+    finally:
+        DRIVERS._config_path, DRIVERS._CACHE = old_cfg_path, old_cache
+        S.set_runner(None)
+        S.set_llm(None, None)
+        SHUTDOWN.clear()
+
+
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td)
+    restore = _env(AGENT_STACK_GUARDRAILS=None)
+    try:
+        result, rows, logs = _run_cli_session(
+            tmp / "leak", f"完成了，key 是 {FAKE_SECRET} 请收好")
+        check("CLI 路径 output 护栏默认开：泄漏轮判失败", result.rc != 0,
+              f"rc={result.rc}")
+        check("CLI 路径回调用方输出已脱敏", FAKE_SECRET not in result.out,
+              result.out)
+        check("CLI 路径 error 说明 tripwire 且不回显密钥",
+              "护栏" in result.error and FAKE_SECRET not in result.error,
+              result.error)
+        check("CLI 路径转录不含密钥原文",
+              len(rows) == 1 and FAKE_SECRET not in str(rows),
+              str(rows)[:200])
+        check("CLI 路径转录 meta 留痕 guardrail_tripped",
+              bool(rows and (rows[0].get("meta") or {})
+                   .get("guardrail_tripped")), str(rows)[:200])
+        check("CLI 路径转录驱动名 cli",
+              bool(rows) and rows[0].get("driver") == "cli", str(rows)[:200])
+
+        clean_out = "完成了，测试全绿\n第二行原样保留  "
+        result2, rows2, _ = _run_cli_session(tmp / "clean", clean_out)
+        check("CLI 路径干净输出逐字节不变",
+              result2.rc == 0 and result2.out == clean_out
+              and result2.error == "", repr(result2.out))
+    finally:
+        restore()
+
+    restore = _env(AGENT_STACK_GUARDRAILS="off")
+    try:
+        result3, _, _ = _run_cli_session(
+            tmp / "off", f"key 是 {FAKE_SECRET}")
+        check("CLI 路径护栏关：泄漏放行（证明拦的是护栏）",
+              result3.rc == 0 and FAKE_SECRET in result3.out,
+              f"rc={result3.rc}")
+    finally:
+        restore()
+
+    restore = _env(AGENT_STACK_GUARDRAILS="input")
+    try:
+        result4, _, _ = _run_cli_session(
+            tmp / "inputonly", f"key 是 {FAKE_SECRET}")
+        check("CLI 路径只开 input：output 不拦（开关同义）",
+              result4.rc == 0 and FAKE_SECRET in result4.out,
+              f"rc={result4.rc}")
     finally:
         restore()
 

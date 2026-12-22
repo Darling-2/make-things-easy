@@ -127,6 +127,32 @@ def cards_for_registry(descriptors: list[dict], *,
     return cards
 
 
+def system_card(descriptors: list[dict], *, name: str = "agent-stack",
+                description: str = "", url: str = "",
+                version: str = "") -> tuple[dict | None, list[str]]:
+    """整个系统的一张 card：能力 = 各可用描述符 capabilities 并集。
+
+    返回 `(card, missing)`：description/url 是 A2A 必填面，缺了就
+    返回 `(None, ["description", ...])` 让调用方明确报错——不编造
+    一段介绍或一个地址冒充已接入。扩展字段一律剥掉（对外面）。
+    """
+    missing = [k for k, v in (("description", description), ("url", url))
+               if not _text(v)]
+    if missing:
+        return None, missing
+    caps: list[str] = []
+    for d in descriptors or []:
+        if isinstance(d, dict) and d.get("available"):
+            for cap in _str_list(d.get("capabilities")):
+                if cap not in caps:
+                    caps.append(cap)
+    card = descriptor_to_card(
+        {"name": name, "capabilities": caps},
+        url=url, version=version, description=description,
+        strip_extensions=True)
+    return card, []
+
+
 def write_card(card: dict, path: Path | str) -> Path:
     """把 card 原子写成 JSON 文件（well-known 静态托管用）。"""
     target = Path(path)
@@ -135,4 +161,4 @@ def write_card(card: dict, path: Path | str) -> Path:
 
 
 __all__ = ["WELL_KNOWN_PATH", "cards_for_registry", "descriptor_to_card",
-           "write_card"]
+           "system_card", "write_card"]

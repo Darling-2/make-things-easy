@@ -207,8 +207,9 @@ def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
 #   input          只开 input 预筛记录
 #   output,input   两者都开（默认）
 # 写了不认识的词：日志警告并按默认处理——配置笔误不能悄悄关掉护栏。
-# 本接线只覆盖外部驱动路径（_run_via_driver）；CLI 路径的输出护栏
-# 待后续批次（其转录本就经 store/transcripts 脱敏落盘）。
+# 覆盖两条路径：外部驱动（_run_via_driver）与 CLI/Hermes（_run_inner
+# 在完整输出组装后、落转录/回调用方之前的收口点判定；CLI 无流式
+# 分段，_execute 返回的即完整输出）。
 def _guardrail_modes(log: Callable[[str], None]) -> set[str]:
     raw = os.environ.get("AGENT_STACK_GUARDRAILS", "").strip().lower()
     if not raw:
@@ -243,6 +244,28 @@ def _output_guardrail(out: str) -> list[str]:
         [G.secret_leak_guardrail()],
         G.GuardrailContext(kind=G.OUTPUT, text=out))
     return verdict.reasons()
+
+
+def _apply_output_guardrail(rc: int, out: str, error: str, *, role: str,
+                            modes: set[str],
+                            log: Callable[[str], None],
+                            ) -> tuple[int, str, str, list[str]]:
+    """两条路径共用的 output 护栏判定（口径单一事实源）。
+
+    tripwire 时本轮判失败（原 rc=0 改 1，非零/负值保留）、输出脱敏、
+    error 追加理由（不回显密钥）；干净输出或护栏关时逐字节不变。
+    返回 `(rc, out, error, hits)`，hits 供调用方写 note/meta 留痕。
+    """
+    hits = _output_guardrail(out) if "output" in modes else []
+    if not hits:
+        return rc, out, error, hits
+    from agent_stack.ports.obslog import redact
+    out = redact(out or "")
+    rc = rc or 1
+    error = (f"{error}；" if error else "") + \
+        "output 护栏 tripwire: " + "；".join(hits)
+    log(f"  ! {role} output 护栏 tripwire，本轮判失败: {hits}")
+    return rc, out, error, hits
 
 
 def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
@@ -290,22 +313,15 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     elapsed = float(res.elapsed or round(time.time() - started, 1))
     # output 护栏在落转录/回调用方**之前**判：tripwire 时本轮判失败，
     # 输出与对话先脱敏再往下走，密钥原文不进转录、不回上层。
-    guard_hits = _output_guardrail(res.out) if "output" in modes else []
-    out = res.out
+    rc, out, error, guard_hits = _apply_output_guardrail(
+        res.rc, res.out, res.error, role=role, modes=modes, log=log)
     conversation = res.conversation
-    rc = res.rc
-    error = res.error
     if guard_hits:
         from agent_stack.ports.obslog import redact
-        out = redact(out or "")
         conversation = [
             {**item, "content": redact(str(item.get("content") or ""))}
             if isinstance(item, dict) else item
             for item in (conversation or [])]
-        rc = rc or 1
-        error = (f"{error}；" if error else "") + \
-            "output 护栏 tripwire: " + "；".join(guard_hits)
-        log(f"  ! {role} output 护栏 tripwire，本轮判失败: {guard_hits}")
     sid = str(res.session_id or "")
     if sid and session:
         try:
@@ -902,6 +918,12 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 detail = (out or "").strip()[-300:]
                 error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
                          + (f"：{detail}" if detail else ""))
+                # 早退点同样带输出尾巴回调用方，过同一道 output 护栏。
+                _, error, _guard_error, _hits = _apply_output_guardrail(
+                    1, error, "", role=role,
+                    modes=_guardrail_modes(log), log=log)
+                if _hits:
+                    error = f"{error}；{_guard_error}"
                 log(f"  ! {error}")
                 return SessionResult(rc=1, out=error, model=model,
                                      resumed=resumed, elapsed=round(time.time() - t_start, 1),
@@ -920,24 +942,34 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
                 pass
         elapsed = round(time.time() - t_start, 1)
+        # output 护栏收口点：换模型/续会话重跑都已结束、完整输出已
+        # 组装，在落转录/回调用方之前判定（与外部驱动路径同口径）。
+        rc, out, guard_error, guard_hits = _apply_output_guardrail(
+            int(rc), out or "", "", role=role,
+            modes=_guardrail_modes(log), log=log)
         # 会话结束后先把这一轮写进系统自己的转录账本：Hermes 的 state.db
         # 之外也必须留住"谁、用什么模型、看了什么、说了什么、产出了什么"。
+        note = "stopped" if killed_by_us else \
+            ("sandbox-off" if sandbox_note == "off" else "")
+        if guard_hits:
+            note = (note + ";" if note else "") + "guardrail-tripwire"
+        guard_meta = {"guardrail_tripped": guard_hits} if guard_hits else {}
         _transcribe(
             root=(getattr(store, "root", None) or topics_root()),
             role=role, driver="cli", topic=topic_k, key=skey,
             prompt=full, out=(out or ""), rc=int(rc), model=model,
             session_id=sid, input_tokens=tin, output_tokens=tout,
             elapsed=elapsed,
-            error=("" if int(rc) == 0 else str(out or "")[:400]),
-            note=("stopped" if killed_by_us else
-                  ("sandbox-off" if sandbox_note == "off" else "")),
-            cwd=cwd, meta={**shell_meta,
+            error=(guard_error if guard_hits else
+                   ("" if int(rc) == 0 else str(out or "")[:400])),
+            note=note,
+            cwd=cwd, meta={**shell_meta, **guard_meta,
                            "sandbox": sandbox_note or "off",
                            "resumed": resumed}, log=log)
         return SessionResult(rc=rc, out=out, model=model, session_id=sid,
                              resumed=resumed, input_tokens=tin,
                              output_tokens=tout, stopped=killed_by_us,
-                             elapsed=elapsed)
+                             elapsed=elapsed, error=guard_error)
     except Exception as exc:
         return SessionResult(rc=1, out=f"{type(exc).__name__}: {exc}",
                              model=model, session_id=resume_id,

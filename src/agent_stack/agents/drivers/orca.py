@@ -51,6 +51,8 @@ import sys
 import time
 
 from agent_stack.agents.drivers.base import RunRequest, RunResult
+from agent_stack.agents.handoff_filter import (
+    HandoffPayload, HandoffValidationError, WorkerDoneLedger)
 from agent_stack.runtime import shutdown as SHUTDOWN
 
 PROTOCOL = "agent-stack/orca@1"
@@ -166,6 +168,10 @@ class OrcaDriver:
         self.poll_s = max(0.05, float(opts.get("poll_s") or 2.0))
         self.command_timeout_s = max(1, int(opts.get("command_timeout_s") or 30))
         self.timeout_s = max(1, int(opts.get("timeout_s") or 3600))
+        # worker_done 恰好一次账本（协议层 WorkerDoneLedger）：同一
+        # task_id+dispatch_id 重复投递只认第一次，重复的记进 meta
+        # 不重复映射结果。账本随驱动实例存活，跨 run() 也去重。
+        self._done_ledger = WorkerDoneLedger()
 
     # ── 子进程原语 ────────────────────────────────────────────────
     def _call(self, args: list[str], cwd, timeout_s: float) -> tuple[int, dict, str]:
@@ -291,6 +297,7 @@ class OrcaDriver:
 
         # 4) 轮询收件箱直到匹配 taskId 的 worker_done / 超时 / 停机。
         notices: list[dict] = []
+        duplicates: list[dict] = []
         while True:
             if SHUTDOWN.requested():
                 return RunResult(
@@ -304,12 +311,45 @@ class OrcaDriver:
                 ["orchestration", "check", "--run", run_id, "--json"],
                 req.cwd, budget())
             if rc == 0:
+                accepted: dict | None = None
+                fallback: dict | None = None
                 for msg in _messages(payload):
                     mtype = _msg_field(msg, "type")
                     mtid = _msg_field(msg, "taskId", "task_id", "task-id")
                     if mtype == "worker_done" and mtid in ("", task_id):
-                        return self._done(started, req, msg, meta, notices,
-                                          dispatch_id)
+                        # 恰好一次：同批/跨批重复投递只认第一次认领，
+                        # 重复的记进 meta，不重复映射结果（哪怕重复
+                        # 那条 outcome 不同也不翻案）。无 dispatch id
+                        # 时无法组幂等键，保持旧口径直接认（_done 仍
+                        # 校验 outcome，不伪造成功）。
+                        mdid = _msg_field(msg, "dispatchId", "dispatch_id") \
+                            or dispatch_id
+                        claimed = True
+                        if mdid:
+                            try:
+                                claimed = self._done_ledger.claim(
+                                    HandoffPayload(
+                                        task_id=mtid or task_id,
+                                        dispatch_id=mdid,
+                                        outcome=_msg_field(
+                                            msg, "outcome").lower()
+                                        or "succeeded"))
+                            except HandoffValidationError:
+                                # outcome 非二值等非法完成信号：不占
+                                # 幂等键、也不挡后续合法信号；整批
+                                # 没有合法认领时才交给 _done 判失败。
+                                if fallback is None:
+                                    fallback = msg
+                                continue
+                        if claimed and accepted is None:
+                            accepted = msg
+                        else:
+                            duplicates.append({
+                                "task_id": mtid or task_id,
+                                "dispatch_id": mdid,
+                                "outcome": _msg_field(msg, "outcome"),
+                                "subject": _msg_field(msg, "subject")})
+                        continue
                     if mtype in _NOTICE_TYPES or mtype:
                         # escalation/question 等：记录后继续等，绝不擅自批准，
                         # 也绝不把通知误判成完成。
@@ -320,6 +360,12 @@ class OrcaDriver:
                             "task_id": mtid,
                             "dispatch_id": _msg_field(
                                 msg, "dispatchId", "dispatch_id")})
+                chosen = accepted if accepted is not None else fallback
+                if chosen is not None:
+                    return self._done(
+                        started, req, chosen,
+                        {**meta, "duplicate_worker_done": duplicates},
+                        notices, dispatch_id)
             # check 失败（runtime 重启等瞬时故障）不立即判死：等到整体超时
             # 再如实报最后一次错误；worker 可能已经干完了。
             if time.time() >= deadline:

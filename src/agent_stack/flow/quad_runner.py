@@ -1799,7 +1799,9 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
         if existing.get("commands") or existing.get("degraded"):
             return existing
         brief = _ensure_brief(ctx)
-        if not brief or not FV.build_like(ctx.topics, ctx.topic, brief):
+        # 只对任务书显式声明的构建类生成：spec.kind 推断会在无任务书
+        # 的内部/测试树上平白多烧一次模型调用并扰动调用序列。
+        if str((brief or {}).get("task_type") or "") not in FV.BUILD_TASK_TYPES:
             return {}
     except Exception:  # noqa: swallow（判据生成前置读失败不阻断 C1，F1 零判据闸仍在）
         return {}

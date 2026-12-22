@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（120 个，[A14] 会核对这张表）
+### 14.1 单测清单（123 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -295,6 +295,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_decision_gate_wiring.py` | gate 接 quad_runner 安全点/Orca escalation 建 gate |
 | `test_swarm_otel_topology.py` | OTel 关闭导出 hook + 拓扑投影往返 |
 | `test_swarm_triggers_wiring.py` | webhook 路由/巡检泵/定时文件派发 |
+| `test_swarm_console_views.py` | 控制台 swarm 只读投影（拓扑/gate/分歧/触发源） |
+| `test_swarm_cron.py` | 五字段 cron 求值器 + pump cron 派发 |
+| `test_swarm_panel_f1.py` | F1 面板双路径 + 预算信封记账 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |

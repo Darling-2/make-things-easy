@@ -29,6 +29,23 @@ checker、怎么汇总"是判位内部的事。塞进去会让循环同时懂拓
 缺陷的降级、平票 manual、全 infra 归 infra 都在拓扑层已定。
 分歧率与每位原判进 Verdict.effort["panel"]，review_loop.record
 再把它写进 topic 账本事件，供 checker 独立性校准。
+
+F1 终审面板（第七批）
+--------------------
+``AGENT_STACK_F1_PANEL=off|majority|mixture|debate`` 专属开关，
+默认关——不继承 review_loop 的开关：终审是交付前最后一道，
+多派终审员的成本/延迟要单独决策，笔误口径同上（写错按 off）。
+人数/调用上限复用 ``AGENT_STACK_CHECKER_PANEL_N/MAX_CALLS``。
+Quad F1 的判位是 dict 形状（ops.checker.judge），
+``run_panel_dict`` 做 dict↔Verdict 适配后复用同一 PanelChecker；
+面板结论仍回 _check 走低置信降级与确定性交付闸（评分卡在
+面板之前已先判，面板 pass 不替代它）。
+
+预算信封记账：_check 派发前已预留第 1 次调用；面板额外成员
+先按 topic 预算信封剩余额度算 allowance（``panel_allowance``），
+额度不够就少派并留痕 budget_capped，实际额外调用数事后由
+调用方 adjust_usage 记入 root usage（calls 维；token 实际未知
+沿用既有口径写 0，预留只作并行闸）——面板不再是预算账外调用。
 """
 from __future__ import annotations
 
@@ -37,7 +54,8 @@ import os
 from agent_stack.contracts import Verdict, VerdictKind
 from agent_stack.flow import checker_panel as PANEL
 
-__all__ = ["PanelChecker", "panel_mode", "maybe_wrap"]
+__all__ = ["PanelChecker", "panel_mode", "maybe_wrap",
+           "f1_panel_mode", "panel_allowance", "run_panel_dict"]
 
 _MODES = ("majority", "mixture", "debate")
 _MAX_N = 7
@@ -243,3 +261,106 @@ class PanelChecker:
             return verdict
         return arb(material, verdict, producer_model=producer_model,
                    gate=gate, round_no=round_no, history=history)
+
+
+# ── F1 终审面板 ──────────────────────────────────────────────
+
+def f1_panel_mode(log=None) -> str:
+    """F1 专属开关。默认 off，不继承 review_loop 面板开关。"""
+    raw = os.environ.get("AGENT_STACK_F1_PANEL", "").strip().lower()
+    if not raw or raw == "off":
+        return "off"
+    if raw in _MODES:
+        return raw
+    if log:
+        log(f"  ! AGENT_STACK_F1_PANEL 不认识 {raw!r}，"
+            f"按 off 处理（可选 off/majority/mixture/debate）")
+    return "off"
+
+
+def _panel_shape(mode: str) -> tuple[int, int]:
+    n = max(1, min(_MAX_N, _env_int("AGENT_STACK_CHECKER_PANEL_N", 3)))
+    default_cap = 2 * n + 1 if mode == "debate" else n
+    cap = max(1, _env_int("AGENT_STACK_CHECKER_PANEL_MAX_CALLS",
+                          default_cap))
+    return n, cap
+
+
+def panel_allowance(*, caps_calls: int, spent_calls: int,
+                    requested_extra: int) -> dict:
+    """预算信封剩余额度 → 面板额外成员可派几次。
+
+    caps_calls=0 表示无硬上限（与 _budgets 口径一致），全额放行；
+    有上限时 spent 已含 _check 预留的第 1 次，剩余额度封顶额外
+    成员——超预算少派而不是先派后爆。返回留痕形状供账本事件。
+    """
+    requested = max(0, int(requested_extra))
+    if caps_calls <= 0:
+        return {"allowed_extra": requested, "capped": False,
+                "remaining_calls": None}
+    remaining = max(0, int(caps_calls) - int(spent_calls))
+    allowed = min(requested, remaining)
+    return {"allowed_extra": allowed, "capped": allowed < requested,
+            "remaining_calls": remaining}
+
+
+def run_panel_dict(judge_dict, material: str, *, mode: str,
+                   producer_model: str = "", gate: str = "final",
+                   exclude_families: str = "",
+                   allowance: dict | None = None, log=None) -> dict:
+    """dict 判位（ops.checker.judge 形状）的面板汇总。
+
+    judge_dict(material, exclude_families_csv) -> dict 裁决。
+    第 1 位不额外排除（调用方 kwargs 已含生产者家族排除），后续
+    成员把已用家族并入 exclude_families。allowance 限制额外
+    调用数（预算信封），触顶少派并在 effort.panel 留痕。
+    返回 dict 与单判位同形状 + effort{panel, panel_calls}，
+    调用方据 panel_calls-1 记额外调用账。
+    """
+    from agent_stack.agents.checker import to_verdict
+    n, cap = _panel_shape(mode)
+    if allowance is not None:
+        cap = min(cap, 1 + max(0, int(allowance.get("allowed_extra") or 0)))
+    base_excl = {x.strip() for x in str(exclude_families or "").split(",")
+                 if x.strip()}
+    raws: list[dict] = []
+
+    def judge_fn(text, *, exclude_families, gate, round_no,
+                 producer_model):
+        excl = sorted(base_excl | set(exclude_families))
+        raw = judge_dict(text, ",".join(excl))
+        raw = raw if isinstance(raw, dict) else {}
+        raws.append(raw)
+        return to_verdict(raw, gate=gate or "final", round_no=round_no)
+
+    panel = PanelChecker(None, mode=mode, n=n, max_calls=cap,
+                         log=log, judge_fn=judge_fn)
+    v = panel.judge(material, producer_model=producer_model, gate=gate)
+    effort = dict(v.effort or {})
+    meta = dict((effort.get("panel") or {}).get("meta") or {})
+    if allowance is not None and allowance.get("capped"):
+        meta["budget_capped"] = True
+        meta["budget_allowance"] = allowance
+        effort["panel"] = {**(effort.get("panel") or {}), "meta": meta}
+    out = {
+        "verdict": v.verdict, "infra": bool(v.infra),
+        "reasons": list(v.reasons or []),
+        "issues": [{"where": d.where, "what": d.what, "fix": d.fix,
+                    "severity": d.severity, "category": d.category}
+                   for d in (v.issues or [])],
+        "defects": list(v.defects or []),
+        "confidence": v.confidence,
+        "auditor_model": v.auditor_model,
+        "cross_family": bool(v.cross_family),
+        "producer_model": producer_model,
+        "effort": effort,
+    }
+    # evidence_coverage 取有效票最小值：面板里一位没看够证据，
+    # 整体覆盖就不能按最高的那位报（_check 低覆盖降级靠它）。
+    covs = [float(r["evidence_coverage"]) for r in raws
+            if isinstance(r.get("evidence_coverage"), (int, float))
+            and not isinstance(r.get("evidence_coverage"), bool)
+            and not r.get("infra")]
+    if covs:
+        out["evidence_coverage"] = min(covs)
+    return out

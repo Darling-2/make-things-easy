@@ -49,6 +49,7 @@ from agent_stack import config as STACKCONF  # 密钥/敏感分区唯一入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
 from agent_stack.apps import activity as ACTIVITY  # 活动流（谁做了什么）
 from agent_stack.apps import console as CONSOLE  # 控制台数据层（v4）
+from agent_stack.apps import swarm_views as SWARM  # swarm 面只读投影（第七批）
 from agent_stack.ops import engine as EN  # 唯一"谁在开车"判定处
 # 同目录的 obs_snapshot.py。**必须显式加 path**：本文件会被测试用
 # importlib 按路径加载，那时 scripts/ 不在 sys.path 上。
@@ -1508,6 +1509,16 @@ class Handler(BaseHTTPRequestHandler):
                     CONSOLE.topic_trace(TopicStore(), name, limit=lim),
                     ensure_ascii=False).encode())
                 self._send(200, body, "application/json; charset=utf-8")
+        elif page == "/api/console/swarm":
+            # swarm 面只读投影：拓扑/gate/面板分歧/触发源（数据层在
+            # apps/swarm_views.py，HTML 渲染归产品线，本路由只供数据）。
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            name = (q.get("name") or [""])[0]
+            from agent_stack.store.topic import TopicStore
+            body = self._api_body(page, lambda: json.dumps(
+                SWARM.swarm_overview(TopicStore(), name),
+                ensure_ascii=False).encode())
+            self._send(200, body, "application/json; charset=utf-8")
         elif page == "/api/console/runtime":
             # 系统架构 / 运行逻辑页：真实链路、活状态、预算与队列。
             body = self._api_body(page, lambda: json.dumps(

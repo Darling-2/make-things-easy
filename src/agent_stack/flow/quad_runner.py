@@ -1214,6 +1214,65 @@ def _phase2_verify(text: str) -> str:
     return body.split("## Verify Output", 1)[1].split("## Diff", 1)[0].strip()
 
 
+def _dispatch_checker(ctx: QuadContext, u: QuadUnit, label: str,
+                      material: str, kwargs: dict, *,
+                      producer_model: str = "",
+                      exclude_family_extra: str = "") -> dict:
+    """判位派发：默认单 checker；F1 且 AGENT_STACK_F1_PANEL 开时走面板。
+
+    面板额外成员先按预算信封剩余额度少派（spent 已含 _check 预留
+    的第 1 次调用），实际额外调用事后记入 root/unit usage 并落
+    事件——面板调用计入 topic 预算，不再是账外调用。面板结论
+    仍回 _check 走降级/交付闸，不替代确定性评分卡。
+    """
+    if label != "F1":
+        return ctx.checker(material, **kwargs)
+    from agent_stack.flow.checker_panel_wiring import (
+        f1_panel_mode, panel_allowance, run_panel_dict)
+    mode = f1_panel_mode()
+    if mode == "off":
+        return ctx.checker(material, **kwargs)
+    n = max(1, min(7, int(os.environ.get(
+        "AGENT_STACK_CHECKER_PANEL_N", "") or 3)
+        if str(os.environ.get("AGENT_STACK_CHECKER_PANEL_N", "")).isdigit()
+        else 3))
+    requested_extra = (2 * n) if mode == "debate" else (n - 1)
+    root_usage = ctx.store.load(ctx.root_id).usage or {}
+    allowance = panel_allowance(
+        caps_calls=int(_budgets(ctx).get("topic_max_calls") or 0),
+        spent_calls=int(root_usage.get("calls") or 0),
+        requested_extra=requested_extra)
+
+    def judge_dict(text, excl_csv):
+        kw = dict(kwargs)
+        merged = sorted({x for x in (str(kw.get("exclude_family_extra")
+                                          or "").split(",")
+                                     + excl_csv.split(",")) if x.strip()})
+        if merged:
+            kw["exclude_family_extra"] = ",".join(merged)
+        return ctx.checker(text, **kw)
+
+    verdict = run_panel_dict(
+        judge_dict, material, mode=mode, producer_model=producer_model,
+        gate=str(kwargs.get("gate") or "final"),
+        exclude_families=exclude_family_extra, allowance=allowance)
+    panel_calls = int((verdict.get("effort") or {}).get("panel_calls") or 1)
+    extra = max(0, panel_calls - 1)
+    if extra:
+        ctx.store.adjust_usage(ctx.root_id, calls=extra)
+        if u.unit_id != ctx.root_id:
+            ctx.store.adjust_usage(u.unit_id, calls=extra)
+    panel = (verdict.get("effort") or {}).get("panel") or {}
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.checker.panel", "gate": label, "mode": mode,
+        "panel_calls": panel_calls, "extra_calls_charged": extra,
+        "disagreement_rate": panel.get("disagreement_rate"),
+        "budget_capped": bool((panel.get("meta") or {}).get(
+            "budget_capped")),
+        "allowance": allowance})
+    return verdict
+
+
 def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            material: str, producer_model: str = "", *,
            exclude_family_extra: str = "",
@@ -1272,7 +1331,9 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         kwargs["evidence"] = str(evidence)
     started = time.monotonic()
     try:
-        verdict = ctx.checker(material, **kwargs)
+        verdict = _dispatch_checker(ctx, u, label, material, kwargs,
+                                    producer_model=producer_model,
+                                    exclude_family_extra=exclude_family_extra)
     except Exception as exc:
         raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
     finally:

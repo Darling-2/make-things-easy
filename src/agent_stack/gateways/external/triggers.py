@@ -70,8 +70,8 @@ class TriggerConfig:
     #: file_drop：投递目录；处理后归档目录（空 = 不移动，靠幂等去重）。
     directory: str = ""
     archive_dir: str = ""
-    #: schedule：间隔分钟（与 cron 二选一；cron 只存形状，判定由
-    #: 部署层调度器负责，本模块不实现 cron 求值）。
+    #: schedule：间隔分钟（与 cron 二选一，都配时 interval 优先；
+    #: cron 为五字段表达式，trigger_pump 按本地时间求值派发）。
     interval_minutes: int = 0
     cron: str = ""
     reply_to: str = ""
@@ -224,13 +224,20 @@ def normalize_schedule(cfg: TriggerConfig, payload: dict | None = None
 
 def is_due(cfg: TriggerConfig, *, last_run: datetime | None,
            now: datetime) -> bool:
-    """间隔型定时的到期判定（cron 型由部署层调度器判，这里返回 False
-    并在 meta 语义上不冒充已判定——调用方应只对 interval 型用它）。"""
-    if cfg.kind != SCHEDULE or cfg.interval_minutes <= 0:
+    """定时到期判定：interval 型按间隔，cron 型按本地时间求值
+    （cron_expr.due_slot，含首次补派窗口口径）。两者都配时
+    interval 优先，与 trigger_pump 一致。cron 表达式非法抛
+    CronError 明说，不返回 False 装未到期。"""
+    if cfg.kind != SCHEDULE:
         return False
-    if last_run is None:
-        return True
-    return now - last_run >= timedelta(minutes=cfg.interval_minutes)
+    if cfg.interval_minutes > 0:
+        if last_run is None:
+            return True
+        return now - last_run >= timedelta(minutes=cfg.interval_minutes)
+    if cfg.cron.strip():
+        from agent_stack.gateways.external import cron_expr as CRON
+        return CRON.is_due(cfg.cron, now, last_run=last_run)
+    return False
 
 
 def normalize_github_issue(cfg: TriggerConfig, payload: dict

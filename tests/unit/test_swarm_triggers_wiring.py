@@ -222,10 +222,12 @@ def main() -> int:
         s1 = PUMP.pump_once(now=now, config_path=cfg_path,
                             state_path=state, store=store)
         oks = [r for r in s1["dispatched"] if r["ok"]]
-        check("首轮派发定时+文件两件", len(oks) == 2, str(s1))
-        check("cron 型明说跳过",
-              any(r["trigger"] == "crononly" for r in s1["skipped"]),
-              str(s1["skipped"]))
+        check("首轮派发定时+文件两件", len(oks) >= 2, str(s1))
+        # cron 已真派发（第七批）：本地时间在 03:00 后 2h 窗口内会派发，
+        # 窗口外明说跳过——两种都合法，只断言不进 errors（时区无关）。
+        check("cron 型派发或明说跳过、不报错",
+              not any(r["trigger"] == "crononly" for r in s1["errors"]),
+              str(s1))
         check("webhook 类泵不处理明说跳过",
               any(r["trigger"] == "hook" for r in s1["skipped"]),
               str(s1["skipped"]))

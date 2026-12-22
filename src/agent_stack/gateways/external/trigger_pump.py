@@ -1,22 +1,25 @@
 """触发源巡检泵 —— schedule 到期 + file_drop 扫描的喂事件路径。
 
 `triggers.py` 只做归一化与受理（谁来喂事件由部署层决定）；本模块是
-那条喂事件路径的巡检实现：`pump_once()` 跑一轮——间隔型定时触发
-到期则派发、文件投递目录扫描受理——webhook/github_issue 由
+那条喂事件路径的巡检实现：`pump_once()` 跑一轮——间隔型与 cron 型
+定时触发到期则派发、文件投递目录扫描受理——webhook/github_issue 由
 agent-gateway 的 HTTP 路由喂，不在这里。
 
 规矩
 ----
 - **默认无配置 = 行为不变**：`config/triggers.json` 不存在时
   `pump_once()` 直接返回空汇总，不建状态文件、不碰 intake。
-- **幂等**：定时时隙键 = 间隔边界时间戳（同一时隙重泵落同一
-  request_id，intake 去重）；文件投递键 = 文件名+内容哈希
+- **幂等**：定时时隙键 = 间隔边界时间戳 / cron 触发时刻（本地时间，
+  同一时隙重泵落同一 request_id，intake 去重）；文件投递键 = 文件名+内容哈希
   （triggers.scan_file_drop 已定）。状态文件只记每个定时源上次
   成功派发的时隙，泵崩了重跑不重复建 topic。
 - **失败不吞、不连坐**：单个触发源出错记进汇总 errors 继续跑
   其余源；受理失败（配额/闸门）不更新 last_run，下一轮同槽重试。
-- **cron 型不冒充**：只配了 cron 没配 interval 的源跳过并在
-  汇总里明说（cron 求值归部署层调度器，见 triggers.is_due）。
+- **cron 型真派发**：五字段表达式由 cron_expr 按本地时间求值；
+  时隙 = 最近触发时刻，错过多个只派最近一个；首次运行只补派
+  2 小时窗口内的时隙（防部署时补派陈年时隙）。表达式非法记进
+  errors 明说，不跳过装没事。interval 与 cron 都配时 interval
+  优先（既有行为不变）。
 
 接线：supervisor 主循环每分钟调一次（scripts/supervisor.py §3.6）；
 也可手动/外部调度跑 CLI：
@@ -32,6 +35,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent_stack.gateways.external import cron_expr as CRON
 from agent_stack.gateways.external import triggers as TR
 
 
@@ -89,16 +93,6 @@ def pump_once(*, now: datetime | None = None,
     for cfg in configs:
         try:
             if cfg.kind == TR.SCHEDULE:
-                if cfg.interval_minutes <= 0:
-                    summary["skipped"].append(
-                        {"trigger": cfg.name,
-                         "reason": "cron 型由部署层调度器判定，泵不冒充"})
-                    continue
-                slot = _slot_for(cfg, now)
-                if last_runs.get(cfg.name) == slot:
-                    summary["skipped"].append(
-                        {"trigger": cfg.name, "reason": f"时隙 {slot} 已派发"})
-                    continue
                 last = None
                 raw_last = last_runs.get(cfg.name)
                 if raw_last:
@@ -107,9 +101,45 @@ def pump_once(*, now: datetime | None = None,
                             str(raw_last).replace("Z", "+00:00"))
                     except ValueError:  # noqa: swallow（状态里的时间坏了当从未跑过：时隙键仍防重复建账）
                         last = None
-                if not TR.is_due(cfg, last_run=last, now=now):
+                if cfg.interval_minutes > 0:
+                    slot = _slot_for(cfg, now)
+                    if last_runs.get(cfg.name) == slot:
+                        summary["skipped"].append(
+                            {"trigger": cfg.name,
+                             "reason": f"时隙 {slot} 已派发"})
+                        continue
+                    if not TR.is_due(cfg, last_run=last, now=now):
+                        summary["skipped"].append(
+                            {"trigger": cfg.name, "reason": "未到期"})
+                        continue
+                elif cfg.cron.strip():
+                    # cron 型：时隙 = 最近触发时刻（本地时间），幂等
+                    # 与间隔型同口径。表达式非法抛 CronError 进
+                    # errors 明说，不跳过装没事。
+                    cron = CRON.parse(cfg.cron)
+                    due = CRON.due_slot(cron, now, last_run=last)
+                    if due is None:
+                        prev = CRON.prev_at_or_before(cron, now)
+                        if last is not None:
+                            reason = f"时隙 {prev.isoformat()} 已派发"
+                        else:
+                            reason = (f"未到期（最近时隙 {prev.isoformat()} "
+                                      "在首次补派窗口外，下次 "
+                                      f"{CRON.next_after(cron, now).isoformat()}）")
+                        summary["skipped"].append(
+                            {"trigger": cfg.name, "reason": reason})
+                        continue
+                    slot = due.isoformat()
+                    if last_runs.get(cfg.name) == slot:
+                        summary["skipped"].append(
+                            {"trigger": cfg.name,
+                             "reason": f"时隙 {slot} 已派发"})
+                        continue
+                else:
                     summary["skipped"].append(
-                        {"trigger": cfg.name, "reason": "未到期"})
+                        {"trigger": cfg.name,
+                         "reason": "schedule 未配 interval_minutes/cron，"
+                                   "无从判定到期"})
                     continue
                 req, result = TR.dispatch_event(
                     cfg, {"slot": slot}, store=store)

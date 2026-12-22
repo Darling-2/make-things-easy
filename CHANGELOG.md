@@ -20,6 +20,7 @@
 - 验收：`flow.py accept/reject`，打回立链接原交付的返工任务，收据落账。
 - 驾驶舱页面 `/cockpit`：待我决定队列 + 任务卡 + 同源动作白名单。
 - 修订：`flow.py amend` 版本化任务书账本，改目标/加约束暂停重规划。
+- 结构化决策：`flow.py ask` + decision schema，驾驶舱优先结构化字段。
 - 文档：新增 `docs/PRODUCT_UX_ZH.md` 契约与未完成项。
 
 ## [6.80.1] — 2026-12-21

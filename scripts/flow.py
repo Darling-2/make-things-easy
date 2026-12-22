@@ -914,6 +914,27 @@ def cmd_steer(args) -> int:
     return 0
 
 
+def cmd_ask(args) -> int:
+    from agent_stack.apps import decision as DC
+    from agent_stack.runtime.paths import life_dir
+    options = []
+    for raw in args.option or []:
+        label, _, effect = str(raw).partition(":")
+        options.append({"label": label.strip(),
+                        "effect": effect.strip()})
+    try:
+        out = DC.ask(life_dir(), question=args.question,
+                     options=options,
+                     default_if_no_decision=args.default,
+                     topic=args.topic, deadline=args.deadline or None,
+                     who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    print(json.dumps(out, ensure_ascii=False) if args.json
+          else f"✓ 决策请求已进入待决定队列：{out.get('question', '')}")
+    return 0
+
+
 def cmd_amend(args) -> int:
     from agent_stack.apps import amendment as AM
     try:
@@ -1160,6 +1181,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--by", default="")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_steer)
+
+    p = sub.add_parser("ask", help="发起结构化决策请求（问题/选项后果/默认结果）")
+    p.add_argument("topic")
+    p.add_argument("--question", required=True)
+    p.add_argument("--option", action="append", default=[],
+                   help='"选项:后果"，可重复')
+    p.add_argument("--default", required=True,
+                   help="不决定时系统保持什么状态")
+    p.add_argument("--deadline", default="")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ask)
 
     p = sub.add_parser("amend", help="修订任务书：改目标/加硬约束，版本化落账并暂停重规划")
     p.add_argument("topic")

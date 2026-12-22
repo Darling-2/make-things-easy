@@ -41,6 +41,7 @@ CLI 侧同样：status/topics 回的是给外部 agent 的 JSON，中途控制
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -199,7 +200,7 @@ def _decision(item: dict) -> dict:
                         "effect": effect,
                         "cmd": f"agent-stack needs-human {action} "
                                f"{item.get('id', '')}".strip()})
-    return {
+    card = {
         "id": item.get("id", ""),
         "question": _clip(item.get("needs") or item.get("problem")
                           or "需要你处理", 160),
@@ -209,7 +210,26 @@ def _decision(item: dict) -> dict:
                                   "这条提醒会一直挂着",
         "deadline": None,
         "deadline_unknown_reason": "条目未记录截止时间",
+        "structured": False,
     }
+    # 结构化决策行（apps.decision schema）优先：问题/选项后果/
+    # 默认结果/截止以写者为准，动作按钮仍按可执行动作生成。
+    raw = item.get("decision")
+    if isinstance(raw, dict):
+        from agent_stack.apps.decision import validate_decision
+        if not validate_decision(raw):
+            card["question"] = _clip(raw["question"], 200)
+            card["default_if_no_decision"] = _clip(
+                raw["default_if_no_decision"], 200)
+            card["deadline"] = raw.get("deadline")
+            card["deadline_unknown_reason"] = (
+                "" if raw.get("deadline") else "写者未设截止时间")
+            card["choices"] = [
+                {"label": _clip(o["label"], 80),
+                 "effect": _clip(o["effect"], 160)}
+                for o in raw["options"]]
+            card["structured"] = True
+    return card
 
 
 def _next_actions(state: str, name: str, *, has_decision: bool) -> list[dict]:
@@ -422,6 +442,24 @@ def snapshot(store: TopicStore | None = None, *,
     try:
         from agent_stack.flow import human_actions as HA
         pending = HA.list_pending(life=life, store=store)
+        # list_pending 不透传 decision 字段；按 sig 从账本合并结构化决策
+        try:
+            from agent_stack.runtime.paths import life_dir as _life_dir
+            _ledger = (Path(life) if life else _life_dir()) \
+                / "needs-human.jsonl"
+            _by_sig = {}
+            for _ln in _ledger.read_text(
+                    encoding="utf-8").splitlines():
+                if _ln.strip():
+                    _row = json.loads(_ln)
+                    if isinstance(_row, dict) and _row.get("decision"):
+                        _by_sig[str(_row.get("sig") or "")] = \
+                            _row["decision"]
+            for _item in pending.get("items") or []:
+                if str(_item.get("sig") or "") in _by_sig:
+                    _item["decision"] = _by_sig[str(_item["sig"])]
+        except Exception:  # noqa: swallow（结构化合并失败时走自由文本翻译兜底）
+            pass
         for item in pending.get("items") or []:
             topic_name = str(item.get("topic") or "")
             if topic_name and store.exists(topic_name):

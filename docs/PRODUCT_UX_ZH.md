@@ -81,6 +81,16 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
   有效目标可回放；已交付拒绝修订，指向 reject。
 - 驾驶舱投影含 amendment 版本与最近一条修订。
 
+## 结构化决策（apps/decision.py）
+
+- needs-human 行可带 `decision` schema：question / options
+  （label+effect）/ default_if_no_decision / deadline（未知 null）。
+- `flow.py ask <任务> --question ... --option "选项:后果"
+  --default "..."` 是结构化写入入口，同问题幂等；写者缺字段
+  构造即抛。驾驶舱优先结构化字段，旧自由文本行翻译兜底。
+- 存量写者（autonomy/discovery/governance）迁移到 decision_row
+  是后续批次，schema 已就绪。
+
 ## 未完成（诚实标注）
 
 - 驾驶舱页面已落地为独立 `/cockpit`（待我决定队列 + 任务卡 +

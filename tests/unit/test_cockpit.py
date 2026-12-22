@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.apps import acceptance as AC  # noqa: E402
 from agent_stack.apps import amendment as AM  # noqa: E402
+from agent_stack.apps import decision as DC  # noqa: E402
 from agent_stack.apps import cockpit as CK  # noqa: E402
 from agent_stack.apps import onboarding as OB  # noqa: E402
 from agent_stack.apps.user_error import UserError, invalid_choice  # noqa: E402
@@ -237,6 +238,31 @@ class CockpitTests(unittest.TestCase):
         with self.assertRaises(UserError) as ctx:
             AM.amend(self.store, "demo", constraint="太晚了")
         self.assertIn("reject", ctx.exception.next_cmd)
+
+
+    # [I] 结构化决策 schema：写者从严、幂等、驾驶舱优先结构化
+    def test_i_structured_decision(self):
+        with self.assertRaises(UserError):
+            DC.decision_row(question="发布吗", options=[],
+                            default_if_no_decision="保持阻塞")
+        out = DC.ask(self.home / "life", question="要发布到生产吗？",
+                     options=[{"label": "发布", "effect": "立即上线"},
+                              {"label": "暂缓", "effect": "保持预发"}],
+                     default_if_no_decision="保持预发，不上线",
+                     topic="demo")
+        self.assertEqual(out["result"], "asked")
+        again = DC.ask(self.home / "life", question="要发布到生产吗？",
+                       options=[{"label": "发布", "effect": "立即上线"}],
+                       default_if_no_decision="保持预发，不上线",
+                       topic="demo")
+        self.assertEqual(again["result"], "already")
+        snap = CK.snapshot(self.store, life=self.home / "life")
+        card = snap["attention"][0]
+        self.assertTrue(card["structured"])
+        self.assertEqual(card["question"], "要发布到生产吗？")
+        self.assertEqual(card["choices"][0]["label"], "发布")
+        self.assertEqual(card["default_if_no_decision"],
+                         "保持预发，不上线")
 
 
 if __name__ == "__main__":

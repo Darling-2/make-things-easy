@@ -34,7 +34,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 __all__ = ["SerdeError", "register_type", "registered_tags",
-           "dumps", "loads", "encode", "decode"]
+           "dumps", "loads", "encode", "decode",
+           "RECORD_KEY", "register_record", "registered_records",
+           "stamp_record", "check_record", "field_validator"]
 
 _TAG = "__type__"
 
@@ -131,3 +133,94 @@ register_type("datetime", datetime, lambda v: v.isoformat(),
 register_type("date", date, lambda v: v.isoformat(), date.fromisoformat)
 # Path 是工厂类，实例精确类型是 PosixPath/WindowsPath，按平台注册。
 register_type("path", type(Path()), str, Path)
+
+
+# ── 记录类型白名单（第八批：store 读面逐面迁移）──────────────────
+# 整文件信封会打断直读 meta.json/unit.json 的旧读者（v2 脚本、看板），
+# 故记录面用带内标记：新写带 ``_record_type``，旧读者忽略多余字段；
+# 旧格式（无标记）兼容读，但同样过校验器——坏字段明确报错，不静默
+# 当空账。标记与期望类型不符（串文件/伪造）一律 SerdeError。
+RECORD_KEY = "_record_type"
+
+# tag -> validate(dict)（抛 ValueError/SerdeError 表示记录不合法）
+_RECORDS: dict[str, Callable] = {}
+
+
+def register_record(tag: str, validate: Callable) -> None:
+    """在代码里注册一个记录类型及其校验器。重复注册直接炸，
+    与 register_type 同纪律：同一 tag 不许悄悄换语义。"""
+    tag = str(tag or "").strip()
+    if not tag or tag == _TAG:
+        raise SerdeError(f"非法 record tag：{tag!r}")
+    if tag in _RECORDS:
+        raise SerdeError(f"record tag 重复注册：{tag!r}")
+    _RECORDS[tag] = validate
+
+
+def registered_records() -> tuple[str, ...]:
+    return tuple(sorted(_RECORDS))
+
+
+def check_record(tag: str, d: Any, *, where: str = "") -> dict:
+    """校验一条记录 dict 并原样返回。无标记=旧格式兼容读（仍校验）；
+    标记不符/未注册 tag/字段不合法一律 SerdeError，带 where 定位。"""
+    validate = _RECORDS.get(tag)
+    if validate is None:
+        raise SerdeError(f"未注册 record tag {tag!r}（{where or tag}）")
+    if not isinstance(d, dict):
+        raise SerdeError(
+            f"记录不是 object：{where or tag} 实际 {type(d).__name__}")
+    marker = d.get(RECORD_KEY)
+    if marker is not None and marker != tag:
+        raise SerdeError(
+            f"记录类型标记不符：{where or tag} 期望 {tag!r} 实际 {marker!r}")
+    try:
+        validate(d)
+    except SerdeError:
+        raise
+    except ValueError as exc:
+        raise SerdeError(f"记录校验失败：{where or tag}：{exc}") from exc
+    return d
+
+
+def stamp_record(tag: str, d: dict, *, where: str = "") -> dict:
+    """写前校验 + 打类型标记，返回新 dict（不改入参）。
+    校验不过在落盘前就炸，不写半截坏账。"""
+    check_record(tag, d, where=where)
+    return {**d, RECORD_KEY: tag}
+
+
+def field_validator(*, str_fields=(), int_fields=(), float_fields=(),
+                    bool_fields=(), dict_fields=(), list_fields=(),
+                    enum_fields=None) -> Callable:
+    """按字段类型表生成记录校验器：只查**出现**的字段（缺字段=旧格式
+    补默认的既有纪律），未知字段放行（v2 共存/前向兼容）。
+    int 排除 bool（bool 是 int 子类，True 当 rev 是数据坏了）。"""
+    enums = dict(enum_fields or {})
+
+    def validate(d: dict) -> None:
+        for key in str_fields:
+            if key in d and not isinstance(d[key], str):
+                raise ValueError(f"字段 {key} 不是 str：{d[key]!r}")
+        for key in int_fields:
+            if key in d and (isinstance(d[key], bool)
+                             or not isinstance(d[key], int)):
+                raise ValueError(f"字段 {key} 不是 int：{d[key]!r}")
+        for key in float_fields:
+            if key in d and (isinstance(d[key], bool)
+                             or not isinstance(d[key], (int, float))):
+                raise ValueError(f"字段 {key} 不是 number：{d[key]!r}")
+        for key in bool_fields:
+            if key in d and not isinstance(d[key], bool):
+                raise ValueError(f"字段 {key} 不是 bool：{d[key]!r}")
+        for key in dict_fields:
+            if key in d and not isinstance(d[key], dict):
+                raise ValueError(f"字段 {key} 不是 object：{d[key]!r}")
+        for key in list_fields:
+            if key in d and not isinstance(d[key], list):
+                raise ValueError(f"字段 {key} 不是 list：{d[key]!r}")
+        for key, allowed in enums.items():
+            if key in d and d[key] not in allowed:
+                raise ValueError(f"字段 {key} 值非法：{d[key]!r}")
+
+    return validate

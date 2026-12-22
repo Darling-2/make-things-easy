@@ -424,6 +424,14 @@ def report_failure(model: str, provider: str = "", reason: str = "") -> int:
     代价是极小的一类漏记：正好在收工瞬间真的 503 的模型不会被冷却——
     下一班进程自己会再撞一次并记上。反过来（把健康模型冷却掉）是
     "开局就没额度"，实测 2026-11-04 05:23:48 的 agent-conductor 就是这么死的。
+
+    **上报载荷先脱敏。** `reason` 多半是上游原始输出的截断（调用方
+    `out[:200]` 之类），可能带 api key / token / bearer 形状；它会经
+    `policy.fail` 落进状态文件的 `last_fail` 并被 status/doctor 面
+    读出。入口处统一过 `ports.obslog.redact`（与护栏/转录同一口径），
+    密钥原文不进账本。`cool=N` / `429` / `resets in` 等冷却解析信号
+    不命中脱敏模式，解析口径不变；model/provider 是标识不是载荷，
+    原样传（脱敏会破坏冷却的兄弟键匹配）。
     """
     try:
         from agent_stack.runtime import shutdown as SHUTDOWN
@@ -431,7 +439,8 @@ def report_failure(model: str, provider: str = "", reason: str = "") -> int:
             return 0
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到旗就按原来的行为写）
         pass
-    return policy.fail(model, provider, reason)
+    from agent_stack.ports.obslog import redact
+    return policy.fail(model, provider, redact(str(reason or "")))
 
 
 def report_ok(model: str, provider: str = "") -> None:

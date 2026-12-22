@@ -11,6 +11,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from agent_stack.contracts import serde as SERDE
 from agent_stack.contracts.unit import ControlState, QuadPhase, QuadUnit, ScheduleState
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports.state import fsync_dir
@@ -18,6 +19,29 @@ from agent_stack.store.topic import TopicStore, now
 
 
 _ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
+#: 记录类型标记（第八批 serde 逐面迁移）：unit.json 新写带
+#: ``_record_type``，旧格式兼容读但过校验（枚举/容器 from_dict 已查，
+#: 这里补 str/int/bool 字段类型——rev="x" 以前能读进来到 CAS 才炸）。
+UNIT_RECORD = "quad_unit.v1"
+
+
+def _validate_unit(d: dict) -> None:
+    SERDE.field_validator(
+        str_fields=("unit_id", "topic_id", "goal", "session_affinity",
+                    "mode", "worktree", "failure_reason", "pause_id",
+                    "active_attempt_id", "superseded_by", "last_infra_at",
+                    "execution_mode", "phase_mode"),
+        int_fields=("rev", "created_seq", "epoch", "infra_streak"),
+        bool_fields=("macro_subdivision_used", "replan_pending"),
+    )(d)
+    if d.get("parent_id") is not None and \
+            not isinstance(d.get("parent_id"), str):
+        raise ValueError(f"字段 parent_id 不是 str/None：{d['parent_id']!r}")
+    QuadUnit.from_dict(d)  # 枚举域 + 容器形状（既有校验，复用不重写）
+
+
+SERDE.register_record(UNIT_RECORD, _validate_unit)
 
 
 def _json_fingerprint(payload: dict) -> str:
@@ -73,14 +97,24 @@ class QuadStore:
                 FILELOCK.unlock(lock)
 
     @staticmethod
-    def _read(path: Path) -> dict:
+    def _read(path: Path, record_tag: str = "") -> dict:
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            d = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
+        except ValueError as exc:
+            if record_tag:
+                raise SERDE.SerdeError(
+                    f"记录文件坏 JSON：{path}：{exc}") from exc
+            raise
+        if record_tag:
+            return SERDE.check_record(record_tag, d, where=str(path))
+        return d
 
     @staticmethod
-    def _atomic(path: Path, d: dict) -> None:
+    def _atomic(path: Path, d: dict, record_tag: str = "") -> None:
+        if record_tag:
+            d = SERDE.stamp_record(record_tag, d, where=str(path))
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
@@ -100,17 +134,17 @@ class QuadStore:
         with self._locked():
             path = self._path(uid)
             if path.exists():
-                return QuadUnit.from_dict(self._read(path))
+                return QuadUnit.from_dict(self._read(path, UNIT_RECORD))
             context = dict(inherit_context or {})
             from agent_stack.contracts.unit_spec import normalize_spec
             rec = QuadUnit(unit_id=uid, topic_id=self.topic, parent_id=None,
                            goal=str(goal), inherit_context=context,
                            spec=normalize_spec(context, goal=str(goal)))
-            self._atomic(path, rec.to_dict())
+            self._atomic(path, rec.to_dict(), UNIT_RECORD)
             return rec
 
     def load(self, unit_id: str) -> QuadUnit:
-        d = self._read(self._path(unit_id))
+        d = self._read(self._path(unit_id), UNIT_RECORD)
         if not d:
             raise KeyError(f"Unit 不存在：{self.topic}/{unit_id}")
         return QuadUnit.from_dict(d)
@@ -129,7 +163,7 @@ class QuadStore:
         self.corrupt_units: list[str] = []
         for path in sorted(self.root.glob("*/unit.json")):
             try:
-                out.append(QuadUnit.from_dict(self._read(path)))
+                out.append(QuadUnit.from_dict(self._read(path, UNIT_RECORD)))
             except Exception:  # noqa: BLE001  # noqa: swallow（坏文件隔离：一个叶子损坏不砖全树，清单供上层报告）
                 self.corrupt_units.append(str(path))
         out.sort(key=lambda u: (u.created_seq, u.unit_id))
@@ -152,7 +186,7 @@ class QuadStore:
                 directory = self.root / uid
                 unit_path = directory / "unit.json"
                 if unit_path.exists():
-                    row = QuadUnit.from_dict(self._read(unit_path))
+                    row = QuadUnit.from_dict(self._read(unit_path, UNIT_RECORD))
                     if row.unit_id != uid or row.parent_id != parent_id:
                         raise RuntimeError(f"子 Unit 事务恢复拒绝删除非本事务目录：{uid}")
                     shutil.rmtree(directory)
@@ -160,7 +194,7 @@ class QuadStore:
         fsync_dir(self.root)
 
     def _write(self, rec: QuadUnit) -> None:
-        self._atomic(self._path(rec.unit_id), rec.to_dict())
+        self._atomic(self._path(rec.unit_id), rec.to_dict(), UNIT_RECORD)
 
     def update(self, unit_id: str, *, expected_rev: int | None = None,
                **fields) -> QuadUnit:

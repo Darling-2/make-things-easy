@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（123 个，[A14] 会核对这张表）
+### 14.1 单测清单（126 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -298,6 +298,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_console_views.py` | 控制台 swarm 只读投影（拓扑/gate/分歧/触发源） |
 | `test_swarm_cron.py` | 五字段 cron 求值器 + pump cron 派发 |
 | `test_swarm_panel_f1.py` | F1 面板双路径 + 预算信封记账 |
+| `test_swarm_input_guardrail.py` | CLI input 预筛 + report_failure 脱敏 |
+| `test_swarm_serde_store.py` | store 三面 typed 迁移/坏账 fail-closed |
+| `test_swarm_session_replay.py` | session 回放 opt-in/额度裁剪/预筛留痕 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |

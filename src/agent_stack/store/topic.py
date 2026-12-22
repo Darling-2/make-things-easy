@@ -39,6 +39,7 @@ from agent_stack.contracts import (
 )
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.contracts import serde as SERDE
 from agent_stack.ports.state import fsync_dir
 
 WORKSTREAMS_FILE = "workstreams.json"
@@ -69,6 +70,51 @@ _WS_RESERVED = ("state", "rev")
 _ROSTER_REQUIRED = ("unit_id", "unit_kind", "required_for_join",
                     "order_key", "created_seq")
 _ROSTER_KINDS = {"topic", "workstream"}
+
+#: 记录类型标记（第八批 serde 逐面迁移）：新写带 ``_record_type``，
+#: 旧格式无标记兼容读但同样过校验；坏 JSON/坏字段明确 SerdeError，
+#: 不再静默当空账（旧行为会把损坏 meta 当 legacy topic 并可能覆盖写）。
+TOPIC_RECORD = "topic.v1"
+WORKSTREAM_RECORD = "workstream.v1"
+WORKSTREAMS_RECORD = "workstreams.v1"
+
+
+def _dataclass_validator(cls, *, enum_fields=None, dict_fields=()):
+    """按契约字段注解生成校验器：str/int/float/bool/dict/list 字段
+    出现时类型必须对；注解为契约类（如 Topic.tag）按 dict 查。"""
+    buckets = {"str": [], "int": [], "float": [], "bool": [],
+               "dict": list(dict_fields), "list": []}
+    for f in dc_fields(cls):
+        ann = str(f.type)
+        for kind in buckets:
+            if ann == kind or ann.startswith(kind + "["):
+                buckets[kind].append(f.name)
+                break
+        else:
+            buckets["dict"].append(f.name)
+    return SERDE.field_validator(
+        str_fields=buckets["str"], int_fields=buckets["int"],
+        float_fields=buckets["float"], bool_fields=buckets["bool"],
+        dict_fields=buckets["dict"], list_fields=buckets["list"],
+        enum_fields=enum_fields)
+
+
+SERDE.register_record(TOPIC_RECORD, _dataclass_validator(
+    Topic, enum_fields={"phase": {x.value for x in TopicPhase} | {""}}))
+SERDE.register_record(WORKSTREAM_RECORD, _dataclass_validator(
+    Workstream, enum_fields={"state": {x.value for x in WorkstreamState}}))
+
+
+def _validate_workstreams_file(d: dict) -> None:
+    rows = d.get("workstreams", [])
+    if not isinstance(rows, list):
+        raise ValueError(f"字段 workstreams 不是 list：{rows!r}")
+    for i, row in enumerate(rows):
+        SERDE.check_record(WORKSTREAM_RECORD, row,
+                           where=f"workstreams[{i}]")
+
+
+SERDE.register_record(WORKSTREAMS_RECORD, _validate_workstreams_file)
 
 
 class StoreConflictError(RuntimeError):
@@ -184,7 +230,8 @@ class TopicStore:
 
     # ── 原子读写 ──────────────────────────────────────────
     @contextmanager
-    def _locked(self, path: Path, default: dict):
+    def _locked(self, path: Path, default: dict,
+                record_tag: str = ""):
         """读—改—写，全程 flock。**锁文件与目标文件分开**：
         锁目标文件本身会让 `os.replace` 换掉 inode，后到的进程锁住的是
         一个已经不存在的 inode——它以为自己拿到了锁，其实没有。
@@ -194,13 +241,25 @@ class TopicStore:
         with open(lock, "a+") as fh:
             FILELOCK.lock(fh)
             try:
-                try:
-                    d = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(d, dict):
+                if record_tag and path.exists():
+                    # 已迁移面：坏 JSON/坏字段明确报错且**不覆盖写**——
+                    # 静默当空账再写回等于亲手抹掉损坏证据与原账。
+                    try:
+                        d = json.loads(path.read_text(encoding="utf-8"))
+                    except ValueError as exc:
+                        raise SERDE.SerdeError(
+                            f"记录文件坏 JSON：{path}：{exc}") from exc
+                    SERDE.check_record(record_tag, d, where=str(path))
+                else:
+                    try:
+                        d = json.loads(path.read_text(encoding="utf-8"))
+                        if not isinstance(d, dict):
+                            d = dict(default)
+                    except (OSError, ValueError):
                         d = dict(default)
-                except (OSError, ValueError):
-                    d = dict(default)
                 yield d
+                if record_tag:
+                    d = SERDE.stamp_record(record_tag, d, where=str(path))
                 self._atomic(path, d)
             finally:
                 FILELOCK.unlock(fh)
@@ -219,7 +278,17 @@ class TopicStore:
             Path(tmp).unlink(missing_ok=True)
             raise
 
-    def _read(self, path: Path, default: dict) -> dict:
+    def _read(self, path: Path, default: dict,
+              record_tag: str = "") -> dict:
+        if record_tag:
+            if not path.exists():
+                return dict(default)
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise SERDE.SerdeError(
+                    f"记录文件坏 JSON：{path}：{exc}") from exc
+            return SERDE.check_record(record_tag, d, where=str(path))
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
             return d if isinstance(d, dict) else dict(default)
@@ -228,7 +297,7 @@ class TopicStore:
 
     # ── topic ─────────────────────────────────────────────
     def load(self, name: str) -> Topic:
-        d = self._read(self.dir(name) / META_FILE, {})
+        d = self._read(self.dir(name) / META_FILE, {}, TOPIC_RECORD)
         d.setdefault("name", name)
         # **没有 phase 字段 = v2 遗留**。默认成 received 会让 v3 一上线
         # 就把 12 个历史 topic 当成新任务重跑（它们的账本/工作区是 v2 形状，
@@ -241,7 +310,7 @@ class TopicStore:
         """新建 topic。**已存在时只更新 goal 与 tag，不改 phase**——
         重跑同一 topic 不该把它打回 received。"""
         n = _safe(name)
-        with self._locked(self.dir(n) / META_FILE, {}) as d:
+        with self._locked(self.dir(n) / META_FILE, {}, TOPIC_RECORD) as d:
             if d.get("created_at"):
                 d["goal"] = goal[:12000]
                 d["tag"] = tag.to_dict()
@@ -260,7 +329,7 @@ class TopicStore:
         return self.load(n)
 
     def set_phase(self, name: str, phase: str, **extra) -> Topic:
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             leaving = str(d.get("phase")) != str(phase)
             d["phase"] = str(phase)
             d["updated_at"] = _clamp_stamp(d)
@@ -279,7 +348,7 @@ class TopicStore:
     def put_human_feedback(self, name: str, key: str, value: str) -> None:
         """原子写一条人工意见槽。读—改—写在 `_locked` 里完成：并行 Unit
         的 step 同时清槽/写槽时，先 load 再 set_phase 会把别人的删除写回来。"""
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             fb = d.get("human_feedback")
             fb = dict(fb) if isinstance(fb, dict) else {}
             fb[str(key)] = str(value)
@@ -289,7 +358,7 @@ class TopicStore:
     def drop_human_feedback(self, name: str, match) -> list[str]:
         """原子删除 human_feedback 中满足 `match(key, value)` 的槽，返回被删 key。"""
         removed: list[str] = []
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             fb = d.get("human_feedback")
             if not isinstance(fb, dict):
                 return []
@@ -310,7 +379,7 @@ class TopicStore:
         （上游好了一次，累计数还挂着 3，下一次抖动就直接暂停）。
         它同样用在 `rounds` 的停滞判定上，所以放在这里而不是 flow 层。
         """
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             rounds = d.setdefault("rounds", {})
             rounds[str(phase)] = max(0, int(value))
             d["updated_at"] = _clamp_stamp(d)
@@ -318,7 +387,7 @@ class TopicStore:
         return n
 
     def bump_round(self, name: str, phase: str) -> int:
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             rounds = d.setdefault("rounds", {})
             rounds[str(phase)] = int(rounds.get(str(phase), 0)) + 1
             d["updated_at"] = _clamp_stamp(d)
@@ -326,14 +395,14 @@ class TopicStore:
         return n
 
     def set_tag(self, name: str, tag: TopicTag) -> Topic:
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             d["tag"] = tag.to_dict()
             d["updated_at"] = _clamp_stamp(d)
         return self.load(name)
 
     def mark_started(self, name: str) -> Topic:
         """登记"这一轮真的轮到它了"。同优先级轮转按这个时间排序。"""
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             d["last_started_at"] = _clamp_stamp(d)
         return self.load(name)
 
@@ -408,15 +477,21 @@ class TopicStore:
 
     # ── 工作流 ────────────────────────────────────────────
     def load_workstreams(self, name: str) -> list[Workstream]:
-        d = self._read(self.dir(name) / WORKSTREAMS_FILE, {})
-        rows = d.get("workstreams") if isinstance(d.get("workstreams"), list) else []
-        return [Workstream.from_dict(x) for x in rows if isinstance(x, dict)]
+        # 坏行明确报错（check_record 在 _read 内逐行校验），
+        # 不再 isinstance 过滤静默丢行。
+        d = self._read(self.dir(name) / WORKSTREAMS_FILE, {},
+                       WORKSTREAMS_RECORD)
+        return [Workstream.from_dict(x)
+                for x in d.get("workstreams") or []]
 
     def save_workstreams(self, name: str, ws: list[Workstream]) -> None:
         with self._locked(self.dir(name) / WORKSTREAMS_FILE,
-                          {"version": 1, "workstreams": []}) as d:
+                          {"version": 1, "workstreams": []},
+                          WORKSTREAMS_RECORD) as d:
             d["version"] = 1
-            d["workstreams"] = [x.to_dict() for x in ws]
+            d["workstreams"] = [SERDE.stamp_record(WORKSTREAM_RECORD,
+                                                   x.to_dict())
+                                for x in ws]
             d["updated_at"] = now()
 
     # ── 功能账本（v6.24）────────────────────────────────────
@@ -441,7 +516,8 @@ class TopicStore:
         """按 id 更新一个工作流。不存在返回 None（不静默创建）。"""
         out: Workstream | None = None
         with self._locked(self.dir(name) / WORKSTREAMS_FILE,
-                          {"version": 1, "workstreams": []}) as d:
+                          {"version": 1, "workstreams": []},
+                          WORKSTREAMS_RECORD) as d:
             rows = d.setdefault("workstreams", [])
             for i, row in enumerate(rows):
                 if str(row.get("id") or "") != str(ws_id):
@@ -496,7 +572,7 @@ class TopicStore:
         meta_path = self.dir(name) / META_FILE
         if not meta_path.exists():
             raise KeyError(f"topic 不存在：{name}（meta.json 缺失，拒绝凭空转移）")
-        with self._locked(meta_path, {}) as d:
+        with self._locked(meta_path, {}, TOPIC_RECORD) as d:
             # 缺 phase 字段 = v2 遗留（与 load():171-173 同一条纪律）。
             cur = str(d.get("phase") or "").strip() or TopicPhase.LEGACY.value
             if cur != str(expected_phase):
@@ -526,7 +602,8 @@ class TopicStore:
                                    _WS_RESERVED)
         out: Workstream | None = None
         with self._locked(self.dir(topic) / WORKSTREAMS_FILE,
-                          {"version": 1, "workstreams": []}) as d:
+                          {"version": 1, "workstreams": []},
+                          WORKSTREAMS_RECORD) as d:
             rows = d.setdefault("workstreams", [])
             for i, row in enumerate(rows):
                 if str(row.get("id") or "") != str(ws_id):
@@ -562,7 +639,7 @@ class TopicStore:
         meta_path = self.dir(name) / META_FILE
         if not meta_path.exists():
             raise KeyError(f"topic 不存在：{name}（meta.json 缺失，拒绝凭空入册）")
-        with self._locked(meta_path, {}) as d:
+        with self._locked(meta_path, {}, TOPIC_RECORD) as d:
             roster = d.setdefault("roster", [])
             for row in roster:
                 if isinstance(row, dict) and str(row.get("unit_id") or "") \
@@ -599,7 +676,7 @@ class TopicStore:
         meta_path = self.dir(name) / META_FILE
         if not meta_path.exists():
             raise KeyError(f"topic 不存在：{name}")
-        with self._locked(meta_path, {}) as d:
+        with self._locked(meta_path, {}, TOPIC_RECORD) as d:
             roster = d.get("roster")
             if not isinstance(roster, list):
                 raise KeyError(

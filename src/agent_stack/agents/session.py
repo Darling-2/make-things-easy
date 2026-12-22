@@ -209,7 +209,8 @@ def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
 # 写了不认识的词：日志警告并按默认处理——配置笔误不能悄悄关掉护栏。
 # 覆盖两条路径：外部驱动（_run_via_driver）与 CLI/Hermes（_run_inner
 # 在完整输出组装后、落转录/回调用方之前的收口点判定；CLI 无流式
-# 分段，_execute 返回的即完整输出）。
+# 分段，_execute 返回的即完整输出）。input 预筛两条路径同口径：
+# prompt 定稿后、执行前只记录命中（日志 + 转录 meta），永不阻断。
 def _guardrail_modes(log: Callable[[str], None]) -> set[str]:
     raw = os.environ.get("AGENT_STACK_GUARDRAILS", "").strip().lower()
     if not raw:
@@ -620,6 +621,14 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
         log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
 
+    # input 注入预筛（CLI/Hermes 路径，与外部驱动同口径）：prompt 已
+    # 定稿（含角色身份与 MCP 清单）、执行前只记录命中，永不阻断；
+    # 命中进转录 meta 留痕。modes 在此算一次，下方 output 护栏收口
+    # 复用同一份，配置笔误警告只打一次。
+    guard_modes = _guardrail_modes(log)
+    input_hits = _input_prescreen(full, log) \
+        if "input" in guard_modes else []
+
     # ② 沙箱策略：Linux 默认 fail-closed；无 bwrap 的平台按配置显式降级。
     sandbox_note = ""
     if sandbox:
@@ -921,7 +930,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 # 早退点同样带输出尾巴回调用方，过同一道 output 护栏。
                 _, error, _guard_error, _hits = _apply_output_guardrail(
                     1, error, "", role=role,
-                    modes=_guardrail_modes(log), log=log)
+                    modes=guard_modes, log=log)
                 if _hits:
                     error = f"{error}；{_guard_error}"
                 log(f"  ! {error}")
@@ -946,14 +955,18 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         # 组装，在落转录/回调用方之前判定（与外部驱动路径同口径）。
         rc, out, guard_error, guard_hits = _apply_output_guardrail(
             int(rc), out or "", "", role=role,
-            modes=_guardrail_modes(log), log=log)
+            modes=guard_modes, log=log)
         # 会话结束后先把这一轮写进系统自己的转录账本：Hermes 的 state.db
         # 之外也必须留住"谁、用什么模型、看了什么、说了什么、产出了什么"。
         note = "stopped" if killed_by_us else \
             ("sandbox-off" if sandbox_note == "off" else "")
         if guard_hits:
             note = (note + ";" if note else "") + "guardrail-tripwire"
-        guard_meta = {"guardrail_tripped": guard_hits} if guard_hits else {}
+        guard_meta = {}
+        if guard_hits:
+            guard_meta["guardrail_tripped"] = guard_hits
+        if input_hits:
+            guard_meta["input_prescreen"] = input_hits
         _transcribe(
             root=(getattr(store, "root", None) or topics_root()),
             role=role, driver="cli", topic=topic_k, key=skey,

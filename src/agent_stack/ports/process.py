@@ -36,12 +36,22 @@ def _win_kernel32():
         k32.GetExitCodeProcess.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
-        _WIN_API = (ctypes, wintypes, k32)
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD),
+                        ("dwHighDateTime", wintypes.DWORD)]
+
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME)]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        _WIN_API = (ctypes, wintypes, k32, _FILETIME)
     return _WIN_API
 
 
 def _win_alive(pid: int) -> bool:
-    ctypes, wintypes, k32 = _win_kernel32()
+    ctypes, wintypes, k32, _filetime = _win_kernel32()
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     STILL_ACTIVE = 259
     ERROR_ACCESS_DENIED = 5
@@ -79,24 +89,65 @@ def alive(pid: int) -> bool:
     return True
 
 
+def _win_identity(pid: int) -> str | None:
+    """Windows 指纹：GetProcessTimes 的创建时间（FILETIME 100ns 滴答）。
+    进程不存在/无权查询 → None（未知，不伪造）。"""
+    ctypes, wintypes, k32, filetime = _win_kernel32()
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created, exited, kernel, user = (filetime(), filetime(),
+                                         filetime(), filetime())
+        if not k32.GetProcessTimes(handle, ctypes.byref(created),
+                                   ctypes.byref(exited),
+                                   ctypes.byref(kernel),
+                                   ctypes.byref(user)):
+            return None
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return f"win-create:{ticks}" if ticks else None
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _ps_identity(pid: int) -> str | None:
+    """无 /proc 的 POSIX（macOS/BSD）指纹：`ps -o lstart=` 的启动时刻。
+    秒级分辨率——同秒内 pid 复用理论上撞指纹，概率远低于无校验；
+    LC_ALL/TZ 钉死，免得记录与复核时 locale/时区不同把同一进程
+    读成两个指纹（误拒方向安全，但会让合法 terminate 失败）。"""
+    from . import exec as _PEXEC
+    result = _PEXEC.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                        timeout=10, env={"LC_ALL": "C", "TZ": "UTC0"})
+    text = " ".join((result.out or "").split())
+    if not result.ok or not text or not any(c.isdigit() for c in text):
+        return None
+    return f"ps-lstart:{text}"
+
+
 def identity(pid: int) -> str | None:
-    """进程身份指纹：Linux 读 /proc/<pid>/stat 的 starttime（第 22 字段，
-    自开机以来的时钟滴答）——pid 会被复用，(pid, starttime) 不会。
-    记下 pid 时同时记 identity，terminate 前传回校验，防误杀复用者。
-    非 Linux / 读不到 → None（未知，不伪造）；调用方拿到 None 时
-    terminate 的身份校验降级为只看 pid，这一点在 terminate 文档明示。
+    """进程身份指纹——pid 会被复用，(pid, 启动时刻) 不会。记下 pid 时
+    同时记 identity，terminate 前传回校验，防误杀复用者。
+
+    Linux 读 /proc/<pid>/stat 的 starttime（第 22 字段，自开机以来的
+    时钟滴答）；macOS/BSD 无 /proc，走 `ps -o lstart=`；Windows 走
+    GetProcessTimes 创建时间。读不到 → None（未知，不伪造）；调用方
+    拿到 None 时 terminate 的身份校验降级为只看 pid，这一点在
+    terminate 文档明示。
     """
     try:
         pid = int(pid)
     except (TypeError, ValueError):
         return None
-    if pid <= 0 or os.name == "nt":
+    if pid <= 0:
         return None
+    if os.name == "nt":
+        return _win_identity(pid)
     try:
         raw = open(f"/proc/{pid}/stat", "rb").read().decode(
             "utf-8", "replace")
-    except OSError:  # noqa: swallow（进程已不在或无 /proc：身份未知）
-        return None
+    except OSError:  # noqa: swallow（无 /proc 走 ps；进程已不在 ps 也读不到）
+        return _ps_identity(pid)
     # comm 字段在括号内且可含空格/括号，从最后一个 ')' 后切分：
     # 其后字段依次是 state(3) ppid(4) ... starttime(22)，下标 19。
     try:
@@ -112,8 +163,8 @@ def terminate(pid: int, *, force: bool = False,
 
     `expect_identity`：记录 pid 时用 `identity(pid)` 取得的指纹。
     给了就必须在发信号前复核：指纹不符 = pid 已被复用成别的进程，
-    拒绝发信号并抛 OSError（误杀无关进程比没杀掉更糟）。当前平台
-    取不到指纹（非 Linux）时校验降级为只看 pid——降级是明示的，
+    拒绝发信号并抛 OSError（误杀无关进程比没杀掉更糟）。取不到
+    指纹（进程无权查询/已不在）时校验降级为只看 pid——降级是明示的，
     不是假装验过。没给 expect_identity 时行为与旧版一致（只看 pid），
     新调用方应传。
 

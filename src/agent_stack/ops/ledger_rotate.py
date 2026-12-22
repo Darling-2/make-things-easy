@@ -12,6 +12,10 @@
   "open→flock→写→close"逐行模式：已 open 旧 inode、等锁的写者
   在轮转后会把那一行写进旧代 `.1`——行不丢，只是落在旧代，
   读取方按多代合并或尾部窗口聚合都能看见。
+- Windows 例外：Python 打开的文件没有 FILE_SHARE_DELETE，自己
+  open+锁住当前文件时 os.replace 必然失败（CI 实证）。Windows
+  改锁 sidecar `<name>.rotate.lock` 再 rename；写者正 open 当前
+  文件时 replace 仍会失败，短重试后返回 False 下一拍再试。
 
 配置：`AGENT_STACK_LEDGER_MAX_MB`（缺省 32，<=0 关闭轮转）、
 `AGENT_STACK_LEDGER_KEEP`（缺省 4 代）。坏值回退缺省，不崩调用方。
@@ -19,6 +23,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 ENV_MAX_MB = "AGENT_STACK_LEDGER_MAX_MB"
@@ -63,6 +68,20 @@ def generations(path: Path | str) -> list[Path]:
     return out
 
 
+def _replace_retry(src: Path, dst: Path) -> None:
+    """os.replace + 短重试：Windows 上目标/源被写者短暂 open 时
+    replace 抛 PermissionError，写者逐行 open→写→close 很快释放；
+    重试耗尽仍抛，由 rotate_if_big 收成 False 下一拍再试。"""
+    for attempt in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _rotate_locked(p: Path, keep: int) -> bool:
     """已持锁时做 rename 链。返回是否真的轮转了。"""
     if keep <= 0:
@@ -78,8 +97,8 @@ def _rotate_locked(p: Path, keep: int) -> bool:
     for i in range(keep - 1, 0, -1):
         src = p.with_name(f"{p.name}.{i}")
         if src.exists():
-            os.replace(src, p.with_name(f"{p.name}.{i + 1}"))
-    os.replace(p, p.with_name(f"{p.name}.1"))
+            _replace_retry(src, p.with_name(f"{p.name}.{i + 1}"))
+    _replace_retry(p, p.with_name(f"{p.name}.1"))
     # 新建空当前文件：后续 append 写新代；目录刷盘防掉电丢 rename。
     with open(p, "a", encoding="utf-8") as fh:
         fh.flush()
@@ -115,7 +134,11 @@ def rotate_if_big(path: Path | str, *, limit: int | None = None,
         if already_locked:
             return _rotate_locked(p, gens)
         from agent_stack.ports import filelock as FILELOCK
-        with open(p, "a+", encoding="utf-8") as fh:
+        # Windows 不能 rename 自己 open 着的文件，锁 sidecar 不锁本体；
+        # POSIX 锁本体与 obslog 写者同锁，串行口径不变。
+        lock_path = (p.with_name(f"{p.name}.rotate.lock")
+                     if os.name == "nt" else p)
+        with open(lock_path, "a+", encoding="utf-8") as fh:
             FILELOCK.lock(fh)
             try:
                 # 锁内复核：等锁期间别人可能已轮转，当前文件已变小。

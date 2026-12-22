@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Callable
 
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import process as PPROC
 from agent_stack.runtime import paths as PATHS
 from agent_stack.runtime import platform_resources as PR
 
@@ -700,9 +701,11 @@ def _pid_alive(pid: object) -> bool:
     if pid_i == os.getpid():
         return True
     if os.name == "nt":
-        # Windows 没有安全的 kill(pid, 0) 探活口径；靠 TTL 回收，
-        # 绝不为了探活给别的进程发信号。
-        return True
+        # Windows 探活走 ports.process（OpenProcess+GetExitCodeProcess，
+        # 绝不用 kill(pid, 0)——那在 Windows 是 TerminateProcess）。
+        # 只靠 TTL 的话 owner 被杀后槽位还要占满整个 TTL（CI 实证：
+        # 子进程终止后 active_sessions 仍报 1）。
+        return PPROC.alive(pid_i)
     try:
         os.kill(pid_i, 0)
     except ProcessLookupError:

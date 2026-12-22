@@ -163,8 +163,8 @@ class ExecHardLimitsTest(unittest.TestCase):
         self.assertLessEqual(len(r.out), PEXEC.MAX_OUTPUT_BYTES + 64)
 
     def test_terminate_identity_mismatch_refused(self):
-        if os.name == "nt":
-            self.skipTest("identity 指纹仅 Linux /proc")
+        # identity 三平台都有指纹（Linux /proc、macOS ps lstart、
+        # Windows GetProcessTimes），不再按平台 skip——CI 就是验证面。
         import subprocess as sp
         child = sp.Popen([sys.executable, "-c",
                           "import time; time.sleep(30)"],

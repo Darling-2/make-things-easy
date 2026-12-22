@@ -388,8 +388,25 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
                       "age_s": age_s,
                       "stale": bool(age_s is not None and age_s > 3600
                                     and state in ("running", "blocked"))},
+        "amendment": _amendment_summary(store, name),
         "_phase": phase,
     }
+
+
+def _amendment_summary(store: TopicStore, name: str) -> dict:
+    try:
+        from agent_stack.apps import amendment as AM
+        rows = AM.amendments(store, name)
+    except Exception:  # noqa: swallow（修订账读不到时投影标注未知，不整页崩）
+        return {"version": None, "latest": None,
+                "unknown_reason": "修订账本读取失败"}
+    if not rows:
+        return {"version": 0, "latest": None}
+    last = rows[-1]
+    return {"version": int(last.get("version") or len(rows)),
+            "latest": {"kind": last.get("kind", ""),
+                       "text": _clip(str(last.get("text") or ""), 120),
+                       "at": last.get("at", "")}}
 
 
 def snapshot(store: TopicStore | None = None, *,

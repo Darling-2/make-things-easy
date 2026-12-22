@@ -914,6 +914,22 @@ def cmd_steer(args) -> int:
     return 0
 
 
+def cmd_amend(args) -> int:
+    from agent_stack.apps import amendment as AM
+    try:
+        out = AM.amend(_store(), args.topic, goal=args.goal,
+                       constraint=args.constraint, reason=args.reason,
+                       who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ {out['note']}")
+        print(f"  下一步：{out['next']}")
+    return 0
+
+
 def cmd_accept(args) -> int:
     from agent_stack.apps import acceptance as AC
     try:
@@ -1144,6 +1160,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--by", default="")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_steer)
+
+    p = sub.add_parser("amend", help="修订任务书：改目标/加硬约束，版本化落账并暂停重规划")
+    p.add_argument("topic")
+    p.add_argument("--goal", default="", help="新目标（与 --constraint 二选一）")
+    p.add_argument("--constraint", default="", help="新硬约束")
+    p.add_argument("--reason", default="")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_amend)
 
     p = sub.add_parser("accept", help="验收交付：记录接受收据")
     p.add_argument("topic")

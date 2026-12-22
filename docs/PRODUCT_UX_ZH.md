@@ -73,6 +73,14 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
   返工任务（原目标+打回原因+原交付位置，在原成果上修正）；
   原任务保持 closed，终态证据不被改写；同因重复打回幂等。
 
+## 修订（apps/amendment.py）
+
+- `amend <任务> --goal/--constraint`：版本化修订账本
+  （amendments.jsonl，前后 brief 哈希），确定性重建 brief，
+  并暂停任务使恢复时按新任务书重规划；原始目标不改写，
+  有效目标可回放；已交付拒绝修订，指向 reject。
+- 驾驶舱投影含 amendment 版本与最近一条修订。
+
 ## 未完成（诚实标注）
 
 - 驾驶舱页面已落地为独立 `/cockpit`（待我决定队列 + 任务卡 +

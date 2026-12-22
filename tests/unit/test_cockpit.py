@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.apps import acceptance as AC  # noqa: E402
+from agent_stack.apps import amendment as AM  # noqa: E402
 from agent_stack.apps import cockpit as CK  # noqa: E402
 from agent_stack.apps import onboarding as OB  # noqa: E402
 from agent_stack.apps.user_error import UserError, invalid_choice  # noqa: E402
@@ -210,6 +211,32 @@ class CockpitTests(unittest.TestCase):
         self.assertEqual(again["rework_task"], rework)
         # 原任务保持 closed，交付证据不被改写
         self.assertEqual(self.store.load("demo").phase, "closed")
+
+
+    # [H] 修订账本：版本化、brief 重建、暂停重规划、终态拒绝
+    def test_h_amendment_ledger(self):
+        with self.assertRaises(UserError):
+            AM.amend(self.store, "demo")  # 二选一
+        out = AM.amend(self.store, "demo", constraint="必须跨平台",
+                       reason="用户追加")
+        self.assertEqual(out["version"], 1)
+        self.assertTrue(out["paused"])
+        self.assertEqual(self.qs.load("root").control_state, "paused")
+        brief = (self.store.dir("demo") / "brief.json").read_text(
+            encoding="utf-8")
+        self.assertIn("必须跨平台", brief)
+        self.assertIn("必须跨平台", AM.effective_goal(self.store, "demo"))
+        # 原始目标不改写
+        self.assertEqual(self.store.load("demo").goal, "做一个整理工具")
+        view = self._view()
+        self.assertEqual(view["amendment"]["version"], 1)
+        out2 = AM.amend(self.store, "demo", goal="做一个跨平台整理工具")
+        self.assertEqual(out2["version"], 2)
+        self.assertFalse(out2["paused"])  # 已暂停不重复暂停
+        self.store.set_phase("demo", "closed")
+        with self.assertRaises(UserError) as ctx:
+            AM.amend(self.store, "demo", constraint="太晚了")
+        self.assertIn("reject", ctx.exception.next_cmd)
 
 
 if __name__ == "__main__":

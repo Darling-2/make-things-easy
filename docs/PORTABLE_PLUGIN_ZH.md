@@ -140,9 +140,12 @@ argv 模板，冒烟标 skipped 不冒充原生路径已验证；disabled
 - magpie/LiteLLM/Ollama 带鉴权 probe 与参数协商经本地假网关
   契约测试验证；真网关最小 chat 已可由 `--smoke` 留证，
   尚未在真机跑过。
-- MCP 真第三方 server（如 npx filesystem）未做默认 CI 冒烟
-  （`--smoke` 只数已启用 server 的工具，不自动启用）；
-  协议层与 env 隔离经真子进程假 server 验证。
+- MCP 真第三方 server 已实连留证（2026-12-22）：官方
+  @modelcontextprotocol/server-filesystem 经 npx 启动，
+  discover 18 个工具、list_directory 调用返回正确结果；
+  实连同时暴露 env 白名单剥代理变量的问题，已补出网必需项。
+  远程 Streamable HTTP 真 server 实连尚未留证（本地假 server
+  契约测试覆盖 JSON/SSE/session）。
 - pip/pipx 分发已做：wheel 经 data-files 带 config/roles/dashboard
   出厂资源（share/agent-stack），`agent-stack-bootstrap` entry point
   物化到用户配置目录并生成配置（本地 venv 实装验证）；但 flow

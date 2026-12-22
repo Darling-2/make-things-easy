@@ -104,6 +104,14 @@ _EOF = object()  # reader 线程的结束哨兵
 _BASE_ENV_KEYS = (
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
     "TMPDIR", "TEMP", "TMP", "TZ",
+    # 出网必需项：企业/校园代理环境下 npx/uvx 拉包与 server 出网
+    # 全靠这组变量，剥掉等于生态 server 在代理后全灭（真机实测）。
+    # 代理 URL 理论上可内嵌凭据，但它是启动器运行环境的一部分、
+    # 与 PATH 同级；真正的业务密钥仍须声明 env 点名。
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     # Windows 必需项（缺 SystemRoot/USERPROFILE 多数启动器直接起不来）
     "SystemRoot", "SYSTEMROOT", "USERPROFILE", "APPDATA",
     "LOCALAPPDATA", "PATHEXT", "COMSPEC", "WINDIR",

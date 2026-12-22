@@ -46,9 +46,12 @@ class OutboxGuardTests(unittest.TestCase):
         claimed = self.OB.claim(row["id"], owner="a")
         self.OB.mark_attempt(row["id"], "boom", backoff_s=3600,
                              lease_token=claimed["delivery_lease"]["token"])
-        # 自动调度 due() 尊重退避；显式 claim 是人工重投通道
+        # due() 与默认 claim 都尊重退避（防热重试打爆 sink）；
+        # 人工强制重投必须显式 force=True，不再靠裸 claim 绕过。
         self.assertEqual(self.OB.due(), [])
-        self.assertIsNotNone(self.OB.claim(row["id"], owner="b"))
+        self.assertIsNone(self.OB.claim(row["id"], owner="b"))
+        self.assertIsNotNone(
+            self.OB.claim(row["id"], owner="b", force=True))
 
     def test_mark_dead_only_queued(self):
         row = self.OB.enqueue("t2", outcome="failed", request_id="r2")

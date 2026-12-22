@@ -114,8 +114,12 @@ def _global_budgets() -> dict:
     满额叠加、自洽每天新建 Topic 刷新额度，都被这一道日闸封住。
     """
     ul = _limits_unit()
-    calls = _valid_cap(ul.get("global_daily_max_calls"))
-    tokens = _valid_cap(ul.get("global_daily_max_tokens"))
+    # env 覆盖优先（运维临时调额/测试隔离）：合法正数才生效，
+    # 坏值回退 limits/缺省，绝不因 env 写错变成不限量。
+    calls = (_valid_cap(os.environ.get("AGENT_STACK_GLOBAL_DAILY_MAX_CALLS"))
+             or _valid_cap(ul.get("global_daily_max_calls")))
+    tokens = (_valid_cap(os.environ.get("AGENT_STACK_GLOBAL_DAILY_MAX_TOKENS"))
+              or _valid_cap(ul.get("global_daily_max_tokens")))
     if calls <= 0:
         base = _valid_cap(ul.get("topic_max_calls")) \
             or _DEFAULT_TOPIC_MAX_CALLS

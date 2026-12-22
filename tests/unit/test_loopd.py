@@ -370,7 +370,12 @@ check("beat() 自增、beat(n) 设计数",
       bp.beat() == p0 + 1 and bp.beat(100) == 100 and bp.progress() == 101)
 
 if SUP:
-    now_m, now_w = _time.monotonic(), _time.time()
+    # 单调钟是开机秒数：CI runner / 刚重启的机器 uptime 常 <1h，
+    # 用真 monotonic 构造 now-3600 会得到负数（坏数据口径），
+    # 判据正确地退到 watch 观察、stall=0 —— 用例却以为在验停滞。
+    # heartbeat_verdict 是纯函数，合成一个足够大的单调钟基准即可，
+    # 与机器 uptime 解耦（2026-12-22 CI 红的真因）。
+    now_m, now_w = 100_000.0, _time.time()
     fresh = {"ts": now_w, "mono": now_m, "pid": os.getpid(),
              "stage": "tick", "progress": 7, "boot_id": "b1",
              "progress_mono": now_m - 3600}
@@ -402,6 +407,16 @@ if SUP:
     v = SUP.heartbeat_verdict(jumped, now_mono=now_m, now_wall=now_w,
                               stuck_s=2700, watch={})
     check("墙钟跳变不误杀（单调钟判据）", not v["stuck"], str(v))
+    early = {**fresh, "mono": 3600.0, "progress_mono": 0.0}
+    v = SUP.heartbeat_verdict(early, now_mono=3600.0, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("开机早期 progress_mono=0 是合法单调钟，停滞照样判",
+          v["stuck"] and v["reason"] == "progress-stalled", str(v))
+    corrupt = {**fresh, "progress_mono": -5.0}
+    v = SUP.heartbeat_verdict(corrupt, now_mono=now_m, now_wall=now_w,
+                              stuck_s=2700, watch={})
+    check("progress_mono 负数（坏数据/重启残留）退 watch 观察，不立即误杀",
+          not v["stuck"] and v["stall_s"] == 0, str(v))
 else:
     skip("supervisor progress 判据", "supervisor 导入失败")
 

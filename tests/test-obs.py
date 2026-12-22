@@ -610,13 +610,15 @@ try:
 
     class Fake:
         _client_ok = DASH.Handler._client_ok
+        _host_ok = DASH.Handler._host_ok
         _network_ok = DASH.Handler._network_ok
         _token_ok = DASH.Handler._token_ok
 
         def __init__(self, host, path="/api/obs"):
             self.client_address = (host, 12345)
             self.path = path
-            self.headers = {}
+            # Host 门（防 DNS rebinding）：合法请求带 IP 字面量 Host。
+            self.headers = {"Host": "127.0.0.1:9200"}
 
     check("公网来源拒绝", Fake("8.8.8.8", f"/api/obs?t={TOKEN}")._client_ok() is False)
     check("172.40 不在私有段", Fake("172.40.1.1", f"/api/obs?t={TOKEN}")._client_ok() is False)
@@ -625,6 +627,9 @@ try:
     check("私有段无 token 拒绝", Fake("127.0.0.1")._client_ok() is False)
     check("回环带 token 接受",
           Fake("127.0.0.1", f"/api/obs?t={TOKEN}")._client_ok() is True)
+    _rebind = Fake("127.0.0.1", f"/api/obs?t={TOKEN}")
+    _rebind.headers = {"Host": "evil.example:9200"}
+    check("域名 Host 拒绝（防 DNS rebinding）", _rebind._client_ok() is False)
 finally:
     srv.shutdown()
     srv.server_close()

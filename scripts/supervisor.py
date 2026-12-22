@@ -243,8 +243,9 @@ def heartbeat_verdict(hb: dict, *, now_mono: float, now_wall: float,
         out["reason"] = "no-heartbeat"
         return out
     mono = hb.get("mono")
-    if isinstance(mono, (int, float)) and mono > 0 \
-            and now_mono - float(mono) >= 0:
+    # 单调钟是开机秒数：刚开机时 mono 可以接近 0，>0 守卫会把合法的
+    # 早期心跳当坏数据；负数才是坏数据（或异机/重启前的残留文件）。
+    if isinstance(mono, (int, float)) and 0 <= float(mono) <= now_mono:
         beat_age = now_mono - float(mono)
     else:
         try:
@@ -266,8 +267,7 @@ def heartbeat_verdict(hb: dict, *, now_mono: float, now_wall: float,
         out["reason"] = f"stage-exempt:{out['stage']}"
         return out
     pmono = hb.get("progress_mono")
-    if isinstance(pmono, (int, float)) and pmono > 0 \
-            and now_mono - float(pmono) >= 0:
+    if isinstance(pmono, (int, float)) and 0 <= float(pmono) <= now_mono:
         stall = now_mono - float(pmono)
     else:
         key = (hb.get("pid"), hb.get("boot_id"), int(progress))

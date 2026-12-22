@@ -918,11 +918,27 @@ def _stop_requested() -> bool:
         return False
 
 
+def _readonly_lease_counts() -> tuple[int, list[dict]]:
+    """只读扫描租约账：不建目录、不建锁文件、不回收过期文件。
+
+    diagnostics/dashboard 快照是只读面，读一次不能在数据目录里
+    新建 capacity-leases/（只读纪律）。无锁扫描容忍并发增删：
+    文件中途消失按不存在计，过期租约只排除不删除（回收归
+    acquire 的锁内扫描）。目录不存在 = 从未有人持槽。
+    """
+    _root, _lock, leases, waiters = _lease_paths()
+    active = _legacy_extra_locked()
+    if leases.is_dir():
+        active += len(_scan_leases_locked(leases, purge=False))
+    waiter_rows = (_scan_waiters_locked(waiters, purge=False)
+                   if waiters.is_dir() else [])
+    return active, waiter_rows
+
+
 def active_sessions() -> int:
     """跨进程活跃会话数（租约账权威；账不可用时退回本进程计数）。"""
     try:
-        with _lease_lock() as (leases, _waiters):
-            return _active_count_locked(leases)
+        return _readonly_lease_counts()[0]
     except Exception as exc:  # noqa: BLE001（只读快照不能拖垮调用方）
         _LOG.warning("容量租约账读取失败，活跃数退回本进程计数：%s: %s",
                      type(exc).__name__, exc)
@@ -933,9 +949,7 @@ def active_sessions() -> int:
 def admission_snapshot() -> dict:
     """此刻的准入状态（只读）：活跃会话、排队者、槽总量与理由。"""
     try:
-        with _lease_lock() as (leases, waiters_dir):
-            active = _active_count_locked(leases)
-            waiter_rows = _scan_waiters_locked(waiters_dir)
+        active, waiter_rows = _readonly_lease_counts()
         waiters = [(int(r.get("priority") or 0), 0) for r in waiter_rows]
     except Exception:  # noqa: BLE001  # noqa: swallow（快照降级本进程口径）
         with _SLOT_COND:

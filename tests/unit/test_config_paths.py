@@ -201,9 +201,15 @@ def main() -> int:
                   ACTIVITY._short(
                       win_home + "\\builder\\worktrees\\t\\f.py")
                   == "…/t/f.py")
+            # n 放大隔离展示截断：CI 隔离 HOME 是仓库内长路径
+            # （<root>/.localtest/home/<slug>，Ubuntu/macOS 兄弟串
+            # 91/92 字 > 默认 86），默认口径会被尾部截断加 "…"，
+            # 与误剥无关；这里只钉前缀边界（误剥会剩 "2/x.py"）。
+            sibling = str(Path.home()) + "2/x.py"
             check("activity 脱敏不误剥同前缀兄弟目录",
-                  ACTIVITY._short(str(Path.home()) + "2/x.py")
-                  == str(Path.home()).replace("\\", "/") + "2/x.py")
+                  ACTIVITY._short(sibling, n=1000)
+                  == sibling.replace("\\", "/"),
+                  ACTIVITY._short(sibling, n=1000))
             check("ops/manager 归一化仍认真实家",
                   OPSMGR.norm_path(str(Path.home()) + "/agent-stack/src/a.py")
                   == "src/a.py")

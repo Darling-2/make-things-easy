@@ -85,6 +85,8 @@ def collect_verify_commands(topics, topic: str) -> list[dict]:
         out.append(row)
 
     for unit in _active_units(topics, topic):
+        if str(unit.phase or "") == "FAILED":
+            continue  # 失败分支判据已记 partial 未满足清单，不重复否决降级交付
         plan_path = tdir / "nodes" / unit.unit_id / "phase1_plan.json"
         if not plan_path.is_file():
             continue

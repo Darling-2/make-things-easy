@@ -4609,7 +4609,10 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     _ensure_running(ctx, u)
     _bump_round(ctx, u.unit_id, "F1")
     plan = _read_json(node / "phase1_plan.json", {})
-    tasks = _tasks(plan)
+    try:
+        tasks = _tasks(plan)
+    except Exception:  # noqa: swallow（无计划/空计划时无 task 可定向，整树返工）
+        tasks = []
     targets = _schedule_task_rework(ctx, u, verdict, tasks,
                                     kind="executor", label="F1")
     current = ctx.store.load(u.unit_id)

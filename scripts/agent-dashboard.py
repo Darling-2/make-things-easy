@@ -76,10 +76,10 @@ DASH_DIR = Path(__file__).resolve().parent.parent / "dashboard"
 # 旧路径一律 302 到规范路由并保留查询串；无任何引用的拼写别名 /consolea
 # 已退役（404），不再当入口维护。
 PAGE_ROUTES = {"/console": "console.html", "/flow": "flow.html",
-               "/obs": "obs.html"}
+               "/obs": "obs.html", "/cockpit": "cockpit.html"}
 LEGACY_REDIRECTS = {"/": "/console", "/index.html": "/console",
                     "/console.html": "/console", "/flow.html": "/flow",
-                    "/obs.html": "/obs"}
+                    "/obs.html": "/obs", "/cockpit.html": "/cockpit"}
 
 SERVICES = [
     "hermes-gateway", "hermes-dashboard",
@@ -922,6 +922,48 @@ def _take_rate_limit(hits: dict, ip: str, limit: int) -> bool:
     return False
 
 
+def _cockpit_action(payload: dict) -> dict:
+    """驾驶舱动作白名单：pause/resume/accept/nh_do/nh_recover。
+
+    全部走既有受控机制（quad_intervention / human_actions /
+    acceptance），页面不发明第二条控制路径；未知动作明确拒绝。
+    """
+    try:
+        from agent_stack.store.topic import TopicStore
+        act = str(payload.get("action") or "")
+        task = str(payload.get("task") or "")
+        store = TopicStore()
+        if act == "pause":
+            from agent_stack.apps import cockpit as CK
+            return CK.pause_task(store, task, who="web")
+        if act == "resume":
+            from agent_stack.apps import cockpit as CK
+            return CK.resume_task(store, task, who="web")
+        if act == "accept":
+            from agent_stack.apps import acceptance as AC
+            return AC.accept(store, task, who="web")
+        if act == "nh_do":
+            from agent_stack.flow import human_actions as HA
+            op = str(payload.get("op") or "")
+            iid = str(payload.get("id") or "")
+            if op == "resolve":
+                return HA.resolve(iid, who="web")
+            if op == "snooze":
+                return HA.snooze(iid, "168h", who="web")
+            if op == "retry":
+                return HA.retry(iid, who="web")
+            return {"ok": False, "why": f"未知待人工动作：{op!r}"}
+        if act == "nh_recover":
+            from agent_stack.flow import human_actions as HA
+            return HA.recover(str(payload.get("id") or ""), who="web")
+        return {"ok": False, "why": f"未知驾驶舱动作：{act!r}"}
+    except Exception as exc:  # noqa: BLE001  # 用户面边界，why 给人看
+        from agent_stack.apps.user_error import UserError
+        if isinstance(exc, UserError):
+            return {"ok": False, "why": f"{exc.what}；下一步：{exc.next_cmd}"}
+        return {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
@@ -1240,6 +1282,15 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": False, "why": "操作过于频繁，5 分钟后重试"},
                 ensure_ascii=False).encode("utf-8"),
                 "application/json; charset=utf-8", [("Retry-After", "300")])
+            return
+        if self.path.split("?")[0] == "/api/console/cockpit_action":
+            # 驾驶舱写入口：与 CLI 人话动词同源（apps.cockpit/acceptance），
+            # 同一套 LAN/令牌/同源/限速门，只收白名单动作。
+            res = _cockpit_action(payload)
+            body = json.dumps(res, ensure_ascii=False).encode()
+            invalidate_cached("api:")
+            self._send(200 if res.get("ok") else 422, body,
+                       "application/json; charset=utf-8")
             return
         if self.path.split("?")[0] == "/api/console/action":
             try:

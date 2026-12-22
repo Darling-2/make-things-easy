@@ -19,9 +19,17 @@
 |---|---|---|
 | `console.html` | `/console` | 主控制台（唯一入口）：10 个页签、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪） |
 | `flow.html` | `/flow` | 子视图：agent 消息拓扑 + 消息流 + 活动流（`/api/flow`、`/api/activity`） |
+| `cockpit.html` | `/cockpit` | 任务驾驶舱（产品线）：待我决定队列 + 任务卡，只消费 `/api/console/cockpit` 投影；与「唯一入口」约定的关系见下 |
 | `obs.html` | `/obs` | 子视图：观测台 jobs/对话/工作树 + 限额抽屉（`/api/obs`、`/api/limits`）；`scripts/dash-shot.py` 的单文件快照直接读此文件，勿改名 |
 | `manifest.webmanifest`、`icon-*.png` | 同名路径 | PWA 图标与清单（`start_url=/console`） |
 | `vendor/light-ui/` | `/vendor/light-ui/*` | 本地 vendored UI 组件（含 LICENSE/NOTICE） |
+
+`/cockpit` 是产品与交互线新增的任务面，与上面「不要再新增并列入口页」
+的旧约定存在张力，**待整合时由用户拍板**：要么驾驶舱升为默认入口
+（`/` 与 PWA start_url 改指它，console 降为运维下钻），要么把驾驶舱
+信息架构折进 console 总览后删此页。在拍板前它独立存在的原因是
+console.html 正被并行线大改，折进去会制造大冲突；驾驶舱只消费
+TaskCockpit v1 契约，两种结局都不浪费。
 
 各页样式内联在自身 HTML 里（零外链、离线可用）；曾经声称三页共享的
 `base.css` 无任何页面引用，已删除，不要恢复成「共享」名义的死文件。

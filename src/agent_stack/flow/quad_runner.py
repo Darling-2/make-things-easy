@@ -4422,6 +4422,61 @@ def _tree_fingerprint(ctx: QuadContext) -> tuple:
     )
 
 
+def _filter_decision_gated(ctx: QuadContext,
+                           ready: list[QuadUnit]) -> tuple[list, list]:
+    """推进安全点咨询 decision gate（AGENT_STACK_DECISION_GATE 开时）。
+
+    pending gate 挡对应 unit 派发：不判失败、不起会话不烧预算，
+    只留痕事件（同组 gate 重复咨询不重复写事件防刷账）；裁决后
+    谓词自动放行，下一拍恢复推进，无需额外唤醒。开关关时原样
+    返回 ready，行为与接线前逐字节一致。gate 账本读失败时
+    fail-closed 挡全部 ready 并留痕——裁决面坏了不能假装没人挡。
+    返回 (可派发, [(unit, gates), ...])。
+    """
+    from agent_stack.flow import decision_gate as DG
+    if not DG.wiring_enabled():
+        return ready, []
+    DG.install_orca_gate_sink()
+    try:
+        DG.sweep_timeouts()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（超时清扫失败留痕，阻塞判定仍以 pending 为准）
+        ctx.store.append_event(ctx.root_id, {
+            "event": "unit.decision_gate.sweep_error",
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+    allowed, blocked = [], []
+    for u in ready:
+        try:
+            ok, gates = DG.can_advance(topic=ctx.topic, unit_id=u.unit_id)
+        except Exception as exc:  # noqa: BLE001（账本读失败 fail-closed，不假装放行）
+            ok, gates = False, [{"gate_id": "", "question":
+                                 f"gate 账本读取失败：{exc}"}]
+        if ok:
+            allowed.append(u)
+            continue
+        blocked.append((u, gates))
+        gate_ids = sorted(str(g.get("gate_id") or "") for g in gates)
+        # 事件去重：上一条 blocked 事件 gate 集合相同就不重复写。
+        last_ids = None
+        try:
+            events_path = ctx.store.root / u.unit_id / "events.jsonl"
+            for line in reversed(
+                    events_path.read_text(encoding="utf-8").splitlines()):
+                row = json.loads(line)
+                if row.get("event") == "unit.decision_gate.blocked":
+                    last_ids = sorted(row.get("gate_ids") or [])
+                    break
+        except Exception:  # noqa: BLE001  # noqa: swallow（事件读不到就照常留痕，去重是优化不是正确性）
+            last_ids = None
+        if last_ids != gate_ids:
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.decision_gate.blocked",
+                "gate_ids": gate_ids,
+                "questions": [str(g.get("question") or "")[:160]
+                              for g in gates]})
+        OBS.counter("quad_decision_gate_blocked", {"topic": ctx.topic})
+    return allowed, blocked
+
+
 def step(topic: str, *, topics: TopicStore | None = None,
          ctx: QuadContext | None = None) -> tuple[str, str]:
     ctx = ctx or default_context(topic, topics=topics)
@@ -4512,6 +4567,15 @@ def step(topic: str, *, topics: TopicStore | None = None,
         if not u.terminal and u.schedule_state == ScheduleState.READY.value:
             ready.append(u)
     ready = _ready_priority(ctx, ready)
+    ready, gate_blocked = _filter_decision_gated(ctx, ready)
+    if gate_blocked and not ready:
+        _project_topic(ctx)
+        detail = "；".join(
+            f"{u.unit_id} 等 gate "
+            + ",".join(str(g.get("gate_id") or "?") for g in gates)
+            for u, gates in gate_blocked)
+        return FlowAction.STAY.value, (
+            f"decision gate 待裁决，暂缓派发（不判失败）：{detail}")
     if ready:
         # 同 Topic 内并行几个 Unit 不另设小上限：请求数 = 当前就绪数，放行几路由
         # 统一系统准入（设计内存上限与真实硬件额度折算的会话槽 - 当前活跃）决定。

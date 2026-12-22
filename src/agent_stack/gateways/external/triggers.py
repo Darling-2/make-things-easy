@@ -208,8 +208,14 @@ def normalize_schedule(cfg: TriggerConfig, payload: dict | None = None
     slot = str(payload.get("slot") or payload.get("scheduled_for") or "")
     if not slot:
         raise TriggerError("定时触发缺时隙标识 slot/scheduled_for，无法幂等")
+    # 目标必须带时隙区分：intake 按同名目标去重，模板每槽一字不差
+    # 会让周期任务只建第一个 topic、后续时隙静默落回旧账。模板可用
+    # {slot} 占位自控位置；没写占位就追加时隙行。
+    template = cfg.goal_template.replace("{slot}", slot)
+    if "{slot}" not in cfg.goal_template:
+        template = template.rstrip() + f"\n\n（定时时隙 {slot}）"
     return _request(
-        cfg, goal=_compose_goal("", "", cfg.goal_template),
+        cfg, goal=_compose_goal("", "", template),
         event_key=f"slot:{slot}",
         note=f"定时触发 slot={slot}",
         meta={"slot": slot, "cron": cfg.cron,

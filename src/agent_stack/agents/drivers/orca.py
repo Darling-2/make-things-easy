@@ -56,6 +56,13 @@ from agent_stack.agents.handoff_filter import (
 from agent_stack.runtime import shutdown as SHUTDOWN
 
 PROTOCOL = "agent-stack/orca@1"
+
+# flow 层注入的 decision gate 回调（agents 不 import flow，注入反转
+# 依赖，同 session.USAGE_SINK 先例）：开关开时 escalation/question
+# 经此回调建 gate 阻塞对应 unit 等裁决；None = 未安装，notice 里
+# 如实记 gate_error，不假装已建。安装方：decision_gate.
+# install_orca_gate_sink（quad_runner 安全点在开关开时调用）。
+GATE_SINK = None
 TIMEOUT_RC = 124
 _WORKTREE_MODES = ("current", "new-child", "new-top-level")
 # worker_done 之外的阻塞/通知类消息：记录后继续等，不误判完成。
@@ -155,6 +162,10 @@ class OrcaDriver:
       poll_s          check 轮询间隔秒（默认 2）
       command_timeout_s  单条 Orca 命令超时秒（默认 30）
       timeout_s       req.timeout 为 0 时的整体等待上限（默认 3600）
+      decision_gate   escalation/question 自动建 decision gate；
+                      缺省读环境变量 AGENT_STACK_DECISION_GATE，
+                      默认关。建 gate 只阻塞后续派发等裁决，
+                      本驱动仍不擅自 approve Orca 侧权限提示。
     """
 
     def __init__(self, name: str, opts: dict | None = None) -> None:
@@ -168,6 +179,16 @@ class OrcaDriver:
         self.poll_s = max(0.05, float(opts.get("poll_s") or 2.0))
         self.command_timeout_s = max(1, int(opts.get("command_timeout_s") or 30))
         self.timeout_s = max(1, int(opts.get("timeout_s") or 3600))
+        if "decision_gate" in opts:
+            self.decision_gate = bool(opts.get("decision_gate"))
+        else:
+            self.decision_gate = os.environ.get(
+                "AGENT_STACK_DECISION_GATE", "").strip().lower() \
+                in ("1", "on", "true", "yes")
+        # 本实例已建 gate 的 notice 指纹：同一 escalation 在一轮
+        # run 内被重复投递只调一次 sink（sink 侧另有 dedupe_key
+        # 跨实例防重复，两层都防）。
+        self._gate_seen: set[str] = set()
         # worker_done 恰好一次账本（协议层 WorkerDoneLedger）：同一
         # task_id+dispatch_id 重复投递只认第一次，重复的记进 meta
         # 不重复映射结果。账本随驱动实例存活，跨 run() 也去重。
@@ -222,6 +243,43 @@ class OrcaDriver:
                 result = data.get("result")
                 return 0, result if isinstance(result, dict) else data, ""
         return 1, {}, f"Orca 输出不是 JSON（命令面可能已变动）：{text[:300]}"
+
+    def _maybe_gate(self, notice: dict, req: RunRequest) -> None:
+        """escalation/question → decision gate（开关开时）。
+
+        结果写回 notice（gate_id/gate_result 或 gate_error），
+        建 gate 失败不判 worker 失败：它仍在等，失败原因留痕
+        供上层发现，而不是把阻塞信号吞掉或误判完成。
+        """
+        if not self.decision_gate \
+                or notice.get("type") not in ("escalation", "question"):
+            return
+        fingerprint = "|".join(str(notice.get(k) or "") for k in
+                               ("task_id", "dispatch_id", "type",
+                                "subject", "body"))
+        if fingerprint in self._gate_seen:
+            notice["gate_result"] = "duplicate_notice"
+            return
+        self._gate_seen.add(fingerprint)
+        if GATE_SINK is None:
+            notice["gate_error"] = (
+                "decision gate 开关已开但 GATE_SINK 未安装"
+                "（flow 层 install_orca_gate_sink 未调用），未建 gate")
+            return
+        try:
+            out = GATE_SINK(dict(notice),
+                            {"topic": req.topic, "key": req.key,
+                             "role": req.role}) or {}
+        except Exception as exc:  # noqa: BLE001（建 gate 失败留痕，不判 worker 失败）
+            notice["gate_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            return
+        gate = out.get("gate") or {}
+        if out.get("ok") and gate.get("gate_id"):
+            notice["gate_id"] = gate["gate_id"]
+            notice["gate_result"] = str(out.get("result") or "ok")
+        else:
+            notice["gate_error"] = str(
+                out.get("why") or "建 gate 失败（无原因）")[:300]
 
     def _fail(self, started: float, error: str, meta: dict,
               rc: int = 1) -> RunResult:
@@ -353,13 +411,15 @@ class OrcaDriver:
                     if mtype in _NOTICE_TYPES or mtype:
                         # escalation/question 等：记录后继续等，绝不擅自批准，
                         # 也绝不把通知误判成完成。
-                        notices.append({
+                        notice = {
                             "type": mtype or "unknown",
                             "subject": _msg_field(msg, "subject"),
                             "body": _msg_field(msg, "body")[:500],
                             "task_id": mtid,
                             "dispatch_id": _msg_field(
-                                msg, "dispatchId", "dispatch_id")})
+                                msg, "dispatchId", "dispatch_id")}
+                        self._maybe_gate(notice, req)
+                        notices.append(notice)
                 chosen = accepted if accepted is not None else fallback
                 if chosen is not None:
                     return self._done(

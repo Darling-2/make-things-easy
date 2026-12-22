@@ -345,6 +345,7 @@ def main() -> int:
     next_probe = time.time() + 5
     next_rearm = 0.0
     next_queue_check = 0.0
+    next_trigger_pump = 0.0
     gw_fail = 0
 
     while not stop["flag"]:
@@ -451,6 +452,26 @@ def main() -> int:
                     sh(["systemctl", "--user", "restart", "agent-bridge.path"], 30)
                     state["actions"].append({"at": now(),
                                              "do": "restart-bridge-path-silent"})
+
+            # ── 3.6 触发源巡检：定时到期 + 文件投递扫描 ──
+            # 无 config/triggers.json 时 pump_once 直接返回空汇总，
+            # 不建状态文件、不碰 intake，默认部署行为不变。
+            if time.time() >= next_trigger_pump:
+                next_trigger_pump = time.time() + 60
+                try:
+                    from agent_stack.gateways.external import trigger_pump
+                    summary = trigger_pump.pump_once()
+                    acted = [r for r in summary["dispatched"] if r.get("ok")]
+                    if acted or summary["errors"]:
+                        log("触发源巡检", dispatched=len(acted),
+                            errors=summary["errors"])
+                        state["triggers"] = {
+                            "at": summary["at"],
+                            "dispatched": len(acted),
+                            "errors": summary["errors"]}
+                except Exception as exc:  # noqa: BLE001
+                    # 配置坏了要喊出来，但不能拖死监督循环。
+                    log(f"触发源巡检失败（已忽略）：{type(exc).__name__}: {exc}")
 
             # ── 4. 网关可达性（唯一的时间驱动，且自适应退避）──
             if time.time() >= next_probe:

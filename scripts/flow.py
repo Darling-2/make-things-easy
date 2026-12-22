@@ -953,6 +953,13 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_cancel_subtree)
 
     args = ap.parse_args(argv)
+    # OTel 可选导出：仅 endpoint 显式配置时注册关闭 hook（默认零变化）。
+    if os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip():
+        try:
+            from agent_stack.apps import otel_pipeline as _OTEL
+            _OTEL.register_export_hook()
+        except Exception as exc:  # noqa: BLE001（观测接线失败不挡主流程）
+            print(f"! OTel 导出 hook 注册失败：{exc}", file=sys.stderr)
     return args.fn(args)
 
 

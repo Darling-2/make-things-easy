@@ -27,6 +27,10 @@
     GET  /v1/deliveries?state=&reply_to=&limit=
     POST /v1/tasks              {"goal": "...", "request_id": "...", "reply_to": "..."}
     POST /v1/deliveries/<id>/ack {"by": "..."}
+    POST /v1/triggers/<name>    webhook/github_issue 触发源喂事件
+                                （同 token/回环鉴权 + 配置了 secret_env
+                                时叠加 HMAC 验签；签名失败 401、
+                                未知触发源 404、过滤受理 202）
 """
 from __future__ import annotations
 
@@ -96,6 +100,7 @@ class GatewayServer(ThreadingHTTPServer):
     max_workers = 32
     token = ""
     verbose = True
+    triggers_config = ""   # 空 = config/triggers.json（不存在=无触发源）
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -187,18 +192,22 @@ class Handler(BaseHTTPRequestHandler):
             given = (query.get("t") or [""])[0]
         return bool(given) and hmac.compare_digest(given, token)
 
-    def _read_json(self) -> dict:
+    def _read_body(self) -> tuple[bytes, dict]:
+        """读请求体：原始字节（webhook 验签要用原文）+ 解析后的 dict。"""
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
         if length <= 0:
-            return {}
+            return b"", {}
         if length > MAX_BODY:
             raise ValueError(f"请求体超过 {MAX_BODY} 字节上限")
         raw = self.rfile.read(length)
         data = json.loads(raw.decode("utf-8", "replace"))
-        return data if isinstance(data, dict) else {}
+        return raw, data if isinstance(data, dict) else {}
+
+    def _read_json(self) -> dict:
+        return self._read_body()[1]
 
     # ── 路由 ──────────────────────────────────────────────
     def do_GET(self) -> None:  # noqa: N802
@@ -232,8 +241,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
         query = parse_qs(url.query)
         try:
-            payload = self._read_json()
-            self._route_post(parts, query, payload)
+            raw, payload = self._read_body()
+            self._route_post(parts, query, payload, raw)
         except ValueError as exc:
             self._send(400, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
@@ -337,8 +346,64 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "topic": name, "key": key,
                          "count": len(rows), "entries": rows})
 
+    def _trigger(self, name: str, payload: dict, raw: bytes) -> None:
+        """webhook/github_issue 触发源喂事件。
+
+        鉴权不弱于现有面：do_POST 入口已过 Host/Origin 守卫 +
+        token/回环校验，这里再叠 triggers 的 HMAC 验签（配置了
+        secret_env 才验，验不过 401）。未知/非 HTTP 类触发源 404；
+        事件被过滤（不受理的 issue action/label）202 明说；
+        受理走 triggers.dispatch_event → 现有外部 intake 管线。
+        无 config/triggers.json 时所有名字都是未知触发源，
+        其余路由行为不变。
+        """
+        from agent_stack.gateways.external import triggers as TR
+        cfg_path = str(getattr(self.server, "triggers_config", "") or "")
+        try:
+            configs = TR.load_triggers(cfg_path or None)
+        except TR.TriggerError as exc:
+            self._send(500, {"ok": False, "error": f"触发配置非法：{exc}"})
+            return
+        cfg = next((c for c in configs if c.name == name), None)
+        if cfg is None or cfg.kind not in (TR.WEBHOOK, TR.GITHUB_ISSUE):
+            self._send(404, {"ok": False,
+                             "error": f"没有这个触发源：{name}"})
+            return
+        signature = ""
+        for header in ("X-Hub-Signature-256", "X-Signature-256",
+                       "X-Webhook-Signature", "X-Signature"):
+            signature = str(self.headers.get(header) or "")
+            if signature:
+                break
+        if cfg.secret_env and not TR.verify_webhook_signature(
+                cfg, raw, signature):
+            self._send(401, {"ok": False,
+                             "error": "webhook 签名校验失败，拒绝受理"})
+            return
+        payload = dict(payload)
+        delivery = str(self.headers.get("X-GitHub-Delivery") or "")
+        if delivery and not payload.get("delivery_id"):
+            payload["delivery_id"] = delivery
+        event_id = str(self.headers.get("X-Event-Id") or "")
+        if event_id and not (payload.get("id") or payload.get("event_id")):
+            payload["event_id"] = event_id
+        try:
+            req, result = TR.dispatch_event(
+                cfg, payload, body=raw, signature=signature)
+        except TR.TriggerError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        if req is None:
+            self._send(202, {"ok": True, "filtered": True,
+                             "trigger": cfg.name,
+                             "note": "事件已收到但被触发源过滤规则排除，未建 topic"})
+            return
+        body = result.to_dict()
+        body.update({"trigger": cfg.name, "request_id": req.request_id})
+        self._send(200 if result.ok else 400, body)
+
     def _route_post(self, parts: list[str], query: dict,
-                    payload: dict) -> None:
+                    payload: dict, raw: bytes = b"") -> None:
         if parts == ["v1", "tasks"]:
             from agent_stack.flow import delivery_dispatch as DD
             result = DD.submit_external(
@@ -348,6 +413,9 @@ class Handler(BaseHTTPRequestHandler):
                 request_id=str(payload.get("request_id") or ""),
                 reply_to=str(payload.get("reply_to") or ""))
             self._send(200 if result.ok else 400, result.to_dict())
+            return
+        if len(parts) == 3 and parts[:2] == ["v1", "triggers"]:
+            self._trigger(parts[2], payload, raw)
             return
         if (len(parts) == 4 and parts[:2] == ["v1", "deliveries"]
                 and parts[3] == "ack"):
@@ -359,11 +427,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def create_server(host: str = "127.0.0.1", port: int = 9300,
-                  token: str = "", *, verbose: bool = True) -> GatewayServer:
+                  token: str = "", *, verbose: bool = True,
+                  triggers_config: str = "") -> GatewayServer:
     """建一个可测试的服务器（测试传 port=0 拿随机端口）。"""
     server = GatewayServer((host, int(port)), Handler)
     server.token = str(token or "")
     server.verbose = verbose
+    server.triggers_config = str(
+        triggers_config
+        or os.environ.get("AGENT_STACK_TRIGGERS_CONFIG", "") or "")
     return server
 
 

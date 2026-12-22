@@ -324,9 +324,90 @@ def export_topic(topic_dir, *, topic: str = "",
     return pipe.flush()
 
 
+# ── 生产发送点：Topic 关闭/交付收口时可选导出 ────────────────────────
+# 接线：flow.delivery_dispatch 的 topic-closed hook 注册表（flow 不能
+# import apps，组合根 scripts/flow.py 在 endpoint 配置时调
+# register_export_hook）。endpoint 未配置 → 不注册、不发送、行为不变。
+# 重复收口（幂等 finalize / 对账重试）靠 topic 目录 marker 去重：
+# 同一终态键只成功导出一次；failed/degraded 不写 marker，下次收口重试。
+EXPORT_MARKER = "otel-exported.json"
+
+
+def _terminal_key(store, topic: str) -> str:
+    t = store.load(topic)
+    return "|".join(str(x or "") for x in (
+        t.phase, getattr(t, "terminal_outcome", ""),
+        getattr(t, "epoch", ""), getattr(t, "closed_reason", "")))
+
+
+def export_topic_on_close(store, topic: str, *,
+                          pipeline: OtelPipeline | None = None) -> dict:
+    """关闭 hook 适配器：endpoint 配置才发，失败返回 dict 不抛。
+
+    返回形状对齐 delivery_dispatch hook 事件账：
+    {status, reason, spans, error}。
+    """
+    pipe = pipeline or OtelPipeline()
+    if not pipe.enabled:
+        return {"status": "skipped", "reason": "no_endpoint",
+                "spans": 0, "error": ""}
+    topic_dir = store.dir(topic)
+    marker = topic_dir / EXPORT_MARKER
+    key = _terminal_key(store, topic)
+    try:
+        import json as _json
+        previous = _json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:  # noqa: swallow（marker 缺失/坏=未导出过，照常导出）
+        previous = {}
+    if isinstance(previous, dict) and previous.get("key") == key \
+            and previous.get("status") == "sent":
+        return {"status": "skipped", "reason": "already_exported",
+                "spans": int(previous.get("spans") or 0), "error": ""}
+    result = export_topic(topic_dir, topic=topic, pipeline=pipe)
+    out = {"status": result.status, "reason": result.reason,
+           "spans": result.spans, "error": result.error}
+    if result.status == "sent":
+        try:
+            import json as _json
+            marker.write_text(_json.dumps(
+                {"key": key, "status": "sent", "spans": result.spans,
+                 "endpoint_configured": True}, ensure_ascii=False),
+                encoding="utf-8")
+        except OSError:  # noqa: swallow（marker 写失败只会让下次重复导出，不阻塞交付）
+            obslog.counter("otel_pipeline_marker_failed")
+    return out
+
+
+def register_export_hook(*, pipeline: OtelPipeline | None = None) -> bool:
+    """endpoint 配置时把导出适配器注册到交付收口 hook。返回是否注册。
+
+    未配置 endpoint 直接返回 False 且不 import flow 注册表之外的东西——
+    默认部署零行为变化。重复注册按函数身份去重（delivery_dispatch 侧）。
+    """
+    global _REGISTERED_HOOK
+    pipe = pipeline or OtelPipeline()
+    if not pipe.enabled:
+        return False
+    if _REGISTERED_HOOK is not None:
+        return False
+    from agent_stack.flow import delivery_dispatch as DD
+
+    def _hook(store, topic, _pipe=pipe):
+        return export_topic_on_close(store, topic, pipeline=_pipe)
+
+    _hook.__name__ = "otel_export_topic_on_close"
+    added = DD.register_topic_closed_hook(_hook)
+    if added:
+        _REGISTERED_HOOK = _hook
+    return added
+
+
+_REGISTERED_HOOK = None
+
+
 __all__ = [
-    "ENV_ENDPOINT", "ENV_SERVICE", "SPAN_TYPES", "OtelPipeline",
-    "PipelineResult", "classify_span", "export_topic",
-    "guardrail_to_span", "handoff_to_span", "sdk_available",
-    "typed_span",
+    "ENV_ENDPOINT", "ENV_SERVICE", "EXPORT_MARKER", "SPAN_TYPES",
+    "OtelPipeline", "PipelineResult", "classify_span", "export_topic",
+    "export_topic_on_close", "guardrail_to_span", "handoff_to_span",
+    "register_export_hook", "sdk_available", "typed_span",
 ]

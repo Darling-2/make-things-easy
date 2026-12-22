@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -364,11 +365,18 @@ def get_gate(gate_id: str, *, life: Path | None = None) -> dict | None:
 def blocking_gates(*, topic: str = "", unit_id: str = "",
                    task_id: str = "",
                    life: Path | None = None) -> list[dict]:
-    """挡住指定 topic/unit/task 的 pending gate（任一维度命中即挡）。"""
+    """挡住指定 topic/unit/task 的 pending gate（任一维度命中即挡）。
+
+    unit_id 是 topic 内命名（每个 topic 都有 root）：gate 带 topic
+    且与查询 topic 不同时绝不命中，否则 A topic 的 gate 会误挡
+    B topic 的同名 unit。
+    """
     out = []
     for row in _rows(life):
         gate = DecisionGate.from_dict(row)
         if gate.status != "pending":
+            continue
+        if topic and gate.topic and gate.topic != topic:
             continue
         if (unit_id and gate.unit_id == unit_id) \
                 or (task_id and gate.task_id == task_id) \
@@ -389,6 +397,84 @@ def can_advance(*, topic: str = "", unit_id: str = "", task_id: str = "",
     gates = blocking_gates(topic=topic, unit_id=unit_id,
                            task_id=task_id, life=life)
     return (not gates), gates
+
+
+# ── 接线开关与 Orca escalation 入口（第六批） ────────────────────────
+
+_WIRING_ENV = "AGENT_STACK_DECISION_GATE"
+_TRUTHY = ("1", "on", "true", "yes")
+
+
+def wiring_enabled() -> bool:
+    """推进安全点咨询 can_advance / Orca 自动建 gate 的总开关。
+
+    默认关：关时 quad_runner 不咨询谓词、Orca driver 不建 gate，
+    行为与接线前一致。写错词按关处理（笔误不能悄悄改变调度语义）。
+    """
+    return os.environ.get(_WIRING_ENV, "").strip().lower() in _TRUTHY
+
+
+def gate_from_orca_notice(notice: dict, *, topic: str = "",
+                          unit_id: str = "",
+                          life: Path | None = None) -> dict:
+    """Orca escalation/question 消息 → decision gate（dedupe 防重复）。
+
+    dedupe_key 由 task/dispatch/type/subject/body 哈希：同一条
+    escalation 被 check 重复投递只建一个 gate。escalation 是权限类
+    （缺省 allow/deny），question 是信息类（裁决人提供信息或明确
+    跳过）。绑定维度：unit_id 优先，其次 topic，再次 Orca task_id
+    ——无主 gate 被 create_gate 拒绝，这里保证至少绑一个。
+    """
+    ntype = str(notice.get("type") or "").strip().lower()
+    kind = "permission" if ntype == "escalation" else "question"
+    subject = str(notice.get("subject") or "").strip()
+    body = str(notice.get("body") or "").strip()
+    question = subject or body or f"Orca worker {ntype or 'notice'} 待裁决"
+    if body and subject and body not in subject:
+        question = f"{subject}\n{body}"
+    task_id = str(notice.get("task_id") or "")
+    dedupe_src = "|".join([
+        task_id, str(notice.get("dispatch_id") or ""), ntype,
+        subject, body])
+    return create_gate(
+        question, kind=kind,
+        options=None if kind == "permission" else [
+            {"id": "provided", "label": "已提供所需信息（见裁决备注）"},
+            {"id": "proceed_without", "label": "无此信息继续（换路）"}],
+        topic=topic, unit_id=unit_id,
+        task_id="" if (topic or unit_id) else task_id,
+        asked_by="orca-worker",
+        dedupe_key="orca:" + hashlib.sha256(
+            dedupe_src.encode("utf-8")).hexdigest()[:24],
+        life=life)
+
+
+def install_orca_gate_sink(*, life: Path | None = None) -> bool:
+    """把建 gate 的回调注入 Orca driver（agents 不 import flow，
+    同 session.USAGE_SINK 的注入反转依赖先例）。
+
+    sink 签名 (notice, context) -> dict：context 带 driver 的
+    topic 与 session key（`root:unit:e<epoch>:role` 形状时解析出
+    unit_id 绑定 gate，解析不了只绑 topic）。重复安装幂等。
+    返回是否已安装（driver 模块不可用时 False，不抛）。
+    """
+    try:
+        from agent_stack.agents.drivers import orca as ORCA
+    except Exception:  # noqa: BLE001  # noqa: swallow（driver 不可用则不安装，调用方看返回值）
+        return False
+    if getattr(ORCA, "GATE_SINK", None) is not None:
+        return True
+
+    def sink(notice: dict, context: dict) -> dict:
+        topic = str((context or {}).get("topic") or "")
+        key = str((context or {}).get("key") or "")
+        parts = key.split(":")
+        unit_id = parts[1] if len(parts) >= 3 and parts[0] else ""
+        return gate_from_orca_notice(
+            notice, topic=topic, unit_id=unit_id, life=life)
+
+    ORCA.GATE_SINK = sink
+    return True
 
 
 # ── ask/reply 线程 ───────────────────────────────────────────────────

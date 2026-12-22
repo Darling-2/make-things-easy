@@ -132,3 +132,13 @@ python3 scripts/eval_paper.py collect \
   （degraded/pruned 列未满足清单、replaced_by 指向已完成
   替代者）才可完成，scorecard 标 `degraded` 不冒充 ready；
   无处置仍硬拦。不再全有全无，也不再无记录放行。
+
+## 第五批（生成式 holdout / 双裁判 panel / 快照口径修复）
+
+- 生成式 holdout：无用户判据的 build 类在 C1 前由独立 verify
+  角色生成，控制面直落私有区 + sha256 承诺，executor 全程
+  不可见；恒真/危险/失败整批 degraded 不编造。
+- 双裁判 panel 按需：大树（Unit≥12/文件≥20）或 degraded 且
+  确定性闸全绿时才启用，infra 不烧轮次。
+- 快照口径修复：F1 快照 = HEAD + 工作区当前形态（未提交
+  交付产物），避免 verify 找不到刚交付文件误判产物失败。

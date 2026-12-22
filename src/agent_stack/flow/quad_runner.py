@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
@@ -1745,9 +1746,111 @@ def _plan_advisories(tasks: list[dict]) -> str:
     return "\n".join(f"- {row}" for row in rows[:8])
 
 
+
+# ── 生成式 holdout（C1 时独立 verify 角色，判据隔离） ──────────────
+# 阈值写死标注：生成命令上限与 panel 触发规模都不是校准值，
+# 对账数据足够前不冒充最优（见 docs/CAPABILITY_CEILING_ZH.md）。
+_HOLDOUT_MAX_COMMANDS = 5
+_HOLDOUT_UNSAFE = re.compile(
+    r"(^|[;&|]\s*)(rm|mv|cp|dd|mkfs|shutdown|reboot|kill|sudo|chmod|chown|"
+    r"curl|wget|ssh|scp|nc|telnet)\b"
+    r"|>>?\s*/|\bgit\s+(push|commit|reset|clean|checkout)\b"
+    r"|(^|\s)/(etc|home|root|var|usr|tmp)/|\.\./|~/")
+
+
+def _generated_holdout_problems(commands) -> tuple[list[str], str]:
+    """生成判据的确定性筛：恒真/占位/语法坏/危险动作一律不落账。
+
+    返回 (合格命令, 降级原因码)；任一条不合格整批降级——挑着用
+    等于按生成结果选判据，承诺的独立性就没了。
+    """
+    from agent_stack.flow import plan_check as PC
+    if not isinstance(commands, list) or not commands:
+        return [], "empty_commands"
+    cleaned: list[str] = []
+    for item in commands[:_HOLDOUT_MAX_COMMANDS]:
+        cmd = str(item or "").strip()
+        if not cmd or cmd in cleaned:
+            continue
+        if _HOLDOUT_UNSAFE.search(cmd):
+            return [], "unsafe_command"
+        if (PC.toothless_verify(cmd) or PC.placeholder_verify(cmd)
+                or PC._malformed_verify(cmd)):
+            return [], "toothless_or_malformed"
+        cleaned.append(cmd)
+    if not cleaned:
+        return [], "empty_commands"
+    return cleaned, ""
+
+
+def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
+    """C1 规划时生成 holdout：无用户判据 + build 类才生成，一次承诺。
+
+    独立性：生成 prompt 只给目标/任务书/工作区文件名，不给 executor
+    计划细节（计划此刻甚至还没生成）；排除 planner 家族选模；
+    结果直交控制面落 topic 私有区，不经 workspace，executor 的
+    prompt/材料永不出现原文。失败/恒真显式 degraded 落账不编造，
+    且降级标记防每轮 C1 反复重烧。预算/暂停是控制信号原样上抛。
+    """
+    from agent_stack.flow import final_verify as FV
+    from agent_stack.flow import task_brief as TB
+    try:
+        existing = TB.load_holdout(ctx.topics, ctx.topic)
+        if existing.get("commands") or existing.get("degraded"):
+            return existing
+        brief = _ensure_brief(ctx)
+        if not brief or not FV.build_like(ctx.topics, ctx.topic, brief):
+            return {}
+    except Exception:  # noqa: swallow（判据生成前置读失败不阻断 C1，F1 零判据闸仍在）
+        return {}
+    prompt = (
+        "你是独立 verify 角色，与规划者、执行者隔离。基于目标与任务书，"
+        "设计隐藏验收命令（holdout）：执行者看不到这些命令，终审时控制面"
+        "会在干净快照里重跑。\n"
+        f"目标：{u.goal}\n"
+        "【任务书（交付合同）】\n" + (_brief_text(ctx, limit=1800) or "（无）")
+        + "\n项目工作区已有文件（仅文件名）：\n"
+        + (_workspace_listing(ctx, limit=80) or "（空）")
+        + "\n要求：2-5 条命令；相对路径；确定性、能失败（产物缺失/不达标"
+          "必须非零退出）；不联网、不写文件、不假设未在任务书声明的实现"
+          "内部细节；覆盖交付物的存在性之外的行为/内容断言。"
+          '只输出 JSON：{"holdout_commands":["python3 -c \"...assert...\""]}'
+    )
+    try:
+        kw = {"kind": "verify_holdout", "agent": "checker",
+              "timeout": 180, "max_tokens": 2048}
+        excluded = _producer_families([ctx.planner_model])
+        if excluded:
+            kw["exclude_family"] = excluded
+        result = _call_llm(ctx, u, prompt, **kw)
+    except (QuadPauseRequested, QuadBudgetExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（生成失败显式降级，不阻断 C1）
+        return TB.mark_holdout_degraded(
+            ctx.topics, ctx.topic, f"generation_failed:{type(exc).__name__}")
+    commands = result.get("holdout_commands") if isinstance(result, dict) else None
+    if isinstance(result, dict) and (result.get("verdict") == "error"
+                                     or result.get("error")):
+        return TB.mark_holdout_degraded(ctx.topics, ctx.topic,
+                                        "generation_error_response")
+    cleaned, why = _generated_holdout_problems(commands)
+    if why:
+        return TB.mark_holdout_degraded(ctx.topics, ctx.topic, why)
+    committed = TB.commit_generated_holdout(ctx.topics, ctx.topic, cleaned)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.holdout.generated",
+        "count": len(cleaned),
+        "sha256": str(committed.get("sha256") or ""),
+        "source": "generated_verify"})
+    return committed
+
+
 def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     plan_path = node / "phase1_plan.json"
+    # 生成式 holdout 在计划生成前承诺：判据不看 executor 计划，
+    # 事后也不能按产物改判据。已有用户判据/降级标记时零成本返回。
+    _maybe_generate_holdout(ctx, u)
     knowledge_path = node / "phase1_knowledge.md"
     feedback = _feedback_path(ctx, u, "MICRO_PLANNING")
     if plan_path.exists():
@@ -4067,6 +4170,146 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     return FlowAction.DONE.value, "C4 决策通过，Unit 完成"
 
 
+
+# ── F1 双裁判 panel 按需接线 ─────────────────────────────────────
+# 阈值写死标注（未校准）：大树或降级交付才付双裁判成本，
+# 小任务单裁判；panel 第二裁判缺失不降级放行（final_review 语义）。
+_PANEL_MIN_UNITS = 12
+_PANEL_MIN_CHANGED_FILES = 20
+
+
+def _panel_needed(*, unit_count: int, changed_files: int,
+                  scorecard: dict, final_verify: dict) -> tuple[bool, str]:
+    """panel 触发判定：确定性闸全绿后，大规模或 degraded 才双裁判。"""
+    if scorecard.get("failures"):
+        return False, "scorecard_failures"
+    if not final_verify.get("ok"):
+        return False, "final_verify_not_green"
+    if scorecard.get("degraded") or scorecard.get("status") == "degraded":
+        return True, "degraded_delivery"
+    if unit_count >= _PANEL_MIN_UNITS:
+        return True, f"units>={_PANEL_MIN_UNITS}"
+    if changed_files >= _PANEL_MIN_CHANGED_FILES:
+        return True, f"changed_files>={_PANEL_MIN_CHANGED_FILES}"
+    return False, "small_delivery"
+
+
+def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
+                       producer_models: list[str], report: str,
+                       merged: list[str], human: str,
+                       reason: str) -> tuple[dict, bool, bool]:
+    """双裁判终审（final_review.run panel=True）适配 F1 判定口径。
+
+    成本走同一预留/计量缝（双会话估算）；infra/shallow/stopped
+    一律 infra 返回，调用方 STAY 不烧 F1 轮次；判定落 checks/F1.json
+    与 attempt 账本，与单裁判同账。预算/暂停控制信号原样上抛。
+    """
+    from agent_stack.flow import final_review as FR
+    from agent_stack.flow import workspace as WS
+    _ensure_running(ctx, u)
+    reservation = _reserve_call(
+        ctx, u, "final_panel", est_tokens=2 * _EST_SESSION_TOKENS,
+        est_wall_s=2 * _EST_SESSION_WALL_S)
+    started = time.monotonic()
+    meter: dict = {}
+    try:
+        with _metered() as meter:
+            result = FR.run(
+                topic=ctx.topic, goal=str(u.goal or ""),
+                workspace=WS.topic_workspace(ctx.topic), report=report,
+                merged=merged, store=ctx.topics,
+                producer_model=_primary_producer(producer_models),
+                producer_models=producer_models, human_note=human,
+                panel=True)
+    except (QuadPauseRequested, QuadBudgetExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（panel 崩=infra 不冒充产物失败）
+        result = None
+        crash = f"{type(exc).__name__}: {exc}"
+    else:
+        crash = ""
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started,
+                            meter=meter)
+    if result is None:
+        verdict = {"verdict": "error", "infra": True,
+                   "reasons": [f"终审 panel 未跑成：{crash}"[:240]],
+                   "panel": True, "panel_reason": reason}
+        passed, infra = False, True
+    else:
+        v = result.verdict
+        infra = bool(getattr(v, "infra", False) or result.stopped
+                     or result.shallow or result.unparseable)
+        passed = bool(result.passed) and not infra
+        issues = []
+        for d in (getattr(v, "issues", None) or [])[:12]:
+            if isinstance(d, dict):
+                issues.append(d)
+            else:
+                issues.append({
+                    "where": str(getattr(d, "where", "") or ""),
+                    "what": str(getattr(d, "what", "") or ""),
+                    "fix": str(getattr(d, "fix", "") or "")})
+        verdict = {
+            "verdict": ("pass" if passed else
+                        "error" if infra else
+                        str(getattr(v, "verdict", "") or "reject")),
+            "infra": infra,
+            "reasons": list(getattr(v, "reasons", None) or [])[:6]
+                       or ([result.note] if result.note else []),
+            "issues": issues,
+            "confidence": getattr(v, "confidence", None),
+            "auditor_model": str(getattr(v, "auditor_model", "") or ""),
+            "cross_family": bool(getattr(v, "cross_family", False)),
+            "effort": dict(getattr(v, "effort", None) or {}),
+            "panel": True, "panel_reason": reason,
+            "panel_note": result.note,
+        }
+    # 与 _check 同口径落盘：checks 合并进最新 rev，轮次不在此记
+    # （F1 轮次由消费判定处记，infra 不烧轮次）。
+    uid = u.unit_id
+    streak = 0
+    for attempt in range(4):
+        fresh = ctx.store.load(uid)
+        _ensure_running(ctx, fresh)
+        rec = dict(fresh.checks)
+        rec["F1"] = verdict
+        fields = {"checks": rec}
+        if infra:
+            streak = int(fresh.infra_streak or 0) + 1
+            fields.update(infra_streak=streak, last_infra_at=now())
+        try:
+            ctx.store.update(uid, expected_rev=fresh.rev, **fields)
+            break
+        except RuntimeError as exc:
+            if "CAS" not in str(exc) or attempt == 3:
+                raise
+    _write_json(_node_dir(ctx, uid) / "checks" / "F1.json", verdict)
+    try:
+        from agent_stack.flow.attempt_ledger import append_attempt
+        append_attempt(ctx.topics.dir(ctx.topic), {
+            "arm": "quad_adaptive", "unit_id": uid, "gate": "F1",
+            "kind": "checker", "model": verdict.get("auditor_model") or "",
+            "verdict": verdict.get("verdict") or "",
+            "shape": str((u.spec or {}).get("shape") or ""),
+            "calls": int(meter.get("model_calls") or 0),
+            "tokens_in": int(meter.get("tokens_in") or 0),
+            "tokens_out": int(meter.get("tokens_out") or 0),
+            "wall_s": round(time.monotonic() - started, 3),
+            "verify_ok": passed, "rework": not passed and not infra,
+            "spec": u.spec or {}})
+    except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
+        pass
+    ctx.store.append_event(uid, {
+        "event": "check.F1.panel", "passed": passed, "infra": infra,
+        "reason": reason,
+        "reasons": list(verdict.get("reasons") or [])[:6]})
+    if infra and streak >= ctx.infra_pause_streak:
+        raise QuadInfra(f"F1 panel 连续基础设施失败 {streak} 次")
+    return verdict, passed, infra
+
+
 def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     """根节点交付前的唯一一次终审。非根 Unit 不走这里。"""
     node = _node_dir(ctx, u.unit_id)
@@ -4074,6 +4317,7 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     report = agg / "report.md"
     evidence = agg / "evidence.json"
     units = []
+    changed_files: list[str] = []
     for row in ctx.store.list():
         # 退役/被替代的单元不在最终交付树里：把它们的报告塞进 F1 材料
         # 只会让终审对不存在的产物提缺陷。
@@ -4081,6 +4325,9 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             continue
         man = _node_dir(ctx, row.unit_id) / "phase3_aggregated" / "manifest.json"
         files = _read_json(man, {}).get("files", []) if man.is_file() else []
+        for x in files if isinstance(files, list) else []:
+            if isinstance(x, dict) and x.get("path"):
+                changed_files.append(str(x["path"]))
         units.append({
             "unit_id": row.unit_id,
             "parent_id": row.parent_id,
@@ -4230,12 +4477,26 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             "F1 干净快照复验环境失败（infra，不烧轮数）："
             + str(final_verify.get("detail") or "")[:160])
     else:
-        verdict, passed, infra = _check(
-            ctx, u, "F1", "final", material,
-            _primary_producer(producer_models),
-            exclude_family_extra=_producer_families(producer_models),
-            evidence=final_evidence, count_round=False,
-            require_independent=True)
+        panel, panel_reason = _panel_needed(
+            unit_count=len(units), changed_files=len(set(changed_files)),
+            scorecard=scorecard, final_verify=final_verify)
+        if panel:
+            # 大树/degraded 交付：双独立家族裁判（第二裁判缺失不
+            # 降级放行）；小任务保持单裁判省成本。
+            verdict, passed, infra = _panel_final_check(
+                ctx, u, producer_models=producer_models,
+                report=(report_text + "\n\n## 任务书\n" + (brief_block or "(none)")
+                        + "\n\n## 交付标准评分卡\n" + scorecard_text
+                        + "\n\n## 干净快照复验\n" + final_verify_text),
+                merged=sorted(set(changed_files))[:40], human=human,
+                reason=panel_reason)
+        else:
+            verdict, passed, infra = _check(
+                ctx, u, "F1", "final", material,
+                _primary_producer(producer_models),
+                exclude_family_extra=_producer_families(producer_models),
+                evidence=final_evidence, count_round=False,
+                require_independent=True)
     if infra:
         return FlowAction.STAY.value, "F1 没跑成（infra，不烧轮数）"
     if passed and not scorecard.get("applicable"):

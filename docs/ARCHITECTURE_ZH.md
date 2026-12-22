@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（107 个，[A14] 会核对这张表）
+### 14.1 单测清单（108 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -257,6 +257,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v268_strategy.py` | v6.68 attempt 策略阶梯、capture 敏感路径拒绝、bench command adapter |
 | `test_v267_envelope.py` | v6.67 子树预算配额/软降级、macro budget_share、规划证据包边界 |
 | `test_hardening_v266.py` | v6.66 安全/能力硬化：verify 沙箱 env/.git、冻结 fail-closed、委派 signals/写集前缀、typed port、checker confidence、attempt ledger、Quad/single 基准骨架 |
+| `test_holdout_panel.py` | 生成式 holdout 隔离/降级与双裁判 panel 按需触发 |
 | `test_reconciliation_partial.py` | 预测 vs 实际对账（去重/不双计/n<20 不调权重）与 partial_delivery 结构化降级（无处置硬拦、degraded 标注） |
 | `test_surgery_wiring.py` | 树手术 store 执行（rebalance/prune journal+CAS+幂等、自动调剂防重复）与第二候选生成（透镜/评分/成本封顶/防重烧） |
 | `test_tree_surgery_scoring.py` | 树手术纯函数（rebalance 守恒/终态冻结、真 prune 不伤兄弟、份额失衡）与多候选计划评分（硬问题淘汰、接地防刷分） |

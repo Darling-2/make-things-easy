@@ -90,14 +90,18 @@ def load_holdout(store, topic: str) -> dict:
     commands = _clean_holdout_commands(
         {"holdout_commands": data.get("commands")})
     return {"commands": commands, "sha256": str(data.get("sha256") or ""),
-            "source": str(data.get("source") or "")}
+            "source": str(data.get("source") or ""),
+            "status": str(data.get("status") or
+                          ("committed" if commands else "")),
+            "degraded": bool(data.get("degraded")),
+            "reason": str(data.get("reason") or "")}
 
 
 def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
     """把 intake 给定的 holdout_commands 落 topic 私有区并 hash 承诺。
 
-    来源只做用户/intake 给定（delivery.holdout_commands）；生成式
-    holdout（独立 verify 子 Unit / checker 补）不在本批。
+    来源为用户/intake 给定（delivery.holdout_commands）；生成式
+    holdout 由控制面经 commit_generated_holdout 提交同一承诺通道。
     已有承诺不改写：重提不能偷换判据（与 ensure_brief 同纪律）。
     事件账本只记 count + sha256，不记命令原文。
     """
@@ -106,13 +110,29 @@ def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
         return existing
     commands = _clean_holdout_commands(delivery)
     if not commands:
-        return {}
+        return existing if existing.get("degraded") else {}
+    return _commit_holdout(store, topic, commands, source="intake", log=log)
+
+
+def _commit_holdout(store, topic: str, commands: list[str], *,
+                    source: str, log=None) -> dict:
+    """落 holdout 承诺（私有区 + sha256）；已有判据不改写。
+
+    生成式降级标记（无命令）可被用户/intake 判据升级覆盖——用户判据
+    更强；但已承诺的命令集（intake 或生成）永不偷换。
+    """
+    existing = load_holdout(store, topic)
+    if existing.get("commands"):
+        return existing
     from agent_stack.flow.final_verify import holdout_sha256
     record = {
         "schema": HOLDOUT_SCHEMA,
         "commands": commands,
         "sha256": holdout_sha256(commands),
-        "source": "intake",
+        "source": source,
+        "status": "committed",
+        "degraded": False,
+        "reason": "",
     }
     target = store.dir(topic)
     target.mkdir(parents=True, exist_ok=True)
@@ -123,13 +143,59 @@ def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
             "event": "topic.holdout.committed",
             "count": len(commands),
             "sha256": record["sha256"],
-            "source": "intake",
+            "source": source,
         })
     if log:
         log(f"  ⬡ holdout 判据：{topic} {len(commands)} 条"
             f" sha256={record['sha256'][:12]}…（原文隔离）")
     return {"commands": commands, "sha256": record["sha256"],
-            "source": "intake"}
+            "source": source, "status": "committed",
+            "degraded": False, "reason": ""}
+
+
+def commit_generated_holdout(store, topic: str, commands, *,
+                             log=None) -> dict:
+    """控制面提交生成式 holdout（独立 verify 角色产出，不经 workspace）。"""
+    cleaned = _clean_holdout_commands({"holdout_commands": commands})
+    if not cleaned:
+        return mark_holdout_degraded(store, topic, "empty_commands")
+    return _commit_holdout(store, topic, cleaned,
+                           source="generated_verify", log=log)
+
+
+def mark_holdout_degraded(store, topic: str, reason: str) -> dict:
+    """生成失败/判据不合格：显式降级落账，不编造判据、不反复重烧。
+
+    只记原因码不记命令原文；已有承诺判据时不降级覆盖。
+    """
+    existing = load_holdout(store, topic)
+    if existing.get("commands") or existing.get("degraded"):
+        return existing
+    from agent_stack.flow.final_verify import holdout_sha256
+    record = {
+        "schema": HOLDOUT_SCHEMA,
+        "commands": [],
+        "sha256": holdout_sha256([]),
+        "source": "generated_verify",
+        "status": "degraded",
+        "degraded": True,
+        "reason": str(reason or "generation_failed")[:120],
+    }
+    target = store.dir(topic)
+    target.mkdir(parents=True, exist_ok=True)
+    atomic_json(target / HOLDOUT_JSON, record, indent=2, sort_keys=True,
+                trailing_newline=True)
+    if store.exists(topic):
+        store.append_event(topic, {
+            "event": "topic.holdout.degraded",
+            "count": 0,
+            "sha256": record["sha256"],
+            "source": "generated_verify",
+            "reason": record["reason"],
+        })
+    return {"commands": [], "sha256": record["sha256"],
+            "source": "generated_verify", "status": "degraded",
+            "degraded": True, "reason": record["reason"]}
 
 
 def ensure_brief(store, topic: str, *, goal: str = "", delivery=None,
@@ -195,4 +261,5 @@ __all__ = [
     "BRIEF_JSON", "BRIEF_MD", "HOLDOUT_JSON", "HOLDOUT_SCHEMA",
     "brief_path", "load_brief", "ensure_brief", "brief_text", "summary",
     "holdout_path", "load_holdout", "ensure_holdout",
+    "commit_generated_holdout", "mark_holdout_degraded",
 ]

@@ -224,7 +224,26 @@ def _make_snapshot(topics, topic: str) -> tuple[Path | None, bool, str, bool]:
         shutil.rmtree(snap, ignore_errors=True)
         detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
         return _copy_snapshot(topics, ws, f"worktree 快照失败：{detail}")
-    return snap, False, f"git worktree detach {(head.stdout or '').strip()[:12]}", True
+    # 叠加工作区当前形态（未提交交付产物）：交付形态 = HEAD + 工作区
+    # 变更，只跑 HEAD 会让 verify 找不到 executor 刚交付未提交的文件，
+    # 把快照口径错误误判为产物失败。快照仍隔离：verify 的写入不污染
+    # 共享工作区；已删除的跟踪文件同步删除。
+    try:
+        shutil.copytree(ws, snap, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(
+                            ".git", "__pycache__", "*.pyc"))
+        deleted = PEXEC.run(["git", "ls-files", "--deleted", "-z"],
+                            cwd=str(ws), capture_output=True, text=True)
+        for rel in (deleted.stdout or "").split("\0"):
+            rel = _safe_rel(rel)
+            if rel:
+                (snap / rel).unlink(missing_ok=True)
+    except OSError as exc:  # noqa: swallow（叠加失败回落复制快照并标 degraded）
+        PEXEC.run(["git", "worktree", "remove", "--force", str(snap)],
+                  cwd=str(ws), capture_output=True)
+        shutil.rmtree(snap, ignore_errors=True)
+        return _copy_snapshot(topics, ws, f"工作区叠加失败：{type(exc).__name__}")
+    return snap, False, f"git worktree detach {(head.stdout or '').strip()[:12]} + 工作区形态", True
 
 
 def _drop_snapshot(topics, topic: str, snap: Path | None,
@@ -267,6 +286,8 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
         "build_like": is_build,
         "holdout_count": len(holdout.get("commands") or []),
         "holdout_sha256": str(holdout.get("sha256") or ""),
+        "holdout_source": str(holdout.get("source") or ""),
+        "holdout_degraded": bool(holdout.get("degraded")),
         "commands": [],
         "evaluated": False,
         "ok": False,
@@ -401,6 +422,8 @@ def prompt_text(result: dict) -> str:
         + (f" sha256={str(result.get('holdout_sha256'))[:12]}…"
            if result.get("holdout_sha256") else "")
         + ("，快照降级" if result.get("degraded") else "")
+        + ("，holdout 生成降级（无隐藏判据）"
+           if result.get("holdout_degraded") else "")
         + "）——控制面确定性重跑，任一产物失败不得 accept。"
     ]
     for r in rows[:12]:

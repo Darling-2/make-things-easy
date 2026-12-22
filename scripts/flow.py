@@ -980,6 +980,25 @@ def cmd_reject(args) -> int:
 
 
 def cmd_setup(args) -> int:
+    if getattr(args, "init", False):
+        from agent_stack.apps import onboarding as OB
+        from agent_stack.runtime.paths import life_dir
+        from agent_stack.store.topic import TopicStore
+        out = OB.init_minimal(topics_root=TopicStore().root,
+                              life_dir=life_dir())
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            for st in out["steps"]:
+                print(f"  [{st['result']}] {st['step']}：{st['detail']}")
+            print(out["verdict"])
+            if out["next_step"]:
+                print(f"  下一步：{out['next_step']['cmd']}")
+        return 0 if out["ready"] else 1
+    return _cmd_setup_check(args)
+
+
+def _cmd_setup_check(args) -> int:
     from agent_stack.apps import onboarding as OB
     report = OB.quick_check()
     print(json.dumps(report, ensure_ascii=False, indent=1)
@@ -1142,6 +1161,8 @@ def main(argv: list[str] | None = None) -> int:
     # 人话动词（产品面）：新用户只记 setup/submit/cockpit/watch/
     # pause/resume/steer/result；上面的内部命令保留给脚本与调试。
     p = sub.add_parser("setup", help="首次上手快速体检：能不能开始、先敲哪一条")
+    p.add_argument("--init", action="store_true",
+                   help="最小配置向导：建数据目录、生成 agents.json（不覆盖、不碰密钥）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_setup)
 

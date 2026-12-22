@@ -63,7 +63,9 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
 
 `flow.py setup` 只查阻塞项（Python、agent 后端、数据目录），
 结论先行、只给一条下一步、红项必带修法；ready 时直接给示例
-任务命令。只读探测，不写配置不碰密钥。深度体检仍走
+任务命令。默认只读探测；`setup --init` 是最小配置向导：
+建数据目录、从样例生成 agents.json（已存在绝不覆盖）、
+探测 PATH 上 agent CLI 并如实报告，不碰密钥。深度体检仍走
 `agent-stack doctor` / diagnostics。
 
 ## 验收（apps/acceptance.py）

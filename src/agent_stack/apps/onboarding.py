@@ -132,3 +132,63 @@ def render(report: dict) -> str:
         lines.append(f"  然后看驾驶舱：{step['then']}")
     lines.append(f"  {report['note']}")
     return "\n".join(lines)
+
+
+AGENT_CLIS = ("hermes", "claude", "codex", "gemini", "aider")
+
+
+def init_minimal(*, config_dir: Path | None = None,
+                 topics_root: Path | None = None,
+                 life_dir: Path | None = None,
+                 which=None) -> dict:
+    """最小配置向导（setup --init）：只做安全落盘，绝不覆盖/碰密钥。
+
+    - 数据目录不存在则创建；
+    - config/agents.json 不存在时从样例复制最小版（已存在原样保留）；
+    - 探测 PATH 上的 agent CLI 并如实报告（探测到不等于已接通，
+      backend_status 才是判定）；
+    - 返回每一步做了什么 + 一条下一步。
+    """
+    import shutil
+    which = which or shutil.which
+    root = Path(__file__).resolve().parents[3]
+    config_dir = Path(config_dir) if config_dir else root / "config"
+    steps: list[dict] = []
+
+    for label, path in (("任务数据目录", topics_root),
+                        ("life 目录", life_dir)):
+        if path is None:
+            continue
+        path = Path(path)
+        if path.is_dir():
+            steps.append({"step": label, "result": "exists",
+                          "detail": str(path)})
+        else:
+            path.mkdir(parents=True, exist_ok=True)
+            steps.append({"step": label, "result": "created",
+                          "detail": str(path)})
+
+    agents_json = config_dir / "agents.json"
+    example = config_dir / "agents.example.json"
+    if agents_json.exists():
+        steps.append({"step": "config/agents.json", "result": "kept",
+                      "detail": "已存在，未覆盖"})
+    elif example.exists():
+        agents_json.write_text(example.read_text(encoding="utf-8"),
+                               encoding="utf-8")
+        steps.append({"step": "config/agents.json", "result": "created",
+                      "detail": "从 agents.example.json 复制最小配置"})
+    else:
+        steps.append({"step": "config/agents.json", "result": "skipped",
+                      "detail": "样例不存在，未生成"})
+
+    detected = [name for name in AGENT_CLIS if which(name)]
+    steps.append({"step": "agent CLI 探测",
+                  "result": "found" if detected else "none",
+                  "detail": ("PATH 上发现：" + "、".join(detected))
+                  if detected else "PATH 上未发现已知 agent CLI"})
+    report = quick_check(topics_root=topics_root)
+    return {"contract": "onboarding-init/v1", "steps": steps,
+            "detected_agent_clis": detected,
+            "ready": report["ready"], "verdict": report["verdict"],
+            "next_step": report["next_step"]}

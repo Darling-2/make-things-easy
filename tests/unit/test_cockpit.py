@@ -265,5 +265,30 @@ class CockpitTests(unittest.TestCase):
                          "保持预发，不上线")
 
 
+    # [J] setup --init：安全落盘、不覆盖、探测如实
+    def test_j_setup_init(self):
+        cfg = self.home / "config"
+        cfg.mkdir()
+        (cfg / "agents.example.json").write_text(
+            '{"default": "cli"}', encoding="utf-8")
+        out = OB.init_minimal(
+            config_dir=cfg, topics_root=self.home / "t2",
+            life_dir=self.home / "l2",
+            which=lambda n: "/usr/bin/claude" if n == "claude" else None)
+        self.assertTrue((cfg / "agents.json").exists())
+        self.assertTrue((self.home / "t2").is_dir())
+        self.assertEqual(out["detected_agent_clis"], ["claude"])
+        (cfg / "agents.json").write_text('{"mine": 1}',
+                                         encoding="utf-8")
+        out2 = OB.init_minimal(config_dir=cfg,
+                               topics_root=self.home / "t2",
+                               which=lambda n: None)
+        self.assertIn('"mine"', (cfg / "agents.json").read_text(
+            encoding="utf-8"))
+        kept = [x for x in out2["steps"]
+                if x["step"] == "config/agents.json"][0]
+        self.assertEqual(kept["result"], "kept")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

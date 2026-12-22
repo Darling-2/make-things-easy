@@ -1674,6 +1674,21 @@ def _is_loopback_bind(host: str) -> bool:
         return False
 
 
+def _register_otel_export_hook() -> bool:
+    """OTel 可选导出：仅 endpoint 显式配置时注册关闭 hook（与
+    scripts/flow.py 同口径，默认零变化）。console 关单走
+    delivery_dispatch.finalize_topic，hook 注册在本进程才会在
+    dashboard 关单时导出。注册失败只警告，不挡看板启动。"""
+    if not os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip():
+        return False
+    try:
+        from agent_stack.apps import otel_pipeline as _OTEL
+        return bool(_OTEL.register_export_hook())
+    except Exception as exc:  # noqa: BLE001（观测接线失败不挡主流程）
+        print(f"! OTel 导出 hook 注册失败：{exc}", file=sys.stderr)
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=9200)
@@ -1703,6 +1718,7 @@ def main() -> int:
         )
         return 2
 
+    _register_otel_export_hook()
     srv = DashboardHTTPServer((bind, args.port), Handler)
     print(f"agent dashboard → http://{bind}:{args.port}")
     try:

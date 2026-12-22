@@ -38,7 +38,7 @@
 | stablyai/orca | MIT | 201,794★、35,451 commits、1,082 releases，日更 | **Adapt + 可选适配** | Orca CLI 可选 driver；Run/Task/Dispatch、typed inbox、decision gate、群地址语义移植 |
 | OpenAI Swarm | MIT | 22,345★，29 commits，0 release，README 明说已被 Agents SDK 取代 | Reject（学设计） | 只借 `Result(value, agent, context_variables)` 与函数→schema 思路 |
 | OpenAI Agents SDK | MIT | v0.28.0（2026-12-18），近 12 月 84 release，约 31k★ | **Adopt（可选 driver）+ Adapt** | 可选 driver；guardrail/handoff/session/tracing/ScriptedModel 设计移植。依赖 openai SDK+pydantic 等，不进核心 |
-| kyegomez/swarms | Apache-2.0（旧 PyPI 元数据曾标 MIT，不一致） | 约 7.5k★，push 活跃但 release 与版本号脱节、质量信号差 | Reject 代码，Adapt 拓扑 | 只借 AgentRearrange 流语法、MoA/投票/辩论裁判拓扑目录 |
+| kyegomez/swarms | Apache-2.0（LICENSE 原文已直读核实 2026-12-22，见下） | 约 7.5k★，push 活跃但 release 与版本号脱节、质量信号差 | Reject 代码，Adapt 拓扑 | 只借 AgentRearrange 流语法、MoA/投票/辩论裁判拓扑目录；vendoring 评估结论：无值得搬的部分（见下） |
 | Agency Swarm (VRSEN) | MIT | 4,663★，v1.11.0，2026-12-20 有 push | Adapt | 方向性 `communication_flows` 权限矩阵 + send_message 语义移植；不引入依赖 |
 | LangGraph | MIT（服务端 Elastic-2.0 不在仓内） | 1.3.5（2026-12-18），约 47k★ | Adapt | checkpoint/interrupt/serde 类型白名单思想；不以 Pregel 替换 Quad |
 | CrewAI | MIT | 1.15.54（2026-12-19），约 61k★ | Reject 依赖，少量 Adapt | 借 expected_output 契约、工具执行前审批；依赖含双向量库太重 |
@@ -99,8 +99,22 @@
 - 真 Orca 桌面端、真 Agents SDK 均未在本环境联调（无 Orca 运行时、
   未装 SDK）；driver 契约由假 CLI/假模块测试钉住形状，不等于
   真后端跑通。
-- kyegomez/swarms LICENSE 原文未直读（Apache-2.0 与旧 MIT 元数据
-  冲突）；本批只借拓扑思想不抄代码，不受影响，动代码前必须直读。
+- kyegomez/swarms LICENSE 已直读核实（2026-12-22，第十一批）：
+  shallow clone HEAD `ede948e`（2026-12-21）根目录 `LICENSE` 为
+  Apache License 2.0 全文（200 行），附录版权行
+  `Copyright [2025] [The Galactic Swarm Corporation]`；
+  `pyproject.toml` `license = "Apache-2.0"` + Apache classifier、
+  README License 节三处一致，仓内无 NOTICE 文件。旧 PyPI MIT
+  元数据为过期标注，现行许可 Apache-2.0 无冲突，宽松许可下
+  vendoring 法律上可行（保留 LICENSE/署名即可）。
+  vendoring 评估（只评估未抄）：`swarms/structs/agent_rearrange.py`
+  1275 行是执行引擎而非解析器，深绑 Conversation/遥测/workspace/
+  comms 等十余个内部模块，搬入等于引入其运行时形态，与程序权威
+  冲突；纯流语法解析仅 `_split_steps`+`validate_flow` 约 50 行
+  （`->` 分段、`,` 分名、名字注册校验），表达力弱于已落
+  `flow/topology_projection.py`（249 行 stdlib：父子嵌套、`@dep`
+  显式依赖、拓扑分波、往返校验）。结论：维持 Reject 代码，
+  理由从许可未明改为质量/依赖/表达力不值得，非许可障碍。
 - guardrails 内置启发式是预筛不是安全边界，误报率未校准。
 
 ## 整合就绪报告（第十批审计，基线 bfa1b38 → 本分支九批）
@@ -181,8 +195,9 @@ session 槽位回放额度裁剪常开（默认 12000 字符，短历史不变�
   client、真 GitHub/Slack webhook 均未联调（本环境无）；契约由
   假 CLI/假模块/真 HMAC 测试钉形状，不等于真后端跑通。Orca
   编排层实验性、命令面快速变动，升级前先跑契约测试并 pin 版本。
-- kyegomez/swarms LICENSE 原文未直读（Apache-2.0 与旧 MIT 元数据
-  冲突）；只借拓扑思想不抄代码，动代码前必须直读。
+- kyegomez/swarms LICENSE 已直读核实 Apache-2.0（2026-12-22，
+  证据与 vendoring 评估见上文未证明项）；维持 Reject 代码是
+  质量/依赖取舍，非许可障碍。
 - guardrails 注入预筛启发式非安全边界、误报率未校准；ast 白名单
   可绕过是官方明示，只作双键 opt-in 降级层。
 - checker 面板真模型分歧率无数据（开开关跑真任务才有）；面板

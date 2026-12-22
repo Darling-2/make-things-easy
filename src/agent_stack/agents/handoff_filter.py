@@ -38,6 +38,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from agent_stack.core import token_count as TC
+
 __all__ = [
     "OUTCOMES", "WORKER_DONE_OUTCOMES", "HandoffPayload",
     "HandoffValidationError", "FilterPolicy", "FilteredHandoff",
@@ -209,7 +211,9 @@ class WorkerDoneLedger:
 
 @dataclass(frozen=True)
 class FilterPolicy:
-    """接收方上下文裁剪策略。预算单位是字符（与 context_budget 一致）。"""
+    """接收方上下文裁剪策略。预算单位是字符当量（与 context_budget、
+    session 回放一致，走 core/token_count 计量：默认字符口径，
+    AGENT_STACK_TOKENIZER=tiktoken 时真 token×4 折算）。"""
 
     budget_chars: int = 6000
     history_keep: int = 10
@@ -228,6 +232,9 @@ class FilteredHandoff:
     truncated: tuple[str, ...] = ()
     original_chars: int = 0
     over_budget: bool = False
+    #: 本次裁剪的计量口径标记（core/token_count.counting_mode）：
+    #: chars / tiktoken:<编码> / chars(degraded: …)，降级不静默。
+    counting_mode: str = "chars"
 
     @property
     def rendered_chars(self) -> int:
@@ -302,18 +309,30 @@ def filter_handoff(payload: HandoffPayload,
     if policy.strip_tool_results and cur.history:
         cur = replace(cur, history=_strip_tool_history(cur.history, dropped))
 
-    # 2) summary 单独上限。
+    # 2) summary 单独上限。字符口径走旧路径逐字节不变；真计数口径
+    # 按字符当量量、截断后连标记一起压回上限内。
     if (policy.summary_max_chars is not None
-            and len(cur.summary) > policy.summary_max_chars):
-        cut = len(cur.summary) - policy.summary_max_chars
-        truncated.append(f"summary 截断 {cut} 字符（上限 "
-                         f"{policy.summary_max_chars}）")
-        cur = replace(cur, summary=cur.summary[:policy.summary_max_chars]
-                      + f"…[summary 截断 {cut} 字符]")
+            and TC.measure(cur.summary) > policy.summary_max_chars):
+        if not TC.using_tokenizer():
+            cut = len(cur.summary) - policy.summary_max_chars
+            truncated.append(f"summary 截断 {cut} 字符（上限 "
+                             f"{policy.summary_max_chars}）")
+            cur = replace(cur, summary=cur.summary[:policy.summary_max_chars]
+                          + f"…[summary 截断 {cut} 字符]")
+        else:
+            cut = TC.measure(cur.summary) - policy.summary_max_chars
+            truncated.append(f"summary 截断 {cut} 字符当量（上限 "
+                             f"{policy.summary_max_chars}）")
+            suffix = f"…[summary 截断 {cut} 字符当量]"
+            keep = TC.clip_units(
+                cur.summary,
+                max(0, policy.summary_max_chars - TC.measure(suffix) + 1))
+            cur = replace(cur, summary=keep[:-1] + suffix
+                          if keep.endswith("…") else keep + suffix)
 
     # 3) 总预算：先逐条裁低优先级段，再截 summary。
     def over() -> int:
-        return len(render_handoff(cur)) - policy.budget_chars
+        return TC.measure(render_handoff(cur)) - policy.budget_chars
 
     for field_name in ("history", "evidence_refs", "assumptions",
                        "open_questions", "risks"):
@@ -326,16 +345,29 @@ def filter_handoff(payload: HandoffPayload,
                 dropped.append(f"{field_name} 尾条：{items[-1][:60]}")
                 cur = replace(cur, **{field_name: items[:-1]})
     if over() > 0 and cur.summary:
-        keep = max(0, len(cur.summary) - over() - 24)
-        cut = len(cur.summary) - keep
-        if cut > 0:
-            truncated.append(f"summary 截断 {cut} 字符（总预算 "
-                             f"{policy.budget_chars}）")
-            cur = replace(cur, summary=cur.summary[:keep]
-                          + f"…[summary 截断 {cut} 字符]")
+        if not TC.using_tokenizer():
+            keep = max(0, len(cur.summary) - over() - 24)
+            cut = len(cur.summary) - keep
+            if cut > 0:
+                truncated.append(f"summary 截断 {cut} 字符（总预算 "
+                                 f"{policy.budget_chars}）")
+                cur = replace(cur, summary=cur.summary[:keep]
+                              + f"…[summary 截断 {cut} 字符]")
+        else:
+            suffix = "…[summary 截断 字符当量]"
+            room = TC.measure(cur.summary) - over() - TC.measure(suffix)
+            kept = TC.clip_units(cur.summary, max(0, room + 1))
+            cut = TC.measure(cur.summary) - TC.measure(kept)
+            if cut > 0:
+                truncated.append(f"summary 截断 {cut} 字符当量（总预算 "
+                                 f"{policy.budget_chars}）")
+                cur = replace(
+                    cur, summary=(kept[:-1] if kept.endswith("…") else kept)
+                    + f"…[summary 截断 {cut} 字符当量]")
 
     context = render_handoff(cur)
     return FilteredHandoff(
         payload=cur, context=context, dropped=tuple(dropped),
         truncated=tuple(truncated), original_chars=len(original),
-        over_budget=len(context) > policy.budget_chars)
+        over_budget=TC.measure(context) > policy.budget_chars,
+        counting_mode=TC.counting_mode())

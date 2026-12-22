@@ -38,6 +38,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from agent_stack.agents.drivers.base import RunRequest, RunResult
+from agent_stack.core import token_count as TC
 from agent_stack.store.session_items import SessionIntegrityError, SessionItems
 
 _HISTORY_HEAD = "【此前对话（系统保存的历史，仅供续跑参考）】"
@@ -50,7 +51,10 @@ ENV_WINDOW_CHARS = "AGENT_STACK_MODEL_WINDOW_CHARS"
 ENV_SOFT_CAP = "AGENT_STACK_CHILD_CONTEXT_SOFT_CAP"
 WINDOW_RATIO = 0.15
 DEFAULT_SOFT_CAP = 12000
-CHARS_PER_TOKEN = 4
+#: 与 context_budget / handoff 裁剪共用 core/token_count 这一份；
+#: 额度判定量文本也走 TC.measure（默认字符口径，
+#: AGENT_STACK_TOKENIZER=tiktoken 时真 token×4 折算，缺包降级留痕）。
+CHARS_PER_TOKEN = TC.CHARS_PER_TOKEN
 _MIN_BUDGET = 256
 
 
@@ -121,13 +125,16 @@ def replay_budget_chars(explicit: int | None = None) -> int:
 
 
 def _clip_content(item: dict, max_line: int) -> dict:
-    """把单条渲染行压到 max_line 字符内（内容尾部截断加省略号）。"""
+    """把单条渲染行压到 max_line 字符当量内（内容尾部截断加省略号）。"""
     role = str(item.get("role") or "?")
     prefix = f"[{role}] "
-    room = max(0, max_line - len(prefix))
     content = str(item.get("content") or "")
-    if len(content) > room:
-        content = content[:max(0, room - 1)].rstrip() + "…" if room else ""
+    if TC.measure(prefix + content) <= max_line:
+        return {**item, "content": content}
+    clipped = TC.clip_units(prefix + content, max_line)
+    # clip_units 在字符口径下与旧实现一致（全空白内容退化为空除外）；前缀被 rstrip 吃掉
+    # 只发生在额度小到连前缀都放不下时，此时内容清空不留半截标记。
+    content = clipped[len(prefix):] if clipped.startswith(prefix) else ""
     return {**item, "content": content}
 
 
@@ -135,14 +142,17 @@ def trim_items(items: list[dict],
                max_chars: int) -> tuple[list[dict], int]:
     """按额度裁剪历史：保留全部 system + 最近连续轮次。
 
-    返回 (保留项, 丢弃条数)。渲染总长（含标题行与裁剪说明行预留）
-    不超 max_chars；system 本身超额时截断其内容也不丢 system；
-    最近一条单独超额时截断保留，不整条丢掉最新轮次。
+    返回 (保留项, 丢弃条数)。渲染总占用（含标题行与裁剪说明行预留，
+    按 core/token_count 口径量）不超 max_chars 字符当量；system 本身
+    超额时截断其内容也不丢 system；最近一条单独超额时截断保留，
+    不整条丢掉最新轮次。
     """
     budget = max(_MIN_BUDGET, int(max_chars))
     visible = [it for it in items if _line(it)]
-    # 预留标题行 + 裁剪说明行（说明行长度随条数位数变化，按上限预留）
-    overhead = len(_HISTORY_HEAD) + 1 + 48
+    # 预留标题行 + 裁剪说明行（说明行随条数位数变化，按上限预留；
+    # 真计数口径下中文说明行当量 >48 字符预留，按口径实测取大者）
+    note = "（历史超额度，已裁剪最旧的 999999 条，只保留 system 与最近轮次）"
+    overhead = TC.measure(_HISTORY_HEAD) + 1 + max(48, TC.measure(note) + 1)
     room = max(0, budget - overhead)
     system = [it for it in visible
               if str(it.get("role") or "").lower() == "system"]
@@ -151,7 +161,7 @@ def trim_items(items: list[dict],
     kept_system: list[dict] = []
     used = 0
     for it in system:
-        line_len = len(_line(it)) + 1
+        line_len = TC.measure(_line(it)) + 1
         if used + line_len <= room:
             kept_system.append(it)
             used += line_len
@@ -159,10 +169,10 @@ def trim_items(items: list[dict],
             clipped = _clip_content(it, max(0, room - used - 1))
             if _line(clipped):
                 kept_system.append(clipped)
-                used += len(_line(clipped)) + 1
+                used += TC.measure(_line(clipped)) + 1
     kept_rest: list[dict] = []
     for it in reversed(rest):
-        line_len = len(_line(it)) + 1
+        line_len = TC.measure(_line(it)) + 1
         if used + line_len <= room:
             kept_rest.append(it)
             used += line_len
@@ -171,7 +181,7 @@ def trim_items(items: list[dict],
             clipped = _clip_content(it, room - used - 1)
             if _line(clipped):
                 kept_rest.append(clipped)
-                used += len(_line(clipped)) + 1
+                used += TC.measure(_line(clipped)) + 1
             break
         else:
             break
@@ -233,14 +243,18 @@ class SessionHistoryDriver:
                     replay_meta = {
                         "session_items_trimmed": trimmed,
                         "session_items_replay_chars": len(rendered),
+                        "session_items_replay_units": TC.measure(rendered),
                         "session_items_replay_budget_chars": budget,
+                        "session_items_counting_mode": TC.counting_mode(),
                         "session_items_guardrail": _prescreen(rendered),
                     }
                 else:
                     replay_meta = {
                         "session_items_trimmed": trimmed,
                         "session_items_replay_chars": 0,
+                        "session_items_replay_units": 0,
                         "session_items_replay_budget_chars": budget,
+                        "session_items_counting_mode": TC.counting_mode(),
                     }
             result = self.inner.run(effective)
             if result.ok:

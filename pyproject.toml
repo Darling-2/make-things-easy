@@ -35,6 +35,10 @@ dev = ["pyyaml"]
 # OTel 真管线（apps/otel_pipeline.py）：可选，缺失时降级 JSONL/payload
 # 导出，核心运行期仍零依赖。endpoint 显式配置才发送，默认不上报。
 otel = ["opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http"]
+# 真 tokenizer 计数（core/token_count.py）：可选，显式
+# AGENT_STACK_TOKENIZER=tiktoken 才启用；缺失/未开时字符口径，
+# 核心运行期仍零依赖。
+tokenizer = ["tiktoken"]
 
 # [project.scripts] 移除：真入口是 bin/agent-stack（bash），
 # pip install 的 python 入口会与 bash 版同名冲突

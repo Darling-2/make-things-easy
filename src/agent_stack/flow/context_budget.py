@@ -6,12 +6,19 @@
 
 预算不再硬编码 2400 字符：按当前分配模型窗口的动态比例
 ``min(model_window_chars * 0.15, soft_cap)`` 计算，模型窗口越大可用预算越大。
+
+计量口径走 ``core/token_count``（与 session 回放、handoff 裁剪一致）：
+预算数字始终是字符当量，默认按 len() 量文本；显式
+``AGENT_STACK_TOKENIZER=tiktoken`` 且装了 tiktoken 时按真 token 数
+×4 折算量，缺包降级字符口径并在结果里留 ``counting_mode`` 标记。
 """
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+
+from agent_stack.core import token_count as TC
 
 #: 默认预算由当前模型窗口动态推导（min(window*0.15, soft_cap)），
 #: 不再保留固定 2400 字符截断常量。
@@ -27,14 +34,15 @@ DEFAULT_SOFT_CAP = 12000
 #: Tier 1（必看/常驻）硬预算：核心摘要注入控制在 ~2KB，保护 Attention。
 TIER1_MAX_CHARS = 2048
 #: 粗略换算：1 token ≈ 4 字符（只用于预算推导，不参与计费）。
-CHARS_PER_TOKEN = 4
+#: 与 session 回放 / handoff 裁剪共用 core/token_count 这一份。
+CHARS_PER_TOKEN = TC.CHARS_PER_TOKEN
 
 
 def _clip(text: str, limit: int) -> str:
     text = str(text or "").strip()
     if limit <= 0:
         return ""
-    return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
+    return TC.clip_units(text, limit)
 
 
 def model_window_tokens() -> int:
@@ -134,7 +142,8 @@ def bounded_child_results(results: list[dict], *,
     base_len = 0
     for stage in stages:
         base = [_shape(row, *stage) for row in rows]
-        base_len = len(json.dumps(base, ensure_ascii=False, sort_keys=True))
+        base_len = TC.measure(
+            json.dumps(base, ensure_ascii=False, sort_keys=True))
         if base_len <= max_chars:
             break
     remaining = max(0, max_chars - base_len)
@@ -297,11 +306,12 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     used = 0
     for item in items:
         left = max(0, tier1_budget - used)
-        item["text"] = _clip(item["text"], min(len(item["text"]), left))
-        used += len(item["text"])
+        item["text"] = _clip(item["text"], left)
+        used += TC.measure(item["text"])
     recommended = list(dict.fromkeys(recommended))[:40]
     return {
         "phase": phase, "unit_id": unit_id, "budget_chars": budget,
+        "counting_mode": TC.counting_mode(),
         "tier1_budget_chars": tier1_budget,
         "tier1_chars": used,
         "topic_dir": str(topic),
@@ -335,9 +345,11 @@ def render_visibility(view: dict, *, limit: int = 0) -> str:
     """把三层可见性视图渲染成可注入 prompt 的文本块。"""
     if not view:
         return ""
+    mode = str(view.get("counting_mode") or "chars")
+    mode_note = "" if mode == "chars" else f" · 计量口径 {mode}（字符当量）"
     lines = [f"【Tier 1 · 必看常驻 · {('反向' if view.get('phase') == 'reverse' else '正向')}"
              f"可见性视图 · Tier1 预算 {view.get('tier1_budget_chars', view.get('budget_chars'))} 字符"
-             f" / 动态窗口预算 {view.get('budget_chars')} 字符】"]
+             f" / 动态窗口预算 {view.get('budget_chars')} 字符{mode_note}】"]
     for item in view.get("items") or []:
         text = str(item.get("text") or "").strip()
         if not text:

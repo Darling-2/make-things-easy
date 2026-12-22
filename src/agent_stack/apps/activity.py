@@ -21,6 +21,7 @@ tool 行带结果（字节数、退出码、输出首行）。
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from datetime import datetime
@@ -77,12 +78,20 @@ def _short(path: str, n: int = 86) -> str:
     根本看不出来是哪个文件——**保留尾部**（文件名比前缀重要），前缀一律去掉
     HOME。这不是美化，是让人一眼能判断"它动的是哪个文件"。
     """
-    s = str(path or "")
+    # Windows 工具参数是反斜杠路径（C:\Users\<名>\...），先与
+    # ops.manager.norm_path 同口径归一化分隔符，否则家前缀剥不掉、
+    # 用户名漏进面板（Windows CI 实测）。
+    s = str(path or "").replace("\\", "/")
     # 保留裸 Path.home()：这里剥的是真实宿主家前缀做展示脱敏/缩短，
     # 活动流里的路径来自宿主进程；用 paths.home() 在隔离环境下反而
     # 剥不掉真家前缀、把用户名漏进面板。
-    home = str(Path.home())
-    if s.startswith(home + "/"):
+    home = str(Path.home()).replace("\\", "/").rstrip("/")
+    # Windows 路径大小写不敏感，盘符/用户名大小写可能与 Path.home() 不一致。
+    probe, home_probe = (s.casefold(), home.casefold()) \
+        if os.name == "nt" else (s, home)
+    if probe == home_probe:
+        s = "~"
+    elif probe.startswith(home_probe + "/"):
         s = s[len(home) + 1:]
     # 注意别写 "/builder/worktrees/"：剥掉 HOME 之后这里没有前导斜杠。
     s = s.replace("builder/worktrees/", "…/")

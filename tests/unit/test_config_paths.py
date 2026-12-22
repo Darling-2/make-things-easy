@@ -191,6 +191,19 @@ def main() -> int:
             # 隔离设置下仍须认真家（跟随 HOME 反而漏用户名/归一化失效）。
             check("activity 脱敏仍剥真实家",
                   ACTIVITY._short(str(Path.home() / "x.py")) == "x.py")
+            # Windows 形状：反斜杠分隔的家前缀同样要剥（旧版只认 "/"
+            # 前缀，C:\Users\<名>\x.py 原样漏进面板，Windows CI 红）。
+            win_home = str(Path.home()).replace("/", "\\")
+            check("activity 脱敏剥反斜杠真实家",
+                  ACTIVITY._short(win_home + "\\x.py") == "x.py",
+                  ACTIVITY._short(win_home + "\\x.py"))
+            check("activity 脱敏反斜杠 worktrees 缩短",
+                  ACTIVITY._short(
+                      win_home + "\\builder\\worktrees\\t\\f.py")
+                  == "…/t/f.py")
+            check("activity 脱敏不误剥同前缀兄弟目录",
+                  ACTIVITY._short(str(Path.home()) + "2/x.py")
+                  == str(Path.home()).replace("\\", "/") + "2/x.py")
             check("ops/manager 归一化仍认真实家",
                   OPSMGR.norm_path(str(Path.home()) + "/agent-stack/src/a.py")
                   == "src/a.py")

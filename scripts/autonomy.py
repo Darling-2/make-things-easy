@@ -58,10 +58,16 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(s, ensure_ascii=False, indent=1))
         else:
             print(f"进化账本：共 {s['total']} 条提案 {s['counts']}")
+            diag = s.get("diagnostics") or {}
+            if diag.get("starvation"):
+                print(f"枯竭自证：{diag['starvation']}"
+                      f"（在飞 {diag.get('in_flight', 0)}，"
+                      f"需人批 {diag.get('needs_human_pending', 0)}）")
             print("待选（按评分）：")
             for p in s["pending_top"]:
                 flag = " [需人批]" if p["needs_human"] else ""
-                print(f"  {p['score']:+.2f} [{p['source']}/{p['theme']}]"
+                print(f"  {p['score']:+.2f} [{p['source']}/{p['theme']}"
+                      f"/{p.get('risk_grade', '?')}]"
                       f" {p['problem']}{flag}")
                 print(f"        {p['why']}")
             print(f"战绩：{json.dumps(s['track_record'], ensure_ascii=False)}")

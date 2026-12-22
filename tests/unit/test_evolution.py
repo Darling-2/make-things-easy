@@ -150,6 +150,25 @@ class EvolutionTest(unittest.TestCase):
         out2 = EV.reconcile(FakeStore(), path=self.path)
         self.assertEqual(out2["count"], 0)
 
+    def test_risk_grade_and_fitness(self):
+        self.assertEqual(EV.risk_grade(
+            {"problem": "改 docs/guide.md 的说明"}, frozen=[]), "auto")
+        self.assertEqual(EV.risk_grade(
+            {"problem": "改 src/agent_stack/flow/autonomy.py"},
+            frozen=[]), "guarded")
+        self.assertEqual(EV.fitness(
+            {"state": "landed", "outcome": {"rounds_total": 4}}), 0.8)
+        self.assertLess(EV.fitness({"state": "failed", "outcome": {}}), 0)
+        self.assertIsNone(EV.fitness({"state": "expired", "outcome": {}}))
+
+    def test_starvation_diagnostics(self):
+        s = EV.summary(path=self.path)
+        self.assertIn("无待选提案", s["diagnostics"]["starvation"])
+        self.record([prop("a", "枯竭问题甲")])
+        s = EV.summary(path=self.path)
+        self.assertEqual(s["diagnostics"]["eligible_pending"], 1)
+        self.assertEqual(s["diagnostics"]["starvation"], "")
+
     def test_summary_counts(self):
         self.record([prop("a", "汇总问题壬"), prop("b", "汇总问题癸不同")])
         s = EV.summary(path=self.path)

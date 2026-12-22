@@ -79,6 +79,12 @@ manager（向内）───┘        │                              │
   分析器对无许可证/已归档/无证据方案判 reject。
 - **manager 趋势**：近 7 天 vs 此前窗口，退化才提案；指标快照
   对比，恒真信号无变化不重复提。
+- **风险分级 + fitness + 枯竭自证**（借 life 环机制迁移）：
+  提案按触及面分 auto（docs/skills）/guarded（src/scripts/不明，
+  评分扣分）/defer（冻结，需人批）；结局打 fitness 可比较分
+  （交付为正、轮数扣分，manual/expired 不进排名），战绩带
+  avg_fitness；summary 诊断说清无合格提案时为什么、在飞多少、
+  冷却何时到期（区分查过真没有与结构性枯竭）。
 - **无 agent 降级**：manager/explorer 先 `backend_status` 预检，
   无可用后端（无 Hermes/CLI、无 http/api/mailbox 配置）立刻
   确定性降级。已在无 Hermes 的 VM 实跑：manager 体检 5.4s 完成

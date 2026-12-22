@@ -202,14 +202,21 @@ def track_record(rows: list[dict] | None = None, *,
                          ("theme", p.get("theme") or "?"),
                          ("origin_kind", p.get("origin_kind") or "?")):
             g = out[dim].setdefault(
-                str(key), {"landed": 0, "failed": 0, "rate": None})
+                str(key), {"landed": 0, "failed": 0, "rate": None,
+                           "_fitness": []})
             g["landed" if p["state"] == "landed" else "failed"] += 1
+            fit = fitness(p)
+            if fit is not None:
+                g["_fitness"].append(fit)
     for dim in out.values():
         for g in dim.values():
             n = g["landed"] + g["failed"]
             # 拉普拉斯平滑：小样本不极端
             g["rate"] = round((g["landed"] + 1) / (n + 2), 3)
             g["n"] = n
+            fits = g.pop("_fitness")
+            g["avg_fitness"] = (round(sum(fits) / len(fits), 3)
+                                if fits else None)
     return out
 
 
@@ -242,6 +249,43 @@ def _frozen_touch(prop: dict, frozen: list[str] | None) -> list[str]:
     return sorted(set(hits))
 
 
+def risk_grade(prop: dict, frozen: list[str] | None = None) -> str:
+    """落地风险分级（借 life 环 auto/guarded/defer 语义）：
+
+    defer   点名冻结区——需人批，永不自动选择；
+    auto    只触及 docs/skills 类低风险面；
+    guarded 触及 src/scripts/config 或路径不明——可自动立项，
+            但评分扣分且种子要求更强验证（改坏了要能自恢复）。
+    """
+    if _frozen_touch(prop, frozen):
+        return "defer"
+    text = " ".join(str(prop.get(k) or "") for k in
+                    ("problem", "proposal", "diff_vs_self", "root_cause"))
+    tokens = [t.strip(".,;:()[]{}'\"`") for t in
+              re.findall(r"[A-Za-z0-9_./*-]+/[A-Za-z0-9_./*-]+", text)]
+    if tokens and all(t.startswith(("docs/", "skills/")) for t in tokens):
+        return "auto"
+    return "guarded"
+
+
+def fitness(prop: dict) -> float | None:
+    """结局可比较分（借 life fitness 口径）：真交付为正、轮数扣分。
+
+    manual/infra 不进排名的原则落在这里：只有 landed/failed/
+    evaluation_failed 有分，needs_human/expired 返回 None。
+    """
+    state = prop.get("state")
+    outcome = prop.get("outcome") or {}
+    rounds = int(outcome.get("rounds_total") or 0)
+    if state == "landed":
+        return round(1.0 - min(rounds, 10) * 0.05, 3)
+    if state == "failed":
+        return round(-1.0 - min(rounds, 10) * 0.02, 3)
+    if state == "evaluation_failed":
+        return -0.5
+    return None
+
+
 def score_proposal(prop: dict, *, record: dict | None = None,
                    weak_themes: set | None = None,
                    frozen: list[str] | None = None,
@@ -256,12 +300,16 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     if prop.get("reuse_mode") == "reject":
         return {"score": -999.0, "parts": {"reject": -999.0},
                 "eligible": False, "needs_human": False,
+                "risk_grade": "defer",
                 "why": "reuse_mode=reject：负知识，不立项"}
     hits = _frozen_touch(prop, frozen)
     if hits:
         return {"score": -999.0, "parts": {"frozen": -999.0},
                 "eligible": False, "needs_human": True,
+                "risk_grade": "defer",
                 "why": f"点名冻结区 {hits[:3]}：需人批，不自动选择"}
+    grade = risk_grade(prop, frozen=frozen)
+    parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
     analyzer = str(prop.get("analyzer") or "")
     if prop.get("origin_kind") == "internal" and analyzer == "deterministic":
         parts["origin"] = 0.65         # 指标阈值规则：数字真，但判断粗，
@@ -308,7 +356,7 @@ def score_proposal(prop: dict, *, record: dict | None = None,
         parts["aging"] = round(min(age_days, 30.0) * 0.01, 3)
     score = round(sum(parts.values()), 3)
     return {"score": score, "parts": parts, "eligible": True,
-            "needs_human": False,
+            "needs_human": False, "risk_grade": grade,
             "why": "；".join(f"{k}={v:+.2f}" for k, v in parts.items())}
 
 
@@ -333,7 +381,8 @@ def select_next(*, weak_themes: set | None = None,
         if not scored["eligible"]:
             continue
         cand = {**p, "score": scored["score"],
-                "score_parts": scored["parts"], "score_why": scored["why"]}
+                "score_parts": scored["parts"], "score_why": scored["why"],
+                "risk_grade": scored["risk_grade"]}
         if best is None or (cand["score"], -cand.get("proposed_ts", 0)) > \
                 (best["score"], -best.get("proposed_ts", 0)):
             best = cand
@@ -518,6 +567,9 @@ def reconcile(store, *, now: float | None = None,
                        if phase == "closed" else
                        "未交付：失败原因已入账，同类提案冷却期内抑制"),
         }
+        outcome["fitness"] = fitness(
+            {"state": "landed" if phase == "closed" else "failed",
+             "outcome": outcome})
         if mark_outcome(p["id"], landed=(phase == "closed"),
                         outcome=outcome, now=ts, path=path):
             done.append({"id": p["id"], "topic": topic, "phase": phase})
@@ -544,13 +596,40 @@ def summary(*, now: float | None = None,
                      "score": scored["score"],
                      "eligible": scored["eligible"],
                      "needs_human": scored["needs_human"],
+                     "risk_grade": scored["risk_grade"],
                      "why": scored["why"]})
     pend.sort(key=lambda x: -x["score"])
     recent = [p for p in rows if p["state"] in TERMINAL_STATES]
     recent.sort(key=lambda p: -(p.get("closed_ts") or
                                 p.get("proposed_ts") or 0))
+    # 枯竭自证：没有合格提案时说清为什么、下次何时可能有，
+    # 而不是只报一个空队列（查过真没有 vs 结构性枯竭要分开）。
+    ts = _now_ts(now)
+    eligible_n = sum(1 for x in pend if x["eligible"])
+    human_n = sum(1 for x in pend if x["needs_human"])
+    revisit = [float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S
+               for p in recent
+               if float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S > ts]
+    if eligible_n:
+        starvation = ""
+    elif human_n and human_n == len(pend):
+        starvation = "待选提案全部点名冻结区，等人批"
+    elif pend:
+        starvation = "待选提案均不合格（reject/冻结），等新提案"
+    elif counts.get("selected"):
+        starvation = "无待选提案，已立项提案在飞，等对账结局"
+    else:
+        starvation = "无待选提案，等 explorer/manager 下一轮产出"
+    diagnostics = {
+        "eligible_pending": eligible_n,
+        "needs_human_pending": human_n,
+        "in_flight": counts.get("selected", 0),
+        "starvation": starvation,
+        "next_revisit_ts": min(revisit) if revisit else None,
+    }
     return {
         "counts": counts, "total": len(rows),
+        "diagnostics": diagnostics,
         "pending_top": pend[:10],
         "track_record": record,
         "recent_outcomes": [

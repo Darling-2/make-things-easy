@@ -4815,10 +4815,19 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                           or (spec.get("child_contract") or {}).get(
                               "acceptance") or "").strip()
                 unmet = [acc] if acc else [f"子目标未达成：{x.goal}"]
+            disposition = str(prev.get("disposition") or "")
+            auto = bool(prev.get("auto"))
+            if not disposition and any(
+                    c.phase == QuadPhase.COMPLETED.value for c in children):
+                # 有健康兄弟完成且父级继续整合 = 显式降级交付：控制面
+                # 自动落 degraded + 未满足清单（审计可见、scorecard 标
+                # degraded），不要求模型/人工再填表才放行；全部子失败
+                # 时不自动处置，仍硬拦。全有全无与无记录放行都不取。
+                disposition, auto = "degraded", True
             failed_rows.append({
                 "unit_id": x.unit_id, "goal": x.goal,
                 "failure_reason": x.failure_reason, "spec": spec,
-                "disposition": str(prev.get("disposition") or ""),
+                "disposition": disposition, "auto": auto,
                 "unmet_acceptance": unmet,
                 "replaced_by": str(prev.get("replaced_by") or ""),
             })

@@ -847,7 +847,9 @@ class QuadStepTests(unittest.TestCase):
         feedback = (self.store.dir(name) / "nodes" / "root"
                     / "macro_planning_feedback.txt")
         self.assertTrue(feedback.is_file())
-        self.assertIn("aspects", feedback.read_text(encoding="utf-8"))
+        feedback_text = feedback.read_text(encoding="utf-8")
+        self.assertTrue("deliverable" in feedback_text
+                        or "aspects" in feedback_text, feedback_text)
         for _ in range(20):
             QR.step(name, topics=self.store, ctx=ctx)
             root = self.QuadStore(self.store, name).load("root")

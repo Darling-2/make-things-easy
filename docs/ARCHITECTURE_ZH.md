@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（109 个，[A14] 会核对这张表）
+### 14.1 单测清单（112 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -284,6 +284,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_ast_executor.py` | AST 白名单执行器 vendoring（非安全边界、opt-in 闸） |
 | `test_swarm_session_card.py` | Session 四方法协议+完整性 + A2A agent card 投影 |
 | `test_swarm_wiring.py` | flows 接 queue / guardrails 接 session 的开关与负向 |
+| `test_swarm_handoff_filter.py` | handoff 类型化载荷/双 ID 恰好一次/上下文裁剪留痕 |
+| `test_swarm_panel_wiring.py` | checker 面板开关/预算/家族排除/账本留痕 |
+| `test_swarm_serde_schema.py` | serde 类型白名单 + schema 子集扩展 + 配置 schema 路径 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |

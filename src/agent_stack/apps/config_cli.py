@@ -88,6 +88,30 @@ def validate(root: Path | None = None) -> list[str]:
     frozen = parsed.get("frozen.json")
     if frozen is not None and not isinstance(frozen, (dict, list)):
         problems.append("config/frozen.json: 顶层必须是对象或数组")
+    # 可选 schema 校验：config/schemas/<名>.schema.json 存在才校验，
+    # 不存在行为与此前一致。schema 文件本身坏也要报，不静默跳过。
+    schema_dir = cfg_dir / "schemas"
+    if schema_dir.is_dir():
+        from agent_stack.contracts.port import validate_json_schema
+        for name, value in sorted(parsed.items()):
+            schema_path = schema_dir / f"{name.removesuffix('.json')}.schema.json"
+            if not schema_path.is_file():
+                continue
+            try:
+                schema = json.loads(
+                    schema_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                problems.append(
+                    f"config/schemas/{schema_path.name}: "
+                    f"schema 不可解析：{exc}")
+                continue
+            if not isinstance(schema, dict):
+                problems.append(
+                    f"config/schemas/{schema_path.name}: "
+                    "schema 顶层必须是对象")
+                continue
+            for p in validate_json_schema(value, schema):
+                problems.append(f"config/{name}: schema 校验 {p}")
     return problems
 
 

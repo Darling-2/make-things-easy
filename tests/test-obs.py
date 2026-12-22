@@ -688,7 +688,7 @@ html = html_path.read_text(encoding="utf-8")
 check("obs.html 存在", html_path.is_file())
 check("base.css 死文件已删", not (ROOT / "dashboard" / "base.css").exists())
 check("PAGE_ROUTES 文件齐全且为唯一页面表",
-      set(DASH.PAGE_ROUTES) == {"/console", "/flow", "/obs"}
+      set(DASH.PAGE_ROUTES) == {"/console", "/flow", "/obs", "/cockpit"}
       and all((DASH.DASH_DIR / f).is_file()
               for f in DASH.PAGE_ROUTES.values())
       and set(DASH.LEGACY_REDIRECTS.values()) <= set(DASH.PAGE_ROUTES)

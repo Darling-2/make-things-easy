@@ -1,0 +1,12 @@
+[Unit]
+Description=每日 08:30 触发状态摘要（dead-man switch）
+
+[Timer]
+OnCalendar=*-*-* 08:30:00
+# 机器在 08:30 关机/休眠时，醒来后补发一次：迟到的摘要仍能证明
+# "现在活着"，且脚本内 20h 去重窗口防止手动重跑+补发轰炸。
+Persistent=true
+Unit=agent-daily-digest.service
+
+[Install]
+WantedBy=timers.target

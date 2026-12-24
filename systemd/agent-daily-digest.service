@@ -1,0 +1,21 @@
+[Unit]
+Description=每日状态摘要（dead-man switch：收到=机器活着，没收到=最高级别告警）
+# 为什么是独立 timer 单元而不是挂进 autonomy/supervisor：死人开关的
+# 全部意义是"被监视者死了它还能喊/它的沉默可被察觉"。寄生在
+# autonomy 循环里，autonomy 一死摘要跟着死，沉默就重新变得不可
+# 区分。独立 oneshot + timer 只依赖 systemd 本身。
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/agent-stack
+Environment=PYTHONUNBUFFERED=1
+Environment=AGENT_STACK_ROOT=%h/agent-stack
+ExecStart=/usr/bin/python3 %h/agent-stack/scripts/daily_digest.py
+# 脚本纪律：发送失败只打日志、退出码永远 0（没发出去本身已是事故，
+# 不需要 systemd 再报一次失败）。这里不加 Restart。
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-daily-digest
+TimeoutStartSec=300

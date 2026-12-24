@@ -111,8 +111,12 @@ print("\n[A1] 模型 HTTP 只能从中间件出")
 # 改清单就得在 PR 里被看见。子集判断会让它悄悄长大。
 # 用 code_strings 之后 omniroute-shim.py 不再算数：它只在 docstring 里提到
 # /chat/completions，代码里只服务 /v1/models（它是服务端，不是客户端）。
+#   external_gateway.py ← 只生成 driver 条目的 endpoint 字符串
+#                        （base_url + /chat/completions），不发请求；
+#                        真正发 chat 的是 api_agent 驱动（drivers 层）。
 CLIENT_ALLOW = {"gateway.py", "selftest.py", "refresh-models.py",
-                "keys-view.py", "probe-top.py", "probe-all.py"}
+                "keys-view.py", "probe-top.py", "probe-all.py",
+                "external_gateway.py"}
 found = set()
 for p in py_files(SRC) + py_files(SCRIPTS):
     if any("chat/completions" in s for s in code_strings(p)):

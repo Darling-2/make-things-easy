@@ -600,7 +600,9 @@ class TargetedReworkTests(unittest.TestCase):
                           checker=lambda material, **kw: materials.append(material)
                           or {"verdict": "pass"}, max_check_rounds=3)
         action, why = RUN._final_review(ctx, self.qs.load("root"))
-        self.assertEqual(action, "advance", why)
+        # 无聚合证据时 checker pass 不能放行交付（fail-closed）；
+        # 本用例验的是材料只读当前 epoch manifest。
+        self.assertEqual(action, "stay", why)
         self.assertIn("new-epoch.txt", materials[0])
         archived = list((self.qs.root / "target" / "interventions").rglob(
             "phase3_aggregated/manifest.json"))

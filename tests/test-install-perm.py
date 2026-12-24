@@ -49,7 +49,10 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 print("\n[1] pip：沙箱里给一个专用可写目录")
 _argv_rw, _ = SB.wrap("true", STACK, writable_wd=True)
 _argv_ro, _ = SB.wrap("true", STACK, writable_wd=False)
-_pyd = str(Path.home() / "life" / "pydeps")
+# pydeps 已按 topic/workspace 隔离（防跨 topic 投毒遮蔽 stdlib）：
+# 旧共享 ~/life/pydeps 本身不再挂入，挂的是本 workspace 专属子目录。
+_pyd = str(SB.pydeps_dir(STACK))
+_shared_pyd = str(Path.home() / "life" / "pydeps")
 
 
 def _mounts(argv: list[str], path: str) -> list[str]:
@@ -67,9 +70,11 @@ check("实现者那条路：pydeps 可写（--bind）",
 check("验证命令那条路：pydeps 只读（--ro-bind-try，没有 --bind）",
       _mounts(_argv_ro, _pyd) == ["--ro-bind-try"],
       str(_mounts(_argv_ro, _pyd)))
-check("PYTHONPATH 指向 pydeps（装完就能 import）",
-      _pyd in _argv_rw[_argv_rw.index("PYTHONPATH") + 1]
-      if "PYTHONPATH" in _argv_rw else False)
+check("旧共享 pydeps 根目录不再挂入（跨 topic 投毒通道关闭）",
+      _mounts(_argv_rw, _shared_pyd) == []
+      and _mounts(_argv_ro, _shared_pyd) == [])
+check("PIP_TARGET/AGENT_STACK_PYDEPS 指向隔离 pydeps（装完就能 import）",
+      _pyd in _argv_rw and "AGENT_STACK_PYDEPS" in _argv_rw)
 check("关掉 pip 缓存（否则会去写只读的 ~/.cache 而报错）",
       "PIP_NO_CACHE_DIR" in _argv_rw)
 
@@ -149,8 +154,9 @@ import life as L  # noqa: E402
 _att = Path(tempfile.mkdtemp(prefix="att-"))
 try:
     _a = L.sandboxed_cmd("life", "p", "m", _att)
+    # life overlay 仍用共享 pydeps（已知残余面，见 RELIABILITY_SECURITY_ZH.md）
     check("pydeps 以 --bind（可写）挂进实现者沙箱",
-          _mounts(_a, _pyd) == ["--bind"], str(_mounts(_a, _pyd)))
+          _mounts(_a, _shared_pyd) == ["--bind"], str(_mounts(_a, _shared_pyd)))
     check("PIP_TARGET 指向 pydeps", "PIP_TARGET" in _a)
     check("PYTHONPATH 指向 pydeps", "PYTHONPATH" in _a)
     check("放开了 PEP 668（externally-managed 会拒绝一切安装，哪怕设了 target）",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Quad 草稿保护：执行 console.html 中真实 JS 函数的轻量 DOM 回归。
+"""Quad 草稿保护：执行 dashboard/console.js 中真实 JS 函数的轻量 DOM 回归。
 
-不依赖浏览器或 npm：从 HTML 提取脚本与相关函数，在 Node vm 中运行。
+不依赖浏览器或 npm：从 console.js 提取相关函数，在 Node vm 中运行。
 这验证状态与 DOM 交互逻辑，不替代真实浏览器的视觉/布局检查。
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HTML = ROOT / "dashboard" / "console.html"
+JS_FILE = ROOT / "dashboard" / "console.js"
 
 JS = r"""
 const state = {project: "p1", treeTab: "sessions", quadDrafts: {}, quadUI: {}};
@@ -97,7 +97,7 @@ def main() -> int:
     if not node:
         print("跳过：Node.js 不可用；本测试需要执行真实前端函数")
         return 0
-    text = HTML.read_text(encoding="utf-8")
+    text = JS_FILE.read_text(encoding="utf-8")
     signatures = [
         "function saveQuadDraft(",
         "function noteQuadDraftInput(",

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -461,6 +465,119 @@ class BudgetAndPriorityTests(unittest.TestCase):
             # 读不到可用内存（非 Linux）：不虚构硬件上限，按设计上限
             self.assertEqual(capacity.hardware_allowance_mb(0), 4096)
 
+    def _capacity_patches(self, lease_dir):
+        return [
+            patch.dict(os.environ,
+                       {"AGENT_STACK_CAPACITY_LEASE_DIR": str(lease_dir)}),
+            patch.object(capacity, "configured_ceiling", return_value=1),
+            patch.object(capacity, "hardware_allowance_mb", return_value=8192),
+            patch.object(capacity, "session_cost",
+                         return_value=(320, "测试夹具")),
+            patch.object(capacity, "_mem_avail_mb", return_value=2000),
+            patch.object(capacity, "_stop_requested", return_value=False),
+            patch.object(capacity, "cpu_percent", return_value=10.0),
+            patch.object(capacity, "api_pressure",
+                         return_value=("clear", 0.0, "ok")),
+            patch.object(capacity, "_ACTIVE_SESSIONS", 0),
+        ]
+
+    def test_lease_token_release_and_expiry_reclaim(self):
+        with tempfile.TemporaryDirectory() as raw:
+            patches = self._capacity_patches(Path(raw) / "leases")
+            for item in patches:
+                item.start()
+            try:
+                held = capacity.acquire_session_slot(timeout=0)
+                self.assertTrue(held)
+                self.assertTrue(held.token)
+                self.assertEqual(capacity.active_sessions(), 1)
+                # 满槽时第二路只试一次即拒绝，不超卖
+                self.assertFalse(capacity.acquire_session_slot(timeout=0))
+                # 错 token / 重复释放不扣槽
+                self.assertFalse(capacity.release_session_slot("wrong-token"))
+                self.assertEqual(capacity.active_sessions(), 1)
+                self.assertTrue(capacity.release_session_slot(held))
+                self.assertFalse(capacity.release_session_slot(held))
+                self.assertEqual(capacity.active_sessions(), 0)
+                # 过期且 owner 已死的租约被回收，不永久占槽
+                leases = Path(raw) / "leases" / "leases"
+                leases.mkdir(parents=True, exist_ok=True)
+                dead = "d" * 32
+                (leases / f"{dead}.json").write_text(json.dumps({
+                    "token": dead, "pid": 99999999, "priority": 2,
+                    "created_at": time.time() - 1000,
+                    "heartbeat_at": time.time() - 1000,
+                    "expires_at": time.time() - 1}), encoding="utf-8")
+                self.assertEqual(capacity.active_sessions(), 0)
+                held2 = capacity.acquire_session_slot(timeout=0)
+                self.assertTrue(held2)
+                self.assertTrue(capacity.release_session_slot(held2.token))
+            finally:
+                for item in reversed(patches):
+                    item.stop()
+
+    def test_cross_process_lease_no_oversell(self):
+        with tempfile.TemporaryDirectory() as raw:
+            lease_dir = Path(raw) / "leases"
+            child_code = (
+                "import time; "
+                "from agent_stack.runtime import capacity as c; "
+                "c.configured_ceiling=lambda: 1; "
+                "c.hardware_allowance_mb=lambda *a: 8192; "
+                "c.session_cost=lambda: (320, 'fixture'); "
+                "c._mem_avail_mb=lambda: 2000; "
+                "c._stop_requested=lambda: False; "
+                "c.cpu_percent=lambda *a: 10.0; "
+                "c.api_pressure=lambda: ('clear', 0.0, 'ok'); "
+                "t=c.acquire_session_lease(timeout=5); "
+                "print(t, flush=True); time.sleep(30)")
+            env = {**os.environ,
+                   "AGENT_STACK_CAPACITY_LEASE_DIR": str(lease_dir),
+                   "PYTHONPATH": str(ROOT / "src")}
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                token = child.stdout.readline().strip()
+                self.assertTrue(token, child.stderr.read() if child.poll() else "")
+                patches = self._capacity_patches(lease_dir)
+                for item in patches:
+                    item.start()
+                try:
+                    self.assertEqual(capacity.active_sessions(), 1)
+                    self.assertFalse(
+                        capacity.acquire_session_slot(timeout=0))
+                    # 本进程错 token 不能释放子进程的槽
+                    self.assertFalse(capacity.release_session_slot("wrong"))
+                    self.assertEqual(capacity.active_sessions(), 1)
+                finally:
+                    for item in reversed(patches):
+                        item.stop()
+            finally:
+                child.terminate()
+                child.wait(timeout=5)
+            # owner 进程被杀后租约可回收（pid 探活或 TTL）
+            patches = self._capacity_patches(lease_dir)
+            for item in patches:
+                item.start()
+            try:
+                deadline = time.time() + 3
+                while capacity.active_sessions() and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(capacity.active_sessions(), 0)
+            finally:
+                for item in reversed(patches):
+                    item.stop()
+
+    def test_waiter_aging_prevents_starvation(self):
+        now = 10000.0
+        old_low = {"token": "old", "priority": capacity.PRIORITY_TOPIC,
+                   "enqueued_at": now - 3 * capacity.AGING_INTERVAL_S}
+        new_high = {"token": "new", "priority": capacity.PRIORITY_TASK,
+                    "enqueued_at": now}
+        self.assertLess(capacity._effective_priority(old_low, now),
+                        capacity._effective_priority(new_high, now))
+
     def test_freed_slot_goes_to_highest_priority_waiter(self):
         from threading import Event, Thread
 
@@ -471,7 +588,11 @@ class BudgetAndPriorityTests(unittest.TestCase):
             got[name] = capacity.acquire_session_slot(priority=prio)
 
         low_started, high_started = Event(), Event()
-        with patch.object(capacity, "configured_ceiling", return_value=1), \
+        lease_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(lease_tmp.cleanup)
+        with patch.dict(os.environ, {
+                "AGENT_STACK_CAPACITY_LEASE_DIR": lease_tmp.name}), \
+                patch.object(capacity, "configured_ceiling", return_value=1), \
                 patch.object(capacity, "hardware_allowance_mb", return_value=8192), \
                 patch.object(capacity, "session_cost",
                              return_value=(320, "测试夹具")), \
@@ -506,6 +627,7 @@ class BudgetAndPriorityTests(unittest.TestCase):
             while "low" not in got and time.time() < deadline:
                 time.sleep(0.01)
             self.assertTrue(got.get("low"))
+            capacity.release_session_slot()   # 清理 low 的租约
         low.join(1)
         high.join(1)
 

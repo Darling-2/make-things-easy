@@ -448,6 +448,165 @@ def sect_h():
         restore_config()
 
 
+# ── [I] 原子受理：并发/幂等键/journal 续完/handoff 并发 ──────────
+def sect_i():
+    print("\n[I] 原子受理：并发只建一根、幂等键、journal 续完抢占")
+    import threading
+    with home_ctx() as home:
+        sandbox_config(copy.deepcopy(CFG_ON))
+        from agent_stack.contracts import TopicPhase
+        from agent_stack.flow import intake as IN
+        from agent_stack.store.topic import TopicStore, tag_for
+        store = TopicStore()
+
+        goal = "并发提交同一目标只建一个根"
+        results, errors = [], []
+
+        def _submit():
+            try:
+                results.append(IN.submit(goal, origin="human", store=store))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_submit) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        names = {r.topic.name for r in results}
+        uids = {r.topic.unit_id for r in results}
+        check("并发同目标提交只建一个根（8 线程）",
+              not errors and len(results) == 8 and len(names) == 1
+              and len(uids) == 1
+              and sum(1 for r in results if r.created) == 1,
+              f"errors={errors} names={names} uids={uids}")
+
+        # 幂等键：同 key 同 payload 返回原 topic；异 payload 报错；
+        # 终态后新 key = 新任务另开 topic；无 key 保持旧口径。
+        g2 = "幂等键目标"
+        k1 = IN.submit(g2, origin="human", submitted_by="alice",
+                       idempotency_key="key-1", store=store)
+        k1b = IN.submit(g2, origin="human", submitted_by="alice",
+                        idempotency_key="key-1", store=store)
+        check("同 key 同 payload 返回原 topic 且不重复创建",
+              k1.created and not k1b.created
+              and k1b.topic.name == k1.topic.name,
+              f"{k1.topic.name}|{k1b.topic.name}")
+        err = None
+        try:
+            IN.submit("另一个目标", origin="human", submitted_by="alice",
+                      idempotency_key="key-1", store=store)
+        except ValueError as exc:
+            err = str(exc)
+        check("同 key 异 payload 报错", err is not None and "idempotency_key" in err,
+              str(err))
+        store.set_phase(k1.topic.name, TopicPhase.CLOSED.value,
+                        terminal_outcome="succeeded")
+        no_key = IN.submit(g2, origin="human", submitted_by="alice",
+                           store=store)
+        check("终态后无 key 重提返回旧账本（旧口径）",
+              not no_key.created and no_key.topic.name == k1.topic.name
+              and no_key.topic.phase == TopicPhase.CLOSED.value,
+              f"{no_key.topic.name}|{no_key.topic.phase}")
+        k2 = IN.submit(g2, origin="human", submitted_by="alice",
+                       idempotency_key="key-2", store=store)
+        k2b = IN.submit(g2, origin="human", submitted_by="alice",
+                        idempotency_key="key-2", store=store)
+        check("终态后新 key 另开新 topic 且同 key 重提找回同一个",
+              k2.created and k2.topic.name != k1.topic.name
+              and not k2b.created and k2b.topic.name == k2.topic.name,
+              f"{k1.topic.name}|{k2.topic.name}|{k2b.topic.name}")
+
+        # journal 续完：模拟 init_root 后、pause_lower 前崩溃——
+        # journal 未完成 + 低优先级 topic 仍在跑，重提必须补抢占。
+        low = "auto-running-low-i"
+        store.create(low, "自主在跑的低优先级目标 I",
+                     tag_for("autonomous", submitted_by="auto"))
+        store.set_phase(low, TopicPhase.RUNNING.value, unit_id="u-low-i",
+                        engine_version="quad_step_v1",
+                        root_topic_id="u-low-i")
+        g3 = "崩溃续提补抢占目标"
+        r3 = IN.submit(g3, origin="human", store=store)
+        check("首次提交抢占低优先级", r3.preempted == [low], str(r3.preempted))
+        jpath = store.dir(r3.topic.name) / IN.INTAKE_JOURNAL
+        journal = json.loads(jpath.read_text(encoding="utf-8"))
+        journal.update(stage="rooted", complete=False,
+                       preempt_done=False, preempted=[])
+        jpath.write_text(json.dumps(journal, ensure_ascii=False),
+                         encoding="utf-8")
+        store.set_phase(low, TopicPhase.RUNNING.value, paused_by="",
+                        paused_at_phase="")
+        r3b = IN.submit(g3, origin="human", store=store)
+        journal = json.loads(jpath.read_text(encoding="utf-8"))
+        check("journal 未完成重提补完 pause_lower 并标 complete",
+              r3b.preempted == [low]
+              and store.load(low).phase == TopicPhase.PAUSED.value
+              and journal.get("complete") is True,
+              f"{r3b.preempted}|{journal}")
+
+        # handoff 并发：同 task 并发 save seq 不重复不覆盖；
+        # 最新一份损坏时 load 回退上一份并明示。
+        from agent_stack.contracts import HandoffPackage
+        from agent_stack.store import handoff as HF
+        base = home / "handoffs-i"
+        saved = []
+
+        def _save(n):
+            pkg = HandoffPackage(task_id="task-i", seq=HF.next_seq(
+                "task-i", base=base), goal=f"目标{n}", next_step="继续")
+            HF.save(pkg, base=base)
+            saved.append(pkg.seq)
+
+        threads = [threading.Thread(target=_save, args=(n,))
+                   for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("handoff 并发 save seq 唯一不覆盖",
+              sorted(saved) == list(range(1, 9)), str(sorted(saved)))
+        latest = base / "task-i-08.json"
+        latest.write_text("{损坏", encoding="utf-8")
+        pkg = HF.load("task-i", base=base)
+        check("handoff 最新损坏回退上一 seq 并明示",
+              pkg is not None and pkg.seq == 7
+              and any("回退" in e for e in pkg.evidence),
+              f"{pkg.seq if pkg else None}|{pkg.evidence if pkg else ''}")
+        check("handoff 点名损坏 seq 不兜底",
+              HF.load("task-i", 8, base=base) is None)
+        restore_config()
+
+
+def sect_j():
+    print("\n[J] 磁盘水位闸：低水位拒绝新受理、续提不受影响")
+    from collections import namedtuple
+    with home_ctx() as home:
+        sandbox_config(copy.deepcopy(CFG_ON))
+        from agent_stack.flow import intake as IN
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore()
+        usage = namedtuple("usage", "total used free")
+        low = usage(total=100 * 1024**3, used=100 * 1024**3 - 10 * 1024**2,
+                    free=10 * 1024**2)
+        with patch.object(IN.shutil, "disk_usage", return_value=low):
+            err = None
+            try:
+                IN.submit("磁盘满时新任务", origin="human", store=store)
+            except ValueError as exc:
+                err = str(exc)
+            check("低水位新受理被拒绝且说明阈值",
+                  err is not None and "磁盘低水位" in err, str(err))
+            check("被拒的新任务没有建 topic",
+                  not store.exists("磁盘满时新任务"))
+        # 先正常受理，再低水位续提同目标：不拦（已受理推进不受影响）
+        r1 = IN.submit("已受理目标", origin="human", store=store)
+        with patch.object(IN.shutil, "disk_usage", return_value=low):
+            r2 = IN.submit("已受理目标", origin="human", store=store)
+            check("低水位续提已受理目标不被闸拦",
+                  r2.topic.name == r1.topic.name and not r2.created)
+        restore_config()
+
+
 sect_a()
 sect_b()
 sect_b2()
@@ -457,4 +616,6 @@ sect_e()
 sect_f()
 sect_g()
 sect_h()
+sect_i()
+sect_j()
 sys.exit(summary())

@@ -513,6 +513,28 @@ try:
     codecss, _hc, _bc = req(f"/vendor/light-ui/running-border.css?t={TOKEN}")
     check("vendor running-border.css 可加载", codecss == 200, str(codecss))
 
+    # 控制台 css/js 已抽为同源静态文件：与页面同一道鉴权门（浏览器靠
+    # 登录 cookie 加载），白名单精确路由，ETag 条件缓存照旧。
+    _ck0 = {"Cookie": f"dash_token={TOKEN}"}
+    for _asset, _ctype in (("/console.css", "text/css"),
+                           ("/console.js", "text/javascript")):
+        _c, _h, _b = req(_asset, _ck0)
+        check(f"{_asset} cookie 可加载且类型正确",
+              _c == 200 and (_h.get("Content-Type") or "").startswith(_ctype)
+              and len(_b) > 10000, f"{_c} {_h.get('Content-Type')}")
+        _c304, _h304, _b304 = req(
+            _asset, {**_ck0, "If-None-Match": _h.get("ETag") or ""})
+        check(f"{_asset} 条件缓存 304",
+              _c304 == 304 and _b304 == b""
+              and _h304.get("Cache-Control")
+              == "private,max-age=0,must-revalidate", str(_c304))
+        _c401, _h401, _b401 = req(_asset)
+        check(f"{_asset} 无令牌 → 401", _c401 == 401, str(_c401))
+    for _bad in ("/dashboard/console.css", "/console.js/extra",
+                 "/console.css.bak"):
+        _c, _h, _b = req(_bad, _ck0)
+        check(f"非白名单静态路径 {_bad} → 404", _c == 404, str(_c))
+
     # dashboard 收敛：/console 是唯一入口，旧路径 302 到规范路由并保留
     # 深链查询键；带对令牌的旧路径顺手种 cookie 并摘掉 t。
     _ck = {"Cookie": f"dash_token={TOKEN}"}
@@ -545,6 +567,10 @@ try:
     check("/base.css 已删除 → 404", _c == 404, str(_c))
     checker, _hroot, _broot = req("/console", _ck)
     check("/console 唯一入口 200", checker == 200, str(checker))
+    _cd, _hd, _bd = req("/console?tab=logic&topic=x", _ck)
+    check("/console 深链查询串 200 且引用抽出的 css/js",
+          _cd == 200 and b'href="/console.css"' in _bd
+          and b'src="/console.js"' in _bd, str(_cd))
     check("HTML 带 CSP 与点击劫持防护",
           "default-src 'self'" in (_hroot.get("Content-Security-Policy") or "")
           and "frame-ancestors 'none'" in (_hroot.get("Content-Security-Policy") or "")
@@ -610,13 +636,15 @@ try:
 
     class Fake:
         _client_ok = DASH.Handler._client_ok
+        _host_ok = DASH.Handler._host_ok
         _network_ok = DASH.Handler._network_ok
         _token_ok = DASH.Handler._token_ok
 
         def __init__(self, host, path="/api/obs"):
             self.client_address = (host, 12345)
             self.path = path
-            self.headers = {}
+            # Host 门（防 DNS rebinding）：合法请求带 IP 字面量 Host。
+            self.headers = {"Host": "127.0.0.1:9200"}
 
     check("公网来源拒绝", Fake("8.8.8.8", f"/api/obs?t={TOKEN}")._client_ok() is False)
     check("172.40 不在私有段", Fake("172.40.1.1", f"/api/obs?t={TOKEN}")._client_ok() is False)
@@ -625,6 +653,9 @@ try:
     check("私有段无 token 拒绝", Fake("127.0.0.1")._client_ok() is False)
     check("回环带 token 接受",
           Fake("127.0.0.1", f"/api/obs?t={TOKEN}")._client_ok() is True)
+    _rebind = Fake("127.0.0.1", f"/api/obs?t={TOKEN}")
+    _rebind.headers = {"Host": "evil.example:9200"}
+    check("域名 Host 拒绝（防 DNS rebinding）", _rebind._client_ok() is False)
 finally:
     srv.shutdown()
     srv.server_close()
@@ -688,7 +719,7 @@ html = html_path.read_text(encoding="utf-8")
 check("obs.html 存在", html_path.is_file())
 check("base.css 死文件已删", not (ROOT / "dashboard" / "base.css").exists())
 check("PAGE_ROUTES 文件齐全且为唯一页面表",
-      set(DASH.PAGE_ROUTES) == {"/console", "/flow", "/obs"}
+      set(DASH.PAGE_ROUTES) == {"/console", "/flow", "/obs", "/cockpit"}
       and all((DASH.DASH_DIR / f).is_file()
               for f in DASH.PAGE_ROUTES.values())
       and set(DASH.LEGACY_REDIRECTS.values()) <= set(DASH.PAGE_ROUTES)
@@ -746,10 +777,38 @@ check("光效开关与演示 banner 共存",
 
 console_path = ROOT / "dashboard" / "console.html"
 console_html = console_path.read_text(encoding="utf-8")
-console_scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", console_html, re.S)
-console_inline = max(console_scripts, key=len) if console_scripts else ""
-console_inline_path = TMP / "console-inline.js"
-console_inline_path.write_text(console_inline, encoding="utf-8")
+# 样式/脚本已抽出为同源静态文件：页面只留标记 + 一行主题引导，
+# 引用顺序（vendor css → console.css、防闪烁引导在样式前）不得漂移。
+check("console.html 引用同源 css/js",
+      '<link rel="stylesheet" href="/console.css">' in console_html
+      and '<script src="/console.js"></script>' in console_html)
+check("console.html 无内联样式块与大脚本",
+      "<style" not in console_html
+      and all(len(s) < 500 for s in re.findall(
+          r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", console_html, re.S)))
+check("console 引用顺序：主题引导 → vendor css → console.css",
+      console_html.index("as-theme")
+      < console_html.index("/vendor/light-ui/running-border.css")
+      < console_html.index("/console.css"))
+check("STATIC_ROUTES 文件齐全且不与页面/旧路径重叠",
+      all((DASH.DASH_DIR / rel).is_file()
+          for rel, _ct in DASH.STATIC_ROUTES.values())
+      and not (set(DASH.STATIC_ROUTES) & set(DASH.PAGE_ROUTES))
+      and not (set(DASH.STATIC_ROUTES) & set(DASH.LEGACY_REDIRECTS)))
+console_inline = (ROOT / "dashboard" / "console.js").read_text(
+    encoding="utf-8")
+console_inline_path = ROOT / "dashboard" / "console.js"
+# 同名函数声明后者覆盖前者：closeTopic 曾被 async 版覆盖，导航无参
+# 调用弹「终止主题 undefined」。锁死无重复声明 + 两个入口各就其位。
+_fn_names = re.findall(r"(?m)^(?:async )?function ([A-Za-z_$][\w$]*)",
+                       console_inline)
+check("console.js 无重复顶层函数声明",
+      len(_fn_names) == len(set(_fn_names)),
+      str([n for n in set(_fn_names) if _fn_names.count(n) > 1]))
+check("clearTopicHash 与 closeTopic(name) 分工明确",
+      "function clearTopicHash()" in console_inline
+      and "async function closeTopic(name)" in console_inline
+      and "closeTopic();" not in console_inline)
 check("控制台 GET 单飞与超时", "GET_INFLIGHT" in console_inline
       and "AbortController" in console_inline and "20000" in console_inline)
 check("控制台 JSON 条件请求缓存", "HTTP_CACHE" in console_inline
@@ -789,7 +848,7 @@ if node:
           (r2.stderr or r2.stdout)[:400])
     r3 = subprocess.run([node, "--check", str(console_inline_path)],
                         capture_output=True, text=True)
-    check("console inline script node --check", r3.returncode == 0,
+    check("console.js node --check", r3.returncode == 0,
           (r3.stderr or r3.stdout)[:400])
 
 # ── 7. 反向：改坏 parent 规则 ───────────────────────────────

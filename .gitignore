@@ -5,6 +5,7 @@
 config/stack.env
 config/life.json
 config/agents.json
+config/hermes-profiles.json
 config/*.local.*
 config/*-local.*
 config/private/

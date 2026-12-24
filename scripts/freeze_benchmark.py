@@ -88,7 +88,8 @@ def freeze() -> dict:
         sys.path.insert(0, str(stack / "src"))
         from agent_stack.store.topic import TopicStore as _TS
         _st = _TS(Path(os.environ.get("AGENT_STACK_TOPICS")
-                       or Path.home() / "topics"))
+                       or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+                           .expanduser() / "topics")))
         for _top in _st.list():
             if _top.phase == "closed" and "终审通过" in str(_top.closed_reason or ""):
                 golden.append(_top.name)

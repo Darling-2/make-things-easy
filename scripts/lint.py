@@ -37,7 +37,6 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-HOME = Path.home()
 STACK = Path(__file__).resolve().parents[1]
 # 重复指纹口径住在 src/agent_stack/ops/hygiene.py（唯一出处）——
 # 终审材料与周检报告用同一套；lint 只是消费方之一。

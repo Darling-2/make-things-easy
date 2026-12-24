@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("AGENT_STACK_ROOT")
+            or Path(__file__).resolve().parents[1]).expanduser()
 FILES = ("model-rank.json", "model-rank-kind.json", "model-limits.json")
 MANIFEST = ROOT / "config" / "model-provenance.json"
 

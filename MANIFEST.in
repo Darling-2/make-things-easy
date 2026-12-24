@@ -1,0 +1,13 @@
+# sdist 必须带齐出厂资源，否则从 sdist 构建的 wheel 会缺
+# config/roles/dashboard（data-files 源文件不在包内）。
+# 清单与 pyproject data-files、discovery.REQUIRED_RESOURCES 一致。
+include README.md README.zh-CN.md LICENSE CHANGELOG.md
+include config/*.json config/stack.env.example
+include roles/*.md
+include dashboard/*.html dashboard/*.webmanifest dashboard/*.png
+include dashboard/vendor/light-ui/light-ui.js
+include dashboard/vendor/light-ui/running-border.css
+include dashboard/vendor/light-ui/LICENSE
+include dashboard/vendor/light-ui/NOTICE
+global-exclude *.pyc
+prune config/private

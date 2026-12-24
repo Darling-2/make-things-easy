@@ -35,15 +35,26 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
+from agent_stack.core import token_budget as _TB
 
-HOME = Path.home()
-STACK = Path(__file__).resolve().parent.parent
-LIFE = Path(os.environ.get("AGENT_STACK_LIFE_DIR") or (HOME / "life"))
+# 路径唯一推导 runtime.paths（旧版 Path.home() 冻结不认
+# AGENT_STACK_HOME，隔离时读真 ~/topics、~/.hermes）。
+from agent_stack.runtime.paths import config_file as _config_file
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+from agent_stack.runtime.paths import home as _paths_home
+from agent_stack.runtime.paths import life_dir as _life_dir
+from agent_stack.runtime.paths import stack_root as _stack_root
+from agent_stack.runtime.paths import topics_dir as _topics_dir
+
+HOME = _paths_home()
+STACK = _stack_root()
+LIFE = _life_dir()
 REPORTS = LIFE / "reports"
 STATE = REPORTS / ".last.json"
-FROZEN = STACK / "config" / "frozen.json"
-TOPICS = HOME / "topics"
+FROZEN = _config_file("frozen.json")
+TOPICS = _topics_dir()
 
 sys.path.insert(0, str(STACK / "scripts"))
 sys.path.insert(0, str(STACK / "src"))
@@ -54,10 +65,27 @@ def sh(*args: str, cwd: Path | None = None, timeout: int = 60) -> str:
     return PEXEC.run(list(args), cwd=cwd or STACK, timeout=timeout).out
 
 
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_sh(*args: str, timeout: int = 60) -> str:
+    """git 的 sh 形态，走 gitcmd 硬化；失败/被拒返回空串（历史语义）。"""
+    return _gitrun(list(args), cwd=STACK, timeout=timeout).out
+
+
 # ── 证据收集（全部确定性，不调模型）──────────────────────────
 def commits(since: str) -> list[dict]:
     """窗口内的提交。用 \\x1f 分隔字段、空行分隔提交。"""
-    raw = sh("git", "log", f"--since={since}",
+    raw = _git_sh("log", f"--since={since}",
              "--pretty=format:%h\x1f%an\x1f%ad\x1f%s", "--date=format:%m-%d %H:%M",
              "--name-only")
     out, cur = [], None
@@ -309,7 +337,7 @@ def judge(ev: dict) -> dict:
     pin = {"model": pick["model"]} if pick["model"] else {}
     try:
         d = llm.complete_json(prompt, kind="review", agent="daily_review",
-                              timeout=180, max_tokens=1200,
+                              timeout=180, max_tokens=_TB.JUDGE_TOKENS,
                               **pin)
         # **必须校验语义，不能只看有没有这个键**：实测弱模型会把 schema 原样
         # 抄回来（"system_impact":"better|neutral|worse"），键存在、值是枚举字面量。
@@ -320,7 +348,7 @@ def judge(ev: dict) -> dict:
                          "system_impact 只能是 better / neutral / worse 三者之一，"
                          "不要出现竖线，不要照抄字段说明。",
                 kind="review", agent="daily_review",
-                timeout=180, max_tokens=1200, **pin)
+                timeout=180, max_tokens=_TB.JUDGE_TOKENS, **pin)
         if isinstance(d, dict) and d.get("system_impact") in OK:
             # 记下"谁判的"：报告里要能看见，否则"今天变差了"这句话没有出处。
             d.setdefault("auditor_model", pick["model"])
@@ -507,7 +535,7 @@ def deliver(path: Path, ev: dict, v: dict) -> None:
 
     # 给 human 发一条摘要（走既有的文件队列，看板/收件箱能看到）
     try:
-        sys.path.insert(0, str(HOME / ".hermes" / "autonomous"))
+        sys.path.insert(0, str(_hermes_dir() / "autonomous"))
         from agent_communication import Message, send_message
         body = (f"每日审核 {ev['at'][:10]}：{v.get('system_impact', '?')}｜"
                 f"提交 {len(ev['commits'])}｜canary {ev['health']['canary'].get('passed')}/8｜"
@@ -550,7 +578,8 @@ def cmd_run(args) -> int:
                                                                str(x.get("target") or ""))]
         if v.get("system_impact") == "worse" and bad:
             for x in bad:
-                print(f"  自动回滚 {x['target']}：{sh('git', 'revert', '--no-edit', x['target'])}")
+                # revert 落新提交，身份显式给（硬化关全局配置）
+                print(f"  自动回滚 {x['target']}：{_git_sh('-c', 'user.name=daily-review', '-c', 'user.email=daily-review@local', 'revert', '--no-edit', x['target'])}")
     return 0
 
 

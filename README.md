@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.80.1-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.84.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -98,6 +98,8 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
+python3 scripts/bootstrap.py --check   # capability matrix, zero writes
+python3 scripts/bootstrap.py           # generate config from what is installed
 python3 tests/run-local.py          # full portable regression (script-style, not pytest)
 python3 scripts/lint.py
 python3 scripts/docscheck.py

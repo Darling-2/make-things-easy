@@ -20,9 +20,17 @@
 ## 现状与路线
 
 - [系统现状：定位、架构、六目标、版本演进、限制与下一步](STATUS_ZH.md)
+- [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
+- [企业级可靠性与安全专题：审计 P0、四批修复、行为变更与未证明项](RELIABILITY_SECURITY_ZH.md)
 - [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
 - [系统审计发现：能力、缺陷与限制](AUDIT_FINDINGS_ZH.md)
 - [工程完善路线图](ROADMAP_ZH.md)
+- [Swarm / Orca 复用对照表：adopt/adapt/reject 与功能面映射](SWARM_ORCA_REUSE_ZH.md)
+- [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
+
+## 研究
+
+- [paper-2027 预注册协议（2026-12-22 历史协议重建：R2/R3/R4/R5/R6/R8.3 代码已实现口径）](research/paper-2027/PREREGISTRATION.md)
 
 ## 测试、发布与仓库
 

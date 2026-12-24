@@ -39,7 +39,9 @@ from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 BASE = HOME / "life" / "canary-baseline.json"
 RESULT = HOME / "life" / "canary-last.json"

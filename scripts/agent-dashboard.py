@@ -49,6 +49,7 @@ from agent_stack import config as STACKCONF  # 密钥/敏感分区唯一入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
 from agent_stack.apps import activity as ACTIVITY  # 活动流（谁做了什么）
 from agent_stack.apps import console as CONSOLE  # 控制台数据层（v4）
+from agent_stack.apps import swarm_views as SWARM  # swarm 面只读投影（第七批）
 from agent_stack.ops import engine as EN  # 唯一"谁在开车"判定处
 # 同目录的 obs_snapshot.py。**必须显式加 path**：本文件会被测试用
 # importlib 按路径加载，那时 scripts/ 不在 sys.path 上。
@@ -60,7 +61,9 @@ obs_snapshot = OBS.obs_snapshot
 obs_etag = OBS.obs_etag
 OBS_SERVICES = OBS.OBS_SERVICES
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 AUTONOMOUS = HOME / ".hermes" / "autonomous"
 QUEUE = AUTONOMOUS / "message_queue"
 TASKS = AUTONOMOUS / "tasks"
@@ -76,10 +79,26 @@ DASH_DIR = Path(__file__).resolve().parent.parent / "dashboard"
 # 旧路径一律 302 到规范路由并保留查询串；无任何引用的拼写别名 /consolea
 # 已退役（404），不再当入口维护。
 PAGE_ROUTES = {"/console": "console.html", "/flow": "flow.html",
-               "/obs": "obs.html"}
+               "/obs": "obs.html", "/cockpit": "cockpit.html"}
 LEGACY_REDIRECTS = {"/": "/console", "/index.html": "/console",
                     "/console.html": "/console", "/flow.html": "/flow",
-                    "/obs.html": "/obs"}
+                    "/obs.html": "/obs", "/cockpit.html": "/cockpit"}
+# 静态资产白名单（路由 → dashboard/ 下相对路径 + Content-Type）：控制台
+# 样式/脚本已从 console.html 抽出为同源文件（页面只留标记与主题引导），
+# 与 vendored UI、PWA 资产走同一条 _send_static（ETag/条件缓存/符号链接
+# 拒绝）。只按表内精确路由取文件，不给目录遍历；新增资产先登记进本表。
+STATIC_ROUTES = {
+    "/console.css": ("console.css", "text/css; charset=utf-8"),
+    "/console.js": ("console.js", "text/javascript; charset=utf-8"),
+    "/vendor/light-ui/light-ui.js": (
+        "vendor/light-ui/light-ui.js", "text/javascript; charset=utf-8"),
+    "/vendor/light-ui/running-border.css": (
+        "vendor/light-ui/running-border.css", "text/css; charset=utf-8"),
+    "/manifest.webmanifest": (
+        "manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+}
 
 SERVICES = [
     "hermes-gateway", "hermes-dashboard",
@@ -790,7 +809,7 @@ def _supervisor_delivery() -> dict:
     这时候"投递正常"这句话就不该被相信。
     """
     try:
-        f = Path.home() / "life" / "supervisor.json"
+        f = HOME / "life" / "supervisor.json"
         st = read_json(f)
         d = st.get("delivery") or {}
         age = int(time.time() - f.stat().st_mtime) if f.is_file() else None
@@ -922,6 +941,48 @@ def _take_rate_limit(hits: dict, ip: str, limit: int) -> bool:
     return False
 
 
+def _cockpit_action(payload: dict) -> dict:
+    """驾驶舱动作白名单：pause/resume/accept/nh_do/nh_recover。
+
+    全部走既有受控机制（quad_intervention / human_actions /
+    acceptance），页面不发明第二条控制路径；未知动作明确拒绝。
+    """
+    try:
+        from agent_stack.store.topic import TopicStore
+        act = str(payload.get("action") or "")
+        task = str(payload.get("task") or "")
+        store = TopicStore()
+        if act == "pause":
+            from agent_stack.apps import cockpit as CK
+            return CK.pause_task(store, task, who="web")
+        if act == "resume":
+            from agent_stack.apps import cockpit as CK
+            return CK.resume_task(store, task, who="web")
+        if act == "accept":
+            from agent_stack.apps import acceptance as AC
+            return AC.accept(store, task, who="web")
+        if act == "nh_do":
+            from agent_stack.flow import human_actions as HA
+            op = str(payload.get("op") or "")
+            iid = str(payload.get("id") or "")
+            if op == "resolve":
+                return HA.resolve(iid, who="web")
+            if op == "snooze":
+                return HA.snooze(iid, "168h", who="web")
+            if op == "retry":
+                return HA.retry(iid, who="web")
+            return {"ok": False, "why": f"未知待人工动作：{op!r}"}
+        if act == "nh_recover":
+            from agent_stack.flow import human_actions as HA
+            return HA.recover(str(payload.get("id") or ""), who="web")
+        return {"ok": False, "why": f"未知驾驶舱动作：{act!r}"}
+    except Exception as exc:  # noqa: BLE001  # 用户面边界，why 给人看
+        from agent_stack.apps.user_error import UserError
+        if isinstance(exc, UserError):
+            return {"ok": False, "why": f"{exc.what}；下一步：{exc.next_cmd}"}
+        return {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
@@ -947,14 +1008,44 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _host_ok(self) -> bool:
+        """Host 必须是 localhost 或 IP 字面量（防 DNS rebinding）。
+
+        与 agent-gateway.py 的 _request_guard_ok 同口径、各自独立实现
+        （两脚本独立运行，不共享模块）：只看 client IP 挡不住恶意域名
+        二次解析到 127.0.0.1——那时 Origin 与 Host 同为攻击者域名，
+        _origin_ok 的同源比较会一并通过。无 DASH_TOKEN 时本门是唯一
+        防线，所以 GET/POST/登录都必须先过它。解析 Host 头去端口后
+        精确判断，不做前缀匹配（127.0.0.1.evil.com 不是 IP）。
+        """
+        host = (self.headers.get("Host") or "").strip()
+        if not host or any(c in host for c in " \t/@\\"):
+            return False
+        try:
+            target = urllib.parse.urlparse("//" + host)
+            name = (target.hostname or "").lower()
+            _ = target.port  # 端口非法（非数字/越界）在此抛 ValueError
+        except ValueError:
+            return False
+        if name == "localhost":
+            return True
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            return False
+        return True
+
     def _origin_ok(self) -> bool:
         if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() in (
                 "cross-site", "same-site"):
             return False
         origin = (self.headers.get("Origin") or self.headers.get("Referer") or "").strip()
         host = (self.headers.get("Host") or "").strip()
-        if not origin or not host:
+        if not origin:
             return True
+        if not host:
+            # 带 Origin 却没有 Host：无法核验同源，fail-closed。
+            return False
         try:
             source = urllib.parse.urlparse(origin)
             target = urllib.parse.urlparse("//" + host)
@@ -1107,8 +1198,8 @@ class Handler(BaseHTTPRequestHandler):
                                    f"SameSite=Strict; Max-Age=2592000")])
 
     def _client_ok(self) -> bool:
-        """谁能看这个看板：私有网段 + 令牌两道门。"""
-        return self._network_ok() and self._token_ok()
+        """谁能看这个看板：Host 白名单 + 私有网段 + 令牌三道门。"""
+        return self._host_ok() and self._network_ok() and self._token_ok()
 
     def _send(self, code: int, body: bytes, ctype: str, extra: list[tuple[str, str]] | None = None) -> None:
         headers = list(extra or [])
@@ -1195,6 +1286,10 @@ class Handler(BaseHTTPRequestHandler):
             self._server_error(exc)
 
     def _post(self) -> None:
+        if not self._host_ok():
+            self._send(403, b"forbidden: Host must be localhost or an IP literal",
+                       "text/plain")
+            return
         if not self._network_ok():
             self._send(403, b"forbidden: LAN only", "text/plain")
             return
@@ -1240,6 +1335,15 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": False, "why": "操作过于频繁，5 分钟后重试"},
                 ensure_ascii=False).encode("utf-8"),
                 "application/json; charset=utf-8", [("Retry-After", "300")])
+            return
+        if self.path.split("?")[0] == "/api/console/cockpit_action":
+            # 驾驶舱写入口：与 CLI 人话动词同源（apps.cockpit/acceptance），
+            # 同一套 LAN/令牌/同源/限速门，只收白名单动作。
+            res = _cockpit_action(payload)
+            body = json.dumps(res, ensure_ascii=False).encode()
+            invalidate_cached("api:")
+            self._send(200 if res.get("ok") else 422, body,
+                       "application/json; charset=utf-8")
             return
         if self.path.split("?")[0] == "/api/console/action":
             try:
@@ -1293,6 +1397,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(302, b"", "text/plain", extra)
 
     def _get(self) -> None:
+        if not self._host_ok():
+            self._send(403, b"forbidden: Host must be localhost or an IP literal",
+                       "text/plain")
+            return
         if not self._network_ok():
             self._send(403, b"forbidden: only loopback / private networks", "text/plain")
             return
@@ -1349,21 +1457,11 @@ class Handler(BaseHTTPRequestHandler):
             # 用 page（已剥查询串）判断：?tab=/?demo= 深链也必须命中。
             self._send_static(DASH_DIR / PAGE_ROUTES[page],
                               "text/html; charset=utf-8", HTML_CACHE)
-        elif page in ("/vendor/light-ui/light-ui.js",
-                      "/vendor/light-ui/running-border.css"):
-            name = page.rsplit("/", 1)[-1]
-            f = DASH_DIR / "vendor" / "light-ui" / name
-            ctype = ("text/javascript; charset=utf-8" if name.endswith(".js")
-                     else "text/css; charset=utf-8")
-            self._send_static(f, ctype, ASSET_CACHE)
-        elif page in ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png"):
-            # PWA 资产（v6.5.4）：手机"添加到主屏幕"用。只按名字取这
-            # 几个文件，不给目录遍历。
-            name = page.rsplit("/", 1)[-1]
-            f = DASH_DIR / name
-            ctype = ("application/manifest+json; charset=utf-8"
-                     if name.endswith(".webmanifest") else "image/png")
-            self._send_static(f, ctype, ASSET_CACHE)
+        elif page in STATIC_ROUTES:
+            # 控制台 css/js、vendored UI、PWA 资产：白名单精确路由
+            # （见 STATIC_ROUTES），鉴权与页面/API 同一道门。
+            rel, ctype = STATIC_ROUTES[page]
+            self._send_static(DASH_DIR / rel, ctype, ASSET_CACHE)
         elif page == "/api/console/pulse":
             body = self._api_body(page, lambda: json.dumps(
                 CONSOLE.pulse(), ensure_ascii=False).encode())
@@ -1371,6 +1469,13 @@ class Handler(BaseHTTPRequestHandler):
         elif page == "/api/console/overview":
             body = self._api_body(page, lambda: json.dumps(
                 CONSOLE.overview(), ensure_ascii=False).encode())
+            self._send(200, body, "application/json; charset=utf-8")
+        elif page == "/api/console/cockpit":
+            # 任务驾驶舱：与 CLI `flow.py cockpit` 同一份人读投影
+            # （apps/cockpit TaskCockpit v1），前端只渲染不算状态。
+            from agent_stack.apps import cockpit as _CK
+            body = self._api_body(page, lambda: json.dumps(
+                _CK.snapshot(), ensure_ascii=False).encode())
             self._send(200, body, "application/json; charset=utf-8")
         elif page == "/api/console/tasks_topology":
             # 每个 任务（epic/topic）一张拓扑：立项→分解→工作流全长在同一张图里，
@@ -1508,6 +1613,16 @@ class Handler(BaseHTTPRequestHandler):
                     CONSOLE.topic_trace(TopicStore(), name, limit=lim),
                     ensure_ascii=False).encode())
                 self._send(200, body, "application/json; charset=utf-8")
+        elif page == "/api/console/swarm":
+            # swarm 面只读投影：拓扑/gate/面板分歧/触发源（数据层在
+            # apps/swarm_views.py，HTML 渲染归产品线，本路由只供数据）。
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            name = (q.get("name") or [""])[0]
+            from agent_stack.store.topic import TopicStore
+            body = self._api_body(page, lambda: json.dumps(
+                SWARM.swarm_overview(TopicStore(), name),
+                ensure_ascii=False).encode())
+            self._send(200, body, "application/json; charset=utf-8")
         elif page == "/api/console/runtime":
             # 系统架构 / 运行逻辑页：真实链路、活状态、预算与队列。
             body = self._api_body(page, lambda: json.dumps(
@@ -1663,6 +1778,21 @@ def _is_loopback_bind(host: str) -> bool:
         return False
 
 
+def _register_otel_export_hook() -> bool:
+    """OTel 可选导出：仅 endpoint 显式配置时注册关闭 hook（与
+    scripts/flow.py 同口径，默认零变化）。console 关单走
+    delivery_dispatch.finalize_topic，hook 注册在本进程才会在
+    dashboard 关单时导出。注册失败只警告，不挡看板启动。"""
+    if not os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip():
+        return False
+    try:
+        from agent_stack.apps import otel_pipeline as _OTEL
+        return bool(_OTEL.register_export_hook())
+    except Exception as exc:  # noqa: BLE001（观测接线失败不挡主流程）
+        print(f"! OTel 导出 hook 注册失败：{exc}", file=sys.stderr)
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=9200)
@@ -1692,6 +1822,7 @@ def main() -> int:
         )
         return 2
 
+    _register_otel_export_hook()
     srv = DashboardHTTPServer((bind, args.port), Handler)
     print(f"agent dashboard → http://{bind}:{args.port}")
     try:

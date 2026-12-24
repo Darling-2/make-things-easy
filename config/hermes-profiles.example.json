@@ -1,0 +1,1 @@
+{"_comment":"复制为本机 config/hermes-profiles.json（不入库）后改。缺文件时会话固定跑出厂 profile \"worker\"。execution_profile 是 agents/session.py 唯一读取的键。","execution_profile":"worker"}

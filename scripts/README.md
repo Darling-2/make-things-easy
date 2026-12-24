@@ -15,6 +15,7 @@
 | `system_manager.py` | 系统 Manager |
 | `system_status.py` | 系统状态快照 |
 | `due.py` / `maintenance.py` | 到期任务与维护 |
+| `daily_digest.py` | 每日摘要 dead-man switch（systemd timer 08:30，独立 oneshot，不寄生 autonomy） |
 
 ### 1.1 外部 agent 接入（按需启动，不进 systemd）
 
@@ -41,7 +42,11 @@
 ## 4. 评测 / 研究
 
 `eval_*.py`、`paper_*.py`、`react_baseline.py`、`freeze_benchmark.py`、
-`mast_annotate.py`、`dep_check.py`、`build_graph.py`。
+`mast_annotate.py`、`dep_check.py`（依赖图 mermaid/JSON/环检测；原 build_graph.py 与之重复已删）。
+
+## 4.1 手动入口（登记在 docs/ENTRYPOINTS.md，不接调度）
+
+`self_evolve.py`（沙盒自进化，默认 prepare-only，候选 diff 由人提交、证明更好才准备替换；不接探索者自动落地，冻结区永不自动动）。
 
 ## 5. 开发 / 兼容 / 一次性工具
 

@@ -39,6 +39,7 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.runtime.paths import home as _paths_home, life_dir
 
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life
+from agent_stack.core import token_budget as _TB
 
 HOME = _paths_home()
 # 仓库根：优先 env，否则按本文件定位（写死 ~/agent-stack 会在仓库不在
@@ -174,7 +175,7 @@ def propose_cmd(chat, h: dict) -> tuple[str, str]:
         "需要人肉标注），cmd 留空字符串，并在 why 里说清楚缺什么。\n\n"
         + CMD_SCHEMA
     )
-    raw = chat(prompt, 90, 400)
+    raw = chat(prompt, 90, _TB.JSON_TOKENS)
     if not raw or str(raw).startswith("__ERROR__"):
         return "", "压缩命令失败：上游没给结果"
     d = extract_json(raw)
@@ -215,7 +216,7 @@ def judge_verdict(chat, h: dict, output: str) -> str:
         "自己给自己发合格证。\n\n"
         + JUDGE_SCHEMA
     )
-    raw = chat(prompt, 90, 300)
+    raw = chat(prompt, 90, _TB.JSON_TOKENS)
     if not raw or str(raw).startswith("__ERROR__"):
         return "inconclusive"
     d = extract_json(raw)

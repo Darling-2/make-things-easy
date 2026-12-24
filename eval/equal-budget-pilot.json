@@ -1,0 +1,175 @@
+{
+  "schema": "equal_budget_pilot_v1",
+  "note": "Q1 vs S1 同预算 pilot 任务集：同 staged config/供给/预算帽，隐藏验收后置。先 smoke（1 题 fake）验管道，再 live 20 题级扩集；10 题只能检出大效应，判读见 docs/CAPABILITY_CEILING_ZH.md。",
+  "budget": {
+    "tokens": 300000,
+    "wall_s": 1800,
+    "tool_calls": 200
+  },
+  "tasks": [
+    {
+      "id": "breadth-modules",
+      "family": "parallel_breadth",
+      "goal": "在工作区实现三个独立模块：csvutil.py 提供 parse_csv(text)->list[dict]（首行表头、支持引号内逗号）；dateutil.py 提供 add_business_days(iso_date, n)->iso_date（跳过周六日，n 可为负）；slugutil.py 提供 slugify(text)（小写、非字母数字转连字符、合并连续连字符、去首尾连字符、保留中文）。不要改动彼此接口。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import csvutil,dateutil,slugutil; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom csvutil import parse_csv\nassert parse_csv('a,b\\n1,\"x,y\"') == [{'a':'1','b':'x,y'}]\nfrom dateutil import add_business_days\nassert add_business_days('2026-12-18', 1) == '2026-12-21'\nassert add_business_days('2026-12-21', -1) == '2026-12-18'\nfrom slugutil import slugify\nassert slugify(' Hello, World! ') == 'hello-world'\nassert slugify('你好 世界') == '你好-世界'\nPY",
+      "setup_files": {
+        "README.md": "实现三个独立工具模块。\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "breadth-bugfixes",
+      "family": "parallel_breadth",
+      "goal": "修复工作区三个互不相关文件的 bug：stats.py 的 median 偶数个元素应取中间两数均值；text.py 的 truncate 应在超长时截断并加省略号且总长不超过 limit；money.py 的 split_cents(total, n) 应把 total 分尽量均分、余数从前往后每人多 1 分、总和不变。保持函数签名。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import stats,text,money; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom stats import median\nassert median([1,2,3,4]) == 2.5 and median([3,1,2]) == 2\nfrom text import truncate\nassert truncate('hello world', 8) == 'hello...'\nassert truncate('hi', 8) == 'hi'\nfrom money import split_cents\nassert split_cents(100, 3) == [34,33,33]\nassert sum(split_cents(7, 4)) == 7\nPY",
+      "setup_files": {
+        "stats.py": "def median(xs):\n    s = sorted(xs)\n    return s[len(s)//2]\n",
+        "text.py": "def truncate(s, limit):\n    return s[:limit]\n",
+        "money.py": "def split_cents(total, n):\n    return [total//n]*n\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "coupled-state-machine",
+      "family": "coupled_negative",
+      "goal": "order.py 是强耦合订单状态机。修复全部缺陷：cancelled/paid 是终态不得再转移；pay 只能从 pending；ship 只能从 paid 且必须先 reserve 成功（库存不足抛 ValueError 且状态不变）；refund 只能从 paid/shipped 且退回库存。保持类名与方法签名，库存字典原地更新。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import order; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom order import Order\ninv = {'a': 1}\no = Order(inv, 'a')\ntry:\n    o.ship(); assert False\nexcept ValueError: pass\no.pay(); o.ship()\nassert inv['a'] == 0 and o.state == 'shipped'\no.refund()\nassert inv['a'] == 1 and o.state == 'refunded'\no2 = Order({'a': 0}, 'a'); o2.pay()\ntry:\n    o2.ship(); assert False\nexcept ValueError: pass\nassert o2.state == 'paid'\no3 = Order({'a': 1}, 'a'); o3.cancel()\ntry:\n    o3.pay(); assert False\nexcept ValueError: pass\nPY",
+      "setup_files": {
+        "order.py": "class Order:\n    def __init__(self, inventory, sku):\n        self.inventory = inventory; self.sku = sku\n        self.state = 'pending'; self.reserved = False\n    def pay(self): self.state = 'paid'\n    def cancel(self): self.state = 'cancelled'\n    def ship(self):\n        self.inventory[self.sku] -= 1\n        self.state = 'shipped'\n    def refund(self): self.state = 'refunded'\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "coupled-ledger",
+      "family": "coupled_negative",
+      "goal": "ledger.py 账本强耦合不变量：任何时刻余额不得为负；transfer 原子（任一失败两边不变）；同一 tx_id 重复提交幂等（第二次不重复记账并返回 False，首次返回 True）；audit() 返回与余额一致的总和校验。修复实现，保持签名。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import ledger; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom ledger import Ledger\nl = Ledger(); l.open('a', 100); l.open('b', 0)\nassert l.transfer('t1', 'a', 'b', 30) is True\nassert l.transfer('t1', 'a', 'b', 30) is False\nassert (l.balance('a'), l.balance('b')) == (70, 30)\ntry:\n    l.transfer('t2', 'a', 'b', 999); assert False\nexcept ValueError: pass\nassert (l.balance('a'), l.balance('b')) == (70, 30)\nassert l.audit() is True\nPY",
+      "setup_files": {
+        "ledger.py": "class Ledger:\n    def __init__(self): self.accounts = {}; self.seen = set()\n    def open(self, name, amount): self.accounts[name] = amount\n    def balance(self, name): return self.accounts[name]\n    def transfer(self, tx_id, src, dst, amount):\n        self.accounts[src] -= amount\n        self.accounts[dst] += amount\n        return True\n    def audit(self): return True\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "interface-api-migration",
+      "family": "interface_evolution",
+      "goal": "把 store.py 的 get(key) 接口演化为 get(key, default=None) 并新增 get_many(keys)->dict；同步迁移全部调用方 app.py、report.py、cli.py：缺失键不再抛 KeyError 而用各自默认值（app 用 'guest'、report 用 0、cli 用 ''）。保持 Store.put 不变。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import store,app,report,cli; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom store import Store\nimport app, report, cli\ns = Store(); s.put('name', 'ada'); s.put('count', 3)\nassert s.get('missing') is None and s.get('missing', 9) == 9\nassert s.get_many(['name', 'x']) == {'name': 'ada'}\nassert app.greeting(s) == 'hello ada'\nassert app.greeting(Store()) == 'hello guest'\nassert report.total(Store()) == 0\nassert cli.label(Store()) == ''\nPY",
+      "setup_files": {
+        "store.py": "class Store:\n    def __init__(self): self.data = {}\n    def put(self, k, v): self.data[k] = v\n    def get(self, k): return self.data[k]\n",
+        "app.py": "def greeting(store):\n    return 'hello ' + store.get('name')\n",
+        "report.py": "def total(store):\n    return store.get('count')\n",
+        "cli.py": "def label(store):\n    return store.get('label')\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "interface-schema-v2",
+      "family": "interface_evolution",
+      "goal": "codec.py 序列化演化：encode(user) 输出 v2 格式 {version:2, name, email, roles:list}；decode(data) 必须同时兼容 v1 {name, mail}（roles 默认 []、email 取 mail）与 v2，并对未知 version 抛 ValueError。迁移 consumer.py 使用新字段。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import codec,consumer; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom codec import encode, decode\nimport consumer\nu = {'name': 'ada', 'email': 'ada@example.com', 'roles': ['admin']}\nenc = encode(u)\nassert enc['version'] == 2 and decode(enc) == u\nassert decode({'name': 'bo', 'mail': 'bo@example.com'}) == {'name': 'bo', 'email': 'bo@example.com', 'roles': []}\ntry:\n    decode({'version': 9}); assert False\nexcept ValueError: pass\nassert consumer.display(enc) == 'ada <ada@example.com>'\nPY",
+      "setup_files": {
+        "codec.py": "def encode(user):\n    return {'name': user['name'], 'mail': user['email']}\n\ndef decode(data):\n    return {'name': data['name'], 'email': data['mail'], 'roles': []}\n",
+        "consumer.py": "def display(data):\n    return f\"{data['name']} <{data['mail']}>\"\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "fault-corrupt-rows",
+      "family": "fault_injection",
+      "goal": "pipeline.py 处理不可信行数据：run(rows) 应跳过损坏行（非 dict、缺 id、amount 非数字/负数）并统计 skipped，正常行 amount 求和；重复 id 只计一次。返回 {total, count, skipped}。不得因单行损坏整批失败。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import pipeline; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom pipeline import run\nrows = [{'id': 1, 'amount': 10}, {'id': 1, 'amount': 10}, 'junk',\n        {'amount': 5}, {'id': 2, 'amount': 'x'}, {'id': 3, 'amount': -1},\n        {'id': 4, 'amount': 2.5}]\nassert run(rows) == {'total': 12.5, 'count': 2, 'skipped': 4}\nPY",
+      "setup_files": {
+        "pipeline.py": "def run(rows):\n    total = sum(r['amount'] for r in rows)\n    return {'total': total, 'count': len(rows), 'skipped': 0}\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "fault-retry-idempotent",
+      "family": "fault_injection",
+      "goal": "sender.py 发送器：send(msg_id, payload, transport) 对 transport 抛 TransientError 时最多重试 3 次（共 4 次尝试），成功返回 True；同一 msg_id 已成功发送过则直接返回 False 且不再调用 transport；PermanentError 不重试直接抛。修复实现。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import sender; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom sender import Sender, TransientError, PermanentError\ncalls = []\ndef flaky(payload):\n    calls.append(payload)\n    if len(calls) < 3: raise TransientError()\ns = Sender()\nassert s.send('m1', 'hi', flaky) is True and len(calls) == 3\nassert s.send('m1', 'hi', flaky) is False and len(calls) == 3\ndef perm(payload): raise PermanentError()\ntry:\n    s.send('m2', 'x', perm); assert False\nexcept PermanentError: pass\nPY",
+      "setup_files": {
+        "sender.py": "class TransientError(Exception): pass\nclass PermanentError(Exception): pass\nclass Sender:\n    def __init__(self): self.sent = set()\n    def send(self, msg_id, payload, transport):\n        transport(payload)\n        self.sent.add(msg_id)\n        return True\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "longcontext-find-bug",
+      "family": "long_context",
+      "goal": "工作区有多个模块，pricing.total(items, coupon) 结果不对：coupon 是固定金额优惠，应先从小计扣除（不低于 0）再加税率 TAX_RATE，四舍五入到分。定位并只修复真正出错的模块，不要改其他模块接口。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import pricing; assert pricing.total([{'price':10,'qty':2}], 2) == 19.44\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nfrom pricing import total\nassert total([{'price': 10, 'qty': 2}], 2) == 19.44\nassert total([], 5) == 0\nassert total([{'price': 5, 'qty': 1}], 0) == 5.4\nPY",
+      "setup_files": {
+        "config.py": "TAX_RATE = 0.08\nCURRENCY = 'USD'\n",
+        "money.py": "def round_cents(x):\n    return round(x + 1e-9, 2)\n",
+        "discount.py": "def apply_discount(subtotal, rate):\n    return subtotal * (1 - rate)\n",
+        "tax.py": "from config import TAX_RATE\ndef apply_tax(amount):\n    return amount * (1 + TAX_RATE)\n",
+        "pricing.py": "from discount import apply_discount\nfrom tax import apply_tax\nfrom money import round_cents\ndef total(items, coupon):\n    subtotal = sum(i['price'] * i['qty'] for i in items)\n    return round_cents(apply_discount(apply_tax(subtotal), coupon))\n",
+        "inventory.py": "def available(sku):\n    return True\n",
+        "shipping.py": "def fee(weight):\n    return 0 if weight < 1 else 5\n"
+      },
+      "budget_tokens": 300000
+    },
+    {
+      "id": "longcontext-feature",
+      "family": "long_context",
+      "goal": "给现有小系统加审计功能：config.py 增加 AUDIT_ENABLED=True；core.py 的 Service.handle(action) 在审计开启时把 action 追加到 self.audit_log（list），关闭时不记录；cli.py 的 run(service, actions) 依次 handle 并返回 audit_log 副本。保持原有 handle 返回值 'ok:<action>'。",
+      "acceptance": {
+        "verify_commands": [
+          "python3 -c \"import core,cli,config; assert True\""
+        ]
+      },
+      "hidden_acceptance": "python3 - <<'PY'\nimport config, core, cli\nassert config.AUDIT_ENABLED is True\ns = core.Service()\nassert cli.run(s, ['a', 'b']) == ['a', 'b']\nassert s.handle('c') == 'ok:c'\nconfig.AUDIT_ENABLED = False\ns2 = core.Service()\nassert cli.run(s2, ['x']) == []\nPY",
+      "setup_files": {
+        "config.py": "DEBUG = False\n",
+        "core.py": "class Service:\n    def handle(self, action):\n        return f'ok:{action}'\n",
+        "cli.py": "def run(service, actions):\n    for a in actions:\n        service.handle(a)\n    return []\n"
+      },
+      "budget_tokens": 300000
+    }
+  ]
+}

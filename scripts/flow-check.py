@@ -38,7 +38,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports.state import JsonState  # noqa: E402
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 LIFE = HOME / "life"
 ATTEMPTS = LIFE / "attempts"
 ARCHIVE = LIFE / "archive"

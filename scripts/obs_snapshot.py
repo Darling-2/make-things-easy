@@ -44,7 +44,9 @@ from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实�
 from agent_stack.ops import engine as EN      # noqa: E402  该显示哪个推进器在开车
 from agent_stack.ports import state as PSTATE    # noqa: E402  唯一状态实现
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 
 
 def sh(cmd: list[str], timeout: int = 5) -> str:

@@ -50,7 +50,8 @@ SELFHEAL_LEDGER = "selfheal.jsonl"
 WATCH_LEDGER = "upstream-watch.jsonl"
 FAIL_LIMIT = 3
 
-CFG_PATH = _ROOT / "config" / "selfheal.json"
+CFG_PATH = (Path(os.environ.get("AGENT_STACK_ROOT") or _ROOT).expanduser()
+            / "config" / "selfheal.json")
 DEFAULT_CFG = {
     "hermes": {
         "pyproject": "~/.hermes/hermes-agent/pyproject.toml",

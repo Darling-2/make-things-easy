@@ -69,7 +69,9 @@ from agent_stack.ports import filelock as FILELOCK  # noqa: E402  跨平台文�
 from agent_stack.ports import process as PPROC  # noqa: E402  跨平台判活/终止/负载
 from agent_stack.ports import state as PSTATE  # noqa: E402  唯一状态实现
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STATE = HOME / ".hermes" / "state"
 SCHED = STATE / "scheduler.json"
 USAGE = STATE / "usage-class.jsonl"

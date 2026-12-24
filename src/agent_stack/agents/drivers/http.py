@@ -21,7 +21,9 @@ from __future__ import annotations
 import time
 
 from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
-from agent_stack.agents.drivers.transport import auth_headers, post_json
+from agent_stack.agents.drivers.transport import (
+    TRANSIENT_STATUS, auth_headers, openai_content, post_json)
+from agent_stack.core import token_budget as _TB
 
 PROTOCOL = "agent-stack/http@1"
 
@@ -39,17 +41,26 @@ class HttpDriver:
         self.system_prompt = str(opts.get("system_prompt") or "")
         self.timeout_s = max(1, int(opts.get("timeout_s") or 600))
         self.default_model = str(opts.get("model") or "")
+        # openai 模式的输出预算：原来根本不发 max_tokens，吃供应商默认，
+        # 推理模型 reasoning 烧完就空/截断且被当成功。统一档见
+        # core.token_budget；显式配置优先，超限降档、空/截断升档重试。
+        self.max_tokens = int(opts.get("max_tokens") or _TB.API_AGENT_TOKENS)
 
     # ── 请求体 ──────────────────────────────────────────────
-    def _body(self, req: RunRequest, model: str) -> dict:
+    def _body(self, req: RunRequest, model: str,
+              max_tokens: int | None = None) -> dict:
         if self.mode == "openai":
             messages = []
             if self.system_prompt:
                 messages.append({"role": "system",
                                  "content": self.system_prompt})
             messages.append({"role": "user", "content": req.prompt})
-            return {"model": model or self.default_model,
+            tokens = self.max_tokens if max_tokens is None else max_tokens
+            body = {"model": model or self.default_model,
                     "messages": messages, "stream": False}
+            if tokens > 0:
+                body["max_tokens"] = tokens
+            return body
         return {
             "protocol": PROTOCOL,
             "role": req.role,
@@ -64,11 +75,12 @@ class HttpDriver:
 
     def _parse(self, data: dict, model: str) -> RunResult:
         if self.mode == "openai":
-            try:
-                choices = data.get("choices") or []
-                content = str(choices[0]["message"]["content"])
-            except (IndexError, KeyError, TypeError):
-                return RunResult(rc=1, error="响应缺少 choices[0].message.content",
+            # 与 api_agent/网关同口径：content=None 原来被 str() 成
+            # "None" 当正文 rc=0，空串/截断也伪装成功。现在 EMPTY/
+            # TRUNCATED 明确 rc=1，run() 据此有界升档重试。
+            content, error = openai_content(data)
+            if error:
+                return RunResult(rc=1, error=error,
                                  meta={"protocol": PROTOCOL,
                                        "endpoint": self.endpoint})
             tin, tout = usage_tokens(data)
@@ -113,16 +125,53 @@ class HttpDriver:
         if not self.endpoint:
             return RunResult(rc=1, error="HTTP 驱动缺少 endpoint 配置",
                              meta={"protocol": PROTOCOL})
-        status, data, error = post_json(
-            self.endpoint, self._body(req, req.model),
-            headers=auth_headers(self.headers, self.api_key_env),
-            timeout=int(req.timeout or self.timeout_s))
-        if data is None:
-            return RunResult(
-                rc=1, elapsed=round(time.time() - started, 1), error=error,
-                meta={"protocol": PROTOCOL, "endpoint": self.endpoint,
-                      "http_status": status})
-        result = self._parse(data, req.model or self.default_model)
+        # openai 模式是纯模型调用：空/截断升档、瞬态与超限降档都有界
+        # 重试（至多 3 次，总时长不超 timeout 预算）。envelope 模式对面
+        # 是可能有副作用的外部 agent，不自动重试，只如实回报。
+        budget_s = int(req.timeout or self.timeout_s)
+        deadline = started + budget_s
+        cur_tokens = self.max_tokens
+        status, data, error, result = 0, None, "", None
+        for _try in range(3 if self.mode == "openai" else 1):
+            left = deadline - time.time()
+            if left <= 0:
+                return RunResult(
+                    rc=124, elapsed=round(time.time() - started, 1),
+                    error="HTTP 驱动超出时间预算",
+                    meta={"protocol": PROTOCOL, "endpoint": self.endpoint,
+                          "http_status": status})
+            status, data, error = post_json(
+                self.endpoint, self._body(req, req.model, cur_tokens),
+                headers=auth_headers(self.headers, self.api_key_env),
+                timeout=max(1, int(left)))
+            if data is None:
+                if self.mode == "openai" and _try < 2 \
+                        and deadline - time.time() > 3 \
+                        and _TB.is_token_limit_error(
+                            f"HTTP {status}: {error}"):
+                    nxt = _TB.shrink(cur_tokens)
+                    if nxt < cur_tokens:
+                        cur_tokens = nxt
+                        continue
+                if self.mode == "openai" and _try < 2 \
+                        and status in TRANSIENT_STATUS \
+                        and deadline - time.time() > 3:
+                    time.sleep(min(1.5 * (_try + 1),
+                                   (deadline - time.time()) / 4))
+                    continue
+                return RunResult(
+                    rc=1, elapsed=round(time.time() - started, 1),
+                    error=error,
+                    meta={"protocol": PROTOCOL, "endpoint": self.endpoint,
+                          "http_status": status})
+            result = self._parse(data, req.model or self.default_model)
+            if _try < 2 and deadline - time.time() > 3 \
+                    and str(result.error or "").startswith(
+                        ("EMPTY:", "TRUNCATED:")):
+                cur_tokens = _TB.escalate(cur_tokens)
+                time.sleep(1.5)
+                continue
+            break
         result.elapsed = round(time.time() - started, 1)
         result.meta.setdefault("http_status", status)
         return result

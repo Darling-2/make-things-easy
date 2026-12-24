@@ -95,8 +95,34 @@ import tempfile
 import time
 from pathlib import Path
 
-HOME = Path.home()
-PROFILES = HOME / ".hermes" / "profiles"
+# 不在 import 时冻结 Path.home()（AGENT_STACK_HOME 隔离下旧版仍
+# 探真 ~/.hermes/profiles）。__getattr__ 调用时走 runtime.paths；
+# 显式赋值 HOME/PROFILES 优先（test-liveness 注入临时目录）——
+# 内部引用必须经 _home()/_profiles()，裸名字只在模块外解析。
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+from agent_stack.runtime.paths import home as _paths_home
+
+
+def _home() -> Path:
+    override = globals().get("HOME")
+    return Path(override) if override is not None else _paths_home()
+
+
+def _profiles() -> Path:
+    override = globals().get("PROFILES")
+    if override is not None:
+        return Path(override)
+    if globals().get("HOME") is not None:
+        return _home() / ".hermes" / "profiles"
+    return _hermes_dir() / "profiles"
+
+
+def __getattr__(name: str):
+    if name == "HOME":
+        return _home()
+    if name == "PROFILES":
+        return _profiles()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # inotify 常量
 IN_MODIFY = 0x00000002
@@ -168,7 +194,7 @@ class Inotify:
 
 
 def db_path(profile: str) -> Path:
-    return PROFILES / str(profile) / "state.db"
+    return _profiles() / str(profile) / "state.db"
 
 
 def _connect(profile: str) -> sqlite3.Connection | None:
@@ -626,9 +652,9 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
         if profile:
             try:
                 ino = Inotify()
-                pdir = PROFILES / str(profile)
+                pdir = _profiles() / str(profile)
                 if not ino.watch(pdir):
-                    ino.watch(PROFILES)
+                    ino.watch(_profiles())
             except Exception:  # noqa: BLE001
                 ino = None
 

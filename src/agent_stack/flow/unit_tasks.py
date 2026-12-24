@@ -77,6 +77,27 @@ def _text_list(value, *, limit: int = 16) -> list[str]:
     return out
 
 
+def _advisory_text(value) -> str:
+    """五要素文本字段规整成有界字符串。
+
+    以前原样透传：模型写成 dict/list 时 plan_advisories 的
+    str(value).strip() 非空即算"写了"，且无界文本会随计划落盘膨胀。
+    list 逐项拼接；dict 只取文本键，取不到按没写处理（advisory 会报）。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "；".join(_text_list(value, limit=16))[:_MAX_TEXT]
+    if isinstance(value, dict):
+        for key in ("text", "note", "what", "description"):
+            if str(value.get(key) or "").strip():
+                return str(value[key]).strip()[:_MAX_TEXT]
+        return ""
+    if isinstance(value, bool):
+        return ""
+    return str(value).strip()[:_MAX_TEXT]
+
+
 def plan_parallelism(plan: dict) -> tuple[bool, int]:
     """C1 计划的并行开关与并行度。**唯一归一化点**，调用方不要再各自 int()。
 
@@ -287,10 +308,13 @@ def normalize_plan(plan: dict) -> list[dict]:
             # 以前在这里丢掉，导致补充检查项对所有计划都报"没写"。
             "edge_cases": _text_list(item.get("edge_cases")),
             "human_decisions": _text_list(item.get("human_decisions")),
-            "docs_impact": item.get("docs_impact"),
-            "cleanup": item.get("cleanup"),
-            "ui_impact": item.get("ui_impact"),
-            "shared_context": item.get("shared_context"),
+            "docs_impact": _advisory_text(item.get("docs_impact")),
+            "cleanup": _advisory_text(item.get("cleanup")),
+            "ui_impact": _advisory_text(item.get("ui_impact")),
+            # shared_contract 是 planner 词表（agents/planner.py），
+            # plan_advisories 读 shared_context；别名不接等于写了也报没写。
+            "shared_context": _advisory_text(
+                item.get("shared_context") or item.get("shared_contract")),
         })
     # 正向期只规划探索任务或简单任务直通都是合法的；不再硬性要求
     # 同时存在 explorer + executor。只保留 task DAG 的结构安全校验。

@@ -794,7 +794,7 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
         # 材料+终审整体兜底，审查不消失只延期）。省一次跨家族审查调用。
         store.update_workstream(
             topic, ws.id, state=WorkstreamState.SUCCEEDED.value,
-            rounds=unit.rounds, evidence=f"直传流转：验证通过（{detail[:160]}）",
+            rounds=sum(int(v) for v in (unit.rounds or {}).values()), evidence=f"直传流转：验证通过（{detail[:160]}）",
             worktree=str(wt), model=unit.last_model)
         store.append_event(topic, {"event": "execute.flow_direct",
                                    "id": ws.id, "verify": detail[:160]})
@@ -852,7 +852,7 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                     note=f"合并失败：{mwhy}", unit=unit)
 
     store.update_workstream(topic, ws.id, state=WorkstreamState.SUCCEEDED.value,
-                            rounds=unit.rounds, evidence="验证+审查通过",
+                            rounds=sum(int(v) for v in (unit.rounds or {}).values()), evidence="验证+审查通过",
                             worktree=str(wt), model=unit.last_model)
     if approval_item:
         # 审批包从"已批准"推进到"已执行"——只在这里、且只在证据验证通过后。

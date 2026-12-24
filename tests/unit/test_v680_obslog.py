@@ -24,11 +24,12 @@ from agent_stack.ports import obslog as OBS  # noqa: E402
 class ObslogCase(unittest.TestCase):
     def setUp(self):
         self._saved = {k: os.environ.get(k)
-                       for k in (OBS.ENV_LEVEL, OBS.ENV_FILE)}
+                       for k in (OBS.ENV_LEVEL, OBS.ENV_FILE, OBS.ENV_COUNTER_FILE)}
         self._tmp = tempfile.TemporaryDirectory()
         self.log_path = Path(self._tmp.name) / "obs.log"
         os.environ[OBS.ENV_LEVEL] = "INFO"
         os.environ[OBS.ENV_FILE] = str(self.log_path)
+        os.environ[OBS.ENV_COUNTER_FILE] = str(Path(self._tmp.name) / "counters.json")
         OBS.reset_for_tests()
 
     def tearDown(self):
@@ -58,7 +59,8 @@ class JsonShapeTests(ObslogCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(set(row),
-                         {"ts", "level", "logger", "event", "fields"})
+                         {"ts", "ts_utc", "pid", "level", "logger",
+                          "event", "fields"})
         self.assertEqual(row["level"], "INFO")
         self.assertEqual(row["logger"], "agent_stack.flow.demo")
         self.assertEqual(row["event"], "quad.unit.step")
@@ -107,6 +109,40 @@ class RedactionTests(ObslogCase):
         self.assertEqual(fields["api_key"], "[REDACTED]")
         self.assertEqual(fields["password"], "[REDACTED]")
         self.assertEqual(fields["ordinary"], "visible")
+
+
+    def test_json_jwt_dsn_cookie_shapes_redacted(self):
+        # 地基补齐：JSON 形/JWT/DSN/Cookie/header/URL 密钥在日志侧
+        # 同样打码（此前只在 transcripts 增量里，日志/审计会漏）。
+        jwt = "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12
+        dirty = (
+            '{"api_key": "jsonsecret1", "ok": 1}\n'
+            "Authorization: Basic dXNlcjpwYXNz\n"
+            "Cookie: session=cookiesecret; theme=dark\n"
+            "x-api-key: headersecret\n"
+            "https://x.test/cb?key=urlsecret&ok=1\n"
+            "postgres://user:dsnsecret@db:5432/app\n"
+            f"jwt={jwt}")
+        clean = OBS.redact(dirty)
+        for leaked in ("jsonsecret1", "dXNlcjpwYXNz", "cookiesecret",
+                       "headersecret", "urlsecret", "dsnsecret", jwt):
+            self.assertNotIn(leaked, clean)
+        self.assertIn('"api_key"', clean)
+        self.assertIn("ok=1", clean)
+
+    def test_token_count_fields_not_redacted(self):
+        # 词界判定：input_tokens/output_tokens 是计数不是凭据。
+        cleaned = OBS.clean_fields({
+            "input_tokens": 42, "output_tokens": 7,
+            "api_key": "x", "token_value": "y",
+            "note": "input_tokens=42"})
+        self.assertEqual(cleaned["input_tokens"], 42)
+        self.assertEqual(cleaned["output_tokens"], 7)
+        self.assertEqual(cleaned["api_key"], "[REDACTED]")
+        self.assertEqual(cleaned["token_value"], "[REDACTED]")
+        self.assertIn("input_tokens=42", cleaned["note"])
+        self.assertFalse(OBS.is_sensitive_key("input_tokens"))
+        self.assertTrue(OBS.is_sensitive_key("access_token"))
 
 
 class LevelFilterTests(ObslogCase):
@@ -199,9 +235,27 @@ class IntakeWiringTests(ObslogCase):
         from _home_ctx import home_ctx
         from agent_stack.flow import intake as IN
 
-        with home_ctx():
-            result = IN.submit("写一份结构化日志地基的验收报告并自测",
-                               origin="human")
+        # home_ctx 的隔离 ROOT 下没有 config/limits.json，受理闸按
+        # SAFE_FALLBACK（intake_cutover=False）fail-closed 拒绝——与
+        # test_intake_cutover 同口径，显式种一份闸开配置再提交。
+        import agent_stack.limits as L
+        orig = L.LIMITS_FILE
+        cfg = Path(self._tmp.name) / "config" / "limits.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"unit": {
+            "intake_cutover": True, "max_depth": 1,
+            "topic_max_calls": 100, "topic_max_tokens": 100000,
+            "topic_max_active_wall_h": 2.0, "max_total_units": 10}}),
+            encoding="utf-8")
+        L.LIMITS_FILE = cfg
+        L._MERGED.clear()
+        try:
+            with home_ctx():
+                result = IN.submit("写一份结构化日志地基的验收报告并自测",
+                                   origin="human")
+        finally:
+            L.LIMITS_FILE = orig
+            L._MERGED.clear()
         self.assertTrue(result.created)
         events = [r for r in self.rows() if r["event"] == "intake.accepted"]
         self.assertEqual(len(events), 1)

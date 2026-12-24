@@ -190,7 +190,9 @@ class RequestDeliveryConcurrencyTests(unittest.TestCase):
         self.assertIsNotNone(b)
         token_b = b["delivery_lease"]["token"]
         late = OUT.mark_attempt(rid, "late A failure", lease_token=token_a)
-        self.assertEqual(late["attempts"], 0)
+        # claim 即预增 attempts（崩溃重投也消耗配额）：两次 claim = 2；
+        # 过期租约的 mark_attempt 被 fencing 挡下，不再额外计数。
+        self.assertEqual(late["attempts"], 2)
         self.assertEqual(late["delivery_lease"]["token"], token_b)
         delivered = OUT.mark_delivered(rid, lease_token=token_a)
         self.assertEqual(delivered["state"], OUT.QUEUED)
@@ -326,15 +328,19 @@ class RequestDeliveryConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(OUT.list(topic=name, limit=20)), 1)
 
     def test_corrupt_row_is_quarantined_and_recreated(self):
+        # 状态不可读的坏行 fail-closed：隔离到 rows/quarantine/ 并拒绝
+        # 按新行复活（原状态可能是 delivered，复活=重复投递）；人工
+        # 确认后处理墓碑。旧语义"隔离后自动重建 queued"已废弃。
         topic = "corrupt"
         rid = OUT.delivery_id(topic, "r1", "failed")
         path = self.home / "outbox" / "rows" / f"{rid}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"id": "half', encoding="utf-8")
-        row = OUT.enqueue(topic, outcome="failed", request_id="r1")
-        self.assertEqual(row["id"], rid)
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["id"], rid)
-        self.assertTrue(list(path.parent.glob(f"{rid}.corrupt-*.json")))
+        with self.assertRaises(ValueError):
+            OUT.enqueue(topic, outcome="failed", request_id="r1")
+        self.assertFalse(path.exists())
+        self.assertTrue(list(
+            (path.parent / "quarantine").glob(f"{rid}.corrupt-*.json")))
 
 
 if __name__ == "__main__":

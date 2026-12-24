@@ -21,12 +21,22 @@ tool 行带结果（字节数、退出码、输出首行）。
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
 
-HERMES = Path.home() / ".hermes"
+# 不在 import 时冻结 Path.home()：隔离环境（AGENT_STACK_HOME）下
+# 旧版仍读真 ~/.hermes。__getattr__ 调用时走 runtime.paths；
+# 显式赋值 HERMES 仍优先（测试注入）。
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+
+
+def __getattr__(name: str):
+    if name == "HERMES":
+        return _hermes_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 工具 → 用哪个参数当"对象"，以及怎么描述
 _TOOL_HINT = {
@@ -44,7 +54,7 @@ _TOOL_HINT = {
 
 def profile_dbs(hermes: Path | None = None) -> list[tuple[str, Path]]:
     """所有 profile 的会话库。名字取目录名（worker / life / default …）。"""
-    root = Path(hermes or HERMES) / "profiles"
+    root = Path(hermes or globals().get("HERMES") or _hermes_dir()) / "profiles"
     out: list[tuple[str, Path]] = []
     try:
         for p in sorted(root.iterdir()):
@@ -68,9 +78,20 @@ def _short(path: str, n: int = 86) -> str:
     根本看不出来是哪个文件——**保留尾部**（文件名比前缀重要），前缀一律去掉
     HOME。这不是美化，是让人一眼能判断"它动的是哪个文件"。
     """
-    s = str(path or "")
-    home = str(Path.home())
-    if s.startswith(home + "/"):
+    # Windows 工具参数是反斜杠路径（C:\Users\<名>\...），先与
+    # ops.manager.norm_path 同口径归一化分隔符，否则家前缀剥不掉、
+    # 用户名漏进面板（Windows CI 实测）。
+    s = str(path or "").replace("\\", "/")
+    # 保留裸 Path.home()：这里剥的是真实宿主家前缀做展示脱敏/缩短，
+    # 活动流里的路径来自宿主进程；用 paths.home() 在隔离环境下反而
+    # 剥不掉真家前缀、把用户名漏进面板。
+    home = str(Path.home()).replace("\\", "/").rstrip("/")
+    # Windows 路径大小写不敏感，盘符/用户名大小写可能与 Path.home() 不一致。
+    probe, home_probe = (s.casefold(), home.casefold()) \
+        if os.name == "nt" else (s, home)
+    if probe == home_probe:
+        s = "~"
+    elif probe.startswith(home_probe + "/"):
         s = s[len(home) + 1:]
     # 注意别写 "/builder/worktrees/"：剥掉 HOME 之后这里没有前导斜杠。
     s = s.replace("builder/worktrees/", "…/")

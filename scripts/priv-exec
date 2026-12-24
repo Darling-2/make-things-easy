@@ -37,11 +37,11 @@ MEM_MAX=2147483648     # 2GiB
 # 所以这里守的是可用性，不是仓库完整性。
 PKG_DENY_RE='^(linux-.*|linux$|linux-image.*|linux-headers.*|grub.*|grub2.*|systemd|systemd-sysv|init$|initramfs-tools|libc6|libc-bin|libc6-dev|glibc-.*|sudo|openssh-server|openssh-client|sshd|docker.*|containerd.*|runc|qemu.*|kvm.*|libvirt.*)$'
 PKG_OK_RE='^[a-z0-9][a-z0-9+.-]{1,60}$'
-APT_ROLLBACK=${AGENT_STACK_HOME:-$HOME}/life/apt-rollback.log
+APT_ROLLBACK=${AGENT_STACK_HOME:-${HOME:-/nonexistent}}/life/apt-rollback.log
 
 log() {
   local line
-  line="$(date '+%F %T') [$USER] $*"
+  line="$(date '+%F %T') [${USER:-unknown}] $*"
   logger -t priv-exec "$*" 2>/dev/null || true
   printf '%s\n' "$line" >> "$LOG" 2>/dev/null || true
 }
@@ -107,7 +107,11 @@ case "$cmd" in
   apt-remove)
     [ $# -ge 1 ] || deny "用法：apt-remove <包名> [包名...]"
     for p in "$@"; do
+      # 与 apt-install 同等 denylist：remove 是回滚通道，不是拆系统
+      # 底座的后门（apt-remove sudo libc6 systemd 必须同样被拒）。
       printf '%s' "$p" | grep -Eq "$PKG_OK_RE" || deny "包名不合法：$p"
+      printf '%s' "$p" | grep -Eq "$PKG_DENY_RE" && \
+        deny "这个包会动到系统底座（内核/glibc/init/sudo/ssh/docker），拒绝：$p"
     done
     log "apt-remove $*"
     DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get remove --purge -y "$@"

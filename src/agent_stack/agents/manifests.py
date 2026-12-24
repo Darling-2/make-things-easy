@@ -1,0 +1,216 @@
+"""CLI agent manifest —— 本机 CLI agent 的声明式启动描述（数据，不是代码）。
+
+为什么存在
+----------
+此前 ``type: cli`` 驱动条目没有任何启动信息：声明了 claude 与 codex
+两个驱动，``shell.resolve`` 对两者返回逐字段相同的决定，会话层随即走
+全局唯一的 Hermes/argv 模板——per-Unit CLI 混用是假象，转录里却记着
+各自的 agent 名（违反系统"降级显式标注"的不变量）。
+
+manifest 把"这个 CLI 怎么启动"变成数据：
+
+- 内置清单随仓分发（下表），新 CLI agent 不改核心代码：在
+  ``config/agents.json`` 的驱动条目里写 ``command``/``argv_template``
+  即可，或在 ``config/agents.d/<name>.json`` 丢一份 manifest 文件；
+- 驱动条目字段覆盖内置清单（厂商改了 flag，用户改配置不等发版）；
+- 内置模板标注 ``template_source="builtin-unverified"``：非交互形态
+  按各工具公开的 headless 用法写，但未经真机逐家验证——探测
+  （``registry.probe_cli``）只证明二进制在、版本可读，不证明 flag
+  语义；``agent-stack agents`` 报告如实标注，不伪装已实连。
+
+argv_template 占位变量与 ``core.execution`` 同口径：
+``{prompt} {prompt_file} {model} {provider} {resume} {profile} {tools}``；
+``{"when": "model", "argv": [...]}`` 为条件展开。模板必须含
+``{prompt}``/``{prompt_file}`` 之一，否则校验拒绝（fail-closed，
+不猜提示词怎么传）。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+MANIFEST_SCHEMA = "cli_agent_manifest_v1"
+
+# 内置清单：名字 → manifest。capabilities 是声明值（provenance 标注
+# 来源），不是探测结果；路由只用它做粗筛，探测结果在 registry 里
+# 以 probe 字段单独记录，两者不混。
+BUILTIN: dict[str, dict] = {
+    "claude": {
+        "commands": ["claude"],
+        "argv_template": ["claude", "-p", "{prompt}",
+                          {"when": "model",
+                           "argv": ["--model", "{model}"]}],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "claude", "resume": True,
+    },
+    "codex": {
+        "commands": ["codex"],
+        "argv_template": ["codex", "exec", "--skip-git-repo-check", "{prompt}",
+                          {"when": "model",
+                           "argv": ["-m", "{model}"]}],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "gpt", "resume": True,
+    },
+    "gemini": {
+        "commands": ["gemini"],
+        "argv_template": ["gemini", "-p", "{prompt}",
+                          {"when": "model",
+                           "argv": ["-m", "{model}"]}],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "gemini", "resume": False,
+    },
+    "opencode": {
+        "commands": ["opencode"],
+        "argv_template": ["opencode", "run", "{prompt}",
+                          {"when": "model",
+                           "argv": ["-m", "{model}"]}],
+        "capabilities": ["code", "write", "tools"],
+        "family": "", "resume": True,
+    },
+    "aider": {
+        "commands": ["aider"],
+        "argv_template": ["aider", "--yes-always",
+                          "--message", "{prompt}",
+                          {"when": "model",
+                           "argv": ["--model", "{model}"]}],
+        "capabilities": ["code", "write"],
+        "family": "", "resume": False,
+    },
+    "goose": {
+        "commands": ["goose"],
+        "argv_template": ["goose", "run", "-t", "{prompt}"],
+        "capabilities": ["code", "write", "tools"],
+        "family": "", "resume": False,
+    },
+    "crush": {
+        "commands": ["crush"],
+        "argv_template": ["crush", "run", "{prompt}"],
+        "capabilities": ["code", "write", "tools"],
+        "family": "", "resume": False,
+    },
+    "qwen": {
+        "commands": ["qwen"],
+        "argv_template": ["qwen", "-p", "{prompt}",
+                          {"when": "model",
+                           "argv": ["-m", "{model}"]}],
+        "capabilities": ["code", "write", "tools"],
+        "family": "qwen", "resume": False,
+    },
+    "kimi": {
+        "commands": ["kimi"],
+        "argv_template": ["kimi", "--print", "-p", "{prompt}"],
+        "capabilities": ["code", "write", "tools"],
+        "family": "kimi", "resume": False,
+    },
+    # hermes 是原生路径（模型层/租约/profile 语义齐全），manifest 只
+    # 登记身份与能力，不给 argv_template：会话层见 native=True 走
+    # 原有 Hermes 形状，行为逐字节不变。
+    "hermes": {
+        "commands": ["hermes"],
+        "argv_template": [],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "", "resume": True, "native": True,
+    },
+}
+
+
+class ManifestError(ValueError):
+    """manifest 声明非法：点名拒绝，不猜、不静默丢字段。"""
+
+
+def _validate(name: str, m: dict) -> dict:
+    tmpl = m.get("argv_template") or []
+    if not isinstance(tmpl, list) or not all(
+            isinstance(e, (str, dict)) for e in tmpl):
+        raise ManifestError(
+            f"agent {name!r} 的 argv_template 必须是字符串/条件对象数组")
+    if tmpl and not m.get("native"):
+        flat = json.dumps(tmpl)
+        if "{prompt}" not in flat and "{prompt_file}" not in flat:
+            raise ManifestError(
+                f"agent {name!r} 的 argv_template 缺 {{prompt}} 占位符："
+                "拒绝猜提示词传递方式")
+    env = m.get("env") or {}
+    if not isinstance(env, dict):
+        raise ManifestError(f"agent {name!r} 的 env 必须是对象")
+    return m
+
+
+def _user_manifests(root: Path | None = None) -> dict[str, dict]:
+    """config/agents.d/*.json 用户 manifest（文件名即 agent 名）。
+
+    坏文件点名报错而不是静默跳过——用户写了 manifest 却不生效，
+    比报错更糟。目录不存在 = 没声明，返回 {}。
+    """
+    base = root or Path(__file__).resolve().parents[3]
+    d = base / "config" / "agents.d"
+    out: dict[str, dict] = {}
+    if not d.is_dir():
+        return out
+    for p in sorted(d.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ManifestError(
+                f"manifest 文件 {p.name} 解析失败：{exc}") from exc
+        if not isinstance(data, dict):
+            raise ManifestError(f"manifest 文件 {p.name} 必须是 JSON 对象")
+        out[p.stem] = data
+    return out
+
+
+def manifest_for(name: str, opts: dict | None = None,
+                 *, root: Path | None = None) -> dict | None:
+    """名字 + 驱动条目 → 合并后的 manifest；未知且无声明返回 None。
+
+    优先级：驱动条目字段 > config/agents.d/<name>.json > 内置清单。
+    条目里 ``command`` 是 ``commands[0]`` 的简写；``argv_template``
+    整体替换不拼接（拼接会产生没人声明过的命令形状）。
+    """
+    key = str(name or "").strip().lower()
+    if not key:
+        return None
+    merged: dict = {}
+    source = ""
+    if key in BUILTIN:
+        merged.update(BUILTIN[key])
+        source = "builtin-unverified"
+    user = _user_manifests(root).get(key)
+    if user:
+        merged.update(user)
+        source = "user-manifest"
+    opts = dict(opts or {})
+    declared = {k: opts[k] for k in
+                ("argv_template", "env", "capabilities", "family",
+                 "resume", "session_id_regex", "version_cmd", "native")
+                if k in opts}
+    if opts.get("command"):
+        declared["commands"] = [str(opts["command"])]
+    if declared:
+        merged.update(declared)
+        source = "configured" if source != "user-manifest" else source
+        # 只覆盖 command 没覆盖模板时，模板头同步换成新命令——
+        # 否则可用性查的是新二进制、实际启动的还是旧名字。
+        if opts.get("command") and "argv_template" not in opts:
+            tmpl = list(merged.get("argv_template") or [])
+            if tmpl and isinstance(tmpl[0], str):
+                tmpl[0] = str(opts["command"])
+                merged["argv_template"] = tmpl
+    if not merged:
+        return None
+    merged.setdefault("commands", [key])
+    merged.setdefault("argv_template", [])
+    merged.setdefault("capabilities", [])
+    merged.setdefault("env", {})
+    merged["name"] = key
+    merged["schema"] = MANIFEST_SCHEMA
+    merged["template_source"] = source or "configured"
+    return _validate(key, merged)
+
+
+def known_names(root: Path | None = None) -> list[str]:
+    return sorted(set(BUILTIN) | set(_user_manifests(root)))
+
+
+__all__ = ["BUILTIN", "MANIFEST_SCHEMA", "ManifestError",
+           "known_names", "manifest_for"]

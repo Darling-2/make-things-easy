@@ -52,7 +52,9 @@ from agent_stack.ports import process as PPROC  # 跨平台判活/终止/磁盘
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
 from agent_stack.ops import engine as EN  # 该看着哪个推进器（唯一事实源）
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 LIFE = HOME / "life"
 EVENTS = LIFE / "events"
@@ -190,17 +192,144 @@ def _pid_alive(pid: int) -> bool:
     return PPROC.alive(pid)
 
 
-def heartbeat_age() -> float:
+def read_heartbeat() -> dict:
     try:
         d = json.loads(HEARTBEAT.read_text(encoding="utf-8"))
-        return time.time() - float(d.get("ts") or 0)
+        return d if isinstance(d, dict) else {}
     except Exception:  # noqa: BLE001  # noqa: swallow（没有心跳文件 = 从未跑过）
+        return {}
+
+
+def heartbeat_age() -> float:
+    d = read_heartbeat()
+    if not d:
         return float("inf")
+    # 单调钟优先：墙钟跳变（NTP 校时/手动改时）时 ts 差会误报
+    # "心跳停了几小时"或负龄永不判死；mono 同机跨进程可比。
+    mono = d.get("mono")
+    if isinstance(mono, (int, float)) and mono > 0:
+        age = time.monotonic() - float(mono)
+        if age >= 0:
+            return age
+    try:
+        return time.time() - float(d.get("ts") or 0)
+    except (TypeError, ValueError):  # noqa: swallow（ts 坏了按没心跳处理）
+        return float("inf")
+
+
+#: 这些 stage 是"主动不接活"，progress 不动是预期行为，不判卡死。
+_PROGRESS_EXEMPT_STAGES = frozenset({"halted", "stopping"})
+
+
+def heartbeat_verdict(hb: dict, *, now_mono: float, now_wall: float,
+                      stuck_s: float, watch: dict) -> dict:
+    """判推进器是否卡死。纯函数（watch 是跨拍观察状态，由调用方持有）。
+
+    三条判据，任一成立即 stuck：
+    1. 心跳本身停了（mono 龄 > stuck_s）：后台线程/进程死了但 pid 还在；
+    2. progress 停滞 > stuck_s：心跳新鲜但主循环没进展（死锁）——
+       旧判据看不见这一类，后台线程会一直替死锁的主循环报平安；
+    3. 旧格式心跳（无 progress）：降级旧判据（只看心跳龄），
+       verdict 里 `legacy=True` 明示，不假装有进度证据。
+
+    progress 停滞时长优先用心跳里的 `progress_mono`（单调钟，
+    supervisor 重启也不丢）；它不可用（缺失/比 now 还大=重启过/
+    异机文件）时退到 watch 观察：同 (pid, boot_id, progress)
+    连续观察的时长。stage=halted/stopping 豁免 progress 判据。
+    """
+    out = {"stuck": False, "reason": "", "legacy": False,
+           "progress": None, "stall_s": None, "beat_age_s": None,
+           "stage": str(hb.get("stage") or "")}
+    if not hb:
+        out["legacy"] = True
+        out["reason"] = "no-heartbeat"
+        return out
+    mono = hb.get("mono")
+    # 单调钟是开机秒数：刚开机时 mono 可以接近 0，>0 守卫会把合法的
+    # 早期心跳当坏数据；负数才是坏数据（或异机/重启前的残留文件）。
+    if isinstance(mono, (int, float)) and 0 <= float(mono) <= now_mono:
+        beat_age = now_mono - float(mono)
+    else:
+        try:
+            beat_age = now_wall - float(hb.get("ts") or 0)
+        except (TypeError, ValueError):
+            beat_age = float("inf")
+    out["beat_age_s"] = round(beat_age, 1) if beat_age != float("inf") else None
+    if beat_age > stuck_s:
+        out.update(stuck=True, reason="heartbeat-stopped")
+        return out
+    progress = hb.get("progress")
+    if not isinstance(progress, (int, float)):
+        out["legacy"] = True
+        out["reason"] = "legacy-heartbeat"
+        return out
+    out["progress"] = int(progress)
+    if out["stage"] in _PROGRESS_EXEMPT_STAGES:
+        watch.clear()
+        out["reason"] = f"stage-exempt:{out['stage']}"
+        return out
+    pmono = hb.get("progress_mono")
+    if isinstance(pmono, (int, float)) and 0 <= float(pmono) <= now_mono:
+        stall = now_mono - float(pmono)
+    else:
+        key = (hb.get("pid"), hb.get("boot_id"), int(progress))
+        if watch.get("key") != key:
+            watch.clear()
+            watch.update(key=key, since_mono=now_mono)
+        stall = now_mono - float(watch.get("since_mono") or now_mono)
+    out["stall_s"] = round(stall, 1)
+    if stall > stuck_s:
+        out.update(stuck=True, reason="progress-stalled")
+    return out
 
 
 def disk_free_mb() -> int:
     free = PPROC.disk_free_mb(HOME)
     return -1 if free is None else free
+
+
+#: 磁盘低水位旗：supervisor 写、intake 磁盘闸与状态页读。低水位时
+#: 新受理被 intake 按数据根可用空间拒绝（真闸在 intake），此旗是
+#: 给自治/运维的显式信号——"暂停开新活"不能只活在 supervisor 日志里。
+DISK_LOW_FLAG = LIFE / "DISK-LOW"
+
+
+def _disk_low_flag(low: bool, free_mb: int) -> None:
+    try:
+        if low:
+            LIFE.mkdir(parents=True, exist_ok=True)
+            DISK_LOW_FLAG.write_text(json.dumps(
+                {"at": now(), "free_mb": free_mb,
+                 "floor_mb": DISK_FLOOR_MB}, ensure_ascii=False),
+                encoding="utf-8")
+        elif DISK_LOW_FLAG.exists():
+            DISK_LOW_FLAG.unlink()
+            log("磁盘水位恢复，撤下 DISK-LOW 旗", free_mb=free_mb)
+    except OSError:  # noqa: swallow（旗写不下不拖垮监督；intake 闸独立生效）
+        pass
+
+
+def _rotate_ledgers(state: dict) -> None:
+    """events.jsonl 与 supervisor 自己的日志按大小轮转（保留 N 代）。
+
+    attempts.jsonl 在 append 时自轮转（attempt_ledger 持锁轮转），
+    这里不扫 topics——空闲 topic 的账不增长，不需要监督者代劳。
+    obslog 路径只读引用其 event_file() 口径，不改 obslog 本身。
+    """
+    try:
+        from agent_stack.ops import ledger_rotate as ROT
+        from agent_stack.ports import obslog as OBS
+        targets = [LOG]
+        event_path = OBS.event_file()
+        if event_path is not None:
+            targets.append(event_path)
+        rotated = [str(p) for p in targets if ROT.rotate_if_big(p)]
+        if rotated:
+            log("账本轮转完成", files=rotated)
+            state["actions"].append({"at": now(), "do": "ledger-rotate",
+                                     "files": rotated})
+    except Exception as exc:  # noqa: BLE001  # 轮转失败下一小时重试，不拖垮监督
+        log(f"账本轮转失败（下轮重试）：{type(exc).__name__}: {exc}")
 
 
 def queue_health() -> dict:
@@ -345,6 +474,9 @@ def main() -> int:
     next_probe = time.time() + 5
     next_rearm = 0.0
     next_queue_check = 0.0
+    next_trigger_pump = 0.0
+    next_rotate = 0.0
+    beat_watch: dict = {}
     gw_fail = 0
 
     while not stop["flag"]:
@@ -397,30 +529,51 @@ def main() -> int:
                     gw.arm()
                     _rearm(poller, gw)
 
-            # ── 2. 心跳：进程活着但没进展（systemd 看不见）──
-            age = heartbeat_age()
-            state["last_beat_age"] = round(age, 1) if age != float("inf") else -1
+            # ── 2. 心跳+进度：进程活着但没进展（systemd 看不见）──
             # age 可能是 inf（没有心跳文件 = 从未跑过，例如刚部署/刚清过状态）。
             # 直接 `int(age)` 会抛 OverflowError，把整个监督循环打断——
             # 实测 2026-11-01 19:17 部署后每轮都炸一次，日志刷屏但系统看起来"正常"。
-            if age != float("inf") and age > STUCK_S and cond.pid and _pid_alive(cond.pid):
-                log(f"心跳已停 {int(age)}s（阈值 {STUCK_S}s）→ 判定卡死，发 SIGTERM",
-                    pid=cond.pid)
+            age = heartbeat_age()
+            state["last_beat_age"] = round(age, 1) if age != float("inf") else -1
+            verdict = heartbeat_verdict(
+                read_heartbeat(), now_mono=time.monotonic(),
+                now_wall=time.time(), stuck_s=STUCK_S, watch=beat_watch)
+            state["heartbeat"] = verdict
+            if verdict["stuck"] and cond.pid and _pid_alive(cond.pid):
+                if verdict["reason"] == "progress-stalled":
+                    log(f"心跳新鲜但主循环 progress={verdict['progress']} "
+                        f"已停滞 {int(verdict['stall_s'] or 0)}s"
+                        f"（阈值 {STUCK_S}s，stage={verdict['stage']}）"
+                        "→ 判定死锁，发 SIGTERM", pid=cond.pid)
+                else:
+                    log(f"心跳已停 {int(age)}s（阈值 {STUCK_S}s）"
+                        "→ 判定卡死，发 SIGTERM", pid=cond.pid)
                 if limiter.allow("kill-stuck"):
                     try:
                         if not PPROC.terminate(cond.pid, force=False):
                             log(f"进程 {cond.pid} 已不在")
                     except OSError as exc:
                         log(f"SIGTERM 失败：{exc}")
-                    state["actions"].append({"at": now(), "do": "kill-stuck"})
+                    state["actions"].append(
+                        {"at": now(), "do": "kill-stuck",
+                         "reason": verdict["reason"]})
 
             # ── 3. 磁盘水位（长时间运行最常见的静默死法）──
             free = disk_free_mb()
             state["disk_free_mb"] = free
-            if 0 <= free < DISK_FLOOR_MB and limiter.allow("disk-gc"):
-                log(f"磁盘只剩 {free}MB（阈值 {DISK_FLOOR_MB}MB）→ 清队列 + 记事件")
+            disk_low = 0 <= free < DISK_FLOOR_MB
+            state["disk_low"] = disk_low
+            _disk_low_flag(disk_low, free)
+            if disk_low and limiter.allow("disk-gc"):
+                log(f"磁盘只剩 {free}MB（阈值 {DISK_FLOOR_MB}MB）→ 清队列 + 记事件；"
+                    "新受理已被 intake 磁盘闸拒绝，自治新活暂停（DISK-LOW 旗）")
                 sh([sys.executable, str(STACK / "scripts" / "queue-gc.py")], 120)
                 state["actions"].append({"at": now(), "do": "disk-gc", "free_mb": free})
+            # 账本轮转：events/supervisor 日志按大小轮转（attempts 在
+            # append 时自轮转）。每小时查一次足够，stat 代价可忽略。
+            if time.time() >= next_rotate:
+                next_rotate = time.time() + 3600
+                _rotate_ledgers(state)
 
             # ── 3.5 队列与桥：事件驱动的入口不能死 ──
             q = queue_health()
@@ -451,6 +604,26 @@ def main() -> int:
                     sh(["systemctl", "--user", "restart", "agent-bridge.path"], 30)
                     state["actions"].append({"at": now(),
                                              "do": "restart-bridge-path-silent"})
+
+            # ── 3.6 触发源巡检：定时到期 + 文件投递扫描 ──
+            # 无 config/triggers.json 时 pump_once 直接返回空汇总，
+            # 不建状态文件、不碰 intake，默认部署行为不变。
+            if time.time() >= next_trigger_pump:
+                next_trigger_pump = time.time() + 60
+                try:
+                    from agent_stack.gateways.external import trigger_pump
+                    summary = trigger_pump.pump_once()
+                    acted = [r for r in summary["dispatched"] if r.get("ok")]
+                    if acted or summary["errors"]:
+                        log("触发源巡检", dispatched=len(acted),
+                            errors=summary["errors"])
+                        state["triggers"] = {
+                            "at": summary["at"],
+                            "dispatched": len(acted),
+                            "errors": summary["errors"]}
+                except Exception as exc:  # noqa: BLE001
+                    # 配置坏了要喊出来，但不能拖死监督循环。
+                    log(f"触发源巡检失败（已忽略）：{type(exc).__name__}: {exc}")
 
             # ── 4. 网关可达性（唯一的时间驱动，且自适应退避）──
             if time.time() >= next_probe:

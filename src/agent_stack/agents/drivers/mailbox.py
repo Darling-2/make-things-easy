@@ -26,6 +26,7 @@ from pathlib import Path
 
 from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
 from agent_stack.runtime import shutdown as SHUTDOWN
+from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_json
 
 PROTOCOL = "agent-stack/mailbox@1"
@@ -43,7 +44,7 @@ def default_root() -> Path:
     env = str(os.environ.get("AGENT_STACK_MAILBOX") or "").strip()
     if env:
         return _expand(env)
-    return _expand(Path.home() / "agent-stack-mailbox")
+    return _expand(_home() / "agent-stack-mailbox")
 
 
 def resolve_root(root: str | Path | None = None) -> Path:

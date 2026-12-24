@@ -17,11 +17,14 @@ profile"是同一个坑。新增 profile 之后也要重跑一次本脚本。
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
-STACK = Path(__file__).resolve().parent.parent
-HERMES = Path.home() / ".hermes"
+STACK = Path(os.environ.get("AGENT_STACK_ROOT")
+             or Path(__file__).resolve().parent.parent).expanduser()
+HERMES = Path(os.environ.get("AGENT_STACK_HOME")
+              or Path.home()).expanduser() / ".hermes"
 
 # 规则文件是**可插拔**的：config/soul-*.md，一个文件一条规则。
 # 原来写死一个 `soul-reuse-rule.md`，想加第二条规则就得改代码——

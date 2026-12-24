@@ -54,7 +54,8 @@ import sys
 from pathlib import Path
 import os
 
-HERMES = Path.home() / ".hermes"
+HERMES = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
+          / ".hermes")
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 TARGETS = ["life", "worker", "manager"]
 

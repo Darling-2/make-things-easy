@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from agent_stack.core.hash import sha256_file
+from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_text, read_json, read_json_object
 from agent_stack.store.topic import TopicStore
 from agent_stack.flow.unit_acceptance import acceptance_strength
@@ -62,8 +63,7 @@ _TEXT_SUFFIX = {
 def root() -> Path:
     """交付物根。AGENT_STACK_DELIVERABLES 供测试/多 home 隔离。"""
     return Path(os.environ.get("AGENT_STACK_DELIVERABLES")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "deliverables"))
+                or (_home() / "deliverables"))
 
 
 def delivery_dir(topic: str) -> Path:
@@ -113,8 +113,8 @@ def _read_text(path: Path, limit: int = 0) -> str:
 def _git_head(ws_dir: Path) -> str:
     """产物真身的 commit。读不到写空串——不猜一个哈希。"""
     try:
-        from agent_stack.ports import exec as PEXEC
-        r = PEXEC.run(["git", "-C", str(ws_dir), "rev-parse", "HEAD"],
+        from agent_stack.ports import gitcmd as GITCMD
+        r = GITCMD.run(["rev-parse", "HEAD"], cwd=str(ws_dir),
                       capture_output=True, text=True, timeout=10)
         return (r.out or "").strip() if r.rc == 0 else ""
     except Exception:  # noqa: BLE001  # noqa: swallow（git 不在/仓库坏：留空）

@@ -95,12 +95,15 @@ def _run(cmd: str, workspace: Path, timeout: int = 120, *,
 
 
 def _approved_outbox(topic_dir: Path, workstream: str, action: dict) -> dict:
-    from agent_stack.store.outbox import action_digest
+    from agent_stack.contracts import serde as SERDE
+    from agent_stack.store.outbox import OUTBOX_RECORD, action_digest
     want = action_digest(action)
     for p in sorted((topic_dir / "outbox").glob("*.json")):
         try:
-            row = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # noqa: swallow（审批包读不到/坏 JSON：跳过这一份，不影响其余包）
+            row = SERDE.check_record(
+                OUTBOX_RECORD,
+                json.loads(p.read_text(encoding="utf-8")), where=str(p))
+        except (OSError, ValueError):  # noqa: swallow（审批包读不到/坏 JSON/坏信封：跳过这一份不放行，不影响其余包）
             continue
         if str(row.get("workstream") or "") != workstream:
             continue

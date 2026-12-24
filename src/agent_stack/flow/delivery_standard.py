@@ -241,9 +241,103 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
         checks.append(_check("verification", "存在可复现的验收信号（运行级）",
                              verify_ok, detail))
 
+    checks.append(_final_verify_check(store, topic, root_id, brief))
+
     tree_ok, tree_detail = _tree_check(store, topic, root_id)
     checks.append(_check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail))
     return checks
+
+
+def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
+    """干净快照复验检查项：只读 final_verify.json，不在此跑命令。
+
+    F1 在评分前由控制面跑 flow.final_verify 并落盘；本函数把结果
+    翻译成评分卡行。语义：
+    · 无记录 → 判不了（applicable=False），不冒充通过；
+    · 产物失败 / censored → 必需项未过；
+    · 纯环境失败 → 判不了（infra 由 F1 走 STAY，不烧轮次）；
+    · 构建类零判据 → 必需项未过（pass 通道堵死）；
+    · 非构建类零判据 → 判不了（rubric 验收）。
+    """
+    from agent_stack.flow import final_verify as FV
+    result = FV.load_final_verify(store, topic)
+    title = "干净快照复验（最终形态重跑 verify + holdout）"
+    if not result or str(result.get("root_id") or "") not in ("", root_id):
+        return _check("final_verify", title, False,
+                      "尚无干净快照复验记录（判不了，不当作已通过）",
+                      required=True, applicable=False)
+    rows = [r for r in (result.get("commands") or []) if isinstance(r, dict)]
+    detail = str(result.get("detail") or "")
+    if not rows:
+        if result.get("build_like"):
+            return _check("final_verify", title, False,
+                          detail or "构建类树零 verify/holdout 判据")
+        return _check("final_verify", title, False,
+                      detail or "无可执行判据（rubric 类）",
+                      required=True, applicable=False)
+    failed = FV.failures(result)
+    if failed:
+        units = sorted({str(r.get("unit") or "holdout") for r in failed})
+        return _check("final_verify", title, False,
+                      f"{detail}；失败归属：{'、'.join(units[:4])}")
+    if result.get("censored"):
+        return _check("final_verify", title, False,
+                      detail or "复验超时被截断（censored，不标 pass）")
+    if result.get("env_failure"):
+        return _check("final_verify", title, False,
+                      detail or "判据环境不可执行（infra，判不了）",
+                      required=True, applicable=False)
+    return _check("final_verify", title, bool(result.get("ok")), detail)
+
+
+PARTIAL_SCHEMA = "partial_delivery_v1"
+PARTIAL_DISPOSITIONS = ("degraded", "pruned", "replaced_by")
+
+
+def partial_dispositions(store, topic: str, units) -> dict:
+    """收集各节点 partial_delivery.json 的结构化降级处置。
+
+    返回 {failed_unit_id: entry}，只收合法处置：degraded/pruned
+    必须列未满足验收清单；replaced_by 必须指向已完成替代者。
+    无记录/处置为空/清单为空 = 未处置，父级不得带病完成。
+    """
+    by_id = {u.unit_id: u for u in units}
+    out: dict[str, dict] = {}
+    nodes = store.dir(topic) / "nodes"
+    try:
+        paths = sorted(nodes.glob("*/partial_delivery.json"))
+    except OSError:  # noqa: swallow（无节点目录=无降级记录）
+        paths = []
+    for path in paths:
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（坏记录跳过不算合法处置，失败分支仍被硬拦）
+            continue
+        if not isinstance(rec, dict):
+            continue
+        for entry in rec.get("failed") or []:
+            if not isinstance(entry, dict):
+                continue
+            uid = str(entry.get("unit_id") or "")
+            disp = str(entry.get("disposition")
+                       or rec.get("disposition") or "").strip()
+            unmet = [str(x).strip() for x in
+                     (entry.get("unmet_acceptance") or [])
+                     if str(x).strip()]
+            if not uid or disp not in PARTIAL_DISPOSITIONS:
+                continue
+            if disp in ("degraded", "pruned") and not unmet:
+                continue
+            if disp == "replaced_by":
+                repl = by_id.get(str(entry.get("replaced_by") or ""))
+                if repl is None or repl.phase != "COMPLETED":
+                    continue
+            out[uid] = {"disposition": disp, "unmet_acceptance": unmet,
+                        "replaced_by": str(entry.get("replaced_by") or ""),
+                        "parent_id": str(rec.get("parent_id")
+                                         or path.parent.name)}
+    return out
+
 
 
 def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str]:
@@ -258,8 +352,12 @@ def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str]:
     active = [u for u in units
               if u.control_state != "retired" and not str(u.superseded_by or "")]
     failed = [u.unit_id for u in active if u.phase == "FAILED"]
-    if failed:
-        return False, "存在失败 Unit：" + "、".join(failed[:4])
+    dispositions = partial_dispositions(store, topic, units)
+    uncovered = [x for x in failed if x not in dispositions]
+    if uncovered:
+        return False, ("存在未处置失败 Unit（须结构化降级记录 "
+                       "degraded/pruned/replaced_by + 未满足验收清单）："
+                       + "、".join(uncovered[:4]))
     if root is not None and root.children_ids:
         by_id = {u.unit_id: u for u in units}
         unfinished = []
@@ -270,9 +368,15 @@ def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str]:
             elif (child.control_state != "retired"
                   and not str(child.superseded_by or "")
                   and child.phase != "COMPLETED"):
-                unfinished.append(f"{cid}({child.phase})")
+                if cid not in dispositions:
+                    unfinished.append(f"{cid}({child.phase})")
         if unfinished:
             return False, "根子 Unit 未全部完成：" + "、".join(unfinished[:4])
+    if failed:
+        kinds = sorted({dispositions[x]["disposition"] for x in failed})
+        return True, (f"降级交付：{len(failed)} 个失败 Unit 已结构化处置"
+                      f"（{'/'.join(kinds)}），未满足验收见 "
+                      "partial_delivery.json")
     return True, f"{len(active)} 个活跃 Unit 均无失败终态"
 
 
@@ -305,9 +409,12 @@ def evaluate(store, topic: str, *, unit_id: str = "") -> dict:
     failures = [c["id"] for c in counted if not c["ok"]]
     passed = len(counted) - len(failures)
     score = int(round(100 * passed / len(counted))) if counted else None
-    status = "needs_work" if failures else "ready"
+    degraded = any("降级交付" in str(c.get("detail") or "")
+                   for c in checks if c.get("id") == "tree")
+    status = "needs_work" if failures else (
+        "degraded" if degraded else "ready")
     return {**base, "status": status, "score": score, "checks": checks,
-            "failures": failures,
+            "failures": failures, "degraded": degraded,
             "summary": _scorecard_summary(status, score, failures)}
 
 
@@ -316,6 +423,8 @@ def _scorecard_summary(status: str, score, failures: list[str]) -> str:
         return "未评估：没有聚合证据"
     if status == "ready":
         return f"交付标准全部通过（{score} 分）"
+    if status == "degraded":
+        return f"降级交付（{score} 分）：失败分支已结构化处置，未满足验收已清单化"
     return f"交付标准未达标（{score} 分）：{', '.join(failures[:6])}"
 
 
@@ -553,5 +662,6 @@ __all__ = [
     "SECTION_ALIASES", "SECTION_LABELS", "parse_sections", "evaluate",
     "scorecard_prompt_text", "save_scorecard", "load_scorecard",
     "limitations_from_report", "result_card", "render_result_md",
-    "render_result_from_store",
+    "render_result_from_store", "partial_dispositions",
+    "PARTIAL_SCHEMA", "PARTIAL_DISPOSITIONS",
 ]

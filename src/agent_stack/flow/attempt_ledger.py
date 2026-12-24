@@ -3,39 +3,131 @@
 事件账回答“发生了什么”，attempt ledger 回答“哪种工作方式在什么任务上
 以什么成本成功”。记录 append-only、字段有界；写失败不阻断交付，但返回
 False 供调用方留痕。checker confidence 在此只记录，不拦截。
+
+每行带身份与时间：`attempt_id`（调用方给或生成 uuid）、
+`idempotency_key`（缺省 = attempt_id；同 key 重复 append 不双计，
+重试/重放不会把校准样本灌水）、`ts_utc`（ISO 带时区，记账时刻 =
+attempt 结束时刻；调用方有真实开始时刻可给 `started_ts_utc`）。
+旧行没有这些字段：读取时标注 `_legacy_missing`，不伪造时间/身份，
+且同 key 的历史重复行在读取时去重（保留首行）。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = "attempt_ledger_v1"
 _FIELDS = (
+    "ts",
     "arm", "unit_id", "parent_id", "task_id", "kind", "phase", "gate",
     "model", "model_family", "difficulty", "fresh_session", "shape",
     "execution_mode", "calls", "tokens_in", "tokens_out", "wall_s",
     "tool_calls", "verify_ok", "verdict", "confidence",
     "evidence_coverage", "defect_fingerprint", "adopted", "rework",
     "budget_share", "degradation", "outcome",
+    # 预测 vs 实际对账行（record_kind=reconciliation）：与普通
+    # attempt 行同账本、字段有界标量，汇总时排除防双计。
+    "record_kind", "epoch", "candidate_hash", "children_count",
+    "predicted_net", "predicted_score", "predicted_tokens",
+    "predicted_calls", "actual_tokens", "rework_rounds",
+    "tokens_per_success", "estimate_ratio",
 )
 
 
 def _bounded(value):
     if isinstance(value, str):
         return value[:500]
-    if isinstance(value, (int, float, bool)) or value is None:
+    if isinstance(value, float):
+        # NaN/Infinity 不是合法 JSON 数：写进去账本就成了只有
+        # Python 能读的方言，校准统计也会被 NaN 污染。未知写 None。
+        return value if math.isfinite(value) else None
+    if isinstance(value, (int, bool)) or value is None:
         return value
     return str(value)[:500]
 
 
-def append_attempt(topic_dir: Path | str, row: dict) -> bool:
+_EXTRA_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _ledger_lines(path: Path) -> list[str]:
+    """全部代（旧→新）的行。轮转后旧样本仍在 `.1`…`.N`，
+    幂等判定与校准读取都必须跨代合并，否则轮转一次就双计/丢样本。
+    """
+    from agent_stack.ops import ledger_rotate as ROT
+    lines: list[str] = []
+    for gen in ROT.generations(path):
+        try:
+            lines.extend(gen.read_text(encoding="utf-8").splitlines())
+        except OSError:  # noqa: swallow（某一代读不了跳过该代，其余照常）
+            continue
+    return lines
+
+
+def _existing_keys(path: Path) -> dict[str, dict]:
+    """账里已有的幂等键 → 首行。坏行跳过（与 read_attempts 同口径）。"""
+    out: dict[str, dict] = {}
+    for line in _ledger_lines(path):
+        try:
+            row = json.loads(line)
+        except ValueError:  # noqa: swallow（坏行解析不了就不占幂等键，其余行照常去重）
+            continue
+        if not isinstance(row, dict):
+            continue
+        for key in (row.get("idempotency_key"), row.get("attempt_id")):
+            if key and str(key) not in out:
+                out[str(key)] = row
+    return out
+
+
+def append_attempt_record(topic_dir: Path | str,
+                          row: dict) -> tuple[bool, dict]:
+    """append 一条 attempt，返回 (是否落账, 账面行)。
+
+    幂等：row 带 `idempotency_key`（或 `attempt_id`）且账里已有同键
+    时不重复写，返回 (True, 已有行)——重试调用方拿到的是同一条
+    事实，校准样本不双计。写失败返回 (False, {})，不阻断交付。
+    """
     try:
         topic = Path(topic_dir)
         topic.mkdir(parents=True, exist_ok=True)
         clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
+        # 未知标量字段有界保留：新校准维度先落账、后接消费者，
+        # 不能因为白名单没更新就静默丢数据。spec 只存哈希（见下），
+        # schema/spec_sha256 是账本自己的键，不许调用方冒充。
+        extra = 0
+        for key, value in row.items():
+            if extra >= 16:
+                break
+            if key in _FIELDS or key in ("spec", "schema", "spec_sha256"):
+                continue
+            if not isinstance(key, str) or not _EXTRA_KEY.match(key):
+                continue
+            if isinstance(value, (dict, list, tuple, set)):
+                continue
+            clean[key] = _bounded(value)
+            extra += 1
+        # 时间戳是校准做"调阈前/后"窗口对比的前提；旧行没有 ts
+        # 按基线处理，不伪造。
+        clean.setdefault("ts", int(time.time()))
         clean["schema"] = SCHEMA
+        attempt_id = str(row.get("attempt_id") or uuid.uuid4())
+        clean["attempt_id"] = attempt_id[:200]
+        clean["idempotency_key"] = str(
+            row.get("idempotency_key") or attempt_id)[:200]
+        clean["ts_utc"] = str(row.get("ts_utc") or _now_utc())[:64]
+        if row.get("started_ts_utc"):
+            clean["started_ts_utc"] = str(row["started_ts_utc"])[:64]
         spec = row.get("spec")
         if spec is not None:
             material = json.dumps(spec, ensure_ascii=False, sort_keys=True,
@@ -47,6 +139,78 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
         with open(lock, "a+") as lock_fh:
             FILELOCK.lock(lock_fh)
             try:
+                # 轮转与 append 同临界区：超过上限先 rename 旧代，
+                # 新行写进新文件，正在写的行不丢（见 ops.ledger_rotate）。
+                from agent_stack.ops import ledger_rotate as ROT
+                ROT.rotate_if_big(path, already_locked=True)
+                existing = _existing_keys(path)
+                hit = (existing.get(clean["idempotency_key"])
+                       or existing.get(clean["attempt_id"]))
+                if hit is not None:
+                    return True, hit
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(clean, ensure_ascii=False,
+                                        sort_keys=True) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                FILELOCK.unlock(lock_fh)
+        return True, clean
+    except OSError:  # noqa: swallow（账本是观测面，写失败返回 False 不阻断交付）
+        return False, {}
+
+
+def append_attempt(topic_dir: Path | str, row: dict) -> bool:
+    ok, _record = append_attempt_record(topic_dir, row)
+    return ok
+
+
+def append_reconciliation(topic_dir: Path | str, row: dict) -> bool:
+    """对账行防重复：同 unit_id+epoch 只记一行（终态/F1 重入幂等）。
+
+    检查与追加在同一文件锁内完成，避免并发双记。返回 True=已记
+    （含此前已记），False=写失败。
+    """
+    try:
+        topic = Path(topic_dir)
+        topic.mkdir(parents=True, exist_ok=True)
+        path = topic / "attempts.jsonl"
+        from agent_stack.ports import filelock as FILELOCK
+        lock = path.with_suffix(path.suffix + ".lock")
+        with open(lock, "a+") as lock_fh:
+            FILELOCK.lock(lock_fh)
+            try:
+                # 跨代查对账行：轮转后旧代里的对账行仍算已记，
+                # 否则轮转一次同 unit+epoch 就双记（与 attempt 幂等同口径）。
+                lines = _ledger_lines(path)
+                for line in lines:
+                    try:
+                        old = json.loads(line)
+                    except ValueError:  # noqa: swallow（坏行跳过继续查其余对账行，防重复不因坏行失效）
+                        continue
+                    if (isinstance(old, dict)
+                            and old.get("record_kind") == "reconciliation"
+                            and str(old.get("unit_id") or "")
+                            == str(row.get("unit_id") or "")
+                            and int(old.get("epoch") or 0)
+                            == int(row.get("epoch") or 0)):
+                        return True
+                clean = {k: _bounded(row.get(k)) for k in _FIELDS
+                         if k in row}
+                clean.setdefault("ts", int(time.time()))
+                clean["schema"] = SCHEMA
+                clean["record_kind"] = "reconciliation"
+                # 身份/时间与 attempt 行同口径：确定性幂等键 =
+                # unit+epoch（对账的天然唯一键），读取去重与
+                # _legacy_missing 判定不再把新对账行误标旧行。
+                key = (f"reconciliation:{row.get('unit_id') or ''}"
+                       f":{int(row.get('epoch') or 0)}")
+                clean["attempt_id"] = key[:200]
+                clean["idempotency_key"] = key[:200]
+                clean["ts_utc"] = str(row.get("ts_utc") or _now_utc())[:64]
+                # 轮转与 append 同临界区（与 append_attempt_record 同口径）。
+                from agent_stack.ops import ledger_rotate as ROT
+                ROT.rotate_if_big(path, already_locked=True)
                 with open(path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(clean, ensure_ascii=False,
                                         sort_keys=True) + "\n")
@@ -55,24 +219,34 @@ def append_attempt(topic_dir: Path | str, row: dict) -> bool:
             finally:
                 FILELOCK.unlock(lock_fh)
         return True
-    except OSError:  # noqa: swallow（账本是观测面，写失败返回 False 不阻断交付）
+    except OSError:  # noqa: swallow（账本观测面，写失败返回 False）
         return False
 
 
 def read_attempts(topic_dir: Path | str) -> list[dict]:
     path = Path(topic_dir) / "attempts.jsonl"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:  # noqa: swallow（账本不存在=尚无 attempt，不伪造记录）
-        return []
+    lines = _ledger_lines(path)  # 跨代合并（旧→新），轮转不丢校准样本
     rows = []
+    seen: set[str] = set()
     for line in lines:
         try:
             row = json.loads(line)
         except ValueError:  # noqa: swallow（坏行跳过，保留其余 attempt 供校准）
             continue
-        if isinstance(row, dict):
-            rows.append(row)
+        if not isinstance(row, dict):
+            continue
+        # 历史重复行（幂等键上线前重试双写）读取时去重，保留首行，
+        # 校准样本不因旧账重复而灌水。无键旧行无法判定重复，原样保留。
+        keys = {str(row[k]) for k in ("idempotency_key", "attempt_id")
+                if row.get(k)}
+        if keys & seen:
+            continue
+        seen |= keys
+        missing = [k for k in ("ts_utc", "attempt_id") if not row.get(k)]
+        if missing:
+            # 旧行缺时间/身份：标注缺失，绝不伪造（OTel 导出据此写 null）。
+            row = {**row, "_legacy_missing": missing}
+        rows.append(row)
     return rows
 
 
@@ -81,6 +255,8 @@ def summarize(rows: list[dict]) -> dict:
     groups: dict[str, dict] = {}
     buckets: dict[str, dict] = {}
     for row in rows or []:
+        if row.get("record_kind") == "reconciliation":
+            continue  # 对账行是汇总行，计入会与 attempt 行双计
         key = str(row.get("arm") or row.get("gate") or "unknown")
         g = groups.setdefault(key, {"n": 0, "success": 0, "tokens": 0,
                                     "wall_s": 0.0, "rework": 0})

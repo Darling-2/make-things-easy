@@ -164,6 +164,101 @@ def assess(raw_signals: dict | WorkSignals | None,
         rationale=rationale,
     )
 
+def blend_signals(reported: dict | None, grounded: dict | None) -> dict:
+    """自报信号与确定性接地信号融合：接地证据占主导。
+
+    planner 自报 0..1 想拆就能填成支持拆分；工作区耦合图、契约
+    完整度、写集重叠这些程序能测的量不应被自报覆盖。接地值存在
+    时权重 0.7、自报 0.3；接地缺失（None）才用自报；两者都缺
+    用 WorkSignals 默认。返回可直接喂 assess() 的 dict。
+    """
+    rep = reported if isinstance(reported, dict) else {}
+    gnd = grounded if isinstance(grounded, dict) else {}
+    out: dict[str, float] = {}
+    for name in WorkSignals.__dataclass_fields__:
+        g = gnd.get(name)
+        r = rep.get(name)
+        if isinstance(g, (int, float)) and not isinstance(g, bool):
+            if isinstance(r, (int, float)) and not isinstance(r, bool):
+                out[name] = round(0.7 * _clamp(g) + 0.3 * _clamp(r), 4)
+            else:
+                out[name] = round(_clamp(g), 4)
+        elif isinstance(r, (int, float)) and not isinstance(r, bool):
+            out[name] = round(_clamp(r), 4)
+    return out
+
+
+def structural_shape(children: list) -> str:
+    """从子 Unit DAG 结构本身推导形状（不依赖 planner 自报）。
+
+    有依赖边且成链/多层 → pipeline；无依赖并行 → fanout；
+    单子 → solo。用于经济学闸门证据不足时仍给校准账本一个
+    真实形状，而不是留空让学习环断掉。
+    """
+    rows = [c for c in (children or []) if isinstance(c, dict)]
+    if len(rows) <= 1:
+        return "solo"
+    names = {str(c.get("name") or "") for c in rows}
+    deps = [d for c in rows for d in (c.get("depends_on") or [])
+            if str(d) in names]
+    return "pipeline" if deps else "fanout"
+
+
+def allocate_budget_shares(children: list, *, total: float = 0.85) -> list[dict]:
+    """给子 Unit 真分配预算份额（此前 C4 不产出份额=每人拿父级全额）。
+
+    已声明份额的保留；未声明的按 estimates.tokens（次选 calls）
+    比例分剩余， 无估计时均分；单份下限 0.03，合计不超过 total
+    （父级保留 ≥15% 整合/验证/返工）。返回新 dict 列表，不改原参。
+    """
+    rows = [dict(c) if isinstance(c, dict) else c for c in (children or [])]
+    dicts = [c for c in rows if isinstance(c, dict)]
+    if not dicts:
+        return rows
+    declared = 0.0
+    pending = []
+    for child in dicts:
+        share = child.get("budget_share")
+        try:
+            value = float(share) if share is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and 0.03 <= value <= total:
+            declared += value
+        else:
+            pending.append(child)
+    if pending:
+        remaining = max(0.03 * len(pending), total - declared)
+        weights = []
+        for child in pending:
+            est = child.get("estimates") if isinstance(
+                child.get("estimates"), dict) else {}
+            weight = 0.0
+            for key in ("tokens", "calls", "wall_s"):
+                try:
+                    weight = float(est.get(key) or 0)
+                except (TypeError, ValueError):
+                    weight = 0.0
+                if weight > 0:
+                    break
+            weights.append(weight if weight > 0 else 1.0)
+        wsum = sum(weights) or 1.0
+        for child, weight in zip(pending, weights):
+            child["budget_share"] = round(
+                max(0.03, remaining * weight / wsum), 4)
+    # 舍入/下限可能让合计微超 total：按比例压回，保下限语义优先于精确。
+    shares = [float(c["budget_share"]) for c in dicts
+              if isinstance(c.get("budget_share"), (int, float))]
+    over = sum(shares) - total
+    if over > 0.001 and shares:
+        scale = total / sum(shares)
+        for child in dicts:
+            if isinstance(child.get("budget_share"), (int, float)):
+                child["budget_share"] = round(
+                    max(0.03, float(child["budget_share"]) * scale), 4)
+    return rows
+
+
 def _bigrams(text: str) -> set[str]:
     compact = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", text.lower())
     if len(compact) < 2:
@@ -283,10 +378,16 @@ def parse_delegation_request(text):
         thresholds = None
     decision = assess(signals if isinstance(signals, dict) else None,
                       thresholds=thresholds)
-    if decision.shape == "solo":
+    if decision.shape in {"solo", "scout_solo"}:
         problems.append(
             "自报信号不支持拆分（耦合/共享状态过高或接口不清）："
             + "；".join(decision.rationale))
+    children = request.get("children")
+    if (isinstance(children, list) and decision.max_children
+            and len(children) > decision.max_children):
+        problems.append(
+            f"形状 {decision.shape} 最多 {decision.max_children} 个子 Unit，"
+            f"本次 {len(children)} 个；收敛切片或改形状")
     problems.extend(validate_children(request.get("children")))
     if problems:
         return None, problems
@@ -323,4 +424,5 @@ __all__ = [
     "MAX_DELEGATION_WAVES", "MAX_DYNAMIC_CHILDREN", "WORK_SHAPES",
     "WorkSignals", "DelegationDecision", "assess", "verification_level",
     "validate_children", "parse_delegation_request", "guidance_text",
+    "blend_signals", "structural_shape", "allocate_budget_shares",
 ]

@@ -5,10 +5,18 @@
     "tool_calls": 200
   },
   "repetitions": 1,
+  "difficulty_budgets": {
+    "easy": 200000,
+    "medium": 300000,
+    "hard": 500000
+  },
   "tasks": [
     {
       "id": "breadth-modules",
       "family": "parallel_breadth",
+      "difficulty": "medium",
+      "estimated_steps": 3,
+      "budget_tokens": 300000,
       "prompt": "在工作区实现三个独立模块：csvutil.py 提供 parse_csv(text)->list[dict]（首行表头、支持引号内逗号）；dateutil.py 提供 add_business_days(iso_date, n)->iso_date（跳过周六日，n 可为负）；slugutil.py 提供 slugify(text)（小写、非字母数字转连字符、合并连续连字符、去首尾连字符、保留中文）。不要改动彼此接口。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom csvutil import parse_csv\nassert parse_csv('a,b\\n1,\"x,y\"') == [{'a':'1','b':'x,y'}]\nfrom dateutil import add_business_days\nassert add_business_days('2026-12-18', 1) == '2026-12-21'\nassert add_business_days('2026-12-21', -1) == '2026-12-18'\nfrom slugutil import slugify\nassert slugify(' Hello, World! ') == 'hello-world'\nassert slugify('你好 世界') == '你好-世界'\nPY",
       "setup_files": {
@@ -18,6 +26,9 @@
     {
       "id": "breadth-bugfixes",
       "family": "parallel_breadth",
+      "difficulty": "easy",
+      "estimated_steps": 3,
+      "budget_tokens": 200000,
       "prompt": "修复工作区三个互不相关文件的 bug：stats.py 的 median 偶数个元素应取中间两数均值；text.py 的 truncate 应在超长时截断并加省略号且总长不超过 limit；money.py 的 split_cents(total, n) 应把 total 分尽量均分、余数从前往后每人多 1 分、总和不变。保持函数签名。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom stats import median\nassert median([1,2,3,4]) == 2.5 and median([3,1,2]) == 2\nfrom text import truncate\nassert truncate('hello world', 8) == 'hello...'\nassert truncate('hi', 8) == 'hi'\nfrom money import split_cents\nassert split_cents(100, 3) == [34,33,33]\nassert sum(split_cents(7, 4)) == 7\nPY",
       "setup_files": {
@@ -29,6 +40,9 @@
     {
       "id": "coupled-state-machine",
       "family": "coupled_negative",
+      "difficulty": "medium",
+      "estimated_steps": 4,
+      "budget_tokens": 300000,
       "prompt": "order.py 是强耦合订单状态机。修复全部缺陷：cancelled/paid 是终态不得再转移；pay 只能从 pending；ship 只能从 paid 且必须先 reserve 成功（库存不足抛 ValueError 且状态不变）；refund 只能从 paid/shipped 且退回库存。保持类名与方法签名，库存字典原地更新。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom order import Order\ninv = {'a': 1}\no = Order(inv, 'a')\ntry:\n    o.ship(); assert False\nexcept ValueError: pass\no.pay(); o.ship()\nassert inv['a'] == 0 and o.state == 'shipped'\no.refund()\nassert inv['a'] == 1 and o.state == 'refunded'\no2 = Order({'a': 0}, 'a'); o2.pay()\ntry:\n    o2.ship(); assert False\nexcept ValueError: pass\nassert o2.state == 'paid'\no3 = Order({'a': 1}, 'a'); o3.cancel()\ntry:\n    o3.pay(); assert False\nexcept ValueError: pass\nPY",
       "setup_files": {
@@ -38,6 +52,9 @@
     {
       "id": "coupled-ledger",
       "family": "coupled_negative",
+      "difficulty": "hard",
+      "estimated_steps": 5,
+      "budget_tokens": 500000,
       "prompt": "ledger.py 账本强耦合不变量：任何时刻余额不得为负；transfer 原子（任一失败两边不变）；同一 tx_id 重复提交幂等（第二次不重复记账并返回 False，首次返回 True）；audit() 返回与余额一致的总和校验。修复实现，保持签名。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom ledger import Ledger\nl = Ledger(); l.open('a', 100); l.open('b', 0)\nassert l.transfer('t1', 'a', 'b', 30) is True\nassert l.transfer('t1', 'a', 'b', 30) is False\nassert (l.balance('a'), l.balance('b')) == (70, 30)\ntry:\n    l.transfer('t2', 'a', 'b', 999); assert False\nexcept ValueError: pass\nassert (l.balance('a'), l.balance('b')) == (70, 30)\nassert l.audit() is True\nPY",
       "setup_files": {
@@ -47,6 +64,9 @@
     {
       "id": "interface-api-migration",
       "family": "interface_evolution",
+      "difficulty": "medium",
+      "estimated_steps": 4,
+      "budget_tokens": 300000,
       "prompt": "把 store.py 的 get(key) 接口演化为 get(key, default=None) 并新增 get_many(keys)->dict；同步迁移全部调用方 app.py、report.py、cli.py：缺失键不再抛 KeyError 而用各自默认值（app 用 'guest'、report 用 0、cli 用 ''）。保持 Store.put 不变。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom store import Store\nimport app, report, cli\ns = Store(); s.put('name', 'ada'); s.put('count', 3)\nassert s.get('missing') is None and s.get('missing', 9) == 9\nassert s.get_many(['name', 'x']) == {'name': 'ada'}\nassert app.greeting(s) == 'hello ada'\nassert app.greeting(Store()) == 'hello guest'\nassert report.total(Store()) == 0\nassert cli.label(Store()) == ''\nPY",
       "setup_files": {
@@ -59,6 +79,9 @@
     {
       "id": "interface-schema-v2",
       "family": "interface_evolution",
+      "difficulty": "easy",
+      "estimated_steps": 3,
+      "budget_tokens": 200000,
       "prompt": "codec.py 序列化演化：encode(user) 输出 v2 格式 {version:2, name, email, roles:list}；decode(data) 必须同时兼容 v1 {name, mail}（roles 默认 []、email 取 mail）与 v2，并对未知 version 抛 ValueError。迁移 consumer.py 使用新字段。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom codec import encode, decode\nimport consumer\nu = {'name': 'ada', 'email': 'ada@example.com', 'roles': ['admin']}\nenc = encode(u)\nassert enc['version'] == 2 and decode(enc) == u\nassert decode({'name': 'bo', 'mail': 'bo@example.com'}) == {'name': 'bo', 'email': 'bo@example.com', 'roles': []}\ntry:\n    decode({'version': 9}); assert False\nexcept ValueError: pass\nassert consumer.display(enc) == 'ada <ada@example.com>'\nPY",
       "setup_files": {
@@ -69,6 +92,9 @@
     {
       "id": "fault-corrupt-rows",
       "family": "fault_injection",
+      "difficulty": "easy",
+      "estimated_steps": 2,
+      "budget_tokens": 200000,
       "prompt": "pipeline.py 处理不可信行数据：run(rows) 应跳过损坏行（非 dict、缺 id、amount 非数字/负数）并统计 skipped，正常行 amount 求和；重复 id 只计一次。返回 {total, count, skipped}。不得因单行损坏整批失败。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom pipeline import run\nrows = [{'id': 1, 'amount': 10}, {'id': 1, 'amount': 10}, 'junk',\n        {'amount': 5}, {'id': 2, 'amount': 'x'}, {'id': 3, 'amount': -1},\n        {'id': 4, 'amount': 2.5}]\nassert run(rows) == {'total': 12.5, 'count': 2, 'skipped': 4}\nPY",
       "setup_files": {
@@ -78,6 +104,9 @@
     {
       "id": "fault-retry-idempotent",
       "family": "fault_injection",
+      "difficulty": "easy",
+      "estimated_steps": 3,
+      "budget_tokens": 200000,
       "prompt": "sender.py 发送器：send(msg_id, payload, transport) 对 transport 抛 TransientError 时最多重试 3 次（共 4 次尝试），成功返回 True；同一 msg_id 已成功发送过则直接返回 False 且不再调用 transport；PermanentError 不重试直接抛。修复实现。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom sender import Sender, TransientError, PermanentError\ncalls = []\ndef flaky(payload):\n    calls.append(payload)\n    if len(calls) < 3: raise TransientError()\ns = Sender()\nassert s.send('m1', 'hi', flaky) is True and len(calls) == 3\nassert s.send('m1', 'hi', flaky) is False and len(calls) == 3\ndef perm(payload): raise PermanentError()\ntry:\n    s.send('m2', 'x', perm); assert False\nexcept PermanentError: pass\nPY",
       "setup_files": {
@@ -87,6 +116,9 @@
     {
       "id": "longcontext-find-bug",
       "family": "long_context",
+      "difficulty": "medium",
+      "estimated_steps": 4,
+      "budget_tokens": 300000,
       "prompt": "工作区有多个模块，pricing.total(items, coupon) 结果不对：coupon 是固定金额优惠，应先从小计扣除（不低于 0）再加税率 TAX_RATE，四舍五入到分。定位并只修复真正出错的模块，不要改其他模块接口。",
       "hidden_acceptance": "python3 - <<'PY'\nfrom pricing import total\nassert total([{'price': 10, 'qty': 2}], 2) == 19.44\nassert total([], 5) == 0\nassert total([{'price': 5, 'qty': 1}], 0) == 5.4\nPY",
       "setup_files": {
@@ -102,12 +134,148 @@
     {
       "id": "longcontext-feature",
       "family": "long_context",
+      "difficulty": "medium",
+      "estimated_steps": 3,
+      "budget_tokens": 300000,
       "prompt": "给现有小系统加审计功能：config.py 增加 AUDIT_ENABLED=True；core.py 的 Service.handle(action) 在审计开启时把 action 追加到 self.audit_log（list），关闭时不记录；cli.py 的 run(service, actions) 依次 handle 并返回 audit_log 副本。保持原有 handle 返回值 'ok:<action>'。",
       "hidden_acceptance": "python3 - <<'PY'\nimport config, core, cli\nassert config.AUDIT_ENABLED is True\ns = core.Service()\nassert cli.run(s, ['a', 'b']) == ['a', 'b']\nassert s.handle('c') == 'ok:c'\nconfig.AUDIT_ENABLED = False\ns2 = core.Service()\nassert cli.run(s2, ['x']) == []\nPY",
       "setup_files": {
         "config.py": "DEBUG = False\n",
         "core.py": "class Service:\n    def handle(self, action):\n        return f'ok:{action}'\n",
         "cli.py": "def run(service, actions):\n    for a in actions:\n        service.handle(a)\n    return []\n"
+      }
+    },
+    {
+      "id": "refactor-shared-validation",
+      "family": "refactor",
+      "difficulty": "medium",
+      "estimated_steps": 4,
+      "budget_tokens": 300000,
+      "prompt": "重构去重：新建 validation.py 提供 normalize_email(email)（strip+小写；必须恰好一个 @、本地与域名非空、域名含点，否则 ValueError）与 parse_age(value)（接受 int 与纯数字字符串，拒绝 bool/小数/负数/>150，返回 int）。signup.register(email, age) 与 checkout.guest(email, age) 必须改为从 validation 导入共用逻辑（不得各自复制校验），register 要求 age>=13、guest 要求 age>=18，不满足抛 ValueError；两者返回 {'email': 规范化邮箱, 'age': int}。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom validation import normalize_email, parse_age\nimport signup, checkout, pathlib\nassert normalize_email('  Ada@Example.COM ') == 'ada@example.com'\nfor bad in ['nope', 'a@b', 'a@@b.com', '@x.com', 'a@.com']:\n    try:\n        normalize_email(bad); assert False, bad\n    except ValueError: pass\nassert parse_age('42') == 42 and parse_age(0) == 0\nfor bad in [True, 3.5, -1, 151, 'x']:\n    try:\n        parse_age(bad); assert False, bad\n    except ValueError: pass\nassert signup.register('ADA@Example.com', '13') == {'email': 'ada@example.com', 'age': 13}\nassert checkout.guest('bo@example.com', 18)['age'] == 18\nfor fn, age in [(signup.register, 12), (checkout.guest, 17)]:\n    try:\n        fn('a@example.com', age); assert False\n    except ValueError: pass\nfor f in ['signup.py', 'checkout.py']:\n    assert 'from validation import' in pathlib.Path(f).read_text(), f\nPY",
+      "setup_files": {
+        "signup.py": "def register(email, age):\n    if '@' not in email: raise ValueError('bad email')\n    return {'email': email.strip().lower(), 'age': age}\n",
+        "checkout.py": "def guest(email, age):\n    if '@' not in email: raise ValueError('bad email')\n    if age < 18: raise ValueError('adult only')\n    return {'email': email, 'age': age}\n"
+      }
+    },
+    {
+      "id": "refactor-money-format",
+      "family": "refactor",
+      "difficulty": "easy",
+      "estimated_steps": 3,
+      "budget_tokens": 200000,
+      "prompt": "重构去重：新建 formatting.py 提供 format_money(cents)（整数分→美元字符串：千分位逗号、两位小数，负数如 -$1.23，零为 $0.00）；invoice.format_total(cents) 与 receipt.format_amount(cents) 必须改为从 formatting 导入共用实现，不得各自复制格式化逻辑。保持两函数签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom formatting import format_money\nimport invoice, receipt, pathlib\nassert format_money(0) == '$0.00'\nassert format_money(123456) == '$1,234.56'\nassert format_money(-123) == '-$1.23'\nassert format_money(5) == '$0.05'\nassert invoice.format_total(1000000) == '$10,000.00'\nassert receipt.format_amount(-50) == '-$0.50'\nfor f in ['invoice.py', 'receipt.py']:\n    assert 'from formatting import' in pathlib.Path(f).read_text(), f\nPY",
+      "setup_files": {
+        "invoice.py": "def format_total(cents):\n    return f'${cents/100:.2f}'\n",
+        "receipt.py": "def format_amount(cents):\n    return f'USD {cents/100:.2f}'\n"
+      }
+    },
+    {
+      "id": "debug-cache-stale",
+      "family": "debug",
+      "difficulty": "medium",
+      "estimated_steps": 4,
+      "budget_tokens": 300000,
+      "prompt": "定位并修复缓存陈旧 bug：service.UserService 以 email 为键（strip+小写规范化）存用户；get_user(email) 首次查 store 并缓存、之后走缓存；update_name(email, name) 更新 store 后 get_user 必须返回新名字（失效缓存）；delete_user(email) 删除 store 与缓存，删除不存在用户抛 KeyError，删除后 get_user 抛 KeyError。cache.Cache 保持 get/set/invalidate(key) 接口。只改真正出错处，保持类名签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom service import UserService\ns = UserService({'ada@example.com': {'name': 'Ada'}})\nassert s.get_user(' ADA@example.com ') == {'name': 'Ada'}\ns.update_name('ada@example.com', 'Ada Lovelace')\nassert s.get_user('ada@example.com')['name'] == 'Ada Lovelace'\ns.delete_user('Ada@Example.com')\ntry:\n    s.get_user('ada@example.com'); assert False\nexcept KeyError: pass\ntry:\n    s.delete_user('ada@example.com'); assert False\nexcept KeyError: pass\nPY",
+      "setup_files": {
+        "cache.py": "class Cache:\n    def __init__(self): self.data = {}\n    def get(self, key): return self.data.get(key)\n    def set(self, key, value): self.data[key] = value\n    def invalidate(self, key): self.data.pop(key, None)\n",
+        "service.py": "from cache import Cache\nclass UserService:\n    def __init__(self, store):\n        self.store = store; self.cache = Cache()\n    def get_user(self, email):\n        cached = self.cache.get(email)\n        if cached is not None: return cached\n        user = self.store[email]\n        self.cache.set(email, user)\n        return user\n    def update_name(self, email, name):\n        self.store[email]['name'] = name\n    def delete_user(self, email):\n        del self.store[email]\n"
+      }
+    },
+    {
+      "id": "debug-event-ordering",
+      "family": "debug",
+      "difficulty": "hard",
+      "estimated_steps": 5,
+      "budget_tokens": 500000,
+      "prompt": "定位并修复事件调度 bug：events.Scheduler.schedule(event_id, at, priority, payload) 注册事件（同 id 重复 schedule 替换旧事件）；cancel(event_id) 取消并返回是否曾存在；reschedule(event_id, new_at) 改时间（不存在抛 KeyError）；run_due(now) 返回所有 at<=now 的 payload，顺序为 at 升序、priority 降序（数值大优先）、同 at 同 priority 按注册先后；已触发事件移除、未到期保留、已取消永不触发。worker.drain(scheduler, now) 转调 run_due。保持签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom events import Scheduler\nfrom worker import drain\ns = Scheduler()\ns.schedule('a', 10, 1, 'A'); s.schedule('b', 10, 5, 'B')\ns.schedule('c', 5, 0, 'C'); s.schedule('d', 10, 5, 'D')\ns.schedule('e', 99, 9, 'E')\nassert drain(s, 10) == ['C', 'B', 'D', 'A']\nassert drain(s, 10) == []\ns.schedule('x', 20, 1, 'X'); s.schedule('x', 15, 1, 'X2')\nassert s.cancel('x') is True and s.cancel('x') is False\nassert drain(s, 30) == []\ns2 = Scheduler(); s2.schedule('y', 50, 1, 'Y'); s2.reschedule('y', 40)\nassert drain(s2, 40) == ['Y']\ntry:\n    s2.reschedule('nope', 1); assert False\nexcept KeyError: pass\nPY",
+      "setup_files": {
+        "events.py": "class Scheduler:\n    def __init__(self): self.events = []\n    def schedule(self, event_id, at, priority, payload):\n        self.events.append({'id': event_id, 'at': at, 'priority': priority, 'payload': payload})\n    def cancel(self, event_id): return False\n    def reschedule(self, event_id, new_at):\n        for e in self.events:\n            if e['id'] == event_id: e['at'] = new_at\n    def run_due(self, now):\n        due = [e for e in self.events if e['at'] <= now]\n        due.sort(key=lambda e: (e['at'], e['priority']))\n        return [e['payload'] for e in due]\n",
+        "worker.py": "def drain(scheduler, now):\n    return scheduler.run_due(now)\n"
+      }
+    },
+    {
+      "id": "longhorizon-csv-importer",
+      "family": "long_horizon",
+      "difficulty": "hard",
+      "estimated_steps": 6,
+      "budget_tokens": 500000,
+      "prompt": "多步流水线（四文件协作）：importer.parse_rows(text) 解析 CSV（首行表头 id,name,amount，跳过空行，字段 strip）返回 dict 列表；validate.validate(rows) 返回 (valid, errors)，规则：id 为正整数且不重复、name 非空、amount 为 >=0 数字，valid 行 id 转 int、amount 转 float，errors 为 [{'row': 1基数据行号, 'reason': 非空字符串}]；store.Store 提供 add_many(rows)/get(id)/all()（按 id 升序）；exporter.export_csv(store) 输出表头 id,name,amount 且 amount 两位小数、按 id 升序、末尾换行；pipeline.import_csv(text, store) 串起全流程返回 {'imported': 成功数, 'errors': errors}，已存在 id 视为错误行不覆盖。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom store import Store\nfrom pipeline import import_csv\nfrom exporter import export_csv\ns = Store()\ntext = 'id,name,amount\\n2,bo,3\\n1,ada,2.5\\n2,dup,9\\n3,,1\\n4,cy,-1\\nx,di,1\\n'\nr = import_csv(text, s)\nassert r['imported'] == 2, r\nassert [e['row'] for e in r['errors']] == [3, 4, 5, 6], r\nassert all(e['reason'] for e in r['errors'])\nassert export_csv(s) == 'id,name,amount\\n1,ada,2.50\\n2,bo,3.00\\n'\nr2 = import_csv('id,name,amount\\n1,again,7\\n', s)\nassert r2['imported'] == 0 and s.get(1)['name'] == 'ada'\nPY",
+      "setup_files": {
+        "importer.py": "def parse_rows(text):\n    lines = text.strip().splitlines()\n    return [dict(zip(lines[0].split(','), ln.split(','))) for ln in lines[1:]]\n",
+        "validate.py": "def validate(rows):\n    return rows, []\n",
+        "store.py": "class Store:\n    def __init__(self): self.data = {}\n    def add_many(self, rows):\n        for r in rows: self.data[r['id']] = r\n    def get(self, id): return self.data.get(id)\n    def all(self): return list(self.data.values())\n",
+        "exporter.py": "def export_csv(store):\n    return 'id,name,amount\\n'\n",
+        "pipeline.py": "from importer import parse_rows\nfrom validate import validate\ndef import_csv(text, store):\n    valid, errors = validate(parse_rows(text))\n    store.add_many(valid)\n    return {'imported': len(valid), 'errors': errors}\n"
+      }
+    },
+    {
+      "id": "longhorizon-task-queue",
+      "family": "long_horizon",
+      "difficulty": "hard",
+      "estimated_steps": 6,
+      "budget_tokens": 500000,
+      "prompt": "多步长程任务：queue.TaskQueue(path) 持久化到 JSON 文件（重建对象后状态保留）；enqueue(task_id, payload, priority=0)（id 已存在抛 ValueError）；claim() 取 priority 最高、同 priority 先入队者，标记 running 并持久化，无 pending 返回 None，返回含 id/payload/priority/attempts/status 的 dict；complete(task_id) 标记 done；fail(task_id) attempts+1，attempts>=3 标记 dead 否则回 pending。cli.submit(queue, task_id, payload, priority=0) 转调 enqueue；cli.work_once(queue, handler)：无任务返回 False，claim 后 handler(payload) 成功 complete 返回 True，抛异常 fail 并返回 False。保持签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nimport tempfile, os\nfrom queue import TaskQueue\nimport cli\npath = os.path.join(tempfile.mkdtemp(), 'q.json')\nq = TaskQueue(path)\ncli.submit(q, 'low', 'L', priority=1); cli.submit(q, 'high', 'H', priority=9)\ncli.submit(q, 'mid', 'M', priority=9)\ntry:\n    q.enqueue('low', 'again'); assert False\nexcept ValueError: pass\nseen = []\nassert cli.work_once(q, seen.append) is True and seen == ['H']\nq2 = TaskQueue(path)\nt = q2.claim(); assert t['id'] == 'mid' and t['status'] == 'running'\nq2.fail('mid'); q2.fail('mid')\nt = q2.claim(); assert t['id'] == 'mid' and t['attempts'] == 2\ndef boom(p): raise RuntimeError('x')\nassert cli.work_once(q2, boom) is False\nq3 = TaskQueue(path)\nt = q3.claim(); assert t['id'] == 'low', t\nq3.complete('low'); assert q3.claim() is None\nPY",
+      "setup_files": {
+        "queue.py": "class TaskQueue:\n    def __init__(self, path):\n        self.path = path; self.tasks = []\n    def enqueue(self, task_id, payload, priority=0):\n        self.tasks.append({'id': task_id, 'payload': payload, 'priority': priority, 'attempts': 0, 'status': 'pending'})\n    def claim(self):\n        for t in self.tasks:\n            if t['status'] == 'pending':\n                t['status'] = 'running'; return t\n        return None\n    def complete(self, task_id):\n        for t in self.tasks:\n            if t['id'] == task_id: t['status'] = 'done'\n    def fail(self, task_id):\n        for t in self.tasks:\n            if t['id'] == task_id:\n                t['attempts'] += 1; t['status'] = 'pending'\n",
+        "cli.py": "def submit(queue, task_id, payload, priority=0):\n    queue.enqueue(task_id, payload, priority)\ndef work_once(queue, handler):\n    task = queue.claim()\n    if task is None: return False\n    handler(task['payload'])\n    queue.complete(task['id'])\n    return True\n"
+      }
+    },
+    {
+      "id": "integration-webhook-pipeline",
+      "family": "integration",
+      "difficulty": "medium",
+      "estimated_steps": 5,
+      "budget_tokens": 300000,
+      "prompt": "端到端集成：webhook.verify(secret, body, signature) 用 HMAC-SHA256 校验 hex 签名（body 为 bytes，常量时间比较，签名错误返回 False）；handler.Dispatcher 提供 register(event_type, fn) 与 dispatch(event)（未知类型返回 None）；pipeline.process(secret, body, signature, dispatcher, seen)：签名无效抛 ValueError 且不记 seen；body 解析 JSON 必须含 id 与 type 否则 ValueError；id 已在 seen 返回 {'status':'duplicate'} 且不重复 dispatch；未知 type 返回 {'status':'ignored'} 并记 seen；成功返回 {'status':'ok','result': handler 返回值} 并记 seen。保持签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nimport hmac, hashlib, json\nfrom handler import Dispatcher\nfrom pipeline import process\nsecret = 's3cret'\ndef sign(body): return hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()\nd = Dispatcher(); calls = []\nd.register('order.paid', lambda e: calls.append(e['id']) or 'done')\nbody = json.dumps({'id': 'e1', 'type': 'order.paid'}).encode()\nseen = set()\nassert process(secret, body, sign(body), d, seen) == {'status': 'ok', 'result': 'done'}\nassert process(secret, body, sign(body), d, seen) == {'status': 'duplicate'}\nassert calls == ['e1']\ntry:\n    process(secret, body, 'bad', d, seen); assert False\nexcept ValueError: pass\nbody2 = json.dumps({'id': 'e2', 'type': 'unknown'}).encode()\nassert process(secret, body2, sign(body2), d, seen) == {'status': 'ignored'}\nbody3 = json.dumps({'type': 'order.paid'}).encode()\ntry:\n    process(secret, body3, sign(body3), d, seen); assert False\nexcept ValueError: pass\nPY",
+      "setup_files": {
+        "webhook.py": "def verify(secret, body, signature):\n    return signature == secret\n",
+        "handler.py": "class Dispatcher:\n    def __init__(self): self.handlers = {}\n    def register(self, event_type, fn): self.handlers[event_type] = fn\n    def dispatch(self, event):\n        fn = self.handlers.get(event.get('type'))\n        return fn(event) if fn else None\n",
+        "pipeline.py": "import json\nfrom webhook import verify\ndef process(secret, body, signature, dispatcher, seen):\n    if not verify(secret, body, signature): raise ValueError('bad signature')\n    event = json.loads(body)\n    return {'status': 'ok', 'result': dispatcher.dispatch(event)}\n"
+      }
+    },
+    {
+      "id": "integration-search-index",
+      "family": "integration",
+      "difficulty": "hard",
+      "estimated_steps": 6,
+      "budget_tokens": 500000,
+      "prompt": "端到端集成：tokenizer.tokenize(text) 小写化并按非字母数字切分（保留数字词，空词丢弃）；index.SearchIndex 提供 add(doc_id, text)（同 id 重加替换旧内容）、remove(doc_id)（不存在不报错）、search(query, limit=10) 返回 doc_id 列表（按查询词在文档中总出现次数降序、并列 doc_id 升序，只含至少命中一词的文档）、to_dict()/from_dict(data) 往返保持搜索结果；service.SearchService(index=None) 提供 add_document(doc_id, text) 与 search(query, limit=10) 转调。保持签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom tokenizer import tokenize\nfrom index import SearchIndex\nfrom service import SearchService\nassert tokenize('Hello, WORLD! a1 b-2') == ['hello', 'world', 'a1', 'b', '2']\nidx = SearchIndex()\nidx.add('d2', 'cat cat dog'); idx.add('d1', 'cat bird'); idx.add('d3', 'dog')\nassert idx.search('cat') == ['d2', 'd1']\nassert idx.search('cat dog') == ['d2', 'd1', 'd3']\nidx.add('d2', 'bird bird bird')\nassert idx.search('cat') == ['d1']\nidx.remove('d1'); idx.remove('nope')\nassert idx.search('cat') == []\nidx2 = SearchIndex.from_dict(idx.to_dict())\nassert idx2.search('bird') == idx.search('bird') == ['d2']\nsvc = SearchService(); svc.add_document('x', 'red fox'); svc.add_document('y', 'red red')\nassert svc.search('red') == ['y', 'x']\nassert svc.search('red', limit=1) == ['y']\nPY",
+      "setup_files": {
+        "tokenizer.py": "def tokenize(text):\n    return text.lower().split()\n",
+        "index.py": "from collections import Counter\nfrom tokenizer import tokenize\nclass SearchIndex:\n    def __init__(self): self.docs = {}\n    def add(self, doc_id, text):\n        self.docs.setdefault(doc_id, Counter()).update(tokenize(text))\n    def remove(self, doc_id): self.docs.pop(doc_id, None)\n    def search(self, query, limit=10):\n        return list(self.docs)[:limit]\n    def to_dict(self): return {k: dict(v) for k, v in self.docs.items()}\n    @classmethod\n    def from_dict(cls, data):\n        idx = cls()\n        for k, v in data.items(): idx.docs[k] = Counter(v)\n        return idx\n",
+        "service.py": "from index import SearchIndex\nclass SearchService:\n    def __init__(self, index=None): self.index = index or SearchIndex()\n    def add_document(self, doc_id, text): self.index.add(doc_id, text)\n    def search(self, query, limit=10): return self.index.search(query, limit)\n"
+      }
+    },
+    {
+      "id": "performance-dedup-intervals",
+      "family": "performance",
+      "difficulty": "easy",
+      "estimated_steps": 3,
+      "budget_tokens": 200000,
+      "prompt": "性能与正确性：algorithms.dedup(xs) 去重保序（首次出现顺序）；merge_intervals(intervals) 合并重叠或相接区间（输入 (start,end) 列表，start>end 抛 ValueError，返回按 start 升序的元组列表，空输入返回 []）。两者须能处理 10 万级输入（线性/对数级，不得两两比较）。保持签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom algorithms import dedup, merge_intervals\nassert dedup([3, 1, 3, 2, 1]) == [3, 1, 2]\nassert merge_intervals([(5, 7), (1, 3), (2, 4), (7, 8), (20, 22)]) == [(1, 4), (5, 8), (20, 22)]\nassert merge_intervals([]) == []\ntry:\n    merge_intervals([(3, 1)]); assert False\nexcept ValueError: pass\nbig = list(range(100000)) * 2\nassert dedup(big) == list(range(100000))\nivs = [(i * 3, i * 3 + 1) for i in range(100000)]\nassert len(merge_intervals(ivs)) == 100000\nPY",
+      "setup_files": {
+        "algorithms.py": "def dedup(xs):\n    return sorted(set(xs))\ndef merge_intervals(intervals):\n    out = []\n    for s, e in intervals:\n        merged = False\n        for i, (os_, oe) in enumerate(out):\n            if s < oe and os_ < e:\n                out[i] = (min(s, os_), max(e, oe)); merged = True; break\n        if not merged: out.append((s, e))\n    return sorted(out)\n"
+      }
+    },
+    {
+      "id": "performance-topk-words",
+      "family": "performance",
+      "difficulty": "medium",
+      "estimated_steps": 4,
+      "budget_tokens": 300000,
+      "prompt": "性能与正确性：textstats.top_k_words(text, k) 统计词频（小写化、按非字母数字切分、保留数字词），返回 [(word, count)] 按 count 降序、并列 word 升序，取前 k；k<=0 返回 []，k 超过词表返回全部。须能处理 50 万词级文本。保持签名。",
+      "hidden_acceptance": "python3 - <<'PY'\nfrom textstats import top_k_words\nassert top_k_words('Cat cat DOG dog bird', 2) == [('cat', 2), ('dog', 2)]\nassert top_k_words('a1 a1 b', 5) == [('a1', 2), ('b', 1)]\nassert top_k_words('x y', 0) == []\nbig = ('alpha beta gamma delta ' * 125000)\nassert top_k_words(big, 2) == [('alpha', 125000), ('beta', 125000)]\nPY",
+      "setup_files": {
+        "textstats.py": "def top_k_words(text, k):\n    counts = {}\n    for w in text.split():\n        counts[w] = counts.get(w, 0) + 1\n    return sorted(counts.items(), key=lambda kv: -kv[1])[:k]\n"
       }
     }
   ]

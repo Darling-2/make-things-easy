@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（148 个，[A14] 会核对这张表）
+### 14.1 单测清单（162 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -222,6 +222,20 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_engine.py` | 引擎判定与跨引擎租约 |
 | `test_escalation.py` | 升级闭环七函数 |
 | `test_eval_paper.py` | paper 评测器零真额度 |
+| `test_burn_rate_rebalance.py` | burn-rate 投影超支事前调剂/无数据不编造/守恒冻结 |
+| `test_context_allocation.py` | 上下文预算权重分配/保底/截断标注 |
+| `test_recovery_policy.py` | 失败恢复策略分级建议/推翻记录/未知不编造 |
+| `test_verify_tier.py` | 验证强度分级定级/阈值只抬不降/账本落级 |
+| `test_critical_path.py` | 关键路径链长权重/环截断/终态排除/调度优先 |
+| `test_convergence_mode.py` | 预算收敛五级状态机/迟滞恢复/动作表 |
+| `test_decomposition_review.py` | 分解事后评分分桶/建议门槛/建议账本幂等 |
+| `test_evidence_ledger.py` | 证据账本引用校验/推断/unbacked 与评分维度 |
+| `test_reparent_merge.py` | 树手术 reparent/merge 计划纪律与治理执行接线 |
+| `test_holdout_quality.py` | 生成式 holdout 判据质量：初始实测剔除/弱标注/冗余 |
+| `test_candidate_regret.py` | 第二候选证据对称评分与落选 regret 对账 |
+| `test_capability_report.py` | 能力账本聚合报告六节/无数据标注/采纳率/成本趋势 |
+| `test_pilot_taskset.py` | pilot 任务集 20 题十 family/难度分层帽/初始隐藏验收全失败 |
+| `test_pilot_package.py` | pilot 落地包：preflight 拒绝假跑/判读门槛/报告渲染 |
 | `test_execution_adapter.py` | 执行引擎适配缝 |
 | `test_explorer_recall.py` | 探索者召回闸 |
 | `test_external_intake.py` | 外部接入打标签/抢占/幂等 |

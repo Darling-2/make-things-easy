@@ -85,6 +85,9 @@ manager（向内）───┘        │                              │
   （交付为正、轮数扣分，manual/expired 不进排名），战绩带
   avg_fitness；summary 诊断说清无合格提案时为什么、在飞多少、
   冷却何时到期（区分查过真没有与结构性枯竭）。
+- **探索奖励 + 在飞停滞**：评分含 UCB 式主题探索奖励（同主题
+  尝试越少越高、有界衰减，防单主题占满队列/单线爬山）；selected
+  超 14 天无结局的提案在诊断里点名停滞，供 manager 复盘。
 - **无 agent 降级**：manager/explorer 先 `backend_status` 预检，
   无可用后端（无 Hermes/CLI、无 http/api/mailbox 配置）立刻
   确定性降级。已在无 Hermes 的 VM 实跑：manager 体检 5.4s 完成

@@ -1,4 +1,43 @@
-# 新手指南：一条消息如何变成最终交付
+# 新手指南：十分钟跑通第一个任务
+
+人只记八个动词：`setup / submit / cockpit / watch / pause /
+resume / steer / result`（加验收 `accept/reject`、修订 `amend`）。
+
+```bash
+git clone https://github.com/Darling-2/make-things-easy.git
+cd make-things-easy
+python3 scripts/flow.py setup --init   # 最小配置向导（不覆盖、不碰密钥）
+python3 scripts/flow.py setup          # 体检：能不能开始、先敲哪一条
+python3 scripts/flow.py submit "在当前目录生成一份 README 草稿：说明这个项目做什么、怎么运行，写完后列出你实际验证过的命令" --name first-task
+python3 scripts/flow.py run --topic first-task   # 推进一轮（或 run --loop 常驻）
+python3 scripts/flow.py cockpit        # 在干什么/卡在哪/花多少/需要你什么
+python3 scripts/flow.py watch first-task
+python3 scripts/flow.py result first-task
+python3 scripts/flow.py accept first-task        # 满意就验收
+# 不满意：python3 scripts/flow.py reject first-task --reason "哪里不满意"
+```
+
+中途想改主意：`pause first-task --instruction "新要求"` 后
+`resume first-task` 按新要求重规划；只补一句用
+`steer first-task "优先保证跨平台"`；改目标/加硬约束用
+`amend first-task --constraint "必须支持 Windows"`（版本化落账）。
+网页版驾驶舱：`python3 scripts/agent-dashboard.py --port 9200`
+后打开 `/cockpit`。
+
+## 示例任务（从易到难，照抄改目标即可）
+
+1. 文档：`submit "给这个仓库写一份 CONTRIBUTING 草稿，包含本地验证命令并实际跑通"`
+2. 调研：`submit "对比三种本地向量数据库的许可证、维护状态与嵌入式支持，给出选型建议和证据链接"`
+3. 工具：`submit "做一个整理下载目录的工具：按类型归类、重名不覆盖、必须跨平台，附测试"`
+4. 改造：`submit "把这个项目的配置加载统一成一个模块，保持行为不变，全部测试通过"`
+
+写目标的诀窍：说清交付物、硬约束、怎么算完成。系统会把它落成
+任务书（brief）供规划/执行/终审对照；不满意的验收标准用
+`amend` 修订，不要靠聊天里反复强调。
+
+---
+
+# 原理：一条消息如何变成最终交付
 
 ## 先理解三个入口
 

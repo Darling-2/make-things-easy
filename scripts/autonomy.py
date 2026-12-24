@@ -59,6 +59,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"进化账本：共 {s['total']} 条提案 {s['counts']}")
             diag = s.get("diagnostics") or {}
+            for stalled in diag.get("stalled_in_flight") or []:
+                print(f"在飞停滞：{stalled['id']} → {stalled['topic']}"
+                      f" 已 {stalled['days']} 天无结局，需复盘")
             if diag.get("starvation"):
                 print(f"枯竭自证：{diag['starvation']}"
                       f"（在飞 {diag.get('in_flight', 0)}，"

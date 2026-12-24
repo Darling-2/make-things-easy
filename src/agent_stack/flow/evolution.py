@@ -1,0 +1,642 @@
+"""进化账本 —— 自进化闭环的单一事实源（提案全生命周期）。
+
+为什么需要它（2026-12-22 审计的断点，全部有代码证据）：
+
+1. **结局没人回写**。``autonomy.note_integrated`` 与
+   ``proposal_lineage.mark_outcome`` 在生产代码里零调用者——提案立项
+   之后是交付了还是失败了，系统自己不知道。没有结局就没有复盘，
+   没有复盘的"自进化"只是自产自销。
+2. **队列会静默截断**。提案住在 ``autonomy.json`` 的 ``proposals``
+   数组里，``_save`` 截尾 20 条——待用提案会被新提案挤掉且无痕。
+3. **选择是 FIFO**。``_pick_seed`` 按 manager > explorer 的入队顺序
+   取第一条，不看价值/成本/风险/证据强度；连 explorer 判定
+   ``reuse_mode=reject``（明确不学）的提案也会被选为探索种子。
+4. **去重只看队列**。提案一旦被用掉/挤出队列，同一问题下一轮
+   重新研究、重新提案——系统对自己试过什么没有长期记忆。
+
+本模块把提案生命周期收成一本**只追加事件账**
+（``<life>/evolution/ledger.jsonl``），状态由事件折叠得出：
+
+    proposed ──discovery 通过──▶ selected ──topic closed──▶ landed
+        │                            └──topic failed/quarantined──▶ failed
+        ├──discovery 否决──▶ evaluation_failed（冷却后可重提）
+        ├──reuse_mode=reject──▶ rejected_knowledge（负知识，冷却后可重访）
+        └──长期无人选──▶ expired
+
+每条终局事件带**复盘**（预期收益 vs 实际轮数/缺陷/结局），复盘
+汇总成来源/主题的**战绩**（landing 率），战绩反过来进入选择
+评分——哪条线、哪个主题的提案真的落地过，下一轮就优先选它。
+这是闭环里"学习"的那一格：不是模型自述，是账本算出来的。
+
+纪律：
+- 事件只追加、带锁、fsync；非法状态转移拒绝落账（返回 False），
+  不修补、不猜测。
+- 账本是审计与学习面，不是流程依赖：写失败返回 False 并由调用方
+  留痕，绝不挡立项/交付主流程。
+- 评分是确定性纯函数，每一分都有分项说明（``score_parts``），
+  检查者与人都能核对"为什么先选它"。
+- 触及冻结区的提案不自动选择（``needs_human``）：自进化永远不
+  自动落地自己的评判标准与恢复路径。
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+from agent_stack.flow.progress_ledger import novelty
+from agent_stack.ports import filelock as FILELOCK
+from agent_stack.runtime.paths import life_dir
+
+__all__ = [
+    "STATES", "TERMINAL_STATES", "ledger_path", "record_proposals",
+    "mark_selected", "mark_evaluation_failed", "mark_outcome",
+    "expire_stale", "proposals", "pending", "score_proposal",
+    "select_next", "track_record", "summary", "reconcile",
+    "research_memory",
+]
+
+STATES = ("proposed", "selected", "landed", "failed",
+          "evaluation_failed", "rejected_knowledge", "expired")
+TERMINAL_STATES = frozenset(
+    {"landed", "failed", "evaluation_failed", "rejected_knowledge",
+     "expired"})
+#: 合法转移表。终局不可再转移——重提同类问题走新提案（新 id 或
+#: 冷却后同 id 重新 proposed，见 record_proposals 的冷却规则）。
+_TRANSITIONS = {
+    "proposed": {"selected", "evaluation_failed", "expired"},
+    "selected": {"landed", "failed"},
+}
+#: 负知识/失败提案的冷却：期内同类问题不再入队（防打转），
+#: 期满允许重访（外部世界会变，永久封禁同样是失忆）。
+REVISIT_COOLDOWN_S = 30 * 86400
+#: 待选提案过期：90 天没人选说明价值判断已过时，过期留痕而不是
+#: 永远占着队列头部。
+PENDING_TTL_S = 90 * 86400
+
+
+def ledger_path() -> Path:
+    raw = os.environ.get("AGENT_STACK_EVOLUTION_LEDGER", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return life_dir() / "evolution" / "ledger.jsonl"
+
+
+def _now_ts(now: float | None = None) -> float:
+    return float(now if now is not None else time.time())
+
+
+def _fmt(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _read_events(path: Path | None = None) -> list[dict]:
+    p = path or ledger_path()
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError:  # noqa: swallow（账本不存在=尚无进化记录，返回空不是失败）
+        return []
+    out = []
+    for ln in lines:
+        if not ln.strip():
+            continue
+        try:
+            e = json.loads(ln)
+        except ValueError:  # noqa: swallow（半截行跳过：其余事件照读，一行坏账不废整本）
+            continue
+        if isinstance(e, dict) and e.get("event") and e.get("id"):
+            out.append(e)
+    return out
+
+
+def _append(events: list[dict], path: Path | None = None) -> bool:
+    if not events:
+        return True
+    p = path or ledger_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lock = p.with_suffix(p.suffix + ".lock")
+        with open(lock, "a+") as lock_fh:
+            FILELOCK.lock(lock_fh)
+            try:
+                with open(p, "a", encoding="utf-8") as fh:
+                    for e in events:
+                        fh.write(json.dumps(e, ensure_ascii=False,
+                                            sort_keys=True) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                FILELOCK.unlock(lock_fh)
+        return True
+    except OSError:  # noqa: swallow（账本写失败返回 False，调用方留痕不挡主流程）
+        return False
+
+
+def _fold(events: list[dict]) -> dict[str, dict]:
+    """事件 → 提案当前状态。非法转移在折叠时忽略（落账时已拒绝，
+    这里是第二道防线：手工改账也改不出非法状态）。"""
+    out: dict[str, dict] = {}
+    for e in events:
+        pid = str(e.get("id") or "")
+        kind = str(e.get("event") or "")
+        if kind == "proposed":
+            if pid in out and out[pid]["state"] not in TERMINAL_STATES:
+                continue
+            prop = dict(e.get("proposal") or {})
+            prop.update({
+                "id": pid,
+                "state": ("rejected_knowledge"
+                          if prop.get("reuse_mode") == "reject"
+                          else "proposed"),
+                "proposed_at": e.get("at", ""),
+                "proposed_ts": float(e.get("ts") or 0),
+                "topic": "", "outcome": {}, "history": [e],
+            })
+            out[pid] = prop
+            continue
+        cur = out.get(pid)
+        if cur is None:
+            continue
+        if kind not in _TRANSITIONS.get(cur["state"], set()):
+            continue
+        cur["state"] = kind
+        cur["history"].append(e)
+        if kind == "selected":
+            cur["topic"] = str(e.get("topic") or "")
+            cur["selected_at"] = e.get("at", "")
+        if kind in ("landed", "failed", "evaluation_failed", "expired"):
+            cur["outcome"] = dict(e.get("outcome") or {})
+            cur["closed_at"] = e.get("at", "")
+            cur["closed_ts"] = float(e.get("ts") or 0)
+    return out
+
+
+def proposals(*, path: Path | None = None) -> list[dict]:
+    """全部提案的当前状态（按提出时间升序）。"""
+    folded = _fold(_read_events(path))
+    return sorted(folded.values(),
+                  key=lambda p: (p.get("proposed_ts") or 0, p["id"]))
+
+
+def pending(*, path: Path | None = None) -> list[dict]:
+    return [p for p in proposals(path=path) if p["state"] == "proposed"]
+
+
+def track_record(rows: list[dict] | None = None, *,
+                 path: Path | None = None) -> dict:
+    """来源/主题战绩：landed vs (failed+evaluation_failed)。
+
+    这是选择评分的学习信号——只数真实结局，不数自述。样本太少时
+    评分侧自动忽略（见 score_proposal 的样本门槛）。
+    """
+    rows = proposals(path=path) if rows is None else rows
+    out: dict[str, dict[str, dict]] = {"source": {}, "theme": {},
+                                       "origin_kind": {}}
+    for p in rows:
+        if p["state"] not in ("landed", "failed", "evaluation_failed"):
+            continue
+        for dim, key in (("source", p.get("source") or "?"),
+                         ("theme", p.get("theme") or "?"),
+                         ("origin_kind", p.get("origin_kind") or "?")):
+            g = out[dim].setdefault(
+                str(key), {"landed": 0, "failed": 0, "rate": None,
+                           "_fitness": []})
+            g["landed" if p["state"] == "landed" else "failed"] += 1
+            fit = fitness(p)
+            if fit is not None:
+                g["_fitness"].append(fit)
+    for dim in out.values():
+        for g in dim.values():
+            n = g["landed"] + g["failed"]
+            # 拉普拉斯平滑：小样本不极端
+            g["rate"] = round((g["landed"] + 1) / (n + 2), 3)
+            g["n"] = n
+            fits = g.pop("_fitness")
+            g["avg_fitness"] = (round(sum(fits) / len(fits), 3)
+                                if fits else None)
+    return out
+
+
+def _frozen_touch(prop: dict, frozen: list[str] | None) -> list[str]:
+    """提案文本是否点名冻结区路径。点名 = 需要人批，不自动选择。
+
+    只做路径形状匹配（文本里出现的、像仓库相对路径的 token 与
+    冻结 pattern 做 fnmatch），不做语义猜测——语义判断归 discovery
+    检查者，这里是确定性底线。
+    """
+    if frozen is None:
+        try:
+            from agent_stack.flow.workspace import frozen_patterns
+            frozen = frozen_patterns()
+        except Exception:  # noqa: BLE001  # noqa: swallow（冻结清单读不到=fail-closed 全冻结）
+            frozen = ["**"]
+    if frozen == ["**"]:
+        return ["**"]
+    text = " ".join(str(prop.get(k) or "") for k in
+                    ("problem", "proposal", "diff_vs_self", "root_cause"))
+    tokens = set(re.findall(r"[A-Za-z0-9_./*-]+/[A-Za-z0-9_./*-]+", text))
+    hits = []
+    for tok in tokens:
+        tok = tok.strip(".,;:()[]{}'\"`")
+        for pat in frozen:
+            if fnmatch.fnmatch(tok, pat) or fnmatch.fnmatch(
+                    tok, pat.rstrip("/*") + "/*"):
+                hits.append(tok)
+                break
+    return sorted(set(hits))
+
+
+def risk_grade(prop: dict, frozen: list[str] | None = None) -> str:
+    """落地风险分级（借 life 环 auto/guarded/defer 语义）：
+
+    defer   点名冻结区——需人批，永不自动选择；
+    auto    只触及 docs/skills 类低风险面；
+    guarded 触及 src/scripts/config 或路径不明——可自动立项，
+            但评分扣分且种子要求更强验证（改坏了要能自恢复）。
+    """
+    if _frozen_touch(prop, frozen):
+        return "defer"
+    text = " ".join(str(prop.get(k) or "") for k in
+                    ("problem", "proposal", "diff_vs_self", "root_cause"))
+    tokens = [t.strip(".,;:()[]{}'\"`") for t in
+              re.findall(r"[A-Za-z0-9_./*-]+/[A-Za-z0-9_./*-]+", text)]
+    if tokens and all(t.startswith(("docs/", "skills/")) for t in tokens):
+        return "auto"
+    return "guarded"
+
+
+def fitness(prop: dict) -> float | None:
+    """结局可比较分（借 life fitness 口径）：真交付为正、轮数扣分。
+
+    manual/infra 不进排名的原则落在这里：只有 landed/failed/
+    evaluation_failed 有分，needs_human/expired 返回 None。
+    """
+    state = prop.get("state")
+    outcome = prop.get("outcome") or {}
+    rounds = int(outcome.get("rounds_total") or 0)
+    if state == "landed":
+        return round(1.0 - min(rounds, 10) * 0.05, 3)
+    if state == "failed":
+        return round(-1.0 - min(rounds, 10) * 0.02, 3)
+    if state == "evaluation_failed":
+        return -0.5
+    return None
+
+
+def score_proposal(prop: dict, *, record: dict | None = None,
+                   weak_themes: set | None = None,
+                   frozen: list[str] | None = None,
+                   now: float | None = None) -> dict:
+    """确定性价值评分。返回 {score, parts, eligible, needs_human, why}。
+
+    分项全部可核对：证据强度、成本、风险、分析器可信度、来源/主题
+    战绩、弱主题加成、等待老化。reject 与冻结触碰直接不合格——
+    前者是负知识，后者要人批，都不该被自动选走。
+    """
+    parts: dict[str, float] = {}
+    if prop.get("reuse_mode") == "reject":
+        return {"score": -999.0, "parts": {"reject": -999.0},
+                "eligible": False, "needs_human": False,
+                "risk_grade": "defer",
+                "why": "reuse_mode=reject：负知识，不立项"}
+    hits = _frozen_touch(prop, frozen)
+    if hits:
+        return {"score": -999.0, "parts": {"frozen": -999.0},
+                "eligible": False, "needs_human": True,
+                "risk_grade": "defer",
+                "why": f"点名冻结区 {hits[:3]}：需人批，不自动选择"}
+    grade = risk_grade(prop, frozen=frozen)
+    parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
+    analyzer = str(prop.get("analyzer") or "")
+    if prop.get("origin_kind") == "internal" and analyzer == "deterministic":
+        parts["origin"] = 0.65         # 指标阈值规则：数字真，但判断粗，
+                                       # 不压过管理者模型体检的综合判断
+    elif prop.get("origin_kind") == "internal":
+        parts["origin"] = 1.0          # 管理者模型体检 + 内部证据
+    elif analyzer == "model":
+        parts["origin"] = 0.9          # 模型深度对比 + 来源回填
+    elif analyzer.startswith("deterministic-fallback"):
+        parts["origin"] = 0.45         # 降级产出，质量打折但不丢弃
+    elif analyzer == "deterministic":
+        parts["origin"] = 0.55
+    else:
+        parts["origin"] = 0.7
+    evidence = prop.get("evidence") or []
+    parts["evidence"] = round(min(len(evidence), 4) * 0.08, 3)
+    src_kinds = {str(s.get("kind") or "") for s in (prop.get("sources") or [])
+                 if isinstance(s, dict)}
+    parts["sources"] = round(
+        min(len(src_kinds & {"github", "arxiv", "docs"}), 2) * 0.1, 3)
+    cost = str(prop.get("cost") or "").strip().lower()
+    parts["cost"] = {"small": 0.25, "medium": 0.0, "large": -0.3}.get(
+        cost, -0.05)
+    parts["risks"] = round(-0.05 * min(len(prop.get("risks") or []), 4), 3)
+    if prop.get("reuse_mode") == "adopt":
+        parts["reuse"] = 0.1
+    if str(prop.get("expected_benefit") or "").strip():
+        # 有预期收益的提案可复盘（结局能对照兑现），优先于只有问题描述的
+        parts["benefit"] = 0.15
+    if re.search(r"\d", str(prop.get("expected_benefit") or "")):
+        parts["quantified_benefit"] = 0.1
+    if weak_themes and prop.get("theme") in weak_themes:
+        parts["weak_theme"] = 0.3
+    record = record or {}
+    for dim, key, weight in (("source", prop.get("source"), 0.4),
+                             ("theme", prop.get("theme"), 0.6)):
+        g = (record.get(dim) or {}).get(str(key or ""))
+        if g and int(g.get("n") or 0) >= 2 and g.get("rate") is not None:
+            parts[f"track_{dim}"] = round(
+                (float(g["rate"]) - 0.5) * weight, 3)
+    proposed_ts = float(prop.get("proposed_ts") or 0)
+    if proposed_ts:
+        age_days = max(0.0, (_now_ts(now) - proposed_ts) / 86400)
+        parts["aging"] = round(min(age_days, 30.0) * 0.01, 3)
+    score = round(sum(parts.values()), 3)
+    return {"score": score, "parts": parts, "eligible": True,
+            "needs_human": False, "risk_grade": grade,
+            "why": "；".join(f"{k}={v:+.2f}" for k, v in parts.items())}
+
+
+def select_next(*, weak_themes: set | None = None,
+                frozen: list[str] | None = None,
+                now: float | None = None,
+                path: Path | None = None) -> dict | None:
+    """选下一条最值得立项的提案（评分最高者），附评分说明。
+
+    没有合格提案返回 None——宁可跑轮换种子，也不把 reject/冻结
+    提案塞进立项链。
+    """
+    rows = proposals(path=path)
+    record = track_record(rows)
+    best = None
+    for p in rows:
+        if p["state"] != "proposed":
+            continue
+        scored = score_proposal(p, record=record,
+                                weak_themes=weak_themes,
+                                frozen=frozen, now=now)
+        if not scored["eligible"]:
+            continue
+        cand = {**p, "score": scored["score"],
+                "score_parts": scored["parts"], "score_why": scored["why"],
+                "risk_grade": scored["risk_grade"]}
+        if best is None or (cand["score"], -cand.get("proposed_ts", 0)) > \
+                (best["score"], -best.get("proposed_ts", 0)):
+            best = cand
+    return best
+
+
+def record_proposals(new: list[dict], *, now: float | None = None,
+                     path: Path | None = None) -> dict:
+    """新提案入账。返回 {added, suppressed:[{id,reason}], persisted}。
+
+    去重对**全历史**做（不是只对队列）：同 id 已在账（非终局或
+    冷却期内）或与历史问题新颖度不足 → 抑制并说明。终局超过冷却
+    期的同类问题允许重提——世界变了，旧结论不该永久封禁新证据。
+    """
+    ts = _now_ts(now)
+    existing = _fold(_read_events(path))
+    history_problems: list[tuple[str, float]] = []
+    for p in existing.values():
+        closed_ts = float(p.get("closed_ts") or 0)
+        if p["state"] in TERMINAL_STATES and closed_ts and \
+                ts - closed_ts > REVISIT_COOLDOWN_S:
+            continue  # 冷却期满：不再抑制同类重提
+        history_problems.append((str(p.get("problem") or ""), ts))
+    added: list[dict] = []
+    suppressed: list[dict] = []
+    events: list[dict] = []
+    for raw in new or []:
+        if not isinstance(raw, dict):
+            continue
+        pid = str(raw.get("id") or "")
+        problem = str(raw.get("problem") or "")
+        if not pid or not problem:
+            suppressed.append({"id": pid, "reason": "缺 id/problem"})
+            continue
+        cur = existing.get(pid)
+        if cur and cur["state"] not in TERMINAL_STATES:
+            suppressed.append({"id": pid, "reason":
+                               f"已在账（state={cur['state']}）"})
+            continue
+        if cur and cur["state"] in TERMINAL_STATES:
+            closed_ts = float(cur.get("closed_ts") or
+                              cur.get("proposed_ts") or 0)
+            if ts - closed_ts <= REVISIT_COOLDOWN_S:
+                suppressed.append({"id": pid, "reason":
+                                   f"终局 {cur['state']} 冷却期内，"
+                                   "不重复提案"})
+                continue
+        nov = novelty(problem, [h for h, _ in history_problems])
+        if not nov["novel"]:
+            suppressed.append({"id": pid, "reason":
+                               f"与历史提案相似度 {nov['max_similarity']}"
+                               "（新颖度不足）"})
+            continue
+        prop = {k: raw.get(k) for k in (
+            "id", "source", "author", "origin_kind", "problem", "proposal",
+            "evidence", "sources", "diff_vs_self", "reuse_mode",
+            "root_cause", "expected_benefit", "cost", "risks", "theme",
+            "analyzer") if raw.get(k) not in (None, "")}
+        events.append({"event": "proposed", "id": pid, "ts": ts,
+                       "at": _fmt(ts), "proposal": prop})
+        added.append({**prop, "state": ("rejected_knowledge"
+                                        if prop.get("reuse_mode") == "reject"
+                                        else "proposed"),
+                      "proposed_ts": ts, "proposed_at": _fmt(ts)})
+        history_problems.append((problem, ts))
+        existing[pid] = added[-1]
+    persisted = _append(events, path) if events else True
+    return {"added": added, "suppressed": suppressed,
+            "persisted": persisted}
+
+
+def _transition(pid: str, kind: str, *, outcome: dict | None = None,
+                topic: str = "", now: float | None = None,
+                path: Path | None = None) -> bool:
+    pid = str(pid or "").strip()
+    if not pid:
+        return False
+    cur = _fold(_read_events(path)).get(pid)
+    if cur is None or kind not in _TRANSITIONS.get(cur["state"], set()):
+        return False
+    ts = _now_ts(now)
+    event = {"event": kind, "id": pid, "ts": ts, "at": _fmt(ts)}
+    if topic:
+        event["topic"] = topic
+    if outcome:
+        event["outcome"] = {k: v for k, v in outcome.items()
+                            if v not in (None, "")}
+    return _append([event], path)
+
+
+def mark_selected(pid: str, topic: str, *, now: float | None = None,
+                  path: Path | None = None) -> bool:
+    return _transition(pid, "selected", topic=str(topic or ""),
+                       now=now, path=path)
+
+
+def mark_evaluation_failed(pid: str, *, note: str = "",
+                           now: float | None = None,
+                           path: Path | None = None) -> bool:
+    return _transition(pid, "evaluation_failed",
+                       outcome={"note": str(note or "")[:300]},
+                       now=now, path=path)
+
+
+def mark_outcome(pid: str, *, landed: bool, outcome: dict | None = None,
+                 now: float | None = None,
+                 path: Path | None = None) -> bool:
+    """topic 终局 → landed/failed + 复盘。幂等：终局后重复调用
+    返回 False（非法转移），不会重复记账。"""
+    return _transition(pid, "landed" if landed else "failed",
+                       outcome=outcome or {}, now=now, path=path)
+
+
+def expire_stale(*, now: float | None = None,
+                 path: Path | None = None) -> list[str]:
+    """过期清扫：待选超过 TTL 的提案标记 expired（留痕不删除）。"""
+    ts = _now_ts(now)
+    expired = []
+    for p in pending(path=path):
+        if ts - float(p.get("proposed_ts") or ts) > PENDING_TTL_S:
+            if _transition(p["id"], "expired",
+                           outcome={"note": "待选超过 90 天未被选中"},
+                           now=ts, path=path):
+                expired.append(p["id"])
+    return expired
+
+
+def research_memory(*, path: Path | None = None) -> dict:
+    """给 explorer 的研究记忆：已研究过的外部来源与被拒主题。
+
+    探索者不该每轮重新查同一批 repo/论文。返回已见来源 URL 集合、
+    负知识（reject）主题与终局问题清单，管线据此跳过/降权。
+    """
+    rows = proposals(path=path)
+    urls: set[str] = set()
+    rejected_themes: dict[str, int] = {}
+    for p in rows:
+        for s in p.get("sources") or []:
+            if isinstance(s, dict) and s.get("url"):
+                urls.add(str(s["url"]))
+        if p["state"] == "rejected_knowledge":
+            theme = str(p.get("theme") or "?")
+            rejected_themes[theme] = rejected_themes.get(theme, 0) + 1
+    return {"seen_urls": sorted(urls),
+            "rejected_themes": rejected_themes,
+            "known_problems": [str(p.get("problem") or "") for p in rows]}
+
+
+def reconcile(store, *, now: float | None = None,
+              path: Path | None = None, log=None) -> dict:
+    """对账：selected 提案的 topic 已终局 → 回写 landed/failed+复盘。
+
+    这是此前缺失的那一格：没人调用结局回写，账就永远停在
+    "立项了"。对账由 autonomy 每轮 tick 顺带做（幂等，可重跑），
+    不依赖 topic 关闭路径记得通知谁——关闭路径有很多条，对账
+    只有一处，漏不掉。
+    """
+    log = log or (lambda m: None)
+    ts = _now_ts(now)
+    done: list[dict] = []
+    for p in proposals(path=path):
+        if p["state"] != "selected" or not p.get("topic"):
+            continue
+        topic = str(p["topic"])
+        try:
+            t = store.load(topic) if store.exists(topic) else None
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个 topic 读不到跳过，下轮再对）
+            t = None
+        if t is None:
+            continue
+        phase = str(getattr(t, "phase", "") or "")
+        if phase not in ("closed", "failed", "quarantined"):
+            continue
+        rounds = {k: int(v) for k, v in (getattr(t, "rounds", {}) or {}).items()
+                  if isinstance(v, (int, float)) and k != "infra_streak"}
+        outcome = {
+            "topic": topic, "phase": phase,
+            "closed_reason": str(getattr(t, "closed_reason", "") or "")[:200],
+            "rounds_total": sum(rounds.values()),
+            "expected_benefit": str(p.get("expected_benefit") or "")[:200],
+            "review": ("交付完成：对照预期收益复核是否兑现"
+                       if phase == "closed" else
+                       "未交付：失败原因已入账，同类提案冷却期内抑制"),
+        }
+        outcome["fitness"] = fitness(
+            {"state": "landed" if phase == "closed" else "failed",
+             "outcome": outcome})
+        if mark_outcome(p["id"], landed=(phase == "closed"),
+                        outcome=outcome, now=ts, path=path):
+            done.append({"id": p["id"], "topic": topic, "phase": phase})
+            log(f"  · 进化对账：{p['id']} → {topic} {phase}")
+    return {"reconciled": done, "count": len(done)}
+
+
+def summary(*, now: float | None = None,
+            path: Path | None = None) -> dict:
+    """一页进化状态：各状态计数、待选 Top、战绩、最近终局。"""
+    rows = proposals(path=path)
+    counts: dict[str, int] = {}
+    for p in rows:
+        counts[p["state"]] = counts.get(p["state"], 0) + 1
+    record = track_record(rows)
+    pend = []
+    for p in rows:
+        if p["state"] != "proposed":
+            continue
+        scored = score_proposal(p, record=record, now=now)
+        pend.append({"id": p["id"], "source": p.get("source"),
+                     "theme": p.get("theme"),
+                     "problem": str(p.get("problem") or "")[:120],
+                     "score": scored["score"],
+                     "eligible": scored["eligible"],
+                     "needs_human": scored["needs_human"],
+                     "risk_grade": scored["risk_grade"],
+                     "why": scored["why"]})
+    pend.sort(key=lambda x: -x["score"])
+    recent = [p for p in rows if p["state"] in TERMINAL_STATES]
+    recent.sort(key=lambda p: -(p.get("closed_ts") or
+                                p.get("proposed_ts") or 0))
+    # 枯竭自证：没有合格提案时说清为什么、下次何时可能有，
+    # 而不是只报一个空队列（查过真没有 vs 结构性枯竭要分开）。
+    ts = _now_ts(now)
+    eligible_n = sum(1 for x in pend if x["eligible"])
+    human_n = sum(1 for x in pend if x["needs_human"])
+    revisit = [float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S
+               for p in recent
+               if float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S > ts]
+    if eligible_n:
+        starvation = ""
+    elif human_n and human_n == len(pend):
+        starvation = "待选提案全部点名冻结区，等人批"
+    elif pend:
+        starvation = "待选提案均不合格（reject/冻结），等新提案"
+    elif counts.get("selected"):
+        starvation = "无待选提案，已立项提案在飞，等对账结局"
+    else:
+        starvation = "无待选提案，等 explorer/manager 下一轮产出"
+    diagnostics = {
+        "eligible_pending": eligible_n,
+        "needs_human_pending": human_n,
+        "in_flight": counts.get("selected", 0),
+        "starvation": starvation,
+        "next_revisit_ts": min(revisit) if revisit else None,
+    }
+    return {
+        "counts": counts, "total": len(rows),
+        "diagnostics": diagnostics,
+        "pending_top": pend[:10],
+        "track_record": record,
+        "recent_outcomes": [
+            {"id": p["id"], "state": p["state"],
+             "topic": p.get("topic", ""),
+             "problem": str(p.get("problem") or "")[:120],
+             "outcome": p.get("outcome") or {}}
+            for p in recent[:10]],
+        "ledger": str(path or ledger_path()),
+    }

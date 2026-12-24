@@ -88,6 +88,8 @@ class LoopResult:
     rounds: int = 0
     history: list[list[str]] = field(default_factory=list)
     arbitration: dict = field(default_factory=dict)
+    #: checker 面板汇总留痕（分歧率/每位原判）；面板未开启时为空 dict。
+    panel: dict = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -197,6 +199,10 @@ def record(store, topic: str, gate: str, res: LoopResult,
     if res.arbitration:
         ev["history"] = res.history
         ev["arbitration"] = res.arbitration
+    _panel = res.panel or (v.effort or {}).get("panel")
+    if _panel:
+        # 分歧率与每位原判进账本：checker 独立性校准的数据源。
+        ev["panel"] = _panel
     if target:
         ev["target"] = target
     _m = _review_metrics(res.history)
@@ -220,6 +226,10 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
     arbitration_used = False
     cwd = getattr(unit, "worktree", None) or getattr(unit, "cwd", None)
     from agent_stack.agents.checker import arbitration_safe, enforce_verdict
+    # checker 面板可选接线（默认关）：开关开时判位换成面板包装器，
+    # 循环其余逻辑不变；关时 checker 原样，行为与接线前一致。
+    from agent_stack.flow.checker_panel_wiring import maybe_wrap
+    checker = maybe_wrap(checker, log=log)
 
     for r in range(round_no_start, round_no_start + max(1, max_rounds)):
         # **每轮开头先问该不该停**。这一轮要跑一次闸门（最坏 3 个候选模型 ×
@@ -229,7 +239,7 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
             log(f"  ⇢ 停止中：第 {r} 轮审查不跑，也不再返工"
                 f"（{SHUTDOWN.reason()}）")
             return LoopResult(outcome=LoopOutcome.STOPPED.value, verdict=last,
-                              rounds=r - round_no_start, history=history)
+                              rounds=r - round_no_start, history=history, panel=res.panel)
 
         material = unit.material()
         if not str(material or "").strip():
@@ -237,7 +247,7 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
             return LoopResult(outcome=LoopOutcome.BLOCKED.value,
                               verdict=Verdict(verdict=VerdictKind.MANUAL.value,
                                               reasons=["材料为空"]),
-                              rounds=r - round_no_start, history=history)
+                              rounds=r - round_no_start, history=history, panel=res.panel)
 
         # 生产者模型必须**每轮重新读**：`revise()` 可能换了模型（会话降级、
         # 上下文交接后换人）。在循环外读一次，第二轮以后排除的就是上一任家族。
@@ -246,23 +256,24 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
         v = enforce_verdict(v)
         last = v
         res.verdict, res.rounds = v, r - round_no_start + 1
+        res.panel = dict(getattr(checker, "last_panel", None) or {})
         if SHUTDOWN.requested():
             return LoopResult(outcome=LoopOutcome.STOPPED.value, verdict=v,
-                              rounds=res.rounds, history=history)
+                              rounds=res.rounds, history=history, panel=res.panel)
 
         # ① 上游不可用：不是产物的错，立即返回，不计失败
         if v.infra:
             log(f"  ! 第 {r} 轮审查未跑成："
                 f"{str((v.reasons or ['?'])[0])[:140]}")
             return LoopResult(outcome=LoopOutcome.INFRA.value, verdict=v,
-                              rounds=res.rounds, history=history)
+                              rounds=res.rounds, history=history, panel=res.panel)
 
         # ② 通过
         if v.passed:
             unit.accept()
             log(f"  ✓ 第 {r} 轮审查通过")
             return LoopResult(outcome=LoopOutcome.PASS.value, verdict=v,
-                              rounds=res.rounds, history=history)
+                              rounds=res.rounds, history=history, panel=res.panel)
 
         # ③ 重复、A-B-A 与连续大部持续重叠：停滞前最多一次独立仲裁。
         keys = _keys(v, cwd)
@@ -274,7 +285,7 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
             if callable(arb) and not arbitration_used:
                 if SHUTDOWN.requested():
                     return LoopResult(outcome=LoopOutcome.STOPPED.value, verdict=v,
-                                      rounds=res.rounds, history=history)
+                                      rounds=res.rounds, history=history, panel=res.panel)
                 arbitration_used = True
                 accepted_candidate = None
                 try:
@@ -301,7 +312,7 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
                     if SHUTDOWN.requested():
                         trace["outcome"] = "stopped"
                         return LoopResult(outcome=LoopOutcome.STOPPED.value, verdict=v,
-                                          rounds=res.rounds, history=history, arbitration=trace)
+                                          rounds=res.rounds, history=history, arbitration=trace, panel=res.panel)
                     if safe and candidate.passed:
                         accepted_candidate = candidate
                     elif safe and not candidate.infra:
@@ -313,18 +324,18 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
                 if SHUTDOWN.requested():
                     trace["outcome"] = "stopped"
                     return LoopResult(outcome=LoopOutcome.STOPPED.value, verdict=v,
-                                      rounds=res.rounds, history=history, arbitration=trace)
+                                      rounds=res.rounds, history=history, arbitration=trace, panel=res.panel)
                 if accepted_candidate is not None:
                     unit.accept()  # 落盘异常必须向上抛，不能吞成仲裁故障。
                     log(f"  ✓ 独立仲裁通过：{accepted_candidate.auditor_model}，cross_family=True")
                     return LoopResult(outcome=LoopOutcome.PASS.value, verdict=accepted_candidate,
-                                      rounds=res.rounds, history=history, arbitration=trace)
+                                      rounds=res.rounds, history=history, arbitration=trace, panel=res.panel)
             log(f"  ⊘ 第 {r} 轮停滞（{stalled}，{len(keys)} 条）；"
                 f"仲裁 outcome={trace.get('outcome', 'unavailable')} "
                 f"auditor={trace.get('auditor', '')} "
                 f"cross_family={trace.get('cross_family', False)}，保留原裁决交给人")
             return LoopResult(outcome=LoopOutcome.STALLED.value, verdict=v,
-                              rounds=res.rounds, history=history, arbitration=trace)
+                              rounds=res.rounds, history=history, arbitration=trace, panel=res.panel)
 
         # ④ 让生产者改
         log(f"  ↻ 第 {r} 轮未通过（{v.verdict}，"
@@ -334,14 +345,14 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
         except Exception as exc:  # noqa: BLE001
             log(f"  ! 返工失败：{type(exc).__name__}: {exc}")
             return LoopResult(outcome=LoopOutcome.BLOCKED.value, verdict=v,
-                              rounds=res.rounds, history=history)
+                              rounds=res.rounds, history=history, panel=res.panel)
         if not can:
             # **先问是不是我们自己要收工**，再问是上游挂了还是生产者改不动。
             # 顺序错了会把一次正常重启记成"上游不可用"或"这个 agent 不行"。
             if SHUTDOWN.requested():
                 log("  ⇢ 停止中：返工没跑成，本产物好坏不作结论")
                 return LoopResult(outcome=LoopOutcome.STOPPED.value, verdict=v,
-                                  rounds=res.rounds, history=history)
+                                  rounds=res.rounds, history=history, panel=res.panel)
             # 生产者自己说"改不动"才是 BLOCKED。还有一类：返工时那次调用
             # 根本没跑成（上游挂了、或空手而归）。判成 BLOCKED 会把产物钉死
             # ——实测 2026-11-04 规划三次全被记成"计划不合格"，而真实原因是
@@ -349,14 +360,14 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
             if unit.infra:
                 log(f"  ⏸ 第 {r} 轮返工未跑成（上游不可用），本轮不判产物好坏")
                 return LoopResult(outcome=LoopOutcome.INFRA.value, verdict=v,
-                                  rounds=res.rounds, history=history)
+                                  rounds=res.rounds, history=history, panel=res.panel)
             log("  ⊘ 生产者无法继续修改")
             return LoopResult(outcome=LoopOutcome.BLOCKED.value, verdict=v,
-                              rounds=res.rounds, history=history)
+                              rounds=res.rounds, history=history, panel=res.panel)
 
     log(f"  ⊘ {max_rounds} 轮用尽仍未通过")
     return LoopResult(outcome=LoopOutcome.EXHAUSTED.value, verdict=last,
-                      rounds=res.rounds, history=history)
+                      rounds=res.rounds, history=history, panel=res.panel)
 
 
 __all__ = ["Reviewable", "LoopResult", "review_loop", "record"]

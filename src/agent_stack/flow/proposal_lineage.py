@@ -18,22 +18,19 @@ Darwin Gödel Machine 的教训（2026-11 业界调研）：自我改进系统�
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
+
+from agent_stack.runtime.paths import life_dir as _paths_life_dir
 
 LEDGER_NAME = "lineage.jsonl"
 
 
 def _life_dir() -> Path:
-    """life 根目录。与 flow/autonomy._life 同一契约（env 可覆盖）；
-    惰性导入避免顶层循环依赖，拿不到就按同一 env 契约兜底。"""
-    try:
-        from agent_stack.flow.autonomy import _life as _aut_life
-        return _aut_life()
-    except Exception:  # noqa: swallow（主定义不可达时按同一 env 契约兜底：血统账少个路径不算失败）
-        return Path(os.environ.get("AGENT_STACK_LIFE_DIR")
-                    or (Path.home() / "life"))
+    """life 根目录：runtime.paths 唯一推导（认 AGENT_STACK_LIFE_DIR /
+    AGENT_STACK_HOME）。旧版先试 import 不存在的 autonomy._life、必落
+    兜底，而兜底只认 LIFE_DIR 不认 HOME——隔离环境下血统账写进真 ~/life。"""
+    return _paths_life_dir()
 
 
 def _ledger_path() -> Path:

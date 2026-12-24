@@ -24,7 +24,7 @@ from agent_stack.store.topic import TopicPhase, now
 
 GOVERNANCE_ACTIONS = frozenset({
     "inject_directive", "prune_and_replan", "force_split", "force_merge",
-    "arbitrate_contract",
+    "arbitrate_contract", "rebalance_shares", "prune_subtree",
 })
 FINAL_ACTIONS = frozenset({"keep_failed", "escalate_human"})
 
@@ -227,6 +227,8 @@ def _apply_decision(store, topic: str, unit_id: str, escalation_id: str,
         "parent_id": str(decision.get("parent_id") or ""),
         "cr_id": str(decision.get("cr_id") or ""),
         "approve": bool(decision.get("approve", False)),
+        "shares": dict(decision.get("shares") or {}),
+        "target_unit": str(decision.get("target_unit") or ""),
     }
     directive = QI.submit_governance(
         store, topic, unit_id, action, payload,

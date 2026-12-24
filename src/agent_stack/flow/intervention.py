@@ -406,13 +406,11 @@ def settle(store: TopicStore, topic: str, *keys: str) -> None:
     try:
         from agent_stack.flow import lessons as LS
         if LS is not None and LS.lessons_enabled():
-            import os as _os
-            life = _os.environ.get("AGENT_STACK_LIFE_DIR") or (
-                _os.environ.get("AGENT_STACK_HOME")
-                or str(Path.home())) + "/life"
+            from agent_stack.runtime.paths import life_dir
+            life = life_dir()
             prompt = "\n".join(
                 f"[{k}] {fb0}" for k, fb0 in hit_items(store, topic, hit))
-            LS.distill(store, topic, kind="human_fix", life_dir=Path(life),
+            LS.distill(store, topic, kind="human_fix", life_dir=life,
                        human_prompt=prompt)
     except Exception:  # noqa: BLE001  # noqa: swallow（教训提炼失败不拖交付：少一条教训，介入照常生效）
         pass

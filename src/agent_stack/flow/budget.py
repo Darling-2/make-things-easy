@@ -50,13 +50,13 @@ import hashlib
 import json
 import math
 import os
-import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
 from agent_stack.contracts import PausedBy, TopicPhase
 from agent_stack.flow import intake as INTAKE
 from agent_stack.ports import clock as PCLOCK
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.store.jsonio import atomic_json, read_json
 from agent_stack.store.topic import TopicStore, parse_ts
 
@@ -249,9 +249,6 @@ def snapshot(store: TopicStore, root_name: str) -> dict:
             "active_h_estimated": estimated, "per_topic": per}
 
 
-HERMES_DB = Path.home() / ".hermes" / "state.db"
-
-
 def _hermes_dbs(root=None) -> list:
     """hermes 会话库全集（真口径必须扫全）。
 
@@ -259,7 +256,8 @@ def _hermes_dbs(root=None) -> list:
     2026-11-20 实锤：SSO 13.25h 活跃全在 worker 库、顶层库 0 条——
     只读顶层 = 真口径恒 0，预算三态被毒化。root 供测试注入。
     """
-    home = Path(root) if root else Path.home() / ".hermes"
+    from agent_stack.runtime.paths import hermes_dir
+    home = Path(root) if root else hermes_dir()
     out = [home / "state.db"]
     prof = home / "profiles"
     if prof.is_dir():
@@ -586,10 +584,10 @@ def tick(ctx: Any) -> dict:
 def _git(repo: Path, args: list[str]) -> tuple[int, str, str]:
     """git 子进程薄壳（cwd=repo，捕获输出；坏环境返回 rc=127 不抛）。"""
     try:
-        r = subprocess.run(["git", *args], cwd=str(repo),
-                           capture_output=True, text=True, timeout=60)
+        r = GITCMD.run(list(args), cwd=str(repo),
+                       capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout or "", r.stderr or ""
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, GITCMD.GitConfigDanger) as exc:
         return 127, "", f"{type(exc).__name__}: {exc}"
 
 

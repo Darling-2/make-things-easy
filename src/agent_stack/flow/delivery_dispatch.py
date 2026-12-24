@@ -22,6 +22,66 @@ from agent_stack.store import delivery_outbox as OUTBOX
 from agent_stack.store.jsonio import atomic_json, read_json_object
 from agent_stack.store.topic import TopicPhase, TopicStore, now
 
+# ── Topic 关闭 hook（可选观测/导出接线点）────────────────────────────
+# flow 层不能反向 import apps（arch-map 分层锁），所以这里只提供注册表：
+# 组合根（scripts/flow.py 等入口）在配置了外部后端时把适配器注册进来
+# （如 apps.otel_pipeline.register_export_hook）。未注册任何 hook 时
+# finalize_topic 行为与接线前逐字节一致；hook 失败只留痕、绝不阻塞交付、
+# 不写 pending、不改收口结论。hook 签名 fn(store, topic) -> dict|None，
+# 返回 dict 的 status/reason/spans/error 字段进事件账。
+_TOPIC_CLOSED_HOOKS: list = []
+_HOOKS_LOCK = threading.Lock()
+
+
+def register_topic_closed_hook(fn) -> bool:
+    """注册关闭 hook（按函数身份去重）。返回是否新增。"""
+    with _HOOKS_LOCK:
+        if any(h is fn for h in _TOPIC_CLOSED_HOOKS):
+            return False
+        _TOPIC_CLOSED_HOOKS.append(fn)
+        return True
+
+
+def clear_topic_closed_hooks() -> None:
+    """清空 hook 注册表（测试隔离用）。"""
+    with _HOOKS_LOCK:
+        _TOPIC_CLOSED_HOOKS.clear()
+
+
+def _run_topic_closed_hooks(store: TopicStore, topic: str) -> None:
+    """终态收口成功后跑 hook。任何失败只写事件账，不上抛。"""
+    with _HOOKS_LOCK:
+        hooks = list(_TOPIC_CLOSED_HOOKS)
+    if not hooks:
+        return
+    try:
+        phase = store.load(topic).phase
+    except Exception:  # noqa: swallow（读不到终态就不跑 hook，不能拖垮已完成的收口）
+        return
+    if phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+        return
+    for fn in hooks:
+        name = getattr(fn, "__name__", type(fn).__name__)
+        try:
+            result = fn(store, topic)
+            detail = result if isinstance(result, dict) else {}
+            store.append_event(topic, {
+                "event": "delivery.topic_closed_hook",
+                "hook": name,
+                "status": str(detail.get("status") or "ok"),
+                "reason": str(detail.get("reason") or "")[:200],
+                "spans": detail.get("spans"),
+                "error": str(detail.get("error") or "")[:300],
+            })
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（hook 失败留痕不阻塞交付）
+            try:
+                store.append_event(topic, {
+                    "event": "delivery.topic_closed_hook_failed",
+                    "hook": name,
+                    "why": f"{type(exc).__name__}: {exc}"[:300]})
+            except Exception:  # noqa: BLE001  # noqa: swallow（审计写失败不覆盖已完成的收口）
+                pass
+
 
 def _summary(dest: Path) -> str:
     for name in ("report.md", "README.md", "ASSEMBLY-REPORT.md"):
@@ -186,8 +246,11 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
     """投递一行；发送前抢占行级租约，避免并发重复调用外部 sink。"""
     store = store or TopicStore()
     item = str(row.get("id") or "")
+    # dispatch_one 是显式投递指定行（人工/即时重试），force 绕退避；
+    # dispatch_due 已走 due() 过滤，不受影响。
     claimed = OUTBOX.claim(
-        item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}")
+        item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}",
+        force=True)
     if claimed is None:
         return OUTBOX.load(item) or row
     row = claimed
@@ -270,6 +333,8 @@ def finalize_topic(store: TopicStore, topic: str, *, force: bool = False,
         _mark_pending(store, topic, collect=collect, error=exc)
         raise
     _clear_pending(store, topic)
+    # 可选观测导出（OTel 等）：收口已成功才跑，失败不回滚、不写 pending。
+    _run_topic_closed_hooks(store, topic)
     return out
 
 
@@ -497,5 +562,6 @@ def dispatch_due(store: TopicStore | None = None, *, limit: int = 16,
             "queued": len(OUTBOX.list(state=OUTBOX.QUEUED, limit=10_000))}
 
 
-__all__ = ["build_payload", "default_sink", "dispatch_due", "dispatch_one",
-           "finalize_topic", "retry_pending_finalize"]
+__all__ = ["build_payload", "clear_topic_closed_hooks", "default_sink",
+           "dispatch_due", "dispatch_one", "finalize_topic",
+           "register_topic_closed_hook", "retry_pending_finalize"]

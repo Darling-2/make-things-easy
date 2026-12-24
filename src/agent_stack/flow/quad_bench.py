@@ -1,27 +1,269 @@
-"""Quad vs single-lead 同预算基准骨架。
+"""Quad vs single-lead 同预算基准（equal-budget）。
 
 目的不是用 MBPP 分数证明多 agent，而是测分解真正可能赢/输的任务族：
 可并行 breadth、强耦合 negative control、接口演化、故障注入、长上下文。
 隐藏验收不进入 prompt；每个 arm 共享 token/wall/tool-call 上限与初始状态。
 当前提供可复现的 manifest、fake harness 与配对统计；真实 adapter 必须把
 模型、供给快照、attempt ledger 与隐藏验收结果写回同一行，不能只报平均分。
+
+报告口径（equal-budget audit，本模块是单一事实源，eval_paper 复用）：
+  · fake 行只验证 harness 形状，``capability_claim`` 恒 False；
+  · fake/未知模式行混入 live 报告 → 拒绝出报告（ReportRefusedError）；
+  · 已知 budget_tokens 在同题各臂间不一致 → 拒绝出结论（同上）；
+  · ``capability_claim`` 仅当全部行 live + 同预算（已知正数且一致）
+    + 隐藏验收逐行齐全（hidden_acceptance_passed 为 bool）时才为 True；
+    其余情况报告只能作描述性汇总，结论 withheld 并逐条点名原因。
+单行永远不自称 capability_claim——同预算是跨臂属性，只能由报告层判定。
+目的不是用玩具题证明多 agent，而是测分解真正可能赢/输的任务族：
+可并行 breadth、强耦合 negative control、接口演化、故障注入、
+长上下文。纪律（缺一不可，否则数字没有资格叫 equal-budget）：
+
+- 隐藏验收不进入 prompt，run 后在工作区后置执行；
+- 每臂同 token/wall/tool-call 预算帽，超支 = censored 且按失败计
+  （intention-to-treat），不删除、不事后剔题；
+- 成本由控制面计量（eval_paper 的 meter/账本），外部 adapter
+  自报 usage 只作参考且必须标注 usage_source=self_reported，
+  缺失记 null + usage_unknown，不把未知写成 0；
+- 两臂交错执行（ABBA，seed 钉死）防供给漂移与时段效应；
+- 主指标 = 隐藏验收通过率的题级配对差 + bootstrap 95% CI；
+  同题多次重复先题内取均值，题数才是有效样本（伪重复不冒充 n）；
+- capability_claim 只在真实模式、全行用量已知、模型一致、
+  题数达门槛时为真；fake 永远为假。
+
+真实臂实现见 scripts/eval_paper.py（Q1 Quad 臂 + S1 单 lead 臂，
+共用 session driver/供给/预算执法）；本模块是 manifest、外部
+adapter 与配对统计的共享底座。
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import random
 import statistics
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-#: Q1 与 eval_paper 的现役 Quad 臂同名（同预算账本口径）；fake 模式
-#: 只验证 harness 形状，不代表能力（见 fake_run）。
 ARMS = ("single_lead", "quad_direct", "quad_adaptive", "flat_fanout", "Q1")
 FAMILIES = ("parallel_breadth", "coupled_negative", "interface_evolution",
             "fault_injection", "long_context")
+#: capability_claim 的最小题数：低于此只能叫 smoke/pilot 管道验证。
+MIN_TASKS_FOR_CLAIM = 10
+_BOOTSTRAP_N = 10000
+_BOOTSTRAP_SEED = 20271117
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+class ReportRefusedError(ValueError):
+    """报告口径违规（fake 混入 live / 已知预算不一致）：拒绝出结论。
+
+    与"证据不齐"（预算未知、隐藏验收缺失、纯 fake）区分：后者仍可出
+    描述性汇总，只是 capability_claim=False、结论 withheld；前者说明
+    数据本身不可比，继续汇总只会产出误导性数字，必须 fail-closed。
+    """
+
+
+def row_mode(row: dict) -> str:
+    """单行模式归一：``fake`` / ``live`` / ``unknown``（fail-closed）。
+
+    任一 fake 标记（mode/executor=fake、fake=True、model 以 fake 开头）
+    都判 fake——标着 live 却带 fake 标记的行按 fake 处理，不给它混进
+    live 报告的机会。quad_bench 的 command 模式是真 adapter 执行，
+    归 live；无任何标记的历史行归 unknown（不冒充 live）。
+    """
+    mode = str(row.get("mode") or row.get("executor") or "").strip().lower()
+    model = str(row.get("model") or "").strip().lower()
+    if mode == "fake" or row.get("fake") is True or model.startswith("fake"):
+        return "fake"
+    if mode in ("live", "command"):
+        return "live"
+    return "unknown"
+
+
+def row_budget_tokens(row: dict) -> int | None:
+    """单行 budget_tokens：顶层字段优先，其次 budget.tokens。
+
+    只认正整数（bool 不是 int、0/负数=不限或未配、非整数一律未知）；
+    未知返回 None——读不到的数写 null 不写 0，同预算判定不拿未知充数。
+    """
+    raw = row.get("budget_tokens")
+    if raw is None and isinstance(row.get("budget"), dict):
+        raw = row["budget"].get("tokens")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if float(raw) != val or val <= 0:
+        return None
+    return val
+
+
+def _row_task(row: dict) -> str:
+    return str(row.get("task") or row.get("task_id") or "")
+
+
+def _row_label(row: dict) -> str:
+    return (f"{_row_task(row) or '?'}/{row.get('arm') or '?'}"
+            f"/k{row.get('k', '-')}")
+
+
+def equal_budget_audit(rows: list[dict]) -> dict:
+    """同预算 + 模式纯度 + 隐藏验收齐全性的确定性审计（纯函数）。
+
+    返回字段：
+      mode            fake / live / unknown / mixed / empty
+      consistent      无硬违规（fake/未知混入 live、已知预算同题跨臂
+                      或同题同臂内不一致）——False 时报告必须拒绝
+      equal_budget    全部行预算已知正数且同题各臂一致
+      hidden_complete 全部行 hidden_acceptance_passed 为 bool
+      capability_claim 仅 live + equal_budget + hidden_complete +
+                      用量全已知 + 模型一致 + 题数≥MIN_TASKS_FOR_CLAIM
+                      时 True（整合裁决：两线口径合一取严，单一事实源）
+      problems        硬违规逐条点名（consistent=False 的原因）
+      withheld_reasons 结论 withheld 的原因（证据不齐/纯 fake 等）
+      budgets_by_arm  {arm: [已知预算…]}（排序去重）
+    预算按题比较：逐题预算可以不同（难题给多），但同题各臂必须相同，
+    否则臂间差异无法归因于编排层。
+    """
+    rows = list(rows or [])
+    modes = [row_mode(r) for r in rows]
+    problems: list[str] = []
+    withheld: list[str] = []
+    if not rows:
+        return {"mode": "empty", "consistent": True, "equal_budget": False,
+                "hidden_complete": False, "capability_claim": False,
+                "conclusion_allowed": False, "problems": [],
+                "withheld_reasons": ["no_rows: 无任何 run 行"],
+                "budgets_by_arm": {}, "n": 0, "n_live": 0, "n_fake": 0,
+                "n_unknown_mode": 0, "n_hidden_present": 0,
+                "n_tasks": 0, "models": []}
+    n_live = modes.count("live")
+    n_fake = modes.count("fake")
+    n_unknown = modes.count("unknown")
+    if n_live and (n_fake or n_unknown):
+        bad = [_row_label(r) for r, m in zip(rows, modes) if m != "live"]
+        problems.append(
+            "fake_or_unknown_mixed_into_live: live 报告混入非 live 行 "
+            + ", ".join(bad[:8])
+            + (f" 等 {len(bad)} 行" if len(bad) > 8 else ""))
+        mode = "mixed"
+    elif n_live:
+        mode = "live"
+    elif n_fake and not n_unknown:
+        mode = "fake"
+    elif n_unknown and not n_fake:
+        mode = "unknown"
+    else:
+        mode = "mixed"
+        problems.append(
+            "fake_and_unknown_mixed: fake 行与未知模式行混杂，口径不可比")
+    # 预算：同题同臂内必须单一、同题跨臂必须一致、全部已知才算同预算。
+    by_task_arm: dict[tuple[str, str], set[int]] = {}
+    budgets_by_arm: dict[str, set[int]] = {}
+    n_budget_known = 0
+    for r in rows:
+        budget = row_budget_tokens(r)
+        arm = str(r.get("arm") or "")
+        budgets_by_arm.setdefault(arm, set())
+        if budget is None:
+            continue
+        n_budget_known += 1
+        by_task_arm.setdefault((_row_task(r), arm), set()).add(budget)
+        budgets_by_arm[arm].add(budget)
+    for (task, arm), vals in sorted(by_task_arm.items()):
+        if len(vals) > 1:
+            problems.append(
+                f"budget_mismatch: {task}/{arm} 同臂内 budget_tokens "
+                f"不一致 {sorted(vals)}")
+    tasks = sorted({_row_task(r) for r in rows})
+    for task in tasks:
+        per_arm = {arm: sorted(vals) for (t, arm), vals
+                   in sorted(by_task_arm.items()) if t == task}
+        distinct = {v for vals in per_arm.values() for v in vals}
+        if len(distinct) > 1:
+            problems.append(
+                f"budget_mismatch: task={task} 各臂 budget_tokens 不一致 "
+                + ", ".join(f"{a}={v}" for a, v in per_arm.items()))
+    equal_budget = (n_budget_known == len(rows) and not problems)
+    if n_budget_known < len(rows):
+        missing = [_row_label(r) for r in rows
+                   if row_budget_tokens(r) is None]
+        withheld.append(
+            "budget_tokens_unknown: 以下行预算未知/不限，无法证明同预算 "
+            + ", ".join(missing[:8])
+            + (f" 等 {len(missing)} 行" if len(missing) > 8 else ""))
+    n_hidden = sum(1 for r in rows
+                   if isinstance(r.get("hidden_acceptance_passed"), bool))
+    hidden_complete = n_hidden == len(rows)
+    if not hidden_complete:
+        missing = [_row_label(r) for r in rows
+                   if not isinstance(r.get("hidden_acceptance_passed"), bool)]
+        withheld.append(
+            "hidden_acceptance_missing: 以下行无隐藏验收结果 "
+            + ", ".join(missing[:8])
+            + (f" 等 {len(missing)} 行" if len(missing) > 8 else ""))
+    if mode == "fake":
+        withheld.append(
+            "mode=fake: fake 数据只验证 harness/账本形状，不是能力分数")
+    elif mode == "unknown":
+        withheld.append(
+            "mode=unknown: 行无 live 标记，不能作能力结论")
+    # token usage 明确未知（adapter 没回账）时同预算只是名义帽，
+    # 实测成本不可比——只在行显式标 token_usage_known=False 时 withheld，
+    # 历史行无此字段不追溯判死。
+    n_usage_unknown = sum(1 for r in rows
+                          if r.get("token_usage_known") is False
+                          or r.get("usage_unknown") is True)
+    if n_usage_unknown:
+        withheld.append(
+            f"token_usage_unknown: {n_usage_unknown} 行 token usage 未知，"
+            "实测成本不可比")
+    # 统计资格（capability 线）：题数不足只能叫 smoke/pilot；臂间
+    # 模型不一致则差异无法归因于编排。未知模型（缺失/unknown）不
+    # 冒充一致——与用量未知同理，量不到 ≠ 已证明。
+    n_tasks = len({t for t in (_row_task(r) for r in rows) if t})
+    models = sorted({str(r.get("model") or "unknown") for r in rows})
+    if mode == "live" and n_tasks < MIN_TASKS_FOR_CLAIM:
+        withheld.append(
+            f"too_few_tasks: 题数 {n_tasks} < {MIN_TASKS_FOR_CLAIM}，"
+            "只能叫 smoke/pilot 管道验证")
+    if mode == "live" and (len(models) != 1 or models == ["unknown"]):
+        withheld.append(
+            f"model_inconsistent: 臂间模型不一致或未知 {models}，"
+            "差异无法归因于编排层")
+    consistent = not problems
+    capability = bool(consistent and mode == "live" and equal_budget
+                      and hidden_complete and not n_usage_unknown
+                      and n_tasks >= MIN_TASKS_FOR_CLAIM
+                      and len(models) == 1 and models != ["unknown"])
+    return {"mode": mode, "consistent": consistent,
+            "equal_budget": bool(equal_budget),
+            "hidden_complete": bool(hidden_complete),
+            "capability_claim": capability,
+            "conclusion_allowed": capability,
+            "problems": problems,
+            "withheld_reasons": [] if capability else withheld,
+            "budgets_by_arm": {a: sorted(v)
+                               for a, v in sorted(budgets_by_arm.items())},
+            "n": len(rows), "n_live": n_live, "n_fake": n_fake,
+            "n_unknown_mode": n_unknown, "n_hidden_present": n_hidden,
+            "n_tasks": n_tasks, "models": models}
+
+
+def require_reportable(rows: list[dict]) -> dict:
+    """报告生成前的强制闸：硬违规抛 ReportRefusedError，否则返回审计。"""
+    audit = equal_budget_audit(rows)
+    if not audit["consistent"]:
+        raise ReportRefusedError(
+            "拒绝出结论（报告口径违规）：" + "；".join(audit["problems"]))
+    return audit
 
 
 def validate_manifest(data: dict) -> list[str]:
@@ -31,8 +273,11 @@ def validate_manifest(data: dict) -> list[str]:
         return ["manifest.tasks 必须是非空数组"]
     budget = data.get("budget") or {}
     for key in ("tokens", "wall_s", "tool_calls"):
-        if not isinstance(budget.get(key), (int, float)) or budget[key] <= 0:
+        if not _is_number(budget.get(key)) or budget[key] <= 0:
             problems.append(f"budget.{key} 必须是正数")
+    reps = data.get("repetitions", 1)
+    if not isinstance(reps, int) or isinstance(reps, bool) or reps < 1:
+        problems.append("repetitions 必须是 ≥1 的整数")
     seen = set()
     for task in tasks:
         if not isinstance(task, dict):
@@ -44,126 +289,290 @@ def validate_manifest(data: dict) -> list[str]:
         seen.add(tid)
         if task.get("family") not in FAMILIES:
             problems.append(f"{tid}: family 不在 {FAMILIES}")
-        if not str(task.get("prompt") or "").strip():
+        prompt = str(task.get("prompt") or task.get("goal") or "")
+        if not prompt.strip():
             problems.append(f"{tid}: prompt 为空")
-        if not str(task.get("hidden_acceptance") or "").strip():
+        hidden = task.get("hidden_acceptance")
+        hidden_text = hidden if isinstance(hidden, str) else json.dumps(
+            hidden, ensure_ascii=False) if hidden else ""
+        if not hidden_text.strip():
             problems.append(f"{tid}: hidden_acceptance 为空")
-        if str(task.get("hidden_acceptance") or "") in str(task.get("prompt") or ""):
+        elif hidden_text.strip() and hidden_text.strip() in prompt:
             problems.append(f"{tid}: 隐藏验收泄漏进 prompt")
+        setup = task.get("setup_files") or {}
+        if not isinstance(setup, dict):
+            problems.append(f"{tid}: setup_files 必须是对象")
+        else:
+            for rel in setup:
+                parts = Path(str(rel)).parts
+                if Path(str(rel)).is_absolute() or ".." in parts:
+                    problems.append(f"{tid}: setup_files 路径逃逸工作区：{rel!r}")
     return problems
+
+
+def _task_prompt(task: dict) -> str:
+    return str(task.get("prompt") or task.get("goal") or "")
+
+
+def _hidden_cmds(task: dict) -> list[str]:
+    raw = task.get("hidden_acceptance")
+    if isinstance(raw, str) and raw.strip():
+        return [raw]
+    if isinstance(raw, list):
+        return [str(c) for c in raw if str(c).strip()]
+    return []
 
 
 def fake_run(manifest: dict, arms: list[str]) -> list[dict]:
     """确定性 harness 自检；分数只验证账本形状，不代表能力。"""
     rows = []
     budget = manifest["budget"]
-    for task in manifest["tasks"]:
-        for arm in arms:
-            digest = hashlib.sha256(
-                f"{task['id']}|{arm}".encode()).hexdigest()
-            score = int(digest[:4], 16) / 65535
-            rows.append({
-                "schema": "quad_bench_result_v1", "task_id": task["id"],
-                "family": task["family"], "arm": arm, "mode": "fake",
-                "score": round(score, 4), "passed": score >= 0.5,
-                "tokens": min(int(budget["tokens"]), 1000 + int(digest[4:8], 16) % 9000),
-                "wall_s": min(float(budget["wall_s"]), 1 + int(digest[8:12], 16) % 60),
-                "tool_calls": min(int(budget["tool_calls"]), int(digest[12:14], 16) % 40),
-                "budget": budget, "model": "fake", "supply_snapshot": "fake",
-                "failure_reason": "" if score >= 0.5 else "fake_hidden_acceptance",
-            })
-    return rows
-
-
-def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]:
-    """真实 adapter：每 arm 在隔离临时工作区跑外部命令，隐藏验收后置执行。
-
-    adapter 命令模板可用 {arm} {task_id} {workspace} {prompt_file}；
-    它只拿到 prompt，拿不到 hidden_acceptance。结果行记录 wall 与
-    验收成败；tokens/tool_calls 由 adapter 在 workspace 写
-    bench_usage.json（{tokens, tool_calls, model}）时采信，否则记 null，
-    不把未知写成 0。
-    """
-    rows = []
-    budget = manifest["budget"]
-    for task in manifest["tasks"]:
-        for arm in arms:
-            started = time.monotonic()
-            failure = ""
-            with tempfile.TemporaryDirectory(prefix="quad-bench-") as td:
-                ws = Path(td)
-                for rel, content in (task.get("setup_files") or {}).items():
-                    target = ws / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(str(content), encoding="utf-8")
-                prompt_file = ws / "prompt.md"
-                prompt_file.write_text(str(task["prompt"]), encoding="utf-8")
-                cmd = (adapter_cmd.replace("{arm}", arm)
-                       .replace("{task_id}", task["id"])
-                       .replace("{workspace}", str(ws))
-                       .replace("{prompt_file}", str(prompt_file)))
-                try:
-                    proc = subprocess.run(cmd, shell=True, cwd=ws,
-                                          timeout=float(budget["wall_s"]),
-                                          capture_output=True, text=True)
-                    if proc.returncode != 0:
-                        failure = f"adapter rc={proc.returncode}: {proc.stderr[-200:]}"
-                except subprocess.TimeoutExpired:
-                    failure = "adapter timeout"
-                usage = {}
-                usage_file = ws / "bench_usage.json"
-                if usage_file.is_file():
-                    try:
-                        usage = json.loads(usage_file.read_text(encoding="utf-8"))
-                    except ValueError:
-                        usage = {}
-                passed = False
-                if not failure:
-                    verify = subprocess.run(
-                        str(task["hidden_acceptance"]), shell=True, cwd=ws,
-                        timeout=120, capture_output=True, text=True)
-                    passed = verify.returncode == 0
-                    if not passed:
-                        failure = "hidden_acceptance_failed"
+    reps = int(manifest.get("repetitions") or 1)
+    for rep in range(reps):
+        for task in manifest["tasks"]:
+            for arm in arms:
+                digest = hashlib.sha256(
+                    f"{task['id']}|{arm}|{rep}".encode()).hexdigest()
+                score = int(digest[:4], 16) / 65535
                 rows.append({
                     "schema": "quad_bench_result_v1", "task_id": task["id"],
-                    "family": task["family"], "arm": arm, "mode": "command",
-                    "score": 1.0 if passed else 0.0, "passed": passed,
-                    "tokens": usage.get("tokens"),
-                    "wall_s": round(time.monotonic() - started, 3),
-                    "tool_calls": usage.get("tool_calls"),
-                    "budget": budget, "model": usage.get("model", "unknown"),
-                    "supply_snapshot": usage.get("supply_snapshot", "unknown"),
-                    "failure_reason": failure,
+                    "family": task["family"], "arm": arm, "mode": "fake",
+                    "rep": rep, "fake": True,
+                    "hidden_acceptance_passed": score >= 0.5,
+                    "budget_tokens": int(budget["tokens"]),
+                    "score": round(score, 4),
+                    "passed": score >= 0.5,
+                    "tokens": min(int(budget["tokens"]),
+                                  1000 + int(digest[4:8], 16) % 9000),
+                    "wall_s": min(float(budget["wall_s"]),
+                                  1 + int(digest[8:12], 16) % 60),
+                    "tool_calls": min(int(budget["tool_calls"]),
+                                      int(digest[12:14], 16) % 40),
+                    "budget": budget, "model": "fake",
+                    "supply_snapshot": "fake", "usage_source": "fake",
+                    "usage_unknown": False, "censored": False,
+                    "capability_claim": False,
+                    "failure_reason": "" if score >= 0.5
+                    else "fake_hidden_acceptance",
                 })
     return rows
 
 
+def _run_order(tasks: list, arms: list[str], reps: int) -> list[tuple]:
+    """ABBA 交错：同一题两臂相邻、顺序逐题翻转，防时段/供给漂移。"""
+    order = []
+    for rep in range(reps):
+        for index, task in enumerate(tasks):
+            seq = list(arms) if (index + rep) % 2 == 0 else list(reversed(arms))
+            for arm in seq:
+                order.append((rep, task, arm))
+    return order
+
+
+def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]:
+    """真实外部 adapter：隔离工作区、隐藏验收后置、预算硬执法。
+
+    adapter 模板可用 {arm} {task_id} {workspace} {prompt_file}，
+    只拿到 prompt。tokens/tool_calls 由 adapter 写 bench_usage.json
+    自报——标注 usage_source=self_reported；超预算帽（token/tool/
+    wall）即 censored 且 passed=False（ITT），缺失用量记 null +
+    usage_unknown，该行不支撑 capability_claim。
+    """
+    rows = []
+    budget = manifest["budget"]
+    reps = int(manifest.get("repetitions") or 1)
+    for rep, task, arm in _run_order(manifest["tasks"], arms, reps):
+        started = time.monotonic()
+        failure = ""
+        censored = False
+        with tempfile.TemporaryDirectory(prefix="quad-bench-") as td:
+            ws = Path(td)
+            for rel, content in (task.get("setup_files") or {}).items():
+                target = (ws / rel).resolve()
+                if not str(target).startswith(str(ws.resolve())):
+                    failure = f"setup_files 路径逃逸：{rel!r}"
+                    break
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(str(content), encoding="utf-8")
+            prompt_file = ws / "prompt.md"
+            prompt_file.write_text(_task_prompt(task), encoding="utf-8")
+            cmd = (adapter_cmd.replace("{arm}", arm)
+                   .replace("{task_id}", task["id"])
+                   .replace("{workspace}", str(ws))
+                   .replace("{prompt_file}", str(prompt_file)))
+            if not failure:
+                try:
+                    proc = subprocess.run(
+                        cmd, shell=True, cwd=ws,
+                        timeout=float(budget["wall_s"]),
+                        capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        failure = (f"adapter rc={proc.returncode}: "
+                                   f"{proc.stderr[-200:]}")
+                except subprocess.TimeoutExpired:
+                    failure = "adapter timeout"
+                    censored = True
+            usage = {}
+            usage_file = ws / "bench_usage.json"
+            if usage_file.is_file():
+                try:
+                    usage = json.loads(usage_file.read_text(encoding="utf-8"))
+                except ValueError:
+                    usage = {}
+            tokens = usage.get("tokens") if _is_number(usage.get("tokens")) else None
+            tool_calls = (usage.get("tool_calls")
+                          if _is_number(usage.get("tool_calls")) else None)
+            wall_s = round(time.monotonic() - started, 3)
+            # 预算硬执法：超支不截断成“刚好达标”，如实 censored+失败。
+            if tokens is not None and tokens > float(budget["tokens"]):
+                censored = True
+                failure = failure or (
+                    f"budget_exceeded tokens={tokens}>{budget['tokens']}")
+            if tool_calls is not None and tool_calls > float(budget["tool_calls"]):
+                censored = True
+                failure = failure or (
+                    f"budget_exceeded tool_calls={tool_calls}"
+                    f">{budget['tool_calls']}")
+            if wall_s > float(budget["wall_s"]):
+                censored = True
+                failure = failure or "budget_exceeded wall_s"
+            passed = False
+            if not failure:
+                passed = True
+                for verify_cmd in _hidden_cmds(task):
+                    verify = subprocess.run(
+                        verify_cmd, shell=True, cwd=ws,
+                        timeout=120, capture_output=True, text=True)
+                    if verify.returncode != 0:
+                        passed = False
+                        failure = "hidden_acceptance_failed"
+                        break
+            rows.append({
+                "schema": "quad_bench_result_v1", "task_id": task["id"],
+                "family": task["family"], "arm": arm, "mode": "command",
+                "rep": rep, "score": 1.0 if passed else 0.0,
+                "passed": passed, "tokens": tokens, "wall_s": wall_s,
+                "tool_calls": tool_calls, "budget": budget,
+                "model": usage.get("model", "unknown"),
+                "supply_snapshot": usage.get("supply_snapshot", "unknown"),
+                "usage_source": "self_reported" if usage else "missing",
+                "usage_unknown": tokens is None,
+                "fake": False,
+                "hidden_acceptance_passed": (passed if not failure
+                                             or failure == "hidden_acceptance_failed"
+                                             else None),
+                "budget_tokens": int(budget["tokens"]),
+                "token_usage_known": tokens is not None,
+                "censored": censored, "capability_claim": False,
+                "failure_reason": failure,
+            })
+    return rows
+
+
+def _bootstrap_ci(diffs: list[float], *, seed: int = _BOOTSTRAP_SEED) -> list:
+    if not diffs:
+        return [None, None]
+    if len(diffs) == 1:
+        return [round(diffs[0], 4), round(diffs[0], 4)]
+    rng = random.Random(seed)
+    means = []
+    n = len(diffs)
+    for _ in range(_BOOTSTRAP_N):
+        means.append(statistics.fmean(diffs[rng.randrange(n)]
+                                      for _ in range(n)))
+    means.sort()
+    return [round(means[int(0.025 * (len(means) - 1))], 4),
+            round(means[int(0.975 * (len(means) - 1))], 4)]
+
+
 def paired_summary(rows: list[dict], baseline: str = "single_lead") -> dict:
-    by_task: dict[str, dict[str, dict]] = {}
+    """题级配对汇总：同题多 rep 先取均值，题数才是有效样本。
+
+    每臂给 pass_rate、配对差 + bootstrap CI、每成功成本、censored
+    与用量未知计数；_claim 派生自 equal_budget_audit（单一事实源）。
+    报告口径闸：fake 混入 live / 已知预算不一致时拒绝汇总出结论。
+    """
+    audit = require_reportable(rows)
+    by_task: dict[str, dict[str, list[dict]]] = {}
     for row in rows:
-        by_task.setdefault(str(row["task_id"]), {})[str(row["arm"])] = row
-    out = {}
+        by_task.setdefault(str(row["task_id"]), {}).setdefault(
+            str(row["arm"]), []).append(row)
+    out: dict = {}
     for arm in sorted({str(r["arm"]) for r in rows}):
         arm_rows = [r for r in rows if r["arm"] == arm]
-        diffs = [float(v[arm]["score"]) - float(v[baseline]["score"])
-                 for v in by_task.values() if arm in v and baseline in v]
+        diffs = []
+        for per_arm in by_task.values():
+            if arm in per_arm and baseline in per_arm:
+                diffs.append(
+                    statistics.fmean(float(r["score"]) for r in per_arm[arm])
+                    - statistics.fmean(float(r["score"])
+                                       for r in per_arm[baseline]))
+        known_tokens = [float(r["tokens"]) for r in arm_rows
+                        if _is_number(r.get("tokens"))]
+        successes = sum(bool(r["passed"]) for r in arm_rows)
         out[arm] = {
             "n": len(arm_rows),
-            "pass_rate": round(sum(bool(r["passed"]) for r in arm_rows)
-                               / len(arm_rows), 4) if arm_rows else 0,
+            "n_tasks": len({str(r["task_id"]) for r in arm_rows}),
+            "pass_rate": round(successes / len(arm_rows), 4) if arm_rows else 0,
             "mean_score": round(statistics.fmean(
                 float(r["score"]) for r in arm_rows), 4) if arm_rows else 0,
-            "mean_tokens": (round(statistics.fmean(
-                float(r["tokens"]) for r in arm_rows
-                if isinstance(r.get("tokens"), (int, float))), 1)
-                if any(isinstance(r.get("tokens"), (int, float))
-                       for r in arm_rows) else None),
+            "mean_tokens": (round(statistics.fmean(known_tokens), 1)
+                            if known_tokens else None),
+            "tokens_per_success": (round(sum(known_tokens) / successes, 1)
+                                   if known_tokens and successes else None),
+            "censored": sum(bool(r.get("censored")) for r in arm_rows),
+            "usage_unknown": sum(bool(r.get("usage_unknown"))
+                                 for r in arm_rows),
             "paired_score_diff_vs_baseline": (
                 round(statistics.fmean(diffs), 4) if diffs else None),
+            "paired_diff_ci95": _bootstrap_ci(diffs),
             "paired_n": len(diffs),
         }
+    # per-family 配对差（breadth 应赢、coupled 不应输太多——诊断面）
+    families: dict[str, dict] = {}
+    for family in sorted({str(r.get("family") or "") for r in rows}):
+        fam_rows = [r for r in rows if str(r.get("family") or "") == family]
+        fam_tasks: dict[str, dict[str, list[dict]]] = {}
+        for row in fam_rows:
+            fam_tasks.setdefault(str(row["task_id"]), {}).setdefault(
+                str(row["arm"]), []).append(row)
+        fam_out = {}
+        for arm in sorted({str(r["arm"]) for r in fam_rows}):
+            if arm == baseline:
+                continue
+            diffs = [
+                statistics.fmean(float(r["score"]) for r in per[arm])
+                - statistics.fmean(float(r["score"]) for r in per[baseline])
+                for per in fam_tasks.values()
+                if arm in per and baseline in per]
+            fam_out[arm] = {
+                "paired_n": len(diffs),
+                "paired_score_diff_vs_baseline": (
+                    round(statistics.fmean(diffs), 4) if diffs else None),
+                "paired_diff_ci95": _bootstrap_ci(diffs),
+            }
+        families[family] = fam_out
+    out["_families"] = families
+    out["_claim"] = {"capability_claim": audit["capability_claim"],
+                     "reasons": audit["withheld_reasons"],
+                     "n_tasks": audit["n_tasks"],
+                     "models": audit["models"], "baseline": baseline}
     return out
+
+
+def bench_report(rows: list[dict], baseline: str = "single_lead") -> dict:
+    """带口径审计的报告：硬违规抛 ReportRefusedError，余者如实标注。
+
+    ``capability_claim`` 仅 live+同预算+隐藏验收齐全（且 token usage
+    已知）时 True；fake 报告明确 mode=fake / capability_claim=False，
+    结论 withheld 原因逐条列出，不与 summary 数字分离传播。
+    """
+    audit = require_reportable(rows)
+    return {"mode": audit["mode"], "fake": audit["mode"] == "fake",
+            "capability_claim": audit["capability_claim"],
+            "conclusion_allowed": audit["conclusion_allowed"],
+            "equal_budget": audit,
+            "summary": paired_summary(rows, baseline)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -172,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arms", default="single_lead,quad_adaptive")
     parser.add_argument("--mode", choices=("fake", "command"), default="fake")
     parser.add_argument("--adapter-cmd", default="")
+    parser.add_argument("--baseline", default="single_lead")
     parser.add_argument("--out", default="")
     args = parser.parse_args(argv)
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -186,13 +596,26 @@ def main(argv: list[str] | None = None) -> int:
                          ensure_ascii=False))
         return 2
     if args.mode == "command" and not args.adapter_cmd:
-        print(json.dumps({"ok": False, "problems": ["command 模式必须给 --adapter-cmd"]},
+        print(json.dumps({"ok": False,
+                          "problems": ["command 模式必须给 --adapter-cmd"]},
                          ensure_ascii=False))
         return 2
     rows = (command_run(manifest, arms, args.adapter_cmd)
             if args.mode == "command" else fake_run(manifest, arms))
+    try:
+        report = bench_report(rows)
+    except ReportRefusedError as exc:
+        print(json.dumps({"ok": False, "mode": args.mode,
+                          "capability_claim": False,
+                          "problems": [str(exc)]},
+                         ensure_ascii=False, indent=2))
+        return 2
     result = {"ok": True, "mode": args.mode, "rows": rows,
-              "summary": paired_summary(rows)}
+              "fake": report["fake"],
+              "capability_claim": report["capability_claim"],
+              "conclusion_allowed": report["conclusion_allowed"],
+              "equal_budget": report["equal_budget"],
+              "summary": report["summary"]}
     text = json.dumps(result, ensure_ascii=False, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")

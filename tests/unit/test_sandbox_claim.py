@@ -221,14 +221,26 @@ class MinimalVisibilityTests(unittest.TestCase):
                 patch.object(SB, "_netns_ok", return_value=False):
             with self.assertRaises(SB.SandboxUnavailable):
                 SB.wrap("true", self.wd)
-            # 显式允许联网是调用方的 opt-in，不受 REQUIRE 影响
+            # 显式允许联网是调用方的 opt-in，不受 REQUIRE 影响；
+            # 但 egress 未设代理闸必须明示回环/私网可达，不静默。
             _argv, note = SB.wrap("true", self.wd, allow_network=True)
-        self.assertEqual(note, "bwrap 已隔离")
+        self.assertTrue(note.startswith("bwrap 已隔离"), note)
+        self.assertIn("egress 未设代理闸", note)
 
     def test_allow_network_opt_in_has_no_warning(self):
+        # 联网 opt-in 无 netns 警告，但 egress 无代理闸要明示；
+        # 设了代理闸后 note 干净、env 被钉死。
         argv, note = self._wrap(netns=False, allow_network=True)
         self.assertNotIn("--unshare-net", argv)
+        self.assertTrue(note.startswith("bwrap 已隔离"), note)
+        self.assertNotIn("网络未隔离", note)
+        self.assertIn("egress 未设代理闸", note)
+        with patch.dict(os.environ,
+                        {SB.EGRESS_PROXY_ENV: "http://127.0.0.1:18080"}):
+            argv, note = self._wrap(netns=False, allow_network=True)
         self.assertEqual(note, "bwrap 已隔离")
+        self.assertEqual(_setenvs(argv).get("https_proxy"),
+                         "http://127.0.0.1:18080")
 
     def test_root_as_workspace_is_refused(self):
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"):
@@ -260,7 +272,10 @@ class MinimalVisibilityTests(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertIn(("/",), [(argv[i + 1],) for i, a in enumerate(argv)
                                 if a == "--remount-ro"])
-        self.assertEqual(note, "bwrap 已隔离（strict 最小可见）")
+        self.assertTrue(
+            note.startswith("bwrap 已隔离（strict 最小可见）"), note)
+        # strict 默认联网：egress 无代理闸明示，不静默
+        self.assertIn("egress 未设代理闸", note)
 
     def test_strict_mounts_toolchain_closure(self):
         # agent 二进制目录 + 符号链接目标目录 + venv 根都进闭包只读挂载。
@@ -402,8 +417,14 @@ class OverlaySessionTests(unittest.TestCase):
 
     def setUp(self):
         self._old = {k: os.environ.pop(k, None)
-                     for k in (SB.SANDBOXED_ENV, SB.REQUIRE_NETNS_ENV)}
+                     for k in (SB.SANDBOXED_ENV, SB.REQUIRE_NETNS_ENV,
+                               SB.EGRESS_PROXY_ENV,
+                               SB.REQUIRE_EGRESS_GUARD_ENV)}
         self._tmp = tempfile.TemporaryDirectory()
+        self._old["AGENT_STACK_LIFE_DIR"] = os.environ.get(
+            "AGENT_STACK_LIFE_DIR")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(
+            Path(self._tmp.name) / "life")
         base = Path(self._tmp.name)
         self.repo = base / "repo"
         (self.repo / "config" / "private").mkdir(parents=True)
@@ -599,6 +620,68 @@ class OverlaySessionTests(unittest.TestCase):
         self.assertTrue((self.ws / "ok").exists())
         self.assertTrue((self.profile / "session").exists())
 
+    def test_overlay_pydeps_isolated_not_shared(self):
+        # 负向：overlay pydeps 按 key 隔离，旧共享根不挂入，
+        # PIP_TARGET 指向隔离目录，不同 key 不同目录。
+        shared = str(Path(os.environ["AGENT_STACK_LIFE_DIR"]) / "pydeps")
+        argv_a, _ = self._wrap(pydeps=True, pydeps_key="alpha")
+        argv_b, _ = self._wrap(pydeps=True, pydeps_key="beta")
+        iso_a = str(SB.pydeps_dir(self.ws, "alpha"))
+        iso_b = str(SB.pydeps_dir(self.ws, "beta"))
+        self.assertNotEqual(iso_a, iso_b)
+        self.assertIn((iso_a, iso_a), _mounts(argv_a, "--bind"))
+        self.assertIn((iso_b, iso_b), _mounts(argv_b, "--bind"))
+        for argv in (argv_a, argv_b):
+            for flag in ("--bind", "--ro-bind", "--ro-bind-try"):
+                self.assertNotIn(shared,
+                                 [dst for _src, dst in _mounts(argv, flag)])
+        envs = _setenvs(argv_a)
+        self.assertEqual(envs.get("PIP_TARGET"), iso_a)
+        self.assertEqual(envs.get(SB.PYDEPS_ENV), iso_a)
+        self.assertEqual(envs.get("PIP_BREAK_SYSTEM_PACKAGES"), "1")
+        # pydeps 本身不进 PYTHONPATH 前段（bootstrap 插 stdlib 后）
+        self.assertNotIn(iso_a, envs.get("PYTHONPATH", "").split(":"))
+        # 只读口径：不 bind 可写、不给 PIP_TARGET
+        argv_ro, _ = self._wrap(pydeps=True, pydeps_key="alpha",
+                                writable_pydeps=False)
+        self.assertNotIn((iso_a, iso_a), _mounts(argv_ro, "--bind"))
+        self.assertNotIn("PIP_TARGET", _setenvs(argv_ro))
+
+    def test_egress_proxy_gate_env_pinned(self):
+        # 负向：设了代理闸后 env 声明的代理/NO_PROXY 被覆盖，
+        # 回环不留直连豁免；没设时 note 明示回环可达；
+        # REQUIRE=1 没设代理拒绝；代理形状非法拒绝。
+        with patch.dict(os.environ,
+                        {SB.EGRESS_PROXY_ENV: "http://127.0.0.1:18080"}):
+            argv, note = self._wrap(
+                env={"http_proxy": "http://evil:1",
+                     "NO_PROXY": "127.0.0.1,localhost"})
+        envs = _setenvs(argv)
+        for key in ("http_proxy", "https_proxy", "all_proxy",
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            self.assertEqual(envs.get(key), "http://127.0.0.1:18080", key)
+        self.assertEqual(envs.get("NO_PROXY"), "")
+        self.assertEqual(envs.get("no_proxy"), "")
+        self.assertNotIn("egress 未设代理闸", note)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(SB.EGRESS_PROXY_ENV, None)
+            _argv, note = self._wrap()
+            self.assertIn("egress 未设代理闸", note)
+            self.assertIn("回环/私网可达", note)
+            with patch.dict(os.environ,
+                            {SB.REQUIRE_EGRESS_GUARD_ENV: "1"}):
+                with self.assertRaises(SB.SandboxUnavailable):
+                    self._wrap()
+            with patch.dict(os.environ,
+                            {SB.EGRESS_PROXY_ENV: "not a url"}):
+                with self.assertRaises(SB.SandboxUnavailable):
+                    self._wrap()
+        # allow_network=False 时 netns 断网，不要求代理闸
+        with patch.dict(os.environ,
+                        {SB.REQUIRE_EGRESS_GUARD_ENV: "1"}):
+            os.environ.pop(SB.EGRESS_PROXY_ENV, None)
+            _argv, _note = self._wrap(allow_network=False)
+
     def test_scripts_overlay_sessions_not_full_host(self):
         """life/manager/topic 三处会话 argv 都不再全盘只读。"""
         sys.path.insert(0, str(ROOT / "scripts"))
@@ -675,6 +758,19 @@ class OverlaySessionTests(unittest.TestCase):
         self.assertIn((str(topics / "A" / "workspace"),
                        str(topics / "A" / "workspace")),
                       _mounts(topic_argv, "--bind"))
+        # pydeps 隔离：四处会话都不挂旧共享根，PIP_TARGET 各指
+        # 自己的隔离目录（topic A 与 pydeps_key=A 同键）。
+        shared = str(Path(os.environ["AGENT_STACK_LIFE_DIR"]) / "pydeps")
+        targets = []
+        for argv in (life_argv, mgr_argv, topic_argv, audit_argv):
+            for flag in ("--bind", "--ro-bind", "--ro-bind-try"):
+                self.assertNotIn(shared,
+                                 [dst for _src, dst in _mounts(argv, flag)])
+            targets.append(_setenvs(argv).get("PIP_TARGET"))
+        self.assertTrue(all(targets), targets)
+        self.assertEqual(len(set(targets)), 4, targets)
+        self.assertEqual(targets[2],
+                         str(SB.pydeps_dir(topics / "A" / "workspace", "A")))
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

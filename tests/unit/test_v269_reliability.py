@@ -147,7 +147,19 @@ class CorruptLedgerAndApprovalStateTests(unittest.TestCase):
             self.box.decide("t1", item, approved=False, who="bob")
         self.assertEqual(
             self.box.approved_for("t1", "ws1", action=action)["id"], item)
-        done = self.box.mark_executed("t1", item, evidence="sent")
+        with self.assertRaises(ValueError):  # 未认领不可直接落账
+            self.box.mark_executed("t1", item, evidence="sent")
+        claimed = self.box.claim_execution("t1", item, owner="exec-a")
+        token = claimed["execution_lease"]["token"]
+        self.assertEqual(claimed["state"], "executing")
+        with self.assertRaises(ValueError):  # 双执行者只有一个认领成功
+            self.box.claim_execution("t1", item, owner="exec-b")
+        self.assertEqual(  # 执行中不是可放行批准
+            self.box.approved_for("t1", "ws1", action=action), {})
+        with self.assertRaises(ValueError):  # 错 token 不能落账
+            self.box.mark_executed("t1", item, claim_token="wrong")
+        done = self.box.mark_executed("t1", item, evidence="sent",
+                                      claim_token=token)
         self.assertTrue(done["executed"])
         self.assertEqual(done["evidence"], "sent")
         # 已执行不是有效批准，不可复活、不可重复标记
@@ -210,6 +222,50 @@ class CorruptLedgerAndApprovalStateTests(unittest.TestCase):
         with self.assertRaises(self.CorruptStoreError):
             self.box.approved_for("t1")
         self.assertTrue(list(out.glob("*.corrupt-*")))
+
+    def test_execution_lease_reclaim_invalidates_old_token(self):
+        action = {"to": "d@example.com", "body": "lease"}
+        row = self.box.prepare_action("t1", "联系", action,
+                                      workstream="ws4")
+        item = row["id"]
+        self.box.decide("t1", item, approved=True, who="alice")
+        first = self.box.claim_execution("t1", item, owner="exec-a")
+        old_token = first["execution_lease"]["token"]
+        # 租约过期后可回收重认领，旧 token 随之失效
+        path = self.store.dir("t1") / "outbox" / f"{item}.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["execution_lease"]["expires_ts"] = time.time() - 1
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(
+            self.box.approved_for("t1", "ws4", action=action)["id"], item)
+        second = self.box.claim_execution("t1", item, owner="exec-b")
+        new_token = second["execution_lease"]["token"]
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(second["execution_claims"], 2)
+        with self.assertRaises(ValueError):  # 旧执行者复活也落不了账
+            self.box.mark_executed("t1", item, claim_token=old_token)
+        with self.assertRaises(ValueError):
+            self.box.release_execution("t1", item, claim_token=old_token)
+        done = self.box.mark_executed("t1", item, claim_token=new_token)
+        self.assertTrue(done["executed"])
+        self.assertTrue(any(
+            e.get("event") == "outbox.execution_claimed"
+            and e.get("reclaimed") for e in self._events()))
+
+    def test_release_execution_returns_to_approved(self):
+        action = {"to": "e@example.com", "body": "release"}
+        row = self.box.prepare_action("t1", "联系", action,
+                                      workstream="ws5")
+        item = row["id"]
+        self.box.decide("t1", item, approved=True, who="alice")
+        claimed = self.box.claim_execution("t1", item, owner="exec-a")
+        token = claimed["execution_lease"]["token"]
+        with self.assertRaises(ValueError):  # 错 token 不能释放
+            self.box.release_execution("t1", item, claim_token="wrong")
+        back = self.box.release_execution("t1", item, claim_token=token)
+        self.assertEqual(back["state"], "approved")
+        again = self.box.claim_execution("t1", item, owner="exec-b")
+        self.assertEqual(again["state"], "executing")
 
 
 class DrainAndManifestTests(unittest.TestCase):

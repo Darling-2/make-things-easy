@@ -81,7 +81,10 @@ with tempfile.TemporaryDirectory() as td:
     decided = box.decide("alpha", row["id"], approved=True)
     check("decide 批准且标记保留", decided["state"] == "approved"
           and decided.get("_record_type") == "outbox_item.v1")
-    done = box.mark_executed("alpha", row["id"], evidence="已发")
+    claimed = box.claim_execution("alpha", row["id"], owner="test")
+    done = box.mark_executed(
+        "alpha", row["id"], evidence="已发",
+        claim_token=claimed["execution_lease"]["token"])
     check("mark_executed 往返", done["executed"] is True
           and done.get("_record_type") == "outbox_item.v1")
 

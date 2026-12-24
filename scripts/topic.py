@@ -767,6 +767,10 @@ def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[
         read_only_paths=(d,),
         writable_paths=(ws,),
         env={},
+        # pydeps 与本 topic 的 verify/Quad 会话同一隔离目录
+        # （pydeps_key=name 与 topics/<name> 派生同键），其它
+        # topic 互不可见；旧共享 ~/life/pydeps 不挂入。
+        pydeps=True, pydeps_key=name,
         label=f"topic-{name}")
     if "降级" in note or "未隔离" in note:
         print(f"  ! topic 隔离沙箱{note}", file=sys.stderr)

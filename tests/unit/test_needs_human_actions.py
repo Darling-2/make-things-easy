@@ -172,6 +172,39 @@ class NeedsHumanActionsTest(unittest.TestCase):
         self.assertFalse(v["ok"])
         self.assertEqual(v["break_seq"], 2)
 
+    # [J] 外部锚定：锚后整表重算链内自洽，但对锚校验必须暴露
+    def test_j_audit_anchor_catches_full_rewrite(self):
+        import os
+        import stat as _stat
+        from agent_stack.ports import audit as PAUDIT
+        chain = self.life / "audit.jsonl"
+        PAUDIT.append(chain, actor="dashboard-token",
+                      action="outbox.decide", target="t/1")
+        anc = PAUDIT.anchor(chain)
+        self.assertEqual(anc["seq"], 1)
+        self.assertEqual(
+            _stat.S_IMODE(os.stat(anc["anchor_path"]).st_mode), 0o600)
+        self.assertTrue(PAUDIT.verify(chain, anc["anchor_path"])["ok"])
+        # 同 uid 整表重写并重算：无锚 verify 过（诚实边界），对锚必红
+        rows = [json.loads(ln) for ln in
+                chain.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        rows[0]["actor"] = "mallory"
+        prev = PAUDIT.GENESIS_HASH
+        for r in rows:
+            r["prev_hash"] = prev
+            r["hash"] = PAUDIT._row_hash(r)
+            prev = r["hash"]
+        chain.write_text("".join(json.dumps(x) + "\n" for x in rows),
+                         encoding="utf-8")
+        self.assertTrue(PAUDIT.verify(chain)["ok"])
+        v = PAUDIT.verify(chain, anc)
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["break_seq"], 1)
+        # 截断到锚 seq 以下 / 锚坏形状都 fail-closed
+        chain.write_text("", encoding="utf-8")
+        self.assertFalse(PAUDIT.verify(chain, anc)["ok"])
+        self.assertFalse(PAUDIT.verify(chain, {"seq": "x"})["ok"])
+
     # [H] 审计先行落不了账 → 动作未执行，needs-human 账本不变
     def test_h_audit_failure_blocks_action(self):
         self._write([{"sig": _sig("f"), "problem": "x"}])

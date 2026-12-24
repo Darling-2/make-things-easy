@@ -480,6 +480,7 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
     # 外部联系：审批没下来之前**不起会话**。这不是提示词约束，是控制面闸门：
     # 会话一旦启动，执行者就有 terminal/email/browser，能直接联系真人。
     approval_item: dict = {}
+    approval_claim_token = ""
     if str(ws.approval or "") == "external_contact":
         from agent_stack.store.outbox import Outbox
         box = Outbox(store)
@@ -496,6 +497,25 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
             return WorkstreamResult(
                 id=ws.id, part=ws.part, agent=ws.agent, state=state,
                 rounds=0, note=note, files=list(ws.write_set))
+        # 原子认领执行权：approved_for 只是查询，两个执行者同时
+        # 看到 approved 时只有认领成功者能起会话，另一个在这里
+        # 停住——这是防重复对外发送的互斥闸口。
+        try:
+            claimed = box.claim_execution(
+                topic, str(approval_item.get("id") or ""),
+                owner=f"workstream:{ws.id}")
+        except ValueError as exc:
+            note = f"外部联系审批已被另一执行者认领，未起会话：{exc}"
+            store.update_workstream(
+                topic, ws.id, state=WorkstreamState.AWAITING_APPROVAL.value,
+                evidence=note)
+            log(f"  ⏸ {ws.id} {note}")
+            return WorkstreamResult(
+                id=ws.id, part=ws.part, agent=ws.agent,
+                state=WorkstreamState.AWAITING_APPROVAL.value,
+                rounds=0, note=note, files=list(ws.write_set))
+        approval_claim_token = str(
+            (claimed.get("execution_lease") or {}).get("token") or "")
         cmd = _outreach_verify_cmd(ws.outreach)
         if cmd not in (ws.verify_commands or []):
             ws = replace(ws, verify_commands=[*list(ws.verify_commands), cmd])
@@ -860,7 +880,8 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
             from agent_stack.store.outbox import Outbox
             Outbox(store).mark_executed(
                 topic, str(approval_item.get("id") or ""),
-                evidence="workstream succeeded; outreach/evidence.jsonl verified")
+                evidence="workstream succeeded; outreach/evidence.jsonl verified",
+                claim_token=approval_claim_token)
         except Exception as exc:  # noqa: BLE001  # noqa: swallow
             log(f"  ! 审批包执行标记失败（不影响交付）：{type(exc).__name__}")
     store.append_event(topic, {"event": "workstream.succeeded", "id": ws.id,

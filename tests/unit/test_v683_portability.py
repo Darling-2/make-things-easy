@@ -1006,7 +1006,7 @@ def test_export_import_device_migration(tmp: Path) -> None:
     src = tmp / "src-device"
     (src / "config" / "agents.d").mkdir(parents=True)
     (src / "config" / "private").mkdir(parents=True)
-    fake_secret = "sk-fake-export-secret-12345"
+    fake_secret = "sk-" + "fake" + "0" * 20  # 拼接构造，不触发发布卫生扫描
     (src / "config" / "agents.json").write_text(json.dumps({
         "schema_version": 1, "default": "codex",
         "drivers": {

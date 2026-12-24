@@ -34,7 +34,7 @@ GOVERNANCE_ACTIONS = frozenset({
     "arbitrate_contract",
     # 树手术一等化（第三批）：真 rebalance / 真 prune，语义见
     # tree_surgery 纯函数；旧 force_*/prune_and_replan 保持兼容不改义。
-    "rebalance_shares", "prune_subtree",
+    "rebalance_shares", "prune_subtree", "reparent_subtree", "merge_siblings",
 })
 
 
@@ -902,6 +902,83 @@ def _apply_surgery(store: TopicStore, topic: str, request: dict) -> dict:
                   "untouched_sibling_ids": plan["untouched_sibling_ids"],
                   "preserved_completed_ids":
                       plan["preserved_completed_ids"]}
+    elif action == "reparent_subtree":
+        target = str(payload.get("target_unit") or
+                     (payload.get("target_units") or [""])[0] or "")
+        new_parent = str(payload.get("new_parent_id") or "")
+        plan = TS.reparent_plan(units, target, new_parent,
+                                share=payload.get("share"),
+                                reason=str(payload.get("reason") or
+                                           payload.get("instruction") or ""))
+        if not plan["ok"]:
+            raise QuadInterventionError(
+                "reparent 计划不合法：" + "；".join(plan["problems"]))
+        if plan["old_parent_id"] != uid:
+            raise QuadInterventionError(
+                f"reparent 目标 {target} 的父级是 {plan['old_parent_id']}，"
+                f"不是指令挂载的 {uid}；指令须挂在目标现父级")
+        target_unit = by_id[target]
+        spec = dict(target_unit.spec or {})
+        spec["budget_share"] = plan["share"]
+        updates = {
+            target: {"parent_id": new_parent, "spec": spec},
+            uid: {"children_ids": [c for c in parent.children_ids
+                                   if c != target]},
+            new_parent: {"children_ids": [
+                *by_id[new_parent].children_ids, target]},
+        }
+        affected = [target, uid, new_parent]
+        result = {"target_id": target, "old_parent_id": uid,
+                  "new_parent_id": new_parent, "share": plan["share"],
+                  "subtree_ids": plan["subtree_ids"]}
+    elif action == "merge_siblings":
+        merge_units = [str(x) for x in (payload.get("merge_units") or [])]
+        survivor = str(payload.get("survivor_id") or
+                       (merge_units[0] if merge_units else ""))
+        absorbed = str(payload.get("absorbed_id") or
+                       (merge_units[1] if len(merge_units) > 1 else ""))
+        plan = TS.merge_plan(units, survivor, absorbed,
+                             share=payload.get("share"),
+                             reason=str(payload.get("reason") or
+                                        payload.get("instruction") or ""))
+        if not plan["ok"]:
+            raise QuadInterventionError(
+                "merge 计划不合法：" + "；".join(plan["problems"]))
+        if plan["parent_id"] != uid:
+            raise QuadInterventionError(
+                f"merge 双方父级是 {plan['parent_id']}，不是指令挂载的 "
+                f"{uid}；指令须挂在共同父级")
+        updates = {
+            survivor: {
+                "spec": plan["merged_spec"],
+                "children_ids": [*by_id[survivor].children_ids,
+                                 *[c for c in plan["adopted_child_ids"]
+                                   if c not in by_id[survivor].children_ids]],
+                "depends_on": sorted(
+                    {d for d in by_id[survivor].depends_on if d != absorbed}
+                    | {d for d in by_id[absorbed].depends_on
+                       if d not in (survivor, absorbed)}),
+            },
+            absorbed: {"control_state": ControlState.RETIRED.value,
+                       "schedule_state": ScheduleState.DONE.value,
+                       "blocked_by": [], "active_attempt_id": "",
+                       "superseded_by": survivor, "children_ids": []},
+            uid: {"children_ids": [c for c in parent.children_ids
+                                   if c != absorbed]},
+        }
+        affected = [survivor, absorbed, uid]
+        for cid in plan["adopted_child_ids"]:
+            updates[cid] = {"parent_id": survivor}
+            affected.append(cid)
+        for dep in plan["redirect_dependent_ids"]:
+            updates[dep] = {"depends_on": [
+                survivor if d == absorbed else d
+                for d in by_id[dep].depends_on]}
+            affected.append(dep)
+        result = {"survivor_id": survivor, "absorbed_id": absorbed,
+                  "share": plan["share"],
+                  "adopted_child_ids": plan["adopted_child_ids"],
+                  "redirect_dependent_ids": plan["redirect_dependent_ids"]}
     else:  # pragma: no cover - submit_governance 已校验 action
         raise QuadInterventionError(f"非法手术动作：{action!r}")
 
@@ -964,7 +1041,7 @@ def apply_pending_governance(store: TopicStore, topic: str) -> list[dict]:
             path = _governance_path(store, topic, uid, rid)
             payload = request.get("payload") or {}
             try:
-                if action in {"rebalance_shares", "prune_subtree"}:
+                if action in {"rebalance_shares", "prune_subtree", "reparent_subtree", "merge_siblings"}:
                     out = _apply_surgery(store, topic, request)
                     _atomic_json(path, {**request, "status": "applied",
                                         "applied_at": now(),

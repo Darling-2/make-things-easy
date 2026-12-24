@@ -27,12 +27,13 @@ from agent_stack.flow.quad_delegation import assess, blend_signals
 
 # 未校准初值：经济学占主导，覆盖次之，其余为结构卫生项。
 WEIGHTS = {
-    "economics": 0.35,
+    "economics": 0.30,
     "coverage": 0.20,
     "write_disjoint": 0.15,
     "critical_path": 0.10,
     "estimate_fit": 0.10,
-    "contract_completeness": 0.10,
+    "contract_completeness": 0.05,
+    "evidence_coverage": 0.10,
 }
 CLOSE_CALL_MARGIN = 0.05
 UNCERTAIN_BAND = (-0.15, 0.25)
@@ -188,6 +189,16 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
             and str(c.get("acceptance") or "").strip())
         / len(children)) if children else 0.0
 
+    ledger = decision.get("evidence_ledger")
+    if isinstance(ledger, dict) and ledger.get("children"):
+        evidence_cov = float(ledger.get("coverage") or 0.0)
+    elif children:
+        # 未经账本标注的候选（如第二候选原始形）：按显式引用率计，
+        # 推断映射此时不存在，不给半权重。
+        evidence_cov = sum(
+            1 for c in children if c.get("evidence_refs")) / len(children)
+    else:
+        evidence_cov = 0.0
     dimensions = {
         # net 典型区间约 [-0.6, 0.6]，线性压到 0..1 只为加权。
         "economics": max(0.0, min(1.0, (econ.net_value + 0.6) / 1.2)),
@@ -196,6 +207,7 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
         "critical_path": 1.0 / path if path else 0.0,
         "estimate_fit": fit,
         "contract_completeness": completeness,
+        "evidence_coverage": max(0.0, min(1.0, evidence_cov)),
     }
     eligible = not hard
     score = (sum(WEIGHTS[k] * dimensions[k] for k in WEIGHTS)
@@ -283,6 +295,62 @@ def pick_winner(scored: list[dict]) -> dict:
     }
 
 
+def candidate_regret(record, outcome: str) -> dict:
+    """落选候选事后价值：选中失败时落选是否本应更优（纯函数）。
+
+    record 为 phase4_candidates.json 内容。regret 为字面口径
+    （落选 eligible 且 score 高于胜者——checker 推翻/改选时才
+    可能）；regret_close_call 为失败且分差在 close-call 带内
+    （选择本身不确定）；runner_evidence_advantage 为落选证据
+    覆盖高于胜者。三者分开记，不混成一个含糊信号。无候选
+    记录/未生成返回全 None，不编造。
+    """
+    empty = {"candidate_margin": None, "winner_score": None,
+             "runner_up_score": None, "candidate_regret": None,
+             "regret_close_call": None,
+             "runner_evidence_coverage": None,
+             "runner_evidence_advantage": None}
+    if not isinstance(record, dict) or not record.get("generated"):
+        return empty
+    cands = [c for c in (record.get("candidates") or [])
+             if isinstance(c, dict) and isinstance(c.get("score"), dict)]
+    if len(cands) < 2:
+        return empty
+    winner_hash = str(record.get("winner_hash") or "")
+    winner = next((c["score"] for c in cands
+                   if str(c["score"].get("candidate_hash") or "")
+                   == winner_hash), None)
+    runner = next((c["score"] for c in cands
+                   if c["score"] is not winner), None)
+    if winner is None or runner is None:
+        return empty
+    def _num(v):
+        return float(v) if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) and math.isfinite(float(v)) else None
+    w_score, r_score = _num(winner.get("score")), _num(runner.get("score"))
+    w_cov = _num((winner.get("dimensions") or {}).get("evidence_coverage"))
+    r_cov = _num((runner.get("dimensions") or {}).get("evidence_coverage"))
+    failed = str(outcome or "") == "failed"
+    runner_eligible = bool(runner.get("eligible")) and r_score is not None
+    margin = _num(record.get("margin"))
+    if margin is None and w_score is not None and r_score is not None:
+        margin = round(abs(w_score - r_score), 6)
+    return {
+        "candidate_margin": margin,
+        "winner_score": w_score,
+        "runner_up_score": r_score if runner_eligible else None,
+        "candidate_regret": bool(
+            failed and runner_eligible and w_score is not None
+            and r_score > w_score),
+        "regret_close_call": bool(
+            failed and runner_eligible and margin is not None
+            and margin < CLOSE_CALL_MARGIN),
+        "runner_evidence_coverage": r_cov,
+        "runner_evidence_advantage": bool(
+            r_cov is not None and w_cov is not None and r_cov > w_cov),
+    }
+
+
 __all__ = ["WEIGHTS", "CLOSE_CALL_MARGIN", "UNCERTAIN_BAND",
            "candidate_hash", "score_candidate",
-           "should_generate_second", "pick_winner"]
+           "should_generate_second", "pick_winner", "candidate_regret"]

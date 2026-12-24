@@ -25,8 +25,10 @@ from agent_stack.flow import quad_escalation as QE
 from agent_stack.flow import quad_handoff as QH
 from agent_stack.flow import quad_intervention as QI
 from agent_stack.flow import budget_envelope as BE
+from agent_stack.flow import critical_path as CP
 from agent_stack.flow import planner_evidence as PE
 from agent_stack.flow import planner_investigation as PI
+from agent_stack.flow import evidence_ledger as EL
 from agent_stack.flow import attempt_strategy as AS
 from agent_stack.limits import as_bool
 from agent_stack.ports import gitcmd as GITCMD
@@ -52,6 +54,31 @@ from agent_stack.flow.quad_schedule import (  # noqa: F401  再导出：既有�
 )
 
 
+def _convergence_state(ctx: QuadContext, env: dict) -> dict:
+    """根收敛状态：迟滞转移落 root context，变化记事件（审计可见）。"""
+    try:
+        root = ctx.store.load(ctx.root_id)
+        prev = str((root.inherit_context or {}).get(
+            "convergence_level") or "normal")
+    except Exception:  # noqa: swallow（状态读失败按 normal 纯算，不阻断）
+        return BE.convergence(env)
+    state = BE.convergence(env, prev)
+    if state["changed"]:
+        try:
+            fresh = _ensure_running(ctx, ctx.store.load(ctx.root_id))
+            merged = dict(fresh.inherit_context or {})
+            merged["convergence_level"] = state["level"]
+            ctx.store.update(ctx.root_id, expected_rev=fresh.rev,
+                             inherit_context=merged)
+            ctx.store.append_event(ctx.root_id, {
+                "event": "unit.budget.convergence",
+                "from": prev, "to": state["level"],
+                "ratio": state["ratio"], "note": state["note"]})
+        except Exception:  # noqa: swallow（落账失败不阻断调度，下拍重算）
+            pass
+    return state
+
+
 def _budget_envelope_text(ctx: QuadContext, u: QuadUnit) -> str:
     """规划者必须看见资源约束；预算不能只在拆完后当拒绝理由出现。"""
     remaining = _remaining_unit_budget(ctx)
@@ -67,8 +94,11 @@ def _budget_envelope_text(ctx: QuadContext, u: QuadUnit) -> str:
             "calls": budgets["topic_max_calls"],
             "tokens": budgets["topic_max_tokens"],
             "active_s": budgets["topic_max_active_wall_h"] * 3600})
+        conv = BE.convergence(env)
         quota = (f"本子树 share={env['share']:.3f}，已用={env['spent']}，"
-                 f"配额={env['caps']}。{env['degradation']}")
+                 f"配额={env['caps']}。收敛状态={conv['level']}"
+                 f"（压力比 {conv['ratio']}）：{conv['note']}。"
+                 f"{env['degradation']}")
     except Exception:  # noqa: BLE001  # noqa: swallow（配额展示失败不阻断规划）
         quota = ""
     return (
@@ -158,8 +188,6 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
         # 多候选二选一共用同一口径（权重未校准，只作相对比较）。
         try:
             from agent_stack.flow import plan_scoring as PS
-            decision["plan_score"] = PS.score_candidate(
-                decision, grounded, parent_goal=str(u.goal or ""))
             decision["second_candidate"] = PS.should_generate_second(
                 verdict_econ.net_value, blended, len(children), False)
         except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
@@ -182,6 +210,28 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
                 f"经济学闸门：形状 {verdict_econ.shape} 最多 "
                 f"{verdict_econ.max_children} 个子 Unit，本次 "
                 f"{len(children)} 个；收敛切片")
+        # 证据闭环：逐 child 校验 evidence_refs（未知 id 拒绝）、
+        # 写集重叠推断映射、无证据显式 unbacked 落决策账本。
+        try:
+            ev_problems, ev_summary = EL.annotate_children(
+                children, _evidence_entries(ctx, u, evidence))
+            problems.extend(ev_problems)
+            decision["evidence_ledger"] = ev_summary
+            if ev_summary.get("unbacked"):
+                ctx.store.append_event(u.unit_id, {
+                    "event": "unit.subdivision.unbacked_children",
+                    "unbacked": ev_summary["unbacked_children"],
+                    "coverage": ev_summary["coverage"]})
+        except Exception:  # noqa: swallow（证据标注失败不误杀拆分，checker 仍在）
+            pass
+        # plan_score 必须在证据标注之后算：此前首候选只计显式引用
+        # 率、第二候选含推断半权重，比较不对称系统性低估首候选。
+        try:
+            from agent_stack.flow import plan_scoring as PS
+            decision["plan_score"] = PS.score_candidate(
+                decision, grounded, parent_goal=str(u.goal or ""))
+        except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
+            pass
         if not problems:
             allocated = QDL.allocate_budget_shares(children)
             for child, alloc in zip(children, allocated):
@@ -774,6 +824,30 @@ def _planner_evidence_text(ctx: QuadContext, u: QuadUnit) -> str:
         return ""
 
 
+def _evidence_entries(ctx: QuadContext, u: QuadUnit,
+                      grounded_evidence: dict | None = None) -> list:
+    """汇总本 Unit 可引用证据：调查回读账本 + explorer 聚合工件
+    + 接地耦合图。读失败降级为空，不阻断规划。"""
+    node = _node_dir(ctx, u.unit_id)
+    entries: list = []
+    try:
+        stored = _read_json(node / "evidence_ledger.json", {})
+        if isinstance(stored, dict):
+            entries += stored.get("entries") or []
+        agg = node / "phase3_aggregated"
+        evidence = _read_json(agg / "evidence.json", {})
+        report = agg / "report.md"
+        report_text = (report.read_text(encoding="utf-8", errors="replace")
+                       if report.exists() else "")
+        entries += EL.entries_from_aggregation(
+            evidence if isinstance(evidence, dict) else {}, report_text)
+        if grounded_evidence:
+            entries += EL.entries_from_grounded(grounded_evidence)
+    except Exception:  # noqa: swallow（证据账本读失败不阻断规划/拆分闸）
+        pass
+    return EL.dedupe(entries)
+
+
 def _planner_call(ctx: QuadContext, u: QuadUnit, prompt: str, **kw) -> dict:
     """Planner call with bounded read-only investigation rounds."""
     from agent_stack.flow import workspace as WS
@@ -787,6 +861,17 @@ def _planner_call(ctx: QuadContext, u: QuadUnit, prompt: str, **kw) -> dict:
         if round_no >= PI.MAX_ROUNDS:
             return plan
         findings = PI.investigate(WS.topic_workspace(ctx.topic), reqs)
+        # 调查回读落证据账本：C4 拆分可引用 id，事后可对账归因。
+        try:
+            node = _node_dir(ctx, u.unit_id)
+            prior = _read_json(node / "evidence_ledger.json", {})
+            merged = EL.dedupe(
+                list((prior or {}).get("entries") or [])
+                + EL.entries_from_investigation(reqs, findings))
+            _write_json(node / "evidence_ledger.json",
+                        {"schema": EL.SCHEMA, "entries": merged})
+        except Exception:  # noqa: swallow（账本落盘失败不阻断规划）
+            pass
         ctx.store.append_event(u.unit_id, {
             "event": "unit.plan.investigation", "round": round_no + 1,
             "requests": len(reqs), "chars": len(findings)})
@@ -1083,14 +1168,46 @@ def _dispatch_checker(ctx: QuadContext, u: QuadUnit, label: str,
     return verdict
 
 
+def _attempt_fenced(ctx: QuadContext, uid: str, epoch0: int,
+                    where: str) -> bool:
+    """长调用（checker/task 会话）返回后校验 Unit epoch 未前进。
+
+    恢复/返工路径会递增 epoch 并接管 Unit；旧 attempt 此时复活
+    写结果/判定，等于用过期结论覆盖新一轮。epoch 已前进 →
+    推进 attempt fence 注册表、落事件、返回 True（调用方拒写）。
+    读不到 Unit 按未 fence 处理（后续 CAS/ensure_running 兜底），
+    不因一次读失败误杀合法结果。
+    """
+    try:
+        fresh = ctx.store.load(uid)
+    except Exception:  # noqa: swallow（读不到不误判 fence，后续写路径自有守卫）
+        return False
+    if int(fresh.epoch) == int(epoch0):
+        return False
+    try:
+        from agent_stack.flow.attempt_ledger import fence_epoch
+        fence_epoch(ctx.topics.dir(ctx.topic), uid, int(fresh.epoch))
+    except Exception:  # noqa: swallow（fence 注册失败仍拒写本次结果，事件照落）
+        pass
+    try:
+        ctx.store.append_event(uid, {
+            "event": "unit.attempt.fenced", "where": where,
+            "stale_epoch": int(epoch0), "current_epoch": int(fresh.epoch)})
+    except Exception:  # noqa: swallow（事件落不了不改变拒写结论）
+        pass
+    return True
+
+
 def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            material: str, producer_model: str = "", *,
            exclude_family_extra: str = "",
            require_independent: bool | None = None,
            evidence: str = "",
-           count_round: bool = True) -> tuple[dict, bool, bool]:
+           count_round: bool = True,
+           verify_tier: dict | None = None) -> tuple[dict, bool, bool]:
     _ensure_running(ctx, u)
     u = ctx.store.load(u.unit_id)
+    epoch0 = int(u.epoch)
     # 三档盲审策略：
     # - standard/full：默认要求跨家族盲审，不再以环境是否已配置
     #   ≥2 个模型家族为前提（多家族时真独立，单家族时显式降级）；
@@ -1117,6 +1234,18 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     confidence_threshold = 0.75 if family_degraded else 0.5
     evidence_threshold = (0.75 if family_degraded
                           else 0.5 if mode != "direct" else None)
+    # 验证强度分级（verify_tier）：high 级阈值只抬不降，与
+    # family_degraded 取 max——单家族不成为绕过分级的后门；
+    # low/standard policy 阈值为 None，口径与分级前完全一致。
+    tier_name = str((verify_tier or {}).get("tier") or "")
+    tier_policy = (verify_tier or {}).get("policy") or {}
+    if tier_policy.get("confidence_threshold") is not None:
+        confidence_threshold = max(
+            confidence_threshold, float(tier_policy["confidence_threshold"]))
+    if tier_policy.get("evidence_threshold") is not None:
+        evidence_threshold = max(
+            evidence_threshold or 0.0,
+            float(tier_policy["evidence_threshold"]))
     if family_degraded:
         try:
             ctx.store.append_event(u.unit_id, {
@@ -1160,6 +1289,12 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     if family_degraded:
         # 无论 pass/reject/infra 都标注：这次判定没有独立家族背书。
         verdict = {**verdict, "family_degraded": True}
+    if tier_name:
+        # 等级与命中理由落 verdict：事后对账能按 tier 分组看
+        # 返工率，校准阈值（当前未校准，见 verify_tier）。
+        verdict = {**verdict, "verify_tier": tier_name,
+                   "verify_tier_reasons":
+                       list((verify_tier or {}).get("reasons") or [])[:6]}
     # 低置信度/低证据覆盖的 pass 不与高置信度同权：checker 自报
     # confidence 或 evidence_coverage 低于阈值时 pass 降为 rework。
     # 阈值 standard/full 为 0.5、单家族降级时为 0.75（见上方）。
@@ -1198,6 +1333,13 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
     uid = u.unit_id
+    if _attempt_fenced(ctx, uid, epoch0, f"check.{label}"):
+        # 旧 epoch 的判定不合并进新一轮 Unit、不进 attempt 账；
+        # 按 infra 返回，调用方走重试/恢复口径而不是采信过期结论。
+        return ({"verdict": "error", "infra": True, "fenced": True,
+                 "reasons": [f"attempt 已被 epoch fence："
+                             f"stale={epoch0}，判定丢弃"]},
+                False, True)
     streak = 0
     for attempt in range(4):
         fresh = ctx.store.load(uid)
@@ -1232,7 +1374,9 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
             "wall_s": round(time.monotonic() - started, 3),
             "confidence": verdict.get("confidence"),
             "evidence_coverage": verdict.get("evidence_coverage"),
+            "verify_tier": tier_name,
             "verify_ok": passed, "rework": not passed and not infra,
+            "epoch": epoch0,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
         pass
@@ -1590,12 +1734,27 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
     cleaned, why = _generated_holdout_problems(commands)
     if why:
         return TB.mark_holdout_degraded(ctx.topics, ctx.topic, why)
-    committed = TB.commit_generated_holdout(ctx.topics, ctx.topic, cleaned)
+    # 判据强度评估：初始态实测剔除无判定力命令、冗余剔除、
+    # 存在性-only 标 weak 随承诺落账（不静默当强判据）。
+    # 全部被剔 = 无有效判据，显式降级不编造。
+    from agent_stack.flow import holdout_quality as HQ
+    kept, quality = HQ.assess(cleaned)
+    if not kept:
+        return TB.mark_holdout_degraded(
+            ctx.topics, ctx.topic,
+            "no_discriminating_commands:"
+            f"initial_pass={quality['removed_initial_pass']},"
+            f"redundant={quality['removed_redundant']}")
+    committed = TB.commit_generated_holdout(
+        ctx.topics, ctx.topic, kept, quality=quality)
     ctx.store.append_event(u.unit_id, {
         "event": "unit.holdout.generated",
-        "count": len(cleaned),
+        "count": len(kept),
         "sha256": str(committed.get("sha256") or ""),
-        "source": "generated_verify"})
+        "source": "generated_verify",
+        "quality_status": quality["status"],
+        "removed_initial_pass": quality["removed_initial_pass"],
+        "removed_redundant": quality["removed_redundant"]})
     return committed
 
 
@@ -2419,8 +2578,14 @@ def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
             "calls": budgets["topic_max_calls"],
             "tokens": budgets["topic_max_tokens"],
             "active_s": budgets["topic_max_active_wall_h"] * 3600})
-        if env["soft_exceeded"]:
-            problems.append(env["degradation"])
+        conv = BE.convergence(env)
+        recovery = any(str(c.get("replaces_unit_id") or "").strip()
+                       for c in children)
+        if not conv["actions"]["allow_delegation"] and not recovery:
+            problems.append(
+                f"收敛模式（{conv['level']}，压力比 {conv['ratio']}）："
+                "停新动态委派，剩余预留保整合/验证/返工；"
+                "失败分支替代重试（replaces_unit_id）不受此限。")
     except Exception:  # noqa: BLE001  # noqa: swallow（配额读取失败不误杀委派，硬预算仍在）
         pass
     if waves >= QDL.MAX_DELEGATION_WAVES:
@@ -2731,6 +2896,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                         f"{type(exc).__name__}: {exc}")
                     raise
 
+        wave_epoch = int(u.epoch)
         from concurrent.futures import ThreadPoolExecutor, as_completed
         failures = {}
         pauses = []
@@ -2744,6 +2910,13 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 task_id = futures[future]
                 try:
                     result = future.result()
+                    if _attempt_fenced(ctx, u.unit_id, wave_epoch,
+                                       f"task.{task_id}"):
+                        # 旧 epoch 的 task 结果不合并、不落 runs、
+                        # 不计 completed；新一轮按自己的计划重跑。
+                        failures[task_id] = (
+                            f"attempt 已被 epoch fence：stale={wave_epoch}")
+                        continue
                     if result.get("isolated"):
                         result = _merge_isolated_result(ctx, u, wt, result)
                 except QuadPauseRequested as exc:
@@ -2776,6 +2949,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                         "shape": str((u.spec or {}).get("shape") or ""),
                         "verify_ok": ok, "rework": not ok,
                         "adopted": bool(result.get("merged") or result.get("committed")),
+                        "epoch": wave_epoch,
                         "spec": u.spec or {}})
                 except Exception:  # noqa: swallow（attempt 账本失败不阻断任务落盘）
                     pass
@@ -2826,6 +3000,15 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                   for t in selected]
     # 取证据也要和写会话互斥：否则读到一半另一个 Unit 正在改同一棵树，
     # 哈希与内容会对不上（Windows 上表现为 export_changed_while_reading）。
+    # 验证强度分级：spec 风险/写集规模/证据账本 hub 命中定级。
+    # high 级材料深度翻倍、direct 不跳模型审查（见下方 direct
+    # 分支）；low/standard 与分级前逐字节一致，不加税不降级。
+    from agent_stack.flow import verify_tier as VT
+    _ledger = _read_json(node / "evidence_ledger.json", {})
+    _entries = _ledger.get("entries") if isinstance(_ledger, dict) else []
+    tier = VT.assess(u.spec or {}, write_set=write_set,
+                     hub_paths=VT.hub_paths_from_ledger(_entries))
+    scale = int(tier["policy"].get("material_scale") or 1)
     with WS.project_snapshot_lock(wt):
         for rel in write_set:
             path = wt / rel
@@ -2834,10 +3017,10 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
         # task 已提交到 HEAD，`git diff HEAD` 恒为空；按每个 task 的提交
         # 取真实 diff，检查者才能看到到底改了什么而不是只看执行者自述。
-        diff_text = _task_diff_text(wt, stage_rows)
+        diff_text = _task_diff_text(wt, stage_rows, limit=3200 * scale)
     artifacts_json = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
-    artifact_text = _cap(artifacts_json, 1800)
-    verify_text = _verify_output(stage_rows, selected, limit=2200)
+    artifact_text = _cap(artifacts_json, 1800 * scale)
+    verify_text = _verify_output(stage_rows, selected, limit=2200 * scale)
     # 关键证据放在 material 前部（真实检查者只读前 12000 字），并通过
     # `evidence=` 传给 checker（gate_prompt 不截断该节）。
     check_evidence = (
@@ -2875,7 +3058,8 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             "reason": f"{label} 无任务，跳过检查"})
         return FlowAction.ADVANCE.value, f"{label} 无任务，直接进入汇总"
     direct = (str(u.execution_mode or "standard") == "direct"
-              and role == "executor")
+              and role == "executor"
+              and tier["policy"].get("skip_model_review") is not False)
     if direct:
         # direct 快车道：跳过 E1 模型审查，只保留程序化客观验收。
         verification_failed = any(row.get("status") == "needs_review"
@@ -2915,7 +3099,11 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             ctx, u, label, gate, material,
             _primary_producer(producer_models),
             exclude_family_extra=_producer_families(producer_models),
-            evidence=check_evidence)
+            evidence=check_evidence,
+            require_independent=(
+                True if tier["policy"].get("require_independent")
+                else None),
+            verify_tier=tier)
         if infra:
             return FlowAction.STAY.value, f"{label} 没跑成（infra，不烧轮数）"
     if not passed:
@@ -3470,6 +3658,16 @@ def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
                           (by_id[uid].rounds or {}).values())
         shape = str((u.spec or {}).get("shape")
                     or econ.get("shape") or "")
+        # 落选候选事后价值：选中失败且落选更优/close-call/证据
+        # 覆盖更高分别标记，进对账账本供权重校准分组。
+        regret = {}
+        try:
+            from agent_stack.flow import plan_scoring as PS
+            regret = PS.candidate_regret(
+                _read_json(_node_dir(ctx, u.unit_id)
+                           / "phase4_candidates.json", {}), outcome)
+        except Exception:  # noqa: swallow（regret 是观测面，不阻断对账）
+            regret = {}
         append_reconciliation(ctx.topics.dir(ctx.topic), {
             "arm": "quad_adaptive", "unit_id": u.unit_id,
             "parent_id": u.parent_id or "", "gate": "F1",
@@ -3480,6 +3678,11 @@ def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
             "predicted_net": econ.get("net_value"),
             "predicted_score": (score.get("score")
                                 if score.get("eligible") else None),
+            "predicted_evidence_coverage": (
+                (decision.get("evidence_ledger") or {}).get("coverage")
+                if isinstance(decision.get("evidence_ledger"), dict)
+                else (score.get("dimensions") or {}).get(
+                    "evidence_coverage")),
             "predicted_tokens": pred_tokens,
             "predicted_calls": pred_calls,
             "actual_tokens": actual_tokens,
@@ -3493,6 +3696,14 @@ def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
                                    if outcome == "completed"
                                    and actual_tokens else None),
             "verify_ok": outcome == "completed",
+            "candidate_margin": regret.get("candidate_margin"),
+            "runner_up_score": regret.get("runner_up_score"),
+            "candidate_regret": regret.get("candidate_regret"),
+            "regret_close_call": regret.get("regret_close_call"),
+            "runner_evidence_coverage": regret.get(
+                "runner_evidence_coverage"),
+            "runner_evidence_advantage": regret.get(
+                "runner_evidence_advantage"),
         })
     except Exception:  # noqa: swallow（对账失败不阻断终审结论）
         pass
@@ -3513,6 +3724,20 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     trigger = decision.get("second_candidate") or {}
     if not trigger.get("generate"):
         return decision
+    try:
+        _b = _budgets(ctx)
+        _env = BE.envelope(ctx.store.list(), u.unit_id, {
+            "calls": _b["topic_max_calls"],
+            "tokens": _b["topic_max_tokens"],
+            "active_s": _b["topic_max_active_wall_h"] * 3600})
+        _conv = BE.convergence(_env)
+        if not _conv["actions"]["allow_second_candidate"]:
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.candidates.skipped",
+                "why": f"收敛状态 {_conv['level']} 停第二候选"})
+            return decision
+    except Exception:  # noqa: swallow（探测失败不阻断，成本封顶仍在）
+        pass
     from agent_stack.flow import plan_scoring as PS
     node = _node_dir(ctx, u.unit_id)
     candidates_path = node / "phase4_candidates.json"
@@ -3545,7 +3770,8 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
         f"kinds={sorted({str(c.get('kind') or '') for c in children if isinstance(c, dict)})}。\n"
         + f"本候选透镜：{lens}。\n"
         "每个 child 写 name/goal/kind/deliverable/acceptance/"
-        "interface/independence/write_set/depends_on/estimates，"
+        "interface/independence/write_set/depends_on/estimates/"
+        "evidence_refs（引用证据账本 ev- id，无证据不编造），"
         "并给 signals 自评与 aspects 覆盖矩阵（build 树必须有 "
         "verification 与 context 面）。子目标互不重叠、合起来覆盖"
         "父目标，至少 2 个。只输出 JSON：{\"schema\":"
@@ -3679,7 +3905,8 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             brief_block = _brief_text(ctx, limit=1400)
             prompt = (
                 "你是 Macro-Planner，也是这棵项目结构树的架构师。"
-                + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u) + QDL.guidance_text()
+                + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
+                + EL.ledger_text(_evidence_entries(ctx, u)) + QDL.guidance_text()
                 + "决定当前 Unit 是否继续细分，以及整棵树下一步怎么走。\n"
                 f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
                 f"当前阶段：{u.phase}，mode：{u.mode or '（未设置）'}\n"
@@ -3734,6 +3961,7 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 "\"kind\":\"environment\",\"deliverable\":\"...\","
                 "\"acceptance\":\"...\",\"interface\":\"...\","
                 "\"independence\":\"...\",\"write_set\":[],"
+                "\"evidence_refs\":[\"ev-...\"],"
                 "\"depends_on\":[],\"estimates\":{\"tokens\":50000},"
                 "\"constraints\":{},\"session_affinity\":\"\"}]}。"
                 "subdivide:false 时 aspects/children 可为空，但 reason 必须"
@@ -4466,18 +4694,55 @@ def _maybe_auto_rebalance(ctx: QuadContext, u: QuadUnit,
         units = ctx.store.list()
         by_id = {x.unit_id: x for x in units}
         parent_cap = root_cap * BE.share_path(by_id, u.unit_id)
+        # 进度信号：容器子看子树终态占比，叶子看阶段序位（封顶
+        # 0.8，未终态不冒充接近完成）；无子树无阶段信号则不传，
+        # burn-rate 列 unknown 不编造速率。
+        phase_progress = {"INIT": 0.0, "MICRO_PLANNING": 0.1,
+                          "EXPLORING": 0.25, "AGGREGATING": 0.4,
+                          "MACRO_PLANNING": 0.5, "EXECUTING": 0.65,
+                          "WAITING_CHILDREN": 0.8}
+        descendants: dict[str, list] = {}
+        for unit in units:
+            descendants.setdefault(unit.parent_id or "", []).append(unit)
+
+        def _progress(child) -> float | None:
+            stack, total_n, terminal_n = [child], 0, 0
+            seen: set[str] = set()
+            while stack:
+                cur = stack.pop()
+                if cur.unit_id in seen:
+                    continue
+                seen.add(cur.unit_id)
+                kids = descendants.get(cur.unit_id) or []
+                if kids:
+                    stack.extend(kids)
+                else:
+                    total_n += 1
+                    if cur.terminal:
+                        terminal_n += 1
+            if total_n > 1:
+                return terminal_n / total_n
+            return phase_progress.get(str(child.phase or ""))
+
         rows = []
         for child in children:
             usage = child.usage or {}
-            rows.append({
+            row = {
                 "unit_id": child.unit_id, "phase": child.phase,
                 "control_state": child.control_state,
                 "spec": dict(child.spec or {}),
                 "usage_tokens": int(usage.get("tokens_in") or 0)
                 + int(usage.get("tokens_out") or 0),
                 "parent_cap_tokens": parent_cap,
-            })
-        verdict = TS.share_imbalance(rows)
+            }
+            progress = _progress(child)
+            if progress is not None:
+                row["progress_ratio"] = progress
+            rows.append(row)
+        # burn-rate 事前投影优先（烧光前调剂），事后失衡兜底。
+        verdict = TS.burn_rate_rebalance(rows)
+        if not verdict.get("imbalanced"):
+            verdict = TS.share_imbalance(rows)
         if not verdict.get("imbalanced"):
             return
         import hashlib
@@ -4495,6 +4760,7 @@ def _maybe_auto_rebalance(ctx: QuadContext, u: QuadUnit,
             ctx.topics, ctx.topic, u.unit_id, "rebalance_shares",
             {"shares": verdict["proposed_shares"],
              "instruction": "份额失衡自动调剂（非破坏性）",
+             "source": verdict.get("source") or "share_imbalance",
              "hungry": verdict.get("hungry") or []},
             request_id=rid, who="control-plane")
         results = QI.apply_pending_governance(ctx.topics, ctx.topic)
@@ -4590,6 +4856,14 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     from agent_stack.flow import context_budget as CB
     _write_json(_node_dir(ctx, u.unit_id) / "child_deliverables.json",
                 {"children": child_results})
+    # 上下文分配信号：被兄弟依赖数（关键路径代理）注入行，
+    # 分配策略据此保底；证据覆盖从 spec.evidence_refs 读。
+    _dep_count: dict[str, int] = {}
+    for _c in children:
+        for _d in (_c.depends_on or []):
+            _dep_count[str(_d)] = _dep_count.get(str(_d), 0) + 1
+    for _row in child_results:
+        _row["dependents"] = _dep_count.get(str(_row.get("unit_id")), 0)
     bounded = CB.bounded_child_results(child_results)
     context["child_deliverables"] = bounded
     context["child_deliverables_ref"] = (
@@ -4606,6 +4880,24 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             for e in old_partial.get("failed") or []:
                 if isinstance(e, dict) and e.get("unit_id"):
                     prior[str(e["unit_id"])] = e
+        # 恢复策略建议：失败分类×剩余预算×证据覆盖的确定性默认
+        # 路径落账，父级可推翻但推翻落 override 记录（见
+        # recovery_policy）。剩余比取收敛压力比补数，无帽为未知。
+        from agent_stack.flow import recovery_policy as RP
+        _remaining_ratio = None
+        try:
+            _budgets = _budgets(ctx)
+            _env = BE.envelope(ctx.store.list(), u.unit_id, {
+                "calls": _budgets["topic_max_calls"],
+                "tokens": _budgets["topic_max_tokens"],
+                "active_s": _budgets["topic_max_active_wall_h"] * 3600})
+            _ratio = BE.convergence(_env).get("ratio")
+            if _ratio is not None:
+                _remaining_ratio = max(0.0, 1.0 - float(_ratio))
+        except Exception:  # noqa: swallow（预算读失败建议标未知，不阻断 partial）
+            _remaining_ratio = None
+        _has_siblings = any(
+            c.phase == QuadPhase.COMPLETED.value for c in children)
         failed_rows = []
         for x in failed:
             prev = prior.get(x.unit_id) or {}
@@ -4623,6 +4915,16 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             # 重试（replaced_by）或显式降级；自动处置会短路恢复路径。
             # 行保持瘦身：完整 spec 会撑爆父级 prompt 预算并截断
             # unit_id，父级就无法引用失败分支做替代/处置。
+            _rec = RP.recommend(
+                RP.classify_failure(x.failure_reason,
+                                    getattr(x, "checks", None)),
+                remaining_ratio=_remaining_ratio,
+                evidence_coverage=spec.get("evidence_coverage"),
+                attempts=sum(int(v or 0) for v in
+                             (getattr(x, "rounds", None) or {}).values()),
+                has_completed_siblings=_has_siblings,
+                infra_streak=int(getattr(x, "infra_streak", 0) or 0))
+            _override = RP.override_record(_rec, disposition)
             failed_rows.append({
                 "unit_id": x.unit_id, "goal": x.goal,
                 "failure_reason": x.failure_reason,
@@ -4631,6 +4933,8 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 "disposition": disposition, "auto": auto,
                 "unmet_acceptance": unmet,
                 "replaced_by": str(prev.get("replaced_by") or ""),
+                "recovery_recommendation": _rec,
+                **({"recovery_override": _override} if _override else {}),
             })
         partial = {
             "schema": "partial_delivery_v1", "parent_id": u.unit_id,
@@ -4648,7 +4952,14 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         ctx.store.append_event(u.unit_id, {
             "event": "unit.children.partial_delivery",
             "completed": partial["completed"],
-            "failed": [x["unit_id"] for x in partial["failed"]]})
+            "failed": [x["unit_id"] for x in partial["failed"]],
+            "recovery_paths": {
+                x["unit_id"]: (x.get("recovery_recommendation")
+                               or {}).get("path", "")
+                for x in partial["failed"]},
+            "recovery_overrides": [
+                x["unit_id"] for x in partial["failed"]
+                if x.get("recovery_override")]})
     models = sorted(set(u.producer_models or []) | {
         model for child in children for model in (child.producer_models or [])})
     # 收子树产物/索引工件期间可能有并发写入（介入请求等）：写回前按最新
@@ -5010,13 +5321,43 @@ def step(topic: str, *, topics: TopicStore | None = None,
                 "calls": _budgets_now["topic_max_calls"],
                 "tokens": _budgets_now["topic_max_tokens"],
                 "active_s": _budgets_now["topic_max_active_wall_h"] * 3600})
-            if _root_env.get("soft_exceeded") and wave > 1:
-                # 预算降级动作（不只是提示）：软上限后串行收敛，
-                # 把剩余预算留给整合与终审，而不是继续并行扩散。
-                wave = 1
+            _conv = _convergence_state(ctx, _root_env)
+            # 收敛状态落账会 bump root rev；ready 里是旧快照，
+            # 不刷新会在 step 内 CAS 冲突把预算暂停误报成异常。
+            ready = [ctx.store.load(u.unit_id) for u in ready]
+            _cap = int(_conv["actions"].get("wave_cap") or 0)
+            if _cap and wave > _cap:
+                # 收敛模式动作：串行推进，把剩余预算留给整合与终审，
+                # 而不是继续并行扩散。恢复过迟滞带后自动放宽。
+                wave = _cap
+                # 只跑关键路径：非关键 ready 本拍不补位（下一拍重算，
+                # 链推进后自然轮到），整合相位（等待/聚合）保留——
+                # 收口动作不该被关键路径过滤饿死。
+                try:
+                    _analysis = CP.analyze(ctx.store.list())
+                    _crit = CP.critical_ids(
+                        [u.unit_id for u in ready], _analysis)
+                except Exception:  # noqa: BLE001  # noqa: swallow（过滤失败回落全队列串行）
+                    _crit = set()
+                if _crit:
+                    _keep = [u for u in ready
+                             if u.unit_id in _crit or u.phase in {
+                                 QuadPhase.WAITING_CHILDREN.value,
+                                 QuadPhase.AGGREGATING.value}]
+                    if _keep and len(_keep) < len(ready):
+                        ctx.store.append_event(ctx.root_id, {
+                            "event": "unit.budget.degradation",
+                            "action": "critical_path_only",
+                            "level": _conv["level"],
+                            "kept": [u.unit_id for u in _keep],
+                            "deferred": [u.unit_id for u in ready
+                                         if u not in _keep]})
+                        ready = _keep
                 ctx.store.append_event(ctx.root_id, {
                     "event": "unit.budget.degradation",
-                    "action": "wave_capped_1", "spent": _root_env["spent"]})
+                    "action": f"wave_capped_{_cap}",
+                    "level": _conv["level"], "ratio": _conv["ratio"],
+                    "spent": _root_env["spent"]})
         except Exception:  # noqa: BLE001  # noqa: swallow（降级探测失败不阻断调度）
             pass
         from concurrent.futures import ThreadPoolExecutor, as_completed

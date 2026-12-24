@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from agent_stack.contracts import TERMINAL_PHASES
 from agent_stack.contracts.unit import QuadPhase, QuadUnit, ScheduleState
+from agent_stack.flow import critical_path as CP
 from agent_stack.flow import quad_escalation as QE
 from agent_stack.flow.quad_context import QuadContext
 from agent_stack.store.topic import TopicPhase
@@ -208,28 +209,19 @@ def _ready_priority(ctx: QuadContext, ready: list[QuadUnit]) -> list[QuadUnit]:
     """
     units = ctx.store.list()
     by_id = {u.unit_id: u for u in units}
-    dependents: dict[str, set[str]] = {u.unit_id: set() for u in units}
-    for unit in units:
-        for dep in unit.depends_on or []:
-            if dep in dependents:
-                dependents[dep].add(unit.unit_id)
-        if unit.parent_id in dependents:
-            # 父级等待子级：完成子级解锁父级，而不是反过来。
-            dependents[unit.unit_id].add(unit.parent_id)
+    # 关键路径分析（链长含剩余份额权重）+ 下游计数同源一次算清
+    # （capability 线）：计数分不清宽而浅与窄而深，链长决定总工期。
+    # 分析失败回落空表（链长/下游按 0），调度不被评分拖垮。
+    try:
+        analysis = CP.analyze(units)
+    except Exception:  # noqa: BLE001  # noqa: swallow（关键路径是评分增强，失败回落）
+        analysis = {}
 
     def downstream(uid: str) -> int:
-        # 只计未终态下游：已完成/失败的 dependents 不再被解锁，
-        # 计入会让老分支价值虚高、饿死真正关键路径（capability 线）。
-        seen: set[str] = set()
-        stack = [x for x in (dependents.get(uid) or [])
-                 if x in by_id and not by_id[x].terminal]
-        while stack:
-            cur = stack.pop()
-            if cur in seen or cur not in by_id or by_id[cur].terminal:
-                continue
-            seen.add(cur)
-            stack.extend(dependents.get(cur) or [])
-        return len(seen)
+        return int((analysis.get(uid) or {}).get("downstream") or 0)
+
+    def chain_length(uid: str) -> float:
+        return float((analysis.get(uid) or {}).get("length") or 0)
 
     def depth(unit: QuadUnit) -> int:
         value, cur, seen = 0, unit, {unit.unit_id}
@@ -267,7 +259,10 @@ def _ready_priority(ctx: QuadContext, ready: list[QuadUnit]) -> list[QuadUnit]:
         age = min(40, max(0, int(u.created_seq or 0) - oldest))
         share = (u.spec or {}).get("budget_share")
         cost = float(share) if isinstance(share, (int, float)) and share else 0.25
+        # 链长权重 20.0：链长是份额量纲（典型 0.2~1.5），须压过
+        # 宽而浅的 downstream 计数，但不淹没整合优先/老化项。
         return (downstream(u.unit_id) * downstream_weight / (0.5 + cost)
+                + chain_length(u.unit_id) * 20.0
                 + (7 - phase_rank.get(u.phase, 7)) * 2.0
                 + depth(u) * 1.0
                 - age * 0.5)

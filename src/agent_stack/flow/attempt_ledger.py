@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,9 +66,40 @@ def _ledger_lines(path: Path) -> list[str]:
     return lines
 
 
+# 进程内缓存：append 是高频路径，每次全量重读账本（幂等键）与
+# fence 注册表在 Windows 文件系统上累积成超时。缓存按文件 stat
+# 签名（路径+mtime_ns+size）失效——外部进程改文件签名必变，下次
+# 读自动重载；本进程 append 写完后增量更新缓存，不重读。
+_CACHE_LOCK = threading.Lock()
+_KEYS_CACHE: dict[str, tuple[tuple, dict[str, dict]]] = {}
+_FENCE_CACHE: dict[str, tuple[tuple | None, dict[str, int]]] = {}
+# 账内每 Unit 已见最高 epoch（注册表丢失时的兜底判定），与幂等键
+# 缓存同签名失效，避免每次 append 线性扫全部历史行。
+_EPOCH_CACHE: dict[str, tuple[tuple, dict[str, int]]] = {}
+
+
+def _stat_sig(path: Path) -> tuple | None:
+    try:
+        st = path.stat()
+    except OSError:  # noqa: swallow（文件不存在签名为 None，缓存按空处理）
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _ledger_sig(path: Path) -> tuple:
+    from agent_stack.ops import ledger_rotate as ROT
+    return tuple((str(gen), _stat_sig(gen)) for gen in ROT.generations(path))
+
+
 def _existing_keys(path: Path) -> dict[str, dict]:
     """账里已有的幂等键 → 首行。坏行跳过（与 read_attempts 同口径）。"""
+    sig = _ledger_sig(path)
+    with _CACHE_LOCK:
+        hit = _KEYS_CACHE.get(str(path))
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     out: dict[str, dict] = {}
+    epochs: dict[str, int] = {}
     for line in _ledger_lines(path):
         try:
             row = json.loads(line)
@@ -78,7 +110,22 @@ def _existing_keys(path: Path) -> dict[str, dict]:
         for key in (row.get("idempotency_key"), row.get("attempt_id")):
             if key and str(key) not in out:
                 out[str(key)] = row
+        unit = str(row.get("unit_id") or "")
+        epoch = _epoch_of(row)
+        if unit and epoch is not None:
+            epochs[unit] = max(epochs.get(unit, -1), epoch)
+    with _CACHE_LOCK:
+        _KEYS_CACHE[str(path)] = (sig, out)
+        _EPOCH_CACHE[str(path)] = (sig, epochs)
     return out
+
+
+def _seen_epoch(path: Path, unit_id: str) -> int:
+    """账内该 Unit 已见最高 epoch（无记录 -1），走缓存。"""
+    _existing_keys(path)  # 确保两份缓存同签名
+    with _CACHE_LOCK:
+        hit = _EPOCH_CACHE.get(str(path))
+        return hit[1].get(unit_id, -1) if hit else -1
 
 
 def _fence_path(topic: Path) -> Path:
@@ -86,18 +133,25 @@ def _fence_path(topic: Path) -> Path:
 
 
 def _read_fences(topic: Path) -> dict[str, int]:
+    path = _fence_path(topic)
+    sig = _stat_sig(path)
+    with _CACHE_LOCK:
+        hit = _FENCE_CACHE.get(str(path))
+        if hit is not None and hit[0] == sig:
+            return dict(hit[1])
     try:
-        data = json.loads(_fence_path(topic).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # noqa: swallow（注册表读不了按空处理，append 仍有账内最高 epoch 兜底判定）
-        return {}
-    if not isinstance(data, dict):
-        return {}
+        data = {}
     out: dict[str, int] = {}
-    for key, value in data.items():
-        try:
-            out[str(key)] = int(value)
-        except (TypeError, ValueError):  # noqa: swallow（坏条目跳过，其余 fence 照常）
-            continue
+    if isinstance(data, dict):
+        for key, value in data.items():
+            try:
+                out[str(key)] = int(value)
+            except (TypeError, ValueError):  # noqa: swallow（坏条目跳过，其余 fence 照常）
+                continue
+    with _CACHE_LOCK:
+        _FENCE_CACHE[str(path)] = (sig, dict(out))
     return out
 
 
@@ -109,6 +163,8 @@ def _write_fences(topic: Path, fences: dict[str, int]) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+    with _CACHE_LOCK:
+        _FENCE_CACHE[str(path)] = (_stat_sig(path), dict(fences))
 
 
 def _epoch_of(row: dict) -> int | None:
@@ -200,12 +256,8 @@ def append_attempt_record(topic_dir: Path | str,
                     fences = _read_fences(topic)
                     # 注册表之外再看账内已见最高 epoch：注册表丢了
                     # （删文件/旧部署）时账本身仍能 fence 旧写入。
-                    seen = fences.get(unit_id, -1)
-                    for old in existing.values():
-                        if str(old.get("unit_id") or "") == unit_id:
-                            old_epoch = _epoch_of(old)
-                            if old_epoch is not None:
-                                seen = max(seen, old_epoch)
+                    seen = max(fences.get(unit_id, -1),
+                               _seen_epoch(path, unit_id))
                     if epoch < seen:
                         return False, {
                             "fenced": True, "unit_id": unit_id,
@@ -219,6 +271,20 @@ def append_attempt_record(topic_dir: Path | str,
                                         sort_keys=True) + "\n")
                     fh.flush()
                     os.fsync(fh.fileno())
+                # 增量更新进程内缓存：下次 append 不重读全账。
+                # 签名取写后 stat，外部进程再改文件签名必变自动失效。
+                sig = _ledger_sig(path)
+                with _CACHE_LOCK:
+                    keys = _KEYS_CACHE.get(str(path), (sig, {}))[1]
+                    keys.setdefault(clean["idempotency_key"], clean)
+                    keys.setdefault(clean["attempt_id"], clean)
+                    _KEYS_CACHE[str(path)] = (sig, keys)
+                    epochs = _EPOCH_CACHE.get(str(path), (sig, {}))[1]
+                    row_epoch = _epoch_of(clean)
+                    if unit_id and row_epoch is not None:
+                        epochs[unit_id] = max(
+                            epochs.get(unit_id, -1), row_epoch)
+                    _EPOCH_CACHE[str(path)] = (sig, epochs)
             finally:
                 FILELOCK.unlock(lock_fh)
         return True, clean

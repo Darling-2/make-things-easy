@@ -502,10 +502,11 @@ try:
     check("无 token → 401", code401 == 401, str(code401))
 
     code302, h302, _b302 = req(f"/obs?t={TOKEN}")
-    check("/obs?t= → 302 并种 cookie", code302 == 302
+    _sc302 = h302.get("Set-Cookie") or ""
+    check("/obs?t= → 302 并种会话 cookie（非 token 本体）", code302 == 302
           and h302.get("Location") == "/obs"
-          and "dash_token=" in (h302.get("Set-Cookie") or ""),
-          f"{code302} {h302.get('Location')}")
+          and "dash_session=" in _sc302 and TOKEN not in _sc302,
+          f"{code302} {h302.get('Location')} {_sc302}")
 
     codejs, _hj, bodyjs = req(f"/vendor/light-ui/light-ui.js?t={TOKEN}")
     check("vendor light-ui.js 可加载", codejs == 200
@@ -515,7 +516,7 @@ try:
 
     # 控制台 css/js 已抽为同源静态文件：与页面同一道鉴权门（浏览器靠
     # 登录 cookie 加载），白名单精确路由，ETag 条件缓存照旧。
-    _ck0 = {"Cookie": f"dash_token={TOKEN}"}
+    _ck0 = {"Cookie": _sc302.split(";")[0]}  # 会话 cookie（旧 dash_token 已失效）
     for _asset, _ctype in (("/console.css", "text/css"),
                            ("/console.js", "text/javascript")):
         _c, _h, _b = req(_asset, _ck0)
@@ -537,7 +538,10 @@ try:
 
     # dashboard 收敛：/console 是唯一入口，旧路径 302 到规范路由并保留
     # 深链查询键；带对令牌的旧路径顺手种 cookie 并摘掉 t。
-    _ck = {"Cookie": f"dash_token={TOKEN}"}
+    _ck = {"Cookie": _sc302.split(";")[0]}  # 登录会话 cookie
+    _cold, _hold, _bold = req("/console", {"Cookie": f"dash_token={TOKEN}"})
+    check("旧 dash_token cookie 已失效（给登录页）",
+          "DASH_TOKEN" in _bold.decode("utf-8", "replace"), str(_cold))
     for _old, _dest in (("/", "/console"), ("/index.html", "/console"),
                         ("/console.html", "/console"),
                         ("/flow.html", "/flow"), ("/obs.html", "/obs")):
@@ -552,7 +556,7 @@ try:
     _c, _h, _b = req(f"/obs.html?demo=1&t={TOKEN}")
     check("旧路径带令牌 → 种 cookie、摘 t、留 demo",
           _c == 302 and _h.get("Location") == "/obs?demo=1"
-          and f"dash_token={TOKEN}" in (_h.get("Set-Cookie") or ""),
+          and "dash_session=" in (_h.get("Set-Cookie") or ""),
           f"{_c} {_h.get('Location')}")
     _c, _h, _b = req("/console.html")
     check("无令牌旧路径先重定向（落点再给登录页）",
@@ -595,6 +599,36 @@ try:
           and 'href="/console"' in _bobs.decode("utf-8", "replace"))
     codestate, _hs, _bs = req(f"/api/state?t={TOKEN}")
     check("/api/state 兼容", codestate == 200, str(codestate))
+    # 角色化凭据负向：read 不能 POST、operate 不能批准、旧单 token 全权
+    with patch.object(DASH, "DASH_ROLE_TOKENS",
+                      {"read": "read-tok", "operate": "op-tok",
+                       "approve": "ap-tok"}), \
+            patch.object(DASH, "DASH_TOKEN", ""):
+        _cr, _hr, _br = req("/api/console/topics?t=read-tok")
+        check("read 令牌可读", _cr == 200, str(_cr))
+        _cr, _hr, _br = post("/api/console/action?t=read-tok",
+                             {"action": "noop"})
+        check("read 令牌 POST 被拒", _cr == 403, str(_cr))
+        _co, _ho, _bo = post("/api/console/action?t=op-tok",
+                             {"action": "outbox_approve", "name": "x",
+                              "item": "y"})
+        check("operate 令牌批准被拒", _co == 403, str(_co))
+        _ca, _ha, _ba = post("/api/console/action?t=ap-tok",
+                             {"action": "outbox_approve", "name": "x",
+                              "item": "y"})
+        check("approve 令牌可达 decide（业务层拒绝非角色拒绝）",
+              _ca != 403, str(_ca))
+    _cl, _hl, _bl = post("/api/console/action?t=" + TOKEN,
+                         {"action": "outbox_approve", "name": "x",
+                          "item": "y"})
+    check("旧单 token 兼容全权（approve）", _cl != 403, str(_cl))
+    # 登出失效：会话 cookie 登出后同 cookie 不再放行
+    _clo, _hlo, _blo = post("/api/console/logout", {}, _ck)
+    _cafter, _hafter, _bafter = req("/api/console/topics", _ck)
+    check("登出后会话失效", _clo == 200 and _cafter == 401,
+          f"{_clo} {_cafter}")
+    _cr2, _hr2, _br2 = req(f"/obs?t={TOKEN}")
+    _ck = {"Cookie": (_hr2.get("Set-Cookie") or "").split(";")[0]}
     c413, _h413, _b413 = post(f"/api/console/action?t={TOKEN}", b"x" * 70000)
     check("超限 JSON 体返回 413", c413 == 413, str(c413))
     with patch.object(DASH.CONSOLE, "topics", return_value=[]) as topic_producer:
@@ -639,6 +673,8 @@ try:
         _host_ok = DASH.Handler._host_ok
         _network_ok = DASH.Handler._network_ok
         _token_ok = DASH.Handler._token_ok
+        _auth_role = DASH.Handler._auth_role
+        _cookie = DASH.Handler._cookie
 
         def __init__(self, host, path="/api/obs"):
             self.client_address = (host, 12345)

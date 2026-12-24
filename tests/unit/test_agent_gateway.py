@@ -172,6 +172,30 @@ def main() -> int:
                 open_server.shutdown()
                 open_server.server_close()
 
+            # 角色化凭据：read 可 GET 不可 POST，operate 可 POST，
+            # 旧单 token 全权（上面 tkn 服务器已覆盖 GET+POST）。
+            role_server = gw.create_server(
+                "127.0.0.1", 0, "", verbose=False,
+                role_tokens={"read": "r-tok", "operate": "o-tok"})
+            role_url = f"http://127.0.0.1:{role_server.server_address[1]}"
+            role_thread = threading.Thread(
+                target=role_server.serve_forever, daemon=True)
+            role_thread.start()
+            try:
+                code, body = _call(role_url + "/v1/health", token="r-tok")
+                check("gateway read 令牌可读", code == 200, f"{code} {body}")
+                code, body = _call(role_url + "/v1/tasks", token="r-tok",
+                                   method="POST", payload={"goal": "x"})
+                check("gateway read 令牌 POST 被拒 403", code == 403,
+                      f"{code} {body}")
+                code, body = _call(role_url + "/v1/tasks", token="o-tok",
+                                   method="POST", payload={"goal": ""})
+                check("gateway operate 令牌可达 POST（业务层拒绝）",
+                      code != 403, f"{code} {body}")
+            finally:
+                role_server.shutdown()
+                role_server.server_close()
+
             # 认证失败限速：每 IP 10 次/5 分钟，超限 429（正确 token
             # 也先挡）；新 server 实例窗口干净，不串账。
             rate_server = gw.create_server("127.0.0.1", 0, "tkn",

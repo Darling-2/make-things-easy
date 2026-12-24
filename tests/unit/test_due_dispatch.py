@@ -454,6 +454,15 @@ try:
           _rc == 0 and _card.is_file()
           and "系统状态卡" in _card.read_text(encoding="utf-8"),
           f"rc={_rc} exists={_card.is_file()}")
+    _card_txt = _card.read_text(encoding="utf-8") if _card.is_file() else ""
+    import re as _re
+    _refs = _re.findall(r"docs/[A-Za-z0-9_.\-/]+\.md", _card_txt)
+    check("状态卡引用的文档都存在（失效引用=误导读卡的 agent）",
+          bool(_refs) and all((ROOT / r).is_file() for r in _refs),
+          f"refs={_refs}")
+    check("状态卡不再写已删文档与过时 T3 口径",
+          "SELF-EVOLUTION" not in _card_txt and "T3" not in _card_txt,
+          _card_txt[-300:])
 finally:
     for _k, _v in (("AGENT_STACK_HOME", _old_home),
                    ("AGENT_STACK_LIFE_DIR", _old_life)):
@@ -462,6 +471,27 @@ finally:
         else:
             os.environ[_k] = _v
     shutil.rmtree(_sstmp, ignore_errors=True)
+
+print("\n[7] docscheck 代码→文档引用闸（负向：故意写失效引用必须红）")
+from agent_stack.ops import docscheck as _DC  # noqa: E402
+check("现仓 src/scripts 无失效 docs 引用（豁免表外）",
+      _DC.stale_code_doc_refs(stack=ROOT) == [],
+      str(_DC.stale_code_doc_refs(stack=ROOT))[:300])
+_fx = Path(tempfile.mkdtemp(prefix="docscheck-fx-"))
+try:
+    (_fx / "src").mkdir(parents=True)
+    (_fx / "scripts").mkdir()
+    (_fx / "docs").mkdir()
+    (_fx / "docs" / "REAL.md").write_text("# real\n", encoding="utf-8")
+    (_fx / "src" / "a.py").write_text(
+        "# 见 docs/REAL.md 与 docs/GONE.md\n"
+        "# 交付物 docs/media-evidence.md 豁免\n", encoding="utf-8")
+    _hits = _DC.stale_code_doc_refs(stack=_fx)
+    check("负向 fixture：失效引用被抓、真文档与豁免交付物不误报",
+          len(_hits) == 1 and "docs/GONE.md" in _hits[0]["title"]
+          and _hits[0]["id"] == "code-stale-doc-ref", str(_hits))
+finally:
+    shutil.rmtree(_fx, ignore_errors=True)
 
 print("\n" + "=" * 52)
 print(f"通过 {_ok} / 失败 {len(_bad)}")

@@ -35,6 +35,7 @@ from .ports import clock as PCLOCK
 from .ports import event as PEVENT
 from .ports import exec as PEXEC
 from .ports import state as PSTATE
+from .runtime.paths import home as _paths_home
 
 
 @dataclass
@@ -45,7 +46,7 @@ class Deps:
     state: PSTATE.StatePort
     event: PEVENT.EventPort
     clock: PCLOCK.ClockPort
-    home: Path = field(default_factory=Path.home)
+    home: Path = field(default_factory=_paths_home)
 
     def describe(self) -> dict:
         return {
@@ -62,7 +63,7 @@ def build(profile: str = "", *, home: Path | None = None,
           clock_port=None) -> Deps:
     """按 profile 组装依赖。显式传入的端口优先（测试注入用）。"""
     profile = profile or os.environ.get("AGENT_STACK_PROFILE", "prod")
-    h = Path(home) if home else Path.home()
+    h = Path(home) if home else _paths_home()
     life = h / "life"
 
     return Deps(

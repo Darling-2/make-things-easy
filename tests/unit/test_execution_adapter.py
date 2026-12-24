@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.core import execution as EX  # noqa: E402
+from agent_stack.ports import exec as PEXEC  # noqa: E402
+from agent_stack.ports import process as PPROC  # noqa: E402
 
 
 class ExecutionAdapterTest(unittest.TestCase):
@@ -123,6 +125,65 @@ class ExecutionAdapterTest(unittest.TestCase):
         self.assertEqual(EX.session_id_from_output(out), "")
         self._set_cfg({"engine": "command", "session_id_regex": "([unclosed"})
         self.assertEqual(EX.session_id_from_output(out), "")
+
+
+class ExecHardLimitsTest(unittest.TestCase):
+    """ports/exec 资源硬限额：流式截断、timeout 校验、身份校验。"""
+
+    def test_big_output_streamed_and_truncated(self):
+        # 5MB 输出：返回被截断且标 truncated，rc 仍是命令真实结论
+        # （排空丢弃不杀进程），内存不随输出量增长。
+        r = PEXEC.run(
+            [sys.executable, "-c",
+             "import sys; sys.stdout.write('x' * 5000000);"
+             " sys.stderr.write('y' * 3000000)"],
+            timeout=60)
+        self.assertEqual(r.rc, 0)
+        self.assertTrue(r.truncated)
+        self.assertLessEqual(len(r.out), PEXEC.MAX_OUTPUT_BYTES + 64)
+        self.assertIn("输出截断", r.out)
+        self.assertIn("输出截断", r.err)
+
+    def test_timeout_zero_and_negative_rejected(self):
+        for bad in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                PEXEC.run([sys.executable, "-c", "pass"], timeout=bad)
+        with self.assertRaises(ValueError):
+            PEXEC.SubprocessExec(default_timeout=0)
+
+    def test_timeout_branch_output_also_capped(self):
+        r = PEXEC.run(
+            [sys.executable, "-c",
+             "import sys, time; sys.stdout.write('z' * 4000000);"
+             " sys.stdout.flush(); time.sleep(30)"],
+            timeout=2)
+        self.assertEqual(r.rc, 124)
+        self.assertTrue(r.timed_out)
+        self.assertTrue(r.truncated)
+        self.assertLessEqual(len(r.out), PEXEC.MAX_OUTPUT_BYTES + 64)
+
+    def test_terminate_identity_mismatch_refused(self):
+        # identity 三平台都有指纹（Linux /proc、macOS ps lstart、
+        # Windows GetProcessTimes），不再按平台 skip——CI 就是验证面。
+        import subprocess as sp
+        child = sp.Popen([sys.executable, "-c",
+                          "import time; time.sleep(30)"],
+                         stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        try:
+            ident = PPROC.identity(child.pid)
+            self.assertTrue(ident)
+            with self.assertRaises(OSError):
+                PPROC.terminate(child.pid, force=True,
+                                expect_identity="starttime:1")
+            self.assertTrue(PPROC.alive(child.pid),
+                            "身份不符时不许发信号")
+            self.assertTrue(PPROC.terminate(
+                child.pid, force=True, expect_identity=ident))
+            child.wait(timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
 
 
 if __name__ == "__main__":

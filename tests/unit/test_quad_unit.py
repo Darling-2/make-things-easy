@@ -111,12 +111,20 @@ class QuadStepTests(unittest.TestCase):
         cls.home = Path(cls.tmp.name)
         cls.saved = {k: os.environ.get(k) for k in (
             "AGENT_STACK_HOME", "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
-            "AGENT_STACK_WORKTREES", "AGENT_STACK_TEST")}
+            "AGENT_STACK_WORKTREES", "AGENT_STACK_TEST",
+            "AGENT_STACK_GLOBAL_DAILY_MAX_CALLS",
+            "AGENT_STACK_GLOBAL_DAILY_MAX_TOKENS")}
         os.environ["AGENT_STACK_HOME"] = str(cls.home)
         os.environ["AGENT_STACK_TOPICS"] = str(cls.home / "topics")
         os.environ["AGENT_STACK_LIFE_DIR"] = str(cls.home / "life")
         os.environ["AGENT_STACK_WORKTREES"] = str(cls.home / "worktrees")
         os.environ["AGENT_STACK_TEST"] = "1"
+        # 全套件共享同一 topics 根，全局日账跨用例累积（实测全套
+        # 约 563 calls / 326 万估算 tokens）；放大日帽做测试隔离，
+        # 免得套件增长后在后段误杀无关用例。日账熔断语义本身由
+        # test_budget_active 专项覆盖。
+        os.environ["AGENT_STACK_GLOBAL_DAILY_MAX_CALLS"] = "1000000000"
+        os.environ["AGENT_STACK_GLOBAL_DAILY_MAX_TOKENS"] = "1000000000000"
 
     @classmethod
     def tearDownClass(cls):
@@ -757,7 +765,9 @@ class QuadStepTests(unittest.TestCase):
 
         ctx = self.context(name, checker=checker)
         action, why = QR._final_review(ctx, qs.load("root"))
-        self.assertEqual(action, "advance", why)
+        # 无聚合证据：checker pass 不放行（fail-closed）；材料仍须
+        # 排除退役 Unit。
+        self.assertNotEqual(action, "advance", why)
         self.assertIn("u1", materials[0])
         self.assertNotIn("u2", materials[0])
 
@@ -845,7 +855,9 @@ class QuadStepTests(unittest.TestCase):
         feedback = (self.store.dir(name) / "nodes" / "root"
                     / "macro_planning_feedback.txt")
         self.assertTrue(feedback.is_file())
-        self.assertIn("aspects", feedback.read_text(encoding="utf-8"))
+        feedback_text = feedback.read_text(encoding="utf-8")
+        self.assertTrue("deliverable" in feedback_text
+                        or "aspects" in feedback_text, feedback_text)
         for _ in range(20):
             QR.step(name, topics=self.store, ctx=ctx)
             root = self.QuadStore(self.store, name).load("root")
@@ -1676,8 +1688,11 @@ class QuadStepTests(unittest.TestCase):
         from agent_stack.flow import quad_runner
         from agent_stack.flow.quad_runner import QuadContext
         name = self.topic()
+        # planner + C1 checker 无 usage 时按估算 8000/次入账（绝不记 0），
+        # 帽设为 16005：两次估算后剩 5，会话实际 6 顶破硬上限暂停。
         self.store.set_phase(name, "received", budget={"max_calls": 0,
-                             "topic_max_tokens": 5, "topic_max_active_wall_h": 0,
+                             "topic_max_tokens": 16005,
+                             "topic_max_active_wall_h": 0,
                              "max_total_units": 10})
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
@@ -1696,7 +1711,9 @@ class QuadStepTests(unittest.TestCase):
                           max_units=10, max_depth=2)
         quad_runner.run_once(name, topics=self.store, ctx=ctx, max_steps=10)
         root = self.QuadStore(self.store, name).load("root")
-        self.assertEqual(root.usage["tokens_in"] + root.usage["tokens_out"], 6)
+        self.assertEqual(root.usage["tokens_in"] + root.usage["tokens_out"],
+                         16006)
+        self.assertEqual(root.usage["estimated_tokens"], 16000)
         self.assertEqual(self.store.load(name).phase, "paused")
 
     def test_parallel_reservation_blocks_second_dispatch_and_settles(self):

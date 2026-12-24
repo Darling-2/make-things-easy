@@ -105,6 +105,21 @@ class QuadSandboxTests(unittest.TestCase):
                              for i in range(len(argv) - 1)))
         self.assertIn("已隔离", note)
 
+    def test_env_clearenv_explicit_only(self):
+        # 负向：宿主 UNRELATED_SECRET 不进 Quad 沙箱 argv（--clearenv）；
+        # 显式 env 声明的 provider key 带入。
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True):
+            argv, _ = SB.wrap_quad(
+                ["/bin/true"], self.wt, profile="worker",
+                env={"GATEWAY_KEY": "provider-secret"})
+        self.assertIn("--clearenv", argv)
+        self.assertNotIn("UNRELATED_SECRET", argv)
+        self.assertNotIn("must-not-leak", argv)
+        setenvs = {argv[i + 1]: argv[i + 2] for i, a in enumerate(argv)
+                   if a == "--setenv"}
+        self.assertEqual(setenvs.get("GATEWAY_KEY"), "provider-secret")
+
     def test_pid_namespace_without_read_only_root_does_not_skip(self):
         os.environ[SB.SANDBOXED_ENV] = "1"
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
@@ -185,8 +200,11 @@ class QuadSandboxTests(unittest.TestCase):
             launched.append((list(cmd), dict(env)))
             return next(outputs)
 
-        def fake_wrap(argv, cwd, *, profile):
+        declared: list[dict[str, str]] = []
+
+        def fake_wrap(argv, cwd, *, profile, env=None, pydeps_key=""):
             wrapped.append(list(argv))
+            declared.append(dict(env or {}))
             return ["bwrap", *argv], "test isolated"
 
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
@@ -210,6 +228,11 @@ class QuadSandboxTests(unittest.TestCase):
         self.assertTrue(all("UNRELATED_SECRET" not in env for _, env in launched))
         self.assertTrue(all(env.get("GATEWAY_KEY") == "provider-secret"
                             for _, env in launched))
+        # 沙箱 env 声明清单 = 白名单化 runner_env：含出口密钥、
+        # 不含宿主无关密钥（clearenv 后只带声明项）。
+        self.assertTrue(all(e.get("GATEWAY_KEY") == "provider-secret"
+                            and "UNRELATED_SECRET" not in e
+                            for e in declared))
 
     def test_resumed_sandbox_session_uses_durable_existing_identity(self):
         launched: list[list[str]] = []

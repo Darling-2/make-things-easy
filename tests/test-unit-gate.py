@@ -286,12 +286,11 @@ try:
         "max_depth": 1, "turnaround": False, "contracts": False,
         "b3_gate_passed": False, "max_total_units": 40, "max_repair": 3,
         "max_supplement": 2, "contract_revision_cap": 3,
-        "digest_max_tokens": 1200, "digest_supplement_max_tokens": 600,
         "topic_max_calls": 0, "topic_max_tokens": 0,
         "topic_max_active_wall_h": 0.0, "session_timeout_s": 900,
         "infra_pause_streak": 3, "budget_soft_ratio": 0.8,
         "budget_suspend_max_h": 72, "depth_override": [],
-        "intake_cutover": False, "adapt_promotion": False,
+        "intake_cutover": False, "adapt_promotion": True,
         "wave_size": 1, "dynamic_budget": False,
         "require_independent_checker": False}
     check("SAFE_FALLBACK['unit'] 与任务书 §3 默认值逐键相等",

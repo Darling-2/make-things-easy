@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.gateways import mcp  # noqa: E402
+from agent_stack.gateways.mcp_tools import (  # noqa: E402
+    McpToolSurface, classify_tool)
 
 FAKE_SERVER = r'''
 import json, os, sys, time
@@ -88,7 +90,12 @@ for line in sys.stdin:
         if name == "echo":
             payload = {"arguments": params.get("arguments"),
                        "seen": list(seen),
-                       "marker": os.environ.get("MCP_TEST_MARKER", "")}
+                       "marker": os.environ.get("MCP_TEST_MARKER", ""),
+                       "host_secret": bool(
+                           os.environ.get("MCP_HOST_SECRET")),
+                       "ssh_visible": os.path.exists(
+                           os.path.expanduser("~/.ssh")),
+                       "path_present": bool(os.environ.get("PATH"))}
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text",
                              "text": json.dumps(payload)}],
@@ -114,9 +121,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def server_cfg(script: Path, mode: str = "normal", **extra) -> dict:
+    # 沙箱口径：脚本目录显式声明只读可见，没声明的宿主路径不存在。
     cfg = {"name": "fake", "command": sys.executable,
            "args": [str(script), mode],
            "env": {"MCP_TEST_MARKER": "from-config"},
+           "read_only_paths": [str(script.parent)],
            "timeout_s": 10}
     cfg.update(extra)
     return cfg
@@ -134,6 +143,10 @@ def expect_mcp_error(name: str, fn, *, kind: str,
 
 
 def main() -> int:
+    # 本机 netns 不可用 / Windows 无 bwrap 时，沙箱默认拒绝启动；
+    # 测试显式 opt-in 降级（有 bwrap 时仍文件系统隔离、仅网络
+    # 未隔离），拒绝路径本身在下面单独负向验证。
+    os.environ[mcp.ALLOW_UNSANDBOXED_ENV] = "1"
     tmp = Path(tempfile.mkdtemp(prefix="mcp-test-"))
     script = tmp / "fake_mcp_server.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
@@ -162,6 +175,18 @@ def main() -> int:
                 {"mcp_servers": {"x": {"command": "npx",
                                        "args": "srv"}}}),
             kind="config")
+        check("allowed_tools 默认空（只读）且可显式列名",
+              loaded["filesystem"]["allowed_tools"] == []
+              and mcp.load_mcp_servers({"mcp_servers": {"x": {
+                  "command": "npx",
+                  "allowed_tools": ["write_file"]}}})["x"]["allowed_tools"]
+              == ["write_file"])
+        expect_mcp_error(
+            "allowed_tools 非字符串数组报错",
+            lambda: mcp.load_mcp_servers(
+                {"mcp_servers": {"x": {"command": "npx",
+                                       "allowed_tools": "write_file"}}}),
+            kind="config")
         example = json.loads(
             (ROOT / "config" / "agents.example.json")
             .read_text(encoding="utf-8"))
@@ -185,14 +210,25 @@ def main() -> int:
               and tools[0]["inputSchema"] == {"type": "object"})
 
         # ── 调用：参数/env/握手顺序真到对端 ──────────────────
-        result = mcp.call_tool(server_cfg(script), "echo",
-                               {"path": "a.txt", "n": 2})
+        os.environ["MCP_HOST_SECRET"] = "host-only-secret"
+        try:
+            result = mcp.call_tool(server_cfg(script), "echo",
+                                   {"path": "a.txt", "n": 2})
+        finally:
+            os.environ.pop("MCP_HOST_SECRET", None)
         payload = json.loads(result["content"][0]["text"])
         check("tools/call 参数原样到达",
               payload["arguments"] == {"path": "a.txt", "n": 2},
               f"{payload}")
         check("env 声明传到 server 进程",
               payload["marker"] == "from-config", f"{payload}")
+        check("宿主密钥不随 env 继承泄漏给 server（白名单）",
+              payload["host_secret"] is False
+              and payload["path_present"] is True, f"{payload}")
+        from agent_stack.runtime import sandbox as _SB
+        if _SB.BWRAP:
+            check("沙箱内未声明的宿主路径不存在（~/.ssh 不可见）",
+                  payload["ssh_visible"] is False, f"{payload}")
         check("握手顺序 initialize → initialized → call",
               payload["seen"] == ["initialize",
                                   "notifications/initialized",
@@ -249,6 +285,152 @@ def main() -> int:
                 {"name": "ghost",
                  "command": str(tmp / "no-such-binary-xyz")}),
             kind="transport")
+
+        # ── 沙箱形状 / 无 bwrap 拒绝 / env 引用展开 ──────────
+        from unittest.mock import patch as _patch
+        from agent_stack.runtime import sandbox as SB
+        if SB.BWRAP:
+            argv, _env, _cwd, note = mcp._launch(mcp.load_mcp_servers(
+                {"mcp_servers": {"x": {
+                    "command": sys.executable, "args": ["-c", "pass"],
+                    "read_only_paths": [str(tmp)],
+                    "allow_network": True}}})["x"])
+            check("MCP 沙箱 argv 带 clearenv 最小可见",
+                  argv[0] == SB.BWRAP and "--clearenv" in argv
+                  and "--tmpfs" in argv and "已隔离" in note,
+                  f"{argv[:6]} {note}")
+            check("allow_network 声明后不带 unshare-net",
+                  "--unshare-net" not in argv, f"{argv}")
+        expect_mcp_error(
+            "sandbox_paths 非字符串数组报错",
+            lambda: mcp.load_mcp_servers({"mcp_servers": {"x": {
+                "command": "npx", "sandbox_paths": "/data"}}}),
+            kind="config")
+        expect_mcp_error(
+            "allow_network 非布尔报错",
+            lambda: mcp.load_mcp_servers({"mcp_servers": {"x": {
+                "command": "npx", "allow_network": "yes"}}}),
+            kind="config")
+        os.environ["MCP_REF_SECRET"] = "ref-value"
+        try:
+            ref_cfg = server_cfg(script, env={
+                "MCP_TEST_MARKER": "${MCP_REF_SECRET}"})
+            ref_result = mcp.call_tool(ref_cfg, "echo", {})
+            ref_payload = json.loads(ref_result["content"][0]["text"])
+            check("env ${VAR} 引用展开后传到 server",
+                  ref_payload["marker"] == "ref-value",
+                  f"{ref_payload}")
+            ref2_cfg = server_cfg(script, env={
+                "MCP_TEST_MARKER": "env:MCP_REF_SECRET"})
+            ref2 = mcp.call_tool(ref2_cfg, "echo", {})
+            check("env env:VAR 引用展开后传到 server",
+                  json.loads(ref2["content"][0]["text"])["marker"]
+                  == "ref-value")
+        finally:
+            os.environ.pop("MCP_REF_SECRET", None)
+        expect_mcp_error(
+            "env 引用宿主变量未设置明确报错（不传字面量）",
+            lambda: mcp.call_tool(
+                server_cfg(script, env={
+                    "MCP_TEST_MARKER": "${MCP_NOPE_UNSET_XYZ}"}),
+                "echo", {}),
+            kind="config")
+        # 无 bwrap：默认拒绝启动；opt-in 才裸跑
+        saved_opt = os.environ.pop(mcp.ALLOW_UNSANDBOXED_ENV, None)
+        try:
+            with _patch.object(SB, "BWRAP", None):
+                expect_mcp_error(
+                    "无 bwrap 默认拒绝启动 MCP server",
+                    lambda: mcp.discover_tools(server_cfg(script)),
+                    kind="transport")
+                os.environ[mcp.ALLOW_UNSANDBOXED_ENV] = "1"
+                bare_tools = mcp.discover_tools(server_cfg(script))
+                check("无 bwrap opt-in 后裸跑可发现工具",
+                      [t["name"] for t in bare_tools]
+                      == ["echo", "boom"], f"{bare_tools}")
+        finally:
+            if saved_opt is not None:
+                os.environ[mcp.ALLOW_UNSANDBOXED_ENV] = saved_opt
+
+        # ── 工具面权限：分级 / 已发现清单 / allowlist / 审计先行 ──
+        check("工具分级：read/write/external/destructive/未知按 write",
+              classify_tool("read_file") == "read"
+              and classify_tool("write_file") == "write"
+              and classify_tool("send_email") == "external"
+              and classify_tool("delete_file") == "destructive"
+              and classify_tool("frobnicate") == "write"
+              and classify_tool("read_file",
+                                {"destructiveHint": True}) == "destructive"
+              and classify_tool("directory_tree",
+                                {"readOnlyHint": True}) == "read")
+
+        def make_surface(*, allowed=None, audit=None, calls=None):
+            servers = {"fs": {"name": "fs", "command": "x", "args": [],
+                              "env": {}, "timeout_s": 5,
+                              "allowed_tools": allowed or []}}
+
+            def discover(cfg):
+                return [{"name": "read_file", "description": "读",
+                         "inputSchema": {"type": "object"}},
+                        {"name": "write_file", "description": "写",
+                         "inputSchema": {"type": "object"}},
+                        {"name": "delete_file", "description": "删",
+                         "inputSchema": {"type": "object"}}]
+
+            def caller(cfg, tool, args):
+                if calls is not None:
+                    calls.append(tool)
+                return {"content": [{"type": "text", "text": tool}],
+                        "isError": False}
+
+            return McpToolSurface(servers, audit=audit,
+                                  discover=discover, caller=caller)
+
+        calls: list = []
+        rows: list = []
+        surface = make_surface(audit=rows.append, calls=calls)
+        payload = surface.call("mcp__fs__read_file", {"path": "a"})
+        check("read 工具默认放行且审计 intent→result 一条账",
+              payload["ok"] and payload["audited"]
+              and calls == ["read_file"] and len(rows) == 1
+              and rows[0]["phase"] == "result" and rows[0]["ok"],
+              f"{payload} {rows}")
+        payload = surface.call("mcp__fs__write_file", {"path": "a"})
+        check("write 工具默认拒绝且不执行",
+              not payload["ok"] and payload["risk"] == "write"
+              and calls == ["read_file"], f"{payload} {calls}")
+        payload = surface.call("mcp__fs__delete_file", {"path": "a"})
+        check("destructive 工具默认拒绝且不执行",
+              not payload["ok"] and payload["risk"] == "destructive"
+              and calls == ["read_file"], f"{payload} {calls}")
+        payload = surface.call("mcp__fs__never_discovered", {})
+        check("未发现工具 fail-closed 且不执行",
+              not payload["ok"] and calls == ["read_file"],
+              f"{payload} {calls}")
+
+        calls2: list = []
+        allowed_surface = make_surface(allowed=["write_file"],
+                                       audit=[].append, calls=calls2)
+        payload = allowed_surface.call("mcp__fs__write_file",
+                                       {"path": "a"})
+        check("allowed_tools 列名后 write 工具放行",
+              payload["ok"] and calls2 == ["write_file"],
+              f"{payload} {calls2}")
+        payload = allowed_surface.call("mcp__fs__delete_file",
+                                       {"path": "a"})
+        check("allowlist 只放行列名工具，其余仍拒",
+              not payload["ok"] and calls2 == ["write_file"],
+              f"{payload} {calls2}")
+
+        def broken_audit(record):
+            raise OSError("audit disk full")
+
+        calls3: list = []
+        unaudited = make_surface(audit=broken_audit, calls=calls3)
+        payload = unaudited.call("mcp__fs__read_file", {"path": "a"})
+        check("审计 intent 写失败拒绝执行（审计先行）",
+              not payload["ok"] and payload["audited"] is False
+              and calls3 == [], f"{payload} {calls3}")
 
         print("全部通过")
         return 0

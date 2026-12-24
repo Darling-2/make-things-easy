@@ -221,7 +221,9 @@ try:
           and "done-t" in json.dumps(by_id["delivery.files"], ensure_ascii=False), "")
     OUT.enqueue("done-t", outcome="succeeded", request_id="r1", reply_to="demo")
     row = OUT.list(state=OUT.QUEUED, limit=1)[0]
-    OUT.mark_dead(row["id"], "reply_to unreachable")
+    _claimed = OUT.claim(row["id"], owner="diagnostics-test")
+    OUT.mark_dead(row["id"], "reply_to unreachable",
+                  lease_token=_claimed["delivery_lease"]["token"])
     snap = D.snapshot(st)
     by_id = {c["id"]: c for c in snap["checks"]}
     check("[D] 死信回执被抓（error）", by_id["delivery.outbox"]["level"] == "error"

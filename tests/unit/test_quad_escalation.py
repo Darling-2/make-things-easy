@@ -660,8 +660,12 @@ class QuadEscalationTests(unittest.TestCase):
         self.assertEqual(self.qs.load("root").phase, QuadPhase.FAILED.value)
 
     def test_shared_workspace_commit_failure_is_bounded(self):
-        source = (ROOT / "src" / "agent_stack" / "flow" / "quad_runner.py").read_text(
-            encoding="utf-8")
+        # quad_runner 拆分后：max_depth/预算 helper 在 quad_context，
+        # 拆分判定仍在 quad_runner——两份源码合起来钉接线。
+        source = "".join(
+            (ROOT / "src" / "agent_stack" / "flow" / name).read_text(
+                encoding="utf-8")
+            for name in ("quad_runner.py", "quad_context.py"))
         self.assertIn("project_write_lock", source)
         self.assertIn("_run_shared_task", source)
         self.assertIn("base_ref..HEAD", source)
@@ -708,8 +712,11 @@ class QuadEscalationTests(unittest.TestCase):
         self.assertEqual(root.blocked_by, ["c1"])
 
     def test_dynamic_budget_and_child_producer_families_are_wired(self):
-        source = (ROOT / "src" / "agent_stack" / "flow" / "quad_runner.py").read_text(
-            encoding="utf-8")
+        # quad_runner 拆分后 max_depth 声明在 quad_context，合读两份。
+        source = "".join(
+            (ROOT / "src" / "agent_stack" / "flow" / name).read_text(
+                encoding="utf-8")
+            for name in ("quad_runner.py", "quad_context.py"))
         # 固定深度退场：默认 0 = 由资源预算和“能否独立交付”动态决定。
         self.assertIn("max_depth: int = 0", source)
         self.assertNotIn("max_depth: int = 2", source)

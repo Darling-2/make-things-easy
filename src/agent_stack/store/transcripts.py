@@ -21,17 +21,36 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.contracts import serde as SERDE
 from agent_stack.core.hash import sha256_file
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import obslog as OBSLOG
 
 MAX_TEXT = 64 * 1024
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_CAPTURE_FILES = 100
+#: 记录类型标记（第九批 serde 逐面迁移）：每行转录带
+#: ``_record_type``，旧行无标记兼容读但同样过校验。转录是审计
+#: 旁路、永不抛：坏行（坏 JSON/类型漂移）跳过但计数进
+#: corrupt_count，不静默当没发生，也不砖掉整槽其余轮次。
+TRANSCRIPT_RECORD = "transcript.v1"
+
+SERDE.register_record(TRANSCRIPT_RECORD, SERDE.field_validator(
+    str_fields=("at", "kind", "role", "driver", "model", "session_id",
+                "prompt", "output", "error", "note"),
+    int_fields=("rc", "input_tokens", "output_tokens"),
+    float_fields=("elapsed",),
+    bool_fields=("prompt_truncated", "output_truncated"),
+    dict_fields=("meta",),
+    list_fields=("files", "conversation", "skipped_files")))
+
+#: 最近一次 _rows 扫描跳过的坏行数（审计可见性，非状态）。
+corrupt_count = 0
+
 TRANSCRIPT_DIR = "transcripts"
 CAPTURE_DIR = "captures"
 
@@ -66,20 +85,38 @@ def transcript_path(root: Path | str, topic: str, key: str) -> Path:
     return transcript_dir(root, topic) / f"{_safe_key(key)}.jsonl"
 
 
-_SECRET_PATTERNS = [
-    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret)\s*[:=]\s*[^\s\"']+"),
-    re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
-    re.compile(r"(?i)authorization:\s*bearer\s+[^\s]+"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
-]
-
-
 def redact(text: str) -> str:
-    """转录落盘前脱敏：密钥形态不进账本，结构保留供复盘。"""
-    out = str(text or "")
-    for pat in _SECRET_PATTERNS:
-        out = pat.sub("[REDACTED]", out)
-    return out
+    """转录落盘前脱敏：直接用 ports.obslog 地基（全仓唯一口径）。
+
+    JSON 键值/header/URL query/DSN/JWT 等形状都在地基里维护，
+    本模块不再留增量副本（副本必与地基漂移）。
+    """
+    return OBSLOG.redact(str(text or ""))
+
+
+def _clean_meta(value, _depth: int = 0):
+    """meta 递归脱敏：敏感键整值打码，字符串过 redact，容器限深限宽。
+
+    敏感键判定与 obslog.clean_fields 同一词界口径（input_tokens
+    等计数不误伤）；不用 clean_fields 本身是因为转录的限长/限宽
+    口径不同（64KB/200 项 vs 日志 4000 字）。
+    """
+    if _depth > 8:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        out = {}
+        for k, v in list(value.items())[:200]:
+            key = redact(str(k))[:200]
+            out[key] = ("[REDACTED]" if OBSLOG.is_sensitive_key(k)
+                        else _clean_meta(v, _depth + 1))
+        return out
+    if isinstance(value, (list, tuple, set)):
+        return [_clean_meta(v, _depth + 1) for v in list(value)[:200]]
+    if isinstance(value, str):
+        return redact(value)[:MAX_TEXT]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return redact(str(value))[:MAX_TEXT]
 
 
 def _clip(text: str) -> tuple[str, bool]:
@@ -93,33 +130,72 @@ def _hash(path: Path) -> str:
     return sha256_file(path)
 
 
-_SENSITIVE_PARTS = {".ssh", ".aws", ".gnupg", ".config"}
+_SENSITIVE_PARTS = {".ssh", ".aws", ".gnupg", ".kube", ".config"}
 _SENSITIVE_NAMES = {".env", "id_rsa", "id_ed25519", "credentials",
-                    ".netrc", ".npmrc", ".pypirc"}
+                    ".netrc", ".npmrc", ".pypirc", "secrets.env",
+                    "stack.env", "auth.json"}
 _SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
 
 
 def _sensitive_path(src: Path) -> bool:
-    parts = {part.lower() for part in src.parts}
+    parts = [part.lower() for part in src.parts]
     name = src.name.lower()
-    return bool(parts & _SENSITIVE_PARTS or name in _SENSITIVE_NAMES
+    in_private = any(a == "config" and b == "private"
+                     for a, b in zip(parts, parts[1:]))
+    return bool(in_private or set(parts) & _SENSITIVE_PARTS
+                or name in _SENSITIVE_NAMES
                 or src.suffix.lower() in _SENSITIVE_SUFFIXES
                 or "secret" in name or "token" in name
                 or name.startswith(".env."))
 
 
+def _contains_secret(path: Path) -> bool:
+    """捕获内容扫描：文本里命中密钥形状即拒绝（不打码复制）。
+
+    产物副本的价值是原样复盘，打码后哈希/内容都对不上声明；
+    含密钥的文件整份拒绝并记 skipped，比复制一份打码版更诚实。
+    二进制按 utf-8 宽容解码扫描，私钥块/JWT 等 ASCII 形状仍可命中。
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return True  # 读不了就当不安全，fail-closed
+    text = data.decode("utf-8", "ignore")
+    return redact(text) != text
+
+
 def capture_files(root: Path | str, topic: str, key: str,
                   files: list[str], *, cwd: str | Path = "",
-                  stamp: str = "") -> tuple[list[dict], list[dict]]:
+                  stamp: str = "",
+                  allowed_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+                  ) -> tuple[list[dict], list[dict]]:
     """把驱动声明的产物复制进 topic 的 captures 目录。
 
     返回 `(captured, skipped)`。`captured` 每项带 name/path/bytes/sha256，
     写进转录行；`skipped` 记录原因（不存在/超限/超数量），不静默丢。
+
+    包含性（fail-closed）：源文件 resolve 后必须落在允许根内——
+    显式 ``allowed_roots`` > ``cwd``（会话工作区）+ 本 topic 目录；
+    两者都没有时只认 topic 目录。驱动声明任意绝对路径
+    （改名的私钥、别的项目文件）不再能借捕获通道复制进来。
+    内容再过一遍密钥形状扫描，命中整份拒绝。
     """
     root = Path(root)
     safe_topic = _safe_topic(topic)
     target_root = (root / safe_topic / CAPTURE_DIR / _safe_key(key)
                    / (stamp or _stamp()))
+    if allowed_roots is not None:
+        roots = [Path(os.path.expanduser(str(r))) for r in allowed_roots]
+    else:
+        roots = [root / safe_topic]
+        if cwd:
+            roots.append(Path(os.path.expanduser(str(cwd))))
+    resolved_roots: list[Path] = []
+    for r in roots:
+        try:
+            resolved_roots.append(r.resolve())
+        except OSError:  # noqa: swallow（允许根解析不了就不放行它名下的文件）
+            continue
     captured: list[dict] = []
     skipped: list[dict] = []
     for raw in (files or [])[:MAX_CAPTURE_FILES]:
@@ -133,6 +209,10 @@ def capture_files(root: Path | str, topic: str, key: str,
             continue
         if _sensitive_path(src):
             skipped.append({"source": str(raw), "why": "敏感路径拒绝捕获"})
+            continue
+        if not any(src == r or r in src.parents for r in resolved_roots):
+            skipped.append({"source": str(raw),
+                            "why": "越出允许根（工作区/topic）拒绝捕获"})
             continue
         if not src.is_file():
             skipped.append({"source": str(raw), "why": "不是文件或不存在"})
@@ -150,7 +230,15 @@ def capture_files(root: Path | str, topic: str, key: str,
             skipped.append({"source": str(raw),
                             "why": f"超过单文件上限 {MAX_CAPTURE_BYTES} 字节"})
             continue
+        if _contains_secret(src):
+            skipped.append({"source": str(raw),
+                            "why": "内容含密钥形状拒绝捕获"})
+            continue
         target_root.mkdir(parents=True, exist_ok=True)
+        try:
+            target_root.chmod(0o700)
+        except OSError:  # noqa: swallow（Windows ACL 不认 POSIX 位，副本 0600 仍在下面设）
+            pass
         dest = target_root / src.name
         n = 2
         while dest.exists():
@@ -159,6 +247,13 @@ def capture_files(root: Path | str, topic: str, key: str,
         try:
             shutil.copy2(src, dest)
             dest.chmod(0o600)
+            # 源在扫描与复制之间被换内容（TOCTOU）：以副本为准复扫，
+            # 命中就删副本拒绝，绝不留一份含密钥的捕获。
+            if _contains_secret(dest):
+                dest.unlink(missing_ok=True)
+                skipped.append({"source": str(raw),
+                                "why": "内容含密钥形状拒绝捕获"})
+                continue
             captured.append({"name": dest.name, "path": str(dest),
                              "source": str(src), "bytes": size,
                              "sha256": _hash(dest)})
@@ -178,7 +273,9 @@ def record(root: Path | str, topic: str, key: str, *,
            elapsed: float = 0.0, error: str = "", note: str = "",
            files: list[str] | None = None, cwd: str | Path = "",
            conversation: list[dict] | None = None,
-           meta: dict | None = None) -> dict:
+           meta: dict | None = None,
+           allowed_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+           ) -> dict:
     """追加一轮转录。返回落盘的条目（含捕获结果）。**永不抛**。
 
     转录是旁路：写不进去只意味着"控制台少一段对话"，绝不能反过来
@@ -190,7 +287,9 @@ def record(root: Path | str, topic: str, key: str, *,
     skipped: list[dict] = []
     if files:
         try:
-            captured, skipped = capture_files(root, topic, key, files, cwd=cwd)
+            captured, skipped = capture_files(
+                root, topic, key, files, cwd=cwd,
+                allowed_roots=allowed_roots)
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（捕获失败降级为"没有文件副本"，转录行照样写）
             skipped = [{"source": "<all>", "why": f"{type(exc).__name__}: {exc}"}]
     conv: list[dict] = []
@@ -198,35 +297,54 @@ def record(root: Path | str, topic: str, key: str, *,
         if not isinstance(item, dict):
             continue
         content, cut = _clip(redact(str(item.get("content") or "")))
-        row = {"role": str(item.get("role") or ""), "content": content,
-               "ts": str(item.get("ts") or "")}
+        row = {"role": redact(str(item.get("role") or "")),
+               "content": content,
+               "ts": redact(str(item.get("ts") or ""))}
         if cut:
             row["truncated"] = True
         conv.append(row)
     entry = {
-        "at": _now(), "kind": "session", "role": str(role or ""),
-        "driver": str(driver or "cli"), "model": str(model or ""),
-        "session_id": str(session_id or ""), "rc": int(rc),
+        "at": _now(), "kind": "session",
+        "role": redact(str(role or "")),
+        "driver": redact(str(driver or "cli")),
+        "model": redact(str(model or "")),
+        "session_id": redact(str(session_id or "")), "rc": int(rc),
         "elapsed": float(elapsed or 0.0),
         "input_tokens": max(0, int(input_tokens or 0)),
         "output_tokens": max(0, int(output_tokens or 0)),
         "prompt": prompt_text, "output": output_text,
         "prompt_truncated": prompt_cut, "output_truncated": output_cut,
         "error": redact(str(error or "")), "note": redact(str(note or "")),
-        "meta": dict(meta or {}), "files": captured,
+        "meta": _clean_meta(dict(meta or {})), "files": captured,
     }
     if conv:
         entry["conversation"] = conv
     if skipped:
         entry["skipped_files"] = skipped
+    entry = SERDE.stamp_record(TRANSCRIPT_RECORD, entry)
     path = transcript_path(root, topic, key)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.parent.chmod(0o700)
+        except OSError:  # noqa: swallow（Windows ACL 不认 POSIX 位，目录权限设不上不阻断转录追加）
+            pass
         lock = path.with_suffix(path.suffix + ".lock")
         with open(lock, "a+") as fh:
+            try:
+                os.chmod(lock, 0o600)
+            except OSError:  # noqa: swallow（Windows ACL 不认 POSIX 位，锁文件权限设不上不阻断转录追加）
+                pass
             FILELOCK.lock(fh)
             try:
-                with path.open("a", encoding="utf-8") as out:
+                # 转录含 prompt/输出原文：0600，只许属主读。
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                             0o600)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:  # noqa: swallow（Windows ACL 不认 POSIX 位，目录权限设不上不阻断转录追加）
+                    pass
+                with os.fdopen(fd, "a", encoding="utf-8") as out:
                     out.write(json.dumps(entry, ensure_ascii=False) + "\n")
                     out.flush()
                     os.fsync(out.fileno())
@@ -238,7 +356,9 @@ def record(root: Path | str, topic: str, key: str, *,
 
 
 def _rows(path: Path) -> list[dict]:
+    global corrupt_count
     rows: list[dict] = []
+    corrupt_count = 0
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -248,10 +368,11 @@ def _rows(path: Path) -> list[dict]:
             continue
         try:
             row = json.loads(line)
-        except ValueError:  # noqa: swallow（写了一半的坏行跳过：同文件其余轮次照读）
+            SERDE.check_record(TRANSCRIPT_RECORD, row, where=str(path))
+        except ValueError:  # noqa: swallow（坏行跳过计数：同文件其余轮次照读）
+            corrupt_count += 1
             continue
-        if isinstance(row, dict):
-            rows.append(row)
+        rows.append(row)
     return rows
 
 
@@ -325,4 +446,4 @@ def keys(root: Path | str, topic: str) -> list[dict]:
 
 __all__ = ["MAX_CAPTURE_BYTES", "MAX_CAPTURE_FILES", "MAX_TEXT",
            "capture_files", "count", "entries", "keys", "messages",
-           "record", "transcript_dir", "transcript_path"]
+           "record", "redact", "transcript_dir", "transcript_path"]

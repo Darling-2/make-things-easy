@@ -409,7 +409,7 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                 partial_calls.append(prompt)
                 if len(partial_calls) == 1:
                     failed_id = re.search(
-                        r'"failed": \[{"failure_reason".*?"unit_id": "([^"]+)"',
+                        r'"failed": \[{.*?"unit_id": "([^"]+)"',
                         prompt).group(1)
                     return 0, "DELEGATION_JSON: " + json.dumps({
                         "reason": "失败模块可隔离换策略重试，收益大于协调成本",

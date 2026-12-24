@@ -290,6 +290,9 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
         "holdout_sha256": str(holdout.get("sha256") or ""),
         "holdout_source": str(holdout.get("source") or ""),
         "holdout_degraded": bool(holdout.get("degraded")),
+        "holdout_quality": holdout.get("quality") or {},
+        "holdout_quality_degraded": bool(
+            holdout.get("quality_degraded")),
         "commands": [],
         "evaluated": False,
         "ok": False,
@@ -370,6 +373,10 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
         result["detail"] = "复验超时被截断（censored，不标 pass）"
     if degraded:
         result["detail"] += "；快照降级（非干净 worktree）"
+    if result.get("holdout_quality_degraded"):
+        reasons = ",".join((result.get("holdout_quality") or {}).get(
+            "weak_reasons") or [])
+        result["detail"] += f"；holdout 判据弱（{reasons}，质量降级标注）"
     _save(topics, topic, result)
     return result
 

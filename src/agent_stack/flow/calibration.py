@@ -48,7 +48,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 __all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "current", "tune", "rollback",
-           "state_path", "status", "reconciliation_summary"]
+           "state_path", "status", "reconciliation_summary",
+           "decomposition_review", "append_weight_suggestions",
+           "render_decomposition_review"]
 
 DEFAULTS = {
     "delegation_net_threshold": 0.02,
@@ -507,3 +509,216 @@ def reconciliation_summary(rows: list[dict], *,
                  if any(v["enough"] for v in out.values())
                  else f"对账样本不足（各组需 ≥{min_n}），只报告不调权重"),
     }
+
+
+# ---- 分解质量事后评分（第九批：证据闭环下半）----
+# 预测（net/plan_score/evidence_coverage）vs 实际（成败/返工/
+# 每成功成本/estimate_ratio）分桶只读报告。权重建议只落建议
+# 账本、永不自动改 plan_scoring.WEIGHTS——确认走人工/校准环。
+_COVERAGE_BUCKETS = (("low<0.5", 0.0, 0.5), ("mid0.5-0.8", 0.5, 0.8),
+                     ("high>=0.8", 0.8, 1.0001))
+_SCORE_BUCKETS = (("low<0.5", 0.0, 0.5), ("mid0.5-0.75", 0.5, 0.75),
+                  ("high>=0.75", 0.75, 1.0001))
+_NET_BUCKETS = (("neg<0", -9.9, 0.0), ("mid0-0.15", 0.0, 0.15),
+                ("high>=0.15", 0.15, 9.9))
+
+
+def _bucket_stats(items: list[dict], min_n: int) -> dict:
+    n = len(items)
+    ok = sum(1 for r in items if r.get("outcome") == "completed")
+    rework = [float(r["rework_rounds"]) for r in items
+              if isinstance(r.get("rework_rounds"), (int, float))]
+    ratios = [float(r["estimate_ratio"]) for r in items
+              if isinstance(r.get("estimate_ratio"), (int, float))]
+    actual = [float(r.get("actual_tokens") or 0) for r in items]
+    known = [a for a in actual if a > 0]
+    return {
+        "n": n,
+        "success_rate": round(ok / n, 4) if n else None,
+        "mean_rework_rounds": (round(sum(rework) / len(rework), 4)
+                               if rework else None),
+        "mean_estimate_ratio": (round(sum(ratios) / len(ratios), 4)
+                                if ratios else None),
+        "tokens_per_success": (round(sum(known) / ok, 1)
+                               if known and ok else None),
+        "enough": n >= min_n,
+    }
+
+
+def _bucketize(rows: list[dict], key: str, buckets, min_n: int) -> dict:
+    out = {}
+    for name, lo, hi in buckets:
+        items = [r for r in rows
+                 if isinstance(r.get(key), (int, float))
+                 and lo <= float(r[key]) < hi]
+        out[name] = _bucket_stats(items, min_n)
+    unknown = [r for r in rows
+               if not isinstance(r.get(key), (int, float))]
+    out["unknown"] = _bucket_stats(unknown, min_n)
+    return out
+
+
+def decomposition_review(rows: list[dict], *,
+                         min_n: int = MIN_N) -> dict:
+    """每次拆分的事后分：预测分桶 vs 实际，只读不调权重。
+
+    n<min_n 只报告；达标且高低桶各 ≥min_n/2、信号差够大时
+    给出权重调整建议（suggestions），建议不自动生效。
+    """
+    items = [r for r in (rows or []) if isinstance(r, dict)
+             and r.get("record_kind") == "reconciliation"]
+    total = len(items)
+    by_coverage = _bucketize(
+        items, "predicted_evidence_coverage", _COVERAGE_BUCKETS, min_n)
+    by_score = _bucketize(
+        items, "predicted_score", _SCORE_BUCKETS, min_n)
+    by_net = _bucketize(items, "predicted_net", _NET_BUCKETS, min_n)
+
+    def corr(key, target):
+        pairs = [(float(r[key]), float(target(r))) for r in items
+                 if isinstance(r.get(key), (int, float))
+                 and target(r) is not None]
+        return _pearson([x for x, _ in pairs], [y for _, y in pairs])
+
+    success = lambda r: 1.0 if r.get("outcome") == "completed" else 0.0
+    rework = lambda r: (float(r["rework_rounds"])
+                        if isinstance(r.get("rework_rounds"),
+                                      (int, float)) else None)
+    correlations = {
+        "coverage_success": corr("predicted_evidence_coverage", success),
+        "coverage_rework": corr("predicted_evidence_coverage", rework),
+        "score_success": corr("predicted_score", success),
+        "score_rework": corr("predicted_score", rework),
+        "net_success": corr("predicted_net", success),
+        "net_rework": corr("predicted_net", rework),
+    }
+    suggestions = []
+    if total >= min_n:
+        from agent_stack.flow.plan_scoring import WEIGHTS
+        half = max(2, min_n // 2)
+        for label, buckets, weight_key in (
+                ("evidence_coverage", by_coverage, "evidence_coverage"),
+                ("plan_score", by_score, None)):
+            names = [b[0] for b in (_COVERAGE_BUCKETS
+                                    if label == "evidence_coverage"
+                                    else _SCORE_BUCKETS)]
+            low, high = buckets[names[0]], buckets[names[-1]]
+            if low["n"] < half or high["n"] < half:
+                continue
+            diff = ((high["success_rate"] or 0)
+                    - (low["success_rate"] or 0))
+            rework_diff = None
+            if low["mean_rework_rounds"] is not None \
+                    and high["mean_rework_rounds"] is not None:
+                rework_diff = round(
+                    low["mean_rework_rounds"]
+                    - high["mean_rework_rounds"], 4)
+            if abs(diff) < _SIGNAL and not (
+                    rework_diff is not None and abs(rework_diff) >= 0.5):
+                continue
+            entry = {
+                "signal": label,
+                "success_diff_high_minus_low": round(diff, 4),
+                "rework_diff_low_minus_high": rework_diff,
+                "n_low": low["n"], "n_high": high["n"],
+                "action": "review_weight",
+                "note": ("高桶显著更好，建议上调该维度权重"
+                         if diff > 0 or (rework_diff or 0) > 0
+                         else "高桶反而更差，建议下调/复查该维度口径"),
+            }
+            if weight_key and weight_key in WEIGHTS:
+                cur = WEIGHTS[weight_key]
+                step = 0.03 if diff > 0 or (rework_diff or 0) > 0 else -0.03
+                entry["weight"] = {
+                    "key": weight_key, "current": cur,
+                    "suggested": round(min(0.25, max(0.0, cur + step)), 4)}
+            suggestions.append(entry)
+    return {
+        "total": total, "min_n": min_n,
+        "by_evidence_coverage": by_coverage,
+        "by_plan_score": by_score,
+        "by_predicted_net": by_net,
+        "correlations": correlations,
+        "suggestions": suggestions,
+        "weights_adjustable": total >= min_n,
+        "note": ("样本达标：建议已生成（不自动改权重，落建议账本"
+                 "等人工/校准环确认）" if suggestions else
+                 f"样本不足或信号不足（total={total}，门槛 {min_n}），"
+                 "只报告不调权重" if total < min_n else
+                 "样本达标但高低桶信号不足，不建议调权重"),
+    }
+
+
+def append_weight_suggestions(path, report: dict, *,
+                              now: float | None = None) -> dict:
+    """建议落账本（jsonl，同指纹幂等）；永不改权重本身。"""
+    suggestions = list(report.get("suggestions") or [])
+    if not suggestions:
+        return {"appended": False, "reason": "无建议不落账"}
+    fp = hashlib.sha256(json.dumps(
+        {"total": report.get("total"), "suggestions": suggestions},
+        ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+    path = Path(path)
+    try:
+        existing = path.read_text(encoding="utf-8").splitlines()
+    except OSError:  # noqa: swallow（账本不存在=首记）
+        existing = []
+    for line in existing:
+        try:
+            old = json.loads(line)
+        except ValueError:  # noqa: swallow（坏行跳过继续查指纹）
+            continue
+        if isinstance(old, dict) and old.get("fingerprint") == fp:
+            return {"appended": False, "reason": "同指纹已落账",
+                    "fingerprint": fp}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"kind": "weight_suggestion", "at": int(now or time.time()),
+           "fingerprint": fp, "total": report.get("total"),
+           "suggestions": suggestions, "status": "pending_review"}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True)
+                 + "\n")
+    return {"appended": True, "fingerprint": fp}
+
+
+def render_decomposition_review(report: dict) -> str:
+    """只读 markdown 报告（未知写 —，不写 0 冒充）。"""
+    def fmt(v):
+        return "—" if v is None else str(v)
+
+    lines = ["# 分解质量事后评分", "",
+             f"对账样本 total={report.get('total')} "
+             f"（门槛 {report.get('min_n')}）；{report.get('note')}", ""]
+    for title, key in (("按证据覆盖 predicted_evidence_coverage",
+                        "by_evidence_coverage"),
+                       ("按计划评分 predicted_score", "by_plan_score"),
+                       ("按预测净值 predicted_net", "by_predicted_net")):
+        lines += [f"## {title}", "",
+                  "| 桶 | n | 成功率 | 平均返工 | estimate_ratio "
+                  "| 每成功 tokens |",
+                  "|---|---|---|---|---|---|"]
+        for name, st in (report.get(key) or {}).items():
+            lines.append(
+                f"| {name} | {st['n']} | {fmt(st['success_rate'])} "
+                f"| {fmt(st['mean_rework_rounds'])} "
+                f"| {fmt(st['mean_estimate_ratio'])} "
+                f"| {fmt(st['tokens_per_success'])} |")
+        lines.append("")
+    lines += ["## 相关性（Pearson，样本不足为 —）", ""]
+    for k, v in (report.get("correlations") or {}).items():
+        lines.append(f"- {k}: {fmt(v)}")
+    lines += ["", "## 权重建议（不自动生效）", ""]
+    if report.get("suggestions"):
+        for s in report["suggestions"]:
+            lines.append(f"- {s['signal']}: 成功率差 "
+                         f"{s['success_diff_high_minus_low']:+.2f}，"
+                         f"返工差 {fmt(s['rework_diff_low_minus_high'])}"
+                         f"（n_low={s['n_low']} n_high={s['n_high']}）"
+                         f"；{s['note']}"
+                         + (f"；{s['weight']['key']} "
+                            f"{s['weight']['current']}→"
+                            f"{s['weight']['suggested']}"
+                            if s.get("weight") else ""))
+    else:
+        lines.append("- 无（样本/信号不足，只报告）")
+    return "\n".join(lines) + "\n"

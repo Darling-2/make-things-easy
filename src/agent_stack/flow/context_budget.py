@@ -96,10 +96,9 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
     if artifacts_max is not None:
         # 压缩态只留可回查的 URI 与类别；完整 sha256 在
         # child_deliverables.json 里，父级要校验时按 ref 取。
-        artifacts = [{"uri": str(x.get("uri") or ""),
-                      "kind": str(x.get("kind") or "")}
+        artifacts = [{"uri": str(x.get("uri") or "")}
                      for x in artifacts[:artifacts_max]]
-    return {
+    out = {
         "unit_id": str(row.get("unit_id") or ""),
         "goal": _clip(str(row.get("goal") or ""), goal_max),
         "summary": "",
@@ -107,6 +106,13 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
         "producer_models": models if models_max is None else models[:models_max],
         "deliverable_files": files if files_max is None else files[:files_max],
     }
+    # 失败状态是父级决策的第一信息，此前被 shape 整个丢掉：
+    # phase/failure_reason 必须进有界摘要（截断但不消失）。
+    if row.get("phase"):
+        out["phase"] = str(row["phase"])
+    if str(row.get("failure_reason") or "").strip():
+        out["failure_reason"] = _clip(str(row["failure_reason"]), 160)
+    return out
 
 
 def bounded_child_results(results: list[dict], *,
@@ -149,14 +155,49 @@ def bounded_child_results(results: list[dict], *,
     base_len = 0
     for stage in stages:
         base = [_shape(row, *stage) for row in rows]
+        # 计量口径走 TC.measure 单一源（整合仓）；预留截断标注与
+        # 最低摘要空间（能力线），元数据不能把摘要挤没。
         base_len = TC.measure(
             json.dumps(base, ensure_ascii=False, sort_keys=True))
-        if base_len <= max_chars:
+        if base_len + 20 * len(rows) <= max_chars:
             break
-    remaining = max(0, max_chars - base_len)
-    share = min(per_child_max, remaining // len(rows)) if remaining else 0
-    for row, out in zip(rows, base):
-        out["summary"] = _clip(str(row.get("summary") or ""), max(0, share))
+    # 预留截断标注空间（约 90 字符/行），否则标注撑破硬预算。
+    remaining = max(0, max_chars - base_len - 25 * len(rows))
+    # 份额按权重分配（失败/关键路径保底、健康叶子压缩），不再均分；
+    # 截断显式标注丢了什么，父级知道去 child_deliverables.json 取全量。
+    from agent_stack.flow import context_allocation as CA
+    plan = CA.allocate(rows, remaining, per_row_max=per_child_max)
+    for row, out, alloc in zip(rows, base, plan):
+        summary = str(row.get("summary") or "")
+        out["summary"] = _clip(summary, alloc["chars"])
+        dropped = {}
+        if len(summary) > alloc["chars"]:
+            dropped["s"] = len(summary) - alloc["chars"]
+        n_art = len(row.get("artifacts") or []) - len(out["artifacts"])
+        if n_art > 0:
+            dropped["a"] = n_art
+        n_files = (len(row.get("deliverable_files") or [])
+                   - len(out["deliverable_files"]))
+        if n_files > 0:
+            dropped["f"] = n_files
+        if dropped:
+            # 紧凑标注 s=summary/a=artifacts/f=files 丢弃量
+            # （全量 ref 在 context.child_deliverables_ref）：
+            # 标注本身不能把硬预算撑破。
+            out["truncated"] = dropped
+    # 标注本身占预算：超限时从低 tier 摘要回收，直到总长达标
+    # （失败/关键路径最后动），不让标注把硬预算撑破。
+    def _total() -> int:
+        return TC.measure(json.dumps(base, ensure_ascii=False, sort_keys=True))
+    while _total() > max_chars:
+        cands = [(plan[i]["floor"], i) for i in range(len(base))
+                 if base[i]["summary"]]
+        if not cands:
+            break
+        _, idx = min(cands)
+        over = _total() - max_chars
+        keep = max(0, len(base[idx]["summary"]) - over - 1)
+        base[idx]["summary"] = _clip(base[idx]["summary"], keep)
     return base
 
 

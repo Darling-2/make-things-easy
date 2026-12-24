@@ -48,7 +48,11 @@ from pathlib import Path
 
 ARMS = ("single_lead", "quad_direct", "quad_adaptive", "flat_fanout", "Q1")
 FAMILIES = ("parallel_breadth", "coupled_negative", "interface_evolution",
-            "fault_injection", "long_context")
+            "fault_injection", "long_context", "refactor", "debug",
+            "long_horizon", "integration", "performance")
+#: 难度分层预算帽（token/题/臂）：easy/medium/hard，逐题 budget_tokens
+#: 必须与难度一致（validate_manifest 执法），两臂同帽才叫 equal-budget。
+DIFFICULTY_BUDGETS = {"easy": 200000, "medium": 300000, "hard": 500000}
 #: capability_claim 的最小题数：低于此只能叫 smoke/pilot 管道验证。
 MIN_TASKS_FOR_CLAIM = 10
 _BOOTSTRAP_N = 10000
@@ -289,6 +293,14 @@ def validate_manifest(data: dict) -> list[str]:
         seen.add(tid)
         if task.get("family") not in FAMILIES:
             problems.append(f"{tid}: family 不在 {FAMILIES}")
+        diff = str(task.get("difficulty") or "")
+        if diff:
+            if diff not in DIFFICULTY_BUDGETS:
+                problems.append(f"{tid}: difficulty 不在 {sorted(DIFFICULTY_BUDGETS)}")
+            elif int(task.get("budget_tokens") or 0) != DIFFICULTY_BUDGETS[diff]:
+                problems.append(
+                    f"{tid}: budget_tokens 与难度 {diff} 帽 "
+                    f"{DIFFICULTY_BUDGETS[diff]} 不一致")
         prompt = str(task.get("prompt") or task.get("goal") or "")
         if not prompt.strip():
             problems.append(f"{tid}: prompt 为空")
@@ -334,21 +346,25 @@ def fake_run(manifest: dict, arms: list[str]) -> list[dict]:
                 digest = hashlib.sha256(
                     f"{task['id']}|{arm}|{rep}".encode()).hexdigest()
                 score = int(digest[:4], 16) / 65535
+                cap = int(task.get("budget_tokens") or budget["tokens"])
                 rows.append({
                     "schema": "quad_bench_result_v1", "task_id": task["id"],
                     "family": task["family"], "arm": arm, "mode": "fake",
+                    "difficulty": str(task.get("difficulty") or ""),
                     "rep": rep, "fake": True,
                     "hidden_acceptance_passed": score >= 0.5,
-                    "budget_tokens": int(budget["tokens"]),
+                    # budget_tokens = 实际生效的难度帽 cap，与
+                    # equal_budget_audit 单一源口径一致（取严）。
+                    "budget_tokens": int(cap),
                     "score": round(score, 4),
                     "passed": score >= 0.5,
-                    "tokens": min(int(budget["tokens"]),
+                    "tokens": min(cap,
                                   1000 + int(digest[4:8], 16) % 9000),
                     "wall_s": min(float(budget["wall_s"]),
                                   1 + int(digest[8:12], 16) % 60),
                     "tool_calls": min(int(budget["tool_calls"]),
                                       int(digest[12:14], 16) % 40),
-                    "budget": budget, "model": "fake",
+                    "budget": {**budget, "tokens": cap}, "model": "fake",
                     "supply_snapshot": "fake", "usage_source": "fake",
                     "usage_unknown": False, "censored": False,
                     "capability_claim": False,
@@ -424,10 +440,12 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
                           if _is_number(usage.get("tool_calls")) else None)
             wall_s = round(time.monotonic() - started, 3)
             # 预算硬执法：超支不截断成“刚好达标”，如实 censored+失败。
-            if tokens is not None and tokens > float(budget["tokens"]):
+            # 逐题难度帽优先于 manifest 全局帽（两臂同帽）。
+            cap = float(task.get("budget_tokens") or budget["tokens"])
+            if tokens is not None and tokens > cap:
                 censored = True
                 failure = failure or (
-                    f"budget_exceeded tokens={tokens}>{budget['tokens']}")
+                    f"budget_exceeded tokens={tokens}>{int(cap)}")
             if tool_calls is not None and tool_calls > float(budget["tool_calls"]):
                 censored = True
                 failure = failure or (
@@ -450,9 +468,10 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
             rows.append({
                 "schema": "quad_bench_result_v1", "task_id": task["id"],
                 "family": task["family"], "arm": arm, "mode": "command",
+                "difficulty": str(task.get("difficulty") or ""),
                 "rep": rep, "score": 1.0 if passed else 0.0,
                 "passed": passed, "tokens": tokens, "wall_s": wall_s,
-                "tool_calls": tool_calls, "budget": budget,
+                "tool_calls": tool_calls,
                 "model": usage.get("model", "unknown"),
                 "supply_snapshot": usage.get("supply_snapshot", "unknown"),
                 "usage_source": "self_reported" if usage else "missing",
@@ -461,9 +480,10 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
                 "hidden_acceptance_passed": (passed if not failure
                                              or failure == "hidden_acceptance_failed"
                                              else None),
-                "budget_tokens": int(budget["tokens"]),
+                "budget_tokens": int(cap),
                 "token_usage_known": tokens is not None,
                 "censored": censored, "capability_claim": False,
+                "budget": {**budget, "tokens": int(cap)},
                 "failure_reason": failure,
             })
     return rows

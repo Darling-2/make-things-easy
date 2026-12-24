@@ -89,11 +89,15 @@ def load_holdout(store, topic: str) -> dict:
         return {}
     commands = _clean_holdout_commands(
         {"holdout_commands": data.get("commands")})
+    quality = data.get("quality") if isinstance(
+        data.get("quality"), dict) else {}
     return {"commands": commands, "sha256": str(data.get("sha256") or ""),
             "source": str(data.get("source") or ""),
             "status": str(data.get("status") or
                           ("committed" if commands else "")),
             "degraded": bool(data.get("degraded")),
+            "quality": quality,
+            "quality_degraded": bool(quality.get("status") == "weak"),
             "reason": str(data.get("reason") or "")}
 
 
@@ -115,7 +119,7 @@ def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
 
 
 def _commit_holdout(store, topic: str, commands: list[str], *,
-                    source: str, log=None) -> dict:
+                    source: str, log=None, quality=None) -> dict:
     """落 holdout 承诺（私有区 + sha256）；已有判据不改写。
 
     生成式降级标记（无命令）可被用户/intake 判据升级覆盖——用户判据
@@ -133,6 +137,9 @@ def _commit_holdout(store, topic: str, commands: list[str], *,
         "status": "committed",
         "degraded": False,
         "reason": "",
+        # 生成判据强度评估（不含原文）；用户判据无此字段=未评估，
+        # 不冒充 strong。weak = 质量降级标注，终审材料可见。
+        "quality": quality if isinstance(quality, dict) else {},
     }
     target = store.dir(topic)
     target.mkdir(parents=True, exist_ok=True)
@@ -144,23 +151,29 @@ def _commit_holdout(store, topic: str, commands: list[str], *,
             "count": len(commands),
             "sha256": record["sha256"],
             "source": source,
+            "quality_status": str(
+                (record.get("quality") or {}).get("status") or ""),
         })
     if log:
         log(f"  ⬡ holdout 判据：{topic} {len(commands)} 条"
             f" sha256={record['sha256'][:12]}…（原文隔离）")
     return {"commands": commands, "sha256": record["sha256"],
             "source": source, "status": "committed",
-            "degraded": False, "reason": ""}
+            "degraded": False, "reason": "",
+            "quality": record["quality"],
+            "quality_degraded": bool(
+                record["quality"].get("status") == "weak")}
 
 
 def commit_generated_holdout(store, topic: str, commands, *,
-                             log=None) -> dict:
+                             log=None, quality=None) -> dict:
     """控制面提交生成式 holdout（独立 verify 角色产出，不经 workspace）。"""
     cleaned = _clean_holdout_commands({"holdout_commands": commands})
     if not cleaned:
         return mark_holdout_degraded(store, topic, "empty_commands")
     return _commit_holdout(store, topic, cleaned,
-                           source="generated_verify", log=log)
+                           source="generated_verify", log=log,
+                           quality=quality)
 
 
 def mark_holdout_degraded(store, topic: str, reason: str) -> dict:

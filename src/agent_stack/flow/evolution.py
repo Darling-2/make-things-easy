@@ -167,6 +167,7 @@ def _fold(events: list[dict]) -> dict[str, dict]:
         if kind == "selected":
             cur["topic"] = str(e.get("topic") or "")
             cur["selected_at"] = e.get("at", "")
+            cur["selected_ts"] = float(e.get("ts") or 0)
         if kind in ("landed", "failed", "evaluation_failed", "expired"):
             cur["outcome"] = dict(e.get("outcome") or {})
             cur["closed_at"] = e.get("at", "")
@@ -344,6 +345,12 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     if weak_themes and prop.get("theme") in weak_themes:
         parts["weak_theme"] = 0.3
     record = record or {}
+    # 探索奖励（DGM 父代选择/HGM 谱系潜力的确定性版）：同主题
+    # 尝试越少奖励越高，防止队列被单一主题占满、只沿当前最优
+    # 单线爬山。奖励有界且随尝试衰减，不压过证据与战绩。
+    theme_rec = (record.get("theme") or {}).get(str(prop.get("theme") or ""))
+    theme_n = int((theme_rec or {}).get("n") or 0)
+    parts["exploration"] = round(0.3 / (1 + theme_n) ** 0.5, 3)
     for dim, key, weight in (("source", prop.get("source"), 0.4),
                              ("theme", prop.get("theme"), 0.6)):
         g = (record.get(dim) or {}).get(str(key or ""))
@@ -620,10 +627,21 @@ def summary(*, now: float | None = None,
         starvation = "无待选提案，已立项提案在飞，等对账结局"
     else:
         starvation = "无待选提案，等 explorer/manager 下一轮产出"
+    # 在飞停滞（Progress Ledger 语义）：selected 超过 14 天无
+    # 结局的提案单独点名——立项了不等于在推进，manager 应复盘
+    # 是 topic 卡住还是对账漏了，而不是只看 in_flight 计数。
+    stalled = [{"id": p["id"], "topic": p.get("topic", ""),
+                "days": round((ts - float(p.get("selected_ts") or
+                                          p.get("proposed_ts") or ts))
+                              / 86400, 1)}
+               for p in rows if p["state"] == "selected"
+               and ts - float(p.get("selected_ts") or
+                              p.get("proposed_ts") or ts) > 14 * 86400]
     diagnostics = {
         "eligible_pending": eligible_n,
         "needs_human_pending": human_n,
         "in_flight": counts.get("selected", 0),
+        "stalled_in_flight": stalled,
         "starvation": starvation,
         "next_revisit_ts": min(revisit) if revisit else None,
     }

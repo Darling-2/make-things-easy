@@ -16,10 +16,14 @@
   · 链尾损坏（最后一行坏 JSON / 缺 hash，如旧格式账混入）时拒绝
     继续 append，绝不在断链上续写假装完整。
 
-边界（诚实标注）：哈希链防的是「事后悄悄改账」，防不住同 uid 进程
-整表重写并重算整条链——那需要外部锚定（定期把链尾 hash 发到系统
-外），不在本原语内。actor 的真实性由调用方保证（认证身份），本模块
-只保证落账后不可悄悄篡改。
+边界（诚实标注）：哈希链防的是「事后悄悄改账」，同 uid 进程整表
+重写并重算整条链时链内自洽、verify 查不出——必须靠外部锚定：
+anchor() 导出链头 {seq, hash, ts_utc} 到独立锚文件（0600），运维
+把锚定期同步到系统外（另一台机器/对象存储/人工留存）；verify(anchor)
+对锚校验，锚点之后整表重算、截断或回滚都会在锚 seq 处对不上。
+锚文件与账同机同 uid 时仍可被一并改写——锚的价值来自「锚被带到
+攻击者改不到的地方」，本原语只提供导出与校验口径。actor 的真实性
+由调用方保证（认证身份）。
 
 账文件路径由调用方给（跟随 life/store 根），本模块不写死位置。
 detail 过 obslog 同一脱敏口径（敏感键整值打码 + 密钥形状打码）。
@@ -141,14 +145,26 @@ class AuditLog:
             finally:
                 FILELOCK.unlock(fh)
 
-    def verify(self) -> dict:
+    def verify(self, anchor: dict | Path | str | None = None) -> dict:
         """校验整条链：seq 单调连续、prev_hash 衔接、每行 hash 自洽。
 
         返回 {ok, rows, break_seq, reason}；break_seq 是首个断点的
         seq（行损坏到读不出 seq 时为期望 seq）。文件不存在 = 空账，
         ok=True rows=0（还没发生过关键动作不是篡改）。
+
+        anchor 给定时（anchor() 返回的 dict 或锚文件路径）再对锚校验：
+        账在锚 seq 处的 hash 必须与锚一致、账不得短于锚 seq——锚后
+        整表重算/截断/回滚在此暴露（链内自洽也过不了锚）。
         """
+        anchor_data = _load_anchor(anchor) if anchor is not None else None
+        if anchor is not None and anchor_data is None:
+            return {"ok": False, "rows": 0, "break_seq": None,
+                    "reason": "锚读不了或形状不对（fail-closed，不当无锚）"}
         if not self.path.exists():
+            if anchor_data and int(anchor_data["seq"]) > 0:
+                return {"ok": False, "rows": 0,
+                        "break_seq": int(anchor_data["seq"]),
+                        "reason": "账文件不存在但锚 seq>0（账被删/回滚）"}
             return {"ok": True, "rows": 0, "break_seq": None, "reason": ""}
         prev_hash = GENESIS_HASH
         expect = 1
@@ -179,9 +195,75 @@ class AuditLog:
                         "break_seq": expect,
                         "reason": "行内容与 hash 不符（内容被改）"}
             prev_hash = str(row["hash"])
+            if anchor_data and expect == int(anchor_data["seq"]) \
+                    and prev_hash != str(anchor_data["hash"]):
+                return {"ok": False, "rows": expect,
+                        "break_seq": expect,
+                        "reason": "锚 seq 处 hash 与锚不一致"
+                                  "（锚后整表重算/篡改）"}
             expect += 1
+        if anchor_data and expect - 1 < int(anchor_data["seq"]):
+            return {"ok": False, "rows": expect - 1,
+                    "break_seq": expect,
+                    "reason": "账短于锚 seq（截断/回滚）"}
         return {"ok": True, "rows": expect - 1, "break_seq": None,
                 "reason": ""}
+
+    def head(self) -> dict:
+        """当前链头 {seq, hash}（空账 seq=0、hash=GENESIS）。只读。"""
+        if not self.path.exists():
+            return {"seq": 0, "hash": GENESIS_HASH}
+        with self.path.open("rb") as fh:
+            last = _last_row(fh)
+        if last is None:
+            return {"seq": 0, "hash": GENESIS_HASH}
+        return {"seq": int(last["seq"]), "hash": str(last["hash"])}
+
+    def anchor(self, anchor_path: Path | str | None = None) -> dict:
+        """导出外部锚：链头 {seq, hash, ts_utc, log} 写锚文件（0600）。
+
+        anchor_path 缺省：env AGENT_STACK_AUDIT_ANCHOR，否则账旁
+        <name>.anchor.json。写失败抛 AuditError（锚没落盘不能假装
+        已锚定）。运维须把锚同步到系统外才有防重算价值。
+        """
+        head = self.head()
+        data = {**head,
+                "ts_utc": datetime.now(timezone.utc).isoformat(),
+                "log": str(self.path)}
+        dest = Path(anchor_path).expanduser() if anchor_path else Path(
+            os.environ.get("AGENT_STACK_AUDIT_ANCHOR", "").strip()
+            or str(self.path) + ".anchor.json").expanduser()
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dest)
+            os.chmod(dest, 0o600)
+        except OSError as exc:
+            raise AuditError(f"审计锚写不进去：{dest}（{exc}）") from exc
+        return {**data, "anchor_path": str(dest)}
+
+
+def _load_anchor(anchor: dict | Path | str) -> dict | None:
+    """锚 dict/文件 → {seq:int, hash:str}；形状不对返回 None。"""
+    data = anchor
+    if not isinstance(data, dict):
+        try:
+            data = json.loads(Path(anchor).expanduser()
+                              .read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    seq, h = data.get("seq"), data.get("hash")
+    if not isinstance(seq, int) or seq < 0 or not isinstance(h, str) \
+            or len(h) != 64:
+        return None
+    return {"seq": seq, "hash": h}
 
 
 def append(path: Path | str, *, actor: str, action: str, target: str,
@@ -190,8 +272,15 @@ def append(path: Path | str, *, actor: str, action: str, target: str,
                                  target=target, detail=detail)
 
 
-def verify(path: Path | str) -> dict:
-    return AuditLog(path).verify()
+def verify(path: Path | str,
+           anchor: dict | Path | str | None = None) -> dict:
+    return AuditLog(path).verify(anchor)
 
 
-__all__ = ["AuditError", "AuditLog", "GENESIS_HASH", "append", "verify"]
+def anchor(path: Path | str,
+           anchor_path: Path | str | None = None) -> dict:
+    return AuditLog(path).anchor(anchor_path)
+
+
+__all__ = ["AuditError", "AuditLog", "GENESIS_HASH", "anchor",
+           "append", "verify"]

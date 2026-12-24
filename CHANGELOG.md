@@ -6,6 +6,74 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.84.0] — 2026-12-22（七线整合，integrate/seven-lines，未合并 main）
+
+七条线依次整合完成：#8 一致性/试点准备、#10 能力上限、
+#6 可移植生态、#9 swarm/orca 复用、#7 自进化、#4 产品 UX、
+#5 可靠性/安全（head `cc5aa60` 三平台 CI 绿后合入）。整合裁决：结算语义合一（Meter 一套，未知用量按
+预留估算收费+usage_known 标注）；calibration 留一套（自进化调阈
+核心+capability 成本护栏/对账汇总）；双裁判二选一（capability
+规模触发 final_review panel 为主，swarm checker_panel 为 opt-in
+拓扑，互斥）；capability_claim 单一源（equal_budget_audit 严格
+口径：live+同预算+隐藏齐全+用量已知+模型一致+题数≥10）。
+
+### 可靠性与安全线（feat/reliability-security，PR #5）
+
+- 沙箱 env 默认拒绝（`--clearenv`+白名单+显式声明）、命名路径
+  canonicalize 拒 symlink→根/HOME/密钥分区、pydeps 按 topic 隔离
+  （共享可写缓存是跨 topic 投毒面）；ApiAgent/MCP 无沙箱默认拒绝
+  执行，opt-in 裸跑落事件，AST 求值不单独构成裸跑授权。
+- 状态 fail-closed：坏账 `CorruptStoreError`+隔离副本不静默覆盖、
+  intake 原子受理（候选锁+journal+幂等键，外部入口同口径）、
+  outbox 审批单向状态机+过期+`decided_by`、坏包拒绝放行。
+- 预算预留租约（id/owner/TTL 回收、幂等结算、全局日账熔断）与
+  Meter 实测结算合一：实测为准、result 补未知、双无回报按预留
+  估算收费标 `usage_known=False`，绝不记 0 冒充免费。
+- 哈希链审计先行落账、attempt 账本身份/幂等/轮转、计数器双写
+  （counters.json 持久化+事件文件跨进程，合并取大防双计）、
+  宿主 git 全仓硬化（`ports/gitcmd.py`）、config 坏配置抛
+  `ConfigError`、控制台审计身份服务端定（`dashboard-token`，
+  payload author 只作备注，submit origin 固定 human）。
+- 整合裁决：serde 记录校验与严格读叠加（触写补标记、无变化
+  不 churn）；`CorruptStoreError` 双继承 SerdeError+RuntimeError；
+  MCP 沙箱字段只属 stdio、HTTP 声明即报错，`allowed_tools`
+  两传输生效；delivery 坏行隔离+墓碑、终态/unknown 不复活。
+  专题见 docs/RELIABILITY_SECURITY_ZH.md。
+
+### 可移植与生态接入（feat/portability-ecosystem）
+
+- per-Unit CLI 混用真接线：CLI agent manifest（内置清单 + `config/agents.d/` 用户文件 + 驱动条目覆盖），claude/codex 等各走各的 argv 模板，不再塌陷成全局 Hermes 引擎；本机已发现 agent 零配置可被 Unit 指定；`registry.route()` 进控制面，fallback 显式降级进转录，无 fallback fail-closed。非 Hermes 本机 CLI 不占模型租约、仍套沙箱。
+- 一键 bootstrap（`scripts/bootstrap.py`）：能力矩阵探测 → 生成 agents.json（不覆盖）→ secrets.env 只增不删；新用户不再以 Hermes/systemd 为前置。discovery 扩为平台/agent/网关/MCP/配置能力矩阵（--json/--probe）。
+- 供给口径统一：网关预设带统一 key_env（magpie=`MAGPIE_KEY`），probe 带鉴权且不回显密钥，/models 元数据保留（缺失标 unknown），预设可生成 provider/driver 条目；样例配置 `opts.mcp` 误放与密钥名不一致修复，config validate 新增未知字段等警告。
+- 厂商更新免疫：ApiAgent 参数协商（temperature/tools 摘除、max_tokens→max_completion_tokens，结论缓存）、原生 tool_calls 优先+文本协议降级、分段 content 拼接、completion id 不再当续跑锚。
+- MCP 生态：server 子进程 env 白名单（宿主密钥不全继承，`${VAR}` 显式引用）、协议版本协商、工具提示注入参数 schema、发现缓存键含声明哈希。
+- 远程 MCP：Streamable HTTP 传输（JSON/SSE 双响应、session id 回带、headers `${VAR}` 显式引用、坏声明 fail-closed），与 stdio 同口径错误分类；工具面零改动可用。
+- 分发形态：pip/pipx 可装（data-files 带 config/roles/dashboard 出厂资源 34 项、MANIFEST.in、entry point `agent-stack-bootstrap`）；包形态 bootstrap 物化资源到用户配置目录只补缺失。flow 推进器未入包，包形态还不能直接跑任务（如实标注）。
+- 配置 schema 版本与迁移：agents.json 带 `schema_version`（当前 1，bootstrap 生成即写）；无版本旧格式兼容，未来版本运行时 fail-closed 拒绝猜测；`bootstrap --upgrade` 迁移现有配置（补版本、MAGPIE_API_KEY→MAGPIE_KEY、opts.mcp 上提，先备份、幂等）；config validate 报告版本状态（缺失警告、未来版本报错）。
+- .mcp.json 生态导入：`bootstrap --import-mcp <path>` 合并 stdio/HTTP server 声明，一律 disabled 待人工启用，同名跳过不覆盖，明文密钥警告点名不报值，agents.json 不存在时先生成再合并，--check 只预演。
+- 供给定义收口：api 驱动条目支持 `provider` 引用预设（magpie/litellm/ollama/openrouter），endpoint/api_key_env 运行时从预设补、显式字段优先、未知 provider fail-closed；bootstrap 生成的网关驱动改 provider 形态不再硬编码 endpoint；api/http 驱动密钥与主路同源（环境 → secrets.env → stack.env，此前只读环境变量）；空 model 不发请求，错误给出可选模型获取方式。
+- 真机冒烟工具：`discovery --smoke`（bootstrap `--smoke` 转发）opt-in 留证——已发现 CLI agent 用 manifest 模板跑最小提示（临时空目录、超时杀进程组、不重试）、活网关最小 chat、已启用 MCP 数工具，结果进矩阵 smoke 分区，`--smoke-out` 存无密钥/无完整输出的留证 JSON；默认绝不跑（费 token/起进程），未开启如实标 skipped。
+- 真 MCP server 实连留证：官方 @modelcontextprotocol/server-filesystem（npx）discover 18 工具 + list_directory 调用成功；实连暴露 env 白名单剥掉代理变量会让生态 server 在代理后全灭，白名单补 HTTP(S)_PROXY/CA 等出网必需项。
+- 未证明：内置 CLI 模板未逐家真机验证（codex 模板已真机启动、后端在此 VM 超时）；真网关实连待真机冒烟。
+
+### 产品与交互线（feat/product-ux）
+
+- 任务驾驶舱：新增 `apps/cockpit.py` TaskCockpit v1 统一人读投影
+  （在干什么/卡在哪/花多少/还差什么/需要你什么），CLI
+  `flow.py cockpit/watch` 与 dashboard `/api/console/cockpit` 同源；
+  needs-human 翻译成决策卡（选项/后果/不决定的默认结果）。
+- 人话控制：`flow.py pause/resume/steer` 只报任务名，内部
+  unit/pause_id/epoch 系统自解；改目标走 `pause --instruction`。
+- 错误契约：`apps/user_error.py`，用户可见错误必须带下一步命令。
+- 上手：`flow.py setup` 阻塞项快速体检，结论先行只给一条下一步；
+  README 快速开始改为先 setup 再提交，八个动词为人的入口。
+- 验收：`flow.py accept/reject`，打回立链接原交付的返工任务，收据落账。
+- 驾驶舱页面 `/cockpit`：待我决定队列 + 任务卡 + 同源动作白名单。
+- 修订：`flow.py amend` 版本化任务书账本，改目标/加约束暂停重规划。
+- 结构化决策：`flow.py ask` + decision schema，驾驶舱优先结构化字段。
+- 上手向导：`flow.py setup --init` 安全落盘最小配置（不覆盖、不碰密钥）。
+- 文档：新增 `docs/PRODUCT_UX_ZH.md` 契约与未完成项。
+
 ## [6.80.1] — 2026-12-21
 
 真实运行（免费模型经本机网关跑一个完整外部项目）后暴露并修复的主线问题：

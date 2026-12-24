@@ -40,6 +40,7 @@ from pathlib import Path
 # 直接 JSON 读写只许降不许升。新代码必须用 PEXEC / PSTATE。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 from agent_stack.ports import state as PSTATE    # noqa: E402  唯一状态实现
 from agent_stack.runtime.paths import home as _paths_home, life_dir  # noqa: E402
 
@@ -64,6 +65,25 @@ SKIP_PARTS = {".git/objects", "__pycache__"}
 
 def _sh(cmd: list[str], cwd: Path | None = None, timeout: int = 300) -> tuple[int, str]:
     r = PEXEC.run(cmd, cwd=str(cwd) if cwd else None, timeout=timeout)
+    return r.rc, (r.out + r.err).strip()
+
+
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_sh(args: list[str], cwd: Path | None = None,
+            timeout: int = 300) -> tuple[int, str]:
+    """git 的 _sh 形态，走 gitcmd 硬化；被拒 rc=127，备份按失败处理。"""
+    r = _gitrun(args, cwd=cwd, timeout=timeout)
     return r.rc, (r.out + r.err).strip()
 
 
@@ -116,12 +136,12 @@ def make(keep: int = 7, dry: bool = False) -> int:
 
     # ① git 全量：所有分支和 tag，一个文件就能还原整个仓库
     bundle = dest / "agent-stack.bundle"
-    rc, out = _sh(["git", "bundle", "create", str(bundle), "--all"], cwd=STACK)
+    rc, out = _git_sh(["bundle", "create", str(bundle), "--all"], cwd=STACK)
     if rc != 0:
         print(f"✗ git bundle 失败：{out[:300]}")
         return 1
     # 校验：bundle 写坏等于没有备份，必须当场验
-    vrc, vout = _sh(["git", "bundle", "verify", str(bundle)], cwd=STACK)
+    vrc, vout = _git_sh(["bundle", "verify", str(bundle)], cwd=STACK)
     if vrc != 0:
         print(f"✗ bundle 校验失败：{vout[:300]}")
         return 1
@@ -159,8 +179,8 @@ def make(keep: int = 7, dry: bool = False) -> int:
         db_bytes = snap.stat().st_size
 
     # ③ 清单：以后要判断"这份备份完不完整"靠它
-    rc2, head = _sh(["git", "rev-parse", "--short", "HEAD"], cwd=STACK)
-    rc3, branches = _sh(["git", "branch", "--format=%(refname:short)"], cwd=STACK)
+    rc2, head = _git_sh(["rev-parse", "--short", "HEAD"], cwd=STACK)
+    rc3, branches = _git_sh(["branch", "--format=%(refname:short)"], cwd=STACK)
     files = sum(1 for _ in tarfile.open(tarball, "r:gz").getmembers()) \
         if tarball.exists() else 0
     man = {

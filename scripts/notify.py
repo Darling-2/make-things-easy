@@ -31,7 +31,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实现
 from agent_stack.ports import state as PSTATE    # noqa: E402  唯一状态实现
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 HERMES_HOME = HOME / ".hermes"          # 配置与 .env 在这里
 HERMES_BIN = HOME / ".local" / "bin" / "hermes"
 LIFE = HOME / "life"

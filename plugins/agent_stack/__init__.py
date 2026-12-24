@@ -29,9 +29,11 @@ from typing import Any
 # ~/.hermes，不是仓库——那才是回落到 ~/agent-stack 的时机（运行时读的
 # 本来就应该是部署副本的 docs）。写死 home 的老问题是：在仓库/worktree
 # 里跑测试，读的也是部署副本，绿灯绿的是别处的文件。
-STACK = Path(__file__).resolve().parents[2]
+STACK = Path(os.environ.get("AGENT_STACK_ROOT")
+             or Path(__file__).resolve().parents[2]).expanduser()
 if not (STACK / "src" / "agent_stack").is_dir():
-    STACK = Path.home() / "agent-stack"
+    STACK = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
+             / "agent-stack")
 SCRIPTS = STACK / "scripts"
 
 # ── 防循环嵌套 ────────────────────────────────────────────────

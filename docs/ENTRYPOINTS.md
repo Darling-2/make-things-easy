@@ -17,4 +17,8 @@
 | `scripts/legacy-drain.py` | legacy 排空观测 |
 | `scripts/model-provenance.py` | 模型生成数据 provenance |
 | `scripts/entrypoint-check.py` | 本清单校验 |
+| `scripts/system_manager.py` | 系统 Manager（systemd agent-system-manager） |
+| `scripts/daily_digest.py` | 每日状态摘要 dead-man switch（systemd agent-daily-digest.timer 08:30） |
+| `scripts/self_evolve.py` | 沙盒自进化（**手动入口**：默认 prepare-only，不接调度/探索者自动落地） |
+| `scripts/model-rateplan.py` | 限速计划查看/检查（**手动入口**：薄壳转发 gateways.model.rateplan.main，bin 无对应命令） |
 | `dashboard/console.html` | 控制台页面 |

@@ -105,8 +105,6 @@
     "max_repair": 3,
     "max_supplement": 2,
     "contract_revision_cap": 3,
-    "digest_max_tokens": 1200,
-    "digest_supplement_max_tokens": 600,
     "topic_max_calls": 3000,
     "topic_max_tokens": 10000000,
     "topic_max_active_wall_h": 72,

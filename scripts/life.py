@@ -62,8 +62,13 @@ from agent_stack import llm as LLM  # 模型中间件（唯一模型入口）
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 from agent_stack.core import capabilities as CAP  # noqa: E402  角色能力唯一来源
 from agent_stack.core.jsonx import extract_json  # 纯 JSON 解析，住 core 层
+from agent_stack.ops.verdicts import (  # noqa: E402  裁决纯函数，住 ops 层
+    _EXCUSE_RE, _INPUT_MISSING_RE, _REAL_HUMAN_RE, _SKILL_PUNT_RE,
+    judge_lost_input, manual_verdict, merge_audit_rounds)
+from agent_stack.core import token_budget as _TB  # noqa: E402  预算单一事实源
 from agent_stack.core import outcome as OUT  # noqa: E402  "成功"的唯一定义
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import filelock as FILELOCK  # 跨平台文件锁
 from agent_stack.ports import process as PPROC  # 跨平台负载/判活
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
@@ -73,7 +78,9 @@ import liveness as LIVE  # noqa: E402  会话结束/卡死的真实状态判定�
 import manager as MGR_IO  # noqa: E402  系统级管理者（全局影响审查）
 import sandbox as SANDBOX  # noqa: E402  特权动作唯一通路（docker 组已摘）
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 HERMES = HOME / ".hermes"
 # 状态根可被 AGENT_STACK_LIFE_DIR 覆盖：测试和沙箱验证必须能写到别处。
 # 默认值不变（~/life），生产行为不受影响。
@@ -145,6 +152,23 @@ def sh(cmd: list[str], timeout: int = 20) -> str:
     return PEXEC.run(cmd, timeout=timeout).out
 
 
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_out(args: list[str], timeout: int = 20) -> str:
+    """只读 git 查询的 sh 形态：失败/被拒返回空串（历史语义）。"""
+    return _gitrun(args, cwd=STACK, timeout=timeout).out
+
+
 def _sp():
     """按当前 STATE 路径构造端口。
 
@@ -186,7 +210,7 @@ def write_json(p: Path, d: dict) -> None:
 
 
 def chat(model: str, prompt: str, timeout: int, system: str = "",
-         max_tokens: int = 2000) -> str:
+         max_tokens: int = _TB.TEXT_TOKENS) -> str:
     """兼容壳：真正的实现在 `agent_stack.llm.gateway`。
 
     为什么留这个壳：life 内部还有 6 处调它，一次性全改会把这次重构的
@@ -356,7 +380,7 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
                 # 那为什么仍然判 manual：**实现者在 bwrap 沙箱里跑不了 sudo**
                 # （no_new_privs 会挡住，rc=1），而现在没有「特权执行器」这一层。
                 # 所以卡点不是权限，是缺一条非沙箱、只允许调 priv-exec 的执行通道。
-                # 详见 docs/PRIVILEGE-NOTES.md 与 docs/ARCHITECTURE.md §10。
+                # （特权通道缺口的实测记录即上文；旧专题笔记已删，不再引用。）
                 "needs": "docker-resize",
                 "severity": "medium",
                 "title": f"{c['name']} 占 {c['mem_mb']}MB，近 24h 仅 {calls} 次调用",
@@ -650,7 +674,7 @@ def repo_inventory(limit: int = 90) -> str:
     结果实现者在文件系统里找不到东西，白跑四分钟）。
     把事实摆在它面前，比事后审计驳回便宜得多。
     """
-    out = sh(["git", "-C", str(STACK), "ls-files"], timeout=10)
+    out = _git_out(["ls-files"], timeout=10)
     files = [f for f in out.splitlines()
              if any(f.startswith(p) for p in cfg()["allowed_paths"])]
     if len(files) > limit:
@@ -1090,6 +1114,20 @@ def _session_hide(profile: str) -> tuple[Path, ...]:
     return tuple(hide)
 
 
+def _provider_env() -> dict[str, str]:
+    """模型出口密钥（hermes_env 口径）：沙箱 env 显式声明清单。
+
+    沙箱 argv 带 --clearenv，只带安全白名单 + 这里声明的出口密钥；
+    宿主 env 其它密钥不进会话。拿不到返回空——会话靠 profile
+    配置或显式降级，不回退全量 os.environ。
+    """
+    try:
+        return {str(k): str(v)
+                for k, v in (LLM.providers.hermes_env() or {}).items()}
+    except Exception:  # noqa: swallow（拿不到出口密钥就空声明，不全量继承）
+        return {}
+
+
 def _pydeps_env() -> tuple[Path | None, dict[str, str]]:
     """pip 可写点 `~/life/pydeps` + 环境。建不出来返回 (None, {})。
 
@@ -1207,7 +1245,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
         read_only_paths=read_only,
         writable_paths=writable_paths,
         hide_paths=(*hide, *_session_hide(profile)),
-        env=sandbox_env,
+        env={**sandbox_env, **_provider_env()},
         enabled=bool(cfg().get("sandbox", True)),
         label=f"life-{role}")
     if "降级" in note or "未隔离" in note:
@@ -1652,7 +1690,7 @@ def ground_truth() -> str:
     # 完整清单 244 行 / 约 6KB，比一份被截断的清单有用得多：截断的清单会让
     # 审计员**系统性地**把真文件判成编造。这里也补上 tests/ 和 src/，
     # 否则"改了 tests/x.py"同样无从核对。
-    files = sh(["git", "-C", str(STACK), "ls-files",
+    files = _git_out(["ls-files",
                 "scripts/", "docs/", "config/", "hooks/", "skills/", "bin/",
                 "tests/", "src/"], timeout=10)
     return (
@@ -1668,7 +1706,7 @@ def ground_truth() -> str:
 
 
 def review_text(payload: str, model: str, timeout: int = 180,
-                max_tokens: int = 3000) -> dict:
+                max_tokens: int = _TB.JUDGE_TOKENS) -> dict:
     """通用的盲审调用：把一段**已经组装好的**材料交给另一个模型判。
 
     抽出来的原因：控制面其他路径也要盲审，但它的产物不在 attempts/ 目录里，
@@ -1701,32 +1739,10 @@ def review_text(payload: str, model: str, timeout: int = 180,
             "raw": raw[:400]}
 
 
-_INPUT_MISSING_RE = re.compile(r"输入[^。]{0,24}(缺|不全|仅含)")
-
-
-def judge_lost_input(verdict: dict, parts: list[str]) -> bool:
-    """裁判是不是"没看到产物"，而不是"产物不行"？
-
-    实测 2026-11-02 05:34：产物 6398 字节就在 `artifact/test_daily_review.py`，
-    而裁判（Qwen3.5-397B，账本里 27% 成功率）的驳回理由是
-    「本次输入仅含 1、2，缺 3」。它没看到产物正文——这不是对内容的判断。
-
-    判定要**看证据，不能只看措辞**：`parts` 里有没有「（缺失）」是我们自己
-    算得出来的事实。所以分三种：
-      · 产物真的缺 → 裁判说得对，`False`（照 reject）
-      · 产物在、裁判说不在 → 裁判没干活，`True`（归 infra，不算驳回）
-      · 其他驳回理由 → `False`
-
-    只认很窄的一种说法：「输入…缺/不全/仅含」。宽泛的"产物未提供…"不在此列
-    ——那多半是裁判对范围的理解错了，属于另一类问题，不该被这条吞掉。
-    """
-    if str((verdict or {}).get("verdict") or "") != "reject":
-        return False
-    if any("（缺失）" in p for p in parts or []):
-        return False
-    rs = " ".join([str(x) for x in ((verdict or {}).get("reasons") or [])]
-                  + [str(x) for x in ((verdict or {}).get("defects") or [])])
-    return bool(_INPUT_MISSING_RE.search(rs))
+# `judge_lost_input` / `manual_verdict` / `merge_audit_rounds`（含四个
+# 判定正则）已迁到 `agent_stack.ops.verdicts`（顶部 import 进来）。
+# 纯函数只依赖 re，没有理由待在巨石里；`life.<名字>` 仍是同一对象，
+# 老调用点不用改。`is_critical` 依赖 rel_dest，随路径簇下次一起搬。
 
 
 # 改这些文件等于**改审计标准本身**，所以要多审两道。
@@ -1750,100 +1766,7 @@ def is_critical(proposal: dict) -> bool:
     return False
 
 
-# 提案模型"把活推给人"时用的借口。**这些都不是"系统缺权限"**：
-#   · "无法在当前会话执行命令" —— **2026-11-02 起提案会话已有 terminal/file**，
-#     这句话连"设计如此"都算不上了；证据里的行号/出现次数是机器核过的。
-#   · "缺少实测数据 / 需要先确认 / 无法验证" —— 同上，换个说法而已。
-#   · "已有 skill xxx 能完成" —— 得那个 skill 真的在清单里，否则是编的。
-#
-# 实测 2026-11-02：`needs-human.jsonl` 8 条里 6 条是这类借口。
-# 它们看起来像"系统在等用户拍板"，实际是模型没干活——而用户每看到一次
-# 就得判断一次，这比它自己失败一次贵得多。
-_EXCUSE_RE = re.compile(
-    # 「无法在当前会话中执行…」「无法直接运行…」——动词前面常插一截话，
-    # 所以不能要求紧邻：`无法[^，。]{0,14}(执行|运行|…)`。
-    r"无法[^，。；]{0,14}(执行|运行|访问|读取|确认|验证|检查)"
-    r"|缺少[^，。；]{0,10}(输出|数据|证据|信息)"
-    r"|需要[^，。；]{0,6}(先)?(执行|运行|确认|验证|检查)"
-    r"|没有[^，。；]{0,10}(命令)?(输出|数据)"
-    r"|无法保证|无法安全")
-
-# 「有个 skill 能管这事」→ 把活推给人。skill 存在的意义是让系统自己做，
-# 所以这类理由**一律**算推诿，不管那个 skill 是真是假。
-_SKILL_PUNT_RE = re.compile(
-    r"已有[^，。；]{0,24}skill"
-    r"|skill[^，。；]{0,16}(已覆盖|覆盖了|可直接|能完成|即可|直接使用)"
-    r"|直接使用(该|这个|上述)?skill")
-
-# 这些理由才算"真的需要人"
-_REAL_HUMAN_RE = re.compile(
-    r"需要(人|你|用户)(来)?(决定|拍板|确认|授权|批准)"
-    r"|冻结区|白名单外|权限不足|需要(管理员|root|sudo)"
-    r"|问题不存在|已经解决|重复(问题|提案)")
-
-
-def manual_verdict(prop: dict, skills_text: str = "") -> tuple[str, str]:
-    """提案模型判 manual 时，这个 manual 是真的吗？返回 (类别, 说明)。
-
-    类别：
-      · `"ok"`         —— 真需要人（需要决策 / 权限 / 冻结区 / 问题不存在）
-      · `"excuse"`     —— 拿"我没有工具"当理由。**2026-11-02 起提案会话
-                         有工具**，这个理由不仅无效，而且是在说假话。
-      · `"skill-punt"` —— 拿"有个 skill 能管这事"把活推给人。skill 存在的
-                         意义就是让系统自己做，所以这条**不论真假**都算推诿。
-      · `"no-reason"`  —— 压根没写理由。
-
-    为什么必须由机器判：这是**唯一**能挡住"把活推给人"的地方。让模型自己判
-    自己有没有偷懒，它永远觉得自己有道理；而这三类借口是可以用正则认出来的。
-    """
-    if str((prop or {}).get("kind") or "") != "manual":
-        return "ok", ""
-    reason = str((prop or {}).get("reason") or "").strip()
-    if not reason:
-        return "no-reason", ""
-
-    # 先看是不是"真需要人"——这类理由里也可能出现"无法"字样
-    if _REAL_HUMAN_RE.search(reason):
-        return "ok", ""
-
-    # 「有 skill 能管这事」→ 推诿。**不管那个 skill 是真是假都算**：
-    # 真的存在就该按它的方法做（那是它存在的意义），不存在就是编的。
-    if _SKILL_PUNT_RE.search(reason):
-        return "skill-punt", reason[:120]
-
-    if _EXCUSE_RE.search(reason):
-        return "excuse", reason[:120]
-    return "ok", ""
-
-
-def merge_audit_rounds(rounds: list[dict], last: dict, fallback_auditor: str) -> dict:
-    """把多道盲审的结论合成一个。**任何一道不是 pass，就按最坏的那道定。**
-
-    为什么不"多数通过"：三道里有 2 pass 1 reject，说明有一个裁判明确说了
-    "这东西不行"，而且它看的是同一份材料。门控宁严勿松——这里判错的代价是
-    一个坏改动进了主循环，而重来一次的代价只是几分钟。
-
-    为什么 `error` 优先于 `reject`：`error` 是"裁判没做出判断"（上游挂、
-    返回不可解析）。把它当 reject 会让这个问题进退避、记一次失败、
-    还长出一颗假教训种子——全都建立在"没判"上。
-
-    抽成纯函数是为了能测：真跑三道盲审要三分钟和三次模型调用，
-    而这段合并逻辑才是最容易写错的地方。
-    """
-    bad = [r for r in (rounds or []) if r.get("verdict") != "pass"]
-    if not bad:
-        return dict(last or {})
-    keep = last or {}
-    return {
-        "verdict": "error" if any(r.get("verdict") == "error" for r in bad) else "reject",
-        "infra": any(r.get("verdict") == "error" for r in bad),
-        "reasons": [f"{r.get('tag')}（{r.get('model')}）判 {r.get('verdict')}"
-                    for r in bad]
-                   + [str(x) for x in (keep.get("reasons") or [])][:3],
-        "defects": [str(x) for x in (keep.get("defects") or [])][:5],
-        "auditor_model": keep.get("auditor_model") or fallback_auditor,
-        "auditor_family": keep.get("auditor_family") or "",
-    }
+# （manual_verdict / merge_audit_rounds 见上方 ops.verdicts 转发说明。）
 
 
 def audit(aid: str) -> dict:
@@ -2020,7 +1943,7 @@ def audit(aid: str) -> dict:
             if not got:
                 got = LLM.complete_json(prompt, kind="review", agent="audit",
                                         model=_m,
-                                        system=AUDIT_SYS, max_tokens=3000,
+                                        system=AUDIT_SYS, max_tokens=_TB.JUDGE_TOKENS,
                                         timeout=c["audit_timeout"]) or {}
             if CHECKER.classify(got) != "infra":
                 return (got,
@@ -2897,8 +2820,7 @@ def _drop_new_files(applied: list[str]) -> list[str]:
         f = STACK / p
         if not f.is_file():
             continue
-        r = PEXEC.run(["git", "-C", str(STACK), "ls-files", "--error-unmatch", p],
-                           capture_output=True)
+        r = _gitrun(["ls-files", "--error-unmatch", p], cwd=STACK)
         if r.returncode == 0:
             continue                     # 本来就在 git 里 → 不是这次新建的
         try:
@@ -2922,8 +2844,7 @@ def rollback(cp_id: str, applied: list[str]) -> str:
                         + (f"，并删掉新建的 {', '.join(gone)}" if gone else ""))
         except Exception as exc:  # noqa: BLE001
             print(f"            ! 检查点回滚失败：{exc}")
-    PEXEC.run(["git", "-C", str(STACK), "checkout", "--", *applied],
-                   capture_output=True)
+    _gitrun(["checkout", "--", *applied], cwd=STACK)
     gone = _drop_new_files(applied)
     return ("已用 git checkout 回滚"
             + (f"，并删掉新建的 {', '.join(gone)}" if gone else ""))
@@ -3020,9 +2941,8 @@ def target_modified(rel: str) -> bool:
     只拒绝一种情况：**这次要写的文件本身有未提交改动**——那才会覆盖别人的工作。
     """
     try:
-        r = PEXEC.run(
-            ["git", "-C", str(STACK), "diff", "HEAD", "--quiet", "--", rel],
-            capture_output=True, timeout=10)
+        r = _gitrun(["diff", "HEAD", "--quiet", "--", rel],
+                    cwd=STACK, timeout=10)
         return r.returncode == 1      # 1 = 有差异；0 = 相同；其它 = 出错
     except Exception:  # noqa: BLE001  # 判不了就不拦（回归门控仍在）
         return False
@@ -3195,11 +3115,10 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     #
     # 一次尝试一个分支（life/<attempt>）：历史可追溯、可单独 revert。
     # merge 用 --no-ff 保留边界，自主改动在 git log 里永远是独立的一笔。
-    base = sh(["git", "-C", str(STACK), "rev-parse", "--abbrev-ref", "HEAD"]) or "main"
+    base = _git_out(["rev-parse", "--abbrev-ref", "HEAD"]) or "main"
     branch = f"life/{aid}"
 
-    r = PEXEC.run(["git", "-C", str(STACK), "checkout", "-q", "-b", branch],
-                       capture_output=True, text=True)
+    r = _gitrun(["checkout", "-q", "-b", branch], cwd=STACK)
     if r.returncode != 0:
         why = rollback(cp_id, applied)
         return {"applied": False,
@@ -3219,37 +3138,33 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     # 留下一个诚实的空提交，而不是把别人的改动拉进来凑数。
     repo_paths = [str(a) for a in applied
                   if a and not str(a).startswith(("~", "/"))]
-    PEXEC.run(["git", "-C", str(STACK), "add", "-A", "--", *repo_paths],
-              capture_output=True)
-    r = PEXEC.run(
-        ["git", "-C", str(STACK), "-c", "user.name=life", "-c", "user.email=life@local",
+    _gitrun(["add", "-A", "--", *repo_paths], cwd=STACK)
+    r = _gitrun(
+        ["-c", "user.name=life", "-c", "user.email=life@local",
          "commit", "-q"] + (["--allow-empty"] if not repo_paths else []) +
-        ["-m", msg],
-        capture_output=True, text=True,
-    )
+        ["-m", msg], cwd=STACK)
     if r.returncode != 0:
         # 先回主线再回滚：rollback 用的是 `git checkout --`，它作用于**当前分支**。
         # 留在 life 分支上会把文件恢复成「刚提交的内容」，等于没回滚。
-        PEXEC.run(["git", "-C", str(STACK), "checkout", "-q", base], capture_output=True)
+        _gitrun(["checkout", "-q", base], cwd=STACK)
         why = rollback(cp_id, applied)
-        PEXEC.run(["git", "-C", str(STACK), "branch", "-D", branch], capture_output=True)
+        _gitrun(["branch", "-D", branch], cwd=STACK)
         return {"applied": False, "why": f"git commit 失败：{(r.stderr or '')[:100]}（{why}）"}
 
     # 回主线合并。冲突说明主线在审批期间被动过——宁可拒绝，不自动解冲突：
     # 自动解冲突等于让模型替人决定两份改动的语义，这一步不该自动化。
-    PEXEC.run(["git", "-C", str(STACK), "checkout", "-q", base], capture_output=True)
-    r = PEXEC.run(
-        ["git", "-C", str(STACK), "-c", "user.name=life", "-c", "user.email=life@local",
+    _gitrun(["checkout", "-q", base], cwd=STACK)
+    r = _gitrun(
+        ["-c", "user.name=life", "-c", "user.email=life@local",
          "merge", "--no-ff", "-q", "-m", f"merge: 自主改动 {branch}", branch],
-        capture_output=True, text=True,
-    )
+        cwd=STACK)
     if r.returncode != 0:
-        PEXEC.run(["git", "-C", str(STACK), "merge", "--abort"], capture_output=True)
+        _gitrun(["merge", "--abort"], cwd=STACK)
         why = rollback(cp_id, applied)
         return {"applied": False,
                 "why": f"合并失败（主线在审批期间变动）：{(r.stderr or '')[:100]}（{why}）"}
 
-    head = sh(["git", "-C", str(STACK), "rev-parse", "--short", "HEAD"])
+    head = _git_out(["rev-parse", "--short", "HEAD"])
     st.setdefault("integrated", []).append({
         "date": today, "attempt": aid, "files": applied, "commit": head,
         "at": now(), "risk": risk, "checkpoint": cp_id,
@@ -3490,7 +3405,7 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
         overlay_paths=(HERMES, STACK),
         writable_paths=writable_paths,
         hide_paths=_session_hide(profile),
-        env=sandbox_env,
+        env={**sandbox_env, **_provider_env()},
         enabled=bool(cfg().get("sandbox", True)),
         label="life-implementer")
     if "降级" in note or "未隔离" in note:
@@ -3781,7 +3696,7 @@ def run_curiosity(seed_id: str = "", dry_run: bool = False) -> dict:
         seed = next((s for s in CUR.seeds() if s["id"] == seed_id), None)
     print(f"[curiosity] 种子：{(seed or {}).get('id') or '（自动挑最久没碰的）'}")
 
-    def _chat(prompt: str, timeout: int = 180, max_tokens: int = 1100) -> str:
+    def _chat(prompt: str, timeout: int = 180, max_tokens: int = _TB.JSON_TOKENS) -> str:
         return chat(c["proposer_model"], prompt, timeout,
                     "只输出 JSON 对象，不要任何其他内容。", max_tokens=max_tokens)
 
@@ -3842,7 +3757,7 @@ def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
         print("[hypothesis] dry-run：不实际执行")
         return {"stage": "hypothesis", "ok": True, "dry_run": True}
 
-    def _judge(prompt: str, timeout: int = 90, max_tokens: int = 300) -> str:
+    def _judge(prompt: str, timeout: int = 90, max_tokens: int = _TB.JSON_TOKENS) -> str:
         return chat(cfg()["proposer_model"], prompt, timeout,
                     "只输出 JSON 对象，不要任何其他内容。", max_tokens=max_tokens)
 
@@ -3983,7 +3898,7 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
     # 于是 `timeout_budget.explore_note_s` 改了没有任何地方读它。
     _nt = int(c.get("explore_note_timeout") or 900)
 
-    def _chat(prompt: str, timeout: int = 0, max_tokens: int = 2400) -> str:
+    def _chat(prompt: str, timeout: int = 0, max_tokens: int = _TB.JSON_TOKENS) -> str:
         return chat(c["proposer_model"], prompt, timeout or _nt,
                     "只输出 JSON 对象，不要任何其他内容。", max_tokens=max_tokens)
 
@@ -4624,10 +4539,10 @@ def revert(attempt_id: str) -> int:
     if not rec:
         print(f"没有 attempt {attempt_id} 的落地记录")
         return 1
-    r = PEXEC.run(
-        ["git", "-C", str(STACK), "revert", "--no-edit", rec["commit"]],
-        capture_output=True, text=True,
-    )
+    # revert 要落新提交：身份显式给（硬化关全局配置，不靠用户 gitconfig）
+    r = _gitrun(
+        ["-c", "user.name=life", "-c", "user.email=life@local",
+         "revert", "--no-edit", rec["commit"]], cwd=STACK)
     if r.returncode != 0:
         print(f"回滚失败：{(r.stderr or r.stdout)[:200]}")
         return 1

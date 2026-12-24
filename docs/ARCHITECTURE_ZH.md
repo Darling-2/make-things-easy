@@ -183,17 +183,23 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（103 个，[A14] 会核对这张表）
+### 14.1 单测清单（148 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
 | `test_acceptance_strength.py` | 验收强度分级：分类器四态 + 检查者材料弱验收提示 + manifest/README |
 | `test_agent_drivers.py` | 驱动选择默认 cli、mailbox 派发/超时、http 两协议、可移植执行、沙箱策略、会话分发落转录 |
 | `test_agent_gateway.py` | Agent HTTP 接口：鉴权、提交、拓扑、转录、未知路由 JSON |
+| `test_v682_closure.py` | v6.82 闭环：scripts 预算单一源、console 身份不可冒充、冻结路径第二梯队、digest 旋钮删除、dashboard op 全入口、token 用量接缝结算 |
+| `test_v683_batch.py` | v6.83 批次：promotion 接线默认开有界、计数器持久化重启不清零、quad_runner 拆分同一性 |
+| `test_config_paths.py` | 配置路径唯一推导：ROOT/HOME 优先级、drivers/execution/limits/supply/session/frozen 同树、重绑优先、~ 展开 |
 | `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
 | `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |
 | `test_autonomy.py` | 自主探索驱动器：该跑时真跑、不该跑时真停 |
 | `test_autonomy_roles.py` | 自主双角色：探索者向外研究管线、管理者向内指标提议、去重与降级 |
+| `test_calibration_evolution.py` | 校准真学习：显著性/成本闸/指纹全历史去重/调后评估自动回滚 |
+| `test_evolution.py` | 进化账本：提案生命周期/评分选择/reject 负知识/冻结需人批/对账幂等 |
+| `test_explorer_evolution.py` | 探索者深挖与研究记忆、确定性判定信号、管理者趋势提案 |
 | `test_b1_negative.py` | B1 独立负向：攻击契约与黑板 |
 | `test_backup_snapshot.py` | state.db 在线快照可打开 |
 | `test_blackboard.py` | 黑板：零模型、真 kill-9 崩溃矩阵 |
@@ -201,6 +207,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_cancel_queue.py` | cancel-subtree 持久队列 |
 | `test_checker_readonly.py` | 检查者复核会话只读且换人仍只读 |
 | `test_child_context_budget.py` | 子交付上下文硬预算 |
+| `test_cockpit.py` | 任务驾驶舱投影/决策卡/人话控制/错误契约/上手体检 |
 | `test_console_api.py` | 控制台数据层每个数字来自账本 |
 | `test_dashboard_bind.py` | 控制台默认回环、非回环必须配置令牌、`--once` 不启动端口 |
 | `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |
@@ -245,6 +252,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v679_closure.py` | 探索者模型 analyzer 降级防伪造、MCP 工具注入审计、校准有界调阈回滚、install opt-in/config validate |
 | `test_v680_human.py` | needs-human 编号动作 resolve/snooze/retry、隔离一键恢复幂等、人工审计账 |
 | `test_v680_obslog.py` | 结构化 JSON 日志脱敏/级别、进程内计数器与 Prometheus 导出、接线事件 |
+| `test_v683_portability.py` | per-Unit CLI 混用真接线（manifest/零配置发现/fallback 降级）、网关带鉴权 probe、bootstrap 不覆盖、MCP env 隔离、ApiAgent 参数协商 |
 | `test_mcp_client.py` | MCP stdio JSON-RPC client（initialize/list/call/超时/结构化错误） |
 | `test_checker_independence.py` | checker 独立家族默认要求/单家族降级阈值/evidence 降级 |
 | `test_v677_enterprise.py` | v6.77 终态结构锁/坏Unit隔离/状态校验 |
@@ -257,6 +265,11 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v268_strategy.py` | v6.68 attempt 策略阶梯、capture 敏感路径拒绝、bench command adapter |
 | `test_v267_envelope.py` | v6.67 子树预算配额/软降级、macro budget_share、规划证据包边界 |
 | `test_hardening_v266.py` | v6.66 安全/能力硬化：verify 沙箱 env/.git、冻结 fail-closed、委派 signals/写集前缀、typed port、checker confidence、attempt ledger、Quad/single 基准骨架 |
+| `test_holdout_panel.py` | 生成式 holdout 隔离/降级与双裁判 panel 按需触发 |
+| `test_reconciliation_partial.py` | 预测 vs 实际对账（去重/不双计/n<20 不调权重）与 partial_delivery 结构化降级（无处置硬拦、degraded 标注） |
+| `test_surgery_wiring.py` | 树手术 store 执行（rebalance/prune journal+CAS+幂等、自动调剂防重复）与第二候选生成（透镜/评分/成本封顶/防重烧） |
+| `test_tree_surgery_scoring.py` | 树手术纯函数（rebalance 守恒/终态冻结、真 prune 不伤兄弟、份额失衡）与多候选计划评分（硬问题淘汰、接地防刷分） |
+| `test_capability_ceiling.py` | 能力上限线：计量缝未知不免费、接地信号压自报、份额真分配、校准词表/成本护栏、bench 预算执法与 claim 门槛、S1 基线臂与 passed 主指标 |
 | `test_quad_delegation.py` | 自适应委派经济学、动态单子节点委派与父级恢复、探索后 replan、typed spec/handoff、预算预留、失败子隔离/替代重试、验绿才合入 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
@@ -278,8 +291,40 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_slots.py` | role_caps 槽位 |
 | `test_store_handoff.py` | 交接包存储层 |
 | `test_supply.py` | 模型供给自优化 |
+| `test_swarm_drivers.py` | Orca 可选 driver 契约（假 CLI）+ scripted 脚本驱动 |
+| `test_swarm_guardrails_flows.py` | guardrails tripwire/fail-closed + 通信权限矩阵/群地址 |
+| `test_swarm_panel_json.py` | JSON 抽取收敛回归 + checker 面板三拓扑 + Agents SDK driver 映射 |
+| `test_swarm_ast_executor.py` | AST 白名单执行器 vendoring（非安全边界、opt-in 闸） |
+| `test_swarm_session_card.py` | Session 四方法协议+完整性 + A2A agent card 投影 |
+| `test_swarm_wiring.py` | flows 接 queue / guardrails 接 session 的开关与负向 |
+| `test_swarm_handoff_filter.py` | handoff 类型化载荷/双 ID 恰好一次/上下文裁剪留痕 |
+| `test_swarm_panel_wiring.py` | checker 面板开关/预算/家族排除/账本留痕 |
+| `test_swarm_serde_schema.py` | serde 类型白名单 + schema 子集扩展 + 配置 schema 路径 |
+| `test_swarm_handoff_wiring.py` | handoff payload 投影/父级裁剪开关/Orca 去重 |
+| `test_swarm_session_card_wiring.py` | agent-card well-known 路由 + session_items 驱动包装 |
+| `test_swarm_decision_gate.py` | decision gate 阻塞-裁决/escalation 分级/超时策略 |
+| `test_swarm_otel_pipeline.py` | OTel 可选真管线/span 五类映射/降级 |
+| `test_swarm_triggers.py` | 多触发源归一化/幂等/签名 fail-closed |
+| `test_swarm_decision_gate_wiring.py` | gate 接 quad_runner 安全点/Orca escalation 建 gate |
+| `test_swarm_otel_topology.py` | OTel 关闭导出 hook + 拓扑投影往返 |
+| `test_swarm_triggers_wiring.py` | webhook 路由/巡检泵/定时文件派发 |
+| `test_swarm_console_views.py` | 控制台 swarm 只读投影（拓扑/gate/分歧/触发源） |
+| `test_swarm_cron.py` | 五字段 cron 求值器 + pump cron 派发 |
+| `test_swarm_panel_f1.py` | F1 面板双路径 + 预算信封记账 |
+| `test_swarm_input_guardrail.py` | CLI input 预筛 + report_failure 脱敏 |
+| `test_swarm_serde_store.py` | store 三面 typed 迁移/坏账 fail-closed |
+| `test_swarm_session_replay.py` | session 回放 opt-in/额度裁剪/预筛留痕 |
+| `test_swarm_ast_fallback.py` | AST 降级层双键 opt-in/required 永不降级 |
+| `test_swarm_policy_redact.py` | policy.fail 落账脱敏全覆盖 |
+| `test_swarm_serde_store2.py` | store 剩余五面 typed 迁移 |
+| `test_swarm_orca_approve.py` | Orca approve/deny/reply 回推（默认关） |
+| `test_swarm_serde_outbox.py` | 审批包队列 typed 迁移/坏包隔离 |
+| `test_swarm_otel_console.py` | OTel hook 注册 dashboard 关闭路径 |
+| `test_swarm_token_count.py` | tokenizer 可选适配/字符当量口径 |
+| `test_swarm_legacy_ledger.py` | 历史账本旧形状兼容/坏账隔离 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
+| `test_token_budget.py` | token 预算单一事实源、EMPTY/TRUNCATED 区分、有界升/降档重试、驱动空响应不伪装 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |
 | `test_topic_tag_callback.py` | TopicTag 回执字段往返 |
 | `test_task_brief_delivery.py` | 任务书确定性构建/落盘幂等、交付标准评分卡（sha 篡改/缺节/未评估）、F1 确定性打回不烧模型、结果卡与交付包、CLI brief/result |

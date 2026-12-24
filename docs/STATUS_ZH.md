@@ -1,9 +1,12 @@
 # 系统现状（STATUS）
 
-> 快照日期：2026-12-21。基于当前代码核实，不抄旧文档。
-> 分支状态：`main` = v6.80.1（PR #3 已合并，merge commit `a9ae742`；其上叠加
-> v6.80.1 修复批次：驱动配置路径、规划/闸门 token 预算、五要素字段保留、
-> API agent 空回复重试与 Windows 命令护栏、控制台待人工动作接线）。
+> 快照日期：2026-12-22。基于当前代码核实，不抄旧文档。
+> 分支状态：`main` = v6.80.1（`bfa1b38`）；当前分支
+> `integrate/seven-lines` = v6.84.0，七线整合完成（#8 一致性 →
+> #10 能力上限 → #6 可移植 → #9 swarm 复用 → #7 自进化 →
+> #4 产品 UX → #5 可靠性/安全 `cc5aa60`，三平台 CI 绿后合入）。
+> 本地整合分支，未 push、未合并 main，
+> 等用户最终批准。整合裁决见 CHANGELOG [6.84.0]。
 
 ## 1. 定位
 
@@ -18,8 +21,8 @@
 - 便携插件形态：任意设备、任意 agent/API、每 Unit 可混用不同 agent
   （一个 Unit 用 Claude、另一个用 Codex），协议优先于 SDK，不锁厂商。
 - 运行期零第三方依赖：Python ≥3.10 标准库 only（`pyproject.toml`
-  `dependencies = []`）。`src/` 175 个 Python 文件、约 6.7 万行；
-  `scripts/` 105 个脚本；`bin/agent-stack` 约 1990 行 bash 入口。
+  `dependencies = []`）。`src/` 216 个 Python 文件、约 9.1 万行；
+  `scripts/` 106 个条目；`bin/agent-stack` 约 1990 行 bash 入口。
 
 三条不变量：
 
@@ -137,6 +140,18 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   相乘下沉，85% 软上限禁新委派并压并行、保留 15% 整合/终审；
   token/wall **硬预算闸**：同锁预留结算，并行预留超限整单拒绝
   fail-closed，六个派发点 try/finally 结算。
+- token 预算单一事实源（`core/token_budget.py`，`b30759e`+`2f19802`）：
+  按角色分档（探活/文本/JSON/裁判/规划/交接/管理者/API agent 等），
+  推理模型 reasoning 计入 `max_tokens` 的口径全仓统一；空回复/截断
+  （EMPTY/TRUNCATED 标记）有界升档重试一次、上游以输出上限拒收时
+  有界降档一次，截断不把健康模型打进冷却。src 与 scripts 均无裸
+  `max_tokens` 数值（`test_v682_closure` 扫描锁死）；无消费点的
+  limits digest 旋钮已删，不留会撒谎的开关。
+- 用量接缝（`2f19802`）：网关每次真发 HTTP 的 usage 经 contextvar
+  收集器（`gateways/model/attempts.py::collect_usage`）回流 Quad
+  派发结算——LLM/checker/交接摘要的真实 tokens 入硬预算账（此前
+  记 0）；上游不回报 usage 的尝试计 `usage_known=False`，实际值
+  标注为下界不冒充完整。CLI 会话用量仍走会话账（见 §8.3）。
 - 校准有界自动调阈（`flow/calibration.py`）：样本门槛（solo/split
   各 ≥20）、信号阈、单步+绝对区间双封顶、留痕、可回滚；委派与调度
   真读校准值。真实账本积累前基本不触发（门槛保护）。
@@ -156,7 +171,12 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   （`127.0.0.1:4000`）、ollama、openrouter，只认 OpenAI 兼容协议、
   不存密钥；MCP stdio JSON-RPC client（`gateways/mcp.py`）+ 工具面
   注入（`gateways/mcp_tools.py`，调用经控制面审计）。
-- 仍显重：`scripts/` 105 个脚本（引用分析确认零真死脚本，4 个无接线
+- 字段保真（`b30759e`）：契约未知字段保留在 `_extra` 并由
+  `to_dict()` 写回（新版数据被旧版读—改—写不丢字段），已知字段
+  覆盖同名 extra 不可冒充；spec 的 `name/shape`（校准分组键）、
+  port 的 `description`/顶层 schema、Event 扁平+嵌套 payload
+  并存保留，文本字段列表逐项拼接不再塞 Python repr。
+- 仍显重：`scripts/` 106 个条目（引用分析确认零真死脚本，4 个无接线
   可疑项待决策）；`bin/agent-stack` 仍是约 1990 行 bash；
   dashboard 三页已统一入口但仍是三个大 HTML。
 
@@ -171,6 +191,11 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 - 冻结区（`config/frozen.json`）自治环不得自动落地；冻结清单损坏
   fail-closed、大小写不敏感。Gateway 有 Host/Origin/Sec-Fetch/
   Content-Type 校验防回环 CSRF；治理 approve 缺省 False。
+- 审计身份不可冒充（`2f19802`）：控制台动作的 `who` 只由服务端
+  调用方给，请求体自报的 author/who/origin/submitted_by 一律忽略，
+  submit 的 origin 固定 human；outbox 审批落 `who`。旧
+  nh_resolve/nh_snooze 别名与无 dashboard 入口的死 op 已删，
+  未决议升级（escalations）进控制台决议面。
 - 人工干预闭环（`flow/human_actions.py`）：needs-human 带稳定编号的
   一键动作 resolve/snooze/retry/recover，隔离区一键恢复不用内部
   参数，全部动作（含失败）审计落账，控制台与 CLI 同源；不可映射
@@ -180,19 +205,47 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 
 - 沙箱**全路径默认拒绝最小可见**（`runtime/sandbox.py`）：verify、
   非 strict、strict Quad agent 会话、overlay 会话
-  （`wrap_overlay_session`，life/manager/topic，v6.81 分支）、
-  ApiAgent shell 全部 tmpfs 根 + 系统必需路径 + Python 前缀 +
-  工具链闭包（argv[0] 目录/符号链接目标/venv 根/shebang 解释器）+
-  显式点名只读路径；宿主 secret 路径不存在而非遮罩；降级一律
-  note + obslog 事件，绝不静默回退全盘。默认断网（netns 探针，
-  不可用显式警告，`AGENT_STACK_REQUIRE_NETNS=1` 时拒绝）。
-- exec 资源限额（输出上限、POSIX rlimits）；ApiAgent 命令拒绝清单 +
-  沙箱包裹；transcript 落盘脱敏；capture 拒绝敏感路径且副本 0600。
-- 状态可靠性：原子写（临时文件→fsync→replace→目录刷盘）、CAS、
-  文件锁、事件账加锁、attempt 账本跨进程锁；outbox 回执幂等/退避。
+  （`wrap_overlay_session`，life/manager/topic）、ApiAgent shell、
+  MCP server 全部 tmpfs 根 + 系统必需路径 + Python 前缀 +
+  工具链闭包 + 显式点名路径；宿主 secret 路径不存在而非遮罩。
+  **env 同样默认拒绝**：所有包裹 `--clearenv` + 安全白名单 +
+  调用方显式声明清单（只带模型出口密钥），宿主密钥不进沙箱；
+  命名路径 canonicalize，symlink→根/HOME 本身/密钥分区拒绝。
+  降级 fail-closed：ApiAgent/MCP 无沙箱默认拒绝执行，运维 opt-in
+  才裸跑并落事件，绝不静默回退全盘。详见
+  [RELIABILITY_SECURITY_ZH.md](RELIABILITY_SECURITY_ZH.md)。
+- exec 资源硬限额（流式截断、timeout 必正、rlimit 可见、
+  `RLIMIT_CORE=0`、进程身份校验）；ApiAgent 文件工具拒 `.git/` 与
+  敏感名；transcript 脱敏单点化（JSON 形/JWT/DSN/Cookie 全补）、
+  capture 包含性 fail-closed、0600/0700。
+- 状态可靠性：原子写、CAS、文件锁；坏账抛 `CorruptStoreError`
+  + 隔离副本绝不静默覆盖；审批单向状态机 + 过期 + `decided_by`；
+  intake 原子受理（候选锁 + journal 崩溃续完 + 幂等键，外部入口
+  同锁同 journal 同磁盘闸）；预算预留租约（id/owner/TTL 回收、
+  幂等结算、实际 usage 入账、全局日账熔断）；哈希链审计先行
+  落账；宿主 git 全仓硬化（`ports/gitcmd.py`）。
+- 无人值守：进度心跳判停滞死锁、磁盘水位闸 + `DISK-LOW` 旗
+  （autonomy 读旗暂停新活）、账本轮转。
 - 首次使用闭环：submit 输出推进路径，后端缺失明确报错不伪造
   running；`config validate/show` 逐条点名坏配置，密钥只报有无；
   路径全部由文件位置推导，无硬编码 `~/agent-stack`。
+- 路径单一事实源（`b30759e`+`2f19802`+本批）：仓库根优先级
+  `AGENT_STACK_ROOT` > 源码树 > `<home>/agent-stack`，
+  `AGENT_STACK_HOME` 只管个人目录不单独决定仓库根（旧 config.py
+  分叉已删）；`runtime/paths.py` 提供 config/hermes/topics/life
+  唯一推导，config.py 与 limits.py 的路径常量改调用时求值
+  （模块 `__getattr__`，显式重绑优先），liveness、usage 账本
+  STORE、activity、outbox 等 import 冻结路径同批动态化。
+  scripts 层裸 `Path.home()`（不认 `AGENT_STACK_HOME`、隔离时
+  读写真 `~/life`/`~/.hermes`/`~/topics`）本批收尾：31 个
+  `HOME = Path.home()` 与 agent-bridge/dashboard/bootstrap-check/
+  eval_baseline/freeze_benchmark/legacy-drain/messaging-platform/
+  patch-rsi/programmatic_profile_compression/wake 等散点统一走
+  `runtime.paths` 或同口径 env 表达式，2 个零引用死常量删除；
+  `test_v682_closure` [G] AST 扫描锁死（豁免 eval_paper/
+  react_baseline/self_evolve/daily_digest 四个由各自批次负责的
+  文件）。src 内仍有散点裸 `Path.home()`（见 §8.4），未宣称全仓清零。
+  坏配置抛 `ConfigError` 不静默回落。
 
 ### 4.6 结构化 / 自进化
 
@@ -225,7 +278,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 | 6.78 | 删旧 + 协议复用 | 删 omniroute/legacy 引擎/pipeline、OTel 导出、MCP client、checker 独立、沙箱默认拒绝、硬预算闸、Q1 臂、首次闭环 |
 | 6.79 | 双角色/工具面/校准 | 探索者向外+管理者向内、模型 analyzer、MCP 工具注入审计、校准自动调阈、产品面 opt-in |
 | 6.80 | 人工闭环/观测/strict 沙箱 | needs-human 一键动作、结构化日志/指标、strict 默认拒绝；PR #2 合并 main |
-| 6.81（分支） | overlay/ApiAgent 沙箱 | overlay 会话与 ApiAgent shell 默认拒绝、dashboard 入口统一删死代码；PR #3 待合并 |
+| 6.81 | overlay/ApiAgent 沙箱 | overlay 会话与 ApiAgent shell 默认拒绝、dashboard 入口统一删死代码；PR #3 已合并 main（`a9ae742`） |
+| 6.82（分支，未发版） | 单一事实源/用量接缝 | 配置路径+token 预算+字段保真收口（`b30759e`）；scripts 预算、审计身份不可冒充、动态路径第二梯队、网关 usage→Quad 结算（`2f19802`）；scripts 裸 `Path.home()` 收尾（工作区） |
 
 细节见 [CHANGELOG.md](../CHANGELOG.md) 与
 [PR2_SUMMARY_ZH.md](PR2_SUMMARY_ZH.md)。
@@ -256,7 +310,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` 103 个 `test_*.py`（与磁盘一致，
+- 测试清单：`tests/unit/` 148 个 `test_*.py` + `tests/` 75 个
+  顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 40/40 架构检查。
 - 静态闸门：`scripts/lint.py`、`scripts/docscheck.py`、
@@ -264,7 +319,9 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 - CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS，
   Python 3.12）跑全量回归 + 静态闸门。PR #2 合并前 head 的 CI
   run 50522224724 全绿后合并；PR #3 head 的 CI run 50635521846
-  全绿（2026-12-20 核实）。
+  全绿（2026-12-20 核实）。可靠性线 PR #5 head `cc5aa60`
+  三平台 CI 全绿后合入本整合分支；整合结果本地未 push、
+  CI 未跑，不宣称绿，以推送后三平台 check 为准。
 - 本地 VM 全量套件有已知环境基线失败（bwrap proc 挂载不允许、
   git wrapper 剥 `core.autocrlf`、`~/.ssh` 存在假设等），本地不宣称
   全绿，以 CI 三平台为准。
@@ -283,26 +340,37 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
    设备端到端验证；strict/overlay 沙箱下真实 Hermes 会话未真机跑过
    （证据为 argv 断言 + 等价手工 bwrap + CI 边界测试；overlay 真实
    执行需 bwrap ≥0.10 复跑）。
-3. **LLM token 用量接缝缺失**：硬预算闸与基准的 token 数在真实
-   模型路径上还不完整；被杀进程的预留需人工清理。
+3. **token 用量接缝部分闭合、未实机验证**：网关 HTTP 路径
+   usage 已回流 Quad 硬预算结算（§4.2），无 usage 按预留估算
+   入账绝不记 0 并标 `usage_known=False`，预留租约自动回收；
+   但 CLI agent 会话用量仍靠会话账事后归集，真实模型/checker
+   usage 字段形状与估算精度未实机证明，被杀进程预留靠 TTL 回收。
 4. **产品面半成品**：bash CLI 未换 Python；dashboard 三个大 HTML
-   未收敛为一；配置仍 16 个文件；生成模型数据（model-rank 等）
+   未收敛为一；配置仍 16 个 JSON 文件；生成模型数据（model-rank 等）
    仍在 git 内；4 个无接线脚本待决策；
    `entrypoint-check.py` 扫不存在的 `deploy/`，systemd 交叉校验无效。
+   路径残留：scripts 豁免四文件（§4.5）与 src 散点裸
+   `Path.home()`（mailbox 默认根、manager 报告、diagnostics、
+   console 账本路径、discovery SOUL、sandbox pydeps、
+   ports event/state 默认实例 import 冻结等）仍不认
+   `AGENT_STACK_HOME`，隔离/多实例下会串到真家目录——下一差距。
 5. **CI 覆盖面**：workflow 仍是旧版（仅 Python 3.12；改进版因
    集成缺 workflow 写权限未推上，需人工放置 patch）。
-6. **观测深度**：计数器进程内聚合、重启清零；OTel 是导出不是实时
-   管线；默认 WARNING 下 INFO 事件不可见。
+6. **观测深度**：事件已落持久化文件跨进程聚合、关键事件默认
+   可见、attempt 带时间戳 OTel 可算真实 start；但 OTel 仍是导出
+   不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
 7. **校准信号单一**：只有成功率差+返工率两路；真实数据积累前
    自动调阈基本不触发。
 
 ## 9. 下一步（按证据价值排序）
 
 1. 真实 agent 同预算 pilot：Q1 live adapter vs 单 agent 基线，
-   隐藏验收，先补 LLM token 用量接缝让预算/基准数字真实。
+   隐藏验收（网关 usage 接缝已就绪）；同时实机核对真实模型
+   usage 字段形状。
 2. magpie/LiteLLM 实机联调：本地起网关、probe 模型、一个 Unit
    经网关路由，留证据。
-3. 合并 PR #3 后发 v6.81（版本号、CHANGELOG、README 同步）。
+3. 本分支合并后发版（版本号、CHANGELOG、README 同步）并跑 CI
+   三平台核实；src 散点裸 `Path.home()` 按 §8.4 清单收尾。
 4. 产品面收敛：Python CLI 替代 bash、dashboard 收敛、配置
    合并/校验深化、生成数据出 git、无接线脚本决策。
 5. CI workflow 改进版人工放置（Python 3.10/3.11/3.12 矩阵、

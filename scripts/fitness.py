@@ -28,11 +28,12 @@ manual / infra / error 一律 0.0，且**不进排名**——它们不是"做得
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-HOME = Path.home()
+HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 LIFE = Path(HOME / "life")
 ARCHIVE = LIFE / "archive"
 FITNESS = LIFE / "fitness.jsonl"

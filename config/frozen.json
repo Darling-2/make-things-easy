@@ -39,6 +39,12 @@
     "scripts/agent-gateway.py",
     "scripts/agent-dashboard.py",
     "src/agent_stack/apps/console.py",
-    "src/agent_stack/ops/privacy.py"
+    "src/agent_stack/ops/privacy.py",
+    "scripts/priv-exec",
+    "scripts/action-exec.py",
+    "src/agent_stack/gateways/mcp*.py",
+    "scripts/life.py",
+    "scripts/manager.py",
+    "scripts/topic.py"
   ]
 }

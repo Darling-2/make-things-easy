@@ -39,7 +39,8 @@ class CaptureTests(unittest.TestCase):
             (root / ".env").write_text("SECRET=1")
             (root / "ok.txt").write_text("hello")
             captured, skipped = capture_files(
-                root / "topics", "t", "k", [str(root / ".env"), str(root / "ok.txt")])
+                root / "topics", "t", "k",
+                [str(root / ".env"), str(root / "ok.txt")], cwd=root)
             self.assertEqual([c["name"] for c in captured], ["ok.txt"])
             self.assertEqual(len(skipped), 1)
             self.assertIn("敏感", skipped[0]["why"])

@@ -57,6 +57,52 @@ class OtelExportTests(unittest.TestCase):
         self.assertIn("gen_ai.usage.input_tokens", keys)
 
 
+class OtelTimeAndParentTests(unittest.TestCase):
+    def test_attempt_span_real_times_and_stable_id(self):
+        row = {"unit_id": "u1", "parent_id": "root", "gate": "E1",
+               "model": "m", "wall_s": 3.5, "verify_ok": True,
+               "attempt_id": "att-1",
+               "ts_utc": "2026-12-21T10:00:10+00:00"}
+        a = otel_export.attempt_to_span(row, topic="t", index=0)
+        b = otel_export.attempt_to_span(row, topic="t", index=99)
+        self.assertEqual(a["span_id"], b["span_id"])  # 身份派生不靠行号
+        self.assertIsNotNone(a["start_time_unix_nano"])
+        self.assertEqual(
+            a["end_time_unix_nano"] - a["start_time_unix_nano"],
+            3_500_000_000)
+        payload = otel_export.otlp_payload([a])
+        span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        self.assertEqual(span["startTimeUnixNano"],
+                         str(a["start_time_unix_nano"]))
+        self.assertEqual(span["endTimeUnixNano"],
+                         str(a["end_time_unix_nano"]))
+        self.assertEqual(span["parentSpanId"], a["parent_span_id"])
+
+    def test_spans_from_topic_parent_not_dangling(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "attempts.jsonl").write_text(json.dumps({
+                "unit_id": "u1", "parent_id": "root", "gate": "E1",
+                "attempt_id": "att-1", "wall_s": 1.0, "verify_ok": True,
+                "ts_utc": "2026-12-21T10:00:10+00:00"}) + "\n",
+                encoding="utf-8")
+            events = root / "units" / "u1"
+            events.mkdir(parents=True)
+            (events / "events.jsonl").write_text(json.dumps(
+                {"event": "unit.step", "ts": "2026-12-21 10:00:09"}) + "\n",
+                encoding="utf-8")
+            spans = otel_export.spans_from_topic(root, topic="t")
+            ids = {sp["span_id"] for sp in spans}
+            for sp in spans:
+                if sp["parent_span_id"]:
+                    self.assertIn(sp["parent_span_id"], ids)  # 不悬空
+            unit = [sp for sp in spans
+                    if sp["attributes"].get("agent_stack.unit_container")
+                    and sp["attributes"]["agent_stack.unit_id"] == "u1"]
+            self.assertEqual(len(unit), 1)
+            self.assertIsNotNone(unit[0]["start_time_unix_nano"])
+
+
 class DiscoveryWiringTests(unittest.TestCase):
     def test_report_discovers_agents_and_probes_gateways(self):
         def fake_which(cmd):

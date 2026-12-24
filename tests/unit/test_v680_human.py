@@ -354,5 +354,68 @@ class HumanActionsTest(unittest.TestCase):
                     os.environ[k] = v
 
 
+    # [J] 控制台 recover 与旧 sig 别名单轨：都走 human_actions+审计
+    def test_j_console_recover_alias_and_topic_retry(self):
+        from agent_stack.apps import console as CON
+        old = {k: os.environ.get(k)
+               for k in ("AGENT_STACK_LIFE_DIR", "AGENT_STACK_TOPICS")}
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(self.life)
+        os.environ["AGENT_STACK_TOPICS"] = str(self.store.root)
+        try:
+            self._topic("stuck-quad")
+            r = CON.action({"action": "nh_do", "op": "recover",
+                            "id": "stuck-quad"}, who="web")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(self.store.load("stuck-quad").phase, "running")
+            # sig 作 nh_do id：审计留痕、重复 already；旧 sig 别名
+            # 保留兼容且同走 human_actions 审计链（非绕账直改）
+            self._write([{"sig": "d" * 12, "problem": "旧客户端"}])
+            r2 = CON.action({"action": "nh_do", "op": "resolve",
+                             "id": "d" * 12, "note": "ok"}, who="web")
+            self.assertTrue(r2["ok"], r2)
+            r3 = CON.action({"action": "nh_do", "op": "resolve",
+                             "id": "d" * 12}, who="web")
+            alias = CON.action(
+                {"action": "nh_resolve", "sig": "d" * 12}, who="web")
+            self.assertTrue(alias["ok"], alias)
+            self.assertEqual(alias.get("result"), "already", alias)
+            self.assertEqual(r3.get("result"), "already", r3)
+            # nh_snooze 别名同样可用且审计 actor 为服务端身份
+            self._write([{"sig": "e" * 12, "problem": "旧客户端挂起"}])
+            alias2 = CON.action(
+                {"action": "nh_snooze", "sig": "e" * 12, "hours": 24},
+                who="web")
+            self.assertTrue(alias2["ok"], alias2)
+            self.assertEqual(alias2.get("what"), "snoozed", alias2)
+            self.assertEqual(CON._needs_human()["count"], 0)
+            self.assertTrue(any(x.get("action") == "resolve"
+                                and x.get("who") == "dashboard-token"
+                                for x in self._audit_rows()))
+            self.assertTrue(any(x.get("action") == "snooze"
+                                and x.get("who") == "dashboard-token"
+                                for x in self._audit_rows()))
+            # 隔离放回走 nh_do recover（console retry op 已删：与
+            # recover 重复且非隔离恒拒绝，是死 API）
+            self._topic("stuck-again")
+            self.assertFalse(CON.action(
+                {"action": "retry", "topic": "stuck-again"},
+                who="web")["ok"])
+            r4 = CON.action({"action": "nh_do", "op": "recover",
+                             "id": "stuck-again"}, who="web")
+            self.assertTrue(r4["ok"], r4)
+            self.assertEqual(self.store.load("stuck-again").phase,
+                             "running")
+            # 非 dict 账本行不拖垮 _needs_human
+            with self.ledger.open("a", encoding="utf-8") as fh:
+                fh.write('["not", "a", "dict"]\n')
+            self.assertEqual(CON._needs_human()["count"], 0)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()

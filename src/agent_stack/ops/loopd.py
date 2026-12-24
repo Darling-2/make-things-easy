@@ -28,6 +28,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -101,12 +102,23 @@ def tick_interval(knob: str = "flow.tick_s", env: str = "FLOW_TICK_S",
 
 
 class Beat:
-    """心跳：由**后台线程**持续写，不是主循环到点才写。
+    """心跳：后台线程持续写"进程活着"，主循环推进 `progress` 证明"在干活"。
 
-    语义是"这个进程还活着"，不是"主循环走到了某个检查点"。只在循环开头和
-    sleep 里写的话，一个跑 40 分钟的会话期间心跳一直是旧的，supervisor 的
-    "心跳龄超阈值 → SIGTERM"就会误杀正在正常干活的进程（v2 踩过，见
-    `scripts/conductor.py` 里那段说明）。
+    两条信号分开，是审计确认的死角：只有后台线程心跳时，主循环死锁
+    （如卡在无超时 flock）心跳照样新鲜，supervisor 永不判卡死。
+    现在心跳文件同时带：
+
+    - `ts`/`mono`：后台线程每次写盘的墙钟+单调钟（进程/线程活着）；
+    - `progress`/`progress_mono`/`progress_at`：主循环进度计数与它
+      最后变化的单调钟+墙钟。`set()` 报告 stage/note 变化、或显式
+      `beat(progress)`/`progress()` 才推进；后台线程只转写不推进。
+    - `boot_id`：本次进程实例 id，supervisor 靠它区分"重启后计数
+      归零"与"同一进程计数停滞"。
+
+    单调钟同机跨进程可比（CLOCK_MONOTONIC），supervisor 用
+    `now_mono - progress_mono` 判停滞，墙钟跳变（NTP/手动改时）
+    不再误杀或永不判死。长会话期间 progress 不动是常态，停滞阈值
+    与旧心跳阈值同档（supervisor STUCK_S），不比旧判据更激进。
     """
 
     def __init__(self, path: Path | str | None = None, every: int = BEAT_EVERY,
@@ -116,20 +128,68 @@ class Beat:
         self.loop = loop or EN.resolve()["engine"]
         self._stage = "start"
         self._note = ""
+        self._progress = 0
+        self._progress_mono = time.monotonic()
+        self._progress_at = time.time()
+        self.boot_id = uuid.uuid4().hex[:16]
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._th: threading.Thread | None = None
 
-    def set(self, stage: str, note: str = "") -> None:
-        """报告"我现在在做什么"。真正的写盘由后台线程做，所以这里不碰磁盘。"""
-        self._stage = str(stage or "")
-        self._note = str(note or "")[:200]
+    def _advance_locked(self, value: int | None) -> int:
+        new = self._progress + 1 if value is None else int(value)
+        if new != self._progress:
+            self._progress = new
+            self._progress_mono = time.monotonic()
+            self._progress_at = time.time()
+        return self._progress
+
+    def beat(self, progress: int | None = None) -> int:
+        """主循环报进度：`beat(n)` 设计数，`beat()` 自增一格。
+
+        这是给主循环的显式口径（每轮/每步调用）；不调用的旧调用方
+        靠 `set()` 的 stage/note 变化推进，语义等价于"主循环走到了
+        下一个报告点"。后台线程永远不调用它——它推进就等于伪造进展。
+        """
+        with self._lock:
+            return self._advance_locked(progress)
+
+    def progress(self, value: int | None = None) -> int:
+        """同 `beat()`：传值设计数，不传自增。返回当前计数。"""
+        return self.beat(value)
+
+    def set(self, stage: str, note: str = "",
+            progress: int | None = None) -> None:
+        """报告"我现在在做什么"。真正的写盘由后台线程做，所以这里不碰磁盘。
+
+        stage/note 变化 = 主循环走到了新报告点，自动推进 progress；
+        同 stage 同 note 重复 set（如急停等待每轮报同一句）不推进——
+        那正是"活着但没进展"，由 supervisor 按 stage 豁免急停、
+        按停滞判死锁，两件事分开判。
+        """
+        stage = str(stage or "")
+        note = str(note or "")[:200]
+        with self._lock:
+            changed = (stage, note) != (self._stage, self._note)
+            self._stage = stage
+            self._note = note
+            if progress is not None:
+                self._advance_locked(progress)
+            elif changed:
+                self._advance_locked(None)
 
     def write(self) -> bool:
         """写一次。失败绝不抛——心跳写不下不该让推进器停。"""
-        try:
-            return PSTATE.JsonState(self.path.parent).write(self.path.name, {
+        with self._lock:
+            body = {
                 "ts": time.time(), "at": _now(), "pid": os.getpid(),
-                "loop": self.loop, "stage": self._stage, "note": self._note})
+                "loop": self.loop, "stage": self._stage, "note": self._note,
+                "mono": time.monotonic(), "boot_id": self.boot_id,
+                "progress": self._progress,
+                "progress_mono": self._progress_mono,
+                "progress_at": self._progress_at}
+        try:
+            return PSTATE.JsonState(self.path.parent).write(self.path.name, body)
         except Exception:  # noqa: BLE001（心跳写不下返回 False，由调用方处置）
             return False
 

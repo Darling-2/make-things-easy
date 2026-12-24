@@ -35,9 +35,21 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ... import config
 from ...ports import JsonState
+from ...core import token_budget as _TB
 from ...ports import filelock as FILELOCK
 
-STORE = JsonState(config.HERMES / "state" / "llm")
+# STORE 不在 import 时冻结（config.HERMES 旧版 import 定死，隔离
+# 环境账本会写进真 ~/.hermes）：ports.store_resolver 调用时按当前
+# HERMES 解析，同路径同一实例，显式赋值 STORE 优先。
+from ...ports.state import store_resolver as _store_resolver
+
+_store = _store_resolver(lambda: config.HERMES / "state" / "llm", globals())
+
+
+def __getattr__(name: str):
+    if name == "STORE":
+        return _store()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 SNAPSHOT = "health.json"
 LOCK = "health.lock"
 
@@ -93,7 +105,7 @@ def load(force: bool = False) -> dict:
     now = time.time()
     if not force and _CACHE and now - _CACHE[0] < _CACHE_TTL:
         return _CACHE[1]
-    d = STORE.read(SNAPSHOT, {}) or {}
+    d = _store().read(SNAPSHOT, {}) or {}
     if not isinstance(d, dict):
         d = {}
     d.setdefault("results", {})
@@ -156,7 +168,8 @@ def probe_one(model: str, timeout: int = 25, provider: str = "") -> dict:
 
     t0 = time.monotonic()
     try:
-        out = gateway().chat(model, PROBE_PROMPT, max_tokens=4, timeout=timeout,
+        out = gateway().chat(model, PROBE_PROMPT, max_tokens=_TB.PROBE_TOKENS,
+                             timeout=timeout,
                              allow_empty=True, agent="health", kind="probe",
                              probe=True, provider=provider)
     except Exception as exc:  # noqa: BLE001  # 一个模型探挂不能带走整批
@@ -226,7 +239,7 @@ def _merge(results: dict) -> dict:
         k = str(r.get("state") or BUSY)
         counts[k] = counts.get(k, 0) + 1
     d["counts"] = counts
-    STORE.write(SNAPSHOT, d)
+    _store().write(SNAPSHOT, d)
     global _CACHE
     _CACHE = None
     return d
@@ -296,7 +309,7 @@ def _acquire() -> "object | None":
     把按需探活整个打断。
     """
     try:
-        f = open(STORE.path(LOCK), "w")
+        f = open(_store().path(LOCK), "w")
     except OSError:
         return None
     try:
@@ -327,7 +340,7 @@ def ensure(max_age_s: float = DEFAULT_TTL, *, limit: int = 12,
     每个最多等 `timeout` 秒，拿不到锁立刻返回。因为它可能被 `catalog.status()`
     这种"人正在等结果"的路径调用，不能让它卡住。
 
-    真正的"定期全量"靠 `--watch` 常驻或 cron（见 docs/MODEL-ROUTING.md §2）。
+    真正的"定期全量"靠本模块 `--watch` 常驻或 cron（入口见 main）。
     """
     todo = stale(max_age_s)
     if not todo:

@@ -23,13 +23,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 
 from . import (allocator, gateway as _gw, policy, providers,
                   router as _rt, usage)
 from .gateway import Gateway
+from ...core import token_budget as _TB
 from .attempts import bounded, current
 
 ERR = _gw.ERR
@@ -174,7 +174,7 @@ def _is_down(out: str) -> bool:
     # `complete()` 走 `break` —— **一次都不换模型**就整轮放弃，而且不设冷却。
     # 而 models.json 的 `_busy_note` 明确记着 deepseek-v4.1-flash 就返回
     # HTML 垃圾、且故意留在链里，所以这条路是热路径，不是理论边界。
-    if "BAD_BODY" in out or "EMPTY" in out:
+    if "BAD_BODY" in out or "EMPTY" in out or "TRUNCATED" in out:
         return True
     m = re.search(r"HTTP (\d{3})", out)
     if not m:
@@ -202,18 +202,58 @@ def _wait_if_all_cooling(cap: float = 45.0) -> bool:
     return False
 
 
+def _chat_with_budget(model: str, prompt: str, system: str,
+                      max_tokens: int, timeout: int, *, agent: str,
+                      kind: str, provider: str = "") -> str:
+    """一次补全 + 预算自适应重试（有界，至多 3 次 HTTP 尝试）。
+
+    空内容/截断（EMPTY/TRUNCATED）多半是 reasoning 烧完 max_tokens：
+    同预算换候选只会把一圈健康模型逐个打进冷却，先对**同一个模型**
+    升档重试一次（core.token_budget.escalate，封顶）。反过来上游以
+    max_tokens 超过模型输出上限拒收（HTTP 400）时降档重试一次。
+    其余错误原样返回，轮转/冷却语义归调用方。尝试总预算（attempts
+    .Budget）仍在 gateway 出口处封顶，这里不会突破它。
+    """
+    cur = max(1, int(max_tokens or _TB.TEXT_TOKENS))
+    out = ""
+    for _try in range(3):
+        out = _gw.gateway().chat(model, prompt, system, cur, timeout,
+                                 agent=agent, kind=kind, provider=provider)
+        if out.startswith((_gw.EMPTY_MARK, _gw.TRUNCATED_MARK)):
+            nxt = _TB.escalate(cur)
+            if nxt > cur:
+                cur = nxt
+                continue
+            return out
+        if _TB.is_token_limit_error(out):
+            nxt = _TB.shrink(cur)
+            if nxt < cur:
+                cur = nxt
+                continue
+            return out
+        return out
+    return out
+
+
+def _fail_unless_truncated(model: str, provider: str, out: str) -> None:
+    """上报失败设冷却——截断除外：那是预算问题，不是模型故障。"""
+    if not out.startswith(_gw.TRUNCATED_MARK):
+        policy.fail(model, provider, out)
+
+
 # ── 单次补全 ─────────────────────────────────────────────────
 @bounded
 def complete(prompt: str, *, kind: str = "chat", model: str = "",
-             system: str = "", max_tokens: int = 2000,
+             system: str = "", max_tokens: int = _TB.TEXT_TOKENS,
              timeout: int = 180, agent: str = "") -> str:
     """一次补全。`model` 为空时按**能力排序**逐条试。
 
-    每条失败都会上报给策略引擎（设冷却），所以下一轮不会又撞同一个。
+    每条失败都会上报给策略引擎（设冷却），所以下一轮不会又撞同一个；
+    截断（预算不足）不设冷却，见 `_fail_unless_truncated`。
     """
     if model:
-        return _gw.gateway().chat(model, prompt, system, max_tokens, timeout,
-                                  agent=agent, kind=kind)
+        return _chat_with_budget(model, prompt, system, max_tokens, timeout,
+                                 agent=agent, kind=kind)
 
     for _round in range(2):
         cands = _candidates(kind, "", agent)
@@ -225,14 +265,14 @@ def complete(prompt: str, *, kind: str = "chat", model: str = "",
         for m, prov in cands:
             if policy.cooling_left(m, prov) > 0:
                 continue   # 快照后被并发伙伴打进冷却：跳过，不硬跑
-            out = _gw.gateway().chat(m, prompt, system, max_tokens, timeout,
-                                     agent=agent, kind=kind, provider=prov)
+            out = _chat_with_budget(m, prompt, system, max_tokens, timeout,
+                                    agent=agent, kind=kind, provider=prov)
             if not out.startswith(ERR):
                 policy.ok(m, prov)
                 return out
             last = out
             if _is_down(out):
-                policy.fail(m, prov, out)      # 设冷却，下一轮换人
+                _fail_unless_truncated(m, prov, out)
                 continue
             break                              # 参数类错误，换模型也没用
         return last
@@ -240,38 +280,51 @@ def complete(prompt: str, *, kind: str = "chat", model: str = "",
 
 
 def chat_as(model: str, prompt: str, timeout: int = 180, system: str = "",
-            max_tokens: int = 2000, agent: str = "") -> str:
+            max_tokens: int = _TB.TEXT_TOKENS, agent: str = "") -> str:
     """指定模型（兼容旧的 life.chat(model, prompt, timeout, system, max_tokens)）。"""
-    return _gw.gateway().chat(model, prompt, system, max_tokens, timeout,
-                              agent=agent, kind="chat_as")
+    return _chat_with_budget(model, prompt, system, max_tokens, timeout,
+                             agent=agent, kind="chat_as")
 
 
 # ── JSON 解析（模型常把 JSON 包在 ``` 里或前后带解释）──────────
-def parse_json(text: str) -> dict:
-    text = (text or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
-    if fence:
-        text = fence.group(1)
-    start = text.find("{")
+# 只有一份实现：core.jsonx.extract_json。这里曾经有一份括号配平但不跳
+# 字符串字面量的版本——`{"cmd":"echo ${HOME}"}` 会在字符串里的 } 处
+# 截断成非法 JSON 并静默返回 {}（core/jsonx.py docstring 记录的实测
+# bug 形状）。parse_json 是它的再导出，名字保留给既有调用方。
+from agent_stack.core.jsonx import extract_json as parse_json  # noqa: E402
+
+
+def _looks_truncated_json(text: str) -> bool:
+    """输出像被切断的 JSON：有未闭合的 {（上游没报 finish_reason 时）。"""
+    t = (text or "").strip()
+    start = t.find("{")
     if start < 0:
-        return {}
+        return False
     depth = 0
-    for i, ch in enumerate(text[start:], start):
-        if ch == "{":
+    in_str = False
+    escaped = False
+    for ch in t[start:]:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except Exception:  # noqa: BLE001  # noqa: swallow（坏 JSON 当作没给）
-                    return {}
-    return {}
+                return False
+    return depth > 0 or in_str
 
 
 @bounded
 def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
-                  system: str = "", max_tokens: int = 1500,
+                  system: str = "", max_tokens: int = _TB.JSON_TOKENS,
                   timeout: int = 180, exclude_family: str = "",
                   agent: str = "", max_score: float | None = None) -> dict:
     """要一段 JSON。**上游故障按能力顺序换候选**；格式不对原地重试一次。"""
@@ -295,27 +348,32 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
         if not pinned and policy.cooling_left(m, prov) > 0:
             continue   # 快照后被并发伙伴打进冷却：跳过，不硬跑（换环内下一条）
         used_before = int(budget.used) if budget is not None else 0
-        raw = _gw.gateway().chat(m, prompt, sys_msg, max_tokens, timeout,
-                                 agent=agent, kind=kind, provider=prov)
+        raw = _chat_with_budget(m, prompt, sys_msg, max_tokens, timeout,
+                                agent=agent, kind=kind, provider=prov)
         if budget is not None and budget.used > used_before:
             any_admitted = True
         if raw.startswith(ERR):
             last_err = raw
             if not _is_down(raw):
                 break          # 参数类错误，换模型也没用
-            policy.fail(m, prov, raw)     # 设冷却，下次不会再撞同一个
+            _fail_unless_truncated(m, prov, raw)
             continue
         d = parse_json(raw)
         if d:
             policy.ok(m, prov)
             d.setdefault("auditor_model", m)
             return d
-        # 格式不对：同一个模型重试一次（只重试格式，不重试判断）
+        # 格式不对：同一个模型重试一次（只重试格式，不重试判断）。
+        # 重试带**完整 prompt**：原来只带 prompt[-2500:]，规划/闸门材料
+        # 一万多字时重试判的是尾巴，产出的裁决却被当完整判定——失败伪装。
+        # 上次输出像未闭合的 JSON（上游没给 finish_reason 的截断）时升档。
+        retry_tokens = (_TB.escalate(max_tokens) if _looks_truncated_json(raw)
+                        else max_tokens)
         used_before_retry = int(budget.used) if budget is not None else 0
-        raw2 = _gw.gateway().chat(
+        raw2 = _chat_with_budget(
             m, "上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
-               "第一个字符必须是 {，最后一个必须是 }。\n\n" + prompt[-2500:],
-            sys_msg, max_tokens, timeout, agent=agent, kind=kind,
+               "第一个字符必须是 {，最后一个必须是 }。\n\n" + prompt,
+            sys_msg, retry_tokens, timeout, agent=agent, kind=kind,
             provider=prov)
         if budget is not None and budget.used > used_before_retry:
             any_admitted = True
@@ -323,7 +381,7 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
             last_err = raw2
             if not _is_down(raw2):
                 break
-            policy.fail(m, prov, raw2)
+            _fail_unless_truncated(m, prov, raw2)
             continue
         d2 = parse_json(raw2)
         if d2:
@@ -345,7 +403,7 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
 
 # ── 跨家族审查（盲审的唯一入口）───────────────────────────────
 def review(payload: str, *, exclude_family: str = "", kind: str = "review",
-           max_tokens: int = 1500, timeout: int = 180,
+           max_tokens: int = _TB.JSON_TOKENS, timeout: int = 180,
            model: str = "", agent: str = "reviewer",
            difficulty: str = "") -> dict:
     """交给**另一个家族**的模型判。返回 dict（含 auditor_model / audited_at）。
@@ -440,6 +498,14 @@ def report_failure(model: str, provider: str = "", reason: str = "") -> int:
     代价是极小的一类漏记：正好在收工瞬间真的 503 的模型不会被冷却——
     下一班进程自己会再撞一次并记上。反过来（把健康模型冷却掉）是
     "开局就没额度"，实测 2026-11-04 05:23:48 的 agent-conductor 就是这么死的。
+
+    **上报载荷先脱敏。** `reason` 多半是上游原始输出的截断（调用方
+    `out[:200]` 之类），可能带 api key / token / bearer 形状；它会经
+    `policy.fail` 落进状态文件的 `last_fail` 并被 status/doctor 面
+    读出。入口处统一过 `ports.obslog.redact`（与护栏/转录同一口径），
+    密钥原文不进账本。`cool=N` / `429` / `resets in` 等冷却解析信号
+    不命中脱敏模式，解析口径不变；model/provider 是标识不是载荷，
+    原样传（脱敏会破坏冷却的兄弟键匹配）。
     """
     try:
         from agent_stack.runtime import shutdown as SHUTDOWN
@@ -447,7 +513,8 @@ def report_failure(model: str, provider: str = "", reason: str = "") -> int:
             return 0
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到旗就按原来的行为写）
         pass
-    return policy.fail(model, provider, reason)
+    from agent_stack.ports.obslog import redact
+    return policy.fail(model, provider, redact(str(reason or "")))
 
 
 def report_ok(model: str, provider: str = "") -> None:

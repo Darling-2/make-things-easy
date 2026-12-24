@@ -95,7 +95,18 @@ def tokens_since(ts: float) -> dict:
 # 不跟别人的文件名抢，也让"模型层的运行态"能被一眼认出来。
 # 用 JsonState 而不是自己 open()：分层护栏（test-layering.py）要求新代码
 # 走 ports，不要直接 write_text；而且它已经保证了单行单写。
-STORE = JsonState(config.HERMES / "state" / "llm")
+# STORE 不在 import 时冻结（config.HERMES 旧版 import 定死，隔离
+# 环境账本会写进真 ~/.hermes）：ports.store_resolver 调用时按当前
+# HERMES 解析，同路径同一实例，显式赋值 STORE 优先。
+from ...ports.state import store_resolver as _store_resolver
+
+_store = _store_resolver(lambda: config.HERMES / "state" / "llm", globals())
+
+
+def __getattr__(name: str):
+    if name == "STORE":
+        return _store()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 LEDGER = "calls.jsonl"
 ROTATED = "calls.1.jsonl"
 MAX_BYTES = 2 * 1024 * 1024      # 约 1.5 万行；超过就轮转，只留一代
@@ -137,14 +148,14 @@ def _err_class(err: str) -> str:
 
 def _rotate_if_big() -> None:
     """超过阈值就轮转。只看大小，不做时间判断——查询侧按 ts 过滤。"""
-    p = STORE.path(LEDGER)
+    p = _store().path(LEDGER)
     try:
         if p.stat().st_size < MAX_BYTES:
             return
     except OSError:  # noqa: swallow（stat 读不到就当作不用轮转（宁可晚一轮））
         return
     try:
-        p.replace(STORE.path(ROTATED))
+        p.replace(_store().path(ROTATED))
         fsync_dir(p.parent)
     except OSError:  # noqa: BLE001  # noqa: swallow（轮转失败不影响记账，只是文件继续变长）
         return
@@ -182,7 +193,7 @@ def record(model: str, *, provider: str = "", agent: str = "", kind: str = "chat
     known = tokens_known({"in_tok": in_tok, "out_tok": out_tok,
                           "token_usage_known": token_usage_known}) and not local
     _rotate_if_big()
-    STORE.append(LEDGER, {
+    _store().append(LEDGER, {
         "ts": time.time() if attempted_at is None else float(attempted_at),
         "attempt_id": attempt_id or uuid.uuid4().hex,
         "operation_id": operation_id,
@@ -236,7 +247,7 @@ def _all_rows() -> list[dict]:
     只读当前文件的话，刚轮转过就只剩几百行，"今天用了多少次"会严重低估。
     """
     global _ROWS
-    p = STORE.path(LEDGER)
+    p = _store().path(LEDGER)
     try:
         st = p.stat()
         key = (str(p), float(st.st_mtime), int(st.st_size))
@@ -244,7 +255,7 @@ def _all_rows() -> list[dict]:
         return []
     if _ROWS and _ROWS[0] == key:
         return _ROWS[1]
-    out = STORE.read_lines(ROTATED) + STORE.read_lines(LEDGER)
+    out = _store().read_lines(ROTATED) + _store().read_lines(LEDGER)
     _ROWS = (key, out)
     return out
 

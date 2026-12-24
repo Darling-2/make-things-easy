@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from pathlib import Path
+
+from agent_stack.ports import gitcmd as GITCMD
 
 #: 不扫的二进制/媒体后缀（读出来是乱码，正则只会误报）。
 SKIP_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
@@ -144,10 +145,10 @@ def scan_text(rel: str, text: str) -> list[dict]:
 def _git(stack: Path, args: list[str]) -> list[str] | None:
     """跑一条 git 查询；没有 git 或不是仓库时返回 None（调用方退回全目录）。"""
     try:
-        r = subprocess.run(["git", "-C", str(stack), *args],
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=30)
-    except (OSError, subprocess.SubprocessError):  # noqa: swallow（本机没有 git 或超时，退回 worktree 全目录扫描）
+        r = GITCMD.run(list(args), cwd=str(stack),
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=30)
+    except (OSError, GITCMD.GitConfigDanger):  # noqa: swallow（本机没有 git/超时/危险配置，退回 worktree 全目录扫描）
         return None
     if r.returncode != 0:
         return None

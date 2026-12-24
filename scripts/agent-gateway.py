@@ -13,6 +13,9 @@
 ----------
   · 默认只绑 `127.0.0.1`；
   · 配置了 token（`--token` 或 `AGENT_STACK_GATEWAY_TOKEN`）就强制校验；
+  · 角色化凭据：`AGENT_STACK_GATEWAY_TOKEN_READ/_OPERATE/_APPROVE`
+    分级（GET 需 read、POST 需 operate）；旧单 token 兼容 = approve
+    全权，想降权须改发分级令牌并撤旧令牌；
   · 没配 token 时只接受回环地址的请求，并在启动时明确警告——不静默裸奔。
 
 路由
@@ -65,6 +68,7 @@ from agent_stack.store import transcripts as TR  # noqa: E402
 from agent_stack.store.topic import TopicStore  # noqa: E402
 
 MAX_BODY = 1024 * 1024
+ROLE_RANK = {"read": 1, "operate": 2, "approve": 3}
 MAX_LIMIT = 500
 
 
@@ -101,6 +105,7 @@ class GatewayServer(ThreadingHTTPServer):
     allow_reuse_address = True
     max_workers = 32
     token = ""
+    role_tokens: dict = {}
     verbose = True
     triggers_config = ""   # 空 = config/triggers.json（不存在=无触发源）
 
@@ -216,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _auth_rate_limited(self) -> bool:
         """窗口内失败已达上限 → True（连正确 token 也先挡，防爆破）。"""
-        if not getattr(self.server, "token", ""):
+        if not self._role_tokens():
             return False
         now = time.monotonic()
         with self.server._auth_lock:
@@ -229,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             return len(window) >= self._AUTH_FAIL_LIMIT
 
     def _record_auth_result(self, ok: bool) -> None:
-        if not getattr(self.server, "token", ""):
+        if not self._role_tokens():
             return
         ip = self.client_address[0]
         with self.server._auth_lock:
@@ -242,35 +247,52 @@ class Handler(BaseHTTPRequestHandler):
                 window.popleft()
             window.append(now)
 
-    def _authorized_or_reject(self) -> bool:
-        """限速 + 鉴权一并判定并发出拒绝响应；通过返回 True。"""
+    def _role_tokens(self) -> dict:
+        out = {r: t for r, t in (getattr(self.server, "role_tokens", {})
+                                 or {}).items() if t and r in ROLE_RANK}
+        legacy = str(getattr(self.server, "token", "") or "")
+        if legacy:
+            out["approve"] = legacy
+        return out
+
+    def _auth_role(self) -> str | None:
+        """请求角色；未配任何 token 时回环直连 = approve（旧口径）。"""
+        tokens = self._role_tokens()
+        if not tokens:
+            if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"):
+                return None
+            return "approve" if _loopback(self.client_address[0]) else None
+        header = str(self.headers.get("Authorization") or "")
+        given = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not given:
+            given = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
+        matched = None
+        for role, cand in tokens.items():
+            if given and hmac.compare_digest(given, cand):
+                if matched is None or ROLE_RANK[role] > ROLE_RANK[matched]:
+                    matched = role
+        return matched
+
+    def _authorized(self) -> bool:
+        return self._auth_role() is not None
+
+    def _authorized_or_reject(self, need: str = "read") -> bool:
+        """限速 + 鉴权 + 角色一并判定并发出拒绝响应；通过返回 True。"""
         if self._auth_rate_limited():
             self._send(429, {"ok": False,
                              "error": "认证失败过于频繁，5 分钟后重试"},
                        [("Retry-After", "300")])
             return False
-        ok = self._authorized()
-        self._record_auth_result(ok)
-        if not ok:
+        role = self._auth_role()
+        self._record_auth_result(role is not None)
+        if role is None:
             self._send(401, {"ok": False, "error": "未授权：需要 token"})
             return False
+        if ROLE_RANK[role] < ROLE_RANK[need]:
+            self._send(403, {"ok": False,
+                             "error": f"角色 {role} 不足（需 {need}）"})
+            return False
         return True
-
-    def _authorized(self) -> bool:
-        token = str(getattr(self.server, "token", "") or "")
-        if not token:
-            # 无 token 时只接受**直连回环**。经过反向代理的请求一定带
-            # X-Forwarded-For / X-Real-IP；把它当作回环放行，等于把无鉴权
-            # 接口暴露给代理后面的所有人。
-            if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"):
-                return False
-            return _loopback(self.client_address[0])
-        header = str(self.headers.get("Authorization") or "")
-        given = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if not given:
-            query = parse_qs(urlparse(self.path).query)
-            given = (query.get("t") or [""])[0]
-        return bool(given) and hmac.compare_digest(given, token)
 
     def _read_body(self) -> tuple[bytes, dict]:
         """读请求体：原始字节（webhook 验签要用原文）+ 解析后的 dict。"""
@@ -294,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_guard_ok():
             self._send(403, {"ok": False, "error": "请求来源不被允许"})
             return
-        if not self._authorized_or_reject():
+        if not self._authorized_or_reject("read"):
             return
         url = urlparse(self.path)
         parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
@@ -313,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
         if "application/json" not in ctype:
             self._send(415, {"ok": False, "error": "POST 必须使用 application/json"})
             return
-        if not self._authorized_or_reject():
+        if not self._authorized_or_reject("operate"):
             return
         url = urlparse(self.path)
         parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
@@ -506,10 +528,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def create_server(host: str = "127.0.0.1", port: int = 9300,
                   token: str = "", *, verbose: bool = True,
-                  triggers_config: str = "") -> GatewayServer:
+                  triggers_config: str = "",
+                  role_tokens: dict | None = None) -> GatewayServer:
     """建一个可测试的服务器（测试传 port=0 拿随机端口）。"""
     server = GatewayServer((host, int(port)), Handler)
     server.token = str(token or "")
+    server.role_tokens = {r: str(t or "") for r, t in
+                          (role_tokens or {}).items() if t}
     server.verbose = verbose
     server.triggers_config = str(
         triggers_config
@@ -527,11 +552,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quiet", action="store_true", help="不打印访问日志")
     args = ap.parse_args(argv)
     token = (args.token or os.environ.get("AGENT_STACK_GATEWAY_TOKEN") or "").strip()
-    server = create_server(args.host, args.port, token, verbose=not args.quiet)
+    role_tokens = {r: os.environ.get(
+        f"AGENT_STACK_GATEWAY_TOKEN_{r.upper()}", "").strip()
+        for r in ROLE_RANK}
+    server = create_server(args.host, args.port, token, verbose=not args.quiet,
+                           role_tokens=role_tokens)
     host, port = server.server_address[:2]
     print(f"agent-stack gateway {agent_stack.__version__} 监听 http://{host}:{port}")
-    if token:
-        print("鉴权：已启用（Authorization: Bearer <token> 或 ?t=<token>）")
+    if token or any(role_tokens.values()):
+        print("鉴权：已启用（Authorization: Bearer <token> 或 ?t=<token>；"
+              "分级令牌 GET=read/POST=operate，旧单 token=approve 全权）")
     else:
         print("鉴权：未配置 token，仅接受回环地址请求"
               "（设置 --token 或 AGENT_STACK_GATEWAY_TOKEN 对外开放）")

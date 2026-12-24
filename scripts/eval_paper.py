@@ -2721,6 +2721,12 @@ def cmd_collect(a) -> int:
     arms = sorted({str(r.get("arm")) for r in rows})
     report = build_report(rows, a.base, int(a.k))
     report["runs"] = str(a.runs)
+    if getattr(a, "md", ""):
+        v = pilot_verdict(rows, base=a.base if a.base in ("S1", "Q1") else "S1")
+        Path(a.md).expanduser().write_text(
+            render_pilot_markdown(v, runs=a.runs), encoding="utf-8",
+            newline="\n")
+        print(f"判读报告：{a.md}（verdict={v['verdict']}）", file=sys.stderr)
     if a.json:
         print(json.dumps(report, ensure_ascii=False, indent=1))
         return 0
@@ -2775,6 +2781,416 @@ def cmd_collect(a) -> int:
             for arm, c in sorted(cells.items()))
         print(f"  {task}: {seg}")
     return 0
+
+
+# ── Pilot 落地包（preflight / 一键 pilot / 判读报告）──────────────
+# 目标：用户在自己机器上一条命令跑 equal-budget pilot 并得到可判读
+# 报告。缺供给/任务集坏/预算未确认时 preflight 明确报错，绝不假跑；
+# 断点续跑复用 run_matrix 的 done_keys；判读按预注册标准机械判定，
+# capability_claim 门槛不满足时只报数字不许宣称能力结论。
+
+PILOT_GO_DIFF = 0.10        # go：配对差点估计 ≥ +10pp
+PILOT_GO_CI_LO = -0.05      # go：bootstrap CI 下界 > −5pp
+PILOT_MAX_COST_RATIO = 1.5  # go：每成功成本 ≤ S1 的 1.5 倍
+PILOT_MIN_TASKS = 10        # capability_claim 最小配对题数
+#: 难度分层预算帽（与 quad_bench.DIFFICULTY_BUDGETS 同口径）
+DIFFICULTY_BUDGETS = {"easy": 200000, "medium": 300000, "hard": 500000}
+
+
+def _env_key_names(repo_root: Path) -> set[str]:
+    """已配置的密钥变量名集合（只读名字，永不读值进报告）。"""
+    names = {k for k, v in os.environ.items() if str(v or "").strip()}
+    for rel in ("config/stack.env", "config/private/secrets.env"):
+        p = repo_root / rel
+        if p.is_file():
+            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    names.add(ln.split("=", 1)[0].strip().removeprefix("export ").strip())
+    return names
+
+
+def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
+                    budget_tokens: int | None, executor: str,
+                    out: str, repo_root: Path = REPO,
+                    probe: bool = True) -> dict:
+    """Pilot 前置校验：任务集/臂/预算/供给/续跑账本。纯检查不烧额度。
+
+    返回 {ok, errors[], warnings[], estimate{...}}。live 缺供给是
+    error（明确指出缺哪个 key_env / 哪个本地网关连不上），fake 只
+    warning（capability_claim=false）。probe 只对 localhost 供给做
+    TCP 连通性检查（不发请求、不带密钥），--no-probe 可关。
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    if set(arms) != {"Q1", "S1"}:
+        errors.append(f"equal-budget pilot 必须恰好两臂 Q1,S1（收到 {','.join(arms)}）")
+    if int(k) < 1:
+        errors.append(f"k 必须 ≥1（收到 {k}）")
+    seen: set[str] = set()
+    families: dict[str, int] = {}
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        if tid in seen:
+            errors.append(f"任务 id 重复：{tid}")
+        seen.add(tid)
+        fam = str(t.get("family") or "")
+        if not fam:
+            warnings.append(f"任务 {tid} 缺 family（分 family 判读会缺一格）")
+        families[fam] = families.get(fam, 0) + 1
+        hidden = t.get("hidden_acceptance")
+        if isinstance(hidden, dict):
+            cmds = hidden.get("verify_commands") or []
+        elif isinstance(hidden, list):
+            cmds = [c for c in hidden if str(c).strip()]
+        elif isinstance(hidden, str) and hidden.strip():
+            cmds = [hidden]
+        else:
+            cmds = []
+        if not cmds:
+            errors.append(f"任务 {tid} 缺 hidden_acceptance 命令"
+                          "（主指标 passed 无从判定）")
+        if not isinstance(t.get("setup_files") or {}, dict):
+            errors.append(f"任务 {tid} setup_files 不是 object")
+        diff = str(t.get("difficulty") or "")
+        if diff and diff not in DIFFICULTY_BUDGETS:
+            errors.append(f"任务 {tid} difficulty={diff!r} 不在 "
+                          f"{sorted(DIFFICULTY_BUDGETS)}")
+        tb = t.get("budget_tokens")
+        cap = int(tb) if tb is not None else budget_tokens
+        if diff in DIFFICULTY_BUDGETS and cap != DIFFICULTY_BUDGETS[diff]:
+            errors.append(f"任务 {tid} 预算帽 {cap} 与难度 {diff} 帽 "
+                          f"{DIFFICULTY_BUDGETS[diff]} 不一致（分层口径）")
+        if not cap or int(cap) <= 0:
+            errors.append(f"任务 {tid} 无 token 预算帽（逐题 budget_tokens "
+                          "或 --budget-tokens 必须给正数，equal-budget 前提）")
+    if len(tasks) < PILOT_MIN_TASKS:
+        warnings.append(f"任务集只有 {len(tasks)} 题（< {PILOT_MIN_TASKS}）："
+                        "只能验管道，capability_claim 不成立")
+    cells = len(tasks) * len(arms) * max(1, int(k))
+    caps = [int(t["budget_tokens"]) if t.get("budget_tokens") is not None
+            else int(budget_tokens or 0) for t in tasks]
+    max_tokens = sum(caps) * len(arms) * max(1, int(k))
+    done = 0
+    try:
+        keys = done_keys(out)
+        done = sum(1 for t in tasks for a in arms
+                   for i in range(1, max(1, int(k)) + 1)
+                   if (str(t.get("id") or ""), a, i) in keys)
+    except Exception as exc:  # noqa: BLE001（账读不通必须人处置，不静默续跑）
+        errors.append(f"已有 runs 账本读不通（{type(exc).__name__}: {exc}）："
+                      "先处置坏行再续跑")
+    if executor == "fake":
+        warnings.append("executor=fake：只验管道，capability_claim=false，"
+                        "结果不代表能力")
+    elif executor == "live":
+        cfg = repo_root / "config"
+        prov_path = cfg / "providers.json"
+        if not prov_path.is_file():
+            errors.append("缺 config/providers.json（供给配置不存在）")
+        else:
+            try:
+                prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"config/providers.json 解析失败：{exc}")
+                prov = {}
+            providers = prov.get("providers") or {}
+            egress = str(prov.get("egress") or prov.get("default") or "")
+            active = {egress} if egress in providers else set(providers)
+            key_names = _env_key_names(repo_root)
+            usable = []
+            for name in sorted(active):
+                spec = providers.get(name) or {}
+                if spec.get("keyless"):
+                    usable.append(name)
+                    continue
+                ke = str(spec.get("key_env") or "")
+                kf = spec.get("key_file")
+                if ke and ke in key_names:
+                    usable.append(name)
+                elif isinstance(kf, dict) and kf.get("path") and Path(
+                        str(kf["path"])).expanduser().is_file():
+                    usable.append(name)
+                elif ke:
+                    warnings.append(f"供给 {name} 的 {ke} 未配置"
+                                    "（环境变量/config/stack.env 均无）")
+            if not usable:
+                errors.append("live 无可用供给：egress 指向的 provider 全部缺"
+                              "密钥/凭据文件——先配 config/stack.env（见 "
+                              "config/stack.env.example）再跑，拒绝假跑")
+            if probe:
+                import socket
+                from urllib.parse import urlparse
+                for name in sorted(active):
+                    base = str((providers.get(name) or {}).get("base_url") or "")
+                    u = urlparse(base)
+                    if u.hostname not in ("127.0.0.1", "localhost", "::1"):
+                        continue
+                    port = u.port or (443 if u.scheme == "https" else 80)
+                    try:
+                        with socket.create_connection((u.hostname, port),
+                                                      timeout=2):
+                            pass
+                    except OSError:
+                        errors.append(f"本地供给 {name} 连不上 {base}"
+                                      "（网关没起？先启动再跑，或 --no-probe 跳过）")
+        rank_path = cfg / RANK_FILE
+        if not rank_path.is_file():
+            errors.append(f"缺 config/{RANK_FILE}（模型供给表不存在）")
+        else:
+            try:
+                entries = json.loads(rank_path.read_text(
+                    encoding="utf-8")).get("entries") or []
+                alive = [e for e in entries if e.get("alive")]
+                if not alive:
+                    errors.append(f"config/{RANK_FILE} 无 alive 模型条目")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"config/{RANK_FILE} 解析失败：{exc}")
+    else:
+        errors.append(f"未知 executor {executor!r}（fake|live）")
+    difficulties: dict[str, int] = {}
+    for t in tasks:
+        d = str(t.get("difficulty") or "unknown")
+        difficulties[d] = difficulties.get(d, 0) + 1
+    estimate = {"tasks": len(tasks), "families": families,
+                "difficulties": difficulties, "arms": arms,
+                "k": int(k), "cells": cells, "cells_done": done,
+                "cells_todo": cells - done,
+                "max_tokens_total": max_tokens,
+                "max_tokens_todo": (max_tokens * (cells - done) // cells
+                                    if cells else 0)}
+    return {"ok": not errors, "errors": errors, "warnings": warnings,
+            "estimate": estimate}
+
+
+def pilot_verdict(rows: list[dict], *, base: str = "S1",
+                  arm: str = "Q1") -> dict:
+    """按预注册标准机械判读（go/no-go/inconclusive/not_claimable）。
+
+    capability_claim 门槛：全部行 live（非 fake）、用量全已知、
+    配对题数 ≥10、两臂格子齐全（同题同 k 数）。门槛不满足 =
+    not_claimable（数字照报，结论不许宣称）。go 三条件全满足才 go；
+    点估计 ≤0 = no-go；其余 inconclusive（加题不加 k）。
+    """
+    rep = build_report(rows, base, 1)
+    diff = next((d for d in rep["paired_bootstrap"]
+                 if d["metric"] == "passed" and d["arm"] == arm), None)
+    perm = next((d for d in rep["permutation"] if d["arm"] == arm), None)
+    m_arm = rep["arms"].get(arm) or {}
+    m_base = rep["arms"].get(base) or {}
+    cps_arm = m_arm.get("tokens_per_success")
+    cps_base = m_base.get("tokens_per_success")
+    cost_ratio = (round(cps_arm / cps_base, 4)
+                  if cps_arm and cps_base else None)
+    reasons: list[str] = []
+    if not rows:
+        reasons.append("无 runs 数据")
+    if any(r.get("fake") or str(r.get("mode") or "") == "fake"
+           for r in rows):
+        reasons.append("含 fake 行（只验管道）")
+    if any(r.get("usage_unknown") for r in rows):
+        reasons.append("含 usage_unknown 行（成本不可比）")
+    n_tasks = int((diff or {}).get("n_tasks") or 0)
+    if n_tasks < PILOT_MIN_TASKS:
+        reasons.append(f"配对题数 {n_tasks} < {PILOT_MIN_TASKS}")
+    cells: dict[tuple[str, str], int] = {}
+    for r in rows:
+        key = (str(r.get("task") or ""), str(r.get("arm") or ""))
+        cells[key] = cells.get(key, 0) + 1
+    tasks_seen = {t for t, _a in cells}
+    for t in sorted(tasks_seen):
+        if cells.get((t, arm), 0) != cells.get((t, base), 0) or \
+                cells.get((t, arm), 0) == 0:
+            reasons.append(f"任务 {t} 两臂格子不齐"
+                           f"（{arm}={cells.get((t, arm), 0)} "
+                           f"{base}={cells.get((t, base), 0)}）")
+            break
+    shas = {str(r.get("config_sha") or "") for r in rows
+            if not r.get("fake")}
+    if len(shas) > 1:
+        reasons.append("供给表 config_sha 不一致（跑中供给漂移）")
+    claimable = not reasons
+    mean_diff = (diff or {}).get("mean_diff")
+    ci = (diff or {}).get("ci") or [None, None]
+    if not claimable:
+        verdict = "not_claimable"
+    elif (mean_diff is not None and mean_diff >= PILOT_GO_DIFF
+          and ci[0] is not None and ci[0] > PILOT_GO_CI_LO
+          and cost_ratio is not None
+          and cost_ratio <= PILOT_MAX_COST_RATIO):
+        verdict = "go"
+    elif mean_diff is not None and mean_diff <= 0:
+        verdict = "no-go"
+    else:
+        verdict = "inconclusive"
+    # 分 family 配对差（任务行带 family 时才有；没有不编造）
+    fam_rows: dict[str, list[dict]] = {}
+    for r in rows:
+        if r.get("family"):
+            fam_rows.setdefault(str(r["family"]), []).append(r)
+    per_family = {}
+    for fam, rs in sorted(fam_rows.items()):
+        d = next((x for x in paired_bootstrap(rs, "passed", base)
+                  if x["arm"] == arm), None)
+        if d:
+            per_family[fam] = d
+    return {"verdict": verdict, "capability_claim": claimable,
+            "claim_blockers": reasons, "arm": arm, "base": base,
+            "n_rows": len(rows), "n_tasks_paired": n_tasks,
+            "passed_diff": mean_diff, "passed_ci": ci,
+            "permutation_p": (perm or {}).get("p_value"),
+            "arm_pass_rate": m_arm.get("hidden_pass_rate"),
+            "base_pass_rate": m_base.get("hidden_pass_rate"),
+            "arm_tokens_per_success": cps_arm,
+            "base_tokens_per_success": cps_base,
+            "cost_ratio": cost_ratio,
+            "arm_censored": m_arm.get("censored"),
+            "base_censored": m_base.get("censored"),
+            "per_family": per_family,
+            "thresholds": {"go_diff": PILOT_GO_DIFF,
+                           "go_ci_lo": PILOT_GO_CI_LO,
+                           "max_cost_ratio": PILOT_MAX_COST_RATIO,
+                           "min_tasks": PILOT_MIN_TASKS}}
+
+
+def render_pilot_markdown(v: dict, *, runs: str = "") -> str:
+    """判读报告 markdown（结论先说，数字与门槛同表，未证明显式标注）。"""
+    def pp(x):
+        return "--" if x is None else f"{100.0 * float(x):+.1f}pp"
+
+    def pct(x):
+        return "--" if x is None else f"{100.0 * float(x):.1f}%"
+
+    def num(x):
+        return "--" if x is None else f"{float(x):,.0f}"
+
+    lines = [
+        "# Equal-budget Pilot 判读报告",
+        "",
+        f"**结论：{v['verdict']}**"
+        f"（capability_claim={str(v['capability_claim']).lower()}）",
+        "",
+    ]
+    if v["claim_blockers"]:
+        lines.append("不能宣称能力结论的原因：")
+        lines += [f"- {r}" for r in v["claim_blockers"]]
+        lines.append("")
+    lines += [
+        f"- 对照：{v['arm']}（Quad 分解）vs {v['base']}（单 lead），"
+        f"同总预算；runs={v['n_rows']}，配对题数={v['n_tasks_paired']}"
+        + (f"；账本 `{runs}`" if runs else ""),
+        f"- 隐藏验收 passed：{v['arm']} {pct(v['arm_pass_rate'])} vs "
+        f"{v['base']} {pct(v['base_pass_rate'])}；配对差 {pp(v['passed_diff'])}"
+        f"（bootstrap 95% CI [{pp(v['passed_ci'][0])}, "
+        f"{pp(v['passed_ci'][1])}]，置换 p="
+        f"{'--' if v['permutation_p'] is None else format(v['permutation_p'], '.4f')}）",
+        f"- 每成功成本（tokens/success）：{v['arm']} "
+        f"{num(v['arm_tokens_per_success'])} vs {v['base']} "
+        f"{num(v['base_tokens_per_success'])}；比值 "
+        f"{'--' if v['cost_ratio'] is None else format(v['cost_ratio'], '.2f')}×"
+        f"（go 门槛 ≤{v['thresholds']['max_cost_ratio']}×）",
+        f"- censored（超帽按失败计，ITT）：{v['arm']} {v['arm_censored']}，"
+        f"{v['base']} {v['base_censored']}",
+        "",
+        "预注册判读标准：go = 点估计 ≥+10pp 且 CI 下界 >−5pp 且每成功"
+        "成本 ≤1.5× → 扩到 20–40 题确证；no-go = 点估计 ≤0 → 先修"
+        "分解经济学/调度再测；中间地带加题不加 k。10 题只能检出大效应，"
+        "同题重复是伪重复。",
+    ]
+    if v["per_family"]:
+        lines += ["", "## 分 family 配对差", "",
+                  "| family | 题数 | passed 差 | 95% CI |",
+                  "|---|---|---|---|"]
+        for fam, d in v["per_family"].items():
+            lines.append(f"| {fam} | {d['n_tasks']} | {pp(d['mean_diff'])} "
+                         f"| [{pp(d['ci'][0])}, {pp(d['ci'][1])}] |")
+        lines.append("")
+        lines.append("诊断口径：parallel_breadth 应赢、coupled_negative "
+                     "不应输太多；负对照输很多而 breadth 没赢 = 拆分闸太松。")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_pilot_preflight(a) -> int:
+    """pilot 前置校验 CLI（能力线）：格数/帽上限/警告/错误，不烧额度。
+
+    与 preflight（live 就绪 fail-closed 检查）分工：本命令只算 pilot
+    矩阵的规模与续跑状态；capability_claim 口径仍以 equal_budget_audit
+    单一事实源为准，本命令不宣称任何能力结论。
+    """
+    arms = [s.strip().upper() for s in str(a.arms).split(",") if s.strip()]
+    try:
+        tasks = load_tasks(a.task)
+    except Exception as exc:  # noqa: BLE001（任务集坏 = 明确报错不假跑）
+        print(f"pilot-preflight ✗ 任务集读不通：{exc}", file=sys.stderr)
+        return 2
+    pf = pilot_preflight(tasks, arms, a.k, budget_tokens=a.budget_tokens,
+                         executor=a.executor, out=a.out,
+                         probe=not a.no_probe)
+    est = pf["estimate"]
+    print(f"pilot-preflight：{est['tasks']} 题 × {','.join(arms)} × k={est['k']}"
+          f" = {est['cells']} 格（已完成 {est['cells_done']}，"
+          f"待跑 {est['cells_todo']}）；token 帽总上限 "
+          f"{est['max_tokens_total']:,}（待跑部分约 "
+          f"{est['max_tokens_todo']:,}）")
+    for w in pf["warnings"]:
+        print(f"  ⚠ {w}")
+    for e in pf["errors"]:
+        print(f"  ✗ {e}", file=sys.stderr)
+    print("pilot-preflight ✓ 可以跑" if pf["ok"] else "pilot-preflight ✗ 先修上面问题",
+          file=sys.stderr if not pf["ok"] else sys.stdout)
+    return 0 if pf["ok"] else 2
+
+
+def cmd_pilot(a) -> int:
+    """一条命令：preflight → run-matrix（断点续跑）→ 判读报告 md/json。"""
+    arms = [s.strip().upper() for s in str(a.arms).split(",") if s.strip()]
+    try:
+        tasks = load_tasks(a.task)
+    except Exception as exc:  # noqa: BLE001
+        print(f"pilot ✗ 任务集读不通：{exc}", file=sys.stderr)
+        return 2
+    pf = pilot_preflight(tasks, arms, a.k, budget_tokens=a.budget_tokens,
+                         executor=a.executor, out=a.out,
+                         probe=not a.no_probe)
+    est = pf["estimate"]
+    print(f"pilot preflight：{est['cells']} 格（待跑 {est['cells_todo']}），"
+          f"token 帽总上限 {est['max_tokens_total']:,}", file=sys.stderr)
+    for w in pf["warnings"]:
+        print(f"  ⚠ {w}", file=sys.stderr)
+    if not pf["ok"]:
+        for e in pf["errors"]:
+            print(f"  ✗ {e}", file=sys.stderr)
+        print("pilot 中止：preflight 未过，不假跑。", file=sys.stderr)
+        return 2
+    if a.executor == "live" and not a.yes_live:
+        print("pilot 中止：live 会烧真实额度。确认供给与预算后加 --yes-live "
+              f"重跑（待跑 {est['cells_todo']} 格，token 帽上限约 "
+              f"{est['max_tokens_todo']:,}）。", file=sys.stderr)
+        return 2
+    summary = run_matrix(tasks, arms, a.k, budget_tokens=a.budget_tokens,
+                         executor=a.executor, out=a.out)
+    rows = []
+    if Path(a.out).expanduser().is_file():
+        rows = _load_rows(a.out)
+    # 行内补 family（判读分 family 用；账本本身不改写）
+    fam_by_task = {str(t.get("id") or ""): str(t.get("family") or "")
+                   for t in tasks}
+    for r in rows:
+        r.setdefault("family", fam_by_task.get(str(r.get("task") or ""), ""))
+    v = pilot_verdict(rows)
+    md = render_pilot_markdown(v, runs=a.out)
+    report_path = Path(a.report).expanduser() if a.report else \
+        Path(a.out).expanduser().with_suffix(".report.md")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(md, encoding="utf-8", newline="\n")
+    report_path.with_suffix(".json").write_text(
+        json.dumps({"verdict": v, "matrix": summary, "preflight": pf},
+                   ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+        encoding="utf-8", newline="\n")
+    print(md)
+    print(f"判读报告：{report_path}（机读 {report_path.with_suffix('.json')}）",
+          file=sys.stderr)
+    return 1 if summary["failed"] else 0
 
 
 # ── 论文级产物（E2 扩展：booktabs 表 + stdlib SVG + summary.json）──
@@ -3076,6 +3492,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pc.add_argument("--base", default="C0", help="配对差的基准臂（默认 C0）")
     pc.add_argument("--k", type=int, default=2, help="pass^k 的 k")
     pc.add_argument("--json", action="store_true", help="只输出机器可读 JSON")
+    pc.add_argument("--md", default="", help="另写判读报告 markdown 到该路径")
     pm = sub.add_parser("run-matrix",
                         help="全矩阵驱动（tasks×arms×k）：断点续跑+失败隔离")
     pm.add_argument("--task", required=True, dest="task",
@@ -3111,6 +3528,32 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pa.add_argument("--runs", default="", help="runs.jsonl 路径（生成骨架）")
     pa.add_argument("--out", default="", help="骨架 CSV 输出路径")
     pa.add_argument("--check", default="", help="对已填 CSV 做一致性检查")
+    ppf = sub.add_parser("pilot-preflight",
+                         help="pilot 前置校验（任务集/预算/供给/续跑账本，不烧额度；"
+                              "live 就绪检查是 preflight 子命令）")
+    ppf.add_argument("--task", default="eval/equal-budget-pilot.json")
+    ppf.add_argument("--arms", default="Q1,S1")
+    ppf.add_argument("--k", type=int, default=3)
+    ppf.add_argument("--executor", default="live", choices=["fake", "live"])
+    ppf.add_argument("--budget-tokens", type=int, default=300000)
+    ppf.add_argument("--out", default=str(Path.home() / "life" / "eval" / "pilot.jsonl"))
+    ppf.add_argument("--no-probe", action="store_true",
+                     help="跳过本地网关 TCP 连通性检查")
+    ppi = sub.add_parser("pilot",
+                         help="一条命令跑 equal-budget pilot：preflight→"
+                              "run-matrix（断点续跑）→判读报告 md/json")
+    ppi.add_argument("--task", default="eval/equal-budget-pilot.json")
+    ppi.add_argument("--arms", default="Q1,S1")
+    ppi.add_argument("--k", type=int, default=3)
+    ppi.add_argument("--executor", default="live", choices=["fake", "live"],
+                     help="live 烧真实额度（须 --yes-live）；fake 只验管道")
+    ppi.add_argument("--budget-tokens", type=int, default=300000)
+    ppi.add_argument("--out", default=str(Path.home() / "life" / "eval" / "pilot.jsonl"))
+    ppi.add_argument("--report", default="",
+                     help="判读报告 md 路径（缺省 <out>.report.md）")
+    ppi.add_argument("--yes-live", action="store_true",
+                     help="确认 live 烧真实额度（preflight 会先报格数与帽上限）")
+    ppi.add_argument("--no-probe", action="store_true")
     p.add_argument("--_run-one", dest="run_one_spec", default="")
     return p.parse_args(argv)
 
@@ -3134,6 +3577,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_report(a)
         if a.cmd == "annotate":
             return cmd_annotate(a)
+        if a.cmd == "pilot-preflight":
+            return cmd_pilot_preflight(a)
+        if a.cmd == "pilot":
+            return cmd_pilot(a)
     except (LivePreflightError, ReportRefusedError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

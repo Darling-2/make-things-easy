@@ -1,12 +1,17 @@
 # 系统现状（STATUS）
 
-> 快照日期：2026-12-22。基于当前代码核实，不抄旧文档。
+> 快照日期：2026-12-25。基于当前代码核实，不抄旧文档。
 > 分支状态：`main` = v6.80.1（`bfa1b38`）；当前分支
 > `integrate/seven-lines` = v6.84.0，七线整合完成（#8 一致性 →
 > #10 能力上限 → #6 可移植 → #9 swarm 复用 → #7 自进化 →
 > #4 产品 UX → #5 可靠性/安全 `cc5aa60`，三平台 CI 绿后合入）。
-> 本地整合分支，未 push、未合并 main，
-> 等用户最终批准。整合裁决见 CHANGELOG [6.84.0]。
+> 整合后各线新批次已盘点刷新（2026-12-25）：纳入产品新手指南、
+> 自进化探索奖励、portability 设备迁移、可靠性 batch6
+> （execution claim/fencing、overlay 隔离、审计锚、角色凭证）、
+> 能力批次 6–20；Swarm 批次 13–70（+5 万行、未 push 无 CI、
+> dashboard 结构冲突、默认行为几乎不变）本次收官排除，保留
+> 本地分支待 main 稳定后独立 PR 部分纳入。整合裁决见
+> CHANGELOG [6.84.0]。
 
 ## 1. 定位
 
@@ -310,7 +315,7 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` 148 个 `test_*.py` + `tests/` 75 个
+- 测试清单：`tests/unit/` 162 个 `test_*.py` + `tests/` 75 个
   顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 40/40 架构检查。
@@ -320,8 +325,13 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   Python 3.12）跑全量回归 + 静态闸门。PR #2 合并前 head 的 CI
   run 50522224724 全绿后合并；PR #3 head 的 CI run 50635521846
   全绿（2026-12-20 核实）。可靠性线 PR #5 head `cc5aa60`
-  三平台 CI 全绿后合入本整合分支；整合结果本地未 push、
-  CI 未跑，不宣称绿，以推送后三平台 check 为准。
+- 2026-12-25 本地全量 run-local：225 通过 / 6 失败 / 11 跳过；
+  其中 3 失败为本机 bwrap 基线（quad_delegation、quad_unit、
+  unit_aggregation），另 3（test-obs 会话 cookie、outbox claim
+  流程、runner 行数阈值）已修复并定向复绿，修复后未重跑全量。
+  干净克隆端到端：Q1 fake 全链路 phase=closed（fake 标注、
+  capability_claim=false）、needs-human 空清单、sandbox argv
+  最小可见、dashboard /console 与 /cockpit 均 200。
 - 本地 VM 全量套件有已知环境基线失败（bwrap proc 挂载不允许、
   git wrapper 剥 `core.autocrlf`、`~/.ssh` 存在假设等），本地不宣称
   全绿，以 CI 三平台为准。

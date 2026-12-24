@@ -115,6 +115,24 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   `scripts/flow.py run` 单步推进、gateway/dashboard 独立起。
 - 数据根可配（AGENT_STACK_HOME/TOPICS），仓库不存运行状态。
 
+## 设备迁移（换机器零手抄）
+
+`python3 scripts/bootstrap.py --export bundle.json` 把可移植
+配置打包单个 JSON（`export_version=1`、导出时间、来源平台）：
+agents.json 全文、config/agents.d/ 全部用户 manifest、
+secrets.env **键名清单**、已发现 agent/网关能力矩阵摘要。
+密钥**值**绝不导出（配置里误放的明文密钥字段导出时抹掉并
+点名）、绝对路径脱敏（配置根→`<config-root>`、家目录→`~`，
+不带用户名）。新设备 `python3 scripts/bootstrap.py --import
+bundle.json` 落盘：已有文件不覆盖、冲突逐项报告跳过
+（`--force` 先备份 `.bak-<时间戳>` 再覆盖）、secrets.env 按
+导出键名只补空键待重填、导入后与本机能力矩阵对比——导出时
+声明的 agent/网关本机缺失时点名并给 fallback 建议（装它、
+fallbacks 显式降级或改 default）。`--check` 只预演；导入包
+版本高于本版 fail-closed 拒绝，坏 JSON/缺字段点名。
+边界：只迁**配置**，不含 topics/life 运行数据与交付物——
+数据迁移另走备份，不混进配置包。
+
 ## 真机冒烟（把「未证明」一键变成留证）
 
 `python3 -m agent_stack.apps.discovery --smoke`（或

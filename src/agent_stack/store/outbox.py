@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -15,11 +18,21 @@ from agent_stack.store.topic import TopicStore, now, parse_ts
 DEFAULT_APPROVAL_TTL_DAYS = 7.0
 APPROVAL_TTL_ENV = "AGENT_STACK_OUTBOX_APPROVAL_TTL_DAYS"
 
-#: 审批包状态机（单向）：awaiting_approval → approved → (executed)
-#:                                    ↘ rejected
+#: 审批包状态机（单向）：awaiting_approval → approved → executing → executed
+#:                                    ↘ rejected      ↑___________|
 #:                                    approved → expired（TTL 到期未执行）
+#: executing 只能经 claim_execution 原子认领进入（approved，或租约
+#: 过期/owner 已死的 executing 回收重认领）；release_execution 是
+#: "确认未发送"的唯一回退口（持 token 才能退回 approved）。
 #: 已决/已执行/已过期一律不可再 decide——复活已执行包等于重复对外发送。
 AWAITING = "awaiting_approval"
+EXECUTING = "executing"
+
+#: 执行租约默认值（秒）。认领后执行者崩溃，租约到期（或 owner pid
+#: 已死）后另一执行者可回收重认领，旧 token 同时失效。可用构造
+#: 参数 ``execution_ttl_s`` 或环境变量覆盖；非正值 fail-closed 拒绝。
+DEFAULT_EXECUTION_TTL_S = 7200.0
+EXECUTION_TTL_ENV = "AGENT_STACK_OUTBOX_EXECUTION_TTL_S"
 
 
 def _needs_human_state():
@@ -49,7 +62,8 @@ def _check_item(item: str) -> str:
 
 class Outbox:
     def __init__(self, store: TopicStore,
-                 approval_ttl_days: float | None = None):
+                 approval_ttl_days: float | None = None,
+                 execution_ttl_s: float | None = None):
         self.store = store
         if approval_ttl_days is None:
             raw = os.environ.get(APPROVAL_TTL_ENV, "").strip()
@@ -64,6 +78,19 @@ class Outbox:
             raise ValueError(
                 f"approval_ttl_days 必须为正数，得到 {approval_ttl_days!r}")
         self.approval_ttl = timedelta(days=ttl)
+        if execution_ttl_s is None:
+            raw = os.environ.get(EXECUTION_TTL_ENV, "").strip()
+            try:
+                execution_ttl_s = (float(raw) if raw
+                                   else DEFAULT_EXECUTION_TTL_S)
+            except ValueError:
+                raise ValueError(
+                    f"{EXECUTION_TTL_ENV} 不是数字：{raw!r}") from None
+        exec_ttl = float(execution_ttl_s)
+        if not exec_ttl > 0:  # NaN 一并拒
+            raise ValueError(
+                f"execution_ttl_s 必须为正数，得到 {execution_ttl_s!r}")
+        self.execution_ttl_s = exec_ttl
 
     def prepare(self, topic: str, reason: str, files: list[str]) -> dict:
         if not self.store.exists(topic):
@@ -156,8 +183,15 @@ class Outbox:
 
     def list(self, topic: str = "") -> list[dict]:
         topics = [self.store.load(topic)] if topic else self.store.list()
-        return [self.store._read(p, {}) for t in topics
+        rows = [self.store._read(p, {}) for t in topics
                 for p in (self.store.dir(t.name) / "outbox").glob("*.json")]
+        # 认领 token 是执行者的处置凭证，不进任何列表面（看板/日志/
+        # approved_for 查询结果）；只有 claim_execution 的返回值带它。
+        for row in rows:
+            lease = row.get("execution_lease")
+            if isinstance(lease, dict) and lease.get("token"):
+                row["execution_lease"] = {**lease, "token": ""}
+        return rows
 
     def _approval_expired(self, row: dict) -> bool:
         """批准是否已过期。decided_at 缺失/解析不了按过期算——
@@ -200,7 +234,16 @@ class Outbox:
         """
         want = action_digest(action) if action is not None else ""
         for row in self.list(topic):
-            if str(row.get("state") or "") != "approved":
+            state = str(row.get("state") or "")
+            if state == EXECUTING:
+                # 执行中且租约有效：不是可放行的批准（另一执行者
+                # 正在发，再放行就是双发）。租约过期/owner 已死
+                # 的 executing 可回收，返回供 claim_execution
+                # 原子重认领——但 approved_for 本身不认领，
+                # 真正的互斥在 claim 的锁内 CAS。
+                if not self._execution_reclaimable(row):
+                    continue
+            elif state != "approved":
                 continue
             if row.get("executed"):
                 continue
@@ -208,7 +251,7 @@ class Outbox:
                 continue
             if want and str(row.get("action_sha256") or "") != want:
                 continue
-            if self._approval_expired(row):
+            if state == "approved" and self._approval_expired(row):
                 item = str(row.get("id") or "")
                 if len(item) == 16:
                     self._expire(topic, item)
@@ -229,26 +272,166 @@ class Outbox:
             return row
         return {}
 
-    def mark_executed(self, topic: str, item: str, *, evidence: str = "") -> dict:
-        """批准包执行落账：仅 approved 且未执行可迁移（锁内复核）。
+    def _execution_reclaimable(self, row: dict) -> bool:
+        """executing 租约是否可回收：到期，或 owner pid 已死。
 
-        未批准/已拒绝/已过期/重复标记一律抛错——执行标记是"对外动作
-        已发生"的账，账能被任意状态写出来，审批闸就只是装饰。
-        TTL 只闸"开始执行"（approved_for），不闸事后落账：长会话
-        跨过 TTL 后拒绝落账只会让批准留在可复用状态，更危险。
+        租约形状坏/缺失按可回收算——证明不了有人在执行的 executing
+        不能永久卡死批准；回收仍走 claim 锁内 CAS，不会双认领。
+        pid 复用是残余风险（新进程占了旧 pid 会误判在执行），
+        租约到期是兜底。
+        """
+        lease = row.get("execution_lease")
+        if not isinstance(lease, dict):
+            return True
+        # 注意不查 token：list() 面已把 token 抹掉，这里只按
+        # 到期/pid 判定；真互斥在 claim 锁内对未抹除的行复核。
+        try:
+            expires = float(lease.get("expires_ts") or 0)
+        except (TypeError, ValueError):
+            return True
+        if expires <= time.time():
+            return True
+        pid = lease.get("pid")
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            from agent_stack.ports import process as PPROC
+            if not PPROC.alive(pid):
+                return True
+        return False
+
+    def claim_execution(self, topic: str, item: str, *,
+                        owner: str = "") -> dict:
+        """原子认领执行权：approved → executing（锁内 CAS）。
+
+        并发双执行者只有一个认领成功，另一个抛 ValueError——
+        这是关掉"两个执行者同时看到 approved 都对外发送"窗口的
+        唯一闸口，approved_for 只是查询、不构成互斥。
+        executing 且租约过期/owner 已死可回收重认领，旧 token
+        随之失效（旧执行者复活也 mark 不了账）。
+        返回行含 ``execution_lease.token``，mark_executed /
+        release_execution / renew_execution 必须持它。
+        批准 TTL 在认领时复核（过期转 expired 不认领）；回收
+        重认领不复核批准 TTL——执行已经开始过，卡在半路的包
+        需要能被收尾或明确释放，而不是被 TTL 吞掉。
+        """
+        item = _check_item(item)
+        path = self.store.dir(topic) / "outbox" / f"{item}.json"
+        if not path.exists():
+            raise ValueError("outbox 项不存在")
+        token = secrets.token_hex(16)
+        claimed = False
+        reclaimed = False
+        with self.store._locked(path, {}) as row:
+            state = str(row.get("state") or "")
+            if row.get("executed"):
+                raise ValueError(f"outbox 项已执行，不可认领（id={item}）")
+            if state == "approved":
+                if self._approval_expired(row):
+                    row.update(state="expired", expired_at=now(),
+                               approval_expired=True)
+                    # 落盘后在锁外补事件；这里先标记待发。
+                    claimed = None  # type: ignore[assignment]
+                else:
+                    claimed = True
+            elif state == EXECUTING and self._execution_reclaimable(row):
+                claimed = True
+                reclaimed = True
+            else:
+                raise ValueError(
+                    f"outbox 项不可认领执行：state={state or '(空)'}"
+                    f"（id={item}，可能已有执行者持租约）")
+            if claimed:
+                row.update(
+                    state=EXECUTING,
+                    execution_lease={
+                        "token": token,
+                        "owner": str(owner or "")[:200],
+                        "pid": os.getpid(),
+                        "claimed_at": now(),
+                        "expires_ts": time.time() + self.execution_ttl_s,
+                    },
+                    execution_claims=int(row.get("execution_claims") or 0) + 1)
+        if claimed is None:
+            self._needs_human_remove(topic, item)
+            self.store.append_event(topic, {
+                "event": "outbox.approval_expired", "id": item,
+                "executed": False})
+            raise ValueError(f"批准已过期，不可认领执行（id={item}）")
+        self.store.append_event(topic, {
+            "event": "outbox.execution_claimed", "id": item,
+            "owner": str(owner or "")[:200], "reclaimed": reclaimed,
+            "executed": False})
+        return self.store._read(path, {})
+
+    def _check_lease(self, row: dict, item: str, claim_token: str) -> None:
+        lease = row.get("execution_lease")
+        held = str(lease.get("token") or "") if isinstance(lease, dict) else ""
+        if (str(row.get("state") or "") != EXECUTING or not claim_token
+                or not held
+                or not hmac.compare_digest(held, str(claim_token))):
+            raise ValueError(
+                f"outbox 执行租约无效（id={item}）："
+                "mark/release/renew 必须持 claim_execution 的 token，"
+                "租约被回收后旧 token 失效")
+
+    def renew_execution(self, topic: str, item: str, *,
+                        claim_token: str = "") -> dict:
+        """执行者续租（长会话防租约中途被回收）。"""
+        item = _check_item(item)
+        path = self.store.dir(topic) / "outbox" / f"{item}.json"
+        if not path.exists():
+            raise ValueError("outbox 项不存在")
+        with self.store._locked(path, {}) as row:
+            self._check_lease(row, item, claim_token)
+            lease = dict(row["execution_lease"])
+            lease["expires_ts"] = time.time() + self.execution_ttl_s
+            row["execution_lease"] = lease
+        return self.store._read(path, {})
+
+    def release_execution(self, topic: str, item: str, *,
+                          claim_token: str = "") -> dict:
+        """确认未发送时释放认领：executing → approved（持 token）。
+
+        只给"确定没对外发"的失败路径用；不确定发没发就不要
+        release——让租约过期回收，回收者先核证据再决定。
         """
         item = _check_item(item)
         path = self.store.dir(topic) / "outbox" / f"{item}.json"
         if not path.exists():
             raise ValueError("outbox 项不存在")
         with self.store._locked(path, {}) as row:
-            state = str(row.get("state") or "")
-            if state != "approved" or row.get("executed"):
+            if row.get("executed"):
+                raise ValueError(f"outbox 项已执行，不可释放（id={item}）")
+            self._check_lease(row, item, claim_token)
+            row.update(state="approved")
+            row.pop("execution_lease", None)
+        self.store.append_event(topic, {
+            "event": "outbox.execution_released", "id": item,
+            "executed": False})
+        return self.store._read(path, {})
+
+    def mark_executed(self, topic: str, item: str, *, evidence: str = "",
+                      claim_token: str = "") -> dict:
+        """批准包执行落账：仅 executing 且持认领 token 可迁移。
+
+        未认领直接 mark、错 token、租约已被回收后旧 token 落账
+        一律抛错——执行标记是"对外动作已发生"的账，谁都能写
+        这本账，认领互斥就只是装饰。租约到期但未被回收时
+        token 仍可落账：动作已经发生，拒绝落账只会让批准留在
+        可复用状态，更危险（与批准 TTL 不闸落账同口径）。
+        """
+        item = _check_item(item)
+        path = self.store.dir(topic) / "outbox" / f"{item}.json"
+        if not path.exists():
+            raise ValueError("outbox 项不存在")
+        with self.store._locked(path, {}) as row:
+            if row.get("executed"):
                 raise ValueError(
-                    f"outbox 项状态不允许标记执行：state={state or '(空)'} "
-                    f"executed={bool(row.get('executed'))}（id={item}）")
-            row.update(executed=True, executed_at=now(),
+                    f"outbox 项已执行，不可重复标记（id={item}）")
+            self._check_lease(row, item, claim_token)
+            row.update(state="executed", executed=True,
+                       executed_at=now(),
                        evidence=str(evidence or "")[:1000])
+            row.pop("execution_lease", None)
         self._needs_human_remove(topic, item)
         self.store.append_event(topic, {"event": "outbox.executed", "id": item,
                                        "executed": True})

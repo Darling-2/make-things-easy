@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.flow.attempt_ledger import (  # noqa: E402
-    append_attempt, append_attempt_record, read_attempts, recommend)
+    append_attempt, append_attempt_record, current_fence, fence_epoch,
+    read_attempts, recommend)
 from agent_stack.store.transcripts import record, redact  # noqa: E402
 
 
@@ -105,6 +106,46 @@ class CalibrationTests(unittest.TestCase):
             for i in range(5):
                 self.assertTrue(append_attempt(td, {"arm": "x", "calls": i}))
             self.assertEqual(len(read_attempts(td)), 5)
+
+
+
+class AttemptFencingTests(unittest.TestCase):
+    def test_stale_epoch_write_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            ok, _ = append_attempt_record(
+                td, {"unit_id": "u1", "epoch": 2, "verify_ok": True})
+            self.assertTrue(ok)
+            # 旧 attempt 复活写旧 epoch：拒账，不进校准样本
+            ok2, info = append_attempt_record(
+                td, {"unit_id": "u1", "epoch": 1, "verify_ok": False})
+            self.assertFalse(ok2)
+            self.assertTrue(info["fenced"])
+            self.assertEqual(info["current_epoch"], 2)
+            rows = read_attempts(td)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["epoch"], 2)
+            # 同 epoch 与更高 epoch 正常落账；其它 Unit 不受影响
+            self.assertTrue(append_attempt(
+                td, {"unit_id": "u1", "epoch": 2, "verify_ok": True}))
+            self.assertTrue(append_attempt(
+                td, {"unit_id": "u2", "epoch": 0, "verify_ok": True}))
+
+    def test_fence_epoch_advances_before_new_attempt_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(current_fence(td, "u1"), -1)
+            # 恢复路径递增 epoch 后编排层主动推进 fence：
+            # 新 attempt 还没写账，旧 epoch 写入已先被拒
+            self.assertEqual(fence_epoch(td, "u1", 3), 3)
+            self.assertEqual(fence_epoch(td, "u1", 2), 3)  # 只进不退
+            ok, info = append_attempt_record(
+                td, {"unit_id": "u1", "epoch": 2, "verify_ok": True})
+            self.assertFalse(ok)
+            self.assertTrue(info["fenced"])
+            self.assertTrue(append_attempt(
+                td, {"unit_id": "u1", "epoch": 3, "verify_ok": True}))
+            # 无 epoch 旧调用方兼容：不参与 fencing
+            self.assertTrue(append_attempt(
+                td, {"unit_id": "u1", "verify_ok": True}))
 
 
 if __name__ == "__main__":

@@ -416,6 +416,8 @@ def _sandbox(pdir: Path, inner: list[str],
         hide_paths=tuple(hide),
         env=env or {},
         enabled=os.environ.get("AGENT_STACK_MANAGER_SANDBOX") != "0",
+        # pydeps 按 manager 会话隔离，旧共享 ~/life/pydeps 不挂入。
+        pydeps=True, pydeps_key="manager",
         label="manager")
     if "降级" in note or "未隔离" in note:
         print(f"  ! manager 会话沙箱{note}", file=sys.stderr)

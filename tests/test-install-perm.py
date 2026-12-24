@@ -154,11 +154,17 @@ import life as L  # noqa: E402
 _att = Path(tempfile.mkdtemp(prefix="att-"))
 try:
     _a = L.sandboxed_cmd("life", "p", "m", _att)
-    # life overlay 仍用共享 pydeps（已知残余面，见 RELIABILITY_SECURITY_ZH.md）
-    check("pydeps 以 --bind（可写）挂进实现者沙箱",
-          _mounts(_a, _shared_pyd) == ["--bind"], str(_mounts(_a, _shared_pyd)))
-    check("PIP_TARGET 指向 pydeps", "PIP_TARGET" in _a)
-    check("PYTHONPATH 指向 pydeps", "PYTHONPATH" in _a)
+    # life overlay 已切隔离 pydeps：旧共享根不挂入，挂的是按
+    # workdir 派生的专属目录，PIP_TARGET 指向它。
+    _iso = str(SB.pydeps_dir(_att / "artifact"))
+    check("隔离 pydeps 以 --bind（可写）挂进实现者沙箱",
+          "--bind" in _mounts(_a, _iso), str(_mounts(_a, _iso)))
+    check("旧共享 pydeps 根不挂入实现者沙箱（投毒面关闭）",
+          _mounts(_a, _shared_pyd) == [], str(_mounts(_a, _shared_pyd)))
+    check("PIP_TARGET 指向隔离 pydeps",
+          "PIP_TARGET" in _a and _iso in _a)
+    check("PYTHONPATH 已配（bootstrap 在前，pydeps 不遮蔽 stdlib）",
+          "PYTHONPATH" in _a)
     check("放开了 PEP 668（externally-managed 会拒绝一切安装，哪怕设了 target）",
           "PIP_BREAK_SYSTEM_PACKAGES" in _a,
           "Debian 的 pip 会因为 externally-managed-environment 直接拒绝")

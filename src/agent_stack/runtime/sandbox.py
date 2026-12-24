@@ -46,6 +46,14 @@
 网络：`allow_network=False` 时优先 `--unshare-net`；netns 不可用时
 **不静默开网**——返回 note 明示"警告：网络未隔离"，且
 `AGENT_STACK_REQUIRE_NETNS=1` 时直接拒绝（raise SandboxUnavailable）。
+`allow_network=True` 时与宿主共用 netns，bwrap 本身做不了 IP 过滤：
+回环（dashboard/gateway）与私网默认可达。egress 收口只有 env 层
+代理闸：运维设 `AGENT_STACK_EGRESS_PROXY` 后沙箱强制
+http(s)_proxy/all_proxy 指向它且 `NO_PROXY` 清空（回环也走代理，
+由代理拒私网）；`AGENT_STACK_REQUIRE_EGRESS_GUARD=1` 时没设代理
+直接拒绝联网会话。**诚实边界**：env 代理只约束守规矩的工具，
+直连 socket 不受约束——真 IP 过滤需要 pasta/slirp 类用户态网络
+或宿主防火墙，本机两者皆无，不假装封了。
 
 没装 bwrap 时降级为"只做词表拦截"，并在返回值里明确标注——不静默降级。
 
@@ -79,6 +87,14 @@ SANDBOXED_ENV = "AGENT_STACK_SANDBOXED"
 #: =1 时 netns 不可用且 allow_network=False 直接拒绝执行（fail-closed），
 #: 而不是带警告降级。给"宁可不跑也不能联网"的部署用。
 REQUIRE_NETNS_ENV = "AGENT_STACK_REQUIRE_NETNS"
+
+#: egress 代理闸：联网会话强制走的代理（http/https/socks5 URL）。
+#: 代理本身负责拒绝回环/私网目标；沙箱只负责把 env 钉死且清空
+#: NO_PROXY，不让会话声明绕过。直连 socket 不受 env 约束（见模块头）。
+EGRESS_PROXY_ENV = "AGENT_STACK_EGRESS_PROXY"
+#: =1 时联网会话没设 EGRESS_PROXY 直接拒绝（fail-closed）。
+REQUIRE_EGRESS_GUARD_ENV = "AGENT_STACK_REQUIRE_EGRESS_GUARD"
+_EGRESS_PROXY_OK = re.compile(r"^(?:https?|socks5h?)://[^\s/]+(?::\d+)?/?$")
 
 #: 最小可见沙箱里的 HOME：tmpfs /tmp 下的空目录，宿主 HOME 不可见。
 SANDBOX_HOME = "/tmp/home"
@@ -503,9 +519,46 @@ def _network_args(allow_network: bool, *, nested: bool = False,
     return [], warn
 
 
+def _egress_env_args(allow_network: bool) -> tuple[list[str], str]:
+    """联网会话的 egress 代理闸 env 参数 + 警告。
+
+    设了 EGRESS_PROXY：强制大小写 http_proxy/https_proxy/all_proxy
+    指向它（后写 setenv 覆盖 env 声明里的代理变量），NO_PROXY/no_proxy
+    清空——回环/私网也走代理，由代理拒绝，不留直连豁免名单。
+    没设：REQUIRE_EGRESS_GUARD=1 时拒绝；否则警告进 note 明示
+    回环/私网可达，不静默。代理 URL 形状非法直接报错（配置错误
+    fail-closed，不拼半条闸）。allow_network=False 时 netns 已断网，
+    不需要闸。
+    """
+    if not allow_network:
+        return [], ""
+    proxy = (os.environ.get(EGRESS_PROXY_ENV) or "").strip()
+    if not proxy:
+        if os.environ.get(REQUIRE_EGRESS_GUARD_ENV) == "1":
+            raise SandboxUnavailable(
+                f"egress 代理闸未配置：联网会话要求 {EGRESS_PROXY_ENV}"
+                f"（{REQUIRE_EGRESS_GUARD_ENV}=1 拒绝执行）")
+        return [], (f"egress 未设代理闸：回环/私网可达"
+                    f"（设 {EGRESS_PROXY_ENV} 收口）")
+    if not _EGRESS_PROXY_OK.match(proxy):
+        raise SandboxUnavailable(
+            f"{EGRESS_PROXY_ENV} 形状非法（须 http/https/socks5 URL）："
+            f"{proxy!r}")
+    out: list[str] = []
+    for key in ("http_proxy", "https_proxy", "all_proxy",
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        out += ["--setenv", key, proxy]
+    out += ["--setenv", "NO_PROXY", "", "--setenv", "no_proxy", ""]
+    return out, ""
+
+
 def _note(base: str, warn: str) -> str:
     """降级警告拼进 note，但保留 base 前缀（调用方按前缀判隔离状态）。"""
     return f"{base}（{warn}）" if warn else base
+
+
+def _join_warn(*warns: str) -> str:
+    return "；".join(w for w in warns if w)
 
 
 def _minimal_system_args() -> list[str]:
@@ -673,12 +726,13 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
     # 验证/假设命令默认无网络：验收只该检查产物，不该外联、
     # 下载或把工作区内容发出去。确需网络的调用方显式 opt-in。
     net_args, net_warn = _network_args(allow_network)
+    egress_args, egress_warn = _egress_env_args(allow_network)
 
     prepared = _prepare_pydeps(Path(wd), pydeps_key, create=True)
 
     # env 契约：--clearenv + 安全白名单（PATH 已清洗）；宿主 HOME
     # 不可见，HOME 指向 tmpfs 里的空目录，工具写 ~/.cache 落 tmpfs。
-    argv = [BWRAP, *_env_args(None, home=SANDBOX_HOME),
+    argv = [BWRAP, *_env_args(None, home=SANDBOX_HOME), *egress_args,
             *_minimal_system_args(),
             "--unshare-pid", "--new-session", "--die-with-parent",
             "--chdir", str(wd), *net_args]
@@ -708,7 +762,7 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
     # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载
     # （wd、/tmp）不受影响。
     argv += ["--remount-ro", "/", "/bin/sh", "-c", cmd]
-    return argv, _note("bwrap 已隔离", net_warn)
+    return argv, _note("bwrap 已隔离", _join_warn(net_warn, egress_warn))
 
 
 _USERNS_OK: bool | None = None
@@ -883,6 +937,9 @@ def wrap_overlay_session(
         env: dict[str, str] | None = None,
         enabled: bool = True,
         allow_network: bool = True,
+        pydeps: bool = False,
+        pydeps_key: str = "",
+        writable_pydeps: bool = True,
         label: str = "overlay") -> tuple[list[str], str]:
     """overlay agent 会话的默认拒绝最小可见包装（life/manager/topic）。
 
@@ -920,6 +977,14 @@ def wrap_overlay_session(
     不进会话。命名路径先 resolve 再判定：symlink 指向根/HOME
     本身/密钥分区与直接点名同罪拒绝；writable_paths 拒绝 symlink
     本身。挂载 src=resolved、dst=原路径，profile 路径解析不变。
+
+    `pydeps=True` 时挂本 topic/session 专属隔离 pydeps（口径同
+    `wrap`/`wrap_argv`：`pydeps_key` 或 wd 里的 topics/<name> 派生，
+    旧共享 `~/life/pydeps` 本身永不挂入，bootstrap 把隔离目录插到
+    stdlib 之后，PIP_TARGET 指向隔离目录）——overlay 会话不再是
+    跨 topic 投毒的最后一面。建不出来明确降级留痕，不回退共享目录。
+    联网会话的 egress 代理闸同 `_egress_env_args`（env 层，诚实边界
+    见模块头）。
     """
     if not argv:
         raise ValueError("argv 不能为空")
@@ -937,6 +1002,7 @@ def wrap_overlay_session(
         return inner, _note("已在沙箱内（外层已隔离），不重复套娃", net_warn)
     _reject_root_path(wd, "wd")
     net_args, net_warn = _network_args(allow_network)
+    egress_args, egress_warn = _egress_env_args(allow_network)
 
     warnings: list[str] = []
     closure, closure_warnings = _toolchain_closure(inner, wd)
@@ -980,10 +1046,16 @@ def wrap_overlay_session(
             "本机 bwrap 不支持 overlay，overlay 树降级为只读绑定："
             + "、".join(str(dst) for dst, _ in overlays))
 
+    prepared = (_prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
+                if pydeps else None)
+    if pydeps and prepared is None:
+        warnings.append("隔离 pydeps 建不出来，未挂载"
+                        "（不回退旧共享 ~/life/pydeps）")
     home = os.environ.get("HOME") or ""
     out = [BWRAP,
            *_env_args(env, home=home if home and home != "/"
                       else SANDBOX_HOME),
+           *egress_args,
            *_minimal_system_args(),
            "--unshare-pid", "--new-session", "--die-with-parent",
            "--chdir", str(wd)]
@@ -1013,6 +1085,27 @@ def wrap_overlay_session(
         out += ["--bind", str(src), str(dst)]
         mounted.append(dst)
         mounted_src.append(src)
+    if prepared is not None:
+        pydeps_dir_path, bootstrap = prepared
+        out += ["--ro-bind", str(bootstrap), str(bootstrap),
+                "--ro-bind-try", str(pydeps_dir_path),
+                str(pydeps_dir_path)]
+        if writable_pydeps:
+            out += ["--bind", str(pydeps_dir_path),
+                    str(pydeps_dir_path)]
+        # 后写 setenv 覆盖 env 声明的 PYTHONPATH/PIP_TARGET；
+        # PIP_BREAK_SYSTEM_PACKAGES：Debian pip 的 PEP 668 检查在
+        # PIP_TARGET 已设时仍拒绝安装，而 target 是我们自己的隔离
+        # 目录、没碰系统 site-packages（实测 2026-11-02）。
+        out += _pydeps_env_args(
+            pydeps_dir_path, bootstrap, wd,
+            str((env or {}).get("PYTHONPATH") or ""),
+            visible_roots=tuple(dst for dst, _ in read_only),
+            writable=writable_pydeps)
+        if writable_pydeps:
+            out += ["--setenv", "PIP_BREAK_SYSTEM_PACKAGES", "1"]
+        mounted.append(pydeps_dir_path)
+        mounted_src.append(pydeps_dir_path)
     for raw in hide_paths:
         p = Path(raw).expanduser()
         if not p.is_absolute():
@@ -1043,7 +1136,7 @@ def wrap_overlay_session(
                       fallback="minimal-visibility")
         note += ("（降级：" + "；".join(warnings)
                  + "；仍最小可见，未回退全盘）")
-    return out, _note(note, net_warn)
+    return out, _note(note, _join_warn(net_warn, egress_warn))
 
 
 def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
@@ -1102,6 +1195,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     for path in (*read_only_paths, *tmpfs_paths, *toolchain_paths):
         _reject_root_path(Path(path), "read_only/tmpfs/toolchain_paths")
     net_args, net_warn = _network_args(allow_network)
+    egress_args, egress_warn = _egress_env_args(allow_network)
 
     prepared = _prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
 
@@ -1128,7 +1222,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     host_home = os.environ.get("HOME") or ""
     home_value = host_home if strict and host_home and host_home != "/" \
         else SANDBOX_HOME
-    out = [BWRAP, *_env_args(env, home=home_value),
+    out = [BWRAP, *_env_args(env, home=home_value), *egress_args,
            *_minimal_system_args(),
            "--unshare-pid", "--new-session", "--die-with-parent",
            "--chdir", str(wd)]
@@ -1183,8 +1277,8 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
             _emit_strict_degraded(warnings)
             note += ("（降级：" + "；".join(warnings)
                      + "；仍最小可见，未回退全盘）")
-        return out, _note(note, net_warn)
-    return out, _note("bwrap 已隔离", net_warn)
+        return out, _note(note, _join_warn(net_warn, egress_warn))
+    return out, _note("bwrap 已隔离", _join_warn(net_warn, egress_warn))
 
 
 def wrap_quad(argv: list[str], wd: Path, *, profile: str,

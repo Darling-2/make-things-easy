@@ -24,6 +24,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets as _secrets
 import subprocess
 import sys
 import threading
@@ -671,6 +672,78 @@ def _dash_token() -> str:
 
 DASH_TOKEN = _dash_token()
 
+# ── 角色化凭据（read < operate < approve）────────────────────────
+# 配置口径：AGENT_DASH_TOKEN_READ/_OPERATE/_APPROVE（或密钥分区
+# DASH_TOKEN_READ/_OPERATE/_APPROVE）分级发令牌；旧单令牌
+# AGENT_DASH_TOKEN / DASH_TOKEN 兼容 = approve 全权（明示：想降权
+# 必须改发分级令牌并撤旧令牌）。read 只能看；operate 可执行普通
+# 动作/改限额；approve 才能 outbox decide / strategy accept。
+ROLE_RANK = {"read": 1, "operate": 2, "approve": 3}
+APPROVE_ACTIONS = {"outbox_approve", "outbox_reject", "strategy_accept"}
+
+
+def _role_token(role: str) -> str:
+    tok = os.environ.get(f"AGENT_DASH_TOKEN_{role.upper()}", "").strip()
+    if tok:
+        return tok
+    try:
+        return STACKCONF.secret(f"DASH_TOKEN_{role.upper()}")
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到分级令牌按未配置，旧单令牌口径兜底）
+        return ""
+
+
+DASH_ROLE_TOKENS = {r: _role_token(r) for r in ROLE_RANK}
+
+
+def _configured_role_tokens() -> dict:
+    """当前生效的 {role: token}（每次现读模块全局，测试可 patch）。
+
+    旧单令牌 DASH_TOKEN 映射 approve；与分级令牌同值时取高角色。
+    """
+    out = {r: t for r, t in (DASH_ROLE_TOKENS or {}).items() if t}
+    if DASH_TOKEN:
+        out["approve"] = DASH_TOKEN
+    return out
+
+
+def _any_token_configured() -> bool:
+    return bool(_configured_role_tokens())
+
+
+# 服务端会话表：cookie 只带随机 session id，不再是 token 本体；
+# 登出/过期即失效，cookie 泄露也不能反推令牌。重启即全失效（重登）。
+_SESSIONS: dict = {}
+_SESSIONS_LOCK = threading.Lock()
+_SESSION_TTL_S = 30 * 24 * 3600
+
+
+def _new_session(role: str) -> str:
+    sid = _secrets.token_urlsafe(32)
+    now = time.time()
+    with _SESSIONS_LOCK:
+        for k in [k for k, v in _SESSIONS.items() if v[1] <= now]:
+            _SESSIONS.pop(k, None)
+        _SESSIONS[sid] = (role, now + _SESSION_TTL_S)
+    return sid
+
+
+def _session_role(sid: str) -> str | None:
+    if not sid:
+        return None
+    with _SESSIONS_LOCK:
+        item = _SESSIONS.get(sid)
+        if item is None:
+            return None
+        if item[1] <= time.time():
+            _SESSIONS.pop(sid, None)
+            return None
+        return item[0]
+
+
+def _drop_session(sid: str) -> None:
+    with _SESSIONS_LOCK:
+        _SESSIONS.pop(sid, None)
+
 MAX_BODY_BYTES = 64 * 1024
 # 超限响应前只做有界排空：Windows 上直接 RST 会让客户端收不到 413，但
 # 完整读取大/慢请求体又会耗尽线程。超过任一边界就响应并关闭连接。
@@ -996,23 +1069,46 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
-    def _token_ok(self) -> bool:
-        """门二：配了 DASH_TOKEN 时必须带对令牌（?t= 首次 / cookie 之后）。"""
-        if not DASH_TOKEN:
-            return True
+    def _cookie(self, name: str) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
+    def _auth_role(self) -> str | None:
+        """当前请求角色：会话 cookie（dash_session）或 ?t= 分级令牌。
+
+        未配任何令牌时返回 "approve"（旧口径：私有网段内全权，
+        写入口另有 DASH_TOKEN 必配门）。旧 dash_token cookie（值=
+        token 本体）不再接受——升级后须重新登录换会话。
+        """
+        tokens = _configured_role_tokens()
+        if not tokens:
+            return "approve"
+        role = _session_role(self._cookie("dash_session"))
+        if role:
+            return role
         import hmac
         from urllib.parse import parse_qs, urlparse
 
-        q = parse_qs(urlparse(self.path).query)
-        given = (q.get("t") or [""])[0]
+        given = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
         if not given:
-            cookie = self.headers.get("Cookie") or ""
-            for part in cookie.split(";"):
-                k, _, v = part.strip().partition("=")
-                if k == "dash_token":
-                    given = v
-                    break
-        return bool(given) and hmac.compare_digest(given, DASH_TOKEN)
+            return None
+        matched = None
+        for cand_role, cand in tokens.items():
+            if hmac.compare_digest(given, cand):
+                if matched is None or ROLE_RANK[cand_role] > ROLE_RANK[matched]:
+                    matched = cand_role
+        return matched
+
+    def _token_ok(self) -> bool:
+        """门二：配了令牌时必须带对令牌/会话（角色另在写入口判）。"""
+        return self._auth_role() is not None
+
+    def _role_at_least(self, need: str) -> bool:
+        role = self._auth_role()
+        return role is not None and ROLE_RANK[role] >= ROLE_RANK[need]
 
     def _drain_request_body(self, length: int) -> bool:
         """在总时限内排空至多 MAX_BODY_DRAIN_BYTES；返回是否完整读完。"""
@@ -1086,7 +1182,7 @@ class Handler(BaseHTTPRequestHandler):
         """v6.5.4 登录入口：私有网段内、无需已有令牌。
 
         限速 10 次/5 分钟/IP（防口令爆破）；hmac 常数时间比较；成功种与
-        ?t= 同款的 dash_token cookie（HttpOnly+SameSite=Strict，30 天）。
+        服务端会话 cookie dash_session（随机 id 非 token 本体，30 天）。
         """
         import hmac
 
@@ -1122,10 +1218,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, b"expected json object", "text/plain")
             return
         given = str(payload.get("token") or "")
-        if not DASH_TOKEN:
+        if not _any_token_configured():
             self._send(403, b"forbidden: login requires DASH_TOKEN", "text/plain")
             return
-        if not given or not hmac.compare_digest(given, DASH_TOKEN):
+        role = None
+        for cand_role, cand in _configured_role_tokens().items():
+            if given and hmac.compare_digest(given, cand):
+                if role is None or ROLE_RANK[cand_role] > ROLE_RANK[role]:
+                    role = cand_role
+        if role is None:
             self._send(422, json.dumps({"ok": False, "why": "口令不对"},
                                        ensure_ascii=False).encode("utf-8"),
                        "application/json; charset=utf-8")
@@ -1133,7 +1234,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"ok": True, "redirect": "/console"},
                                    ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8",
-                   [("Set-Cookie", f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; "
+                   [("Set-Cookie", f"dash_session={_new_session(role)}; Path=/; HttpOnly; "
                                    f"SameSite=Strict; Max-Age=2592000")])
 
     def _client_ok(self) -> bool:
@@ -1235,11 +1336,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] == "/api/console/login":
             self._handle_login()
             return
+        if self.path.split("?")[0] == "/api/console/logout":
+            _drop_session(self._cookie("dash_session"))
+            self._send(200, b'{"ok": true}', "application/json",
+                       [("Set-Cookie", "dash_session=; Path=/; HttpOnly; "
+                         "SameSite=Strict; Max-Age=0")])
+            return
         if not self._client_ok():
             self._send(403, b"forbidden: LAN only + token required", "text/plain")
             return
-        if not DASH_TOKEN:
-            self._send(403, b"forbidden: writing limits requires DASH_TOKEN", "text/plain")
+        if not _any_token_configured():
+            self._send(403, b"forbidden: writing requires a dashboard token", "text/plain")
+            return
+        if not self._role_at_least("operate"):
+            self._send(403, b"forbidden: read role cannot write", "text/plain")
             return
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -1276,6 +1386,11 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json; charset=utf-8", [("Retry-After", "300")])
             return
         if self.path.split("?")[0] == "/api/console/action":
+            if str(payload.get("action") or "") in APPROVE_ACTIONS \
+                    and not self._role_at_least("approve"):
+                self._send(403, b"forbidden: approve role required",
+                           "text/plain")
+                return
             try:
                 res = CONSOLE.action(payload, who="web")
             except Exception as exc:  # noqa: BLE001
@@ -1322,8 +1437,8 @@ class Handler(BaseHTTPRequestHandler):
         extra = [("Location", dest)]
         if set_cookie:
             extra.append(("Set-Cookie",
-                          f"dash_token={DASH_TOKEN}; Path=/; HttpOnly; "
-                          "SameSite=Strict; Max-Age=2592000"))
+                          f"dash_session={_new_session(self._auth_role() or 'read')}; "
+                          "Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"))
         self._send(302, b"", "text/plain", extra)
 
     def _get(self) -> None:
@@ -1345,10 +1460,10 @@ class Handler(BaseHTTPRequestHandler):
         # 否则查询串原样保留（含 demo/tab/topic 等深链键）。
         if page in LEGACY_REDIRECTS:
             self._redirect_page(LEGACY_REDIRECTS[page], query,
-                                set_cookie=bool(DASH_TOKEN)
+                                set_cookie=_any_token_configured()
                                 and self._token_ok())
             return
-        if DASH_TOKEN and not self._token_ok():
+        if _any_token_configured() and not self._token_ok():
             # v6.5.4：HTML 页面给出**可用的入口**而不是光秃秃的 401——
             # 其他设备打开网址直接输口令即可进入（登录页自校验+种 cookie，
             # 限速 10 次/5 分钟/IP，常数时间比较）。API 路径保持 401 明文，
@@ -1364,7 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
         # 首次用 ?t= 打开规范页面：种 cookie 并跳回同一页（摘 t、留深链键），
         # 之后 URL 里不用带令牌。只对 HTML 页面做——API 带 ?t= 直接返回数据，
         # 否则 `curl /api/state?t=xxx` 会拿到 302 而不是 JSON。
-        if DASH_TOKEN and has_token_param and page in PAGE_ROUTES:
+        if _any_token_configured() and has_token_param and page in PAGE_ROUTES:
             self._redirect_page(page, query, set_cookie=True)
             return
         if page == "/api/limits":
@@ -1721,7 +1836,7 @@ def main() -> int:
     if bind is None:
         bind = os.environ.get("AGENT_DASHBOARD_BIND", "").strip() or "127.0.0.1"
 
-    if not _is_loopback_bind(bind) and not DASH_TOKEN:
+    if not _is_loopback_bind(bind) and not _any_token_configured():
         print(
             "agent-dashboard: 拒绝在未设置 DASH_TOKEN 时监听非回环地址 "
             f"{bind!r}；请在 config/private/secrets.env（或 config/stack.env）或 AGENT_DASH_TOKEN 中设置令牌，"

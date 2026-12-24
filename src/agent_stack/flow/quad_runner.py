@@ -1478,6 +1478,36 @@ def _phase2_verify(text: str) -> str:
     return body.split("## Verify Output", 1)[1].split("## Diff", 1)[0].strip()
 
 
+def _attempt_fenced(ctx: QuadContext, uid: str, epoch0: int,
+                    where: str) -> bool:
+    """长调用（checker/task 会话）返回后校验 Unit epoch 未前进。
+
+    恢复/返工路径会递增 epoch 并接管 Unit；旧 attempt 此时复活
+    写结果/判定，等于用过期结论覆盖新一轮。epoch 已前进 →
+    推进 attempt fence 注册表、落事件、返回 True（调用方拒写）。
+    读不到 Unit 按未 fence 处理（后续 CAS/ensure_running 兜底），
+    不因一次读失败误杀合法结果。
+    """
+    try:
+        fresh = ctx.store.load(uid)
+    except Exception:  # noqa: swallow（读不到不误判 fence，后续写路径自有守卫）
+        return False
+    if int(fresh.epoch) == int(epoch0):
+        return False
+    try:
+        from agent_stack.flow.attempt_ledger import fence_epoch
+        fence_epoch(ctx.topics.dir(ctx.topic), uid, int(fresh.epoch))
+    except Exception:  # noqa: swallow（fence 注册失败仍拒写本次结果，事件照落）
+        pass
+    try:
+        ctx.store.append_event(uid, {
+            "event": "unit.attempt.fenced", "where": where,
+            "stale_epoch": int(epoch0), "current_epoch": int(fresh.epoch)})
+    except Exception:  # noqa: swallow（事件落不了不改变拒写结论）
+        pass
+    return True
+
+
 def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            material: str, producer_model: str = "", *,
            exclude_family_extra: str = "",
@@ -1486,6 +1516,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            count_round: bool = True) -> tuple[dict, bool, bool]:
     _ensure_running(ctx, u)
     u = ctx.store.load(u.unit_id)
+    epoch0 = int(u.epoch)
     # 三档盲审策略：
     # - standard/full：默认要求跨家族盲审，不再以环境是否已配置
     #   ≥2 个模型家族为前提（多家族时真独立，单家族时显式降级）；
@@ -1589,6 +1620,13 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
     uid = u.unit_id
+    if _attempt_fenced(ctx, uid, epoch0, f"check.{label}"):
+        # 旧 epoch 的判定不合并进新一轮 Unit、不进 attempt 账；
+        # 按 infra 返回，调用方走重试/恢复口径而不是采信过期结论。
+        return ({"verdict": "error", "infra": True, "fenced": True,
+                 "reasons": [f"attempt 已被 epoch fence："
+                             f"stale={epoch0}，判定丢弃"]},
+                False, True)
     streak = 0
     for attempt in range(4):
         fresh = ctx.store.load(uid)
@@ -1620,6 +1658,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
             "confidence": verdict.get("confidence"),
             "evidence_coverage": verdict.get("evidence_coverage"),
             "verify_ok": passed, "rework": not passed and not infra,
+            "epoch": epoch0,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
         pass
@@ -3002,6 +3041,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                         f"{type(exc).__name__}: {exc}")
                     raise
 
+        wave_epoch = int(u.epoch)
         from concurrent.futures import ThreadPoolExecutor, as_completed
         failures = {}
         pauses = []
@@ -3015,6 +3055,13 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 task_id = futures[future]
                 try:
                     result = future.result()
+                    if _attempt_fenced(ctx, u.unit_id, wave_epoch,
+                                       f"task.{task_id}"):
+                        # 旧 epoch 的 task 结果不合并、不落 runs、
+                        # 不计 completed；新一轮按自己的计划重跑。
+                        failures[task_id] = (
+                            f"attempt 已被 epoch fence：stale={wave_epoch}")
+                        continue
                     if result.get("isolated"):
                         result = _merge_isolated_result(ctx, u, wt, result)
                 except QuadPauseRequested as exc:
@@ -3046,6 +3093,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                         "execution_mode": u.execution_mode,
                         "verify_ok": ok, "rework": not ok,
                         "adopted": bool(result.get("merged") or result.get("committed")),
+                        "epoch": wave_epoch,
                         "spec": u.spec or {}})
                 except Exception:  # noqa: swallow（attempt 账本失败不阻断任务落盘）
                     pass

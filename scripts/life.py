@@ -1122,42 +1122,6 @@ def _provider_env() -> dict[str, str]:
         return {}
 
 
-def _pydeps_env() -> tuple[Path | None, dict[str, str]]:
-    """pip 可写点 `~/life/pydeps` + 环境。建不出来返回 (None, {})。
-
-    PYTHONPATH 只保留沙箱里真可见的条目（相对路径、仓库与 pydeps
-    之下）；指向宿主其它位置的条目在最小可见下本就不存在，留着
-    只会误导 import 失败的排查。
-    """
-    pydeps = HOME / "life" / "pydeps"
-    try:
-        pydeps.mkdir(parents=True, exist_ok=True)
-    except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了，不是致命错）
-        return None, {}
-    _pp = str(pydeps)
-    _roots = (_pp, str(STACK))
-    _old = os.environ.get("PYTHONPATH") or ""
-    _keep = [e for e in (_old.split(":") if _old else [])
-             if e and e != _pp
-             and (not e.startswith("/")
-                  or any(e == r or e.startswith(r + "/") for r in _roots))]
-    return pydeps, {
-        "PYTHONPATH": ":".join([_pp, *_keep]),
-        # PIP_TARGET 让 `pip install x` 直接落到 pydeps，不用记 --target；
-        # 关掉缓存和版本检查，否则会去写只读的 ~/.cache 而报错。
-        "PIP_TARGET": _pp,
-        "PIP_NO_CACHE_DIR": "1",
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-        # Debian/Ubuntu 的 pip 会以 PEP 668（externally-managed-environment）
-        # 拒绝一切安装，**哪怕已经设了 PIP_TARGET**。而 PIP_TARGET 指向的
-        # 是我们自己的 `~/life/pydeps`，根本没碰系统 site-packages——
-        # 这个检查在这里保护的是"别改系统 python"，而我们要改的不是它。
-        # 不放开的话，提示词写着"可以 pip install"、沙箱也挂好了可写目录，
-        # 实际一条都装不进去（实测 2026-11-02 14:5x）。
-        "PIP_BREAK_SYSTEM_PACKAGES": "1",
-    }
-
-
 def agent_session(prompt: str, *, role: str, model: str = "",
                   writable: Path | None = None,
                   hide: tuple[Path, ...] = (), timeout: float = 0,
@@ -1224,9 +1188,8 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     except OSError:
         wd = LIFE
 
-    pydeps, sandbox_env = _pydeps_env()
     writable_paths = tuple(
-        p for p in (_profile_dir(profile), target, pydeps) if p is not None)
+        p for p in (_profile_dir(profile), target) if p is not None)
     # 角色要读的宿主路径显式点名只读挂入，不再靠全盘只读顺带可见：
     # 探索者读归档与 needs-human，提案者读 attempts 历史；盲审审计
     # 恰恰相反，attempts 不挂载（沙箱里不存在，见 ROLE_SESSIONS）。
@@ -1239,8 +1202,11 @@ def agent_session(prompt: str, *, role: str, model: str = "",
         read_only_paths=read_only,
         writable_paths=writable_paths,
         hide_paths=(*hide, *_session_hide(profile)),
-        env={**sandbox_env, **_provider_env()},
+        env=_provider_env(),
         enabled=bool(cfg().get("sandbox", True)),
+        # pydeps 按角色隔离（life-explore/propose/audit 互不可见），
+        # 旧共享 ~/life/pydeps 不再挂入——跨会话投毒面关闭。
+        pydeps=True, pydeps_key=f"life-{role}",
         label=f"life-{role}")
     if "降级" in note or "未隔离" in note:
         print(f"            ! {role} 会话沙箱{note}")
@@ -1376,9 +1342,10 @@ def implement_prompt(proposal: dict, aid: str) -> str:
         f"3. 不要修改当前目录之外的任何文件，不要 sudo，不要重启服务\n"
         f"4. 最后用一句话说明产物是什么\n\n"
         f"环境说明：你在只读沙箱里运行，仓库和系统配置都不可写（写了也不生效）。"
-        f"**但你可以装 Python 包**：`pip install <包名>` 会落到 ~/life/pydeps，"
-        f"装完直接 import 就能用（PYTHONPATH 已经配好），不污染系统 python，"
-        f"删掉那个目录就完全回退。不要加 --user，也不要 sudo。\n"
+        f"**但你可以装 Python 包**：`pip install <包名>` 会落到本任务专属的"
+        f"隔离 pydeps 目录（PIP_TARGET 已配好），装完直接 import 就能用，"
+        f"不污染系统 python，也看不到其它任务装的包。不要加 --user，"
+        f"也不要 sudo。\n"
         f"需要**系统级**的包（apt）时，沙箱里 sudo 必然失败（no_new_privs）："
         f"不要硬试，把包名一行一个写进 `{ATTEMPTS / aid}/apt-request.txt`，"
         f"外层会走 priv-exec 装好后**再给你一次机会**（同一次尝试，接着做）。\n"
@@ -3496,12 +3463,13 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
     if model:
         inner += ["-m", model]
 
-    # **pip 的可写点**与实现者会话共用 `_pydeps_env` 一份（用户
+    # **pip 的可写点**走 wrap_overlay_session 的隔离 pydeps（用户
     # 2026-11-02 追问"为什么 pip 还没有权限"——原来这条路径另写一份
-    # bwrap 参数、漏了 pydeps；现在两条路径同一包装，不再各写一份）。
-    pydeps, sandbox_env = _pydeps_env()
+    # bwrap 参数、漏了 pydeps）。按 workdir 派生：attempt 在
+    # topics/<name> 下时与该 topic 的 verify/Quad 会话共用同一隔离
+    # 目录，其它 topic 互不可见；旧共享 ~/life/pydeps 不再挂入。
     writable_paths = tuple(
-        p for p in (_profile_dir(profile), workdir, pydeps)
+        p for p in (_profile_dir(profile), workdir)
         if p is not None)
     # **cwd 必须是 `artifact/`，不是 attempt 目录。**提示词里写的是
     # "当前工作目录：<attempt>/artifact"，而这里原来 `--chdir` 到
@@ -3514,8 +3482,9 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
         overlay_paths=(HERMES, STACK),
         writable_paths=writable_paths,
         hide_paths=_session_hide(profile),
-        env={**sandbox_env, **_provider_env()},
+        env=_provider_env(),
         enabled=bool(cfg().get("sandbox", True)),
+        pydeps=True,
         label="life-implementer")
     if "降级" in note or "未隔离" in note:
         print(f"            ! 实现者沙箱{note}（安装 bubblewrap 可启用隔离）")

@@ -10,6 +10,14 @@ False 供调用方留痕。checker confidence 在此只记录，不拦截。
 attempt 结束时刻；调用方有真实开始时刻可给 `started_ts_utc`）。
 旧行没有这些字段：读取时标注 `_legacy_missing`，不伪造时间/身份，
 且同 key 的历史重复行在读取时去重（保留首行）。
+
+Fencing：行带 `epoch`（Unit 的恢复代际，恢复/返工路径递增）。
+`attempts-fence.json` 是每 Unit 已见最高 epoch 的注册表，与账本
+同一把锁：append 带 epoch 且低于注册表 → 旧 attempt 复活写入，
+拒绝落账并返回 (False, {"fenced": True, ...})，调用方据此落
+事件。`fence_epoch()` 供编排层在观察到 Unit epoch 前进时主动
+推进注册表（新 attempt 还没写账，旧 attempt 也先被 fence）。
+无 epoch 的旧调用方不参与 fencing（兼容），但也不推进注册表。
 """
 from __future__ import annotations
 
@@ -27,7 +35,7 @@ _FIELDS = (
     "execution_mode", "calls", "tokens_in", "tokens_out", "wall_s",
     "tool_calls", "verify_ok", "verdict", "confidence",
     "evidence_coverage", "defect_fingerprint", "adopted", "rework",
-    "budget_share", "degradation", "outcome",
+    "budget_share", "degradation", "outcome", "epoch",
 )
 
 
@@ -73,6 +81,79 @@ def _existing_keys(path: Path) -> dict[str, dict]:
     return out
 
 
+def _fence_path(topic: Path) -> Path:
+    return topic / "attempts-fence.json"
+
+
+def _read_fences(topic: Path) -> dict[str, int]:
+    try:
+        data = json.loads(_fence_path(topic).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # noqa: swallow（注册表读不了按空处理，append 仍有账内最高 epoch 兜底判定）
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in data.items():
+        try:
+            out[str(key)] = int(value)
+        except (TypeError, ValueError):  # noqa: swallow（坏条目跳过，其余 fence 照常）
+            continue
+    return out
+
+
+def _write_fences(topic: Path, fences: dict[str, int]) -> None:
+    path = _fence_path(topic)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(fences, ensure_ascii=False, sort_keys=True))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _epoch_of(row: dict) -> int | None:
+    value = row.get("epoch")
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def fence_epoch(topic_dir: Path | str, unit_id: str, epoch: int) -> int:
+    """把 Unit 的 fence 推进到 epoch（只进不退），返回当前 fence。
+
+    编排层在加载到 Unit 新 epoch（恢复/返工已递增）时调用：
+    此后旧 epoch 的 attempt 写入一律被拒，哪怕新 attempt 还
+    没产生第一行账。写失败返回 -1，调用方留痕（不伪造已 fence）。
+    """
+    try:
+        topic = Path(topic_dir)
+        topic.mkdir(parents=True, exist_ok=True)
+        lock = topic / "attempts.jsonl.lock"
+        from agent_stack.ports import filelock as FILELOCK
+        with open(lock, "a+") as lock_fh:
+            FILELOCK.lock(lock_fh)
+            try:
+                fences = _read_fences(topic)
+                current = fences.get(str(unit_id), -1)
+                if int(epoch) > current:
+                    fences[str(unit_id)] = int(epoch)
+                    _write_fences(topic, fences)
+                    return int(epoch)
+                return current
+            finally:
+                FILELOCK.unlock(lock_fh)
+    except (OSError, TypeError, ValueError):  # noqa: swallow（fence 写失败返回 -1 明示，不阻断编排）
+        return -1
+
+
+def current_fence(topic_dir: Path | str, unit_id: str) -> int:
+    """Unit 当前 fence epoch（无记录 -1）。"""
+    return _read_fences(Path(topic_dir)).get(str(unit_id), -1)
+
+
 def append_attempt_record(topic_dir: Path | str,
                           row: dict) -> tuple[bool, dict]:
     """append 一条 attempt，返回 (是否落账, 账面行)。
@@ -113,6 +194,26 @@ def append_attempt_record(topic_dir: Path | str,
                        or existing.get(clean["attempt_id"]))
                 if hit is not None:
                     return True, hit
+                epoch = _epoch_of(row)
+                unit_id = str(row.get("unit_id") or "")
+                if epoch is not None and unit_id:
+                    fences = _read_fences(topic)
+                    # 注册表之外再看账内已见最高 epoch：注册表丢了
+                    # （删文件/旧部署）时账本身仍能 fence 旧写入。
+                    seen = fences.get(unit_id, -1)
+                    for old in existing.values():
+                        if str(old.get("unit_id") or "") == unit_id:
+                            old_epoch = _epoch_of(old)
+                            if old_epoch is not None:
+                                seen = max(seen, old_epoch)
+                    if epoch < seen:
+                        return False, {
+                            "fenced": True, "unit_id": unit_id,
+                            "epoch": epoch, "current_epoch": seen,
+                            "attempt_id": clean["attempt_id"]}
+                    if epoch > fences.get(unit_id, -1):
+                        fences[unit_id] = epoch
+                        _write_fences(topic, fences)
                 with open(path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(clean, ensure_ascii=False,
                                         sort_keys=True) + "\n")

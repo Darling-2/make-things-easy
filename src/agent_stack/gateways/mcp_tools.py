@@ -35,7 +35,27 @@ from agent_stack.gateways.mcp import McpError, call_tool, discover_tools
 from agent_stack.gateways.mcp import load_mcp_servers
 
 __all__ = ["McpToolSurface", "surface_from_config", "tool_prompt_block",
-           "classify_tool", "MAX_TOOLS", "MAX_RESULT_CHARS"]
+           "classify_tool", "MAX_TOOLS", "MAX_RESULT_CHARS",
+           "APPROVAL_HOOK", "APPROVAL_ENV", "approval_enabled"]
+
+#: 工具审批开关（与 agents/tool_approval.ENV 同名；gateways 层不能
+#: import agents，只认环境变量名，策略判定归注入的 hook）。
+APPROVAL_ENV = "AGENT_STACK_TOOL_APPROVAL"
+
+#: 审批 hook 注入点（第十四批）：CLI 入口的组合根
+#: （scripts/mcp-tools.py）装入，签名
+#: hook(namespaced, arguments) -> dict{allowed, decision, gate_id,
+#: detail}。开关开而 hook 未装时 main() 的 call 路径 fail-closed
+#: 不执行——审批开着却绕过审批执行比不开更坏。api_agent 路径的
+#: 审批在 agents 层执行点做，不经此 hook（surface.call 不咨询，
+#: 避免双重审批）。
+APPROVAL_HOOK = None
+
+
+def approval_enabled() -> bool:
+    """审批开关（默认关；写错词按关，与 agents/tool_approval 同口径）。"""
+    return os.environ.get(APPROVAL_ENV, "").strip().lower() in (
+        "1", "on", "true", "yes")
 
 MAX_TOOLS = 64
 MAX_RESULT_CHARS = 8000
@@ -437,6 +457,30 @@ def tool_prompt_block(tools: list[dict], *, errors: list[str] | None = None,
     return "\n".join(lines)
 
 
+def _consult_approval(namespaced: str, arguments: dict) -> dict:
+    """咨询注入的审批 hook；缺失/故障/形状非法一律 deny 侧结论。"""
+    if APPROVAL_HOOK is None:
+        return {"allowed": False, "decision": "unavailable",
+                "gate_id": "",
+                "detail": "工具审批开关已开但 APPROVAL_HOOK 未安装"
+                          "（入口未走 scripts/mcp-tools.py 组合根），"
+                          "fail-closed 不执行"}
+    try:
+        out = APPROVAL_HOOK(namespaced, arguments)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（审批面故障 fail-closed 拒绝，不放行也不砸 CLI）
+        return {"allowed": False, "decision": "error", "gate_id": "",
+                "detail": f"审批面故障（fail-closed 不执行）: "
+                          f"{type(exc).__name__}: {exc}"[:300]}
+    if not isinstance(out, dict) or "allowed" not in out:
+        return {"allowed": False, "decision": "error", "gate_id": "",
+                "detail": "审批面故障（fail-closed 不执行）: "
+                          "hook 返回形状非法"}
+    return {"allowed": bool(out.get("allowed")),
+            "decision": str(out.get("decision") or ""),
+            "gate_id": str(out.get("gate_id") or ""),
+            "detail": str(out.get("detail") or "")[:500]}
+
+
 def main(argv: list[str] | None = None) -> int:
     """``agent-stack mcp tools|call <name> '<json>'``：CLI agent 的
     审计调用入口（提示清单里写的就是这条命令）。"""
@@ -460,6 +504,28 @@ def main(argv: list[str] | None = None) -> int:
             print("参数必须是 JSON 对象")
             return 2
         surface.tools()  # 先发现，未声明工具在 call 里 fail-closed
+        if approval_enabled():
+            # CLI/Hermes 路径工具审批（第十四批）：与 api_agent 同一
+            # 审批面（decision gate）。只读工具 hook 内直接放行；
+            # 拒绝/超时/hook 缺失或故障一律不执行，理由回给模型换路，
+            # 判定落审计账。
+            outcome = _consult_approval(args[1], arguments)
+            if not outcome.get("allowed"):
+                parts = str(args[1]).split("__", 2)
+                surface._write_audit({
+                    "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "actor": "cli",
+                    "server": parts[1] if len(parts) == 3 else "",
+                    "tool": parts[2] if len(parts) == 3 else args[1],
+                    "args": _redact(arguments), "ok": False,
+                    "approval": outcome})
+                gate = (f"，gate={outcome['gate_id']}"
+                        if outcome.get("gate_id") else "")
+                print(f"ERROR: 工具 {args[1]} 未获执行前审批"
+                      f"（{outcome.get('decision')}{gate}），未执行。"
+                      f"{outcome.get('detail') or ''} "
+                      "请换路继续，或等裁决后重试同一调用。")
+                return 1
         payload = surface.call(args[1], arguments, actor="cli")
         print(surface.result_text(payload))
         return 0 if payload.get("ok") else 1

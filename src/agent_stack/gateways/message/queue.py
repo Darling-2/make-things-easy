@@ -41,16 +41,25 @@ from pathlib import Path
 
 from agent_stack.contracts import MessageType
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
-from agent_stack.gateways.message.flows import CommunicationPolicy
+from agent_stack.gateways.message import denial_ledger as _DENIAL
+from agent_stack.gateways.message.flows import (
+    CommunicationPolicy, deny_category, parse_address, subject_kind)
 from agent_stack.store.jsonio import atomic_json
 
 
 class CommunicationDenied(PermissionError):
-    """通信权限矩阵拒绝入队。``reason`` 是 flows 给出的人读理由。"""
+    """通信权限矩阵拒绝入队。``reason`` 是 flows 给出的人读理由，
+    ``category`` 是 flows.deny_category 稳定分类。``ledger_error``
+    非空表示拒绝事件落账失败（第六十八批）：拒绝照常成立、
+    消息不入队，只是这次拒绝不在账上，调用方据此明说，
+    不把账本故障误判成可重试入队的基础设施错误。"""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *,
+                 ledger_error: str = "") -> None:
         super().__init__(reason)
         self.reason = reason
+        self.category = deny_category(reason)
+        self.ledger_error = ledger_error
 
 
 def _env_policy() -> CommunicationPolicy | None:
@@ -94,6 +103,27 @@ class QueuedMessage:
     attempts: int = 0
     path: Path | None = None
     raw: dict = field(default_factory=dict)
+
+    @property
+    def sender_kind(self) -> str:
+        """发送者主体类（local/a2a/trigger/tool-approval/invalid），
+        与 flows 矩阵同一口径；落盘的 ``sender_kind`` 字段优先，
+        旧消息无字段时按 sender 标注现算。"""
+        return str(self.raw.get("sender_kind") or subject_kind(self.sender))
+
+    @property
+    def recipient_kind(self) -> str:
+        """收件人主体类；群地址为 ``group:<群类>``（如
+        ``group:subject``），口径与 flows.parse_address 一致。"""
+        stamped = str(self.raw.get("recipient_kind") or "")
+        if stamped:
+            return stamped
+        try:
+            addr = parse_address(self.recipient)
+        except ValueError:
+            return "invalid"
+        return subject_kind(self.recipient) if addr.kind == "direct" \
+            else f"group:{addr.kind}"
 
     @property
     def triggering(self) -> bool:
@@ -182,17 +212,34 @@ def send(recipient: str, content: str, *, sender: str = "agent-stack",
     ``AGENT_STACK_COMM_FLOWS``（见 ``_env_policy``）后，入队前先过
     ``flows.CommunicationPolicy.check_message``：未声明的方向边拒绝、
     完成类消息（worker_done 等）禁止群发，拒绝抛
-    ``CommunicationDenied`` 且不落盘、不敲门。两者都不给时行为与
-    接线前逐字节一致。群地址展开仍是调用方职责（队列按收件人目录
+    ``CommunicationDenied``，消息不入队、不敲门；拒绝事件本身
+    落拒绝账本（第六十八批 denial_ledger，与队列同根、
+    ``AGENT_STACK_COMM_DENIAL_LEDGER=off`` 可关，正文只存
+    指纹），落账失败挂 ``ledger_error`` 照常抛拒绝不放行。
+    两者都不给时行为与接线前逐字节一致（无矩阵无拒绝、
+    不建账本文件）。群地址展开仍是调用方职责（队列按收件人目录
     落盘，不做成员展开）；群发边须显式声明如 ``sender>@all``。
+    矩阵启用时落盘额外标注 ``sender_kind``/``recipient_kind``
+    （主体类，口径同 flows.parse_subject/parse_address），审计
+    不必再猜标注属于哪类；``extra`` 不许覆盖这两键（同核心键）。
     """
     pol = policy if policy is not None else _env_policy()
+    r = root or queue_root()
     if pol is not None:
         ok, reason = pol.check_message(str(sender), str(recipient),
                                        str(type))
         if not ok:
-            raise CommunicationDenied(reason)
-    r = root or queue_root()
+            ledger_error = ""
+            try:
+                _DENIAL.record_denial(
+                    sender=str(sender), recipient=str(recipient),
+                    type=str(type), priority=str(priority),
+                    reason=reason, content=str(content),
+                    queue_root=r)
+            except OSError as exc:  # noqa: swallow（落账失败挂异常明说，拒绝照常成立不放行）
+                ledger_error = f"{exc.__class__.__name__}: {exc}"
+            raise CommunicationDenied(reason,
+                                      ledger_error=ledger_error)
     mid = str(uuid.uuid4())
     d = {
         "sender": str(sender),
@@ -205,6 +252,13 @@ def send(recipient: str, content: str, *, sender: str = "agent-stack",
         "message_id": mid,
         "read": False,
     }
+    if pol is not None:
+        # 主体标注与矩阵一致：判定用的就是这两个类，落盘留痕。
+        d["sender_kind"] = subject_kind(str(sender))
+        addr = parse_address(str(recipient))
+        d["recipient_kind"] = (subject_kind(str(recipient))
+                               if addr.kind == "direct"
+                               else f"group:{addr.kind}")
     if extra:
         d.update({k: v for k, v in extra.items() if k not in d})
     p = r / str(recipient) / f"{mid}.json"

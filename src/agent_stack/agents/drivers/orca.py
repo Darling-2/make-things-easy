@@ -46,11 +46,37 @@ Orca 在这里只是一个"把这一轮交给外部 worker 并回收 worker_done
 
 失败一律如实返回：Orca 缺失/未运行/编排未启用 rc=1 并写明原因，
 绝不静默回退到别的 agent 执行。
+
+只读查询面（第二十三批，按 2026-12-22 版官方编排文档核实）：
+  · 有：`orchestration task-list`、`dispatch-show --task <id>`、
+    `worker-show --dispatch <id>`、`worker-read --dispatch <id>
+    --limit N`、`check --run <id> --peek`（不消费收件箱）。
+  · **没有** `task-get` / `worker-list`：get_task 用 task-list 过滤
+    + dispatch-show 组合，workers(task_ids) 逐 task 聚合
+    dispatch-show，明示是派生不是 Orca 原生列表。
+  · Task 状态词表（文档）：pending/ready/dispatched/completed/
+    failed/blocked。查询形状从严：缺 id、状态不在词表、列表元素
+    非 dict 一律抛 OrcaQueryError，不猜不补默认值冒充读到了。
+
+版本 pin 与契约漂移（第四十七批）：
+  · 本驱动核实的是 2026-12-22 版官方编排文档的命令面，
+    **没有核实过任何 Orca 发布版本号**（真桌面端未联调），
+    故不编造默认 pin。部署方把实测通过契约测试的版本写进
+    opts.pinned_version 或环境变量
+    AGENT_STACK_ORCA_PINNED_VERSION，驱动/doctor 探测
+    `orca --version` 与 pin 比对：一致 match、不一致 drift、
+    未 pin unpinned、探不到/解析不出 unknown、命令缺失
+    unavailable——除 match 外一律明说警告进 meta/doctor
+    warnings，不静默当没事。漂移只警告不拦派发（pin 是
+    契约证据标记，不是兼容性证明；真不兼容会在命令面
+    如实失败），opts.version_check=false 可关探测（状态
+    明示 disabled）。
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -61,6 +87,12 @@ from agent_stack.agents.handoff_filter import (
 from agent_stack.runtime import shutdown as SHUTDOWN
 
 PROTOCOL = "agent-stack/orca@1"
+# 命令面核实依据：2026-12-22 版官方编排文档。不是发布版本号，
+# 不冒充 pin；pin 由部署方实测后经 opts/env 声明（见模块头）。
+VERIFIED_COMMAND_SURFACE = "2026-12-22"
+PINNED_VERSION_ENV = "AGENT_STACK_ORCA_PINNED_VERSION"
+_VERSION_RE = re.compile(
+    r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
 
 # flow 层注入的 decision gate 回调（agents 不 import flow，注入反转
 # 依赖，同 session.USAGE_SINK 先例）：开关开时 escalation/question
@@ -93,6 +125,100 @@ def resolve_command(opts: dict | None = None) -> list[str]:
         return [env]
     # Linux 裸 `orca` 通常是 GNOME 屏幕阅读器（官方 skill 明示），用 orca-ide。
     return ["orca-ide"] if sys.platform.startswith("linux") else ["orca"]
+
+
+def parse_orca_version(text: str) -> str:
+    """从 --version 输出抠版本号：JSON {"version":...} 或裸 semver。
+
+    解析不出返回空串——调用方报 unknown，不猜版本。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                data = json.loads(line)
+            except ValueError:  # noqa: swallow（非 JSON 行走裸 semver 路径）
+                data = None
+            if isinstance(data, dict):
+                for key in ("version", "orcaVersion", "appVersion"):
+                    value = data.get(key)
+                    if isinstance(value, str) and value.strip():
+                        m = _VERSION_RE.search(value)
+                        return m.group(1) if m else value.strip()
+    m = _VERSION_RE.search(text)
+    return m.group(1) if m else ""
+
+
+def _norm_version(value: str) -> str:
+    return str(value or "").strip().lstrip("vV")
+
+
+def probe_orca_version(command, pinned: str = "",
+                       timeout_s: float = 10.0, cwd=None) -> dict:
+    """探测 `orca --version` 并与 pin 比对（只读、带超时）。
+
+    status: match / drift / unpinned / unknown / unavailable。
+    除 match 外 warning 明说原因；detected_version 探不到写
+    None 不写空串冒充。命令缺失 unavailable（可选依赖缺失
+    本身由调用方决定是否警告）。
+    """
+    argv = [str(x) for x in (command or []) if str(x).strip()]
+    pinned = _norm_version(pinned)
+    state = {"command": argv[0] if argv else "",
+             "pinned_version": pinned or None,
+             "detected_version": None, "status": "unknown",
+             "warning": "",
+             "verified_command_surface": VERIFIED_COMMAND_SURFACE,
+             "raw": ""}
+    if not argv:
+        state["status"] = "unavailable"
+        state["warning"] = "Orca 命令未解析出可执行名，版本未知"
+        return state
+    try:
+        proc = subprocess.run(
+            [*argv, "--version"], cwd=str(cwd) if cwd else None,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=max(1.0, timeout_s))
+    except FileNotFoundError:
+        state["status"] = "unavailable"
+        state["warning"] = f"Orca 命令不存在：{argv[0]!r}，版本未知"
+        return state
+    except subprocess.TimeoutExpired:
+        state["warning"] = "Orca --version 探测超时，版本未知"
+        return state
+    except OSError as exc:
+        state["warning"] = (f"Orca --version 启动失败："
+                            f"{type(exc).__name__}: {exc}")
+        return state
+    raw = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    state["raw"] = raw[:200]
+    detected = parse_orca_version(raw)
+    if not detected:
+        state["warning"] = (
+            f"Orca --version 输出解析不出版本号（rc={proc.returncode}）："
+            f"{raw[:120] or '无输出'}；命令面按 "
+            f"{VERIFIED_COMMAND_SURFACE} 版文档核实，漂移无从比对")
+        return state
+    state["detected_version"] = _norm_version(detected)
+    if not pinned:
+        state["status"] = "unpinned"
+        state["warning"] = (
+            f"Orca 版本未 pin（探测到 {state['detected_version']}）："
+            f"命令面按 {VERIFIED_COMMAND_SURFACE} 版文档核实、"
+            "真桌面端未联调；实测通过契约测试后把版本写进 "
+            f"{PINNED_VERSION_ENV} 或驱动 opts.pinned_version")
+    elif _norm_version(detected) == pinned:
+        state["status"] = "match"
+    else:
+        state["status"] = "drift"
+        state["warning"] = (
+            f"Orca 版本漂移：pin {pinned}、探测到 "
+            f"{state['detected_version']}；编排命令面实验性快速"
+            "变动，升级/降级后先跑本驱动契约测试再更新 pin")
+    return state
 
 
 def _find_id(payload, *keys: str) -> str:
@@ -188,6 +314,11 @@ class OrcaDriver:
       poll_s          check 轮询间隔秒（默认 2）
       command_timeout_s  单条 Orca 命令超时秒（默认 30）
       timeout_s       req.timeout 为 0 时的整体等待上限（默认 3600）
+      pinned_version  实测通过的 Orca 版本 pin；缺省读环境变量
+                      AGENT_STACK_ORCA_PINNED_VERSION，再缺省未 pin
+                      （明说警告，不编造默认版本）
+      version_check   是否探测 --version 比对 pin（默认开；
+                      false 时状态明示 disabled）
       decision_gate   escalation/question 自动建 decision gate；
                       缺省读环境变量 AGENT_STACK_DECISION_GATE，
                       默认关。建 gate 只阻塞后续派发等裁决，
@@ -219,6 +350,28 @@ class OrcaDriver:
         # task_id+dispatch_id 重复投递只认第一次，重复的记进 meta
         # 不重复映射结果。账本随驱动实例存活，跨 run() 也去重。
         self._done_ledger = WorkerDoneLedger()
+        self.pinned_version = _norm_version(
+            opts.get("pinned_version")
+            or os.environ.get(PINNED_VERSION_ENV) or "")
+        self.version_check = opts.get("version_check", True) is not False
+        self._version_state: dict | None = None
+
+    def version_state(self, cwd=None) -> dict:
+        """版本 pin 状态（实例内缓存，只探一次）。"""
+        if self._version_state is None:
+            if not self.version_check:
+                self._version_state = {
+                    "command": self.command[0],
+                    "pinned_version": self.pinned_version or None,
+                    "detected_version": None, "status": "disabled",
+                    "warning": "版本探测已被 opts.version_check=false 关闭",
+                    "verified_command_surface":
+                        VERIFIED_COMMAND_SURFACE, "raw": ""}
+            else:
+                self._version_state = probe_orca_version(
+                    self.command, self.pinned_version,
+                    timeout_s=self.command_timeout_s, cwd=cwd)
+        return dict(self._version_state)
 
     # ── 子进程原语 ────────────────────────────────────────────────
     def _call(self, args: list[str], cwd, timeout_s: float) -> tuple[int, dict, str]:
@@ -320,6 +473,12 @@ class OrcaDriver:
         deadline = started + timeout
         meta: dict = {"command": self.command[0], "agent": self.agent,
                       "worktree": self.worktree}
+        # 版本 pin 探测：漂移/未 pin/未知明说进 meta，不静默；
+        # 只警告不拦派发（命令面真不兼容会在下面如实失败）。
+        vstate = self.version_state(req.cwd)
+        meta["orca_version"] = vstate
+        if vstate["warning"]:
+            meta["orca_version_warning"] = vstate["warning"]
 
         def budget() -> float:
             return min(self.command_timeout_s, max(1.0, deadline - time.time()))
@@ -477,6 +636,29 @@ class OrcaDriver:
                     {**meta, "notices": notices}, rc=TIMEOUT_RC)
             time.sleep(min(self.poll_s, max(0.05, deadline - time.time())))
 
+    # ── 只读查询（第二十三批，命令面核实见模块 docstring）──────
+    def list_tasks(self, cwd=None) -> list[dict]:
+        return _list_tasks(self, cwd)
+
+    def get_task(self, task_id: str, cwd=None) -> dict:
+        return _get_task(self, task_id, cwd)
+
+    def get_dispatch(self, task_id: str, cwd=None) -> dict:
+        return _get_dispatch(self, task_id, cwd)
+
+    def get_worker(self, dispatch_id: str, cwd=None) -> dict:
+        return _get_worker(self, dispatch_id, cwd)
+
+    def read_worker(self, dispatch_id: str, limit: int = 50,
+                    cwd=None) -> dict:
+        return _read_worker(self, dispatch_id, limit, cwd)
+
+    def workers(self, task_ids, cwd=None) -> list[dict]:
+        return _workers(self, task_ids, cwd)
+
+    def peek_inbox(self, run_id: str, cwd=None) -> list[dict]:
+        return _peek_inbox(self, run_id, cwd)
+
     def _done(self, started: float, req: RunRequest, msg: dict, meta: dict,
               notices: list[dict], dispatch_id: str) -> RunResult:
         outcome = _msg_field(msg, "outcome").lower()
@@ -504,4 +686,186 @@ class OrcaDriver:
             elapsed=round(time.time() - started, 1), meta=done_meta)
 
 
-__all__ = ["OrcaDriver", "PROTOCOL", "TIMEOUT_RC", "resolve_command"]
+class OrcaQueryError(RuntimeError):
+    """只读查询失败：命令失败/目标不存在/返回形状不合契约。
+
+    与 run() 的 RunResult 口径不同：查询没有"部分成功"，读不到
+    就抛，调用方不许拿空表冒充"没有任务"。
+    """
+
+
+_TASK_STATUSES = ("pending", "ready", "dispatched", "completed",
+                  "failed", "blocked")
+# 公开别名：控制台投影按词表补零计数用，词表只有一个事实源。
+TASK_STATUSES = _TASK_STATUSES
+
+
+def _unwrap(payload: dict, *keys: str) -> dict:
+    """result 里单实体可能包一层 {task:{...}}/{dispatch:{...}}，只拆已知键。"""
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, dict):
+            return value
+    return payload
+
+
+def _entity_list(payload: dict, *keys: str) -> list:
+    """从 result 抠实体列表：已知键的 list，或 result 本身是 list 的信封。"""
+    inner = payload.get("result")
+    if isinstance(inner, list):
+        return inner
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+    raise OrcaQueryError(
+        f"Orca 返回里没有列表字段 {keys}（命令面可能已变动）："
+        f"{sorted(payload)[:8]}")
+
+
+def _norm_task(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise OrcaQueryError(f"task-list 元素不是对象：{type(raw).__name__}")
+    task_id = _msg_field(raw, "taskId", "task_id", "id")
+    if not task_id:
+        raise OrcaQueryError(f"task-list 元素缺 task id：{sorted(raw)[:8]}")
+    status = _msg_field(raw, "status", "state").lower()
+    if status not in _TASK_STATUSES:
+        raise OrcaQueryError(
+            f"task {task_id} 状态不在文档词表 {_TASK_STATUSES}：{status!r}")
+    deps = raw.get("dependsOn", raw.get("depends_on", []))
+    if not isinstance(deps, list) or not all(
+            isinstance(d, str) for d in deps):
+        raise OrcaQueryError(f"task {task_id} dependsOn 不是字符串列表")
+    return {"task_id": task_id, "status": status,
+            "title": _msg_field(raw, "taskTitle", "title", "task-title"),
+            "run_id": _msg_field(raw, "runId", "run_id"),
+            "note": _msg_field(raw, "note"),
+            "depends_on": list(deps), "raw": raw}
+
+
+def _norm_dispatch(raw, *, task_id: str = "") -> dict:
+    if not isinstance(raw, dict):
+        raise OrcaQueryError(
+            f"dispatch 形状不是对象：{type(raw).__name__}")
+    body = _unwrap(raw, "dispatch", "worker")
+    dispatch_id = _msg_field(body, "dispatchId", "dispatch_id", "id")
+    if not dispatch_id:
+        raise OrcaQueryError(
+            f"dispatch 缺 dispatch id：{sorted(body)[:8]}")
+    return {"dispatch_id": dispatch_id,
+            "task_id": _msg_field(body, "taskId", "task_id") or task_id,
+            "status": _msg_field(body, "status", "state"),
+            "stop_reason": _msg_field(body, "stopReason", "stop_reason"),
+            "agent": _msg_field(body, "agent", "agentId"),
+            "terminal": _msg_field(body, "terminal", "terminalHandle",
+                                   "handle"),
+            "raw": raw}
+
+
+# 只读查询方法挂到 OrcaDriver（与 run 同命令解析/超时口径）。
+def _query(self, args: list[str], cwd) -> dict:
+    rc, payload, err = self._call(args, cwd or os.getcwd(),
+                                  self.command_timeout_s)
+    if rc != 0:
+        raise OrcaQueryError(err or f"Orca 查询失败：{' '.join(args[:3])}")
+    return payload
+
+
+def _list_tasks(self, cwd=None) -> list[dict]:
+    """`orchestration task-list --json` → 归一化 task 列表（从严）。"""
+    payload = _query(self, ["orchestration", "task-list", "--json"], cwd)
+    return [_norm_task(t) for t in
+            _entity_list(payload, "tasks", "items", "taskList")]
+
+
+def _get_dispatch(self, task_id: str, cwd=None) -> dict:
+    """`dispatch-show --task <id>` → 该 task 当前 dispatch。"""
+    if not str(task_id or "").strip():
+        raise OrcaQueryError("get_dispatch 缺 task_id")
+    payload = _query(self, ["orchestration", "dispatch-show",
+                            "--task", str(task_id).strip(), "--json"], cwd)
+    return _norm_dispatch(payload, task_id=str(task_id).strip())
+
+
+def _get_task(self, task_id: str, cwd=None) -> dict:
+    """单 task 详情。无 task-get 命令：task-list 过滤 + dispatch-show。
+
+    task 不在列表里明确抛错；dispatch 读不到时 dispatch=None 并带
+    dispatch_error（task 存在但还没派 worker 是合法状态，不冒充
+    有 dispatch，也不把整个查询判死）。
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise OrcaQueryError("get_task 缺 task_id")
+    match = [t for t in _list_tasks(self, cwd) if t["task_id"] == tid]
+    if not match:
+        raise OrcaQueryError(f"Orca task-list 里没有 task {tid!r}")
+    out = dict(match[0])
+    try:
+        out["dispatch"] = _get_dispatch(self, tid, cwd)
+    except OrcaQueryError as exc:
+        out["dispatch"] = None
+        out["dispatch_error"] = str(exc)[:300]
+    return out
+
+
+def _get_worker(self, dispatch_id: str, cwd=None) -> dict:
+    """`worker-show --dispatch <id>` → worker/dispatch 状态。"""
+    did = str(dispatch_id or "").strip()
+    if not did:
+        raise OrcaQueryError("get_worker 缺 dispatch_id")
+    payload = _query(self, ["orchestration", "worker-show",
+                            "--dispatch", did, "--json"], cwd)
+    return _norm_dispatch(payload)
+
+
+def _read_worker(self, dispatch_id: str, limit: int = 50,
+                 cwd=None) -> dict:
+    """`worker-read --dispatch <id> --limit N` → 已归档输出行。"""
+    did = str(dispatch_id or "").strip()
+    if not did:
+        raise OrcaQueryError("read_worker 缺 dispatch_id")
+    limit = max(1, min(1000, int(limit or 50)))
+    payload = _query(self, ["orchestration", "worker-read",
+                            "--dispatch", did, "--limit", str(limit),
+                            "--json"], cwd)
+    lines = payload.get("lines", payload.get("output",
+                                               payload.get("result")))
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    if not isinstance(lines, list) or not all(
+            isinstance(x, str) for x in lines):
+        raise OrcaQueryError(
+            f"worker-read 返回没有字符串行列表：{sorted(payload)[:8]}")
+    return {"dispatch_id": did, "lines": lines[:limit], "raw": payload}
+
+
+def _workers(self, task_ids, cwd=None) -> list[dict]:
+    """按 task 聚合当前 dispatch（派生面：Orca 无 worker-list 命令）。
+
+    任一 task 的 dispatch 读不到整批抛错并点名——半份 worker
+    列表冒充全量比报错更危险；要容忍缺失请逐个调 get_dispatch。
+    """
+    ids = [str(t).strip() for t in (task_ids or []) if str(t).strip()]
+    if not ids:
+        raise OrcaQueryError("workers 缺 task_ids（无原生 worker-list，"
+                             "须给出要查的 task）")
+    return [_get_dispatch(self, tid, cwd) for tid in ids]
+
+
+def _peek_inbox(self, run_id: str, cwd=None) -> list[dict]:
+    """`check --run <id> --peek --json`：看收件箱不消费（≤100 行）。"""
+    rid = str(run_id or "").strip()
+    if not rid:
+        raise OrcaQueryError("peek_inbox 缺 run_id")
+    payload = _query(self, ["orchestration", "check", "--run", rid,
+                            "--peek", "--json"], cwd)
+    return _messages(payload)
+
+
+
+__all__ = ["OrcaDriver", "OrcaQueryError", "PROTOCOL", "TASK_STATUSES",
+           "TIMEOUT_RC", "VERIFIED_COMMAND_SURFACE",
+           "PINNED_VERSION_ENV", "parse_orca_version",
+           "probe_orca_version", "resolve_command"]

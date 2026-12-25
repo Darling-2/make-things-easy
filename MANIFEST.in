@@ -4,7 +4,8 @@
 include README.md README.zh-CN.md LICENSE CHANGELOG.md
 include config/*.json config/stack.env.example
 include roles/*.md
-include dashboard/*.html dashboard/*.webmanifest dashboard/*.png
+include dashboard/*.html dashboard/*.css dashboard/*.js
+include dashboard/*.webmanifest dashboard/*.png
 include dashboard/vendor/light-ui/light-ui.js
 include dashboard/vendor/light-ui/running-border.css
 include dashboard/vendor/light-ui/LICENSE

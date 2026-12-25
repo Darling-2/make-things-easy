@@ -6,6 +6,46 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.85.0] — 2026-12-25（Swarm 全量纳入，integrate/swarm-full，未 push）
+
+按能力上限最高原则，在七线整合 v6.84.0（`2035948`，已合入
+main）之上全量纳入 Swarm 批次 13–70（merge `3f576f2`，
+152 文件 +51159/−365）与可靠性 attempt 账本缓存修复
+（`b5c7ed2`）。冲突取更先进实现机制合并；Swarm 功能零排除
+（新增 167 文件全在，唯一删除 `scripts/build_graph.py`
+为 main 侧已删死代码），证据见 docs/STATUS_ZH.md §6.1。
+
+- 工具执行前审批（api_agent + MCP CLI 双接线、声明式策略
+  config/tool-approval.json、decision gate 裁决，默认关；
+  Hermes/CLI 内部原生工具无拦截点边界明说）。
+- A2A 全面：client 拉卡/send/get、SSE stream、push 双向、
+  OAuth2 client-credentials、agent card securitySchemes、
+  远端委派编排（结果过 C2/E1 checker 不直信，默认关）。
+- 多触发源 intake：GitHub/Slack/Linear 签名变体与 payload
+  归一化、事件开关、受理账本 + 轮转；无配置零行为变化。
+- decision gate 深化：无主 gate 拒绝、hold 永不自动放行、
+  安全点真挡派发、Orca 建 gate/回推、账本轮转墓碑。
+- 通信矩阵主体扩展 + 拒绝真账本 + 拒绝趋势告警判定。
+- guardrail 裁决闭环：144 条校准语料、旁路裁决账本、
+  批量 dry-run/单锁审计（预筛非安全边界）。
+- 四本账共用 ledger_rotation；Swarm 控制台十五面移植到
+  console html/css/js 拆分结构 + swarm doctor 自检
+  （历史/趋势/告警/导出，薄脚本入口，冻结区未动）。
+- Orca 只读查询面与版本 pin/漂移警告；OTel metrics 与
+  span 生产面；session 三上限 + vacuum opt-in；拓扑
+  投影校验。核心运行时仍零第三方依赖，新开关默认关。
+- attempt 账本读缓存消除 O(n²) 重读（Windows CI 超时
+  根因），增回归断言。
+- 验证：五闸门全绿（lint 347 文件/docscheck/privacy
+  824 文件/arch-map 0 失败/architecture 40/40）；本地
+  全量 run-local 320 通过 / 4 失败 / 11 跳过（3 为 bwrap
+  环境基线，1 为 test_autonomy 测试隔离真红已修复
+  定向复绿，根因见 STATUS §7）；干净克隆端到端
+  （Q1 fake 双臂 capability_claim=false、needs-human
+  空、sandbox argv 最小可见、dashboard /console 与
+  Swarm 页 200、账本种账一致性）通过。三平台 CI 待
+  push 后核实，未证明项见 STATUS §8。
+
 ## [6.84.0] — 2026-12-22（七线整合，integrate/seven-lines，未合并 main）
 
 七条线依次整合完成：#8 一致性/试点准备、#10 能力上限、

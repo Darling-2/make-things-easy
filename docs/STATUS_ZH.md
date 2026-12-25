@@ -1,17 +1,18 @@
 # 系统现状（STATUS）
 
 > 快照日期：2026-12-25。基于当前代码核实，不抄旧文档。
-> 分支状态：`main` = v6.80.1（`bfa1b38`）；当前分支
-> `integrate/seven-lines` = v6.84.0，七线整合完成（#8 一致性 →
-> #10 能力上限 → #6 可移植 → #9 swarm 复用 → #7 自进化 →
-> #4 产品 UX → #5 可靠性/安全 `cc5aa60`，三平台 CI 绿后合入）。
-> 整合后各线新批次已盘点刷新（2026-12-25）：纳入产品新手指南、
-> 自进化探索奖励、portability 设备迁移、可靠性 batch6
-> （execution claim/fencing、overlay 隔离、审计锚、角色凭证）、
-> 能力批次 6–20；Swarm 批次 13–70（+5 万行、未 push 无 CI、
-> dashboard 结构冲突、默认行为几乎不变）本次收官排除，保留
-> 本地分支待 main 稳定后独立 PR 部分纳入。整合裁决见
-> CHANGELOG [6.84.0]。
+> 分支状态：当前分支 `integrate/swarm-full` = v6.85.0，
+> 在七线整合 v6.84.0（`2035948`，已合入 main）之上按
+> **能力上限最高**原则全量纳入 Swarm 批次 13–70
+> （merge `3f576f2`，152 文件 +51159/−365）与可靠性
+> attempt 账本缓存修复（`b5c7ed2`，原 fec1285 的
+> O(n²) 重读修复，Windows CI 超时根因）；冲突一律取
+> 更先进实现机制合并，不整文件覆盖。Swarm 线此前
+> 「收官排除」的裁决已被用户 2026-12-25 最高上限合并
+> 原则取代。排除项与证据见 §6.1，能力提升逐项见
+> §4.7，未证明项见 §8。整合裁决见 CHANGELOG [6.85.0]。
+> 本分支尚未 push、未合入 main；三平台 CI 证据待
+> push 后取得，本地证据见 §7。
 
 ## 1. 定位
 
@@ -26,8 +27,8 @@
 - 便携插件形态：任意设备、任意 agent/API、每 Unit 可混用不同 agent
   （一个 Unit 用 Claude、另一个用 Codex），协议优先于 SDK，不锁厂商。
 - 运行期零第三方依赖：Python ≥3.10 标准库 only（`pyproject.toml`
-  `dependencies = []`）。`src/` 216 个 Python 文件、约 9.1 万行；
-  `scripts/` 106 个条目；`bin/agent-stack` 约 1990 行 bash 入口。
+  `dependencies = []`）。`src/` 233 个 Python 文件、约 11.5 万行；
+  `scripts/` 114 个条目；`bin/agent-stack` 1991 行 bash 入口。
 
 三条不变量：
 
@@ -48,15 +49,15 @@ contracts → ports → runtime → gateways → agents → flow → apps
 
 | 层 | 职责 | 规模（文件/行） |
 |---|---|---|
-| `contracts/` | 零依赖数据形状：Unit 九态、typed spec/handoff/port、brief、proposal | 18 / ~4000 |
-| `ports/` | IO 边界：exec、filelock、state、event、obslog、process、clock | 9 / ~1400 |
-| `runtime/` | bwrap 沙箱、容量准入、liveness、路径推导 | 9 / ~3600 |
-| `gateways/` | 模型供给（providers/policy/rateplan/external）、消息队列、外部接入、MCP client 与工具面 | 21 / ~8600 |
-| `agents/` | 角色适配（explorer/planner/executor/assembler/checker/manager）、执行壳、驱动（CLI/HTTP/mailbox/API）、注册表发现 | 20 / ~5500 |
-| `flow/` | 控制面主体：Quad 引擎、委派、预算、自治双角色、校准、人工干预、交付 | 55 / ~27700 |
-| `apps/` | 控制台只读数据层、OTel 导出、agent/gateway 发现、config CLI、诊断 | 7 / ~5500 |
-| `store/` | Topic/Quad 持久化（CAS、原子写）、outbox 回执、transcripts | 9 / ~3200 |
-| `ops/` | 引擎判定、租约、审计、docscheck、privacy | 10 / ~3800 |
+| `contracts/` | 零依赖数据形状：Unit 九态、typed spec/handoff/port、brief、proposal、serde 白名单 | 19 / ~4400 |
+| `ports/` | IO 边界：exec、filelock、state、event、obslog、process、clock | 11 / ~2500 |
+| `runtime/` | bwrap 沙箱、容量准入、liveness、路径推导、AST 执行降级层 | 11 / ~6500 |
+| `gateways/` | 模型供给、消息队列+通信矩阵、外部接入（A2A/triggers/账本轮转）、MCP client 与工具面 | 31 / ~16100 |
+| `agents/` | 角色适配、执行壳、驱动（CLI/HTTP/mailbox/API/Orca/Agents SDK）、guardrails、工具审批、注册表发现 | 29 / ~10800 |
+| `flow/` | 控制面主体：Quad 引擎、委派、预算、自治双角色、校准、人工干预、decision gate、A2A 委派、交付 | 73 / ~39300 |
+| `apps/` | 控制台只读数据层、Swarm 十五面投影、swarm doctor、OTel 导出/metrics、发现、config CLI | 18 / ~21400 |
+| `store/` | Topic/Quad 持久化（CAS、原子写）、outbox 回执、transcripts、session items | 10 / ~5500 |
+| `ops/` | 引擎判定、租约、审计、docscheck、privacy | 12 / ~4200 |
 | `core/` + `llm/` + `config.py` + `limits.py` | 执行模板、配置、限额合法域（`config/limits.json` 为值） | — |
 
 入口面：`bin/agent-stack`（主 CLI）、`scripts/flow.py`（推进器）、
@@ -181,9 +182,10 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   覆盖同名 extra 不可冒充；spec 的 `name/shape`（校准分组键）、
   port 的 `description`/顶层 schema、Event 扁平+嵌套 payload
   并存保留，文本字段列表逐项拼接不再塞 Python repr。
-- 仍显重：`scripts/` 106 个条目（引用分析确认零真死脚本，4 个无接线
+- 仍显重：`scripts/` 114 个条目（引用分析确认零真死脚本，4 个无接线
   可疑项待决策）；`bin/agent-stack` 仍是约 1990 行 bash；
-  dashboard 三页已统一入口但仍是三个大 HTML。
+  dashboard 已统一入口 /console（Swarm 页为其内 section），
+  console.js/css 仍是大文件。
 
 ### 4.4 权责分明
 
@@ -263,7 +265,92 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 - 自进化边界：提议必须经检查者审查才立项；冻结区不可自动落地；
   校准调整有界可回滚。系统不会未经审查改自己的核心。
 
-## 5. 版本演进 v6.65–v6.81
+### 4.7 Swarm 批次 13–70 全量纳入（v6.85.0 能力提升逐项）
+
+默认行为口径不变：新能力绝大多数开关默认关、显式配置才启用，
+核心运行时仍零第三方依赖（Orca/Agents SDK/OTel 走可选
+driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
+
+- **工具执行前审批**（`agents/tool_approval.py`）：只读放行、
+  写/执行/外发/未知需审批，decision gate 裁决；api_agent 执行点
+  与 MCP CLI 路径双接线，声明式策略（由 `config/tool-approval.example.json` 复制为
+  本地 tool-approval.json）
+  （角色 > 全局 > default > 动词分类，坏配置 fail-closed）。
+  Hermes/CLI 运行时内部原生工具无拦截点，边界明说（靠沙箱 +
+  toolsets + output 护栏）。`AGENT_STACK_TOOL_APPROVAL` 默认关。
+- **A2A 全面**（`gateways/external/a2a_client.py`、`a2a_push.py`、
+  `agent_card.py`、`flow/a2a_delegate.py`）：agent card 投影与
+  securitySchemes 声明、client 拉卡校验/message-send/tasks-get、
+  SSE `message/stream`、push notification 双向（回调同鉴权、
+  重放幂等）、OAuth2 client-credentials（凭据只读环境变量、
+  401 刷新一次、不降级匿名）；远端委派编排结果过既有 C2/E1
+  checker 不直信，`AGENT_STACK_A2A_DELEGATE` 默认关。
+- **多触发源 intake**（`gateways/external/triggers.py`）：webhook/
+  定时/issue/文件投递四类归一化、HMAC fail-closed、五字段 cron；
+  GitHub/Slack/Linear 签名变体与 payload 归一化（blocks/
+  attachments/slash command、Cycle/Document、release/discussion
+  等，事件开关默认过滤、开启才受理）；受理账本只追加、脱敏、
+  轮转，gateway 验签预检拒绝同账。无 triggers 配置零行为变化。
+- **decision gate 深化**（`flow/decision_gate.py`）：结构化问题/
+  选项/阻塞绑定（无主 gate 拒绝创建）、超时三策略 hold 默认永不
+  自动放行、ask/reply 线程、quad_runner 安全点 `can_advance`
+  真挡派发不烧预算、Orca escalation 建 gate 与裁决回推
+  （默认关）、账本与 human-actions 审计账本共用轮转
+  （清理段 pending 落 expired 墓碑不冒充不存在）。
+- **通信矩阵与拒绝账本**（`gateways/message/flows.py`、
+  `denial_ledger.py`）：方向性 communication_flows 权限矩阵
+  （声明边才启用、默认关，主体扩 a2a/trigger/tool-approval）；
+  拒绝落真账本（正文只存指纹、脱敏、轮转），拒绝趋势/激增
+  告警判定（基线不全写 unknown 不冒充未激增，阈值可调、
+  写错报 config_error）。
+- **guardrail 裁决闭环**（`agents/guardrail_adjudication.py` +
+  `scripts/guardrail-adjudicate.py`）：144 条校准语料两轮
+  （语料内召回 100%/误报 0%，过拟合风险见 §8）、命中裁决
+  旁路账本（不改转录原行、改判最新生效历史全留、指纹绑定）、
+  批量裁决 dry-run 预览零落账、整批单锁审计。预筛是启发式
+  不是安全边界。
+- **账本轮转统一**（`gateways/external/ledger_rotation.py`）：
+  trigger 受理、A2A push、decision gate、human-actions 审计
+  四本账共用（写前/创建时阈值归档、保留段跨段读、判重窗口 =
+  保留窗口、轮转失败不丢新行）；控制台与 doctor 同口径渲染
+  段数/阈值/截断，未知写 null 不写假 0。
+- **Swarm 控制台十五面 + doctor**（`apps/swarm_views.py`、
+  `apps/swarm_doctor.py`、`scripts/swarm-doctor.py`）：拓扑/
+  gate/tool-approval/面板/guardrail/handoff 账本/审计/session/
+  依赖/gateway/doctor 历史与告警/导出等只读投影移植到
+  console.html/css/js 拆分结构（`/console` 内 Swarm 页，
+  `/api/console/swarm`，schema_version=1、逐面错误隔离、
+  逐面耗时）；doctor 开关/配置/可选依赖/账本/历史趋势/告警/
+  导出轮转自检，`--json` 发射前自校验。`bin/agent-stack`
+  冻结区未动，doctor 入口是薄脚本，未接 `doctor --swarm`。
+- **Orca/Agents SDK 适配深化**（`agents/drivers/orca.py`、
+  `openai_agents.py`）：Orca 只读查询面（按核实命令面实现、
+  无此命令明示派生不发明）、版本 pin/漂移检测（只警告不拦
+  派发）；Agents SDK session/guardrail/handoff 形状适配。
+  真后端均未联调（§8）。
+- **OTel metrics 与 span 生产面**（`apps/otel_metrics.py`、
+  `otel_pipeline.py`）：可选 extras 真管线、endpoint 显式配置
+  才发、缺 SDK 降级 JSONL；metrics 独立开关、关闭 hook 账本
+  派生、marker 分面去重。真 collector 未联调。
+- **session 上限与真空**（`store/session_items.py`、
+  `scripts/session-vacuum.py`）：条数/字节/session 数三上限
+  裁剪 + LRU 淘汰留痕；存量库 auto_vacuum 显式 opt-in
+  （dry-run 默认、备份 + integrity/sha256 前后核对）。
+- **拓扑投影与校验**（`flow/topology_projection.py`）：流语法
+  投影 + 往返校验 + 结构诊断（孤儿/环只诊断不自动修复、
+  不改调度裁决）。
+- **可靠性 attempt 账本缓存**（`b5c7ed2`）：账本读缓存消除
+  O(n²) 重读（Windows CI 超时根因），`test_v273_calibration`
+  增回归断言；与 Swarm 合并同批纳入。
+- 测试面：`tests/unit/test_swarm_*.py` 124 个文件；
+  全仓 unit 255 + 顶层 75（§7）。
+
+结构债如实标注：`apps/swarm_doctor.py` 7009 行已成全仓最大
+模块（`swarm_views.py` 4109 行），管理者内部指标提议会合法
+点名它（不在冻结区、提案合格）——拆分是下一结构差距，
+不是合并排除理由。
+
+## 5. 版本演进 v6.65–v6.85
 
 | 版本 | 主题 | 要点 |
 |---|---|---|
@@ -285,6 +372,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 | 6.80 | 人工闭环/观测/strict 沙箱 | needs-human 一键动作、结构化日志/指标、strict 默认拒绝；PR #2 合并 main |
 | 6.81 | overlay/ApiAgent 沙箱 | overlay 会话与 ApiAgent shell 默认拒绝、dashboard 入口统一删死代码；PR #3 已合并 main（`a9ae742`） |
 | 6.82（分支，未发版） | 单一事实源/用量接缝 | 配置路径+token 预算+字段保真收口（`b30759e`）；scripts 预算、审计身份不可冒充、动态路径第二梯队、网关 usage→Quad 结算（`2f19802`）；scripts 裸 `Path.home()` 收尾（工作区） |
+| 6.84 | 七线整合 | 一致性/能力上限/可移植/swarm 复用（1–12 批）/自进化/产品 UX/可靠性安全七线机制合并，裁决见 CHANGELOG [6.84.0]；已合入 main（`2035948`） |
+| 6.85 | Swarm 全量 + 账本缓存 | Swarm 13–70 全量纳入（§4.7）+ attempt 账本缓存 `b5c7ed2`；分支 `integrate/swarm-full`，未 push |
 
 细节见 [CHANGELOG.md](../CHANGELOG.md) 与
 [PR2_SUMMARY_ZH.md](PR2_SUMMARY_ZH.md)。
@@ -313,25 +402,72 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 
 分类与判定规则见 [DELETION_PLAN_ZH.md](DELETION_PLAN_ZH.md)。
 
+### 6.1 Swarm 全量合并的排除项（仅死代码/重复/违反不变量）
+
+最高上限原则下逐项核对，结论：**Swarm 13–70 无功能排除**。
+
+- 证据：Swarm 线相对基线 `bfa1b38` 新增的 167 个文件在
+  合并后 HEAD 全部存在（逐文件核对，缺失 0）；合并
+  `3f576f2` 相对七线 `2035948` 为 152 文件 +51159/−365，
+  删除量是共享文件机制合并的旧形状替换，不是功能删除。
+- 唯一相对 Swarm 线头 `3977714` 被删的文件是
+  scripts/build_graph.py——它在 main 侧已被
+  `c66f0a1` 删除，
+  属死代码，合并保留删除，不复活。
+- 共享文件冲突取更先进实现：dashboard Swarm 页移植到
+  console.html/css/js 拆分结构（Swarm 测试的接线断言改读
+  三件套拼接，断言内容不变）；结算/校准/capability_claim
+  沿用七线裁决（Meter 单一结算、严格 claim 口径），
+  Swarm 侧旧口径属重复实现，不并存两套。
+- 未发现违反不变量需排除的 Swarm 代码：新开关默认关、
+  账本 fail-closed、审计身份服务端定、沙箱默认拒绝
+  均未被 Swarm 面绕过（五闸门 + 全量回归 §7）。
+  `bin/agent-stack` 冻结区未动，swarm doctor 走薄脚本
+  是冻结纪律，不是能力排除。
+
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` 162 个 `test_*.py` + `tests/` 75 个
+- 测试清单：`tests/unit/` 255 个 `test_*.py` + `tests/` 75 个
   顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 40/40 架构检查。
-- 静态闸门：`scripts/lint.py`、`scripts/docscheck.py`、
-  `scripts/privacy-scan.py`、`scripts/arch-map.py --check`。
+- 五闸门（2026-12-25，`integrate/swarm-full`）：lint 通过
+  （347 文件）、docscheck 通过、privacy-scan 通过（824 跟踪
+  文件 0 命中）、arch-map --check 0 项失败、
+  test-architecture 40/40。
 - CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS，
-  Python 3.12）跑全量回归 + 静态闸门。PR #2 合并前 head 的 CI
-  run 50522224724 全绿后合并；PR #3 head 的 CI run 50635521846
-  全绿（2026-12-20 核实）。可靠性线 PR #5 head `cc5aa60`
-- 2026-12-25 本地全量 run-local：225 通过 / 6 失败 / 11 跳过；
-  其中 3 失败为本机 bwrap 基线（quad_delegation、quad_unit、
-  unit_aggregation），另 3（test-obs 会话 cookie、outbox claim
-  流程、runner 行数阈值）已修复并定向复绿，修复后未重跑全量。
-  干净克隆端到端：Q1 fake 全链路 phase=closed（fake 标注、
-  capability_claim=false）、needs-human 空清单、sandbox argv
-  最小可见、dashboard /console 与 /cockpit 均 200。
+  Python 3.12）跑全量回归 + 静态闸门。七线 v6.84.0 已合入
+  main（`2035948`）；本分支 v6.85.0 未 push，三平台 CI
+  证据待 push 后取得，不宣称 CI 绿。
+- 2026-12-25 本地全量 run-local（335 项）：320 通过 /
+  4 失败 / 11 跳过。逐项基线对照：3 失败为本机 bwrap
+  基线（quad_delegation、quad_unit、unit_aggregation，
+  内核拒绝 bwrap proc 挂载，与合并前同因）；第 4 个
+  test_autonomy 1 项为合并真红——最大模块由冻结区内
+  quad_runner 变为冻结区外 swarm_doctor 后，管理者
+  内部指标提议由不合格变合格、合法抢占轮换位，暴露
+  [H] 节只清 state.proposals 未清进化账本的测试隔离
+  缺陷（产品优先级正确，不改产品）；修复测试隔离后
+  定向复绿。11 跳过均为缺外部 Hermes 运行时依赖。
+- 干净克隆端到端（隔离 HOME/life/topics，克隆
+  `integrate/swarm-full`）：Q1 同预算 fake 全链路
+  quad-bench 双臂 40 行，fake 标注、capability_claim=false、
+  conclusion_allowed=false（只证 harness 形状）；
+  needs-human 空清单（count=0）；sandbox argv 最小可见
+  （bwrap + --clearenv + tmpfs 根，无全盘 ro-bind、无宿主
+  HOME/.ssh/secrets，strict 在本 VM fail-closed 明说
+  bwrap proc 挂载被拒，netns 不可用时警告明说未隔离）；
+  dashboard /console、/cockpit、/flow、/obs 均 200，
+  Swarm 页 section 在 console 内，/api/console/swarm
+  200（十五面 ok 15/15、schema_version=1），无 token 401；
+  账本一致性种账抽查：decision gate 创建（无主 gate
+  fail-closed 拒绝）→ pending 真挡 can_advance → 裁决后
+  恢复，doctor 与控制台 gates/audit/trigger 三账计数
+  逐项一致（decision 1 行、audit gate_create+gate_resolve
+  2 行、trigger filtered 1 行，bad_rows 均为 0），
+  trigger reason_code 词表外 fail-closed 拒绝；
+  swarm-doctor --json schema=1、level=warn（干净环境无
+  Hermes/模型凭据，如实警告不伪装健康）。
 - 本地 VM 全量套件有已知环境基线失败（bwrap proc 挂载不允许、
   git wrapper 剥 `core.autocrlf`、`~/.ssh` 存在假设等），本地不宣称
   全绿，以 CI 三平台为准。
@@ -355,8 +491,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
    入账绝不记 0 并标 `usage_known=False`，预留租约自动回收；
    但 CLI agent 会话用量仍靠会话账事后归集，真实模型/checker
    usage 字段形状与估算精度未实机证明，被杀进程预留靠 TTL 回收。
-4. **产品面半成品**：bash CLI 未换 Python；dashboard 三个大 HTML
-   未收敛为一；配置仍 16 个 JSON 文件；生成模型数据（model-rank 等）
+4. **产品面半成品**：bash CLI 未换 Python；dashboard 大文件
+   未收敛；配置仍 16 个 JSON 文件；生成模型数据（model-rank 等）
    仍在 git 内；4 个无接线脚本待决策；
    `entrypoint-check.py` 扫不存在的 `deploy/`，systemd 交叉校验无效。
    路径残留：scripts 豁免四文件（§4.5）与 src 散点裸
@@ -371,6 +507,22 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
    不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
 7. **校准信号单一**：只有成功率差+返工率两路；真实数据积累前
    自动调阈基本不触发。
+8. **Swarm 面真实联调未做**：真 Orca 桌面端（含只读查询
+   `--json` 形状、真 `--version`）、真 Agents SDK、真远端
+   A2A agent（含 stream/push 回调）、真 OAuth IdP（仅
+   client_secret_basic，client_secret_post 未做）、真
+   GitHub/Slack/Linear webhook、真 OTel SDK+collector
+   均未联调，契约由假 CLI/假模块/本地假服务器/真 HMAC
+   测试钉形状；guardrail 预筛语料内 100%/0% 有过拟合
+   风险，真实分布误报率未证明，裁决无自动判定、actor
+   鉴权靠部署约定；checker 面板真模型分歧率无数据；
+   拒绝趋势/doctor 耗时/告警等阈值非实测标定；账本轮转
+   真长期量级与多进程同写交错未压测（口径 docstring
+   明示）；dashboard Swarm 页未在真浏览器验视觉/布局
+   （Node 验渲染逻辑与转义 + 本次 HTTP 200/section
+   存在性）；`swarm_doctor.py` 7009 行结构债待拆。
+   细节见 [SWARM_ORCA_REUSE_ZH.md](SWARM_ORCA_REUSE_ZH.md)
+   未证明项汇总。
 
 ## 9. 下一步（按证据价值排序）
 
@@ -379,8 +531,10 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
    usage 字段形状。
 2. magpie/LiteLLM 实机联调：本地起网关、probe 模型、一个 Unit
    经网关路由，留证据。
-3. 本分支合并后发版（版本号、CHANGELOG、README 同步）并跑 CI
-   三平台核实；src 散点裸 `Path.home()` 按 §8.4 清单收尾。
+3. 本分支 push 后跑 CI 三平台核实（尤其 Windows attempt
+   账本缓存修复与 Swarm 新测试），绿后合入 main 只留一分支；
+   src 散点裸 `Path.home()` 按 §8.4 清单收尾；
+   `swarm_doctor.py` 7009 行拆分。
 4. 产品面收敛：Python CLI 替代 bash、dashboard 收敛、配置
    合并/校验深化、生成数据出 git、无接线脚本决策。
 5. CI workflow 改进版人工放置（Python 3.10/3.11/3.12 矩阵、

@@ -1868,7 +1868,7 @@ case "${1:-enter}" in
   tell)     shift; cmd_tell "$@" ;;
   inbox)    shift; cmd_inbox "$@" ;;
   agents)   cmd_agents ;;
-  mcp)      shift; python3 -m agent_stack.gateways.mcp_tools "$@" ;;
+  mcp)      shift; python3 "$STACK/scripts/mcp-tools.py" "$@" ;;
   config)   shift; python3 -m agent_stack.apps.config_cli "$@" ;;
   bridge)   shift; cmd_bridge "$@" ;;
   loop)

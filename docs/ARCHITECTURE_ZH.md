@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（162 个，[A14] 会核对这张表）
+### 14.1 单测清单（255 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -336,6 +336,99 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_otel_console.py` | OTel hook 注册 dashboard 关闭路径 |
 | `test_swarm_token_count.py` | tokenizer 可选适配/字符当量口径 |
 | `test_swarm_legacy_ledger.py` | 历史账本旧形状兼容/坏账隔离 |
+| `test_swarm_a2a_client.py` | A2A client 拉卡/发任务/归一化 |
+| `test_swarm_guardrail_calibration.py` | 预筛校准语料口径/召回误报门槛 |
+| `test_swarm_tool_approval.py` | 工具执行前审批分类/gate 裁决 |
+| `test_swarm_a2a_delegate.py` | A2A 远端委派/checker 不直信 |
+| `test_swarm_tool_approval_cli.py` | 工具审批扩 MCP CLI 路径 |
+| `test_swarm_console_views2.py` | 控制台投影扩面 tool-approval/A2A/guardrail |
+| `test_swarm_flows_subjects.py` | 通信矩阵新主体 a2a/trigger/tool-approval |
+| `test_swarm_a2a_stream.py` | A2A SSE 流式客户端 |
+| `test_swarm_subject_adoption.py` | 主体构造器统一标注 |
+| `test_swarm_a2a_delegate_stream.py` | A2A 委派流式选项/回退 |
+| `test_swarm_tool_policy.py` | 工具审批声明式策略配置 |
+| `test_swarm_a2a_push.py` | A2A push 双向/回调账本 |
+| `test_swarm_doctor.py` | swarm 面自检开关/配置/依赖 |
+| `test_swarm_a2a_push_views.py` | push 回调投影/轮询互斥提示 |
+| `test_swarm_doctor_cli.py` | swarm-doctor 薄入口 |
+| `test_swarm_a2a_oauth.py` | A2A OAuth2 client-credentials |
+| `test_swarm_agent_card_security.py` | card securitySchemes 声明一致性 |
+| `test_swarm_doctor_a2a.py` | doctor A2A/OAuth 面 |
+| `test_swarm_agents_sdk2.py` | Agents SDK handoff/guardrail/session 适配 |
+| `test_swarm_orca_query.py` | Orca driver 只读查询面 |
+| `test_swarm_orca_views.py` | Orca 控制台投影面 |
+| `test_swarm_sdk_session_guard.py` | SDK session 双开拦截 |
+| `test_swarm_dashboard_views.py` | dashboard swarm 九面渲染 |
+| `test_swarm_trigger_signatures.py` | triggers 平台签名变体 |
+| `test_swarm_otel_metrics.py` | OTel metrics 面 |
+| `test_swarm_trigger_payloads.py` | 平台 payload 归一化 |
+| `test_swarm_metrics_production.py` | metrics span 生产面 |
+| `test_swarm_slack_config.py` | Slack 受理配置开关 |
+| `test_swarm_doctor_triggers.py` | doctor triggers 面 |
+| `test_swarm_trigger_events2.py` | Linear/GitHub 事件扩展 |
+| `test_swarm_slack_blocks.py` | Slack blocks 富文本提取 |
+| `test_swarm_slack_slash.py` | Slack slash command |
+| `test_swarm_linear_events2.py` | Linear Cycle/Document 事件 |
+| `test_swarm_slack_attachments.py` | Slack attachments 提取 |
+| `test_swarm_doctor_triggers2.py` | doctor 事件开关面 |
+| `test_swarm_github_events2.py` | GitHub release/discussion 事件 |
+| `test_swarm_console_triggers.py` | 控制台 triggers 开关面 |
+| `test_swarm_trigger_ledger.py` | triggers 受理账本 |
+| `test_swarm_dashboard_ledger.py` | dashboard 账本子面渲染 |
+| `test_swarm_trigger_ledger_entry.py` | gateway 入口层账本 |
+| `test_swarm_doctor_ledgers.py` | doctor 账本文件面 |
+| `test_swarm_ledger_rotation.py` | 账本轮转策略 |
+| `test_swarm_dashboard_rotation.py` | dashboard 轮转渲染 |
+| `test_swarm_decision_ledger_rotation.py` | decision 账本轮转 |
+| `test_swarm_audit_ledger_rotation.py` | 审计账本轮转 |
+| `test_swarm_doctor_decision_ledger.py` | doctor decision 账本面 |
+| `test_swarm_console_decision.py` | 控制台 decision expired 面 |
+| `test_swarm_doctor_audit_ledger.py` | doctor 审计账本面 |
+| `test_swarm_doctor_audit_dist.py` | 审计分布计数 |
+| `test_swarm_session_ledger.py` | session 上限保护 |
+| `test_swarm_console_audit.py` | 控制台审计投影 |
+| `test_swarm_doctor_session.py` | doctor session 库面 |
+| `test_swarm_audit_who_target.py` | 审计 who/target 分布 |
+| `test_swarm_session_eviction_stats.py` | session 淘汰计数持久化 |
+| `test_swarm_console_session.py` | 控制台 session 投影 |
+| `test_swarm_session_vacuum.py` | session auto_vacuum 迁移 |
+| `test_swarm_orca_version.py` | Orca 版本 pin 漂移检测 |
+| `test_swarm_sdk_version.py` | Agents SDK 版本兼容矩阵 |
+| `test_swarm_console_deps.py` | 控制台依赖投影 |
+| `test_swarm_doctor_deps.py` | doctor OTel/tiktoken 依赖面 |
+| `test_swarm_doctor_gateway.py` | doctor gateway/magpie 面 |
+| `test_swarm_doctor_hermes.py` | doctor Hermes 依赖面 |
+| `test_swarm_console_gateway.py` | 控制台 gateway 投影 |
+| `test_swarm_console_perf.py` | 控制台逐面耗时隔离 |
+| `test_swarm_doctor_perf.py` | doctor 耗时剖面 |
+| `test_swarm_console_parallel.py` | 控制台并行投影 |
+| `test_swarm_doctor_schema.py` | doctor JSON 契约 |
+| `test_swarm_console_schema.py` | overview JSON 契约 |
+| `test_swarm_doctor_diff.py` | doctor snapshot diff |
+| `test_swarm_console_diff.py` | overview diff |
+| `test_swarm_doctor_history.py` | doctor 历史存档 |
+| `test_swarm_console_history.py` | 控制台 doctor 历史面 |
+| `test_swarm_doctor_trend.py` | doctor 历史趋势 |
+| `test_swarm_console_history2.py` | 历史面收敛单一事实源 |
+| `test_swarm_doctor_trend_alert.py` | 趋势告警口径 |
+| `test_swarm_console_alerts.py` | 控制台告警摘要 |
+| `test_swarm_doctor_export.py` | doctor 趋势导出 |
+| `test_swarm_console_alert_env.py` | 告警阈值 env |
+| `test_swarm_doctor_export_file.py` | 导出原子落文件 |
+| `test_swarm_console_export.py` | 控制台导出状态 |
+| `test_swarm_doctor_export_rotate.py` | 导出周期轮转 |
+| `test_swarm_console_export_bound.py` | 导出扫描有界化 |
+| `test_swarm_doctor_export_stdout.py` | 导出 stdout 开关 |
+| `test_swarm_console_export_env.py` | 扫描上限 env |
+| `test_swarm_doctor_cli_audit.py` | doctor CLI 参数审计 |
+| `test_swarm_panel_ledger.py` | 面板账本投影 |
+| `test_swarm_topology_check.py` | 拓扑校验扩面 |
+| `test_swarm_guardrail_ledger.py` | guardrail 账本汇总 |
+| `test_swarm_handoff_ledger.py` | handoff 账本投影 |
+| `test_swarm_comm_denial_ledger.py` | 通信拒绝真账本 |
+| `test_swarm_guardrail_adjudicate.py` | guardrail 裁决回写 |
+| `test_swarm_denial_trend.py` | 拒绝趋势告警 |
+| `test_swarm_guardrail_adjudicate_batch.py` | 裁决批量面 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
 | `test_token_budget.py` | token 预算单一事实源、EMPTY/TRUNCATED 区分、有界升/降档重试、驱动空响应不伪装 |

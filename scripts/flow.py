@@ -1247,8 +1247,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_reject)
 
     args = ap.parse_args(argv)
-    # OTel 可选导出：仅 endpoint 显式配置时注册关闭 hook（默认零变化）。
-    if os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip():
+    # OTel 可选导出：trace/metrics 任一 endpoint 显式配置时注册
+    # 关闭 hook（两面各自显式开，默认零变化）。
+    if os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip() \
+            or os.environ.get(
+                "AGENT_STACK_OTEL_METRICS_ENDPOINT", "").strip():
         try:
             from agent_stack.apps import otel_pipeline as _OTEL
             _OTEL.register_export_hook()

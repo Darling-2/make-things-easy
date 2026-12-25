@@ -35,7 +35,7 @@ import os
 import time
 from dataclasses import dataclass, field
 
-from agent_stack.apps import otel_export
+from agent_stack.apps import otel_export, otel_metrics
 from agent_stack.ports import obslog
 
 SPAN_TYPES = ("agent", "generation", "function", "guardrail", "handoff")
@@ -343,14 +343,20 @@ def _terminal_key(store, topic: str) -> str:
 
 
 def export_topic_on_close(store, topic: str, *,
-                          pipeline: OtelPipeline | None = None) -> dict:
+                          pipeline: OtelPipeline | None = None,
+                          metrics=None) -> dict:
     """关闭 hook 适配器：endpoint 配置才发，失败返回 dict 不抛。
 
     返回形状对齐 delivery_dispatch hook 事件账：
-    {status, reason, spans, error}。
+    {status, reason, spans, error}；metrics 面启用时多带
+    ``metrics``/``metrics_points``。trace 与 metrics 各自显式
+    endpoint 才发（AGENT_STACK_OTEL_ENDPOINT /
+    AGENT_STACK_OTEL_METRICS_ENDPOINT），同一 marker 按终态键
+    分别去重：哪面成功哪面不再重发，失败面下次收口重试。
     """
     pipe = pipeline or OtelPipeline()
-    if not pipe.enabled:
+    met = metrics if metrics is not None else otel_metrics.OtelMetrics()
+    if not pipe.enabled and not met.enabled:
         return {"status": "skipped", "reason": "no_endpoint",
                 "spans": 0, "error": ""}
     topic_dir = store.dir(topic)
@@ -361,18 +367,57 @@ def export_topic_on_close(store, topic: str, *,
         previous = _json.loads(marker.read_text(encoding="utf-8"))
     except Exception:  # noqa: swallow（marker 缺失/坏=未导出过，照常导出）
         previous = {}
-    if isinstance(previous, dict) and previous.get("key") == key \
-            and previous.get("status") == "sent":
-        return {"status": "skipped", "reason": "already_exported",
-                "spans": int(previous.get("spans") or 0), "error": ""}
-    result = export_topic(topic_dir, topic=topic, pipeline=pipe)
+    if not isinstance(previous, dict) or previous.get("key") != key:
+        previous = {}
+    trace_done = not pipe.enabled or previous.get("status") == "sent"
+    metrics_done = not met.enabled or previous.get(
+        "metrics_status") in ("sent", "skipped")
+    if previous and trace_done and metrics_done:
+        out = {"status": "skipped", "reason": "already_exported",
+               "spans": int(previous.get("spans") or 0), "error": ""}
+        if met.enabled:
+            out["metrics"] = "skipped"
+            out["metrics_points"] = int(
+                previous.get("metrics_points") or 0)
+        return out
+    spans = otel_export.spans_from_topic(topic_dir, topic=topic)
+    if pipe.enabled and not trace_done:
+        pipe.enqueue(spans)
+        result = pipe.flush()
+    else:
+        result = PipelineResult(
+            "skipped", "no_endpoint" if not pipe.enabled
+            else "already_exported",
+            spans=int(previous.get("spans") or 0))
     out = {"status": result.status, "reason": result.reason,
            "spans": result.spans, "error": result.error}
-    if result.status == "sent":
+    metrics_status = previous.get("metrics_status") or ""
+    metrics_points = int(previous.get("metrics_points") or 0)
+    if met.enabled and not metrics_done:
+        met.record_spans([typed_span(s) for s in spans])
+        mres = met.flush()
+        metrics_status, metrics_points = mres.status, mres.points
+        out["metrics"] = mres.status
+        out["metrics_points"] = mres.points
+        if not pipe.enabled:
+            out["status"] = mres.status
+            out["reason"] = mres.reason
+            out["error"] = mres.error
+    elif met.enabled:
+        out["metrics"] = "skipped"
+        out["metrics_points"] = metrics_points
+    trace_ok = result.status == "sent" or (
+        pipe.enabled and previous.get("status") == "sent")
+    # 任一面成功就写 marker 记各面状态：成功面去重，失败面下次重试
+    if result.status == "sent" or metrics_status in ("sent", "skipped"):
         try:
             import json as _json
             marker.write_text(_json.dumps(
-                {"key": key, "status": "sent", "spans": result.spans,
+                {"key": key,
+                 "status": "sent" if trace_ok else "skipped",
+                 "spans": result.spans,
+                 "metrics_status": metrics_status,
+                 "metrics_points": metrics_points,
                  "endpoint_configured": True}, ensure_ascii=False),
                 encoding="utf-8")
         except OSError:  # noqa: swallow（marker 写失败只会让下次重复导出，不阻塞交付）
@@ -380,22 +425,26 @@ def export_topic_on_close(store, topic: str, *,
     return out
 
 
-def register_export_hook(*, pipeline: OtelPipeline | None = None) -> bool:
+def register_export_hook(*, pipeline: OtelPipeline | None = None,
+                         metrics=None) -> bool:
     """endpoint 配置时把导出适配器注册到交付收口 hook。返回是否注册。
 
-    未配置 endpoint 直接返回 False 且不 import flow 注册表之外的东西——
-    默认部署零行为变化。重复注册按函数身份去重（delivery_dispatch 侧）。
+    trace/metrics 任一面 endpoint 配置即注册（两面各自显式开）；
+    都未配置直接返回 False——默认部署零行为变化。
+    重复注册按函数身份去重（delivery_dispatch 侧）。
     """
     global _REGISTERED_HOOK
     pipe = pipeline or OtelPipeline()
-    if not pipe.enabled:
+    met = metrics if metrics is not None else otel_metrics.OtelMetrics()
+    if not pipe.enabled and not met.enabled:
         return False
     if _REGISTERED_HOOK is not None:
         return False
     from agent_stack.flow import delivery_dispatch as DD
 
-    def _hook(store, topic, _pipe=pipe):
-        return export_topic_on_close(store, topic, pipeline=_pipe)
+    def _hook(store, topic, _pipe=pipe, _met=met):
+        return export_topic_on_close(store, topic, pipeline=_pipe,
+                                     metrics=_met)
 
     _hook.__name__ = "otel_export_topic_on_close"
     added = DD.register_topic_closed_hook(_hook)

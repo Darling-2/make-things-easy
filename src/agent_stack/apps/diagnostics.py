@@ -47,7 +47,7 @@ from pathlib import Path
 from agent_stack.contracts import TERMINAL_PHASES, TopicPhase
 from agent_stack.core.hash import sha256_file
 from agent_stack.ports import filelock as FILELOCK
-from agent_stack.runtime.paths import home
+from agent_stack.runtime.paths import home, topics_dir
 from agent_stack.store.topic import META_FILE, TopicStore
 
 MAX_TOPICS = 80
@@ -101,11 +101,13 @@ def _age_s(ts: str, now: float | None = None) -> float | None:
     return max(0.0, (time.time() if now is None else now) - stamp)
 
 
-def _rel(path: Path, home: Path | None = None) -> str:
+def _rel(path: Path, home_dir: Path | None = None) -> str:
     """把绝对路径压成 ~/...，证据里短一点，且不泄漏无关的上级目录名。"""
     try:
         p = Path(path)
-        h = Path(home or Path.home())
+        # 默认基准与构造侧同一推导（paths.home）：隔离家下构造的路径
+        # 才能压成 ~/...；裸 Path.home() 会对不上、漏出临时家全路径。
+        h = Path(home_dir) if home_dir else home()
         return "~/" + p.resolve().relative_to(h.resolve()).as_posix()
     except (OSError, ValueError):
         return str(path)
@@ -785,7 +787,7 @@ def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
     for top in topics:
         if not top.get("name"):
             continue
-        d = Path(scope.get("root_path") or (Path.home() / "topics")) / top["name"]
+        d = Path(scope.get("root_path") or topics_dir()) / top["name"]
         try:
             candidates = list(d.glob("*.tmp")) + list((d / "nodes").glob("*.tmp"))
         except OSError:  # noqa: swallow（目录读不到，跳过这个主题）
@@ -1258,7 +1260,7 @@ def _resources(store: TopicStore) -> dict:
         cpu_unknown_reason = f"{type(exc).__name__}: {exc}"
     disk = {"root": _rel(store.root), "total_gb": None, "free_gb": None}
     try:
-        du = shutil.disk_usage(store.root if store.root.is_dir() else Path.home())
+        du = shutil.disk_usage(store.root if store.root.is_dir() else home())
         disk["total_gb"] = round(du.total / 1024 ** 3, 1)
         disk["free_gb"] = round(du.free / 1024 ** 3, 1)
     except OSError:  # noqa: swallow（挂载点消失：磁盘留 None）
@@ -1442,7 +1444,7 @@ def _config_checks(checks: list[dict]) -> None:
         _check(checks, "config.limits", "config", "面板配置", "unknown",
                "config/limits.json 尚未生成：下一轮会用出厂默认值",
                paths=[_rel(path)],
-               remedy="在设置页保存一次，或从 config/limits.example.json 复制",
+               remedy="在设置页保存一次生成（仓库内 config/limits.json 是出厂基线，无 example 副本）",
                source="config/limits.json")
         return
     data, err = _read_json(path)

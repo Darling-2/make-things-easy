@@ -38,6 +38,18 @@
       隐藏验收后置真跑 → 账本行含 tokens/wall_s/tool_calls 与同预算
       budget{tokens,wall_s,tool_calls}，标注 fake 非能力分数；隐藏验收
       失败如实 passed=false；run-matrix --arms Q1 CLI 可跑
+  [O2] Q1 fake 抗宿主压力（PSI/API 饱和/活跃占满注入仍 closed，不停
+      INIT）+ minimal 题 closed + 停滞早停且 step 原因入账
+  [P] Q1 live preflight（注入探针离线）：全齐就绪；后端/供应探活/预算/
+      隐藏验收/usage 接缝任一缺失逐条点名 fail-closed；fake 明确标注
+      非 live 就绪；run_one live 不过 preflight 不启动、嵌套结果串格拒绝
+  [Q] equal-budget 报告口径：live+同预算+隐藏验收齐全才
+      capability_claim=true；预算不一致/fake 混入 live 拒绝出结论
+      （CLI rc=2 不写产物）；纯 fake/预算未知/隐藏缺失只描述性汇总
+      并 withheld 点名；逐题预算不同但同题各臂一致仍算同预算
+  [R] quad_bench 同口径：fake 行 capability_claim=false、bench_report
+      标注 withheld；command adapter 行隐藏验收/usage 如实入账；
+      paired_summary 对混入/预算不一致拒绝
 
 全程 fake 执行器（剧本注入面接管 complete_json/会话执行器/租约 LLM），
 零真模型调用；每 run fresh tempfile HOME（run_env 隔离，退出还原）。
@@ -648,6 +660,326 @@ try:
             and q1_rows[0]["arm"] == "Q1"
             and q1_rows[0]["phase"] == "closed",
             proc15.stderr[-300:])
+    print("\n[O2] Q1 fake 抗宿主压力 + minimal 题 + 停滞原因入账（INIT 回归）")
+    from agent_stack.runtime import capacity as _CAP
+    from agent_stack.runtime import platform_resources as _PR
+    _saved_psi = _PR.psi_pressure
+    try:
+        # 宿主高压：PSI 高压（patch 平台层模拟宿主读数）+ 真实供给
+        # 饱和（经 reader 注入，与生产同路径）。fake 是确定性
+        # harness，TEST 准入夹具 + fake 期 api_pressure_fixture 必须
+        # 把它们挡在判定外，否则根 Unit 停 INIT 烧满 80 步（并行
+        # 批次打满宿主时实测，PSI cpu some=77）。
+        _PR.psi_pressure = lambda *a, **kw: _PR.PsiReading(
+            cpu_some=85.0, memory_some=0.0, memory_full=0.0,
+            source="injected")
+        import agent_stack.gateways.model  # noqa: F401（先装真实 reader）
+        _CAP.set_api_pressure_reader(
+            lambda: ("saturated", 1.0, "injected"))
+        q1_pressured = EP.run_one(_spec(q1_task, "Q1", 1,
+                                        budget_tokens=1000000))
+        _reader_restored = _CAP.api_pressure()[0] == "saturated"
+    finally:
+        _PR.psi_pressure = _saved_psi
+        _CAP.set_api_pressure_reader(None)
+    h.check("fake 退出后 API 压力 reader 还原（不给宿主留状态）",
+            _reader_restored)
+    h.check("宿主高压注入下 Q1 fake 仍 closed（不被资源闸停 INIT）",
+            q1_pressured["phase"] == "closed"
+            and q1_pressured["root_phase"] == "COMPLETED",
+            str({k: q1_pressured.get(k) for k in
+                 ("phase", "root_phase", "steps", "failure_reason")}))
+    q1_minimal = EP.run_one(_spec(
+        {"id": "q1min", "goal": "完成交付任务"}, "Q1", 1,
+        budget_tokens=1000000))
+    h.check("minimal 题（无 acceptance/artifacts/隐藏验收）fake closed",
+            q1_minimal["phase"] == "closed"
+            and q1_minimal["hidden_acceptance_passed"] is None,
+            str({k: q1_minimal.get(k) for k in
+                 ("phase", "root_phase", "failure_reason")}))
+    from agent_stack.flow import quad_runner as _QR
+    _saved_step = _QR.step
+    try:
+        _QR.step = lambda *a, **kw: (
+            "stay", "资源闸门暂缓启动 Unit：注入停滞")
+        q1_stalled = EP.run_one(_spec(q1_task, "Q1", 1,
+                                      budget_tokens=1000000))
+    finally:
+        _QR.step = _saved_step
+    h.check("fake 停滞早停（3 步）且原因入账，不静默烧满 80 步",
+            q1_stalled["root_phase"] == "INIT"
+            and q1_stalled["steps"] == 3
+            and "停滞" in q1_stalled["failure_reason"]
+            and "注入停滞" in q1_stalled["failure_reason"]
+            and "注入停滞" in q1_stalled["last_step_why"],
+            str({k: q1_stalled.get(k) for k in
+                 ("phase", "root_phase", "steps", "failure_reason")}))
+    print("\n[P] Q1 live preflight：注入探针全齐就绪，缺项逐条点名")
+    ok_probes = {
+        "backend_status": lambda role: {"ok": True, "backend": "cli",
+                                        "why": "可执行", "hint": ""},
+        "pick_model": lambda kind: f"model-{kind}",
+        "probe_model": lambda model: True,
+        "token_usage_seam": lambda: {"ok": True, "missing": []},
+    }
+    pf = EP.live_preflight([q1_task], budget_tokens=1000000,
+                           probes=ok_probes)
+    h.check("全齐 → live_ready 且 capability_claim 仍 false（未跑不宣称）",
+            pf["ok"] is True and pf["live_ready"] is True
+            and pf["capability_claim"] is False and pf["problems"] == [])
+    h.check("preflight 记录后端/模型/逐题预算/供给快照",
+            pf["models"] == {"plan": "model-plan", "review": "model-review"}
+            and pf["budgets"]["q1t"] == {"tokens": 1000000, "wall_s": 600.0,
+                                         "tool_calls": 100}
+            and len(pf["supply_snapshot"]) == 64
+            and set(pf["backend"]) == {"explorer", "planner",
+                                       "executor", "assembler"})
+
+    def _pf_problems(task=None, probes=None, **kw):
+        kw.setdefault("budget_tokens", 1000000)
+        result = EP.live_preflight(
+            [task if task is not None else q1_task],
+            probes=probes if probes is not None else ok_probes, **kw)
+        return result, "\n".join(result["problems"])
+
+    bad_backend = dict(ok_probes, backend_status=lambda role: {
+        "ok": role != "executor", "backend": "cli",
+        "why": "CLI 不存在" if role == "executor" else "可执行",
+        "hint": "装 Hermes"})
+    r, probs = _pf_problems(probes=bad_backend)
+    h.check("后端不可用 → 点名 agent_backend:executor 且不就绪",
+            r["ok"] is False and "agent_backend:executor" in probs
+            and "装 Hermes" in probs)
+    r, probs = _pf_problems(probes=dict(ok_probes,
+                                        pick_model=lambda kind: ""))
+    h.check("供应池无模型 → 点名 model_supply:plan/review",
+            r["ok"] is False and "model_supply:plan" in probs
+            and "model_supply:review" in probs)
+    r, probs = _pf_problems(probes=dict(ok_probes,
+                                        probe_model=lambda model: False))
+    h.check("探活失败 → 点名 model_supply 且注明 health=false",
+            r["ok"] is False and "探活失败" in probs)
+    r, probs = _pf_problems(budget_tokens=None)
+    h.check("缺 budget_tokens → 点名且不探活（确定性检查先判死）",
+            r["ok"] is False and "budget:q1t:tokens" in probs
+            and "未执行" in probs)
+    no_wall = {k2: v for k2, v in q1_task.items() if k2 != "budget_wall_s"}
+    r, probs = _pf_problems(task=no_wall)
+    h.check("缺 budget_wall_s → 逐题点名", "budget:q1t:wall_s" in probs)
+    no_hidden = {k2: v for k2, v in q1_task.items()
+                 if k2 != "hidden_acceptance"}
+    r, probs = _pf_problems(task=no_hidden)
+    h.check("缺隐藏验收 → 点名 hidden_acceptance:q1t",
+            r["ok"] is False and "hidden_acceptance:q1t" in probs)
+    leaked = {**q1_task, "goal": q1_task["goal"]
+              + " " + q1_task["hidden_acceptance"]}
+    r, probs = _pf_problems(task=leaked)
+    h.check("隐藏验收泄漏进 goal → 拒绝", "泄漏" in probs)
+    r, probs = _pf_problems(budget_wall_s=999)
+    h.check("CLI 与 task 预算冲突 → 点名拒绝静默覆盖",
+            "budget_conflict:q1t:wall_s" in probs)
+    r, probs = _pf_problems(probes=dict(
+        ok_probes,
+        token_usage_seam=lambda: {"ok": False,
+                                  "missing": ["usage.tokens_known"]}))
+    h.check("token usage 接缝缺失 → 点名",
+            "token_usage_seam" in probs and "usage.tokens_known" in probs)
+    r, probs = _pf_problems(arm="R1")
+    h.check("非 Q1 臂 live preflight → 拒绝", "arm" in probs)
+    r = EP.live_preflight([q1_task], executor="fake",
+                          budget_tokens=1000000, probes=ok_probes)
+    h.check("fake preflight 明确标注非 live 就绪",
+            r["ok"] is False and r["mode"] == "fake" and r["fake"] is True
+            and r["live_ready"] is False
+            and r["capability_claim"] is False
+            and any("fake" in p for p in r["problems"]))
+    try:
+        EP.require_live_preflight([no_hidden], budget_tokens=None,
+                                  probes=ok_probes)
+        h.check("require_live_preflight 缺项抛错", False)
+    except EP.LivePreflightError as exc:
+        h.check("require_live_preflight 一次点名多项缺失",
+                "hidden_acceptance:q1t" in str(exc)
+                and "budget:q1t:tokens" in str(exc))
+    try:
+        EP.run_one(_spec(no_hidden, "Q1", 1, executor="live",
+                         budget_tokens=None,
+                         _preflight_probes=ok_probes))
+        h.check("run_one live 不过 preflight 不启动", False)
+    except EP.LivePreflightError as exc:
+        h.check("run_one live 不过 preflight 不启动（不烧额度）",
+                "hidden_acceptance" in str(exc))
+    try:
+        EP.run_one(_spec(q1_task, "Q1", 1, executor="live",
+                         budget_tokens=500, preflight=pf))
+        h.check("嵌套 preflight 与本格预算串格拒绝", False)
+    except EP.LivePreflightError as exc:
+        h.check("嵌套 preflight 与本格预算串格拒绝", "不匹配" in str(exc))
+    proc_pf = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "preflight", "--task", str(q1_file), "--executor", "fake",
+         "--budget-tokens", "1000000"],
+        capture_output=True, text=True)
+    h.check("preflight CLI fake rc=2 且明确标注",
+            proc_pf.returncode == 2 and "mode=fake" in proc_pf.stdout
+            and "live_ready=False" in proc_pf.stdout)
+    proc_pf2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "preflight", "--task", str(tasks_file), "--executor", "live",
+         "--json"], capture_output=True, text=True)
+    pf_doc = json.loads(proc_pf2.stdout)
+    h.check("preflight CLI live 缺预算/隐藏验收 rc=2 逐条点名（不探活）",
+            proc_pf2.returncode == 2 and pf_doc["ok"] is False
+            and any("hidden_acceptance:t1" in p for p in pf_doc["problems"])
+            and any("budget:t1:tokens" in p for p in pf_doc["problems"]))
+
+    print("\n[Q] equal-budget 报告口径：capability_claim 三条件缺一不可")
+
+    def _live_row(task, arm, budget, **kw):
+        row = {"run_id": f"{task}-{arm}", "task": task, "arm": arm, "k": 1,
+               "run_ts": "2026-12-22 00:00:00", "phase": "closed",
+               "first_pass": True, "in_tok": 100, "out_tok": 50,
+               "cache_read": 0, "calls": 3, "defects": [],
+               "mode": "live", "executor": "live", "fake": False,
+               "capability_claim": False, "budget_tokens": budget,
+               "hidden_acceptance_passed": True, "model": "m1",
+               "token_usage_known": True}
+        row.update(kw)
+        return row
+
+    live_rows = [_live_row(f"t{i}", arm, 1000 + i)
+                 for i in range(10) for arm in ("Q1", "C0")]
+    rep_live = EP.build_report(live_rows, "C0", 1)
+    h.check("live+同预算+隐藏齐全+模型一致+题数达门槛 → claim=true",
+            rep_live["capability_claim"] is True
+            and rep_live["conclusion_allowed"] is True
+            and rep_live["mode"] == "live"
+            and rep_live["equal_budget"]["equal_budget"] is True)
+    h.check("live 主表 caption 才配 Equal-budget",
+            "Equal-budget comparison" in EP.main_table_tex(rep_live))
+    rep_no_hidden = EP.build_report(
+        [_live_row("t1", "Q1", 1000, hidden_acceptance_passed=None),
+         _live_row("t1", "C0", 1000)], "C0", 1)
+    h.check("隐藏验收缺失 → 描述性汇总、结论 withheld 点名",
+            rep_no_hidden["capability_claim"] is False
+            and any("hidden_acceptance_missing" in x
+                    for x in rep_no_hidden["equal_budget"]
+                    ["withheld_reasons"]))
+    rep_no_budget = EP.build_report(
+        [_live_row("t1", "Q1", None), _live_row("t1", "C0", None)],
+        "C0", 1)
+    h.check("预算未知 → 不冒充同预算，withheld 点名",
+            rep_no_budget["capability_claim"] is False
+            and rep_no_budget["equal_budget"]["equal_budget"] is False
+            and any("budget_tokens_unknown" in x
+                    for x in rep_no_budget["equal_budget"]
+                    ["withheld_reasons"]))
+    try:
+        EP.build_report([_live_row("t1", "Q1", 1000),
+                         _live_row("t1", "C0", 2000)], "C0", 1)
+        h.check("各臂 budget_tokens 不一致拒绝出结论", False)
+    except EP.ReportRefusedError as exc:
+        h.check("各臂 budget_tokens 不一致拒绝出结论并点名数值",
+                "budget_mismatch" in str(exc) and "1000" in str(exc)
+                and "2000" in str(exc))
+    try:
+        EP.build_report([_live_row("t1", "Q1", 1000),
+                         _live_row("t1", "C0", 1000, mode="fake",
+                                   executor="fake", fake=True)], "C0", 1)
+        h.check("fake 混入 live 报告拒绝", False)
+    except EP.ReportRefusedError as exc:
+        h.check("fake 混入 live 报告拒绝并点名行",
+                "fake_or_unknown_mixed_into_live" in str(exc))
+    try:
+        EP.build_report([_live_row("t1", "Q1", 1000),
+                         _live_row("t1", "C0", 1000, fake=True)], "C0", 1)
+        h.check("标 live 却带 fake 标记的行按 fake 拒绝混入", False)
+    except EP.ReportRefusedError:
+        h.check("标 live 却带 fake 标记的行按 fake 拒绝混入", True)
+    fake_rows = [_live_row("t1", "Q1", 1000, mode="fake",
+                           executor="fake", fake=True),
+                 _live_row("t1", "C0", 1000, mode="fake",
+                           executor="fake", fake=True)]
+    rep_fake = EP.build_report(fake_rows, "C0", 1)
+    h.check("纯 fake 同预算也只描述性汇总（mode=fake 标注）",
+            rep_fake["mode"] == "fake" and rep_fake["fake"] is True
+            and rep_fake["capability_claim"] is False
+            and any("mode=fake" in x for x in
+                    rep_fake["equal_budget"]["withheld_reasons"])
+            and "Descriptive comparison" in EP.main_table_tex(rep_fake))
+    mixed_file = tmp_root / "runs-mixed.jsonl"
+    for r in [_live_row("t1", "Q1", 1000),
+              _live_row("t1", "C0", 1000, mode="fake", executor="fake",
+                        fake=True)]:
+        EP._append_row(str(mixed_file), r)
+    mixed_dir = tmp_root / "report-mixed"
+    proc_mix = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "report", "--runs", str(mixed_file), "--outdir", str(mixed_dir),
+         "--base", "C0", "--k", "1"], capture_output=True, text=True)
+    h.check("report CLI 混入 fake rc=2 且不写产物",
+            proc_mix.returncode == 2
+            and not (mixed_dir / "summary.json").exists()
+            and "拒绝出结论" in proc_mix.stderr)
+    unequal_file = tmp_root / "runs-unequal.jsonl"
+    for r in [_live_row("t1", "Q1", 1000), _live_row("t1", "C0", 999)]:
+        EP._append_row(str(unequal_file), r)
+    proc_uneq = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_paper.py"),
+         "collect", "--runs", str(unequal_file), "--json"],
+        capture_output=True, text=True)
+    h.check("collect CLI 预算不一致 rc=2 拒绝出结论",
+            proc_uneq.returncode == 2
+            and "budget_mismatch" in proc_uneq.stderr)
+
+    print("\n[R] quad_bench 同口径：fake 标注 / command 行 / 汇总拒绝")
+    from agent_stack.flow import quad_bench as QB
+    manifest = {"budget": {"tokens": 100000, "wall_s": 600,
+                           "tool_calls": 100},
+                "tasks": [{"id": "b1", "family": "parallel_breadth",
+                           "prompt": "做事",
+                           "hidden_acceptance": "test -f out.txt"}]}
+    fake_bench = QB.fake_run(manifest, ["single_lead", "Q1"])
+    bench_rep = QB.bench_report(fake_bench)
+    h.check("quad_bench fake 行/报告 capability_claim=false 明确标注",
+            all(r["capability_claim"] is False and r["fake"] is True
+                for r in fake_bench)
+            and bench_rep["mode"] == "fake"
+            and bench_rep["capability_claim"] is False
+            and bench_rep["equal_budget"]["withheld_reasons"])
+    cmd_rows = QB.command_run(
+        manifest, ["Q1"],
+        "printf x > out.txt; printf "
+        "'{\"tokens\": 10, \"tool_calls\": 1, \"model\": \"m1\"}' "
+        "> bench_usage.json")
+    h.check("command adapter 行：隐藏验收/usage 入账、单行不自称能力",
+            cmd_rows[0]["hidden_acceptance_passed"] is True
+            and cmd_rows[0]["token_usage_known"] is True
+            and cmd_rows[0]["capability_claim"] is False
+            and QB.bench_report(cmd_rows)["capability_claim"] is False
+            and any("too_few_tasks" in x for x in
+                    QB.bench_report(cmd_rows)["equal_budget"]
+                    ["withheld_reasons"]))
+    fail_rows = QB.command_run(manifest, ["Q1"], "false")
+    h.check("adapter 先崩 → 隐藏验收 None、报告 withheld",
+            fail_rows[0]["hidden_acceptance_passed"] is None
+            and QB.bench_report(fail_rows)["capability_claim"] is False)
+    try:
+        QB.paired_summary(fake_bench + cmd_rows)
+        h.check("quad_bench fake+live 混汇总拒绝", False)
+    except QB.ReportRefusedError:
+        h.check("quad_bench fake+live 混汇总拒绝", True)
+    unequal_bench = [dict(cmd_rows[0]),
+                     dict(cmd_rows[0], arm="single_lead",
+                          budget_tokens=999,
+                          budget={"tokens": 999, "wall_s": 600,
+                                  "tool_calls": 100})]
+    try:
+        QB.bench_report(unequal_bench)
+        h.check("quad_bench 预算不一致报告拒绝", False)
+    except QB.ReportRefusedError as exc:
+        h.check("quad_bench 预算不一致报告拒绝",
+                "budget_mismatch" in str(exc))
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)
 

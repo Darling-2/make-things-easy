@@ -53,7 +53,11 @@ class Event(Contract):
         #   嵌套  {"event": "x", "payload": {"rc":1}} ← to_dict() 产出的
         # 只认扁平会让往返不相等（payload 被套成 {"payload": {...}}）。
         if isinstance(d.get("payload"), dict):
+            # 嵌套 payload 与扁平键并存时两者都保留（扁平键覆盖同名：
+            # 它是发布方在 payload 之外显式补的）；以前扁平键被整批丢掉。
             payload = dict(d["payload"])
+            payload.update({k: v for k, v in d.items()
+                            if k not in ("event", "kind", "at", "payload")})
         else:
             payload = {k: v for k, v in d.items()
                        if k not in ("event", "kind", "at")}

@@ -21,12 +21,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from agent_stack.contracts import PausedBy, Topic, TopicPhase
 from agent_stack.limits import intake_admission, unit_budget
 from agent_stack.ports import clock as CLOCK
+from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import obslog as OBS
+from agent_stack.store.jsonio import atomic_json, read_json_object
 from agent_stack.store.topic import (
     TopicStore, parse_ts, resolve_topic_name, slug, tag_for)
 
@@ -45,10 +53,131 @@ class IntakeResult:
         return bool(self.topic.name)
 
 
+#: 受理 journal 文件名（topic 目录内）。记录受理阶段与 created 事实：
+#: 进程在 init_root 后、pause_lower 前崩溃时，重提靠它续完未尽步骤，
+#: 而不是因为 meta 已存在就判 created=False 把抢占永久漏掉。
+INTAKE_JOURNAL = "intake-journal.json"
+_TERMINAL_PHASES = {TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
+                    TopicPhase.QUARANTINED.value}
+
+
+@contextmanager
+def _file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as fh:
+        FILELOCK.lock(fh)
+        try:
+            yield
+        finally:
+            FILELOCK.unlock(fh)
+
+
+def _candidate_lock(store: TopicStore, candidate: str):
+    """topic 名粒度提交锁。
+
+    锁键是**候选名**（显式 name 或 slug(goal)）：同目标并发提交、
+    同名不同目标、slug 撞名的不同目标都落同一把锁串行化，
+    resolve/exists/created/stamp 全在锁内重做，消灭 check-then-act
+    双根 Unit 与 stamp 打回 running。不同候选名互不阻塞。
+    """
+    safe = store.dir(candidate).name
+    return _file_lock(store.root / ".intake-locks" / f"{safe}.lock")
+
+
+def _goal_sha(goal: str) -> str:
+    return hashlib.sha256(str(goal or "").strip().encode("utf-8")).hexdigest()
+
+
+def _payload_sha(goal: str, *, origin: str, submitted_by: str,
+                 channel: str, note: str, name: str,
+                 delivery: dict | None) -> str:
+    body = json.dumps(
+        {"goal": goal, "origin": origin, "submitted_by": submitted_by,
+         "channel": channel, "note": note, "name": name,
+         "delivery": delivery or None},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        default=str)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _journal_path(store: TopicStore, tname: str) -> Path:
+    return store.dir(tname) / INTAKE_JOURNAL
+
+
+#: 磁盘水位闸配置：`AGENT_STACK_INTAKE_MIN_FREE_MB` 绝对下限、
+#: `AGENT_STACK_INTAKE_MIN_FREE_PCT` 比例下限（任一设 0 关闭该维，
+#: 两维都关 = 关闸）。缺省阈值 = clamp(5% 总量, 256MB, 1GB)：
+#: 小盘按比例、大盘封顶 1GB、tmpfs 测试根不被绝对值误伤。
+ENV_MIN_FREE_MB = "AGENT_STACK_INTAKE_MIN_FREE_MB"
+ENV_MIN_FREE_PCT = "AGENT_STACK_INTAKE_MIN_FREE_PCT"
+
+
+def _disk_threshold(total: int) -> int:
+    def _env_float(name: str) -> float | None:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:  # noqa: swallow（配置写错回退缺省，不静默关闸）
+            return None
+
+    mb = _env_float(ENV_MIN_FREE_MB)
+    pct = _env_float(ENV_MIN_FREE_PCT)
+    if mb is not None or pct is not None:
+        need = 0
+        if mb is not None and mb > 0:
+            need = max(need, int(mb * 1024 * 1024))
+        if pct is not None and pct > 0:
+            need = max(need, int(total * pct / 100.0))
+        return need
+    return min(max(256 * 1024 * 1024, int(total * 0.05)),
+               1024 * 1024 * 1024)
+
+
+def _disk_gate(store: TopicStore, *, candidate: str, origin: str) -> None:
+    """新受理前查数据根可用空间，低水位明确拒绝（fail-closed）。
+
+    只闸**新**受理：已受理 topic 的推进/续提不走这里（调用方判定），
+    磁盘满时把在跑的活也停掉只会留更多半成品。查不到可用空间
+    （路径不存在等）按拒绝处理并说明——判不了就说判不了，不假装够。
+    """
+    root = Path(store.root)
+    probe = root
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError as exc:
+        raise ValueError(
+            f"磁盘水位查不到（{probe}：{exc}），拒绝新受理；"
+            "先确认数据根可用再提交") from exc
+    need = _disk_threshold(usage.total)
+    if need <= 0 or usage.free >= need:
+        return
+    OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
+                  level=OBS.WARNING, topic=candidate,
+                  origin=str(origin), reason="disk_low",
+                  free_mb=usage.free // (1024 * 1024),
+                  need_mb=need // (1024 * 1024))
+    OBS.counter("intake_rejected", {"reason": "disk_low"})
+    raise ValueError(
+        f"磁盘低水位：数据根 {probe} 只剩 "
+        f"{usage.free // (1024 * 1024)}MB，低于新受理阈值 "
+        f"{need // (1024 * 1024)}MB；拒绝新受理（已受理 topic "
+        "推进不受影响）。清理磁盘或调 "
+        f"{ENV_MIN_FREE_MB}/{ENV_MIN_FREE_PCT} 后再提交")
+
+
+def _write_journal(store: TopicStore, tname: str, journal: dict) -> None:
+    atomic_json(_journal_path(store, tname), journal)
+
+
 def _submit_container(store: TopicStore, goal: str, *, origin: str,
                       submitted_by: str, channel: str, note: str,
                       name: str, delivery: dict | None,
-                      ul: dict, log) -> "IntakeResult":
+                      ul: dict, log, idempotency_key: str = "",
+                      force_new: bool = False) -> "IntakeResult":
     """创建 Quad-Step 根 Topic 与 INIT Unit；不在受理进程内调用模型。
 
     后续推进统一交给 Quad runner。仅已有旧账的 Topic 仍由
@@ -66,24 +195,90 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     tag = tag_for(origin, submitted_by=submitted_by, channel=channel, note=note)
     # 撞名保护：显式 name 撞不同目标 → ValueError；自动 slug 撞不同目标
     # （24 字截断等）→ 稳定后缀另开新 topic，绝不覆盖已有 goal。
+    # 调用方已持候选名提交锁，这里的 resolve/exists 判定不会被并发改写。
     tname = resolve_topic_name(store, goal, name)
-    created = not store.exists(tname)
+    if force_new and store.exists(tname) \
+            and store.load(tname).phase in _TERMINAL_PHASES:
+        # 带新 idempotency_key 重提终态同目标 = 新任务：另开带 key
+        # 后缀的 topic（同 key 崩溃重试靠 journal 里的 key 找回同一
+        # 个，不会每次重试都新开一个）。无 key 重提保持旧口径：
+        # 返回终态账本，不改写。
+        suffix = hashlib.sha256(
+            idempotency_key.encode("utf-8")).hexdigest()[:8]
+        cand = f"{tname}-{suffix}"
+        n = 2
+        while store.exists(cand):
+            journal0 = read_json_object(_journal_path(store, cand))
+            if str(journal0.get("idempotency_key") or "") == idempotency_key:
+                break
+            cand = f"{tname}-{suffix}-{n}"
+            n += 1
+        tname = cand
+    goal_sha = _goal_sha(goal)
+    journal = read_json_object(_journal_path(store, tname))
+    resuming = bool(journal) and not journal.get("complete") \
+        and str(journal.get("goal_sha") or "") == goal_sha
+    if journal and not journal.get("complete") and not resuming:
+        raise RuntimeError(
+            f"topic {tname} 有未完成的受理 journal 且目标不一致；"
+            "拒绝覆盖，先人工核对 intake-journal.json")
+    if resuming:
+        # 崩溃续提：created 事实以 journal 为准（meta 已存在不等于
+        # 受理完成），未尽步骤（尤其 pause_lower）在下面补完。
+        created = bool(journal.get("created"))
+        log(f"  ⬡ {tname} 受理 journal 未完成（stage="
+            f"{journal.get('stage')}），续完未尽步骤")
+    else:
+        created = not store.exists(tname)
+        journal = {"version": 1, "goal_sha": goal_sha, "created": created,
+                   "stage": "started", "preempt_done": not created,
+                   "preempted": [], "complete": False,
+                   "idempotency_key": idempotency_key}
+        # journal 先于 create 落盘：create 后崩溃，created 事实不丢。
+        _write_journal(store, tname, journal)
+
+    def _stage(stage: str, **extra) -> None:
+        journal.update(stage=stage, **extra)
+        _write_journal(store, tname, journal)
+
+    def _finish_preempt(priority: int) -> list[str]:
+        """补完抢占并把 journal 标 complete；已做过则返回 journal 记录。"""
+        preempted = list(journal.get("preempted") or [])
+        if created and not journal.get("preempt_done"):
+            preempted = store.pause_lower(tname, priority)
+            if preempted:
+                log(f"  ⬡ {tname} 抢占 {len(preempted)} 个低优先级 topic："
+                    f"{'、'.join(preempted[:3])}")
+        _stage("complete", preempt_done=True, preempted=preempted,
+               complete=True)
+        return preempted
+
+    existed = store.exists(tname)
     topic = store.create(tname, goal, tag) if created else store.load(tname)
+    _stage("created")
     # 工作区必须在**提交时**就建出来（同经典路径的理由）。
     try:
         store.ensure_workspace(tname)
     except OSError as exc:
         raise RuntimeError(f"建工作区失败：{exc}") from exc
-    if created:
+    if created and not existed:
+        # 只给真正新建的 topic 盖 received；崩溃续提时 topic 可能已被
+        # runner 推进，绝不能 set_phase 打回起点。
         topic = store.set_phase(tname, TopicPhase.RECEIVED.value)
     cur = store.load(tname)
-    if not created and cur.phase != TopicPhase.RECEIVED.value:
+    if cur.phase != TopicPhase.RECEIVED.value:
         # 幂等续提：容器已在链上（重跑不打回起点，同经典路径口径）。运行中/
         # 终态的账不改写：换目标或换验收要求请开新 Topic。
+        # 例外是崩溃续提（created 且 journal 未完成）：受理还没走完，
+        # 不能因为 runner 已推进就把 pause_lower 漏掉——补完再返回。
         log(f"  ⬡ D2 切换闸开：{tname} 已在容器链上（{cur.phase}），原样返回")
         source = "quad_unit" if cur.engine_version == QUAD_ENGINE else "unit_container"
-        return IntakeResult(topic=cur, created=False,
-                            priority=cur.priority, preempted=[], source=source)
+        preempted = _finish_preempt(cur.priority) if resuming else []
+        if not resuming:
+            _stage("complete", complete=True)
+        return IntakeResult(topic=store.load(tname), created=created,
+                            priority=cur.priority, preempted=preempted,
+                            source=source)
     if delivery and not dict(cur.delivery or {}):
         # 交付契约是这次目标的"可执行验收账"。消费方按 key 读，多出的
         # cutover 标记不碍事；planning/final_review 从同一份账读。已有契约
@@ -102,14 +297,19 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     from agent_stack.flow import task_brief as TB
     TB.ensure_brief(store, tname, goal=goal,
                     delivery=dict(cur.delivery or {}), log=log)
+    _stage("briefed")
     uid = str(cur.unit_id or "") or uuid.uuid4().hex
-    if not created and cur.engine_version == QUAD_ENGINE \
+    if cur.engine_version == QUAD_ENGINE \
             and str(cur.unit_id or "").strip():
         # 已盖 Quad 戳的 received topic：init_root 幂等（已存在原样返回），
-        # 不重写预算/事件——续提不是重新受理。
+        # 不重写预算/事件——续提不是重新受理。崩溃续提时 created 以
+        # journal 为准，未做的 pause_lower 在这里补完。
         QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
-        return IntakeResult(topic=store.load(tname), created=False,
-                            priority=cur.priority, preempted=[], source="quad_unit")
+        _stage("rooted")
+        preempted = _finish_preempt(cur.priority)
+        return IntakeResult(topic=store.load(tname), created=created,
+                            priority=cur.priority, preempted=preempted,
+                            source="quad_unit")
     stamp: dict = {"unit_kind": "container", "unit_id": uid,
                    "root_topic_id": str(cur.root_topic_id or "") or uid,
                    "depth": 0}
@@ -119,17 +319,15 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
         stamp["budget"] = unit_budget(ul)
     stamp["engine_version"] = QUAD_ENGINE
     store.set_phase(tname, TopicPhase.RECEIVED.value, **stamp)
+    _stage("stamped")
     QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
+    _stage("rooted")
     store.append_event(tname, {"event": "intake.cutover", "path": "quad_unit"})
     log(f"  ⬡ Quad-Step：{tname} 已建立根 Unit（INIT）")
-    preempted: list[str] = []
-    if created:
-        # 人/外部同为 P0：新任务到达即把在跑的更低优先级 topic 标记为暂停
-        # （只标记不打断，让位发生在阶段边界；与外部入口同一份 store 实现）。
-        preempted = store.pause_lower(tname, cur.priority)
-        if preempted:
-            log(f"  ⬡ {tname} 抢占 {len(preempted)} 个低优先级 topic："
-                f"{'、'.join(preempted[:3])}")
+    # 人/外部同为 P0：新任务到达即把在跑的更低优先级 topic 标记为暂停
+    # （只标记不打断，让位发生在阶段边界；与外部入口同一份 store 实现）。
+    # journal 保证崩溃后重提能补完这一步，且不重复抢占。
+    preempted = _finish_preempt(cur.priority)
     return IntakeResult(topic=store.load(tname), created=created,
                         priority=store.load(tname).priority, preempted=preempted,
                         source="quad_unit")
@@ -140,11 +338,23 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
            store: TopicStore | None = None,
            skip_complexity_gate: bool = False,
            delivery: dict | None = None,
+           idempotency_key: str = "",
            log=None) -> IntakeResult:
     """收到一个目标。返回落库后的 topic 与被暂停的 topic 列表。
 
     `name` 为空时由 goal 生成一个稳定名字：同一目标重复提交会落到同一个
     topic（幂等），而不是建出十个同名不同后缀的 topic。
+
+    原子受理：候选名提交锁串行化 resolve/exists/created/stamp，
+    受理 journal 记录阶段，崩溃后重提续完未尽步骤（含抢占）。
+
+    `idempotency_key` 语义：
+    · 同 key + 同 payload 重提 → 返回原 topic（created=False），
+      不重复受理、不重复抢占；
+    · 同 key + 异 payload → ValueError（key 被复用给另一个任务）；
+    · 新 key + 同目标但旧 topic 已终态 → 视为**新任务**，另开
+      带 key 后缀的 topic。这是区分"同目标新任务"与"幂等续提"
+      的显式信号；不传 key 时保持旧口径（终态重提返回旧账本）。
 
     复杂度闸门（V5，用户设计："只有复杂大任务才进系统"）：
     简单目标（写个报告、改个配置、问个问题）不建 topic 走全管道——
@@ -174,23 +384,79 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
     # 准入闸与外部 gateway 入口共用 limits.intake_admission 这一份（cutover
     # 未开 / unit 配置违规 / max_depth 为负 / 引擎不是 quad → ValueError）。
     ul = intake_admission()
-    tname = name or slug(goal)
-    cur = store.load(tname) if store.exists(tname) else None
-    # 判别用 unit_id，**不是 unit_kind**（dataclass 默认值陷阱）。
-    if cur is not None and not str(cur.unit_id or "").strip():
-        OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
-                      level=OBS.WARNING,
-                      topic=tname, origin=str(origin),
-                      reason="legacy_ledger_collision")
-        OBS.counter("intake_rejected", {"reason": "legacy_ledger_collision"})
-        raise ValueError(
-            f"目标名 {tname} 撞上非容器的旧账（旧系统已退役，旧账在"
-            " ~/topics-archive/）：换名字或先归档清理。")
-    # 新名字，或撞上的本来就是容器（幂等续提）→ 容器路径。
-    result = _submit_container(
-        store, goal, origin=origin, submitted_by=submitted_by,
-        channel=channel, note=note, name=name,
-        delivery=delivery, ul=ul, log=log)
+    candidate = name or slug(goal)
+    key = str(idempotency_key or "").strip()
+    payload_sha = _payload_sha(
+        goal, origin=origin, submitted_by=submitted_by, channel=channel,
+        note=note, name=name, delivery=delivery)
+
+    def _submit_locked(force_new: bool) -> IntakeResult:
+        # 候选名锁内重做全部判定：并发同目标/同名提交在此串行，
+        # 第二个进来时看到的是第一个落完的账，不会双建根 Unit。
+        with _candidate_lock(store, candidate):
+            cur = store.load(candidate) if store.exists(candidate) else None
+            # 磁盘水位闸只闸新受理：同目标续提/已受理推进不拦，
+            # 新 topic（含 slug 撞名另开、终态后新任务）先过水位。
+            if cur is None or force_new \
+                    or str(cur.goal or "").strip() != goal:
+                _disk_gate(store, candidate=candidate, origin=origin)
+            # 判别用 unit_id，**不是 unit_kind**（dataclass 默认值陷阱）。
+            if cur is not None and not str(cur.unit_id or "").strip() \
+                    and not force_new:
+                OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
+                              level=OBS.WARNING,
+                              topic=candidate, origin=str(origin),
+                              reason="legacy_ledger_collision")
+                OBS.counter("intake_rejected",
+                            {"reason": "legacy_ledger_collision"})
+                raise ValueError(
+                    f"目标名 {candidate} 撞上非容器的旧账（旧系统已退役，"
+                    "旧账在 ~/topics-archive/）：换名字或先归档清理。")
+            return _submit_container(
+                store, goal, origin=origin, submitted_by=submitted_by,
+                channel=channel, note=note, name=name,
+                delivery=delivery, ul=ul, log=log,
+                idempotency_key=key, force_new=force_new)
+
+    if not key:
+        result = _submit_locked(False)
+    else:
+        # 幂等索引：key 全局锁串行化带 key 的提交（同 key 异目标
+        # 落不同候选锁，必须在这一层先判冲突）。intent 先落盘：
+        # 受理中途崩溃，同 key 同 payload 重提续走受理（journal
+        # 续完），同 key 异 payload 当场报错。
+        key_sha = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        index_path = store.root / ".intake-idempotency" / f"{key_sha}.json"
+        with _file_lock(store.root / ".intake-idempotency.lock"):
+            record = read_json_object(index_path)
+            if record and str(record.get("payload_sha") or "") != payload_sha:
+                raise ValueError(
+                    "idempotency_key 已被另一个 payload 使用；"
+                    "同 key 只能重提同一任务，换任务请换 key")
+            if record and record.get("state") == "done" \
+                    and store.exists(str(record.get("topic") or "")):
+                topic = store.load(str(record["topic"]))
+                result = IntakeResult(
+                    topic=topic, created=False, priority=topic.priority,
+                    preempted=[], source=str(record.get("source") or "quad_unit"))
+            else:
+                if record:
+                    force_new = bool(record.get("force_new"))
+                else:
+                    cur = store.load(candidate) \
+                        if store.exists(candidate) else None
+                    force_new = bool(
+                        cur is not None
+                        and cur.phase in _TERMINAL_PHASES
+                        and str(cur.goal or "").strip() == goal)
+                    atomic_json(index_path, {
+                        "payload_sha": payload_sha, "state": "intent",
+                        "force_new": force_new, "candidate": candidate})
+                result = _submit_locked(force_new)
+                atomic_json(index_path, {
+                    "payload_sha": payload_sha, "state": "done",
+                    "force_new": force_new, "candidate": candidate,
+                    "topic": result.topic.name, "source": result.source})
     # 结构化受理事件（obslog）：goal 原文不进日志，只记 topic 与路由事实。
     OBS.log_event(OBS.get_logger(__name__), "intake.accepted",
                   topic=result.topic.name, created=result.created,

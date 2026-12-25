@@ -1,27 +1,41 @@
-"""MCP 工具协议客户端 —— stdio 传输的 JSON-RPC 2.0（纯标准库）。
+"""MCP 工具协议客户端 —— stdio / Streamable HTTP 的 JSON-RPC 2.0。
 
-为什么存在
+纯标准库实现。为什么存在
 ----------
 系统只认协议、不绑定厂商：模型供给交给 magpie/LiteLLM 聚合网关
 （gateways/model/external_gateway），工具供给同理交给 MCP
 （Model Context Protocol）server。任何说 MCP 的工具服务
 （filesystem / git / 数据库 / 浏览器……）只要在配置里声明
-command/args/env，agent 工具面就能发现并调用它的工具，
-不为每个工具写一份适配代码，也不引入第三方 SDK 依赖
-（4GB 设备上每多一个依赖都是一种风险，见 pyproject）。
+command/args/env（本地 stdio）或 url/headers（远程 Streamable
+HTTP），agent 工具面就能发现并调用它的工具，不为每个工具写
+一份适配代码，也不引入第三方 SDK 依赖（4GB 设备上每多一个
+依赖都是一种风险，见 pyproject）。
 
-协议面（protocolVersion 2024-11-05，stdio 传输）
--------------------------------------------------
-- 一行一条 JSON 消息（换行分隔，消息内不得含裸换行）；
+协议面（请求 protocolVersion 2024-11-05，两种传输同口径）
+---------------------------------------------------------
 - ``initialize`` 握手 → ``notifications/initialized`` 通知；
+  协商接受对端返回的 ``protocolVersion`` 并记录（版本不同不硬
+  失败——新版 server 说旧方言通常仍可通话；缺失才算不对端）；
 - ``tools/list``（跟随 ``nextCursor`` 分页）/ ``tools/call``；
 - 请求 id 单调递增、响应按 id 匹配：通知与迟到响应不冒充
   当前请求的答案；server 反向发来的请求（sampling 等本客户端
   不支持的能力）回 ``-32601``，不让对端挂死等待；
 - 每请求超时；错误结构化为 :class:`McpError`（带 code/server/
-  kind），不把 JSON-RPC 错误压成一句字符串；
-- 进程清理：关 stdin → 宽限期 → 终止进程树 → 强杀，
-  npx 之类会再拉起子进程的启动器不留孤儿。
+  kind），不把 JSON-RPC 错误压成一句字符串。
+
+stdio 传输：一行一条 JSON 消息（换行分隔）；进程清理为
+关 stdin → 宽限期 → 终止进程树 → 强杀，npx 之类会再拉起
+子进程的启动器不留孤儿。
+
+Streamable HTTP 传输：每条消息一个 POST，``Accept:
+application/json, text/event-stream``；响应两种形状都认——
+单条 JSON，或 SSE 流（``data:`` 行，可夹带通知/反向请求）；
+``initialize`` 响应头 ``Mcp-Session-Id`` 保存并在后续请求
+回带，协商版本以 ``MCP-Protocol-Version`` 头回带；通知的
+202 无响应体是正常结局。关闭时尽力 DELETE 终止会话
+（server 不支持回 405 也无妨）。不开 GET SSE 长连接：
+server 主动通知只能随 POST 响应流到达，这是刻意的取舍
+（无常驻连接、无后台线程，失败不留残局）。
 
 配置声明（``config/agents.json``，样例见 agents.example.json）::
 
@@ -29,39 +43,156 @@ command/args/env，agent 工具面就能发现并调用它的工具，
         "filesystem": {"command": "npx",
                        "args": ["-y",
                                 "@modelcontextprotocol/server-filesystem",
-                                "."],
-                       "env": {}, "timeout_s": 30}}}
+                                "/data/docs"],
+                       "env": {}, "timeout_s": 30,
+                       "allowed_tools": ["write_file"],
+                       "sandbox_paths": ["/data/docs"],
+                       "read_only_paths": [],
+                       "allow_network": false},
+        "remote": {"url": "https://example.com/mcp",
+                   "headers": {"Authorization":
+                               "Bearer ${REMOTE_MCP_TOKEN}"},
+                   "timeout_s": 30,
+                   "allowed_tools": []}}}
 
-``enabled: false`` 的条目在 :func:`load_mcp_servers` 时跳过
-（样例默认关，免得复制样例就自动拉起外部进程）。
+``allowed_tools`` 是写类工具的显式放行清单（工具面分级见
+``mcp_tools``）：默认空 = 只读，write/external/destructive 工具
+一律拒绝；列名（工具名或 ``mcp__<server>__<tool>``，``"*"`` 为
+全放行）才允许。server 子进程环境只带安全白名单 + ``env`` 声明
+的键，宿主密钥不随进程继承泄漏给第三方 server。``env`` 值可写
+引用 ``${VAR}`` / ``$VAR`` / ``env:VAR``，启动时从宿主环境展开，
+取不到明确报错（不把字面量传给 server）。
 
-高层函数 :func:`discover_tools` / :func:`call_tool` 每次调用
-起一个新进程、用完即关：无连接池、无常驻状态，失败不留残局。
-需要连续多次调用同一 server 时用 :class:`McpClient` 上下文。
+沙箱（默认拒绝最小可见）
+--------------------------
+server 是第三方代码，默认进 bwrap 沙箱（runtime/sandbox
+wrap_overlay_session 同一地基）：可见面 = 系统必需 + 工具链闭包
++ 配置显式声明的路径——``sandbox_paths`` 可写、``read_only_paths``
+只读、声明了 ``cwd`` 时 cwd 可写且为工作目录；没声明的宿主路径
+在沙箱里不存在（filesystem 类工具只能碰声明过的目录）。网络
+默认关（netns），``allow_network: true`` 才开。无 bwrap、或
+netns 不可用且未声明 allow_network 时**拒绝启动**
+（fail-closed，与 ApiAgent shell 同口径）；运维设
+``AGENT_STACK_ALLOW_UNSANDBOXED_MCP=1`` 才放行降级（有 bwrap 时
+仍文件系统隔离、仅网络未隔离；无 bwrap 时裸跑），且落
+``sandbox.mcp.degraded`` 事件。已在外层沙箱内时不套娃。
+远程（url）声明没有本地子进程，沙箱字段对它无效且写了即报错；
+``allowed_tools`` 对两种传输都生效（工具面分级同口径）。
+
+``command`` 与 ``url`` 二选一：两者都有或都缺都是声明错误
+（fail-closed 点名，不猜传输形态）。``enabled: false`` 的
+条目在 :func:`load_mcp_servers` 时跳过（样例默认关，免得
+复制样例就自动拉起外部进程或连远程服务）。
+
+凭据不落声明明文：stdio 子进程环境是**白名单**（只传
+PATH/HOME/语言/临时目录等运行必需项 + 声明 ``env``），
+HTTP 只发声明 ``headers``；两处的值都可用 ``${VAR}`` 显式
+引用宿主环境变量（如 ``"env": {"GITHUB_TOKEN":
+"${GITHUB_TOKEN}"}``），写了才给，展开发生在启动/发请求时，
+归一化声明里仍是 ``${VAR}`` 形状。URL 不得内嵌 userinfo
+凭据——凭据走 headers 引用。
+
+高层函数 :func:`discover_tools` / :func:`call_tool` 按声明
+形态分发传输，每次调用起一个新会话、用完即关：无连接池、
+无常驻状态。需要连续多次调用同一 server 时用
+:class:`McpClient` 上下文（url 声明自动得到 HTTP 会话）。
 """
 from __future__ import annotations
 
 import json
 import os
 import queue
+import re
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import deque
+from pathlib import Path
 
+from agent_stack import __version__ as _SYSTEM_VERSION
 from agent_stack.ports import process as _process
 
 __all__ = [
     "PROTOCOL_VERSION", "McpError", "McpTimeoutError", "McpClient",
-    "load_mcp_servers", "discover_tools", "call_tool",
+    "McpHttpClient", "load_mcp_servers", "discover_tools", "call_tool",
+    "ALLOW_UNSANDBOXED_ENV",
 ]
 
+#: 运维显式 opt-in 降级开关：无 bwrap 裸跑 / netns 不可用时
+#: 文件系统隔离但网络未隔离。默认关 = 拒绝启动（fail-closed）。
+ALLOW_UNSANDBOXED_ENV = "AGENT_STACK_ALLOW_UNSANDBOXED_MCP"
+
 PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "agent-stack", "version": "1"}
+CLIENT_INFO = {"name": "agent-stack", "version": _SYSTEM_VERSION}
 DEFAULT_TIMEOUT_S = 30.0
 _CLOSE_GRACE_S = 2.0
 _STDERR_TAIL_LINES = 20
 _EOF = object()  # reader 线程的结束哨兵
+
+# 子进程环境白名单：启动器（npx/uvx/python）与 server 本体运行必需
+# 的系统项。密钥类变量（*_KEY/*_TOKEN 等）不在此列，宿主凭据不
+# 因"顺手继承"流进外部工具进程；需要哪把钥匙在声明 env 里点名。
+_BASE_ENV_KEYS = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "TMPDIR", "TEMP", "TMP", "TZ", "TERM",
+    # 出网必需项：企业/校园代理环境下 npx/uvx 拉包与 server 出网
+    # 全靠这组变量，剥掉等于生态 server 在代理后全灭（真机实测）。
+    # 代理 URL 理论上可内嵌凭据，但它是启动器运行环境的一部分、
+    # 与 PATH 同级；真正的业务密钥仍须声明 env 点名。
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    # Windows 必需项（缺 SystemRoot/USERPROFILE 多数启动器直接起不来）
+    "SystemRoot", "SYSTEMROOT", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "PATHEXT", "COMSPEC", "ComSpec", "WINDIR",
+)
+#: 同一份白名单的可靠性线命名（_server_env 用）；两名一表防分叉。
+_ENV_ALLOWLIST = _BASE_ENV_KEYS
+#: 代理/CA 一组：沙箱内默认不带（网络默认关），声明 allow_network
+#: 时才随启动环境进沙箱——出网 server 在代理后靠它们活。
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+)
+_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# HTTP 头名合法字符（RFC 9110 token）；声明里写坏的头名在归一化
+# 时就点名，不等发请求时被 urllib 抛一句难懂的错。
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+# 由客户端管理的请求头：声明里写了会与协议面打架，归一化拒绝。
+_RESERVED_HEADERS = {"accept", "content-type", "content-length",
+                     "mcp-session-id", "mcp-protocol-version"}
+
+
+def _expand_refs(value, *, server: str = "") -> str:
+    """展开 ``${VAR}`` 宿主环境引用（HTTP headers 用）。展开发生在
+    发请求时而非归一化时：声明 dict 本身不落密钥值，缓存键/审计
+    看到的仍是 ``${VAR}`` 形状。引用的变量不存在明确报错
+    （fail-closed，与 stdio env 同口径）——把空凭据发出去只会变成
+    一个查半天的 401，不如在这里点名。"""
+    def _sub(match: re.Match) -> str:
+        var = match.group(1)
+        if var not in os.environ:
+            raise McpError(
+                f"mcp headers 引用的宿主变量 {var} 未设置",
+                server=server, kind="config")
+        return os.environ[var]
+
+    return _ENV_REF_RE.sub(_sub, str(value))
+
+
+def _child_env(declared: dict, *, server: str = "") -> dict:
+    """白名单基础环境 + 声明 env（引用展开 fail-closed）。
+
+    与 _server_env 同一份实现（_expand_env 展开 + 白名单继承），
+    保留此名供旧调用点/测试引用。"""
+    return _server_env(_expand_env(declared, server=server))
 
 
 class McpError(Exception):
@@ -102,14 +233,71 @@ class McpTimeoutError(McpError):
 
 def _normalize(name: str, raw) -> dict:
     """一条 server 声明 → 归一化 dict。非法即 McpError(config)，
-    fail-closed：不猜 command、不静默丢参数。"""
+    fail-closed：不猜传输形态、不静默丢参数。
+
+    两种形态二选一：``command``（stdio）或 ``url``（Streamable
+    HTTP）。归一化结果两种形态同形状（transport 字段区分，
+    对侧字段为空），因此归一化是幂等的——高层函数拿到原始
+    声明或归一化声明都走同一条路。对侧字段写了非空值（如
+    url 声明带 args、command 声明带 headers）是声明错误：
+    那多半是复制粘贴改了一半，静默忽略会让用户以为生效了。
+    """
     if not isinstance(raw, dict):
         raise McpError(f"mcp_servers.{name} 必须是对象",
                        server=name, kind="config")
     command = raw.get("command")
-    if not isinstance(command, str) or not command.strip():
-        raise McpError(f"mcp_servers.{name}.command 缺失或为空",
+    url = raw.get("url")
+    for field, value in (("command", command), ("url", url)):
+        if value is not None and not isinstance(value, str):
+            raise McpError(f"mcp_servers.{name}.{field} 必须是字符串",
+                           server=name, kind="config")
+    has_command = bool((command or "").strip())
+    has_url = bool((url or "").strip())
+    if has_command and has_url:
+        raise McpError(
+            f"mcp_servers.{name} 同时声明了 command 与 url："
+            "stdio 与 Streamable HTTP 二选一",
+            server=name, kind="config")
+    if not has_command and not has_url:
+        raise McpError(
+            f"mcp_servers.{name} 缺少 command（stdio）或 "
+            "url（Streamable HTTP）声明",
+            server=name, kind="config")
+    try:
+        timeout_s = float(raw.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    except (TypeError, ValueError):
+        raise McpError(f"mcp_servers.{name}.timeout_s 不是数字",
+                       server=name, kind="config") from None
+    if timeout_s <= 0:
+        raise McpError(f"mcp_servers.{name}.timeout_s 必须为正数",
                        server=name, kind="config")
+    # allowed_tools 是工具面分级（两种传输同口径），在公共层解析；
+    # sandbox_paths/read_only_paths/allow_network 只属 stdio 子进程，
+    # http 形状里保留空默认值使归一化幂等、形状统一。
+    allowed_tools = raw.get("allowed_tools") or []
+    if not isinstance(allowed_tools, list) or not all(
+            isinstance(t, str) and t.strip() for t in allowed_tools):
+        raise McpError(
+            f"mcp_servers.{name}.allowed_tools 必须是非空字符串数组",
+            server=name, kind="config")
+    base = {"name": name, "command": "", "args": [], "env": {},
+            "cwd": "", "url": "", "headers": {},
+            "timeout_s": timeout_s,
+            "allowed_tools": [t.strip() for t in allowed_tools],
+            "sandbox_paths": [], "read_only_paths": [],
+            "allow_network": False}
+    if has_url:
+        return {**base, "transport": "http",
+                **_normalize_http(name, raw, url.strip())}
+    return {**base, "transport": "stdio",
+            **_normalize_stdio(name, raw, command.strip())}
+
+
+def _normalize_stdio(name: str, raw: dict, command: str) -> dict:
+    if raw.get("headers"):
+        raise McpError(
+            f"mcp_servers.{name}.headers 只对 url（HTTP）声明有效",
+            server=name, kind="config")
     args = raw.get("args") or []
     if not isinstance(args, list) or not all(
             isinstance(a, str) for a in args):
@@ -119,26 +307,198 @@ def _normalize(name: str, raw) -> dict:
     if not isinstance(env, dict):
         raise McpError(f"mcp_servers.{name}.env 必须是对象",
                        server=name, kind="config")
-    try:
-        timeout_s = float(raw.get("timeout_s") or DEFAULT_TIMEOUT_S)
-    except (TypeError, ValueError):
-        raise McpError(f"mcp_servers.{name}.timeout_s 不是数字",
-                       server=name, kind="config") from None
-    if timeout_s <= 0:
-        raise McpError(f"mcp_servers.{name}.timeout_s 必须为正数",
-                       server=name, kind="config")
     cwd = raw.get("cwd") or ""
     if not isinstance(cwd, str):
         raise McpError(f"mcp_servers.{name}.cwd 必须是字符串",
                        server=name, kind="config")
+    path_fields: dict[str, list[str]] = {}
+    for field in ("sandbox_paths", "read_only_paths"):
+        value = raw.get(field) or []
+        if not isinstance(value, list) or not all(
+                isinstance(t, str) and t.strip() for t in value):
+            raise McpError(
+                f"mcp_servers.{name}.{field} 必须是非空字符串数组",
+                server=name, kind="config")
+        path_fields[field] = [os.path.expanduser(t.strip())
+                              for t in value]
+    allow_network = raw.get("allow_network", False)
+    if not isinstance(allow_network, bool):
+        raise McpError(
+            f"mcp_servers.{name}.allow_network 必须是布尔值",
+            server=name, kind="config")
     return {
-        "name": name,
-        "command": os.path.expanduser(command.strip()),
+        "command": os.path.expanduser(command),
         "args": [os.path.expanduser(a) for a in args],
         "env": {str(k): str(v) for k, v in env.items()},
         "cwd": os.path.expanduser(cwd) if cwd else "",
-        "timeout_s": timeout_s,
+        "sandbox_paths": path_fields["sandbox_paths"],
+        "read_only_paths": path_fields["read_only_paths"],
+        "allow_network": allow_network,
     }
+
+
+def _normalize_http(name: str, raw: dict, url: str) -> dict:
+    for field in ("args", "env", "cwd", "sandbox_paths",
+                  "read_only_paths", "allow_network"):
+        if raw.get(field):
+            raise McpError(
+                f"mcp_servers.{name}.{field} 只对 command（stdio）"
+                "声明有效", server=name, kind="config")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise McpError(
+            f"mcp_servers.{name}.url 必须是 http(s):// 地址：{url!r}",
+            server=name, kind="config")
+    if parsed.username or parsed.password:
+        # URL 内嵌凭据会进日志/审计/错误文案；凭据走 headers 的
+        # ${VAR} 引用，声明里不落明文。
+        raise McpError(
+            f"mcp_servers.{name}.url 不得内嵌 userinfo 凭据，"
+            "改用 headers 的 ${VAR} 引用",
+            server=name, kind="config")
+    headers = raw.get("headers") or {}
+    if not isinstance(headers, dict):
+        raise McpError(f"mcp_servers.{name}.headers 必须是对象",
+                       server=name, kind="config")
+    clean: dict[str, str] = {}
+    for key, value in headers.items():
+        key = str(key).strip()
+        if not _HEADER_NAME_RE.match(key):
+            raise McpError(
+                f"mcp_servers.{name}.headers 头名非法：{key!r}",
+                server=name, kind="config")
+        if key.lower() in _RESERVED_HEADERS:
+            raise McpError(
+                f"mcp_servers.{name}.headers.{key} 由客户端管理，"
+                "声明里不要写", server=name, kind="config")
+        value = str(value)
+        if "\r" in value or "\n" in value:
+            raise McpError(
+                f"mcp_servers.{name}.headers.{key} 值含换行",
+                server=name, kind="config")
+        clean[key] = value
+    return {"url": url, "headers": clean}
+
+
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"
+                      r"|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _expand_env(declared: dict, *, server: str = "") -> dict:
+    """配置 env 引用展开：``${VAR}`` / ``$VAR``（可嵌入）/ ``env:VAR``
+    （整值）从宿主环境取值。取不到明确报错——把字面量 ``${VAR}``
+    传给 server 只会变成一个查半天的 401，不如启动时 fail-closed。"""
+    out: dict[str, str] = {}
+    for key, value in (declared or {}).items():
+        text = str(value)
+        if text.startswith("env:"):
+            var = text[4:].strip()
+            if var not in os.environ:
+                raise McpError(
+                    f"mcp env {key} 引用的宿主变量 {var} 未设置",
+                    server=server, kind="config")
+            out[str(key)] = os.environ[var]
+            continue
+
+        def _sub(match: re.Match) -> str:
+            var = match.group(1) or match.group(2)
+            if var not in os.environ:
+                raise McpError(
+                    f"mcp env {key} 引用的宿主变量 {var} 未设置",
+                    server=server, kind="config")
+            return os.environ[var]
+
+        out[str(key)] = _ENV_REF.sub(_sub, text)
+    return out
+
+
+def _server_env(declared: dict) -> dict:
+    """白名单继承 + 配置声明（已展开）覆盖。绝不全量 dict(os.environ)。"""
+    env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+    env.update(declared or {})
+    return env
+
+
+def _unsandboxed_opt_in() -> bool:
+    return os.environ.get(ALLOW_UNSANDBOXED_ENV, "").strip() == "1"
+
+
+def _launch(cfg: dict) -> tuple[list[str], dict, str | None, str]:
+    """server 启动形状：(argv, popen env, popen cwd, 沙箱 note)。
+
+    默认 bwrap 最小可见（见模块 docstring）；无 bwrap / netns
+    不可用且未声明 allow_network 时拒绝启动，运维 opt-in 才降级
+    并落事件。声明 env 先展开引用，展开失败在此 fail-closed。
+    """
+    from agent_stack.runtime import sandbox as SANDBOX
+
+    declared = _expand_env(cfg["env"], server=cfg["name"])
+    inner = [cfg["command"], *cfg["args"]]
+    cwd_declared = cfg["cwd"] or ""
+    if not SANDBOX.BWRAP:
+        if not _unsandboxed_opt_in():
+            raise McpError(
+                "MCP server 沙箱不可用（未安装 bwrap），拒绝启动；"
+                f"运维确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1",
+                server=cfg["name"], kind="transport")
+        SANDBOX.emit_degraded(
+            "sandbox.mcp.degraded",
+            [f"{cfg['name']} server 无 bwrap，运维 opt-in 裸跑"],
+            fallback="unsandboxed-opt-in")
+        return (inner, _server_env(declared), cwd_declared or None,
+                "未隔离（运维 opt-in 裸跑）")
+    # 工作目录：声明了 cwd 才给它（可写绑定）；没声明时沙箱内
+    # 落 /tmp/home（tmpfs），宿主 cwd 不因此可见。
+    def _abs(raw: str) -> Path:
+        path = Path(raw).expanduser()
+        return path if path.is_absolute() else Path.cwd() / path
+
+    wd = _abs(cwd_declared) if cwd_declared else Path(SANDBOX.SANDBOX_HOME)
+    # 沙箱内 env = 声明 env；声明 allow_network 时再带代理/CA 一组
+    # （代理后出网靠它们，声明值优先覆盖）。网络默认关时不带——
+    # 用不上就不暴露。业务密钥仍只经声明 env 点名。
+    sandbox_env = dict(declared)
+    if cfg["allow_network"]:
+        for key in _PROXY_ENV_KEYS:
+            if key in os.environ:
+                sandbox_env.setdefault(key, os.environ[key])
+    writable = [_abs(p) for p in cfg["sandbox_paths"]]
+    if cwd_declared and wd not in writable:
+        writable.append(wd)
+    try:
+        argv, note = SANDBOX.wrap_overlay_session(
+            inner, wd=wd,
+            read_only_paths=tuple(_abs(p)
+                                  for p in cfg["read_only_paths"]),
+            writable_paths=tuple(writable),
+            hide_paths=SANDBOX.secret_partition_paths(
+                Path(__file__).resolve().parents[3]),
+            env=sandbox_env,
+            allow_network=bool(cfg["allow_network"]),
+            label=f"mcp-{cfg['name']}")
+    except (SANDBOX.SandboxUnavailable, ValueError) as exc:
+        raise McpError(f"MCP server 沙箱构造失败：{exc}",
+                       server=cfg["name"], kind="config") from exc
+    if note.startswith("未隔离"):
+        # wrap_overlay 只在 enabled=False/无 bwrap 时这样返回；
+        # 上面已挡无 bwrap，这里是防御性 fail-closed。
+        raise McpError(f"MCP server 未隔离，拒绝启动（{note}）",
+                       server=cfg["name"], kind="transport")
+    if "网络未隔离" in note and not cfg["allow_network"]:
+        if not _unsandboxed_opt_in():
+            raise McpError(
+                "MCP server 网络隔离不可用（netns 不可用），拒绝启动；"
+                "声明 allow_network: true，或运维设 "
+                f"{ALLOW_UNSANDBOXED_ENV}=1 接受降级",
+                server=cfg["name"], kind="transport")
+        SANDBOX.emit_degraded(
+            "sandbox.mcp.degraded",
+            [f"{cfg['name']} server 文件系统已隔离但网络未隔离，"
+             "运维 opt-in 放行"],
+            fallback="net-unsandboxed-opt-in")
+    # popen env 只需够 bwrap 本身起：白名单 + 声明（声明经
+    # --setenv 进沙箱，clearenv 后宿主侧多给也进不去）。
+    return argv, _server_env(declared), None, note
 
 
 def load_mcp_servers(cfg: dict) -> dict:
@@ -164,15 +524,26 @@ def load_mcp_servers(cfg: dict) -> dict:
 
 
 class McpClient:
-    """一个 MCP server 子进程的会话。用法::
+    """一个 MCP server 会话（stdio 子进程）。用法::
 
         with McpClient(server_cfg) as client:
             tools = client.list_tools()
             result = client.call_tool("read_file", {"path": "x"})
 
     ``server_cfg`` 是 load_mcp_servers 归一化后的条目，或同形状的
-    原始声明 dict（带 command/args/env，可带 name）。
+    原始声明 dict（带 command/args/env 或 url/headers，可带
+    name）。url 声明经 ``__new__`` 分发到 :class:`McpHttpClient`，
+    调用方只认这一个入口与同一套方法面。
     """
+
+    def __new__(cls, server_cfg=None, **_kw):
+        if cls is McpClient and isinstance(server_cfg, dict):
+            url = server_cfg.get("url")
+            command = server_cfg.get("command")
+            if isinstance(url, str) and url.strip() and not (
+                    isinstance(command, str) and command.strip()):
+                return super().__new__(McpHttpClient)
+        return super().__new__(cls)
 
     def __init__(self, server_cfg: dict, *,
                  timeout: float | None = None) -> None:
@@ -191,19 +562,21 @@ class McpClient:
         self._stderr_tail: deque = deque(maxlen=_STDERR_TAIL_LINES)
         self._next_id = 0
         self._write_lock = threading.Lock()
+        self.sandbox_note: str = ""
         self.notifications: list[dict] = []
         self.server_info: dict = {}
         self.server_capabilities: dict = {}
+        # 请求的版本是 PROTOCOL_VERSION；这里记协商结果（对端返回
+        # 什么用什么），两者不同不失败，调用方可据此判断方言。
         self.protocol_version: str = ""
+        self.negotiated_protocol_version: str = ""
 
     # ── 生命周期 ──────────────────────────────────────────────
     def start(self) -> "McpClient":
         """拉起子进程并完成 initialize 握手。失败即清理进程后抛错。"""
         if self._proc is not None:
             return self
-        env = dict(os.environ)
-        env.update(self._cfg["env"])
-        argv = [self._cfg["command"], *self._cfg["args"]]
+        argv, env, popen_cwd, self.sandbox_note = _launch(self._cfg)
         popen_kw: dict = {}
         if os.name == "nt":
             popen_kw["creationflags"] = (
@@ -215,7 +588,7 @@ class McpClient:
             self._proc = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, env=env,
-                cwd=self._cfg["cwd"] or None, text=True,
+                cwd=popen_cwd, text=True,
                 encoding="utf-8", errors="replace", bufsize=1,
                 **popen_kw)
         except OSError as exc:
@@ -368,21 +741,26 @@ class McpClient:
             if msg.get("id") != req_id:
                 # 迟到/串话的响应：id 对不上就不是这次的答案，继续等
                 continue
-            if "error" in msg:
-                err = msg.get("error") or {}
-                if not isinstance(err, dict):
-                    err = {"message": str(err)}
-                code = err.get("code")
-                raise McpError(
-                    str(err.get("message") or f"{method} 返回错误"),
-                    code=code if isinstance(code, int) else None,
-                    server=self.name, kind="rpc",
-                    data=err.get("data"))
-            if "result" not in msg:
-                raise McpError(
-                    f"{method} 响应既无 result 也无 error：{msg!r}",
-                    server=self.name, kind="protocol")
-            return msg["result"]
+            return self._result_or_raise(method, msg)
+
+    def _result_or_raise(self, method: str, msg: dict):
+        """匹配 id 的响应 → result；error → McpError(rpc)；
+        两者皆无 → McpError(protocol)。两种传输同口径。"""
+        if "error" in msg:
+            err = msg.get("error") or {}
+            if not isinstance(err, dict):
+                err = {"message": str(err)}
+            code = err.get("code")
+            raise McpError(
+                str(err.get("message") or f"{method} 返回错误"),
+                code=code if isinstance(code, int) else None,
+                server=self.name, kind="rpc",
+                data=err.get("data"))
+        if "result" not in msg:
+            raise McpError(
+                f"{method} 响应既无 result 也无 error：{msg!r}",
+                server=self.name, kind="protocol")
+        return msg["result"]
 
     def _parse_line(self, line: str) -> dict | None:
         text = line.strip()
@@ -425,7 +803,16 @@ class McpClient:
         if not isinstance(result, dict):
             raise McpError(f"initialize 结果不是对象：{result!r}",
                            server=self.name, kind="protocol")
-        self.protocol_version = str(result.get("protocolVersion") or "")
+        negotiated = result.get("protocolVersion")
+        if not isinstance(negotiated, str) or not negotiated.strip():
+            # 缺失 = 对端没在说 MCP（或形状坏了），fail-closed；
+            # 版本与请求不同则接受并记录：协议向前兼容靠协商，
+            # 不靠把新版 server 拒之门外。
+            raise McpError(
+                "initialize 结果缺少 protocolVersion，无法协商",
+                server=self.name, kind="protocol")
+        self.negotiated_protocol_version = negotiated.strip()
+        self.protocol_version = self.negotiated_protocol_version
         info = result.get("serverInfo")
         self.server_info = info if isinstance(info, dict) else {}
         caps = result.get("capabilities")
@@ -475,9 +862,268 @@ class McpClient:
         return result
 
 
+class McpHttpClient(McpClient):
+    """Streamable HTTP 传输的 MCP 会话（远程 server）。
+
+    握手/list/call 逻辑与 stdio 共用（继承），只换传输层：
+    每条消息 POST 到声明 url，响应 JSON 或 SSE 都解析。
+    ``Mcp-Session-Id``（initialize 响应头）保存后每请求回带；
+    协商出的协议版本以 ``MCP-Protocol-Version`` 头回带。
+    声明 headers 的 ``${VAR}`` 在发请求时展开，声明本身不落
+    密钥。错误口径与 stdio 一致：HTTP 层/连接问题 kind=
+    transport，JSON-RPC error kind=rpc（哪怕它搭在 4xx 上），
+    对端不说 MCP kind=protocol，超时 McpTimeoutError。
+    """
+
+    def __init__(self, server_cfg: dict, *,
+                 timeout: float | None = None) -> None:
+        super().__init__(server_cfg, timeout=timeout)
+        if self._cfg["transport"] != "http":
+            raise McpError("McpHttpClient 需要 url 声明",
+                           server=self.name, kind="config")
+        self._started = False
+        self._session_id = ""
+        self._http_lock = threading.RLock()
+
+    # ── 生命周期 ──────────────────────────────────────────────
+    def start(self) -> "McpHttpClient":
+        """initialize 握手。失败即尽力终止会话后抛错。"""
+        if self._started:
+            return self
+        self._started = True
+        try:
+            self._initialize()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def close(self) -> None:
+        """尽力 DELETE 终止会话（规范可选面）。幂等，永不抛：
+        server 不支持回 405、网络已断，都不影响本地收口。"""
+        was_started, self._started = self._started, False
+        session_id, self._session_id = self._session_id, ""
+        if not was_started or not session_id:
+            return
+        try:
+            self._raw_request(
+                "DELETE", None, timeout=min(self.timeout, 5.0),
+                session_id=session_id)
+        except McpError:  # noqa: swallow（终止会话是尽力而为，失败不掩盖调用方已拿到的结果）
+            pass
+
+    # ── HTTP 传输核心 ─────────────────────────────────────────
+    def _request_headers(self, session_id: str | None = None) -> dict:
+        headers = {k: _expand_refs(v, server=self.name)
+                   for k, v in self._cfg["headers"].items()}
+        headers["Accept"] = "application/json, text/event-stream"
+        sid = self._session_id if session_id is None else session_id
+        if sid:
+            headers["Mcp-Session-Id"] = sid
+        if self.negotiated_protocol_version:
+            headers["MCP-Protocol-Version"] = (
+                self.negotiated_protocol_version)
+        return headers
+
+    def _raw_request(self, method: str, payload: dict | None, *,
+                     timeout: float,
+                     session_id: str | None = None):
+        """一次 HTTP 往返 → (status, 响应头小写 dict, body bytes)。
+
+        非 2xx 不在这里抛：JSON-RPC error 可能搭在 4xx 上，
+        由调用方先解析 body 再定性。连接/超时在此结构化。
+        """
+        data = None
+        headers = self._request_headers(session_id)
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode(
+                "utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self._cfg["url"], data=data, headers=headers,
+            method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return (resp.status,
+                        {k.lower(): v for k, v in resp.headers.items()},
+                        resp.read())
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read()
+            except OSError:  # noqa: swallow（错误响应体读不到就按空体定性，状态码仍在）
+                body = b""
+            hdrs = ({k.lower(): v for k, v in exc.headers.items()}
+                    if exc.headers else {})
+            return exc.code, hdrs, body
+        except (TimeoutError, socket.timeout) as exc:
+            raise McpTimeoutError(
+                f"HTTP 请求超时（{timeout:g}s）：{self._cfg['url']}",
+                server=self.name) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise McpTimeoutError(
+                    f"HTTP 请求超时（{timeout:g}s）："
+                    f"{self._cfg['url']}",
+                    server=self.name) from exc
+            raise McpError(
+                f"连接 MCP server 失败：{exc.reason}"
+                f"（{self._cfg['url']}）",
+                server=self.name, kind="transport") from exc
+        except OSError as exc:
+            raise McpError(
+                f"HTTP 传输失败：{exc}（{self._cfg['url']}）",
+                server=self.name, kind="transport") from exc
+
+    def _post(self, payload: dict, *, timeout: float) -> list[dict]:
+        """POST 一条 JSON-RPC 消息 → 响应里的消息列表。
+
+        202/204/空体 → []（通知的正常结局）。JSON 体 → [msg]；
+        SSE 体 → 每事件一条。非 2xx：body 里有 JSON-RPC error
+        就原样交回上层按 rpc 定性，否则 transport 点名状态码
+        （404 且带 session 多半是会话已失效，不自动重连重试——
+        tools/call 不幂等，自动重试可能重复执行）。
+        """
+        status, headers, body = self._raw_request(
+            "POST", payload, timeout=timeout)
+        sid = headers.get("mcp-session-id", "").strip()
+        if sid:
+            self._session_id = sid
+        messages = self._parse_body(headers, body)
+        if 200 <= status < 300:
+            return messages
+        for msg in messages:
+            if "error" in msg and msg.get("id") == payload.get("id"):
+                return messages
+        note = ""
+        if status == 404 and self._session_id:
+            note = "（会话可能已失效，需重新 initialize）"
+        excerpt = body.decode("utf-8", "replace").strip()[:200]
+        raise McpError(
+            f"MCP server 回 HTTP {status}{note}"
+            + (f"：{excerpt}" if excerpt else ""),
+            server=self.name, kind="transport")
+
+    def _parse_body(self, headers: dict, body: bytes) -> list[dict]:
+        if not body.strip():
+            return []
+        ctype = headers.get("content-type", "").lower()
+        text = body.decode("utf-8", "replace")
+        if "text/event-stream" in ctype:
+            return self._parse_sse(text)
+        if "json" in ctype or not ctype:
+            try:
+                msg = json.loads(text)
+            except ValueError:
+                # 个别 server 不标 content-type 却回 SSE；形状
+                # 明确是 data: 行才按 SSE 认，其余是不说 MCP。
+                if text.lstrip().startswith(("data:", "event:", ":")):
+                    return self._parse_sse(text)
+                raise McpError(
+                    f"响应不是 JSON 也不是 SSE：{text.strip()[:200]!r}",
+                    server=self.name, kind="protocol") from None
+            if isinstance(msg, dict):
+                return [msg]
+            raise McpError(f"响应 JSON 不是对象：{msg!r}",
+                           server=self.name, kind="protocol")
+        raise McpError(
+            f"响应 Content-Type 不是 JSON/SSE：{ctype!r}",
+            server=self.name, kind="protocol")
+
+    def _parse_sse(self, text: str) -> list[dict]:
+        """SSE 事件流 → JSON-RPC 消息列表。只认 data: 行
+        （多行 data 以换行拼接），event/id/retry/注释行忽略；
+        data 不是 JSON 对象的事件跳过——流里可能夹心跳。"""
+        messages: list[dict] = []
+        data_lines: list[str] = []
+
+        def flush() -> None:
+            if not data_lines:
+                return
+            raw = "\n".join(data_lines)
+            data_lines.clear()
+            try:
+                msg = json.loads(raw)
+            except ValueError:  # noqa: swallow（非 JSON 的 SSE 事件不是协议消息，跳过等真响应）
+                return
+            if isinstance(msg, dict):
+                messages.append(msg)
+
+        for line in text.splitlines():
+            if not line.strip():
+                flush()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+            # 其余字段（event:/id:/retry:/注释）与本客户端无关
+        flush()
+        return messages
+
+    # ── JSON-RPC 核心（与 stdio 同语义）───────────────────────
+    def _request(self, method: str, params: dict | None = None,
+                 *, timeout: float | None = None):
+        if not self._started:
+            raise McpError("MCP client 未启动或已关闭",
+                           server=self.name, kind="transport")
+        limit = self.timeout if timeout is None else float(timeout)
+        with self._http_lock:
+            self._next_id += 1
+            req_id = self._next_id
+            try:
+                messages = self._post(
+                    {"jsonrpc": "2.0", "id": req_id, "method": method,
+                     "params": params or {}}, timeout=limit)
+            except McpTimeoutError:
+                raise McpTimeoutError(
+                    f"{method} 超时（{limit:g}s 内无响应）",
+                    server=self.name) from None
+            answer = None
+            for msg in messages:
+                if "method" in msg:
+                    self._handle_inbound_http(msg, timeout=limit)
+                elif msg.get("id") == req_id:
+                    answer = msg
+                # id 对不上的响应是迟到/串话，不冒充本次答案
+            if answer is None:
+                raise McpError(
+                    f"{method} 响应里没有 id={req_id} 的答案"
+                    "（空体/202 只对通知合法）",
+                    server=self.name, kind="protocol")
+            return self._result_or_raise(method, answer)
+
+    def _handle_inbound_http(self, msg: dict, *, timeout: float) -> None:
+        """响应流里夹带的 server 消息：通知收下；反向请求单独
+        POST 回 -32601（规范形状），回话失败不拖垮当前请求。"""
+        if "id" not in msg:
+            self.notifications.append(msg)
+            return
+        try:
+            self._post({"jsonrpc": "2.0", "id": msg["id"],
+                        "error": {"code": -32601,
+                                  "message": "method not supported "
+                                             "by this client"}},
+                       timeout=timeout)
+        except McpError:  # noqa: swallow（回话失败不掩盖当前请求已拿到的响应）
+            pass
+
+    def _notify(self, method: str, params: dict | None = None) -> None:
+        if not self._started:
+            raise McpError("MCP client 未启动或已关闭",
+                           server=self.name, kind="transport")
+        payload: dict = {"jsonrpc": "2.0", "method": method}
+        if params:
+            payload["params"] = params
+        with self._http_lock:
+            messages = self._post(payload, timeout=self.timeout)
+        # 202 无体是规范结局；若对端回了 JSON-RPC error，
+        # 通知没被接受，诚实抛错不假装握手完成。
+        for msg in messages:
+            if "error" in msg:
+                self._result_or_raise(method, msg)
+
+
 def discover_tools(server_cfg: dict, *,
                    timeout: float | None = None) -> list[dict]:
-    """起进程 → 握手 → tools/list → 关进程。agent 工具面发现入口。"""
+    """起会话 → 握手 → tools/list → 关会话。agent 工具面发现
+    入口；command/url 声明按形态分发传输，调用方无感。"""
     with McpClient(server_cfg, timeout=timeout) as client:
         return client.list_tools()
 
@@ -485,6 +1131,6 @@ def discover_tools(server_cfg: dict, *,
 def call_tool(server_cfg: dict, name: str,
               arguments: dict | None = None, *,
               timeout: float | None = None) -> dict:
-    """起进程 → 握手 → tools/call → 关进程。无状态单次调用入口。"""
+    """起会话 → 握手 → tools/call → 关会话。无状态单次调用入口。"""
     with McpClient(server_cfg, timeout=timeout) as client:
         return client.call_tool(name, arguments)

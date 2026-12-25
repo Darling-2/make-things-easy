@@ -4,10 +4,26 @@
 “完成 N 个任务”的计数。本模块只做确定性解析/归一化，不调用模型：
 assembler 可在报告中写结构化小节，缺失时从结论/限制小节保守提取，
 并明确标记来源，避免把推断冒充事实。
+
+协议层接线（swarm 复用第四批）：``build_handoff`` 附加产出
+``payload`` 键——``agents/handoff_filter.HandoffPayload`` 的 dict 形状，
+供父级整合按 input_filter 策略裁剪上下文（见 ``parent_context``）。
+既有字段语义不变，payload 只是同一份语义结论的协议层投影。
 """
 from __future__ import annotations
 
+import os
 import re
+
+from agent_stack.agents.handoff_filter import (
+    FilterPolicy, HandoffPayload, filter_handoff)
+
+#: 父级整合 prompt 使用裁剪 context 的开关。默认关：关时父级拿到的
+#: child_results 与接线前逐字节一致；开时每子节点多带 handoff_context
+#: （裁剪渲染文本）与 handoff_filter 留痕（dropped/truncated）。
+ENV_HANDOFF_FILTER = "AGENT_STACK_HANDOFF_FILTER"
+#: 裁剪预算字符数（可选覆盖，非法值回退默认并在留痕里注明口径）。
+ENV_HANDOFF_FILTER_BUDGET = "AGENT_STACK_HANDOFF_FILTER_BUDGET"
 
 HANDOFF_SCHEMA = "unit_handoff_v1"
 _FIELDS = {
@@ -50,9 +66,92 @@ def _sections(report: str) -> dict[str, str]:
     return {key: "\n".join(value).strip() for key, value in sections.items()}
 
 
+def build_payload(handoff: dict, *, from_unit: str = "",
+                  to_unit: str = "", summary: str = "") -> dict:
+    """把 typed handoff 投影成协议层 HandoffPayload 的 dict 形状。
+
+    outcome 口径：handoff ``complete`` 为真 → ``succeeded``，否则
+    ``in_progress``（不冒充完成）；files_modified 取 deliverables 路径；
+    其余语义字段同名直传。task/dispatch 双 ID 在 Unit 交接面不存在，
+    留空——这不是 worker_done 完成信号，不伪造幂等键。
+    """
+    handoff = handoff or {}
+    payload = HandoffPayload(
+        from_unit=str(from_unit or ""),
+        to_unit=str(to_unit or ""),
+        outcome="succeeded" if handoff.get("complete") else "in_progress",
+        summary=str(summary or ""),
+        files_modified=tuple(
+            str(row.get("path") or "") for row in handoff.get("deliverables") or []
+            if isinstance(row, dict) and str(row.get("path") or "").strip()),
+        decisions=tuple(handoff.get("decisions") or ()),
+        risks=tuple(handoff.get("risks") or ()),
+        open_questions=tuple(handoff.get("open_questions") or ()),
+        assumptions=tuple(handoff.get("assumptions") or ()),
+        evidence_refs=tuple(handoff.get("evidence_refs") or ()),
+    )
+    return payload.to_dict()
+
+
+def handoff_filter_enabled() -> bool:
+    """父级裁剪开关：仅显式 1/true/on/yes 才开，写错词按关处理。
+
+    与 checker 面板开关同口径：笔误不能悄悄改变父级 prompt 形状。
+    """
+    return os.environ.get(ENV_HANDOFF_FILTER, "").strip().lower() in (
+        "1", "true", "on", "yes")
+
+
+def parent_context(handoff: dict, *, from_unit: str = "",
+                   to_unit: str = "", summary: str = "",
+                   budget_chars: int | None = None) -> tuple[str, dict]:
+    """父级整合用的裁剪 context + 留痕 dict。
+
+    调用方只在 ``handoff_filter_enabled()`` 时用它替换/补充全量内嵌；
+    留痕含 dropped/truncated/over_budget/字符数，裁了什么可审计。
+    budget 缺省读环境变量，再缺省用 FilterPolicy 默认。
+    """
+    if budget_chars is None:
+        raw = os.environ.get(ENV_HANDOFF_FILTER_BUDGET, "").strip()
+        try:
+            budget_chars = int(raw) if raw else FilterPolicy().budget_chars
+        except ValueError:
+            budget_chars = FilterPolicy().budget_chars
+    raw_payload = (handoff or {}).get("payload")
+    if isinstance(raw_payload, dict) and raw_payload:
+        payload = HandoffPayload.from_dict(raw_payload)
+        # 调用方给了更准的身份/摘要时覆盖投影里的空位，不覆盖已有事实。
+        if from_unit and not payload.from_unit:
+            payload = HandoffPayload(**{**payload.__dict__,
+                                        "from_unit": from_unit})
+        if to_unit and not payload.to_unit:
+            payload = HandoffPayload(**{**payload.__dict__, "to_unit": to_unit})
+        if summary and not payload.summary:
+            payload = HandoffPayload(**{**payload.__dict__, "summary": summary})
+    else:
+        payload = HandoffPayload.from_dict(build_payload(
+            handoff, from_unit=from_unit, to_unit=to_unit, summary=summary))
+    filtered = filter_handoff(
+        payload, FilterPolicy(budget_chars=max(1, int(budget_chars))))
+    trace = {
+        "dropped": list(filtered.dropped),
+        "truncated": list(filtered.truncated),
+        "original_chars": filtered.original_chars,
+        "rendered_chars": filtered.rendered_chars,
+        "over_budget": filtered.over_budget,
+        "budget_chars": max(1, int(budget_chars)),
+    }
+    return filtered.context, trace
+
+
 def build_handoff(report: str, *, manifest: list[dict] | None = None,
-                  task_runs: dict | None = None) -> dict:
-    """从报告/清单/任务运行记录构建有界 typed handoff。"""
+                  task_runs: dict | None = None,
+                  from_unit: str = "", to_unit: str = "") -> dict:
+    """从报告/清单/任务运行记录构建有界 typed handoff。
+
+    附加 ``payload`` 键（协议层投影，见 build_payload）；既有字段
+    语义与形状不变。
+    """
     sections = _sections(report)
     handoff: dict[str, object] = {"schema": HANDOFF_SCHEMA}
     for field, aliases in _FIELDS.items():
@@ -79,6 +178,9 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
                 "path": path,
                 "sha256": str(row.get("sha256") or "")[:64],
                 "bytes": max(0, size),
+                # snapshot 是内容与原路径不一致时的真实落点，丢掉它
+                # 父级按 path 找文件会拿到另一份内容还不自知。
+                "snapshot": str(row.get("snapshot") or "")[:300],
             })
     handoff["deliverables"] = deliverables[:24]
     verification = []
@@ -90,8 +192,14 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
             "status": str(row.get("status") or "")[:40],
             "verify": str(row.get("verify") or "")[:300],
             "commit": str(row.get("commit") or "")[:64],
+            # model/error 保真：谁产的、失败为什么，是父级整合与
+            # 跨家族审查的输入，不能只剩 status 一个词。
+            "model": str(row.get("model") or "")[:120],
+            "error": str(row.get("error") or "")[:300],
         })
     handoff["verification"] = verification[:24]
     handoff["complete"] = bool(
         handoff["decisions"] and (handoff["deliverables"] or verification))
+    handoff["payload"] = build_payload(
+        handoff, from_unit=from_unit, to_unit=to_unit)
     return handoff

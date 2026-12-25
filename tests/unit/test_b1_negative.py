@@ -269,10 +269,11 @@ check("A5 写入：未知顶层键 → contract.unknown_field",
       has(validate_spec(d_x), "contract.unknown_field:extra_field"),
       str(validate_spec(d_x)))
 loose = AGContract.from_dict(d_x)
-check("A5 读取：from_dict 同 payload 不炸且忽略未知键",
+check("A5 读取：from_dict 不炸、未知键不进已知形状但 _extra 保真写回",
       isinstance(loose, AGContract) and loose.provider_id == "prov"
-      and "extra_field" not in loose.to_dict())
-check("A5 读取宽容不改变语义（去掉未知键后两份 from_dict 相等）",
+      and not hasattr(loose, "extra_field")
+      and loose.to_dict().get("extra_field") == 1)
+check("A5 读取宽容不改变已知语义（dataclass 相等只比已知字段）",
       AGContract.from_dict(d_x) == AGContract.from_dict(
           {k: v for k, v in d_x.items() if k != "extra_field"}))
 loose_i = InterfaceSpec.from_dict({"name": "x", "params": [], "bogus": True})

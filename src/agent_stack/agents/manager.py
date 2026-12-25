@@ -34,6 +34,7 @@ from datetime import datetime
 
 from agent_stack.contracts import Finding
 from agent_stack.agents.base import Agent, AgentTask
+from agent_stack.core import token_budget as _TB
 
 FLOW_SCHEMA = """只输出 JSON：
 {
@@ -71,11 +72,11 @@ _GOVERNANCE_ACTIONS = frozenset({
 
 def parse_governance_decision(raw) -> dict:
     """解析 Topic Manager 治理决策；非法形状返回 `{"action": ""}`。"""
-    from agent_stack.agents.planner import extract_json
+    from agent_stack.core.jsonx import find_json_object
     if isinstance(raw, dict):
         obj = raw
     else:
-        body = extract_json(str(raw or ""))
+        body = find_json_object(str(raw or ""))
         if not body:
             return {"action": "", "reason": "", "parse_error": "没有 JSON"}
         try:
@@ -105,8 +106,8 @@ def parse_governance_decision(raw) -> dict:
 def parse_flow_report(raw: str) -> dict:
     """解析管理者报告。解析不了返回 `{"verdict": "unknown"}`——
     **不返回 healthy**：解析失败不等于系统健康。"""
-    from agent_stack.agents.planner import extract_json
-    body = extract_json(raw)
+    from agent_stack.core.jsonx import find_json_object
+    body = find_json_object(raw)
     if not body:
         return {"verdict": "unknown", "problems": [], "proposals": [],
                 "observations": [], "parse_error": "没有 JSON"}
@@ -254,7 +255,7 @@ class Manager(Agent):
                   f"# 输出\n{FLOW_SCHEMA}")
         try:
             d = fn(prompt, kind="ops", agent="manager",
-                   max_tokens=1600, timeout=180) or {}
+                   max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（快速路径失败=退回工具会话）
             (log or (lambda m: None))(
                 f"  ! 管理者快速体检失败，退回工具会话：{type(exc).__name__}: {exc}")
@@ -281,6 +282,25 @@ class Manager(Agent):
                 f"问题 {len(rep.get('problems') or [])} 条")
             rep["_raw"] = fast_raw
             rep["_model"] = fast_model
+            self._save_last(rep, fast_raw, fast_model)
+            return rep
+
+        # 无 agent 预检：快速路径已失败且本机没有任何可用后端
+        # （无 Hermes/CLI、无 http/api/mailbox 配置）时，工具会话
+        # 只会两次撞满超时。明确降级返回 unknown，确定性内部
+        # 指标提案照常产出——自主线不该在无 agent 的设备上假死。
+        try:
+            from agent_stack.agents.shell import backend_status
+            backend = backend_status("manager")
+        except Exception:  # noqa: BLE001  # noqa: swallow（预检本身失败不挡原路径）
+            backend = {"ok": True}
+        if not backend.get("ok"):
+            log(f"  ! 管理者无可用 agent 后端，确定性降级："
+                f"{backend.get('why')}（{backend.get('hint')}）")
+            rep = {"verdict": "unknown", "problems": [], "proposals": [],
+                   "observations": [f"无可用 agent：{backend.get('why')}"],
+                   "parse_error": "no-agent-backend", "degraded": True,
+                   "_raw": fast_raw, "_model": fast_model}
             self._save_last(rep, fast_raw, fast_model)
             return rep
 
@@ -330,7 +350,7 @@ class Manager(Agent):
                   f"# 输出\n{GOVERNANCE_SCHEMA}")
         try:
             d = fn(prompt, kind="ops", agent="manager",
-                   max_tokens=1200, timeout=180) or {}
+                   max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（上游失败=保留升级待下一班）
             raise RuntimeError(f"治理模型调用失败：{type(exc).__name__}: {exc}") from exc
         decision = parse_governance_decision(
@@ -343,10 +363,8 @@ class Manager(Agent):
     @staticmethod
     def _save_last(rep: dict, raw: str, model: str) -> None:
         try:
-            from pathlib import Path
-            import os
-            p = Path(os.environ.get("AGENT_STACK_LIFE_DIR")
-                     or (Path.home() / "life")) / "manager-last.md"
+            from agent_stack.runtime.paths import life_dir
+            p = life_dir() / "manager-last.md"
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(f"# 管理者最近一次原始输出\n\n模型：{model}\n"
                          f"verdict：{rep.get('verdict')}\n\n---\n\n{raw}",

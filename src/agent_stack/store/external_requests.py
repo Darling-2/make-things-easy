@@ -20,6 +20,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from agent_stack.contracts import serde as SERDE
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.store.jsonio import atomic_json
 
@@ -28,6 +29,33 @@ MAX_REQUEST_ID = 200
 MAX_REPLY_TO = 400
 MAX_SUBMITTED_BY = 200
 _LOCK = threading.RLock()
+
+#: 记录类型标记（第九批 serde 逐面迁移）：索引文件与每行请求都带
+#: ``_record_type``；旧格式无标记兼容读但同样过校验，坏行/坏形状
+#: SerdeError fail-closed，拒绝覆盖（与原 RuntimeError 同口径，
+#: 只是换成统一的记录校验错误类型）。
+INDEX_RECORD = "external_requests.v1"
+REQUEST_RECORD = "external_request.v1"
+
+SERDE.register_record(REQUEST_RECORD, SERDE.field_validator(
+    str_fields=("request_id", "request_key", "topic", "goal_sha256",
+                "reply_to", "submitted_by"),
+    bool_fields=("legacy",)))
+
+
+def _validate_index(d: dict) -> None:
+    SERDE.field_validator(int_fields=("version",),
+                          dict_fields=("requests", "topics"))(d)
+    for key, row in (d.get("requests") or {}).items():
+        SERDE.check_record(REQUEST_RECORD, row,
+                           where=f"requests[{key!r}]")
+    for topic, ids in (d.get("topics") or {}).items():
+        if not isinstance(ids, list) or not all(
+                isinstance(x, str) for x in ids):
+            raise ValueError(f"topics[{topic!r}] 不是 str list：{ids!r}")
+
+
+SERDE.register_record(INDEX_RECORD, _validate_index)
 
 
 def goal_digest(goal: str) -> str:
@@ -47,14 +75,18 @@ def _read(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return _empty()
-    except (OSError, ValueError):
+    except OSError as exc:
         # 坏索引不能被当成“没有请求”后直接覆盖：那会让全部外部回执失联。
         # 交由调用方 fail-closed，人工修复后再恢复提交。
-        raise RuntimeError(f"外部请求索引不可读，拒绝覆盖：{path}")
+        raise SERDE.SerdeError(
+            f"外部请求索引不可读，拒绝覆盖：{path}：{exc}") from exc
+    except ValueError as exc:
+        raise SERDE.SerdeError(
+            f"外部请求索引坏 JSON，拒绝覆盖：{path}：{exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("requests"), dict) \
             or not isinstance(data.get("topics"), dict):
-        raise RuntimeError(f"外部请求索引形状非法：{path}")
-    return data
+        raise SERDE.SerdeError(f"外部请求索引形状非法：{path}")
+    return SERDE.check_record(INDEX_RECORD, data, where=str(path))
 
 
 @contextmanager
@@ -73,7 +105,13 @@ def locked(store):
             try:
                 data = _read(path)
                 yield data
-                atomic_json(path, data)
+                # 写前整表校验+打标记（含旧行补标记）；校验不过不落盘。
+                data["requests"] = {
+                    k: SERDE.stamp_record(REQUEST_RECORD, row,
+                                          where=f"requests[{k!r}]")
+                    for k, row in (data.get("requests") or {}).items()}
+                atomic_json(path, SERDE.stamp_record(
+                    INDEX_RECORD, data, where=str(path)))
             finally:
                 FILELOCK.unlock(fh)
 

@@ -55,10 +55,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（跨平台）
 from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402  默认拒绝最小可见沙箱
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 ROOT = HOME / "topics"
 IDLE = "_idle"
 LEGACY_QUEUE = HOME / ".hermes" / "autonomous" / "message_queue"
@@ -640,8 +643,11 @@ def drift(name: str, against: str = "") -> int:
     if len(lines) > 20:
         print(f"  … 另 {len(lines) - 20} 处")
     for label, d in (("副本", ws), ("主仓库", live)):
-        r2 = PEXEC.run(["git", "-C", str(d), "rev-parse", "--short", "HEAD"],
-                            capture_output=True, text=True)
+        try:
+            r2 = GITCMD.run(["rev-parse", "--short", "HEAD"], cwd=d)
+        except GITCMD.GitConfigDanger as exc:
+            print(f"! {exc}", file=sys.stderr)
+            r2 = PEXEC.ExecResult(127, "", str(exc))
         print(f"  {label} HEAD：{(r2.stdout or '').strip() or '（读不到）'}")
     print("  提示：副本里的产物不会自动回流；确认无误后由人决定是否搬运。")
     return 0
@@ -755,10 +761,16 @@ def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[
     """
     d = topic_dir(name)
     ws = d / "workspace"
+    # env 显式空声明：沙箱 --clearenv + 安全白名单，宿主密钥不进。
     cmd, note = wrap_overlay_session(
         argv, wd=Path(workdir) if workdir else ws,
         read_only_paths=(d,),
         writable_paths=(ws,),
+        env={},
+        # pydeps 与本 topic 的 verify/Quad 会话同一隔离目录
+        # （pydeps_key=name 与 topics/<name> 派生同键），其它
+        # topic 互不可见；旧共享 ~/life/pydeps 不挂入。
+        pydeps=True, pydeps_key=name,
         label=f"topic-{name}")
     if "降级" in note or "未隔离" in note:
         print(f"  ! topic 隔离沙箱{note}", file=sys.stderr)

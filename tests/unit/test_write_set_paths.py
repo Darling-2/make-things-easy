@@ -295,5 +295,147 @@ class DirectoryAggregationTests(unittest.TestCase):
             for path in (self.node / "phase3_aggregated").rglob("*")))
 
 
+class GitHardeningTests(unittest.TestCase):
+    def _repo(self, td: str) -> Path:
+        ws = Path(td) / "ws"
+        ws.mkdir()
+        WS.ensure_git(ws)
+        return ws
+
+    def test_git_argv_carries_hardening(self):
+        seen = {}
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, **kw):
+            seen["argv"] = argv
+            seen["env"] = kw.get("env") or {}
+            return R()
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            with patch.object(WS.PEXEC, "run", side_effect=fake_run):
+                WS.changed_files(ws)
+        argv = seen["argv"]
+        self.assertEqual(argv[0], "git")
+        joined = " ".join(argv)
+        for needle in ("core.hooksPath=", "core.fsmonitor=",
+                       "core.sshCommand=false", "credential.helper=",
+                       "protocol.ext.allow=never", "commit.gpgsign=false"):
+            self.assertIn(needle, joined)
+        self.assertEqual(seen["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(seen["env"]["GIT_CONFIG_COUNT"], "0")
+        self.assertEqual(seen["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_preset_hooks_path_not_executed(self):
+        if os.name == "nt":
+            self.skipTest("hook 脚本语义为 POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            hooks = Path(td) / "hooks"
+            hooks.mkdir()
+            hook = hooks / "pre-commit"
+            hook.write_text(f"#!/bin/sh\ntouch {td}/PWNED\n",
+                            encoding="utf-8")
+            hook.chmod(0o755)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write(f"[core]\n\thooksPath = {hooks}\n")
+            (ws / "a.txt").write_text("hi", encoding="utf-8")
+            ok, _detail = WS.commit_worktree(
+                ws, {"write_set": ["a.txt"], "goal": "t"})
+            self.assertTrue(ok)
+            self.assertFalse((Path(td) / "PWNED").exists())
+
+    def test_checker_and_quad_runner_git_paths_hardened(self):
+        """残余裸跑面收口后：checker 只读 status 与 quad_runner show
+        同样不执行预置 fsmonitor，filter 配置同样 fail-closed。"""
+        if os.name == "nt":
+            self.skipTest("fsmonitor 脚本语义为 POSIX")
+        from agent_stack.agents import checker as CHECKER
+        from agent_stack.flow import quad_runner as QR
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "a.txt").write_text("hi\n", encoding="utf-8")
+            ok, _detail = WS.commit_worktree(
+                ws, {"write_set": ["a.txt"], "goal": "t"})
+            self.assertTrue(ok)
+            evil = Path(td) / "evil.sh"
+            evil.write_text(f"#!/bin/sh\ntouch {td}/PWNED\n",
+                            encoding="utf-8")
+            evil.chmod(0o755)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write(f"[core]\n\tfsmonitor = {evil}\n")
+            head, _status = CHECKER._git_state(ws)
+            self.assertTrue(head)
+            diff = QR._task_diff_text(
+                ws, [{"task_id": "t1", "commit": head}])
+            self.assertIn("a.txt", diff)
+            self.assertFalse((Path(td) / "PWNED").exists())
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write('[filter "evil"]\n\tclean = touch PWNED2\n')
+            self.assertEqual(CHECKER._git_state(ws), (None, None))
+            with self.assertRaisesRegex(RuntimeError, "filter"):
+                QR._task_diff_text(ws, [{"task_id": "t1", "commit": head}])
+            self.assertFalse((Path(td) / "PWNED2").exists())
+            self.assertFalse((ws / "PWNED2").exists())
+
+    def test_preset_filter_config_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write('[filter "evil"]\n\tclean = touch PWNED\n')
+            with self.assertRaisesRegex(RuntimeError, "filter"):
+                WS.changed_files(ws)
+
+    def test_scripts_life_manager_git_paths_hardened(self):
+        """scripts 收口后：life/manager 在 agent 可写仓库里跑的
+        status/ls-files/diff 同样不执行预置 fsmonitor，filter 配置
+        同样 fail-closed（转 rc=127，不静默裸跑）。"""
+        if os.name == "nt":
+            self.skipTest("fsmonitor 脚本语义为 POSIX")
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import life as LIFE_SCRIPT
+        import manager as MANAGER_SCRIPT
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "a.txt").write_text("hi\n", encoding="utf-8")
+            ok, _detail = WS.commit_worktree(
+                ws, {"write_set": ["a.txt"], "goal": "t"})
+            self.assertTrue(ok)
+            evil = Path(td) / "evil.sh"
+            evil.write_text(f"#!/bin/sh\ntouch {td}/PWNED\n",
+                            encoding="utf-8")
+            evil.chmod(0o755)
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write(f"[core]\n\tfsmonitor = {evil}\n")
+            with patch.object(LIFE_SCRIPT, "STACK", ws), \
+                    patch.object(MANAGER_SCRIPT, "STACK", ws):
+                self.assertIn("a.txt", LIFE_SCRIPT._git_out(["ls-files"]))
+                self.assertEqual(
+                    LIFE_SCRIPT._gitrun(
+                        ["status", "--porcelain"], cwd=ws).rc, 0)
+                snap = MANAGER_SCRIPT._git()
+                self.assertTrue(snap["head"])
+                self.assertEqual(snap["dirty_files"], 0)
+                rc, _out = MANAGER_SCRIPT._git_tuple(
+                    ["diff", "HEAD", "--no-color", "--", "a.txt"], ws, 10)
+                self.assertIn(rc, (0, 1))
+                self.assertFalse((Path(td) / "PWNED").exists())
+                with open(ws / ".git" / "config", "a",
+                          encoding="utf-8") as fh:
+                    fh.write('[filter "evil"]\n\tclean = touch PWNED2\n')
+                self.assertEqual(
+                    LIFE_SCRIPT._gitrun(
+                        ["status", "--porcelain"], cwd=ws).rc, 127)
+                rc, _out = MANAGER_SCRIPT._git_tuple(
+                    ["status", "--porcelain"], ws, 5)
+                self.assertEqual(rc, 127)
+            self.assertFalse((Path(td) / "PWNED2").exists())
+            self.assertFalse((ws / "PWNED2").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

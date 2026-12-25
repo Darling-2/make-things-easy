@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""生成式 holdout 隔离 + F1 双裁判 panel 按需接线（零真模型、离线）。
+
+负向为主：生成判据原文不进 brief/prompt/材料、恒真/危险命令整批
+降级不落账、用户判据不被生成覆盖、panel 只在大树/degraded 且
+确定性闸全绿时触发、panel infra 不烧 F1 轮次。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent_stack.contracts.unit import QuadPhase  # noqa: E402
+from agent_stack.flow import quad_runner as QR  # noqa: E402
+from agent_stack.flow import task_brief as TB  # noqa: E402
+from agent_stack.store.quad import QuadStore  # noqa: E402
+from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
+
+SECRET_CMD = "python3 -c \"import secret_mod; assert secret_mod.answer() == 42\""
+
+
+def _env(home: Path) -> dict:
+    return {
+        "AGENT_STACK_HOME": str(home),
+        "AGENT_STACK_TOPICS": str(home / "topics"),
+        "AGENT_STACK_LIFE_DIR": str(home / "life"),
+        "AGENT_STACK_WORKTREES": str(home / "worktrees"),
+        "AGENT_STACK_DELIVERABLES": str(home / "deliverables"),
+        "AGENT_STACK_DELIVERY_OUTBOX": str(home / "outbox"),
+        "AGENT_STACK_TEST": "1",
+    }
+
+
+class HoldoutPanelBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="holdout-panel-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.env = patch.dict(os.environ, _env(self.home))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.store = TopicStore()
+        self.seq = 0
+
+    def topic(self, goal="做一个命令行记账工具，必须跨平台", *,
+              delivery=None) -> tuple[str, QuadStore]:
+        self.seq += 1
+        name = f"t{self.seq}"
+        self.store.create(name, goal, tag_for("human"))
+        self.store.ensure_workspace(name)
+        self.store.set_phase(name, "received", engine_version="quad_step_v1",
+                             unit_id="root", root_topic_id="root")
+        if delivery:
+            t = self.store.load(name)
+            self.store.set_phase(name, t.phase, delivery=delivery)
+        qs = QuadStore(self.store, name)
+        qs.init_root("root", goal, {"root_goal": goal})
+        qs.transition("root", QuadPhase.MICRO_PLANNING.value)
+        return name, qs
+
+    def ctx(self, name, llm, checker=None):
+        return QR.QuadContext(
+            topics=self.store, topic=name, root_id="root", llm=llm,
+            session=lambda *a, **k: (0, ""),
+            checker=checker or (lambda *a, **k: {"verdict": "pass",
+                                                 "reasons": []}),
+            max_check_rounds=3, planner_model="planner-model-x")
+
+
+class GeneratedHoldoutTests(HoldoutPanelBase):
+    def test_generated_holdout_committed_and_isolated(self):
+        name, qs = self.topic()
+        prompts = []
+
+        def llm(prompt, **kw):
+            prompts.append((prompt, kw))
+            self.assertEqual(kw.get("kind"), "verify_holdout")
+            return {"holdout_commands": [SECRET_CMD]}
+
+        ctx = self.ctx(name, llm)
+        out = QR._maybe_generate_holdout(ctx, qs.load("root"))
+        self.assertEqual(out["commands"], [SECRET_CMD])
+        self.assertEqual(out["source"], "generated_verify")
+        self.assertTrue(out["sha256"])
+        # 生成 prompt 只给目标/任务书，不给 executor 计划细节
+        self.assertNotIn("phase1_plan", prompts[0][0])
+        self.assertNotIn("verify_commands\":", prompts[0][0].split("只输出")[0])
+        # 原文只在私有 holdout.json；brief/prompt/材料面不可见
+        brief = TB.ensure_brief(self.store, name)
+        self.assertNotIn("secret_mod", json.dumps(brief, ensure_ascii=False))
+        self.assertNotIn("secret_mod", TB.brief_text(self.store, name))
+        for fname in (TB.BRIEF_JSON, TB.BRIEF_MD):
+            text = (self.store.dir(name) / fname).read_text(encoding="utf-8")
+            self.assertNotIn("secret_mod", text)
+        self.assertIn("secret_mod", (self.store.dir(name)
+                                     / TB.HOLDOUT_JSON).read_text())
+        # executor task prompt 不含原文
+        task = {"id": "t", "kind": "executor", "goal": "实现",
+                "purpose": "build", "deliverable": "a.txt",
+                "write_set": ["a.txt"], "verify_commands": ["test -s a.txt"],
+                "rubric": []}
+        prompt = QR._task_prompt(ctx, qs.load("root"), "executor", task, "")
+        self.assertNotIn("secret_mod", prompt)
+        # 事件账本只记 count+sha，不记原文
+        events = (self.store.dir(name) / "events.jsonl").read_text()
+        self.assertNotIn("secret_mod", events)
+        # 二次调用零成本：不再烧生成模型
+        again = QR._maybe_generate_holdout(
+            self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("不应重生成"))), qs.load("root"))
+        self.assertEqual(again["commands"], [SECRET_CMD])
+
+    def test_toothless_and_unsafe_degrade_without_commit(self):
+        for commands, why in (
+                (["echo ok"], "toothless_or_malformed"),
+                (["true"], "toothless_or_malformed"),
+                (["rm -rf build && test -s a.txt"], "unsafe_command"),
+                ([], "empty_commands")):
+            name, qs = self.topic()
+            ctx = self.ctx(name, lambda *a, _c=commands, **k:
+                           {"holdout_commands": _c})
+            out = QR._maybe_generate_holdout(ctx, qs.load("root"))
+            self.assertTrue(out["degraded"], (commands, out))
+            self.assertEqual(out["reason"], why)
+            self.assertEqual(out["commands"], [])
+            loaded = TB.load_holdout(self.store, name)
+            self.assertTrue(loaded["degraded"])
+            # 降级标记防重烧
+            again = QR._maybe_generate_holdout(
+                self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
+                    AssertionError("降级后不应重生成"))), qs.load("root"))
+            self.assertTrue(again["degraded"])
+
+    def test_generation_failure_degrades_not_blocks(self):
+        name, qs = self.topic()
+        def boom(*a, **k):
+            raise RuntimeError("upstream down")
+        out = QR._maybe_generate_holdout(self.ctx(name, boom),
+                                         qs.load("root"))
+        self.assertTrue(out["degraded"])
+        self.assertIn("generation_failed", out["reason"])
+
+    def test_user_holdout_not_overwritten_by_generation(self):
+        user_cmd = "python3 -c \"import user_mod; assert user_mod.ok()\""
+        name, qs = self.topic(delivery={"holdout_commands": [user_cmd]})
+        TB.ensure_brief(self.store, name)
+        out = QR._maybe_generate_holdout(
+            self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("有用户判据不应生成"))), qs.load("root"))
+        self.assertEqual(out["commands"], [user_cmd])
+        self.assertEqual(out["source"], "intake")
+
+    def test_non_build_topic_skips_generation(self):
+        name, qs = self.topic(goal="写一份市场调研报告，比较三家竞品")
+        out = QR._maybe_generate_holdout(
+            self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("非 build 不应生成"))), qs.load("root"))
+        self.assertEqual(out, {})
+
+
+class PanelTriggerTests(unittest.TestCase):
+    def test_panel_needed_matrix(self):
+        green = {"ok": True}
+        self.assertEqual(
+            QR._panel_needed(unit_count=3, changed_files=2,
+                             scorecard={"status": "ready", "failures": []},
+                             final_verify=green),
+            (False, "small_delivery"))
+        self.assertTrue(QR._panel_needed(
+            unit_count=QR._PANEL_MIN_UNITS, changed_files=0,
+            scorecard={"status": "ready", "failures": []},
+            final_verify=green)[0])
+        self.assertTrue(QR._panel_needed(
+            unit_count=1, changed_files=QR._PANEL_MIN_CHANGED_FILES,
+            scorecard={"status": "ready", "failures": []},
+            final_verify=green)[0])
+        self.assertEqual(
+            QR._panel_needed(unit_count=1, changed_files=0,
+                             scorecard={"status": "degraded",
+                                        "degraded": True, "failures": []},
+                             final_verify=green),
+            (True, "degraded_delivery"))
+        # 确定性闸未全绿不 panel（先打回/单裁判，不付双裁判钱）
+        self.assertFalse(QR._panel_needed(
+            unit_count=99, changed_files=99,
+            scorecard={"status": "needs_work", "failures": ["x"]},
+            final_verify=green)[0])
+        self.assertFalse(QR._panel_needed(
+            unit_count=99, changed_files=99,
+            scorecard={"status": "ready", "failures": []},
+            final_verify={"ok": False})[0])
+
+
+class PanelWiringTests(HoldoutPanelBase):
+    def _ready_topic(self, *, degraded=False):
+        name, qs = self.topic()
+        TB.ensure_brief(self.store, name)
+        agg = self.store.dir(name) / "nodes" / "root" / "phase3_aggregated"
+        agg.mkdir(parents=True, exist_ok=True)
+        artifact = b"artifact\n"
+        (agg / "a.txt").write_bytes(artifact)
+        (agg / "report.md").write_text(
+            "# 交付报告\n\n## 结论\n完成\n\n## 交付物\n- `a.txt`\n\n"
+            "## 验证\nok\n\n## 限制\n- 无\n", encoding="utf-8")
+        manifest = [{"path": "a.txt", "bytes": len(artifact),
+                     "sha256": hashlib.sha256(artifact).hexdigest()}]
+        (agg / "evidence.json").write_text(json.dumps({
+            "scope": {"task_count": 1, "write_set": ["a.txt"]},
+            "manifest": manifest,
+            "task_runs": {"t": {"status": "completed", "verify_ok": True}},
+            "phase2": "## Verify Output\nok\n## Diff\n"}), encoding="utf-8")
+        (agg / "manifest.json").write_text(
+            json.dumps({"files": manifest}), encoding="utf-8")
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "executing", "tasks": [
+                {"id": "t", "kind": "executor", "purpose": "build",
+                 "goal": "x", "deliverable": "a.txt",
+                 "write_set": ["a.txt"],
+                 "verify_commands": ["test -s a.txt"]}]}), encoding="utf-8")
+        # workspace 里放产物，final_verify 干净快照/降级复制能验绿
+        from agent_stack.flow import workspace as WS
+        ws = WS.topic_workspace(name)
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "a.txt").write_bytes(artifact)
+        return name, qs
+
+    def test_degraded_delivery_uses_panel_and_passes(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import final_review as FR
+        name, qs = self._ready_topic()
+        single_calls = []
+        ctx = self.ctx(name, lambda *a, **k: {},
+                       checker=lambda *a, **k: single_calls.append(1)
+                       or {"verdict": "pass", "reasons": []})
+        panel_calls = []
+
+        def fake_run(**kw):
+            panel_calls.append(kw)
+            self.assertTrue(kw["panel"])
+            return SimpleNamespace(
+                passed=True, stopped=False, shallow=False,
+                unparseable=False, note="终审通过｜裁判=m2（跨家族）",
+                verdict=SimpleNamespace(
+                    verdict="pass", infra=False, reasons=[], issues=[],
+                    confidence=0.9, auditor_model="m2", cross_family=True,
+                    effort={"panel": {"second": "m3"}}))
+
+        real_evaluate = DS.evaluate
+        def degraded_evaluate(topics, topic, unit_id=""):
+            card = real_evaluate(topics, topic, unit_id=unit_id)
+            card = {**card, "status": "degraded", "degraded": True,
+                    "failures": []}
+            return card
+
+        with patch.object(FR, "run", fake_run), \
+                patch.object(DS, "evaluate", degraded_evaluate):
+            action, why = QR._final_review(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        self.assertEqual(len(panel_calls), 1)
+        self.assertEqual(single_calls, [], "panel 触发时不应再跑单裁判")
+        root = qs.load("root")
+        self.assertTrue(root.checks["F1"]["panel"])
+        self.assertEqual(root.checks["F1"]["panel_reason"],
+                         "degraded_delivery")
+
+    def test_panel_infra_falls_back_single_judge(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import final_review as FR
+        name, qs = self._ready_topic()
+        ctx = self.ctx(name, lambda *a, **k: {})
+
+        def fake_run(**kw):
+            return SimpleNamespace(
+                passed=False, stopped=False, shallow=False,
+                unparseable=True, note="终审面板候选不足，未放行",
+                verdict=SimpleNamespace(
+                    verdict="error", infra=True,
+                    reasons=["终审面板缺第二独立家族裁判"], issues=[],
+                    confidence=0.0, auditor_model="",
+                    cross_family=False, effort={}))
+
+        real_evaluate = DS.evaluate
+        def degraded_evaluate(topics, topic, unit_id=""):
+            card = real_evaluate(topics, topic, unit_id=unit_id)
+            return {**card, "status": "degraded", "degraded": True,
+                    "failures": []}
+
+        before = int((qs.load("root").rounds or {}).get("F1") or 0)
+        with patch.object(FR, "run", fake_run), \
+                patch.object(DS, "evaluate", degraded_evaluate):
+            action, why = QR._final_review(ctx, qs.load("root"))
+        # panel 供给不可用回落单裁判独立终审（不挂死、不降级放行）；
+        # 单裁判 pass 才 advance，且不烧 F1 轮次。
+        self.assertEqual(action, "advance", why)
+        after = int((qs.load("root").rounds or {}).get("F1") or 0)
+        self.assertEqual(after, before, "panel infra 回落不烧 F1 轮次")
+
+    def test_small_delivery_keeps_single_judge(self):
+        from agent_stack.flow import final_review as FR
+        name, qs = self._ready_topic()
+        single_calls = []
+        ctx = self.ctx(name, lambda *a, **k: {},
+                       checker=lambda *a, **k: single_calls.append(1)
+                       or {"verdict": "pass", "reasons": []})
+        with patch.object(FR, "run", side_effect=AssertionError(
+                "小任务不应 panel")):
+            action, why = QR._final_review(ctx, qs.load("root"))
+        self.assertEqual(action, "advance", why)
+        self.assertEqual(len(single_calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

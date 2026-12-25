@@ -276,6 +276,34 @@ except Exception as _e:
     check("[全节] 跑崩", False,
           f"{type(_e).__name__}: {_e} || {_tb.format_exc()[-400:]}")
 
+# [E] 未知字段保真：新版字段被旧版读—改—写不丢（前向兼容）
+try:
+    from agent_stack.contracts.records import Event
+    from agent_stack.contracts.topic import Topic as _Topic
+    from agent_stack.contracts.unit import QuadUnit
+    from agent_stack.contracts.workstream import Workstream as _Ws
+    _t = _Topic.from_dict({"name": "x", "future_field": {"a": 1},
+                           "tag": {"origin": "human",
+                                   "future_tag": "y"}})
+    check("[E] Topic 未知字段（含嵌套 tag）to_dict 写回",
+          _t.to_dict()["future_field"] == {"a": 1}
+          and _t.to_dict()["tag"]["future_tag"] == "y")
+    _w = _Ws.from_dict({"id": "p1", "future_ws": 3})
+    check("[E] Workstream 未知字段 to_dict 写回",
+          _w.to_dict()["future_ws"] == 3)
+    _u = QuadUnit("u", "t", None, "g", extra={"phase": "FAILED",
+                                              "future": 1})
+    check("[E] QuadUnit extra 不冒充已知字段",
+          _u.to_dict()["phase"] == "INIT"
+          and _u.to_dict()["future"] == 1)
+    _e = Event.from_dict({"event": "x", "payload": {"a": 1}, "rc": 2})
+    check("[E] Event 嵌套 payload 与扁平键并存保真",
+          _e.payload == {"a": 1, "rc": 2}, str(_e.payload))
+except Exception as _e:
+    import traceback as _tb
+    check("[E] 跑崩", False,
+          f"{type(_e).__name__}: {_e} || {_tb.format_exc()[-400:]}")
+
 print("\n" + "=" * 60)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

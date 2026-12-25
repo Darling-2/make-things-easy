@@ -33,7 +33,8 @@ LIFE = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life"
 
 def _events_of(name: str) -> list[dict]:
     """事件账走 StatePort 读（分层棘轮：账本 IO 不许直接 json.loads）。"""
-    p = Path.home() / "topics" / name / "events.jsonl"
+    p = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
+         / "topics" / name / "events.jsonl")
     if os.environ.get("AGENT_STACK_TOPICS"):
         p = Path(os.environ["AGENT_STACK_TOPICS"]) / name / "events.jsonl"
     from agent_stack.ports import state as PSTATE

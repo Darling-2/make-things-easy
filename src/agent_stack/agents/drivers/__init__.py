@@ -8,6 +8,8 @@
     cli      hermes / 任意 argv 模板（现役默认，行为不变）
     http     任意 HTTP agent 端点（envelope 或 OpenAI 兼容协议）
     mailbox  文件信箱：重 agent 在系统外取任务、写结果
+    orca     stablyai/orca 编排 CLI（可选外部后端，实验性命令面）
+    scripted 确定性脚本假 agent（pilot 对照/回归/故障注入）
 
 配置在 `config/agents.json`（不入库，样例见 `config/agents.example.json`）：
 
@@ -41,11 +43,12 @@ class DriverConfigError(RuntimeError):
 def _config_path() -> Path:
     """config/agents.json 的位置（测试可 monkeypatch 本函数）。
 
-    本文件在 src/agent_stack/agents/drivers/__init__.py，仓库根是 parents[4]
-    （drivers → agents → agent_stack → src → 仓库根）。原先写 parents[3]
-    会落到 src/config/agents.json，导致 config/agents.json 永远读不到。
-    """
-    return Path(__file__).resolve().parents[4] / "config" / "agents.json"
+    走 runtime.paths 的唯一推导：手写 parents[N] 在 v6.80.1 已错过一次
+    （parents[3] 落到 src/config/），且不认 AGENT_STACK_ROOT——
+    config_cli/mcp_tools 按 ROOT 校验/读取的 agents.json 与驱动实际读的
+    会是两份。"""
+    from agent_stack.runtime.paths import config_file
+    return config_file("agents.json")
 
 
 def config(*, reload: bool = False) -> dict:
@@ -86,6 +89,12 @@ def select(role: str) -> tuple[str, dict]:
     return name, opts
 
 
+def _wrap(driver, opts: dict):
+    """opts.session_items 为真时套对话项存储包装层（默认关）。"""
+    from agent_stack.agents.drivers.session_history import maybe_wrap
+    return maybe_wrap(driver, opts)
+
+
 def build_named(name: str, opts: dict | None = None) -> Driver | None:
     """按驱动条目建实例。`None` = 走 CLI（Hermes / argv 模板）原路径。
 
@@ -98,19 +107,30 @@ def build_named(name: str, opts: dict | None = None) -> Driver | None:
         return None
     if typ == "mailbox":
         from agent_stack.agents.drivers.mailbox import MailboxDriver
-        return MailboxDriver(name, opts)
+        return _wrap(MailboxDriver(name, opts), opts)
     if typ == "http":
         from agent_stack.agents.drivers.http import HttpDriver
-        return HttpDriver(name, opts)
+        return _wrap(HttpDriver(name, opts), opts)
     if typ == "api":
         from agent_stack.agents.drivers.api_agent import ApiAgent
-        return ApiAgent(name, opts)
+        return _wrap(ApiAgent(name, opts), opts)
+    if typ == "orca":
+        from agent_stack.agents.drivers.orca import OrcaDriver
+        return _wrap(OrcaDriver(name, opts), opts)
+    if typ == "scripted":
+        from agent_stack.agents.drivers.scripted import ScriptedDriver
+        return _wrap(ScriptedDriver(name, opts), opts)
+    if typ in ("openai_agents", "agents_sdk"):
+        from agent_stack.agents.drivers.openai_agents import OpenAIAgentsDriver
+        return _wrap(OpenAIAgentsDriver(name, opts), opts)
     if typ == "shell":
         raise DriverConfigError(
             f"驱动 {name!r} 是壳：请用 agents.shell.resolve 解析"
             f"（壳要回答 cli 还是外部 agent，不能当普通驱动构建）")
     raise DriverConfigError(
-        f"驱动 {name!r} 类型未知：{typ!r}（可选 cli / http / mailbox / api / shell）")
+        f"驱动 {name!r} 类型未知：{typ!r}"
+        "（可选 cli / http / mailbox / api / orca / scripted / "
+        "openai_agents / shell）")
 
 
 def build(role: str) -> Driver | None:
@@ -132,7 +152,8 @@ def describe() -> dict:
         typ = str(opts.get("type") or name)
         row = {"name": name, "type": typ}
         for key in ("mode", "endpoint", "channel", "root", "model",
-                    "tools", "agent", "api"):
+                    "tools", "agent", "api", "command", "worktree",
+                    "script_file"):
             if opts.get(key):
                 row[key] = str(opts[key])
         rows.append(row)

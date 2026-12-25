@@ -32,8 +32,12 @@ _CACHE: dict | None = None
 
 
 def _config_path() -> Path:
-    """config/runtime.json 的位置（仓库根下；测试可 monkeypatch 本函数）。"""
-    return Path(__file__).resolve().parents[3] / "config" / "runtime.json"
+    """config/runtime.json 的位置（测试可 monkeypatch 本函数）。
+
+    唯一推导在 runtime.paths：手写 parents[3] 不认 AGENT_STACK_ROOT，
+    ROOT 指向另一棵树时引擎配置与 config_cli 校验的那份分叉。"""
+    from agent_stack.runtime.paths import config_file
+    return config_file("runtime.json")
 
 
 def config(*, reload: bool = False) -> dict:
@@ -60,6 +64,8 @@ def engine_bin() -> str:
     cfg_bin = str(config().get("bin") or "").strip()
     if cfg_bin:
         return cfg_bin
+    # 保留裸 Path.home()：~/.local/bin 是宿主安装位置，隔离家下没有
+    # 这份二进制；跟随 AGENT_STACK_HOME 只会指向不存在的路径。
     return str(Path.home() / ".local" / "bin" / "hermes")
 
 
@@ -88,15 +94,29 @@ def custom_argv(*, profile: str, tools: str, prompt: str,
     tmpl = cfg.get("argv_template")
     if not isinstance(tmpl, list) or not tmpl:
         return None
+    return render_template(tmpl, profile=profile, tools=tools,
+                           prompt=prompt, model=model,
+                           provider=provider, resume=resume)
+
+
+def render_template(tmpl: list, *, profile: str = "", tools: str = "",
+                    prompt: str = "", model: str = "",
+                    provider: str = "", resume: str = "") -> list[str]:
+    """渲染一份 argv 模板（全局 command 引擎与 per-agent manifest 共用）。
+
+    同一渲染口径只留一份：全局模板与每个 CLI agent 的 manifest 模板
+    若各写一份渲染，占位符语义迟早分叉。
+    """
     vals = {"profile": profile, "tools": tools, "prompt": prompt,
-            "model": model, "provider": provider, "resume": resume}
+            "model": model, "provider": provider, "resume": resume,
+            "prompt_file": ""}
     # {prompt_file}：长提示词写进内容寻址文件（部分 harness 惯例从文件读，
     # 且 argv 有长度上限）。文件幂等：同内容同名，跨会话可复用；清理归
     # tidy（builder/prompt-files 超过 24h 的回收）。
     if any("{prompt_file}" in str(e) for e in tmpl):
         import hashlib
-        d = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) \
-            / "builder" / "prompt-files"
+        from agent_stack.runtime.paths import home as _home
+        d = _home() / "builder" / "prompt-files"
         d.mkdir(parents=True, exist_ok=True)
         name = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:24] + ".txt"
         pf = d / name
@@ -132,14 +152,15 @@ def custom_argv(*, profile: str, tools: str, prompt: str,
     return argv
 
 
-def session_id_from_output(out: str) -> str:
+def session_id_from_output(out: str, pattern: str = "") -> str:
     """从 CLI agent 的输出里抓取新会话 id（配置 `session_id_regex`）。
 
     用于没有 Hermes state.db 的执行引擎：有些 CLI 把会话 id 打在 JSON
     输出的 `session_id` 字段里。配了正则就抓一次；没配/正则坏/没抓到时
-    返回空串——下一轮按新会话跑，**不伪造续跑**。
+    返回空串——下一轮按新会话跑，**不伪造续跑**。``pattern`` 非空时
+    用调用方给的（per-agent manifest 的正则优先于全局配置）。
     """
-    pattern = str(config().get("session_id_regex") or "").strip()
+    pattern = str(pattern or config().get("session_id_regex") or "").strip()
     if not pattern or not out:
         return ""
     try:

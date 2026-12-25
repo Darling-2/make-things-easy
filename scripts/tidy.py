@@ -30,8 +30,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC  # noqa: E402  执行必须走 ExecPort
+from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 LIFE = HOME / "life"
 TOPICS = Path(os.environ.get("AGENT_STACK_TOPICS") or HOME / "topics")
 WORKTREES = HOME / "builder" / "worktrees"
@@ -93,7 +96,10 @@ def stale_worktrees(phases: dict[str, str] | None = None) -> list[tuple[Path, st
 def _prune(topic: str) -> None:
     ws = TOPICS / topic / "workspace"
     if (ws / ".git").exists():
-        PEXEC.run(["git", "-C", str(ws), "worktree", "prune"], timeout=30)
+        try:
+            GITCMD.run(["worktree", "prune"], cwd=ws, timeout=30)
+        except GITCMD.GitConfigDanger as exc:
+            print(f"! {exc}", file=sys.stderr)
 
 
 def orphan_topics(phases: dict[str, str] | None = None) -> list[Path]:

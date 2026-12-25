@@ -41,10 +41,13 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 
 import priv as PRIV  # noqa: E402  特权动作唯一通路（docker 组已摘）
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 HERMES = HOME / ".hermes"
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 UNITS = HOME / ".config" / "systemd" / "user"
@@ -105,12 +108,26 @@ def _collect() -> list[tuple[Path, Path]]:
 
 
 def _git(*args: str) -> str:
+    # 只读查询走 gitcmd 硬化（status/diff 能触发 fsmonitor/textconv）；
+    # 危险配置被拒/任何失败返回空串，保持历史容错口径并留痕。
     try:
-        r = PEXEC.run(["git", "-C", str(STACK), *args],
-                           capture_output=True, text=True, timeout=30)
+        r = GITCMD.run(list(args), cwd=STACK, timeout=30)
         return (r.stdout or "").strip()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        print(f"! git 查询被拒/失败：{exc}", file=sys.stderr)
         return ""
+
+
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
 
 
 def create(label: str = "") -> str:
@@ -307,13 +324,11 @@ def restore(cid: str, dry_run: bool = False) -> int:
         if dry_run:
             print(f"  [dry-run] 会 git reset --hard {head[:8]}")
         else:
-            PEXEC.run(["git", "-C", str(STACK), "reset", "--hard", head],
-                           capture_output=True)
+            _gitrun(["reset", "--hard", head], cwd=STACK)
             print(f"  git 已回到 {head[:8]}")
         patch = d / "working.patch"
         if patch.exists() and not dry_run:
-            PEXEC.run(["git", "-C", str(STACK), "apply", str(patch)],
-                           capture_output=True)
+            _gitrun(["apply", str(patch)], cwd=STACK)
             print("  未提交改动已重新应用")
 
     if not dry_run:

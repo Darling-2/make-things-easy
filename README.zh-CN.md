@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.80.1-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.84.0-informational)](CHANGELOG.md)
 
 [English](README.md) · **简体中文**
 
@@ -97,6 +97,29 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
+python3 scripts/bootstrap.py --check   # 能力矩阵：本机 agent/网关/配置，零写入
+python3 scripts/bootstrap.py           # 按探测生成配置（不覆盖已有文件）
+python3 scripts/flow.py setup   # 快速体检：能不能开始、先敲哪一条（只读）
+```
+
+`setup` 会指出缺什么（agent 后端/配置）并只给一条下一步；就绪后提交
+第一个任务。人只记八个动词：`setup / submit / cockpit / watch /
+pause / resume / steer / result`（见 [docs/PRODUCT_UX_ZH.md](docs/PRODUCT_UX_ZH.md)）。
+
+```bash
+python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --name my-task
+python3 scripts/flow.py run --topic my-task   # 推进一轮（或 run --loop 常驻自动接手）
+python3 scripts/flow.py cockpit               # 驾驶舱：在干什么/卡在哪/花多少/需要你什么
+python3 scripts/flow.py watch my-task         # 盯着推进，终态/需你决定时退出
+python3 scripts/flow.py pause my-task --instruction "改成只支持 macOS"  # 改目标重规划
+python3 scripts/flow.py resume my-task
+python3 scripts/flow.py result my-task        # 交付结果卡
+python3 scripts/agent-dashboard.py --port 9200
+```
+
+开发验证（改代码时跑）：
+
+```bash
 python3 tests/run-local.py
 python3 scripts/lint.py
 python3 scripts/docscheck.py
@@ -106,15 +129,6 @@ python3 tests/test-architecture.py
 ```
 
 > Windows 用 `python` 代替 `python3`。Linux 专属（bwrap/systemd/`/proc`）与外部 Hermes 用例会带理由跳过；CI 在 Linux/macOS/Windows 跑同一套。
-
-```bash
-python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
-python3 scripts/flow.py run --topic my-task   # 推进一轮（submit 会打印此路径；或 run --loop / agent-flow 常驻）
-python3 scripts/flow.py brief my-task
-python3 scripts/flow.py result my-task
-python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
-python3 scripts/agent-dashboard.py --port 9200
-```
 
 关闭后 `~/deliverables/<topic>/` 含 `RESULT.md`、`BRIEF.md`、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`。
 

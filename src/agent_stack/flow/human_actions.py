@@ -24,9 +24,12 @@ sig / dead_key / 内容哈希派生，**跨列表变化稳定**，动作按短�
     行内 `resolved={at,by,note}` / `snooze_until="YYYY-MM-DD HH:MM"`，
     经 `ports.state.JsonState.update_lines` 的 flock 读改写落盘。
   · 未决判定与控制台/bin 旧口径一致：无 resolved 且 snooze_until 未到。
-  · 所有动作（含失败与 already）另 append 审计账本
-    `~/life/human-actions.jsonl`：{who, at, action, target, result, ...}。
-    审计写不进去时动作报失败——「做了但没留痕」不算闭环。
+  · 所有动作（含失败与 already）走统一审计端口（ports/audit
+    哈希链账 `~/life/audit.jsonl`）：**intent 行先落账才执行**
+    （落不了账拒绝执行，fail-closed），执行后补 result 行；
+    旧账 `human-actions.jsonl` 并行写 result 行保兼容读
+    （_already_recovered 与既有读者口径不变，旧账不删不迁移）。
+    任一审计写不进去时动作报失败——「做了但没留痕」不算闭环。
 
 隔离恢复走现有受控机制 `TopicStore.transition_topic`（CAS：锁内比对
 phase==quarantined 才转移，rev+1），恢复后写 topic 事件
@@ -49,12 +52,15 @@ from pathlib import Path
 
 from agent_stack.contracts import TopicPhase
 from agent_stack.flow.engine_router import engine_of
+from agent_stack.ports import audit as PAUDIT
 from agent_stack.ports import state as PSTATE
 from agent_stack.runtime.paths import life_dir
 from agent_stack.store.topic import TopicStore
 
 NEEDS_HUMAN_FILE = "needs-human.jsonl"
 AUDIT_FILE = "human-actions.jsonl"
+#: 哈希链审计账（ports/audit）：intent/result 两行一动作，防篡改。
+AUDIT_CHAIN_FILE = "audit.jsonl"
 
 #: 可恢复到的运行阶段（与 flow.intake.RETRY_PHASES 同集；不 import intake
 #: 是为了不把入口层的重依赖拖进这个叶子动作面）。
@@ -189,6 +195,12 @@ def list_pending(*, life: Path | None = None,
             "kind": str(row.get("kind") or ""),
             "by": str(row.get("by") or ""),
             "sig": str(row.get("sig") or ""),
+            # 与控制台 _needs_human 同字段集：blocked_by 是"卡在谁那"
+            # 的唯一说明，dead_key/snooze_until 是定位与回屏依据，
+            # CLI 清单以前把它们丢掉，两边看到的不是同一条待办。
+            "blocked_by": str(row.get("blocked_by") or ""),
+            "dead_key": str(row.get("dead_key") or ""),
+            "snooze_until": str(row.get("snooze_until") or ""),
             "actions": actions_for(row, store),
         })
     return {"count": len(items), "items": items,
@@ -232,15 +244,56 @@ def _audit(life: Path | None, *, who: str, action: str, target: str,
     })
 
 
+def _chain(life: Path | None) -> PAUDIT.AuditLog:
+    root = Path(life) if life else life_dir()
+    return PAUDIT.AuditLog(root / AUDIT_CHAIN_FILE)
+
+
+def audit_verify(life: Path | None = None) -> dict:
+    """校验哈希链审计账完整性（ports/audit.verify 口径）。"""
+    return _chain(life).verify()
+
+
+def _begin(life: Path | None, *, who: str, action: str,
+           target: str) -> dict | None:
+    """审计先行：intent 行落链成功才放行执行。
+
+    返回 None=放行；返回 dict=拒绝（动作未执行，fail-closed）。
+    这是与旧口径的根本差别：旧版动作先做、审计后补，审计失败时
+    动作已经生效无法回滚；现在落不了账就根本不做。
+    """
+    try:
+        _chain(life).append(actor=who or "human", action=action,
+                            target=target, detail={"phase": "intent"})
+    except PAUDIT.AuditError as exc:
+        return {"ok": False, "result": "error",
+                "why": f"审计先行落账失败，动作未执行：{exc}"}
+    return None
+
+
 def _finish(life: Path | None, out: dict, *, who: str, action: str,
             target: str, now: datetime | None = None) -> dict:
-    """落审计并定稿。审计写不进去 → 报失败（做了没留痕不算闭环）。"""
+    """补 result 审计（哈希链 + 旧账兼容行）并定稿。
+
+    任一写不进去 → 报失败（做了没留痕不算闭环）；动作本身已执行，
+    报错里明示原结果，不假装没发生。
+    """
     result = str(out.get("result") or ("ok" if out.get("ok") else "error"))
     detail = str(out.get("why") or out.get("detail") or "")
-    if not _audit(life, who=who, action=action, target=target,
-                  result=result, detail=detail, now=now):
+    chain_ok = True
+    try:
+        _chain(life).append(
+            actor=who or "human", action=action, target=target,
+            detail={"phase": "result", "result": result,
+                    "detail": detail[:500]})
+    except PAUDIT.AuditError:
+        chain_ok = False
+    legacy_ok = _audit(life, who=who, action=action, target=target,
+                       result=result, detail=detail, now=now)
+    if not (chain_ok and legacy_ok):
+        bad = AUDIT_CHAIN_FILE if not chain_ok else AUDIT_FILE
         out = {**out, "ok": False, "result": "error",
-               "why": (f"审计账本 {AUDIT_FILE} 写不进去，动作不算闭环"
+               "why": (f"审计账本 {bad} 写不进去，动作不算闭环"
                        + (f"（原结果：{detail}）" if detail else ""))}
     return out
 
@@ -318,6 +371,9 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
             life: Path | None = None,
             now: datetime | None = None) -> dict:
     """人已处理：行内打 resolved 收据（不删行，sig 去重语义不破）。"""
+    refused = _begin(life, who=who, action="resolve", target=str(ref))
+    if refused is not None:
+        return refused
     nowkey = _nowkey(now)
     row, why = _find_row(ref, _rows(life), nowkey)
     if row is None:
@@ -364,6 +420,9 @@ def snooze(ref: str, duration: str, *, who: str = "human",
            life: Path | None = None,
            now: datetime | None = None) -> dict:
     """挂起一段：行内 snooze_until（与控制台同语义，到期自动回屏）。"""
+    refused = _begin(life, who=who, action="snooze", target=str(ref))
+    if refused is not None:
+        return refused
     try:
         delta = parse_duration(duration)
     except ValueError as exc:
@@ -443,6 +502,9 @@ def recover(ref: str, *, phase: str = "", who: str = "human",
     幂等：已恢复过的 topic 重复调用返回 result=already，不重复转移；
     从未隔离过的 topic 明确报错，不把「本来就没事」冒充「恢复成功」。
     """
+    refused = _begin(life, who=who, action="recover", target=str(ref))
+    if refused is not None:
+        return refused
     store = store or TopicStore()
     ref = str(ref or "").strip()
     name = ""
@@ -499,6 +561,9 @@ def retry(ref: str, *, phase: str = "", who: str = "human",
     """needs-human 条目的 retry：能映射到 topic 隔离恢复就执行并收口
     该条目；映射不到（无 topic / topic 不在隔离区 / 不可恢复）明确
     报错，条目保持未决，不假装重试过。"""
+    refused = _begin(life, who=who, action="retry", target=str(ref))
+    if refused is not None:
+        return refused
     store = store or TopicStore()
     nowkey = _nowkey(now)
     row, why = _find_row(ref, _rows(life), nowkey)

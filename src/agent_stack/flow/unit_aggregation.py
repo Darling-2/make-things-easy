@@ -18,6 +18,7 @@ from agent_stack.flow.blackboard import Blackboard
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import exec as EXEC
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.ports.state import JsonState, fsync_dir
 from agent_stack.runtime import sandbox as SANDBOX
 from agent_stack.core import sandbox_policy as SPOLICY
@@ -140,7 +141,7 @@ def _check_destinations(parent: Path, paths: list[str]) -> None:
 
 
 def _git(root: Path, *args: str) -> str:
-    result = EXEC.run(["git", *args], cwd=str(root), capture_output=True, text=True)
+    result = GITCMD.run(list(args), cwd=str(root), capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"aggregation_git_failed:{args}:{result.stderr}")
     return result.stdout.strip()
@@ -417,7 +418,7 @@ def _import_one(ctx, plan: dict, roster: list, uid: str) -> WorkstreamResult:
         if _git(stage, "rev-parse", "HEAD") != record["commit"]:
             raise ValueError("staging_commit_changed")
         _check_commit(stage, files, record["parent_head"])
-        landed = EXEC.run(["git", "merge-base", "--is-ancestor", record["commit"], "HEAD"],
+        landed = GITCMD.run(["merge-base", "--is-ancestor", record["commit"], "HEAD"],
                           cwd=str(parent), capture_output=True, text=True)
         if landed.returncode not in (0, 1):
             raise ValueError("cannot_determine_import_merge")

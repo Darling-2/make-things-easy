@@ -19,45 +19,85 @@ import json
 import os
 from pathlib import Path
 
-# 允许测试把整棵树指向临时目录（不污染生产数据）
-HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+# 路径常量不在 import 时冻结（第二梯队收敛）：HOME/STACK/TOPICS/
+# LIFE/HERMES/CONFIG 经模块 __getattr__ 调用时求值，唯一推导在
+# runtime.paths。旧版 import 时定死——进程内改 AGENT_STACK_HOME/
+# ROOT（测试隔离、eval overlay）后，本模块仍读真 ~/ 与源码树，
+# 与走 paths 的模块分叉。外部显式赋值（eval/test 重绑 CONFIG 等）
+# 即覆盖：赋值进模块命名空间后解析器优先认它，删掉恢复动态。
+from agent_stack.runtime.paths import config_dir as _config_dir
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
+from agent_stack.runtime.paths import home as _home
+from agent_stack.runtime.paths import life_dir as _life_dir
+from agent_stack.runtime.paths import stack_root as _stack_root
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 
 
 def _stack() -> Path:
-    """仓库根：显式 env > 测试 HOME 隔离 > 文件位置推导（runtime.paths）。
+    """仓库根：唯一推导在 runtime.paths（ROOT env > 源码树 > <home>/agent-stack）。
 
-    不再写死 ~/agent-stack：克隆到任意目录、任意设备都成立。
+    旧版在这里多一条「设了 AGENT_STACK_HOME 就推 <home>/agent-stack」：
+    克隆不在 ~/agent-stack 又显式设了 HOME 时，本模块读一份不存在的
+    config，而走 stack_root() 的模块读真配置——两份真值。已删，隔离
+    测试按既有约定同时钉 AGENT_STACK_ROOT。
     """
-    if os.environ.get("AGENT_STACK_ROOT"):
-        return Path(os.environ["AGENT_STACK_ROOT"])
-    if os.environ.get("AGENT_STACK_HOME"):
-        return HOME / "agent-stack"
-    from agent_stack.runtime.paths import stack_root
-    return stack_root()
+    return _stack_root()
 
 
-STACK = _stack()
-TOPICS = HOME / "topics"
-LIFE = HOME / "life"
-HERMES = HOME / ".hermes"
-CONFIG = STACK / "config"
+def _path(name: str) -> Path:
+    override = globals().get(name)
+    if override is not None:
+        return Path(override)
+    return {"HOME": _home, "STACK": _stack_root, "TOPICS": _topics_dir,
+            "LIFE": _life_dir, "HERMES": _hermes_dir,
+            "CONFIG": _config_dir}[name]()
+
+
+_PATH_NAMES = ("HOME", "STACK", "TOPICS", "LIFE", "HERMES", "CONFIG")
+
+
+def __getattr__(name: str):
+    if name in _PATH_NAMES:
+        return _path(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_PATH_NAMES))
+
+
+class ConfigError(RuntimeError):
+    """配置文件存在但不可用（坏 JSON / 顶层非对象 / 读不了）。
+
+    缺文件是合法的"用默认"，坏文件不是：静默回落默认会让生效配置
+    与文件内容长期不一致，人改了配置以为生效、系统其实在跑出厂值。
+    fail-closed 抛错，调用方要么修文件，要么删掉它明确用默认。
+    """
 
 
 def _read_json(p: Path, default: dict) -> dict:
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001  # noqa: swallow（缺文件/坏 JSON 用默认值）
+    if not p.is_file():
         return dict(default)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(
+            f"配置文件存在但不可解析：{p}（{exc}）；"
+            f"修复它或删除它用默认值，不静默回落") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"配置文件顶层必须是对象：{p}（实际 {type(data).__name__}）")
+    return data
 
 
 def life_cfg() -> dict:
     """自主循环配置（含 gateway_url / proposer_model / 各种上限）。"""
-    return _read_json(CONFIG / "life.json", {})
+    return _read_json(_path("CONFIG") / "life.json", {})
 
 
 def models_cfg() -> dict:
     """模型分配表：task_types.<kind>.chain 是候选模型列表。"""
-    return _read_json(CONFIG / "models.json", {})
+    return _read_json(_path("CONFIG") / "models.json", {})
 
 
 def gateway_url() -> str:
@@ -74,12 +114,12 @@ def private_dir() -> Path:
     raw = os.environ.get("AGENT_STACK_PRIVATE_DIR", "").strip()
     if raw:
         return Path(raw).expanduser()
-    return CONFIG / "private"
+    return _path("CONFIG") / "private"
 
 
 def secret_files() -> list[Path]:
     """密钥文件，按优先级：私有分区 secrets.env → 旧版 stack.env。"""
-    return [private_dir() / "secrets.env", CONFIG / "stack.env"]
+    return [private_dir() / "secrets.env", _path("CONFIG") / "stack.env"]
 
 
 def _secret_from_files(name: str) -> str:
@@ -123,7 +163,7 @@ def gateway_endpoint() -> tuple[str, str]:
     return url, secret("GATEWAY_KEY")
 
 
-def secret_permission_issues() -> list[str]:
+def secret_permission_issues(root: Path | None = None) -> list[str]:
     """POSIX 敏感文件权限体检：group/other 不该有权限位。只报告，不改权限。
 
     Windows 用 ACL 管权限，st_mode 的 0o077 位不适用 → 直接返回空表。
@@ -141,7 +181,10 @@ def secret_permission_issues() -> list[str]:
         if m & 0o077:
             issues.append(f"{p} 权限 {m:o} 过宽（建议 {want}）：chmod {want} {p}")
 
-    pdir = private_dir()
+    # root 给定时查该树下的 config/private（config validate --root 口径），
+    # 不给时查生效分区（含 AGENT_STACK_PRIVATE_DIR 挪位）。
+    pdir = (Path(root) / "config" / "private") if root is not None \
+        else private_dir()
     if pdir.is_dir():
         _check(pdir, "700")
         try:
@@ -151,7 +194,9 @@ def secret_permission_issues() -> list[str]:
         for child in children:
             if child.is_file() and not child.is_symlink():
                 _check(child, "600")
-    for p in secret_files():
+    files = ([pdir / "secrets.env", Path(root) / "config" / "stack.env"]
+             if root is not None else secret_files())
+    for p in files:
         if p.is_file():
             _check(p, "600")
     return issues
@@ -163,7 +208,7 @@ def gateway_key() -> str:
 
 
 def leases_dir() -> Path:
-    return HERMES / "state" / "model-leases"
+    return _path("HERMES") / "state" / "model-leases"
 
 
 
@@ -174,8 +219,8 @@ def state_dbs() -> list[Path]:
     `~/.hermes/profiles/worker/state.db`，不在主库里。
     实测踩过：只读主库时 token 恒为 0。
     """
-    out = [HERMES / "state.db"]
-    prof = HERMES / "profiles"
+    out = [_path("HERMES") / "state.db"]
+    prof = _path("HERMES") / "profiles"
     if prof.is_dir():
         out += sorted(p / "state.db" for p in prof.iterdir()
                       if (p / "state.db").exists())

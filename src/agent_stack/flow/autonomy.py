@@ -56,7 +56,7 @@ from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import obslog as OBS
 from agent_stack.ports import process as PPROC
 from agent_stack.ports.state import JsonState
-from agent_stack.runtime.paths import home, life_dir
+from agent_stack.runtime.paths import home, life_dir, stack_root
 from agent_stack.store.topic import TopicStore, now
 
 STATE_NAME = "autonomy.json"
@@ -100,20 +100,9 @@ DEFAULTS = {
 }
 
 
-def _stack() -> Path:
-    """仓库根。**先认 env，再认本文件的位置**。
-
-    只认 `AGENT_STACK_HOME/agent-stack` 是错的：测试、`--once` 手工运行、
-    以及任何把 home 指到临时目录的场景都会得到一个不存在的路径，而
-    "摘要里少一段"不会报错——管理者于是永远看不到模块规模。
-    """
-    env = os.environ.get("AGENT_STACK_ROOT")
-    if env:
-        return Path(env)
-    here = Path(__file__).resolve().parents[3]
-    if (here / "src").is_dir():
-        return here
-    return home() / "agent-stack"
+# 仓库根唯一推导在 runtime.paths（旧版这里复制了一份，源码树标记用
+# src/ 而 paths 用 config/frozen.json，两份判据迟早分叉）。
+_stack = stack_root
 
 
 def _research_cwd() -> Path:
@@ -199,7 +188,10 @@ def _blank() -> dict:
             "landed_rounds": 0, "landed_last": {},
             #: 知识条目的检索命中计数（记忆生命周期：长期零命中的条目要么
             #: 过时要么没人再遇到——status 里可见，是下一条 lesson/清理候选）。
-            "knowledge_hits": {}}
+            "knowledge_hits": {},
+            #: 上轮内部指标快照（管理者趋势对比：变坏才提案，
+            #: 恒真信号无变化不重复提）。
+            "metrics_snapshot": {}}
 
 
 def _retire(tried, name: str) -> list:
@@ -221,8 +213,85 @@ def load_state() -> dict:
 
 def _save(st: dict) -> None:
     st["history"] = (st.get("history") or [])[-30:]
-    st["proposals"] = (st.get("proposals") or [])[-20:]
+    # proposals 只是进化账本的投影（控制台兼容面），权威在
+    # flow/evolution.py 的只追加账本——这里截尾不再丢提案。
+    st["proposals"] = (st.get("proposals") or [])[:20]
     _state().write(STATE_NAME, st)
+
+
+# ── 进化账本接线（提案全生命周期，flow/evolution.py）─────────
+def _evolution():
+    from agent_stack.flow import evolution as EV
+    return EV
+
+
+def _sync_proposals(st: dict) -> dict:
+    """state.proposals ↔ 进化账本双向同步，返回账本入账结果。
+
+    入账：state 里有、账本里没有的提案（旧版本遗留/手工写入）
+    迁入账本；state 里标了 used_at 而账本仍 proposed 的，按
+    outcome 同步终局（立项→selected，未通过→evaluation_failed）。
+    投影：账本状态写回 state.proposals（待选按评分在前，终局
+    在后），控制台与旧读方不用改。
+    """
+    EV = _evolution()
+    legacy = [p for p in (st.get("proposals") or []) if isinstance(p, dict)]
+    for p in legacy:
+        if not p.get("id") and p.get("problem"):
+            # 旧格式提案没有 id：按问题确定性补 id 再迁入账本，
+            # 不能因为格式旧就把待用提案静默丢掉。
+            import hashlib
+            p["id"] = "leg-" + hashlib.sha256(
+                str(p["problem"]).encode()).hexdigest()[:10]
+            p.setdefault("source", "manager")
+            p.setdefault("origin_kind", "internal")
+    result = EV.record_proposals(
+        [p for p in legacy if not p.get("used_at")])
+    for p in legacy:
+        if not p.get("used_at") or not p.get("id"):
+            continue
+        outcome = str(p.get("outcome") or "")
+        if outcome.startswith("立项"):
+            EV.mark_selected(str(p["id"]),
+                             outcome.removeprefix("立项").strip())
+        else:
+            EV.mark_evaluation_failed(str(p["id"]), note=outcome or "已用")
+    rows = EV.proposals()
+    record = EV.track_record(rows)
+    projected = []
+    for p in rows:
+        scored = EV.score_proposal(p, record=record)
+        item = {k: p.get(k) for k in (
+            "id", "source", "author", "origin_kind", "problem", "proposal",
+            "evidence", "sources", "diff_vs_self", "reuse_mode",
+            "root_cause", "expected_benefit", "cost", "risks", "theme",
+            "analyzer") if p.get(k) not in (None, "")}
+        item["state"] = p["state"]
+        item["score"] = scored["score"]
+        item["score_why"] = scored["why"]
+        item["needs_human"] = scored["needs_human"]
+        item["used_at"] = ("" if p["state"] == "proposed"
+                           else p.get("selected_at") or
+                           p.get("closed_at") or p.get("proposed_at") or "")
+        if p.get("topic"):
+            item["topic"] = p["topic"]
+        projected.append(item)
+    projected.sort(key=lambda x: (x["state"] != "proposed",
+                                  -float(x.get("score") or 0)))
+    st["proposals"] = projected[:20]
+    return result
+
+
+def _enqueue_proposals(st: dict, new: list[dict]) -> list[dict]:
+    """新提案先进进化账本（全历史去重），再同步投影回 state。
+
+    返回本批真正新增且可立项的提案（reject 负知识入账但不算
+    待选产出——它防的是下轮重复研究，不是立项候选）。
+    """
+    EV = _evolution()
+    result = EV.record_proposals(new)
+    _sync_proposals(st)
+    return [p for p in result["added"] if p["state"] == "proposed"]
 
 
 def _log_row(row: dict) -> None:
@@ -263,6 +332,8 @@ def status() -> dict:
                    "last": st.get("landed_last") or {}},
         # 知识库健康：条目数 + 命中分布（长期零命中的是 lesson/清理候选）
         "knowledge": _knowledge_health(st),
+        # 进化账本一页：状态计数/待选评分/来源主题战绩/最近结局
+        "evolution": _evolution().summary(),
     }
 
 def _knowledge_health(st: dict) -> dict:
@@ -736,6 +807,28 @@ def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
     return text[:max_chars]
 
 
+def _all_attempt_rows(store: TopicStore) -> list[dict]:
+    """全 topic attempt 账本（校准的全局证据面）。
+
+    此前校准只在 quad 判定路径喂单 topic 行：MIN_N=20 的对比组
+    在单个 topic 里几乎攒不满，自动调阈基本不触发——"有界自调"
+    是摆设。manager 体检时喂全局账本，证据才够格。
+    """
+    from agent_stack.flow.attempt_ledger import read_attempts
+    rows: list[dict] = []
+    try:
+        topics = store.list()
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到=无证据，不伪造）
+        return rows
+    for t in topics:
+        try:
+            for r in read_attempts(store.dir(t.name)):
+                rows.append({**r, "topic": t.name})
+        except Exception:  # noqa: BLE001  # noqa: swallow（单 topic 账坏不拖全表）
+            continue
+    return rows
+
+
 # ── 两类轮次 ────────────────────────────────────────────────
 def manager_tick(store: TopicStore, *, log=None) -> dict:
     """管理者体检：只读地看流程/设备/架构，产出**提议**（不立项）。"""
@@ -759,17 +852,31 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     # 指标规则看账本数字；两路提议同标 origin_kind=internal 入同一队列。
     from agent_stack.flow import autonomy_roles as AR
     metrics = AR.collect_internal_metrics(store, stack_root=_stack())
-    internal = AR.internal_proposals(metrics)
     st = load_state()
+    internal = AR.internal_proposals(
+        metrics, previous=st.get("metrics_snapshot") or None)
+    st["metrics_snapshot"] = {
+        k: metrics.get(k) for k in
+        ("attempts", "failure_modes", "checker_disagreements",
+         "tokens_per_attempt", "code", "window_recent", "window_prior")}
     raw = []
     for f in findings:
         d = f.to_dict()
         d.setdefault("root_cause", "")
+        d.setdefault("analyzer", "model")
         p = AR.normalize_proposal(d, origin_kind="internal", author="manager")
         if p:
             raw.append(p)
-    queue, added = AR.enqueue(st.get("proposals") or [], raw + internal)
-    st["proposals"] = queue
+    added = _enqueue_proposals(st, raw + internal)
+    # 校准全局调阈 + 调后评估（变差自动回滚，见 flow/calibration.py）
+    calibration = {}
+    try:
+        from agent_stack.flow import calibration as CAL
+        calibration = CAL.tune(_all_attempt_rows(store))
+        if calibration.get("changed") or calibration.get("evaluation"):
+            log(f"  · 校准：{calibration.get('reason')}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（校准失败不阻断体检，阈值保持上次值）
+        log(f"  ! 校准调阈失败：{type(exc).__name__}: {exc}")
     st["last_manager_at"] = now()
     _save(st)
     _log_row({"kind": "manager", "origin_kind": "internal",
@@ -786,6 +893,8 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
             "problems": rep.get("problems") or [],
             "proposals": added, "metrics": metrics,
             "model": rep.get("_model", ""),
+            "calibration": {k: calibration.get(k) for k in
+                            ("changed", "reason", "values", "evaluation")},
             "governance": governed}
 
 
@@ -809,13 +918,17 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
         # 默认深度对比走执行壳模型会话（有界：每任务一次、600s 封顶）；
         # 模型不可用自动降级确定性评估并标注。显式 env 可关回纯确定性。
         analyzer = AR.make_model_analyzer(log=log)
+    EV = _evolution()
+    memory = EV.research_memory()
     out = AR.explorer_research(
         metrics=metrics, cursor=int(st.get("research_cursor") or 0),
         fetcher=fetcher, analyzer=analyzer,
         fetch_budget=int(cfg.get("explorer_fetch_budget") or 6),
-        cache_dir=cache, log=log)
-    queue, added = AR.enqueue(st.get("proposals") or [], out["proposals"])
-    st["proposals"] = queue
+        cache_dir=cache, log=log,
+        seen_urls=set(memory["seen_urls"]),
+        rejected_themes=memory["rejected_themes"],
+        track_record=EV.track_record())
+    added = _enqueue_proposals(st, out["proposals"])
     st["research_cursor"] = out["next_cursor"]
     st["last_explorer_at"] = now()
     _save(st)
@@ -869,10 +982,10 @@ def note_explorer_proposals(props: list[dict], *, log=None) -> int:
     if not clean:
         return 0
     st = load_state()
-    queue, added = AR.enqueue(st.get("proposals") or [], clean)
+    added = _enqueue_proposals(st, clean)
     if not added:
+        _save(st)
         return 0
-    st["proposals"] = queue
     _save(st)
     _log_row({"kind": "explorer_proposals", "added": len(added),
               "problems": [p["problem"][:80] for p in added]})
@@ -883,7 +996,8 @@ def note_explorer_proposals(props: list[dict], *, log=None) -> int:
 def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
     """选一个探索方向。返回 `(seed, 来源, proposal_id, 用掉的失败 topic)`。
 
-    优先级：管理者提议 > 探索者顺带提议 > 失败模式 > 轮换的默认方向。
+    优先级：进化账本评分最高的合格提案 > 增量探索 > 失败模式 >
+    轮换的默认方向（评分含来源战绩，管理者证据型提案天然占优）。
     提议带着证据，比默认方向具体得多；默认方向是"没有具体线索时看什么"。
 
     **每条失败只当一次种子**（第 4 个返回值会落进 `st["failure_seed"]`）。
@@ -893,25 +1007,52 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
     五夜转，既没搜网页也没看 github，完全偏离了"发现问题"这条线的设计。
     退休它，而不是把它当成永久的作业。
     """
-    for src in ("manager", "explorer"):
-        for p in st.get("proposals") or []:
-            if p.get("used_at") or p.get("source") != src:
-                continue
-            srcs = "；".join(str(x.get("url") or "") for x in
-                             (p.get("sources") or []) if isinstance(x, dict))
-            seed = (f"{p.get('problem', '')}\n\n"
-                    f"提议：{p.get('proposal', '')}\n"
-                    f"来源类型：{p.get('origin_kind') or src}"
-                    + (f"｜复用方式：{p.get('reuse_mode')}" if p.get("reuse_mode") else "")
-                    + (f"\n与自身差异：{p.get('diff_vs_self')}" if p.get("diff_vs_self") else "")
-                    + (f"\n根因假设：{p.get('root_cause')}" if p.get("root_cause") else "")
-                    + f"\n证据：{'；'.join(p.get('evidence') or [])}"
-                    + (f"\n外部来源：{srcs}" if srcs else "")
-                    + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
-                    + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
-                    + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
-                      "会不会弄坏现有系统。落地统一经 Quad intake。")
-            return seed, src, str(p.get("id") or ""), ""
+    # 提案选择走进化账本评分（价值/成本/风险/证据/战绩/老化），
+    # 不再 FIFO；reject 负知识与冻结触碰提案永不自动选中。
+    _sync_proposals(st)
+    EV = _evolution()
+    try:
+        from agent_stack.flow import autonomy_roles as _AR
+        weak = set(_AR.collect_internal_metrics(
+            store, stack_root=_stack()).get("weak_themes") or [])
+    except Exception:  # noqa: BLE001  # noqa: swallow（指标读不到就不加弱主题分，评分其余分项照常）
+        weak = set()
+    p = EV.select_next(weak_themes=weak)
+    if p and str(p.get("analyzer") or "") == "deterministic":
+        # 确定性阈值提案（最大文件这类卫生信号）让位于具体的新
+        # 失败：失败现场有根因可查，卫生信号下轮还在。模型综合
+        # 提案与外部提案不受此限（证据更具体）。
+        tried0 = set(st.get("failure_seed") or [])
+        failed0 = [t for t in store.list(phase=TopicPhase.FAILED.value)
+                   if t.name not in tried0]
+        if failed0:
+            t = sorted(failed0,
+                       key=lambda x: (x.updated_at or "", x.name))[-1]
+            return (f"topic `{t.name}` 以「{t.closed_reason or '未知原因'}」"
+                    f"失败在 {t.failed_at_phase or '未知阶段'}。查清根因："
+                    "是模型能力、提示词、流程闸门还是环境限制？"
+                    "给出一个可验证的改进。",
+                    "failure", "", t.name)
+    if p:
+        src = str(p.get("source") or "explorer")
+        srcs = "；".join(str(x.get("url") or "") for x in
+                         (p.get("sources") or []) if isinstance(x, dict))
+        seed = (f"{p.get('problem', '')}\n\n"
+                f"提议：{p.get('proposal', '')}\n"
+                f"来源类型：{p.get('origin_kind') or src}"
+                + (f"｜复用方式：{p.get('reuse_mode')}" if p.get("reuse_mode") else "")
+                + f"\n选择评分：{p.get('score')}（{p.get('score_why', '')}）"
+                + (f"\n与自身差异：{p.get('diff_vs_self')}" if p.get("diff_vs_self") else "")
+                + (f"\n根因假设：{p.get('root_cause')}" if p.get("root_cause") else "")
+                + f"\n证据：{'；'.join(p.get('evidence') or [])}"
+                + (f"\n外部来源：{srcs}" if srcs else "")
+                + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
+                + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
+                + (f"\n风险：{'；'.join(p.get('risks') or [])}" if p.get("risks") else "")
+                + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
+                  "会不会弄坏现有系统。落地统一经 Quad intake；"
+                  "验收标准必须能判定预期收益是否兑现（结局会回写进化账本复盘）。")
+        return seed, src, str(p.get("id") or ""), ""
 
     # ── 交付后增量探索（2026-11-14 用户维度类比）────────────────
     # 刚交付的 topic 是已知地基；自主线再探索它——找新维度/改进空间/
@@ -1107,14 +1248,22 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
             if str(p.get("id")) == pid:
                 p["used_at"] = now()
                 p["outcome"] = "立项 " + topic if ok else "未通过"
+    if pid:
+        # 进化账本：discovery 审查结论落账（通过→selected，
+        # 否决→evaluation_failed 冷却）。此前只有 state.used_at
+        # 半程账且会被截尾挤掉，结局更无人回写（见 evolution.py）。
+        EV = _evolution()
+        if ok and topic:
+            EV.mark_selected(pid, topic)
+        else:
+            EV.mark_evaluation_failed(pid, note=str(r.note or "")[:300])
     if pid and ok and topic:
-        # v6.5 血统闭环：持久账（lineage.jsonl）补 state 半程账——state 上限
-        # 20 条且只记立项，这里把（提案 id → topic）落成可追溯血统；
-        # 交付结局由 runner._h_closed 回写。账写不进去不挡立项。
+        # 血统账（lineage.jsonl）兼容保留；结局由 tick 对账回写
+        # （reconcile_evolution），不再等不存在的关闭路径通知。
         from agent_stack.flow import proposal_lineage as _PL
         try:
             _PL.mark_selected(pid, topic, source, log=log)
-        except Exception as _exc:  # noqa: swallow（血统账失败不挡立项：state 的 used_at/outcome 仍在兜底）
+        except Exception as _exc:  # noqa: swallow（血统账失败不挡立项：进化账本是权威）
             log(f"  ! 提案血统写账失败：{type(_exc).__name__}: {_exc}")
     if tried_topic:
         # **无论这次探索成没成都要退休它**：这条失败已经被拿来查过一次根因。
@@ -1484,6 +1633,38 @@ def retrial_tick(store: TopicStore, *, log=None) -> dict:
     return {"kind": "auto_retry", "skipped": "没有可重试的失败"}
 
 
+def reconcile_evolution(store: TopicStore, *, log=None) -> dict:
+    """进化对账：selected 提案的 topic 终局 → 结局回写 + 产出账。
+
+    此前 note_integrated / lineage.mark_outcome 零生产调用者，
+    提案结局永远停在"立项了"。对账每轮 tick 顺带做、幂等：
+    状态转移成功的那一次才记产出账，不会重复计数。
+    """
+    log = log or (lambda m: None)
+    EV = _evolution()
+    expired = EV.expire_stale()
+    out = EV.reconcile(store, log=log)
+    for row in out["reconciled"]:
+        try:
+            from agent_stack.flow import proposal_lineage as _PL
+            _PL.mark_outcome(row["topic"], store=store, log=log)
+        except Exception as _exc:  # noqa: BLE001  # noqa: swallow（血统账兼容面失败不挡对账）
+            log(f"  ! 血统结局写账失败：{type(_exc).__name__}: {_exc}")
+        if row["phase"] == "closed":
+            st = load_state()
+            src = (st.get("topics_src") or {}).get(row["topic"], "")
+            origin = (Origin.MANAGER.value if src == "manager"
+                      else Origin.AUTONOMOUS.value)
+            note_integrated(store, row["topic"], origin=origin)
+    if out["count"] or expired:
+        st = load_state()
+        _sync_proposals(st)
+        _save(st)
+        _log_row({"kind": "evolution_reconcile",
+                  "reconciled": out["reconciled"], "expired": expired})
+    return {**out, "expired": expired}
+
+
 # ── 主入口 ──────────────────────────────────────────────────
 def tick(*, store: TopicStore | None = None, force: bool = False,
          log=None) -> dict:
@@ -1506,6 +1687,12 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         if _ENG.halted().exists():
             return {"skipped": "HALTED（急停中）"}
         st = load_state()
+        # 进化对账先于一切节流判断：结局回写是账务不是探索，
+        # 关掉探索也不该让已立项提案的结局烂在账上。
+        try:
+            reconcile_evolution(store, log=log)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（对账失败下一轮再来，不挡自主线）
+            log(f"  ! 进化对账失败：{type(exc).__name__}: {exc}")
         if not cfg["enabled"] and not force:
             return {"skipped": "自主探索已关闭（面板 autonomy.enabled）"}
 
@@ -1540,6 +1727,26 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
                 return {"kind": "governance", "results": governed}
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断自主线）
             log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
+
+        # 磁盘低水位旗（supervisor 写 ~/life/DISK-LOW）：暂停开新活
+        # （战略提案/探索者/管理者/discover 立项），在飞的收拾工作
+        # （自动重试、治理轮询，上面已跑）不受影响；旗撤下自动续。
+        # 真闸在 intake 磁盘水位，这里是自治侧的显式信号消费——
+        # 不读旗的话自治会每轮空转尝试立项再被 intake 拒。
+        disk_flag = life_dir() / "DISK-LOW"
+        if disk_flag.exists() and not force:
+            detail = ""
+            try:
+                detail = disk_flag.read_text(encoding="utf-8")[:200]
+            except OSError:  # noqa: swallow（旗内容读不到不影响暂停判定）
+                pass
+            OBS.log_event(OBS.get_logger(__name__), "autonomy.disk_low",
+                          level=OBS.WARNING, flag=str(disk_flag),
+                          detail=detail)
+            OBS.counter("autonomy_ticks", {"kind": "disk_low"})
+            log("  · 磁盘低水位（DISK-LOW 旗在），暂停自主新活；"
+                "在飞工作与自动重试不受影响")
+            return {"skipped": "DISK-LOW（磁盘低水位，暂停自主新活）"}
 
         idle, why = _idle(store, cfg)
         if not idle and not force:

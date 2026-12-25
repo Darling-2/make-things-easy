@@ -1,0 +1,1 @@
+{"additionalProperties":false,"properties":{"argv_template":{"items":{"type":"string"},"type":["string","array"]},"engine":{"minLength":1,"type":"string"},"sandbox":{"enum":["auto","required","off"],"type":"string"},"session_id_regex":{"type":"string"}},"type":"object"}

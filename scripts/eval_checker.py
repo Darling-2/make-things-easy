@@ -13,6 +13,7 @@ from agent_stack.gateways import model as MODEL
 from agent_stack.ops import checker as GATE
 from agent_stack.ports.state import JsonState
 from agent_stack import config
+from agent_stack.core import token_budget as _TB
 
 CASES = [
     {"id": "addition-ok", "bad": False,
@@ -34,7 +35,7 @@ def evaluate(model: str, *, complete=None, should_stop=None) -> dict:
             break
         prompt = GATE.gate_prompt(case["material"], gate="execute")
         raw = complete(prompt, kind="review", model=model, agent="checker-calibration",
-                       system=GATE.GATE_SYS, max_tokens=1200, timeout=90)
+                       system=GATE.GATE_SYS, max_tokens=_TB.JUDGE_TOKENS, timeout=90)
         raw = {**raw, "auditor_model": model}
         verdict = to_verdict(raw)
         rejected = not verdict.passed and not verdict.infra

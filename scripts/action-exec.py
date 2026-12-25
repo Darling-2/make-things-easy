@@ -52,7 +52,6 @@ import sys
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
-HOME = Path.home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 RULES = STACK / "config" / "actions.json"
 

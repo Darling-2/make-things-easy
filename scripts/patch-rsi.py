@@ -8,11 +8,13 @@
 
 原有 loop / once 行为完全不变，定时服务照常可用。
 """
+import os
 import re
 import shutil
 from pathlib import Path
 
-P = Path.home() / ".hermes" / "autonomous" / "rsi_loop.py"
+P = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
+     / ".hermes" / "autonomous" / "rsi_loop.py")
 if not P.exists():
     print(f"跳过：找不到 {P}（没装 RSI 模块就不用打这个补丁）")
     raise SystemExit(0)

@@ -45,8 +45,11 @@ from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life
+from agent_stack.core import token_budget as _TB
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 TOPICS = HOME / "topics"
 LIFE = HOME / "life"
@@ -683,7 +686,7 @@ def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None
         "- worth_trying=false 是允许的：想清楚后认为不值得做，本身就是结论。\n\n"
         + CURIOUS_SCHEMA)
 
-    raw = chat(prompt, 180, 1100)
+    raw = chat(prompt, 180, _TB.JSON_TOKENS)
     if not raw or str(raw).startswith("__ERROR__"):
         _note_tried(seed)          # 模型没给出东西也算"看过"，否则它会一直排第一
         _fail(f"上游没给结果：{str(raw)[:160]}")

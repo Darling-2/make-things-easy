@@ -46,18 +46,37 @@
 网络：`allow_network=False` 时优先 `--unshare-net`；netns 不可用时
 **不静默开网**——返回 note 明示"警告：网络未隔离"，且
 `AGENT_STACK_REQUIRE_NETNS=1` 时直接拒绝（raise SandboxUnavailable）。
+`allow_network=True` 时与宿主共用 netns，bwrap 本身做不了 IP 过滤：
+回环（dashboard/gateway）与私网默认可达。egress 收口只有 env 层
+代理闸：运维设 `AGENT_STACK_EGRESS_PROXY` 后沙箱强制
+http(s)_proxy/all_proxy 指向它且 `NO_PROXY` 清空（回环也走代理，
+由代理拒私网）；`AGENT_STACK_REQUIRE_EGRESS_GUARD=1` 时没设代理
+直接拒绝联网会话。**诚实边界**：env 代理只约束守规矩的工具，
+直连 socket 不受约束——真 IP 过滤需要 pasta/slirp 类用户态网络
+或宿主防火墙，本机两者皆无，不假装封了。
 
 没装 bwrap 时降级为"只做词表拦截"，并在返回值里明确标注——不静默降级。
+
+env 同样是边界：所有 wrap_* 拼 bwrap argv 时一律 `--clearenv`，
+只带安全白名单（PATH 清洗后/LANG/TZ/TERM/SHELL 等）+ 调用方经
+`env=` 显式声明的变量（如模型出口密钥）。宿主 env 里的其它密钥
+（DASH_TOKEN、云厂商 key……）不进沙箱——文件系统最小可见不能被
+env 通道绕过。降级裸跑（enabled=False/无 bwrap）返回 inner argv，
+env 由调用方 Popen 决定，note 明示未隔离。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
 from pathlib import Path
+
+from agent_stack.runtime import paths as PATHS
+from agent_stack.runtime.paths import home as _home
 
 BWRAP = shutil.which("bwrap")
 
@@ -69,6 +88,14 @@ SANDBOXED_ENV = "AGENT_STACK_SANDBOXED"
 #: =1 时 netns 不可用且 allow_network=False 直接拒绝执行（fail-closed），
 #: 而不是带警告降级。给"宁可不跑也不能联网"的部署用。
 REQUIRE_NETNS_ENV = "AGENT_STACK_REQUIRE_NETNS"
+
+#: egress 代理闸：联网会话强制走的代理（http/https/socks5 URL）。
+#: 代理本身负责拒绝回环/私网目标；沙箱只负责把 env 钉死且清空
+#: NO_PROXY，不让会话声明绕过。直连 socket 不受 env 约束（见模块头）。
+EGRESS_PROXY_ENV = "AGENT_STACK_EGRESS_PROXY"
+#: =1 时联网会话没设 EGRESS_PROXY 直接拒绝（fail-closed）。
+REQUIRE_EGRESS_GUARD_ENV = "AGENT_STACK_REQUIRE_EGRESS_GUARD"
+_EGRESS_PROXY_OK = re.compile(r"^(?:https?|socks5h?)://[^\s/]+(?::\d+)?/?$")
 
 #: 最小可见沙箱里的 HOME：tmpfs /tmp 下的空目录，宿主 HOME 不可见。
 SANDBOX_HOME = "/tmp/home"
@@ -96,6 +123,264 @@ _SYSTEM_RO_PATHS = (
 
 class SandboxUnavailable(RuntimeError):
     """Required OS isolation is unavailable; callers must not run unsandboxed."""
+
+
+#: 沙箱默认带入的非密钥环境变量（从宿主 env 取值）。不在此表、且
+#: 调用方没经 env= 显式声明的变量一律不进沙箱。
+_SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+                  "SHELL")
+_ENV_KEY_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _clean_path(value: str) -> str:
+    """PATH 清洗：只留绝对条目，去空/相对/"."（防 cwd 同名文件劫持）。"""
+    seen: list[str] = []
+    for entry in (value or "").split(os.pathsep):
+        entry = entry.strip()
+        if entry.startswith("/") and entry not in seen:
+            seen.append(entry)
+    return os.pathsep.join(seen) or "/usr/local/bin:/usr/bin:/bin"
+
+
+def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
+    """bwrap env 参数：--clearenv + 安全白名单 + 调用方显式声明。
+
+    `home` 由沙箱语义决定（strict/overlay 保留宿主 HOME、非 strict
+    /tmp/home），显式 env 里的 HOME/SANDBOXED_ENV 不得覆盖。
+    显式变量名非法直接报错（fail-closed，不拼半条 argv）。
+    """
+    declared: dict[str, str] = {}
+    for key, value in (env or {}).items():
+        key = str(key)
+        if not _ENV_KEY_OK.match(key):
+            raise ValueError(f"沙箱 env 变量名非法：{key!r}")
+        if key in ("HOME", SANDBOXED_ENV):
+            continue
+        declared[key] = str(value)
+    out = ["--clearenv",
+           "--setenv", SANDBOXED_ENV, "1",
+           "--setenv", "HOME", home]
+    for key in _SAFE_ENV_KEYS:
+        value = declared.pop(key, None)
+        if value is None:
+            value = os.environ.get(key) or ""
+        if not value:
+            continue
+        if key == "PATH":
+            value = _clean_path(value)
+        out += ["--setenv", key, value]
+    if not any(out[i] == "PATH" for i in range(len(out))):
+        out += ["--setenv", "PATH", _clean_path("")]
+    for key in sorted(declared):
+        value = declared[key]
+        out += ["--setenv", key, value]
+    return out
+
+
+
+#: pydeps 隔离目录的环境指针。只由沙箱层 setenv 写入（后写覆盖
+#: 调用方 env 声明），bootstrap 据此把隔离目录插到 stdlib 之后。
+PYDEPS_ENV = "AGENT_STACK_PYDEPS"
+_PYDEPS_BOOTSTRAP = "\n".join([
+    "# Control-plane pydeps bootstrap (mounted read-only).",
+    "# PYTHONPATH entries always precede the standard library, so a",
+    "# writable package dir there lets a planted json.py shadow stdlib.",
+    "# This sitecustomize inserts per-topic pydeps after stdlib entries:",
+    "# workspace/PYTHONPATH and stdlib win; pydeps only supplies the rest.",
+    "import os",
+    "import sys",
+    "import sysconfig",
+    "",
+    "_pydeps = os.environ.get('AGENT_STACK_PYDEPS') or ''",
+    "if _pydeps and _pydeps not in sys.path:",
+    "    _stdlib = set()",
+    "    for _key in ('stdlib', 'platstdlib'):",
+    "        try:",
+    "            _stdlib.add(os.path.realpath(sysconfig.get_path(_key)))",
+    "        except Exception:",
+    "            pass",
+    "    _idx = 0",
+    "    for _i, _entry in enumerate(sys.path):",
+    "        try:",
+    "            _real = os.path.realpath(_entry or os.getcwd())",
+    "        except Exception:",
+    "            continue",
+    "        if _real in _stdlib or any(",
+    "                _real.startswith(_root + os.sep) for _root in _stdlib):",
+    "            _idx = _i + 1",
+    "    sys.path.insert(_idx, _pydeps)",
+    "",
+])
+
+
+def _pydeps_root() -> Path:
+    return PATHS.life_dir() / "pydeps"
+
+
+def _pydeps_identity(wd: Path, pydeps_key: str = "") -> tuple[str, str]:
+    """(类别, 隔离键)：显式 topic 优先，其次 wd 里的 topics/<name>。
+
+    键只进哈希/清洗后的目录名，调用方给什么都不能路径穿越到别的
+    topic 的目录。没有 topic 身份时按 canonical wd 哈希隔离——
+    不同 workspace 互不可见，同一 workspace 的 verify/实现者共享。
+    """
+    key = str(pydeps_key or "").strip()
+    if key:
+        return "by-topic", f"topic:{key}"
+    resolved = Path(wd).expanduser().resolve()
+    parts = resolved.parts
+    for i, part in enumerate(parts[:-1]):
+        if part == "topics" and parts[i + 1]:
+            return "by-topic", f"topic:{parts[i + 1]}"
+    return "by-workspace", f"wd:{resolved}"
+
+
+def pydeps_dir(wd: Path, pydeps_key: str = "") -> Path:
+    """本 topic/workspace 专属的 pydeps 目录（不创建）。
+
+    旧共享 ``~/life/pydeps`` 本身不再挂入沙箱：任一 topic 在里面
+    放一个 ``json.py``，之后所有 topic 的 verify/agent 都会先
+    import 到投毒版。旧包不迁移、不只读兼容挂载——兼容挂载等于
+    继续跨 topic 读投毒面；需要时在隔离目录里重装（pip 习惯不变，
+    PIP_TARGET 自动指向隔离目录）。
+    """
+    category, identity = _pydeps_identity(Path(wd), pydeps_key)
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", identity.split(":", 1)[-1])
+    slug = slug.strip(".-")[:40] or "workspace"
+    return _pydeps_root() / category / f"{slug}-{digest}"
+
+
+def _pydeps_bootstrap_dir() -> Path | None:
+    """只读 bootstrap 目录（sitecustomize.py），控制面生成并校验内容。
+
+    内容被改过就重写；建不出来返回 None，调用方不挂 pydeps 也不
+    把它塞回 PYTHONPATH 前段（宁可包不可见，不可遮蔽 stdlib）。
+    """
+    root = _pydeps_root() / ".bootstrap"
+    target = root / "sitecustomize.py"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            current = target.read_text(encoding="utf-8")
+        except OSError:
+            current = ""
+        if current != _PYDEPS_BOOTSTRAP:
+            tmp = root / f".sitecustomize.{os.getpid()}.tmp"
+            tmp.write_text(_PYDEPS_BOOTSTRAP, encoding="utf-8")
+            os.replace(tmp, target)
+    except OSError:  # noqa: swallow（bootstrap 建不出来就不挂 pydeps）
+        return None
+    return root
+
+
+def _prepare_pydeps(wd: Path, pydeps_key: str = "", *,
+                    create: bool) -> tuple[Path, Path] | None:
+    """(隔离 pydeps, bootstrap)；create=False 且目录不存在时返回 None。"""
+    bootstrap = _pydeps_bootstrap_dir()
+    if bootstrap is None:
+        return None
+    pydeps = pydeps_dir(Path(wd), pydeps_key)
+    if create:
+        try:
+            pydeps.mkdir(parents=True, exist_ok=True)
+        except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了）
+            return None
+    elif not pydeps.is_dir():
+        return None
+    return pydeps, bootstrap
+
+
+def _pydeps_env_args(pydeps: Path, bootstrap: Path, wd: Path,
+                     existing_pythonpath: str = "",
+                     visible_roots: tuple[Path, ...] = (),
+                     writable: bool = False) -> list[str]:
+    """pydeps env：bootstrap > wd > 可见 PYTHONPATH；pydeps 本身不进
+    PYTHONPATH（bootstrap 把它插到 stdlib 之后）。"""
+    roots = [str(wd), str(bootstrap), *_SYSTEM_RO_PATHS,
+             *(str(p) for p in visible_roots)]
+    keep: list[str] = []
+    for entry in (existing_pythonpath or "").split(os.pathsep):
+        if not entry or entry in (str(pydeps), str(bootstrap), str(wd)):
+            continue
+        if entry.startswith("/") and not any(
+                entry == r or entry.startswith(r.rstrip("/") + "/")
+                for r in roots):
+            continue
+        if entry not in keep:
+            keep.append(entry)
+    pythonpath = os.pathsep.join([str(bootstrap), str(wd), *keep])
+    out = ["--setenv", "PYTHONPATH", pythonpath,
+           "--setenv", PYDEPS_ENV, str(pydeps),
+           "--setenv", "PIP_NO_CACHE_DIR", "1",
+           "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1"]
+    if writable:
+        out += ["--setenv", "PIP_TARGET", str(pydeps)]
+    return out
+
+def _home_roots() -> tuple[Path, ...]:
+    """宿主 HOME 的几种口径（env HOME / Path.home / AGENT_STACK_HOME）。"""
+    roots: list[Path] = []
+    for raw in (os.environ.get("HOME"), os.environ.get("AGENT_STACK_HOME")):
+        if raw:
+            p = Path(raw).expanduser()
+            try:
+                p = p.resolve()
+            except OSError:  # noqa: swallow（解析失败按字面比对）
+                pass
+            if p not in roots:
+                roots.append(p)
+    try:
+        p = Path.home().resolve()
+    except (OSError, RuntimeError):  # noqa: swallow（无 HOME 时只用 env 口径）
+        p = None
+    if p is not None and p not in roots:
+        roots.append(p)
+    return tuple(roots)
+
+
+#: 命名挂载永不接受的系统根（精确命中；其子路径如 /etc/ssl 仍可点名）。
+_SYSTEM_SENSITIVE_ROOTS = ("/", "/etc", "/root", "/home", "/proc",
+                           "/sys", "/dev")
+#: 路径任一段命中即敏感分区（.ssh 本身及其内部都拒绝）。
+_SENSITIVE_COMPONENTS = {".ssh", ".gnupg", ".aws", ".kube"}
+
+
+def _path_reject_reason(resolved: Path, *, secret_files: bool = False,
+                        ) -> str | None:
+    """resolve 后的命名路径是否拆最小可见；None=可挂。
+
+    拒绝：宿主根/系统敏感根、宿主 HOME 本身（HOME 下子树如
+    ~/.hermes、profile、仓库仍可点名）、密钥分区本身及其内部
+    （config/private、.ssh/.gnupg/.aws/.kube、config.private_dir）。
+    `secret_files=True`（overlay 直接点名）额外拒绝 .env 类文件本身；
+    wrap_quad 的 profile 只读文件含 .env 是既有设计，不在此拦。
+    仓库树内含 config/private 不拒绝——那是 overlay+hide 的职责，
+    拒绝祖先会把合法仓库挂载一并打死。
+    """
+    s = str(resolved)
+    if s in _SYSTEM_SENSITIVE_ROOTS:
+        return "根目录被拒绝" if s == "/" else f"系统敏感根被拒绝（{s}）"
+    if resolved in _home_roots():
+        return "宿主 HOME 本身被拒绝"
+    parts = resolved.parts
+    if any(part in _SENSITIVE_COMPONENTS for part in parts):
+        return "密钥分区被拒绝"
+    if any(parts[i:i + 2] == ("config", "private")
+           for i in range(len(parts) - 1)):
+        return "密钥分区被拒绝（config/private）"
+    try:
+        from .. import config as _config
+        private = _config.private_dir().expanduser().resolve()
+    except Exception:  # noqa: swallow（配置读不到时上面模式仍拦 config/private）
+        private = None
+    if private is not None and (resolved == private
+                                or private in resolved.parents):
+        return "密钥分区被拒绝（private_dir）"
+    if secret_files and resolved.name in (".env", "stack.env",
+                                          "secrets.env"):
+        return "密钥文件被拒绝"
+    return None
 
 # 这些词出现在验证命令里就判不通过。
 # 覆盖三类：提权（sudo/su/doas/pkexec）、越界（docker/systemctl/mount/
@@ -235,9 +520,46 @@ def _network_args(allow_network: bool, *, nested: bool = False,
     return [], warn
 
 
+def _egress_env_args(allow_network: bool) -> tuple[list[str], str]:
+    """联网会话的 egress 代理闸 env 参数 + 警告。
+
+    设了 EGRESS_PROXY：强制大小写 http_proxy/https_proxy/all_proxy
+    指向它（后写 setenv 覆盖 env 声明里的代理变量），NO_PROXY/no_proxy
+    清空——回环/私网也走代理，由代理拒绝，不留直连豁免名单。
+    没设：REQUIRE_EGRESS_GUARD=1 时拒绝；否则警告进 note 明示
+    回环/私网可达，不静默。代理 URL 形状非法直接报错（配置错误
+    fail-closed，不拼半条闸）。allow_network=False 时 netns 已断网，
+    不需要闸。
+    """
+    if not allow_network:
+        return [], ""
+    proxy = (os.environ.get(EGRESS_PROXY_ENV) or "").strip()
+    if not proxy:
+        if os.environ.get(REQUIRE_EGRESS_GUARD_ENV) == "1":
+            raise SandboxUnavailable(
+                f"egress 代理闸未配置：联网会话要求 {EGRESS_PROXY_ENV}"
+                f"（{REQUIRE_EGRESS_GUARD_ENV}=1 拒绝执行）")
+        return [], (f"egress 未设代理闸：回环/私网可达"
+                    f"（设 {EGRESS_PROXY_ENV} 收口）")
+    if not _EGRESS_PROXY_OK.match(proxy):
+        raise SandboxUnavailable(
+            f"{EGRESS_PROXY_ENV} 形状非法（须 http/https/socks5 URL）："
+            f"{proxy!r}")
+    out: list[str] = []
+    for key in ("http_proxy", "https_proxy", "all_proxy",
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        out += ["--setenv", key, proxy]
+    out += ["--setenv", "NO_PROXY", "", "--setenv", "no_proxy", ""]
+    return out, ""
+
+
 def _note(base: str, warn: str) -> str:
     """降级警告拼进 note，但保留 base 前缀（调用方按前缀判隔离状态）。"""
     return f"{base}（{warn}）" if warn else base
+
+
+def _join_warn(*warns: str) -> str:
+    return "；".join(w for w in warns if w)
 
 
 def _minimal_system_args() -> list[str]:
@@ -252,9 +574,13 @@ def _minimal_system_args() -> list[str]:
     # verify 命令常以 sys.executable 调用，不挂则 127。只读挂前缀本身，
     # 不放开 /opt 全盘。
     import sys as _sys
-    _prefix = str(Path(_sys.prefix).resolve())
+    _prefix_path = Path(_sys.prefix).resolve()
+    _prefix = str(_prefix_path)
+    # 前缀恰为宿主 HOME/根（venv 建在 HOME 本身）时不挂——那等于
+    # 把整个 HOME 只读放进最小可见；解释器起不来是显式失败，好过泄漏。
     if _prefix not in _SYSTEM_RO_PATHS and not any(
-            _prefix.startswith(sp + "/") for sp in _SYSTEM_RO_PATHS):
+            _prefix.startswith(sp + "/") for sp in _SYSTEM_RO_PATHS) \
+            and _path_reject_reason(_prefix_path) is None:
         out += ["--ro-bind-try", _prefix, _prefix]
     out += [
         "--dev", "/dev", "--proc", "/proc",
@@ -267,15 +593,22 @@ def _minimal_system_args() -> list[str]:
     return out
 
 
-def _reject_root_path(path: Path, what: str) -> None:
-    """最小可见路径里显式挂 `/` 等于把默认拒绝整个拆掉——拒绝而非照办。"""
+def _reject_root_path(path: Path, what: str) -> Path:
+    """命名路径硬边界：resolve 后拒绝根/HOME 本身/密钥分区。
+
+    symlink 指向 `/`、HOME 或密钥分区与直接点名同罪——字面检查
+    挡不住 symlink，判定必须在 canonicalize 之后。返回 resolved，
+    调用方挂载 src 用它、dst 保持原路径。
+    """
     try:
         resolved = Path(path).expanduser().resolve()
     except OSError:  # noqa: swallow（解析失败按字面判断，下面仍能拦住 "/"）
-        resolved = Path(path)
-    if str(resolved) == "/":
+        resolved = Path(path).expanduser()
+    reason = _path_reject_reason(resolved)
+    if reason is not None:
         raise SandboxUnavailable(
-            f"沙箱最小可见拒绝把宿主根目录挂入沙箱（{what}={path}）")
+            f"沙箱最小可见拒绝挂入{reason}（{what}={path}）")
+    return resolved
 
 
 def emit_degraded(event: str, reasons: list[str], *, fallback: str) -> None:
@@ -340,7 +673,8 @@ def _overlay_ok() -> bool:
 
 def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
          read_only_paths: tuple[Path, ...] = (),
-         allow_network: bool = False) -> tuple[list[str], str]:
+         allow_network: bool = False,
+         pydeps_key: str = "") -> tuple[list[str], str]:
     """把一条 shell 命令包成 bwrap argv。
 
     返回 (argv, 说明)。说明用于日志：沙箱生效 / 未装 bwrap 已降级。
@@ -348,12 +682,13 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
       - pipeline 的 worktree 要给测试写临时文件 → 可写
       - life 在仓库根跑验证 → 只读（避免模型借验证之名改仓库）
 
-    **`~/life/pydeps` 是一个额外的可写点**（只在 writable_wd=True 时）：
-    用户要求"自主 pip 安装"的权限。pip 装包不需要 root，所以它不是权限问题
-    而是沙箱问题——宿主 `~` 不进最小可见沙箱，pip 连 target 都建不出来。
-    给它一个专用目录，好处是**完全可逆**（rm -rf 就退回去了），
-    也不会污染系统 python。验证命令那条路径（writable_wd=False）只能读不能装，
-    避免"用验证之名顺手改环境"。
+    **隔离 pydeps 是一个额外的可写点**（只在 writable_wd=True 时）：
+    用户要求"自主 pip 安装"的权限。目录按 topic（`pydeps_key` 或
+    wd 里的 ``topics/<name>``）/workspace 派生，旧共享
+    ``~/life/pydeps`` 不再挂入——跨 topic 投毒面直接切断，旧包需
+    在隔离目录重装。pydeps 不进 PYTHONPATH 前段：只读 bootstrap
+    的 sitecustomize 把它插到 stdlib 之后，投毒 ``json.py`` 遮蔽
+    不了 stdlib。验证路径（writable_wd=False）只能读不能装。
 
     最小可见的代价（显式取舍）：宿主工具链里不在 /usr 等系统路径、
     也不在 wd/pydeps/read_only_paths 里的东西（~/.local/bin、/opt、
@@ -385,28 +720,26 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
         # 包一层 fail-closed（B4-r2c：沙箱豁免不能凭环境变量自证）。
 
     _reject_root_path(Path(wd), "wd")
-    for path in read_only_paths:
-        _reject_root_path(Path(path), "read_only_paths")
+    read_only_resolved = [
+        (Path(path).expanduser(), _reject_root_path(Path(path),
+                                                    "read_only_paths"))
+        for path in read_only_paths]
     # 验证/假设命令默认无网络：验收只该检查产物，不该外联、
     # 下载或把工作区内容发出去。确需网络的调用方显式 opt-in。
     net_args, net_warn = _network_args(allow_network)
+    egress_args, egress_warn = _egress_env_args(allow_network)
 
-    pydeps = Path.home() / "life" / "pydeps"
-    try:
-        pydeps.mkdir(parents=True, exist_ok=True)
-    except OSError:  # noqa: swallow（建不出来就不挂，pip 自然装不了，不是致命错）
-        pydeps = None
+    # 隔离 pydeps（按 topic/workspace 分目录，见 _prepare_pydeps）：
+    # 旧共享 ~/life/pydeps 不再挂入，跨 topic 投毒面切断。整合线
+    # 「共享缓存免重装」的便利让位于安全隔离（fail-closed 优先）。
+    prepared = _prepare_pydeps(Path(wd), pydeps_key, create=True)
 
-    argv = [BWRAP, "--clearenv", *_minimal_system_args(),
+    # env 契约：--clearenv + 安全白名单（PATH 已清洗）；宿主 HOME
+    # 不可见，HOME 指向 tmpfs 里的空目录，工具写 ~/.cache 落 tmpfs。
+    argv = [BWRAP, *_env_args(None, home=SANDBOX_HOME), *egress_args,
+            *_minimal_system_args(),
             "--unshare-pid", "--new-session", "--die-with-parent",
-            "--setenv", SANDBOXED_ENV, "1",
-            # 宿主 HOME 不可见，HOME 指向 tmpfs 里的空目录：
-            # 工具写 ~/.cache 之类落到 tmpfs，不报错也不碰宿主。
-            "--setenv", "HOME", SANDBOX_HOME,
             "--chdir", str(wd), *net_args]
-    for key in ("PATH", "LANG", "LC_ALL", "TERM", "TZ"):
-        if os.environ.get(key):
-            argv += ["--setenv", key, os.environ[key]]
     if writable_wd:
         argv += ["--bind", str(wd), str(wd)]
         git_dir = Path(wd) / ".git"
@@ -415,40 +748,25 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
             argv += ["--ro-bind", str(git_dir), str(git_dir)]
     else:
         argv += ["--ro-bind", str(wd), str(wd)]
-    if pydeps is not None:
-        # 先只读挂上（让验证命令也能 import 已装的包），
-        # 实现者那条路径再覆盖成可写。bwrap 是"后挂的覆盖先挂的"。
-        argv += ["--ro-bind-try", str(pydeps), str(pydeps)]
+    if prepared is not None:
+        pydeps, bootstrap = prepared
+        # bootstrap 只读；隔离 pydeps 先只读、实现者路径再覆盖可写。
+        argv += ["--ro-bind", str(bootstrap), str(bootstrap),
+                 "--ro-bind-try", str(pydeps), str(pydeps)]
         if writable_wd:
             argv += ["--bind", str(pydeps), str(pydeps)]
-        _pp = str(pydeps)
-        # 宿主 PYTHONPATH 只保留沙箱里真可见的条目（相对路径按 wd 解析、
-        # 空条目=cwd、以及 wd/pydeps/read_only/系统路径之下的绝对路径）；
-        # 指向宿主其它位置的条目在最小可见下本就不存在，留着只会误导
-        # import 失败的排查。
-        _roots = [str(wd), _pp, *_SYSTEM_RO_PATHS,
-                  *(str(p) for p in read_only_paths)]
-        _old = os.environ.get("PYTHONPATH") or ""
-        _keep = [e for e in (_old.split(":") if _old else [])
-                 if not e.startswith("/")
-                 or any(e == r or e.startswith(r.rstrip("/") + "/")
-                        for r in _roots)]
-        argv += [
-            "--setenv", "PYTHONPATH",
-            ":".join([_pp, *(e for e in _keep if e != _pp)]),
-            # PIP_TARGET 让 `pip install x` 直接落到 pydeps，不用记 --target；
-            # 关掉缓存和版本检查，否则会去写只读的 ~/.cache 而报错。
-            "--setenv", "PIP_TARGET", _pp,
-            "--setenv", "PIP_NO_CACHE_DIR", "1",
-            "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
-        ]
-    for path in read_only_paths:
-        argv += ["--ro-bind", str(path), str(path)]
+        argv += _pydeps_env_args(
+            pydeps, bootstrap, Path(wd),
+            os.environ.get("PYTHONPATH") or "",
+            visible_roots=tuple(Path(p) for p in read_only_paths),
+            writable=writable_wd)
+    for dst, src in read_only_resolved:
+        argv += ["--ro-bind", str(src), str(dst)]
     # 最小可见下密钥路径根本不存在，无需 mask 打补丁。
     # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载
     # （wd、/tmp）不受影响。
     argv += ["--remount-ro", "/", "/bin/sh", "-c", cmd]
-    return argv, _note("bwrap 已隔离", net_warn)
+    return argv, _note("bwrap 已隔离", _join_warn(net_warn, egress_warn))
 
 
 _USERNS_OK: bool | None = None
@@ -484,8 +802,8 @@ def _covered_by_system_ro(path: str) -> bool:
                for sp in _SYSTEM_RO_PATHS)
 
 
-def _closure_dirs(exe: Path) -> list[Path]:
-    """一个可执行文件的工具链闭包目录（只读挂载候选）。
+def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
+    """一个可执行文件的工具链闭包目录（只读挂载候选，(dst, src) 对）。
 
     - 二进制所在目录（按调用路径与符号链接目标各一份：`~/.local/bin/
       hermes` → 真身在别处时两边都要在，链接才解析得了）；
@@ -495,16 +813,24 @@ def _closure_dirs(exe: Path) -> list[Path]:
       时补挂 lib；
     - shebang 解释器目录：脚本首行 `#!/path/to/interp`（`/usr/bin/env`
       形式靠 PATH 里的系统路径，不额外挂）。
-    系统必需路径已覆盖的目录不重复挂；根目录永不挂。
+    系统必需路径已覆盖的目录不重复挂；根目录、宿主 HOME 本身、
+    密钥分区永不挂（agent 直接放在 ~/ 下时只挂其真身所在子目录，
+    不把整个 HOME 只读放进来）。src 为 resolve 后路径，dst 保持
+    调用路径形状，符号链接在沙箱内仍解析得通。
     """
-    out: list[Path] = []
+    out: list[tuple[Path, Path]] = []
 
     def _add(p: Path) -> None:
-        s = str(p)
-        if s == "/" or _covered_by_system_ro(s):
+        try:
+            src = p.expanduser().resolve()
+        except OSError:  # noqa: swallow（解析失败按字面判定）
+            src = p
+        if _covered_by_system_ro(str(src)) \
+                or _path_reject_reason(src) is not None:
             return
-        if p not in out:
-            out.append(p)
+        pair = (p, src)
+        if pair not in out and all(dst != p for dst, _ in out):
+            out.append(pair)
 
     candidates = [exe]
     try:
@@ -535,7 +861,7 @@ def _closure_dirs(exe: Path) -> list[Path]:
 
 
 def _toolchain_closure(argv: list[str], wd: Path,
-                       ) -> tuple[list[Path], list[str]]:
+                       ) -> tuple[list[tuple[Path, Path]], list[str]]:
     """strict 路径的工具链闭包 + 降级警告。
 
     闭包 = argv[0] 的二进制目录闭包（见 `_closure_dirs`）+
@@ -545,7 +871,7 @@ def _toolchain_closure(argv: list[str], wd: Path,
     的，绝不静默回退全盘只读。
     """
     warnings: list[str] = []
-    paths: list[Path] = []
+    paths: list[tuple[Path, Path]] = []
     raw0 = str(argv[0]) if argv else ""
     exe: Path | None = None
     if "/" in raw0:
@@ -564,25 +890,39 @@ def _toolchain_closure(argv: list[str], wd: Path,
             warnings.append(
                 f"agent 可执行文件不在 PATH：{raw0}，未挂其工具链目录")
     if exe is not None:
-        paths += _closure_dirs(exe)
+        closure = _closure_dirs(exe)
+        if not closure and not _covered_by_system_ro(
+                str(exe.parent)):
+            # 闭包为空且不在系统路径：多半是 agent 直接放在 HOME
+            # 本身/敏感根下被硬边界挡下——明示降级，不静默裸奔。
+            warnings.append(
+                f"agent 工具链目录被沙箱硬边界拒绝，未挂载：{exe.parent}")
+        paths += closure
     for entry in (os.environ.get(TOOLCHAIN_RO_ENV) or "").split(os.pathsep):
         entry = entry.strip()
         if not entry:
             continue
         p = Path(entry).expanduser()
-        if str(p) == "/":
-            warnings.append(f"{TOOLCHAIN_RO_ENV} 点名根目录被拒绝：{entry}")
-        elif not p.exists():
+        if not p.exists():
             warnings.append(f"{TOOLCHAIN_RO_ENV} 点名路径不存在：{entry}")
-        elif not _covered_by_system_ro(str(p)):
-            paths.append(p)
-    # 去重 + 被已挂目录覆盖的不重复挂（后挂覆盖先挂，同内容无意义）。
-    deduped: list[Path] = []
-    for p in paths:
-        s = str(p)
-        if any(s == str(q) or s.startswith(str(q) + "/") for q in deduped):
             continue
-        deduped.append(p)
+        try:
+            src = p.resolve()
+        except OSError:  # noqa: swallow（解析失败按字面判定）
+            src = p
+        reason = _path_reject_reason(src)
+        if reason is not None:
+            warnings.append(f"{TOOLCHAIN_RO_ENV} 点名{reason}：{entry}")
+        elif not _covered_by_system_ro(str(src)):
+            paths.append((p, src))
+    # 去重 + 被已挂目录覆盖的不重复挂（后挂覆盖先挂，同内容无意义）。
+    deduped: list[tuple[Path, Path]] = []
+    for dst, src in paths:
+        s = str(dst)
+        if any(s == str(q) or s.startswith(str(q) + "/")
+               for q, _ in deduped):
+            continue
+        deduped.append((dst, src))
     return deduped, warnings
 
 
@@ -601,6 +941,9 @@ def wrap_overlay_session(
         env: dict[str, str] | None = None,
         enabled: bool = True,
         allow_network: bool = True,
+        pydeps: bool = False,
+        pydeps_key: str = "",
+        writable_pydeps: bool = True,
         label: str = "overlay") -> tuple[list[str], str]:
     """overlay agent 会话的默认拒绝最小可见包装（life/manager/topic）。
 
@@ -632,6 +975,20 @@ def wrap_overlay_session(
     为根目录、overlay 不受支持时跳过/收紧该项，note 明示降级 +
     同一事件，仍保持最小可见。返回 `(argv, note)`，调用方把含
     「降级/未隔离」的 note 打给人看。
+
+    env 是显式声明清单（模型出口密钥等），不是全量继承的叠加：
+    argv 带 `--clearenv` + 安全白名单 + env 声明项，宿主其它密钥
+    不进会话。命名路径先 resolve 再判定：symlink 指向根/HOME
+    本身/密钥分区与直接点名同罪拒绝；writable_paths 拒绝 symlink
+    本身。挂载 src=resolved、dst=原路径，profile 路径解析不变。
+
+    `pydeps=True` 时挂本 topic/session 专属隔离 pydeps（口径同
+    `wrap`/`wrap_argv`：`pydeps_key` 或 wd 里的 topics/<name> 派生，
+    旧共享 `~/life/pydeps` 本身永不挂入，bootstrap 把隔离目录插到
+    stdlib 之后，PIP_TARGET 指向隔离目录）——overlay 会话不再是
+    跨 topic 投毒的最后一面。建不出来明确降级留痕，不回退共享目录。
+    联网会话的 egress 代理闸同 `_egress_env_args`（env 层，诚实边界
+    见模块头）。
     """
     if not argv:
         raise ValueError("argv 不能为空")
@@ -649,70 +1006,131 @@ def wrap_overlay_session(
         return inner, _note("已在沙箱内（外层已隔离），不重复套娃", net_warn)
     _reject_root_path(wd, "wd")
     net_args, net_warn = _network_args(allow_network)
+    egress_args, egress_warn = _egress_env_args(allow_network)
 
     warnings: list[str] = []
     closure, closure_warnings = _toolchain_closure(inner, wd)
     warnings += closure_warnings
 
-    def _named(paths: tuple[Path, ...], what: str) -> list[Path]:
-        out: list[Path] = []
+    def _named(paths: tuple[Path, ...], what: str, *,
+               writable: bool = False) -> list[tuple[Path, Path]]:
+        """命名路径 canonicalize + 硬边界判定，返回 (dst, src) 对。"""
+        out: list[tuple[Path, Path]] = []
         for raw in paths:
             p = Path(raw).expanduser()
-            if str(p) == "/":
-                warnings.append(f"{what} 点名根目录被拒绝：{raw}")
-            elif not p.exists():
+            if not p.is_absolute():
+                p = (wd / p)
+            if writable and p.is_symlink():
+                # 可写 symlink = 写入落点由链接目标决定，点名者
+                # 看到的路径与真实落点不一致——拒绝，不跟随。
+                warnings.append(
+                    f"{what} 可写路径是符号链接被拒绝：{raw}")
+                continue
+            if not p.exists():
                 warnings.append(f"{what} 路径不存在，未挂载：{p}")
-            elif p not in out:
-                out.append(p)
+                continue
+            try:
+                src = p.resolve()
+            except OSError:  # noqa: swallow（解析失败按字面判定）
+                src = p
+            reason = _path_reject_reason(src, secret_files=True)
+            if reason is not None:
+                warnings.append(f"{what} 点名{reason}：{raw}")
+                continue
+            if all(dst != p for dst, _ in out):
+                out.append((p, src))
         return out
 
     overlays = _named(overlay_paths, "overlay_paths")
     read_only = _named(read_only_paths, "read_only_paths")
-    writable = _named(writable_paths, "writable_paths")
+    writable = _named(writable_paths, "writable_paths", writable=True)
     overlay_supported = _overlay_ok()
     if overlays and not overlay_supported:
         warnings.append(
             "本机 bwrap 不支持 overlay，overlay 树降级为只读绑定："
-            + "、".join(str(p) for p in overlays))
+            + "、".join(str(dst) for dst, _ in overlays))
 
-    out = [BWRAP, *_minimal_system_args(),
-           "--unshare-pid", "--new-session", "--die-with-parent",
-           "--setenv", SANDBOXED_ENV, "1",
-           "--chdir", str(wd)]
+    prepared = (_prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
+                if pydeps else None)
+    if pydeps and prepared is None:
+        warnings.append("隔离 pydeps 建不出来，未挂载"
+                        "（不回退旧共享 ~/life/pydeps）")
     home = os.environ.get("HOME") or ""
+    out = [BWRAP,
+           *_env_args(env, home=home if home and home != "/"
+                      else SANDBOX_HOME),
+           *egress_args,
+           *_minimal_system_args(),
+           "--unshare-pid", "--new-session", "--die-with-parent",
+           "--chdir", str(wd)]
     if home and home != "/":
         # HOME 目录节点要在沙箱里存在（点名子树挂在它下面）；
         # 节点是空的，宿主 HOME 内容不因此可见。
         out += ["--dir", home]
     out += net_args
     mounted: list[Path] = [Path(p) for p in _SYSTEM_RO_PATHS]
-    for path in closure:
-        out += ["--ro-bind", str(path), str(path)]
-        mounted.append(path)
-    for path in overlays:
+    mounted_src: list[Path] = list(mounted)
+    for dst, src in closure:
+        out += ["--ro-bind", str(src), str(dst)]
+        mounted.append(dst)
+        mounted_src.append(src)
+    for dst, src in overlays:
         if overlay_supported:
-            out += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
+            out += ["--overlay-src", str(src), "--tmp-overlay", str(dst)]
         else:
-            out += ["--ro-bind", str(path), str(path)]
-        mounted.append(path)
-    for path in read_only:
-        out += ["--ro-bind", str(path), str(path)]
-        mounted.append(path)
-    for path in writable:
-        out += ["--bind", str(path), str(path)]
-        mounted.append(path)
+            out += ["--ro-bind", str(src), str(dst)]
+        mounted.append(dst)
+        mounted_src.append(src)
+    for dst, src in read_only:
+        out += ["--ro-bind", str(src), str(dst)]
+        mounted.append(dst)
+        mounted_src.append(src)
+    for dst, src in writable:
+        out += ["--bind", str(src), str(dst)]
+        mounted.append(dst)
+        mounted_src.append(src)
+    if prepared is not None:
+        pydeps_dir_path, bootstrap = prepared
+        out += ["--ro-bind", str(bootstrap), str(bootstrap),
+                "--ro-bind-try", str(pydeps_dir_path),
+                str(pydeps_dir_path)]
+        if writable_pydeps:
+            out += ["--bind", str(pydeps_dir_path),
+                    str(pydeps_dir_path)]
+        # 后写 setenv 覆盖 env 声明的 PYTHONPATH/PIP_TARGET；
+        # PIP_BREAK_SYSTEM_PACKAGES：Debian pip 的 PEP 668 检查在
+        # PIP_TARGET 已设时仍拒绝安装，而 target 是我们自己的隔离
+        # 目录、没碰系统 site-packages（实测 2026-11-02）。
+        out += _pydeps_env_args(
+            pydeps_dir_path, bootstrap, wd,
+            str((env or {}).get("PYTHONPATH") or ""),
+            visible_roots=tuple(dst for dst, _ in read_only),
+            writable=writable_pydeps)
+        if writable_pydeps:
+            out += ["--setenv", "PIP_BREAK_SYSTEM_PACKAGES", "1"]
+        mounted.append(pydeps_dir_path)
+        mounted_src.append(pydeps_dir_path)
     for raw in hide_paths:
         p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = wd / p
         if str(p) == "/" or not p.exists():
             continue  # 不存在 = 没什么可遮；根目录永不挂
-        if not any(p == m or m in p.parents for m in mounted):
+        try:
+            resolved = p.resolve()
+        except OSError:  # noqa: swallow（解析失败按字面判定覆盖）
+            resolved = p
+        covered = any(p == m or m in p.parents for m in mounted) or \
+            any(resolved == m or m in resolved.parents
+                for m in mounted_src)
+        if not covered:
             continue  # 没被点名挂载覆盖：最小可见下本就不存在
-        if p.is_dir():
-            out += ["--tmpfs", str(p)]
-        else:
+        if p.is_symlink() or not p.is_dir():
+            # symlink 本身用 /dev/null 盖住入口（tmpfs 挂 symlink
+            # 会让 bwrap 整会话起不来）；文件同样盖空。
             out += ["--ro-bind", "/dev/null", str(p)]
-    for key, value in (env or {}).items():
-        out += ["--setenv", str(key), str(value)]
+        else:
+            out += ["--tmpfs", str(p)]
     # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载不受影响。
     out += ["--remount-ro", "/"]
     out += inner
@@ -722,7 +1140,7 @@ def wrap_overlay_session(
                       fallback="minimal-visibility")
         note += ("（降级：" + "；".join(warnings)
                  + "；仍最小可见，未回退全盘）")
-    return out, _note(note, net_warn)
+    return out, _note(note, _join_warn(net_warn, egress_warn))
 
 
 def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
@@ -732,6 +1150,8 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
               toolchain_paths: tuple[Path, ...] = (),
               strict: bool = False, writable_pydeps: bool = False,
               allow_network: bool = True,
+              env: dict[str, str] | None = None,
+              pydeps_key: str = "",
               ) -> tuple[list[str], str]:
     """Wrap a process argv in the default-deny minimal-visibility sandbox.
 
@@ -752,6 +1172,10 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
       - 保留宿主 HOME 环境变量（agent profile 路径靠它解析），但
         HOME 下只有被点名的子树存在；HOME 未设置时指向 /tmp/home。
     非 strict 的 HOME 指向 tmpfs 里的 /tmp/home，宿主 HOME 不可见。
+
+    env 是显式声明清单（provider key 等）：argv 带 `--clearenv` +
+    安全白名单 + env 声明项，宿主其它密钥不进沙箱。命名路径
+    resolve 后拒绝根/HOME 本身/密钥分区（symlink 同罪）。
     """
     if not argv:
         raise ValueError("argv 不能为空")
@@ -775,48 +1199,51 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     for path in (*read_only_paths, *tmpfs_paths, *toolchain_paths):
         _reject_root_path(Path(path), "read_only/tmpfs/toolchain_paths")
     net_args, net_warn = _network_args(allow_network)
+    egress_args, egress_warn = _egress_env_args(allow_network)
 
-    pydeps = Path.home() / "life" / "pydeps"
-    if writable_pydeps:
-        try:
-            pydeps.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pydeps = None
-    elif not pydeps.exists():
-        pydeps = None
+    # 隔离 pydeps（同上）：create 与 writable_pydeps 同步，
+    # 只读路径不建目录、目录不存在就不挂。
+    prepared = _prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
 
     warnings: list[str] = []
-    closure: list[Path] = []
+    closure: list[tuple[Path, Path]] = []
     if strict:
         closure, warnings = _toolchain_closure([str(x) for x in argv], wd)
         for path in toolchain_paths:
             raw = Path(path).expanduser()
             if not raw.exists():
                 warnings.append(f"工具链路径不存在：{raw}")
-            elif not _covered_by_system_ro(str(raw)) \
-                    and raw not in closure:
-                closure.append(raw)
+                continue
+            try:
+                src = raw.resolve()
+            except OSError:  # noqa: swallow（解析失败按字面判定）
+                src = raw
+            reason = _path_reject_reason(src)
+            if reason is not None:
+                warnings.append(f"工具链路径{reason}：{raw}")
+            elif not _covered_by_system_ro(str(src)) \
+                    and all(dst != raw for dst, _ in closure):
+                closure.append((raw, src))
 
-    out = [BWRAP, *_minimal_system_args(),
+    host_home = os.environ.get("HOME") or ""
+    home_value = host_home if strict and host_home and host_home != "/" \
+        else SANDBOX_HOME
+    out = [BWRAP, *_env_args(env, home=home_value), *egress_args,
+           *_minimal_system_args(),
            "--unshare-pid", "--new-session", "--die-with-parent",
-           "--setenv", SANDBOXED_ENV, "1",
            "--chdir", str(wd)]
     if strict:
         out += ["--unshare-user", "--unshare-ipc", "--unshare-uts",
                 "--cap-drop", "ALL"]
-        if not os.environ.get("HOME"):
-            out += ["--setenv", "HOME", SANDBOX_HOME]
-        elif os.environ["HOME"] != "/":
+        if host_home and host_home != "/":
             # HOME 目录本身要在沙箱里存在（profile 等子树挂在它下面）；
             # 目录是空的 tmpfs 节点，宿主 HOME 内容不因此可见。
-            out += ["--dir", os.environ["HOME"]]
-    else:
-        out += ["--setenv", "HOME", SANDBOX_HOME]
+            out += ["--dir", host_home]
     out += net_args
     # 工具链闭包先挂：tmpfs_paths（如 profile）与可写文件后挂覆盖，
     # 否则只读的 installs 会把 leases tmpfs 盖回去。
-    for path in closure:
-        out += ["--ro-bind", str(path), str(path)]
+    for dst, src in closure:
+        out += ["--ro-bind", str(src), str(dst)]
     for path in tmpfs_paths:
         raw = Path(path).expanduser()
         if not raw.is_dir():
@@ -828,10 +1255,20 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         if not raw.exists():
             raise ValueError(f"沙箱只读路径不存在：{raw}")
         out += ["--ro-bind", str(raw.resolve()), str(raw)]
-    if pydeps is not None:
-        out += ["--ro-bind-try", str(pydeps), str(pydeps)]
+    if prepared is not None:
+        pydeps, bootstrap = prepared
+        out += ["--ro-bind", str(bootstrap), str(bootstrap),
+                "--ro-bind-try", str(pydeps), str(pydeps)]
         if writable_pydeps:
             out += ["--bind", str(pydeps), str(pydeps)]
+        # 后写 setenv 覆盖 env 声明里的 PYTHONPATH/PIP_TARGET：顺序
+        # bootstrap > wd > 声明的可见条目，pydeps 由 bootstrap 插到
+        # stdlib 之后，不再排 PYTHONPATH 第一遮蔽 stdlib。
+        out += _pydeps_env_args(
+            pydeps, bootstrap, wd,
+            str((env or {}).get("PYTHONPATH") or ""),
+            visible_roots=tuple(Path(p) for p in read_only_paths),
+            writable=writable_pydeps)
     for path in writable_files:
         raw = Path(path).expanduser()
         if raw.is_symlink() or not raw.is_file():
@@ -846,11 +1283,13 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
             _emit_strict_degraded(warnings)
             note += ("（降级：" + "；".join(warnings)
                      + "；仍最小可见，未回退全盘）")
-        return out, _note(note, net_warn)
-    return out, _note("bwrap 已隔离", net_warn)
+        return out, _note(note, _join_warn(net_warn, egress_warn))
+    return out, _note("bwrap 已隔离", _join_warn(net_warn, egress_warn))
 
 
-def wrap_quad(argv: list[str], wd: Path, *, profile: str) -> tuple[list[str], str]:
+def wrap_quad(argv: list[str], wd: Path, *, profile: str,
+              env: dict[str, str] | None = None,
+              pydeps_key: str = "") -> tuple[list[str], str]:
     """Strict minimal-visibility Quad sandbox for a Hermes profile.
 
     可见面只有：系统必需路径 + Python 前缀 + agent 二进制工具链闭包 +
@@ -861,7 +1300,7 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str) -> tuple[list[str], st
     profile_path = Path(str(profile))
     if profile_path.is_absolute() or len(profile_path.parts) != 1 or profile in {".", ".."}:
         raise SandboxUnavailable(f"Quad 隔离不可用：非法 profile 名：{profile!r}")
-    home = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+    home = _home()
     pdir = home / ".hermes" / "profiles" / str(profile)
     if pdir.is_symlink():
         raise SandboxUnavailable(f"Quad 隔离不可用：Hermes profile 目录为符号链接：{pdir}")
@@ -904,4 +1343,5 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str) -> tuple[list[str], st
     toolchain = (installs,) if installs.is_dir() else ()
     return wrap_argv(argv, wd, read_only_paths=ro, writable_files=writable,
                      tmpfs_paths=(pdir, *leases), toolchain_paths=toolchain,
-                     strict=True, writable_pydeps=False)
+                     strict=True, writable_pydeps=False, env=env,
+                     pydeps_key=pydeps_key)

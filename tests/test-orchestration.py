@@ -163,8 +163,11 @@ check("碰模型门（glob） → 拦",
 check("碰回归基线 → 拦", WS.frozen_hit(["tests/test-core.py"]) != [])
 check("普通文档 → 放行", WS.frozen_hit(["docs/SELF-REVIEW.md"]) == [],
       str(WS.frozen_hit(["docs/SELF-REVIEW.md"])))
-check("普通脚本 → 放行", WS.frozen_hit(["scripts/life.py"]) == [],
-      str(WS.frozen_hit(["scripts/life.py"])))
+check("普通脚本 → 放行", WS.frozen_hit(["scripts/flow.py"]) == [],
+      str(WS.frozen_hit(["scripts/flow.py"])))
+check("life/manager/topic 会话入口已进冻结区 → 拦",
+      WS.frozen_hit(["scripts/life.py"]) != []
+      and WS.frozen_hit(["scripts/manager.py"]) != [])
 check("空写集 → 放行", WS.frozen_hit([]) == [])
 check("大小写/前缀不影响判断", WS.frozen_hit(["./scripts/recover.py"]) != [])
 

@@ -31,7 +31,7 @@ from pathlib import Path
 
 from agent_stack import __version__ as _VERSION
 from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import home, life_dir
+from agent_stack.runtime.paths import hermes_dir, home, life_dir, stack_root
 from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 
@@ -117,12 +117,7 @@ def _invalidate_cache() -> None:
         _TTL.clear()
 
 
-def _stack() -> Path:
-    env = os.environ.get("AGENT_STACK_ROOT")
-    if env:
-        return Path(env)
-    here = Path(__file__).resolve().parents[3]
-    return here if (here / "src").is_dir() else home() / "agent-stack"
+_stack = stack_root  # 单一事实源：ROOT > 源码树 > <home>/agent-stack
 
 
 def _sh(argv: list[str], timeout: float = 6.0) -> tuple[int, str]:
@@ -304,6 +299,8 @@ def _needs_human(*, limit: int = 12) -> dict:
                     d = json.loads(ln)
                 except ValueError:  # noqa: swallow（写了一半的 JSON 坏行跳过）
                     continue
+                if not isinstance(d, dict):
+                    continue  # 非对象行不是待办，不能让它拖垮第一屏
                 if d.get("resolved"):
                     continue
                 until = str(d.get("snooze_until") or "")
@@ -389,7 +386,7 @@ def agents_usage() -> dict:
     cutoff = _t.time() - 86400
     # 源 1：calls.jsonl 尾部 512KB（账本 2MB 轮转，尾部即最近的）
     try:
-        p = Path.home() / ".hermes" / "state" / "llm" / "calls.jsonl"
+        p = hermes_dir() / "state" / "llm" / "calls.jsonl"
         with p.open("rb") as f:
             f.seek(0, 2)
             size = f.tell()
@@ -431,6 +428,8 @@ def agents_usage() -> dict:
         out["hermes_ok"] = False
     # 源 2：llmhub request_hourly（只读，24h 汇总）
     try:
+        # 保留裸 Path.home()：free-llm-stack 是宿主上独立部署的外部网关，
+        # 不随 AGENT_STACK_HOME 隔离搬家；跟随会去临时家读空库冒充无流量。
         db = Path.home() / "free-llm-stack" / "flm-data" / "freeapi.db"
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
         try:
@@ -2079,6 +2078,9 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
         "events_truncated": events_truncated,
         "interventions": interventions,
         "interventions_truncated": interventions_truncated,
+        # 未决议升级（open）供控制台决议按钮：expected_rev/epoch 取
+        # unit 本体（to_dict），这里只给决议所需的 id/cause/status。
+        "escalations": qs.list_escalations(unit_id),
         "sessions": unit_sessions,
         "read_errors": read_errors,
     }
@@ -2367,12 +2369,27 @@ def settings() -> dict:
 
 # ── 动作 ────────────────────────────────────────────────────
 def _action(payload: dict, *, who: str = "web") -> dict:
-    """控制台写动作实现；公开入口负责失效缓存。"""
+    """控制台写动作实现；公开入口负责失效缓存。
+
+    身份口径（审计不可冒充）：`who` 只由服务端调用方给（dashboard
+    handler 在令牌校验后固定传 "web"；CLI/测试传自己的主体名）。
+    请求体里的 author/who/origin/submitted_by 一律忽略——它们是
+    客户端自报，落进审计账本就等于允许冒充他人/冒充 autonomous
+    来源改优先级。submit 的 origin 因此固定 human（控制台就是
+    人工操作面）；author/submitted_by 记认证 actor（who="web"
+    时为 dashboard-token），payload 自报 author 只作
+    claimed_author 备注，永不作为身份。
+    """
     from agent_stack.flow import intake, intervention as IV
 
     store = TopicStore()
     act = str(payload.get("action") or "").strip()
     name = str(payload.get("topic") or "").strip()
+    # 身份只认认证口径：dashboard token 认证后 who="web"，审计身份记
+    # dashboard-token；payload 里的 author 是自报字符串，只作备注，
+    # 永不作为 actor（冒充他人批准/处置的旁路在此关闭）。
+    actor = "dashboard-token" if who in ("web", "") else who
+    claimed_author = str(payload.get("author") or "").strip()
 
     try:
         if act == "intervene":
@@ -2381,7 +2398,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                            target=str(payload.get("target") or ""),
                            prompt=str(payload.get("prompt") or ""),
                            mode=str(payload.get("mode") or "steer"),
-                           author=str(payload.get("author") or who))
+                           author=actor)
             return {"ok": not iv.error, "id": iv.id, "why": iv.error,
                     "intervention": iv.to_dict()}
 
@@ -2392,7 +2409,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 store, name, unit_id,
                 instruction=str(payload.get("instruction") or ""),
                 request_id=str(payload.get("request_id") or ""),
-                who=str(payload.get("author") or who))
+                who=actor)
 
         if act == "quad_resume":
             from agent_stack.flow import quad_intervention as QI
@@ -2402,7 +2419,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 request_id=str(payload.get("request_id") or ""),
                 expected_epoch=int(payload.get("expected_epoch") or 0),
                 steer=str(payload.get("steer") or ""),
-                who=str(payload.get("author") or who))
+                who=actor)
 
         if act == "quad_escalation_resolve":
             from agent_stack.flow import quad_escalation as QE
@@ -2418,7 +2435,7 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                 expected_rev=int(payload.get("expected_rev") or 0),
                 expected_epoch=int(payload.get("expected_epoch") or 0),
                 reason=str(payload.get("reason") or ""), evidence=evidence,
-                who=str(payload.get("author") or who))
+                who=actor)
 
         if act == "pause":
             t = store.load(name)
@@ -2446,15 +2463,6 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             store.append_event(name, {"event": "topic.resumed", "to": back,
                                       "who": who, "by": "human"})
             return {"ok": True, "phase": back}
-
-        if act == "retry":
-            # 网页点击是**人**的明确动作。`intake.retry` 对 quarantined 只认
-            # `by=human`；把 `who=web` 原样传进去会让按钮弹出一句"只能由人
-            # 明确重试"——而那正是人刚刚做的事。渠道留在 note 里，不冒充身份。
-            ok, why = intake.retry(store, name,
-                                   phase=str(payload.get("phase") or ""),
-                                   by="human", note=f"web:{who}")
-            return {"ok": ok, "phase": why if ok else "", "why": "" if ok else why}
 
         if act == "close":
             t = store.load(name)
@@ -2485,60 +2493,62 @@ def _action(payload: dict, *, who: str = "web") -> dict:
                     "outcome": outcome}
 
         if act == "nh_do":
-            # 与 CLI `agent-stack needs-human` 同源：按稳定编号（H<序号>-<短码>）
-            # 调 flow.human_actions 的 resolve/snooze/retry，账本与审计口径一致。
+            # 与 CLI `agent-stack needs-human` 同源：全部委托
+            # flow.human_actions（resolve/snooze/retry/recover），
+            # 账本与审计口径一致。旧 nh_resolve/nh_snooze sig 别名
+            # 保留兼容，但同走 human_actions 审计路径（见下）。
             from agent_stack.flow import human_actions as HA
 
             op = str(payload.get("op") or "").strip()
             iid = str(payload.get("id") or "").strip()
             if op == "resolve":
                 return HA.resolve(iid, note=str(payload.get("note") or ""),
-                                  who=who or "web")
+                                  who=actor)
             if op == "snooze":
                 try:
                     hours = min(max(int(payload.get("hours") or 168), 1), 168)
                 except (TypeError, ValueError):
                     hours = 168
-                return HA.snooze(iid, f"{hours}h", who=who or "web")
+                return HA.snooze(iid, f"{hours}h", who=actor)
             if op == "retry":
-                return HA.retry(iid, who=who or "web")
+                return HA.retry(iid,
+                                phase=str(payload.get("phase") or ""),
+                                who=actor, store=store)
+            if op == "recover":
+                # 隔离区一键恢复（Q 编号或 topic 名），与 CLI recover
+                # 对齐；以前控制台没有这个动作，隔离只能去敲 CLI。
+                return HA.recover(iid,
+                                  phase=str(payload.get("phase") or ""),
+                                  who=actor, store=store)
             return {"ok": False, "why": f"未知待人工动作：{op!r}"}
 
         if act in ("nh_resolve", "nh_snooze"):
-            # 待人工清单的处置按钮：resolved=人已处理（收据留档在行内；
-            # 供应链扫描按 sig 全表去重——标记后不重报，除非版本集合再变）；
-            # snooze=认了当前风险挂起一段（到期自动回屏）。sig 是行主键。
+            # 旧 sig 别名保留兼容，但与 nh_do 同走
+            # flow.human_actions（sig 定位、审计先行落哈希链），
+            # 不再直接改 needs-human.jsonl 绕过审计；返回形状
+            # 保持 {ok, sig, what} 兼容前端。
             sig = str(payload.get("sig") or "").strip()
             if not (8 <= len(sig) <= 40) or not all(
                     c in "0123456789abcdef" for c in sig):
                 return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
-            from agent_stack.ports import state as _PS
+            from agent_stack.flow import human_actions as HA
 
-            hit = {"n": 0}
-
-            def _nh_mut(rows):
-                out = []
-                for r in rows:
-                    if str(r.get("sig") or "") == sig:
-                        hit["n"] += 1
-                        if act == "nh_resolve":
-                            r["resolved"] = {
-                                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "by": who,
-                                "note": str(payload.get("note") or "")[:800]}
-                        else:
-                            hours = min(max(int(payload.get("hours") or 24), 1), 168)
-                            r["snooze_until"] = time.strftime(
-                                "%Y-%m-%d %H:%M",
-                                time.localtime(time.time() + hours * 3600))
-                    out.append(r)
-                return out
-
-            _PS.JsonState(life_dir()).update_lines("needs-human.jsonl", _nh_mut)
-            if not hit["n"]:
-                return {"ok": False, "why": f"没找到 sig={sig} 的待办行"}
-            return {"ok": True, "sig": sig,
-                    "what": "resolved" if act == "nh_resolve" else "snoozed"}
+            if act == "nh_resolve":
+                out = HA.resolve(sig, note=str(payload.get("note") or ""),
+                                 who=actor)
+                what = "resolved"
+            else:
+                try:
+                    hours = min(max(int(payload.get("hours") or 24), 1), 168)
+                except (TypeError, ValueError):
+                    hours = 24
+                out = HA.snooze(sig, f"{hours}h", who=actor)
+                what = "snoozed"
+            if not out.get("ok"):
+                return {"ok": False, "sig": sig,
+                        "why": str(out.get("why") or "处置失败")}
+            return {"ok": True, "sig": sig, "what": what,
+                    "result": out.get("result") or "ok"}
 
         if act in ("prioritize", "deprioritize"):
             # 队列调序：同优先级内提前/恢复 FIFO。只动排序不动优先级——
@@ -2559,9 +2569,14 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             goal = str(payload.get("goal") or "").strip()
             if not goal:
                 return {"ok": False, "why": "目标为空"}
-            r = intake.submit(goal, origin=str(payload.get("origin") or "human"),
-                              submitted_by=str(payload.get("author") or who),
-                              channel="console", store=store)
+            # origin 固定 human：payload 自报 origin 可冒充
+            # autonomous 改优先级，永不采信；claimed_author
+            # 只作备注落 note，submitted_by 记认证 actor。
+            r = intake.submit(goal, origin="human",
+                              submitted_by=actor,
+                              channel="console", store=store,
+                              note=(f"claimed_author:{claimed_author}"
+                                    if claimed_author else ""))
             return {"ok": True, "topic": r.topic.name, "phase": r.topic.phase,
                     "priority": r.priority, "preempted": r.preempted}
 
@@ -2574,22 +2589,13 @@ def _action(payload: dict, *, who: str = "web") -> dict:
             from agent_stack import limits as L
             return L.apply_preset(str(payload.get("preset") or ""), who=who)
 
-        if act == "autonomy_tick":
-            from agent_stack.flow import autonomy as A
-            return {"ok": True, "result": A.tick(force=bool(payload.get("force")))}
-
-        if act == "autonomy_toggle":
-            from agent_stack import limits as L
-            return L.set_value("autonomy.enabled",
-                               bool(payload.get("enabled")), who=who)
-
         if act in ("outbox_approve", "outbox_reject"):
             from agent_stack.store.outbox import Outbox
             item = str(payload.get("item") or "").strip()
             if not name or not item:
                 return {"ok": False, "why": "审批必须指定 topic 和 item"}
             data = Outbox(store).decide(
-                name, item, approved=(act == "outbox_approve"))
+                name, item, approved=(act == "outbox_approve"), who=actor)
             return {"ok": True, "topic": name, "id": item,
                     "state": data.get("state")}
 

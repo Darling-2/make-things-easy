@@ -10,37 +10,89 @@
   · 不带 `errors="replace"`，中文输出遇到坏字节直接 UnicodeDecodeError；
   · 有的地方 `except: return ""`，把"命令失败"变成"命令成功但输出为空"。
 
-这里把它们统一成一件事：**返回结构化结果，永不抛异常**，超时杀整个进程组。
+这里把它们统一成一件事：**返回结构化结果**（命令层面的失败不抛异常；
+唯 timeout<=0 是配置错误，明确抛 ValueError——0 曾经被读成"无限等"，
+无人值守时一条卡死命令就能把整轮拖到天荒地老），超时杀整个进程组。
+输出流式读取、边读边截断：内存占用与上限同阶，不再全量缓冲后才截。
 """
 from __future__ import annotations
 
+import math
 import os
 import shlex
+import threading
 
 MAX_OUTPUT_CHARS = 2_000_000
+#: 每条流保留的字节上限（与字符上限同阶）。超限部分排空丢弃并标
+#: truncated——不杀进程：verify 类命令输出再多，rc 仍须是它自己的
+#: 真实结论，杀掉会把"通过但吵"误判成失败；代价是超限后仍要把
+#: 输出读完（CPU/时间由 timeout 与 rlimit 封顶）。
+MAX_OUTPUT_BYTES = 2_000_000
+_TRUNC_MARK = "\n[输出截断：超过上限]"
 
 
 def _cap(text: str) -> str:
     text = text or ""
     if len(text) > MAX_OUTPUT_CHARS:
-        return text[:MAX_OUTPUT_CHARS] + "\n[输出截断：超过上限]"
+        return text[:MAX_OUTPUT_CHARS] + _TRUNC_MARK
     return text
 
 
-def _preexec_limits():  # pragma: no cover - 子进程内执行
+def _desired_limits():
+    import resource
+    # 内存 2GB、CPU 600s、文件 512MB、进程数 512：防 fork bomb/吃满；
+    # core=0：core dump 可能含密钥，绝不落盘；NOFILE 1024：防 fd 耗尽
+    # 拖垮同机其它服务（子进程自己开的 fd 不该无上限）。
+    return ((resource.RLIMIT_AS, 2 << 30),
+            (resource.RLIMIT_CPU, 600),
+            (resource.RLIMIT_FSIZE, 512 << 20),
+            (resource.RLIMIT_NPROC, 512),
+            (resource.RLIMIT_CORE, 0),
+            (resource.RLIMIT_NOFILE, 1024))
+
+
+def _limit_plan() -> tuple[list, tuple[str, ...]]:
+    """父进程先算限额计划：(可下发的 [(res, soft)], 警告)。
+
+    preexec 在子进程里执行，失败无从回报父进程——旧实现单项失败
+    静默吞，"有限额"可能只是宣称。这里先在父进程对当前 hard 上限
+    钳制：期望值超过 hard 时非特权进程抬不上去，钳到 hard 并把
+    警告带进 ExecResult.warnings，限额打折必须可见。读不到
+    resource/getrlimit 的平台返回空计划 + 警告，不假装有限额。
+    """
     try:
         import resource
-        # 内存 2GB、CPU 600s、文件 512MB、进程数 512：防 fork bomb/吃满。
-        for res, lim in ((resource.RLIMIT_AS, 2 << 30),
-                         (resource.RLIMIT_CPU, 600),
-                         (resource.RLIMIT_FSIZE, 512 << 20),
-                         (resource.RLIMIT_NPROC, 512)):
+    except ImportError:
+        return [], ("rlimit 不可用：本平台无 resource 模块，命令仅受超时与输出上限约束",)
+    plan: list = []
+    warnings: list[str] = []
+    for res, want in _desired_limits():
+        name = {getattr(resource, n): n for n in dir(resource)
+                if n.startswith("RLIMIT_")}.get(res, str(res))
+        try:
+            _soft, hard = resource.getrlimit(res)
+        except (OSError, ValueError) as exc:
+            warnings.append(f"rlimit {name} 读取失败，未下发：{exc}")
+            continue
+        soft = want
+        if hard != resource.RLIM_INFINITY and want > hard:
+            soft = hard
+            warnings.append(
+                f"rlimit {name} 期望 {want} 超过 hard 上限 {hard}，钳制为 {hard}")
+        plan.append((res, soft))
+    return plan, tuple(warnings)
+
+
+def _make_preexec(plan):  # pragma: no cover - 子进程内执行
+    def _apply() -> None:
+        import resource
+        for res, soft in plan:
             try:
-                resource.setrlimit(res, (lim, lim))
-            except Exception:  # noqa: BLE001,S110  # noqa: swallow（单项限额设置失败不阻断命令执行，其余限额仍生效）
+                _cur_soft, hard = resource.getrlimit(res)
+                resource.setrlimit(res, (soft, hard))
+            except Exception:  # noqa: BLE001,S110  # noqa: swallow（父进程已按 hard 钳制并告警；子进程内无回报通道，单项失败不阻断其余限额）
                 pass
-    except Exception:  # noqa: BLE001,S110  # noqa: swallow（无 resource 模块的平台跳过限额，命令仍受超时与输出上限约束）
-        pass
+    return _apply
 
 import signal
 import subprocess
@@ -61,6 +113,10 @@ class ExecResult(NamedTuple):
     err: str
     timed_out: bool = False
     seconds: float = 0.0
+    #: stdout/stderr 任一超限被截断（排空丢弃，rc 仍为命令真实结论）
+    truncated: bool = False
+    #: 限额打折等执行环境警告（rlimit 钳制/不可用），不静默
+    warnings: tuple[str, ...] = ()
 
     # ── 兼容 subprocess.CompletedProcess ──
     @property
@@ -142,15 +198,83 @@ def _native_argv(argv):
     return argv
 
 
+class _StreamSink:
+    """一条输出流的流式收集器：保留上限内字节，超限排空丢弃。
+
+    排空而非杀进程：管道不读满会让子进程堵在 write 上假死；
+    杀进程会篡改 rc。排空丢弃的代价只是把输出读完，时间仍受
+    timeout/RLIMIT_CPU 封顶。内存恒定 O(MAX_OUTPUT_BYTES)。
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.truncated = False
+
+    def feed(self, chunk: bytes) -> None:
+        room = MAX_OUTPUT_BYTES - len(self._buf)
+        if room <= 0:
+            self.truncated = True
+            return
+        if len(chunk) > room:
+            self._buf += chunk[:room]
+            self.truncated = True
+        else:
+            self._buf += chunk
+
+    def text(self) -> str:
+        out = bytes(self._buf).decode("utf-8", "replace").strip()
+        if self.truncated:
+            out = _cap(out) + ("" if out.endswith(_TRUNC_MARK.strip())
+                               else _TRUNC_MARK)
+        return _cap(out)
+
+
+def _pump(stream, sink: _StreamSink) -> None:
+    try:
+        while True:
+            chunk = stream.read1(65536) if hasattr(stream, "read1") \
+                else stream.read(65536)
+            if not chunk:
+                break
+            sink.feed(chunk)
+    except (OSError, ValueError):  # noqa: swallow（管道被强杀关闭：已收集部分照常返回）
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):  # noqa: swallow（关闭已断管道无事可做）
+            pass
+
+
+def _feed_stdin(stream, data: bytes) -> None:
+    try:
+        stream.write(data)
+        stream.flush()
+    except (BrokenPipeError, OSError, ValueError):  # noqa: swallow（子进程提前退出不读 stdin：rc 会说明一切）
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):  # noqa: swallow（子进程提前退出后关闭 stdin 管道失败无事可做）
+            pass
+
+
 class SubprocessExec:
     """默认实现。**唯一**允许调 subprocess 的地方。
 
     超时处理：`start_new_session=True` 让子进程成为新进程组的组长，
     超时时 `_kill_tree` 整组——否则 hermes 会话（孙进程）会活下来继续跑。
+
+    timeout 语义：`None` = 用 default_timeout；显式值必须为正数，
+    0/负数/NaN/inf 抛 ValueError（配置错误要当场暴露，不许读成
+    "无限等"）。真要不限时是运维决策，不走这个端口。
     """
 
     def __init__(self, default_timeout: float = 120.0) -> None:
-        self.default_timeout = default_timeout
+        if not (math.isfinite(default_timeout) and default_timeout > 0):
+            raise ValueError(
+                f"default_timeout 必须为正数：{default_timeout!r}")
+        self.default_timeout = float(default_timeout)
 
     def run(self, cmd, *, cwd=None, timeout=None, env=None,
             stdin: str | None = None, input: str | None = None,
@@ -159,10 +283,19 @@ class SubprocessExec:
 
         `**_compat` 吞掉 `capture_output / text / check / encoding / errors`
         这些 subprocess 专有参数——它们在这里没有意义（我们**总是**捕获输出、
-        总是 text、从不抛异常），但接受它们让迁移可以只改函数名。
+        总是 text、命令失败不抛异常），但接受它们让迁移可以只改函数名。
+        唯一例外：timeout<=0 是配置错误，抛 ValueError。
         """
         if stdin is None and input is not None:
             stdin = input
+        if timeout is None:
+            tmo = self.default_timeout
+        else:
+            tmo = float(timeout)
+            if not (math.isfinite(tmo) and tmo > 0):
+                raise ValueError(
+                    f"timeout 必须为正数（None=默认 {self.default_timeout}s）："
+                    f"{timeout!r}")
         if shell:
             argv = str(cmd) if not isinstance(cmd, (list, tuple)) else " ".join(
                 str(c) for c in cmd)
@@ -170,8 +303,11 @@ class SubprocessExec:
             argv = ([str(c) for c in cmd] if isinstance(cmd, (list, tuple))
                     else shlex.split(str(cmd)))
         t0 = time.time()
-        tmo = self.default_timeout if timeout is None else float(timeout or 0)
         full_env = {**os.environ, **(env or {})}
+        plan, limit_warnings = ([], ()) if os.name != "posix" \
+            else _limit_plan()
+        if os.name != "posix":
+            limit_warnings = ("rlimit 不可用：非 POSIX 平台，命令仅受超时与输出上限约束",)
         try:
             p = subprocess.Popen(
                 _native_argv(argv) if not shell else argv,
@@ -181,33 +317,56 @@ class SubprocessExec:
                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",       # 中文输出遇坏字节不能让整轮失败
                 start_new_session=True,  # 超时才能杀整组
-                preexec_fn=_preexec_limits if os.name == "posix" else None,
+                preexec_fn=_make_preexec(plan) if plan else None,
             )
         except FileNotFoundError:
             return ExecResult(127, "", f"命令不存在：{argv[0]}", False,
-                              round(time.time() - t0, 2))
+                              round(time.time() - t0, 2),
+                              warnings=limit_warnings)
         except OSError as exc:
             return ExecResult(126, "", f"{type(exc).__name__}: {exc}", False,
-                              round(time.time() - t0, 2))
+                              round(time.time() - t0, 2),
+                              warnings=limit_warnings)
 
+        out_sink, err_sink = _StreamSink(), _StreamSink()
+        threads = [
+            threading.Thread(target=_pump, args=(p.stdout, out_sink),
+                             daemon=True),
+            threading.Thread(target=_pump, args=(p.stderr, err_sink),
+                             daemon=True),
+        ]
+        for th in threads:
+            th.start()
+        if stdin is not None and p.stdin is not None:
+            threading.Thread(
+                target=_feed_stdin,
+                args=(p.stdin, str(stdin).encode("utf-8", "replace")),
+                daemon=True).start()
+        timed_out = False
         try:
-            out, err = p.communicate(input=stdin, timeout=tmo or None)
-            return ExecResult(p.returncode, _cap((out or "").strip()),
-                              _cap((err or "").strip()), False,
-                              round(time.time() - t0, 2))
+            p.wait(timeout=tmo)
         except subprocess.TimeoutExpired:
+            timed_out = True
             _kill_tree(p.pid)
             try:
-                out, err = p.communicate(timeout=5)
-            except subprocess.TimeoutExpired:  # noqa: BLE001  # noqa: swallow（强杀后仍拿不到输出）
-                out, err = "", ""
-            return ExecResult(124, (out or "").strip(),
-                              (err or "").strip() or f"超时（{tmo}s）", True,
-                              round(time.time() - t0, 2))
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:  # noqa: swallow（强杀后仍不退：rc=124 兜底，输出取已收集部分）
+                pass
+        # 进程已退/被杀后管道 EOF，收集线程随即收尾；给有界等待，
+        # 孙进程若继承管道不放手也不许把调用方拖死。
+        for th in threads:
+            th.join(timeout=2)
+        out, err = out_sink.text(), err_sink.text()
+        truncated = out_sink.truncated or err_sink.truncated
+        if timed_out:
+            return ExecResult(124, out, err or f"超时（{tmo}s）", True,
+                              round(time.time() - t0, 2),
+                              truncated=truncated,
+                              warnings=limit_warnings)
+        return ExecResult(p.returncode if p.returncode is not None else 124,
+                          out, err, False, round(time.time() - t0, 2),
+                          truncated=truncated, warnings=limit_warnings)
 
 
 # 模块级默认实例：调用方不想持有依赖时用它（生产/测试都可以替换）

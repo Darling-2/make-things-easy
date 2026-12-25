@@ -698,6 +698,19 @@ try:
           len(finds) == 2 and any("q1" in f.problem for f in finds),
           str([f.problem[:60] for f in finds]))
 
+    # ── [Z] DISK-LOW 旗暂停自主新活 ─────────────────────────
+    print("\n[Z] 磁盘低水位旗暂停新立项/探索")
+    A._limits = lambda: dict(CFG)
+    _flag = Path(tmp) / "life" / "DISK-LOW"
+    _flag.write_text('{"free_mb": 10, "floor_mb": 2048}', encoding="utf-8")
+    try:
+        out = A.tick(store=st, log=lambda m: None)
+        check("DISK-LOW 旗在时 tick 跳过新活",
+              "DISK-LOW" in str(out.get("skipped") or ""), str(out))
+    finally:
+        _flag.unlink(missing_ok=True)
+    check("旗撤下后文件不存在（恢复自动续的前提）", not _flag.exists(), "")
+
 finally:
     for k in ("AGENT_STACK_HOME", "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR"):
         os.environ.pop(k, None)

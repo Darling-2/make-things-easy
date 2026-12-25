@@ -256,7 +256,7 @@ def _exe_wrap(script: Path) -> Path:
     bat = script.with_name(script.name + ".bat")
     bat.write_text("@echo off\r\n"
                    f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
-                   encoding="utf-8")
+                   encoding="utf-8", newline="")
     return bat
 
 with tempfile.TemporaryDirectory(prefix="swarm-deps-") as td:

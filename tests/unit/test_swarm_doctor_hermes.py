@@ -48,7 +48,7 @@ def _fake_cli(path: Path, body: str) -> Path:
         bat.write_text(
             "@echo off\r\n"
             f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
-            encoding="utf-8")
+            encoding="utf-8", newline="")
         return bat
     path.write_text(f"#!{sys.executable}\n" + body + "\n",
                     encoding="utf-8")

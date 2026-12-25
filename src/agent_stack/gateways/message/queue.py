@@ -38,6 +38,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 from agent_stack.contracts import MessageType
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
@@ -156,11 +157,34 @@ class QueuedMessage:
         )
 
 
+#: Windows 非法文件名字符 + 路径分隔符。主体收件人
+#: ``a2a:<card>`` / ``trigger:<name>`` 含冒号，直接作目录名在
+#: Windows 抛 WinError 123；含 ``/`` 的收件人还会逃出队列根。
+_UNSAFE_DIR_CHARS = set('<>:"/\\|?*')
+_RESERVED_DIR_NAMES = {"con", "prn", "aux", "nul"} | {
+    f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
+
+
+def _recipient_dir(recipient: str) -> str:
+    """收件人 → 队列子目录名。安全名原样（磁盘契约不变）；
+    不安全名 percent-encode（``%`` 本身也编码，读面可逆）。"""
+    name = str(recipient)
+    if (name and name not in (".", "..")
+            and not any(c in _UNSAFE_DIR_CHARS or ord(c) < 32
+                        for c in name)
+            and name == name.strip() and not name.endswith(".")
+            and name.split(".")[0].casefold()
+            not in _RESERVED_DIR_NAMES
+            and "%" not in name):
+        return name
+    return quote(name, safe="")
+
+
 # ── 读 ──────────────────────────────────────────────────────
 def inbox(recipient: str, *, limit: int = 50,
           root: Path | None = None) -> list[QueuedMessage]:
     """某个收件箱的消息，按时间倒序（最新在前）。坏文件跳过，不报错。"""
-    d = (root or queue_root()) / str(recipient)
+    d = (root or queue_root()) / _recipient_dir(recipient)
     out: list[QueuedMessage] = []
     try:
         files = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime,
@@ -186,7 +210,7 @@ def counts(root: Path | None = None) -> dict[str, int]:
     try:
         for p in sorted(r.iterdir()):
             if p.is_dir():
-                out[p.name] = len(list(p.glob("*.json")))
+                out[unquote(p.name)] = len(list(p.glob("*.json")))
     except OSError:  # noqa: swallow（队列根不可读时返回空统计）
         pass
     return out
@@ -261,7 +285,7 @@ def send(recipient: str, content: str, *, sender: str = "agent-stack",
                                else f"group:{addr.kind}")
     if extra:
         d.update({k: v for k, v in extra.items() if k not in d})
-    p = r / str(recipient) / f"{mid}.json"
+    p = r / _recipient_dir(recipient) / f"{mid}.json"
     _atomic(p, d)
     wake(root=r)
     return QueuedMessage.from_file(p) or QueuedMessage(recipient=recipient,

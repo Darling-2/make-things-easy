@@ -87,8 +87,9 @@ with tempfile.TemporaryDirectory(prefix="swarm-session-") as td:
     s = SessionItems("a", db, max_items=2, max_bytes=None,
                      max_sessions=None)
     s.add_items([{"n": i} for i in range(5)])
-    SessionItems("b", db).add_items([{"role": "user",
-                                      "content": "你好"}])
+    _b = SessionItems("b", db)
+    _b.add_items([{"role": "user", "content": "你好"}])
+    _b.close()
     face = SV.session_items_view(path=db)
     check("session 数/条数/大小真数",
           face["exists"] is True and face["sessions"] == 2
@@ -151,6 +152,9 @@ with tempfile.TemporaryDirectory(prefix="swarm-session-") as td:
           str(sorted(ov)))
     check("只读不落新文件", before == after,
           str(set(after) - set(before)))
+    # Windows 不能删打开中的 sqlite 文件：退出 TemporaryDirectory
+    # 前必须关连接，否则清理抛 WinError 32（POSIX 可删故不显）。
+    s.close()
 
 print("[G] dashboard Session 卡 Node 渲染")
 node = shutil.which("node")

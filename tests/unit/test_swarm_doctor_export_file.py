@@ -60,10 +60,11 @@ def _env(tmp: Path) -> dict:
 
 def _run(args: list[str], tmp: Path):
     env = {"PATH": os.environ.get("PATH", ""),
-           "HOME": str(tmp),
+           "HOME": str(tmp), "USERPROFILE": str(tmp),
            "AGENT_STACK_TOPICS": str(tmp / "topics")}
     return subprocess.run([sys.executable, str(SCRIPT), *args],
-                          capture_output=True, text=True, env=env,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env,
                           timeout=60)
 
 

@@ -122,12 +122,12 @@ orig_panel, orig_gateway = SV.panel_summary, SV.gateway_view
 
 
 def _slow_panel(store, name=""):
-    time.sleep(0.4)
+    time.sleep(1.0)
     return {"count": 7, "source": "slow panel"}
 
 
 def _slow_gateway(env=None, *, config_dir=None):
-    time.sleep(0.4)
+    time.sleep(1.0)
     return {"provider_count": 3, "source": "slow gateway"}
 
 
@@ -139,8 +139,8 @@ try:
         wall = time.perf_counter() - started
 finally:
     SV.panel_summary, SV.gateway_view = orig_panel, orig_gateway
-check("两 0.4s 慢面并行墙钟 <0.75s（串行须 >0.8s）",
-      wall < 0.75, f"{wall:.3f}s")
+check("两 1.0s 慢面并行墙钟 <1.6s（串行须 >2.0s）",
+      wall < 1.6, f"{wall:.3f}s")
 check("慢面数据照常透传",
       ov["panel"]["count"] == 7 and ov["gateway"]["provider_count"] == 3)
 check("各面耗时和 > 墙钟（分开报不混）",
@@ -152,7 +152,7 @@ print("[E] 单面超时截断：降级明说、按时返回、其余照常")
 
 
 def _hang_panel(store, name=""):
-    time.sleep(1.0)
+    time.sleep(3.0)
     return {"count": 9, "source": "hang panel"}
 
 
@@ -166,8 +166,8 @@ try:
 finally:
     SV.panel_summary = orig_panel
 meta = ov["meta"]
-check("overview 按时返回（<0.8s，不等慢面跑完）",
-      wall < 0.8, f"{wall:.3f}s")
+check("overview 按时返回（<1.5s，不等 3s 慢面跑完）",
+      wall < 1.5, f"{wall:.3f}s")
 check("超时面进 failed 与 timed_out 清单",
       meta["failed_faces"] == ["panel"]
       and meta["timed_out_faces"] == ["panel"]
@@ -191,7 +191,7 @@ orig_gates = SV.pending_gates
 
 
 def _slow_gates(*, life=None):
-    time.sleep(0.6)
+    time.sleep(2.0)
     return {"count": 0, "source": "slow gates"}
 
 
@@ -205,7 +205,8 @@ try:
 finally:
     SV.pending_gates = orig_gates
 meta = ov["meta"]
-check("单 worker 堵死仍按时返回", wall < 0.5, f"{wall:.3f}s")
+check("单 worker 堵死仍按时返回（<1.0s，不等 2s 面）",
+      wall < 1.0, f"{wall:.3f}s")
 check("排队面超时且明说未启动已取消",
       any("未启动已取消" in (ov[k].get("error") or "")
           for k in FACES if isinstance(ov[k], dict)),

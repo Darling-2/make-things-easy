@@ -37,6 +37,7 @@ from pathlib import Path
 
 from agent_stack.gateways.external import cron_expr as CRON
 from agent_stack.gateways.external import triggers as TR
+from agent_stack.runtime.paths import life_dir
 
 
 def _state_path() -> Path:
@@ -44,7 +45,7 @@ def _state_path() -> Path:
     env = os.environ.get("AGENT_STACK_TRIGGER_STATE", "").strip()
     if env:
         return Path(env).expanduser()
-    return Path.home() / "life" / "trigger-pump-state.json"
+    return life_dir() / "trigger-pump-state.json"
 
 
 def _load_state(path: Path) -> dict:

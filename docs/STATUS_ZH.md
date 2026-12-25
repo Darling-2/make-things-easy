@@ -1,7 +1,37 @@
 # 系统现状（STATUS）
 
-> 快照日期：2026-12-25。基于当前代码核实，不抄旧文档。
-> 分支状态：当前分支 `integrate/swarm-full` = v6.85.0，
+> 快照日期：2026-12-26。基于当前代码核实，不抄旧文档。
+> 分支状态：`main` HEAD `7712854` = v6.85.0（integrate: swarm full v6.85.0 capability-ceiling merge）。
+> 2026-12-26 修复批次：`scripts/hygiene.py` 除零崩溃、`ports/state.py` 临时文件泄漏与路径越界、
+> `contracts/unit_spec.py` 重复键、`store/quad.py::_cas_many` 批量提交回滚、`ports/filelock.py` Windows 死循环、
+> `security-audit.py` 扫描器缺失降级、CI 补 hygiene/entrypoint/可执行位闸门与 Python 3.10–3.12 矩阵、
+> `bin/agent-stack` 与 `install.sh` 补可执行位、`session_history.py`/`trigger_pump.py` 收编到
+> `runtime.paths` 以认 `AGENT_STACK_HOME`；20 个 `scripts/*.py` 补齐 `src` 引导
+> 并在 `entrypoint-check.py` 固化防回归闸。
+> 2026-12-26 产品化升级：`bin/agent-stack` 接通 `setup` / `setup --init` 与
+> `doctor --quick` 首启路径；`config_cli` 新增只读 `explain`（旋钮生效域解释）、
+> `profile`（starter/balanced/research 场景预设对照）与 `validate --strict`；
+> 两份 README 把 setup 提到 Quick start 第一步；新增 `test_config_cli_upgrade.py` 固化契约；
+> `bin/agent-stack bench` 接入 `scripts/quad-bench.py`（默认 fake 只验 harness 形状）；
+> `hygiene.css_overlap` 收紧为「同名同值」才算重合（3 对误报归零，各页主题差异不再算抄袭）。
+> 2026-12-26 体验/可视化升级：`/cockpit` 接入控制台导航与总览待办卡（不再隐形）；
+> `obs` 空态旧引擎术语中性化并指路控制台项目页；`cockpit` 补 aria-live/role=status/
+> focus-visible/隐藏页停轮询；`flow` 演示降级加显眼横幅、隐藏页停轮询、与 `obs` 声明
+> `color-scheme: dark`、`obs` 错误行 `role=alert`；控制台生命带 `s-band` 增加每桶
+> tokens（只累加已知 usage，未知行标 partial 下界）；新增 `test_console_series_tokens.py`。
+> 2026-12-26 第八轮（回归自审 + 路径收敛）：`config validate --strict` 不再重复打印
+> 同一条 warning；`agent-stack doctor --quick --json` 透传后续参数；`onboarding.init_minimal`
+> 缺省 config_dir 改走 `runtime.paths.config_dir()`（`setup --init` 不再把配置写回源码树）；
+> `swarm_doctor`（3 处）、`agents/manifests`、`agents/tool_approval`、`gateways/mcp`
+> 的源码树硬编码路径收敛到 `runtime.paths`（认 `AGENT_STACK_ROOT`）。
+> 2026-12-26 第九轮（清存量 + 完整复验）：删除 5 个确认零引用的死代码函数
+> （`plan_check._norm_role` / `quad_runner._self_commit_violation` / `workspace._repo_valid` /
+> `ast_executor.get_iterable` / `capacity._best_waiter`），3 个兼容别名登记进
+> `ops/hygiene.DEAD_EXEMPT_NAMES`（卫生报告死代码 8→0）；`onboarding.quick_check`
+> 兜底改走 `runtime.paths.topics_dir()`；`scripts/README.md` §4.2 登记 6 个按需手动工具；
+> `PR2_SUMMARY_ZH.md` 标明 103 为历史时点数字；§4.3/§8.4/§9 缺口同步。全量复验：静态
+> 闸门全过，293 个可运行测试 292 通过 / 1 失败（`test_execution_adapter` 因 macOS 沙箱禁 `ps`）/ 44 跳过。
+> 以下历史分支记录保留供追溯：原分支 `integrate/swarm-full` = v6.85.0，
 > 在七线整合 v6.84.0（`2035948`，已合入 main）之上按
 > **能力上限最高**原则全量纳入 Swarm 批次 13–70
 > （merge `3f576f2`，152 文件 +51159/−365）与可靠性
@@ -11,8 +41,7 @@
 > 「收官排除」的裁决已被用户 2026-12-25 最高上限合并
 > 原则取代。排除项与证据见 §6.1，能力提升逐项见
 > §4.7，未证明项见 §8。整合裁决见 CHANGELOG [6.85.0]。
-> 本分支尚未 push、未合入 main；三平台 CI 证据待
-> push 后取得，本地证据见 §7。
+> 该分支已合入 main；CI 配置与本地证据见 §7。
 
 ## 1. 定位
 
@@ -182,8 +211,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   覆盖同名 extra 不可冒充；spec 的 `name/shape`（校准分组键）、
   port 的 `description`/顶层 schema、Event 扁平+嵌套 payload
   并存保留，文本字段列表逐项拼接不再塞 Python repr。
-- 仍显重：`scripts/` 114 个条目（引用分析确认零真死脚本，4 个无接线
-  可疑项待决策）；`bin/agent-stack` 仍是约 1990 行 bash；
+- 仍显重：`scripts/` 114 个条目（引用分析确认零真死脚本；按需手动工具
+  已在 `scripts/README.md` §4.2 登记，不接调度）；`bin/agent-stack` 仍是约 1990 行 bash；
   dashboard 已统一入口 /console（Swarm 页为其内 section），
   console.js/css 仍是大文件。
 
@@ -343,7 +372,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   O(n²) 重读（Windows CI 超时根因），`test_v273_calibration`
   增回归断言；与 Swarm 合并同批纳入。
 - 测试面：`tests/unit/test_swarm_*.py` 124 个文件；
-  全仓 unit 255 + 顶层 75（§7）。
+  全仓 unit 257 + 顶层 75（§7）。
 
 结构债如实标注：`apps/swarm_doctor.py` 7009 行已成全仓最大
 模块（`swarm_views.py` 4109 行），管理者内部指标提议会合法
@@ -427,7 +456,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` 255 个 `test_*.py` + `tests/` 75 个
+- 测试清单：`tests/unit/` 257 个 `test_*.py` + `tests/` 75 个
   顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 40/40 架构检查。
@@ -493,15 +522,18 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    usage 字段形状与估算精度未实机证明，被杀进程预留靠 TTL 回收。
 4. **产品面半成品**：bash CLI 未换 Python；dashboard 大文件
    未收敛；配置仍 16 个 JSON 文件；生成模型数据（model-rank 等）
-   仍在 git 内；4 个无接线脚本待决策；
-   `entrypoint-check.py` 扫不存在的 `deploy/`，systemd 交叉校验无效。
+   仍在 git 内（按需手动工具已登记在 `scripts/README.md` §4.2，不接调度）。
+   已修：`entrypoint-check.py` 现扫 `systemd/` 并按裸路径交叉校验；
+   `session_history.py` / `trigger_pump.py` 已收编到 `runtime.paths`；
+   20 个直接 `python3 scripts/*.py` 调用的入口脚本已补齐 `src` 路径引导
+   （含 systemd 直起的 `agent-bridge.py` / `supervisor.py`）。
    路径残留：scripts 豁免四文件（§4.5）与 src 散点裸
    `Path.home()`（mailbox 默认根、manager 报告、diagnostics、
-   console 账本路径、discovery SOUL、sandbox pydeps、
-   ports event/state 默认实例 import 冻结等）仍不认
+   console 账本路径、discovery SOUL、sandbox pydeps 等）仍不认
    `AGENT_STACK_HOME`，隔离/多实例下会串到真家目录——下一差距。
-5. **CI 覆盖面**：workflow 仍是旧版（仅 Python 3.12；改进版因
-   集成缺 workflow 写权限未推上，需人工放置 patch）。
+5. **CI 覆盖面**：`.github/workflows/ci.yml` 已补 Python 3.10/3.11/3.12
+   矩阵及 hygiene/entrypoint/可执行位闸门；仍缺覆盖率门槛与真实
+   agent pilot 联调。
 6. **观测深度**：事件已落持久化文件跨进程聚合、关键事件默认
    可见、attempt 带时间戳 OTel 可算真实 start；但 OTel 仍是导出
    不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
@@ -536,7 +568,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    src 散点裸 `Path.home()` 按 §8.4 清单收尾；
    `swarm_doctor.py` 7009 行拆分。
 4. 产品面收敛：Python CLI 替代 bash、dashboard 收敛、配置
-   合并/校验深化、生成数据出 git、无接线脚本决策。
-5. CI workflow 改进版人工放置（Python 3.10/3.11/3.12 矩阵、
-   闸门 always）；覆盖率门槛。
+   合并/校验深化、生成数据出 git。
+5. CI 已补 3.10/3.11/3.12 矩阵与 hygiene/entrypoint/可执行位闸门；
+   仍缺覆盖率门槛与真实长任务回归。
 6. 真实运行数据积累后复核校准阈值与探索者/管理者提议质量。

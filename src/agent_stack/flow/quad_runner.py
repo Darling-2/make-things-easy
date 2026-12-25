@@ -1642,7 +1642,6 @@ def _plan_advisories(tasks: list[dict]) -> str:
     return "\n".join(f"- {row}" for row in rows[:8])
 
 
-
 # ── 生成式 holdout（C1 时独立 verify 角色，判据隔离） ──────────────
 # 阈值写死标注：生成命令上限与 panel 触发规模都不是校准值，
 # 对账数据足够前不冒充最优（见 docs/CAPABILITY_CEILING_ZH.md）。
@@ -2279,37 +2278,6 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     return out, str(getattr(result, "model", "") or "")
 
 
-def _self_commit_violation(wt: Path, base_ref: str,
-                           write_set: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
-    """执行者自己 commit 时，只检查它引入的文件是否都在写集内。
-
-    控制面的提交统一以 `pipe:` 开头；其他 subject 视为执行者/外部提交。
-    并行的其他 task 可能在这段时间提交了 `pipe:` 记录，不能把它们算到
-    当前 task 头上。返回 (写集外文件, 本区间全部提交)。
-    """
-    from agent_stack.flow import workspace as WS
-    log = GITCMD.run(["log", "--format=%H%x09%s", f"{base_ref}..HEAD"],
-                    cwd=str(wt), capture_output=True, text=True)
-    if log.returncode != 0:
-        raise QuadInfra(f"读不出 task 期间的提交记录：{(log.stderr or '').strip()[:160]}")
-    bad: list[str] = []
-    commits: list[tuple[str, str]] = []
-    for line in (log.stdout or "").splitlines():
-        if "\t" not in line:
-            continue
-        commit, subject = line.split("\t", 1)
-        commits.append((commit, subject))
-        if subject.startswith("pipe:"):
-            continue
-        files = GITCMD.run(["show", "--name-only", "--format=", commit],
-                          cwd=str(wt), capture_output=True, text=True)
-        if files.returncode != 0:
-            raise QuadInfra(f"读不出提交 {commit[:12]} 的文件清单")
-        changed = [x for x in (files.stdout or "").splitlines() if x.strip()]
-        bad.extend(WS.stray_files(changed, write_set))
-    return bad, commits
-
-
 def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                      base_ref: str, feedback_root: Path, wt: Path,
                      verify_timeout_s: int = 120, *, isolated: bool = False,
@@ -2531,7 +2499,6 @@ def _discard_uncommitted(ctx: QuadContext, u: QuadUnit, wt: Path,
         "event": "unit.task.discarded" if ok else "unit.task.discard_failed",
         "task_id": task_id, "why": why[:240],
         "detail": (detail or "")[:240] if not ok else ""})
-
 
 
 def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
@@ -3584,7 +3551,6 @@ def _parent_brief(ctx: QuadContext, u: QuadUnit) -> dict:
     }
 
 
-
 def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
     """探索证据必须能改变 executor 计划，而不是只走完仪式。
 
@@ -3728,8 +3694,6 @@ def _record_decision_shape(ctx: QuadContext, u: QuadUnit,
             "net_value": econ.get("net_value")})
     except Exception:  # noqa: swallow（形状落盘失败不阻断 C4 已通过的推进）
         pass
-
-
 
 
 def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
@@ -4272,7 +4236,6 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     return FlowAction.DONE.value, "C4 决策通过，Unit 完成"
 
 
-
 # ── F1 双裁判 panel 按需接线 ─────────────────────────────────────
 # 阈值写死标注（未校准）：大树或降级交付才付双裁判成本，
 # 小任务单裁判；panel 第二裁判缺失不降级放行（final_review 语义）。
@@ -4791,7 +4754,6 @@ def _ensure_reverse_plan(ctx: QuadContext, u: QuadUnit,
         "event": "unit.reverse_plan.generated", "task_id": reverse_task["id"],
         "children": [c.unit_id for c in children][:12]})
     return True
-
 
 
 def _maybe_auto_rebalance(ctx: QuadContext, u: QuadUnit,

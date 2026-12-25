@@ -301,6 +301,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agent_stack.runtime.paths import config_dir as _paths_config_dir
 from agent_stack.store.session_items import (
     DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_MAX_SESSIONS,
     SESSION_COUNTER_KEYS)
@@ -515,7 +516,7 @@ def _config_path(env: dict, env_name: str, filename: str,
     raw = _raw(env, env_name)
     if raw:
         return Path(raw).expanduser()
-    base = config_dir or (Path(__file__).resolve().parents[3] / "config")
+    base = config_dir or _paths_config_dir()
     return base / filename
 
 
@@ -686,8 +687,7 @@ def _hermes_row(env: dict, config_dir: Path | None, *,
     带超时的 `--version`（recover.py 同口径只读探测，不起
     会话、不烧额度）；probe=False 只探在场绝不执行。
     """
-    base = config_dir or (Path(__file__).resolve().parents[3]
-                          / "config")
+    base = config_dir or _paths_config_dir()
     engine, cfg_bin = "hermes", ""
     try:
         data = json.loads((base / "runtime.json").read_text(
@@ -3417,8 +3417,7 @@ def gateway_states(env: dict | None = None,
     """
     e = dict(os.environ) if env is None else dict(env)
     env_injected = env is not None
-    base = Path(config_dir) if config_dir else (
-        Path(__file__).resolve().parents[3] / "config")
+    base = Path(config_dir) if config_dir else _paths_config_dir()
     issues: list[dict] = []
     providers_file = _gateway_config_file(base / "providers.json")
     agents_file = _gateway_config_file(base / "agents.json")

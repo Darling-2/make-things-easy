@@ -1460,6 +1460,8 @@ cmd_enter() {
   cmd_status
 
   hdr "从这里开始"
+  echo "  agent-stack setup               首次上手：5 秒体检，告诉你下一步（推荐第一步）"
+  echo "  agent-stack setup --init        最小配置向导（不覆盖已有配置与密钥）"
   echo "  agent-stack tell <agent> \"话\"    给另一个 agent 写 prompt"
   echo "  agent-stack inbox <agent>        看某人收件箱"
   echo "  agent-stack submit \"你的目标\"    提交任务（自动生成任务书并进入 Unit 树）"
@@ -1467,6 +1469,7 @@ cmd_enter() {
   echo "  agent-stack tasks                看任务进度与 agent 对话"
   echo "  agent-stack tiers                看/切模型档位"
   echo "  agent-stack doctor               自检（升级后先跑这个）"
+  echo "  agent-stack bench                同预算基准（默认 fake，只验 harness 形状）"
   echo
   echo "  管理看板  http://$(hostname -I | awk '{print $1}'):${DASH_PORT}        (凭据由部署环境配置)"
   echo "  Agent看板 http://$(hostname -I | awk '{print $1}'):9200        每个 agent 在干什么"
@@ -1483,8 +1486,9 @@ cmd_help() {
 agent-stack — 多智能体系统
 
   不知道从哪开始？
+    agent-stack setup      首次上手：5 秒体检，只给一条下一步（推荐第一步）
     agent-stack            拉起服务 + 显示全栈状态（最常用，只读）
-    agent-stack doctor     自检；有红项先跑这个
+    agent-stack doctor     自检；有红项先跑这个（--quick 等价 setup）
 
   看状态 · 只读，不花 token
     status                 服务 / 模型链路 / 网关 / 资源，一屏看完
@@ -1506,8 +1510,14 @@ agent-stack — 多智能体系统
     inbox <agent>          看某个 agent 的收件箱
     room say "..."         群聊；@名字 会让它动手
 
+  评测 · 不花真额度（fake 只验 harness 形状）
+    bench [--manifest f]   同预算基准：Quad vs 单 agent（默认 eval/quad-bench-pilot.json）
+                           真跑加 --mode command --adapter-cmd '<你的 agent 命令>'
+
   诊断与修复
-    doctor                 配置/权限/静态检查对不对（改了配置后跑，不花 token）
+    setup [--init]         阻塞项快速体检 / 最小配置向导（不花 token）
+    config explain|profile 旋钮生效域解释 / 场景预设对照（只读）
+    doctor [--quick]       配置/权限/静态检查对不对（改了配置后跑，不花 token）
     install                重新应用配置（幂等；Hermes 升级后跑）
     selftest [models|tiers|burst]   模型链通不通（会花少量 token）
     route                  现在派活会落到哪个模型（不写租约）
@@ -1862,7 +1872,15 @@ case "${1:-enter}" in
   status)   cmd_status ;;
   health)   shift; cmd_health "$@" ;;
   report)   shift; cmd_report "$@" ;;
-  doctor)   cmd_doctor ;;
+  setup)    shift; python3 "$STACK/scripts/flow.py" setup "$@" ;;
+  doctor)
+    if [ "${2:-}" = "--quick" ]; then
+      shift 2
+      python3 "$STACK/scripts/flow.py" setup "$@"
+    else
+      cmd_doctor
+    fi
+    ;;
   install)  shift; cmd_install "$@" ;;
   tasks) cmd_tasks ;;
   tell)     shift; cmd_tell "$@" ;;
@@ -1870,6 +1888,15 @@ case "${1:-enter}" in
   agents)   cmd_agents ;;
   mcp)      shift; python3 "$STACK/scripts/mcp-tools.py" "$@" ;;
   config)   shift; python3 -m agent_stack.apps.config_cli "$@" ;;
+  bench)
+    shift
+    if [ $# -eq 0 ]; then
+      echo "  （默认跑 eval/quad-bench-pilot.json · fake 模式：只验 harness/账本形状，不是能力分数）"
+      python3 "$STACK/scripts/quad-bench.py" --manifest "$STACK/eval/quad-bench-pilot.json" --mode fake
+    else
+      python3 "$STACK/scripts/quad-bench.py" "$@"
+    fi
+    ;;
   bridge)   shift; cmd_bridge "$@" ;;
   loop)
     shift

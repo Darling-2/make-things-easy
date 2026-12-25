@@ -19,6 +19,7 @@ sys.path.insert(0, str(STACK / "scripts"))
 from agent_stack.flow import final_review as FIN  # noqa: E402
 from agent_stack.ops import hygiene as OH  # noqa: E402
 import docscheck  # noqa: E402  兼容薄壳（STACK 指向断言在 test-autonomy-hardening）
+import hygiene  # noqa: E402  仓库级周检（css_overlap 等）
 
 P = F = 0
 FAILED: list[str] = []
@@ -139,6 +140,27 @@ with tempfile.TemporaryDirectory() as td:
     rep = OH.scan_workspace(ws)
     check("tests/ 下的类不被零引用提名", not rep["dead_candidates"],
           str(rep["dead_candidates"]))
+
+# ── 6. scripts/hygiene.py 仓库级 css_overlap：空变量页不得除零 ─────
+with tempfile.TemporaryDirectory() as td:
+    dash = Path(td) / "dashboard"
+    dash.mkdir()
+    (dash / "a.html").write_text(
+        "<style>:root{--a:1;--b:2;--c:3;}</style>", encoding="utf-8")
+    (dash / "b.html").write_text(
+        "<div>uses shared stylesheet</div>", encoding="utf-8")
+    check("空 CSS 变量页不触发 ZeroDivisionError",
+          hygiene.css_overlap(Path(td)) == [])
+    (dash / "c.html").write_text(
+        "<style>:root{--a:1;--b:2;}</style>", encoding="utf-8")
+    check("非空页面重合度仍按较小集合计算",
+          any("a.html" in r["pair"] and "c.html" in r["pair"]
+              for r in hygiene.css_overlap(Path(td))))
+    (dash / "d.html").write_text(
+        "<style>:root{--a:9;--b:9;--c:9;}</style>", encoding="utf-8")
+    pairs = [r["pair"] for r in hygiene.css_overlap(Path(td))]
+    check("同名不同值不算重合（各页主题差异不是抄袭）",
+          not any("d.html" in p for p in pairs), str(pairs))
 
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")

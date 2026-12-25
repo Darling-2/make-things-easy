@@ -349,11 +349,6 @@ def _strong_verify_for(path: str) -> str:
     return f"test -s {q} && [ \"$(wc -c < {q})\" -ge 80 ]"
 
 
-def _norm_role(raw) -> str:
-    r = str(raw or "").strip().lower()
-    return r if r in {x.value for x in AgentRole} else "executor"
-
-
 def role_of(task: dict) -> str:
     """这个任务由哪个角色做。v3 的字段叫 `agent`，v2 的叫 `role`。
 
@@ -513,9 +508,6 @@ def _malformed_verify(cmd: str) -> str:
                 return f"python -c 代码编译不过（{exc.msg}，行 {exc.lineno}）"
             return "python -c 代码编译不过"
     return ""
-
-
-
 
 
 def _wbs_tree_problems(parts: list[dict]) -> dict[str, list[str]]:

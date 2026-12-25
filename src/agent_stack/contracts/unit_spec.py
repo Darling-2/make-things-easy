@@ -94,11 +94,7 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
                 continue
     return {
         "schema": SPEC_SCHEMA,
-        # name/shape 保真：shape 是 attempt 账本与校准层分组的键
-        # （quad_runner 读 u.spec.shape），以前 normalize 在这里丢掉，
-        # 校准的 shape 统计永远是空组。
         "name": text("name"),
-        "shape": text("shape"),
         "kind": str(pick("kind") or ""),
         "agent": str(pick("agent") or ""),
         "cognitive_type": cognitive_type(str(pick("kind") or ""),
@@ -109,6 +105,8 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
         "interface": text("interface"),
         "independence": text("independence"),
         "budget_share": budget_share,
+        # shape 是 attempt 账本与校准层分组的键（quad_runner 读 u.spec.shape）；
+        # 只接受 WORK_SHAPES 词表内的值，其余归一为空串，避免污染分组统计。
         "shape": shape,
         "signals": signals,
         "estimates": estimates,

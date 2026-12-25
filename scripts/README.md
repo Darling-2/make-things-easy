@@ -48,6 +48,17 @@
 
 `self_evolve.py`（沙盒自进化，默认 prepare-only，候选 diff 由人提交、证明更好才准备替换；不接探索者自动落地，冻结区永不自动动）。
 
+### 4.2 按需手动工具（不接调度、无运行期自动调用——按需人工运行）
+
+| 脚本 | 用途 |
+|---|---|
+| `capability-report.py` | 能力账本聚合报告：分散账本 → 一份只读 markdown |
+| `decomposition-review.py` | 分解质量事后评分：对账账本 → 分桶报告 + 权重建议 |
+| `guardrail-calibrate.py` | 注入预筛校准集跑分（只量 prompt_injection_guardrail 启发式） |
+| `legacy-drain.py` | 旧引擎排空报告：只观测活动 legacy topic，不删不迁 |
+| `paper_datasets.py` | paper-2027 R3 数据集适配器（MBPP/HumanEval/SWE-bench Lite/tau2-bench） |
+| `validate-pilot-tasks.py` | equal-budget pilot 任务集校验（隐藏验收初始必须失败） |
+
 ## 5. 开发 / 兼容 / 一次性工具
 
 `fake-hermes.py`、`dash-shot.py`、`dash-text.py`、`patch-rsi.py`、

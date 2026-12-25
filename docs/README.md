@@ -27,6 +27,7 @@
 - [工程完善路线图](ROADMAP_ZH.md)
 - [Swarm / Orca 复用对照表：adopt/adapt/reject 与功能面映射](SWARM_ORCA_REUSE_ZH.md)
 - [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
+- [自主进化闭环：设计记录与历史断点（feat/self-evolution）](SELF_EVOLUTION_ZH.md)
 
 ## 研究
 

@@ -97,10 +97,15 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
+./bin/agent-stack setup               # 第一步：5 秒体检，只给一条下一步（只读）
 python3 scripts/bootstrap.py --check   # 能力矩阵：本机 agent/网关/配置，零写入
 python3 scripts/bootstrap.py           # 按探测生成配置（不覆盖已有文件）
-python3 scripts/flow.py setup   # 快速体检：能不能开始、先敲哪一条（只读）
+python3 scripts/flow.py setup   # 等价 agent-stack setup；--init 跑最小配置向导
 ```
+
+想理解某个面板旋钮何时生效、或对照场景预设，用只读的
+`./bin/agent-stack config explain [旋钮]` 与 `./bin/agent-stack config profile [starter|balanced|research]`；
+发布前校验用 `./bin/agent-stack config validate --strict`。
 
 `setup` 会指出缺什么（agent 后端/配置）并只给一条下一步；就绪后提交
 第一个任务。人只记八个动词：`setup / submit / cockpit / watch /
@@ -131,6 +136,12 @@ python3 tests/test-architecture.py
 > Windows 用 `python` 代替 `python3`。Linux 专属（bwrap/systemd/`/proc`）与外部 Hermes 用例会带理由跳过；CI 在 Linux/macOS/Windows 跑同一套。
 
 关闭后 `~/deliverables/<topic>/` 含 `RESULT.md`、`BRIEF.md`、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`。
+
+想离线验证同预算基准管线（不花真额度）：
+
+```bash
+./bin/agent-stack bench   # 默认 fake 模式：只验 harness/账本形状，不是能力分数；真跑加 --mode command --adapter-cmd ...
+```
 
 配置模型访问（仓库不带任何模型配置）：
 

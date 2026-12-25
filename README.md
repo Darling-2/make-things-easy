@@ -98,8 +98,10 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
+./bin/agent-stack setup             # first step: 5s blocked-only check, one next command
 python3 scripts/bootstrap.py --check   # capability matrix, zero writes
 python3 scripts/bootstrap.py           # generate config from what is installed
+# development checks:
 python3 tests/run-local.py          # full portable regression (script-style, not pytest)
 python3 scripts/lint.py
 python3 scripts/docscheck.py

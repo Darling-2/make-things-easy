@@ -42,6 +42,8 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
 from agent_stack.runtime.paths import home as _paths_home, life_dir

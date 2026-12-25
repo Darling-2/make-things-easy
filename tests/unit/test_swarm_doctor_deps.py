@@ -184,7 +184,7 @@ def main() -> int:
             snap = SD.snapshot(
                 store=TopicStore(tmp / "topics"),
                 config_dir=tmp / "config",
-                env={"HOME": str(tmp),
+                env={"HOME": str(tmp), "USERPROFILE": str(tmp),
                      "ORCA_CLI_COMMAND": "definitely-not-orca",
                      "AGENT_STACK_OTEL_ENDPOINT": "https://x.invalid",
                      "AGENT_STACK_OTEL_METRICS_ENDPOINT":

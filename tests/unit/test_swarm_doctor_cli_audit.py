@@ -49,11 +49,15 @@ def check(name: str, cond, detail: str = "") -> bool:
 
 def _run(args: list[str], tmp: Path, extra_env: dict | None = None):
     env = {"PATH": os.environ.get("PATH", ""),
-           "HOME": str(tmp),
+           "HOME": str(tmp), "USERPROFILE": str(tmp),
            "AGENT_STACK_TOPICS": str(tmp / "topics")}
+    for _k in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+        if _k in os.environ:
+            env[_k] = os.environ[_k]
     env.update(extra_env or {})
     return subprocess.run([sys.executable, str(SCRIPT), *args],
-                          capture_output=True, text=True, env=env,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env,
                           cwd=tmp, timeout=60)
 
 

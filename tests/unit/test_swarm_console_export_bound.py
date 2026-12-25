@@ -166,15 +166,26 @@ with tempfile.TemporaryDirectory(prefix="swarm-exp-bound-") as td:
     linked_dir = base / "linked"
     make_export(linked_dir, "real.csv", "csv", t0)
     (linked_dir / "dir.csv").mkdir(parents=True)
-    os.utime(linked_dir / "dir.csv", (t0 + 200, t0 + 200))
+    try:
+        # Windows CRT _wutime 对目录抛 PermissionError；mtime
+        # 只是夹具排序意图，设不上不影响非普通文件判定。
+        os.utime(linked_dir / "dir.csv", (t0 + 200, t0 + 200))
+    except OSError:
+        pass
     try:
         os.symlink(linked_dir / "real.csv",
                    linked_dir / "link.csv")
-        os.utime(linked_dir / "link.csv", (t0 + 300, t0 + 300),
-                 follow_symlinks=False)
         linked = True
     except (OSError, NotImplementedError):
         linked = False
+    if linked:
+        try:
+            os.utime(linked_dir / "link.csv", (t0 + 300, t0 + 300),
+                     follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            # Windows utime 不支持 follow_symlinks=False，但链接
+            # 已建好，记账仍须按 linked=True（否则计数断言必红）。
+            pass
     exports = SV.doctor_history_view(
         env={}, export_dir=linked_dir,
         export_scan_limit=1)["exports"]

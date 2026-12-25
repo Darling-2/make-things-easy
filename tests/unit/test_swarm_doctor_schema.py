@@ -150,7 +150,7 @@ def main() -> int:
 
         # CLI --json 子进程真输出：带版本且过公开校验。
         env = {"PATH": os.environ.get("PATH", ""),
-               "HOME": str(tmp),
+               "HOME": str(tmp), "USERPROFILE": str(tmp),
                "AGENT_STACK_TOPICS": str(tmp / "cli-topics"),
                "AGENT_STACK_TRIGGER_LEDGER":
                    str(tmp / "cli-trigger.jsonl"),
@@ -159,7 +159,8 @@ def main() -> int:
                "AGENT_STACK_LIFE_DIR": str(tmp / "cli-life")}
         r = subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "swarm-doctor.py"),
-             "--json"], capture_output=True, text=True, env=env,
+             "--json"], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env,
             timeout=60)
         try:
             cli_snap = json.loads(r.stdout)

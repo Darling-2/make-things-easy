@@ -121,6 +121,13 @@ check("glob 模式命中", G.run_guardrails(
                              paths=("tests/invariants-core.py",))).blocked)
 check("敏感路径 .env 被阻断", G.run_guardrails(
     [fp], G.GuardrailContext(kind=G.TOOL, paths=(".env",))).blocked)
+check("大写 .ENV/冻结路径同样阻断（大小写不敏感 FS 不可绕）",
+      G.run_guardrails([fp], G.GuardrailContext(
+          kind=G.TOOL, paths=(".ENV",))).blocked
+      and G.run_guardrails([fp], G.GuardrailContext(
+          kind=G.TOOL, paths=("CONFIG/FROZEN.JSON",))).blocked
+      and G.path_matches_patterns("x/.SSH/id_rsa",
+                                  G.DEFAULT_SENSITIVE_PATTERNS))
 check("普通源码路径放行", not G.run_guardrails(
     [fp], G.GuardrailContext(
         kind=G.TOOL, tool_name="write",

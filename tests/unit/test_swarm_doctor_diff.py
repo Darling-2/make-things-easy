@@ -221,7 +221,8 @@ def main() -> int:
         def run(args):
             return subprocess.run(
                 [sys.executable, str(script), *args],
-                capture_output=True, text=True, env=env, timeout=60)
+                capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env, timeout=60)
 
         r = run(["--diff", str(before_p), str(after_p)])
         check("CLI 变差退出 1 且文本含新增警告",

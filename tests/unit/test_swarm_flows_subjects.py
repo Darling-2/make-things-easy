@@ -191,6 +191,14 @@ with tempfile.TemporaryDirectory() as td:
         denied2 = exc
     check("worker_done 群发主体群入队被拦",
           denied2 is not None and "禁止群发" in denied2.reason)
+    # 主体收件人含冒号：Windows 目录名非法，落盘须编码且读面可逆
+    mc = Q.send("a2a:card-9", "直达", sender="coordinator", root=root)
+    check("冒号收件人真入队、inbox/counts 按原名读回",
+          ":" not in mc.path.parent.name
+          and [x.message_id for x in Q.inbox("a2a:card-9", root=root)]
+          == [mc.message_id]
+          and Q.counts(root=root).get("a2a:card-9") == 1,
+          str(mc.path))
 
 print("\n" + "=" * 60)
 print(f"通过 {_ok} / 失败 {len(_bad)}")

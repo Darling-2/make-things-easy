@@ -185,11 +185,13 @@ def path_matches_patterns(path: str, patterns: Sequence[str]) -> str:
     语义），``dir/**`` 表示该目录下全部。相对路径先归一化（去 ``./``
     与前导 ``/``）；绝对路径同样按后缀段匹配 ``**/`` 开头的模式。
     """
-    p = _normalize_path(path)
+    # 大小写不敏感文件系统（Windows/macOS）上 .ENV 与 .env 是
+    # 同一文件：护栏必须 casefold 比较，否则改大小写即绕过。
+    p = _normalize_path(path).casefold()
     if not p:
         return ""
     for raw in patterns:
-        pat = _normalize_path(str(raw))
+        pat = _normalize_path(str(raw)).casefold()
         if not pat:
             continue
         if pat.endswith("/**"):

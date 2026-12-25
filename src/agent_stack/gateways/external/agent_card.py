@@ -30,10 +30,33 @@ HTTP gateway 与 external 工具面。A2A（Agent2Agent）生态的发现入口
     收进 `x-agent-stack` 扩展字段——command 是本机路径，
     不进标准字段、更不该原样对外发布，调用方发布前自行决定
     是否剥掉整个扩展字段（`strip_extensions=True` 可直接剥）。
+
+securitySchemes 声明（第二十二批）：
+  · 只有部署方显式声明才发射 `securitySchemes` + `security`
+    （OpenAPI/A2A 形状）；未声明时两字段都不出现，card 形状
+    与此前逐字节一致——不默认宣称任何鉴权方式。
+  · 声明入口是环境变量（与 description/url 同面）：
+    `AGENT_STACK_CARD_SECURITY=bearer` / `oauth2` / `bearer,oauth2`；
+    oauth2 另需 `AGENT_STACK_CARD_OAUTH_TOKEN_URL`（必填，缺了
+    声明无效）、可选 `AGENT_STACK_CARD_OAUTH_AUTHORIZATION_URL`
+    （给了走 authorizationCode 流，否则 clientCredentials 流）、
+    `AGENT_STACK_CARD_OAUTH_SCOPES`（逗号分隔）。
+  · **一致性口径：声明与 gateway 实际鉴权对不上时拒绝发射**，
+    不走"警告后照发"。card 是给外部系统的发现契约：声明了
+    bearer/oauth2 而 gateway 根本不校验 token（无 token 时只
+    认直连回环），等于告诉客户端"带凭证来、这里有人验"，
+    实际没人验——误导且危险。拒绝时 gateway 回 503 并在
+    响应与日志留痕，部署方要么给 gateway 配 token、要么撤
+    声明、要么显式声明鉴权由前置层终止
+    （`AGENT_STACK_CARD_SECURITY_EXTERNAL=1`，如反向代理/IdP
+    网关已验 OAuth 再转发）。注意 gateway 本体校验的是静态
+    bearer token，不验 OAuth JWT：声明 oauth2 意味着部署方
+    断言前置层完成 OAuth 校验，gateway token 是第二层。
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from agent_stack.store.jsonio import atomic_text
@@ -58,9 +81,125 @@ def _str_list(value) -> list[str]:
     return [s for s in (_text(v) for v in value) if s]
 
 
+#: 可声明的鉴权方式。声明面只认这两类，其余当场报错不猜形状。
+SECURITY_KINDS = ("bearer", "oauth2")
+
+
+def build_security_schemes(declaration: dict | None) -> tuple[dict, list]:
+    """鉴权声明 → (securitySchemes, security) 两字段的值。
+
+    declaration 形状：`{"bearer": True, "oauth2": {"token_url": ...,
+    "authorization_url": ..., "scopes": [...]}}`，两键都可缺。
+    None/空 → ({}, [])，调用方据此不发射两字段。
+    声明写错（未知方式、oauth2 缺 token_url、url 不是 http(s)）
+    一律 ValueError：宁可不发 card，也不发一张形状猜出来的卡。
+    """
+    if not declaration:
+        return {}, []
+    if not isinstance(declaration, dict):
+        raise ValueError("security 声明必须是 dict")
+    unknown = sorted(set(declaration) - set(SECURITY_KINDS))
+    if unknown:
+        raise ValueError(
+            f"未知鉴权声明 {unknown}：只认 {list(SECURITY_KINDS)}")
+    schemes: dict = {}
+    requirements: list = []
+    if declaration.get("bearer"):
+        schemes["bearer"] = {"type": "http", "scheme": "bearer"}
+        requirements.append({"bearer": []})
+    oauth = declaration.get("oauth2")
+    if oauth:
+        if not isinstance(oauth, dict):
+            raise ValueError("oauth2 声明必须是 dict（token_url 等）")
+        token_url = _text(oauth.get("token_url"))
+        if not token_url:
+            raise ValueError(
+                "声明 oauth2 必须给 token_url"
+                "（AGENT_STACK_CARD_OAUTH_TOKEN_URL）")
+        auth_url = _text(oauth.get("authorization_url"))
+        for label, value in (("token_url", token_url),
+                             ("authorization_url", auth_url)):
+            if value and not value.startswith(("https://", "http://")):
+                raise ValueError(f"oauth2 {label} 必须是 http(s) URL")
+        scopes = _str_list(oauth.get("scopes"))
+        flow: dict = {"tokenUrl": token_url,
+                      "scopes": {s: "" for s in scopes}}
+        if auth_url:
+            flow = {"authorizationUrl": auth_url, **flow}
+            flows = {"authorizationCode": flow}
+        else:
+            flows = {"clientCredentials": flow}
+        schemes["oauth2"] = {"type": "oauth2", "flows": flows}
+        requirements.append({"oauth2": scopes})
+    return schemes, requirements
+
+
+def security_declaration_from_env(env=None) -> dict | None:
+    """从环境变量读鉴权声明；未声明返回 None。
+
+    `AGENT_STACK_CARD_SECURITY` 逗号分隔（如 `bearer,oauth2`），
+    写了不认得的词当场 ValueError——拼写错误不能静默变成
+    "没声明鉴权"，那会让部署方以为已声明、客户端却无从得知。
+    """
+    env = os.environ if env is None else env
+    raw = _text(env.get("AGENT_STACK_CARD_SECURITY"))
+    if not raw:
+        return None
+    kinds = [k.strip().lower() for k in raw.split(",") if k.strip()]
+    unknown = sorted(set(kinds) - set(SECURITY_KINDS))
+    if unknown:
+        raise ValueError(
+            f"AGENT_STACK_CARD_SECURITY 不认得 {unknown}："
+            f"只认 {list(SECURITY_KINDS)}")
+    declaration: dict = {}
+    if "bearer" in kinds:
+        declaration["bearer"] = True
+    if "oauth2" in kinds:
+        declaration["oauth2"] = {
+            "token_url": _text(env.get("AGENT_STACK_CARD_OAUTH_TOKEN_URL")),
+            "authorization_url": _text(
+                env.get("AGENT_STACK_CARD_OAUTH_AUTHORIZATION_URL")),
+            "scopes": [s.strip() for s in _text(
+                env.get("AGENT_STACK_CARD_OAUTH_SCOPES")).split(",")
+                if s.strip()],
+        }
+    return declaration or None
+
+
+def external_auth_attested(env=None) -> bool:
+    """部署方是否显式声明鉴权由前置层（反代/IdP 网关）终止。"""
+    env = os.environ if env is None else env
+    return _text(env.get("AGENT_STACK_CARD_SECURITY_EXTERNAL")).lower() \
+        in ("1", "true", "yes")
+
+
+def security_consistency_problems(declaration: dict | None, *,
+                                  gateway_token_configured: bool,
+                                  external_auth: bool = False) -> list[str]:
+    """声明 vs gateway 实际鉴权的一致性问题清单（空 = 一致）。
+
+    口径（见模块 docstring）：声明了 bearer/oauth2 就必须真有
+    token 校验在跑——gateway 配了 token，或部署方显式声明
+    前置层终止鉴权。两者都没有时返回问题，调用方拒绝发射
+    card 并留痕，而不是警告后照发一张没人执行的声明。
+    """
+    if not declaration:
+        return []
+    if gateway_token_configured or external_auth:
+        return []
+    kinds = [k for k in SECURITY_KINDS if declaration.get(k)]
+    return [
+        f"card 声明了 {'/'.join(kinds)} 鉴权，但 gateway 未配置 token"
+        "（无 token 时只接受直连回环，不校验任何凭证）："
+        "给 gateway 配 --token / AGENT_STACK_GATEWAY_TOKEN，"
+        "或撤下 AGENT_STACK_CARD_SECURITY 声明，"
+        "或鉴权确由前置层终止时设 AGENT_STACK_CARD_SECURITY_EXTERNAL=1"]
+
+
 def descriptor_to_card(descriptor: dict, *, url: str = "",
                        version: str = "", description: str = "",
                        provider: dict | None = None,
+                       security: dict | None = None,
                        strip_extensions: bool = False) -> dict:
     """一个 registry 描述符 → 一张 A2A 形状的 Agent Card dict。"""
     if not isinstance(descriptor, dict):
@@ -99,6 +238,11 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
               for cap in _str_list(descriptor.get("capabilities"))]
     if skills:
         card["skills"] = skills
+    # 鉴权声明只在部署方显式给出时发射；未声明两字段都不出现。
+    schemes, requirements = build_security_schemes(security)
+    if schemes:
+        card["securitySchemes"] = schemes
+        card["security"] = requirements
     if not strip_extensions:
         ext: dict = {}
         for key in ("schema", "kind", "protocols", "configured"):
@@ -129,7 +273,8 @@ def cards_for_registry(descriptors: list[dict], *,
 
 def system_card(descriptors: list[dict], *, name: str = "agent-stack",
                 description: str = "", url: str = "",
-                version: str = "") -> tuple[dict | None, list[str]]:
+                version: str = "",
+                security: dict | None = None) -> tuple[dict | None, list[str]]:
     """整个系统的一张 card：能力 = 各可用描述符 capabilities 并集。
 
     返回 `(card, missing)`：description/url 是 A2A 必填面，缺了就
@@ -149,7 +294,7 @@ def system_card(descriptors: list[dict], *, name: str = "agent-stack",
     card = descriptor_to_card(
         {"name": name, "capabilities": caps},
         url=url, version=version, description=description,
-        strip_extensions=True)
+        security=security, strip_extensions=True)
     return card, []
 
 
@@ -160,5 +305,8 @@ def write_card(card: dict, path: Path | str) -> Path:
     return target
 
 
-__all__ = ["WELL_KNOWN_PATH", "cards_for_registry", "descriptor_to_card",
-           "system_card", "write_card"]
+__all__ = ["SECURITY_KINDS", "WELL_KNOWN_PATH",
+           "build_security_schemes", "cards_for_registry",
+           "descriptor_to_card", "external_auth_attested",
+           "security_consistency_problems",
+           "security_declaration_from_env", "system_card", "write_card"]

@@ -320,6 +320,123 @@ def _repo_valid(ws: Path) -> bool:
     return r.returncode == 0
 
 
+# ── git spawn 削减（Windows CI 实证：test_quad_unit 单文件 1459 次
+# git 子进程，Windows 每次 spawn 远贵于 Linux，累积成 300s 超时）──
+# 原则：能用文件系统事实判定的不 spawn；判定不了的照旧问 git。
+# 不削减任何安全检查本身——merge-base 出生检查、config 危险族扫描
+# （gitcmd 内）都保留，只是免掉重复的幂等探活。
+_ENSURED_ROOT: dict[str, tuple] = {}
+_ENSURED_LOCK = threading.Lock()
+
+
+def _stat_sig(p: Path) -> tuple | None:
+    try:
+        st = p.stat()
+    except OSError:  # noqa: swallow（不存在即签名为空，调用方按未确保处理）
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _repo_sig(ws: Path) -> tuple | None:
+    """决定「根提交已确保」结论的文件签名：config + HEAD + 其 ref。
+
+    任一变化（外部改 autocrlf、HEAD 换分支、ref 前进、仓库被删/重建）
+    签名必变，下次 ensure 重新走 git 全检；签名不变则上次结论仍成立。
+    """
+    gitdir = Path(ws) / ".git"
+    if not gitdir.is_dir():
+        return None
+    try:
+        head = (gitdir / "HEAD").read_text(
+            encoding="utf-8", errors="replace").strip()
+    except OSError:  # noqa: swallow（HEAD 读不了签名作废，走 git 全检报错）
+        return None
+    # ref 只记存在性不记 mtime：主线正常前进（merge/commit）不该
+    # 让 memo 失效重跑探活；ref 被删/HEAD 换目标才改变结论。
+    ref_exists = None
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        ref_exists = (gitdir / ref).is_file()
+        if not ref_exists:
+            try:
+                packed = (gitdir / "packed-refs").read_text(
+                    encoding="utf-8", errors="replace")
+                ref_exists = any(
+                    line.rstrip().endswith(f" {ref}")
+                    for line in packed.splitlines())
+            except OSError:  # noqa: swallow（无 packed-refs 即 ref 不存在）
+                ref_exists = False
+    return (_stat_sig(gitdir / "config"), head, ref_exists)
+
+
+def _autocrlf_pinned(ws: Path) -> bool:
+    """`.git/config` 里 core.autocrlf 是否已钉 false（末值胜，同 git）。
+
+    只认字面 false；读不了/形状怪一律 False，调用方走 `git config`
+    写一遍（git 自己校验），不靠解析猜。
+    """
+    try:
+        text = (Path(ws) / ".git" / "config").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:  # noqa: swallow（读不了就当没钉，git config 写时自会报错）
+        return False
+    section = ""
+    value = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line[1:].split("]")[0].strip().lower()
+            continue
+        if section == "core" and "=" in line:
+            key, _, val = line.partition("=")
+            if key.strip().lower() == "autocrlf":
+                value = val.strip().lower()
+    return value == "false"
+
+
+def _branch_exists(ws: Path, branch: str) -> bool:
+    """分支 ref 是否存在（松散 ref 文件或 packed-refs），免 rev-parse。"""
+    gitdir = Path(ws) / ".git"
+    if (gitdir / "refs" / "heads" / branch).is_file():
+        return True
+    try:
+        packed = (gitdir / "packed-refs").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:  # noqa: swallow（没有 packed-refs 就只有松散 ref 一处）
+        return False
+    return any(line.rstrip().endswith(f" refs/heads/{branch}")
+               for line in packed.splitlines())
+
+
+def _worktree_registered(ws: Path, d: Path) -> bool:
+    """git 是否还记着 d 这棵 worktree（.git/worktrees/*/gitdir 指针）。
+
+    没注册时 `worktree remove/prune` 是纯空转 spawn；注册表在文件
+    系统上可直接判定。路径比较走 realpath+normcase（Windows 大小写
+    与分隔符不敏感、符号链接父目录都归一）。
+    """
+    registry = Path(ws) / ".git" / "worktrees"
+    if not registry.is_dir():
+        return False
+    target = os.path.normcase(os.path.realpath(str(d)))
+    try:
+        entries = list(registry.glob("*/gitdir"))
+    except OSError:  # noqa: swallow（注册表读不了按已注册处理，照旧 spawn 清理）
+        return True
+    for gitdir_file in entries:
+        try:
+            raw = gitdir_file.read_text(
+                encoding="utf-8", errors="replace").strip()
+        except OSError:  # noqa: swallow（单条读不了跳过，其余照常比对）
+            continue
+        p = Path(raw)
+        if p.name == ".git":
+            p = p.parent
+        if os.path.normcase(os.path.realpath(str(p))) == target:
+            return True
+    return False
+
+
 def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> None:
     """保证 workspace 至少有一个根提交（HEAD 可解析）。
 
@@ -337,21 +454,43 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
       自愈，不烧产物轮数。
     """
     ws = Path(ws)
+    # 签名 memo：同一仓库每建一棵 worktree 都调这里，健康仓库的
+    # 三次探活 spawn（valid/config/head）纯空转。签名不变=上次
+    # 「有效+已出生+autocrlf 已钉」结论仍成立，直接返回；任一
+    # 相关文件变化签名必变，重新全检（见 _repo_sig）。
+    sig = _repo_sig(ws)
+    if sig is not None:
+        with _ENSURED_LOCK:
+            if _ENSURED_ROOT.get(str(ws)) == sig:
+                return
     if not (ws / ".git").exists():
         _git(["init", "-q"], cwd=str(ws), capture_output=True)
-    if _repo_valid(ws):
+    # 一次 rev-parse 同时判有效与出生：有效+unborn 时 stdout 有
+    # gitdir 行但 rc!=0；无效仓库 stdout 为空。原三 spawn 合一。
+    probe = _git(["rev-parse", "--git-dir", "--verify", "-q", "HEAD"],
+                 cwd=str(ws), capture_output=True, text=True)
+    valid = bool((probe.stdout or "").strip())
+    born = probe.returncode == 0
+    if valid and not _autocrlf_pinned(ws):
         # Worktree exports are pinned by the exact file bytes in their manifest.
         # A global core.autocrlf=true rewrites LF files on checkout and invalidates
         # those hashes after a commit, so workspace repositories own this setting.
+        # --replace-all：外部追加可让 core.autocrlf 在 config 里出现多值
+        # （先 false 后 true），普通 `git config key value` 对多值直接报错
+        # "cannot overwrite multiple values"，钉不回去；replace-all 收敛为单值。
         configured = _git([
-            "config", "core.autocrlf", "false"],
+            "config", "--replace-all", "core.autocrlf", "false"],
             cwd=str(ws), capture_output=True, text=True)
         if configured.returncode != 0:
             detail = ((configured.stderr or "") + (configured.stdout or "")).strip()[:160]
             raise RuntimeError(f"workspace 无法固定 Git 换行策略：{detail}")
-    if _head_born(ws):
+    if born:
+        sig = _repo_sig(ws)
+        if sig is not None:
+            with _ENSURED_LOCK:
+                _ENSURED_ROOT[str(ws)] = sig
         return
-    if not _repo_valid(ws):
+    if not valid:
         # .git 在但无效（半初始化/损坏）：strict=False 让路给 make_worktree
         # 的自愈路（那里会重新 init），strict=True 直接抛。
         if strict:
@@ -367,6 +506,10 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
     if not _head_born(ws):
         detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
         raise RuntimeError(f"workspace 建不出根提交（HEAD 仍 unborn）：{detail or 'commit 未产生提交'}")
+    sig = _repo_sig(ws)
+    if sig is not None:
+        with _ENSURED_LOCK:
+            _ENSURED_ROOT[str(ws)] = sig
 
 
 def ensure_git(ws: Path) -> None:
@@ -403,11 +546,17 @@ def make_worktree(ws: Path, topic: str, tid: str,
     # 建 worktree 会动仓库共享的 .git/worktrees 元数据，必须和 merge 串行
     with repo_lock(ws):
         _ensure_root_commit(ws, strict=False)
-        _git(["worktree", "remove", "--force", str(d)],
-                  cwd=str(ws), capture_output=True)
-        shutil.rmtree(d, ignore_errors=True)
-        # 清掉"目录已删、git 还记着"的残留注册，否则 add 必然失败
-        _git(["worktree", "prune"], cwd=str(ws), capture_output=True)
+        # 注册表里没有这棵树时 remove/prune 是空转 spawn（首建常态）；
+        # 有注册才摘除，摘完仍残留（目录已删的死注册）才 prune。
+        if _worktree_registered(ws, d):
+            _git(["worktree", "remove", "--force", str(d)],
+                      cwd=str(ws), capture_output=True)
+            shutil.rmtree(d, ignore_errors=True)
+            # 清掉"目录已删、git 还记着"的残留注册，否则 add 必然失败
+            if _worktree_registered(ws, d):
+                _git(["worktree", "prune"], cwd=str(ws), capture_output=True)
+        else:
+            shutil.rmtree(d, ignore_errors=True)
 
         def _add() -> object:
             # 分支尖端保留（2026-11-20 孤儿实锤）：`-B` 不带起点会把分支
@@ -416,12 +565,10 @@ def make_worktree(ws: Path, topic: str, tid: str,
             # 自身（存在时）：重建后 worktree 停在上一轮已提交状态，fresh
             # 会话从磁盘看到真实进度接着干。11-04 教训的正解是"磁盘与
             # 记忆一致"，而不是双双清零；分支不存在（首轮）才用默认起点。
-            tip = _git([
-                "rev-parse", "-q", "--verify",
-                 f"refs/heads/pipe/{topic}/{tid}"],
-                cwd=str(ws), capture_output=True, text=True)
+            # 分支尖端存在性是文件系统事实（松散 ref / packed-refs），
+            # 不必 rev-parse spawn；add 本身仍由 git 校验起点。
             start = ([f"pipe/{topic}/{tid}"]
-                     if tip.returncode == 0 and (tip.stdout or "").strip()
+                     if _branch_exists(ws, f"pipe/{topic}/{tid}")
                      else [])
             return _git([
                 "worktree", "add", "-q", "-B", f"pipe/{topic}/{tid}",
@@ -1085,13 +1232,17 @@ def remove_isolated_tree(ws: Path, path: Path | str, branch: str) -> None:
     ws = Path(ws)
     try:
         with repo_lock(ws):
-            _git(["worktree", "remove", "--force", str(path)],
-                      cwd=str(ws), capture_output=True)
+            registered = _worktree_registered(ws, Path(path))
+            if registered:
+                _git(["worktree", "remove", "--force", str(path)],
+                          cwd=str(ws), capture_output=True)
             shutil.rmtree(Path(path), ignore_errors=True)
-            if branch:
+            if branch and _branch_exists(ws, branch):
                 _git(["branch", "-D", branch],
                           cwd=str(ws), capture_output=True)
-            _git(["worktree", "prune"], cwd=str(ws), capture_output=True)
+            # remove 成功即注销；只有残留死注册才需要 prune spawn。
+            if registered and _worktree_registered(ws, Path(path)):
+                _git(["worktree", "prune"], cwd=str(ws), capture_output=True)
     except Exception:  # noqa: BLE001  # noqa: swallow（清理失败只留临时目录，不影响已合并结果）
         pass
 

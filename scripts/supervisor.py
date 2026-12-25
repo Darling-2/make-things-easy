@@ -111,6 +111,31 @@ def log(msg: str, **fields) -> None:
         pass
 
 
+def _a2a_push_hints_once(seen: set) -> list[dict]:
+    """A2A push 轮询互斥提示巡检（第十九批，只留痕不改推进）。
+
+    开关 AGENT_STACK_A2A_PUSH_HINTS 默认关：关时连账本都不读，
+    返回空，巡检行为与接线前一致。开时读 push 账本，最新一条
+    已 final 的 task 产提示；seen 按 event_id 去重，同一终态
+    只提示一次（supervisor 重启后会再提示一次——留痕面可接受，
+    不为它建持久状态）。提示只进日志/state，不取消任何
+    a2a_delegate 轮询、不推进 unit：push 可能来自别的 client，
+    互斥裁决归上层显式决定。
+    """
+    from agent_stack.gateways.external import a2a_push
+
+    if not a2a_push.hints_enabled():
+        return []
+    fresh = []
+    for hint in a2a_push.poll_exclusion_hints():
+        key = hint["event_id"] or f"{hint['task_id']}:{hint['state']}"
+        if key in seen:
+            continue
+        seen.add(key)
+        fresh.append(hint)
+    return fresh
+
+
 def _save_state(d: dict) -> None:
     PSTATE.JsonState(STATE.parent).write(STATE.name, d)
 
@@ -477,6 +502,8 @@ def main() -> int:
     next_trigger_pump = 0.0
     next_rotate = 0.0
     beat_watch: dict = {}
+    next_push_hints = 0.0
+    push_hints_seen: set = set()
     gw_fail = 0
 
     while not stop["flag"]:
@@ -624,6 +651,24 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     # 配置坏了要喊出来，但不能拖死监督循环。
                     log(f"触发源巡检失败（已忽略）：{type(exc).__name__}: {exc}")
+
+            # ── 3.7 A2A push 轮询互斥提示：只留痕，不改推进 ──
+            # 开关 AGENT_STACK_A2A_PUSH_HINTS 默认关，关时不读账本。
+            if time.time() >= next_push_hints:
+                next_push_hints = time.time() + 60
+                try:
+                    fresh = _a2a_push_hints_once(push_hints_seen)
+                    if fresh:
+                        log("A2A push 轮询互斥提示（仅留痕）",
+                            hints=[{"task_id": h["task_id"],
+                                    "state": h["state"]} for h in fresh])
+                        state["a2a_push_hints"] = {
+                            "at": now(), "count": len(fresh),
+                            "tasks": [h["task_id"] for h in fresh]}
+                except Exception as exc:  # noqa: BLE001
+                    # 账本读坏要喊出来，但不能拖死监督循环。
+                    log(f"A2A push 提示巡检失败（已忽略）："
+                        f"{type(exc).__name__}: {exc}")
 
             # ── 4. 网关可达性（唯一的时间驱动，且自适应退避）──
             if time.time() >= next_probe:

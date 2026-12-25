@@ -7,12 +7,19 @@ gen_ai.usage.input_tokens / gen_ai.usage.output_tokens）。
 本模块只做形状翻译：账本仍是事实源，导出是只读投影，删掉它系统照常跑。
 
 trace_id/span_id 确定性生成：attempt span_id 由 attempt_id 派生
-（无 id 的旧行回落稳定字段+行号，与旧导出兼容），同一账本重复
-导出得到同一批 id，摄入端可去重。时间用账面真实时间：
+（无 id 的旧行回落稳定字段+行号，与旧导出兼容），其余由
+topic/unit/gate 等稳定字段 sha256 生成；同一账本重复导出得到
+同一批 id，摄入端可去重，父子关系可重建。时间用账面真实时间：
 attempt 的 ts_utc 是记账（结束）时刻，start = started_ts_utc 或
 ts_utc - wall_s；unit event 的 ts 字符串/数值同样解析。账本没有
 时间戳时不伪造 start/end（写 null），只有 wall_s 时给 duration。
-spans_from_topic 补 unit 容器 span，attempt/event 的 parent 不悬空。
+spans_from_topic 补 unit 容器 span，attempt/event 的 parent 不悬空；
+checker 面板分歧率与 unit 终态的 span 生产面也在 spans_from_topic
+（第二十八批）：只从账本已有数据派生，缺失不编造，metrics 面
+（apps/otel_metrics.record_spans）据此真覆盖四类指标。容器与
+普通 event span 的 duration_s 写 None——record_spans 对任何带
+duration 的 span 记耗时，容器跨度/event 瞬时值混进去会污染
+耗时指标；真实耗时只认 attempt wall 与终态 active_s。
 """
 from __future__ import annotations
 
@@ -157,9 +164,49 @@ def attempt_to_span(row: dict, *, topic: str = "", index: int = 0) -> dict:
     }
 
 
+def _valid_rate(value):
+    """checker 分歧率只认 0–1 的真数；缺失/越界/布尔一律 None 不编造。"""
+    rate = _num(value)
+    return float(rate) if rate is not None and 0.0 <= rate <= 1.0 else None
+
+
+def _checker_attrs(event: dict) -> dict:
+    """从两种真实账本形状提 checker 面板属性（第二十八批生产面）：
+
+    * topic 事件账 ``*.review`` 的 ``panel`` dict（review_loop 落账，
+      PanelVerdict.to_dict 形状：disagreement_rate/topology/conclusion）；
+    * unit 事件 ``unit.checker.panel`` 的顶层 ``disagreement_rate``
+      + ``mode``（quad_runner F1 面板落账，mode 即拓扑名，无结论词）。
+    分歧率不合法时不写该属性——metrics 派生据此跳过，不拿 0 冒充无分歧。
+    """
+    panel = event.get("panel") if isinstance(
+        event.get("panel"), dict) else {}
+    attrs: dict = {}
+    rate = _valid_rate(panel.get("disagreement_rate",
+                                 event.get("disagreement_rate")))
+    if rate is not None:
+        attrs["agent_stack.checker.disagreement_rate"] = rate
+    topology = str(panel.get("topology") or event.get("mode") or "")
+    if topology:
+        attrs["agent_stack.checker.topology"] = topology
+    conclusion = str(panel.get("conclusion") or "")
+    if conclusion:
+        attrs["agent_stack.checker.conclusion"] = conclusion
+    for src, dst in (("valid_votes", "agent_stack.checker.valid_votes"),
+                     ("infra_votes", "agent_stack.checker.infra_votes")):
+        if _num(panel.get(src)) is not None:
+            attrs[dst] = int(panel[src])
+    return attrs
+
+
 def event_to_span(event: dict, *, topic: str = "", unit_id: str = "",
                   index: int = 0) -> dict:
-    """一条 unit event → span event 形状的独立 span（无模型用量）。"""
+    """一条 unit/topic event → span event 形状的独立 span（无模型用量）。
+
+    checker 面板事件（panel dict 或 unit.checker.panel）额外带
+    disagreement_rate/topology/conclusion 属性，供 metrics 派生；
+    账本没有的字段不写（见 _checker_attrs）。
+    """
     event = event or {}
     name = str(event.get("event") or event.get("type") or "event")
     start_ns = (_parse_ts_ns(event.get("ts_utc"))
@@ -169,6 +216,16 @@ def event_to_span(event: dict, *, topic: str = "", unit_id: str = "",
     span_id = (_hex(f"event|{topic}|{unit_id}|{event_id}", 16)
                if event_id else
                _hex(f"event|{topic}|{unit_id}|{name}|{index}", 16))
+    attrs = {"gen_ai.operation.name": "invoke_agent",
+             "agent_stack.topic": topic,
+             "agent_stack.unit_id": unit_id,
+             "agent_stack.event": name}
+    if event.get("gate"):
+        attrs["agent_stack.gate"] = str(event["gate"])
+    attrs.update(_checker_attrs(event))
+    conclusion = attrs.get("agent_stack.checker.conclusion", "")
+    failed = ("fail" in name or "error" in name
+              or conclusion in ("reject", "infra"))
     return {
         "schema": SCHEMA,
         "trace_id": trace_id(topic or unit_id),
@@ -176,21 +233,101 @@ def event_to_span(event: dict, *, topic: str = "", unit_id: str = "",
         "parent_span_id": unit_span_id(topic, unit_id) if unit_id else None,
         "name": name,
         "kind": "INTERNAL",
-        "status": {"code": "ERROR" if "fail" in name or "error" in name
-                   else "OK", "message": ""},
+        "status": {"code": "ERROR" if failed else "OK",
+                   "message": conclusion},
         "start_time_unix_nano": start_ns,
         "end_time_unix_nano": start_ns,
-        "duration_s": 0.0 if start_ns is not None else None,
-        "attributes": {"gen_ai.operation.name": "invoke_agent",
-                       "agent_stack.topic": topic,
-                       "agent_stack.unit_id": unit_id,
-                       "agent_stack.event": name},
+        # 瞬时事件不写 duration：0 会被 metrics 当真耗时样本。
+        # 终态事件的真耗时由 spans_from_topic 用 active_s 补。
+        "duration_s": None,
+        "attributes": attrs,
         "events": [],
     }
 
 
+_TERMINAL_PHASES = {"COMPLETED": "completed", "FAILED": "failed"}
+
+
+def _unit_records(root: Path) -> dict:
+    """nodes/<unit>/unit.json → {unit_id: record}；坏文件跳过不编造。"""
+    records: dict = {}
+    for path in sorted(root.glob("nodes/*/unit.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（坏 unit 记录跳过，终态不猜）
+            continue
+        if isinstance(record, dict):
+            records[str(record.get("unit_id") or path.parent.name)] = record
+    return records
+
+
+def _terminal_span(record: dict, *, topic: str, outcome: str) -> dict:
+    """unit 记录终态 → unit.completed/failed span（事件缺失时补产）。
+
+    只在 phase 已是 COMPLETED/FAILED 时由调用方产出；execution_mode
+    与 usage.active_s 只在账本真有值时带（active_s 为 0 多半是未记账，
+    不写假耗时）。failure_reason 不进 span，避免把自由文本外发。
+    """
+    unit = str(record.get("unit_id") or "")
+    name = f"unit.{outcome}"
+    attrs = {"gen_ai.operation.name": "invoke_agent",
+             "agent_stack.topic": topic,
+             "agent_stack.unit_id": unit,
+             "agent_stack.event": name,
+             "agent_stack.terminal_source": "unit_record"}
+    if record.get("execution_mode"):
+        attrs["agent_stack.execution_mode"] = str(record["execution_mode"])
+    active = _num((record.get("usage") or {}).get("active_s")
+                  if isinstance(record.get("usage"), dict) else None)
+    return {
+        "schema": SCHEMA,
+        "trace_id": trace_id(topic or unit),
+        "span_id": _hex(f"terminal|{topic}|{unit}|{outcome}", 16),
+        "parent_span_id": unit_span_id(topic, unit) if unit else None,
+        "name": name,
+        "kind": "INTERNAL",
+        "status": {"code": "ERROR" if outcome == "failed" else "OK",
+                   "message": outcome},
+        "start_time_unix_nano": None,
+        "end_time_unix_nano": None,
+        "duration_s": float(active) if active and active > 0 else None,
+        "attributes": attrs,
+        "events": [],
+    }
+
+
+def _read_events(path: Path) -> list:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:  # noqa: swallow（坏/缺事件文件跳过，其余 span 仍导出）
+        return []
+    events = []
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:  # noqa: swallow（坏行跳过，保留其余事件）
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
 def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
-    """读一个 Topic 的 attempts.jsonl + 各 Unit events.jsonl → spans。"""
+    """一个 Topic 的账本 → spans（attempt + 事件 + unit 终态）。
+
+    来源（第二十八批补齐生产面，此前 metrics 派生认的形状账本不产）：
+    * attempts.jsonl → attempt span；
+    * nodes/<unit>/events.jsonl（QuadStore 真实目录；旧 units/ 兼容）
+      → unit 事件 span，含 unit.completed/failed 与
+      unit.checker.panel（带 disagreement_rate 属性）；
+    * topic 根 events.jsonl 里带 panel 的审查事件 → checker span
+      （其余 topic 事件不展开，避免 trace 面无界膨胀）；
+    * nodes/<unit>/unit.json 终态补产：phase 已 COMPLETED/FAILED
+      但事件账没有对应 unit.completed/failed 时补一条终态 span
+      （失败路径不都落终态事件，记录才是终态权威）；按
+      (unit, outcome) 去重，事件与记录不双计，事件 span 用记录
+      补 execution_mode 与真耗时（phase 与事件结局一致时）。
+    """
     from agent_stack.flow.attempt_ledger import read_attempts
     root = Path(topic_dir)
     name = topic or root.name
@@ -203,23 +340,54 @@ def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
             unit_parents[str(r["unit_id"])] = str(r.get("parent_id") or "")
         if r.get("parent_id"):
             unit_parents.setdefault(str(r["parent_id"]), "")
-    for events_path in sorted(root.glob("units/*/events.jsonl")):
+    records = _unit_records(root)
+    for unit, record in records.items():
+        parent = str(record.get("parent_id") or "")
+        if unit not in unit_parents or parent:
+            unit_parents[unit] = parent
+        if parent:
+            unit_parents.setdefault(parent, "")
+    seen_terminal: set = set()
+    event_paths = sorted(set(root.glob("nodes/*/events.jsonl"))
+                         | set(root.glob("units/*/events.jsonl")))
+    for events_path in event_paths:
+        unit_parents.setdefault(events_path.parent.name, "")
         unit = events_path.parent.name
-        try:
-            lines = events_path.read_text(encoding="utf-8").splitlines()
-        except OSError:  # noqa: swallow（坏/缺事件文件跳过，attempt span 仍导出）
+        for i, event in enumerate(_read_events(events_path)):
+            span = event_to_span(event, topic=name, unit_id=unit, index=i)
+            outcome = str(event.get("event") or "").rsplit(".", 1)[-1]
+            if event.get("event") in ("unit.completed", "unit.failed"):
+                seen_terminal.add((unit, outcome))
+                record = records.get(unit) or {}
+                if record.get("execution_mode"):
+                    span["attributes"]["agent_stack.execution_mode"] = str(
+                        record["execution_mode"])
+                if _TERMINAL_PHASES.get(str(record.get("phase") or "")) \
+                        == outcome:
+                    active = _num((record.get("usage") or {}).get(
+                        "active_s") if isinstance(
+                            record.get("usage"), dict) else None)
+                    if active and active > 0:
+                        span["duration_s"] = float(active)
+                span["attributes"]["agent_stack.terminal_source"] = "event"
+            spans.append(span)
+    for i, event in enumerate(_read_events(root / "events.jsonl")):
+        if not isinstance(event.get("panel"), dict):
             continue
-        for i, line in enumerate(lines):
-            try:
-                event = json.loads(line)
-            except ValueError:  # noqa: swallow（坏行跳过，保留其余事件）
-                continue
-            if isinstance(event, dict):
-                spans.append(event_to_span(event, topic=name,
-                                           unit_id=unit, index=i))
-                unit_parents.setdefault(unit, "")
-    # 补 unit 容器 span：attempt/event 的 parent_span_id 指向这里，
-    # 不悬空。时间取子 span 的真实 min/max，无子时间则 null 不伪造。
+        target = str(event.get("target") or "")
+        if target:
+            unit_parents.setdefault(target, "")
+        spans.append(event_to_span(
+            event, topic=name, unit_id=target, index=i))
+    for unit, record in sorted(records.items()):
+        outcome = _TERMINAL_PHASES.get(str(record.get("phase") or ""))
+        if outcome and (unit, outcome) not in seen_terminal:
+            spans.append(_terminal_span(record, topic=name,
+                                        outcome=outcome))
+    # 补 unit 容器 span：attempt/event/终态的 parent_span_id 指向
+    # 这里，不悬空。时间取子 span 的真实 min/max，无子时间则
+    # null 不伪造；duration_s 写 None 防 metrics 把容器跨度
+    # 当耗时样本（见模块头）。
     containers = []
     for unit, parent in sorted(unit_parents.items()):
         sid = unit_span_id(name, unit)
@@ -228,8 +396,6 @@ def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
                   if sp.get("start_time_unix_nano") is not None]
         ends = [sp["end_time_unix_nano"] for sp in kids
                 if sp.get("end_time_unix_nano") is not None]
-        start_ns = min(starts) if starts else None
-        end_ns = max(ends) if ends else None
         containers.append({
             "schema": SCHEMA,
             "trace_id": trace_id(name),
@@ -242,11 +408,9 @@ def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
             "status": {"code": "ERROR" if any(
                 sp["status"]["code"] == "ERROR" for sp in kids) else "OK",
                 "message": ""},
-            "start_time_unix_nano": start_ns,
-            "end_time_unix_nano": end_ns,
-            "duration_s": (max(0.0, (end_ns - start_ns) / 1e9)
-                           if start_ns is not None and end_ns is not None
-                           else None),
+            "start_time_unix_nano": min(starts) if starts else None,
+            "end_time_unix_nano": max(ends) if ends else None,
+            "duration_s": None,
             "attributes": {"gen_ai.operation.name": "invoke_agent",
                            "agent_stack.topic": name,
                            "agent_stack.unit_id": unit,

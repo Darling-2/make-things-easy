@@ -387,6 +387,37 @@ class ApiAgent:
         self._mcp_surface = opts.get("_mcp_surface")  # 测试注入
         self._mcp_tools: list[dict] = []
         self._mcp_errors: list[str] = []
+        # 工具执行前审批（第十三批）：opts.tool_approval 显式 true/false
+        # 覆盖环境开关 AGENT_STACK_TOOL_APPROVAL（默认关）。关时工具
+        # 执行点不咨询审批面，行为与接线前逐字节一致（meta 也不加键）。
+        ta_opt = opts.get("tool_approval")
+        self.tool_approval = ta_opt if isinstance(ta_opt, bool) else None
+        self._approval_log: list[dict] = []
+
+    def _approval_enabled(self) -> bool:
+        if self.tool_approval is not None:
+            return self.tool_approval
+        from agent_stack.agents import tool_approval as TA
+        return TA.enabled()
+
+    def _approve_tool(self, req: RunRequest, name: str,
+                      args: dict) -> str:
+        """审批闸：返回空串放行，非空是回给模型的未执行理由。
+
+        只读工具在策略面直接放行不建 gate；写/执行/外发/未知类
+        走 decision gate（sink 由 flow 层安装，未安装 fail-closed）。
+        每次判定进 _approval_log 随 meta 留痕（开关开时）。
+        """
+        from agent_stack.agents import tool_approval as TA
+        outcome = TA.request_approval(name, args, context={
+            "topic": req.topic, "key": req.key, "role": req.role})
+        self._approval_log.append(outcome.to_dict())
+        if outcome.allowed:
+            return ""
+        gate = f"，gate={outcome.gate_id}" if outcome.gate_id else ""
+        return (f"ERROR: 工具 {name} 未获执行前审批"
+                f"（{outcome.decision}{gate}），未执行。"
+                f"{outcome.detail} 请换路继续，或等裁决后重试同一调用。")
 
     # ── 协议 ────────────────────────────────────────────────
     def _negotiated(self, model: str) -> frozenset:
@@ -751,6 +782,7 @@ class ApiAgent:
     # ── 主入口 ──────────────────────────────────────────────
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
+        self._approval_log = []
         if not self.endpoint:
             return RunResult(
                 rc=1,
@@ -912,7 +944,10 @@ class ApiAgent:
             name = _TOOL_ALIASES.get(name, name)
             if tools and name in tools:
                 args = action.get("args") if isinstance(action.get("args"), dict) else {}
-                result_text = self._tool(req, name, args)[:MAX_TOOL_OUTPUT]
+                deny = self._approve_tool(req, name, args) \
+                    if self._approval_enabled() else ""
+                result_text = (deny or self._tool(req, name, args))[
+                    :MAX_TOOL_OUTPUT]
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user",
                                  "content": f"TOOL_RESULT {name}:\n{result_text}"})
@@ -925,8 +960,7 @@ class ApiAgent:
                 output_tokens=total_out,
                 elapsed=round(time.time() - started, 1),
                 conversation=messages,
-                meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                      "tools": self.tools, "steps": step,
+                meta={**self._meta(step),
                       "negotiated_params": sorted(self._negotiated(
                           req.model or self.model))})
         return RunResult(
@@ -935,8 +969,14 @@ class ApiAgent:
             elapsed=round(time.time() - started, 1),
             error=f"工具循环超过 max_steps={self.max_steps}",
             conversation=messages,
-            meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                  "tools": self.tools, "steps": steps})
+            meta=self._meta(steps))
+
+    def _meta(self, steps: int) -> dict:
+        meta = {"protocol": PROTOCOL, "backend": "api-default-agent",
+                "tools": self.tools, "steps": steps}
+        if self._approval_log:
+            meta["tool_approvals"] = list(self._approval_log)
+        return meta
 
 
 __all__ = ["ApiAgent", "PROTOCOL"]

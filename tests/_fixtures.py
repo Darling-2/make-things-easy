@@ -106,7 +106,7 @@ class Harness:
         return 0
 
 
-_ENV_KEYS = ("HOME", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
+_ENV_KEYS = ("HOME", "USERPROFILE", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
              "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
              "AGENT_STACK_QUEUE", "AGENT_STACK_HANDOFF_DIR",
              "AGENT_STACK_PROFILE")
@@ -133,6 +133,7 @@ def tmp_home(prefix: str = "stack-test-", *, install: bool = False,
     saved = {k: os.environ.get(k) for k in _ENV_KEYS}
     queue = home / ".hermes" / "autonomous" / "message_queue"
     os.environ["HOME"] = str(home)
+    os.environ["USERPROFILE"] = str(home)  # Windows Path.home() 认它不认 HOME
     os.environ["AGENT_STACK_HOME"] = str(home)
     os.environ["AGENT_STACK_ROOT"] = str(home / "agent-stack")
     os.environ["AGENT_STACK_TOPICS"] = str(home / "topics")

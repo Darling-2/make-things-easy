@@ -9,7 +9,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.84.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.85.0-informational)](CHANGELOG.md)
 
 [English](README.md) · **简体中文**
 

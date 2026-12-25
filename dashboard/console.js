@@ -304,6 +304,7 @@ const state = { tab: "overview", topics: [], current: "", detail: null,
   eventsAt: 0,
   diag: null, diagAt: 0, diagFilter: "all", diagArea: "",
   diagTopic: "", diagTrace: null, diagTraceAt: 0, diagSrc: "all",
+  swarm: null, swarmAt: 0, swarmTopic: "",
   topicFilter: "", lang: "zh" };
 // 主题表排序持久化：用户的阅读习惯跨会话保留（坏值回落默认序）。
 try { state.topicSort = JSON.parse(localStorage.getItem("agentstack.topicsort") || "") || { k: "", dir: 1 }; }
@@ -354,12 +355,12 @@ const trSub = (t) => {
 // TAB_CN 同时是 setTab 的闸（不在这里的 tab 切不进去）、深链 #tab= 的白名单、
 // 顶栏标题的文案源。顺序与侧栏一致：观察 → 理解 → 操作。
 const TAB_CN = { overview: "总览", topology: "项目", deliverables: "交付物",
-  topics: "全部主题", events: "事件", diagnostics: "诊断",
+  topics: "全部主题", events: "事件", diagnostics: "诊断", swarm: "Swarm 面",
   logic: "运行逻辑", sysgraph: "运行时架构", architecture: "代码分层",
   settings: "设置" };
 const TAB_EN = { overview: "Overview", topology: "Projects",
   deliverables: "Deliverables", topics: "Themes", events: "Events",
-  diagnostics: "Diagnostics",
+  diagnostics: "Diagnostics", swarm: "Swarm",
   logic: "Workflow", sysgraph: "Runtime", architecture: "Codebase",
   settings: "Settings" };
 
@@ -1561,6 +1562,7 @@ const PALETTE_PAGES = [
   ["topics", "全部主题", "全部主题表 · 队列控制", "04"],
   ["events", "事件", "全部账本事件 · 按来源筛选", "05"],
   ["diagnostics", "诊断", "系统体检、证据链与项目追踪", "06"],
+  ["swarm", "Swarm 面", "gate / 工具审批 / A2A / Orca / guardrail 只读投影", "11"],
   ["logic", "运行逻辑", "阶段轨、调用顺序与循环预算", "07"],
   ["sysgraph", "运行时架构", "进程、端口与通道", "08"],
   ["architecture", "代码分层", "分层、角色与入口闭合", "09"],
@@ -4578,6 +4580,1384 @@ $("#dg-src").onclick = (e) => {
   renderDiagTrace();
 };
 
+// ── Swarm 面（第二十六批）：十五面只读投影渲染（第六十七批扩 handoff 面） ─────────────
+// 数据 GET /api/console/swarm（apps/swarm_views.swarm_overview）。
+// 纪律与数据层一致：null/缺失写「未知」不写 0；0 只在真数过为零时
+// 出现；每面带 source。Orca 面 disabled/unavailable 明说原因。
+const swUnk = () => `<span class="sw-unk">${esc(tr("未知", "unknown"))}</span>`;
+const swNum = (v) => (v === null || v === undefined || v === "") ? swUnk() : esc(v);
+const swPct = (v) => (v === null || v === undefined)
+  ? `<span class="sw-unk">${esc(tr("无样本", "no samples"))}</span>`
+  : esc((Number(v) * 100).toFixed(1) + "%");
+const swWait = (v) => {
+  if (v === null || v === undefined) return tr("等待时长未知", "wait unknown");
+  const n = Number(v);
+  if (n < 90) return tr(`已等 ${n} 秒`, `waiting ${n}s`);
+  if (n < 5400) return tr(`已等 ${Math.round(n / 60)} 分钟`, `waiting ${Math.round(n / 60)}m`);
+  return tr(`已等 ${(n / 3600).toFixed(1)} 小时`, `waiting ${(n / 3600).toFixed(1)}h`);
+};
+const swChips = (obj) => {
+  const rows = Object.entries(obj || {});
+  if (!rows.length) return "";
+  return `<div class="sw-chips">${rows.map(([k, v]) =>
+    `<span class="sw-chip">${esc(k)} <b>${swNum(v)}</b></span>`).join("")}</div>`;
+};
+const swNums = (pairs) => `<div class="sw-nums">${pairs.map(([label, v]) =>
+  `<div class="n"><b>${v}</b><span>${esc(label)}</span></div>`).join("")}</div>`;
+const swCard = (title, face, body) => `<div class="card sw-card"><h3>${esc(title)}</h3>`
+  + `<div class="src">${esc((face && face.source) || "")}</div>${body}</div>`;
+const swEmpty = (zh, en) => `<div class="empty">${esc(tr(zh, en))}</div>`;
+
+function swGates(f) {
+  // decision 面（第四十一批补 expired/轮转段数）：gate_counts 全状态
+  // 计数、expired 墓碑行（过期解除阻塞明说不静默）、账本轮转段数
+  // 共用 swLedgerRotation。缺失明说：子面缺失/账本读不到计数未知
+  // 不写 0；真零（数过没有）照常渲染。计数只覆盖轮转保留段。
+  if (!f) return swCard(tr("待裁决 gate", "Pending gates"), f,
+    swEmpty("这一面没有数据（不是没有待裁决）。", "No data for this face (not zero pending)."));
+  if (f.count === null || f.count === undefined) {
+    return swCard(tr("待裁决 gate", "Pending gates"), f,
+      `<div class="sw-row sw-bad">${esc(tr(
+        "decision 账本读不到，待裁决/过期计数未知（不是没有 gate）：",
+        "Decision ledger unreadable; pending/expired counts unknown (not zero gates): "))}${esc(f.error || "")}</div>`
+      + swLedgerRotation(f));
+  }
+  const gc = (f.gate_counts && typeof f.gate_counts === "object")
+    ? f.gate_counts : null;
+  let body = swNums([[tr("待裁决", "pending"), swNum(f.count)],
+    [tr("已逾期", "overdue"), swNum(f.overdue_count)],
+    [tr("已过期", "expired"), swNum(f.expired_count)],
+    [tr("gate 总数", "gates total"), swNum(f.gate_count)]])
+    + (gc ? swChips(gc)
+      : `<div class="note"><span class="sw-unk">${esc(tr(
+          "全状态计数缺失，未知（不是各状态都为零）。",
+          "Per-status counts missing; unknown (not zero in every status)."))}</span></div>`);
+  body += (f.items || []).length ? f.items.map((g) => `<div class="sw-row">
+    <b>${esc(g.kind || "?")}</b> ${esc(g.question || "")}
+    <div class="m">${esc([g.topic, g.unit_id, g.decider].filter(Boolean).join(" · "))}
+    · ${esc(swWait(g.wait_seconds))}${g.overdue ? ` · <span class="sw-bad">${esc(tr("已逾期", "overdue"))}</span>` : ""}
+    ${(g.options || []).length ? " · " + esc(g.options.map((o) => o.label || o.id).join(" / ")) : ""}</div></div>`).join("")
+    : swEmpty("没有待裁决 gate（数过为零）。", "No pending gates (counted zero).");
+  if (f.expired_items === null || f.expired_items === undefined) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "expired 墓碑清单缺失，未知（不是没有过期 gate）。",
+      "Expired tombstone list missing; unknown (not no expired gates)."))}</span></div>`;
+  } else if (f.expired_items.length) {
+    body += `<div class="sec-t" style="font-size:14px;margin:14px 0 6px">${esc(tr(
+      "已过期 gate（轮转清理，阻塞已解除）", "Expired gates (rotation cleanup; blocking lifted)"))}</div>`
+      + f.expired_items.map((g) => `<div class="sw-row">
+    <b>${esc(g.kind || "?")}</b> ${esc(g.question || "")}
+    <div class="m">${esc([g.topic, g.unit_id, g.asked_by].filter(Boolean).join(" · "))}
+    · ${esc(tr("过期于", "expired at"))} ${esc(g.expired_at || tr("未知", "unknown"))}</div>
+    ${g.expired_note ? `<div class="m">${esc(g.expired_note)}</div>` : ""}</div>`).join("")
+      + (f.expired_truncated ? `<div class="note">${esc(tr(
+          "expired 清单已封顶，只显示最近几条，计数为保留段内全量。",
+          "Expired list capped to the most recent; the count covers all retained segments."))}</div>` : "");
+  }
+  body += swLedgerRotation(f);
+  return swCard(tr("待裁决 gate", "Pending gates"), f, body);
+}
+
+function swToolApprovals(f) {
+  if (!f) return swCard(tr("工具审批", "Tool approvals"), f,
+    swEmpty("这一面没有数据（不是没有待审批）。", "No data for this face (not zero pending)."));
+  if (f.count === null || f.count === undefined) {
+    return swCard(tr("工具审批", "Tool approvals"), f,
+      `<div class="sw-row sw-bad">${esc(tr(
+        "decision 账本读不到，待审批计数未知（不是没有待审批）：",
+        "Decision ledger unreadable; pending approvals unknown (not zero): "))}${esc(f.error || "")}</div>`);
+  }
+  let body = swNums([[tr("待审批", "pending"), swNum(f.count)],
+    [tr("已逾期", "overdue"), swNum(f.overdue_count)]])
+    + swChips(f.by_category) + swChips(f.by_tool);
+  body += (f.items || []).length ? f.items.map((g) => `<div class="sw-row">
+    <b>${esc(g.tool || "?")}</b> <span class="m">${esc(g.category || "")}</span>
+    ${g.arguments_summary ? `<div>${esc(g.arguments_summary)}</div>` : ""}
+    <div class="m">${esc([g.role, g.topic, g.unit_id, g.decider].filter(Boolean).join(" · "))}
+    · ${esc(swWait(g.wait_seconds))}${g.overdue ? ` · <span class="sw-bad">${esc(tr("已逾期", "overdue"))}</span>` : ""}</div></div>`).join("")
+    : swEmpty("没有待审批的工具调用（数过为零）。", "No pending tool approvals (counted zero).");
+  return swCard(tr("工具审批", "Tool approvals"), f, body);
+}
+
+function swPanel(f) {
+  if (!f) return swCard(tr("Checker 面板分歧", "Checker panel"), f,
+    swEmpty("这一面没有数据。", "No data for this face."));
+  let body = swNums([[tr("样本", "samples"), swNum(f.count)],
+    [tr("平均分歧", "avg disagreement"), swPct(f.avg_disagreement)],
+    [tr("峰值分歧", "max disagreement"), swPct(f.max_disagreement)],
+    [tr("全票一致", "unanimous"), swNum(f.unanimous)],
+    [tr("坏行", "bad rows"), swNum(f.bad_rows)]]);
+  // 结果账本（第六十六批）：投票分布/平票/辩论轮次。ledger 缺失
+  // （旧响应）写未知不写假 0；tie_rate null = meta 无可判样本。
+  const led = f.ledger && typeof f.ledger === "object" ? f.ledger : null;
+  if (!led) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "结果账本缺失，投票分布/平票/辩论轮次未知（不是零票）。",
+      "Panel ledger missing; vote distribution/ties/debate rounds unknown (not zero votes)."))}</span></div>`;
+  } else {
+    body += swNums([[tr("平票", "ties"), swNum(led.tie_count)],
+      [tr("平票率", "tie rate"), swPct(led.tie_rate)],
+      [tr("平票未知", "tie unknown"), swNum(led.tie_unknown)],
+      [tr("多轮辩论", "multi-round"), swNum(led.multi_round)],
+      [tr("裁判", "judge"), swNum(led.judge_count)],
+      [tr("原判条目", "vote entries"), swNum(led.vote_entries)]]);
+    body += `<div class="m">${esc(tr("结论", "conclusions"))}</div>`
+      + swChips(led.conclusions)
+      + `<div class="m">${esc(tr("拓扑", "topologies"))}</div>`
+      + swChips(led.topologies)
+      + `<div class="m">${esc(tr("投票", "votes"))}</div>`
+      + swChips(led.vote_words)
+      + `<div class="m">${esc(tr("轮次", "rounds"))}</div>`
+      + swChips(led.rounds);
+    if (led.note) body += `<div class="note">${esc(led.note)}</div>`;
+  }
+  body += (f.recent || []).length ? f.recent.slice().reverse().map((r) => `<div class="sw-row">
+    ${esc(tr("分歧", "disagreement"))} <b>${swPct(r.disagreement_rate)}</b>
+    <span class="m">${esc([r.topology, r.conclusion, r.outcome,
+      (r.rounds === null || r.rounds === undefined) ? ""
+        : `${tr("轮次", "rounds")} ${r.rounds}`,
+      r.tie === true ? tr("平票", "tie") : "",
+      when(r.ts)].filter(Boolean).join(" · "))}</span></div>`).join("")
+    : swEmpty("还没有面板样本（面板默认关；均值无样本不写 0）。",
+              "No panel samples yet (panel is off by default; no fake 0 mean).");
+  return swCard(tr("Checker 面板分歧", "Checker panel"), f, body);
+}
+
+function swDenialLedger(dl) {
+  // 拒绝真账子面（第六十八批）：与上方复核 denied 并列不相加。
+  // 缺失（旧响应）/关闭/无从定位/读不出来计数未知不写假 0；
+  // 账本不存在 count 0 只表示账上没有（从未拒绝与账本从未
+  // 启用分不开）。recent 只给方向/类型/分类元数据。
+  const head = `<div class="m">${esc(tr(
+    "拒绝真账（历史拒绝尝试，与复核数不相加）",
+    "Denial ledger (historical attempts; not added to recheck)"))}</div>`;
+  if (!dl || typeof dl !== "object") {
+    return head + `<div class="note"><span class="sw-unk">${esc(tr(
+      "拒绝真账缺失（旧响应），历史拒绝未知（不是没有被拒）。",
+      "Denial ledger missing (older response); historical denials unknown (not none)."))}</span></div>`;
+  }
+  if (dl.disabled) {
+    return head + `<div class="note"><span class="sw-unk">${esc(tr(
+      "拒绝账本已关闭（AGENT_STACK_COMM_DENIAL_LEDGER=off），历史拒绝未知。",
+      "Denial ledger disabled (AGENT_STACK_COMM_DENIAL_LEDGER=off); historical denials unknown."))}</span></div>`;
+  }
+  if (dl.unconfigured) {
+    return head + `<div class="note"><span class="sw-unk">${esc(tr(
+      "拒绝账本路径无从定位，历史拒绝未知（不是没有被拒）。",
+      "Denial ledger path unconfigured; historical denials unknown (not none)."))}</span></div>`;
+  }
+  if (dl.count === null || dl.count === undefined) {
+    return head + `<div class="sw-row sw-bad">${esc(tr(
+      "拒绝账本读不到，历史拒绝未知（不是没有被拒）：",
+      "Denial ledger unreadable; historical denials unknown (not none): "))}${esc(dl.error || "")}</div>`;
+  }
+  let out = head + swNums([[tr("真拒绝尝试", "denied attempts"), swNum(dl.count)],
+    [tr("坏行", "bad rows"), swNum(dl.bad_rows)],
+    [tr("保留段", "segments"), swNum(dl.segments)]]);
+  if (dl.exists === false) {
+    out += `<div class="note">${esc(tr(
+      "拒绝账本不存在，账上为零（从未拒绝与账本从未启用分不开）。",
+      "No denial ledger file; zero on the books (never denied vs never enabled is indistinguishable)."))}</div>`;
+  }
+  if (dl.truncated) {
+    out += `<div class="note">${esc(tr(
+      `拒绝账保留段共 ${dl.total_lines} 行超扫描窗口，计数为窗口口径。`,
+      `${dl.total_lines} retained denial rows exceed the scan window; counts are window-only.`))}</div>`;
+  }
+  // 趋势/激增判定（第六十九批）：近 1 小时对前 6 小时基线
+  // 均值逐分类；缺失（旧响应）/未知不写未激增，触发标红。
+  const dt = dl.trend && typeof dl.trend === "object" ? dl.trend : null;
+  if (!dt) {
+    out += `<div class="note"><span class="sw-unk">${esc(tr(
+      "拒绝趋势缺失（旧响应），激增未知（不是未激增）。",
+      "Denial trend missing (older response); surge unknown (not none)."))}</span></div>`;
+  } else if (dt.triggered) {
+    const cats = dt.categories || {};
+    out += (dt.triggered_categories || []).map((c) => {
+      const v = cats[c] || {};
+      return `<div class="sw-row sw-bad">${esc(tr("拒绝激增", "denial surge"))} <b>${esc(c)}</b> <span class="m">${esc(tr(
+        `近 ${dt.window_minutes} 分钟 ${v.recent} 次 · 基线每小时 ${v.baseline_per_hour} · ${v.reason || ""} · 锚点 ${dt.anchor_at || ""}`,
+        `${v.recent} in last ${dt.window_minutes}m · baseline/hr ${v.baseline_per_hour} · anchor ${dt.anchor_at || ""}`))}</span></div>`;
+    }).join("");
+  } else if (dt.status === "not_triggered" || dt.status === "no_data") {
+    const cats = Object.entries(dt.categories || {});
+    const top = cats.sort((a, b) => (b[1].recent || 0) - (a[1].recent || 0))[0];
+    out += `<div class="note">${esc(tr(
+      dt.status === "no_data" ? "拒绝趋势：账上无样本，未激增只表示账上没有。"
+        : `拒绝趋势未激增（近窗最多 ${top ? top[0] + " " + top[1].recent : 0} 次，锚点 ${dt.anchor_at || ""}，阈值未实测标定）。`,
+      dt.status === "no_data" ? "Denial trend: no samples on the books."
+        : `Denial trend: no surge (top recent ${top ? top[0] + " " + top[1].recent : 0}, anchor ${dt.anchor_at || ""}).`))}</div>`;
+  } else {
+    out += `<div class="note"><span class="sw-unk">${esc(tr(
+      `拒绝趋势未知（${dt.status || ""}${dt.baseline_complete === false ? "，基线覆盖不全" : ""}），不是未激增。`,
+      `Denial trend unknown (${dt.status || ""}); not no-surge.`))}</span></div>`;
+  }
+  out += `<div class="m">${esc(tr("拒绝分类（真账）", "denial categories (ledger)"))}</div>`
+    + swChips(dl.by_category)
+    + `<div class="m">${esc(tr("拒绝方向（主体类）", "denial directions (subject kinds)"))}</div>`
+    + swChips(dl.directions)
+    + (dl.recent || []).slice().reverse().map((r) => `<div class="sw-row sw-bad">${esc(r.sender)} → ${esc(r.recipient)} <span class="m">${esc([r.type, r.category, when(r.at)].filter(Boolean).join(" · "))}</span></div>`).join("");
+  return out;
+}
+
+function swHandoff(f) {
+  // handoff/通信账本面（第六十七批，第六十八批拒绝真账）：
+  // 方向分布 + 拒绝两数并列——denial_ledger.count 是拒绝
+  // 真账尝试数（下限），denied 是存量消息按当前矩阵复核
+  // 数，两数不相加；矩阵未启用 denied null 写未知、真账
+  // 照常给。面缺失（旧响应）写未知不写假 0。正文不进投影。
+  const title = tr("Handoff/通信账本", "Handoff / comm ledger");
+  if (!f) return swCard(title, f,
+    swEmpty("这一面没有数据（旧响应缺 handoff 面，不是没有消息）。",
+            "No data for this face (older response; not zero messages)."));
+  const comm = f.comm && typeof f.comm === "object" ? f.comm : null;
+  const hand = f.handoff && typeof f.handoff === "object" ? f.handoff : null;
+  let body = "";
+  if (!comm) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "通信账缺失，消息方向/拒绝复核未知（不是零条消息）。",
+      "Comm ledger missing; directions/denial recheck unknown (not zero messages)."))}</span></div>`;
+  } else if (comm.count === null || comm.count === undefined) {
+    body += `<div class="sw-row sw-bad">${esc(tr(
+      "通信队列读不到，消息计数未知（不是没有消息）：",
+      "Message queue unreadable; counts unknown (not zero messages): "))}${esc(comm.error || "")}</div>`;
+  } else {
+    body += swNums([[tr("存量消息", "queued"), swNum(comm.count)],
+      [tr("未读", "unread"), swNum(comm.unread)],
+      [tr("触发类", "triggering"), swNum(comm.triggering)],
+      [tr("群发", "group"), swNum(comm.group_recipients)],
+      [tr("完成类群发违规", "completion-group violations"),
+        swNum(comm.completion_group_violations)],
+      [tr("坏文件", "bad files"), swNum(comm.bad_files)],
+      [tr("复核会被拒", "would be denied"), swNum(comm.denied)]]);
+    if (comm.exists === false) {
+      body += `<div class="note">${esc(tr(
+        "队列根不存在（从未用过队列），计数为真零。",
+        "Queue root does not exist (queue never used); counts are true zero."))}</div>`;
+    }
+    if (comm.truncated) {
+      body += `<div class="note">${esc(tr(
+        `队列文件 ${comm.candidate_count} 个超扫描上限，只汇总最近 ${comm.scanned_count} 个（窗口口径）。`,
+        `${comm.candidate_count} queue files exceed the scan cap; only the latest ${comm.scanned_count} are summarized (window).`))}</div>`;
+    }
+    body += `<div class="m">${esc(tr("方向（主体类）", "directions (subject kinds)"))}</div>`
+      + swChips(comm.directions)
+      + `<div class="m">${esc(tr("类型", "types"))}</div>` + swChips(comm.types)
+      + `<div class="m">${esc(tr("状态", "states"))}</div>` + swChips(comm.states);
+    if ((comm.pairs || []).length) {
+      body += `<div class="m">${esc(tr("发送 → 收件（封顶）", "sender -> recipient (capped)"))}</div>`
+        + comm.pairs.map((p) => `<div class="sw-row">${esc(p.name)} <b>${swNum(p.count)}</b></div>`).join("")
+        + (comm.pairs_truncated ? `<div class="note">${esc(tr(
+            `方向对已封顶，其余合计 ${comm.pairs_other} 条。`,
+            `Direction pairs capped; ${comm.pairs_other} more in other.`))}</div>` : "");
+    }
+    if (comm.policy_error) {
+      body += `<div class="sw-row sw-bad">${esc(comm.policy_error)}</div>`;
+    } else if (comm.policy_enabled === false) {
+      body += `<div class="note"><span class="sw-unk">${esc(tr(
+        "通信矩阵未启用，拒绝复核未知（不是没有被拒；真拒绝数看下方拒绝真账）。",
+        "Comm policy off; denial recheck unknown (not no denials; see the denial ledger below)."))}</span></div>`;
+    } else if (comm.denied_reasons) {
+      body += `<div class="m">${esc(tr("拒绝原因（按当前矩阵复核）", "denial reasons (rechecked vs current policy)"))}</div>`
+        + swChips(comm.denied_reasons)
+        + (comm.denied_recent || []).map((r) => `<div class="sw-row sw-bad">${esc(r.sender)} → ${esc(r.recipient)} <span class="m">${esc(r.type)} · ${esc(r.category)}</span></div>`).join("");
+    }
+    body += (comm.recent || []).length ? comm.recent.map((r) => `<div class="sw-row">
+      ${esc(r.sender)} → ${esc(r.recipient)}
+      <span class="m">${esc([r.type, r.state, r.read ? tr("已读", "read") : tr("未读", "unread"), when(r.timestamp)].filter(Boolean).join(" · "))}</span></div>`).join("")
+      : swEmpty("队列里没有存量消息（数过为零）。",
+                "No queued messages (counted zero).");
+  }
+  body += swDenialLedger(comm ? comm.denial_ledger : null);
+  if (!hand) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "handoff 账缺失，payload 分布未知（不是没有交接）。",
+      "Handoff ledger missing; payload distribution unknown (not no handoffs)."))}</span></div>`;
+  } else {
+    body += swNums([[tr("带 payload", "with payload"), swNum(hand.with_payload)],
+      [tr("校验不过", "invalid"), swNum(hand.invalid)],
+      [tr("无 payload", "no payload"), swNum(hand.no_payload)],
+      [tr("坏 payload", "bad payload"), swNum(hand.bad_payload)],
+      [tr("双 ID 信号", "dual-ID signals"), swNum(hand.dual_id_signals)],
+      [tr("重复幂等键", "duplicate keys"), swNum(hand.duplicate_idempotency_keys)],
+      [tr("坏 unit", "corrupt units"), swNum(hand.corrupt_units)]]);
+    if (hand.truncated) {
+      body += `<div class="note">${esc(tr(
+        `unit 扫描已封顶（已扫 ${hand.units_scanned} 个），计数为窗口口径。`,
+        `Unit scan capped (${hand.units_scanned} scanned); counts are window-only.`))}</div>`;
+    }
+    body += `<div class="m">${esc(tr("outcome 分布", "outcomes"))}</div>`
+      + swChips(hand.outcomes)
+      + `<div class="m">${esc(tr("校验错误原因", "validation error reasons"))}</div>`
+      + swChips(hand.error_reasons);
+    if ((hand.pairs || []).length) {
+      body += `<div class="m">${esc(tr("交接方向（封顶）", "handoff directions (capped)"))}</div>`
+        + hand.pairs.map((p) => `<div class="sw-row">${esc(p.name)} <b>${swNum(p.count)}</b></div>`).join("")
+        + (hand.pairs_truncated ? `<div class="note">${esc(tr(
+            `方向对已封顶，其余合计 ${hand.pairs_other} 条。`,
+            `Direction pairs capped; ${hand.pairs_other} more in other.`))}</div>` : "");
+    }
+    body += (hand.recent || []).map((r) => `<div class="sw-row">
+      ${esc(r.from_unit || "?")} → ${esc(r.to_unit || "?")}
+      <span class="m">${esc([r.topic, r.unit_id, r.outcome,
+        r.valid ? "" : tr("校验不过", "invalid")].filter(Boolean).join(" · "))}</span></div>`).join("");
+  }
+  if (f.note) body += `<div class="note">${esc(f.note)}</div>`;
+  return swCard(title, f, body);
+}
+
+function swTriggerSwitch(label, sw) {
+  // 事件开关面：开启集 + 默认关未开启明示（默认关不靠缺席猜）；
+  // null = 该面不适用此源，不渲染（不冒充默认）。
+  if (!sw) return "";
+  const off = (sw.default_off || []).filter((ev) => (sw.disabled || []).includes(ev));
+  const extra = (sw.default_off || []).filter((ev) => (sw.enabled || []).includes(ev));
+  let s = ` · ${esc(label)} ${esc((sw.enabled || []).join("/"))}`;
+  if (off.length) s += ` · ${esc(tr("默认关未开启", "default-off, not enabled"))} ${esc(off.join("/"))}`;
+  if (extra.length) s += ` · ${esc(tr("已开启默认关类型", "default-off enabled"))} ${esc(extra.join("/"))}`;
+  const shut = (sw.disabled || []).filter((ev) => !(sw.default_off || []).includes(ev));
+  if (shut.length) s += ` · ${esc(tr("已关", "disabled"))} ${esc(shut.join("/"))}`;
+  return s;
+}
+
+function swLedgerRotation(face) {
+  // 账本轮转段数/配置（第三十八批，数据 face.segments/archive_segments/
+  // rotation，trigger 受理账本与 A2A push 账本共用 ledger_rotation）。
+  // 缺失明说：rotation 与段数都缺 = 轮转信息未知，不写 0 段/没轮转；
+  // 段数 null 写未知（关闭/无从定位）；阈值 0 = 该维不触发、保留 0 段
+  // = 不留归档，均明说不靠猜；配置错误原文转义展示（本轮不轮转）。
+  const rot = face && typeof face.rotation === "object" ? face.rotation : null;
+  const segs = face ? (face.segments ?? (rot ? rot.segments : null)) : null;
+  const arch = face ? (face.archive_segments
+    ?? (rot ? rot.archive_segments : null)) : null;
+  if (!rot && (segs === null || segs === undefined)
+      && (arch === null || arch === undefined)) {
+    return `<div class="note"><span class="sw-unk">${esc(tr(
+      "轮转信息缺失，段数与轮转配置未知（不是没有轮转、也不是 0 段）。",
+      "Rotation info missing; segment counts and rotation config unknown (not no rotation, not 0 segments)."))}</span></div>`;
+  }
+  const thresh = (v, unitZh, unitEn) => (v === null || v === undefined)
+    ? tr("未知", "unknown")
+    : Number(v) === 0 ? tr("0（该维不触发）", "0 (dimension off)")
+    : `${v} ${tr(unitZh, unitEn)}`;
+  const keep = !rot || rot.keep_segments === null
+      || rot.keep_segments === undefined ? tr("未知", "unknown")
+    : Number(rot.keep_segments) === 0
+      ? tr("0 段（不留归档）", "0 (no archives kept)")
+      : `${rot.keep_segments} ${tr("段", "segments")}`;
+  const state = !rot ? tr("配置未知", "config unknown")
+    : rot.error ? tr("配置错误（本轮不轮转）", "config error (no rotation)")
+    : rot.enabled === true ? tr("开", "on")
+    : rot.enabled === false ? tr("关（只追加）", "off (append only)")
+    : tr("开关未知", "switch unknown");
+  let out = `<div class="sw-row"><span class="m">${esc(tr("账本轮转", "Ledger rotation"))}`
+    + ` ${esc(state)} · ${esc(tr("段数", "segments"))} ${swNum(segs)}`
+    + `（${esc(tr("归档", "archive"))} ${swNum(arch)}）`
+    + (rot ? ` · ${esc(tr("阈值", "threshold"))} ≥${esc(thresh(rot.max_lines, "行", "lines"))}`
+      + ` / ≥${esc(thresh(rot.max_bytes, "字节", "bytes"))}`
+      + ` · ${esc(tr("保留", "keep"))} ${esc(keep)}` : "")
+    + `</span></div>`;
+  if (rot && rot.error) out += `<div class="sw-row sw-bad">${esc(tr(
+    "轮转配置错误：", "Rotation config error: "))}${esc(rot.error)}</div>`;
+  if (segs !== null && segs !== undefined) out += `<div class="note">${esc(tr(
+    "计数覆盖轮转保留段，被清理的旧段不覆盖。",
+    "Counts cover retained rotation segments; cleaned-up segments are not covered."))}</div>`;
+  return out;
+}
+
+function swTriggerLedger(led) {
+  // 受理账本子面（第三十六批，数据 triggers.ledger）：三态计数/逐源/
+  // 最近行。纪律同数据层：关闭/读不到/子面缺失计数未知不写 0；0 只在
+  // 账本真数过为零（不存在=从未 dispatch、存在但空）时出现；计数是
+  // dispatch 尝试数不是去重事件数，窗口截断/逐源封顶明说。
+  const head = `<div class="sec-t" style="font-size:14px;margin:14px 0 6px">${esc(tr("受理账本（dispatch 流水）", "Dispatch ledger"))}</div>`;
+  if (!led) return head + swEmpty(
+    "受理账本这一子面没有数据，计数未知（不是没有 dispatch）。",
+    "No ledger sub-face data; counts unknown (not zero dispatches).");
+  if (led.disabled) return head + `<div class="sw-row"><span class="sw-unk">${esc(tr(
+    "受理账本已关闭（AGENT_STACK_TRIGGER_LEDGER=off），未落账——计数未知，不写 0。",
+    "Dispatch ledger is off (AGENT_STACK_TRIGGER_LEDGER=off); counts unknown, not 0."))}</span></div>`
+    + swLedgerRotation(led);
+  if (led.count === null || led.count === undefined) {
+    return head + `<div class="sw-row sw-bad">${esc(tr(
+      "受理账本读不到，计数未知（不是没有 dispatch）：",
+      "Dispatch ledger unreadable; counts unknown (not zero dispatches): "))}${esc(led.error || "")}</div>`
+      + swLedgerRotation(led);
+  }
+  const outcomeLabel = (o) => o === "accepted" ? tr("受理", "accepted")
+    : o === "filtered" ? tr("过滤", "filtered")
+    : o === "rejected" ? tr("拒绝", "rejected")
+    : o === "unknown_trigger" ? tr("未知触发源", "unknown trigger")
+    : o === "config_error" ? tr("配置坏", "config error")
+    : o === "challenge" ? tr("challenge 应答", "challenge") : (o || "?");
+  const isEntry = (o) => o === "unknown_trigger" || o === "config_error"
+    || o === "challenge";
+  const byOutcome = led.by_outcome || {};
+  let body = head + swNums([[tr("账本行", "rows"), swNum(led.count)],
+    [tr("dispatch 尝试", "dispatch attempts"), swNum(led.dispatch_count)],
+    [tr("受理", "accepted"), swNum(byOutcome.accepted)],
+    [tr("过滤", "filtered"), swNum(byOutcome.filtered)],
+    [tr("拒绝", "rejected"), swNum(byOutcome.rejected)],
+    [tr("入口层", "gateway entry"), swNum(led.entry_count)],
+    [tr("坏行", "bad rows"), swNum(led.bad_rows)]])
+    + swChips(led.by_reason_code);
+  if (led.entry_count > 0) {
+    const entryChips = Object.entries(led.by_entry_outcome || {})
+      .filter(([, v]) => v > 0)
+      .map(([k, v]) => `<span class="sw-chip">${esc(outcomeLabel(k))} <b>${swNum(v)}</b></span>`)
+      .join("");
+    if (entryChips) body += `<div class="sw-chips">${entryChips}</div>`;
+  }
+  body += `<div class="note">${esc(tr(
+    "dispatch 计数是尝试数（平台重试是新行），不是去重事件数；入口层是未知源/配置坏/challenge，未进 dispatch；账本只存脱敏摘要不存正文。",
+    "Dispatch counts are attempts (platform retries are new rows), not deduplicated events; entry rows never reached dispatch; the ledger stores redacted summaries only."))}</div>`;
+  body += swLedgerRotation(led);
+  if (led.truncated) body += `<div class="note">${esc(tr(
+    `账本较长，只统计尾部窗口（窗口外还有行，账本共 ${led.total_lines} 行）。`,
+    `Ledger is long; counts cover the tail window only (${led.total_lines} lines total).`))}</div>`;
+  if (led.by_trigger_truncated) body += `<div class="note">${esc(tr(
+    "逐源分组已封顶展示，总尝试数是窗口内全数。",
+    "Per-trigger grouping is capped; total attempts is the full window count."))}</div>`;
+  const perTrigger = Object.values(led.by_trigger || {});
+  body += perTrigger.map((t) => `<div class="sw-row">
+    <b>${esc(t.trigger || "?")}</b> <span class="m">${esc(tr("尝试", "attempts"))} ${swNum(t.total)}
+    · ${esc(tr("受理", "accepted"))} ${swNum(t.accepted)} · ${esc(tr("过滤", "filtered"))} ${swNum(t.filtered)}
+    · ${esc(tr("拒绝", "rejected"))} ${swNum(t.rejected)}
+    ${(t.unknown_trigger || 0) + (t.config_error || 0) + (t.challenge || 0) > 0
+      ? " · " + esc(tr("入口层", "entry")) + " "
+        + swNum((t.unknown_trigger || 0) + (t.config_error || 0) + (t.challenge || 0)) : ""}
+    ${t.latest_outcome ? " · " + esc(tr("最近", "latest")) + " " + esc(outcomeLabel(t.latest_outcome))
+      + (t.latest_reason_code ? "/" + esc(t.latest_reason_code) : "")
+      + (t.latest_at ? " · " + esc(when(t.latest_at)) : "") : ""}</span></div>`).join("");
+  body += (led.recent || []).length ? led.recent.slice().reverse().map((r) => `<div class="sw-row">
+    <b${r.outcome === "rejected" ? ` class="sw-bad"` : ""}>${esc(outcomeLabel(r.outcome))}</b>
+    ${esc(r.trigger || "")} <span class="m">${esc([r.kind, r.scheme, r.event, r.reason_code, when(r.at)].filter(Boolean).join(" · "))}
+    · ${r.request_id ? esc(r.request_id)
+      : isEntry(r.outcome) ? esc(tr("入口层（未进 dispatch）", "entry (no dispatch)"))
+      : esc(tr("无幂等键", "no idempotency key"))}
+    ${r.created === true ? " · " + esc(tr("新建 topic", "new topic"))
+      : r.created === false ? " · " + esc(tr("幂等落回（未重复建）", "idempotent replay (not recreated)")) : ""}
+    ${r.topic_ref ? " · topic#" + esc(r.topic_ref) : ""}</span>
+    ${r.reason ? `<div class="m">${esc(r.reason)}</div>` : ""}</div>`).join("")
+    : swEmpty(led.exists === false
+        ? "账本文件还不存在——从未 dispatch（数过为零）。"
+        : "账本里还没有 dispatch 记录（数过为零）。",
+      led.exists === false
+        ? "Ledger file does not exist yet — never dispatched (counted zero)."
+        : "No dispatch rows in the ledger yet (counted zero).");
+  return body;
+}
+
+function swTriggers(f) {
+  if (!f) return swCard(tr("触发源", "Triggers"), f,
+    swEmpty("这一面没有数据。", "No data for this face."));
+  let body = "";
+  if (f.error) body += `<div class="sw-row sw-bad">${esc(tr("触发源配置读不到，清单未知：", "Trigger config unreadable; list unknown: "))}${esc(f.error)}</div>`;
+  else if (Array.isArray(f.sources)) {
+    body += f.sources.length ? f.sources.map((t) => `<div class="sw-row">
+      <b>${esc(t.name)}</b> <span class="m">${esc(t.kind)} · ${esc(t.enabled
+        ? tr("启用", "enabled") : tr("停用", "disabled"))}${t.cron ? " · cron " + esc(t.cron) : ""}
+      ${t.interval_minutes ? " · " + esc(t.interval_minutes) + tr(" 分钟", "m") : ""}
+      ${t.signature_scheme_label ? " · " + esc(t.signature_scheme_label) : ""}
+      ${swTriggerSwitch("slack", t.slack_events)}${swTriggerSwitch("linear", t.linear_events)}${swTriggerSwitch("github", t.github_events)}
+      ${t.slack_slash_enabled === true ? " · slash " + esc((t.slack_slash_commands || []).join(" "))
+        : t.slack_slash_enabled === false ? " · " + esc(tr("slash 未开启（默认关）", "slash not enabled (default off)")) : ""}
+      · ${esc(tr("上次时隙", "last slot"))} ${t.last_run_slot ? esc(t.last_run_slot)
+        : `<span class="sw-unk">${esc(tr("从未", "never"))}</span>`}</span></div>`).join("")
+      : swEmpty("没有配置触发源（数过为零）。", "No triggers configured (counted zero).");
+  } else body += swEmpty("触发源清单未知。", "Trigger list unknown.");
+  body += swNums([[tr("累计派发主题", "dispatched topics"), swNum(f.dispatched_total)]]);
+  body += (f.recent_dispatched || []).slice().reverse().map((d) => `<div class="sw-row">
+    ${esc(d.trigger)} → <b>${esc(d.topic)}</b>
+    <div class="m">${esc([d.phase, when(d.created_at)].filter(Boolean).join(" · "))} ${esc(d.goal || "")}</div></div>`).join("");
+  body += swTriggerLedger(f.ledger);
+  return swCard(tr("触发源", "Triggers"), f, body);
+}
+
+function swA2a(f) {
+  if (!f) return swCard(tr("A2A 远端委派", "A2A delegations"), f,
+    swEmpty("这一面没有数据。", "No data for this face."));
+  let body = swNums([[tr("发起", "started"), swNum(f.started)],
+    [tr("完成", "completed"), swNum(f.completed)],
+    [tr("失败", "failed"), swNum(f.failed)],
+    [tr("配置错误", "config errors"), swNum(f.config_error)],
+    [tr("成功率", "success rate"), swPct(f.success_rate)],
+    [tr("在飞或丢失", "in flight or lost"), swNum(f.in_flight_or_lost)]]);
+  body += Object.entries(f.by_delegate || {}).map(([name, d]) =>
+    `<div class="sw-row"><b>${esc(name)}</b> <span class="m">${esc(tr("发起", "started"))} ${swNum(d.started)} · ${esc(tr("完成", "completed"))} ${swNum(d.completed)} · ${esc(tr("失败", "failed"))} ${swNum(d.failed)}</span></div>`).join("");
+  body += (f.recent || []).length ? f.recent.slice().reverse().map((r) => `<div class="sw-row">
+    <b>${esc(r.phase)}</b> ${esc(r.delegate || "")} <span class="m">${esc([r.skill, r.state, r.error_kind, when(r.ts)].filter(Boolean).join(" · "))}</span>
+    ${r.why ? `<div class="m">${esc(r.why)}</div>` : ""}</div>`).join("")
+    : swEmpty("还没有委派记录（数过为零；成功率无终态样本）。",
+              "No delegations yet (counted zero; no terminal sample for success rate).");
+  return swCard(tr("A2A 远端委派", "A2A delegations"), f, body);
+}
+
+function swA2aPush(f) {
+  if (!f) return swCard(tr("A2A push 回调", "A2A push callbacks"), f,
+    swEmpty("这一面没有数据。", "No data for this face."));
+  if (f.count === null || f.count === undefined) {
+    return swCard(tr("A2A push 回调", "A2A push callbacks"), f,
+      `<div class="sw-row sw-bad">${esc(tr("回调账本读不到，计数未知（不是没有回调）：", "Push ledger unreadable; counts unknown (not zero callbacks): "))}${esc(f.error || "")}</div>`
+      + swLedgerRotation(f));
+  }
+  let body = swNums([[tr("回调事件", "events"), swNum(f.count)],
+    [tr("task 数", "tasks"), swNum(f.task_count)],
+    [tr("终态 task", "terminal tasks"), swNum(f.terminal_tasks)],
+    [tr("终态事件", "terminal events"), swNum(f.terminal_total)],
+    [tr("坏行", "bad rows"), swNum(f.bad_rows)]])
+    + swChips(f.by_kind) + swChips(f.by_state) + swChips(f.terminal_counts);
+  body += swLedgerRotation(f);
+  if (f.truncated) body += `<div class="note">${esc(tr("账本较长，只统计尾部窗口；窗口外还有事件。", "Ledger is long; counts cover the tail window only."))}</div>`;
+  if (f.by_task_truncated) body += `<div class="note">${esc(tr("task 分组已封顶展示，task 数是窗口内全数。", "Task grouping is capped; task count is the full window count."))}</div>`;
+  body += (f.recent || []).length ? f.recent.slice().reverse().map((r) => `<div class="sw-row">
+    <b>${esc(r.kind || "?")}</b> ${esc(r.task_id || "")}
+    <span class="m">${esc([r.state, r.final ? tr("终态", "final") : "", when(r.received_at)].filter(Boolean).join(" · "))}</span>
+    ${r.text_preview ? `<div class="m">${esc(r.text_preview)}</div>` : ""}</div>`).join("")
+    : swEmpty("还没有收到 push 回调（账本数过为零）。", "No push callbacks received yet (counted zero).");
+  return swCard(tr("A2A push 回调", "A2A push callbacks"), f, body);
+}
+
+function swGuardrails(f) {
+  if (!f) return swCard(tr("Guardrail 命中", "Guardrail hits"), f,
+    swEmpty("这一面没有数据。", "No data for this face."));
+  let body = swNums([[tr("扫描转录", "scanned entries"), swNum(f.scanned_entries)],
+    [tr("输入预筛", "input prescreen"), swNum(f.input_prescreen)],
+    [tr("输出熔断", "output tripwire"), swNum(f.output_tripwire)],
+    [tr("回放预筛", "replay prescreen"), swNum(f.replay_prescreen)],
+    [tr("事件/条目", "events per entry"), swNum(f.hit_rate)],
+    [tr("坏行", "bad rows"), swNum(f.bad_rows)]])
+    + swChips(f.by_reason) + swChips(f.by_role);
+  // 账本汇总（第六十七批）：tripwire 分布/误报标记口径。ledger
+  // 缺失（旧响应）写未知不写假 0；误报只认显式裁决标记，无裁决
+  // 样本误报率未知不写 0%；input/output 检查分母未知明说。
+  const led = f.ledger;
+  if (!led || typeof led !== "object") {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "guardrail 账本汇总缺失（旧响应），分布与误报口径未知，不是没有命中。",
+      "Guardrail ledger missing (old response); distribution and false-positive state unknown, not zero hits."))}</span></div>`;
+  } else {
+    const adj = led.adjudication || {};
+    const replay = led.replay || {};
+    body += swNums([
+      [tr("命中条目", "entries with hits"), swNum(led.entries_with_hits)],
+      [tr("条目命中率", "entry hit rate"), swPct(led.entry_hit_rate)],
+      [tr("命中事件", "hit events"), swNum(led.hit_events)],
+      [tr("已裁决", "adjudicated"), swNum(adj.adjudicated_events)],
+      [tr("标记误报", "marked false positives"),
+       swNum(adj.marked_false_positive_events)],
+      [tr("未裁决", "unadjudicated"), swNum(adj.unadjudicated_events)],
+      [tr("账本裁决行", "adjudication ledger rows"),
+       swNum(adj.ledger_rows)],
+      [tr("账本未应用", "ledger unapplied"),
+       swNum(adj.ledger_unapplied_targets)],
+      [tr("误报率（已裁决内）", "false-positive rate (adjudicated)"),
+       swPct(adj.false_positive_rate)],
+      [tr("回放已查", "replay checked"), swNum(replay.checked_entries)],
+      [tr("回放干净", "replay clean"), swNum(replay.clean_entries)],
+      [tr("回放故障", "replay errors"), swNum(replay.error_entries)],
+    ]);
+    body += `<div class="note">${esc(tr("类别分布（按理由数）", "categories (by reason)"))}</div>`
+      + swChips(led.by_category)
+      + `<div class="note">${esc(tr("护栏分布（按理由数）", "guardrails (by reason)"))}</div>`
+      + swChips(led.by_guardrail)
+      + `<div class="note">${esc(tr("同条组合", "same-entry combinations"))}</div>`
+      + swChips(led.combinations)
+      + `<div class="note">${esc(tr("回放 markers 分布", "replay markers"))}</div>`
+      + swChips(replay.markers_distribution);
+    if (led.by_guardrail_truncated || led.by_reason_truncated)
+      body += `<div class="note">${esc(tr(
+        "分布已封顶展示，other 是封顶外全数。",
+        "Distributions capped; other is the full remainder."))}</div>`;
+    if (led.window && led.window.truncated)
+      body += `<div class="note">${esc(tr(
+        "转录窗口截断：只统计每 key 尾部条目，窗口外命中未覆盖。",
+        "Transcript window truncated: tail entries per key only; older hits not covered."))}</div>`;
+    body += `<div class="note">${esc(tr(
+      "误报只认显式裁决（meta 标记或旁路裁决账本，最新行覆盖、指纹不符不应用计未应用）；未标记命中不推断误报或真阳性。input/output 只在命中时落账，检查分母未知。",
+      "False positives count explicit adjudications only (meta marks or the sidecar adjudication ledger; latest row wins, fingerprint mismatches stay unapplied); unmarked hits are not inferred either way. Input/output checks are recorded only on hits, so their checked denominator is unknown."))}</div>`;
+    if (adj.adjudicated_events === 0)
+      body += `<div class="note"><span class="sw-unk">${esc(tr(
+        "尚无裁决标记：误报率未知，不是 0%。",
+        "No adjudication marks yet: false-positive rate unknown, not 0%."))}</span></div>`;
+  }
+  body += (f.recent || []).length ? f.recent.slice().reverse().map((r) => `<div class="sw-row">
+    <b>${esc(r.kind)}</b> <span class="m">${esc([r.topic, r.role, r.driver, when(r.at),
+      r.adjudication ? tr("裁决", "adjudication") + " " + r.adjudication : ""].filter(Boolean).join(" · "))}</span>
+    <div class="m">${esc((r.reasons || []).join("；"))}</div></div>`).join("")
+    : swEmpty("扫描范围内没有命中（命中率分母见上；无分母时不写 0%）。",
+              "No hits in scanned range (see denominator; no fake 0% without one).");
+  return swCard(tr("Guardrail 命中", "Guardrail hits"), f, body);
+}
+
+function swOrca(f) {
+  const title = tr("Orca 编排查询", "Orca orchestration");
+  if (!f) return swCard(title, f, swEmpty("这一面没有数据。", "No data for this face."));
+  if (f.status === "disabled") {
+    return swCard(title, f, `<div class="sw-row"><span class="sw-unk">${esc(tr(
+      "查询开关未开，未调 Orca CLI——task 数未知，不写 0。", "Query switch is off; Orca CLI was not called — task count unknown, not 0."))}</span>
+      <div class="m">${esc(f.why || "")}</div></div>`);
+  }
+  if (f.status !== "ok" || f.count === null || f.count === undefined) {
+    return swCard(title, f, `<div class="sw-row sw-bad">${esc(tr(
+      "Orca 查不到（没装/没运行/形状坏），计数未知，不是没有任务：", "Orca unavailable; counts unknown, not zero tasks: "))}${esc(f.error || f.why || "")}</div>`);
+  }
+  let body = swNums([[tr("task 数", "tasks"), swNum(f.count)]]) + swChips(f.by_status);
+  if (f.tasks_truncated) body += `<div class="note">${esc(tr("task 清单已封顶展示，总数是全数。", "Task list capped; total is the full count."))}</div>`;
+  body += (f.tasks || []).length ? f.tasks.map((t) => `<div class="sw-row">
+    <b>${esc(t.status)}</b> ${esc(t.title || t.task_id)}
+    <div class="m">${esc([t.task_id, t.run_id].filter(Boolean).join(" · "))}${(t.depends_on || []).length
+      ? " · " + esc(tr("依赖", "depends on")) + " " + esc(t.depends_on.join(", ")) : ""}</div></div>`).join("")
+    : swEmpty("Orca 里没有 task（真查过为零）。", "No tasks in Orca (really queried, zero).");
+  const w = f.workers || {};
+  body += `<div class="sec-t" style="font-size:14px;margin:14px 0 6px">${esc(tr("Worker 摘要（派生面）", "Workers (derived)"))}</div>`
+    + swNums([[tr("已派发 task", "dispatched"), swNum(w.dispatched_tasks)],
+      [tr("已探测", "probed"), swNum(w.probed)],
+      [tr("有 dispatch", "with dispatch"), swNum(w.with_dispatch)],
+      [tr("读不到", "unreadable"), swNum(w.errors)]])
+    + swChips(w.by_status) + swChips(w.by_agent);
+  if (w.truncated) body += `<div class="note">${esc(tr("worker 探测已封顶，计数只数读到的。", "Worker probing capped; counts cover probed rows only."))}</div>`;
+  body += (w.items || []).map((i) => i.error
+    ? `<div class="sw-row"><b>${esc(i.task_id)}</b> <span class="sw-bad">${esc(tr("dispatch 读不到：", "dispatch unreadable: "))}${esc(i.error)}</span></div>`
+    : `<div class="sw-row"><b>${esc(i.status || "?")}</b> ${esc(i.agent || "")}
+       <span class="m">${esc([i.task_id, i.dispatch_id, i.terminal, i.stop_reason].filter(Boolean).join(" · "))}</span></div>`).join("");
+  return swCard(title, f, body);
+}
+
+function swTopologyCheck(check) {
+  // 拓扑结构校验（第六十六批，数据 check_topology）：环/孤儿/
+  // 重复边/多父/缺引用/父子不一致逐类明说。缺失明说：check
+  // 子键缺失（旧响应）写未知不冒充校验通过；ok 是数过为零；
+  // 明细封顶展示、counts 是全数、truncated 明说。
+  if (!check || typeof check !== "object") return `<div class="note"><span class="sw-unk">${esc(tr(
+    "拓扑校验未知（响应无 check 子面，不是校验通过）。",
+    "Topology check unknown (no check field; not a pass)."))}</span></div>`;
+  if (check.ok) return `<div class="note">${esc(tr(
+    "拓扑校验通过：无环/孤儿/重复边/缺引用（数过为零）。",
+    "Topology check passed: no cycles/orphans/duplicate edges/missing refs (counted zero)."))}</div>`;
+  const labels = {
+    empty_units: ["空 unit 集合", "empty unit set"],
+    duplicate_units: ["unit_id 重复", "duplicate unit ids"],
+    invalid_ids: ["id 含语法字符", "invalid ids"],
+    bad_shapes: ["引用字段形状坏", "bad reference shapes"],
+    duplicate_child_edges: ["children 重复边", "duplicate child edges"],
+    duplicate_dependency_edges: ["depends_on 重复边", "duplicate dependency edges"],
+    multi_parent: ["多父引用", "multiple parents"],
+    missing_children: ["children 缺引用", "missing child refs"],
+    missing_dependencies: ["depends_on 缺引用", "missing dependency refs"],
+    missing_parent: ["parent_id 缺引用", "missing parent refs"],
+    parent_child_mismatch: ["父子不一致", "parent/child mismatch"],
+    self_dependencies: ["自依赖", "self dependencies"],
+    dependency_cycles: ["依赖环", "dependency cycles"],
+    tree_cycles: ["父子环", "tree cycles"],
+    missing_root: ["指定根缺失", "missing root"],
+    multiple_roots: ["多根", "multiple roots"],
+    no_root: ["无根", "no root"],
+    orphans: ["孤儿（根不可达）", "orphans (unreachable from root)"],
+  };
+  const counts = check.counts || {};
+  let body = `<div class="sec-t" style="font-size:14px;margin:14px 0 6px">${esc(tr(
+    "拓扑校验问题", "Topology check issues"))}</div>`
+    + Object.entries(counts).map(([kind, n]) => {
+      const label = labels[kind] ? tr(labels[kind][0], labels[kind][1]) : kind;
+      return `<span class="sw-chip"><span class="sw-bad">${esc(label)}</span> <b>${swNum(n)}</b></span>`;
+    }).join(" ");
+  const issues = check.issues || [];
+  body += issues.slice(0, 20).map((i) => `<div class="sw-row"><span class="sw-bad">${esc(
+    labels[i.kind] ? tr(labels[i.kind][0], labels[i.kind][1]) : (i.kind || "?"))}</span> ${esc(i.detail || "")}</div>`).join("");
+  if (issues.length > 20 || check.truncated) body += `<div class="note">${esc(tr(
+    "校验明细已封顶展示，counts 是全数。",
+    "Issue details capped; counts are complete."))}</div>`;
+  if (check.unreachable === null || check.unreachable === undefined) body += `<div class="note"><span class="sw-unk">${esc(tr(
+    "根口径不成立，可达/孤儿集未知（不冒充全可达）。",
+    "Root is ambiguous; reachability/orphans unknown (not all-reachable)."))}</span></div>`;
+  return body;
+}
+
+function swTopology(f) {
+  const title = tr("Unit 拓扑投影", "Unit topology");
+  if (!f) return swCard(title, f, swEmpty(
+    "未选主题，拓扑未知——在右上角选一个主题再看（不是没有 unit）。",
+    "No theme selected; topology unknown — pick one above (not zero units)."));
+  if (!f.ok) return swCard(title, f,
+    `<div class="sw-row sw-bad">${esc(tr("拓扑读不到：", "Topology unavailable: "))}${esc(f.why || "")}</div>`);
+  let body = swNums([[tr("unit 数", "units"), swNum(f.unit_count)],
+    [tr("依赖边", "dependency edges"), swNum((f.edges || []).length)]])
+    + swChips(f.phases);
+  body += f.projection
+    ? `<div class="sw-proj">${esc(f.projection)}</div>`
+    : `<div class="sw-row"><span class="sw-unk">${esc(tr("流语法投影画不出（结构化计数照常）：", "Flow projection unavailable (counts still shown): "))}</span>${esc(f.projection_why || "")}</div>`;
+  body += swTopologyCheck(f.check);
+  body += (f.nodes || []).map((n) => `<div class="sw-row"><b>${esc(n.unit_id)}</b>
+    <span class="m">${esc([n.phase, n.execution_mode, n.control_state].filter(Boolean).join(" · "))}${n.parent_id
+      ? " · " + esc(tr("父", "parent")) + " " + esc(n.parent_id) : ""}${(n.depends_on || []).length
+      ? " · " + esc(tr("依赖", "depends on")) + " " + esc(n.depends_on.join(", ")) : ""}</span></div>`).join("");
+  return swCard(title, f, body);
+}
+
+
+function swAudit(f) {
+  // 审计面（第四十三批，数据 audit_ledger）：最近审计行（数据层已
+  // 白名单+脱敏）+ action/result 分布 + who/target 分布（第四十四
+  // 批，数据层脱敏截断、清单封顶）。缺失明说：子面缺失/账本读
+  // 不到计数未知不写 0；真零（从未落审计）照常渲染；词表外原值
+  // 明说不静默并入已知类；窗口截断明说分布只覆盖尾部窗口。
+  const title = tr("审计账本", "Audit ledger");
+  if (!f) return swCard(title, f, swEmpty(
+    "这一面没有数据，审计计数未知（不是没有审计记录）。",
+    "No data for this face; audit counts unknown (not zero audit rows)."));
+  if (f.count === null || f.count === undefined) {
+    return swCard(title, f,
+      `<div class="sw-row sw-bad">${esc(tr(
+        "审计账本读不到，计数/分布未知（不是没有审计记录）：",
+        "Audit ledger unreadable; counts/distribution unknown (not zero audit rows): "))}${esc(f.error || "")}</div>`
+      + swLedgerRotation(f));
+  }
+  const nonzero = (obj) => Object.fromEntries(
+    Object.entries(obj || {}).filter(([, v]) => v > 0));
+  let body = swNums([[tr("审计行（窗口）", "audit rows (window)"), swNum(f.count)],
+    [tr("账本总行", "ledger lines"), swNum(f.total_lines)],
+    [tr("坏行", "bad rows"), swNum(f.bad_rows)]])
+    + swChips(nonzero(f.action_counts)) + swChips(nonzero(f.result_counts));
+  const unknownBits = [];
+  for (const [obj, trunc, zh, en] of [
+      [f.unknown_actions, f.unknown_actions_truncated, "词表外 action", "unknown actions"],
+      [f.unknown_results, f.unknown_results_truncated, "词表外 result", "unknown results"]]) {
+    const entries = Object.entries(obj || {});
+    if (entries.length) unknownBits.push(
+      esc(tr(zh, en)) + " " + entries.map(([k, v]) => `${esc(k)}×${swNum(v)}`).join("、")
+      + (trunc ? esc(tr("（清单已封顶）", " (list capped)")) : ""));
+  }
+  if (unknownBits.length) body += `<div class="note"><span class="sw-unk">${unknownBits.join("；")}</span></div>`;
+  for (const [field, zh, en] of [["who", "who 分布", "who distribution"],
+      ["target", "target 分布", "target distribution"]]) {
+    const counts = f[field + "_counts"];
+    if (counts === null || counts === undefined) {
+      body += `<div class="note"><span class="sw-unk">${esc(tr(
+        zh + "未知（数据缺失，不是没有记录）。",
+        en + " unknown (data missing, not zero rows)."))}</span></div>`;
+    } else if (Object.keys(counts).length) {
+      body += `<div class="note">${esc(tr(zh, en))} ${Object.entries(counts)
+        .map(([k, v]) => `${esc(k)}×${swNum(v)}`).join("、")}`
+        + esc(tr("（distinct ", " (distinct ")) + swNum(f[field + "_distinct"])
+        + (f[field + "_truncated"]
+          ? esc(tr("，清单已封顶、其余 ", ", list capped, other "))
+            + swNum(f[field + "_other_count"]) + esc(tr(" 行）", " rows)"))
+          : esc(tr("）", ")"))) + `</div>`;
+    }
+  }
+  body += swLedgerRotation(f);
+  if (f.truncated) body += `<div class="note">${esc(tr(
+    "账本较长，分布与最近行只统计尾部窗口；窗口外还有审计行。",
+    "Ledger is long; distribution and recent rows cover the tail window only."))}</div>`;
+  body += (f.recent || []).length ? f.recent.slice().reverse().map((r) => `<div class="sw-row">
+    <b${r.result === "error" || r.result === "failed" ? ` class="sw-bad"` : ""}>${esc(r.action || "?")}</b>
+    ${esc(r.target || "")} <span class="m">${esc([r.result, r.who, when(r.at)].filter(Boolean).join(" · "))}</span>
+    ${r.detail ? `<div class="m">${esc(r.detail)}</div>` : ""}</div>`).join("")
+    : swEmpty(f.ledger_exists === false
+        ? "审计账本还不存在——从未落过审计（数过为零）。"
+        : "审计账本里还没有记录（数过为零）。",
+      f.ledger_exists === false
+        ? "Audit ledger does not exist yet — never audited (counted zero)."
+        : "No audit rows yet (counted zero).");
+  return swCard(title, f, body);
+}
+
+function swSession(f) {
+  // session 面（第四十六批，数据 session_items_view）：库大小/
+  // session 数/条数/累计淘汰裁剪计数。缺失明说：子面缺失/库读
+  // 不到计数未知不写 0；真零（库不存在）照常渲染；meta 未迁移
+  // 淘汰计数未知明说不冒充 0；默认上限口径明说可被 opts 覆盖。
+  const title = tr("Session 历史库", "Session history store");
+  if (!f) return swCard(title, f, swEmpty(
+    "这一面没有数据，session 计数未知（不是没有历史）。",
+    "No data for this face; session counts unknown (not zero history)."));
+  if (f.sessions === null || f.sessions === undefined) {
+    return swCard(title, f,
+      `<div class="sw-row sw-bad">${esc(tr(
+        "session 库读不到，大小/session 数/条数未知（不是没有历史）：",
+        "Session store unreadable; size/session/item counts unknown (not zero history): "))}${esc(f.error || f.note || "")}</div>`);
+  }
+  let body = swNums([[tr("session 数", "sessions"), swNum(f.sessions)],
+    [tr("历史条数", "items"), swNum(f.total_items)],
+    [tr("库大小（字节）", "store bytes"), swNum(f.db_file_bytes)],
+    [tr("payload 字节", "payload bytes"), swNum(f.total_payload_bytes)]]);
+  const counters = {};
+  for (const [k, zh, en] of [
+      ["evicted_sessions_total", "累计淘汰 session", "evicted sessions"],
+      ["evicted_items_total", "累计淘汰条目", "evicted items"],
+      ["trimmed_items_total", "累计裁剪条目", "trimmed items"],
+      ["trimmed_payload_bytes_total", "累计裁剪字节", "trimmed bytes"]])
+    counters[tr(zh, en)] = f[k];
+  body += swChips(counters);
+  if (f.meta_table_exists === false && f.exists) body += `<div class="note"><span class="sw-unk">${esc(tr(
+    "淘汰/裁剪计数未迁移，累计数未知（不冒充 0）；下次经正常 session 路径打开自动建表起算。",
+    "Eviction/trim counters not migrated yet; totals unknown (not zero)."))}</span></div>`;
+  if (f.counters_since) body += `<div class="note">${esc(tr(
+    "淘汰/裁剪计数自 ", "Counters since "))}${esc(f.counters_since)}${esc(tr(
+    " 起算，迁移前历史无从追溯。", "; earlier history is not counted."))}</div>`;
+  const caps = f.default_caps || {};
+  body += `<div class="note">${esc(tr(
+    `默认上限 ${caps.max_items} 条 / ${caps.max_bytes} 字节 / ${caps.max_sessions} session（per-driver opts 可覆盖或关闭，实际值未知）；未读 payload、未验完整性。`,
+    `Default caps ${caps.max_items} items / ${caps.max_bytes} bytes / ${caps.max_sessions} sessions (per-driver opts may override; actual values unknown); payload not read, integrity not verified.`))}</div>`;
+  if (f.bad_shape_rows) body += `<div class="note"><span class="sw-bad">${esc(tr(
+    `有 ${f.bad_shape_rows} 行列形状不对，续跑读到会明确失败。`,
+    `${f.bad_shape_rows} rows have bad column shapes; resume reads will fail explicitly.`))}</span></div>`;
+  if (!f.exists) body += swEmpty(
+    "session 库还不存在——从未启用 session 历史（数过为零）。",
+    "Session store does not exist yet — history never enabled (counted zero).");
+  return swCard(title, f, body);
+}
+
+function swDependencies(f) {
+  // 依赖/版本面（第四十八批，数据 dependencies_view）：Orca /
+  // Hermes / Agents SDK / OTel / tokenizer 五项。缺失明说：子面/items
+  // 缺失写未知不写假 0；版本读不到写未知；Orca 查询开关关时
+  // 版本未探测明说，不冒充 match；OTel partial/endpoint 已配
+  // 但未就绪、tokenizer 降级均标警告。endpoint 值不进数据层。
+  const title = tr("依赖与版本", "Dependencies & versions");
+  if (!f) return swCard(title, f, swEmpty(
+    "这一面没有数据，依赖状态未知（不是全部未装）。",
+    "No data for this face; dependency status unknown (not all missing)."));
+  if (!Array.isArray(f.items)) {
+    return swCard(title, f,
+      `<div class="sw-row sw-bad">${esc(tr(
+        "依赖清单缺失，状态未知（不是全部未装）：",
+        "Dependency list missing; status unknown (not all missing): "))}${esc(f.error || "")}</div>`);
+  }
+  const statusLabel = (s) => ({
+    unavailable: tr("未装/不在 PATH", "missing/not on PATH"),
+    not_probed: tr("版本未探测", "version not probed"),
+    match: tr("版本匹配 pin", "version matches pin"),
+    drift: tr("版本漂移", "version drift"),
+    unpinned: tr("未 pin", "unpinned"),
+    unknown: tr("未知", "unknown"),
+    available: tr("可用", "available"),
+    missing: tr("未装", "missing"),
+    installed: tr("已安装", "installed"),
+    partial: tr("部分安装", "partially installed"),
+    chars: tr("字符口径", "character counting"),
+    tiktoken_ready_unverified: tr("tiktoken 在场（编码未探测）",
+      "tiktoken present (encoding not probed)"),
+    degraded_chars: tr("降级字符口径", "degraded to character counting"),
+    unknown_mode_chars: tr("模式不认识（字符口径）",
+      "unknown mode (character counting)"),
+    detected: tr("版本已探测", "version detected"),
+    not_current_engine: tr("非当前引擎", "not current engine"),
+  })[s] || s || tr("未知", "unknown");
+  const readyLabel = (v) => v === true ? tr("就绪", "ready")
+    : v === false ? tr("未就绪", "not ready")
+    : tr("就绪未知", "readiness unknown");
+  const yesNo = (v) => v === true ? tr("是", "yes")
+    : v === false ? tr("否", "no") : tr("未知", "unknown");
+  let body = swNums([[tr("依赖项", "dependencies"), swNum(f.count)],
+    [tr("在场", "present"), swNum(f.available_count)],
+    [tr("缺失", "missing"), swNum(f.missing_count)],
+    [tr("就绪", "ready"), swNum(f.ready_count)],
+    [tr("未就绪", "not ready"), swNum(f.not_ready_count)],
+    [tr("就绪未知", "readiness unknown"), swNum(f.unknown_count)],
+    [tr("警告", "warnings"), swNum(f.warning_count)]])
+    + swChips(f.by_status);
+  body += f.items.map((item) => {
+    const d = item.details || {};
+    const bits = [];
+    if (item.name === "orca_cli") {
+      bits.push(`${tr("命令", "command")} ${d.command || tr("未知", "unknown")}`);
+      bits.push(`pin ${d.pinned_version || tr("未 pin", "unpinned")}`);
+      bits.push(`${tr("探测版本", "detected")} ${d.detected_version || tr("未知", "unknown")}`);
+      bits.push(`${tr("命令面核实", "surface verified")} ${d.verified_command_surface || tr("未知", "unknown")}`);
+      bits.push(`${tr("版本探测", "version probe")} ${d.probe_enabled ? tr("开", "on") : tr("关", "off")}`);
+    } else if (item.name === "hermes_cli") {
+      bits.push(`${tr("引擎", "engine")} ${d.engine || tr("未知", "unknown")}`);
+      bits.push(`${tr("命令", "command")} ${d.command || tr("未知", "unknown")}`);
+      bits.push(`${tr("命令来源", "command source")} ${d.command_source || tr("未知", "unknown")}`);
+      bits.push(`${tr("探测版本", "detected")} ${d.detected_version || tr("未知", "unknown")}`);
+      bits.push(`${tr("版本探测", "version probe")} ${d.probe_enabled ? tr("开", "on") : tr("关", "off")}`);
+    } else if (item.name === "agents_sdk") {
+      bits.push(`${tr("发行包", "distribution")} ${d.distribution || "openai-agents"}`);
+      bits.push(tr("形状面未 import 不探测，run 时核兼容矩阵",
+        "surfaces not probed without import; checked at run time"));
+    } else if (item.name === "otel_sdk") {
+      bits.push(`trace endpoint ${d.trace_endpoint_configured ? tr("已配置", "configured") : tr("未配置", "not configured")}`);
+      bits.push(`metrics endpoint ${d.metrics_endpoint_configured ? tr("已配置", "configured") : tr("未配置", "not configured")}`);
+      bits.push(`trace ${tr("就绪", "ready")} ${yesNo(d.trace_ready)}`);
+      bits.push(`metrics ${tr("就绪", "ready")} ${yesNo(d.metrics_ready)}`);
+      const dists = d.distributions || {};
+      for (const key of ["api", "sdk", "exporter"]) {
+        const dist = dists[key] || {};
+        bits.push(`${key} ${dist.installed === true
+          ? (dist.version || tr("版本未知", "version unknown"))
+          : dist.installed === false ? tr("未装", "missing")
+          : tr("未知", "unknown")}`);
+      }
+      bits.push(tr("形状面未 import 不探测，flush 时核",
+        "surfaces not probed without import; checked on flush"));
+    } else if (item.name === "tiktoken") {
+      bits.push(`${tr("配置模式", "configured mode")} ${d.configured_mode || tr("未知", "unknown")}`);
+      bits.push(`${tr("编码", "encoding")} ${d.encoding || tr("未知", "unknown")}`);
+      bits.push(tr("编码形状/数据未 import 不探测",
+        "encoding shape/data not probed without import"));
+    }
+    return `<div class="sw-row">
+    <b>${esc(item.label || item.name || "?")}</b>
+    <span class="${item.warning ? "sw-bad" : "m"}">${esc(statusLabel(item.status))}</span>
+    <span class="m">${esc(readyLabel(item.ready))} · ${esc(tr("版本", "version"))} ${esc(item.version || tr("未知", "unknown"))}（${esc(item.version_source || tr("未知", "unknown"))}）</span>
+    <div class="m">${esc(bits.join(" · "))}</div>
+    ${item.note ? `<div class="m">${esc(item.note)}</div>` : ""}
+    ${item.warning ? `<div class="sw-bad">${esc(item.warning)}</div>` : ""}
+    </div>`;
+  }).join("");
+  if (Array.isArray(f.warnings) && f.warnings.length) {
+    body += `<div class="note"><span class="sw-bad">${esc(tr(
+      "依赖警告：", "Dependency warnings: "))}${f.warnings.map((w) =>
+        esc(w.message || w.code || "")).join("；")}</span></div>`;
+  } else if (!Array.isArray(f.warnings)) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "依赖警告清单缺失，未知（不是没有警告）。",
+      "Dependency warning list missing; unknown (not no warnings)."))}</span></div>`;
+  }
+  return swCard(title, f, body);
+}
+
+function swGateway(f) {
+  // gateway/magpie 面（第五十一批，数据 gateway_view）：只读
+  // 配置互核不联网。缺失明说：子面缺失/读不出来计数未知不写
+  // 假 0；endpoint 只渲染形状摘要（scheme/host 类别/端口/
+  // 路径类别），原文与 host 不在数据层；密钥只报设置与否与
+  // 来源；usable/一致只表示配置形状成立，不证明服务在监听。
+  const title = tr("Gateway / Magpie 配置", "Gateway / Magpie config");
+  if (!f) return swCard(title, f, swEmpty(
+    "这一面没有数据，gateway 配置状态未知（不是没有配置）。",
+    "No data for this face; gateway config unknown (not unconfigured)."));
+  if (!Array.isArray(f.providers)) {
+    return swCard(title, f,
+      `<div class="sw-row sw-bad">${esc(tr(
+        "gateway 配置面读不到，provider/一致性未知（不是没有配置）：",
+        "Gateway config unreadable; providers/consistency unknown (not unconfigured): "))}${esc(f.error || "")}</div>`);
+  }
+  const yesNo = (v) => v === true ? tr("是", "yes")
+    : v === false ? tr("否", "no") : tr("未知", "unknown");
+  const credLabel = (c) => {
+    if (!c) return tr("凭据未知", "credential unknown");
+    if (c.required === false && c.source === "keyless")
+      return tr("免密钥（keyless）", "keyless");
+    if (c.required === false)
+      return tr("未声明凭据", "no credential declared");
+    const env = c.key_env || c.env || "";
+    return `${tr("凭据", "credential")} ${c.set === true
+      ? tr("已设置", "set") : c.set === false
+      ? tr("未设置", "not set") : tr("设置未知", "set unknown")}`
+      + (env ? `（${env}）` : "")
+      + (c.source ? ` · ${c.source}` : "");
+  };
+  const epLabel = (ep) => {
+    if (!ep || !ep.set) return tr("endpoint 未声明", "endpoint not declared");
+    return `endpoint ${ep.scheme || "?"}://${ep.host_kind || tr("主机类别未知", "host kind unknown")}`
+      + (ep.port ? `:${ep.port}` : "")
+      + `/${ep.path_shape || "?"}`
+      + (ep.valid ? "" : `（${tr("形状非法", "invalid shape")}）`);
+  };
+  const reg = f.registry || {};
+  let body = swNums([
+    [tr("provider 数", "providers"), swNum(f.provider_count)],
+    [tr("路由可用", "route usable"), swNum(f.usable_count)],
+    [tr("路由不可用", "route not usable"), swNum(f.not_usable_count)],
+    [tr("可用未知", "usable unknown"), swNum(f.unknown_usable_count)],
+    [tr("agent 驱动", "agent drivers"),
+     swNum(f.agents ? f.agents.driver_count : null)]])
+    + `<div class="note">${esc(tr(
+      `注册表来源 ${reg.source || "未知"} · default ${reg.default || "未知"} · egress ${reg.egress || "未声明"}；只读配置互核不联网，可用只表示配置形状与凭据存在性成立，不证明服务在监听或凭据有效。`,
+      `Registry ${reg.source || "unknown"} · default ${reg.default || "unknown"} · egress ${reg.egress || "not declared"}; read-only config check, no network probe — usable means config shape and credential presence only.`))}</div>`;
+  body += f.providers.map((r) => {
+    const route = r.route || {};
+    const bits = [epLabel(r.endpoint), credLabel(r.credential),
+      `${tr("路由经", "routes via")} ${route.endpoint_provider || tr("未知", "unknown")}`,
+      `${tr("可用", "usable")} ${yesNo(route.usable)}`];
+    if (r.direct) bits.push("direct");
+    if (r.dynamic) bits.push("dynamic");
+    if (r.fallback) bits.push(`fallback ${r.fallback}`);
+    return `<div class="sw-row">
+    <b>${esc(r.name || "?")}</b>
+    <span class="m">${esc(r.role || "")} · ${esc(bits.join(" · "))}</span>
+    ${(r.issues || []).map((i) => `<div class="${i.level === "info" ? "m" : "sw-bad"}">${esc(i.message || i.code || "")}</div>`).join("")}
+    </div>`;
+  }).join("");
+  if (f.providers_truncated) body += `<div class="note">${esc(tr(
+    "provider 清单已封顶，未全列。", "Provider list capped; not all shown."))}</div>`;
+  const gw = f.gateway || {}, mg = f.magpie || {};
+  body += `<div class="sw-row"><b>gateway</b> <span class="m">${esc(tr(
+    `声明 ${yesNo(gw.provider_declared)} · 可用 ${yesNo(gw.usable)} · 一致 ${yesNo(gw.consistent)} · life 一致 ${yesNo(gw.life_gateway_url ? gw.life_gateway_url.matches_provider : null)} · GATEWAY_URL 一致 ${yesNo(gw.gateway_url ? gw.gateway_url.matches_provider : null)}`,
+    `declared ${yesNo(gw.provider_declared)} · usable ${yesNo(gw.usable)} · consistent ${yesNo(gw.consistent)}`))}</span></div>`;
+  body += `<div class="sw-row"><b>magpie</b> <span class="m">${esc(tr(
+    `provider 声明 ${yesNo(mg.provider_declared)} · agent 声明 ${yesNo(mg.agent_declared)} · direct ${yesNo(mg.direct)} · dynamic ${yesNo(mg.dynamic)} · 可用 ${yesNo(mg.usable)} · 一致 ${yesNo(mg.consistent)}`,
+    `provider ${yesNo(mg.provider_declared)} · agent ${yesNo(mg.agent_declared)} · direct ${yesNo(mg.direct)} · dynamic ${yesNo(mg.dynamic)} · usable ${yesNo(mg.usable)} · consistent ${yesNo(mg.consistent)}`))}</span></div>`;
+  const ic = f.issue_counts || {};
+  body += swChips({[tr("错误", "errors")]: ic.error,
+    [tr("警告", "warnings")]: ic.warn,
+    [tr("提示", "info")]: ic.info});
+  if (Array.isArray(f.issues) && f.issues.length) {
+    body += f.issues.filter((i) => i.level !== "info").map((i) =>
+      `<div class="note"><span class="sw-bad">${esc(i.message || i.code || "")}</span></div>`).join("");
+    if (f.issues_truncated) body += `<div class="note">${esc(tr(
+      "issue 清单已封顶，未全列。", "Issue list capped; not all shown."))}</div>`;
+  } else if (!Array.isArray(f.issues)) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "issue 清单缺失，未知（不是没有问题）。",
+      "Issue list missing; unknown (not no issues)."))}</span></div>`;
+  }
+  return swCard(title, f, body);
+}
+
+function swDoctorAlerts(f) {
+  // 趋势告警摘要（第五十九批，数据 doctor_history.alerts，
+  // 判定取 doctor history_trend alerts 同账）：触发标红带
+  // reasons，未触发报两规则进度，status unknown/子键缺失
+  // 写未知不冒充未触发；阈值口径（值/来源/窗口/只报告
+  // 不作退出码闸）随数据 note 明说，本页不另编阈值。
+  const a = f && f.alerts;
+  if (!a || typeof a !== "object") return `<div class="note"><span class="sw-unk">${esc(tr(
+    "趋势告警数据缺失，未知（不是未触发）。",
+    "Trend alert data missing; unknown (not not-triggered)."))}</span></div>`;
+  const th = a.thresholds || {};
+  const w = a.worsened || {};
+  const e = a.new_error_codes || {};
+  const numOrUnk = (v) => (v === null || v === undefined)
+    ? tr("未知", "unknown") : v;
+  let body = "";
+  if (a.status === "triggered") {
+    body += `<div class="sw-row"><b class="sw-bad">${esc(tr(
+      "趋势告警触发", "Trend alert triggered"))}</b></div>`;
+  } else if (a.status === "not_triggered") {
+    body += `<div class="sw-row"><b>${esc(tr(
+      "趋势告警未触发", "Trend alert not triggered"))}</b></div>`;
+  } else {
+    body += `<div class="sw-row"><b class="sw-unk">${esc(tr(
+      "趋势告警未知（不是未触发）",
+      "Trend alert unknown (not not-triggered)"))}</b></div>`;
+  }
+  if (Array.isArray(a.reasons)) {
+    body += a.reasons.map((r) =>
+      `<div class="note"><span class="sw-bad">${esc(r)}</span></div>`).join("");
+  }
+  if (Array.isArray(a.errors) && a.errors.length) {
+    body += a.errors.map((r) =>
+      `<div class="note"><span class="sw-bad">${esc(r)}</span></div>`).join("");
+  }
+  body += `<div class="note">${esc(tr(
+    `进度：连续 worsened ${numOrUnk(w.observed_steps)}/${numOrUnk(w.threshold ?? th.worsened_steps)} 步${w.broken_by_skipped ? "（升档步跨坏存档断开）" : ""}；新 error code 持续最长 ${numOrUnk(e.longest_new_streak)}/${numOrUnk(e.threshold ?? th.error_code_streak)} 份。`,
+    `Progress: consecutive worsened ${numOrUnk(w.observed_steps)}/${numOrUnk(w.threshold ?? th.worsened_steps)} step(s)${w.broken_by_skipped ? " (broken by skipped archive)" : ""}; longest new error-code streak ${numOrUnk(e.longest_new_streak)}/${numOrUnk(e.threshold ?? th.error_code_streak)} archive(s).`))}</div>`;
+  const codes = Array.isArray(e.codes) ? e.codes : null;
+  if (codes === null) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "新 error code 清单缺失，未知。",
+      "New error-code list missing; unknown."))}</span></div>`;
+  } else if (codes.length) {
+    body += codes.slice(0, 10).map((c) => `<div class="sw-row">
+      <b${c.triggered ? ` class="sw-bad"` : ""}>${esc(c.code || tr("code 未知", "code unknown"))}</b>
+      <span class="m">${esc([
+        `${tr("持续", "streak")} ${numOrUnk(c.streak)}/${numOrUnk(c.threshold ?? th.error_code_streak)}`,
+        c.is_new_error ? tr("新 error", "new error") : tr("非新 error", "not new"),
+        c.new_unknown_due_truncation ? tr("窗口截断新旧未知", "newness unknown (window truncated)") : null,
+        c.streak_is_lower_bound ? tr("持续份数是下限", "streak is a lower bound") : null,
+        c.previously_seen_as_warn ? tr("此前 warn 升级", "upgraded from warn") : null,
+        c.triggered ? tr("已触发", "triggered") : null,
+      ].filter(Boolean).join(" · "))}</span></div>`).join("");
+    const omitted = (e.codes_omitted || 0)
+      + Math.max(0, codes.length - 10);
+    if (omitted > 0) body += `<div class="note">${esc(tr(
+      `新 error code 明细已封顶，省略 ${omitted} 个。`,
+      `New error-code details capped; ${omitted} omitted.`))}</div>`;
+  }
+  if (a.note) body += `<div class="note">${esc(a.note)}</div>`;
+  return body;
+}
+
+function swDoctorExports(f) {
+  // doctor 导出状态（第六十二批，数据 doctor_history.exports）：
+  // 趋势导出无登记表，只扫约定目录一层验文件头认出的份数/
+  // 最近一份；子键缺失/未配置/读不到写未知不写假 0，真零
+  // （目录不存在/无认出导出）照常渲染；note 明说导出到别处
+  // 不可见，份数不是全部导出数。扫描有界化（第六十三批）：
+  // truncated 时只验最近 scan_limit 个候选，份数明说窗口
+  // 口径（下限），窗口内零认出时最近一份写未知不写真零；
+  // 旧响应无 truncated 键按未截断渲染。扫描上限 env 透传
+  // （第六十四批）：scan_limit_source 明说上限来源（参数/
+  // env/默认），旧响应无来源键不编来源；env 写错时数据层
+  // count=null 走上方未知路径，error 明说 env 名与原值。
+  const e = f && f.exports;
+  if (!e || typeof e !== "object") return `<div class="note"><span class="sw-unk">${esc(tr(
+    "趋势导出状态数据缺失，未知（不是没有导出）。",
+    "Trend export status missing; unknown (not zero exports)."))}</span></div>`;
+  if (e.count === null || e.count === undefined) {
+    return `<div class="note"><span class="sw-unk">${esc(tr(
+      "趋势导出份数/最近一份未知（不是零份）：",
+      "Trend export count/latest unknown (not zero): "))}</span>${esc(e.error || e.note || "")}</div>`;
+  }
+  const by = e.by_format || {};
+  const numOrUnk = (v) => (v === null || v === undefined)
+    ? tr("未知", "unknown") : v;
+  const truncated = e.truncated === true;
+  const limitSource = { param: tr("参数", "param"),
+    env: "env", default: tr("默认", "default") }[e.scan_limit_source];
+  const limitBit = limitSource ? tr(
+    ` · 扫描上限 ${numOrUnk(e.scan_limit)}（${limitSource}）`,
+    ` · scan limit ${numOrUnk(e.scan_limit)} (${limitSource})`) : "";
+  let body = `<div class="sw-row"><b>${esc(tr(
+    truncated ? `趋势导出窗口内认出 ${e.count} 份`
+      : `趋势导出 ${e.count} 份`,
+    truncated ? `Trend exports recognized in scan window: ${e.count}`
+      : `Trend exports: ${e.count}`))}</b>
+    <span class="m">${esc(tr(
+      `csv ${numOrUnk(by.csv)} · jsonl ${numOrUnk(by.jsonl)} · 目录来源 ${e.dir_source || "未知"}${limitBit}`,
+      `csv ${numOrUnk(by.csv)} · jsonl ${numOrUnk(by.jsonl)} · dir source ${e.dir_source || "unknown"}${limitBit}`))}</span></div>`;
+  const latest = e.latest;
+  if (latest && typeof latest === "object") {
+    body += `<div class="sw-row"><span class="m">${esc(tr(
+      `最近一份 ${latest.name || "未知"} · ${latest.format || "未知"} · ${numOrUnk(latest.size_bytes)} 字节 · ${latest.modified_at || "修改时间未知"} · 导出 schema v${numOrUnk(latest.schema_version)}`,
+      `Latest ${latest.name || "unknown"} · ${latest.format || "unknown"} · ${numOrUnk(latest.size_bytes)} bytes · ${latest.modified_at || "modified time unknown"} · export schema v${numOrUnk(latest.schema_version)}`))}</span></div>`;
+  } else if (e.count > 0) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "最近一份导出数据缺失，未知。",
+      "Latest export data missing; unknown."))}</span></div>`;
+  } else if (truncated) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "扫描窗口内尚无认出的趋势导出，最近一份未知（较旧未扫文件里可能有导出，不是零份）。",
+      "No trend export recognized in the scan window; latest unknown (older unscanned files may hold exports, not zero)."))}</span></div>`;
+  }
+  if (truncated) body += `<div class="note">${esc(tr(
+    `导出扫描已截断（truncated）：同后缀普通文件共 ${numOrUnk(e.candidate_count)} 个，超扫描上限 ${numOrUnk(e.scan_limit)}，只验最近 ${numOrUnk(e.scanned_count)} 个，省略 ${numOrUnk(e.omitted_count)} 个较旧文件未验头；份数/分格式/未认出为窗口口径，真实值只会更多。`,
+    `Export scan truncated: ${numOrUnk(e.candidate_count)} same-suffix regular file(s) exceed the scan limit ${numOrUnk(e.scan_limit)}; only the ${numOrUnk(e.scanned_count)} most recent were header-checked, ${numOrUnk(e.omitted_count)} older file(s) omitted; counts are window-scoped lower bounds.`))}</div>`;
+  if (e.unrecognized_count > 0) body += `<div class="note">${esc(tr(
+    `另有 ${e.unrecognized_count} 个同后缀文件未认出为趋势导出（文件头不符/符号链接不跟随），未计入份数。`,
+    `${e.unrecognized_count} same-suffix file(s) not recognized as trend exports (header mismatch / symlink not followed), not counted.`))}</div>`;
+  if (e.note) body += `<div class="note">${esc(e.note)}</div>`;
+  return body;
+}
+
+function swDoctorHistory(f) {
+  // doctor 历史面（第五十七批，数据 doctor_history_view；
+  // 第五十八批读法收敛 doctor history_trend 单一事实源；
+  // 第五十九批带趋势告警摘要 swDoctorAlerts、第六十二批
+  // 带导出状态 swDoctorExports）：
+  // 存档份数/最近 level/趋势。缺失明说：子面缺失（旧十三面
+  // 响应）/未配置存档目录/目录读不到计数未知不写假 0；真零
+  // （已配置无存档）照常渲染；最新坏档 level 未知、趋势
+  // unknown 明说，坏档带 doctor 精确分类 error_code；
+  // legacy 遗留形状份数明说；目录路径不在数据层。
+  const title = tr("Doctor 历史存档", "Doctor history");
+  if (!f) return swCard(title, f, swEmpty(
+    "这一面没有数据，doctor 历史未知（不是没有存档）。",
+    "No data for this face; doctor history unknown (not zero archives)."));
+  if (f.count === null || f.count === undefined) {
+    const msg = f.configured === false
+      ? tr("doctor 历史存档未配置（opt-in），存档份数/最近 level 未知（不是零份）：",
+           "Doctor history not configured (opt-in); archive count/latest level unknown (not zero): ")
+      : tr("doctor 历史存档读不到，份数/最近 level 未知（不是没有存档）：",
+           "Doctor history unreadable; count/latest level unknown (not zero archives): ");
+    return swCard(title, f,
+      `<div class="sw-row sw-bad">${esc(msg)}${esc(f.error || f.note || "")}</div>`
+      + swDoctorAlerts(f)
+      + swDoctorExports(f)
+      + (f.keep_error ? `<div class="note"><span class="sw-bad">${esc(f.keep_error)}</span></div>` : ""));
+  }
+  const trendLabel = (t) => ({
+    worsened: tr("变差", "worsened"),
+    improved: tr("好转", "improved"),
+    stable: tr("持平", "stable"),
+    insufficient_data: tr("数据不足", "insufficient data"),
+    unknown: tr("趋势未知", "trend unknown"),
+  })[t] || t || tr("趋势未知", "trend unknown");
+  const latest = f.latest || {};
+  let body = swNums([[tr("存档份数", "archives"), swNum(f.count)],
+    [tr("最近 level", "latest level"),
+     latest.level ? esc(latest.level) : swUnk()],
+    [tr("趋势", "trend"), esc(trendLabel(f.trend))],
+    [tr("警告数差", "warnings delta"), swNum(f.warnings_delta)],
+    [tr("窗口坏档", "unreadable in window"), swNum(f.unreadable_count)]])
+    + swChips(f.level_counts);
+  if (f.trend_note) body += `<div class="note">${esc(f.trend_note)}</div>`;
+  body += swDoctorAlerts(f);
+  body += swDoctorExports(f);
+  if (f.note) body += `<div class="note">${esc(f.note)}</div>`;
+  body += `<div class="note">${esc(tr(
+    `保留口径最近 ${f.keep === null || f.keep === undefined ? "未知" : f.keep} 份（${f.keep_source || "未知"}）；只读投影，不跑 doctor、不存档。`,
+    `Retention: latest ${f.keep === null || f.keep === undefined ? "unknown" : f.keep} (${f.keep_source || "unknown"}); read-only, doctor not run.`))}</div>`;
+  if (f.keep_error) body += `<div class="note"><span class="sw-bad">${esc(f.keep_error)}</span></div>`;
+  if (f.legacy_count > 0) body += `<div class="note">${esc(tr(
+    `窗口内 ${f.legacy_count} 份 legacy 遗留形状尽力读 level/警告数（与 doctor --trend 同口径）。`,
+    `${f.legacy_count} legacy archive(s) in window read best-effort (same as doctor --trend).`))}</div>`;
+  const recent = Array.isArray(f.recent) ? f.recent : null;
+  if (recent === null) {
+    body += `<div class="note"><span class="sw-unk">${esc(tr(
+      "最近存档清单缺失，未知（不是没有存档）。",
+      "Recent archive list missing; unknown (not zero archives)."))}</span></div>`;
+  } else if (recent.length) {
+    body += recent.slice().reverse().map((r) => `<div class="sw-row">
+      <b${r.level === "error" || r.readable === false ? ` class="sw-bad"` : ""}>${esc(r.level || tr("level 未知", "level unknown"))}</b>
+      <span class="m">${esc([r.archived_at,
+        r.warnings_count === null || r.warnings_count === undefined
+          ? null : `${tr("警告", "warnings")} ${r.warnings_count}`,
+        r.name, r.error,
+        r.error_code && r.error_code !== r.error ? r.error_code : null,
+        r.compatibility === "legacy_unversioned" ? "legacy" : null,
+        ].filter(Boolean).join(" · "))}</span></div>`).join("");
+    if (f.recent_truncated) body += `<div class="note">${esc(tr(
+      "最近存档清单已封顶，未全列窗口内全部存档。",
+      "Recent list capped; not all window archives shown."))}</div>`;
+  } else {
+    body += swEmpty(
+      "已配置存档目录但尚无存档（数过为零）。",
+      "History dir configured but no archives yet (counted zero).");
+  }
+  return swCard(title, f, body);
+}
+
+function swPerf(meta, schemaVersion) {
+  // overview 逐面耗时/成败（第五十二批，数据 meta）：串行投影
+  // 实测非端到端延迟；失败面标红带 error，未跑面（未选主题
+  // topology）写未跑不写 0ms；meta 缺失写未知不冒充全快。
+  // 并行投影（第五十三批）：mode=parallel 时明示 workers/单面
+  // 超时与整页墙钟（各面耗时和大于墙钟，两者分开报）；超时
+  // 截断面 chip 写超时不冒充普通失败。旧 meta 无 mode 按串行。
+  // 契约版本（第五十四批，数据顶层 schema_version，本页支持
+  // v1 与 swarm_views.OVERVIEW_SCHEMA_VERSION 同步）：缺失是
+  // 版本化前遗留形状明说，高于支持版本明说不硬读新契约。
+  const title = tr("投影耗时与隔离", "Projection timing & isolation");
+  const schemaNote = (schemaVersion === 1) ? ""
+    : (schemaVersion === undefined || schemaVersion === null)
+      ? `<div class="note"><span class="sw-unk">${esc(tr(
+          "响应无 schema_version，是版本化前遗留形状，只能尽力读核心面（不是当前契约）。",
+          "No schema_version: pre-versioning legacy shape; core faces only (not the current contract)."))}</span></div>`
+      : `<div class="note"><span class="sw-bad">${esc(tr(
+          `响应 schema_version=${schemaVersion}，高于本页支持的 v1，先升级消费方再读（以下为尽力渲染）。`,
+          `schema_version=${schemaVersion} is newer than this page supports (v1); upgrade the consumer first (best-effort render below).`))}</span></div>`;
+  if (!meta || typeof meta !== "object" || !meta.faces)
+    return `<div class="card sw-card sw-perf"><h3>${esc(title)}</h3>`
+      + schemaNote
+      + swEmpty("耗时数据缺失，各面快慢未知（不是都很快）。",
+                "Timing data missing; per-face speed unknown (not all fast).")
+      + `</div>`;
+  const ms = (v) => (v === null || v === undefined || isNaN(Number(v)))
+    ? tr("未知", "unknown") : `${Number(v).toFixed(1)} ms`;
+  const chips = Object.entries(meta.faces).map(([key, f]) => {
+    const face = (f && typeof f === "object") ? f : {};
+    const failed = face.ok === false;
+    const label = face.skipped ? tr("未跑", "skipped") : ms(face.elapsed_ms);
+    return `<span class="sw-chip${failed ? " sw-failed" : ""}">`
+      + `${esc(key)} <b>${esc(label)}</b>`
+      + (failed ? ` ${esc(face.timed_out
+          ? tr("超时截断", "timed out") : tr("失败", "failed"))}` : "")
+      + `</span>`;
+  }).join("");
+  const failed = Array.isArray(meta.failed_faces) ? meta.failed_faces : [];
+  const parallel = meta.mode === "parallel";
+  const nums = [[parallel
+                   ? tr("各面耗时和（并行）", "face total (parallel)")
+                   : tr("总耗时（串行）", "total (serial)"),
+                 esc(ms(meta.total_elapsed_ms))]];
+  if (parallel) {
+    nums.push([tr("整页墙钟", "wall clock"), esc(ms(meta.wall_elapsed_ms))]);
+    nums.push([tr("并行 workers", "workers"), swNum(meta.workers)]);
+    nums.push([tr("单面超时", "per-face timeout"),
+               esc(ms(meta.timeout_ms))]);
+  }
+  nums.push([tr("最慢面", "slowest"),
+             esc(meta.slowest_face || tr("未知", "unknown"))]);
+  nums.push([tr("成功面", "ok faces"), swNum(meta.ok_count)]);
+  nums.push([tr("失败面", "failed faces"), swNum(failed.length)]);
+  nums.push([tr("契约 schema", "contract schema"),
+             (schemaVersion === undefined || schemaVersion === null)
+               ? swUnk() : esc("v" + schemaVersion)]);
+  let body = `<div class="src">${esc(meta.source || "")}</div>`
+    + schemaNote
+    + swNums(nums)
+    + (meta.parallel_config_error
+        ? `<div class="note"><span class="sw-bad">${esc(tr(
+            "并行配置写错，已回默认：", "Parallel config error, defaults used: "))
+          }${esc(meta.parallel_config_error)}</span></div>` : "")
+    + `<div class="sw-chips">${chips}</div>`;
+  for (const key of failed) {
+    const face = meta.faces[key] || {};
+    body += `<div class="sw-row sw-bad">${esc(key)} ${esc(tr(
+      "投影失败，该面计数未知（其余面照常）：",
+      "projection failed; counts unknown (other faces unaffected): "))}`
+      + `${esc(face.error || "")}</div>`;
+  }
+  return `<div class="card sw-card sw-perf"><h3>${esc(title)}</h3>${body}</div>`;
+}
+
+function swSafe(key, fn, face) {
+  // 单卡渲染隔离（第五十二批）：一面形状坏导致渲染抛错只降级
+  // 该卡（明说未知），不拖垮整页其余面。
+  try {
+    return fn(face);
+  } catch (e) {
+    return swCard(key, face, `<div class="sw-row sw-bad">${esc(tr(
+      "这一面渲染失败，数据未知（不是没有数据）：",
+      "This face failed to render; data unknown (not empty): "))}`
+      + `${esc((e && e.message) || e || "")}</div>`);
+  }
+}
+
+function renderSwarm(d) {
+  $("#sw-body").innerHTML = swPerf(d && d.meta, d && d.schema_version)
+    + `<div class="sw-grid">`
+    + swSafe("tool_approvals", swToolApprovals, d.tool_approvals)
+    + swSafe("gates", swGates, d.gates)
+    + swSafe("orca", swOrca, d.orca)
+    + swSafe("a2a_push", swA2aPush, d.a2a_push)
+    + swSafe("a2a", swA2a, d.a2a)
+    + swSafe("panel", swPanel, d.panel)
+    + swSafe("triggers", swTriggers, d.triggers)
+    + swSafe("guardrails", swGuardrails, d.guardrails)
+    + swSafe("audit", swAudit, d.audit)
+    + swSafe("session", swSession, d.session)
+    + swSafe("dependencies", swDependencies, d.dependencies)
+    + swSafe("gateway", swGateway, d.gateway)
+    + swSafe("doctor_history", swDoctorHistory, d.doctor_history)
+    + swSafe("handoff", swHandoff, d.handoff)
+    + swSafe("topology", swTopology, d.topology)
+    + `</div>`;
+}
+
+function swSyncTopics() {
+  const sel = $("#sw-topic");
+  const names = (state.topics || []).map((t) => t.name).filter(Boolean);
+  const cur = state.swarmTopic;
+  sel.innerHTML = `<option value="">${esc(tr("拓扑：未选主题", "Topology: no theme"))}</option>`
+    + names.map((n) => `<option value="${esc(n)}"${n === cur ? " selected" : ""}>${esc(n)}</option>`).join("");
+}
+
+let SWARM_INFLIGHT = null;
+async function loadSwarm() {
+  if (SWARM_INFLIGHT) return SWARM_INFLIGHT;
+  SWARM_INFLIGHT = (async () => {
+    if (!(state.topics || []).length) { try { await loadTopics(); } catch (e) { /* 主题表失败不挡 swarm 面 */ } }
+    swSyncTopics();
+    const name = state.swarmTopic;
+    const path = "/api/console/swarm" + (name ? "?name=" + encodeURIComponent(name) : "");
+    let d = null;
+    try { d = await api(path); } catch (e) { d = null; }
+    if (state.swarmTopic !== name) return;   // 等待期间换了主题：丢弃旧响应
+    if (!d || d.ok === false || !d.gates) {
+      const why = (d && d.why) || tr("响应无效", "invalid response");
+      $("#sw-meta").textContent = tr("读取失败：", "Read failed: ") + why;
+      if (!state.swarm) {
+        $("#sw-body").innerHTML = `<div class="empty">${esc(tr(
+          "Swarm 面读取失败；不是没有数据。", "Swarm view unavailable; this does not mean there is no data."))}</div>`;
+      }
+      return;
+    }
+    state.swarm = d;
+    state.swarmAt = Date.now();
+    $("#sw-meta").textContent = tr("已更新 ", "Updated ") + new Date().toLocaleTimeString();
+    renderSwarm(d);
+  })().finally(() => { SWARM_INFLIGHT = null; });
+  return SWARM_INFLIGHT;
+}
+$("#sw-refresh").onclick = () => { state.swarmAt = 0; loadSwarm(); };
+$("#sw-topic").onchange = (e) => { state.swarmTopic = e.target.value; loadSwarm(); };
+
 let REFRESH_INFLIGHT = null, REFRESH_AGAIN = false;
 async function refreshOnce() {
   const now = Date.now();
@@ -4593,6 +5973,7 @@ async function refreshOnce() {
   if (state.tab === "diagnostics" && Date.now() - state.diagAt >= 15000) await loadDiagnostics();
   if (state.tab === "diagnostics" && state.diagTopic
       && Date.now() - state.diagTraceAt >= 15000) await loadDiagTrace(true);
+  if (state.tab === "swarm" && Date.now() - state.swarmAt >= 15000) await loadSwarm();
   if (state.tab === "topology" && state.treeTab === "sessions"
       && state.projectSel && state.projectSel.type === "node"
       && $("#tree-drawer").classList.contains("on")) {
@@ -4646,6 +6027,7 @@ function setTab(tab) {
   if (tab === "deliverables") loadDeliveries(true);
   if (tab === "sysgraph" || tab === "logic") loadRuntime();
   if (tab === "diagnostics") loadDiagnostics();
+  if (tab === "swarm") loadSwarm();
 }
 
 // 导航与全局交互

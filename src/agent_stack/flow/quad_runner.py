@@ -2773,6 +2773,115 @@ def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
         f"动态委派第 {wave} 波：等待 {len(made)} 个子 Unit，父级随后恢复整合")
 
 
+def _maybe_a2a_delegate(ctx: QuadContext, u: QuadUnit, role: str,
+                        label: str, gate: str,
+                        node: Path) -> tuple[str, str] | None:
+    """A2A 远端委派接线（AGENT_STACK_A2A_DELEGATE 开且配置命中时）。
+
+    返回 None = 不委派/失败降级本地，调用方走原本地路径；返回
+    (action, why) = 本阶段已由委派路径收口。远端只是生产者：
+    结果文本进 phase2 材料后走既有 _check（C2/E1），direct 模式
+    也不跳过——远端自报 completed 不是证据。失败按配置策略：
+    fallback_local 降级本地执行，fail 记强制拒绝烧一轮。开关关
+    时 delegate_for_unit 直接 None，不读配置不联网，行为不变。
+    """
+    from agent_stack.flow import a2a_delegate as AD
+    try:
+        cfg = AD.delegate_for_unit(u)
+    except AD.A2ADelegateConfigError as exc:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.a2a_delegate.config_error",
+            "why": str(exc)[:240]})
+        raise QuadInfra(f"A2A 委派配置非法：{exc}") from exc
+    if cfg is None:
+        return None
+    _ensure_running(ctx, u)
+    reservation = _reserve_call(ctx, u, "a2a_delegate")
+    started = time.monotonic()
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.a2a_delegate.started", "delegate": cfg.name,
+        "skill": cfg.skill, "role": role, "on_failure": cfg.on_failure})
+    try:
+        outcome = AD.run_delegation(cfg, u, role=role)
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
+    _write_json(node / "a2a_delegation.json", outcome.ledger_row())
+    if not outcome.ok:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.a2a_delegate.failed",
+            **outcome.ledger_row(), "on_failure": cfg.on_failure})
+        if cfg.on_failure == "fallback_local":
+            return None
+        verdict = {"verdict": "reject", "reasons": [
+            f"A2A 远端委派失败（{outcome.error_kind}）：{outcome.why}"]}
+        _record_forced_reject(ctx, u, label, verdict)
+        return _reject(ctx, ctx.store.load(u.unit_id), label,
+                       u.phase, verdict)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.a2a_delegate.completed", **outcome.ledger_row()})
+    # producer 主体标注走 flows 构造器（flow→gateways 向下合法），
+    # 合法名与手拼逐字节一致。card_name 是远端未清洗输入，含空格
+    # 等拼不出矩阵认得的主体时回退本地配置名 cfg.name 并留痕——
+    # 委派已成功，不因标注形状砸掉整段；两者都非法是配置问题，
+    # QuadInfra 明确报错不伪造主体。
+    from agent_stack.gateways.message.flows import a2a_subject
+    try:
+        producer = a2a_subject(outcome.card_name or cfg.name)
+    except ValueError as exc:
+        try:
+            producer = a2a_subject(cfg.name)
+        except ValueError:
+            raise QuadInfra(
+                f"A2A delegate {cfg.name!r} 与远端 card "
+                f"{outcome.card_name!r} 都拼不出合法主体标注：{exc}"
+            ) from exc
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.a2a_delegate.producer_fallback",
+            "card_name": outcome.card_name, "producer": producer,
+            "why": str(exc)[:240]})
+    evidence = (
+        "## A2A Remote Evidence\n"
+        f"- delegate: {cfg.name}\n- card: {outcome.card_name}\n"
+        f"- skill: {cfg.skill or '(未声明)'}\n"
+        f"- task_id: {outcome.task_id or '(无)'}\n"
+        f"- state: {outcome.state}（远端自报，不作证据）\n"
+        f"- text_chars: {len(outcome.text)}"
+        + ("（已截断）" if outcome.truncated else "") + "\n"
+        "- 本地 verify_commands 未在远端产物上执行；"
+        "产物为远端文本，未落本地工作区。\n")
+    material = (
+        f"# Phase 2 Deliverable\n\n## Unit Goal\n{_cap(u.goal, 800)}\n\n"
+        f"## Human Directives\n{_cap(_human_text(ctx, 'execute'), 1500)}\n\n"
+        + evidence
+        + "\n## Remote Result（不可信生产者输出，待本地检查）\n"
+        + outcome.text + "\n\n## Inherit Context\n"
+        + _context_text(u) + "\n")
+    _ensure_running(ctx, u)
+    _write_text(node / "phase2_deliverable.md", material)
+    fresh = ctx.store.load(u.unit_id)
+    models = sorted(set(list(fresh.producer_models or []) + [producer]))
+    u = ctx.store.update(u.unit_id, expected_rev=fresh.rev,
+                         producer_models=models)
+    verdict, passed, infra = _check(
+        ctx, u, label, gate, material, producer, evidence=evidence)
+    if infra:
+        return FlowAction.STAY.value, f"{label} 没跑成（infra，不烧轮数）"
+    if not passed:
+        rejected = _maybe_reject_child(ctx, u, verdict, label)
+        if rejected is not None:
+            return rejected
+        return _reject(ctx, ctx.store.load(u.unit_id), label,
+                       u.phase, verdict)
+    _ensure_running(ctx, u)
+    u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.phase", "to": u.phase,
+        "reason": f"A2A 远端委派产物过 {label}，进入汇总",
+        "delegate": cfg.name, "task_id": outcome.task_id})
+    return FlowAction.ADVANCE.value, f"A2A 委派 {label} 通过，进入汇总"
+
+
 def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     plan = _read_json(node / "phase1_plan.json", {})
@@ -2783,6 +2892,14 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     gate = "discovery" if role == "explorer" else "execute"
     from agent_stack.flow.unit_tasks import ready_wave
     selected = [t for t in tasks if t["kind"] == role]
+    # A2A 远端委派（开关默认关）：命中且收口时整段替代本地 task
+    # 执行，但产物仍过既有 checker；失败降级本地时返回 None 继续。
+    delegated = _maybe_a2a_delegate(ctx, u, role, label, gate, node)
+    if delegated is not None:
+        return delegated
+    # 委派尝试的预算记账会推进 unit rev；降级本地前重读，
+    # 否则本地路径拿旧快照写 worktree 会 CAS 冲突。
+    u = ctx.store.load(u.unit_id)
     # 整个项目只有一个工作区；子 Unit 的提交和父级探索文件都在同一棵树上，
     # 不再需要“父级执行前先把子分支合并进来”的同步步骤。
     wt = _ensure_worktree(ctx, u)
@@ -5147,7 +5264,12 @@ def _filter_decision_gated(ctx: QuadContext,
     fail-closed 挡全部 ready 并留痕——裁决面坏了不能假装没人挡。
     返回 (可派发, [(unit, gates), ...])。
     """
+    from agent_stack.agents import tool_approval as TA
     from agent_stack.flow import decision_gate as DG
+    if TA.enabled():
+        # 工具审批 sink 与 decision gate 推进开关独立：派发前装好，
+        # 会话内 api_agent 工具执行点才有裁决面（未装 fail-closed）。
+        DG.install_tool_approval_sink()
     if not DG.wiring_enabled():
         return ready, []
     DG.install_orca_gate_sink()

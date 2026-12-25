@@ -151,14 +151,26 @@ check("无配置文件清单为空表（行为不变口径）",
 
 print("[E] 汇总入口与只读纪律")
 before = sorted(str(p.relative_to(tmp)) for p in Path(tmp).rglob("*"))
-ov = SV.swarm_overview(store, "quad1", life=life)
+ov = SV.swarm_overview(store, "quad1", life=life,
+                       a2a_push_path=Path(tmp) / "no-push.jsonl",
+                       session_db_path=Path(tmp) / "no-session.db",
+                       dependencies_env={
+                           "ORCA_CLI_COMMAND": "definitely-not-orca"})
 after = sorted(str(p.relative_to(tmp)) for p in Path(tmp).rglob("*"))
-check("汇总四面齐全", set(ov) == {"gates", "panel", "triggers", "topology"}
+check("汇总各面齐全", set(ov) == {"gates", "tool_approvals", "panel",
+      "triggers", "a2a", "a2a_push", "guardrails", "orca", "audit", "session",
+      "dependencies", "gateway", "doctor_history", "handoff", "topology", "meta", "schema_version"}
+      and ov["a2a_push"]["count"] == 0
       and ov["topology"]["ok"] and ov["gates"]["count"] == 2)
 check("只读不落新文件", before == after,
       str(set(after) - set(before)))
 check("无 name 时拓扑 null 不猜",
-      SV.swarm_overview(store, "", life=life)["topology"] is None)
+      SV.swarm_overview(store, "", life=life,
+                        a2a_push_path=Path(tmp) / "no-push.jsonl",
+                        session_db_path=Path(tmp) / "no-session.db",
+                        dependencies_env={
+                            "ORCA_CLI_COMMAND":
+                            "definitely-not-orca"})["topology"] is None)
 
 print(f"\n通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

@@ -15,7 +15,10 @@ import os
 import sys
 from pathlib import Path
 
-AUTONOMOUS = Path.home() / ".hermes" / "autonomous"
+# 与 runtime.paths.home() 同一 env 口径（此处 agent_stack 还不在
+# sys.path 上，不能 import）：AGENT_STACK_HOME 隔离时不读真 ~/.hermes。
+AUTONOMOUS = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
+              / ".hermes" / "autonomous")
 sys.path.insert(0, str(AUTONOMOUS))
 
 # ── 防循环嵌套（脚本层闸门）──────────────────────────────────

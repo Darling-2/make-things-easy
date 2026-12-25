@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_stack.flow.engine_router import QUAD_ENGINE  # noqa: E402
+from agent_stack.runtime.paths import topics_dir as _topics_dir  # noqa: E402
 
 TERMINAL = {"closed", "failed", "cancelled", "quarantined"}
 
@@ -43,7 +44,7 @@ def scan(topics_root: Path) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="legacy drain 观测")
-    parser.add_argument("--topics", default=str(Path.home() / "topics"))
+    parser.add_argument("--topics", default=str(_topics_dir()))
     args = parser.parse_args(argv)
     print(json.dumps(scan(Path(args.topics)), ensure_ascii=False, indent=2))
     return 0

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -105,6 +106,41 @@ try:
     #     真 home 的 backups/auto 有几十份备份，若泄漏进来年龄会 >1h
     check("[F] 未泄漏真 home 的备份目录（年龄 <1h）",
           val is not None and 0 <= val < 1, str(val))
+
+    # [G] 跨进程聚合：事件文件里其它进程的 counter 记录进 metrics，
+    # dashboard 不再只读自己进程的空计数器
+    from agent_stack.ports import obslog as OBS
+    events = life / "events.jsonl"
+    foreign = {"ts": "2026-12-22T00:00:00+00:00",
+               "ts_utc": "2026-12-22T00:00:00+00:00", "pid": 999999,
+               "level": "INFO", "logger": "agent_stack.obslog",
+               "event": "obslog.counter",
+               "fields": {"name": "agent_stack_intake_accepted_total",
+                          "labels": {"origin": "human"}, "value": 3}}
+    events.write_text(json.dumps(foreign) + "\n", encoding="utf-8")
+    OBS.reset_for_tests()
+    check("[G] 其它进程 counter 聚合进 snapshot",
+          'agent_stack_intake_accepted_total{origin="human"} 3'
+          in OBS.snapshot(), OBS.snapshot())
+    check("[G] 其它进程 counter 聚合进 /api/metrics",
+          'agent_stack_intake_accepted_total{origin="human"} 3'
+          in C.metrics())
+
+    # [H] 关键事件默认 WARNING 下也落事件文件（信封带 ts_utc/pid）
+    for k in (OBS.ENV_LEVEL, OBS.ENV_FILE, OBS.ENV_EVENT_FILE):
+        os.environ.pop(k, None)
+    OBS.reset_for_tests()
+    OBS.log_event(OBS.get_logger("agent_stack.flow.intake"),
+                  "intake.accepted", topic="m-a", origin="human")
+    rows = [json.loads(ln) for ln in
+            events.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    key_rows = [r for r in rows if r["event"] == "intake.accepted"]
+    check("[H] intake.accepted 默认级别下落事件文件", len(key_rows) == 1,
+          str(rows))
+    if key_rows:
+        check("[H] 信封带 ts_utc 与 pid",
+              bool(key_rows[0].get("ts_utc"))
+              and key_rows[0].get("pid") == os.getpid())
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

@@ -115,3 +115,79 @@ def children_share_problem(children: list) -> str:
         return (f"子 Unit budget_share 合计 {total:.2f} 超过 0.85；"
                 "至少保留 15% 给父级整合/验证/返工")
     return ""
+
+
+# --- 收敛模式状态机 ---------------------------------------------------
+# 此前 soft_exceeded 是单点布尔：85% 前无预警、85% 后只有一句降级
+# 文案 + 委派拒绝 + wave=1，恢复条件不存在（预算追加后靠每拍重算
+# 自然恢复，但无迟滞会抖动）。现为五级状态机，动作逐级收紧：
+#   normal       <0.70  全放行
+#   watch        0.70+  提示收敛，第二候选停（省非必需规划成本）
+#   converge     0.85+  停新动态委派/低价值探索，wave=1 串行收敛
+#   reserve_only 0.95+  只保整合/验证/返工预留，停一切扩张动作
+#   exhausted    1.00+  硬帽已达（硬停仍由 store/runner 执行）
+# 升级立即生效；降级（恢复）须跌破阈值-0.05 迟滞带，防抖动。
+# 比率取各维度 spent/cap 最大值；无帽维度不参与（不编造压力）。
+CONVERGENCE_LEVELS = ("normal", "watch", "converge", "reserve_only",
+                      "exhausted")
+_THRESHOLDS = {"watch": 0.70, "converge": SOFT_LIMIT,
+               "reserve_only": 0.95, "exhausted": 1.0}
+HYSTERESIS = 0.05
+
+_ACTIONS = {
+    "normal": {"allow_delegation": True, "allow_exploration": True,
+               "allow_second_candidate": True, "wave_cap": 0},
+    "watch": {"allow_delegation": True, "allow_exploration": True,
+              "allow_second_candidate": False, "wave_cap": 0},
+    "converge": {"allow_delegation": False, "allow_exploration": False,
+                 "allow_second_candidate": False, "wave_cap": 1},
+    "reserve_only": {"allow_delegation": False, "allow_exploration": False,
+                     "allow_second_candidate": False, "wave_cap": 1},
+    "exhausted": {"allow_delegation": False, "allow_exploration": False,
+                  "allow_second_candidate": False, "wave_cap": 1},
+}
+
+
+def pressure_ratio(env: dict) -> float | None:
+    """信封压力比：有帽维度 spent/cap 最大值；全无帽返回 None。"""
+    ratios = []
+    for key, cap in (env.get("caps") or {}).items():
+        if cap and float(cap) > 0:
+            ratios.append(float((env.get("spent") or {}).get(key) or 0)
+                          / float(cap))
+    return max(ratios) if ratios else None
+
+
+def convergence_level(ratio: float | None, previous: str = "normal") -> str:
+    """纯状态转移：升级立即，降级过迟滞带。ratio None 保持 previous。"""
+    if ratio is None:
+        return previous if previous in CONVERGENCE_LEVELS else "normal"
+    target = "normal"
+    for level in CONVERGENCE_LEVELS[1:]:
+        if ratio >= _THRESHOLDS[level]:
+            target = level
+    prev = previous if previous in CONVERGENCE_LEVELS else "normal"
+    if CONVERGENCE_LEVELS.index(target) >= CONVERGENCE_LEVELS.index(prev):
+        return target
+    # 降级：须跌破当前级阈值-迟滞，否则保持（防预算追加/结算抖动）
+    if ratio >= _THRESHOLDS[prev] - HYSTERESIS:
+        return prev
+    return target
+
+
+def convergence(env: dict, previous: str = "normal") -> dict:
+    """信封 → 收敛状态 + 动作表 + 人读说明（planner/事件共用）。"""
+    ratio = pressure_ratio(env)
+    level = convergence_level(ratio, previous)
+    notes = {
+        "normal": "预算正常",
+        "watch": "预算进入观察区：停第二候选等非必需规划成本，拆分从严",
+        "converge": "收敛模式：停新动态委派与低价值探索，串行推进，"
+                    "剩余预留保整合/验证/返工",
+        "reserve_only": "预留模式：只保整合/验证/返工，停一切扩张动作",
+        "exhausted": "预算帽已达：硬停由预算闸执行，只收口不扩张",
+    }
+    return {"level": level, "previous": previous,
+            "ratio": None if ratio is None else round(ratio, 4),
+            "changed": level != previous,
+            "actions": dict(_ACTIONS[level]), "note": notes[level]}

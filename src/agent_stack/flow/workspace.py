@@ -33,9 +33,12 @@ from pathlib import Path
 from agent_stack.core import workspace_paths as WP
 from agent_stack.ports import exec as PEXEC
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.runtime import sandbox as SANDBOX
 # 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
+from agent_stack.runtime.paths import home as _home
 from agent_stack.runtime.paths import stack_root as _stack_root
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 from agent_stack.flow import plan_check as PC
 
 # 执行者按角色约定要追加的流水文件。它**不是交付物**，但也不是越界：
@@ -52,8 +55,7 @@ INFRA_PAT = re.compile(
 
 def _worktrees_root() -> Path:
     return Path(os.environ.get("AGENT_STACK_WORKTREES")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "builder" / "worktrees"))
+                or (_home() / "builder" / "worktrees"))
 
 
 def topic_workspace(topic: str) -> Path:
@@ -65,9 +67,7 @@ def topic_workspace(topic: str) -> Path:
 
     AGENT_STACK_TOPICS 显式指定 topics 根（测试隔离用），否则 <home>/topics。
     """
-    root = Path(os.environ.get("AGENT_STACK_TOPICS")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "topics"))
+    root = Path(os.environ.get("AGENT_STACK_TOPICS") or _topics_dir())
     return root / topic / "workspace"
 
 
@@ -274,6 +274,14 @@ def commit_lock(ws: Path):
             fh.close()
 
 
+
+# ── 宿主 git 硬化 ───────────────────────────────────────────
+# 实现下沉 ports/gitcmd（全仓共用）；本文件只保留 _git 薄封装，
+# 调用点不变。硬化口径见 ports/gitcmd.py docstring。
+def _git(args: list[str], *, cwd: Path | str, **kwargs):
+    return GITCMD.run(args, cwd=cwd, **kwargs)
+
+
 # ── 仓库与 worktree ─────────────────────────────────────────
 @contextmanager
 def repo_lock(ws: Path):
@@ -300,14 +308,14 @@ def repo_lock(ws: Path):
 
 def _head_born(ws: Path) -> bool:
     """HEAD 能否解析出一个提交（unborn HEAD / 无效仓库都算没出生）。"""
-    r = PEXEC.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+    r = _git(["rev-parse", "--verify", "--quiet", "HEAD"],
                   cwd=str(ws), capture_output=True, text=True)
     return r.returncode == 0
 
 
 def _repo_valid(ws: Path) -> bool:
     """是不是一个 git 认得的仓库（unborn HEAD 的仓库这里也返回 True）。"""
-    r = PEXEC.run(["git", "rev-parse", "--git-dir"],
+    r = _git(["rev-parse", "--git-dir"],
                   cwd=str(ws), capture_output=True, text=True)
     return r.returncode == 0
 
@@ -330,13 +338,13 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
     """
     ws = Path(ws)
     if not (ws / ".git").exists():
-        PEXEC.run(["git", "init", "-q"], cwd=str(ws), capture_output=True)
+        _git(["init", "-q"], cwd=str(ws), capture_output=True)
     if _repo_valid(ws):
         # Worktree exports are pinned by the exact file bytes in their manifest.
         # A global core.autocrlf=true rewrites LF files on checkout and invalidates
         # those hashes after a commit, so workspace repositories own this setting.
-        configured = PEXEC.run(
-            ["git", "config", "core.autocrlf", "false"],
+        configured = _git([
+            "config", "core.autocrlf", "false"],
             cwd=str(ws), capture_output=True, text=True)
         if configured.returncode != 0:
             detail = ((configured.stderr or "") + (configured.stdout or "")).strip()[:160]
@@ -350,11 +358,11 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
             raise RuntimeError("workspace 不是有效 git 仓库，且此处需要根提交")
         return
     (ws / ".gitkeep").write_text("", encoding="utf-8")
-    r_add = PEXEC.run(["git", "add", "-A"], cwd=str(ws), capture_output=True, text=True)
+    r_add = _git(["add", "-A"], cwd=str(ws), capture_output=True, text=True)
     if r_add.returncode != 0:
         raise RuntimeError("workspace 根提交前置 git add 失败："
                            + ((r_add.stderr or "") + (r_add.stdout or "")).strip()[:160])
-    r = PEXEC.run(["git", "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
                    "commit", "-qm", msg], cwd=str(ws), capture_output=True, text=True)
     if not _head_born(ws):
         detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
@@ -364,7 +372,7 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
 def ensure_git(ws: Path) -> None:
     ws = Path(ws)
     if not (ws / ".git").exists():
-        PEXEC.run(["git", "init", "-q"], cwd=str(ws), capture_output=True)
+        _git(["init", "-q"], cwd=str(ws), capture_output=True)
     _ensure_root_commit(ws)
 
 
@@ -395,11 +403,11 @@ def make_worktree(ws: Path, topic: str, tid: str,
     # 建 worktree 会动仓库共享的 .git/worktrees 元数据，必须和 merge 串行
     with repo_lock(ws):
         _ensure_root_commit(ws, strict=False)
-        PEXEC.run(["git", "worktree", "remove", "--force", str(d)],
+        _git(["worktree", "remove", "--force", str(d)],
                   cwd=str(ws), capture_output=True)
         shutil.rmtree(d, ignore_errors=True)
         # 清掉"目录已删、git 还记着"的残留注册，否则 add 必然失败
-        PEXEC.run(["git", "worktree", "prune"], cwd=str(ws), capture_output=True)
+        _git(["worktree", "prune"], cwd=str(ws), capture_output=True)
 
         def _add() -> object:
             # 分支尖端保留（2026-11-20 孤儿实锤）：`-B` 不带起点会把分支
@@ -408,15 +416,15 @@ def make_worktree(ws: Path, topic: str, tid: str,
             # 自身（存在时）：重建后 worktree 停在上一轮已提交状态，fresh
             # 会话从磁盘看到真实进度接着干。11-04 教训的正解是"磁盘与
             # 记忆一致"，而不是双双清零；分支不存在（首轮）才用默认起点。
-            tip = PEXEC.run(
-                ["git", "rev-parse", "-q", "--verify",
+            tip = _git([
+                "rev-parse", "-q", "--verify",
                  f"refs/heads/pipe/{topic}/{tid}"],
                 cwd=str(ws), capture_output=True, text=True)
             start = ([f"pipe/{topic}/{tid}"]
                      if tip.returncode == 0 and (tip.stdout or "").strip()
                      else [])
-            return PEXEC.run(
-                ["git", "worktree", "add", "-q", "-B", f"pipe/{topic}/{tid}",
+            return _git([
+                "worktree", "add", "-q", "-B", f"pipe/{topic}/{tid}",
                  str(d), *start],
                 cwd=str(ws), capture_output=True, text=True)
 
@@ -426,7 +434,7 @@ def make_worktree(ws: Path, topic: str, tid: str,
             # .git 目录存在但已损坏/半初始化（实测：epic 切片 topic 的
             # workspace 曾出现"目录在、仓库无效"）——git init 幂等，强制
             # 重建后重试一次，把瞬时竞态变成自愈而不是整条工作流 blocked。
-            PEXEC.run(["git", "init", "-q"], cwd=str(ws), capture_output=True)
+            _git(["init", "-q"], cwd=str(ws), capture_output=True)
             _ensure_root_commit(ws, "heal")
             r = _add()
     if r.returncode != 0 or not d.is_dir():
@@ -435,7 +443,7 @@ def make_worktree(ws: Path, topic: str, tid: str,
     # 出生检查的最后一道：分支必须与主线共享历史，否则执行者提交后 merge
     # 永远 "无合并基线"（实测 m2-p1 空转 3 轮才 stalled）。fail closed，
     # 转 infra 自愈，别让执行者在一棵注定合不回去的分支上烧轮数。
-    mb = PEXEC.run(["git", "merge-base", "HEAD", f"pipe/{topic}/{tid}"],
+    mb = _git(["merge-base", "HEAD", f"pipe/{topic}/{tid}"],
                    cwd=str(ws), capture_output=True, text=True)
     if mb.returncode != 0:
         raise RuntimeError(
@@ -466,7 +474,7 @@ def resolve_worktree(ws_row, workspace: Path, topic: str) -> Path:
         # 盖戳树损坏（.git 缺失）：分支注册仍被死树占着——不摘除，重建会
         # rc=128 永远 infra 循环。摘除=销毁一棵已读不出 git 状态的空壳
         # （ committed 内容在分支对象里，v6.41.4 尖端保留语义不受损）。
-        PEXEC.run(["git", "worktree", "remove", "--force", stamped],
+        _git(["worktree", "remove", "--force", stamped],
                   cwd=str(workspace), capture_output=True, text=True)
     return make_worktree(workspace, topic, str(getattr(ws_row, "id", "") or ""))
 
@@ -525,7 +533,7 @@ def changed_files(wd: Path) -> list[str]:
     于是越界检查看不见它，`git add -A` 又把它提交、合并——
     write_set 与冻结区两道闸同时被绕过。实测这条路真的能过。
     """
-    r = PEXEC.run(["git", "status", "--porcelain", "-uall"],
+    r = _git(["status", "--porcelain", "-uall"],
                   cwd=str(wd), capture_output=True, text=True)
     if r.returncode != 0:
         # **不能把"读不出状态"当成"没有改动"**：那等于放行一切。
@@ -570,9 +578,9 @@ def workspace_fingerprint(ws: Path) -> tuple[str, str] | None:
     但它是模型，能改文件、甚至 `git commit`。规划前后各取一次指纹，
     变了就作废这一版计划——否则"规划"本身就能绕过 worktree/write_set/盲审。
     """
-    head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(ws),
+    head = _git(["rev-parse", "HEAD"], cwd=str(ws),
                      capture_output=True, text=True)
-    st = PEXEC.run(["git", "status", "--porcelain", "-uall"], cwd=str(ws),
+    st = _git(["status", "--porcelain", "-uall"], cwd=str(ws),
                    capture_output=True, text=True)
     if st.returncode != 0:
         return None
@@ -590,7 +598,7 @@ def _nothing_staged(wd: Path) -> bool:
     12:31 已提交并合进主线，13:51 那一轮重写的内容逐字节相同 → 无新提交 →
     被判"提交失败" → 汇总不通过 → 推进器再开一个付费会话，无限循环。
     """
-    return PEXEC.run(["git", "diff", "--cached", "--quiet"],
+    return _git(["diff", "--cached", "--quiet"],
                      cwd=str(wd), capture_output=True,
                      text=True).returncode == 0
 
@@ -620,8 +628,8 @@ def _already_landed(wd: Path, task: dict) -> tuple[bool, str]:
     for rel in write_set:
         # ls-tree -r 对文件返回该文件，对目录返回其全部真实后代；不能用
         # cat-file HEAD:docs 判断目录，也不能只看目录路径字符串。
-        result = PEXEC.run(
-            ["git", "--literal-pathspecs", "ls-tree", "-r", "--name-only",
+        result = _git([
+            "--literal-pathspecs", "ls-tree", "-r", "--name-only",
              "HEAD", "--", rel],
             cwd=str(wd), capture_output=True, text=True)
         if result.returncode != 0:
@@ -659,7 +667,7 @@ def commit_worktree(wd: Path, task: dict) -> tuple[bool, str]:
     hit = frozen_hit(before)
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}"
-    add = PEXEC.run(["git", "add", "-A"], cwd=str(wd),
+    add = _git(["add", "-A"], cwd=str(wd),
                     capture_output=True, text=True)
     if add.returncode != 0:
         # 暂存失败**不能往下走**：往下就是 `git commit`，它提交的是 index 里
@@ -680,7 +688,7 @@ def commit_worktree(wd: Path, task: dict) -> tuple[bool, str]:
             # 这不是"没干活"，更不能当成"已落地"。
             return False, f"改动没能进暂存区：{before[:3]}"
         return _already_landed(wd, task)
-    r = PEXEC.run(["git", "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
                    "commit", "-qm", f"pipe: {str(task.get('goal') or '')[:60]}"],
                   cwd=str(wd), capture_output=True, text=True)
     if r.returncode != 0:
@@ -700,11 +708,11 @@ def restore_paths(wd: Path, paths: list[str], ref: str = "HEAD") -> tuple[bool, 
     if not rels:
         return True, "no paths"
     for rel in rels:
-        tracked = PEXEC.run(["git", "cat-file", "-e", f"{ref}:{rel}"],
+        tracked = _git(["cat-file", "-e", f"{ref}:{rel}"],
                             cwd=str(wd), capture_output=True, text=True)
         target = wd / rel
         if tracked.returncode == 0:
-            r = PEXEC.run(["git", "checkout", ref, "--", rel],
+            r = _git(["checkout", ref, "--", rel],
                           cwd=str(wd), capture_output=True, text=True)
             if r.returncode != 0:
                 return False, ((r.stderr or r.stdout or "").strip()[:160])
@@ -712,7 +720,7 @@ def restore_paths(wd: Path, paths: list[str], ref: str = "HEAD") -> tuple[bool, 
             shutil.rmtree(target, ignore_errors=True)
         else:
             target.unlink(missing_ok=True)
-    PEXEC.run(["git", "clean", "-fd", "--", *rels],
+    _git(["clean", "-fd", "--", *rels],
               cwd=str(wd), capture_output=True, text=True)
     return True, "restored"
 
@@ -745,24 +753,24 @@ def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}"
     with commit_lock(wd):
-        add = PEXEC.run(["git", "--literal-pathspecs", "add", "--", *targets],
+        add = _git(["--literal-pathspecs", "add", "--", *targets],
                         cwd=str(wd), capture_output=True, text=True)
         if add.returncode != 0:
             return False, ("暂存失败："
                            + ((add.stdout or "") + (add.stderr or "")).strip()[:120])
-        staged_run = PEXEC.run(["git", "diff", "--cached", "--name-only"],
+        staged_run = _git(["diff", "--cached", "--name-only"],
                                cwd=str(wd), capture_output=True, text=True)
         if staged_run.returncode != 0:
             return False, "读不出暂存区清单，拒绝提交"
         staged = [x for x in (staged_run.stdout or "").splitlines() if x.strip()]
         stray = stray_files(staged, allowed)
         if stray:
-            PEXEC.run(["git", "--literal-pathspecs", "reset", "-q", "--", *targets],
+            _git(["--literal-pathspecs", "reset", "-q", "--", *targets],
                       cwd=str(wd), capture_output=True)
             return False, f"暂存区含写集外文件：{stray[:3]}"
         frozen = frozen_hit(staged)
         if frozen:
-            PEXEC.run(["git", "--literal-pathspecs", "reset", "-q", "--", *targets],
+            _git(["--literal-pathspecs", "reset", "-q", "--", *targets],
                       cwd=str(wd), capture_output=True)
             return False, f"暂存区含冻结区文件：{frozen[:3]}"
         staged_targets = [p for p in staged
@@ -770,7 +778,7 @@ def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
                           or p in EXECUTOR_JOURNAL]
         if not staged_targets:
             return _already_landed(wd, {"write_set": allowed})
-        r = PEXEC.run(["git", "--literal-pathspecs",
+        r = _git(["--literal-pathspecs",
                        "-c", "user.name=pipe", "-c", "user.email=pipe@local",
                        "commit", "-qm",
                        f"pipe: {str(task.get('goal') or '')[:60]}",
@@ -798,7 +806,7 @@ def merge(topic: str, task: dict, ws: Path) -> tuple[bool, str]:
     with repo_lock(ws):
         # `HEAD...br`（三点）= 从 merge base 到分支的全部引入文件。
         # 写成 `HEAD..br` 或 `HEAD br` 都会漏掉分支自己那部分历史。
-        d = PEXEC.run(["git", "diff", "--name-only", f"HEAD...{br}"],
+        d = _git(["diff", "--name-only", f"HEAD...{br}"],
                       cwd=str(ws), capture_output=True, text=True)
         if d.returncode != 0:
             # 读不出改动清单**不等于没有改动**。这里 fail closed：
@@ -808,13 +816,13 @@ def merge(topic: str, task: dict, ws: Path) -> tuple[bool, str]:
         hit = frozen_hit([x for x in (d.stdout or "").splitlines() if x.strip()])
         if hit:
             return False, f"分支含冻结区改动，拒绝合并：{hit[:3]}"
-        r = PEXEC.run(["git", "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+        r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
                        "merge", "--no-ff", "-m",
                        f"pipe: {str(task.get('goal') or '')[:50]}", br],
                       cwd=str(ws), capture_output=True, text=True)
         if r.returncode == 0:
             return True, "合并成功"
-        PEXEC.run(["git", "merge", "--abort"], cwd=str(ws), capture_output=True)
+        _git(["merge", "--abort"], cwd=str(ws), capture_output=True)
     return False, f"合并冲突：{((r.stdout or '') + (r.stderr or ''))[:200]}"
 
 
@@ -958,16 +966,18 @@ def frozen_patterns(frozen: Path | None = None) -> list[str]:
     是纯函数模块，不该自己去读文件，所以由调用方把清单注入。读法只此一处，
     免得两处解析出的清单形状不一致（少读一个 key 就是一条静默的漏拦）。
     """
+    # 单一事实源：ROOT 指向的树没有 frozen.json 时走下方 fail-closed，
+    # 不再悄悄回退源码树那份（两份清单谁生效取决于文件是否存在，
+    # 正是路径分叉的静默形态）。
     candidates = [Path(frozen)] if frozen else [
         _stack_root() / "config" / "frozen.json",
-        Path(__file__).resolve().parents[3] / "config" / "frozen.json",
     ]
     for p in candidates:
         try:
             patterns = [str(x) for x in
                         (json.loads(p.read_text(encoding="utf-8")) or {})
                         .get("frozen") or []]
-        except (OSError, ValueError):  # noqa: swallow（尝试源码树冻结清单，仍失败则下方 fail-closed）
+        except (OSError, ValueError):  # noqa: swallow（冻结清单读不到则下方 fail-closed）
             continue
         if patterns:
             return patterns
@@ -993,7 +1003,7 @@ def changed_since(wd: Path, base_ref: str = "") -> list[str]:
     wd = Path(wd)
     out: list[str] = []
     if base_ref:
-        r = PEXEC.run(["git", "diff", "--name-only", f"{base_ref}..HEAD"],
+        r = _git(["diff", "--name-only", f"{base_ref}..HEAD"],
                       cwd=str(wd), capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"读不出 base_ref..HEAD 改动：{(r.stderr or '')[:160]}")
@@ -1021,7 +1031,7 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
         return False, str(exc), []
     committed_since = []
     if base_ref:
-        r = PEXEC.run(["git", "diff", "--name-only", f"{base_ref}..HEAD"],
+        r = _git(["diff", "--name-only", f"{base_ref}..HEAD"],
                       cwd=str(wd), capture_output=True, text=True)
         if r.returncode != 0:
             return False, ("读不出 base_ref..HEAD 提交改动："
@@ -1038,7 +1048,7 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}", normalized
     if before:
-        add = PEXEC.run(["git", "add", "-A"], cwd=str(wd),
+        add = _git(["add", "-A"], cwd=str(wd),
                         capture_output=True, text=True)
         if add.returncode != 0:
             return False, ("暂存失败："
@@ -1050,7 +1060,7 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
             return False, f"改动没能进暂存区：{before[:3]}", normalized
         ok, detail = _already_landed(wd, {"write_set": task.get("write_set") or []})
         return ok, detail, normalized
-    r = PEXEC.run(["git", "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
                    "commit", "-qm", f"pipe: {str(task.get('goal') or '')[:60]}"],
                   cwd=str(wd), capture_output=True, text=True)
     if r.returncode != 0:
@@ -1075,13 +1085,13 @@ def remove_isolated_tree(ws: Path, path: Path | str, branch: str) -> None:
     ws = Path(ws)
     try:
         with repo_lock(ws):
-            PEXEC.run(["git", "worktree", "remove", "--force", str(path)],
+            _git(["worktree", "remove", "--force", str(path)],
                       cwd=str(ws), capture_output=True)
             shutil.rmtree(Path(path), ignore_errors=True)
             if branch:
-                PEXEC.run(["git", "branch", "-D", branch],
+                _git(["branch", "-D", branch],
                           cwd=str(ws), capture_output=True)
-            PEXEC.run(["git", "worktree", "prune"], cwd=str(ws), capture_output=True)
+            _git(["worktree", "prune"], cwd=str(ws), capture_output=True)
     except Exception:  # noqa: BLE001  # noqa: swallow（清理失败只留临时目录，不影响已合并结果）
         pass
 
@@ -1095,10 +1105,10 @@ def merge_isolated_branch(ws: Path, branch: str, message: str, *,
     """
     ws = Path(ws)
     with repo_lock(ws):
-        head = PEXEC.run(["git", "rev-parse", "HEAD"], cwd=str(ws),
+        head = _git(["rev-parse", "HEAD"], cwd=str(ws),
                          capture_output=True, text=True)
         base_head = (head.stdout or "").strip() if head.returncode == 0 else ""
-        d = PEXEC.run(["git", "diff", "--name-only", f"HEAD...{branch}"],
+        d = _git(["diff", "--name-only", f"HEAD...{branch}"],
                       cwd=str(ws), capture_output=True, text=True)
         if d.returncode != 0:
             return {"status": "error", "detail": "读不出分支改动："
@@ -1109,14 +1119,14 @@ def merge_isolated_branch(ws: Path, branch: str, message: str, *,
         if hit:
             return {"status": "error", "detail": f"分支含冻结区改动，拒绝合并：{hit[:3]}",
                     "changed": changed, "conflicts": []}
-        r = PEXEC.run(["git", "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+        r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
                        "merge", "--no-ff", "-m", message, branch],
                       cwd=str(ws), capture_output=True, text=True)
         if r.returncode == 0:
             return {"status": "merged", "detail": "合并成功", "changed": changed,
                     "conflicts": []}
-        conflicts_run = PEXEC.run(
-            ["git", "diff", "--name-only", "--diff-filter=U"],
+        conflicts_run = _git([
+            "diff", "--name-only", "--diff-filter=U"],
             cwd=str(ws), capture_output=True, text=True)
         conflicts = [x.strip() for x in (conflicts_run.stdout or "").splitlines()
                      if x.strip()]
@@ -1124,7 +1134,7 @@ def merge_isolated_branch(ws: Path, branch: str, message: str, *,
         if leave_conflicts:
             return {"status": "conflict", "detail": detail, "changed": changed,
                     "conflicts": conflicts, "base_head": base_head}
-        PEXEC.run(["git", "merge", "--abort"], cwd=str(ws), capture_output=True)
+        _git(["merge", "--abort"], cwd=str(ws), capture_output=True)
         return {"status": "conflict", "detail": detail, "changed": changed,
                 "conflicts": conflicts}
 
@@ -1134,22 +1144,22 @@ def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve confli
     """汇总 Agent 解决冲突后收口：确认无未合并路径并提交 merge commit。"""
     ws = Path(ws)
     with repo_lock(ws):
-        left = PEXEC.run(["git", "diff", "--name-only", "--diff-filter=U"],
+        left = _git(["diff", "--name-only", "--diff-filter=U"],
                          cwd=str(ws), capture_output=True, text=True)
         remaining = [x.strip() for x in (left.stdout or "").splitlines() if x.strip()]
         if remaining:
             return False, f"仍有未解决冲突：{remaining[:4]}", []
-        add = PEXEC.run(["git", "add", "-A"], cwd=str(ws),
+        add = _git(["add", "-A"], cwd=str(ws),
                         capture_output=True, text=True)
         if add.returncode != 0:
             return False, "暂存冲突解决结果失败", []
-        r = PEXEC.run(["git", "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+        r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
                        "commit", "-qm", message], cwd=str(ws),
                       capture_output=True, text=True)
         if r.returncode != 0:
             return False, ("提交冲突解决失败："
                            + ((r.stdout or "") + (r.stderr or "")).strip()[:160]), []
-        changed = PEXEC.run(["git", "diff", "--name-only", "HEAD~1..HEAD"],
+        changed = _git(["diff", "--name-only", "HEAD~1..HEAD"],
                             cwd=str(ws), capture_output=True, text=True)
         return True, "冲突已解决并合并", [
             x.strip() for x in (changed.stdout or "").splitlines() if x.strip()]
@@ -1157,7 +1167,7 @@ def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve confli
 
 def abort_conflict_merge(ws: Path) -> None:
     try:
-        PEXEC.run(["git", "merge", "--abort"], cwd=str(ws), capture_output=True)
+        _git(["merge", "--abort"], cwd=str(ws), capture_output=True)
     except Exception:  # noqa: BLE001  # noqa: swallow（git merge --abort 失败时保留未完成的 merge 状态，由调用方报冲突并人工处理）
         pass
 

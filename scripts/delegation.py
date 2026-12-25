@@ -36,7 +36,7 @@ import sys
 import time
 from pathlib import Path
 
-HOME = Path.home()
+HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 LEDGER = HOME / ".hermes" / "state" / "tasks"
 
 # 本模块现在要读面板（turns.recursion_max_depth / session_max_children），

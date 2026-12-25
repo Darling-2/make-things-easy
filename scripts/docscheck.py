@@ -30,8 +30,15 @@ sys.path.insert(0, str(_SRC))
 # 通配转发：核心在 ops 层继续长出新检查（如 stale_source_docs）时，
 # 旧导入方自动跟上——显式清单式转发会在每次核心加函数时漏一个
 # （2026-11-16 实锤：hygiene 调 docscheck.stale_source_docs 被 AttributeError 绊倒）。
+from agent_stack.ops import docscheck as _core  # noqa: E402
 from agent_stack.ops.docscheck import *  # noqa: E402,F401,F403  转发旧名
 from agent_stack.ops.docscheck import main  # noqa: E402,F401  下划线外仍确保 main 可用
+
+
+def __getattr__(name: str):
+    # STACK/HOME 在核心是模块 __getattr__ 动态路径，import * 转发不到；
+    # 壳层同样动态转发，不在 import 时冻结一份。
+    return getattr(_core, name)
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

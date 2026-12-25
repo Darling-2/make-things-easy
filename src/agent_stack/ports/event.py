@@ -39,13 +39,28 @@ class FileEvent:
             return None          # 事件发不出去不能拖垮调用方
 
 
-_default: EventPort = FileEvent(Path.home() / "life" / "events")
+# 默认实例惰性求值：旧版 import 时冻结 Path.home()/"life"，进程启动后
+# 再设 AGENT_STACK_HOME（隔离测试正是先 import 再设）事件仍写进真 ~/life。
+# 分层约束：ports 在 arch-map 里低于 runtime，不能 import
+# runtime.paths（向上依赖会被 arch-map/A12 判红），故本地按同一
+# 契约推导；改契约时两处一起改。
+_default: EventPort | None = None
 
 
-def set_default(port: EventPort) -> None:
+def _default_port() -> EventPort:
+    if _default is not None:
+        return _default
+    life = Path(os.environ.get("AGENT_STACK_LIFE_DIR")
+                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+                    / "life")).expanduser()
+    return FileEvent(life / "events")
+
+
+def set_default(port: EventPort | None) -> None:
+    """替换默认实现；传 None 恢复惰性默认（按当前 env 推导）。"""
     global _default
     _default = port
 
 
 def emit(kind: str, **payload: Any) -> Path | None:
-    return _default.emit(kind, **payload)
+    return _default_port().emit(kind, **payload)

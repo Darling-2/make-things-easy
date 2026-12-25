@@ -390,10 +390,11 @@ def annotate_run(run: dict, topic_dir: Path, *, annotator: str = "A",
         "annotator": annotator,
     }
     import agent_stack.llm as LLM
+    from agent_stack.core import token_budget as _TB
     last_fail = ""
     for attempt in range(1, max_attempts + 1):
         p = prompt if attempt == 1 else prompt + _retry_note(last_fail)
-        d = LLM.complete_json(p, kind="chat", agent=AGENT, max_tokens=2000)
+        d = LLM.complete_json(p, kind="chat", agent=AGENT, max_tokens=_TB.JSON_TOKENS)
         ann, fail = validate_output(d)
         if not fail:
             if not ann:

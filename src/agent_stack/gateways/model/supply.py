@@ -41,10 +41,17 @@ from agent_stack.gateways.model import usage
 __all__ = ["learn", "status", "problems", "spacing_s", "last_use_s",
            "provider_burst", "kind_quality", "SUPPLY_FILE"]
 
-# 仓库根 = parents[4]（model/ → gateways/ → agent_stack/ → src/ → 仓库根）。
-# 与 limits.py 的 STACK（parents[2]）是同一处 config/——层级数不同是因为
-# 本文件埋得更深。写错过一次（src/config/），多出的目录已删。
-SUPPLY_FILE = Path(__file__).resolve().parents[4] / "config" / "model-supply.json"
+# 配置路径唯一推导在 runtime.paths（手写 parents[4] 写错过一次落到
+# src/config/，且不认 AGENT_STACK_ROOT：隔离环境里学出的供给规则会
+# 写进真仓库）。SUPPLY_FILE 不在 import 时冻结：模块 __getattr__ 调用时
+# 求值；外部显式赋值（测试/评测 overlay）即覆盖，删掉赋值恢复动态。
+from agent_stack.runtime.paths import config_file as _config_file
+
+
+def __getattr__(name: str):
+    if name == "SUPPLY_FILE":
+        return _config_file("model-supply.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 学习窗口与兜底
 LEARN_WINDOW_H = 72          # 限速节奏的学习窗口（跨昼夜才看得出节奏）
@@ -69,8 +76,12 @@ PROVIDER_PRIOR_SPACING = {
 def _supply_file() -> Path:
     env = os.environ.get("AGENT_STACK_SUPPLY_FILE")
     if env:
-        return Path(env)
-    return SUPPLY_FILE
+        return Path(env).expanduser()
+    # 显式重绑 SUPPLY_FILE（赋值进模块命名空间）优先于动态推导。
+    override = globals().get("SUPPLY_FILE")
+    if override is not None:
+        return Path(override)
+    return _config_file("model-supply.json")
 
 
 def _now() -> str:

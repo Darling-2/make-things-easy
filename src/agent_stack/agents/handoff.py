@@ -29,6 +29,7 @@ from pathlib import Path
 
 from agent_stack.contracts import HandoffPackage
 from agent_stack.contracts.handoff import REQUIRED_FIELDS
+from agent_stack.core import token_budget as _TB
 # 落盘下沉到 store 层：外部 API 只想读一个已存的交接包，不该被迫 import
 # agents（那是向上依赖）。这里 re-export，老调用方（base.py 的 HF.save /
 # HF.next_seq）写法不变。
@@ -295,7 +296,7 @@ def summarize(*, role: str, task_id: str, topic: str = "",
             try:
                 obj = llm.complete_json(
                     f"{SUMMARY_SYS}\n\n{prompt}", kind="review",
-                    agent="handoff") or {}
+                    agent="handoff", max_tokens=_TB.HANDOFF_TOKENS) or {}
                 # 重试的判据是"拿到了能执行的 next_step"，不是"next_step 非空"：
                 # 抄来的 `DONE` 非空，但它不是动作（见 `_TERMINAL_PAT`）。
                 if (isinstance(obj, dict)

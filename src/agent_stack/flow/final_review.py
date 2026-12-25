@@ -58,17 +58,15 @@ class FinalResult:
 def _workspace_diff(workspace: Path, merged: list[str],
                     max_chars: int = 12000) -> str:
     """取工作区 git diff 的结构化摘要。每文件截前 40 行，总截 max_chars。"""
-    from agent_stack.ports import exec as PEXEC
+    from agent_stack.ports import gitcmd as GITCMD
     if not (workspace / ".git").is_dir():
         return ""
     try:
-        base = PEXEC.run(
-            ["git", "-C", str(workspace), "merge-base", "HEAD", "main"],
-            timeout=10)
+        base = GITCMD.run(["merge-base", "HEAD", "main"],
+                          cwd=workspace, timeout=10)
         base_ref = base.out.strip() if base.rc == 0 and base.out.strip() else "HEAD~1"
-        r = PEXEC.run(
-            ["git", "-C", str(workspace), "diff", f"{base_ref}..HEAD", "--"],
-            timeout=15)
+        r = GITCMD.run(["diff", f"{base_ref}..HEAD", "--"],
+                       cwd=workspace, timeout=15)
         if r.rc != 0 or not r.out.strip():
             return ""
         lines = r.out.strip().splitlines()
@@ -341,6 +339,17 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
                            unparseable=True,
                            note="终审未跑成（上游不可用，不计失败）")
 
+    # F1 面板（AGENT_STACK_F1_PANEL，默认关）：多位终审员 mixture/
+    # majority 聚合缺陷与分歧留痕。debate 在 inspect 路径降为
+    # mixture（每位终审员是带工具的长会话，复判轮成本翻倍且
+    # 材料相同，收益不抵）；面板结论不替代确定性交付闸，
+    # 任一成员 infra/身份不合格按既有面板口径 fail-closed 不放行。
+    from agent_stack.flow.checker_panel_wiring import f1_panel_mode
+    _f1_mode = f1_panel_mode(log=log)
+    if _f1_mode != "off" and not panel:
+        return _f1_panel(
+            checker=checker, task=task, store=store, log=log, first=v,
+            raw=raw, mode=_f1_mode, rep=_rep, fams=_fams, floor=floor)
     # 开放性大型任务的**第二独立裁判**。一个模型说 pass 不够：它可能只看了
     # 报告写得顺，没有判断"现实结果是否真的达成"。第二个裁判必须来自
     # 生产者之外、且与第一裁判不同的家族；两边都 pass 才放行。
@@ -427,15 +436,113 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
                        note=f"终审未通过（{v.verdict}）")
 
 
+def _f1_panel(*, checker, task, store, log, first, raw, mode, rep,
+              fams, floor) -> FinalResult:
+    """F1 面板聚合：第一位已判，再派 N-1 位不同家族终审员。
+
+    预算口径：本路径无 topic 预算信封句柄，调用数记进
+    verdict.effort.panel_calls 供上层记账；Quad F1 路径的
+    信封记账在 quad_runner._dispatch_checker。成员候选不足/
+    infra/身份不合格一律 fail-closed（不降级单裁判放行）。
+    """
+    import os
+
+    from agent_stack.flow import checker_panel as PANEL
+    from agent_stack.ops import checker as GATE
+
+    try:
+        n = int(os.environ.get("AGENT_STACK_CHECKER_PANEL_N", "") or 3)
+    except ValueError:  # noqa: swallow（坏值回默认 3，开关面不崩终审）
+        n = 3
+    n = max(1, min(7, n))
+    votes = [PANEL.PanelVote(
+        checker_id=first.auditor_model or "panel-0", verdict=first)]
+    used = {GATE.model_family(first.auditor_model)} - {""}
+    calls = 1
+    for i in range(1, n):
+        excl = sorted(set(fams) | used)
+        pick = GATE.choose_auditor(
+            rep, gate=ReviewGate.FINAL.value,
+            exclude_family_extra=",".join(excl), require_independent=True)
+        if not pick["model"] or pick["family"] in excl \
+                or pick["score"] < floor:
+            log("  ! F1 面板：独立高 rank 家族不足，拒绝放行（不降级）")
+            return FinalResult(
+                passed=False,
+                verdict=Verdict(verdict="error", infra=True,
+                                reasons=["F1 面板缺独立家族终审员"]),
+                raw=raw, note="F1 面板候选不足，未放行",
+                unparseable=True)
+        try:
+            vi, _raw_i = checker.inspect(
+                task, store=store, log=log, model=pick["model"],
+                producer_model=rep,
+                fresh_reason=f"F1 面板第 {i + 1} 位终审员")
+        except Exception as exc:  # noqa: BLE001
+            return FinalResult(
+                passed=False, raw="",
+                verdict=Verdict(verdict=VerdictKind.ERROR.value,
+                                infra=True,
+                                reasons=[f"F1 面板成员 {type(exc).__name__}: {exc}"]),
+                note="F1 面板成员未跑成（上游不可用）", unparseable=True)
+        calls += 1
+        if SHUTDOWN.requested():
+            return FinalResult(passed=False, verdict=vi, raw=_raw_i,
+                               stopped=True, note="停止中：F1 面板未作结论")
+        if getattr(vi, "shallow", False):
+            return FinalResult(passed=False, verdict=vi, raw=_raw_i,
+                               shallow=True, note="F1 面板成员不达深度下限")
+        fam = GATE.model_family(vi.auditor_model)
+        if vi.infra or not fam or fam in fams or fam in used \
+                or GATE.model_score(vi.auditor_model) < floor:
+            return FinalResult(
+                passed=False,
+                verdict=Verdict(verdict="error", infra=True,
+                                reasons=["F1 面板成员身份不合格或未跑成"]),
+                raw=_raw_i, note="F1 面板成员校验失败，未放行",
+                unparseable=True)
+        used.add(fam)
+        votes.append(PANEL.PanelVote(
+            checker_id=vi.auditor_model or f"panel-{i}", verdict=vi))
+    panel = (PANEL.majority_vote(votes) if mode == "majority"
+             else PANEL.mixture_aggregate(votes))
+    panel.meta.update({"mode": mode, "requested_n": n, "calls": calls,
+                       "gate": "F1"})
+    issues = [d.defect for d in panel.defects]
+    kind = {"pass": VerdictKind.PASS.value,
+            "reject": VerdictKind.REJECT.value,
+            "manual": VerdictKind.MANUAL.value}.get(
+                panel.conclusion, VerdictKind.INFRA.value)
+    verdict = Verdict(
+        verdict=kind, issues=issues,
+        defects=[f"{d.where}: {d.what}" for d in issues],
+        reasons=(["F1 面板平票，交人工/控制面裁决"]
+                 if panel.meta.get("tie") else []),
+        confidence=panel.confidence,
+        auditor_model="panel[f1-" + mode + "]:"
+        + ",".join(sorted(v.checker_id for v in votes)),
+        infra=panel.conclusion == "infra", gate=ReviewGate.FINAL.value,
+        cross_family=all(v.verdict.cross_family for v in votes),
+        producer_model=rep,
+        effort={"panel": panel.to_dict(), "panel_calls": calls})
+    passed = panel.conclusion == "pass"
+    log(f"  ⇢ F1 面板 {mode}：{panel.conclusion}"
+        f"（分歧率 {panel.disagreement_rate}，调用 {calls}）")
+    return FinalResult(
+        passed=passed, verdict=verdict, raw=raw,
+        note=("F1 面板通过" if passed
+              else f"F1 面板未通过（{panel.conclusion}）"))
+
+
 def merged_files(topic: str, workspace: Path, *, limit: int = 40) -> list[str]:
     """本次 topic 合并进主线的文件清单。
 
     从 git 历史取"最近一个 merge commit 带来的文件"。取不到就返回空——
     **不猜**。空清单会让终审看到"未记录"，那比一份错的清单好。
     """
-    from agent_stack.ports import exec as PEXEC
-    r = PEXEC.run(["git", "log", "--name-only", "--pretty=format:", "-1",
-                   "--merges"], cwd=str(workspace),
+    from agent_stack.ports import gitcmd as GITCMD
+    r = GITCMD.run(["log", "--name-only", "--pretty=format:", "-1",
+                    "--merges"], cwd=str(workspace),
                   capture_output=True, text=True)
     if r.returncode != 0:
         return []

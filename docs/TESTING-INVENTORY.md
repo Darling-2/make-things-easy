@@ -1,11 +1,11 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.80.1（2026-12-21）
+版本：agent-stack 6.84.0（2026-12-22，七线整合分支 integrate/seven-lines）
 
 ## 规模
 
-- `tests/unit/`：**103 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
-- `tests/`：**74 个**顶层 `test*.py` 回归脚本
+- `tests/unit/`：**148 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
   清单表在 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1
@@ -14,7 +14,7 @@
 
 | 组 | 代表文件 | 钉住什么 |
 |---|---|---|
-| Quad 单元树 | `test_quad_unit.py`、`test_quad_cross_deps.py`、`test_quad_decomposition.py`、`test_quad_escalation.py`、`test_quad_targeted_rework.py`、`test_quad_intervention.py`、`test_quad_artifacts.py`、`test_quad_sandbox.py`、`test_quad_delegation.py`、`test_hardening_v266.py` | 九态/CAS、C1/C2/E1/C3/C4/F1、项目级共享工作区、写集不相交并行、每层探索+执行与父级集成、动态 Unit 预算/深度、跨父级依赖与隐式等待环、C1/C4 拆分契约（未知项/并行理由/覆盖矩阵）、升级重开、F1 定向返工与旧证据失效、干预、工件检索、OS 隔离、自适应动态委派/探索后 replan/typed handoff/失败隔离替代、token/wall 硬预算并行预留（超上限 fail-closed 拒绝新派发、结算释放差额、实际超估算如实入账暂停） |
+| Quad 单元树 | `test_quad_unit.py`、`test_quad_cross_deps.py`、`test_quad_decomposition.py`、`test_quad_escalation.py`、`test_quad_targeted_rework.py`、`test_quad_intervention.py`、`test_quad_artifacts.py`、`test_quad_sandbox.py`、`test_quad_delegation.py`、`test_capability_ceiling.py`、`test_tree_surgery_scoring.py`、`test_surgery_wiring.py`、`test_reconciliation_partial.py`、`test_holdout_panel.py`、`test_pilot_package.py`、`test_reparent_merge.py`、`test_evidence_ledger.py`、`test_decomposition_review.py`、`test_convergence_mode.py`、`test_critical_path.py`、`test_burn_rate_rebalance.py`、`test_verify_tier.py`、`test_recovery_policy.py`、`test_context_allocation.py`、`test_pilot_taskset.py`、`test_capability_report.py`、`test_candidate_regret.py`、`test_holdout_quality.py`、`test_hardening_v266.py` | 九态/CAS、C1/C2/E1/C3/C4/F1、项目级共享工作区、写集不相交并行、每层探索+执行与父级集成、动态 Unit 预算/深度、跨父级依赖与隐式等待环、C1/C4 拆分契约（未知项/并行理由/覆盖矩阵）、升级重开、F1 定向返工与旧证据失效、干预、工件检索、OS 隔离、自适应动态委派/探索后 replan/typed handoff/失败隔离替代、token/wall 硬预算并行预留（超上限 fail-closed 拒绝新派发、结算释放差额、实际超估算如实入账暂停） |
 | Unit 状态/任务 | `test_unit_state.py`、`test_unit_tasks.py`、`test_unit_aggregation.py`、`test_unit_ledger.py` | 状态机、task DAG/并行、聚合、验收剧本、交付包契约 |
 | 交付与回执 | `test_delivery_outbox.py`、`test_delivery_dispatch.py`、`test_delivery_completeness.py`、`test_request_delivery_concurrency.py`、`test_task_brief_delivery.py` | 回执幂等/租约 fencing/退避/确认、请求身份与配额并发、交付完整性与链接安全、Quad 关单收口、Unit 聚合产物收集、叶树回收、任务书/确定性交付评分卡/F1 打回/结果卡与交付包 |
 | 上下文预算 | `test_child_context_budget.py`、`test_blackboard.py`、`test_quad_artifacts.py` | 2400 字符硬预算、黑板/工件引用、FTS 检索 |
@@ -25,7 +25,7 @@
 | 运行时/存储 | `test_engine.py`、`test_slots.py`、`test_store_handoff.py`、`test_message_queue.py` | 引擎租约、槽位、预算、交接包、agent 消息 |
 | 跨平台与敏感分区 | `test_process_port.py`、`test_secrets_partition.py`、`test_platform_resources.py` | 进程原语判活/终止跨平台、密钥分区优先级/权限体检/沙箱遮罩、资源遥测 |
 | 运维/发布 | `test_daily_digest.py`、`test_due_dispatch.py`、`test_version_single_source.py`、`test_metrics.py` | 维护、树深闸、版本单一事实源、指标 |
-| 可观测/诊断 | `test_diagnostics.py`、`test_console_api.py` | 体检四态与证据、坏账本/依赖环/交付哈希、深度追踪合并、只读约束 |
+| 可观测/诊断 | `test_diagnostics.py`、`test_console_api.py`、`test_cockpit.py` | 体检四态与证据、坏账本/依赖环/交付哈希、深度追踪合并、只读约束 |
 
 ## 顶层回归
 

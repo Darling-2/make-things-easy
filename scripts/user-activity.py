@@ -29,7 +29,7 @@ import sys
 import time
 from pathlib import Path
 
-HOME = Path.home()
+HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 MARKER = HOME / ".hermes" / "state" / "user-active.json"
 DEFAULT_TTL = 600          # 10 分钟：用户任务通常在这个窗口内
 SELF_ENV = b"AGENT_STACK_SELF="

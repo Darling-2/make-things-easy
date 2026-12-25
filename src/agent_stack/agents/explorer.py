@@ -27,7 +27,7 @@ from datetime import datetime
 
 from agent_stack.contracts import Finding
 from agent_stack.agents.base import Agent, AgentTask, common_rules
-from agent_stack.agents.planner import extract_json
+from agent_stack.core.jsonx import find_json_object
 from agent_stack.runtime.paths import stack_root
 
 EXPLORER_SYS = """你是探索者。你的任务是把事实查清楚，不是把系统改成你想要的样子。
@@ -68,7 +68,7 @@ extra_proposals 可省略：只在调研途中**顺带看到**别的值得做的
 def parse_finding(raw: str, *, author: str = "explorer") -> Finding | None:
     """解析发现。字段缺失**不补默认值**——缺 `evidence` 就是缺，
     补一个空数组会让检查者以为"探索者查过了但没有证据"。"""
-    body = extract_json(raw)
+    body = find_json_object(raw)
     if not body:
         return None
     try:

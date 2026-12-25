@@ -48,6 +48,9 @@ def norm_path(p: str) -> str:
     s = str(p or "").strip().replace("\\", "/")
     s = re.sub(r"^~?/?agent-stack/", "", s)
     s = re.sub(r"^\./", "", s)
+    # 保留裸 Path.home()：归一化对象是报告里出现的真实宿主绝对路径
+    # （<真家>/agent-stack/...），与 AGENT_STACK_HOME 隔离家无关；
+    # 用 paths.home() 在隔离下剥不掉真家前缀、归一化失效。
     home = str(Path.home()).replace("\\", "/")
     if s.startswith(home + "/agent-stack/"):
         s = s[len(home) + len("/agent-stack/"):]

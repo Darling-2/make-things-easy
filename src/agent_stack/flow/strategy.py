@@ -24,6 +24,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.core import token_budget as _TB
 from agent_stack.ports.state import JsonState
 from agent_stack.runtime.paths import home, life_dir
 from agent_stack.store.topic import TopicStore, now, slug
@@ -105,8 +106,8 @@ def _project_context() -> str:
     root = stack_root()
     lines = []
     try:
-        from agent_stack.ports import exec as PEXEC
-        r = PEXEC.run(["git", "-C", str(root), "remote", "-v"], timeout=8)
+        from agent_stack.ports import gitcmd as GITCMD
+        r = GITCMD.run(["remote", "-v"], cwd=str(root), timeout=8)
         if r.rc == 0 and r.out.strip():
             lines.append("# Git remote\n" + r.out.strip()[:500])
     except Exception:  # noqa: BLE001  # noqa: swallow（拿不到 remote 只少一段上下文）
@@ -213,7 +214,7 @@ def propose(store: TopicStore | None = None, *, llm=None, log=None) -> dict:
         llm = LLM
     prompt = _prompt(store)
     raw = llm.complete_json(prompt, kind="plan", agent="manager",
-                            max_tokens=2500, timeout=240)
+                            max_tokens=_TB.STRATEGY_TOKENS, timeout=240)
     if isinstance(raw, dict) and str(raw.get("verdict") or "") == "error":
         why = str((raw.get("reasons") or [""])[0])[:200]
         st = load_state()

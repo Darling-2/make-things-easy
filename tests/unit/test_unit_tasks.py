@@ -159,6 +159,23 @@ def test_advisory_fields_survive_normalize_plan():
     assert row["shared_context"].startswith("接口与命名")
 
 
+def test_advisory_alias_and_text_coercion():
+    """shared_contract 别名接上；dict/list 形五要素规整成有界文本，
+    不许以 repr 冒充"写了"。"""
+    build = task("build", kind="executor", writes=["out.txt"])
+    build.update({
+        "shared_contract": "接口签名以现有模块为准",
+        "docs_impact": ["docs/A.md", "docs/B.md"],
+        "cleanup": {"unexpected": "shape"},
+        "ui_impact": "x" * 9000,
+    })
+    row = normalize_plan({"tasks": [build]})[0]
+    assert row["shared_context"].startswith("接口签名"), row
+    assert row["docs_impact"] == "docs/A.md；docs/B.md", row
+    assert row["cleanup"] == "", row
+    assert len(row["ui_impact"]) == 4000, row
+
+
 if __name__ == "__main__":
     test_plan_rejects_missing_dependency_and_cycle()
     test_plan_rejects_unsafe_write_paths()
@@ -168,4 +185,5 @@ if __name__ == "__main__":
     test_plan_rejects_too_many_tasks()
     test_verify_timeout_normalization()
     test_advisory_fields_survive_normalize_plan()
+    test_advisory_alias_and_text_coercion()
     print("unit task DAG tests passed")

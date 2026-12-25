@@ -290,7 +290,10 @@ try:
                                      "kind": "plan", "ok": 1,
                                      "in_tok": 3, "out_tok": 4}) + "\n",
                          encoding="utf-8")
-        with patch("pathlib.Path.home", return_value=Path(usage_home)):
+        # calls.jsonl 走 runtime.paths.hermes_dir（认 AGENT_STACK_HOME），
+        # free-llm-stack 仍是宿主裸 home：两个都钉到 usage_home 才 hermetic。
+        with patch.dict(os.environ, {"AGENT_STACK_HOME": usage_home}), \
+                patch("pathlib.Path.home", return_value=Path(usage_home)):
             usage = C.agents_usage()
         check("单行用量账本首行不丢", usage["hermes_ok"]
               and usage["hermes"][0]["n"] == 1

@@ -46,6 +46,7 @@ from pathlib import Path
 
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import process as PPROC
+from agent_stack.ports.obslog import redact as _redact
 
 from ... import config
 from ...core import filecache
@@ -930,7 +931,17 @@ def _by_economy(rows: list[dict], kind: str, difficulty: str) -> list[dict]:
 
 
 #: per-kind 排行表（config/model-rank-kind.json，多榜合成见该文件 _synthesis）
-KIND_RANK_FILE = config.CONFIG / "model-rank-kind.json"
+# 不在 import 时冻结 config.CONFIG：__getattr__ 调用时求值，
+# 显式赋值优先。内部引用经 _kind_rank_file()。
+def _kind_rank_file():
+    override = globals().get("KIND_RANK_FILE")
+    return override if override is not None else config.CONFIG / "model-rank-kind.json"
+
+
+def __getattr__(name: str):
+    if name == "KIND_RANK_FILE":
+        return _kind_rank_file()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 #: 中档优先的分数带（2026-11-13 用户口径："不要任何 agent 都优先高 rank，
 #: 应该先优先用中档位的，必要的用高 rank"）。
@@ -985,7 +996,7 @@ def _by_kind_rank(rows: list[dict], kind: str) -> list[dict]:
         return rows
     try:
         path = Path(os.environ.get("AGENT_STACK_KIND_RANK_FILE")
-                    or KIND_RANK_FILE)
+                    or _kind_rank_file())
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # noqa: swallow（表读不到=原行为）
         return rows
@@ -1596,7 +1607,20 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
     （gateway 解析后写进错误串）、本地限速计划闸的窗口剩余
     （rateplan.gate）。"这次该等多久"上游说了算 / 计划算了，比任何猜测
     都准：Retry-After=5 却被阶梯冻 180 秒，是白白少用一个可用模型。
+
+    **落账脱敏在这里收口**（第九批）：`reason` 多半是上游原始输出截断，
+    可能带 api key / token / bearer 形状。冷却信号（`cool=N`、`429`、
+    `resets in`、404、坏回答标记）一律按**原文**解析，解析口径不变；
+    只有写进状态文件 `last_fail` 的那份先过 `ports.obslog.redact`
+    （与护栏/转录同一口径）再截 200 字——先脱敏后截断，密钥跨
+    200 字边界也不会漏半截。收口放在落账处而不是各调用方：
+    `report_failure` 入口脱敏只覆盖它一条路，直调本函数的
+    complete_json / checker / dispatch 等路径此前原样进账本，
+    并被 status/doctor 面读出。model/provider 是标识不是载荷，
+    原样做键（脱敏会破坏兄弟键匹配）；`report_failure` 的入口
+    脱敏保留作纵深，重复脱敏幂等。
     """
+    stored_reason = _redact(str(reason or ""))[:200]
     k = key_of(model, provider or "gateway")
     keys = [k] + [x for x in _sibling_keys(model) if x != k]
     # 共享池语义（2026-11-12）：Mistral 组织级这类全厂商共用限额的家，
@@ -1669,7 +1693,7 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 except Exception:  # noqa: BLE001  # noqa: swallow（计划层读不到：按原宽度冷却）
                     pass
                 rec.update({"fails": n, "cooldown_until": now + w,
-                            "last_fail": (reason or "")[:200], "last_at": now})
+                            "last_fail": stored_reason, "last_at": now})
                 ents[kk] = rec
                 if kk == k:
                     wait = w
@@ -1699,7 +1723,7 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 # 再试一次。成功一次 n 清零，自动回归。
                 w = max(w, min(6 * 3600, 600 * (n - 11)))
             rec.update({"fails": n, "cooldown_until": now + w,
-                        "last_fail": (reason or "")[:200],
+                        "last_fail": stored_reason,
                         "last_at": now})
             ents[kk] = rec
             if kk == k:

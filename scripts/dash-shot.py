@@ -32,7 +32,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 
-HOME = Path.home()
+from agent_stack.runtime.paths import home as _paths_home
+
+HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 CHROME = HOME / ".hermes" / "tools" / "chromium-1208" / "chrome-linux" / "chrome"
 PORT = 9200

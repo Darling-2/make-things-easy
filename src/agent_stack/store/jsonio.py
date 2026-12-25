@@ -72,4 +72,29 @@ def read_json_object(path: Path | str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-__all__ = ["atomic_json", "atomic_text", "read_json", "read_json_object"]
+def read_json_typed(path: Path | str, default=None):
+    """白名单类型读 JSON（contracts.serde）：缺失/坏 JSON 返回 default，
+    但**未注册类型信封明确抛 SerdeError**——那是数据指定了代码里
+    没授权的类型，不能和"文件不存在"混为一谈静默吞掉。
+    普通 JSON（无信封）与 read_json 行为一致。"""
+    from agent_stack.contracts.serde import SerdeError, loads
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return default
+    try:
+        return loads(text)
+    except SerdeError:
+        raise
+    except ValueError:
+        return default
+
+
+def atomic_json_typed(path: Path | str, data, **kw) -> None:
+    """白名单类型写 JSON：未注册类型在落盘前就报错，不写半截。"""
+    from agent_stack.contracts.serde import encode
+    atomic_json(path, encode(data), **kw)
+
+
+__all__ = ["atomic_json", "atomic_json_typed", "atomic_text",
+           "read_json", "read_json_object", "read_json_typed"]

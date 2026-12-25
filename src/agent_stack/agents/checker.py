@@ -38,6 +38,9 @@ from agent_stack.contracts import (
 )
 from dataclasses import replace as _replace
 
+from agent_stack.runtime.paths import stack_root
+from agent_stack.core.jsonx import find_json_object
+
 #: 动态路由的语义说明（inspect 提示词内嵌）。口径三处同步：本常量、
 #: ops/checker.py GATE_SCHEMA 的 route_to 字段说明、roles/checker.md「返工时
 #: 可用 route_to 指名」。2026-11-13 深检：三处只写了两处——工作流审查用的
@@ -120,6 +123,11 @@ def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdic
         round=round_no,
         cross_family=bool(raw.get("cross_family")),
         producer_model=str(raw.get("producer_model") or ""),
+        # effort/shallow 是 Verdict 契约字段（评审投入与深度下限）：
+        # dict 入口不带过来，落盘的裁决就永远查不到评审深度。
+        effort=dict(raw["effort"]) if isinstance(raw.get("effort"), dict)
+        else {},
+        shallow=bool(raw.get("shallow")),
         route_to=raw["route_to"],
     )
 
@@ -145,7 +153,7 @@ def _file_key(where: str, cwd=None) -> str:
     path = path.replace("\\", "/")
     path = re.sub(r"(?::\d+(?::\d+)?(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", path)
     path = posixpath.normpath(path)
-    root = str(cwd or Path(__file__).resolve().parents[3]).replace("\\", "/").rstrip("/")
+    root = str(cwd or stack_root()).replace("\\", "/").rstrip("/")
     if path.casefold().startswith(root.casefold() + "/"):
         path = path[len(root) + 1:]
     # 没有工作区上下文的绝对路径仍变成规范的 root-relative 形态。
@@ -190,13 +198,14 @@ def _snapshot_workspace(cwd, log=None) -> Path | None:
     `cp -a`。复制失败返回 None：只读核对原目录，禁用执行工具及 repro 重放。
     """
     from agent_stack.ports import exec as PEXEC
+    from agent_stack.ports import gitcmd as GITCMD
     cwd = Path(cwd)
     if not cwd.is_dir():
         return None
     snap = Path(tempfile.mkdtemp(prefix="review-snap-")) / "ws"
     if (cwd / ".git").exists():
-        r = PEXEC.run(["git", "clone", "--quiet", "--shared",
-                       str(cwd), str(snap)], timeout=120)
+        r = GITCMD.run(["clone", "--quiet", "--shared",
+                        str(cwd), str(snap)], config_root=cwd, timeout=120)
     else:
         r = PEXEC.run(["cp", "-a", str(cwd) + "/.", str(snap)], timeout=300)
     if r.rc != 0:
@@ -215,12 +224,10 @@ def _git_state(cwd) -> tuple:
     假警报（2026-11-12 实测：m4 的终审被判逃逸，而真实代码一个字节没动）。
     只过滤这些**非产物**路径，源码/文档/配置的改动仍然会被抓到。
     """
-    from agent_stack.ports import exec as PEXEC
+    from agent_stack.ports import gitcmd as GITCMD
     try:
-        head = PEXEC.run(["git", "-C", str(cwd), "rev-parse", "HEAD"],
-                         timeout=10)
-        st = PEXEC.run(["git", "-C", str(cwd), "status", "--porcelain"],
-                       timeout=10)
+        head = GITCMD.run(["rev-parse", "HEAD"], cwd=cwd, timeout=10)
+        st = GITCMD.run(["status", "--porcelain"], cwd=cwd, timeout=10)
         lines = [ln for ln in (st.out or "").splitlines()
                  if "__pycache__" not in ln and not ln.rstrip().endswith(".pyc")
                  and "progress.jsonl" not in ln]
@@ -310,7 +317,7 @@ def _verdict_obj(res, log) -> dict:
     """
     import json as _json
     try:
-        obj = _json.loads(_extract_json(res.out))
+        obj = _json.loads(find_json_object(res.out))
     except (ValueError, TypeError):
         head = " ".join(str(res.out or "").split())[:200]
         log(f"  ! 复核未产出可解析 JSON（rc={res.rc}）：{head}")
@@ -656,17 +663,6 @@ class Checker(Agent):
             self._log(f"  · 检查者给出 {len(vague)} 条无位置/无修复的缺陷，"
                       f"不进返工清单：{[x.what[:40] for x in vague[:2]]}")
 
-
-def _extract_json(text: str) -> str:
-    """从一段可能带前后文的输出里取出 JSON 对象。
-
-    `ops/checker` 有 `complete_json` 保证纯 JSON；这里走的是**会话**，
-    模型很可能在 JSON 前后加一句"我的判断如下"。所以需要一个抽取器。
-    只做"找第一个 { 到最后一个 }"，不做容错修复——修坏的 JSON 比没有更糟。
-    """
-    s = (text or "").strip()
-    if not s:
-        return ""
-    i, j = s.find("{"), s.rfind("}")
-    return s[i:j + 1] if 0 <= i < j else ""
+# JSON 抽取只有一份实现：core.jsonx.find_json_object。会话输出可能在 JSON
+# 前后带"我的判断如下"，配平截取正好处理；不做容错修复的口径不变。
 

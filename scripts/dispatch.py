@@ -22,10 +22,11 @@ from pathlib import Path
 
 from agent_stack import llm as LLM
 from agent_stack.ports import filelock as FILELOCK
-from agent_stack.config import TOPICS
+from agent_stack import config as _CFG
 from agent_stack.llm import policy as POL
 from agent_stack.llm import usage
 from agent_stack.ops import dispatch as D
+from agent_stack.core import token_budget as _TB
 
 # 顾问的"能力上限"。调度判断是短文本分类，不需要榜一模型；
 # 压到 normal 档附近既省钱，也让顾问调用更快。
@@ -88,7 +89,7 @@ def _record(topic: str, decision: dict, runnable: list[dict],
             recent: list[dict] | None, record_dir: Path | None = None) -> None:
     """追加一行审计。写不进去不影响调度。"""
     try:
-        root = Path(record_dir) if record_dir else (TOPICS / topic)
+        root = Path(record_dir) if record_dir else (_CFG.TOPICS / topic)
         root.mkdir(parents=True, exist_ok=True)
         rec = {
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -147,7 +148,7 @@ def advise(topic: str, runnable: list[dict], cap: int, *,
         try:
             raw = LLM.complete_json(
                 D.build_prompt(runnable, cap, wave, recent),
-                kind="chat", model=model, max_tokens=360,
+                kind="chat", model=model, max_tokens=_TB.ADVISOR_TOKENS,
                 timeout=int(timeout or ADVISOR_TIMEOUT_S),
                 agent=f"dispatch:{topic}")
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（换下一个候选）

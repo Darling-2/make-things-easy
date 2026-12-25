@@ -129,6 +129,26 @@ def main() -> int:
                 code, body = _call(url + "/v1/deliveries/nope/ack",
                                    token="tkn", method="POST", payload={})
                 check("未知回执 400", code == 400, f"{code} {body}")
+
+                # Origin 前缀绕过：127.0.0.1.evil.com 不是回环同源
+                code, body = _call(
+                    url + "/v1/health", token="tkn",
+                    extra={"Origin": "http://127.0.0.1.evil.com"})
+                check("Origin 前缀绕过被拒", code == 403, f"{code} {body}")
+                code, body = _call(
+                    url + "/v1/health", token="tkn",
+                    extra={"Origin": f"http://127.0.0.1:{port}"})
+                check("真同源 Origin 放行",
+                      code == 200 and body.get("ok"), f"{code} {body}")
+                code, body = _call(
+                    url + "/v1/health", token="tkn",
+                    extra={"Origin": f"http://127.0.0.1:{port + 1}"})
+                check("Origin 端口不一致被拒", code == 403, f"{code} {body}")
+                code, body = _call(
+                    url + "/v1/health", token="tkn",
+                    extra={"Host": "evil.example.com"})
+                check("伪造 Host 被拒（DNS rebinding）",
+                      code == 403, f"{code} {body}")
             finally:
                 server.shutdown()
                 server.server_close()
@@ -151,6 +171,53 @@ def main() -> int:
             finally:
                 open_server.shutdown()
                 open_server.server_close()
+
+            # 角色化凭据：read 可 GET 不可 POST，operate 可 POST，
+            # 旧单 token 全权（上面 tkn 服务器已覆盖 GET+POST）。
+            role_server = gw.create_server(
+                "127.0.0.1", 0, "", verbose=False,
+                role_tokens={"read": "r-tok", "operate": "o-tok"})
+            role_url = f"http://127.0.0.1:{role_server.server_address[1]}"
+            role_thread = threading.Thread(
+                target=role_server.serve_forever, daemon=True)
+            role_thread.start()
+            try:
+                code, body = _call(role_url + "/v1/health", token="r-tok")
+                check("gateway read 令牌可读", code == 200, f"{code} {body}")
+                code, body = _call(role_url + "/v1/tasks", token="r-tok",
+                                   method="POST", payload={"goal": "x"})
+                check("gateway read 令牌 POST 被拒 403", code == 403,
+                      f"{code} {body}")
+                code, body = _call(role_url + "/v1/tasks", token="o-tok",
+                                   method="POST", payload={"goal": ""})
+                check("gateway operate 令牌可达 POST（业务层拒绝）",
+                      code != 403, f"{code} {body}")
+            finally:
+                role_server.shutdown()
+                role_server.server_close()
+
+            # 认证失败限速：每 IP 10 次/5 分钟，超限 429（正确 token
+            # 也先挡）；新 server 实例窗口干净，不串账。
+            rate_server = gw.create_server("127.0.0.1", 0, "tkn",
+                                           verbose=False)
+            rate_url = f"http://127.0.0.1:{rate_server.server_address[1]}"
+            rate_thread = threading.Thread(
+                target=rate_server.serve_forever, daemon=True)
+            rate_thread.start()
+            try:
+                codes = [_call(rate_url + "/v1/health",
+                               token="wrong")[0] for _ in range(10)]
+                check("前 10 次认证失败 401", codes == [401] * 10,
+                      str(codes))
+                code, body = _call(rate_url + "/v1/health", token="wrong")
+                check("第 11 次认证失败 429 限速", code == 429,
+                      f"{code} {body}")
+                code, body = _call(rate_url + "/v1/health", token="tkn")
+                check("限速窗口内正确 token 也 429", code == 429,
+                      f"{code} {body}")
+            finally:
+                rate_server.shutdown()
+                rate_server.server_close()
         print("全部通过")
         return 0
     except AssertionError as exc:

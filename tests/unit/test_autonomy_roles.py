@@ -52,6 +52,25 @@ class ProposalShapeTests(unittest.TestCase):
         self.assertEqual(p["reuse_mode"], "adapt")  # 非法值降级并标注
         self.assertTrue(any("reuse_mode" in r for r in p["risks"]))
 
+    def test_normalize_proposal_preserves_finding_fields(self):
+        p = AR.normalize_proposal({
+            "problem": "p", "proposal": "do", "alternatives": ["alt"],
+            "touched_paths": ["src/x.py"], "new_dimensions": ["dim"],
+            "producer_model": "gpt-x", "effort": "large",
+            "extra_proposals": [{"problem": "side"}],
+            "streams": [{"scope": "web"}],
+            "used_at": "2026-12-20 10:00",
+            "evidence": [{"url": "https://example.com/a"}],
+        }, origin_kind="internal", author="manager")
+        self.assertEqual(p["alternatives"], ["alt"])
+        self.assertEqual(p["touched_paths"], ["src/x.py"])
+        self.assertEqual(p["new_dimensions"], ["dim"])
+        self.assertEqual(p["producer_model"], "gpt-x")
+        self.assertEqual(p["extra_proposals"], [{"problem": "side"}])
+        self.assertEqual(p["streams"], [{"scope": "web"}])
+        self.assertEqual(p["used_at"], "2026-12-20 10:00")
+        self.assertEqual(p["evidence"], ["https://example.com/a"])
+
     def test_internal_shape_and_dedup(self):
         p = AR.normalize_proposal(
             {"problem": "失败模式重复", "proposal": "根因修复",

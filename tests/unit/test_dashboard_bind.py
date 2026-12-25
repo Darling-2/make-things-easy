@@ -150,5 +150,57 @@ raise SystemExit(module.main())
                          result.stderr)
 
 
+class DashboardHostGuardTests(unittest.TestCase):
+    """Host 白名单：无 token 时 DNS rebinding 也读不到数据。"""
+
+    def make_handler(self, headers: dict, path: str = "/api/state"):
+        handler = object.__new__(DASH.Handler)
+        handler.headers = headers
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.path = path
+        handler.command = "GET"
+        sent: list[tuple] = []
+        handler._send = lambda code, body, ctype, extra=None: sent.append(
+            (code, body))
+        return handler, sent
+
+    def test_host_allowlist_exact(self):
+        lan_host = ".".join(("192", "168", "1", "20")) + ":9200"
+        for host in ("127.0.0.1:9200", "localhost:9200", "[::1]:9200",
+                     lan_host):
+            handler, _ = self.make_handler({"Host": host})
+            self.assertTrue(handler._host_ok(), host)
+        for host in ("evil.example.com", "evil.example.com:9200",
+                     "127.0.0.1.evil.com:9200", "localhost.evil.com",
+                     "", "127.0.0.1:notaport", "user@127.0.0.1:9200"):
+            handler, _ = self.make_handler({"Host": host})
+            self.assertFalse(handler._host_ok(), host)
+
+    def test_rebinding_get_rejected_without_token(self):
+        # 恶意域名解析到 127.0.0.1：client IP 是回环、Origin 与 Host
+        # 同为攻击者域名（同源比较会通过），Host 门必须先挡下。
+        handler, sent = self.make_handler({
+            "Host": "evil.example.com:9200",
+            "Origin": "http://evil.example.com:9200",
+        })
+        with patch.object(DASH, "DASH_TOKEN", ""):
+            handler._get()
+        self.assertEqual([code for code, _ in sent], [403])
+
+    def test_rebinding_post_rejected_before_login(self):
+        handler, sent = self.make_handler(
+            {"Host": "evil.example.com:9200"},
+            path="/api/console/login")
+        handler.command = "POST"
+        with patch.object(DASH, "DASH_TOKEN", ""):
+            handler._post()
+        self.assertEqual([code for code, _ in sent], [403])
+
+    def test_origin_without_host_fails_closed(self):
+        handler, _ = self.make_handler(
+            {"Origin": "http://127.0.0.1:9200"})
+        self.assertFalse(handler._origin_ok())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

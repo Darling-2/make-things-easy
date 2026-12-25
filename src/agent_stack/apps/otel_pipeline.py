@@ -1,0 +1,415 @@
+"""OTel 真管线可选适配（对照表可观测行销账）。
+
+现状分工
+--------
+``apps/otel_export.py`` 是形状翻译层：attempt ledger / unit events →
+gen_ai span dict、JSONL、OTLP/HTTP JSON payload，纯 stdlib，账本仍是
+事实源。本模块是发送管线层，只回答"span 怎么真的发出去"：
+
+* 装了可选依赖 ``opentelemetry-sdk`` +
+  ``opentelemetry-exporter-otlp-proto-http``（pyproject extras ``otel``）
+  且显式配置了 endpoint 时，走真管线：TracerProvider +
+  BatchSpanProcessor（批处理）+ OTLP/HTTP exporter。
+* 缺 SDK 时**行为不变**：不发送、不报错崩溃，返回 ``degraded`` 结果，
+  调用方继续用 otel_export 的 JSONL/payload 导出。
+* endpoint 未配置时**绝不发送**（默认不上报任何外部后端）：返回
+  ``skipped/no_endpoint``，连 SDK 都不 import。
+* 发送失败有界重试（``max_retries`` 次 force_flush），最终失败不抛
+  异常、不阻塞主流程，失败原因进返回结果并经 obslog 留痕计数。
+
+span 类型划分借 OpenAI Agents SDK tracing（MIT，只借分类思想）：
+``agent`` / ``generation`` / ``function`` / ``guardrail`` / ``handoff``，
+映射到本系统事件面——attempt 账本行（有模型=generation、工具调用=
+function、其余=agent）、护栏 tripwire 事件（guardrail）、交接/
+worker_done 事件（handoff）。类型写进 ``agent_stack.span_type`` 属性，
+摄入端可按类型过滤；gen_ai 语义属性原样保留。
+
+确定性 id 说明：otel_export 的 trace_id/span_id 是账本字段的 sha256，
+供 JSONL 摄入去重。真管线里 SDK 自行生成 id（OTel 规范不允许外部
+指定），所以同一账本经真管线重复发送会在摄入端产生新 span——
+去重口径以 JSONL 导出为准，真管线定位是实时观测不是账本同步。
+"""
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass, field
+
+from agent_stack.apps import otel_export
+from agent_stack.ports import obslog
+
+SPAN_TYPES = ("agent", "generation", "function", "guardrail", "handoff")
+ENV_ENDPOINT = "AGENT_STACK_OTEL_ENDPOINT"
+ENV_SERVICE = "AGENT_STACK_OTEL_SERVICE"
+
+_GUARDRAIL_MARKERS = ("guardrail", "tripwire")
+_HANDOFF_MARKERS = ("handoff", "worker_done", "delegation", "transfer")
+
+
+def classify_span(span: dict) -> str:
+    """一个 otel_export span dict → Agents SDK 式 span 类型。
+
+    判定顺序：护栏/交接事件名优先（事件语义比用量字段更具体），
+    其次工具调用（function），其次模型生成（generation），其余 agent。
+    """
+    span = span or {}
+    attrs = span.get("attributes") or {}
+    declared = str(attrs.get("agent_stack.span_type") or "")
+    if declared in SPAN_TYPES:
+        return declared
+    haystack = " ".join(str(x or "") for x in (
+        span.get("name"), attrs.get("agent_stack.event"),
+        attrs.get("agent_stack.gate"))).lower()
+    if any(m in haystack for m in _GUARDRAIL_MARKERS):
+        return "guardrail"
+    if any(m in haystack for m in _HANDOFF_MARKERS):
+        return "handoff"
+    if attrs.get("gen_ai.tool.call.count"):
+        return "function"
+    if attrs.get("gen_ai.request.model"):
+        return "generation"
+    return "agent"
+
+
+def typed_span(span: dict) -> dict:
+    """拷贝 span 并写入 agent_stack.span_type（不改原 dict）。"""
+    out = dict(span or {})
+    attrs = dict(out.get("attributes") or {})
+    attrs["agent_stack.span_type"] = classify_span(out)
+    out["attributes"] = attrs
+    return out
+
+
+def guardrail_to_span(event: dict, *, topic: str = "",
+                      unit_id: str = "", index: int = 0) -> dict:
+    """护栏事件 → guardrail span。event 形状对齐 session 留痕：
+    ``{guardrail/name, kind, tripwire/blocked, reason}``，缺字段不伪造。"""
+    event = event or {}
+    name = str(event.get("guardrail") or event.get("name") or "guardrail")
+    tripped = bool(event.get("tripwire") or event.get("blocked"))
+    span = otel_export.event_to_span(
+        {"event": f"guardrail:{name}",
+         "ts_unix_nano": event.get("ts_unix_nano")},
+        topic=topic, unit_id=unit_id, index=index)
+    span["status"] = {"code": "ERROR" if tripped else "OK",
+                      "message": str(event.get("reason") or "")}
+    span["attributes"].update({
+        "agent_stack.span_type": "guardrail",
+        "agent_stack.guardrail.name": name,
+        "agent_stack.guardrail.kind": str(event.get("kind") or ""),
+        "agent_stack.guardrail.tripwire": tripped,
+    })
+    return span
+
+
+def handoff_to_span(event: dict, *, topic: str = "",
+                    unit_id: str = "", index: int = 0) -> dict:
+    """交接事件 → handoff span。认 handoff_filter 载荷形状与 Orca
+    worker_done 别名（taskId/dispatchId/filesModified）。"""
+    event = event or {}
+    outcome = str(event.get("outcome") or "")
+    span = otel_export.event_to_span(
+        {"event": "handoff:worker_done" if outcome else "handoff",
+         "ts_unix_nano": event.get("ts_unix_nano")},
+        topic=topic, unit_id=unit_id, index=index)
+    span["status"] = {
+        "code": "ERROR" if outcome == "failed" else "OK",
+        "message": outcome}
+    attrs = span["attributes"]
+    attrs["agent_stack.span_type"] = "handoff"
+    for src_keys, dst in (
+            (("from_unit", "fromUnit"), "agent_stack.handoff.from_unit"),
+            (("to_unit", "toUnit"), "agent_stack.handoff.to_unit"),
+            (("task_id", "taskId"), "agent_stack.handoff.task_id"),
+            (("dispatch_id", "dispatchId"),
+             "agent_stack.handoff.dispatch_id")):
+        for key in src_keys:
+            if event.get(key):
+                attrs[dst] = str(event[key])
+                break
+    files = event.get("files_modified") or event.get("filesModified")
+    if isinstance(files, (list, tuple)):
+        attrs["agent_stack.handoff.files_modified_count"] = len(files)
+    return span
+
+
+@dataclass
+class PipelineResult:
+    """一次 flush 的结论。status: sent / skipped / degraded / failed。"""
+
+    status: str
+    reason: str = ""
+    spans: int = 0
+    attempts: int = 0
+    error: str = ""
+
+
+def _load_sdk():
+    """惰性 import OTel SDK；缺失返回 None（不抛、不装）。"""
+    try:
+        from opentelemetry import trace as trace_api
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter)
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.trace import Status, StatusCode
+    except ImportError:  # noqa: swallow（可选依赖缺失=降级到 JSONL 导出，调用方看 result.status）
+        return None
+    return {
+        "trace_api": trace_api,
+        "OTLPSpanExporter": OTLPSpanExporter,
+        "Resource": Resource,
+        "TracerProvider": TracerProvider,
+        "BatchSpanProcessor": BatchSpanProcessor,
+        "Status": Status,
+        "StatusCode": StatusCode,
+    }
+
+
+def sdk_available() -> bool:
+    return _load_sdk() is not None
+
+
+@dataclass
+class OtelPipeline:
+    """批处理发送管线。endpoint 为空（参数与 env 都没有）= 永不发送。
+
+    ``sdk`` 参数供测试注入假 SDK 命名空间（dict，键同 _load_sdk 返回）；
+    生产路径留空走惰性 import。``sleep`` 可注入以便测试不真等退避。
+    """
+
+    endpoint: str = ""
+    service: str = ""
+    batch_size: int = 64
+    max_retries: int = 2
+    timeout_s: float = 10.0
+    backoff_s: float = 0.5
+    sdk: dict | None = None
+    sleep: object = field(default=time.sleep, repr=False)
+    _queue: list = field(default_factory=list, repr=False)
+    _provider: object = field(default=None, repr=False)
+    _tracer: object = field(default=None, repr=False)
+    _sdk_resolved: bool = field(default=False, repr=False)
+
+    def __post_init__(self):
+        if not self.endpoint:
+            self.endpoint = os.environ.get(ENV_ENDPOINT, "").strip()
+        if not self.service:
+            self.service = os.environ.get(
+                ENV_SERVICE, "agent-stack").strip() or "agent-stack"
+        self.batch_size = max(1, int(self.batch_size))
+        self.max_retries = max(0, int(self.max_retries))
+
+    @property
+    def enabled(self) -> bool:
+        """是否会真的发送：endpoint 显式配置是唯一开关。"""
+        return bool(self.endpoint)
+
+    def enqueue(self, spans) -> int:
+        """入队（自动补 span_type）；满批自动 flush，返回入队数。"""
+        rows = [typed_span(s) for s in (spans or []) if isinstance(s, dict)]
+        self._queue.extend(rows)
+        if len(self._queue) >= self.batch_size:
+            self.flush()
+        return len(rows)
+
+    def _ensure_tracer(self):
+        """建 provider/tracer；SDK 缺失返回 None。只建一次。"""
+        if self._tracer is not None:
+            return self._tracer
+        if not self._sdk_resolved:
+            self._sdk_resolved = True
+            if self.sdk is None:
+                self.sdk = _load_sdk()
+        if not self.sdk:
+            return None
+        sdk = self.sdk
+        resource = sdk["Resource"].create(
+            {"service.name": self.service})
+        provider = sdk["TracerProvider"](resource=resource)
+        exporter = sdk["OTLPSpanExporter"](endpoint=self.endpoint)
+        provider.add_span_processor(sdk["BatchSpanProcessor"](
+            exporter,
+            max_export_batch_size=self.batch_size,
+            export_timeout_millis=int(self.timeout_s * 1000)))
+        self._provider = provider
+        self._tracer = provider.get_tracer("agent_stack.otel_pipeline")
+        return self._tracer
+
+    def _emit(self, tracer, span: dict) -> None:
+        sdk = self.sdk
+        attrs = {k: v for k, v in (span.get("attributes") or {}).items()
+                 if isinstance(v, (str, bool, int, float))}
+        with tracer.start_as_current_span(
+                str(span.get("name") or "span"),
+                attributes=attrs) as live:
+            status = span.get("status") or {}
+            if status.get("code") == "ERROR":
+                live.set_status(sdk["Status"](
+                    sdk["StatusCode"].ERROR,
+                    str(status.get("message") or "")))
+            for event in span.get("events") or []:
+                if isinstance(event, dict) and event.get("name"):
+                    live.add_event(str(event["name"]))
+
+    def flush(self) -> PipelineResult:
+        """发送队列。永不抛异常：失败进 result + obslog 留痕。"""
+        rows, self._queue = self._queue, []
+        if not rows:
+            return PipelineResult("skipped", "empty_queue", spans=0)
+        if not self.enabled:
+            obslog.counter("otel_pipeline_skipped", {"reason": "no_endpoint"})
+            return PipelineResult("skipped", "no_endpoint",
+                                  spans=len(rows))
+        try:
+            tracer = self._ensure_tracer()
+        except Exception as exc:  # noqa: swallow（管线建不起来不能拖垮主流程，原因进 result）
+            return self._failed(rows, 0, f"sdk_init: {exc}")
+        if tracer is None:
+            obslog.counter("otel_pipeline_degraded",
+                           {"reason": "sdk_missing"})
+            return PipelineResult(
+                "degraded", "sdk_missing", spans=len(rows),
+                error="opentelemetry SDK 未安装；保持 JSONL/payload 导出"
+                      "（pip install 'agent-stack[otel]'）")
+        attempts = 0
+        last_error = ""
+        while attempts <= self.max_retries:
+            attempts += 1
+            try:
+                if attempts == 1:
+                    for span in rows:
+                        self._emit(tracer, span)
+                flushed = self._provider.force_flush(
+                    timeout_millis=int(self.timeout_s * 1000))
+                if flushed is False:
+                    raise RuntimeError("force_flush 超时未确认送达")
+                obslog.counter("otel_pipeline_sent")
+                return PipelineResult("sent", spans=len(rows),
+                                      attempts=attempts)
+            except Exception as exc:  # noqa: swallow（有界重试后降级留痕，不阻塞主流程）
+                last_error = str(exc)
+                if attempts <= self.max_retries and self.backoff_s > 0:
+                    self.sleep(self.backoff_s * attempts)
+        return self._failed(rows, attempts, last_error)
+
+    def _failed(self, rows, attempts, error) -> PipelineResult:
+        obslog.counter("otel_pipeline_failed")
+        obslog.log_event(obslog.get_logger("otel_pipeline"),
+                         "otel_pipeline_flush_failed",
+                         spans=len(rows), attempts=attempts,
+                         error=error[:300])
+        return PipelineResult("failed", "export_failed", spans=len(rows),
+                              attempts=attempts, error=error)
+
+    def shutdown(self) -> PipelineResult:
+        """flush 残余并关 provider；关失败同样不抛。"""
+        result = self.flush()
+        if self._provider is not None:
+            try:
+                self._provider.shutdown()
+            except Exception:  # noqa: swallow（关管线失败只留痕，进程退出路径不能炸）
+                obslog.counter("otel_pipeline_shutdown_failed")
+            self._provider = None
+            self._tracer = None
+        return result
+
+
+def export_topic(topic_dir, *, topic: str = "",
+                 pipeline: OtelPipeline | None = None) -> PipelineResult:
+    """一个 Topic 的账本 spans 经管线发送（账本仍是事实源，只读投影）。"""
+    pipe = pipeline or OtelPipeline()
+    pipe.enqueue(otel_export.spans_from_topic(topic_dir, topic=topic))
+    return pipe.flush()
+
+
+# ── 生产发送点：Topic 关闭/交付收口时可选导出 ────────────────────────
+# 接线：flow.delivery_dispatch 的 topic-closed hook 注册表（flow 不能
+# import apps，组合根 scripts/flow.py 与 scripts/agent-dashboard.py
+# 在 endpoint 配置时调 register_export_hook——console 关单与 CLI
+# 收口同走 finalize_topic，哪个进程关单哪个进程须已注册）。
+# endpoint 未配置 → 不注册、不发送、行为不变。
+# 重复收口（幂等 finalize / 对账重试）靠 topic 目录 marker 去重：
+# 同一终态键只成功导出一次；failed/degraded 不写 marker，下次收口重试。
+EXPORT_MARKER = "otel-exported.json"
+
+
+def _terminal_key(store, topic: str) -> str:
+    t = store.load(topic)
+    return "|".join(str(x or "") for x in (
+        t.phase, getattr(t, "terminal_outcome", ""),
+        getattr(t, "epoch", ""), getattr(t, "closed_reason", "")))
+
+
+def export_topic_on_close(store, topic: str, *,
+                          pipeline: OtelPipeline | None = None) -> dict:
+    """关闭 hook 适配器：endpoint 配置才发，失败返回 dict 不抛。
+
+    返回形状对齐 delivery_dispatch hook 事件账：
+    {status, reason, spans, error}。
+    """
+    pipe = pipeline or OtelPipeline()
+    if not pipe.enabled:
+        return {"status": "skipped", "reason": "no_endpoint",
+                "spans": 0, "error": ""}
+    topic_dir = store.dir(topic)
+    marker = topic_dir / EXPORT_MARKER
+    key = _terminal_key(store, topic)
+    try:
+        import json as _json
+        previous = _json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:  # noqa: swallow（marker 缺失/坏=未导出过，照常导出）
+        previous = {}
+    if isinstance(previous, dict) and previous.get("key") == key \
+            and previous.get("status") == "sent":
+        return {"status": "skipped", "reason": "already_exported",
+                "spans": int(previous.get("spans") or 0), "error": ""}
+    result = export_topic(topic_dir, topic=topic, pipeline=pipe)
+    out = {"status": result.status, "reason": result.reason,
+           "spans": result.spans, "error": result.error}
+    if result.status == "sent":
+        try:
+            import json as _json
+            marker.write_text(_json.dumps(
+                {"key": key, "status": "sent", "spans": result.spans,
+                 "endpoint_configured": True}, ensure_ascii=False),
+                encoding="utf-8")
+        except OSError:  # noqa: swallow（marker 写失败只会让下次重复导出，不阻塞交付）
+            obslog.counter("otel_pipeline_marker_failed")
+    return out
+
+
+def register_export_hook(*, pipeline: OtelPipeline | None = None) -> bool:
+    """endpoint 配置时把导出适配器注册到交付收口 hook。返回是否注册。
+
+    未配置 endpoint 直接返回 False 且不 import flow 注册表之外的东西——
+    默认部署零行为变化。重复注册按函数身份去重（delivery_dispatch 侧）。
+    """
+    global _REGISTERED_HOOK
+    pipe = pipeline or OtelPipeline()
+    if not pipe.enabled:
+        return False
+    if _REGISTERED_HOOK is not None:
+        return False
+    from agent_stack.flow import delivery_dispatch as DD
+
+    def _hook(store, topic, _pipe=pipe):
+        return export_topic_on_close(store, topic, pipeline=_pipe)
+
+    _hook.__name__ = "otel_export_topic_on_close"
+    added = DD.register_topic_closed_hook(_hook)
+    if added:
+        _REGISTERED_HOOK = _hook
+    return added
+
+
+_REGISTERED_HOOK = None
+
+
+__all__ = [
+    "ENV_ENDPOINT", "ENV_SERVICE", "EXPORT_MARKER", "SPAN_TYPES",
+    "OtelPipeline", "PipelineResult", "classify_span", "export_topic",
+    "export_topic_on_close", "guardrail_to_span", "handoff_to_span",
+    "register_export_hook", "sdk_available", "typed_span",
+]

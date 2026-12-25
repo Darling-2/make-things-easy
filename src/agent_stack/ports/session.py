@@ -46,11 +46,18 @@ class ProvidersPort(Protocol):
 
 
 # ── 路径 ────────────────────────────────────────────────────
+# 分层约束：ports 在 arch-map 里低于 runtime，不能 import
+# runtime.paths（向上依赖会被 arch-map/A12 判红），故本地按同一
+# 契约推导；改契约时两处一起改。
+def _home() -> Path:
+    """个人目录根：与 runtime.paths.home 同一契约，调用时求值。"""
+    return Path(os.environ.get("AGENT_STACK_HOME")
+                or Path.home()).expanduser()
+
+
 def topics_root() -> Path:
     """topic 根目录（生产里是 `~/topics`）。测试用 `AGENT_STACK_TOPICS` 重定向。"""
-    return Path(os.environ.get("AGENT_STACK_TOPICS")
-                or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                    / "topics"))
+    return Path(os.environ.get("AGENT_STACK_TOPICS") or (_home() / "topics"))
 
 
 def _now() -> str:
@@ -160,8 +167,7 @@ def as_session_store(obj: Any = None) -> SessionStore:
 # ── token 计量 ──────────────────────────────────────────────
 def default_dbs() -> list[Path]:
     """主库 + 全部 profile 库。顺序固定，主库优先。"""
-    home = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-    base = home / ".hermes"
+    base = _home() / ".hermes"
     out = [base / "state.db"]
     pdir = base / "profiles"
     try:
@@ -238,8 +244,7 @@ def latest_session_id(since: float, cwd: str = "",
     if dbs is None:
         # 只查 worker 库优先：run() 固定用 --profile worker。
         # 去主库捞可能捞到别的 profile 的会话 id，`--resume <它>` 必然失败。
-        home = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-        wdb = home / ".hermes" / "profiles" / "worker" / "state.db"
+        wdb = _home() / ".hermes" / "profiles" / "worker" / "state.db"
         dbs = [wdb] if wdb.exists() else default_dbs()
     for db in dbs:
         try:

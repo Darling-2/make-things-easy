@@ -433,6 +433,82 @@ def test_sandbox_policy(tmp: Path) -> None:
         EX._config_path, EX._CACHE = old_path, old_cache
 
 
+def test_api_agent_boundaries(tmp: Path) -> None:
+    """ApiAgent 文件边界 + 降级 fail-closed（负向）。"""
+    from agent_stack.agents.drivers.api_agent import (
+        ALLOW_UNSANDBOXED_ENV, ApiAgent, _win_command_allowed)
+    ws = tmp / "api-ws"
+    (ws / ".git" / "hooks").mkdir(parents=True)
+    (ws / ".env").write_text("SECRET=1", encoding="utf-8")
+    (ws / "key.pem").write_text("pem", encoding="utf-8")
+    (ws / "config" / "private").mkdir(parents=True)
+    (ws / "config" / "private" / "secrets.env").write_text(
+        "K=1", encoding="utf-8")
+    agent = ApiAgent("x", {"tools": "full"})
+    req = RunRequest(role="executor", prompt="p", cwd=ws)
+    out = agent._tool(req, "write_file",
+                      {"path": ".git/hooks/pre-commit", "content": "evil"})
+    check("write .git/hooks 被拒", out.startswith("ERROR"), out)
+    check("hook 未落盘", not (ws / ".git/hooks/pre-commit").exists())
+    out = agent._tool(req, "write_file",
+                      {"path": ".git/config", "content": "evil"})
+    check("write .git/config 被拒", out.startswith("ERROR"), out)
+    out = agent._tool(req, "read_file", {"path": ".env"})
+    check("read .env 被拒", out.startswith("ERROR") and "SECRET" not in out,
+          out)
+    out = agent._tool(req, "read_file", {"path": "key.pem"})
+    check("read *.pem 被拒", out.startswith("ERROR"), out)
+    out = agent._tool(req, "read_file",
+                      {"path": "config/private/secrets.env"})
+    check("read config/private 被拒", out.startswith("ERROR"), out)
+    out = agent._tool(req, "write_file",
+                      {"path": "big.txt", "content": "x" * 3_000_000})
+    check("write 超限被拒", out.startswith("ERROR"), out[:80])
+    check("超限文件未落盘", not (ws / "big.txt").exists())
+    out = agent._tool(req, "write_file",
+                      {"path": "ok.txt", "content": "hi"})
+    check("正常 write 放行", out.startswith("OK"), out)
+    # symlink 目标写入被拒（平台建不了 symlink 时跳过）
+    try:
+        (ws / "link.txt").symlink_to(ws / "ok.txt")
+        out = agent._tool(req, "write_file",
+                          {"path": "link.txt", "content": "evil"})
+        check("write symlink 被拒", out.startswith("ERROR"), out)
+        check("symlink 目标未被改写",
+              (ws / "ok.txt").read_text(encoding="utf-8") == "hi")
+    except (OSError, NotImplementedError):
+        pass
+    # Windows 护栏：解释器默认拒，只读命令放行，opt-in 放行解释器
+    check("win python 默认拒", bool(_win_command_allowed("python evil.py")))
+    check("win pytest 默认拒", bool(_win_command_allowed("pytest -q")))
+    check("win 只读放行", _win_command_allowed("dir") == "")
+    check("win opt-in 解释器放行",
+          _win_command_allowed("python ok.py", allow_unsafe=True) == "")
+    check("win opt-in 破坏性仍拒",
+          bool(_win_command_allowed("del x", allow_unsafe=True)))
+    # 无沙箱降级 fail-closed：伪造 wrap 返回未隔离 note
+    from agent_stack.runtime import sandbox as SANDBOX
+    old_wrap = SANDBOX.wrap
+    old_env = os.environ.pop(ALLOW_UNSANDBOXED_ENV, None)
+    SANDBOX.wrap = lambda cmd, wd, **kw: (["/bin/sh", "-c", cmd],
+                                          "未安装 bwrap，命令未隔离")
+    try:
+        out = agent._tool(req, "run_command", {"command": "echo hello"})
+        check("无沙箱默认拒绝执行",
+              out.startswith("ERROR") and "未执行" in out, out)
+        os.environ[ALLOW_UNSANDBOXED_ENV] = "1"
+        if os.name != "nt":
+            out = agent._tool(req, "run_command",
+                              {"command": "echo hello"})
+            check("opt-in 后裸跑并标注",
+                  "hello" in out and "沙箱降级" in out, out)
+    finally:
+        SANDBOX.wrap = old_wrap
+        os.environ.pop(ALLOW_UNSANDBOXED_ENV, None)
+        if old_env is not None:
+            os.environ[ALLOW_UNSANDBOXED_ENV] = old_env
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -447,6 +523,7 @@ def main() -> int:
             test_external_driver_without_model_layer(tmp)
             test_config_path_points_to_repo_config()
             test_sandbox_policy(tmp)
+            test_api_agent_boundaries(tmp)
         print("全部通过")
         return 0
     except AssertionError as exc:

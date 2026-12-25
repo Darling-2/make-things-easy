@@ -310,11 +310,13 @@ def _llm(prompt: str) -> str:
     的关键差异，也是它作为外部基线的忠实性所在。
     """
     import agent_stack.llm as LLM
-    return LLM.complete(prompt, kind="chat", agent=AGENT, max_tokens=2000)
+    from agent_stack.core import token_budget as _TB
+    return LLM.complete(prompt, kind="chat", agent=AGENT, max_tokens=_TB.TEXT_TOKENS)
 
 
 def _err_prefix() -> str:
     import agent_stack.llm as LLM
+    from agent_stack.core import token_budget as _TB
     return str(LLM.ERR)
 
 

@@ -636,6 +636,48 @@ try:
           set(LIM.set_value("external.submit_per_day", 4, who="test")) >=
           {"ok", "path", "value", "hermes", "life"}, "")
 
+    # ── [G] 与 flow 入口同锁/journal/磁盘闸（可靠性收编）────────────
+    print("\n[G] 外部受理收编：候选锁、journal、磁盘水位闸")
+    panel()
+    st = mk_store("g")
+    r = EI.submit(GOAL_A, submitted_by="ext-g", store=st)
+    journal = json.loads(
+        (st.dir(r.topic.name) / "intake-journal.json").read_text(
+            encoding="utf-8"))
+    check("外部受理落 intake journal 且 complete",
+          journal.get("complete") is True and journal.get("created") is True,
+          str(journal))
+    check("候选名提交锁文件与 flow 入口同路径",
+          (st.root / ".intake-locks" / f"{r.topic.name}.lock").exists(), "")
+    # 磁盘闸：阈值拉满 → 新受理拒绝；同目标续提不受影响
+    os.environ["AGENT_STACK_INTAKE_MIN_FREE_MB"] = "999999999"
+    try:
+        exc = _raises(lambda: EI.submit(GOAL_B, submitted_by="ext-g",
+                                        store=st))
+        check("磁盘低水位拒绝外部新受理",
+              isinstance(exc, ValueError) and "磁盘低水位" in str(exc),
+              str(exc))
+        r2 = EI.submit(GOAL_A, submitted_by="ext-g", store=st)
+        check("磁盘低水位不拦同目标续提", r2.ok and r2.created is False, "")
+    finally:
+        os.environ.pop("AGENT_STACK_INTAKE_MIN_FREE_MB", None)
+    # 并发同目标只建一根
+    import threading as _th
+    st2 = mk_store("g2")
+    results: list = []
+    def _sub():
+        results.append(EI.submit(GOAL_C, submitted_by="ext-g", store=st2))
+    threads = [_th.Thread(target=_sub) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check("8 线程并发外部提交只建一个 topic",
+          len(st2.list()) == 1
+          and sum(1 for x in results if x.created) == 1,
+          f"{len(st2.list())} topics, "
+          f"{sum(1 for x in results if x.created)} created")
+
 finally:
     for _a in _SANDBOX:
         setattr(LIM, _a, _real[_a])

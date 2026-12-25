@@ -65,13 +65,39 @@ def test_tree_requires_work_package_contract():
     assert any("acceptance" in x for x in problems), problems
 
 
-def test_tree_rejects_orphan_child_and_bad_owner():
+def test_tree_orphan_child_and_bad_owner_are_warnings():
+    # 仪式拆除：孤儿/坏 owner 是填表质量，只 warn 交 Checker，不打回计划。
     kids = [child("frontend"), child("backend"), child("docs")]
     aspects = valid_aspects(kids[:2])
     aspects.append(aspect("bad", "delivery", "covered_by_child", owner="ghost"))
-    problems = QD.tree_problems(tree(kids, aspects))
-    assert any("ghost" in x for x in problems), problems
-    assert any("没有 aspect 认领" in x and "docs" in x for x in problems), problems
+    warnings = []
+    assert QD.tree_problems(tree(kids, aspects), warnings=warnings) == []
+    assert any("ghost" in x for x in warnings), warnings
+    assert any("没有 aspect 认领" in x and "docs" in x for x in warnings), warnings
+
+
+def test_tree_missing_aspects_warns_but_build_gate_stays_hard():
+    # aspects 缺失本身只 warn；构建类树缺 context/verification 仍硬拒。
+    kids = [child("frontend"), child("backend")]
+    warnings = []
+    problems = QD.tree_problems(tree(kids, []), warnings=warnings)
+    assert any("aspects" in x for x in warnings), warnings
+    assert any("context 面" in x for x in problems), problems
+    assert any("verification" in x for x in problems), problems
+    # 非构建类树无 aspects 可直接通过（只留 warning）。
+    research = [child("survey", kind="discover"), child("compare", kind="discover")]
+    warnings2 = []
+    assert QD.tree_problems(tree(research, []), warnings=warnings2) == []
+    assert any("aspects" in x for x in warnings2), warnings2
+    # aspect 词表/重复 id/evidence 过短同样只 warn。
+    aspects = valid_aspects(kids) + [
+        aspect("ctx", "bogus-kind", "bogus-status"),
+        aspect("r", "situation", "resolved", evidence="短"),
+    ]
+    warnings3 = []
+    assert QD.tree_problems(tree(kids, aspects), warnings=warnings3) == []
+    assert any("重复" in x for x in warnings3), warnings3
+    assert any("词表" in x for x in warnings3), warnings3
 
 
 def test_tree_build_requires_context_and_verification():
@@ -122,13 +148,16 @@ def test_micro_parallel_claim_needs_real_pair():
             "max_parallel": 2, "parallel_reason": "写集不相交"}
     assert QD.micro_problems(plan, tasks) == []
     tasks[1]["parallel"] = False
-    assert any("标记 parallel" in x for x in QD.micro_problems(plan, tasks))
+    # 声明并行但无独立对只 warn（调度自然串行），不打回；max_parallel 范围仍硬。
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("标记 parallel" in x for x in warnings), warnings
     plan["max_parallel"] = 1
     tasks[1]["parallel"] = True
     assert any("max_parallel" in x for x in QD.micro_problems(plan, tasks))
 
 
-def test_micro_unknown_must_be_probed_by_explorer():
+def test_micro_unknown_claimed_by_any_task_or_assumption():
     tasks = [task("probe", "explorer", writes=["notes.md"]),
              task("build", "executor", writes=["out.txt"])]
     plan = {"schema": QD.MICRO_SCHEMA,
@@ -136,19 +165,37 @@ def test_micro_unknown_must_be_probed_by_explorer():
                           "question": "目标机有没有可用的隔离环境？",
                           "resolved_by": "probe"}]}
     assert QD.micro_problems(plan, tasks) == []
+    # executor 认领同样成立，不再强制 explorer。
     plan["unknowns"][0]["resolved_by"] = "build"
-    assert any("explorer" in x for x in QD.micro_problems(plan, tasks))
+    assert QD.micro_problems(plan, tasks) == []
+    # 指向不存在的 task 是引用错误，仍硬拒。
+    plan["unknowns"][0]["resolved_by"] = "ghost"
+    assert any("ghost" in x for x in QD.micro_problems(plan, tasks))
+    # 无认领但标 assumption 可开工（warn）；两者皆无仍硬拒。
     plan["unknowns"][0]["resolved_by"] = ""
-    assert any("没有安排探索" in x for x in QD.micro_problems(plan, tasks))
+    plan["unknowns"][0]["assumption"] = "假设目标机有隔离环境，失败则降级串行"
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("assumption" in x for x in warnings), warnings
+    del plan["unknowns"][0]["assumption"]
+    assert any("没有 task 认领" in x for x in QD.micro_problems(plan, tasks))
 
 
-def test_micro_executor_needs_deliverable_and_purpose():
+def test_micro_executor_needs_deliverable_purpose_is_warning():
     tasks = [task("probe", "explorer"), task("build", "executor", deliverable="")]
     plan = {"schema": QD.MICRO_SCHEMA}
     problems = QD.micro_problems(plan, tasks)
     assert any("deliverable" in x for x in problems), problems
-    tasks[1]["purpose"] = "discover"  # executor 不能做纯探索
-    assert any("不匹配" in x for x in QD.micro_problems(plan, tasks))
+    # purpose 是路由提示：错配/缺失只 warn，不打回整份计划。
+    tasks[1]["deliverable"] = "out.txt"
+    tasks[1]["purpose"] = "discover"
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("不匹配" in x for x in warnings), warnings
+    tasks[1]["purpose"] = ""
+    warnings2 = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings2) == []
+    assert any("purpose" in x for x in warnings2), warnings2
 
 
 def test_micro_missing_write_set_is_soft_guidance():

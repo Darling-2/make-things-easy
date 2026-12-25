@@ -32,6 +32,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.runtime.paths import home as _paths_home, life_dir  # noqa: E402
 
 # 个人目录根走 AGENT_STACK_HOME（测试/多 home 隔离），life 根走 life_dir()。
@@ -52,6 +53,24 @@ def now() -> str:
 def sh(cmd: list[str], timeout: int = 300) -> tuple[int, str]:
     """走 ExecPort（唯一执行实现）。rc=124 表示超时，和以前一致。"""
     r = PEXEC.run(cmd, timeout=timeout)
+    return r.rc, r.all
+
+
+def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各脚本独立入口共用同一容错口径；共享落点应是 gitcmd 的容错变体，src 不在本批文件面，下沉后删此副本）
+    """宿主 git 唯一入口（ports/gitcmd 硬化）。STACK 是 agent 可写仓库，
+    预置 hooksPath/fsmonitor/filter 不能借控制面之手执行。危险配置
+    拒绝转成 rc=127 的普通失败，调用方原有 rc 判定/回滚口径不变，
+    拒绝理由打到 stderr 留痕，不静默。"""
+    try:
+        return GITCMD.run(args, cwd=cwd, timeout=timeout, **kw)
+    except GITCMD.GitConfigDanger as exc:
+        print(f"! {exc}", file=sys.stderr)
+        return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _git_sh(args: list[str], cwd, timeout: int = 300) -> tuple[int, str]:
+    """git 的 sh 形态，走 gitcmd 硬化（worktree 是 agent 可写的）。"""
+    r = _gitrun(args, cwd=cwd, timeout=timeout)
     return r.rc, r.all
 
 
@@ -121,18 +140,18 @@ def _owner_repo(wt: Path) -> Path | None:
 
 
 def _clean(wt: Path) -> bool:
-    rc, out = sh(["git", "-C", str(wt), "status", "--porcelain"], timeout=30)
+    rc, out = _git_sh(["status", "--porcelain"], wt, timeout=30)
     return rc == 0 and not out.strip()
 
 
 def _merged(wt: Path, repo: Path) -> bool:
-    rc, out = sh(["git", "-C", str(wt), "rev-parse", "HEAD"], timeout=30)
+    rc, out = _git_sh(["rev-parse", "HEAD"], wt, timeout=30)
     if rc != 0 or not out.strip():
         return False
     head = out.strip()
     for base in ("main", "master"):
-        rc2, _ = sh(["git", "-C", str(repo), "merge-base", "--is-ancestor", head, base],
-                    timeout=30)
+        rc2, _ = _git_sh(["merge-base", "--is-ancestor", head, base],
+                         repo, timeout=30)
         if rc2 == 0:
             return True
     return False
@@ -172,7 +191,7 @@ def step_worktrees(dry: bool) -> dict:
             removed.append({"path": str(wt), "why": f"已合并 + 干净 + 闲置 {age:.0f} 天（dry-run）"})
             continue
         # 不用 --force：git 自己会拒绝任何它认为不安全的删除
-        rc, out = sh(["git", "-C", str(repo), "worktree", "remove", str(wt)], timeout=60)
+        rc, out = _git_sh(["worktree", "remove", str(wt)], repo, timeout=60)
         if rc == 0:
             removed.append({"path": str(wt), "why": f"已合并 + 干净 + 闲置 {age:.0f} 天"})
         else:

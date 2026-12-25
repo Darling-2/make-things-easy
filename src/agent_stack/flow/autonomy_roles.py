@@ -65,7 +65,24 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         v = raw.get(key) or []
         if isinstance(v, str):
             v = [v]
-        return [str(x).strip()[:width] for x in v if str(x).strip()][:cap]
+        out = []
+        for x in v if isinstance(v, (list, tuple)) else []:
+            if isinstance(x, dict):
+                # dict 条目取文本键，不把 Python repr 当证据存进队列。
+                x = next((x[k] for k in ("url", "path", "text", "evidence",
+                                         "problem", "title")
+                          if str(x.get(k) or "").strip()), "")
+            text = str(x or "").strip()
+            if text:
+                out.append(text[:width])
+            if len(out) >= cap:
+                break
+        return out
+
+    def dicts(key, cap):
+        v = raw.get(key)
+        return [dict(x) for x in v[:cap] if isinstance(x, dict)] \
+            if isinstance(v, list) else []
 
     sources = []
     for s in (raw.get("sources") or [])[:8]:
@@ -75,10 +92,11 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
                 "url": str(s["url"]).strip()[:600],
                 "title": str(s.get("title") or "")[:200],
                 "fetched_at": str(s.get("fetched_at") or "")[:32],
+                "snippet": str(s.get("snippet") or "")[:600],
             })
         elif isinstance(s, str) and s.strip().startswith("http"):
             sources.append({"kind": "web", "url": s.strip()[:600],
-                            "title": "", "fetched_at": ""})
+                            "title": "", "fetched_at": "", "snippet": ""})
     if origin_kind == "external" and not sources:
         return None  # 外部提议无来源 = 不可核对，拒绝入库
     risks = ls("risks")
@@ -102,7 +120,20 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         # 分析器来源：model / deterministic / deterministic-fallback:<因>。
         # 深度对比与保底评估的产出质量不同，检查者必须能区分。
         "analyzer": str(raw.get("analyzer") or "")[:80],
-        "used_at": "",
+        # Finding 形状字段保真：manager 的 Finding.to_dict() 经这里入队，
+        # 以前 alternatives/touched_paths/new_dimensions/producer_model/
+        # extra_proposals/streams 全被丢掉，检查者看不到备选与影响面，
+        # 立项审查也排除不了生产者家族。
+        "alternatives": ls("alternatives"),
+        "touched_paths": ls("touched_paths", cap=16, width=300),
+        "new_dimensions": ls("new_dimensions"),
+        "producer_model": str(raw.get("producer_model") or "")[:120],
+        "created_at": str(raw.get("created_at") or "")[:32],
+        "effort": str(raw.get("effort") or "")[:32],
+        "extra_proposals": dicts("extra_proposals", 2),
+        "streams": dicts("streams", 8),
+        # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
+        "used_at": str(raw.get("used_at") or "")[:32],
     }
 
 
@@ -154,24 +185,50 @@ CAPABILITY_GAPS = (
 
 
 def research_tasks(metrics: dict | None = None, *, cursor: int = 0,
-                   limit: int = 2) -> list[dict]:
+                   limit: int = 2,
+                   rejected_themes: dict | None = None,
+                   track_record: dict | None = None) -> list[dict]:
     """按能力缺口生成结构化研究任务；内部指标差的主题优先。
 
     metrics 来自管理者内部指标（collect_internal_metrics）：失败模式
     指向哪块，哪块的研究任务排前面——向内发现的问题喂给向外找答案，
     两条线在这里咬合，而不是各跑各的。
+
+    研究记忆也参与排序：某主题被反复 reject（外部方案多次判定
+    不值得学）或提案落地率长期垫底，就降权让位给没研究透的主题
+    ——探索预算花在边际信息量最高的地方，不是轮换打卡。
     """
     gaps = list(CAPABILITY_GAPS)
     weak = set((metrics or {}).get("weak_themes") or [])
-    gaps.sort(key=lambda g: (g[0] not in weak,))
+    rejected = rejected_themes or {}
+    theme_track = (track_record or {}).get("theme") or {}
+
+    def rank(gap_tuple):
+        theme = gap_tuple[0]
+        score = 0.0
+        if theme in weak:
+            score += 2.0
+        score -= min(int(rejected.get(theme) or 0), 5) * 0.3
+        g = theme_track.get(theme) or {}
+        if int(g.get("n") or 0) >= 3 and g.get("rate") is not None:
+            score += (float(g["rate"]) - 0.5) * 1.0
+        return -score
+
     start = int(cursor or 0) % len(gaps)
     ordered = gaps[start:] + gaps[:start]
-    # 弱主题永远置顶（不受 cursor 轮换影响）
-    ordered.sort(key=lambda g: (g[0] not in weak,))
+    ordered.sort(key=rank)
+    # 对比基线带上内部实况：analyzer 对比的不是静态文案，
+    # 是系统现在的真实数字。
+    live = ""
+    if metrics:
+        live = (f"；内部实况 attempts={metrics.get('attempts')} "
+                f"失败模式={metrics.get('failure_modes') or []} "
+                f"checker分歧={metrics.get('checker_disagreements')} "
+                f"tokens/attempt={metrics.get('tokens_per_attempt')}")
     tasks = []
     for theme, gap, query, baseline in ordered[:max(1, int(limit))]:
         tasks.append({
-            "theme": theme, "gap": gap, "baseline": baseline,
+            "theme": theme, "gap": gap, "baseline": baseline + live,
             "question": (f"外部现有项目/论文在「{gap}」上做到了什么？"
                          f"与自身现状（{baseline}）相比，哪些想法/代码"
                          "值得 adopt（直接复用）/ adapt（借鉴改造）/"
@@ -255,12 +312,55 @@ class HttpFetcher:
                 pass
         return docs
 
+    def fetch_deep(self, doc: dict, *, max_chars: int = 4000) -> dict:
+        """深挖一篇文档：GitHub 取 README，docs 取正文摘录。
+
+        搜索摘要只有一句话描述，靠它判断 adopt/adapt 是猜。
+        深挖失败抛 FetchError，调用方保留浅摘要并标注——
+        深挖是增强证据，不是新的一票否决。
+        """
+        kind = str(doc.get("kind") or "")
+        url = str(doc.get("url") or "")
+        if kind == "github" and doc.get("title"):
+            api = (f"https://api.github.com/repos/{doc['title']}/readme")
+            headers = {"User-Agent": "agent-stack-explorer",
+                       "Accept": "application/vnd.github.raw+json"}
+        elif kind == "docs" and url.startswith("http"):
+            api, headers = url, {"User-Agent": "agent-stack-explorer"}
+        else:
+            return doc
+        wait = self.min_interval_s - (self._clock() - self._last_at)
+        if self._last_at and wait > 0:
+            self._sleep(wait)
+        req = urllib.request.Request(api, headers=headers)
+        try:
+            with self._opener(req, timeout=self.timeout_s) as resp:
+                body = resp.read(200_000).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            raise FetchError(
+                f"深挖失败 {url}：{type(exc).__name__}: {exc}") from exc
+        self._last_at = self._clock()
+        self.fetches += 1
+        if kind == "docs":
+            body = re.sub(r"<script.*?</script>|<style.*?</style>", " ",
+                          body, flags=re.S | re.I)
+            body = re.sub(r"<[^>]+>", " ", body)
+            body = re.sub(r"\s+", " ", body)
+        excerpt = body.strip()[:max_chars]
+        if not excerpt:
+            return doc
+        return {**doc, "deep": True,
+                "summary": (str(doc.get("summary") or "")[:400]
+                            + f"\n[深挖摘录] {excerpt}")[:max_chars + 500]}
+
     @staticmethod
     def _url(kind: str, query: str) -> str:
         q = urllib.parse.quote(query)
         if kind == "github":
+            # 按 stars 排而不是 updated：最近更新的无名 repo 不是
+            # 值得学习的证据，社区验证过的成熟项目才是。
             return (f"https://api.github.com/search/repositories"
-                    f"?q={q}&sort=updated&per_page=5")
+                    f"?q={q}&sort=stars&order=desc&per_page=5")
         if kind == "arxiv":
             return (f"https://export.arxiv.org/api/query?search_query=all:{q}"
                     "&sortBy=submittedDate&max_results=5")
@@ -282,6 +382,10 @@ class HttpFetcher:
                                 + f" stars={it.get('stargazers_count')} "
                                 f"license={(it.get('license') or {}).get('spdx_id')} "
                                 f"updated={it.get('updated_at')}"),
+                    "stars": it.get("stargazers_count"),
+                    "license": (it.get("license") or {}).get("spdx_id"),
+                    "pushed_at": str(it.get("pushed_at") or ""),
+                    "archived": bool(it.get("archived")),
                     "fetched_at": at})
         elif kind == "arxiv":
             for m in re.finditer(
@@ -321,7 +425,18 @@ def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
     for d in docs:
         text = f"{d.get('title', '')} {d.get('summary', '')}".lower()
         cover = (sum(1 for w in words if w in text) / len(words)) if words else 0
-        if cover >= 0.34:
+        # 结构化信号参与判定：无许可证/已归档/无摘要的外部方案，
+        # 相关性再高也不 adapt——借鉴的前提是能合法且持续地用。
+        license_id = str(d.get("license") or "")
+        blockers = []
+        if d.get("kind") == "github" and license_id in ("", "None",
+                                                        "NOASSERTION"):
+            blockers.append("许可证不清晰")
+        if d.get("archived"):
+            blockers.append("仓库已归档")
+        if not str(d.get("summary") or "").strip():
+            blockers.append("无摘要证据")
+        if cover >= 0.34 and not blockers:
             mode, verb = "adapt", "借鉴改造"
         else:
             mode, verb = "reject", "明确不学"
@@ -332,7 +447,11 @@ def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
                         "维护活跃度/依赖，再决定替换或增强自身哪一块；"
                         "落地前过 discovery 检查者与同预算验证",
             "evidence": [f"{d['kind']} {d['url']}",
-                         f"相关性覆盖率 {cover:.2f}；摘要：{d.get('summary', '')[:200]}"],
+                         f"相关性覆盖率 {cover:.2f}"
+                         + (f"；阻断项：{'、'.join(blockers)}" if blockers else "")
+                         + (f"；stars={d.get('stars')} license={license_id}"
+                            if d.get("kind") == "github" else "")
+                         + f"；摘要：{d.get('summary', '')[:200]}"],
             "sources": [d],
             "diff_vs_self": f"自身：{task['baseline']}；外部：{d.get('summary', '')[:240]}",
             "reuse_mode": mode,
@@ -411,6 +530,17 @@ def _default_model_runner(prompt: str, *, timeout_s: int) -> str:
     """
     from agent_stack.agents import session as S
     from agent_stack.runtime.paths import stack_root
+    # 无 agent 预检：没有可用后端就立刻降级确定性评估，
+    # 不起一个注定超时/失败的会话空烧时间。
+    try:
+        from agent_stack.agents.shell import backend_status
+        backend = backend_status("explorer")
+        if not backend.get("ok"):
+            raise RuntimeError(f"无可用 agent 后端：{backend.get('why')}")
+    except RuntimeError:
+        raise
+    except Exception:  # noqa: BLE001  # noqa: swallow（预检失败不挡原路径）
+        pass
     res = S.run("explorer", prompt, stack_root(), session=None,
                 timeout=timeout_s)
     if res.stopped or res.deferred or res.rc != 0 or not (res.out or "").strip():
@@ -507,19 +637,33 @@ def make_model_analyzer(*, runner=None, max_docs: int = 8,
 def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
                       fetcher=None, analyzer=None, fetch_budget: int = 6,
                       cache_dir: Path | str | None = None,
+                      seen_urls: set | None = None,
+                      rejected_themes: dict | None = None,
+                      track_record: dict | None = None,
+                      deep_budget: int = 3,
                       log=None) -> dict:
     """探索者一轮外部研究。返回 {proposals, degraded, tasks, fetches...}。
 
     fetch_budget 是本轮上网配额（高强度但有界）；超配额的查询跳过并
     标注。全部源失败 → degraded=True、proposals=[]，不伪造。
+
+    研究记忆（seen_urls，来自进化账本）：已研究过的来源不再重复
+    分析——探索的边际价值在新证据，重复查同一批 repo 是空烧。
+    深挖（deep_budget）：对最相关的几篇取 README/正文摘录，
+    analyzer 看到的不只是搜索摘要一句话。
     """
     log = log or (lambda m: None)
     fetcher = fetcher or HttpFetcher(cache_dir=cache_dir)
     analyzer = analyzer or _default_analyzer
-    tasks = research_tasks(metrics, cursor=cursor)
+    tasks = research_tasks(metrics, cursor=cursor,
+                           rejected_themes=rejected_themes,
+                           track_record=track_record)
     proposals: list[dict] = []
     errors: list[str] = []
     used = 0
+    seen = set(seen_urls or set())
+    skipped_seen = 0
+    deep_used = 0
     for task in tasks:
         docs: list[dict] = []
         for q in task["queries"]:
@@ -532,8 +676,30 @@ def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
             except FetchError as exc:
                 errors.append(str(exc))
                 log(f"  ! 探索者取数降级：{exc}")
+        fresh = []
+        for d in docs:
+            if str(d.get("url") or "") in seen:
+                skipped_seen += 1
+            else:
+                fresh.append(d)
+                seen.add(str(d.get("url") or ""))
+        docs = fresh
         if not docs:
             continue
+        fetch_deep = getattr(fetcher, "fetch_deep", None)
+        if fetch_deep and deep_budget > 0:
+            enriched = []
+            for d in docs:
+                if deep_used < deep_budget and d.get("kind") in (
+                        "github", "docs"):
+                    deep_used += 1
+                    try:
+                        d = fetch_deep(d)
+                    except FetchError as exc:
+                        errors.append(str(exc))
+                        log(f"  ! 探索者深挖降级（保留浅摘要）：{exc}")
+                enriched.append(d)
+            docs = enriched
         for raw in analyzer(task, docs):
             p = normalize_proposal(raw, origin_kind="external",
                                    author="explorer")
@@ -542,6 +708,7 @@ def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
     degraded = not proposals and bool(errors)
     return {"proposals": proposals, "degraded": degraded,
             "errors": errors, "tasks": tasks, "fetches": used,
+            "skipped_seen": skipped_seen, "deep_fetches": deep_used,
             "analyzer_mode": str(getattr(analyzer, "mode", "deterministic")),
             "analyzer_calls": int(getattr(analyzer, "calls", 0) or 0),
             "analyzer_fallbacks": int(getattr(analyzer, "fallbacks", 0) or 0),
@@ -591,6 +758,27 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
         weak.append("multi-agent-orchestration")
     if tokens and rows and tokens / max(1, len(rows)) > 20000:
         weak.append("context-memory")
+    # 时间窗趋势：全历史指标会让三个月前的失败永远触发同一提案。
+    # 近 7 天 vs 此前（有 ts 的行）分开算，管理者看的是"在变好
+    # 还是变坏"，不是一本永远只增不减的旧账。
+    now_ts = time.time()
+    recent = [r for r in rows if float(r.get("ts") or 0) > now_ts - 7 * 86400]
+    prior = [r for r in rows
+             if 0 < float(r.get("ts") or 0) <= now_ts - 7 * 86400]
+
+    def _window(ws):
+        judged = [r for r in ws if str(r.get("verdict") or "").lower()
+                  in ("pass", "rework", "fail")]
+        n = len(judged)
+        toks = sum(int(r.get("tokens_in") or 0)
+                   + int(r.get("tokens_out") or 0) for r in ws)
+        return {"attempts": len(ws), "judged": n,
+                "success_rate": (round(sum(
+                    1 for r in judged
+                    if str(r["verdict"]).lower() == "pass") / n, 3)
+                    if n else None),
+                "tokens_per_attempt": (toks // len(ws)) if ws else None}
+
     return {
         "attempts": len(rows), "summary": summary,
         "failure_modes": failures.most_common(5),
@@ -599,6 +787,8 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
         "tokens_per_attempt": (tokens // len(rows)) if rows else None,
         "stall": stall, "topic_phases": dict(phases),
         "code": code, "weak_themes": weak,
+        "window_recent": _window(recent),
+        "window_prior": _window(prior),
     }
 
 
@@ -618,7 +808,9 @@ def _code_signals(root: Path) -> dict:
             continue
         n = text.count("\n") + 1
         total += n
-        files.append((n, str(p.relative_to(root))))
+        # 路径统一 posix：同一问题在 Windows/Linux 上必须是同一
+        # 身份，否则去重/冷却按分隔符分叉、重复提案。
+        files.append((n, p.relative_to(root).as_posix()))
         try:
             tree = ast.parse(text)
         except SyntaxError:  # noqa: swallow（语法坏文件不计复杂度，lint 会报）
@@ -632,14 +824,39 @@ def _code_signals(root: Path) -> dict:
             "largest": files[:5], "long_functions": long_funcs}
 
 
-def internal_proposals(metrics: dict) -> list[dict]:
+def internal_proposals(metrics: dict,
+                       previous: dict | None = None) -> list[dict]:
     """阈值规则产出内部提议：每条带证据数字与根因假设。
 
     指标不足（样本太少）时不硬凑——管理者的价值是看见真问题，
-    不是每轮必须交作业。
+    不是每轮必须交作业。previous 是上轮指标快照：趋势提案只在
+    "变坏"时触发，静态大文件这类恒真信号在无变化时不再重复提
+    （进化账本去重是第二道防线，这里是第一道）。
     """
     out: list[dict] = []
     n = int(metrics.get("attempts") or 0)
+    # 趋势：近窗成功率显著低于此前窗口 = 系统在退化，优先复盘
+    recent = metrics.get("window_recent") or {}
+    prior = metrics.get("window_prior") or {}
+    if (recent.get("judged", 0) >= 20 and prior.get("judged", 0) >= 20
+            and recent.get("success_rate") is not None
+            and prior.get("success_rate") is not None
+            and prior["success_rate"] - recent["success_rate"] >= 0.15):
+        out.append({
+            "problem": f"近 7 天成功率 {recent['success_rate']:.0%}，"
+                       f"较此前 {prior['success_rate']:.0%} 跌 "
+                       f"{prior['success_rate'] - recent['success_rate']:.0%}"
+                       "（系统在退化）",
+            "proposal": "复盘近窗失败模式与最近落地的自进化变更，"
+                        "必要时回滚校准阈值/提案变更",
+            "evidence": [f"window_recent={recent}",
+                         f"window_prior={prior}"],
+            "root_cause": "近期变更（自进化落地/阈值/模型供应）引入退化，"
+                          "或任务难度结构变化",
+            "expected_benefit": "止住成功率下滑",
+            "cost": "medium",
+            "risks": ["窗口样本含任务结构差异，需分 gate 核对"],
+            "theme": "reliability"})
     for fp, count in (metrics.get("failure_modes") or [])[:3]:
         if count >= 3:
             out.append({
@@ -692,7 +909,12 @@ def internal_proposals(metrics: dict) -> list[dict]:
             "theme": "context-memory"})
     code = metrics.get("code") or {}
     largest = code.get("largest") or []
-    if largest and largest[0][0] > 3000:
+    prev_largest = ((previous or {}).get("code") or {}).get("largest") or []
+    largest_unchanged = bool(
+        largest and prev_largest
+        and largest[0][1] == prev_largest[0][1]
+        and abs(int(largest[0][0]) - int(prev_largest[0][0])) < 200)
+    if largest and largest[0][0] > 3000 and not largest_unchanged:
         out.append({
             "problem": f"最大模块 {largest[0][1]} 已 {largest[0][0]} 行，"
                        f"长函数 {code.get('long_functions')} 个，"
@@ -718,6 +940,8 @@ def internal_proposals(metrics: dict) -> list[dict]:
             "expected_benefit": "提高自主线产出率",
             "cost": "medium", "risks": ["样本含历史 topic，需按时间窗复核"],
             "theme": "reliability"})
+    for r in out:
+        r.setdefault("analyzer", "deterministic")
     return [p for p in (normalize_proposal(r, origin_kind="internal",
                                            author="manager") for r in out)
             if p]

@@ -38,6 +38,7 @@ from __future__ import annotations
 import re
 
 from agent_stack.contracts import VERDICTS, DefectCategory, DefectSeverity
+from agent_stack.core import token_budget as _TB
 from functools import wraps
 
 
@@ -470,6 +471,9 @@ def normalize(v: dict, *, producer_model: str = "", auditor: str = "",
     # `producer_model` 也要写出来：`agents.checker.to_verdict` 读的就是这一格，
     # 原来这里只写 `producer_family`，于是 `Verdict.producer_model` 永远是空串——
     # 一个看着有、实际拿不到字段的契约。事后查"这次审查到底排除了谁"就查不了。
+    # 参数没给时保留裁决自带的 producer_model：重归一化一遍不能把
+    # 生产者身份抹掉（evidence/gate/now 都是这个口径，这里曾不一致）。
+    producer_model = producer_model or str(out.get("producer_model") or "")
     out["producer_model"] = producer_model
     out["producer_family"] = model_family(producer_model) if producer_model else ""
     # 没有生产者名字时 `cross_family` 必须是 False（"没验证"），不能缺席——
@@ -491,6 +495,8 @@ def normalize(v: dict, *, producer_model: str = "", auditor: str = "",
         try:
             value = float(out.get(key))
         except (TypeError, ValueError):
+            value = None
+        if value is not None and value != value:  # NaN 不是置信度
             value = None
         out[key] = max(0.0, min(1.0, value)) if value is not None else None
     uncertainties = out.get("uncertainties")
@@ -743,11 +749,12 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
           arbitration: dict | None = None,
           goal: str = "", evidence: str = "", history: list[str] | None = None,
           memory: list[str] | None = None,
-          timeout: int = 150, max_tokens: int = 8192) -> dict:
+          timeout: int = 150, max_tokens: int = _TB.JUDGE_TOKENS) -> dict:
     """跑一次闸门判定。**跨家族、按档位选裁判，失败即 infra。**
 
-    `max_tokens` 默认 8192：推理模型的 reasoning tokens 也计入该上限，
-    1200/4096 在真实闸门材料（约 6-10KB）下会被推理耗尽而返回空内容/截断 JSON。**
+    `max_tokens` 默认 JUDGE_TOKENS（8192）：推理模型的 reasoning tokens
+    也计入该上限，1200/4096 在真实闸门材料（约 6-10KB）下会被推理耗尽
+    而返回空内容/截断 JSON。discuss/judge_pair 必须同档，不许降档覆盖。**
 
     只在候选里换人（最多 2 个），不做全局轮转——闸门的裁判必须是
     "档位内、跨家族"的那几个，换成别的就等于这道闸门没设。
@@ -952,7 +959,7 @@ def feedback(v: dict) -> str:
 def discuss(material: str, *, gate: str = "execute", producer_model: str = "",
             goal: str = "", evidence: str = "", history: list[str] | None = None,
             session: str = "", log=None, respond=None, rounds: int | None = None,
-            timeout: int = 150, max_tokens: int = 1200) -> dict:
+            timeout: int = 150, max_tokens: int = _TB.JUDGE_TOKENS) -> dict:
     """跟**这一个对象**讨论 N 回合：判定 → 追问 → 它回答 → 复判。
 
     和 `judge()` 的区别不是"多问几句"，而是**三件具体的事**：

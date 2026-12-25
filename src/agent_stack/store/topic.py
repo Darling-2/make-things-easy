@@ -19,6 +19,7 @@ v2 的 `scripts/topic.py`（761 行）拥有 `ledger.json` 与 `queue/`，被 CL
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -39,7 +40,9 @@ from agent_stack.contracts import (
 )
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.contracts import serde as SERDE
 from agent_stack.ports.state import fsync_dir
+from agent_stack.runtime.paths import topics_dir as _topics_dir
 
 WORKSTREAMS_FILE = "workstreams.json"
 #: 长任务功能账本（v6.24，Anthropic harness 口径）：每个 part 的
@@ -69,6 +72,107 @@ _WS_RESERVED = ("state", "rev")
 _ROSTER_REQUIRED = ("unit_id", "unit_kind", "required_for_join",
                     "order_key", "created_seq")
 _ROSTER_KINDS = {"topic", "workstream"}
+
+#: 记录类型标记（第八批 serde 逐面迁移）：新写带 ``_record_type``，
+#: 旧格式无标记兼容读但同样过校验；坏 JSON/坏字段明确 SerdeError，
+#: 不再静默当空账（旧行为会把损坏 meta 当 legacy topic 并可能覆盖写）。
+FEATURE_RECORD = "feature.v1"
+FEATURES_RECORD = "feature_list.v1"
+TOPIC_RECORD = "topic.v1"
+WORKSTREAM_RECORD = "workstream.v1"
+WORKSTREAMS_RECORD = "workstreams.v1"
+
+
+def _dataclass_validator(cls, *, enum_fields=None, dict_fields=(),
+                         int_or_dict_fields=()):
+    """按契约字段注解生成校验器：str/int/float/bool/dict/list 字段
+    出现时类型必须对；注解为契约类（如 Topic.tag）按 dict 查。"""
+    buckets = {"str": [], "int": [], "float": [], "bool": [],
+               "dict": list(dict_fields), "list": []}
+    for f in dc_fields(cls):
+        if f.name in int_or_dict_fields:
+            continue
+        ann = str(f.type)
+        for kind in buckets:
+            if ann == kind or ann.startswith(kind + "["):
+                buckets[kind].append(f.name)
+                break
+        else:
+            buckets["dict"].append(f.name)
+    return SERDE.field_validator(
+        str_fields=buckets["str"], int_fields=buckets["int"],
+        float_fields=buckets["float"], bool_fields=buckets["bool"],
+        dict_fields=buckets["dict"], list_fields=buckets["list"],
+        int_or_dict_fields=int_or_dict_fields, enum_fields=enum_fields)
+
+
+# phase/state 值集含历史遗留值（executing/done 是旧账本真实形状，
+# set_phase 历史上接受自由字符串）：校验防形状漂移，不砖旧账。
+SERDE.register_record(TOPIC_RECORD, _dataclass_validator(
+    Topic, enum_fields={"phase": {x.value for x in TopicPhase}
+                        | {"", "executing"}}))
+SERDE.register_record(WORKSTREAM_RECORD, _dataclass_validator(
+    Workstream, int_or_dict_fields=("rounds",),
+    enum_fields={"state": {x.value for x in WorkstreamState}
+                 | {"done", "failed"}}))
+
+
+def _validate_workstreams_file(d: dict) -> None:
+    rows = d.get("workstreams", [])
+    if not isinstance(rows, list):
+        raise ValueError(f"字段 workstreams 不是 list：{rows!r}")
+    for i, row in enumerate(rows):
+        SERDE.check_record(WORKSTREAM_RECORD, row,
+                           where=f"workstreams[{i}]")
+
+
+SERDE.register_record(WORKSTREAMS_RECORD, _validate_workstreams_file)
+
+# 功能账本（第九批）：行 status 值集钉死；坏账明确报错，不再静默
+# 当空账本重建（旧行为会把已 passing 的事实整表抹掉重跑）。
+SERDE.register_record(FEATURE_RECORD, SERDE.field_validator(
+    str_fields=("id", "part", "goal", "evidence", "model", "updated_at"),
+    int_fields=("rounds",),
+    list_fields=("verify_commands", "requirement_ids"),
+    enum_fields={"status": {"passing", "failing", "blocked",
+                            "cancelled"}}))
+
+
+def _validate_features_file(d: dict) -> None:
+    SERDE.field_validator(int_fields=("version",),
+                          str_fields=("updated_at",))(d)
+    rows = d.get("features", [])
+    if not isinstance(rows, list):
+        raise ValueError(f"字段 features 不是 list：{rows!r}")
+    for i, row in enumerate(rows):
+        SERDE.check_record(FEATURE_RECORD, row, where=f"features[{i}]")
+
+
+SERDE.register_record(FEATURES_RECORD, _validate_features_file)
+
+
+class CorruptStoreError(SERDE.SerdeError, RuntimeError):
+    """账本文件存在但读不了/形状不对（fail-closed）。
+
+    与"文件不存在"严格区分：不存在可以按 default 新建；存在但坏了
+    说明账本曾经有内容，拿 default 继续等于把整份账静默抹掉。抛出时
+    原件保留不动，坏字节另存一份 ``.corrupt-<ts>-<hash>`` 隔离副本
+    （``quarantine_path``，写不进时为 None 并在消息里说明）。
+
+    双继承 ``SerdeError`` + ``RuntimeError``：整合线坏账口径是
+    SerdeError、可靠性线是 CorruptStoreError/RuntimeError，同一坏账
+    两种 ``except`` 都必须命中（批量面 list() 按 SerdeError 隔离、
+    直读面按 CorruptStoreError fail-closed），不二选一丢一面。
+    """
+
+    def __init__(self, path: Path, reason: str,
+                 quarantine_path: Path | None = None):
+        self.path = Path(path)
+        self.quarantine_path = quarantine_path
+        msg = f"账本文件损坏，拒绝按空账继续：{self.path}（{reason}）"
+        if quarantine_path is not None:
+            msg += f"；原件保留，隔离副本：{quarantine_path}"
+        super().__init__(msg)
 
 
 class StoreConflictError(RuntimeError):
@@ -155,14 +259,17 @@ def _safe(name: str) -> str:
 class TopicStore:
     def __init__(self, root: Path | str | None = None):
         self._root = Path(root) if root else None
+        #: 最近一次 list() 隔离的坏 topic（name + 原因），与 quad
+        #: corrupt_units / delivery corrupt_rows 同口径：隔离但留
+        #: 清单，不静默吞、不砖全表（第十二批历史账本模拟抓到：
+        #: 一份坏 meta 此前让 list()/open_topics()/控制台全砖）。
+        self.corrupt_topics: list[dict] = []
 
     @property
     def root(self) -> Path:
         if self._root is not None:
             return self._root
-        return Path(os.environ.get("AGENT_STACK_TOPICS")
-                    or (Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-                        / "topics"))
+        return Path(os.environ.get("AGENT_STACK_TOPICS") or _topics_dir())
 
     def dir(self, name: str) -> Path:
         return self.root / _safe(name)
@@ -183,25 +290,96 @@ class TopicStore:
         return ws
 
     # ── 原子读写 ──────────────────────────────────────────
+    @staticmethod
+    def _quarantine_copy(path: Path, raw: bytes) -> Path | None:
+        """坏账隔离副本：同内容只留一份（hash 入名，重复读不刷屏）。
+
+        原件永不动——恢复/取证靠原件，副本只是防止有人手工"修"掉
+        原件后证据消失。写不进返回 None，调用方仍 fail-closed。
+        """
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        stamp = CLOCK.now().strftime("%Y%m%d%H%M%S")
+        dest = path.with_name(f"{path.name}.corrupt-{stamp}-{digest}")
+        try:
+            if dest.exists():
+                return dest
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
+            fsync_dir(path.parent)
+            return dest
+        except OSError:
+            # 并发隔离同一坏账：对方已写好同名副本即算成功。
+            return dest if dest.exists() else None
+
+    def _read_strict(self, path: Path, default: dict) -> dict:
+        """不存在 → default 深拷贝；存在但坏 → CorruptStoreError。
+
+        坏的口径：读不了（权限/IO/是目录）、非 UTF-8、坏 JSON、
+        JSON 顶层非 dict。绝不把坏账伪装成空账——那正是 meta 一字节
+        损坏就被下一次 set_phase 整份抹掉的事故形状。
+        """
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return copy.deepcopy(default)
+        except OSError as exc:
+            raise CorruptStoreError(
+                path, f"存在但读不了：{type(exc).__name__}: {exc}") from exc
+        try:
+            d = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise CorruptStoreError(
+                path, f"JSON 解析失败：{exc}",
+                self._quarantine_copy(path, raw)) from exc
+        if not isinstance(d, dict):
+            raise CorruptStoreError(
+                path, f"顶层必须是 dict，得到 {type(d).__name__}",
+                self._quarantine_copy(path, raw))
+        return d
+
     @contextmanager
-    def _locked(self, path: Path, default: dict):
+    def _locked(self, path: Path, default: dict,
+                record_tag: str = ""):
         """读—改—写，全程 flock。**锁文件与目标文件分开**：
         锁目标文件本身会让 `os.replace` 换掉 inode，后到的进程锁住的是
         一个已经不存在的 inode——它以为自己拿到了锁，其实没有。
+
+        坏账 fail-closed（见 `_read_strict`），不进临界区改写；
+        内容没真变化就不写回——幂等早返回/只读语义操作不该 churn
+        mtime，更不该在磁盘满时把"什么都没改"变成写失败。
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         lock = path.with_suffix(path.suffix + ".lock")
         with open(lock, "a+") as fh:
             FILELOCK.lock(fh)
             try:
-                try:
-                    d = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(d, dict):
-                        d = dict(default)
-                except (OSError, ValueError):
-                    d = dict(default)
+                # 两线叠加：先 theirs 严格读（坏 JSON/非 dict/读不了
+                # 一律 CorruptStoreError + 隔离副本，不进临界区改写），
+                # 再 ours record 字段校验（坏字段/标记不符 SerdeError）；
+                # 文件不存在时 default 同样过校验（坏 default 是编程
+                # 错误，fail-closed），校验器只查出现字段不砖旧账。
+                d = self._read_strict(path, default)
+                if record_tag:
+                    SERDE.check_record(record_tag, d, where=str(path))
+                before = copy.deepcopy(d)
                 yield d
-                self._atomic(path, d)
+                # theirs：内容没真变化就不写回（幂等早返回/只读语义
+                # 不 churn mtime、不在磁盘满时把"没改"变成写失败，
+                # 缺失文件也不因无操作被创建）。ours：真变化写回前
+                # stamp 校验 + 补 _record_type（旧账触写补标记）；
+                # 无变化不补标记——标记是写路径迁移，不是读副作用。
+                if d != before:
+                    out = (SERDE.stamp_record(record_tag, d,
+                                              where=str(path))
+                           if record_tag else d)
+                    self._atomic(path, out)
             finally:
                 FILELOCK.unlock(fh)
 
@@ -219,16 +397,20 @@ class TopicStore:
             Path(tmp).unlink(missing_ok=True)
             raise
 
-    def _read(self, path: Path, default: dict) -> dict:
-        try:
-            d = json.loads(path.read_text(encoding="utf-8"))
-            return d if isinstance(d, dict) else dict(default)
-        except (OSError, ValueError):
-            return dict(default)
+    def _read(self, path: Path, default: dict,
+              record_tag: str = "") -> dict:
+        """不存在 → default；存在但坏 → CorruptStoreError（不伪装空账，
+        坏字节留隔离副本）；带 record_tag 再过字段/标记校验
+        （SerdeError）。未迁移面也走严格读——可靠性线的 fail-closed
+        覆盖全账本，不因没打标记就静默当空账。"""
+        d = self._read_strict(path, default)
+        if record_tag:
+            return SERDE.check_record(record_tag, d, where=str(path))
+        return d
 
     # ── topic ─────────────────────────────────────────────
     def load(self, name: str) -> Topic:
-        d = self._read(self.dir(name) / META_FILE, {})
+        d = self._read(self.dir(name) / META_FILE, {}, TOPIC_RECORD)
         d.setdefault("name", name)
         # **没有 phase 字段 = v2 遗留**。默认成 received 会让 v3 一上线
         # 就把 12 个历史 topic 当成新任务重跑（它们的账本/工作区是 v2 形状，
@@ -241,7 +423,7 @@ class TopicStore:
         """新建 topic。**已存在时只更新 goal 与 tag，不改 phase**——
         重跑同一 topic 不该把它打回 received。"""
         n = _safe(name)
-        with self._locked(self.dir(n) / META_FILE, {}) as d:
+        with self._locked(self.dir(n) / META_FILE, {}, TOPIC_RECORD) as d:
             if d.get("created_at"):
                 d["goal"] = goal[:12000]
                 d["tag"] = tag.to_dict()
@@ -260,7 +442,7 @@ class TopicStore:
         return self.load(n)
 
     def set_phase(self, name: str, phase: str, **extra) -> Topic:
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             leaving = str(d.get("phase")) != str(phase)
             d["phase"] = str(phase)
             d["updated_at"] = _clamp_stamp(d)
@@ -279,7 +461,7 @@ class TopicStore:
     def put_human_feedback(self, name: str, key: str, value: str) -> None:
         """原子写一条人工意见槽。读—改—写在 `_locked` 里完成：并行 Unit
         的 step 同时清槽/写槽时，先 load 再 set_phase 会把别人的删除写回来。"""
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             fb = d.get("human_feedback")
             fb = dict(fb) if isinstance(fb, dict) else {}
             fb[str(key)] = str(value)
@@ -289,7 +471,7 @@ class TopicStore:
     def drop_human_feedback(self, name: str, match) -> list[str]:
         """原子删除 human_feedback 中满足 `match(key, value)` 的槽，返回被删 key。"""
         removed: list[str] = []
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             fb = d.get("human_feedback")
             if not isinstance(fb, dict):
                 return []
@@ -310,7 +492,7 @@ class TopicStore:
         （上游好了一次，累计数还挂着 3，下一次抖动就直接暂停）。
         它同样用在 `rounds` 的停滞判定上，所以放在这里而不是 flow 层。
         """
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             rounds = d.setdefault("rounds", {})
             rounds[str(phase)] = max(0, int(value))
             d["updated_at"] = _clamp_stamp(d)
@@ -318,7 +500,7 @@ class TopicStore:
         return n
 
     def bump_round(self, name: str, phase: str) -> int:
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             rounds = d.setdefault("rounds", {})
             rounds[str(phase)] = int(rounds.get(str(phase), 0)) + 1
             d["updated_at"] = _clamp_stamp(d)
@@ -326,14 +508,14 @@ class TopicStore:
         return n
 
     def set_tag(self, name: str, tag: TopicTag) -> Topic:
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             d["tag"] = tag.to_dict()
             d["updated_at"] = _clamp_stamp(d)
         return self.load(name)
 
     def mark_started(self, name: str) -> Topic:
         """登记"这一轮真的轮到它了"。同优先级轮转按这个时间排序。"""
-        with self._locked(self.dir(name) / META_FILE, {}) as d:
+        with self._locked(self.dir(name) / META_FILE, {}, TOPIC_RECORD) as d:
             d["last_started_at"] = _clamp_stamp(d)
         return self.load(name)
 
@@ -343,10 +525,18 @@ class TopicStore:
             dirs = sorted(p for p in self.root.iterdir() if p.is_dir())
         except OSError:
             return out
+        self.corrupt_topics = []
         for p in dirs:
             if not (p / META_FILE).exists():
                 continue
-            t = self.load(p.name)
+            try:
+                t = self.load(p.name)
+            except (SERDE.SerdeError, OSError) as exc:
+                # 单个坏账隔离进清单，其余 topic 照常列出；load(name)
+                # 直读仍 fail-closed 报错，隔离只在批量扫描面。
+                self.corrupt_topics.append(
+                    {"name": p.name, "why": str(exc)})
+                continue
             if phase and t.phase != phase:
                 continue
             out.append(t)
@@ -408,40 +598,54 @@ class TopicStore:
 
     # ── 工作流 ────────────────────────────────────────────
     def load_workstreams(self, name: str) -> list[Workstream]:
-        d = self._read(self.dir(name) / WORKSTREAMS_FILE, {})
-        rows = d.get("workstreams") if isinstance(d.get("workstreams"), list) else []
-        return [Workstream.from_dict(x) for x in rows if isinstance(x, dict)]
+        # 坏行明确报错（check_record 在 _read 内逐行校验），
+        # 不再 isinstance 过滤静默丢行。
+        d = self._read(self.dir(name) / WORKSTREAMS_FILE, {},
+                       WORKSTREAMS_RECORD)
+        return [Workstream.from_dict(x)
+                for x in d.get("workstreams") or []]
 
     def save_workstreams(self, name: str, ws: list[Workstream]) -> None:
         with self._locked(self.dir(name) / WORKSTREAMS_FILE,
-                          {"version": 1, "workstreams": []}) as d:
+                          {"version": 1, "workstreams": []},
+                          WORKSTREAMS_RECORD) as d:
             d["version"] = 1
-            d["workstreams"] = [x.to_dict() for x in ws]
+            d["workstreams"] = [SERDE.stamp_record(WORKSTREAM_RECORD,
+                                                   x.to_dict())
+                                for x in ws]
             d["updated_at"] = now()
 
     # ── 功能账本（v6.24）────────────────────────────────────
     def load_feature_list(self, name: str) -> dict:
-        """读 feature-list.json；坏文件/不存在返回空账本，不抛。"""
-        d = self._read(self.dir(name) / FEATURES_FILE, {})
-        if not isinstance(d, dict) or not isinstance(d.get("features"), list):
-            return {"version": 1, "features": []}
+        """读 feature-list.json；不存在返回空账本，坏文件 fail-closed
+        报错（坏 JSON/非 dict CorruptStoreError + 隔离副本，坏字段/
+        features 非 list/行 status 非法 SerdeError）——不再静默当空账，
+        那会让下一次整表替换抹掉已 passing 的事实。缺 version/features
+        键的旧账补默认兼容读。"""
+        d = self._read(self.dir(name) / FEATURES_FILE,
+                       {"version": 1, "features": []}, FEATURES_RECORD)
+        d.setdefault("version", 1)
+        d.setdefault("features", [])
         return d
 
     def save_feature_list(self, name: str, data: dict) -> None:
         """整表替换功能账本（调用方已把状态同步成事实）。"""
         with self._locked(self.dir(name) / FEATURES_FILE,
-                          {"version": 1, "features": []}) as d:
+                          {"version": 1, "features": []},
+                          FEATURES_RECORD) as d:
             d.clear()
             d.update(data if isinstance(data, dict) else {})
             d["version"] = 1
-            d.setdefault("features", [])
+            d["features"] = [SERDE.stamp_record(FEATURE_RECORD, row)
+                             for row in d.get("features") or []]
             d["updated_at"] = now()
 
     def update_workstream(self, name: str, ws_id: str, **fields) -> Workstream | None:
         """按 id 更新一个工作流。不存在返回 None（不静默创建）。"""
         out: Workstream | None = None
         with self._locked(self.dir(name) / WORKSTREAMS_FILE,
-                          {"version": 1, "workstreams": []}) as d:
+                          {"version": 1, "workstreams": []},
+                          WORKSTREAMS_RECORD) as d:
             rows = d.setdefault("workstreams", [])
             for i, row in enumerate(rows):
                 if str(row.get("id") or "") != str(ws_id):
@@ -496,7 +700,7 @@ class TopicStore:
         meta_path = self.dir(name) / META_FILE
         if not meta_path.exists():
             raise KeyError(f"topic 不存在：{name}（meta.json 缺失，拒绝凭空转移）")
-        with self._locked(meta_path, {}) as d:
+        with self._locked(meta_path, {}, TOPIC_RECORD) as d:
             # 缺 phase 字段 = v2 遗留（与 load():171-173 同一条纪律）。
             cur = str(d.get("phase") or "").strip() or TopicPhase.LEGACY.value
             if cur != str(expected_phase):
@@ -526,7 +730,8 @@ class TopicStore:
                                    _WS_RESERVED)
         out: Workstream | None = None
         with self._locked(self.dir(topic) / WORKSTREAMS_FILE,
-                          {"version": 1, "workstreams": []}) as d:
+                          {"version": 1, "workstreams": []},
+                          WORKSTREAMS_RECORD) as d:
             rows = d.setdefault("workstreams", [])
             for i, row in enumerate(rows):
                 if str(row.get("id") or "") != str(ws_id):
@@ -562,7 +767,7 @@ class TopicStore:
         meta_path = self.dir(name) / META_FILE
         if not meta_path.exists():
             raise KeyError(f"topic 不存在：{name}（meta.json 缺失，拒绝凭空入册）")
-        with self._locked(meta_path, {}) as d:
+        with self._locked(meta_path, {}, TOPIC_RECORD) as d:
             roster = d.setdefault("roster", [])
             for row in roster:
                 if isinstance(row, dict) and str(row.get("unit_id") or "") \
@@ -599,7 +804,7 @@ class TopicStore:
         meta_path = self.dir(name) / META_FILE
         if not meta_path.exists():
             raise KeyError(f"topic 不存在：{name}")
-        with self._locked(meta_path, {}) as d:
+        with self._locked(meta_path, {}, TOPIC_RECORD) as d:
             roster = d.get("roster")
             if not isinstance(roster, list):
                 raise KeyError(
@@ -717,6 +922,7 @@ def resolve_topic_name(store: "TopicStore", goal: str, name: str = "") -> str:
     raise ValueError(f"目标名 {base!r} 撞名且无法分配唯一后缀，请显式指定 name")
 
 
-__all__ = ["TopicStore", "StoreConflictError", "tag_for", "slug",
+__all__ = ["TopicStore", "StoreConflictError", "CorruptStoreError",
+           "tag_for", "slug",
            "goal_key", "resolve_topic_name", "now",
            "WORKSTREAMS_FILE", "META_FILE"]

@@ -67,7 +67,7 @@ def _safe_text(value: object, limit: int = 700) -> str:
 
 def _architecture_outline() -> list[str]:
     sections = []
-    for rel in ("docs/ARCHITECTURE-V4.md", "docs/系统运行手册-当前实现与验收状态.md"):
+    for rel in ("docs/ARCHITECTURE_ZH.md", "docs/系统运行手册-当前实现与验收状态.md"):
         path = STACK / rel
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -178,8 +178,12 @@ def snapshot() -> dict:
     from agent_stack.ops import engine as EN
     flow_unit = EN.ENGINE_UNITS.get(EN.DEFAULT_ENGINE, "")
     try:
-        git_head = EN._sh(["git", "-C", str(STACK), "rev-parse", "--short", "HEAD"])[1]
-        dirty = EN._sh(["git", "-C", str(STACK), "status", "--short"])[1]
+        # 只读 git 也走 gitcmd 硬化（status 能触发 fsmonitor）；
+        # 危险配置被拒抛 GitConfigDanger，落下面 except 记 unknown/-1。
+        from agent_stack.ports import gitcmd as GITCMD
+        git_head = GITCMD.run(["rev-parse", "--short", "HEAD"],
+                              cwd=STACK, timeout=10).all
+        dirty = GITCMD.run(["status", "--short"], cwd=STACK, timeout=10).all
         dirty_count = len([line for line in dirty.splitlines() if line.strip()])
     except Exception:
         git_head, dirty_count = "unknown", -1

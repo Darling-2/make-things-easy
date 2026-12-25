@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.runtime.paths import home as _paths_home
 
 #: 引擎名 → 单元名。加一个引擎 = 加一条表项；下游一律从这里取名字。
 ENGINE_UNITS = {"flow": "agent-flow.service"}
@@ -129,7 +130,7 @@ def home() -> Path:
     测试靠 `AGENT_STACK_HOME` 指到临时目录；模块级常量会让"导入之后再设
     环境变量"这条路失效，而聚合器正是先 import 再跑的。
     """
-    return Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+    return _paths_home()  # 唯一推导在 runtime.paths，勿再手写 env 兜底
 
 
 def lease_path() -> Path:
@@ -393,9 +394,12 @@ def script_of(unit: str, run=_sh) -> Path:
     return Path()
 
 
-#: 仓库根：`src/agent_stack/ops/engine.py` 往上三层。入口脚本在这个根里面时，
-#: 这个服务的代码**不只**是那个入口脚本。
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+def _repo_root() -> Path:
+    """仓库根走 runtime.paths 唯一推导（手写 parents[3] 不认
+    AGENT_STACK_ROOT、安装布局下指向 site-packages 上层）。入口脚本
+    在这个根里面时，这个服务的代码**不只**是那个入口脚本。"""
+    from agent_stack.runtime.paths import stack_root
+    return stack_root()
 
 #: 会被这些服务 import 进去的目录。`tests` 不在里面（改了测试不需要重启任何
 #: 服务），`__pycache__` / `.localtest` 在 `repo_sources()` 里显式排除。
@@ -406,7 +410,7 @@ def _rel(p: Path, root: Path | None = None) -> str:
     """报告里给相对路径（`src/agent_stack/ops/engine.py`），仓库外的文件退回文件名。
     一行终端输出里，绝对路径读成"哪个文件"的成本比相对路径高，而两者指同一个东西。"""
     try:
-        return str(Path(p).relative_to(Path(root) if root else _REPO_ROOT))
+        return str(Path(p).relative_to(Path(root) if root else _repo_root()))
     except (ValueError, OSError):
         return p.name
 
@@ -427,7 +431,7 @@ def repo_sources(root: Path | None = None) -> list[Path]:
     只要 `.py`：`roles/*.md`、文档、配置改了都不需要重启谁；连 `.pyc` 一起算
     会让每次运行都报陈旧（解释器自己就会写它）。
     """
-    root = Path(root) if root else _REPO_ROOT
+    root = Path(root) if root else _repo_root()
     out: list[Path] = []
     for d in _SOURCE_DIRS:
         base = root / d
@@ -648,7 +652,7 @@ def unit_sources(unit: str, script: Path,
       · 判不了的单元（入口在仓库外且不在 `LOADED_UNITS`）由调用方给空集，
         这里不猜。
     """
-    root = Path(root) if root else _REPO_ROOT
+    root = Path(root) if root else _repo_root()
     base = root
     try:
         base = root.resolve()
@@ -801,7 +805,7 @@ def running_stale(unit: str, run=_sh, proc: Path | None = None,
     # `sources=None` 才自动扫：单测传 `[]` 就退回"只看入口脚本"的老语义，
     # 两种语义在同一次调用里各测各的，不靠临时目录碰巧没有 src/。
     if sources is None:
-        root_ = Path(root) if root else _REPO_ROOT
+        root_ = Path(root) if root else _repo_root()
         sources = (unit_sources(unit, script, root_)
                    if _loads_repo(unit, script, root_) else [])
     for p in sources or []:

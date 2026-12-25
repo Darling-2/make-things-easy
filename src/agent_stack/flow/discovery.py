@@ -48,6 +48,7 @@ from agent_stack.flow import intake
 from agent_stack.flow.review_loop import LoopResult, record, review_loop
 from agent_stack.runtime import shutdown as SHUTDOWN
 # life 根推导的唯一出处（原三份逐字重复的 _life/_life_dir 之一，2026-11-15 收编）。
+from agent_stack.runtime.paths import hermes_dir as _hermes_dir
 from agent_stack.runtime.paths import life_dir as _life_dir
 from agent_stack.store.topic import TopicStore
 
@@ -568,7 +569,7 @@ def personal_seed(*, log=None) -> str:
     做，推进与否由主人定。
     """
     facts: list[str] = []
-    soul = Path.home() / ".hermes" / "SOUL.md"
+    soul = _hermes_dir() / "SOUL.md"
     try:
         # 分段优选（2026-11-14）：项目/身份/目标段优先，密钥/安全规则段
         # 排除——实测 SOUL.md 前段全是机器凭证纪律，直接取前 N 行会把

@@ -783,7 +783,8 @@ PYEOF
   python3 - "$STACK/scripts/agent-bridge.py" <<'PYEOF'
 import sys, pathlib, yaml
 bridge = pathlib.Path(sys.argv[1])
-cfg = yaml.safe_load((pathlib.Path.home()/".hermes"/"config.yaml").read_text()) or {}
+_hp = pathlib.Path.home()/".hermes"/"config.yaml"
+cfg = (yaml.safe_load(_hp.read_text()) or {}) if _hp.exists() else {}
 bad = []
 
 k = cfg.get("kanban") or {}

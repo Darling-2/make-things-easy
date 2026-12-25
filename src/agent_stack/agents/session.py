@@ -197,6 +197,78 @@ def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
         log(f"  ! 转录写入失败（{type(exc).__name__}: {exc}）")
 
 
+# ── guardrails 接线（swarm 复用第二批）────────────────────────────
+# 默认政策：output 密钥泄漏护栏**开**（确定性、低误报，tripwire 即
+# 本轮判失败且输出脱敏后才落转录/回调用方）；input 注入预筛**只记录
+# 不阻断**（启发式预筛，误杀正常任务的代价高于漏报，见
+# agents/guardrails.py 定位）。环境变量 AGENT_STACK_GUARDRAILS 可调：
+#   off            全部关（行为与接线前一致）
+#   output         只开 output 护栏
+#   input          只开 input 预筛记录
+#   output,input   两者都开（默认）
+# 写了不认识的词：日志警告并按默认处理——配置笔误不能悄悄关掉护栏。
+# 覆盖两条路径：外部驱动（_run_via_driver）与 CLI/Hermes（_run_inner
+# 在完整输出组装后、落转录/回调用方之前的收口点判定；CLI 无流式
+# 分段，_execute 返回的即完整输出）。input 预筛两条路径同口径：
+# prompt 定稿后、执行前只记录命中（日志 + 转录 meta），永不阻断。
+def _guardrail_modes(log: Callable[[str], None]) -> set[str]:
+    raw = os.environ.get("AGENT_STACK_GUARDRAILS", "").strip().lower()
+    if not raw:
+        return {"output", "input"}
+    if raw == "off":
+        return set()
+    modes = {s.strip() for s in raw.split(",") if s.strip()}
+    unknown = modes - {"output", "input"}
+    if unknown:
+        log(f"  ! AGENT_STACK_GUARDRAILS 不认识 {sorted(unknown)}，"
+            "按默认（output+input）处理")
+        return {"output", "input"}
+    return modes
+
+
+def _input_prescreen(prompt: str, log: Callable[[str], None]) -> list[str]:
+    """input 注入预筛：只记录命中理由，永不阻断。返回理由列表。"""
+    from agent_stack.agents import guardrails as G
+    verdict = G.run_guardrails(
+        [G.prompt_injection_guardrail()],
+        G.GuardrailContext(kind=G.INPUT, text=prompt))
+    reasons = verdict.reasons()
+    for r in reasons:
+        log(f"  ! input 预筛命中（只记录不阻断）: {r}")
+    return reasons
+
+
+def _output_guardrail(out: str) -> list[str]:
+    """output 密钥泄漏护栏：返回 tripwire 理由列表，空 = 放行。"""
+    from agent_stack.agents import guardrails as G
+    verdict = G.run_guardrails(
+        [G.secret_leak_guardrail()],
+        G.GuardrailContext(kind=G.OUTPUT, text=out))
+    return verdict.reasons()
+
+
+def _apply_output_guardrail(rc: int, out: str, error: str, *, role: str,
+                            modes: set[str],
+                            log: Callable[[str], None],
+                            ) -> tuple[int, str, str, list[str]]:
+    """两条路径共用的 output 护栏判定（口径单一事实源）。
+
+    tripwire 时本轮判失败（原 rc=0 改 1，非零/负值保留）、输出脱敏、
+    error 追加理由（不回显密钥）；干净输出或护栏关时逐字节不变。
+    返回 `(rc, out, error, hits)`，hits 供调用方写 note/meta 留痕。
+    """
+    hits = _output_guardrail(out) if "output" in modes else []
+    if not hits:
+        return rc, out, error, hits
+    from agent_stack.ports.obslog import redact
+    out = redact(out or "")
+    rc = rc or 1
+    error = (f"{error}；" if error else "") + \
+        "output 护栏 tripwire: " + "；".join(hits)
+    log(f"  ! {role} output 护栏 tripwire，本轮判失败: {hits}")
+    return rc, out, error, hits
+
+
 def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                     timeout: int, difficulty: str, session, store,
                     model: str, log: Callable[[str], None], fresh: bool,
@@ -223,6 +295,8 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     req = RunRequest(role=role, prompt=prompt, cwd=cwd, timeout=timeout,
                      model=model, resume=resume_id, topic=topic_k, key=skey,
                      difficulty=difficulty, toolsets=toolsets or "")
+    modes = _guardrail_modes(log)
+    input_hits = _input_prescreen(prompt, log) if "input" in modes else []
     try:
         res = driver.run(req)
     except Exception as exc:  # noqa: BLE001
@@ -238,6 +312,17 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
         return SessionResult(rc=1, error=error, elapsed=elapsed)
 
     elapsed = float(res.elapsed or round(time.time() - started, 1))
+    # output 护栏在落转录/回调用方**之前**判：tripwire 时本轮判失败，
+    # 输出与对话先脱敏再往下走，密钥原文不进转录、不回上层。
+    rc, out, error, guard_hits = _apply_output_guardrail(
+        res.rc, res.out, res.error, role=role, modes=modes, log=log)
+    conversation = res.conversation
+    if guard_hits:
+        from agent_stack.ports.obslog import redact
+        conversation = [
+            {**item, "content": redact(str(item.get("content") or ""))}
+            if isinstance(item, dict) else item
+            for item in (conversation or [])]
     sid = str(res.session_id or "")
     if sid and session:
         try:
@@ -248,15 +333,23 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
         except Exception as exc:  # noqa: BLE001
             log(f"  ! 会话槽记录失败（{type(exc).__name__}: {exc}）")
     note = "stopped" if res.stopped else ("handoff" if fresh else "")
+    if guard_hits:
+        note = (note + ";" if note else "") + "guardrail-tripwire"
+    guard_meta = {}
+    if guard_hits:
+        guard_meta["guardrail_tripped"] = guard_hits
+    if input_hits:
+        guard_meta["input_prescreen"] = input_hits
     _transcribe(root=(getattr(store, "root", None) or topics_root()),
                 role=role, driver=driver.name, topic=topic_k, key=skey,
-                prompt=prompt, out=res.out, rc=res.rc,
+                prompt=prompt, out=out, rc=rc,
                 model=res.model or model, session_id=sid,
                 input_tokens=res.input_tokens,
                 output_tokens=res.output_tokens, elapsed=elapsed,
-                error=res.error, note=note, files=res.files, cwd=cwd,
-                conversation=res.conversation,
-                meta={**res.meta, **shell_meta, "sandbox": "external"},
+                error=error, note=note, files=res.files, cwd=cwd,
+                conversation=conversation,
+                meta={**res.meta, **shell_meta, **guard_meta,
+                      "sandbox": "external"},
                 log=log)
     if USAGE_SINK is not None:
         try:
@@ -264,14 +357,14 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                        tout=int(res.output_tokens), model=str(res.model or model))
         except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路）
             pass
-    log(f"  ← {role}（{label}）结束 rc={res.rc}"
-        f"（{elapsed}s，输出 {len(res.out or '')} 字）")
-    return SessionResult(rc=res.rc, out=res.out, model=res.model or model,
+    log(f"  ← {role}（{label}）结束 rc={rc}"
+        f"（{elapsed}s，输出 {len(out or '')} 字）")
+    return SessionResult(rc=rc, out=out, model=res.model or model,
                          session_id=sid,
                          resumed=bool(resume_id and sid and sid == resume_id),
                          input_tokens=res.input_tokens,
                          output_tokens=res.output_tokens, elapsed=elapsed,
-                         error=res.error, stopped=res.stopped)
+                         error=error, stopped=res.stopped)
 
 
 # ── 会话存储 / 用量计量 ─────────────────────────────────────
@@ -384,7 +477,12 @@ def run(role: str, prompt: str, cwd: Path | str, *,
     external = False
     try:
         from agent_stack.agents import shell as SHELL
-        external = SHELL.resolve(role, agent=agent).external
+        _decision = SHELL.resolve(role, agent=agent)
+        _manifest = (_decision.meta or {}).get("manifest") or {}
+        # 非 Hermes 本机 CLI 自带模型供给：不经过本机模型层租约，
+        # 与外部驱动同口径（隔离仍由本机沙箱负责，见 _run_inner）。
+        external = _decision.external or bool(
+            _manifest.get("argv_template") and not _manifest.get("native"))
     except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _run_inner fail-closed 报出，这里只决定要不要模型层）
         external = True
     if _llm is None and not external:
@@ -415,7 +513,9 @@ def run(role: str, prompt: str, cwd: Path | str, *,
     finally:
         if managed:
             try:
-                CAP.release_session_slot()
+                # 带 token 释放：只删本会话的跨进程租约，重复/错 token
+                # 不会扣掉别的进程的槽（租约 TTL 是最终兜底）。
+                CAP.release_session_slot(held)
             except Exception:  # noqa: BLE001  # noqa: swallow（释放失败最多少一个槽）
                 pass
 
@@ -511,6 +611,13 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             sandbox=sandbox, toolsets=toolsets or "",
             shell_meta=decision.meta)
     shell_meta = decision.meta
+    _manifest = shell_meta.get("manifest") or {}
+    _manifest_local = bool(_manifest.get("argv_template")
+                           and not _manifest.get("native"))
+    if _manifest_local:
+        log(f"  · {role} 本机 CLI agent：{_manifest.get('name', '')}"
+            f"（模板来源 {_manifest.get('template_source', '')}，"
+            "模型供给归该 agent 自身，不占本机模型租约）")
 
     # CLI agent 的 MCP 工具清单：声明了启用的 MCP server 才注入
     # （发现结果进程内缓存 5 分钟）；调用走 `agent-stack mcp call`
@@ -527,6 +634,14 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 full = f"{full}\n\n{_block}"
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
         log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
+
+    # input 注入预筛（CLI/Hermes 路径，与外部驱动同口径）：prompt 已
+    # 定稿（含角色身份与 MCP 清单）、执行前只记录命中，永不阻断；
+    # 命中进转录 meta 留痕。modes 在此算一次，下方 output 护栏收口
+    # 复用同一份，配置笔误警告只打一次。
+    guard_modes = _guardrail_modes(log)
+    input_hits = _input_prescreen(full, log) \
+        if "input" in guard_modes else []
 
     # ② 沙箱策略：Linux 默认 fail-closed；无 bwrap 的平台按配置显式降级。
     sandbox_note = ""
@@ -556,7 +671,11 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     # 模型并互相覆盖 hold——多项目并行时这是"每模型并发=1"失效的直接原因。
     _slot = inst or (f"{topic_k}:{skey}" if session else uuid.uuid4().hex[:8])
     hold_key = f"{role}#{os.getpid()}#{_slot}"
-    if model:
+    if _manifest_local:
+        # 本机 CLI agent 自带供给：显式 model 透传给模板 {model}，
+        # 没给就用 agent 自己的默认，不领本机租约、不查 Hermes provider。
+        model = model or str(_manifest.get("model") or "")
+    elif model:
         _, provs = _get_llm()
         try:
             hp = provs.hermes_provider_of(model) if provs else ""
@@ -615,6 +734,13 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         # 自定义 argv 模板（docs/RUNTIME-ADAPTER.md）；缺省/坏档逐字节
         # 等价下面的 hermes 出厂路径。
         from agent_stack.core import execution as _exec
+        if _manifest_local:
+            return _exec.render_template(
+                list(_manifest.get("argv_template") or []),
+                profile=_execution_profile(), tools=tool_str,
+                prompt=(prompt if use_resume else full),
+                model=use_model, provider=use_provider,
+                resume=use_resume)
         custom = _exec.custom_argv(profile=_execution_profile(), tools=tool_str,
                                    prompt=(prompt if use_resume else full),
                                    model=use_model, provider=use_provider,
@@ -639,13 +765,20 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     env = {**os.environ, "PYTHONUNBUFFERED": "1",
            "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
     provider_env: dict[str, str] = {}
-    try:
-        _, provs = _get_llm()
-        if provs:
-            provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
-            env.update(provider_env)
-    except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
-        pass
+    if _manifest_local:
+        # manifest 声明的 env 才注入；Hermes provider 环境与该 agent
+        # 无关，不往里塞（密钥面最小化）。
+        for k, v in (_manifest.get("env") or {}).items():
+            env[str(k)] = str(v)
+            provider_env[str(k)] = str(v)
+    else:
+        try:
+            _, provs = _get_llm()
+            if provs:
+                provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
+                env.update(provider_env)
+        except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
+            pass
 
     runner_env = env
     if sandbox:
@@ -661,7 +794,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     runner = _get_runner()
-    llm, _ = _get_llm()
+    llm, _ = (None, None) if _manifest_local else _get_llm()
 
     # 心跳：会话在跑就续租。不续的话租约 2 分钟被回收，另一个 agent 会拿到
     # 同一个模型——那正是"并发用不同模型"要避免的。反过来会话停了这个线程
@@ -689,7 +822,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                         f"{type(exc).__name__}: {exc}")
 
     hb = threading.Thread(target=_heartbeat, daemon=True)
-    if model and not _is_injected():
+    if model and llm is not None and not _is_injected():
         hb.start()
 
     # 清掉本线程上一轮会话的峰值样本：非 Linux 的本地执行器把采样回填在
@@ -705,7 +838,12 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
 
     def _execute(argv: list[str], limit: int, since: float, sid: str) -> tuple[int, str]:
         if sandbox:
-            argv, note = SANDBOX.wrap_quad(argv, cwd, profile=_execution_profile())
+            # runner_env 已白名单化（含 provider_env）；显式声明给
+            # 沙箱，bwrap --clearenv 后只带这些 + 安全白名单，宿主
+            # 其它密钥不进会话。降级/裸跑时 runner 仍用同一份 env。
+            argv, note = SANDBOX.wrap_quad(
+                argv, cwd, profile=_execution_profile(), env=runner_env,
+                pydeps_key=topic_k)
             log(f"  · {role} 会话隔离：{note}")
         return runner(argv, cwd, runner_env, limit, since, sid)
 
@@ -736,7 +874,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         garbage = bool(rc == 0 and _looks_like_garbage(out))
         if garbage:
             log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
-        if (model and not killed_by_us
+        if (model and llm is not None and not killed_by_us
                 and ((rc != 0 and _looks_like_upstream(out)) or garbage)
                 and (_llm is not None or not _is_injected())):
             fam = ""
@@ -802,7 +940,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
             rc, out = _execute(_build("", model, hp), timeout, t_start, "")
             resume_id, resumed = "", False
-        if rc != 0 and model and not killed_by_us:
+        if rc != 0 and model and llm is not None and not killed_by_us:
             try:
                 llm.report_failure(model, "gateway", out[:200])
             except Exception:  # noqa: swallow（失败上报尽力而为，不能盖住真正的会话结果）
@@ -812,6 +950,8 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         if session or sandbox:
             deadline = time.monotonic() + 2.0 if sandbox else 0.0
             while True:
+                if _manifest_local:
+                    break  # 无 Hermes state.db：只认输出正则，不查账本
                 sid = (resume_id if sandbox and resumed and session_exists(resume_id)
                        else latest_session_id(t_start, str(cwd)))
                 if sid or time.monotonic() >= deadline:
@@ -821,11 +961,18 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 # 没有 Hermes state.db 的执行引擎（claude/codex/自研 runner）
                 # 可以把会话 id 打在输出里；配置正则就抓一次，抓不到不伪造。
                 from agent_stack.core import execution as _exec
-                sid = _exec.session_id_from_output(out)
-            if sandbox and not sid:
+                sid = _exec.session_id_from_output(
+                    out, str(_manifest.get("session_id_regex") or ""))
+            if sandbox and not sid and not _manifest_local:
                 detail = (out or "").strip()[-300:]
                 error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
                          + (f"：{detail}" if detail else ""))
+                # 早退点同样带输出尾巴回调用方，过同一道 output 护栏。
+                _, error, _guard_error, _hits = _apply_output_guardrail(
+                    1, error, "", role=role,
+                    modes=guard_modes, log=log)
+                if _hits:
+                    error = f"{error}；{_guard_error}"
                 log(f"  ! {error}")
                 return SessionResult(rc=1, out=error, model=model,
                                      resumed=resumed, elapsed=round(time.time() - t_start, 1),
@@ -844,24 +991,44 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
                 pass
         elapsed = round(time.time() - t_start, 1)
+        # output 护栏收口点：换模型/续会话重跑都已结束、完整输出已
+        # 组装，在落转录/回调用方之前判定（与外部驱动路径同口径）。
+        rc, out, guard_error, guard_hits = _apply_output_guardrail(
+            int(rc), out or "", "", role=role,
+            modes=guard_modes, log=log)
         # 会话结束后先把这一轮写进系统自己的转录账本：Hermes 的 state.db
         # 之外也必须留住"谁、用什么模型、看了什么、说了什么、产出了什么"。
+        note = "stopped" if killed_by_us else \
+            ("sandbox-off" if sandbox_note == "off" else "")
+        if guard_hits:
+            note = (note + ";" if note else "") + "guardrail-tripwire"
+        guard_meta = {}
+        if guard_hits:
+            guard_meta["guardrail_tripped"] = guard_hits
+        if input_hits:
+            guard_meta["input_prescreen"] = input_hits
         _transcribe(
             root=(getattr(store, "root", None) or topics_root()),
             role=role, driver="cli", topic=topic_k, key=skey,
             prompt=full, out=(out or ""), rc=int(rc), model=model,
             session_id=sid, input_tokens=tin, output_tokens=tout,
             elapsed=elapsed,
-            error=("" if int(rc) == 0 else str(out or "")[:400]),
-            note=("stopped" if killed_by_us else
-                  ("sandbox-off" if sandbox_note == "off" else "")),
-            cwd=cwd, meta={**shell_meta,
+            error=(guard_error if guard_hits else
+                   ("" if int(rc) == 0 else str(out or "")[:400])),
+            note=(note or ("stopped" if killed_by_us else
+                  ("sandbox-off" if sandbox_note == "off" else ""))),
+            cwd=cwd, meta={**{k: v for k, v in shell_meta.items()
+                              if k != "manifest"},
+                           "manifest": {k: v for k, v in
+                                        (shell_meta.get("manifest")
+                                         or {}).items() if k != "env"},
+                           **guard_meta,
                            "sandbox": sandbox_note or "off",
                            "resumed": resumed}, log=log)
         return SessionResult(rc=rc, out=out, model=model, session_id=sid,
                              resumed=resumed, input_tokens=tin,
                              output_tokens=tout, stopped=killed_by_us,
-                             elapsed=elapsed)
+                             elapsed=elapsed, error=guard_error)
     except Exception as exc:
         return SessionResult(rc=1, out=f"{type(exc).__name__}: {exc}",
                              model=model, session_id=resume_id,
@@ -901,15 +1068,16 @@ _PROFILE_CACHE: str | None = None
 def _execution_profile() -> str:
     """栈的会话固定跑在哪个 hermes profile（适配契约的单一事实源）。
 
-    读 `config/hermes-profiles.json`（execution_profile / role_overrides），
+    读 `config/hermes-profiles.json`（本机文件，不入库，样例
+    `config/hermes-profiles.example.json`；execution_profile），
     读不到退回出厂契约 "worker"——**热路径，读一次缓存**。hermes 的 profile
     决定工具集/MCP/会话库，模型由调用方逐次 `-m` 指定，与 profile 无关。
     """
     global _PROFILE_CACHE
     if _PROFILE_CACHE is None:
         try:
-            from pathlib import Path
-            cfg = Path(__file__).resolve().parents[3] / "config" / "hermes-profiles.json"
+            from agent_stack.runtime.paths import config_file
+            cfg = config_file("hermes-profiles.json")
             import json as _json
             d = _json.loads(cfg.read_text(encoding="utf-8"))
             _PROFILE_CACHE = str(d.get("execution_profile") or "worker")

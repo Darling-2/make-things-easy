@@ -730,7 +730,7 @@ check("只改包壳的那次部署也会被判陈旧（而不是'入口没动 �
 
 # 真仓库的三条不变量：收窄**确实发生**、bridge 那种独立脚本**确实不在**、
 # 而 v3 正文与外部工具的入口文件**一个都不许漏**。
-_r = EN._REPO_ROOT
+_r = EN._repo_root()
 _real = _rels(_r, EN.unit_sources("agent-flow.service", _r / "scripts" / "flow.py", _r))
 _all = _rels(_r, EN.repo_sources(_r))
 _src = {x for x in _all if x.startswith("src/")}

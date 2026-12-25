@@ -38,7 +38,7 @@ import shutil
 import sys
 from pathlib import Path
 
-HOME = Path.home()
+HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 HERMES = HOME / ".hermes"
 MAIN = HERMES / "config.yaml"
 PROFILE_DIR = HERMES / "profiles"

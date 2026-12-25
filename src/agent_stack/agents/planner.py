@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 
 from agent_stack.contracts import AgentRole, Workstream
 from agent_stack.agents.base import Agent, AgentTask, common_rules
+from agent_stack.core import token_budget as _TB
+from agent_stack.core.jsonx import find_json_object
 from agent_stack.runtime.paths import stack_root
 
 # 可被派活的角色。**不含 checker / manager / handoff**：
@@ -275,21 +277,10 @@ class PlanResult:
         return self.rc == 0 and bool(self.workstreams)
 
 
-def extract_json(text: str) -> str:
-    """从模型输出里取 JSON 对象。取第一个 `{` 到最后一个 `}`。
-
-    不做容错修复：修坏的 JSON 比没有更糟——它会让下游拿着半份计划开工，
-    而"计划不完整"这个事实被掩盖了。
-    """
-    s = (text or "").strip()
-    if not s:
-        return ""
-    # 去掉 ```json 围栏
-    m = re.search(r"```(?:json)?\s*(.+?)```", s, re.S)
-    if m:
-        s = m.group(1).strip()
-    i, j = s.find("{"), s.rfind("}")
-    return s[i:j + 1] if 0 <= i < j else ""
+# JSON 抽取只有一份实现：core.jsonx.find_json_object（括号配平 + 跳过
+# 字符串字面量）。这里曾经有一份"第一个 { 到最后一个 }"的粗版：尾随第二个
+# 对象或正文里的 } 都会被吞进来让 json.loads 整体失败。不做容错修复的
+# 口径不变——find_json_object 只截取不修复，坏 JSON 仍在调用方报错。
 
 
 def parse_plan(raw: str, *, topic: str = "",
@@ -300,7 +291,7 @@ def parse_plan(raw: str, *, topic: str = "",
     `gateways/model.complete_json`，拿到的已经是 dict，绕回文本再解析一次
     是白折腾。两条路共用同一份归一，才是重点。
     """
-    body = extract_json(raw)
+    body = find_json_object(raw)
     if not body:
         return PlanResult(rc=1, raw=raw, note="输出里没有 JSON 对象")
     try:
@@ -433,12 +424,11 @@ def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
     )
 
 
-#: 一份计划的 JSON 有多长。`complete_json` 默认 1500，那是给"一个判断"用的；
-#: 20 个部分 × 每部分约 200 token 会**被截断**，而截断的 JSON 解析不出来，
-#: 表现为"模型没给出 JSON"——把额度问题误判成能力问题。v6.23 每个部分
-#: 多了方案五要素、顶层多了 stack 声明，预算相应上调（截断的代价是整份
-#: 计划作废 + 一次重试，比多给 2k token 贵得多）。
-PLAN_MAX_TOKENS = 7200
+#: 一份计划的 JSON 有多长。20 个部分 × 每部分约 200 token，加上推理
+#: 模型的 reasoning 也计入 max_tokens——7200 是非推理口径的旧值，会被
+#: reasoning 烧完而截断，表现为"模型没给出 JSON"（额度问题误判成能力
+#: 问题）。与 quad 规划同一档，数值收口在 core.token_budget。
+PLAN_MAX_TOKENS = _TB.PLAN_TOKENS
 
 #: 工作区清单的行数上限。再多对拆分没有信息量，只是在烧上下文。
 _LISTING_LIMIT = 200
@@ -587,5 +577,4 @@ class Planner(Agent):
 
 
 __all__ = ["Planner", "PlanResult", "parse_plan", "plan_from_obj",
-           "extract_json", "PLAN_SCHEMA", "PLAN_SYS", "PLAN_MAX_TOKENS",
-           "DISPATCHABLE"]
+           "PLAN_SCHEMA", "PLAN_SYS", "PLAN_MAX_TOKENS", "DISPATCHABLE"]

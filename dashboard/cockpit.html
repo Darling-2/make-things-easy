@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>任务驾驶舱</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--ink:#17202b;--mut:#5c6a7a;--line:#dfe4ea;--acc:#2563eb;--warn:#b45309;--bad:#b91c1c;--ok:#15803d}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1319;--card:#161e28;--ink:#e6edf5;--mut:#94a3b5;--line:#263242;--acc:#60a5fa;--warn:#fbbf24;--bad:#f87171;--ok:#4ade80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:20px;margin:0 0 4px}.verdict{font-size:17px;margin:8px 0 2px}.meta{color:var(--mut);font-size:13px}
+h2{font-size:15px;margin:26px 0 10px;color:var(--mut);letter-spacing:.04em}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:10px 0}
+.card.attn{border-left:4px solid var(--warn)}
+.head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.pill{font-size:12px;padding:1px 9px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+.pill.needs_you{color:var(--warn);border-color:var(--warn)}
+.pill.blocked,.pill.failed{color:var(--bad);border-color:var(--bad)}
+.pill.running{color:var(--acc);border-color:var(--acc)}
+.pill.done{color:var(--ok);border-color:var(--ok)}
+.title{font-weight:600}.now{margin:6px 0}.sub{color:var(--mut);font-size:13px}
+.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;margin:8px 0}
+.bar i{display:block;height:100%;background:var(--acc)}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+button{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--acc);color:var(--acc)}
+code{font-size:12px;background:var(--bg);padding:2px 6px;border-radius:6px}
+.opt{margin:8px 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px}
+.empty{color:var(--mut);padding:18px 0}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:99px;display:none;max-width:90vw}
+a{color:var(--acc);text-decoration:none}
+</style>
+</head>
+<body>
+<main>
+<h1>任务驾驶舱</h1>
+<div class="verdict" id="verdict">加载中…</div>
+<div class="meta"><span id="gen"></span> · <a href="/console">运维控制台</a></div>
+<section id="attention"></section>
+<section id="tasks"></section>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+// 数据一律 textContent 落 DOM（与 obs 同纪律：禁止把数据拼进 innerHTML）。
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n};
+function toast(m){const t=document.getElementById("toast");t.textContent=m;t.style.display="block";setTimeout(()=>t.style.display="none",4200)}
+async function act(payload,label){
+  try{
+    const r=await fetch("/api/console/cockpit_action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const d=await r.json().catch(()=>({}));
+    toast(d.ok?(label+"：已生效"):(label+" 失败："+(d.why||r.status)));
+  }catch(e){toast(label+" 失败："+e.message)}
+  load();
+}
+function decisionCard(c){
+  const card=el("div","card attn");
+  const head=el("div","head");
+  head.append(el("span","pill needs_you","需要你决定"),el("span","title",c.question));
+  card.append(head);
+  if(c.problem&&c.problem!==c.question)card.append(el("div","now",c.problem));
+  if(c.task)card.append(el("div","sub","任务 "+c.task));
+  for(const o of c.options||[]){
+    const row=el("div","opt");
+    const b=el("button",null,o.label);
+    b.onclick=()=>o.action==="recover"
+      ?act({action:"nh_recover",id:c.id},"恢复任务")
+      :act({action:"nh_do",op:o.action,id:c.id},o.label);
+    row.append(b,el("span","sub"," "+o.effect));
+    card.append(row);
+  }
+  card.append(el("div","sub","不决定："+(c.default_if_no_decision||"")));
+  return card;
+}
+function taskCard(t){
+  const p=t.progress||{},s=t.spend||{};
+  const card=el("div","card");
+  const head=el("div","head");
+  head.append(el("span","pill "+t.state.code,t.state.label),
+              el("span","title",t.title||t.id),el("span","sub",t.id));
+  card.append(head,el("div","now",t.headline));
+  if(t.blocker)card.append(el("div","sub","卡点："+t.blocker.label+"（等"+(t.blocker.owner==="human"?"你":"系统")+"）"));
+  const bar=el("div","bar"),fill=el("i");
+  fill.style.width=(p.units_total?Math.round(100*p.units_done/p.units_total):0)+"%";
+  bar.append(fill);card.append(bar);
+  const spend=s.known?("已花 "+s.calls+" 次调用"+(s.tokens!=null?" · "+s.tokens+" token":" · token 未记录")+(s.calls_pct!=null?" · 预算 "+s.calls_pct+"%":"")):"花费未知（尚无账本）";
+  card.append(el("div","sub","子任务 "+p.units_done+"/"+p.units_total
+    +(p.remaining&&p.remaining.length?" · 还差："+p.remaining.slice(0,3).join("、"):"")
+    +" · "+spend+(t.freshness&&t.freshness.stale?" · ⚠ 长时间无更新":"")));
+  const acts=(t.next_actions||[]).filter(a=>["pause","resume","accept"].includes(a.action));
+  if(acts.length){
+    const row=el("div","acts");
+    for(const a of acts){
+      const b=el("button",null,a.label);
+      b.onclick=()=>act({action:a.action,task:t.id},a.label);
+      row.append(b);
+    }
+    card.append(row);
+  }
+  for(const a of (t.next_actions||[]).filter(a=>!["pause","resume","accept"].includes(a.action))){
+    const d=el("div","sub",a.label+"：");
+    d.append(el("code",null,a.cmd));
+    card.append(d);
+  }
+  return card;
+}
+async function load(){
+  try{
+    const r=await fetch("/api/console/cockpit");
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const d=await r.json();
+    document.getElementById("verdict").textContent=d.verdict||"";
+    document.getElementById("gen").textContent="更新于 "+(d.generated_at||"");
+    const attn=document.getElementById("attention");
+    attn.replaceChildren();
+    if((d.attention||[]).length){
+      attn.append(el("h2",null,"待你决定"));
+      for(const c of d.attention)attn.append(decisionCard(c));
+    }
+    const tasks=document.getElementById("tasks");
+    tasks.replaceChildren(el("h2",null,"任务"));
+    if((d.tasks||[]).length){
+      for(const t of d.tasks)tasks.append(taskCard(t));
+    }else{
+      const e=el("div","empty",'还没有任务。提交第一个：');
+      e.append(el("code",null,'python3 scripts/flow.py submit "<目标>"'));
+      tasks.append(e);
+    }
+  }catch(e){
+    document.getElementById("verdict").textContent="驾驶舱数据加载失败："+e.message+"（刷新重试，或用 flow.py cockpit）";
+  }
+}
+load();setInterval(load,8000);
+</script>
+</body>
+</html>

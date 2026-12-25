@@ -247,6 +247,7 @@ def _loop(st) -> int:
             ticks += 1
             try:
                 beat.set("tick", f"第 {ticks} 轮")
+                beat.beat()  # 显式进度：主循环走到新一轮报告点
                 # 停止探针要**一路传到编排层的边界**（见 `Context.stop`）。
                 # 只在这里 `while not stop` 是不够的：一次 `run_once` 会把整条
                 # topic 流程（最长 `max_steps`=80 步，每步都可能起真会话）跑完，
@@ -259,6 +260,10 @@ def _loop(st) -> int:
                     # 那件（≥4h 或 2×节律，取小者），派发走 systemd-run 异步，
                     # 不占推进器时间片。空闲路径在下面 run_once 返回之后，
                     # 那边不设门槛、每轮派一件。
+                    # 步骤边界显式推进 progress：长 run_once（多步、
+                    # 每步真会话）期间靠这里证明主循环在干活，防
+                    # supervisor 45 分钟停滞判据误杀合法长轮。
+                    beat.beat()
                     now_ts = time.monotonic()
                     if now_ts - maint_last[0] < 300.0:
                         return ""
@@ -271,6 +276,7 @@ def _loop(st) -> int:
                                  should_stop=lambda: stop.is_set()
                                  or LOOPD.halted(),
                                  maintenance=_busy_maintenance) or []
+                beat.beat()  # run_once 返回 = 一轮推进完成
                 steps += len(out)
                 now_topic = out[0][0] if out else ""
                 LOOPD.write_state({"stage": "running" if out else "idle",
@@ -313,6 +319,7 @@ def _loop(st) -> int:
                 _log("  " + "│".join(
                     traceback.format_exc().strip().splitlines()[-14:]))
                 beat.set("error", f"{type(exc).__name__}"[:120])
+                beat.beat()  # 异常轮也是一轮进展（循环活着在处理）
                 LOOPD.write_state({"stage": "error", "note": str(exc)[:200],
                                    "topic": "", "ticks": ticks, "steps": steps,
                                    "errors": errors})
@@ -800,6 +807,212 @@ def cmd_outbox(args) -> int:
     return 0
 
 
+# ── 人话入口（产品面）：驾驶舱 / 盯进度 / 暂停恢复 / 补要求 / 上手 ──
+# 内部命令（quad-pause 等）保留给脚本与调试；人只记这组动词：
+# setup / submit / cockpit / watch / pause / resume / steer / result。
+# 错误统一走 UserError：发生了什么 + 原因 + 下一步，不甩堆栈。
+
+def _human_error(exc, args) -> int:
+    from agent_stack.apps.user_error import UserError, from_exception
+    err = exc if isinstance(exc, UserError) else from_exception(
+        exc, what="操作没完成",
+        next_cmd="python3 scripts/flow.py cockpit")
+    if getattr(args, "json", False):
+        print(err.render_json())
+    else:
+        print(err.render(), file=sys.stderr)
+    return err.exit_code
+
+
+def cmd_cockpit(args) -> int:
+    from agent_stack.apps import cockpit as CK
+    try:
+        if args.topic:
+            view = CK.task_snapshot(_store(), args.topic)
+            print(json.dumps(view, ensure_ascii=False, indent=1)
+                  if args.json else CK.render_task(view))
+        else:
+            snap = CK.snapshot(_store(), include_done=args.all)
+            print(json.dumps(snap, ensure_ascii=False, indent=1)
+                  if args.json else CK.render(snap))
+        return 0
+    except Exception as exc:  # noqa: BLE001  # 用户面边界：收敛成 UserError
+        return _human_error(exc, args)
+
+
+def cmd_watch(args) -> int:
+    """盯着一个任务推进：状态变化才打印新一行；终态/需人决定时退出。
+
+    退出码：0 完成，1 失败，3 需要你决定，4 超时仍在推进。
+    """
+    import time as _time
+    from agent_stack.apps import cockpit as CK
+    store = _store()
+    last = ""
+    polls = 0
+    while True:
+        try:
+            view = CK.task_snapshot(store, args.topic)
+        except Exception as exc:  # noqa: BLE001  # 用户面边界
+            return _human_error(exc, args)
+        line = view["headline"]
+        if line != last:
+            print(CK.render_task(view) if not args.json else
+                  json.dumps(view, ensure_ascii=False), flush=True)
+            last = line
+        state = view["state"]["code"]
+        if state == "done":
+            return 0
+        if state == "failed":
+            return 1
+        if state == "needs_you":
+            return 3
+        polls += 1
+        if args.polls and polls >= args.polls:
+            return 4
+        _time.sleep(max(0.2, float(args.interval)))
+
+
+def cmd_pause(args) -> int:
+    from agent_stack.apps import cockpit as CK
+    try:
+        out = CK.pause_task(_store(), args.topic,
+                            instruction=args.instruction,
+                            who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ 已请求暂停 {args.topic}"
+              + ("（带新要求，恢复时按新要求重规划）"
+                 if args.instruction else "（安全点停下，恢复后原地继续）"))
+        print(f"  恢复：{out['next']}")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    from agent_stack.apps import cockpit as CK
+    try:
+        out = CK.resume_task(_store(), args.topic, steer=args.steer,
+                             who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ 已恢复 {args.topic}")
+        print(f"  盯进度：{out['next']}")
+    return 0
+
+
+def cmd_steer(args) -> int:
+    from agent_stack.apps import cockpit as CK
+    try:
+        out = CK.steer_task(_store(), args.topic, args.message,
+                            who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ 要求已送达 {args.topic}：{out['note']}")
+        print(f"  盯进度：{out['next']}")
+    return 0
+
+
+def cmd_ask(args) -> int:
+    from agent_stack.apps import decision as DC
+    from agent_stack.runtime.paths import life_dir
+    options = []
+    for raw in args.option or []:
+        label, _, effect = str(raw).partition(":")
+        options.append({"label": label.strip(),
+                        "effect": effect.strip()})
+    try:
+        out = DC.ask(life_dir(), question=args.question,
+                     options=options,
+                     default_if_no_decision=args.default,
+                     topic=args.topic, deadline=args.deadline or None,
+                     who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    print(json.dumps(out, ensure_ascii=False) if args.json
+          else f"✓ 决策请求已进入待决定队列：{out.get('question', '')}")
+    return 0
+
+
+def cmd_amend(args) -> int:
+    from agent_stack.apps import amendment as AM
+    try:
+        out = AM.amend(_store(), args.topic, goal=args.goal,
+                       constraint=args.constraint, reason=args.reason,
+                       who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ {out['note']}")
+        print(f"  下一步：{out['next']}")
+    return 0
+
+
+def cmd_accept(args) -> int:
+    from agent_stack.apps import acceptance as AC
+    try:
+        out = AC.accept(_store(), args.topic, note=args.note,
+                        who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    print(json.dumps(out, ensure_ascii=False) if args.json
+          else f"✓ 已验收 {args.topic}（收据已落账）")
+    return 0
+
+
+def cmd_reject(args) -> int:
+    from agent_stack.apps import acceptance as AC
+    try:
+        out = AC.reject(_store(), args.topic, reason=args.reason,
+                        who=args.by or os.environ.get("USER", "human"))
+    except Exception as exc:  # noqa: BLE001  # 用户面边界
+        return _human_error(exc, args)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"✓ 已打回 {args.topic}，返工任务 {out['rework_task']} 已立项"
+              "（链接原交付，在原成果上修正）")
+        print(f"  盯返工：{out.get('next', '')}")
+    return 0
+
+
+def cmd_setup(args) -> int:
+    if getattr(args, "init", False):
+        from agent_stack.apps import onboarding as OB
+        from agent_stack.runtime.paths import life_dir
+        from agent_stack.store.topic import TopicStore
+        out = OB.init_minimal(topics_root=TopicStore().root,
+                              life_dir=life_dir())
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            for st in out["steps"]:
+                print(f"  [{st['result']}] {st['step']}：{st['detail']}")
+            print(out["verdict"])
+            if out["next_step"]:
+                print(f"  下一步：{out['next_step']['cmd']}")
+        return 0 if out["ready"] else 1
+    return _cmd_setup_check(args)
+
+
+def _cmd_setup_check(args) -> int:
+    from agent_stack.apps import onboarding as OB
+    report = OB.quick_check()
+    print(json.dumps(report, ensure_ascii=False, indent=1)
+          if args.json else OB.render(report))
+    return 0 if report["ready"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="flow", description="agent-stack v3 流程")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -952,7 +1165,95 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--by", default="", help="谁取消的（进队列审计）")
     p.set_defaults(fn=cmd_cancel_subtree)
 
+    # 人话动词（产品面）：新用户只记 setup/submit/cockpit/watch/
+    # pause/resume/steer/result；上面的内部命令保留给脚本与调试。
+    p = sub.add_parser("setup", help="首次上手快速体检：能不能开始、先敲哪一条")
+    p.add_argument("--init", action="store_true",
+                   help="最小配置向导：建数据目录、生成 agents.json（不覆盖、不碰密钥）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("cockpit", help="任务驾驶舱：现在干什么/卡在哪/花多少/还差什么/需要你什么")
+    p.add_argument("topic", nargs="?", default="")
+    p.add_argument("--all", action="store_true", help="含已完成任务")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_cockpit)
+
+    p = sub.add_parser("watch", help="盯着一个任务推进，终态/需你决定时退出")
+    p.add_argument("topic")
+    p.add_argument("--interval", type=float, default=5.0)
+    p.add_argument("--polls", type=int, default=0,
+                   help="最多轮询次数（0=不限；测试/脚本用）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_watch)
+
+    p = sub.add_parser("pause", help="暂停整个任务（只报任务名；--instruction 带新要求重规划）")
+    p.add_argument("topic")
+    p.add_argument("--instruction", default="",
+                   help="新目标/新约束：恢复时按此重规划")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_pause)
+
+    p = sub.add_parser("resume", help="恢复暂停的任务（内部参数系统自解）")
+    p.add_argument("topic")
+    p.add_argument("--steer", default="",
+                   help="重规划恢复时补充的要求")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_resume)
+
+    p = sub.add_parser("steer", help="中途补一句要求（不回退阶段；改目标用 pause --instruction）")
+    p.add_argument("topic")
+    p.add_argument("message")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_steer)
+
+    p = sub.add_parser("ask", help="发起结构化决策请求（问题/选项后果/默认结果）")
+    p.add_argument("topic")
+    p.add_argument("--question", required=True)
+    p.add_argument("--option", action="append", default=[],
+                   help='"选项:后果"，可重复')
+    p.add_argument("--default", required=True,
+                   help="不决定时系统保持什么状态")
+    p.add_argument("--deadline", default="")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ask)
+
+    p = sub.add_parser("amend", help="修订任务书：改目标/加硬约束，版本化落账并暂停重规划")
+    p.add_argument("topic")
+    p.add_argument("--goal", default="", help="新目标（与 --constraint 二选一）")
+    p.add_argument("--constraint", default="", help="新硬约束")
+    p.add_argument("--reason", default="")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_amend)
+
+    p = sub.add_parser("accept", help="验收交付：记录接受收据")
+    p.add_argument("topic")
+    p.add_argument("--note", default="")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_accept)
+
+    p = sub.add_parser("reject", help="打回交付：说明原因，立链接原交付的返工任务")
+    p.add_argument("topic")
+    p.add_argument("--reason", required=True,
+                   help="哪里不满意、要改成什么样")
+    p.add_argument("--by", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_reject)
+
     args = ap.parse_args(argv)
+    # OTel 可选导出：仅 endpoint 显式配置时注册关闭 hook（默认零变化）。
+    if os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip():
+        try:
+            from agent_stack.apps import otel_pipeline as _OTEL
+            _OTEL.register_export_hook()
+        except Exception as exc:  # noqa: BLE001（观测接线失败不挡主流程）
+            print(f"! OTel 导出 hook 注册失败：{exc}", file=sys.stderr)
     return args.fn(args)
 
 

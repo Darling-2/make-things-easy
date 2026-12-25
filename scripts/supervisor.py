@@ -46,6 +46,8 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import filelock as FILELOCK  # 跨平台文件锁
 from agent_stack.ports import process as PPROC  # 跨平台判活/终止/磁盘

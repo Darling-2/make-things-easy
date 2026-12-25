@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-stack 系统深度解读 · 基于真实代码 v6.85.0</title>
+<style>
+:root{
+  --bg:#f8fafc; --panel:#ffffff; --ink:#152238; --muted:#5b6b82; --line:#e2e8f0;
+  --accent:#2563eb; --accent-soft:#eff6ff; --teal:#0d9488; --teal-soft:#f0fdfa;
+  --amber:#b45309; --amber-soft:#fffbeb; --rose:#be123c; --rose-soft:#fff1f2;
+  --violet:#6d28d9; --violet-soft:#f5f3ff; --code:#f1f5f9;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",Segoe UI,sans-serif;
+  font-size:15px;line-height:1.78}
+.layout{display:grid;grid-template-columns:272px minmax(0,1fr);max-width:1500px;margin:0 auto}
+nav{position:sticky;top:0;height:100vh;overflow:auto;padding:26px 18px 40px 24px;border-right:1px solid var(--line);background:#fcfdff}
+nav .brand{font-size:13px;font-weight:700;letter-spacing:.04em;color:var(--accent);margin-bottom:4px}
+nav .ver{font-size:12px;color:var(--muted);margin-bottom:20px}
+nav a{display:block;padding:5px 10px;margin:2px 0;border-radius:7px;color:var(--muted);text-decoration:none;font-size:13px}
+nav a:hover{background:var(--accent-soft);color:var(--accent)}
+nav a.sub{padding-left:22px;font-size:12.5px}
+nav .grp{font-size:11px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;margin:18px 10px 6px}
+main{padding:38px 52px 120px;min-width:0}
+h1{font-size:33px;line-height:1.28;margin:0 0 10px;letter-spacing:-.02em}
+h2{font-size:24px;margin:56px 0 14px;padding-bottom:10px;border-bottom:2px solid var(--line);letter-spacing:-.01em}
+h3{font-size:18px;margin:32px 0 10px;color:#1e3a5f}
+h4{font-size:15.5px;margin:22px 0 8px;color:#334155}
+p{margin:10px 0}
+ul,ol{padding-left:22px;margin:10px 0}
+li{margin:5px 0}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px;color:#0f172a}
+pre{background:#0f172a;color:#e2e8f0;padding:14px 18px;border-radius:10px;overflow:auto;font-size:12.5px;line-height:1.6}
+pre code{background:none;color:inherit;padding:0}
+.lead{font-size:16px;color:var(--muted);margin-bottom:24px}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 28px}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:12px;color:var(--muted)}
+.chip b{color:var(--ink)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 24px;margin:16px 0;box-shadow:0 1px 3px rgba(15,23,42,.03)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.box{border-radius:10px;padding:14px 18px;margin:14px 0;border:1px solid var(--line);background:var(--panel)}
+.box.blue{background:var(--accent-soft);border-color:#bfdbfe}
+.box.teal{background:var(--teal-soft);border-color:#99f6e4}
+.box.amber{background:var(--amber-soft);border-color:#fde68a}
+.box.rose{background:var(--rose-soft);border-color:#fecdd3}
+.box.violet{background:var(--violet-soft);border-color:#ddd6fe}
+.box .t{font-weight:700;font-size:14px;margin-bottom:4px}
+.box.blue .t{color:#1d4ed8}.box.teal .t{color:#0f766e}.box.amber .t{color:var(--amber)}
+.box.rose .t{color:var(--rose)}.box.violet .t{color:var(--violet)}
+figure{margin:24px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 20px 14px}
+figure svg{display:block;max-width:100%;height:auto;margin:0 auto}
+figcaption{text-align:center;font-size:12.5px;color:var(--muted);margin-top:10px}
+table{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:#f1f5f9;font-weight:700;color:#334155;font-size:12.5px}
+tr:last-child td{border-bottom:none}
+.badge{display:inline-block;font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px;white-space:nowrap}
+.b-blue{background:#dbeafe;color:#1e40af}.b-teal{background:#ccfbf1;color:#115e59}
+.b-amber{background:#fef3c7;color:#92400e}.b-rose{background:#ffe4e6;color:#9f1239}
+.b-violet{background:#ede9fe;color:#5b21b6}.b-gray{background:#e2e8f0;color:#475569}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:6px 14px;font-size:13.5px}
+.kv dt{font-weight:700;color:#334155}.kv dd{margin:0;color:var(--muted)}
+.src{font-size:12px;color:#64748b;font-family:ui-monospace,monospace}
+.diff{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0}
+.diff>div{border-radius:9px;padding:12px 14px;font-size:13px}
+.diff .old{background:#fff7ed;border:1px solid #fed7aa}
+.diff .new{background:#f0fdf4;border:1px solid #bbf7d0}
+.diff h5{margin:0 0 6px;font-size:12.5px}
+.toc-mini{font-size:13px;color:var(--muted)}
+hr{border:none;border-top:1px dashed var(--line);margin:34px 0}
+@media(max-width:1050px){.layout{grid-template-columns:1fr}nav{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line)}
+main{padding:24px 22px 80px}.grid2,.grid3,.diff{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav>
+  <div class="brand">AGENT-STACK · 代码级深度解读</div>
+  <div class="ver">依据真实源码 v6.85.0 · 2026-12-26</div>
+  <a href="#s0">00 · 先看结论（大白话）</a>
+  <div class="grp">全景与心智模型</div>
+  <a href="#s1">01 · 项目现状（代码盘点）</a>
+  <a href="#s2">02 · 一句话心智模型</a>
+  <div class="grp">核心运行逻辑（重点）</div>
+  <a href="#s3">03 · 一条目标的完整旅程</a>
+  <a href="#s3a" class="sub">3.1 受理与任务书</a>
+  <a href="#s3b" class="sub">3.2 驱动循环与「一拍」</a>
+  <a href="#s4">04 · Unit 九态与五道闸门</a>
+  <a href="#s4a" class="sub">4.1 C1 微观规划</a>
+  <a href="#s4b" class="sub">4.2 C2 / E1 探索与执行</a>
+  <a href="#s4c" class="sub">4.3 C3 汇总 / C4 宏观决策</a>
+  <a href="#s4d" class="sub">4.4 F1 终审与评分卡</a>
+  <div class="grp">执行、隔离与 adjudication</div>
+  <a href="#s5">05 · 执行壳与会话引擎</a>
+  <a href="#s6">06 · 工作区、并行与沙箱</a>
+  <a href="#s7">07 · 生产与判断分离</a>
+  <div class="grp">资源、失败与外围</div>
+  <a href="#s8">08 · 并发准入与预算</a>
+  <a href="#s9">09 · 失败、返工与治理</a>
+  <a href="#s10">10 · 数据落盘与外部接口</a>
+  <div class="grp">实证校对</div>
+  <a href="#s11">11 · 文档与代码不一致清单</a>
+  <a href="#s12">12 · 上手路径与关键文件</a>
+</nav>
+
+<main>
+<h1>agent-stack 系统深度解读</h1>
+<p class="lead">这份文档不复述 README / AGENTS.md，而是从 <b>233 个 Python 源文件、约 11.5 万行真实实现</b>回溯整理：它到底做什么、怎么跑、哪些地方文档已经落后于代码。重点深讲主控链路与五道闸门，外围模块一笔带过。</p>
+<div class="meta">
+  <span class="chip">真实版本 <b>6.85.0</b>（pyproject.toml / __init__.py）</span>
+  <span class="chip">纯 Python 标准库 · <b>零运行期依赖</b></span>
+  <span class="chip">主引擎 <b>Quad-Step（quad_step_v1）</b></span>
+  <span class="chip">代码 <b>114,748 行</b> · 测试 <b>337 个 py 文件</b></span>
+  <span class="chip">架构依赖锁 <b>scripts/arch-map.py --check 通过</b></span>
+</div>
+
+<h2 id="s0">00 · 先看结论：用大白话讲清楚它是什么</h2>
+<div class="card">
+<p>把一句话目标（比如「给仓库加一个登录功能」）交给它，它不会直接让一个模型从头干到尾，而是像一个<b>有项目经理、有独立质检员、有版本库的工程团队</b>：</p>
+<ol>
+  <li><b>先把目标写成合同</b>（<code>brief.json</code>：要交付什么、怎么算验收）；</li>
+  <li><b>建一个"工作包树"</b>（Topic 下挂根 Unit，Unit 可以一层层拆成子 Unit）；</li>
+  <li>每个工作包先<b>规划 → 探索 → 干活 → 汇总 → 决定还要不要拆</b>，每步都由<b>程序</b>卡一道闸，闸的裁判是另一个独立模型；</li>
+  <li>所有代码改动都在<b>一个项目级 Git 工作区</b>里，并行任务各开轻量分支，<b>验绿才合入</b>；</li>
+  <li>整棵树完工后，在<b>干净快照上重跑全部验收命令</b> + 用确定性评分卡核对交付标准 + 做一次最终独立终审，才允许关单并把产物收进交付目录。</li>
+</ol>
+</div>
+
+<div class="box blue">
+<div class="t">三条设计铁律（代码里到处都能看到它们的影子）</div>
+<ol style="margin:4px 0">
+  <li><b>生产与判断分离</b>：干活的 agent 不能给自己判合格；检查者由控制面调用，默认要求跨模型家族盲审。</li>
+  <li><b>程序负责落权</b>：状态转移、提交/合并、评分卡、关单都由控制面程序执行；模型自报"我完成了"不算证据。</li>
+  <li><b>失败不是成功</b>：有界返工/救援后仍无进展就隔离、升级、归档；读不到的数据写 <code>null</code>，绝不写 <code>0</code> 冒充通过。</li>
+</ol>
+</div>
+
+<p>如果只记一张图，记这张——全系统就是「<b>一个循环推一棵树，每棵树节点过五道闸，所有会话都经同一个壳</b>」：</p>
+
+<figure>
+<svg viewBox="0 0 940 430" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker>
+    <linearGradient id="g1" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#eff6ff"/><stop offset="1" stop-color="#f0fdfa"/></linearGradient>
+  </defs>
+  <rect x="14" y="14" width="912" height="402" rx="14" fill="url(#g1)" stroke="#cbd5e1"/>
+  <!-- 入口 -->
+  <text x="36" y="44" font-size="13" font-weight="700" fill="#1e40af">① 入口（P0 同档）</text>
+  <rect x="36" y="58" width="150" height="38" rx="8" fill="#fff" stroke="#93c5fd"/><text x="62" y="82" font-size="12.5" fill="#1e3a5f">CLI submit / bin</text>
+  <rect x="36" y="106" width="150" height="38" rx="8" fill="#fff" stroke="#93c5fd"/><text x="62" y="130" font-size="12.5" fill="#1e3a5f">HTTP :9300 / A2A</text>
+  <rect x="36" y="154" width="150" height="38" rx="8" fill="#fff" stroke="#93c5fd"/><text x="62" y="178" font-size="12.5" fill="#1e3a5f">信箱 / 自主立项</text>
+  <line x1="186" y1="125" x2="232" y2="125" stroke="#475569" stroke-width="1.6" marker-end="url(#a1)"/>
+  <!-- intake -->
+  <rect x="236" y="78" width="166" height="96" rx="10" fill="#fff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="256" y="104" font-size="13.5" font-weight="700" fill="#1d4ed8">Intake 受理</text>
+  <text x="252" y="126" font-size="11.5" fill="#475569">幂等 journal · 建工作区</text>
+  <text x="252" y="145" font-size="11.5" fill="#475569">brief.json 合同 · P0 抢占</text>
+  <text x="252" y="163" font-size="11.5" fill="#475569">根 Unit(INIT)</text>
+  <line x1="402" y1="126" x2="448" y2="126" stroke="#475569" stroke-width="1.6" marker-end="url(#a1)"/>
+  <!-- driver loop -->
+  <rect x="452" y="60" width="230" height="132" rx="10" fill="#fff" stroke="#0d9488" stroke-width="1.8"/>
+  <text x="470" y="86" font-size="13.5" font-weight="700" fill="#0f766e">② 推进器（常驻循环）</text>
+  <text x="468" y="108" font-size="11.5" fill="#475569">systemd agent-flow.service</text>
+  <text x="468" y="127" font-size="11.5" fill="#475569">认租约 → run_once → step()</text>
+  <text x="468" y="146" font-size="11.5" fill="#475569">刷新调度 → 容量准入 → 并发跑</text>
+  <text x="468" y="165" font-size="11.5" fill="#475569">树指纹不变则停（防空转）</text>
+  <line x1="682" y1="126" x2="724" y2="126" stroke="#475569" stroke-width="1.6" marker-end="url(#a1)"/>
+  <!-- gates -->
+  <rect x="728" y="60" width="176" height="132" rx="10" fill="#fff" stroke="#6d28d9" stroke-width="1.6"/>
+  <text x="744" y="86" font-size="13.5" font-weight="700" fill="#5b21b6">③ 五道程序闸门</text>
+  <text x="744" y="109" font-size="11.5" fill="#475569">C1 微观规划</text>
+  <text x="744" y="128" font-size="11.5" fill="#475569">C2 探索 / E1 执行</text>
+  <text x="744" y="147" font-size="11.5" fill="#475569">C3 汇总 · C4 拆/转/收</text>
+  <text x="744" y="166" font-size="11.5" fill="#475569">F1 终审（仅根节点）</text>
+  <!-- bottom: shell + workspace + store -->
+  <rect x="36" y="250" width="280" height="134" rx="10" fill="#fff" stroke="#94a3b8"/>
+  <text x="54" y="276" font-size="13.5" font-weight="700" fill="#334155">④ 执行壳（统一会话入口）</text>
+  <text x="54" y="299" font-size="11.5" fill="#475569">shell.resolve(role, agent)</text>
+  <text x="54" y="318" font-size="11.5" fill="#475569">CLI(Hermes/Claude/Codex) · HTTP</text>
+  <text x="54" y="337" font-size="11.5" fill="#475569">mailbox · api · orca · openai_agents</text>
+  <text x="54" y="359" font-size="11.5" fill="#64748b">每轮提示词/输出/用量 → transcripts</text>
+  <rect x="332" y="250" width="280" height="134" rx="10" fill="#fff" stroke="#94a3b8"/>
+  <text x="350" y="276" font-size="13.5" font-weight="700" fill="#334155">⑤ 项目级隔离工作区</text>
+  <text x="350" y="299" font-size="11.5" fill="#475569">一个 Topic 一个 Git 仓库</text>
+  <text x="350" y="318" font-size="11.5" fill="#475569">并行 task 各开临时 worktree</text>
+  <text x="350" y="337" font-size="11.5" fill="#475569">验绿才合入 · 冲突由 assembler 解</text>
+  <text x="350" y="359" font-size="11.5" fill="#64748b">Linux bwrap 沙箱 / 其他平台降级</text>
+  <rect x="628" y="250" width="276" height="134" rx="10" fill="#fff" stroke="#94a3b8"/>
+  <text x="646" y="276" font-size="13.5" font-weight="700" fill="#334155">⑥ 验收与交付收口</text>
+  <text x="646" y="299" font-size="11.5" fill="#475569">干净快照 final_verify 重跑判据</text>
+  <text x="646" y="318" font-size="11.5" fill="#475569">delivery_scorecard 确定性评分卡</text>
+  <text x="646" y="337" font-size="11.5" fill="#475569">独立终审 → ~/deliverables/&lt;topic&gt;/</text>
+  <text x="646" y="359" font-size="11.5" fill="#64748b">外部请求写 delivery-outbox 回执</text>
+  <line x1="567" y1="192" x2="567" y2="246" stroke="#475569" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a1)"/>
+  <line x1="816" y1="192" x2="816" y2="246" stroke="#475569" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a1)"/>
+  <text x="46" y="404" font-size="11.5" fill="#64748b">不变量：生产者不判自己 · 状态/提交/验收由程序落权 · 读不到写 null 不写 0</text>
+</svg>
+<figcaption>图 0 · 一图看懂 agent-stack：入口 → 受理 → 驱动循环 → 闸门 → 执行壳/工作区 → 交付</figcaption>
+</figure>
+
+<h2 id="s1">01 · 项目现状：从代码盘点出来的真实家底</h2>
+<p>先看"它现在到底是什么状态"，而不是它宣称是什么。以下命令是对工作区的真实统计：</p>
+<table>
+<tr><th>维度</th><th>真实数据</th><th>代码出处</th></tr>
+<tr><td>版本</td><td><code>6.85.0</code>（注意：<code>AGENTS.md</code> 仍写 v6.80）</td><td><code>pyproject.toml</code>、<code>src/agent_stack/__init__.py</code></td></tr>
+<tr><td>运行期依赖</td><td><code>dependencies = []</code>，纯标准库；OTel / tiktoken 为可选 extras</td><td><code>pyproject.toml</code></td></tr>
+<tr><td>主体代码</td><td>233 个 py 文件、114,748 行；最大文件 <code>apps/swarm_doctor.py</code> 7024 行，<code>flow/quad_runner.py</code> 5636 行</td><td><code>src/agent_stack/</code></td></tr>
+<tr><td>测试</td><td>337 个 py 文件，脚本式测试（每个文件自带 <code>check()</code> 并 <code>sys.exit(1)</code>），<b>刻意不用 pytest</b>，入口 <code>python3 tests/run-local.py</code></td><td><code>tests/run-local.py</code>、<code>pyproject.toml</code></td></tr>
+<tr><td>引擎</td><td>Quad-Step 是唯一引擎（<code>unit.intake_cutover=true</code>）；经典相位机已删除，legacy topic 明确拒绝推进</td><td><code>flow/engine_router.py</code>、<code>scripts/flow.py</code></td></tr>
+<tr><td>架构纪律</td><td>分层依赖只能向下，由 AST 扫描锁死：<code>scripts/arch-map.py --check</code>（本次实测 <b>0 项失败</b>）</td><td><code>runtime/ast_executor.py</code>、<code>scripts/arch-map.py</code></td></tr>
+<tr><td>部署形态</td><td>面向 Linux / 树莓派（macOS / Windows 可跑控制面与编排，非 Linux 的 <code>sandbox:auto</code> 显式关闭 OS 隔离）；提供 8 个 systemd service + 1 timer</td><td><code>core/sandbox_policy.py</code>、<code>systemd/</code></td></tr>
+</table>
+
+<h3>分层地图（依赖只许向下）</h3>
+<figure>
+<svg viewBox="0 0 860 392" xmlns="http://www.w3.org/2000/svg">
+  <rect x="18" y="18" width="824" height="356" rx="14" fill="#f8fafc" stroke="#cbd5e1"/>
+  <g font-size="12.5">
+  <rect x="40" y="40" width="780" height="38" rx="8" fill="#ede9fe" stroke="#c4b5fd"/><text x="56" y="64" font-weight="700" fill="#5b21b6">apps/ · ops/ · scripts/ · bin/agent-stack</text><text x="520" y="64" fill="#6d28d9">控制台、运维节律、CLI 入口、systemd</text>
+  <rect x="40" y="90" width="780" height="44" rx="8" fill="#dbeafe" stroke="#93c5fd"/><text x="56" y="117" font-weight="700" fill="#1e40af">flow/ —— 编排与控制面（核心）</text><text x="440" y="117" fill="#1d4ed8">quad_runner · quad_schedule · quad_rework · quad_governance · deliverables …</text>
+  <rect x="40" y="146" width="380" height="44" rx="8" fill="#ccfbf1" stroke="#5eead4"/><text x="56" y="173" font-weight="700" fill="#115e59">agents/ —— 角色与执行壳</text><text x="56" y="188" font-size="10.5" fill="#0f766e">shell.py · session.py · drivers/*</text>
+  <rect x="440" y="146" width="380" height="44" rx="8" fill="#ccfbf1" stroke="#5eead4"/><text x="456" y="173" font-weight="700" fill="#115e59">gateways/ —— 三条对外通道</text><text x="456" y="188" font-size="10.5" fill="#0f766e">model(选模/额度) · message(队列) · external(A2A/HTTP)</text>
+  <rect x="40" y="202" width="380" height="44" rx="8" fill="#fef3c7" stroke="#fcd34d"/><text x="56" y="229" font-weight="700" fill="#92400e">runtime/ —— 沙箱、容量、判活、停止</text><text x="56" y="244" font-size="10.5" fill="#b45309">sandbox · capacity · admission · liveness · shutdown</text>
+  <rect x="440" y="202" width="380" height="44" rx="8" fill="#fef3c7" stroke="#fcd34d"/><text x="456" y="229" font-weight="700" fill="#92400e">store/ —— 持久化</text><text x="456" y="244" font-size="10.5" fill="#b45309">topic · quad · transcripts · delivery_outbox</text>
+  <rect x="40" y="258" width="380" height="44" rx="8" fill="#e2e8f0" stroke="#cbd5e1"/><text x="56" y="285" font-weight="700" fill="#334155">ports/ —— IO 边界（Protocol）</text><text x="56" y="300" font-size="10.5" fill="#475569">exec / state / clock / event / filelock / session</text>
+  <rect x="440" y="258" width="380" height="44" rx="8" fill="#e2e8f0" stroke="#cbd5e1"/><text x="456" y="285" font-weight="700" fill="#334155">contracts/ + core/ + limits.py</text><text x="456" y="300" font-size="10.5" fill="#475569">零依赖数据形状、策略/哈希、面板旋钮合法域</text>
+  <rect x="40" y="314" width="780" height="42" rx="8" fill="#fff" stroke="#cbd5e1" stroke-dasharray="5 3"/>
+  <text x="56" y="340" font-weight="700" fill="#475569">wiring.py = 唯一组合根</text><text x="290" y="340" fill="#64748b">决定「用哪个实现」装到 ports 默认位；领域模块禁止 import 它</text>
+  </g>
+</svg>
+<figcaption>图 1 · 分层架构：上层依赖下层，AST 扫描强制；wiring 只在进程入口调用</figcaption>
+</figure>
+
+<h2 id="s2">02 · 最小心智模型：把代码概念翻译成人话</h2>
+<p>这套系统名词很多，但真正的运行时对象只有 5 个。用「开一家工程公司」来对齐：</p>
+<table>
+<tr><th>代码对象</th><th>人话类比</th><th>真实职责与落点</th></tr>
+<tr><td><code>Topic</code></td><td>客户下的一个项目单</td><td><code>~/topics/&lt;topic&gt;/meta.json</code>；状态 <code>received → running → closed/failed</code>（+ paused / quarantined），带 <code>engine_version="quad_step_v1"</code></td></tr>
+<tr><td><code>QuadUnit</code>（根/子）</td><td>项目里的一个工作包，可再分包</td><td><code>nodes/&lt;uid&gt;/unit.json</code>；九态 + <code>spec</code>（交付/验收/接口/预算/风险）+ <code>handoff</code>（决策/假设/风险/证据）</td></tr>
+<tr><td><code>Task</code></td><td>工作包里的一次具体动作</td><td><code>phase1_plan.json</code> 里的 DAG 节点，<code>kind=explorer|executor</code>，带 <code>deliverable / write_set / verify_commands / rubric</code></td></tr>
+<tr><td><code>Checker</code></td><td>独立质检员（不由生产者选）</td><td><code>ops/checker.py</code> 选模并判定，结果写 <code>checks/C1.json … F1.json</code></td></tr>
+<tr><td><code>Shell / Driver</code></td><td>真正动手干活的员工（可换人）</td><td><code>agents/shell.py</code> 解析出 CLI / HTTP / 信箱 / API 驱动，<code>agents/session.py</code> 起一次会话并写转录</td></tr>
+</table>
+<div class="box teal">
+<div class="t">最关键的一个理解：Topic 的 phase 只是「投影」</div>
+<p style="margin:4px 0">Quad 引擎里真正推进的是 <b>Unit 树</b>；<code>flow/quad_schedule.py::_project_topic</code> 每拍把根 Unit 的状态映射到 <code>Topic.phase</code>：根 <code>COMPLETED → closed</code>、根 <code>FAILED → failed</code>、其余 → <code>running</code>（暂停则 <code>paused</code>）。所以你在面板上看到的 Topic 状态，基本等于「这棵工作包树的总进度」。</p>
+</div>
+
+<figure>
+<svg viewBox="0 0 880 310" xmlns="http://www.w3.org/2000/svg">
+  <rect x="30" y="24" width="820" height="262" rx="12" fill="#fff" stroke="#cbd5e1"/>
+  <rect x="54" y="48" width="150" height="46" rx="8" fill="#dbeafe" stroke="#60a5fa"/><text x="76" y="77" font-size="13.5" font-weight="700" fill="#1e40af">Topic（项目单）</text>
+  <line x1="129" y1="94" x2="129" y2="122" stroke="#475569" stroke-width="1.5"/>
+  <rect x="54" y="124" width="150" height="46" rx="8" fill="#ccfbf1" stroke="#2dd4bf"/><text x="72" y="153" font-size="13" font-weight="700" fill="#0f766e">根 Unit（工作包）</text>
+  <line x1="204" y1="147" x2="248" y2="147" stroke="#475569" stroke-width="1.5"/>
+  <rect x="250" y="58" width="176" height="46" rx="8" fill="#f0fdfa" stroke="#5eead4"/><text x="268" y="86" font-size="12.5" fill="#115e59">子 Unit A（可再拆）</text>
+  <rect x="250" y="124" width="176" height="46" rx="8" fill="#f0fdfa" stroke="#5eead4"/><text x="268" y="152" font-size="12.5" fill="#115e59">子 Unit B</text>
+  <rect x="250" y="190" width="176" height="46" rx="8" fill="#f0fdfa" stroke="#5eead4"/><text x="268" y="218" font-size="12.5" fill="#115e59">子 Unit C（依赖 B）</text>
+  <line x1="426" y1="147" x2="470" y2="147" stroke="#475569" stroke-width="1.5"/>
+  <rect x="472" y="58" width="350" height="178" rx="9" fill="#f8fafc" stroke="#94a3b8"/>
+  <text x="490" y="82" font-size="13" font-weight="700" fill="#334155">每个 Unit 内部：phase1_plan.json（Task DAG）</text>
+  <rect x="490" y="98" width="146" height="38" rx="7" fill="#fff" stroke="#93c5fd"/><text x="508" y="122" font-size="12" fill="#1e3a5f">explorer 探查</text>
+  <line x1="636" y1="117" x2="662" y2="117" stroke="#475569" stroke-width="1.4"/>
+  <rect x="664" y="98" width="140" height="38" rx="7" fill="#fff" stroke="#93c5fd"/><text x="682" y="122" font-size="12" fill="#1e3a5f">executor 实现</text>
+  <rect x="490" y="150" width="314" height="66" rx="7" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="506" y="173" font-size="11.8" fill="#1e40af">每个 Task = 一次会话（经 shell）+ verify_commands</text>
+  <text x="506" y="194" font-size="11.8" fill="#1e40af">+ 独立临时 worktree + 验绿后合入主线</text>
+  <text x="54" y="256" font-size="11.5" fill="#64748b">一个 Topic 一个项目级 Git 工作区；所有 Unit / Task 共享同一棵树，写集是软分工建议，冻结区是硬闸。</text>
+</svg>
+<figcaption>图 2 · 层级关系：Topic → Unit 树（递归）→ Task DAG → 会话；依赖关系由 store/quad.py 校验无环</figcaption>
+</figure>
+
+<h2 id="s3">03 · 一条目标的完整旅程（全系统最核心的主线）</h2>
+<p>下面按真实调用顺序，从「用户敲下 <code>agent-stack submit "..."</code>」一直跟到「交付目录出现 RESULT.md」。这一段值得逐行看懂，其余模块都是围绕它服务的。</p>
+
+<h3 id="s3a">3.1 受理：不调用模型，只落账与建合同</h3>
+<p>入口很多（<code>bin/agent-stack submit</code> → <code>scripts/flow.py submit</code>、HTTP <code>POST /v1/tasks</code>、文件信箱、自主立项），最终都汇到 <code>flow/intake.py::submit → _submit_container</code>。它做 7 件确定的事：</p>
+<ol>
+  <li><b>幂等与崩溃续提</b>：先写 <code>intake-journal.json</code>（<code>started → created → briefed → stamped → rooted → complete</code>），撞名/重复提交不重写已受理的账；中途崩溃后重提会补完未尽步骤。</li>
+  <li><b>磁盘闸门</b>：<code>_disk_gate</code> 检查剩余空间/比例，不够就拒绝受理。</li>
+  <li><b>创建 Topic + 工作区</b>：<code>store.create()</code> 写 <code>meta.json</code>；<code>ensure_workspace()</code> 立刻建出 <code>&lt;topic&gt;/workspace/</code>（后续要当 Git 仓库用，不能等执行时才建）。</li>
+  <li><b>生成任务书</b>：<code>flow/task_brief.py::ensure_brief</code> 确定性生成 <code>brief.json</code> / <code>BRIEF.md</code>（目标、交付物、验收标准、质量 rubric、DoD）。<b>它是 C1 / C4 / F1 与交付包共同的验收合同</b>，防止各阶段对同一目标理解漂移；同时 <code>ensure_holdout</code> 冻结「生成式隐藏判据」，事后不能按产物改判据。</li>
+  <li><b>给 Topic 盖 Quad 戳</b>：<code>engine_version="quad_step_v1"</code>、<code>unit_kind="container"</code>、<code>unit_id=根 Unit ID</code>、<code>root_topic_id</code>。</li>
+  <li><b>建根 Unit</b>：<code>QuadStore.init_root</code> 写 <code>nodes/&lt;uid&gt;/unit.json</code>，相位 <code>INIT</code>，<code>spec=normalize_spec(...)</code>。</li>
+  <li><b>P0 抢占</b>：<code>store.pause_lower</code> 把在跑的低优先级 Topic 标记为暂停。<code>contracts/enums.py::PRIORITY_OF</code> 中 <code>human</code> 与 <code>external</code> <b>同为 P0=0</b>（注意：老注释里还留着「human 独占 P0」的历史文字）。</li>
+</ol>
+<div class="box blue"><div class="t">受理进程不调用模型</div>受理只做确定性落账；真正推进完全交给驱动循环。这是「程序负责落权」的第一道体现。</div>
+
+<h3 id="s3b">3.2 驱动循环与「一拍」到底干了什么</h3>
+<p>常驻进程是 <code>systemd/agent-flow.service</code> → <code>python3 scripts/flow.py run --loop</code>。启动时按顺序：等 NTP 同步（最多 180s，树莓派 RTC 可能差几十天）→ <code>ops/loopd.acquire("flow")</code> 认领全局租约（拿不到就退 0，避免双跑）→ 恢复陈旧的 Quad attempt → 重启 triage（把上次进程被杀留下的孤儿 <code>running</code> 拨回 <code>pending</code>）→ 刷新系统状态卡 → 装 SIGTERM 处理器（置停止标志 + <code>runtime/shutdown.request()</code> 禁止再起新会话）。</p>
+<p>主循环每一轮调 <code>flow/runner.py::run_once → quad_runner.run_once(topic, max_steps=80)</code>，后者在一个 <code>while</code> 里反复调用 <code>quad_runner.step()</code>——<b>一次 <code>step()</code> 就是「一拍」</b>：</p>
+
+<figure>
+<svg viewBox="0 0 940 470" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker></defs>
+  <rect x="14" y="14" width="912" height="442" rx="14" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="34" y="42" font-size="14" font-weight="700" fill="#1e40af">quad_runner.step() —— 推进一拍的完整顺序（源码 5316–5595 行）</text>
+  <g font-size="12" fill="#1e293b">
+  <rect x="34" y="58" width="204" height="44" rx="8" fill="#fff" stroke="#93c5fd"/><text x="46" y="84">① 终态直返 / 取消队列</text>
+  <line x1="238" y1="80" x2="272" y2="80" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="274" y="58" width="204" height="44" rx="8" fill="#fff" stroke="#93c5fd"/><text x="286" y="84">② 人工意见 / 干预 / 治理</text>
+  <line x1="478" y1="80" x2="512" y2="80" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="514" y="58" width="204" height="44" rx="8" fill="#fff" stroke="#93c5fd"/><text x="526" y="84">③ 投影 Topic.phase</text>
+  <line x1="718" y1="80" x2="752" y2="80" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="754" y="58" width="152" height="44" rx="8" fill="#fff" stroke="#93c5fd"/><text x="766" y="84">④ 升级/返工恢复</text>
+
+  <line x1="130" y1="102" x2="130" y2="134" stroke="#94a3b8" stroke-dasharray="3 3"/>
+  <rect x="34" y="136" width="204" height="44" rx="8" fill="#fff" stroke="#fcd34d"/><text x="46" y="162">⑤ 硬预算熔断检查</text>
+  <line x1="238" y1="158" x2="272" y2="158" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="274" y="136" width="204" height="44" rx="8" fill="#fff" stroke="#fcd34d"/><text x="286" y="162">⑥ _safe_refresh 刷新调度</text>
+  <line x1="478" y1="158" x2="512" y2="158" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="514" y="136" width="204" height="44" rx="8" fill="#fff" stroke="#fcd34d"/><text x="526" y="162">⑦ 前序收集 READY + 排序</text>
+  <line x1="718" y1="158" x2="752" y2="158" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="754" y="136" width="152" height="44" rx="8" fill="#fff" stroke="#fcd34d"/><text x="766" y="162">⑧ decision gate</text>
+
+  <line x1="130" y1="180" x2="130" y2="212" stroke="#94a3b8" stroke-dasharray="3 3"/>
+  <rect x="34" y="214" width="280" height="52" rx="8" fill="#ccfbf1" stroke="#14b8a6"/><text x="48" y="236" font-weight="700" fill="#0f766e">⑨ capacity.wave_target(len(ready))</text><text x="48" y="255" font-size="11" fill="#115e59">收敛降级：wave_cap / 只跑关键路径</text>
+  <line x1="314" y1="240" x2="348" y2="240" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="350" y="214" width="320" height="52" rx="8" fill="#ccfbf1" stroke="#14b8a6"/><text x="364" y="236" font-weight="700" fill="#0f766e">⑩ 线程池连续补位（FIRST_COMPLETED）</text><text x="364" y="255" font-size="11" fill="#115e59">一个 Unit 完成立即补下一个；暂停/预算/故障则停补位</text>
+  <line x1="670" y1="240" x2="704" y2="240" stroke="#475569" marker-end="url(#ar)"/>
+  <rect x="706" y="214" width="200" height="52" rx="8" fill="#ccfbf1" stroke="#14b8a6"/><text x="720" y="236" font-weight="700" fill="#0f766e">⑪ 确定性裁决 fatal</text><text x="720" y="255" font-size="11" fill="#115e59">pause &gt; budget &gt; infra &gt; error</text>
+
+  <rect x="34" y="296" width="872" height="140" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="50" y="320" font-weight="700" fill="#1e40af">每拍里最关键的三个程序化保护</text>
+  <text x="50" y="346" font-size="12">· <tspan font-weight="700">CAS + rev</tspan>：update/transition 全部带 expected_rev，并发写冲突失败而不是静默覆盖；成功/失败写入都先重读最新记录。</text>
+  <text x="50" y="370" font-size="12">· <tspan font-weight="700">epoch fence</tspan>：长会话/检查返回后校验 Unit epoch 没被返工推进，过期结论直接丢弃（_attempt_fenced）。</text>
+  <text x="50" y="394" font-size="12">· <tspan font-weight="700">树指纹防空转</tspan>：_tree_fingerprint 汇总树状态 + 投影 + 用量；STAY 且指纹完全不变 → run_once 立即 break，不空烧 max_steps 次。</text>
+  <text x="50" y="418" font-size="12">· <tspan font-weight="700">异常隔离</tspan>：单 Unit 异常只记该 Unit 的 step_error / infra_streak；连续触顶才暂停整个分支并唤醒治理。</text>
+  </g>
+</svg>
+<figcaption>图 3 · 一拍（step）的真实执行顺序；外层 run_once 在指纹不变或根终态时退出</figcaption>
+</figure>
+
+<p><b>调度刷新 <code>_refresh_schedule</code></b>（<code>flow/quad_schedule.py</code>）负责把图变"可运行"：先做环检测（父缺失 / 等待环 → fail-closed 判根失败），再逐 Unit 计算 <code>blocked_by</code>（依赖未完成、WAITING_CHILDREN 的子未终态、干预封锁、依赖退役/失败）并写成 <code>ready / blocked</code>。就绪队列按「下游解锁数 → 阶段 → 深度 → 创建序」排序（<code>_ready_priority</code>），不是简单前序。</p>
+
+<h2 id="s4">04 · Unit 九态与五道闸门（全系统最值得深挖的部分）</h2>
+<p><b>注意：以代码为准，不要照抄 AGENTS.md 的线性状态顺序。</b>真实合法转移写在 <code>contracts/unit.py::ALLOWED_TRANSITIONS</code>：</p>
+<pre><code>INIT           → MICRO_PLANNING | FAILED
+MICRO_PLANNING → EXPLORING | EXECUTING | FAILED       # direct 快车道直接进 EXECUTING
+EXPLORING      → AGGREGATING | FAILED                 # 过 C2
+EXECUTING      → AGGREGATING | WAITING_CHILDREN | FAILED  # 过 E1
+AGGREGATING    → MACRO_PLANNING | FAILED              # 过 C3
+MACRO_PLANNING → WAITING_CHILDREN | EXECUTING | COMPLETED | FAILED  # C4 的三种抉择
+WAITING_CHILDREN → EXECUTING | FAILED                 # 子全终态后转父级整合
+COMPLETED / FAILED → 终态</code></pre>
+
+<figure>
+<svg viewBox="0 0 940 430" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="s4a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker></defs>
+  <rect x="10" y="10" width="920" height="410" rx="14" fill="#f8fafc" stroke="#cbd5e1"/>
+  <g font-size="11.5" text-anchor="middle">
+  <rect x="30" y="60" width="108" height="44" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="84" y="86" font-weight="700" fill="#334155">INIT</text>
+  <rect x="176" y="60" width="128" height="44" rx="8" fill="#dbeafe" stroke="#60a5fa"/><text x="240" y="86" font-weight="700" fill="#1e40af">MICRO_PLANNING</text>
+  <rect x="342" y="34" width="118" height="44" rx="8" fill="#ccfbf1" stroke="#2dd4bf"/><text x="401" y="60" font-weight="700" fill="#0f766e">EXPLORING</text>
+  <rect x="342" y="128" width="118" height="44" rx="8" fill="#ccfbf1" stroke="#2dd4bf"/><text x="401" y="154" font-weight="700" fill="#0f766e">EXECUTING</text>
+  <rect x="500" y="80" width="124" height="44" rx="8" fill="#fef3c7" stroke="#fcd34d"/><text x="562" y="106" font-weight="700" fill="#92400e">AGGREGATING</text>
+  <rect x="664" y="80" width="136" height="44" rx="8" fill="#ede9fe" stroke="#a78bfa"/><text x="732" y="106" font-weight="700" fill="#5b21b6">MACRO_PLANNING</text>
+  <rect x="664" y="176" width="136" height="44" rx="8" fill="#e0e7ff" stroke="#818cf8"/><text x="732" y="202" font-weight="700" fill="#3730a3">WAITING_CHILDREN</text>
+  <rect x="824" y="28" width="92" height="44" rx="8" fill="#bbf7d0" stroke="#4ade80"/><text x="870" y="54" font-weight="700" fill="#166534">COMPLETED</text>
+  <rect x="824" y="310" width="92" height="44" rx="8" fill="#fecdd3" stroke="#fb7185"/><text x="870" y="336" font-weight="700" fill="#9f1239">FAILED</text>
+  </g>
+  <g stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#s4a)">
+    <line x1="138" y1="82" x2="172" y2="82"/>
+    <line x1="304" y1="76" x2="338" y2="56"/>
+    <path d="M304 88 Q322 150 338 150"/>
+    <line x1="460" y1="56" x2="496" y2="98"/>
+    <line x1="460" y1="150" x2="496" y2="106"/>
+    <line x1="624" y1="102" x2="660" y2="102"/>
+    <path d="M732 124 L732 172"/>
+    <path d="M800 198 Q824 178 824 144"/>
+    <path d="M800 102 Q812 54 820 52"/>
+    <path d="M800 102 L820 102"/>
+  </g>
+  <g font-size="11" font-weight="700">
+    <rect x="176" y="116" width="66" height="20" rx="5" fill="#dbeafe"/><text x="209" y="130" text-anchor="middle" fill="#1d4ed8">C1 规划</text>
+    <rect x="356" y="88" width="90" height="20" rx="5" fill="#ccfbf1"/><text x="401" y="102" text-anchor="middle" fill="#0f766e">C2 探索闸</text>
+    <rect x="356" y="182" width="90" height="20" rx="5" fill="#ccfbf1"/><text x="401" y="196" text-anchor="middle" fill="#0f766e">E1 执行闸</text>
+    <rect x="514" y="134" width="96" height="20" rx="5" fill="#fef3c7"/><text x="562" y="148" text-anchor="middle" fill="#92400e">C3 汇总闸</text>
+    <rect x="668" y="134" width="128" height="20" rx="5" fill="#ede9fe"/><text x="732" y="148" text-anchor="middle" fill="#5b21b6">C4 拆/转/收</text>
+    <rect x="814" y="84" width="112" height="20" rx="5" fill="#bbf7d0"/><text x="870" y="98" text-anchor="middle" fill="#166534">F1 仅根节点终审</text>
+  </g>
+  <g font-size="11" fill="#64748b">
+    <text x="316" y="52" fill="#0f766e">standard/full</text>
+    <text x="310" y="140" fill="#0f766e">direct 快车道</text>
+    <text x="626" y="90" fill="#92400e">汇总完成</text>
+    <text x="750" y="166" fill="#3730a3">子全终态→整合</text>
+    <text x="812" y="120" fill="#5b21b6">拆/转执行</text>
+    <text x="816" y="80" fill="#166534">收尾</text>
+  </g>
+  <text x="30" y="270" font-size="12" font-weight="700" fill="#334155">三档弹性执行模式（_resolve_execution_mode / unit_tasks.py）</text>
+  <g font-size="11.5" fill="#475569">
+    <text x="30" y="294">· <tspan font-weight="700" fill="#0f766e">direct（默认推荐）</tspan>：C1 后直接 EXECUTING；跳过 C2、E1 模型审查、C3 模型审查；</text>
+    <text x="46" y="314">只保留客观 verify_commands 验收与产物落盘。rubric-only 自动升 standard。</text>
+    <text x="30" y="338">· <tspan font-weight="700" fill="#1d4ed8">standard</tspan>：完整走探索/执行审查；单 task 且客观验收通过时跳过冗余 C3 模型审查。</text>
+    <text x="30" y="362">· <tspan font-weight="700" fill="#5b21b6">full</tspan>：全闸门 + 强制跨模型家族盲审，用于高风险且难客观判定的工作。</text>
+    <text x="30" y="390">注：FAIL 可由任一状态进入；所有转移均由控制面 CAS 执行，模型不能自写相位。</text>
+  </g>
+</svg>
+<figcaption>图 4 · Unit 状态机与五道闸门挂点（依据 contracts/unit.py::ALLOWED_TRANSITIONS 与 quad_runner.py）</figcaption>
+</figure>
+
+<h3 id="s4a">4.1 C1 · 微观规划：把「干什么」变成可验证的 Task DAG</h3>
+<p>进入 <code>MICRO_PLANNING</code> 后，控制面拼一份包含目标、继承约束、预算信封、规划证据包、任务书、知识库参考、工作区一层文件清单的提示词，调用 <code>_planner_call</code>（<code>kind="plan"</code>，180s）生成 <code>phase1_plan.json</code>（<code>schema: micro_plan_v2</code>）。</p>
+<p>然后做<b>两层校验</b>，这就是「程序负责落权」：</p>
+<ol>
+  <li><b>确定性契约校验</b>（<code>quad_decomposition.py::micro_problems</code> + <code>_tasks(plan)</code> 的 DAG 校验）：结构不合法根本不花钱叫 checker，直接记一轮拒绝、把原因写进 <code>phase1_feedback.txt</code> 让下一拍重规划。</li>
+  <li><b>C1 独立模型审查</b>（<code>_check(ctx, u, "C1", "plan", ...)</code>）：判计划是否对齐任务书、unknowns 与 explorer task 是否匹配、是否先拆问题再拆文件。拒绝时写反馈、退回本阶段重来；<code>infra</code>（模型没跑成）<b>不烧轮数</b>。</li>
+</ol>
+<p>通过后按执行模式分流：<code>direct → EXECUTING</code>（<code>phase_mode="REVERSE"</code>）；<code>standard/full → EXPLORING</code>（<code>phase_mode="FORWARD"</code>）。</p>
+<div class="box amber"><div class="t">规划不是一次性赌注</div>提示词明确告诉规划者：正向期可以只规划 explorer；若 <code>unknowns</code> 非空，executor 只是暂定骨架，探索完成后系统会基于证据 <b>confirm / revise</b>（<code>_maybe_replan_after_exploration</code>），不会拿无知时写死的计划直接执行。</div>
+
+<h3 id="s4b">4.2 C2 / E1 · 探索与执行：真正干活的一段</h3>
+<p><code>_explore_or_execute</code> 根据 <code>u.phase</code> 选角色：<code>EXPLORING → explorer（C2 / discovery）</code>，<code>EXECUTING → executor（E1 / execute）</code>。核心循环是 <code>unit_tasks.ready_wave</code> 按 <code>depends_on</code> 与写集选出可并行的 task 波次，每个 task 做「<b>会话 → 验收 → 提交 → 合并</b>」：</p>
+<ol>
+  <li><b>容量询问</b>：<code>capacity.session_budget() - active_sessions()</code>，无槽就 <code>STAY</code> 等释放。</li>
+  <li><b>隔离执行</b>：<code>workspace.make_isolated_tree</code> 给每个 task 建轻量 worktree/分支（失败才退回共享路径 + 文件锁）。</li>
+  <li><b>起会话</b>：<code>_run_session → agents/session.py::run()</code>，带角色提示词、模型亲和与租约、沙箱、转录；提示词包含任务目标、deliverable、反馈（返工时带上上次缺陷）。</li>
+  <li><b>客观验收</b>：<code>WS.verify(task, wt, timeout=verify_timeout_s)</code> 跑 <code>verify_commands</code>（默认 120s，可配 60..1200）；超时是失败不是通过。<code>rubric</code> 类任务由 E1/C3 结构化证据审查承接。</li>
+  <li><b>提交与合入</b>：<code>WS.commit_optimistic</code> 控制面提交（subject <code>pipe:</code>）；隔离分支先 <code>_merge_isolated_result</code>：<b>验绿才合入</b>，验红直接丢弃隔离树；真冲突保留冲突标记，由控制面起一次 <code>assembler</code> 会话解决，再复验合并后的主线（<code>_reverify_merged</code>）。</li>
+  <li><b>证据收集</b>：把所有 <code>write_set</code> 文件的 <code>sha256/bytes</code>、各 task 提交的真实 <code>git diff</code>、<code>verify</code> 输出组装成 <code>phase2_deliverable.md</code>，连同一份不被截断的 <code>check_evidence</code> 交给 checker。</li>
+  <li><b>闸门判定</b>：客观验收已失败 → <b>模型审查无权豁免</b>，先定向返工；否则调 <code>_check</code> 判 C2 或 E1。<code>direct</code> 模式且非 high tier 时跳过 E1 模型审查，只看客观验收。</li>
+</ol>
+<div class="box teal"><div class="t">为什么不信执行者自述？</div>task 已提交到 HEAD，<code>git diff HEAD</code> 恒为空，所以代码专门用 <code>_task_diff_text</code> 按每个 task 的提交区间取真实 diff，加上文件 sha256 与验收命令原始输出一起交给独立检查者。检查者看的是证据，不是「我已完成」。</div>
+
+<h3 id="s4c">4.3 C3 汇总 &amp; C4 宏观决策：收成报告，再决定树怎么长</h3>
+<h4>C3 · AGGREGATING（<code>_aggregating</code>）</h4>
+<ul>
+  <li>在 <code>project_snapshot_lock</code> 下从项目工作区收产物：先收 C1 声明的 <code>write_set</code>，再收 task 真实改动过的文件（写集只是软指引）；逐文件算 <code>sha256</code> 写 <code>phase3_aggregated/manifest.json</code>，同名保留文件快照放 <code>_snapshot/</code>。</li>
+  <li>控制面起一次 <code>assembler</code> 会话生成 <code>report.md</code>（标准四节：结论/交付物/验证/限制）、<code>evidence.json</code>、<code>handoff.json</code>（decisions/assumptions/risks/open_questions/evidence），并写三分区 <code>private/ · forward_out/ · reverse_out/</code>。</li>
+  <li><b>跳过规则</b>：<code>direct</code> 跳过 C3 模型审查；<code>standard</code> 单 task 且客观验收通过也跳过；其余走 C3 独立审查。<code>_process_contract_cr</code> 处理兄弟契约升级后的精准刷新。</li>
+</ul>
+<h4>C4 · MACRO_PLANNING（<code>_macro_planning</code>）—— 全树递归的发动机</h4>
+<p>Macro-Planner 输出 <code>phase4_subdivision.json</code>（<code>decomposition_v2</code>），做三选一：</p>
+<table>
+<tr><th>抉择</th><th>条件（提示词口径）</th><th>代码动作</th></tr>
+<tr><td><b>继续拆</b> <code>subdivide:true</code></td><td>存在 ≥2 个可独立交付、独立验收的子目标；先列 <code>aspects</code>（现状/环境/工具/参考/架构/接口/实现/验证/交付/约束）并逐项落到四种状态</td><td>确定性拆分契约校验 <code>_split_children_problem</code> + 经济学闸门（工作区耦合图校正自报 signals）→ 过 C4 → <code>create_children</code> 建子 Unit、写入 <code>child_contract</code> 与 <code>contracts/</code> → 本 Unit 转 <code>WAITING_CHILDREN</code></td></tr>
+<tr><td><b>转执行</b> <code>subdivide:false</code> 且非根</td><td>还缺实现但方向明确</td><td><code>_maybe_replan_after_exploration</code> 基于探索证据 confirm/revise 执行计划 → 转 <code>EXECUTING</code>（<code>phase_mode="REVERSE"</code>）</td></tr>
+<tr><td><b>收尾</b> <code>subdivide:false</code> 且是根</td><td>汇总证据已覆盖目标</td><td>根节点调 <b>F1 终审</b> → 通过后 <code>complete_unit</code> → <code>COMPLETED</code></td></tr>
+</table>
+<p><b>等待子 Unit（<code>_waiting_children</code>）</b>不是干等：健康兄弟继续推进；某个子失败先隔离；全部终态后，若开 <code>adapt_promotion</code>（默认开）先把修复耗尽的失败叶子「提升」为新子 Unit 再拆（每父终身 ≤2 次）；否则把有界子摘要 + 缺口清单（<code>partial_delivery</code>）交给父级，父级必须换策略重试（<code>replaces_unit_id</code>）或显式降级，不能藏失败。父级最后进入 <code>EXECUTING</code> 做反向整合（提示词明确要求它读取子交付并产出父级自己的集成文件，不能只复制子报告）。</p>
+
+<h3 id="s4d">4.4 F1 · 终审：交付前的最后一道、也是唯一一次独立终审</h3>
+<p>只有根 Unit 会进 <code>_final_review</code>。它按严格顺序做 <b>四层确定性 + 模型判定</b>：</p>
+<ol>
+  <li><b>干净快照复验 <code>final_verify.run_final_verify</code></b>：在独立干净快照上重跑全树所有 <code>verify_commands</code> 与冻结的 <code>holdout</code> 判据（控制面执行，不烧模型）。</li>
+  <li><b>交付标准评分卡 <code>delivery_standard.evaluate</code></b>：确定性 8 项检查，落 <code>delivery_scorecard.json</code>：</li>
+</ol>
+<table>
+<tr><th>检查 id</th><th>判什么</th></tr>
+<tr><td><code>brief</code></td><td>任务书完整（目标/交付物/验收标准/rubric/DoD）</td></tr>
+<tr><td><code>report</code> / <code>report_sections</code></td><td>汇总报告存在且非空；含标准四节（结论/交付物/验证/限制）</td></tr>
+<tr><td><code>evidence</code></td><td><code>evidence.json</code> 含 scope + manifest</td></tr>
+<tr><td><code>artifacts</code></td><td>manifest 中每个产物的字节数与 <code>sha256</code> 逐字节校验通过</td></tr>
+<tr><td><code>verification</code></td><td>存在可复现的运行级验收信号，且无已完成任务验收失败</td></tr>
+<tr><td><code>final_verify</code></td><td>干净快照复验全部通过（读第 1 步落盘结果）</td></tr>
+<tr><td><code>tree</code></td><td>Unit 树无失败/未完成成员，部分交付已有明确处置（degraded/pruned/replaced_by）</td></tr>
+</table>
+<ol start="3">
+  <li><b>确定性短路</b>：评分卡有必需项失败 → <b>不花一次模型终审</b>，直接带结构化缺陷定向打回；<code>final_verify</code> 环境故障（如 rc=127）算 <code>infra</code>，不烧轮数也不放行；评分卡根本没评估成功（<code>applicable=false</code>）时，checker 的 pass 也不能放行。</li>
+  <li><b>独立模型终审</b>：大树（≥12 Unit 或 ≥20 变更文件）或 degraded 交付时启用双裁判 panel（<code>_panel_final_check</code>），其余单裁判；统一强制 <code>require_independent=True</code>，排除全树所有生产者模型家族。通过后清人工意见、写 <code>RESULT.md</code> 结果卡；不通过则 <b>只能逐层打回直接子节点</b>（<code>quad_rework.reject_child</code>，禁止跨层穿透），同指纹/超次触发软挂起并通知树外 Topic Manager。</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 920 300" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="s5a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker></defs>
+  <rect x="12" y="12" width="896" height="276" rx="13" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="32" y="40" font-size="13.5" font-weight="700" fill="#1e40af">证据如何逐级汇聚到 F1（所有材料由控制面生成，不由模型自报）</text>
+  <g font-size="11.5" text-anchor="middle">
+  <rect x="32" y="66" width="152" height="52" rx="8" fill="#fff" stroke="#93c5fd"/><text x="108" y="88" font-weight="700" fill="#1e40af">Task 层</text><text x="108" y="106" fill="#475569">sha256 · diff · verify</text>
+  <rect x="222" y="66" width="152" height="52" rx="8" fill="#fff" stroke="#5eead4"/><text x="298" y="88" font-weight="700" fill="#0f766e">Unit 汇总</text><text x="298" y="106" fill="#475569">manifest · report · handoff</text>
+  <rect x="412" y="66" width="152" height="52" rx="8" fill="#fff" stroke="#fcd34d"/><text x="488" y="88" font-weight="700" fill="#92400e">全树证据</text><text x="488" y="106" fill="#475569">brief · holdout · 树清单</text>
+  <rect x="602" y="66" width="152" height="52" rx="8" fill="#fff" stroke="#a78bfa"/><text x="678" y="88" font-weight="700" fill="#5b21b6">F1 控制面</text><text x="678" y="106" fill="#475569">final_verify · scorecard</text>
+  <rect x="792" y="66" width="96" height="52" rx="8" fill="#bbf7d0" stroke="#4ade80"/><text x="840" y="88" font-weight="700" fill="#166534">独立终审</text><text x="840" y="106" fill="#166534">pass/reject</text>
+  </g>
+  <g stroke="#475569" stroke-width="1.6" marker-end="url(#s5a)">
+    <line x1="184" y1="92" x2="218" y2="92"/><line x1="374" y1="92" x2="408" y2="92"/>
+    <line x1="564" y1="92" x2="598" y2="92"/><line x1="754" y1="92" x2="788" y2="92"/>
+  </g>
+  <rect x="32" y="148" width="856" height="118" rx="10" fill="#fff" stroke="#cbd5e1"/>
+  <text x="48" y="172" font-size="12" font-weight="700" fill="#334155">闸门 × 判什么 × 谁判 × 不过怎么办</text>
+  <g font-size="11.2" fill="#475569">
+  <text x="48" y="196">C1 计划对齐与 DAG · 独立 checker(plan 档) · 写反馈重规划 · 确定性校验先行不花模型费</text>
+  <text x="48" y="218">C2 探索证据是否足够 · 独立 checker(discovery 档) · 定向 task 返工 / 逐层打回子节点 · infra 不烧轮</text>
+  <text x="48" y="240">E1 产物与验收 · 独立 checker(execute 档，direct 可跳) · 客观验收失败时模型无权豁免</text>
+  <text x="48" y="262">C3 汇总自洽 · 独立 checker(assembly 档，单任务可跳) → C4 拆/转/收 · F1 确定性评分卡 + 独立终审 · 逐层 reject_child</text>
+  </g>
+</svg>
+<figcaption>图 5 · 五道闸门的证据流与裁决分工（模型档位见第 07 节）</figcaption>
+</figure>
+
+<h2 id="s5">05 · 执行壳与会话引擎：系统怎么"换人干活"</h2>
+<p>这是 v6 系列最重要的架构改动之一：<b>系统经由「壳」使用 agent</b>，流程层完全不知道背后是 Hermes、Claude、Codex、HTTP agent 还是系统外信箱。</p>
+<h3>5.1 <code>agents/shell.py</code> —— 唯一决策点</h3>
+<p><code>resolve(role, agent="") -> ShellDecision(kind, driver, meta)</code>：</p>
+<ul>
+  <li><code>agent</code> 非空（Unit 的 <code>spec.agent</code> 指定）时走 <code>agents/registry.py::route</code>：Unit 指定 &gt; 角色 &gt; 配置 <code>fallbacks</code> &gt; 默认；可用且本机已发现则零配置可用；显式降级会在 <code>meta.degraded / tried</code> 留痕；无 fallback 时 <b>fail-closed</b>，绝不静默换人。</li>
+  <li><code>type: "shell"</code> 配置可指定 <code>agent</code>（CLI 后端）或 <code>api</code>（默认 agent 包住模型 API）；<b>禁止套娃</b>。</li>
+  <li>驱动类型：<code>cli</code>（默认，Hermes / argv 模板）、<code>http</code>、<code>mailbox</code>、<code>api</code>（<code>api_agent.py</code> 多步工具循环）、<code>orca</code>、<code>openai_agents</code>、<code>scripted</code>（测试桩）。</li>
+  <li>选择结果写进日志与转录 <code>meta.shell / meta.backend</code>。</li>
+</ul>
+<h3>5.2 <code>agents/session.py</code> —— 全系统唯一会话入口</h3>
+<p><code>run(role, prompt, cwd, *, session, store, model, fresh, sandbox, agent, ...)</code> 做一条完整链路：</p>
+<ol>
+  <li><b>停止检查最先做</b>：<code>SHUTDOWN.requested()</code> 为真就不起进程、不占模型租约、不读提示词（历史上 SIGTERM 后返工环又起会话导致被 SIGKILL）。</li>
+  <li><b>会话续接</b>：按 <code>(topic, key)</code> 从 <code>SessionStore</code> 取上次 session id；<code>fresh=True</code> 是交接专用（开新会话替代旧会话并覆盖同一槽位，避免死循环）。</li>
+  <li><b>角色提示词</b>：只在新会话拼一次（续会话不再重复拼）。</li>
+  <li><b>壳解析</b>：外部驱动走 <code>_run_via_driver</code>；CLI 走本机路径，并检查 MCP 工具清单注入、输入注入预筛。</li>
+  <li><b>沙箱策略</b>：<code>core/sandbox_policy.decision()</code> 决定开/必须/关。</li>
+  <li><b>模型选型与租约</b>：显式 model 或走 <code>gateways/model</code> 策略；租约键 <code>role#pid#topic:key</code> 保证「每模型并发 ≤1」且不同项目不互抢；同一 <code>(topic, workstream)</code> 槽位保持模型亲和，跨项目不粘住。</li>
+  <li><b>全局会话槽</b>：<code>run()</code> 入口 <code>CAP.acquire_session_slot()</code>，finally <code>release_session_slot()</code>。</li>
+  <li><b>转录与用量桥</b>：写 <code>store/transcripts</code>（提示词、输出、用量、产物），通过 <code>USAGE_SINK</code> 把 tin/tout 回注预算账本；输出护栏命中则拦截。</li>
+</ol>
+<div class="box violet"><div class="t">为什么"模型配置"不散在脚本里？</div><code>__init__.py</code> 的注释记着一段真实教训：以前模型供应散在 5 处，其中 <code>pick_model</code> 甚至用正则解析另一个脚本的文本输出来选模型。现在所有模型访问收口到 <code>gateways/model</code>（<code>llm/</code> 只是兼容入口），其他模块不再直接碰 HTTP。</div>
+
+<h2 id="s6">06 · 工作区、并行与沙箱：让多个 agent 同改一个仓库不出事</h2>
+<h3>6.1 乐观并发的真实流程</h3>
+<p>一个 Topic 只有一个项目级工作区 <code>&lt;topic&gt;/workspace</code>（一个 Git 仓库），所有 Unit 共享同一棵树。并行波内每个 task 用 <code>workspace.make_isolated_tree</code> 建临时 worktree/分支，于是形成两级并行：</p>
+<ul>
+  <li><b>Unit 级并行</b>：<code>quad_runner.step()</code> 用 <code>ThreadPoolExecutor</code> + <code>FIRST_COMPLETED</code> 连续补位，慢 Unit 不拖住整波；出现 fatal 信号（pause/budget/infra_pause/error_pause）立即停止补位。</li>
+  <li><b>Task 级并行</b>：<code>unit_tasks.ready_wave</code> 选 DAG 就绪节点，写集不相交的并行；每个 task 独立 worktree，<code>commit_optimistic</code> 提交到分支，<code>_merge_isolated_result</code> 验绿后 <code>git merge</code> 回主线并复验；真冲突由 <code>assembler</code> 会话解决。</li>
+</ul>
+<p><b>写集 <code>write_set</code> 是软分工建议</b>、不是硬权限：代码明确按 task 的真实改动清单收产物；但 <code>config/frozen.json</code> 定义的<b>冻结区是硬闸</b>，命中就回滚该 task 改动并记 <code>unit.task.policy_rejected</code>。还有一道防「执行者自己 commit」的检查（<code>_self_commit_violation</code>）：控制面提交统一以 <code>pipe:</code> 开头，其他提交若引入冻结区会被拦。</p>
+
+<h3>6.2 沙箱策略（真实代码）</h3>
+<p><code>core/sandbox_policy.py::decision()</code> 读 <code>config/runtime.json</code> 的 <code>sandbox</code>，三档：<code>auto</code>（默认：Linux 要求 bwrap 且 fail-closed；其他平台显式降级为 off 并留痕）、<code>required</code>（任何平台都要 bwrap，缺了拒绝起会话）、<code>off</code>（显式关闭）。<code>runtime/sandbox.py</code> 提供 <code>wrap / wrap_overlay_session / wrap_quad / wrap_argv</code>，做路径收敛、网络命名空间、只读系统绑定、pydeps 隔离等。</p>
+
+<figure>
+<svg viewBox="0 0 920 350" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="s6a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker></defs>
+  <rect x="12" y="12" width="896" height="326" rx="13" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="32" y="40" font-size="13.5" font-weight="700" fill="#0f766e">一个 Task 的完整执行时序（_run_shared_task + _merge_isolated_result）</text>
+  <g font-size="11.5" text-anchor="middle" font-weight="700">
+    <rect x="40" y="56" width="128" height="30" rx="6" fill="#dbeafe" stroke="#60a5fa"/><text x="104" y="76" fill="#1e40af">控制面 quad_runner</text>
+    <rect x="228" y="56" width="128" height="30" rx="6" fill="#ccfbf1" stroke="#2dd4bf"/><text x="292" y="76" fill="#0f766e">隔离 worktree</text>
+    <rect x="416" y="56" width="128" height="30" rx="6" fill="#fef3c7" stroke="#fcd34d"/><text x="480" y="76" fill="#92400e">执行壳 / 会话</text>
+    <rect x="604" y="56" width="128" height="30" rx="6" fill="#ede9fe" stroke="#a78bfa"/><text x="668" y="76" fill="#5b21b6">独立 Checker</text>
+    <rect x="782" y="56" width="116" height="30" rx="6" fill="#e2e8f0" stroke="#94a3b8"/><text x="840" y="76" fill="#334155">项目主线</text>
+  </g>
+  <g stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3 3">
+    <line x1="104" y1="92" x2="104" y2="320"/><line x1="292" y1="92" x2="292" y2="320"/>
+    <line x1="480" y1="92" x2="480" y2="320"/><line x1="668" y1="92" x2="668" y2="320"/>
+    <line x1="840" y1="92" x2="840" y2="320"/>
+  </g>
+  <g font-size="11" fill="#1e293b">
+    <line x1="104" y1="112" x2="286" y2="112" stroke="#475569" marker-end="url(#s6a)"/><text x="116" y="107">① make_isolated_tree + 读 base_ref</text>
+    <line x1="292" y1="142" x2="474" y2="142" stroke="#475569" marker-end="url(#s6a)"/><text x="304" y="137">② _run_session(prompt, cwd=task_wt)</text>
+    <line x1="480" y1="172" x2="296" y2="172" stroke="#475569" marker-end="url(#s6a)"/><text x="306" y="167">③ 输出 + 模型 + session_id（写转录）</text>
+    <line x1="292" y1="202" x2="296" y2="202" stroke="#475569"/><text x="304" y="197">④ WS.verify(verify_commands) → 验红丢弃分支</text>
+    <line x1="292" y1="232" x2="296" y2="232" stroke="#475569"/><text x="304" y="227">⑤ commit_optimistic → 冻结区/写集检查</text>
+    <line x1="104" y1="262" x2="834" y2="262" stroke="#475569" marker-end="url(#s6a)"/><text x="116" y="257">⑥ 验绿才 merge_isolated_branch → _reverify_merged（冲突请 assembler 解决）</text>
+    <line x1="104" y1="296" x2="662" y2="296" stroke="#475569" marker-end="url(#s6a)"/><text x="116" y="291">⑦ 汇总 sha256 + 真实 diff + verify 输出 → C2/E1 独立审查</text>
+  </g>
+</svg>
+<figcaption>图 6 · Task 级执行时序：会话与验收都在隔离分支完成，验绿才合入主线</figcaption>
+</figure>
+
+<h2 id="s7">07 · 生产与判断分离：怎么防止"自己给自己打满分"</h2>
+<p>这一条在代码里由 <code>ops/checker.py</code> + <code>quad_runner._check</code> 共同落地，是整系统最讲究的部分：</p>
+<ol>
+  <li><b>闸门分档选模</b>（<code>GATE_POLICY</code>）：中段闸门 <code>discovery / plan / execute / assembly / macro</code> 用 <code>rank ∈ [36, 43]</code>、<code>rounds=2</code>；终审 <code>final ∈ [44, 100]</code>、<code>rounds=1</code>。注释解释了为什么中段不吃最高分模型：47 分那批留给生产者，审查流量挤高档会引发 429/502。<b>rounds 是返工预算，不是"到点放行"</b>。</li>
+  <li><b>排除生产者</b>：<code>_check</code> 把 <code>producer_models</code>（全树执行者 + planner）传给 checker，要求跨家族/跨厂商盲审，F1 更强制 <code>require_independent=True</code>；<code>providers.family()</code> 以 <code>model-rank.json</code> 为唯一口径，防止模型别名绕过跨家族约束。</li>
+  <li><b>单家族降级不放水</b>：<code>standard/full</code> 默认要求跨家族；当环境真的只有一个家族时，降级为同家族隔离，但把 pass 阈值 <code>confidence</code> 与 <code>evidence_coverage</code> 双双抬到 <b>0.75</b>（正常 0.5），并在 verdict 标注 <code>family_degraded=True</code>。</li>
+  <li><b>低置信度 pass 降级</b>：checker 自报 <code>confidence</code> 或 <code>evidence_coverage</code> 低于阈值 → pass 强制降为返工复核；字段缺失不惩罚（量不到 ≠ 低，显式 0.0 才是低）。</li>
+  <li><b>infra 与 reject 严格分开</b>：上游 429/超时/非 JSON → <code>VerdictKind.INFRA</code>，<b>不烧返工轮数</b>；连续 infra 达阈值才熔断暂停。</li>
+  <li><b>反馈学习环</b>：每次判定写 <code>attempt_ledger.jsonl</code>，<code>progress_ledger.assess</code> 检测停滞（同指纹）、<code>calibration.tune</code> 有界调阈值并留痕。</li>
+  <li><b>F1 双裁判 Panel</b>：<code>_panel_final_check</code> 在 <code>AGENT_STACK_F1_PANEL</code> 开且规模/降级命中时启用多裁判（<code>debate / panel</code> 模式，最多 7 人），额外调用计入 topic 预算；panel 不可用时回落单裁判独立终审，<b>仍然不降级放行</b>。</li>
+</ol>
+
+<h2 id="s8">08 · 并发准入与预算：谁先干活、什么时候刹车</h2>
+<div class="box rose">
+<div class="t">⚠ 这里文档与代码有明显代差，务必以代码为准</div>
+<p style="margin:4px 0"><code>AGENTS.md</code> 描述的「设计上限 = system_budget_mb ÷ 实测会话峰值；设备紧时按可用内存减 300MB 的 75% 收紧」在 <code>runtime/capacity.py</code> 里已被 <b>2026-11-22 用户口径</b>替换：<code>plan()</code> 明写「所有限制都应该是等达到高占用再设限制，不要有任何提前设置限制」，<b>不按每会话预估 MB 折算</b>。75% 收紧仍存在于 <code>hardware_allowance_mb()</code>，但真正的准入门是 <code>system_slots()</code> 里的下面几条真实边界。</p>
+</div>
+<p><code>runtime/capacity.py::system_slots(requested)</code> 是三层（多 Topic / 同 Topic 多 Unit / 同 Unit 多 task）<b>唯一的准入函数</b>，规则按优先级：</p>
+<ol>
+  <li><b>会话槽总量</b>：<code>min(设计上限, 硬件额度)</code>；设计上限 = <code>system_budget_mb / 实测会话峰值 EMA</code>，<b>无实测样本时只放 1 路取样</b>（绝不拿常量冒充实测），硬上限 64。</li>
+  <li><b>MemAvailable ≤ 300MB</b> → 0（已有会话继续，不新增，防 OOM）。</li>
+  <li><b>API 观测饱和</b> → 0（已有会话继续）。</li>
+  <li><b>CPU ≥ 90%</b> → 维持当前数量不新增；若当前 0 活跃，允许起 1 路探活避免永久停摆。</li>
+  <li><b>PSI 高压</b> → 压低低优先级（其他 Topic / 后台），高优先级 task/unit 仍受限放行。</li>
+  <li>其余：放行 <code>min(请求数, 上限 - 活跃)</code>。</li>
+</ol>
+<p><b>优先级</b>（<code>priority_scope</code>，数值越小越先）：<code>PRIORITY_TASK &gt; PRIORITY_UNIT &gt; PRIORITY_TOPIC &gt; 后台</code>；释放槽位同样按此优先发。租约由 <code>acquire_session_lease</code> 原子发放，带心跳续租与 PID 判活。</p>
+
+<figure>
+<svg viewBox="0 0 900 330" xmlns="http://www.w3.org/2000/svg">
+  <rect x="12" y="12" width="876" height="306" rx="13" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="32" y="40" font-size="13.5" font-weight="700" fill="#be123c">system_slots() 真实决策顺序（runtime/capacity.py::492）</text>
+  <g font-size="11.8">
+  <rect x="32" y="60" width="180" height="52" rx="8" fill="#fff" stroke="#93c5fd"/><text x="46" y="82" font-weight="700" fill="#1e40af">无实测样本？</text><text x="46" y="102" fill="#475569">→ 只放 1 路取样</text>
+  <rect x="236" y="60" width="180" height="52" rx="8" fill="#fff" stroke="#fca5a5"/><text x="250" y="82" font-weight="700" fill="#be123c">MemAvailable ≤ 300MB？</text><text x="250" y="102" fill="#475569">→ 0（防 OOM）</text>
+  <rect x="440" y="60" width="180" height="52" rx="8" fill="#fff" stroke="#fcd34d"/><text x="454" y="82" font-weight="700" fill="#92400e">API 饱和？</text><text x="454" y="102" fill="#475569">→ 0（等供给恢复）</text>
+  <rect x="644" y="60" width="220" height="52" rx="8" fill="#fff" stroke="#fcd34d"/><text x="658" y="82" font-weight="700" fill="#92400e">CPU ≥ 90% 且有活跃？</text><text x="658" y="102" fill="#475569">→ 0（维持当前，不抖）</text>
+  <rect x="32" y="140" width="400" height="60" rx="8" fill="#ccfbf1" stroke="#14b8a6"/>
+  <text x="48" y="164" font-weight="700" fill="#0f766e">放行 min(请求数, 槽总量 - 活跃会话数)</text>
+  <text x="48" y="185" fill="#115e59">PSI 高压时再压低低优先级；高优先级受限放行</text>
+  <rect x="456" y="140" width="408" height="60" rx="8" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="472" y="164" font-weight="700" fill="#1e40af">槽总量 = min(设计上限, 硬件额度)</text>
+  <text x="472" y="185" fill="#1d4ed8">设计上限=4096MB÷实测峰值EMA（硬顶64）；硬件紧时可用-300MB 的 75%</text>
+  <rect x="32" y="224" width="832" height="76" rx="9" fill="#fff" stroke="#cbd5e1"/>
+  <text x="48" y="248" font-weight="700" fill="#334155">三层共享这一把闸，且按优先级排队</text>
+  <text x="48" y="272" fill="#475569">同 Unit 内 task（PRIORITY_TASK） &gt; 同 Topic 的 Unit（PRIORITY_UNIT） &gt; 其他 Topic &gt; 后台自主</text>
+  <text x="48" y="291" fill="#64748b">槽位以文件租约原子发放 + 心跳续租 + PID 判活；停发时已有会话照常跑完</text>
+  </g>
+</svg>
+<figcaption>图 7 · 并发准入决策顺序：只有真实高占用边界才刹车，不做提前性能预估</figcaption>
+</figure>
+
+<h3>预算与收敛降级</h3>
+<p><code>config/limits.json::unit</code> 的真实值：<code>max_depth=0 / max_total_units=0 / dynamic_budget=true</code>（不设固定树深与单元总数，由真实 calls/tokens/时长反推）；<code>topic_max_calls=3000</code>、<code>topic_max_tokens=10000000</code>、<code>topic_max_active_wall_h=72</code>、<code>session_timeout_s=900</code>、<code>budget_soft_ratio=0.8</code>、<code>max_repair=3 / max_supplement=2 / contract_revision_cap=3</code>。子 Unit 的 <code>budget_share</code> 合计 ≤0.85，父级保留 ≥15%。</p>
+<p>当预算逼近软上限，<code>_convergence_state</code> + <code>critical_path.analyze</code> 做确定性降级：把并行波压成串行（<code>wave_cap</code>）并只跑关键路径，把剩余预算留给整合与 F1；越过硬上限则 <code>_pause_for_budget</code> 暂停派发，不发新会话。</p>
+
+<h2 id="s9">09 · 失败、返工与治理：为什么它不会"卡死"也不会"假装成功"</h2>
+<p>这套系统把失败分成多种明确类型，每种走不同处置，绝不混成一句「失败」：</p>
+<table>
+<tr><th>失败类型</th><th>代码判定</th><th>处置</th></tr>
+<tr><td>返工（缺陷）</td><td>checker <code>reject</code> + 结构化 <code>issues/categories/severity</code></td><td><code>_schedule_task_rework</code> 把反馈写进 <code>task_feedback</code>；F1/子级缺陷走 <code>quad_rework.reject_child</code> <b>严格逐层打回直接子节点</b>，深层目标逐层传导；同指纹/超次 → 软挂起 + 通知 Topic Manager</td></tr>
+<tr><td>客观验收失败</td><td><code>verify_commands</code> 失败/超时或冻结区命中</td><td>隔离分支直接丢弃；共享路径回滚；模型审查无权豁免；记 <code>needs_review</code> 并定向返工</td></tr>
+<tr><td><code>infra</code></td><td>上游 429/超时/非 JSON、复验环境故障</td><td><b>不烧返工轮数</b>；连续达 <code>infra_pause_streak=3</code> 才暂停分支并冷却自愈</td></tr>
+<tr><td>步骤异常</td><td>通用异常 <code>step_error</code> 连续累积</td><td>单 Unit 隔离；连续触顶原生暂停（<code>err-&lt;uid&gt;...</code>），人工 <code>quad_resume</code> 后再试</td></tr>
+<tr><td>子分支失败</td><td>子 Unit <code>FAILED</code></td><td>健康兄弟继续；<code>adapt_promotion</code> 提升失败叶子再拆（每父 ≤2）；否则父级拿 <code>partial_delivery</code> 换策略重试（<code>replaces_unit_id</code>）或显式降级，必须有处置才能过评分卡</td></tr>
+<tr><td>调度图损坏</td><td>父缺失 / 等待环 / 依赖退役</td><td><code>_safe_refresh</code> fail-closed 判根失败并投影，不带着坏图空转</td></tr>
+</table>
+
+<figure>
+<svg viewBox="0 0 920 280" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="s9a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker></defs>
+  <rect x="12" y="12" width="896" height="256" rx="13" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="32" y="40" font-size="13.5" font-weight="700" fill="#5b21b6">失败升级与树外治理闭环</text>
+  <g font-size="11.5">
+  <rect x="32" y="64" width="160" height="50" rx="8" fill="#fff1f2" stroke="#fda4af"/><text x="48" y="86" font-weight="700" fill="#9f1239">打回触顶 / 契约僵局</text><text x="48" y="104" fill="#475569">同指纹 · 超次 · 升级</text>
+  <rect x="228" y="64" width="176" height="50" rx="8" fill="#f5f3ff" stroke="#c4b5fd"/><text x="244" y="86" font-weight="700" fill="#5b21b6">quad_governance</text><text x="244" y="104" fill="#475569">请求落 governance/requests/</text>
+  <rect x="440" y="64" width="176" height="50" rx="8" fill="#eff6ff" stroke="#93c5fd"/><text x="456" y="86" font-weight="700" fill="#1e40af">树外 Topic Manager</text><text x="456" y="104" fill="#475569">agents/manager.py 决策</text>
+  <rect x="652" y="64" width="236" height="50" rx="8" fill="#ccfbf1" stroke="#2dd4bf"/><text x="668" y="86" font-weight="700" fill="#0f766e">quad_intervention 安全点队列</text><text x="668" y="104" fill="#475569">下一拍 step() 自动执行</text>
+  </g>
+  <g stroke="#475569" stroke-width="1.5" marker-end="url(#s9a)">
+    <line x1="192" y1="89" x2="224" y2="89"/><line x1="404" y1="89" x2="436" y2="89"/>
+    <line x1="616" y1="89" x2="648" y2="89"/>
+  </g>
+  <rect x="32" y="142" width="856" height="106" rx="9" fill="#fff" stroke="#cbd5e1"/>
+  <text x="48" y="166" font-size="11.8" font-weight="700" fill="#334155">九类可执行治理动作（GOVERNANCE_ACTIONS）</text>
+  <text x="48" y="190" font-size="11.5" fill="#475569">inject_directive（注入约束）· prune_and_replan（剪枝重拆）· force_split / force_merge（改粒度）</text>
+  <text x="48" y="212" font-size="11.5" fill="#475569">arbitrate_contract（接口拍板）· rebalance_shares · prune_subtree · reparent_subtree · merge_siblings</text>
+  <text x="48" y="234" font-size="11.5" fill="#64748b">仅当 Manager 也无解或全局预算熔断（budget_circuit_open）时才停机上报；其余不直接判整棵树死刑。</text>
+</svg>
+<figcaption>图 8 · 失败不是成功：有界返工 → 软挂起 → 树外治理，而不是无限重试或伪装交付</figcaption>
+</figure>
+
+<h3>崩溃一致性与安全点</h3>
+<ul>
+  <li><b>原子写 + record tag</b>：<code>QuadStore._atomic</code> 写临时文件 + <code>fsync</code> + <code>os.replace</code> + 目录 <code>fsync</code>；坏账隔离副本（<code>*.corrupt-*</code>）不吞不砖全表。</li>
+  <li><b>告警/干预/返工/升级都用 journal</b>：进程在任意两步间被杀，下一拍 <code>recover_pending</code> 续完，不做一半提交一半。</li>
+  <li><b>children 事务标记</b>：<code>_children-transaction.json</code> 保证「建子节点」与「父转 WAITING_CHILDREN」可恢复。</li>
+  <li><b>epoch fence</b>：返工递增 epoch，旧会话/旧 checker 的结论返回即丢弃。</li>
+  <li><b>优雅停止</b>：SIGTERM / HALTED 只置标志，不打断正在跑的会话，但禁止起新会话；租约最后释放，避免「我还活着但锁没了」的双跑窗口。</li>
+</ul>
+
+<h2 id="s10">10 · 数据落盘与对外接口（次要，速览）</h2>
+<h3>10.1 关键目录（代码推导出的数据形状）</h3>
+<pre><code>~/topics/&lt;topic&gt;/
+  meta.json                    # Topic 账本：phase/priority/engine_version/unit_id/budget/...
+  brief.json · BRIEF.md        # 任务书（可验收合同）
+  holdout.json                 # 冻结隐藏判据
+  delivery_scorecard.json · RESULT.md   # F1 评分卡与结果卡
+  intake-journal.json          # 受理崩溃续提
+  events.jsonl                 # Topic 事件
+  transcripts/  captures/      # 每轮提示词/输出/用量/产物转录
+  governance/requests/         # 树外治理请求
+  workspace/                   # 项目级 Git 工作区（所有 Unit/Task 共享）
+  nodes/&lt;unit_id&gt;/
+    unit.json                  # QuadUnit 当前状态（CAS rev）
+    events.jsonl               # 该 Unit 事件流
+    checks/C1.json … F1.json   # 五道闸门的判定
+    phase1_plan.json           # C1 计划（micro_plan_v2）
+    phase1_knowledge.md / phase1_warnings.json
+    phase2_deliverable.md      # C2/E1 证据材料
+    task_runs.json · task_feedback/
+    phase3_aggregated/         # report.md · evidence.json · manifest.json · handoff.json · _snapshot/
+    phase4_subdivision.json    # C4 决策（decomposition_v2）
+    private/ · forward_out/ · reverse_out/   # 三分区可见性
+    child_deliverables.json    # 有界子交付摘要（防 prompt 随子树线性膨胀）
+~/life/                        # 运行账本、事件、心跳、租约、HALTED、needs-human.jsonl
+~/deliverables/&lt;topic&gt;/       # 交付包：README/report/files/manifest</code></pre>
+
+<h3>10.2 对外接口与常驻服务</h3>
+<table>
+<tr><th>入口 / 服务</th><th>端口 / 触发</th><th>一句话作用</th></tr>
+<tr><td><code>bin/agent-stack</code>（bash，1991 行）</td><td>CLI</td><td>人类总入口：<code>submit / flow / brief / result / delivery / loop / halt / doctor / config / arch</code> 等</td></tr>
+<tr><td><code>scripts/flow.py</code></td><td>CLI</td><td>流程控制面：<code>run [--loop] / submit / brief / result / status / interventions</code></td></tr>
+<tr><td><code>scripts/agent-gateway.py</code></td><td>默认 <code>127.0.0.1:9300</code></td><td>程序/外部 agent 的 HTTP 接口：<code>/v1/tasks</code>、<code>/v1/tasks/&lt;name&gt;/transcripts</code>、<code>/v1/deliveries</code>、A2A Agent Card、push 回调、webhook triggers；分级 token 鉴权</td></tr>
+<tr><td><code>scripts/agent-inbox.py</code></td><td>文件信箱</td><td>系统外 agent 取任务、写回结果与产物</td></tr>
+<tr><td><code>scripts/agent-dashboard.py</code></td><td>:9200</td><td>给人看的控制台（与 <code>apps/</code> 只读数据层）</td></tr>
+<tr><td><code>systemd/agent-flow.service</code></td><td>常驻</td><td><code>flow.py run --loop</code> —— 主推进器</td></tr>
+<tr><td><code>agent-autonomy / agent-supervisor / agent-bridge / agent-system-manager</code></td><td>常驻 / path</td><td>自主立项、监督自愈、agent 间消息、系统体检；<code>agent-daily-digest.timer</code> 每日 08:30 死人开关</td></tr>
+</table>
+
+<h2 id="s11">11 · 实证校对：文档与真实代码不一致的地方</h2>
+<p>你特别要求「不要过于相信已有文档」，下面是从 <code>AGENTS.md</code> / 模块注释与真实代码逐条对照后确认的差异。这些不是吹毛求疵，都会影响你对系统行为的理解：</p>
+<table>
+<tr><th>#</th><th>文档说法</th><th>真实代码</th><th>影响</th></tr>
+<tr><td>1</td><td><code>AGENTS.md</code> 标题写 <b>agent-stack v6.80</b></td><td><code>pyproject.toml</code> 与 <code>__init__.py</code> 均为 <b>6.85.0</b></td><td>版本口径以代码为准</td></tr>
+<tr><td>2</td><td>并发准入：「设计上限 ÷ 实测会话峰值；设备紧时按可用内存减 300MB 的 75% 收紧」</td><td><code>capacity.plan()</code> 明确改为「利用率闸」：<b>不按每会话预估 MB 折算</b>；真闸只有 MemAvailable≤300MB、CPU≥90%、API 饱和、PSI 高压。75% 仍在 <code>hardware_allowance_mb()</code> 中，但不再单独决定并发</td><td><b>最关键差异</b>：设备上的实际并行度会比文档描述更激进</td></tr>
+<tr><td>3</td><td>九态线性顺序 <code>INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN</code></td><td><code>ALLOWED_TRANSITIONS</code> 中 <code>EXECUTING → AGGREGATING|WAITING_CHILDREN</code>，<code>AGGREGATING → MACRO_PLANNING</code>，<code>MACRO_PLANNING → WAITING_CHILDREN|EXECUTING|COMPLETED</code>，<code>WAITING_CHILDREN → EXECUTING</code>；<code>MICRO_PLANNING</code> 可直跳 <code>EXECUTING</code></td><td>C4 的「拆/转执行/收尾」落地在 <code>MACRO_PLANNING</code> 的出边上；父级整合发生在 <code>WAITING_CHILDREN → EXECUTING</code></td></tr>
+<tr><td>4</td><td>「<code>direct</code> 跳过 C2/C3 冗余审查」</td><td>更精确：C1 通过后直接 <code>EXECUTING</code>（跳过 EXPLORING/C2）；执行时跳过 E1 模型审查；汇总时跳过 C3 模型审查（<code>_aggregating</code> 的 <code>if direct</code>）；<b>客观 <code>verify_commands</code> 与产物落盘始终保留</b>。此外 <code>standard</code> 单任务且客观验收通过也跳 C3 模型审查</td><td>fast path 比文档描述更果断，但并非「没有验收」</td></tr>
+<tr><td>5</td><td>「<code>human</code> 独占 P0」的注释仍留在 <code>enums.py</code></td><td><code>PRIORITY_OF</code> 中 <code>human=0</code>、<code>external=0</code> <b>同档 P0</b>（2026-11-05 改）</td><td>外部提交与人提交进同一优先队列</td></tr>
+<tr><td>6</td><td>「standard/full 默认要求跨模型家族盲审，单家族明确降级并提高阈值」</td><td>属实，且具体阈值和档位为：单家族降级 <code>confidence/evidence_coverage ≥ 0.75</code>（正常 0.5）；<code>GATE_POLICY</code> 中段 36–43（rounds=2）、final 44–100（rounds=1）、life 36–43</td><td>补充了文档没写的量化口径</td></tr>
+<tr><td>7</td><td>「非 Linux 的 <code>sandbox:auto</code> 会显式关闭 OS 隔离」</td><td>属实，但策略已抽象为 <code>core/sandbox_policy.py</code> 的 <code>auto/required/off</code> 三档，<code>required</code> 在任何平台无 bwrap 都 fail-closed</td><td>可按需强制沙箱</td></tr>
+<tr><td>8</td><td>「C1/C4 的字段长度与 serial_reason/parallel_reason 为软提示 warnings」</td><td>属实，<code>micro_problems</code> 硬拒结构/DAG 问题，<code>micro_warnings</code> 写 <code>phase1_warnings.json</code> 不打断</td><td>软硬边界清晰</td></tr>
+</table>
+
+<h2 id="s12">12 · 上手路径与关键文件索引</h2>
+<h3>按"想懂什么 → 读哪个文件"查找</h3>
+<table>
+<tr><th>想搞清楚</th><th>直接读（按优先级）</th></tr>
+<tr><td>整体入口与常驻循环</td><td><code>bin/agent-stack</code> → <code>scripts/flow.py</code> → <code>flow/runner.py</code> → <code>ops/loopd.py</code></td></tr>
+<tr><td>目标如何变成账本</td><td><code>flow/intake.py</code> → <code>flow/task_brief.py</code> → <code>store/topic.py</code></td></tr>
+<tr><td><b>主控逻辑（最核心）</b></td><td><code>flow/quad_runner.py</code>（<code>step</code> 5316、<code>_step_unit</code> 5118、<code>_micro_planning</code> 1761、<code>_explore_or_execute</code> 2885、<code>_aggregating</code> 3333、<code>_macro_planning</code> 3991、<code>_final_review</code> 4416、<code>_check</code> 1201）+ <code>flow/quad_schedule.py</code> + <code>contracts/unit.py</code></td></tr>
+<tr><td>检查者如何独立判定</td><td><code>ops/checker.py</code>（<code>GATE_POLICY / choose_auditor / normalize</code>）、<code>gateways/model/policy.py</code></td></tr>
+<tr><td>会话 / 执行壳 / 换 agent</td><td><code>agents/shell.py</code> → <code>agents/session.py</code> → <code>agents/registry.py</code> → <code>agents/drivers/</code></td></tr>
+<tr><td>并行隔离与资源闸</td><td><code>flow/workspace.py</code>、<code>runtime/capacity.py</code>、<code>runtime/admission.py</code>、<code>core/sandbox_policy.py</code></td></tr>
+<tr><td>失败、返工、树外治理</td><td><code>flow/quad_rework.py</code>、<code>flow/quad_escalation.py</code>、<code>flow/quad_governance.py</code>、<code>flow/quad_intervention.py</code></td></tr>
+<tr><td>交付标准与收口</td><td><code>flow/final_verify.py</code> → <code>flow/delivery_standard.py</code> → <code>flow/deliverables.py</code> → <code>flow/delivery_dispatch.py</code></td></tr>
+</table>
+
+<h3>常用验证命令</h3>
+<pre><code>python3 scripts/arch-map.py --check      # 分层依赖锁（本次实测 0 项失败）
+python3 tests/run-local.py               # 脚本式测试聚合入口（不要用 pytest）
+python3 -m agent_stack.wiring            # 打印当前生效的端口实现
+bin/agent-stack status                   # 系统总览
+bin/agent-stack submit "目标"             # 提交 Quad Topic
+bin/agent-stack brief &lt;topic&gt;             # 看系统如何理解目标
+bin/agent-stack result &lt;topic&gt;            # 看交付结果卡
+bin/agent-stack flow run --loop          # 常驻推进器（生产由 systemd 拉起）</code></pre>
+
+<div class="box teal" style="margin-top:34px">
+<div class="t">最后再用三句话收束</div>
+<ol style="margin:4px 0">
+  <li><b>它是什么</b>：一个「把一句话目标变成可验收交付物」的递归多智能体交付系统，控制面完全是确定性 Python 程序，模型只是可被替换的劳动力与质检员。</li>
+  <li><b>它怎么跑</b>：常驻推进器一拍一拍推进 Unit 树；每个节点过 C1→(C2/E1)→C3→C4，根节点多一道 F1；所有并行都在一个 Git 工作区里靠隔离分支和「验绿才合入」协同。</li>
+  <li><b>它凭什么可信</b>：生产与判断分离（独立跨家族盲审）、程序负责落权（任务书、评分卡、CAS、epoch fence、原子 journal）、失败不是成功（有界返工 → 局部隔离 → 树外治理 → 不伪造交付）。</li>
+</ol>
+</div>
+<p class="src" style="text-align:center;margin-top:30px">本文所有结论均来自 v6.85.0 源码逐模块核对；图中状态、字段名、函数与阈值均可在对应文件直接检索验证。</p>
+</main>
+</div>
+</body>
+</html>

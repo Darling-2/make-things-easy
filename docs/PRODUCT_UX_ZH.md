@@ -61,7 +61,8 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
 
 ## 上手（apps/onboarding.py）
 
-`flow.py setup` 只查阻塞项（Python、agent 后端、数据目录），
+`agent-stack setup`（等价 `flow.py setup`，`doctor --quick` 亦通）
+只查阻塞项（Python、agent 后端、数据目录），
 结论先行、只给一条下一步、红项必带修法；ready 时直接给示例
 任务命令。默认只读探测；`setup --init` 是最小配置向导：
 建数据目录、从样例生成 agents.json（已存在绝不覆盖）、
@@ -96,10 +97,10 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
 ## 未完成（诚实标注）
 
 - 驾驶舱页面已落地为独立 `/cockpit`（待我决定队列 + 任务卡 +
-  决策按钮/暂停/恢复/验收，与 CLI 同源动作白名单）；它与
-  dashboard「唯一入口」旧约定的关系待整合时拍板：升为默认入口
-  或折进 console 总览后删除。flow/obs 降为下钻、删演示数据与
-  重复轮询随该决策一起做。
+  决策按钮/暂停/恢复/验收，与 CLI 同源动作白名单）；2026-12-26
+  已从控制台导航与总览「待你处理」卡提供直达入口（不再隐形），
+  默认入口仍为 `/console`；是否升默认入口或折进总览后删除，待
+  后续产品决定。flow/obs 降为下钻、删重复轮询随该决策推进。
 - brief 版本化 amendment（改目标使受影响计划失效的显式账本）
   尚未落地；pause --instruction 是当前等价路径。
 - doctor --full 仍是 bash 内部清单；quick 已收敛，full 待迁移

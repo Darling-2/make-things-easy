@@ -183,7 +183,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（255 个，[A14] 会核对这张表）
+### 14.1 单测清单（257 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -193,6 +193,8 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v682_closure.py` | v6.82 闭环：scripts 预算单一源、console 身份不可冒充、冻结路径第二梯队、digest 旋钮删除、dashboard op 全入口、token 用量接缝结算 |
 | `test_v683_batch.py` | v6.83 批次：promotion 接线默认开有界、计数器持久化重启不清零、quad_runner 拆分同一性 |
 | `test_config_paths.py` | 配置路径唯一推导：ROOT/HOME 优先级、drivers/execution/limits/supply/session/frozen 同树、重绑优先、~ 展开 |
+| `test_config_cli_upgrade.py` | 配置解释器/场景预设只读契约：生效域说明、未知旋钮拒绝、JSON 契约、首启 setup 接线 |
+| `test_console_series_tokens.py` | 控制台生命带 tokens 口径：已知 usage 累加、探活/本地拦截排除、未知 usage 标 partial 不冒充完整 |
 | `test_agent_shell.py` | Agent 壳：agent/API 可换、默认 agent 工具循环、路径越界、会话经壳落转录 |
 | `test_api_pressure.py` | 观测到的 API 饱和必须压住并发 |
 | `test_autonomy.py` | 自主探索驱动器：该跑时真跑、不该跑时真停 |

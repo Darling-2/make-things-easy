@@ -75,6 +75,12 @@ def _critical_targets(findings: list[dict]) -> list[dict]:
 
 
 def main() -> int:
+    import shutil
+    if not Path(HERMES).is_file() and not shutil.which(HERMES):
+        # 扫描器未安装 ≠ 扫描失败：别把"没配 hermes"写成 due 的维护红，
+        # 那会训练人忽略真正的 CRITICAL 告警。
+        print(f"供应链扫描器不可用（{HERMES}），本轮跳过（非维护失败）。")
+        return 0
     r = PEXEC.run([HERMES, "security", "audit", "--json"], timeout=600)
     doc = extract_json(r.out)
     if not isinstance(doc, dict) or "findings" not in doc:

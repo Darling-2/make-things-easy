@@ -80,7 +80,8 @@ def quick_check(*, backend=None, topics_root: Path | None = None,
             from agent_stack.store.topic import TopicStore
             root = TopicStore().root
         except Exception:  # noqa: swallow（路径推导失败按不可写报阻塞）
-            root = Path.home() / "topics"
+            from agent_stack.runtime.paths import topics_dir as _paths_topics_dir
+            root = _paths_topics_dir()
     probe = root
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
@@ -151,8 +152,12 @@ def init_minimal(*, config_dir: Path | None = None,
     """
     import shutil
     which = which or shutil.which
-    root = Path(__file__).resolve().parents[3]
-    config_dir = Path(config_dir) if config_dir else root / "config"
+    if config_dir is None:
+        # 唯一推导走 runtime.paths.config_dir()：认 AGENT_STACK_ROOT，
+        # 不再把源码树写死（隔离环境下曾把配置写回源码树）。
+        from agent_stack.runtime.paths import config_dir as _paths_config_dir
+        config_dir = _paths_config_dir()
+    config_dir = Path(config_dir)
     steps: list[dict] = []
 
     for label, path in (("任务数据目录", topics_root),

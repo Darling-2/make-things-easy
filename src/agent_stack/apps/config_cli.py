@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 from agent_stack.runtime.paths import home, life_dir, stack_root
 
-__all__ = ["validate", "warnings", "show", "main"]
+__all__ = ["validate", "warnings", "show", "explain", "profile", "main"]
 
 #: agents.json 已知顶层键（其余大概率拼错或放错层级）。
 _AGENTS_TOP_KEYS = {"schema_version", "default", "roles", "drivers",
@@ -694,6 +694,115 @@ def show(root: Path | None = None) -> str:
     lines.append(f"  validate   : {'通过' if not problems else problems}")
     for warning in warnings(root):
         lines.append(f"  ⚠ {warning}")
+    lines.append("  提示：config explain [旋钮] 看生效域；"
+                 "config profile [starter|balanced|research] 看场景对照")
+    return "\n".join(lines)
+
+
+#: 场景预设解释器（只读，绝不写 config/limits.json——它在冻结区）。
+#: 每项: (中文名, 生效域, 说明, {starter, balanced, research})
+_KNOBS: dict[str, tuple[str, str, str, dict[str, object]]] = {
+    "models.free_only": ("免费模型优先", "选模策略（全局）",
+                         "只选免费模型；复杂任务要更强模型时关掉并配好密钥",
+                         {"starter": True, "balanced": False,
+                          "research": False}),
+    "attempt_budget.pacing": ("预算节奏", "attempt 账本调度",
+                              "按预算余量调节尝试节奏，防前期烧光额度",
+                              {"starter": False, "balanced": True,
+                               "research": True}),
+    "unit.dynamic_budget": ("动态预算", "Unit 树规划",
+                            "由真实 calls/tokens/时长推导上限，0=不设固定树深",
+                            {"starter": True, "balanced": True,
+                             "research": True}),
+    "unit.require_independent_checker": ("独立检查器", "仅 direct 模式",
+                                         "standard/full 已硬编码跨家族盲审；"
+                                         "此开关只控制 direct 模式是否也要求独立审查",
+                                         {"starter": False, "balanced": False,
+                                          "research": True}),
+    "unit.max_repair": ("单 Unit 修复上限", "E1/C3 返工",
+                        "客观验收失败后的有界修复轮次，超次升级治理",
+                        {"starter": 3, "balanced": 3, "research": 4}),
+    "unit.topic_max_calls": ("单 Topic 调用上限", "全局硬预算",
+                             "一个目标累计 agent 会话次数上限",
+                             {"starter": 1500, "balanced": 3000,
+                              "research": 6000}),
+    "concurrency.system_budget_mb": ("并发内存预算", "容量准入",
+                                     "按实测会话峰值折算并发槽位，4GB 设备默认",
+                                     {"starter": 2048, "balanced": 4096,
+                                      "research": 4096}),
+    "autonomy.enabled": ("自主提案开关", "自治循环",
+                         "开关为 True ≠ 服务已启动；服务启停另看 systemd",
+                         {"starter": False, "balanced": False,
+                          "research": True}),
+    "defer_when_user_busy": ("用户活跃时推迟", "调度优先级",
+                             "检测到用户活动时把重活让位",
+                             {"starter": True, "balanced": True,
+                              "research": True}),
+}
+PROFILES: dict[str, str] = {
+    "starter": "零成本上手：免费模型、保守预算、不启自主提案",
+    "balanced": "日常交付：放开模型档位、启用预算节奏与并发预算",
+    "research": "高质量探索：direct 也要求独立审查、更高修复与调用上限",
+}
+
+
+def _limits_values() -> dict:
+    try:
+        from agent_stack import limits as LIM
+        return LIM.all_values()
+    except Exception:  # noqa: BLE001  # noqa: swallow（观测面不可用时标注不崩）
+        return {}
+
+
+def explain(knob: str | None = None, *, as_json: bool = False) -> str | None:
+    """解释旋钮的当前值、生效域与适用档位；未知旋钮返回 None。"""
+    if knob and knob not in _KNOBS:
+        return None
+    cur = _limits_values()
+    keys = [knob] if knob else list(_KNOBS)
+    if as_json:
+        return json.dumps({
+            "contract": "config-explain/v1",
+            "knobs": {k: {"current": cur.get(k), "label": _KNOBS[k][0],
+                          "scope": _KNOBS[k][1], "desc": _KNOBS[k][2],
+                          "profiles": _KNOBS[k][3]} for k in keys},
+        }, ensure_ascii=False, indent=1)
+    lines = ["旋钮生效域解释（只读；改配置后跑 agent-stack config validate）"]
+    for k in keys:
+        label, scope, desc, presets = _KNOBS[k]
+        lines.append(f"  {k} = {cur.get(k, '(未设)')}   [{label}]")
+        lines.append(f"    生效域：{scope}")
+        lines.append(f"    说明：{desc}")
+        lines.append("    档位：" + " / ".join(
+            f"{n}={presets[n]}" for n in PROFILES))
+    return "\n".join(lines)
+
+
+def profile(name: str | None = None, *, as_json: bool = False) -> str | None:
+    """场景预设与当前配置的差异对照（只读，输出建议不落盘）。"""
+    if name and name not in PROFILES:
+        return None
+    cur = _limits_values()
+    if not name:
+        if as_json:
+            return json.dumps({"contract": "config-profile/v1",
+                               "profiles": PROFILES},
+                              ensure_ascii=False, indent=1)
+        return "\n".join(
+            ["场景预设（只读对照，用 agent-stack config profile <name> 看差异）"]
+            + [f"  {n:9s} {desc}" for n, desc in PROFILES.items()])
+    diff = {k: {"current": cur.get(k), "recommended": meta[3][name]}
+            for k, meta in _KNOBS.items()
+            if cur.get(k) != meta[3][name]}
+    if as_json:
+        return json.dumps({"contract": "config-profile/v1",
+                           "profile": name, "diff": diff},
+                          ensure_ascii=False, indent=1)
+    lines = [f"预设 {name}：{PROFILES[name]}", f"  与当前配置不同的旋钮：{len(diff)} 项"]
+    for k, d in diff.items():
+        lines.append(f"    {k}: {d['current']} → {d['recommended']}"
+                     f"（{_KNOBS[k][0]}，{_KNOBS[k][1]}）")
+    lines.append("  只读建议：编辑 config/limits.json 后跑 agent-stack config validate")
     return "\n".join(lines)
 
 
@@ -702,19 +811,35 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cmd = args[0] if args else "show"
     if cmd == "validate":
+        strict = "--strict" in args[1:]
         problems = validate()
-        for warning in warnings():  # 警告只点名，不改变退出语义
-            print(f"⚠ {warning}")
+        warns = warnings()
+        if strict:
+            problems = problems + warns  # 发布前闸：警告也算失败
+        else:
+            for w in warns:
+                print(f"⚠ {w}")
         if problems:
             for p in problems:
                 print(f"✗ {p}")
             return 1
-        print("✓ 配置校验通过")
+        print("✓ 配置校验通过" + ("（strict）" if strict else ""))
         return 0
     if cmd == "show":
         print(show())
         return 0
-    print("用法: agent-stack config validate|show")
+    if cmd in ("explain", "profile"):
+        fn = explain if cmd == "explain" else profile
+        target = next((a for a in args[1:] if not a.startswith("--")), None)
+        as_json = "--json" in args[1:]
+        out = fn(target, as_json=as_json)
+        if out is None:
+            print(f"未知{'旋钮' if cmd == 'explain' else '预设'}：{target}"
+                  f"（agent-stack config {cmd} 列出全部）")
+            return 2
+        print(out)
+        return 0
+    print("用法: agent-stack config validate[--strict]|show|explain [旋钮]|profile [预设]")
     return 2
 
 

@@ -42,6 +42,9 @@ import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life

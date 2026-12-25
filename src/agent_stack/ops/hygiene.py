@@ -76,7 +76,13 @@ def _ws_py_files(ws: Path) -> list[Path]:
 
 
 #: 零引用提名永不考虑的名字：入口约定 / 运行时发现的样板。
-DEAD_EXEMPT_NAMES = {"main", "run", "setup", "teardown"}
+#: 这些名字永不提名：入口约定 / 运行时发现的样板 / 显式保留的兼容别名
+#: （改了名字会破坏旧调用点或公开 API，零引用也豁免；移除需人工决定）。
+#:   audit_verify            flow/human_actions.py  审计校验公开入口（与 ports/audit.verify 同口径）
+#:   _reason_list            apps/swarm_views.py     旧调用理由列表口径的兼容包装
+#:   _child_env              gateways/mcp.py        旧调用点/测试引用的 MCP 环境包装
+DEAD_EXEMPT_NAMES = {"main", "run", "setup", "teardown",
+                     "audit_verify", "_reason_list", "_child_env"}
 
 #: 工作区魔法数字的排除集（与 scripts/hygiene 同口径：个位数、常见容量）。
 _WS_MAGIC_EXCLUDE = set(range(-5, 11)) | {16, 24, 32, 60, 64, 100, 128,

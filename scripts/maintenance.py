@@ -31,6 +31,8 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.runtime.paths import home as _paths_home, life_dir  # noqa: E402

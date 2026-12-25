@@ -14,6 +14,10 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
             python-version: "3.12"
           - os: windows-latest
             python-version: "3.12"
@@ -40,5 +44,12 @@ jobs:
         run: python scripts/arch-map.py --check
       - name: 文档一致性
         run: python scripts/docscheck.py
+      - name: 入口清单一致性
+        run: python scripts/entrypoint-check.py
+      - name: 长期卫生周检（除零/报告型回归）
+        run: python scripts/hygiene.py --summary
+      - name: 入口可执行位
+        if: runner.os != 'Windows'
+        run: python -c "import os; assert os.access('bin/agent-stack', os.X_OK), 'bin/agent-stack 缺可执行位'"
       - name: 发布卫生扫描（密钥/个人信息）
         run: python scripts/privacy-scan.py

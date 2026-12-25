@@ -29,9 +29,27 @@ _UNIT_PATH = re.compile(
 _UNIT_GLOBS = ("*.service", "*.timer", "*.path")
 
 
+def _missing_bootstrap(root: Path) -> list[str]:
+    """直接调用 `python3 scripts/*.py` 时不会自动带 PYTHONPATH=src。
+
+    只有经 bin/agent-stack 启动才注入该变量；systemd 单元与手工诊断
+    直接拉起脚本，缺引导会 ModuleNotFoundError: No module named 'agent_stack'。
+    """
+    bad = []
+    for p in sorted((root / "scripts").glob("*.py")):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if not re.search(r"^\s*(?:from agent_stack|import agent_stack)",
+                         text, re.M):
+            continue
+        if "sys.path.insert" in text and ('"src"' in text or "'src'" in text):
+            continue
+        bad.append(f"{p.relative_to(root).as_posix()} 直接 import agent_stack 但缺 src 路径引导")
+    return bad
+
+
 def check(root: Path | None = None) -> list[str]:
     root = Path(root) if root is not None else ROOT
-    problems = []
+    problems = _missing_bootstrap(root)
     manifest = root / "docs" / "ENTRYPOINTS.md"
     text = manifest.read_text(encoding="utf-8") if manifest.is_file() else ""
     listed = set(_MANIFEST_PATH.findall(text))

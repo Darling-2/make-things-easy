@@ -956,10 +956,6 @@ def _unregister_waiter(token: tuple[int, int]) -> None:
         _SLOT_COND.notify_all()
 
 
-def _best_waiter() -> tuple[int, int] | None:
-    return min(_WAITERS) if _WAITERS else None
-
-
 def _stop_requested() -> bool:
     try:
         from agent_stack.runtime import shutdown as SHUTDOWN

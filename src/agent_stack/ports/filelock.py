@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import errno
 import time
 from typing import IO
 
@@ -34,8 +35,12 @@ except ImportError:  # Windows
             try:
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                 return
-            except OSError:
-                if not blocking:
+            except OSError as exc:
+                # 只有"锁被别人占着"才继续等；句柄无效等错误要 fail-fast，
+                # 否则会在这里无限循环。
+                if (not blocking
+                        or exc.errno not in (errno.EACCES, errno.EDEADLK,
+                                             getattr(errno, "EDEADLOCK", None))):
                     raise
                 time.sleep(0.05)
 

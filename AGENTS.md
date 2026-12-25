@@ -208,6 +208,8 @@ python3 scripts/docscheck.py          # 文档↔CLI 一致 + 路径存在 + 版
 python3 scripts/privacy-scan.py       # 发布卫生：密钥/个人信息/敏感文件名（Git 跟踪文件，0 命中=过）
 python3 scripts/arch-map.py --check   # 分层方向/角色覆盖/入口存在（0 项失败=过）
 python3 tests/test-architecture.py    # AST 分层锁 + 测试纪律
+python3 scripts/entrypoint-check.py   # 入口清单一致
+python3 scripts/hygiene.py --summary  # 长期卫生周检（报告型，不拦门）
 ./bin/agent-stack doctor              # 部署体检（含 running_stale）
 ```
 
@@ -217,9 +219,9 @@ systemd、Hermes/Gateway 生产联调仍须在 Linux / Pi 上复跑。非 Linux 
 `sandbox: auto` 会显式关闭 OS 隔离，只限可信任务。全绿 ≠ 功能正确：
 闸门查的是它声明查的东西，先看清检查内容再引用结论。
 
-## 9. 当前主要缺口（2026-12-11）
+## 9. 当前主要缺口（2026-12-26；最新口径见 docs/STATUS_ZH.md）
 
-- 逐层打回已泛化为任意层父级 `reject_child(parent, direct_child, ticket)`：只允许打回直接子节点，深层目标逐层传导；祖先与传递依赖下游进入同一 epoch/CAS 闭包，受影响容器等待并重新整合孩子，旧聚合/task/子交付上下文按请求归档并清除；同错误指纹/打回超次触顶时安全点暂停并交 Topic Manager 裁决；部分提交冲突显式失败升级，不会静默放弃剩余闭包。多目标自由路由仍走现有升级。
+- 多目标自由定向返工仍走现有升级（任意层父级 `reject_child` 逐层打回已实现，见 §2）。
 - C1/C2/E1/C3/C4/F1 仍共用 checker 接口，角色/模型隔离不足；standard/full 已默认要求跨家族盲审，单家族降级事件+阈值提高；direct 保持配置口径。
 - `write_set` 是提交/合并闸，不是运行期文件系统 ACL。
 - 动态 Unit 预算已按真实 calls/tokens/时长推导，仍缺任务类型驱动的更细估算与大型任务基准。

@@ -115,6 +115,7 @@ from pathlib import Path
 
 from agent_stack import __version__ as _SYSTEM_VERSION
 from agent_stack.ports import process as _process
+from agent_stack.runtime.paths import stack_root as _paths_stack_root
 
 __all__ = [
     "PROTOCOL_VERSION", "McpError", "McpTimeoutError", "McpClient",
@@ -471,8 +472,7 @@ def _launch(cfg: dict) -> tuple[list[str], dict, str | None, str]:
             read_only_paths=tuple(_abs(p)
                                   for p in cfg["read_only_paths"]),
             writable_paths=tuple(writable),
-            hide_paths=SANDBOX.secret_partition_paths(
-                Path(__file__).resolve().parents[3]),
+            hide_paths=SANDBOX.secret_partition_paths(_paths_stack_root()),
             env=sandbox_env,
             allow_network=bool(cfg["allow_network"]),
             label=f"mcp-{cfg['name']}")

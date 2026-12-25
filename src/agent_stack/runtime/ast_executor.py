@@ -106,7 +106,6 @@ def truncate_content(content: str, max_length: int = 20000) -> str:
         )
 
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -389,15 +388,6 @@ def timeout(timeout_seconds: int):
         return wrapper
 
     return decorator
-
-
-def get_iterable(obj):
-    if isinstance(obj, list):
-        return obj
-    elif hasattr(obj, "__iter__"):
-        return list(obj)
-    else:
-        raise InterpreterError("Object is not iterable")
 
 
 def build_import_tree(authorized_imports: list[str]) -> dict[str, Any]:

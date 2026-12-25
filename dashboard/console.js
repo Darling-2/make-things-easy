@@ -538,22 +538,32 @@ function renderOverview(o) {
     if (sr.ok && Array.isArray(sr.buckets) && sr.buckets.length) {
       const W = 100, H = 26, n = sr.buckets.length;
       const peak = Math.max(1, sr.peak || 0);
+      const nowMs = Date.now();
+      const fmtHM = (ms) => { const d = new Date(ms);
+        return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+      const fmtTok = (v) => v >= 1e6 ? (v / 1e6).toFixed(1) + "M"
+        : v >= 1e3 ? (v / 1e3).toFixed(1) + "k" : String(v);
       let rects = "";
       for (let i = 0; i < n; i++) {
-        const okN = sr.buckets[i].ok || 0, failN = sr.buckets[i].fail || 0;
+        const bk = sr.buckets[i] || {};
+        const okN = bk.ok || 0, failN = bk.fail || 0, tokN = bk.tokens || 0;
         if (!okN && !failN) continue;
+        const hm = fmtHM(nowMs - (n - 1 - i) * 60000);
+        const tip = `${hm} · ${okN + failN} ${tr("次", "calls")}`
+          + (failN ? tr(`（败 ${failN}）`, ` (${failN} failed)`) : "")
+          + (tokN ? ` · ${fmtTok(tokN)} tokens` : "");
         const x = (i * W / n).toFixed(2);
         const w = Math.max(0.6, W / n - 0.9).toFixed(2);
         let y = H;
         if (failN) {
           const hF = Math.max(2, failN * H / peak);
           y -= hF;
-          rects += `<rect x="${x}" y="${y.toFixed(2)}" width="${w}" height="${hF.toFixed(2)}" fill="var(--bad)" fill-opacity=".8"/>`;
+          rects += `<rect x="${x}" y="${y.toFixed(2)}" width="${w}" height="${hF.toFixed(2)}" fill="var(--bad)" fill-opacity=".8"><title>${tip}</title></rect>`;
         }
         if (okN) {
           const hO = Math.max(2, okN * H / peak);
           y -= hO;
-          rects += `<rect x="${x}" y="${y.toFixed(2)}" width="${w}" height="${hO.toFixed(2)}" fill="var(--accent)" fill-opacity=".75"/>`;
+          rects += `<rect x="${x}" y="${y.toFixed(2)}" width="${w}" height="${hO.toFixed(2)}" fill="var(--accent)" fill-opacity=".75"><title>${tip}</title></rect>`;
         }
       }
       bandSvg.setAttribute("viewBox", `0 0 ${W} ${H}`);
@@ -563,9 +573,13 @@ function renderOverview(o) {
         : sr.last_age_s < 90 ? tr(" · 刚刚", " · just now")
           : tr(` · ${Math.round(sr.last_age_s / 60)}m 前`,
             ` · ${Math.round(sr.last_age_s / 60)}m ago`);
+      const tt = Number(sr.tokens_total || 0), unk = Number(sr.tokens_rows_unknown || 0);
+      const tokCap = (unk > 0 && tt === 0)
+        ? tr(" · tokens 未记录", " · tokens not recorded")
+        : (tt > 0 ? ` · ${unk > 0 ? "≥" : ""}${fmtTok(tt)} tokens` : "");
       $("#s-band-cap").textContent =
-        tr(`60 分钟 ${sr.total || 0} 次${sr.fail ? ` · 败 ${sr.fail}` : ""}${age}`,
-          `60m · ${sr.total || 0}${sr.fail ? ` · ${sr.fail} failed` : ""}${age}`);
+        tr(`60 分钟 ${sr.total || 0} 次${sr.fail ? ` · 败 ${sr.fail}` : ""}${tokCap}${age}`,
+          `60m · ${sr.total || 0}${sr.fail ? ` · ${sr.fail} failed` : ""}${tokCap}${age}`);
     } else {
       bandWrap.hidden = true;
     }
@@ -603,7 +617,7 @@ function renderOverview(o) {
         ${mini("中位轮数", ev && ev.median_rounds != null ? esc(ev.median_rounds) : "–")}
       </div></div>`,
 
-    `<div class="card s4" id="ov-human"><h3>待你处理<span class="r ${nhUnknown ? "bad" : nh.count ? "warn" : "ok"}">${nhUnknown ? "读不到" : nh.count ? esc(nh.count) + " 件" : "没有"}</span></h3>
+    `<div class="card s4" id="ov-human"><h3>待你处理<span class="r ${nhUnknown ? "bad" : nh.count ? "warn" : "ok"}">${nhUnknown ? "读不到" : nh.count ? esc(nh.count) + " 件" : "没有"}</span> · <a href="/cockpit">${tr("驾驶舱", "Cockpit")} ›</a></h3>
       ${nhUnknown ? `<div class="note" style="color:var(--bad)">${esc(nh.unreadable || tr("待人工账本状态不可用", "Human-action ledger unavailable"))}</div>` : ""}
       ${nhItems.length ? `<div class="list">${nhItems.slice(0, 4).map((x) => {
         const tag = x.kind === "exhausted-escalation" ? `<span class="pill p1">自动已尽力 · 上升</span> `

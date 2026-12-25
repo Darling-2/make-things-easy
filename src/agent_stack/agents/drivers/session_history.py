@@ -43,6 +43,7 @@ from pathlib import Path
 from agent_stack.agents.drivers.base import (
     SESSION_HISTORY_MARKER, RunRequest, RunResult)
 from agent_stack.core import token_count as TC
+from agent_stack.runtime.paths import home as stack_home
 from agent_stack.store.session_items import (
     DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_MAX_SESSIONS,
     SessionIntegrityError, SessionItems)
@@ -68,7 +69,7 @@ def _default_path() -> Path:
     env = os.environ.get("AGENT_STACK_SESSION_ITEMS_DB", "").strip()
     if env:
         return Path(env)
-    return Path.home() / ".agent-stack" / "session-items.db"
+    return stack_home() / ".agent-stack" / "session-items.db"
 
 
 def session_key(req: RunRequest) -> str:

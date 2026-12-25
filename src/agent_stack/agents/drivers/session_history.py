@@ -29,7 +29,10 @@
   · 历史完整性校验失败（篡改/损坏）→ 本轮明确失败、不调用驱动，
     绝不把坏历史喂给模型（回放开/关都一样）；
   · 每轮成功后追加 user/assistant 两项（驱动交回 conversation
-    时以它为准），失败轮次不入历史（错误回复不是对话事实）。
+    时以它为准），失败轮次不入历史（错误回复不是对话事实）；
+  · 包装时给内层驱动打 SESSION_HISTORY_MARKER 标记：自带历史
+    存储的驱动（openai_agents 的 SDK Session）据此在 run 前
+    拦截双开并明确失败——两边都存会重复入账/回放两遍，二选一。
 """
 from __future__ import annotations
 
@@ -37,9 +40,12 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
-from agent_stack.agents.drivers.base import RunRequest, RunResult
+from agent_stack.agents.drivers.base import (
+    SESSION_HISTORY_MARKER, RunRequest, RunResult)
 from agent_stack.core import token_count as TC
-from agent_stack.store.session_items import SessionIntegrityError, SessionItems
+from agent_stack.store.session_items import (
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_MAX_SESSIONS,
+    SessionIntegrityError, SessionItems)
 
 _HISTORY_HEAD = "【此前对话（系统保存的历史，仅供续跑参考）】"
 
@@ -209,19 +215,35 @@ class SessionHistoryDriver:
     """包装任意 Driver，附加对话项存取。name 透传内层驱动。"""
 
     def __init__(self, inner, path: Path | str | None = None, *,
-                 max_items: int | None = None,
+                 max_items: int | None = DEFAULT_MAX_ITEMS,
+                 max_bytes: int | None = DEFAULT_MAX_BYTES,
+                 max_sessions: int | None = DEFAULT_MAX_SESSIONS,
                  replay_resume: bool = False,
                  replay_max_chars: int | None = None):
         self.inner = inner
         self.name = getattr(inner, "name", "driver")
         self.path = Path(path) if path else _default_path()
+        # 上限默认与存储层一致（500 条/8 MiB/1000 session）；
+        # 显式传 None 才不设限——此前默认 None 把存储层默认
+        # 上限绕过，生产历史无界膨胀（第四十二批修复）。
         self.max_items = max_items
+        self.max_bytes = max_bytes
+        self.max_sessions = max_sessions
         self.replay_resume = bool(replay_resume)
         self.replay_max_chars = replay_max_chars
+        # 给内层驱动打标记：自带历史存储的驱动（SDK Session）
+        # 据此拦截双开。标记打不上（冻结/槽位对象）不砸包装本身，
+        # 那类驱动也没有自带存储面需要拦截。
+        try:
+            setattr(inner, SESSION_HISTORY_MARKER, True)
+        except Exception:  # noqa: swallow（标记失败不砸包装，见上）
+            pass
 
     def run(self, req: RunRequest) -> RunResult:
         store = SessionItems(session_key(req), self.path,
-                             max_items=self.max_items)
+                             max_items=self.max_items,
+                             max_bytes=self.max_bytes,
+                             max_sessions=self.max_sessions)
         try:
             try:
                 items = store.get_items()
@@ -268,7 +290,9 @@ class SessionHistoryDriver:
                     ])
             result.meta = {**result.meta, **replay_meta,
                            "session_items_replayed": replayed,
-                           "session_items_total": store.count()}
+                           "session_items_total": store.count(),
+                           "session_items_evicted_sessions":
+                               list(store.last_evicted_sessions)}
             return result
         finally:
             store.close()
@@ -308,8 +332,19 @@ def maybe_wrap(driver, opts: dict):
     if not flag and not replay:
         return driver
     path = flag if isinstance(flag, str) and flag not in ("true", "1") else None
+    caps: dict = {}
+    for opt, key in (("session_items_max_items", "max_items"),
+                     ("session_items_max_bytes", "max_bytes"),
+                     ("session_items_max_sessions", "max_sessions")):
+        if opts.get(opt) is not None:
+            try:
+                caps[key] = int(opts[opt])
+            except (TypeError, ValueError):
+                raise ValueError(f"opts.{opt} 须为整数") from None
+            if caps[key] <= 0:
+                raise ValueError(f"opts.{opt} 须为正整数")
     return SessionHistoryDriver(driver, path, replay_resume=replay,
-                                replay_max_chars=budget)
+                                replay_max_chars=budget, **caps)
 
 
 __all__ = ["SessionHistoryDriver", "maybe_wrap", "render_history",

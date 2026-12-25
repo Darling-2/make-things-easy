@@ -30,6 +30,19 @@ sig / dead_key / 内容哈希派生，**跨列表变化稳定**，动作按短�
     旧账 `human-actions.jsonl` 并行写 result 行保兼容读
     （_already_recovered 与既有读者口径不变，旧账不删不迁移）。
     任一审计写不进去时动作报失败——「做了但没留痕」不算闭环。
+  · 所有动作（含失败与 already）另 append 审计账本
+    `~/life/human-actions.jsonl`：{who, at, action, target, result, ...}。
+    审计写不进去时动作报失败——「做了但没留痕」不算闭环。
+    第三十九批审计账本接共用轮转（gateways/external/
+    ledger_rotation，与 trigger/push/decision gate 另外三本账同一套
+    开关/阈值/保留段 env）：只追加、写前到阈值归档现役段，
+    轮转/配置失败不丢新行（新行写回现役段）；写后 fsync 沿用
+    接入前 JsonState.append 的耐久口径。读面（recover 幂等
+    already 判定）跨保留段拼读——归档段里的 recover 记录照常
+    认得出；被清理段的记录读面不再覆盖（保留窗口即幂等判定
+    窗口，超窗重复 recover 靠 topic phase CAS 兜底拒绝、不
+    重复转移）。decision_gate 的 gate 动作审计走同一入口
+    （append_audit_row），不另写一份。
 
 隔离恢复走现有受控机制 `TopicStore.transition_topic`（CAS：锁内比对
 phase==quarantined 才转移，rev+1），恢复后写 topic 事件
@@ -52,6 +65,7 @@ from pathlib import Path
 
 from agent_stack.contracts import TopicPhase
 from agent_stack.flow.engine_router import engine_of
+from agent_stack.gateways.external import ledger_rotation as ROT
 from agent_stack.ports import audit as PAUDIT
 from agent_stack.ports import state as PSTATE
 from agent_stack.runtime.paths import life_dir
@@ -235,10 +249,52 @@ def list_quarantined(*, store: TopicStore | None = None) -> dict:
 
 # ── 审计 ─────────────────────────────────────────────────────────────
 
+def audit_path(life: Path | None) -> Path:
+    return (Path(life) if life else life_dir()) / AUDIT_FILE
+
+
+def append_audit_row(life: Path | None, row: dict) -> bool:
+    """审计账本唯一写入入口（human_actions 与 decision_gate 共用）。
+
+    只追加 + 共用轮转（写前归档、保留段清理，轮转失败不丢
+    新行）+ 写后 fsync。append/fsync 失败返回 False，调用方
+    据此把动作报失败（做了没留痕不算闭环），不抛。
+    """
+    try:
+        ROT.append_ledger_line(
+            audit_path(life),
+            json.dumps(row, ensure_ascii=False), fsync=True)
+    except OSError:  # noqa: swallow（审计写失败由调用方报动作失败）
+        return False
+    return True
+
+
+def read_audit_rows(life: Path | None) -> list[dict]:
+    """审计账本跨保留段读（归档旧→新 + 现役）。
+
+    坏行跳过（与接入前 JsonState.read_lines 同口径，不因为
+    一行坏掉丢整份历史）；段读不出来返回空表——幂等判定
+    读不到记录时靠 topic phase CAS 兜底，不误报 already。
+    """
+    try:
+        lines = ROT.read_ledger_lines(audit_path(life))["lines"]
+    except OSError:  # noqa: swallow（读不出当无记录，CAS 兜底不误报）
+        return []
+    rows: list[dict] = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:  # noqa: swallow（坏行跳过：丢该行审计记录，整份历史与幂等判定不因此失效）
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
 def _audit(life: Path | None, *, who: str, action: str, target: str,
            result: str, detail: str = "", now: datetime | None = None) -> bool:
     at = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
-    return _state(life).append(AUDIT_FILE, {
+    return append_audit_row(life, {
         "who": who or "human", "at": at, "action": action,
         "target": target, "result": result, "detail": str(detail)[:500],
     })
@@ -267,7 +323,7 @@ def _begin(life: Path | None, *, who: str, action: str,
                             target=target, detail={"phase": "intent"})
     except PAUDIT.AuditError as exc:
         return {"ok": False, "result": "error",
-                "why": f"审计先行落账失败，动作未执行：{exc}"}
+                "why": f"审计账本先行落账失败，动作未执行：{exc}"}
     return None
 
 
@@ -485,8 +541,8 @@ def _recover_topic(store: TopicStore, name: str, *, phase: str,
 
 
 def _already_recovered(life: Path | None, topic: str) -> bool:
-    for r in _state(life).read_lines(AUDIT_FILE):
-        if isinstance(r, dict) and r.get("result") == "ok" \
+    for r in read_audit_rows(life):
+        if r.get("result") == "ok" \
                 and r.get("action") in ("recover", "retry") \
                 and str(r.get("target") or "") == topic:
             return True

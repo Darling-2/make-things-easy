@@ -764,6 +764,12 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
 
     env = {**os.environ, "PYTHONUNBUFFERED": "1",
            "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
+    if session:
+        # CLI agent 经 `agent-stack mcp call` 调 MCP 工具时，审批
+        # gate 要绑回 topic/unit（第十四批）；key 形如
+        # "<topic>:<unit>:..." 时 decision_gate 自行解析 unit。
+        env["AGENT_STACK_TOPIC"] = str(session[0] or "")
+        env["AGENT_STACK_SESSION_KEY"] = str(session[1] or "")
     provider_env: dict[str, str] = {}
     if _manifest_local:
         # manifest 声明的 env 才注入；Hermes provider 环境与该 agent
@@ -786,6 +792,12 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
             "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV", "TMPDIR",
             "AGENT_STACK_HOME", "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
+            # 工具审批开关与会话绑定必须穿过沙箱 env 白名单，否则
+            # CLI 路径审批在沙箱内恒关（第十四批）；开关未设时
+            # 白名单里多两个名字不改变任何行为。
+            "AGENT_STACK_TOOL_APPROVAL",
+            "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
+            "AGENT_STACK_SESSION_KEY",
             *provider_env,
         }
         runner_env = {k: v for k, v in env.items() if k in allowed}

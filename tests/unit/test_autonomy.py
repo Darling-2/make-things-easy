@@ -248,6 +248,15 @@ try:
     s = A.load_state()
     s.update({"proposals": [], "failure_seed": [], "count_today": 0})
     A._save(s)
+    # 只清 state.proposals 不够：_sync_proposals 会把进化账本里未终局的
+    # 提议投影回来。[D] 管理者的内部指标提议（最大模块）是否合格取决于
+    # 最大模块在不在冻结区——quad_runner 在（flow/quad_*.py），
+    # swarm_doctor 不在；后者合格时会合法抢占失败种子用完后的轮换位，
+    # 那是产品优先级（提议 > 轮换）正确，本节测的是失败种子退休，
+    # 须把账本残留提议一并终局隔离，不能靠冻结区巧合保持队列为空。
+    from agent_stack.flow import evolution as _EV
+    for _p in _EV.pending():
+        _EV.mark_evaluation_failed(str(_p["id"]), note="[H] 测试隔离")
     A._limits = lambda: dict(CFG)
     for _n in ("zz-old", "newer"):
         st.create(_n, f"目标 {_n}", tag_for("autonomous"))

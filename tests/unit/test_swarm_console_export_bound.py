@@ -173,7 +173,7 @@ with tempfile.TemporaryDirectory(prefix="swarm-exp-bound-") as td:
         os.utime(linked_dir / "link.csv", (t0 + 300, t0 + 300),
                  follow_symlinks=False)
         linked = True
-    except OSError:
+    except (OSError, NotImplementedError):
         linked = False
     exports = SV.doctor_history_view(
         env={}, export_dir=linked_dir,

@@ -117,7 +117,7 @@ def main() -> int:
               and r["bytes"] == len(text.encode("utf-8"))
               and str(out_dir) not in json.dumps(r), str(r))
         check("文件权限 0600",
-              stat.S_IMODE(target.stat().st_mode) == 0o600,
+              (os.name != "posix" or stat.S_IMODE(target.stat().st_mode) == 0o600),
               oct(stat.S_IMODE(target.stat().st_mode)))
         check("无临时文件残留",
               sorted(p.name for p in out_dir.iterdir())
@@ -130,7 +130,7 @@ def main() -> int:
         check("jsonl 落文件逐行 JSON、0600",
               r["written"] is True and len(jrows) == 3
               and jrows[0]["kind"] == "summary"
-              and stat.S_IMODE(target2.stat().st_mode) == 0o600)
+              and (os.name != "posix" or stat.S_IMODE(target2.stat().st_mode) == 0o600))
 
         # 不覆盖：哨兵原样
         sentinel = out_dir / "keep.csv"
@@ -152,18 +152,22 @@ def main() -> int:
         victim = out_dir / "victim.txt"
         victim.write_text("别碰我\n", "utf-8")
         link = out_dir / "link.csv"
-        link.symlink_to(victim)
-        r = SD.write_trend_export_file(trend, "csv", link)
-        check("终名是符号链接不跟随、指向文件原样",
-              r["written"] is False
-              and victim.read_text("utf-8") == "别碰我\n"
-              and link.is_symlink())
         broken = out_dir / "broken.csv"
-        broken.symlink_to(out_dir / "不存在的目标")
-        r = SD.write_trend_export_file(trend, "csv", broken)
-        check("终名是断链也算已存在不覆盖",
-              r["written"] is False and broken.is_symlink()
-              and not (out_dir / "不存在的目标").exists())
+        try:
+            link.symlink_to(victim)
+            broken.symlink_to(out_dir / "不存在的目标")
+        except OSError:
+            print("  – 无建链权限，跳过符号链接/断链判定")
+        else:
+            r = SD.write_trend_export_file(trend, "csv", link)
+            check("终名是符号链接不跟随、指向文件原样",
+                  r["written"] is False
+                  and victim.read_text("utf-8") == "别碰我\n"
+                  and link.is_symlink())
+            r = SD.write_trend_export_file(trend, "csv", broken)
+            check("终名是断链也算已存在不覆盖",
+                  r["written"] is False and broken.is_symlink()
+                  and not (out_dir / "不存在的目标").exists())
 
         # 父目录口径
         missing_parent = tmp / "nope" / "trend.csv"
@@ -209,7 +213,7 @@ def main() -> int:
               f"rc={r.returncode} out={r.stdout[:120]} "
               f"err={r.stderr[:200]}")
         check("CLI 落文件 0600",
-              stat.S_IMODE(cli_target.stat().st_mode) == 0o600)
+              (os.name != "posix" or stat.S_IMODE(cli_target.stat().st_mode) == 0o600))
 
         # CLI 已存在：退出 1、不回退 stdout、哨兵原样
         r = _run(["--trend", "--archive-dir", str(good),

@@ -178,8 +178,13 @@ def probe_orca_version(command, pinned: str = "",
         state["warning"] = "Orca 命令未解析出可执行名，版本未知"
         return state
     try:
+        run_argv = [*argv, "--version"]
+        if os.name == "nt" and argv[0].lower().endswith(
+                (".bat", ".cmd")):
+            run_argv = [os.environ.get("COMSPEC", "cmd.exe"),
+                        "/c", *run_argv]
         proc = subprocess.run(
-            [*argv, "--version"], cwd=str(cwd) if cwd else None,
+            run_argv, cwd=str(cwd) if cwd else None,
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=max(1.0, timeout_s))
     except FileNotFoundError:

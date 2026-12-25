@@ -75,6 +75,17 @@ def _hermes(face: dict) -> dict:
     return {i["name"]: i for i in face["items"]}["hermes_cli"]
 
 
+def _exe_wrap(script: Path) -> Path:
+    # Windows 无 shebang、PATHEXT 只认 .bat 等扩展名：假 CLI
+    # 写 .bat 包装真执行同一脚本；POSIX 原样返回。
+    if os.name != "nt":
+        return script
+    bat = script.with_name(script.name + ".bat")
+    bat.write_text("@echo off\r\n"
+                   f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
+                   encoding="utf-8")
+    return bat
+
 with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
     base = Path(td)
     cfg = base / "config"
@@ -118,6 +129,7 @@ with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
         "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
         "print('hermes 0.9.1')\n", encoding="utf-8")
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    exe = _exe_wrap(exe)
     (cfg / "runtime.json").write_text(
         json.dumps({"engine": "hermes"}), encoding="utf-8")
     saved = os.environ.get("FAKE_HERMES_CALLS")
@@ -129,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
         check("默认未探测：命令在场、版本未知、零执行",
               row["status"] == "not_probed" and row["ready"] is None
               and row["version"] is None and not calls.exists()
-              and row["details"]["command"] == "hermes"
+              and row["details"]["command"] == exe.name
               and row["details"]["command_source"] == "env",
               str(row))
         face = SV.dependencies_view(
@@ -141,10 +153,9 @@ with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
               and row["version"] == "0.9.1"
               and calls.read_text(encoding="utf-8").splitlines()
               == ["--version"], str(row))
-        exe.write_text(
+        (base / "hermes").write_text(
             f"#!{sys.executable}\nprint('no version here')\n",
             encoding="utf-8")
-        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
         face = SV.dependencies_view(
             {**env, "HERMES_BIN": str(exe)},
             probe_orca_version=True, config_dir=cfg)

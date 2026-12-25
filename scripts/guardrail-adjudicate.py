@@ -65,6 +65,9 @@ def _emit(payload, as_json: bool, lines: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         prog="guardrail-adjudicate.py",
         description="guardrail 命中裁决回写（误报/真阳性，旁路账本）")

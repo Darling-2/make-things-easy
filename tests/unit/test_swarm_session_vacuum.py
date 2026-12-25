@@ -127,7 +127,7 @@ check("migrated 且前后核对全过",
 backup = Path(rep["backup_path"])
 check("备份存在且 0600",
       backup.exists()
-      and stat.S_IMODE(backup.stat().st_mode) == 0o600)
+      and (os.name != "posix" or stat.S_IMODE(backup.stat().st_mode) == 0o600))
 check("备份是迁移前形状（auto_vacuum=0、行数同）",
       _mode(backup) == 0
       and sqlite3.connect(str(backup)).execute(

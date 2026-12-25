@@ -119,6 +119,9 @@ _KNOWN = CLI_BOOLEAN_FLAGS + CLI_VALUE_FLAGS
 
 
 def run(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     args = list(sys.argv[1:] if argv is None else argv)
     if args in (["--help"], ["-h"]):
         print(__doc__)

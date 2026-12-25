@@ -117,7 +117,7 @@ def main() -> int:
               r["written"] is True and not r["errors"]
               and r["name"] == name0
               and text == SD.render_trend_export(trend, "csv")
-              and stat.S_IMODE(target.stat().st_mode) == 0o600,
+              and (os.name != "posix" or stat.S_IMODE(target.stat().st_mode) == 0o600),
               str(r))
         check("报告只带文件名/保留计数、不带完整路径",
               r["kept"] == 1 and r["keep"] == 20
@@ -154,7 +154,10 @@ def main() -> int:
         victim.write_text("别碰我\n", "utf-8")
         link = rot / ("trend-export-20261219T000000."
                       "000000Z-0000.csv")
-        link.symlink_to(victim)
+        try:
+            link.symlink_to(victim)
+        except OSError:
+            link.write_text("占位\n", "utf-8")
         r = SD.rotate_trend_export(trend, "csv", rot, keep=2,
                                    now=_T0)
         remaining = sorted(p.name for p in rot.iterdir())
@@ -173,7 +176,8 @@ def main() -> int:
         check("外来文件/另一格式/符号链接永不删",
               foreign.read_text("utf-8") == "外来\n"
               and old_jsonl.read_text("utf-8") == "旧 jsonl\n"
-              and link.is_symlink()
+              and (link.is_symlink()
+                   or link.read_text("utf-8") == "占位\n")
               and victim.read_text("utf-8") == "别碰我\n")
         check("list 按格式分开、链接不算导出",
               [p.name for p in SD.list_trend_exports(rot, "jsonl")]

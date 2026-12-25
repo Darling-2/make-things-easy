@@ -475,8 +475,11 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
         # Worktree exports are pinned by the exact file bytes in their manifest.
         # A global core.autocrlf=true rewrites LF files on checkout and invalidates
         # those hashes after a commit, so workspace repositories own this setting.
+        # --replace-all：外部追加可让 core.autocrlf 在 config 里出现多值
+        # （先 false 后 true），普通 `git config key value` 对多值直接报错
+        # "cannot overwrite multiple values"，钉不回去；replace-all 收敛为单值。
         configured = _git([
-            "config", "core.autocrlf", "false"],
+            "config", "--replace-all", "core.autocrlf", "false"],
             cwd=str(ws), capture_output=True, text=True)
         if configured.returncode != 0:
             detail = ((configured.stderr or "") + (configured.stdout or "")).strip()[:160]

@@ -226,7 +226,10 @@ class DirectoryCommitTests(unittest.TestCase):
                 fh.write("[core]\n\tautocrlf = true\n")
             with patch.object(WS, "_git", counting):
                 WS.ensure_git(ws)
-            self.assertIn(["config", "core.autocrlf", "false"], calls)
+            # --replace-all 必需：追加后 autocrlf 多值共存，普通 config
+            # 写在真 git 上报 multiple values 无法覆盖（Ubuntu CI 实证）。
+            self.assertIn(
+                ["config", "--replace-all", "core.autocrlf", "false"], calls)
 
     def test_worktree_recreate_preserves_tip_and_clears_dead_registry(self):
         with tempfile.TemporaryDirectory(prefix="write-set-wt-") as tmp:

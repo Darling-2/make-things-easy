@@ -38,8 +38,20 @@ def check(name: str, cond, detail: str = "") -> bool:
 
 
 def _fake_cli(path: Path, body: str) -> Path:
+    # body 是 Python 代码。POSIX 写 shebang 脚本；Windows 无
+    # shebang/PATHEXT 认 .bat，写 .py + .bat 包装真执行。
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    if os.name == "nt":
+        script = path.with_name(path.name + ".py")
+        script.write_text(body + "\n", encoding="utf-8")
+        bat = path.with_name(path.name + ".bat")
+        bat.write_text(
+            "@echo off\r\n"
+            f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
+            encoding="utf-8")
+        return bat
+    path.write_text(f"#!{sys.executable}\n" + body + "\n",
+                    encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
     return path
 
@@ -81,7 +93,7 @@ def main() -> int:
 
         # ── env HERMES_BIN 在场 + 版本探测 ──
         fake = _fake_cli(tmp / "bin" / "hermes",
-                         'echo "hermes 1.4.2"')
+                         'print("hermes 1.4.2")')
         env2 = {"HOME": str(home), "HERMES_BIN": str(fake)}
         row = _hermes(env2, cfg)
         check("env 命令在场且版本 detected",
@@ -97,7 +109,7 @@ def main() -> int:
 
         # ── JSON 版本形状 ──
         fake_json = _fake_cli(tmp / "bin" / "hermes-json",
-                              "echo '{\"version\": \"v2.0.0-beta.1\"}'")
+                              'import json; print(json.dumps({"version": "v2.0.0-beta.1"}))')
         row = _hermes({"HOME": str(home),
                        "HERMES_BIN": str(fake_json)}, cfg)
         check("JSON version 形状解析",
@@ -106,7 +118,7 @@ def main() -> int:
 
         # ── 版本探不到 unknown + warnings，不猜 ──
         fake_bad = _fake_cli(tmp / "bin" / "hermes-bad",
-                             'echo "hello there"; exit 3')
+                             'import sys; print("hello there"); sys.exit(3)')
         env3 = {"HOME": str(home), "HERMES_BIN": str(fake_bad)}
         row = _hermes(env3, cfg)
         check("非零退出版本 unknown 不猜",
@@ -122,7 +134,7 @@ def main() -> int:
         marker = tmp / "ran.txt"
         fake_mark = _fake_cli(
             tmp / "bin" / "hermes-mark",
-            f'touch "{marker}"; echo "hermes 9.9.9"')
+            f'open(r"{marker}", "w").close(); print("hermes 9.9.9")')
         row = _hermes({"HOME": str(home),
                        "HERMES_BIN": str(fake_mark)}, cfg,
                       probe_orca_version=False)
@@ -163,7 +175,7 @@ def main() -> int:
 
         # ── PATH 裸命令名 ──
         bindir = tmp / "pathbin"
-        _fake_cli(bindir / "hermes", 'echo "hermes 3.1"')
+        _fake_cli(bindir / "hermes", 'print("hermes 3.1")')
         (cfg / "runtime.json").write_text(
             json.dumps({"engine": "hermes"}), encoding="utf-8")
         row = _hermes({"HOME": str(home), "HERMES_BIN": "hermes",

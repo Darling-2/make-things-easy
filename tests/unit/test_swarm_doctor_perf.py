@@ -12,6 +12,7 @@ snapshot 键同名、总耗时/最慢面/慢面清单自洽）、慢面超阈值
 from __future__ import annotations
 
 import json
+import os
 import stat
 import sys
 import tempfile
@@ -55,8 +56,20 @@ def _codes(snap: dict) -> set:
 
 
 def _fake_cli(path: Path, body: str) -> Path:
+    # body 是 Python 代码。POSIX 写 shebang 脚本；Windows 无
+    # shebang/PATHEXT 认 .bat，写 .py + .bat 包装真执行。
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    if os.name == "nt":
+        script = path.with_name(path.name + ".py")
+        script.write_text(body + "\n", encoding="utf-8")
+        bat = path.with_name(path.name + ".bat")
+        bat.write_text(
+            "@echo off\r\n"
+            f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
+            encoding="utf-8")
+        return bat
+    path.write_text(f"#!{sys.executable}\n" + body + "\n",
+                    encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
     return path
 
@@ -167,7 +180,7 @@ def main() -> int:
 
         # ── 真慢面：假 Hermes --version 真睡 0.3s ──
         slow_cli = _fake_cli(tmp / "bin" / "hermes",
-                             "sleep 0.3\necho 1.2.3")
+                             "import time; time.sleep(0.3); print(\"1.2.3\")")
         snap = SD.snapshot(
             store=store, config_dir=cfg_dir,
             env=_env(tmp, HERMES_BIN=str(slow_cli),

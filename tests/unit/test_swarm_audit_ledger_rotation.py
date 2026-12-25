@@ -154,13 +154,18 @@ try:
         life = base / "d3"
         life.mkdir()
         real = base / "real-audit.jsonl"
-        (life / HA.AUDIT_FILE).symlink_to(real)
-        set_rot(**{ROT.MAX_LINES_ENV: "2", ROT.KEEP_SEGMENTS_ENV: "1"})
-        check("现役段是符号链接不轮转、新行照常落账",
-              all(audit(life, i) for i in range(4))
-              and archives(life) == []
-              and len(HA.read_audit_rows(life)) == 4
-              and (life / HA.AUDIT_FILE).is_symlink())
+        try:
+            (life / HA.AUDIT_FILE).symlink_to(real)
+        except OSError:
+            print("  – 无建链权限，跳过符号链接不轮转判定")
+        else:
+            set_rot(**{ROT.MAX_LINES_ENV: "2",
+                       ROT.KEEP_SEGMENTS_ENV: "1"})
+            check("现役段是符号链接不轮转、新行照常落账",
+                  all(audit(life, i) for i in range(4))
+                  and archives(life) == []
+                  and len(HA.read_audit_rows(life)) == 4
+                  and (life / HA.AUDIT_FILE).is_symlink())
 
         print("\n[E] fsync 耐久口径 / append 失败报失败 / 坏行跳过")
         life = base / "e"

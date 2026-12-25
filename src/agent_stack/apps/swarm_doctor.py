@@ -707,7 +707,7 @@ def _hermes_row(env: dict, config_dir: Path | None, *,
         source = "default"
     if cmd.startswith("~/"):
         cmd = str(Path(home) / cmd[2:])
-    if "/" in cmd:
+    if "/" in cmd or "\\" in cmd:
         p = Path(cmd)
         found = str(p) if p.is_file() and os.access(p, os.X_OK) \
             else None
@@ -722,8 +722,13 @@ def _hermes_row(env: dict, config_dir: Path | None, *,
                    "raw": ""}
     elif found is not None:
         try:
+            _argv = [found, "--version"]
+            if os.name == "nt" and found.lower().endswith(
+                    (".bat", ".cmd")):
+                _argv = [os.environ.get("COMSPEC", "cmd.exe"),
+                         "/c", *_argv]
             proc = subprocess.run(
-                [found, "--version"], capture_output=True, text=True,
+                _argv, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=10.0)
             out = (proc.stdout or "") + (proc.stderr or "")
             detected = _parse_hermes_version(out) \
@@ -851,6 +856,9 @@ def dependency_states(env: dict | None = None, *,
     cmd = _raw(e, "ORCA_CLI_COMMAND") or (
         "orca-ide" if sys.platform.startswith("linux") else "orca")
     found = shutil.which(cmd)
+    if found is None and ("/" in cmd or "\\" in cmd) \
+            and Path(cmd).is_file():
+        found = cmd
     pinned = _raw(e, "AGENT_STACK_ORCA_PINNED_VERSION")
     if found is not None and probe_orca_version:
         from agent_stack.agents.drivers.orca import probe_orca_version
@@ -6277,8 +6285,10 @@ def write_trend_export_file(trend: dict, fmt: str,
         if fd is None:
             raise OSError("导出临时文件序号耗尽，未落盘")
         with os.fdopen(fd, "wb") as fh:
-            # umask 可能再削权限位，显式钉回 0600。
-            os.fchmod(fh.fileno(), 0o600)
+            # umask 可能再削权限位，显式钉回 0600。Windows 无
+            # fchmod 也无 POSIX 权限位（ACL 口径），跳过不崩。
+            if os.name == "posix":
+                os.fchmod(fh.fileno(), 0o600)
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
@@ -6920,6 +6930,11 @@ def _parse_main_args(args: list[str]):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 中文报告/闸注走 stdout/stderr：Windows 管道默认 cp1252
+    # 会 UnicodeEncodeError，入口钉 UTF-8（同 run-local 口径）。
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     args = list(sys.argv[1:] if argv is None else argv)
     if args in (["--help"], ["-h"]):
         # 与薄脚本同口径（第六十四批）：独立 --help/-h 退出

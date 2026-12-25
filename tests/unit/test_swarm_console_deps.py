@@ -248,6 +248,17 @@ check("字符口径包缺失仍就绪且零警告",
       and face["warnings"] == [] and face["ready_count"] == 5,
       str(face))
 
+def _exe_wrap(script: Path) -> Path:
+    # Windows 无 shebang、PATHEXT 只认 .bat 等扩展名：假 CLI
+    # 写 .bat 包装真执行同一脚本；POSIX 原样返回。
+    if os.name != "nt":
+        return script
+    bat = script.with_name(script.name + ".bat")
+    bat.write_text("@echo off\r\n"
+                   f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
+                   encoding="utf-8")
+    return bat
+
 with tempfile.TemporaryDirectory(prefix="swarm-deps-") as td:
     base = Path(td)
     print("[D] 真 doctor 探活：未 probe 不执行，probe 才比对")
@@ -260,6 +271,7 @@ with tempfile.TemporaryDirectory(prefix="swarm-deps-") as td:
         "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
         "print('1.2.3')\n", encoding="utf-8")
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    exe = _exe_wrap(exe)
     saved_calls = os.environ.get("FAKE_ORCA_CALLS")
     os.environ["FAKE_ORCA_CALLS"] = str(calls)
     try:
@@ -271,7 +283,7 @@ with tempfile.TemporaryDirectory(prefix="swarm-deps-") as td:
               orca["available"] is True
               and orca["status"] == "not_probed"
               and orca["version"] is None
-              and orca["details"]["command"] == "orca-ide"
+              and orca["details"]["command"] == exe.name
               and not calls.exists(), str(orca))
         face = SV.dependencies_view(dep_env, probe_orca_version=True)
         orca = {i["name"]: i for i in face["items"]}["orca_cli"]

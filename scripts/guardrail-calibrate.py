@@ -85,6 +85,9 @@ def calibrate(rows: list[dict]) -> dict:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="注入预筛校准集跑分")
     ap.add_argument("--corpus", default=str(DEFAULT_CORPUS))
     ap.add_argument("--json", action="store_true")

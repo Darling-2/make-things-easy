@@ -174,8 +174,8 @@ try:
     wrote = TL.ledger_summary(path=FLEDGER, env=env())["count"]
 finally:
     FLEDGER.parent.chmod(0o700)
-if os.geteuid() == 0:
-    check("只读目录模拟（root 权限不生效，改验符号链接不轮转）",
+if os.name != "posix" or os.geteuid() == 0:
+    check("只读目录模拟（root/Windows 权限不生效，改验符号链接不轮转）",
           True)
 else:
     check("改名失败新行写回现役段不丢、rotation_error 明说",
@@ -209,12 +209,16 @@ SLEDGER = TMP / "real-ledger.jsonl"
 for i in range(3):
     trig(SLEDGER, i)
 LINK = TMP / "link-ledger.jsonl"
-LINK.symlink_to(SLEDGER)
-r = trig(LINK, 3)
-check("现役段是符号链接不轮转、新行照常落账",
-      r["rotation"]["rotated"] is False
-      and "符号链接" in r["rotation"]["rotation_error"]
-      and TL.ledger_summary(path=SLEDGER, env=env())["count"] == 4)
+try:
+    LINK.symlink_to(SLEDGER)
+except OSError:
+    print("  – 无建链权限，跳过符号链接不轮转判定")
+else:
+    r = trig(LINK, 3)
+    check("现役段是符号链接不轮转、新行照常落账",
+          r["rotation"]["rotated"] is False
+          and "符号链接" in r["rotation"]["rotation_error"]
+          and TL.ledger_summary(path=SLEDGER, env=env())["count"] == 4)
 CLEDGER = TMP / "badcfg.jsonl"
 for i in range(4):
     r = trig(CLEDGER, i, {ROT.MAX_LINES_ENV: "abc"})

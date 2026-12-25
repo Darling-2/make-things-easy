@@ -31,6 +31,7 @@
     <button class="nav-item" data-tab="topics"><span class="idx">04</span>全部主题</button>
     <button class="nav-item" data-tab="events"><span class="idx">05</span>事件</button>
     <button class="nav-item" data-tab="diagnostics"><span class="idx">06</span>诊断</button>
+    <button class="nav-item" data-tab="swarm"><span class="idx">11</span>Swarm 面</button>
     <div class="nav-grp">实时</div>
     <a class="nav-item" href="/flow"><span class="idx">↗</span>实时拓扑</a>
     <a class="nav-item" href="/obs"><span class="idx">↗</span>观测台</a>
@@ -333,6 +334,18 @@
         <div class="note">主题事件、每个 Unit 自己的事件、会话槽、人工介入、转录与回执按时间合并；没有时间戳的行不显示。</div>
       </div>
     </section>
+
+    <!-- Swarm 面：十五面只读投影（数据 GET /api/console/swarm，apps/swarm_views.py） -->
+    <section class="page" id="p-swarm">
+      <header class="ph"><div><div class="ph-k">11 · Swarm</div><h1>Swarm 面</h1>
+        <p>编排机制面的只读投影：待裁决、工具审批、面板分歧、触发源、A2A 委派与回调、guardrail 命中、Orca 查询、审计、session、依赖/版本、gateway、doctor 历史、unit 拓扑。读不到的数写「未知」，不写更好看的零；Orca 面默认不调 CLI，开关未开会明说。</p></div>
+        <div class="act"><span class="faint" id="sw-meta"></span>
+          <select id="sw-topic" aria-label="拓扑面选择主题"><option value="">拓扑：未选主题</option></select>
+          <button class="btn" id="sw-refresh" type="button">刷新</button></div>
+      </header>
+      <div id="sw-body"><div class="empty">读取中…</div></div>
+    </section>
+
 
     </div>
   </main>

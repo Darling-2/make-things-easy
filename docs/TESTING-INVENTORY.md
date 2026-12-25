@@ -1,10 +1,10 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.84.0（2026-12-22，七线整合分支 integrate/seven-lines）
+版本：agent-stack 6.85.0（2026-12-25，Swarm 全量分支 integrate/swarm-full）
 
 ## 规模
 
-- `tests/unit/`：**148 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**255 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -31,7 +31,7 @@
 
 `tests/test-architecture.py`、`test-limits.py`、`test-policy.py`、
 `test-session.py`、`test-install-drift.py`、`test-lint-gate.py`、
-`test-progress-gates.py`、`test-unit-gate.py` 等 74 个脚本负责：
+`test-progress-gates.py`、`test-unit-gate.py` 等 75 个脚本负责：
 AST 分层锁、面板旋钮合法域、模型策略、会话、安装漂移、文档/卫生闸、
 进度闸、单元出厂值等。
 

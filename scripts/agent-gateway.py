@@ -20,7 +20,10 @@
 
 路由
 ----
-    GET  /.well-known/agent-card.json   A2A Agent Card（只读，同鉴权）
+    GET  /.well-known/agent-card.json   A2A Agent Card（只读，同鉴权；
+                                AGENT_STACK_CARD_SECURITY 声明
+                                bearer/oauth2 时发射 securitySchemes，
+                                与实际鉴权不一致拒绝发射 503）
     GET  /v1/health
     GET  /v1/status
     GET  /v1/agents
@@ -30,10 +33,19 @@
     GET  /v1/deliveries?state=&reply_to=&limit=
     POST /v1/tasks              {"goal": "...", "request_id": "...", "reply_to": "..."}
     POST /v1/deliveries/<id>/ack {"by": "..."}
+    POST /v1/a2a/push           A2A push notification 回调接收
+                                （同 token/回环鉴权；归一化进
+                                a2a-push-events 账本，形状非法 400，
+                                重放同事件 duplicate 不重复落账）
     POST /v1/triggers/<name>    webhook/github_issue 触发源喂事件
                                 （同 token/回环鉴权 + 配置了 secret_env
                                 时叠加 HMAC 验签；签名失败 401、
-                                未知触发源 404、过滤受理 202）
+                                未知触发源 404、过滤受理 202；
+                                Slack slash command 走
+                                application/x-www-form-urlencoded，
+                                仅 slack 源 + slack_slash_commands
+                                白名单受理，应答 ephemeral 明说，
+                                response_url 不回发）
 """
 from __future__ import annotations
 
@@ -50,7 +62,7 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlparse
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -296,6 +308,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_body(self) -> tuple[bytes, dict]:
         """读请求体：原始字节（webhook 验签要用原文）+ 解析后的 dict。"""
+    def _read_body(self, form_encoded: bool = False) -> tuple[bytes, dict]:
+        """读请求体：原始字节（webhook 验签要用原文）+ 解析后的 dict。
+
+        form_encoded（Slack slash command）按
+        application/x-www-form-urlencoded 解字段，同名取首个；
+        解码失败抛 ValueError（do_POST 400），不替换字符糊弄。
+        """
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -305,6 +324,12 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             raise ValueError(f"请求体超过 {MAX_BODY} 字节上限")
         raw = self.rfile.read(length)
+        if form_encoded:
+            form: dict[str, str] = {}
+            for key, value in parse_qsl(raw.decode("utf-8"),
+                                        keep_blank_values=True):
+                form.setdefault(key, value)
+            return raw, form
         data = json.loads(raw.decode("utf-8", "replace"))
         return raw, data if isinstance(data, dict) else {}
 
@@ -331,18 +356,28 @@ class Handler(BaseHTTPRequestHandler):
         if not self._request_guard_ok():
             self._send(403, {"ok": False, "error": "请求来源不被允许"})
             return
-        ctype = str(self.headers.get("Content-Type") or "").lower()
-        if "application/json" not in ctype:
-            self._send(415, {"ok": False, "error": "POST 必须使用 application/json"})
-            return
-        if not self._authorized_or_reject("operate"):
-            return
         url = urlparse(self.path)
         parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
         query = parse_qs(url.query)
+        ctype = str(self.headers.get("Content-Type") or "").lower()
+        # form-encoded 只为 Slack slash command 开 triggers 路由
+        # 一条缝，其余 POST 仍只认 JSON，不放宽全站形状。
+        form_encoded = "application/x-www-form-urlencoded" in ctype
+        if "application/json" not in ctype and not (
+                form_encoded and len(parts) == 3
+                and parts[:2] == ["v1", "triggers"]):
+            self._send(415, {"ok": False,
+                             "error": "POST 必须使用 application/json"
+                                      "（Slack slash command 的 "
+                                      "form-encoded 只认 "
+                                      "/v1/triggers/<name>）"})
+            return
+        if not self._authorized_or_reject("operate"):
+            return
         try:
-            raw, payload = self._read_body()
-            self._route_post(parts, query, payload, raw)
+            raw, payload = self._read_body(form_encoded=form_encoded)
+            self._route_post(parts, query, payload, raw,
+                             form_encoded=form_encoded)
         except ValueError as exc:
             self._send(400, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
@@ -406,9 +441,41 @@ class Handler(BaseHTTPRequestHandler):
         AGENT_STACK_CARD_DESCRIPTION / AGENT_STACK_CARD_URL 提供，
         缺了回 503 明说缺什么，不编造介绍或地址冒充已接入 A2A
         （任务协议本体未实现，见 agent_card.py docstring）。
+
+        鉴权声明（AGENT_STACK_CARD_SECURITY=bearer/oauth2）只在
+        显式配置时发射 securitySchemes+security；声明与本服务
+        实际鉴权对不上（声明了却没配 token、也没声明前置层
+        终止鉴权）时拒绝发射回 503 并留痕——不发一张没人
+        执行的鉴权声明误导客户端（口径见 agent_card.py）。
         """
         from agent_stack.agents import registry as REG
         from agent_stack.gateways.external import agent_card as CARD
+        try:
+            security = CARD.security_declaration_from_env(os.environ)
+            # 提前校验声明形状（oauth2 缺 token_url 等），
+            # 与一致性问题走同一条 503 留痕路径。
+            CARD.build_security_schemes(security)
+        except ValueError as exc:
+            print(f"agent-card 鉴权声明无效，拒绝发射：{exc}",
+                  file=sys.stderr)
+            self._send(503, {"ok": False,
+                             "error": f"Agent Card 鉴权声明无效：{exc}",
+                             "security_problems": [str(exc)]})
+            return
+        problems = CARD.security_consistency_problems(
+            security,
+            gateway_token_configured=bool(
+                str(getattr(self.server, "token", "") or "")),
+            external_auth=CARD.external_auth_attested(os.environ))
+        if problems:
+            for problem in problems:
+                print(f"agent-card 鉴权声明不一致，拒绝发射：{problem}",
+                      file=sys.stderr)
+            self._send(503, {"ok": False,
+                             "error": "Agent Card 鉴权声明与 gateway "
+                                      "实际鉴权不一致，拒绝发射",
+                             "security_problems": problems})
+            return
         descriptors = REG.merge_configured(
             REG.discover(), DRIVERS.config().get("drivers") or {})
         card, missing = CARD.system_card(
@@ -416,7 +483,8 @@ class Handler(BaseHTTPRequestHandler):
             name=os.environ.get("AGENT_STACK_CARD_NAME", "agent-stack"),
             description=os.environ.get("AGENT_STACK_CARD_DESCRIPTION", ""),
             url=os.environ.get("AGENT_STACK_CARD_URL", ""),
-            version=str(agent_stack.__version__))
+            version=str(agent_stack.__version__),
+            security=security)
         if card is None:
             self._send(503, {"ok": False,
                              "error": "Agent Card 未配置完整，缺："
@@ -446,7 +514,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "topic": name, "key": key,
                          "count": len(rows), "entries": rows})
 
-    def _trigger(self, name: str, payload: dict, raw: bytes) -> None:
+    def _trigger(self, name: str, payload: dict, raw: bytes,
+                 form_encoded: bool = False) -> None:
         """webhook/github_issue 触发源喂事件。
 
         鉴权不弱于现有面：do_POST 入口已过 Host/Origin 守卫 +
@@ -456,54 +525,220 @@ class Handler(BaseHTTPRequestHandler):
         受理走 triggers.dispatch_event → 现有外部 intake 管线。
         无 config/triggers.json 时所有名字都是未知触发源，
         其余路由行为不变。
+
+        Slack slash command（form_encoded）：只认 slack 源，
+        验签同 v0 口径（覆盖 form 原始字节）；受理/过滤/未开启
+        一律 ephemeral 应答明说（Slack 只把这条给调用者看），
+        response_url 不回发——只建 topic，交付取回走既有
+        outbox/控制台。签名失败仍 401、形状坏掉仍 400，
+        不用 ephemeral 糊弄非用户面错误。
+
+        入口层结果进受理账本（第三十六批，开关同账本）：
+        未知触发源/配置坏/challenge 应答用单独 outcome
+        词表（unknown_trigger/config_error/challenge），
+        脱敏不存正文、challenge 值不落账；form 喂非 slack
+        源与 challenge 形状坏是已知源拒绝，记
+        rejected/invalid。账本写失败一律 500 明说（与验签
+        拒绝同口径），不假装已落账；账本关闭时响应不变。
+        鉴权层（401/403/内容类型 415）与 body 解析失败在
+        进本路由前，不进账本。
         """
         from agent_stack.gateways.external import triggers as TR
+
+        def _entry(outcome: str, reason: str, cfg=None) -> bool:
+            """入口层落账；写失败回 500 并返回 False。"""
+            try:
+                TR.record_entry_outcome(name, outcome=outcome,
+                                        reason=reason, cfg=cfg)
+            except OSError as exc:
+                self._send(500, {"ok": False,
+                                 "error": f"受理账本写失败：{exc}"})
+                return False
+            return True
+
+        def _rejected_invalid(cfg, reason: str) -> bool:
+            """已知源入口拒绝落账（rejected/invalid 既有词表）。"""
+            try:
+                TR.record_ledger_outcome(
+                    cfg, outcome="rejected", reason_code="invalid",
+                    reason=reason, payload=payload)
+            except OSError as exc:
+                self._send(500, {"ok": False,
+                                 "error": f"受理账本写失败：{exc}"})
+                return False
+            return True
+
         cfg_path = str(getattr(self.server, "triggers_config", "") or "")
         try:
             configs = TR.load_triggers(cfg_path or None)
         except TR.TriggerError as exc:
+            if not _entry("config_error", f"触发配置非法：{exc}"):
+                return
             self._send(500, {"ok": False, "error": f"触发配置非法：{exc}"})
             return
         cfg = next((c for c in configs if c.name == name), None)
         if cfg is None or cfg.kind not in (TR.WEBHOOK, TR.GITHUB_ISSUE):
+            reason = (f"没有这个触发源：{name}" if cfg is None else
+                      f"触发源 {name} 是 {cfg.kind} 类，"
+                      "不认 HTTP 路由，拒绝受理")
+            if not _entry("unknown_trigger", reason, cfg=cfg):
+                return
             self._send(404, {"ok": False,
                              "error": f"没有这个触发源：{name}"})
             return
+        if form_encoded and cfg.signature_scheme != "slack":
+            if not _rejected_invalid(
+                    cfg, "form-encoded 只认 Slack slash command，"
+                         f"触发源 {name} 不是 slack 源，拒绝受理"):
+                return
+            self._send(415, {"ok": False,
+                             "error": "form-encoded 只认 Slack slash "
+                                      f"command，触发源 {name} 不是 "
+                                      "slack 源，拒绝受理"})
+            return
+        # 签名头按源声明的 scheme 选（triggers.SIGNATURE_HEADERS
+        # 单一事实源）：声明了平台变体就只认该平台的头，不跨头兜底。
         signature = ""
-        for header in ("X-Hub-Signature-256", "X-Signature-256",
-                       "X-Webhook-Signature", "X-Signature"):
+        for header in TR.SIGNATURE_HEADERS.get(cfg.signature_scheme, ()):
             signature = str(self.headers.get(header) or "")
             if signature:
                 break
-        if cfg.secret_env and not TR.verify_webhook_signature(
-                cfg, raw, signature):
+        timestamp = str(
+            self.headers.get("X-Slack-Request-Timestamp") or "")
+        if (cfg.secret_env or cfg.signature_scheme) and \
+                not TR.verify_webhook_signature(
+                    cfg, raw, signature, timestamp=timestamp):
+            # 已知源的验签拒绝进受理账本（第三十四批）：不进
+            # dispatch_event 的拒绝也不能漏账；账本写失败回
+            # 500 明说，不用 401 糊弄账本故障。
+            try:
+                TR.record_ledger_outcome(
+                    cfg, outcome="rejected", reason_code="signature",
+                    reason="webhook 签名校验失败，拒绝受理",
+                    payload=payload)
+            except OSError as exc:
+                self._send(500, {"ok": False,
+                                 "error": f"受理账本写失败：{exc}"})
+                return
             self._send(401, {"ok": False,
                              "error": "webhook 签名校验失败，拒绝受理"})
             return
+        if form_encoded:
+            # slash 应答面：ephemeral 明说受理结果，不回发
+            # response_url（归一化也不落账该字段）。
+            try:
+                req, result = TR.dispatch_event(
+                    cfg, payload, body=raw, signature=signature,
+                    timestamp=timestamp)
+            except TR.TriggerError as exc:
+                self._send(400, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                # 受理账本写失败：500 明说让 Slack 重投，
+                # 幂等键 trigger_id 兜底不重复建 topic。
+                self._send(500, {"ok": False,
+                                 "error": f"受理账本写失败：{exc}"})
+                return
+            if req is None:
+                self._send(200, {
+                    "response_type": "ephemeral",
+                    "text": TR.filter_reason(cfg, payload)
+                    or "该 slash command 已过滤，未建 topic"})
+                return
+            if not result.ok:
+                self._send(200, {
+                    "response_type": "ephemeral",
+                    "text": f"未受理，未建 topic：{result.error}"})
+                return
+            state = "已受理并新建 topic" if result.created else \
+                "已受理过（同一次调用重投），未重复建 topic"
+            self._send(200, {
+                "response_type": "ephemeral",
+                "text": f"{state}：{result.topic}"
+                        f"（request_id {req.request_id}）。"
+                        "结果不会回发到 Slack，"
+                        "请在控制台/交付 outbox 取回。"})
+            return
+        # Slack 端点验证：验签通过后才应答 challenge，不建 topic；
+        # 形状坏掉（缺 challenge）400 明说。
+        try:
+            challenge = TR.platform_challenge(cfg, payload)
+        except TR.TriggerError as exc:
+            if not _rejected_invalid(cfg, str(exc)):
+                return
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        if challenge is not None:
+            # 先落账再应答：账本故障回 500 让 Slack 重验，
+            # 不应答了却没留痕。challenge 值本身不进账本。
+            if not _entry("challenge",
+                          "Slack url_verification 验签通过，"
+                          "已应答 challenge，未建 topic", cfg=cfg):
+                return
+            self._send(200, {"challenge": challenge})
+            return
         payload = dict(payload)
-        delivery = str(self.headers.get("X-GitHub-Delivery") or "")
+        delivery = str(self.headers.get("X-GitHub-Delivery")
+                       or self.headers.get("Linear-Delivery") or "")
         if delivery and not payload.get("delivery_id"):
             payload["delivery_id"] = delivery
-        event_id = str(self.headers.get("X-Event-Id") or "")
+        # GitHub 事件类型只在头里，注入 payload 供归一化选形状
+        # （验签已在原始 body 上完成，注入不影响签名口径）。
+        gh_event = str(self.headers.get("X-GitHub-Event") or "")
+        if gh_event and not payload.get("github_event"):
+            payload["github_event"] = gh_event
+        event_id = str(self.headers.get("X-Event-Id") or delivery)
         if event_id and not (payload.get("id") or payload.get("event_id")):
             payload["event_id"] = event_id
         try:
             req, result = TR.dispatch_event(
-                cfg, payload, body=raw, signature=signature)
+                cfg, payload, body=raw, signature=signature,
+                timestamp=timestamp)
         except TR.TriggerError as exc:
             self._send(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            # 受理账本写失败：500 让对面重试（受理已建 topic
+            # 时幂等键落回同一 topic），不假装已落账。
+            self._send(500, {"ok": False,
+                             "error": f"受理账本写失败：{exc}"})
             return
         if req is None:
             self._send(202, {"ok": True, "filtered": True,
                              "trigger": cfg.name,
-                             "note": "事件已收到但被触发源过滤规则排除，未建 topic"})
+                             "note": TR.filter_reason(cfg, payload)
+                             or "事件已收到但被触发源过滤规则排除，未建 topic"})
             return
         body = result.to_dict()
         body.update({"trigger": cfg.name, "request_id": req.request_id})
         self._send(200 if result.ok else 400, body)
 
+    def _a2a_push(self, payload: dict) -> None:
+        """A2A push 回调接收：归一化进账本，不驱动内部推进。
+
+        鉴权不弱于现有面：do_POST 入口已过 Host/Origin 守卫 +
+        token/回环校验，回调方带 Authorization: Bearer <token>
+        （send_task push token_env 发的就是这个）。形状非法 400
+        不落账；账本写失败 500 让对面重试，不假装已收。
+        """
+        from agent_stack.gateways.external import a2a_push as PUSH
+        try:
+            row = PUSH.record_push_event(payload)
+        except PUSH.A2APushError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send(500, {"ok": False,
+                             "error": f"push 账本写失败：{exc}"})
+            return
+        self._send(200, {"ok": True, "event_id": row["event_id"],
+                         "task_id": row["task_id"], "kind": row["kind"],
+                         "state": row["state"], "final": row["final"],
+                         "duplicate": row["duplicate"]})
+
     def _route_post(self, parts: list[str], query: dict,
-                    payload: dict, raw: bytes = b"") -> None:
+                    payload: dict, raw: bytes = b"",
+                    form_encoded: bool = False) -> None:
         if parts == ["v1", "tasks"]:
             from agent_stack.flow import delivery_dispatch as DD
             result = DD.submit_external(
@@ -514,8 +749,12 @@ class Handler(BaseHTTPRequestHandler):
                 reply_to=str(payload.get("reply_to") or ""))
             self._send(200 if result.ok else 400, result.to_dict())
             return
+        if parts == ["v1", "a2a", "push"]:
+            self._a2a_push(payload)
+            return
         if len(parts) == 3 and parts[:2] == ["v1", "triggers"]:
-            self._trigger(parts[2], payload, raw)
+            self._trigger(parts[2], payload, raw,
+                          form_encoded=form_encoded)
             return
         if (len(parts) == 4 and parts[:2] == ["v1", "deliveries"]
                 and parts[3] == "ack"):
@@ -565,6 +804,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("鉴权：未配置 token，仅接受回环地址请求"
               "（设置 --token 或 AGENT_STACK_GATEWAY_TOKEN 对外开放）")
+    # doctor 式启动自检：card 鉴权声明与实际鉴权对不上时
+    # 启动就明说（请求时还会拒绝发射 card 回 503 留痕）。
+    from agent_stack.gateways.external import agent_card as CARD
+    try:
+        _security = CARD.security_declaration_from_env(os.environ)
+        CARD.build_security_schemes(_security)
+        for _problem in CARD.security_consistency_problems(
+                _security, gateway_token_configured=bool(token),
+                external_auth=CARD.external_auth_attested(os.environ)):
+            print(f"警告：{_problem}（card 将拒绝发射）")
+    except ValueError as exc:
+        print(f"警告：Agent Card 鉴权声明无效：{exc}（card 将拒绝发射）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:  # noqa: swallow（Ctrl-C 是操作者主动停止服务：正常退出路径，不需要报错）

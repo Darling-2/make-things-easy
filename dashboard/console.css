@@ -1749,3 +1749,21 @@ tr.click:hover .tn{color:var(--accent)}
   .pt-legend span{white-space:normal;line-height:1.5}
   .dlv-head h1{font-size:22px;line-height:1.3}
 }
+
+/* swarm 面（第二十六批，第六十七批十五面）：十五面只读卡片，缺失写未知不写假 0 */
+.sw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;align-items:start}
+.sw-card h3{font:600 16px/1.3 var(--f-display);margin:0 0 4px}
+.sw-card .src{font-size:11px;color:var(--faint);margin-bottom:10px;line-height:1.6}
+.sw-nums{display:flex;flex-wrap:wrap;gap:8px 22px;margin:8px 0}
+.sw-nums .n b{font:600 20px/1.1 var(--f-display);font-variant-numeric:tabular-nums;display:block}
+.sw-nums .n span{font-size:11px;color:var(--dim)}
+.sw-chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.sw-chip{font-size:11.5px;border:1px solid var(--line-soft);border-radius:999px;padding:2px 9px;color:var(--dim)}
+.sw-chip b{color:var(--text);font-variant-numeric:tabular-nums}
+.sw-row{padding:8px 0;border-top:1px solid var(--line-soft);font-size:13px;line-height:1.55}
+.sw-row .m{font-size:11.5px;color:var(--faint)}
+.sw-unk{color:var(--faint)}
+.sw-bad{color:var(--bad,#c0392b)}
+.sw-proj{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-all;line-height:1.7}
+.sw-perf{margin:0 0 16px}
+.sw-perf .sw-chip.sw-failed{border-color:var(--bad,#c0392b);color:var(--bad,#c0392b)}

@@ -202,6 +202,55 @@ class DirectoryCommitTests(unittest.TestCase):
             self.assertTrue(ok, detail)
             self.assertIn("无需新提交", detail)
 
+    def test_ensure_git_memoizes_and_invalidates_on_config_change(self):
+        # Windows CI 超时根因：健康仓库每次 ensure 都 spawn 三次 git
+        # 探活。签名不变必须零 spawn；外部改回 autocrlf=true 签名必变，
+        # 必须重新全检并钉回 false（memo 不能掩盖外部改动）。
+        with tempfile.TemporaryDirectory(prefix="write-set-ensure-") as tmp:
+            ws = Path(tmp)
+            WS.ensure_git(ws)
+            calls: list[list[str]] = []
+            real_git = WS._git
+
+            def counting(args, **kwargs):
+                calls.append(list(args))
+                return real_git(args, **kwargs)
+
+            with patch.object(WS, "_git", counting):
+                WS.ensure_git(ws)
+                WS.ensure_git(ws)
+            self.assertEqual(calls, [])
+            # 外部改 config（直写文件，不经 git：某些宿主 git wrapper
+            # 会剥 autocrlf 键，经 git 写测不到签名失效这条路）。
+            with open(ws / ".git" / "config", "a", encoding="utf-8") as fh:
+                fh.write("[core]\n\tautocrlf = true\n")
+            with patch.object(WS, "_git", counting):
+                WS.ensure_git(ws)
+            self.assertIn(["config", "core.autocrlf", "false"], calls)
+
+    def test_worktree_recreate_preserves_tip_and_clears_dead_registry(self):
+        with tempfile.TemporaryDirectory(prefix="write-set-wt-") as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            WS.ensure_git(ws)
+            wt = WS.make_worktree(ws, "topic", "t1", root=Path(tmp) / "trees")
+            (wt / "progress.txt").write_text("done\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=wt, check=True,
+                           capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@local",
+                 "commit", "-qm", "progress"], cwd=wt, check=True,
+                capture_output=True)
+            # 目录手工删掉、注册残留：重建必须清死注册且停在分支尖端。
+            import shutil as _sh
+            _sh.rmtree(wt)
+            wt2 = WS.make_worktree(ws, "topic", "t1", root=Path(tmp) / "trees")
+            self.assertEqual(
+                (wt2 / "progress.txt").read_text(encoding="utf-8"), "done\n")
+            WS.remove_isolated_tree(ws, wt2, "pipe/topic/t1")
+            self.assertFalse(wt2.exists())
+            self.assertFalse(WS._branch_exists(ws, "pipe/topic/t1"))
+
     def test_commit_rejects_parent_escape(self):
         with tempfile.TemporaryDirectory(prefix="write-set-git-bad-") as tmp:
             ws = Path(tmp)

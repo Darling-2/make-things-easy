@@ -1,0 +1,25 @@
+{
+  "_说明": "复制为 tool-approval.json 后生效；不存在 tool-approval.json = 无策略，纯动词分类（只读放行、写/执行/外发/未知进 decision gate 审批），行为不变。仅在 AGENT_STACK_TOOL_APPROVAL 开关打开时咨询。坏配置当场报错且 fail-closed 不执行，不会降级为无配置。",
+  "_优先级": "roles 角色规则 > rules 全局规则 > default > 动词分类；同一列表内首条命中胜，具体模式写前面。配置命中覆盖动词判定：allow 可放行写工具，ask 可拦只读工具，deny 直接拒绝不建 gate。",
+  "_模式": "pattern 是 fnmatch（* ? [..]），大小写不敏感，同时匹配工具全名与 MCP 短名：create_issue 命中 mcp__github__create_issue，mcp__github__* 只命中该 server 的全部工具。",
+  "rules": [
+    {"pattern": "mcp__github__get_*", "action": "allow"},
+    {"pattern": "mcp__github__search_*", "action": "allow"},
+    {"pattern": "run_command", "action": "ask"},
+    {"pattern": "*delete*", "action": "deny"},
+    {"pattern": "*publish*", "action": "ask"}
+  ],
+  "roles": {
+    "explorer": {
+      "_说明": "探索角色只读：一切工具直接拒绝（覆盖全局 allow）",
+      "rules": [
+        {"pattern": "*", "action": "deny"}
+      ]
+    },
+    "executor": [
+      {"pattern": "write_file", "action": "allow"}
+    ]
+  },
+  "_default说明": "可选 default（allow/deny/ask）是无规则命中时的配置兜底，同样覆盖动词分类；不写则落回动词分类。下面这行是注释键不生效，要启用改名为 default。",
+  "_default": "ask"
+}

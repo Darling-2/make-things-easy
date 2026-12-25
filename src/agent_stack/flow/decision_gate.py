@@ -19,12 +19,33 @@
     「这个 unit 现在能不能推进」（`can_advance` 安全点谓词），
     真正暂停仍走 intervention 的 pause 请求；本模块不碰 quad_runner。
   · human-actions 审计账本：gate 动作 append 同一账本
-    （`~/life/human-actions.jsonl`），审计写不进去动作报失败，
-    与 human_actions 同口径。
+    （`~/life/human-actions.jsonl`，第三十九批起与 human_actions
+    共用 append_audit_row 入口接轮转），审计写不进去动作报
+    失败，与 human_actions 同口径。
 
-账本：`~/life/decision-gates.jsonl`，经 `ports.state.JsonState.
-update_lines` 的 flock 读改写落盘（原子写 + 锁内重定位），行不删
-——已裁决 gate 是审计证据，删行等于让阻塞历史消失。
+账本：`~/life/decision-gates.jsonl`，状态行整表重写落盘
+（flock 临界区 + tmp/os.replace 原子写 + 锁内重定位）。
+第三十八批接共用轮转（gateways/external/ledger_rotation，
+开关/阈值/保留段与 trigger/push 两本账同一套 env）：
+  · **读面跨段**：归档段（旧→新）+ 现役段拼读，同 gate_id
+    最新段胜出；读持共享锁、写持独占锁（同一把 .lock），
+    轮转改名与读不交错。段读不出来抛错——can_advance 调用方
+    据此 fail-closed 挡派发，不假装没人挡。
+  · **轮转只在创建时触发**（行数只在创建时增长）：现役段到
+    阈值先改名归档，新 gate 进新现役段。保留段内的 pending
+    照常可裁决/取消/留言（改行重写其所在段），阻塞谓词照常
+    挡——归档不是过期。
+  · **清理段 pending 明说过期**：超保留段数的最旧段删除前，
+    其中 pending gate 先在现役段落 expired 墓碑行（状态
+    expired、resolution/thread 写明轮转清理过期）并落审计，
+    墓碑落盘成功才删段；删段失败墓碑仍胜出（最新段口径），
+    pending 不复活。过期即解除阻塞——这是保留窗口的固有
+    取舍，明说不静默：resolve 过期 gate 明确报过期而非
+    「没有 gate」，仍需裁决请建新 gate。已终态行随段删除
+    （审计账本 human-actions.jsonl 另有动作记录）。
+  · 轮转/配置失败不挡创建：新 gate 写回现役段，rotation
+    信息随创建结果返回明说。开关关（AGENT_STACK_LEDGER_
+    ROTATION=off）回到单文件只增长，读面仍跨段读已有归档。
 
 超时策略（创建时显式选，默认最保守）：
   · hold（默认）：永不自动裁决，gate 一直阻塞。超时只在 list 里
@@ -49,12 +70,17 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from agent_stack.flow.human_actions import AUDIT_FILE, NEEDS_HUMAN_FILE
+from agent_stack.flow.human_actions import (
+    AUDIT_FILE, NEEDS_HUMAN_FILE, append_audit_row)
+from agent_stack.gateways.external import ledger_rotation as ROT
+from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import state as PSTATE
 from agent_stack.runtime.paths import life_dir
 
@@ -67,7 +93,8 @@ ESCALATION_KINDS = {
     "blocker": "decision-blocker",
 }
 TIMEOUT_POLICIES = ("hold", "escalate", "default_option")
-TERMINAL = ("resolved", "cancelled")
+#: expired = 所在段被轮转清理、pending 裁决窗口已过（墓碑行明说）。
+TERMINAL = ("resolved", "cancelled", "expired")
 _PERMISSION_OPTIONS = ({"id": "allow", "label": "允许"},
                        {"id": "deny", "label": "拒绝（换路继续）"})
 
@@ -104,7 +131,7 @@ class DecisionGate:
     task_id: str = ""
     decider: str = "human"              # 裁决人（人或 coordinator 标识）
     asked_by: str = ""
-    status: str = "pending"             # pending|resolved|cancelled
+    status: str = "pending"             # pending|resolved|cancelled|expired
     timeout_policy: str = "hold"        # hold|escalate|default_option
     default_option: str = ""
     created_at: str = ""
@@ -224,17 +251,95 @@ def _validate_new(gate: DecisionGate) -> None:
         raise DecisionGateError("decider（裁决人）不能为空")
 
 
-# ── 账本 ─────────────────────────────────────────────────────────────
+# ── 账本（跨段读 + 锁内改行，第三十八批接共用轮转） ─────────────────
+
+def _gates_path(life: Path | None) -> Path:
+    return (Path(life) if life else life_dir()) / GATES_FILE
+
+
+@contextmanager
+def _locked(life: Path | None, *, exclusive: bool):
+    """账本临界区：与 ports.state.update_lines 同一把 .lock 文件。
+
+    写（创建/改行/轮转改名/删段）持独占锁，读持共享锁——轮转
+    改名与跨段读不交错，读不到「现役段刚被改名、新段还没写」
+    的中间态。Windows 无共享锁退化独占（ports.filelock 口径）。
+    """
+    path = _gates_path(life)
+    lock = path.with_suffix(path.suffix + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+") as lf:
+        FILELOCK.lock(lf, exclusive=exclusive)
+        try:
+            yield
+        finally:
+            FILELOCK.unlock(lf)
+
+
+def _segment_rows(segment: Path) -> list:
+    """一段的全部解析行（坏行跳过，同 ports.state.read_lines 口径）。
+
+    段读不出来抛 OSError：调用方 fail-closed，不拿读到的部分
+    冒充全量（pending 漏读 = 阻塞谓词误放行）。
+    """
+    rows = []
+    for line in segment.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:  # noqa: swallow（坏行跳过，不因一行丢整段）
+            continue
+    return rows
+
+
+def _read_segments(life: Path | None) -> list[tuple[Path, list]]:
+    """全部保留段（归档旧→新 + 现役在最后）及各段解析行。
+
+    调用方须持锁（读共享/写独占）。现役段不存在但有归档段
+    （轮转后新段还没写）照常读归档，不冒充账本为空。
+    """
+    path = _gates_path(life)
+    segments = ROT.ledger_segments(path)
+    return [(seg, _segment_rows(seg)) for seg in segments]
+
+
+def _latest_rows(segments: list[tuple[Path, list]]) -> list[dict]:
+    """跨段 gate 行：同 gate_id 最新段胜出，顺序按首次出现。
+
+    墓碑行在现役段、原 pending 行可能还在删段失败的归档段里，
+    最新段口径保证过期不复活。
+    """
+    order: list[str] = []
+    latest: dict[str, dict] = {}
+    for _seg, rows in segments:
+        for r in rows:
+            if isinstance(r, dict) and r.get("gate_id"):
+                gid = str(r["gate_id"])
+                if gid not in latest:
+                    order.append(gid)
+                latest[gid] = r
+    return [latest[gid] for gid in order]
+
+
+def _has_segments(life: Path | None) -> bool:
+    path = _gates_path(life)
+    return path.exists() or bool(ROT.archive_segments(path))
+
 
 def _rows(life: Path | None) -> list[dict]:
-    return [r for r in _state(life).read_lines(GATES_FILE)
-            if isinstance(r, dict) and r.get("gate_id")]
+    if not _has_segments(life):
+        return []   # 空账本读面不落 lock 文件（只读纪律）
+    with _locked(life, exclusive=False):
+        return _latest_rows(_read_segments(life))
 
 
 def _audit(life: Path | None, *, who: str, action: str, target: str,
            result: str, detail: str = "",
            now: datetime | None = None) -> bool:
-    return _state(life).append(AUDIT_FILE, {
+    # 与 human_actions 同一写入入口（共用轮转 + fsync），不另写一份。
+    return append_audit_row(life, {
         "who": who or "human", "at": _fmt(now), "action": action,
         "target": target, "result": result, "detail": str(detail)[:500],
     })
@@ -252,27 +357,50 @@ def _finish(life: Path | None, out: dict, *, who: str, action: str,
 
 
 def _mutate(life: Path | None, gate_id: str, apply) -> dict | None:
-    """锁内按 gate_id 重定位并改行。apply(gate)->bool 是否落盘。
+    """锁内跨段按 gate_id 重定位并改行。apply(gate)->bool 是否落盘。
 
-    返回改后行；gate 不存在返回 None。apply 返回 False 时不写
-    （状态已变化/幂等命中，不整表重写）。
+    改的是最新段的那份（归档段里的 pending 照常可裁决，改行
+    重写其所在段）；返回改后行，gate 不存在返回 None。apply
+    返回 False 时不写（状态已变化/幂等命中）。所在段写不进去
+    抛 DecisionGateError 明说——改行没落盘不能报裁决成功。
     """
-    outcome: dict = {"row": None}
+    with _locked(life, exclusive=True):
+        segments = _read_segments(life)
+        found: tuple[Path, list, int, dict] | None = None
+        for seg, rows in segments:
+            for i, r in enumerate(rows):
+                if isinstance(r, dict) and r.get("gate_id") == gate_id:
+                    found = (seg, rows, i, r)   # 后段覆盖前段，取最新
+        if found is None:
+            return None
+        seg, rows, i, row = found
+        gate = DecisionGate.from_dict(row)
+        if not apply(gate):
+            return row
+        rows[i] = gate.to_dict()
+        if not _state(life).write_lines(seg.name, rows):
+            raise DecisionGateError(
+                f"gate 账本段 {seg.name} 写不进去，改行未落盘")
+        return rows[i]
 
-    def mut(rows):
-        for i, r in enumerate(rows):
-            if isinstance(r, dict) and r.get("gate_id") == gate_id:
-                gate = DecisionGate.from_dict(r)
-                if apply(gate):
-                    rows[i] = gate.to_dict()
-                    outcome["row"] = rows[i]
-                    return rows
-                outcome["row"] = r
-                return None
-        return None
 
-    _state(life).update_lines(GATES_FILE, mut)
-    return outcome["row"]
+def _expire_tombstone(row: dict, *, now: datetime | None) -> dict:
+    """被清理段 pending 的墓碑行：原行改 expired，理由写明。
+
+    保留问题/选项/阻塞对象供 list(status="expired") 与审计
+    追溯；过期解除阻塞是保留窗口取舍，明说不静默消失。
+    """
+    gate = DecisionGate.from_dict(row)
+    gate.status = "expired"
+    gate.resolution = {
+        "option": "", "by": "system", "at": _fmt(now),
+        "note": "轮转清理过期：所在账本段超保留段数被清理，"
+                "pending 裁决窗口已过，阻塞解除；仍需裁决请建新 gate"}
+    gate.thread.append({
+        "at": _fmt(now), "who": "system", "kind": "note",
+        "body": "轮转清理过期：所在段被清理，未裁决即过期，"
+                "阻塞解除（明说过期，不是裁决通过）"})
+    return gate.to_dict()
 
 
 # ── 创建 ─────────────────────────────────────────────────────────────
@@ -310,24 +438,93 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
             gate.gate_id.encode("utf-8")).hexdigest()[:16]
 
     outcome: dict = {"result": "ok", "gate": gate}
-
-    def mut(rows):
+    rotation: dict = {"rotated": False, "archive": None, "pruned": 0,
+                      "expired": [], "rotation_error": "",
+                      "config_error": "", "rotation_enabled": True}
+    path = _gates_path(life)
+    with _locked(life, exclusive=True):
+        segments = _read_segments(life)
         if gate.dedupe_key:
-            for r in rows:
-                if isinstance(r, dict) \
-                        and r.get("dedupe_key") == gate.dedupe_key \
+            for r in _latest_rows(segments):
+                if r.get("dedupe_key") == gate.dedupe_key \
                         and r.get("status") == "pending":
                     outcome.update(
                         result="already",
                         gate=DecisionGate.from_dict(r))
-                    return None
-        rows.append(gate.to_dict())
-        return rows
-
-    if not _state(life).update_lines(GATES_FILE, mut):
-        return _finish(life, {"ok": False, "why": "gate 账本写不进去"},
-                       who=asked_by or "system", action="gate_create",
-                       target=gate.gate_id, now=now)
+                    break
+        if outcome["result"] == "ok":
+            # 轮转只在真创建时触发：dedupe 命中不轮转、不清理，
+            # 不能把刚返回的 pending gate 顺手过期掉。
+            cfg = ROT.rotation_config()
+            rotation["config_error"] = cfg["error"]
+            rotation["rotation_enabled"] = cfg["enabled"]
+            active_rows: list = []
+            for seg, rows in segments:
+                if seg == path:
+                    active_rows = list(rows)
+            if cfg["enabled"]:
+                due, error = ROT.rotation_due(path, cfg)
+                if error:
+                    rotation["rotation_error"] = error
+                elif due:
+                    archive, error = ROT.archive_active_segment(path)
+                    if archive is None:
+                        rotation["rotation_error"] = error
+                    else:
+                        rotation["rotated"] = True
+                        rotation["archive"] = str(archive)
+                        segments = _read_segments(life)
+                        active_rows = []
+                # 清理超保留段（轮转后、或保留数被调小）：pending
+                # 先落墓碑进现役段，墓碑落盘成功才删段。
+                archives = ROT.archive_segments(path)
+                excess = archives[:max(
+                    0, len(archives) - cfg["keep_segments"])]
+                tombstones: list[dict] = []
+                if excess:
+                    excess_names = {seg.name for seg in excess}
+                    for r in _latest_rows(segments):
+                        seg_name = next(
+                            (seg.name for seg, rows in reversed(segments)
+                             if any(isinstance(x, dict)
+                                    and x.get("gate_id")
+                                    == r.get("gate_id")
+                                    for x in rows)), "")
+                        if seg_name in excess_names \
+                                and r.get("status") == "pending":
+                            tombstones.append(
+                                _expire_tombstone(r, now=now))
+                new_active = [*active_rows, *tombstones,
+                              gate.to_dict()]
+                if not _state(life).write_lines(GATES_FILE, new_active):
+                    return _finish(
+                        life, {"ok": False, "why": "gate 账本写不进去",
+                               "rotation": rotation},
+                        who=asked_by or "system", action="gate_create",
+                        target=gate.gate_id, now=now)
+                rotation["expired"] = [t["gate_id"] for t in tombstones]
+                for seg in excess:
+                    try:
+                        seg.unlink()
+                        rotation["pruned"] += 1
+                    except OSError as exc:  # noqa: swallow（墓碑已落盘胜出，删段失败明说）
+                        rotation["rotation_error"] = (
+                            (rotation["rotation_error"] + "；")
+                            if rotation["rotation_error"] else "") \
+                            + f"旧段 {seg.name} 删除失败：{exc}"
+            else:
+                new_active = [*active_rows, gate.to_dict()]
+                if not _state(life).write_lines(GATES_FILE, new_active):
+                    return _finish(
+                        life, {"ok": False, "why": "gate 账本写不进去",
+                               "rotation": rotation},
+                        who=asked_by or "system", action="gate_create",
+                        target=gate.gate_id, now=now)
+    for gid in rotation["expired"]:
+        _audit(life, who="system", action="gate_expire_rotation",
+               target=gid, result="expired",
+               detail="所在账本段被轮转清理，pending 明说过期，阻塞解除",
+               now=now)
     gate = outcome["gate"]
     if outcome["result"] == "ok" and gate.mirrored_sig:
         _state(life).append(NEEDS_HUMAN_FILE, {
@@ -340,7 +537,7 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
             "topic": gate.topic, "by": gate.asked_by or "system",
             "at": gate.created_at, "gate_id": gate.gate_id,
         })
-    return _finish(life, {
+    out: dict = {
         "ok": True, "result": outcome["result"], "gate": gate.to_dict(),
         "detail": (f"gate {gate.gate_id} 已创建，阻塞 "
                    f"{gate.unit_id or gate.task_id or gate.topic}，"
@@ -348,21 +545,50 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
                    if outcome["result"] == "ok"
                    else f"dedupe_key 已有 pending gate {gate.gate_id}，"
                         "不重复建"),
-    }, who=asked_by or "system", action="gate_create",
-        target=gate.gate_id, now=now)
+    }
+    if outcome["result"] == "ok" and (
+            rotation["rotated"] or rotation["pruned"]
+            or rotation["expired"] or rotation["rotation_error"]
+            or rotation["config_error"]):
+        # 轮转/清理/过期/失败明说，不静默改账本形状。
+        out["rotation"] = rotation
+        if rotation["expired"]:
+            out["detail"] += (
+                f"；轮转清理使 {len(rotation['expired'])} 个 pending "
+                "gate 明说过期（墓碑行已落账，阻塞解除）")
+    return _finish(life, out, who=asked_by or "system",
+                   action="gate_create", target=gate.gate_id, now=now)
 
 
 # ── 查询与阻塞谓词 ───────────────────────────────────────────────────
 
 def list_gates(*, status: str = "pending", life: Path | None = None,
                now: datetime | None = None) -> dict:
+    """跨保留段列 gate（同 id 最新段胜出）+ 轮转状态明说覆盖范围。
+
+    status="expired" 可列轮转清理过期的墓碑行；status="" 列全部。
+    """
+    path = _gates_path(life)
+    if _has_segments(life):
+        with _locked(life, exclusive=False):
+            segments = _read_segments(life)
+            rows = _latest_rows(segments)
+            rotation = ROT.rotation_state(path)
+    else:
+        segments, rows = [], []
+        rotation = ROT.rotation_state(path)
+    archive_segments = len(segments) - (
+        1 if segments and segments[-1][0] == path else 0)
     items = []
-    for row in _rows(life):
+    for row in rows:
         gate = DecisionGate.from_dict(row)
         if status and gate.status != status:
             continue
         items.append({**gate.to_dict(), "overdue": gate.overdue(now)})
-    return {"count": len(items), "items": items}
+    return {"count": len(items), "items": items,
+            "segments": len(segments),
+            "archive_segments": archive_segments,
+            "rotation": rotation}
 
 
 def get_gate(gate_id: str, *, life: Path | None = None) -> dict | None:
@@ -495,6 +721,140 @@ def install_orca_gate_sink(*, life: Path | None = None) -> bool:
             notice, topic=topic, unit_id=unit_id, life=life)
 
     ORCA.GATE_SINK = sink
+    return True
+
+
+# ── 工具执行前审批 sink（第十三批） ──────────────────────────────────
+#
+# agents/tool_approval 的策略面判定「这次工具调用需不需要审批」，
+# 本 sink 是裁决面：建 permission gate（allow/deny）并同步等裁决。
+# 等待是 Orca permission 语义（worker 阻塞等批）；超时不执行、
+# gate 留 pending（escalate 策略标升级仍阻塞），模型重试同一调用
+# 经 dedupe 复用同一 gate 继续等——近似 Agents SDK 的中断/恢复，
+# 不形成 blanket 放行：裁决后同调用再来会建新 gate 重新批。
+# 镜像 needs-human 清单让旧清单可见（裁决时 resolve_gate 同步收口）。
+
+_TOOL_APPROVAL_TIMEOUT_ENV = "AGENT_STACK_TOOL_APPROVAL_TIMEOUT_S"
+_TOOL_APPROVAL_DEFAULT_WAIT_S = 300.0
+
+
+def _tool_approval_wait_s(explicit: float | None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get(_TOOL_APPROVAL_TIMEOUT_ENV, "").strip()
+    try:
+        return max(0.0, float(raw)) if raw \
+            else _TOOL_APPROVAL_DEFAULT_WAIT_S
+    except ValueError:  # noqa: swallow（等待时长写错退默认，不猜测缩短/放宽）
+        return _TOOL_APPROVAL_DEFAULT_WAIT_S
+
+
+def gate_for_tool_approval(request: dict, *,
+                           life: Path | None = None,
+                           wait_s: float | None = None,
+                           poll_s: float = 0.2) -> dict:
+    """工具审批请求 → permission gate + 等裁决。返回 sink 结论 dict。
+
+    decision: allow|deny|timeout|cancelled|error。建 gate 失败是
+    error（调用方 fail-closed 不执行）；等待期间 gate 被取消是
+    cancelled；到期仍 pending 是 timeout 且 gate 留账。
+    """
+    tool = str(request.get("tool") or "")
+    category = str(request.get("category") or "")
+    summary = str(request.get("arguments_summary") or "")
+    topic = str(request.get("topic") or "")
+    unit_id = str(request.get("unit_id") or "")
+    key = str(request.get("key") or "")
+    if not unit_id and key:
+        parts = key.split(":")
+        unit_id = parts[1] if len(parts) >= 3 and parts[0] else ""
+    wait = _tool_approval_wait_s(wait_s)
+    # asked_by 走 flows 主体构造器（flow→gateways 向下合法，局部
+    # import 免 decision_gate 常规加载拉起 message 队列面）：标注与
+    # 手拼逐字节一致；role 拼不出合法主体时按建 gate 失败口径
+    # 返回 error，调用方 fail-closed 不执行，不产不可解析标注。
+    from agent_stack.gateways.message.flows import tool_approval_subject
+    try:
+        asked_by = tool_approval_subject(request.get("role") or "agent")
+    except ValueError as exc:
+        return {"decision": "error", "gate_id": "",
+                "detail": f"工具审批主体标注非法，未执行：{exc}"}
+    question = (f"工具审批：{tool}（{category}）"
+                f"{'，' + str(request.get('reason')) if request.get('reason') else ''}\n"
+                f"参数：{summary}\n"
+                f"来源 role={request.get('role') or '-'} "
+                f"topic={topic or '-'} unit={unit_id or '-'}。"
+                "allow 只批准这一次调用；deny 后模型换路继续。")
+    out = create_gate(
+        question, kind="permission",
+        topic=topic, unit_id=unit_id,
+        task_id="" if (topic or unit_id) else (key or "tool-approval"),
+        asked_by=asked_by,
+        timeout_policy="escalate",
+        timeout=timedelta(seconds=wait) if wait > 0 else None,
+        dedupe_key=str(request.get("dedupe_key") or ""),
+        mirror_needs_human=True,
+        external={"source": "tool_approval", "tool": tool,
+                  "category": category,
+                  "policy_source": str(
+                      request.get("policy_source") or "verb"),
+                  "arguments_summary": summary[:500]},
+        life=life)
+    if not out.get("ok"):
+        return {"decision": "error", "gate_id": "",
+                "detail": f"decision gate 创建失败："
+                          f"{out.get('why') or '未知'}"}
+    gate = out["gate"]
+    gate_id = str(gate.get("gate_id") or "")
+    deadline = time.monotonic() + wait
+    while True:
+        row = get_gate(gate_id, life=life)
+        if row is None:
+            return {"decision": "error", "gate_id": gate_id,
+                    "detail": "gate 账本读不到已建 gate，fail-closed"}
+        if row.get("status") == "resolved":
+            option = str((row.get("resolution") or {}).get("option")
+                         or "")
+            if option == "allow":
+                return {"decision": "allow", "gate_id": gate_id,
+                        "detail": "裁决人已批准这一次调用"}
+            return {"decision": "deny", "gate_id": gate_id,
+                    "detail": f"裁决人拒绝（{option or 'deny'}），"
+                              "未执行，换路继续"}
+        if row.get("status") == "cancelled":
+            return {"decision": "cancelled", "gate_id": gate_id,
+                    "detail": "审批 gate 已取消，未执行"}
+        if row.get("status") == "expired":
+            return {"decision": "cancelled", "gate_id": gate_id,
+                    "detail": "审批 gate 已因账本轮转清理过期，未执行；"
+                              "重试同一调用将建新 gate 重新审批"}
+        if time.monotonic() >= deadline:
+            return {"decision": "timeout", "gate_id": gate_id,
+                    "detail": f"等待审批 {wait:g}s 超时未裁决，未执行；"
+                              f"gate {gate_id} 仍 pending，裁决后重试"
+                              "同一调用将复用该 gate"}
+        time.sleep(max(0.01, min(poll_s,
+                                 deadline - time.monotonic())))
+
+
+def install_tool_approval_sink(*, life: Path | None = None,
+                               wait_s: float | None = None,
+                               poll_s: float = 0.2) -> bool:
+    """把 gate 裁决回调注入 agents/tool_approval（分层反转，
+    同 install_orca_gate_sink 先例）。重复安装幂等；模块不可用
+    返回 False 不抛。"""
+    try:
+        from agent_stack.agents import tool_approval as TA
+    except Exception:  # noqa: BLE001  # noqa: swallow（模块不可用则不安装，调用方看返回值）
+        return False
+    if getattr(TA, "APPROVAL_SINK", None) is not None:
+        return True
+
+    def sink(request: dict) -> dict:
+        return gate_for_tool_approval(
+            request, life=life, wait_s=wait_s, poll_s=poll_s)
+
+    TA.APPROVAL_SINK = sink
     return True
 
 
@@ -685,6 +1045,11 @@ def resolve_gate(gate_id: str, option: str, *, by: str = "human",
         if gate.status == "cancelled":
             state["why"] = "gate 已取消，不能裁决"
             return False
+        if gate.status == "expired":
+            state["why"] = ("gate 已因账本轮转清理过期（pending 裁决"
+                            "窗口已过，阻塞已解除），不能裁决；"
+                            "仍需裁决请建新 gate")
+            return False
         _resolve_row(gate, option, by, note, now)
         return True
 
@@ -735,6 +1100,10 @@ def cancel_gate(gate_id: str, *, by: str = "human", reason: str = "",
             return False
         if gate.status == "cancelled":
             state["result"] = "already"
+            return False
+        if gate.status == "expired":
+            state["why"] = ("gate 已因账本轮转清理过期，阻塞已解除，"
+                            "无需取消")
             return False
         gate.status = "cancelled"
         gate.resolution = {"option": "", "by": by or "human",

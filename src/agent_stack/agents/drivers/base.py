@@ -63,6 +63,14 @@ class RunResult:
         return self.rc == 0 and not self.stopped
 
 
+#: session_history 包装层给内层驱动打的标记属性名。驱动若自带
+#: 会话历史存储（如 openai_agents 的 SDK Session），run 前查此标记：
+#: 包装层与驱动内存储同时开会重复入账，必须程序拦截、二选一，
+#: 不能只靠文档提醒。常量放这里是因为包装层与驱动都 import base，
+#: 避免两边各写一份字符串漂移。
+SESSION_HISTORY_MARKER = "session_history_wrapped"
+
+
 class Driver(Protocol):
     """一个驱动的最小面。构造参数是 `config/agents.json` 里的驱动选项。"""
 
@@ -85,4 +93,5 @@ def usage_tokens(data: dict) -> tuple[int, int]:
     return max(0, tin), max(0, tout)
 
 
-__all__ = ["Driver", "RunRequest", "RunResult", "usage_tokens"]
+__all__ = ["Driver", "RunRequest", "RunResult", "usage_tokens",
+           "SESSION_HISTORY_MARKER"]

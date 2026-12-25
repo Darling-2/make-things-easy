@@ -168,9 +168,11 @@ class SplitIdentityTests(unittest.TestCase):
         lines = (ROOT / "src/agent_stack/flow/quad_runner.py") \
             .read_text(encoding="utf-8").count("\n")
         # 整合后 capability b6-20+reliability 合法新增，阈值随之抬高；
+        # Swarm 全量合入再 +122 行（decision gate 安全点/F1 面板/
+        # handoff 裁剪三处守卫插入），阈值同步抬高；
         # 巨石重新长大是已知拆分候选，阈值只防无界增长；
         # 拆分同一性仍由上方 re-export 断言钉住。
-        self.assertLess(lines, 5600)
+        self.assertLess(lines, 5800)
 
 
 if __name__ == "__main__":

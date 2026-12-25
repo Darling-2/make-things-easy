@@ -403,6 +403,8 @@ class Outbox:
         claimed = False
         reclaimed = False
         with self.store._locked(path, {}, OUTBOX_RECORD) as row:
+            if row.get("id") != item or row.get("topic") != topic:
+                raise ValueError("审批包身份不符，拒绝认领执行")
             state = str(row.get("state") or "")
             if row.get("executed"):
                 raise ValueError(f"outbox 项已执行，不可认领（id={item}）")
@@ -506,6 +508,8 @@ class Outbox:
         if not path.exists():
             raise ValueError("outbox 项不存在")
         with self.store._locked(path, {}, OUTBOX_RECORD) as row:
+            if row.get("id") != item or row.get("topic") != topic:
+                raise ValueError("审批包身份不符，拒绝标记执行")
             if row.get("executed"):
                 raise ValueError(
                     f"outbox 项已执行，不可重复标记（id={item}）")

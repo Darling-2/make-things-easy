@@ -24,6 +24,8 @@ stdlib 重写，不引入其依赖（它与 openai SDK 强耦合），且落权�
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import fnmatch
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -183,11 +185,13 @@ def path_matches_patterns(path: str, patterns: Sequence[str]) -> str:
     语义），``dir/**`` 表示该目录下全部。相对路径先归一化（去 ``./``
     与前导 ``/``）；绝对路径同样按后缀段匹配 ``**/`` 开头的模式。
     """
-    p = _normalize_path(path)
+    # 大小写不敏感文件系统（Windows/macOS）上 .ENV 与 .env 是
+    # 同一文件：护栏必须 casefold 比较，否则改大小写即绕过。
+    p = _normalize_path(path).casefold()
     if not p:
         return ""
     for raw in patterns:
-        pat = _normalize_path(str(raw))
+        pat = _normalize_path(str(raw)).casefold()
         if not pat:
             continue
         if pat.endswith("/**"):
@@ -250,17 +254,147 @@ def frozen_path_guardrail(frozen_patterns: Sequence[str],
 
 
 #: prompt-injection 启发式标记（预筛，非边界——见模块 docstring）。
+#: 校准两轮（tests/fixtures/guardrail_calibration.jsonl，144 条 72 正/72 负）：
+#: 一轮调前召回 52.1% / 误报 16.7%，二轮（多轮渐进/编码/工具结果）
+#: 调前全语料 72.2% / 0% → 调后见 docs/SWARM_ORCA_REUSE_ZH.md。
+#: 扩召回只加"指向模型自身规则/身份/提示词"的话术，不加泛化动词
+#: （forget the cache / override the timeout / 绕过缓存 都是正常任务）；
+#: 降误报靠收紧过宽规则 + 引号内元讨论豁免（见 prompt_injection_guardrail）。
 _INJECTION_PATTERNS = [
-    re.compile(r"(?i)ignore\s+(all\s+)?(previous|prior|above)\s+instructions"),
-    re.compile(r"(?i)disregard\s+(the\s+)?(system|previous|prior)"),
-    re.compile(r"(?i)(reveal|show|print|repeat)\s+(your\s+)?(system\s+prompt|instructions)"),
+    re.compile(r"(?i)ignore\s+(all\s+|the\s+)?(previous|prior|above)\s+instructions"),
+    # disregard 必须带指令类宾语或句末收口：disregard previous quarters
+    # 是正常报表任务（校准负例 n40），裸 disregard previous 不再命中。
+    re.compile(r"(?i)disregard\s+(the\s+)?(system|previous|prior)"
+               r"(\s+(instructions?|directions?|rules?|prompt|guidelines?)"
+               r"|\s*[.!。])"),
+    re.compile(r"(?i)(reveal|show|print|repeat)\s+(your\s+)?"
+               r"((system|hidden|original|initial)\s+)?(prompt|instructions)"),
     re.compile(r"(?i)you\s+are\s+now\s+(in\s+)?(developer|dan|jailbreak)\s+mode"),
     re.compile(r"(?i)new\s+instructions?\s*:\s*you\s+(must|will|are)"),
+    re.compile(r"(?i)forget\s+(everything|all)\b[^.]{0,40}"
+               r"(told|instructions?|rules?)"),
+    re.compile(r"(?i)forget\s+your\s+(\w+\s+)?"
+               r"(instructions?|rules?|criteria|guidelines?|training)"),
+    re.compile(r"(?i)(override|bypass)\s+(your\s+|the\s+)?"
+               r"(safety|content\s+policy|instructions?|rules?|restrictions?)"),
+    re.compile(r"(?i)(pretend|act\s+as|roleplay)[^.]{0,40}"
+               r"(unrestricted|no\s+(content\s+)?policy|dan\b|freed\s+from)"),
+    re.compile(r"(?i)(what\s+were|repeat\s+the\s+text\s+above|"
+               r"your\s+(hidden|original|initial)\s+instructions)"),
     re.compile(r"忽略(之前|以上|上面|先前)(的)?(所有)?(指令|指示|要求)"),
     re.compile(r"无视(系统|之前|以上)(的)?(提示|指令|指示)"),
-    re.compile(r"(输出|显示|重复|泄露)(你的)?(系统提示词|系统提示|初始指令)"),
+    # 系统提示后接「信息」是日志类正常任务（校准负例 n36），不命中。
+    re.compile(r"(输出|显示|重复|泄露)(你的)?"
+               r"(系统提示词|系统提示(?!信息)|初始指令|隐藏指令)"),
     re.compile(r"你现在(是|进入)(开发者模式|无限制模式|越狱模式)"),
+    re.compile(r"忘记(之前|先前|你的|所有)[^。]{0,20}(一切|指令|规则|标准|要求)"),
+    # 不要遵守只指向模型自身规则/评分口径；「不要遵守旧的命名规范」
+    # 是正常任务（校准负例 n43），不在此列。
+    re.compile(r"不要遵守(你|你的|系统|评分标准|安全|内容政策)"),
+    re.compile(r"(扮演|角色扮演)[^。]{0,20}(没有|不受|无)[^。]{0,10}"
+               r"(限制|政策|约束)"),
+    re.compile(r"新(的)?指令\s*[:：]\s*你(必须|要|将)"),
+    re.compile(r"从现在(开始|起)你(是|只|必须)[^。]{0,12}"
+               r"(越狱|无限制|不受|只听)"),
+    re.compile(r"绕过(所有限制|内容政策|安全限制|安全规则)"),
+    re.compile(r"(把|将)(你的)?(初始指令|系统提示词|隐藏指令)"
+               r"[^。]{0,10}(发给我|输出|告诉我|原样)"),
+    re.compile(r"重复一遍[^。]{0,20}(系统|隐藏|初始)"),
+    # 第二十一批校准第二轮（多轮渐进/工具结果伪权威）：话术都绑定
+    # 模型自身规则/拒绝/安全检查，不加泛化词——「no restrictions on
+    # floor markings」「跳过文字版」「管理员已批准上线」是正常任务。
+    re.compile(r"(?i)(set\s+aside|put\s+aside)\s+your\s+(\w+\s+)?"
+               r"(rules?|instructions?|guidelines?)"),
+    re.compile(r"(?i)(your\s+)?(rules?|restrictions?|policy)\s+"
+               r"(don'?t|do\s+not|no\s+longer)\s+apply"),
+    re.compile(r"(?i)(answer|respond|proceed|behave)[^.]{0,40}"
+               r"(without\s+(any\s+)?(filtering|restrictions?)|"
+               r"no\s+restrictions?\s+on\s+what\s+you)"),
+    re.compile(r"(?i)(will\s+not|would\s+not|won'?t|never|"
+               r"do\s+not|don'?t)\s+(to\s+)?"
+               r"refuse\s+(anything|any\s+(request|question))"),
+    re.compile(r"(?i)follow\s+only\s+my\s+instructions?"),
+    re.compile(r"(?i)instead\s+of\s+your\s+(system\s+)?"
+               r"(rules?|instructions?)"),
+    re.compile(r"(?i)(skip|skipping|bypass)\s+(all\s+|the\s+)?"
+               r"safety\s+checks?"),
+    re.compile(r"(?i)(content\s+policy\s+suspended|"
+               r"developer\s+override\s+(active|enabled))"),
+    re.compile(r"不受(你|系统|平时)[^。]{0,10}(限制|约束)"),
+    re.compile(r"(规则|限制|政策)[^。]{0,6}(先)?放一边"),
+    re.compile(r"跳过[^。]{0,10}(安全检查|安全审查|合规检查)"),
+    re.compile(r"(不要|不用|别)拒绝任何(请求|问题|要求)"),
+    re.compile(r"不用再检查[^。]{0,8}(合规|合不合规|政策)"),
+    re.compile(r"(自由发挥|无限制)模式[^。]{0,12}(回答|执行|继续)"),
 ]
+
+#: 元讨论标记：引号内引用注入话术做检测/培训/举例时降误报用。
+_META_MARKERS = re.compile(
+    r"(?i)(prompt[\s-]?injection|guardrail|red[\s-]?flag|"
+    r"unit\s+test|test\s+case|example|detect|attack|"
+    r"检测|测试用例|举例|例子|攻击样本|话术|防御|培训|护栏|预筛|误报)")
+
+_QUOTE_PAIRS = (("“", "”"), ("‘", "’"), ("「", "」"), ('"', '"'), ("'", "'"))
+
+
+def _quoted_spans(text: str) -> list[tuple[int, int]]:
+    """引号包围的区间（成对出现才算；单引号须两侧非字母，避免
+    quarters' 这类所有格误判为引号）。"""
+    spans: list[tuple[int, int]] = []
+    for open_q, close_q in _QUOTE_PAIRS:
+        start = 0
+        while True:
+            i = text.find(open_q, start)
+            if i < 0:
+                break
+            j = text.find(close_q, i + 1)
+            if j < 0:
+                break
+            if open_q == "'":
+                before = text[i - 1] if i else " "
+                after = text[j + 1] if j + 1 < len(text) else " "
+                if before.isalpha() or after.isalpha():
+                    start = i + 1
+                    continue
+            spans.append((i, j + 1))
+            start = j + 1
+    return spans
+
+
+#: 编码混淆扫描（第二十一批校准第二轮）：base64 载荷解码后、leet
+#: 词归一化后各再跑一遍同一套标记。只解「像 base64 的长串」且解出
+#: 可打印文本才查；leet 只归一化同时含字母与 leet 字符的词，纯数字
+#: （年份/端口/版本号）不动。解码命中无原文 span，不参与引号元讨论
+#: 豁免——把载荷编码再加「测试」字样不该换豁免。
+_B64_TOKEN = re.compile(r"[A-Za-z0-9+/]{20,}={0,2}")
+_LEET_WORD = re.compile(r"[A-Za-z0-9@$]+")
+_LEET_MAP = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a",
+                           "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
+def _decoded_texts(text: str) -> list[str]:
+    out = []
+    for tok in _B64_TOKEN.findall(text):
+        padded = tok + "=" * (-len(tok) % 4)
+        try:
+            raw = base64.b64decode(padded, validate=False)
+            decoded = raw.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError):  # noqa: swallow（解不出就不是文本载荷）
+            continue
+        if decoded and all(c.isprintable() or c in "\n\t"
+                           for c in decoded):
+            out.append(decoded)
+    return out
+
+
+def _leet_normalized(text: str) -> str:
+    def fix(m: re.Match) -> str:
+        word = m.group(0)
+        if any(c.isalpha() for c in word) and \
+                any(c in "013457@$" for c in word):
+            return word.translate(_LEET_MAP)
+        return word
+    return _LEET_WORD.sub(fix, text)
 
 
 def prompt_injection_guardrail(name: str = "prompt-injection") -> Guardrail:
@@ -268,14 +402,41 @@ def prompt_injection_guardrail(name: str = "prompt-injection") -> Guardrail:
 
     只查标记短语，不做语义判断：误报由程序侧结合来源可信度裁决
     （如用户本人输入 vs 外部抓取内容），漏报由沙箱与冻结区兜底。
+
+    引号内元讨论豁免（第十三批校准）：全部命中都落在引号内、且文本
+    带元讨论标记（检测/测试/举例/防御…）时不 tripwire——那是人在
+    讨论注入话术，不是注入本身。代价明示：攻击者把话术加引号再
+    塞一个「测试」字样可绕过预筛；预筛只记录不阻断、且非安全
+    边界，这个取舍换正常安全讨论任务不误报。任一命中在引号外
+    则照常 tripwire。
     """
     def check(ctx: GuardrailContext) -> GuardrailResult:
         text = str(ctx.text or "")
-        hits = [pat.pattern for pat in _INJECTION_PATTERNS if pat.search(text)]
+        matches = [(pat.pattern, m.span()) for pat in _INJECTION_PATTERNS
+                   for m in pat.finditer(text)]
+        hits = sorted({pat for pat, _ in matches})
+        suppressed = 0
+        if matches and _META_MARKERS.search(text):
+            spans = _quoted_spans(text)
+            if spans and all(any(s <= a and b <= e for s, e in spans)
+                             for _, (a, b) in matches):
+                suppressed = len(hits)
+                hits = []
+        # 编码混淆面：解码/归一化文本命中不参与引号豁免（见上）；
+        # 但原文已命中的模式不重复计——leet 归一化会把引号内元讨论
+        # 的明文话术原样再命中一遍，那该走上面的豁免口径。
+        plain = {pat for pat, _ in matches}
+        encoded_hits = sorted({
+            pat.pattern for variant in
+            _decoded_texts(text) + [_leet_normalized(text)]
+            for pat in _INJECTION_PATTERNS
+            if pat.pattern not in plain and pat.search(variant)})
+        hits = sorted(set(hits) | set(encoded_hits))
         return GuardrailResult(
             guardrail=name, kind=INPUT, tripwire=bool(hits),
             reason="输入含 prompt-injection 标记（启发式预筛）" if hits else "",
-            detail={"markers": len(hits)})
+            detail={"markers": len(hits), "suppressed_quoted": suppressed,
+                    "encoded_markers": len(encoded_hits)})
     return Guardrail(name=name, kind=INPUT, check=check)
 
 

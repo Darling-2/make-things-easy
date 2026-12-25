@@ -1729,8 +1729,10 @@ class Handler(BaseHTTPRequestHandler):
                     ensure_ascii=False).encode())
                 self._send(200, body, "application/json; charset=utf-8")
         elif page == "/api/console/swarm":
-            # swarm 面只读投影：拓扑/gate/面板分歧/触发源（数据层在
-            # apps/swarm_views.py，HTML 渲染归产品线，本路由只供数据）。
+            # swarm 面只读投影：拓扑/gate/tool-approval/面板分歧/
+            # 触发源/A2A 委派/guardrail 命中（数据层在
+            # apps/swarm_views.py，HTML 在 console.html #p-swarm、
+            # 渲染在 console.js renderSwarm，只读）。
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             name = (q.get("name") or [""])[0]
             from agent_stack.store.topic import TopicStore
@@ -1898,7 +1900,9 @@ def _register_otel_export_hook() -> bool:
     scripts/flow.py 同口径，默认零变化）。console 关单走
     delivery_dispatch.finalize_topic，hook 注册在本进程才会在
     dashboard 关单时导出。注册失败只警告，不挡看板启动。"""
-    if not os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip():
+    if not os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip() \
+            and not os.environ.get(
+                "AGENT_STACK_OTEL_METRICS_ENDPOINT", "").strip():
         return False
     try:
         from agent_stack.apps import otel_pipeline as _OTEL

@@ -147,6 +147,34 @@ class AttemptFencingTests(unittest.TestCase):
             self.assertTrue(append_attempt(
                 td, {"unit_id": "u1", "verify_ok": True}))
 
+    def test_fence_cache_external_edit_and_no_rewrite(self):
+        import json as _json
+        import os as _os
+        from pathlib import Path as _Path
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(append_attempt(
+                td, {"unit_id": "u1", "epoch": 2, "verify_ok": True}))
+            fence_file = _Path(td) / "attempts-fence.json"
+            before = fence_file.stat()
+            # epoch 不前进：注册表不重写（Windows fsync 累积超时根源）
+            self.assertTrue(append_attempt(
+                td, {"unit_id": "u1", "epoch": 2, "verify_ok": True}))
+            after = fence_file.stat()
+            self.assertEqual(
+                (before.st_mtime_ns, before.st_size),
+                (after.st_mtime_ns, after.st_size))
+            # 外部进程改注册表：缓存按签名失效，必须感知新 fence
+            fence_file.write_text(_json.dumps(
+                {"u1": 5, "external-marker-unit": 1}), encoding="utf-8")
+            _os.utime(fence_file, ns=(after.st_atime_ns,
+                                      after.st_mtime_ns + 1_000_000))
+            self.assertEqual(current_fence(td, "u1"), 5)
+            ok, info = append_attempt_record(
+                td, {"unit_id": "u1", "epoch": 3, "verify_ok": True})
+            self.assertFalse(ok)
+            self.assertTrue(info["fenced"])
+            self.assertEqual(info["current_epoch"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

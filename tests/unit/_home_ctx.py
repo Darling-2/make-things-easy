@@ -24,7 +24,7 @@ for _k in ("AGENT_STACK_LESSONS", "AGENT_STACK_STRATEGY",
 
 from _fixtures import FakeClock, offline_model_config  # noqa: E402,F401
 
-_ENV_KEYS = ("HOME", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
+_ENV_KEYS = ("HOME", "USERPROFILE", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
              "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
              "AGENT_STACK_QUEUE", "AGENT_STACK_HANDOFF_DIR",
              "AGENT_STACK_PROFILE", "AGENT_STACK_TEST",
@@ -38,6 +38,7 @@ def home_ctx():
     home = Path(tempfile.mkdtemp(prefix="ur-home-"))
     saved = {k: os.environ.get(k) for k in _ENV_KEYS}
     os.environ["HOME"] = str(home)
+    os.environ["USERPROFILE"] = str(home)  # Windows Path.home() 认它不认 HOME
     os.environ["AGENT_STACK_HOME"] = str(home)
     os.environ["AGENT_STACK_ROOT"] = str(home / "agent-stack")
     os.environ["AGENT_STACK_TOPICS"] = str(home / "topics")

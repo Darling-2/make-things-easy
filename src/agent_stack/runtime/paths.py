@@ -39,6 +39,22 @@ def home() -> Path:
     return Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 
 
+_SOURCE_ROOT: Path | None = None
+
+
+def _source_root() -> Path:
+    """源码树根（本文件位置决定，进程内不变）。
+
+    `Path.resolve()` 每调用都对整条路径逐段 lstat，Windows 上尤其贵；
+    config_dir 是全仓热路径（选路一次上万次），只许算一次。env 显式
+    指定仍每调用求值，测试隔离改 env 立刻生效的契约不变。
+    """
+    global _SOURCE_ROOT
+    if _SOURCE_ROOT is None:
+        _SOURCE_ROOT = Path(__file__).resolve().parents[3]
+    return _SOURCE_ROOT
+
+
 def stack_root() -> Path:
     """agent-stack 仓库根：显式 env > 源码树 > <home>/agent-stack。
 
@@ -48,7 +64,7 @@ def stack_root() -> Path:
     explicit = os.environ.get("AGENT_STACK_ROOT")
     if explicit:
         return Path(explicit).expanduser()
-    source_root = Path(__file__).resolve().parents[3]
+    source_root = _source_root()
     if (source_root / "config" / "frozen.json").is_file():
         return source_root
     return home() / "agent-stack"

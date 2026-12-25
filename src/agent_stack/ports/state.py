@@ -82,18 +82,25 @@ class JsonState:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
 
+    def _resolve(self, name: str) -> Path:
+        """解析并拒绝越出 root 的路径（读/写/追加共用同一口径）。"""
+        p = (self.root / name).resolve()
+        if not p.is_relative_to(self.root.resolve()):
+            raise ValueError(f"状态路径越出根目录：{name!r}")
+        return p
+
     def path(self, name: str) -> Path:
-        p = self.root / name
+        p = self._resolve(name)
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 
     def read(self, name: str, default: Any = None) -> Any:
-        p = self.root / name
         try:
+            p = self._resolve(name)
             return json.loads(p.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return default
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError):
             # 坏文件 = 当作没有。**不要**自动备份/删除：那是运维动作，
             # 静默清理会把"为什么坏了"的证据一起抹掉。
             return default
@@ -102,20 +109,22 @@ class JsonState:
         p = self.path(name)
         tmp: Path | None = None
         try:
+            # 先序列化再建临时文件：坏数据（不可 JSON 化）不留孤儿 .tmp。
+            payload = json.dumps(data, ensure_ascii=False, indent=1)
             # 唯一临时文件（mkstemp）：固定名 `.tmp` 在两个写者并发时互相
             # 覆盖，os.replace 可能把别人写了一半的文件换上去。
             fd, tmp_name = tempfile.mkstemp(dir=str(p.parent),
                                             prefix=p.name + ".", suffix=".tmp")
             tmp = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(data, ensure_ascii=False, indent=1))
+                f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, p)
             tmp = None
             fsync_dir(p.parent)
             return True
-        except OSError:
+        except (OSError, TypeError, ValueError):
             if tmp is not None:
                 try:
                     tmp.unlink(missing_ok=True)
@@ -124,14 +133,14 @@ class JsonState:
             return False
 
     def append(self, name: str, row: dict) -> bool:
-        p = self.path(name)
         try:
+            p = self.path(name)
             with p.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
             return True
-        except OSError:
+        except (OSError, TypeError, ValueError):
             return False
 
     def write_lines(self, name: str, rows: list[dict]) -> bool:
@@ -146,19 +155,20 @@ class JsonState:
         p = self.path(name)
         tmp: Path | None = None
         try:
+            payload = "".join(json.dumps(r, ensure_ascii=False) + "\n"
+                              for r in rows)
             fd, tmp_name = tempfile.mkstemp(dir=str(p.parent),
                                             prefix=p.name + ".", suffix=".tmp")
             tmp = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("".join(json.dumps(r, ensure_ascii=False) + "\n"
-                                for r in rows))
+                f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, p)
             tmp = None
             fsync_dir(p.parent)
             return True
-        except OSError:
+        except (OSError, TypeError, ValueError):
             if tmp is not None:
                 try:
                     tmp.unlink(missing_ok=True)
@@ -190,9 +200,9 @@ class JsonState:
                 FILELOCK.unlock(lf)
 
     def read_lines(self, name: str, limit: int | None = None) -> list[dict]:
-        p = self.root / name
         out: list[dict] = []
         try:
+            p = self._resolve(name)
             for line in p.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line:
@@ -200,8 +210,8 @@ class JsonState:
                 try:
                     out.append(json.loads(line))
                 except json.JSONDecodeError:  # noqa: swallow（坏行跳过，不因为一行坏掉丢整份历史）
-                    continue          # 坏行跳过，不因为一行坏掉丢整份历史
-        except (FileNotFoundError, UnicodeDecodeError, OSError):
+                    continue
+        except (FileNotFoundError, UnicodeDecodeError, OSError, ValueError):
             return []
         return out[-limit:] if limit else out
 

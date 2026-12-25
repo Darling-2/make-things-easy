@@ -64,6 +64,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指 life
 from agent_stack.core import token_budget as _TB
 from agent_stack.ports import state as PSTATE    # 唯一状态实现（原子写/容错读）

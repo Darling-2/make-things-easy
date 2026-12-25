@@ -4,6 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>观测台 · agent-stack</title>
 <link rel="stylesheet" href="/vendor/light-ui/running-border.css">
 <style>
@@ -446,7 +447,7 @@
   </div>
   <div class="chips" id="services" hidden></div>
   <div id="demo-banner">演示数据（非真实账本/线程）· 用于检查视觉与交互，不代表系统当前状态</div>
-  <div id="err-line"></div>
+  <div id="err-line" role="alert" aria-live="assertive"></div>
 </header>
 
 <div id="main">
@@ -804,7 +805,7 @@
     var jobs = data.jobs || [];
     $("jobs-count").textContent = jobs.length ? jobs.length + " 个" : "";
     if (!jobs.length) {
-      list.append(el("div", "empty", state.demo ? "演示数据为空" : "等待 v2 任务"));
+      list.append(el("div", "empty", state.demo ? "演示数据为空" : "暂无任务（Quad 任务见控制台 · 项目）"));
       return;
     }
     jobs.forEach(function (job) {
@@ -890,7 +891,7 @@
     var job = selectedJob();
     if (!job) {
       $("chat-count").textContent = "";
-      body.append(el("div", "empty", state.demo ? "演示数据为空" : "等待 v2 任务"));
+      body.append(el("div", "empty", state.demo ? "演示数据为空" : "暂无任务（Quad 任务见控制台 · 项目）"));
       return;
     }
     $("chat-count").textContent = (job.nodes || []).length + " 条";
@@ -1069,7 +1070,7 @@
       : jobs;
     $("tree-count").textContent = shown.length ? shown.length + " 列" : "";
     if (!shown.length) {
-      columns.append(el("div", "empty", state.demo ? "演示数据为空" : "等待 v2 任务"));
+      columns.append(el("div", "empty", state.demo ? "演示数据为空" : "暂无任务（Quad 任务见控制台 · 项目）"));
       return;
     }
     shown.forEach(function (job) { columns.append(treeColumn(job)); });

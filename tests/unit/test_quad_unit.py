@@ -2137,5 +2137,32 @@ class QuadStepTests(unittest.TestCase):
         self.assertIn("确定性事实锚点", summary)
 
 
+    def test_cas_many_rolls_back_on_mid_batch_write_failure(self):
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        kids = qs.create_children("root", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "root"},
+            {"unit_id": "b", "goal": "gb", "parent_id": "root"},
+        ])
+        revs = {u.unit_id: u.rev for u in kids}
+        before = {u.unit_id: u.to_dict() for u in qs.list() if u.unit_id in revs}
+        orig = qs._atomic_raw
+        calls = [0]
+
+        def flaky(path, raw):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError("disk full (simulated)")
+            return orig(path, raw)
+
+        with patch.object(qs, "_atomic_raw", side_effect=flaky):
+            with self.assertRaises(OSError):
+                qs.cas_many(revs, {u: {"control_state": "paused"} for u in revs})
+        # 第 1 次提交 a、第 2 次提交 b 失败、第 3 次回滚 a
+        self.assertEqual(calls[0], 3)
+        after = {u.unit_id: u.to_dict() for u in qs.list() if u.unit_id in revs}
+        self.assertEqual(after, before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
 <title>多智能体 · 实时拓扑与消息流</title>
 <style>
   *{margin:0;padding:0;box-sizing:border-box}
@@ -108,6 +109,7 @@
   <button id="pause">暂停</button>
   <button id="reset">清除筛选</button>
 </header>
+<div id="demo-note" role="status" hidden style="background:#3d2a12;color:#fbbf24;padding:8px 20px;font-size:13px;border-bottom:1px solid #7a5a1e">演示数据（/api/flow 不可用）——只用于检查界面，不代表系统真实状态；恢复连接后自动切回实时</div>
 
 <main>
   <div class="panel">
@@ -380,7 +382,7 @@ function render(){
 }
 
 async function tick(){
-  if (PAUSED) return;
+  if (PAUSED || document.hidden) return;
   try {
     const r = await fetch('/api/flow', {cache:'no-store'});
     if (!r.ok) throw new Error(r.status);
@@ -390,10 +392,12 @@ async function tick(){
       if (ra.ok) ACT = await ra.json();
     } catch (e) { /* 活动流取不到不影响拓扑页 */ }
     $('#dot').className = 'dot on'; $('#mode').textContent = '实时';
+    $('#demo-note').hidden = true;
   } catch(e) {
     LIVE = false;
     if (!DATA) { DATA = DEMO; }
     $('#dot').className = 'dot demo'; $('#mode').textContent = '演示数据（/api/flow 不可用）';
+    $('#demo-note').hidden = false;
   }
   render();
 }

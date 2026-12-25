@@ -29,6 +29,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from agent_stack.runtime.paths import stack_root as _paths_stack_root
+
 MANIFEST_SCHEMA = "cli_agent_manifest_v1"
 
 # 内置清单：名字 → manifest。capabilities 是声明值（provenance 标注
@@ -142,7 +144,7 @@ def _user_manifests(root: Path | None = None) -> dict[str, dict]:
     坏文件点名报错而不是静默跳过——用户写了 manifest 却不生效，
     比报错更糟。目录不存在 = 没声明，返回 {}。
     """
-    base = root or Path(__file__).resolve().parents[3]
+    base = root or _paths_stack_root()
     d = base / "config" / "agents.d"
     out: dict[str, dict] = {}
     if not d.is_dir():

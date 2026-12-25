@@ -161,21 +161,27 @@ class QuadStore:
         return d
 
     @staticmethod
-    def _atomic(path: Path, d: dict, record_tag: str = "") -> None:
-        if record_tag:
-            d = SERDE.stamp_record(record_tag, d, where=str(path))
+    def _atomic_raw(path: Path, raw: bytes) -> None:
+        """原子写原始字节（批量 CAS 提交与失败回滚共用）。"""
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(d, f, ensure_ascii=False, sort_keys=True, indent=2)
-                f.write("\n")
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
             fsync_dir(path.parent)
         finally:
             Path(tmp).unlink(missing_ok=True)
+
+    @classmethod
+    def _atomic(cls, path: Path, d: dict, record_tag: str = "") -> None:
+        if record_tag:
+            d = SERDE.stamp_record(record_tag, d, where=str(path))
+        raw = (json.dumps(d, ensure_ascii=False, sort_keys=True, indent=2)
+               + "\n").encode("utf-8")
+        cls._atomic_raw(path, raw)
 
     def init_root(self, unit_id: str, goal: str,
                   inherit_context: dict | None = None) -> QuadUnit:
@@ -625,12 +631,17 @@ class QuadStore:
 
     def _cas_many(self, expected_revs: dict[str, int],
                   updates: dict[str, dict], *, replan: bool = False) -> dict[str, QuadUnit]:
+        """Unit 闭包的批量 CAS：先全体校验/构造/序列化，再提交，失败则逆序回滚。
+
+        锁内每个 Unit 仍是各自原子文件，但"全成功或全不变"由预构造 +
+        补偿回滚保证：中途写失败不会留下半提交（部分 rev 前进）的闭包。
+        """
         ids = {self._safe_id(x) for x in expected_revs}
         if set(updates) != ids:
             raise ValueError("批量 CAS 的 expected_revs 与 updates 不一致")
         allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
         with self._locked():
-            recs = {uid: self.load(uid) for uid in ids}
+            recs = {uid: self.load(uid) for uid in sorted(ids)}
             for uid, rec in recs.items():
                 if rec.rev != int(expected_revs[uid]):
                     raise RuntimeError(
@@ -640,7 +651,8 @@ class QuadStore:
                     raise ValueError(f"Unit 更新含未知字段：{unknown}")
                 if replan and rec.control_state != "paused":
                     raise RuntimeError(f"Unit 未暂停，不能重规划：{uid} control={rec.control_state}")
-            out = {}
+            # 所有构造/序列化在任何写入之前完成：坏数据零副作用。
+            prepared: list[tuple[Path, bytes | None, bytes, QuadUnit]] = []
             for uid, rec in recs.items():
                 d = rec.to_dict()
                 d.update(updates[uid])
@@ -648,9 +660,32 @@ class QuadStore:
                 if replan:
                     d["phase"] = QuadPhase.MICRO_PLANNING.value
                 fresh = QuadUnit.from_dict(d)
-                self._write(fresh)
-                out[uid] = fresh
-            return out
+                path = self._path(uid)
+                old = path.read_bytes() if path.exists() else None
+                stamped = SERDE.stamp_record(UNIT_RECORD, fresh.to_dict(), where=str(path))
+                new = (json.dumps(stamped, ensure_ascii=False, sort_keys=True, indent=2)
+                       + "\n").encode("utf-8")
+                prepared.append((path, old, new, fresh))
+            committed: list[tuple[Path, bytes | None]] = []
+            try:
+                for path, old, new, _fresh in prepared:
+                    self._atomic_raw(path, new)
+                    committed.append((path, old))
+            except Exception:
+                for path, old in reversed(committed):
+                    try:
+                        if old is None:
+                            path.unlink(missing_ok=True)
+                            fsync_dir(path.parent)
+                        else:
+                            self._atomic_raw(path, old)
+                    except OSError as rollback_exc:
+                        raise RuntimeError(
+                            f"批量 CAS 回滚失败：{path}（{rollback_exc}）；"
+                            "部分 Unit 可能已推进 rev，请检查 store 一致性"
+                        ) from rollback_exc
+                raise
+            return {fresh.unit_id: fresh for _, _, _, fresh in prepared}
 
     def cas_many(self, expected_revs: dict[str, int],
                  updates: dict[str, dict]) -> dict[str, QuadUnit]:

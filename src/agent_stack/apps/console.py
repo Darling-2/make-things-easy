@@ -191,15 +191,23 @@ def _call_series(*, minutes: int = 60) -> dict:
 
     读不到账本时 `ok=False` 且 `buckets` 为空：生命带画"读不到"，不画全零——
     全零会被读成"这一小时一次都没调用"，那是相反的结论。
+
+    tokens 口径：每桶 `tokens` 只累加 `token_usage_known` 为真的行；
+    `tokens_total` 因此可能是**下界**——有未知 usage 行时 `tokens_known=False`
+    且 `tokens_rows_unknown` 报出未记录行数，前端标 `≥` 而不是冒充完整用量。
     """
     out: dict = {"ok": False, "minutes": minutes, "buckets": [], "peak": 0,
-                 "total": 0, "fail": 0, "skipped": 0, "last_age_s": None}
+                 "total": 0, "fail": 0, "skipped": 0, "last_age_s": None,
+                 "tokens_total": 0, "tokens_known": False,
+                 "tokens_rows_unknown": 0}
     try:
         from agent_stack.gateways.model import usage as U
         now = time.time()
         edge = now - (now % 60.0)          # 当下这一分钟的起点
-        buckets = [{"ok": 0, "fail": 0} for _ in range(minutes)]
+        buckets = [{"ok": 0, "fail": 0, "tokens": 0}
+                   for _ in range(minutes)]
         newest = 0.0
+        unknown = 0
         for r in U.rows(minutes * 60):
             if r.get("probe") or r.get("local"):
                 continue
@@ -213,12 +221,21 @@ def _call_series(*, minutes: int = 60) -> dict:
                 back = 0
             if back >= minutes:
                 continue
-            buckets[minutes - 1 - back]["ok" if r.get("ok") else "fail"] += 1
+            bucket = buckets[minutes - 1 - back]
+            bucket["ok" if r.get("ok") else "fail"] += 1
+            if U.tokens_known(r):
+                bucket["tokens"] += (int(r.get("in_tok") or 0)
+                                     + int(r.get("out_tok") or 0))
+            else:
+                unknown += 1
             newest = max(newest, ts)
         out["buckets"] = buckets
         out["total"] = sum(b["ok"] for b in buckets)
         out["fail"] = sum(b["fail"] for b in buckets)
         out["peak"] = max((b["ok"] + b["fail"]) for b in buckets)
+        out["tokens_total"] = sum(b["tokens"] for b in buckets)
+        out["tokens_rows_unknown"] = unknown
+        out["tokens_known"] = unknown == 0
         out["last_age_s"] = int(now - newest) if newest else None
         out["ok"] = True
     except Exception as exc:  # noqa: BLE001

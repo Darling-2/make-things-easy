@@ -289,6 +289,32 @@ class CockpitTests(unittest.TestCase):
                 if x["step"] == "config/agents.json"][0]
         self.assertEqual(kept["result"], "kept")
 
+    def test_k_setup_init_default_config_dir_respects_root(self):
+        # 不传 config_dir 时必须走 runtime.paths.config_dir()（认
+        # AGENT_STACK_ROOT），绝不把配置写回源码树。
+        root = self.home / "isolated-root"
+        (root / "config").mkdir(parents=True)
+        (root / "config" / "agents.example.json").write_text(
+            '{"default": "cli"}', encoding="utf-8")
+        src_cfg = ROOT / "config" / "agents.json"
+        existed = src_cfg.exists()
+        old = os.environ.get("AGENT_STACK_ROOT")
+        os.environ["AGENT_STACK_ROOT"] = str(root)
+        try:
+            out = OB.init_minimal(topics_root=self.home / "t3",
+                                  life_dir=self.home / "l3",
+                                  which=lambda n: None)
+        finally:
+            if old is None:
+                os.environ.pop("AGENT_STACK_ROOT", None)
+            else:
+                os.environ["AGENT_STACK_ROOT"] = old
+        self.assertTrue((root / "config" / "agents.json").exists())
+        row = [x for x in out["steps"]
+               if x["step"] == "config/agents.json"][0]
+        self.assertEqual(row["result"], "created")
+        self.assertEqual(src_cfg.exists(), existed)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

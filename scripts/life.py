@@ -58,6 +58,8 @@ from datetime import datetime, date
 from pathlib import Path
 
 import priv as PRIV
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack import llm as LLM  # 模型中间件（唯一模型入口）
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 from agent_stack.core import capabilities as CAP  # noqa: E402  角色能力唯一来源

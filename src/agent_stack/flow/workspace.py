@@ -274,7 +274,6 @@ def commit_lock(ws: Path):
             fh.close()
 
 
-
 # ── 宿主 git 硬化 ───────────────────────────────────────────
 # 实现下沉 ports/gitcmd（全仓共用）；本文件只保留 _git 薄封装，
 # 调用点不变。硬化口径见 ports/gitcmd.py docstring。
@@ -309,13 +308,6 @@ def repo_lock(ws: Path):
 def _head_born(ws: Path) -> bool:
     """HEAD 能否解析出一个提交（unborn HEAD / 无效仓库都算没出生）。"""
     r = _git(["rev-parse", "--verify", "--quiet", "HEAD"],
-                  cwd=str(ws), capture_output=True, text=True)
-    return r.returncode == 0
-
-
-def _repo_valid(ws: Path) -> bool:
-    """是不是一个 git 认得的仓库（unborn HEAD 的仓库这里也返回 True）。"""
-    r = _git(["rev-parse", "--git-dir"],
                   cwd=str(ws), capture_output=True, text=True)
     return r.returncode == 0
 

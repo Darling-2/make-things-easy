@@ -30,6 +30,8 @@ import sys
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
 import priv as PRIV  # noqa: E402  特权动作唯一通路（docker 组已摘）

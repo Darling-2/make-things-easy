@@ -87,6 +87,12 @@ PLATFORM_SKIP = {
 PORTABLE_TESTS = {
     "test_platform_resources.py": "夹具覆盖三平台解析；Windows 真调 kernel32",
     "test_external_intake.py": "systemctl 只出现在假 ExecPort 文案里",
+    # 纯静态/AST 闸门：只在规则文本里提到 /bin/sh、systemctl、fcntl.flock，
+    # 本身不调用 Linux 专有接口。2026-12-26 在 macOS 实测逐一通过。
+    "test-architecture.py": "AST 分层锁；Linux 专有字样只是被检查的文案",
+    "test-layering.py": "分层规则检查；/bin/echo 只是断言文本",
+    "test-progress-gates.py": "进度闸检查；fcntl.flock 只是断言文本",
+    "test-gen-match_rule.py": "规则匹配检查；systemctl 只是断言文本",
 }
 
 

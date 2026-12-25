@@ -68,6 +68,7 @@ from pathlib import Path
 from typing import Mapping
 
 from agent_stack.ports.obslog import redact
+from agent_stack.runtime.paths import config_file as _paths_config_file
 
 ENV = "AGENT_STACK_TOOL_APPROVAL"
 CONFIG_ENV = "AGENT_STACK_TOOL_APPROVAL_CONFIG"
@@ -259,8 +260,7 @@ def policy_path() -> Path:
     raw = os.environ.get(CONFIG_ENV, "").strip()
     if raw:
         return Path(raw).expanduser()
-    return (Path(__file__).resolve().parents[3]
-            / "config" / "tool-approval.json")
+    return _paths_config_file("tool-approval.json")
 
 
 #: 策略缓存：(路径, mtime_ns, size) → ToolPolicy|None。改配置

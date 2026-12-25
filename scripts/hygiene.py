@@ -68,8 +68,9 @@ DEAD_REF_GLOBS = (
 MAGIC_EXCLUDE = set(range(-5, 11)) | {16, 24, 32, 60, 64, 100, 128, 256,
                                       512, 1000, 1024, 3600, 86400}
 
-#: CSS 变量定义：`--xxx: 值;`
-CSS_VAR_RE = re.compile(r"(--[a-z][a-z0-9-]*)\s*:")
+#: CSS 变量定义：`--xxx: 值;`（同时捕获取值——只比名字会把
+#: 各页主题里的同名不同值误报成"抄同一套配色"）。
+CSS_VAR_RE = re.compile(r"(--[a-z][a-z0-9-]*)\s*:\s*([^;}\n]+)")
 
 
 def _repo_texts(stack: Path) -> dict[str, str]:
@@ -185,26 +186,39 @@ def magic_numbers(stack: Path) -> list[dict]:
 
 
 def css_overlap(stack: Path) -> list[dict]:
-    """dashboard/*.html 两两之间的 CSS 变量重合（前端"各抄一套配色"侦察）。"""
-    pages: dict[str, set[str]] = {}
+    """dashboard/*.html 两两之间「同名且同值」的 CSS 变量重合。
+
+    只比名字会把各页主题里的同名不同值（如 --bg 深浅不同）当成重复；
+    只有名字和取值都一致才说明在抄同一套 token。
+    """
+    pages: dict[str, dict[str, str]] = {}
     for p in sorted((stack / "dashboard").glob("*.html")):
         try:
             txt = p.read_text(encoding="utf-8", errors="replace")
         except OSError:  # noqa: swallow（单页读不了就跳过它，重合度按剩余页面算）
             continue
-        pages[p.name] = {m.group(1) for m in CSS_VAR_RE.finditer(txt)}
+        pages[p.name] = {
+            m.group(1): re.sub(r"\s+", " ", m.group(2)).strip()
+            for m in CSS_VAR_RE.finditer(txt)}
     names = sorted(pages)
     out: list[dict] = []
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             a, b = pages[names[i]], pages[names[j]]
-            inter = a & b
-            if len(a) and len(inter) / min(len(a), len(b)) >= 0.3:
+            same_name = set(a) & set(b)
+            same_pair = {k for k in same_name if a[k] == b[k]}
+            # 两侧都必须有变量定义：只判 len(a) 会在 b 为空时除零
+            # （console.html 引用公共样式、自身定义 0 个变量即触发过）。
+            if a and b and same_pair and (
+                    len(same_pair) / min(len(a), len(b)) >= 0.3):
                 out.append({
                     "pair": f"{names[i]} × {names[j]}",
-                    "shared_vars": len(inter),
+                    "shared_vars": len(same_pair),
+                    "shared_same_value": sorted(same_pair),
+                    "same_name_diff_value": sorted(same_name - same_pair),
                     "smaller_total": min(len(a), len(b)),
-                    "hint": "重合变量该抽进一份公共样式，别让每个页面各养一套配色",
+                    "hint": ("同名同值的变量该抽进一份公共样式；"
+                             "同名不同值是各页主题差异，不算抄袭"),
                 })
     return out
 

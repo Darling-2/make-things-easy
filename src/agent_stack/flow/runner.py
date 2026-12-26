@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from agent_stack.contracts import FlowAction, TopicPhase, WorkstreamState
+from agent_stack.contracts import FlowAction, TopicPhase
 from agent_stack.flow import intake
 from agent_stack.flow import intervention as IV
 from agent_stack.store.topic import TopicStore

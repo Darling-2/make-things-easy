@@ -8,7 +8,6 @@ are refused; findings are evidence, never instructions.
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 MAX_ROUNDS = 2

@@ -21,7 +21,6 @@ v3 的计划按**部分**分解：一个部分是一个可独立交付的单元�
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 
 from agent_stack.contracts import AgentRole, Workstream

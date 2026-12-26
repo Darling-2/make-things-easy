@@ -7,8 +7,9 @@
 
 ## 0. 一句话模型
 
-控制面（`flow/`）只认角色：`explorer / planner / executor / checker /
-assembler`。角色只产出提示词。系统**不再直接使用 Hermes**，而是使用一个
+控制面（`flow/`）只认角色：可派工作流角色为 `explorer / planner / executor /
+assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`manager` 做巡检/提议，
+`handoff` 是程序化交接。角色只产出提示词。系统**不再直接使用 Hermes**，而是使用一个
 统一的“壳”（`agents/shell.py`）：
 
 | 壳 / 驱动 | 壳里是谁 | 说明 |

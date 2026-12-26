@@ -177,6 +177,10 @@ chmod 600 config/private/secrets.env
 
 Legacy 说明：经典 pipeline 与 legacy unit 引擎已删除，Quad 是唯一交付引擎，`scripts/legacy-drain.py` 只观测遗留 legacy topic 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
 
+## v6.81–v6.85 做了什么
+
+overlay 会话与 ApiAgent 严格默认拒绝沙箱、控制台收敛到单一入口（v6.81）；七线整合——一致性/试点准备、能力上限、可移植生态、Swarm/Orca 复用、自进化、产品 UX、可靠性与安全（v6.84）；Swarm 批次 13–70 全量纳入——工具执行审批、A2A 客户端/流式/推送/OAuth、多触发源 intake（GitHub/Slack/Linear）、decision gate、护栏裁决、账本轮转、控制台 Swarm 面板、OTel metrics（v6.85）。2026-12-26 收口：缺陷修复批次（hygiene 除零、批量 CAS 回滚、状态临时文件/路径越界、unit_spec 重复键、Windows 文件锁）、CI 补 hygiene/entrypoint-check/可执行位闸门与 Python 3.10–3.12 矩阵、首启 `setup` / `doctor --quick`、只读 `config explain/profile` 与 `validate --strict`、`/cockpit` 接入控制台、控制台生命带每桶 tokens、死代码候选清零。核心运行期仍零第三方依赖；Swarm 新开关默认关。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
+
 ## v6.75–v6.80 做了什么
 
 外部复用批次（进展账本停滞评估、提议新颖性去重、认知类型）；便携插件架构（agent 注册表发现、每 Unit agent 路由、magpie/LiteLLM 网关预设）；企业级硬化（每 Unit 派发接线、反馈环、checker 置信、终态锁、坏 Unit 隔离）；删除设计冲突旧件（omniroute shim、legacy unit 引擎、经典 pipeline，Quad 成为唯一引擎）；OTel gen_ai 导出与 agent/gateway 发现；自治落地走 Quad intake、Q1 同预算基准臂（仅 fake executor）、token/wall 硬预算闸、首次使用闭环；MCP client 与工具面注入审计；checker 跨家族独立默认要求；探索者向外/管理者向内自主双角色与模型 analyzer；校准有界自动调阈；人工干预闭环（needs-human 编号动作、隔离一键恢复）；结构化 JSON 观测与 Prometheus 导出；verify 与 strict Quad agent 会话同为默认拒绝最小可见沙箱（工具链闭包显式挂载，降级是明确事件，绝不静默回退全盘）。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/PR2_SUMMARY_ZH.md](docs/PR2_SUMMARY_ZH.md)。

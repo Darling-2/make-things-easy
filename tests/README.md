@@ -4,7 +4,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `tests/unit/` | 86 个单元/集成脚本，覆盖 Quad、容器、交付、外部、模型、运行时 |
+| `tests/unit/` | 257 个单元/集成脚本，覆盖 Quad、容器、交付、外部、模型、运行时、Swarm 集成面（清单见 `docs/ARCHITECTURE_ZH.md` §14.1，A14 会核对） |
 | `tests/` 顶层 | 75 个回归脚本：架构、分层、面板旋钮、策略、安装漂移、卫生闸 |
 | `tests/fixtures/` | 迁移夹具（旧 Topic/Workstream 形状） |
 | `tests/run-local.py` | 汇总器：逐文件子进程运行，跳过 live/Linux-only 标记 |

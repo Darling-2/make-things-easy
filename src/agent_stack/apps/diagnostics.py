@@ -502,8 +502,13 @@ def _scan_topics(store: TopicStore) -> tuple[list[dict], dict]:
     if not root.is_dir() or root.is_symlink():
         scope["errors"].append("topics 根目录不存在或不可读")
         return [], scope
+    # 内部桶不是主题：`_adhoc` 是 transcripts/sessions 给"不属于任何主题的
+    # 临时会话"留的目录（store/transcripts.py）。不排除它，扫描范围会写
+    # "0/1 个主题"、store.orphan_dirs 常年多一条假警告——那是展示层说谎。
+    internal = {"_adhoc"}
     try:
-        dirs = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+        dirs = [p for p in root.iterdir()
+                if p.is_dir() and not p.is_symlink() and p.name not in internal]
     except OSError as exc:
         scope["errors"].append(f"{type(exc).__name__}: {exc}")
         return [], scope
@@ -1146,6 +1151,7 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
         return
     dead = int(stats.get("dead") or 0)
     queued = int(stats.get("queued") or 0)
+    sending = int(stats.get("sending") or 0)
     oldest = str(stats.get("oldest_queued_at") or "")
     oldest_age = _age_s(oldest)
     rows = []
@@ -1160,16 +1166,17 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
                paths=[_rel(OUT.root())],
                remedy="修好收件端后用 CLI 重投或手工 ack；不要直接删死信",
                source="store/delivery_outbox.stats()")
-    elif queued and oldest_age is not None and oldest_age >= 1800:
+    elif (queued or sending) and oldest_age is not None and oldest_age >= 1800:
         _check(checks, "delivery.outbox", "delivery", "外部回执箱", "warn",
-               f"{queued} 条回执排队超过 {int(oldest_age // 60)} 分钟",
-               evidence=[_ev("最早入队", oldest)],
+               f"{queued + sending} 条回执排队/发送中超过 {int(oldest_age // 60)} 分钟",
+               evidence=[_ev("最早入队", oldest),
+                         _ev("queued", queued), _ev("sending", sending)],
                paths=[_rel(OUT.root())],
                remedy="检查投递进程是否在跑（agent-bridge / due dispatch）与 reply_to 是否可达",
                source="store/delivery_outbox.stats()")
     else:
         _check(checks, "delivery.outbox", "delivery", "外部回执箱", "ok",
-               f"queued={queued} delivered={stats.get('delivered')} acked={stats.get('acked')}",
+               f"queued={queued} sending={sending} delivered={stats.get('delivered')} acked={stats.get('acked')}",
                source="store/delivery_outbox.stats()")
 
 

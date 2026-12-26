@@ -123,7 +123,7 @@ class ReplyLLM:
 
     def complete_json(self, prompt, *, kind="chat", model="", system="",
                       max_tokens=1500, timeout=180, exclude_family="",
-                      agent="", max_score=None):
+                      agent="", max_score=None, session_id=""):
         self.n += 1
         self.asked.append({"kind": kind, "agent": agent})
         return dict(self.reply)

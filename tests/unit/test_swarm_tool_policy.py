@@ -163,8 +163,56 @@ def test_request_outcomes(tmp: Path) -> None:
                   str(out))
             check("outcome dict 带 source",
                   out.to_dict()["source"] == "config:global")
+            check("request 带被审对象内容指纹",
+                  calls[0].get("content_fingerprint")
+                  == TA.content_fingerprint("read_file", {"path": "a"}),
+                  str(calls[0]))
+            check("outcome 带 content_fingerprint",
+                  out.content_fingerprint
+                  == TA.content_fingerprint("read_file", {"path": "a"}),
+                  str(out))
     finally:
         TA.APPROVAL_SINK = old_sink
+
+
+# ── 审批绑定被审对象内容指纹 ─────────────────────────────────────────
+
+def test_content_fingerprint_binding(tmp: Path) -> None:
+    fp1 = TA.content_fingerprint("run_command", {"command": "ls -la"})
+    fp2 = TA.content_fingerprint("run_command", {"command": "rm -rf /"})
+    check("同输入指纹稳定（key 顺序无关）",
+          fp1 == TA.content_fingerprint("run_command",
+                                        {"command": "ls -la"}))
+    check("内容变了指纹就变", fp1 != fp2, f"{fp1} / {fp2}")
+    check("工具名变了指纹也变",
+          fp1 != TA.content_fingerprint("write_file", {"command": "ls -la"}))
+    # sink 批准的是另一份内容 → fail-closed 拒绝
+    old_sink = TA.APPROVAL_SINK
+    TA.APPROVAL_SINK = lambda req: {"decision": "allow", "gate_id": "g1",
+                                    "content_fingerprint": "fp-other"}
+    try:
+        out = TA.request_approval("run_command", {"command": "ls"})
+        check("sink 返回的指纹不一致 → 拒绝（fingerprint-mismatch）",
+              not out.allowed and out.decision == "fingerprint-mismatch"
+              and "指纹" in out.detail, str(out))
+    finally:
+        TA.APPROVAL_SINK = old_sink
+    # 执行前复核：批准后参数被改 → 拒绝并要求重新审批
+    approved = TA.ApprovalOutcome(
+        tool="run_command", category="execute", allowed=True,
+        decision="allow", gate_id="g1",
+        content_fingerprint=fp1)
+    check("同内容复核通过", TA.verify_approved_call(
+        approved, "run_command", {"command": "ls -la"}) is approved)
+    mutated = TA.verify_approved_call(
+        approved, "run_command", {"command": "rm -rf /"})
+    check("批准后内容变化 → 拒绝并要求重新审批",
+          not mutated.allowed and mutated.decision == "fingerprint-mismatch"
+          and "重新" in mutated.detail, str(mutated))
+    legacy = TA.ApprovalOutcome(tool="run_command", category="execute",
+                                allowed=True, decision="allow")
+    check("无指纹旧结论按原样返回（兼容旧 sink）",
+          TA.verify_approved_call(legacy, "run_command", {}) is legacy)
 
 
 # ── 坏配置当场报错 ───────────────────────────────────────────────────
@@ -263,6 +311,7 @@ def main() -> int:
         test_no_config(tmp)
         test_precedence()
         test_request_outcomes(tmp)
+        test_content_fingerprint_binding(tmp)
         test_bad_config(tmp)
         test_cache_and_example(tmp)
         test_gate_ledger_source(tmp)

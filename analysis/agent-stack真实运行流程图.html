@@ -1,0 +1,1832 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-stack v6.85 · 真实运行流程图（代码核实）</title>
+<style>
+:root{
+  --paper:#f4efe3; --paper-2:#ece4d2; --card:#fffdf7;
+  --ink:#1b2430; --muted:#5c6774; --faint:#8a8272; --line:#d9cfbb;
+  --indigo:#3d4fa8; --indigo-bg:#edf0fb;
+  --teal:#0c7e72; --teal-bg:#e6f4f0;
+  --amber:#a46308; --amber-bg:#faf0da;
+  --crimson:#ab3227; --crimson-bg:#fae9e6;
+  --violet:#6842ab; --violet-bg:#f0eafa;
+  --slate:#48586a; --slate-bg:#ecf0f4;
+  --shadow:0 1px 2px rgba(27,36,48,.05), 0 14px 36px -18px rgba(27,36,48,.28);
+  --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;
+  --serif:"Noto Serif SC","Songti SC","STSong","Source Han Serif SC",serif;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth; scroll-padding-top:78px}
+body{
+  margin:0; color:var(--ink); font-family:var(--sans); font-size:16px; line-height:1.75;
+  background:
+    radial-gradient(1200px 500px at 85% -10%, rgba(61,79,168,.10), transparent 60%),
+    radial-gradient(900px 500px at -10% 30%, rgba(12,126,114,.08), transparent 60%),
+    linear-gradient(rgba(27,36,48,.035) 1px, transparent 1px) 0 0/28px 28px,
+    linear-gradient(90deg, rgba(27,36,48,.035) 1px, transparent 1px) 0 0/28px 28px,
+    var(--paper);
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--indigo)}
+code{font-family:var(--mono); font-size:.86em; background:rgba(27,36,48,.06); padding:1px 6px; border-radius:5px; white-space:nowrap}
+.wrap{max-width:1264px; margin:0 auto; padding:0 24px 80px}
+
+/* ── top nav ── */
+.topbar{
+  position:sticky; top:0; z-index:50; backdrop-filter:blur(12px);
+  background:rgba(244,239,227,.86); border-bottom:1px solid rgba(217,207,187,.85);
+}
+.topbar-in{max-width:1264px; margin:0 auto; display:flex; align-items:center; gap:18px; padding:10px 24px}
+.brand{font-family:var(--mono); font-size:12.5px; letter-spacing:.06em; color:var(--ink); font-weight:700; white-space:nowrap}
+.brand i{display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--teal); margin-right:8px; box-shadow:0 0 0 3px rgba(12,126,114,.15)}
+nav.toc{display:flex; gap:2px; overflow-x:auto; scrollbar-width:none}
+nav.toc::-webkit-scrollbar{display:none}
+nav.toc a{
+  font-size:12.5px; color:var(--muted); text-decoration:none; padding:5px 10px; border-radius:999px; white-space:nowrap;
+  transition:background .15s,color .15s;
+}
+nav.toc a:hover{color:var(--ink); background:rgba(27,36,48,.06)}
+nav.toc a.active{color:#fff; background:var(--ink)}
+
+/* ── hero ── */
+.hero{padding:56px 0 30px}
+.overline{font-family:var(--mono); font-size:12px; letter-spacing:.16em; color:var(--teal); text-transform:uppercase; margin-bottom:14px}
+h1{font-family:var(--serif); font-weight:700; font-size:clamp(34px,5vw,54px); line-height:1.18; margin:0 0 16px; letter-spacing:.01em}
+h1 em{font-style:normal; color:var(--indigo)}
+.lede{max-width:860px; font-size:17px; color:#33404e; margin:0 0 24px}
+.lede b{font-weight:600; border-bottom:2px solid rgba(61,79,168,.25)}
+.chips{display:flex; flex-wrap:wrap; gap:8px; margin-bottom:26px}
+.chip{font-size:12.5px; padding:5px 12px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:#3a4653}
+.chip b{font-weight:600; color:var(--ink)}
+.chip.k{border-color:rgba(12,126,114,.35); background:var(--teal-bg); color:#0a5f56}
+.hero-grid{display:grid; grid-template-columns:1.05fr .95fr; gap:18px; margin-top:6px}
+.hero-card{
+  background:var(--card); border:1px solid var(--line); border-radius:16px; padding:20px 22px; box-shadow:var(--shadow);
+}
+.hero-card h3{margin:0 0 8px; font-size:13px; font-family:var(--mono); letter-spacing:.08em; color:var(--faint); font-weight:600; text-transform:uppercase}
+.hero-card p{margin:0; font-size:14.5px; color:#3d4a58}
+.hero-card ul{margin:4px 0 0; padding-left:18px; font-size:14px; color:#3d4a58}
+.hero-card li{margin:3px 0}
+.legend{display:flex; flex-wrap:wrap; gap:8px 16px; font-size:13px; color:#4c5866}
+.legend span{display:inline-flex; align-items:center; gap:7px}
+.dot{width:11px; height:11px; border-radius:3px; border:1.5px solid}
+.d-entry{background:#f1f3f8; border-color:#8794b3}
+.d-control{background:var(--indigo-bg); border-color:var(--indigo)}
+.d-exec{background:var(--teal-bg); border-color:var(--teal)}
+.d-gate{background:var(--amber-bg); border-color:var(--amber)}
+.d-fail{background:var(--crimson-bg); border-color:var(--crimson)}
+.d-gov{background:var(--violet-bg); border-color:var(--violet)}
+.d-data{background:var(--slate-bg); border-color:var(--slate)}
+
+/* ── section cards ── */
+section.fig{
+  background:var(--card); border:1px solid var(--line); border-radius:20px; box-shadow:var(--shadow);
+  padding:30px 32px 26px; margin:26px 0; position:relative;
+}
+section.fig::before{
+  content:attr(data-no); position:absolute; top:-13px; left:26px;
+  font-family:var(--mono); font-size:11.5px; letter-spacing:.12em; color:#fff; background:var(--ink);
+  padding:3px 10px; border-radius:999px;
+}
+.fig-head{display:flex; align-items:flex-start; justify-content:space-between; gap:20px; margin-bottom:6px}
+h2{font-family:var(--serif); font-size:26px; line-height:1.3; margin:0; letter-spacing:.01em}
+.fig-tag{font-family:var(--mono); font-size:11.5px; color:var(--faint); white-space:nowrap; padding-top:9px}
+.fig-sub{margin:4px 0 18px; color:#46525f; font-size:15px; max-width:960px}
+.fig-sub b{color:var(--ink); font-weight:600}
+.svg-wrap{overflow-x:auto; border:1px solid #e5dcc9; border-radius:14px; background:
+  linear-gradient(rgba(27,36,48,.028) 1px, transparent 1px) 0 0/22px 22px,
+  linear-gradient(90deg, rgba(27,36,48,.028) 1px, transparent 1px) 0 0/22px 22px,
+  #fbf8f0; padding:10px}
+.svg-wrap svg{display:block; width:100%; min-width:1060px; height:auto}
+.fig-foot{display:flex; flex-wrap:wrap; gap:12px 24px; margin-top:14px; align-items:flex-start}
+.evidence{flex:1 1 420px; min-width:280px}
+details.ev{font-size:13px; color:var(--muted); border:1px dashed #d5cab4; border-radius:10px; padding:7px 12px; background:rgba(255,253,247,.6)}
+details.ev summary{cursor:pointer; font-family:var(--mono); font-size:12px; color:#5d6875; letter-spacing:.03em}
+details.ev .ev-body{padding-top:8px; display:flex; flex-wrap:wrap; gap:6px 10px}
+details.ev .ref{font-family:var(--mono); font-size:11.5px; background:#f1ecdf; border:1px solid #e2d8c3; padding:2px 7px; border-radius:6px; color:#4a5561}
+.keypoints{display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:12px; margin-top:16px}
+.kp{border:1px solid #e8dfcc; border-radius:12px; padding:12px 14px 10px; background:#fdfbf4}
+.kp b{display:block; font-size:13px; color:var(--ink); margin-bottom:3px}
+.kp span{font-size:12.5px; color:#5a6673; line-height:1.6}
+.kp code{white-space:normal; overflow-wrap:anywhere}
+.callout{margin-top:14px; border-left:3px solid var(--amber); background:var(--amber-bg); border-radius:0 10px 10px 0; padding:10px 14px; font-size:13.5px; color:#5a4310}
+.callout b{color:#7a5207}
+
+/* ── tables ── */
+.table-wrap{overflow-x:auto; border:1px solid var(--line); border-radius:14px; margin-top:6px}
+table{border-collapse:collapse; width:100%; font-size:13.5px; background:#fffdf8}
+th{font-family:var(--mono); font-size:11.5px; letter-spacing:.06em; text-align:left; color:var(--faint); font-weight:600; background:#f6f1e4; padding:10px 14px; border-bottom:1px solid var(--line); white-space:nowrap}
+td{padding:10px 14px; border-bottom:1px solid #efe7d6; vertical-align:top; color:#394654}
+tr:last-child td{border-bottom:none}
+td code{background:#f1ecdf}
+.tag{display:inline-block; font-family:var(--mono); font-size:11px; padding:1px 8px; border-radius:999px; border:1px solid; white-space:nowrap}
+.t-gate{color:var(--amber); border-color:rgba(164,99,8,.35); background:var(--amber-bg)}
+.t-ok{color:var(--teal); border-color:rgba(12,126,114,.35); background:var(--teal-bg)}
+.t-bad{color:var(--crimson); border-color:rgba(171,50,39,.35); background:var(--crimson-bg)}
+.t-gov{color:var(--violet); border-color:rgba(104,66,171,.35); background:var(--violet-bg)}
+.t-ctl{color:var(--indigo); border-color:rgba(61,79,168,.35); background:var(--indigo-bg)}
+
+/* ── svg primitives ── */
+svg text{font-family:var(--sans); fill:var(--ink)}
+.node rect{rx:10; stroke-width:1.4}
+.node:hover rect{filter:drop-shadow(0 4px 8px rgba(27,36,48,.18))}
+.node{transition:transform .18s ease}
+.node:hover{transform:translateY(-1px)}
+.t-entry rect{fill:#f2f4f9; stroke:#8794b3}
+.t-control rect{fill:var(--indigo-bg); stroke:var(--indigo)}
+.t-exec rect{fill:var(--teal-bg); stroke:var(--teal)}
+.t-gate rect{fill:var(--amber-bg); stroke:var(--amber)}
+.t-fail rect{fill:var(--crimson-bg); stroke:var(--crimson)}
+.t-gov rect{fill:var(--violet-bg); stroke:var(--violet)}
+.t-data rect{fill:var(--slate-bg); stroke:var(--slate)}
+.t-plain rect{fill:#fffdf7; stroke:#cfc4ad}
+.dash rect{stroke-dasharray:5 4}
+.tt{font-size:13.5px; font-weight:600; fill:#1b2430}
+.tt-sm{font-size:12.5px; font-weight:600; fill:#1b2430}
+.ts{font-size:11px; fill:#5c6774}
+.tsb{font-size:11px; fill:#1b2430; font-weight:600}
+.tm{font-family:var(--mono); font-size:10.5px; fill:#5c6774}
+.bd{font-size:11.5px; fill:#3c4956}
+.hd{font-size:12px; font-weight:700; fill:#1b2430}
+.hdr{font-family:var(--mono); font-size:10px; fill:#5c6774}
+.lbl{font-size:11px; fill:#6b7684}
+.lbl-m{font-family:var(--mono); font-size:10px; fill:#7a8490}
+.lbl-c{fill:var(--crimson)}
+.lbl-a{fill:var(--amber)}
+.lbl-t{fill:var(--teal)}
+.lbl-i{fill:var(--indigo)}
+.lane{fill:rgba(255,253,247,.65); stroke:#d9cfbb; stroke-width:1.2; stroke-dasharray:6 5}
+.lane-title{font-family:var(--mono); font-size:11px; letter-spacing:.12em; fill:#9a917e; font-weight:700}
+.panel{fill:#fffdf7; stroke:#e2d8c3; stroke-width:1.2}
+.edge{fill:none; stroke:#938b78; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round}
+.e-control{stroke:var(--indigo)} .e-teal{stroke:var(--teal)} .e-amber{stroke:var(--amber)}
+.e-crimson{stroke:var(--crimson)} .e-violet{stroke:var(--violet)} .e-slate{stroke:var(--slate)}
+.e-dash{stroke-dasharray:5 4}
+.e-thin{stroke-width:1.25}
+.band-title{font-family:var(--mono); font-size:11px; letter-spacing:.14em; fill:#9a917e; font-weight:700}
+.split{stroke:#e5dcc9; stroke-width:1; stroke-dasharray:3 4}
+
+footer{margin-top:40px; padding-top:20px; border-top:1px solid var(--line); font-size:12.5px; color:var(--faint); display:flex; justify-content:space-between; gap:16px; flex-wrap:wrap}
+
+@media (max-width:860px){
+  .hero-grid{grid-template-columns:1fr}
+  section.fig{padding:24px 18px 20px}
+  .fig-head{flex-direction:column; gap:2px}
+  .fig-tag{padding-top:0}
+}
+@media print{
+  body{background:#fff}
+  .topbar{display:none}
+  section.fig{box-shadow:none; break-inside:avoid; page-break-inside:avoid}
+  .svg-wrap{overflow:visible}
+  .svg-wrap svg{min-width:0}
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#938b78"/></marker>
+    <marker id="ari" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3d4fa8"/></marker>
+    <marker id="art" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0c7e72"/></marker>
+    <marker id="ara" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#a46308"/></marker>
+    <marker id="arc" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ab3227"/></marker>
+    <marker id="arv" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#6842ab"/></marker>
+    <marker id="ars" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#48586a"/></marker>
+  </defs>
+</svg>
+
+<div class="topbar">
+  <div class="topbar-in">
+    <span class="brand"><i></i>agent-stack · 真实运行流程图</span>
+    <nav class="toc" id="toc">
+      <a href="#overview">总览</a>
+      <a href="#intake">入口与受理</a>
+      <a href="#loop">推进器</a>
+      <a href="#machine">九态机</a>
+      <a href="#phases">阶段细流</a>
+      <a href="#final">终审交付</a>
+      <a href="#governance">失败与治理</a>
+      <a href="#capacity">容量与隔离</a>
+      <a href="#observability">数据与观测</a>
+      <a href="#gates">检查闸门表</a>
+      <a href="#codebase">模块地图</a>
+      <a href="#verified">核实记录</a>
+    </nav>
+  </div>
+</div>
+
+<div class="wrap">
+
+<header class="hero">
+  <div class="overline">AGENT-STACK · v6.85.0 · WELL TO v6.85.0</div>
+  <h1>这个系统<em>实际上</em>怎么跑</h1>
+  <p class="lede">一份只画<b>代码里真的会发生的事</b>的完整流程图：从一条目标被提交，到 Quad Unit 状态机、独立检查闸、并行任务与合并、F1 终审、交付收口，再到失败升级、容量准入与观测面。每条路径都对照 <code>src/agent_stack</code> 核对；文档与代码不一致的地方单列在最后一节。</p>
+  <div class="chips">
+    <span class="chip">基线 <b>v6.85.0</b> · commit <b>f369a8c</b> · 2026-12-26</span>
+    <span class="chip">代码规模 <b>233</b> 个 Python 模块 · src 约 <b>11.5 万</b> 行</span>
+    <span class="chip k">唯一受理入口 <b>flow.intake.submit</b></span>
+    <span class="chip k">唯一引擎 <b>Quad（quad_step_v1）</b></span>
+    <span class="chip k">唯一推进器 <b>agent-flow.service</b></span>
+  </div>
+  <div class="hero-grid">
+    <div class="hero-card">
+      <h3>读图方式</h3>
+      <ul>
+        <li>每一节是一张独立流程图，按 <b>①→⑨</b> 从外到内、从入口到终局。</li>
+        <li>框里的标题是<b>真实模块 / 函数 / 状态</b>；灰色小字是它真实的动作。</li>
+        <li>黄色的「检查闸」是控制面派发的独立 checker（C1/C2/E1/C3/C4/F1）。</li>
+        <li>红框是失败、返工、打回；紫框是治理与人工介入；蓝灰是数据与观测。</li>
+        <li>每张图下方的「代码依据」可展开，列出对应 <code>文件:行号</code>。</li>
+      </ul>
+    </div>
+    <div class="hero-card">
+      <h3>颜色图例</h3>
+      <div class="legend">
+        <span><i class="dot d-entry"></i>入口 / 外部来源</span>
+        <span><i class="dot d-control"></i>控制面 / 编排</span>
+        <span><i class="dot d-exec"></i>执行面 / 会话</span>
+        <span><i class="dot d-gate"></i>检查闸 / 交付标准</span>
+        <span><i class="dot d-fail"></i>失败 / 返工 / 打回</span>
+        <span><i class="dot d-gov"></i>树外治理 / 人工</span>
+        <span><i class="dot d-data"></i>数据 / 观测</span>
+      </div>
+      <p style="margin-top:10px">实线箭头 = 代码里的主调用方向；虚线 = 失败面、治理面或可选开关。并行与线程在图中单独标出。</p>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+<section class="fig" id="overview" data-no="01">
+  <div class="fig-head">
+    <h2>全景：一条目标经过的六个面</h2>
+    <span class="fig-tag">入口 → 受理 → 推进器 → 引擎/执行 → 终审收口</span>
+  </div>
+  <p class="fig-sub">整个系统只有一条主线：<b>外部/人/自主 → <code>flow.intake.submit()</code> → Topic + 根 Unit（INIT）→ 唯一推进器 agent-flow 逐拍路由 → Quad Unit 状态机 → 独立检查闸 → 根 F1 → 交付收口</b>。legacy 引擎和经典相位机已从代码中删除，非 Quad 的账本只被拒绝、不被执行。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 900" role="img" aria-label="agent-stack 全景流程图">
+    <!-- Band 1 -->
+    <rect class="lane" x="8" y="12" width="1204" height="126" rx="18"/>
+    <text class="band-title" x="24" y="35">① 入口层 · 所有来源只做一件事：交给受理内核</text>
+    <g class="node t-entry" transform="translate(22,44)">
+      <rect width="206" height="66"/>
+      <text class="tt" x="14" y="24">人类 / CLI 提交</text>
+      <text class="tm" x="14" y="43">scripts/flow.py submit</text>
+      <text class="ts" x="14" y="57">origin=human（最高优先级）</text>
+    </g>
+    <g class="node t-entry" transform="translate(240,44)">
+      <rect width="232" height="66"/>
+      <text class="tt" x="14" y="24">外部系统 / 外部 agent</text>
+      <text class="tm" x="14" y="43">agent-gateway :9300</text>
+      <text class="ts" x="14" y="57">agent-inbox 文件信箱 · request_id</text>
+    </g>
+    <g class="node t-entry" transform="translate(484,44)">
+      <rect width="222" height="66"/>
+      <text class="tt" x="14" y="24">自主探索（独立进程）</text>
+      <text class="tm" x="14" y="43">agent-autonomy.service</text>
+      <text class="ts" x="14" y="57">explorer / manager → 提议</text>
+    </g>
+    <g class="node t-entry" transform="translate(718,44)">
+      <rect width="214" height="66"/>
+      <text class="tt" x="14" y="24">定时与消息桥</text>
+      <text class="tm" x="14" y="43">triggers · cron · bridge</text>
+      <text class="ts" x="14" y="57">收消息 → 转交 submit</text>
+    </g>
+    <g class="node t-plain dash" transform="translate(944,44)">
+      <rect width="246" height="66"/>
+      <text class="tt-sm" x="14" y="24">受理进程不调用任何模型</text>
+      <text class="ts" x="14" y="43">所有入口汇聚到同一个入口函数</text>
+      <text class="tm" x="14" y="57">flow.intake.submit(goal, origin, …)</text>
+    </g>
+    <!-- entry rail -->
+    <path class="edge" d="M125 110 V150 M356 110 V150 M595 110 V150 M825 110 V150 M125 150 H825"/>
+    <path class="edge" d="M152 150 V182" marker-end="url(#ar)"/>
+
+    <!-- Band 2 -->
+    <rect class="lane" x="8" y="156" width="1204" height="152" rx="18"/>
+    <text class="band-title" x="24" y="176">② 受理与路由 · flow/intake.py + engine_router，创建 Topic 和根 Unit</text>
+    <g class="node t-control" transform="translate(22,186)">
+      <rect width="260" height="78"/>
+      <text class="tt" x="14" y="25">flow.intake.submit()</text>
+      <text class="ts" x="14" y="45">候选名锁 · 磁盘水位 · 准入闸</text>
+      <text class="ts" x="14" y="60">受理 journal · 抢占 pause_lower</text>
+    </g>
+    <g class="node t-control" transform="translate(306,186)">
+      <rect width="250" height="78"/>
+      <text class="tt" x="14" y="25">落账（受理进程内完成）</text>
+      <text class="ts" x="14" y="45">Topic(phase=received) + 项目工作区</text>
+      <text class="tm" x="14" y="60">workspace + brief.json + BRIEF.md</text>
+    </g>
+    <g class="node t-control" transform="translate(580,186)">
+      <rect width="250" height="78"/>
+      <text class="tt" x="14" y="25">盖 Quad 戳并建根 Unit</text>
+      <text class="tm" x="14" y="45">engine_version=quad_step_v1</text>
+      <text class="tm" x="14" y="60">QuadStore.init_root → Unit(INIT)</text>
+    </g>
+    <g class="node t-control" transform="translate(854,186)">
+      <rect width="336" height="78"/>
+      <text class="tt" x="14" y="25">入队（不在受理里执行）</text>
+      <text class="ts" x="14" y="45">优先级只由 origin 推导：human/external=0</text>
+      <text class="ts" x="14" y="60">manager=2 · autonomous=3 · 新任务抢占低优先级</text>
+    </g>
+    <path class="edge" d="M282 225 H306" marker-end="url(#ar)"/>
+    <path class="edge" d="M556 225 H580" marker-end="url(#ar)"/>
+    <path class="edge" d="M830 225 H854" marker-end="url(#ar)"/>
+
+    <!-- Band 3 -->
+    <rect class="lane" x="8" y="324" width="1204" height="150" rx="18"/>
+    <text class="band-title" x="24" y="348">③ 唯一推进器（systemd 用户服务） · 流量每 tick 由这里产生</text>
+    <g class="node t-control" transform="translate(22,358)">
+      <rect width="250" height="86"/>
+      <text class="tt" x="14" y="25">agent-flow.service</text>
+      <text class="tm" x="14" y="45">scripts/flow.py --loop</text>
+      <text class="ts" x="14" y="60">ops/engine.py 判司机 + flock 租约</text>
+    </g>
+    <g class="node t-control" transform="translate(300,358)">
+      <rect width="330" height="86"/>
+      <text class="tt" x="14" y="25">runner.run_once()</text>
+      <text class="ts" x="14" y="45">恢复暂停 → 消费人工意见 → 路由 Quad</text>
+      <text class="ts" x="14" y="60">→ 投递到期回执 → 维护；每个 tick 重复</text>
+    </g>
+    <g class="node t-control" transform="translate(658,358)">
+      <rect width="340" height="86"/>
+      <text class="tt" x="14" y="25">quad_runner.step()</text>
+      <text class="ts" x="14" y="45">就绪 Unit 按容量并行 _step_unit()</text>
+      <text class="ts" x="14" y="60">返回 STAY / ADVANCE / DONE / ABORT</text>
+    </g>
+    <g class="node t-data dash" transform="translate(1024,358)">
+      <rect width="166" height="86"/>
+      <text class="tt-sm" x="14" y="25">控制台 :9200</text>
+      <text class="ts" x="14" y="45">只读观测</text>
+      <text class="tm" x="14" y="60">dashboard/</text>
+    </g>
+    <path class="edge" d="M272 401 H300" marker-end="url(#ar)"/>
+    <path class="edge" d="M630 401 H658" marker-end="url(#ar)"/>
+    <path class="edge e-control" d="M828 444 V456 H360 V516" marker-end="url(#ari)"/>
+
+    <!-- Band 4 -->
+    <rect class="lane" x="8" y="490" width="1204" height="272" rx="18"/>
+    <text class="band-title" x="24" y="511">④ Quad 引擎（Unit 九态机） + 执行面</text>
+    <rect class="panel" x="22" y="520" width="690" height="228" rx="14"/>
+    <text class="tt-sm" x="40" y="546">Unit 九态机 · 每 Unit 一份账本，父子共享同一个项目工作区</text>
+    <!-- row 1 -->
+    <g class="node t-control" transform="translate(38,556)">
+      <rect width="84" height="62"/>
+      <text class="tt" x="13" y="24">INIT</text>
+      <text class="ts" x="13" y="44">新 Unit</text>
+    </g>
+    <g class="node t-control" transform="translate(140,556)">
+      <rect width="164" height="62"/>
+      <text class="tt-sm" x="12" y="23">MICRO_PLANNING</text>
+      <text class="ts" x="12" y="43">C1 计划与检查</text>
+    </g>
+    <g class="node t-control" transform="translate(322,556)">
+      <rect width="144" height="62"/>
+      <text class="tt-sm" x="12" y="23">EXPLORING</text>
+      <text class="ts" x="12" y="43">C2 前期探索</text>
+    </g>
+    <g class="node t-control" transform="translate(484,556)">
+      <rect width="150" height="62"/>
+      <text class="tt-sm" x="12" y="23">AGGREGATING</text>
+      <text class="ts" x="12" y="43">C3 汇总与检查</text>
+    </g>
+    <path class="edge e-thin" d="M122 587 H140" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M304 587 H322" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M466 587 H484" marker-end="url(#ar)"/>
+    <!-- row 2 -->
+    <g class="node t-control" transform="translate(38,644)">
+      <rect width="164" height="62"/>
+      <text class="tt-sm" x="12" y="23">MACRO_PLANNING</text>
+      <text class="ts" x="12" y="43">C4 决策：拆/执行/收尾</text>
+    </g>
+    <g class="node t-control" transform="translate(222,644)">
+      <rect width="170" height="62"/>
+      <text class="tt-sm" x="12" y="23">WAITING_CHILDREN</text>
+      <text class="ts" x="12" y="43">等子 Unit 全部终态</text>
+    </g>
+    <g class="node t-control" transform="translate(412,644)">
+      <rect width="150" height="62"/>
+      <text class="tt-sm" x="12" y="22">EXECUTING</text>
+      <text class="ts" x="12" y="37">E1 执行 / 反向整合</text>
+      <text class="ts" x="12" y="51">direct 也走这里</text>
+    </g>
+    <g class="node t-exec" transform="translate(582,644)">
+      <rect width="118" height="62"/>
+      <text class="tt-sm" x="12" y="23">COMPLETED</text>
+      <text class="ts" x="12" y="43">根→F1 终审</text>
+    </g>
+    <path class="edge e-thin" d="M559 618 V632 H120 V642" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M202 675 H222" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M392 675 H412" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M562 675 H582" marker-end="url(#ar)"/>
+    <text class="lbl" x="40" y="727">direct：C1 通过后跳过 C2/C3 直达 EXECUTING；E1 通过后回到 AGGREGATING → C4</text>
+    <text class="lbl" x="40" y="742">任一阶段不可恢复 / 轮次耗尽 → FAILED（终态）；只有根节点收尾前要过唯一一次 F1</text>
+
+    <rect class="panel" x="730" y="520" width="460" height="228" rx="14"/>
+    <text class="tt-sm" x="748" y="546">执行面：一个 Topic 一个项目工作区</text>
+    <g class="node t-exec" transform="translate(746,556)">
+      <rect width="204" height="74"/>
+      <text class="tm" x="12" y="24">agents/session.py</text>
+      <text class="ts" x="12" y="43">会话槽 · 壳 shell.resolve</text>
+      <text class="ts" x="12" y="58">驱动 · 沙箱 · 转录</text>
+    </g>
+    <g class="node t-exec" transform="translate(968,556)">
+      <rect width="206" height="74"/>
+      <text class="tm" x="12" y="24">runtime/capacity.py</text>
+      <text class="ts" x="12" y="43">system_slots 统一准入</text>
+      <text class="ts" x="12" y="58">跨进程会话租约</text>
+    </g>
+    <g class="node t-exec" transform="translate(746,644)">
+      <rect width="204" height="74"/>
+      <text class="tm" x="12" y="24">flow/workspace.py</text>
+      <text class="ts" x="12" y="43">隔离 worktree · verify</text>
+      <text class="ts" x="12" y="58">确定性 merge · 复验回滚</text>
+    </g>
+    <g class="node t-exec" transform="translate(968,644)">
+      <rect width="206" height="74"/>
+      <text class="tm" x="12" y="24">agents/drivers/*</text>
+      <text class="ts" x="12" y="43">cli(默认) · http · mailbox</text>
+      <text class="ts" x="12" y="58">api · orca · scripted</text>
+    </g>
+    <text class="lbl" x="748" y="738">一次 task：隔离 worktree → 会话 → verify → commit → 合并 → 主线复验</text>
+
+    <!-- Band 5 -->
+    <rect class="lane" x="8" y="772" width="1204" height="122" rx="18"/>
+    <text class="band-title" x="24" y="794">⑤ 终审、收口与外部回执</text>
+    <g class="node t-gate" transform="translate(22,806)">
+      <rect width="196" height="76"/>
+      <text class="tt-sm" x="12" y="24">final_verify.run</text>
+      <text class="ts" x="12" y="43">干净快照重跑全树判据</text>
+      <text class="ts" x="12" y="58">+ holdout 私有判据</text>
+    </g>
+    <g class="node t-gate" transform="translate(236,806)">
+      <rect width="196" height="76"/>
+      <text class="tt-sm" x="12" y="24">delivery_standard</text>
+      <text class="ts" x="12" y="43">确定性评分卡</text>
+      <text class="tm" x="12" y="58">scorecard.json</text>
+    </g>
+    <g class="node t-gate" transform="translate(450,806)">
+      <rect width="180" height="76"/>
+      <text class="tt-sm" x="12" y="24">F1 终审（仅根）</text>
+      <text class="ts" x="12" y="43">独立家族盲审</text>
+      <text class="ts" x="12" y="58">/ 双裁判 panel</text>
+    </g>
+    <g class="node t-control" transform="translate(648,806)">
+      <rect width="190" height="76"/>
+      <text class="tt-sm" x="12" y="24">根 Unit COMPLETED</text>
+      <text class="ts" x="12" y="43">_project_topic →</text>
+      <text class="ts" x="12" y="58">Topic closed / succeeded</text>
+    </g>
+    <g class="node t-data" transform="translate(856,806)">
+      <rect width="334" height="76"/>
+      <text class="tt-sm" x="12" y="24">收口与外部回执（同一拍）</text>
+      <text class="ts" x="12" y="43">deliverables.collect → ~/deliverables/&lt;topic&gt;/</text>
+      <text class="ts" x="12" y="58">delivery-outbox → reply_to 原会话取回</text>
+    </g>
+    <path class="edge" d="M218 844 H236" marker-end="url(#ar)"/>
+    <path class="edge" d="M432 844 H450" marker-end="url(#ar)"/>
+    <path class="edge" d="M630 844 H648" marker-end="url(#ar)"/>
+    <path class="edge" d="M838 844 H856" marker-end="url(#ar)"/>
+    <path class="edge e-control e-dash" d="M641 706 V760 H540 V804" marker-end="url(#arc)"/>
+    <text class="lbl lbl-c" x="648" y="760">根收尾 → F1</text>
+  </svg>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>受理不在提交进程里跑模型</b><span><code>intake._submit_container</code> 只建账、建工作区、写任务书、建 INIT 根 Unit，随后立刻返回；执行统一交给 Quad runner。</span></div>
+    <div class="kp"><b>只有一个司机</b><span>systemd 用户服务 <code>agent-flow.service</code> 跑 <code>scripts/flow.py --loop</code>；<code>ops/engine.py</code> 按 systemd 真实状态 + <code>flock</code> 租约判定，不靠配置文件。</span></div>
+    <div class="kp"><b>检查者与控制面分离</b><span>C1/C2/E1/C3/C4/F1 全部由 <code>_check()</code> 派发独立 checker（<code>agents/checker.py</code>），生产者不能给自己派审查。</span></div>
+    <div class="kp"><b>终局只有一个出口</b><span>根 Unit COMPLETED → <code>_project_topic</code> 同拍关单 → <code>finalize_topic</code> 收口 + 外部回执；失败则 FAILED，不伪造交付。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/intake.py:336-436 · _submit_container:176-333</span>
+        <span class="ref">flow/engine_router.py:20-44</span>
+        <span class="ref">flow/runner.py:285-388 · _route_container_phases:158-282</span>
+        <span class="ref">flow/quad_runner.py:5278-5555 · _step_unit:5080-5138</span>
+        <span class="ref">contracts/unit.py:9-62</span>
+        <span class="ref">flow/quad_schedule.py:38-74</span>
+        <span class="ref">flow/delivery_dispatch.py:317-338</span>
+        <span class="ref">ops/engine.py:1-40</span>
+        <span class="ref">flow/quad_runner.py:4379-4702（F1）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="intake" data-no="02">
+  <div class="fig-head">
+    <h2>入口与受理：<code>submit()</code> 真实做完的 9 件事</h2>
+    <span class="fig-tag">flow/intake.py · 原子受理 · 崩溃可续</span>
+  </div>
+  <p class="fig-sub">人、外部系统、自主探索和定时触发<b>最终都只调用 <code>flow.intake.submit()</code></b>。它不调用模型，只做准入、锁、落账、任务书、Quad 戳、根 Unit 与抢占；每一步都有 journal，进程崩溃后同目标重提会从断点续完。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 560" role="img" aria-label="入口与受理流程图">
+    <g class="node t-entry" transform="translate(22,16)">
+      <rect width="200" height="56"/>
+      <text class="tt-sm" x="12" y="23">人类 / CLI</text>
+      <text class="tm" x="12" y="42">scripts/flow.py submit</text>
+    </g>
+    <g class="node t-entry" transform="translate(238,16)">
+      <rect width="226" height="56"/>
+      <text class="tt-sm" x="12" y="23">外部系统 / 外部 agent</text>
+      <text class="tm" x="12" y="42">gateway :9300 · inbox</text>
+    </g>
+    <g class="node t-entry" transform="translate(480,16)">
+      <rect width="214" height="56"/>
+      <text class="tt-sm" x="12" y="23">自主探索</text>
+      <text class="tm" x="12" y="42">agent-autonomy.service</text>
+    </g>
+    <g class="node t-entry" transform="translate(710,16)">
+      <rect width="210" height="56"/>
+      <text class="tt-sm" x="12" y="23">定时 / 消息桥</text>
+      <text class="tm" x="12" y="42">triggers · bridge</text>
+    </g>
+    <g class="node t-plain dash" transform="translate(936,16)">
+      <rect width="254" height="56"/>
+      <text class="tt-sm" x="12" y="23">幂等键 / 重提语义</text>
+      <text class="ts" x="12" y="42">同 key 同 payload → 返回原 topic</text>
+    </g>
+    <path class="edge e-thin" d="M122 72 V94 M351 72 V94 M587 72 V94 M815 72 V94 M1063 72 V94" marker-end="url(#ar)"/>
+    <g class="node t-control" transform="translate(22,96)">
+      <rect width="1168" height="42"/>
+      <text class="tm" x="16" y="26" style="font-size:12px; fill:#2b3a63">flow.intake.submit(goal, origin, submitted_by, channel, delivery, idempotency_key, …)  —— 所有入口的唯一受理内核</text>
+    </g>
+    <path class="edge e-control e-thin" d="M158 138 V156" marker-end="url(#ari)"/>
+
+    <!-- Row A -->
+    <g class="node t-control" transform="translate(22,158)">
+      <rect width="272" height="98"/>
+      <text class="tt-sm" x="12" y="23">① 准入闸 intake_admission()</text>
+      <text class="ts" x="12" y="44">unit.intake_cutover 必须开</text>
+      <text class="ts" x="12" y="60">配置违规 / max_depth&lt;0 / engine≠quad</text>
+      <text class="ts" x="12" y="76">→ ValueError，fail-closed 拒绝</text>
+    </g>
+    <g class="node t-control" transform="translate(320,158)">
+      <rect width="272" height="98"/>
+      <text class="tt-sm" x="12" y="23">② 复杂度闸已退役</text>
+      <text class="ts" x="12" y="44">2026-11-19 起简单 / 复杂目标一律</text>
+      <text class="ts" x="12" y="60">走递归容器；skip_complexity_gate</text>
+      <text class="ts" x="12" y="76">只为兼容保留，不再影响路由</text>
+    </g>
+    <g class="node t-control" transform="translate(618,158)">
+      <rect width="272" height="98"/>
+      <text class="tt-sm" x="12" y="23">③ 候选名锁 + 磁盘水位</text>
+      <text class="tm" x="12" y="44">_candidate_lock 串行同目标提交</text>
+      <text class="tm" x="12" y="60">_disk_gate 只拦新受理</text>
+      <text class="ts" x="12" y="76">撞非容器旧账 → 点名拒绝</text>
+    </g>
+    <g class="node t-control" transform="translate(916,158)">
+      <rect width="274" height="98"/>
+      <text class="tt-sm" x="12" y="23">④ 受理 journal（崩溃可续）</text>
+      <text class="tm" x="12" y="44">intake-journal.json 先于 create 落盘</text>
+      <text class="tm" x="12" y="60">stage: started→created→briefed</text>
+      <text class="tm" x="12" y="76">→ stamped → rooted → complete</text>
+    </g>
+    <path class="edge e-thin" d="M294 207 H320" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M592 207 H618" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M890 207 H916" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1052 256 V272 H158 V284" marker-end="url(#ar)"/>
+
+    <!-- Row B -->
+    <g class="node t-control" transform="translate(22,286)">
+      <rect width="272" height="98"/>
+      <text class="tt-sm" x="12" y="23">⑤ 建 Topic 与项目工作区</text>
+      <text class="ts" x="12" y="44">store.create → phase=received</text>
+      <text class="tm" x="12" y="60">store.ensure_workspace(tname) 建 git</text>
+      <text class="tm" x="12" y="76">&lt;topics&gt;/&lt;topic&gt;/workspace</text>
+    </g>
+    <g class="node t-control" transform="translate(320,286)">
+      <rect width="272" height="98"/>
+      <text class="tt-sm" x="12" y="23">⑥ 任务书 brief（确定性）</text>
+      <text class="tm" x="12" y="44">task_brief.ensure_brief()</text>
+      <text class="tm" x="12" y="60">brief.json + BRIEF.md</text>
+      <text class="ts" x="12" y="76">holdout 另存 holdout.json（私有）</text>
+    </g>
+    <g class="node t-control" transform="translate(618,286)">
+      <rect width="272" height="98"/>
+      <text class="tt-sm" x="12" y="23">⑦ 盖 Quad 戳</text>
+      <text class="tm" x="12" y="44">engine_version=quad_step_v1</text>
+      <text class="ts" x="12" y="60">unit_kind=container · depth=0</text>
+      <text class="tm" x="12" y="76">budget=unit_budget(limits.unit)</text>
+    </g>
+    <g class="node t-control" transform="translate(916,286)">
+      <rect width="274" height="98"/>
+      <text class="tt-sm" x="12" y="23">⑧ 初始化根 Unit</text>
+      <text class="tm" x="12" y="44">QuadStore.init_root(uid, goal)</text>
+      <text class="tm" x="12" y="60">nodes/&lt;uid&gt;/unit.json → INIT</text>
+      <text class="ts" x="12" y="76">后续统一交给 Quad runner</text>
+    </g>
+    <path class="edge e-thin" d="M294 335 H320" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M592 335 H618" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M890 335 H916" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1052 384 V400 H168 V412" marker-end="url(#ar)"/>
+
+    <!-- Row C -->
+    <g class="node t-gov" transform="translate(22,414)">
+      <rect width="720" height="94"/>
+      <text class="tt-sm" x="12" y="23">⑨ pause_lower(priority)：新任务到达即抢占更低优先级 topic</text>
+      <text class="ts" x="12" y="44">只标记暂停、不打断正在跑的会话；让位发生在阶段边界</text>
+      <text class="ts" x="12" y="60">journal 保证崩溃后重提能补完抢占、不重复抢占</text>
+      <text class="ts" x="12" y="76">幂等续提不改写 goal / 交付契约 / 预算，只补缺</text>
+    </g>
+    <g class="node t-data" transform="translate(768,414)">
+      <rect width="422" height="94"/>
+      <text class="tt-sm" x="12" y="23">IntakeResult(topic, created, priority, preempted)</text>
+      <text class="ts" x="12" y="44">source=quad_unit；受理进程不调用任何模型</text>
+      <text class="ts" x="12" y="60">优先级只由 origin 推导：human/external=0</text>
+      <text class="ts" x="12" y="76">manager=2 · autonomous=3（P1 未使用）</text>
+    </g>
+    <path class="edge e-thin" d="M742 461 H768" marker-end="url(#ar)"/>
+    <text class="lbl" x="22" y="540">受理结束后，账本已就绪：Topic(phase=received) + 根 Unit(INIT) + workspace + brief；真正推进只发生在 agent-flow 的下一拍。</text>
+  </svg>
+  </div>
+  <div class="callout"><b>文档与代码不一致（已核实）：</b><code>docs/ARCHITECTURE-MAP.md</code> 仍把「复杂度闸」写成 <code>flow/intake.py</code> 的职责；实际代码里复杂度闸已于 2026-11-19 退役（<code>flow/intake.py:371-375</code>），<code>skip_complexity_gate</code> 只保留签名，不再影响路由。</div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/intake.py:336-436（submit）</span>
+        <span class="ref">flow/intake.py:176-333（_submit_container）</span>
+        <span class="ref">flow/intake.py:371-386（复杂度闸退役）</span>
+        <span class="ref">flow/intake.py:393-420（候选锁/水位/旧账）</span>
+        <span class="ref">flow/intake.py:256-333（stamp/root/pause_lower）</span>
+        <span class="ref">limits.py:998-1060（intake_admission）</span>
+        <span class="ref">contracts/topic.py:17-40（优先级只由 origin 推导）</span>
+        <span class="ref">flow/task_brief.py:1-37</span>
+        <span class="ref">store/quad.py:106-116（nodes/&lt;uid&gt;/unit.json）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="loop" data-no="03">
+  <div class="fig-head">
+    <h2>推进器的一拍：<code>run_once()</code> 与 <code>quad_runner.step()</code></h2>
+    <span class="fig-tag">flow/runner.py · flow/quad_runner.py</span>
+  </div>
+  <p class="fig-sub">推进器不是事件驱动，而是 <b>agent-flow 常驻循环每 tick 调一次 <code>runner.run_once()</code></b>：先恢复暂停、应用人工意见，再按真实利用率并行路由多个 Topic；每个 Topic 的一拍由 <code>quad_runner.step()</code> 完成——按就绪队列、容量与致命信号决定这一拍推进哪些 Unit。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 780" role="img" aria-label="推进器一拍流程图">
+    <!-- left column -->
+    <text class="tt-sm" x="22" y="42">flow/runner.py · run_once()：每个 tick</text>
+    <g class="node t-control" transform="translate(22,54)">
+      <rect width="420" height="56"/>
+      <text class="tt-sm" x="12" y="23">① 终态 / Quad topic 的 pending 人工意见</text>
+      <text class="tm" x="12" y="42">apply_pending_human 先落账，再选队</text>
+    </g>
+    <g class="node t-control" transform="translate(22,124)">
+      <rect width="420" height="56"/>
+      <text class="tt-sm" x="12" y="23">② intake.resume_paused(cooldown)</text>
+      <text class="ts" x="12" y="42">按指数冷却恢复被暂停的 topic</text>
+    </g>
+    <g class="node t-control" transform="translate(22,194)">
+      <rect width="420" height="94"/>
+      <text class="tt-sm" x="12" y="23">③ _route_container_phases()（头部路由）</text>
+      <text class="tm" x="12" y="43">open_topics 中 engine_of==quad 的 topic</text>
+      <text class="tm" x="12" y="59">capacity.topic_target(n) 决定本拍并行几路</text>
+      <text class="tm" x="12" y="75">每路线程 → engine_router.step → quad_runner.step</text>
+    </g>
+    <g class="node t-control" transform="translate(22,302)">
+      <rect width="420" height="56"/>
+      <text class="tt-sm" x="12" y="23">④ delivery_dispatch.dispatch_due()</text>
+      <text class="tm" x="12" y="42">+ retry_pending_finalize() 回执重试</text>
+    </g>
+    <g class="node t-control" transform="translate(22,372)">
+      <rect width="420" height="56"/>
+      <text class="tt-sm" x="12" y="23">⑤ 维护钩子：idle_due / 忙时节流</text>
+      <text class="ts" x="12" y="42">有产出立刻再来一轮，空转才睡</text>
+    </g>
+    <path class="edge e-control e-thin" d="M22 400 H8 V82 H20" marker-end="url(#ari)"/>
+    <text class="lbl" x="30" y="443">下一拍（tick）直到 SIGTERM / ~/life/HALTED</text>
+
+    <g class="node t-data" transform="translate(22,448)">
+      <rect width="420" height="150"/>
+      <text class="tt-sm" x="12" y="24">③ 的展开：路由层的真实口径</text>
+      <text class="ts" x="12" y="46">· 非 Quad（engine_of != quad）不路由：账本保留在盘上</text>
+      <text class="ts" x="12" y="62">· 暂停中的 topic 不占并行名额，只做控制面步进</text>
+      <text class="ts" x="12" y="78">  （消费取消队列 / 人工意见），相位不变不算推进</text>
+      <text class="ts" x="12" y="94">· target=0（MemAvailable≤300MB / CPU≥90%）→ 本拍不推</text>
+      <text class="ts" x="12" y="110">· 单 Topic 异常 → 标 PAUSED(paused_by=unit:error)</text>
+      <text class="ts" x="12" y="126">  + 记 pause cycle；CAS 冲突只留痕、不暂停</text>
+    </g>
+
+    <!-- right column -->
+    <text class="tt-sm" x="470" y="42">flow/quad_runner.py · step(topic) 一拍的决策顺序</text>
+    <g class="node t-control" transform="translate(470,54)">
+      <rect width="720" height="42"/>
+      <text class="ts" x="12" y="26">Topic 已终态？ → DONE（仍消费 pending 人工意见，终态不再推进树）</text>
+    </g>
+    <g class="node t-control" transform="translate(470,110)">
+      <rect width="720" height="52"/>
+      <text class="ts" x="12" y="22">控制面消费：cancel_queue · apply_pending_human · QI.advance_pending ·</text>
+      <text class="ts" x="12" y="40">治理队列 QI.apply_pending_governance → _project_topic（投影 Topic 相位）</text>
+    </g>
+    <g class="node t-control" transform="translate(470,176)">
+      <rect width="720" height="42"/>
+      <text class="ts" x="12" y="26">topic.phase == paused → STAY（人工暂停期间只消费控制面，不推进）</text>
+    </g>
+    <g class="node t-fail" transform="translate(470,232)">
+      <rect width="720" height="52"/>
+      <text class="ts" x="12" y="22">QE.recover_pending / QR.recover_pending：升级重开、定向返工续做</text>
+      <text class="ts" x="12" y="40">有未完成 → STAY；定向返工部分提交冲突 → ABORT 升级人工</text>
+    </g>
+    <g class="node t-gate" transform="translate(470,298)">
+      <rect width="720" height="42"/>
+      <text class="ts" x="12" y="26">root 已终态 → DONE；根预算硬闸 _hard_budget_reason → _pause_for_budget → STAY</text>
+    </g>
+    <g class="node t-control" transform="translate(470,354)">
+      <rect width="720" height="52"/>
+      <text class="ts" x="12" y="22">_safe_refresh：校验父/依赖/子存在、等待环检测、算 blocked_by</text>
+      <text class="ts" x="12" y="40">契约级提前发布（exports READY）可提前解锁；图损坏 → 根失败 + ABORT</text>
+    </g>
+    <g class="node t-control" transform="translate(470,420)">
+      <rect width="720" height="52"/>
+      <text class="ts" x="12" y="22">就绪队列 = 前序遍历中 schedule_state==READY 的非终态 Unit</text>
+      <text class="ts" x="12" y="40">→ _ready_priority：下游解锁数 / 关键路径 / 相位 / 深度 / 老化 排序</text>
+    </g>
+    <g class="node t-gate" transform="translate(470,486)">
+      <rect width="720" height="42"/>
+      <text class="ts" x="12" y="26">decision gate 过滤（开关默认关；开时 pending 阻挡派发，不判失败，事件去重）</text>
+    </g>
+    <g class="node t-exec" transform="translate(470,542)">
+      <rect width="720" height="52"/>
+      <text class="ts" x="12" y="22">capacity.wave_target(len(ready)) → 本拍并行上限</text>
+      <text class="ts" x="12" y="40">收敛压力大 → wave_cap 收紧并只保留关键路径 Unit（其余顺延下一拍）</text>
+    </g>
+    <g class="node t-exec" transform="translate(470,608)">
+      <rect width="720" height="52"/>
+      <text class="ts" x="12" y="22">ThreadPoolExecutor 并行 _step_unit()，FIFO 补位（任一完成立刻补下一个）</text>
+      <text class="ts" x="12" y="40">fatal：pause / budget / infra_pause / error_pause → 根级暂停并 STOP 本拍</text>
+    </g>
+    <g class="node t-control" transform="translate(470,674)">
+      <rect width="720" height="42"/>
+      <text class="ts" x="12" y="26">_safe_refresh → _project_topic → 返回 ADVANCE / STAY / DONE / ABORT</text>
+    </g>
+    <path class="edge e-thin" d="M830 96 V110" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 162 V176" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 218 V232" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 284 V298" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 340 V354" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 406 V420" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 472 V486" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 528 V542" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 594 V608" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M830 660 V674" marker-end="url(#ar)"/>
+    <path class="edge e-control e-dash" d="M442 196 H456 V75 H468" marker-end="url(#ari)"/>
+    <text class="lbl" x="470" y="756">每次 step 的相位迁移、判定、波内结果都会追加到 nodes/&lt;unit&gt;/events.jsonl，并发射 obslog 指标；step 内会话同步执行，并行度来自外层线程池与容量槽。</text>
+  </svg>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>并行发生在两层</b><span>Topic 之间：<code>runner</code> 按 <code>capacity.topic_target</code> 开线程；Topic 内：<code>quad_runner</code> 按 <code>wave_target</code> 并行 ready Unit；Unit 内：task 波再并行。</span></div>
+    <div class="kp"><b>CAS 冲突不是故障</b><span>两个司机同时推同一格 → <code>StoreConflictError</code> 只留痕 <code>unit.route.conflict</code>，不暂停；真异常才把 topic 标 <code>paused_by=unit:error</code>。</span></div>
+    <div class="kp"><b>暂停也要能消费控制面</b><span>暂停中的 topic 不占并行名额，但仍被单独步进以消费取消队列与人工意见（<code>control=True</code>）。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/runner.py:285-388（run_once）</span>
+        <span class="ref">flow/runner.py:158-282（_route_container_phases）</span>
+        <span class="ref">flow/quad_runner.py:5278-5555（step）</span>
+        <span class="ref">flow/quad_runner.py:5080-5138（_step_unit）</span>
+        <span class="ref">flow/quad_schedule.py:38-74（_project_topic）</span>
+        <span class="ref">flow/quad_schedule.py:77-182（调度刷新/环检测）</span>
+        <span class="ref">flow/quad_schedule.py:203-271（_ready_priority）</span>
+        <span class="ref">flow/quad_context.py:122-157（根预算硬闸）</span>
+        <span class="ref">runtime/capacity.py:644-667（topic_target / wave_target）</span>
+        <span class="ref">scripts/flow.py:235-320（--loop 主循环）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="machine" data-no="04">
+  <div class="fig-head">
+    <h2>Unit 九态机：<code>ALLOWED_TRANSITIONS</code> 的真实迁移表</h2>
+    <span class="fig-tag">contracts/unit.py:9-62 · _step_unit 分发</span>
+  </div>
+  <p class="fig-sub">每个 Unit（根与子同构）是持久化的 <code>QuadUnit</code>，默认从 INIT 开始。<b>迁移合法性由 <code>ALLOWED_TRANSITIONS</code> 硬约束</b>，<code>_step_unit()</code> 在每次进入时先把 Unit 标成 RUNNING 并打 <code>active_attempt_id</code>，再按当前 phase 调对应 handler；终态是 COMPLETED / FAILED。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 640" role="img" aria-label="Quad Unit 九态迁移图">
+    <!-- nodes -->
+    <g class="node t-control" transform="translate(30,260)">
+      <rect width="100" height="58"/>
+      <text class="tt" x="14" y="25">INIT</text>
+      <text class="ts" x="14" y="43">入口状态</text>
+    </g>
+    <g class="node t-control" transform="translate(172,248)">
+      <rect width="176" height="82"/>
+      <text class="tt-sm" x="13" y="24">MICRO_PLANNING</text>
+      <text class="ts" x="13" y="44">C1 计划 · 检查</text>
+      <text class="tm" x="13" y="60">planner → phase1_plan.json</text>
+    </g>
+    <g class="node t-control" transform="translate(420,100)">
+      <rect width="170" height="78"/>
+      <text class="tt-sm" x="13" y="26">EXPLORING</text>
+      <text class="ts" x="13" y="46">C2 前期探索</text>
+      <text class="ts" x="13" y="62">有 explorer 任务才调 checker</text>
+    </g>
+    <g class="node t-control" transform="translate(420,360)">
+      <rect width="170" height="86"/>
+      <text class="tt-sm" x="13" y="24">EXECUTING</text>
+      <text class="ts" x="13" y="44">E1 执行 / 反向整合</text>
+      <text class="ts" x="13" y="60">direct 也走这里</text>
+    </g>
+    <g class="node t-control" transform="translate(660,100)">
+      <rect width="170" height="78"/>
+      <text class="tt-sm" x="13" y="26">AGGREGATING</text>
+      <text class="ts" x="13" y="46">C3 汇总 · 检查</text>
+      <text class="ts" x="13" y="62">assembler → report.md</text>
+    </g>
+    <g class="node t-control" transform="translate(850,248)">
+      <rect width="180" height="82"/>
+      <text class="tt-sm" x="13" y="24">MACRO_PLANNING</text>
+      <text class="ts" x="13" y="44">C4 决策：拆/执行/收尾</text>
+      <text class="ts" x="13" y="60">已执行完 → 收尾或 F1</text>
+    </g>
+    <g class="node t-control" transform="translate(645,380)">
+      <rect width="196" height="78"/>
+      <text class="tt-sm" x="13" y="26">WAITING_CHILDREN</text>
+      <text class="ts" x="13" y="46">等子 Unit 全部终态</text>
+      <text class="ts" x="13" y="62">→ 收子交付、反向整合</text>
+    </g>
+    <g class="node t-exec" transform="translate(1060,140)">
+      <rect width="130" height="70"/>
+      <text class="tt-sm" x="13" y="24">COMPLETED</text>
+      <text class="ts" x="13" y="44">根终态 → closed</text>
+      <text class="ts" x="13" y="58">succeeded</text>
+    </g>
+    <g class="node t-fail" transform="translate(30,520)">
+      <rect width="806" height="58"/>
+      <text class="tt-sm" x="16" y="23">FAILED（终态）</text>
+      <text class="ts" x="152" y="23">失败即事实：不伪造交付；原因写 failure_reason，可经受控升级重开</text>
+      <text class="ts" x="16" y="43">触发面：检查轮次耗尽 exhausted · 拆分契约失败 · 子创建失败 · 依赖退役/失败 · 调度图损坏 · 人工终止</text>
+    </g>
+
+    <!-- edges -->
+    <path class="edge e-thin" d="M130 289 H168" marker-end="url(#ar)"/>
+    <path class="edge" d="M300 248 C326 172 376 139 416 139" marker-end="url(#ar)"/>
+    <text class="lbl" x="312" y="176">standard / full（默认）</text>
+    <path class="edge e-amber" d="M300 330 C332 392 380 403 416 403" marker-end="url(#ara)"/>
+    <text class="lbl lbl-a" x="30" y="228">direct：单会话快车道（需 verify_commands）</text>
+    <path class="edge e-thin" d="M590 139 H656" marker-end="url(#ar)"/>
+    <text class="lbl" x="590" y="128">C2 通过</text>
+    <path class="edge" d="M470 360 V316 H700 V182" marker-end="url(#ar)"/>
+    <text class="lbl" x="482" y="304">E1 通过（直通）</text>
+    <path class="edge" d="M830 139 H890 V244" marker-end="url(#ar)"/>
+    <text class="lbl" x="898" y="200">C3 通过</text>
+    <path class="edge" d="M890 330 V352 H743 V376" marker-end="url(#ar)"/>
+    <text class="lbl" x="900" y="360">继续拆（C4 subdivide）</text>
+    <path class="edge" d="M850 330 V480 H520 V450" marker-end="url(#ar)"/>
+    <text class="lbl" x="660" y="498">叶子 → 转执行</text>
+    <path class="edge e-teal" d="M1030 280 H1048 V175 H1058" marker-end="url(#art)"/>
+    <text class="lbl lbl-t" x="1042" y="120" text-anchor="end">收尾（根先过 F1）</text>
+    <path class="edge e-thin" d="M645 419 H594" marker-end="url(#ar)"/>
+    <text class="lbl" x="640" y="474" text-anchor="end">子交付后反向整合</text>
+    <path class="edge e-teal e-thin" d="M590 396 H641" marker-end="url(#art)"/>
+    <text class="lbl lbl-t" x="616" y="388" text-anchor="middle">委派</text>
+
+    <!-- failure bus -->
+    <path class="edge e-crimson e-dash" d="M80 318 V516" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-dash" d="M260 330 V516" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-dash" d="M420 139 H396 V516" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-dash" d="M480 446 V516" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-dash" d="M830 120 H842 V516" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-dash" d="M700 458 V516" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-dash" d="M940 330 V516" marker-end="url(#arc)"/>
+
+    <text class="lbl" x="30" y="602">实线 = ALLOWED_TRANSITIONS 允许的迁移；EXECUTING ⇢ WAITING_CHILDREN = lead executor 的 DELEGATION_JSON 动态委派（≤6 子/波、≤3 波）。</text>
+    <text class="lbl" x="30" y="620">红色虚线 = 失败面：每个非终态在迁移表里都允许直达 FAILED；C4 被否/拆分契约不合法只退回家重规划，不直接失败。</text>
+  </svg>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>九态只有九个</b><span><code>INIT · MICRO_PLANNING · EXPLORING · EXECUTING · AGGREGATING · MACRO_PLANNING · WAITING_CHILDREN · COMPLETED · FAILED</code>，枚举域在 <code>QuadUnit.from_dict</code> 入口校验，坏数据直接拒绝。</span></div>
+    <div class="kp"><b>direct 是唯一快车道</b><span>C1 通过后 <code>normalize_execution_mode</code> 判定为 direct 时 <code>MICRO_PLANNING → EXECUTING</code>；C2/C3/E1 模型审查被跳过，只保留客观验收；rubric-only 自动升回 standard。</span></div>
+    <div class="kp"><b>回环是可预期的</b><span><code>EXECUTING → AGGREGATING → MACRO_PLANNING</code> 在叶子执行完成后回归；<code>WAITING_CHILDREN → EXECUTING（REVERSE）</code> 让父级整合子交付后再走一遍汇总与 C4。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">contracts/unit.py:9-62（枚举与迁移表）</span>
+        <span class="ref">contracts/unit.py:112-192（from_dict / can_transition）</span>
+        <span class="ref">flow/quad_runner.py:5080-5138（_step_unit 分发）</span>
+        <span class="ref">flow/quad_runner.py:1944-1964（C1→direct/EXPLORING）</span>
+        <span class="ref">flow/quad_runner.py:4209-4236（C4→EXECUTING/COMPLETED）</span>
+        <span class="ref">flow/quad_runner.py:5055-5077（WAITING→EXECUTING）</span>
+        <span class="ref">flow/quad_delegation.py:19-20（6 子/波、3 波）</span>
+        <span class="ref">flow/unit_tasks.py:199-224（execution_mode 归一）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="phases" data-no="05">
+  <div class="fig-head">
+    <h2>一个 Unit 内部：六个相位分别真实做什么</h2>
+    <span class="fig-tag">quad_runner.py：_micro_planning / _explore_or_execute / _aggregating / _macro_planning / _waiting_children / _final_review</span>
+  </div>
+  <p class="fig-sub">这六张卡片对应 <code>_step_unit()</code> 的 phase → handler 分发表。<b>每个检查关都走同一个 <code>_check()</code></b>：控制面派发独立 checker、排除生产者家族、记录轮次；打回先写 feedback 再记轮次；轮次达到 <code>limits.unit.max_repair</code>（默认 3）触发 <code>QE.exhausted</code> 升级。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 860" role="img" aria-label="Quad 各相位详细流程图">
+    <text class="lbl" x="22" y="36">卡片 = 对应相位 handler 的真实动作；卡片上沿是相位名与检查闸（gate）。</text>
+
+    <!-- C1 -->
+    <g transform="translate(22,64)">
+      <rect x="0" y="0" width="376" height="290" rx="14" fill="#fffdf7" stroke="#d8ceb9" stroke-width="1.3"/>
+      <rect x="0" y="0" width="376" height="40" rx="10" fill="#e3e8fa"/>
+      <rect x="0" y="30" width="376" height="10" rx="0" fill="#e3e8fa"/>
+      <text class="hd" x="14" y="26">MICRO_PLANNING</text>
+      <text class="hdr" x="362" y="26" text-anchor="end">C1 · gate=plan</text>
+      <line x1="0" y1="40" x2="376" y2="40" stroke="#e3dccb"/>
+      <text class="bd" x="14" y="64">• planner 会话 → phase1_plan.json（tasks DAG）</text>
+      <text class="bd" x="14" y="86">• 结构校验 QD.micro_problems + DAG 确定性检查</text>
+      <text class="bd" x="14" y="108">• 无结构问题才派独立 checker：_check(C1, plan)</text>
+      <text class="bd" x="14" y="130">• 阈值 0.5；单模型家族降级 → 0.75 并记事件</text>
+      <text class="bd" x="14" y="152">• 打回：写 feedback、rounds[C1]++、重规划</text>
+      <text class="bd" x="14" y="174">  轮次 ≥ max_check_rounds(3) → exhausted → FAILED</text>
+      <text class="bd" x="14" y="196">• 通过 → 定 execution_mode 与并行度</text>
+      <text class="bd" x="14" y="218">  direct → EXECUTING；standard/full → EXPLORING</text>
+      <text class="lbl" x="14" y="258">输入：任务书 brief · 工作区索引 · 证据包 · 兄弟 spec</text>
+    </g>
+    <!-- C2 -->
+    <g transform="translate(422,64)">
+      <rect x="0" y="0" width="376" height="290" rx="14" fill="#fffdf7" stroke="#d8ceb9" stroke-width="1.3"/>
+      <rect x="0" y="0" width="376" height="40" rx="10" fill="#e3e8fa"/>
+      <rect x="0" y="30" width="376" height="10" rx="0" fill="#e3e8fa"/>
+      <text class="hd" x="14" y="26">EXPLORING</text>
+      <text class="hdr" x="362" y="26" text-anchor="end">C2 · gate=discovery</text>
+      <line x1="0" y1="40" x2="376" y2="40" stroke="#e3dccb"/>
+      <text class="bd" x="14" y="64">• 按 ready_wave 并发 explorer 任务（无依赖默认并行）</text>
+      <text class="bd" x="14" y="86">• 每 task：会话 → 产出 → 证据；写 phase2_deliverable.md</text>
+      <text class="bd" x="14" y="108">• 无 explorer 任务 → 不开 checker，直接进 AGGREGATING</text>
+      <text class="bd" x="14" y="130">• _check(C2, discovery)：独立 checker，排除生产家族</text>
+      <text class="bd" x="14" y="152">• 失败：_maybe_reject_child 或返工 explorer 任务</text>
+      <text class="bd" x="14" y="174">  rounds[C2]++；≥3 → exhausted</text>
+      <text class="bd" x="14" y="196">• 通过 → AGGREGATING</text>
+      <text class="lbl" x="14" y="258">C2 只判前期探索；执行阶段的关是 E1，两者不再复用</text>
+    </g>
+    <!-- C3 -->
+    <g transform="translate(822,64)">
+      <rect x="0" y="0" width="376" height="290" rx="14" fill="#fffdf7" stroke="#d8ceb9" stroke-width="1.3"/>
+      <rect x="0" y="0" width="376" height="40" rx="10" fill="#f5e8cc"/>
+      <rect x="0" y="30" width="376" height="10" rx="0" fill="#f5e8cc"/>
+      <text class="hd" x="14" y="26">AGGREGATING</text>
+      <text class="hdr" x="362" y="26" text-anchor="end">C3 · gate=assembly</text>
+      <line x1="0" y1="40" x2="376" y2="40" stroke="#e3dccb"/>
+      <text class="bd" x="14" y="64">• 从共享工作区收 manifest：write_set + 真实 changed_files</text>
+      <text class="bd" x="14" y="86">• evidence.json：scope / manifest / task_runs / phase2</text>
+      <text class="bd" x="14" y="108">• assembler 会话写 report.md → handoff.json</text>
+      <text class="bd" x="14" y="130">• 三分区：private / forward_out / reverse_out</text>
+      <text class="bd" x="14" y="152">• direct：跳过 assembler 与 C3 审查</text>
+      <text class="bd" x="14" y="174">• standard 单 task 且客观验收过 → 跳过 C3 模型审查</text>
+      <text class="bd" x="14" y="196">• 其余走 _check(C3, assembly) → 通过 → MACRO_PLANNING</text>
+      <text class="bd" x="14" y="218">• 打回：_reject / reject_child → 重汇总</text>
+      <text class="lbl" x="14" y="258">manifest 逐文件 sha256；报告四节：结论 / 交付物 / 验证 / 限制</text>
+    </g>
+
+    <!-- C4 -->
+    <g transform="translate(22,410)">
+      <rect x="0" y="0" width="376" height="300" rx="14" fill="#fffdf7" stroke="#d8ceb9" stroke-width="1.3"/>
+      <rect x="0" y="0" width="376" height="40" rx="10" fill="#e3e8fa"/>
+      <rect x="0" y="30" width="376" height="10" rx="0" fill="#e3e8fa"/>
+      <text class="hd" x="14" y="26">MACRO_PLANNING</text>
+      <text class="hdr" x="362" y="26" text-anchor="end">C4 · gate=macro</text>
+      <line x1="0" y1="40" x2="376" y2="40" stroke="#e3dccb"/>
+      <text class="bd" x="14" y="64">• planner 读 report + evidence，输出决策：</text>
+      <text class="bd" x="14" y="86">  subdivide / execute（叶子）/ complete（收尾）</text>
+      <text class="bd" x="14" y="108">• subdivide 且未用过拆分：</text>
+      <text class="bd" x="14" y="130">  _split_children_problem 确定性校验 → _check(C4, macro)</text>
+      <text class="bd" x="14" y="152">  → create_children（依赖 / 预算 / 深度校验）</text>
+      <text class="bd" x="14" y="174">  → quad_contracts.finalize_contracts → WAITING_CHILDREN</text>
+      <text class="bd" x="14" y="196">• 不拆：有 unknowns/PLAN_CHANGE 才 replan → EXECUTING</text>
+      <text class="bd" x="14" y="218">• 已执行完（mode=EXECUTING）→ 根走 F1；非根 complete</text>
+      <text class="lbl" x="14" y="268">C4 打回若否的是「怎么拆」→ 留在本相位重规划；否则返工 executor</text>
+    </g>
+    <!-- EXEC -->
+    <g transform="translate(422,410)">
+      <rect x="0" y="0" width="376" height="300" rx="14" fill="#fffdf7" stroke="#d8ceb9" stroke-width="1.3"/>
+      <rect x="0" y="0" width="376" height="40" rx="10" fill="#d6eee8"/>
+      <rect x="0" y="30" width="376" height="10" rx="0" fill="#d6eee8"/>
+      <text class="hd" x="14" y="26">EXECUTING</text>
+      <text class="hdr" x="362" y="26" text-anchor="end">E1 · gate=execute</text>
+      <line x1="0" y1="40" x2="376" y2="40" stroke="#e3dccb"/>
+      <text class="bd" x="14" y="64">• ready_wave 并发 executor 任务</text>
+      <text class="bd" x="14" y="86">• 每 task：隔离 worktree → 会话 → verify_commands</text>
+      <text class="bd" x="14" y="108">  → commit → 合并 → 主线复验（失败回滚）</text>
+      <text class="bd" x="14" y="130">• 检查 DELEGATION_JSON：动态子 Unit ≤6/波、≤3 波</text>
+      <text class="bd" x="14" y="152">  → wait_for_children → WAITING_CHILDREN（REVERSE）</text>
+      <text class="bd" x="14" y="174">• direct：跳过 E1 模型审查，只留客观验收</text>
+      <text class="bd" x="14" y="196">• 客观验收失败 → 强制 reject（模型无权豁免）</text>
+      <text class="bd" x="14" y="218">• 通过 → AGGREGATING → C4</text>
+      <text class="lbl" x="14" y="268">合并冲突交 assembler 会话解决；验红改动留在隔离分支，不污染主线</text>
+    </g>
+    <!-- WAIT -->
+    <g transform="translate(822,410)">
+      <rect x="0" y="0" width="376" height="300" rx="14" fill="#fffdf7" stroke="#d8ceb9" stroke-width="1.3"/>
+      <rect x="0" y="0" width="376" height="40" rx="10" fill="#e3e8fa"/>
+      <rect x="0" y="30" width="376" height="10" rx="0" fill="#e3e8fa"/>
+      <text class="hd" x="14" y="26">WAITING_CHILDREN</text>
+      <text class="hdr" x="362" y="26" text-anchor="end">收口 · 无模型检查</text>
+      <line x1="0" y1="40" x2="376" y2="40" stroke="#e3dccb"/>
+      <text class="bd" x="14" y="64">• 子未全终态 → STAY（失败兄弟隔离，健康分支继续）</text>
+      <text class="bd" x="14" y="86">• 失败叶子提升再拆（每父级 ≤2 次）→ STAY</text>
+      <text class="bd" x="14" y="108">• 全终态：收子报告/证据；写 child_deliverables.json</text>
+      <text class="bd" x="14" y="130">• 有失败 → partial_delivery.json（须显式 disposition）</text>
+      <text class="bd" x="14" y="152">  degraded / pruned / replaced_by；不自动降级</text>
+      <text class="bd" x="14" y="174">• _ensure_reverse_plan：按真实子产出补父级整合 executor</text>
+      <text class="bd" x="14" y="196">• → EXECUTING（REVERSE）→ 再 AGGREGATING → C4</text>
+      <text class="bd" x="14" y="218">• 根 Unit 收尾时在 C4 处进入唯一一次 F1 终审</text>
+      <text class="lbl" x="14" y="268">子交付摘要进父级上下文；完整报告留在子节点 phase3_aggregated/</text>
+    </g>
+
+    <!-- F1 box -->
+    <g transform="translate(822,744)">
+      <rect x="0" y="0" width="376" height="84" rx="12" fill="#faf0da" stroke="#a46308" stroke-width="1.4"/>
+      <text class="hd" x="14" y="23">F1 终审（仅根 Unit）</text>
+      <text class="hdr" x="362" y="23" text-anchor="end">F1 · gate=final</text>
+      <text class="bd" x="14" y="44">• 触发：根在 C4 且 mode=EXECUTING（详见 06）</text>
+      <text class="bd" x="14" y="60">• final_verify → scorecard → 独立终审</text>
+      <text class="bd" x="14" y="76">• 通过 → complete_unit → COMPLETED → closed</text>
+    </g>
+
+    <!-- arrows -->
+    <path class="edge" d="M398 209 H420" marker-end="url(#ar)"/>
+    <path class="edge" d="M798 209 H820" marker-end="url(#ar)"/>
+    <path class="edge" d="M1010 354 V390 H210 V408" marker-end="url(#ar)"/>
+    <text class="lbl" x="940" y="382">C3 通过</text>
+    <path class="edge" d="M398 560 H420" marker-end="url(#ar)"/>
+    <path class="edge" d="M798 560 H820" marker-end="url(#ar)"/>
+    <path class="edge e-teal" d="M960 710 V726 H700 V714" marker-end="url(#art)"/>
+    <text class="lbl lbl-t" x="830" y="722" text-anchor="middle">反向整合</text>
+    <path class="edge e-amber e-dash" d="M380 354 V372 H600 V408" marker-end="url(#ara)"/>
+    <text class="lbl lbl-a" x="388" y="366">direct 快车道（跳过 C2/C3）</text>
+    <path class="edge e-amber" d="M360 710 V736 H960 V742" marker-end="url(#ara)"/>
+    <text class="lbl lbl-a" x="500" y="730">根：所有子完成，C4 收尾</text>
+
+    <text class="lbl" x="22" y="746">各阶段共用同一套检查底座（quad_runner._check）：</text>
+    <text class="lbl" x="22" y="763">· 控制面派发 agents/checker.py，独立 checker 排除生产者家族</text>
+    <text class="lbl" x="22" y="780">· standard/full 强制独立盲审；单模型家族 → 降级并抬阈值到 0.75</text>
+    <text class="lbl" x="22" y="797">· infra（没跑成）不烧轮次，返回 STAY；打回写 feedback + rounds[gate]++</text>
+    <text class="lbl" x="22" y="814">· 轮次 ≥ max_check_rounds = limits.unit.max_repair = 3 → QE.exhausted</text>
+    <text class="lbl" x="22" y="831">· 父级检查可把缺陷定位到子 Unit → 严格逐层打回（见 07）</text>
+  </svg>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/quad_runner.py:1760-1964（_micro_planning / C1）</span>
+        <span class="ref">flow/quad_runner.py:2852-3208（_explore_or_execute / C2 / E1）</span>
+        <span class="ref">flow/quad_runner.py:3300-3530（_aggregating / C3）</span>
+        <span class="ref">flow/quad_runner.py:3955-4236（_macro_planning / C4）</span>
+        <span class="ref">flow/quad_runner.py:4861-5077（_waiting_children）</span>
+        <span class="ref">flow/quad_runner.py:1201-1427（_check 阈值与降级）</span>
+        <span class="ref">flow/quad_runner.py:1430-1500（_reject / exhausted）</span>
+        <span class="ref">flow/quad_context.py:260-269（max_check_rounds）</span>
+        <span class="ref">flow/unit_tasks.py:349-389（ready_wave）</span>
+        <span class="ref">flow/promotion.py:277-292（每父级 ≤2 次提升）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="final" data-no="06">
+  <div class="fig-head">
+    <h2>F1 终审与交付收口：唯一放行点</h2>
+    <span class="fig-tag">_final_review · final_verify · delivery_standard · delivery_dispatch</span>
+  </div>
+  <p class="fig-sub">F1 <b>只在根 Unit 收尾时调用一次</b>。放行前控制面先做两件确定性的事：<code>final_verify</code> 在干净快照中重跑全树验收与私有 holdout，<code>delivery_standard</code> 算评分卡；评分卡有失败项时不烧模型直接拒绝，通过后才派独立终审（大树或降级交付走双裁判 panel）。通过即根 COMPLETED，同拍关单并收口。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 720" role="img" aria-label="F1 终审与交付流程图">
+    <g class="node t-control" transform="translate(30,30)">
+      <rect width="760" height="54"/>
+      <text class="tt-sm" x="14" y="23">触发点：根 Unit 在 MACRO_PLANNING 且 mode == EXECUTING</text>
+      <text class="ts" x="14" y="42">全项目唯一一次 F1 —— 仅当 fresh.unit_id == root_id 才调用 _final_review</text>
+    </g>
+    <g class="node t-gate" transform="translate(30,104)">
+      <rect width="760" height="68"/>
+      <text class="tt-sm" x="14" y="22">① final_verify.run_final_verify（控制面确定性执行，不烧模型）</text>
+      <text class="ts" x="14" y="41">干净快照：git worktree detach HEAD + 各 Unit 聚合产物；跑全树 verify_commands + holdout</text>
+      <text class="ts" x="14" y="57">超时 → censored（不标 pass）；环境失败 → env_failure（不冒充产物失败）</text>
+    </g>
+    <g class="node t-gate" transform="translate(30,190)">
+      <rect width="760" height="54"/>
+      <text class="tt-sm" x="14" y="23">② delivery_standard.evaluate → scorecard.json</text>
+      <text class="tm" x="14" y="42">brief · report · report_sections · evidence · verification · final_verify · …</text>
+    </g>
+    <g class="node t-fail" transform="translate(30,262)">
+      <rect width="760" height="52"/>
+      <text class="tt-sm" x="14" y="22">③ scorecard.failures 非空？</text>
+      <text class="ts" x="14" y="41">是 → 确定性 reject（不调模型）：issues 带 where / what / fix，按归属定向返工</text>
+    </g>
+    <g class="node t-fail" transform="translate(30,332)">
+      <rect width="760" height="44"/>
+      <text class="ts" x="14" y="27">final_verify.env_failure（且无产物失败 / 未 censor）？ → STAY（infra，不烧 F1 轮次）</text>
+    </g>
+    <g class="node t-gate" transform="translate(30,394)">
+      <rect width="760" height="68"/>
+      <text class="tt-sm" x="14" y="22">④ 终审判定：_panel_needed ?</text>
+      <text class="ts" x="14" y="41">units ≥ 12 或 changed_files ≥ 20 或 degraded → final_review.run(panel=True) 双独立家族</text>
+      <text class="ts" x="14" y="57">否则 _check("F1", "final", require_independent=True)：单独立裁判，排除全树生产者家族</text>
+    </g>
+    <g class="node t-gate" transform="translate(30,480)">
+      <rect width="760" height="44"/>
+      <text class="ts" x="14" y="27">⑤ passed 且 scorecard.applicable ？ （判不了 ≠ 通过：scorecard 不可用堵死 pass 通道）</text>
+    </g>
+    <g class="node t-exec" transform="translate(30,542)">
+      <rect width="760" height="56"/>
+      <text class="tt-sm" x="14" y="24">通过 → _settle_human(clear) → complete_unit → COMPLETED</text>
+      <text class="ts" x="14" y="44">→ _project_topic：Topic closed / succeeded → finalize_topic（同一拍）</text>
+    </g>
+    <g class="node t-fail" transform="translate(30,616)">
+      <rect width="760" height="68"/>
+      <text class="tt-sm" x="14" y="22">失败 → 定向返工 / 打回 / 轮次耗尽</text>
+      <text class="ts" x="14" y="41">target_from_verdict：唯一 target → quad_rework.reject_child 打回直接子（深层逐层传导）</text>
+      <text class="ts" x="14" y="57">无 target / 打回失败 → 根 task 返工、rounds[F1]++；F1 轮次 ≥ 3 → 根 FAILED</text>
+    </g>
+
+    <path class="edge e-thin" d="M410 84 V102" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M410 172 V188" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M410 244 V260" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M410 314 V330" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M410 376 V392" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M410 462 V478" marker-end="url(#ar)"/>
+    <path class="edge e-teal" d="M410 524 V540" marker-end="url(#art)"/>
+    <text class="lbl lbl-t" x="418" y="536">是（通过）</text>
+    <path class="edge e-crimson" d="M790 288 H806 V650 H792" marker-end="url(#arc)"/>
+    <path class="edge e-crimson" d="M790 502 H806" marker-end="url(#arc)"/>
+    <text class="lbl lbl-c" x="796" y="282">是</text>
+    <text class="lbl lbl-c" x="796" y="496">否</text>
+
+    <!-- right panel -->
+    <rect class="panel" x="820" y="30" width="370" height="650" rx="14"/>
+    <text class="tt-sm" x="836" y="54">终审通过后，同一拍完成的交付收口</text>
+    <g class="node t-control" transform="translate(836,68)">
+      <rect width="338" height="52"/>
+      <text class="tm" x="12" y="22">delivery_dispatch.finalize_topic()</text>
+      <text class="ts" x="12" y="40">_finalize_topic_locked：幂等 + 锁</text>
+    </g>
+    <g class="node t-data" transform="translate(836,136)">
+      <rect width="338" height="62"/>
+      <text class="tm" x="12" y="22">deliverables.collect(store, topic)</text>
+      <text class="ts" x="12" y="40">从 workspace + 各 Unit manifest 收产物</text>
+      <text class="ts" x="12" y="54">幂等重写 ~/deliverables/&lt;topic&gt;/</text>
+    </g>
+    <g class="node t-data" transform="translate(836,214)">
+      <rect width="338" height="124"/>
+      <text class="tt-sm" x="12" y="23">交付包 ~/deliverables/&lt;topic&gt;/</text>
+      <text class="tm" x="12" y="45">README.md · report.md · BRIEF.md</text>
+      <text class="tm" x="12" y="61">RESULT.md · scorecard.json</text>
+      <text class="tm" x="12" y="77">manifest.json（bytes + sha256）</text>
+      <text class="tm" x="12" y="93">files/&lt;rel&gt; 副本（O_EXCL 原子写）</text>
+      <text class="ts" x="12" y="111">单文件上限 10MB；符号链接/硬链接拒收</text>
+    </g>
+    <g class="node t-data" transform="translate(836,354)">
+      <rect width="338" height="52"/>
+      <text class="tm" x="12" y="22">~/deliverables/INDEX.md · index.json</text>
+      <text class="ts" x="12" y="40">按关闭时间倒序的全局索引</text>
+    </g>
+    <g class="node t-control" transform="translate(836,422)">
+      <rect width="338" height="94"/>
+      <text class="tm" x="12" y="23">外部来源 → store/delivery_outbox.py</text>
+      <text class="ts" x="12" y="43">delivery_id = hash(topic|request_id|outcome)</text>
+      <text class="ts" x="12" y="59">幂等 · 退避重试 · 确认 · 坏行隔离</text>
+      <text class="ts" x="12" y="75">dispatch_one 立即投递，失败留在队列</text>
+    </g>
+    <g class="node t-control" transform="translate(836,532)">
+      <rect width="338" height="62"/>
+      <text class="tt-sm" x="12" y="23">reply_to 原会话取回</text>
+      <text class="tm" x="12" y="42">outcome · completeness · summary</text>
+      <text class="tm" x="12" y="56">artifacts · verify · delivery_dir</text>
+    </g>
+    <g class="node t-fail dash" transform="translate(836,610)">
+      <rect width="338" height="50"/>
+      <text class="ts" x="12" y="21">collect 失败 → 写 pending 标记并上抛</text>
+      <text class="tm" x="12" y="38">runner 下一拍 retry_pending_finalize() 重试</text>
+    </g>
+    <path class="edge e-thin" d="M1005 120 V134" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1005 198 V212" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1005 338 V352" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1005 406 V420" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1005 516 V530" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1005 594 V608" marker-end="url(#ar)"/>
+    <path class="edge e-amber e-dash" d="M836 167 H824 V635 H834" marker-end="url(#ara)"/>
+  </svg>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>判不了不等于通过</b><span>评分卡 <code>applicable=false</code> 时，checker 的 pass 也会被改写成 reject（<code>quad_runner.py:4579-4595</code>），必须补齐聚合证据与任务书重跑。</span></div>
+    <div class="kp"><b>env_failure 与产物失败分开</b><span>判据环境跑不起来（rc=127 / 沙箱不可用）按 infra 返回 STAY，不烧 F1 轮次；产物失败才走定向返工。</span></div>
+    <div class="kp"><b>holdout 原文隔离</b><span>私有判据存 <code>holdout.json</code>；F1 材料与返工 issues 只报计数 / sha / 成败，防止判据经返工反馈泄漏给 executor。</span></div>
+    <div class="kp"><b>收口失败不回滚关单</b><span>collect 失败会写 pending 标记并抛出，由 runner 对账重试；交付关闭本身不被阻塞，但不会拿旧 manifest 冒充本次交付。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/quad_runner.py:4379-4601（_final_review 主流程）</span>
+        <span class="ref">flow/quad_runner.py:4242-4258（panel 触发阈值）</span>
+        <span class="ref">flow/quad_runner.py:4220-4236（仅根调用 + complete_unit）</span>
+        <span class="ref">flow/final_verify.py:1-24, 39, 398-403</span>
+        <span class="ref">flow/delivery_standard.py:129-248</span>
+        <span class="ref">flow/quad_schedule.py:52-74（closed → finalize_topic）</span>
+        <span class="ref">flow/delivery_dispatch.py:317-338, 365-490</span>
+        <span class="ref">flow/deliverables.py:1-45, 276-366</span>
+        <span class="ref">store/delivery_outbox.py:1-24, 258-260</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="governance" data-no="07">
+  <div class="fig-head">
+    <h2>失败、返工、逐层打回与树外治理</h2>
+    <span class="fig-tag">quad_escalation · quad_rework · quad_governance · quad_intervention</span>
+  </div>
+  <p class="fig-sub">失败分三层处理：<b>本层检查打回</b>（feedback + 轮次）、<b>父级缺陷定位到子 Unit</b>（<code>reject_child</code> 严格逐层打回）、<b>树外治理</b>（Topic Manager 在安全点执行干预队列）。人工意见与取消请求走同一条阶段边界落账通道；<code>~/life/HALTED</code> 是全局急停旗。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 700" role="img" aria-label="失败、打回与治理流程图">
+    <rect class="lane" x="8" y="12" width="1204" height="228" rx="18"/>
+    <text class="band-title" x="24" y="36">A · 本层检查失败、轮次与升级</text>
+    <g class="node t-fail" transform="translate(22,56)">
+      <rect width="260" height="78"/>
+      <text class="tt-sm" x="12" y="24">检查打回 _reject()</text>
+      <text class="ts" x="12" y="44">写 feedback 到节点目录</text>
+      <text class="ts" x="12" y="60">rounds[gate]++（infra 不记轮）</text>
+    </g>
+    <g class="node t-gate" transform="translate(306,56)">
+      <rect width="250" height="78"/>
+      <text class="tt-sm" x="12" y="24">rounds &lt; max_check_rounds(3) ?</text>
+      <text class="ts" x="12" y="44">是 → 带反馈重规划 / 返工任务</text>
+      <text class="ts" x="12" y="60">否 → QE.exhausted() 升级</text>
+    </g>
+    <g class="node t-gov" transform="translate(580,56)">
+      <rect width="246" height="78"/>
+      <text class="tt-sm" x="12" y="24">升级与受控重开</text>
+      <text class="tm" x="12" y="44">QE.fail / QE.resolve(reopen)</text>
+      <text class="ts" x="12" y="60">每条升级独立落盘，可恢复</text>
+    </g>
+    <g class="node t-fail" transform="translate(850,56)">
+      <rect width="330" height="78"/>
+      <text class="tt-sm" x="12" y="24">基础设施与暂停（不烧轮次）</text>
+      <text class="ts" x="12" y="44">QuadInfra 连续 3 次 → infra_pause</text>
+      <text class="ts" x="12" y="60">步骤异常连发 → error_pause；超预算 → pause budget</text>
+    </g>
+    <path class="edge e-crimson e-thin" d="M282 95 H304" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-thin" d="M556 95 H578" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-thin" d="M826 95 H848" marker-end="url(#arc)"/>
+
+    <rect class="lane" x="8" y="256" width="1204" height="204" rx="18"/>
+    <text class="band-title" x="24" y="280">B · 逐层打回：reject_child 只打直接子节点</text>
+    <g class="node t-fail" transform="translate(22,300)">
+      <rect width="270" height="92"/>
+      <text class="tt-sm" x="12" y="24">父级检查把缺陷定位到子 Unit</text>
+      <text class="ts" x="12" y="44">C2 / E1 / C3 / C4 / F1 的 verdict</text>
+      <text class="ts" x="12" y="60">带 target_unit → _maybe_reject_child</text>
+    </g>
+    <g class="node t-fail" transform="translate(314,300)">
+      <rect width="270" height="92"/>
+      <text class="tt-sm" x="12" y="24">RejectTicket</text>
+      <text class="ts" x="12" y="44">直接子节点 + defects + failure_logs</text>
+      <text class="ts" x="12" y="60">error_fingerprint（内容指纹）</text>
+    </g>
+    <g class="node t-fail" transform="translate(606,300)">
+      <rect width="270" height="92"/>
+      <text class="tt-sm" x="12" y="24">quad_rework.reject_child</text>
+      <text class="ts" x="12" y="44">只打直接子；深层目标逐层传导</text>
+      <text class="ts" x="12" y="60">journal + epoch/rev CAS；兄弟保留</text>
+    </g>
+    <g class="node t-gov" transform="translate(898,300)">
+      <rect width="282" height="92"/>
+      <text class="tt-sm" x="12" y="24">触顶 → 软挂起 + 通知治理</text>
+      <text class="ts" x="12" y="44">同指纹连续 2 次 / 单边 ≥ 3 次</text>
+      <text class="ts" x="12" y="60">暂停分支，不直接判整棵树死刑</text>
+    </g>
+    <path class="edge e-crimson e-thin" d="M292 346 H312" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-thin" d="M584 346 H604" marker-end="url(#arc)"/>
+    <path class="edge e-crimson e-thin" d="M876 346 H896" marker-end="url(#arc)"/>
+
+    <rect class="lane" x="8" y="476" width="1204" height="212" rx="18"/>
+    <text class="band-title" x="24" y="500">C · 树外治理与人工介入（安全点生效）</text>
+    <g class="node t-gov" transform="translate(22,518)">
+      <rect width="260" height="146"/>
+      <text class="tt-sm" x="12" y="24">治理请求 request_review</text>
+      <text class="ts" x="12" y="46">kind：escalation ｜</text>
+      <text class="tm" x="12" y="62">contract_stalemate ｜ reject_limit</text>
+      <text class="ts" x="12" y="82">budget_circuit_open →</text>
+      <text class="ts" x="12" y="98">只允许收尾决策</text>
+      <text class="ts" x="12" y="120">无解或全局熔断才 escalate_human</text>
+    </g>
+    <g class="node t-gov" transform="translate(314,518)">
+      <rect width="420" height="146"/>
+      <text class="tt-sm" x="12" y="24">Topic Manager 干预队列（quad_governance）</text>
+      <text class="tm" x="12" y="46">inject_directive · prune_and_replan</text>
+      <text class="tm" x="12" y="62">force_split · force_merge</text>
+      <text class="tm" x="12" y="78">arbitrate_contract · rebalance_shares</text>
+      <text class="tm" x="12" y="94">prune_subtree · keep_failed / escalate_human</text>
+      <text class="ts" x="12" y="118">指令在安全点由 QI.apply_pending_governance 生效</text>
+    </g>
+    <g class="node t-gov" transform="translate(766,518)">
+      <rect width="414" height="146"/>
+      <text class="tt-sm" x="12" y="24">人工介入入口（CLI / 控制台 / 文件）</text>
+      <text class="tm" x="12" y="46">pause / resume · steer · ask · cancel-subtree</text>
+      <text class="ts" x="12" y="66">interventions/*.json → 阶段边界 apply_pending</text>
+      <text class="tm" x="12" y="84">→ topic.human_feedback → 下一次 prompt</text>
+      <text class="ts" x="12" y="106">decision gate（默认关）挡派发不判失败</text>
+      <text class="ts" x="12" y="124">~/life/HALTED 急停：不接新活，当前一轮跑完</text>
+    </g>
+    <path class="edge e-violet" d="M1030 392 V512 H150 V516" marker-end="url(#arv)"/>
+    <path class="edge e-violet e-thin" d="M282 591 H312" marker-end="url(#arv)"/>
+    <path class="edge e-violet e-thin" d="M734 591 H764" marker-end="url(#arv)"/>
+  </svg>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>严格逐层，不跨层穿透</b><span>C2/E1/C3/C4/F1 若把缺陷定位到某个子 Unit，只打回<b>直接子节点</b>（深层目标逐层传导）；其余合格兄弟保留 COMPLETED 直接复用。</span></div>
+    <div class="kp"><b>同指纹两次即触顶</b><span>单边（父→子）打回上限 <code>MAX_REJECTS_PER_EDGE = 3</code>；同一 <code>error_fingerprint</code> 连续出现 2 次即软挂起该分支并通知 Topic Manager，避免同一缺陷无限烧预算。</span></div>
+    <div class="kp"><b>失败局部化</b><span>子 Unit 失败先隔离：健康兄弟继续；全部终态后父级拿到 <code>partial_delivery</code>，必须显式选择 <code>degraded / pruned / replaced_by</code>，不自动降级。</span></div>
+    <div class="kp"><b>人工意见是队列不是历史</b><span><code>human_feedback</code> 取走即清；检查者缺陷 <code>review_feedback</code> 改完才清；二者分账，避免重启后重喂或丢账。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/quad_runner.py:1430-1500（_reject / exhausted）</span>
+        <span class="ref">flow/quad_runner.py:1574-1633（_maybe_reject_child）</span>
+        <span class="ref">flow/quad_rework.py:1-35, 91, 396-456</span>
+        <span class="ref">flow/quad_escalation.py:33-60（fail / resolve）</span>
+        <span class="ref">flow/quad_governance.py:6-30, 186-340</span>
+        <span class="ref">flow/quad_intervention.py:5278-5555（step 消费）</span>
+        <span class="ref">flow/intervention.py:1-45</span>
+        <span class="ref">flow/human_actions.py / scripts/flow.py:1068-1223</span>
+        <span class="ref">flow/decision_gate.py / quad_runner.py:5218-5275</span>
+        <span class="ref">flow/quad_runner.py:4861-5077（失败局部化 / partial）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="capacity" data-no="08">
+  <div class="fig-head">
+    <h2>并发准入与执行隔离：谁在限制、限制到哪</h2>
+    <span class="fig-tag">runtime/capacity.py · flow/workspace.py · runtime/sandbox.py · core/sandbox_policy.py</span>
+  </div>
+  <p class="fig-sub">三层并行（Topic / Unit / task）共用<b>同一份 <code>system_slots()</code></b> 与跨进程会话槽；真正限制同时活着几个会话的是会话槽而不是每个调用点的估算。隔离有两条线：<b>git 工作区 / worktree 隔离改动</b>，以及 <b>bwrap 沙箱隔离进程</b>（Linux fail-closed，非 Linux 显式降级）。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 620" role="img" aria-label="容量准入与隔离流程图">
+    <text class="tt-sm" x="22" y="40">三级准入：同一份 system_slots</text>
+    <g class="node t-control" transform="translate(22,56)">
+      <rect width="176" height="76"/>
+      <text class="tt-sm" x="12" y="24">Topic 层</text>
+      <text class="tm" x="12" y="43">runner._route</text>
+      <text class="tm" x="12" y="58">topic_target(n)</text>
+    </g>
+    <g class="node t-control" transform="translate(212,56)">
+      <rect width="176" height="76"/>
+      <text class="tt-sm" x="12" y="24">Unit 层</text>
+      <text class="tm" x="12" y="43">quad_runner.step</text>
+      <text class="tm" x="12" y="58">wave_target(ready)</text>
+    </g>
+    <g class="node t-control" transform="translate(402,56)">
+      <rect width="176" height="76"/>
+      <text class="tt-sm" x="12" y="24">task 层</text>
+      <text class="tm" x="12" y="43">_explore_or_execute</text>
+      <text class="tm" x="12" y="58">session_budget-active</text>
+    </g>
+    <g class="node t-gate" transform="translate(22,160)">
+      <rect width="556" height="78"/>
+      <text class="tt-sm" x="12" y="24">runtime/capacity.py · system_slots(requested)</text>
+      <text class="ts" x="12" y="44">设计上限 = system_budget_mb(4096) ÷ 实测会话峰值 EMA；再取硬件额度</text>
+      <text class="ts" x="12" y="60">MemAvailable ≤ 300MB · API 饱和 · CPU ≥ 90% → 拒绝新增（已有会话继续）</text>
+    </g>
+    <g class="node t-exec" transform="translate(22,262)">
+      <rect width="556" height="74"/>
+      <text class="tt-sm" x="12" y="24">session.run → acquire_session_slot()（跨进程租约 flock + token + TTL）</text>
+      <text class="ts" x="12" y="44">优先级：0 同 Unit task &gt; 1 同 Topic Unit &gt; 2 其他 Topic</text>
+      <text class="ts" x="12" y="60">拿不到槽 → deferred / stopped（不是失败，下一拍再来）</text>
+    </g>
+    <g class="node t-exec" transform="translate(22,352)">
+      <rect width="556" height="66"/>
+      <text class="tt-sm" x="12" y="24">quad_runner.step 并行波：ThreadPoolExecutor + FIFO 补位</text>
+      <text class="ts" x="12" y="44">fatal 信号：pause / budget / infra_pause / error_pause → 根级暂停</text>
+    </g>
+    <path class="edge e-thin" d="M110 132 V158" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M300 132 V158" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M490 132 V158" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M300 238 V260" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M300 336 V350" marker-end="url(#ar)"/>
+    <text class="lbl" x="22" y="446">并发是「到达上限再收」：先按设计上限与真实利用率，不预压档；</text>
+    <text class="lbl" x="22" y="462">无实测会话峰值样本时先放 1 路取样；硬件更紧时按可用内存 - 300MB 的 75% 收紧。</text>
+    <text class="lbl" x="22" y="508">调参入口：limits.py 合法域 + config/limits.json 当前值</text>
+    <text class="lbl" x="22" y="524">控制台 / 面板改完由 doctor 与运行前校验双查，非法值不生效</text>
+
+    <text class="tt-sm" x="636" y="40">隔离与合并：flow/workspace.py + runtime/sandbox.py</text>
+    <g class="node t-exec" transform="translate(636,56)">
+      <rect width="270" height="68"/>
+      <text class="tt-sm" x="12" y="24">一个 Topic 一个工作区</text>
+      <text class="tm" x="12" y="43">&lt;topics&gt;/&lt;topic&gt;/workspace（git）</text>
+      <text class="ts" x="12" y="57">父子 Unit 共享同一棵树</text>
+    </g>
+    <g class="node t-exec" transform="translate(922,56)">
+      <rect width="276" height="68"/>
+      <text class="tt-sm" x="12" y="24">task 隔离树</text>
+      <text class="ts" x="12" y="43">git worktree + 分支（乐观并发）</text>
+      <text class="ts" x="12" y="57">验绿才合入共享主线</text>
+    </g>
+    <g class="node t-exec" transform="translate(636,144)">
+      <rect width="270" height="84"/>
+      <text class="tt-sm" x="12" y="24">会话前：会话槽 + 壳（shell）</text>
+      <text class="tm" x="12" y="44">session → shell.resolve → 驱动</text>
+      <text class="ts" x="12" y="60">默认 CLI(Hermes)；可换 http/mailbox</text>
+      <text class="ts" x="12" y="74">/api/orca；未知配置 fail-closed</text>
+    </g>
+    <g class="node t-exec" transform="translate(922,144)">
+      <rect width="276" height="84"/>
+      <text class="tt-sm" x="12" y="24">沙箱半径：sandbox_policy</text>
+      <text class="ts" x="12" y="44">Linux：auto = required → bwrap fail-closed</text>
+      <text class="ts" x="12" y="60">其他平台：auto 显式关闭（非隔离）</text>
+      <text class="ts" x="12" y="74">required 缺 bwrap → 直接拒绝</text>
+    </g>
+    <g class="node t-exec" transform="translate(636,248)">
+      <rect width="270" height="86"/>
+      <text class="tt-sm" x="12" y="24">验证：verify_commands</text>
+      <text class="ts" x="12" y="44">workspace.verify（沙箱 wrap）</text>
+      <text class="ts" x="12" y="60">rc=127 环境错；验绿才 commit</text>
+      <text class="ts" x="12" y="74">冻结区命中 → 回滚 + 策略拒绝</text>
+    </g>
+    <g class="node t-exec" transform="translate(922,248)">
+      <rect width="276" height="86"/>
+      <text class="tt-sm" x="12" y="24">合并与回滚</text>
+      <text class="ts" x="12" y="44">确定性 git merge；冲突交 assembler</text>
+      <text class="ts" x="12" y="60">主线复验失败 → reset 到合并前 HEAD</text>
+      <text class="ts" x="12" y="74">验红改动不污染兄弟分支</text>
+    </g>
+    <g class="node t-gate" transform="translate(636,354)">
+      <rect width="562" height="62"/>
+      <text class="ts" x="12" y="24">write_set = 软分工建议（不再硬拒）；config/frozen.json 冻结区仍是硬闸</text>
+      <text class="ts" x="12" y="44">冻结区命中 → 改动回滚 + 策略拒绝留痕；真实 changed_files 同样进交付 manifest</text>
+    </g>
+    <g class="node t-data" transform="translate(636,432)">
+      <rect width="562" height="62"/>
+      <text class="ts" x="12" y="24">limits.json 现役值：concurrency.ceiling=4 · system_budget_mb=4096</text>
+      <text class="ts" x="12" y="44">session_mb=0（自动实测）· unit.session_timeout_s=900 · unit.wave_size=3（仅兼容链）</text>
+    </g>
+    <path class="edge e-thin" d="M906 90 H920" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M771 124 V142" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1060 124 V142" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M771 228 V246" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M1060 228 V246" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M771 334 V352" marker-end="url(#ar)"/>
+    <path class="edge e-thin" d="M900 416 V430" marker-end="url(#ar)"/>
+    <text class="lbl" x="636" y="524">同阶段 task 默认并行：explorer 不受写集限制；executor 写集重叠才分波（ready_wave），真实并发仍由容量准入决定。</text>
+    <text class="lbl" x="636" y="542">合并后复验失败会把主线退回合并前 HEAD，task 标 verify 失败走返工；隔离改动失败则整树丢弃。</text>
+    <text class="lbl" x="636" y="566">注：unit.wave_size=3 仍写在 limits.json，但 quad_runner 注释明确它只服务兼容链，不再限制 Quad 树并行。</text>
+  </svg>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>同一份余额</b><span>Topic / Unit / task 三层都问 <code>system_slots(requested)</code>；抢槽优先级写入 <code>session.run</code> 的 <code>priority_scope</code>：同 Unit task 最高。</span></div>
+    <div class="kp"><b>槽位是跨进程的</b><span>租约文件 + owner pid + 不可猜 token + TTL 续租；flow、autonomy、CLI 即使各起进程也数同一批租约，不各得全额槽。</span></div>
+    <div class="kp"><b>沙箱不是全盘只读</b><span>bwrap 最小可见：tmpfs 根 + 只读绑定系统路径 + overlay 降级；网络未隔离会告警；无 bwrap 时只做词表拦截。</span></div>
+    <div class="kp"><b>写集只是软约束</b><span><code>write_set</code> 用来分波与交付收集；提交时记录真实 <code>changed_files</code>，冻结区是硬闸，其余写集外改动不再硬拒。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">runtime/capacity.py:492-617（system_slots）</span>
+        <span class="ref">runtime/capacity.py:644-667（topic_target / wave_target）</span>
+        <span class="ref">runtime/capacity.py:918-938（session_budget）</span>
+        <span class="ref">runtime/capacity.py:1131+（acquire_session_slot / 跨进程租约）</span>
+        <span class="ref">agents/session.py:440-520（run 槽位）</span>
+        <span class="ref">core/sandbox_policy.py:11-63</span>
+        <span class="ref">runtime/sandbox.py:18-65</span>
+        <span class="ref">flow/workspace.py:74-85, 128-258</span>
+        <span class="ref">flow/quad_runner.py:2281-2376（_run_shared_task）</span>
+        <span class="ref">flow/quad_runner.py:2405-2485（_merge_isolated_result）</span>
+        <span class="ref">flow/unit_tasks.py:349-389（ready_wave）</span>
+        <span class="ref">config/limits.json · config/frozen.json</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="observability" data-no="09">
+  <div class="fig-head">
+    <h2>数据落盘、回执与观测面</h2>
+    <span class="fig-tag">runtime/paths.py · store/* · apps/console.py · scripts/agent-dashboard.py</span>
+  </div>
+  <p class="fig-sub">仓库里不存运行状态。一个 Topic 的全部过程数据在 <code>~/topics/&lt;topic&gt;/</code>，交付副本在 <code>~/deliverables/&lt;topic&gt;/</code>，外部回执在 <code>~/delivery-outbox/</code>，全局状态在 <code>~/life/</code>；控制台只读这些账本，转录与事件流让「谁在什么时候说了什么、产物是什么」不依赖任何某个 agent 运行时的数据库。</p>
+  <div class="svg-wrap">
+  <svg viewBox="0 0 1220 606" role="img" aria-label="数据资产与观测面图">
+    <rect class="panel" x="22" y="44" width="404" height="360" rx="14"/>
+    <text class="tm" x="38" y="70" style="font-size:11.5px; fill:#1b2430; font-weight:600">~/topics/&lt;topic&gt;/（每个 Topic 私有）</text>
+    <text class="ts" x="40" y="98">meta.json — 相位 / 预算 / tag / human_feedback</text>
+    <text class="ts" x="40" y="118">brief.json · BRIEF.md — 确定性任务书</text>
+    <text class="ts" x="40" y="138">holdout.json — 私有判据（executor 不可见）</text>
+    <text class="ts" x="40" y="158">workspace/ — 项目级 git 工作区</text>
+    <text class="ts" x="40" y="180">nodes/&lt;unit_id&gt;/</text>
+    <text class="tm" x="56" y="198">unit.json · events.jsonl</text>
+    <text class="tm" x="56" y="216">phase1_plan.json · phase2_deliverable.md</text>
+    <text class="tm" x="56" y="234">phase3_aggregated/{manifest,evidence,</text>
+    <text class="tm" x="56" y="250">  report.md, handoff.json}</text>
+    <text class="tm" x="56" y="268">checks/&lt;GATE&gt;.json · feedback/</text>
+    <text class="ts" x="56" y="286">private / forward_out / reverse_out</text>
+    <text class="ts" x="40" y="312">final_verify.json — F1 前干净快照复验结果</text>
+    <text class="tm" x="40" y="334">transcripts/&lt;key&gt;.jsonl · captures/&lt;key&gt;/</text>
+    <text class="tm" x="40" y="354">interventions/*.json · events.jsonl</text>
+    <text class="lbl" x="40" y="386">Topic 全部过程数据在这里，与具体 agent 运行时无关</text>
+
+    <rect class="panel" x="450" y="44" width="330" height="360" rx="14"/>
+    <text class="tm" x="466" y="70" style="font-size:11.5px; fill:#1b2430; font-weight:600">~/deliverables/&lt;topic&gt;/</text>
+    <text class="ts" x="468" y="98">README.md — 目标 / 结局 / 终审</text>
+    <text class="ts" x="468" y="118">RESULT.md — 统一结果卡</text>
+    <text class="ts" x="468" y="138">report.md · BRIEF.md</text>
+    <text class="tm" x="468" y="158">scorecard.json — 确定性评分卡</text>
+    <text class="tm" x="468" y="178">manifest.json — bytes + sha256</text>
+    <text class="tm" x="468" y="198">files/&lt;rel&gt; — 最终产物副本</text>
+    <text class="tt-sm" x="468" y="228">全局索引</text>
+    <text class="tm" x="468" y="246">~/deliverables/INDEX.md</text>
+    <text class="tm" x="468" y="264">~/deliverables/index.json</text>
+    <text class="lbl" x="468" y="294">生成时机：Topic 终态同拍</text>
+    <text class="tm" x="468" y="312">finalize_topic → collect</text>
+    <text class="lbl" x="468" y="332">幂等：重复 collect 重写同一文件夹</text>
+    <text class="lbl" x="468" y="352">失败不回滚关单：pending + 下一拍重试</text>
+
+    <rect class="panel" x="802" y="44" width="396" height="360" rx="14"/>
+    <text class="tt-sm" x="818" y="70">全局状态 / 配置 / 运行壳</text>
+    <text class="ts" x="820" y="98">~/delivery-outbox/ — 外部回执行</text>
+    <text class="ts" x="820" y="118">~/life/ — autonomy.json · flow.json</text>
+    <text class="ts" x="820" y="136">          HALTED · SYSTEM-STATUS.md</text>
+    <text class="ts" x="820" y="158">~/agent-stack-mailbox/ — mailbox 信箱</text>
+    <text class="tm" x="820" y="180">config/ — limits.json · runtime.json</text>
+    <text class="tm" x="820" y="196">          frozen.json · agents.json · models.json</text>
+    <text class="tm" x="820" y="212">          rateplan.json · scheduler.json</text>
+    <text class="tm" x="820" y="234">systemd/ — agent-flow · autonomy · supervisor</text>
+    <text class="tm" x="820" y="250">          dashboard · bridge.path/service</text>
+    <text class="tm" x="820" y="266">          daily-digest · system-manager</text>
+    <text class="tm" x="820" y="288">dashboard/ — console.html · flow.html</text>
+    <text class="tm" x="820" y="304">            obs.html · cockpit.html（:9200）</text>
+    <text class="ts" x="820" y="326">bin/agent-stack — 统一 CLI 入口</text>
+    <text class="ts" x="820" y="348">plugins/agent_stack/ — 9 个 stack_* 工具</text>
+
+    <g class="node t-data" transform="translate(22,444)">
+      <rect width="270" height="96"/>
+      <text class="tt-sm" x="12" y="24">scripts/agent-dashboard.py :9200</text>
+      <text class="ts" x="12" y="44">只读控制台 + 受限动作 API</text>
+      <text class="tm" x="12" y="62">/console /flow /obs · /api/console/*</text>
+      <text class="ts" x="12" y="80">令牌鉴权（POST /api/console/login）</text>
+    </g>
+    <g class="node t-data" transform="translate(308,444)">
+      <rect width="270" height="96"/>
+      <text class="tt-sm" x="12" y="24">store/transcripts.py</text>
+      <text class="ts" x="12" y="44">每轮 prompt / output / 用量 / 产物</text>
+      <text class="tm" x="12" y="62">transcripts/&lt;key&gt;.jsonl（只追加）</text>
+      <text class="ts" x="12" y="80">运行中立的会话与产物账本</text>
+    </g>
+    <g class="node t-data" transform="translate(594,444)">
+      <rect width="270" height="96"/>
+      <text class="tt-sm" x="12" y="24">events.jsonl + obslog</text>
+      <text class="ts" x="12" y="44">阶段迁移 / 检查判定 / 告警</text>
+      <text class="tm" x="12" y="62">quad.unit.step · quad.check.verdict</text>
+      <text class="ts" x="12" y="80">结构化日志 + 计数器（可接 OTel）</text>
+    </g>
+    <g class="node t-data" transform="translate(880,444)">
+      <rect width="318" height="96"/>
+      <text class="tt-sm" x="12" y="24">ops/engine.py + agent-stack doctor</text>
+      <text class="ts" x="12" y="44">租约 / running_stale 旧代码检测</text>
+      <text class="tm" x="12" y="62">lint · docscheck · arch-map · privacy</text>
+      <text class="ts" x="12" y="80">维护：agent-supervisor / daily-digest</text>
+    </g>
+    <path class="edge e-slate e-thin" d="M224 404 V442" marker-end="url(#ars)"/>
+    <path class="edge e-slate e-thin" d="M615 404 V442" marker-end="url(#ars)"/>
+    <path class="edge e-slate e-thin" d="M1000 404 V442" marker-end="url(#ars)"/>
+    <text class="lbl" x="22" y="578">外部接口：scripts/agent-gateway.py --port 9300 --token &lt;T&gt;（默认只绑回环）</text>
+    <text class="lbl" x="22" y="596">路由：/v1/health · /v1/status · /v1/agents · /v1/tasks · /v1/tasks/&lt;name&gt; · /transcripts · /v1/deliveries · /v1/triggers/&lt;name&gt;</text>
+  </svg>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">runtime/paths.py:1-120（路径唯一推导）</span>
+        <span class="ref">store/topic.py:51, 412-442, 824-830</span>
+        <span class="ref">store/quad.py:106-116, 1324</span>
+        <span class="ref">store/transcripts.py:1-50</span>
+        <span class="ref">flow/deliverables.py:1-45, 62-70, 200-231</span>
+        <span class="ref">flow/task_brief.py:1-37, 39-79</span>
+        <span class="ref">flow/final_verify.py:39, 398-403</span>
+        <span class="ref">scripts/agent-dashboard.py:82-100, 1371-1860</span>
+        <span class="ref">scripts/agent-gateway.py:340-394</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+<section class="fig" id="gates" data-no="10">
+  <div class="fig-head">
+    <h2>检查闸门一览：谁判、判什么、不过去哪</h2>
+    <span class="fig-tag">_check() · 独立 checker · 轮次上限 3</span>
+  </div>
+  <p class="fig-sub">C1/C2/E1/C3/C4/F1 六道关都走 <code>_check(ctx, u, label, gate, material, producer_model, …)</code>：控制面按角色选独立 checker（<code>agents/checker.py</code> → <code>checker.judge</code>），把生产者模型家族加入排除集；判定落 <code>nodes/&lt;unit&gt;/checks/&lt;label&gt;.json</code> 与 attempt 账本。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>闸</th><th>触发相位</th><th>gate 参数</th><th>判定者 / 特殊口径</th><th>通过去往</th><th>打回后</th><th>轮次上限</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><span class="tag t-gate">C1</span></td>
+          <td><code>MICRO_PLANNING</code></td>
+          <td><code>plan</code></td>
+          <td>独立 checker，排除 planner 家族；先过确定性 <code>micro_problems</code> / DAG 校验</td>
+          <td>direct → <code>EXECUTING</code>；否则 <code>EXPLORING</code></td>
+          <td>写 feedback → 重规划；耗尽 → <code>QE.exhausted</code></td>
+          <td>3</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-gate">C2</span></td>
+          <td><code>EXPLORING</code></td>
+          <td><code>discovery</code></td>
+          <td>独立 checker，排除 explorer 家族；无 explorer 任务直接跳过</td>
+          <td><code>AGGREGATING</code></td>
+          <td><code>_maybe_reject_child</code> 或返工 explorer 任务</td>
+          <td>3</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-gate">E1</span></td>
+          <td><code>EXECUTING</code></td>
+          <td><code>execute</code></td>
+          <td>独立 checker，排除 executor 家族；客观验收失败时强制 reject（模型无权豁免）；<code>direct</code> 跳过模型审查，只留客观验收</td>
+          <td><code>AGGREGATING</code>；动态委派 → <code>WAITING_CHILDREN</code></td>
+          <td><code>_schedule_task_rework</code> 定向返工任务</td>
+          <td>3</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-gate">C3</span></td>
+          <td><code>AGGREGATING</code></td>
+          <td><code>assembly</code></td>
+          <td>独立 checker，排除 assembler 与全树生产者家族；<code>direct</code> 跳过；<code>standard</code> 单 task 且客观验收过则跳过 C3 模型审查</td>
+          <td><code>MACRO_PLANNING</code></td>
+          <td><code>_reject</code> / <code>reject_child</code> → 重汇总</td>
+          <td>3</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-gate">C4</span></td>
+          <td><code>MACRO_PLANNING</code></td>
+          <td><code>macro</code></td>
+          <td>独立 checker，排除 planner 家族；<code>subdivide</code> 先过确定性 <code>_split_children_problem</code></td>
+          <td>拆 → <code>WAITING_CHILDREN</code>；叶子 → <code>EXECUTING</code>；收尾 → <code>COMPLETED</code></td>
+          <td>拆被否留在本相位重规划；否则返工 executor</td>
+          <td>3</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-gate">F1</span></td>
+          <td><code>MACRO_PLANNING</code>（根，&amp; <code>mode=EXECUTING</code>）</td>
+          <td><code>final</code></td>
+          <td>独立终审，排除全树生产者家族；<code>units ≥ 12</code> 或 <code>changed_files ≥ 20</code> 或 <code>degraded</code> → 双裁判 panel（独立家族）</td>
+          <td>根 <code>COMPLETED</code> → Topic <code>closed</code> → 收口</td>
+          <td>目标 unit 明确 → <code>reject_child</code>；否则根返工；F1 轮次 ≥ 3 → 根 <code>FAILED</code></td>
+          <td>3（全局终审预算）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>阈值不是靠感觉</b><span>默认 confidence / evidence_coverage 阈值 0.5；单模型家族降级时双升 0.75，并写 <code>unit.checker.family_degraded</code> 事件；<code>verify_tier=high</code> 只抬不降。</span></div>
+    <div class="kp"><b>低置信 pass 会降级</b><span>checker 自报 confidence 或 evidence_coverage 低于阈值时，pass 被改写为 rework 复核（<code>low_*_downgrade</code>），不是放行。</span></div>
+    <div class="kp"><b>infra 不烧轮次</b><span>checker 没跑成（环境/模型/会话异常）按 infra 处理：不记 rounds，返回 <code>STAY</code>；连续 <code>infra_pause_streak=3</code> 次 → 根级暂停。</span></div>
+  </div>
+  <div class="fig-foot">
+    <div class="evidence">
+      <details class="ev"><summary>代码依据</summary><div class="ev-body">
+        <span class="ref">flow/quad_runner.py:1201-1427（_check 全部判定）</span>
+        <span class="ref">flow/quad_runner.py:1105-1170（_dispatch_checker）</span>
+        <span class="ref">flow/quad_runner.py:1430-1460（_reject / 轮次耗尽）</span>
+        <span class="ref">agents/checker.py（Checker.judge / _verdict_obj）</span>
+        <span class="ref">ops/checker.py:230-353（choose_auditor）</span>
+        <span class="ref">flow/quad_runner.py:3440-3530（C3 豁免条件）</span>
+        <span class="ref">flow/quad_runner.py:3144-3208（direct E1 分支）</span>
+        <span class="ref">flow/unit_tasks.py:199-224（execution_mode 归一）</span>
+      </div></details>
+    </div>
+  </div>
+</section>
+
+<section class="fig" id="codebase" data-no="11">
+  <div class="fig-head">
+    <h2>模块地图：图里的每个框在代码哪</h2>
+    <span class="fig-tag">233 个 Python 模块 · src 约 11.5 万行 · 依赖方向由 AST 锁死</span>
+  </div>
+  <p class="fig-sub">分层依赖方向：<code>contracts → ports → runtime → gateways → agents → flow → apps</code>，<code>store</code> 与 <code>ops</code> 横切只被上层调用。下面只列与流程图直接相关与承载域职责的模块。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>域</th><th>关键模块（真实文件）</th><th>在流程中的角色</th></tr></thead>
+      <tbody>
+        <tr><td><b>contracts</b></td><td><code>unit.py</code> · <code>topic.py</code> · <code>brief.py</code> · <code>unit_spec.py</code> · <code>port.py</code> · <code>enums.py</code> · <code>intervention.py</code></td><td>零依赖数据形状：九态迁移表、Topic 相位/优先级、任务书契约、typed spec/handoff</td></tr>
+        <tr><td><b>ports</b></td><td><code>exec.py</code> · <code>state.py</code> · <code>clock.py</code> · <code>filelock.py</code> · <code>gitcmd.py</code> · <code>obslog.py</code> · <code>process.py</code></td><td>唯一 IO 副作用收口；flow 不直接读环境/网络</td></tr>
+        <tr><td><b>runtime</b></td><td><code>capacity.py</code> · <code>admission.py</code> · <code>sandbox.py</code> · <code>shutdown.py</code> · <code>paths.py</code> · <code>platform_resources.py</code> · <code>liveness.py</code></td><td>并发准入、会话槽、bwrap 沙箱、路径推导、急停与判活</td></tr>
+        <tr><td><b>core</b></td><td><code>sandbox_policy.py</code> · <code>execution.py</code> · <code>workspace_paths.py</code> · <code>token_count.py</code></td><td>沙箱策略唯一判定、CLI 引擎模板、写路径规范化</td></tr>
+        <tr><td><b>gateways · model</b></td><td><code>policy.py</code> · <code>rateplan.py</code> · <code>gateway.py</code> · <code>providers.py</code> · <code>usage.py</code> · <code>supply.py</code></td><td>选模、额度/冷却、模型家族、调用计量</td></tr>
+        <tr><td><b>gateways · external / message</b></td><td><code>external/intake.py</code> · <code>api.py</code> · <code>triggers.py</code> · <code>a2a_push.py</code> · <code>message/queue.py</code> · <code>flows.py</code></td><td>外部提交、HTTP 接口、触发器、A2A 与 agent 间消息</td></tr>
+        <tr><td><b>agents</b></td><td><code>session.py</code> · <code>shell.py</code> · <code>drivers/*</code> · <code>checker.py</code> · <code>planner.py</code> · <code>executor.py</code> · <code>explorer.py</code> · <code>assembler.py</code> · <code>handoff.py</code> · <code>manager.py</code> · <code>guardrails.py</code></td><td>会话入口（槽位/壳/驱动/转录）、手工检查者、四个可派角色与护栏</td></tr>
+        <tr><td><b>flow · 入口与引擎</b></td><td><code>intake.py</code> · <code>engine_router.py</code> · <code>runner.py</code> · <code>quad_runner.py</code> · <code>quad_schedule.py</code> · <code>quad_context.py</code> · <code>task_brief.py</code> · <code>roles.py</code></td><td>受理、唯一引擎路由、推进器循环、Unit 状态机与调度投影</td></tr>
+        <tr><td><b>flow · 委派与检查</b></td><td><code>quad_decomposition.py</code> · <code>quad_delegation.py</code> · <code>unit_tasks.py</code> · <code>verify_tier.py</code> · <code>plan_check.py</code> · <code>final_review.py</code> · <code>checker_panel*.py</code></td><td>拆分契约、动态委派、task DAG / wave、验证分级、终审与面板</td></tr>
+        <tr><td><b>flow · 失败与治理</b></td><td><code>quad_escalation.py</code> · <code>quad_rework.py</code> · <code>quad_governance.py</code> · <code>quad_intervention.py</code> · <code>intervention.py</code> · <code>human_actions.py</code> · <code>promotion.py</code> · <code>tree_surgery.py</code> · <code>decision_gate.py</code></td><td>升级、逐层打回、树外干预队列、人工意见、失败叶子提升</td></tr>
+        <tr><td><b>flow · 交付与验收</b></td><td><code>deliverables.py</code> · <code>delivery_standard.py</code> · <code>delivery_dispatch.py</code> · <code>final_verify.py</code> · <code>unit_aggregation.py</code> · <code>unit_acceptance.py</code> · <code>workspace.py</code></td><td>评分卡、干净快照复验、交付包收集、回执入箱、共享工作区</td></tr>
+        <tr><td><b>flow · 自治</b></td><td><code>autonomy.py</code> · <code>autonomy_roles.py</code> · <code>discovery.py</code> · <code>evolution.py</code></td><td>独立服务：主线空闲才探索，提议经检查者 → intake</td></tr>
+        <tr><td><b>store</b></td><td><code>topic.py</code> · <code>quad.py</code> · <code>delivery_outbox.py</code> · <code>external_requests.py</code> · <code>transcripts.py</code> · <code>jsonio.py</code></td><td>Topic/Unit 账本（CAS）、回执行、转录、原子写原语</td></tr>
+        <tr><td><b>ops</b></td><td><code>engine.py</code> · <code>checker.py</code> · <code>loopd.py</code> · <code>dispatch.py</code> · <code>verdicts.py</code> · <code>docscheck.py</code> · <code>hygiene.py</code> · <code>privacy.py</code></td><td>司机判定/租约、检查者选人、常驻壳、节律、文档/卫生/隐私闸</td></tr>
+        <tr><td><b>apps</b></td><td><code>console.py</code> · <code>cockpit.py</code> · <code>diagnostics.py</code> · <code>config_cli.py</code> · <code>bootstrap.py</code> · <code>discovery.py</code> · <code>swarm_*.py</code> · <code>otel_*.py</code></td><td>控制台只读数据层、驾驶舱、体检、配置 CLI、引导与可观测导出</td></tr>
+        <tr><td><b>scripts / 资源</b></td><td><code>flow.py</code> · <code>autonomy.py</code> · <code>agent-dashboard.py</code> · <code>agent-gateway.py</code> · <code>agent-inbox.py</code> · <code>manager.py</code> · <code>supervisor.py</code> · <code>roles/</code> · <code>skills/</code> · <code>hooks/</code> · <code>plugins/</code> · <code>systemd/</code> · <code>dashboard/</code> · <code>config/</code></td><td>现役入口与运维脚本（不是废弃目录）、角色提示、技能、钩子、服务模板、控制台页面、配置</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout"><b>验证闸门（改完必跑，均为真实存在的脚本）：</b>
+    <code>python3 tests/run-local.py</code> · <code>python3 scripts/lint.py</code> · <code>python3 scripts/docscheck.py</code> · <code>python3 scripts/privacy-scan.py</code> · <code>python3 scripts/arch-map.py --check</code> · <code>python3 tests/test-architecture.py</code> · <code>python3 scripts/entrypoint-check.py</code> · <code>python3 scripts/hygiene.py --summary</code> · <code>./bin/agent-stack doctor</code>
+  </div>
+</section>
+
+<section class="fig" id="verified" data-no="12">
+  <div class="fig-head">
+    <h2>核实记录：文档说法 vs 代码事实</h2>
+    <span class="fig-tag">基线 v6.85.0 · f369a8c · 2026-12-26</span>
+  </div>
+  <p class="fig-sub">下面这些点是直接读 <code>src/agent_stack</code>、<code>scripts/</code>、<code>config/</code> 源码核对的（不依赖文档转述），其中多条与现有文档口径不一致，按「代码和闸门输出为准」原则列出。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>文档 / 常见误解</th><th>代码事实</th><th>证据</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>docs/ARCHITECTURE-MAP.md</code> 写 <code>flow/intake.py</code> 负责「复杂度闸」</td>
+          <td>复杂度闸已于 2026-11-19 退役：简单 / 复杂目标一律走递归容器；<code>skip_complexity_gate</code> 只保留签名，不再影响路由</td>
+          <td><code>flow/intake.py:371-386</code></td>
+        </tr>
+        <tr>
+          <td>文档提到 legacy 兼容推进器 / 经典链</td>
+          <td>推进器只路由 <code>engine_of(t) == "quad"</code>；非 Quad 调 <code>step/tree_view</code> 直接抛 <code>LegacyEngineRetiredError</code>，只保留账本</td>
+          <td><code>flow/engine_router.py:22-44</code>、<code>flow/runner.py:202-204</code></td>
+        </tr>
+        <tr>
+          <td><code>limits.json</code> 里 <code>unit.wave_size = 3</code> 像是 Quad 并行上限</td>
+          <td>代码注释明确：<code>unit.wave_size</code> 只服务兼容容器链，不再给 Quad 树压一层；Quad 并行只由 <code>capacity.wave_target</code> 与收敛 <code>wave_cap</code> 决定</td>
+          <td><code>flow/quad_runner.py:5388-5390</code>、<code>config/limits.json</code></td>
+        </tr>
+        <tr>
+          <td>文档：<code>direct</code> 需要可执行 <code>verify_commands</code>，rubric-only 自动升 <code>standard</code></td>
+          <td>属实；另外 <code>standard</code> 单 task 且客观验收通过时也会跳过 C3 模型审查（文档未写这一豁免）</td>
+          <td><code>flow/unit_tasks.py:199-224</code>、<code>flow/quad_runner.py:3484-3493</code></td>
+        </tr>
+        <tr>
+          <td>文档：<code>write_set</code> 降级为软分工建议</td>
+          <td>属实；但 <code>ready_wave</code> 对 executor 仍按写集不重叠分波（软约束），写集外改动不再硬拒，冻结区仍是硬闸</td>
+          <td><code>flow/quad_runner.py:2285-2289</code>、<code>flow/unit_tasks.py:385-388</code></td>
+        </tr>
+        <tr>
+          <td>文档：F1 是根节点交付前唯一一次独立终审</td>
+          <td>属实，仅当 <code>fresh.unit_id == ctx.root_id</code> 且 C4 收尾（<code>u.mode == EXECUTING</code>）才进 <code>_final_review</code>；评分卡 <code>applicable=false</code> 时 checker 的 pass 会被改写成 reject</td>
+          <td><code>flow/quad_runner.py:4220-4236, 4579-4595</code></td>
+        </tr>
+        <tr>
+          <td>文档未给出 F1 双裁判阈值</td>
+          <td>写死常量：<code>units ≥ 12</code> 或 <code>changed_files ≥ 20</code> 或 scorecard <code>degraded</code>；panel 供给 infra 时回落单独立裁判并标 <code>panel_fallback</code></td>
+          <td><code>flow/quad_runner.py:4242-4258, 4546-4576</code></td>
+        </tr>
+        <tr>
+          <td>文档：同一 <code>error_fingerprint</code> 连续两次即软挂起</td>
+          <td>属实；另有单边打回总量上限 <code>MAX_REJECTS_PER_EDGE = 3</code>，触顶后暂停并通知 Topic Manager</td>
+          <td><code>flow/quad_rework.py:91, 396-412</code></td>
+        </tr>
+        <tr>
+          <td>看到 <code>TopicPhase</code> 枚举里很多相位（planning / assembling / final_review…）</td>
+          <td>那是历史兼容值；Quad Topic 的运行相位由 <code>_project_topic</code> 从根 Unit 状态单向投影：<code>received → running → closed / failed</code>（+ paused），其余枚举值不是当前引擎写入的路径</td>
+          <td><code>flow/quad_schedule.py:38-74</code>、<code>contracts/enums.py:112-137</code></td>
+        </tr>
+        <tr>
+          <td>文档：唯一司机由 <code>ops/engine.py</code> 判定</td>
+          <td>属实：按 systemd 用户总线的 enable/active 状态 + <code>flock</code> 租约判定，并检测 <code>running_stale</code>（在跑进程是否旧代码）；没有总线时明确报「无从判定」</td>
+          <td><code>ops/engine.py:1-40, 212-265</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="keypoints">
+    <div class="kp"><b>流程图的读法</b><span>所有模块名 / 函数名 / gate 名 / 常量数值都直接取自源码；想改流程时，先找到对应图里的 handler 与 <code>ALLOWED_TRANSITIONS</code> 表，再加负向测试。</span></div>
+    <div class="kp"><b>覆盖范围</b><span>本图覆盖：入口 4 路（CLI / 外部 / 自主 / 定时触发）→ 受理 9 步 → 推进器一拍 → 九态机 → 六相位细流 → task 执行/合并 → F1/交付/回执 → 失败/打回/治理/人工 → 容量/沙箱/隔离 → 数据/观测/外部接口。</span></div>
+    <div class="kp"><b>不在此图内</b><span>模型选模/额度账本细节、A2A 推送/触发的具体协议、OTel 导出管线、Swarm 诊断视图、控制台前端交互细节——它们挂在已画出的调用点上，不改变主流程。</span></div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <span>agent-stack v6.85.0 · 真实运行流程图（代码核实版）· 2026-12-26 · 基线 f369a8c</span>
+  <span>所有路径均以 <code>src/agent_stack</code>、<code>scripts/</code>、<code>config/</code> 的真实代码为准</span>
+</footer>
+</div>
+
+<script>
+(function(){
+  var links = Array.prototype.slice.call(document.querySelectorAll('#toc a'));
+  var map = {};
+  links.forEach(function(a){ map[a.getAttribute('href').slice(1)] = a; });
+  var targets = Object.keys(map).map(function(id){ return document.getElementById(id); }).filter(Boolean);
+  if(!('IntersectionObserver' in window) || !targets.length) return;
+  var io = new IntersectionObserver(function(entries){
+    entries.forEach(function(e){
+      if(e.isIntersecting){
+        links.forEach(function(a){ a.classList.remove('active'); });
+        var a = map[e.target.id];
+        if(a){ a.classList.add('active'); }
+      }
+    });
+  }, {rootMargin:'-45% 0px -50% 0px', threshold:0});
+  targets.forEach(function(t){ io.observe(t); });
+})();
+</script>
+</body>
+</html>

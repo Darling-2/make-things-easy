@@ -401,6 +401,73 @@ def version_drift(stack: Path | None = None) -> list[dict]:
     return out
 
 
+def skill_stub_mismatches(limit: int = 20, stack: Path | None = None) -> list[dict]:
+    """混合技能存根闸（R7）：每个 `skills/<dir>/SKILL.md` 都要能指到可执行入口。
+
+    存根只留发现信息（name/description/触发条件），权威正文放同目录
+    `guide.md`，由 `agent-stack skills get <name>` 按运行版本取。规则：
+      · SKILL.md 必须有 frontmatter，name == 目录名，description 非空；
+      · 标了 `stub: true`（或正文引用 `agent-stack skills get`）时：
+        - 同目录必须有非空 `guide.md`（否则存根指向不存在的正文）；
+        - `bin/agent-stack` 必须有 `skills` 子命令（否则取不到正文）。
+    """
+    if limit <= 0:
+        return []
+    base = Path(stack) if stack else (globals().get("STACK") or _stack_root())
+    skills = base / "skills"
+    if not skills.is_dir():
+        return []
+    bin_file = base / "bin" / "agent-stack"
+    bin_text = (bin_file.read_text(encoding="utf-8", errors="replace")
+                if bin_file.is_file() else "")
+    has_skills_cli = bool(re.search(r"^\s*skills\)", bin_text, re.M))
+    out: list[dict] = []
+
+    def _add(title: str, evidence: str) -> None:
+        if len(out) < limit:
+            out.append({"id": "skill-stub-mismatch", "severity": "low",
+                        "title": title, "evidence": evidence,
+                        "measurable": "修复 skills/ 存根或其 guide.md / CLI 入口后重跑 docscheck"})
+
+    for skill_md in sorted(skills.glob("*/SKILL.md")):
+        directory = skill_md.parent
+        try:
+            text = skill_md.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:  # noqa: swallow（单个技能文件读不到：报一条不一致，其余照查）
+            _add(f"技能存根不可读：skills/{directory.name}/SKILL.md",
+                 f"{type(exc).__name__}: {exc}")
+            continue
+        m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?", text, re.S)
+        if not m:
+            _add(f"技能缺 frontmatter：skills/{directory.name}/SKILL.md",
+                 "frontmatter 缺失，模型技能索引会变哑")
+            continue
+        fm: dict[str, str] = {}
+        for line in m.group(1).splitlines():
+            if ":" in line and not line.startswith((" ", "\t", "-")):
+                key, _, value = line.partition(":")
+                fm[key.strip()] = value.strip().strip("\"'")
+        body = text[m.end():]
+        if fm.get("name") != directory.name:
+            _add(f"技能 name 与目录不一致：skills/{directory.name}/SKILL.md",
+                 f"frontmatter name={fm.get('name')!r}，目录名 {directory.name!r}")
+        if not fm.get("description"):
+            _add(f"技能缺 description：skills/{directory.name}/SKILL.md",
+                 "description 为空，触发条件无法被发现")
+        is_stub = (str(fm.get("stub") or "").strip().lower() in ("1", "true", "yes")
+                   or "agent-stack skills get" in body)
+        if not is_stub:
+            continue
+        guide = directory / "guide.md"
+        if not guide.is_file() or guide.stat().st_size == 0:
+            _add(f"技能存根缺权威正文：skills/{directory.name}/guide.md",
+                 f"skills/{directory.name}/SKILL.md 是存根，但同目录没有非空 guide.md")
+        if not has_skills_cli:
+            _add("技能存根指向的 CLI 入口缺失：bin/agent-stack skills",
+                 "存根要求 `agent-stack skills get <name>`，但 bin/agent-stack 没有 skills 分发")
+    return out
+
+
 def main(argv: list[str]) -> int:
     """命令行入口：让这份检查**有一个能跑的调法**。
 
@@ -425,6 +492,7 @@ def main(argv: list[str]) -> int:
 
     found = docs_mismatches(limit, stack)
     found += stale_code_doc_refs(limit, stack)
+    found += skill_stub_mismatches(limit, stack)
     drift = version_drift(stack)
     if not found:
         print("文档与 CLI 一致（子命令与选项都能在 bin/agent-stack 找到）")

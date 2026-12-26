@@ -227,6 +227,7 @@ def main() -> int:
         # driver notice 捕获 approval payload 字段
         cmd2, _log2 = _fake(tmp)
         driver = OrcaDriver("orca", {"command": cmd2, "poll_s": 0.05,
+                                     "agent": "codex",
                                      "decision_gate": False})
         result = driver.run(RunRequest(
             role="executor", prompt="do it", cwd=str(tmp), timeout=30,

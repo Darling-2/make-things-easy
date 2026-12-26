@@ -195,7 +195,7 @@ class RequestDeliveryConcurrencyTests(unittest.TestCase):
         self.assertEqual(late["attempts"], 2)
         self.assertEqual(late["delivery_lease"]["token"], token_b)
         delivered = OUT.mark_delivered(rid, lease_token=token_a)
-        self.assertEqual(delivered["state"], OUT.QUEUED)
+        self.assertEqual(delivered["state"], OUT.SENDING)
         self.assertEqual(delivered["delivery_lease"]["token"], token_b)
 
     def test_fenced_dispatch_does_not_emit_sent_or_retry_event(self):
@@ -218,7 +218,7 @@ class RequestDeliveryConcurrencyTests(unittest.TestCase):
                 return {"ok": True}
 
             result = DD.dispatch_one(OUT.load(rid), self.store, sink=sink)
-            self.assertEqual(result["state"], OUT.QUEUED)
+            self.assertEqual(result["state"], OUT.SENDING)
             self.assertEqual(result["delivery_lease"]["token"],
                              takeover["token"])
             event_path = self.store.dir(name) / "events.jsonl"

@@ -415,6 +415,16 @@ def test_packaging_resources_and_entry_point(tmp: Path) -> None:
     uroot = DISC.user_config_root({"XDG_CONFIG_HOME": str(tmp / "xdg")})
     check("用户配置根走 XDG", uroot == tmp / "xdg" / "agent-stack",
           str(uroot))
+    uroot_home = DISC.user_config_root(
+        {"AGENT_STACK_HOME": str(tmp / "iso-home")})
+    check("用户配置根认 AGENT_STACK_HOME（隔离不串真家）",
+          uroot_home == tmp / "iso-home" / ".config" / "agent-stack",
+          str(uroot_home))
+    from agent_stack.store import session_items as SI
+    sip = SI.default_session_items_path(
+        {"AGENT_STACK_HOME": str(tmp / "iso-home")})
+    check("会话条目默认根认 AGENT_STACK_HOME",
+          str(sip).startswith(str(tmp / "iso-home")), str(sip))
     # 物化：补齐缺失、绝不覆盖已有改动、--check 不写
     user_root = tmp / "usercfg"
     (user_root / "config").mkdir(parents=True)

@@ -179,7 +179,8 @@ def record(model: str, *, provider: str = "", agent: str = "", kind: str = "chat
            in_tok: int | None = 0, out_tok: int | None = 0, local: bool = False,
            attempt_id: str = "", token_usage_known: bool | None = None,
            attempted_at: float | None = None, operation_id: str = "",
-           operation_attempt: int = 0) -> None:
+           operation_attempt: int = 0, supply: str = "",
+           served_model: str = "") -> None:
     """记一次调用。**失败不影响主流程**（记账不能把模型调用搞挂）。
 
     `in_tok` / `out_tok`：上游 `usage` 字段里的 prompt/completion tokens
@@ -189,11 +190,15 @@ def record(model: str, *, provider: str = "", agent: str = "", kind: str = "chat
     `local=True`：这条"调用"**没发上游**——是 rateplan 出口闸在本机拦下的
     （见 rateplan.gate）。它不占上游额度、不进可靠性/学习统计，只作为
     "闸拦过多少次、替上游省了多少调用"的出账。聚合侧见到 local=1 跳过。
+
+    `supply` / `served_model`（2026-12-26）：走外部供给（如 Magpie）时记
+    来源与响应 `model` 字段。响应模型与请求模型不一致时写 `model_mismatch=1`
+    ——串模型不得算作满足跨模型家族独立审查（不变量 1）。只在非空时落键，
+    旧账本行形状不变。
     """
     known = tokens_known({"in_tok": in_tok, "out_tok": out_tok,
                           "token_usage_known": token_usage_known}) and not local
-    _rotate_if_big()
-    _store().append(LEDGER, {
+    row = {
         "ts": time.time() if attempted_at is None else float(attempted_at),
         "attempt_id": attempt_id or uuid.uuid4().hex,
         "operation_id": operation_id,
@@ -210,7 +215,15 @@ def record(model: str, *, provider: str = "", agent: str = "", kind: str = "chat
         "in_tok": int(in_tok or 0),
         "out_tok": int(out_tok or 0),
         "local": 1 if local else 0,
-    })
+    }
+    if supply:
+        row["supply"] = str(supply)
+    if served_model:
+        row["served_model"] = str(served_model)
+        if model and str(served_model) != str(model):
+            row["model_mismatch"] = 1
+    _rotate_if_big()
+    _store().append(LEDGER, row)
     # **不在这里清聚合缓存**。清了的话，每调一次模型，下一次选型就要把
     # 整个账本重解析一遍（实测 1.5 万行 = 126ms）。让 TTL 自然过期即可：
     # 额度判定最多滞后 CACHE_TTL 秒，对"这一分钟打了多少次"毫无影响。

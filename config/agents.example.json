@@ -77,6 +77,75 @@
       "max_steps": 8,
       "timeout_s": 600,
       "mcp": true
+    },
+    "minimax-api": {
+      "type": "api",
+      "mode": "anthropic",
+      "endpoint": "https://agent.minimaxi.com/mavis/api/v1/llm/v1",
+      "model": "MiniMax-M3.1-Flash",
+      "api_key_env": "MINIMAX_API_KEY",
+      "tools": "none",
+      "max_steps": 8,
+      "timeout_s": 600,
+      "mcp": true
+    },
+    "doubao-api": {
+      "type": "api",
+      "mode": "openai",
+      "endpoint": "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+      "model": "",
+      "api_key_env": "ARK_API_KEY",
+      "tools": "none",
+      "max_steps": 8,
+      "timeout_s": 600,
+      "mcp": true
+    },
+    "minimax-gui": {
+      "type": "desktop",
+      "app": "MiniMax Code",
+      "model": "MiniMax-M3.1-Flash",
+      "timeout_s": 300,
+      "settle_s": 2.0,
+      "poll_s": 0.8
+    },
+    "minimax-agent": {
+      "type": "api",
+      "mode": "anthropic",
+      "endpoint": "https://agent.minimaxi.com/mavis/api/v1/llm/v1",
+      "model": "MiniMax-M3.1-Flash",
+      "api_key_env": "MINIMAX_API_KEY",
+      "tools": "files",
+      "computer_use": true,
+      "max_steps": 12,
+      "timeout_s": 900,
+      "mcp": false
+    },
+    "doubao-agent": {
+      "type": "api",
+      "mode": "openai",
+      "endpoint": "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+      "model": "",
+      "api_key_env": "ARK_API_KEY",
+      "tools": "files",
+      "computer_use": true,
+      "max_steps": 12,
+      "timeout_s": 900,
+      "mcp": false
+    },
+    "doubao-gui": {
+      "type": "desktop",
+      "app": "Doubao",
+      "timeout_s": 300,
+      "settle_s": 2.0,
+      "poll_s": 0.8
+    },
+    "trae-gui": {
+      "type": "desktop",
+      "app": "Trae CN",
+      "new_chat_keys": "cmd+n",
+      "timeout_s": 300,
+      "settle_s": 2.0,
+      "poll_s": 0.8
     }
   },
   "mcp_servers": {

@@ -323,6 +323,26 @@ class DrainAndManifestTests(unittest.TestCase):
             self.assertTrue(any("gone.py" in p for p in problems), problems)
             self.assertTrue(any("systemd/" in p for p in problems), problems)
 
+    def test_entrypoint_check_negative_bootstrap_after_import(self):
+        # 负向：顶层 import agent_stack 在前、sys.path.insert 在后必须红
+        # （recover.py 实测踩过：直接运行 ModuleNotFoundError）。
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "late.py").write_text(
+                "from agent_stack.ports import exec as P\n"
+                "import sys\n"
+                "sys.path.insert(0, 'src')\n", encoding="utf-8")
+            problems = check._missing_bootstrap(root)
+            self.assertTrue(any("late.py" in p and "引导前" in p
+                                for p in problems), problems)
+            (root / "scripts" / "late.py").write_text(
+                "import sys\n"
+                "sys.path.insert(0, 'src')\n"
+                "from agent_stack.ports import exec as P\n", encoding="utf-8")
+            self.assertEqual(check._missing_bootstrap(root), [])
+
     def test_entrypoint_check_positive_fixture(self):
         check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
         with tempfile.TemporaryDirectory() as td:

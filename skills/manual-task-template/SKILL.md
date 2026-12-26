@@ -1,20 +1,16 @@
 ---
 name: manual-task-template
 description: "模板化沉淀最近反复手工执行的任务，提供可复用的步骤说明和可选脚本"
-author: system
 version: "0.1"
+stub: true
 ---
 
-# 目的
+# manual-task-template（发现存根）
 
-将手工任务抽象为可复用的 skill，便于后续调用。
+触发条件见上方 `description`。本文件只保留发现信息；完整指南不写死在这里
+（避免与运行版本漂移），按当前运行版本取：
 
-# 使用方式
+    agent-stack skills get manual-task-template
 
-1. 阅读本文件，了解任务步骤。
-2. 如需自动化，可运行 `run.sh --help` 查看帮助。
-
-# 步骤示例
-
-- 步骤 1 …
-- 步骤 2 …
+仓库内置权威正文：`skills/manual-task-template/guide.md`；用户技能目录
+`~/.agent-stack/skills/<name>/SKILL.md` 由 `agent-stack skills publish` 维护。

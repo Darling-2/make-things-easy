@@ -812,42 +812,8 @@
       "direct": true,
       "role": "provider",
       "priority": 20,
-      "models": [
-        {
-          "id": "freellmapi/auto:executor",
-          "family": "magpie",
-          "tier": "strong",
-          "chat": true,
-          "score": 51.0,
-          "role_routed": true,
-          "free": true,
-          "ctx": 131072,
-          "note": "magpie 角色路由伪模型：底层模型由 magpie 自己挑（主供入口）"
-        },
-        {
-          "id": "freellmapi/auto:planner",
-          "family": "magpie",
-          "tier": "strong",
-          "chat": true,
-          "score": 50.8,
-          "role_routed": true,
-          "free": true,
-          "ctx": 131072,
-          "note": "同上，planner 位"
-        },
-        {
-          "id": "freellmapi/auto:reviewer",
-          "family": "magpie",
-          "tier": "strong",
-          "chat": true,
-          "score": 50.6,
-          "role_routed": true,
-          "free": true,
-          "ctx": 131072,
-          "note": "同上，reviewer 位"
-        }
-      ],
-      "notes": "本地 magpie 网关（ghcr.io/yetone/magpie），:3425，`Authorization: Bearer <MAGPIE_KEY>`。**当前配置将 magpie 作为主要模型供应商**（原 role=manager 故意不进排序表的设计作废）。它暴露 3 个角色路由伪模型 `auto:executor/planner/reviewer`（这些伪模型本体是 llmhub 目录的，magpie 代理之），底层模型由 magpie 的路由规则挑。`direct: true`：伪模型名只存在于 magpie，不能被 egress 重定向到 llmhub（否则 404）。跨家族盲审时 exclude_family=magpie 会把三个伪模型一起排除、落到真实模型——第二裁判的多样性保留。hermes 会话仍走 llmhub（没有 hermes_provider）；free_only 照常生效（伪模型 free:true）。上游接入全用官方机制：OpenRouter 预设 + 只暴露 :free + auto-include + refresh-every + routing=free（见部署环境中的接入脚本与 Magpie 文档）。",
+      "models": [],
+      "notes": "本地 magpie 网关（ghcr.io/yetone/magpie），:3425，`Authorization: Bearer <MAGPIE_KEY>`。定位：**模型供给网关**（账号池/多 key/429 休息与退避/真实状态探测/同模型多供应商切换/会话亲和），不再使用 `auto:executor/planner/reviewer` 这类跨模型路由伪模型——选模权在我方（难度上限、跨家族盲审、预算控制），请求带明确模型 id 与 X-Magpie-Session。由能力绑定 model.supply 决定是否启用（config/capabilities.json，默认不存在=内置直连保底）。",
       "probe": {
         "timeout": 25,
         "prompt": "只回复两个字：正常"

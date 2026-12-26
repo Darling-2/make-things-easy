@@ -55,6 +55,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/checker_panel.py`、`flow/holdout_quality.py` | 检查者面板（opt-in）、留出验收质量 |
 | `contracts/unit_spec.py、contracts/port.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
+| `flow/orca_bridge.py` | Orca 编排桥：Topic↔Run/Unit↔Task/attempt↔Dispatch 幂等映射、`prepare_dispatch`（只建 Run+Task）/`create_dispatch`/`wait_for_done`、check 收件箱事件归一化与游标、worker_done 只作证据、question/escalation 建 gate、alive/exited/unknown 存活语义与 divergence 对账；`quad_runner._maybe_orca_dispatch` 默认关闭接线 |
+| `flow/skill_curator.py` | 技能生命周期：草稿→独立审查（禁自审+指纹绑定）→版本发布/旧版归档→回滚逐字节还原→pinned 保护→策展提案须独立审查；只追加事件账，绝不自动删 |
 | `flow/roles.py` | 可派角色注册表（`_RUNNABLE`） |
 
 ### 控制面 · 状态与治理
@@ -80,13 +82,16 @@ contracts → ports → runtime → gateways → agents → flow → apps
 |---|---|
 | `agents/*.py` | 角色适配，不知道流程 |
 | `agents/session.py` | 会话入口：经壳执行、模型、超时、故障转移、转录落账 |
+| `agents/session_compress.py` | api 壳自有会话压缩（默认关）：双阈值（50%/85%）、先免费修剪旧工具结果再摘要、摘要预算 clamp、失败不丢消息+冷却阶梯持久化、角色合法/尾部保护 |
 | `agents/shell.py` | 统一执行壳：默认 CLI，壳内可换 agent / API |
-| `agents/drivers/` | 壳内后端：`cli`（Hermes/argv）· `http` · `mailbox` · `api`（默认 agent）· `transport` |
+| `agents/drivers/` | 壳内后端：`cli`（Hermes/argv）· `http` · `mailbox` · `api`（默认 agent，支持 `openai`/`anthropic`/`envelope`，`computer_use: true` 注入桌面工具；示例预设 `minimax-agent`/`doubao-agent`/`minimax-api`/`doubao-api`）· `desktop`（项目自带固定流程桌面 GUI 驱动：macOS AX/CGEvent + 快照 diff；`command` 桥；预设 `minimax-gui`/`doubao-gui`/`trae-gui`）· `orca`（真机 1.4.321 命令面：pretty JSON/runtime.reachable/`--run`/`--agent`或`--terminal`/`ORCA_TERMINAL_HANDLE`）· `transport` |
 | `core/execution.py` | CLI 引擎模板、bin 解析、`session_id_regex` |
 | `core/sandbox_policy.py` | 沙箱策略：Linux fail-closed，其他平台显式降级 |
 | `flow/workspace.py` | 项目级工作区、写锁、提交/合并、write-set 校验 |
-| `runtime/sandbox.py` | bwrap 沙箱，fail-closed |
+| `runtime/sandbox.py` | bwrap 沙箱，fail-closed；命令词表拦截 + 不可绕过硬黑名单（`hard_deny_reason`：清盘/fork bomb/写块设备/关机，approval=off 也拒绝） |
+| `ports/masking.py` | 出站脱敏：敏感值（密钥/私钥/token/DSN/JWT/邮箱/卡号）→ 稳定 keyed-hash 占位符（同值同号保 prompt prefix cache），回包/工具参数/流式分片还原；默认关（`AGENT_STACK_OUTBOUND_MASK`） |
 | `runtime/capacity.py` / `admission.py` | 并发/内存准入 |
+| `runtime/capability_host.py` | 外部能力绑定宿主（Magpie/Orca 等）：三模式解析、探活与缓存、降级原因、不可信任务拒绝；只负责“谁提供能力”，不替业务执行 |
 | `flow/unit_aggregation.py` / `unit_acceptance.py` | 单元聚合、验收剧本 |
 | `flow/merged_verify.py` / `final_verify.py` | 合并后复验、最终验收 |
 
@@ -101,13 +106,17 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `store/delivery_outbox.py` | 回执行、幂等、退避、确认 |
 | `store/transcripts.py` | 与运行时无关的对话/产物转录与捕获 |
 | `store/jsonio.py` | 原子读写原语（JSON/文本；临时文件 → fsync → replace → 目录刷盘），回执箱/外部信箱/流程状态共用 |
+| `store/global_index.py` | 跨 Topic 只读 FTS5 检索旁路：只索引定型产物（RESULT/BRIEF/report/evidence），增量重建、只读查询、库缺失写 unknown |
+| `store/user_memory.py` | 有界用户画像/长期记忆（USER.md ≤1375 / MEMORY.md ≤2200 字符）：超限报错不截断不淘汰、缺失 unknown、冻结快照注入默认关 |
 
 ### 模型供给
 
 | 模块 | 职责 |
 |---|---|
 | `gateways/model/providers.py` | provider 注册表 |
-| `gateways/model/policy.py` | 按 kind 排行、家族排除、策略 |
+| `gateways/model/policy.py` | 按 kind 排行、家族排除、策略（429 计 `rate_fails` 不增 `fails`，真无响应连败升级冷却） |
+| `gateways/model/failure.py` | 统一失败证据分类（429/额度/鉴权/下线/无响应/过载/传输/垃圾/UNKNOWN）与 Retry-After 解析，纯函数零依赖 |
+| `gateways/model/magpie.py` | Magpie 供给适配：能力绑定解析、base_url/密钥、稳定 `X-Magpie-Session`、`/api/providers` Rest（支持 `admin_url` + `MAGPIE_WEB_KEY` Cookie，真机 0.1.7433 核实）与 `/v1/magpie/route` 真实证据、忙/下线判定 |
 | `gateways/model/rateplan.py` | 额度/限速/冷却 |
 | `gateways/model/supply.py` | 免费池探活、供给自优化 |
 | `gateways/model/usage.py` | 调用账本/计量 |

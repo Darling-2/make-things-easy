@@ -121,11 +121,88 @@ assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`man
 失败语义：非 2xx、网络错误、响应不是 JSON → `rc=1` 并带 HTTP 状态码；
 不会把传输失败记成 agent 的产物缺陷。
 
+### 3.2b `anthropic`（Messages 协议，厂商壳直连）
+
+`mode: "anthropic"` 走 Anthropic Messages 协议（`POST <base>/messages`）：
+`endpoint` 可以是基址（`.../v1`）、`.../chat/completions`（自动改写为
+`/messages`）或完整 `/messages`；鉴权用 `x-api-key`（不是 Bearer，密钥仍按
+`api_key_env` 的 `config.secret` 单入口取），带 `anthropic-version: 2023-06-01`。
+system 消息提到顶层 `system`；原生工具调用与 OpenAI 形状双向转换
+（`tool_calls`↔`tool_use`、`role=tool`↔`tool_result`），上层工具循环无感；
+`usage.input_tokens/output_tokens` 入账；`stop_reason=max_tokens` 与空内容
+仍按 `TRUNCATED`/`EMPTY` 报错。
+
+厂商壳预设（`config/agents.example.json`，默认都不启用，复制为本机
+`agents.json` 后才生效；密钥放 `config/private/secrets.env` 或环境变量）：
+
+| 驱动 | 协议 | 端点 / 最便宜模型示例 | 密钥 |
+|---|---|---|---|
+| `minimax-api` | `anthropic` | `https://agent.minimaxi.com/mavis/api/v1/llm/v1` · `MiniMax-M3.1-Flash` | `MINIMAX_API_KEY` |
+| `doubao-api` | `openai` | `https://ark.cn-beijing.volces.com/api/v3/chat/completions` · 按账号填最便宜模型 | `ARK_API_KEY` |
+
+说明：本机 MiniMax Code 的 `~/.minimax/config.yaml` 里 `apiKey` 是
+host-managed 占位（`sk-xxx`），真实调用需在 App 内或提供真实
+`MINIMAX_API_KEY`；Trae CN 的 `trae-cn chat` CLI 只把提示词送进桌面端
+窗口、无 stdout 输出，因此不冒充 headless CLI agent；Doubao 桌面端无
+CLI/无本地 API key，需 `ARK_API_KEY` 才能真机测。
+
+### 3.2c `desktop`（项目自带的桌面 GUI agent 壳）
+
+厂商桌面 agent（Trae CN / 豆包 / MiniMax Code 等）没有 headless CLI/API 时，
+项目自己的壳直接像人一样操作桌面 App：`type: "desktop"`（别名 `gui` /
+`computer_use`），**不依赖 Trae 或任何厂商的 computer-use 运行时**：
+
+- 后端 `macos`（默认）：纯标准库 `ctypes` 调 macOS 系统框架
+  ApplicationServices（AXUIElement 读/写控件）与 CoreGraphics（键盘事件）：
+  激活/打开 App → 找 `AXTextArea`/`AXTextField` 输入框写入提示词（AX 写值，
+  失败则聚焦 + 剪贴板 `Cmd+V`）→ 回车提交 → 轮询 `AXStaticText` 直到新回复
+  稳定或匹配 `completion_regex` → 返回回复文本。
+- 文件改动由**项目自己算**：运行前后对 `req.cwd` 做 sha256 快照对比（跳过
+  `.git`/`node_modules`/链接/>2MB），新增/修改/删除写进
+  `meta.desktop.files_changed`，不靠 App 自报。
+- 权限：macOS 需给运行 agent-stack 的宿主进程授予「辅助功能」（系统设置 →
+  隐私与安全性 → 辅助功能）；未授权时 `check()` fail-closed 明确报错，
+  不发送任何键鼠事件。
+- 非 macOS / 想接外部 GUI 桥：`backend: "command"`，命令从 stdin 收
+  `{app, prompt, cwd, role, ...}`，stdout 回 `{"output": "..."}`。
+- 预设（`config/agents.example.json`，默认不启用）：`minimax-gui`
+  （app `MiniMax Code`）、`doubao-gui`（app `Doubao`）、`trae-gui`
+  （app `Trae CN`，`new_chat_keys: "cmd+n"`）；可选 `input_hint`（按
+  placeholder 选输入框）、`new_chat_keys`、`submit_key`、`settle_s`、
+  `poll_s`、`completion_regex`。
+
+### 3.2d `computer_use: true`（给 agent 用的桌面工具面）
+
+`desktop` 驱动是“一轮固定流程”；要让**项目的 agent 自己去使用**桌面
+厂商 agent（Trae CN / 豆包 / MiniMax Code 等），在 `api` 驱动里开
+`computer_use: true`：ApiAgent 的工具循环会多出 9 个桌面工具（OpenAI
+function schema；Anthropic 模式自动转 `tool_use`），由模型自己决定步骤：
+
+| 工具 | 作用 |
+|---|---|
+| `desktop_apps` | 列当前运行的桌面 App（名称/pid） |
+| `desktop_open` | 打开/激活 App（可带工作区目录） |
+| `desktop_ui` | 读 App UI 树（带 `[ref]` 编号；可按 hint 过滤） |
+| `desktop_click` | 点击 `desktop_ui` 返回的 ref 元素（AXPress/聚焦） |
+| `desktop_type` | 往输入框写文字（ref 缺省选第一个 AXTextArea/Field） |
+| `desktop_key` | 发组合键（`enter` / `cmd+v` / `cmd+n` / `esc`…） |
+| `desktop_texts` | 读窗口当前可见文本（AXStaticText） |
+| `desktop_snapshot` | 对工作区拍 sha256 快照作基线 |
+| `desktop_diff` | 对比基线报告文件新增/修改/删除 |
+
+实现见 `agents/computer_use.py`，底层复用项目自己的 `MacBackend`
+（AX/CGEvent，不依赖 Trae/厂商 computer-use）；测试可注入 `_gui_backend`。
+工具失败以 `ERROR: ...` 文本回给模型（权限未授予/找不到元素等），模型可
+换路继续；`tools` 可为 `"none"` 只给桌面工具，也可叠加 `files`/`full`。
+示例驱动 `minimax-agent`（Anthropic 模式 + 最便宜 Flash + computer_use）
+与 `doubao-agent`（OpenAI 模式 + computer_use）在 `config/agents.example.json`。
+
 ### 3.3 默认 agent（只有 API 时）
 
 壳里没有 `agent`、只有 `api` 时，系统用默认 agent 包住模型 API：角色提示词
-作为输入，模型回答作为这一轮输出。API 支持 `mode: "openai"`（默认）或
-`envelope`（`{messages, model}` → `{output, usage}`）。
+作为输入，模型回答作为这一轮输出。API 支持 `mode: "openai"`（默认）、
+`anthropic`（Messages 协议，见 §3.2b）或 `envelope`（`{messages, model}` →
+`{output, usage}`）。
 
 `tools` 是显式开关，默认 `none`：
 

@@ -400,6 +400,62 @@ def refuse_reason(cmd: str) -> str | None:
     return None
 
 
+#: 硬黑名单（不可绕过）：无论工具审批 `AGENT_STACK_TOOL_APPROVAL` 开/关、
+#: 策略配置如何（含 allow 规则）、yolo/无人值守，都拒绝的极端破坏命令。
+#: **off 只关审批，不关硬黑名单**。只收纯危险模式，不含业务命令（防误伤）：
+#: 不可逆清盘、fork bomb、格式化/写块设备、改分区表、系统关机重启。
+HARD_DENY_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"(?is):\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
+     "fork bomb"),
+    (re.compile(r"(?i)\brm\s+[^\n;&|]*--no-preserve-root"),
+     "不可逆递归删除根（--no-preserve-root）"),
+    (re.compile(
+        r"(?i)\brm\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+"
+        r"(?:-[a-zA-Z]+\s+)*(?:/|/\*|~|\$HOME)(?:\s|$|[;&|])"),
+     "递归删除根目录/家目录"),
+    (re.compile(r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?mkfs(?:\.[a-z0-9]+)?\b"),
+     "格式化文件系统（mkfs）"),
+    (re.compile(
+        r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?dd\b[^\n;&|]*"
+        r"\bof=/dev/(?:sd|hd|vd|nvme|mmcblk|disk|rdisk)"),
+     "dd 写块设备"),
+    (re.compile(
+        r"(?i)(?:^|[;&|]\s*)>\s*/dev/(?:sd|hd|vd|nvme|mmcblk|disk|rdisk)"),
+     "覆写块设备"),
+    (re.compile(r"(?i)\b(?:wipefs|shred)\b[^\n;&|]*/dev/"),
+     "擦除块设备"),
+    (re.compile(r"(?i)\b(?:fdisk|sfdisk|parted)\b[^\n;&|]*/dev/"),
+     "改分区表"),
+    (re.compile(
+        r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(?:shutdown|reboot|poweroff|halt)\b"
+        r"(?:\s|$)"),
+     "系统关机/重启"),
+    (re.compile(
+        r"(?i)\bchmod\s+(?:-[a-zA-Z]*R[a-zA-Z]*\s+)?0?777\s+/(?:\s|$|[;&|])"),
+     "把根目录权限改成 777"),
+)
+_HARD_DENY_ARG_KEYS = ("command", "cmd", "script", "shell")
+
+
+def hard_deny_reason(tool: str, arguments=None) -> str:
+    """硬命令黑名单：返回拒绝原因（空串 = 放行）。
+
+    只看命令类参数（command/cmd/script/shell），**不依赖审批开关或策略
+    配置**——`approval=off` / 配置 allow 规则时命中照样拒绝。
+    """
+    args = arguments if isinstance(arguments, dict) else {}
+    texts = []
+    for key in _HARD_DENY_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val)
+    for text in texts:
+        for pat, why in HARD_DENY_PATTERNS:
+            if pat.search(text):
+                return why
+    return ""
+
+
 #: 命令里把 `python`/`pytest` 当**独立命令词**（不是 python3 / mypython 的子串）。
 _INTERP_WORD = re.compile(r"(?:^|[\s;&|()`$/])(python|pytest)(?=\s|$|[;&|)`])")
 

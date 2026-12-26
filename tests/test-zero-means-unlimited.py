@@ -108,6 +108,17 @@ def main() -> int:
         # 消费端在 flow/autonomy.py::_daily_ok。
         "autonomy.max_per_day": ("不限量", "src/agent_stack/flow/autonomy.py",
                                  r"if\s+cap\s+and\s+int\(st\.get\(\"count_today\"\)\s+or\s+0\)\s*>=\s*cap"),
+        # 自主探索/管理者每日上限（拆成两个键后各自 0 = 不限量）：消费端
+        # 统一走 flow/autonomy.py::_quota，`not cap` 时直接放行。
+        "autonomy.explorer_max_per_day": (
+            "不限量", "src/agent_stack/flow/autonomy.py",
+            r"return\s+not\s+cap\s+or\s+int\(st\.get\(count_key\)\s+or\s+0\)\s*<\s*cap"),
+        "autonomy.manager_max_per_day": (
+            "不限量", "src/agent_stack/flow/autonomy.py",
+            r"return\s+not\s+cap\s+or\s+int\(st\.get\(count_key\)\s+or\s+0\)\s*<\s*cap"),
+        # 会话峰值 MB：0 不是"关闭"，而是"按实测 EMA 自动推导"（capacity.session_mb）。
+        "concurrency.session_mb": ("自动", "src/agent_stack/runtime/capacity.py",
+                                   r"if\s+override\s*>\s*0:"),
     }
 
     for key, spec in zero_semantics.items():
@@ -118,7 +129,8 @@ def main() -> int:
             h = declared[key]
             want = {"不限量": ("不限量", "产出候选"),
                     "关闭": ("关闭",),
-                    "不判过热": ("不判过热",)}[meaning]
+                    "不判过热": ("不判过热",),
+                    "自动": ("自动", "实测")}[meaning]
             check(f"B2 {key} 的 help 与登记语义一致（{meaning}）",
                   any(w in h for w in want), h)
         src = (STACK / rel).read_text(encoding="utf-8")

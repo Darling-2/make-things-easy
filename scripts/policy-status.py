@@ -36,8 +36,11 @@ print(f"COOLING\t{len(cooling)}")
 print(f"HELD\t{len(held)}")
 if held:
     h0 = held[0]
-    print(f"HOLDDETAIL\t{h0["held_by"]} 正在用 {h0["model"]}（会话租约），"
-          f"心跳 {h0["hold_age"]}s 前"
+    held_by = h0["held_by"]
+    held_model = h0["model"]
+    hold_age = h0["hold_age"]
+    print(f"HOLDDETAIL\t{held_by} 正在用 {held_model}（会话租约），"
+          f"心跳 {hold_age}s 前"
           + ("（**已卡住**，超过 90s 没续租）" if h0.get("hold_stale") else "")
           + "；租约随会话结束释放，不阻止其他 agent 之后使用")
 print(f"STALE\t{len(stale)}")

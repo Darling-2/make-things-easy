@@ -113,12 +113,14 @@ def user_config_root(environ=None) -> Path:
     结构与仓库根同形（其下 config/、roles/、dashboard/），
     这样 AGENT_STACK_ROOT 指向它时其余模块零改动。
     """
+    home = (_env_get(environ, "AGENT_STACK_HOME")
+            or _env_get(environ, "HOME") or str(Path.home()))
     if platform.system() == "Windows":
         base = _env_get(environ, "APPDATA") or str(
-            Path.home() / "AppData" / "Roaming")
+            Path(home) / "AppData" / "Roaming")
     else:
         base = _env_get(environ, "XDG_CONFIG_HOME") or str(
-            Path.home() / ".config")
+            Path(home) / ".config")
     return Path(base) / "agent-stack"
 
 

@@ -38,15 +38,33 @@ def _cap(text: str) -> str:
     return text
 
 
+def _nproc_limit() -> int:
+    """子进程 NPROC 上限：默认 4096，`AGENT_STACK_EXEC_NPROC` 可覆盖。
+
+    为什么不是 512：POSIX/macOS 的 RLIMIT_NPROC 按**真实 UID 的全部进程+
+    线程**计数，现代桌面（浏览器/IDE/Electron）用户态线程常已 >1000；上限
+    低于已有用量时子进程一 fork/建线程就 EAGAIN（实测 `git worktree add`
+    报 `cannot fork() for branch: Resource temporarily unavailable`，
+    连带 fork 密集型回归偶发全红）。4096 仍远低于无限，配合 RLIMIT_AS/
+    timeout 保留防 fork bomb 的边界。
+    """
+    raw = os.environ.get("AGENT_STACK_EXEC_NPROC", "").strip()
+    try:
+        value = int(raw)
+    except ValueError:  # noqa: swallow（env 写坏 = 用默认上限）
+        value = 0
+    return value if value > 0 else 4096
+
+
 def _desired_limits():
     import resource
-    # 内存 2GB、CPU 600s、文件 512MB、进程数 512：防 fork bomb/吃满；
-    # core=0：core dump 可能含密钥，绝不落盘；NOFILE 1024：防 fd 耗尽
-    # 拖垮同机其它服务（子进程自己开的 fd 不该无上限）。
+    # 内存 2GB、CPU 600s、文件 512MB、进程数 4096（可按 UID 线程数调整）：
+    # 防 fork bomb/吃满；core=0：core dump 可能含密钥，绝不落盘；
+    # NOFILE 1024：防 fd 耗尽拖垮同机其它服务（子进程自己开的 fd 不该无上限）。
     return ((resource.RLIMIT_AS, 2 << 30),
             (resource.RLIMIT_CPU, 600),
             (resource.RLIMIT_FSIZE, 512 << 20),
-            (resource.RLIMIT_NPROC, 512),
+            (resource.RLIMIT_NPROC, _nproc_limit()),
             (resource.RLIMIT_CORE, 0),
             (resource.RLIMIT_NOFILE, 1024))
 

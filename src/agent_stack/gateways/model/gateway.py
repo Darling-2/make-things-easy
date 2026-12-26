@@ -189,8 +189,15 @@ class _Client:
 
     def post(self, model: str, messages: list[dict], max_tokens: int,
              timeout: int, temperature: float, allow_empty: bool = False,
-             agent: str = "", kind: str = "chat", probe: bool = False) -> str:
-        """每次本地 HTTP 尝试均过付费和限额闸，持租约至记账完成，探活不例外。"""
+             agent: str = "", kind: str = "chat", probe: bool = False,
+             session_id: str = "", meta: dict | None = None,
+             via_magpie: bool = False) -> str:
+        """每次本地 HTTP 尝试均过付费和限额闸，持租约至记账完成，探活不例外。
+
+        `via_magpie=True`：请求由外部 Magpie 供给发出——本地 rateplan 闸
+        不再重复限流（Magpie 自己按真实响应做 429 休息/退避），账本记
+        `supply=magpie` 与响应 `served_model`（串模型标 `model_mismatch`）。
+        """
         why_paid = paid_block_reason(model, self.name)
         if why_paid:
             return f"{ERR} {why_paid}"
@@ -199,15 +206,16 @@ class _Client:
         if budget is not None and not budget.take():
             return f"{ERR} {budget.deny_message()}"
         attempt_id = uuid.uuid4().hex
-        try:
-            from . import rateplan
-            timeout = max(1, min(timeout, rateplan.MAX_REQUEST_TIMEOUT_S))
-            why = rateplan.gate(model, self.name, agent=agent, kind=kind,
-                                attempt_id=attempt_id, timeout=timeout, probe=probe)
-        except Exception as exc:
-            return f"{RATEPLAN_MARK} reservation unavailable: {type(exc).__name__}"
-        if why:
-            return f"{ERR} {why}"
+        if not via_magpie:
+            try:
+                from . import rateplan
+                timeout = max(1, min(timeout, rateplan.MAX_REQUEST_TIMEOUT_S))
+                why = rateplan.gate(model, self.name, agent=agent, kind=kind,
+                                    attempt_id=attempt_id, timeout=timeout, probe=probe)
+            except Exception as exc:
+                return f"{RATEPLAN_MARK} reservation unavailable: {type(exc).__name__}"
+            if why:
+                return f"{ERR} {why}"
         t0 = time.monotonic()
         attempted_at = time.time()
         if budget is not None:
@@ -215,12 +223,21 @@ class _Client:
         in_tok = out_tok = None
         out = f"{ERR} REQUEST_ABORTED"
         try:
-            out, in_tok, out_tok = self._post(model, messages, max_tokens, timeout,
-                                            temperature, allow_empty)
+            if via_magpie:
+                out, in_tok, out_tok = self._post(
+                    model, messages, max_tokens, timeout, temperature,
+                    allow_empty, session_id=session_id, meta=meta)
+            else:
+                # 直连路径保持原调用形状（位置参数），测试/适配层对
+                # `_post` 的旧签名打桩不会被关键字参数打坏。
+                out, in_tok, out_tok = self._post(
+                    model, messages, max_tokens, timeout, temperature,
+                    allow_empty)
         except Exception as exc:
             out = f"{ERR} {type(exc).__name__}: {exc}"
         finally:
             try:
+                served = str((meta or {}).get("served_model") or "")
                 usage.record(model, provider=self.name, agent=agent, kind=kind,
                              ok=not out.startswith(ERR),
                              ms=int((time.monotonic() - t0) * 1000),
@@ -228,7 +245,9 @@ class _Client:
                              attempt_id=attempt_id, attempted_at=attempted_at,
                              operation_id=budget.operation if budget else "",
                              operation_attempt=budget.used if budget else 1,
-                             token_usage_known=in_tok is not None and out_tok is not None)
+                             token_usage_known=in_tok is not None and out_tok is not None,
+                             supply="magpie" if via_magpie else "",
+                             served_model=served)
             except Exception as exc:
                 print(f"model ledger write failed: {type(exc).__name__}", file=sys.stderr)
             finally:
@@ -242,6 +261,7 @@ class _Client:
                 except Exception:  # noqa: BLE001  # noqa: swallow（计量失败不拖垮模型调用，账本行仍在）
                     pass
                 try:
+                    from . import rateplan
                     rateplan.release(attempt_id, in_tok=in_tok, out_tok=out_tok)
                 except Exception as exc:
                     print(f"model reservation release failed: {type(exc).__name__}", file=sys.stderr)
@@ -249,19 +269,33 @@ class _Client:
 
     def _post(self, model: str, messages: list[dict], max_tokens: int,
               timeout: int, temperature: float,
-              allow_empty: bool) -> tuple[str, int | None, int | None]:
-        """发请求。返回 (正文, prompt_tokens, completion_tokens)，缺 usage 为 None。"""
+              allow_empty: bool, *, session_id: str = "",
+              meta: dict | None = None) -> tuple[str, int | None, int | None]:
+        """发请求。返回 (正文, prompt_tokens, completion_tokens)，缺 usage 为 None。
+
+        `meta`（可选）由调用方传入以带出响应元数据：`served_model` 是响应体
+        的 `model` 字段（Magpie 实际服务的模型），用于串模型检测。
+        """
         body = json.dumps({"model": model, "messages": messages,
                            "temperature": temperature,
                            "max_tokens": max_tokens}).encode()
+        headers = {"Content-Type": "application/json",
+                   "Authorization": f"Bearer {self.key}"}
+        if session_id:
+            headers["X-Magpie-Session"] = str(session_id)
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions", data=body,
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.key}"},
-            method="POST")
+            headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode())
+            if meta is not None and isinstance(d, dict):
+                meta["served_model"] = str(d.get("model") or "")
+                meta["requested_model"] = str(model)
+                if meta["served_model"] and meta["served_model"] != str(model):
+                    meta["model_mismatch"] = True
+                    print(f"model mismatch: requested {model!r}, "
+                          f"served {meta['served_model']!r}", file=sys.stderr)
             u = d.get("usage") or {}
             in_tok = out_tok = None
             try:
@@ -392,7 +426,7 @@ class Gateway:
              max_tokens: int = _TB.TEXT_TOKENS, timeout: int | None = None,
              temperature: float = 0.2, allow_empty: bool = False,
              agent: str = "", kind: str = "chat", probe: bool = False,
-             provider: str = "") -> str:
+             provider: str = "", session_id: str = "") -> str:
         """一次补全。失败返回 `__ERROR__ ...`，不抛。
 
         `provider` 显式指定接入点（排序表里的标签）。只有**真供应商**才生效，
@@ -400,6 +434,11 @@ class Gateway:
         `agent` / `kind` 只用于记账，不影响请求内容。
         `probe=True` 是探活请求，查询用量时会被排除——否则定时探活会把
         "使用频次"整个污染掉。
+
+        `session_id`（2026-12-26）：外部供给（Magpie）的会话亲和标识，写进
+        `X-Magpie-Session`。调用方不给时按 `(agent, kind)` 派生一个稳定的
+        默认值——跨轮不变，不同角色/任务类型不同。**模型名永远是我方选定
+        的明确 id**；路由伪模型（`auto:*` / `role_routed`）在出口直接拒绝。
         """
         why = _stop_reason()
         if why:
@@ -416,6 +455,12 @@ class Gateway:
             # 于是候选链**立刻 break**、`policy.fail()` 一次都不写。
             # 收工是我们自己的事，不该把健康的模型打进冷却。
             return f"{STOPPED_MARK} 停止中：不发模型调用（{why}）"
+        from . import policy as _policy
+        if _policy.is_role_routed(model):
+            # 选模权在我方：Magpie 的跨模型路由伪模型（auto:executor 等）
+            # 不许进入任何请求——传明确模型 id 才能保证盲审家族与预算可控。
+            return (f"{ERR} ROLE_ROUTED_BLOCKED: {model} 是外部网关路由伪模型，"
+                    f"本系统只发明确模型 id")
         why_paid = paid_block_reason(model, provider)
         if why_paid:
             return f"{ERR} {why_paid}"
@@ -423,10 +468,43 @@ class Gateway:
         if system:
             msgs.append({"role": "system", "content": system})
         msgs.append({"role": "user", "content": prompt})
-        return client_for(model, provider).post(
+        masker = None
+        try:
+            from ...ports import masking as _MASKING
+            if _MASKING.enabled():
+                # 出站脱敏：敏感值换成稳定占位符再发上游（默认关）。
+                # 脱敏失败 fail-closed：宁可不发，也不把原文发出去。
+                masker = _MASKING.Masker()
+                msgs = masker.mask_obj(msgs)
+        except Exception as exc:  # noqa: BLE001（脱敏失败直接拦请求）
+            return f"{ERR} OUTBOUND_MASK_FAILED: {type(exc).__name__}: {exc}"
+        via_magpie = False
+        sid = ""
+        client = None
+        try:
+            from . import magpie as _MAGPIE
+            supply = _MAGPIE.resolve()
+        except Exception as exc:  # noqa: BLE001（能力配置写坏 = fail-closed，不猜）
+            return f"{ERR} CAPABILITY_CONFIG: {type(exc).__name__}: {exc}"
+        if supply.get("kind") == "external":
+            # 上层选模，Magpie 只供同一模型的多个供给条目/账号。
+            base, key = _MAGPIE.credentials()
+            label = provider or providers.resolve(model, provider).name
+            client = _Client(base, key, label)
+            via_magpie = True
+            sid = session_id or _MAGPIE.session_id(agent or "chat", kind)
+        else:
+            client = client_for(model, provider)
+        meta: dict | None = {} if via_magpie else None
+        out = client.post(
             model, msgs, max_tokens,
             timeout or self.default_timeout, temperature, allow_empty,
-            agent, kind, probe)
+            agent, kind, probe, session_id=sid, meta=meta,
+            via_magpie=via_magpie)
+        if masker is not None and isinstance(out, str):
+            # 回包里的占位符还原成原值（tool call 参数/正文都在这里回流）。
+            out = masker.unmask_text(out)
+        return out
 
     def models(self, provider: str = "", timeout: int = 20) -> list[str]:
         """列某家供应商的模型名。`provider` 空则用默认供应商（本地聚合网关）。

@@ -48,7 +48,15 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+
+# 直接 `python3 scripts/recover.py` 时不会自动带 PYTHONPATH=src：引导必须
+# 在任何 agent_stack / scripts 内模块 import 之前（entrypoint-check 锁顺序）。
+_HERE = Path(__file__).resolve().parent
+for _p in (str(_HERE.parent / "src"), str(_HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 from agent_stack.runtime.paths import home as _paths_home, life_dir  # noqa: E402
 

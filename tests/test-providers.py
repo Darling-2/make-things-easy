@@ -663,9 +663,10 @@ try:
               and ("g4f", "g4f-c") not in pairs, str(sorted(pairs)[:6]))
         check("managers 已空（magpie 升为主供）",
               inv.get("managers") == [], str(inv.get("managers")))
-        check("magpie 的 declared 伪模型进清单",
-              ("magpie", "freellmapi/auto:planner") in pairs
-              and ("magpie", "freellmapi/auto:executor") in pairs,
+        # 2026-12-26：选模权归我方，magpie 只作供给网关——不再声明
+        # auto:* 跨模型路由伪模型，清单里也不该出现它们。
+        check("magpie 不再声明跨模型路由伪模型（清单无 auto:*）",
+              not any("auto:" in str(m) for _, m in pairs),
               str(sorted(p for p in pairs if p[0] == "magpie")[:4]))
         check("清单按 (供应商, 模型) 记录，不同来源同名不合并",
               ("gateway", "gw-a") in pairs, str(len(pairs)))

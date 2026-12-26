@@ -16,6 +16,9 @@
 | `system_status.py` | 系统状态快照 |
 | `due.py` / `maintenance.py` | 到期任务与维护 |
 | `daily_digest.py` | 每日摘要 dead-man switch（systemd timer 08:30，独立 oneshot，不寄生 autonomy） |
+| `skills.py` | 技能生命周期 CLI（`bin/agent-stack skills`：list/get/draft/review/publish/rollback/archive/pin/curate） |
+| `search.py` | 跨 Topic 只读 FTS5 检索与索引（`bin/agent-stack search`：`--index` / `--json` / `--status`） |
+| `memory.py` | 有界用户画像/长期记忆（`bin/agent-stack memory`：status/get/write，超限报错不截断） |
 
 ### 1.1 外部 agent 接入（按需启动，不进 systemd）
 

@@ -115,6 +115,7 @@ def _request(tool="write_file", args=None, topic="t1", key="root:u1:e0:executor"
             "arguments_summary": TA.summarize_arguments(tool, args or {}),
             "topic": topic, "unit_id": "", "key": key,
             "role": "executor",
+            "content_fingerprint": TA.content_fingerprint(tool, args or {}),
             "dedupe_key": TA._dedupe_key(tool, args or {},
                                          {"topic": topic, "key": key})}
 
@@ -151,6 +152,11 @@ def test_gate_sink(tmp: Path) -> None:
           str(gates))
     check("gate 绑定 unit（key 解析）", gates[0]["unit_id"] == "u1",
           str(gates[0]))
+    check("gate 账本记录被审对象内容指纹",
+          gates[0]["external"].get("content_fingerprint")
+          == TA.content_fingerprint("write_file",
+                                    {"path": "a.txt", "content": "hi"}),
+          str(gates[0].get("external")))
     # 重试同一调用复用 pending gate，裁决 allow 后放行
     t = _resolve_when_pending(life, "allow")
     out = DG.gate_for_tool_approval(
@@ -160,7 +166,11 @@ def test_gate_sink(tmp: Path) -> None:
     check("裁决线程已结束", not t.is_alive())
     check("重试复用 gate 且 allow 放行",
           out["decision"] == "allow"
-          and out["gate_id"] == gates[0]["gate_id"], str(out))
+          and out["gate_id"] == gates[0]["gate_id"]
+          and out.get("content_fingerprint")
+          == TA.content_fingerprint("write_file",
+                                    {"path": "a.txt", "content": "hi"}),
+          str(out))
     check("裁决后无 pending", DG.list_gates(life=life)["count"] == 0)
     # 批准不 blanket：同一调用再来建新 gate，deny 不执行
     t = _resolve_when_pending(life, "deny")
@@ -174,6 +184,18 @@ def test_gate_sink(tmp: Path) -> None:
     audit = (life / "human-actions.jsonl").read_text(encoding="utf-8")
     check("审计账本留痕", "gate_create" in audit
           and "gate_resolve" in audit, audit[:200])
+    # 审批绑定内容指纹：复用到旧 gate 但被审对象已变 → 拒绝并要重新审批
+    life_fp = tmp / "life-fp"
+    req_a = _request(args={"path": "a.txt", "content": "hi"})
+    out_a = DG.gate_for_tool_approval(req_a, life=life_fp, wait_s=0)
+    check("首次建 gate timeout", out_a["decision"] == "timeout", str(out_a))
+    req_b = dict(req_a)
+    req_b["content_fingerprint"] = TA.content_fingerprint(
+        "write_file", {"path": "a.txt", "content": "CHANGED"})
+    out_b = DG.gate_for_tool_approval(req_b, life=life_fp, wait_s=0)
+    check("同 dedupe_key 但对象指纹变了 → 拒绝并要求重新审批",
+          out_b["decision"] == "deny" and "指纹" in out_b.get("detail", "")
+          and out_b.get("gate_id") == out_a.get("gate_id"), str(out_b))
 
 
 # ── api_agent 全链 ───────────────────────────────────────────────────

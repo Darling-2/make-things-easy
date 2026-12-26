@@ -70,7 +70,7 @@ def main() -> int:
             try:
                 O.ack(row["id"])
                 raise AssertionError("重复 ack 应被拒绝")
-            except ValueError:
+            except ValueError:  # noqa: swallow（预期拒绝：异常即断言通过）
                 pass
 
             sent = O.save_sent(delivered)
@@ -131,7 +131,7 @@ def main() -> int:
             try:
                 O.mark_dead(md["id"], "人工处置")
                 raise AssertionError("mark_dead 无 token 应被拒绝")
-            except ValueError:
+            except ValueError:  # noqa: swallow（预期拒绝：异常即断言通过）
                 pass
             check("mark_dead 无 token 拒绝且状态不变",
                   O.load(md["id"])["state"] == O.QUEUED)
@@ -139,7 +139,7 @@ def main() -> int:
             try:
                 O.mark_dead(md["id"], "人工处置", lease_token="wrong")
                 raise AssertionError("mark_dead 错 token 应被拒绝")
-            except ValueError:
+            except ValueError:  # noqa: swallow（预期拒绝：异常即断言通过）
                 pass
             check("mark_dead 持有效 token 生效",
                   O.mark_dead(md["id"], "人工处置",
@@ -152,7 +152,7 @@ def main() -> int:
                 O.enqueue("topic-pf", outcome="succeeded",
                           request_id="r1", reply_to="telegram:2")
                 raise AssertionError("同 id 异 reply_to 应报错")
-            except ValueError:
+            except ValueError:  # noqa: swallow（预期拒绝：异常即断言通过）
                 pass
             check("同 id 异 payload 报错且原行不变",
                   O.load(pf["id"])["reply_to"] == "telegram:1")
@@ -194,6 +194,49 @@ def main() -> int:
                   again_dv["state"] == O.DELIVERED
                   and again_dv.get("quarantined") is True,
                   str(again_dv))
+
+            # ── sending 中间态 + 崩溃重投重复标记 ──────────────
+            crash = O.enqueue("topic-crash", outcome="succeeded")
+            c_claim = O.claim(crash["id"], owner="w1", ttl_s=5)
+            check("claim 进入 sending 中间态",
+                  c_claim["state"] == O.SENDING, str(c_claim))
+            check("有效租约的 sending 不在 due、不可被抢",
+                  crash["id"] not in [x["id"] for x in O.due()]
+                  and O.claim(crash["id"], owner="w2") is None)
+            aged_c = O.load(crash["id"])
+            aged_c["delivery_lease"]["until_ts"] = time.time() - 1
+            O._atomic(O.root() / "rows" / f"{crash['id']}.json", aged_c)
+            check("租约过期的 sending 进入 due（崩溃恢复候选）",
+                  crash["id"] in [x["id"] for x in O.due()],
+                  str([x["id"] for x in O.due()]))
+            c_re = O.claim(crash["id"], owner="w2", ttl_s=60)
+            check("崩溃重投打 duplicate_risk/recovered_claims/notice",
+                  c_re is not None and c_re.get("duplicate_risk") is True
+                  and c_re.get("recovered_claims") == 1
+                  and bool(c_re.get("duplicate_notice")), str(c_re))
+            failed_again = O.mark_attempt(
+                crash["id"], "again", backoff_s=0,
+                lease_token=c_re["delivery_lease"]["token"])
+            check("失败回 queued 但保留 duplicate_risk（结果未知仍可能重复）",
+                  failed_again["state"] == O.QUEUED
+                  and failed_again.get("duplicate_risk") is True,
+                  str(failed_again))
+            delivered_c = O.mark_delivered(
+                crash["id"], evidence="sent",
+                lease_token=lease(crash["id"], force=True))
+            check("恢复后成功投递保留 duplicate_risk 供外部去重",
+                  delivered_c["state"] == O.DELIVERED
+                  and delivered_c.get("duplicate_risk") is True
+                  and delivered_c.get("recovered_claims") == 1,
+                  str(delivered_c))
+            rel2 = O.enqueue("topic-rel2", outcome="succeeded")
+            t2 = lease(rel2["id"])
+            check("claim 后为 sending",
+                  O.load(rel2["id"])["state"] == O.SENDING)
+            O.release_claim(rel2["id"], t2)
+            check("release 从 sending 退回 queued 且 attempts=0",
+                  O.load(rel2["id"])["state"] == O.QUEUED
+                  and O.load(rel2["id"])["attempts"] == 0)
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

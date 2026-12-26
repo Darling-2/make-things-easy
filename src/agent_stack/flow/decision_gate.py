@@ -765,6 +765,7 @@ def gate_for_tool_approval(request: dict, *,
     topic = str(request.get("topic") or "")
     unit_id = str(request.get("unit_id") or "")
     key = str(request.get("key") or "")
+    fp = str(request.get("content_fingerprint") or "")
     if not unit_id and key:
         parts = key.split(":")
         unit_id = parts[1] if len(parts) >= 3 and parts[0] else ""
@@ -779,9 +780,11 @@ def gate_for_tool_approval(request: dict, *,
     except ValueError as exc:
         return {"decision": "error", "gate_id": "",
                 "detail": f"工具审批主体标注非法，未执行：{exc}"}
+    fp_line = f"内容指纹：{fp}\n" if fp else ""
     question = (f"工具审批：{tool}（{category}）"
                 f"{'，' + str(request.get('reason')) if request.get('reason') else ''}\n"
                 f"参数：{summary}\n"
+                f"{fp_line}"
                 f"来源 role={request.get('role') or '-'} "
                 f"topic={topic or '-'} unit={unit_id or '-'}。"
                 "allow 只批准这一次调用；deny 后模型换路继续。")
@@ -798,7 +801,8 @@ def gate_for_tool_approval(request: dict, *,
                   "category": category,
                   "policy_source": str(
                       request.get("policy_source") or "verb"),
-                  "arguments_summary": summary[:500]},
+                  "arguments_summary": summary[:500],
+                  "content_fingerprint": fp},
         life=life)
     if not out.get("ok"):
         return {"decision": "error", "gate_id": "",
@@ -806,6 +810,14 @@ def gate_for_tool_approval(request: dict, *,
                           f"{out.get('why') or '未知'}"}
     gate = out["gate"]
     gate_id = str(gate.get("gate_id") or "")
+    # 审批绑定被审对象内容指纹：复用的 gate 若绑的是另一份内容，
+    # 原批准不适用，拒绝并要求重新审批（dedupe 命中旧 gate 也走这里）。
+    gate_ext = gate.get("external") if isinstance(gate.get("external"), dict) else {}
+    bound_fp = str(gate_ext.get("content_fingerprint") or "")
+    if fp and bound_fp and bound_fp != fp:
+        return {"decision": "deny", "gate_id": gate_id,
+                "detail": ("审批 gate 绑定的对象内容指纹与本次请求不一致"
+                           "（被审对象已变化），原批准不适用；请重新发起审批")}
     deadline = time.monotonic() + wait
     while True:
         row = get_gate(gate_id, life=life)
@@ -816,8 +828,17 @@ def gate_for_tool_approval(request: dict, *,
             option = str((row.get("resolution") or {}).get("option")
                          or "")
             if option == "allow":
+                row_ext = (row.get("external")
+                           if isinstance(row.get("external"), dict) else {})
+                row_fp = str(row_ext.get("content_fingerprint") or "")
+                if fp and row_fp and row_fp != fp:
+                    return {"decision": "deny", "gate_id": gate_id,
+                            "detail": ("批准的对象内容指纹与当前调用不一致"
+                                       "（被审对象已变化），原批准不适用；"
+                                       "请重新发起审批")}
                 return {"decision": "allow", "gate_id": gate_id,
-                        "detail": "裁决人已批准这一次调用"}
+                        "detail": "裁决人已批准这一次调用",
+                        "content_fingerprint": fp}
             return {"decision": "deny", "gate_id": gate_id,
                     "detail": f"裁决人拒绝（{option or 'deny'}），"
                               "未执行，换路继续"}

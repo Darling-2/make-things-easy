@@ -132,7 +132,7 @@ def test_shell_resolution(tmp: Path) -> None:
         try:
             SHELL.resolve("empty-role")
             raise AssertionError("空壳应报错")
-        except DRIVERS.DriverConfigError:
+        except DRIVERS.DriverConfigError:  # noqa: swallow（空壳必须报错：这里就是预期分支）
             pass
         rows = {row["name"]: row for row in DRIVERS.describe()["drivers"]}
         check("描述里有壳", rows.get("shell-api", {}).get("type") == "shell",
@@ -384,8 +384,11 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
             check("宿主 secret 路径不可见",
                   "HOSTSECRET" not in tool_text, tool_text[:200])
         else:
-            check("无 bwrap 时明确标注降级",
-                  "沙箱降级" in tool_text, tool_text[:200])
+            # 无 bwrap 且未显式 opt-in：默认 fail-closed 拒绝执行（"命令未执行"），
+            # 不再走"降级标注后照跑"；两种措辞都说明没有假装隔离。
+            check("无 bwrap 时明确标注降级或拒绝执行",
+                  "沙箱降级" in tool_text or "命令未执行" in tool_text,
+                  tool_text[:200])
 
         # 负向：没装 bwrap → 降级事件 + 结果标注，不假装已隔离
         before = obslog.counters().get(
@@ -447,6 +450,26 @@ def test_windows_command_guard() -> None:
         check(f"Windows 护栏拒绝 {cmd}", bool(_win_command_allowed(cmd)), cmd)
 
 
+def test_exec_nproc_limit() -> None:
+    """exec 子进程 NPROC 上限：默认不能低于现代桌面已有线程数（否则 fork 即 EAGAIN）。"""
+    import os
+    import resource
+    from unittest.mock import patch
+    from agent_stack.ports import exec as PEXEC
+    with patch.dict(os.environ, {"AGENT_STACK_EXEC_NPROC": ""}):
+        limits = dict(PEXEC._desired_limits())
+        nproc = limits.get(resource.RLIMIT_NPROC, 0)
+        check("默认 NPROC 上限足够高（≥2048）", nproc >= 2048, str(nproc))
+    with patch.dict(os.environ, {"AGENT_STACK_EXEC_NPROC": "1234"}):
+        limits = dict(PEXEC._desired_limits())
+        check("NPROC 可由 env 覆盖",
+              limits.get(resource.RLIMIT_NPROC) == 1234)
+    with patch.dict(os.environ, {"AGENT_STACK_EXEC_NPROC": "bad"}):
+        limits = dict(PEXEC._desired_limits())
+        check("坏 env 回落默认",
+              limits.get(resource.RLIMIT_NPROC, 0) >= 2048)
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -461,6 +484,7 @@ def main() -> int:
             test_windows_command_guard()
             test_api_agent_run_command_sandboxed(tmp)
             test_session_uses_api_shell(tmp)
+            test_exec_nproc_limit()
         print("全部通过")
         return 0
     except AssertionError as exc:

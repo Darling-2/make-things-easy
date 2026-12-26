@@ -43,7 +43,8 @@ sink 未安装而开关已开时 **fail-closed 不执行**——审批面坏了�
 mtime+size 缓存，改配置下一次调用即生效不用重启。
 
 开关 ``AGENT_STACK_TOOL_APPROVAL`` 默认关：关时调用方不咨询本模块，
-行为与接线前逐字节一致。接线面：api_agent 执行点（第十三批）+
+行为与接线前逐字节一致——**但硬黑名单不随开关关闭**（见下）。
+接线面：api_agent 执行点（第十三批）+
 CLI/Hermes 路径的 MCP 调用入口 ``agent-stack mcp call``
 （第十四批，scripts/mcp-tools.py 组合根装 sink）。**边界**：
 Hermes 等 CLI 运行时内部原生工具（shell/file）在本系统无拦截点，
@@ -55,6 +56,13 @@ Hermes 等 CLI 运行时内部原生工具（shell/file）在本系统无拦截�
 参数摘要进 gate 问题前先脱敏（``ports.obslog.redact``，与 guardrails
 同口径）并截断：审批人要看清批的是什么，但密钥形状不进账本；
 write_file 只带路径+字节数+短预览，不把整文件塞进 gate。
+
+硬黑名单（2026-12-26，R2）：极端破坏命令（不可逆清盘、fork bomb、写块
+设备、改分区表、关机重启）**即使 ``AGENT_STACK_TOOL_APPROVAL=off`` 或
+配置 allow 规则也拒绝**——off 只关审批，不关硬黑名单。判定实现在
+``runtime.sandbox.hard_deny_reason``（api_agent 执行点与 MCP 面共用），
+命中写 ``tool.hard_deny`` 事件账；批准绑定被审对象内容指纹
+（``content_fingerprint``），执行前复核不一致即拒绝并要求重新审批。
 """
 from __future__ import annotations
 
@@ -68,6 +76,7 @@ from pathlib import Path
 from typing import Mapping
 
 from agent_stack.ports.obslog import redact
+from agent_stack.runtime import sandbox as _sandbox
 from agent_stack.runtime.paths import config_file as _paths_config_file
 
 ENV = "AGENT_STACK_TOOL_APPROVAL"
@@ -113,6 +122,29 @@ _WRITE_VERBS = {
 def enabled() -> bool:
     """总开关。默认关；写错词按关（笔误不能悄悄改变执行语义）。"""
     return os.environ.get(ENV, "").strip().lower() in _TRUTHY
+
+
+def hard_deny_reason(tool: str, arguments: Mapping | None = None) -> str:
+    """硬黑名单判定（不依赖审批开关/策略配置）：返回拒绝原因，空串=放行。"""
+    return _sandbox.hard_deny_reason(tool, dict(arguments or {}))
+
+
+def audit_hard_deny(tool: str, reason: str,
+                    context: Mapping | None = None) -> None:
+    """硬黑名单命中写事件账（WARNING 级进 events.jsonl；失败不抛）。"""
+    try:
+        import logging as _logging
+        from agent_stack.ports import obslog as _obs
+        ctx = dict(context or {})
+        _obs.log_event(
+            _obs.get_logger("agent_stack.agents.tool_approval"),
+            "tool.hard_deny", level=_logging.WARNING,
+            tool=str(tool or ""), reason=str(reason or "")[:200],
+            topic=str(ctx.get("topic") or ""),
+            key=str(ctx.get("key") or ""),
+            role=str(ctx.get("role") or ""))
+    except Exception:  # noqa: BLE001  # noqa: swallow（审计写失败不改变拒绝结论）
+        pass
 
 
 class PolicyError(ValueError):
@@ -319,16 +351,35 @@ class ApprovalOutcome:
     allowed: bool
     decision: str           # read-only|policy-allow|policy-deny|
                             # allow|deny|timeout|cancelled|
-                            # unavailable|error
+                            # unavailable|error|fingerprint-mismatch
     gate_id: str = ""
     detail: str = ""
     source: str = "verb"    # verb|config:*（判定来源，见 ToolRisk）
+    content_fingerprint: str = ""
 
     def to_dict(self) -> dict:
         return {"tool": self.tool, "category": self.category,
                 "allowed": self.allowed, "decision": self.decision,
                 "gate_id": self.gate_id, "detail": self.detail,
-                "source": self.source}
+                "source": self.source,
+                "content_fingerprint": self.content_fingerprint}
+
+
+def content_fingerprint(tool: str, arguments: Mapping | None) -> str:
+    """被审对象内容指纹：工具名 + 规范化参数（key 排序）的 sha256。
+
+    **批准只对这一份内容有效**：参数（待执行命令/写入内容/文件 diff 摘要）
+    在批准后变了，指纹就变，执行前复核会拒绝并要求重新审批。
+    只存哈希不存原文（参数里可能有密钥/整文件内容）；不可 JSON 序列化的
+    参数退 repr（同输入稳定）。
+    """
+    try:
+        raw = json.dumps(dict(arguments or {}), ensure_ascii=False,
+                         sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):  # noqa: swallow（不可序列化参数退 repr，指纹仍稳定）
+        raw = repr(dict(arguments or {}))
+    src = f"{str(tool or '').strip()}\x00{raw}"
+    return "fp-" + hashlib.sha256(src.encode("utf-8")).hexdigest()[:32]
 
 
 def _verbs(tool: str) -> list[str]:
@@ -458,6 +509,16 @@ def request_approval(tool: str, arguments: Mapping | None = None,
     （policy-deny，不建 gate），ask 才进 gate。
     """
     ctx = dict(context or {})
+    fp = content_fingerprint(tool, arguments)
+    hard = hard_deny_reason(tool, arguments)
+    if hard:
+        # 硬黑名单优先于一切策略/开关：配置 allow 也不能放行。
+        audit_hard_deny(tool, hard, ctx)
+        return ApprovalOutcome(
+            tool=str(tool or "").strip(), category=EXECUTE, allowed=False,
+            decision="hard-deny", source="hard-deny",
+            detail=f"硬黑名单拒绝（不因审批关闭/策略 allow 放行）：{hard}",
+            content_fingerprint=fp)
     try:
         risk = classify_tool(
             tool, arguments, role=str(ctx.get("role") or ""),
@@ -467,24 +528,27 @@ def request_approval(tool: str, arguments: Mapping | None = None,
             tool=str(tool or "").strip(), category=UNKNOWN,
             allowed=False, decision="error", source="config",
             detail=f"工具审批策略配置非法，fail-closed 不执行：{exc}"
-                   [:500])
+                   [:500], content_fingerprint=fp)
     if risk.action == DENY:
         return ApprovalOutcome(tool=risk.tool, category=risk.category,
                                allowed=False, decision="policy-deny",
-                               detail=risk.reason, source=risk.source)
+                               detail=risk.reason, source=risk.source,
+                               content_fingerprint=fp)
     if not risk.needs_approval:
         return ApprovalOutcome(
             tool=risk.tool, category=risk.category, allowed=True,
             decision=("policy-allow" if risk.source != "verb"
                       else "read-only"),
-            detail=risk.reason, source=risk.source)
+            detail=risk.reason, source=risk.source,
+            content_fingerprint=fp)
     if APPROVAL_SINK is None:
         return ApprovalOutcome(
             tool=risk.tool, category=risk.category, allowed=False,
             decision="unavailable",
             detail="工具审批开关已开但 APPROVAL_SINK 未安装"
                    "（flow 层 install_tool_approval_sink 未调用），"
-                   "fail-closed 不执行", source=risk.source)
+                   "fail-closed 不执行", source=risk.source,
+            content_fingerprint=fp)
     request = {
         "tool": risk.tool, "category": risk.category,
         "reason": risk.reason,
@@ -495,6 +559,8 @@ def request_approval(tool: str, arguments: Mapping | None = None,
         "role": str(ctx.get("role") or ""),
         "policy_source": risk.source,
         "dedupe_key": _dedupe_key(risk.tool, arguments, ctx),
+        # 审批绑定被审对象内容指纹：gate 记录它，裁决放行时回传核对。
+        "content_fingerprint": fp,
     }
     try:
         out = APPROVAL_SINK(request)
@@ -504,13 +570,13 @@ def request_approval(tool: str, arguments: Mapping | None = None,
             decision="error",
             detail=f"审批面故障（fail-closed 不执行）: "
                    f"{type(exc).__name__}: {exc}"[:300],
-            source=risk.source)
+            source=risk.source, content_fingerprint=fp)
     if not isinstance(out, Mapping):
         return ApprovalOutcome(
             tool=risk.tool, category=risk.category, allowed=False,
             decision="error",
             detail="审批面故障（fail-closed 不执行）: sink 返回非 dict",
-            source=risk.source)
+            source=risk.source, content_fingerprint=fp)
     decision = str(out.get("decision") or "").strip().lower()
     if decision not in ("allow", "deny", "timeout", "cancelled",
                         "error"):
@@ -519,13 +585,46 @@ def request_approval(tool: str, arguments: Mapping | None = None,
             decision="error",
             gate_id=str(out.get("gate_id") or ""),
             detail=f"审批面故障（fail-closed 不执行）: "
-                   f"未知 decision {decision!r}", source=risk.source)
+                   f"未知 decision {decision!r}", source=risk.source,
+            content_fingerprint=fp)
+    out_fp = str(out.get("content_fingerprint") or "")
+    if decision == "allow" and out_fp and out_fp != fp:
+        # sink 批准的是另一份内容（指纹不一致）：拒绝并要求重新审批。
+        return ApprovalOutcome(
+            tool=risk.tool, category=risk.category, allowed=False,
+            decision="fingerprint-mismatch",
+            gate_id=str(out.get("gate_id") or ""),
+            detail=("审批返回的对象内容指纹与本次调用不一致（被审对象已变化），"
+                    "原批准不适用；请重新发起审批"),
+            source=risk.source, content_fingerprint=fp)
     return ApprovalOutcome(
         tool=risk.tool, category=risk.category,
         allowed=decision == "allow", decision=decision,
         gate_id=str(out.get("gate_id") or ""),
         detail=str(out.get("detail") or "")[:500],
-        source=risk.source)
+        source=risk.source, content_fingerprint=fp)
+
+
+def verify_approved_call(outcome: ApprovalOutcome, tool: str,
+                         arguments: Mapping | None = None) -> ApprovalOutcome:
+    """执行前复核：被审对象内容是否仍是批准时的那一份。
+
+    参数/命令/写入内容在批准后被改动（TOCTOU 或复用旧批准）→ 拒绝并
+    要求重新审批（decision=fingerprint-mismatch）。只对 `allowed=True`
+    且带指纹的结论生效；无指纹的旧结论按原样返回（兼容旧 sink）。
+    """
+    if not outcome.allowed or not outcome.content_fingerprint:
+        return outcome
+    now_fp = content_fingerprint(tool, arguments)
+    if outcome.content_fingerprint == now_fp:
+        return outcome
+    return ApprovalOutcome(
+        tool=str(tool or outcome.tool), category=outcome.category,
+        allowed=False, decision="fingerprint-mismatch",
+        gate_id=outcome.gate_id,
+        detail=("被审对象内容在批准后发生变化（指纹不一致），原批准不适用；"
+                "请重新发起审批"),
+        source=outcome.source, content_fingerprint=now_fp)
 
 
 __all__ = [
@@ -534,5 +633,7 @@ __all__ = [
     "APPROVAL_SINK", "ToolRisk", "ApprovalOutcome",
     "PolicyError", "ToolRule", "ToolPolicy",
     "enabled", "classify_tool", "summarize_arguments",
-    "request_approval", "parse_policy", "load_policy", "policy_path",
+    "request_approval", "content_fingerprint", "verify_approved_call",
+    "hard_deny_reason", "audit_hard_deny",
+    "parse_policy", "load_policy", "policy_path",
 ]

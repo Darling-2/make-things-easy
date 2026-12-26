@@ -204,7 +204,8 @@ def _wait_if_all_cooling(cap: float = 45.0) -> bool:
 
 def _chat_with_budget(model: str, prompt: str, system: str,
                       max_tokens: int, timeout: int, *, agent: str,
-                      kind: str, provider: str = "") -> str:
+                      kind: str, provider: str = "",
+                      session_id: str = "") -> str:
     """一次补全 + 预算自适应重试（有界，至多 3 次 HTTP 尝试）。
 
     空内容/截断（EMPTY/TRUNCATED）多半是 reasoning 烧完 max_tokens：
@@ -217,8 +218,16 @@ def _chat_with_budget(model: str, prompt: str, system: str,
     cur = max(1, int(max_tokens or _TB.TEXT_TOKENS))
     out = ""
     for _try in range(3):
-        out = _gw.gateway().chat(model, prompt, system, cur, timeout,
-                                 agent=agent, kind=kind, provider=provider)
+        gw = _gw.gateway()
+        if session_id:
+            out = gw.chat(model, prompt, system, cur, timeout,
+                          agent=agent, kind=kind, provider=provider,
+                          session_id=session_id)
+        else:
+            # 不给会话标识时保持旧调用形状（测试/适配层对 chat 的桩不会因
+            # 多一个默认参数而 TypeError）。
+            out = gw.chat(model, prompt, system, cur, timeout,
+                          agent=agent, kind=kind, provider=provider)
         if out.startswith((_gw.EMPTY_MARK, _gw.TRUNCATED_MARK)):
             nxt = _TB.escalate(cur)
             if nxt > cur:
@@ -245,7 +254,8 @@ def _fail_unless_truncated(model: str, provider: str, out: str) -> None:
 @bounded
 def complete(prompt: str, *, kind: str = "chat", model: str = "",
              system: str = "", max_tokens: int = _TB.TEXT_TOKENS,
-             timeout: int = 180, agent: str = "") -> str:
+             timeout: int = 180, agent: str = "",
+             session_id: str = "") -> str:
     """一次补全。`model` 为空时按**能力排序**逐条试。
 
     每条失败都会上报给策略引擎（设冷却），所以下一轮不会又撞同一个；
@@ -253,7 +263,7 @@ def complete(prompt: str, *, kind: str = "chat", model: str = "",
     """
     if model:
         return _chat_with_budget(model, prompt, system, max_tokens, timeout,
-                                 agent=agent, kind=kind)
+                                 agent=agent, kind=kind, session_id=session_id)
 
     for _round in range(2):
         cands = _candidates(kind, "", agent)
@@ -266,7 +276,8 @@ def complete(prompt: str, *, kind: str = "chat", model: str = "",
             if policy.cooling_left(m, prov) > 0:
                 continue   # 快照后被并发伙伴打进冷却：跳过，不硬跑
             out = _chat_with_budget(m, prompt, system, max_tokens, timeout,
-                                    agent=agent, kind=kind, provider=prov)
+                                    agent=agent, kind=kind, provider=prov,
+                                    session_id=session_id)
             if not out.startswith(ERR):
                 policy.ok(m, prov)
                 return out
@@ -280,10 +291,11 @@ def complete(prompt: str, *, kind: str = "chat", model: str = "",
 
 
 def chat_as(model: str, prompt: str, timeout: int = 180, system: str = "",
-            max_tokens: int = _TB.TEXT_TOKENS, agent: str = "") -> str:
+            max_tokens: int = _TB.TEXT_TOKENS, agent: str = "",
+            session_id: str = "") -> str:
     """指定模型（兼容旧的 life.chat(model, prompt, timeout, system, max_tokens)）。"""
     return _chat_with_budget(model, prompt, system, max_tokens, timeout,
-                             agent=agent, kind="chat_as")
+                             agent=agent, kind="chat_as", session_id=session_id)
 
 
 # ── JSON 解析（模型常把 JSON 包在 ``` 里或前后带解释）──────────
@@ -326,7 +338,8 @@ def _looks_truncated_json(text: str) -> bool:
 def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
                   system: str = "", max_tokens: int = _TB.JSON_TOKENS,
                   timeout: int = 180, exclude_family: str = "",
-                  agent: str = "", max_score: float | None = None) -> dict:
+                  agent: str = "", max_score: float | None = None,
+                  session_id: str = "") -> dict:
     """要一段 JSON。**上游故障按能力顺序换候选**；格式不对原地重试一次。"""
     sys_msg = system or "只输出 JSON 对象，不要任何其他内容。"
     if model:
@@ -349,7 +362,8 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
             continue   # 快照后被并发伙伴打进冷却：跳过，不硬跑（换环内下一条）
         used_before = int(budget.used) if budget is not None else 0
         raw = _chat_with_budget(m, prompt, sys_msg, max_tokens, timeout,
-                                agent=agent, kind=kind, provider=prov)
+                                agent=agent, kind=kind, provider=prov,
+                                session_id=session_id)
         if budget is not None and budget.used > used_before:
             any_admitted = True
         if raw.startswith(ERR):
@@ -374,7 +388,7 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
             m, "上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
                "第一个字符必须是 {，最后一个必须是 }。\n\n" + prompt,
             sys_msg, retry_tokens, timeout, agent=agent, kind=kind,
-            provider=prov)
+            provider=prov, session_id=session_id)
         if budget is not None and budget.used > used_before_retry:
             any_admitted = True
         if raw2.startswith(ERR):
@@ -405,7 +419,7 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
 def review(payload: str, *, exclude_family: str = "", kind: str = "review",
            max_tokens: int = _TB.JSON_TOKENS, timeout: int = 180,
            model: str = "", agent: str = "reviewer",
-           difficulty: str = "") -> dict:
+           difficulty: str = "", session_id: str = "") -> dict:
     """交给**另一个家族**的模型判。返回 dict（含 auditor_model / audited_at）。
 
     同模型给自己打分系统性偏高（self-preference bias），所以这里默认按
@@ -418,7 +432,8 @@ def review(payload: str, *, exclude_family: str = "", kind: str = "review",
                       exclude_family=exclude_family, agent=agent,
                       max_score=policy.ceiling_for(difficulty),
                       system="只输出 JSON 对象，不要任何其他内容。",
-                      max_tokens=max_tokens, timeout=timeout)
+                      max_tokens=max_tokens, timeout=timeout,
+                      session_id=session_id)
     # complete_json 已经在返回值里带了 auditor_model（可能是轮转后的那个），
     # 这里不要再补——原来的 `m` 在改成候选链之后已经不存在了，
     # 留着它就是一个 NameError（2026-10-30 E2E 实测炸在这里）。
@@ -448,7 +463,7 @@ def acquire(agent: str = "", exclude_family: str = "",
             difficulty: str = "", provider: str = "",
             max_score: float | None = None, affinity: str = "",
             hermes_only: bool = False, max_p95_ms: int = 0,
-            kind: str = "") -> dict | None:
+            kind: str = "", hold: bool = True) -> dict | None:
     """给某个 agent 分配模型。
 
     `difficulty`（light/normal/heavy）会设一个**能力上限**：机械活只用
@@ -464,7 +479,7 @@ def acquire(agent: str = "", exclude_family: str = "",
     return policy.acquire(agent, exclude_family, difficulty=difficulty,
                           provider=provider, max_score=max_score,
                           affinity=affinity, hermes_only=hermes_only,
-                          max_p95_ms=max_p95_ms, kind=kind)
+                          max_p95_ms=max_p95_ms, kind=kind, hold=hold)
 
 
 def release(agent: str = "") -> None:

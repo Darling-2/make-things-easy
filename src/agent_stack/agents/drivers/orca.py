@@ -51,17 +51,26 @@ Orca 在这里只是一个"把这一轮交给外部 worker 并回收 worker_done
   · 有：`orchestration task-list`、`dispatch-show --task <id>`、
     `worker-show --dispatch <id>`、`worker-read --dispatch <id>
     --limit N`、`check --run <id> --peek`（不消费收件箱）。
-  · **没有** `task-get` / `worker-list`：get_task 用 task-list 过滤
-    + dispatch-show 组合，workers(task_ids) 逐 task 聚合
-    dispatch-show，明示是派生不是 Orca 原生列表。
+  · **没有** `task-get`：get_task 用 task-list 过滤 + dispatch-show 组合，
+    workers(task_ids) 逐 task 聚合 dispatch-show，明示是派生不是 Orca
+    原生列表（1.4.321 已新增 `worker-list`，本驱动保留派生面兼容旧版）。
   · Task 状态词表（文档）：pending/ready/dispatched/completed/
     failed/blocked。查询形状从严：缺 id、状态不在词表、列表元素
     非 dict 一律抛 OrcaQueryError，不猜不补默认值冒充读到了。
 
-版本 pin 与契约漂移（第四十七批）：
-  · 本驱动核实的是 2026-12-22 版官方编排文档的命令面，
-    **没有核实过任何 Orca 发布版本号**（真桌面端未联调），
-    故不编造默认 pin。部署方把实测通过契约测试的版本写进
+版本 pin 与契约漂移（第四十七批 + 2026-12-26 真机联调）：
+  · 本驱动核实的是 2026-12-22 版官方编排文档的命令面；2026-12-26 在
+    macOS /Applications/Orca.app **1.4.321** 上做了隔离 headless serve
+    联调，实测通过：`status --json`（多行 pretty JSON，`result.runtime.
+    reachable` 判活）、`orchestration run-create`、`task-create --run`、
+    `task-list --run`、`dispatch-show`（未派发时 `result.dispatch=null`）、
+    `check --run --peek`。真机差异已修：编排写命令必须有调用方终端身份
+    （`ORCA_TERMINAL_HANDLE` 或 `--from <handle>`；驱动用 opts.
+    terminal_handle 或同名 env 给每个子进程注入）；`worker-start` 必须
+    `--agent <id>` 或 `--terminal <handle>` 二选一；`task-create` 传
+    `--run`。`worker-start` 真派真实 agent 未做真机联调（避免真模型调用），
+    仍以假 CLI 契约测试 + 命令面 schema 为准。
+  · 仍不编造默认 pin：部署方把实测通过契约测试的版本写进
     opts.pinned_version 或环境变量
     AGENT_STACK_ORCA_PINNED_VERSION，驱动/doctor 探测
     `orca --version` 与 pin 比对：一致 match、不一致 drift、
@@ -90,6 +99,16 @@ PROTOCOL = "agent-stack/orca@1"
 # 命令面核实依据：2026-12-22 版官方编排文档。不是发布版本号，
 # 不冒充 pin；pin 由部署方实测后经 opts/env 声明（见模块头）。
 VERIFIED_COMMAND_SURFACE = "2026-12-22"
+#: 2026-12-26 真机联调核实版本（macOS /Applications/Orca.app 1.4.321）：
+#: status --json（多行 pretty JSON，result.runtime.reachable 判活）、
+#: run-create / task-create --run / task-list --run / dispatch-show（未派发
+#: 时 result.dispatch=null）/ check --run --peek 均实测通过；编排写命令需要
+#: 调用方终端身份（ORCA_TERMINAL_HANDLE 或 --from <handle>，见下）。
+VERIFIED_REAL_VERSION = "1.4.321"
+#: 调用方终端身份环境变量（真机 1.4.321 编排写命令必需）：外部 coordinator
+#: 用 `orca terminal create --worktree <wt> --command "sleep ..."` 拿到 handle
+#: 后写进 opts.terminal_handle 或该 env；驱动每个子进程都会带上它。
+TERMINAL_HANDLE_ENV = "ORCA_TERMINAL_HANDLE"
 PINNED_VERSION_ENV = "AGENT_STACK_ORCA_PINNED_VERSION"
 _VERSION_RE = re.compile(
     r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
@@ -226,6 +245,53 @@ def probe_orca_version(command, pinned: str = "",
     return state
 
 
+def _parse_json_payload(text: str) -> tuple[dict | None, str]:
+    """解析 Orca `--json` 输出：整段 loads → 扫描 `{` raw_decode（兼容多行/提示行）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None, ""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data, ""
+    except ValueError:  # noqa: swallow（非单一 JSON：下面逐对象扫描）
+        pass
+    decoder = json.JSONDecoder()
+    found: dict | None = None
+    idx = 0
+    while True:
+        pos = raw.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(raw[pos:])
+            if isinstance(obj, dict):
+                found = obj
+            idx = pos + max(1, int(end))
+        except ValueError:  # noqa: swallow（这个 `{` 不是 JSON 起点：后移继续找）
+            idx = pos + 1
+    return (found, "") if found is not None else (None, raw)
+
+
+def _status_unavailable_reason(payload) -> str:
+    """从 `status --json` 结果判 Orca runtime 是否真的可达（真机 1.4.321 形状）。
+
+    老版本/假 CLI 没有 `runtime` 字段时返回空串（不误判不可用）。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    runtime = payload.get("runtime")
+    if not isinstance(runtime, dict):
+        return ""
+    if runtime.get("reachable") is False:
+        state = str(runtime.get("state") or "unknown")
+        return f"runtime unreachable（state={state}）"
+    state = str(runtime.get("state") or "").strip().lower()
+    if state in ("not_running", "unavailable", "error", "stopped"):
+        return f"runtime state={state}"
+    return ""
+
+
 def _find_id(payload, *keys: str) -> str:
     """在嵌套 dict/list 里按 key 名找第一个非空字符串 id（容忍形状漂移）。
 
@@ -312,8 +378,11 @@ class OrcaDriver:
 
     opts:
       command         Orca 命令（字符串或 argv 列表）；缺省按 resolve_command
-      agent           Orca agent id（claude/codex/...）；缺省用 req.model，
-                      再缺省不传 --agent（用 Orca 自己的默认）
+      agent           Orca agent id（claude/codex/...）；缺省用 req.model；
+                      真机 1.4.321 要求与 terminal 二选一，都没有时 fail-fast
+      terminal        已有终端 handle（worker-start --terminal；与 agent 二选一）
+      terminal_handle coordinator 调用方身份（ORCA_TERMINAL_HANDLE；真机编排
+                      写命令必需；可用 `orca terminal create` 获取）
       worktree        current（默认）/ new-child / new-top-level
       model           透传 --model（仅部分 agent 支持，Orca 自己校验）
       poll_s          check 轮询间隔秒（默认 2）
@@ -335,6 +404,13 @@ class OrcaDriver:
         self.name = name
         self.command = resolve_command(opts)
         self.agent = str(opts.get("agent") or "").strip()
+        # 已有终端 handle（--terminal）；与 agent 二选一，真机 1.4.321 要求
+        # worker-start 必须给其一。
+        self.terminal = str(opts.get("terminal") or "").strip()
+        # coordinator 调用方身份（env ORCA_TERMINAL_HANDLE / opts.terminal_handle）。
+        self.terminal_handle = str(
+            opts.get("terminal_handle") or opts.get("from_handle")
+            or os.environ.get(TERMINAL_HANDLE_ENV) or "").strip()
         worktree = str(opts.get("worktree") or "current").strip()
         self.worktree = worktree if worktree in _WORKTREE_MODES else "current"
         self.model = str(opts.get("model") or "").strip()
@@ -384,12 +460,19 @@ class OrcaDriver:
 
         argv 列表不用 shell；每条命令都带超时。stdout 不是 JSON 时
         如实报错并带回原文片段，不猜形状。
+        真机 1.4.321 的 `--json` 多为多行 pretty JSON（status/task-list 等），
+        解析先整体 loads，再退回扫描 `{` 用 raw_decode（兼容前缀提示行）。
+        配置了 coordinator 终端身份时每个子进程带 ORCA_TERMINAL_HANDLE。
         """
         argv = [*self.command, *args]
+        env = None
+        if self.terminal_handle:
+            env = dict(os.environ)
+            env[TERMINAL_HANDLE_ENV] = self.terminal_handle
         try:
             proc = subprocess.run(
                 argv, cwd=str(cwd), capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
+                encoding="utf-8", errors="replace", env=env,
                 timeout=max(1.0, timeout_s))
         except FileNotFoundError:
             return 1, {}, (f"Orca 命令不存在：{self.command[0]!r}"
@@ -409,24 +492,16 @@ class OrcaDriver:
         text = (proc.stdout or "").strip()
         if not text:
             return 0, {}, ""
-        # --json 是一行 JSON；容忍前面混入的提示行，取最后一行可解析的。
-        for line in reversed(text.splitlines()):
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                data = json.loads(line)
-            except ValueError:  # noqa: swallow（提示行不是 JSON 就跳过；全行都解析不了时下面如实报错）
-                continue
-            if isinstance(data, dict):
-                if data.get("ok") is False:
-                    err = data.get("error")
-                    detail = (err if isinstance(err, str)
-                              else json.dumps(err, ensure_ascii=False))
-                    return 1, data, f"Orca 返回 ok=false：{detail[:500]}"
-                result = data.get("result")
-                return 0, result if isinstance(result, dict) else data, ""
-        return 1, {}, f"Orca 输出不是 JSON（命令面可能已变动）：{text[:300]}"
+        data, bad = _parse_json_payload(text)
+        if data is not None:
+            if data.get("ok") is False:
+                err = data.get("error")
+                detail = (err if isinstance(err, str)
+                          else json.dumps(err, ensure_ascii=False))
+                return 1, data, f"Orca 返回 ok=false：{detail[:500]}"
+            result = data.get("result")
+            return 0, result if isinstance(result, dict) else data, ""
+        return 1, {}, f"Orca 输出不是 JSON（命令面可能已变动）：{(bad or text)[:300]}"
 
     def _maybe_gate(self, notice: dict, req: RunRequest) -> None:
         """escalation/question → decision gate（开关开时）。
@@ -488,13 +563,32 @@ class OrcaDriver:
         def budget() -> float:
             return min(self.command_timeout_s, max(1.0, deadline - time.time()))
 
+        agent = self.agent or str(req.model or "").strip()
+        if not agent and not self.terminal:
+            # 真机 1.4.321 的 worker-start 要求 --agent 或 --terminal 二选一。
+            return self._fail(
+                started,
+                "Orca worker-start 需要 --agent 或 --terminal（真机 1.4.321 "
+                "要求二选一）：在驱动 opts.agent 或 req.model 指定 Orca "
+                "agent id（如 codex/claude），或 opts.terminal 指定已有终端 handle",
+                meta)
+
         # 1) 探活：Orca 没跑/编排未启用在这里就如实失败，不派活。
-        rc, _status, err = self._call(["status", "--json"], req.cwd, budget())
+        rc, status_payload, err = self._call(
+            ["status", "--json"], req.cwd, budget())
         if rc != 0:
             return self._fail(
                 started,
                 f"Orca 不可用，未派发任何工作：{err}"
-                "（确认 Orca 桌面端在运行且实验性编排已启用）", meta)
+                "（确认 Orca 桌面端/headless serve 在运行且实验性编排已启用）",
+                meta)
+        why = _status_unavailable_reason(status_payload)
+        if why:
+            return self._fail(
+                started,
+                f"Orca 不可用，未派发任何工作：{why}"
+                "（确认 Orca 桌面端/headless serve 在运行且实验性编排已启用）",
+                meta)
 
         # 2) 建 Run + Task。objective/spec 带角色与提示词全文：
         #    worker 的 spec 就是这一轮的任务书，不截断。
@@ -514,7 +608,8 @@ class OrcaDriver:
 
         rc, task_payload, err = self._call(
             ["orchestration", "task-create", "--spec", req.prompt,
-             "--task-title", title, "--json"], req.cwd, budget())
+             "--task-title", title, "--run", run_id, "--json"],
+            req.cwd, budget())
         if rc != 0:
             return self._fail(started, f"Orca task-create 失败：{err}", meta)
         task_id = _find_id(task_payload, "taskId", "task_id", "id")
@@ -525,14 +620,16 @@ class OrcaDriver:
         meta["task_id"] = task_id
 
         # 3) 派 worker。不传任何跳权限参数（见模块 docstring 的冲突说明）。
-        agent = self.agent or str(req.model or "").strip()
         start_args = ["orchestration", "worker-start", "--task", task_id,
-                      "--worktree", self.worktree]
+                      "--worktree", self.worktree, "--run", run_id]
         if self.worktree != "current":
             start_args += ["--name", f"{req.role}-{task_id[-8:]}"]
         if agent:
             start_args += ["--agent", agent]
             meta["agent"] = agent
+        else:
+            start_args += ["--terminal", self.terminal]
+            meta["terminal"] = self.terminal
         if self.model:
             start_args += ["--model", self.model]
         start_args.append("--json")
@@ -642,8 +739,8 @@ class OrcaDriver:
             time.sleep(min(self.poll_s, max(0.05, deadline - time.time())))
 
     # ── 只读查询（第二十三批，命令面核实见模块 docstring）──────
-    def list_tasks(self, cwd=None) -> list[dict]:
-        return _list_tasks(self, cwd)
+    def list_tasks(self, cwd=None, run_id: str = "") -> list[dict]:
+        return _list_tasks(self, cwd, run_id)
 
     def get_task(self, task_id: str, cwd=None) -> dict:
         return _get_task(self, task_id, cwd)
@@ -753,6 +850,11 @@ def _norm_dispatch(raw, *, task_id: str = "") -> dict:
     if not isinstance(raw, dict):
         raise OrcaQueryError(
             f"dispatch 形状不是对象：{type(raw).__name__}")
+    if "dispatch" in raw and raw.get("dispatch") is None:
+        # 真机 1.4.321：task 存在但还没派 worker 时 dispatch-show 返回
+        # {"dispatch": null}；明确报"未派发"，不拿空对象冒充读到了。
+        raise OrcaQueryError(
+            f"Orca task {task_id or '?'} 尚未派发 dispatch（dispatch=null）")
     body = _unwrap(raw, "dispatch", "worker")
     dispatch_id = _msg_field(body, "dispatchId", "dispatch_id", "id")
     if not dispatch_id:
@@ -777,9 +879,13 @@ def _query(self, args: list[str], cwd) -> dict:
     return payload
 
 
-def _list_tasks(self, cwd=None) -> list[dict]:
-    """`orchestration task-list --json` → 归一化 task 列表（从严）。"""
-    payload = _query(self, ["orchestration", "task-list", "--json"], cwd)
+def _list_tasks(self, cwd=None, run_id: str = "") -> list[dict]:
+    """`orchestration task-list [--run <id>] --json` → 归一化 task 列表（从严）。"""
+    args = ["orchestration", "task-list"]
+    if str(run_id or "").strip():
+        args += ["--run", str(run_id).strip()]
+    args.append("--json")
+    payload = _query(self, args, cwd)
     return [_norm_task(t) for t in
             _entity_list(payload, "tasks", "items", "taskList")]
 
@@ -871,6 +977,6 @@ def _peek_inbox(self, run_id: str, cwd=None) -> list[dict]:
 
 
 __all__ = ["OrcaDriver", "OrcaQueryError", "PROTOCOL", "TASK_STATUSES",
-           "TIMEOUT_RC", "VERIFIED_COMMAND_SURFACE",
-           "PINNED_VERSION_ENV", "parse_orca_version",
-           "probe_orca_version", "resolve_command"]
+           "TIMEOUT_RC", "VERIFIED_COMMAND_SURFACE", "VERIFIED_REAL_VERSION",
+           "TERMINAL_HANDLE_ENV", "PINNED_VERSION_ENV",
+           "parse_orca_version", "probe_orca_version", "resolve_command"]

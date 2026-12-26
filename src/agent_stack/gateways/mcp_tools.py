@@ -255,6 +255,17 @@ class McpToolSurface:
         risk = str(entry.get("risk") or classify_tool(
             tool, entry.get("annotations")))
         record["risk"] = risk
+        # 硬黑名单（不可绕过）：命令类参数命中极端破坏模式即拒绝——不依赖
+        # 审批开关（approval=off 也生效），审计账留 denied 记录。
+        from agent_stack.runtime import sandbox as _SANDBOX
+        hard_why = _SANDBOX.hard_deny_reason(str(namespaced), arguments or {})
+        if hard_why:
+            record.update({"phase": "denied", "ok": False,
+                           "error": f"硬黑名单拒绝：{hard_why}"})
+            return {"ok": False, "server": server, "tool": tool,
+                    "risk": risk, "audited": self._write_audit(record),
+                    "error": (f"MCP 工具参数命中硬黑名单（{hard_why}），"
+                              "拒绝执行")}
         if not self._tool_allowed(server, tool, str(namespaced), risk):
             record.update({"phase": "denied", "ok": False,
                            "error": f"{risk} 工具未在 allowed_tools 放行"})

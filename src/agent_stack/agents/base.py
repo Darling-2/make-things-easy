@@ -258,6 +258,12 @@ class Agent:
                      "到点前必须交出**可用的部分结果**（该输出的 JSON / DONE / "
                      "BLOCKED 先写出来），不要为了查全而拖到被强制中断——"
                      "被中断的一轮等于什么都没做。")
+        # 有界用户画像/长期记忆（默认关，见 store/user_memory.py）：会话开始
+        # 冻结一次快照注入；关着时返回空串，提示词与接线前一致。
+        from agent_stack.store import user_memory as UM
+        memory_block = UM.prompt_block()
+        if memory_block:
+            body += "\n\n" + memory_block
         sysmsg = self.prompt()
         # 角色提示词只许出现**一份**。`S.run` 在"新开一条会话"时自己会拼
         # （新会话没有身份就说明不了它是谁），续会话时不拼（记忆里已经有了，

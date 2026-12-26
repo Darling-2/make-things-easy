@@ -1585,6 +1585,16 @@ class Handler(BaseHTTPRequestHandler):
             body = self._api_body(page, lambda: json.dumps(
                 CONSOLE.overview(), ensure_ascii=False).encode())
             self._send(200, body, "application/json; charset=utf-8")
+        elif page == "/api/console/agents":
+            # 执行者视图：本机 CLI agent 注册表 + 路由 + 沙箱策略（只读）。
+            # ?probe=1 才逐个跑 --version（每个有界 2s）；默认不起子进程。
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            probe = str((q.get("probe") or [""])[0]).strip().lower() in (
+                "1", "true", "yes", "on")
+            body = self._api_body(page, lambda: json.dumps(
+                CONSOLE.agents_overview(probe=probe),
+                ensure_ascii=False).encode())
+            self._send(200, body, "application/json; charset=utf-8")
         elif page == "/api/console/cockpit":
             # 任务驾驶舱：与 CLI `flow.py cockpit` 同一份人读投影
             # （apps/cockpit TaskCockpit v1），前端只渲染不算状态。

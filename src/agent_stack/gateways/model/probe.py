@@ -62,6 +62,10 @@ STATES = (OK, BUSY, NO_KEY, GONE)
 # 默认多久算"过期"。和 models.json 的 refresh.max_age_days 是两回事：
 # 那是"目录要不要重抓"，这是"存活结论还准不准"。存活变化快得多。
 DEFAULT_TTL = 1800
+#: `busy`（429/5xx/超时）是"现在忙"，不是"死了"：它的快照最多信 5 分钟。
+#: 30 分钟前的一个 429 会让模型中在该 TTL 内一直排在后面（2026-12-26 排查：
+#: "临时 429 就像被关掉"的一条来源）。ok/no_key/gone 仍按 DEFAULT_TTL。
+BUSY_TTL = 300
 PROBE_PROMPT = "只回复两个字：正常"
 
 _CACHE: tuple[float, dict] | None = None
@@ -146,11 +150,13 @@ def state_of(model: str, provider: str = "", ttl: float | None = None) -> str:
     if not rec:
         return ""
     at = float(rec.get("at") or 0)
+    state = str(rec.get("state") or "")
     if ttl is None:
-        ttl = DEFAULT_TTL
+        # 忙是暂态：短 TTL。否则一个 429 快照会压这个模型半小时。
+        ttl = BUSY_TTL if state == BUSY else DEFAULT_TTL
     if ttl and time.time() - at > float(ttl):
         return ""
-    return str(rec.get("state") or "")
+    return state
 
 
 def info(model: str, provider: str = "") -> dict:

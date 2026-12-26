@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-stack 第一性原理与设计巧思分析</title>
+<style>
+:root{
+  --bg:#f3f5f4; --surface:#ffffff; --surface-subtle:#f7f8f7;
+  --ink:#17201c; --muted:#68736d; --line:#dfe4e1; --line-strong:#cbd3ce;
+  --green:#156b4a; --green-dark:#0e5238; --green-soft:#e7f2ec;
+  --red:#b83b35; --red-soft:#f8e9e7; --amber:#9a6418; --amber-soft:#f8eedc;
+  --blue:#356a91; --blue-soft:#e7eff5;
+  --code-bg:#0f1a16; --code-ink:#d9e6df;
+  --mono:ui-monospace,SFMono-Regular,"Cascadia Code","JetBrains Mono",Menlo,Consolas,monospace;
+  font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink); background:var(--bg);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;line-height:1.7;font-size:15px}
+a{color:var(--green);text-decoration:none}
+a:hover{text-decoration:underline}
+.layout{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh}
+/* ---------- 侧边 TOC ---------- */
+.toc{position:sticky;top:0;height:100vh;overflow-y:auto;background:#17231e;color:#edf4f0;padding:22px 16px;border-right:1px solid #25362e}
+.toc .brand{display:flex;align-items:center;gap:11px;padding:0 6px 22px}
+.toc .brand-mark{display:grid;place-items:center;width:38px;height:38px;background:#e7f2ec;color:var(--green-dark);font-weight:800;border-radius:8px;font-size:12px;letter-spacing:.5px}
+.toc .brand strong{display:block;font-size:14px}
+.toc .brand span{display:block;margin-top:2px;color:#97a89f;font-size:11px}
+.toc nav{display:grid;gap:2px}
+.toc a{display:block;padding:7px 10px;border-radius:6px;color:#aebdb5;font-size:13px;border-left:2px solid transparent;transition:.15s}
+.toc a:hover{color:#fff;background:rgba(255,255,255,.06);text-decoration:none}
+.toc a.active{color:#fff;background:#274337;border-left-color:#4fbf8d}
+.toc a.l2{padding-left:24px;font-size:12.5px;color:#8fa29a}
+.toc .toc-label{padding:14px 10px 6px;font-size:10.5px;letter-spacing:1.5px;color:#6f8379;text-transform:uppercase}
+main{min-width:0}
+/* ---------- Hero ---------- */
+.hero{background:linear-gradient(135deg,#0e5238 0%,#14573f 45%,#1d3b30 100%);color:#edf4f0;padding:56px 0 44px}
+.hero .wrap{max-width:940px;margin:0 auto;padding:0 32px}
+.hero .kicker{display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:2px;color:#9dcdb6;text-transform:uppercase;font-weight:600}
+.hero .kicker::before{content:"";width:26px;height:2px;background:#4fbf8d}
+.hero h1{margin:14px 0 10px;font-size:32px;line-height:1.25}
+.hero p{margin:0;color:#b9c9c1;max-width:74ch;font-size:15px}
+.hero .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.hero .chip{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);padding:6px 12px;border-radius:999px;font-size:12px;color:#d8e5de}
+.hero .chip b{color:#fff;font-weight:600}
+.hero .conclusion{margin-top:24px;padding:16px 18px;border-radius:10px;background:rgba(255,255,255,.07);border-left:3px solid #4fbf8d;font-size:14px;color:#cfe0d7}
+/* ---------- 正文 ---------- */
+.content{max-width:940px;margin:0 auto;padding:48px 32px 90px}
+section{margin-top:52px}
+section:first-child{margin-top:0}
+h2{font-size:24px;margin:0 0 6px;display:flex;align-items:center;gap:12px}
+h2 .sec-no{font-size:13px;font-weight:700;color:#fff;background:var(--green);width:30px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none}
+h3{font-size:17.5px;margin:34px 0 10px;color:#14352a}
+h4{font-size:15px;margin:22px 0 8px;color:#0e5238}
+p{margin:10px 0;color:#2c3731}
+.lead{border-left:3px solid var(--green);padding:10px 16px;background:var(--green-soft);border-radius:0 8px 8px 0;font-size:14.5px;color:#173b2d;margin:14px 0}
+/* ---------- 代码框 ---------- */
+.codebox{margin:16px 0;border-radius:10px;overflow:hidden;border:1px solid #1c2d25;background:var(--code-bg);box-shadow:0 6px 18px rgba(20,40,32,.12)}
+.codebox .bar{display:flex;align-items:center;gap:8px;padding:8px 14px;background:#14221c;border-bottom:1px solid #22352c;color:#7f9a8e;font-size:11.5px}
+.codebox .bar .dot{width:9px;height:9px;border-radius:50%}
+.codebox .bar .dot:nth-child(1){background:#f0635c}.codebox .bar .dot:nth-child(2){background:#e2b25c}.codebox .bar .dot:nth-child(3){background:#5fc98a}
+.codebox .bar .fname{margin-left:6px;font-family:var(--mono);color:#9fb6ab}
+.codebox pre{margin:0;padding:16px 18px;overflow-x:auto;font-family:var(--mono);font-size:12.8px;line-height:1.65;color:var(--code-ink)}
+.codebox pre code{font-family:inherit;background:none;color:inherit;padding:0}
+.tok-c{color:#6d8a7e;font-style:italic}
+.tok-s{color:#e6c97a}
+.tok-k{color:#7fd6a8;font-weight:600}
+.tok-n{color:#86c5e8}
+.tok-f{color:#d9a7f0}
+.tok-p{color:#c88fd8}
+/* ---------- 表格 ---------- */
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:13.5px;background:var(--surface);border-radius:10px;overflow:hidden;box-shadow:0 2px 10px rgba(28,41,34,.06)}
+th{background:#eef3f0;color:#24402f;text-align:left;padding:10px 14px;font-size:12.5px;letter-spacing:.3px;border-bottom:1px solid var(--line)}
+td{padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:none}
+td code,li code,p code{font-family:var(--mono);font-size:12px;background:#e9efec;border:1px solid #dbe2de;border-radius:5px;padding:1.5px 6px;color:#0e5238}
+/* ---------- 卡片 / Callout ---------- */
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin:16px 0}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:0 2px 10px rgba(28,41,34,.05)}
+.card h4{margin:0 0 8px}
+.card p{margin:6px 0;font-size:13.5px}
+.card .tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.5px;padding:3px 9px;border-radius:999px;margin-bottom:8px}
+.callout{border-radius:10px;padding:14px 18px;margin:16px 0;font-size:14px;border:1px solid}
+.callout.info{background:var(--blue-soft);border-color:#c9dbe8;color:#234a66}
+.callout.warn{background:var(--amber-soft);border-color:#e8d9b8;color:#6d4712}
+.callout.ok{background:var(--green-soft);border-color:#c4e0d1;color:#14543a}
+.callout.red{background:var(--red-soft);border-color:#ecc9c6;color:#7c2b27}
+.callout .t{font-weight:700;display:block;margin-bottom:4px}
+/* ---------- 分层图 ---------- */
+.layers{display:grid;gap:0;margin:20px 0;border:1px solid var(--line-strong);border-radius:14px;overflow:hidden;background:var(--surface)}
+.layer{padding:16px 20px;border-top:1px solid var(--line)}
+.layer:first-child{border-top:none}
+.layer .lname{font-weight:700;font-size:15px;display:flex;align-items:center;gap:10px}
+.layer .lname .badge{font-size:10.5px;font-weight:800;letter-spacing:1px;padding:3px 8px;border-radius:6px}
+.layer .ldesc{font-size:13px;color:var(--muted);margin-top:4px}
+.layer .lfiles{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.layer .lfiles span{font-family:var(--mono);font-size:11.5px;background:#f0f3f1;border:1px solid var(--line);border-radius:6px;padding:3px 8px;color:#33453c}
+.l-base{background:#e7f2ec}.l-domain{background:#fff}.l-agent{background:#e7eff5}
+.badge-base{background:#c4e0d1;color:#14543a}.badge-domain{background:#e8d9b8;color:#6d4712}.badge-agent{background:#c9dbe8;color:#234a66}
+/* ---------- 流程图 ---------- */
+.flow{display:grid;gap:10px;margin:18px 0}
+.flow .step{display:grid;grid-template-columns:46px 1fr auto;gap:14px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+.flow .idx{width:46px;height:46px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:16px;color:#fff}
+.flow .step .st{font-weight:700;font-size:14px}
+.flow .step .sd{font-size:12.8px;color:var(--muted)}
+.flow .side{font-family:var(--mono);font-size:11px;color:#3f5249;background:#eef2ef;border-radius:7px;padding:4px 9px;white-space:nowrap}
+.flow .join{text-align:center;color:var(--green);font-weight:700;font-size:13px;letter-spacing:3px}
+/* ---------- 时间线 ---------- */
+.master-tl{position:relative;margin:24px 0;padding-left:34px}
+.master-tl::before{content:"";position:absolute;left:13px;top:8px;bottom:8px;width:3px;background:linear-gradient(#156b4a,#356a91)}
+.master-tl .mt{position:relative;margin:0 0 14px}
+.master-tl .mt .dot{position:absolute;left:-32px;top:8px;width:15px;height:15px;border-radius:50%;background:#fff;border:3px solid var(--green)}
+.master-tl .mt .ph{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.master-tl .mt .ph .badge{font-size:11px;font-weight:800;letter-spacing:1px;padding:3px 10px;border-radius:6px}
+.master-tl .mt .ph .date{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.master-tl .mt .ph .commit{font-family:var(--mono);font-size:11.5px;color:#4a5c53;background:#eef2ef;border-radius:6px;padding:2px 8px}
+.master-tl .mt .ph .title{font-weight:700;font-size:15px}
+.master-tl .mt .desc{font-size:13px;color:#3a4a42;margin-top:3px}
+.b-a{background:#e7f2ec;color:#14543a}.b-b{background:#dcefe4;color:#14543a}.b-c{background:#f8eedc;color:#6d4712}
+.b-d{background:#f3e8c9;color:#6d4712}.b-e{background:#e7eff5;color:#234a66}.b-f{background:#e8d9b8;color:#6d4712}
+.b-g{background:#c9dbe8;color:#234a66}.b-h{background:#d9c9e8;color:#4a2a66}
+/* ---------- 巧思可折叠卡 ---------- */
+.clever{display:grid;gap:14px;margin:14px 0}
+.cv{background:var(--surface);border:1px solid var(--line);border-radius:13px;overflow:hidden;box-shadow:0 2px 10px rgba(28,41,34,.05)}
+.cv .cv-h{display:grid;grid-template-columns:44px 1fr auto;gap:14px;align-items:center;padding:13px 18px;background:#fafbfa;border-bottom:1px solid var(--line);cursor:pointer;user-select:none}
+.cv .cv-n{width:44px;height:44px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:15px;color:#fff}
+.cv .cv-t{font-weight:800;font-size:14.5px;line-height:1.4}
+.cv .cv-f{font-family:var(--mono);font-size:11px;color:var(--muted);background:#eef2ef;border-radius:6px;padding:2px 8px;white-space:nowrap}
+.cv .cv-b{display:none;padding:6px 18px 16px}
+.cv.open .cv-b{display:block}
+.cv .cv-b p{font-size:13.6px;color:#33423b}
+.cv .cv-b .why{margin-top:10px;padding:10px 14px;border-radius:9px;background:var(--green-soft);border-left:3px solid var(--green);font-size:13px;color:#173b2d}
+.cv .toggle{color:var(--muted);font-size:18px;transition:.2s}
+.cv.open .toggle{transform:rotate(45deg)}
+/* ---------- 双栏 / 列表 / 响应式 ---------- */
+.dual{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:16px 0}
+.check li{margin:6px 0;list-style:none;padding-left:28px;position:relative}
+.check li::before{content:"✓";position:absolute;left:2px;top:0;color:var(--green);font-weight:800}
+@media(max-width:860px){
+  .layout{grid-template-columns:1fr}
+  .toc{display:none}
+  .hero h1{font-size:25px}
+  .dual{grid-template-columns:1fr}
+  .cv .cv-h{grid-template-columns:40px 1fr}
+  .cv .cv-f{display:none}
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">
+      <div class="brand-mark">WHY</div>
+      <div><strong>第一性原理与巧思</strong><span>基本事实 → 必然设计</span></div>
+    </div>
+    <nav id="tocNav"></nav>
+  </aside>
+  <main>
+    <header class="hero">
+      <div class="wrap">
+        <div class="kicker">Deep Project Analysis · 角度三/四</div>
+        <h1>agent-stack 第一性原理与设计巧思分析</h1>
+        <p>回到不可再分的基本事实，推导哪些设计是必然的，并用 16 项代码巧思验证闭环。</p>
+        <div class="meta"><span class="chip">基本事实 <b>4 条</b></span><span class="chip">巧思 <b>16 项 / 6 层</b></span><span class="chip">证据 <b>文件 + 代码片段</b></span></div>
+        <div class="conclusion"><b>结论先行：</b>每个"我们约定"都要问一句：它能不能变成机器会拦的检查？——这套系统的全部关键设计都服从这条纪律。</div>
+      </div>
+    </header>
+    <div class="content">
+<section id="s1">
+<h2><span class="sec-no">1</span>根本问题与基本事实</h2>
+<h3>根本问题</h3>
+<div class="callout info"><span class="t">说明</span>一个<strong>不可靠、可替换、上下文受限</strong>的模型群体，要在<strong>掉电、并发、崩溃、多平台、长期演化</strong>的运行环境里，可靠、可审计地交付复杂任务成果。</div>
+<h3>三条基本事实</h3>
+<h4>事实①（本体论）：可信度只能来自可验证事实</h4>
+<p>交付是否成立，不由&quot;模型说完成了&quot;决定，而由<strong>产物真实存在（sha256/bytes 与磁盘一致）、验收命令退出码、状态转移合法、证据可追溯</strong>决定。自然语言报告只是待核对的声明。</p>
+<ul>
+<li><strong>它推翻了什么表面答案</strong>：&quot;把汇总报告写漂亮 / 让模型自查一遍 / 相信角色分工&quot;——这些都无法区分&quot;真的做了&quot;和&quot;说做了&quot;。</li>
+<li><strong>代码证据</strong>：<code>flow/delivery_standard.py</code> 模块 docstring 三条件；<code>flow/quad_runner.py</code> 客观 verify 失败不买模型检查者；<code>store/quad.py</code> rev CAS；<code>store/delivery_outbox.py</code> 幂等键。</li>
+</ul>
+<h4>事实②（认知论）：模型能干活，但不能掌权</h4>
+<p>LLM 擅长局部推理、生成、评审，但不具备可靠的一致性保证、权限边界意识与长期记忆；让生产者兼任审查者、让模型自己改关键路径，必然出现&quot;自证正确&quot;与&quot;越权改写&quot;。</p>
+<ul>
+<li><strong>它推翻了什么表面答案</strong>：&quot;给模型更多角色/更详细的 prompt 就能可靠&quot;——prompt 是建议不是约束；&quot;让执行者自己检查&quot;——生产与判断不分离等于没有检查。</li>
+<li><strong>代码证据</strong>：<code>flow/quad_runner.py::_dispatch_checker</code> 由控制面调用、跨家族盲审、<code>family_degraded</code> 显式降级；<code>config/frozen.json</code> + <code>flow/workspace.py::frozen_hit</code>；<code>flow/quad_delegation.py</code> 默认 solo、拆分需证明收益。</li>
+</ul>
+<h4>事实③（工程论）：运行环境与代码库会持续演化，约束必须机器可验证</h4>
+<p>掉电、并发写、进程崩溃、多平台差异、模型/后端更换、十天里五万行的合并——任何&quot;只靠文档/自觉&quot;的约束都会腐烂。因此：写入必须原子、状态必须可恢复、依赖方向必须 AST 锁死、文档与 CLI 必须一致性检查、关键路径必须冻结。</p>
+<ul>
+<li><strong>它推翻了什么表面答案</strong>：&quot;写清楚规范大家就会遵守&quot;——规范会漂移；&quot;测试全绿就安全&quot;——本地跳过 Linux-only 会制造假绿；&quot;兼容旧引擎更稳&quot;——多一条执行路径就多一套要维护的闸门。</li>
+<li><strong>代码证据</strong>：<code>ports/state.py</code> 原子写 + <code>fsync_dir</code>；<code>scripts/arch-map.py --check</code> + <code>tests/test-architecture.py</code>（40/40）；<code>ops/docscheck.py</code>；<code>scripts/lint.py</code>；<code>tests/run-local.py</code> 跳过必须打印原因。</li>
+</ul>
+<h3>事实④（信息论/上下文）：模型注意力有限，上下文必须按预算分层</h3>
+<p>全量塞入文件与历史会挤爆窗口并稀释注意力；正确的做法是<strong>确定性证据包 + 三层递进 + 只读可寻址 + 审计逃生舱</strong>。</p>
+<ul>
+<li><strong>它推翻了什么表面答案</strong>：&quot;上下文越长越好 / 把整个仓库贴给规划者&quot;——噪声淹没信号，且不可复现。</li>
+<li><strong>代码证据</strong>：<code>flow/planner_evidence.py::evidence_pack</code>（只给索引/测试/兄弟决策/失败史，不给文件正文）；<code>flow/context_budget.py</code>（<code>WINDOW_RATIO=0.15</code>、<code>TIER1_MAX_CHARS=2048</code>、Tier3 只读可寻址）。</li>
+</ul>
+</section>
+<section id="s2">
+<h2><span class="sec-no">2</span>从基本事实推导必然设计</h2>
+<table><thead><tr>
+<th>基本事实</th>
+<th>推导</th>
+<th>必然设计</th>
+<th>代码证据</th>
+</tr></thead><tbody>
+<tr><td>① 可信度来自可验证事实</td><td>自述不可信 → 必须插入确定性裁决层</td><td>交付评分卡（产物 sha256/四节报告/验收信号；判不了写 <code>not_evaluated</code>）</td><td><code>flow/delivery_standard.py::evaluate</code>(383)</td></tr>
+<tr><td>①</td><td>模型审查可能被绕过/同谋 → 必须有独立审查与家族隔离</td><td>控制面派检查者 + 跨家族盲审 + <code>family_degraded</code> 抬阈值</td><td><code>flow/quad_runner.py:1105/1223-1252</code></td></tr>
+<tr><td>①</td><td>同一交付可能重复/并发投递 → 必须有幂等与租约</td><td>回执箱幂等键 + 租约 token（<code>hmac.compare_digest</code> + <code>until_ts</code>）</td><td><code>store/delivery_outbox.py:263/496/541</code></td></tr>
+<tr><td>② 模型不能掌权</td><td>模型不能改安全关键路径 → 必须有不可越过的清单</td><td><code>config/frozen.json</code>（46 条）+ 提交/合并前 <code>frozen_hit</code></td><td><code>config/frozen.json</code>、<code>flow/workspace.py:1242</code></td></tr>
+<tr><td>②</td><td>生产者不能自审 → 审查必须由控制面发起、状态转移必须程序执行</td><td><code>_check</code>/<code>_dispatch_checker</code> 控制面调用；<code>ALLOWED_TRANSITIONS</code> + <code>transition</code> 程序落权</td><td><code>flow/quad_runner.py:1201</code>、<code>contracts/unit.py:39</code>、<code>store/quad.py:287</code></td></tr>
+<tr><td>②</td><td>模型会不可用/配置会写坏 → 失败必须显式、不能静默换人</td><td>壳 <code>schema_version</code> 高于当前直接拒绝；无 fallback 点名报错；降级记 <code>meta.degraded</code>/<code>tried</code></td><td><code>agents/shell.py:34/146</code></td></tr>
+<tr><td>③ 环境不可靠</td><td>掉电/并发/崩溃会写坏账 → 写入必须原子、可回滚</td><td><code>mkstemp→fsync→replace→fsync_dir</code>；批量 CAS 预构造 + 逆序补偿；锁内读改写</td><td><code>ports/state.py:108/146/179</code>、<code>store/quad.py:632</code>、<code>store/jsonio.py</code></td></tr>
+<tr><td>③</td><td>约束会腐烂 → 约束必须变成可执行闸门</td><td>AST 分层锁、lint、docscheck、hygiene、privacy-scan、entrypoint-check、CI 矩阵</td><td><code>scripts/arch-map.py</code>、<code>tests/test-architecture.py</code>、<code>ops/*</code></td></tr>
+<tr><td>③</td><td>多路径维护成本指数增长 → 必须收敛执行路径</td><td>删除 legacy unit 引擎/pipeline/shim，Quad 唯一引擎，legacy 明确拒绝</td><td><code>6c4954f</code>、<code>docs/DELETION_PLAN_ZH.md</code></td></tr>
+<tr><td>④ 上下文受限</td><td>规划不能塞全文 → 证据包必须确定、有界、可复现</td><td><code>evidence_pack(workspace, siblings, failures)</code> + 只读调查 ≤2 轮</td><td><code>flow/planner_evidence.py:266</code>、<code>flow/planner_investigation.py</code></td></tr>
+<tr><td>④</td><td>父级上下文有硬上限 → 分层递进 + 按窗口动态预算</td><td>Tier1 常驻摘要 2048 字符 / Tier2 相关推荐 / Tier3 只读可寻址；<code>min(window*0.15, soft_cap)</code></td><td><code>flow/context_budget.py:1-45</code></td></tr>
+</tbody></table>
+</section>
+<section id="s3">
+<h2><span class="sec-no">3</span>代码巧思全景（按层）</h2>
+<h3>3.1 存储 / 持久化层</h3>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">1</span><span class="cv-t">巧思 1：原子写 + 目录刷盘 + 路径越界拒绝</span><span class="cv-f">ports/state.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">ports/state.py</span></div><pre><code data-lang="python">def _resolve(self, name: str) -&gt; Path:
+    p = (self.root / name).resolve()
+    if not p.is_relative_to(self.root.resolve()):
+        raise ValueError(f&quot;状态路径越出根目录：{name!r}&quot;)
+    return p
+
+# write(): 先序列化再 mkstemp → fsync → os.replace → fsync_dir
+payload = json.dumps(data, ensure_ascii=False, indent=1)
+fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + &quot;.&quot;, suffix=&quot;.tmp&quot;)
+with os.fdopen(fd, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+    f.write(payload); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, p); tmp = None; fsync_dir(p.parent)</code></pre></div>
+<p>做什么：状态写入要么完整成功要么保持旧版本；坏数据不产生孤儿 tmp；路径不能逃出状态根；rename 之后连父目录项一起刷盘。</p>
+<div class="why"><b>为什么必然：</b>服务于事实③：掉电/并发/路径注入是运行环境的固有属性。没有 fsync_dir，<code>os.replace</code> 后断电可能&quot;文件内容新、目录项旧&quot;；没有 <code>_resolve</code> 校验，损坏的 name 可读写任意路径。它把&quot;写坏了&quot;从概率事件变成不可能事件。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">2</span><span class="cv-t">巧思 2：批量 CAS 预构造 + 逆序补偿回滚</span><span class="cv-f">store/quad.py::_cas_many</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">store/quad.py::_cas_many</span></div><pre><code data-lang="python"># 所有构造/序列化在任何写入之前完成：坏数据零副作用。
+prepared = []
+for uid, rec in recs.items():
+    ...
+    stamped = SERDE.stamp_record(UNIT_RECORD, fresh.to_dict(), where=str(path))
+    new = (json.dumps(stamped, ensure_ascii=False, sort_keys=True, indent=2)
+           + &quot;\n&quot;).encode(&quot;utf-8&quot;)
+    prepared.append((path, old, new, fresh))
+committed = []
+try:
+    for path, old, new, _fresh in prepared:
+        self._atomic_raw(path, new); committed.append((path, old))
+except Exception:
+    for path, old in reversed(committed):
+        ...  # 回滚已写文件；回滚失败抛 RuntimeError 明示可能不一致
+    raise</code></pre></div>
+<p>做什么：一个 Unit 闭包（父子/兄弟）要么全体 rev 前进，要么全体不变；任一写入失败按逆序恢复旧字节，并区分&quot;回滚成功&quot;与&quot;回滚失败需人工检查&quot;。</p>
+<div class="why"><b>为什么必然：</b>服务于事实①+③：多步推进同一闭包时，&quot;部分 rev 前进&quot;会让后续调度基于矛盾状态做决策。预构造让坏数据零副作用，补偿回滚让 IO 失败不半提交，回滚失败不静默吞掉——错误本身也要可解释。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">3</span><span class="cv-t">巧思 3：锁内读改写事务（update_lines）</span><span class="cv-f">ports/state.py::JsonState.update_lines</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">ports/state.py::JsonState.update_lines</span></div><pre><code data-lang="python">lock = p.with_suffix(p.suffix + &quot;.lock&quot;)
+with lock.open(&quot;a+&quot;) as lf:
+    FILELOCK.lock(lf)
+    try:
+        rows = self.read_lines(name, limit=limit)
+        new = fn(rows)
+        if new is None:
+            return True
+        return self.write_lines(name, new)
+    finally:
+        FILELOCK.unlock(lf)</code></pre></div>
+<p>做什么：给&quot;读出来改完再写回去&quot;的清单类文件（如 <code>needs-human.jsonl</code>）提供跨进程互斥；临时文件写入仍走 <code>write_lines</code> 的原子替换。</p>
+<div class="why"><b>为什么必然：</b>服务于事实③：<code>write_lines</code> 只保证&quot;写&quot;原子，保证不了读改写三步之间没有别的进程插进来；流程闭环与巡检同时整表重写会静默丢待办。锁是唯一能把这个竞态关进临界区的办法。</div>
+</div></div></div>
+<h3>3.2 事务 / 工作区层</h3>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--amber)">4</span><span class="cv-t">巧思 4：冻结区守卫 + 验绿合并</span><span class="cv-f">config/frozen.json · flow/workspace.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">config/frozen.json · flow/workspace.py</span></div><pre><code data-lang="python">hit = frozen_hit(changed)
+if hit:
+    return {&quot;status&quot;: &quot;error&quot;,
+            &quot;detail&quot;: f&quot;分支含冻结区改动，拒绝合并：{hit[:3]}&quot;,
+            &quot;changed&quot;: changed, &quot;conflicts&quot;: []}
+r = _git([&quot;-c&quot;, &quot;user.name=pipe&quot;, &quot;-c&quot;, &quot;user.email=pipe@local&quot;,
+               &quot;merge&quot;, &quot;--no-ff&quot;, &quot;-m&quot;, message, branch], ...)
+if r.returncode == 0:
+    return {&quot;status&quot;: &quot;merged&quot;, ...}
+# 冲突默认 abort 保持主线干净；leave_conflicts=True 才留给解决会话</code></pre></div>
+<p>做什么：隔离分支（并行 task/子 Unit）必须验证通过才能合并；合并前先检查是否动了冻结区（<code>contracts/<strong></code>、<code>ports/</strong></code>、<code>runtime/<strong></code>、<code>store/</strong></code>、<code>flow/quad_*.py</code>、<code>flow/workspace.py</code>、<code>checker</code> 等 46 条）。</p>
+<div class="why"><b>为什么必然：</b>服务于事实②：模型可以写业务代码，但不能改&quot;约束模型自己&quot;的那层（合约/端口/检查者/存储/合并器）。把权限写成清单并在合并前 fail-closed，比在 prompt 里请求&quot;不要改这些文件&quot;可靠得多。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--amber)">5</span><span class="cv-t">巧思 5：隔离分支乐观并发 + 失败不污染兄弟</span><span class="cv-f">flow/workspace.py::merge_isolated_branch</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">flow/workspace.py::merge_isolated_branch</span></div><pre><code data-lang="python"># 验绿才合入共享主线；verify-failed 分支直接丢弃
+# 冲突默认 merge --abort，主线保持干净
+# 合并后由 merged_verify 复验，失败重置到 pre-merge HEAD</code></pre></div>
+<p>做什么：同阶段无依赖 task 各自在轻量 worktree/分支上并行；每个 task 验绿后才 merge；真冲突由单元内汇总 Agent 解决（<code>leave_conflicts=True</code> → <code>finish_conflict_resolution</code>）。</p>
+<div class="why"><b>为什么必然：</b>服务于事实③：并行必然带来合并冲突与失败污染；把&quot;失败&quot;限制在隔离分支内，健康兄弟继续、父级拿 <code>partial_delivery</code> 决定重试/替代/降级，而不是整棵树一起失败。</div>
+</div></div></div>
+<h3>3.3 DSL / 契约层</h3>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">6</span><span class="cv-t">巧思 6：九态转移表 + rev 乐观锁 + extra 前向兼容</span><span class="cv-f">contracts/unit.py · store/quad.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">contracts/unit.py · store/quad.py</span></div><pre><code data-lang="python">ALLOWED_TRANSITIONS = {
+    QuadPhase.INIT.value: {QuadPhase.MICRO_PLANNING.value, QuadPhase.FAILED.value},
+    ...
+    QuadPhase.COMPLETED.value: set(),
+    QuadPhase.FAILED.value: set(),
+}
+
+# store/quad.py::transition
+if rec.rev != expected_rev: raise RuntimeError(f&quot;Unit CAS 冲突：{uid} ...&quot;)
+if to_phase not in ALLOWED_TRANSITIONS.get(rec.phase, set()): ...</code></pre></div>
+<p>做什么：状态只能沿显式转移表走；终态不可再转移；每次转移 rev+1 并用 CAS 防并发覆盖；<code>QuadUnit.extra</code> 保留未知字段，旧版读改写不丢新版字段。</p>
+<div class="why"><b>为什么必然：</b>服务于事实①+③：状态机是&quot;程序落权&quot;的最小载体——合法转移由数据表定义、由程序校验，不依赖模型或调用方自觉；<code>extra</code> 让数据形状可以增量演化而不需要全量迁移。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--blue)">7</span><span class="cv-t">巧思 7：执行壳 schema_version fail-closed + 显式降级链</span><span class="cv-f">agents/shell.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">agents/shell.py</span></div><pre><code data-lang="python">if version &gt; AGENTS_SCHEMA_VERSION:
+    raise DRIVERS.DriverConfigError(
+        f&quot;config/agents.json schema_version={version} 高于本版&quot;
+        f&quot;支持的 {AGENTS_SCHEMA_VERSION}：拒绝按旧语义猜新格式，&quot;
+        &quot;请升级 agent-stack 后再跑&quot;)
+# resolve(): Unit 指定 &gt; 角色 &gt; fallbacks &gt; 默认；无 fallback 时点名报错
+# 有 fallback 时 extra={&quot;degraded&quot;: True, &quot;tried&quot;: [...]} 写进转录</code></pre></div>
+<p>做什么：壳只回答&quot;这一轮谁执行&quot;；未知/未来格式/不可用驱动都显式失败或显式降级并留痕，绝不静默换人。</p>
+<div class="why"><b>为什么必然：</b>服务于事实②+③：后端会换、配置会写坏、版本会升级；&quot;猜新格式&quot;和&quot;静默换人&quot;都会制造不可解释的行为。fail-closed + 降级留痕让每次执行都可回溯到&quot;实际用了谁、为什么&quot;。</div>
+</div></div></div>
+<h3>3.4 领域业务层</h3>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">8</span><span class="cv-t">巧思 8：确定性交付评分卡（判不了 ≠ 正常）</span><span class="cv-f">flow/delivery_standard.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">flow/delivery_standard.py</span></div><pre><code data-lang="python">&quot;&quot;&quot;三件事同时成立：
+1. 交付物真实存在且可校验：evidence.json 的 manifest 每一项都有 sha256/bytes，
+   且与磁盘上的聚合快照逐字节一致。
+2. 报告结构标准化：结论 / 交付物 / 验证 / 限制 四节；限制不能为空。
+3. 可复现的验收信号：有运行级验收输出，不以自述代替。
+判不了 ≠ 正常：没有真实聚合证据时状态是 not_evaluated，不冒充 ready。&quot;&quot;&quot;
+SCORECARD_JSON = &quot;delivery_scorecard.json&quot;
+SCORECARD_SCHEMA = &quot;delivery_scorecard_v1&quot;</code></pre></div>
+<p>做什么：根 F1 前由控制面计算评分卡，写入 F1 材料与证据；用户在 <code>agent-stack result</code> 与 <code>RESULT.md</code> 看到同一份结论。</p>
+<div class="why"><b>为什么必然：</b>服务于事实①：把&quot;交付成立&quot;拆成可机器判定的三项（存在性/结构/验收信号），并给&quot;证据不足&quot;单独状态。没有它，交付结论会退化成模型自述或文档措辞。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--amber)">9</span><span class="cv-t">巧思 9：默认 solo 的委派经济学 + 预算份额 ≤0.85</span><span class="cv-f">flow/quad_delegation.py · budget_envelope.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">flow/quad_delegation.py · budget_envelope.py</span></div><pre><code data-lang="python">MAX_DYNAMIC_CHILDREN = 6
+MAX_DELEGATION_WAVES = 3
+# 默认 solo：拆分必须证明收益大于协调成本
+# validate_children(): 子契约含 deliverable/acceptance/interface/independence
+# allocate_budget_shares(children, total=0.85)：父级保留 ≥15%</code></pre></div>
+<p>做什么：拆分不是仪式——只有并行/上下文隔离/风险隔离收益超过协调、交接、聚合、审查、token 与延迟成本才拆；执行中可发 <code>DELEGATION_JSON</code> 追加子 Unit（单子、每波 ≤6、每 Unit ≤3 波）。</p>
+<div class="why"><b>为什么必然：</b>服务于事实②+④：模型倾向于&quot;多拆几个看起来更努力&quot;，但每个子 Unit 都消耗上下文与预算并增加协调失败面。用确定性经济学 + 预算份额上限把&quot;要不要拆&quot;从风格问题变成可计算约束。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--blue)">10</span><span class="cv-t">巧思 10：跨家族盲审 + family_degraded 抬阈值</span><span class="cv-f">flow/quad_runner.py · ops/checker.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">flow/quad_runner.py · ops/checker.py</span></div><pre><code data-lang="python">single_family = len(families) == 1
+family_degraded = bool(want_independent and single_family)
+independent = want_independent and not family_degraded
+confidence_threshold = 0.75 if family_degraded else 0.5
+evidence_threshold = (0.75 if family_degraded else ...)
+if family_degraded:
+    ... &quot;event&quot;: &quot;unit.checker.family_degraded&quot;, &quot;gate&quot;: label ...</code></pre></div>
+<p>做什么：standard/full 默认要求跨模型家族盲审；只有单一家族时明确降级、记录事件并提高置信/证据门槛（单家族不成为绕过分级的后门）。</p>
+<div class="why"><b>为什么必然：</b>服务于事实①+②：同家族模型容易共享盲区与&quot;礼貌性同意&quot;；但现实中可能只有单一家族可用——降级必须可见且更严格，而不是假装独立。</div>
+</div></div></div>
+<h3>3.5 外部集成 / 存储协议层</h3>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">11</span><span class="cv-t">巧思 11：幂等回执箱 + 租约 fencing</span><span class="cv-f">store/delivery_outbox.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">store/delivery_outbox.py</span></div><pre><code data-lang="python">rid = delivery_id(topic, idempotency_key or request_id, outcome)
+# claim(): 发租约 token + until_ts；重复 claim 读 lease 判断是否过期
+def _lease_ok(row, token):
+    lease = row.get(&quot;delivery_lease&quot;) or {}
+    return (bool(token) and isinstance(lease, dict)
+            and hmac.compare_digest(str(lease.get(&quot;token&quot;) or &quot;&quot;), str(token))
+            and (_num(lease.get(&quot;until_ts&quot;)) or 0.0) &gt;= time.time())</code></pre></div>
+<p>做什么：同一 <code>(topic, request_id, outcome)</code> 只产生一条回执；多 worker 抢同一行时用租约 token 防双发；发送失败 <code>release_claim</code> 退回并退避重试。</p>
+<div class="why"><b>为什么必然：</b>服务于事实①+③：外部投递是&quot;至少一次&quot;语义，没有幂等键会重复交付，没有租约多进程会双发；<code>compare_digest</code> 防 token 时序侧信道。它把&quot;恰好一次&quot;的工程难题收敛到回执箱一处。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--red)">12</span><span class="cv-t">巧思 12：转录脱敏 + 敏感路径拒绝 + 0600 副本</span><span class="cv-f">store/transcripts.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">store/transcripts.py</span></div><pre><code data-lang="python">def redact(text: str) -&gt; str: ...          # 写入前按密钥形状脱敏
+def _sensitive_path(src: Path) -&gt; bool: ...  # 敏感路径拒绝捕获
+# 捕获副本：dest 写 0600，只许属主读；记录 sha256</code></pre></div>
+<p>做什么：每轮（含失败）把提示词/输出/模型/用量/rc/错误/产物复制到 <code>&lt;topic&gt;/captures/</code> 并记 sha256；敏感路径不捕获，密钥形状先脱敏，副本权限 0600。</p>
+<div class="why"><b>为什么必然：</b>服务于事实①+③：可审计性要求保留原始对话与产物，但审计记录本身不能成为泄密面。脱敏 + 权限 + 路径拒绝让&quot;可追溯&quot;与&quot;不泄露&quot;同时成立。</div>
+</div></div></div>
+<h3>3.6 Agent / 协议 / 工具层</h3>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--blue)">13</span><span class="cv-t">巧思 13：规划证据包 + 只读调查循环</span><span class="cv-f">flow/planner_evidence.py · planner_investigation.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">flow/planner_evidence.py · planner_investigation.py</span></div><pre><code data-lang="python">def evidence_pack(workspace, siblings, failures) -&gt; dict:
+    # 确定性：有界工作区索引 / 测试 / 兄弟 spec / 失败史
+    # 不给文件正文，不截断 JSON
+def evidence_text(pack, limit=6000) -&gt; str: ...
+# 调查循环：planner 可先答 {&quot;investigate&quot;: [...]}
+# → 控制面返回有界只读摘录/搜索命中（敏感路径与越界拒绝，最多 2 轮）</code></pre></div>
+<p>做什么：规划者先看确定性证据包，需要更多信息时显式请求只读调查，控制面给有界摘录后再让其提交计划。</p>
+<div class="why"><b>为什么必然：</b>服务于事实④+②：把&quot;模型自由探索仓库&quot;改成&quot;受控信息获取&quot;——有界、可复现、拒绝越界/敏感路径，避免规划被大段无关文本带偏，也避免读取密钥。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--blue)">14</span><span class="cv-t">巧思 14：动态上下文预算 + 三层递进 + 审计逃生舱</span><span class="cv-f">flow/context_budget.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">flow/context_budget.py</span></div><pre><code data-lang="python">WINDOW_RATIO = 0.15
+DEFAULT_SOFT_CAP = 12000
+TIER1_MAX_CHARS = 2048
+# 预算 = min(model_window_chars * 0.15, soft_cap)，不再硬编码 2400
+# Tier1 常驻摘要/契约；Tier2 强相关文件推荐；Tier3 全树只读可寻址 + FTS</code></pre></div>
+<p>做什么：按当前模型窗口动态算预算；默认只把干净策展摘要（<code>forward_out/summary.md</code>、<code>reverse_out/manifest.md</code>）喂给父级；深层明细留在只读路径，由审计逃生舱（<code>inspect_artifact</code>/<code>retrieve</code>）按需查阅并记审计。</p>
+<div class="why"><b>为什么必然：</b>服务于事实④：不同模型窗口差异大，固定 2400 字符要么浪费要么爆窗；三层递进让&quot;常驻信息少而准、细节可寻址、每次越权查阅有审计&quot;。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--amber)">15</span><span class="cv-t">巧思 15：统一准入单一函数 + 探活例外</span><span class="cv-f">runtime/capacity.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">runtime/capacity.py</span></div><pre><code data-lang="python">def system_slots(requested, *, cpu=None, avail_mb=None, active=None, cap=None):
+    # 槽总量 = min(设计上限, 硬件额度)；已满→0；MemAvailable≤300MB→0；
+    # API 饱和→0；CPU≥90% 且已有活跃→0；否则 min(请求, 剩余)
+    # 只有当前一个活跃会话都没有时，才允许起 1 个探活，避免永久停摆</code></pre></div>
+<p>做什么：多 Topic / 同 Topic 多 Unit / 同 Unit 多 task 三层都只问这一个函数；租约目录 + 续租 + 优先级等待队列保证释放顺序（同 Unit task &gt; 同 Topic Unit &gt; 其他 Topic）。</p>
+<div class="why"><b>为什么必然：</b>服务于事实③：并发上限若散落各处会各自为政，要么 OOM 要么永久停摆；单一函数 + &quot;无活跃时允许 1 个探活&quot;把安全与活性同时钉住。</div>
+</div></div></div>
+<div class="clever"><div class="cv"><div class="cv-h"><span class="cv-n" style="background:var(--green)">16</span><span class="cv-t">巧思 16：零依赖 lint 用 symtable/ast 抓未定义名与逐字重复</span><span class="cv-f">scripts/lint.py</span><span class="toggle">+</span></div><div class="cv-b">
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">scripts/lint.py</span></div><pre><code data-lang="python"># 语法 → py_compile
+# 未定义名字 → symtable（global/free 标记）+ ast
+# 吞异常 → ast 找 except 体只有 pass/continue/return 且无 log/print
+# 重复函数 → 归一化 body 指纹（保留名字/字面量，去空白/注释）跨文件比对</code></pre></div>
+<p>做什么：树莓派上没有 pyflakes/ruff 且不想联网装依赖，于是用标准库实现四类高发错误检查；吞异常必须带 <code># noqa: swallow（原因）</code>。</p>
+<div class="why"><b>为什么必然：</b>服务于事实③：零运行期依赖是硬约束，但&quot;没依赖&quot;不能变成&quot;没检查&quot;；用标准库把最常犯的错误机器化，且&quot;逐字重复函数&quot;直接对应&quot;感知不到已有实现又写一遍&quot;的复用失败模式。</div>
+</div></div></div>
+</section>
+<section id="s4">
+<h2><span class="sec-no">4</span>巧思 → 基本事实映射表</h2>
+<table><thead><tr>
+<th>#</th>
+<th>巧思</th>
+<th>层</th>
+<th>主要事实</th>
+<th>防住什么不可靠性 / 支撑什么可演化性</th>
+</tr></thead><tbody>
+<tr><td>1</td><td>原子写 + fsync_dir + 路径越界拒绝</td><td>存储</td><td>③</td><td>掉电半截文件、目录项未刷、路径注入</td></tr>
+<tr><td>2</td><td>批量 CAS 预构造 + 补偿回滚</td><td>存储/事务</td><td>①③</td><td>多 Unit 半提交、坏数据副作用、回滚失败被吞</td></tr>
+<tr><td>3</td><td>锁内读改写事务</td><td>事务</td><td>③</td><td>多进程整表重写互相覆盖丢待办</td></tr>
+<tr><td>4</td><td>冻结区守卫 + 验绿合并</td><td>工作区</td><td>②</td><td>代理改写约束自身的关键路径</td></tr>
+<tr><td>5</td><td>隔离分支乐观并发</td><td>工作区</td><td>③</td><td>并行失败污染兄弟/主线</td></tr>
+<tr><td>6</td><td>九态转移表 + rev + extra</td><td>契约</td><td>①③</td><td>非法状态跳转、并发覆盖、版本演化丢字段</td></tr>
+<tr><td>7</td><td>壳 schema_version fail-closed</td><td>Agent/协议</td><td>②③</td><td>猜未来格式、静默换后端</td></tr>
+<tr><td>8</td><td>确定性交付评分卡</td><td>领域</td><td>①</td><td>自述当交付、无证据冒充 ready</td></tr>
+<tr><td>9</td><td>委派经济学 + 预算份额 ≤0.85</td><td>领域</td><td>②④</td><td>过度拆分、预算透支、父级无资源整合</td></tr>
+<tr><td>10</td><td>跨家族盲审 + family_degraded</td><td>Agent/协议</td><td>①②</td><td>同家族共享盲区、假独立审查</td></tr>
+<tr><td>11</td><td>幂等回执箱 + 租约 fencing</td><td>集成/存储</td><td>①③</td><td>重复投递、并发双发、token 伪造</td></tr>
+<tr><td>12</td><td>转录脱敏 + 敏感路径 + 0600</td><td>存储/集成</td><td>①③</td><td>审计记录泄密、密钥进转录</td></tr>
+<tr><td>13</td><td>规划证据包 + 只读调查</td><td>Agent/协议</td><td>②④</td><td>规划被无关文本带偏、越界读敏感文件</td></tr>
+<tr><td>14</td><td>动态上下文预算 + 三层递进</td><td>上下文</td><td>④</td><td>爆窗、注意力稀释、细节不可寻址</td></tr>
+<tr><td>15</td><td>统一准入 + 探活例外</td><td>运行时</td><td>③</td><td>OOM、并发各自为政、永久停摆</td></tr>
+<tr><td>16</td><td>零依赖 lint</td><td>工具/协议</td><td>③</td><td>未定义名、吞异常、重复造轮子</td></tr>
+</tbody></table>
+</section>
+<section id="s5">
+<h2><span class="sec-no">5</span>代价与边界（诚实清单）</h2>
+<ol>
+<li><strong>约束强度是&quot;错了会被拦住&quot;，不是&quot;不可能错&quot;</strong>。冻结区、闸门、评分卡都依赖控制面本身被正确执行；如果有人绕过 <code>flow/workspace.py</code> 直接改文件、或直接改 <code>config/frozen.json</code>，防线就失效。系统用 <code>config/frozen.json</code> 自保护 + 人工评审缓解，但没有形式化证明。</li>
+<li><strong>巨型文件与认知成本</strong>。<code>apps/swarm_doctor.py</code> 7023 行、<code>flow/quad_runner.py</code> 5598 行、<code>dashboard/console.js</code> 7263 行、<code>scripts/life.py</code> 4646 行——巧思集中在这些文件里，改动回归面大；<code>ARCHITECTURE-MAP.md</code> §8 的 <code>flow/</code> 拆域计划尚未执行。</li>
+<li><strong>零依赖的代价</strong>。自写 lint/jsonio/文件锁/HTTP/FTS 封装，每个都要自己维护边界与测试；<code>scripts/lint.py</code> 只覆盖四类错误，不等于完整静态类型检查。</li>
+<li><strong>单家族降级不是独立审查</strong>。<code>family_degraded</code> 只是&quot;可见的降级 + 更高阈值&quot;，并没有真正消除同家族盲区；<code>STATUS_ZH.md</code> §8 也承认跨模型盲审的真实效果待实机数据验证。</li>
+<li><strong>真实收益未闭环</strong>。<code>eval/</code> 只有 fake 模式 pilot 任务；README/STATUS 明确&quot;fake 模式只验 harness 形状，不是能力分数&quot;；真实 agent 同预算 pilot 与 magpie/LiteLLM 实机联调尚未完成。</li>
+<li><strong>文档/冻结区同步成本</strong>。46 条冻结 glob + 33 篇文档 + 5 ADR + CHANGELOG：行为变更要同步多处，<code>hygiene</code> 当前仍报 10 篇&quot;可能过期&quot;；约束越完整，维护摩擦越大。</li>
+<li><strong>平台差异导致本地绿≠全平台覆盖</strong>。macOS/Windows 跳过 bwrap/<code>ps</code>/外部 Hermes 相关测试，必须依赖 CI 三平台矩阵；<code>STATUS_ZH.md</code> 明确不代宣称 CI 绿。</li>
+<li><strong>上下文预算仍是启发式</strong>。<code>WINDOW_RATIO=0.15</code>、<code>TIER1_MAX_CHARS=2048</code>、<code>DEFAULT_SOFT_CAP=12000</code> 是工程经验值，不是从模型注意力曲线推导出的最优解；tiktoken 口径仅在显式启用时生效。</li>
+</ol>
+</section>
+<section id="s6">
+<h2><span class="sec-no">6</span>综合结论</h2>
+<p>一句话还原这套系统的第一性原理：</p>
+<div class="callout info"><span class="t">说明</span><strong>既然模型不可靠、环境不可靠、注意力有限、代码会持续演化，那么&quot;可靠交付&quot;就不能靠更强的模型或更长的 prompt，而必须靠程序把每一个不可靠点变成可验证的闸门</strong>：写入有原子与回滚、状态有转移表与 CAS、审查有跨家族独立、交付有确定性评分卡、权限有冻结区、上下文有预算分层、约束有 AST/文档/卫生闸门。</div>
+<p>这些巧思不是炫技，而是把&quot;不可靠模型群体要可靠交付复杂任务&quot;这个根本问题，从<strong>表示（契约/端口）、写入（原子/CAS/幂等）、审计（评分卡/转录/证据包）、解释（降级留痕/可解释错误）、演化（分层锁/extra/删除旧链）</strong>五个维度同时解到工程上可执行的程度。它最值得迁移到其他项目的，不是某个具体模块，而是这条纪律：<strong>每个&quot;我们约定&quot;都要问一句——它能不能变成机器会拦的检查？</strong></p>
+</section>
+      <footer style="margin-top:70px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>agent-stack 第一性原理与设计巧思分析 · 生成于 analysis/agent-stack第一性原理与设计巧思分析.md</span>
+        <span><a href="agent-stack架构实现分析.html">架构实现分析</a> · <a href="agent-stack架构演化分析.html">架构演化分析</a></span>
+      </footer>
+    </div>
+  </main>
+</div>
+<script>
+/* ---------- 目录生成 + scrollspy ---------- */
+(function(){
+  var nav = document.getElementById('tocNav');
+  var sections = document.querySelectorAll('section[id]');
+  var html = '<div class="toc-label">目录</div>';
+  sections.forEach(function(s){
+    var no = s.querySelector('.sec-no');
+    var t = s.querySelector('h2');
+    if(!t) return;
+    var label = (no ? no.textContent + ' · ' : '') + t.textContent.replace(no ? no.textContent : '', '').trim();
+    html += '<a href="#' + s.id + '" data-target="' + s.id + '">' + label + '</a>';
+    s.querySelectorAll('h3').forEach(function(h3){
+      var id = s.id + '-' + h3.textContent.replace(/\s+/g,'').slice(0,8);
+      h3.id = id;
+      html += '<a class="l2" href="#' + id + '" data-target="' + id + '">' + h3.textContent + '</a>';
+    });
+  });
+  nav.innerHTML = html;
+  var links = nav.querySelectorAll('a');
+  var map = {};
+  links.forEach(function(a){ map[a.dataset.target] = a; });
+  var targets = [];
+  document.querySelectorAll('h2[id],h3[id],section[id]').forEach(function(el){ if(el.id) targets.push(el); });
+  window.addEventListener('scroll', function(){
+    var pos = window.scrollY + 90, current = null;
+    for(var i=0;i<targets.length;i++){
+      if(targets[i].offsetTop <= pos) current = targets[i];
+    }
+    links.forEach(function(a){ a.classList.remove('active'); });
+    if(current && map[current.id]) map[current.id].classList.add('active');
+  }, {passive:true});
+})();
+
+/* ---------- 巧思卡展开 ---------- */
+(function(){
+  document.querySelectorAll('.cv .cv-h').forEach(function(header){
+    header.addEventListener('click', function(){
+      header.parentElement.classList.toggle('open');
+    });
+  });
+})();
+
+/* ---------- 轻量代码高亮（Python / YAML） ---------- */
+(function(){
+  var KEYWORDS = new Set(("def class return import from if elif else for in not and or raise with try except lambda "+
+    "yield pass break continue global nonlocal del assert async await is None True False self super").split(' '));
+  var YAML_KEYS = new Set(("schema name version description objects relations functions actions properties type required "+
+    "from to ref runtime implementation model property_definitions object_types relation_types interaction_policies "+
+    "presentation_tools available_on context_input requires confirmation handler icon inputs effects summary params "+
+    "status details role code amount period date datetime string number boolean json money open mutable source "+
+    "id_field config database kind display_name type_policy mutability data_source instructions acyclic from_types "+
+    "to_types default message create_object update_object delete_object create_relation update_relation delete_relation").split(' '));
+  function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function colorize(code, lang){
+    var out = '', i = 0, n = code.length;
+    var isYaml = lang === 'yaml';
+    while(i < n){
+      var c = code[i];
+      if(c === '#' && (i === 0 || code[i-1] === '\n')){
+        var j = code.indexOf('\n', i); if(j === -1) j = n;
+        out += '<span class="tok-c">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(c === '"' || c === "'"){
+        var q = c, j = i + 1;
+        while(j < n){ if(code[j] === q){ j++; break; } if(code[j] === '\\') j++; j++; }
+        out += '<span class="tok-s">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(code[i+1]||''))){
+        var j = i; while(j < n && /[0-9.\-]/.test(code[j])) j++;
+        out += '<span class="tok-n">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(/[A-Za-z_\u4e00-\u9fa5]/.test(c)){
+        var j = i; while(j < n && /[A-Za-z0-9_\u4e00-\u9fa5]/.test(code[j])) j++;
+        var word = code.slice(i, j);
+        var next = code[j] || '';
+        if(isYaml && next === ':' && YAML_KEYS.has(word)) out += '<span class="tok-k">' + esc(word) + '</span>';
+        else if(!isYaml && KEYWORDS.has(word)) out += '<span class="tok-k">' + esc(word) + '</span>';
+        else if(/^[A-Z]/.test(word)) out += '<span class="tok-f">' + esc(word) + '</span>';
+        else out += esc(word);
+        i = j; continue;
+      }
+      if(c === '(' || c === ')' || c === '[' || c === ']' || c === '{' || c === '}'){
+        out += '<span class="tok-p">' + c + '</span>'; i++; continue;
+      }
+      out += esc(c); i++;
+    }
+    return out;
+  }
+  document.querySelectorAll('pre code[data-lang]').forEach(function(el){
+    el.innerHTML = colorize(el.textContent, el.dataset.lang);
+  });
+})();
+</script>
+</body>
+</html>

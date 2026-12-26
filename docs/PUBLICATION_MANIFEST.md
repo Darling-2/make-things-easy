@@ -31,6 +31,15 @@
   聚合 manifest 按路径去重并写 `task_runs` 审计摘要；调度器对退役依赖/子节点
   fail-closed；F1 终审排除退役/被替代 Unit；`_preorder` 改显式栈支持深树。
 
+- 6.62–6.85 增补概要（2026-12-26 补记，详见 [CHANGELOG.md](../CHANGELOG.md)）：
+  - 6.62–6.64：任务书 + 确定性交付评分卡/结果卡 + 发布隐私扫描闸门（`flow/task_brief.py`、`flow/delivery_standard.py`、`ops/privacy.py`）。
+  - 6.65–6.76：自适应 Unit 委派/typed handoff/typed ports、预算配额与规划证据包、attempt 策略阶梯、执行壳 `agents/shell.py` + `agents/drivers/`、转录 `store/transcripts.py`、沙箱网络策略、可移植 agent 注册表。
+  - 6.77–6.80：删除 legacy unit 引擎/经典 pipeline/omniroute shim（Quad 唯一引擎）；MCP client、checker 跨家族独立、默认拒绝沙箱、人工闭环、结构化观测。
+  - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
+  - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
+  - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
+  - 当前跟踪文件总数：828（2026-12-26 实测 `git ls-files`；`privacy-scan.py` 同口径 0 命中）。
+
 ## 排除
 
 - `.git` 历史、`.venv`、缓存、数据库、模型/Provider 实际配置、`stack.env`、运行目录、Topic、日志、真实交付物和本机 profile。
@@ -140,6 +149,5 @@ Hermes/模型端到端联调仍以目标部署环境复跑为准。
 - 修正 `SECURITY.md` 中「tracked files 泄漏扫描」的不准确描述（原 `doctor`
   只扫模型可见配置文件），并重写 Issue 模板，明确禁止粘贴密钥、`?t=` 令牌、
   私密日志与个人信息。
-- 全仓扫描结果：548 个跟踪文件 0 命中（唯一命中的是 `ag_contract.py` 注释里
-  的 `C:/Users/...` 省略写法，已归入占位符白名单）。
+- 全仓扫描结果：548 个跟踪文件 0 命中（当时口径；2026-12-26 复核为 828 个跟踪文件 0 命中；唯一命中的是 `ag_contract.py` 注释里的 `C:/Users/...` 省略写法，已归入占位符白名单）。
 

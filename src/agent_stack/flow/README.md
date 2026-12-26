@@ -4,25 +4,42 @@
 
 ## 域划分
 
-### 1. Quad 递归单元引擎（新任务默认）
+### 1. Quad 递归单元引擎（唯一引擎）
 
 | 文件 | 职责 |
 |---|---|
 | `quad_runner.py` | 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合、根收口 |
+| `quad_context.py` | QuadContext 注入面 + 预算硬闸（预留/结算/暂停） |
+| `quad_schedule.py` | Topic 投影、就绪/阻塞调度刷新、就绪优先级 |
 | `quad_decomposition.py` | 拆分契约 v2：C1 purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
+| `quad_delegation.py` | 自适应委派经济学、`DELEGATION_JSON` 协议、子契约校验（默认 solo） |
+| `quad_contracts.py` | 跨分支契约协商 / LCA `contracts/exports` 发布 |
+| `quad_governance.py` | 树外 Topic Manager 干预队列（注入/剪枝/强拆/强合/契约仲裁） |
 | `quad_escalation.py` | 失败升级、重开、证据死端 |
-| `quad_intervention.py` | 人工暂停/打回/拒绝 |
-| `quad_artifacts.py` | 工件登记、SQLite FTS 检索 |
-| `context_budget.py` | 子交付进入父级 prompt 的硬预算 |
+| `quad_intervention.py` | 人工暂停/打回/拒绝；`human_actions.py` 待办动作 |
+| `quad_rework.py` | 严格逐层打回直接子节点与定向返工 |
+| `quad_artifacts.py` | 工件登记、SQLite FTS 检索、带审计的 inspect 逃生舱 |
+| `quad_handoff.py` | typed handoff 解析与归一 |
+| `context_budget.py` | 三层递进上下文预算（按模型窗口动态比例，Tier1 2048 字符） |
 | `unit_tasks.py` | Unit 内 task DAG、wave、write-set 分组 |
+| `promotion.py` | ADaPT 提升：失败叶子提升为新子 Unit 再拆（有界） |
+| `tree_surgery.py` | 树手术/重挂/回收（受审计） |
+| `recovery_policy.py` / `progress_ledger.py` | 恢复策略、进展账本 |
+| `context_allocation.py` | 子树上下文/预算分配 |
 
-### 2. 旧容器链（兼容，不接新任务）
+### 2. 计划、预算与质量
 
 | 文件 | 职责 |
 |---|---|
-| `unit_aggregation.py` | 旧链聚合 |
-| `unit_acceptance.py` | 旧链验收剧本 |
-| `workstream.py` / `runner.py` | 旧 Workstream 状态机与路由 |
+| `planner_evidence.py` / `planner_investigation.py` | 确定性证据包（索引/测试/兄弟/失败史）与只读调查循环（≤2 轮） |
+| `budget_envelope.py` | 子树预算配额与软降级（子合计 ≤0.85） |
+| `attempt_ledger.py` / `attempt_strategy.py` | attempt 校准账本与策略阶梯（同指纹不重复同路） |
+| `plan_check.py` / `plan_scoring.py` | 确定性计划闸与评分 |
+| `decision_gate.py` | 决策闸（无主 gate 拒绝、hold 不放行、安全点挡派发） |
+| `review_loop.py` / `merged_verify.py` / `final_review.py` / `final_verify.py` | 生产⇄检查⇄返工环、合并复验、终审、最终验收 |
+| `checker_panel.py` / `checker_panel_wiring.py` / `holdout_quality.py` | 检查者面板（opt-in）与留出验收质量 |
+| `calibration.py` / `capability_report.py` / `quad_bench.py` | 校准、能力报告、同预算基准 |
+| `assembly.py` / `features.py` / `lessons.py` / `proposal_lineage.py` / `evidence_ledger.py` | 汇总、功能账本、经验、提案血统、证据账 |
 
 ### 3. 交付
 
@@ -33,29 +50,29 @@
 | `delivery_dispatch.py` | 终态收口、回执入箱、投递 |
 | `delivery_gate.py` | 交付闸 |
 
-### 4. 计划与质量
-
-| 文件 | 职责 |
-|---|---|
-| `plan_check.py` | 五道确定性计划闸 |
-| `review_loop.py` | 生产⇄检查⇄返工环 |
-| `merged_verify.py` | 合并后复验 |
-| `final_review.py` / `assembly.py` | 终审与汇总 |
-| `features.py` / `lessons.py` / `proposal_lineage.py` | 功能账本、经验、提案血统 |
-
-### 5. 入口与控制
+### 4. 入口、控制与自主
 
 | 文件 | 职责 |
 |---|---|
 | `intake.py` | 统一入口、打标签、复杂度闸；提交即落任务书 |
 | `task_brief.py` | 任务书生命周期（`brief.json` / `BRIEF.md`）：确定性构建、幂等落盘、读取 |
-| `engine_router.py` | Quad / legacy 路由 |
-| `roles.py` | 可派角色注册表 |
-| `autonomy.py` / `autonomy_roles.py` | 自主双角色：探索者向外（外部研究→adopt/adapt/reject 提议）、管理者向内（内部指标→改进提议），统一队列经 Quad intake |
+| `tier.py` | 任务分级 T0/T1/T2 确定性判定 |
+| `engine_router.py` | 路由到 Quad；legacy topic 明确拒绝（已退役） |
+| `runner.py` | 推进器入口（恢复暂停、消费人工介入、按容量路由） |
+| `roles.py` | 可派角色注册表（`_RUNNABLE`） |
+| `autonomy.py` / `autonomy_roles.py` / `evolution.py` | 自主双角色（探索者向外 / 管理者向内）与自进化 |
 | `slots.py` / `budget.py` | 槽位、预算账本 |
-| `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交 |
+| `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交/验绿合并/冻结区 |
 | `cancel_queue.py` | 取消子树持久队列 |
-| `quad_intervention.py` / `intervention.py` | 人工介入 |
+| `discovery.py` | 资源/技能发现 |
+| `topology_projection.py` / `a2a_delegate.py` | 拓扑投影、A2A 委派 |
+
+### 5. 旧链兼容（只修不扩）
+
+| 文件 | 职责 |
+|---|---|
+| `unit_aggregation.py` / `unit_acceptance.py` | 旧链聚合与验收剧本（保留给历史记录/兼容调用） |
+| `workstream.py` / `intervention.py` / `escalation.py` | 旧 Workstream 状态机、人工介入、升级（兼容别名） |
 
 ## 放置规则
 

@@ -1,0 +1,63 @@
+﻿序号,资料编号,资料名称,文件路径,文件类型,所属类别,行数,字节,是否完整,备注
+1,01-01,Contributor Covenant Code of Conduct,CODE_OF_CONDUCT.md,md,01 项目立项与依据,65,2596,是,
+2,01-02,贡献指南,CONTRIBUTING.md,md,01 项目立项与依据,34,2184,是,
+3,01-03,MIT License,LICENSE,text,01 项目立项与依据,22,1081,是,
+4,01-04,Agent Stack,README.md,md,01 项目立项与依据,195,18197,是,
+5,01-05,Agent Stack,README.zh-CN.md,md,01 项目立项与依据,213,16412,是,
+6,01-06,Security Policy / 安全策略,SECURITY.md,md,01 项目立项与依据,47,2615,是,
+7,02-01,Changelog,CHANGELOG.md,md,02 发布与变更记录,1469,164337,是,
+8,02-02,PR #2 合并材料：v6.75–v6.80 整系统升级,docs/PR2_SUMMARY_ZH.md,md,02 发布与变更记录,137,8181,是,
+9,02-03,仓库地图：哪份是源码，哪份是历史,docs/PROJECT-MAP.md,md,02 发布与变更记录,54,2847,是,
+10,02-04,发布目录清单,docs/PUBLICATION_MANIFEST.md,md,02 发布与变更记录,154,12251,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+11,03-01,架构地图（Architecture Map）,docs/ARCHITECTURE-MAP.md,md,03 架构与实施方案,202,13084,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+12,03-02,架构与运行拓扑,docs/ARCHITECTURE_ZH.md,md,03 架构与实施方案,448,39577,是,含版本/计数快照；已与 2026-12-26 工作树核对
+13,03-03,删除清单：过时/废弃/与设计冲突——删，不修,docs/DELETION_PLAN_ZH.md,md,03 架构与实施方案,41,3364,是,
+14,03-04,完善路线图,docs/ROADMAP_ZH.md,md,03 架构与实施方案,97,7721,是,
+15,03-05,自主进化闭环（SELF_EVOLUTION）,docs/SELF_EVOLUTION_ZH.md,md,03 架构与实施方案,140,10041,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+16,03-06,SYSTEM-DEEP-DIVE.html,docs/SYSTEM-DEEP-DIVE.html,html,03 架构与实施方案,752,83653,是,
+17,03-07,Unit 树主体设计审计与自适应委派改造,docs/UNIT_TREE_REDESIGN_ZH.md,md,03 架构与实施方案,254,14928,是,
+18,03-08,ADR-0001：递归 Quad 单元引擎,docs/adr/0001-recursive-quad-unit-engine.md,md,03 架构与实施方案,39,1693,是,
+19,03-09,ADR-0002：单 driver 租约,docs/adr/0002-single-driver-lease.md,md,03 架构与实施方案,27,1121,是,
+20,03-10,ADR-0003：外部交付回执箱,docs/adr/0003-delivery-outbox.md,md,03 架构与实施方案,31,1406,是,
+21,03-11,ADR-0004：跨父级依赖与隐式等待环,docs/adr/0004-cross-parent-dependencies.md,md,03 架构与实施方案,29,1391,是,
+22,03-12,ADR-0005：自适应 Unit 委派（活树而非静态 WBS）,docs/adr/0005-adaptive-unit-delegation.md,md,03 架构与实施方案,56,3571,是,
+23,03-13,src/agent_stack — 包结构,src/agent_stack/README.md,md,03 架构与实施方案,24,1624,是,
+24,03-14,flow — 编排层域地图,src/agent_stack/flow/README.md,md,03 架构与实施方案,86,5044,是,
+25,04-01,Agent 接入契约：任何运行时都能当执行者,docs/AGENT-ADAPTER.md,md,04 接入契约与集成,261,11254,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+26,04-02,外部 Hermes 接入指南,docs/EXTERNAL-HERMES-GUIDE.md,md,04 接入契约与集成,129,6499,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+27,04-03,便携插件架构：任意设备、任意 agent、任意 API,docs/PORTABLE_PLUGIN_ZH.md,md,04 接入契约与集成,184,11162,是,
+28,04-04,CLI 引擎适配：`config/runtime.json`,docs/RUNTIME-ADAPTER.md,md,04 接入契约与集成,82,3231,是,
+29,06-01,AGENTS.md — 给冷启动 AI agent 的单一入口,AGENTS.md,md,06 过程与运行,236,19086,是,2026-12-26 版本号 v6.80→v6.85
+30,06-02,本机配置说明,config/README.md,md,06 过程与运行,30,4202,是,
+31,06-03,dashboard — 控制台静态资源,dashboard/README.md,md,06 过程与运行,59,3600,是,
+32,06-04,新手指南：十分钟跑通第一个任务,docs/BEGINNER_GUIDE_ZH.md,md,06 过程与运行,98,9894,是,
+33,06-05,入口清单（manifest）,docs/ENTRYPOINTS.md,md,06 过程与运行,26,1457,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+34,06-06,产品与交互：任务驾驶舱契约,docs/PRODUCT_UX_ZH.md,md,06 过程与运行,108,5820,是,
+35,06-07,安全配置与 GitHub 发布边界,docs/SECURITY_AND_GITHUB_ZH.md,md,06 过程与运行,63,5006,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+36,06-08,Agent Stack 系统运行手册,docs/系统运行手册-当前实现与验收状态.md,md,06 过程与运行,91,12624,是,
+37,06-09,lib — 安装/配置辅助,lib/README.md,md,06 过程与运行,9,444,是,
+38,06-10,scripts — 脚本分类,scripts/README.md,md,06 过程与运行,79,4052,是,
+39,06-11,tests — 测试地图,tests/README.md,md,06 过程与运行,38,1628,是,
+40,06-12,tools — 开发辅助,tools/README.md,md,06 过程与运行,8,257,是,
+41,07-01,系统深度审计：当前状态、缺陷与限制,docs/AUDIT_FINDINGS_ZH.md,md,07 数据与统计,98,11084,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+42,07-02,能力上限与分解质量（feat/capability-ceiling）,docs/CAPABILITY_CEILING_ZH.md,md,07 数据与统计,392,23497,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+43,07-03,系统现状（STATUS）,docs/STATUS_ZH.md,md,07 数据与统计,578,39238,是,含版本/计数快照；已与 2026-12-26 工作树核对
+44,08-01,外部项目对照：缺点、优点与复用决策,docs/EXTERNAL_REUSE_ZH.md,md,08 调研与佐证,46,3347,是,
+45,08-02,Swarm / Orca 复用对照表（adopt / adapt / reject）,docs/SWARM_ORCA_REUSE_ZH.md,md,08 调研与佐证,977,94584,部分（可能过期）,hygiene 提示：引用的代码最近提交晚于本文档，需人工核对现状描述
+46,08-03,paper-2027 预注册协议（历史协议重建）,docs/research/paper-2027/PREREGISTRATION.md,md,08 调研与佐证,180,10574,是,
+47,09-01,GitHub Actions CI 配置,.github/workflows/ci.yml,yml,09 验收与绩效,56,1860,是,
+48,09-02,企业级可靠性与安全专题（feat/reliability-security / PR #5）,docs/RELIABILITY_SECURITY_ZH.md,md,09 验收与绩效,143,9844,是,
+49,09-03,测试清单与验证边界,docs/TESTING-INVENTORY.md,md,09 验收与绩效,91,8476,是,含版本/计数快照；已与 2026-12-26 工作树核对
+50,09-04,JSON 数据文件,eval/equal-budget-pilot.json,json,09 验收与绩效,384,35786,是,
+51,09-05,JSON 数据文件,eval/quad-bench-pilot.json,json,09 验收与绩效,283,32813,是,
+52,10-01,bug_report.md,.github/ISSUE_TEMPLATE/bug_report.md,md,10 其他（索引/元数据/资源）,37,1272,是,
+53,10-02,feature_request.md,.github/ISSUE_TEMPLATE/feature_request.md,md,10 其他（索引/元数据/资源）,25,743,是,
+54,10-03,What does this change? / 改了什么,.github/PULL_REQUEST_TEMPLATE.md,md,10 其他（索引/元数据/资源）,23,829,是,
+55,10-04,文档索引,docs/README.md,md,10 其他（索引/元数据/资源）,48,2405,是,2026-12-26 补齐 6 个未索引入口
+56,10-05,agent-stack —— 树莓派多智能体系统的使用手册,skills/agent-stack/SKILL.md,md,10 其他（索引/元数据/资源）,108,5343,是,
+57,10-06,Daily Refresh Skill,skills/daily-refresh/SKILL.md,md,10 其他（索引/元数据/资源）,7,305,是,
+58,10-07,处理多个单元 failed 状态的步骤,skills/failed-units/SKILL.md,md,10 其他（索引/元数据/资源）,26,730,是,
+59,10-08,目的,skills/manual-task-template/SKILL.md,md,10 其他（索引/元数据/资源）,20,424,是,
+60,10-09,复用优先（reuse-first）,skills/reuse-first/SKILL.md,md,10 其他（索引/元数据/资源）,119,5156,是,
+61,10-10,skill-authoring,skills/skill-authoring/SKILL.md,md,10 其他（索引/元数据/资源）,47,1309,是,
+62,10-11,沉淀（skill-capture）,skills/skill-capture/SKILL.md,md,10 其他（索引/元数据/资源）,116,3834,是,

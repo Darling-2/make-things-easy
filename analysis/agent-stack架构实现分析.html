@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-stack 架构实现分析</title>
+<style>
+:root{
+  --bg:#f3f5f4; --surface:#ffffff; --surface-subtle:#f7f8f7;
+  --ink:#17201c; --muted:#68736d; --line:#dfe4e1; --line-strong:#cbd3ce;
+  --green:#156b4a; --green-dark:#0e5238; --green-soft:#e7f2ec;
+  --red:#b83b35; --red-soft:#f8e9e7; --amber:#9a6418; --amber-soft:#f8eedc;
+  --blue:#356a91; --blue-soft:#e7eff5;
+  --code-bg:#0f1a16; --code-ink:#d9e6df;
+  --mono:ui-monospace,SFMono-Regular,"Cascadia Code","JetBrains Mono",Menlo,Consolas,monospace;
+  font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink); background:var(--bg);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;line-height:1.7;font-size:15px}
+a{color:var(--green);text-decoration:none}
+a:hover{text-decoration:underline}
+.layout{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh}
+/* ---------- 侧边 TOC ---------- */
+.toc{position:sticky;top:0;height:100vh;overflow-y:auto;background:#17231e;color:#edf4f0;padding:22px 16px;border-right:1px solid #25362e}
+.toc .brand{display:flex;align-items:center;gap:11px;padding:0 6px 22px}
+.toc .brand-mark{display:grid;place-items:center;width:38px;height:38px;background:#e7f2ec;color:var(--green-dark);font-weight:800;border-radius:8px;font-size:12px;letter-spacing:.5px}
+.toc .brand strong{display:block;font-size:14px}
+.toc .brand span{display:block;margin-top:2px;color:#97a89f;font-size:11px}
+.toc nav{display:grid;gap:2px}
+.toc a{display:block;padding:7px 10px;border-radius:6px;color:#aebdb5;font-size:13px;border-left:2px solid transparent;transition:.15s}
+.toc a:hover{color:#fff;background:rgba(255,255,255,.06);text-decoration:none}
+.toc a.active{color:#fff;background:#274337;border-left-color:#4fbf8d}
+.toc a.l2{padding-left:24px;font-size:12.5px;color:#8fa29a}
+.toc .toc-label{padding:14px 10px 6px;font-size:10.5px;letter-spacing:1.5px;color:#6f8379;text-transform:uppercase}
+main{min-width:0}
+/* ---------- Hero ---------- */
+.hero{background:linear-gradient(135deg,#0e5238 0%,#14573f 45%,#1d3b30 100%);color:#edf4f0;padding:56px 0 44px}
+.hero .wrap{max-width:940px;margin:0 auto;padding:0 32px}
+.hero .kicker{display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:2px;color:#9dcdb6;text-transform:uppercase;font-weight:600}
+.hero .kicker::before{content:"";width:26px;height:2px;background:#4fbf8d}
+.hero h1{margin:14px 0 10px;font-size:32px;line-height:1.25}
+.hero p{margin:0;color:#b9c9c1;max-width:74ch;font-size:15px}
+.hero .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.hero .chip{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);padding:6px 12px;border-radius:999px;font-size:12px;color:#d8e5de}
+.hero .chip b{color:#fff;font-weight:600}
+.hero .conclusion{margin-top:24px;padding:16px 18px;border-radius:10px;background:rgba(255,255,255,.07);border-left:3px solid #4fbf8d;font-size:14px;color:#cfe0d7}
+/* ---------- 正文 ---------- */
+.content{max-width:940px;margin:0 auto;padding:48px 32px 90px}
+section{margin-top:52px}
+section:first-child{margin-top:0}
+h2{font-size:24px;margin:0 0 6px;display:flex;align-items:center;gap:12px}
+h2 .sec-no{font-size:13px;font-weight:700;color:#fff;background:var(--green);width:30px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none}
+h3{font-size:17.5px;margin:34px 0 10px;color:#14352a}
+h4{font-size:15px;margin:22px 0 8px;color:#0e5238}
+p{margin:10px 0;color:#2c3731}
+.lead{border-left:3px solid var(--green);padding:10px 16px;background:var(--green-soft);border-radius:0 8px 8px 0;font-size:14.5px;color:#173b2d;margin:14px 0}
+/* ---------- 代码框 ---------- */
+.codebox{margin:16px 0;border-radius:10px;overflow:hidden;border:1px solid #1c2d25;background:var(--code-bg);box-shadow:0 6px 18px rgba(20,40,32,.12)}
+.codebox .bar{display:flex;align-items:center;gap:8px;padding:8px 14px;background:#14221c;border-bottom:1px solid #22352c;color:#7f9a8e;font-size:11.5px}
+.codebox .bar .dot{width:9px;height:9px;border-radius:50%}
+.codebox .bar .dot:nth-child(1){background:#f0635c}.codebox .bar .dot:nth-child(2){background:#e2b25c}.codebox .bar .dot:nth-child(3){background:#5fc98a}
+.codebox .bar .fname{margin-left:6px;font-family:var(--mono);color:#9fb6ab}
+.codebox pre{margin:0;padding:16px 18px;overflow-x:auto;font-family:var(--mono);font-size:12.8px;line-height:1.65;color:var(--code-ink)}
+.codebox pre code{font-family:inherit;background:none;color:inherit;padding:0}
+.tok-c{color:#6d8a7e;font-style:italic}
+.tok-s{color:#e6c97a}
+.tok-k{color:#7fd6a8;font-weight:600}
+.tok-n{color:#86c5e8}
+.tok-f{color:#d9a7f0}
+.tok-p{color:#c88fd8}
+/* ---------- 表格 ---------- */
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:13.5px;background:var(--surface);border-radius:10px;overflow:hidden;box-shadow:0 2px 10px rgba(28,41,34,.06)}
+th{background:#eef3f0;color:#24402f;text-align:left;padding:10px 14px;font-size:12.5px;letter-spacing:.3px;border-bottom:1px solid var(--line)}
+td{padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:none}
+td code,li code,p code{font-family:var(--mono);font-size:12px;background:#e9efec;border:1px solid #dbe2de;border-radius:5px;padding:1.5px 6px;color:#0e5238}
+/* ---------- 卡片 / Callout ---------- */
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin:16px 0}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:0 2px 10px rgba(28,41,34,.05)}
+.card h4{margin:0 0 8px}
+.card p{margin:6px 0;font-size:13.5px}
+.card .tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.5px;padding:3px 9px;border-radius:999px;margin-bottom:8px}
+.callout{border-radius:10px;padding:14px 18px;margin:16px 0;font-size:14px;border:1px solid}
+.callout.info{background:var(--blue-soft);border-color:#c9dbe8;color:#234a66}
+.callout.warn{background:var(--amber-soft);border-color:#e8d9b8;color:#6d4712}
+.callout.ok{background:var(--green-soft);border-color:#c4e0d1;color:#14543a}
+.callout.red{background:var(--red-soft);border-color:#ecc9c6;color:#7c2b27}
+.callout .t{font-weight:700;display:block;margin-bottom:4px}
+/* ---------- 分层图 ---------- */
+.layers{display:grid;gap:0;margin:20px 0;border:1px solid var(--line-strong);border-radius:14px;overflow:hidden;background:var(--surface)}
+.layer{padding:16px 20px;border-top:1px solid var(--line)}
+.layer:first-child{border-top:none}
+.layer .lname{font-weight:700;font-size:15px;display:flex;align-items:center;gap:10px}
+.layer .lname .badge{font-size:10.5px;font-weight:800;letter-spacing:1px;padding:3px 8px;border-radius:6px}
+.layer .ldesc{font-size:13px;color:var(--muted);margin-top:4px}
+.layer .lfiles{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.layer .lfiles span{font-family:var(--mono);font-size:11.5px;background:#f0f3f1;border:1px solid var(--line);border-radius:6px;padding:3px 8px;color:#33453c}
+.l-base{background:#e7f2ec}.l-domain{background:#fff}.l-agent{background:#e7eff5}
+.badge-base{background:#c4e0d1;color:#14543a}.badge-domain{background:#e8d9b8;color:#6d4712}.badge-agent{background:#c9dbe8;color:#234a66}
+/* ---------- 流程图 ---------- */
+.flow{display:grid;gap:10px;margin:18px 0}
+.flow .step{display:grid;grid-template-columns:46px 1fr auto;gap:14px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+.flow .idx{width:46px;height:46px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:16px;color:#fff}
+.flow .step .st{font-weight:700;font-size:14px}
+.flow .step .sd{font-size:12.8px;color:var(--muted)}
+.flow .side{font-family:var(--mono);font-size:11px;color:#3f5249;background:#eef2ef;border-radius:7px;padding:4px 9px;white-space:nowrap}
+.flow .join{text-align:center;color:var(--green);font-weight:700;font-size:13px;letter-spacing:3px}
+/* ---------- 时间线 ---------- */
+.master-tl{position:relative;margin:24px 0;padding-left:34px}
+.master-tl::before{content:"";position:absolute;left:13px;top:8px;bottom:8px;width:3px;background:linear-gradient(#156b4a,#356a91)}
+.master-tl .mt{position:relative;margin:0 0 14px}
+.master-tl .mt .dot{position:absolute;left:-32px;top:8px;width:15px;height:15px;border-radius:50%;background:#fff;border:3px solid var(--green)}
+.master-tl .mt .ph{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.master-tl .mt .ph .badge{font-size:11px;font-weight:800;letter-spacing:1px;padding:3px 10px;border-radius:6px}
+.master-tl .mt .ph .date{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.master-tl .mt .ph .commit{font-family:var(--mono);font-size:11.5px;color:#4a5c53;background:#eef2ef;border-radius:6px;padding:2px 8px}
+.master-tl .mt .ph .title{font-weight:700;font-size:15px}
+.master-tl .mt .desc{font-size:13px;color:#3a4a42;margin-top:3px}
+.b-a{background:#e7f2ec;color:#14543a}.b-b{background:#dcefe4;color:#14543a}.b-c{background:#f8eedc;color:#6d4712}
+.b-d{background:#f3e8c9;color:#6d4712}.b-e{background:#e7eff5;color:#234a66}.b-f{background:#e8d9b8;color:#6d4712}
+.b-g{background:#c9dbe8;color:#234a66}.b-h{background:#d9c9e8;color:#4a2a66}
+/* ---------- 巧思可折叠卡 ---------- */
+.clever{display:grid;gap:14px;margin:14px 0}
+.cv{background:var(--surface);border:1px solid var(--line);border-radius:13px;overflow:hidden;box-shadow:0 2px 10px rgba(28,41,34,.05)}
+.cv .cv-h{display:grid;grid-template-columns:44px 1fr auto;gap:14px;align-items:center;padding:13px 18px;background:#fafbfa;border-bottom:1px solid var(--line);cursor:pointer;user-select:none}
+.cv .cv-n{width:44px;height:44px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:15px;color:#fff}
+.cv .cv-t{font-weight:800;font-size:14.5px;line-height:1.4}
+.cv .cv-f{font-family:var(--mono);font-size:11px;color:var(--muted);background:#eef2ef;border-radius:6px;padding:2px 8px;white-space:nowrap}
+.cv .cv-b{display:none;padding:6px 18px 16px}
+.cv.open .cv-b{display:block}
+.cv .cv-b p{font-size:13.6px;color:#33423b}
+.cv .cv-b .why{margin-top:10px;padding:10px 14px;border-radius:9px;background:var(--green-soft);border-left:3px solid var(--green);font-size:13px;color:#173b2d}
+.cv .toggle{color:var(--muted);font-size:18px;transition:.2s}
+.cv.open .toggle{transform:rotate(45deg)}
+/* ---------- 双栏 / 列表 / 响应式 ---------- */
+.dual{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:16px 0}
+.check li{margin:6px 0;list-style:none;padding-left:28px;position:relative}
+.check li::before{content:"✓";position:absolute;left:2px;top:0;color:var(--green);font-weight:800}
+@media(max-width:860px){
+  .layout{grid-template-columns:1fr}
+  .toc{display:none}
+  .hero h1{font-size:25px}
+  .dual{grid-template-columns:1fr}
+  .cv .cv-h{grid-template-columns:40px 1fr}
+  .cv .cv-f{display:none}
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">
+      <div class="brand-mark">ARCH</div>
+      <div><strong>架构实现分析</strong><span>agent-stack v6.85.0</span></div>
+    </div>
+    <nav id="tocNav"></nav>
+  </aside>
+  <main>
+    <header class="hero">
+      <div class="wrap">
+        <div class="kicker">Deep Project Analysis · 角度一</div>
+        <h1>agent-stack 架构实现分析</h1>
+        <p>代码怎么组织、为什么这么组织、一次任务的数据怎么流、由哪些闸门守护。</p>
+        <div class="meta"><span class="chip">对象 <b>agent-stack v6.85.0</b></span><span class="chip">规模 <b>233 py / 114,884 行 + 110 脚本</b></span><span class="chip">依据 <b>源码逐层核对 + 静态闸门实测</b></span></div>
+        <div class="conclusion"><b>结论先行：</b>一套"可信写入链 + 递归状态机 + 确定性闸门 + 组合根"的控制面系统：模型只提供工作与判断，权威始终在程序手里。</div>
+      </div>
+    </header>
+    <div class="content">
+<section id="s1">
+<h2><span class="sec-no">1</span>仓库总览与职责分配</h2>
+<h3>1.1 规模与构成</h3>
+<table><thead><tr>
+<th>区域</th>
+<th>规模</th>
+<th>角色</th>
+</tr></thead><tbody>
+<tr><td><code>src/agent_stack/</code></td><td>233 py / 114,884 行</td><td>主体：控制面 + 执行面 + 供给 + 存储 + 观测</td></tr>
+<tr><td><code>scripts/</code></td><td>110 py / 40,757 行</td><td>CLI/运维/评测薄壳，入口层</td></tr>
+<tr><td><code>tests/</code></td><td>344 文件（257 unit + 75 顶层 + run-local/fixtures/invariants）</td><td>脚本式回归与架构闸</td></tr>
+<tr><td><code>dashboard/</code></td><td>console/cockpit/obs/flow 4 页 + 原生 JS/CSS</td><td>只读控制台</td></tr>
+<tr><td><code>docs/</code></td><td>33 篇 md + 5 ADR + 1 份 HTML 深读</td><td>契约/现状/专题</td></tr>
+<tr><td><code>config/</code></td><td>21 个 JSON/示例 + schema</td><td>旋钮与冻结区清单</td></tr>
+<tr><td><code>roles/</code>、<code>skills/</code>、<code>hooks/</code>、<code>systemd/</code>、<code>plugins/</code></td><td>资源与集成</td><td>角色提示、技能、钩子、服务模板、插件</td></tr>
+</tbody></table>
+<h3>1.2 分层图（依赖方向）</h3>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">text</span></div><pre><code data-lang="text">┌─────────────────────────────────────────────────────────────┐
+│ apps/       控制台数据层 · bootstrap · config_cli · doctor   │
+├─────────────────────────────────────────────────────────────┤
+│ flow/       编排：quad_runner / 闸门 / 升级 / 工作区 / 交付  │
+├─────────────────────────────────────────────────────────────┤
+│ agents/     角色适配（不知流程）· shell 执行壳 · drivers     │
+├─────────────────────────────────────────────────────────────┤
+│ gateways/   model 选模额度计量 · message · external · mcp   │
+├─────────────────────────────────────────────────────────────┤
+│ runtime/    sandbox · capacity · paths · ast_executor       │
+├─────────────────────────────────────────────────────────────┤
+│ ports/      exec · state · clock · event · filelock · session│
+├─────────────────────────────────────────────────────────────┤
+│ contracts/  Topic / QuadUnit / brief / port / serde（零依赖）│
+└─────────────────────────────────────────────────────────────┘
+   横切：store/（持久化，只被上层调用）  ops/（判定/审计/治理）</code></pre></div>
+<p><strong>分层成立的证据</strong>：<code>scripts/arch-map.py --check</code> 实测 0 项失败；<code>tests/test-architecture.py</code> 实测 40/40 通过（A1–A15，含 AST 分层锁、A13 不测替身、A14 单测清单、A15 文档链接）。<code>contracts/</code> 内无任何 <code>from agent_stack</code> 外部依赖；<code>ports/</code> 只依赖标准库与本地路径契约（<code>ports/state.py</code> 末尾注释明确说明为遵守分层在本地推导路径）；<code>src/</code> 内无 import <code>scripts/</code>（核心已晋升到 <code>src/agent_stack/ops/</code>，脚本侧保留薄壳转发）。</p>
+<h3>1.3 六个限界上下文（对应 <code>docs/ARCHITECTURE-MAP.md</code> §1）</h3>
+<table><thead><tr>
+<th>上下文</th>
+<th>职责</th>
+<th>代码位置</th>
+</tr></thead><tbody>
+<tr><td>控制面 Control</td><td>入口、路由、调度、状态机、C1/C2/E1/C3/C4/F1、交付收口</td><td><code>flow/</code>、<code>store/</code></td></tr>
+<tr><td>执行面 Execution</td><td>角色会话、项目级工作区、沙箱、提交闸</td><td><code>agents/</code>、<code>runtime/</code>、<code>flow/workspace.py</code></td></tr>
+<tr><td>模型供给 Supply</td><td>provider、选模、额度、冷却、计量</td><td><code>gateways/model/</code></td></tr>
+<tr><td>外部接入 External</td><td>外部提交、拓扑投影、回执</td><td><code>gateways/external/</code>、<code>plugins/agent_stack/</code></td></tr>
+<tr><td>观测面 Observability</td><td>控制台、事件、指标、审计、维护</td><td><code>apps/</code>、<code>ops/</code>、<code>dashboard/</code>、<code>scripts/</code></td></tr>
+<tr><td>内容资源 Resources</td><td>角色提示、技能、hooks、服务模板、配置样例</td><td><code>roles/</code>、<code>skills/</code>、<code>hooks/</code>、<code>systemd/</code>、<code>config/</code></td></tr>
+</tbody></table>
+</section>
+<section id="s2">
+<h2><span class="sec-no">2</span>基础层：只懂机制不懂业务</h2>
+<h3>2.1 <code>contracts/</code>：数据形状与纯函数</h3>
+<table><thead><tr>
+<th>文件</th>
+<th>职责</th>
+<th>关键点</th>
+</tr></thead><tbody>
+<tr><td><code>contracts/unit.py</code>（192 行）</td><td>Unit 九态、调度态、控制态、合法转移表</td><td><code>ALLOWED_TRANSITIONS</code> 是状态机的唯一权威；<code>QuadUnit</code> 带 <code>rev</code>、<code>extra</code> 前向兼容字段</td></tr>
+<tr><td><code>contracts/brief.py</code></td><td>模糊目标 → 可验收交付合同（纯函数）</td><td><code>validate_brief</code> / <code>brief_summary</code>，零 IO</td></tr>
+<tr><td><code>contracts/unit_spec.py</code></td><td>typed Unit spec 归一化</td><td>deliverable/acceptance/interface/budget/risk/ports</td></tr>
+<tr><td><code>contracts/port.py</code></td><td>端口契约校验</td><td>JSON schema 子集、符号/参数、文件/CLI/HTTP 声明</td></tr>
+<tr><td><code>contracts/serde.py</code></td><td>记录 stamping/版本化序列化</td><td><code>stamp_record(UNIT_RECORD, …)</code></td></tr>
+<tr><td>其余 14 个文件</td><td>topic/task/review/handoff/delivery/escalation/intervention/proposal/workstream/enums/records/base</td><td>dataclass + 枚举 + 校验</td></tr>
+</tbody></table>
+<p>九态转移表（节选，<code>contracts/unit.py:39</code>）：</p>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">python</span></div><pre><code data-lang="python">ALLOWED_TRANSITIONS = {
+    QuadPhase.INIT.value: {QuadPhase.MICRO_PLANNING.value, QuadPhase.FAILED.value},
+    QuadPhase.MICRO_PLANNING.value: {
+        QuadPhase.EXPLORING.value, QuadPhase.EXECUTING.value,
+        QuadPhase.FAILED.value,
+    },
+    QuadPhase.EXPLORING.value: {QuadPhase.AGGREGATING.value, QuadPhase.FAILED.value},
+    QuadPhase.EXECUTING.value: {
+        QuadPhase.AGGREGATING.value, QuadPhase.WAITING_CHILDREN.value,
+        QuadPhase.FAILED.value,
+    },
+    QuadPhase.AGGREGATING.value: {QuadPhase.MACRO_PLANNING.value, QuadPhase.FAILED.value},
+    QuadPhase.MACRO_PLANNING.value: {
+        QuadPhase.WAITING_CHILDREN.value, QuadPhase.EXECUTING.value,
+        QuadPhase.COMPLETED.value, QuadPhase.FAILED.value,
+    },
+    QuadPhase.WAITING_CHILDREN.value: {QuadPhase.EXECUTING.value, QuadPhase.FAILED.value},
+    QuadPhase.COMPLETED.value: set(),
+    QuadPhase.FAILED.value: set(),
+}</code></pre></div>
+<p>要点：终态不可再转移；<code>MICRO_PLANNING</code> 可直接进 <code>EXECUTING</code>（<code>direct</code>/叶子快车道）；<code>MACRO_PLANNING</code> 可 <code>COMPLETED</code>（收尾）或 <code>WAITING_CHILDREN</code>（拆分）；任何态都可 <code>FAILED</code>。</p>
+<h3>2.2 <code>ports/</code>：唯一 IO 收口</h3>
+<p><code>ports/state.py</code> 的模块 docstring 直接交代了动机：改造前 <code>json.load / write_text</code> 在 <code>scripts/</code> 有 194 处，散在 20 多个文件，&quot;有的原子写有的直接写，有的读失败返回 {} 有的抛&quot;——没人能回答系统记住了什么。现在把三件事定死：</p>
+<ol>
+<li><strong>写必须原子</strong>：<code>mkstemp</code> → <code>fsync</code> → <code>os.replace</code> → <code>fsync_dir</code>；</li>
+<li><strong>读必须容错</strong>：缺失/坏 JSON 返回默认值，不抛；</li>
+<li><strong>追加单行单写</strong>：<code>open(&quot;a&quot;)</code> 写一整行 + fsync，避免两个进程交错写坏行。</li>
+</ol>
+<p><code>JsonState</code> 另加两道防线：</p>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">python</span></div><pre><code data-lang="python">def _resolve(self, name: str) -&gt; Path:
+    &quot;&quot;&quot;解析并拒绝越出 root 的路径（读/写/追加共用同一口径）。&quot;&quot;&quot;
+    p = (self.root / name).resolve()
+    if not p.is_relative_to(self.root.resolve()):
+        raise ValueError(f&quot;状态路径越出根目录：{name!r}&quot;)
+    return p</code></pre></div>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">python</span></div><pre><code data-lang="python">def write(self, name: str, data: Any) -&gt; bool:
+    p = self.path(name)
+    tmp: Path | None = None
+    try:
+        # 先序列化再建临时文件：坏数据（不可 JSON 化）不留孤儿 .tmp。
+        payload = json.dumps(data, ensure_ascii=False, indent=1)
+        fd, tmp_name = tempfile.mkstemp(dir=str(p.parent),
+                                        prefix=p.name + &quot;.&quot;, suffix=&quot;.tmp&quot;)
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+            f.write(payload); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, p)
+        tmp = None
+        fsync_dir(p.parent)
+        return True
+    except (OSError, TypeError, ValueError):
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        return False</code></pre></div>
+<p><code>update_lines</code>（<code>:179</code>）用伴生 <code>.lock</code> + <code>flock</code> 把&quot;读→改→写&quot;圈进临界区，解决 <code>needs-human.jsonl</code> 被流程闭环与巡检同时整表重写互相覆盖的静默丢待办问题。</p>
+<p>其余端口：<code>ports/exec.py</code>（<code>ExecPort</code>/<code>SubprocessExec</code>）、<code>ports/event.py</code>（<code>FileEvent</code>）、<code>ports/clock.py</code>（<code>SystemClock</code>/<code>FakeClock</code>）、<code>ports/filelock.py</code>（跨平台 flock）、<code>ports/process.py</code>、<code>ports/session.py</code>、<code>ports/obslog.py</code>（结构化日志 + 敏感键脱敏）、<code>ports/audit.py</code>、<code>ports/gitcmd.py</code>。</p>
+<h3>2.3 <code>store/jsonio.py</code>：原子写的第二处收口</h3>
+<p><code>store/jsonio.py</code> 的 docstring 说明它为什么必须存在：回执箱、外部请求索引、信箱、流程记录都需要&quot;写一半崩掉也不留坏 JSON&quot;；两份逐字相同的 <code>_atomic</code> 会被 <code>scripts/lint.py</code> 的重复函数检查拦下——&quot;这类写盘原语一旦分叉，&#x27;一边 fsync 了、另一边没有&#x27;不会在测试里显形，只会在掉电后出现一份读不出来的账&quot;。</p>
+</section>
+<section id="s3">
+<h2><span class="sec-no">3</span>运行时 / 网关 / 执行层</h2>
+<h3>3.1 <code>runtime/</code>：沙箱、容量、路径</h3>
+<table><thead><tr>
+<th>文件</th>
+<th>职责</th>
+<th>关键设计</th>
+</tr></thead><tbody>
+<tr><td><code>runtime/sandbox.py</code>（1347 行）</td><td>bwrap 沙箱</td><td>只读根、仅工作区可写、<code>.git</code> 只读、清环境、密钥路径遮罩、默认无网</td></tr>
+<tr><td><code>runtime/capacity.py</code>（1231 行）</td><td>统一并发准入</td><td><code>system_slots()</code> 三层共用一个判定；租约目录 + 续租 + 优先级等待队列</td></tr>
+<tr><td><code>runtime/admission.py</code></td><td>会话峰值实测</td><td>记录 VmHWM 的 EMA，作为 <code>session_mb</code> 自动值</td></tr>
+<tr><td><code>runtime/paths.py</code></td><td>路径唯一推导</td><td>认 <code>AGENT_STACK_ROOT/HOME/TOPICS/LIFE_DIR</code>，安装布局双路</td></tr>
+<tr><td><code>runtime/ast_executor.py</code>（1866 行）</td><td>AST 安全求值/回退</td><td>不执行任意代码的受控表达式执行</td></tr>
+<tr><td><code>runtime/liveness.py</code></td><td>会话/进程判活</td><td>租约过期与 PID 存活判定</td></tr>
+<tr><td><code>runtime/platform_resources.py</code></td><td>跨平台内存/CPU 读数</td><td>Linux <code>/proc</code>、macOS/Windows 分支</td></tr>
+</tbody></table>
+<p><code>system_slots</code> 的规则（<code>runtime/capacity.py:492</code> 起）：槽总量 = min(设计上限 = <code>concurrency.system_budget_mb / session_mb</code>, 硬件额度)；已满 → 0；MemAvailable ≤300MB → 0；API 饱和 → 0；CPU ≥90% 且已有活跃 → 0；否则返回 <code>min(请求, 剩余)</code>。注释明确&quot;只有当前一个活跃会话都没有时才允许起 1 个探活，避免永久停摆&quot;。</p>
+<h3>3.2 <code>gateways/</code>：模型供给、外部接入、消息</h3>
+<ul>
+<li><code>gateways/model/policy.py</code>（1785 行）：按 kind 排行、家族排除、策略选择；<code>rateplan.py</code>（1060 行）：额度/限速/冷却；<code>supply.py</code>：免费池探活与供给自优化；<code>usage.py</code>：调用账本/计量；<code>providers.py</code>：provider 注册表。</li>
+<li><code>gateways/external/intake.py</code>：外部提交、幂等、<code>request_id</code>/<code>reply_to</code>；<code>api.py</code>：状态/Topic/Quad 树/回执/提交（9 个外部工具）；<code>triggers.py</code>（2052 行）、<code>a2a_client.py</code>（1189 行）。</li>
+<li><code>gateways/message/queue.py</code>：agent 间消息队列；<code>gateways/mcp.py</code>（1136 行）：MCP 客户端/工具。</li>
+</ul>
+<h3>3.3 <code>agents/</code>：角色不知流程，壳决定谁执行</h3>
+<p><code>agents/shell.py</code> 的模块 docstring 定义了壳契约：<code>resolve(role) -&gt; ShellDecision(kind, driver, meta)</code>，<code>kind=&quot;cli&quot;</code> 是默认 CLI 后端，<code>kind=&quot;driver&quot;</code> 是外部 agent/API。壳内可换的东西来自 <code>config/agents.json</code> 的 <code>type: &quot;shell&quot;</code> 条目：</p>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">python</span></div><pre><code data-lang="python">def load_agents_config(cfg: dict | None = None) -&gt; dict:
+    &quot;&quot;&quot;读 agents 配置并校验 schema_version。&quot;&quot;&quot;
+    if cfg is None:
+        cfg = DRIVERS.config()
+    if not isinstance(cfg, dict):
+        raise DRIVERS.DriverConfigError(&quot;agents 配置必须是对象&quot;)
+    version = cfg.get(&quot;schema_version&quot;, AGENTS_SCHEMA_VERSION)
+    if isinstance(version, bool) or not isinstance(version, int) or version &lt; 1:
+        raise DRIVERS.DriverConfigError(...)
+    if version &gt; AGENTS_SCHEMA_VERSION:
+        raise DRIVERS.DriverConfigError(
+            f&quot;config/agents.json schema_version={version} 高于本版&quot;
+            f&quot;支持的 {AGENTS_SCHEMA_VERSION}：拒绝按旧语义猜新格式，&quot;
+            &quot;请升级 agent-stack 后再跑&quot;)
+    return cfg</code></pre></div>
+<p><code>resolve()</code>（<code>:146</code>）按&quot;Unit 指定 &gt; 角色 &gt; <code>fallbacks</code> &gt; 默认&quot;路由；指定者未声明且无 fallback 时 fail-closed 点名，绝不静默换人；有 fallback 时显式降级并记 <code>meta.degraded=True</code> 与 <code>tried</code> 链进转录。</p>
+<p>角色文件：<code>explorer / planner / executor / assembler</code> 是可派工作流角色（<code>flow/roles.py::_RUNNABLE</code>）；<code>checker</code> 由控制面调用；<code>manager</code> 做巡检/提议；<code>handoff</code> 是程序化交接机制；<code>scribe</code> 已并入 assembler。流程里不出现 <code>if role == ...</code>——&quot;谁来做&quot;是数据字段。</p>
+<p>驱动：<code>agents/drivers/{cli,http,mailbox,api_agent,transport,orca}.py</code>，统一 <code>Driver.run(RunRequest) -&gt; RunResult</code>。</p>
+<h3>3.4 <code>ops/</code>：判定与审计</h3>
+<table><thead><tr>
+<th>文件</th>
+<th>职责</th>
+</tr></thead><tbody>
+<tr><td><code>ops/checker.py</code>（1151 行）</td><td>检查者调用、<code>model_family</code> 家族判定、独立审查</td></tr>
+<tr><td><code>ops/engine.py</code>（837 行）</td><td>唯一 driver 租约（<code>bin/agent-stack</code> 只问不判）</td></tr>
+<tr><td><code>ops/hygiene.py</code>（294 行）</td><td>工作区卫生：逐字重复/死代码/硬编码/文档健康</td></tr>
+<tr><td><code>ops/docscheck.py</code></td><td>文档↔CLI 一致、路径存在、过期候选、孤儿文档</td></tr>
+<tr><td><code>ops/privacy.py</code></td><td>发布前密钥/个人信息扫描</td></tr>
+<tr><td><code>ops/{dispatch,ledger_rotate,loopd,manager,reviewlog,verdicts}.py</code></td><td>派发/账本轮转/常驻壳/管理/评审账/结论</td></tr>
+</tbody></table>
+</section>
+<section id="s4">
+<h2><span class="sec-no">4</span>控制面：<code>flow/</code> 与 <code>store/</code></h2>
+<h3>4.1 模块分工（域视角，<code>src/agent_stack/flow/README.md</code>）</h3>
+<table><thead><tr>
+<th>域</th>
+<th>文件</th>
+<th>职责</th>
+</tr></thead><tbody>
+<tr><td>Quad 引擎</td><td><code>quad_runner.py</code>(5598)、<code>quad_context.py</code>、<code>quad_schedule.py</code>、<code>quad_decomposition.py</code>、<code>quad_delegation.py</code>、<code>quad_contracts.py</code>、<code>quad_governance.py</code>、<code>quad_escalation.py</code>、<code>quad_intervention.py</code>、<code>quad_rework.py</code>、<code>quad_artifacts.py</code>、<code>quad_handoff.py</code></td><td>单步循环、C1–F1、拆分/委派、契约 CR、树外治理、升级/干预/打回、工件检索、typed handoff</td></tr>
+<tr><td>计划与质量</td><td><code>planner_evidence.py</code>、<code>planner_investigation.py</code>、<code>budget_envelope.py</code>、<code>context_budget.py</code>、<code>plan_check.py</code>、<code>plan_scoring.py</code>、<code>review_loop.py</code>、<code>merged_verify.py</code>、<code>final_review.py</code>、<code>final_verify.py</code>、<code>delivery_standard.py</code></td><td>证据包/调查、预算信封、上下文装配、计划闸、复核/复验/终审、交付评分卡</td></tr>
+<tr><td>执行与工作区</td><td><code>unit_tasks.py</code>、<code>workspace.py</code>、<code>unit_aggregation.py</code>、<code>unit_acceptance.py</code>、<code>blackboard.py</code>、<code>cancel_queue.py</code>、<code>slots.py</code>、<code>budget.py</code></td><td>task DAG、项目级工作区/合并、聚合/验收、黑板 WAL、取消队列、槽位/预算</td></tr>
+<tr><td>入口与路由</td><td><code>intake.py</code>、<code>task_brief.py</code>、<code>tier.py</code>、<code>engine_router.py</code>、<code>runner.py</code>、<code>roles.py</code>、<code>autonomy.py</code>、<code>autonomy_roles.py</code></td><td>统一入口/任务书/分级/路由/推进器/角色表/自主双角色</td></tr>
+<tr><td>交付</td><td><code>deliverables.py</code>、<code>delivery_dispatch.py</code>、<code>delivery_gate.py</code></td><td>交付收集/投递/交付闸</td></tr>
+<tr><td>测量与校准</td><td><code>attempt_ledger.py</code>、<code>attempt_strategy.py</code>、<code>calibration.py</code>、<code>progress_ledger.py</code>、<code>quad_bench.py</code>、<code>capability_report.py</code></td><td>尝试账本/策略阶梯/校准/进展/基准/能力报告</td></tr>
+<tr><td>兼容旧链</td><td><code>workstream.py</code>、<code>runner.py</code> 旧路径、<code>escalation.py</code>、<code>intervention.py</code></td><td>只修兼容，不扩散新功能</td></tr>
+</tbody></table>
+<h3>4.2 <code>store/</code>：持久化与并发</h3>
+<table><thead><tr>
+<th>文件</th>
+<th>职责</th>
+<th>关键实现</th>
+</tr></thead><tbody>
+<tr><td><code>store/quad.py</code>（1575 行）</td><td>Unit 持久化、CAS、子节点、依赖校验、调度就绪</td><td><code>transition</code>(287)、<code>_cas_many</code>(632)、<code>create_children</code>(1083)</td></tr>
+<tr><td><code>store/topic.py</code>（928 行）</td><td>Topic 元数据/事件/相位/租约</td><td>—</td></tr>
+<tr><td><code>store/delivery_outbox.py</code>（731 行）</td><td>回执幂等/租约/退避/确认</td><td><code>enqueue</code>(263)、<code>claim</code>(496)、<code>release_claim</code>(549)</td></tr>
+<tr><td><code>store/transcripts.py</code></td><td>与运行时无关的转录/产物捕获/脱敏</td><td><code>redact</code>(88)、<code>_sensitive_path</code>(140)、0600 副本</td></tr>
+<tr><td><code>store/jsonio.py</code></td><td>原子 JSON/文本</td><td><code>atomic_text</code>、<code>atomic_json</code></td></tr>
+<tr><td><code>store/{handoff,external_requests,outbox,session_items}.py</code></td><td>交接/外部请求/出站/会话条目</td><td>—</td></tr>
+</tbody></table>
+<p><code>_cas_many</code> 的&quot;先全体校验/预构造/序列化，再提交，失败逆序回滚&quot;：</p>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">python</span></div><pre><code data-lang="python">with self._locked():
+    recs = {uid: self.load(uid) for uid in sorted(ids)}
+    for uid, rec in recs.items():
+        if rec.rev != int(expected_revs[uid]):
+            raise RuntimeError(
+                f&quot;Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}&quot;)
+        ...
+    # 所有构造/序列化在任何写入之前完成：坏数据零副作用。
+    prepared: list[tuple[Path, bytes | None, bytes, QuadUnit]] = []
+    for uid, rec in recs.items():
+        ...
+        stamped = SERDE.stamp_record(UNIT_RECORD, fresh.to_dict(), where=str(path))
+        new = (json.dumps(stamped, ensure_ascii=False, sort_keys=True, indent=2)
+               + &quot;\n&quot;).encode(&quot;utf-8&quot;)
+        prepared.append((path, old, new, fresh))
+    committed = []
+    try:
+        for path, old, new, _fresh in prepared:
+            self._atomic_raw(path, new)
+            committed.append((path, old))
+    except Exception:
+        for path, old in reversed(committed):
+            ...  # 补偿回滚
+        raise</code></pre></div>
+<h3>4.3 闸门体系（<code>flow/quad_runner.py</code>）</h3>
+<table><thead><tr>
+<th>闸</th>
+<th>位置/职责</th>
+<th>判什么</th>
+</tr></thead><tbody>
+<tr><td>C1 微观计划</td><td><code>_micro_planning</code>(1760) + <code>flow/plan_check.py</code></td><td>任务 purpose/deliverable、未知项落 explorer、依赖/环预检、验收双轨（<code>verify_commands</code> 或结构化 <code>rubric</code>）</td></tr>
+<tr><td>C2 探索</td><td><code>_check</code> 的 C2 分支</td><td>只判前期探索；无探索任务则跳过</td></tr>
+<tr><td>E1 执行</td><td><code>_check</code> 的 E1 分支</td><td>执行产物/客观 verify；<code>direct</code> 跳过模型审查但保留 <code>verify_commands</code>，rubric-only 自动升 <code>standard</code></td></tr>
+<tr><td>C3 聚合</td><td><code>_check</code> 的 C3 分支</td><td>父级整合真实子交付；单任务且客观验收通过可跳过冗余组装审查</td></tr>
+<tr><td>C4 宏观决策</td><td><code>_check</code> 的 C4 分支 + <code>flow/quad_decomposition.py</code></td><td>继续拆/转执行/收尾；children + aspects 覆盖矩阵、无孤儿分支、验收责任方</td></tr>
+<tr><td>F1 终审</td><td><code>flow/final_review.py</code> + <code>delivery_standard.py::evaluate</code></td><td>根节点交付前唯一一次独立终审；确定性评分卡必需项未过直接打回</td></tr>
+<tr><td>独立检查者</td><td><code>_dispatch_checker</code>(1105)、<code>:1223-1252</code></td><td>跨模型家族盲审；单家族标 <code>family_degraded</code> 并抬高置信/证据阈值</td></tr>
+</tbody></table>
+<p>检查者独立性片段（<code>flow/quad_runner.py:1223</code> 起）：</p>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">python</span></div><pre><code data-lang="python">single_family = len(families) == 1
+if require_independent is not None:
+    want_independent = bool(require_independent)
+elif ...:
+    ...
+family_degraded = bool(want_independent and single_family)
+independent = want_independent and not family_degraded
+confidence_threshold = 0.75 if family_degraded else 0.5
+evidence_threshold = (0.75 if family_degraded ...)
+...
+if family_degraded:
+    ... &quot;event&quot;: &quot;unit.checker.family_degraded&quot;, &quot;gate&quot;: label ...</code></pre></div>
+<h3>4.4 工作区与合并（<code>flow/workspace.py</code>）</h3>
+<ul>
+<li>一个 Topic 一个项目级工作区 <code>&lt;topics&gt;/&lt;topic&gt;/workspace</code>；同阶段无依赖 task 默认并行，写集降级为软分工建议，并行波内用轻量临时 worktree/分支乐观并发。</li>
+<li>隔离改动验绿才合入共享主线：<code>merge_isolated_branch</code>(1242) 先 <code>frozen_hit(changed)</code> 检查冻结区，再 <code>git merge --no-ff</code>；冲突默认 <code>merge --abort</code> 保持主线干净，<code>leave_conflicts=True</code> 时保留冲突交汇总 Agent 解决（<code>finish_conflict_resolution</code>）。</li>
+<li>合并失败/验证失败回滚到 pre-merge HEAD。</li>
+</ul>
+<h3>4.5 交付收口（<code>flow/deliverables.py</code>、<code>flow/delivery_standard.py</code>、<code>store/delivery_outbox.py</code>）</h3>
+<ul>
+<li><code>deliverables.collect</code>(276)：从各 Unit <code>phase3_aggregated/manifest.json</code> 收产物到 <code>files/units/&lt;unit_id&gt;/...</code>，写 <code>RESULT.md</code> / <code>BRIEF.md</code> / <code>delivery_scorecard.json</code> / <code>manifest.json</code>，落 <code>~/deliverables/&lt;topic&gt;/</code>。</li>
+<li><code>delivery_standard.evaluate</code>(383)：三件事同时成立——交付物真实存在且 sha256/bytes 与磁盘一致；报告含 结论/交付物/验证/限制 四节（限制不能为空）；有运行级验收信号。判不了写 <code>not_evaluated</code>，不冒充 ready。</li>
+<li><code>delivery_outbox.enqueue</code>(263)：<code>delivery_id(topic, idempotency_key or request_id, outcome)</code> 做幂等键；<code>claim</code>(496) 发租约 token，<code>_lease_ok</code>(541) 用 <code>hmac.compare_digest</code> + <code>until_ts</code> 校验；失败 <code>release_claim</code> 退回。</li>
+</ul>
+</section>
+<section id="s5">
+<h2><span class="sec-no">5</span>结合机制：层与层怎么连起来</h2>
+<table><thead><tr>
+<th>结合点</th>
+<th>声明在哪</th>
+<th>解析/组合在哪</th>
+<th>绑定/执行在哪</th>
+</tr></thead><tbody>
+<tr><td>端口实现选择</td><td><code>ports/*</code> Protocol</td><td><code>wiring.py::build</code>(61)</td><td><code>wiring.install</code>(80) 调各端口 <code>set_default</code>；入口进程启动调一次</td></tr>
+<tr><td>执行壳/驱动</td><td><code>config/agents.example.json</code> 的 <code>type: shell/driver</code></td><td><code>agents/shell.py::resolve</code>(146) + <code>agents/registry.py::route</code></td><td><code>agents/session.py</code> 调 <code>shell.resolve</code> 后执行 <code>Driver.run</code></td></tr>
+<tr><td>角色注册</td><td><code>flow/roles.py::_RUNNABLE</code></td><td>流程按角色名取适配器</td><td><code>agents/&lt;role&gt;.py</code></td></tr>
+<tr><td>冻结区</td><td><code>config/frozen.json</code>（46 条 glob）</td><td><code>flow/workspace.py::frozen_hit</code></td><td>提交/合并前拦截</td></tr>
+<tr><td>模型供给</td><td><code>config/{models,providers,rateplan,limits}.json</code></td><td><code>gateways/model/policy.py</code>、<code>limits.py</code></td><td><code>agents/session.py</code> 经 gateway 调用并记账</td></tr>
+<tr><td>配置旋钮</td><td><code>limits.py</code> 合法域 + <code>config/limits.json</code> 值</td><td><code>apps/config_cli.py</code>（show/explain/profile/validate）</td><td>各模块读 <code>config.py</code>/<code>limits.py</code></td></tr>
+<tr><td>文档/卫生/隐私闸</td><td><code>ops/docscheck.py</code>/<code>hygiene.py</code>/<code>privacy.py</code></td><td>薄壳 <code>scripts/*</code> 转发</td><td>CI 与终审材料</td></tr>
+</tbody></table>
+<p><code>wiring.py</code> 的约束写在 docstring 里：&quot;领域模块不许 import 这个文件。它只在进程入口（conductor / supervisor / 命令行工具）调用&quot;。</p>
+</section>
+<section id="s6">
+<h2><span class="sec-no">6</span>一次任务的数据流（从提交到交付）</h2>
+<div class="codebox"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="fname">text</span></div><pre><code data-lang="text">① 提交         scripts/flow.py submit → flow/intake.py
+                 · 打标签/优先级/复杂度闸
+                 · flow/task_brief.py 确定性生成 brief.json/BRIEF.md
+② 建树         store/topic.py 落 Topic；store/quad.py 建根 Unit
+                 · engine_version=quad_step_v1，unit_kind=container
+                 · 工作区 &lt;topics&gt;/&lt;topic&gt;/workspace
+③ 规划         flow/quad_runner.py 取 ready Unit → MICRO_PLANNING
+                 · flow/planner_evidence.py::evidence_pack(workspace, siblings, failures)
+                 · flow/planner_investigation.py 只读调查（≤2 轮，有界）
+                 · flow/plan_check.py 确定性计划闸 + C1 评审
+④ 探索         EXPLORING → C2（无探索任务则跳过）
+⑤ 聚合         AGGREGATING → C3
+⑥ 决策         MACRO_PLANNING → C4（flow/quad_decomposition.py 结构闸）
+                 ├─ 拆：store/quad.py::create_children（环/祖先/退役 fail-closed）
+                 │      父级 WAITING_CHILDREN，子 Unit 递归
+                 └─ 执行：flow/unit_tasks.py task DAG
+⑦ 执行         agents/session.py → agents/shell.py::resolve
+                 → drivers(cli/http/mailbox/api) → 沙箱命令
+                 → 客观 verify（runtime/sandbox.py）
+                 → E1 独立检查者（ops/checker.py；跨家族盲审）
+                 → flow/workspace.py 隔离分支验绿合并
+⑧ 回传         子交付写入 forward_out/reverse_out；父级读真实产物再整合
+⑨ 终审         根节点 F1（flow/final_review.py）
+                 → flow/delivery_standard.py::evaluate 确定性评分卡
+⑩ 交付         flow/deliverables.py::collect → ~/deliverables/&lt;topic&gt;/
+                 → flow/delivery_dispatch.py → store/delivery_outbox.py
+                 → 幂等回执/租约/退避/确认</code></pre></div>
+<p>可扩展挂载点：新来源接 <code>flow/intake.py</code> 或 <code>gateways/external/intake.py</code>；新闸门加在 <code>flow/quad_runner.py::_check</code> + <code>contracts/unit.py</code> 转移表；新后端加 <code>agents/drivers/&lt;name&gt;.py</code>；新投递渠道接 outbox 行。</p>
+</section>
+<section id="s7">
+<h2><span class="sec-no">7</span>校验与守护体系（多层）</h2>
+<table><thead><tr>
+<th>层</th>
+<th>守什么</th>
+<th>载体</th>
+</tr></thead><tbody>
+<tr><td>L1 语法/静态</td><td>语法、未定义名、吞异常未注解、逐字重复函数</td><td><code>scripts/lint.py</code>（symtable + ast，零依赖）</td></tr>
+<tr><td>L2 分层</td><td>依赖只能向下、入口/角色覆盖</td><td><code>scripts/arch-map.py --check</code>、<code>tests/test-architecture.py</code>（A1–A15）</td></tr>
+<tr><td>L3 数据契约</td><td>Unit/Topic/spec/port 字段与转移合法性</td><td><code>contracts/*</code>、<code>store/quad.py::_validate_unit</code>、<code>ALLOWED_TRANSITIONS</code></td></tr>
+<tr><td>L4 状态并发</td><td>CAS rev、批量回滚、锁内读改写</td><td><code>store/quad.py::_cas_many</code>、<code>ports/state.py::update_lines</code></td></tr>
+<tr><td>L5 计划/拆分结构</td><td>未知项落 explorer、purpose/deliverable、依赖环、aspects 覆盖矩阵</td><td><code>flow/plan_check.py</code>、<code>flow/quad_decomposition.py</code></td></tr>
+<tr><td>L6 执行验收</td><td>客观 verify（沙箱）→ E1 检查者（跨家族盲审）</td><td><code>runtime/sandbox.py</code>、<code>flow/quad_runner.py::_check</code>、<code>ops/checker.py</code></td></tr>
+<tr><td>L7 合并守卫</td><td>冻结区拦截、验绿合并、冲突不污染主线</td><td><code>flow/workspace.py::frozen_hit/merge_isolated_branch</code></td></tr>
+<tr><td>L8 交付评分</td><td>产物 sha256/bytes、报告四节、验收信号；必需项未过打回 F1</td><td><code>flow/delivery_standard.py::evaluate</code></td></tr>
+<tr><td>L9 回执幂等</td><td>幂等键、租约 token、退避、确认</td><td><code>store/delivery_outbox.py</code></td></tr>
+<tr><td>L10 文档/卫生/隐私</td><td>文档↔CLI/路径、过期候选、密钥/个人信息、死代码/重复/硬编码</td><td><code>ops/docscheck.py</code>、<code>ops/hygiene.py</code>、<code>ops/privacy.py</code></td></tr>
+<tr><td>L11 架构纪律回归</td><td>单测清单一致（A14）、不测替身（A13）、文档链接（A15）</td><td><code>tests/test-architecture.py</code></td></tr>
+<tr><td>L12 CI</td><td>三平台矩阵 + 全量回归 + 全部静态闸门</td><td><code>.github/workflows/ci.yml</code></td></tr>
+</tbody></table>
+<p>实测（2026-12-26）：<code>lint.py</code> 通过；<code>arch-map.py --check</code> 0 项失败；<code>test-architecture.py</code> 40/40；<code>docscheck.py</code> 通过；<code>entrypoint-check.py</code> 通过；<code>privacy-scan.py</code> 828 跟踪文件 0 命中；<code>hygiene.py --summary</code> 死代码 0 / 样式重合 0 / 文档失效 0 / 孤儿文档 0 / 文档过期候选 10。</p>
+</section>
+<section id="s8">
+<h2><span class="sec-no">8</span>架构评估</h2>
+<h3>优势</h3>
+<ol>
+<li><strong>依赖方向可机器验证，不靠自觉</strong>。<code>arch-map.py</code> 与 <code>test-architecture.py</code> 用 AST 检查 import 方向；新增文件放错层直接红，架构不会随迭代腐烂（实测 40/40）。</li>
+<li><strong>写入可信链完整</strong>：从 <code>ports/state.py</code> 原子写到 <code>store/quad.py::_cas_many</code> 补偿回滚，再到 <code>store/jsonio.py</code> 统一原语——掉电/并发/半提交三类事故都有确定性防线（代码注释直接记录了事故史与修复原因）。</li>
+<li><strong>生产与判断分离是结构性的</strong>：检查者由控制面 <code>_dispatch_checker</code> 调用，跨家族盲审 + <code>family_degraded</code> 显式降级；交付由 <code>delivery_standard.py</code> 确定性评分卡裁决，模型自述不构成证据。</li>
+<li><strong>可演化性有接口预留</strong>：<code>contracts</code> 数据形状 + <code>ports</code> Protocol + <code>wiring</code> 组合根 + <code>agents/drivers</code> 注册 + <code>flow/roles.py</code> 角色表，换后端/加角色/加存储不需要改流程。</li>
+<li><strong>失败被显式建模</strong>：<code>partial_delivery</code>、<code>replaces_unit_id</code>、<code>family_degraded</code>、<code>not_evaluated</code>、<code>NO_CHANGE:</code> 都是合法状态；读不到的数写 <code>null</code> 不写 <code>0</code>。</li>
+<li><strong>审计与可解释性</strong>：转录（脱敏、0600、sha256）、尝试账本、评审账、交付 manifest、事件点分命名，任何结论可回溯到文件/证据。</li>
+</ol>
+<h3>代价</h3>
+<ol>
+<li><strong>巨型文件与认知成本</strong>：<code>swarm_doctor.py</code> 7023 行、<code>quad_runner.py</code> 5598 行、<code>console.js</code> 7263 行、<code>life.py</code> 4646 行。新读者必须按域地图读，改动回归面大；<code>docs/ARCHITECTURE-MAP.md</code> §8 的 <code>flow/</code> 拆域计划尚未执行。</li>
+<li><strong>零依赖换来重复造轮子</strong>：自己写 <code>lint.py</code>（symtable）、<code>jsonio</code>、文件锁、HTTP 服务、FTS 封装；每个都要自己维护边界与测试，<code>scripts/lint.py</code> 的规则演进本身也是成本。</li>
+<li><strong>冻结区与文档同步成本</strong>：46 条冻结 glob 意味着大量关键改动必须人工；文档 33 篇 + 5 ADR + CHANGELOG，行为变更要同步多处，<code>hygiene</code> 已报 10 篇&quot;可能过期&quot;。</li>
+<li><strong>平台差异显式降级导致&quot;本地全绿≠全平台覆盖&quot;</strong>：macOS/Windows 上 bwrap/<code>ps</code>/外部 Hermes 相关测试跳过；必须依赖 CI 三平台矩阵，而 <code>STATUS_ZH.md</code> 明确不代宣称 CI 绿。</li>
+<li><strong>协调成本与真实收益未完全证明</strong>：<code>eval/</code> 只有 fake pilot；<code>README</code> 与 <code>STATUS_ZH.md</code> 都承认&quot;真实 agent 同预算 pilot / magpie 实机联调&quot;尚未完成，能力上限结论仍待实机数据校准。</li>
+<li><strong>多入口与薄壳双份</strong>：<code>scripts/*</code> 110 个脚本 + <code>bin/agent-stack</code> bash 门面 + <code>apps/config_cli.py</code>；<code>docscheck</code> 只查 CLI 子命令/选项，脚本间语义漂移仍需人工审。</li>
+</ol>
+</section>
+<section id="s9">
+<h2><span class="sec-no">9</span>结论</h2>
+<p>agent-stack 的架构可以概括为<strong>&quot;一层可信写入链 + 一条递归状态机 + 一组确定性闸门 + 一个组合根&quot;</strong>：</p>
+<ul>
+<li>基础层（<code>contracts</code>/<code>ports</code>/<code>store/jsonio</code>）只懂机制不懂业务，把 IO、原子写、数据形状钉死；</li>
+<li>运行时/网关/执行层（<code>runtime</code>/<code>gateways</code>/<code>agents</code>）把沙箱、容量、模型供给、执行壳做成可替换端口；</li>
+<li>控制面（<code>flow</code>/<code>store</code>/<code>ops</code>）用九态状态机 + CAS + C1–F1 闸门 + 独立检查者 + 确定性评分卡把&quot;模型产出&quot;收敛成&quot;可审计交付&quot;；</li>
+<li>全部依赖方向由 AST 闸门强制，全部关键路径由冻结区保护，全部结论有文件/证据可查。</li>
+</ul>
+<p>它最值得复用的不是某个算法，而是这套<strong>&quot;程序落权、证据先行、失败显式、可机器验证&quot;</strong>的结构纪律——这也是它面向 4GB 设备、零运行期依赖、跨平台仍能保持可审计性的根本原因。</p>
+</section>
+      <footer style="margin-top:70px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>agent-stack 架构实现分析 · 生成于 analysis/agent-stack架构实现分析.md</span>
+        <span><a href="agent-stack架构演化分析.html">架构演化分析</a> · <a href="agent-stack第一性原理与设计巧思分析.html">第一性原理与巧思</a></span>
+      </footer>
+    </div>
+  </main>
+</div>
+<script>
+/* ---------- 目录生成 + scrollspy ---------- */
+(function(){
+  var nav = document.getElementById('tocNav');
+  var sections = document.querySelectorAll('section[id]');
+  var html = '<div class="toc-label">目录</div>';
+  sections.forEach(function(s){
+    var no = s.querySelector('.sec-no');
+    var t = s.querySelector('h2');
+    if(!t) return;
+    var label = (no ? no.textContent + ' · ' : '') + t.textContent.replace(no ? no.textContent : '', '').trim();
+    html += '<a href="#' + s.id + '" data-target="' + s.id + '">' + label + '</a>';
+    s.querySelectorAll('h3').forEach(function(h3){
+      var id = s.id + '-' + h3.textContent.replace(/\s+/g,'').slice(0,8);
+      h3.id = id;
+      html += '<a class="l2" href="#' + id + '" data-target="' + id + '">' + h3.textContent + '</a>';
+    });
+  });
+  nav.innerHTML = html;
+  var links = nav.querySelectorAll('a');
+  var map = {};
+  links.forEach(function(a){ map[a.dataset.target] = a; });
+  var targets = [];
+  document.querySelectorAll('h2[id],h3[id],section[id]').forEach(function(el){ if(el.id) targets.push(el); });
+  window.addEventListener('scroll', function(){
+    var pos = window.scrollY + 90, current = null;
+    for(var i=0;i<targets.length;i++){
+      if(targets[i].offsetTop <= pos) current = targets[i];
+    }
+    links.forEach(function(a){ a.classList.remove('active'); });
+    if(current && map[current.id]) map[current.id].classList.add('active');
+  }, {passive:true});
+})();
+
+/* ---------- 巧思卡展开 ---------- */
+(function(){
+  document.querySelectorAll('.cv .cv-h').forEach(function(header){
+    header.addEventListener('click', function(){
+      header.parentElement.classList.toggle('open');
+    });
+  });
+})();
+
+/* ---------- 轻量代码高亮（Python / YAML） ---------- */
+(function(){
+  var KEYWORDS = new Set(("def class return import from if elif else for in not and or raise with try except lambda "+
+    "yield pass break continue global nonlocal del assert async await is None True False self super").split(' '));
+  var YAML_KEYS = new Set(("schema name version description objects relations functions actions properties type required "+
+    "from to ref runtime implementation model property_definitions object_types relation_types interaction_policies "+
+    "presentation_tools available_on context_input requires confirmation handler icon inputs effects summary params "+
+    "status details role code amount period date datetime string number boolean json money open mutable source "+
+    "id_field config database kind display_name type_policy mutability data_source instructions acyclic from_types "+
+    "to_types default message create_object update_object delete_object create_relation update_relation delete_relation").split(' '));
+  function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function colorize(code, lang){
+    var out = '', i = 0, n = code.length;
+    var isYaml = lang === 'yaml';
+    while(i < n){
+      var c = code[i];
+      if(c === '#' && (i === 0 || code[i-1] === '\n')){
+        var j = code.indexOf('\n', i); if(j === -1) j = n;
+        out += '<span class="tok-c">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(c === '"' || c === "'"){
+        var q = c, j = i + 1;
+        while(j < n){ if(code[j] === q){ j++; break; } if(code[j] === '\\') j++; j++; }
+        out += '<span class="tok-s">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(code[i+1]||''))){
+        var j = i; while(j < n && /[0-9.\-]/.test(code[j])) j++;
+        out += '<span class="tok-n">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(/[A-Za-z_\u4e00-\u9fa5]/.test(c)){
+        var j = i; while(j < n && /[A-Za-z0-9_\u4e00-\u9fa5]/.test(code[j])) j++;
+        var word = code.slice(i, j);
+        var next = code[j] || '';
+        if(isYaml && next === ':' && YAML_KEYS.has(word)) out += '<span class="tok-k">' + esc(word) + '</span>';
+        else if(!isYaml && KEYWORDS.has(word)) out += '<span class="tok-k">' + esc(word) + '</span>';
+        else if(/^[A-Z]/.test(word)) out += '<span class="tok-f">' + esc(word) + '</span>';
+        else out += esc(word);
+        i = j; continue;
+      }
+      if(c === '(' || c === ')' || c === '[' || c === ']' || c === '{' || c === '}'){
+        out += '<span class="tok-p">' + c + '</span>'; i++; continue;
+      }
+      out += esc(c); i++;
+    }
+    return out;
+  }
+  document.querySelectorAll('pre code[data-lang]').forEach(function(el){
+    el.innerHTML = colorize(el.textContent, el.dataset.lang);
+  });
+})();
+</script>
+</body>
+</html>

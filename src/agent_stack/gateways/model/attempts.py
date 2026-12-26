@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from contextlib import contextmanager
 from functools import wraps
 from uuid import uuid4
 import time

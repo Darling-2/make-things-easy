@@ -56,8 +56,8 @@
 - 便携插件形态：任意设备、任意 agent/API、每 Unit 可混用不同 agent
   （一个 Unit 用 Claude、另一个用 Codex），协议优先于 SDK，不锁厂商。
 - 运行期零第三方依赖：Python ≥3.10 标准库 only（`pyproject.toml`
-  `dependencies = []`）。`src/` 233 个 Python 文件、约 11.5 万行；
-  `scripts/` 114 个条目；`bin/agent-stack` 1991 行 bash 入口。
+  `dependencies = []`）。`src/` 244 个 Python 文件、约 12.1 万行；
+  `scripts/` 118 个条目；`bin/agent-stack` 2048 行 bash 入口。
 
 三条不变量：
 
@@ -211,8 +211,8 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   覆盖同名 extra 不可冒充；spec 的 `name/shape`（校准分组键）、
   port 的 `description`/顶层 schema、Event 扁平+嵌套 payload
   并存保留，文本字段列表逐项拼接不再塞 Python repr。
-- 仍显重：`scripts/` 114 个条目（引用分析确认零真死脚本；按需手动工具
-  已在 `scripts/README.md` §4.2 登记，不接调度）；`bin/agent-stack` 仍是约 1990 行 bash；
+- 仍显重：`scripts/` 118 个条目（引用分析确认零真死脚本；按需手动工具
+  已在 `scripts/README.md` §4.2 登记，不接调度）；`bin/agent-stack` 仍是约 2050 行 bash；
   dashboard 已统一入口 /console（Swarm 页为其内 section），
   console.js/css 仍是大文件。
 

@@ -2285,8 +2285,11 @@ def session_states(env: dict | None = None) -> dict:
               "先经正常 session 路径打开一次让 SQLite "
               "checkpoint/恢复，再跑 doctor；侧文件勿单独删")
         return out
-    out["read_mode"] = "ro" if Path(str(path) + "-shm").exists() \
-        else "immutable"
+    # 只按 -wal 是否真有字节决定打开方式：部分平台（macOS 实测）关闭最后
+    # 一个连接后会留下 0 字节的 -wal/-shm 残留，拿 -shm 存在当"活跃 WAL"
+    # 会误走 ro 并改写 -shm 读标记，破坏"只读字节不变"。wal 为 0 字节时
+    # 没有帧可漏，immutable 直接读主库就是全量真数。
+    out["read_mode"] = "ro" if wal else "immutable"
     # immutable 打开时 PRAGMA journal_mode 回 delete（不读 WAL
     # 标记），真口径看文件头 write/read version（2=WAL）。
     header_wal = False

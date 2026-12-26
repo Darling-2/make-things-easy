@@ -13,14 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from pathlib import Path
 
 from agent_stack.flow import quad_escalation as QE
 from agent_stack.flow import quad_intervention as QI
 from agent_stack.store.jsonio import atomic_json
 from agent_stack.store.quad import QuadStore
-from agent_stack.store.topic import TopicPhase, now
+from agent_stack.store.topic import now
 
 GOVERNANCE_ACTIONS = frozenset({
     "inject_directive", "prune_and_replan", "force_split", "force_merge",

@@ -30,7 +30,6 @@ import time
 import uuid
 
 from ... import config
-from ...ports import JsonState
 from ...ports.state import fsync_dir
 
 

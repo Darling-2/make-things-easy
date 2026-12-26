@@ -22,11 +22,10 @@ import os
 import re
 import time
 from datetime import datetime
-from pathlib import Path
 
 from agent_stack.core import token_budget as _TB
 from agent_stack.ports.state import JsonState
-from agent_stack.runtime.paths import home, life_dir
+from agent_stack.runtime.paths import life_dir
 from agent_stack.store.topic import TopicStore, now, slug
 
 STATE_NAME = "strategy.json"

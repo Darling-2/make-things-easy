@@ -42,6 +42,11 @@ dist/
 .pytest_cache/
 .localtest/
 .workbuddy/scan/
+
+# Trae IDE 临时产物（截图/HTML 分享包），不入版本库
+.screenshots/
+.trae-html-share-packages/
+
 .mypy_cache/
 .ruff_cache/
 .DS_Store

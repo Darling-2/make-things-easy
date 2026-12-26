@@ -3,7 +3,7 @@
 > 分析对象：`<repo-root>`（agent-stack，v6.63.0 → v6.85.0+）
 > 分析日期：2026-12-26
 > 依据：`git log --all` 共 110 个提交，时间跨度 2026-12-17 → 2026-12-26（10 天）；核心提交逐一 `git show --stat` 核对
-> 结论先行：这不是一个"从零长出来"的仓库，而是**在 10 天内把一套个人 Hermes 自动化系统压缩重构成一个可发布的多智能体交付系统**。演化主线是三次范式切换：① 从"角色流水线"到"递归 Quad 单元活树"；② 从"多引擎并存"到"Quad 唯一引擎 + 删旧链"；③ 从"脚本堆"到"分层端口 + 确定性闸门 + 可发布产品面"。最后一次大合并（`7712854`，+51,857 行）把 Swarm 全量能力并入，随后 `539e5e3` 做了修复/产品化/可视化收口。
+> 结论先行：这不是一个"从零长出来"的仓库，而是**在 10 天内把一套个人 Hermes 自动化系统压缩重构成一个可发布的多智能体交付系统**。演化主线是三次范式切换：① 从"角色流水线"到"递归 Quad 单元活树"；② 从"多引擎并存"到"Quad 唯一引擎 + 删旧链"；③ 从"脚本堆"到"分层端口 + 确定性闸门 + 可发布产品面"。最后一次大合并（`7712854`，+51,857 行）把 Swarm 全量能力并入，随后 `edb7c71` 做了修复/产品化/可视化收口。
 
 ## 1. 演化时间线总览
 
@@ -16,7 +16,7 @@
 | E 删旧链，Quad 唯一 | 12-19 | `6c4954f` 等 | 删除 legacy unit 引擎/经典 pipeline/omniroute shim；Quad sole engine | 26 文件 +198/−281（该提交） |
 | F 整系统升级 | 12-20 | `5136c75` / `a9ae742` | PR #2 v6.80：人工闭环/观测/模型分析/沙箱；PR #3 默认拒绝/控制台收敛 | 145 文件 +8,446/−19,897；19 文件 +1,209/−626 |
 | G 七线 + Swarm 全量 | 12-25 | `2035948` / `7712854` | v6.84 七线整合；v6.85 Swarm 13–70 全量 + 账本缓存 | 164 文件 +51,857/−438 |
-| H 修复/产品化/可视化 | 12-26 | `539e5e3` | 修复批次、config explain/profile、cockpit 接入、tokens 生命带、路径收敛、死代码清零 | 68 文件 +1,540/−178 |
+| H 修复/产品化/可视化 | 12-26 | `edb7c71` | 修复批次、config explain/profile、cockpit 接入、tokens 生命带、路径收敛、死代码清零 | 68 文件 +1,540/−178 |
 
 ## 2. 阶段详解
 
@@ -95,9 +95,9 @@ commit message：`feat(quad): elastic dual-phase unit tree with tiered context, 
 - 随后 Windows 专项修复：`c57d342`（doctor utf8/shim probes）、`f4b4881`（sqlite close/utime/queue encoding/casefold）、`3b152f2`（减少 workspace 热路径 git spawn）、`c3fdb8b`（CI `--replace-all`）。
 - **含义**：这是"能力上限最高"原则下的一次大合并——把此前"收官排除"的 Swarm 批次 13–70 全量纳入（`STATUS_ZH.md` §4.7 逐项列）。规模跳变（+5 万行）也带来结构债：`swarm_doctor.py` 涨到 7023 行、`console.js` 涨到 7263 行。
 
-### 阶段 H：修复/产品化/可视化（2026-12-26，`539e5e3`）
+### 阶段 H：修复/产品化/可视化（2026-12-26，`edb7c71`）
 
-- `539e5e3 feat: 完善多智能体系统功能与架构`：68 文件 +1,540/−178，一天内九轮：
+- `edb7c71 feat: 完善多智能体系统功能与架构`：68 文件 +1,540/−178，一天内九轮：
   1. 全系统代码级梳理，产出 `docs/SYSTEM-DEEP-DIVE.html`（9 张内联 SVG）；
   2. 全仓缺陷审查（不改代码）：`hygiene.py:202` 除零、`_cas_many` 半提交、`JsonState` tmp 泄漏/路径越界、`unit_spec.py` 重复键、`bin/agent-stack` 缺可执行位等；
   3. 按清单修复 15 个文件 + CI 补 hygiene/entrypoint/可执行位闸门 + 3.10–3.12 矩阵；
@@ -187,4 +187,4 @@ commit message：`feat(quad): elastic dual-phase unit tree with tiered context, 
 
 - **正面**：合约层（`contracts/unit.py` 192 行）在十天里只做增量扩展，没有推翻重来；端口/分层锁在早期建立，后期大合并没有破坏依赖方向（`arch-map --check` 仍 0 失败）；删除与新增都有 CHANGELOG/STATUS/ADR 留痕。
 - **风险**：规模在最后两天跳变（+5.2 万行），`swarm_doctor.py`/`console.js`/`quad_runner.py` 巨型化；`hygiene` 报 10 篇文档"可能过期"；真实 agent pilot 与 CI 三平台证据尚未闭环（`STATUS_ZH.md` §8/§9 自认）。
-- **下一步演化建议**（与 `STATUS_ZH.md` §9 对齐）：先完成 `539e5e3` 推送与三平台 CI 核实，再做真实同预算 pilot 获取校准数据，最后在 Linux 全量回归可跑的前提下按 `ARCHITECTURE-MAP.md` §8 拆 `flow/` 子域与巨型文件。
+- **下一步演化建议**（与 `STATUS_ZH.md` §9 对齐）：先完成 `edb7c71` 推送与三平台 CI 核实，再做真实同预算 pilot 获取校准数据，最后在 Linux 全量回归可跑的前提下按 `ARCHITECTURE-MAP.md` §8 拆 `flow/` 子域与巨型文件。

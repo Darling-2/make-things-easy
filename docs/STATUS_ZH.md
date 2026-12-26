@@ -1,7 +1,7 @@
 # 系统现状（STATUS）
 
 > 快照日期：2026-12-26。基于当前代码核实，不抄旧文档。
-> 分支状态：`main` HEAD `539e5e3`（feat: 完善多智能体系统功能与架构，基于 v6.85.0 之上，领先 origin/main 1 个提交）。
+> 分支状态（2026-12-27 更新）：本地 `main` 已改写 7712854 之后的提交，从全部历史抹除 agent 工作笔记 `.workbuddy`（原历史保留在本地分支 `backup/pre-workbuddy-scrub`）；与 origin/main 已分叉，待 `git push --force-with-lease origin main`。
 > 2026-12-26 修复批次：`scripts/hygiene.py` 除零崩溃、`ports/state.py` 临时文件泄漏与路径越界、
 > `contracts/unit_spec.py` 重复键、`store/quad.py::_cas_many` 批量提交回滚、`ports/filelock.py` Windows 死循环、
 > `security-audit.py` 扫描器缺失降级、CI 补 hygiene/entrypoint/可执行位闸门与 Python 3.10–3.12 矩阵、
@@ -579,7 +579,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    非 agent 终端，无真实模型调用）；下一步：允许的模型额度下跑
    worker-start 真 agent / 真模型同预算 pilot 与 LiteLLM 实机联调，
    并在 Linux/Pi 复跑全量回归。
-3. 推送 `539e5e3` 并核实三平台 CI（尤其 Windows attempt
+3. 推送 `edb7c71` 并核实三平台 CI（尤其 Windows attempt
    账本缓存修复与 Swarm 新测试）；
    src 散点裸 `Path.home()` 按 §8.4 清单收尾；
    `swarm_doctor.py` 7023 行拆分。

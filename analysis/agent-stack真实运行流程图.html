@@ -228,7 +228,7 @@ footer{margin-top:40px; padding-top:20px; border-top:1px solid var(--line); font
   <h1>这个系统<em>实际上</em>怎么跑</h1>
   <p class="lede">一份只画<b>代码里真的会发生的事</b>的完整流程图：从一条目标被提交，到 Quad Unit 状态机、独立检查闸、并行任务与合并、F1 终审、交付收口，再到失败升级、容量准入与观测面。每条路径都对照 <code>src/agent_stack</code> 核对；文档与代码不一致的地方单列在最后一节。</p>
   <div class="chips">
-    <span class="chip">基线 <b>v6.85.0</b> · commit <b>f369a8c</b> · 2026-12-26</span>
+    <span class="chip">基线 <b>v6.85.0</b> · commit <b>7a59532</b> · 2026-12-26</span>
     <span class="chip">代码规模 <b>233</b> 个 Python 模块 · src 约 <b>11.5 万</b> 行</span>
     <span class="chip k">唯一受理入口 <b>flow.intake.submit</b></span>
     <span class="chip k">唯一引擎 <b>Quad（quad_step_v1）</b></span>
@@ -1735,7 +1735,7 @@ footer{margin-top:40px; padding-top:20px; border-top:1px solid var(--line); font
 <section class="fig" id="verified" data-no="12">
   <div class="fig-head">
     <h2>核实记录：文档说法 vs 代码事实</h2>
-    <span class="fig-tag">基线 v6.85.0 · f369a8c · 2026-12-26</span>
+    <span class="fig-tag">基线 v6.85.0 · 7a59532 · 2026-12-26</span>
   </div>
   <p class="fig-sub">下面这些点是直接读 <code>src/agent_stack</code>、<code>scripts/</code>、<code>config/</code> 源码核对的（不依赖文档转述），其中多条与现有文档口径不一致，按「代码和闸门输出为准」原则列出。</p>
   <div class="table-wrap">
@@ -1804,7 +1804,7 @@ footer{margin-top:40px; padding-top:20px; border-top:1px solid var(--line); font
 </main>
 
 <footer>
-  <span>agent-stack v6.85.0 · 真实运行流程图（代码核实版）· 2026-12-26 · 基线 f369a8c</span>
+  <span>agent-stack v6.85.0 · 真实运行流程图（代码核实版）· 2026-12-26 · 基线 7a59532</span>
   <span>所有路径均以 <code>src/agent_stack</code>、<code>scripts/</code>、<code>config/</code> 的真实代码为准</span>
 </footer>
 </div>

@@ -184,7 +184,7 @@ td code,li code,p code{font-family:var(--mono);font-size:12px;background:#e9efec
 <tr><td>E 删旧链，Quad 唯一</td><td>12-19</td><td><code>6c4954f</code> 等</td><td>删除 legacy unit 引擎/经典 pipeline/omniroute shim；Quad sole engine</td><td>26 文件 +198/−281（该提交）</td></tr>
 <tr><td>F 整系统升级</td><td>12-20</td><td><code>5136c75</code> / <code>a9ae742</code></td><td>PR #2 v6.80：人工闭环/观测/模型分析/沙箱；PR #3 默认拒绝/控制台收敛</td><td>145 文件 +8,446/−19,897；19 文件 +1,209/−626</td></tr>
 <tr><td>G 七线 + Swarm 全量</td><td>12-25</td><td><code>2035948</code> / <code>7712854</code></td><td>v6.84 七线整合；v6.85 Swarm 13–70 全量 + 账本缓存</td><td>164 文件 +51,857/−438</td></tr>
-<tr><td>H 修复/产品化/可视化</td><td>12-26</td><td><code>539e5e3</code></td><td>修复批次、config explain/profile、cockpit 接入、tokens 生命带、路径收敛、死代码清零</td><td>68 文件 +1,540/−178</td></tr>
+<tr><td>H 修复/产品化/可视化</td><td>12-26</td><td><code>edb7c71</code></td><td>修复批次、config explain/profile、cockpit 接入、tokens 生命带、路径收敛、死代码清零</td><td>68 文件 +1,540/−178</td></tr>
 </tbody></table>
 </section>
 <section id="s2">
@@ -263,9 +263,9 @@ td code,li code,p code{font-family:var(--mono);font-size:12px;background:#e9efec
 <li>随后 Windows 专项修复：<code>c57d342</code>（doctor utf8/shim probes）、<code>f4b4881</code>（sqlite close/utime/queue encoding/casefold）、<code>3b152f2</code>（减少 workspace 热路径 git spawn）、<code>c3fdb8b</code>（CI <code>--replace-all</code>）。</li>
 <li><strong>含义</strong>：这是&quot;能力上限最高&quot;原则下的一次大合并——把此前&quot;收官排除&quot;的 Swarm 批次 13–70 全量纳入（<code>STATUS_ZH.md</code> §4.7 逐项列）。规模跳变（+5 万行）也带来结构债：<code>swarm_doctor.py</code> 涨到 7023 行、<code>console.js</code> 涨到 7263 行。</li>
 </ul>
-<h3>阶段 H：修复/产品化/可视化（2026-12-26，<code>539e5e3</code>）</h3>
+<h3>阶段 H：修复/产品化/可视化（2026-12-26，<code>edb7c71</code>）</h3>
 <ul>
-<li><code>539e5e3 feat: 完善多智能体系统功能与架构</code>：68 文件 +1,540/−178，一天内九轮：</li>
+<li><code>edb7c71 feat: 完善多智能体系统功能与架构</code>：68 文件 +1,540/−178，一天内九轮：</li>
 </ul>
 <ol>
 <li>全系统代码级梳理，产出 <code>docs/SYSTEM-DEEP-DIVE.html</code>（9 张内联 SVG）；</li>
@@ -368,7 +368,7 @@ td code,li code,p code{font-family:var(--mono);font-size:12px;background:#e9efec
 <ul>
 <li><strong>正面</strong>：合约层（<code>contracts/unit.py</code> 192 行）在十天里只做增量扩展，没有推翻重来；端口/分层锁在早期建立，后期大合并没有破坏依赖方向（<code>arch-map --check</code> 仍 0 失败）；删除与新增都有 CHANGELOG/STATUS/ADR 留痕。</li>
 <li><strong>风险</strong>：规模在最后两天跳变（+5.2 万行），<code>swarm_doctor.py</code>/<code>console.js</code>/<code>quad_runner.py</code> 巨型化；<code>hygiene</code> 报 10 篇文档&quot;可能过期&quot;；真实 agent pilot 与 CI 三平台证据尚未闭环（<code>STATUS_ZH.md</code> §8/§9 自认）。</li>
-<li><strong>下一步演化建议</strong>（与 <code>STATUS_ZH.md</code> §9 对齐）：先完成 <code>539e5e3</code> 推送与三平台 CI 核实，再做真实同预算 pilot 获取校准数据，最后在 Linux 全量回归可跑的前提下按 <code>ARCHITECTURE-MAP.md</code> §8 拆 <code>flow/</code> 子域与巨型文件。</li>
+<li><strong>下一步演化建议</strong>（与 <code>STATUS_ZH.md</code> §9 对齐）：先完成 <code>edb7c71</code> 推送与三平台 CI 核实，再做真实同预算 pilot 获取校准数据，最后在 Linux 全量回归可跑的前提下按 <code>ARCHITECTURE-MAP.md</code> §8 拆 <code>flow/</code> 子域与巨型文件。</li>
 </ul>
 </section>
       <footer style="margin-top:70px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">

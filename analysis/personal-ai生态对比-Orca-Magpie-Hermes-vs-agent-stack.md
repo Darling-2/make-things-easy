@@ -1,6 +1,6 @@
 # 个人 AI / 多 Agent 生态深度对比：Orca × Magpie × Hermes × OpenClaw vs agent-stack v6.85.0
 
-> 对比对象：本项目 `agent-stack v6.85.0`（main `539e5e3`）· Orca（stablyai/orca）· Magpie（yetone/magpie）· Hermes Agent（NousResearch/hermes-agent），并以 OpenClaw / NanoClaw / ZeroClaw / nanobot 作生态旁证。
+> 对比对象：本项目 `agent-stack v6.85.0`（main `edb7c71`）· Orca（stablyai/orca）· Magpie（yetone/magpie）· Hermes Agent（NousResearch/hermes-agent），并以 OpenClaw / NanoClaw / ZeroClaw / nanobot 作生态旁证。
 > 对比日期：2026-12-26。
 > 口径：外部事实来自当日公开 GitHub/官方文档/第三方横评（版本与 star 快速变动，见附录 A 的置信度说明）；本项目事实取自当前工作树源码与 `docs/STATUS_ZH.md`，不抄宣传口径。
 > 结论先行：**四者不在同一层，比较重点不在"谁更强"，而在"谁补谁的位"**。Orca 是面向编码的 Agent 控制面 + IDE；Magpie 是模型供给/路由网关；Hermes 是个人长期运行时的壳 + 渠道 + 记忆；本项目是**确定性的多 Agent 交付控制面与验证内核**。本项目最该借的是"运行时韧性/产品面"的成熟零件，最不该做的是把自己改造成个人助手或桌面 IDE。

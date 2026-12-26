@@ -1,6 +1,6 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-25，Swarm 全量分支 integrate/swarm-full）
+版本：agent-stack 6.85.0（2026-12-25，Swarm 全量分支 integrate/swarm-full；2026-12-26 复验：本地 macOS 全量 run-local 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过，与基线一致）
 
 ## 规模
 

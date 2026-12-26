@@ -97,7 +97,7 @@ commit message：`feat(quad): elastic dual-phase unit tree with tiered context, 
 
 ### 阶段 H：修复/产品化/可视化（2026-12-26，`539e5e3`）
 
-- `539e5e3 feat: 完善多智能体系统功能与架构`：68 文件 +1,540/−178。按 `.workbuddy/memory/2026-12-26.md` 记录，一天内九轮：
+- `539e5e3 feat: 完善多智能体系统功能与架构`：68 文件 +1,540/−178，一天内九轮：
   1. 全系统代码级梳理，产出 `docs/SYSTEM-DEEP-DIVE.html`（9 张内联 SVG）；
   2. 全仓缺陷审查（不改代码）：`hygiene.py:202` 除零、`_cas_many` 半提交、`JsonState` tmp 泄漏/路径越界、`unit_spec.py` 重复键、`bin/agent-stack` 缺可执行位等；
   3. 按清单修复 15 个文件 + CI 补 hygiene/entrypoint/可执行位闸门 + 3.10–3.12 矩阵；

@@ -1,6 +1,7 @@
 # 自主进化闭环（SELF_EVOLUTION）
 
-> 分支 `feat/self-evolution`（基线 main `bfa1b38` v6.80.1）。
+> 分支 `feat/self-evolution`（基线 main `bfa1b38` v6.80.1）；**已并入七线整合 v6.84.0 并随 v6.85.0 合入 main**。
+> 本文保留该线的设计记录与审计证据；其中"分支状态/未合并"等表述为当时快照，当前实现以 [STATUS_ZH.md](STATUS_ZH.md) 为准（核对：2026-12-26）。
 > 双角色定义不变：**explorer 向外**（高强度联网研究同类项目/GitHub/
 > 论文，与自身对比产 adopt/adapt/reject）、**manager 向内**（监控
 > 自身指标与运行历史，从内部证据提改进）。本页记录闭环如何真正

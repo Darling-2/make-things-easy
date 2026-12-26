@@ -6,7 +6,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [6.85.0] — 2026-12-25（Swarm 全量纳入，integrate/swarm-full，未 push）
+## [6.85.0] — 2026-12-25（Swarm 全量纳入，integrate/swarm-full，已合入 main `7712854`）
 
 按能力上限最高原则，在七线整合 v6.84.0（`2035948`，已合入
 main）之上全量纳入 Swarm 批次 13–70（merge `3f576f2`，
@@ -46,7 +46,7 @@ main）之上全量纳入 Swarm 批次 13–70（merge `3f576f2`，
   Swarm 页 200、账本种账一致性）通过。三平台 CI 待
   push 后核实，未证明项见 STATUS §8。
 
-## [6.84.0] — 2026-12-22（七线整合，integrate/seven-lines，未合并 main）
+## [6.84.0] — 2026-12-22（七线整合，integrate/seven-lines，已合入 main `2035948`）
 
 七条线依次整合完成：#8 一致性/试点准备、#10 能力上限、
 #6 可移植生态、#9 swarm/orca 复用、#7 自进化、#4 产品 UX、

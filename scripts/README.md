@@ -31,7 +31,7 @@
 
 `backup.py`、`recover.py`、`checkpoint.py`、`health.py`、`liveness.py`、
 `bootstrap-check.py`、`security-audit.py`、`hygiene.py`、`tidy.py`、
-`queue-gc.py`、`canary.py`、`skills-audit.py`。
+`queue-gc.py`、`canary.py`、`skills-audit.py`、`collect_deliverables.py`（交付物回填/索引重建兜底，due 任务与手动 `--topic`）。
 
 ## 3. 模型供给
 
@@ -41,7 +41,7 @@
 
 ## 4. 评测 / 研究
 
-`eval_*.py`、`paper_*.py`、`react_baseline.py`、`freeze_benchmark.py`、
+`eval_*.py`（含 `eval_checker.py` 检查者对照）、`paper_*.py`、`react_baseline.py`、`freeze_benchmark.py`、
 `mast_annotate.py`、`dep_check.py`（依赖图 mermaid/JSON/环检测；原 build_graph.py 与之重复已删）。
 
 ## 4.1 手动入口（登记在 docs/ENTRYPOINTS.md，不接调度）
@@ -61,8 +61,9 @@
 
 ## 5. 开发 / 兼容 / 一次性工具
 
-`fake-hermes.py`、`dash-shot.py`、`dash-text.py`、`patch-rsi.py`、
+`fake-hermes.py`（零 token 假模型桩）、`dash-shot.py`、`dash-text.py`、`patch-rsi.py`、
 `patch-selfheal.py`、`propagate-soul.py`、`sync-profile.py`、`switch-tier.sh`、
+`safe_edit.py`（命中恰好一次的脚本化替换原语）、`recall_fts.py`（FTS5 历史会话检索）、
 `priv-exec`、`_shell.py`、`sandbox.py`、`priv.py`、`msgtypes.py` 等。
 
 > `scripts/` 不是废弃目录：`life.py`、`manager.py`、

@@ -41,6 +41,7 @@ dist/
 *.egg-info/
 .pytest_cache/
 .localtest/
+.workbuddy/scan/
 .mypy_cache/
 .ruff_cache/
 .DS_Store

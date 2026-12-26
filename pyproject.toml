@@ -75,12 +75,17 @@ agent_stack = ["README.md"]
   "config/providers.json", "config/rateplan.json",
   "config/runtime.json", "config/scheduler.json",
   "config/selfheal.json", "config/stack.env.example",
+  "config/a2a-delegates.example.json",
+  "config/hermes-profiles.example.json",
+  "config/tool-approval.example.json", "config/triggers.example.json",
 ]
+"share/agent-stack/config/schemas" = ["config/schemas/runtime.schema.json"]
 "share/agent-stack/roles" = ["roles/*.md"]
 "share/agent-stack/dashboard" = [
   "dashboard/console.html", "dashboard/console.css",
-  "dashboard/console.js", "dashboard/flow.html",
-  "dashboard/obs.html", "dashboard/manifest.webmanifest",
+  "dashboard/console.js", "dashboard/cockpit.html",
+  "dashboard/flow.html", "dashboard/obs.html",
+  "dashboard/manifest.webmanifest",
   "dashboard/icon-192.png", "dashboard/icon-512.png",
 ]
 "share/agent-stack/dashboard/vendor/light-ui" = [

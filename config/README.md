@@ -12,3 +12,18 @@
 
 当前代码对缺失 JSON 配置有部分回退，但这不代表空配置能完成模型路由或自主运行。Provider 注册表和模型路由基线是无密钥的通用配置；外部 Gateway、模型凭据、Hermes profile 仍需在本机设置。
 
+## 文件地图
+
+| 文件 | 类别 | 用途 |
+|---|---|---|
+| `limits.json` | 冻结区出厂值（21 组旋钮，合法域见 `src/agent_stack/limits.py`） | 并发/预算/闸门/循环等全局旋钮；`agent-stack config explain <key>` 查生效域，`validate --strict` 校验 |
+| `frozen.json` | 冻结区 | 代理不可自动改动的路径 glob（合约/端口/运行时/存储/检查者/合并器等） |
+| `runtime.json` | 运行时策略（示例/校验 schema `schemas/runtime.schema.json`） | CLI 引擎模板、session 正则、sandbox 策略（auto/required/off） |
+| `scheduler.json`、`selfheal.json` | 冻结区/运维 | 调度节律与自愈策略 |
+| `actions.json` | 动作定义 | 受限控制台/运维动作白名单 |
+| `models.json`、`providers.json`、`model-rank*.json`、`model-limits.json`、`model-provenance.json`、`rateplan.json` | 模型供给 | 目录、provider 注册、能力榜/家族、限额、生成数据 provenance、费率计划 |
+| `agents.example.json` | 需复制为本机 `agents.json`（已忽略） | 执行壳/驱动声明（`schema_version` 高于当前会 fail-closed） |
+| `life.example.json`、`hermes-profiles.example.json` | 需复制为本机文件（已忽略） | 自主运行范围示例；Hermes profile 映射 |
+| `tool-approval.example.json`、`triggers.example.json`、`a2a-delegates.example.json` | 可选集成（默认关） | 工具审批策略、多触发源 intake、A2A 委派 |
+| `stack.env.example` | 密钥占位模板（只列键名） | 复制到 `config/private/secrets.env`（0700/0600，已忽略） |
+

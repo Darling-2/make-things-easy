@@ -3,6 +3,7 @@
 # 清单与 pyproject data-files、discovery.REQUIRED_RESOURCES 一致。
 include README.md README.zh-CN.md LICENSE CHANGELOG.md
 include config/*.json config/stack.env.example
+include config/schemas/*.json
 include roles/*.md
 include dashboard/*.html dashboard/*.css dashboard/*.js
 include dashboard/*.webmanifest dashboard/*.png

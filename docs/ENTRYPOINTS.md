@@ -1,6 +1,7 @@
 # 入口清单（manifest）
 
 新增/删除入口必须同步本表；`python3 scripts/entrypoint-check.py` 校验。
+核对基线：2026-12-26（v6.85.0 + 收口提交）；校验范围含 `systemd/` 单元交叉引用与脚本 `src` 路径引导。
 
 | 入口 | 用途 |
 |---|---|

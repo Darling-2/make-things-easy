@@ -1,7 +1,7 @@
 # 系统现状（STATUS）
 
 > 快照日期：2026-12-26。基于当前代码核实，不抄旧文档。
-> 分支状态：`main` HEAD `7712854` = v6.85.0（integrate: swarm full v6.85.0 capability-ceiling merge）。
+> 分支状态：`main` HEAD `539e5e3`（feat: 完善多智能体系统功能与架构，基于 v6.85.0 之上，领先 origin/main 1 个提交）。
 > 2026-12-26 修复批次：`scripts/hygiene.py` 除零崩溃、`ports/state.py` 临时文件泄漏与路径越界、
 > `contracts/unit_spec.py` 重复键、`store/quad.py::_cas_many` 批量提交回滚、`ports/filelock.py` Windows 死循环、
 > `security-audit.py` 扫描器缺失降级、CI 补 hygiene/entrypoint/可执行位闸门与 Python 3.10–3.12 矩阵、
@@ -374,7 +374,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - 测试面：`tests/unit/test_swarm_*.py` 124 个文件；
   全仓 unit 257 + 顶层 75（§7）。
 
-结构债如实标注：`apps/swarm_doctor.py` 7009 行已成全仓最大
+结构债如实标注：`apps/swarm_doctor.py` 7023 行已成全仓最大
 模块（`swarm_views.py` 4109 行），管理者内部指标提议会合法
 点名它（不在冻结区、提案合格）——拆分是下一结构差距，
 不是合并排除理由。
@@ -402,7 +402,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 | 6.81 | overlay/ApiAgent 沙箱 | overlay 会话与 ApiAgent shell 默认拒绝、dashboard 入口统一删死代码；PR #3 已合并 main（`a9ae742`） |
 | 6.82（分支，未发版） | 单一事实源/用量接缝 | 配置路径+token 预算+字段保真收口（`b30759e`）；scripts 预算、审计身份不可冒充、动态路径第二梯队、网关 usage→Quad 结算（`2f19802`）；scripts 裸 `Path.home()` 收尾（工作区） |
 | 6.84 | 七线整合 | 一致性/能力上限/可移植/swarm 复用（1–12 批）/自进化/产品 UX/可靠性安全七线机制合并，裁决见 CHANGELOG [6.84.0]；已合入 main（`2035948`） |
-| 6.85 | Swarm 全量 + 账本缓存 | Swarm 13–70 全量纳入（§4.7）+ attempt 账本缓存 `b5c7ed2`；分支 `integrate/swarm-full`，未 push |
+| 6.85 | Swarm 全量 + 账本缓存 | Swarm 13–70 全量纳入（§4.7）+ attempt 账本缓存 `b5c7ed2`；已合入 main（`7712854`） |
 
 细节见 [CHANGELOG.md](../CHANGELOG.md) 与
 [PR2_SUMMARY_ZH.md](PR2_SUMMARY_ZH.md)。
@@ -461,13 +461,16 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 40/40 架构检查。
 - 五闸门（2026-12-25，`integrate/swarm-full`）：lint 通过
-  （347 文件）、docscheck 通过、privacy-scan 通过（824 跟踪
+  （347 文件）、docscheck 通过、privacy-scan 通过（828 跟踪
   文件 0 命中）、arch-map --check 0 项失败、
   test-architecture 40/40。
 - CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS，
   Python 3.12）跑全量回归 + 静态闸门。七线 v6.84.0 已合入
-  main（`2035948`）；本分支 v6.85.0 未 push，三平台 CI
-  证据待 push 后取得，不宣称 CI 绿。
+  main（`2035948`）；v6.85.0 已合入 main（`7712854`），
+  三平台 CI 证据以 GitHub Actions 实际运行结果为准，不在本文件代宣称。
+- 2026-12-26 复核（本地 macOS）：静态闸门全过（lint 347 文件、docscheck、
+  entrypoint-check、privacy-scan 828 跟踪文件 0 命中、arch-map 0 项失败、
+  test-architecture 40/40、hygiene 报告型）；全量回归以 12-25 记录与后续复验为准。
 - 2026-12-25 本地全量 run-local（335 项）：320 通过 /
   4 失败 / 11 跳过。逐项基线对照：3 失败为本机 bwrap
   基线（quad_delegation、quad_unit、unit_aggregation，
@@ -552,7 +555,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    真长期量级与多进程同写交错未压测（口径 docstring
    明示）；dashboard Swarm 页未在真浏览器验视觉/布局
    （Node 验渲染逻辑与转义 + 本次 HTTP 200/section
-   存在性）；`swarm_doctor.py` 7009 行结构债待拆。
+   存在性）；`swarm_doctor.py` 7023 行结构债待拆。
    细节见 [SWARM_ORCA_REUSE_ZH.md](SWARM_ORCA_REUSE_ZH.md)
    未证明项汇总。
 
@@ -563,10 +566,10 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    usage 字段形状。
 2. magpie/LiteLLM 实机联调：本地起网关、probe 模型、一个 Unit
    经网关路由，留证据。
-3. 本分支 push 后跑 CI 三平台核实（尤其 Windows attempt
-   账本缓存修复与 Swarm 新测试），绿后合入 main 只留一分支；
+3. 推送 `539e5e3` 并核实三平台 CI（尤其 Windows attempt
+   账本缓存修复与 Swarm 新测试）；
    src 散点裸 `Path.home()` 按 §8.4 清单收尾；
-   `swarm_doctor.py` 7009 行拆分。
+   `swarm_doctor.py` 7023 行拆分。
 4. 产品面收敛：Python CLI 替代 bash、dashboard 收敛、配置
    合并/校验深化、生成数据出 git。
 5. CI 已补 3.10/3.11/3.12 矩阵与 hygiene/entrypoint/可执行位闸门；

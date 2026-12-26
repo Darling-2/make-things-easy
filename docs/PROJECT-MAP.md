@@ -40,10 +40,12 @@ systemd 服务模板、离线测试、无密钥配置样例与公开文档。
 ```bash
 python3 tests/run-local.py
 python3 scripts/lint.py
-python3 scripts/docscheck.py
-python3 scripts/privacy-scan.py
 python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
+python3 scripts/docscheck.py
+python3 scripts/entrypoint-check.py
+python3 scripts/hygiene.py --summary
+python3 scripts/privacy-scan.py
 ./bin/agent-stack doctor
 ```
 

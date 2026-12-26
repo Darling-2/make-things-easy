@@ -1,5 +1,7 @@
 # 安全配置与 GitHub 发布边界
 
+> 核对基线：2026-12-26（v6.85.0）；当前跟踪文件 828 个，`privacy-scan.py`（Git 跟踪口径）与 `--all` 工作目录口径均 0 命中。
+
 ## 绝不提交
 
 - API key、bot token、DASH token、cookie、SSH 私钥、认证 URL 或数据库中的密钥。

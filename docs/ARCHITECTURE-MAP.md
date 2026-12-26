@@ -1,5 +1,7 @@
 # 架构地图（Architecture Map）
 
+> 核对基线：agent-stack v6.85.0（2026-12-26）；模块登记与当前 `src/agent_stack/` 文件对齐。
+
 > 这是**企业级结构说明**：哪个域负责什么、依赖往哪走、新代码放哪里。
 > 运行细节看 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md)；操作看
 > [系统运行手册](系统运行手册-当前实现与验收状态.md)。
@@ -38,7 +40,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/intake.py` | 人类/外部/自主统一入口，打标签、优先级、复杂度闸；提交即落任务书 |
 | `flow/tier.py` | 任务分级 T0/T1/T2 确定性判定（原经典 pipeline 判据，自治落地分级用） |
 | `flow/task_brief.py` | 任务书生命周期：确定性构建/幂等落盘/读取（`brief.json` + `BRIEF.md`） |
-| `flow/engine_router.py` | 按 `engine_version` 路由 Quad / 旧容器链 |
+| `flow/engine_router.py` | 按 `engine_version` 路由到 Quad；legacy topic 明确拒绝（已退役） |
 | `flow/runner.py` | 推进器入口：恢复暂停、消费人工介入、按容量并行路由容器 Topic |
 | `flow/quad_runner.py` | Quad 单步循环、C1/C2/E1/C3/C4/F1、子节点、父级整合 |
 | `flow/quad_context.py` | QuadContext 注入面 + 预算硬闸（预留/结算/暂停）+ Unit 总数推导 |
@@ -46,8 +48,11 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/promotion.py` | ADaPT 提升：失败叶子提升为新子 Unit 再拆（默认开、每父级有界） |
 | `flow/quad_decomposition.py` | 拆分契约 v2：C1 task purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
 | `flow/quad_delegation.py` | 自适应委派经济学、动态委派协议与子契约校验（默认 solo） |
-| `flow/quad_handoff.py`、`flow/attempt_ledger.py` | typed handoff 解析与 attempt 校准账本 |
-| `flow/budget_envelope.py`、`flow/planner_evidence.py` | 子树预算配额/软降级；规划器确定性证据包 |
+| `flow/quad_handoff.py`、`flow/attempt_ledger.py`、`flow/attempt_strategy.py` | typed handoff 解析；attempt 账本与策略阶梯 |
+| `flow/budget_envelope.py`、`flow/planner_evidence.py`、`flow/planner_investigation.py` | 子树预算配额/软降级；规划器确定性证据包与只读调查循环 |
+| `flow/quad_contracts.py`、`flow/quad_governance.py` | 跨分支契约协商/导出；树外 Topic Manager 干预队列 |
+| `flow/recovery_policy.py`、`flow/progress_ledger.py`、`flow/context_allocation.py` | 恢复策略、进展账本、上下文分配 |
+| `flow/checker_panel.py`、`flow/holdout_quality.py` | 检查者面板（opt-in）、留出验收质量 |
 | `contracts/unit_spec.py、contracts/port.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
 | `flow/roles.py` | 可派角色注册表（`_RUNNABLE`） |
@@ -63,9 +68,11 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |
 | `flow/budget.py` / `flow/slots.py` | 预算账本、角色槽位 |
 | `flow/quad_escalation.py` / `flow/escalation.py` | 失败升级、重开、缺陷路由 |
-| `flow/quad_intervention.py` / `flow/intervention.py` | 人工暂停/打回/急停 |
-| `flow/quad_artifacts.py` | 工件登记、SQLite FTS 检索 |
-| `flow/context_budget.py` | 父级上下文硬预算 |
+| `flow/quad_intervention.py` / `flow/intervention.py` / `flow/human_actions.py` | 人工暂停/打回/急停/待办动作 |
+| `flow/quad_rework.py` | 严格逐层打回直接子节点与定向返工 |
+| `flow/quad_artifacts.py` | 工件登记、SQLite FTS 检索、带审计的 inspect 逃生舱 |
+| `flow/context_budget.py` | 三层递进上下文预算（按模型窗口动态比例，Tier1 常驻 2048 字符） |
+| `flow/tree_surgery.py` | 树手术/重挂/回收（受审计） |
 
 ### 执行面
 
@@ -81,6 +88,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `runtime/sandbox.py` | bwrap 沙箱，fail-closed |
 | `runtime/capacity.py` / `admission.py` | 并发/内存准入 |
 | `flow/unit_aggregation.py` / `unit_acceptance.py` | 单元聚合、验收剧本 |
+| `flow/merged_verify.py` / `final_verify.py` | 合并后复验、最终验收 |
 
 ### 交付面
 
@@ -114,6 +122,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `plugins/agent_stack/__init__.py` | 9 个 `stack_*` 工具 |
 | `scripts/agent-gateway.py` | 面向任意系统/agent 的 HTTP 接口（:9300） |
 | `scripts/agent-inbox.py` | 系统外 agent 的信箱命令行（取任务/写结果） |
+| `gateways/external/triggers.py`、`trigger_ledger.py`、`a2a_push.py`、`a2a_client.py` | 多触发源 intake、触发账本、A2A 双向推送/客户端 |
+| `gateways/mcp.py` | MCP 客户端/工具注入（声明式沙箱字段） |
 
 ### 观测面
 
@@ -126,19 +136,21 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `ops/docscheck.py` / `hygiene.py` | 文档/卫生闸 |
 | `ops/privacy.py` | 发布前密钥/个人信息扫描（`scripts/privacy-scan.py` 的核心） |
 | `ops/loopd.py` / `manager.py` | 常驻壳与管理巡检 |
+| `ops/dispatch.py` / `verdicts.py` / `ledger_rotate.py` | 派发、结论校验、账本轮转 |
+| `apps/console.py`、`apps/cockpit.py`、`apps/diagnostics.py`、`apps/config_cli.py`、`apps/bootstrap.py`、`apps/onboarding.py`、`apps/swarm_doctor.py`、`apps/swarm_views.py` | 控制台数据层、驾驶舱、体检、配置 CLI、引导、Swarm 诊断/视图 |
 
 ## 4. 一次任务的拓扑
 
 ```
 入口（人/外部/自主）
   → flow/intake.py（打标签、优先级、复杂度闸；flow/task_brief.py 落任务书）
-  → flow/engine_router.py（quad_step_v1 / legacy）
+  → flow/engine_router.py（quad_step_v1；legacy 明确拒绝）
   → flow/quad_runner.py
-       C1 计划（每个 Unit 必须同时有 explorer + executor）
-         → Explorer + C2（资料/可能性）
-         → 聚合 + C3 → C4 宏观决策
+       C1 计划（正向允许只规划 explorer；父级反向整合 executor 在子交付后生成）
+         → Explorer + C2（只判前期探索，无探索任务跳过）
+         → 聚合 + C3 → C4 宏观决策（继续拆 / 转执行 / 收尾）
          ├─ 拆分子 Unit（≥2 个独立子目标、动态 Unit 预算、全局等待 DAG）
-         └─ 执行（task DAG、项目级工作区、写集并行、沙箱、E1）
+         └─ 执行（task DAG、项目级工作区、写集并行、沙箱、E1 独立检查）
   → 父级执行：读取子交付，产出父级自己的集成/交付文件（不是只转发）
   → 根节点 F1 交付前终审（全项目唯一一次；flow/delivery_standard.py 确定性评分卡先过）
   → flow/deliverables.py（收口：RESULT.md / BRIEF.md / scorecard.json / manifest.json）

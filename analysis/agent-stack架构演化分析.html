@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-stack 架构演化分析</title>
+<style>
+:root{
+  --bg:#f3f5f4; --surface:#ffffff; --surface-subtle:#f7f8f7;
+  --ink:#17201c; --muted:#68736d; --line:#dfe4e1; --line-strong:#cbd3ce;
+  --green:#156b4a; --green-dark:#0e5238; --green-soft:#e7f2ec;
+  --red:#b83b35; --red-soft:#f8e9e7; --amber:#9a6418; --amber-soft:#f8eedc;
+  --blue:#356a91; --blue-soft:#e7eff5;
+  --code-bg:#0f1a16; --code-ink:#d9e6df;
+  --mono:ui-monospace,SFMono-Regular,"Cascadia Code","JetBrains Mono",Menlo,Consolas,monospace;
+  font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink); background:var(--bg);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;line-height:1.7;font-size:15px}
+a{color:var(--green);text-decoration:none}
+a:hover{text-decoration:underline}
+.layout{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh}
+/* ---------- 侧边 TOC ---------- */
+.toc{position:sticky;top:0;height:100vh;overflow-y:auto;background:#17231e;color:#edf4f0;padding:22px 16px;border-right:1px solid #25362e}
+.toc .brand{display:flex;align-items:center;gap:11px;padding:0 6px 22px}
+.toc .brand-mark{display:grid;place-items:center;width:38px;height:38px;background:#e7f2ec;color:var(--green-dark);font-weight:800;border-radius:8px;font-size:12px;letter-spacing:.5px}
+.toc .brand strong{display:block;font-size:14px}
+.toc .brand span{display:block;margin-top:2px;color:#97a89f;font-size:11px}
+.toc nav{display:grid;gap:2px}
+.toc a{display:block;padding:7px 10px;border-radius:6px;color:#aebdb5;font-size:13px;border-left:2px solid transparent;transition:.15s}
+.toc a:hover{color:#fff;background:rgba(255,255,255,.06);text-decoration:none}
+.toc a.active{color:#fff;background:#274337;border-left-color:#4fbf8d}
+.toc a.l2{padding-left:24px;font-size:12.5px;color:#8fa29a}
+.toc .toc-label{padding:14px 10px 6px;font-size:10.5px;letter-spacing:1.5px;color:#6f8379;text-transform:uppercase}
+main{min-width:0}
+/* ---------- Hero ---------- */
+.hero{background:linear-gradient(135deg,#0e5238 0%,#14573f 45%,#1d3b30 100%);color:#edf4f0;padding:56px 0 44px}
+.hero .wrap{max-width:940px;margin:0 auto;padding:0 32px}
+.hero .kicker{display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:2px;color:#9dcdb6;text-transform:uppercase;font-weight:600}
+.hero .kicker::before{content:"";width:26px;height:2px;background:#4fbf8d}
+.hero h1{margin:14px 0 10px;font-size:32px;line-height:1.25}
+.hero p{margin:0;color:#b9c9c1;max-width:74ch;font-size:15px}
+.hero .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.hero .chip{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);padding:6px 12px;border-radius:999px;font-size:12px;color:#d8e5de}
+.hero .chip b{color:#fff;font-weight:600}
+.hero .conclusion{margin-top:24px;padding:16px 18px;border-radius:10px;background:rgba(255,255,255,.07);border-left:3px solid #4fbf8d;font-size:14px;color:#cfe0d7}
+/* ---------- 正文 ---------- */
+.content{max-width:940px;margin:0 auto;padding:48px 32px 90px}
+section{margin-top:52px}
+section:first-child{margin-top:0}
+h2{font-size:24px;margin:0 0 6px;display:flex;align-items:center;gap:12px}
+h2 .sec-no{font-size:13px;font-weight:700;color:#fff;background:var(--green);width:30px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none}
+h3{font-size:17.5px;margin:34px 0 10px;color:#14352a}
+h4{font-size:15px;margin:22px 0 8px;color:#0e5238}
+p{margin:10px 0;color:#2c3731}
+.lead{border-left:3px solid var(--green);padding:10px 16px;background:var(--green-soft);border-radius:0 8px 8px 0;font-size:14.5px;color:#173b2d;margin:14px 0}
+/* ---------- 代码框 ---------- */
+.codebox{margin:16px 0;border-radius:10px;overflow:hidden;border:1px solid #1c2d25;background:var(--code-bg);box-shadow:0 6px 18px rgba(20,40,32,.12)}
+.codebox .bar{display:flex;align-items:center;gap:8px;padding:8px 14px;background:#14221c;border-bottom:1px solid #22352c;color:#7f9a8e;font-size:11.5px}
+.codebox .bar .dot{width:9px;height:9px;border-radius:50%}
+.codebox .bar .dot:nth-child(1){background:#f0635c}.codebox .bar .dot:nth-child(2){background:#e2b25c}.codebox .bar .dot:nth-child(3){background:#5fc98a}
+.codebox .bar .fname{margin-left:6px;font-family:var(--mono);color:#9fb6ab}
+.codebox pre{margin:0;padding:16px 18px;overflow-x:auto;font-family:var(--mono);font-size:12.8px;line-height:1.65;color:var(--code-ink)}
+.codebox pre code{font-family:inherit;background:none;color:inherit;padding:0}
+.tok-c{color:#6d8a7e;font-style:italic}
+.tok-s{color:#e6c97a}
+.tok-k{color:#7fd6a8;font-weight:600}
+.tok-n{color:#86c5e8}
+.tok-f{color:#d9a7f0}
+.tok-p{color:#c88fd8}
+/* ---------- 表格 ---------- */
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:13.5px;background:var(--surface);border-radius:10px;overflow:hidden;box-shadow:0 2px 10px rgba(28,41,34,.06)}
+th{background:#eef3f0;color:#24402f;text-align:left;padding:10px 14px;font-size:12.5px;letter-spacing:.3px;border-bottom:1px solid var(--line)}
+td{padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:none}
+td code,li code,p code{font-family:var(--mono);font-size:12px;background:#e9efec;border:1px solid #dbe2de;border-radius:5px;padding:1.5px 6px;color:#0e5238}
+/* ---------- 卡片 / Callout ---------- */
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin:16px 0}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:0 2px 10px rgba(28,41,34,.05)}
+.card h4{margin:0 0 8px}
+.card p{margin:6px 0;font-size:13.5px}
+.card .tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.5px;padding:3px 9px;border-radius:999px;margin-bottom:8px}
+.callout{border-radius:10px;padding:14px 18px;margin:16px 0;font-size:14px;border:1px solid}
+.callout.info{background:var(--blue-soft);border-color:#c9dbe8;color:#234a66}
+.callout.warn{background:var(--amber-soft);border-color:#e8d9b8;color:#6d4712}
+.callout.ok{background:var(--green-soft);border-color:#c4e0d1;color:#14543a}
+.callout.red{background:var(--red-soft);border-color:#ecc9c6;color:#7c2b27}
+.callout .t{font-weight:700;display:block;margin-bottom:4px}
+/* ---------- 分层图 ---------- */
+.layers{display:grid;gap:0;margin:20px 0;border:1px solid var(--line-strong);border-radius:14px;overflow:hidden;background:var(--surface)}
+.layer{padding:16px 20px;border-top:1px solid var(--line)}
+.layer:first-child{border-top:none}
+.layer .lname{font-weight:700;font-size:15px;display:flex;align-items:center;gap:10px}
+.layer .lname .badge{font-size:10.5px;font-weight:800;letter-spacing:1px;padding:3px 8px;border-radius:6px}
+.layer .ldesc{font-size:13px;color:var(--muted);margin-top:4px}
+.layer .lfiles{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.layer .lfiles span{font-family:var(--mono);font-size:11.5px;background:#f0f3f1;border:1px solid var(--line);border-radius:6px;padding:3px 8px;color:#33453c}
+.l-base{background:#e7f2ec}.l-domain{background:#fff}.l-agent{background:#e7eff5}
+.badge-base{background:#c4e0d1;color:#14543a}.badge-domain{background:#e8d9b8;color:#6d4712}.badge-agent{background:#c9dbe8;color:#234a66}
+/* ---------- 流程图 ---------- */
+.flow{display:grid;gap:10px;margin:18px 0}
+.flow .step{display:grid;grid-template-columns:46px 1fr auto;gap:14px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+.flow .idx{width:46px;height:46px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:16px;color:#fff}
+.flow .step .st{font-weight:700;font-size:14px}
+.flow .step .sd{font-size:12.8px;color:var(--muted)}
+.flow .side{font-family:var(--mono);font-size:11px;color:#3f5249;background:#eef2ef;border-radius:7px;padding:4px 9px;white-space:nowrap}
+.flow .join{text-align:center;color:var(--green);font-weight:700;font-size:13px;letter-spacing:3px}
+/* ---------- 时间线 ---------- */
+.master-tl{position:relative;margin:24px 0;padding-left:34px}
+.master-tl::before{content:"";position:absolute;left:13px;top:8px;bottom:8px;width:3px;background:linear-gradient(#156b4a,#356a91)}
+.master-tl .mt{position:relative;margin:0 0 14px}
+.master-tl .mt .dot{position:absolute;left:-32px;top:8px;width:15px;height:15px;border-radius:50%;background:#fff;border:3px solid var(--green)}
+.master-tl .mt .ph{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.master-tl .mt .ph .badge{font-size:11px;font-weight:800;letter-spacing:1px;padding:3px 10px;border-radius:6px}
+.master-tl .mt .ph .date{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.master-tl .mt .ph .commit{font-family:var(--mono);font-size:11.5px;color:#4a5c53;background:#eef2ef;border-radius:6px;padding:2px 8px}
+.master-tl .mt .ph .title{font-weight:700;font-size:15px}
+.master-tl .mt .desc{font-size:13px;color:#3a4a42;margin-top:3px}
+.b-a{background:#e7f2ec;color:#14543a}.b-b{background:#dcefe4;color:#14543a}.b-c{background:#f8eedc;color:#6d4712}
+.b-d{background:#f3e8c9;color:#6d4712}.b-e{background:#e7eff5;color:#234a66}.b-f{background:#e8d9b8;color:#6d4712}
+.b-g{background:#c9dbe8;color:#234a66}.b-h{background:#d9c9e8;color:#4a2a66}
+/* ---------- 巧思可折叠卡 ---------- */
+.clever{display:grid;gap:14px;margin:14px 0}
+.cv{background:var(--surface);border:1px solid var(--line);border-radius:13px;overflow:hidden;box-shadow:0 2px 10px rgba(28,41,34,.05)}
+.cv .cv-h{display:grid;grid-template-columns:44px 1fr auto;gap:14px;align-items:center;padding:13px 18px;background:#fafbfa;border-bottom:1px solid var(--line);cursor:pointer;user-select:none}
+.cv .cv-n{width:44px;height:44px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:15px;color:#fff}
+.cv .cv-t{font-weight:800;font-size:14.5px;line-height:1.4}
+.cv .cv-f{font-family:var(--mono);font-size:11px;color:var(--muted);background:#eef2ef;border-radius:6px;padding:2px 8px;white-space:nowrap}
+.cv .cv-b{display:none;padding:6px 18px 16px}
+.cv.open .cv-b{display:block}
+.cv .cv-b p{font-size:13.6px;color:#33423b}
+.cv .cv-b .why{margin-top:10px;padding:10px 14px;border-radius:9px;background:var(--green-soft);border-left:3px solid var(--green);font-size:13px;color:#173b2d}
+.cv .toggle{color:var(--muted);font-size:18px;transition:.2s}
+.cv.open .toggle{transform:rotate(45deg)}
+/* ---------- 双栏 / 列表 / 响应式 ---------- */
+.dual{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:16px 0}
+.check li{margin:6px 0;list-style:none;padding-left:28px;position:relative}
+.check li::before{content:"✓";position:absolute;left:2px;top:0;color:var(--green);font-weight:800}
+@media(max-width:860px){
+  .layout{grid-template-columns:1fr}
+  .toc{display:none}
+  .hero h1{font-size:25px}
+  .dual{grid-template-columns:1fr}
+  .cv .cv-h{grid-template-columns:40px 1fr}
+  .cv .cv-f{display:none}
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">
+      <div class="brand-mark">EVOL</div>
+      <div><strong>架构演化分析</strong><span>10 天 / 110 提交</span></div>
+    </div>
+    <nav id="tocNav"></nav>
+  </aside>
+  <main>
+    <header class="hero">
+      <div class="wrap">
+        <div class="kicker">Deep Project Analysis · 角度二</div>
+        <h1>agent-stack 架构演化分析</h1>
+        <p>从 110 个提交还原这套系统如何从&quot;个人自动化脚本&quot;演化为&quot;可发布的多智能体交付系统&quot;。</p>
+        <div class="meta"><span class="chip">范围 <b>2026-12-17 → 2026-12-26</b></span><span class="chip">提交 <b>110 个</b></span><span class="chip">关键 <b>v6.63 → v6.85 + 收口日</b></span></div>
+        <div class="conclusion"><b>结论先行：</b>三次范式切换：角色流水线 → 递归 Quad 活树；多引擎并存 → Quad 唯一；脚本堆 → 分层端口 + 确定性闸门 + 产品面。</div>
+      </div>
+    </header>
+    <div class="content">
+<section id="s1">
+<h2><span class="sec-no">1</span>演化时间线总览</h2>
+<table><thead><tr>
+<th>阶段</th>
+<th>时间</th>
+<th>代表提交</th>
+<th>主题</th>
+<th>规模信号</th>
+</tr></thead><tbody>
+<tr><td>A 初始导入</td><td>12-17</td><td><code>9391696</code></td><td>导入 agent-stack v6.63.0（含前史）</td><td>547 文件 +204,823</td></tr>
+<tr><td>B 交付标准化</td><td>12-17</td><td><code>e3da892</code></td><td>v6.64：任务书 + 确定性评分卡 + 结果卡 + 隐私闸</td><td>35 文件 +2,650</td></tr>
+<tr><td>C 自适应树成形</td><td>12-18</td><td><code>ba2304a</code>→<code>73c129d</code></td><td>v6.65–v6.76：typed handoff、端口、预算、委派、调查循环、连续补给、可移植</td><td>十余个版本提交</td></tr>
+<tr><td>D 弹性双相与治理</td><td>12-18</td><td><code>0c6396d</code></td><td>弹性双相 Unit 树、分层上下文、严格逐层打回、契约 CR、树外治理</td><td>25 文件 +3,710</td></tr>
+<tr><td>E 删旧链，Quad 唯一</td><td>12-19</td><td><code>6c4954f</code> 等</td><td>删除 legacy unit 引擎/经典 pipeline/omniroute shim；Quad sole engine</td><td>26 文件 +198/−281（该提交）</td></tr>
+<tr><td>F 整系统升级</td><td>12-20</td><td><code>5136c75</code> / <code>a9ae742</code></td><td>PR #2 v6.80：人工闭环/观测/模型分析/沙箱；PR #3 默认拒绝/控制台收敛</td><td>145 文件 +8,446/−19,897；19 文件 +1,209/−626</td></tr>
+<tr><td>G 七线 + Swarm 全量</td><td>12-25</td><td><code>2035948</code> / <code>7712854</code></td><td>v6.84 七线整合；v6.85 Swarm 13–70 全量 + 账本缓存</td><td>164 文件 +51,857/−438</td></tr>
+<tr><td>H 修复/产品化/可视化</td><td>12-26</td><td><code>539e5e3</code></td><td>修复批次、config explain/profile、cockpit 接入、tokens 生命带、路径收敛、死代码清零</td><td>68 文件 +1,540/−178</td></tr>
+</tbody></table>
+</section>
+<section id="s2">
+<h2><span class="sec-no">2</span>阶段详解</h2>
+<h3>阶段 A：初始导入（2026-12-17，<code>9391696</code>）</h3>
+<ul>
+<li>一次性导入 547 个文件、204,823 行，commit message 为 <code>feat: import agent-stack v6.63.0 — recursive multi-agent delivery system</code>。</li>
+<li>同一天还有 <code>6a9c524 Initial commit</code>、<code>746d8f1 docs: polish README</code>、若干 macOS/Windows CI 修复（<code>4382d6d</code>、<code>62696ad</code>、<code>47e5a5e</code>、<code>7835a53</code>）。</li>
+<li><strong>含义</strong>：起点已经是一个有历史积累的 v6.63.0 系统（CHANGELOG 可追到 6.0），本仓库的演化从&quot;发布化/产品化&quot;开始，而不是从零原型。</li>
+</ul>
+<h3>阶段 B：交付标准化（<code>e3da892</code>，v6.64.0）</h3>
+<ul>
+<li>新增 <code>contracts/brief.py</code>、<code>flow/task_brief.py</code>、<code>flow/delivery_standard.py</code>、<code>scripts/privacy-scan.py</code> 与对应测试（<code>tests/unit/test_task_brief_delivery.py</code>、<code>test_privacy_scan.py</code>）。</li>
+<li>文档同步 <code>PUBLICATION_MANIFEST.md</code>、<code>SECURITY_AND_GITHUB_ZH.md</code>、<code>ROADMAP_ZH.md</code>、<code>TESTING-INVENTORY.md</code>。</li>
+<li><strong>关键转向</strong>：&quot;模型说做完了&quot;不算证据 → 任务书（可验收合同）+ 确定性评分卡 + <code>RESULT.md</code> 结果卡 + 发布前隐私扫描。后续所有交付闸门都建立在这三个原语上。</li>
+</ul>
+<h3>阶段 C：自适应树成形（2026-12-18，v6.65–v6.76）</h3>
+<p>一天内密集提交十余个版本，主线是把&quot;静态 WBS 拆分&quot;改造成&quot;按收益拆分的活树&quot;：</p>
+<table><thead><tr>
+<th>版本</th>
+<th>提交</th>
+<th>变化</th>
+</tr></thead><tbody>
+<tr><td>v6.65</td><td><code>ba2304a</code></td><td>自适应 Unit 委派 + typed handoff（+1,951 行，<code>test_quad_delegation.py</code> 465 行）</td></tr>
+<tr><td>v6.66</td><td><code>3f64199</code></td><td>全项目加固、typed ports、测量（attempt ledger）</td></tr>
+<tr><td>v6.67</td><td><code>6abcf1a</code></td><td>子树预算配额、规划证据、合并复验</td></tr>
+<tr><td>v6.68</td><td><code>3902ccb</code></td><td>尝试策略阶梯、捕获/控制台加固、bench adapter</td></tr>
+<tr><td>v6.69</td><td><code>7920ad1</code></td><td>outbox/终态守卫、legacy drain、入口清单</td></tr>
+<tr><td>v6.70</td><td><code>963f33e</code></td><td>CI 守卫、bench 分层、跨平台测试</td></tr>
+<tr><td>v6.71</td><td><code>fc3665f</code></td><td>规划调查循环、aging 调度、预算降级</td></tr>
+<tr><td>v6.72</td><td><code>5ea722f</code></td><td>沙箱网络策略、端口指纹失效</td></tr>
+<tr><td>v6.73</td><td><code>b039ec8</code></td><td>转录脱敏、尝试校准</td></tr>
+<tr><td>v6.74</td><td><code>5c4c5b7</code> / <code>1e66bab</code></td><td>连续补给调度、README 重写；Merge PR #1</td></tr>
+<tr><td>v6.75</td><td><code>bdc3250</code></td><td>复用进展账本、提议新颖性、认知类型</td></tr>
+<tr><td>v6.76</td><td><code>73c129d</code></td><td>可移植 agent 注册表、按 Unit 路由、magpie/LiteLLM 网关</td></tr>
+</tbody></table>
+<p><strong>可观察的规律</strong>：每个版本都同时带&quot;机制 + 负向测试 + 文档 + 单测清单更新&quot;。例如 <code>ba2304a</code> 的 25 个文件里，<code>store/quad.py</code> 只改 30 行，<code>test_quad_delegation.py</code> 新增 465 行——<strong>测试增量远大于机制增量</strong>，这是后期能安全大合并的基础。</p>
+<h3>阶段 D：弹性双相与治理（<code>0c6396d</code>，+3,710 行）</h3>
+<p>commit message：<code>feat(quad): elastic dual-phase unit tree with tiered context, strict layered rework, contracts CR and topic manager governance</code>。</p>
+<p>逐文件看语义迁移：</p>
+<table><thead><tr>
+<th>文件</th>
+<th>增量</th>
+<th>语义变化</th>
+</tr></thead><tbody>
+<tr><td><code>flow/quad_runner.py</code></td><td>+726</td><td>主循环接入双相（FORWARD⇄REVERSE）、分层打回、契约 CR</td></tr>
+<tr><td><code>flow/quad_contracts.py</code></td><td>+498（新）</td><td>跨分支契约协商/导出（LCA exports）</td></tr>
+<tr><td><code>flow/quad_governance.py</code></td><td>+357（新）</td><td>树外 Topic Manager 干预队列</td></tr>
+<tr><td><code>flow/quad_rework.py</code></td><td>+414</td><td>严格逐层打回直接子节点，禁止跨层穿透</td></tr>
+<tr><td><code>flow/context_budget.py</code></td><td>+299</td><td>三层递进上下文 + 动态窗口比例</td></tr>
+<tr><td><code>flow/quad_artifacts.py</code></td><td>+113</td><td>工件登记与 FTS 检索</td></tr>
+<tr><td><code>flow/workspace.py</code></td><td>+178</td><td>项目级共享工作区增强</td></tr>
+<tr><td><code>contracts/unit.py</code></td><td>+5</td><td>新增 <code>phase_mode</code> 等字段</td></tr>
+<tr><td><code>tests/unit/test_quad_unit.py</code> 等</td><td>+300+</td><td>覆盖新状态与新闸门</td></tr>
+</tbody></table>
+<p><strong>含义</strong>：架构从&quot;树形拆分 + 顺序执行&quot;演进为&quot;双相流转（正向探索拆分 / 反向构建收敛）+ 逐层打回 + 契约协商 + 树外治理&quot;。<code>contracts/unit.py</code> 只加 5 行，说明数据形状在早期就被设计成可扩展（<code>spec</code>/<code>handoff</code>/<code>extra</code> 字段），后续演进主要发生在流程层而不是推翻合约。</p>
+<h3>阶段 E：删旧链，Quad 唯一引擎（2026-12-19）</h3>
+<ul>
+<li>当天有大量 <code>chore: delete legacy engine files</code>、<code>chore: delete legacy pipeline</code>、<code>chore: delete omniroute-shim</code> 提交。</li>
+<li>关键提交 <code>6c4954f refactor: delete legacy unit engine + orphans, Quad sole engine</code>：改 <code>flow/engine_router.py</code>、<code>flow/intake.py</code>、<code>flow/runner.py</code>（-93 行）、<code>scripts/eval_paper.py</code>、<code>scripts/flow.py</code>，并同步 <code>DELETION_PLAN_ZH.md</code>、<code>TESTING-INVENTORY.md</code>。</li>
+<li><code>fb72921 chore: delete design-conflicting legacy (omniroute shim, personal residue, dead refs)</code>。</li>
+<li><strong>含义</strong>：这是典型的&quot;减法重构&quot;——不是把旧引擎改成兼容层，而是直接删除并让路由明确拒绝 legacy（<code>AGENTS.md</code>：&quot;legacy topic 明确拒绝不假装执行&quot;）。代价是短期测试大量改口径（26 文件 +198/−281），收益是之后所有闸门/预算/安全只需维护一条执行路径。</li>
+</ul>
+<h3>阶段 F：整系统升级 v6.80（2026-12-20）</h3>
+<ul>
+<li><code>5136c75 Merge PR #2: whole-system upgrade v6.80.0</code>：145 文件，<strong>+8,446 / −19,897</strong>——净删约 1.1 万行。新增 <code>docs/DELETION_PLAN_ZH.md</code>、<code>docs/EXTERNAL_REUSE_ZH.md</code>、<code>docs/PORTABLE_PLUGIN_ZH.md</code>、<code>docs/PR2_SUMMARY_ZH.md</code>；删除 <code>scripts/eval_depth3.py</code> 等旧物。</li>
+<li>同日 <code>9d48751</code>（模型分析器、MCP 工具、校准、产品面）、<code>8acc328</code>（人工闭环 + 结构化观测）、<code>eb57562</code>（严格沙箱默认拒绝）。</li>
+<li><code>a9ae742 Merge PR #3</code>：19 文件 +1,209/−626，sandbox default-deny everywhere、dashboard 收敛、<code>docs/STATUS_ZH.md</code> 落盘；<code>ad941b9 Delete dashboard/base.css</code>。</li>
+<li><code>bfa1b38</code>（12-21）：v6.80.1 修 driver 配置路径、reasoning 模型预算、advisory 字段、API 重试/守卫、控制台人工动作。</li>
+<li><strong>含义</strong>：从&quot;能力扩张&quot;转向&quot;可发布系统&quot;：删除比新增多，安全默认拒绝，人工闭环与观测面补齐，STATUS 成为正式文档。</li>
+</ul>
+<h3>阶段 G：七线整合 + Swarm 全量（2026-12-25，v6.84 → v6.85）</h3>
+<ul>
+<li>v6.84 由多个 <code>/tmp/mte-part-0N</code> 分支合并而成（<code>886d263</code>…<code>0bf16b7</code>、<code>2035948</code>），主题是&quot;七线整合&quot;（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。</li>
+<li><code>7712854 integrate: swarm full v6.85.0 capability-ceiling merge</code>：164 文件，<strong>+51,857 / −438</strong>。新增 <code>scripts/guardrail-adjudicate.py</code>、<code>guardrail-calibrate.py</code>、<code>config/tool-approval.example.json</code>；<code>dashboard/console.js</code> +1,386 行；<code>docs/SWARM_ORCA_REUSE_ZH.md</code> +907 行；<code>docs/STATUS_ZH.md</code> +238 行。</li>
+<li>随后 Windows 专项修复：<code>c57d342</code>（doctor utf8/shim probes）、<code>f4b4881</code>（sqlite close/utime/queue encoding/casefold）、<code>3b152f2</code>（减少 workspace 热路径 git spawn）、<code>c3fdb8b</code>（CI <code>--replace-all</code>）。</li>
+<li><strong>含义</strong>：这是&quot;能力上限最高&quot;原则下的一次大合并——把此前&quot;收官排除&quot;的 Swarm 批次 13–70 全量纳入（<code>STATUS_ZH.md</code> §4.7 逐项列）。规模跳变（+5 万行）也带来结构债：<code>swarm_doctor.py</code> 涨到 7023 行、<code>console.js</code> 涨到 7263 行。</li>
+</ul>
+<h3>阶段 H：修复/产品化/可视化（2026-12-26，<code>539e5e3</code>）</h3>
+<ul>
+<li><code>539e5e3 feat: 完善多智能体系统功能与架构</code>：68 文件 +1,540/−178。按 <code>.workbuddy/memory/2026-12-26.md</code> 记录，一天内九轮：</li>
+</ul>
+<ol>
+<li>全系统代码级梳理，产出 <code>docs/SYSTEM-DEEP-DIVE.html</code>（9 张内联 SVG）；</li>
+<li>全仓缺陷审查（不改代码）：<code>hygiene.py:202</code> 除零、<code>_cas_many</code> 半提交、<code>JsonState</code> tmp 泄漏/路径越界、<code>unit_spec.py</code> 重复键、<code>bin/agent-stack</code> 缺可执行位等；</li>
+<li>按清单修复 15 个文件 + CI 补 hygiene/entrypoint/可执行位闸门 + 3.10–3.12 矩阵；</li>
+<li>启动缺陷：20 个 <code>scripts/*.py</code> 缺 <code>sys.path</code> 引导 → 全部补齐 + <code>entrypoint-check.py</code> 防回归闸；</li>
+<li>产品化：<code>setup</code>/<code>setup --init</code>、<code>doctor --quick</code>、<code>config explain/profile/validate --strict</code>、<code>bench</code> 接入；</li>
+<li>卫生规则收紧：<code>hygiene.css_overlap</code> 同名同值才算重合；</li>
+<li>可视化：<code>/cockpit</code> 接入导航、<code>obs</code>/<code>flow</code> 无障碍与 <code>color-scheme</code>、<code>console</code> 每桶 tokens；</li>
+<li>回归自审：<code>validate --strict</code> 重复 warning、<code>doctor --json</code> 透传、<code>init_minimal</code> 写回源码树、路径硬编码收敛到 <code>runtime.paths</code>；</li>
+<li>清存量 + 完整复验：死代码 8→0、兼容别名登记 <code>DEAD_EXEMPT_NAMES</code>、测试 293 可运行 292 通过（1 失败为 macOS 禁 <code>ps</code>）。</li>
+</ol>
+<ul>
+<li><strong>含义</strong>：大规模合并后的&quot;收口日&quot;——不新增架构范式，而是补缺陷、补入口、补闸门、清死代码、统一路径与产品面。<code>git status</code> 显示 <code>main</code> 领先 <code>origin/main</code> 1 个提交（该提交尚未推送）。</li>
+</ul>
+</section>
+<section id="s3">
+<h2><span class="sec-no">3</span>决定性重构深挖</h2>
+<h3>3.1 <code>6c4954f</code>：删除 legacy unit engine（范式收敛）</h3>
+<p><strong>文件迁移/职责变化表</strong></p>
+<table><thead><tr>
+<th>旧路径/旧职责</th>
+<th>新路径/新职责</th>
+<th>变化性质</th>
+</tr></thead><tbody>
+<tr><td><code>flow/engine_router.py</code> 双引擎路由</td><td>只路由 Quad；legacy 明确拒绝</td><td>路由简化（56 行改动）</td></tr>
+<tr><td><code>flow/runner.py</code> 旧容器推进</td><td>缩减 93 行，只保留 Quad 推进入口</td><td>职责上移/删除</td></tr>
+<tr><td><code>flow/intake.py</code> 创建旧 Unit</td><td>只创建 Quad 根 Unit</td><td>入口收窄</td></tr>
+<tr><td><code>scripts/flow.py</code> / <code>scripts/eval_paper.py</code> 兼容旧引擎</td><td>只走 Quad</td><td>调用方收敛</td></tr>
+<tr><td><code>tests/unit/test_intake_cutover.py</code> 等</td><td>改为断言 legacy 被拒绝</td><td>测试口径切换</td></tr>
+</tbody></table>
+<p><strong>三条分层本质</strong>：</p>
+<ol>
+<li><strong>收敛执行路径比兼容更多引擎更值钱</strong>：删掉旧链后，预算、沙箱、闸门、交付只需维护一条路径。</li>
+<li><strong>拒绝要显式</strong>：不是&quot;静默不执行&quot;，而是明确拒绝并给出原因（fail-closed 思路从安全扩展到兼容）。</li>
+<li><strong>文档与删除同步</strong>：<code>DELETION_PLAN_ZH.md</code>、<code>TESTING-INVENTORY.md</code>、<code>ARCHITECTURE_ZH.md</code> 同提交更新，避免&quot;代码删了文档还在教旧路&quot;。</li>
+</ol>
+<h3>3.2 <code>0c6396d</code>：弹性双相 Unit 树（机制扩展）</h3>
+<p><strong>语义移动方向</strong>：</p>
+<ul>
+<li><strong>下移（领域化）</strong>：把&quot;打回&quot;从流程通用逻辑下沉为 <code>flow/quad_rework.py</code> 的严格逐层规则（只打回直接子节点，禁止跨层穿透）；把&quot;契约协商&quot;独立为 <code>flow/quad_contracts.py</code>。</li>
+<li><strong>上移（抽象化）</strong>：<code>flow/context_budget.py</code> 把固定 2400 字符常量改为&quot;窗口比例 × 软上限&quot;的动态预算（后续 <code>da9209a refactor(context): remove legacy fixed 2400-char budget constants</code> 删掉旧常量）；<code>contracts/unit.py</code> 只加 5 行（<code>phase_mode</code> 等），数据形状保持稳定。</li>
+<li><strong>新治理层</strong>：<code>flow/quad_governance.py</code> 把树外干预（inject_directive/prune_and_replan/force_split/force_merge/arbitrate_contract）从主循环剥离。</li>
+</ul>
+<h3>3.3 <code>7712854</code>：Swarm 全量合并（能力扩张）</h3>
+<ul>
+<li>规模：164 文件、+51,857 行。核心不是单点重构，而是把多条外部/历史线的能力面并入：<code>guardrail-adjudicate.py</code>/<code>guardrail-calibrate.py</code>（护栏裁决/校准）、<code>config/tool-approval.example.json</code>（工具审批）、<code>console.js</code> 大幅扩展、<code>SWARM_ORCA_REUSE_ZH.md</code> 逐项裁决表（976 行）。</li>
+<li>风险控制：合并同时更新 <code>STATUS_ZH.md</code> §4.7/§6.1/§8（能力提升逐项、排除项、未证明项），并在随后 12-25/12-26 用 Windows 修复与九轮收口消化结构债。</li>
+</ul>
+</section>
+<section id="s4">
+<h2><span class="sec-no">4</span>领域需求反向驱动基础层</h2>
+<table><thead><tr>
+<th>领域需求</th>
+<th>反向驱动的基础层改动</th>
+<th>证据</th>
+</tr></thead><tbody>
+<tr><td>多 Topic/多 Unit/多 task 并发</td><td><code>runtime/capacity.py::system_slots</code> 成为三层统一准入；租约 + 优先级等待队列</td><td><code>runtime/capacity.py:492</code>、<code>:1131</code>；<code>runtime/admission.py</code></td></tr>
+<tr><td>跨父级依赖与隐式等待环</td><td><code>store/quad.py::create_children</code> 依赖校验；ADR-0004</td><td><code>docs/adr/0004-cross-parent-dependencies.md</code>、<code>store/quad.py:1083</code></td></tr>
+<tr><td>交付回执需要幂等/重试</td><td><code>store/delivery_outbox.py</code> 幂等键 + 租约；ADR-0003</td><td><code>docs/adr/0003-delivery-outbox.md</code>、<code>store/delivery_outbox.py:263/496</code></td></tr>
+<tr><td>单 driver 租约（防多推进器）</td><td><code>ops/engine.py</code> 唯一租约判定；ADR-0002</td><td><code>docs/adr/0002-single-driver-lease.md</code></td></tr>
+<tr><td>自适应委派（执行中发现可隔离子问题）</td><td><code>flow/quad_delegation.py</code> 经济学 + <code>DELEGATION_JSON</code> 协议；ADR-0005</td><td><code>docs/adr/0005-adaptive-unit-delegation.md</code>、<code>flow/quad_delegation.py:24-31</code></td></tr>
+<tr><td>跨分支契约提前发布</td><td><code>flow/quad_contracts.py</code> LCA <code>contracts/exports/&lt;key&gt;</code></td><td><code>flow/quad_contracts.py</code>（阶段 D 新增）</td></tr>
+<tr><td>上下文窗口差异</td><td><code>flow/context_budget.py</code> 动态比例（<code>WINDOW_RATIO=0.15</code>、<code>TIER1_MAX_CHARS=2048</code>）</td><td><code>flow/context_budget.py:1-45</code></td></tr>
+<tr><td>掉电/并发写坏账</td><td><code>ports/state.py</code> 原子写 + <code>store/jsonio.py</code> 收口</td><td><code>ports/state.py:108-178</code>、<code>store/jsonio.py:1-40</code></td></tr>
+<tr><td>代理误改关键路径</td><td><code>config/frozen.json</code> + <code>flow/workspace.py::frozen_hit</code></td><td><code>config/frozen.json</code>（46 条）、<code>flow/workspace.py:1242</code></td></tr>
+<tr><td>多平台（macOS/Windows）</td><td><code>runtime/paths.py</code>、<code>ports/filelock.py</code>、<code>runtime/platform_resources.py</code></td><td><code>runtime/paths.py</code>、<code>ports/filelock.py</code></td></tr>
+</tbody></table>
+<p><strong>结论</strong>：基础层不是先验设计出来的，而是被领域需求一条条&quot;顶&quot;出来的——每条能力先落在领域层，出现第二处复用时才下沉到 <code>ports/</code>/<code>runtime/</code>/<code>contracts/</code>（例如原子写从 194 处散落收口成 <code>ports/state.py</code> + <code>store/jsonio.py</code>；路径从散落 <code>Path.home()</code> 收口到 <code>runtime/paths.py</code>）。</p>
+</section>
+<section id="s5">
+<h2><span class="sec-no">5</span>演化规律总结</h2>
+<h3>5.1 维度对比表（演化前 vs 演化后）</h3>
+<table><thead><tr>
+<th>维度</th>
+<th>演化前（v6.63 导入时 / 早期）</th>
+<th>演化后（v6.85 + 12-26 收口）</th>
+</tr></thead><tbody>
+<tr><td>任务表示</td><td>自由文本 goal + 角色提示</td><td>Topic + <code>brief.json</code>（可验收合同）+ typed Unit <code>spec</code>/<code>handoff</code>/<code>ports</code></td></tr>
+<tr><td>执行单元</td><td>静态拆分 / legacy unit 引擎</td><td>递归 Quad Unit 九态活树 + 动态委派（<code>DELEGATION_JSON</code>，每波 ≤6、≤3 波）</td></tr>
+<tr><td>状态持久化</td><td>散落 <code>json.load</code>/<code>write_text</code>（194 处）</td><td><code>ports/state.py</code> 原子写 + <code>store/jsonio.py</code> + <code>store/quad.py::_cas_many</code> 补偿回滚</td></tr>
+<tr><td>闸门与审查</td><td>模型自评/单一审查</td><td>C1/C2/E1/C3/C4/F1 + 跨家族盲审 + <code>family_degraded</code> 降级标记 + 确定性评分卡</td></tr>
+<tr><td>后端接入</td><td>直接 Hermes CLI</td><td>执行壳 <code>cli/http/mailbox/api</code> + <code>registry.route</code> + 失败显式降级</td></tr>
+<tr><td>并发控制</td><td>固定 wave 目标/各自判断</td><td><code>capacity.system_slots</code> 三层统一准入 + 租约 + 优先级等待</td></tr>
+<tr><td>依赖治理</td><td>文档约定</td><td>AST 锁（<code>arch-map.py</code>、<code>test-architecture.py</code> 40 项）+ <code>frozen.json</code> 冻结区</td></tr>
+<tr><td>交付</td><td>写报告/复制文件</td><td><code>deliverables.collect</code> → <code>files/units/&lt;uid&gt;</code> + <code>RESULT.md</code>/scorecard/manifest（sha256）+ outbox 幂等回执</td></tr>
+<tr><td>文档</td><td>README + 少量说明</td><td>33 篇 docs + 5 ADR + STATUS + 10 项 hygiene 文档健康检查</td></tr>
+<tr><td>测试</td><td>脚本散测</td><td>257 unit + 75 顶层 + <code>run-local.py</code> + CI 三平台矩阵（Ubuntu 3.10–3.12 / Win / macOS）</td></tr>
+<tr><td>领域扩展成本</td><td>改主循环/复制脚本</td><td>加 contracts 字段 → 注册 driver/role → 加负向测试 → 登记 §14.1</td></tr>
+</tbody></table>
+<h3>5.2 驱动力量</h3>
+<ol>
+<li><strong>发布化/产品化驱动</strong>（阶段 B、F、H）：从个人自动化到&quot;可 clone、可 install、可解释&quot;的产品——任务书、评分卡、隐私扫描、<code>setup</code>/<code>doctor --quick</code>、<code>config explain/profile</code>、<code>STATUS_ZH.md</code> 都是这条力的产物。</li>
+<li><strong>范式觉醒</strong>（阶段 C、D）：意识到&quot;拆分是成本不是仪式&quot;，于是默认 solo、按收益拆分、执行中可动态委派、探索后可 replan、父级反向整合；又意识到&quot;打回要逐层&quot;与&quot;契约要可协商&quot;，于是补 <code>quad_rework</code>/<code>quad_contracts</code>/<code>quad_governance</code>。</li>
+<li><strong>领域需求反向驱动基础层</strong>（贯穿）：并发、跨父依赖、幂等回执、上下文窗口、掉电写坏账、代理误改——每条领域问题最终都沉淀为 <code>contracts</code>/<code>ports</code>/<code>runtime</code>/<code>store</code> 的通用机制。</li>
+<li><strong>外部能力整合与删减并行</strong>（阶段 E、G）：一边删旧引擎/旧 shim（−1.1 万行净删），一边把 Swarm 批次 13–70 全量并入（+5.2 万行）；取舍原则是&quot;能力上限最高&quot;，但用后续修复日消化结构债。</li>
+<li><strong>可验证性优先</strong>（全程）：每个机制都配负向测试、每条约束都尽量变成确定性闸门（<code>lint</code>/<code>arch-map</code>/<code>docscheck</code>/<code>hygiene</code>/<code>privacy-scan</code>/<code>entrypoint-check</code>），让&quot;架构纪律&quot;不依赖人记忆。</li>
+</ol>
+<h3>5.3 演化健康度判断</h3>
+<ul>
+<li><strong>正面</strong>：合约层（<code>contracts/unit.py</code> 192 行）在十天里只做增量扩展，没有推翻重来；端口/分层锁在早期建立，后期大合并没有破坏依赖方向（<code>arch-map --check</code> 仍 0 失败）；删除与新增都有 CHANGELOG/STATUS/ADR 留痕。</li>
+<li><strong>风险</strong>：规模在最后两天跳变（+5.2 万行），<code>swarm_doctor.py</code>/<code>console.js</code>/<code>quad_runner.py</code> 巨型化；<code>hygiene</code> 报 10 篇文档&quot;可能过期&quot;；真实 agent pilot 与 CI 三平台证据尚未闭环（<code>STATUS_ZH.md</code> §8/§9 自认）。</li>
+<li><strong>下一步演化建议</strong>（与 <code>STATUS_ZH.md</code> §9 对齐）：先完成 <code>539e5e3</code> 推送与三平台 CI 核实，再做真实同预算 pilot 获取校准数据，最后在 Linux 全量回归可跑的前提下按 <code>ARCHITECTURE-MAP.md</code> §8 拆 <code>flow/</code> 子域与巨型文件。</li>
+</ul>
+</section>
+      <footer style="margin-top:70px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>agent-stack 架构演化分析 · 生成于 analysis/agent-stack架构演化分析.md</span>
+        <span><a href="agent-stack架构实现分析.html">架构实现分析</a> · <a href="agent-stack第一性原理与设计巧思分析.html">第一性原理与巧思</a></span>
+      </footer>
+    </div>
+  </main>
+</div>
+<script>
+/* ---------- 目录生成 + scrollspy ---------- */
+(function(){
+  var nav = document.getElementById('tocNav');
+  var sections = document.querySelectorAll('section[id]');
+  var html = '<div class="toc-label">目录</div>';
+  sections.forEach(function(s){
+    var no = s.querySelector('.sec-no');
+    var t = s.querySelector('h2');
+    if(!t) return;
+    var label = (no ? no.textContent + ' · ' : '') + t.textContent.replace(no ? no.textContent : '', '').trim();
+    html += '<a href="#' + s.id + '" data-target="' + s.id + '">' + label + '</a>';
+    s.querySelectorAll('h3').forEach(function(h3){
+      var id = s.id + '-' + h3.textContent.replace(/\s+/g,'').slice(0,8);
+      h3.id = id;
+      html += '<a class="l2" href="#' + id + '" data-target="' + id + '">' + h3.textContent + '</a>';
+    });
+  });
+  nav.innerHTML = html;
+  var links = nav.querySelectorAll('a');
+  var map = {};
+  links.forEach(function(a){ map[a.dataset.target] = a; });
+  var targets = [];
+  document.querySelectorAll('h2[id],h3[id],section[id]').forEach(function(el){ if(el.id) targets.push(el); });
+  window.addEventListener('scroll', function(){
+    var pos = window.scrollY + 90, current = null;
+    for(var i=0;i<targets.length;i++){
+      if(targets[i].offsetTop <= pos) current = targets[i];
+    }
+    links.forEach(function(a){ a.classList.remove('active'); });
+    if(current && map[current.id]) map[current.id].classList.add('active');
+  }, {passive:true});
+})();
+
+/* ---------- 巧思卡展开 ---------- */
+(function(){
+  document.querySelectorAll('.cv .cv-h').forEach(function(header){
+    header.addEventListener('click', function(){
+      header.parentElement.classList.toggle('open');
+    });
+  });
+})();
+
+/* ---------- 轻量代码高亮（Python / YAML） ---------- */
+(function(){
+  var KEYWORDS = new Set(("def class return import from if elif else for in not and or raise with try except lambda "+
+    "yield pass break continue global nonlocal del assert async await is None True False self super").split(' '));
+  var YAML_KEYS = new Set(("schema name version description objects relations functions actions properties type required "+
+    "from to ref runtime implementation model property_definitions object_types relation_types interaction_policies "+
+    "presentation_tools available_on context_input requires confirmation handler icon inputs effects summary params "+
+    "status details role code amount period date datetime string number boolean json money open mutable source "+
+    "id_field config database kind display_name type_policy mutability data_source instructions acyclic from_types "+
+    "to_types default message create_object update_object delete_object create_relation update_relation delete_relation").split(' '));
+  function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function colorize(code, lang){
+    var out = '', i = 0, n = code.length;
+    var isYaml = lang === 'yaml';
+    while(i < n){
+      var c = code[i];
+      if(c === '#' && (i === 0 || code[i-1] === '\n')){
+        var j = code.indexOf('\n', i); if(j === -1) j = n;
+        out += '<span class="tok-c">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(c === '"' || c === "'"){
+        var q = c, j = i + 1;
+        while(j < n){ if(code[j] === q){ j++; break; } if(code[j] === '\\') j++; j++; }
+        out += '<span class="tok-s">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(code[i+1]||''))){
+        var j = i; while(j < n && /[0-9.\-]/.test(code[j])) j++;
+        out += '<span class="tok-n">' + esc(code.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if(/[A-Za-z_\u4e00-\u9fa5]/.test(c)){
+        var j = i; while(j < n && /[A-Za-z0-9_\u4e00-\u9fa5]/.test(code[j])) j++;
+        var word = code.slice(i, j);
+        var next = code[j] || '';
+        if(isYaml && next === ':' && YAML_KEYS.has(word)) out += '<span class="tok-k">' + esc(word) + '</span>';
+        else if(!isYaml && KEYWORDS.has(word)) out += '<span class="tok-k">' + esc(word) + '</span>';
+        else if(/^[A-Z]/.test(word)) out += '<span class="tok-f">' + esc(word) + '</span>';
+        else out += esc(word);
+        i = j; continue;
+      }
+      if(c === '(' || c === ')' || c === '[' || c === ']' || c === '{' || c === '}'){
+        out += '<span class="tok-p">' + c + '</span>'; i++; continue;
+      }
+      out += esc(c); i++;
+    }
+    return out;
+  }
+  document.querySelectorAll('pre code[data-lang]').forEach(function(el){
+    el.innerHTML = colorize(el.textContent, el.dataset.lang);
+  });
+})();
+</script>
+</body>
+</html>

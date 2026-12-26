@@ -1,3 +1,14 @@
+#!/usr/bin/env python3
+"""eval_checker.py — 检查者校准：4 条合成样本对照（声明 bug 能否被抓 + 好样本是否误杀）。
+
+用法：
+    python3 scripts/eval_checker.py                  # 只列 fixture，不发调用
+    python3 scripts/eval_checker.py --run --model M  # 对指定模型跑 4 条
+    python3 scripts/eval_checker.py --absorb         # 仅在可核免费余量且无高优先目标时标定
+
+结果追加到 `life/eval/checker-calibration.jsonl`；样本仅 4 条合成用例，
+scope 字段明确声明不是生产可靠性估计。手动工具，不接调度。
+"""
 from __future__ import annotations
 
 import argparse

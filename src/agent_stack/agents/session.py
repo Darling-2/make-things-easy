@@ -393,12 +393,79 @@ _UPSTREAM_MARKS = (
     "temporarily unavailable", "no available", "all attempts",
     "502 bad gateway", "503 service", "504 gateway", "overloaded",
     "quota exceeded", "insufficient quota", "connection refused",
+    # 2026-12-26：真无响应的明确措辞（不含泛化的 "error"/"timeout"，避免把
+    # 任务自身的报错记到模型头上）。`gateways/model/failure.py` 负责分类。
+    "deadline exceeded", "no first token", "read timeout", "connect timeout",
+    "request timed out", "upstream timeout", "empty reply", "empty response",
+    "did not respond",
 )
 
 
 def _looks_like_upstream(out: str) -> bool:
     t = (out or "").lower()
     return any(k in t for k in _UPSTREAM_MARKS)
+
+
+# ── 模型失败重试/切换的预算旋钮（2026-12-26）──────────────────
+# 临时 429 先在同一模型上等一等再试（保住厂商 prompt cache，不换供应商）；
+# 重试用尽或遇到硬失败，才用"每次会话最多换一次"的预算切到另一个家族。
+# 等待秒数优先用上游自己说的（Retry-After / resets in），没有才用默认值。
+_RATE_RETRIES_DEFAULT = 2
+_RATE_WAIT_S_DEFAULT = 15.0
+
+
+def _rate_retries() -> int:
+    raw = os.environ.get("AGENT_STACK_MODEL_RATE_RETRIES", "")
+    try:
+        n = int(raw) if raw.strip() != "" else _RATE_RETRIES_DEFAULT
+    except ValueError:
+        n = _RATE_RETRIES_DEFAULT
+    return max(0, min(5, n))
+
+
+def _rate_wait_s(ev) -> float:
+    raw = os.environ.get("AGENT_STACK_MODEL_RATE_WAIT_S", "")
+    try:
+        if raw.strip() != "":
+            s = float(raw)
+        else:
+            s = float(getattr(ev, "retry_after_s", 0) or _RATE_WAIT_S_DEFAULT)
+    except (TypeError, ValueError):
+        s = _RATE_WAIT_S_DEFAULT
+    return max(0.0, min(180.0, s))
+
+
+def _failure_mod():
+    # 惰性导入：gateways.model 包体大，不在 import session 时就加载它。
+    from agent_stack.gateways.model import failure as _F
+    return _F
+
+
+def _soft_affinity() -> bool:
+    """会话占不占模型锁。
+
+    默认沿用旧行为（hold=True，同模型并发 ≤1）。当能力绑定把 `model.supply`
+    解析到外部供给（如 Magpie 在线）时，池化与并发由外部网关负责，这边改成
+    软亲和：只记录偏好，**空闲不占锁**——别的会话随时可用同一模型。
+    显式 env `AGENT_STACK_MODEL_SOFT_AFFINITY=0|1` 可覆盖。
+    """
+    raw = os.environ.get("AGENT_STACK_MODEL_SOFT_AFFINITY", "").strip().lower()
+    if raw != "":
+        return raw not in ("0", "false", "no", "off")
+    try:
+        from agent_stack.runtime import capability_host as _CH
+        return _CH.resolve("model.supply").get("kind") == "external"
+    except Exception:  # noqa: BLE001  # noqa: swallow（能力配置坏了退回旧行为：持有租约）
+        return False
+
+
+def _magpie_active() -> bool:
+    """模型供给是否由外部 Magpie 负责（与 policy 同一口径）。"""
+    try:
+        from agent_stack.gateways.model import magpie as _MAGPIE
+        return bool(_MAGPIE.active())
+    except Exception:  # noqa: BLE001  # noqa: swallow（能力配置不可用 = 本地保底）
+        return False
 
 
 #: 模型偶发把整轮回答吐成一个 `<audio …>` 标签（2026-11-04 多次实测；
@@ -671,6 +738,16 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     # 模型并互相覆盖 hold——多项目并行时这是"每模型并发=1"失效的直接原因。
     _slot = inst or (f"{topic_k}:{skey}" if session else uuid.uuid4().hex[:8])
     hold_key = f"{role}#{os.getpid()}#{_slot}"
+    soft_affinity = _soft_affinity()
+    magpie_on = _magpie_active()
+    magpie_sid = ""
+    if magpie_on:
+        try:
+            from agent_stack.gateways.model import magpie as _MAGPIE
+            magpie_sid = _MAGPIE.session_id(topic_k, skey, role,
+                                            resume_id or inst or "")
+        except Exception:  # noqa: BLE001  # noqa: swallow（标识算不出 = 不传会话头）
+            magpie_sid = ""
     if _manifest_local:
         # 本机 CLI agent 自带供给：显式 model 透传给模板 {model}，
         # 没给就用 agent 自己的默认，不领本机租约、不查 Hermes provider。
@@ -703,7 +780,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         try:
             e = llm.acquire(hold_key, difficulty=difficulty,
                             affinity=affinity, hermes_only=True,
-                            kind=kind)
+                            kind=kind, hold=not soft_affinity)
             model = str((e or {}).get("model") or "")
             if model and provs:
                 try:
@@ -834,7 +911,8 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                         f"{type(exc).__name__}: {exc}")
 
     hb = threading.Thread(target=_heartbeat, daemon=True)
-    if model and llm is not None and not _is_injected():
+    if (model and llm is not None and not _is_injected()
+            and not soft_affinity):
         hb.start()
 
     # 清掉本线程上一轮会话的峰值样本：非 Linux 的本地执行器把采样回填在
@@ -883,23 +961,113 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         # 外层 900s 的探索窗口被吃掉三分之二，而两次都没产出。
         # 这里把 deadline 钉在第一次调用之前，换人只能用剩下的时间。
         deadline = (t_start + timeout) if timeout and timeout > 0 else 0.0
+
+        def _remaining() -> int:
+            return int(deadline - time.time()) if deadline else 0
+
         garbage = bool(rc == 0 and _looks_like_garbage(out))
         if garbage:
             log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
-        if (model and llm is not None and not killed_by_us
-                and ((rc != 0 and _looks_like_upstream(out)) or garbage)
-                and (_llm is not None or not _is_injected())):
+        _FAIL = _failure_mod()
+        reported: set[str] = set()
+
+        def _report(model_name: str, kind: str, text: str) -> None:
+            # 一次失败只记一次；普通任务报错（UNKNOWN）不走这里，不冷却模型。
+            if not model_name or llm is None or model_name in reported:
+                return
+            reported.add(model_name)
+            try:
+                llm.report_failure(model_name, kind, text)
+            except Exception:  # noqa: BLE001  # noqa: swallow（上报失败不该挡住主流程）
+                pass
+
+        can_failover = bool(model and llm is not None and not killed_by_us
+                            and not _manifest_local
+                            and (_llm is not None or not _is_injected()))
+
+        # 临时限流（429）：等一等，用**同一模型**重试——不换供应商、不重放
+        # 上下文。以前任何 429 都 report_failure + exclude_family 换人，一次
+        # 抖动就把厂商 prompt cache 整段丢掉。只有等不起（剩余时间不够）
+        # 或重试用尽，才走下面"每次会话最多切换一次"的路径。
+        #
+        # 2026-12-26 修：抽成可重复调用的函数。此前它只在首次调用后跑一次，
+        # 若首次是"续会话失败 → 换新会话重跑"，重跑拿到 429 就没人再管了。
+        # 现在续会话重跑也走同一套限流重试（此时 resume_id 已清空，_build
+        # 传的是新会话而不是那条失效的 resume_id）。
+        def _rate_retry() -> None:
+            nonlocal rc, out, garbage, t_start
+            if not can_failover:
+                return
+            ev0 = (_FAIL.classify(out)
+                   if rc != 0 and _looks_like_upstream(out) else None)
+            waits = 0
+            while (ev0 is not None and ev0.kind == _FAIL.RATE_LIMITED
+                   and waits < _rate_retries()):
+                wait_s = _rate_wait_s(ev0)
+                if deadline and _remaining() < int(wait_s) + 60:
+                    break
+                waits += 1
+                log(f"  ⏳ 上游限流（{model}）：等 {wait_s:g}s 后用同一模型重试"
+                    f"（{waits}/{_rate_retries()}），不切换供应商")
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                t_start = time.time()
+                rc, out = _execute(_build(resume_id, model, hp),
+                                   _remaining() if deadline else timeout,
+                                   t_start, resume_id)
+                garbage = bool(rc == 0 and _looks_like_garbage(out))
+                log(f"  ← {role} 限流重试后结束 rc={rc} "
+                    f"（{round(time.time() - t_start, 1)}s，"
+                    f"输出 {len(out or '')} 字）")
+                ev0 = (_FAIL.classify(out)
+                       if rc != 0 and _looks_like_upstream(out) else None)
+                if rc == 0 and not garbage:
+                    break
+                if garbage:
+                    log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+                    break
+
+        # 续不上就换新会话重跑一次，而不是让整个任务失败。放在限流重试 /
+        # 换模型之前：重跑的结果与首次调用走同一套失败处理（429 同模型
+        # 重试、真上游失败换家族），且 resume_id 已清空，不会再续那条死会话。
+        if (resume_id and not killed_by_us and rc != 0
+                and _looks_like_resume_failure(out)):
+            log(f"  ! 会话 {resume_id} 续不上（{out.strip()[:80]}），改用新会话重跑")
+            t_start = time.time()
+            # 新会话仍用策略选出的模型/供应商：原来是 _build("") 把
+            # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
+            rc, out = _execute(_build("", model, hp), timeout, t_start, "")
+            resume_id = ""
+            garbage = bool(rc == 0 and _looks_like_garbage(out))
+            if garbage:
+                log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+
+        _rate_retry()
+        upstreamish = bool(rc != 0 and _looks_like_upstream(out))
+        # 外部供给（Magpie）模式下，429/忙/等超时由 Magpie 基于真实响应与
+        # Rest 处理（组 patience、账号休息、探针恢复）。它最终报错说明"全员
+        # 忙、等超时"——此时换模型会丢掉上下文缓存，而且本地再记一遍冷却/
+        # 排除家族就是两套判据互相放大。只有真下线（404/401/额度）才允许换。
+        external_busy = False
+        if magpie_on and upstreamish and not garbage:
+            try:
+                from agent_stack.gateways.model import magpie as _MAGPIE
+                verdict = _MAGPIE.failure_verdict(out, magpie_sid)
+                external_busy = verdict.get("verdict") == "busy"
+                if external_busy:
+                    log("  · 外部供给（Magpie）报告全员忙/等超时：不换模型、"
+                        "不记本地失败，保留上下文")
+            except Exception:  # noqa: BLE001  # noqa: swallow（判定失败 = 按本地保底）
+                external_busy = False
+        if can_failover and (upstreamish or garbage) and not external_busy:
             fam = ""
             try:
                 _, provs2 = _get_llm()
                 fam = provs2.family(model) if provs2 else ""
             except Exception:  # noqa: BLE001
                 fam = ""
-            try:
-                llm.report_failure(model, "model" if garbage else "gateway",
-                                   (out or "")[:200])
-            except Exception:  # noqa: swallow（上报失败不该挡住换人）
-                pass
+            _report(model, "model" if garbage else "gateway",
+                    (out or "")[:200])
             try:
                 llm.release(hold_key)
             except Exception:  # noqa: swallow（释放失败也会到期回收）
@@ -909,11 +1077,12 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 e2 = llm.acquire(hold_key, difficulty=difficulty, kind=kind,
                                  affinity=(f"ws:{topic_k}:{skey}:{role}"
                                            if session else ""),
-                                 hermes_only=True, exclude_family=fam)
+                                 hermes_only=True, exclude_family=fam,
+                                 hold=not _soft_affinity())
                 alt = str((e2 or {}).get("model") or "")
             except Exception as exc:  # noqa: BLE001
                 log(f"  ! 换模型失败：{type(exc).__name__}: {exc}")
-            left = int(deadline - time.time()) if deadline else 0
+            left = _remaining()
             if alt and alt != model and (not deadline or left >= 60):
                 hp2 = ""
                 try:
@@ -921,12 +1090,13 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                     hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
                 except Exception:  # noqa: BLE001
                     hp2 = ""
-                log(f"  ↻ {'模型输出不可用' if garbage else '上游不可用'}"
-                    f"（{model}），换 {alt} 重试一次"
+                reason = "模型输出不可用" if garbage else "上游不可用"
+                kind_s = _FAIL.classify(out, garbage=garbage).kind
+                log(f"  ↻ {reason}（{model}，{kind_s}），换 {alt} 重试一次"
                     f"（家族 {fam or '?'} 已排除）")
                 model, hp = alt, hp2
                 t_start = time.time()
-                # 新会话而不是续：旧会话绑的是那个已经欠费的模型，
+                # 新会话而不是续：旧会话绑的是那个已经不可用的模型，
                 # 而且它没有产出任何可继承的东西。
                 resume_id = ""
                 rc, out = _execute(_build("", model, hp),
@@ -936,27 +1106,15 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                     f"输出 {len(out or '')} 字）")
                 if rc == 0 and _looks_like_garbage(out):
                     # 换人后仍是垃圾回答（音频标签/canned 垃圾）：如实判失败。
-                    # rc=0 会让上层以为"这一轮成功了只是没写文件"，下一轮再把
-                    # 失败记到产物上。
+                    # rc=0 会让上层以为"这一轮成功了只是没写文件"。
                     rc = 1
                     log("  ! 换模型后仍是垃圾回答（音频标签/canned 垃圾）：如实记这一轮失败")
         resumed = bool(resume_id)
-        # 续不上就换新会话重跑一次，而不是让整个任务失败。
-        # 会话可能被 prune、profile 换库、或 id 属于另一个 profile；
-        # 这些都不是任务的错，记忆断了不该等于活干不成。
-        if (resume_id and not killed_by_us and rc != 0
-                and _looks_like_resume_failure(out)):
-            log(f"  ! 会话 {resume_id} 续不上（{out.strip()[:80]}），改用新会话重跑")
-            t_start = time.time()
-            # 新会话仍用策略选出的模型/供应商：原来是 _build("") 把
-            # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
-            rc, out = _execute(_build("", model, hp), timeout, t_start, "")
-            resume_id, resumed = "", False
         if rc != 0 and model and llm is not None and not killed_by_us:
-            try:
-                llm.report_failure(model, "gateway", out[:200])
-            except Exception:  # noqa: swallow（失败上报尽力而为，不能盖住真正的会话结果）
-                pass
+            # 只有像上游失败的输出才记到模型头上；任务自身的报错（语法错、
+            # 测试失败）不再冷却模型。外部供给判定的"全员忙"不记（归 Magpie）。
+            if _looks_like_upstream(out) and not external_busy:
+                _report(model, "gateway", out[:200])
 
         sid = ""
         if session or sandbox:
@@ -1019,6 +1177,10 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             guard_meta["guardrail_tripped"] = guard_hits
         if input_hits:
             guard_meta["input_prescreen"] = input_hits
+        if magpie_on:
+            guard_meta["supply"] = "magpie"
+            if magpie_sid:
+                guard_meta["magpie_session"] = magpie_sid
         _transcribe(
             root=(getattr(store, "root", None) or topics_root()),
             role=role, driver="cli", topic=topic_k, key=skey,

@@ -34,7 +34,15 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from agent_stack.ports import exec as PEXEC  # 唯一执行实现
+
+# 直接 `python3 scripts/daily_review.py` 时不会自动带 PYTHONPATH=src：引导必须
+# 在任何 agent_stack import 之前（entrypoint-check 锁顺序）。
+_HERE = Path(__file__).resolve().parent
+for _p in (str(_HERE.parent / "src"), str(_HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
 from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
 from agent_stack.core import token_budget as _TB

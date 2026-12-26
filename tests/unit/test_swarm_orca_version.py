@@ -89,7 +89,7 @@ def _script(tmp: Path) -> Path:
 def _driver(tmp: Path, version: str, **opts):
     os.environ["FAKE_ORCA_VERSION"] = version
     return OrcaDriver("orca-ext", {
-        "command": [sys.executable, str(_script(tmp))],
+        "command": [sys.executable, str(_script(tmp))], "agent": "codex",
         "command_timeout_s": 10, "poll_s": 0.05, **opts})
 
 

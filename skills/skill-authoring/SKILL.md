@@ -2,46 +2,15 @@
 name: skill-authoring
 description: Create and maintain Hermes skills with proper structure, frontmatter, and scaffolding.
 version: "1.0"
-author: agent-stack
-tags:
-  - skill
-  - authoring
-  - scaffolding
+stub: true
 ---
 
-# skill-authoring
+# skill-authoring（发现存根）
 
-This skill provides tools and conventions for authoring Hermes skills.
+触发条件见上方 `description`。本文件只保留发现信息；完整指南不写死在这里
+（避免与运行版本漂移），按当前运行版本取：
 
-## Structure
+    agent-stack skills get skill-authoring
 
-A skill directory contains:
-- `SKILL.md` - This file with frontmatter metadata
-- Optional `scaffold.py` - Script to bootstrap new skills
-- Optional `scripts/` - Helper scripts
-- Optional `references/` - Reference documentation
-- Optional `templates/` - Template files
-
-## Frontmatter Fields
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| name | Yes | Unique skill identifier (kebab-case) |
-| description | Yes | One-line summary of what the skill does |
-| version | No | Semantic version (default: "1.0") |
-| author | No | Author name |
-| tags | No | List of categorization tags |
-
-## scaffold.py
-
-The scaffold script creates a new skill directory with boilerplate:
-
-```bash
-python3 scaffold.py --name my-skill --description "Does something useful"
-```
-
-Options:
-- `--name` - Skill name (required)
-- `--description` - Skill description (required)
-- `--target-dir` - Where to create the skill (default: current directory)
-- `--help` - Show help and exit (exit code 0)
+仓库内置权威正文：`skills/skill-authoring/guide.md`；用户技能目录
+`~/.agent-stack/skills/<name>/SKILL.md` 由 `agent-stack skills publish` 维护。

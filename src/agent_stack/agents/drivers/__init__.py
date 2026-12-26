@@ -9,6 +9,7 @@
     http     任意 HTTP agent 端点（envelope 或 OpenAI 兼容协议）
     mailbox  文件信箱：重 agent 在系统外取任务、写结果
     orca     stablyai/orca 编排 CLI（可选外部后端，实验性命令面）
+    desktop  桌面 GUI agent 壳（macOS AX/CGEvent 打开 App→输入→读回复→文件改动快照）
     scripted 确定性脚本假 agent（pilot 对照/回归/故障注入）
 
 配置在 `config/agents.json`（不入库，样例见 `config/agents.example.json`）：
@@ -117,6 +118,9 @@ def build_named(name: str, opts: dict | None = None) -> Driver | None:
     if typ == "orca":
         from agent_stack.agents.drivers.orca import OrcaDriver
         return _wrap(OrcaDriver(name, opts), opts)
+    if typ in ("desktop", "gui", "computer_use"):
+        from agent_stack.agents.drivers.desktop import DesktopDriver
+        return _wrap(DesktopDriver(name, opts), opts)
     if typ == "scripted":
         from agent_stack.agents.drivers.scripted import ScriptedDriver
         return _wrap(ScriptedDriver(name, opts), opts)
@@ -129,7 +133,7 @@ def build_named(name: str, opts: dict | None = None) -> Driver | None:
             f"（壳要回答 cli 还是外部 agent，不能当普通驱动构建）")
     raise DriverConfigError(
         f"驱动 {name!r} 类型未知：{typ!r}"
-        "（可选 cli / http / mailbox / api / orca / scripted / "
+        "（可选 cli / http / mailbox / api / orca / desktop / scripted / "
         "openai_agents / shell）")
 
 

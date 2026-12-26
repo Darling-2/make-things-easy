@@ -25,9 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 SRC = Path(ROOT) / "src" / "agent_stack"
-SUBS = ("allocator", "catalog", "gateway", "policy", "probe",
-        "providers", "rateplan", "router",
-                  "supply", "usage")
+SUBS = ("allocator", "catalog", "failure", "gateway", "magpie", "policy",
+        "probe", "providers", "rateplan", "router", "supply", "usage")
 
 _ok = 0
 _bad: list[str] = []
@@ -195,8 +194,8 @@ for _p in sorted(list((_R / "src").rglob("*.py"))
         continue
     try:
         _lines, _n = _unattributed(_p.read_text(encoding="utf-8", errors="replace"))
-    except (SyntaxError, UnicodeDecodeError):
-        continue          # 语法坏的文件由别的闸门管，这里不冒充
+    except (SyntaxError, UnicodeDecodeError):  # noqa: swallow（语法坏的文件由别的闸门管，这里不冒充）
+        continue
     _sites += _n
     _violations += [f"{_p.relative_to(_R)}:{ln}" for ln in _lines]
 check("确实扫到了门面调用点（不是扫了个空集合）", _sites >= 12,

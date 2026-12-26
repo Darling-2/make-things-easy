@@ -181,9 +181,188 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 - 只读约束：不建目录、不改账本、不启停进程；锁探测只用 `r+` 句柄，不创建文件。
   单测 `test_diagnostics.py` 用"诊断前后目录集合相等"钉住这一条。
 
+## 模型供给稳定性与外部能力绑定（2026-12-26）
+
+**默认仍是内置直连**：能力绑定文件默认不存在 → 所有能力域按内置保底，
+行为与之前一致。按 `config/capabilities.example.json` 在 `config/` 下新建
+`capabilities.json` 才启用外部绑定（默认不提交激活态）。
+
+- **失败证据分类**（`gateways/model/failure.py`，纯函数）：把一次失败归成
+  `rate_limited / quota / auth / gone / unresponsive / overloaded / transport /
+  garbage / context_overflow / unknown`，并解析 `cool=N`、`Retry-After`、
+  `resets in ~6 min`、`try again in 30 seconds`（封顶 3600s）。`unknown` 不算到
+  模型头上。四动作恢复提示（Hermes ClassifiedError 语义）：
+  `retryable / should_compress / should_rotate_credential / should_fallback`；
+  `context_overflow`（上下文/请求体超长）不算供给失败、`policy.fail` 不冷却
+  （该压缩/裁剪输入）；`should_rotate_credential` 只是分类提示——多 key 凭证池
+  归 Magpie，本地直连保底路径不另造池。
+- **本地策略修复**（`gateways/model/policy.py`）：
+  - 429 **不再累加 `fails`**（连续失败只留给真故障，亲和排除条件 `fails≥3`
+    不会被几次限流触发）；限流次数单独记 `rate_fails`，RPD 升级按
+    `rate_fails≥3` 判断。
+  - 上游明确给的等待时间精确生效（`cool=N` / Retry-After / resets in），
+    不被自适应间距或抖动覆盖；无精确值才用供给层间距（45s 兜底，15–120s，±20%）。
+  - 连续 3 次真无响应（`UNRESPONSIVE`）从 5 分钟起翻倍冷却（封顶 1h），
+    单次超时仍只走普通短冷却。
+  - `ok()` 同时清零 `fails` / `rate_fails` / `cooldown_until`。
+  - `probe.state_of`：`busy` 默认 TTL=300s（暂态），`ok/no_key/gone` 仍 1800s；
+    显式传 `ttl` 不被覆盖。
+- **会话层**（`agents/session.py`）：临时 429 先等一等用**同一模型**重试
+  （不换供应商、不重放上下文），重试用尽才进入"每次会话最多换一次家族"预算；
+  普通任务失败不再冷却模型；续会话失败重跑后若再遇 429 同样走限流重试
+  （新会话，不沿用失效 `resume_id`）。
+- **行为旋钮**（默认值即上述行为）：`AGENT_STACK_MODEL_RATE_RETRIES`（默认 2，
+  0–5）、`AGENT_STACK_MODEL_RATE_WAIT_S`（默认取上游给的秒数或 15s，上限 180s）、
+  `AGENT_STACK_MODEL_SOFT_AFFINITY`（`1`=外部供给在线时不占模型锁，默认随
+  能力绑定解析结果）。
+- **能力宿主**（`runtime/capability_host.py`）：`builtin_only / prefer_external /
+  external_only` 三模式；HTTP/CLI 真实探活（缓存 10s）、版本 pin drift 只警告、
+  不可信任务默认拒绝外部；配置写坏抛 `CapabilityConfigError` 不猜。
+  `scripts/capabilities-status.py` 只读查看当前解析结果。
+- **Magpie 供给适配**（`gateways/model/magpie.py` + `gateway.py` 接线）：
+  - 仅当 `model.supply` 解析为 `external` 才走 Magpie（`prefer_external` 探活
+    失败回退直连并带 `fallback/reason`，不静默；`external_only` 不可用即
+    fail-closed）。真机 0.1.7433 核实：gateway 默认 `:3425`、OpenAI 兼容前缀
+    `/v1`、`/v1/magpie/route?session=` 在 gateway 上；`/api/providers` **只在
+    `magpie serve --web` / `magpie web` 的页面端口上**（要 `MAGPIE_WEB_KEY`
+    换 Cookie），因此 `rests()` 支持绑定 `admin_url` / `admin_key_env`
+    （`AGENT_STACK_MAGPIE_ADMIN_URL` 兜底），未配置时如实报 HTTP 404 并回退
+    route(session) 证据/本地保底，不冒充读到。真机验证：429 一次在 Magpie 内
+    退避重试后对客户端 200；持续 429 后 KeyRest 经 Cookie 认证被 `rests()` 读到，
+    `failure_verdict` 判 busy。
+  - **上层选模**：请求体 `model` 永远是我方选定的明确 id；`auto:*` /
+    `role_routed` 伪模型在出口直接拒绝（`ROLE_ROUTED_BLOCKED`），默认选模路径
+    也不选中它们（已从 `providers.json` / `model-rank.json` 移除）。
+  - 请求带 `X-Magpie-Session`（由 agent+kind 或显式会话标识稳定派生，跨轮不变、
+    子会话不同）；响应 `model` 与请求不一致时账本记 `model_mismatch=1` 与
+    `supply=magpie`（串模型不算满足跨家族独立审查）。
+  - **判活归 Magpie**：外部供给模式下本地 `policy.fail` 不写冷却、
+    `_dead` 不看本地 probe 快照与原 provider 凭据、本地 rateplan 闸不重复限流；
+    会话层读到"全员忙/等超时"（`/v1/magpie/route` 证据）时不换家族、不记本地
+    失败。Magpie 探活失败即回退本地直连 + 本地保底策略。
+  - **CLI（Hermes）壳限制**：Hermes 子进程的模型请求由 Hermes 自身配置发出，
+    我方无法注入自定义头；请把 Hermes provider 指向 Magpie（`/v1`），会话
+    亲和依赖 Magpie 按开场用户消息哈希识别。`gateways.model` 路径（审查/规划/
+    门面补全）已注入 `X-Magpie-Session`。
+  - **Magpie 组配置建议**（不改用户真实配置）：组内只放**同一逻辑模型**的
+    不同供应商/账号；`Stays: auto`（软亲和）；显式设置 `FirstToken`（先实测
+    TTFT，候选 30–60s，流式）与 `Patience`（60–240s）；我方调用 deadline 看门狗
+    保留（超时只判本次失败，不伪造 Magpie 健康状态）。
+- **Orca 执行桥**（`flow/orca_bridge.py` + `quad_runner._maybe_orca_dispatch`）：
+  只有 `agent.execution` 解析为 external（Orca CLI 探活通过）才允许派发；不可信
+  任务拒绝（`trust_refused`）并回退内置 shell；`external_only` 失败即
+  fail-closed（`QuadInfra`）。默认未创建生效配置（只有示例
+  `config/capabilities.example.json`）→ 内置，行为不变。幂等键 `(topic_id, unit_id, attempt_no, wave)` 映射 Topic↔Run /
+  Unit↔Task / attempt↔Dispatch，冲突保留首次登记不静默覆盖；`prepare_dispatch`
+  只建 Run+Task（带 `--run` 归属），`create_dispatch` 派 worker，
+  `wait_for_done` 轮询到匹配 worker_done / 超时 / 停机；`check --peek` 收件箱
+  事件归一化为 `output/question/escalation/blocked/worker_done`，游标持久化
+  （重复投递只计 duplicate）；`worker_done` 只是证据（`counts_as_delivery=False`），
+  仍须我方 `verify_commands` / C/E 检查 / 验绿合并；question/escalation 建
+  阻塞 decision gate（**绝不自动 approve**）；存活语义只有 proven exit
+  （Orca 明确终态或 worker_done）才释放槽位，长静默/读不到 = `unknown` 不释放；
+  Orca 观测与我方状态不一致只记 divergence，不改写 Quad 状态。桥是可选执行
+  路径（默认不启用），Orca 自身模型 coordinator 不参与拆分/规则决策。
+  真机 1.4.321（隔离 headless `orca serve`）核实：`--json` 是多行 pretty JSON；
+  `status` 需看 `result.runtime.reachable`；编排写命令需要调用方终端身份
+  （`ORCA_TERMINAL_HANDLE` 或 `--from`，驱动用 `opts.terminal_handle` 注入每个
+  子进程）；`worker-start` 必须 `--agent` 或 `--terminal` 二选一；`task-create`
+  传 `--run`；未派发 task 的 `dispatch-show` 返回 `dispatch=null`（明确报未派发）；
+  `worker-list` 已在 1.4.321 提供但保留派生视图兼容旧版。`worker-start` 真派
+  真实 agent 未做真机联调（避免真模型调用）。
+- **回执箱发送中间态**（`store/delivery_outbox.py`）：状态 `queued → sending
+  → delivered/acked/dead`；claim 进入 `sending`，失败回 `queued` 并退避，
+  成功转 `delivered`。进程在发送中崩溃（租约过期）留下的 `sending` 行由
+  `due()`/`claim()` 重新接管，行上打 `duplicate_risk=True` /
+  `recovered_claims` / `duplicate_notice`（随 sent 副本给外部，按 id 幂等
+  去重），并写 `delivery.recovered` 事件；`sending` 坏行墓碑拒绝复活重投。
+- **工具审批绑定内容指纹**（`agents/tool_approval.py` + `flow/decision_gate.py`）：
+  审批请求带 `content_fingerprint`（工具名+规范化参数 sha256），gate 的
+  `external` 记录它；批准只对这一份内容有效——复用旧 gate 但指纹变了、
+  或 sink 回传指纹不一致、或执行前复核（`verify_approved_call`）发现参数
+  被改，一律拒绝并要求重新审批（`fingerprint-mismatch`）。
+- **出站脱敏**（`ports/masking.py`，默认关，`AGENT_STACK_OUTBOUND_MASK` 开）：
+  发模型请求前把高置信敏感值（私钥块/Bearer/键值密钥/URL query/DSN 口令/
+  JWT/厂商 token/邮箱/Luhn 卡号）换成稳定占位符
+  `{{SECRET_<KIND>_<hash>}}`（同值同号保护 prompt prefix cache），回包与
+  tool call 参数按内存映射还原（`StreamUnmasker` 支持分片跨 chunk 还原）；
+  映射不落盘/不进转录；脱敏失败 fail-closed 不发请求。`Gateway.chat` 与
+  `ApiAgent._post` 已接线；CLI/Hermes 壳由外部运行时发请求，不在拦截范围。
+- **硬命令黑名单**（`runtime/sandbox.py::hard_deny_reason`，`agents/tool_approval.py`
+  与 `gateways/mcp_tools.py` 共用）：极端破坏命令（递归删根/家目录、
+  `--no-preserve-root`、fork bomb、`mkfs`、dd/覆写块设备、改分区表、
+  关机重启、根目录 777）**在 `AGENT_STACK_TOOL_APPROVAL=off` 或配置 allow
+  规则时依然拒绝**，命中写 `tool.hard_deny` 事件账（off 只关审批，不关硬黑名单）。
+
+- **api 壳会话内压缩**（`agents/session_compress.py` + `agents/drivers/api_agent.py`
+  接线，默认关 `AGENT_STACK_SESSION_COMPRESS=off`）：只作用于 api 壳（CLI/Hermes
+  仍由外部会话自己压缩）。双阈值：主压缩 50% 先免费修剪旧工具结果（保留最近
+  若干条，消息一条不删），回不到阈值内才调摘要器；85% 卫生线即使冷却中也必须
+  修剪。摘要保留头部系统提示 + 结构化摘要 + 受保护尾部（默认 20 条，工具调用
+  与结果成对；尾部超窗口 40% 时收缩）；摘要预算 `clamp(window×5%, 2000, 10000)`；
+  摘要模型窗口小于主模型 / 窗口 < 4000 跳过。摘要失败/超时/空回复**绝不丢消息**
+  （返回修剪后的消息）并按 (endpoint, model) 持久化冷却阶梯 60→300→900s；成功后
+  清零。压缩后相邻同角色非 tool 消息合并，摘要不制造连续 user。主调用
+  `input_tokens/output_tokens` 口径不变，摘要用量单列在 `meta.session_compress`。
+  上游报上下文超长（413/具体措辞）→ 强制卫生压缩后同一步重试一次。
+- **技能生命周期**（`flow/skill_curator.py` + `scripts/skills.py`）：草稿
+  （`draft`，必须带 provenance 与合法 frontmatter）→ 独立检查（`review`，程序
+  拒绝 `checker == author`，结论绑定草稿指纹）→ 版本发布（`publish`，要求审查
+  通过且指纹未变；旧版先存入 `.archive/<name>/` 并写 `PROVENANCE.json`）→ 回滚
+  （`rollback`，逐字节还原归档版本，当前版本也先归档所以回滚可撤销）→ 归档
+  （移入 `.archive/`，**绝不自动删**）。`pin`（账本或 frontmatter `pinned: true`）
+  拒绝发布/回滚/归档。策展 `curate` 只对 stale 技能生成归档提案，执行
+  `apply_archive` 必须经非提议者独立审查且指纹未变。事件账只追加
+  （`<root>/.curator/ledger.jsonl`）；坏技能文件在 `scan` 里隔离进 `errors`；
+  发布只写技能根内（名称白名单 + 拒绝符号链接），不触碰 Topic 账本/交付状态。
+  内置 `skills/*/SKILL.md` 改为**混合发现存根**（只留 name/description/触发），
+  权威正文在同目录 `guide.md`，由 `agent-stack skills get <name>` 按运行版本取
+  （`--version` 取归档）；`docscheck.skill_stub_mismatches` 校验存根必有非空
+  `guide.md` 且 `bin/agent-stack skills` 入口存在。
+- **跨 Topic 只读 FTS5 检索**（`store/global_index.py` + `scripts/search.py`）：
+  只索引每个 Topic 的定型产物（`RESULT.md`、`BRIEF.md`、
+  `phase3_aggregated/report.md`、`phase3_aggregated/evidence.json`），**不索引**
+  会话转录/提示词/`private/`/密钥/二进制；跳过符号链接、硬链接与超大文件。
+  增量重建（`agent-stack search --index`）；检索只读打开（`mode=ro`），返回
+  `topic/rel/kind/uri/sha256/snippet`；库不存在写 `unknown`/`index_missing`，
+  不写 0、不抛异常。
+- **有界用户记忆**（`store/user_memory.py` + `scripts/memory.py`）：人可读文件
+  `<home>/.agent-stack/profile/USER.md`（≤1375 字符）与 `MEMORY.md`（≤2200 字符）。
+  超限写入抛 `MemoryLimitError`（不截断、不静默淘汰）；缺失/不可读返回
+  `status=unknown`；`snapshot()` 在会话开始时冻结；`AGENT_STACK_PROFILE_INJECT=on`
+  才在 `agents/base.py::act` 追加冻结块（默认关，关时提示词不变）。
+- **api 壳厂商直连**（`agents/drivers/api_agent.py` + `config/agents.example.json`）：
+  新增 `mode: "anthropic"`（Messages 协议）：`x-api-key` + `anthropic-version`、
+  endpoint 自动改写 `/messages`、system 提顶层、工具调用 `tool_calls`↔
+  `tool_use`/`tool_result` 双向转换、usage 入账、`TRUNCATED`/`EMPTY` 如实报错；
+  示例驱动 `minimax-api`（Anthropic 协议，最便宜 `MiniMax-M3.1-Flash`）与
+  `doubao-api`（Ark OpenAI 兼容，模型按账号填），密钥 `MINIMAX_API_KEY` /
+  `ARK_API_KEY`。默认都不启用；不代理：直连各自厂商端点。真机核实：本机
+  MiniMax Code 的 `~/.minimax/config.yaml` apiKey 是 host-managed 占位
+  （`sk-xxx`），Trae CN `trae-cn chat` 只送桌面端窗口无 stdout，Doubao 无
+  CLI/本地 key——真模型冒烟需提供真实 `MINIMAX_API_KEY`/`ARK_API_KEY` 或在
+  App 内跑（对应 env 门控测试默认跳过）。
+- **桌面 GUI 能力（给 agent 用，不是固定脚本）**：`agents/computer_use.py`
+  提供 9 个桌面工具（`desktop_apps/open/ui/click/type/key/texts/snapshot/diff`），
+  `ApiAgent` 配 `computer_use: true` 时注入工具循环——由**项目的 agent（模型）**
+  自己决定列 App、看 UI 树带 `[ref]`、点哪个元素、写什么、按键、读文本、
+  拍工作区快照/diff，从而去使用 Trae CN / 豆包 / MiniMax Code 等桌面 agent；
+  工具失败以 `ERROR: ...` 回给模型。底层是项目自己的 macOS `MacBackend`
+  （纯标准库 ctypes 调 ApplicationServices AXUIElement + CoreGraphics，
+  不依赖 Trae/厂商 computer-use）；未授予 macOS「辅助功能」权限时 fail-closed
+  明确报错。`agents/drivers/desktop.py` 另保留 `type: "desktop"` 一轮固定流程
+  驱动（`backend: command` 可接外部 GUI 桥，运行前后项目自己算工作区 sha256
+  快照 diff 写 `meta.desktop.files_changed`）。示例预设：`minimax-agent` /
+  `doubao-agent`（带 `computer_use: true`）与 `minimax-gui`/`doubao-gui`/
+  `trae-gui`（默认不启用）。
+- **CLI parity（skills / search / memory）**：三个子命令都经 `bin/agent-stack`
+  分发，`--json` 输出与 Python API 同名字段，失败非零退出并在 stderr 写
+  `error: <code>: <message>`（如 `self_review`/`pinned`/`memory_limit`/
+  `index_missing`/`not_found`）。
+
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（257 个，[A14] 会核对这张表）
+### 14.1 单测清单（272 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -211,6 +390,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_child_context_budget.py` | 子交付上下文硬预算 |
 | `test_cockpit.py` | 任务驾驶舱投影/决策卡/人话控制/错误契约/上手体检 |
 | `test_console_api.py` | 控制台数据层每个数字来自账本 |
+| `test_console_agents.py` | 控制台执行者视图：空配置不伪造可用、驱动/角色/回退/沙箱/MCP 声明、probe 只证二进制与版本、坏配置点名不抛、quad_budget 面板值 |
 | `test_dashboard_bind.py` | 控制台默认回环、非回环必须配置令牌、`--once` 不启动端口 |
 | `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |
 | `test_delivery_completeness.py` | 缺件/哈希失败/无 sha/空包/链接逃逸/父目录 TOCTOU/旧清单 unknown 与 partial 回执降级 |
@@ -236,6 +416,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_holdout_quality.py` | 生成式 holdout 判据质量：初始实测剔除/弱标注/冗余 |
 | `test_candidate_regret.py` | 第二候选证据对称评分与落选 regret 对账 |
 | `test_capability_report.py` | 能力账本聚合报告六节/无数据标注/采纳率/成本趋势 |
+| `test_capability_host.py` | 能力宿主（builtin/prefer/external 三模式、探活缓存、降级原因、不可信拒绝） |
 | `test_pilot_taskset.py` | pilot 任务集 20 题十 family/难度分层帽/初始隐藏验收全失败 |
 | `test_pilot_package.py` | pilot 落地包：preflight 拒绝假跑/判读门槛/报告渲染 |
 | `test_execution_adapter.py` | 执行引擎适配缝 |
@@ -255,6 +436,19 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_message_queue.py` | agent 间通信网关数据层 |
 | `test_metrics.py` | Prometheus 指标导出 |
 | `test_migration_b0b.py` | 契约字段迁移 |
+| `test_outbound_mask.py` | 出站脱敏与硬黑名单：默认关/env 启用、密钥/私钥/Bearer/JWT/DSN/邮箱/卡号占位符与往返还原、同值同号、不误伤代码引用、对象与流式分片还原、Gateway/ApiAgent 接线、approval=off 硬黑名单拒绝（api_agent/MCP/配置 allow 不绕过） |
+| `test_session_compress.py` | api 壳会话压缩：默认关、双阈值先修剪后摘要、摘要预算 clamp、失败不丢消息+冷却阶梯持久化、角色合法/尾部与工具配对保留、token 账本不变、上下文超长强制压缩重试 |
+| `test_skill_curator.py` | 技能生命周期：草稿校验/provenance、独立审查与指纹绑定、发布归档/回滚逐字节还原、pinned 保护、归档不删、坏文件隔离、策展提案须独立审查、发布不越界不碰 Topic |
+| `test_global_index.py` | 跨 Topic FTS5 只读检索（仅定型产物/增量/删除同步/unknown 不写 0）与有界用户记忆（超限报错不淘汰、冻结注入默认关、Agent.act 接线） |
+| `test_cli_parity.py` | CLI parity：skills/search/memory 的 `--json` 契约与 `error: <code>: <message>`、混合存根 `skills get` 按版本取、bin 分发/帮助/bash 语法、docscheck 存根闸正负向 |
+| `test_magpie_real.py` | 真 Magpie 联调（默认跳过，`AGENT_STACK_TEST_REAL_MAGPIE=1`）：隔离 serve + fake 上游，显式模型/route 证据/429 内部消化/持续 429 KeyRest 经 web Cookie 被 rests() 读到 |
+| `test_orca_real.py` | 真 Orca 联调（默认跳过，`AGENT_STACK_TEST_REAL_ORCA=1`）：隔离 headless serve + 项目/worktree/coordinator 终端，多行 pretty JSON/runtime.reachable/run+task 建单与查询/未派发 null/缺 agent fail-fast |
+| `test_api_anthropic.py` | api 壳 Anthropic Messages 协议（x-api-key/端点改写/system 提顶层/工具 tool_use↔tool_result/usage/TRUNCATED/EMPTY/HTTP 错误）+ 厂商壳预设可选真机冒烟（MiniMax Flash / Doubao Ark，env 门控默认跳过） |
+| `test_desktop_driver.py` | desktop 桌面 GUI 能力：固定流程驱动（假后端回复/文件 diff/失败/空回复/command 桥/权限 fail-closed/注册表）+ `computer_use` 工具面（apps/ui/ref 点击/输入/按键/读文本/快照 diff/权限错误回传）+ ApiAgent 模型循环真正调用 desktop 工具（tool_calls→role=tool 回填→最终 DONE） |
+| `test_orca_bridge.py` | Orca 编排桥：能力绑定/不可信拒绝、幂等派发与映射冲突、事件归一化与游标幂等、worker_done 只作证据、question/escalation 建 gate 不自动批准、alive/exited/unknown 存活语义、divergence 对账、查询失败如实返回 |
+| `test_magpie_supply.py` | Magpie 供给适配：绑定解析/探活回退、明确模型与会话头、串模型检测、伪模型拒绝、429 不写本地冷却、rests/route 证据、外部模式 _dead、会话层全员忙不换家族 |
+| `test_model_failure.py` | 模型失败证据分类（429/超时/鉴权/额度/无响应措辞与 Retry-After 解析） |
+| `test_model_stability.py` | 模型供给稳定性：429 不增 fails 只增 rate_fails、精确冷却优先、无响应连败升级、ok 清零、shared/model 连坐范围、probe BUSY 短 TTL |
 | `test_needs_human_actions.py` | 待人工动作契约 |
 | `test_paper_datasets.py` | paper 数据集适配器 |
 | `test_patch_selfheal.py` | 供应链自愈契约 |

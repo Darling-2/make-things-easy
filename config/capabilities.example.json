@@ -1,0 +1,52 @@
+{
+  "_comment": "能力绑定示例：复制为 config/capabilities.json 后生效；缺省文件=所有域内置保底。mode: builtin_only | prefer_external | external_only。降级一律写入 resolve() 的 fallback/reason，不静默。",
+  "version": 1,
+  "bindings": {
+    "model.supply": {
+      "mode": "prefer_external",
+      "external": "magpie",
+      "builtin": "direct",
+      "base_url": "http://127.0.0.1:3425/v1",
+      "admin_url": "http://127.0.0.1:3430",
+      "key_env": "MAGPIE_KEY",
+      "admin_key_env": "MAGPIE_WEB_KEY",
+      "session_header": "X-Magpie-Session",
+      "probe": {
+        "kind": "http",
+        "url": "http://127.0.0.1:3425/v1/models",
+        "timeout_s": 1.5
+      },
+      "untrusted_allowed": false,
+      "note": "Magpie 负责账号池/协议互译/429 休息/测活；我方只选模型与预算，请求带明确模型 id 与 X-Magpie-Session。真机 0.1.7433：/api/providers 只在 magpie serve --web / magpie web 的页面端口上（用 MAGPIE_WEB_KEY 换 Cookie），故配 admin_url + admin_key_env；不配则 rests() 如实报 404 并回退 route(session)/本地保底。探活不过→providers.json 直连保底并记 fallback。"
+    },
+    "agent.execution": {
+      "mode": "prefer_external",
+      "external": "orca",
+      "builtin": "shell",
+      "probe": {
+        "kind": "cli",
+        "command": "orca",
+        "command_env": "ORCA_CLI_COMMAND",
+        "version_args": ["--version"],
+        "timeout_s": 2.0
+      },
+      "pinned_version": "",
+      "pin_env": "AGENT_STACK_ORCA_PINNED_VERSION",
+      "agent": "codex",
+      "untrusted_allowed": false,
+      "note": "Orca 负责 worker/worktree/实时交互；规则、闸门、合并、交付归我方。真机 1.4.321：编排写命令需要调用方终端身份（ORCA_TERMINAL_HANDLE，可用 orca terminal create 获取）；worker-start 需要 agent 或 terminal 二选一。Orca 不在→shell+bwrap 保底。"
+    },
+    "channel.delivery": {
+      "mode": "builtin_only",
+      "external": "hermes-gateway",
+      "builtin": "outbox-inbox",
+      "probe": {
+        "kind": "http",
+        "url": "http://127.0.0.1:9300/health",
+        "timeout_s": 1.0
+      },
+      "untrusted_allowed": false,
+      "note": "默认用我方 outbox/文件信箱；只有显式开启才把最后一公里交给外部渠道。"
+    }
+  }
+}

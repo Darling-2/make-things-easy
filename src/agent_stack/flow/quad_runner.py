@@ -2203,6 +2203,113 @@ def _sandbox_requested(role: str = "") -> bool:
     return not (role and _external_driver(role))
 
 
+def _orca_binding_raw() -> dict:
+    """读 `agent.execution` 原始绑定（含 agent/worktree/command 等驱动选项）。"""
+    try:
+        from agent_stack.runtime import capability_host as CH
+        raw = (CH.load_bindings().get("agent.execution") or {})
+        return dict(raw) if isinstance(raw, dict) else {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 execution_binding 报 fail-closed）
+        return {}
+
+
+def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
+                         cwd: Path, model: str = "",
+                         task: dict | None = None) -> tuple[str, str] | None:
+    """能力绑定 `agent.execution=external` 时经 Orca 桥派 worker（默认关闭）。
+
+    默认无 `config/capabilities.json` → 内置 shell，直接返回 None 走原会话。
+    外部执行只把 worker_done 当证据：返回输出后仍由 `_run_shared_task`
+    跑 verify_commands / 提交 / 检查，绝不直接判 Unit 完成。
+    """
+    from agent_stack.flow import orca_bridge as OB
+    spec = u.spec or {}
+    trust = "untrusted" if spec.get("untrusted") else str(
+        spec.get("trust") or "")
+    binding = OB.execution_binding(trust=trust)
+    kind = str(binding.get("kind") or "")
+    if kind == "unavailable":
+        raise QuadInfra(
+            "Orca 外部执行不可用（fail-closed）："
+            f"{binding.get('reason') or 'unknown'}")
+    if kind != "external":
+        if binding.get("fallback"):
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.orca.fallback", "role": role,
+                "provider": str(binding.get("provider") or ""),
+                "reason": str(binding.get("reason") or "")[:200]})
+        return None
+    raw = _orca_binding_raw()
+    probe = raw.get("probe") if isinstance(raw.get("probe"), dict) else {}
+    agent = str(os.environ.get("AGENT_STACK_ORCA_AGENT")
+                or raw.get("agent") or "").strip()
+    worktree = str(os.environ.get("AGENT_STACK_ORCA_WORKTREE")
+                   or raw.get("worktree") or "current").strip()
+    command = str(raw.get("command") or probe.get("command")
+                  or os.environ.get("ORCA_CLI_COMMAND") or "").strip()
+    handle = str(os.environ.get("ORCA_TERMINAL_HANDLE")
+                 or raw.get("terminal_handle") or "").strip()
+    opts: dict = {"worktree": worktree or "current", "agent": agent,
+                  "terminal_handle": handle}
+    if command:
+        import shlex
+        parts = shlex.split(command)
+        opts["command"] = parts if len(parts) > 1 else (parts[0] if parts else "")
+    from agent_stack.agents.drivers.orca import OrcaDriver
+    driver = OrcaDriver("orca", opts)
+    task_id = str((task or {}).get("id") or "")
+    wave = int((task or {}).get("wave") or 0)
+    attempt = int(getattr(u, "epoch", 1) or 1)
+    root = OB.root_dir()
+    res = OB.create_dispatch(
+        driver, root, topic_id=ctx.topic, unit_id=u.unit_id,
+        attempt_no=attempt, wave=wave, prompt=prompt, cwd=cwd, role=role,
+        agent=agent, trust=trust,
+        title=(f"{ctx.topic}/{u.unit_id}/{role}"
+               f"{('/' + task_id) if task_id else ''}"))
+    if not res.get("ok"):
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.orca.dispatch_failed", "role": role,
+            "error": str(res.get("error") or "")[:300]})
+        if str(binding.get("mode") or "") == "external_only":
+            raise QuadInfra(
+                f"Orca 派发失败（external_only）：{res.get('error')}")
+        return None
+    link = res.get("link") or {}
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.orca.dispatched", "role": role,
+        "key": str(res.get("key") or ""),
+        "run_id": str(link.get("run_id") or ""),
+        "task_id": str(link.get("task_id") or ""),
+        "dispatch_id": str(link.get("dispatch_id") or ""),
+        "evidence_only": True})
+    timeout_s = min(float(getattr(ctx, "session_timeout_s", 600) or 600),
+                    600.0)
+    poll_s = float(os.environ.get("AGENT_STACK_ORCA_POLL_S") or 1.0)
+    raw_root = getattr(getattr(ctx, "store", None), "root", None)
+    topics_root = raw_root if isinstance(raw_root, (str, Path)) else None
+    waited = OB.wait_for_done(
+        driver, root, key=str(res.get("key") or ""), topic_id=ctx.topic,
+        unit_id=u.unit_id, attempt_no=attempt, wave=wave,
+        run_id=str(link.get("run_id") or ""), cwd=cwd,
+        timeout_s=timeout_s, poll_s=poll_s, topics_root=topics_root)
+    if not waited.get("ok"):
+        raise QuadInfra(f"Orca worker 未完成：{waited.get('error')}")
+    ev = waited.get("event") or {}
+    outcome = str(ev.get("outcome") or "").lower()
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.orca.worker_done", "role": role,
+        "outcome": outcome, "evidence_only": True,
+        "counts_as_delivery": False,
+        "dispatch_id": str(ev.get("dispatch_id") or ""),
+        "files": list(ev.get("files") or [])[:20]})
+    if outcome != "succeeded":
+        raise QuadInfra(
+            f"Orca worker outcome={outcome or 'unknown'}："
+            f"{(waited.get('output') or '')[:200]}")
+    return (str(waited.get("output") or ""), "")
+
+
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
@@ -2210,6 +2317,9 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     from agent_stack.runtime import sandbox as SANDBOX
     from agent_stack.core import sandbox_policy as SPOLICY
     _ensure_running(ctx, u)
+    orca_result = _maybe_orca_dispatch(ctx, u, role, prompt, cwd, model, task)
+    if orca_result is not None:
+        return orca_result
     external = _external_driver(
         role, str((u.spec or {}).get("agent") or ""))
     required = False if external else SPOLICY.decision()[1]

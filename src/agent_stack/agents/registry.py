@@ -115,6 +115,40 @@ def _configured_available(kind: str, opts: dict, which) -> tuple[bool, str]:
         return bool(ep), "" if ep else "未配置 endpoint"
     if kind == "mailbox":
         return bool(opts.get("root")), "外部 worker 是否在监听未验证"
+    if kind == "orca":
+        try:
+            from agent_stack.agents.drivers.orca import resolve_command
+            argv = resolve_command(opts)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（解析失败=不可用并点名）
+            return False, f"orca 命令解析失败：{type(exc).__name__}: {exc}"
+        exe = str(argv[0] if argv else "")
+        if not exe:
+            return False, "orca 驱动没有可执行命令"
+        if "/" in exe:
+            import os
+            from pathlib import Path
+            ok = os.access(Path(exe).expanduser(), os.X_OK)
+        else:
+            ok = bool(which(exe))
+        return ok, "" if ok else (
+            f"Orca CLI 不在 PATH：{exe}（装 Orca，或设 opts.command / ORCA_CLI_COMMAND）")
+    if kind == "scripted":
+        script = opts.get("script")
+        if isinstance(script, list) and script:
+            return True, "确定性脚本驱动（不调模型，按 script 逐轮回复）"
+        sf = str(opts.get("script_file") or "").strip()
+        if sf:
+            from pathlib import Path
+            p = Path(sf).expanduser()
+            if p.is_file():
+                return True, "确定性脚本驱动（script_file 可读）"
+            return False, f"script_file 读不到：{p}"
+        return False, "scripted 驱动缺 script / script_file"
+    if kind in ("openai_agents", "agents_sdk"):
+        import importlib.util
+        if importlib.util.find_spec("agents") is None:
+            return False, "未安装可选依赖 openai-agents（pip install openai-agents）"
+        return True, "OpenAI Agents SDK 可 import（未探活）"
     if kind == "shell":
         return True, "壳：可用性由壳内 agent/api 决定"
     return False, f"未知驱动类型：{kind}"

@@ -32,16 +32,17 @@
     <button class="nav-item" data-tab="topics"><span class="idx">04</span>全部主题</button>
     <button class="nav-item" data-tab="events"><span class="idx">05</span>事件</button>
     <button class="nav-item" data-tab="diagnostics"><span class="idx">06</span>诊断</button>
-    <button class="nav-item" data-tab="swarm"><span class="idx">11</span>Swarm 面</button>
+    <button class="nav-item" data-tab="agents"><span class="idx">07</span>执行者</button>
+    <button class="nav-item" data-tab="swarm"><span class="idx">08</span>Swarm 面</button>
     <div class="nav-grp">实时</div>
     <a class="nav-item" href="/flow"><span class="idx">↗</span>实时拓扑</a>
     <a class="nav-item" href="/obs"><span class="idx">↗</span>观测台</a>
     <div class="nav-grp">理解</div>
-    <button class="nav-item" data-tab="logic"><span class="idx">07</span>运行逻辑</button>
-    <button class="nav-item" data-tab="sysgraph"><span class="idx">08</span>运行时架构</button>
-    <button class="nav-item" data-tab="architecture"><span class="idx">09</span>代码分层</button>
+    <button class="nav-item" data-tab="logic"><span class="idx">09</span>运行逻辑</button>
+    <button class="nav-item" data-tab="sysgraph"><span class="idx">10</span>运行时架构</button>
+    <button class="nav-item" data-tab="architecture"><span class="idx">11</span>代码分层</button>
     <div class="nav-grp">操作</div>
-    <button class="nav-item" data-tab="settings"><span class="idx">10</span>设置</button>
+    <button class="nav-item" data-tab="settings"><span class="idx">12</span>设置</button>
     <div class="spacer"></div>
     <button class="nav-link" id="glossary-open" type="button"><span>术语表</span><span>?</span></button>
     <div class="theme"><div class="lbl">Language</div>
@@ -73,8 +74,8 @@
           <div class="hero-act" id="hero-act"></div>
         </div>
         <div class="kpis">
-          <button type="button" class="kpi lnk" onclick="setTab('topology')" title="进入项目页，逐棵树看进度"><span class="kl">在推进的主题</span><span class="kn"><span class="kv2" id="s-open">–</span><span class="ku">个</span></span><span class="kc">正在流水线上</span></button>
-          <button type="button" class="kpi lnk" onclick="setTab('topology')" title="进入项目页，点工作流看会话"><span class="kl">并行工作流</span><span class="kn"><span class="kv2" id="s-ws">–</span><span class="ku">条</span></span><span class="kc">各自一个 git worktree</span></button>
+          <button type="button" class="kpi lnk" onclick="setTab('topology')" title="进入项目页，逐棵树看进度"><span class="kl">在推进的主题</span><span class="kn"><span class="kv2" id="s-open">–</span><span class="ku">个</span></span><span class="kc">尚未结束的主题</span></button>
+          <button type="button" class="kpi lnk" onclick="setTab('topology')" title="进入项目页，点工作流看会话"><span class="kl">并行支线</span><span class="kn"><span class="kv2" id="s-ws">–</span><span class="ku">条</span></span><span class="kc">工作流或 Unit 子任务 · 各自隔离</span></button>
           <button type="button" class="kpi lnk" onclick="setTab('topics')" title="进入主题总账，可排序/提前/放回"><span class="kl">人提交的主题</span><span class="kn"><span class="kv2" id="s-human">–</span><span class="ku">个</span></span><span class="kc">P0 · 最高优先</span></button>
           <button type="button" class="kpi lnk" onclick="setTab('events')" title="进入事件流，核对每次调用"><span class="kl">今日模型调用</span><span class="kn"><span class="kv2" id="s-calls">–</span><span class="ku">次</span></span><span class="kc" id="s-fail">&nbsp;</span>
             <div class="band-wrap" id="s-band-wrap" hidden>
@@ -100,16 +101,16 @@
 
     <!-- 运行逻辑（真实调用顺序与循环） -->
     <section class="page" id="p-logic">
-      <header class="ph"><div><div class="ph-k">07 · Workflow</div><h1>运行逻辑</h1>
-        <p>一条目标从提交到交付的真实路径：经过哪些阶段、由谁执行、谁独立裁决。右侧显示所选主题此刻停在哪一步。</p></div>
+      <header class="ph"><div><div class="ph-k">09 · Logic</div><h1>运行逻辑</h1>
+        <p>一条目标从提交到交付的真实路径：Quad 唯一引擎递归拆 Unit，每步由程序触发、模型产出、独立检查者裁决，最后根节点做一次 F1 终审。右侧显示所选主题此刻停在哪一步。</p></div>
         <div class="arch-meta" id="logic-meta"></div>
       </header>
       <div class="lx-grid">
         <div class="lx-main">
           <div class="card">
-            <h3>阶段轨 · 参考<span class="r" id="logic-current">&nbsp;</span></h3>
+            <h3>阶段轨 · Unit 九态<span class="r" id="logic-current">&nbsp;</span></h3>
             <div class="lx-rail-wrap"><div class="lx-rail" id="logic-rail"></div></div>
-            <div class="note">参考用。项目实际分支以项目页为准；数字是全局阶段计数，不是在跑轮数。</div>
+            <div class="note">数字是所有主题当前 Unit 的状态计数（含子 Unit），不是在跑轮数；标签旁的 C1/C2/E1/C3/C4 是各阶段检查。根 Unit 收尾前做一次 F1 终审；实际分支以项目页为准。</div>
           </div>
           <div class="card">
             <h3>真实调用顺序<span class="r">程序 → 角色 → 程序 → 检查者</span></h3>
@@ -118,7 +119,7 @@
           <div class="card">
             <h3>循环与预算<span class="r" id="logic-budget-note"></span></h3>
             <div class="lx-loop-grid" id="logic-loops"></div>
-            <div class="note">每个阶段一个 checker；根节点 F1 是唯一交付前终审。所有数字是此刻生效的面板值，不是出厂值。</div>
+            <div class="note">面板值读自 config/limits.json，改完下一拍生效；C1/C2/E1/C3/C4 各自判位，根节点 F1 是唯一交付前终审。</div>
           </div>
         </div>
         <div class="lx-side">
@@ -222,7 +223,7 @@
 
     <!-- 系统架构（真实运行时链路） -->
     <section class="page" id="p-sysgraph">
-      <header class="ph"><div><div class="ph-k">08 · Runtime</div><h1>运行时架构</h1>
+      <header class="ph"><div><div class="ph-k">10 · Runtime</div><h1>运行时架构</h1>
         <p>系统由哪些进程、端口与通道组成：控制面派发、角色执行、检查者独立裁决，所有模型调用经本地网关。</p></div>
         <div class="arch-meta" id="arch-meta"></div>
       </header>
@@ -249,7 +250,7 @@
 
     <!-- 架构 -->
     <section class="page" id="p-architecture">
-      <header class="ph"><div><div class="ph-k">09 · Codebase</div><h1>代码分层</h1>
+      <header class="ph"><div><div class="ph-k">11 · Codebase</div><h1>代码分层</h1>
         <p>代码的依赖方向：只许向下 import。加一个角色 = 一个文件 + 一个枚举 + 一段提示词；反向依赖由架构测试判红。</p></div>
         <div class="act"><span class="faint" id="code-meta"></span></div></header>
       <div class="bento">
@@ -262,7 +263,7 @@
 
     <!-- 设置 -->
     <section class="page" id="p-settings">
-      <header class="ph"><div><div class="ph-k">10 · Settings</div><h1>设置</h1>
+      <header class="ph"><div><div class="ph-k">12 · Settings</div><h1>设置</h1>
         <p>预算、节律与自主开关。每项改动立即保存，下一轮循环生效；预设整组生效，任一项非法则整组不动。</p></div>
         <div class="act"><span class="faint" id="set-meta"></span></div></header>
       <div class="sec-t">快速预设</div>
@@ -336,9 +337,20 @@
       </div>
     </section>
 
+    <!-- 执行者：本机可用 CLI agent / 路由 / 沙箱策略（数据 GET /api/console/agents） -->
+    <section class="page" id="p-agents">
+      <header class="ph"><div><div class="ph-k">07 · Agents</div><h1>执行者</h1>
+        <p>这台机器上谁真的能干活：现在能不能跑（默认后端判定）、内建角色名册（谁派活、走哪条路由、能不能派发）、本机 CLI agent 与声明的后端、可接入的后端类型、沙箱策略、MCP 声明与近 24h 调用画像。系统不内置模型、不替换模型端点——CLI agent 走自己的账号、模型选择、MCP 与工具权限；读不到就说读不到。</p></div>
+        <div class="act"><span class="faint" id="ag-meta"></span>
+          <button class="btn" id="ag-refresh" type="button">刷新</button>
+          <button class="btn" id="ag-probe" type="button" title="逐个运行 --version（每个最多 2 秒）；只证明二进制在、版本可读，不证明登录态">探测版本</button></div>
+      </header>
+      <div id="ag-body"><div class="empty">读取中…</div></div>
+    </section>
+
     <!-- Swarm 面：十五面只读投影（数据 GET /api/console/swarm，apps/swarm_views.py） -->
     <section class="page" id="p-swarm">
-      <header class="ph"><div><div class="ph-k">11 · Swarm</div><h1>Swarm 面</h1>
+      <header class="ph"><div><div class="ph-k">08 · Swarm</div><h1>Swarm 面</h1>
         <p>编排机制面的只读投影：待裁决、工具审批、面板分歧、触发源、A2A 委派与回调、guardrail 命中、Orca 查询、审计、session、依赖/版本、gateway、doctor 历史、unit 拓扑。读不到的数写「未知」，不写更好看的零；Orca 面默认不调 CLI，开关未开会明说。</p></div>
         <div class="act"><span class="faint" id="sw-meta"></span>
           <select id="sw-topic" aria-label="拓扑面选择主题"><option value="">拓扑：未选主题</option></select>
@@ -381,18 +393,22 @@
       <button class="drw-close" id="glossary-close" type="button" aria-label="关闭">×</button>
     </div>
     <dl class="glossary-list">
-      <dt>主题 <i>topic</i></dt><dd>一个被受理的目标，从提交到交付的完整账本。</dd>
-      <dt>工作流 <i>workstream</i></dt><dd>主题里的一条并行支线，各自一个 git worktree。</dd>
-      <dt>阶段 <i>phase</i></dt><dd>队列 → 发现 → 规划 → 执行 → 汇总 → 终审 → 交付。</dd>
-      <dt>在飞 <i>active</i></dt><dd>正在推进、尚未结束的主题或工作流。</dd>
-      <dt>检查者 <i>checker</i></dt><dd>独立审查角色；缺陷必须带位置与最小修复。</dd>
-      <dt>终审 <i>final review</i></dt><dd>合并前由独立裁判复核工作区、报告与 diff；是否跨家族由配置决定。</dd>
-      <dt>P0</dt><dd>人提交的目标，最高优先级；可在安全点让低优先主题暂停。</dd>
-      <dt>推进器 <i>engine</i></dt><dd>常驻循环，按阶段推进主题；同一时刻只有一个持有租约。</dd>
+      <dt>主题 <i>topic</i></dt><dd>一个被受理的目标，从提交到交付的完整账本；由根 Unit 递归拆分和执行。</dd>
+      <dt>Unit <i>quad unit</i></dt><dd>递归单元式执行者：每个 Unit 有自己的契约、预算与检查，可拆子 Unit 再汇合；九态 INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED。</dd>
+      <dt>阶段检查 <i>C1/C2/E1/C3/C4</i></dt><dd>C1 微观计划（只规划 explorer）；C2 只判前期探索；E1 判执行产物；C3 聚合；C4 只判继续拆/转执行/收尾。检查者由控制面调用，生产者不能给自己派审查。</dd>
+      <dt>终审 <i>F1</i></dt><dd>根节点在交付前唯一一次独立终审：复核工作区、报告与 diff；通过才收口交付。</dd>
+      <dt>执行模式 <i>execution_mode</i></dt><dd>direct（单会话探+写+自测，跳过 C2/C3，必须有可执行 verify_commands）/ standard / full；默认 solo，只有并行、上下文隔离或风险隔离收益超过协调成本才拆。</dd>
+      <dt>在飞 <i>active</i></dt><dd>尚未结束（未 closed / failed / quarantined）的主题；并行支线数 = 在飞主题的工作流或 Unit 子任务总数。</dd>
+      <dt>检查者 <i>checker</i></dt><dd>由控制面调用的独立审查者；缺陷必须带位置与最小修复，默认要求跨模型家族盲审（单家族会显式降级并提高阈值）。</dd>
+      <dt>P0</dt><dd>人提交与外部提交的目标同档最高优先级；可在安全点让低优先主题暂停，不强杀正在执行的会话。</dd>
+      <dt>推进器 <i>engine</i></dt><dd>Quad 是唯一引擎：按 Unit 状态机推进、分配预算、回收结果；同一时刻只有一个持有租约的推进器。</dd>
       <dt>租约 <i>lease</i></dt><dd>推进器的写权凭证；防止两个进程同时推进同一本账。</dd>
-      <dt>门禁 <i>gate</i></dt><dd>阶段之间的硬检查；不通过就返工或阻塞，不写成成功。</dd>
-      <dt>交付物 <i>deliverables</i></dt><dd>已完成项目的交付说明、汇总报告与全部产物，集中在一个文件夹。</dd>
-      <dt>体检 <i>diagnostics</i></dt><dd>只读核对账本、转录、依赖树与交付包是否自洽；每项结论都带证据与排查入口。</dd>
+      <dt>门禁 <i>gate</i></dt><dd>阶段之间的硬检查；不通过就返工或阻塞，不写成成功。需要人裁决的进决策卡（decision gate）。</dd>
+      <dt>交付物 <i>deliverables</i></dt><dd>根 Unit 终态时收口到 ~/deliverables/&lt;topic&gt;/：交付说明、汇总报告与全部产物。</dd>
+      <dt>执行者 <i>agent</i></dt><dd>真正起会话的 CLI agent（claude / codex / hermes / gemini…）或 http / mailbox / api 驱动。CLI agent 由 manifest 模板启动，走自己的账号与模型，本系统不替换其模型端点。</dd>
+      <dt>壳 <i>shell</i></dt><dd>系统使用 agent 的统一接口：cli（本机 CLI）/ http / mailbox / api（默认 agent 包住模型 API）；换 agent 不改流程，选择结果写进日志与转录。</dd>
+      <dt>沙箱 <i>sandbox</i></dt><dd>Linux 默认 auto 要求 bwrap（fail-closed）；macOS / Windows 的 auto 显式降级为无沙箱并留痕（sandbox=off），可在设置/执行者页看到当前策略。</dd>
+      <dt>体检 <i>diagnostics</i></dt><dd>只读核对账本、转录、依赖树与交付包是否自洽；每项结论都带证据与排查入口，读不到写「未知」。</dd>
       <dt>追踪 <i>trace</i></dt><dd>把一条主题的所有账本按时间合并，用来定位"最后一个事件之后为什么没动"。</dd>
       <dt>自主 <i>autonomy</i></dt><dd>系统空闲时自己体检、调研、立项；不抢人的任务。</dd>
     </dl>

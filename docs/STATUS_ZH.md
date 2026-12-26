@@ -512,12 +512,19 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 1. **价值未证明**：Q1 同预算基准只有 fake executor 数据，真实 agent
    pilot（Quad vs 单 agent、同预算、隐藏验收）未跑；委派/调度阈值
    未用真实账本证明最优。
-2. **真实联调未做**：magpie/LiteLLM 只有预设+probe，未实机联调；
-   MCP 真 server、探索者 fetcher 实网、模型 analyzer、CLI agent
+2. **真实联调部分完成**：Magpie 0.1.7433（隔离 `magpie serve --web` +
+   本地 fake 上游，零外网/零真模型：显式模型/`X-Magpie-Session`/
+   `/v1/magpie/route`/429 内消化/KeyRest 经 web Cookie 读取）与 Orca CLI
+   1.4.321（隔离 headless `orca serve` + 项目/worktree/coordinator 终端，
+   零真实 agent：多行 JSON/`runtime.reachable`/`run-create`/
+   `task-create --run`/`task-list`/`dispatch-show`/`check --peek`/
+   worker-start 拒绝非 agent 终端）已联调通过；LiteLLM 仍只有预设+probe
+   未实机联调；MCP 真 server、探索者 fetcher 实网、模型 analyzer、CLI agent
    按工具清单调用，均只经 fake 测试；Claude/Codex 混跑未在真实
    设备端到端验证；strict/overlay 沙箱下真实 Hermes 会话未真机跑过
    （证据为 argv 断言 + 等价手工 bwrap + CI 边界测试；overlay 真实
-   执行需 bwrap ≥0.10 复跑）。
+   执行需 bwrap ≥0.10 复跑）；Orca 真桌面端 UI 与 worker-start 真派真实
+   agent（会调用真模型）仍未联调。
 3. **token 用量接缝部分闭合、未实机验证**：网关 HTTP 路径
    usage 已回流 Quad 硬预算结算（§4.2），无 usage 按预留估算
    入账绝不记 0 并标 `usage_known=False`，预留租约自动回收；
@@ -542,8 +549,12 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
 7. **校准信号单一**：只有成功率差+返工率两路；真实数据积累前
    自动调阈基本不触发。
-8. **Swarm 面真实联调未做**：真 Orca 桌面端（含只读查询
-   `--json` 形状、真 `--version`）、真 Agents SDK、真远端
+8. **Swarm 面真实联调部分完成**：Orca CLI 1.4.321（隔离 headless
+   `orca serve`：status 多行 JSON/`runtime.reachable`、run-create、
+   task-create `--run`、task-list、dispatch-show（未派发 null）、
+   check `--peek`、coordinator 终端身份、worker-start 拒绝非 agent
+   终端）已联调通过；真 Orca 桌面端 UI、worker-start 真派真实 agent
+   （会调用真模型）、真 Agents SDK、真远端
    A2A agent（含 stream/push 回调）、真 OAuth IdP（仅
    client_secret_basic，client_secret_post 未做）、真
    GitHub/Slack/Linear webhook、真 OTel SDK+collector
@@ -564,8 +575,10 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 1. 真实 agent 同预算 pilot：Q1 live adapter vs 单 agent 基线，
    隐藏验收（网关 usage 接缝已就绪）；同时实机核对真实模型
    usage 字段形状。
-2. magpie/LiteLLM 实机联调：本地起网关、probe 模型、一个 Unit
-   经网关路由，留证据。
+2. Magpie/Orca 联调已补（0.1.7433 / 1.4.321 headless，fake 上游与
+   非 agent 终端，无真实模型调用）；下一步：允许的模型额度下跑
+   worker-start 真 agent / 真模型同预算 pilot 与 LiteLLM 实机联调，
+   并在 Linux/Pi 复跑全量回归。
 3. 推送 `539e5e3` 并核实三平台 CI（尤其 Windows attempt
    账本缓存修复与 Swarm 新测试）；
    src 散点裸 `Path.home()` 按 §8.4 清单收尾；

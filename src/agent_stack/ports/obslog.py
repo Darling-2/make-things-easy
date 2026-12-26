@@ -282,8 +282,12 @@ def _configure() -> None:
     with _lock:
         if sig == _configured_sig:
             return
-        level = logging.getLevelNamesMapping().get(level_name)
-        if level is None:
+        # Python 3.11+ 才有 getLevelNamesMapping；3.10 用 getLevelName 兜底
+        # （已知名字返回 int，未知返回字符串 → 按非法 level 处理）。
+        mapping_fn = getattr(logging, "getLevelNamesMapping", None)
+        level = (mapping_fn().get(level_name) if callable(mapping_fn)
+                 else logging.getLevelName(level_name))
+        if not isinstance(level, int):
             level = logging.WARNING
             _note_failure_locked()
         try:

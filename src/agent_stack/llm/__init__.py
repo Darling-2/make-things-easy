@@ -35,8 +35,9 @@ import sys
 
 from agent_stack.gateways import model as _impl
 
-_SUBMODULES = ("allocator", "catalog", "gateway", "policy", "probe",
-               "providers", "rateplan", "router", "supply", "usage")
+_SUBMODULES = ("allocator", "catalog", "failure", "gateway", "magpie",
+               "policy", "probe", "providers", "rateplan", "router", "supply",
+               "usage")
 
 for _n in _SUBMODULES:
     try:

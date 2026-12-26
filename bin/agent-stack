@@ -13,6 +13,26 @@ HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
 DASH_PORT=9119
 
+# Python 解释器：项目要求 ≥3.10；系统 `python3` 可能是 3.9（macOS 自带），
+# 直接跑会语法/功能不兼容。按 AGENT_STACK_PYTHON > python3.12/3.11/3.10 >
+# 满足版本要求的 python3 选一个，并用同名 shell 函数让脚本里所有
+# `python3 ...` 调用都落到它上面（不导出给子进程，帮助文本保持原样）。
+_agent_stack_pick_python() {
+  local c
+  for c in "${AGENT_STACK_PYTHON:-}" python3.12 python3.11 python3.10 python3; do
+    [ -n "$c" ] || continue
+    command -v "$c" >/dev/null 2>&1 || continue
+    if "$c" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+      printf '%s\n' "$c"; return 0
+    fi
+  done
+  command -v python3 2>/dev/null || printf '%s\n' python3
+}
+AGENT_STACK_PY="$(_agent_stack_pick_python)"
+if [ -n "$AGENT_STACK_PY" ] && [ "$AGENT_STACK_PY" != "python3" ]; then
+  python3() { "$AGENT_STACK_PY" "$@"; }
+fi
+
 c_dim=$'\033[2m'; c_b=$'\033[1m'; c_g=$'\033[32m'; c_y=$'\033[33m'; c_r=$'\033[31m'; c_0=$'\033[0m'
 if [ ! -t 1 ]; then c_dim=""; c_b=""; c_g=""; c_y=""; c_r=""; c_0=""; fi
 
@@ -1529,6 +1549,12 @@ agent-stack — 多智能体系统
     shot                   把观测台截成图发到手机（--page flow 看旧看板）
     models                 模型稳定性实账（成功率/429/延迟），--hours 24 看一天
     intake "请求"          分诊：该不该进系统、属于哪个 topic、动哪些文件
+
+  技能 · 检索 · 记忆（R4/R5/R7；默认不花 token）
+    skills list|get|draft|review|publish|rollback|archive|pin|unpin|curate|status
+                           技能生命周期：草稿→独立审查→版本发布→回滚→归档（绝不自动删）
+    search [关键词]        跨 Topic 只读 FTS5 检索（--index 重建，--json 机器读）
+    memory status|get|write 有界用户画像/长期记忆（USER.md ≤1375 / MEMORY.md ≤2200 字符）
     flow [run|status|topics|workstreams|delivery|deliveries|handoff|phases]
                            v3 流程：推进一步 / 看阶段 / 看工作流 / 交付物集中 / 读交接包
     delivery [topic|--all] 交付物集中：~/deliverables/<topic>/（--all 回填，--force 重收）
@@ -1981,6 +2007,10 @@ PY
   shot)    shift; python3 "$STACK/scripts/dash-shot.py" "$@" ;;
   models|model-stats) shift; python3 "$STACK/scripts/model-stats.py" "$@" ;;
   intake)  shift; python3 "$STACK/scripts/intake.py" "$@" ;;
+  # 技能生命周期 / 跨 Topic 检索 / 有界用户记忆（R4/R5/R7）。
+  skills)  shift; python3 "$STACK/scripts/skills.py" "$@" ;;
+  search)  shift; python3 "$STACK/scripts/search.py" "$@" ;;
+  memory)  shift; python3 "$STACK/scripts/memory.py" "$@" ;;
   # v3 流程（按角色/模块组织的控制面）。`flow` 是流程本身，
   # `submit`/`stack` 是同一套入口的简写——它们都走 gateways/external，
   # 保证"人提交"与"外部 Hermes 提交"打的是同一套标签与优先级。

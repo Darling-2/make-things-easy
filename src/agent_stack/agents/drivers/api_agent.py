@@ -55,8 +55,10 @@ import json
 import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
+from agent_stack.agents import session_compress as SC
 from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
 from agent_stack.agents.drivers.transport import (
     TRANSIENT_STATUS, auth_headers, openai_content, post_json)
@@ -393,6 +395,20 @@ class ApiAgent:
         ta_opt = opts.get("tool_approval")
         self.tool_approval = ta_opt if isinstance(ta_opt, bool) else None
         self._approval_log: list[dict] = []
+        # api 壳自有会话压缩（默认关，见 agents/session_compress.py）：
+        # 驱动条目可显式覆盖环境开关；窗口/摘要窗口 0 = 默认/同模型。
+        sc_opt = opts.get("session_compress")
+        self.compress_opt = sc_opt if isinstance(sc_opt, bool) else None
+        self.context_window = int(opts.get("context_window") or 0)
+        self.summary_model = str(opts.get("summary_model") or "")
+        self.summary_window = int(opts.get("summary_window") or 0)
+        # 桌面 GUI 工具面（默认关）：给 agent 用的工具（列 App/看 UI 树/
+        # 点击/输入/按键/读文本/文件快照 diff），模型自己决定怎么用这些
+        # 桌面 agent；底层是项目自己的 AX/CGEvent（见 agents/computer_use.py）。
+        self.computer_use = bool(opts.get("computer_use"))
+        self._cu_backend = opts.get("_gui_backend")
+        self._cu_tools = opts.get("_computer_use")
+        self._cu = None
 
     def _approval_enabled(self) -> bool:
         if self.tool_approval is not None:
@@ -411,6 +427,8 @@ class ApiAgent:
         from agent_stack.agents import tool_approval as TA
         outcome = TA.request_approval(name, args, context={
             "topic": req.topic, "key": req.key, "role": req.role})
+        # 执行前复核被审对象内容指纹：批准后参数/命令被改动 → 拒绝并要求重新审批。
+        outcome = TA.verify_approved_call(outcome, name, args)
         self._approval_log.append(outcome.to_dict())
         if outcome.allowed:
             return ""
@@ -424,10 +442,172 @@ class ApiAgent:
         with _NEGOTIATED_LOCK:
             return _NEGOTIATED.get((self.endpoint, model), frozenset())
 
+    def _api_key(self) -> str:
+        name = str(self.api_key_env or "").strip()
+        if not name:
+            return ""
+        key = (os.environ.get(name) or "").strip()
+        if key:
+            return key
+        try:
+            from agent_stack import config as _cfg
+            return str(_cfg.secret(name) or "").strip()
+        except Exception:  # noqa: BLE001  # noqa: swallow（密钥源不可用=未配置，不加鉴权头）
+            return ""
+
+    def _anthropic_endpoint(self) -> str:
+        """Anthropic Messages 端点：以 `/messages` 结尾；基址/`chat/completions` 自动改写。"""
+        ep = str(self.endpoint or "").rstrip("/")
+        if ep.endswith("/messages"):
+            return ep
+        parts = ep.split("/")
+        if len(parts) >= 2 and parts[-2:] == ["chat", "completions"]:
+            ep = "/".join(parts[:-2])
+        return ep + "/messages"
+
+    def _anthropic_body(self, req: RunRequest, messages: list[dict],
+                        max_tokens: int | None,
+                        tool_schemas: list[dict] | None) -> dict:
+        """OpenAI 形状 messages/tools → Anthropic Messages 请求体。
+
+        支持文本 + 原生工具调用（assistant tool_calls→tool_use；role=tool→
+        user tool_result），让上层工具循环无需感知协议差异。
+        """
+        system_parts: list[str] = []
+        out_msgs: list[dict] = []
+        for message in messages or []:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "")
+            if role == "system":
+                text = _content_text(message.get("content")) or ""
+                if text:
+                    system_parts.append(text)
+                continue
+            if role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": str(message.get("tool_call_id") or ""),
+                    "content": _content_text(message.get("content")) or "",
+                }
+                prev = out_msgs[-1] if out_msgs else None
+                if (isinstance(prev, dict) and prev.get("role") == "user"
+                        and isinstance(prev.get("content"), list)
+                        and all(isinstance(b, dict)
+                                and b.get("type") == "tool_result"
+                                for b in prev["content"])):
+                    prev["content"].append(block)
+                else:
+                    out_msgs.append({"role": "user", "content": [block]})
+                continue
+            if role == "assistant":
+                blocks: list[dict] = []
+                text = _content_text(message.get("content")) or ""
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                for idx, call in enumerate(message.get("tool_calls") or []):
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(
+                        call.get("function"), dict) else {}
+                    name = str(fn.get("name") or call.get("name") or "")
+                    if not name:
+                        continue
+                    raw_args = fn.get("arguments")
+                    try:
+                        args = (json.loads(raw_args)
+                                if isinstance(raw_args, str) and raw_args.strip()
+                                else raw_args)
+                    except ValueError:  # noqa: swallow（坏参数当空对象发，模型可自纠）
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": str(call.get("id") or f"call_{idx}"),
+                        "name": name, "input": args})
+                out_msgs.append({"role": "assistant",
+                                 "content": blocks or [{"type": "text",
+                                                        "text": ""}]})
+                continue
+            text = _content_text(message.get("content")) or ""
+            prev = out_msgs[-1] if out_msgs else None
+            if isinstance(prev, dict) and prev.get("role") == "user":
+                if isinstance(prev.get("content"), str):
+                    prev["content"] = (prev["content"] + "\n\n" + text).strip()
+                elif isinstance(prev.get("content"), list):
+                    prev["content"].append({"type": "text", "text": text})
+            else:
+                out_msgs.append({"role": "user", "content": text})
+        tokens = self.max_tokens if max_tokens is None else max_tokens
+        if tokens <= 0:
+            tokens = _TB.API_AGENT_TOKENS
+        body: dict = {"model": req.model or self.model, "messages": out_msgs,
+                      "max_tokens": tokens}
+        if system_parts:
+            body["system"] = "\n\n".join(system_parts)
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        if tool_schemas:
+            tools = []
+            for schema in tool_schemas:
+                fn = schema.get("function") if isinstance(
+                    schema, dict) else None
+                if not isinstance(fn, dict) or not fn.get("name"):
+                    continue
+                tools.append({
+                    "name": str(fn["name"]),
+                    "description": str(fn.get("description") or ""),
+                    "input_schema": fn.get("parameters") or {
+                        "type": "object", "properties": {}},
+                })
+            if tools:
+                body["tools"] = tools
+        return body
+
+    def _anthropic_to_openai(self, data: dict) -> dict:
+        """Anthropic Messages 响应 → 上层已有的 OpenAI 形状（文本/tool_calls/usage）。"""
+        texts: list[str] = []
+        calls: list[dict] = []
+        for block in data.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                texts.append(str(block.get("text") or ""))
+            elif kind == "tool_use":
+                calls.append({
+                    "id": str(block.get("id") or ""),
+                    "type": "function",
+                    "function": {
+                        "name": str(block.get("name") or ""),
+                        "arguments": json.dumps(block.get("input") or {},
+                                                ensure_ascii=False),
+                    },
+                })
+        message: dict = {"role": "assistant", "content": "".join(texts)}
+        if calls:
+            message["tool_calls"] = calls
+        stop = str(data.get("stop_reason") or "")
+        finish = ("length" if stop == "max_tokens"
+                  else ("tool_calls" if calls else "stop"))
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        return {
+            "id": str(data.get("id") or ""),
+            "model": str(data.get("model") or ""),
+            "choices": [{"message": message, "finish_reason": finish}],
+            "usage": {
+                "prompt_tokens": int(usage.get("input_tokens") or 0),
+                "completion_tokens": int(usage.get("output_tokens") or 0),
+            },
+        }
+
     def _body(self, req: RunRequest, messages: list[dict],
               max_tokens: int | None = None,
               tool_schemas: list[dict] | None = None) -> dict:
         model = req.model or self.model
+        if self.mode == "anthropic":
+            return self._anthropic_body(req, messages, max_tokens, tool_schemas)
         if self.mode == "openai":
             body = {"model": model, "messages": messages, "stream": False}
             if self.temperature is not None:
@@ -457,9 +637,34 @@ class ApiAgent:
         JSON 协议：提示词里带着协议文本，模型照常能调工具。
         """
         body = self._body(req, messages, max_tokens, tool_schemas)
-        headers = auth_headers(self.headers, self.api_key_env)
+        masker = None
+        try:
+            from agent_stack.ports import masking as _MASKING
+            if _MASKING.enabled():
+                # 出站脱敏（默认关）：请求体里的敏感值换稳定占位符，回包
+                # （含 tool call 参数）还原；脱敏失败 fail-closed 不发送。
+                masker = _MASKING.Masker()
+                body = masker.mask_obj(body)
+        except Exception as exc:  # noqa: BLE001（脱敏失败直接拦请求）
+            return 0, None, f"OUTBOUND_MASK_FAILED: {type(exc).__name__}: {exc}"
+        url = (self._anthropic_endpoint() if self.mode == "anthropic"
+               else self.endpoint)
+        if self.mode == "anthropic":
+            headers = {"Content-Type": "application/json",
+                       "Accept": "application/json",
+                       "anthropic-version": "2023-06-01",
+                       **self.headers}
+            key = self._api_key()
+            if key:
+                headers.setdefault("x-api-key", key)
+        else:
+            headers = auth_headers(self.headers, self.api_key_env)
         status, data, error = post_json(
-            self.endpoint, body, headers=headers, timeout=timeout)
+            url, body, headers=headers, timeout=timeout)
+        if masker is not None:
+            data = masker.unmask_obj(data)
+            if error:
+                error = masker.unmask_text(error)
         if data is not None or status != 400 or self.mode != "openai":
             return status, data, error
         adjustments = _detect_adjustments(body, error)
@@ -467,7 +672,11 @@ class ApiAgent:
             return status, data, error
         retry_body = _apply_adjustments(body, adjustments)
         status2, data2, error2 = post_json(
-            self.endpoint, retry_body, headers=headers, timeout=timeout)
+            url, retry_body, headers=headers, timeout=timeout)
+        if masker is not None:
+            data2 = masker.unmask_obj(data2)
+            if error2:
+                error2 = masker.unmask_text(error2)
         if data2 is None:
             return status2, data2, error2
         model = req.model or self.model
@@ -487,6 +696,8 @@ class ApiAgent:
         可以为空（模型只发工具调用是正常形状，不是空回复）。
         """
         tool_calls: list[dict] = []
+        if self.mode == "anthropic" and not isinstance(data.get("choices"), list):
+            data = self._anthropic_to_openai(data)
         if isinstance(data.get("choices"), list):
             try:
                 message = data["choices"][0]["message"]
@@ -516,7 +727,7 @@ class ApiAgent:
                 return "", tin, tout, "", _error, []
         if not content.strip() and not tool_calls:
             return "", tin, tout, "", "EMPTY: 上游返回空内容", []
-        if self.mode == "openai":
+        if self.mode in ("openai", "anthropic"):
             sid = ""
         else:
             sid = str(data.get("session_id") or data.get("id") or "")
@@ -551,6 +762,9 @@ class ApiAgent:
         if self.mcp_enabled:
             self._mcp()
             allowed |= {t["name"] for t in self._mcp_tools}
+        if self.computer_use:
+            from agent_stack.agents import computer_use as CU
+            allowed |= set(CU.TOOL_NAMES)
         return allowed
 
     def _tool_schemas(self, tools: set[str]) -> list[dict]:
@@ -560,13 +774,16 @@ class ApiAgent:
         无工具时请求不带 tools 字段。MCP schema 缺 type 时补
         object（多数网关要求 parameters.type == "object"）。
         """
-        if self.mode != "openai" or not tools:
+        if self.mode not in ("openai", "anthropic") or not tools:
             return []
         schemas: list[dict] = []
         for name in ("read_file", "write_file", "list_dir",
                      "run_command"):
             if name in tools:
                 schemas.append(_BUILTIN_TOOL_SCHEMAS[name])
+        if self.computer_use:
+            from agent_stack.agents import computer_use as CU
+            schemas.extend(CU.SCHEMAS[name] for name in CU.TOOL_NAMES)
         for tool in self._mcp_tools:
             if tool["name"] not in tools:
                 continue
@@ -596,6 +813,14 @@ class ApiAgent:
                     "\n" + block + "\n调用 MCP 工具同样只输出一个 JSON："
                     '\n  {"tool": "mcp__<server>__<tool>", '
                     '"args": {<参数>}}\n')
+        if self.computer_use:
+            help_text += (
+                "\n桌面 GUI 工具（computer_use）：desktop_apps 列运行中的 App；"
+                "desktop_open 打开 App；desktop_ui 取带 [ref] 的 UI 树；"
+                "desktop_click 点 ref；desktop_type 往输入框写文字；"
+                "desktop_key 发组合键（enter/cmd+v/...）；desktop_texts 读窗口"
+                "文本；desktop_snapshot/desktop_diff 看工作区文件改动。"
+                "先用 desktop_ui 拿 ref 再 click/type。\n")
         return help_text
 
     def _resolve(self, req: RunRequest, raw: str) -> Path:
@@ -631,7 +856,21 @@ class ApiAgent:
             if cur.is_symlink():
                 raise ValueError(f"父目录是符号链接，拒绝写入：{cur}")
 
+    def _get_cu(self):
+        if self._cu is None:
+            from agent_stack.agents import computer_use as CU
+            if self._cu_tools is not None:
+                self._cu = self._cu_tools
+            else:
+                self._cu = CU.ComputerUseTools(backend=self._cu_backend)
+        return self._cu
+
     def _tool(self, req: RunRequest, name: str, args: dict) -> str:
+        from agent_stack.agents import computer_use as CU
+        if name in CU.TOOL_NAMES:
+            if not self.computer_use:
+                return "ERROR: computer_use 未开启（驱动配置 computer_use 需要 true）"
+            return self._get_cu().call(name, args, cwd=str(req.cwd))
         if name.startswith("mcp__"):
             if not self.mcp_enabled:
                 return "ERROR: MCP 工具未开启（驱动配置 mcp 需要 true）"
@@ -714,6 +953,15 @@ class ApiAgent:
                 command = str(args.get("command") or "").strip()
                 if not command:
                     return "ERROR: run_command 需要 command"
+                # 硬黑名单：即使审批开关关（approval=off）也拒绝极端破坏命令。
+                from agent_stack.agents import tool_approval as TA
+                hard_why = TA.hard_deny_reason("run_command",
+                                               {"command": command})
+                if hard_why:
+                    TA.audit_hard_deny("run_command", hard_why, {
+                        "topic": req.topic, "key": req.key, "role": req.role})
+                    return (f"ERROR: 命令被硬黑名单拒绝（{hard_why}）："
+                            f"{command[:80]}（审批关闭也不放行）")
                 from agent_stack.runtime import sandbox as SANDBOX
                 why = SANDBOX.refuse_reason(command)
                 if why:
@@ -779,6 +1027,41 @@ class ApiAgent:
             return f"ERROR: {type(exc).__name__}: {exc}"
         return f"ERROR: 未知工具 {name}"
 
+    # ── 会话压缩（默认关） ──────────────────────────────────
+    def _make_compressor(self, req: RunRequest, deadline: float):
+        """开关开时构造压缩器；摘要调用走同一 endpoint 的单次无工具请求。"""
+        if not SC.enabled(self.compress_opt):
+            return None
+        window = self.context_window or SC.window_from_env()
+        model = req.model or self.model
+        summary_req = (replace(req, model=self.summary_model)
+                       if self.summary_model else req)
+        holder: dict = {}
+
+        def _summarize(prompt_messages: list[dict], max_tokens: int) -> str:
+            limit = self._call_timeout(deadline)
+            if not limit:
+                raise RuntimeError("摘要超出时间预算")
+            status, data, error = self._post(
+                summary_req, prompt_messages, None, timeout=min(limit, 120),
+                max_tokens=max_tokens)
+            if data is None:
+                raise RuntimeError(f"摘要请求失败 HTTP {status}: {error}")
+            content, tin, tout, _sid, parse_error, _calls = self._parse(data)
+            comp = holder.get("compressor")
+            if comp is not None:
+                comp.add_summary_usage(tin, tout)
+            if parse_error:
+                raise RuntimeError(f"摘要响应无效：{parse_error}")
+            return content
+
+        compressor = SC.SessionCompressor(
+            endpoint=self.endpoint, model=model, window=window,
+            summarizer=_summarize,
+            summary_window=(self.summary_window or None))
+        holder["compressor"] = compressor
+        return compressor
+
     # ── 主入口 ──────────────────────────────────────────────
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
@@ -790,7 +1073,7 @@ class ApiAgent:
                       "或写 provider 引用预设"
                       "（magpie/litellm/ollama/openrouter）",
                 meta={"protocol": PROTOCOL})
-        if self.mode == "openai" and not (req.model or self.model):
+        if self.mode in ("openai", "anthropic") and not (req.model or self.model):
             # 空 model 不发请求：网关只会回一个看不懂的 400。
             # 给出拿到可选模型的路（探测面已存在，别让用户猜）。
             src = (f"provider {self.provider} 的 /models 清单"
@@ -814,6 +1097,7 @@ class ApiAgent:
         # 不让工具循环把 8 次 600 秒叠成 80 分钟。
         budget = int(req.timeout or self.timeout_s)
         deadline = started + budget
+        compressor = self._make_compressor(req, deadline)
         total_in = total_out = 0
         sid = ""
         last = ""
@@ -825,12 +1109,17 @@ class ApiAgent:
                                  elapsed=round(time.time() - started, 1),
                                  error=f"停止中：{SHUTDOWN.reason()}",
                                  conversation=messages,
-                                 meta={"protocol": PROTOCOL,
-                                       "backend": "api-default-agent"})
+                                 meta=_with_compress(
+                                     {"protocol": PROTOCOL,
+                                      "backend": "api-default-agent"},
+                                     compressor))
+            if compressor is not None:
+                messages, _cev = compressor.maybe_compress(messages)
             content, tin, tout, call_sid, parse_error = "", 0, 0, "", ""
             tool_calls: list[dict] = []
             status = 0
             cur_tokens = self.max_tokens
+            compressed_retry = False
             for _try in range(3):
                 limit = self._call_timeout(deadline)
                 if not limit:
@@ -840,11 +1129,28 @@ class ApiAgent:
                         elapsed=round(time.time() - started, 1),
                         error="默认 agent 超出时间预算",
                         conversation=messages,
-                        meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                              "tools": self.tools, "steps": step})
+                        meta=_with_compress(
+                            {"protocol": PROTOCOL,
+                             "backend": "api-default-agent",
+                             "tools": self.tools, "steps": step},
+                            compressor))
                 status, data, error = self._post(
                     req, messages, tool_schemas, timeout=limit,
                     max_tokens=cur_tokens)
+                if (data is None and compressor is not None
+                        and not compressed_retry
+                        and SC.is_context_overflow(status, error)):
+                    # 上游报上下文/请求体超长：强制卫生压缩（先修剪，再摘要）
+                    # 后同一步重试一次；压缩没改变任何消息就不空转重试。
+                    messages, cev = compressor.maybe_compress(
+                        messages, force_hygiene=True)
+                    if cev and cev.get("changed"):
+                        compressed_retry = True
+                        limit2 = self._call_timeout(deadline)
+                        if limit2:
+                            status, data, error = self._post(
+                                req, messages, tool_schemas, timeout=limit2,
+                                max_tokens=cur_tokens)
                 if data is None and _try < 2 \
                         and deadline - time.time() > 3 and (
                             status in TRANSIENT_STATUS
@@ -867,9 +1173,11 @@ class ApiAgent:
                         input_tokens=total_in, output_tokens=total_out,
                         elapsed=round(time.time() - started, 1), error=error,
                         conversation=messages,
-                        meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                              "tools": self.tools, "steps": step,
-                              "http_status": status})
+                        meta=_with_compress(
+                            {"protocol": PROTOCOL,
+                             "backend": "api-default-agent",
+                             "tools": self.tools, "steps": step,
+                             "http_status": status}, compressor))
                 (content, tin, tout, call_sid, parse_error,
                  tool_calls) = self._parse(data)
                 total_in += tin
@@ -893,8 +1201,10 @@ class ApiAgent:
                     input_tokens=total_in, output_tokens=total_out,
                     elapsed=round(time.time() - started, 1),
                     error=parse_error, conversation=messages,
-                    meta={"protocol": PROTOCOL, "backend": "api-default-agent",
-                          "tools": self.tools, "steps": step})
+                    meta=_with_compress(
+                        {"protocol": PROTOCOL,
+                         "backend": "api-default-agent",
+                         "tools": self.tools, "steps": step}, compressor))
             last = content
             if tool_calls:
                 if not tools:
@@ -909,9 +1219,11 @@ class ApiAgent:
                             elapsed=round(time.time() - started, 1),
                             error="模型返回 tool_calls 但工具未开启",
                             conversation=messages,
-                            meta={"protocol": PROTOCOL,
-                                  "backend": "api-default-agent",
-                                  "tools": self.tools, "steps": step})
+                            meta=_with_compress(
+                                {"protocol": PROTOCOL,
+                                 "backend": "api-default-agent",
+                                 "tools": self.tools, "steps": step},
+                                compressor))
                 else:
                     # 原生工具调用：assistant 消息原样带 tool_calls
                     # 回填，结果逐条 role=tool 按 id 配对。未开启/
@@ -960,16 +1272,17 @@ class ApiAgent:
                 output_tokens=total_out,
                 elapsed=round(time.time() - started, 1),
                 conversation=messages,
-                meta={**self._meta(step),
-                      "negotiated_params": sorted(self._negotiated(
-                          req.model or self.model))})
+                meta=_with_compress(
+                    {**self._meta(step),
+                     "negotiated_params": sorted(self._negotiated(
+                         req.model or self.model))}, compressor))
         return RunResult(
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,
             elapsed=round(time.time() - started, 1),
             error=f"工具循环超过 max_steps={self.max_steps}",
             conversation=messages,
-            meta=self._meta(steps))
+            meta=_with_compress(self._meta(steps), compressor))
 
     def _meta(self, steps: int) -> dict:
         meta = {"protocol": PROTOCOL, "backend": "api-default-agent",
@@ -977,6 +1290,13 @@ class ApiAgent:
         if self._approval_log:
             meta["tool_approvals"] = list(self._approval_log)
         return meta
+
+
+def _with_compress(meta: dict, compressor) -> dict:
+    """压缩默认关时 meta 保持原样（不新增键）；开时附统计。"""
+    if compressor is not None:
+        meta["session_compress"] = compressor.stats()
+    return meta
 
 
 __all__ = ["ApiAgent", "PROTOCOL"]

@@ -143,11 +143,16 @@ def test_orca_success(tmp: Path) -> None:
           str(worker))
     task = next(c for c in calls if "task-create" in c)
     check("spec 是提示词全文", "细节略" in " ".join(task), str(task))
+    check("task-create 带 --run（真机 1.4.321 归属显式）",
+          "--run" in task and "run_1" in task, str(task))
+    check("worker-start 带 --run",
+          "--run" in worker and "run_1" in worker, str(worker))
 
 
 def test_orca_failed_outcome(tmp: Path) -> None:
     cmd, _ = _fake_orca(tmp, "failed")
-    drv = OrcaDriver("orca-ext", {"command": cmd, "poll_s": 0.05})
+    drv = OrcaDriver("orca-ext", {"command": cmd, "poll_s": 0.05,
+                                  "agent": "codex"})
     result = drv.run(_req(tmp))
     check("outcome=failed rc!=0", result.rc != 0 and not result.ok)
     check("failed 原因带 body", "no repo access" in result.error,
@@ -156,12 +161,13 @@ def test_orca_failed_outcome(tmp: Path) -> None:
 
 def test_orca_missing_and_down(tmp: Path) -> None:
     drv = OrcaDriver("orca-ext",
-                     {"command": str(tmp / "no-such-orca-binary")})
+                     {"command": str(tmp / "no-such-orca-binary"),
+                      "agent": "codex"})
     result = drv.run(_req(tmp))
     check("Orca 缺失明确失败", result.rc != 0 and "不存在" in result.error,
           result.error)
     cmd, _ = _fake_orca(tmp, "status_fail")
-    drv = OrcaDriver("orca-ext", {"command": cmd})
+    drv = OrcaDriver("orca-ext", {"command": cmd, "agent": "codex"})
     result = drv.run(_req(tmp))
     check("Orca 未运行明确失败不派活",
           result.rc != 0 and "未派发" in result.error, result.error)
@@ -170,7 +176,8 @@ def test_orca_missing_and_down(tmp: Path) -> None:
 def test_orca_timeout(tmp: Path) -> None:
     cmd, _ = _fake_orca(tmp, "never")
     drv = OrcaDriver("orca-ext", {"command": cmd, "poll_s": 0.05,
-                                  "command_timeout_s": 5})
+                                  "command_timeout_s": 5,
+                                  "agent": "codex"})
     started = time.time()
     result = drv.run(_req(tmp, timeout=1))
     elapsed = time.time() - started
@@ -178,6 +185,59 @@ def test_orca_timeout(tmp: Path) -> None:
     check("超时带 dispatch id 供恢复", "disp_1" in result.error, result.error)
     check("超时不等于 worker 失败", "不等于" in result.error, result.error)
     check("按超时等待", 0.8 <= elapsed <= 6.0, str(elapsed))
+
+
+def test_orca_real_drift_fixes(tmp: Path) -> None:
+    """真机 1.4.321 联调发现的差异：agent 必需 / pretty JSON / runtime 判活 /
+    dispatch=null / ORCA_TERMINAL_HANDLE 注入。"""
+    from agent_stack.agents.drivers.orca import (
+        OrcaQueryError, _norm_dispatch, _parse_json_payload,
+        _status_unavailable_reason)
+
+    cmd, state = _fake_orca(tmp, "success")
+    drv = OrcaDriver("orca-ext", {"command": cmd})
+    result = drv.run(_req(tmp))
+    check("缺 agent 且无 terminal → fail-fast 不调 Orca",
+          result.rc != 0 and "--agent" in result.error
+          and not state.exists(), result.error)
+
+    pretty = json.dumps({"ok": True, "result": {
+        "tasks": [{"id": "task_1", "status": "ready", "title": "t"}]}},
+        indent=2)
+    data, err = _parse_json_payload(pretty)
+    check("多行 pretty JSON 可解析",
+          err == "" and data and data["ok"] is True, f"{data} {err}")
+    data2, _ = _parse_json_payload("hint line\n" + pretty)
+    check("提示行 + pretty JSON 可解析",
+          data2 and data2.get("result", {}).get("tasks"), str(data2))
+    check("runtime reachable=false → 不可用原因",
+          "unreachable" in _status_unavailable_reason(
+              {"runtime": {"state": "not_running", "reachable": False}}))
+    check("runtime ready → 可用",
+          _status_unavailable_reason(
+              {"runtime": {"state": "ready", "reachable": True}}) == "")
+    check("老/假形状无 runtime 字段 → 不误判",
+          _status_unavailable_reason({"running": True}) == "")
+    try:
+        _norm_dispatch({"dispatch": None}, task_id="task_1")
+        raise AssertionError("dispatch=null 应报错")
+    except OrcaQueryError as exc:
+        check("dispatch=null 明确报未派发", "尚未派发" in str(exc), str(exc))
+
+    # ORCA_TERMINAL_HANDLE 注入到子进程（coordinator 身份）。
+    probe = tmp / "env_orca.py"
+    probe.write_text(
+        "import json, os, sys\n"
+        "print(json.dumps({'ok': True, 'result': {"
+        "'handle': os.environ.get('ORCA_TERMINAL_HANDLE', '')}}))\n",
+        encoding="utf-8")
+    drv2 = OrcaDriver("orca-ext", {
+        "command": [sys.executable, str(probe)],
+        "terminal_handle": "term_coord_1"})
+    rc, payload, err2 = drv2._call(["status", "--json"], tmp, 5)
+    check("coordinator 终端身份经 env 传入",
+          rc == 0 and payload.get("handle") == "term_coord_1",
+          f"{rc} {payload} {err2}")
 
 
 def test_orca_command_resolution() -> None:

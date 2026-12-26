@@ -50,6 +50,7 @@ from agent_stack.ports.obslog import redact as _redact
 
 from ... import config
 from ...core import filecache
+from . import failure as _FAILURE
 from . import usage
 
 # 租约 = **心跳式**，不是"最长 20 分钟"。
@@ -343,31 +344,71 @@ def _paid(e: dict) -> bool:
     return m not in paid_allow()
 
 
-def _dead(e: dict) -> bool:
+def _supply_external() -> bool:
+    """当前模型供给是否由外部网关（Magpie）负责。
+
+    外部供给模式下：本地 probe 快照、本地冷却/失败计数都是**平行判据**，
+    与 Magpie 基于真实响应的 Rest 打架（429 被三层放大）——所以关掉它们，
+    只保留我方选模与预算。配置写坏/探活不过 → False（走本地保底）。
+    """
+    try:
+        from . import magpie as _MAGPIE
+        return bool(_MAGPIE.active())
+    except Exception:  # noqa: BLE001  # noqa: swallow（能力配置读不到 = 本地保底）
+        return False
+
+
+def is_role_routed(model: str) -> bool:
+    """是不是外部网关的跨模型路由伪模型（`auto:*` / 排序表 `role_routed`）。
+
+    用户口径（2026-12-26）：上层模型选取归我方，请求必须带明确模型 id，
+    绝不把 `auto:*` 交给 Magpie 的 group rules / intent classifier 替我们
+    跨模型选——那会破坏难度上限、跨家族盲审与预算可控。
+    """
+    m = str(model or "")
+    if not m:
+        return False
+    if re.search(r"(?:^|/)auto:[A-Za-z]", m):
+        return True
+    try:
+        return any(e.get("model") == m and e.get("role_routed")
+                   for e in entries())
+    except Exception:  # noqa: BLE001  # noqa: swallow（排序表读不到 = 按名字模式判）
+        return False
+
+
+def _dead(e: dict, *, external_supply: bool = False) -> bool:
     """这条是不是"重试也不会好"。缺字段时按可用处理（乐观，由冷却兜底）。
 
     优先看**探活快照**（`probe.state_of`）：那是"现在"的结论，
     而表里的 `alive`/`state` 是上次跑 probe 脚本时的快照，可能已经放了好几天。
     快照没有或过期了才退回表——乐观，由运行时冷却兜底。
+
+    `external_supply=True`（Magpie 供给）：请求走 Magpie 的密钥与账号池，
+    原 provider 的凭据和本地 probe 快照都不再是这条候选的死因——跳过它们，
+    只保留排序表自己的 alive/state 快照。
     """
-    # **先判凭据，再判探活**：探活快照说"上游模型可用"只代表模型存在，
-    # 不代表我们有 key。2026-11-02 实测：排名表链头是 nvidia 的 47 分
-    # 模型，但 NVAPI_KEY 未配置；直连补全会先撞 401，而 401 不在
-    # DOWN_CODES 里，complete() 会 break——一次都不换模型就整轮失败。
-    # 这个判断必须排在 probe 之前，否则 probe 里一条 state=ok 就会让
-    # 无凭据的条目重新进入候选。
-    #
-    # 判的是 `endpoint` 而不是 provider 本身：2026-11-02 起注册表声明
-    # `egress: gateway`，nvidia/nous/amd 的请求都改发本地网关，网关有
-    # GATEWAY_KEY，这些模型仍然可用。只有**整条链路都没凭据**才算死。
-    from . import providers as _prov
-    p = _prov.resolve(str(e.get("model") or ""),
-                      str(e.get("provider") or ""))
-    ep = p.endpoint
-    if ep.needs_key and not ep.key:
-        return True
+    if not external_supply:
+        # **先判凭据，再判探活**：探活快照说"上游模型可用"只代表模型存在，
+        # 不代表我们有 key。2026-11-02 实测：排名表链头是 nvidia 的 47 分
+        # 模型，但 NVAPI_KEY 未配置；直连补全会先撞 401，而 401 不在
+        # DOWN_CODES 里，complete() 会 break——一次都不换模型就整轮失败。
+        # 这个判断必须排在 probe 之前，否则 probe 里一条 state=ok 就会让
+        # 无凭据的条目重新进入候选。
+        #
+        # 判的是 `endpoint` 而不是 provider 本身：2026-11-02 起注册表声明
+        # `egress: gateway`，nvidia/nous/amd 的请求都改发本地网关，网关有
+        # GATEWAY_KEY，这些模型仍然可用。只有**整条链路都没凭据**才算死。
+        from . import providers as _prov
+        p = _prov.resolve(str(e.get("model") or ""),
+                          str(e.get("provider") or ""))
+        ep = p.endpoint
+        if ep.needs_key and not ep.key:
+            return True
     from . import probe
-    st = probe.state_of(str(e.get("model") or ""), str(e.get("provider") or ""))
+    st = ("" if external_supply else
+          probe.state_of(str(e.get("model") or ""),
+                         str(e.get("provider") or "")))
     if st:
         return st in DEAD_STATES
     if bool(e.get("alive", True)):
@@ -416,10 +457,11 @@ def _dead_view():
     # 所以签名必须带时间桶：否则长跑进程会一直拿 30 分钟前的快照当"现在"。
     ttl = float(probe.DEFAULT_TTL or 0)
     bucket = int(time.time() // ttl) if ttl > 0 else 0
+    external = _supply_external()
     sig = (filecache.signature(_rank_path()),
            providers._config_sig(),
            filecache.signature(probe.STORE.path(probe.SNAPSHOT)),
-           bucket)
+           bucket, external)
     if _dead_memo_sig != sig:
         _dead_memo, _dead_memo_sig = {}, sig
     memo = _dead_memo
@@ -428,7 +470,7 @@ def _dead_view():
         ck = (str(e.get("model") or ""), str(e.get("provider") or ""))
         hit = memo.get(ck)
         if hit is None:
-            hit = memo[ck] = _dead(e)
+            hit = memo[ck] = _dead(e, external_supply=external)
         return hit
 
     return is_dead
@@ -797,12 +839,10 @@ def _by_pool_group(rows: list[dict], cap: float | None) -> list[dict]:
     """
     if cap is None or not rows:
         return rows
-    # role_routed（magpie 主供伪模型）恒在池内：它的 score 是置顶分，
-    # 不是"超过能力档所以要被筛掉"的能力分——见 `_eligible` 同名注释。
-    inpool = [r for r in rows
-              if r.get("role_routed") or float(r.get("score") or 0) <= cap]
-    rest = [r for r in rows
-            if not r.get("role_routed") and float(r.get("score") or 0) > cap]
+    # 2026-12-26：`role_routed` 伪模型不再豁免难度上限——选模权在我方，
+    # 它们根本不该进入候选（`_eligible` 直接排除）。这里只按真实能力分档。
+    inpool = [r for r in rows if float(r.get("score") or 0) <= cap]
+    rest = [r for r in rows if float(r.get("score") or 0) > cap]
     if not inpool:
         return rows
 
@@ -1319,12 +1359,12 @@ def _eligible(e: dict, cap: float | None, exclude_family: str,
              .get("free_only")) and _paid(e)
             and not _provider_allows_paid(e)):
         return False                      # 付费模型不进候选（见 free_only 的说明）
-    # **role_routed 豁免难度上限**（2026-11-06，magpie 主供）：路由型选择器
-    # 的 score 是"置顶分"不是能力分——它的能力就是底层模型的能力，选谁由
-    # magpie 按任务自己定，light/normal/heavy 档位对它没有意义。真实模型
-    # 照常受上限约束（写一个文件不该惊动 49 分档，那条契约不变）。
-    if (cap is not None and not e.get("role_routed")
-            and float(e.get("score") or 0) > cap):
+    # 2026-12-26：跨模型路由伪模型（`role_routed`）不再进候选。用户口径是
+    # "上层模型选取和调整归我方"，把选模交给外部网关的 auto:* 会绕过难度
+    # 上限、跨家族盲审和预算控制。默认路径绝不选中，出口也拒绝（gateway）。
+    if e.get("role_routed"):
+        return False
+    if cap is not None and float(e.get("score") or 0) > cap:
         return False
     if exclude_family and (str(e.get("family") or "").casefold()
                            in _family_set(exclude_family)):
@@ -1619,7 +1659,14 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
     并被 status/doctor 面读出。model/provider 是标识不是载荷，
     原样做键（脱敏会破坏兄弟键匹配）；`report_failure` 的入口
     脱敏保留作纵深，重复脱敏幂等。
+
+    **外部供给模式（Magpie 在线）不写本地冷却**（2026-12-26）：Magpie 按
+    真实响应分类并维护 Rest（为什么休息、何时再试），本地再记一遍冷却等于
+    两套判据互相放大（429 被三层放大）。证据看 `/api/providers` 与
+    `/v1/magpie/route`；Magpie 探活失败回退直连时这里自动恢复本地保底。
     """
+    if _supply_external():
+        return 0
     stored_reason = _redact(str(reason or ""))[:200]
     k = key_of(model, provider or "gateway")
     keys = [k] + [x for x in _sibling_keys(model) if x != k]
@@ -1638,15 +1685,21 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
             keys = list(dict.fromkeys(keys))
     except Exception:  # noqa: BLE001  # noqa: swallow（scope 查不到=按单模型冷却）
         pass
+    ev = _FAILURE.classify(reason or "")
+    if ev.kind == _FAILURE.CONTEXT_OVERFLOW:
+        # 上下文/请求体超长是调用方该压缩或裁剪输入，不是模型故障：不冷却。
+        return 0
+    is_rate = ev.kind == _FAILURE.RATE_LIMITED or "429" in str(reason or "")
     m_cool = re.search(r"cool=(\d+)", str(reason or ""))
     cool = 0
     if m_cool:
         cool = min(max(int(m_cool.group(1)), 2), 3600)
+    elif ev.retry_after_s:
+        # 上游自己给的恢复时间：Retry-After / "resets in ~6 min" /
+        # "try again in 30 seconds"。有精确值就不走猜测阶梯。
+        cool = min(max(int(ev.retry_after_s), 2), 3600)
     else:
-        # llmhub/hermes 的限流回执不写 cool=N，而是
-        # "its usage limit resets in ~6 min"。原来这里落到 45 秒阶梯：
-        # 45 秒后同一个模型又被选中，再撞一次，白白烧掉 6 分钟里的每一轮。
-        # 上游已经明确说了等多久，就按它说的冻——与 Retry-After 同一口径。
+        # 兜底兼容旧的 resets-in 解析（_FAILURE 没覆盖到的写法）。
         m_reset = re.search(
             r"resets?\s+in\s+~?\s*(\d+)\s*(min|minute|minutes|s|sec|secs|seconds)",
             str(reason or ""), re.I)
@@ -1668,18 +1721,29 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
             # 用供给层学到的**实际安全间距**（429 前的间隔分位），不再
             # 一刀切"至少 180 秒"——那会把只限 1 次/秒的家冻住 3 分钟，
             # 利用率白白掉一半。有 `cool=N` 就用精确值（Retry-After/计划窗）。
-            if "429" in str(reason or "") and not cool:
-                try:
-                    from agent_stack.gateways.model import supply as _SUP
-                    sp = float(_SUP.spacing_s(model) or 0)
-                except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
-                    sp = 0.0
-                w = int(max(15, min(120, sp * 1.25))) if sp else 45
-                # jitter ±20%（业界标配：指数退避+jitter，Portkey/AI Advances
-                # 2026）：多 topic 撞同一上游时若冷却宽度全等，会同一秒一起
-                # 到期重试——惊群把刚恢复的上游再打挂。
-                if _jitter_on():
-                    w = int(w * (0.8 + random.random() * 0.4))
+            #
+            # 2026-12-26：限流**不再累加 `fails`**（连续失败计数只留给真
+            # 故障）。此前 3 次 429 就把亲和标记成"连续失败≥3"、下一次直接
+            # 换模型——这正是"一个临时 429 就把整家关掉"的来源。限流次数
+            # 单独记在 `rate_fails` 里，只用于 RPD 耗尽升级判断。
+            if is_rate:
+                if cool:
+                    # 上游/计划层明确给了恢复时间（Retry-After、resets in、cool=N）：
+                    # 精确优先、不抖，不能被自适应间距覆盖。
+                    w = cool
+                else:
+                    try:
+                        from agent_stack.gateways.model import supply as _SUP
+                        sp = float(_SUP.spacing_s(model) or 0)
+                    except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
+                        sp = 0.0
+                    w = int(max(15, min(120, sp * 1.25))) if sp else 45
+                    # jitter ±20%（业界标配：指数退避+jitter，Portkey/AI Advances
+                    # 2026）：多 topic 撞同一上游时若冷却宽度全等，会同一秒一起
+                    # 到期重试——惊群把刚恢复的上游再打挂。
+                    if _jitter_on():
+                        w = int(w * (0.8 + random.random() * 0.4))
+                rn = int(rec.get("rate_fails") or 0) + 1
                 # RPD 感知（2026-11-12）：rateplan 声明了 rpd 的家（OpenRouter
                 # 免费层 50/天、Groq 1000/天），分钟级 429 冷却只会反复撞墙
                 # 直到当日重置——冷却拉长到重置点（精确值不抖，封顶 24h）。
@@ -1688,11 +1752,12 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 try:
                     from . import rateplan as _RP
                     _rc = _RP.rpd_cooldown_seconds(model, provider or "gateway")
-                    if _rc and n >= 3:
+                    if _rc and rn >= 3:
                         w = max(w, min(_rc, 86400))
                 except Exception:  # noqa: BLE001  # noqa: swallow（计划层读不到：按原宽度冷却）
                     pass
-                rec.update({"fails": n, "cooldown_until": now + w,
+                rec.update({"fails": int(rec.get("fails") or 0),
+                            "rate_fails": rn, "cooldown_until": now + w,
                             "last_fail": stored_reason, "last_at": now})
                 ents[kk] = rec
                 if kk == k:
@@ -1710,6 +1775,12 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 # 实测 48h 37 次 404 全是固定浪费（openai/gpt-5.6-luna 一家
                 # 9 次）。宽度盖过通用 12 连败隔离的启动成本。
                 w = max(w, 14400)
+            # **真无响应的升级**（2026-12-26）：连续 3 次失败且最近一次是
+            # 超时/无首 token，从 5 分钟起翻倍，封顶 1 小时。之前超时混在
+            # 通用阶梯里要等到第 12 次（约 7 分钟一轮）才长隔离——"真没
+            # 响应也不会关"由此而来。一次超时仍只按普通短冷却，不误杀偶发慢。
+            if ev.kind == _FAILURE.UNRESPONSIVE and n >= 3:
+                w = max(w, min(3600, 300 * (n - 2)))
             # **坏回答的持久隔离**：429 是"忙"，等几十秒就好；但一个模型
             # 连续 6 次返回音频标签 / 空正文 / 无法解析的 JSON，就不是抖动，
             # 而是这条上游路径真的给不出东西。7 分钟阶梯会让它每 7 分钟
@@ -1722,7 +1793,8 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 # 不管是 502/超时/连接错误，这条候选都已经不值得每 7 分钟
                 # 再试一次。成功一次 n 清零，自动回归。
                 w = max(w, min(6 * 3600, 600 * (n - 11)))
-            rec.update({"fails": n, "cooldown_until": now + w,
+            rec.update({"fails": n, "rate_fails": 0,
+                        "cooldown_until": now + w,
                         "last_fail": stored_reason,
                         "last_at": now})
             ents[kk] = rec
@@ -1746,8 +1818,10 @@ def ok(model: str, provider: str = "") -> None:
         touched = False
         for kk in [k] + [x for x in _sibling_keys(model) if x != k]:
             rec = ents.get(kk) or {}
-            if rec.get("fails") or rec.get("cooldown_until"):
+            if (rec.get("fails") or rec.get("rate_fails")
+                    or rec.get("cooldown_until")):
                 rec["fails"] = 0
+                rec["rate_fails"] = 0
                 rec["cooldown_until"] = 0
                 ents[kk] = rec
                 touched = True

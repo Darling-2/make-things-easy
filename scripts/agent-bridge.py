@@ -71,6 +71,7 @@ sys.path.insert(0, str(AUTONOMOUS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import liveness as LIVE  # noqa: E402  进程/会话死活判定（不用秒表猜）
 
+_COMM_ERROR: Exception | None = None
 try:
     from agent_communication import (  # noqa: E402
         Message,
@@ -80,8 +81,28 @@ try:
         send_message,
     )
 except Exception as exc:  # noqa: BLE001
-    print(f"✗ 无法导入 agent_communication: {exc}", file=sys.stderr)
-    sys.exit(1)
+    # 不在 import 期 sys.exit：纯逻辑（会话命名/命令拼装/stream-json 解析/锁）
+    # 不依赖外部 Hermes 运行时，测试可直接 import；真正跑 main() 时仍 fail-fast。
+    _COMM_ERROR = exc
+
+    def _comm_missing(*_args, **_kwargs):
+        raise RuntimeError(f"agent_communication 不可用：{_COMM_ERROR}")
+
+    class Message:  # type: ignore[no-redef]
+        """最小兜底数据类：只让纯逻辑测试可构造，不替代外部真实消息类。"""
+
+        def __init__(self, sender: str = "", recipient: str = "",
+                     content: str = "", type: str = "",
+                     priority: str = "normal", **extra) -> None:
+            self.sender = sender
+            self.recipient = recipient
+            self.content = content
+            self.type = type
+            self.priority = priority
+            for key, value in extra.items():
+                setattr(self, key, value)
+
+    list_agents = mark_read = receive_messages = send_message = _comm_missing
 
 HERMES = os.environ.get("HERMES_BIN", str(_paths_home() / ".local" / "bin" / "hermes"))
 STACK = Path(__file__).resolve().parent.parent
@@ -1252,6 +1273,9 @@ def maybe_gc() -> None:
 
 
 def main() -> int:
+    if _COMM_ERROR is not None:
+        print(f"✗ 无法导入 agent_communication: {_COMM_ERROR}", file=sys.stderr)
+        return 1
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max", type=int, default=5, help="一轮最多处理几条")

@@ -48,20 +48,8 @@ EXTERNAL_DEPS = {
                                 "外部 Hermes 运行时的消息库"),
     "test-bus.py": ("~/.hermes/autonomous/agent_communication.py",
                     "外部 Hermes 运行时的消息库"),
-    "test-context.py": ("~/.hermes/autonomous/agent_communication.py",
-                        "外部 Hermes 运行时的消息库"),
-    "test-session.py": ("~/.hermes/autonomous/agent_communication.py",
-                        "外部 Hermes 运行时的消息库"),
-    "test-zero-means-unlimited.py": ("~/.hermes/autonomous/agent_communication.py",
-                                     "外部 Hermes 运行时的消息库"),
-    "test-acceptance.py": ("~/.hermes/autonomous/agent_communication.py",
-                           "外部 Hermes 运行时的消息库"),
     "test-core.py": ("~/.hermes/autonomous/agent_communication.py",
                      "外部 Hermes 运行时的消息库"),
-    "test-modules.py": ("~/.hermes/autonomous/agent_communication.py",
-                        "外部 Hermes 运行时的消息库"),
-    "test-wiring.py": ("~/.hermes/autonomous/agent_communication.py",
-                       "外部 Hermes 运行时的消息库（agent-bridge 装载）"),
     "test-limits-knobs-real.py": (
         "~/.hermes/autonomous/agent_communication.py",
         "外部 Hermes 运行时的消息库（agent-bridge 装载）"),
@@ -93,6 +81,10 @@ PORTABLE_TESTS = {
     "test-layering.py": "分层规则检查；/bin/echo 只是断言文本",
     "test-progress-gates.py": "进度闸检查；fcntl.flock 只是断言文本",
     "test-gen-match_rule.py": "规则匹配检查；systemctl 只是断言文本",
+    # 非 Linux 走 fail-closed 分支；假 HTTP/驱动契约可移植（2026-12-26 macOS 实测通过）。
+    "test_agent_shell.py": "无 bwrap 平台走拒绝执行分支，假 HTTP/驱动测试可移植",
+    "test_agent_drivers.py": "bwrap 只出现在断言文案，假驱动/配置测试可移植",
+    "test_orca_bridge.py": "bwrap 只在注释/文案里；假 Orca CLI 契约测试可移植",
 }
 
 

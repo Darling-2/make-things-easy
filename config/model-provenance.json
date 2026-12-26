@@ -1,11 +1,11 @@
 {
   "schema": "model_provenance_v1",
-  "generated_at": "2026-12-18T06:10:01.225993+00:00",
+  "generated_at": "2026-12-26T12:39:29.909102+00:00",
   "generator": "scripts/model-provenance.py",
   "files": {
     "model-rank.json": {
-      "sha256": "71eaae59e951b9dfebf4a0c0d7958f98a7418c8d963f675724629c7a9e94554e",
-      "bytes": 596620
+      "sha256": "eedac6c959d182154bcc4757249339105699ba7d53380cb3ccedac9e3b005027",
+      "bytes": 595293
     },
     "model-rank-kind.json": {
       "sha256": "de59cb810b185629b06aec5fdd1a8f5bb77febc031eeaf2de3124abc8b578cc6",

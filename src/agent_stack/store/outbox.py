@@ -14,6 +14,15 @@ from agent_stack.contracts import serde as SERDE
 from agent_stack.store.topic import (
     CorruptStoreError, TopicStore, now, parse_ts)
 
+
+def _file_sha256(path: Path | str) -> str:
+    """文件 sha256（兼容 Python 3.10：3.11+ 才有 hashlib.file_digest）。"""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 #: 批准有效期默认值（天）。批准是"当时看过这份内容"的授权，不是
 #: 永久通行证：过期未执行必须重新审批。可用构造参数
 #: ``approval_ttl_days`` 或环境变量覆盖；非正值 fail-closed 拒绝，
@@ -156,8 +165,7 @@ class Outbox:
                 raise ValueError("outbox 不接受凭据")
             if not resolved.is_file():
                 continue
-            with resolved.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = _file_sha256(resolved)
             manifest.append({"path": name, "sha256": digest})
         token = hashlib.sha256((topic + reason + repr(manifest)).encode()).hexdigest()[:16]
         row = {"id": token, "topic": topic, "reason": reason,
@@ -577,8 +585,7 @@ class Outbox:
                     p = (root / str(entry["path"])).resolve()
                     if not p.is_relative_to(root) or not p.is_file():
                         raise ValueError("产物越界或丢失，请重新生成审批包")
-                    with p.open("rb") as stream:
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    digest = _file_sha256(p)
                     if digest != entry["sha256"]:
                         raise ValueError("产物已改变，旧审批包不能放行")
             row.update(state="approved" if approved else "rejected",

@@ -178,7 +178,8 @@ with tempfile.TemporaryDirectory() as td:
                         {"FAKE_ORCA_STATE": str(state),
                          "AGENT_STACK_DECISION_GATE": "on"}):
             driver = OrcaDriver("orca", {
-                "command": [sys.executable, str(fake)], "poll_s": 0.05})
+                "command": [sys.executable, str(fake)], "poll_s": 0.05,
+                "agent": "codex"})
             check("driver 读开关", driver.decision_gate)
             res = driver.run(req)
             check("sink 未安装仍完成 worker", res.rc == 0, res.error)
@@ -192,7 +193,8 @@ with tempfile.TemporaryDirectory() as td:
             check("安装 sink", DG.install_orca_gate_sink())
             state.write_text('{"checks": 0}', encoding="utf-8")
             driver2 = OrcaDriver("orca", {
-                "command": [sys.executable, str(fake)], "poll_s": 0.05})
+                "command": [sys.executable, str(fake)], "poll_s": 0.05,
+                "agent": "codex"})
             res2 = driver2.run(req)
             check("建 gate 后 worker 仍完成", res2.rc == 0, res2.error)
             notices2 = res2.meta.get("notices") or []
@@ -216,7 +218,7 @@ with tempfile.TemporaryDirectory() as td:
             state.write_text('{"checks": 0}', encoding="utf-8")
             driver3 = OrcaDriver("orca", {
                 "command": [sys.executable, str(fake)], "poll_s": 0.05,
-                "decision_gate": False})
+                "agent": "codex", "decision_gate": False})
             res3 = driver3.run(req)
             notices3 = res3.meta.get("notices") or []
             check("关时 notice 无 gate 字段",

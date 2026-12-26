@@ -81,7 +81,7 @@ python3 scripts/arch-map.py --check
 |---|---|---|
 | `LINUX_ONLY` | 源码里出现 `/proc`、`bwrap`、`systemctl`、`/bin/sh` 等 Linux 接口，且当前不是 Linux | 沙箱、systemd、热区探针 |
 | `POSIX_MODULE_MISSING` | 运行期报 `No module named 'fcntl'` 一类 POSIX 标准库缺失（测试本身没写死 Linux 符号，但它 import 的脚本用了） | 数据层脚本在 Windows 上被间接拉起 |
-| `EXTERNAL_DEPS` | 依赖仓库外运行时文件 `~/.hermes/autonomous/agent_communication.py`，且该文件不存在 | `test-bus` / `test-session` / `test-acceptance` |
+| `EXTERNAL_DEPS` | 依赖仓库外运行时文件 `~/.hermes/autonomous/agent_communication.py`，且该文件不存在（bridge 纯逻辑已可在缺外部库时导入，相关测试不再依赖） | `test-bus` / `test-core` / `test-delivery-wiring` |
 | `PLATFORM_SKIP` | 夹具本身就是 POSIX 命令（test/grep/sleep）或跑 git worktree 合并链路，非 Linux 无法用同一套验收命令复现 | `test_react_baseline` / `test_eval_paper` / `test_depth3_bench` |
 
 这些文件在 Linux / Pi 上会照常执行；跳过只在"当前平台跑不动"时发生，

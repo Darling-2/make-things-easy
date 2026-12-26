@@ -44,18 +44,18 @@ LAYER_DESC = {
     "runtime": "沙箱、特权、容量、会话存活。",
     "gateways": "系统模块的对外通道：模型供应商网关 / agent 间通信网关 / 外部 Hermes 接入。",
     "agents": "角色实现。一个角色一个文件，不知道流程。",
-    "flow": "编排。只认 Reviewable / Workstream，不写角色分支。",
+    "flow": "编排。Quad 唯一引擎：Unit 递归拆解、C1/C2/E1/C3/C4/F1 闸门与交付收口；角色以数据字段描述，不写 if role 分支。",
     "apps": "看板与活动流水（只读）。",
 }
 #: **真正的项目 agent**（可被规划者派成一个部分、有独立会话/写集/审查环）。
 #: handoff 是程序机制，scribe 已并入 assembler 的汇编/交付报告职责，
 #: manager 是系统体检/提议角色——三者都不在这个名册里。
 ROLE_FILE = {
-    "explorer": "发现值得做的事，产出带证据的 Finding",
-    "planner": "按「部分」分解，指定每个部分由谁做",
-    "executor": "在项目工作区里改文件，交出可验证的产物",
+    "explorer": "带着未知点探索，产出证据与 unknowns",
+    "planner": "按可独立交付的子目标拆解（C1 微观 / C4 宏规划），指定执行者与验收",
+    "executor": "在项目级隔离工作区改文件并跑验收命令，交出可验证产物",
     "checker": "批判性审查：C1/C2/E1/C3/C4 各阶段检查 + 根节点 F1 终审，缺陷必须带位置与最小修复",
-    "assembler": "拼接各部分、跑集成测试、写交付报告",
+    "assembler": "收拢子 Unit 交付、拼接产物、跑集成测试、写交付报告",
     "manager": "管流程/设备/架构，只提议不立项",
 }
 #: 系统机制（不是 agent）：控制台单独展示，不画进项目拓扑。
@@ -63,6 +63,63 @@ SERVICE_FILE = {
     "handoff": "上下文超限时总结并派生接手的会话（程序机制）",
     "scribe": "历史记录者职责，已并入 assembler（保留档案，不再派活）",
 }
+#: 壳/驱动支持的后端类型目录（`agents/drivers/__init__.py::build_named` +
+#: `agents/shell.py::resolve` 接受的 kind）。执行者页用它回答
+#: "除了 CLI，还能接什么 agent"——不是宣传，是当前代码真能构建的种类。
+#: `console` 单测会逐项调 `DRIVERS.build_named` 锁死"目录 == 代码支持"，
+#: 两边漂移（加了驱动没进目录 / 目录里写了不支持的 kind）都会炸。
+DRIVER_KINDS = [
+    {"kind": "cli", "aliases": ["hermes", "command"],
+     "label": "本机 CLI agent", "label_en": "Local CLI agent",
+     "desc": "壳内本机 CLI：按 manifest 的 argv 模板启动（claude / codex / …），或默认 Hermes；模型、账号、MCP、工具权限都归该 CLI 自己管。",
+     "desc_en": "Local CLI inside the shell: launched via the manifest argv template (claude / codex / …) or the default Hermes; model, account, MCP and tool permissions stay with that CLI.",
+     "needs": "command 或 config/agents.d manifest（内置清单 10 个名称）",
+     "needs_en": "command, or a config/agents.d manifest (10 built-in names)"},
+    {"kind": "http", "aliases": [],
+     "label": "HTTP agent", "label_en": "HTTP agent",
+     "desc": "任意 HTTP agent 端点：envelope（本系统信封）或 openai 兼容协议；请求/响应写进转录与产物。",
+     "desc_en": "Any HTTP agent endpoint: envelope protocol or OpenAI-compatible; requests and responses go into transcripts and artifacts.",
+     "needs": "endpoint（mode=envelope|openai）",
+     "needs_en": "endpoint (mode=envelope|openai)"},
+    {"kind": "api", "aliases": [],
+     "label": "默认 agent · 模型 API", "label_en": "Default agent · model API",
+     "desc": "只有模型 API 时的默认 agent：系统把角色提示词交给它调 OpenAI 兼容端点；工具能力是显式开关（tools=none|files|full，默认 none），run_command 经沙箱包装。",
+     "desc_en": "Default agent when only a model API exists: the system hands it the role prompt and calls an OpenAI-compatible endpoint; tooling is an explicit switch (tools=none|files|full, default none) and run_command is sandbox-wrapped.",
+     "needs": "endpoint + api_key_env（要点：密钥只在环境变量，配置里只写变量名）",
+     "needs_en": "endpoint + api_key_env (the key lives in the env; config names the variable only)"},
+    {"kind": "mailbox", "aliases": [],
+     "label": "文件信箱（外部 worker）", "label_en": "File mailbox (external worker)",
+     "desc": "系统外 agent 来取任务、写结果的目录协议：任务写成文件，外部 worker 写回结果；是否有人在听无法廉价验证，页面上如实标「未验证」。",
+     "desc_en": "Directory protocol for out-of-system agents: tasks are written as files and an external worker writes results back; whether anyone listens cannot be cheaply verified and is marked unverified.",
+     "needs": "root / channel（默认 ~/agent-stack-mailbox）",
+     "needs_en": "root / channel (default ~/agent-stack-mailbox)"},
+    {"kind": "orca", "aliases": [],
+     "label": "Orca 编排 CLI", "label_en": "Orca orchestration CLI",
+     "desc": "把 stablyai/orca 当可选外部执行后端：本系统只把一轮交给 Orca worker 并回收 worker_done，拆分/预算/验证/合并/交付权威仍在本系统；Orca 隔离强度弱于 bwrap，只适合可信任务。",
+     "desc_en": "Uses stablyai/orca as an optional external execution backend: this system hands one turn to an Orca worker and collects worker_done; decomposition, budget, verification, merge and delivery authority stay here. Orca isolation is weaker than bwrap; trusted tasks only.",
+     "needs": "orca / orca-ide 在 PATH，或 opts.command / ORCA_CLI_COMMAND 指定",
+     "needs_en": "orca / orca-ide on PATH, or opts.command / ORCA_CLI_COMMAND"},
+    {"kind": "scripted", "aliases": [],
+     "label": "确定性脚本 agent", "label_en": "Scripted deterministic agent",
+     "desc": "按预置脚本逐轮回复的假 agent：不调模型、无网络、可复现，用于对照/回归/故障注入；脚本耗尽即明确失败，不循环复用。",
+     "desc_en": "A scripted fake agent that replies turn by turn: no model, no network, reproducible; used for control arms, regression and fault injection. An exhausted script fails explicitly rather than looping.",
+     "needs": "script（条目列表）或 script_file（JSON 文件）",
+     "needs_en": "script (list of entries) or script_file (JSON file)"},
+    {"kind": "openai_agents", "aliases": ["agents_sdk"],
+     "label": "OpenAI Agents SDK", "label_en": "OpenAI Agents SDK",
+     "desc": "以 OpenAI Agents SDK 作可选执行后端（惰性 import、可选依赖）：SDK 的 handoff 只在「这一轮谁在说话」内生效，不等于 Unit 完成，结果仍要过验证与独立检查者。",
+     "desc_en": "OpenAI Agents SDK as an optional execution backend (lazy import, optional dependency): SDK handoffs only change who speaks within one turn, never mark a Unit done; results still pass verification and an independent checker.",
+     "needs": "model（并已安装 openai-agents 可选依赖）",
+     "needs_en": "model (and the optional openai-agents package installed)"},
+    {"kind": "shell", "aliases": [],
+     "label": "壳（agent 或 API）", "label_en": "Shell (agent or API)",
+     "desc": "壳条目：agent 指向某个驱动/CLI 时壳里换成它；只有 api 时用默认 agent 包住该 API；既无 agent 也无 api 拒起会话，禁止壳嵌套壳。",
+     "desc_en": "Shell entry: with agent it delegates to that driver/CLI; with only api the default agent wraps that API; with neither it refuses to start, and nested shells are forbidden.",
+     "needs": "agent 或 api（二选一，禁止再指向 shell）",
+     "needs_en": "agent or api (exactly one; may not point to another shell)"},
+]
+KIND_ALIAS = {"hermes": "cli", "command": "cli", "agents_sdk": "openai_agents"}
+
 ENTRYPOINTS = [
     ("scripts/flow.py", "推进器：阶段机 + 常驻循环 + CLI"),
     ("scripts/autonomy.py", "自主探索驱动器：体检 → 调研 → 审查 → 立项"),
@@ -507,7 +564,14 @@ def _device() -> dict:
     （前端遇到 None 只写数、不画条）。
     """
     out: dict = {"mem_total_mb": None, "mem_avail_mb": None, "cores": None,
-                 "disk_total_gb": None, "disk_free_gb": None}
+                 "disk_total_gb": None, "disk_free_gb": None,
+                 "platform": None, "machine": None}
+    try:
+        import platform as _plat
+        out["platform"] = _plat.system().lower() or None
+        out["machine"] = _plat.machine() or None
+    except Exception:  # noqa: swallow（平台名读不到：留 None，前端回退「本机」）
+        pass
     try:
         from agent_stack.runtime import platform_resources as PR
         mem = PR.memory_status()
@@ -1014,6 +1078,28 @@ def runtime(store: TopicStore | None = None) -> dict:
                    for t in rows if t.phase == TopicPhase.QUARANTINED.value]
 
     current_topic = next((t for t in rows if t.name == current_name), None)
+    # 当前面板里的 Quad 预算（逻辑页"循环与预算"读这份，不再展示旧阶段轮数）。
+    quad_budget: dict = {}
+    try:
+        from agent_stack import limits as L
+        for key, path in (
+                ("wave_concurrency", "flow.wave_concurrency"),
+                ("max_total_units", "unit.max_total_units"),
+                ("max_depth", "unit.max_depth"),
+                ("dynamic_budget", "unit.dynamic_budget"),
+                ("topic_max_calls", "unit.topic_max_calls"),
+                ("topic_max_tokens", "unit.topic_max_tokens"),
+                ("max_repair", "unit.max_repair"),
+                ("max_supplement", "unit.max_supplement"),
+                ("contract_revision_cap", "unit.contract_revision_cap"),
+                ("max_rework", "pipeline.max_rework"),
+                ("max_replan", "pipeline.max_replan"),
+                ("max_handoffs", "pipeline.max_handoffs"),
+                ("max_concurrent", "concurrency.max_concurrent"),
+                ("auto_retry_max", "autonomy.auto_retry_max")):
+            quad_budget[key] = L.get(path)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（面板读不到：写 error，不编 0）
+        quad_budget = {"error": f"{type(exc).__name__}: {exc}"}
     by_quad_phase: dict[str, int] = {}
     for summary in quad.values():
         for phase, count in (summary or {}).get("by_phase", {}).items():
@@ -1052,6 +1138,7 @@ def runtime(store: TopicStore | None = None) -> dict:
         "execution": {"worktrees": worktrees, "sessions": session_slots,
                       "handoffs": handoffs, "reports": reports},
         "budget": budget,
+        "quad_budget": quad_budget,
         "queue": queue,
         "quarantined": quarantined,
         "store": {"topics": len(rows), "open": len(open_ts),
@@ -2368,10 +2455,13 @@ def settings() -> dict:
                 audit.append(json.loads(ln))
             except ValueError:  # noqa: swallow（坏行跳过，其余审计照样列出来）
                 continue
+    except FileNotFoundError:  # noqa: swallow（从没改过限额：文件不存在 = 空审计，不是读失败）
+        # 从没改过限额：确实没有这个文件 = 空审计，不是读失败（设置页显示
+        # "还没有改动"，不该在全新机器上挂一条红字）。
+        pass
     except OSError as exc:
-        # 从没改过限额时确实没有这个文件，但"读不到"还有别的原因（权限、盘坏）。
-        # 空列表和读失败必须分得开——否则设置页会说"没有改动记录"，
-        # 而真相是"审计文件在，但我打不开"。
+        # 文件在但读不了（权限、盘坏、路径被目录占用）：空列表和读失败必须
+        # 分得开——否则设置页会说"没有改动记录"，而真相是"打不开"。
         audit_error = f"{type(exc).__name__}: {exc}"
     return {
         "ok": True,
@@ -3273,7 +3363,401 @@ def metrics() -> str:
     return "\n".join(out) + "\n"
 
 
+# ── 执行者：本机可用 CLI agent / 路由 / 沙箱（只读）───────────────
+def agents_overview(*, probe: bool = False) -> dict:
+    """执行者视图：本机能干活的是谁、怎么路由、沙箱怎么管（只读）。
+
+    数据源全是既有事实源，不另立口径：
+      · `agents/registry.build_registry`：PATH 发现 + agents.json 合并，
+        available 只表示"二进制在 / endpoint 配了"，不证明登录态与 flag 语义；
+      · `agents/manifests`：启动模板与 template_source（builtin-unverified /
+        user-manifest / configured）；
+      · `agents/shell.load_agents_config`：default / roles / fallbacks / mcp_servers；
+      · `core/sandbox_policy`：平台沙箱决策（auto/required/off）。
+    `probe=True` 时才逐个跑 `--version`（有界 2s），默认不起子进程。
+    坏配置/读不到明说进 `errors`，不伪造可用；密钥面只给名字与目标，不回显值。
+    """
+    import sys as _sys
+    from urllib.parse import urlsplit as _urlsplit
+    from agent_stack.agents import drivers as DRIVERS
+    from agent_stack.agents import manifests as MANIFESTS
+    from agent_stack.agents import registry as REGISTRY
+    from agent_stack.agents import shell as SHELL
+    from agent_stack.core import execution as EXEC
+    from agent_stack.core import sandbox_policy as SPOLICY
+    from agent_stack.runtime.paths import config_file
+
+    errors: list[str] = []
+    agents_path = None
+    try:
+        agents_path = config_file("agents.json")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（路径解析失败：配置区显示空并明说）
+        errors.append(f"agents.json 路径解析失败：{type(exc).__name__}: {exc}")
+    cfg_exists = bool(agents_path is not None and agents_path.is_file())
+    # DRIVERS.config 对坏 JSON 静默退回出厂默认（起会话热路径的容错），
+    # 但视图上必须点名"文件在、解析失败"——否则会画成"配置为空"。
+    if cfg_exists:
+        try:
+            _raw = json.loads(agents_path.read_text(encoding="utf-8"))
+            if not isinstance(_raw, dict):
+                errors.append("config/agents.json 必须是 JSON 对象")
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（坏 JSON：明说后按默认展示）
+            errors.append(
+                f"config/agents.json 解析失败：{type(exc).__name__}: {exc}")
+
+    raw_cfg: dict = {}
+    try:
+        raw_cfg = DRIVERS.config(reload=True)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到原始配置：下面 load 会报）
+        errors.append(f"agents.json 读取失败：{type(exc).__name__}: {exc}")
+    try:
+        cfg = SHELL.load_agents_config(raw_cfg)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（坏/未来版本配置：明说后按可读部分展示）
+        errors.append(f"agents.json 配置不可用：{exc}")
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+    drivers_cfg = cfg.get("drivers") if isinstance(cfg.get("drivers"), dict) else {}
+    schema_version = None
+    sv = cfg.get("schema_version")
+    if isinstance(sv, int) and not isinstance(sv, bool):
+        schema_version = sv
+
+    try:
+        reg = REGISTRY.build_registry(drivers_cfg, probe=bool(probe))
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（注册表构建失败：空表 + errors，不判整页死）
+        reg = []
+        errors.append(f"注册表构建失败：{type(exc).__name__}: {exc}")
+
+    agents: list[dict] = []
+    by_name: dict[str, dict] = {}
+    for d in sorted(reg, key=lambda x: str(x.get("name") or "")):
+        name = str(d.get("name") or "")
+        m = d.get("manifest")
+        if not isinstance(m, dict) or not m:
+            entry_opts = drivers_cfg.get(name)
+            try:
+                m = MANIFESTS.manifest_for(
+                    name, entry_opts if isinstance(entry_opts, dict)
+                    else None) or {}
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（manifest 坏了：字段留空并明说）
+                m = {}
+                errors.append(f"{name} 的 manifest 解析失败：{exc}")
+        item = {
+            "name": name,
+            "kind": str(d.get("kind") or "cli"),
+            "available": bool(d.get("available")),
+            "why": str(d.get("unavailable_why") or ""),
+            "command": str(d.get("command") or ""),
+            "configured": bool(d.get("configured")),
+            "capabilities": [str(c) for c in (d.get("capabilities") or [])],
+            "family": str(d.get("family") or ""),
+            "protocols": [str(p) for p in (d.get("protocols") or [])],
+            "native": bool(d.get("native") or m.get("native")),
+            "template_source": str(
+                d.get("template_source") or m.get("template_source") or ""),
+            "argv_template": list(m.get("argv_template") or []),
+            "resume": bool(m.get("resume")),
+            "session_id_regex": bool(m.get("session_id_regex")),
+        }
+        if isinstance(d.get("probe"), dict):
+            item["probe"] = d["probe"]
+        # 端点只给脱敏后的 scheme://host:port/path（去掉 userinfo 与查询串，
+        # 避免把带 token 的 URL 回显到页面）。
+        _ep_raw = ""
+        _opts_raw = drivers_cfg.get(name)
+        _opts = (_opts_raw if isinstance(_opts_raw, dict)
+                 else ({"type": _opts_raw} if isinstance(_opts_raw, str) else {}))
+        _ep_raw = str(_opts.get("endpoint") or "")
+        _ep_safe = ""
+        if _ep_raw:
+            try:
+                _sp = _urlsplit(_ep_raw)
+                _host = _sp.hostname or ""
+                _port = f":{_sp.port}" if _sp.port else ""
+                _ep_safe = (f"{_sp.scheme}://{_host}{_port}{_sp.path}"
+                            if _sp.scheme and _host else _ep_raw.split("?")[0])
+            except Exception:  # noqa: BLE001  # noqa: swallow（非法 URL：不显示，不猜）
+                _ep_safe = ""
+        item["endpoint"] = _ep_safe
+        # probe=True 时：PATH 上发现的 CLI 已在 build_registry 里探过；
+        # 配置声明的 CLI 若二进制存在也补一次有界 --version（同样只证版本）。
+        if probe and "probe" not in item and item["kind"] in (
+                "cli", "hermes", "command") and item["available"]:
+            _cmd = str(d.get("command") or "")
+            if _cmd:
+                _vcmd = m.get("version_cmd") if isinstance(m, dict) else None
+                if not (isinstance(_vcmd, list) and _vcmd):
+                    _vcmd = None
+                try:
+                    item["probe"] = REGISTRY.probe_cli(_cmd, version_cmd=_vcmd)
+                except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
+                    item["probe"] = {"ok": False, "version": "",
+                                     "error": f"{type(exc).__name__}: {exc}",
+                                     "proves": "binary+version only"}
+        agents.append(item)
+        by_name[name] = item
+
+    default = str(cfg.get("default") or "cli")
+    fbs = cfg.get("fallbacks")
+    fallbacks = [str(f) for f in fbs if str(f)] if isinstance(fbs, list) else []
+    roles_cfg = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    roles: list[dict] = []
+    for role in sorted(roles_cfg):
+        raw = roles_cfg.get(role)
+        if isinstance(raw, str):
+            ent = {"type": raw}
+        elif isinstance(raw, dict):
+            ent = raw
+        else:
+            ent = {}
+        driver_name = str(ent.get("driver") or default)
+        opts_raw = drivers_cfg.get(driver_name)
+        opts = opts_raw if isinstance(opts_raw, dict) else (
+            {"type": opts_raw} if isinstance(opts_raw, str) else {})
+        typ = str(ent.get("type") or opts.get("type")
+                  or ("cli" if driver_name in DRIVERS.CLI_TYPES
+                      else driver_name))
+        r = by_name.get(driver_name)
+        roles.append({
+            "role": str(role), "driver": driver_name, "type": typ,
+            "available": (bool(r.get("available")) if r else None),
+            "why": (str(r.get("why") or "") if r
+                    else "未声明且本机未发现（路由时 fail-closed）"),
+        })
+
+    route = None
+    if reg:
+        try:
+            # 默认执行者本身可用时直接命中默认；route() 的链路是
+            # 「回退优先于默认」（为 Unit 显式指定设计），直接拿来做预览会
+            # 把可用的默认说成被回退掉。
+            avail_names = {d.get("name") for d in reg if d.get("available")}
+            if default in avail_names:
+                route = {"agent": default, "source": "default",
+                         "degraded": False, "tried": [default]}
+            else:
+                route = REGISTRY.route(default_agent=default, registry=reg,
+                                       fallbacks=fallbacks)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（预览算不出就留 null，不猜）
+            route = {"error": f"{type(exc).__name__}: {exc}"}
+    d_row = by_name.get(default)
+    default_state = {
+        "name": default,
+        "known": (default in by_name or default in DRIVERS.CLI_TYPES),
+        "available": (bool(d_row.get("available")) if d_row else None),
+        "why": (str(d_row.get("why") or "") if d_row
+                else ("内建 CLI 名称，由启动模板/二进制解析" if default in DRIVERS.CLI_TYPES
+                      else "未在注册表：agents.json 未声明且本机未发现")),
+    }
+
+    platform = _sys.platform
+    try:
+        enabled, required, why = SPOLICY.decision()
+        sandbox = {"mode": SPOLICY.mode(), "enabled": bool(enabled),
+                   "required": bool(required), "why": str(why),
+                   "platform": platform}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（策略读不到：enabled 写 null 不写关）
+        sandbox = {"mode": "", "enabled": None, "required": None,
+                   "why": f"读不到沙箱策略：{type(exc).__name__}: {exc}",
+                   "platform": platform}
+
+    try:
+        from pathlib import Path as _Path
+        ecfg = EXEC.config(reload=True)
+        eng_name = str(ecfg.get("engine") or "hermes")
+        engine: dict = {"engine": eng_name, "bin": "", "bin_exists": None,
+                        "argv_template": [], "argv_template_ok": None}
+        if eng_name == "command":
+            tmpl = ecfg.get("argv_template")
+            engine["argv_template"] = tmpl if isinstance(tmpl, list) else []
+            engine["argv_template_ok"] = bool(engine["argv_template"])
+        else:
+            b = EXEC.engine_bin()
+            engine["bin"] = b
+            # engine_bin 只算路径（env > 配置 bin > ~/.local/bin），不验证存在；
+            # 这里如实标出文件在不在，前端不把「默认路径」画成「已安装」。
+            engine["bin_exists"] = bool(b and _Path(b).is_file())
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（引擎配置读不到：写 null）
+        engine = {"engine": None, "bin": "", "bin_exists": None,
+                  "argv_template": [], "argv_template_ok": None,
+                  "why": f"读不到执行引擎配置：{type(exc).__name__}: {exc}"}
+
+    mcp_servers: list[dict] = []
+    mcp_cfg = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
+    for name in sorted(mcp_cfg):
+        raw = mcp_cfg.get(name)
+        ent = raw if isinstance(raw, dict) else {}
+        url = str(ent.get("url") or "")
+        cmd = str(ent.get("command") or "")
+        mcp_servers.append({
+            "name": str(name), "enabled": bool(ent.get("enabled")),
+            "transport": "http" if url else ("stdio" if cmd else "unknown"),
+            "target": url or cmd,
+        })
+
+    try:
+        known_manifests = MANIFESTS.known_names()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（agents.d 坏文件：清单留空并明说）
+        known_manifests = []
+        errors.append(f"已知 CLI 清单读取失败：{type(exc).__name__}: {exc}")
+
+    # ── 默认后端能不能跑：系统自己的「首次使用闭环」判定 ──────────
+    # 与 scripts/flow.py 受理、manager 巡检、autonomy 立项用的是同一个
+    # 函数（agents/shell.backend_status），不是本页另编一套口径。
+    try:
+        backend = SHELL.backend_status()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定失败是结果不是异常）
+        backend = {"ok": None, "backend": "", "why": f"后端判定失败：{type(exc).__name__}: {exc}",
+                   "hint": ""}
+
+    # ── 内建角色名册：agents/roles 的 6 个角色 + 配置里出现的额外角色 ──
+    # 事实源：ROLE_FILE（职责）/ flow.roles.runnable_roles（能否被规划者派活）/
+    # roles/<role>.md（提示词档案与模型任务类型）/ backend_status(role)
+    # （这个角色现在派发一轮能不能跑、不能跑怎么修）。
+    try:
+        from agent_stack.flow import roles as FLOW_ROLES
+        runnable_set = set(FLOW_ROLES.runnable_roles())
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到写 null 不写空集合）
+        runnable_set = None
+        errors.append(f"可派角色表读取失败：{type(exc).__name__}: {exc}")
+    role_files: dict[str, dict] = {}
+    skipped_prompts = 0
+    rdir = _stack() / "roles"
+    if rdir.is_dir():
+        for f in sorted(rdir.glob("*.md")):
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                skipped_prompts += 1
+                continue
+            m = re.search(r"模型任务类型：\*\*([A-Za-z_]+)\*\*", text)
+            role_files[f.stem] = {
+                "file": f"roles/{f.name}", "lines": text.count("\n") + 1,
+                "task_type": (m.group(1) if m else ""),
+            }
+    if skipped_prompts:
+        errors.append(f"{skipped_prompts} 个角色提示词文件读不到（roles/*.md）")
+    rolebook: list[dict] = []
+    for role in sorted(set(ROLE_FILE) | set(roles_cfg)):
+        raw_decl = roles_cfg.get(role)
+        decl_driver = None
+        if isinstance(raw_decl, str):
+            decl_driver = raw_decl
+        elif isinstance(raw_decl, dict):
+            decl_driver = str(raw_decl.get("driver") or "") or None
+        try:
+            eff_name, eff_opts = DRIVERS.select(role)
+            eff_type = str(eff_opts.get("type") or eff_name)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（解析不了明说）
+            eff_name, eff_type = "", f"未解析：{type(exc).__name__}: {exc}"
+        try:
+            st = SHELL.backend_status(role)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定失败是结果不是异常）
+            st = {"ok": None, "backend": "", "why": f"后端判定失败：{type(exc).__name__}: {exc}",
+                  "hint": ""}
+        pf = role_files.get(role)
+        rolebook.append({
+            "role": str(role),
+            "desc": ROLE_FILE.get(role, ""),
+            "builtin": role in ROLE_FILE,
+            "runnable": (role in runnable_set) if runnable_set is not None else None,
+            "prompt_file": (pf["file"] if pf else f"roles/{role}.md"),
+            "prompt_exists": bool(pf),
+            "prompt_lines": (pf["lines"] if pf else None),
+            "task_type": (pf["task_type"] if pf else ""),
+            "declared": role in roles_cfg,
+            "declared_driver": decl_driver,
+            "effective_agent": str(eff_name or ""),
+            "effective_type": str(eff_type or ""),
+            "can_dispatch": st.get("ok"),
+            "backend": str(st.get("backend") or ""),
+            "why": str(st.get("why") or ""),
+            "hint": str(st.get("hint") or ""),
+        })
+
+    # ── 驱动类型目录：当前代码真能构建的 kind，各被哪些已声明驱动使用 ──
+    used_by: dict[str, list[str]] = {}
+    for a in agents:
+        k = KIND_ALIAS.get(str(a.get("kind") or "").lower(),
+                           str(a.get("kind") or "").lower())
+        if k:
+            used_by.setdefault(k, []).append(str(a.get("name") or ""))
+    catalog_kinds = {spec["kind"] for spec in DRIVER_KINDS}
+    kinds: list[dict] = []
+    for spec in DRIVER_KINDS:
+        item = dict(spec)
+        item["used_by"] = used_by.get(spec["kind"], [])
+        kinds.append(item)
+    for k in sorted(set(used_by) - catalog_kinds):
+        kinds.append({
+            "kind": k, "aliases": [], "unknown": True,
+            "label": f"未知类型 {k}", "label_en": f"Unknown kind {k}",
+            "desc": "配置里写了当前代码不认识的驱动类型：起会话会 fail-closed 点名，不会静默换人执行。",
+            "desc_en": "A driver kind this code does not recognise: starting a session fails closed by name instead of silently switching executors.",
+            "needs": "改成 cli / http / api / mailbox / orca / scripted / openai_agents / shell 之一",
+            "needs_en": "use one of cli / http / api / mailbox / orca / scripted / openai_agents / shell",
+            "used_by": used_by[k],
+        })
+
+    # ── 首次上手判定（只读）：现在能不能跑第一个任务、差了哪一步 ──
+    try:
+        from agent_stack.apps import onboarding as ONBOARD
+        ob = ONBOARD.quick_check(backend=backend)
+        onboarding = {
+            "ready": bool(ob.get("ready")),
+            "verdict": str(ob.get("verdict") or ""),
+            "checks": [c for c in (ob.get("checks") or []) if isinstance(c, dict)],
+            "next_step": ob.get("next_step") if isinstance(ob.get("next_step"), dict) else None,
+            "example_task": str(ob.get("example_task") or ""),
+        }
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定读不到就留 null 并明说）
+        onboarding = {"ready": None, "verdict": f"上手判定不可用：{type(exc).__name__}: {exc}",
+                      "checks": [], "next_step": None, "example_task": ""}
+
+    mechanisms = [{"role": k, "desc": v} for k, v in SERVICE_FILE.items()]
+    try:
+        usage = _cached("agents", 30.0, agents_usage)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（画像读不到：留 null 不写零调用）
+        usage = {"hermes": [], "gateway": None, "hermes_ok": False, "gateway_ok": False,
+                 "why": f"{type(exc).__name__}: {exc}"}
+
+    return {
+        "ok": not errors,
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "platform": platform,
+        "config": {
+            "path": str(agents_path) if agents_path is not None else "",
+            "exists": cfg_exists,
+            "schema_version": schema_version,
+            "probed": bool(probe),
+        },
+        "default": default,
+        "default_state": default_state,
+        "fallbacks": fallbacks,
+        "roles": roles,
+        "route": route,
+        "agents": agents,
+        "summary": {
+            "total": len(agents),
+            "available": sum(1 for a in agents if a.get("available")),
+            "configured": sum(1 for a in agents if a.get("configured")),
+            "builtin_known": len(MANIFESTS.BUILTIN),
+        },
+        "known_manifests": known_manifests,
+        "sandbox": sandbox,
+        "engine": engine,
+        "mcp_servers": mcp_servers,
+        "backend": backend,
+        "rolebook": rolebook,
+        "kinds": kinds,
+        "onboarding": onboarding,
+        "mechanisms": mechanisms,
+        "usage": usage,
+        "errors": errors,
+    }
+
+
 __all__ = ["overview", "topics", "topic_detail", "sessions", "events",
+           "agents_overview",
            "architecture", "settings", "action", "units", "topology",
            "topic_graph", "session_messages", "topic_timeline", "topic_topology",
            "topic_trace", "diagnostics",

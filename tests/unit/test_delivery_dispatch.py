@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -149,6 +150,39 @@ def main() -> int:
             check("失败保留错误", "hook down" in failed["last_error"])
             retried = DD.dispatch_one(failed, store, sink=lambda _r: {"ok": True})
             check("重投成功", retried["state"] == O.DELIVERED, str(retried))
+
+            # 崩溃重投：sending 租约过期 → 重新接管带重复提示 + 事件留痕
+            _external_topic(store, "demo3")
+            crash = O.enqueue("demo3", outcome="succeeded",
+                              request_id="req-demo3", reply_to="telegram:42")
+            first = O.claim(crash["id"], owner="crashed", ttl_s=5)
+            check("首次 claim 进入 sending", first["state"] == O.SENDING)
+            aged = O.load(crash["id"])
+            aged["delivery_lease"]["until_ts"] = time.time() - 1
+            O._atomic(O.root() / "rows" / f"{crash['id']}.json", aged)
+            due_out = DD.dispatch_due(store)
+            row3 = O.load(crash["id"])
+            check("崩溃重投成功并标记 duplicate_risk",
+                  row3["state"] == O.DELIVERED
+                  and row3.get("duplicate_risk") is True
+                  and row3.get("recovered_claims") == 1, str(row3))
+            sent3 = json.loads(O.sent_path(crash["id"]).read_text(
+                encoding="utf-8"))
+            check("sent 副本：state=delivered、无内部租约、保留重复提示",
+                  sent3.get("state") == O.DELIVERED
+                  and "delivery_lease" not in sent3
+                  and sent3.get("duplicate_risk") is True
+                  and bool(sent3.get("duplicate_notice")), str(sent3))
+            events3 = [json.loads(x) for x in
+                       (store.dir("demo3") / "events.jsonl").read_text(
+                           encoding="utf-8").splitlines() if x.strip()]
+            check("有 delivery.recovered 事件（可能重复留痕）",
+                  any(e.get("event") == "delivery.recovered"
+                      and e.get("duplicate_risk") is True
+                      for e in events3), str(events3))
+            check("dispatch_due 报告 sent 且无残留 sending",
+                  due_out.get("sent", 0) >= 1
+                  and due_out.get("sending") == 0, str(due_out))
 
             # Quad Topic：没有 workstream，交付必须从 Unit 聚合区收
             from agent_stack.store.quad import QuadStore

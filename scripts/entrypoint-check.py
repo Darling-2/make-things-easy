@@ -34,16 +34,28 @@ def _missing_bootstrap(root: Path) -> list[str]:
 
     只有经 bin/agent-stack 启动才注入该变量；systemd 单元与手工诊断
     直接拉起脚本，缺引导会 ModuleNotFoundError: No module named 'agent_stack'。
+    引导还必须出现在**首个顶层 agent_stack import 之前**：只在函数里或
+    import 之后 `sys.path.insert` 仍会在启动时炸（recover.py 实测踩过）。
     """
     bad = []
     for p in sorted((root / "scripts").glob("*.py")):
         text = p.read_text(encoding="utf-8", errors="replace")
-        if not re.search(r"^\s*(?:from agent_stack|import agent_stack)",
-                         text, re.M):
+        lines = text.splitlines()
+        first_imp = None
+        for idx, line in enumerate(lines):
+            if re.match(r"^\s*(?:from agent_stack|import agent_stack)", line):
+                first_imp = idx
+                break
+        if first_imp is None:
             continue
-        if "sys.path.insert" in text and ('"src"' in text or "'src'" in text):
+        rel = p.relative_to(root).as_posix()
+        if "sys.path.insert" not in text or (
+                '"src"' not in text and "'src'" not in text):
+            bad.append(f"{rel} 直接 import agent_stack 但缺 src 路径引导")
             continue
-        bad.append(f"{p.relative_to(root).as_posix()} 直接 import agent_stack 但缺 src 路径引导")
+        if not any("sys.path.insert" in line for line in lines[:first_imp]):
+            bad.append(f"{rel} 在 sys.path 引导前就 import agent_stack"
+                       "（直接运行会 ModuleNotFoundError）")
     return bad
 
 

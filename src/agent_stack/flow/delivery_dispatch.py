@@ -205,8 +205,17 @@ def _write_marker(path: Path, data: dict) -> None:
 
 
 def default_sink(row: dict) -> dict:
-    """默认投递：写 sent 副本；有 hook 时把 JSON 路径交给 hook。"""
-    path = OUTBOX.save_sent(row)
+    """默认投递：写 sent 副本；有 hook 时把 JSON 路径交给 hook。
+
+    发送中的内部租约/时间戳不进外部副本；`sending` 快照对外记为
+    `delivered`（这是交给收件端的回执）。崩溃重投的 `duplicate_risk` /
+    `recovered_claims` / `duplicate_notice` 原样保留，供外部幂等去重。
+    """
+    snapshot = {k: v for k, v in row.items()
+                if k not in ("delivery_lease", "sending_at")}
+    if snapshot.get("state") == OUTBOX.SENDING:
+        snapshot["state"] = OUTBOX.DELIVERED
+    path = OUTBOX.save_sent(snapshot)
     hook = str(os.environ.get("AGENT_STACK_DELIVERY_HOOK") or "").strip()
     if hook:
         result = subprocess.run([hook, str(path)], capture_output=True,
@@ -248,12 +257,20 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
     item = str(row.get("id") or "")
     # dispatch_one 是显式投递指定行（人工/即时重试），force 绕退避；
     # dispatch_due 已走 due() 过滤，不受影响。
+    prev_recovered = int((row or {}).get("recovered_claims") or 0)
     claimed = OUTBOX.claim(
         item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}",
         force=True)
     if claimed is None:
         return OUTBOX.load(item) or row
     row = claimed
+    if int(row.get("recovered_claims") or 0) > prev_recovered:
+        # 接管了租约过期的 sending 行：上一次发送结果未知，可能已送达。
+        # 事件留痕 + 行上 duplicate_risk 标记，外部按 id 幂等去重。
+        store.append_event(str(row.get("topic") or ""), {
+            "event": "delivery.recovered", "id": row["id"],
+            "attempts": row["attempts"], "duplicate_risk": True,
+            "why": "上一次发送租约过期未落账（可能已发出）；本次投递标记为可能重复"})
     token = str((row.get("delivery_lease") or {}).get("token") or "")
     try:
         evidence = (sink or default_sink)(row)
@@ -266,7 +283,8 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
             return row
         store.append_event(str(row.get("topic") or ""), {
             "event": "delivery.sent", "id": row["id"],
-            "state": row["state"], "attempts": row["attempts"]})
+            "state": row["state"], "attempts": row["attempts"],
+            "duplicate_risk": bool(row.get("duplicate_risk"))})
         return row
     except Exception as exc:  # noqa: BLE001
         try:
@@ -481,7 +499,7 @@ def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
                                    "outcome": row.get("outcome"),
                                    "reply_to": row.get("reply_to"),
                                    "artifacts": len(row.get("artifacts") or [])})
-        if row.get("state") == OUTBOX.QUEUED:
+        if row.get("state") in (OUTBOX.QUEUED, OUTBOX.SENDING):
             row = dispatch_one(row, store, sink=sink)
         rows.append(row)
     primary = rows[0] if rows else {}
@@ -559,7 +577,8 @@ def dispatch_due(store: TopicStore | None = None, *, limit: int = 16,
         else:
             failed += 1
     return {"ok": True, "sent": sent, "failed": failed,
-            "queued": len(OUTBOX.list(state=OUTBOX.QUEUED, limit=10_000))}
+            "queued": len(OUTBOX.list(state=OUTBOX.QUEUED, limit=10_000)),
+            "sending": len(OUTBOX.list(state=OUTBOX.SENDING, limit=10_000))}
 
 
 __all__ = ["build_payload", "clear_topic_closed_hooks", "default_sink",

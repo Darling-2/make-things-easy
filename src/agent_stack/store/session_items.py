@@ -479,7 +479,7 @@ def default_session_items_path(env: dict | None = None) -> Path:
     raw = str(e.get("AGENT_STACK_SESSION_ITEMS_DB") or "").strip()
     if raw:
         return Path(raw).expanduser()
-    home = str(e.get("HOME") or "").strip()
+    home = str(e.get("AGENT_STACK_HOME") or e.get("HOME") or "").strip()
     base = Path(home) if home else Path.home()
     return base / ".agent-stack" / "session-items.db"
 

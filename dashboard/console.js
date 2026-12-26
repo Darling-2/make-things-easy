@@ -305,11 +305,17 @@ const state = { tab: "overview", topics: [], current: "", detail: null,
   diag: null, diagAt: 0, diagFilter: "all", diagArea: "",
   diagTopic: "", diagTrace: null, diagTraceAt: 0, diagSrc: "all",
   swarm: null, swarmAt: 0, swarmTopic: "",
+  agents: null, agentsAt: 0,
   topicFilter: "", lang: "zh" };
 // 主题表排序持久化：用户的阅读习惯跨会话保留（坏值回落默认序）。
 try { state.topicSort = JSON.parse(localStorage.getItem("agentstack.topicsort") || "") || { k: "", dir: 1 }; }
 catch (e) { state.topicSort = { k: "", dir: 1 }; }
 if (!state.topicSort || typeof state.topicSort !== "object") state.topicSort = { k: "", dir: 1 };
+// 存储被手改/旧版本写坏时归一，不让非法排序键进入比较器。
+state.topicSort = {
+  k: ["updated", "progress"].includes(state.topicSort.k) ? state.topicSort.k : "",
+  dir: Number(state.topicSort.dir) === -1 ? -1 : 1,
+};
 
 // ── 语言开关：中文 / English ─────────────────────────────
 // 选中文时页面照常输出中文；选英文时由 I18N 在渲染后翻译文本节点与可见属性。
@@ -355,13 +361,13 @@ const trSub = (t) => {
 // TAB_CN 同时是 setTab 的闸（不在这里的 tab 切不进去）、深链 #tab= 的白名单、
 // 顶栏标题的文案源。顺序与侧栏一致：观察 → 理解 → 操作。
 const TAB_CN = { overview: "总览", topology: "项目", deliverables: "交付物",
-  topics: "全部主题", events: "事件", diagnostics: "诊断", swarm: "Swarm 面",
-  logic: "运行逻辑", sysgraph: "运行时架构", architecture: "代码分层",
-  settings: "设置" };
+  topics: "全部主题", events: "事件", diagnostics: "诊断", agents: "执行者",
+  swarm: "Swarm 面", logic: "运行逻辑", sysgraph: "运行时架构",
+  architecture: "代码分层", settings: "设置" };
 const TAB_EN = { overview: "Overview", topology: "Projects",
   deliverables: "Deliverables", topics: "Themes", events: "Events",
-  diagnostics: "Diagnostics", swarm: "Swarm",
-  logic: "Workflow", sysgraph: "Runtime", architecture: "Codebase",
+  diagnostics: "Diagnostics", agents: "Agents", swarm: "Swarm",
+  logic: "Runtime logic", sysgraph: "Runtime map", architecture: "Codebase",
   settings: "Settings" };
 
 function toast(msg, kind) {
@@ -516,6 +522,15 @@ function renderOverview(o) {
   const nhUnknown = nh.count == null || !!nh.unreadable;
   const sh = o.selfheal || { healed: [], watching: [], failed_streak: 0 };
   const failed = h.failed_units || [];
+  // 磁盘口径：device 同时给了总量与可用（_device）；只有 health 的 MB 时退回单值。
+  const diskFree = dev.disk_free_gb != null ? Number(dev.disk_free_gb)
+    : (h.disk_free_mb != null ? Number(h.disk_free_mb) / 1024 : null);
+  const diskTotal = dev.disk_total_gb != null ? Number(dev.disk_total_gb) : null;
+  const diskPct = (diskFree != null && diskTotal) ? Math.round((diskTotal - diskFree) / diskTotal * 100) : null;
+  const diskTxt = diskFree == null ? "–"
+    : diskTotal ? tr(`可用 ${diskFree.toFixed(1)} / ${diskTotal.toFixed(1)} GB · 已用 ${diskPct}%`,
+      `free ${diskFree.toFixed(1)} / ${diskTotal.toFixed(1)} GB · ${diskPct}% used`)
+      : `${diskFree.toFixed(1)} GB`;
 
   setStat("s-open", open);
   setStat("s-ws", ws);
@@ -599,11 +614,11 @@ function renderOverview(o) {
   const fpr = ev && ev.first_pass_rate != null ? Math.round(ev.first_pass_rate * 100) : null;
   const cards = [
     // 设备卡（2026-11-12 恢复：384edb4 的看板重构把它和 deviceGauges 一起丢了，
-    // API 的 health/device 却一直在算——内存压力与磁盘对树莓派栈是承重读数）
-    `<div class="card s4"><h3>${esc(tr("设备", "Device"))}<span class="r">${esc(tr(`树莓派 · ${dev.cores || "?"} 核`, `Raspberry Pi · ${dev.cores || "?"} cores`))}</span></h3>
+    // API 的 health/device 却一直在算——内存压力与磁盘是承重读数）
+    `<div class="card s4"><h3>${esc(tr("设备", "Device"))}<span class="r">${esc([dev.platform, dev.machine].filter(Boolean).join(" · ") || tr("本机", "This machine"))} · ${esc(dev.cores || "?")} ${esc(tr("核", "cores"))}</span></h3>
       ${deviceGauges(h, dev)}
       <div class="kv"><span class="k">${esc(tr("可用内存", "Available memory"))}</span><span class="v">${fmtMB(h.mem_avail_mb)}${dev.mem_total_mb ? " / " + fmtMB(dev.mem_total_mb) : ""}</span></div>
-      <div class="kv"><span class="k">${esc(tr("磁盘可用", "Disk free"))}</span><span class="v">${h.disk_free_mb == null ? "–" : (h.disk_free_mb / 1024).toFixed(1) + " GB"}</span></div>
+      <div class="kv"><span class="k">${esc(tr("磁盘", "Disk"))}</span><span class="v">${esc(diskTxt)}</span></div>
       <div class="kv"><span class="k">${esc(tr("失败单元", "Failed units"))}</span><span class="v ${failed.length ? "bad" : ""}">${failed.length ? esc(failed.join(tr("、", ", "))) : esc(tr("无", "None"))}</span></div></div>`,
 
     `<div class="card s4"><h3>交付质量<span class="r">${ev ? esc(ev.day) : "暂无基线"}</span></h3>
@@ -617,12 +632,12 @@ function renderOverview(o) {
         ${mini("中位轮数", ev && ev.median_rounds != null ? esc(ev.median_rounds) : "–")}
       </div></div>`,
 
-    `<div class="card s4" id="ov-human"><h3>待你处理<span class="r ${nhUnknown ? "bad" : nh.count ? "warn" : "ok"}">${nhUnknown ? "读不到" : nh.count ? esc(nh.count) + " 件" : "没有"}</span> · <a href="/cockpit">${tr("驾驶舱", "Cockpit")} ›</a></h3>
+    `<div class="card s4" id="ov-human"><h3>${esc(tr("待你处理", "Needs you"))}<span class="r ${nhUnknown ? "bad" : nh.count ? "warn" : "ok"}">${nhUnknown ? esc(tr("读不到", "unavailable")) : nh.count ? esc(nh.count) + esc(tr(" 件", " items")) : esc(tr("没有", "none"))}</span> · <a href="/cockpit">${esc(tr("驾驶舱", "Cockpit"))} ›</a></h3>
       ${nhUnknown ? `<div class="note" style="color:var(--bad)">${esc(nh.unreadable || tr("待人工账本状态不可用", "Human-action ledger unavailable"))}</div>` : ""}
       ${nhItems.length ? `<div class="list">${nhItems.slice(0, 4).map((x) => {
         const tag = x.kind === "exhausted-escalation" ? `<span class="pill p1">自动已尽力 · 上升</span> `
           : (x.by === "program-fallback" ? `<span class="pill">程序降级</span> ` : "");
-        const prob = String(x.problem || "").replace(/^topic「[^」]*」s*/, "");
+        const prob = String(x.problem || "").replace(/^topic「[^」]*」\s*/, "");
         // 动作只认后端给的 id/actions（与 CLI needs-human 同源）；
         // 旧 sig 直写双轨已删，无 id 就不渲染按钮，不猜处置路径。
         const acts = (Array.isArray(x.actions) && x.id) ? x.actions : [];
@@ -665,12 +680,17 @@ function renderOverview(o) {
       const qBusy = qAll.filter(([, v]) => Number(v) > 0);
       const qHtml = qAll.length ? `<div class="kv"><span class="k">${esc(tr("队列积压", "Queues"))}</span><span class="v ${qBusy.length ? "bad" : ""}">${qBusy.length ? esc(qBusy.map(([k, v]) => `${k} ${v}`).join(" · ")) : esc(tr("全部为空", "all clear"))}</span></div>` : "";
       const ast2 = auto.state || {};
+      const autoTxt = ast2.count_today == null ? esc(tr("读不到", "n/a"))
+        : (ast2.last_kind || ast2.last_at)
+          ? esc(tr(`今日 ${ast2.count_today} 次 · 最近 ${ast2.last_kind || "?"}${ast2.last_at ? " · " + when(ast2.last_at) : ""}`,
+            `today ${ast2.count_today} · last ${ast2.last_kind || "?"}${ast2.last_at ? " · " + when(ast2.last_at) : ""}`))
+          : esc(tr(`今日 ${ast2.count_today} 次 · 还没有运行记录`, `today ${ast2.count_today} · no runs yet`));
       const gwHead = gwOk ? esc(tr(`网关 ${gw.requests || 0} 请求 · 成功 ${gw.success || 0}`, `gateway ${gw.requests || 0} req · ${gw.success || 0} ok`)) : esc(tr("⚠ 网关账本读不到", "⚠ gateway ledger unreadable"));
       return `<div class="card s8 pulse"><h3>${esc(tr("运行脉搏 · 供给", "Pulse · supply"))}<span class="r ${gwOk ? "" : "warn"}">${gwHead}</span></h3>
         <div class="list">${agentRows}</div>
         ${qHtml}
         <div class="kv"><span class="k">${esc(tr("网关 tokens", "Gateway tokens"))}</span><span class="v mono">${gwOk ? `${fmtK(gw.tok_in)} in / ${fmtK(gw.tok_out)} out` : esc(tr("读不到", "n/a"))}</span></div>
-        <div class="kv"><span class="k">${esc(tr("自主探索", "Autonomy"))}</span><span class="v">${ast2.count_today != null ? esc(tr(`今日 ${ast2.count_today} 次 · 最近 ${ast2.last_kind || "?"} · ${when(ast2.last_at)}`, `today ${ast2.count_today} · last ${ast2.last_kind || "?"} · ${when(ast2.last_at)}`)) : esc(tr("读不到", "n/a"))}</span></div></div>`;
+        <div class="kv"><span class="k">${esc(tr("自主探索", "Autonomy"))}</span><span class="v">${autoTxt}</span></div></div>`;
     })()
   ];
   const oc = $("#ov-cards");
@@ -705,7 +725,7 @@ function renderStrategy(x) {
     : `<div class="empty"><b>没有战略提案</b>系统空闲时会自己提出下一件值得做的大事</div>`;
 }
 async function acceptProposal(id) {
-  // 立项含 epic 切片模型调用（十几秒）：按钮先禁防连点；
+  // 立项要走一次模型调用（十几秒）：按钮先禁防连点；
   // 服务端另有先占位闸，重复点击会拿到"受理中"。
   const btn = window.event && window.event.target;
   if (btn) {
@@ -860,11 +880,23 @@ $("#p-topics thead").onclick = (e) => {
   if (state.topics) renderTopics(state.topics);
 };
 
+// URL 参数 / 存储 / 深链都不可信：解码失败返回 null，不把 URIError 抛到调用方。
+function safeDecode(s) {
+  try { return decodeURIComponent(String(s == null ? "" : s)); }
+  catch (e) { return null; }
+}
+// 主题名合法性：空、控制字符、超长（400 字符）一律忽略，不拿它发请求。
+function normTopicName(name) {
+  const s = String(name == null ? "" : name);
+  if (!s || s.length > 400 || /[\u0000-\u001f\u007f]/.test(s)) return "";
+  return s;
+}
 function openTopic(name) {
   // 主题详情页已收口到项目树：一个项目一棵真实 agent 树，会话与介入都在抽屉里。
   // 旧入口（总览列表、待你处理、深链 #topic=）统一落到项目树，不再维护第二套详情视图。
-  if (!name) return;
-  openProject(name);
+  const n = normTopicName(name);
+  if (!n) return;
+  openProject(n);
 }
 
 function clearTopicHash() {
@@ -1003,7 +1035,6 @@ function renderArchitecture(rt) {
   const autoHot = autoOn && (!!auto.pending || _recent(auto.last_at, 1));
   const inflight = (rt.queue || []).reduce((a, q) => a
     + (q.quad ? (q.quad.active || 0) : ((q.workstreams || {}).inflight || 0)), 0);
-  const epicN = (rt.queue || []).filter((q) => String(q.name || "").startsWith("epic-")).length;
   const quarN = (ex.quarantined || {}).count || 0;
   const failN = (ex.failed || {}).count || 0;
   const pauseN = (ex.paused || {}).count || 0;
@@ -1034,31 +1065,24 @@ function renderArchitecture(rt) {
     tip: "人提交与外部 Hermes 同为 P0；在安全点让低优先 topic 暂停，不强杀会话",
   });
   s += _anode(226, 48, 206, 50, {
-    title: "外部 Hermes", val: gateKnown ? (gateOn ? "开" : "关") : "未知",
-    lines: ["stack_submit · 5 个工具"],
+    title: "外部 Hermes / API", val: gateKnown ? (gateOn ? "开" : "关") : "未知",
+    lines: ["MCP 9 工具 · gateway :9300"],
     cls: gateOn ? [] : ["dim"],
     tip: gateKnown ? "外部提交口受面板 external.submit_enabled 与每日额度约束；读工具照常可用" : "外部提交状态读取失败；不能据此判断开关",
   });
   s += _anode(446, 48, 222, 50, {
     title: "自主线", val: autoKnown ? (auto.enabled === false ? "关" : (auto.pending ? auto.pending + " 提议" : "开")) : "未知",
-    lines: ["体检 → 探索 → 检查 → 立项"],
+    lines: ["探索/体检 → 检查者 → Quad 受理"],
     cls: auto.enabled === false || !autoKnown ? ["dim"] : (autoHot ? ["live"] : []),
     tip: autoKnown ? "flow/autonomy：空闲时按节律探索；不是 flow 阶段机里的一个阶段" : "自主线状态读取失败；不能据此判断开关",
   });
-  s += _anode(682, 48, 188, 50, {
-    title: "Epic 切片", val: epicN ? epicN + " 条" : "—",
-    lines: ["复杂目标 → 里程碑 → 顺序切片"],
-    tip: "intake 对复杂大目标先切片；一个切片关闭后才立下一个",
-  });
   s += `<text class="edge-label" x="34" y="119">P0 · 人和外部同档</text>`;
   s += `<text class="edge-label" x="446" y="119">P3 · 自主</text>`;
-  s += `<text class="edge-label" x="682" y="119">复杂目标自动拆片</text>`;
-  s += `<text class="edge-label" x="850" y="119">intake 统一受理 · 复杂度闸 / 幂等 / 优先级</text>`;
+  s += `<text class="edge-label" x="682" y="119">intake 统一受理 · 幂等 / 优先级 · 建根 Unit(INIT)</text>`;
   s += _aedge(`M124,98 L124,132`, { cls: humanWait ? "active" : "solid" });
   s += _aedge(`M329,98 L329,132`, { cls: gateOn ? "active" : "solid" });
   s += _aedge(`M557,98 L557,132`, { cls: autoOn ? "active" : "solid" });
-  s += _aedge(`M776,98 L776,132`, { cls: "solid" });
-  s += _aedge(`M100,132 L800,132`, { cls: liveFlow ? "active" : "solid" });
+  s += _aedge(`M100,132 L557,132`, { cls: liveFlow ? "active" : "solid" });
   s += _aedge(`M206,132 L206,164`, { cls: liveFlow ? "active" : "solid", marker: "arwOn" });
   if (liveFlow) s += _packet(`M206,132 L206,164`, 3.4);
 
@@ -1069,12 +1093,12 @@ function renderArchitecture(rt) {
     title: "agent-flow · 唯一推进器", cls: ["core", liveFlow ? "live" : "dim"],
     val: loop.ticks ? "tick " + loop.ticks : "",
     lines: [
-      "Topic 状态机 · 优先级队列 · 分波调度",
-      "预算 / 返工 / 恢复 / 租约 / 急停",
+      "Quad 引擎 · Topic / Unit 九态 · 递归拆分",
+      "C1/C2/E1/C3/C4 · 根 F1 终审 · 容量准入",
       "当前：" + (PHASE_CN[curPhase] || curPhase || "空闲") + " · " + curShort,
       "心跳 " + String(hb.at || "—").slice(11, 19) + " · flow.json " + String(loop.at || "—").slice(11, 16),
     ],
-    tip: "scripts/flow.py run --loop；runner.HANDLERS 表驱动阶段机；一次只推一个 topic",
+    tip: "scripts/flow.py → flow/engine_router.step → flow/quad_runner（engine_version=quad_step_v1）；经典十相位机已删，一次推一个可运行 Unit",
   });
   s += _anode(396, 164, 188, 46, {
     title: "agent-autonomy", val: autoKnown ? (auto.enabled ? "开" : "关") : "未知",
@@ -1123,7 +1147,7 @@ function renderArchitecture(rt) {
   s += _aedge("M206,284 L206,300", { cls: liveFlow ? "active" : "solid" });
   s += _aedge("M100,300 L1100,300", { cls: liveFlow ? "active" : "solid" });
   s += `<text class="edge-label" x="216" y="294">派发 material / 收回 result（唯一通道）</text>`;
-  ARCH_ROLES.forEach(([key, cn], i) => {
+  ARCH_ROLES.forEach(([key, cn, en], i) => {
     const r = roles[key] || {};
     const x = 90 + i * 170, cx = x + 64.5;
     const duty = !!r.duty && !r.running_ws;
@@ -1143,7 +1167,7 @@ function renderArchitecture(rt) {
     s += `<g class="role-node ${cls.join(" ")}">`;
     s += `<title>${esc(key + " · " + (r.desc || ""))}</title>`;
     s += `<rect x="${x}" y="356" width="129" height="64" rx="11"/>`;
-    s += `<text class="r-cn" x="${x + 12}" y="375">${esc(cn)}</text>`;
+    s += `<text class="r-cn" x="${x + 12}" y="375">${esc(tr(cn, en))}</text>`;
     s += `<text class="r-en" x="${x + 12}" y="389">${esc(sub1)}</text>`;
     s += `<text class="r-en" x="${x + 12}" y="403">${esc(sub2)}</text>`;
     s += `<text class="r-ct" x="${x + 117}" y="375" text-anchor="end">${esc(val)}</text>`;
@@ -1160,11 +1184,11 @@ function renderArchitecture(rt) {
 
   // ── 04 执行与证据 ────────────────────────────────────────
   s += `<rect class="zone" x="18" y="462" width="1164" height="112" rx="16"/>`;
-  s += `<text class="zone-label" x="34" y="482">04 · 执行与证据 EXECUTION · 每部分独立工作树，验收由控制面跑</text>`;
+  s += `<text class="zone-label" x="34" y="482">04 · 执行与证据 EXECUTION · 项目级工作区 + 临时分支乐观并发，验绿才合入</text>`;
   s += _anode(36, 496, 286, 62, {
-    title: "Git worktree 隔离", val: exec.worktrees != null ? exec.worktrees : "?",
-    lines: ["每部分独立：builder/worktrees/<topic>-<id>", "不共享工作区；合并前不碰主线"], cls: inflight ? ["live"] : [],
-    tip: "worktree 隔离的是工作区，不是宿主级沙箱；验收命令由控制面在副本上执行",
+    title: "项目工作区 + 临时 worktree", val: exec.worktrees != null ? exec.worktrees : "?",
+    lines: ["<topics>/<topic>/workspace 共享主线", "并行 task 临时分支 · 验绿才合"], cls: inflight ? ["live"] : [],
+    tip: "一个 Topic 一个项目级工作区；并行波内每个 task 用轻量临时 worktree/分支乐观并发，验收失败不污染兄弟分支；合并先确定性 git merge，真撞车由单元内汇总 Agent 解决",
   });
   s += _anode(338, 496, 270, 62, {
     title: "程序验收", val: inflight ? inflight : "—",
@@ -1177,9 +1201,9 @@ function renderArchitecture(rt) {
     tip: "汇总报告落盘；外部动作形成审批包，文件丢失/越界/哈希变化会使旧审批失效",
   });
   s += _anode(910, 496, 254, 62, {
-    title: "Hermes 会话 / 交接", val: exec.sessions != null ? exec.sessions : "?",
+    title: "会话壳 / 交接", val: exec.sessions != null ? exec.sessions : "?",
     lines: ["上下文满 → 摘要 → 新会话", "同角色同槽位接管；事实包兜底"],
-    tip: "handoff 是程序机制：旧会话总结、事实包兜底、程序创建同角色新会话",
+    tip: "handoff 是程序机制：旧会话总结、事实包兜底、程序创建同角色新会话；壳内是 CLI agent / Hermes / http / api 由壳决定并写进转录",
   });
   s += _aedge("M452,420 C452,456 300,456 300,496", { cls: roleOn("executor") ? "active" : "solid", marker: "arwOn" });
   s += _aedge("M322,527 L338,527", { cls: inflight ? "active" : "solid", marker: "arwOn" });
@@ -1199,7 +1223,7 @@ function renderArchitecture(rt) {
   s += _anode(36, 628, 380, 104, {
     title: "模型网关 · 唯一出网", val: model.calls == null ? "?" : model.calls,
     lines: [
-      "llmhub / FreeLLMAPI :3001 · Magpie :3425 · OmniRoute :20128",
+      "出口由 config/providers.json 声明",
       "按 kind 选模 / 冷却 / 租约 / 供给学习",
       "租约避免并发撞同一候选；审查跨家族",
     ],
@@ -1209,7 +1233,7 @@ function renderArchitecture(rt) {
   s += _anode(432, 628, 250, 104, {
     title: "agent 消息网关", val: qsum ? qsum : "0",
     lines: [
-      "message_queue/<agent> 文件队列",
+      "message_queue/<recipient> 文件队列",
       "inotify → agent-bridge → 会话",
       "旁路：不改变流程状态",
     ],
@@ -1217,19 +1241,19 @@ function renderArchitecture(rt) {
     tip: "agent_tell / agent_room / agent_inbox / agent_read / agent_status / agent_list",
   });
   s += _anode(698, 628, 218, 104, {
-    title: "外部 Hermes 接入", val: gate.can_submit === false ? "关" : "开",
+    title: "外部接入 · Hermes / HTTP", val: gate.can_submit === false ? "关" : "开",
     lines: [
-      "Hermes :9119",
-      "stack_status / topics / workstreams",
-      "stack_handoff / submit",
+      "plugins/agent_stack · MCP 9 工具",
+      "agent-gateway :9300 · A2A / HTTP",
+      "stack_status / submit / deliveries",
     ],
     cls: gateOn ? ["live"] : ["dim"],
-    tip: "外部来源与人间为 P0；submitted 只表示受理，不等于执行",
+    tip: "外部来源与人间为 P0；是否可提交受 external.submit_enabled 与每日额度约束，读工具照常可用；submitted 只表示受理，不等于执行",
   });
   s += _anode(932, 628, 232, 104, {
     title: "持久化账本", val: store.topics != null ? store.topics : "?",
     lines: [
-      "topics/meta · workstreams · events",
+      "topics · quad units · events",
       "sessions · interventions · outbox",
       "life/flow · heartbeat · autonomy",
     ],
@@ -1268,29 +1292,51 @@ function renderArchitecture(rt) {
 }
 
 // ── 运行逻辑 ────────────────────────────────────────────────
+// 事实口径：v6.85 只有 Quad 引擎（unit.intake_cutover=true），经典十相位机已删。
+// 阶段轨画 Unit 九态（rt.store.by_quad_phase 的真实计数）与各阶段检查 C1/C2/E1/C3/C4；
+// 根节点收尾前做唯一一次 F1 终审。
 const LOGIC_STAGES = [
-  { id: "intake", label: "接入", phases: ["received", "tagged"] },
-  { id: "discover", label: "发现", phases: ["discovering"] },
-  { id: "plan", label: "规划", phases: ["planning", "dispatched"] },
-  { id: "run", label: "执行", phases: ["running"] },
-  { id: "assembly", label: "汇总", phases: ["assembling", "merging"] },
-  { id: "final", label: "终审", phases: ["final_review"] },
-  { id: "closed", label: "交付", phases: ["closed"] },
+  { id: "init", label: "初始化", en: "Init", phases: ["INIT"], gate: "",
+    tipZh: "根 Unit 建好，尚未规划", tipEn: "Root unit created, not planned yet" },
+  { id: "micro", label: "微规划", en: "Micro plan", phases: ["MICRO_PLANNING"], gate: "C1",
+    tipZh: "C1 微观计划：正向只规划 explorer；direct 跳过 C2/C3 但必须有 verify_commands",
+    tipEn: "C1 micro planning: initially plans only explorer; direct skips C2/C3 but requires verify_commands" },
+  { id: "explore", label: "探索", en: "Explore", phases: ["EXPLORING"], gate: "C2",
+    tipZh: "explorer 读代码、跑命令、收敛 unknowns；C2 只判前期探索",
+    tipEn: "explorer reads code, runs commands, resolves unknowns; C2 judges only the early exploration" },
+  { id: "agg", label: "聚合", en: "Aggregate", phases: ["AGGREGATING"], gate: "C3",
+    tipZh: "收拢子 Unit 的 forward_out / reverse_out；C3 判聚合",
+    tipEn: "Collects child forward_out / reverse_out; C3 judges the aggregation" },
+  { id: "macro", label: "宏规划", en: "Macro plan", phases: ["MACRO_PLANNING"], gate: "C4",
+    tipZh: "C4 只判：继续拆 / 转执行 / 收尾；拆分至少 2 个可独立交付子目标",
+    tipEn: "C4 judges only: split more / move to execution / wrap up; macro split needs at least 2 independently deliverable sub-goals" },
+  { id: "exec", label: "执行", en: "Execute", phases: ["EXECUTING"], gate: "E1",
+    tipZh: "executor 在隔离分支/临时 worktree 改文件并跑验收；E1 判执行产物；可动态委派子 Unit",
+    tipEn: "executor edits in an isolated branch/temp worktree and runs verification; E1 judges execution output; child units can be delegated dynamically" },
+  { id: "wait", label: "等子单元", en: "Wait children", phases: ["WAITING_CHILDREN"], gate: "",
+    tipZh: "父级等待子 Unit 交付；子 Unit 失败先局部隔离，父级拿 partial_delivery 后重试或显式降级",
+    tipEn: "Parent waits for child units; a failed child is isolated first, and the parent retries (replaces_unit_id) or degrades explicitly after partial_delivery" },
+  { id: "done", label: "完成 / 失败", en: "Done / failed", phases: ["COMPLETED", "FAILED"], gate: "F1",
+    tipZh: "根 Unit 收尾前做一次 F1 独立终审；通过后 deliverables.collect 收口",
+    tipEn: "The root unit gets one independent F1 final review before finishing; then deliverables.collect gathers output" },
 ];
+const LOGIC_STEP_OF = { INIT: 0, MICRO_PLANNING: 1, EXPLORING: 2,
+  AGGREGATING: 3, MACRO_PLANNING: 3, EXECUTING: 4, WAITING_CHILDREN: 4,
+  COMPLETED: 6, FAILED: 6 };
 const LOGIC_NEXT = {
-  received: "进入规划；自主来源先走发现",
-  tagged: "标签已就绪，进入规划",
-  discovering: "探索者调研 → 检查者评估；通过后立项并进入规划",
-  planning: "规划者拆解 → 程序确定性闸 → 检查者审查；通过后落工作流",
-  dispatched: "工作流入库，进入按依赖分波的并行执行",
-  running: "按波执行：执行者 → 程序验收 → 检查者审查 → 提交合并",
-  assembling: "汇总者拼装 → 程序验收 → 检查者审查；缺陷可定点回打",
-  merging: "清理未收敛部分，进入高 rank 跨家族终审",
-  final_review: "终审复核工作区/报告/diff；不过则打回汇总或按归属回打",
-  closed: "已交付；知识沉淀与 Epic 里程碑推进",
-  paused: "等待恢复：人工暂停不自醒；上游/预算按冷却恢复",
-  failed: "等待自动重试，或人工放回队列",
-  quarantined: "已隔离：不占队列，人工明确重试才回到流程",
+  received: ["已受理：即将打标签并建根 Unit（INIT）", "Accepted: tagging and root unit (INIT) next"],
+  tagged: ["标签已就绪；进入根 Unit 微观规划（C1）", "Tags ready; entering root-unit micro planning (C1)"],
+  discovering: ["探索阶段：Quad 引擎下由 Unit 的 EXPLORING 与 C2 推进", "Exploration: driven by unit EXPLORING and C2 under the Quad engine"],
+  planning: ["规划阶段：Quad 引擎下由 C1 微观计划与 C4 拆分决策推进", "Planning: driven by C1 micro plan and C4 split decisions under the Quad engine"],
+  dispatched: ["已派发：同阶段无依赖 task 默认并行，真实并发由容量准入控制", "Dispatched: independent tasks in the same stage run in parallel, bounded by capacity admission"],
+  running: ["Quad 推进中：按 Unit 九态与 C1/C2/E1/C3/C4 递归执行；根 Unit 收尾前做 F1 终审", "Quad in progress: recursing through the nine unit states and C1/C2/E1/C3/C4; the root unit finishes with F1"],
+  assembling: ["汇总中：Quad 引擎下由父级 C3 聚合子 Unit 交付", "Assembling: the parent aggregates child deliveries under C3"],
+  merging: ["合并收口：验绿改动合入共享主线，未收敛分支被清理", "Merging: verified changes land on the shared mainline and unconverged branches are cleaned up"],
+  final_review: ["根节点 F1 终审：过则交付；不过按缺陷归属逐层打回直接子节点", "Root F1 final review: pass delivers; otherwise defects are sent back layer by layer to direct children"],
+  closed: ["已交付：产物收口到 ~/deliverables/<topic>/；外部来源写 delivery-outbox", "Delivered: output is collected under ~/deliverables/<topic>/; external sources also get delivery-outbox"],
+  paused: ["暂停中：人工暂停不自醒；安全点暂停等待恢复或树外干预", "Paused: manual pauses do not self-resume; safe-point pauses wait for resumption or out-of-tree intervention"],
+  failed: ["失败：自动复盘重试（有上限）或人工放回；有界重试后仍无进展则隔离归档，不伪造交付", "Failed: bounded auto retry or manual return; quarantined when bounded retry makes no progress, never faked as delivered"],
+  quarantined: ["已隔离：不占队列与槽位，人工明确重试才回到流程", "Quarantined: takes no queue slot; only an explicit manual retry returns it to the flow"],
 };
 function stageOf(phase) {
   const i = LOGIC_STAGES.findIndex((s) => s.phases.includes(phase));
@@ -1302,100 +1348,149 @@ function effectivePhase(d, rt) {
   if (d.phase === "failed" || d.phase === "quarantined") return d.failed_at_phase || "";
   return d.phase;
 }
-function renderLogicRail(rt, phase) {
-  const ph = {}; (rt.phases || []).forEach((p) => ph[p.phase] = p);
-  const idx = stageOf(phase);
+function quadPhaseOf(d, rt) {
+  const t = d && d.quad_tree;
+  if (t && t.phase) return String(t.phase);
+  const cur = (rt || {}).current || {};
+  if (cur.quad && cur.quad.unit_phase) return String(cur.quad.unit_phase);
+  return "";
+}
+function renderLogicRail(rt, unitPhase) {
+  const by = ((rt || {}).store || {}).by_quad_phase || {};
+  const idx = stageOf(unitPhase);
   $("#logic-rail").innerHTML = LOGIC_STAGES.map((st, i) => {
-    const n = st.phases.reduce((a, p) => a + ((ph[p] || {}).count || 0), 0);
+    const n = st.phases.reduce((a, p) => a + (Number(by[p]) || 0), 0);
     const hot = idx === i;
-    const done = idx > i || phase === "closed";
+    const done = idx >= 0 && idx > i;
     const cls = ["lx-stage", hot ? "hot" : "", done ? "done" : "", (!n && !hot) ? "dim" : ""].join(" ");
-    const tip = (st.phases.map((p) => `${phaseLabel(p)} ${(ph[p] || {}).count || 0}`).join(" · "));
-    return `<div class="${cls}" title="${esc(tip)}" tabindex="0" role="button" onclick="topoGo('${jsArg(st.phases.join(","))}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();topoGo('${jsArg(st.phases.join(","))}')}">
-      <span class="sn">0${i + 1}</span><span class="sl">${esc(st.label)}</span><span class="sc">${n}</span></div>`;
+    const tip = tr(st.tipZh, st.tipEn) + " · " +
+      st.phases.map((p) => `${phaseLabel(p)} ${Number(by[p]) || 0}`).join(" · ");
+    const gate = st.gate ? `<span class="lx-gate" title="${esc(tr("阶段检查", "Stage check"))}">${esc(st.gate)}</span>` : "";
+    return `<div class="${cls}" title="${esc(tip)}" tabindex="0" role="button" onclick="setTab('topology')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();setTab('topology')}">
+      <span class="sn">0${i + 1}</span><span class="sl">${esc(tr(st.label, st.en))}${gate}</span><span class="sc">${n}</span></div>`;
   }).join("");
 }
-function renderLogicSeq(phase) {
-  const idx = stageOf(phase);
-  const stepCls = (i) => ["lx-step", idx === i ? "hot" : "", idx > i || phase === "closed" ? "done" : ""].join(" ");
+function renderLogicSeq(unitPhase) {
+  const idx = LOGIC_STEP_OF[unitPhase] ?? -1;
+  const stepCls = (i) => {
+    const cross = i === 5;
+    const hot = !cross && idx === i;
+    const done = !cross && idx >= 0 && i < idx;
+    return ["lx-step", hot ? "hot" : "", done ? "done" : "", cross ? "cross" : ""].join(" ");
+  };
   const actor = (kind, text) => `<span class="lx-actor ${kind}">${esc(text)}</span>`;
-  const io = (a, b) => `<div class="lx-io"><div class="io"><span>输入</span><b>${esc(a)}</b></div><div class="io"><span>输出</span><b>${esc(b)}</b></div></div>`;
+  const io = (a, b) => `<div class="lx-io"><div class="io"><span>${esc(tr("输入", "input"))}</span><b>${esc(a)}</b></div>` +
+    `<div class="io"><span>${esc(tr("输出", "output"))}</span><b>${esc(b)}</b></div></div>`;
   const steps = [
     `<div class="${stepCls(0)}"><div class="lx-n">01</div><div class="lx-card">
-      <div class="lx-head"><b>受理与排队</b><span class="lx-actors">${actor("program", "程序 intake")}${actor("human", "人")}${actor("human", "外部 Hermes")}${actor("model", "自主线")}</span><span class="r">无模型调用</span></div>
-      <p>目标先过复杂度闸：简单目标直接由 Hermes 处理；复杂目标走 Epic 切片或单 topic。来源决定优先级：人 / 外部 = P0，管理者 = P2，自主 = P3。P0 在安全点让低优先 topic 暂停，不强杀正在执行的会话。</p>
-      ${io("一句目标 / 来源 / 标签", "topic(received) · 队列位置 · 事件")}
+      <div class="lx-head"><b>${esc(tr("受理与根 Unit", "Intake and root unit"))}</b><span class="lx-actors">${actor("program", tr("程序 intake", "program intake"))}${actor("human", tr("人", "human"))}${actor("human", tr("外部", "external"))}${actor("model", tr("自主线", "autonomy"))}</span><span class="r">${esc(tr("无模型调用", "no model call"))}</span></div>
+      <p>${esc(tr(
+        "目标从控制台、CLI 或外部信箱进入成为 Topic：打标签、定来源与优先级（人 / 外部 = P0，管理者 = P2，自主 = P3；P0 在安全点让低优先 Topic 暂停，不强杀在飞会话）。Quad 是唯一引擎（unit.intake_cutover=true），legacy topic 明确拒绝、不假装执行。受理后建根 Unit（unit_kind=container），九态从 INIT 起步。",
+        "A goal enters from the console, CLI or the external mailbox and becomes a Topic: tagged, assigned a source and priority (human / external = P0, manager = P2, autonomy = P3; P0 pauses lower-priority topics at safe points but never kills running sessions). Quad is the only engine (unit.intake_cutover=true); legacy topics are rejected explicitly rather than pretended to run. A root unit (unit_kind=container) is then created and starts in INIT."))}</p>
+      ${io(tr("一句目标 / 来源 / 标签", "one goal / source / tags"), tr("Topic · 根 Unit(INIT) · 事件", "Topic · root Unit (INIT) · events"))}
     </div></div>`,
     `<div class="${stepCls(1)}"><div class="lx-n">02</div><div class="lx-card">
-      <div class="lx-head"><b>发现（仅自主来源）</b><span class="lx-actors">${actor("model", "探索者")}${actor("checker", "检查者")}</span><span class="r">探索 ⇄ 检查</span></div>
-      <p>探索者带着知识沉淀与来源证据调研，产出 Finding；检查者判断来源、证据与可执行性。不过就带着意见再查，外层 discovery_rounds、内层 review_rounds 都有限额。通过后绑定 Finding；自主线则立项为新 topic，再进入规划。</p>
-      ${io("种子：管理者提议 / 探索者发现 / 失败模式", "Finding · planning（或新 topic）")}
+      <div class="lx-head"><b>${esc(tr("微观规划 C1", "Micro planning C1"))}</b><span class="lx-actors">${actor("program", tr("预算信封 / 证据包", "budget envelope / evidence pack"))}${actor("model", tr("planner", "planner"))}${actor("checker", "C1 " + tr("检查者", "checker"))}</span><span class="r">${esc(tr("默认 solo，能拆才拆", "solo by default; split only when it pays"))}</span></div>
+      <p>${esc(tr(
+        "根 Unit 先探索、再决定拆分：只有并行、上下文隔离或风险隔离的收益超过协调成本才拆（默认 solo）。C1 判微观计划：正向只允许先规划 explorer；父级反向整合 executor 的计划在子 Unit 交付后按真实产出动态生成。planner 可见预算信封与确定性证据包（工作区索引 / 测试 / 兄弟 spec / 失败史），子 Unit budget_share 合计 ≤ 0.85 并下沉为 calls / tokens / 时长配额。execution_mode=direct 时单会话探+写+自测，跳过 C2/C3 冗余审查，但必须有可执行 verify_commands（rubric-only 自动升 standard）。",
+        "The root unit explores first and only then decides whether to split: split only when parallelism, context isolation or risk isolation outweighs coordination cost (solo by default). C1 judges the micro plan: initially it may only schedule explorer; the parent-side integration executor plan is generated dynamically from real child output once children deliver. The planner sees the budget envelope and a deterministic evidence pack (workspace index / tests / sibling specs / failure history); child budget_share sums to ≤ 0.85 and trickles down into calls / tokens / duration quotas. With execution_mode=direct a single session explores, writes and self-tests, skipping the redundant C2/C3 reviews, but it must have runnable verify_commands (rubric-only is raised to standard)."))}</p>
+      ${io(tr("目标 + 预算信封 + 证据包", "goal + budget envelope + evidence pack"), tr("微观计划 · C1 裁决（explorer 任务 / 直接执行）", "micro plan · C1 verdict (explorer tasks / direct execution)"))}
     </div></div>`,
     `<div class="${stepCls(2)}"><div class="lx-n">03</div><div class="lx-card">
-      <div class="lx-head"><b>规划与拆解</b><span class="lx-actors">${actor("model", "规划者")}${actor("program", "程序 plan_check")}${actor("checker", "检查者")}</span><span class="r">确定性闸先于模型闸</span></div>
-      <p>规划者按“可独立交付的部分”拆解，每部分声明 agent、write_set、read_set、verify_commands、depends_on。程序先验 ID、依赖、写集冲突、验收命令能否失败、目标覆盖；检查者再独立审计划。不过就返工，最多 review_rounds 轮。</p>
-      ${io("目标 + 上一轮缺陷 + 人的意见", "workstreams · dispatched")}
+      <div class="lx-head"><b>${esc(tr("探索与 C2（只判前期探索）", "Exploration and C2 (early exploration only)"))}</b><span class="lx-actors">${actor("model", tr("explorer", "explorer"))}${actor("program", tr("容量准入", "capacity admission"))}${actor("checker", "C2 " + tr("检查者", "checker"))}</span><span class="r">${esc(tr("unknowns 要先经证据 confirm/revise", "unknowns need evidence confirm/revise first"))}</span></div>
+      <p>${esc(tr(
+        "explorer 在一个 Topic 一个项目级隔离工作区（<topics>/<topic>/workspace）里读代码、跑命令、收敛 unknowns；同阶段无依赖 task 默认并行，真实并发由 capacity 准入（内存 / CPU / API / 槽位）控制，没有实测样本时先放 1 路取样。C2 只判前期探索是否足以支撑下一步；若探索声明 unknowns 或输出 PLAN_CHANGE:，executor 计划必须先经证据 confirm/revise。",
+        "explorer reads code, runs commands and resolves unknowns inside the per-topic project workspace (<topics>/<topic>/workspace). Independent tasks in the same stage run in parallel by default; real concurrency is gated by capacity admission (memory / CPU / API / slots), starting with one sampler when no measurement exists yet. C2 judges only whether early exploration is enough for the next step; if exploration declares unknowns or emits PLAN_CHANGE:, the executor plan must first pass evidence confirm/revise."))}</p>
+      ${io(tr("微观计划 + 工作区证据", "micro plan + workspace evidence"), tr("探索结果 · unknowns · C2 裁决", "exploration result · unknowns · C2 verdict"))}
     </div></div>`,
     `<div class="${stepCls(3)}"><div class="lx-n">04</div><div class="lx-card">
-      <div class="lx-head"><b>并行执行（核心）</b><span class="lx-actors">${actor("program", "程序调度")}${actor("model", "执行者 / 子规划者")}${actor("program", "程序验收")}${actor("checker", "检查者")}</span><span class="r">按依赖分波</span></div>
-      <p>调度器按 depends_on 与写集冲突分波，同波写集不相交；波内并行受意愿值与设备容量双重限制。每一部分都走同一条流水线：</p>
-      <ul class="lx-sub">
-        <li><em>4.1</em><span><b>执行者</b>在自己的 git worktree 里改文件，只拿到这一部分的材料、历史缺陷与明确写集。</span></li>
-        <li><em>4.2</em><span><b>程序执行 verify_commands</b>。失败就让执行者带着失败输出重做，最多 3 次；恒真命令会被拦，空验收补基础检查。</span></li>
-        <li><em>4.3</em><span><b>检查者在产物副本上审查</b>，缺陷必须给出 where / what / fix；通过后程序才 commit + merge。</span></li>
-        <li><em>4.4</em><span>缺陷重复、A-B-A 或连续大部重叠会触发<b>独立仲裁</b>；仲裁排除生产者与原裁判家族。</span></li>
-        <li><em>4.5</em><span>上游没跑成 → 退回待办，不判产物失败；停止中 → 不记产物好坏；真正不合格 → blocked/stalled。</span></li>
-      </ul>
-      ${io("一个就绪部分 + 历史缺陷", "产物 · 验收证据 · 审查裁决 · succeeded")}
+      <div class="lx-head"><b>${esc(tr("聚合与拆分决策 C3 / C4", "Aggregation and split decision C3 / C4"))}</b><span class="lx-actors">${actor("model", tr("assembler", "assembler"))}${actor("checker", "C3 / C4 " + tr("检查者", "checker"))}</span><span class="r">${esc(tr("继续拆 / 转执行 / 收尾", "split / execute / wrap up"))}</span></div>
+      <p>${esc(tr(
+        "Unit 目录三分区：private 永不对外、forward_out 给摘要与细节、reverse_out 给 manifest 与产物，父节点持有 contracts/ 兄弟接口契约。子 Unit 交付后父级收产物并聚合（C3），C4 只判三件事：继续拆 / 转执行 / 收尾。Macro 拆分要求至少 2 个可独立交付的子目标；unit.dynamic_budget=true 时 max_total_units=0、max_depth=0 由真实 calls / tokens / 时长推导，不设固定树深。契约正向协商（ContractCR）上限 2 轮，升级到 v2 只精准刷新绑定旧版本的受影响分支；跨深度依赖支持经 LCA 的 contracts/exports/<key> 契约级提前发布，READY 即可提前消费。",
+        "Each unit directory has three zones: private (never shared), forward_out (summary + details) and reverse_out (manifest + artifacts); the parent holds contracts/ for sibling interfaces. After children deliver, the parent collects and aggregates (C3), and C4 judges exactly three options: split more / move to execution / wrap up. A macro split requires at least 2 independently deliverable sub-goals; with unit.dynamic_budget=true, max_total_units=0 and max_depth=0 are derived from real calls / tokens / duration with no fixed tree depth. Forward contract negotiation (ContractCR) is capped at 2 rounds, and a v2 upgrade refreshes only affected branches bound to the old version; cross-depth dependencies can publish early at contract level via the LCA's contracts/exports/<key>, consumable once READY."))}</p>
+      ${io(tr("子 Unit forward_out / reverse_out + 兄弟契约", "child forward_out / reverse_out + sibling contracts"), tr("C3 聚合裁决 + C4 决策（继续拆 / 转执行 / 收尾）", "C3 aggregation verdict + C4 decision (split / execute / wrap up)"))}
     </div></div>`,
     `<div class="${stepCls(4)}"><div class="lx-n">05</div><div class="lx-card">
-      <div class="lx-head"><b>汇总与定点回打</b><span class="lx-actors">${actor("model", "汇总者")}${actor("program", "程序验收")}${actor("checker", "检查者")}</span><span class="r">merge 在汇总阶段完成</span></div>
-      <p>汇总者在独立工作树里拼装各部分、跑集成测试、写交付报告。程序验报告存在、非空、写明测试结果；检查者审整体。缺陷若能唯一映射到某个 write_set，只重开负责的工作流及其依赖，最多 assembly_rework 次；归属不清则交由汇总者定位，不猜 id。</p>
-      ${io("各部分结果 + 打回意见", "report.md · merging")}
+      <div class="lx-head"><b>${esc(tr("执行 E1 与动态委派", "Execution E1 and dynamic delegation"))}</b><span class="lx-actors">${actor("program", tr("容量准入 / 验收 / 合并", "admission / verify / merge"))}${actor("model", tr("executor", "executor"))}${actor("checker", "E1 " + tr("检查者", "checker"))}</span><span class="r">${esc(tr("验绿才合入共享主线", "only green changes land on the mainline"))}</span></div>
+      <p>${esc(tr(
+        "同阶段无依赖 task 默认并行，写集 write_set 只是软分工建议：并行波内每个 task 用轻量临时 worktree / 分支乐观并发。程序执行 verify_commands（失败就让 executor 带着输出重做），E1 判执行产物，缺陷带 where / what / fix；隔离改动验绿才合入共享主线，验收失败不污染兄弟分支。合并先确定性 git merge，无冲突直接过并记录真实变更清单，真撞车由单元内汇总 Agent 解决。lead executor 可用 DELEGATION_JSON 动态追加子 Unit（允许单子节点、每波 ≤6、每 Unit ≤3 波），父级等待后恢复原任务整合。子 Unit 失败先局部隔离：健康兄弟继续，父级拿到 partial_delivery 后必须换策略重试（replaces_unit_id 替代退役旧分支）或显式降级，不能藏失败。",
+        "Independent tasks in the same stage run in parallel by default; write_set is only a soft division hint, and each task in a parallel wave works optimistically on a lightweight temporary worktree / branch. The program runs verify_commands (on failure the executor redoes the work with the output) and E1 judges execution output with defects carrying where / what / fix; only verified changes land on the shared mainline so failed verification never pollutes sibling branches. Merging tries deterministic git merge first, fast-passes on no conflict and records the real change list; true collisions are resolved by the unit's assembly agent. The lead executor may append child units dynamically via DELEGATION_JSON (single child allowed, ≤6 per wave, ≤3 waves per unit), and the parent resumes its task afterwards. A failed child is isolated locally: healthy siblings continue, and the parent must retry with a different strategy (replaces_unit_id retires the old branch) or degrade explicitly after receiving partial_delivery, never hiding the failure."))}</p>
+      ${io(tr("executor 计划 + 就绪队列", "executor plan + ready queue"), tr("验绿改动 · E1 裁决 · 合并清单", "verified changes · E1 verdict · merge manifest"))}
     </div></div>`,
     `<div class="${stepCls(5)}"><div class="lx-n">06</div><div class="lx-card">
-      <div class="lx-head"><b>合并与终审</b><span class="lx-actors">${actor("program", "程序 merging")}${actor("checker", "终审检查者")}</span><span class="r">高 rank · 独立裁判</span></div>
-      <p>合并前把仍 blocked/stalled 的工作流明示取消，报告必须如实少说。终审由程序选一个 rank 达标的独立裁判，带只读工具复核工作区、报告与 diff；需要时可排除生产者家族。不通过就打回汇总，或按缺陷归属回打工作流；最多 final_rounds 轮。</p>
-      ${io("工作区 · 报告 · diff · 生产者模型", "通过 → closed；否则回退")}
+      <div class="lx-head"><b>${esc(tr("打回、升级与树外治理（横切全阶段）", "Send-back, escalation and out-of-tree governance (cross-cutting)"))}</b><span class="lx-actors">${actor("program", tr("逐层打回 / 安全点", "layer-by-layer send-back / safe point"))}${actor("human", tr("树外 Topic Manager", "out-of-tree Topic Manager"))}</span><span class="r">${esc(tr("不跨层穿透", "never pierces layers"))}</span></div>
+      <p>${esc(tr(
+        "失败与返工有结构化缺陷与轮次上限（pipeline.max_rework / max_replan / max_handoffs 等面板值）。任意层父级通过 quad_rework.reject_child 严格逐层打回直接子节点，禁止跨层穿透，深层目标逐层传导；同指纹 / 超次触顶时在安全点暂停并唤醒树外 Topic Manager，连续两次相同 error_fingerprint 即软挂起分支，不直接判整棵树死刑，也不伪造成功。树外 Topic Manager 经 quad_intervention 指令队列在安全点执行 inject_directive / prune_and_replan / force_split / force_merge / arbitrate_contract；只有无解或全局预算熔断时才停机上报。",
+        "Failures and rework carry structured defects and round caps (pipeline.max_rework / max_replan / max_handoffs and other panel values). Any parent sends work back strictly to its direct children via quad_rework.reject_child; piercing layers is forbidden and deeper goals propagate layer by layer. On repeated fingerprints or topping out, the branch pauses at a safe point and wakes the out-of-tree Topic Manager; two identical error_fingerprint values soft-suspend the branch instead of killing the whole tree or faking success. The Topic Manager executes inject_directive / prune_and_replan / force_split / force_merge / arbitrate_contract at safe points through the quad_intervention queue; only unresolvable cases or a global budget breaker stop and report."))}</p>
+      ${io(tr("缺陷 / 升级单 / 契约僵局", "defects / escalations / contract impasse"), tr("打回票（直接子节点）· 干预指令 · 暂停或隔离", "send-back ticket (direct child) · intervention directive · pause or quarantine"))}
     </div></div>`,
     `<div class="${stepCls(6)}"><div class="lx-n">07</div><div class="lx-card">
-      <div class="lx-head"><b>交付与学习</b><span class="lx-actors">${actor("program", "程序")}${actor("store", "账本 / 知识")}</span><span class="r">只有真实收敛才关闭</span></div>
-      <p>写入 closed_reason、交付报告、知识沉淀与经验教训；Epic 推进里程碑并立下一个切片；自主线产出账 +1。全 BLOCKED、重试用尽或评审不达深度都不会被写成“成功”。</p>
-      ${io("终审通过 + 报告", "closed · 知识 / 报告 / 下一片")}
+      <div class="lx-head"><b>${esc(tr("根节点 F1 终审与交付", "Root F1 final review and delivery"))}</b><span class="lx-actors">${actor("program", "F1 " + tr("程序", "program"))}${actor("checker", tr("独立检查者", "independent checker"))}${actor("store", tr("deliverables 收口", "deliverables collect"))}</span><span class="r">${esc(tr("交付前唯一终审", "the only pre-delivery final review"))}</span></div>
+      <p>${esc(tr(
+        "根 Unit 收尾前做一次 F1 独立终审（standard / full 默认要求跨模型家族盲审，单家族明确降级并提高阈值）；不过则按缺陷归属严格逐层打回直接子节点（F1 打回触顶软挂起并通知 Topic Manager）。通过后根 Unit 终态 COMPLETED，deliverables.collect 把各 Unit phase3_aggregated/manifest.json 的产物收口到 ~/deliverables/<topic>/（files/units/<unit_id>/...）；外部来源同时写 delivery-outbox，按 reply_to 供原会话取回。有界重试 / 重规划后仍无进展 → 隔离归档，不伪造交付；读不到的数写 null 不写 0。",
+        "Before the root unit finishes it gets one independent F1 final review (standard / full require cross-model-family blind review by default; a single family is explicitly flagged as degraded with a raised threshold). On failure, defects go back strictly layer by layer to direct children (topping out soft-suspends and notifies the Topic Manager). On pass the root unit ends COMPLETED and deliverables.collect gathers each unit's phase3_aggregated/manifest.json output under ~/deliverables/<topic>/ (files/units/<unit_id>/...); external sources also get delivery-outbox, retrievable by reply_to. When bounded retry / replanning still makes no progress, the branch is quarantined and archived, never faked as delivered; unreadable numbers are null, not 0."))}</p>
+      ${io(tr("全部 Unit 的 forward_out / manifest · F1 裁决", "all unit forward_out / manifests · F1 verdict"), tr("completed · ~/deliverables/<topic>/ · delivery-outbox", "completed · ~/deliverables/<topic>/ · delivery-outbox"))}
     </div></div>`,
   ];
   $("#logic-seq").innerHTML = steps.join("");
 }
 function renderLogicLoops(rt) {
-  const b = rt.budget || {};
-  const lim = ((rt.inputs || {}).autonomy || {}).limits || {};
-  const fmtH = (s) => {
-    s = Number(s) || 0;
-    return s >= 3600 ? (s / 3600) + "h" : s + "s";
-  };
+  const q = rt.quad_budget || {};
+  if (q.error) {
+    $("#logic-loops").innerHTML = `<div class="empty">${esc(tr("面板预算读取失败；不是零值。", "Panel budget unavailable; these are not zeros."))} ${esc(q.error)}</div>`;
+    $("#logic-budget-note").textContent = tr("预算读取失败", "budget unavailable");
+    return;
+  }
+  const num = (v) => v == null ? "?" : String(v);
+  const dyn = q.dynamic_budget === true;
+  const units = dyn && Number(q.max_total_units) === 0 ? tr("动态", "dynamic") : num(q.max_total_units);
+  const depth = Number(q.max_depth) === 0 ? tr("动态", "dynamic") : num(q.max_depth);
   const loops = [
-    [b.review_rounds, "轮", "内层审查环", "探索 / 规划 / 执行 / 汇总共用：生产 → 检查 → 返工 → 再判"],
-    [3, "次", "验证返工", "执行者的 verify_commands 未通过时，带着失败输出重做"],
-    [b.assembly_rework, "次", "汇总定点回打", "缺陷唯一映射到 write_set 时，只重开该部分及其依赖"],
-    [`${b.discovery_rounds}/${b.plan_rounds}/${b.running_rounds}/${b.assembly_rounds}/${b.final_rounds}`, "外层次数", "阶段外层预算", "探索 / 规划 / 执行 / 汇总 / 终审各能跑几班"],
-    [`${fmtH(lim.interval_s || 3600)} / ${fmtH(lim.manager_every_s || 21600)}`, "探索 / 体检", "自主节律", `空闲 ${lim.idle_grace_s || 600}s 后；每日自主 ${lim.max_per_day ?? 12} 次上限`],
-    [b.infra_rounds, "次", "上游自保", `连续不可用后暂停，冷却 ${Math.round((b.resume_cooldown_s || 900) / 60)} 分钟后恢复；停止不记故障`],
+    [units, tr("个", "units"), tr("Unit 总数上限", "Unit cap"),
+      dyn ? tr("unit.dynamic_budget=true：0 = 不设固定上限，由真实 calls / tokens / 时长推导",
+        "unit.dynamic_budget=true: 0 means no fixed cap; derived from real calls / tokens / duration")
+        : tr("固定上限：子 Unit budget_share 合计 ≤ 0.85，父级保留 ≥ 15%",
+          "Fixed cap: child budget_share sums to ≤ 0.85, the parent keeps ≥ 15%")],
+    [depth, tr("层", "levels"), tr("递归深度上限", "Depth cap"),
+      Number(q.max_depth) === 0
+        ? tr("unit.max_depth=0：不设固定树深，由动态预算决定拆到哪",
+          "unit.max_depth=0: no fixed tree depth; dynamic budget decides how deep to split")
+        : tr("unit.max_depth>0：硬上限，超过不再拆", "unit.max_depth>0: hard cap, no deeper splitting")],
+    [num(q.max_rework), tr("轮", "rounds"), tr("返工上限", "Rework cap"),
+      tr("pipeline.max_rework：检查者打回后允许返工几轮；触顶交树外 Topic Manager",
+        "pipeline.max_rework: rework rounds allowed after a checker reject; topping out goes to the out-of-tree Topic Manager")],
+    [`${num(q.max_replan)} / ${num(q.max_repair)}`, tr("重规划 / 修复", "replan / repair"), tr("两组预算", "Budget lanes"),
+      tr(`pipeline.max_replan 次重规划 · unit.max_repair 次单元修复 · pipeline.max_handoffs=${num(q.max_handoffs)} 次交接`,
+        `pipeline.max_replan replans · unit.max_repair unit repairs · pipeline.max_handoffs=${num(q.max_handoffs)} handoffs`)],
+    [`${fmtK(q.topic_max_calls)} / ${fmtK(q.topic_max_tokens)}`, "calls / tokens", tr("单主题预算", "Per-topic budget"),
+      tr(`unit.topic_max_calls / topic_max_tokens 软上限；超出禁止新委派 · 契约修订上限 ${num(q.contract_revision_cap)} 轮`,
+        `unit.topic_max_calls / topic_max_tokens soft caps; no new delegation beyond them · contract revision cap ${num(q.contract_revision_cap)} rounds`)],
+    [num(q.max_concurrent), tr("槽位", "slots"), tr("并发会话槽", "Concurrent session slots"),
+      tr(`concurrency.max_concurrent（auto=自动推导）· flow.wave_concurrency=${num(q.wave_concurrency)} 是意愿值 · 实际受容量准入（内存 / CPU / API）收紧 · 自动重试 ≤ ${num(q.auto_retry_max)} 次`,
+        `concurrency.max_concurrent (auto = derived) · flow.wave_concurrency=${num(q.wave_concurrency)} is a willingness value · capacity admission tightens it by memory / CPU / API · auto retry ≤ ${num(q.auto_retry_max)}`)],
   ];
   $("#logic-loops").innerHTML = loops.map(([v, u, l, d]) => {
     const vs = String(v == null ? "?" : v);
     return `<div class="lx-loop"><div class="lv"><b style="font-size:${vs.length > 5 ? 16 : 23}px">${esc(vs)}</b><span>${esc(u)}</span></div>
       <div class="ll">${esc(l)}</div><div class="ld">${esc(d)}</div></div>`;
   }).join("");
-  $("#logic-budget-note").textContent = `review ${b.review_rounds} · 外层 ${b.discovery_rounds}/${b.plan_rounds}/${b.running_rounds}/${b.assembly_rounds}/${b.final_rounds}`;
+  $("#logic-budget-note").textContent = tr("面板现值 · config/limits.json",
+    "live panel values · config/limits.json") + " · " + tr("动态预算 ", "dynamic budget ") + (dyn ? tr("开", "on") : tr("关", "off"));
 }
 function renderLogicMeta(rt) {
   const cur = rt.current || {}, model = ((rt.gateways || {}).model || {}).today || {};
   const auto = (rt.inputs || {}).autonomy || {};
+  const up = (cur.quad && cur.quad.unit_phase) || "";
+  const where = cur.name
+    ? ((up ? phaseLabel(up) : phaseLabel(cur.phase || "")) + " · " + short(cur.name, 26))
+    : tr("空闲", "idle");
+  const autoTxt = auto.enabled === false ? tr("关", "off")
+    : auto.enabled === true ? tr("开", "on") : tr("未知", "unknown");
   $("#logic-meta").innerHTML = [
-    `<span class="chip-live">推进器 <b>${esc(PHASE_CN[(cur.quad && cur.quad.unit_phase) || cur.phase] || (cur.quad && cur.quad.unit_phase) || cur.phase || "空闲")}</b></span>`,
-    `<span class="chip-live">在飞 <b>${rt.store ? rt.store.open ?? "?" : "?"}</b></span>`,
-    `<span class="chip-live">自主 <b>${auto.enabled === false ? "关" : "开"}</b></span>`,
-    `<span class="chip-live">今日模型调用 <b>${model.calls == null ? "?" : model.calls}</b></span>`,
+    `<span class="chip-live">${esc(tr("唯一引擎", "only engine"))} <b>Quad</b> · ${esc(where)}</span>`,
+    `<span class="chip-live">${esc(tr("在飞主题", "Open topics"))} <b>${rt.store ? (rt.store.open ?? "?") : "?"}</b></span>`,
+    `<span class="chip-live">${esc(tr("自主", "Autonomy"))} <b>${esc(autoTxt)}</b></span>`,
+    `<span class="chip-live">${esc(tr("今日模型调用", "Model calls today"))} <b>${model.calls == null ? "?" : esc(model.calls)}</b></span>`,
   ].join("");
 }
 function renderLogicTopicSelect(rt) {
@@ -1410,7 +1505,7 @@ function renderLogicTopicSelect(rt) {
   const sel = $("#logic-topic");
   sel.innerHTML = rows.map((x) =>
     `<option value="${esc(x.name)}"${x.name === state.logicTopic ? " selected" : ""}>${esc(phaseLabel(x.phase || "?"))} · ${esc(short(x.name, 44))}</option>`).join("")
-    || `<option value="">没有在飞主题</option>`;
+    || `<option value="">${esc(tr("没有在飞主题", "No open topics"))}</option>`;
 }
 function _quadTreeSummary(tree) {
   const nodes = [];
@@ -1430,7 +1525,9 @@ function _quadTreeSummary(tree) {
 function renderLogicLive(d, g) {
   const el = $("#logic-live");
   if (!d) {
-    el.innerHTML = `<div class="lx-empty">${state.logicTopic ? "正在读取当前进度…" : "没有选中主题。系统此刻空闲，或所有目标都已结束。"}</div>`;
+    el.innerHTML = `<div class="lx-empty">${esc(state.logicTopic
+      ? tr("正在读取当前进度…", "Loading current progress…")
+      : tr("没有选中主题。系统此刻空闲，或所有目标都已结束。", "No topic selected. The system is idle, or every goal has finished."))}</div>`;
     return;
   }
   const quad = d.quad_tree ? _quadTreeSummary(d.quad_tree) : null;
@@ -1476,7 +1573,7 @@ function renderLogicLive(d, g) {
         ? `<div class="lx-next" style="background:rgba(var(--bad-rgb),.07);box-shadow:inset 0 0 0 1px rgba(var(--bad-rgb),.2)">
         <span style="color:var(--bad)">${esc(tr("已隔离", "Quarantined"))}</span><b>${esc(d.quarantine_reason || d.closed_reason || tr("原因未记录", "reason not recorded"))} · ${esc(tr("不占队列；人工明确重试才会回到流程", "not queued; only an explicit human retry returns it to the flow"))}</b></div>`
         : "";
-  $("#logic-live-note").textContent = PHASE_CN[d.phase] || d.phase || "";
+  $("#logic-live-note").textContent = d.phase ? phaseLabel(d.phase) : "";
   el.innerHTML = `
     <div class="topic-meta">${phasePill(d.phase)}${originPill({ origin: d.origin, priority: d.priority })}
       <span class="faint mono-s">${esc(d.updated_at || "")}</span></div>
@@ -1490,9 +1587,9 @@ function renderLogicLive(d, g) {
     ${quad ? `<div style="margin-top:8px">${quad.nodes.slice(0, 6).map((n) => `<div class="lx-ws"><span class="wid">${esc(n.unit_id)}</span><span class="wpart" title="${esc(n.goal || "")}">${esc(short(n.goal || "", 30))}</span><span class="wst">${esc(phaseLabel(n.phase))} · ${esc(n.schedule_state || "")}</span></div>`).join("")}</div>`
       : wsRows ? `<div style="margin-top:8px">${wsRows}</div>` : `<div class="lx-empty" style="padding:12px 0">${esc(tr("规划还没拆出工作流", "Planning has not produced workstreams yet"))}</div>`}
     ${paused}
-    <div class="lx-next"><span>下一步</span><b>${esc(LOGIC_NEXT[d.phase] || "等待状态更新")}</b></div>
-    <div class="row" style="margin-top:10px"><button class="btn sm" onclick="openProject('${jsArg(d.name)}')">在项目中打开 ›</button>
-      <span class="faint" style="font-size:11px">节点、会话、证据与介入都在那边</span></div>`;
+    <div class="lx-next"><span>${esc(tr("下一步", "Next"))}</span><b>${esc(LOGIC_NEXT[d.phase] ? tr(LOGIC_NEXT[d.phase][0], LOGIC_NEXT[d.phase][1]) : tr("等待状态更新", "waiting for the next update"))}</b></div>
+    <div class="row" style="margin-top:10px"><button class="btn sm" onclick="openProject('${jsArg(d.name)}')">${esc(tr("在项目中打开 ›", "Open in Projects ›"))}</button>
+      <span class="faint" style="font-size:11px">${esc(tr("节点、会话、证据与介入都在那边", "nodes, sessions, evidence and interventions live there"))}</span></div>`;
 }
 async function selectLogicTopic(name, quiet) {
   state.logicTopic = name || "";
@@ -1505,14 +1602,15 @@ async function selectLogicTopic(name, quiet) {
   ]);
   if (state.logicTopic !== name) return;
   if (!d || !d.name) {
-    $("#logic-live").innerHTML = `<div class="lx-empty">打不开这个主题：${esc((d && d.why) || "未知")}</div>`;
+    $("#logic-live").innerHTML = `<div class="lx-empty">${esc(tr("打不开这个主题：", "Cannot open this topic: "))}${esc((d && d.why) || tr("未知", "unknown"))}</div>`;
     return;
   }
   state.logicDetail = d; state.logicGraph = g;
   if (state.runtime) {
     const eff = effectivePhase(d, state.runtime);
-    renderLogicRail(state.runtime, eff);
-    renderLogicSeq(eff);
+    const up = quadPhaseOf(d, state.runtime);
+    renderLogicRail(state.runtime, up);
+    renderLogicSeq(up);
     const cur = $("#logic-current");
     if (cur) cur.textContent = tr(
       `选中：${PHASE_CN[d.phase] || d.phase}${eff && eff !== d.phase ? " · 停在 " + (PHASE_CN[eff] || eff) : ""} · ${short(d.name, 26)}`,
@@ -1531,8 +1629,9 @@ function renderLogic(rt) {
   renderLogicTopicSelect(rt);
   if (state.logicDetail && state.logicDetail.name === state.logicTopic) {
     const eff = effectivePhase(state.logicDetail, rt);
-    renderLogicRail(rt, eff);
-    renderLogicSeq(eff);
+    const up = quadPhaseOf(state.logicDetail, rt);
+    renderLogicRail(rt, up);
+    renderLogicSeq(up);
     const cur = $("#logic-current");
     if (cur) cur.textContent = tr(
       `选中：${PHASE_CN[state.logicDetail.phase] || state.logicDetail.phase}${eff && eff !== state.logicDetail.phase ? " · 停在 " + (PHASE_CN[eff] || eff) : ""} · ${short(state.logicDetail.name, 26)}`,
@@ -1540,8 +1639,9 @@ function renderLogic(rt) {
     renderLogicLive(state.logicDetail, state.logicGraph);
     selectLogicTopic(state.logicTopic, true);   // 活字段静默刷新，不清空面板
   } else {
-    renderLogicRail(rt, cur.phase || "");
-    renderLogicSeq(cur.phase || "");
+    const up = quadPhaseOf(null, rt);
+    renderLogicRail(rt, up);
+    renderLogicSeq(up);
     if (state.logicTopic) selectLogicTopic(state.logicTopic);
     else renderLogicLive(null);
   }
@@ -1557,8 +1657,9 @@ function topoGo(phase) {
 }
 
 function openProject(name) {
-  if (!name) return;
-  state.project = name;
+  const n = normTopicName(name);
+  if (!n) return;
+  state.project = n;
   state.projectSel = null;
   state.projectFilter = "all";
   state.scrolledProject = "";
@@ -1576,11 +1677,12 @@ const PALETTE_PAGES = [
   ["topics", "全部主题", "全部主题表 · 队列控制", "04"],
   ["events", "事件", "全部账本事件 · 按来源筛选", "05"],
   ["diagnostics", "诊断", "系统体检、证据链与项目追踪", "06"],
-  ["swarm", "Swarm 面", "gate / 工具审批 / A2A / Orca / guardrail 只读投影", "11"],
-  ["logic", "运行逻辑", "阶段轨、调用顺序与循环预算", "07"],
-  ["sysgraph", "运行时架构", "进程、端口与通道", "08"],
-  ["architecture", "代码分层", "分层、角色与入口闭合", "09"],
-  ["settings", "设置", "预算、节律与自主开关", "10"]
+  ["agents", "执行者", "本机 CLI agent、内建角色名册、后端类型、沙箱与 MCP", "07"],
+  ["swarm", "Swarm 面", "gate / 工具审批 / A2A / Orca / guardrail 只读投影", "08"],
+  ["logic", "运行逻辑", "Unit 九态阶段轨、调用顺序与 Quad 预算", "09"],
+  ["sysgraph", "运行时架构", "进程、端口与通道", "10"],
+  ["architecture", "代码分层", "分层、角色与入口闭合", "11"],
+  ["settings", "设置", "预算、节律与自主开关", "12"]
 ];
 const PALETTE = { items: [], idx: 0 };
 const _phaseRank = (p) => ["paused", "failed", "quarantined"].includes(p) ? 0
@@ -1761,8 +1863,8 @@ async function loadProjectTree() {
   // 深链恢复：#p=名字 指向的项目在账本里才采用，否则回落自动挑选。
   const hm = (location.hash || "").match(/^#p=(.+)$/);
   if (hm) {
-    const want = decodeURIComponent(hm[1]);
-    if (list.some((t) => t.name === want) && state.project !== want) {
+    const want = safeDecode(hm[1]);
+    if (want && list.some((t) => t.name === want) && state.project !== want) {
       state.project = want;
       state.projectSel = null;
       state.scrolledProject = "";
@@ -4109,9 +4211,14 @@ async function sendQuadInstruction() {
 
 // ── 设置 ───────────────────────────────────────────────────
 const PRESET_CN = { unrestricted: "不限量", balanced: "均衡", quiet: "安静" };
+const PRESET_EN = { unrestricted: "Unlimited", balanced: "Balanced", quiet: "Quiet" };
 function renderSettings(s) {
   state.settings = s;
-  $("#set-meta").textContent = `当前预设：${PRESET_CN[s.mode] || s.mode || "?"} · 保存于 ${s.saved_at || "?"}`;
+  const pm = s.mode || "?";
+  const savedTxt = s.saved_at
+    ? tr(`保存于 ${s.saved_at}`, `saved at ${s.saved_at}`)
+    : tr("尚未保存过（默认）", "not saved yet (default)");
+  $("#set-meta").textContent = tr("当前预设：", "Current preset: ") + tr(PRESET_CN[pm] || pm, PRESET_EN[pm] || pm) + " · " + savedTxt;
   $("#set-presets").innerHTML = Object.entries(s.presets || {}).map(([k, d]) => {
     const cur = s.mode === k;
     return `<button class="preset${cur ? " cur" : ""}" onclick="applyPreset('${jsArg(k)}')">${cur ? `<span class="tick">${svgI("check", 3)}</span>` : ""}
@@ -4592,6 +4699,442 @@ $("#dg-src").onclick = (e) => {
   state.diagSrc = b.dataset.s;
   $$("#dg-src button").forEach((x) => x.classList.toggle("on", x === b));
   renderDiagTrace();
+};
+
+// ── 执行者：本机 CLI agent / 路由 / 沙箱 / MCP（只读）──────────────
+// 数据 GET /api/console/agents（apps/console.agents_overview）。
+// 纪律：available 只表示「二进制在 PATH / endpoint 配了」，不证明登录态与
+// flag 语义；内置模板标注 builtin-unverified；坏配置进 errors 明说，
+// 不伪造可用；读不到的显示为读不到，不写 0。
+const AG_TPL_SRC = {
+  "builtin-unverified": {
+    cn: "内置模板 · 未逐家验证", en: "Built-in template · unverified", cls: "warn",
+    tipZh: "按各工具公开的 headless 用法编写，未经真机逐家验证；探测只证明二进制与版本，不证明 flag 语义",
+    tipEn: "Written from each tool's public headless usage, not verified per tool on this machine; probing only proves the binary and version, not flag semantics",
+  },
+  "user-manifest": {
+    cn: "agents.d 覆盖", en: "agents.d override", cls: "ok",
+    tipZh: "来自 config/agents.d/<name>.json 的用户 manifest",
+    tipEn: "From a user manifest in config/agents.d/<name>.json",
+  },
+  "configured": {
+    cn: "agents.json 覆盖", en: "agents.json override", cls: "ok",
+    tipZh: "来自 config/agents.json 驱动条目的覆盖字段（模板 argv_template 整体替换，不拼接）",
+    tipEn: "Overridden by the driver entry in config/agents.json (argv_template replaces, never concatenates)",
+  },
+};
+function agArgvText(argv) {
+  if (!Array.isArray(argv)) return "";
+  return argv.map((e) => {
+    if (typeof e === "string") return e;
+    if (e && typeof e === "object") {
+      const cond = e.when ? tr(`当指定 ${e.when} 时`, `when ${e.when}`) : tr("条件项", "conditional");
+      const parts = (Array.isArray(e.argv) ? e.argv : [e.argv]).filter((x) => x != null).join(" ");
+      return `[${cond}: ${parts}]`;
+    }
+    return String(e ?? "");
+  }).join(" ");
+}
+function agAvailTag(v, onCls) {
+  if (v === true) return `<span class="ag-tag ${onCls || "ok"}">${esc(tr("可用", "available"))}</span>`;
+  if (v === false) return `<span class="ag-tag bad">${esc(tr("不可用", "unavailable"))}</span>`;
+  return `<span class="ag-tag warn">${esc(tr("未判定", "unknown"))}</span>`;
+}
+function renderAgents(d) {
+  state.agents = d;
+  state.agentsAt = Date.now();
+  const body = $("#ag-body");
+  if (!body) return;
+  const sum = d.summary || {}, cfg = d.config || {}, ds = d.default_state || {},
+        sb = d.sandbox || {}, eng = d.engine || {}, rt = d.route || null,
+        be = (d.backend && typeof d.backend === "object") ? d.backend : {},
+        ob = (d.onboarding && typeof d.onboarding === "object") ? d.onboarding : {},
+        rb = (Array.isArray(d.rolebook) ? d.rolebook : []).filter((r) => r && typeof r === "object"),
+        kinds = (Array.isArray(d.kinds) ? d.kinds : []).filter((k) => k && typeof k === "object"),
+        mech = (Array.isArray(d.mechanisms) ? d.mechanisms : []).filter((m) => m && typeof m === "object"),
+        usage = (d.usage && typeof d.usage === "object") ? d.usage : null,
+        agents = (Array.isArray(d.agents) ? d.agents : []).filter((a) => a && typeof a === "object"),
+        roles = (Array.isArray(d.roles) ? d.roles : []).filter((r) => r && typeof r === "object"),
+        mcps = (Array.isArray(d.mcp_servers) ? d.mcp_servers : []).filter((m) => m && typeof m === "object"),
+        errors = (Array.isArray(d.errors) ? d.errors : []).map(String),
+        known = Array.isArray(d.known_manifests) ? d.known_manifests.map(String) : [],
+        fbs = Array.isArray(d.fallbacks) ? d.fallbacks.map(String) : [];
+  const en = state.lang === "en";
+  const meta = $("#ag-meta");
+  if (meta) {
+    meta.textContent = [d.at || "", d.platform || "",
+      cfg.probed ? tr("已探测版本", "versions probed") : tr("未探测版本", "versions not probed")]
+      .filter(Boolean).join(" · ");
+  }
+
+  let html = "";
+  // 1) 缺口与错误：先摊开，再谈数据
+  if (errors.length) {
+    html += `<div class="ag-banner bad"><b>${esc(tr("配置或读取有问题：", "Configuration or read problems: "))}</b>` +
+      `<ul>${errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>`;
+  }
+  if (!cfg.exists) {
+    html += `<div class="ag-banner"><b>${esc(tr("尚未生成执行者配置", "No agents configuration yet"))}</b>` +
+      `（<code>${esc(cfg.path || "config/agents.json")}</code>）。` + esc(tr(
+        "此刻按默认执行者名路由；系统不自带模型，只启动本机已装并登录的 CLI agent，或你声明的后端。",
+        "Routing currently uses the default agent name only. The system ships no model; it launches CLI agents already installed and signed in on this machine, or backends you declare.")) +
+      `<ul><li>${esc(tr("先看本机装了什么（只读、零写入）：", "See what is installed (read-only, zero writes): "))}<code>python3 scripts/bootstrap.py --check</code></li>` +
+      `<li>${esc(tr("按已装工具生成配置（不覆盖已有文件）：", "Generate config from what is installed (never overwrites): "))}<code>python3 scripts/bootstrap.py</code></li>` +
+      `<li>${esc(tr("也可以参考示例手写：", "Or copy the example by hand: "))}<code>config/agents.example.json</code></li></ul></div>`;
+  }
+  if (agents.length === 0) {
+    html += `<div class="ag-banner${errors.length ? " bad" : ""}"><b>${esc(tr("没有发现任何执行者", "No agents found"))}</b>：` +
+      esc(tr(
+        "PATH 里没有内置清单里的 CLI（claude / codex / gemini / …），配置里也没有声明驱动。装好并登录一个 CLI agent 后点「刷新」。",
+        "None of the CLI agents in the built-in manifest (claude / codex / gemini / …) are on PATH, and no driver is declared in config. Install and sign in to a CLI agent, then click Refresh.")) + `</div>`;
+  } else if (sum.available === 0) {
+    html += `<div class="ag-banner bad"><b>${esc(tr("注册表里没有可用执行者", "No available agent in the registry"))}</b>：` +
+      esc(tr(
+        "下面每个条目都不可用；执行前请修好原因或配置回退链，否则任务会失败。",
+        "Every entry below is unavailable; fix the reasons or configure fallbacks before running tasks, or tasks will fail.")) + `</div>`;
+  }
+
+  // 1.5) 「现在能跑吗」：onboarding.quick_check 的只读投影（与 flow 受理 / 巡检同一判定）
+  if (ob.verdict || (Array.isArray(ob.checks) && ob.checks.length)) {
+    const checks = (Array.isArray(ob.checks) ? ob.checks : []).filter((c) => c && typeof c === "object");
+    const ns = (ob.next_step && typeof ob.next_step === "object") ? ob.next_step : null;
+    const pills = checks.map((c) => {
+      const ok = c.status === "ok";
+      return `<span class="ag-check ${ok ? "ok" : "bad"}" title="${esc(String(c.detail || ""))}"><span class="ag-dot ${ok ? "ok" : "bad"}"></span>${esc(String(c.label || c.id || "?"))}</span>`;
+    }).join("");
+    const nsCmd = ns && ns.cmd ? String(ns.cmd) : "";
+    const cmdIsLine = /^[A-Za-z0-9_./~$-]+(\s|$)/.test(nsCmd);
+    html += `<div class="ag-verdict ${ob.ready === true ? "ok" : ob.ready === false ? "bad" : ""}">
+      <div class="v-main"><span class="ag-dot ${ob.ready === true ? "ok" : ob.ready === false ? "bad" : "warn"}"></span>
+        <b>${esc(tr("现在能跑吗", "Can it run now?"))}</b><span class="v-txt">${esc(String(ob.verdict || ""))}</span></div>
+      ${pills ? `<div class="ag-checks">${pills}</div>` : ""}
+      ${ns && (ns.label || nsCmd) ? `<div class="v-next"><span class="faint">${esc(tr("下一步", "Next step"))}：</span><b>${esc(String(ns.label || ""))}</b>` +
+        (nsCmd ? (cmdIsLine ? ` <code>${esc(nsCmd)}</code>` : ` ${esc(nsCmd)}`) : "") +
+        (ns.then ? ` <span class="faint">${esc(tr("然后：", "then: "))}</span><code>${esc(String(ns.then))}</code>` : "") + `</div>` : ""}
+      ${ob.ready === true && ob.example_task ? `<div class="v-next"><span class="faint">${esc(tr("示例任务", "Example task"))}：</span>${esc(String(ob.example_task))}</div>` : ""}
+    </div>`;
+  }
+
+  // 2) 基线磁贴：默认执行者 / 路由 / 默认后端 / 角色 / 沙箱 / 引擎 / MCP
+  const dsCls = ds.available === true ? "ok" : ds.available === false ? "bad" : "warn";
+  const dsTxt = ds.available === true ? tr("可用", "available")
+    : ds.available === false ? tr("不可用", "unavailable")
+    : (ds.known ? tr("内建 CLI 名，按模板/二进制解析", "built-in CLI name, resolved via template/binary") : tr("未判定", "unknown"));
+  const dsSub = [ds.available === true || ds.available === false ? dsTxt : "",
+    ds.why ? String(ds.why) : "",
+    fbs.length ? tr("回退链：", "Fallbacks: ") + fbs.join(" → ") : ""].filter(Boolean).join(" · ");
+  let rtVal = tr("未计算", "not computed"), rtDot = "warn", rtSub = tr("注册表为空，路由预览未计算", "Registry is empty; route preview not computed");
+  if (rt && rt.error) {
+    rtVal = tr("出错", "error"); rtDot = "bad"; rtSub = String(rt.error);
+  } else if (rt && rt.agent) {
+    const rrow = agents.find((a) => a.name === rt.agent);
+    rtDot = rrow ? (rrow.available ? "ok" : "bad") : "warn";
+    rtVal = String(rt.agent) + (rt.degraded ? " " + tr("（已降级）", "(degraded)") : "");
+    const srcMap = { unit: tr("Unit 指定", "unit override"), role: tr("角色路由", "role route"),
+      fallback: tr("回退链", "fallback chain"), default: tr("默认", "default") };
+    rtSub = [tr("来源：", "Source: ") + (srcMap[rt.source] || String(rt.source || "?")),
+      (rt.tried || []).length ? tr("试过：", "Tried: ") + (rt.tried || []).join(" → ") : ""].filter(Boolean).join(" · ");
+  }
+  const beOk = be.ok === true, beBad = be.ok === false;
+  const beDot = beOk ? "ok" : beBad ? "bad" : "warn";
+  const beVal = beOk ? tr("可派发", "dispatchable") : beBad ? tr("不可派发", "not dispatchable") : tr("未判定", "unknown");
+  const beSub = [be.backend ? tr(`后端 ${be.backend}`, `backend ${be.backend}`) : "",
+    be.why ? String(be.why) : "",
+    (beBad && be.hint) ? tr("修法：", "fix: ") + String(be.hint) : ""].filter(Boolean).join(" · ");
+  const rbRun = rb.filter((r) => r.can_dispatch === true).length;
+  const rbDecl = rb.filter((r) => r.declared).length;
+  const sbOn = sb.enabled === true ? tr("已启用", "enabled")
+    : sb.enabled === false ? tr("未启用", "off") : tr("未知", "unknown");
+  const sbTag = sb.enabled === true ? "ok" : (sb.enabled === false ? "warn" : "warn");
+  const mcpOn = mcps.filter((m) => m && m.enabled === true).length;
+  let engDot = "warn", engSub = "";
+  if (eng.why) {
+    engSub = esc(eng.why);
+  } else if (eng.engine === "command") {
+    const okT = eng.argv_template_ok === true;
+    engDot = okT ? "ok" : "bad";
+    engSub = okT
+      ? tr("自定义 argv 模板：", "Custom argv template: ") + `<code>${esc(agArgvText(eng.argv_template))}</code>`
+      : esc(tr("engine=command 但 argv_template 缺失或为空 → 实际回落 hermes 路径",
+        "engine=command but argv_template is missing or empty → falls back to the hermes path"));
+  } else if (eng.engine) {
+    if (eng.bin_exists === true) {
+      engDot = "ok";
+      engSub = `<code>${esc(eng.bin)}</code>`;
+    } else if (eng.bin_exists === false) {
+      engDot = "bad";
+      engSub = esc(tr("二进制不存在：", "binary missing: ")) + `<code>${esc(eng.bin || "—")}</code><br>` + esc(tr(
+        "装 Hermes（env HERMES_BIN 或 runtime.json 的 bin 可改路径），或在 config/agents.json 声明驱动使用 CLI agent / api / http 后端。",
+        "Install Hermes (override the path via env HERMES_BIN or runtime.json bin), or declare drivers in config/agents.json to use a CLI agent / api / http backend."));
+    } else {
+      engSub = esc(tr("未检测到二进制路径", "no binary path detected"));
+    }
+  } else {
+    engSub = esc(tr("未读到执行引擎配置", "execution engine config unavailable"));
+  }
+  const tile = (k, dotCls, vHtml, sub) =>
+    `<div class="ag-tile"><div class="k">${dotCls ? `<span class="ag-dot ${dotCls}"></span>` : ""}${esc(k)}</div>` +
+    `<div class="v">${vHtml}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
+  html += `<div class="ag-base">` +
+    tile(tr("可用执行者", "Available agents"),
+      agents.length ? (sum.available ? "ok" : "bad") : "warn",
+      `${esc(sum.available ?? "?")} <span class="faint">/ ${esc(sum.total ?? "?")}</span>`,
+      esc(tr(`配置声明 ${sum.configured ?? "?"} 个 · 内建 CLI 清单 ${sum.builtin_known ?? "?"} 个名称`,
+        `${sum.configured ?? "?"} configured · ${sum.builtin_known ?? "?"} built-in CLI names`))) +
+    tile(tr("默认执行者", "Default agent"), dsCls, esc(String(ds.name || "?")), esc(dsSub)) +
+    tile(tr("路由预览", "Route preview"), rtDot, esc(rtVal), esc(rtSub)) +
+    tile(tr("默认后端", "Default backend"), beDot, esc(beVal), esc(beSub)) +
+    tile(tr("内建角色", "Built-in roles"), rb.length ? (rbRun ? "ok" : "warn") : "warn",
+      `${esc(rbRun)} <span class="faint">/ ${esc(rb.length)}</span>`,
+      esc(tr(`${rb.length} 个角色里 ${rbRun} 个后端可运行 · ${rbDecl} 个声明了专属路由`,
+        `${rbRun} of ${rb.length} roles runnable on the backend · ${rbDecl} with a dedicated route`))) +
+    tile(tr("沙箱", "Sandbox"), sbTag,
+      `${esc(sb.mode || "?")} <span class="ag-tag ${sbTag}">${esc(sbOn)}</span>`,
+      esc([sb.why || "", sb.platform || ""].filter(Boolean).join(" · "))) +
+    tile(tr("执行引擎", "Execution engine"), engDot,
+      esc(eng.engine == null ? tr("未知", "unknown") : String(eng.engine)), engSub) +
+    tile(tr("MCP 声明", "Declared MCP servers"), mcps.length ? "ok" : "warn",
+      `${esc(mcps.length)} <span class="faint">${esc(tr("个", "total"))}</span>`,
+      esc(mcps.length ? tr(`${mcpOn} 个启用 · 读自 agents.json`, `${mcpOn} enabled · from agents.json`)
+        : tr("未声明；CLI agent 仍用自己账号配置里的 MCP", "None declared; CLI agents still use MCP from their own configs"))) +
+    `</div>`;
+
+  // 2.5) 内建角色名册：工作流里的角色，派给谁、能不能派
+  html += `<div class="ag-sub">${esc(tr("内建角色名册", "Built-in roles"))}` +
+    `<span class="r">${esc(tr(`流程里的角色 · ${rb.length} 个（可派 / 控制面 / 治理）`, `roles in the workflow · ${rb.length} (dispatchable / control-plane / governance)`))}</span></div>`;
+  if (!rb.length) {
+    html += `<div class="empty ag-empty-note">${esc(tr("没有角色名册数据。", "No role data."))}</div>`;
+  } else {
+    html += `<div class="ag-list">` + rb.map((r) => {
+      const can = r.can_dispatch === true, bad = r.can_dispatch === false;
+      const tags = [];
+      if (r.runnable === true) tags.push(`<span class="ag-tag ok">${esc(tr("规划者可派活", "planner-dispatchable"))}</span>`);
+      else if (r.runnable === false) tags.push(`<span class="ag-tag">${esc(tr("控制面 / 治理 · 不可派活", "control-plane / governance · not assignable"))}</span>`);
+      if (r.declared) tags.push(`<span class="ag-tag acc">${esc(tr("已声明路由", "route declared"))}</span>`);
+      if (r.builtin === false) tags.push(`<span class="ag-tag warn">${esc(tr("非内建角色", "non-builtin role"))}</span>`);
+      tags.push(can ? `<span class="ag-tag ok">${esc(tr("后端可运行", "backend runnable"))}</span>`
+        : bad ? `<span class="ag-tag bad">${esc(tr("后端不可运行", "backend not runnable"))}</span>`
+        : `<span class="ag-tag warn">${esc(tr("后端未判定", "backend unknown"))}</span>`);
+      const kv = [];
+      if (r.desc) kv.push([tr("职责", "duty"), esc(String(r.desc))]);
+      kv.push([tr("任务类型", "task type"), r.task_type
+        ? `<span class="ag-tag">${esc(String(r.task_type))}</span>`
+        : `<span class="faint">${esc(tr("提示词未声明任务类型", "no task type in the prompt file"))}</span>`]);
+      kv.push([tr("提示词", "prompt file"), r.prompt_exists
+        ? `<code>${esc(String(r.prompt_file || ""))}</code> <span class="faint">· ${esc(String(r.prompt_lines ?? "?"))} ${esc(tr("行", "lines"))}</span>`
+        : `<span class="faint">${esc(tr("未找到", "missing"))} <code>${esc(String(r.prompt_file || ""))}</code>（${esc(tr("按内建提示词兜底", "falls back to the built-in prompt"))}）</span>`]);
+      kv.push([tr("路由", "route"),
+        `<span class="faint">${esc(tr("声明", "declared"))}：</span>` +
+        (r.declared ? `<code>${esc(String(r.declared_driver || "?"))}</code>` : `<span class="faint">${esc(tr("无（用默认）", "none (default)"))}</span>`) +
+        ` <span class="faint">→</span> <b>${esc(String(r.effective_agent || "?"))}</b>` +
+        (r.effective_type ? ` <span class="faint">(${esc(String(r.effective_type))})</span>` : "")]);
+      if (r.why) kv.push([tr(bad ? "判定" : "说明", bad ? "verdict" : "note"),
+        `<span class="${can ? "" : "ag-bad"}">${esc(String(r.why))}</span>`]);
+      if (bad && r.hint && r.declared) kv.push([tr("修法", "fix"), `<span class="ag-warn">${esc(String(r.hint))}</span>`]);
+      return `<article class="ag-item${bad ? " off" : ""}">
+        <div class="ag-head"><span class="ag-dot ${can ? "ok" : bad ? "bad" : "warn"}"></span>
+          <span class="nm">${esc(String(r.role || "?"))}</span><span class="sp"></span></div>
+        <div class="ag-tags">${tags.join("")}</div>
+        <div class="ag-kv">${kv.map(([k, v]) => `<div class="k">${esc(k)}</div><div class="v">${v}</div>`).join("")}</div></article>`;
+    }).join("") + `</div>`;
+  }
+  if (mech.length) {
+    html += `<div class="ag-empty-note"><span class="faint">${esc(tr("系统机制（不是可派 agent）：", "System mechanisms (not dispatchable agents): "))}</span>` +
+      mech.map((m) => `<b>${esc(String(m.role || "?"))}</b> ${esc(String(m.desc || ""))}`).join(" · ") + `</div>`;
+  }
+
+  // 3) 本机执行者卡片
+  html += `<div class="ag-sub">${esc(tr("本机执行者", "Local agents"))}` +
+    `<span class="r">${esc(known.length ? tr(`内建清单：${known.join(" / ")}`, `Built-in manifest: ${known.join(" / ")}`)
+      : tr("内建清单为空", "Built-in manifest is empty"))}</span></div>`;
+  if (!agents.length) {
+    html += `<div class="empty ag-empty-note">${esc(tr("没有可显示的注册项。", "No registered agents to show."))}</div>`;
+  } else {
+    html += `<div class="ag-list">` + agents.map((a) => {
+      const avail = a.available === true;
+      const tags = [avail ? `<span class="ag-tag ok">${esc(tr("可用", "available"))}</span>`
+        : `<span class="ag-tag bad">${esc(tr("不可用", "unavailable"))}</span>`,
+        `<span class="ag-tag">${esc(a.kind || "?")}</span>`,
+        a.configured ? `<span class="ag-tag acc">${esc(tr("配置声明", "configured"))}</span>`
+          : `<span class="ag-tag">${esc(tr("本机发现", "discovered"))}</span>`,
+        a.native ? `<span class="ag-tag">${esc(tr("原生 Hermes 路径", "native Hermes path"))}</span>` : "",
+        a.family ? `<span class="ag-tag">${esc(tr("家族 ", "family "))}${esc(a.family)}</span>` : "",
+        a.resume ? `<span class="ag-tag">${esc(tr("可续会话", "resumable"))}</span>` : "",
+        a.session_id_regex ? `<span class="ag-tag">${esc(tr("可解析会话 id", "session id regex"))}</span>` : ""];
+      const ti = AG_TPL_SRC[a.template_source];
+      if (ti) tags.push(`<span class="ag-tag ${ti.cls}" title="${esc(tr(ti.tipZh, ti.tipEn))}">${esc(tr(ti.cn, ti.en))}</span>`);
+      const kv = [];
+      const kindKey = String(a.kind || "").toLowerCase();
+      const cliKind = kindKey === "cli" || kindKey === "hermes" || kindKey === "command";
+      if (cliKind) kv.push([tr("命令", "command"), a.command ? `<code>${esc(a.command)}</code>`
+        : `<span class="faint">${esc(tr("未声明（按名字 / manifest 解析）", "not declared (resolved by name / manifest)"))}</span>`]);
+      else if (a.endpoint) kv.push([tr("端点", "endpoint"), `<code>${esc(a.endpoint)}</code>`]);
+      if (a.why) kv.push([tr(a.available ? "说明" : "原因", a.available ? "note" : "reason"), `<span class="${avail ? "" : "ag-bad"}">${esc(a.why)}</span>`]);
+      kv.push([tr("能力", "capabilities"), (Array.isArray(a.capabilities) ? a.capabilities : []).length ? esc(a.capabilities.join(" · "))
+        : `<span class="faint">${esc(tr("未声明", "not declared"))}</span>`]);
+      if (Array.isArray(a.protocols) && a.protocols.length) kv.push([tr("协议", "protocols"), esc(a.protocols.join(" · "))]);
+      if (a.probe && typeof a.probe === "object") {
+        const pr = a.probe, ver = String(pr.version || "").trim();
+        const who = tr("探测版本", "probed version");
+        const txt = pr.ok ? (ver || tr("退出码 0，但没输出可识别的版本文本", "exit 0 but no recognizable version text"))
+          : tr("探测失败：", "probe failed: ") + (pr.error || tr("退出码非 0", "non-zero exit"));
+        kv.push([who, `<span class="${pr.ok ? "ag-ok" : "ag-bad"}">${esc(txt)}</span><span class="faint"> · ${esc(pr.proves || "binary+version only")}</span>`]);
+      } else if (avail && !cfg.probed && cliKind) {
+        kv.push([tr("探测版本", "probed version"),
+          `<span class="faint">${esc(tr("未探测（二进制可用不代表登录态与 flag 可用；点上方「探测版本」只读版本）",
+            "not probed (an available binary does not prove sign-in state or flags; click Probe versions above to read the version only)"))}</span>`]);
+      }
+      const argv = Array.isArray(a.argv_template) ? a.argv_template : [];
+      let tpl = "";
+      if (a.native && !argv.length) {
+        tpl = `<div class="s faint">${esc(tr("原生 Hermes 路径：不经过 argv 模板，模型层 / 租约 / profile 由 Hermes 自己处理。",
+          "Native Hermes path: no argv template; Hermes handles the model layer, leases and profiles itself."))}</div>`;
+      } else if (argv.length) {
+        tpl = `<div class="k faint">${esc(tr("启动模板", "argv template"))}</div><code class="ag-code">${esc(agArgvText(argv))}</code>`;
+      } else {
+        tpl = `<div class="s faint">${esc(tr("manifest 未声明 argv 模板（按配置决定怎么启动）", "No argv template in the manifest (startup is decided by configuration)"))}</div>`;
+      }
+      return `<article class="ag-item${avail ? "" : " off"}">
+        <div class="ag-head"><span class="ag-dot ${avail ? "ok" : "bad"}"></span>
+          <span class="nm">${esc(a.name || "?")}</span><span class="sp"></span></div>
+        <div class="ag-tags">${tags.join("")}</div>
+        <div class="ag-kv">${kv.map(([k, v]) => `<div class="k">${esc(k)}</div><div class="v">${v}</div>`).join("")}</div>
+        ${tpl}</article>`;
+    }).join("") + `</div>`;
+  }
+
+  // 4) 路由声明（agents.json roles，原样呈现）
+  html += `<div class="ag-sub">${esc(tr("路由声明", "Declared routes"))}` +
+    `<span class="r">${esc(tr(`config/agents.json 的 roles · ${roles.length} 条`, `roles in config/agents.json · ${roles.length}`))}</span></div>`;
+  if (!roles.length) {
+    html += `<div class="empty ag-empty-note">${esc(tr("没有单独声明角色路由；所有角色都用默认执行者（见上方名册的「路由」列）。",
+      "No per-role routes declared; every role uses the default agent (see the Route column in the roster above)."))}</div>`;
+  } else {
+    html += `<div class="ag-item"><table class="ag-table"><thead><tr>` +
+      `<th>${esc(tr("角色", "Role"))}</th><th>${esc(tr("驱动", "Driver"))}</th><th>${esc(tr("类型", "Type"))}</th>` +
+      `<th>${esc(tr("可用", "Available"))}</th><th>${esc(tr("说明", "Note"))}</th></tr></thead><tbody>` +
+      roles.map((r) => `<tr><td>${esc(r.role || "?")}</td><td>${esc(r.driver || "?")}</td><td>${esc(r.type || "?")}</td>` +
+        `<td>${agAvailTag(r.available === true || r.available === false ? r.available : null)}</td><td>${esc(r.why || "")}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }
+
+  // 5) 后端类型目录：除了 CLI，还能接什么
+  html += `<div class="ag-sub">${esc(tr("可接入的后端类型", "Supported backend kinds"))}` +
+    `<span class="r">${esc(tr(`agents.json drivers 的 type 取值 · ${kinds.length} 种（含未用到的）`, `type values in agents.json drivers · ${kinds.length} (including unused)`))}</span></div>`;
+  if (!kinds.length) {
+    html += `<div class="empty ag-empty-note">${esc(tr("没有后端类型数据。", "No kind data."))}</div>`;
+  } else {
+    html += `<div class="ag-kind-grid">` + kinds.map((k) => {
+      const used = Array.isArray(k.used_by) ? k.used_by.map(String) : [];
+      const label = (en && k.label_en) ? String(k.label_en) : String(k.label || "");
+      const desc = (en && k.desc_en) ? String(k.desc_en) : String(k.desc || "");
+      const needs = (en && k.needs_en) ? String(k.needs_en) : String(k.needs || "");
+      return `<div class="ag-kind${k.unknown ? " bad" : ""}">
+        <div class="kh"><code>${esc(String(k.kind || "?"))}</code>` +
+        (Array.isArray(k.aliases) && k.aliases.length ? `<span class="faint">${esc(tr("别名", "alias"))} ${esc(k.aliases.join(" / "))}</span>` : "") +
+        `<span class="sp"></span>${k.unknown ? `<span class="ag-tag bad">${esc(tr("未知类型", "unknown kind"))}</span>`
+          : (used.length ? `<span class="ag-tag ok">${esc(tr("已使用", "in use"))}</span>` : `<span class="ag-tag">${esc(tr("未使用", "unused"))}</span>`)}</div>
+        <div class="kl">${esc(label)}</div>
+        <div class="kd">${esc(desc)}</div>
+        <div class="kn"><span class="faint">${esc(tr("需要", "needs"))}</span> ${esc(needs)}</div>
+        ${used.length ? `<div class="kn"><span class="faint">${esc(tr("已声明驱动", "declared drivers"))}</span> ${used.map((x) => `<code>${esc(x)}</code>`).join(" ")}</div>` : ""}
+      </div>`;
+    }).join("") + `</div>`;
+  }
+
+  // 6) MCP 声明表
+  html += `<div class="ag-sub">${esc(tr("MCP 声明", "Declared MCP servers"))}` +
+    `<span class="r">${esc(tr(`${mcps.length} 条 · ${mcpOn} 个启用`, `${mcps.length} declared · ${mcpOn} enabled`))}</span></div>`;
+  if (!mcps.length) {
+    html += `<div class="empty ag-empty-note">${esc(tr(
+      "config/agents.json 里没有声明 mcp_servers。CLI agent 仍使用各自账号配置里的 MCP，不经过这里。",
+      "No mcp_servers declared in config/agents.json. CLI agents still use MCP from their own account configs; those do not appear here."))}</div>`;
+  } else {
+    html += `<div class="ag-item"><table class="ag-table"><thead><tr>` +
+      `<th>${esc(tr("名称", "Name"))}</th><th>${esc(tr("状态", "State"))}</th><th>${esc(tr("传输", "Transport"))}</th><th>${esc(tr("目标", "Target"))}</th></tr></thead><tbody>` +
+      mcps.map((m) => {
+        const on = m.enabled === true;
+        return `<tr><td>${esc(m.name || "?")}</td><td>${on
+          ? `<span class="ag-tag ok">${esc(tr("启用", "enabled"))}</span>`
+          : `<span class="ag-tag">${esc(tr("未启用", "disabled"))}</span>`}</td>` +
+          `<td>${esc(m.transport || "?")}</td><td>${m.target ? `<code>${esc(m.target)}</code>` : `<span class="faint">${esc(tr("未填", "empty"))}</span>`}</td></tr>`;
+      }).join("") + `</tbody></table></div>`;
+  }
+
+  // 7) 近 24h 调用画像：哪一环在失败
+  html += `<div class="ag-sub">${esc(tr("近 24h 调用画像", "Call profile · last 24h"))}` +
+    `<span class="r">${esc(tr("hermes calls.jsonl 尾部 + 外部网关 request_hourly（各自容错）", "tail of hermes calls.jsonl + gateway request_hourly (fault-isolated)"))}</span></div>`;
+  if (!usage) {
+    html += `<div class="empty ag-empty-note">${esc(tr("没有调用画像数据。", "No call profile data."))}</div>`;
+  } else {
+    const hmOk = usage.hermes_ok !== false;
+    const rows = Array.isArray(usage.hermes) ? usage.hermes.filter((x) => x && typeof x === "object") : [];
+    const gw = (usage.gateway && typeof usage.gateway === "object") ? usage.gateway : null;
+    const gwOk = usage.gateway_ok === true && gw !== null;
+    const tk = (usage.tokens && typeof usage.tokens === "object") ? usage.tokens : {};
+    let uh = `<div class="ag-item">`;
+    if (!hmOk) {
+      uh += `<div class="empty">${esc(tr("调用账本读不到——这是故障，不是零调用", "Call ledger unreadable — a failure, not zero calls"))}</div>`;
+    } else if (!rows.length) {
+      uh += `<div class="empty">${esc(tr("近 24h 没有记录到调用（账本里确认为零条）", "No calls recorded in the last 24h (the ledger confirms zero rows)"))}</div>`;
+    } else {
+      uh += rows.map((a) => {
+        const n = Number(a.n) || 0, fail = Number(a.fail) || 0;
+        const rate = n ? Math.round(fail * 100 / n) : 0;
+        const col = rate >= 50 ? "var(--bad)" : rate >= 25 ? "var(--warn)" : "var(--ok)";
+        return `<div class="ag-urow"><span class="nm">${esc(String(a.agent || "?"))}</span>
+          <span class="ag-ubar" title="${esc(tr(`失败率 ${rate}%`, `fail ${rate}%`))}"><i style="width:${rate}%;background:${col}"></i></span>
+          <span class="faint">${esc(tr(`${n} 次 · 失败 ${fail}（${rate}%）`, `${n} calls · ${fail} failed (${rate}%)`))}</span></div>`;
+      }).join("");
+    }
+    uh += `<div class="ag-kv" style="margin-top:10px"><div class="k">${esc(tr("hermes tokens", "hermes tokens"))}</div><div class="v">` +
+      (usage.hermes_ok === false ? esc(tr("读不到", "n/a"))
+        : `${esc(String(tk.in ?? "?"))} in / ${esc(String(tk.out ?? "?"))} out`) + `</div>` +
+      `<div class="k">${esc(tr("外部网关", "External gateway"))}</div><div class="v">` +
+      (gwOk
+        ? esc(tr(`${gw.requests || 0} 请求 · 成功 ${gw.success || 0} · ${gw.tok_in || 0} in / ${gw.tok_out || 0} out`,
+          `${gw.requests || 0} req · ${gw.success || 0} ok · ${gw.tok_in || 0} in / ${gw.tok_out || 0} out`))
+        : `<span class="faint">${esc(tr("读不到（宿主未部署 free-llm-stack 或库不可读）", "n/a (free-llm-stack not deployed or db unreadable)"))}</span>`) + `</div></div>`;
+    uh += `</div>`;
+    html += uh;
+  }
+
+  body.innerHTML = html;
+}
+let AG_SEQ = 0;
+async function loadAgents(probe) {
+  const seq = ++AG_SEQ;
+  const btn = $("#ag-probe");
+  if (probe && btn) { btn.disabled = true; btn.dataset.label = btn.textContent; btn.textContent = tr("探测中…", "Probing…"); }
+  try {
+    const d = await api(probe ? "/api/console/agents?probe=1" : "/api/console/agents");
+    if (seq !== AG_SEQ) return;   // 用户在等待期间又触发了读取：丢弃旧响应
+    if (!d || !d.config || !d.summary || !d.sandbox || !Array.isArray(d.agents))
+      throw new Error((d && (d.why || d.error)) || tr("响应缺少必需字段", "response is missing required fields"));
+    renderAgents(d);
+    if (probe) {
+      const probed = d.agents.filter((a) => a && a.probe && typeof a.probe === "object");
+      const okN = probed.filter((a) => a.probe.ok).length;
+      toast(probed.length
+        ? tr(`探测完成：${probed.length} 个 CLI，${okN} 个版本可读`, `Probed ${probed.length} CLIs; ${okN} reported a version`)
+        : tr("没有可探测的 CLI 二进制（只探可用且带命令的 CLI）", "No CLI binaries to probe (only available CLIs with a command are probed)"), probed.length ? "ok" : "");
+    }
+  } catch (e) {
+    if (seq !== AG_SEQ) return;
+    const msg = tr("执行者读取失败；", "Agents unavailable; ") + (e.message || tr("未知错误", "unknown error"));
+    const m = $("#ag-meta");
+    if (m) m.textContent = msg;
+    if (!state.agents)
+      showLoadError(["ag-body"], tr("执行者读取失败；不是没有执行者。", "Agents unavailable; this does not mean there are no agents.") + " " + (e.message || ""));
+  } finally {
+    if (probe && btn) { btn.disabled = false; btn.textContent = btn.dataset.label || tr("探测版本", "Probe versions"); }
+  }
+}
+$("#ag-refresh").onclick = () => { state.agentsAt = 0; loadAgents(!!state.agentsProbe); };
+$("#ag-probe").onclick = () => {
+  state.agentsProbe = true;
+  state.agentsAt = 0;
+  loadAgents(true);
 };
 
 // ── Swarm 面（第二十六批）：十五面只读投影渲染（第六十七批扩 handoff 面） ─────────────
@@ -5987,6 +6530,7 @@ async function refreshOnce() {
   if (state.tab === "diagnostics" && Date.now() - state.diagAt >= 15000) await loadDiagnostics();
   if (state.tab === "diagnostics" && state.diagTopic
       && Date.now() - state.diagTraceAt >= 15000) await loadDiagTrace(true);
+  if (state.tab === "agents" && Date.now() - state.agentsAt >= 15000) await loadAgents(!!state.agentsProbe);
   if (state.tab === "swarm" && Date.now() - state.swarmAt >= 15000) await loadSwarm();
   if (state.tab === "topology" && state.treeTab === "sessions"
       && state.projectSel && state.projectSel.type === "node"
@@ -6016,6 +6560,7 @@ function refreshAll(force) {
 }
 
 function setTab(tab) {
+  if (!hasOwn(TAB_CN, tab)) tab = "overview";
   const changed = state.tab !== tab;
   state.tab = tab;
   // 离开项目页时清掉 #p= hash——URL 不能声称一个当前没显示的项目。
@@ -6041,6 +6586,7 @@ function setTab(tab) {
   if (tab === "deliverables") loadDeliveries(true);
   if (tab === "sysgraph" || tab === "logic") loadRuntime();
   if (tab === "diagnostics") loadDiagnostics();
+  if (tab === "agents") loadAgents(!!state.agentsProbe);
   if (tab === "swarm") loadSwarm();
 }
 
@@ -6341,8 +6887,8 @@ $("#lang-seg").onclick = (e) => { const b = e.target.closest("button"); if (b) s
 window.addEventListener("hashchange", () => {
   const m = (location.hash || "").match(/^#p=(.+)$/);
   if (m && state.tab === "topology") {
-    const want = decodeURIComponent(m[1]);
-    if (want !== state.project && (state.topics || []).some((t) => t.name === want)) {
+    const want = safeDecode(m[1]);
+    if (want && want !== state.project && (state.topics || []).some((t) => t.name === want)) {
       selectProject(want);
     }
   }
@@ -6367,27 +6913,43 @@ const REVEAL = "IntersectionObserver" in window ? new IntersectionObserver((es) 
 $$(".reveal").forEach((el) => REVEAL ? REVEAL.observe(el) : el.classList.add("in"));
 
 // 深链：#topic=name / ?tab=logic&topic=name / #tab=sysgraph
+// 浏览器地址栏是用户可任意编辑的输入：非法编码、控制字符、超长值、
+// 原型键名（?tab=constructor）一律当作没给，不抛错、不切到不存在的页。
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 function fromHash() {
-  const sp = new URLSearchParams(location.search || "");
+  let sp;
+  try { sp = new URLSearchParams(location.search || ""); }
+  catch (e) { sp = new URLSearchParams(""); }
   const hash = String(location.hash || "");
-  const htab = /^#tab=([a-z_]+)$/.exec(hash);
-  const tab = sp.get("tab") || (htab && htab[1]) || "";
-  const qtopic = sp.get("topic") || "";
-  const qphase = sp.get("phase") || "";
-  const qproject = sp.get("project") || "";
-  const qnode = sp.get("node") || "";
-  const qedge = sp.get("edge") || "";
-  const qdrw = sp.get("drw") || "";
+  const htab = /^#tab=([a-zA-Z_]+)$/.exec(hash);
+  const clean = (key) => {
+    const v = sp.get(key);
+    if (v == null) return "";
+    const s = String(v).trim();
+    if (!s || s.length > 200 || /[\u0000-\u001f\u007f]/.test(s)) return "";
+    return s;
+  };
+  const tab = String(sp.get("tab") || (htab ? htab[1] : "") || "").trim();
+  const qtopic = clean("topic");
+  const qphaseRaw = clean("phase");
+  const qphase = qphaseRaw && qphaseRaw.split(",").every((p) => hasOwn(PHASE_CN, p)) ? qphaseRaw : "";
+  const qproject = clean("project");
+  const qnode = clean("node");
+  const qedge = clean("edge");
+  const qdrw = clean("drw");
   if (qtopic) state.logicTopic = qtopic;
   if (qphase) state.topicFilter = qphase;
   if (qproject) state.project = qproject;
   if (qnode) state.pendingNode = qnode;
   if (qedge) state.pendingEdge = qedge;
   if (qdrw) state.pendingTreeTab = qdrw;
-  if (tab && TAB_CN[tab]) setTab(tab);
+  if (tab && hasOwn(TAB_CN, tab)) setTab(tab);
   if (!tab || tab === "topics") {
     const m = /^#topic=(.+)$/.exec(hash);
-    if (m) openTopic(decodeURIComponent(m[1]));
+    if (m) {
+      const name = safeDecode(m[1]);
+      if (name) openTopic(name);
+    }
   }
 }
 
@@ -6581,21 +7143,21 @@ const I18N_EN = {
   "排除生产者模型家族": "Exclude producer model family",
   "派发 material / 收回 result（唯一通道）": "Dispatch material / collect result (only channel)",
   "共享账本 / 独立 systemd 单元": "Shared ledger / isolated systemd units",
-  "复杂目标自动拆片": "Complex goals auto-sliced",
-  "intake 统一受理 · 复杂度闸 / 幂等 / 优先级": "Unified intake · complexity gate / idempotency / priority",
+  "intake 统一受理 · 幂等 / 优先级 · 建根 Unit(INIT)": "Unified intake · idempotency / priority · create root Unit (INIT)",
   "P0 · 人和外部同档": "P0 · humans and external are equal", "P3 · 自主": "P3 · autonomous",
   "所有模型请求 / 消息 / 外部提交 / 状态写入": "All model requests / messages / external submissions / state writes",
   "01 · 入口 INPUT": "01 · INPUT",
   "02 · 控制面 CONTROL PLANE · 程序落权，串行推进一个 topic": "02 · CONTROL PLANE · programs commit state, one topic at a time",
   "03 · 角色 AGENTS · 经控制面派发与收件，不直接互调": "03 · AGENTS · dispatched and received via the control plane, never direct calls",
-  "04 · 执行与证据 EXECUTION · 每部分独立工作树，验收由控制面跑": "04 · EXECUTION · one worktree per part, verification run by the control plane",
+  "04 · 执行与证据 EXECUTION · 项目级工作区 + 临时分支乐观并发，验绿才合入": "04 · EXECUTION · project workspace + optimistic temp branches, only green changes land",
   "05 · 网关与持久化 GATEWAYS / STORE": "05 · GATEWAYS / STORE",
-  "模型网关 · 唯一出网": "Model gateway · single egress",
+  "模型网关 · 唯一出网": "Model gateway · single egress", "项目工作区 + 临时 worktree": "Project workspace + temp worktree",
   "agent 消息网关": "Agent message gateway",
-  "外部 Hermes 接入": "External Hermes access",
+  "外部 Hermes 接入": "External Hermes access", "外部接入 · Hermes / HTTP": "External access · Hermes / HTTP",
+  "外部 Hermes / API": "External Hermes / API",
   "Git worktree 隔离": "Git worktree isolation",
   "程序验收": "Program verification", "交付报告 / Outbox": "Delivery report / Outbox",
-  "Hermes 会话 / 交接": "Hermes sessions / handoff",
+  "Hermes 会话 / 交接": "Hermes sessions / handoff", "会话壳 / 交接": "Session shell / handoff",
   "持久化账本": "Persistent ledger", "租约 / 急停": "Lease / kill switch",
   "推进器": "Engine", "心跳": "heartbeat", "无人": "none",
   "是": "Yes", "否": "No", "开": "On", "关": "Off", "停": "Stop",
@@ -6623,7 +7185,6 @@ const I18N_EN = {
   "已隔离：不占队列，人工明确重试才回到流程": "Quarantined: not queued; an explicit human retry is required",
   "已判死，等待重试或人工放回": "Failed; waiting for retry or a human return to queue",
   "已暂停，等待人工或冷却恢复": "Paused; waiting for a human or cooldown recovery",
-  "已交付；知识沉淀与 Epic 里程碑推进": "Delivered; knowledge captured and the Epic milestone advanced",
   "等待下一跳": "Waiting for the next hop",
   "推进器按状态机继续推进": "The engine will continue via the state machine",
   "判死 / 隔离": "Failed / quarantined", "停": "Stopped",
@@ -6662,9 +7223,9 @@ Object.assign(I18N_EN, {
   "独立 systemd 单元；主线有 P0–P2 在跑就跳过，不阻塞推进器": "Isolated systemd units; skipped while P0–P2 work runs, never blocking the engine",
   "HTTP 层、apps 数据层、HTML 分离；动作有令牌与同源校验": "HTTP layer, apps data layer, and HTML are separate; actions require a token and same-origin checks",
   "Topic 状态机 · 优先级队列 · 分波调度": "Topic state machine · priority queue · wave scheduling",
-  "scripts/flow.py run --loop；runner.HANDLERS 表驱动阶段机；一次只推一个 topic": "scripts/flow.py run --loop; runner.HANDLERS table-driven state machine; one topic at a time",
-  "intake 对复杂大目标先切片；一个切片关闭后才立下一个": "Intake slices complex goals; the next slice starts only after the previous one closes",
-  "复杂目标 → 里程碑 → 顺序切片": "Complex goal → milestone → sequential slices",
+  "Quad 引擎 · Topic / Unit 九态 · 递归拆分": "Quad engine · Topic / Unit nine states · recursive split",
+  "C1/C2/E1/C3/C4 · 根 F1 终审 · 容量准入": "C1/C2/E1/C3/C4 · root F1 final review · capacity admission",
+  "scripts/flow.py → flow/engine_router.step → flow/quad_runner（engine_version=quad_step_v1）；经典十相位机已删，一次推一个可运行 Unit": "scripts/flow.py → flow/engine_router.step → flow/quad_runner (engine_version=quad_step_v1); the classic ten-phase machine is gone, one runnable unit per pass",
   "agent 间消息旁路；service 一轮处理完即退出，由 agent-bridge.path 唤醒": "Agent message bypass; the service exits after one pass and is woken by agent-bridge.path",
   "inotify → agent-bridge → 会话": "inotify → agent-bridge → session",
   "message_queue/<agent> 文件队列": "message_queue/<agent> file queue",
@@ -6703,20 +7264,43 @@ Object.assign(I18N_EN, {
   "只影响当前浏览器": "Affects this browser only"
 });
 
-// 术语表：词条与释义（侧栏入口，所有页面同一口径）
+// 术语表：词条与释义（侧栏入口，所有页面同一口径；与 console.html 的 dl 逐条对齐）
 Object.assign(I18N_EN, {
   "术语": "Glossary",
-  "一个被受理的目标，从提交到交付的完整账本。": "An accepted goal and its full ledger from submission to delivery.",
-  "主题里的一条并行支线，各自一个 git worktree。": "A parallel branch inside a theme, each with its own git worktree.",
-  "队列 → 发现 → 规划 → 执行 → 汇总 → 终审 → 交付。": "Queue → discovery → planning → execution → assembly → final review → delivery.",
-  "正在推进、尚未结束的主题或工作流。": "A theme or workstream that is moving and has not finished yet.",
-  "独立审查角色；缺陷必须带位置与最小修复。": "An independent review role; every defect must name its location and a minimal fix.",
-  "合并前由跨模型家族的裁判复核工作区、报告与 diff。": "Before merging, a judge from a different model family inspects the workspace, report, and diff.",
-  "人提交的目标，最高优先级；可在安全点让低优先主题暂停。": "A human-submitted goal with top priority; it can pause lower-priority themes at safe points.",
-  "常驻循环，按阶段推进主题；同一时刻只有一个持有租约。": "The always-on loop that advances themes by phase; only one holds the lease at a time.",
+  "术语表": "Glossary",
+  "一个被受理的目标，从提交到交付的完整账本；由根 Unit 递归拆分和执行。":
+    "An accepted goal and its full ledger from submission to delivery; split and executed recursively by a root unit.",
+  "递归单元式执行者：每个 Unit 有自己的契约、预算与检查，可拆子 Unit 再汇合；九态 INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED。":
+    "A recursive unit of execution: each unit has its own contract, budget and checks, and may split into child units and converge again. Nine states: INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED.",
+  "C1 微观计划（只规划 explorer）；C2 只判前期探索；E1 判执行产物；C3 聚合；C4 只判继续拆/转执行/收尾。检查者由控制面调用，生产者不能给自己派审查。":
+    "C1 micro planning (plans only explorer); C2 judges early exploration only; E1 judges execution output; C3 judges aggregation; C4 judges only split more / move to execution / wrap up. Checkers are invoked by the control plane; producers never assign their own reviews.",
+  "根节点在交付前唯一一次独立终审：复核工作区、报告与 diff；通过才收口交付。":
+    "The single independent final review at the root before delivery: re-checks workspace, report and diff; delivery only proceeds on pass.",
+  "direct（单会话探+写+自测，跳过 C2/C3，必须有可执行 verify_commands）/ standard / full；默认 solo，只有并行、上下文隔离或风险隔离收益超过协调成本才拆。":
+    "direct (one session explores, writes and self-tests, skipping C2/C3, but must have runnable verify_commands) / standard / full; solo by default, splitting only when parallelism, context isolation or risk isolation outweighs coordination cost.",
+  "尚未结束（未 closed / failed / quarantined）的主题；并行支线数 = 在飞主题的工作流或 Unit 子任务总数。":
+    "Themes that have not finished (not closed / failed / quarantined); parallel branches = total workstreams or unit subtasks across open themes.",
+  "由控制面调用的独立审查者；缺陷必须带位置与最小修复，默认要求跨模型家族盲审（单家族会显式降级并提高阈值）。":
+    "Independent reviewers invoked by the control plane; defects must carry a location and a minimal fix, and cross-model-family blind review is required by default (a single family is explicitly degraded with a raised threshold).",
+  "人提交与外部提交的目标同档最高优先级；可在安全点让低优先主题暂停，不强杀正在执行的会话。":
+    "Human and external submissions share the top priority tier; they may pause lower-priority themes at safe points but never kill running sessions.",
+  "Quad 是唯一引擎：按 Unit 状态机推进、分配预算、回收结果；同一时刻只有一个持有租约的推进器。":
+    "Quad is the only engine: it advances the unit state machine, allocates budgets and collects results; only one lease-holding engine runs at a time.",
   "推进器的写权凭证；防止两个进程同时推进同一本账。": "The engine's write lease; it prevents two processes from advancing the same ledger at once.",
-  "阶段之间的硬检查；不通过就返工或阻塞，不写成成功。": "A hard check between phases; failure means rework or blocking, never a fake success.",
-  "已完成项目的交付说明、汇总报告与全部产物，集中在一个文件夹。": "The delivery note, assembly report, and all artifacts of a completed project, kept in one folder.",
+  "阶段之间的硬检查；不通过就返工或阻塞，不写成成功。需要人裁决的进决策卡（decision gate）。":
+    "Hard checks between stages; failure means rework or blocking, never a faked success. Decisions needing a human go to a decision gate.",
+  "根 Unit 终态时收口到 ~/deliverables/<topic>/：交付说明、汇总报告与全部产物。":
+    "Collected under ~/deliverables/<topic>/ when the root unit reaches a terminal state: delivery note, assembly report and all artifacts.",
+  "真正起会话的 CLI agent（claude / codex / hermes / gemini…）或 http / mailbox / api 驱动。CLI agent 由 manifest 模板启动，走自己的账号与模型，本系统不替换其模型端点。":
+    "A CLI agent that actually starts sessions (claude / codex / hermes / gemini…) or an http / mailbox / api driver. CLI agents start from manifest templates and use their own accounts and models; this system does not replace their model endpoints.",
+  "系统使用 agent 的统一接口：cli（本机 CLI）/ http / mailbox / api（默认 agent 包住模型 API）；换 agent 不改流程，选择结果写进日志与转录。":
+    "The unified interface the system uses to talk to agents: cli (local CLI) / http / mailbox / api (a built-in agent wrapping a model API); swapping agents never changes the flow, and the choice is logged in logs and transcripts.",
+  "Linux 默认 auto 要求 bwrap（fail-closed）；macOS / Windows 的 auto 显式降级为无沙箱并留痕（sandbox=off），可在设置/执行者页看到当前策略。":
+    "On Linux, auto requires bwrap (fail-closed); on macOS / Windows, auto explicitly degrades to no sandbox and records it (sandbox=off); the current policy is shown on Settings and the Agents page.",
+  "只读核对账本、转录、依赖树与交付包是否自洽；每项结论都带证据与排查入口，读不到写「未知」。":
+    "Read-only checks that ledgers, transcripts, the dependency tree and delivery bundles are self-consistent; every verdict carries evidence and an entry point to investigate, and unreadable values are unknown.",
+  "把一条主题的所有账本按时间合并，用来定位\"最后一个事件之后为什么没动\"。":
+    "Merges all ledgers of a theme by time, to answer why nothing moved after the last event.",
   "系统空闲时自己体检、调研、立项；不抢人的任务。": "When idle, the system checks itself, researches, and opens new work; it never competes with human tasks.",
   "这些词在全部页面保持同一含义。": "These terms keep the same meaning on every page."
 });
@@ -6770,27 +7354,29 @@ Object.assign(I18N_EN, {
 });
 
 Object.assign(I18N_EN, {
-  "目标先过复杂度闸：简单目标直接由 Hermes 处理；复杂目标走 Epic 切片或单 topic。来源决定优先级：人 / 外部 = P0，管理者 = P2，自主 = P3。P0 在安全点让低优先 topic 暂停，不强杀正在执行的会话。": "Goals first pass a complexity gate: simple goals are handled directly by Hermes; complex goals go through an Epic slice or a single topic. Source sets priority: human / external = P0, manager = P2, autonomy = P3. P0 pauses lower-priority topics at safe points but never kills a running session.",
-  "探索者带着知识沉淀与来源证据调研，产出 Finding；检查者判断来源、证据与可执行性。不过就带着意见再查，外层 discovery_rounds、内层 review_rounds 都有限额。通过后绑定 Finding；自主线则立项为新 topic，再进入规划。": "The explorer researches with accumulated knowledge and source evidence to produce a Finding; the checker judges sources, evidence, and actionability. If it fails, the next round carries the feedback, bounded by outer discovery_rounds and inner review_rounds. On passing, the Finding is bound; the autonomy line then opens it as a new topic and enters planning.",
-  "规划者按“可独立交付的部分”拆解，每部分声明 agent、write_set、read_set、verify_commands、depends_on。程序先验 ID、依赖、写集冲突、验收命令能否失败、目标覆盖；检查者再独立审计划。不过就返工，最多 review_rounds 轮。": "The planner decomposes by independently deliverable parts; each part declares its agent, write_set, read_set, verify_commands, and depends_on. The program first validates IDs, dependencies, write-set conflicts, whether verification commands can fail, and goal coverage; the checker then independently reviews the plan. Failures are reworked for at most review_rounds.",
-  "汇总者在独立工作树里拼装各部分、跑集成测试、写交付报告。程序验报告存在、非空、写明测试结果；检查者审整体。缺陷若能唯一映射到某个 write_set，只重开负责的工作流及其依赖，最多 assembly_rework 次；归属不清则交由汇总者定位，不猜 id。": "The assembler combines parts in an isolated worktree, runs integration tests, and writes the delivery report. The program verifies the report exists, is non-empty, and records test results; the checker reviews the whole. If a defect maps uniquely to a write_set, only the responsible workstream and its dependencies reopen, up to assembly_rework times; otherwise the assembler locates it without guessing ids.",
-  "合并前把仍 blocked/stalled 的工作流明示取消，报告必须如实少说。终审由程序选一个 rank 达标的独立裁判，带只读工具复核工作区、报告与 diff；需要时可排除生产者家族。不通过就打回汇总，或按缺陷归属回打工作流；最多 final_rounds 轮。": "Before merging, workstreams still blocked/stalled are explicitly cancelled and the report must say so honestly. For final review, the program picks a judge with sufficient rank from a different model family than every producer, with read-only tools to inspect the workspace, report, and diff. Failure sends it back to assembly or to the owning workstream, up to final_rounds.",
-  "写入 closed_reason、交付报告、知识沉淀与经验教训；Epic 推进里程碑并立下一个切片；自主线产出账 +1。全 BLOCKED、重试用尽或评审不达深度都不会被写成“成功”。": "Writes closed_reason, the delivery report, knowledge, and lessons learned; an Epic advances its milestone and opens the next slice; the autonomy line records +1 output. All-BLOCKED, retries exhausted, or shallow reviews are never written as “success”.",
-  "账本 / 知识": "Ledger / knowledge", "探索 ⇄ 检查": "Discovery ⇄ review",
-  "终审复核工作区/报告/diff；不过则打回汇总或按归属回打": "Final review inspects workspace/report/diff; failures return to assembly or the owning workstream",
-  "进入规划；自主来源先走发现": "Enter planning; autonomous sources go through discovery first",
-  "标签已就绪，进入规划": "Tags are ready; enter planning",
-  "探索者调研 → 检查者评估；通过后立项并进入规划": "Explorer research → checker assessment; on pass, open the topic and enter planning",
-  "规划者拆解 → 程序确定性闸 → 检查者审查；通过后落工作流": "Planner decomposition → program deterministic gate → checker review; on pass, create workstreams",
-  "工作流入库，进入按依赖分波的并行执行": "Workstreams recorded; enter dependency-wave parallel execution",
-  "按波执行：执行者 → 程序验收 → 检查者审查 → 提交合并": "Run by wave: executor → program verification → checker review → commit and merge",
-  "汇总者拼装 → 程序验收 → 检查者审查；缺陷可定点回打": "Assembler combines → program verification → checker review; defects can be sent back to a specific part",
-  "清理未收敛部分，进入高 rank 跨家族终审": "Cancel unconverged parts and enter high-rank cross-family final review",
-  "已交付；知识沉淀与 Epic 里程碑推进": "Delivered; knowledge captured and the Epic milestone advanced",
-  "等待恢复：人工暂停不自醒；上游/预算按冷却恢复": "Waiting to recover: manual pause does not self-resume; upstream/budget recover by cooldown",
-  "等待自动重试，或人工放回队列": "Waiting for automatic retry, or a human return to the queue",
-  "已隔离：不占队列，人工明确重试才回到流程": "Quarantined: not queued; only an explicit human retry returns it to the flow"
+  // 运行逻辑页 / 执行者页的静态文案（动态句子由 render 时 tr() 产出）
+  "一条目标从提交到交付的真实路径：Quad 唯一引擎递归拆 Unit，每步由程序触发、模型产出、独立检查者裁决，最后根节点做一次 F1 终审。右侧显示所选主题此刻停在哪一步。":
+    "The real path of a goal from submission to delivery: the single Quad engine recursively splits units; each step is triggered by the program, produced by a model, and judged by an independent checker, ending with one F1 final review at the root. The right side shows where the selected theme currently stands.",
+  "阶段轨 · Unit 九态": "Stage rail · nine unit states",
+  "数字是所有主题当前 Unit 的状态计数（含子 Unit），不是在跑轮数；标签旁的 C1/C2/E1/C3/C4 是各阶段检查。根 Unit 收尾前做一次 F1 终审；实际分支以项目页为准。":
+    "Counts are how many units (including child units) sit in each state across all themes, not rounds in flight; C1/C2/E1/C3/C4 next to the labels are the stage checks. The root unit gets one F1 final review before finishing; see the Projects page for the actual tree.",
+  "面板值读自 config/limits.json，改完下一拍生效；C1/C2/E1/C3/C4 各自判位，根节点 F1 是唯一交付前终审。":
+    "Panel values are read from config/limits.json and take effect on the next tick; C1/C2/E1/C3/C4 each judge their stage, and the root F1 is the only pre-delivery final review.",
+  "执行者": "Agents",
+  "这台机器上谁真的能干活：现在能不能跑（默认后端判定）、内建角色名册（谁派活、走哪条路由、能不能派发）、本机 CLI agent 与声明的后端、可接入的后端类型、沙箱策略、MCP 声明与近 24h 调用画像。系统不内置模型、不替换模型端点——CLI agent 走自己的账号、模型选择、MCP 与工具权限；读不到就说读不到。":
+    "Who can actually work on this machine: can it run now (default backend verdict), the built-in role roster (who gets dispatched, via which route, whether dispatchable), local CLI agents and declared backends, supported backend kinds, the sandbox policy, declared MCP servers and the last-24h call profile. The system ships no model and does not replace model endpoints — CLI agents use their own accounts, model choices, MCP and tool permissions; unreadable facts are reported as unreadable.",
+  "Python 版本": "Python version", "Agent 后端": "Agent backend", "任务数据目录": "Task data directory",
+  "探测版本": "Probe versions", "刷新": "Refresh",
+  "逐个运行 --version（每个最多 2 秒）；只证明二进制在、版本可读，不证明登录态":
+    "Runs --version for each (max 2s each); proves only that the binary exists and reports a version, not sign-in state",
+  "本机 CLI agent、内建角色名册、后端类型、沙箱与 MCP": "local CLI agents, role roster, backend kinds, sandbox and MCP",
+  "本机 CLI agent、角色路由、沙箱与 MCP": "local CLI agents, role routing, sandbox and MCP",
+  "Unit 九态阶段轨、调用顺序与 Quad 预算": "unit nine-state rail, call order and Quad budgets",
+  "系统体检、证据链与项目追踪": "system checks, evidence chain and project trace",
+  "本机执行者、路由、沙箱与 MCP": "local agents, routing, sandbox and MCP",
+  "设备": "Device", "核": "cores", "本机": "This machine"
 });
+
 // 设置页（标签 + 帮助文案，保持与原意一致、句子更短）
 Object.assign(I18N_EN, {
   "不限量": "Unlimited", "均衡": "Balanced", "安静": "Quiet",
@@ -6956,21 +7542,27 @@ Object.assign(I18N_EN, {
   "flow/autonomy：空闲时按节律探索；不是 flow 阶段机里的一个阶段": "flow/autonomy: explores on a cadence when idle; not a stage in the flow state machine",
   "体检 → 探索 → 检查 → 立项": "health check → discovery → review → initiation",
   "体检 / 探索 / 失败重试": "health check / discovery / retry",
-  "Epic 切片": "Epic slice", "复杂目标 → 里程碑 → 顺序切片": "Complex goal → milestone → sequential slices",
-  "复杂目标 → 里程碑 → 顺序切…": "Complex goal → milestone → slices…",
   "agent-flow · 唯一推进器": "agent-flow · single engine",
   "发现值得做的事，产出带证据的 Finding": "find worthwhile work and produce an evidence-backed Finding",
+  "带着未知点探索，产出证据与 unknowns": "explore open unknowns and produce evidence plus unknowns",
   "按「部分」分解，指定每个部分由谁做": "decompose into parts and assign each part",
+  "按可独立交付的子目标拆解（C1 微观 / C4 宏规划），指定执行者与验收": "decompose into independently deliverable sub-goals (C1 micro / C4 macro planning) and assign executors and verification",
   "在 worktree 里改文件，交出可验证的产物": "edit files in a worktree and deliver verifiable artifacts",
+  "在项目级隔离工作区改文件并跑验收命令，交出可验证产物": "edit files in the per-topic isolated workspace, run verification commands, and deliver verifiable artifacts",
   "批判性审查：四判位 + 终审，缺陷必须带位置与最小修复": "critical review: four gates + final review; defects carry location and minimal fix",
+  "批判性审查：C1/C2/E1/C3/C4 各阶段检查 + 根节点 F1 终审，缺陷必须带位置与最小修复": "critical review: C1/C2/E1/C3/C4 stage checks plus root F1 final review; defects carry location and minimal fix",
   "拼接各部分、跑集成测试、写交付报告": "assemble parts, run integration tests, write the delivery report",
+  "收拢子 Unit 交付、拼接产物、跑集成测试、写交付报告": "collect child unit deliveries, assemble artifacts, run integration tests, write the delivery report",
   "管流程/设备/架构，只提议不立项": "manage flow/device/architecture; propose only, never initiate",
   "把过程写成可读的记录": "turn the process into a readable record",
   "上下文超限时总结并派生接手的会话": "summarize on context overflow and spawn a successor session",
   "只提议不立项": "propose only, never initiate", "提议待核": "proposal pending",
   "上下文接管": "context handoff", "无模型记录": "no model record", "判位": "gate",
   "worktree 隔离的是工作区，不是宿主级沙箱；验收命令由控制面在副本上执行": "worktree isolates the workspace, not the host sandbox; verification runs on a copy by the control plane",
+  "一个 Topic 一个项目级工作区；并行波内每个 task 用轻量临时 worktree/分支乐观并发，验收失败不污染兄弟分支；合并先确定性 git merge，真撞车由单元内汇总 Agent 解决": "One project workspace per Topic; each task in a parallel wave works optimistically in a lightweight temp worktree/branch, failed verification never pollutes sibling branches; merging tries deterministic git merge first and true collisions go to the unit assembly agent",
   "每部分独立：builder/worktrees/<topic>-<id>": "one per part: builder/worktrees/<topic>-<id>",
+  "<topics>/<topic>/workspace 共享主线": "<topics>/<topic>/workspace shared mainline",
+  "并行 task 临时分支 · 验绿才合": "temp branches per parallel task · land only when green",
   "不共享工作区；合并前不碰主线": "no shared workspace; mainline untouched until merge",
   "模型声明完成不算证据；验收失败让执行者带着失败输出返工": "a model claiming completion is not evidence; verification failure sends the executor back with the failure output",
   "verify_commands 由控制面执行": "verify_commands run by the control plane",
@@ -6979,6 +7571,15 @@ Object.assign(I18N_EN, {
   "report.md · 审批包 sha256": "report.md · approval packet sha256",
   "executed 不伪造为 true": "executed is never faked to true",
   "handoff 是程序机制：旧会话总结、事实包兜底、程序创建同角色新会话": "handoff is a program mechanism: summarize the old session, fall back to a facts packet, and create a same-role new session",
+  "handoff 是程序机制：旧会话总结、事实包兜底、程序创建同角色新会话；壳内是 CLI agent / Hermes / http / api 由壳决定并写进转录": "handoff is a program mechanism: summarize the old session, fall back to a facts packet, and create a same-role new session; what runs in the shell (CLI agent / Hermes / http / api) is decided by the shell and recorded in transcripts",
+  "message_queue/<recipient> 文件队列": "message_queue/<recipient> file queue",
+  "出口由 config/providers.json 声明": "Egress declared by config/providers.json",
+  "plugins/agent_stack · MCP 9 工具": "plugins/agent_stack · 9 MCP tools",
+  "agent-gateway :9300 · A2A / HTTP": "agent-gateway :9300 · A2A / HTTP",
+  "stack_status / submit / deliveries": "stack_status / submit / deliveries",
+  "topics · quad units · events": "topics · quad units · events",
+  "MCP 9 工具 · gateway :9300": "MCP 9 tools · gateway :9300",
+  "探索/体检 → 检查者 → Quad 受理": "explore/checkup → checker → Quad intake",
   "上下文满 → 摘要 → 新会话": "context full → summary → new session",
   "同角色同槽位接管；事实包兜底": "same role/slot takes over; facts packet as fallback",
   "外部来源与人间为 P0；submitted 只表示受理，不等于执行": "external sources share P0 with humans; submitted means accepted, not executed",
@@ -7041,6 +7642,8 @@ const I18N_RULES = [
   [/^已隔离：保留失败史与产物，不占队列；人工明确重试才会回到流程。$/, () => "Quarantined: failure history and artifacts are kept; it does not occupy the queue, and only an explicit human retry returns it to the flow."],
   [/^暂停中$/, () => "Paused"], [/^已判死$/, () => "Failed"], [/^已隔离$/, () => "Quarantined"],
   [/^系统运转中，有 (\d+) 件事等你决定$/, (m, n) => `System running · ${n} item${n === "1" ? " needs" : "s need"} you`],
+  [/^可以开始了：后端可用，提交第一个任务试试$/, () => "Ready: the backend is available — submit your first task"],
+  [/^还差 (\d+) 步：先解决「(.+)」$/, (m, n, w) => `Still ${n} step${n === "1" ? "" : "s"} short: fix \u201c${w}\u201d first`],
   [/^有 (\d+) 个服务异常$/, (m, n) => `${n} service${n === "1" ? "" : "s"} failing`],
   [/^今日调用模型 (\d+) 次$/, (m, n) => `Model calls today: ${n}`],
   [/^其中失败 (\d+) 次$/, (m, n) => `${n} failed`],
@@ -7220,13 +7823,18 @@ function setLang(lang, persist) {
   }
   document.documentElement.lang = I18N_ON ? "en" : "zh-CN";
   document.documentElement.style.setProperty("--clamp-label", I18N_ON ? "Click to expand" : "点击展开");
-  document.title = I18N_ON ? "Console · agent-stack" : "控制台 · agent-stack";
+  {
+    // 标题跟随当前页签（切语言也保留页签名；初始 flow 用总览兜底）
+    const tk = (state.tab && hasOwn(TAB_CN, state.tab)) ? state.tab : "overview";
+    document.title = tr(TAB_CN[tk] || "控制台", TAB_EN[tk] || "Console") + " · agent-stack";
+  }
   $$("#lang-seg button").forEach((b) => b.classList.toggle("on", b.dataset.lang === state.lang));
   if (I18N_ON) applyI18n(document.body);
   else restoreI18n();
   if (persist !== false) setTimeout(() => refreshAll(true), 0);
   requestAnimationFrame(() => {
     if (state.runtime) renderLogic(state.runtime);
+    if (state.agents) renderAgents(state.agents);
     if (state.projectTree) renderProjectTree(state.projectTree);
     if (state.projectSel) renderTreeDrawer();
     if (state.topics) renderProjectList(state.topics);

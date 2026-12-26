@@ -22,4 +22,7 @@
 | `scripts/daily_digest.py` | 每日状态摘要 dead-man switch（systemd agent-daily-digest.timer 08:30） |
 | `scripts/self_evolve.py` | 沙盒自进化（**手动入口**：默认 prepare-only，不接调度/探索者自动落地） |
 | `scripts/model-rateplan.py` | 限速计划查看/检查（**手动入口**：薄壳转发 gateways.model.rateplan.main，bin 无对应命令） |
+| `scripts/skills.py` | 技能生命周期 CLI（`bin/agent-stack skills`） |
+| `scripts/search.py` | 跨 Topic 只读 FTS5 检索与索引（`bin/agent-stack search`） |
+| `scripts/memory.py` | 有界用户画像/长期记忆（`bin/agent-stack memory`） |
 | `dashboard/console.html` | 控制台页面 |

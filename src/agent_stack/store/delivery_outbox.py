@@ -18,8 +18,12 @@
   claim 默认尊重退避，人工强制重投显式 `force=True`。
 · **坏行隔离**：schema 不合格的行移入 `rows/quarantine/` 并留状态
   墓碑，不毒死整队列扫描；终态墓碑阻止重 enqueue 复活重投。
-· **两层状态**：`state` 是队列状态（queued/delivered/acked/dead），
+· **两层状态**：`state` 是队列状态（queued/sending/delivered/acked/dead），
   `outcome` 是任务结果（succeeded/partial/failed）；两者不能混。
+  `sending` 是发送中的中间态：claim 进入、成功转 delivered、失败回 queued；
+  进程在发送中崩溃（租约过期）留下的 sending 行会被重新接管，并在行上
+  打 `duplicate_risk=True` / `recovered_claims` / `duplicate_notice`
+  ——外部据此知道"这条可能是重复投递"，按 id 幂等去重（at-least-once）。
 · 不存密钥、不存完整报告；summary 有长度上限，产物只留经校验的清单引用。
 """
 from __future__ import annotations
@@ -40,10 +44,14 @@ from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_json, read_json_object
 
 QUEUED = "queued"
+SENDING = "sending"
 DELIVERED = "delivered"
 ACKED = "acked"
 DEAD = "dead"
-_STATES = {QUEUED, DELIVERED, ACKED, DEAD}
+_STATES = {QUEUED, SENDING, DELIVERED, ACKED, DEAD}
+#: 崩溃重投提示（写进行与 sent 副本，外部按 id 幂等去重）。
+DUPLICATE_NOTICE = ("上一条发送尝试未落账（发送中崩溃/租约过期），"
+                    "本回执可能是重复投递；请按 id 幂等去重")
 #: 记录类型标记（第九批 serde 逐面迁移）：新写带 ``_record_type``，
 #: 旧行无标记兼容读但同样过校验；坏行明确 SerdeError，不再当空行
 #: 静默跳过（list/prune 隔离进 corrupt_rows 留清单，不砖全箱）。
@@ -55,9 +63,11 @@ def _validate_delivery(d: dict) -> None:
         str_fields=("id", "topic", "request_id", "idempotency_key",
                     "reply_to", "goal", "summary", "delivery_dir",
                     "created_at", "delivered_at", "acked_at", "acked_by",
-                    "dead_at", "last_error", "evidence", "payload_sha256"),
-        int_fields=("attempts", "max_attempts"),
+                    "dead_at", "last_error", "evidence", "payload_sha256",
+                    "sending_at", "last_recovery_at", "duplicate_notice"),
+        int_fields=("attempts", "max_attempts", "recovered_claims"),
         float_fields=("created_ts", "next_attempt_ts"),
+        bool_fields=("duplicate_risk",),
         list_fields=("artifacts",),
         dict_fields=("completeness", "delivery_lease"),
         enum_fields={"state": _STATES,
@@ -329,6 +339,11 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
                         f"delivery {rid} 行损坏且原状态不可读，已隔离到 "
                         f"rows/quarantine/（{problem}）；拒绝按新行复活，"
                         "请人工确认是否已投递后再处理墓碑")
+                if tombstone["state"] == SENDING:
+                    raise ValueError(
+                        f"delivery {rid} 原状态为 sending（可能已发出），"
+                        f"行损坏已隔离到 rows/quarantine/（{problem}）；"
+                        "拒绝按新行复活重投，请人工确认后处理墓碑")
                 # state=queued 的坏行：尚未投递过，按新行重建安全。
             else:
                 tombstone = _tombstone(rid)
@@ -343,6 +358,10 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
                         raise ValueError(
                             f"delivery {rid} 有状态未知的隔离墓碑；"
                             "拒绝复活，请人工确认后处理 rows/quarantine/")
+                    if state == SENDING:
+                        raise ValueError(
+                            f"delivery {rid} 有 sending 隔离墓碑（可能已发出）；"
+                            "拒绝复活重投，请人工确认后处理 rows/quarantine/")
             row = {
                 "id": rid,
                 "topic": topic,
@@ -466,9 +485,19 @@ def list(*, state: str = "", reply_to: str = "", topic: str = "",
 
 
 def due(*, limit: int = 32) -> list[dict]:
+    """到期待投递的行：queued（到退避点）与租约过期的 sending（崩溃恢复）。"""
     now = time.time()
-    rows = [r for r in list(state=QUEUED, limit=10_000)
-            if (_num(r.get("next_attempt_ts")) or 0.0) <= now]
+    rows = []
+    for r in _scan_rows():
+        state = str(r.get("state") or "")
+        if state == QUEUED:
+            if (_num(r.get("next_attempt_ts")) or 0.0) <= now:
+                rows.append(r)
+        elif state == SENDING:
+            lease = r.get("delivery_lease") or {}
+            until = _num(lease.get("until_ts")) if isinstance(lease, dict) else None
+            if until is not None and until <= now:
+                rows.append(r)
     rows.sort(key=lambda r: _num(r.get("created_ts")) or 0.0)
     return rows[:max(1, int(limit))]
 
@@ -495,7 +524,12 @@ def _update(item: str, fn) -> dict:
 
 def claim(item: str, *, owner: str, ttl_s: float = 120.0,
           force: bool = False) -> dict | None:
-    """原子取得发送租约；已 delivered/acked/dead 或他人租约未到期返回 None。
+    """原子取得发送租约并进入 `sending`；不可用返回 None。
+
+    可接管的只有两类：`queued`（到退避点，或 `force=True`）与**租约过期的
+    `sending`**（上一个发送者崩溃、结果未知）。后者接管时给行打
+    `duplicate_risk=True` / `recovered_claims++` / `duplicate_notice`
+    ——本次投递可能是重复，外部按 id 幂等去重。
 
     三条收紧（审计确认的毒行/绕退避窗口）：
     · **claim 即计一次 attempt**（预增）：发送后崩溃、租约到期重投
@@ -512,23 +546,39 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0,
     def apply(row):
         nonlocal claimed
         now = time.time()
+        state = str(row.get("state") or "")
         lease = row.get("delivery_lease") or {}
         until = (_num(lease.get("until_ts")) or 0.0) \
             if isinstance(lease, dict) else 0.0
-        if row.get("state") != QUEUED or until > now:
+        recovered = False
+        if state == SENDING:
+            if until > now:
+                return          # 别人正在发，租约未到期
+            recovered = True    # 发送中崩溃：租约过期，结果未知
+        elif state != QUEUED:
             return
         attempts = int(_num(row.get("attempts")) or 0)
         max_attempts = int(_num(row.get("max_attempts"))
                            or DEFAULT_MAX_ATTEMPTS)
+        if recovered:
+            row["duplicate_risk"] = True
+            row["recovered_claims"] = int(
+                _num(row.get("recovered_claims")) or 0) + 1
+            row["duplicate_notice"] = DUPLICATE_NOTICE
+            row["last_recovery_at"] = _now()
         if attempts >= max_attempts:
             row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0,
                        last_error=str(row.get("last_error") or
                                       "attempts 已达上限（claim 后未落账）")[:1000])
             row.pop("delivery_lease", None)
+            row.pop("sending_at", None)
             return
-        if not force and (_num(row.get("next_attempt_ts")) or 0.0) > now:
+        if state == QUEUED and not force \
+                and (_num(row.get("next_attempt_ts")) or 0.0) > now:
             return
         row["attempts"] = attempts + 1
+        row["state"] = SENDING
+        row["sending_at"] = _now()
         row["delivery_lease"] = {
             "owner": str(owner), "token": uuid.uuid4().hex,
             "until_ts": now + max(5.0, ttl_s)}
@@ -552,6 +602,9 @@ def release_claim(item: str, token: str = "") -> dict:
         if not token or not _lease_ok(row, token):
             return  # 空 token 不能清掉他人租约
         row.pop("delivery_lease", None)
+        row.pop("sending_at", None)
+        if row.get("state") == SENDING:
+            row["state"] = QUEUED
         if row.get("state") == QUEUED:
             row["attempts"] = max(
                 0, int(_num(row.get("attempts")) or 0) - 1)
@@ -573,11 +626,14 @@ def _update_applied(item: str, fn) -> tuple[dict, bool]:
 def _mark_delivered(item: str, *, evidence: str = "",
                     lease_token: str = "") -> tuple[dict, bool]:
     def apply(row):
-        if row.get("state") != QUEUED or not _lease_ok(row, lease_token):
+        # 兼容旧行（queued + 有效租约）与新行（sending）。
+        if row.get("state") not in (SENDING, QUEUED) \
+                or not _lease_ok(row, lease_token):
             return False
         row.update(state=DELIVERED, delivered_at=_now(), last_error="",
                    next_attempt_ts=0.0, evidence=str(evidence or "")[:1000])
         row.pop("delivery_lease", None)
+        row.pop("sending_at", None)
         return True
     return _update_applied(item, apply)
 
@@ -595,19 +651,22 @@ def try_mark_delivered(item: str, *, evidence: str = "",
 def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
                   lease_token: str = "") -> tuple[dict, bool]:
     def apply(row):
-        if row.get("state") != QUEUED or not _lease_ok(row, lease_token):
+        if row.get("state") not in (SENDING, QUEUED) \
+                or not _lease_ok(row, lease_token):
             return False
         # attempts 已在 claim 时预增，这里只落结果不重复计数；
         # 否则"claim 计数 + 失败计数"会让配额消耗翻倍。
         attempts = int(_num(row.get("attempts")) or 0)
         row["last_error"] = str(error or "")[:1000]
         row.pop("delivery_lease", None)
+        row.pop("sending_at", None)
         if attempts >= int(_num(row.get("max_attempts"))
                            or DEFAULT_MAX_ATTEMPTS):
             row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0)
             return True
         delay = backoff_s if backoff_s is not None else min(
             3600, 60 * (2 ** max(0, attempts - 1)))
+        row["state"] = QUEUED
         row["next_attempt_ts"] = time.time() + max(1, int(delay))
         return True
     return _update_applied(item, apply)
@@ -639,7 +698,7 @@ def mark_dead(item: str, error: str, *, lease_token: str = "") -> dict:
 
     def apply(row):
         nonlocal applied
-        if row.get("state") != QUEUED:
+        if row.get("state") not in (QUEUED, SENDING):
             return  # 已投递/已确认的回执不能被打成 dead
         if not _lease_ok(row, lease_token):
             raise ValueError(
@@ -648,9 +707,10 @@ def mark_dead(item: str, error: str, *, lease_token: str = "") -> dict:
                    last_error=str(error or "")[:1000],
                    next_attempt_ts=0.0)
         row.pop("delivery_lease", None)
+        row.pop("sending_at", None)
         applied = True
     row = _update(item, apply)
-    if not applied and row.get("state") == QUEUED:
+    if not applied and row.get("state") in (QUEUED, SENDING):
         raise ValueError("mark_dead 未生效：租约无效或已过期")
     return row
 
@@ -683,7 +743,7 @@ def stats() -> dict:
         state = str(row.get("state") or "")
         if state in counts:
             counts[state] += 1
-        if state == QUEUED:
+        if state in (QUEUED, SENDING):
             ts = _num(row.get("created_ts")) or 0.0
             oldest = ts if oldest is None else min(oldest, ts)
     out = {"total": sum(counts.values()), **counts}

@@ -31,7 +31,7 @@
   聚合 manifest 按路径去重并写 `task_runs` 审计摘要；调度器对退役依赖/子节点
   fail-closed；F1 终审排除退役/被替代 Unit；`_preorder` 改显式栈支持深树。
 
-- 6.62–6.85 增补概要（2026-12-26 补记，详见 [CHANGELOG.md](../CHANGELOG.md)）：
+- 6.62–6.85 增补概要（2026-12-26 补记并核对；测试复验口径见 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)，详见 [CHANGELOG.md](../CHANGELOG.md)）：
   - 6.62–6.64：任务书 + 确定性交付评分卡/结果卡 + 发布隐私扫描闸门（`flow/task_brief.py`、`flow/delivery_standard.py`、`ops/privacy.py`）。
   - 6.65–6.76：自适应 Unit 委派/typed handoff/typed ports、预算配额与规划证据包、attempt 策略阶梯、执行壳 `agents/shell.py` + `agents/drivers/`、转录 `store/transcripts.py`、沙箱网络策略、可移植 agent 注册表。
   - 6.77–6.80：删除 legacy unit 引擎/经典 pipeline/omniroute shim（Quad 唯一引擎）；MCP client、checker 跨家族独立、默认拒绝沙箱、人工闭环、结构化观测。

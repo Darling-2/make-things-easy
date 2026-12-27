@@ -87,7 +87,7 @@ html = HTML.read_text(encoding="utf-8")
 check("trend API + doctor/dashboard 接线",
       "denial_trend" in DL.__all__
       and "denial_category_surge" in
-      (ROOT / "src/agent_stack/apps/swarm_doctor.py")
+      (ROOT / "src/agent_stack/apps/swarm/doctor.py")
       .read_text(encoding="utf-8")
       and "拒绝激增" in html and "Denial trend" in html)
 

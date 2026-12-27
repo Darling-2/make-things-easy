@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VIEWS = ROOT / "src" / "agent_stack" / "apps" / "swarm_views.py"
+VIEWS = ROOT / "src" / "agent_stack" / "apps" / "swarm" / "views.py"
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.apps import swarm_doctor as SD              # noqa: E402

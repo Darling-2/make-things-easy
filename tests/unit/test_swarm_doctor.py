@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""swarm doctor 自检（apps/swarm_doctor.py）只读汇总测试。
+"""swarm doctor 自检（apps/swarm/doctor.py，B7 起）只读汇总测试。
 
 钉住：开关生效值按接线点语义（写错词按关、guardrails 写错词
 按默认开、AST 双键缺一不开）、配置不存在=行为不变/存在真校验

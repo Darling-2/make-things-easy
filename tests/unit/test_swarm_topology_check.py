@@ -29,7 +29,7 @@ class _ConsoleAssets:
 
 
 HTML = _ConsoleAssets()
-VIEWS = ROOT / "src" / "agent_stack" / "apps" / "swarm_views.py"
+VIEWS = ROOT / "src" / "agent_stack" / "apps" / "swarm" / "views.py"
 PROJ = ROOT / "src" / "agent_stack" / "flow" / "topology_projection.py"
 sys.path.insert(0, str(ROOT / "src"))
 

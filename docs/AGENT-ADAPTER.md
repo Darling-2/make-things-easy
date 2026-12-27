@@ -77,7 +77,8 @@ assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`man
 ### 2.1 每 agent 的 CLI manifest（`argv_template` / `json_output`）
 
 `type: "cli"` 的驱动条目名若是内置清单里的 agent（`claude` / `codex` /
-`gemini` / `opencode` / `aider` / `qwen` / `kimi` / `minimax`），会话层按它
+`gemini` / `opencode` / `aider` / `qwen` / `kimi` / `minimax` /
+`codebuddy` / `copilot` / `doubao`），会话层按它
 的 manifest 启动（`agents/manifests.py::BUILTIN`），不再走全局 Hermes 模板；
 条目里的 `command` / `argv_template` / `family` / `resume` / `json_output`
 等字段覆盖内置值；也可在 `config/agents.d/<name>.json` 放用户 manifest。
@@ -86,12 +87,17 @@ assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`man
 - `argv_template`：与 [RUNTIME-ADAPTER.md](RUNTIME-ADAPTER.md) 同口径的模板
   （`{prompt}` / `{resume}` / `{model}`…，`{"when": "resume", "argv": [...]}`
   条件展开），必须含 `{prompt}` 或 `{prompt_file}`。
-- `json_output`：CLI 用 `--output-format json` 把结果包进单条 JSON 信封时，
+- `json_output`：CLI 用 `--output-format json` 把结果包进 JSON 信封/事件流时，
   声明字段路径（点号分隔）：`text` 是正文，可选 `session_id` /
-  `input_tokens` / `output_tokens` / `model_name` / `model_provider`。会话层
+  `input_tokens` / `output_tokens` / `model_name` / `model_provider`。事件流
+  还可声明 `event_type`（事件类型字段路径，如 `type`）与 `event_types`
+  （允许的事件类型列表，如 `["assistant.message"]`），避免把同样带
+  `data.content` 的 `assistant.reasoning` 思考事件当成正文。会话层
   （`agents/session.py` + `core/execution.py::unwrap_cli_output`）据此拆出
-  正文、回填会话 id（用于续跑 `--session`）、用量与模型名并写入转录与用量
-  账本；输出不是该信封或正文为空时原样透传，不吞报错。
+  正文、回填会话 id（用于续跑 `--resume`/`--session`）、用量与模型名并写入
+  转录与用量账本；支持单个 JSON 对象、JSON 数组（`codebuddy`）、JSONL 事件流
+  （`copilot`）以及前后混有日志行的输出（`doubao`），元数据可以来自不同
+  对象。输出不是该信封或正文为空时原样透传，不吞报错。
 
 内置 `minimax` 对应 MiniMax Code 官方终端 CLI（npm 包 `@minimax-ai/code`，
 二进制 `mcode`），无头形态：
@@ -110,8 +116,28 @@ stdout 是单条 `ExecResult` JSON（`output` / `sessionId` / `usage` /
                          "family": "minimax", "resume": true}}}
 ```
 
-`config/agents.example.json` 里也有 `minimax` 预设（不在 `default` 路径上，
-显式配置后才生效）。
+其余三个同样按官方登录态、无额外凭证文件运行的 CLI 清单（真机验证
+2026-12-27 macOS）：
+
+| 清单名 | 无头形态 | stdout 形状 / `json_output` | 续会话 |
+|---|---|---|---|
+| `codebuddy` | `codebuddy -p <prompt> --output-format json -y` | JSON 数组，末尾 `type=result` 的 `result`/`session_id`/`usage`，模型在 `providerData.model` | `--resume <id>` |
+| `copilot` | `copilot -p <prompt> --output-format json --allow-all` | JSONL 事件流：按 `event_types=["assistant.message"]` 取 `data.content` / `data.model`，`result.sessionId` | `--resume <id>` |
+| `doubao` | `doubao [-p <prompt>] --output-format json --permission-mode always_allow` | 单对象：`result.content`（正文）、`session_id` | `--resume <id>`（放在 `-p` 前） |
+
+`config/agents.example.json` 里也有 `minimax` / `codebuddy` / `copilot` /
+`doubao` 预设（不在 `default` 路径上，显式配置后才生效）。只配了这些
+CLI agent 时，`default` 决定默认执行者，`roles` 可把 `planner` / `checker`
+分别交给不同 agent（例如 `{"planner": {"driver": "doubao"},
+"checker": {"driver": "copilot"}}`），实现控制面与生产者的隔离。
+
+控制面调用（`ctx.llm` / `ctx.checker`）只需要输出 JSON，不需要改文件；
+`roles.<角色>` 条目里可内联 `argv_template` 覆盖该角色的启动模板，而同一
+驱动作为执行者回退时仍用带工具的完整模板。例如 `copilot` 做 checker 时
+加 `--available-tools --disable-builtin-mcps`（空工具列表且禁用内置 MCP，模型
+看不到工具）并保留 `--output-format json`，`doubao` 做 planner 时去掉
+`--permission-mode always_allow`：既避免 checker 在空临时目录里发起工具调用
+拖慢/污染判定，也减少不必要的权限面。
 
 **只有 CLI agent 时控制面也走壳**：Quad 的 `ctx.llm`（C1/C4 planner 的
 JSON 决策、holdout 生成）与 `ctx.checker`（C1/C2/E1/C3/C4/F1 闸门判定）

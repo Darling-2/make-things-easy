@@ -1,0 +1,10 @@
+name: make-things-easy
+
+channels:
+  - conda-forge
+  - nodefaults
+
+dependencies:
+  - python=3.12
+  - pip
+  - pyyaml

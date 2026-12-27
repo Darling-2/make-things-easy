@@ -24,10 +24,11 @@ argv_template 占位变量与 ``core.execution`` 同口径：
 ``{prompt}``/``{prompt_file}`` 之一，否则校验拒绝（fail-closed，
 不猜提示词怎么传）。
 
-``json_output``（可选）：该 CLI 以 ``--output-format json`` 吐单条结果信封时，
+``json_output``（可选）：该 CLI 以 `--output-format json` 吐结果信封/事件流时，
 声明字段路径（点号分隔）让会话层拆包——``text`` 是正文，其余可选
 ``session_id`` / ``input_tokens`` / ``output_tokens`` / ``model_name`` /
-``model_provider``。解析失败不吞输出（原样当文本）。
+``model_provider``。支持单个 JSON 对象、JSON 数组（如 codebuddy）、JSONL
+事件流（如 copilot）以及前后混有日志行的输出；解析失败不吞输出（原样当文本）。
 """
 from __future__ import annotations
 
@@ -129,6 +130,66 @@ BUILTIN: dict[str, dict] = {
             "output_tokens": "usage.outputTokens",
             "model_name": "model.modelId",
             "model_provider": "model.providerId",
+        },
+    },
+    # WorkBuddy / CodeBuddy 官方 CLI（二进制 codebuddy）。无头形态
+    # `codebuddy -p <prompt> --output-format json -y` 在 stdout 输出 JSON
+    # 数组，末尾的 `type=result` 对象带 result/session_id/usage，模型名在
+    # assistant 消息的 providerData.model；`-y` 是无人值守执行工具所需
+    # （真机验证 2026-12-27 macOS，2.192.0，官方账号）。
+    "codebuddy": {
+        "commands": ["codebuddy"],
+        "argv_template": ["codebuddy", "-p", "{prompt}",
+                          "--output-format", "json", "-y",
+                          {"when": "resume",
+                           "argv": ["--resume", "{resume}"]}],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "codebuddy", "resume": True,
+        "json_output": {
+            "text": "result",
+            "session_id": "session_id",
+            "input_tokens": "usage.input_tokens",
+            "output_tokens": "usage.output_tokens",
+            "model_name": "providerData.model",
+        },
+    },
+    # GitHub Copilot 官方 CLI（二进制 copilot）。`--output-format json` 是
+    # JSONL 事件流（不是单条 JSON）：正文在最后一个 assistant.message 的
+    # data.content（assistant.reasoning 也带 data.content，故按事件类型过滤），
+    # sessionId 在 result 事件顶层，模型名在 data.model；`--allow-all` 让
+    # 无人值守会话可读写/访问 URL（真机验证 2026-12-27 macOS，1.0.129，官方登录）。
+    "copilot": {
+        "commands": ["copilot"],
+        "argv_template": ["copilot", "-p", "{prompt}",
+                          "--output-format", "json", "--allow-all",
+                          {"when": "resume",
+                           "argv": ["--resume", "{resume}"]}],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "copilot", "resume": True,
+        "json_output": {
+            "text": "data.content",
+            "event_type": "type",
+            "event_types": ["assistant.message"],
+            "session_id": "sessionId",
+            "model_name": "data.model",
+        },
+    },
+    # 豆包官方 CLI（二进制 doubao）。`-p <prompt> --output-format json`
+    # 只输出单条 result JSON：正文在 result.content，会话 id 在 session_id；
+    # 无 token/模型字段不猜。`--permission-mode always_allow` 对应无人值守
+    # 执行；`--resume` 必须放在 -p 前（真机验证 2026-12-27 macOS，2.42.1）。
+    "doubao": {
+        "commands": ["doubao"],
+        "argv_template": ["doubao",
+                          {"when": "resume",
+                           "argv": ["--resume", "{resume}"]},
+                          "-p", "{prompt}", "--output-format", "json",
+                          "--permission-mode", "always_allow"],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "doubao", "resume": True,
+        "json_output": {
+            "text": "result.content",
+            "session_id": "session_id",
         },
     },
     # hermes 是原生路径（模型层/租约/profile 语义齐全），manifest 只

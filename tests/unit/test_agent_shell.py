@@ -599,6 +599,167 @@ def test_minimax_cli_envelope_and_control_plane(tmp: Path) -> None:
         SHUTDOWN.clear()
 
 
+def test_multi_cli_manifest_envelopes_and_routing(tmp: Path) -> None:
+    """CodeBuddy / Copilot / 豆包 CLI 清单：JSON 数组、JSONL 事件流、带
+    日志行的单对象都能拆出正文/会话 id/用量/模型，并走壳会话续跑。"""
+    import os
+    from agent_stack.agents import manifests as M
+    from agent_stack.agents import session as S
+    from agent_stack.core import execution as EX
+    from agent_stack.ports.session import SessionStore
+    from agent_stack.runtime import shutdown as SHUTDOWN
+
+    for name in ("codebuddy", "copilot", "doubao"):
+        m = M.BUILTIN.get(name) or {}
+        check(f"内置 {name} 清单带 family/resume/json_output",
+              bool(m.get("family")) and m.get("resume") is True
+              and isinstance(m.get("json_output"), dict), str(m))
+
+    cb = M.BUILTIN["codebuddy"]
+    argv = EX.render_template(cb["argv_template"], prompt="干活")
+    check("codebuddy 模板含 -p/--output-format/-y",
+          argv[:2] == ["codebuddy", "-p"] and "json" in argv and "-y" in argv
+          and "--resume" not in argv, str(argv))
+    argv_r = EX.render_template(cb["argv_template"], prompt="继续",
+                                resume="cb_sess_1")
+    check("codebuddy 续会话渲染 --resume",
+          "--resume" in argv_r
+          and argv_r[argv_r.index("--resume") + 1] == "cb_sess_1", str(argv_r))
+
+    cp = M.BUILTIN["copilot"]
+    argv = EX.render_template(cp["argv_template"], prompt="干活")
+    check("copilot 模板含 --allow-all 且默认不续会话",
+          "--allow-all" in argv and "--resume" not in argv, str(argv))
+    argv_r = EX.render_template(cp["argv_template"], prompt="继续",
+                                resume="cp_sess_1")
+    check("copilot 续会话渲染 --resume",
+          "--resume" in argv_r
+          and argv_r[argv_r.index("--resume") + 1] == "cp_sess_1", str(argv_r))
+
+    db = M.BUILTIN["doubao"]
+    argv = EX.render_template(db["argv_template"], prompt="干活")
+    check("doubao 模板 -p 后紧跟提示词",
+          argv[argv.index("-p") + 1] == "干活"
+          and "always_allow" in argv, str(argv))
+    argv_r = EX.render_template(db["argv_template"], prompt="继续",
+                                resume="db_sess_1")
+    check("doubao 续会话把 --resume 放在 -p 之前",
+          "--resume" in argv_r
+          and argv_r[argv_r.index("--resume") + 1] == "db_sess_1"
+          and argv_r.index("--resume") < argv_r.index("-p"), str(argv_r))
+
+    # CodeBuddy：JSON 数组，result 在末尾，模型名在 assistant 消息里
+    cb_out = json.dumps([
+        {"type": "message", "role": "user", "content": []},
+        {"type": "message", "role": "assistant",
+         "providerData": {"model": "hy4.1-flash-free"},
+         "content": [{"type": "output_text", "text": "DONE cb"}]},
+        {"type": "result", "subtype": "success", "is_error": False,
+         "result": "DONE cb", "session_id": "cb_sess_1",
+         "usage": {"input_tokens": 21, "output_tokens": 4}},
+    ], ensure_ascii=False)
+    text, meta = EX.unwrap_cli_output(cb_out, cb["json_output"])
+    check("codebuddy 数组拆出末尾 result 正文", text == "DONE cb", text)
+    check("codebuddy 拆出会话/用量/跨对象模型",
+          meta == {"session_id": "cb_sess_1", "input_tokens": 21,
+                   "output_tokens": 4, "model": "hy4.1-flash-free"},
+          str(meta))
+
+    # 豆包：单对象 + stderr 日志混入 stdout（non-Linux 执行器合并输出）
+    db_out = ("[cli-chat] {\"level\":\"info\",\"eventName\":\"cli_task_started\"}\n"
+              + json.dumps({"type": "result", "subtype": "success",
+                            "is_error": False, "session_id": "db_sess_1",
+                            "result": {"type": "text", "content": "DONE db"}},
+                           ensure_ascii=False)
+              + "\n[cli-chat] {\"level\":\"info\",\"eventName\":\"done\"}")
+    text, meta = EX.unwrap_cli_output(db_out, db["json_output"])
+    check("doubao 日志混行仍拆出 result.content",
+          text == "DONE db" and meta == {"session_id": "db_sess_1"},
+          f"{text!r} {meta}")
+
+    # Copilot：JSONL 事件流；正文与模型在 assistant.message，sessionId 在 result
+    cp_out = "\n".join(json.dumps(x, ensure_ascii=False) for x in [
+        {"type": "session.start", "data": {"sessionId": "cp_sess_1"}},
+        {"type": "assistant.message_delta", "data": {"deltaContent": "DO"}},
+        {"type": "assistant.message",
+         "data": {"content": "DONE cp", "model": "mai-code-2-flash"}},
+        {"type": "assistant.reasoning", "data": {"content": ""}},
+        # 推理事件可能带非空思考文本，同样有 data.content；不能当正文。
+        {"type": "assistant.reasoning",
+         "data": {"content": "Let me evaluate coverage issues..."}},
+        {"type": "result", "sessionId": "cp_sess_1", "exitCode": 0},
+    ])
+    text, meta = EX.unwrap_cli_output(cp_out, cp["json_output"])
+    check("copilot JSONL 拆出 assistant.message 正文（忽略非空 reasoning）",
+          text == "DONE cp", text)
+    check("copilot JSONL 跨事件拆出 sessionId 与模型",
+          meta == {"session_id": "cp_sess_1", "model": "mai-code-2-flash"},
+          str(meta))
+    empty = json.dumps({"type": "result", "result": "",
+                        "session_id": "cb_empty"})
+    text, meta = EX.unwrap_cli_output(empty, cb["json_output"])
+    check("空正文不冒充成功（保留原文）",
+          text == empty and meta == {}, f"{text!r} {meta}")
+
+    # 假 codebuddy：数组信封 + 记录 argv，验证会话层拆包与 --resume 续跑
+    fake = tmp / "fake_codebuddy"
+    log = tmp / "fake_codebuddy_argv.jsonl"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a', encoding='utf-8').write("
+        "json.dumps(sys.argv[1:]) + '\\n')\n"
+        "print(json.dumps([\n"
+        "  {'type': 'message', 'role': 'assistant',"
+        " 'providerData': {'model': 'hy4.1-flash-free'}, 'content': []},\n"
+        "  {'type': 'result', 'subtype': 'success', 'is_error': False,"
+        " 'result': 'DONE 壳里干完了', 'session_id': 'cb_fake',"
+        " 'usage': {'input_tokens': 9, 'output_tokens': 2}}],"
+        " ensure_ascii=False))\n",
+        encoding="utf-8")
+    fake.chmod(0o755)
+    cfg = tmp / "agents-codebuddy.json"
+    old = _agents_cfg(cfg, {
+        "schema_version": 1, "default": "codebuddy", "roles": {},
+        "drivers": {"codebuddy": {"type": "cli", "command": str(fake),
+                                  "family": "codebuddy", "resume": True}},
+    })
+    SHUTDOWN.clear()
+    S.set_llm(None, None)
+    saved_env = {k: os.environ.get(k) for k in
+                 ("AGENT_STACK_HOME", "AGENT_STACK_TOPICS")}
+    os.environ["AGENT_STACK_HOME"] = str(tmp / "cb-home")
+    os.environ["AGENT_STACK_TOPICS"] = str(tmp / "cb-home" / "topics")
+    try:
+        store = SessionStore(tmp / "cb-topics")
+        r1 = S.run("executor", "干活", tmp, timeout=15,
+                   session=("t-cb", "executor:x"), store=store)
+        check("codebuddy 壳会话成功", r1.rc == 0, str(r1.error))
+        check("codebuddy 正文/会话/用量/模型回填",
+              r1.out == "DONE 壳里干完了" and r1.session_id == "cb_fake"
+              and (r1.input_tokens, r1.output_tokens) == (9, 2)
+              and r1.model == "hy4.1-flash-free",
+              f"{r1.out!r} {r1.session_id} {r1.input_tokens}/{r1.output_tokens} {r1.model}")
+        S.run("executor", "继续", tmp, timeout=15,
+              session=("t-cb", "executor:x"), store=store)
+        calls = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()
+                 if l.strip()]
+        check("首轮不带 --resume", "--resume" not in calls[0], str(calls[0]))
+        check("第二轮用信封 session_id 续会话",
+              "--resume" in calls[-1]
+              and calls[-1][calls[-1].index("--resume") + 1] == "cb_fake",
+              str(calls[-1]))
+    finally:
+        _restore(old)
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+        S.set_llm(None, None)
+        SHUTDOWN.clear()
+
+
 def test_shell_backend_falls_back_when_not_local_cli(tmp: Path) -> None:
     """未配置本机 CLI manifest 时，控制面两类调用原样转回网关函数。"""
     from agent_stack.agents import shell_backend as SB
@@ -627,6 +788,51 @@ def test_shell_backend_falls_back_when_not_local_cli(tmp: Path) -> None:
         _restore(old)
 
 
+def test_shell_backend_json_retry_attempts(tmp: Path) -> None:
+    """壳 CLI 输出散文非 JSON 时最多重问 _JSON_MAX_ATTEMPTS 次（第 3 次给最短
+    JSON-only 纠偏），中途拿到 JSON 立刻返回；三次都散文才返回 None。"""
+    from types import SimpleNamespace
+    from agent_stack.agents import shell_backend as SB
+    from agent_stack.agents import session as SESSION
+
+    old_run, old_local = SESSION.run, SB.local_cli
+    seen: list[str] = []
+
+    def fake_local(role):
+        return True, {"argv_template": ["x", "{prompt}"], "family": "fake"}
+    SB.local_cli = fake_local
+    try:
+        outs = ["我在思考这个材料……没有 JSON",
+                "还是只写思考，仍然没有 JSON",
+                '{"verdict":"accept","reasons":["ok"]}']
+
+        def run_text(role, text, td, **kw):
+            seen.append(text)
+            return SimpleNamespace(rc=0, out=outs[len(seen) - 1], error="",
+                                   model="fake/cli", session_id="s")
+        SESSION.run = run_text
+        data, why, meta = SB._run_json("checker", "PROMPT", timeout=10)
+        check("第 3 次拿到 JSON 成功",
+              data == {"verdict": "accept", "reasons": ["ok"]}, str((data, why)))
+        check("共尝试 3 次", len(seen) == 3, str(len(seen)))
+        check("第 2 次带通用重问、第 3 次带最短纠偏",
+              seen[1].endswith(SB._JSON_RETRY)
+              and seen[2].endswith(SB._JSON_RETRY_FINAL), str(seen))
+        check("成功返回 meta", meta.get("model") == "fake/cli", str(meta))
+
+        seen.clear()
+        SESSION.run = lambda role, text, td, **kw: (
+            seen.append(text) or SimpleNamespace(
+                rc=0, out="太多思考，没有花括号", error="", model="", session_id=""))
+        data2, why2, meta2 = SB._run_json("checker", "PROMPT", timeout=10)
+        check("三次全散文 → None 且 why 说明",
+              data2 is None and "没输出可解析的 JSON" in why2, str((data2, why2)))
+        check("全散文也尝试 3 次", len(seen) == 3, str(len(seen)))
+        check("失败 meta 为空", meta2 == {})
+    finally:
+        SESSION.run, SB.local_cli = old_run, old_local
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -642,7 +848,9 @@ def main() -> int:
             test_api_agent_run_command_sandboxed(tmp)
             test_session_uses_api_shell(tmp)
             test_minimax_cli_envelope_and_control_plane(tmp)
+            test_multi_cli_manifest_envelopes_and_routing(tmp)
             test_shell_backend_falls_back_when_not_local_cli(tmp)
+            test_shell_backend_json_retry_attempts(tmp)
             test_exec_nproc_limit()
         print("全部通过")
         return 0

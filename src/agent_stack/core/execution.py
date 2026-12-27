@@ -185,33 +185,86 @@ def _dig(data, path: str):
     return cur
 
 
+def _first_dig(objs: list[dict], path: str):
+    """按对象顺序取第一个非 None 的点号路径值（拆包后的元数据回退）。"""
+    for obj in objs:
+        val = _dig(obj, path)
+        if val is not None:
+            return val
+    return None
+
+
 def unwrap_cli_output(out: str, spec) -> tuple[str, dict]:
-    """CLI agent 把结果包在一条 JSON 信封里时，按 manifest 的 `json_output` 拆包。
+    """CLI agent 把结果包在 JSON 信封里时，按 manifest 的 `json_output` 拆包。
 
     `spec` 是字段路径表（点号分隔）：
       {"text": "output", "session_id": "sessionId",
        "input_tokens": "usage.inputTokens", "output_tokens": "usage.outputTokens",
        "model_name": "model.modelId", "model_provider": "model.providerId"}
 
-    输出不是带 text 字段的 JSON 对象（例如 stderr 警告行混进了 stdout）、
-    或 text 为空时**不吞输出**：原样返回 `out`、meta 为空。返回
-    `(text, meta)`，meta 只含实际取到的键（session_id / input_tokens /
-    output_tokens / model）。
+    事件流还可以加 `event_type`（事件类型字段路径，如 "type"）与
+    `event_types`（允许的事件类型列表，如 ["assistant.message"]）：只有类型
+    命中的对象才作为正文候选——copilot 的 assistant.reasoning 事件也有
+    data.content（非空时是思考文本），不筛类型会把思考当正文。
+
+    支持三种真实 CLI 输出形状（正文取**最后一个**含 text 路径的对象，
+    且后发现的候选优先）：
+      · 单个 JSON 对象（如 mcode / doubao）；
+      · JSON 数组（如 codebuddy `-p --output-format json`，result 在数组末尾）；
+      · JSONL 事件流（如 copilot `--output-format json`，正文在
+        最后一个 assistant.message 事件）；
+    以及前后混有 stderr 日志行的输出（如 doubao 的 `[cli-chat] ...`）。
+    正文/metadata 可以来自不同对象（copilot 的 sessionId 在 result 行、
+    正文在 assistant.message 行），所以元数据先在正文对象找，找不到再按
+    其余对象倒序回退；仍取不到就留空，不猜。
+
+    输出不是带 text 字段的 JSON 对象、或 text 为空时**不吞输出**：原样
+    返回 `out`、meta 为空。返回 `(text, meta)`，meta 只含实际取到的键
+    （session_id / input_tokens / output_tokens / model）。
     """
     if not isinstance(spec, dict) or not spec or not out:
         return out, {}
     text_path = str(spec.get("text") or "").strip()
     if not text_path:
         return out, {}
+    event_type_path = str(spec.get("event_type") or "").strip()
+    allowed_events = spec.get("event_types")
+    if isinstance(allowed_events, str):
+        allowed_events = [allowed_events]
+    elif isinstance(allowed_events, (list, tuple)):
+        allowed_events = [str(x) for x in allowed_events if str(x).strip()]
+    else:
+        allowed_events = []
     raw = str(out).strip()
     data = None
+    candidates: list[dict] = []
+
+    def _has_text(obj: dict) -> bool:
+        val = _dig(obj, text_path)
+        return isinstance(val, str) and bool(val.strip())
+
+    def _event_ok(obj: dict) -> bool:
+        if not event_type_path or not allowed_events:
+            return True
+        et = _dig(obj, event_type_path)
+        return isinstance(et, str) and et in allowed_events
+
     try:
         obj = json.loads(raw)
-        if isinstance(obj, dict):
-            data = obj
     except Exception:  # noqa: swallow（不是纯 JSON：按行回退找信封）
-        data = None
-    if data is None:
+        obj = None
+    if isinstance(obj, dict):
+        data = obj
+        candidates.append(obj)
+    elif isinstance(obj, list):
+        # 数组：优先取最后一个带非空正文的对象（result 通常在末尾）。
+        dicts = [x for x in obj if isinstance(x, dict)]
+        candidates.extend(reversed(dicts))
+        for cand in candidates:
+            if _event_ok(cand) and _has_text(cand):
+                data = cand
+                break
+    else:
         for line in reversed(raw.splitlines()):
             line = line.strip()
             if not (line.startswith("{") and line.endswith("}")):
@@ -220,28 +273,40 @@ def unwrap_cli_output(out: str, spec) -> tuple[str, dict]:
                 cand = json.loads(line)
             except Exception:  # noqa: swallow（这一行不是 JSON，看上一行）
                 continue
-            if isinstance(cand, dict) and _dig(cand, text_path) is not None:
+            if not isinstance(cand, dict):
+                continue
+            candidates.append(cand)
+            # 只认非空正文，且（声明了事件类型过滤时）只认目标事件类型：
+            # copilot 的 assistant.reasoning 也有 data.content——空串会挡住
+            # 正文，非空时又会把思考文本当正文，二者都要排除。
+            if data is None and _event_ok(cand) and _has_text(cand):
                 data = cand
-                break
     if data is None:
         return out, {}
+    if isinstance(obj, dict) and not _event_ok(data):
+        return out, {}
+    # 元数据回退列表：正文对象优先，其余候选按发现顺序（数组/JSONL 倒序）。
+    meta_objs = [data] + [x for x in candidates if x is not data]
     text = _dig(data, text_path)
     if not isinstance(text, str) or not text.strip():
         return out, {}
     meta: dict = {}
-    sid = _dig(data, str(spec.get("session_id") or "")) if spec.get("session_id") else None
+    sid_path = str(spec.get("session_id") or "")
+    sid = _first_dig(meta_objs, sid_path) if sid_path else None
     if isinstance(sid, str) and sid.strip():
         meta["session_id"] = sid.strip()[:200]
     for key in ("input_tokens", "output_tokens"):
         path = str(spec.get(key) or "")
         if not path:
             continue
-        val = _dig(data, path)
+        val = _first_dig(meta_objs, path)
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             continue
         meta[key] = max(0, int(val))
-    name = _dig(data, str(spec.get("model_name") or "")) if spec.get("model_name") else None
-    prov = _dig(data, str(spec.get("model_provider") or "")) if spec.get("model_provider") else None
+    name_path = str(spec.get("model_name") or "")
+    name = _first_dig(meta_objs, name_path) if name_path else None
+    prov_path = str(spec.get("model_provider") or "")
+    prov = _first_dig(meta_objs, prov_path) if prov_path else None
     if isinstance(name, str) and name.strip():
         name = name.strip()
         prov = prov.strip() if isinstance(prov, str) else ""

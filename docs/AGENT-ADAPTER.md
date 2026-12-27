@@ -74,6 +74,60 @@ assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`man
 非 Hermes CLI 上也能交接，请配置 `session_id_regex`，或改用 `http` /
 `mailbox` 驱动（它们可以返回自己的会话 id）。
 
+### 2.1 每 agent 的 CLI manifest（`argv_template` / `json_output`）
+
+`type: "cli"` 的驱动条目名若是内置清单里的 agent（`claude` / `codex` /
+`gemini` / `opencode` / `aider` / `qwen` / `kimi` / `minimax`），会话层按它
+的 manifest 启动（`agents/manifests.py::BUILTIN`），不再走全局 Hermes 模板；
+条目里的 `command` / `argv_template` / `family` / `resume` / `json_output`
+等字段覆盖内置值；也可在 `config/agents.d/<name>.json` 放用户 manifest。
+`command` 只换二进制时模板头同步换成新命令。
+
+- `argv_template`：与 [RUNTIME-ADAPTER.md](RUNTIME-ADAPTER.md) 同口径的模板
+  （`{prompt}` / `{resume}` / `{model}`…，`{"when": "resume", "argv": [...]}`
+  条件展开），必须含 `{prompt}` 或 `{prompt_file}`。
+- `json_output`：CLI 用 `--output-format json` 把结果包进单条 JSON 信封时，
+  声明字段路径（点号分隔）：`text` 是正文，可选 `session_id` /
+  `input_tokens` / `output_tokens` / `model_name` / `model_provider`。会话层
+  （`agents/session.py` + `core/execution.py::unwrap_cli_output`）据此拆出
+  正文、回填会话 id（用于续跑 `--session`）、用量与模型名并写入转录与用量
+  账本；输出不是该信封或正文为空时原样透传，不吞报错。
+
+内置 `minimax` 对应 MiniMax Code 官方终端 CLI（npm 包 `@minimax-ai/code`，
+二进制 `mcode`），无头形态：
+
+```
+mcode exec --output-format json [--session <mvs_id>] -- <prompt>
+```
+
+stdout 是单条 `ExecResult` JSON（`output` / `sessionId` / `usage` /
+`model`），与桌面端共享 `~/.minimax` 登录凭证。配置示例（驱动键名必须叫
+`minimax` 才继承内置清单）：
+
+```json
+{"default": "minimax", "roles": {},
+ "drivers": {"minimax": {"type": "cli", "command": "mcode",
+                         "family": "minimax", "resume": true}}}
+```
+
+`config/agents.example.json` 里也有 `minimax` 预设（不在 `default` 路径上，
+显式配置后才生效）。
+
+**只有 CLI agent 时控制面也走壳**：Quad 的 `ctx.llm`（C1/C4 planner 的
+JSON 决策、holdout 生成）与 `ctx.checker`（C1/C2/E1/C3/C4/F1 闸门判定）
+原本直连 `gateways.model.complete_json`（需要 API key）。若壳把对应角色
+（`planner` / `checker`）解析为本机 CLI manifest agent，
+`agents/shell_backend.py` 让这两类调用新起一个隔离壳会话（空临时 cwd、
+`fresh=True` 无续会话、`role_prompt=False` 不拼角色说明书），从输出里取
+第一个 JSON 对象，非 JSON 带提醒重试一次；checker 记账 `auditor` 取信封
+模型名并标注 `auditor_route: "shell-cli"`。未配置本机 CLI manifest 时逐
+参数转回原网关函数，既有部署零变化。此时同一 CLI agent family 既是生产者
+又是审查者：`flow/quad_runner._available_model_families` 如实只报该单一
+family，`_check` 走既有单家族降级（`family_degraded` + 阈值 0.75），不伪装
+跨家族盲审。CLI agent 自带启动+推理时延（thinking 模型单次可达数分钟），
+控制面走壳调用的有效超时取调用方值与下限的较大者，下限默认 420 秒，可用
+env `AGENT_STACK_SHELL_CLI_TIMEOUT` 覆盖（模型网关路径不受影响）。
+
 ## 3. HTTP 驱动
 
 端点由配置**完整给出**，系统不拼接供应商路径、不猜协议。两种模式：

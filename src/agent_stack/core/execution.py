@@ -171,3 +171,79 @@ def session_id_from_output(out: str, pattern: str = "") -> str:
         return ""
     value = m.group(1) if m.groups() else m.group(0)
     return str(value or "").strip()[:200]
+
+
+def _dig(data, path: str):
+    """按点号路径从嵌套 dict 取值；路径为空/中途不是 dict/缺键 → None。"""
+    cur = data
+    for key in str(path or "").split("."):
+        if not key:
+            continue
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur
+
+
+def unwrap_cli_output(out: str, spec) -> tuple[str, dict]:
+    """CLI agent 把结果包在一条 JSON 信封里时，按 manifest 的 `json_output` 拆包。
+
+    `spec` 是字段路径表（点号分隔）：
+      {"text": "output", "session_id": "sessionId",
+       "input_tokens": "usage.inputTokens", "output_tokens": "usage.outputTokens",
+       "model_name": "model.modelId", "model_provider": "model.providerId"}
+
+    输出不是带 text 字段的 JSON 对象（例如 stderr 警告行混进了 stdout）、
+    或 text 为空时**不吞输出**：原样返回 `out`、meta 为空。返回
+    `(text, meta)`，meta 只含实际取到的键（session_id / input_tokens /
+    output_tokens / model）。
+    """
+    if not isinstance(spec, dict) or not spec or not out:
+        return out, {}
+    text_path = str(spec.get("text") or "").strip()
+    if not text_path:
+        return out, {}
+    raw = str(out).strip()
+    data = None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            data = obj
+    except Exception:  # noqa: swallow（不是纯 JSON：按行回退找信封）
+        data = None
+    if data is None:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                cand = json.loads(line)
+            except Exception:  # noqa: swallow（这一行不是 JSON，看上一行）
+                continue
+            if isinstance(cand, dict) and _dig(cand, text_path) is not None:
+                data = cand
+                break
+    if data is None:
+        return out, {}
+    text = _dig(data, text_path)
+    if not isinstance(text, str) or not text.strip():
+        return out, {}
+    meta: dict = {}
+    sid = _dig(data, str(spec.get("session_id") or "")) if spec.get("session_id") else None
+    if isinstance(sid, str) and sid.strip():
+        meta["session_id"] = sid.strip()[:200]
+    for key in ("input_tokens", "output_tokens"):
+        path = str(spec.get(key) or "")
+        if not path:
+            continue
+        val = _dig(data, path)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        meta[key] = max(0, int(val))
+    name = _dig(data, str(spec.get("model_name") or "")) if spec.get("model_name") else None
+    prov = _dig(data, str(spec.get("model_provider") or "")) if spec.get("model_provider") else None
+    if isinstance(name, str) and name.strip():
+        name = name.strip()
+        prov = prov.strip() if isinstance(prov, str) else ""
+        meta["model"] = f"{prov}/{name}" if prov else name
+    return text, meta

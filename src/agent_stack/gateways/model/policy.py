@@ -369,6 +369,13 @@ def _fast_429() -> bool:
     env = os.environ.get("AGENT_STACK_FAST_429", "").strip().lower()
     if env:
         return env not in ("0", "false", "no", "off")
+    # 与 agents/supply_pool.enabled() 同口径：AGENT_STACK_SUPPLY_POOL 是池的
+    # 总开关（env 优先于 agents.json）。不读它会出现「会话层按池模式跳过
+    # 重试，账本层却还冻 15~120s」的开关分裂（审查 A2）；这里只读 env/配置，
+    # 不 import agents（分层锁）。
+    pool_env = os.environ.get("AGENT_STACK_SUPPLY_POOL", "").strip().lower()
+    if pool_env:
+        return pool_env not in ("0", "false", "no", "off")
     try:
         from agent_stack.runtime.paths import config_file
         d = json.loads(config_file("agents.json").read_text(encoding="utf-8"))

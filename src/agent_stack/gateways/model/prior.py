@@ -217,8 +217,8 @@ def get(provider: str, models: list[str] | tuple[str, ...] = ()) -> Reference:
             e = models_fact.get(key)
             if isinstance(e, dict):
                 learned = max(learned, _num(e.get("spacing_s")))
-    if learned <= 0 and not rows and prov_fact:
-        learned = 0.0  # 无模型名可对应时不猜（避免把别家节奏套到本家）
+    # 无模型名可对应时不猜：learned 保持 0.0（避免把别家节奏套到本家）。
+    # 旧实现在这里写了 `learned = 0.0` 的自赋值死分支（审查 A4），已删。
     burst = int(_num(prov_fact.get("burst60_peak")))
     ok_rate = prov_fact.get("ok_rate") if prov_fact else None
 

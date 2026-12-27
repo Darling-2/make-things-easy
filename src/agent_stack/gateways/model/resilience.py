@@ -102,6 +102,9 @@ def decide(ev: _F.Evidence, *, mode: str = MODE_DIRECT,
     短退避）**不得再自己 sleep 一份**，只能把期望值作为 `retry_wait_s`
     传进来（仍由本函数判预算是否够等），或用 `wait_base_s`/`wait_cap_s`/
     `jitter` 表达该场景的退避口径——公式仍只有 `backoff_s` 一份。
+    注意：注入的 `retry_wait_s` **原样采用、不受 `RETRY_AFTER_CAP_S`(60s) 封顶**
+    （由调用方自己封顶：会话层 `_rate_wait_s` clamp 到 180s；审查 A3）；只有
+    走 `backoff_s` 的路径才吃 `wait_cap_s`（默认 60s）。
     """
     kind = str(getattr(ev, "kind", _F.UNKNOWN) or _F.UNKNOWN)
     ra = float(getattr(ev, "retry_after_s", 0) or 0)

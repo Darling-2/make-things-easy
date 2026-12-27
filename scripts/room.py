@@ -32,6 +32,8 @@ for _p in (str(_SCRIPTS), str(_SCRIPTS.parent / "src")):
         sys.path.remove(_p)
     sys.path.insert(0, _p)
 
+# 同 tell.py：Hermes 的 agent_communication 优先；没有时退回仓库自己的队列
+# 数据层兼容实现（agent_stack.gateways.message.hermes_compat），不再直接退出。
 try:
     from agent_communication import (
         BROADCAST_DIR,
@@ -41,8 +43,14 @@ try:
         send_message,
     )
 except Exception as exc:  # noqa: BLE001
-    print(f"✗ 无法导入 agent_communication: {exc}", file=sys.stderr)
-    sys.exit(1)
+    from agent_stack.gateways.message import hermes_compat as _COMPAT
+    BROADCAST_DIR = _COMPAT.BROADCAST_DIR
+    Message = _COMPAT.Message
+    get_broadcast_messages = _COMPAT.get_broadcast_messages
+    list_agents = _COMPAT.list_agents
+    send_message = _COMPAT.send_message
+    print(f"! 未找到 Hermes agent_communication，改用本地消息队列兼容层："
+          f"{_COMPAT.queue_root()}", file=sys.stderr)
 
 MENTION = re.compile(r"@([A-Za-z0-9_\-]+)")
 

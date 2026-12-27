@@ -10,6 +10,7 @@ base_url、用对应的密钥。上层完全不用知道模型是哪家的。
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -275,20 +276,64 @@ class _Client:
 
         `meta`（可选）由调用方传入以带出响应元数据：`served_model` 是响应体
         的 `model` 字段（Magpie 实际服务的模型），用于串模型检测。
+
+        默认走 SSE 流式（`AGENT_STACK_MODEL_STREAM=0` 可关）：事件级活跃度
+        看门狗能在上游静默挂死时提前断开（不再干等总超时），推理/心跳增量
+        不被误判；网关不支持 stream / stream_options 时自动降级重试。
         """
-        body = json.dumps({"model": model, "messages": messages,
-                           "temperature": temperature,
-                           "max_tokens": max_tokens}).encode()
+        stream_on = os.environ.get("AGENT_STACK_MODEL_STREAM", "1") != "0"
+        variants: list[dict] = []
+        base = {"model": model, "messages": messages,
+                "temperature": temperature, "max_tokens": max_tokens}
+        if stream_on:
+            variants.append({**base, "stream": True,
+                             "stream_options": {"include_usage": True}})
+            variants.append({**base, "stream": True})
+        variants.append(base)
         headers = {"Content-Type": "application/json",
                    "Authorization": f"Bearer {self.key}"}
         if session_id:
             headers["X-Magpie-Session"] = str(session_id)
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions", data=body,
-            headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                d = json.loads(r.read().decode())
+            for vi, payload in enumerate(variants):
+                req = urllib.request.Request(
+                    f"{self.base_url}/chat/completions",
+                    data=json.dumps(payload).encode(),
+                    headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        hdrs = getattr(r, "headers", None) or {}
+                        ctype = str(hdrs.get("Content-Type") or "").lower()
+                        if "text/event-stream" in ctype:
+                            from agent_stack.ports import sse as _SSE
+                            try:
+                                stall = float(os.environ.get(
+                                    "AGENT_STACK_API_STREAM_STALL_S", "120") or 0)
+                            except ValueError:
+                                stall = 120.0
+                            d, serr, smeta = _SSE.read_sse(
+                                r, stall_s=stall, deadline=time.monotonic() + timeout)
+                            if meta is not None:
+                                meta.update(smeta)
+                            if serr or d is None:
+                                return f"{ERR} {serr or 'EMPTY: 流式无输出'}", None, None
+                        else:
+                            d = json.loads(r.read().decode())
+                    break
+                except urllib.error.HTTPError as e:
+                    detail = ""
+                    try:
+                        detail = e.read().decode()[:300]
+                    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就只报码）
+                        detail = ""
+                    low = detail.lower()
+                    if (e.code == 400 and vi < len(variants) - 1
+                            and ("stream" in low or "stream_options" in low)):
+                        continue
+                    ra = _retry_after_s((e.headers or {}).get("Retry-After")
+                                        if e.headers else None)
+                    cool = f" cool={ra}" if ra else ""
+                    return f"{ERR} HTTP {e.code}{cool}: {detail}", None, None
             if meta is not None and isinstance(d, dict):
                 meta["served_model"] = str(d.get("model") or "")
                 meta["requested_model"] = str(model)
@@ -339,19 +384,6 @@ class _Client:
                         f"（finish_reason={finish or '无'}，"
                         f"max_tokens={max_tokens}）", in_tok, out_tok)
             return text, in_tok, out_tok
-        except urllib.error.HTTPError as e:
-            # 429 带 Retry-After 头时，把它变成错误串里的 `cool=N`：
-            # policy.fail 认这个标记当**精确冷却**（不再跳猜测的阶梯）。
-            # 放在 err 串里而不是单独传——错误在候选环里是普通字符串流动，
-            # 加参数会牵动每一处调用方。
-            ra = _retry_after_s((e.headers or {}).get("Retry-After")
-                                if e.headers else None)
-            try:
-                detail = e.read().decode()[:300]
-            except Exception:  # noqa: BLE001  # noqa: swallow（读不出就只报码）
-                detail = ""
-            cool = f" cool={ra}" if ra else ""
-            return f"{ERR} HTTP {e.code}{cool}: {detail}", None, None
         except Exception as exc:  # noqa: BLE001
             return f"{ERR} {type(exc).__name__}: {exc}", None, None
 

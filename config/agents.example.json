@@ -1,6 +1,34 @@
 {
   "default": "cli",
   "roles": {},
+  "supply_pool": {
+    "_comment": "开启多路并发供应：所有可用 agent / Magpie / API 同时承接任务，按真实结果软升降权；临时 429 只降权 2~8s、几秒后自动回轮转；思考/心跳有字节就续命，真静默超过 stall_s 才早停换路。concurrency 按供应商与设备控制并发/节奏：初始 1 路、连续成功逐步加、429/忙减半；供应商分组共享并发上限与 RPM/最小间隔；池满时新会话 deferred 不超发。",
+    "enabled": false,
+    "stall_s": 240,
+    "include_discovered": true,
+    "discovered_weight": 1.0,
+    "magpie_weight": 1.5,
+    "magpie_max_inflight": 6,
+    "concurrency": {
+      "adaptive": true,
+      "initial_inflight": 1,
+      "increase_after": 4,
+      "stagger_s": 0.5,
+      "device_aware": true,
+      "device_headroom": 0.0,
+      "cli_max_inflight": 2,
+      "cli_min_gap_s": 1.0,
+      "api_max_inflight": 4,
+      "api_min_gap_s": 0.25,
+      "magpie_max_inflight": 6,
+      "magpie_min_gap_s": 0.1,
+      "provider_limits": {
+        "nvidia": {"max_inflight": 4, "rpm": 40},
+        "groq": {"max_inflight": 3, "rpm": 30},
+        "openrouter": {"max_inflight": 2, "rpm": 20}
+      }
+    }
+  },
   "drivers": {
     "cli": {
       "type": "cli"
@@ -22,6 +50,9 @@
       "type": "api",
       "mode": "openai",
       "endpoint": "http://127.0.0.1:3001/v1/chat/completions",
+      "fallback_endpoints": [],
+      "supply_weight": 1.0,
+      "supply_max_inflight": 2,
       "model": "",
       "api_key_env": "AGENT_API_KEY",
       "tools": "none",
@@ -66,6 +97,42 @@
         "tools"
       ],
       "family": "minimax",
+      "resume": true
+    },
+    "codebuddy": {
+      "type": "cli",
+      "command": "codebuddy",
+      "capabilities": [
+        "code",
+        "write",
+        "search",
+        "tools"
+      ],
+      "family": "codebuddy",
+      "resume": true
+    },
+    "copilot": {
+      "type": "cli",
+      "command": "copilot",
+      "capabilities": [
+        "code",
+        "write",
+        "search",
+        "tools"
+      ],
+      "family": "copilot",
+      "resume": true
+    },
+    "doubao": {
+      "type": "cli",
+      "command": "doubao",
+      "capabilities": [
+        "code",
+        "write",
+        "search",
+        "tools"
+      ],
+      "family": "doubao",
       "resume": true
     },
     "magpie": {

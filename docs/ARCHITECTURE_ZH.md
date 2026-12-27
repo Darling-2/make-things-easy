@@ -248,6 +248,20 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
     不同供应商/账号；`Stays: auto`（软亲和）；显式设置 `FirstToken`（先实测
     TTFT，候选 30–60s，流式）与 `Patience`（60–240s）；我方调用 deadline 看门狗
     保留（超时只判本次失败，不伪造 Magpie 健康状态）。
+- **多路并发供应池（2026-12-27，`supply_pool.enabled` 开启）**：
+  所有可用供应（`config/agents.json` 驱动 + 本机发现 CLI + 在线 Magpie）
+  进入同一 `ConcurrentPool` 按权重并发抽样，没有主备；并发与启动节奏按
+  供应商（分组上限 / RPM / 最小间隔 / 全局错峰）与设备
+  （`capacity.session_budget`）治理，自适应并发初始 1 路、连续成功 +1、
+  429/忙减半，池满时新会话 `deferred` 不超发；429/忙/挂死只短软降权
+  自愈，硬失败才指数暂停，全暂停 panic 兜底；池状态落盘温启动；
+  会话当轮失败自动改派（≤3 路）；`rateplan.json`/`model-limits.json` 的厂商
+  限速规则只当参考先验（`gateways/model/prior.py`），真实 429/成功当事实双向
+  调制节奏（成功放宽、429 收紧，持久化）；CLI 子进程与直连/Magpie SSE 均按事件级
+  活跃度判活（思考/心跳续命、静默早断）；`policy._fast_429()` 把临时 429
+  降为 3–8s 软冷却。**完整机制、配置、行为对照与边界见
+  [docs/SUPPLY_STABILITY_ZH.md](SUPPLY_STABILITY_ZH.md)**；观测用
+  `scripts/supply-status.py`；测试 `tests/unit/test_concurrent_supply.py`。
 - **Orca 执行桥**（`flow/orca_bridge.py` + `quad_runner._maybe_orca_dispatch`）：
   只有 `agent.execution` 解析为 external（Orca CLI 探活通过）才允许派发；不可信
   任务拒绝（`trust_refused`）并回退内置 shell；`external_only` 失败即
@@ -362,7 +376,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（272 个，[A14] 会核对这张表）
+### 14.1 单测清单（273 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -449,6 +463,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_magpie_supply.py` | Magpie 供给适配：绑定解析/探活回退、明确模型与会话头、串模型检测、伪模型拒绝、429 不写本地冷却、rests/route 证据、外部模式 _dead、会话层全员忙不换家族 |
 | `test_model_failure.py` | 模型失败证据分类（429/超时/鉴权/额度/无响应措辞与 Retry-After 解析） |
 | `test_model_stability.py` | 模型供给稳定性：429 不增 fails 只增 rate_fails、精确冷却优先、无响应连败升级、ok 清零、shared/model 连坐范围、probe BUSY 短 TTL |
+| `test_concurrent_supply.py` | 多路并发稳定供应：事件级判活（思考/心跳/TTFT/挂死）、执行器与 SSE 空闲早停、ConcurrentPool 加权并发/429 软惩罚/持久化、agents.supply_pool 与壳层接线、会话当轮改派、单一失败→动作矩阵与退避、能力探活冷却、API 端点池 |
 | `test_needs_human_actions.py` | 待人工动作契约 |
 | `test_paper_datasets.py` | paper 数据集适配器 |
 | `test_patch_selfheal.py` | 供应链自愈契约 |

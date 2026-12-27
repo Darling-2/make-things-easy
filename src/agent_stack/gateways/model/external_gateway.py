@@ -101,8 +101,18 @@ def driver_defaults(name: str) -> dict:
     不再硬编码 endpoint。未知名字 resolve 直接报错（fail-closed）。
     """
     gw = resolve(name)
-    return {"endpoint": gw["base_url"] + "/chat/completions",
+    return {"endpoint": chat_endpoint(gw["base_url"]),
             "api_key_env": gw.get("key_env") or ""}
+
+
+def chat_endpoint(base_url: str) -> str:
+    """把 OpenAI 兼容 base_url 归一到 chat 端点（唯一拼装点）。"""
+    base = str(base_url or "").rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
 
 
 def driver_entry(name: str) -> dict:

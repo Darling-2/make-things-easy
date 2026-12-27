@@ -224,6 +224,31 @@ class DeliveryStandardTests(unittest.TestCase):
         self.assertIn("交付结果卡", text)
         self.assertIn("交付标准评分卡", text)
         self.assertIn("ready", text)
+        self.assertIn("结局：尚未结束", text)
+
+    def test_result_md_outcome_label_for_terminal_without_reason(self) -> None:
+        # Quad 正常关单只写 terminal_outcome；空 closed_reason 不能误报未结束。
+        closed = DS.render_result_md({
+            "topic": "t", "goal": "g", "phase": "closed",
+            "outcome": "succeeded", "closed_reason": ""})
+        self.assertIn("结局：succeeded", closed)
+        self.assertNotIn("尚未结束", closed)
+        failed = DS.render_result_md({
+            "topic": "t", "goal": "g", "phase": "failed",
+            "outcome": "failed", "closed_reason": ""})
+        self.assertIn("结局：failed", failed)
+        quarantined = DS.render_result_md({
+            "topic": "t", "goal": "g", "phase": "quarantined",
+            "outcome": "", "closed_reason": ""})
+        self.assertIn("结局：已结束", quarantined)
+        reasoned = DS.render_result_md({
+            "topic": "t", "goal": "g", "phase": "closed",
+            "outcome": "succeeded", "closed_reason": "终审通过"})
+        self.assertIn("结局：终审通过", reasoned)
+        running = DS.render_result_md({
+            "topic": "t", "goal": "g", "phase": "running",
+            "outcome": "", "closed_reason": ""})
+        self.assertIn("结局：尚未结束", running)
 
     def test_final_review_deterministic_gate_rejects_without_model(self) -> None:
         from agent_stack.flow import quad_runner as QR

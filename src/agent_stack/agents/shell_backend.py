@@ -31,6 +31,14 @@ import tempfile
 _JSON_SYS = "只输出 JSON 对象，不要任何其他内容。"
 _JSON_RETRY = ("上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
                "第一个字符必须是 {，最后一个必须是 }，不要解释，不要改文件。")
+# 第 3+ 次重问：真机实测（2026-12-27 e2e-smoke）copilot 这类 thinking CLI 偶发
+# 整段输出成散文思考、连一个 `{` 都没有（rc=0，35–138s）。只重问 1 次时两轮都
+# 落空就计 checker infra、空烧轮次并累积 infra_streak；第 3 次把"只能输出 JSON、
+# 不要思考过程"压到最短，给它一次明确的格式纠偏机会。
+_JSON_RETRY_FINAL = ("你上一条回复里没有任何 JSON。请只输出一个 JSON 对象："
+                     "从 { 开始到 } 结束，不要 markdown 代码块，不要思考过程，"
+                     "不要任何解释文字。")
+_JSON_MAX_ATTEMPTS = 3
 # CLI agent（thinking 模型）单次调用含启动+推理，真机实测同一 checker 材料
 # 在 64–150 秒间波动；模型网关口径的 150/180 秒超时对 CLI 太短，会偶发
 # rc=124 被记成 checker infra。用 env 可调的下限兜底，不影响未走壳的原路径。
@@ -78,7 +86,8 @@ def _run_json(role: str, prompt: str, *, timeout: int) -> tuple[dict | None, str
     """在隔离临时目录里起一次壳会话，取它输出里的第一个 JSON 对象。
 
     返回 (data, why, meta)。rc≠0 → 立刻返回失败原因；输出不是 JSON →
-    带提醒重问一次（与 LLM.complete_json 的"格式不对原地重试一次"同口径）。
+    带提醒重问（与 LLM.complete_json 的"格式不对原地重试"同口径，最多
+    ``_JSON_MAX_ATTEMPTS`` 次：原样 → 通用格式提醒 → 最短 JSON-only 纠偏）。
     """
     import json as _json
 
@@ -87,7 +96,11 @@ def _run_json(role: str, prompt: str, *, timeout: int) -> tuple[dict | None, str
 
     text = prompt
     why = ""
-    for attempt in range(2):
+    for attempt in range(_JSON_MAX_ATTEMPTS):
+        if attempt == 1:
+            text = prompt + "\n\n" + _JSON_RETRY
+        elif attempt >= 2:
+            text = prompt + "\n\n" + _JSON_RETRY_FINAL
         with tempfile.TemporaryDirectory(prefix="agent-stack-shell-") as td:
             res = SESSION.run(role, text, td, timeout=int(timeout or 180),
                               fresh=True, role_prompt=False)
@@ -107,8 +120,6 @@ def _run_json(role: str, prompt: str, *, timeout: int) -> tuple[dict | None, str
                 }
         why = (f"壳 {role} CLI agent 没输出可解析的 JSON："
                + " ".join(str(res.out or "").split())[-200:])
-        if attempt == 0:
-            text = prompt + "\n\n" + _JSON_RETRY
     return None, why, {}
 
 

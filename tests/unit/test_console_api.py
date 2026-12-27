@@ -1006,6 +1006,16 @@ finally:
     shutil.rmtree(_ttmp, ignore_errors=True)
 
 
+print("\n[Z] 看板 console.js 首屏 hero 的未知态（诚实化静态断言）")
+_js = (ROOT / "dashboard" / "console.js").read_text(encoding="utf-8")
+check("hero 接 services.available===false（servicesUnknown 传入）",
+      "servicesUnknown: !!(o.services && o.services.available === false)" in _js)
+check("hero 对服务不可用/诊断拉取失败走 warn 未知分支而非默认绿色",
+      "const dgUnknown = x.dg == null;" in _js
+      and "else if (svcUnknown)" in _js
+      and "else if (dgUnknown)" in _js
+      and _js.index("else if (svcUnknown)") < _js.index("const calls = x.tk.calls"))
+
 print("\n" + "=" * 60)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

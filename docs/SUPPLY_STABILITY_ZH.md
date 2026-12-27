@@ -2,7 +2,7 @@
 
 > 范围：模型 / agent 供给层（`gateways/model`、`agents/supply_pool.py`、`agents/shell.py`、
 > `agents/session.py`、`ports/liveness.py`、`ports/sse.py`、`ports/exec.py`、
-> `runtime/capability_host.py`）。对应测试：`tests/unit/test_concurrent_supply.py`（105 项）。
+> `runtime/capability_host.py`）。对应测试：`tests/unit/test_concurrent_supply.py`（116 项，2026-12-27 实测 `通过 116 / 失败 0`；以脚本末行输出为准）。
 > 相关：`docs/ARCHITECTURE_ZH.md`「多路并发供应池」、`config/agents.example.json`。
 
 ## 1. 目标与结论
@@ -197,14 +197,14 @@ scripts/supply-status.py       只读观测：每路权重/停顿/统计 + 探�
 
 `supply_pool.enabled`（或 `AGENT_STACK_FAST_429=1`）时：无精确等待的 429 只冻 3–8s 并随连续
 次数缓慢升级（≤45s）；精确 `cool=N` / `Retry-After` 仍优先；亲和等待上限 45s→8s；
-日额度升级从第 3 次推到第 6 次（避免瞬时限流误判耗尽）。会话层在该模式下跳过 15s×2 原地等待。
+日额度升级从第 3 次推到第 6 次（避免瞬时限流误判耗尽）。开关口径已统一：`AGENT_STACK_SUPPLY_POOL` 与 `supply_pool.enabled` 同口径被 `_fast_429()` 识别（审查 A2 修复）。会话层跳过 15s×2 原地等待的唯一条件是**供应池开启**（`supply_pool.enabled()` 含 `AGENT_STACK_SUPPLY_POOL=1`）；仅 `AGENT_STACK_FAST_429=1`（池关）只改账本冷却，会话内仍按 `_rate_wait_s` 等待。
 
 ### 5.6 池状态持久化
 
 `~/.hermes/state/supply-pool.json`（`AGENT_STACK_SUPPLY_POOL_STATE` 可改）：原子写
 （临时文件 + `os.replace`），保存权重、软/硬停顿剩余秒、成功/429/挂死计数、TTFT EMA、
 最近原因；重启温启动，7 天过期；单条坏数据跳过；写失败只影响下次冷启，不阻断调用。
-持久化可配 `supply_pool.persist: false` 关闭（测试用）。
+持久化可配 `supply_pool.persist: false` 关闭（测试用）：关掉 = **不读也不写**（`report()` 的温存落盘同样受控；显式 `save_state()/load_state()` 不受限）。
 
 ## 6. 配置与启用
 
@@ -284,7 +284,7 @@ scripts/supply-status.py       只读观测：每路权重/停顿/统计 + 探�
   `meta.supply_chain`（逐端点尝试、错误类别、动作、降权后权重）。
 - 模型层流式证据：`gateway._Client._post(meta=...)` 写入 `stream/first_activity_s/
   first_output_s/chunks/reasoning_chunks/heartbeat_chunks/abort`。
-- 测试：`python3 tests/unit/test_concurrent_supply.py`（105 项离线断言，含本地 SSE/静默/429 服务）。
+- 测试：`python3 tests/unit/test_concurrent_supply.py`（116 项离线断言，含本地 SSE/静默/429 服务；以脚本末行输出为准）。
 
 ## 9. 边界与调参
 

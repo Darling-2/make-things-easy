@@ -6,6 +6,37 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-27（深度优化批次）
+
+### Added
+- 动态稳定模型供应（其他会话 WIP 收编）：`agents/supply_pool.py`、
+  `gateways/model/resilience.py`、`ports/liveness.py`、`ports/sse.py`、
+  `scripts/supply-status.py`、内置 codebuddy / copilot / doubao 清单与
+  `core/execution.py::unwrap_cli_output` 重写；多路并发/事件级判活/SSE 聚合/
+  执行器空闲看门狗/能力探活冷却（`runtime/capability_host.py`）。
+- 三轴状态合法性矩阵（F2 / ADR-0009）：`contracts/unit.py::validate_state()`、
+  `LEGAL_STATES`（216→74）、`audit_unit_states()`、`QuadUnit.state_violations()`；
+  全枚举单测 `tests/unit/test_quad_unit.py::StateMatrixTests`。
+- `gateways/message/hermes_compat.py`：无 Hermes `agent_communication` 时
+  tell/room/agents/inbox 回退本地消息队列（stderr 明示降级）。
+- ADR-0009（状态矩阵，Accepted）、ADR-0010（冻结区分层方案，Proposed 待拍板）。
+- `tests/_fixtures.py::write_fake_cli` / `isolated_agents_config`。
+
+### Fixed
+- C1 驳回反馈丢 checker `suggestions`（planner 只能对着症状猜）→ `_reject()` 拼入建议；
+  `_micro_planning` 提示单 task 必须 `parallel_enabled:false` 等自洽约束。
+- `flow/plan_check.py` 误杀：`printf … | cmp -s` 按管道末段退出码归属；
+  `python -c` 代码花括号不算占位符；`self.assertXxx()/self.fail()` 算可失败。
+- 壳 CLI 控制面 `_run_json` 重问 2→3 次（第 3 次最短 JSON-only 纠偏），
+  针对 copilot 等 thinking CLI 偶发整段散文非 JSON 导致 checker 反复 infra。
+- `runtime/liveness.py::pid_alive` 无 `/proc` 的 POSIX（macOS）退回 `os.kill(pid, 0)`
+  （此前恒 False → SIGTERM 后不升级 SIGKILL、`wait_session` 干等 15s）（冻结区，需人审）。
+- `runtime/capability_host.py::_cli_probe` 支持含空格的解释器路径（`shlex.split`）。
+- `scripts/checkpoint.py` 目录不存在不抛异常；`scripts/recover.py` 外部壳后端不要求 Hermes 运行时；
+  `scripts/canary.py` 平台/外部依赖缺失如实「跳过」并单列计数（6/8 + 2 跳过）。
+- macOS 测试卫生：shebang 假 CLI→`/bin/sh` 包装、路径 `shlex.quote`、
+  `config/agents.json` 隔离、跨进程租约目录隔离、子进程 SIGKILL 兜底；`run-local` 带本地配置 314/0/40。
+
 ## [6.85.0] — 2026-12-25（Swarm 全量纳入，integrate/swarm-full，已合入 main `7712854`）
 
 按能力上限最高原则，在七线整合 v6.84.0（`2035948`，已合入

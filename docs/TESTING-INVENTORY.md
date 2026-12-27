@@ -1,14 +1,25 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-25，Swarm 全量分支 integrate/swarm-full；2026-12-26 复验：本地 macOS 全量 run-local 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过，与基线一致）
+版本：agent-stack 6.85.0（2026-12-27 复验：本地 macOS 全量 `tests/run-local.py` 带本机 `config/agents.json` **314 通过 / 0 失败 / 40 跳过（EXIT=0）**；此前 2026-12-26 基线 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过）
 
 ## 规模
 
-- `tests/unit/`：**257 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**273 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
   清单表在 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1
+
+## macOS 测试卫生口径（2026-12-27）
+
+- 假 CLI 一律用 `tests/_fixtures.py::write_fake_cli(path, body)`：写 `<name>.py` + `#!/bin/sh` 包装，
+  避免 `#!` shebang 在含空格的解释器路径（macOS 本机 Python 在 `Application Support` 下）处被内核截断。
+- 命令行里的解释器路径用 `shlex.quote(sys.executable)`。
+- 假定"出厂默认 agents 配置"的用例显式用 `tests/_fixtures.py::isolated_agents_config()` 隔离本机
+  `config/agents.json`（同一用例带/不带本地配置结果一致）。
+- 跨进程租约测试用 `AGENT_STACK_CAPACITY_LEASE_DIR` 指临时目录，不读真实 `~/life/capacity-leases`。
+- 需要 Linux 专属运行时（bwrap / `~/.hermes/autonomous/agent_communication.py`）的用例在 run-local
+  的 EXTERNAL_DEPS 中如实跳过，不算失败。
 
 ## 分组（按主要钉住的对象）
 
@@ -19,9 +30,10 @@
 | 交付与回执 | `test_delivery_outbox.py`、`test_delivery_dispatch.py`、`test_delivery_completeness.py`、`test_request_delivery_concurrency.py`、`test_task_brief_delivery.py` | 回执幂等/租约 fencing/退避/确认、请求身份与配额并发、交付完整性与链接安全、Quad 关单收口、Unit 聚合产物收集、叶树回收、任务书/确定性交付评分卡/F1 打回/结果卡与交付包 |
 | 上下文预算 | `test_child_context_budget.py`、`test_blackboard.py`、`test_quad_artifacts.py` | 2400 字符硬预算、黑板/工件引用、FTS 检索 |
 | 外部接入 | `test_external_intake.py`、`test_external_tools.py`、`test_external_projection.py`、`tests/test-contract.py`、`tests/test-contracts.py` | 打标签/抢占/幂等、9 个外部工具、Quad 树投影、契约兼容 |
-| Agent 后端与转录 | `test_agent_drivers.py`、`test_agent_gateway.py`、`test_agent_shell.py`、`test_transcripts.py` | 驱动选择、信箱/HTTP 契约、Agent 壳与默认 API agent、跨平台执行、沙箱策略、对话与产物留存、首次使用闭环（submit 推进路径 run/daemon、后端缺失明确报错不伪造 running） |
+| Agent 后端与转录 | `test_agent_drivers.py`、`test_agent_gateway.py`、`test_agent_shell.py`、`test_transcripts.py` | 驱动选择、信箱/HTTP 契约、Agent 壳与默认 API agent、跨平台执行、沙箱策略、对话与产物留存、首次使用闭环（submit 推进路径 run/daemon、后端缺失明确报错不伪造 running）、壳 CLI 控制面 JSON 重问最多 3 次（第 3 次最短 JSON-only 纠偏） |
 | 检查与质量 | `test_acceptance_strength.py`、`test_review_loop.py`、`test_review_effort.py` | 验收强度、内容真实性、复核/返工、申辩、复用优先 |
-| 模型供给 | `test_supply.py`、`tests/test-providers.py`、`tests/test-rateplan.py`、`test_session_failover.py` | 选模、免费池、限速/额度、会话故障转移 |
+| 模型供给 | `test_supply.py`、`tests/test-providers.py`、`tests/test-rateplan.py`、`test_session_failover.py`、`test_model_resilience.py`、`test_concurrent_supply.py`、`test_magpie_supply.py` | 选模、免费池、限速/额度、会话故障转移、动态稳定供应（单一失败→动作矩阵、三态熔断、候选池亲和非锁、能力探活冷却）、多路并发（事件级判活/ConcurrentPool/当轮改派/空闲早停）、Magpie 外部供给 |
+| 状态契约 | `test_quad_unit.py::StateMatrixTests`、`test_unit_state.py` | 三轴状态合法性矩阵全枚举（9×4×6=216 组合：`validate_state()` 与 `LEGAL_STATES` 正向/负向对照）、旧记录巡检只报告不改（`audit_unit_states`）、Topic/Workstream 状态转移 CAS |
 | 运行时/存储 | `test_engine.py`、`test_slots.py`、`test_store_handoff.py`、`test_message_queue.py` | 引擎租约、槽位、预算、交接包、agent 消息 |
 | 跨平台与敏感分区 | `test_process_port.py`、`test_secrets_partition.py`、`test_platform_resources.py` | 进程原语判活/终止跨平台、密钥分区优先级/权限体检/沙箱遮罩、资源遥测 |
 | 运维/发布 | `test_daily_digest.py`、`test_due_dispatch.py`、`test_version_single_source.py`、`test_metrics.py` | 维护、树深闸、版本单一事实源、指标 |

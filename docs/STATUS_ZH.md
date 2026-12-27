@@ -1,6 +1,18 @@
 # 系统现状（STATUS）
 
 > 快照日期：2026-12-26。基于当前代码核实，不抄旧文档。
+> **2026-12-27 深度优化批次（本轮）**：① 状态三轴合法性矩阵 `contracts/unit.py::validate_state()`
+> + `LEGAL_STATES`（216 组合中 74 合法）+ `audit_unit_states()` 旧记录巡检，全枚举单测
+> `tests/unit/test_quad_unit.py::StateMatrixTests`（ADR-0009）；② C1 驳回反馈带 checker `suggestions`、
+> `plan_check` 误杀修复（管道退出码归属 / `python -c` 花括号 / unittest `self.assertXxx()`）、
+> 单任务并行元数据自洽提示，真机 `e2e-example` 首轮 C1 accept → `closed/succeeded`（C1/C4/F1 全 accept）；
+> ③ 壳 CLI 控制面 JSON 重问 2→3 次（第 3 次最短 JSON-only 纠偏，针对 thinking CLI 散文非 JSON）；
+> ④ macOS 测试卫生（`write_fake_cli` / `isolated_agents_config` / `shlex.quote` / 租约目录隔离 /
+> `runtime/liveness.pid_alive` 无 `/proc` 回退 `kill(pid,0)`），`run-local` 带本机 `config/agents.json`
+> 314 通过 / 0 失败 / 40 跳过；⑤ tell/room/agents/inbox 去 Hermes 硬依赖（`gateways/message/hermes_compat.py`
+> 本地队列回退）、`recover` 外部壳后端不要求 Hermes、`canary` 6/8 通过 + 2 如实跳过、`checkpoint` 目录缺失不炸；
+> ⑥ ADR-0010 冻结区分层方案（Proposed，待拍板，未改 `config/frozen.json`）。
+> 本轮验证边界、未做项与待确认项见 [深度优化执行报告-2026-12-27.md](../analysis/深度优化执行报告-2026-12-27.md)。
 > 分支状态（2026-12-27 更新）：本地 `main` 已改写 7712854 之后的提交，从全部历史抹除 agent 工作笔记 `.workbuddy`（原历史保留在本地分支 `backup/pre-workbuddy-scrub`）；与 origin/main 已分叉，待 `git push --force-with-lease origin main`。
 > 2026-12-26 修复批次：`scripts/hygiene.py` 除零崩溃、`ports/state.py` 临时文件泄漏与路径越界、
 > `contracts/unit_spec.py` 重复键、`store/quad.py::_cas_many` 批量提交回滚、`ports/filelock.py` Windows 死循环、

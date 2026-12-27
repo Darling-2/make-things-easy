@@ -634,20 +634,25 @@ class QuadEscalationTests(unittest.TestCase):
         ctx.checker = checker
         # 本用例专门验证“开启独立检查”时，生产者家族排除仍然完整。
         ctx.require_independent_checker = True
+        # 显式声明多家族可用：不依赖本机 config/agents.json（若本机把检查者
+        # 配成本机 CLI，_available_model_families 只返回那一个家族，会走
+        # 单家族降级 require_independent=False，与本用例要测的口径无关）。
+        multi = {"family-a", "family-b", "family-c"}
         with patch("agent_stack.ops.checker.model_family",
                    side_effect=lambda model: {"a": "family-a", "b": "family-b",
-                                               "planner": "family-c"}.get(model, "")):
+                                               "planner": "family-c"}.get(model, "")), \
+                patch.object(QR, "_available_model_families", return_value=multi):
             self.assertEqual(QR._producer_families(["a", "b", ""]), "family-a,family-b")
             self.assertEqual(QR._primary_producer(["", "a", "b"]), "a")
             QR._check(ctx, unit, "C4", "macro", "material", "planner",
                       exclude_family_extra="family-a,family-b")
-        self.assertEqual(seen["producer_model"], "planner")
-        self.assertTrue(seen["require_independent"])
-        self.assertEqual(seen["exclude_family_extra"], "family-a,family-b")
+            self.assertEqual(seen["producer_model"], "planner")
+            self.assertTrue(seen["require_independent"])
+            self.assertEqual(seen["exclude_family_extra"], "family-a,family-b")
 
-        seen.clear()
-        QR._check(ctx, unit, "C4", "macro", "material", "")
-        self.assertTrue(seen["require_independent"])
+            seen.clear()
+            QR._check(ctx, unit, "C4", "macro", "material", "")
+            self.assertTrue(seen["require_independent"])
 
     def test_failure_write_shares_resolution_control_lock(self):
         self.topic()

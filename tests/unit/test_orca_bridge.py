@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -118,7 +119,7 @@ caps.write_text(json.dumps({"version": 1, "bindings": {
     "agent.execution": {
         "mode": "prefer_external", "external": "orca", "builtin": "shell",
         "probe": {"kind": "cli",
-                  "command": f"{sys.executable} {script}",
+                  "command": f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}",
                   "version_args": ["--version"], "timeout_s": 2.0},
         "untrusted_allowed": False}}}), encoding="utf-8")
 os.environ["AGENT_STACK_CAPABILITIES_FILE"] = str(caps)

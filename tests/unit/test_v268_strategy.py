@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shlex
 import sys
 import tempfile
 import unittest
@@ -51,11 +52,11 @@ class BenchTests(unittest.TestCase):
         manifest = {"budget": {"tokens": 1000, "wall_s": 30, "tool_calls": 10},
                     "tasks": [{"id": "t1", "family": "coupled_negative",
                                "prompt": "create out.txt with done",
-                               "hidden_acceptance": f"{sys.executable} -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('out.txt').read_text()=='done' else 1)\"",
+                               "hidden_acceptance": f"{shlex.quote(sys.executable)} -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('out.txt').read_text()=='done' else 1)\"",
                                "setup_files": {}}]}
         rows = bench.command_run(
             manifest, ["single_lead"],
-            f"{sys.executable} -c \"import json,pathlib; pathlib.Path('out.txt').write_text('done'); pathlib.Path('bench_usage.json').write_text(json.dumps({{'tokens':42}}))\"")
+            f"{shlex.quote(sys.executable)} -c \"import json,pathlib; pathlib.Path('out.txt').write_text('done'); pathlib.Path('bench_usage.json').write_text(json.dumps({{'tokens':42}}))\"")
         self.assertTrue(rows[0]["passed"])
         self.assertEqual(rows[0]["tokens"], 42)
         self.assertEqual(rows[0]["mode"], "command")

@@ -1212,9 +1212,13 @@ class QuadStepTests(unittest.TestCase):
         def checker(material, **kw):
             seen.append(kw)
             return {"verdict": "pass", "reasons": []}
+        from agent_stack.flow import quad_runner as QR
         ctx = self.context(name, checker=checker,
                            require_independent_checker=True)
-        run_once(name, topics=self.store, ctx=ctx, max_steps=30)
+        # 多家族可用（显式声明，不依赖本机 config/agents.json）
+        with patch.object(QR, "_available_model_families",
+                          return_value={"fam-a", "fam-b"}):
+            run_once(name, topics=self.store, ctx=ctx, max_steps=30)
         for gate in ("execute", "assembly", "macro", "final"):
             call = next(c for c in seen if c.get("gate") == gate)
             self.assertTrue(call.get("require_independent"), gate)

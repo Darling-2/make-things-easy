@@ -19,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import write_fake_cli                    # noqa: E402
 
 from agent_stack.apps import swarm_doctor as SD              # noqa: E402
 
@@ -38,22 +40,9 @@ def check(name: str, cond, detail: str = "") -> bool:
 
 
 def _fake_cli(path: Path, body: str) -> Path:
-    # body 是 Python 代码。POSIX 写 shebang 脚本；Windows 无
-    # shebang/PATHEXT 认 .bat，写 .py + .bat 包装真执行。
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        script = path.with_name(path.name + ".py")
-        script.write_text(body + "\n", encoding="utf-8")
-        bat = path.with_name(path.name + ".bat")
-        bat.write_text(
-            "@echo off\r\n"
-            f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
-            encoding="utf-8", newline="")
-        return bat
-    path.write_text(f"#!{sys.executable}\n" + body + "\n",
-                    encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-    return path
+    # 见 tests/_fixtures.write_fake_cli：POSIX 用 /bin/sh 包装（解释器路径带
+    # 空格也能执行），Windows 写 .py + .bat。body 是 Python 代码。
+    return write_fake_cli(path, body)
 
 
 def _hermes(env, config_dir=None, **kw):

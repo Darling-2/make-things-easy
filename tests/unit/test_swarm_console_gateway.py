@@ -35,6 +35,8 @@ class _ConsoleAssets:
 
 HTML = _ConsoleAssets()
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import write_fake_cli                    # noqa: E402
 
 from agent_stack.apps import swarm_doctor as SD              # noqa: E402
 from agent_stack.apps import swarm_views as SV               # noqa: E402
@@ -75,17 +77,6 @@ def _hermes(face: dict) -> dict:
     return {i["name"]: i for i in face["items"]}["hermes_cli"]
 
 
-def _exe_wrap(script: Path) -> Path:
-    # Windows 无 shebang、PATHEXT 只认 .bat 等扩展名：假 CLI
-    # 写 .bat 包装真执行同一脚本；POSIX 原样返回。
-    if os.name != "nt":
-        return script
-    bat = script.with_name(script.name + ".bat")
-    bat.write_text("@echo off\r\n"
-                   f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
-                   encoding="utf-8", newline="")
-    return bat
-
 with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
     base = Path(td)
     cfg = base / "config"
@@ -121,15 +112,12 @@ with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
           {w["code"] for w in face["warnings"]}, str(row))
 
     calls = base / "hermes-calls.txt"
-    exe = base / "hermes"
-    exe.write_text(
-        f"#!{sys.executable}\n"
+    exe = write_fake_cli(
+        base / "hermes",
         "import os, sys\n"
         "with open(os.environ['FAKE_HERMES_CALLS'], 'a') as fh:\n"
         "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
-        "print('hermes 0.9.1')\n", encoding="utf-8")
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-    exe = _exe_wrap(exe)
+        "print('hermes 0.9.1')")
     (cfg / "runtime.json").write_text(
         json.dumps({"engine": "hermes"}), encoding="utf-8")
     saved = os.environ.get("FAKE_HERMES_CALLS")
@@ -153,9 +141,7 @@ with tempfile.TemporaryDirectory(prefix="swarm-gw-") as td:
               and row["version"] == "0.9.1"
               and calls.read_text(encoding="utf-8").splitlines()
               == ["--version"], str(row))
-        (base / "hermes").write_text(
-            f"#!{sys.executable}\nprint('no version here')\n",
-            encoding="utf-8")
+        write_fake_cli(base / "hermes", "print('no version here')")
         face = SV.dependencies_view(
             {**env, "HERMES_BIN": str(exe)},
             probe_orca_version=True, config_dir=cfg)

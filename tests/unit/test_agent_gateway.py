@@ -21,6 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import isolated_agents_config              # noqa: E402
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -61,7 +63,9 @@ def _call(url: str, *, token: str = "", method: str = "GET",
 
 def main() -> int:
     try:
-        with tempfile.TemporaryDirectory() as raw:
+        # 本机 config/agents.json（不入库）会把 /v1/agents 的 default 换掉；
+        # 本用例校验的是出厂默认（default=cli）的清单形状。
+        with isolated_agents_config(), tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
             os.environ["AGENT_STACK_HOME"] = str(tmp / "home")
             os.environ["AGENT_STACK_TOPICS"] = str(tmp / "topics")

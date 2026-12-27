@@ -398,8 +398,12 @@ llm = _FakeLLM()
 S.set_llm(llm, _FakeProvs())
 S.set_runner(_runner)
 try:
-    res = S.run("executor", "做一件事", ROOT, timeout=120,
-                difficulty="normal", session=None)
+    # 出厂默认配置（本机 agents.json 会把默认壳换成外部 CLI、绕过模型层与
+    # 本进程 runner；本用例要验证的正是模型层 429 的重试/不换人语义）。
+    from _fixtures import isolated_agents_config
+    with isolated_agents_config():
+        res = S.run("executor", "做一件事", ROOT, timeout=120,
+                    difficulty="normal", session=None)
 finally:
     S.set_runner(None)
     S.set_llm(None)

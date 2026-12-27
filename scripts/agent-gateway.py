@@ -170,7 +170,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code: int, obj,
               extra: list[tuple[str, str]] | None = None) -> None:
-        body = _json_bytes(obj)
+        # B8：外部 API 统一信封——每个 JSON 响应都带 schema_version
+        # （单一事实源 gateways/external/api.py::SCHEMA_VERSION；
+        # 字段漂移由 tests/unit/test_agent_gateway.py 的快照断言拦截）。
+        body = _json_bytes(EXT.stamp_schema(obj))
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))

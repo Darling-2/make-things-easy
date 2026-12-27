@@ -238,14 +238,14 @@ print(" ".join(u.removesuffix(".service") for u in EN.LOOP_UNITS))')"
     if [ "$is_loop" = 1 ] && [ "$u.service" != "$_want" ]; then
       # 备用引擎：停着才是对的，所以它 inactive 不算红叉；active 就是双跑。
       if [ "$c" = "active" ]; then
-        bad "$(printf '%-26s %s' "$u（备用）" 'active —— 两个推进器同在跑')"; all_ok=0
+        bad "$(printf '%-26s %s' "${u}（备用）" 'active —— 两个推进器同在跑')"; all_ok=0
       else
-        ok "$(printf '%-26s %s' "$u（备用）" "$c")"
+        ok "$(printf '%-26s %s' "${u}（备用）" "$c")"
       fi
       continue
     fi
     local label="$u"
-    [ "$is_loop" = 1 ] && label="$u（该它开）"
+    [ "$is_loop" = 1 ] && label="${u}（该它开）"
     if [ "$c" = "active" ]; then
       ok "$(printf '%-26s %s' "$label" "$c")"
     elif halted; then
@@ -655,7 +655,7 @@ PY
   # 因为它教人忽略这一行。
   local _want="$(loop_unit)" _why
   if systemctl --user is-enabled "$_want" >/dev/null 2>&1; then
-    ok "自主推进器已启用（$_want，常驻会话，不是定时器）"
+    ok "自主推进器已启用（${_want}，常驻会话，不是定时器）"
   else
     warn "$_want 未启用（自主循环不会自己跑；恢复：systemctl --user enable --now agent-flow）"
   fi
@@ -955,9 +955,9 @@ PY
 )"
   case "$due_fail" in
     *drift_check*)
-      bad "投递≠生效：仓库里的 config/单元/skill 与设备上的不一致（$due_fail）→ 跑 agent-stack install"
+      bad "投递≠生效：仓库里的 config/单元/skill 与设备上的不一致（${due_fail}）→ 跑 agent-stack install"
       fail=1 ;;
-    *) [ -n "$due_fail" ] && warn "最近一次维护失败：$due_fail（journalctl --user -u agent-due 看输出）" ;;
+    *) [ -n "$due_fail" ] && warn "最近一次维护失败：${due_fail}（journalctl --user -u agent-due 看输出）" ;;
   esac
 
   # 3h5. 静态检查：未定义名字 / 吞异常 / 语法
@@ -1089,9 +1089,9 @@ PY
         fail=1
       else
         ok "模型供应商：$(printf '%s' "$pstat" | awk -F'\t' '{printf "%s(%s) ", $1, ($4=="0" && $5=="True" ? "兜底" : $4"个chat")}')"
-        ok "统一出口：所有模型请求 → $egress（直连供应商只保留目录）"
+        ok "统一出口：所有模型请求 → ${egress}（直连供应商只保留目录）"
       fi
-      [ -n "$dormant" ] && ok "未配直连密钥的目录项（请求仍经 $egress）：$dormant"
+      [ -n "$dormant" ] && ok "未配直连密钥的目录项（请求仍经 ${egress}）：$dormant"
     else
       # 旧口径：没有全局出口时，每家的凭据都要能支撑自己的模型。
       dormant="$(printf '%s\n' "$pstat" | awk -F'\t' '$2=="True" && $3=="False" && $7=="" && $8!="1"{print $1}')"
@@ -1119,7 +1119,7 @@ PY
       ptotal="$(printf '%s' "$pst" | awk -F'\t' '$1=="TOTAL"{print $2}')"
       pheld="$(printf '%s' "$pst" | awk -F'\t' '$1=="HELD"{print $2}')"
       pstale="$(printf '%s' "$pst" | awk -F'\t' '$1=="STALE"{print $2}')"
-      ok "调用策略：$ptotal 个候选，冷却中 $pcool，占用 $pheld（卡住 $pstale）｜头部 $ptop"
+      ok "调用策略：$ptotal 个候选，冷却中 ${pcool}，占用 ${pheld}（卡住 ${pstale}）｜头部 $ptop"
       # 卡住的持有 = 进程还在但没心跳。超过 90s 就该被释放了，
       # 还留着说明 reap 没跑到——这是个需要人看一眼的信号。
       if [ "${pstale:-0}" -gt 0 ]; then
@@ -1651,7 +1651,7 @@ PY
     local _n=0
     for u in $(loop_units_all); do
       if systemctl --user is-active "$u" >/dev/null 2>&1; then
-        systemctl --user stop "$u" 2>/dev/null && { ok "已强停 $u（连同正在跑的会话）"; _n=$((_n+1)); }
+        systemctl --user stop "$u" 2>/dev/null && { ok "已强停 ${u}（连同正在跑的会话）"; _n=$((_n+1)); }
       fi
     done
     [ "$_n" = 0 ] && ok "没有推进器在跑（无需强停）"
@@ -1746,7 +1746,7 @@ cmd_resume() {
   local a; a="$(systemctl --user is-active "$_want" 2>/dev/null)"
   local p; p="$(systemctl --user is-active agent-bridge.path 2>/dev/null)"
   if [ "$a" = "active" ] && [ "$p" = "active" ]; then
-    ok "系统已恢复运行（$_want=$a bridge=$p）"
+    ok "系统已恢复运行（$_want=$a bridge=${p}）"
   else
     bad "恢复后状态异常：$_want=$a bridge=$p"
     echo "      看日志：journalctl --user -u $(basename "$_want" .service) -n 30"
@@ -1931,7 +1931,7 @@ case "${1:-enter}" in
       start)
         rm -f "$HOME/life/HALTED"  # stop 写下的旗，start 时清掉
         systemctl --user start "$_cu"
-        echo "已启动推进器（$_cu）：一个会话，做完一件审查通过才开下一件"
+        echo "已启动推进器（${_cu}）：一个会话，做完一件审查通过才开下一件"
         ;;
       stop)
         touch "$HOME/life/HALTED"
@@ -1943,7 +1943,7 @@ case "${1:-enter}" in
       status)
         # 只报当前推进器（单引擎下不存在第二引擎，双跑无从发生）。
         # 和正常一模一样——而双跑是这套系统里最贵的故障（同批 topic 被踩）。
-        printf '  引擎: %s\n' "$(loop_engine)（$_cu）"
+        printf '  引擎: %s\n' "$(loop_engine)（${_cu}）"
         printf '  服务: %s（当前该开车的那个）\n' "$(svc_state "$_cu")"
         printf '  租约: %s\n' "$(loop_holder)"
         _w="$(loop_why)"; [ -n "$_w" ] && printf '  ⚠ 判定降级: %s\n' "$_w"

@@ -149,6 +149,27 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 持久化状态在 Topic/Quad Store 与文件工件之间流转。执行循环用 lease 避免多主推进，容量账本保护预算，Supervisor 监测服务。外部交付回执走 `delivery-outbox`：Topic 终态时先收口 `~/deliverables/<topic>/`，再按请求身份与 outcome 写幂等回执行并尝试投递；旧 tag 的 `reply_to` 有独立 legacy 身份，长 `request_id` 使用稳定哈希键。发送前抢带随机 token 的租约，迟到 worker 不能覆盖接管者状态；失败指数退避，超过上限转 dead，外部用 `stack_deliveries` 取回、`stack_delivery_ack` 确认。终态同名 Topic 收到新请求时，HTTP/插件入口经 `flow.delivery_dispatch.submit_external` 受理并立即补建该请求的回执，不重开执行。Quad Topic 的交付物从各 Unit 的 `phase3_aggregated/manifest.json` 收集到 `files/units/<unit_id>/...`，根报告作为 `report.md`，根 C1/C2/E1/C3/C4/F1 checks 作为验证证据。对于掉电、进程被杀、重复调用、文件写入与数据库状态不同步等情况，仍需要按路线图补上幂等键、原子事务/Outbox、一致性巡检和恢复演练，不能只凭进程存活判断端到端任务可靠。
 
+### 事件账本与统一信封（F3，2026-12-27 阶段 1）
+
+- 事件账本仍是唯一的权威源：topic 级 `~/topics/<topic>/events.jsonl`、unit 级
+  `~/topics/<topic>/nodes/<unit>/events.jsonl`，一行一条 legacy 行，**原样不变**。
+- `store/event_envelope.py`（F3 阶段 1）在 `append_event` 写出 legacy 行之后，往同目录追加
+  sidecar `events.envelope.jsonl`：统一信封字段 `schema_version(=1) / seq / ts / topic / unit /
+  kind / actor / from / to / refs / outcome / reason_code / payload`（+ `partial`）。
+  旧行 `event`→`kind`、`by`→`actor`，其余自由字段进 `payload`；缺 `kind`/`ts` 标 `partial: true`。
+- 读侧只读：`read_events(events_path, topic=, unit=)` 有 sidecar 读 sidecar，无 sidecar 回退
+  legacy 归一化（seq 按行序补 1..N、整体 `partial: true`），都没有 → `source="missing"` 空投影；
+  `diagnose(events_path)` 返回 `legacy_lines / envelope_lines / envelope_exists / lag / in_sync / seq_ok`。
+- 双写失败（sidecar 不可写等）被 `append_event` 的 try/except 兜住，只在 stderr 留痕，
+  **不影响 legacy 行与异常语义**；现阶段消费方（控制台/外部投影）仍按 legacy 读，切换消费方属阶段 2（ADR-0007）。
+
+### 外部 HTTP API 的 schema 版本（B8）
+
+`scripts/agent-gateway.py` 的每个 JSON 响应（成功 / `ok:false` 错误 / POST 回执）都带
+`schema_version: 1`，由 `gateways/external/api.py::SCHEMA_VERSION` 单一事实源在 `_send` 唯一出口盖章；
+各路由顶层字段集合冻结在 `tests/fixtures/external_api_schema.json`，由 `tests/unit/test_agent_gateway.py`
+逐路由比对（增删字段或 bump 版本不刷新快照都会红；`AGENT_STACK_UPDATE_SCHEMA_SNAPSHOT=1` 刷新）。
+
 ## 可观测性：诊断页与深度追踪
 
 控制台第 06 页「诊断」回答的不是"现在在跑什么"（那是总览与运行逻辑），

@@ -376,7 +376,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（273 个，[A14] 会核对这张表）
+### 14.1 单测清单（274 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -488,6 +488,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v271_investigation.py` | v6.71 规划调查回路 |
 | `test_v269_reliability.py` | v6.69 outbox 守卫、legacy drain、入口清单、模型 provenance |
 | `test_v268_strategy.py` | v6.68 attempt 策略阶梯、capture 敏感路径拒绝、bench command adapter |
+| `test_event_envelope.py` | F3 统一事件信封（`store/event_envelope.py`）：topic/unit append_event 双写 sidecar（legacy 原样不改、字段齐/seq 连续/失败不连累 legacy）、投影读（envelope→legacy 回退 partial/seq 补号）、diagnose lag/seq 核对 |
 | `test_v267_envelope.py` | v6.67 子树预算配额/软降级、macro budget_share、规划证据包边界 |
 | `test_hardening_v266.py` | v6.66 安全/能力硬化：verify 沙箱 env/.git、冻结 fail-closed、委派 signals/写集前缀、typed port、checker confidence、attempt ledger、Quad/single 基准骨架 |
 | `test_holdout_panel.py` | 生成式 holdout 隔离/降级与双裁判 panel 按需触发 |

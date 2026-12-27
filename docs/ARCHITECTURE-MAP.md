@@ -65,6 +65,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 |---|---|
 | `store/topic.py` | Topic 元数据、事件、相位、租约 |
 | `store/quad.py` | Quad Unit 持久化、CAS、子节点创建/append 波次、依赖校验、调度就绪、spec/handoff 落盘 |
+| `store/event_envelope.py` | F3 统一事件信封：`events.jsonl` 双写 sidecar `events.envelope.jsonl`（schema_version/seq/ts/topic/unit/kind/actor/from/to/refs/outcome/reason_code/payload；失败不连累 legacy）+ 只读投影 `read_events`/`diagnose`（legacy 回退 partial/seq 补号）；唯一内部依赖 ports.filelock |
 | `contracts/unit.py` / `contracts/topic.py` | Unit/Topic 数据形状 |
 | `contracts/brief.py` | 任务书契约：模糊目标 → 交付物/验收标准/约束/默认假设/rubric/DoD（零依赖纯函数） |
 | `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |

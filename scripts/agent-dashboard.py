@@ -2,7 +2,7 @@
 """agent-dashboard.py — agent-stack 控制面 HTTP 服务（纯标准库）
 
 **`/console` 是唯一入口**，另有 `/cockpit`、`/flow`、`/obs` 三个命名子视图；
-数据来自 `apps/console.py` 只读数据层、`apps/swarm_views.py` 与本地账本。
+数据来自 `apps/console.py` 只读数据层、`apps/swarm/views.py` 与本地账本。
 总览结论与 `/api/console/diagnostics` 同源；读不到的数写「未知」，不写 0
 或「无」。控制面动作走受限 API，按 IP 限速；推进器唯一判定在 `ops/engine.py`。
 
@@ -44,7 +44,7 @@ from agent_stack import config as STACKCONF  # 密钥/敏感分区唯一入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
 from agent_stack.apps import activity as ACTIVITY  # 活动流（谁做了什么）
 from agent_stack.apps import console as CONSOLE  # 控制台数据层（v4）
-from agent_stack.apps import swarm_views as SWARM  # swarm 面只读投影（第七批）
+from agent_stack.apps.swarm import views as SWARM  # swarm 面只读投影（B7 起迁入 apps/swarm/）
 from agent_stack.ops import engine as EN  # 唯一"谁在开车"判定处
 # 同目录的 obs_snapshot.py。**必须显式加 path**：本文件会被测试用
 # importlib 按路径加载，那时 scripts/ 不在 sys.path 上。

@@ -894,7 +894,14 @@ def _reply(agent: str, sender: str, body: str, depth: int,
             sender=agent, recipient=sender, type="response", priority="normal",
             content=f"[[hops:{depth + 1}]]\n[{status}]\n{out[:8000]}"))
         if body.startswith("[room]"):
-            broadcast(Message(
+            # 运行期再解析广播函数：装了 Hermes 用 agent_communication.broadcast
+            # （沿用原延迟 import 的引用面，patch sys.modules 仍可替换），
+            # 没装则退回仓内 hermes_compat（与模块顶部回退同源）。
+            try:
+                from agent_communication import broadcast as _broadcast
+            except Exception:  # noqa: BLE001（无 Hermes：走本地兼容层）
+                from agent_stack.gateways.message.hermes_compat import broadcast as _broadcast
+            _broadcast(Message(
                 sender=agent, recipient="*", type="response", priority="normal",
                 content=f"[[hops:{depth + 1}]]\n[room] [{status}] {out[:2000]}"))
     except Exception as exc:  # noqa: BLE001  # 工作受理状态已落盘，不重复创建

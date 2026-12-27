@@ -38,6 +38,23 @@ from agent_stack.ports import exec as P_EXEC
 from agent_stack.ports import process as PPROC
 from agent_stack.store.topic import TopicStore, resolve_topic_name
 
+#: 外部 HTTP API（scripts/agent-gateway.py）响应信封的 schema 版本（B8）。
+#: 单一事实源：网关 `_send` 统一在 JSON 响应 dict 上盖 `schema_version`；
+#: 任何路由响应字段的增删/改名都必须 bump 这一版，并同步刷新
+#: `tests/fixtures/external_api_schema.json` 快照——`tests/unit/test_agent_gateway.py`
+#: 的「外部 API schema 快照」断言会对比实际响应形状，漂移即红。
+SCHEMA_VERSION = 1
+
+
+def stamp_schema(obj):
+    """给外部 API 响应 dict 盖上 schema_version（已有则原样保留）。
+
+    非 dict 响应（理论上不存在）原样返回，不伪造 envelop。
+    """
+    if isinstance(obj, dict) and "schema_version" not in obj:
+        return {**obj, "schema_version": SCHEMA_VERSION}
+    return obj
+
 
 def _inflight_row(store: TopicStore, t) -> dict | None:
     """一条在飞主题的总览行（外部总览与网页首屏共用这一份）。
@@ -488,7 +505,7 @@ def as_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=1)
 
 
-__all__ = ["external_gate", "failed_units", "status", "health", "queues",
+__all__ = ["SCHEMA_VERSION", "stamp_schema", "external_gate", "failed_units", "status", "health", "queues",
            "topics", "workstreams", "handoff", "tree", "deliveries",
            "delivery_ack",
            "submit", "submit_enabled", "used_today", "SubmitResult", "as_json"]

@@ -348,6 +348,8 @@ def resolve_id(cid: str) -> str:
     cid = (cid or "").strip()
     if cid and cid != "latest":
         return cid
+    if not ROOT.is_dir():          # 还没有任何检查点（新机器/刚清过）不是错
+        return ""
     dirs = sorted([p for p in ROOT.iterdir() if p.is_dir()],
                   key=lambda p: p.stat().st_mtime, reverse=True)
     return dirs[0].name if dirs else ""
@@ -355,7 +357,8 @@ def resolve_id(cid: str) -> str:
 
 def prune(keep: int = 20) -> None:
     dirs = sorted([p for p in ROOT.iterdir() if p.is_dir()],
-                  key=lambda p: p.stat().st_mtime, reverse=True)
+                  key=lambda p: p.stat().st_mtime, reverse=True) \
+        if ROOT.is_dir() else []
     for old in dirs[keep:]:
         shutil.rmtree(old, ignore_errors=True)
         print(f"  删除旧检查点 {old.name}")

@@ -18,6 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import write_fake_cli                    # noqa: E402
 
 from agent_stack.agents.drivers.base import RunRequest       # noqa: E402
 from agent_stack.agents.drivers.orca import (                # noqa: E402
@@ -34,17 +36,6 @@ def check(name: str, cond, detail: str = "") -> None:
         raise AssertionError(f"{name} {detail}".strip())
     _ok += 1
 
-
-def _exe_wrap(script: Path) -> Path:
-    # Windows 无 shebang、PATHEXT 只认 .bat 等扩展名：假 CLI
-    # 写 .bat 包装真执行同一脚本；POSIX 原样返回。
-    if os.name != "nt":
-        return script
-    bat = script.with_name(script.name + ".bat")
-    bat.write_text("@echo off\r\n"
-                   f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
-                   encoding="utf-8", newline="")
-    return bat
 
 FAKE_ORCA = r'''
 import json, os, sys
@@ -170,10 +161,7 @@ def main() -> None:
 
         # ── doctor 面 ──
         exe = tmp / "orca-ide"
-        exe.write_text(f"#!{sys.executable}\n" + FAKE_ORCA,
-                       encoding="utf-8")
-        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-        exe = _exe_wrap(exe)
+        exe = write_fake_cli(exe, FAKE_ORCA)
         os.environ["FAKE_ORCA_VERSION"] = "1.2.3"
         deps = {d["name"]: d for d in SD.dependency_states(
             {"ORCA_CLI_COMMAND": str(exe)})}

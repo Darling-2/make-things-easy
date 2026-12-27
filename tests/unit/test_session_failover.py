@@ -34,6 +34,13 @@ os.environ["AGENT_STACK_MODEL_RATE_RETRIES"] = "2"
 os.environ["AGENT_STACK_MODEL_SOFT_AFFINITY"] = "0"
 
 from agent_stack.agents import session as S  # noqa: E402
+from agent_stack.agents import drivers as _DRIVERS  # noqa: E402
+
+# 整个脚本假定出厂默认配置（default=cli，会话走模型层 + set_runner 的假 runner）。
+# 本机 config/agents.json（不入库）会把默认壳换成外部 CLI，绕过模型层；
+# 显式把驱动配置指到不存在的路径，结果不随开发机配置红/绿。
+_DRIVERS._config_path = lambda: Path(__file__).resolve().parent / "_no_such_agents.json"
+_DRIVERS._CACHE = None
 
 _ok = 0
 _bad: list[str] = []

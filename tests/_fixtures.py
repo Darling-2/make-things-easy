@@ -41,7 +41,8 @@ from agent_stack.ports import clock as PCLOCK          # noqa: E402
 from agent_stack.ports.exec import ExecResult          # noqa: E402
 
 __all__ = ["Harness", "tmp_home", "FakeExec", "FakeLLM", "FakeSessionStore",
-           "FakeClock", "ExecResult", "same_shape"]
+           "FakeClock", "ExecResult", "same_shape", "write_fake_cli",
+           "isolated_agents_config"]
 
 # 假时钟直接复用端口层的那一个（wiring 的 test profile 用的也是它），
 # 不另造一份——两份 FakeClock 迟早行为分叉。
@@ -304,3 +305,57 @@ def same_shape(h: Harness, fake, real, method: str) -> bool:
                    not missing,
                    f"真接口多这些参数，桩接不住：{missing}｜调用点传过来就是 "
                    "TypeError，而它可能被上游的 except 吞成「什么都没发生」")
+
+
+def write_fake_cli(path, body: str):
+    """写一个能真执行的假 CLI（``body`` 是 Python 代码），返回可执行入口路径。
+
+    为什么不用 ``#!<sys.executable>``：内核 shebang 只按**第一个空格**切解释器
+    路径，Python 装在带空格的目录（如 macOS 的
+    ``…/Application Support/Doubao/sandbox_runtime/…/python3``）时 exec 直接
+    ENOENT——测试里的假 CLI 于是全部"探测失败"（2026-12-27 本机实测 5 个
+    测试因此红）。POSIX 用 ``/bin/sh`` 包装并正确引用解释器路径；Windows 写
+    ``.py`` + ``.bat``。正文写到同目录的 ``<name>.py``，入口仍是 ``path``。
+    """
+    import shlex
+    import stat as _stat
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    script = p.with_name(p.name + ".py")
+    script.write_text(str(body).rstrip("\n") + "\n", encoding="utf-8")
+    if os.name == "nt":
+        bat = p.with_name(p.name + ".bat")
+        bat.write_text("@echo off\r\n"
+                       f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
+                       encoding="utf-8", newline="")
+        return bat
+    p.write_text("#!/bin/sh\n"
+                 f"exec {shlex.quote(sys.executable)} "
+                 f"{shlex.quote(str(script))} \"$@\"\n",
+                 encoding="utf-8")
+    p.chmod(p.stat().st_mode | _stat.S_IEXEC)
+    return p
+
+
+@contextmanager
+def isolated_agents_config(path=None):
+    """让用例看到**出厂默认**的 agents 配置（等价于本机没有 config/agents.json）。
+
+    为什么需要：``config/agents.json`` 不入库，本机把它从 ``default=cli``
+    改成真实 CLI（codebuddy/doubao/copilot…）后，假设“默认壳 = 原生 CLI、
+    会话走模型层”的用例会随开发机的配置红/绿（2026-12-27 实测 7 个测试）。
+    用例应自己决定用哪套驱动配置，而不是继承开发者机器上的文件。只改
+    agents drivers 模块的读取路径与缓存，不碰其它 config/*。
+    """
+    from agent_stack.agents import drivers as DRIVERS
+
+    old = (DRIVERS._config_path, DRIVERS._CACHE)
+    missing = (Path(path) if path else
+               Path(tempfile.gettempdir()) / f"agent-stack-no-agents-{os.getpid()}.json")
+    DRIVERS._config_path = lambda: missing
+    DRIVERS._CACHE = None
+    try:
+        yield
+    finally:
+        DRIVERS._config_path, DRIVERS._CACHE = old

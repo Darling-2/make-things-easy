@@ -7,6 +7,7 @@ censored 按失败计、fake 不支撑能力主张、shape 真落盘。
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 import tempfile
 import unittest
@@ -149,7 +150,7 @@ class BenchTests(unittest.TestCase):
                 "tasks": [{"id": "t1", "family": "parallel_breadth",
                            "prompt": "create out.txt",
                            "hidden_acceptance":
-                           f"{sys.executable} -c \"import pathlib,sys; "
+                           f"{shlex.quote(sys.executable)} -c \"import pathlib,sys; "
                            "sys.exit(0 if pathlib.Path('out.txt')"
                            ".read_text()=='done' else 1)\"",
                            "setup_files": {"../escape.txt": "x"}}]}
@@ -169,7 +170,7 @@ class BenchTests(unittest.TestCase):
         manifest["tasks"][0]["setup_files"] = {}
         rows = bench.command_run(
             manifest, ["single_lead"],
-            f"{sys.executable} -c \"import json,pathlib; "
+            f"{shlex.quote(sys.executable)} -c \"import json,pathlib; "
             "pathlib.Path('out.txt').write_text('done'); "
             "pathlib.Path('bench_usage.json').write_text("
             "json.dumps({'tokens': 99999, 'model': 'm1'}))\"")

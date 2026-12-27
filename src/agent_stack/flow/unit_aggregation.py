@@ -89,6 +89,13 @@ def _fd_real_path(fd: int) -> str:
 
 
 def _same_real_path(actual: str, expected: Path) -> bool:
+    # macOS/Windows 文件系统默认大小写不敏感，fd 返回的真实路径大小写
+    # 可能与期望不同（REPORT.md 与 report.md 是同一个文件）；用 samefile
+    # 按 inode 判定，父目录被替换成另一个文件时 inode 不同仍会判否。
+    try:
+        return os.path.samefile(actual, str(expected))
+    except OSError:  # noqa: swallow（samefile 失败=退回下面的大小写口径字符串比较）
+        pass
     if os.name == "nt":
         return os.path.normcase(os.path.normpath(actual)) \
             == os.path.normcase(os.path.normpath(str(expected)))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,11 +17,38 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import isolated_agents_config              # noqa: E402
 
 from agent_stack.agents.base import Agent, AgentResult, AgentTask
 from agent_stack.agents.session import SessionResult
 from agent_stack.gateways.model import rateplan
 from agent_stack.runtime import capacity
+
+
+# 本模块所有用例都在隔离的租约目录里跑：~life/capacity-leases 是**跨进程**
+# 账，真在跑的 flow/dashboard（或另一个终端）会占着槽，用例就会随“此刻
+# 机器上有没有活进程”红/绿（2026-12-27 本机实测：有 1 个真租约时
+# session_budget/active_sessions 多出 1，3 条断言挂掉）。
+_LEASE_ENV = "AGENT_STACK_CAPACITY_LEASE_DIR"
+_LEASE_SAVED = None
+_LEASE_TMP = None
+
+
+def setUpModule():
+    global _LEASE_SAVED, _LEASE_TMP
+    _LEASE_SAVED = os.environ.get(_LEASE_ENV)
+    _LEASE_TMP = tempfile.mkdtemp(prefix="cap-pressure-leases-")
+    os.environ[_LEASE_ENV] = _LEASE_TMP
+
+
+def tearDownModule():
+    if _LEASE_SAVED is None:
+        os.environ.pop(_LEASE_ENV, None)
+    else:
+        os.environ[_LEASE_ENV] = _LEASE_SAVED
+    if _LEASE_TMP:
+        shutil.rmtree(_LEASE_TMP, ignore_errors=True)
 
 
 class ApiPressureTests(unittest.TestCase):
@@ -332,7 +360,10 @@ class CapacityPressureTests(unittest.TestCase):
             events.append("slot")
             return False
 
-        with patch.object(session_mod, "_llm", None), \
+        # 这段测的是“走模型层的会话”：需要出厂默认配置（本机 agents.json
+        # 把默认壳换成外部 CLI 时不会过 _get_llm，wire 顺序自然不适用）。
+        with isolated_agents_config(), \
+                patch.object(session_mod, "_llm", None), \
                 patch.object(session_mod, "_get_llm", side_effect=wire_reader), \
                 patch.object(capacity, "acquire_session_slot", side_effect=reject_slot), \
                 patch.object(capacity, "api_pressure",
@@ -555,7 +586,13 @@ class BudgetAndPriorityTests(unittest.TestCase):
                         item.stop()
             finally:
                 child.terminate()
-                child.wait(timeout=5)
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    # 部分沙箱/内核环境子进程不响应 SIGTERM（实测空 sleep 也
+                    # 杀不掉）；升级 SIGKILL 收尾，不把清理失败记成产品缺陷。
+                    child.kill()
+                    child.wait(timeout=5)
             # owner 进程被杀后租约可回收（pid 探活或 TTL）
             patches = self._capacity_patches(lease_dir)
             for item in patches:

@@ -35,6 +35,8 @@ class _ConsoleAssets:
 
 HTML = _ConsoleAssets()
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import write_fake_cli                    # noqa: E402
 
 from agent_stack.apps import swarm_doctor as SD              # noqa: E402
 from agent_stack.apps import swarm_views as SV               # noqa: E402
@@ -248,30 +250,17 @@ check("字符口径包缺失仍就绪且零警告",
       and face["warnings"] == [] and face["ready_count"] == 5,
       str(face))
 
-def _exe_wrap(script: Path) -> Path:
-    # Windows 无 shebang、PATHEXT 只认 .bat 等扩展名：假 CLI
-    # 写 .bat 包装真执行同一脚本；POSIX 原样返回。
-    if os.name != "nt":
-        return script
-    bat = script.with_name(script.name + ".bat")
-    bat.write_text("@echo off\r\n"
-                   f'"{sys.executable}" "%~dp0{script.name}" %*\r\n',
-                   encoding="utf-8", newline="")
-    return bat
-
 with tempfile.TemporaryDirectory(prefix="swarm-deps-") as td:
     base = Path(td)
     print("[D] 真 doctor 探活：未 probe 不执行，probe 才比对")
     calls = base / "calls.txt"
     exe = base / "orca-ide"
-    exe.write_text(
-        f"#!{sys.executable}\n"
+    exe = write_fake_cli(
+        exe,
         "import os, sys\n"
         "with open(os.environ['FAKE_ORCA_CALLS'], 'a') as fh:\n"
         "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
-        "print('1.2.3')\n", encoding="utf-8")
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-    exe = _exe_wrap(exe)
+        "print('1.2.3')")
     saved_calls = os.environ.get("FAKE_ORCA_CALLS")
     os.environ["FAKE_ORCA_CALLS"] = str(calls)
     try:

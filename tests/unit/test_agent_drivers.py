@@ -21,6 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+from _fixtures import isolated_agents_config              # noqa: E402
 
 from agent_stack.agents import drivers as DRIVERS  # noqa: E402
 from agent_stack.agents.drivers import local as LOCAL  # noqa: E402
@@ -395,11 +397,14 @@ def test_external_driver_without_model_layer(tmp: Path) -> None:
     DRIVERS.build_named = lambda name, opts=None: (
         FakeDriver() if name == "cli" else None)
     try:
-        store = SessionStore(tmp / "nolayer-topics")
-        result = S.run("executor", "不靠模型层", tmp, timeout=5,
-                       session=("demo", "executor:x"), store=store)
-        check("无模型层仍可走外部驱动", result.rc == 0, str(result.error))
-        check("外部会话 id 保留", result.session_id == "ext-1")
+        # 出厂默认配置（等价于本机没有 config/agents.json）：本用例按名
+        # "cli" 打桩，不能被本机 agents.json 的 default=其他 CLI 顶掉。
+        with isolated_agents_config():
+            store = SessionStore(tmp / "nolayer-topics")
+            result = S.run("executor", "不靠模型层", tmp, timeout=5,
+                           session=("demo", "executor:x"), store=store)
+            check("无模型层仍可走外部驱动", result.rc == 0, str(result.error))
+            check("外部会话 id 保留", result.session_id == "ext-1")
     finally:
         DRIVERS.build_named = old_build
         S._get_llm = old_get

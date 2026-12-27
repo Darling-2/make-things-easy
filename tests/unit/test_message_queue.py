@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from agent_stack.contracts import MessageType                 # noqa: E402
 from agent_stack.gateways.message import queue as Q           # noqa: E402
+from agent_stack.gateways.message import hermes_compat as C  # noqa: E402
 
 _ok = 0
 _bad: list[str] = []
@@ -286,6 +287,60 @@ try:
     check("环境变量生效", Q.max_depth() == 9)
     os.environ["AGENT_STACK_MAX_DEPTH"] = "banana"
     check("非法值回落默认而不是崩", Q.max_depth(3) == 3)
+
+    # ══════════════════════════════════════════════════════════
+    print("\n[E] hermes_compat：无 Hermes 时 tell/room 的本地队列回退")
+    qroot = TMP / "compat-mq"
+    saved_q = os.environ.get("AGENT_STACK_QUEUE")
+    os.environ["AGENT_STACK_QUEUE"] = str(qroot)
+    try:
+        check("MESSAGE_TYPES 与契约枚举同口径",
+              set(C.MESSAGE_TYPES) == {t.value for t in MessageType},
+              str(C.MESSAGE_TYPES))
+        m = C.Message(sender="alice", recipient="bob", type="request",
+                      content="你好", priority="high")
+        check("Message 自动补 message_id 与 timestamp",
+              bool(m.message_id) and len(m.timestamp) >= 19,
+              f"{m.message_id}/{m.timestamp}")
+        mid = C.send_message("bob", m)
+        got = C.receive_messages("bob")
+        check("send_message 落盘且 receive_messages 读得回",
+              len(got) == 1 and got[0].sender == "alice"
+              and got[0].content == "你好" and got[0].priority == "high"
+              and got[0].message_id == mid and got[0].read is False, str(got))
+        check("落盘位置与 queue.inbox 同一份契约",
+              {x.message_id for x in Q.inbox("bob", root=qroot)} == {mid})
+        # 读面时间戳按本机时区展示（磁盘是 UTC +00:00）
+        check("时间戳转成本机时区格式",
+              len(got[0].timestamp) == 19 and "T" in got[0].timestamp
+              and "+" not in got[0].timestamp, got[0].timestamp)
+        check("mark_read 按 id 生效", C.mark_read(mid) is True
+              and C.receive_messages("bob")[0].read is True)
+        check("mark_read 未知 id 返回 False", C.mark_read("nope") is False)
+        check("mark_read 空 id 返回 False", C.mark_read("") is False)
+        C.send_message("carol", C.Message(sender="alice", recipient="carol",
+                                          content="hi"))
+        C.send_message("_broadcast", C.Message(sender="alice", recipient="*",
+                                               type="status_report",
+                                               content="[room] hi"))
+        check("list_agents 列出有队列的 agent，不含下划线目录",
+              C.list_agents() == ["bob", "carol"], str(C.list_agents()))
+        ids = C.broadcast(C.Message(sender="alice", recipient="*",
+                                    type="status_report", content="全员"))
+        check("broadcast 给每个 agent 各投一份",
+              len(ids) == 2 and all(
+                  any(x.content == "全员" for x in C.receive_messages(a))
+                  for a in ("bob", "carol")), str(ids))
+        hist = C.get_broadcast_messages()
+        check("get_broadcast_messages 读 _broadcast 历史",
+              len(hist) == 1 and hist[0].content == "[room] hi", str(hist))
+        check("queue_root 跟随 AGENT_STACK_QUEUE",
+              C.queue_root() == qroot, str(C.queue_root()))
+    finally:
+        if saved_q is None:
+            os.environ.pop("AGENT_STACK_QUEUE", None)
+        else:
+            os.environ["AGENT_STACK_QUEUE"] = saved_q
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

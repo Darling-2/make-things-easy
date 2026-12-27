@@ -80,6 +80,9 @@ def _running_children() -> int:
         return 0
 
 
+# 消息层优先用 Hermes 的 agent_communication（bridge 读的是同一份队列目录）；
+# 没装 Hermes 的机器上不再直接退出：退回仓库自己的队列数据层兼容实现
+# （agent_stack.gateways.message.hermes_compat，磁盘契约同一份）。
 try:
     from agent_communication import (
         MESSAGE_TYPES,
@@ -90,9 +93,19 @@ try:
         receive_messages,
         send_message,
     )
+    COMM_BACKEND = "hermes"
 except Exception as exc:  # noqa: BLE001
-    print(f"✗ 无法导入 agent_communication: {exc}", file=sys.stderr)
-    sys.exit(1)
+    from agent_stack.gateways.message import hermes_compat as _COMPAT
+    MESSAGE_TYPES = _COMPAT.MESSAGE_TYPES
+    Message = _COMPAT.Message
+    broadcast = _COMPAT.broadcast
+    list_agents = _COMPAT.list_agents
+    mark_read = _COMPAT.mark_read
+    receive_messages = _COMPAT.receive_messages
+    send_message = _COMPAT.send_message
+    COMM_BACKEND = f"local-queue（Hermes agent_communication 不可用：{exc}）"
+    print(f"! 未找到 Hermes agent_communication，改用本地消息队列兼容层："
+          f"{_COMPAT.queue_root()}", file=sys.stderr)
 
 
 def _knock() -> None:

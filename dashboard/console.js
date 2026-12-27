@@ -476,11 +476,21 @@ function renderHero(x) {
   const d = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}`;
   $("#hero-eyebrow").textContent = `01 · Overview / ${d} · 星期${"日一二三四五六"[now.getDay()]}`;
   let tone = "ok", icon = "check", title = tr("一切运行正常", "Everything is healthy");
+  const dg = x.dg || {}, dc = dg.counts || {};
+  const dgErr = dc.error == null ? 0 : dc.error;
+  const dgWarn = dc.warn == null ? 0 : dc.warn;
+  const dgUnk = dc.unknown == null ? 0 : dc.unknown;
+  const failedN = x.failed == null ? 0 : x.failed.length;
   if (x.eng.halted) { tone = "bad"; icon = "stop"; title = tr("推进器已急停", "Engine halted"); }
-  else if (x.failed.length) { tone = "bad"; icon = "alert"; title = tr(`有 ${x.failed.length} 个服务异常`, `${x.failed.length} services failed`); }
+  else if (failedN) { tone = "bad"; icon = "alert"; title = tr(`有 ${failedN} 个服务异常`, `${failedN} services failed`); }
+  else if (dgErr || dg.verdict === "error") { tone = "bad"; icon = "alert"; title = tr(`诊断发现 ${dgErr || "?"} 项错误`, `${dgErr || "?"} diagnostic errors`); }
   else if (x.blockedWs) { tone = "warn"; icon = "alert"; title = tr(`有 ${x.blockedWs} 条工作流阻塞`, `${x.blockedWs} workflows blocked`); }
   else if (x.nh == null) { tone = "warn"; icon = "alert"; title = tr("待人工状态读取失败", "Human-action status unavailable"); }
   else if (x.nh) { tone = "warn"; icon = "alert"; title = tr(`系统运转中，有 ${x.nh} 件事等你决定`, `${x.nh} items need you`); }
+  else if (dg.verdict === "warn" || dgWarn || dgUnk) {
+    tone = "warn"; icon = "alert";
+    title = tr(`诊断提示 ${dgWarn} 项警告、${dgUnk} 项未知`, `Diagnostics: ${dgWarn} warnings, ${dgUnk} unknown`);
+  }
   const calls = x.tk.calls == null ? tr("今日模型调用次数读不到", "Model call count unavailable today")
     : tr(`今日调用模型 ${x.tk.calls} 次${x.tk.fail ? `（失败 ${x.tk.fail} 次）` : ""}`,
       `${x.tk.calls} model calls today${x.tk.fail ? ` (${x.tk.fail} failed)` : ""}`);
@@ -494,6 +504,8 @@ function renderHero(x) {
     bp.paused ? tr(`暂停 ${bp.paused}`, `paused ${bp.paused}`) : "",
     bp.quarantined ? tr(`隔离 ${bp.quarantined}`, `quarantined ${bp.quarantined}`) : "",
     x.nh == null ? tr("待处理读不到", "human actions unknown") : tr(`待处理 ${x.nh}`, `todo ${x.nh}`),
+    dg && dg.verdict ? tr(`诊断 ${dg.verdict}（警告 ${dgWarn} · 未知 ${dgUnk} · 错误 ${dgErr}）`,
+      `diagnostics ${dg.verdict} (${dgWarn} warn · ${dgUnk} unknown · ${dgErr} error)`) : "",
   ].filter(Boolean).join(" · ");
   const sub = x.eng.halted ? tr("推进器不再推进任何主题，解除急停后才会继续。", "The engine will not advance any theme until the kill switch is cleared.")
     : `${facts}${tr("；", "; ")}${calls}${x.temp != null ? tr(`；设备 ${x.temp}°C`, `; device ${x.temp}°C`) : ""}${tr("。", ".")}`;
@@ -508,7 +520,7 @@ function renderHero(x) {
   }
 }
 
-function renderOverview(o) {
+function renderOverview(o, dg = null) {
   state.overview = o;
   const h = o.health || {}, dev = o.device || {};
   const eng = o.engine || {}, lease = eng.lease || {};
@@ -521,7 +533,9 @@ function renderOverview(o) {
   const nh = o.needs_human || {}, nhItems = nh.items || [];
   const nhUnknown = nh.count == null || !!nh.unreadable;
   const sh = o.selfheal || { healed: [], watching: [], failed_streak: 0 };
-  const failed = h.failed_units || [];
+  const failedRaw = h.failed_units;
+  // null = 问不到 systemd，不是「没有失败单元」；空列表才是真的没有。
+  const failed = failedRaw == null ? null : (failedRaw || []);
   // 磁盘口径：device 同时给了总量与可用（_device）；只有 health 的 MB 时退回单值。
   const diskFree = dev.disk_free_gb != null ? Number(dev.disk_free_gb)
     : (h.disk_free_mb != null ? Number(h.disk_free_mb) / 1024 : null);
@@ -602,13 +616,14 @@ function renderOverview(o) {
   $("#last-update").textContent = o.at ? String(o.at).slice(11, 19) : "";
   $("#live").className = "live" + (eng.halted ? " bad" : "");
   $("#live-dot").className = "dot" + (eng.halted ? " off" : "");
-  $("#live-text").textContent = eng.halted ? "已急停" : "实时";
+  $("#live-text").textContent = eng.halted ? "已急停"
+    : (o.services && o.services.available === false) ? tr("状态未知", "Unknown") : "实时";
   // 诚实雷达：在飞项目的阻塞工作流总数 + 全量相位分布（暂停/隔离是
-  // 常态但要摊出来），给 hero 的判定带证据。
+  // 常态但要摊出来），给 hero 的判定带证据。诊断 verdict 是最高优先结论。
   const blockedWs = inflight.reduce((a, x) => a + ((x.workstreams || {}).blocked || 0), 0);
   const byPhase = (o.topics || {}).by_phase || {};
   renderHero({ eng, failed, nh: nh.count, tk, open, ws, temp: h.temp_c,
-    blockedWs, byPhase });
+    blockedWs, byPhase, dg });
 
   const ev = (o.eval || {}).latest;
   const fpr = ev && ev.first_pass_rate != null ? Math.round(ev.first_pass_rate * 100) : null;
@@ -619,7 +634,7 @@ function renderOverview(o) {
       ${deviceGauges(h, dev)}
       <div class="kv"><span class="k">${esc(tr("可用内存", "Available memory"))}</span><span class="v">${fmtMB(h.mem_avail_mb)}${dev.mem_total_mb ? " / " + fmtMB(dev.mem_total_mb) : ""}</span></div>
       <div class="kv"><span class="k">${esc(tr("磁盘", "Disk"))}</span><span class="v">${esc(diskTxt)}</span></div>
-      <div class="kv"><span class="k">${esc(tr("失败单元", "Failed units"))}</span><span class="v ${failed.length ? "bad" : ""}">${failed.length ? esc(failed.join(tr("、", ", "))) : esc(tr("无", "None"))}</span></div></div>`,
+      <div class="kv"><span class="k">${esc(tr("失败单元", "Failed units"))}</span><span class="v ${failed == null ? "warn" : (failed.length ? "bad" : "")}">${failed == null ? esc(tr("未知", "unknown")) : failed.length ? esc(failed.join(tr("、", ", "))) : esc(tr("无", "None"))}</span></div></div>`,
 
     `<div class="card s4"><h3>交付质量<span class="r">${ev ? esc(ev.day) : "暂无基线"}</span></h3>
       <div class="metric"><span class="mv ${fpr == null ? "" : (fpr >= 50 ? "ok" : "warn")}">${fpr == null ? "–" : fpr}</span><span class="mu">%</span></div>
@@ -1022,7 +1037,9 @@ function renderArchitecture(rt) {
   const gate = (rt.gateways || {}).external || (rt.inputs || {}).external || {};
   const model = ((rt.gateways || {}).model || {}).today || {};
   const qs = ((rt.gateways || {}).message || {}).queues || {};
-  const qsum = Object.values(qs).reduce((a, b) => a + (typeof b === "number" ? b : 0), 0);
+  // EXT.queues() 读不到目录时返回空字典，空字典不能读成「零积压」。
+  const qsKnown = Object.keys(qs).length > 0 && !qs.error;
+  const qsum = qsKnown ? Object.values(qs).reduce((a, b) => a + (typeof b === "number" ? b : 0), 0) : null;
   const exec = rt.execution || {}, store = rt.store || {};
   const services = (rt.services || {}).items || [];
   const svcAvailable = (rt.services || {}).available === true;
@@ -1218,7 +1235,7 @@ function renderArchitecture(rt) {
   s += `<text class="edge-label" x="612" y="606">所有模型请求 / 消息 / 外部提交 / 状态写入</text>`;
   s += _aedge("M226,612 L226,628", { cls: model.calls ? "active" : "solid" });
   s += _aedge("M557,612 L557,628", { cls: qsum ? "active" : "solid" });
-  s += _aedge("M807,612 L807,628", { cls: gate.can_submit === false ? "solid" : "active" });
+  s += _aedge("M807,612 L807,628", { cls: gateKnown || gate.can_submit === false ? (gateOn ? "active" : "solid") : "solid" });
   s += _aedge("M1048,612 L1048,628", { cls: "data" });
   s += _anode(36, 628, 380, 104, {
     title: "模型网关 · 唯一出网", val: model.calls == null ? "?" : model.calls,
@@ -1231,7 +1248,7 @@ function renderArchitecture(rt) {
     tip: "所有模型请求只走本地统一出口；账本只覆盖本机可见范围，不是厂商完整账单",
   });
   s += _anode(432, 628, 250, 104, {
-    title: "agent 消息网关", val: qsum ? qsum : "0",
+    title: "agent 消息网关", val: qsum == null ? "?" : qsum,
     lines: [
       "message_queue/<recipient> 文件队列",
       "inotify → agent-bridge → 会话",
@@ -1241,7 +1258,7 @@ function renderArchitecture(rt) {
     tip: "agent_tell / agent_room / agent_inbox / agent_read / agent_status / agent_list",
   });
   s += _anode(698, 628, 218, 104, {
-    title: "外部接入 · Hermes / HTTP", val: gate.can_submit === false ? "关" : "开",
+    title: "外部接入 · Hermes / HTTP", val: gateKnown ? (gateOn ? "开" : "关") : "未知",
     lines: [
       "plugins/agent_stack · MCP 9 工具",
       "agent-gateway :9300 · A2A / HTTP",
@@ -1260,13 +1277,14 @@ function renderArchitecture(rt) {
     cls: ["dim"],
     tip: "状态写入走原子替换/锁；events 追加；读不到表示未知，不写 0",
   });
-  s += `<text x="${ARCH_W - 34}" y="${ARCH_H - 16}" text-anchor="end" class="edge-label">推进器 ${esc(eng.engine || "?")} · 租约 ${esc(((eng.lease || {}).loop) || "无人")} · 心跳 ${esc(String(hb.at || "—").slice(11, 19))} · 急停 ${eng.halted ? "是" : "否"} · ${esc(rt.at || "")}</text>`;
+  const engLabel = eng.engine ? (String(eng.why || "").includes("按出厂默认") ? `推定 ${eng.engine}` : eng.engine) : "?";
+  s += `<text x="${ARCH_W - 34}" y="${ARCH_H - 16}" text-anchor="end" class="edge-label">推进器 ${esc(engLabel)} · 租约 ${esc(((eng.lease || {}).loop) || "无人")} · 心跳 ${esc(String(hb.at || "—").slice(11, 19))} · 急停 ${eng.halted ? "是" : "否"} · ${esc(rt.at || "")}</text>`;
   s += `<text x="34" y="${ARCH_H - 16}" class="edge-label" style="fill:${quarN || failN ? "var(--bad)" : "var(--faint)"}">旁路：暂停 ${pauseN} · 判死 ${failN} · 隔离 ${quarN} · v2 遗留 ${legacyN}${quarN ? " · 隔离不占队列，人工明确重试才回到流程" : ""}</text>`;
   s += `</svg>`;
   $("#arch-svg").innerHTML = s;
 
   $("#arch-meta").innerHTML = [
-    `<span class="chip-live"><span class="dot ${eng.halted ? "off" : ""}"></span>推进器 <b>${esc(eng.engine || "?")}</b></span>`,
+    `<span class="chip-live"><span class="dot ${eng.halted ? "off" : ""}"></span>推进器 <b>${esc(engLabel)}</b></span>`,
     `<span class="chip-live">租约 <b>${esc((eng.lease || {}).loop || "无人")}</b></span>`,
     `<span class="chip-live">当前 <b>${esc(PHASE_CN[curPhase] || curPhase || "空闲")}</b></span>`,
     `<span class="chip-live" ${quarN ? `onclick="topoGo('quarantined')" title="查看隔离主题"` : ""}>隔离 <b style="${quarN ? "color:var(--bad)" : ""}">${quarN}</b></span>`,
@@ -4311,10 +4329,13 @@ async function loadPulse() {
 }
 async function loadOverview() {
   try {
-    const o = await api("/api/console/overview");
+    const [o, dg] = await Promise.all([
+      api("/api/console/overview"),
+      api("/api/console/diagnostics").catch(() => null),
+    ]);
     if (!o || o.ok === false || !o.engine || !Array.isArray(o.inflight) || !o.tokens)
       throw new Error((o && o.why) || "总览响应缺少必需字段");
-    renderOverview(o);
+    renderOverview(o, dg);
     state.overviewAt = Date.now();
   } catch (e) {
     state.overviewAt = Date.now();

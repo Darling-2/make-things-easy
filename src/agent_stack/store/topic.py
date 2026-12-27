@@ -828,12 +828,22 @@ class TopicStore:
         正是事后无法复盘的原因。
         """
         p = self.dir(name) / "events.jsonl"
+        row = {"ts": now(), **ev}
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             with open(p, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"ts": now(), **ev}, ensure_ascii=False) + "\n")
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError as exc:
             print(f"! 事件写不进 {p}（{type(exc).__name__}: {exc}）",
+                  file=sys.stderr, flush=True)
+            return
+        # F3 统一事件信封双写（store/event_envelope.py）：legacy 账本已是权威源，
+        # sidecar 只是派生投影——写不进去只留痕，绝不弄断/回滚 legacy 写入。
+        try:
+            from agent_stack.store import event_envelope as _ENV
+            _ENV.dual_write(p, row, topic=name)
+        except Exception as exc:  # noqa: swallow（F3 sidecar 是派生投影，失败不影响 legacy 账本）
+            print(f"! 事件信封写不进 {p}（{type(exc).__name__}: {exc}）",
                   file=sys.stderr, flush=True)
 
 

@@ -50,6 +50,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/quad_delegation.py` | 自适应委派经济学、动态委派协议与子契约校验（默认 solo） |
 | `flow/quad_handoff.py`、`flow/attempt_ledger.py`、`flow/attempt_strategy.py` | typed handoff 解析；attempt 账本与策略阶梯 |
 | `flow/quad_verify_view.py` | F1 从 quad_runner 拆出的验收视图子域：`_cap`/`_stage_view`/`_verify_output`/`_task_diff_text`/`_phase2_verify`（原样搬出、runner 头部 re-export，`QR._*` 引用面不变） |
+| `flow/quad_human_text.py` | F1 拆分第 2 刀：人工指令/治理硬约束的可见面与拼装（`_HUMAN_*`、`_human_key_scope`/`_human_scopes_for_surface`/`_human_text`/`_governance_text`；原样搬出、runner 头部 re-export） |
 | `flow/budget_envelope.py`、`flow/planner_evidence.py`、`flow/planner_investigation.py` | 子树预算配额/软降级；规划器确定性证据包与只读调查循环 |
 | `flow/quad_contracts.py`、`flow/quad_governance.py` | 跨分支契约协商/导出；树外 Topic Manager 干预队列 |
 | `flow/recovery_policy.py`、`flow/progress_ledger.py`、`flow/context_allocation.py` | 恢复策略、进展账本、上下文分配 |

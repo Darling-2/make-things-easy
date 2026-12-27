@@ -1,7 +1,9 @@
 # CLI 引擎适配：`config/runtime.json`
 
 > 本文只讲**本机 CLI 通路**。把角色交给 HTTP / 文件信箱看
-> [AGENT-ADAPTER.md](AGENT-ADAPTER.md)。
+> [AGENT-ADAPTER.md](AGENT-ADAPTER.md)。按 agent 的 CLI manifest
+> （本机 agents.json 驱动条目名 = `claude`/`codex`/`minimax` 等，
+> 含 `argv_template` 与 `json_output` 信封）见 AGENT-ADAPTER.md §2.1。
 
 ## 1. 出厂等价
 

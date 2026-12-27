@@ -254,18 +254,26 @@ def default_context(topic: str, *, topics: TopicStore | None = None) -> QuadCont
         raise ValueError(f"不是 Quad Unit 根 Topic：{topic}")
     from agent_stack import llm as LLM
     from agent_stack.agents import session as SESS
-    from agent_stack.ops import checker as CHECKER
+    from agent_stack.agents import shell_backend as SHELL_BACKEND
     from agent_stack.limits import load as limits_load, unit_budget
     ul = limits_load().get("unit") or {}
     if not t.budget:
         topics.set_phase(topic, t.phase, budget=unit_budget(ul))
-    try:
-        planner_model = str(LLM.pick("plan") or "")
-    except Exception:  # noqa: BLE001  # noqa: swallow（选型不可用=审查降级为非强制独立）
-        planner_model = ""
+    if SHELL_BACKEND.local_cli("planner")[0]:
+        # 壳把 planner 交给本机 CLI agent：planner 产物的模型身份取该 agent
+        # 的 family/model 标识；不再问模型网关 pick（否则会拿一个没真用的
+        # 网管模型名去算生产家族与跨家族排除）。
+        planner_model = SHELL_BACKEND.model_id("planner")
+    else:
+        try:
+            planner_model = str(LLM.pick("plan") or "")
+        except Exception:  # noqa: BLE001  # noqa: swallow（选型不可用=审查降级为非强制独立）
+            planner_model = ""
     return QuadContext(
         topics=topics, topic=topic, root_id=str(t.unit_id),
-        llm=LLM.complete_json, session=SESS.run, checker=CHECKER.judge,
+        llm=SHELL_BACKEND.llm_complete,
+        session=SESS.run,
+        checker=SHELL_BACKEND.gate_judge,
         max_check_rounds=int(ul.get("max_repair") or 3),
         max_units=_unit_budget_from(t.budget or {}, ul),
         max_depth=int(ul.get("max_depth") or 0), planner_model=planner_model,
@@ -967,7 +975,20 @@ def _primary_producer(models: list[str]) -> str:
 
 
 def _available_model_families() -> set[str]:
-    """当前可用模型家族集合（供跨家族盲审默认策略与单家族降级判定）。"""
+    """当前可用模型家族集合（供跨家族盲审默认策略与单家族降级判定）。
+
+    壳把 checker 交给本机 CLI manifest agent 时，闸门判定由该 agent 会话
+    执行（见 agents/shell_backend.py），模型网关策略表里的条目根本不参与
+    ——能判的家族只有该 agent 声明的 family，单家族降级据此生效。
+    """
+    try:
+        from agent_stack.agents import shell_backend as SB
+        ok, manifest = SB.local_cli("checker")
+        if ok:
+            fam = str(manifest.get("family") or manifest.get("name") or "").strip()
+            return {fam} if fam else set()
+    except Exception:  # noqa: BLE001  # noqa: swallow（探测失败按原策略表口径继续）
+        pass
     try:
         from agent_stack.gateways.model import policy as MP
         rows = MP.entries()

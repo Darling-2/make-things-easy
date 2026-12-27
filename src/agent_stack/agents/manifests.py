@@ -23,6 +23,11 @@ argv_template 占位变量与 ``core.execution`` 同口径：
 ``{"when": "model", "argv": [...]}`` 为条件展开。模板必须含
 ``{prompt}``/``{prompt_file}`` 之一，否则校验拒绝（fail-closed，
 不猜提示词怎么传）。
+
+``json_output``（可选）：该 CLI 以 ``--output-format json`` 吐单条结果信封时，
+声明字段路径（点号分隔）让会话层拆包——``text`` 是正文，其余可选
+``session_id`` / ``input_tokens`` / ``output_tokens`` / ``model_name`` /
+``model_provider``。解析失败不吞输出（原样当文本）。
 """
 from __future__ import annotations
 
@@ -104,6 +109,28 @@ BUILTIN: dict[str, dict] = {
         "capabilities": ["code", "write", "tools"],
         "family": "kimi", "resume": False,
     },
+    # MiniMax Code 的官方终端 CLI（npm 包 @minimax-ai/code，二进制 mcode）。
+    # 无头形态是 `mcode exec --output-format json -- <prompt>`：stdout 是单条
+    # ExecResult JSON（output/sessionId/usage/model），由 session 层按
+    # `json_output` 拆出正文与会话 id（真机验证 2026-12-27 macOS + 桌面端同账号）。
+    # 模板不带 --model：显式 model 是厂商/模型名，传错会被 CLI 拒绝；用其默认。
+    "minimax": {
+        "commands": ["mcode"],
+        "argv_template": ["mcode", "exec", "--output-format", "json",
+                          {"when": "resume",
+                           "argv": ["--session", "{resume}"]},
+                          "--", "{prompt}"],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "minimax", "resume": True,
+        "json_output": {
+            "text": "output",
+            "session_id": "sessionId",
+            "input_tokens": "usage.inputTokens",
+            "output_tokens": "usage.outputTokens",
+            "model_name": "model.modelId",
+            "model_provider": "model.providerId",
+        },
+    },
     # hermes 是原生路径（模型层/租约/profile 语义齐全），manifest 只
     # 登记身份与能力，不给 argv_template：会话层见 native=True 走
     # 原有 Hermes 形状，行为逐字节不变。
@@ -184,7 +211,8 @@ def manifest_for(name: str, opts: dict | None = None,
     opts = dict(opts or {})
     declared = {k: opts[k] for k in
                 ("argv_template", "env", "capabilities", "family",
-                 "resume", "session_id_regex", "version_cmd", "native")
+                 "resume", "session_id_regex", "version_cmd", "native",
+                 "json_output")
                 if k in opts}
     if opts.get("command"):
         declared["commands"] = [str(opts["command"])]

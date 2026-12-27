@@ -530,6 +530,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
         log_fn: Callable[[str], None] | None = None,
         sandbox: bool = False,
         agent: str = "",
+        role_prompt: bool = True,
         ) -> SessionResult:
     """起一个会话，并先拿**全局会话槽**（跨项目共享的内存/CPU 边界）。
 
@@ -576,7 +577,8 @@ def run(role: str, prompt: str, cwd: Path | str, *,
             role, prompt, cwd, timeout=timeout, difficulty=difficulty,
             session=session, store=store, inst=inst, model=model,
             toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
-            log_fn=log_fn, sandbox=sandbox, agent=agent)
+            log_fn=log_fn, sandbox=sandbox, agent=agent,
+            role_prompt=role_prompt)
     finally:
         if managed:
             try:
@@ -600,6 +602,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         fresh_note: str = "",
         log_fn: Callable[[str], None] | None = None,
         sandbox: bool = False,
+        role_prompt: bool = True,
         ) -> SessionResult:
     """起一个会话。返回 `SessionResult`。
 
@@ -658,7 +661,11 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     # 实测一次会话多出近千字节的重复身份说明。fresh/resume 的判定必须
     # 在拼接之前完成，所以这段挪到了 resume_id 计算之后。
     from agent_stack.core import capabilities as CAP
-    sysmsg = "" if resume_id else CAP.role_prompt(role, _stack_root())
+    # role_prompt=False：控制面经壳发起的纯判定/JSON 调用（shell_backend），
+    # 提示词自带全部口径，不拼角色说明书（roles/planner.md 是子规划者说明，
+    # 与 micro_plan_v2 的 schema 不一致，拼进去只会干扰）。
+    sysmsg = ("" if (resume_id or not role_prompt)
+              else CAP.role_prompt(role, _stack_root()))
     full = f"{sysmsg}\n\n---\n\n{prompt}" if sysmsg else prompt
 
     # ① 后端选择：配置把某个角色交给外部驱动时，从这里分出去。
@@ -685,6 +692,22 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         log(f"  · {role} 本机 CLI agent：{_manifest.get('name', '')}"
             f"（模板来源 {_manifest.get('template_source', '')}，"
             "模型供给归该 agent 自身，不占本机模型租约）")
+
+    # manifest 声明了 json_output 的 CLI（如 mcode exec --output-format json）：
+    # stdout 是单条 JSON 结果信封。成功时拆出正文/会话 id/用量/模型，
+    # 让下游看到的是正文（角色协议的 DONE 仍在正文末尾）而不是信封。
+    _env_meta: dict = {}
+
+    def _unwrap_cli(out_text: str, code: int) -> str:
+        nonlocal _env_meta
+        if not (_manifest_local and int(code) == 0):
+            return out_text
+        from agent_stack.core import execution as _execu
+        text, meta = _execu.unwrap_cli_output(
+            out_text, _manifest.get("json_output"))
+        if meta:
+            _env_meta = meta
+        return text
 
     # CLI agent 的 MCP 工具清单：声明了启用的 MCP server 才注入
     # （发现结果进程内缓存 5 分钟）；调用走 `agent-stack mcp call`
@@ -940,6 +963,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     try:
         log(f"  → {role} 会话启动（cwd={cwd}）")
         rc, out = _execute(_build(resume_id, model, hp), timeout, t_start, resume_id)
+        out = _unwrap_cli(out, rc)
         log(f"  ← {role} 会话结束 rc={rc} "
             f"（{round(time.time() - t_start, 1)}s，输出 {len(out or '')} 字）")
         # **负 rc + 停止旗 = 我们自己把这个会话打死的**。systemd 的
@@ -1015,6 +1039,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 rc, out = _execute(_build(resume_id, model, hp),
                                    _remaining() if deadline else timeout,
                                    t_start, resume_id)
+                out = _unwrap_cli(out, rc)
                 garbage = bool(rc == 0 and _looks_like_garbage(out))
                 log(f"  ← {role} 限流重试后结束 rc={rc} "
                     f"（{round(time.time() - t_start, 1)}s，"
@@ -1037,6 +1062,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             # 新会话仍用策略选出的模型/供应商：原来是 _build("") 把
             # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
             rc, out = _execute(_build("", model, hp), timeout, t_start, "")
+            out = _unwrap_cli(out, rc)
             resume_id = ""
             garbage = bool(rc == 0 and _looks_like_garbage(out))
             if garbage:
@@ -1101,6 +1127,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 resume_id = ""
                 rc, out = _execute(_build("", model, hp),
                                    (left if deadline else timeout), t_start, "")
+                out = _unwrap_cli(out, rc)
                 log(f"  ← {role} 换模型后结束 rc={rc} "
                     f"（{round(time.time() - t_start, 1)}s，"
                     f"输出 {len(out or '')} 字）")
@@ -1117,11 +1144,15 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 _report(model, "gateway", out[:200])
 
         sid = ""
+        if _manifest_local and _env_meta.get("session_id"):
+            # JSON 信封自带会话 id（如 mcode --output-format json 的 sessionId）：
+            # 比正则更可靠，直接作为续会话锚点。
+            sid = str(_env_meta["session_id"])
         if session or sandbox:
             deadline = time.monotonic() + 2.0 if sandbox else 0.0
             while True:
                 if _manifest_local:
-                    break  # 无 Hermes state.db：只认输出正则，不查账本
+                    break  # 无 Hermes state.db：只认信封/输出正则，不查账本
                 sid = (resume_id if sandbox and resumed and session_exists(resume_id)
                        else latest_session_id(t_start, str(cwd)))
                 if sid or time.monotonic() >= deadline:
@@ -1133,6 +1164,9 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                 from agent_stack.core import execution as _exec
                 sid = _exec.session_id_from_output(
                     out, str(_manifest.get("session_id_regex") or ""))
+            if not sid and _manifest_local and resumed:
+                # 续会话成功但信封没回 id：保留原会话 id，别把槽位清成空。
+                sid = resume_id
             if sandbox and not sid and not _manifest_local:
                 detail = (out or "").strip()[-300:]
                 error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
@@ -1148,12 +1182,23 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                                      resumed=resumed, elapsed=round(time.time() - t_start, 1),
                                      error=error)
             if sid and session:
+                _rec_model = (str(_env_meta.get("model") or "") or model
+                              if _manifest_local else model)
                 (store or SessionStore(topics_root())).record(
-                    topic_k, skey, sid, model,
+                    topic_k, skey, sid, _rec_model,
                     ((fresh_note or "handoff") if fresh
                      else ("resumed" if resumed else "new")))
 
+        if _manifest_local and _env_meta:
+            # 信封回报的真实模型名（如 minimax/MiniMax-M3.1-Flash）进转录与
+            # SessionResult.model；CLI 自带供给下这是唯一可信的模型事实源。
+            model = str(_env_meta.get("model") or "") or model
         tin, tout = usage(sid) if sid else (0, 0)
+        if _manifest_local and _env_meta:
+            if int(_env_meta.get("input_tokens") or 0) > 0:
+                tin = int(_env_meta["input_tokens"])
+            if int(_env_meta.get("output_tokens") or 0) > 0:
+                tout = int(_env_meta["output_tokens"])
         if USAGE_SINK is not None:
             try:
                 USAGE_SINK(role=role, cwd=str(cwd), tin=int(tin),

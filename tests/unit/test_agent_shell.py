@@ -470,6 +470,163 @@ def test_exec_nproc_limit() -> None:
               limits.get(resource.RLIMIT_NPROC, 0) >= 2048)
 
 
+def test_minimax_cli_envelope_and_control_plane(tmp: Path) -> None:
+    """MiniMax Code CLI（mcode）接入壳：manifest 模板、JSON 信封拆包、
+    会话 id/用量/模型回填，以及控制面 planner/checker 经壳调用。"""
+    import os
+    from agent_stack.agents import manifests as M
+    from agent_stack.agents import session as S
+    from agent_stack.agents import shell_backend as SB
+    from agent_stack.core import execution as EX
+    from agent_stack.ports.session import SessionStore
+    from agent_stack.runtime import shutdown as SHUTDOWN
+
+    mm = M.BUILTIN.get("minimax") or {}
+    check("内置 minimax 清单带 family 与 json_output",
+          mm.get("family") == "minimax" and isinstance(mm.get("json_output"), dict),
+          str(mm))
+    tmpl = mm.get("argv_template") or []
+    argv = EX.render_template(tmpl, prompt="hi")
+    check("模板默认不带 --session 且以提示词收尾",
+          "--session" not in argv and argv[-1] == "hi", str(argv))
+    argv2 = EX.render_template(tmpl, prompt="hi", resume="mvs_x")
+    check("续会话渲染 --session",
+          "--session" in argv2 and argv2[argv2.index("--session") + 1] == "mvs_x"
+          and argv2[-1] == "hi", str(argv2))
+
+    spec = mm.get("json_output") or {}
+    env = json.dumps({
+        "output": "DONE 产物", "sessionId": "mvs_1",
+        "usage": {"inputTokens": 11, "outputTokens": 7},
+        "model": {"providerId": "minimax", "modelId": "MiniMax-M3.1-Flash"},
+    })
+    text, meta = EX.unwrap_cli_output(env, spec)
+    check("信封拆出正文", text == "DONE 产物", text)
+    check("信封拆出会话/用量/模型",
+          meta == {"session_id": "mvs_1", "input_tokens": 11, "output_tokens": 7,
+                   "model": "minimax/MiniMax-M3.1-Flash"}, str(meta))
+    chatter = "warning: something\nnot json"
+    text2, meta2 = EX.unwrap_cli_output(chatter, spec)
+    check("非 JSON 输出原样透传", text2 == chatter and meta2 == {},
+          f"{text2!r} {meta2}")
+    empty = json.dumps({"output": "", "sessionId": "mvs_2"})
+    text3, meta3 = EX.unwrap_cli_output(empty, spec)
+    check("空正文不冒充成功（保留原文报错）",
+          text3 == empty and meta3 == {}, f"{text3!r} {meta3}")
+
+    # 假 mcode：按 argv 把结果包成 ExecResult JSON 信封（不碰真额度）
+    fake = tmp / "fake_mcode"
+    log = tmp / "fake_mcode_argv.jsonl"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "prompt = sys.argv[-1]\n"
+        "if 'GATE_JSON' in prompt:\n"
+        "    out = json.dumps({'verdict': 'accept', 'confidence': 0.9,"
+        " 'evidence_coverage': 0.9, 'reasons': ['ok']})\n"
+        "elif 'PLAN_JSON' in prompt:\n"
+        "    out = json.dumps({'schema': 'micro_plan_v2', 'tasks': []})\n"
+        "else:\n"
+        "    out = 'DONE 壳里干完了'\n"
+        "print(json.dumps({'output': out, 'sessionId': 'mvs_fake',"
+        " 'usage': {'inputTokens': 5, 'outputTokens': 3},"
+        " 'model': {'providerId': 'minimax', 'modelId': 'MiniMax-M3.1-Flash'}},"
+        " ensure_ascii=False))\n",
+        encoding="utf-8")
+    fake.chmod(0o755)
+    cfg = tmp / "agents-minimax.json"
+    old = _agents_cfg(cfg, {
+        "schema_version": 1, "default": "minimax", "roles": {},
+        "drivers": {"minimax": {"type": "cli", "command": str(fake),
+                                "family": "minimax", "resume": True}},
+    })
+    SHUTDOWN.clear()
+    S.set_llm(None, None)
+    saved_env = {k: os.environ.get(k) for k in
+                 ("AGENT_STACK_HOME", "AGENT_STACK_TOPICS")}
+    os.environ["AGENT_STACK_HOME"] = str(tmp / "mm-home")
+    os.environ["AGENT_STACK_TOPICS"] = str(tmp / "mm-home" / "topics")
+    try:
+        check("壳把默认角色解析为本机 CLI",
+              SB.local_cli("planner")[0] is True and SB.model_id("planner") == "minimax/cli",
+              SB.model_id("planner"))
+        store = SessionStore(tmp / "mm-topics")
+        r1 = S.run("executor", "干活", tmp, timeout=15,
+                   session=("t-mm", "executor:x"), store=store)
+        check("mcode 壳会话成功", r1.rc == 0, str(r1.error))
+        check("正文已拆包", r1.out == "DONE 壳里干完了", r1.out)
+        check("会话 id 来自信封", r1.session_id == "mvs_fake", r1.session_id)
+        check("模型来自信封", r1.model == "minimax/MiniMax-M3.1-Flash", r1.model)
+        check("用量来自信封", (r1.input_tokens, r1.output_tokens) == (5, 3),
+              f"{r1.input_tokens}/{r1.output_tokens}")
+        calls = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        check("首次会话不带 --session", "--session" not in calls[0], str(calls[0]))
+        S.run("executor", "继续", tmp, timeout=15,
+              session=("t-mm", "executor:x"), store=store)
+        calls = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        check("第二轮用信封会话 id 续会话",
+              "--session" in calls[-1] and calls[-1][calls[-1].index("--session") + 1] == "mvs_fake",
+              str(calls[-1]))
+
+        plan = SB.llm_complete("PLAN_JSON 请给计划", agent="planner", timeout=15)
+        check("壳 planner 返回 JSON", plan.get("schema") == "micro_plan_v2", str(plan))
+        verdict = SB.gate_judge("GATE_JSON 请判定", gate="execute",
+                                producer_model="minimax/cli", timeout=15)
+        check("壳 checker 判定 accept 且不是 infra",
+              verdict.get("verdict") == "accept" and not verdict.get("infra"),
+              str({k: verdict.get(k) for k in ("verdict", "infra", "reasons")}))
+        check("壳 checker 记账模型身份与路由",
+              verdict.get("auditor_model") == "minimax/MiniMax-M3.1-Flash"
+              and verdict.get("auditor_route") == "shell-cli",
+              str({k: verdict.get(k) for k in ("auditor_model", "auditor_route")}))
+        check("同家族不伪装跨家族", verdict.get("cross_family") is False,
+              str(verdict.get("cross_family")))
+        from unittest.mock import patch as _patch
+        check("CLI 超时下限兜底模型网关口径", SB._cli_timeout(150) >= 420,
+              str(SB._cli_timeout(150)))
+        with _patch.dict(os.environ, {"AGENT_STACK_SHELL_CLI_TIMEOUT": "30"}):
+            check("CLI 超时下限可由 env 覆盖", SB._cli_timeout(150) == 150,
+                  str(SB._cli_timeout(150)))
+    finally:
+        _restore(old)
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+        S.set_llm(None, None)
+        SHUTDOWN.clear()
+
+
+def test_shell_backend_falls_back_when_not_local_cli(tmp: Path) -> None:
+    """未配置本机 CLI manifest 时，控制面两类调用原样转回网关函数。"""
+    from agent_stack.agents import shell_backend as SB
+    from agent_stack.gateways import model as LLM
+    from agent_stack.ops import checker as GATE
+
+    cfg = tmp / "agents-plain.json"
+    old = _agents_cfg(cfg, {"schema_version": 1, "default": "cli",
+                            "roles": {}, "drivers": {}})
+    calls: list[tuple] = []
+    old_judge, old_llm = GATE.judge, LLM.complete_json
+    GATE.judge = lambda material, **kw: calls.append(("judge", material, kw)) or {
+        "verdict": "accept", "delegated": True}
+    LLM.complete_json = lambda prompt, **kw: calls.append(("llm", prompt, kw)) or {
+        "ok": True, "delegated": True}
+    try:
+        check("默认 cli 不算本机 CLI manifest", SB.local_cli("planner")[0] is False)
+        out = SB.gate_judge("材料", gate="plan", producer_model="x")
+        check("闸门回退原 judge",
+              out.get("delegated") is True and calls[-1][0] == "judge", str(calls))
+        res = SB.llm_complete("问题", agent="planner", kind="plan", timeout=30)
+        check("规划回退模型网关",
+              res.get("delegated") is True and calls[-1][0] == "llm", str(calls))
+    finally:
+        GATE.judge, LLM.complete_json = old_judge, old_llm
+        _restore(old)
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -484,6 +641,8 @@ def main() -> int:
             test_windows_command_guard()
             test_api_agent_run_command_sandboxed(tmp)
             test_session_uses_api_shell(tmp)
+            test_minimax_cli_envelope_and_control_plane(tmp)
+            test_shell_backend_falls_back_when_not_local_cli(tmp)
             test_exec_nproc_limit()
         print("全部通过")
         return 0

@@ -159,8 +159,17 @@ def main() -> int:
               and led["partial"] is False, str(led))
 
         # ── snapshot 错配 warnings + 只读 ──
-        before = sorted(p.relative_to(tmp).as_posix()
-                        for p in tmp.rglob("*"))
+        # 只读断言忽略 store 的坏账隔离副本 `*.corrupt-<秒级时间戳>-<hash>`：
+        # 它是 TopicStore 读坏 meta.json 时的 fail-closed 留证（见
+        # store/topic.py::_quarantine_copy），文件名带秒级时间戳——同一秒内
+        # 重复读命中已存在副本不新增，跨秒再读会多一份。ledger_isolation 与
+        # snapshot 相隔是否跨秒是随机的（曾致本断言间歇红），过滤它才只测
+        # doctor 自己是否落新文件。
+        def _tree():
+            return sorted(p.relative_to(tmp).as_posix()
+                          for p in tmp.rglob("*")
+                          if not p.name.startswith("meta.json.corrupt-"))
+        before = _tree()
         snap = SD.snapshot(
             store=store, config_dir=cfg_dir,
             env={"AGENT_STACK_A2A_DELEGATE": "on",
@@ -175,8 +184,7 @@ def main() -> int:
         check("AST 半键警告", "ast_fallback_half_key" in codes)
         check("隔离清单非空警告",
               "ledger_isolation_nonempty" in codes)
-        after = sorted(p.relative_to(tmp).as_posix()
-                       for p in tmp.rglob("*"))
+        after = _tree()
         check("只读不落新文件", before == after)
         text = SD.render_text(snap)
         check("文本渲染含四面", all(k in text for k in

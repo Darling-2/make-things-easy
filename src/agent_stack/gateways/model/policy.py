@@ -358,6 +358,25 @@ def _supply_external() -> bool:
         return False
 
 
+def _fast_429() -> bool:
+    """多路并发池开启时，把临时 429 当"几秒恢复"处理（短软冷却）。
+
+    高频 agent 调用经常一秒撞 429、三秒就恢复；旧口径一次没给精确等待的
+    429 就冻 15~45s，等于主动把可用供应踢出并发池。开启 supply_pool 后
+    改为 3~8s 短冷却并随连续 429 缓慢升级，精确 `cool=N` / Retry-After
+    仍优先。只读配置，不 import agents（分层锁）。
+    """
+    env = os.environ.get("AGENT_STACK_FAST_429", "").strip().lower()
+    if env:
+        return env not in ("0", "false", "no", "off")
+    try:
+        from agent_stack.runtime.paths import config_file
+        d = json.loads(config_file("agents.json").read_text(encoding="utf-8"))
+        return bool(((d or {}).get("supply_pool") or {}).get("enabled"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到配置 = 旧行为）
+        return False
+
+
 def is_role_routed(model: str) -> bool:
     """是不是外部网关的跨模型路由伪模型（`auto:*` / 排序表 `role_routed`）。
 
@@ -1522,6 +1541,9 @@ def acquire(agent: str = "", exclude_family: str = "",
             return got
         # 2) 只是冷却中 → 等它，别切
         _aw = _affinity_wait()
+        if _fast_429():
+            # 并发池模式：亲和只是偏好，绝不为了等一路供应空转 45s
+            _aw = min(_aw, 8)
         if 0 < wait <= _aw:
             time.sleep(min(wait + 1, _aw + 1))
             got, _ = _try_affinity(agent, affinity, cap, exclude_family,
@@ -1732,17 +1754,30 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                     # 精确优先、不抖，不能被自适应间距覆盖。
                     w = cool
                 else:
-                    try:
-                        from agent_stack.gateways.model import supply as _SUP
-                        sp = float(_SUP.spacing_s(model) or 0)
-                    except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
-                        sp = 0.0
-                    w = int(max(15, min(120, sp * 1.25))) if sp else 45
-                    # jitter ±20%（业界标配：指数退避+jitter，Portkey/AI Advances
-                    # 2026）：多 topic 撞同一上游时若冷却宽度全等，会同一秒一起
-                    # 到期重试——惊群把刚恢复的上游再打挂。
-                    if _jitter_on():
-                        w = int(w * (0.8 + random.random() * 0.4))
+                    rn_now = int(rec.get("rate_fails") or 0) + 1
+                    if _fast_429():
+                        # 并发池：短暂 429 只软等 3~8s，连续撞墙才缓慢升级
+                        try:
+                            from agent_stack.gateways.model import supply as _SUP
+                            sp = float(_SUP.spacing_s(model) or 0)
+                        except Exception:  # noqa: swallow
+                            sp = 0.0
+                        base = max(3.0, min(8.0, (sp or 4.0) * 0.6))
+                        w = int(min(45, base * (1.6 ** max(0, rn_now - 1))))
+                        if _jitter_on():
+                            w = max(2, int(w * (0.8 + random.random() * 0.4)))
+                    else:
+                        try:
+                            from agent_stack.gateways.model import supply as _SUP
+                            sp = float(_SUP.spacing_s(model) or 0)
+                        except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
+                            sp = 0.0
+                        w = int(max(15, min(120, sp * 1.25))) if sp else 45
+                        # jitter ±20%（业界标配：指数退避+jitter，Portkey/AI Advances
+                        # 2026）：多 topic 撞同一上游时若冷却宽度全等，会同一秒一起
+                        # 到期重试——惊群把刚恢复的上游再打挂。
+                        if _jitter_on():
+                            w = int(w * (0.8 + random.random() * 0.4))
                 rn = int(rec.get("rate_fails") or 0) + 1
                 # RPD 感知（2026-11-12）：rateplan 声明了 rpd 的家（OpenRouter
                 # 免费层 50/天、Groq 1000/天），分钟级 429 冷却只会反复撞墙
@@ -1752,7 +1787,7 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
                 try:
                     from . import rateplan as _RP
                     _rc = _RP.rpd_cooldown_seconds(model, provider or "gateway")
-                    if _rc and rn >= 3:
+                    if _rc and rn >= (6 if _fast_429() else 3):
                         w = max(w, min(_rc, 86400))
                 except Exception:  # noqa: BLE001  # noqa: swallow（计划层读不到：按原宽度冷却）
                     pass

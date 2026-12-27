@@ -50,7 +50,7 @@ check("llm/ 只剩 __init__.py（壳）", py == ["__init__.py"], str(py))
 check("实现只有一份，在 gateways/model/",
       sorted(p.stem for p in (SRC / "gateways" / "model").glob("*.py")
              if p.stem != "__init__")
-      == sorted([*SUBS, "attempts", "external_gateway", "resilience"]),
+      == sorted([*SUBS, "attempts", "external_gateway", "prior", "resilience"]),
       str(sorted(p.name for p in (SRC / "gateways" / "model").glob("*.py"))))
 
 # ══════════════════════════════════════════════════════════

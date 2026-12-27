@@ -63,6 +63,7 @@ from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
 from agent_stack.agents.drivers.transport import (
     TRANSIENT_STATUS, auth_headers, openai_content, post_json)
 from agent_stack.core import token_budget as _TB
+from agent_stack.gateways.model import resilience as _RES
 from agent_stack.core.jsonx import extract_json
 from agent_stack.runtime import shutdown as SHUTDOWN
 
@@ -221,7 +222,8 @@ _BUILTIN_TOOL_SCHEMAS = {
 # 重新协商一次的代价是一次 400，不值得落盘引入陈旧状态。
 _NEGOTIATED: dict[tuple[str, str], frozenset] = {}
 _NEGOTIATED_LOCK = threading.Lock()
-_NEGOTIABLE_DROPS = ("temperature", "tools", "response_format")
+_NEGOTIABLE_DROPS = ("temperature", "tools", "response_format",
+                     "stream_options", "stream")
 
 
 def _detect_adjustments(body: dict, error_text: str) -> set:
@@ -362,7 +364,28 @@ class ApiAgent:
                     f"api 驱动 {name!r} 的 provider 不可用：{exc}") from exc
         self.endpoint = str(opts.get("endpoint")
                             or defaults.get("endpoint") or "").strip()
+        # 动态备用端点链（对标 LiteLLM fallback / New API 渠道下探）：
+        # 同一逻辑模型的多个接入点按序排列，主端点熔断或耗尽后首字节前切下一个。
+        # 缺省只有一个端点时完全不改变现有行为。
+        raw_fb = opts.get("fallback_endpoints") or opts.get("supply_fallbacks")
+        self.fallback_endpoints: list[str] = (
+            [str(x).strip() for x in raw_fb
+             if isinstance(x, str) and str(x).strip()]
+            if isinstance(raw_fb, list) else [])
+        self.endpoint_chain: list[str] = list(dict.fromkeys(
+            [e for e in [self.endpoint, *self.fallback_endpoints] if e]))
+        self._supply_pool = None
+        if len(self.endpoint_chain) > 1:
+            # 所有端点同时参与加权抽样（没有主备），429/忙只短暂降权
+            self._supply_pool = _RES.ConcurrentPool([
+                _RES.Supply(name=e, kind="api", weight=1.0, max_inflight=4)
+                for e in self.endpoint_chain])
         self.mode = str(opts.get("mode") or "openai").strip().lower()
+        # 流式默认开（OpenAI 兼容路径）：事件级判活才能提前发现静默挂死，
+        # 思考/推理增量会被识别为活动而不误杀。网关不支持会在 400 协商里
+        # 自动摘除 stream/stream_options 退回非流式。
+        self.stream = (opts.get("stream", True) is not False
+                       and os.environ.get("AGENT_STACK_API_STREAM", "1") != "0")
         self.model = str(opts.get("model") or "")
         self.default_model = self.model
         self.api_key_env = str(opts.get("api_key_env")
@@ -455,9 +478,9 @@ class ApiAgent:
         except Exception:  # noqa: BLE001  # noqa: swallow（密钥源不可用=未配置，不加鉴权头）
             return ""
 
-    def _anthropic_endpoint(self) -> str:
+    def _anthropic_endpoint(self, endpoint: str = "") -> str:
         """Anthropic Messages 端点：以 `/messages` 结尾；基址/`chat/completions` 自动改写。"""
-        ep = str(self.endpoint or "").rstrip("/")
+        ep = str(endpoint or self.endpoint or "").rstrip("/")
         if ep.endswith("/messages"):
             return ep
         parts = ep.split("/")
@@ -609,7 +632,10 @@ class ApiAgent:
         if self.mode == "anthropic":
             return self._anthropic_body(req, messages, max_tokens, tool_schemas)
         if self.mode == "openai":
-            body = {"model": model, "messages": messages, "stream": False}
+            body = {"model": model, "messages": messages,
+                    "stream": bool(self.stream)}
+            if self.stream:
+                body["stream_options"] = {"include_usage": True}
             if self.temperature is not None:
                 body["temperature"] = self.temperature
             tokens = self.max_tokens if max_tokens is None else max_tokens
@@ -629,7 +655,8 @@ class ApiAgent:
     def _post(self, req: RunRequest, messages: list[dict],
               tool_schemas: list[dict] | None, *,
               timeout: int,
-              max_tokens: int | None = None) -> tuple[int, dict | None, str]:
+              max_tokens: int | None = None,
+              endpoint: str = "") -> tuple[int, dict | None, str]:
         """一次 POST + 至多一次参数协商重试（仅 OpenAI 模式 400）。
 
         协商重试成功才把结论写进缓存；重试仍失败则返回重试的
@@ -647,8 +674,9 @@ class ApiAgent:
                 body = masker.mask_obj(body)
         except Exception as exc:  # noqa: BLE001（脱敏失败直接拦请求）
             return 0, None, f"OUTBOUND_MASK_FAILED: {type(exc).__name__}: {exc}"
-        url = (self._anthropic_endpoint() if self.mode == "anthropic"
-               else self.endpoint)
+        ep = str(endpoint or self.endpoint or "").strip()
+        url = (self._anthropic_endpoint(ep) if self.mode == "anthropic"
+               else ep)
         if self.mode == "anthropic":
             headers = {"Content-Type": "application/json",
                        "Accept": "application/json",
@@ -681,7 +709,7 @@ class ApiAgent:
             return status2, data2, error2
         model = req.model or self.model
         with _NEGOTIATED_LOCK:
-            key = (self.endpoint, model)
+            key = (ep, model)
             _NEGOTIATED[key] = frozenset(
                 set(_NEGOTIATED.get(key, frozenset())) | adjustments)
         return status2, data2, error2
@@ -1101,6 +1129,8 @@ class ApiAgent:
         total_in = total_out = 0
         sid = ""
         last = ""
+        supply_chain: list[dict] = []
+        session_key = f"{req.topic or ''}|{req.key or ''}|{req.role}"
         steps = self.max_steps if tools else 1
         for step in range(1, steps + 1):
             if SHUTDOWN.requested():
@@ -1120,6 +1150,8 @@ class ApiAgent:
             status = 0
             cur_tokens = self.max_tokens
             compressed_retry = False
+            endpoint = self.endpoint
+            tried: set[str] = set()
             for _try in range(3):
                 limit = self._call_timeout(deadline)
                 if not limit:
@@ -1132,11 +1164,19 @@ class ApiAgent:
                         meta=_with_compress(
                             {"protocol": PROTOCOL,
                              "backend": "api-default-agent",
-                             "tools": self.tools, "steps": step},
-                            compressor))
+                             "tools": self.tools, "steps": step}, compressor))
+                if self._supply_pool is not None and endpoint not in tried:
+                    alloc = self._supply_pool.allocate(
+                        key=session_key, exclude=tried)
+                    if alloc.supply is not None:
+                        endpoint = alloc.supply.name
+                        if alloc.panic:
+                            supply_chain.append({"endpoint": endpoint,
+                                                 "panic": True})
+                tried.add(endpoint)
                 status, data, error = self._post(
                     req, messages, tool_schemas, timeout=limit,
-                    max_tokens=cur_tokens)
+                    max_tokens=cur_tokens, endpoint=endpoint)
                 if (data is None and compressor is not None
                         and not compressed_retry
                         and SC.is_context_overflow(status, error)):
@@ -1150,7 +1190,31 @@ class ApiAgent:
                         if limit2:
                             status, data, error = self._post(
                                 req, messages, tool_schemas, timeout=limit2,
-                                max_tokens=cur_tokens)
+                                max_tokens=cur_tokens, endpoint=endpoint)
+                if data is None:
+                    ev = _supply_failure(error, status)
+                    if self._supply_pool is not None:
+                        # 单一决策点：真实响应先落供应池记账（软降权），再按
+                        # decide 决定「换健康端点（等待 0）」还是「原地退避重试」。
+                        self._supply_pool.on_result(
+                            endpoint, False, kind=ev.kind,
+                            retry_after_s=ev.retry_after_s)
+                        nxt = self._supply_pool.allocate(
+                            key=session_key, exclude=tried)
+                        has_alt = bool(nxt.supply
+                                       and nxt.supply.name != endpoint)
+                        dec = _RES.decide(
+                            ev, mode=_RES.MODE_DIRECT, attempt=_try,
+                            budget_s=max(0.0, deadline - time.time()),
+                            has_alternatives=has_alt)
+                        supply_chain.append({
+                            "endpoint": endpoint, "status": status,
+                            "kind": ev.kind, "action": dec.kind,
+                            "weight_after": self._supply_pool.states[endpoint].weight,
+                            "wait_s": round(dec.wait_s, 2)})
+                        if dec.should_switch and has_alt and _try < 2:
+                            endpoint = nxt.supply.name
+                            continue
                 if data is None and _try < 2 \
                         and deadline - time.time() > 3 and (
                             status in TRANSIENT_STATUS
@@ -1164,8 +1228,12 @@ class ApiAgent:
                             cur_tokens = nxt
                             continue
                     elif status in TRANSIENT_STATUS:
-                        time.sleep(min(1.5 * (_try + 1),
-                                       (deadline - time.time()) / 4))
+                        wait = _RES.backoff_s(
+                            _try, retry_after_s=float(ev.retry_after_s or 0),
+                            base_s=1.5, cap_s=8.0,
+                            jitter=os.environ.get(
+                                "AGENT_STACK_API_SUPPLY_JITTER", "1") != "0")
+                        time.sleep(min(wait, (deadline - time.time()) / 4))
                         continue
                 if data is None:
                     return RunResult(
@@ -1177,7 +1245,11 @@ class ApiAgent:
                             {"protocol": PROTOCOL,
                              "backend": "api-default-agent",
                              "tools": self.tools, "steps": step,
-                             "http_status": status}, compressor))
+                             "http_status": status,
+                             **_supply_meta(supply_chain)}, compressor))
+                if self._supply_pool is not None:
+                    self._supply_pool.on_result(endpoint, True)
+                    supply_chain.append({"endpoint": endpoint, "ok": True})
                 (content, tin, tout, call_sid, parse_error,
                  tool_calls) = self._parse(data)
                 total_in += tin
@@ -1275,7 +1347,8 @@ class ApiAgent:
                 meta=_with_compress(
                     {**self._meta(step),
                      "negotiated_params": sorted(self._negotiated(
-                         req.model or self.model))}, compressor))
+                         req.model or self.model)),
+                     **_supply_meta(supply_chain)}, compressor))
         return RunResult(
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,
@@ -1297,6 +1370,17 @@ def _with_compress(meta: dict, compressor) -> dict:
     if compressor is not None:
         meta["session_compress"] = compressor.stats()
     return meta
+
+
+def _supply_failure(error: str, status: int):
+    """复用唯一的失败证据分类器（不新增第二套正则）。"""
+    from agent_stack.gateways.model import failure as _F
+    return _F.classify(str(error or ""), status=int(status or 0))
+
+
+def _supply_meta(chain: list[dict]) -> dict:
+    """逐跳供给决策记录（对标 New API 请求策略决策记录）；无备选链时为空。"""
+    return {"supply_chain": list(chain)} if chain else {}
 
 
 __all__ = ["ApiAgent", "PROTOCOL"]

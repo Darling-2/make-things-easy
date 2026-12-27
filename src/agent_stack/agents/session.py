@@ -94,6 +94,10 @@ class SessionResult:
     stopped: bool = False
     #: API/资源闸暂缓：会话没起，不是停止，也不是产物失败。
     deferred: bool = False
+    #: 多路并发供应：最终承接本轮的供应名；`supply_tried` 是按序尝试过的
+    #: 供应链（含失败后当轮自动改派），让调用方/转录看见"换了哪几路"。
+    supply: str = ""
+    supply_tried: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -299,6 +303,7 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     input_hits = _input_prescreen(prompt, log) if "input" in modes else []
     try:
         res = driver.run(req)
+        _report_supply_outcome(shell_meta, res.rc == 0, str(res.error or ""))
     except Exception as exc:  # noqa: BLE001
         elapsed = round(time.time() - started, 1)
         error = f"驱动 {driver.name} 执行失败：{type(exc).__name__}: {exc}"
@@ -441,6 +446,21 @@ def _failure_mod():
     return _F
 
 
+def _report_supply_outcome(shell_meta: dict, ok: bool, text: str) -> None:
+    """把一次真实会话结果回写给多路并发供应池（软升降权）。"""
+    try:
+        from agent_stack.agents import supply_pool as _SP
+        info = (shell_meta or {}).get("supply_pool") or {}
+        name = str(info.get("chosen") or "")
+        if not name or not _SP.enabled():
+            return
+        ev = None if ok else _failure_mod().classify(text or "")
+        _SP.report(name, ok, kind=(ev.kind if ev is not None else ""),
+                   retry_after_s=(ev.retry_after_s if ev is not None else 0.0))
+    except Exception:  # noqa: BLE001  # noqa: swallow（记账失败不挡会话主路径）
+        pass
+
+
 def _soft_affinity() -> bool:
     """会话占不占模型锁。
 
@@ -558,6 +578,26 @@ def run(role: str, prompt: str, cwd: Path | str, *,
             _get_llm()
         except Exception as exc:  # noqa: BLE001（模型层没装好=会话失败）
             return SessionResult(rc=1, error=f"模型层不可用：{exc}")
+    # 多路并发供应：先做一次无副作用的准入预检（供应商并发/节奏/设备），
+    # 池已满就立刻暂缓，不占会话槽、不等待、更不额外开一路 agent。
+    pool_on = False
+    supply_key = f"{session[0]}:{session[1]}" if session else ""
+    if not agent:
+        try:
+            from agent_stack.agents import supply_pool as _SP
+            pool_on = _SP.enabled()
+            if pool_on:
+                _pre = _SP.pick(role=role, session=supply_key)
+                if _pre.supply is None and _pre.reason in (
+                        "saturated", "paced", "device_busy"):
+                    wait_note = (f"，等 {_pre.wait_s:g}s"
+                                 if _pre.wait_s > 0 else "")
+                    return SessionResult(
+                        rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                        error=(f"供应池暂缓（{_pre.reason}{wait_note}）："
+                               "不超发并发/节奏"))
+        except Exception:  # noqa: BLE001  # noqa: swallow（读不到池配置=退回旧路径）
+            pool_on = False
     managed = False
     try:
         held = CAP.acquire_session_slot()
@@ -573,7 +613,76 @@ def run(role: str, prompt: str, cwd: Path | str, *,
         return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
                              error="停止中：未取得会话槽")
     try:
-        return _run_inner(
+        # 多路并发供应：当轮失败（429/忙/静默/硬失败/垃圾回答）时**不把失败
+        # 交回上层等下一轮**，而是在剩余预算内立刻改派给池中另一路，最多 3 路；
+        # 原路已由供应池软降权，稍后自动回轮转。启动前用 reserve() 原子占一个
+        # 供应商在途位（受自适应并发/供应商节奏/设备容量约束），结束即释放；
+        # 池满则暂缓（deferred）交回调度，不超发。未点名 agent + 开启池才生效。
+        if not pool_on:
+            return _run_inner(
+                role, prompt, cwd, timeout=timeout, difficulty=difficulty,
+                session=session, store=store, inst=inst, model=model,
+                toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
+                log_fn=log_fn, sandbox=sandbox, agent=agent,
+                role_prompt=role_prompt)
+
+        from dataclasses import replace as _dc_replace
+        from agent_stack.agents import supply_pool as _SP
+        started = time.time()
+        tried: list[str] = []
+        log = log_fn or _log
+        res: SessionResult | None = None
+
+        def _remaining() -> int:
+            if not timeout or timeout <= 0:
+                return 0
+            return max(1, int(timeout - (time.time() - started)))
+
+        for _attempt in range(3):
+            if tried and timeout and timeout > 0 and _remaining() < 30:
+                break
+            alloc = _SP.reserve(role=role, session=supply_key,
+                                exclude=set(tried))
+            chosen = str(alloc.supply.name) if alloc.supply is not None else ""
+            if not chosen:
+                if not tried and alloc.reason in (
+                        "saturated", "paced", "device_busy"):
+                    return SessionResult(
+                        rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                        error=f"供应池暂缓（{alloc.reason}）：不超发并发/节奏")
+                break
+            tried.append(chosen)
+            left = timeout if len(tried) == 1 else _remaining()
+            try:
+                res = _run_inner(
+                    role, prompt, cwd, timeout=left, difficulty=difficulty,
+                    session=session, store=store, inst=inst, model=model,
+                    toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
+                    log_fn=log_fn, sandbox=sandbox, agent=chosen,
+                    role_prompt=role_prompt)
+            finally:
+                _SP.release(chosen)
+            ev = None
+            if not res.ok and not res.stopped and not res.deferred:
+                ev = _failure_mod().classify(
+                    f"{res.error or ''}\n{(res.out or '')[:800]}")
+            _SP.report(chosen, res.ok,
+                       kind=(ev.kind if ev is not None else ""),
+                       retry_after_s=(ev.retry_after_s if ev is not None else 0.0))
+            res = _dc_replace(res, supply=chosen, supply_tried=tuple(tried))
+            if res.ok:
+                if supply_key:
+                    _SP.pin(role, supply_key, chosen)
+                break
+            if res.stopped or res.deferred:
+                break
+            if ev is None or ev.kind not in _failure_mod().SUPPLY_KINDS:
+                break
+            if len(tried) >= 3 or len(tried) >= max(1, len(_SP.build_pool().supplies)):
+                break
+            log(f"  ↻ 供应 {chosen} 本轮失败（{ev.kind}），剩余预算内改派下一路"
+                f"（已试 {len(tried)} 路）")
+        return res if res is not None else _run_inner(
             role, prompt, cwd, timeout=timeout, difficulty=difficulty,
             session=session, store=store, inst=inst, model=model,
             toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
@@ -897,13 +1006,26 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             # 白名单里多两个名字不改变任何行为。
             "AGENT_STACK_TOOL_APPROVAL",
             "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
-            "AGENT_STACK_SESSION_KEY",
+            "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
             *provider_env,
         }
         runner_env = {k: v for k, v in env.items() if k in allowed}
         runner_env[SANDBOX.SANDBOXED_ENV] = "1"
         runner_env["AGENT_STACK_SANDBOX_POLICY"] = "quad-v1"
         runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # 并发供应池开启时给生产执行器装事件级空闲看门狗：思考/心跳有字节就
+    # 续命，真挂死早停（rc=124 + STALL），让这一轮迅速分给另一路供应。
+    # 注入的测试 runner 不读这个环境变量，行为不变。
+    try:
+        from agent_stack.agents import supply_pool as _SP
+        _stall = _SP.stall_s()
+        if _stall > 0 and "AGENT_STACK_SESSION_STALL_S" not in env:
+            env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
+            if not sandbox:
+                runner_env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到旋钮 = 看门狗关，退回总超时）
+        pass
 
     runner = _get_runner()
     llm, _ = (None, None) if _manifest_local else _get_llm()
@@ -1022,17 +1144,35 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             nonlocal rc, out, garbage, t_start
             if not can_failover:
                 return
+            if magpie_on:
+                # 单一决策者：外部供给已按真实响应做过 429 退避 / group patience
+                # / 账号轮换，再把最终报错本地睡一次并重跑整轮会话，只会叠加
+                # 等待并打碎会话亲和。此时直接交给下面的 failure_verdict。
+                return
+            try:
+                from agent_stack.agents import supply_pool as _SP
+                if _SP.enabled():
+                    # 多路并发模式：429 几秒就恢复，不原地睡 15s 重打同一家；
+                    # 立刻把这一轮分给池中另一路，原路短软降权后自动回轮转。
+                    return
+            except Exception:  # noqa: BLE001  # noqa: swallow（读不到开关 = 沿用旧重试）
+                pass
             ev0 = (_FAIL.classify(out)
                    if rc != 0 and _looks_like_upstream(out) else None)
             waits = 0
             while (ev0 is not None and ev0.kind == _FAIL.RATE_LIMITED
                    and waits < _rate_retries()):
+                from agent_stack.gateways.model import resilience as _RES
+                dec = _RES.decide(
+                    ev0, mode=_RES.MODE_DIRECT, attempt=waits,
+                    budget_s=float(_remaining()))
                 wait_s = _rate_wait_s(ev0)
-                if deadline and _remaining() < int(wait_s) + 60:
+                if not dec.should_retry or (
+                        deadline and _remaining() < int(wait_s) + 60):
                     break
                 waits += 1
                 log(f"  ⏳ 上游限流（{model}）：等 {wait_s:g}s 后用同一模型重试"
-                    f"（{waits}/{_rate_retries()}），不切换供应商")
+                    f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")
                 if wait_s > 0:
                     time.sleep(wait_s)
                 t_start = time.time()
@@ -1226,6 +1366,9 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             guard_meta["supply"] = "magpie"
             if magpie_sid:
                 guard_meta["magpie_session"] = magpie_sid
+        _report_supply_outcome(
+            shell_meta, int(rc) == 0 and not garbage,
+            "" if int(rc) == 0 else str(out or ""))
         _transcribe(
             root=(getattr(store, "root", None) or topics_root()),
             role=role, driver="cli", topic=topic_k, key=skey,

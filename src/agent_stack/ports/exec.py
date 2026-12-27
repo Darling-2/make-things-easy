@@ -135,6 +135,12 @@ class ExecResult(NamedTuple):
     truncated: bool = False
     #: 限额打折等执行环境警告（rlimit 钳制/不可用），不静默
     warnings: tuple[str, ...] = ()
+    #: 字节级活跃度证据（思考/心跳/挂死的区分依据；无采样时为 None/0）
+    activity_bytes: int = 0
+    activity_chunks: int = 0
+    activity_quiet_s: float | None = None
+    #: 事件级空闲看门狗提前中止的原因（空串 = 不是早停）
+    stall_reason: str = ""
 
     # ── 兼容 subprocess.CompletedProcess ──
     @property
@@ -225,10 +231,13 @@ class _StreamSink:
     """
 
     def __init__(self) -> None:
+        from agent_stack.ports import liveness as _LIVE
         self._buf = bytearray()
         self.truncated = False
+        self.monitor = _LIVE.ActivityMonitor()
 
     def feed(self, chunk: bytes) -> None:
+        self.monitor.feed(chunk)
         room = MAX_OUTPUT_BYTES - len(self._buf)
         if room <= 0:
             self.truncated = True
@@ -296,14 +305,31 @@ class SubprocessExec:
 
     def run(self, cmd, *, cwd=None, timeout=None, env=None,
             stdin: str | None = None, input: str | None = None,
-            shell: bool = False, **_compat) -> ExecResult:
+            shell: bool = False, stall_s: float | None = None,
+            reasoning_floor_s: float | None = None,
+            **_compat) -> ExecResult:
         """跑一条命令。
 
         `**_compat` 吞掉 `capture_output / text / check / encoding / errors`
         这些 subprocess 专有参数——它们在这里没有意义（我们**总是**捕获输出、
         总是 text、命令失败不抛异常），但接受它们让迁移可以只改函数名。
         唯一例外：timeout<=0 是配置错误，抛 ValueError。
+
+        `stall_s` 是**事件级空闲看门狗**（0/None = 关，保持原行为）：
+        stdout/stderr 任一字节到达都重置空闲计时；若已见到推理信号则自动
+        放宽到 `reasoning_floor_s`（默认 240s）。挂死时整组早停并如实标
+        `stall_reason`，让上层把这一轮迅速交给另一路供应，而不是干等总超时。
         """
+        from agent_stack.ports import liveness as _LIVE
+        if stall_s is None:
+            try:
+                stall_s = float(os.environ.get(
+                    "AGENT_STACK_SESSION_STALL_S", "0") or 0)
+            except ValueError:
+                stall_s = 0.0
+        stall_s = max(0.0, float(stall_s or 0))
+        floor_s = float(reasoning_floor_s if reasoning_floor_s is not None
+                        else _LIVE.DEFAULT_REASONING_FLOOR_S)
         if stdin is None and input is not None:
             stdin = input
         if timeout is None:
@@ -362,10 +388,33 @@ class SubprocessExec:
                 args=(p.stdin, str(stdin).encode("utf-8", "replace")),
                 daemon=True).start()
         timed_out = False
-        try:
-            p.wait(timeout=tmo)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        stall_reason = ""
+        if stall_s > 0:
+            deadline = time.monotonic() + tmo
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    break
+                if p.poll() is not None:
+                    break
+                time.sleep(min(0.5, left))
+                a0, a1 = out_sink.monitor.activity, err_sink.monitor.activity
+                last_ev = max(a0.last_event_at or a0.started_at,
+                              a1.last_event_at or a1.started_at)
+                grace = floor_s if (a0.reasoning_chunks or a1.reasoning_chunks) \
+                    else stall_s
+                quiet = time.monotonic() - last_ev
+                if quiet > grace:
+                    timed_out = True
+                    stall_reason = f"no_activity_{grace:g}s（quiet={quiet:.1f}s）"
+                    break
+        else:
+            try:
+                p.wait(timeout=tmo)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        if timed_out:
             _kill_tree(p.pid)
             try:
                 p.wait(timeout=5)
@@ -377,14 +426,29 @@ class SubprocessExec:
             th.join(timeout=2)
         out, err = out_sink.text(), err_sink.text()
         truncated = out_sink.truncated or err_sink.truncated
+        a0, a1 = out_sink.monitor.activity, err_sink.monitor.activity
+        ev = max(a0.last_event_at or a0.started_at,
+                 a1.last_event_at or a1.started_at)
+        activity = {"bytes": a0.bytes_seen + a1.bytes_seen,
+                    "chunks": a0.chunks + a1.chunks,
+                    "quiet_s": round(max(0.0, time.monotonic() - ev), 2)}
         if timed_out:
-            return ExecResult(124, out, err or f"超时（{tmo}s）", True,
+            detail = (f"STALL {stall_reason}" if stall_reason
+                      else f"超时（{tmo}s）")
+            return ExecResult(124, out, err or detail, True,
                               round(time.time() - t0, 2),
                               truncated=truncated,
-                              warnings=limit_warnings)
+                              warnings=limit_warnings,
+                              activity_bytes=activity["bytes"],
+                              activity_chunks=activity["chunks"],
+                              activity_quiet_s=activity["quiet_s"],
+                              stall_reason=stall_reason)
         return ExecResult(p.returncode if p.returncode is not None else 124,
                           out, err, False, round(time.time() - t0, 2),
-                          truncated=truncated, warnings=limit_warnings)
+                          truncated=truncated, warnings=limit_warnings,
+                          activity_bytes=activity["bytes"],
+                          activity_chunks=activity["chunks"],
+                          activity_quiet_s=activity["quiet_s"])
 
 
 # 模块级默认实例：调用方不想持有依赖时用它（生产/测试都可以替换）

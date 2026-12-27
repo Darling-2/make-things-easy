@@ -17,10 +17,41 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 
 MAX_BODY = 4 * 1024 * 1024
+#: 上游重试等待头的最大采信秒数（与 resilience.RETRY_AFTER_CAP_S 一致）。
+RETRY_AFTER_CAP_S = 60
+
+
+def _retry_after_s(headers) -> int:
+    """从 HTTPError 头里解析 Retry-After / Retry-After-ms；无则 0。
+
+    三种真实形态：秒数、`Retry-After-ms`（毫秒）、HTTP-date。与
+    `gateways/model/gateway.py::_retry_after_s` 同一口径，只把"厂商真的
+    说了"变成 `cool=N` 写进错误串，让重试等待遵守上游而非盲等。
+    """
+    if headers is None:
+        return 0
+    try:
+        for name in ("Retry-After-ms", "x-ms-retry-after-ms"):
+            raw = headers.get(name)
+            if raw is not None and str(raw).strip().isdigit():
+                return min(RETRY_AFTER_CAP_S,
+                           max(1, int(str(raw).strip()) // 1000 or 1))
+        raw = str(headers.get("Retry-After") or "").strip()
+        if not raw:
+            return 0
+        if raw.isdigit():
+            v = int(raw)
+        else:
+            v = int(parsedate_to_datetime(raw).timestamp() - time.time())
+        return min(RETRY_AFTER_CAP_S, max(1, v))
+    except Exception:  # noqa: BLE001  # noqa: swallow（头怪异=没给，按退避走）
+        return 0
 
 
 def auth_headers(headers: dict | None = None,
@@ -47,30 +78,70 @@ def auth_headers(headers: dict | None = None,
 
 
 def post_json(endpoint: str, payload: dict, *, headers: dict | None = None,
-              timeout: float = 600.0) -> tuple[int, dict | None, str]:
+              timeout: float = 600.0, stall_s: float | None = None,
+              ttft_timeout_s: float = 0.0,
+              on_meta: dict | None = None) -> tuple[int, dict | None, str]:
     """POST 一个 JSON 对象。返回 `(http_status, data, error)`。
 
     - 网络错误 / 超时：`status=0`，`data=None`，`error` 是原因；
     - 非 2xx：`status=code`，`data=None`，`error` 带响应体前 1200 字；
     - 2xx 但响应不是 JSON 对象：`status=code`，`data=None`，`error` 说明；
     - 成功：`status=code`，`data=dict`，`error=""`。
+
+    `payload["stream"]=True` 时按 SSE 读取并聚合回同形 `data`：
+    事件级空闲看门狗（`stall_s`，默认取 env 或 120s；见到推理信号放宽到
+    240s）超时即断开并返回 `no response / stalled`（UNRESPONSIVE），
+    不再干等总超时；活跃度证据写进 `on_meta`（若提供）。
     """
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         endpoint, data=body, method="POST",
         headers={"Content-Type": "application/json",
-                 "Accept": "application/json", **(headers or {})})
+                 "Accept": ("text/event-stream" if payload.get("stream")
+                            else "application/json"), **(headers or {})})
+    want_stream = bool(payload.get("stream"))
+    if stall_s is None:
+        try:
+            stall_s = float(os.environ.get(
+                "AGENT_STACK_API_STREAM_STALL_S", "120") or 0)
+        except ValueError:
+            stall_s = 120.0
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
-            raw = resp.read(MAX_BODY + 1)
             status = int(getattr(resp, "status", 0) or 0)
+            ctype = ""
+            try:
+                hdrs = getattr(resp, "headers", None) or {}
+                ctype = str(hdrs.get("Content-Type") or "").lower()
+            except Exception:  # noqa: swallow（读不到 Content-Type 时按 payload 意图判断）
+                ctype = ""
+            if status == 200 and (want_stream or "text/event-stream" in ctype) \
+                    and "text/event-stream" in ctype:
+                from agent_stack.ports import sse as _SSE
+                data, err, meta = _SSE.read_sse(
+                    resp, stall_s=float(stall_s or 0),
+                    ttft_timeout_s=float(ttft_timeout_s or 0),
+                    deadline=started + float(timeout or 600))
+                if on_meta is not None:
+                    on_meta.update(meta)
+                if err:
+                    return status, None, err
+                return status, data, ""
+            raw = resp.read(MAX_BODY + 1)
+            if want_stream and status == 200:
+                # 网关忽略了 stream 仍回整段 JSON：按非流式正常处理，不报错
+                if on_meta is not None:
+                    on_meta["stream"] = False
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
             detail = exc.read(2000).decode("utf-8", "replace")
         except OSError:  # noqa: swallow（错误响应体读不到：状态码本身已足够定位）
             detail = ""
-        return int(exc.code or 0), None, f"HTTP {exc.code}：{detail[:1200]}"
+        ra = _retry_after_s(getattr(exc, "headers", None))
+        cool = f" cool={ra}" if ra else ""
+        return int(exc.code or 0), None, f"HTTP {exc.code}{cool}：{detail[:1200]}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return 0, None, f"HTTP 请求失败：{type(exc).__name__}: {exc}"
     except ValueError as exc:  # 非法 URL 等配置错误
@@ -126,5 +197,5 @@ def openai_content(data: dict) -> tuple[str, str]:
 TRANSIENT_STATUS = frozenset({0, 429, 500, 502, 503, 504})
 
 
-__all__ = ["MAX_BODY", "auth_headers", "post_json", "openai_content",
-           "TRANSIENT_STATUS"]
+__all__ = ["MAX_BODY", "RETRY_AFTER_CAP_S", "auth_headers", "post_json",
+           "openai_content", "TRANSIENT_STATUS"]

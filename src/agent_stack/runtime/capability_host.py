@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -57,6 +58,12 @@ CAPABILITIES_FILE = ""
 CACHE_TTL_S = 10.0
 DEFAULT_HTTP_TIMEOUT_S = 1.5
 DEFAULT_CLI_TIMEOUT_S = 2.0
+#: 探活冷却（对标 Envoy 驱逐 / Portkey 熔断）：首次失败就如实降级（不假装
+#: 外部可用），但随后进入指数递增的冷却期，不再每 10s 反复打坏掉的探活面；
+#: 冷却到期后的下一次真实探针即半开探测，成功才恢复外部、失败再加倍冷却。
+#: 这样 Magpie/外部 agent 一抖时不会在「外部↔内置」之间来回摆（丢会话亲和）。
+PROBE_COOLDOWN_BASE_S = 20.0
+PROBE_COOLDOWN_MAX_S = 300.0
 
 _VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
 
@@ -123,12 +130,25 @@ def load_bindings(path: str | Path | None = None) -> dict[str, dict]:
     return {str(k): _validate_binding(str(k), v) for k, v in raw.items()}
 
 
-# ── 探活缓存 ────────────────────────────────────────────────
+# ── 探活缓存与冷却（动态稳定：失败不摆动）─────────────────────
 _CACHE: dict[str, tuple[float, dict]] = {}
+_PROBE_COOLDOWN: dict[str, dict] = {}
 
 
 def clear_cache() -> None:
+    """清空探活缓存与冷却状态（诊断/测试显式重置；生产路径不调用）。"""
     _CACHE.clear()
+    _PROBE_COOLDOWN.clear()
+
+
+def health_state() -> dict:
+    """只读冷却快照，给 capabilities-status / doctor 观测用。"""
+    now = time.monotonic()
+    return {k: {"consecutive_fails": v["fails"],
+                "cooldown_left_s": round(max(0.0, v["open_until"] - now), 1),
+                "backoff_s": v["backoff"]}
+            for k, v in _PROBE_COOLDOWN.items()
+            if v["open_until"] > now}
 
 
 def _cache_key(domain: str, binding: dict, *, resolved_cmd: str = "") -> str:
@@ -187,7 +207,15 @@ def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
     if not raw_cmd:
         return {"ok": False, "kind": "cli", "state": "misconfigured",
                 "error": "probe.command 为空", "detail": ""}, ""
-    parts = [p for p in raw_cmd.split() if p]
+    if os.path.isfile(raw_cmd):
+        # 整个字符串就是一个可执行文件路径：允许带空格（macOS 上 Python 装在
+        # "…/Application Support/…" 这类目录里，按空白切会把路径截断）。
+        parts = [raw_cmd]
+    else:
+        try:
+            parts = [p for p in shlex.split(raw_cmd) if p]
+        except ValueError:  # noqa: swallow（引号不配对时退回按空白切分，保持旧行为）
+            parts = [p for p in raw_cmd.split() if p]
     cmd = parts[0]
     args = [str(x) for x in (probe.get("version_args") or ["--version"])]
     argv = parts + args
@@ -251,6 +279,20 @@ def probe_binding(domain: str, binding: dict, *, force: bool = False) -> dict:
     hit = _CACHE.get(key)
     if hit and not force and now - hit[0] < CACHE_TTL_S:
         return dict(hit[1])
+    cool = _PROBE_COOLDOWN.get(key)
+    if cool and not force and now < cool["open_until"]:
+        # 冷却期内不做真实探针：复用上一次真实失败证据并标明 suppressed，
+        # 不把"没探"伪装成"探过且健康"。到期后的下一次真实探针=半开探测。
+        last = _CACHE.get(key)
+        res = dict(last[1]) if last else {
+            "ok": False, "kind": kind, "state": "cooldown",
+            "error": str(cool.get("last_error") or "probe_cooldown"),
+            "detail": "外部探活冷却中",
+            "status": int(cool.get("last_status") or 0)}
+        res["suppressed"] = True
+        res["cooldown_left_s"] = round(cool["open_until"] - now, 1)
+        res["consecutive_fails"] = cool["fails"]
+        return res
     if kind == "http":
         res = _http_probe(binding)
     elif kind == "cli":
@@ -258,6 +300,20 @@ def probe_binding(domain: str, binding: dict, *, force: bool = False) -> dict:
     else:
         res = {"ok": False, "kind": kind, "state": "unsupported",
                "error": f"未知探活类型 {kind!r}", "detail": ""}
+    if res.get("ok"):
+        _PROBE_COOLDOWN.pop(key, None)
+    else:
+        fails = int((cool or {}).get("fails") or 0) + 1
+        backoff = min(PROBE_COOLDOWN_MAX_S,
+                      PROBE_COOLDOWN_BASE_S * (2 ** min(fails - 1, 5)))
+        _PROBE_COOLDOWN[key] = {
+            "fails": fails, "backoff": backoff,
+            "open_until": now + backoff,
+            "last_error": str(res.get("error") or res.get("state") or ""),
+            "last_status": int(res.get("status") or 0),
+        }
+        res["cooldown_left_s"] = round(backoff, 1)
+        res["consecutive_fails"] = fails
     _CACHE[key] = (now, dict(res))
     return res
 
@@ -342,5 +398,6 @@ def provenance(res: dict) -> dict:
 __all__ = [
     "BUILTIN_ONLY", "PREFER_EXTERNAL", "EXTERNAL_ONLY", "MODES",
     "CapabilityConfigError", "load_bindings", "probe_binding", "resolve",
-    "matrix", "provenance", "clear_cache", "CAPABILITIES_FILE",
+    "matrix", "provenance", "clear_cache", "health_state",
+    "PROBE_COOLDOWN_BASE_S", "PROBE_COOLDOWN_MAX_S", "CAPABILITIES_FILE",
 ]

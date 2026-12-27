@@ -152,14 +152,62 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
     Unit 用 claude，不必先手写 agents.json。指定者不可用且配了
     fallbacks 时显式降级（meta.degraded=True + tried 链进转录）；
     无 fallback 时 fail-closed 点名，绝不静默换人。
+
+    开启 `supply_pool.enabled` 且角色/Unit 未点名时，改从多路并发供应池
+    按有效权重抽样（所有可用 agent / Magpie / API 同时在工作，429 只短暂
+    降权），决策证据写进 `meta.supply_pool`；池不可用则退回上面的路由。
     """
     cfg = load_agents_config()
+    if not agent and not str((cfg.get("roles") or {}).get(str(role)) or "").strip():
+        try:
+            from agent_stack.agents import supply_pool as _SP
+            if _SP.enabled(cfg):
+                alloc = _SP.pick(role=role, cfg=cfg)
+                if alloc.supply is not None:
+                    name = str(alloc.supply.name)
+                    drivers_cfg = dict(cfg.get("drivers") or {})
+                    extra = {"supply_pool": {
+                        "chosen": name, "kind": alloc.supply.kind,
+                        "weight": round(alloc.supply.weight, 3),
+                        "reason": alloc.reason,
+                        "candidates": alloc.candidates,
+                        "panic": alloc.panic}}
+                    if name in drivers_cfg:
+                        _n, _opts = _ref(name, drivers_cfg, f"pool:{role}")
+                        return _resolve_named(_n, _opts, "pool", extra)
+                    # 本机发现的 CLI agent 或 Magpie 虚拟路：走 CLI manifest
+                    if name == "magpie":
+                        from agent_stack.gateways.model import magpie as _MAGPIE
+                        from agent_stack.gateways.model import external_gateway as _EG
+                        ep = _EG.chat_endpoint(_MAGPIE.base_url())
+                        from agent_stack.agents.drivers.api_agent import ApiAgent
+                        return ShellDecision(
+                            "driver", ApiAgent("magpie", {
+                                "type": "api", "mode": "openai",
+                                "endpoint": ep, "api_key_env": "MAGPIE_KEY"}),
+                            {"shell": "pool", "backend": "api-default-agent",
+                             "agent": "magpie", **extra})
+                    return _cli_decision(name.lower(), {}, "pool", extra)
+        except Exception:  # noqa: BLE001  # noqa: swallow（并发池异常不砸掉会话，退回原路由）
+            pass
     if agent:
         drivers_cfg = dict(cfg.get("drivers") or {})
         from agent_stack.agents import registry as REGISTRY
         reg = REGISTRY.build_registry(drivers_cfg)
         by_name = {d["name"]: d for d in reg}
         want = str(agent).strip()
+        if want == "magpie" and "magpie" not in drivers_cfg:
+            # 并发行池的聚合网关虚拟路：无需在 agents.json 里重复声明
+            from agent_stack.gateways.model import magpie as _MAGPIE
+            from agent_stack.gateways.model import external_gateway as _EG
+            from agent_stack.agents.drivers.api_agent import ApiAgent
+            return ShellDecision(
+                "driver", ApiAgent("magpie", {
+                    "type": "api", "mode": "openai",
+                    "endpoint": _EG.chat_endpoint(_MAGPIE.base_url()),
+                    "api_key_env": "MAGPIE_KEY"}),
+                {"shell": "unit", "backend": "api-default-agent",
+                 "agent": "magpie"})
         fallbacks = [str(f) for f in (cfg.get("fallbacks") or [])]
         known = want in drivers_cfg or want.lower() in by_name \
             or want.lower() in _CLI_NAMES

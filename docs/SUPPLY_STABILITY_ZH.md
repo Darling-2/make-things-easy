@@ -2,7 +2,7 @@
 
 > 范围：模型 / agent 供给层（`gateways/model`、`agents/supply_pool.py`、`agents/shell.py`、
 > `agents/session.py`、`ports/liveness.py`、`ports/sse.py`、`ports/exec.py`、
-> `runtime/capability_host.py`）。对应测试：`tests/unit/test_concurrent_supply.py`（87 项）。
+> `runtime/capability_host.py`）。对应测试：`tests/unit/test_concurrent_supply.py`（105 项）。
 > 相关：`docs/ARCHITECTURE_ZH.md`「多路并发供应池」、`config/agents.example.json`。
 
 ## 1. 目标与结论
@@ -106,8 +106,8 @@ scripts/supply-status.py       只读观测：每路权重/停顿/统计 + 探�
    不会各开 4 路变成 8 路。驱动可写 `"supply_provider": "nvidia"` 显式分组。
 3. **启动节奏（频率）**：`ProviderLimit.min_gap_s`（同供应商两次启动最小间隔）、
    `rpm`（60s 滑窗启动数上限）、全局 `stagger_s`（任意两次启动错峰，默认 0.5s，
-   防止一波同时拉起多名 agent）。`rateplan.json` 已声明的供应商 rpm 会作为
-   先验自动折算进 `min_gap_s`（如 nvidia 40）、`Config` 显式值可覆盖。
+   防止一波同时拉起多名 agent）。`rateplan.json` / `model-limits.json` 的规则只
+   作为**参考起点**（见 §5.1.2），实测状态按事实调制；显式 `provider_limits` 仍优先。
 4. **设备上限**：`device_aware=true` 时 `reserve()` 额外受
    `runtime.capacity.session_budget()` 约束（与内存/CPU/API 压力同源；头部
    `device_headroom` 可保留余量）。会话层本身已有 `acquire_session_slot` 设备
@@ -119,6 +119,36 @@ scripts/supply-status.py       只读观测：每路权重/停顿/统计 + 探�
 6. **利用率最大化**：权重乘 `(1 + 0.5 × 剩余并发余量)`，空闲供应分到更多流量；
    一个供应商被节奏挡住时其他供应商仍可被选中；`allocate_many(n, device_cap=)`
    按每个供应商与设备余量给满并发波次。
+
+### 5.1.2 硬规则是参考，真实状态是事实
+
+用户已有 `config/rateplan.json`（厂商/平台手写规则与出处）与
+`config/model-limits.json`（逐模型 rpm/rpd/tpm/tpd），另有 `supply.learn`
+从真实 429 间隔学出的 `model-supply.json`（由 `supply.learn` 运行时生成）。它们的定位：
+
+| 来源 | 角色 | 用法 |
+|---|---|---|
+| `rateplan.json` / `model-limits.json` | **参考** | 折算供应商级 `rpm` / `min_gap_s` 作为节奏起点；`origin` 与 `source` 可追溯 |
+| `supply.learn` 生成的模型供给规则（`model-supply.json`） | **事实** | 学到过的 `spacing_s`（真实 429 经验）与 `burst60_peak`（真实突发峰值）；有模型对应时覆盖参考间隔 |
+| 并发池运行结果 | **事实** | 每次成功/429/忙/挂死即时更新 `ProviderFact`，双向调制参考节奏 |
+
+- **实现**：`gateways/model/prior.py::get(provider, models)` 合成 `Reference`
+  （`rpm/rpd/tpm/tpd/scope/spacing_s/learned_spacing_s/origin/source`），按文件签名
+  缓存、读不到即空参考；`agents/supply_pool.py::_provider_limits` 消费它生成
+  `ProviderLimit(..., prior_rpm, prior_spacing_s, learned_spacing_s, source)`。
+- **事实优先的双向调制**（`ConcurrentPool._pace_effective`）：
+  `tight` 为供应商节奏因子，初始 1.0；成功每 `relax_after`（默认 3）次干净成功
+  `tight × 0.8`，**放宽**参考间隔并提高有效 RPM（下限 `PACE_RELAX_FLOOR=0.25`，
+  RPM 最多 ×4）；429 `tight × 1.5`、忙/挂死 `× 1.25`，**收紧**参考节奏（上限
+  `PACE_TIGHT_CEIL=4.0`）。有效间隔 `= min_gap_s × factor`，有效 RPM
+  `= round(rpm / factor)`。
+- **显式配置只收紧不放宽**：`provider_limits.<p>`（`source=explicit`）是明确意图，
+  `factor` 不低于 1.0——遇真实 429 仍按事实收紧，但连续成功不会突破你写的下限。
+- **事实持久化**：`ProviderFact(tight/ok_streak/rate_429/ok)` 随状态文件一起落盘
+  （导出 `version=2`，兼容 v1），重启不丢已学到的节奏；`scripts/supply-status.py`
+  的 provider 表直接显示 `source / prior_rpm / learned_s / tight / eff_rpm / eff_gap / 429`。
+- **不改写硬规则文件**：参考表保持只读（它可能由外部同步），事实只活在池状态与
+  `model-supply.json`；两者冲突时以事实为准。
 
 ### 5.2 判活（思考 vs 假活 vs 挂死）
 
@@ -234,14 +264,14 @@ scripts/supply-status.py       只读观测：每路权重/停顿/统计 + 探�
 
 - `python3 scripts/supply-status.py`（或 `--json`）：每路 `provider / weight /
   inflight / limit / peak / soft_left / hard_left / ok / 429 / stalls / last_kind`，
-  供应商维度 `inflight/max / rpm / min_gap_s / starts_60s`，`device_limit` 与
+  供应商维度 `inflight/max / source / prior_rpm / learned_s / tight / eff_rpm / eff_gap / 429 / starts_60s`，`device_limit` 与
   能力探活冷却快照。
 - 会话结果：`SessionResult.supply`（最终承接）与 `supply_tried`（尝试链）；
   转录 `meta.supply_pool`（抽样时选择的供应与候选、panic）；`api_agent` 的
   `meta.supply_chain`（逐端点尝试、错误类别、动作、降权后权重）。
 - 模型层流式证据：`gateway._Client._post(meta=...)` 写入 `stream/first_activity_s/
   first_output_s/chunks/reasoning_chunks/heartbeat_chunks/abort`。
-- 测试：`python3 tests/unit/test_concurrent_supply.py`（87 项离线断言，含本地 SSE/静默/429 服务）。
+- 测试：`python3 tests/unit/test_concurrent_supply.py`（105 项离线断言，含本地 SSE/静默/429 服务）。
 
 ## 9. 边界与调参
 

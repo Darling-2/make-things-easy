@@ -10,3 +10,5 @@
 | [0003](0003-delivery-outbox.md) | 外部交付回执箱 | Accepted |
 | [0004](0004-cross-parent-dependencies.md) | 跨父级依赖与隐式等待环 | Accepted |
 | [0005](0005-adaptive-unit-delegation.md) | 自适应 Unit 委派（活树而非静态 WBS） | Accepted |
+| [0009](0009-state-legality-matrix.md) | 状态三轴收敛为一张合法性矩阵（`validate_state()`） | Accepted |
+| [0010](0010-frozen-layering-proposal.md) | 冻结区分层（A 层自保支点 / B 层内核结构） | Proposed（待拍板） |

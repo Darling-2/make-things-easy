@@ -37,10 +37,27 @@
 
 ## 服务方式
 
+前台（开发/临时看一眼）：
+
 ```bash
 python3 scripts/agent-dashboard.py --port 9200
 # 打开 http://127.0.0.1:9200/console
 ```
+
+后台常驻（macOS / 无 systemd 的机器，**可复现**）：
+
+```bash
+scripts/dashboard-serve.sh start     # nohup 后台起 + pidfile + 轮询 /api/state 直到 200
+scripts/dashboard-serve.sh status    # pid 是否活着 + /api/state 是否 200（未运行时退出码 1）
+scripts/dashboard-serve.sh logs      # tail ~/life/logs/agent-dashboard-9200.log
+scripts/dashboard-serve.sh stop      # 只停 pidfile 里那个进程（不碰别人起的）
+```
+
+- pid 文件 `~/life/run/agent-dashboard-<port>.pid`，日志 `~/life/logs/agent-dashboard-<port>.log`
+  （`AGENT_STACK_DASHBOARD_RUN_DIR` / `AGENT_STACK_DASHBOARD_LOG_DIR` 可改）。
+- 端口已有服务在响应（如另一会话起的进程 / systemd 单元）时 `start` **不会覆盖也不会杀它**，只如实报告 pid。
+- `PORT=9201`、`PYTHON=$HOME/miniconda3/envs/make-things-easy/bin/python` 可覆盖端口与解释器。
+- Linux 常驻仍以 systemd 用户单元 `agent-dashboard` 为准（模板见 `systemd/`）；本脚本是跨平台手动入口。
 
 `scripts/agent-dashboard.py` 按 `PAGE_ROUTES` 读取本目录页面，
 数据来自 `apps/console.py` 的只读数据层。控制台动作走受限 API，按 IP 限速，

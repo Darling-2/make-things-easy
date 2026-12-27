@@ -544,7 +544,13 @@ def deliver(path: Path, ev: dict, v: dict) -> None:
     # 给 human 发一条摘要（走既有的文件队列，看板/收件箱能看到）
     try:
         sys.path.insert(0, str(_hermes_dir() / "autonomous"))
-        from agent_communication import Message, send_message
+        try:
+            from agent_communication import Message, send_message
+        except Exception:  # noqa: BLE001  # noqa: swallow（没装 Hermes → 仓库自己的本地队列兼容层，同一份磁盘契约）
+            from agent_stack.gateways.message.hermes_compat import (
+                Message,
+                send_message,
+            )
         body = (f"每日审核 {ev['at'][:10]}：{v.get('system_impact', '?')}｜"
                 f"提交 {len(ev['commits'])}｜canary {ev['health']['canary'].get('passed')}/8｜"
                 f"{v.get('summary', '')[:120]}\n报告：{path}")

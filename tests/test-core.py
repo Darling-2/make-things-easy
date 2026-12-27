@@ -696,10 +696,26 @@ def test_diagnosis() -> None:
         lf.cfg = orig
 
     # 7f1. 检查点 id 解析：不依赖 latest 符号链接
+    # 用临时目录作 ROOT：本测试会由 canary 在真实 HOME 下跑，而“还没有任何
+    # 检查点”（~/life/checkpoints 不存在）时 latest 本来就解析不出目录名，
+    # 断言会随机器上是否跑过 checkpoint create 红/绿（2026-12-27 实测）。
     cp = load("cp", STACK / "scripts" / "checkpoint.py")
-    check("显式 id 原样返回", cp.resolve_id("20260101-000000") == "20260101-000000")
-    check("latest 能解析成目录名", cp.resolve_id("latest") != "latest")
-    check("空字符串也能解析", cp.resolve_id("") != "")
+    _cp_old = cp.ROOT
+    _cp_tmp = tempfile.TemporaryDirectory(prefix="test-core-cp-")
+    cp.ROOT = Path(_cp_tmp.name)
+    (cp.ROOT / "20260101-000000").mkdir()
+    (cp.ROOT / "20260102-000000").mkdir()
+    try:
+        check("显式 id 原样返回",
+              cp.resolve_id("20260101-000000") == "20260101-000000")
+        check("latest 能解析成目录名", cp.resolve_id("latest") != "latest")
+        check("空字符串也能解析", cp.resolve_id("") != "")
+        cp.ROOT = Path(_cp_tmp.name) / "does-not-exist-yet"
+        check("没有检查点目录时 resolve_id 返回空串而不是崩",
+              cp.resolve_id("latest") == "")
+    finally:
+        cp.ROOT = _cp_old
+        _cp_tmp.cleanup()
 
     # 7f1b. 程序化 profile 的 toolset 必须收窄（否则 413 / 无限重派）
     ppc2 = load("ppc2", STACK / "scripts" / "programmatic_profile_compression.py")

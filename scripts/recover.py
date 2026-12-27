@@ -418,6 +418,22 @@ def check_runtime() -> list[str]:
     rc, out = sh([str(HOME / ".local" / "bin" / "hermes"), "--version"], timeout=60)
     if rc == 0 and out:
         return []
+    # 没有 Hermes 不等于这套部署坏了：壳（config/agents.json）可以把会话
+    # 交给别的本机 CLI / 外部 agent（codebuddy / doubao / copilot / mcode…），
+    # 那条路根本不经过 ~/.local/bin/hermes。问壳自己的解析结果：默认角色
+    # 解析成外部/CLI manifest 后端时，Hermes 缺席是“不适用”，不是未解决项。
+    try:
+        sys.path.insert(0, str(STACK / "src"))
+        from agent_stack.agents import shell as SHELL
+        dec = SHELL.resolve("executor")
+        meta = dec.meta or {}
+        manifest = meta.get("manifest") or {}
+        if dec.external or manifest.get("argv_template"):
+            log(f"· Hermes 运行时不在（rc={rc}）；当前壳后端 = "
+                f"{meta.get('backend') or meta.get('agent') or dec.kind}，不依赖 Hermes")
+            return []
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（壳配置读不了就按原来的 Hermes 口径报）
+        log(f"· 读壳配置失败（按 Hermes 口径继续）：{type(exc).__name__}: {exc}")
     log(f"✗ hermes 运行时异常 rc={rc}：{out[:160]}")
     return ["hermes 运行时不可用（这条本脚本修不了，需要人工）"]
 

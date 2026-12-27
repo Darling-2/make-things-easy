@@ -122,20 +122,30 @@ _TRIVIAL_ACTIONS = {"true", ":", "exit", "exit 0", "exit 0;",
 # `python3 -c "…print(…)"` 这种：python 进程退出码只取决于有没有抛异常，
 # `print` 永远是 0。所以它**无论查什么结论都是"通过"**。
 _PY_INLINE = re.compile(r"""python3?\s+-c\s+("|')""", re.S)
-_PY_CAN_FAIL = re.compile(r"\b(sys\.exit|raise\b|assert\b|\bexit\(|SystemExit)")
+# unittest 的 assertEqual/assertRaises 等断言方法同样会抛 AssertionError，
+# 也能让退出码非零；不能因为它们不是 bare `assert` 就判成永远返回 0。
+_PY_CAN_FAIL = re.compile(
+    r"\b(sys\.exit|raise\b|assert\b|exit\(|SystemExit)"
+    r"|\.assert[A-Z]\w*\s*\(|\bself\.fail\s*\(")
 
 # ── 占位符检测 ──────────────────────────────────────────────
 # `toothless_verify` 只回答"这条命令能不能失败"。一条能失败但指向
 # `github.com/example/repo` 的命令，仍然证明不了真实世界交付：
 # 它只会稳定地失败（把任务卡死），或者被换成 `grep` 本地占位文件后通过。
 # 这两种都不是交付。这里把"明显是占位/示例"的命令单独拦出来。
+_BRACE_PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _PLACEHOLDER_PATTERNS = (
-    (re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}"), "含未替换的占位变量（{owner}/{repo}/…）"),
+    (_BRACE_PLACEHOLDER, "含未替换的占位变量（{owner}/{repo}/…）"),
     (re.compile(r"\bexample\.(com|org|net)\b", re.I), "指向 example.com 示例站点"),
     (re.compile(r"github\.com/(user|example|your[-_]?name)/", re.I),
      "指向 github.com/user|example|your-name 示例仓库"),
     (re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER)\b(?!\.\w)", re.I), "含 TODO/FIXME/PLACEHOLDER"),
 )
+# 整条命令就是一段 Python 代码（`python -c '…'` / `python - <<EOF`）：花括号
+# 是语言语法（dict 字面量、f-string 插值 `f"{name}"`），不是"未替换的占位符"。
+# 真机实测（2026-12-27 e2e-smoke4）：planner 写 `python3 -c 'assert f"{name}" ...'`
+# 被 `{name}` 规则误杀，白烧一轮 C1 重规划。
+_PYTHON_CMD_RX = re.compile(r"^\s*(?:env\s+)?(?:\S*/)?python[\d.]*\b")
 _BARE_CHAT_HOME = re.compile(
     r"https?://(?:www\.)?(?:discord\.com|slack\.com)/?(?:[\"'\s]|$)", re.I)
 #: 明显是"对外发送"的动作。只认发送类动词，避免把"收集联系记录/整理媒体名单"
@@ -154,7 +164,10 @@ def placeholder_verify(cmd: str) -> str:
     必须把这两类都拦住。
     """
     s = str(cmd or "")
+    python_code = bool(_PYTHON_CMD_RX.match(s))
     for rx, why in _PLACEHOLDER_PATTERNS:
+        if rx is _BRACE_PLACEHOLDER and python_code:
+            continue  # Python 代码里的 {name}/{'a': 1} 是语法，不是占位符
         if rx.search(s):
             return why
     if _BARE_CHAT_HOME.search(s):
@@ -238,6 +251,95 @@ def _only_trivial(body: str) -> bool:
     return bool(acts) and all(a in _TRIVIAL_ACTIONS for a in acts)
 
 
+def _shell_segments(cmd: str) -> list[tuple[str, str]]:
+    """按**未加引号**的 shell 控制符切成 [(简单命令, 前导控制符)]。
+
+    只看"最后一段 + 它的前导控制符"是为了判断整条命令的退出码由谁决定，
+    而不是看到开头是 echo/printf 就判死。真机实测（2026-12-27 e2e-smoke2）：
+        printf 'hello\\n' | cmp -s - hello.txt
+    被"echo/printf 永远返回 0"误杀——管道退出码由最后的 `cmp` 决定，它**能
+    失败**。同理 `test -f x && echo ok` 在 test 失败时返回非零（能失败）；
+    而 `test -f x; echo ok`、`test -f x | echo ok` 的退出码恒由 echo 决定（恒真）。
+    引号里的控制符不算分隔（`echo "a; b"` 仍是一段）。
+    """
+    s = str(cmd or "")
+    segs: list[tuple[str, str]] = []
+    cur: list[str] = []
+    op = ""
+    quote = ""
+    i = 0
+
+    def _flush(next_op: str) -> None:
+        nonlocal cur, op
+        text = "".join(cur).strip()
+        if text:
+            segs.append((text, op))
+        cur = []
+        op = next_op
+
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            cur.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(s):
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(s):
+            cur.append(ch)
+            cur.append(s[i + 1])
+            i += 2
+            continue
+        if ch == "&" and i + 1 < len(s) and s[i + 1] == "&":
+            _flush("&&")
+            i += 2
+            continue
+        if ch == "|" and i + 1 < len(s) and s[i + 1] == "|":
+            _flush("||")
+            i += 2
+            continue
+        if ch in (";", "\n", "&", "|"):
+            _flush(ch)
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    _flush("")
+    return segs
+
+
+def _echo_or_trivial_segment(seg: str) -> bool:
+    """这一段简单命令是否恒返回 0（echo/printf/true/:/exit 0）。"""
+    s = seg.strip()
+    if s in _TRIVIAL_ACTIONS or s in ("echo", "printf"):
+        return True
+    return s.startswith("echo ") or s.startswith("printf ")
+
+
+def _last_segment_toothless(segs: list[tuple[str, str]]) -> bool:
+    """最后一段是不是"恒真的 echo/printf/true/:"且不受前面 && 的条件保护。
+
+    `A && echo ok`：A 失败时整体非零 → 能失败，不算恒真；
+    `A; echo ok` / `A | echo ok` / 裸 `echo ok`：退出码永远归 echo → 恒真。
+    `A || echo ok` 由 `_TOOTHLESS_TAIL` 单独报（兜住了失败）。
+    """
+    if not segs:
+        return False
+    last, op = segs[-1]
+    if op in ("&&", "||"):
+        return False
+    return _echo_or_trivial_segment(last)
+
+
 def toothless_verify(cmd: str) -> str:
     """这条验证命令能不能**失败**？不能失败就返回原因（空串 = 能失败，合格）。
 
@@ -246,6 +348,8 @@ def toothless_verify(cmd: str) -> str:
     文件根本不存在，`test -f` 失败，但 `|| echo` 把退出码兜成 0——于是
     "验证通过"了，产物其实没做成。验证器是整条流水线**唯一的客观证据**，
     一条恒真的验证命令等于把这道闸拆了，而且不会有任何测试变红。
+
+    echo/printf 只在退出码归它时才算恒真（见 `_last_segment_toothless`）。
     """
     s = str(cmd or "").strip()
     if not s:
@@ -254,18 +358,24 @@ def toothless_verify(cmd: str) -> str:
     if s.rstrip(";").strip() in ("true", ":", "exit 0", "/bin/true",
                                  "/usr/bin/true"):
         return "恒真命令"
-    if s.startswith("echo ") or s.startswith("printf "):
-        return "echo/printf 永远返回 0"
+    segs = _shell_segments(s)
+    if segs and _last_segment_toothless(segs):
+        last = segs[-1][0]
+        if last.startswith(("echo ", "printf ")) or last in ("echo", "printf"):
+            return "echo/printf 永远返回 0"
     if _TOOTHLESS_TAIL.search(s):
         return "末尾用 || 兜住了退出码（失败也返回 0）"
     if _TRIVIAL_TAIL.search(s):
         return "末尾用 &&/; + true 兜住了退出码（前面失败也返回 0）"
     body = _shell_body(s)
     if body:
+        bsegs = _shell_segments(body)
         if _only_trivial(body):
             return "shell -c 包装体里唯一动作是 true/exit 0"
-        if body.startswith(("echo ", "printf ")):
-            return "shell -c 包装体是 echo/printf，永远返回 0"
+        if bsegs and _last_segment_toothless(bsegs):
+            blast = bsegs[-1][0]
+            if blast.startswith(("echo ", "printf ")) or blast in ("echo", "printf"):
+                return "shell -c 包装体是 echo/printf，永远返回 0"
         if _TOOTHLESS_TAIL.search(body) or _TRIVIAL_TAIL.search(body):
             return "shell -c 包装体用 true 兜住了退出码"
     if _PY_INLINE.search(s) and not _PY_CAN_FAIL.search(s):

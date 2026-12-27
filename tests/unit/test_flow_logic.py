@@ -58,11 +58,39 @@ CASES = [
     ("python3 -c \"import sys; sys.exit(1)\"", False),
     ("python3 -c \"assert 1\"", False),
     ("make verify", False),
+    # 2026-12-27 e2e-smoke2 真机误杀：管道退出码由最后一段决定
+    ("printf 'hello\\n' | cmp -s - hello.txt", False),
+    ("echo hi && test -f x", False),
+    ("echo 'a; b' | grep -q a", False),
+    # 最后一段仍是 echo/printf → 仍然恒真
+    ("echo ok; echo ok", True),
+    ("echo \"a; b\"", True),
+    ("test -f x && echo ok", False),
 ]
 for cmd, should_reject in CASES:
     why = PC.toothless_verify(cmd)
     check(f"{'拒' if should_reject else '放'}：{cmd[:44]}",
           bool(why) == should_reject, f"why={why!r}")
+
+check("python -c 的 unittest 断言方法能失败（不误杀）",
+      PC.toothless_verify(
+          "python3 -c 'import unittest; t=unittest.TestCase(); "
+          "t.assertEqual(1, 1); t.assertRaises(ValueError, int, \"x\")'") == "")
+check("python -c 只有 print 仍判恒真",
+      "print" in PC.toothless_verify("python3 -c 'print(1)'"))
+
+
+print("\n[P2] 占位符检测（Python 代码里的 {} 是语法，不是占位符）")
+check("URL 占位变量仍拦",
+      "占位" in PC.placeholder_verify("curl -fsSL https://x.dev/{owner}/{repo}"))
+check("python -c 的 f-string 不误杀",
+      PC.placeholder_verify("python3 -c 'name=\"a\"; assert f\"{name}\" == \"a\"'") == "")
+check("python -c 的 dict 字面量不误杀",
+      PC.placeholder_verify("python3 -c 'd={\"k\": 1}; assert d'") == "")
+check("非 python 的 {name} 仍拦",
+      "占位" in PC.placeholder_verify("grep -q '{name}' out.txt"))
+check("python -c 里的 example.com 仍拦",
+      "example" in PC.placeholder_verify("python3 -c 'import urllib.request as u; u.urlopen(\"https://example.com\")'"))
 
 
 print("\n[N] 路径归一（不能吃掉开头的点）")

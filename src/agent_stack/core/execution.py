@@ -186,11 +186,19 @@ def _dig(data, path: str):
 
 
 def _first_dig(objs: list[dict], path: str):
-    """按对象顺序取第一个非 None 的点号路径值（拆包后的元数据回退）。"""
+    """按对象顺序取第一个有效（非 None、非空白串）的点号路径值。
+
+    空串/纯空白视为**未命中**：结果对象里 `providerData.model=""` 这类占位
+    不能截断回退，否则前面 assistant 事件里的真实 model/session_id 取不到
+    （审查 B2）。
+    """
     for obj in objs:
         val = _dig(obj, path)
-        if val is not None:
-            return val
+        if val is None:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        return val
     return None
 
 
@@ -213,7 +221,9 @@ def unwrap_cli_output(out: str, spec) -> tuple[str, dict]:
       · JSON 数组（如 codebuddy `-p --output-format json`，result 在数组末尾）；
       · JSONL 事件流（如 copilot `--output-format json`，正文在
         最后一个 assistant.message 事件）；
-    以及前后混有 stderr 日志行的输出（如 doubao 的 `[cli-chat] ...`）。
+    以及前后混有 stderr 日志行的输出（如 doubao 的 `[cli-chat] ...`）——
+    混日志拆包只认**单行** JSON 对象/事件；多行 pretty-print 信封不重组、
+    原样透传（不吞正文，审查 B1 已知边界）。
     正文/metadata 可以来自不同对象（copilot 的 sessionId 在 result 行、
     正文在 assistant.message 行），所以元数据先在正文对象找，找不到再按
     其余对象倒序回退；仍取不到就留空，不猜。

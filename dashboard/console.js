@@ -481,10 +481,16 @@ function renderHero(x) {
   const dgWarn = dc.warn == null ? 0 : dc.warn;
   const dgUnk = dc.unknown == null ? 0 : dc.unknown;
   const failedN = x.failed == null ? 0 : x.failed.length;
+  // 诚实化（c386a8c 残留）：诊断拉取失败 / 本机服务管理不可用时，"未知"不能
+  // 被默认绿色盖住——局部单元格写「未知」而首屏写「一切正常」是自相矛盾。
+  const dgUnknown = x.dg == null;
+  const svcUnknown = x.servicesUnknown === true;
   if (x.eng.halted) { tone = "bad"; icon = "stop"; title = tr("推进器已急停", "Engine halted"); }
   else if (failedN) { tone = "bad"; icon = "alert"; title = tr(`有 ${failedN} 个服务异常`, `${failedN} services failed`); }
   else if (dgErr || dg.verdict === "error") { tone = "bad"; icon = "alert"; title = tr(`诊断发现 ${dgErr || "?"} 项错误`, `${dgErr || "?"} diagnostic errors`); }
   else if (x.blockedWs) { tone = "warn"; icon = "alert"; title = tr(`有 ${x.blockedWs} 条工作流阻塞`, `${x.blockedWs} workflows blocked`); }
+  else if (svcUnknown) { tone = "warn"; icon = "alert"; title = tr("服务状态未知（本机服务管理不可用）", "Service status unknown (service manager unavailable)"); }
+  else if (dgUnknown) { tone = "warn"; icon = "alert"; title = tr("诊断状态未知（诊断接口拉取失败）", "Diagnostics unavailable"); }
   else if (x.nh == null) { tone = "warn"; icon = "alert"; title = tr("待人工状态读取失败", "Human-action status unavailable"); }
   else if (x.nh) { tone = "warn"; icon = "alert"; title = tr(`系统运转中，有 ${x.nh} 件事等你决定`, `${x.nh} items need you`); }
   else if (dg.verdict === "warn" || dgWarn || dgUnk) {
@@ -623,7 +629,8 @@ function renderOverview(o, dg = null) {
   const blockedWs = inflight.reduce((a, x) => a + ((x.workstreams || {}).blocked || 0), 0);
   const byPhase = (o.topics || {}).by_phase || {};
   renderHero({ eng, failed, nh: nh.count, tk, open, ws, temp: h.temp_c,
-    blockedWs, byPhase, dg });
+    blockedWs, byPhase, dg,
+    servicesUnknown: !!(o.services && o.services.available === false) });
 
   const ev = (o.eval || {}).latest;
   const fpr = ev && ev.first_pass_rate != null ? Math.round(ev.first_pass_rate * 100) : null;

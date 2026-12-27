@@ -87,6 +87,19 @@ def _pool_cfg(cfg: dict | None = None) -> dict:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+def _persist_enabled(cfg: dict | None = None) -> bool:
+    """持久化开关（`supply_pool.persist`，缺省 True）。
+
+    关掉 = **不读也不写** `supply-pool.json`。旧实现只挡了温启动加载，
+    `report()` 仍会无条件落盘（审查 A1）；显式调用 `save_state()/load_state()`
+    的工具与测试不受此开关限制（它们自己指定路径）。
+    """
+    try:
+        return bool(_pool_cfg(cfg).get("persist", True))
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到配置 = 默认持久化）
+        return True
+
+
 def enabled(cfg: dict | None = None) -> bool:
     env = os.environ.get("AGENT_STACK_SUPPLY_POOL", "").strip().lower()
     if env:
@@ -317,7 +330,7 @@ def build_pool(cfg: dict | None = None, *, registry=None,
         stagger_s=float(ccfg.get("stagger_s", 0.5)),
         provider_limits=limits,
         device_limit=_device_limit_fn(pcfg))
-    if pcfg.get("persist", True):
+    if _persist_enabled(pcfg):
         load_state(pool)
     _POOL, _POOL_SIG = pool, sig
     return pool
@@ -369,7 +382,8 @@ def report(name: str, ok: bool, *, kind: str = "",
     rec = p.on_result(name, ok, kind=kind, retry_after_s=retry_after_s,
                       ttft_s=ttft_s)
     now = time.monotonic()
-    if p is _POOL and now - _LAST_SAVE >= 1.0:
+    # persist:false = 不读也不写（审查 A1：旧实现只挡了加载，report 仍落盘）
+    if p is _POOL and now - _LAST_SAVE >= 1.0 and _persist_enabled():
         _LAST_SAVE = now
         save_state(p)
     return rec

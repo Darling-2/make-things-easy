@@ -1026,6 +1026,33 @@ for attempt, expect in ((0, 1.5), (1, 3.0), (2, 6.0), (3, 8.0)):
 got = R.decide(ev429b, attempt=0, wait_base_s=1.5, wait_cap_s=8.0)
 check("默认抖动退避仍在 [0, base] 内", 0.0 <= got.wait_s <= 1.5, got)
 
+print("\n[K] 审查修复：persist:false 不写盘 + _fast_429 认 AGENT_STACK_SUPPLY_POOL")
+os.environ["AGENT_STACK_SUPPLY_POOL"] = "1"
+os.environ["AGENT_STACK_SUPPLY_POOL_STATE"] = str(tmp2 / "persist-off.json")
+DRIVERS._CACHE = cfg2
+SP.clear_cache()
+_p3 = SP.build_pool()
+_saved = []
+_orig_save = SP.save_state
+SP.save_state = lambda *a, **k: _saved.append(1)
+try:
+    SP._LAST_SAVE = 0.0
+    _rec = SP.report("agent-a", True)
+finally:
+    SP.save_state = _orig_save
+check("persist:false 时 report() 不落盘（审查 A1：不读也不写）",
+      bool(_rec) and not _saved and not (tmp2 / "persist-off.json").exists(),
+      (bool(_rec), _saved))
+from agent_stack.gateways.model import policy as POL  # noqa: E402
+os.environ.pop("AGENT_STACK_FAST_429", None)
+os.environ["AGENT_STACK_SUPPLY_POOL"] = "1"
+_f1 = POL._fast_429()
+os.environ["AGENT_STACK_SUPPLY_POOL"] = "0"
+_f0 = POL._fast_429()
+os.environ["AGENT_STACK_SUPPLY_POOL"] = "1"
+check("_fast_429 认 AGENT_STACK_SUPPLY_POOL：=1 快冷却、=0 不启用（审查 A2）",
+      _f1 is True and _f0 is False, (_f1, _f0))
+
 print("\n" + "=" * 50)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

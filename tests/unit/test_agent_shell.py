@@ -700,6 +700,21 @@ def test_multi_cli_manifest_envelopes_and_routing(tmp: Path) -> None:
     text, meta = EX.unwrap_cli_output(empty, cb["json_output"])
     check("空正文不冒充成功（保留原文）",
           text == empty and meta == {}, f"{text!r} {meta}")
+    # 审查 B2：结果对象带占位空串（providerData.model=""）时不能截断回退，
+    # 仍要拿到前面 assistant 事件里的真实模型名。
+    cb_blank = json.dumps([
+        {"type": "message", "role": "assistant",
+         "providerData": {"model": "hy4.1-flash-free"},
+         "content": [{"type": "output_text", "text": "DONE cb2"}]},
+        {"type": "result", "subtype": "success", "is_error": False,
+         "result": "DONE cb2", "session_id": "cb_sess_2",
+         "providerData": {"model": "  "},
+         "usage": {"input_tokens": 5, "output_tokens": 2}},
+    ], ensure_ascii=False)
+    text, meta = EX.unwrap_cli_output(cb_blank, cb["json_output"])
+    check("结果对象 model 为空白串时不截断元数据回退",
+          text == "DONE cb2" and meta.get("model") == "hy4.1-flash-free"
+          and meta.get("session_id") == "cb_sess_2", str(meta))
 
     # 假 codebuddy：数组信封 + 记录 argv，验证会话层拆包与 --resume 续跑
     fake = tmp / "fake_codebuddy"

@@ -16,6 +16,22 @@
 > 不再误写“尚未结束”、doctor `unit.*` 动态预算不再误红（`8551c95`）；控制台诊断结论/未知值修正
 > 与设计预览收尾（`c386a8c` / `304f6c3`）。
 > 本轮验证边界、未做项与待确认项见 [深度优化执行报告-2026-12-27.md](../analysis/深度优化执行报告-2026-12-27.md)。
+> **2026-12-27 第二轮（深度合并 + 收尾 + 发布）**：① 并行会话提交已并入，并以 `70b9280` 为基线做整树体检 +
+> 集成一致性只读审查（`analysis/集成一致性审查-2026-12-27.md`：无高严重度，中 2 / 低 6 全部修复）；
+> ② **F4** 失败→动作与等待时长收敛到 `resilience.decide` 单一策略（`session._rate_retry`、`api_agent`、
+> `policy._fast_429` 三处对齐，冻结 `895f58b` + 测试/文档 `f762cab`）；③ **B7** legacy/swarm 物理隔离：
+> `apps/swarm/{views,doctor}.py` + 旧路径别名薄壳，`scripts/arch-map.py` 新增隔离面判据（A16b 正负向负向证明，
+> `22a9c56`/`2e36437`）；④ **B8** 外部网关每个 JSON 响应统一带 `schema_version=1`
+> （`gateways/external/api.py::SCHEMA_VERSION` 单一事实源，`_send` 统一盖章）+ 10 路由字段快照
+> `tests/fixtures/external_api_schema.json`（字段/版本漂移即红，`de21732`/`85ed0e0`）；
+> ⑤ **F3** 统一事件信封低风险版：`store/event_envelope.py`（topic/unit `append_event` 双写 sidecar
+> `events.envelope.jsonl`、只读投影 `read_events`/`diagnose`，legacy 原样不改、sidecar 失败不连累，
+> `04070f4`/`648509a`）；⑥ **F1** `quad_runner` 小步拆分两刀（`quad_verify_view.py`、`quad_human_text.py`，
+> 逐字搬出 + 头部 re-export，5747→5537 行，`9f5d7d7`/`6dc59d1`）；⑦ 小项：`agent-bridge.py`/`daily_review.py`
+> 去 Hermes 硬依赖、壳 CLI 散文非 JSON 最后兜底（走网关裁判不假绿）、`scripts/dashboard-serve.sh` 看板后台
+> 常驻启停（macOS 无 systemd）、控制台 hero 未知态不显绿；⑧ `run-local` **314 通过 / 0 失败 / 40 跳过**
+> （带/不带本机 `config/agents.json` 一致）、静态闸门全绿、`privacy-scan` 0 命中；本地 `main` 以
+> fast-forward 推送 origin。详见 [最终收尾与发布报告-2026-12-27.md](../analysis/最终收尾与发布报告-2026-12-27.md)。
 > 分支状态（2026-12-27 更新）：本地 `main` 已改写 7712854 之后的提交，从全部历史抹除 agent 工作笔记 `.workbuddy`（原历史保留在本地分支 `backup/pre-workbuddy-scrub`）；与 origin/main 已分叉，待 `git push --force-with-lease origin main`。
 > 2026-12-26 修复批次：`scripts/hygiene.py` 除零崩溃、`ports/state.py` 临时文件泄漏与路径越界、
 > `contracts/unit_spec.py` 重复键、`store/quad.py::_cas_many` 批量提交回滚、`ports/filelock.py` Windows 死循环、
@@ -471,10 +487,13 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` 257 个 `test_*.py` + `tests/` 75 个
+- 测试清单：`tests/unit/` 274 个 `test_*.py` + `tests/` 75 个
   顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
-  `tests/test-architecture.py` 40/40 架构检查。
+  `tests/test-architecture.py` 45 项架构检查全通过（2026-12-27 第二轮）。
+- 2026-12-27 第二轮复验：`run-local` 314 通过 / 0 失败 / 40 跳过（带与不带本机 `config/agents.json` 一致）；
+  lint 376 文件✓、docscheck✓、arch-map --check 0 失败、test-architecture 45/0、entrypoint-check✓、
+  privacy-scan 0 命中、`./bin/agent-stack doctor --quick` rc=0。
 - 五闸门（2026-12-25，`integrate/swarm-full`）：lint 通过
   （347 文件）、docscheck 通过、privacy-scan 通过（828 跟踪
   文件 0 命中）、arch-map --check 0 项失败、

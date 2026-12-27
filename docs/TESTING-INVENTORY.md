@@ -1,10 +1,10 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-27 复验：本地 macOS 全量 `tests/run-local.py` 带本机 `config/agents.json` **313 通过 / 0 失败 / 40 跳过（EXIT=0）**；此前 2026-12-26 基线 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过）
+版本：agent-stack 6.85.0（2026-12-27 **第二轮收尾复验**：本地 macOS 全量 `tests/run-local.py` 带本机 `config/agents.json` **314 通过 / 0 失败 / 40 跳过（EXIT=0）**；整仓副本删 `config/agents.json` 对照同为 314/0/40；同日首轮 313/0/40、2026-12-26 基线 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过）
 
 ## 规模
 
-- `tests/unit/`：**273 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试）
+- `tests/unit/`：**274 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；第二轮新增 `test_event_envelope.py`）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；

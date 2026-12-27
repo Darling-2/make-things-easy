@@ -42,6 +42,60 @@
   `max_total_units=0` 不再误红，并补 `cutover`/`wave_size`/`adapt_promotion` 同源校验。
 - 控制台诊断 verdict 前置、未知值不伪装为正常，驱动内置清单文案取消硬编码数量（`c386a8c`）。
 
+### 第二轮 — 深度合并 / 收尾 / 发布（2026-12-27 晚）
+
+**Added**
+- F4 失败→动作单一策略：`gateways/model/resilience.decide()` 新增 `retry_wait_s`/`wait_base_s`/`wait_cap_s`/`jitter`
+  （注入等待原样采用、预算 `budget < wait` → SURFACE）；`session._rate_retry`、`drivers/api_agent` 瞬态分支、
+  `policy._fast_429`（认 `AGENT_STACK_SUPPLY_POOL`）三处对齐同一策略；`src` 内除 `resilience.py` 自身外再无
+  `backoff_s(` 直调（冻结 `895f58b`，测试/文档 `f762cab`）。
+- B7 legacy/swarm 隔离：`apps/swarm_views.py`/`swarm_doctor.py` 迁入 `apps/swarm/{views,doctor}.py`，旧路径保留
+  模块别名薄壳（`SV is V`、`SD is D`）；`scripts/arch-map.py` 新增隔离面判据
+  （`SWARM_SCRIPTS_ALLOWED` / `SWARM_SHIM_MODULES` / `RETIRED_LEGACY_MODULES`）+ `tests/test-architecture.py` A16b
+  正负向（`22a9c56`/`2e36437`）。
+- B8 外部 API schema 版本：`gateways/external/api.py::SCHEMA_VERSION = 1` + `stamp_schema()`，网关 `_send` 唯一
+  出口盖章（含错误响应与 POST 回执）；`tests/fixtures/external_api_schema.json` 10 路由字段快照 +
+  `test_agent_gateway.py` 漂移/版本断言（`AGENT_STACK_UPDATE_SCHEMA_SNAPSHOT=1` 刷新；`de21732`/`85ed0e0`）。
+- F3 统一事件信封（低风险阶段 1）：`store/event_envelope.py`——`schema_version/seq/ts/topic/unit/kind/actor/from/to/
+  refs/outcome/reason_code/payload(+partial)`；`store/topic.py`/`store/quad.py::append_event` 在 legacy 行后双写
+  sidecar `events.envelope.jsonl`（失败被兜住只留痕，不影响 legacy）；只读投影 `read_events()`（envelope→legacy
+  回退 partial + seq 补号→missing 空投影）与 `diagnose()`（lag/in_sync/seq_ok）；`tests/unit/test_event_envelope.py`
+  （`04070f4`/`648509a`；ADR-0007）。
+- F1 `quad_runner` 小步拆分（阶段 1 两刀，逐字搬出 + 头部 re-export，行为等价）：`flow/quad_verify_view.py`
+  （`_cap/_stage_view/_verify_output/_task_diff_text/_phase2_verify`，5747→5633 行）、`flow/quad_human_text.py`
+  （`_HUMAN_*`、`_human_key_scope/_human_scopes_for_surface/_human_text/_governance_text`，→5537 行）
+  （`9f5d7d7`/`6dc59d1`；ADR-0008）。
+- 壳 CLI 散文非 JSON 最后兜底：`agents/shell_backend.py` `llm_complete` 三次仍 None → 网关 `LLM.complete_json`
+  并在结果留 `shell_cli_fallback{role,error}`；`gate_judge` → 控制面 `GATE.judge` 并标
+  `auditor_route="shell-cli-fallback-gateway"`（不假绿；`test_agent_shell.py::test_shell_backend_prose_fallback`）。
+- 看板后台启停：`scripts/dashboard-serve.sh`（start/stop/status/restart/logs；pidfile+日志+`/api/state` 健康探测；
+  端口已有服务只报告不覆盖；macOS 无 systemd 可用）+ `dashboard/README.md` 服务方式 + `docs/ENTRYPOINTS.md` 登记。
+- 文档：`analysis/集成一致性审查-2026-12-27.md`、`analysis/最终收尾与发布报告-2026-12-27.md`；
+  `docs/adr/0006-modular-monolith-single-driver.md`（Accepted）、`0007-unified-event-envelope.md`（Proposed，阶段 1
+  已落地）、`0008-quad-kernel-subdomain-split.md`（Proposed，阶段 1 已落地）；`docs/ARCHITECTURE-MAP.md` 登记
+  `store/event_envelope.py`、`flow/quad_verify_view.py`、`flow/quad_human_text.py`；`docs/EXTERNAL-HERMES-GUIDE.md`
+  增「响应信封与版本（schema_version）」；`docs/ARCHITECTURE_ZH.md` §14.1 单测清单 273→274。
+
+**Fixed**
+- 集成一致性审查（A/B/C/D 线，报告见 `analysis/集成一致性审查-2026-12-27.md`）全部修复：
+  `supply_pool.report()` 落盘受 `persist:false` 约束（此前只挡加载）；`policy._fast_429()` 认
+  `AGENT_STACK_SUPPLY_POOL` env（此前 env 单开池会「会话跳过重试、账本仍 15–120s 冷却」分裂）；`resilience.decide`
+  docstring 注明 `retry_wait_s` 不封顶（调用方 session 封顶 180s）；删 `prior.py` 死分支；
+  `core/execution._first_dig` 空白串视为未命中；`console.js::renderHero` 增 `dgUnknown`/`servicesUnknown`
+  两个 warn 分支（服务不可用+诊断拉取失败窄条件下不再显绿）；SUPPLY 文档「105 项」→「116 项（2026-12-27 实测）」、
+  §5.5 开关口径与 persist 语义改写；TESTING-INVENTORY 补 `test_config_cli_upgrade.py`。
+- `scripts/agent-bridge.py`：未装 Hermes `agent_communication` 时回退 `gateways/message/hermes_compat.py` 本地队列
+  （`_COMM_BACKEND=local-queue`，离线 send/receive 往返实测）；`_reply` 的房间 `broadcast` 保持**运行期解析**
+  （修回 `test-bridge-budget.py` 67/0；`cb8394b`）。`scripts/daily_review.py` 同款回退。
+- `scripts/dashboard-serve.sh`：`$var` 紧跟全角字符在 `set -u` 下 unbound（`${LOG}` 等全部加花括号）。
+- 收编并行会话未提交改动：`DESIGN-PREVIEW.html`/`DESIGN-SPEC.md`（v7 预览/规格，已脱敏为 `~`，`96f860e`）。
+- `tests/test-architecture.py`：A11 v3 分层在 F3 首版把 `event_envelope` 放 `ops/` 时抓到 `store→ops` 向上依赖，
+  改住 `store/event_envelope.py` 后通过（45/0）。
+
+**验证（2026-12-27 第二轮，带本机 `config/agents.json`）**：`tests/run-local.py` **314 通过 / 0 失败 / 40 跳过
+（EXIT=0）**；整仓副本删 `config/agents.json` 对照 **314/0/40**；lint 376 文件✓、docscheck✓、arch-map --check
+0 失败、test-architecture 45/0、entrypoint-check✓、privacy-scan 0 命中、`./bin/agent-stack doctor --quick` rc=0。
+
 ## [6.85.0] — 2026-12-25（Swarm 全量纳入，integrate/swarm-full，已合入 main `7712854`）
 
 按能力上限最高原则，在七线整合 v6.84.0（`2035948`，已合入

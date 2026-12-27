@@ -230,7 +230,21 @@ def pid_alive(pid: int) -> bool:
         from agent_stack.ports import process as PPROC
         return PPROC.alive(pid)
     state, _ = _proc_stat(pid)
-    return bool(state) and state != "Z"
+    if state:
+        return state != "Z"
+    # macOS/BSD 没有 /proc：读不到 stat 时退回 kill(pid, 0) 探活。
+    # 不做这一步的话 pid_alive 在 macOS 上恒为 False——_kill_group 发完
+    # SIGTERM 立刻误判"已退出"、不再升级 SIGKILL，wait_session 只能干等
+    # 15s 兜底强杀（2026-12-27 本机实测超时测试 elapsed=16s）。
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:  # noqa: swallow（其它 errno 按不可判活处理，上层以 proc.wait 为准）
+        return False
+    return True
 
 
 def _ns_inode(pid: int) -> str:

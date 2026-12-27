@@ -1228,12 +1228,16 @@ class ApiAgent:
                             cur_tokens = nxt
                             continue
                     elif status in TRANSIENT_STATUS:
-                        wait = _RES.backoff_s(
-                            _try, retry_after_s=float(ev.retry_after_s or 0),
-                            base_s=1.5, cap_s=8.0,
+                        # 等多久也由 decide() 单一决策（与供应池同一函数）：
+                        # 退避口径保持原样（1.5s 起、封顶 8s、抖动可关），
+                        # 不在这里另算一份 backoff_s。
+                        wdec = _RES.decide(
+                            ev, mode=_RES.MODE_DIRECT, attempt=_try,
+                            wait_base_s=1.5, wait_cap_s=8.0,
                             jitter=os.environ.get(
                                 "AGENT_STACK_API_SUPPLY_JITTER", "1") != "0")
-                        time.sleep(min(wait, (deadline - time.time()) / 4))
+                        time.sleep(min(wdec.wait_s,
+                                       (deadline - time.time()) / 4))
                         continue
                 if data is None:
                     return RunResult(

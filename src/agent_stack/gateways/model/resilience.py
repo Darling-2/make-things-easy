@@ -84,8 +84,12 @@ def backoff_s(attempt: int, *, retry_after_s: float = 0.0,
 
 def decide(ev: _F.Evidence, *, mode: str = MODE_DIRECT,
            attempt: int = 0, budget_s: float = 0.0,
-           has_alternatives: bool = False) -> Action:
-    """把一次分类后的失败映射为唯一动作。
+           has_alternatives: bool = False,
+           retry_wait_s: float | None = None,
+           wait_base_s: float = 1.0,
+           wait_cap_s: float = RETRY_AFTER_CAP_S,
+           jitter: bool = True) -> Action:
+    """把一次分类后的失败映射为唯一动作（含「等多久」）。
 
       · 不认识的失败 / 上下文超长 → `ignore`（不记到供应头上）；
       · 硬失败（额度/鉴权/下线/垃圾回答）→ `fallback`；
@@ -93,6 +97,11 @@ def decide(ev: _F.Evidence, *, mode: str = MODE_DIRECT,
       · 瞬态无候选 → 尊重 Retry-After（封顶 60s）或退避后 `wait_retry`；
         剩余预算不够等待 → `surface`（如实上报，不空等）；
       · Magpie 在线 → 瞬态 `surface`（它已等待/换过账号与供应商）。
+
+    「等多久」只在这里算：调用方（会话层的 env 覆盖/默认等待、API 驱动的
+    短退避）**不得再自己 sleep 一份**，只能把期望值作为 `retry_wait_s`
+    传进来（仍由本函数判预算是否够等），或用 `wait_base_s`/`wait_cap_s`/
+    `jitter` 表达该场景的退避口径——公式仍只有 `backoff_s` 一份。
     """
     kind = str(getattr(ev, "kind", _F.UNKNOWN) or _F.UNKNOWN)
     ra = float(getattr(ev, "retry_after_s", 0) or 0)
@@ -110,7 +119,15 @@ def decide(ev: _F.Evidence, *, mode: str = MODE_DIRECT,
     if has_alternatives:
         return Action(ROTATE_TARGET, wait_s=0.0,
                       reason="healthy_sibling_available", evidence=misc)
-    wait = backoff_s(attempt, retry_after_s=ra, cap_s=RETRY_AFTER_CAP_S)
+    wait: float | None = None
+    if retry_wait_s is not None:
+        try:
+            wait = max(0.0, float(retry_wait_s))
+        except (TypeError, ValueError):
+            wait = None
+    if wait is None:
+        wait = backoff_s(attempt, retry_after_s=ra, base_s=wait_base_s,
+                         cap_s=wait_cap_s, jitter=jitter)
     if budget_s and float(budget_s) < wait:
         return Action(SURFACE, reason="deadline_before_retry",
                       evidence={**misc, "wait_needed_s": round(wait, 2)})

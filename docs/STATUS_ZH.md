@@ -9,9 +9,12 @@
 > ③ 壳 CLI 控制面 JSON 重问 2→3 次（第 3 次最短 JSON-only 纠偏，针对 thinking CLI 散文非 JSON）；
 > ④ macOS 测试卫生（`write_fake_cli` / `isolated_agents_config` / `shlex.quote` / 租约目录隔离 /
 > `runtime/liveness.pid_alive` 无 `/proc` 回退 `kill(pid,0)`），`run-local` 带本机 `config/agents.json`
-> 314 通过 / 0 失败 / 40 跳过；⑤ tell/room/agents/inbox 去 Hermes 硬依赖（`gateways/message/hermes_compat.py`
+> 313 通过 / 0 失败 / 40 跳过；⑤ tell/room/agents/inbox 去 Hermes 硬依赖（`gateways/message/hermes_compat.py`
 > 本地队列回退）、`recover` 外部壳后端不要求 Hermes、`canary` 6/8 通过 + 2 如实跳过、`checkpoint` 目录缺失不炸；
-> ⑥ ADR-0010 冻结区分层方案（Proposed，待拍板，未改 `config/frozen.json`）。
+> ⑥ ADR-0010 冻结区分层方案（Proposed，待拍板，未改 `config/frozen.json`）；
+> ⑦ 多路并发稳定供应池/事件级判活/节奏先验落库（`8c75ed2`）；`RESULT.md` 终态空 `closed_reason`
+> 不再误写“尚未结束”、doctor `unit.*` 动态预算不再误红（`8551c95`）；控制台诊断结论/未知值修正
+> 与设计预览收尾（`c386a8c` / `304f6c3`）。
 > 本轮验证边界、未做项与待确认项见 [深度优化执行报告-2026-12-27.md](../analysis/深度优化执行报告-2026-12-27.md)。
 > 分支状态（2026-12-27 更新）：本地 `main` 已改写 7712854 之后的提交，从全部历史抹除 agent 工作笔记 `.workbuddy`（原历史保留在本地分支 `backup/pre-workbuddy-scrub`）；与 origin/main 已分叉，待 `git push --force-with-lease origin main`。
 > 2026-12-26 修复批次：`scripts/hygiene.py` 除零崩溃、`ports/state.py` 临时文件泄漏与路径越界、

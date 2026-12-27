@@ -1,6 +1,6 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-27 复验：本地 macOS 全量 `tests/run-local.py` 带本机 `config/agents.json` **314 通过 / 0 失败 / 40 跳过（EXIT=0）**；此前 2026-12-26 基线 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过）
+版本：agent-stack 6.85.0（2026-12-27 复验：本地 macOS 全量 `tests/run-local.py` 带本机 `config/agents.json` **313 通过 / 0 失败 / 40 跳过（EXIT=0）**；此前 2026-12-26 基线 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过）
 
 ## 规模
 

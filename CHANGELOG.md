@@ -35,7 +35,12 @@
 - `scripts/checkpoint.py` 目录不存在不抛异常；`scripts/recover.py` 外部壳后端不要求 Hermes 运行时；
   `scripts/canary.py` 平台/外部依赖缺失如实「跳过」并单列计数（6/8 + 2 跳过）。
 - macOS 测试卫生：shebang 假 CLI→`/bin/sh` 包装、路径 `shlex.quote`、
-  `config/agents.json` 隔离、跨进程租约目录隔离、子进程 SIGKILL 兜底；`run-local` 带本地配置 314/0/40。
+  `config/agents.json` 隔离、跨进程租约目录隔离、子进程 SIGKILL 兜底；`run-local` 带本地配置 313/0/40。
+- `flow/delivery_standard.py::render_result_md` 终态（`closed/failed/quarantined`）空 `closed_reason`
+  时按 `outcome` 显示，不再把已结束任务误写成“尚未结束”。
+- `bin/agent-stack doctor` 的 `unit.*` 自检改走 `limits.unit_panel_problems()`，动态预算下
+  `max_total_units=0` 不再误红，并补 `cutover`/`wave_size`/`adapt_promotion` 同源校验。
+- 控制台诊断 verdict 前置、未知值不伪装为正常，驱动内置清单文案取消硬编码数量（`c386a8c`）。
 
 ## [6.85.0] — 2026-12-25（Swarm 全量纳入，integrate/swarm-full，已合入 main `7712854`）
 

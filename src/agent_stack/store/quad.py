@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -1323,15 +1324,23 @@ class QuadStore:
     def append_event(self, unit_id: str, event: dict) -> None:
         path = self.root / self._safe_id(unit_id) / "events.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": now(), **event}
         with open(path, "a", encoding="utf-8") as f:
             FILELOCK.lock(f)
             try:
-                f.write(json.dumps({"ts": now(), **event},
-                                   ensure_ascii=False) + "\n")
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
             finally:
                 FILELOCK.unlock(f)
+        # F3 统一事件信封双写（store/event_envelope.py）：同 topic 级写入点，
+        # sidecar 失败只留痕、不影响 legacy 账本（也不改变本方法的异常语义）。
+        try:
+            from agent_stack.store import event_envelope as _ENV
+            _ENV.dual_write(path, row, unit=unit_id)
+        except Exception as exc:  # noqa: swallow（F3 sidecar 是派生投影，失败不影响 legacy 账本）
+            print(f"! 事件信封写不进 {path}（{type(exc).__name__}: {exc}）",
+                  file=sys.stderr, flush=True)
 
     # ── 兄弟接口契约区 / CR 协商 / 跨深度早发布 ─────────────────────
     def _unit_dir(self, unit_id: str) -> Path:

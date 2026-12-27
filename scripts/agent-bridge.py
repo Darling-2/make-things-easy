@@ -72,37 +72,55 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import liveness as LIVE  # noqa: E402  进程/会话死活判定（不用秒表猜）
 
 _COMM_ERROR: Exception | None = None
+_COMM_BACKEND = "hermes"
 try:
     from agent_communication import (  # noqa: E402
         Message,
+        broadcast,
         list_agents,
         mark_read,
         receive_messages,
         send_message,
     )
 except Exception as exc:  # noqa: BLE001
-    # 不在 import 期 sys.exit：纯逻辑（会话命名/命令拼装/stream-json 解析/锁）
-    # 不依赖外部 Hermes 运行时，测试可直接 import；真正跑 main() 时仍 fail-fast。
-    _COMM_ERROR = exc
+    # 消息队列本身只是磁盘目录契约（agent_stack.gateways.message.queue）：
+    # 没装 Hermes 的机器退回仓库自己的兼容实现 hermes_compat（与 tell.py /
+    # room.py 同一份回退），不再让整条 bridge 因为缺第三方模块停摆。
+    # 只有连仓库包都导不进来时才保留原 fail-fast（纯逻辑测试仍可 import）。
+    try:
+        from agent_stack.gateways.message import hermes_compat as _COMPAT
+        Message = _COMPAT.Message
+        broadcast = _COMPAT.broadcast
+        list_agents = _COMPAT.list_agents
+        mark_read = _COMPAT.mark_read
+        receive_messages = _COMPAT.receive_messages
+        send_message = _COMPAT.send_message
+        _COMM_BACKEND = f"local-queue（Hermes agent_communication 不可用：{exc}）"
+        print("! 未找到 Hermes agent_communication，bridge 改用本地消息队列兼容层："
+              f"{_COMPAT.queue_root()}", file=sys.stderr)
+    except Exception as exc2:  # noqa: BLE001
+        _COMM_ERROR = exc
 
-    def _comm_missing(*_args, **_kwargs):
-        raise RuntimeError(f"agent_communication 不可用：{_COMM_ERROR}")
+        def _comm_missing(*_args, **_kwargs):
+            raise RuntimeError(
+                f"消息队列不可用（agent_communication 与本地兼容层都导入失败："
+                f"{exc} / {exc2}）")
 
-    class Message:  # type: ignore[no-redef]
-        """最小兜底数据类：只让纯逻辑测试可构造，不替代外部真实消息类。"""
+        class Message:  # type: ignore[no-redef]
+            """最小兜底数据类：只让纯逻辑测试可构造，不替代外部真实消息类。"""
 
-        def __init__(self, sender: str = "", recipient: str = "",
-                     content: str = "", type: str = "",
-                     priority: str = "normal", **extra) -> None:
-            self.sender = sender
-            self.recipient = recipient
-            self.content = content
-            self.type = type
-            self.priority = priority
-            for key, value in extra.items():
-                setattr(self, key, value)
+            def __init__(self, sender: str = "", recipient: str = "",
+                         content: str = "", type: str = "",
+                         priority: str = "normal", **extra) -> None:
+                self.sender = sender
+                self.recipient = recipient
+                self.content = content
+                self.type = type
+                self.priority = priority
+                for key, value in extra.items():
+                    setattr(self, key, value)
 
-    list_agents = mark_read = receive_messages = send_message = _comm_missing
+        broadcast = list_agents = mark_read = receive_messages = send_message = _comm_missing
 
 HERMES = os.environ.get("HERMES_BIN", str(_paths_home() / ".local" / "bin" / "hermes"))
 STACK = Path(__file__).resolve().parent.parent
@@ -876,7 +894,6 @@ def _reply(agent: str, sender: str, body: str, depth: int,
             sender=agent, recipient=sender, type="response", priority="normal",
             content=f"[[hops:{depth + 1}]]\n[{status}]\n{out[:8000]}"))
         if body.startswith("[room]"):
-            from agent_communication import broadcast
             broadcast(Message(
                 sender=agent, recipient="*", type="response", priority="normal",
                 content=f"[[hops:{depth + 1}]]\n[room] [{status}] {out[:2000]}"))
@@ -1274,7 +1291,8 @@ def maybe_gc() -> None:
 
 def main() -> int:
     if _COMM_ERROR is not None:
-        print(f"✗ 无法导入 agent_communication: {_COMM_ERROR}", file=sys.stderr)
+        print(f"✗ 消息队列不可用（Hermes agent_communication 与本地兼容层均失败）: "
+              f"{_COMM_ERROR}", file=sys.stderr)
         return 1
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")

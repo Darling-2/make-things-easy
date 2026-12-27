@@ -136,8 +136,17 @@ def llm_complete(prompt: str, *, kind: str = "chat", agent: str = "",
     timeout = _cli_timeout(timeout)
     data, why, _meta = _run_json(role, f"{system}\n\n{prompt}", timeout=timeout)
     if data is None:
-        return {"verdict": "error", "attempt_admitted": True,
-                "reasons": [why or "壳 CLI agent 没给出 JSON"]}
+        # 最后兜底（不假绿）：CLI 连续 _JSON_MAX_ATTEMPTS 次只吐散文/非 JSON →
+        # 同一请求改走非 CLI 的模型网关（未配本机 CLI 时本来就走这条），并在
+        # 结果里明说走过兜底与 CLI 失败原因——不把失败伪装成成功，也不空烧轮次。
+        from agent_stack.gateways import model as LLM
+        res = LLM.complete_json(prompt, kind=kind, agent=agent,
+                                timeout=timeout, **kw)
+        if isinstance(res, dict):
+            res = dict(res)
+            res["shell_cli_fallback"] = {
+                "role": role, "error": why or "壳 CLI agent 没给出 JSON"}
+        return res
     return data
 
 
@@ -161,10 +170,19 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
         history=history, memory=memory, arbitration=arbitration)
     data, why, meta = _run_json("checker", prompt, timeout=_cli_timeout(timeout))
     if data is None:
-        return GATE.normalize(
-            {"verdict": "error", "infra": True,
-             "reasons": [why or "壳 checker 会话没给出 JSON 判定"]},
-            producer_model=producer_model, gate=gate)
+        # 最后兜底（不假绿）：CLI checker 三次重问仍散文非 JSON → 换回非 CLI 的
+        # 网关 checker 再判一次（与未配本机 CLI 时同一条 GATE.judge 路径，仍是
+        # 控制面独立判，不是把散文当 accept）。结果里留下兜底标记与 CLI 失败
+        # 原因；连网关也判不了时由 GATE.judge 自己给 error/infra，绝不假绿。
+        out = GATE.judge(material, gate=gate, producer_model=producer_model,
+                         evidence=evidence, goal=goal, history=history,
+                         memory=memory, arbitration=arbitration,
+                         timeout=timeout, **kw)
+        if isinstance(out, dict):
+            out = dict(out)
+            out["auditor_route"] = "shell-cli-fallback-gateway"
+            out["shell_cli_error"] = why or "壳 checker 会话没给出 JSON 判定"
+        return out
     out = GATE.normalize(
         data, producer_model=producer_model,
         auditor=str(meta.get("model") or model_id("checker") or ""),

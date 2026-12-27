@@ -10,6 +10,7 @@
 | `scripts/autonomy.py` | 自主探索 |
 | `scripts/manager.py` | Topic Manager 巡检 |
 | `scripts/agent-dashboard.py` | 控制台 HTTP（:9200） |
+| `scripts/dashboard-serve.sh` | 看板后台启停/状态脚本（手动入口：start/stop/status/restart/logs，macOS 与无 systemd 机器用） |
 | `scripts/agent-gateway.py` | 外部提交 HTTP（:9300） |
 | `scripts/agent-bridge.py` | 消息投递桥 |
 | `scripts/agent-inbox.py` | 外部信箱 |

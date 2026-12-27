@@ -848,6 +848,53 @@ def test_shell_backend_json_retry_attempts(tmp: Path) -> None:
         SESSION.run, SB.local_cli = old_run, old_local
 
 
+def test_shell_backend_prose_fallback(tmp: Path) -> None:
+    """CLI 三次重问仍散文非 JSON 时的最后兜底：改走网关并如实留痕（不假绿）。"""
+    from types import SimpleNamespace
+    from agent_stack.agents import shell_backend as SB
+    from agent_stack.agents import session as SESSION
+    from agent_stack.gateways import model as LLM
+    from agent_stack.ops import checker as GATE
+
+    old_run, old_local = SESSION.run, SB.local_cli
+    old_judge, old_llm = GATE.judge, LLM.complete_json
+    calls: list[tuple] = []
+    SB.local_cli = lambda role: (True, {"argv_template": ["x", "{prompt}"],
+                                         "family": "fake"})
+    try:
+        SESSION.run = lambda role, text, td, **kw: SimpleNamespace(
+            rc=0, out="全是散文，没有花括号", error="", model="fake/cli",
+            session_id="")
+        LLM.complete_json = lambda prompt, **kw: calls.append(
+            ("llm", prompt, kw)) or {"verdict": "accept", "reasons": ["gw ok"]}
+        res = SB.llm_complete("PLAN_JSON 请给计划", agent="planner",
+                              kind="plan", timeout=10)
+        check("llm_complete 三次散文 → 兜底走网关并带 shell_cli_fallback 留痕",
+              res.get("verdict") == "accept" and calls and calls[-1][0] == "llm"
+              and isinstance(res.get("shell_cli_fallback"), dict)
+              and "没输出可解析的 JSON" in res["shell_cli_fallback"]["error"],
+              str(res))
+
+        GATE.judge = lambda material, **kw: calls.append(
+            ("judge", material, kw)) or {"verdict": "accept",
+                                         "reasons": ["gw judge"]}
+        out = SB.gate_judge("材料", gate="execute", producer_model="m")
+        check("gate_judge 三次散文 → 兜底 GATE.judge 且标 shell-cli-fallback-gateway",
+              out.get("verdict") == "accept" and calls[-1][0] == "judge"
+              and out.get("auditor_route") == "shell-cli-fallback-gateway"
+              and "没输出可解析的 JSON" in str(out.get("shell_cli_error")),
+              str(out))
+        GATE.judge = lambda material, **kw: {"verdict": "error", "infra": True,
+                                              "reasons": ["gw down"]}
+        out2 = SB.gate_judge("材料", gate="execute", producer_model="m")
+        check("兜底网关也失败时保持 error（不拼成 accept）",
+              out2.get("verdict") == "error" and out2.get("infra") is True,
+              str(out2))
+    finally:
+        SESSION.run, SB.local_cli = old_run, old_local
+        GATE.judge, LLM.complete_json = old_judge, old_llm
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -866,6 +913,7 @@ def main() -> int:
             test_multi_cli_manifest_envelopes_and_routing(tmp)
             test_shell_backend_falls_back_when_not_local_cli(tmp)
             test_shell_backend_json_retry_attempts(tmp)
+            test_shell_backend_prose_fallback(tmp)
             test_exec_nproc_limit()
         print("全部通过")
         return 0

@@ -1451,10 +1451,20 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
 def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
             verdict: dict, *, extra: str = "") -> tuple[str, str]:
     reasons = "；".join(str(x) for x in (verdict.get("reasons") or [])[:6])
+    # 检查者的结构化 `suggestions` 是"下一步怎么改"的可执行项；此前只把
+    # reasons 写进反馈，规划者看不到建议，只能对着问题描述反复猜（2026-12-27
+    # e2e-smoke3/4 实录：checker 明写了"把 parallel_enabled 改为 false / 增强
+    # evidence 断言"，planner 两轮都没收到）。这里把建议一并交给下一轮。
+    suggestions = [str(x).strip() for x in (verdict.get("suggestions") or [])
+                   if str(x).strip()]
+    feedback = reasons
+    if suggestions:
+        feedback += ("\n\n检查者建议（逐条落实后再提交）：\n"
+                     + "\n".join(f"- {s}" for s in suggestions[:6]))
     # `extra` 是程序给出的补充检查项（不是本次拒绝理由）：只在已经拒绝后
     # 随反馈交给下一轮规划，不参与 pass/fail 判定。
-    feedback = reasons + (f"\n\n补充检查项（不改变本次判定）：\n{extra}"
-                         if extra.strip() else "")
+    if extra.strip():
+        feedback += f"\n\n补充检查项（不改变本次判定）：\n{extra}"
     _write_text(_feedback_path(ctx, u, phase), feedback)
     n = int((ctx.store.load(u.unit_id).rounds or {}).get(label) or 0)
     if n >= ctx.max_check_rounds:
@@ -1845,7 +1855,12 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             "基于证据 confirm 或 revise，不会拿无知时写死的计划直接执行。\n"
             "3) 最后决定并行/串行：同一阶段内、互不依赖的 task 默认并行；"
             "只有真实输入输出顺序、共享资源或人工决策点才串行。serial_reason / "
-            "parallel_reason 是软提示，建议写清即可。\n"
+            "parallel_reason 是软提示，建议写清即可。"
+            "**自洽约束**：只有 1 个 task 或任务必须顺序执行时，必须写 "
+            "parallel_enabled:false、max_parallel:1 且 task.parallel:false，"
+            "并在 serial_reason 说明原因；不要照抄下面示例里的 "
+            "parallel_enabled:true——声明并行却只有一个任务/元数据自相矛盾"
+            "会被检查者打回。\n"
             "验收命令默认 120 秒；全量回归/构建需要更久时写 verify_timeout_s"
             "（60..1200），超时是失败，不是通过。双轨验收：代码/工程类 executor "
             "用 verify_commands（至少一条可执行、能失败的验收命令，如文件存在/"
@@ -3475,8 +3490,11 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 # report.md）的快照改存 _snapshot/ 下，manifest 用
                 # snapshot 字段指明实际位置，path 仍是交付物原路径。
                 # 否则 F1 逐字节校验永远对不上，任务被误判失败。
+                # 比较用小写：macOS/Windows 文件系统大小写不敏感，
+                # 交付物 `REPORT.md` 与聚合报告 `report.md` 是同一个文件。
+                rel_lower = rel.lower()
                 snapshot = rel
-                if rel in _AGG_RESERVED or rel.startswith("_snapshot/"):
+                if rel_lower in _AGG_RESERVED or rel_lower.startswith("_snapshot/"):
                     snapshot = "_snapshot/" + rel
                 dst = UA._path(agg, snapshot)
                 dst.parent.mkdir(parents=True, exist_ok=True)

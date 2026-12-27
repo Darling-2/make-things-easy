@@ -1163,13 +1163,17 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             while (ev0 is not None and ev0.kind == _FAIL.RATE_LIMITED
                    and waits < _rate_retries()):
                 from agent_stack.gateways.model import resilience as _RES
+                # 单一决策者：同一模型重试「等多久」（env 覆盖 / Retry-After /
+                # 默认 15s）与「剩余时间够不够等」都交给 decide() 判定；
+                # 这里只执行它的结论，不再自算 wait、不再二次判预算。
+                # 预算里预留 60s：会话收尾落盘还要时间，不能把 deadline 睡穿。
+                budget = (float(_remaining()) - 60.0) if deadline else 0.0
                 dec = _RES.decide(
                     ev0, mode=_RES.MODE_DIRECT, attempt=waits,
-                    budget_s=float(_remaining()))
-                wait_s = _rate_wait_s(ev0)
-                if not dec.should_retry or (
-                        deadline and _remaining() < int(wait_s) + 60):
+                    budget_s=budget, retry_wait_s=_rate_wait_s(ev0))
+                if not dec.should_retry:
                     break
+                wait_s = dec.wait_s
                 waits += 1
                 log(f"  ⏳ 上游限流（{model}）：等 {wait_s:g}s 后用同一模型重试"
                     f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")

@@ -29,6 +29,8 @@ _AGENTS_TOP_KEYS = {"schema_version", "default", "roles", "drivers",
                     "fallbacks", "mcp_servers", "note", "_note"}
 #: 驱动条目已知字段（drivers/__init__、shell、api_agent、http、
 #: mailbox、registry 实际读取的并集；新增读取方时同步扩这里）。
+#: 末尾 5 项是 agents/manifests.py::manifest_for 读取的 CLI manifest
+#: 覆盖字段（resume/json_output 等）——它们真的有人读，别误报“没人读”。
 _DRIVER_KEYS = {
     "type", "mode", "endpoint", "channel", "root", "poll_s",
     "timeout_s", "model", "api_key_env", "headers", "system_prompt",
@@ -36,6 +38,7 @@ _DRIVER_KEYS = {
     "agent", "api", "command", "argv", "argv_template",
     "capabilities", "family", "env", "cwd", "profile", "note",
     "_note", "opts",
+    "resume", "session_id_regex", "version_cmd", "native", "json_output",
 }
 _CLI_TYPES = {"cli", "hermes", "command"}
 _DRIVER_TYPES = _CLI_TYPES | {"http", "mailbox", "api", "shell"}

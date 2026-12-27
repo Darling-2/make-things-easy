@@ -89,6 +89,26 @@ class ConfigExplainProfileTests(unittest.TestCase):
         self.assertEqual(out.count("未知顶层字段"), 1, out)
         self.assertEqual(out.count("无 schema_version"), 1, out)
 
+    def test_manifest_override_fields_are_not_warned(self):
+        # resume/json_output 等是 manifests.py 真读取的 CLI 覆盖字段，
+        # 不能误报“未知字段（没人读）”；真正的拼错字段仍要报。
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config"
+            cfg.mkdir()
+            (cfg / "agents.json").write_text(json.dumps({
+                "schema_version": 1, "default": "codebuddy",
+                "drivers": {"codebuddy": {
+                    "type": "cli", "family": "codebuddy",
+                    "resume": True,
+                    "json_output": {"text": "result"}}},
+                "typo_field": 1}), encoding="utf-8")
+            warns = CC.warnings(Path(td))
+        joined = "\n".join(warns)
+        self.assertNotIn("resume", joined)
+        self.assertNotIn("json_output", joined)
+        self.assertIn("typo_field", joined)
+        self.assertEqual(len(warns), 1, joined)
+
 
 if __name__ == "__main__":
     unittest.main()

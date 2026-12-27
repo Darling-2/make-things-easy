@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""控制台 swarm 面投影（apps/swarm_views.py）只读数据层测试。
+"""控制台 swarm 面投影（apps/swarm/views.py，B7 起）只读数据层测试。
 
 钉住：拓扑投影字符串与结构一致、投影失败降级不抛、gate 等待时长
 算不出写 null 不写 0、面板分歧无样本均值 null/坏行计数、触发源

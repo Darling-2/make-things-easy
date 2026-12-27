@@ -4,7 +4,7 @@
 为什么不接 `agent-stack doctor --swarm`：`bin/agent-stack` 在
 冻结区（config/frozen.json），自主线不许自动落地它；doctor 本体
 又是近千行 bash 自检，塞子段的撞车面远大于收益。本脚本只做
-参数校验 + 转调 apps.swarm_doctor.main，报告逻辑全在模块里
+参数校验 + 转调 apps.swarm.doctor.main（B7 起迁入 apps/swarm/），报告逻辑全在模块里
 （开关/配置/可选依赖/账本隔离四面，只读）。
 
 用法
@@ -109,7 +109,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from agent_stack.apps.swarm_doctor import (  # noqa: E402
+from agent_stack.apps.swarm.doctor import (  # noqa: E402
     CLI_BOOLEAN_FLAGS, CLI_USAGE, CLI_VALUE_FLAGS, main)
 
 # 参数表与 usage 单一事实源在模块（第六十四批），薄入口

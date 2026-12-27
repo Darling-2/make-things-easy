@@ -549,6 +549,50 @@ _bare_engine = sum(
 check("裸 quad_step_v1 数量只减不增（棘轮 29）", _bare_engine <= 29,
       str(_bare_engine))
 
+
+print("\n[A16b] arch-map 隔离面闸（B7）负向：故意 import 必须红")
+# 正负向都钉：正向看当前仓库干净（_data["isolation"] 为空）；负向在临时目录
+# 造两个坏文件——核心层 import swarm 隔离面、import 已退役 legacy 引擎模块——
+# 证明 arch-map 的 scan_isolation()/check() 真的会报红，而不是一个永远绿的摆设。
+check("arch-map 隔离面正向：当前仓库无 swarm/legacy 隔离违反",
+      not (_data.get("isolation") or []), str(_data.get("isolation")))
+import tempfile as _tempfile
+import shutil as _shutil
+_neg = Path(_tempfile.mkdtemp(prefix="archmap-neg-"))
+try:
+    _troot = _neg / "root"
+    (_troot / "src" / "agent_stack" / "flow").mkdir(parents=True)
+    (_troot / "scripts").mkdir()
+    (_troot / "src" / "agent_stack" / "flow" / "bad_swarm.py").write_text(
+        "from agent_stack.apps.swarm import views\n", encoding="utf-8")
+    (_troot / "src" / "agent_stack" / "flow" / "bad_legacy.py").write_text(
+        "from agent_stack.flow import unit_runner\n", encoding="utf-8")
+    (_troot / "scripts" / "ok_dashboard.py").write_text(
+        "from agent_stack.apps.swarm import views\n", encoding="utf-8")
+    (_old_root, _am._ROOT) = (_am._ROOT, _troot)
+    try:
+        _iso = _am.scan_isolation()
+        _neg_fails = _am.check({"violations": [], "isolation": _iso,
+                                "entrypoints": [], "roles": []})
+    finally:
+        _am._ROOT = _old_root
+finally:
+    _shutil.rmtree(_neg, ignore_errors=True)
+check("负向：核心层 import swarm 隔离面必须红",
+      any(v["rule"] == "swarm_isolation"
+          and v["file"].endswith("bad_swarm.py") for v in _iso), str(_iso))
+check("负向：import 退役 legacy 引擎模块必须红",
+      any(v["rule"] == "legacy_retired"
+          and v["file"].endswith("bad_legacy.py") for v in _iso), str(_iso))
+_ok_swarm = [v for v in _iso if v["file"] == "scripts/ok_dashboard.py"]
+check("负向对照：非白名单入口脚本 import swarm 同样红（只放行两个入口）",
+      bool(_ok_swarm) and all(v["rule"] == "swarm_isolation"
+                               for v in _ok_swarm), str(_ok_swarm))
+check("check() 把隔离违反转成失败项（非静默）",
+      any("隔离面（swarm_isolation）" in f for f in _neg_fails)
+      and any("隔离面（legacy_retired）" in f for f in _neg_fails),
+      str(_neg_fails[:4]))
+
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

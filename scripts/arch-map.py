@@ -11,7 +11,7 @@
 说 11 个单元全 active，实际两个 disabled。要判断"文档说的对不对"，只能回到
 代码本身。这个脚本读 AST 与目录，不读文档——它输出的就是"现在的架构"。
 
-三条判据（`--check`）
+四条判据（`--check`）
 --------------------
 1. **分层方向**：contracts → ports → runtime → gateways → agents → flow →
    apps，任何一条反向 import 都算失败。
@@ -20,6 +20,14 @@
    有同名模块。`scribe` 是历史词表（职责已并入 assembler），只保留提示词
    存档，不再要求一个永远不会被派发的模块。
 3. **入口存在**：控制台列出的入口文件必须真的在仓库里。
+4. **隔离面（B7）**：
+   · swarm 面（`apps/swarm/**`，兼容壳 `apps/swarm_views.py` /
+     `apps/swarm_doctor.py`）只能被 `scripts/agent-dashboard.py`、
+     `scripts/swarm-doctor.py` 与包内互引；核心层/控制台数据层 import 它
+     即失败（防止 swarm 复用线长回主干）。
+   · 已退役的 legacy 引擎模块（`flow/unit_runner.py`、`flow/decompose.py`、
+     `flow/microfix.py`、`flow/turnaround.py`）不得再被任何 src/scripts
+     文件 import（旧分支/旧文档复制回来即红）。
 
 它不判断"设计好不好"——那需要人。它只回答"代码是不是还长成我们以为的样子"。
 """
@@ -64,6 +72,80 @@ def _imports(path: Path) -> set[str]:
     return out
 
 
+#: swarm 隔离面：实现只在 apps/swarm/**；scripts 里只有这两个入口可引用。
+SWARM_SCRIPTS_ALLOWED = {"scripts/agent-dashboard.py", "scripts/swarm-doctor.py"}
+SWARM_SHIM_MODULES = {"agent_stack.apps.swarm_views",
+                      "agent_stack.apps.swarm_doctor"}
+#: 已删除的 legacy 引擎模块（历史文件见 git log --diff-filter=D）：
+#: 从旧分支/旧文档复制回来的 import 必须红。
+RETIRED_LEGACY_MODULES = {
+    "agent_stack.flow.unit_runner",
+    "agent_stack.flow.decompose",
+    "agent_stack.flow.microfix",
+    "agent_stack.flow.turnaround",
+}
+
+
+def _imports_full(path: Path) -> set[str]:
+    """文件的全部 agent_stack 绝对 import（含 `from X import y` 的 y → X.y）。"""
+    import ast
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return set()
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module:
+            base = n.module
+            if base.startswith("agent_stack"):
+                out.add(base)
+                for a in n.names:
+                    if a.name and a.name != "*":
+                        out.add(f"{base}.{a.name}")
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name and a.name.startswith("agent_stack"):
+                    out.add(a.name)
+    return out
+
+
+def _is_swarm_module(mod: str) -> bool:
+    return (mod in SWARM_SHIM_MODULES
+            or mod == "agent_stack.apps.swarm"
+            or mod.startswith("agent_stack.apps.swarm."))
+
+
+def _is_retired_legacy(mod: str) -> bool:
+    return any(mod == r or mod.startswith(r + ".") for r in RETIRED_LEGACY_MODULES)
+
+
+def scan_isolation() -> list[dict]:
+    """B7 隔离面：返回违反「swarm/legacy 物理隔离」的 import 清单。"""
+    bad: list[dict] = []
+    files: list[tuple[Path, str]] = []
+    for p in _src().rglob("*.py"):
+        if "__pycache__" in p.parts:
+            continue
+        files.append((p, p.relative_to(_src()).as_posix()))
+    for p in sorted((_ROOT / "scripts").glob("*.py")):
+        files.append((p, "scripts/" + p.name))
+    for p, rel in files:
+        in_swarm_pkg = rel.startswith("apps/swarm/")
+        for mod in sorted(_imports_full(p)):
+            if _is_swarm_module(mod):
+                # 包内互引、兼容壳、两个入口脚本可以；其余一律隔离
+                if in_swarm_pkg or rel in SWARM_SCRIPTS_ALLOWED \
+                        or rel in {"apps/swarm_views.py", "apps/swarm_doctor.py"}:
+                    continue
+                bad.append({"file": rel, "import": mod, "rule": "swarm_isolation",
+                            "why": "核心层/控制台数据层不得 import swarm 隔离面"
+                                   "（只有 agent-dashboard.py / swarm-doctor.py 入口与兼容壳可以）"})
+            if _is_retired_legacy(mod):
+                bad.append({"file": rel, "import": mod, "rule": "legacy_retired",
+                            "why": "legacy 引擎已删除，禁止再 import 退役模块"})
+    return bad
+
+
 def scan() -> dict:
     from agent_stack.apps import console as C
     data = C.architecture()
@@ -84,6 +166,7 @@ def scan() -> dict:
                             "from": me, "to": other,
                             "why": f"{me}({RANK[me]}) → {other}({RANK[other]}) 向上"})
     data["violations"] = bad
+    data["isolation"] = scan_isolation()
     return data
 
 
@@ -93,6 +176,9 @@ def check(data: dict) -> list[str]:
     fails: list[str] = []
     for v in data.get("violations") or []:
         fails.append(f"分层反向：{v['file']} {v['why']}")
+    for v in data.get("isolation") or []:
+        fails.append(f"隔离面（{v['rule']}）：{v['file']} import {v['import']}"
+                     f" —— {v['why']}")
     for r in AgentRole:
         name = r.value
         # scribe 的历史职责已并入 assembler（flow/roles.py 的可派表里没有它）：
@@ -138,6 +224,12 @@ def show(data: dict) -> None:
             print(f"    {v['file']}  {v['why']}")
     else:
         print("\n  ✓ 没有反向依赖")
+    if data.get("isolation"):
+        print("\n  ✗ 隔离面违反（swarm/legacy）：")
+        for v in data["isolation"]:
+            print(f"    {v['file']}  {v['why']}  [{v['import']}]")
+    else:
+        print("  ✓ 隔离面（swarm/legacy）干净")
 
 
 def main(argv: list[str] | None = None) -> int:

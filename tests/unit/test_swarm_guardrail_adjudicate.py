@@ -62,7 +62,7 @@ def record(key, meta):
 
 
 print("[A] 接线锚点")
-views_src = (ROOT / "src/agent_stack/apps/swarm_views.py").read_text(
+views_src = (ROOT / "src/agent_stack/apps/swarm/views.py").read_text(
     encoding="utf-8")
 html = HTML.read_text(encoding="utf-8")
 check("控制台账本合并旁路裁决",

@@ -56,6 +56,37 @@ def _dash_token() -> str:
         return ""
 
 
+#: 依赖 Linux 专属隔离（bwrap/tmpfs）的金丝雀项：非 Linux 上无法用同一套
+#: 断言复现（与 tests/run-local.py 的 PLATFORM_SKIP 同口径）。跳过行带
+#: skipped=True、按“不通过也不失败”记账——绝不把平台缺口伪装成绿的通过数，
+#: 也不把它当退化。
+PLATFORM_SKIP = {
+    "invariants": "依赖 Linux 沙箱隔离（bwrap/tmpfs）与 POSIX 命令",
+}
+
+
+#: 与 tests/run-local.py::EXTERNAL_DEPS 同口径：依赖仓库外 Hermes 运行时
+#: 文件的金丝雀项，文件不在时按“跳过（缺什么写清楚）”记账而不是判红——
+#: 这台机器没有那份运行时，把它记成失败只会掩盖真正的回归。
+EXTERNAL_DEPS = {
+    "core": ("~/.hermes/autonomous/agent_communication.py",
+             "外部 Hermes 运行时的消息库"),
+}
+
+
+def _platform_skipped(tid: str) -> bool:
+    return tid in PLATFORM_SKIP and not sys.platform.startswith("linux")
+
+
+def _external_dep_missing(tid: str) -> str:
+    dep = EXTERNAL_DEPS.get(tid)
+    if not dep:
+        return ""
+    rel, what = dep
+    path = HOME / rel.removeprefix("~/")
+    return "" if path.exists() else f"{rel}（{what}）"
+
+
 # (id, 说明, 命令, 超时秒)
 def tasks() -> list[tuple[str, str, str, int]]:
     tok = _dash_token()
@@ -76,6 +107,17 @@ def run(only: set[str] | None = None) -> list[dict]:
     out = []
     for tid, desc, cmd, timeout in tasks():
         if only is not None and tid not in only:
+            continue
+        if _platform_skipped(tid):
+            out.append({"id": tid, "desc": desc, "ok": True, "skipped": True,
+                        "rc": 0, "duration": 0.0,
+                        "tail": f"跳过（非 Linux）：{PLATFORM_SKIP[tid]}"})
+            continue
+        missing = _external_dep_missing(tid)
+        if missing:
+            out.append({"id": tid, "desc": desc, "ok": True, "skipped": True,
+                        "rc": 0, "duration": 0.0,
+                        "tail": f"跳过（缺仓库外依赖）：{missing}"})
             continue
         t0 = time.time()
         try:
@@ -158,16 +200,23 @@ def main() -> int:
     _out.parent.mkdir(parents=True, exist_ok=True)
     _out.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     for r in rows:
-        mark = "✓" if r["ok"] else "✗"
+        mark = "–" if r.get("skipped") else ("✓" if r["ok"] else "✗")
         tag = "（重跑）" if r.get("retried") else ""
         print(f"  {mark} {r['id']:<11}{r['duration']:>6}s  {tag}{r['tail'][:60]}")
+
+    def _tally() -> str:
+        passed = sum(1 for r in rows if r["ok"] and not r.get("skipped"))
+        skipped = sum(1 for r in rows if r.get("skipped"))
+        base = f"{passed}/{len(rows)} 通过"
+        return f"{base}，跳过 {skipped}" if skipped else base
+
     if a.cmd == "baseline":
         print(save_baseline(rows)); return 0
     if a.cmd == "run":
-        print(f"{sum(1 for r in rows if r['ok'])}/{len(rows)} 通过"); return 0
+        print(_tally()); return 0
     if a.cmd == "snapshot":
         # 永远 0：快照本身不是判断，判断在调用方（对比前后两次）。
-        print(f"快照 {sum(1 for r in rows if r['ok'])}/{len(rows)} 通过 → {_out}")
+        print(f"快照 {_tally()} → {_out}")
         return 0
     ok, why = check(rows)
     print(why)

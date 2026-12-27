@@ -32,6 +32,23 @@
 | 管理者提议 | P2 | 只能提议，经探索核实后才立项 |
 | 自主探索 | P3 | 系统空闲时自己找的活 |
 
+## 响应信封与版本（schema_version）
+
+外部 HTTP 接口（`scripts/agent-gateway.py`）与 `agent_stack` 工具组返回的每个 JSON
+对象都是同一个信封：
+
+```json
+{ "ok": true, "schema_version": 1, "...": "各路由自己的字段" }
+```
+
+- `schema_version` 的单一事实源是 `src/agent_stack/gateways/external/api.py::SCHEMA_VERSION`，
+  网关在唯一出口 `_send` 统一盖章——成功、错误（`ok:false`）、POST 提交回执全部有。
+- 各路由顶层字段集合冻结在 `tests/fixtures/external_api_schema.json` 快照里，
+  由 `tests/unit/test_agent_gateway.py` 断言对比：字段增删/改名让测试变红，
+  改代码的人必须 bump `SCHEMA_VERSION` 并刷新快照（`AGENT_STACK_UPDATE_SCHEMA_SNAPSHOT=1`）。
+- 下游消费方：**读到比自己认识的更大的 `schema_version` 就应拒绝自动解析、降级为人工看**；
+  同版本内字段只会按快照稳定存在。
+
 ## 你的工具
 
 | 工具 | 干什么 | 什么时候用 |

@@ -104,6 +104,7 @@ def main() -> int:
                 check("提交成功", code == 200 and body.get("ok"), str(body))
                 topic = str(body.get("topic") or "")
                 check("返回 topic", bool(topic), str(body))
+                post_submit_keys = sorted(body.keys()) if isinstance(body, dict) else []
 
                 code, body = _call(url + "/v1/tasks", token="tkn")
                 names = [t.get("name") for t in body.get("topics") or []]
@@ -153,6 +154,54 @@ def main() -> int:
                     extra={"Host": "evil.example.com"})
                 check("伪造 Host 被拒（DNS rebinding）",
                       code == 403, f"{code} {body}")
+
+                # ── B8：外部 API schema 快照 + schema_version ─────────────
+                # 1) 每个 JSON 响应（成功/错误/POST）都要带整数 schema_version，
+                #    值与 api.SCHEMA_VERSION 单一事实源一致；
+                # 2) 各路由顶层字段集合与 tests/fixtures/external_api_schema.json
+                #    快照一一相等——字段增删/改名会让本断言变红，迫使改代码的人
+                #    bump SCHEMA_VERSION 并刷新快照（刷新：AGENT_STACK_UPDATE_SCHEMA_SNAPSHOT=1）。
+                from agent_stack.gateways.external import api as EXT_API
+                schema_probe = {
+                    "GET /": url + "/",
+                    "GET /v1/health": url + "/v1/health",
+                    "GET /v1/status": url + "/v1/status",
+                    "GET /v1/agents": url + "/v1/agents",
+                    "GET /v1/tasks": url + "/v1/tasks",
+                    "GET /v1/tasks/<name>": url + f"/v1/tasks/{quoted}",
+                    "GET /v1/tasks/<name>/transcripts": url + f"/v1/tasks/{quoted}/transcripts",
+                    "GET /v1/deliveries": url + "/v1/deliveries",
+                    "GET /v1/missing": url + "/v1/does-not-exist",
+                }
+                shapes = {"POST /v1/tasks": post_submit_keys}
+                for label, u in schema_probe.items():
+                    _c, _b = _call(u, token="tkn")
+                    check(f"响应带 schema_version（{label}）",
+                          isinstance(_b, dict)
+                          and _b.get("schema_version") == EXT_API.SCHEMA_VERSION,
+                          str(_b)[:160])
+                    shapes[label] = sorted(_b.keys()) if isinstance(_b, dict) else []
+                snap_path = ROOT / "tests" / "fixtures" / "external_api_schema.json"
+                snap = {"schema_version": EXT_API.SCHEMA_VERSION, "routes": shapes}
+                if os.environ.get("AGENT_STACK_UPDATE_SCHEMA_SNAPSHOT") == "1":
+                    snap_path.write_text(
+                        json.dumps(snap, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+                        encoding="utf-8")
+                golden = json.loads(snap_path.read_text(encoding="utf-8"))
+                check("schema 快照版本与 SCHEMA_VERSION 一致（bump 后须刷新快照）",
+                      golden.get("schema_version") == EXT_API.SCHEMA_VERSION,
+                      f"snapshot={golden.get('schema_version')} code={EXT_API.SCHEMA_VERSION}")
+                drift = {}
+                for label in sorted(set(shapes) | set(golden.get("routes") or {})):
+                    got = shapes.get(label)
+                    want = (golden.get("routes") or {}).get(label)
+                    if got != want:
+                        drift[label] = {
+                            "missing_in_response": sorted(set(want or []) - set(got or [])),
+                            "new_in_response": sorted(set(got or []) - set(want or [])),
+                        }
+                check("外部 API 响应字段与快照一致（漂移须 bump SCHEMA_VERSION 并刷新快照）",
+                      not drift, str(drift)[:400])
             finally:
                 server.shutdown()
                 server.server_close()

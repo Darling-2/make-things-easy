@@ -1,0 +1,85 @@
+{
+ "routes": {
+  "GET /": [
+   "ok",
+   "routes",
+   "schema_version",
+   "service",
+   "version"
+  ],
+  "GET /v1/agents": [
+   "default",
+   "drivers",
+   "ok",
+   "roles",
+   "schema_version"
+  ],
+  "GET /v1/deliveries": [
+   "count",
+   "deliveries",
+   "ok",
+   "schema_version",
+   "stats"
+  ],
+  "GET /v1/health": [
+   "at",
+   "ok",
+   "platform",
+   "python",
+   "schema_version",
+   "version"
+  ],
+  "GET /v1/missing": [
+   "error",
+   "ok",
+   "schema_version"
+  ],
+  "GET /v1/status": [
+   "at",
+   "deliveries",
+   "external",
+   "health",
+   "how_to",
+   "inflight",
+   "ok",
+   "queues",
+   "schema_version",
+   "topics"
+  ],
+  "GET /v1/tasks": [
+   "count",
+   "ok",
+   "schema_version",
+   "topics"
+  ],
+  "GET /v1/tasks/<name>": [
+   "engine",
+   "goal",
+   "ok",
+   "origin",
+   "phase",
+   "root",
+   "schema_version",
+   "terminal_outcome",
+   "topic",
+   "total_units",
+   "tree",
+   "units"
+  ],
+  "GET /v1/tasks/<name>/transcripts": [
+   "keys",
+   "ok",
+   "schema_version",
+   "topic"
+  ],
+  "POST /v1/tasks": [
+   "created",
+   "error",
+   "ok",
+   "quota",
+   "schema_version",
+   "topic"
+  ]
+ },
+ "schema_version": 1
+}

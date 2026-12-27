@@ -1031,6 +1031,28 @@ def intake_admission_problems(cfg: dict) -> list[str]:
     return problems
 
 
+def unit_panel_problems(cfg: dict) -> list[str]:
+    """面板 unit.* 的语义自检（doctor / 控制台共用）。
+
+    受理解闸与 ``intake_admission_problems`` 同源，避免 doctor 手抄一份规则
+    后与真实入口分叉（历史上动态预算已允许 max_total_units=0，doctor 仍报
+    fail-closed）。``wave_size`` 是面板旋钮约束，不在受理解闸里，单独校验。
+    """
+    problems = list(intake_admission_problems(cfg))
+    u = cfg.get("unit") if isinstance(cfg, dict) else None
+    u = u if isinstance(u, dict) else {}
+    ws = u.get("wave_size")
+    if not (isinstance(ws, int) and not isinstance(ws, bool) and 1 <= ws <= 8):
+        msg = f"unit.wave_size 必须是 [1,8] 的整数（当前 {ws!r}）"
+        if msg not in problems:
+            problems.append(msg)
+    if as_bool(u.get("adapt_promotion")) and not _unit_bool(u, "b3_gate_passed"):
+        msg = "adapt_promotion 开但 b3_gate_passed=false（提升触发需评测证据+人审）"
+        if msg not in problems:
+            problems.append(msg)
+    return problems
+
+
 def intake_admission() -> dict:
     """受理入口统一闸：读配置并判定，未过闸 raise ValueError；返回 unit.* 视图。
 

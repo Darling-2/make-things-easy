@@ -336,6 +336,29 @@ try:
     check("闸缺省口径：unit 段被写成非对象 → 单条形状违规",
           len(L.unit_gate_problems({"unit": 5})) == 1
           and "必须是对象" in L.unit_gate_problems({"unit": 5})[0], "")
+    check("面板自检与受理解闸同源：当前配置零违规（动态预算不误报）",
+          L.unit_panel_problems(disk) == [], str(L.unit_panel_problems(disk)))
+    _nodyn = json.loads(json.dumps(disk))
+    _nodyn["unit"]["dynamic_budget"] = False
+    _nodyn["unit"]["max_total_units"] = 0
+    check("面板自检：关闭动态预算后 max_total_units=0 仍报违规",
+          any("max_total_units" in p for p in L.unit_panel_problems(_nodyn)),
+          str(L.unit_panel_problems(_nodyn)))
+    _badws = json.loads(json.dumps(disk))
+    _badws["unit"]["wave_size"] = 9
+    check("面板自检：wave_size 超出 [1,8] 报违规",
+          any("wave_size" in p for p in L.unit_panel_problems(_badws)),
+          str(L.unit_panel_problems(_badws)))
+    _nocut = {"unit": {"intake_cutover": False, "wave_size": 1}}
+    check("面板自检：cutover 未开给出受理解闸提示",
+          any("intake_cutover" in p for p in L.unit_panel_problems(_nocut)),
+          str(L.unit_panel_problems(_nocut)))
+    _adap = json.loads(json.dumps(disk))
+    _adap["unit"]["b3_gate_passed"] = False
+    _adap["unit"]["adapt_promotion"] = True
+    check("面板自检：adapt_promotion 开但 b3_gate_passed=false 报违规",
+          any("adapt_promotion" in p for p in L.unit_panel_problems(_adap)),
+          str(L.unit_panel_problems(_adap)))
 finally:
     for _a, _v in _REAL.items():
         setattr(L, _a, _v)

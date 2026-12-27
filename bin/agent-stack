@@ -1762,35 +1762,23 @@ cmd_unit() {
   # unit.* 语义一致性（B4+ 登记债清偿）：load() 的 fail-closed 闸管"能不能
   # 跑"，doctor 管"配置说话算不算数"。
   if python3 - <<'PY' 2>/dev/null
-import json, pathlib, sys
-import os
+import json, os, pathlib, sys
+from agent_stack import limits
 p = pathlib.Path(os.environ["AGENT_STACK_ROOT"]) / "config" / "limits.json"
 try:
     d = json.loads(p.read_text(encoding="utf-8"))
 except Exception as e:
     print(f"      unit 限额面板读不动：{type(e).__name__}")
     sys.exit(1)
-u = d.get("unit") or {}
-problems = []
-if u.get("intake_cutover"):
-    for k in ("topic_max_calls", "topic_max_tokens",
-              "topic_max_active_wall_h", "max_total_units"):
-        v = u.get(k)
-        if not (isinstance(v, (int, float)) and v > 0):
-            problems.append(f"cutover 开但 {k} 未配正数（fail-closed 会拒提交）")
-    if int(u.get("max_depth") or 1) > 1 and not u.get("b3_gate_passed"):
-        problems.append("max_depth>1 但 b3_gate_passed=false（深度放开三条件未满足）")
-if u.get("adapt_promotion") and not u.get("b3_gate_passed"):
-    problems.append("adapt_promotion 开但 b3_gate_passed=false（提升触发需评测证据+人审）")
-ws = u.get("wave_size")
-if not (isinstance(ws, int) and 1 <= ws <= 8):
-    problems.append(f"wave_size 必须是 [1,8] 的整数（当前 {ws}）")
+problems = limits.unit_panel_problems(d)
 if problems:
     for x in problems:
         print(f"      ✗ {x}")
     sys.exit(1)
+u = d.get("unit") or {}
 print(f"      cutover={bool(u.get('intake_cutover'))} max_depth="
-      f"{u.get('max_depth', 1)} wave_size={ws} "
+      f"{u.get('max_depth', 1)} wave_size={u.get('wave_size')} "
+      f"dynamic_budget={bool(u.get('dynamic_budget'))} "
       f"adapt_promotion={bool(u.get('adapt_promotion'))} "
       f"b3_gate_passed={bool(u.get('b3_gate_passed'))}")
 PY

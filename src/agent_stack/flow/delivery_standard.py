@@ -567,6 +567,14 @@ def render_result_md(card: dict) -> str:
     brief = c.get("brief") or {}
     scorecard = c.get("scorecard") or {}
     delivery = c.get("delivery") or {}
+    # 终态（closed/failed/quarantined）允许 closed_reason 为空（例如 Quad
+    # 正常关单只写 terminal_outcome）；此时不能把“已结束”说成“尚未结束”。
+    outcome_text = str(c.get("closed_reason") or "").strip()
+    if not outcome_text:
+        if str(c.get("phase") or "") in ("closed", "failed", "quarantined"):
+            outcome_text = str(c.get("outcome") or "").strip() or "已结束"
+        else:
+            outcome_text = "尚未结束"
     lines = [
         f"# 交付结果卡 · {c.get('topic') or ''}",
         "",
@@ -576,7 +584,7 @@ def render_result_md(card: dict) -> str:
         "",
         f"- 状态：`{c.get('phase') or '?'}`"
         + (f"（{c.get('outcome')}）" if c.get("outcome") else ""),
-        "- 结局：" + (c.get("closed_reason") or "尚未结束"),
+        "- 结局：" + outcome_text,
     ]
     if brief.get("task_type"):
         lines.append(f"- 任务类型：`{brief.get('task_type')}`"

@@ -172,6 +172,19 @@ scripts/supply-status.py       只读观测：每路权重/停顿/统计 + 探�
 瞬态且同池有健康候选 → `rotate_target`（等待 0）；无候选 → `Retry-After`/退避后 `wait_retry`，
 预算不够 → `surface`；Magpie 在线瞬态 → `surface`（不叠加本地等待/冷却）。
 
+**「等多久」与「够不够等」也只归 `decide`**：调用方不再各算一份等待。
+`session._rate_retry` 只把策略输入（env `AGENT_STACK_MODEL_RATE_WAIT_S` 覆盖 / 上游
+`Retry-After` / 默认 15s，见 `session._rate_wait_s`）作为 `retry_wait_s=` 传入，同时把
+「剩余时间 − 60s 收尾余量」作为 `budget_s=`，由 `decide` 判 `wait_retry` 还是 `surface`；
+`api_agent` 的瞬态重试用 `wait_base_s=1.5 / wait_cap_s=8.0 / jitter` 表达原有短退避口径，
+同样直接执行 `decide().wait_s`。`backoff_s` 公式在 `src` 里只有 `resilience.py` 一处调用点。
+
+分工边界（三层不重叠）：
+- `resilience.decide()` / `backoff_s()`：**当次调用**的失败证据 → 动作 + 等待（进程内纯函数）；
+- `resilience.ConcurrentPool` + `agents/supply_pool.py`：**多路供应**的权重/停顿/持久化；
+- `policy.fail()` / `available()`：**模型账本**冷却（跨会话、跨 Topic 的「这个模型现在别用」，
+  分类仍复用 `failure.classify`，宽度看账本侧共享池/RPD/精确 `cool=N`）。三者不互相重算对方的口径。
+
 ### 5.4 会话当轮改派
 
 `session.run` 取得会话槽后：`supply_pool.enabled` 且未点名 `agent` 时，按池抽样并作为本次

@@ -1003,6 +1003,29 @@ check("import_state 恢复供应商节奏事实（tight/429/成功计数）",
       and snap_i["rate_429"] == snap_429["rate_429"] + 10,
       (n_imp, snap_i))
 
+print("\n[J] F4 单一策略：等待时长与预算判定都归 decide()（调用方只执行）")
+# 会话层（env 覆盖 / Retry-After / 默认 15s）只能把期望等待作为
+# retry_wait_s 传进来，由 decide 统一判预算——避免「两处各算一份 429 等待」。
+act = R.decide(ev429, retry_wait_s=15.0)
+check("retry_wait_s 覆盖退避并原样成为 wait_s",
+      act.kind == R.WAIT_RETRY and act.wait_s == 15.0, act)
+check("retry_wait_s 同样受预算判定（budget < wait → surface）",
+      R.decide(ev429, retry_wait_s=15.0, budget_s=10.0).kind == R.SURFACE)
+act = R.decide(ev429, retry_wait_s=0.0, attempt=1)
+check("retry_wait_s=0（测试/立即重试）→ wait_retry 且等待 0",
+      act.kind == R.WAIT_RETRY and act.wait_s == 0.0, act)
+ev429b = F.classify("HTTP 429 too many requests")
+check("无 Retry-After 的 429 是 RATE_LIMITED 且 retry_after_s=0",
+      ev429b.kind == F.RATE_LIMITED and float(ev429b.retry_after_s or 0) == 0,
+      ev429b)
+for attempt, expect in ((0, 1.5), (1, 3.0), (2, 6.0), (3, 8.0)):
+    got = R.decide(ev429b, attempt=attempt, wait_base_s=1.5, wait_cap_s=8.0,
+                   jitter=False)
+    check(f"API 短退避口径 attempt={attempt} → {expect}s",
+          got.kind == R.WAIT_RETRY and got.wait_s == expect, got)
+got = R.decide(ev429b, attempt=0, wait_base_s=1.5, wait_cap_s=8.0)
+check("默认抖动退避仍在 [0, base] 内", 0.0 <= got.wait_s <= 1.5, got)
+
 print("\n" + "=" * 50)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

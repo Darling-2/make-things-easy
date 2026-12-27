@@ -1,4 +1,4 @@
-"""Quad-Step Unit 契约：九态、合法转移与树形调度字段。"""
+"""Quad-Step Unit 契约：九态、合法转移、三轴状态合法性矩阵与树形调度字段。"""
 
 from __future__ import annotations
 
@@ -60,6 +60,109 @@ ALLOWED_TRANSITIONS = {
     QuadPhase.COMPLETED.value: set(),
     QuadPhase.FAILED.value: set(),
 }
+
+# ── 三轴状态合法性矩阵（ADR-0009 / F2）──────────────────────────────
+# phase × schedule_state × control_state 的允许组合**只在这一处定义**：
+# 调度/干预/返工/诊断问"这个状态合法吗"一律走 validate_state()，不再各自
+# 写 if。规则即文档（下面 R1–R7，每条都注了现役写入点）；LEGAL_STATES 由
+# 规则程序化展开成全枚举集合，供单测做正向（集合内⇒无违规）+ 负向（集合外
+# ⇒有违规）对照。
+#
+# 兼容口径：from_dict 仍只做原有归一（终态 ready→done 与枚举域校验），**不**
+# 因新规则拒收旧记录——旧记录可能带着历史不合规组合（如旧版暂停闭包扫进
+# 终态后代的 paused+done）；这类记录用 audit_unit_states() 巡检报告，不自动改。
+UNIT_TERMINAL_PHASES = frozenset({QuadPhase.COMPLETED.value,
+                                  QuadPhase.FAILED.value})
+#: 干预封锁态：被人工暂停/待暂停/请求暂停的 Unit 不得被派活。
+INTERVENTION_CONTROL_STATES = frozenset({ControlState.REQUESTED.value,
+                                         ControlState.PAUSING.value,
+                                         ControlState.PAUSED.value})
+
+
+def validate_state(phase: str, schedule_state: str,
+                   control_state: str) -> list[str]:
+    """校验三轴组合；返回违规说明列表（空列表 = 合法）。
+
+    规则：
+    R1 枚举域：三轴取值必须都在各自枚举里（其余规则都建立在域内取值上）。
+    R2 终态 ⇒ done：COMPLETED/FAILED 的 schedule_state 必须是 done
+       （store.transition / complete_unit / escalation 强制写 done）。
+    R3 done ⇒ 终态或 retired：非终态且未退役的 Unit 不得是 done——它在调度器
+       （只派 ready）和控制台"未完成"视图里都会消失，是幽灵 Unit。
+    R4 干预态 ⇒ blocked：requested/pausing/paused 必为 blocked
+       （quad_intervention 写这些状态时同时写 BLOCKED + blocked_by=["intervention"]）。
+    R5 retired ⇒ done：退役是"收尾"，与终态同口径（quad_intervention /
+       quad_runner 替代退役 / promotion 均写 RETIRED+DONE）。
+    R6 running ⇒ 非终态且 control ∈ {running, replanning}：正在跑的 Unit 不可能
+       同时被暂停/封锁/退役（_step_unit 写 RUNNING 前已拒绝干预态）。
+    R7 replanning 不能在终态（重规划态只描述"未完成的活"）。
+    """
+    phases = {p.value for p in QuadPhase}
+    schedules = {s.value for s in ScheduleState}
+    controls = {c.value for c in ControlState}
+    bad: list[str] = []
+    if str(phase) not in phases:
+        bad.append(f"R1 phase 非法：{phase!r}")
+    if str(schedule_state) not in schedules:
+        bad.append(f"R1 schedule_state 非法：{schedule_state!r}")
+    if str(control_state) not in controls:
+        bad.append(f"R1 control_state 非法：{control_state!r}")
+    if bad:
+        return bad
+    terminal = phase in UNIT_TERMINAL_PHASES
+    if terminal and schedule_state != ScheduleState.DONE.value:
+        bad.append(f"R2 终态 Unit({phase}) 的 schedule_state 必须是 done，"
+                   f"实际 {schedule_state!r}")
+    if (schedule_state == ScheduleState.DONE.value and not terminal
+            and control_state != ControlState.RETIRED.value):
+        bad.append(f"R3 非终态且未退役的 Unit({phase}/{control_state}) 不得是 "
+                   f"done（会从调度器消失）")
+    if (control_state in INTERVENTION_CONTROL_STATES
+            and schedule_state != ScheduleState.BLOCKED.value):
+        bad.append(f"R4 干预态 control={control_state!r} 必须 blocked，"
+                   f"实际 schedule_state={schedule_state!r}")
+    if (control_state == ControlState.RETIRED.value
+            and schedule_state != ScheduleState.DONE.value):
+        bad.append(f"R5 retired 必须 done，实际 schedule_state={schedule_state!r}")
+    if schedule_state == ScheduleState.RUNNING.value and (
+            terminal or control_state not in {ControlState.RUNNING.value,
+                                              ControlState.REPLANNING.value}):
+        bad.append(f"R6 running 要求非终态且 control∈{{running,replanning}}，"
+                   f"实际 phase={phase!r} control={control_state!r}")
+    if control_state == ControlState.REPLANNING.value and terminal:
+        bad.append(f"R7 replanning 不能在终态({phase})")
+    return bad
+
+
+def _build_legal_states() -> frozenset[tuple[str, str, str]]:
+    return frozenset(
+        (p.value, s.value, c.value)
+        for p in QuadPhase for s in ScheduleState for c in ControlState
+        if not validate_state(p.value, s.value, c.value))
+
+
+#: 全枚举合法三轴组合（9 phase × 4 schedule × 6 control = 216 里筛选出的合法集）。
+LEGAL_STATES: frozenset[tuple[str, str, str]] = _build_legal_states()
+
+
+def audit_unit_states(records) -> dict:
+    """旧记录三轴巡检（**只报告不改**）：records 为 unit dict 或 QuadUnit 的可迭代。
+
+    返回 {"checked": int, "violations": [{"unit_id", "violations": [...]}]}；
+    合规记录的 violations 为空列表。坏记录字段缺失按空串处理（R1 会报出来）。
+    """
+    rows: list[dict] = []
+    violations: list[dict] = []
+    for rec in records or []:
+        d = rec.to_dict() if isinstance(rec, QuadUnit) else dict(rec or {})
+        rows.append(d)
+        bad = validate_state(str(d.get("phase") or ""),
+                             str(d.get("schedule_state") or ""),
+                             str(d.get("control_state") or ""))
+        if bad:
+            violations.append({"unit_id": str(d.get("unit_id") or ""),
+                               "violations": bad})
+    return {"checked": len(rows), "violations": violations}
 
 
 @dataclass(frozen=True)
@@ -190,3 +293,7 @@ class QuadUnit:
 
     def can_transition(self, to_phase: str) -> bool:
         return str(to_phase) in ALLOWED_TRANSITIONS.get(self.phase, set())
+
+    def state_violations(self) -> list[str]:
+        """本 Unit 当前三轴组合的违规列表（空 = 合法）；判断只有 validate_state 一处。"""
+        return validate_state(self.phase, self.schedule_state, self.control_state)

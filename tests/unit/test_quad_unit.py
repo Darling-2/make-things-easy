@@ -2168,5 +2168,107 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(after, before)
 
 
+class StateMatrixTests(unittest.TestCase):
+    """F2/ADR-0009：三轴状态合法性矩阵全枚举（正向 + 负向）+ 旧记录巡检。
+
+    判断只有一处（contracts.unit.validate_state）；LEGAL_STATES 由同一规则
+    展开，本套件钉住 9 phase × 4 schedule × 6 control = 216 组合的每一个：
+    集合内⇒无违规、集合外⇒有违规且命中对应规则号。
+    """
+
+    def test_full_enumeration_matches_legal_states(self):
+        from agent_stack.contracts import unit as CU
+        phases = [p.value for p in CU.QuadPhase]
+        scheds = [s.value for s in CU.ScheduleState]
+        ctrls = [c.value for c in CU.ControlState]
+        self.assertEqual((len(phases), len(scheds), len(ctrls)), (9, 4, 6))
+        seen = 0
+        for p in phases:
+            for s in scheds:
+                for c in ctrls:
+                    seen += 1
+                    bad = CU.validate_state(p, s, c)
+                    legal = (p, s, c) in CU.LEGAL_STATES
+                    self.assertEqual(bad == [], legal,
+                                     f"{p}/{s}/{c} bad={bad} legal={legal}")
+        self.assertEqual(seen, 216)
+        self.assertGreater(len(CU.LEGAL_STATES), 0)
+        self.assertLess(len(CU.LEGAL_STATES), 216)
+
+    def test_known_illegal_combinations_rejected(self):
+        from agent_stack.contracts import unit as CU
+        cases = [
+            ("EXECUTING", "ready", "paused", "R4"),
+            ("EXECUTING", "running", "paused", "R6"),
+            ("COMPLETED", "ready", "running", "R2"),
+            ("FAILED", "blocked", "running", "R2"),
+            ("EXECUTING", "done", "running", "R3"),
+            ("EXECUTING", "ready", "retired", "R5"),
+            ("COMPLETED", "done", "replanning", "R7"),
+            ("BOGUS", "ready", "running", "R1"),
+            ("EXECUTING", "bogus", "running", "R1"),
+            ("EXECUTING", "ready", "bogus", "R1"),
+        ]
+        for p, s, c, code in cases:
+            bad = CU.validate_state(p, s, c)
+            self.assertTrue(any(v.startswith(code) for v in bad),
+                            f"{p}/{s}/{c} 应命中 {code} -> {bad}")
+
+    def test_known_legal_combinations_accepted(self):
+        from agent_stack.contracts import unit as CU
+        legal = [
+            ("INIT", "ready", "running"), ("MICRO_PLANNING", "ready", "running"),
+            ("EXECUTING", "running", "running"),
+            ("EXECUTING", "running", "replanning"),
+            ("EXECUTING", "blocked", "running"),
+            ("EXECUTING", "blocked", "requested"),
+            ("EXECUTING", "blocked", "pausing"),
+            ("EXECUTING", "blocked", "paused"),
+            ("WAITING_CHILDREN", "blocked", "running"),
+            ("EXECUTING", "done", "retired"),
+            ("COMPLETED", "done", "running"), ("FAILED", "done", "running"),
+            ("COMPLETED", "done", "retired"),
+            ("INIT", "blocked", "paused"),
+            ("MACRO_PLANNING", "ready", "running"),
+        ]
+        for p, s, c in legal:
+            self.assertEqual(CU.validate_state(p, s, c), [], f"{p}/{s}/{c}")
+
+    def test_from_dict_stays_lenient_and_state_violations_reports(self):
+        from agent_stack.contracts import unit as CU
+        ok = CU.QuadUnit.from_dict({
+            "unit_id": "u", "topic_id": "t", "parent_id": None, "goal": "g",
+            "phase": "COMPLETED", "schedule_state": "ready"})
+        self.assertEqual(ok.schedule_state, "done")  # 既有归一不变
+        self.assertEqual(ok.state_violations(), [])
+        legacy = CU.QuadUnit.from_dict({
+            "unit_id": "u", "topic_id": "t", "parent_id": None, "goal": "g",
+            "phase": "EXECUTING", "schedule_state": "ready",
+            "control_state": "paused"})
+        # 兼容口径：from_dict 不因新规则拒收旧记录；巡检能报出规则号，不自动改
+        self.assertTrue(any("R4" in v for v in legacy.state_violations()))
+
+    def test_audit_unit_states_reports_without_modifying(self):
+        from agent_stack.contracts import unit as CU
+        rows = [
+            {"unit_id": "ok1", "phase": "EXECUTING",
+             "schedule_state": "running", "control_state": "running"},
+            {"unit_id": "ok2", "phase": "COMPLETED",
+             "schedule_state": "done", "control_state": "running"},
+            {"unit_id": "old_terminal_paused", "phase": "FAILED",
+             "schedule_state": "done", "control_state": "paused"},
+            {"unit_id": "ghost", "phase": "EXECUTING",
+             "schedule_state": "done", "control_state": "running"},
+            {"unit_id": "broken", "phase": "??",
+             "schedule_state": "ready", "control_state": "running"},
+        ]
+        snap = json.loads(json.dumps(rows))
+        rep = CU.audit_unit_states(rows)
+        self.assertEqual(rep["checked"], 5)
+        self.assertEqual([v["unit_id"] for v in rep["violations"]],
+                         ["old_terminal_paused", "ghost", "broken"])
+        self.assertEqual(rows, snap)  # 只报告不改
+
+
 if __name__ == "__main__":
     unittest.main()

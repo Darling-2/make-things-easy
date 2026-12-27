@@ -25,7 +25,7 @@
 | `manifest.webmanifest`、`icon-*.png` | 同名路径 | PWA 图标与清单（`start_url=/console`） |
 | `vendor/light-ui/` | `/vendor/light-ui/*` | 本地 vendored UI 组件（含 LICENSE/NOTICE） |
 
-控制台样式/脚本是同源独立文件，`flow`/`obs` 仍内联在自身 HTML 里
+控制台样式/脚本是同源独立文件；`flow`/`obs`/`cockpit` 仍内联在自身 HTML 里
 （零外链、离线可用）；曾经声称三页共享的 `base.css` 无任何页面引用，
 已删除，不要恢复成「共享」名义的死文件。新增静态资产先登记进服务脚本
 `STATIC_ROUTES` 白名单（精确路由，不给目录遍历），再同步本表。
@@ -34,9 +34,6 @@
 不再隐形；它仍消费 `TaskCockpit v1` 投影，页面独立存在。**是否升为默认入口**
 （`/` 与 PWA `start_url` 改指它，console 降为运维下钻）或折进 console 总览，
 仍待后续产品拍板。
-
-各页样式内联在自身 HTML 里（零外链、离线可用）；曾经声称三页共享的
-`base.css` 无任何页面引用，已删除，不要恢复成「共享」名义的死文件。
 
 ## 服务方式
 

@@ -71,10 +71,10 @@ SERVICE_FILE = {
 DRIVER_KINDS = [
     {"kind": "cli", "aliases": ["hermes", "command"],
      "label": "本机 CLI agent", "label_en": "Local CLI agent",
-     "desc": "壳内本机 CLI：按 manifest 的 argv 模板启动（claude / codex / …），或默认 Hermes；模型、账号、MCP、工具权限都归该 CLI 自己管。",
-     "desc_en": "Local CLI inside the shell: launched via the manifest argv template (claude / codex / …) or the default Hermes; model, account, MCP and tool permissions stay with that CLI.",
-     "needs": "command 或 config/agents.d manifest（内置清单 10 个名称）",
-     "needs_en": "command, or a config/agents.d manifest (10 built-in names)"},
+     "desc": "壳内本机 CLI：按 manifest 的 argv 模板启动（claude / codex / …），默认 agent 由 config/agents.json 决定；模型、账号、MCP、工具权限都归该 CLI 自己管。",
+     "desc_en": "Local CLI inside the shell: launched via the manifest argv template (claude / codex / …), with the default agent declared in config/agents.json; model, account, MCP and tool permissions stay with that CLI.",
+     "needs": "command 或 config/agents.d manifest（内置清单见 agents/manifests.py）",
+     "needs_en": "command, or a config/agents.d manifest (built-in list in agents/manifests.py)"},
     {"kind": "http", "aliases": [],
      "label": "HTTP agent", "label_en": "HTTP agent",
      "desc": "任意 HTTP agent 端点：envelope（本系统信封）或 openai 兼容协议；请求/响应写进转录与产物。",
@@ -121,7 +121,7 @@ DRIVER_KINDS = [
 KIND_ALIAS = {"hermes": "cli", "command": "cli", "agents_sdk": "openai_agents"}
 
 ENTRYPOINTS = [
-    ("scripts/flow.py", "推进器：阶段机 + 常驻循环 + CLI"),
+    ("scripts/flow.py", "Quad 引擎推进器 + 提交 / Brief / Result CLI"),
     ("scripts/autonomy.py", "自主探索驱动器：体检 → 调研 → 审查 → 立项"),
     ("scripts/agent-dashboard.py", "控制台 HTTP 服务（本页）"),
     ("scripts/agent-gateway.py", "Agent 接口：任何系统/agent 的 HTTP 提交与取回"),

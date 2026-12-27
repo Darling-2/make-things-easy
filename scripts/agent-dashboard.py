@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""agent-dashboard.py — 实时多智能体活动看板（纯标准库）
+"""agent-dashboard.py — agent-stack 控制面 HTTP 服务（纯标准库）
 
-它回答一个问题：**每个 agent 现在在干什么？**
-
-数据来源（全部本地读取，不调外部 API）
-  message_queue/*/*.json   agent 之间的消息流
-  logs/agent-bridge.log    投递日志（谁在什么时候收到/完成了什么）
-  tasks/{queued,running,completed,failed}  任务状态
-  rsi-state.json           RSI 状态
-  ps -eo etimes=,args=     正在运行的 hermes 进程 → 解析出 profile 和 prompt
-  systemctl --user        服务状态
-  平台资源遥测, thermal  资源
+**`/console` 是唯一入口**，另有 `/cockpit`、`/flow`、`/obs` 三个命名子视图；
+数据来自 `apps/console.py` 只读数据层、`apps/swarm_views.py` 与本地账本。
+总览结论与 `/api/console/diagnostics` 同源；读不到的数写「未知」，不写 0
+或「无」。控制面动作走受限 API，按 IP 限速；推进器唯一判定在 `ops/engine.py`。
 
 用法
     python3 agent-dashboard.py --port 9200

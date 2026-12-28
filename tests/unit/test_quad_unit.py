@@ -561,6 +561,43 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(k1[1], "root:u1:executor:task:build")
         self.assertNotRegex(k1[1], r":e\d+:")
 
+    def test_run_session_resumes_same_slot_across_epochs(self):
+        from dataclasses import replace
+        from agent_stack.agents import context as CTX
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.ports.session import SessionStore
+        name = self.topic("resume-cont")
+        self.executing(name)
+        store = SessionStore(self.home / "topics")
+        seen = []
+
+        def session(role, prompt, cwd, **kw):
+            key = kw["session"]
+            seen.append((key, store.get(*key)))
+            store.record(key[0], key[1], "sid-1", "m", "new")
+            return SimpleNamespace(rc=0, out="DONE", model="m",
+                                   session_id="sid-1", input_tokens=0,
+                                   output_tokens=0, elapsed=0.0)
+
+        ctx = self.context(name)
+        ctx.session = session
+        budget = SimpleNamespace(should_handoff=False, input_tokens=0,
+                                 window=1000)
+        task = {"id": "t1", "goal": "g", "write_set": [], "verify_commands": []}
+        with patch.object(QR, "_session_store", return_value=store), \
+                patch.object(CTX, "tracker", return_value=SimpleNamespace(
+                    budget=lambda sid: budget)), \
+                patch("agent_stack.ports.session.usage", return_value=(0, 0)):
+            u = ctx.store.load("root")
+            QR._run_session(ctx, u, "executor", "p1", self.home, "",
+                            task=task)
+            QR._run_session(ctx, replace(u, epoch=u.epoch + 1), "executor",
+                            "p2", self.home, "", task=task)
+        self.assertEqual(seen[0][0], seen[1][0])
+        self.assertEqual(seen[0][0][1], "root:root:executor:task:t1")
+        self.assertEqual(seen[0][1], "")
+        self.assertEqual(seen[1][1], "sid-1")
+
     def test_legacy_epoch_slot_adopted_into_canonical_slot(self):
         from agent_stack.flow import quad_runner as QR
         from agent_stack.ports.session import SessionStore

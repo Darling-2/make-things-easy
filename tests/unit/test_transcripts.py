@@ -72,6 +72,12 @@ def main() -> int:
             check("后输出", messages[1]["role"] == "assistant")
             check("外部对话优先", messages[4]["role"] == "system")
             check("外部对话内容", messages[5]["content"] == "ANSWER")
+            only_first = TR.messages(root, topic, key, session_id="ext-1")
+            check("按 session_id 过滤只返回该会话轮次（同槽换人不混在一起）",
+                  len(only_first) == 2
+                  and only_first[0]["content"].endswith("做报告")
+                  and only_first[1]["content"] == "DONE",
+                  str(only_first))
 
             path = TR.transcript_path(root, topic, key)
             with path.open("a", encoding="utf-8") as fh:

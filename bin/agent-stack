@@ -6,9 +6,20 @@
 # Hermes 升级后跑一次 `agent-stack install` 即可恢复。
 set -uo pipefail
 
-STACK="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-export AGENT_STACK_ROOT="${AGENT_STACK_ROOT:-$STACK}"
-export PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}"
+_self="${BASH_SOURCE[0]}"
+if command -v cygpath >/dev/null 2>&1; then
+  # Git Bash 里由 Windows Python 调起时 BASH_SOURCE 可能是 `D:\a\...\agent-stack`：
+  # GNU dirname/readlink 不认反斜杠，会把 STACK 算到父目录。先规整成 POSIX 路径。
+  _self="$(cygpath -u "$_self" 2>/dev/null || printf '%s' "$_self")"
+fi
+STACK="$(cd "$(dirname "$(readlink -f "$_self")")/.." && pwd)"
+STACK_NATIVE="$STACK"
+if command -v cygpath >/dev/null 2>&1; then
+  # 给原生 Windows Python 的环境变量不能是 /d/a/...：转成 D:/a/...（-m 正斜杠）。
+  STACK_NATIVE="$(cygpath -m "$STACK" 2>/dev/null || printf '%s' "$STACK")"
+fi
+export AGENT_STACK_ROOT="${AGENT_STACK_ROOT:-$STACK_NATIVE}"
+export PYTHONPATH="$STACK_NATIVE/src${PYTHONPATH:+:$PYTHONPATH}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
 DASH_PORT=9119
@@ -98,13 +109,17 @@ svc_state() {
   # 查 gui/<uid> 域；没装的标签返回 inactive，查不了的单元仍返回 unknown。
   if [ "$(uname -s 2>/dev/null)" = "Darwin" ] \
      && ! command -v systemctl >/dev/null 2>&1; then
-    local lbl=""
-    case "$u" in
-      agent-flow|agent-flow.service|agent-conductor|agent-conductor.service)
-        lbl="com.agent-stack.flow" ;;
-      agent-dashboard|agent-dashboard.service)
+    local lbl="" unit="${u%.service}"
+    # 不写死推进器单元名：engine 之后可能换单元；macOS 上只分 dashboard
+    # 与"其它非服务单元→unknown、其余按 flow 标签"（标签名本身是 launchd
+    # 标识符，不是 systemd 单元名）。
+    case "$unit" in
+      agent-dashboard)
         lbl="com.agent-stack.dashboard" ;;
-      *) printf 'unknown\n'; return 0 ;;
+      agent-supervisor|agent-bridge|agent-bridge.path|agent-rsi-loop|agent-due)
+        printf 'unknown\n'; return 0 ;;
+      *)
+        lbl="com.agent-stack.flow" ;;
     esac
     if launchctl print "gui/$(id -u)/$lbl" >/dev/null 2>&1; then
       if launchctl print "gui/$(id -u)/$lbl" 2>/dev/null | grep -q "state = running"; then
@@ -1490,7 +1505,7 @@ PY
 cmd_keys() {
   case "${1:-list}" in
     list|"")
-      AGENT_STACK_KEYS_TEMPLATE="$STACK/config/stack.env.example" python3 - <<'PY'
+      AGENT_STACK_KEYS_TEMPLATE="$STACK_NATIVE/config/stack.env.example" python3 - <<'PY'
 import os
 import re
 from pathlib import Path

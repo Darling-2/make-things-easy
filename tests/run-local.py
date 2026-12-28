@@ -266,7 +266,8 @@ def main(argv: list[str]) -> int:
                 detail = out[trace_at:]
             else:
                 keep = [l for l in out.splitlines()
-                        if "✗" in l or "失败项" in l or "FAILED" in l]
+                        if "✗" in l or "失败项" in l or "FAILED" in l
+                        or l.startswith("FAIL ")]
                 # 探针式脚本（如 test-modules.py）在 ✗ 行后紧跟「输入 / 输出」
                 # 两行才给出真实原因（异常类型、rc、错误文本）。只留 ✗ 行
                 # 会让 CI 日志只剩失败标签，贡献者无法定位（2026-12-28 实测）。

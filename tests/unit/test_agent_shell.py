@@ -518,10 +518,8 @@ def test_minimax_cli_envelope_and_control_plane(tmp: Path) -> None:
           text3 == empty and meta3 == {}, f"{text3!r} {meta3}")
 
     # 假 mcode：按 argv 把结果包成 ExecResult JSON 信封（不碰真额度）
-    fake = tmp / "fake_mcode"
     log = tmp / "fake_mcode_argv.jsonl"
-    fake.write_text(
-        "#!/usr/bin/env python3\n"
+    script = (
         "import json, sys\n"
         f"open({str(log)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "prompt = sys.argv[-1]\n"
@@ -535,9 +533,19 @@ def test_minimax_cli_envelope_and_control_plane(tmp: Path) -> None:
         "print(json.dumps({'output': out, 'sessionId': 'mvs_fake',"
         " 'usage': {'inputTokens': 5, 'outputTokens': 3},"
         " 'model': {'providerId': 'minimax', 'modelId': 'MiniMax-M3.1-Flash'}},"
-        " ensure_ascii=False))\n",
-        encoding="utf-8")
-    fake.chmod(0o755)
+        " ensure_ascii=False))\n")
+    if os.name == "nt":
+        # Windows 不能直接 CreateProcess 无扩展名脚本：写 .py + .cmd 包装器。
+        fake_py = tmp / "fake_mcode.py"
+        fake_py.write_text(script, encoding="utf-8")
+        fake = tmp / "fake_mcode.cmd"
+        fake.write_text(
+            f'@echo off\r\n"{sys.executable}" "{fake_py}" %*\r\n',
+            encoding="utf-8")
+    else:
+        fake = tmp / "fake_mcode"
+        fake.write_text("#!/usr/bin/env python3\n" + script, encoding="utf-8")
+        fake.chmod(0o755)
     cfg = tmp / "agents-minimax.json"
     old = _agents_cfg(cfg, {
         "schema_version": 1, "default": "minimax", "roles": {},

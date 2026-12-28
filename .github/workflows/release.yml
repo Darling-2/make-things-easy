@@ -13,6 +13,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          # 不把仓库 token 写进 .git/config：既避免凭据持久化，也避免
+          # checkout 的临时 includeIf 被 gitcmd 的 fail-closed 配置检查拒绝。
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

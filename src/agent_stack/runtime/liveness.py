@@ -591,32 +591,7 @@ def _blocked_by_stop() -> tuple[int, str] | None:
     return SHUTDOWN.STOPPED_RC, str(SHUTDOWN.reason() or "停止")
 
 
-def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
-                 profile: str = "", since: float | None = None,
-                 session_cwd: str = "", session_id: str = "",
-                 operator_timeout: float = 0,
-                 log_fn=None) -> tuple[int, str]:
-    """起一个会话并等它**真的结束**；返回 (rc, 输出)。
-
-    **这里是全系统唯一真正起进程的地方**，所以"收工期间不许再起会话"装在
-    第一句：v3 从 `agents/session.py` 进来，v2 从 `scripts/pipeline.py` 的
-    `supervise()`、`scripts/life.py`、`scripts/manager.py` 三处直接进来。
-    任何一条通路自己不看停止旗，`systemctl stop` 就会变成 SIGKILL——
-    实测 2026-11-04 两台引擎都以 `State 'stop-sigterm' timed out. Killing.`
-    收场（08:57:59 agent-flow、05:23:48 agent-conductor）。
-
-    判定顺序（与 hermes 自己的 stale-lease 规则一致）：
-      1. ended_at 非空 → 会话结束，等进程退出；
-      2. lease holder 已死 / lease 过期 → orphaned，杀整组；
-      3. lease 有效且 holder 活着 → active，继续等（不按秒数杀）；
-      4. 没有 lease → starting，继续等事件。
-
-    没有 inotify/pidfd 时退回 `proc.wait`，仍然不按时间判死。
-    """
-    if env is None:
-        env = {**os.environ}
-    if since is None:
-        since = time.time()
+def _resolve_operator_timeout(operator_timeout: float) -> tuple[float, str]:
     timeout_source = "caller"
     if operator_timeout <= 0:
         try:
@@ -626,6 +601,210 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
         except ValueError:
             operator_timeout = 0.0
             timeout_source = "default"
+    return operator_timeout, timeout_source
+
+
+def _open_pidfd(proc: subprocess.Popen) -> int:
+    try:
+        return os.pidfd_open(proc.pid)
+    except (AttributeError, OSError):
+        return -1
+
+
+def _open_profile_watcher(profile: str):
+    if not profile:
+        return None
+    try:
+        ino = Inotify()
+        pdir = _profiles() / str(profile)
+        if not ino.watch(pdir):
+            ino.watch(_profiles())
+        return ino
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _timeout_kill(proc: subprocess.Popen, operator_timeout: float,
+                  timeout_source: str) -> str:
+    return _kill_group(
+        proc.pid,
+        f"超时（{operator_timeout:g}s，来源={timeout_source}；"
+        "进度信号早于上限时不会走到这里）")
+
+
+def _phase_outcome(proc: subprocess.Popen, st: dict, phase: str, *,
+                   profile: str, since: float, session_cwd: str,
+                   session_id: str):
+    if phase == "ended":
+        end_reason = str(st.get("end_reason") or "")
+        ended_rc = (0 if end_reason in {"", "agent_close", "completed", "done"}
+                    else 1)
+        killed = _kill_group(proc.pid, "会话已结束，清理残余子进程")
+        return ended_rc, killed, str(st.get("reason") or killed)
+    if phase == "orphaned":
+        st2 = session_state(profile, root_pid=proc.pid,
+                            since=since, cwd=session_cwd,
+                            session_id=session_id)
+        if st2.get("phase") == "orphaned":
+            killed = _kill_group(proc.pid, f"orphaned：{st2['reason']}")
+            return None, killed, st2["reason"]
+    return None
+
+
+def _wait_timeout(op_deadline, st: dict, phase: str, profile: str,
+                  next_read: float) -> float | None:
+    wait_s: float | None = None
+    if op_deadline is not None:
+        wait_s = max(0.0, op_deadline - time.time())
+    lease = st.get("lease") or {}
+    try:
+        exp = float((lease or {}).get("expires_at") or 0)
+    except (TypeError, ValueError):
+        exp = 0.0
+    if exp and phase == "active":
+        left = max(0.0, exp - time.time())
+        wait_s = left if wait_s is None else min(wait_s, left)
+    if profile:
+        floor_left = next_read - time.monotonic()
+        if floor_left > 0:
+            wait_s = (floor_left if wait_s is None
+                      else min(wait_s, floor_left))
+    return wait_s
+
+
+def _wait_ready(proc: subprocess.Popen, fds: list, wait_s: float | None, *,
+                pidfd: int, ino, next_read: float, op_deadline,
+                operator_timeout: float, timeout_source: str):
+    """等待进程/事件；返回 (action, killed)，action 为 continue/break/None。"""
+    if not fds:
+        step = 0.25
+        if wait_s is not None:
+            step = max(0.01, min(step, wait_s))
+        try:
+            proc.wait(timeout=step)
+        except subprocess.TimeoutExpired:  # noqa: swallow（每一步醒来看运维上限/峰值采样：继续回到循环开头）
+            return "continue", ""
+        except Exception:  # noqa: BLE001  # noqa: swallow（无 fd 可等且 wait 失败：已无法再判活，按现有退出码收尾）
+            return "break", ""
+        return "break", ""
+    try:
+        ready, _, _ = select.select(fds, [], [], wait_s)
+    except InterruptedError:  # noqa: BLE001  # noqa: swallow（select 被信号打断：continue 回到循环重新计时，判活窗口没有因此前移）
+        return "continue", ""
+    if pidfd >= 0 and pidfd in ready:
+        return "break", ""
+    if ino is not None and ino.fd in ready:
+        events = ino.read()
+        if (events and any(not n or n.startswith("state.db")
+                           for _, n, _ in events)
+                and time.monotonic() >= next_read):
+            return "continue", ""
+    if not ready and op_deadline is not None and time.time() >= op_deadline:
+        return "break", _timeout_kill(proc, operator_timeout, timeout_source)
+    return None, ""
+
+
+def _wait_loop(proc: subprocess.Popen, *, profile: str, since: float,
+               session_cwd: str, session_id: str,
+               operator_timeout: float, timeout_source: str,
+               op_deadline, ino, pidfd: int, peak_mb, last_rss: list):
+    killed = ""
+    note = ""
+    ended_rc: int | None = None
+    st: dict = {}
+    next_read = 0.0
+    while True:
+        if proc.poll() is not None:
+            break
+        if peak_mb is not None:
+            value = peak_mb(proc.pid)
+            if value > last_rss[0]:
+                last_rss[0] = value
+        if op_deadline is not None and time.time() >= op_deadline:
+            killed = _timeout_kill(proc, operator_timeout, timeout_source)
+            break
+        if not profile or time.monotonic() >= next_read:
+            if profile:
+                st = session_state(profile, root_pid=proc.pid,
+                                   since=since, cwd=session_cwd,
+                                   session_id=session_id)
+                next_read = time.monotonic() + STATE_POLL_MIN_S
+        phase = str(st.get("phase") or "")
+        outcome = _phase_outcome(proc, st, phase, profile=profile,
+                                 since=since, session_cwd=session_cwd,
+                                 session_id=session_id)
+        if outcome is not None:
+            ended_rc, killed, note = outcome
+            break
+        wait_s = _wait_timeout(op_deadline, st, phase, profile, next_read)
+        fds = []
+        if pidfd >= 0:
+            fds.append(pidfd)
+        if ino is not None:
+            fds.append(ino.fd)
+        action, new_killed = _wait_ready(
+            proc, fds, wait_s, pidfd=pidfd, ino=ino, next_read=next_read,
+            op_deadline=op_deadline, operator_timeout=operator_timeout,
+            timeout_source=timeout_source)
+        if new_killed:
+            killed = new_killed
+        if action == "continue":
+            continue
+        if action == "break":
+            break
+    return killed, note, ended_rc
+
+
+def _reap_process(proc: subprocess.Popen) -> None:
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "nt":
+                from agent_stack.ports import process as PPROC
+                PPROC.terminate(proc.pid, force=True)
+            else:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, AttributeError):  # noqa: swallow（进程组在强杀前已退出：这正是想要的效果，紧接着的 proc.wait 会再确认一次）
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # noqa: swallow（强杀后仍等不到退出：只能放行，结论已定）
+            pass
+
+
+def _read_process_output(fo, fe) -> tuple[str, str]:
+    fo.seek(0)
+    fe.seek(0)
+    out = fo.read().decode("utf-8", "replace").strip()
+    err = fe.read().decode("utf-8", "replace").strip()
+    return out, err
+
+
+def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
+                 profile: str = "", since: float | None = None,
+                 session_cwd: str = "", session_id: str = "",
+                 operator_timeout: float = 0,
+                 log_fn=None) -> tuple[int, str]:
+    """起一个会话并等它**真的结束**；返回 (rc, 输出)。
+
+    这里是全系统唯一真正起进程的地方，所以收工期间不许再起会话装在
+    第一句：v3 从 `agents/session.py` 进来，v2 从 `scripts/pipeline.py`
+    的 `supervise()`、`scripts/life.py`、`scripts/manager.py` 三处直接
+    进来。任何一条通路自己不看停止旗，`systemctl stop` 就会变成
+    SIGKILL。
+
+    判定顺序（与 hermes 自己的 stale-lease 规则一致）：
+      1. ended_at 非空 → 会话结束，等进程退出；
+      2. lease holder 已死 / lease 过期 → orphaned，杀整组；
+      3. lease 有效且 holder 活着 → active，继续等（不按秒数杀）；
+      4. 没有 lease → starting，继续等事件。
+    """
+    if env is None:
+        env = {**os.environ}
+    if since is None:
+        since = time.time()
+    operator_timeout, timeout_source = _resolve_operator_timeout(operator_timeout)
 
     def _log(msg: str) -> None:
         if log_fn:
@@ -634,17 +813,14 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
             except Exception:  # noqa: BLE001  # noqa: swallow（日志失败不能打断等待）
                 pass
 
-    # 每次会话开始先清掉本线程上一轮的峰值：本轮若 Popen 失败/被闸门挡住，
-    # 调用方读到的必须是 0（没测到），不能捡到上一轮的值。
     _TLS.mb = 0.0
-    # 闸门在**任何副作用之前**：不建临时文件、不 fork、不占模型租约。
     blocked = _blocked_by_stop()
     if blocked is not None:
         rc, why = blocked
         _log(f"  ⇢ 停止中，不起会话（{why}）")
         return rc, f"停止中：未起会话（{why}）"
 
-    _last_rss = [0.0]                     # 本会话子进程的 VmHWM 峰值（MB）
+    _last_rss = [0.0]
     with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
         try:
             proc = subprocess.Popen(
@@ -652,166 +828,20 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
                 cwd=str(cwd), env=env, start_new_session=True)
         except (OSError, ValueError) as exc:
             return 127, f"{type(exc).__name__}: {exc}"
-
-        killed = ""
-        note = ""
-        ended_rc: int | None = None
-        pidfd = -1
-        try:
-            pidfd = os.pidfd_open(proc.pid)
-        except (AttributeError, OSError):
-            pidfd = -1
-
-        ino: Inotify | None = None
-        if profile:
-            try:
-                ino = Inotify()
-                pdir = _profiles() / str(profile)
-                if not ino.watch(pdir):
-                    ino.watch(_profiles())
-            except Exception:  # noqa: BLE001
-                ino = None
-
+        pidfd = _open_pidfd(proc)
+        ino = _open_profile_watcher(profile)
         op_deadline = (time.time() + operator_timeout) if operator_timeout else None
-        # 峰值采样走跨平台原语（Linux VmHWM / Windows PeakWorkingSetSize /
-        # macOS proc_pid_rusage）。本模块可能被 scripts/_shell.py 按文件路径
-        # 独立加载（agent_stack 包不可见），那种情况下采样退化为 0——
-        # "没测到"不阻断判活。
         try:
             from agent_stack.runtime.platform_resources import (
                 process_peak_mb as _peak_mb)
         except Exception:  # noqa: BLE001  # noqa: swallow（独立加载路径下包不可见：采样缺席，判活照常）
             _peak_mb = None
-        #: 上一轮读到的状态快照，与"下一次允许真实重读"的单调时刻。
-        #: 见下面的节流注释：初始 0.0 保证**第一次一定真读**，
-        #: 判定顺序（ended / orphaned / active / starting）一点都不变。
-        st: dict = {}
-        next_read = 0.0
         try:
-            while True:
-                if proc.poll() is not None:
-                    break
-                # 峰值内存采样（V5-D6 供给准入的数据源）：进程活着的时候
-                # 才读得到峰值，退了就被 reap。读数来自跨平台原语。
-                if _peak_mb is not None:
-                    _v = _peak_mb(proc.pid)
-                    if _v > _last_rss[0]:
-                        _last_rss[0] = _v
-                # 运维上限必须在**每轮开头**检查，不能只在 select 超时里查：
-                # inotify 可能一直有事件（别的会话在写 state.db），select 每次
-                # 都立刻返回，截止时间就永远轮不到检查——实测 timeout=2 的
-                # `sleep 30` 会一直跑到 30 秒才结束。
-                if op_deadline is not None and time.time() >= op_deadline:
-                    killed = _kill_group(
-                        proc.pid,
-                        f"超时（{operator_timeout:g}s，来源={timeout_source}；进度信号早于上限时不会走到这里）")
-                    break
-                if not profile or time.monotonic() >= next_read:
-                    if profile:
-                        st = session_state(profile, root_pid=proc.pid,
-                                           since=since, cwd=session_cwd,
-                                           session_id=session_id)
-                        next_read = time.monotonic() + STATE_POLL_MIN_S
-                # 没到下限就沿用上一轮的快照：orphan / active 的判据都是
-                # 分钟级（租约到期、进程死掉），隔 0.5s 用一次旧读数不会把
-                # 回收拖慢到可感知的程度，但把"每事件一次全价重读"变成
-                # "每 0.5s 至多重读一次"。
-                phase = str(st.get("phase") or "")
-                if phase == "ended":
-                    end_reason = str(st.get("end_reason") or "")
-                    ended_rc = 0 if end_reason in {"", "agent_close", "completed", "done"} else 1
-                    killed = _kill_group(proc.pid, "会话已结束，清理残余子进程")
-                    note = str(st.get("reason") or killed)
-                    break
-                if phase == "orphaned":
-                    # 再确认一次：状态可能在两次读之间已经结束
-                    st2 = session_state(profile, root_pid=proc.pid,
-                                        since=since, cwd=session_cwd,
-                                        session_id=session_id)
-                    if st2.get("phase") == "orphaned":
-                        killed = _kill_group(proc.pid, f"orphaned：{st2['reason']}")
-                        note = st2["reason"]
-                        break
-
-                # 下一次醒来的**唯一**时间来源：运维显式上限，或会话自己写的
-                # lease 到期时间。两者都没有就阻塞等 pidfd/inotify，不猜。
-                #
-                # **只有 active 才拿 lease 到期时间当闹钟**：starting 阶段看到的
-                # 可能是上一轮遗留的过期租约（不属于本次进程树），拿它当 wait_s
-                # 会得到 0，select 立刻返回 → 空转 100% CPU，而且永远等不到结果。
-                wait_s: float | None = None
-                if op_deadline is not None:
-                    wait_s = max(0.0, op_deadline - time.time())
-                lease = st.get("lease") or {}
-                try:
-                    exp = float((lease or {}).get("expires_at") or 0)
-                except (TypeError, ValueError):
-                    exp = 0.0
-                if exp and phase == "active":
-                    left = max(0.0, exp - time.time())
-                    wait_s = left if wait_s is None else min(wait_s, left)
-                # 下限也是闹钟之一。没有 op_deadline、租约还没 active 时
-                # wait_s 本来是 None（睡到进程退出为止）；加了节流之后如果
-                # 不把它当闹钟，被挡住的那一轮就再也不会醒来重读——节流
-                # 会变成"只读一次"。
-                if profile:
-                    floor_left = next_read - time.monotonic()
-                    if floor_left > 0:
-                        wait_s = (floor_left if wait_s is None
-                                  else min(wait_s, floor_left))
-
-                fds = []
-                if pidfd >= 0:
-                    fds.append(pidfd)
-                if ino is not None:
-                    fds.append(ino.fd)
-                if not fds:
-                    # 没有 pidfd/inotify（非 Linux 或内核太旧）：只能轮询
-                    # proc.wait，但每一步都回到循环开头——运维上限
-                    # (operator_timeout) 与峰值采样都在那里，不能被一次
-                    # 无期限的 proc.wait() 绕过（Windows/macOS 上
-                    # `sleep 30` + operator_timeout=2 曾因此跑到 30s）。
-                    step = 0.25
-                    if wait_s is not None:
-                        step = max(0.01, min(step, wait_s))
-                    try:
-                        proc.wait(timeout=step)
-                    except subprocess.TimeoutExpired:  # noqa: swallow（每一步醒来看运维上限/峰值采样：继续回到循环开头）
-                        continue
-                    except Exception:  # noqa: BLE001  # noqa: swallow（无 fd 可等且 wait 失败：已无法再判活，按现有退出码收尾）
-                        break
-                    break
-                try:
-                    ready, _, _ = select.select(fds, [], [], wait_s)
-                except InterruptedError:  # noqa: BLE001  # noqa: swallow（select 被信号打断：continue 回到循环重新计时，判活窗口没有因此前移）
-                    continue
-                if pidfd >= 0 and pidfd in ready:
-                    break
-                if ino is not None and ino.fd in ready:
-                    events = ino.read()
-                    # 只处理 state.db / -wal 相关事件；其它文件不触发重读。
-                    #
-                    # **读到事件不等于立刻重读。** worker 会话是连续写
-                    # state.db-wal 的（实测 2026-11-04：mtime 每 ~0.1s 前进一次），
-                    # 事件一到就 continue，循环速度等于磁盘事件速度，而每次
-                    # 重读是 40ms 的活——推进器因此把一个核烧满（实测
-                    # /proc/<flow pid>/stat 的 utime+stime 在 3s 内涨 300 tick，
-                    # HZ=100，即 100% 单核）。事件的作用只剩"把长睡叫醒"，
-                    # 重读节奏交给 STATE_POLL_MIN_S。队列照读照丢：不读干净
-                    # fd 会一直可读，select 又会立刻返回。
-                    if (events and any(not n or n.startswith("state.db")
-                                        for _, n, _ in events)
-                            and time.monotonic() >= next_read):
-                        continue
-                if not ready:
-                    # 超时只可能是 op_deadline、lease 到期或重读下限。
-                    # lease 到期会在下一轮 classify 里变成 orphaned；op_deadline
-                    # 是显式运维上限；下限到点则回到循环开头正常重读。
-                    if op_deadline is not None and time.time() >= op_deadline:
-                        killed = _kill_group(
-                            proc.pid,
-                            f"超时（{operator_timeout:g}s，来源={timeout_source}；进度信号早于上限时不会走到这里）")
-                        break
+            killed, note, ended_rc = _wait_loop(
+                proc, profile=profile, since=since, session_cwd=session_cwd,
+                session_id=session_id, operator_timeout=operator_timeout,
+                timeout_source=timeout_source, op_deadline=op_deadline,
+                ino=ino, pidfd=pidfd, peak_mb=_peak_mb, last_rss=_last_rss)
         finally:
             if ino is not None:
                 ino.close()
@@ -820,32 +850,11 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
                     os.close(pidfd)
                 except OSError:  # noqa: BLE001  # noqa: swallow（pidfd 已失效（会话自己收工了）：这里只是 finally 收尾，不影响已定的判活结论）
                     pass
-
-        # 本会话的实测峰值交给**调用线程**：结束/超时/被杀都算真实样本，
-        # 不再只在“正常退出”那一条路径上赋值。模块全局保留供旧读法。
         global last_session_rss_mb
         last_session_rss_mb = _last_rss[0]
         _TLS.mb = _last_rss[0]
-
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            try:
-                if os.name == "nt":
-                    from agent_stack.ports import process as PPROC
-                    PPROC.terminate(proc.pid, force=True)
-                else:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (OSError, AttributeError):  # noqa: swallow（进程组在强杀前已退出：这正是想要的效果，紧接着的 proc.wait 会再确认一次）
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:  # noqa: swallow（强杀后仍等不到退出：只能放行，结论已定）
-                pass
-        fo.seek(0)
-        fe.seek(0)
-        out = fo.read().decode("utf-8", "replace").strip()
-        err = fe.read().decode("utf-8", "replace").strip()
+        _reap_process(proc)
+        out, err = _read_process_output(fo, fe)
         if ended_rc is not None:
             return ended_rc, out or err or note
         if killed:

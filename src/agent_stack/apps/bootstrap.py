@@ -610,21 +610,8 @@ def _chmod_quiet(path: Path, mode: int) -> None:
         pass
 
 
-def run(*, root=None, check: bool = False, force: bool = False,
-        upgrade: bool = False, import_mcp=None,
-        export=None, import_bundle=None,
-        which=None, opener=None, environ=None,
-        timeout: float = 2.0, smoke: bool = False,
-        smoke_timeout: float = 60.0, smoke_out=None) -> dict:
-    """执行（或 --check 预演）bootstrap。返回结构化结果供 render/--json。
-
-    ``upgrade`` 迁移现有 agents.json 到当前 schema；``import_mcp``
-    是 .mcp.json 路径，声明合并为 disabled。两者可同用（一次
-    备份一次写）；与 ``force``（整份重生成）互斥。``export`` 把
-    可移植配置打包到路径（只读，不改配置）；``import_bundle``
-    在新设备落盘迁移包（已有文件不覆盖，``force`` 先备份再
-    覆盖）。坏输入抛 ValueError 点名，不写一半。
-    """
+def _bootstrap_validate_modes(force, upgrade, import_mcp, export,
+                               import_bundle) -> None:
     if force and (upgrade or import_mcp or export):
         raise ValueError("--force 与 --upgrade/--import-mcp/--export "
                          "互斥（重生成会冲掉迁移/导入结果，导出是只读）")
@@ -634,181 +621,168 @@ def run(*, root=None, check: bool = False, force: bool = False,
     if import_bundle and (upgrade or import_mcp):
         raise ValueError("--import 与 --upgrade/--import-mcp 互斥"
                          "（导入落盘后再单独迁移/合并）")
-    base, mode = _root(root, environ)
-    # 传原始 root 而非解析后的 base：discovery 自行解析，形态标注
-    # 与 bootstrap 一致（传 base 会被误标 explicit）。
-    # 冒烟是 discovery 的 opt-in 真机留证，bootstrap 只转发：
-    # 默认不跑（费 token/起进程）；--smoke-out 给了即隐含开启。
-    matrix = discovery.report(which=which, opener=opener,
-                              gateways=BOOTSTRAP_GATEWAYS,
-                              timeout=timeout, root=root,
-                              environ=environ,
-                              smoke=smoke or bool(smoke_out),
-                              smoke_timeout=smoke_timeout)
-    # 导出/导入先完整校验再动任何文件：坏包不写一半。
-    export_bundle: dict = {}
-    export_redactions: list[str] = []
-    import_data: dict = {}
-    capability_compare: dict = {}
-    if export:
-        export_bundle, export_redactions = build_export(base, matrix)
-    if import_bundle:
-        import_path = Path(import_bundle).expanduser()
+
+
+def _bootstrap_export_action(base, export, export_bundle, export_redactions,
+                             actions: list, check: bool):
+    """导出只读：不生成/不改本机配置，只落迁移包文件本身。"""
+    export_path = Path(export).expanduser()
+    detail = (f"export_version={EXPORT_VERSION}，agents.json + "
+              f"agents.d {len(export_bundle['agent_manifests'])} 份"
+              f" + 密钥键名 {export_bundle['secret_keys']}"
+              "（密钥值未导出，新设备重填）"
+              + (f"；明文密钥已抹掉 {export_redactions}"
+                 if export_redactions else ""))
+    if check:
+        actions.append({"path": str(export_path),
+                        "action": "would_export", "detail": detail})
+    else:
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        export_path.write_text(
+            json.dumps(export_bundle, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        actions.append({"path": str(export_path),
+                        "action": "exported", "detail": detail})
+    return export_bundle["agents_config"]
+
+
+def _bootstrap_import_target(base, target, doc, actions: list, *,
+                             force: bool, check: bool):
+    rel = target.relative_to(base).as_posix()
+    if target.is_file() and not force:
+        actions.append({
+            "path": str(target), "action": "skipped_conflict",
+            "detail": "已有文件不覆盖（--force 先备份再覆盖）"})
+        return rel, "skipped"
+    if check:
+        actions.append({
+            "path": str(target),
+            "action": ("would_backup_and_write"
+                       if target.is_file() else "would_create"),
+            "detail": "导入迁移包"})
+        return rel, "written"
+    detail = "导入迁移包"
+    if target.is_file():
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        backup = target.with_name(f"{target.name}.bak-{stamp}")
+        backup.write_bytes(target.read_bytes())
+        detail += f"；旧文件备份 {backup.name}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    actions.append({"path": str(target), "action": "written", "detail": detail})
+    return rel, "written"
+
+
+def _bootstrap_import_bundle(base, agents_path, import_data, capability_compare,
+                             import_bundle, actions: list, *, force: bool,
+                             check: bool):
+    targets = [(agents_path, import_data["agents_config"])]
+    for name in sorted(import_data.get("agent_manifests") or {}):
+        targets.append((base / "config" / "agents.d" / name,
+                        import_data["agent_manifests"][name]))
+    written: list[str] = []
+    skipped_conflicts: list[str] = []
+    for target, doc in targets:
+        rel, outcome = _bootstrap_import_target(
+            base, target, doc, actions, force=force, check=check)
+        if outcome == "skipped":
+            skipped_conflicts.append(rel)
+        else:
+            written.append(rel)
+    bundle_import = {"source": str(import_bundle), "written": written,
+                     "skipped_conflicts": skipped_conflicts,
+                     "capability_compare": capability_compare}
+    return import_data["agents_config"], bundle_import
+
+
+def _bootstrap_load_agents_plan(agents_path, agents_config):
+    if not agents_path.is_file():
+        return agents_config
+    try:
+        existing_cfg = json.loads(agents_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"现有 agents.json 不可解析，拒绝迁移/导入：{exc}") from exc
+    if not isinstance(existing_cfg, dict):
+        raise ValueError("现有 agents.json 顶层必须是对象，拒绝迁移/导入")
+    return existing_cfg
+
+
+def _bootstrap_merge_upgrade(planned, *, upgrade: bool, import_mcp):
+    upgrade_changes: list[str] = []
+    import_warnings: list[str] = []
+    mcp_import: dict = {}
+    if upgrade:
+        planned, upgrade_changes = migrate_agents_config(planned)
+    elif isinstance(planned.get("schema_version"), int) \
+            and planned["schema_version"] > AGENTS_SCHEMA_VERSION:
+        raise ValueError(
+            f"现有 agents.json schema_version="
+            f"{planned['schema_version']} 高于本版支持的 "
+            f"{AGENTS_SCHEMA_VERSION}，拒绝导入合并")
+    imported: list[str] = []
+    skipped: list[str] = []
+    if import_mcp:
+        import_path = Path(import_mcp).expanduser()
         try:
             import_text = import_path.read_text(encoding="utf-8")
         except OSError as exc:
-            raise ValueError(f"--import 读不到 {import_path}：{exc}") \
+            raise ValueError(f"--import-mcp 读不到 {import_path}：{exc}") \
                 from exc
-        import_data = parse_export(import_text)
-        capability_compare = compare_capability(import_data, matrix)
-    actions: list[dict] = materialize_resources(base, check=check)
+        decls, import_warnings = parse_mcp_import(import_text)
+        planned, imported, skipped = merge_mcp_import(planned, decls)
+        mcp_import = {"source": str(import_path),
+                      "imported": imported, "skipped": skipped}
+    return (planned, upgrade_changes, mcp_import, import_warnings,
+            imported, skipped)
 
-    # ── agents.json：存在绝不覆盖，--force 先备份；
-    #    --upgrade/--import-mcp 在现有内容上改，同样先备份 ──
-    agents_path = base / "config" / "agents.json"
-    agents_config = build_agents_config(matrix)
-    upgrade_changes: list[str] = []
-    mcp_import: dict = {}
-    import_warnings: list[str] = []
-    bundle_import: dict = {}
-    if export:
-        # 导出只读：不生成/不改本机配置，只落迁移包文件本身。
-        agents_config = export_bundle["agents_config"]
-        export_path = Path(export).expanduser()
-        detail = (f"export_version={EXPORT_VERSION}，agents.json + "
-                  f"agents.d {len(export_bundle['agent_manifests'])} 份"
-                  f" + 密钥键名 {export_bundle['secret_keys']}"
-                  "（密钥值未导出，新设备重填）"
-                  + (f"；明文密钥已抹掉 {export_redactions}"
-                     if export_redactions else ""))
-        if check:
-            actions.append({"path": str(export_path),
-                            "action": "would_export",
-                            "detail": detail})
-        else:
-            export_path.parent.mkdir(parents=True, exist_ok=True)
-            export_path.write_text(
-                json.dumps(export_bundle, ensure_ascii=False,
-                           indent=2) + "\n", encoding="utf-8")
-            actions.append({"path": str(export_path),
-                            "action": "exported", "detail": detail})
-    elif import_bundle:
-        agents_config = import_data["agents_config"]
-        targets = [(agents_path, import_data["agents_config"])]
-        for name in sorted(import_data.get("agent_manifests") or {}):
-            targets.append((base / "config" / "agents.d" / name,
-                            import_data["agent_manifests"][name]))
-        written, skipped_conflicts = [], []
-        for target, doc in targets:
-            rel = target.relative_to(base).as_posix()
-            if target.is_file() and not force:
-                skipped_conflicts.append(rel)
-                actions.append({
-                    "path": str(target), "action": "skipped_conflict",
-                    "detail": "已有文件不覆盖（--force 先备份再覆盖）"})
-                continue
-            if check:
-                actions.append({
-                    "path": str(target),
-                    "action": ("would_backup_and_write"
-                               if target.is_file() else "would_create"),
-                    "detail": "导入迁移包"})
-                written.append(rel)
-                continue
-            detail = "导入迁移包"
-            if target.is_file():
-                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                backup = target.with_name(f"{target.name}.bak-{stamp}")
-                backup.write_bytes(target.read_bytes())
-                detail += f"；旧文件备份 {backup.name}"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(
-                json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
-            written.append(rel)
-            actions.append({"path": str(target), "action": "written",
-                            "detail": detail})
-        bundle_import = {"source": str(import_bundle),
-                         "written": written,
-                         "skipped_conflicts": skipped_conflicts,
-                         "capability_compare": capability_compare}
-    elif upgrade or import_mcp:
+
+def _bootstrap_write_upgrade_action(agents_path, planned, actions: list, *,
+                                    check: bool, upgrade: bool,
+                                    upgrade_changes, mcp_import: dict,
+                                    imported, skipped) -> None:
+    write_needed = (not agents_path.is_file()
+                    or bool(upgrade_changes) or bool(imported))
+    detail_parts = []
+    if upgrade:
+        detail_parts.append(
+            "迁移：" + ("；".join(upgrade_changes)
+                       if upgrade_changes else "已是当前格式，无事可做"))
+    if mcp_import:
+        detail_parts.append(
+            f"导入 MCP {imported or '（无新增）'}（一律 disabled，"
+            "人工改 enabled:true 才启用）"
+            + (f"；同名跳过不覆盖 {skipped}" if skipped else ""))
+    detail = "；".join(detail_parts)
+    if check:
+        actions.append({
+            "path": str(agents_path),
+            "action": ("would_create" if not agents_path.is_file()
+                       else "would_backup_and_write"
+                       if write_needed else "exists"),
+            "detail": detail})
+    elif write_needed:
         if agents_path.is_file():
-            try:
-                existing_cfg = json.loads(
-                    agents_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ValueError(
-                    f"现有 agents.json 不可解析，拒绝迁移/导入：{exc}"
-                ) from exc
-            if not isinstance(existing_cfg, dict):
-                raise ValueError("现有 agents.json 顶层必须是对象，"
-                                 "拒绝迁移/导入")
-            planned = existing_cfg
-        else:
-            # 不存在时先按 bootstrap 生成（当前 schema），再合并。
-            planned = agents_config
-        if upgrade:
-            planned, upgrade_changes = migrate_agents_config(planned)
-        elif isinstance(planned.get("schema_version"), int) \
-                and planned["schema_version"] > AGENTS_SCHEMA_VERSION:
-            raise ValueError(
-                f"现有 agents.json schema_version="
-                f"{planned['schema_version']} 高于本版支持的 "
-                f"{AGENTS_SCHEMA_VERSION}，拒绝导入合并")
-        imported: list[str] = []
-        skipped: list[str] = []
-        if import_mcp:
-            import_path = Path(import_mcp).expanduser()
-            try:
-                import_text = import_path.read_text(encoding="utf-8")
-            except OSError as exc:
-                raise ValueError(f"--import-mcp 读不到 {import_path}："
-                                 f"{exc}") from exc
-            decls, import_warnings = parse_mcp_import(import_text)
-            planned, imported, skipped = merge_mcp_import(planned, decls)
-            mcp_import = {"source": str(import_path),
-                          "imported": imported, "skipped": skipped}
-        agents_config = planned
-        write_needed = (not agents_path.is_file()
-                        or bool(upgrade_changes) or bool(imported))
-        detail_parts = []
-        if upgrade:
-            detail_parts.append(
-                "迁移：" + ("；".join(upgrade_changes)
-                           if upgrade_changes
-                           else "已是当前格式，无事可做"))
-        if import_mcp:
-            detail_parts.append(
-                f"导入 MCP {imported or '（无新增）'}（一律 disabled，"
-                "人工改 enabled:true 才启用）"
-                + (f"；同名跳过不覆盖 {skipped}" if skipped else ""))
-        if check:
-            actions.append({
-                "path": str(agents_path),
-                "action": ("would_create" if not agents_path.is_file()
-                           else "would_backup_and_write"
-                           if write_needed else "exists"),
-                "detail": "；".join(detail_parts)})
-        elif write_needed:
-            detail = "；".join(detail_parts)
-            if agents_path.is_file():
-                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                backup = agents_path.with_name(
-                    f"{agents_path.name}.bak-{stamp}")
-                backup.write_bytes(agents_path.read_bytes())
-                detail += f"；旧文件备份 {backup.name}"
-            agents_path.parent.mkdir(parents=True, exist_ok=True)
-            agents_path.write_text(
-                json.dumps(planned, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
-            actions.append({"path": str(agents_path),
-                            "action": "written", "detail": detail})
-        else:
-            actions.append({"path": str(agents_path), "action": "exists",
-                            "detail": "；".join(detail_parts)
-                            + "；未写文件"})
-    elif agents_path.is_file() and not force:
+            stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            backup = agents_path.with_name(f"{agents_path.name}.bak-{stamp}")
+            backup.write_bytes(agents_path.read_bytes())
+            detail += f"；旧文件备份 {backup.name}"
+        agents_path.parent.mkdir(parents=True, exist_ok=True)
+        agents_path.write_text(
+            json.dumps(planned, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        actions.append({"path": str(agents_path),
+                        "action": "written", "detail": detail})
+    else:
+        actions.append({"path": str(agents_path), "action": "exists",
+                        "detail": detail + "；未写文件"})
+
+
+def _bootstrap_default_agents(agents_path, agents_config, actions: list, *,
+                               check: bool, force: bool) -> None:
+    if agents_path.is_file() and not force:
         actions.append({"path": str(agents_path), "action": "exists",
                         "detail": "已存在，不覆盖（--force 先备份再生成）"})
     elif check:
@@ -821,8 +795,7 @@ def run(*, root=None, check: bool = False, force: bool = False,
         detail = f"default={agents_config['default']}"
         if agents_path.is_file():
             stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-            backup = agents_path.with_name(
-                f"{agents_path.name}.bak-{stamp}")
+            backup = agents_path.with_name(f"{agents_path.name}.bak-{stamp}")
             backup.write_bytes(agents_path.read_bytes())
             detail += f"，旧文件备份 {backup.name}"
         agents_path.parent.mkdir(parents=True, exist_ok=True)
@@ -832,63 +805,71 @@ def run(*, root=None, check: bool = False, force: bool = False,
         actions.append({"path": str(agents_path), "action": "written",
                         "detail": detail})
 
-    # ── secrets.env：只增不删（导出只读，跳过）──
-    secrets_path = base / "config" / "private" / "secrets.env"
-    if not export:
-        try:
-            existing = secrets_path.read_text(encoding="utf-8")
-        except OSError:  # noqa: swallow（不存在=新建，读失败按空处理并在动作里标注）
-            existing = ""
-        secret_keys = template_secret_keys(base)
-        for key in import_data.get("secret_keys") or []:
-            if key not in secret_keys:
-                secret_keys.append(key)
-        merged, added = merge_secrets(existing, secret_keys)
-        if check:
-            actions.append({"path": str(secrets_path),
-                            "action": "would_merge" if added else "exists",
-                            "detail": (f"将追加键 {added}" if added
-                                       else "模板键齐全，不动")})
-        elif added or not secrets_path.is_file():
-            secrets_path.parent.mkdir(parents=True, exist_ok=True)
-            _chmod_quiet(secrets_path.parent, 0o700)
-            secrets_path.write_text(merged, encoding="utf-8")
-            _chmod_quiet(secrets_path, 0o600)
-            actions.append({"path": str(secrets_path),
-                            "action": "merged" if existing else "created",
-                            "detail": f"追加键 {added}（已有键未动）"})
-        else:
-            actions.append({"path": str(secrets_path), "action": "exists",
-                            "detail": "模板键齐全，不动"})
 
-    live = [g["gateway"] for g in matrix.get("gateways") or []
-            if g.get("ok")]
-    has_backend = bool(matrix.get("agents")) or bool(live)
+def _bootstrap_secrets(base, import_data, actions: list, *,
+                       check: bool) -> None:
+    """secrets.env：只增不删（导出只读，跳过）。"""
+    secrets_path = base / "config" / "private" / "secrets.env"
+    try:
+        existing = secrets_path.read_text(encoding="utf-8")
+    except OSError:  # noqa: swallow（不存在=新建，读失败按空处理并在动作里标注）
+        existing = ""
+    secret_keys = template_secret_keys(base)
+    for key in import_data.get("secret_keys") or []:
+        if key not in secret_keys:
+            secret_keys.append(key)
+    merged, added = merge_secrets(existing, secret_keys)
+    if check:
+        actions.append({"path": str(secrets_path),
+                        "action": "would_merge" if added else "exists",
+                        "detail": (f"将追加键 {added}" if added
+                                   else "模板键齐全，不动")})
+    elif added or not secrets_path.is_file():
+        secrets_path.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_quiet(secrets_path.parent, 0o700)
+        secrets_path.write_text(merged, encoding="utf-8")
+        _chmod_quiet(secrets_path, 0o600)
+        actions.append({"path": str(secrets_path),
+                        "action": "merged" if existing else "created",
+                        "detail": f"追加键 {added}（已有键未动）"})
+    else:
+        actions.append({"path": str(secrets_path), "action": "exists",
+                        "detail": "模板键齐全，不动"})
+
+
+def _bootstrap_next_steps(base, mode: str) -> list[str]:
     if mode == "repo":
-        next_steps = [
+        return [
             'python3 scripts/flow.py submit "你的第一个目标" '
             "--origin human --name my-task",
             "python3 scripts/flow.py run --topic my-task",
             "python3 scripts/flow.py result my-task",
         ]
+    return [
+        f"export AGENT_STACK_ROOT={base}  # 其余入口靠它定位配置根"
+        "（Windows: set AGENT_STACK_ROOT=…）",
+        "flow 推进器（scripts/flow.py）尚未入包：当前包形态可完成"
+        "探测+配置生成，跑任务需 clone 仓库或等 flow console "
+        "entry point 入包",
+    ]
+
+
+def _bootstrap_smoke_action(matrix, smoke_out, actions: list, *,
+                            check: bool) -> None:
+    if check:
+        actions.append({"path": str(smoke_out),
+                        "action": "would_write_smoke_out",
+                        "detail": "--check 只读预演，冒烟留证不落盘"})
     else:
-        # 包形态没有 scripts/ 与 bin/：如实说清，不给跑不通的命令。
-        next_steps = [
-            f"export AGENT_STACK_ROOT={base}  # 其余入口靠它定位配置根"
-            "（Windows: set AGENT_STACK_ROOT=…）",
-            "flow 推进器（scripts/flow.py）尚未入包：当前包形态可完成"
-            "探测+配置生成，跑任务需 clone 仓库或等 flow console "
-            "entry point 入包",
-        ]
-    if smoke_out:
-        if check:
-            actions.append({"path": str(smoke_out),
-                            "action": "would_write_smoke_out",
-                            "detail": "--check 只读预演，冒烟留证不落盘"})
-        else:
-            written = discovery.write_smoke_out(matrix, smoke_out)
-            actions.append({"path": written, "action": "smoke_out",
-                            "detail": "冒烟留证 JSON（无密钥/完整输出）"})
+        written = discovery.write_smoke_out(matrix, smoke_out)
+        actions.append({"path": written, "action": "smoke_out",
+                        "detail": "冒烟留证 JSON（无密钥/完整输出）"})
+
+
+def _bootstrap_warnings(import_warnings, *, export, export_redactions,
+                         bundle_import: dict, capability_compare: dict,
+                         import_data: dict, mcp_import: dict,
+                         has_backend: bool, live: list) -> list:
     warnings = list(import_warnings)
     if export:
         warnings.append(
@@ -920,6 +901,89 @@ def run(*, root=None, check: bool = False, force: bool = False,
     if live:
         warnings.append(f"活网关 {live} 的 api 驱动 model 待选："
                         "填 config/agents.json 对应驱动的 model 后可用")
+    return warnings
+
+
+def run(*, root=None, check: bool = False, force: bool = False,
+        upgrade: bool = False, import_mcp=None,
+        export=None, import_bundle=None,
+        which=None, opener=None, environ=None,
+        timeout: float = 2.0, smoke: bool = False,
+        smoke_timeout: float = 60.0, smoke_out=None) -> dict:
+    """执行（或 --check 预演）bootstrap。返回结构化结果供 render/--json。
+
+    ``upgrade`` 迁移现有 agents.json 到当前 schema；``import_mcp``
+    是 .mcp.json 路径，声明合并为 disabled。两者可同用（一次
+    备份一次写）；与 ``force``（整份重生成）互斥。``export`` 把
+    可移植配置打包到路径（只读，不改配置）；``import_bundle``
+    在新设备落盘迁移包（已有文件不覆盖，``force`` 先备份再
+    覆盖）。坏输入抛 ValueError 点名，不写一半。
+    """
+    _bootstrap_validate_modes(force, upgrade, import_mcp, export, import_bundle)
+    base, mode = _root(root, environ)
+    matrix = discovery.report(which=which, opener=opener,
+                              gateways=BOOTSTRAP_GATEWAYS,
+                              timeout=timeout, root=root,
+                              environ=environ,
+                              smoke=smoke or bool(smoke_out),
+                              smoke_timeout=smoke_timeout)
+    export_bundle: dict = {}
+    export_redactions: list[str] = []
+    import_data: dict = {}
+    capability_compare: dict = {}
+    if export:
+        export_bundle, export_redactions = build_export(base, matrix)
+    if import_bundle:
+        import_path = Path(import_bundle).expanduser()
+        try:
+            import_text = import_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"--import 读不到 {import_path}：{exc}") from exc
+        import_data = parse_export(import_text)
+        capability_compare = compare_capability(import_data, matrix)
+    actions: list[dict] = materialize_resources(base, check=check)
+
+    agents_path = base / "config" / "agents.json"
+    agents_config = build_agents_config(matrix)
+    upgrade_changes: list[str] = []
+    mcp_import: dict = {}
+    import_warnings: list[str] = []
+    bundle_import: dict = {}
+    if export:
+        agents_config = _bootstrap_export_action(
+            base, export, export_bundle, export_redactions, actions, check)
+    elif import_bundle:
+        agents_config, bundle_import = _bootstrap_import_bundle(
+            base, agents_path, import_data, capability_compare,
+            import_bundle, actions, force=force, check=check)
+    elif upgrade or import_mcp:
+        planned = _bootstrap_load_agents_plan(agents_path, agents_config)
+        (planned, upgrade_changes, mcp_import, import_warnings,
+         imported, skipped) = _bootstrap_merge_upgrade(
+            planned, upgrade=upgrade, import_mcp=import_mcp)
+        agents_config = planned
+        _bootstrap_write_upgrade_action(
+            agents_path, planned, actions, check=check, upgrade=upgrade,
+            upgrade_changes=upgrade_changes, mcp_import=mcp_import,
+            imported=imported, skipped=skipped)
+    else:
+        _bootstrap_default_agents(
+            agents_path, agents_config, actions, check=check, force=force)
+
+    if not export:
+        _bootstrap_secrets(base, import_data, actions, check=check)
+
+    live = [g["gateway"] for g in matrix.get("gateways") or []
+            if g.get("ok")]
+    has_backend = bool(matrix.get("agents")) or bool(live)
+    next_steps = _bootstrap_next_steps(base, mode)
+    if smoke_out:
+        _bootstrap_smoke_action(matrix, smoke_out, actions, check=check)
+    warnings = _bootstrap_warnings(
+        import_warnings, export=export, export_redactions=export_redactions,
+        bundle_import=bundle_import, capability_compare=capability_compare,
+        import_data=import_data, mcp_import=mcp_import,
+        has_backend=has_backend, live=live)
     return {"root": str(base), "install_mode": mode,
             "check": bool(check),
             "upgrade_changes": upgrade_changes,

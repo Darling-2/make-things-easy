@@ -628,29 +628,28 @@ def result_card(store, topic: str) -> dict:
     }
 
 
-def render_result_md(card: dict) -> str:
-    """人读结果卡（交付包 RESULT.md / CLI result）。"""
-    c = card if isinstance(card, dict) else {}
-    brief = c.get("brief") or {}
-    scorecard = c.get("scorecard") or {}
-    delivery = c.get("delivery") or {}
-    # 终态（closed/failed/quarantined）允许 closed_reason 为空（例如 Quad
-    # 正常关单只写 terminal_outcome）；此时不能把“已结束”说成“尚未结束”。
-    outcome_text = str(c.get("closed_reason") or "").strip()
+def _result_outcome_text(card: dict) -> str:
+    outcome_text = str(card.get("closed_reason") or "").strip()
     if not outcome_text:
-        if str(c.get("phase") or "") in ("closed", "failed", "quarantined"):
-            outcome_text = str(c.get("outcome") or "").strip() or "已结束"
+        if str(card.get("phase") or "") in ("closed", "failed", "quarantined"):
+            outcome_text = str(card.get("outcome") or "").strip() or "已结束"
         else:
             outcome_text = "尚未结束"
+    return outcome_text
+
+
+def _result_summary_lines(card: dict, brief: dict, scorecard: dict,
+                          delivery: dict) -> list[str]:
+    outcome_text = _result_outcome_text(card)
     lines = [
-        f"# 交付结果卡 · {c.get('topic') or ''}",
+        f"# 交付结果卡 · {card.get('topic') or ''}",
         "",
-        f"> {str(c.get('goal') or '').strip()}",
+        f"> {str(card.get('goal') or '').strip()}",
         "",
         "## 结论",
         "",
-        f"- 状态：`{c.get('phase') or '?'}`"
-        + (f"（{c.get('outcome')}）" if c.get("outcome") else ""),
+        f"- 状态：`{card.get('phase') or '?'}`"
+        + (f"（{card.get('outcome')}）" if card.get("outcome") else ""),
         "- 结局：" + outcome_text,
     ]
     if brief.get("task_type"):
@@ -678,7 +677,7 @@ def render_result_md(card: dict) -> str:
         elif ho.get("present"):
             lines.append(f"- holdout 隔离判据：{ho.get('count')} 条"
                          "（终审干净快照复验）")
-    usage = c.get("usage") or {}
+    usage = card.get("usage") or {}
     if usage.get("calls"):
         tok = (int(usage.get("tokens_in") or 0)
                + int(usage.get("tokens_out") or 0))
@@ -689,54 +688,81 @@ def render_result_md(card: dict) -> str:
         lines.append(
             f"- 用量：{usage.get('calls')} 次调用 · {tok:,} tokens{est_txt}"
             f" · 活跃 {round(float(usage.get('active_s') or 0) / 60.0, 1)} 分钟")
+    return lines
 
-    if brief:
-        lines += ["", "## 系统如何理解你的目标（任务书）", ""]
-        for d in brief.get("deliverables") or []:
-            if isinstance(d, dict):
-                lines.append(f"- `{d.get('id')}` {d.get('name')}")
-        if brief.get("assumption_count"):
-            lines.append(f"- 默认假设 {brief.get('assumption_count')} 条、"
-                         f"待澄清 {brief.get('clarification_count')} 条"
-                         "（完整内容见 BRIEF.md）")
 
+def _result_brief_lines(brief: dict) -> list[str]:
+    if not brief:
+        return []
+    lines = ["", "## 系统如何理解你的目标（任务书）", ""]
+    for d in brief.get("deliverables") or []:
+        if isinstance(d, dict):
+            lines.append(f"- `{d.get('id')}` {d.get('name')}")
+    if brief.get("assumption_count"):
+        lines.append(f"- 默认假设 {brief.get('assumption_count')} 条、"
+                     f"待澄清 {brief.get('clarification_count')} 条"
+                     "（完整内容见 BRIEF.md）")
+    return lines
+
+
+def _result_scorecard_lines(scorecard: dict) -> list[str]:
     checks = scorecard.get("checks") if isinstance(scorecard, dict) else None
-    if checks:
-        lines += ["", "## 交付标准评分卡", "",
-                  "| 检查 | 结果 | 说明 |", "|---|---|---|"]
-        for row in checks:
-            if not isinstance(row, dict):
-                continue
-            mark = ("—" if not row.get("applicable", True)
-                    else ("✓" if row.get("ok") else "✗"))
-            detail = str(row.get("detail") or "").replace("|", "\\|")
-            lines.append(f"| {row.get('title')} | {mark} | {detail[:160]} |")
+    if not checks:
+        return []
+    lines = ["", "## 交付标准评分卡", "",
+             "| 检查 | 结果 | 说明 |", "|---|---|---|"]
+    for row in checks:
+        if not isinstance(row, dict):
+            continue
+        mark = ("—" if not row.get("applicable", True)
+                else ("✓" if row.get("ok") else "✗"))
+        detail = str(row.get("detail") or "").replace("|", "\\|")
+        lines.append(f"| {row.get('title')} | {mark} | {detail[:160]} |")
+    return lines
 
-    files = c.get("files") or []
-    if files:
-        lines += ["", "## 交付物清单", "",
-                  "| 文件 | 大小 | sha256 |", "|---|---|---|"]
-        for f in files[:60]:
-            if not isinstance(f, dict):
-                continue
-            lines.append(
-                f"| `{f.get('path')}` | {f.get('bytes')} B | "
-                f"`{str(f.get('sha256') or '')[:16]}…` |")
-        if len(files) > 60:
-            lines.append(f"| …另有 {len(files) - 60} 个文件 | | |")
 
-    verify = c.get("verification") or {}
+def _result_files_lines(files: list) -> list[str]:
+    if not files:
+        return []
+    lines = ["", "## 交付物清单", "",
+             "| 文件 | 大小 | sha256 |", "|---|---|---|"]
+    for f in files[:60]:
+        if not isinstance(f, dict):
+            continue
+        lines.append(
+            f"| `{f.get('path')}` | {f.get('bytes')} B | "
+            f"`{str(f.get('sha256') or '')[:16]}…` |")
+    if len(files) > 60:
+        lines.append(f"| …另有 {len(files) - 60} 个文件 | | |")
+    return lines
+
+
+def _result_verification_lines(verify: dict) -> list[str]:
     gates = verify.get("gates") if isinstance(verify, dict) else None
-    if gates:
-        lines += ["", "## 验证证据（闸门）", ""]
-        for g in gates[:12]:
-            if isinstance(g, dict):
-                mark = "✓" if g.get("passed") else "✗"
-                count = g.get("failures") or g.get("notes") or 0
-                label = ("条缺陷" if g.get("failures") else "条判定备注")
-                lines.append(f"- [{mark}] {g.get('gate')}"
-                             + (f"（{count} {label}）" if count else ""))
+    if not gates:
+        return []
+    lines = ["", "## 验证证据（闸门）", ""]
+    for g in gates[:12]:
+        if isinstance(g, dict):
+            mark = "✓" if g.get("passed") else "✗"
+            count = g.get("failures") or g.get("notes") or 0
+            label = ("条缺陷" if g.get("failures") else "条判定备注")
+            lines.append(f"- [{mark}] {g.get('gate')}"
+                         + (f"（{count} {label}）" if count else ""))
+    return lines
 
+
+def render_result_md(card: dict) -> str:
+    """人读结果卡（交付包 RESULT.md / CLI result）。"""
+    c = card if isinstance(card, dict) else {}
+    brief = c.get("brief") or {}
+    scorecard = c.get("scorecard") or {}
+    delivery = c.get("delivery") or {}
+    lines = _result_summary_lines(c, brief, scorecard, delivery)
+    lines += _result_brief_lines(brief)
+    lines += _result_scorecard_lines(scorecard)
+    lines += _result_files_lines(c.get("files") or [])
+    lines += _result_verification_lines(c.get("verification") or {})
     limits = c.get("limitations") or []
     lines += ["", "## 已知限制", ""]
     lines += [f"- {x}" for x in limits] or ["- （报告未列出限制；请核对 report.md）"]

@@ -80,25 +80,35 @@ def _refresh_schedule(ctx: QuadContext) -> None:
     for u in units:
         if u.parent_id and u.parent_id not in by_id:
             raise ValueError(f"Unit 父节点不存在：{u.unit_id}→{u.parent_id}")
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(uid: str) -> None:
-        if uid in visiting:
-            raise ValueError(f"Unit 等待环：{uid}")
-        if uid in visited:
-            return
-        visiting.add(uid)
-        for dep in [*(by_id[uid].depends_on or []),
-                    *(by_id[uid].children_ids or [])]:
-            if dep not in by_id:
-                raise ValueError(f"Unit 等待目标不存在：{uid}→{dep}")
-            visit(dep)
-        visiting.remove(uid)
-        visited.add(uid)
-
+    # 显式栈 DFS：树深由预算动态决定（max_depth=0 不封顶），递归版在
+    # 长链 Unit 树上会撞 Python 递归上限，把可调度的图误报成"等待环"。
+    # color: 1=访问中，2=已完成；错误信息与递归版一致。
+    color: dict[str, int] = {}
     for u in units:
-        visit(u.unit_id)
+        if color.get(u.unit_id) == 2:
+            continue
+        stack: list[tuple[str, bool]] = [(u.unit_id, False)]
+        while stack:
+            uid, exiting = stack.pop()
+            if exiting:
+                color[uid] = 2
+                continue
+            state = color.get(uid)
+            if state == 2:
+                continue
+            if state == 1:
+                raise ValueError(f"Unit 等待环：{uid}")
+            color[uid] = 1
+            stack.append((uid, True))
+            deps = [*(by_id[uid].depends_on or []),
+                    *(by_id[uid].children_ids or [])]
+            for dep in reversed(deps):
+                if dep not in by_id:
+                    raise ValueError(f"Unit 等待目标不存在：{uid}→{dep}")
+                if color.get(dep) == 1:
+                    raise ValueError(f"Unit 等待环：{dep}")
+                if color.get(dep) != 2:
+                    stack.append((dep, False))
     for u in units:
         if u.terminal or u.control_state == "retired":
             continue

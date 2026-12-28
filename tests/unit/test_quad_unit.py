@@ -706,6 +706,26 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(out, "DONE")
         self.assertEqual(qs.load("root").context_handoff["status"], "done")
 
+    def test_corrupt_children_transaction_marker_is_quarantined_not_bricking_list(self):
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        marker = qs.root / ".children-transaction.json"
+        # 1) 坏 JSON
+        marker.write_text("{broken", encoding="utf-8")
+        self.assertEqual([u.unit_id for u in qs.list()], ["root"])
+        self.assertFalse(marker.exists())
+        self.assertTrue(list(qs.root.glob(".children-transaction.corrupt.*.json")))
+        # 2) 形状非法（child_ids 非列表）
+        marker.write_text(json.dumps({"parent_id": "root", "child_ids": "x"}),
+                          encoding="utf-8")
+        self.assertEqual([u.unit_id for u in qs.list()], ["root"])
+        self.assertFalse(marker.exists())
+        # 3) 父 Unit 不存在：不删任何目录，隔离 marker 后可继续 list
+        marker.write_text(json.dumps({"parent_id": "missing", "child_ids": []}),
+                          encoding="utf-8")
+        self.assertEqual([u.unit_id for u in qs.list()], ["root"])
+        self.assertFalse(marker.exists())
+
     def test_child_creation_rejects_id_collision_without_partial_rows(self):
         name = self.topic()
         qs = self.QuadStore(self.store, name)
@@ -879,6 +899,37 @@ class QuadStepTests(unittest.TestCase):
         self.assertNotEqual(action, "advance", why)
         self.assertIn("u1", materials[0])
         self.assertNotIn("u2", materials[0])
+
+    def test_final_review_env_failure_raises_infra_not_silent_stay(self):
+        from agent_stack.flow import final_verify as FV
+        from agent_stack.flow import quad_runner as QR
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        ctx = self.context(name)
+        with patch.object(FV, "run_final_verify",
+                          side_effect=RuntimeError("boom-snapshot")):
+            with self.assertRaises(QR.QuadInfra) as cm:
+                QR._final_review(ctx, qs.load("root"))
+        self.assertIn("infra", str(cm.exception))
+        self.assertIn("boom-snapshot", str(cm.exception))
+        saved = FV.load_final_verify(self.store, name)
+        self.assertTrue(saved.get("env_failure"))
+        self.assertFalse(saved.get("ok"))
+
+    def test_refresh_schedule_handles_deep_chain_without_recursion_error(self):
+        from agent_stack.flow import quad_runner as QR
+        # max_depth=0 时树深动态；3000 层依赖链不得撞 Python 递归上限。
+        n = 3000
+        rows = [SimpleNamespace(
+            unit_id=f"u{i}", parent_id="", depends_on=([f"u{i - 1}"] if i else []),
+            children_ids=[], terminal=True, control_state="")
+            for i in range(n)]
+        fake_store = SimpleNamespace(list=lambda: list(rows))
+        QR._refresh_schedule(SimpleNamespace(store=fake_store))
+        # 环检测仍然报等待环（不因迭代化丢失）
+        rows[0].depends_on = [f"u{n - 1}"]
+        with self.assertRaisesRegex(ValueError, "等待环"):
+            QR._refresh_schedule(SimpleNamespace(store=fake_store))
 
     def test_refresh_schedule_fails_on_retired_dependency_and_child(self):
         from agent_stack.flow import quad_runner as QR

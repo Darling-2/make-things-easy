@@ -1385,9 +1385,14 @@ def merge_isolated_branch(ws: Path, branch: str, message: str, *,
                 "conflicts": conflicts}
 
 
-def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve conflicts"
+def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve conflicts",
+                               base_head: str = ""
                                ) -> tuple[bool, str, list[str]]:
-    """汇总 Agent 解决冲突后收口：确认无未合并路径并提交 merge commit。"""
+    """汇总 Agent 解决冲突后收口：确认无未合并路径并提交 merge commit。
+
+    决议会话若已自行 `git commit` 完成合并，这里不能再因“无内容可提交”
+    把已落主线的解决误报为失败（否则调用方会 abort/删分支并跳过复验）。
+    """
     ws = Path(ws)
     with repo_lock(ws):
         left = _git(["diff", "--name-only", "--diff-filter=U"],
@@ -1403,6 +1408,21 @@ def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve confli
                        "commit", "-qm", message], cwd=str(ws),
                       capture_output=True, text=True)
         if r.returncode != 0:
+            if base_head:
+                head = _git(["rev-parse", "HEAD"], cwd=str(ws),
+                            capture_output=True, text=True)
+                now_head = (head.stdout or "").strip()
+                merge_head = _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                                  cwd=str(ws), capture_output=True, text=True)
+                if (head.returncode == 0 and now_head
+                        and now_head != base_head
+                        and merge_head.returncode != 0):
+                    changed = _git(["diff", "--name-only",
+                                    f"{base_head}..HEAD"],
+                                   cwd=str(ws), capture_output=True, text=True)
+                    return True, "冲突已由执行者提交解决", [
+                        x.strip() for x in (changed.stdout or "").splitlines()
+                        if x.strip()]
             return False, ("提交冲突解决失败："
                            + ((r.stdout or "") + (r.stderr or "")).strip()[:160]), []
         changed = _git(["diff", "--name-only", "HEAD~1..HEAD"],

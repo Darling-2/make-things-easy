@@ -27,6 +27,42 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.store.topic import TopicStore  # noqa: E402
+from agent_stack.flow.engine_router import QUAD_ENGINE  # noqa: E402
+from agent_stack.ports import state as PSTATE  # noqa: E402
+
+
+def _rounds_total(raw) -> int:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw)
+    if isinstance(raw, dict):
+        return sum(int(v or 0) if isinstance(v, (int, float)) and not isinstance(v, bool)
+                   else 0 for v in raw.values())
+    return 0
+
+
+def _quad_metrics(d: Path) -> tuple[int, int, int] | None:
+    try:
+        meta = PSTATE.JsonState(d).read("meta.json")
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到 meta 按 legacy 口径）
+        meta = None
+    if str((meta or {}).get("engine_version") or "") != QUAD_ENGINE:
+        return None
+    ok = total = rounds = 0
+    for path in sorted((d / "nodes").glob("*/unit.json")):
+        try:
+            data = PSTATE.JsonState(path.parent).read("unit.json")
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个坏节点跳过，其余仍统计）
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("control_state") or "") == "retired" or str(
+                data.get("superseded_by") or ""):
+            continue
+        total += 1
+        if str(data.get("phase") or "") == "COMPLETED":
+            ok += 1
+        rounds += _rounds_total(data.get("rounds"))
+    return ok, total, rounds
 
 _INFRA_RX = re.compile(
     r"上游不可用|HTTP 50[23]|\b429\b|VERIFY_ENV|rc=127|建 worktree|"
@@ -47,20 +83,24 @@ def metrics(store: TopicStore, name: str) -> dict:
     d = store.dir(name)
     meta: dict = {}
     try:
-        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):  # noqa: swallow（meta 缺 = 指标留空）
+        meta = PSTATE.JsonState(d).read("meta.json")
+    except Exception:  # noqa: BLE001  # noqa: swallow（meta 缺 = 指标留空）
         pass
     c, u = _ts(meta.get("created_at")), _ts(meta.get("updated_at"))
     hours = round((u - c).total_seconds() / 3600, 1) if c and u else None
     rounds = sum(int(v) for k, v in (meta.get("rounds") or {}).items()
                  if isinstance(v, (int, float)) and k != "infra_streak")
     ok = total = 0
-    try:
-        wss = store.load_workstreams(name)
-        total = len(wss)
-        ok = sum(1 for w in wss if w.ok)
-    except Exception:  # noqa: swallow（读不出工作流 = 0/0）
-        pass
+    quad = _quad_metrics(d)
+    if quad is not None:
+        ok, total, rounds = quad
+    else:
+        try:
+            wss = store.load_workstreams(name)
+            total = len(wss)
+            ok = sum(1 for w in wss if w.ok)
+        except Exception:  # noqa: swallow（读不出工作流 = 0/0）
+            pass
     infra = 0
     try:
         for ln in (d / "events.jsonl").read_text(encoding="utf-8").splitlines():

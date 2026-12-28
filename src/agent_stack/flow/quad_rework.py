@@ -605,13 +605,16 @@ def _archive(qs: QuadStore, journal: dict) -> None:
         if archive.is_dir() and (archive / "manifest.json").is_file():
             # 崩溃重放不得把已经清空的 live 目录再归档成一份空快照。
             continue
-        if unit.rev == int(journal["expected_revs"][uid]) + 1 \
-                and int(unit.epoch) == int(journal["expected_epochs"][uid]) + 1:
+        expected_rev = int(journal["expected_revs"][uid]) + 1
+        expected_epoch = int(journal["expected_epochs"][uid]) + 1
+        if unit.rev == expected_rev and int(unit.epoch) == expected_epoch:
+            continue
+        if unit.rev > expected_rev or int(unit.epoch) > expected_epoch:
+            # 新 epoch 已继续推进（context_handoff 可能被后续交接覆盖，
+            # 不能只看 last_targeted_rework 标记）：live 目录属于新工作。
             continue
         marked = str((unit.context_handoff or {}).get("last_targeted_rework") or "")
         if marked == journal["request_id"]:
-            # 该 Unit 的提交已落盘且新 epoch 已推进：live 目录现在是新
-            # epoch 的产物，不能当成旧快照补归档。
             continue
         QI._archive_unit(qs.topics, qs.topic, uid, request)
 
@@ -659,12 +662,17 @@ def _cleanup(qs: QuadStore, journal: dict) -> None:
 
     for uid in journal["affected_unit_ids"]:
         unit = qs.load(uid)
-        marked = str((unit.context_handoff or {}).get("last_targeted_rework") or "")
-        if marked == journal["request_id"] and (
-                unit.rev != int(journal["expected_revs"][uid]) + 1
-                or int(unit.epoch) != int(journal["expected_epochs"][uid]) + 1):
+        expected_rev = int(journal["expected_revs"][uid]) + 1
+        expected_epoch = int(journal["expected_epochs"][uid]) + 1
+        if unit.rev > expected_rev or int(unit.epoch) > expected_epoch:
             # 提交后新 epoch 已经继续跑过：checks/phase3_aggregated/task_runs
             # 属于新 epoch 的工作，恢复收尾时不能再按旧 journal 清掉。
+            # 以 rev/epoch 是否越过提交点为准；last_targeted_rework 可能被
+            # 后续交接覆盖，只看标记会误清新 epoch 的产物。
+            continue
+        marked = str((unit.context_handoff or {}).get("last_targeted_rework") or "")
+        if marked == journal["request_id"] and (
+                unit.rev != expected_rev or int(unit.epoch) != expected_epoch):
             continue
         node = qs.root / uid
         for name in ("checks", "phase3_aggregated", "task_feedback",

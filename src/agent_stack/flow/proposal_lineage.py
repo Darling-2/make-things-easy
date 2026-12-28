@@ -21,6 +21,7 @@ import json
 import time
 from pathlib import Path
 
+from agent_stack.flow.engine_router import QUAD_ENGINE
 from agent_stack.runtime.paths import life_dir as _paths_life_dir
 
 LEDGER_NAME = "lineage.jsonl"
@@ -101,9 +102,17 @@ def mark_outcome(topic: str, *, store=None, log=None) -> bool:
              if store is not None and store.exists(topic) else None)
         if t is not None:
             closed_reason = str(t.closed_reason or "")
-            wss = store.load_workstreams(topic) or []
-            ws_ok = str(sum(1 for w in wss if w.ok))
-            ws_total = str(len(wss))
+            if getattr(t, "engine_version", "") == QUAD_ENGINE:
+                from agent_stack.store.quad import QuadStore
+                units = [u for u in QuadStore(store, topic).list()
+                         if u.control_state != "retired"
+                         and not str(u.superseded_by or "")]
+                ws_ok = str(sum(1 for u in units if u.phase == "COMPLETED"))
+                ws_total = str(len(units))
+            else:
+                wss = store.load_workstreams(topic) or []
+                ws_ok = str(sum(1 for w in wss if w.ok))
+                ws_total = str(len(wss))
     except Exception:  # noqa: swallow（账本细节读不到就记最小行：审计增强不挡关闭收尾）
         pass
     ok = _append({"event": "outcome", "topic": topic,

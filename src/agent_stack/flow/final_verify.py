@@ -140,9 +140,12 @@ def build_like(topics, topic: str, brief: dict | None = None) -> bool:
 
 def _safe_rel(rel: str) -> str | None:
     raw = str(rel or "").strip()
-    if not raw or raw.startswith(("/", "\\")) or ".." in raw.split("/"):
+    if not raw or "\\" in raw or "\x00" in raw or raw.startswith("/"):
         return None
     if re.match(r"^[A-Za-z]:", raw):
+        return None
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
         return None
     return raw
 
@@ -173,14 +176,27 @@ def _overlay_artifacts(topics, topic: str, snapshot: Path) -> int:
                 continue
             src = agg / src_rel
             try:
+                src_root = agg.resolve()
+                snap_root = snapshot.resolve()
                 if src.is_symlink() or not src.is_file():
                     continue
-                if not src.resolve().is_relative_to(agg.resolve()):
+                if not src.resolve().is_relative_to(src_root):
                     continue
                 dst = snapshot / rel
+                if dst.is_symlink() or not snap_root.is_dir():
+                    continue
+                # 逐段拒绝符号链接父目录：否则快照里既有链接会被 copyfile
+                # 跟随写到快照外；Windows 反斜杠路径也已在 _safe_rel 拒绝。
+                cur = snapshot
+                for part in Path(rel).parts[:-1]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise OSError(f"父目录是链接：{part}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if not dst.parent.resolve().is_relative_to(snap_root):
+                    continue
                 if dst.is_symlink():
                     continue
-                dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
                 copied += 1
             except OSError:  # noqa: swallow（单个产物叠加失败不阻断复验，manifest sha 检查另行把关）

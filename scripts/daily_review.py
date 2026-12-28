@@ -45,6 +45,8 @@ for _p in (str(_HERE.parent / "src"), str(_HERE)):
 from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
 from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.ports import process as PPROC  # 跨平台负载读数
+from agent_stack.ports import state as PSTATE  # 账本经 StatePort 读
+from agent_stack.flow.engine_router import QUAD_ENGINE  # 引擎事实源
 from agent_stack.core import token_budget as _TB
 
 # 路径唯一推导 runtime.paths（旧版 Path.home() 冻结不认
@@ -154,6 +156,42 @@ def life_activity(since_ts: float) -> dict:
 def topics_activity(since_ts: float) -> list[dict]:
     out = []
     for d in sorted(TOPICS.iterdir()) if TOPICS.is_dir() else []:
+        if not d.is_dir():
+            continue
+        try:
+            meta = PSTATE.JsonState(d).read("meta.json")
+        except Exception:  # noqa: BLE001  # noqa: swallow（meta 读不到按 legacy 口径继续）
+            meta = None
+        if str((meta or {}).get("engine_version") or "") == QUAD_ENGINE:
+            # Quad topic 没有 ledger.json：活动来自各节点 events.jsonl 的
+            # 最后一条时间戳，不能因为没有旧账本就整题消失。
+            nodes = d / "nodes"
+            for node in sorted(nodes.iterdir()) if nodes.is_dir() else []:
+                if not node.is_dir():
+                    continue
+                try:
+                    unit = PSTATE.JsonState(node).read("unit.json")
+                    rows = PSTATE.JsonState(node).read_lines("events.jsonl")
+                except Exception:  # noqa: BLE001  # noqa: swallow（单节点坏文件跳过，其余仍统计）
+                    continue
+                last_ts = None
+                for row in reversed(rows):
+                    try:
+                        last_ts = datetime.strptime(
+                            str(row.get("ts") or "")[:19],
+                            "%Y-%m-%d %H:%M:%S").timestamp()
+                        break
+                    except Exception:  # noqa: BLE001  # noqa: swallow（坏时间行继续找更早一行）
+                        continue
+                if last_ts is None or last_ts < since_ts:
+                    continue
+                out.append({
+                    "topic": d.name,
+                    "task": str(unit.get("unit_id") or node.name),
+                    "state": str(unit.get("phase") or ""),
+                    "goal": str(unit.get("goal") or "")[:80],
+                })
+            continue
         led = d / "ledger.json"
         if not led.is_file():
             continue

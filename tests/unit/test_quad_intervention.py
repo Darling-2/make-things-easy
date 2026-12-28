@@ -996,6 +996,32 @@ class QuadInterventionTests(unittest.TestCase):
         reqs = QG.list_requests(self.store, "qi")
         self.assertEqual(reqs[0]["status"], "handled")
 
+    def test_governance_manager_unavailable_keeps_request_pending(self):
+        from unittest.mock import patch
+        from agent_stack.flow import quad_governance as QG
+        QG.request_review(self.store, "qi", "root", kind="reject_limit",
+                          ticket={"error_fingerprint": "fp2"}, reason="触顶",
+                          request_id="reject-limit-retry")
+        with patch("agent_stack.agents.manager.Manager.propose_governance",
+                   side_effect=RuntimeError("上游暂不可用")):
+            out = QG.poll_pending_requests(self.store, topic="qi", limit=2)
+        self.assertTrue(out and out[0].get("status") == "manager_unavailable",
+                        out)
+        reqs = {r["request_id"]: r for r in QG.list_requests(self.store, "qi")}
+        self.assertEqual(reqs["reject-limit-retry"]["status"], "pending",
+                         reqs["reject-limit-retry"])
+
+        class FakeLLM:
+            def complete_json(self, prompt, **kw):
+                return {"action": "inject_directive", "reason": "重试成功",
+                        "instruction": "补回归测试"}
+        out2 = QG.poll_pending_requests(self.store, topic="qi",
+                                        llm=FakeLLM(), limit=2)
+        self.assertTrue(out2 and out2[0].get("status") == "governance_queued",
+                        out2)
+        reqs = {r["request_id"]: r for r in QG.list_requests(self.store, "qi")}
+        self.assertEqual(reqs["reject-limit-retry"]["status"], "handled")
+
     def test_contracts_cr_incompatible_is_rejected_by_deterministic_gate(self):
         from agent_stack.flow import quad_contracts as QC
         made = self.qs.create_children("root", [

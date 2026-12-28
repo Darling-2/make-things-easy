@@ -27,8 +27,56 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.store.topic import TopicStore          # noqa: E402
+from agent_stack.flow.engine_router import QUAD_ENGINE  # noqa: E402
+from agent_stack.ports import state as PSTATE           # noqa: E402
 
 LIFE = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life"
+
+
+def _rounds_total(raw) -> int:
+    """rounds 兼容旧 int 与新 {gate:n} 字典两种形状。"""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw)
+    if isinstance(raw, dict):
+        return sum(int(v or 0) if isinstance(v, (int, float)) and not isinstance(v, bool)
+                   else 0 for v in raw.values())
+    return 0
+
+
+def _quad_stats(d: Path) -> tuple[int, int, int] | None:
+    """Quad topic 的 (ok, total, rounds)，来自活跃 nodes/*/unit.json。
+
+    Quad 没有 legacy 的 workstreams/ledger.json；对 Quad 主题继续调用
+    load_workstreams 会得到 0/0，把“读不到”伪装成“零工作流”。返回 None
+    表示不是 Quad（调用方走旧账本口径）。
+    """
+    meta = None
+    try:
+        meta = PSTATE.JsonState(d).read("meta.json")
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到 meta 时按 legacy 口径处理）
+        meta = None
+    if str((meta or {}).get("engine_version") or "") != QUAD_ENGINE:
+        return None
+    ok = total = rounds = 0
+    try:
+        paths = sorted((d / "nodes").glob("*/unit.json"))
+    except OSError:  # noqa: swallow（无 nodes 目录=零 Unit）
+        paths = []
+    for path in paths:
+        try:
+            data = PSTATE.JsonState(path.parent).read("unit.json")
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个坏节点文件跳过，其余仍统计）
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("control_state") or "") == "retired" or str(
+                data.get("superseded_by") or ""):
+            continue
+        total += 1
+        if str(data.get("phase") or "") == "COMPLETED":
+            ok += 1
+        rounds += _rounds_total(data.get("rounds"))
+    return ok, total, rounds
 
 
 def _events_of(name: str) -> list[dict]:
@@ -92,14 +140,24 @@ def collect() -> dict:
         if "topic.retried" in kinds:
             retried.add(t.name)
         gates["weak_verify"] += kinds.count("verify.weak")
-        for k in infra:
-            infra[k] = sum(1 for e in evs if e.get("event", "").endswith(".infra"))
-        wss = []
-        try:
-            wss = store.load_workstreams(t.name)
-        except Exception:  # noqa: swallow（工作流账读不到：golden 行少 ws 统计，主字段仍在）
-            pass
-        ok_n = sum(1 for w in wss if w.state == "succeeded")
+        for e in evs:
+            ev_name = str(e.get("event", ""))
+            if ev_name.endswith(".infra"):
+                stage = ev_name.rsplit(".", 1)[0]
+                infra[stage] = infra.get(stage, 0) + 1
+        quad_stats = _quad_stats(store.dir(t.name))
+        if quad_stats is not None:
+            ok_n, total_n, quad_rounds = quad_stats
+            rounds_n = quad_rounds
+        else:
+            wss = []
+            try:
+                wss = store.load_workstreams(t.name)
+            except Exception:  # noqa: swallow（工作流账读不到：golden 行少 ws 统计，主字段仍在）
+                pass
+            ok_n = sum(1 for w in wss if w.state == "succeeded")
+            total_n = len(wss)
+            rounds_n = _rounds_total(t.rounds)
         goldens.append({
             "topic": t.name,
             "goal": str(t.goal or "")[:300],
@@ -110,10 +168,8 @@ def collect() -> dict:
                       if _hours_between(t.created_at or "",
                                         t.updated_at or "") is not None
                       else None),
-            "rounds": sum(int(v or 0) if isinstance(v, (int, float)) else
-                          sum((v or {}).values() if isinstance(v, dict) else [0])
-                          for v in (t.rounds or {}).values()),
-            "ws_ok": ok_n, "ws_total": len(wss),
+            "rounds": rounds_n,
+            "ws_ok": ok_n, "ws_total": total_n,
             "events": len(evs),
         })
 

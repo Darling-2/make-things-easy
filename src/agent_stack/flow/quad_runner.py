@@ -2473,11 +2473,17 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     if not isolated and not ok and task.get("verify_commands"):
         # 共享回退路径没有隔离分支可丢弃：验红改动必须回滚，不能先提交
         # 进共享主线再等返工，兄弟 task 会依赖已知坏代码。
-        status = GITCMD.run(["status", "--porcelain"], cwd=str(wt),
-                         capture_output=True, text=True)
-        changed = [line[3:].strip() for line in (status.stdout or "").splitlines()
-                   if len(line) > 3]
-        WS.restore_paths(wt, list(task.get("write_set") or []) + changed, base_ref)
+        # changed_files 统一走 workspace 的 porcelain 解析（含重命名两端与
+        # 含空格路径），不能手切 line[3:]，否则漏回滚或传错路径变成静默脏树。
+        try:
+            changed = WS.changed_files(wt)
+        except Exception as exc:  # noqa: BLE001（读不出工作区状态不能放行脏改动）
+            raise QuadInfra(f"{task['id']} 验收失败后无法读取工作区状态：{exc}")
+        ok_reset, why = WS.restore_paths(
+            wt, list(task.get("write_set") or []) + changed, base_ref)
+        if not ok_reset:
+            raise QuadInfra(
+                f"{task['id']} 验收失败后项目工作区无法安全复位：{why[:160]}")
         ctx.store.append_event(u.unit_id, {
             "event": "unit.task.shared_verify_rolled_back",
             "task_id": task["id"], "changed": changed[:12]})
@@ -2591,7 +2597,8 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             out, model = _run_session(ctx, ctx.store.load(u.unit_id), "assembler",
                                       prompt, wt, u.session_affinity, fresh=True)
             _ = out
-            done, detail, changed = WS.finish_conflict_resolution(wt, message=msg)
+            done, detail, changed = WS.finish_conflict_resolution(
+                wt, message=msg, base_head=pre_head)
             if done:
                 result["changed_files"] = list(dict.fromkeys(
                     [*(result.get("changed_files") or []), *changed]))
@@ -4876,9 +4883,10 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     elif (final_verify.get("env_failure")
           and not FV.failures(final_verify)
           and not final_verify.get("censored")):
-        # 判据环境不可执行（rc=127/沙箱不可用）：infra，不烧 F1 轮次，
-        # 也不让 LLM 在判据没跑成时放行。
-        return FlowAction.STAY.value, (
+        # 判据环境不可执行（rc=127/沙箱不可用/复验异常）：按 infra 走
+        # QuadInfra 统一通道，计入 infra_streak，连续失败由 step 暂停，
+        # 不再每拍原样 STAY 空转；不烧 F1 轮次。
+        raise QuadInfra(
             "F1 干净快照复验环境失败（infra，不烧轮数）："
             + str(final_verify.get("detail") or "")[:160])
     else:
@@ -5509,7 +5517,10 @@ _WAVE_FATAL_KINDS = ("pause", "budget", "infra_pause", "error_pause")
 _UNIT_FP_KEYS = ("unit_id", "phase", "schedule_state", "control_state",
                  "blocked_by", "children_ids", "depends_on", "rounds",
                  "infra_streak", "replan_pending", "superseded_by",
-                 "failure_reason", "macro_subdivision_used", "epoch")
+                 "failure_reason", "macro_subdivision_used", "epoch",
+                 # checks/spec 也可能在相位未变时被检查/人工修订改写；漏掉
+                 # 会让 run_once 把“刚落了一次检查/改了一次规格”误判为空转。
+                 "checks", "spec")
 
 
 def _wave_lead(outcomes: list) -> tuple:

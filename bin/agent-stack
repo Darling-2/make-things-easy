@@ -1408,13 +1408,14 @@ cmd_tasks() {
   # 同时读 legacy ~/topics/*/ledger.json 与 Quad topic（meta.json +
   # nodes/*/unit.json）：Quad 没有 ledger.json，旧读法把真实完成/失败的
   # Quad topic 全过滤掉，只剩空账本提示。
-  python3 - "$HOME/topics" <<'PY'
+  python3 - <<'PY'
 import json
 import pathlib
-import sys
 from datetime import datetime
 
-root = pathlib.Path(sys.argv[1])
+from agent_stack.runtime.paths import topics_dir
+
+root = topics_dir()
 if not root.is_dir():
     print("  （还没有任何 topic）")
     raise SystemExit(0)

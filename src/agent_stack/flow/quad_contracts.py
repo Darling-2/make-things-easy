@@ -424,7 +424,18 @@ def process_contract_crs(qs: QuadStore, parent_id: str) -> list[dict]:
             continue
         try:
             resp = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # noqa: swallow（坏审阅响应跳过，CR 保持待审阅）
+        except (OSError, ValueError):
+            # 坏响应不能每拍重复占位：改名隔离留证，CR 保持待审阅。
+            try:
+                path.replace(path.with_name(path.name + ".invalid"))
+            except OSError:  # noqa: swallow（改名失败下次再试，不阻断其他 CR）
+                pass
+            continue
+        if not isinstance(resp, dict):
+            try:
+                path.replace(path.with_name(path.name + ".invalid"))
+            except OSError:  # noqa: swallow（改名失败下次再试，不阻断其他 CR）
+                pass
             continue
         cr_id = str(resp.get("cr_id") or "").strip()
         decision = str(resp.get("decision") or "").strip().lower()

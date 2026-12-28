@@ -51,6 +51,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_stack.contracts import Origin, TopicPhase, WorkstreamState
+from agent_stack.contracts.unit import QuadPhase
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import obslog as OBS
@@ -755,8 +756,22 @@ def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
 
     def _row(t) -> str:
         ws = store.load_workstreams(t.name)
+        quad_note = ""
+        if getattr(t, "engine_version", "") == "quad_step_v1":
+            # Quad 的进度在 nodes/{unit}/unit.json，不在 workstream.json；
+            # 只读旧账本会让管理者看到的所有 Quad topic 都像空壳。
+            try:
+                from agent_stack.store.quad import QuadStore
+                units = [u for u in QuadStore(store, t.name).list()
+                         if u.control_state != "retired" and not u.superseded_by]
+                done_n = sum(1 for u in units
+                             if u.phase == QuadPhase.COMPLETED.value)
+                quad_note = f"｜units={len(units)}（完成 {done_n}）"
+            except Exception as exc:  # noqa: BLE001（单 topic 账本坏了不拖垮管理者摘要）
+                quad_note = f"｜units 读不到：{type(exc).__name__}"
         return (f"- {t.name}｜{t.phase}｜P{t.priority}｜{t.tag.origin}｜"
                 f"rounds={json.dumps(t.rounds, ensure_ascii=False)}"
+                + quad_note
                 + (f"｜{t.closed_reason[:60]}" if t.closed_reason else "")
                 + (f"｜failed_at={t.failed_at_phase}" if t.failed_at_phase else "")
                 + (f"｜ws={len(ws)}（成功 {sum(1 for w in ws if w.ok)}）" if ws else ""))

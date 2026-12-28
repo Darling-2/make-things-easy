@@ -1672,6 +1672,254 @@ _DEPENDENCIES_SOURCE = ("swarm_doctor dependency_states/switch_states"
                         "（find_spec/which/发行元数据，不 import 包本体）")
 
 
+def _dep_warn(warnings: list[dict], code: str, message: str) -> None:
+    warnings.append({"code": code, "message": message})
+
+
+def _dep_orca_item(deps: dict, warnings: list[dict],
+                   probe_orca_version: bool) -> dict:
+    # Orca CLI：命令在场与版本 pin 是两件事，未探测不冒充 match。
+    dep = deps.get("orca_cli") or {}
+    ver = dep.get("version") if isinstance(dep.get("version"), dict) \
+        else {}
+    available = dep.get("available") is True
+    vstatus = str(ver.get("status") or "unknown")
+    if not available:
+        status, ready = "unavailable", False
+    elif not probe_orca_version:
+        status, ready = "not_probed", None
+    elif vstatus == "match":
+        status, ready = "match", True
+    elif vstatus in ("drift", "unpinned", "unknown"):
+        status, ready = vstatus, True
+        _dep_warn(warnings, f"orca_version_{vstatus}",
+                  str(ver.get("warning") or "Orca 版本状态未知"))
+    else:
+        status, ready = "unknown", None
+        _dep_warn(warnings, "orca_version_unknown",
+                  str(ver.get("warning") or "Orca 版本状态未知"))
+    command = str(ver.get("command") or "")
+    return {
+        "name": "orca_cli", "label": "Orca CLI",
+        "available": available, "ready": ready, "status": status,
+        "version": ver.get("detected_version"),
+        "version_source": ("cli --version"
+                           if ver.get("detected_version")
+                           else status),
+        "warning": str(ver.get("warning") or "")
+        if probe_orca_version else "",
+        "note": ("命令在 PATH；控制台查询开关未开，未跑 "
+                 "--version，版本未知" if status == "not_probed"
+                 else "命令不在 PATH，Orca driver 选型时明确失败"
+                 if not available else
+                 "版本与 pin 比对见状态；漂移只警告不拦派发"),
+        "details": {
+            "command": Path(command).name if command else None,
+            "pinned_version": ver.get("pinned_version"),
+            "detected_version": ver.get("detected_version"),
+            "version_status": vstatus,
+            "verified_command_surface":
+                ver.get("verified_command_surface"),
+            "probe_enabled": bool(probe_orca_version),
+        },
+    }
+
+
+def _dep_hermes_item(deps: dict, warnings: list[dict],
+                     probe_orca_version: bool) -> dict:
+    # Hermes CLI（第五十一批）：默认执行引擎，缺失是真故障；
+    # engine=command 时非当前引擎，缺失只明说不警告。
+    dep = deps.get("hermes_cli")
+    if not isinstance(dep, dict):
+        _dep_warn(warnings, "hermes_row_missing",
+                  "doctor 未返回 hermes_cli 行，Hermes 状态未知")
+        return {
+            "name": "hermes_cli", "label": "Hermes CLI",
+            "available": False, "ready": None, "status": "unknown",
+            "version": None, "version_source": "unknown",
+            "warning": "doctor 未返回 hermes_cli 行，状态未知",
+            "note": "依赖数据缺失，不冒充未装",
+            "details": {"engine": None, "command": None,
+                        "command_source": None,
+                        "detected_version": None,
+                        "version_status": "unknown",
+                        "probe_enabled": bool(probe_orca_version)},
+        }
+    ver = dep.get("version") if isinstance(
+        dep.get("version"), dict) else {}
+    available = dep.get("available") is True
+    engine = str(dep.get("engine") or "hermes")
+    vstatus = str(ver.get("status") or "unknown")
+    warning = ""
+    if engine != "hermes":
+        status, ready = "not_current_engine", True
+        note = (f"当前引擎 engine={engine}（argv 模板），"
+                "Hermes 非当前引擎，缺失不影响会话")
+    elif not available:
+        status, ready = "unavailable", False
+        warning = ("默认执行引擎 Hermes 缺失，CLI 会话必失败"
+                   "（装 Hermes、设 HERMES_BIN，或改 "
+                   "engine=command/外部驱动）")
+        note = warning
+        _dep_warn(warnings, "hermes_cli_missing", warning)
+    elif not probe_orca_version:
+        status, ready = "not_probed", None
+        note = ("命令在场；控制台查询开关未开，未跑 "
+                "--version，版本未知")
+    elif vstatus == "detected":
+        status, ready = "detected", True
+        note = "默认执行引擎，版本已探测"
+    else:
+        status, ready = "unknown", True
+        warning = str(ver.get("warning")
+                      or "Hermes 版本探不到")
+        note = "命令在场但版本未知，升级/排障时无从比对"
+        _dep_warn(warnings, "hermes_version_unknown", warning)
+    command = str(dep.get("command") or "")
+    return {
+        "name": "hermes_cli", "label": "Hermes CLI",
+        "available": available, "ready": ready,
+        "status": status,
+        "version": ver.get("detected_version"),
+        "version_source": ("cli --version"
+                           if ver.get("detected_version")
+                           else status),
+        "warning": warning, "note": note,
+        "details": {
+            "engine": engine,
+            "command": Path(command).name if command else None,
+            "command_source": dep.get("command_source"),
+            "detected_version": ver.get("detected_version"),
+            "version_status": vstatus,
+            "probe_enabled": bool(probe_orca_version),
+        },
+    }
+
+
+def _dep_agents_sdk_item(deps: dict, warnings: list[dict]) -> dict:
+    # Agents SDK：发行版本可读，形状面未 import 恒未知。
+    dep = deps.get("agents_sdk") or {}
+    available = dep.get("available") is True
+    if available and not dep.get("version"):
+        _dep_warn(warnings, "agents_sdk_version_unknown",
+                  "Agents SDK 包在场但发行版本读不到，版本未知")
+    return {
+        "name": "agents_sdk", "label": "Agents SDK",
+        "available": available, "ready": available,
+        "status": "available" if available else "missing",
+        "version": dep.get("version"),
+        "version_source": dep.get("version_source") or "unknown",
+        "warning": ("发行版本读不到，版本未知"
+                    if available and not dep.get("version") else ""),
+        "note": str(dep.get("note") or ""),
+        "details": {"distribution": "openai-agents",
+                    "surfaces": None,
+                    "surfaces_status": "unknown_not_imported"},
+    }
+
+
+def _dep_otel_item(deps: dict, switches: dict,
+                   warnings: list[dict]) -> dict:
+    # OTel：命名空间在场不等于 sdk/exporter 管线齐备，partial 明说；
+    # endpoint 只报是否配置，值可能带凭据永不进投影。
+    dep = deps.get("otel_sdk") or {}
+    shape = str(dep.get("shape_status") or "unknown")
+    trace_configured = bool(
+        (switches.get("otel_endpoint") or {}).get("effective"))
+    metrics_configured = bool(
+        (switches.get("otel_metrics_endpoint") or {}).get("effective"))
+    if shape == "installed":
+        status, ready = "installed", True
+    elif shape == "not_installed":
+        status, ready = "missing", False
+    elif shape == "partial":
+        status, ready = "partial", False
+    else:
+        status, ready = "unknown", None
+    if trace_configured and dep.get("trace_ready") is not True:
+        _dep_warn(warnings, "otel_no_sdk",
+                  f"配了 OTEL endpoint 但管线未就绪（{shape}），只降级不上报")
+    if metrics_configured and dep.get("metrics_ready") is not True:
+        _dep_warn(warnings, "otel_metrics_no_sdk",
+                  f"配了 OTEL metrics endpoint 但管线未就绪（{shape}），"
+                  "只降级不上报")
+    dists = dep.get("distributions") \
+        if isinstance(dep.get("distributions"), dict) else {}
+    return {
+        "name": "otel_sdk", "label": "OTel",
+        "available": dep.get("available") is True,
+        "ready": ready, "status": status,
+        "version": dep.get("version"),
+        "version_source": dep.get("version_source") or "unknown",
+        "warning": ("endpoint 已配置但管线未就绪，只降级不上报"
+                    if (trace_configured
+                        and dep.get("trace_ready") is not True)
+                    or (metrics_configured
+                        and dep.get("metrics_ready") is not True)
+                    else ""),
+        "note": str(dep.get("note") or ""),
+        "details": {
+            "shape_status": shape,
+            "trace_endpoint_configured": trace_configured,
+            "metrics_endpoint_configured": metrics_configured,
+            "trace_ready": dep.get("trace_ready"),
+            "metrics_ready": dep.get("metrics_ready"),
+            "distributions": {
+                key: {k: (row or {}).get(k) for k in (
+                    "distribution", "installed", "version",
+                    "version_source")}
+                for key, row in dists.items()
+                if isinstance(row, dict)},
+            "surfaces": None,
+            "surfaces_status": "unknown_not_imported",
+        },
+    }
+
+
+def _dep_tiktoken_item(deps: dict, switches: dict, env: dict,
+                       warnings: list[dict]) -> dict:
+    # tokenizer：字符口径是完整可用态，包缺失只在显式 tiktoken
+    # 模式下才是降级；编码数据未 import 不探测，真计数时留痕。
+    dep = deps.get("tiktoken") or {}
+    available = dep.get("available") is True
+    raw_mode = str((switches.get("tokenizer") or {}).get("raw")
+                   or "").strip().lower()
+    encoding = str(dep.get("encoding")
+                   or env.get("AGENT_STACK_TOKENIZER_ENCODING")
+                   or "cl100k_base").strip()[:64] or "cl100k_base"
+    if raw_mode in ("", "chars", "off"):
+        status, ready, warning = "chars", True, ""
+        note = "字符口径（默认完整可用）；tiktoken 包是否在场不影响"
+    elif raw_mode == "tiktoken" and available:
+        status, ready, warning = "tiktoken_ready_unverified", True, ""
+        note = "tiktoken 包在场；编码形状/数据未 import 不探测"
+    elif raw_mode == "tiktoken":
+        status, ready = "degraded_chars", False
+        warning = "AGENT_STACK_TOKENIZER=tiktoken 但未装 tiktoken，降级字符口径"
+        note = warning
+        _dep_warn(warnings, "tokenizer_no_tiktoken", warning)
+    else:
+        status, ready = "unknown_mode_chars", True
+        warning = f"tokenizer 模式 {raw_mode[:64]!r} 不认识，按字符口径"
+        note = warning
+        _dep_warn(warnings, "tokenizer_unknown_mode", warning)
+    if available and not dep.get("version"):
+        _dep_warn(warnings, "tiktoken_version_unknown",
+                  "tiktoken 包在场但发行版本读不到，版本未知")
+    return {
+        "name": "tiktoken", "label": "Tokenizer",
+        "available": available, "ready": ready, "status": status,
+        "version": dep.get("version"),
+        "version_source": dep.get("version_source") or "unknown",
+        "warning": warning, "note": note,
+        "details": {"distribution": "tiktoken",
+                    "configured_mode": raw_mode or "chars",
+                    "encoding": encoding,
+                    "surfaces": None,
+                    "surfaces_status": "unknown_not_imported"},
+    }
+
+
 def dependencies_view(env: dict | None = None, *,
                       probe_orca_version: bool = False,
                       config_dir: Path | str | None = None) -> dict:
@@ -1702,242 +1950,13 @@ def dependencies_view(env: dict | None = None, *,
         config_dir=config_dir)}
     switches = {s["name"]: s for s in switch_states(e)}
     warnings: list[dict] = []
-    items: list[dict] = []
-
-    def warn(code: str, message: str) -> None:
-        warnings.append({"code": code, "message": message})
-
-    # Orca CLI：命令在场与版本 pin 是两件事，未探测不冒充 match。
-    dep = deps.get("orca_cli") or {}
-    ver = dep.get("version") if isinstance(dep.get("version"), dict) \
-        else {}
-    available = dep.get("available") is True
-    vstatus = str(ver.get("status") or "unknown")
-    if not available:
-        status, ready = "unavailable", False
-    elif not probe_orca_version:
-        status, ready = "not_probed", None
-    elif vstatus == "match":
-        status, ready = "match", True
-    elif vstatus in ("drift", "unpinned", "unknown"):
-        status, ready = vstatus, True
-        warn(f"orca_version_{vstatus}",
-             str(ver.get("warning") or "Orca 版本状态未知"))
-    else:
-        status, ready = "unknown", None
-        warn("orca_version_unknown",
-             str(ver.get("warning") or "Orca 版本状态未知"))
-    command = str(ver.get("command") or "")
-    items.append({
-        "name": "orca_cli", "label": "Orca CLI",
-        "available": available, "ready": ready, "status": status,
-        "version": ver.get("detected_version"),
-        "version_source": ("cli --version"
-                           if ver.get("detected_version")
-                           else status),
-        "warning": str(ver.get("warning") or "")
-        if probe_orca_version else "",
-        "note": ("命令在 PATH；控制台查询开关未开，未跑 "
-                 "--version，版本未知" if status == "not_probed"
-                 else "命令不在 PATH，Orca driver 选型时明确失败"
-                 if not available else
-                 "版本与 pin 比对见状态；漂移只警告不拦派发"),
-        "details": {
-            "command": Path(command).name if command else None,
-            "pinned_version": ver.get("pinned_version"),
-            "detected_version": ver.get("detected_version"),
-            "version_status": vstatus,
-            "verified_command_surface":
-                ver.get("verified_command_surface"),
-            "probe_enabled": bool(probe_orca_version),
-        },
-    })
-
-    # Hermes CLI（第五十一批）：默认执行引擎，缺失是真故障；
-    # engine=command 时非当前引擎，缺失只明说不警告。
-    dep = deps.get("hermes_cli")
-    if not isinstance(dep, dict):
-        items.append({
-            "name": "hermes_cli", "label": "Hermes CLI",
-            "available": False, "ready": None, "status": "unknown",
-            "version": None, "version_source": "unknown",
-            "warning": "doctor 未返回 hermes_cli 行，状态未知",
-            "note": "依赖数据缺失，不冒充未装",
-            "details": {"engine": None, "command": None,
-                        "command_source": None,
-                        "detected_version": None,
-                        "version_status": "unknown",
-                        "probe_enabled": bool(probe_orca_version)},
-        })
-        warn("hermes_row_missing",
-             "doctor 未返回 hermes_cli 行，Hermes 状态未知")
-    else:
-        ver = dep.get("version") if isinstance(
-            dep.get("version"), dict) else {}
-        available = dep.get("available") is True
-        engine = str(dep.get("engine") or "hermes")
-        vstatus = str(ver.get("status") or "unknown")
-        warning = ""
-        if engine != "hermes":
-            status, ready = "not_current_engine", True
-            note = (f"当前引擎 engine={engine}（argv 模板），"
-                    "Hermes 非当前引擎，缺失不影响会话")
-        elif not available:
-            status, ready = "unavailable", False
-            warning = ("默认执行引擎 Hermes 缺失，CLI 会话必失败"
-                       "（装 Hermes、设 HERMES_BIN，或改 "
-                       "engine=command/外部驱动）")
-            note = warning
-            warn("hermes_cli_missing", warning)
-        elif not probe_orca_version:
-            status, ready = "not_probed", None
-            note = ("命令在场；控制台查询开关未开，未跑 "
-                    "--version，版本未知")
-        elif vstatus == "detected":
-            status, ready = "detected", True
-            note = "默认执行引擎，版本已探测"
-        else:
-            status, ready = "unknown", True
-            warning = str(ver.get("warning")
-                          or "Hermes 版本探不到")
-            note = "命令在场但版本未知，升级/排障时无从比对"
-            warn("hermes_version_unknown", warning)
-        command = str(dep.get("command") or "")
-        items.append({
-            "name": "hermes_cli", "label": "Hermes CLI",
-            "available": available, "ready": ready,
-            "status": status,
-            "version": ver.get("detected_version"),
-            "version_source": ("cli --version"
-                               if ver.get("detected_version")
-                               else status),
-            "warning": warning, "note": note,
-            "details": {
-                "engine": engine,
-                "command": Path(command).name if command else None,
-                "command_source": dep.get("command_source"),
-                "detected_version": ver.get("detected_version"),
-                "version_status": vstatus,
-                "probe_enabled": bool(probe_orca_version),
-            },
-        })
-
-    # Agents SDK：发行版本可读，形状面未 import 恒未知。
-    dep = deps.get("agents_sdk") or {}
-    available = dep.get("available") is True
-    if available and not dep.get("version"):
-        warn("agents_sdk_version_unknown",
-             "Agents SDK 包在场但发行版本读不到，版本未知")
-    items.append({
-        "name": "agents_sdk", "label": "Agents SDK",
-        "available": available, "ready": available,
-        "status": "available" if available else "missing",
-        "version": dep.get("version"),
-        "version_source": dep.get("version_source") or "unknown",
-        "warning": ("发行版本读不到，版本未知"
-                    if available and not dep.get("version") else ""),
-        "note": str(dep.get("note") or ""),
-        "details": {"distribution": "openai-agents",
-                    "surfaces": None,
-                    "surfaces_status": "unknown_not_imported"},
-    })
-
-    # OTel：命名空间在场不等于 sdk/exporter 管线齐备，partial 明说；
-    # endpoint 只报是否配置，值可能带凭据永不进投影。
-    dep = deps.get("otel_sdk") or {}
-    shape = str(dep.get("shape_status") or "unknown")
-    trace_configured = bool(
-        (switches.get("otel_endpoint") or {}).get("effective"))
-    metrics_configured = bool(
-        (switches.get("otel_metrics_endpoint") or {}).get("effective"))
-    if shape == "installed":
-        status, ready = "installed", True
-    elif shape == "not_installed":
-        status, ready = "missing", False
-    elif shape == "partial":
-        status, ready = "partial", False
-    else:
-        status, ready = "unknown", None
-    if trace_configured and dep.get("trace_ready") is not True:
-        warn("otel_no_sdk",
-             f"配了 OTEL endpoint 但管线未就绪（{shape}），只降级不上报")
-    if metrics_configured and dep.get("metrics_ready") is not True:
-        warn("otel_metrics_no_sdk",
-             f"配了 OTEL metrics endpoint 但管线未就绪（{shape}），"
-             "只降级不上报")
-    dists = dep.get("distributions") \
-        if isinstance(dep.get("distributions"), dict) else {}
-    items.append({
-        "name": "otel_sdk", "label": "OTel",
-        "available": dep.get("available") is True,
-        "ready": ready, "status": status,
-        "version": dep.get("version"),
-        "version_source": dep.get("version_source") or "unknown",
-        "warning": ("endpoint 已配置但管线未就绪，只降级不上报"
-                    if (trace_configured
-                        and dep.get("trace_ready") is not True)
-                    or (metrics_configured
-                        and dep.get("metrics_ready") is not True)
-                    else ""),
-        "note": str(dep.get("note") or ""),
-        "details": {
-            "shape_status": shape,
-            "trace_endpoint_configured": trace_configured,
-            "metrics_endpoint_configured": metrics_configured,
-            "trace_ready": dep.get("trace_ready"),
-            "metrics_ready": dep.get("metrics_ready"),
-            "distributions": {
-                key: {k: (row or {}).get(k) for k in (
-                    "distribution", "installed", "version",
-                    "version_source")}
-                for key, row in dists.items()
-                if isinstance(row, dict)},
-            "surfaces": None,
-            "surfaces_status": "unknown_not_imported",
-        },
-    })
-
-    # tokenizer：字符口径是完整可用态，包缺失只在显式 tiktoken
-    # 模式下才是降级；编码数据未 import 不探测，真计数时留痕。
-    dep = deps.get("tiktoken") or {}
-    available = dep.get("available") is True
-    raw_mode = str((switches.get("tokenizer") or {}).get("raw")
-                   or "").strip().lower()
-    encoding = str(dep.get("encoding")
-                   or e.get("AGENT_STACK_TOKENIZER_ENCODING")
-                   or "cl100k_base").strip()[:64] or "cl100k_base"
-    if raw_mode in ("", "chars", "off"):
-        status, ready, warning = "chars", True, ""
-        note = "字符口径（默认完整可用）；tiktoken 包是否在场不影响"
-    elif raw_mode == "tiktoken" and available:
-        status, ready, warning = "tiktoken_ready_unverified", True, ""
-        note = "tiktoken 包在场；编码形状/数据未 import 不探测"
-    elif raw_mode == "tiktoken":
-        status, ready = "degraded_chars", False
-        warning = "AGENT_STACK_TOKENIZER=tiktoken 但未装 tiktoken，降级字符口径"
-        note = warning
-        warn("tokenizer_no_tiktoken", warning)
-    else:
-        status, ready = "unknown_mode_chars", True
-        warning = f"tokenizer 模式 {raw_mode[:64]!r} 不认识，按字符口径"
-        note = warning
-        warn("tokenizer_unknown_mode", warning)
-    if available and not dep.get("version"):
-        warn("tiktoken_version_unknown",
-             "tiktoken 包在场但发行版本读不到，版本未知")
-    items.append({
-        "name": "tiktoken", "label": "Tokenizer",
-        "available": available, "ready": ready, "status": status,
-        "version": dep.get("version"),
-        "version_source": dep.get("version_source") or "unknown",
-        "warning": warning, "note": note,
-        "details": {"distribution": "tiktoken",
-                    "configured_mode": raw_mode or "chars",
-                    "encoding": encoding,
-                    "surfaces": None,
-                    "surfaces_status": "unknown_not_imported"},
-    })
-
+    items = [
+        _dep_orca_item(deps, warnings, probe_orca_version),
+        _dep_hermes_item(deps, warnings, probe_orca_version),
+        _dep_agents_sdk_item(deps, warnings),
+        _dep_otel_item(deps, switches, warnings),
+        _dep_tiktoken_item(deps, switches, e, warnings),
+    ]
     by_status: dict[str, int] = {}
     for item in items:
         by_status[item["status"]] = by_status.get(item["status"], 0) + 1

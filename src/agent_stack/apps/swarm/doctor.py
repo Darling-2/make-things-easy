@@ -3409,22 +3409,7 @@ def _agent_driver_rows(data: dict | None, env: dict,
     return summary, keys
 
 
-def gateway_states(env: dict | None = None,
-                   config_dir: Path | str | None = None) -> dict:
-    """模型 gateway/magpie 配置一致性面（第九面，第四十九批）。
-
-    只读互核 providers/agents/life/密钥分区四处声明，不联网、
-    不探活：endpoint 只报形状摘要，密钥只报设置与否与来源。
-    注入 env/config_dir 时 hermetic——只读注入的配置与密钥
-    分区，~ 按注入 HOME 展开。
-    """
-    e = dict(os.environ) if env is None else dict(env)
-    env_injected = env is not None
-    base = Path(config_dir) if config_dir else _paths_config_dir()
-    issues: list[dict] = []
-    providers_file = _gateway_config_file(base / "providers.json")
-    agents_file = _gateway_config_file(base / "agents.json")
-    life_file = _gateway_config_file(base / "life.json")
+def _gw_duplicate_issues(issues, providers_file, agents_file, life_file):
     for label, state in (("providers.json", providers_file),
                          ("agents.json", agents_file),
                          ("life.json", life_file)):
@@ -3434,6 +3419,9 @@ def gateway_states(env: dict | None = None,
                       f"{', '.join(state['duplicate_keys'])}"
                       "（后写覆盖先写，一份声明被静默吞掉）",
                       "去重配置键", label)
+
+
+def _gw_secret_inputs(e, base, env_injected, issues):
     # 密钥分区：private 可由 env 改址（config.private_dir 口径）
     private_raw = _raw(e, "AGENT_STACK_PRIVATE_DIR")
     if private_raw:
@@ -3457,6 +3445,10 @@ def gateway_states(env: dict | None = None,
                   "AGENT_STACK_PRIVATE_DIR 含 ~ 但注入 env 未给 "
                   "HOME，private 密钥存在性未知",
                   "注入 HOME 或写绝对路径", "private_secrets")
+    return private_dir, secret_files
+
+
+def _gw_life_gateway(life_file, issues):
     # life gateway_url（providers 缺失时的回落基址）
     life_data = life_file["data"] if isinstance(
         life_file["data"], dict) else None
@@ -3474,6 +3466,10 @@ def gateway_states(env: dict | None = None,
     for code, level, message, remedy in life_problems:
         _gw_issue(issues, code, level, f"life gateway_url {message}",
                   remedy, "life.json")
+    return life_url_raw, life_endpoint, life_key
+
+
+def _gw_registry(providers_file, life_url_raw, issues):
     # providers 注册表：缺失/坏/空对象时运行时回落隐式 gateway
     reg_data = providers_file["data"]
     source = "registry"
@@ -3557,6 +3553,11 @@ def gateway_states(env: dict | None = None,
                   "补声明出口 provider 或撤 egress",
                   "providers.json")
         egress_name = None
+    return source, specs, default_name, egress_name
+
+
+def _gw_provider_checks(specs, e, base, env_injected, secret_files,
+                        default_name, egress_name, issues):
     critical = {n for n in (default_name, egress_name, "gateway",
                             "magpie") if n}
     provider_rows, provider_keys = _provider_rows(
@@ -3576,7 +3577,10 @@ def gateway_states(env: dict | None = None,
     _provider_routes(provider_rows, egress_name, issues)
     for row in provider_rows:
         issues.extend(row["issues"])
-    provider_by_name = {r["name"]: r for r in provider_rows}
+    return provider_rows, provider_keys, {r["name"]: r for r in provider_rows}
+
+
+def _gw_agents_state(agents_file, e, issues):
     # agents 驱动面
     agents_data = agents_file["data"] if isinstance(
         agents_file["data"], dict) else None
@@ -3589,10 +3593,76 @@ def gateway_states(env: dict | None = None,
         _gw_issue(issues, "agents_config_shape", "error",
                   "agents.json 顶层不是对象，驱动回落 CLI",
                   "agents.json 写成对象", "agents.json")
-    agents_summary, agent_keys = _agent_driver_rows(
-        agents_data, e, issues)
-    agent_by_name = {r["name"]: r
-                     for r in agents_summary["drivers"]}
+    agents_summary, agent_keys = _agent_driver_rows(agents_data, e, issues)
+    return agents_summary, agent_keys
+
+
+def _gw_cross_agent_row(row, match, provider, agent_keys, provider_keys,
+                        issues):
+    agent_base = _endpoint_base_key(agent_keys.get(row["name"]))
+    provider_key = provider_keys.get(match)
+    route_name = provider["route"]["endpoint_provider"]
+    route_key = provider_keys.get(route_name)
+    if agent_base is not None and provider_key is not None:
+        row["endpoint_matches_provider"] = agent_base == provider_key
+        if not row["endpoint_matches_provider"]:
+            issue = _gw_issue(
+                row["issues"], "agent_provider_endpoint_mismatch",
+                "warn",
+                f"驱动 {row['name']} endpoint 基址与 "
+                f"provider {match} base_url 不一致（两条路"
+                "发到不同网关）",
+                "对齐 agents.json endpoint 与 providers.json "
+                "base_url（agent 侧多 chat 补全后缀）",
+                row["name"])
+            issues.append(issue)
+    if agent_base is not None and route_key is not None:
+        row["endpoint_matches_route"] = agent_base == route_key
+        if row["endpoint_matches_provider"] \
+                and not row["endpoint_matches_route"]:
+            issue = _gw_issue(
+                row["issues"], "agent_route_endpoint_diverges",
+                "info",
+                f"驱动 {row['name']} 与 provider {match} "
+                f"基址一致，但 provider 实际路由经 "
+                f"{route_name} 出网（agent 直连、模型走出口）",
+                "确认直连是有意的，否则给 provider 标 "
+                "direct 或改 agent endpoint", row["name"])
+            issues.append(issue)
+    provider_env = provider["credential"]["key_env"]
+    agent_env = row["credential"]["env"]
+    if provider_env and agent_env:
+        row["key_env_matches_provider"] = provider_env == agent_env
+        if provider_env != agent_env:
+            both_set = provider["credential"]["set"] is True \
+                and row["credential"]["set"] is True
+            issue = _gw_issue(
+                row["issues"], "agent_provider_key_env_mismatch",
+                "info" if both_set else "warn",
+                f"驱动 {row['name']} api_key_env={agent_env} "
+                f"与 provider {match} key_env={provider_env} "
+                "名字不同"
+                + ("（两侧都已设置，doctor 不比对值、无法确认"
+                   "是同一凭据）" if both_set else
+                   "（只设一侧时另一条路无凭据）"),
+                "统一 key env 名，或确认是两把独立凭据且都已"
+                "设置", row["name"])
+            issues.append(issue)
+        elif provider["credential"]["set"] is True \
+                and row["credential"]["set"] is False:
+            issue = _gw_issue(
+                row["issues"], "agent_key_only_in_secret_file",
+                "warn",
+                f"驱动 {row['name']} 与 provider {match} 共用 "
+                f"{agent_env}，但凭据只在密钥文件里：provider "
+                "读得到、agent 驱动只读进程 env 读不到",
+                "把该变量 export 到进程 env（systemd "
+                "Environment/运行时 .env）", row["name"])
+            issues.append(issue)
+
+
+def _gw_cross_agents(agents_summary, agent_keys, provider_by_name,
+                     provider_keys, issues):
     # provider ↔ 同名 agent 驱动互核（api-model 对 gateway）
     for row in agents_summary["drivers"]:
         if row["type"] not in ("api", "http"):
@@ -3603,69 +3673,25 @@ def gateway_states(env: dict | None = None,
         row["provider_match"] = match
         if not match:
             continue
-        provider = provider_by_name[match]
-        agent_base = _endpoint_base_key(agent_keys.get(row["name"]))
-        provider_key = provider_keys.get(match)
-        route_name = provider["route"]["endpoint_provider"]
-        route_key = provider_keys.get(route_name)
-        if agent_base is not None and provider_key is not None:
-            row["endpoint_matches_provider"] = \
-                agent_base == provider_key
-            if not row["endpoint_matches_provider"]:
-                issue = _gw_issue(
-                    row["issues"], "agent_provider_endpoint_mismatch",
-                    "warn",
-                    f"驱动 {row['name']} endpoint 基址与 "
-                    f"provider {match} base_url 不一致（两条路"
-                    "发到不同网关）",
-                    "对齐 agents.json endpoint 与 providers.json "
-                    "base_url（agent 侧多 chat 补全后缀）",
-                    row["name"])
-                issues.append(issue)
-        if agent_base is not None and route_key is not None:
-            row["endpoint_matches_route"] = agent_base == route_key
-            if row["endpoint_matches_provider"] \
-                    and not row["endpoint_matches_route"]:
-                issue = _gw_issue(
-                    row["issues"], "agent_route_endpoint_diverges",
-                    "info",
-                    f"驱动 {row['name']} 与 provider {match} "
-                    f"基址一致，但 provider 实际路由经 "
-                    f"{route_name} 出网（agent 直连、模型走出口）",
-                    "确认直连是有意的，否则给 provider 标 "
-                    "direct 或改 agent endpoint", row["name"])
-                issues.append(issue)
-        provider_env = provider["credential"]["key_env"]
-        agent_env = row["credential"]["env"]
-        if provider_env and agent_env:
-            row["key_env_matches_provider"] = \
-                provider_env == agent_env
-            if provider_env != agent_env:
-                both_set = provider["credential"]["set"] is True \
-                    and row["credential"]["set"] is True
-                issue = _gw_issue(
-                    row["issues"], "agent_provider_key_env_mismatch",
-                    "info" if both_set else "warn",
-                    f"驱动 {row['name']} api_key_env={agent_env} "
-                    f"与 provider {match} key_env={provider_env} "
-                    "名字不同"
-                    + ("（两侧都已设置，doctor 不比对值、无法确认"
-                       "是同一凭据）" if both_set else
-                       "（只设一侧时另一条路无凭据）"),
-                    "统一 key env 名，或确认是两把独立凭据且都已"
-                    "设置", row["name"])
-                issues.append(issue)
-            elif provider["credential"]["set"] is True \
-                    and row["credential"]["set"] is False:
-                issue = _gw_issue(
-                    row["issues"], "agent_key_only_in_secret_file",
-                    "warn",
-                    f"驱动 {row['name']} 与 provider {match} 共用 "
-                    f"{agent_env}，但凭据只在密钥文件里：provider "
-                    "读得到、agent 驱动只读进程 env 读不到",
-                    "把该变量 export 到进程 env（systemd "
-                    "Environment/运行时 .env）", row["name"])
-                issues.append(issue)
+        _gw_cross_agent_row(row, match, provider_by_name[match],
+                            agent_keys, provider_keys, issues)
+
+
+def _gw_find_gateway_url(e, secret_files):
+    gateway_url_value = _raw(e, "GATEWAY_URL")
+    gateway_url_source = "process_env" if gateway_url_value else None
+    if not gateway_url_value:
+        for source_name, state in secret_files:
+            if state["gateway_url"]:
+                gateway_url_value = state["gateway_url"]
+                gateway_url_source = source_name
+                break
+    return gateway_url_value, gateway_url_source
+
+
+def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
+                        life_file, life_endpoint, life_key, agent_by_name,
+                        source, issues):
     # gateway 四处声明汇总
     gateway_row = provider_by_name.get("gateway")
     gateway_issues: list[dict] = []
@@ -3691,15 +3717,7 @@ def gateway_states(env: dict | None = None,
             "对齐 life gateway_url 与 providers gateway "
             "base_url，或删 life 声明", "gateway")
         issues.append(issue)
-    gateway_url_value = _raw(e, "GATEWAY_URL")
-    gateway_url_source = "process_env" if gateway_url_value \
-        else None
-    if not gateway_url_value:
-        for source_name, state in secret_files:
-            if state["gateway_url"]:
-                gateway_url_value = state["gateway_url"]
-                gateway_url_source = source_name
-                break
+    gateway_url_value, gateway_url_source = _gw_find_gateway_url(e, secret_files)
     gw_url_endpoint, gw_url_key, gw_url_problems = \
         _endpoint_state(gateway_url_value or None, kind="life")
     for code, level, message, remedy in gw_url_problems:
@@ -3743,22 +3761,19 @@ def gateway_states(env: dict | None = None,
     gateway_usable = gateway_row["route"]["usable"] \
         if gateway_row else False
     gateway_consistent: bool | None
-    if any(i["level"] in ("warn", "error")
-           for i in gateway_related):
+    if any(i["level"] in ("warn", "error") for i in gateway_related):
         gateway_consistent = False
     elif gateway_usable is None:
         gateway_consistent = None
     else:
         gateway_consistent = bool(gateway_usable)
-    gateway_summary = {
+    return {
         "provider_declared": gateway_row is not None,
         "provider_source": source if gateway_row else None,
         "usable": gateway_usable,
         "route": gateway_row["route"] if gateway_row else None,
-        "endpoint": gateway_row["endpoint"]
-        if gateway_row else None,
-        "credential": gateway_row["credential"]
-        if gateway_row else None,
+        "endpoint": gateway_row["endpoint"] if gateway_row else None,
+        "credential": gateway_row["credential"] if gateway_row else None,
         "life_gateway_url": {
             "config_exists": life_file["exists"],
             "set": life_endpoint["set"], "endpoint": life_endpoint,
@@ -3777,6 +3792,64 @@ def gateway_states(env: dict | None = None,
         "consistent": gateway_consistent,
         "issues": gateway_issues,
     }
+
+
+def _gw_magpie_checks(magpie_row, magpie_agent, provider_preset_match,
+                      magpie_issues, issues):
+    if magpie_row is None and magpie_agent is not None:
+        issue = _gw_issue(
+            magpie_issues, "magpie_agent_without_provider", "warn",
+            "agents.json 声明了 magpie 驱动但 providers 注册表"
+            "无 magpie（agent 路能发、模型供应表不认识 magpie "
+            "伪模型）",
+            "补 magpie provider（direct+dynamic），或撤 agent "
+            "驱动", "magpie")
+        issues.append(issue)
+    if magpie_row is None:
+        return
+    if not magpie_row["direct"]:
+        issue = _gw_issue(
+            magpie_issues, "magpie_not_direct", "warn",
+            "magpie provider 未标 direct：有全局 egress 时"
+            "请求会被改发出口，magpie 伪模型名在出口目录里"
+            "不存在会 404",
+            "magpie 条目加 direct: true", "magpie")
+        issues.append(issue)
+    if not magpie_row["dynamic"]:
+        issue = _gw_issue(
+            magpie_issues, "magpie_not_dynamic", "info",
+            "magpie provider 未标 dynamic（模型表按静态表"
+            "判，伪模型靠显式指定 provider 才可达）",
+            "确认静态模型表是有意的，否则加 dynamic: true",
+            "magpie")
+        issues.append(issue)
+    if magpie_row["role"] != "provider":
+        issue = _gw_issue(
+            magpie_issues, "magpie_role_not_provider", "info",
+            f"magpie role={magpie_row['role']}：不进模型源"
+            "清单（管理器口径）",
+            "作主要模型供应商时 role 改 provider", "magpie")
+        issues.append(issue)
+    if provider_preset_match is False:
+        issue = _gw_issue(
+            magpie_issues, "magpie_endpoint_custom", "info",
+            "magpie provider endpoint 与预设 "
+            "127.0.0.1:3425/v1 不同（部署改端口/地址时"
+            "正常，doctor 不联网探活）",
+            "确认 magpie 真监听该地址", "magpie")
+        issues.append(issue)
+    if magpie_agent is None:
+        issue = _gw_issue(
+            magpie_issues, "magpie_agent_not_declared",
+            "info",
+            "providers 有 magpie 但 agents.json 未声明 magpie "
+            "驱动（模型路可用，agent 路未接）",
+            "需要 agent 直连 magpie 时补驱动声明", "magpie")
+        issues.append(issue)
+
+
+def _gw_magpie_summary(provider_by_name, provider_keys, agent_by_name,
+                       agent_keys, issues):
     # magpie 汇总：provider + 同名 agent 驱动 + preset 参照
     magpie_row = provider_by_name.get("magpie")
     magpie_agent = agent_by_name.get("magpie")
@@ -3789,55 +3862,8 @@ def gateway_states(env: dict | None = None,
                              if magpie_key is not None else None)
     agent_preset_match = (magpie_agent_base == preset_key
                           if magpie_agent_base is not None else None)
-    if magpie_row is None and magpie_agent is not None:
-        issue = _gw_issue(
-            magpie_issues, "magpie_agent_without_provider", "warn",
-            "agents.json 声明了 magpie 驱动但 providers 注册表"
-            "无 magpie（agent 路能发、模型供应表不认识 magpie "
-            "伪模型）",
-            "补 magpie provider（direct+dynamic），或撤 agent "
-            "驱动", "magpie")
-        issues.append(issue)
-    if magpie_row is not None:
-        if not magpie_row["direct"]:
-            issue = _gw_issue(
-                magpie_issues, "magpie_not_direct", "warn",
-                "magpie provider 未标 direct：有全局 egress 时"
-                "请求会被改发出口，magpie 伪模型名在出口目录里"
-                "不存在会 404",
-                "magpie 条目加 direct: true", "magpie")
-            issues.append(issue)
-        if not magpie_row["dynamic"]:
-            issue = _gw_issue(
-                magpie_issues, "magpie_not_dynamic", "info",
-                "magpie provider 未标 dynamic（模型表按静态表"
-                "判，伪模型靠显式指定 provider 才可达）",
-                "确认静态模型表是有意的，否则加 dynamic: true",
-                "magpie")
-            issues.append(issue)
-        if magpie_row["role"] != "provider":
-            issue = _gw_issue(
-                magpie_issues, "magpie_role_not_provider", "info",
-                f"magpie role={magpie_row['role']}：不进模型源"
-                "清单（管理器口径）",
-                "作主要模型供应商时 role 改 provider", "magpie")
-            issues.append(issue)
-        if provider_preset_match is False:
-            issue = _gw_issue(
-                magpie_issues, "magpie_endpoint_custom", "info",
-                "magpie provider endpoint 与预设 "
-                "127.0.0.1:3425/v1 不同（部署改端口/地址时"
-                "正常，doctor 不联网探活）",
-                "确认 magpie 真监听该地址", "magpie")
-            issues.append(issue)
-        if magpie_agent is None:
-            issue = _gw_issue(
-                magpie_issues, "magpie_agent_not_declared",
-                "info",
-                "providers 有 magpie 但 agents.json 未声明 magpie "
-                "驱动（模型路可用，agent 路未接）",
-                "需要 agent 直连 magpie 时补驱动声明", "magpie")
-            issues.append(issue)
+    _gw_magpie_checks(magpie_row, magpie_agent, provider_preset_match,
+                      magpie_issues, issues)
     magpie_related = magpie_issues + (
         magpie_row["issues"] if magpie_row else []) + (
         magpie_agent["issues"] if magpie_agent else [])
@@ -3846,24 +3872,21 @@ def gateway_states(env: dict | None = None,
     magpie_consistent: bool | None
     if magpie_row is None and magpie_agent is None:
         magpie_consistent = None
-    elif any(i["level"] in ("warn", "error")
-             for i in magpie_related):
+    elif any(i["level"] in ("warn", "error") for i in magpie_related):
         magpie_consistent = False
     elif magpie_usable is None:
         magpie_consistent = None
     else:
         magpie_consistent = bool(magpie_usable)
-    magpie_summary = {
+    return {
         "provider_declared": magpie_row is not None,
         "agent_declared": magpie_agent is not None,
         "direct": magpie_row["direct"] if magpie_row else None,
         "dynamic": magpie_row["dynamic"] if magpie_row else None,
         "usable": magpie_usable if magpie_row else None,
         "endpoint": magpie_row["endpoint"] if magpie_row else None,
-        "credential": magpie_row["credential"]
-        if magpie_row else None,
-        "agent_endpoint": magpie_agent["endpoint"]
-        if magpie_agent else None,
+        "credential": magpie_row["credential"] if magpie_row else None,
+        "agent_endpoint": magpie_agent["endpoint"] if magpie_agent else None,
         "agent_credential": magpie_agent["credential"]
         if magpie_agent else None,
         "endpoint_match": magpie_agent[
@@ -3875,14 +3898,47 @@ def gateway_states(env: dict | None = None,
         "consistent": magpie_consistent,
         "issues": magpie_issues,
     }
+
+
+def gateway_states(env: dict | None = None,
+                   config_dir: Path | str | None = None) -> dict:
+    """模型 gateway/magpie 配置一致性面（第九面，第四十九批）。
+
+    只读互核 providers/agents/life/密钥分区四处声明，不联网、
+    不探活：endpoint 只报形状摘要，密钥只报设置与否与来源。
+    注入 env/config_dir 时 hermetic——只读注入的配置与密钥
+    分区，~ 按注入 HOME 展开。
+    """
+    e = dict(os.environ) if env is None else dict(env)
+    env_injected = env is not None
+    base = Path(config_dir) if config_dir else _paths_config_dir()
+    issues: list[dict] = []
+    providers_file = _gateway_config_file(base / "providers.json")
+    agents_file = _gateway_config_file(base / "agents.json")
+    life_file = _gateway_config_file(base / "life.json")
+    _gw_duplicate_issues(issues, providers_file, agents_file, life_file)
+    _private_dir, secret_files = _gw_secret_inputs(e, base, env_injected, issues)
+    life_url_raw, life_endpoint, life_key = _gw_life_gateway(life_file, issues)
+    source, specs, default_name, egress_name = _gw_registry(
+        providers_file, life_url_raw, issues)
+    provider_rows, provider_keys, provider_by_name = _gw_provider_checks(
+        specs, e, base, env_injected, secret_files, default_name,
+        egress_name, issues)
+    agents_summary, agent_keys = _gw_agents_state(agents_file, e, issues)
+    agent_by_name = {r["name"]: r for r in agents_summary["drivers"]}
+    _gw_cross_agents(agents_summary, agent_keys, provider_by_name,
+                     provider_keys, issues)
+    gateway_summary = _gw_gateway_summary(
+        provider_by_name, provider_keys, e, secret_files, life_file,
+        life_endpoint, life_key, agent_by_name, source, issues)
+    magpie_summary = _gw_magpie_summary(
+        provider_by_name, provider_keys, agent_by_name, agent_keys, issues)
     return {
         "config": {
             "providers": {k: providers_file[k] for k in
-                          ("path", "exists", "error",
-                           "duplicate_keys")},
+                          ("path", "exists", "error", "duplicate_keys")},
             "agents": {k: agents_file[k] for k in
-                       ("path", "exists", "error",
-                        "duplicate_keys")},
+                       ("path", "exists", "error", "duplicate_keys")},
             "life": {k: life_file[k] for k in
                      ("path", "exists", "error", "duplicate_keys")},
             "secrets": {

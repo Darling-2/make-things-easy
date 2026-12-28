@@ -1505,6 +1505,281 @@ class Handler(BaseHTTPRequestHandler):
                           "Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"))
         self._send(302, b"", "text/plain", extra)
 
+    def _query_dict(self) -> dict:
+        return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+
+    def _send_json(self, page: str, fn, *, cache: float = 0.0) -> None:
+        if cache:
+            body = cached("api:" + page, cache, lambda: json.dumps(
+                fn(), ensure_ascii=False).encode())
+        else:
+            body = self._api_body(page, lambda: json.dumps(
+                fn(), ensure_ascii=False).encode())
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_pulse(self, page: str, _query) -> None:
+        self._send_json(page, CONSOLE.pulse)
+
+    def _route_overview(self, page: str, _query) -> None:
+        self._send_json(page, CONSOLE.overview)
+
+    def _route_limits(self, page: str, _query) -> None:
+        body = json.dumps(_limits_payload(), ensure_ascii=False).encode()
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_obs(self, page: str, _query) -> None:
+        # Lancer 风格观测台（v2 分支移植）。ETag 让 3 秒一次轮询在没变化时
+        # 只回 304、不带 body——不这么做，一页几十个 job 的 JSON 每 3 秒重传一遍。
+        etag = OBS.obs_etag()
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if etag and inm and (inm == etag or inm == f"W/{etag}"):
+            self._send(304, b"", "application/json; charset=utf-8",
+                       [("ETag", etag)])
+            return
+        body = json.dumps(OBS.obs_snapshot(), ensure_ascii=False).encode()
+        self._send(200, body, "application/json; charset=utf-8",
+                   [("ETag", etag)] if etag else None)
+
+    def _route_agents(self, page: str, _query) -> None:
+        # 执行者视图：本机 CLI agent 注册表 + 路由 + 沙箱策略（只读）。
+        # ?probe=1 才逐个跑 --version（每个有界 2s）；默认不起子进程。
+        q = self._query_dict()
+        probe = str((q.get("probe") or [""])[0]).strip().lower() in (
+            "1", "true", "yes", "on")
+        self._send_json(page, lambda: CONSOLE.agents_overview(probe=probe))
+
+    def _route_cockpit(self, page: str, _query) -> None:
+        # 任务驾驶舱：与 CLI `flow.py cockpit` 同一份人读投影
+        # （apps/cockpit TaskCockpit v1），前端只渲染不算状态。
+        from agent_stack.apps import cockpit as _CK
+        self._send_json(page, lambda: _CK.snapshot())
+
+    def _route_tasks_topology(self, page: str, _query) -> None:
+        # 每个 任务（epic/topic）一张拓扑：立项→分解→工作流全长在同一张图里，
+        # 状态全部来自账本。拓扑 tab 每 5s 拉一次；读不到保持上一帧。
+        from agent_stack.store.topic import TopicStore as _TS
+        self._send_json(page, lambda: CONSOLE.tasks_topology(_TS()))
+
+    def _route_metrics(self, page: str, _query) -> None:
+        # Prometheus 文本指标（v6.2 企业级）。跟其他 /api 一样走
+        # _client_ok（LAN + 令牌）——不为采集器另开一条更宽松的路。
+        self._send(200, self._api_body(page, lambda: CONSOLE.metrics().encode()),
+                   "text/plain; version=0.0.4; charset=utf-8")
+
+    def _route_named_topic(self, page: str, query: dict, fn) -> None:
+        name = (query.get("name") or [""])[0]
+        from agent_stack.store.topic import TopicStore
+        if not name or not TopicStore().exists(name):
+            self._send(404, b'{"ok":false,"why":"topic not found"}',
+                       "application/json; charset=utf-8")
+            return
+        body = self._api_body(page, lambda: json.dumps(
+            fn(TopicStore(), name), ensure_ascii=False).encode())
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_topics(self, page: str, _query) -> None:
+        self._send_json(page, lambda: {"topics": CONSOLE.topics()})
+
+    def _route_topic(self, page: str, _query) -> None:
+        self._route_named_topic(page, self._query_dict(), CONSOLE.topic_detail)
+
+    def _route_deliveries(self, page: str, _query) -> None:
+        # 交付物页：全部已交付项目的一览（扫 manifest，不依赖索引新不新）。
+        self._send_json(page, CONSOLE.deliveries)
+
+    def _route_delivery(self, page: str, _query) -> None:
+        # 一个项目的交付包：说明/报告/文件清单（~/deliverables/<topic>/）。
+        self._route_named_topic(page, self._query_dict(), CONSOLE.delivery)
+
+    def _route_delivery_file(self, page: str, _query) -> None:
+        # 交付包内的文件：文本/图片内联，其余一律附件。路径越界由
+        # 数据层（deliverables.resolve_file）拦，不在这里另写一套。
+        q = self._query_dict()
+        name = (q.get("name") or [""])[0]
+        rel = (q.get("path") or [""])[0]
+        download = (q.get("download") or ["0"])[0].lower() in ("1", "true", "yes", "on")
+        from agent_stack.store.topic import TopicStore
+        res = CONSOLE.delivery_file(TopicStore(), name, rel)
+        if not res.get("ok"):
+            self._send(404, str(res.get("why") or "not found").encode(),
+                       "text/plain; charset=utf-8")
+            return
+        extra = [("X-Content-Type-Options", "nosniff"),
+                 ("Content-Security-Policy", "sandbox")]
+        if download or str(res.get("ctype", "")).startswith(
+                "application/octet-stream"):
+            fn = urllib.parse.quote(str(res.get("name") or "download"))
+            extra.append(("Content-Disposition",
+                          f"attachment; filename*=UTF-8''{fn}"))
+        self._send(200, res["bytes"], res["ctype"], extra)
+
+    def _route_events(self, page: str, _query) -> None:
+        q = self._query_dict()
+        topic = (q.get("topic") or [""])[0]
+        try:
+            lim = max(1, min(500, int((q.get("limit") or ["120"])[0])))
+        except ValueError:
+            lim = 120
+        from agent_stack.store.topic import TopicStore
+        self._send_json(
+            page, lambda: {"events": CONSOLE.events(TopicStore(), topic, limit=lim)})
+
+    def _route_architecture(self, page: str, _query) -> None:
+        self._send_json(page, CONSOLE.architecture)
+
+    def _route_graph(self, page: str, _query) -> None:
+        self._route_named_topic(page, self._query_dict(), CONSOLE.topic_graph)
+
+    def _route_topology(self, page: str, _query) -> None:
+        # 同一路由两种口径：带 name = 单个 topic 的回放拓扑；不带 = 系统图（全局流水线）。
+        q = self._query_dict()
+        name = (q.get("name") or [""])[0]
+        from agent_stack.store.topic import TopicStore
+        if not name:
+            self._send_json(page, CONSOLE.topology)
+            return
+        if not TopicStore().exists(name):
+            self._send(404, b'{"ok":false,"why":"topic not found"}',
+                       "application/json; charset=utf-8")
+            return
+        body = self._api_body(page, lambda: json.dumps(
+            CONSOLE.topic_topology(TopicStore(), name), ensure_ascii=False).encode())
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_diagnostics(self, page: str, _query) -> None:
+        # 全系统体检：检查项 + 证据 + 每主题审计。比普通 api 贵（要扫
+        # 账本/转录/交付包），单独给 6 秒缓存；动作后 invalidate("api:")
+        # 会连它一起清掉。
+        self._send_json(page, CONSOLE.diagnostics, cache=6.0)
+
+    def _route_trace(self, page: str, _query) -> None:
+        # 深度追踪：一条主题的全部账本按时间合并（topic/unit/session/
+        # intervention/transcript/delivery）。用于"最后一个事件是什么、
+        # 谁写的、后面为什么没动"的定点排查。
+        q = self._query_dict()
+        name = (q.get("name") or [""])[0]
+        try:
+            lim = max(1, min(4000, int((q.get("limit") or ["1200"])[0])))
+        except ValueError:
+            lim = 1200
+        from agent_stack.store.topic import TopicStore
+        if not name or not TopicStore().exists(name):
+            self._send(404, b'{"ok":false,"why":"topic not found"}',
+                       "application/json; charset=utf-8")
+            return
+        body = self._api_body(page, lambda: json.dumps(
+            CONSOLE.topic_trace(TopicStore(), name, limit=lim),
+            ensure_ascii=False).encode())
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_swarm(self, page: str, _query) -> None:
+        # swarm 面只读投影：拓扑/gate/tool-approval/面板分歧/
+        # 触发源/A2A 委派/guardrail 命中（数据层在
+        # apps/swarm_views.py，HTML 在 console.html #p-swarm、
+        # 渲染在 console.js renderSwarm，只读）。
+        q = self._query_dict()
+        name = (q.get("name") or [""])[0]
+        from agent_stack.store.topic import TopicStore
+        self._send_json(page, lambda: SWARM.swarm_overview(TopicStore(), name))
+
+    def _route_runtime(self, page: str, _query) -> None:
+        # 系统架构 / 运行逻辑页：真实链路、活状态、预算与队列。
+        self._send_json(page, CONSOLE.runtime)
+
+    def _route_project_tree(self, page: str, _query) -> None:
+        # 项目树：一个 topic 的真实树 + 可点击节点/边上的会话键。
+        self._route_named_topic(page, self._query_dict(), CONSOLE.project_tree)
+
+    def _route_quad_unit(self, page: str, _query) -> None:
+        q = self._query_dict()
+        name = (q.get("name") or [""])[0]
+        unit_id = (q.get("unit_id") or [""])[0]
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore()
+        if not name or not unit_id or not store.exists(name):
+            self._send(404, b'{"ok":false,"why":"topic or unit not found"}',
+                       "application/json; charset=utf-8")
+            return
+        body = self._api_body(page, lambda: json.dumps(
+            CONSOLE.quad_unit_detail(store, name, unit_id), ensure_ascii=False).encode())
+        self._send(200 if json.loads(body).get("ok") else 404, body,
+                   "application/json; charset=utf-8")
+
+    def _route_blackboard(self, page: str, _query) -> None:
+        # 黑板/契约库只读观测（B1 起才有内容；未启用也返回 200，
+        # 前端按 enabled=false 收起卡片——看一眼不是错误）。
+        self._route_named_topic(page, self._query_dict(), CONSOLE.blackboard_state)
+
+    def _route_timeline(self, page: str, _query) -> None:
+        self._route_named_topic(page, self._query_dict(), CONSOLE.topic_timeline)
+
+    def _route_session(self, page: str, _query) -> None:
+        q = self._query_dict()
+        name = (q.get("topic") or [""])[0]
+        key = (q.get("key") or [""])[0]
+        try:
+            seq = int((q.get("seq") or ["-1"])[0])
+        except ValueError:
+            seq = -1
+        try:
+            lim = max(1, min(2000, int((q.get("limit") or ["80"])[0])))
+        except ValueError:
+            lim = 80
+        try:
+            offset = max(0, min(200000, int((q.get("offset") or ["0"])[0])))
+        except ValueError:
+            offset = 0
+        full = (q.get("full") or ["0"])[0].lower() in ("1", "true", "yes", "on")
+        from agent_stack.store.topic import TopicStore
+        if not name or not key or not TopicStore().exists(name):
+            self._send(404, b'{"ok":false,"why":"topic not found"}',
+                       "application/json; charset=utf-8")
+            return
+        body = self._api_body(page, lambda: json.dumps(CONSOLE.session_messages(
+            TopicStore(), name, key, seq=seq, limit=lim, full=full,
+            offset=offset), ensure_ascii=False).encode())
+        self._send(200 if body and json.loads(body).get("ok") else 404,
+                   body, "application/json; charset=utf-8")
+
+    def _route_settings(self, page: str, _query) -> None:
+        self._send_json(page, CONSOLE.settings)
+
+    def _route_activity(self, page: str, _query) -> None:
+        # "哪个 agent 干了什么、内容是什么"——会话库 messages 表里的原始动作。
+        # 逻辑在 agent_stack.apps.activity（同一份数据也给 CLI 和 Telegram 用）。
+        q = self._query_dict()
+        try:
+            lim = max(1, min(400, int((q.get("limit") or ["60"])[0])))
+            mins = max(1, min(7 * 24 * 60, int((q.get("minutes") or ["180"])[0])))
+        except (TypeError, ValueError):  # noqa: swallow（参数坏了就用默认值）
+            lim, mins = 60, 180
+        body = json.dumps({"now": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "current": ACTIVITY.current(),
+                           "events": ACTIVITY.feed(limit=lim, minutes=mins)},
+                          ensure_ascii=False).encode()
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_flow(self, page: str, _query) -> None:
+        body = json.dumps(flow_snapshot(), ensure_ascii=False).encode()
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_state(self, page: str, _query) -> None:
+        body = json.dumps(snapshot(), ensure_ascii=False).encode()
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _route_api(self, page: str, query) -> None:
+        route = _GET_API_ROUTES.get(page)
+        if route:
+            route(self, page, query)
+        elif self.path.startswith("/api/activity"):
+            self._route_activity(page, query)
+        elif self.path.startswith("/api/flow"):
+            self._route_flow(page, query)
+        elif self.path.startswith("/api/state"):
+            self._route_state(page, query)
+        else:
+            self._send(404, b"not found", "text/plain")
+
     def _get(self) -> None:
         if not self._host_ok():
             self._send(403, b"forbidden: Host must be localhost or an IP literal",
@@ -1547,20 +1822,9 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect_page(page, query, set_cookie=True)
             return
         if page == "/api/limits":
-            body = json.dumps(_limits_payload(), ensure_ascii=False).encode()
-            self._send(200, body, "application/json; charset=utf-8")
+            self._route_limits(page, query)
         elif page == "/api/obs":
-            # Lancer 风格观测台（v2 分支移植）。ETag 让 3 秒一次轮询在没变化时
-            # 只回 304、不带 body——不这么做，一页几十个 job 的 JSON 每 3 秒重传一遍。
-            etag = OBS.obs_etag()
-            inm = (self.headers.get("If-None-Match") or "").strip()
-            if etag and inm and (inm == etag or inm == f"W/{etag}"):
-                self._send(304, b"", "application/json; charset=utf-8",
-                           [("ETag", etag)])
-                return
-            body = json.dumps(OBS.obs_snapshot(), ensure_ascii=False).encode()
-            self._send(200, body, "application/json; charset=utf-8",
-                       [("ETag", etag)] if etag else None)
+            self._route_obs(page, query)
         elif page in PAGE_ROUTES:
             # 唯一入口 /console + 子视图 /flow、/obs（见 PAGE_ROUTES）。
             # 用 page（已剥查询串）判断：?tab=/?demo= 深链也必须命中。
@@ -1571,287 +1835,37 @@ class Handler(BaseHTTPRequestHandler):
             # （见 STATIC_ROUTES），鉴权与页面/API 同一道门。
             rel, ctype = STATIC_ROUTES[page]
             self._send_static(DASH_DIR / rel, ctype, ASSET_CACHE)
-        elif page == "/api/console/pulse":
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.pulse(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/overview":
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.overview(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/agents":
-            # 执行者视图：本机 CLI agent 注册表 + 路由 + 沙箱策略（只读）。
-            # ?probe=1 才逐个跑 --version（每个有界 2s）；默认不起子进程。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            probe = str((q.get("probe") or [""])[0]).strip().lower() in (
-                "1", "true", "yes", "on")
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.agents_overview(probe=probe),
-                ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/cockpit":
-            # 任务驾驶舱：与 CLI `flow.py cockpit` 同一份人读投影
-            # （apps/cockpit TaskCockpit v1），前端只渲染不算状态。
-            from agent_stack.apps import cockpit as _CK
-            body = self._api_body(page, lambda: json.dumps(
-                _CK.snapshot(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/tasks_topology":
-            # 每个 任务（epic/topic）一张拓扑：立项→分解→工作流全长在同一张图里，
-            # 状态全部来自账本。拓扑 tab 每 5s 拉一次；读不到保持上一帧。
-            from agent_stack.store.topic import TopicStore as _TS
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.tasks_topology(_TS()), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/metrics":
-            # Prometheus 文本指标（v6.2 企业级）。跟其他 /api 一样走
-            # _client_ok（LAN + 令牌）——不为采集器另开一条更宽松的路。
-            # 采集端：`curl 'http://<host>:9200/api/metrics?t=<DASH_TOKEN>'`，
-            # 或先 GET /?t= 种下的 cookie。
-            self._send(200, self._api_body(page, lambda: CONSOLE.metrics().encode()),
-                       "text/plain; version=0.0.4; charset=utf-8")
-        elif page == "/api/console/topics":
-            body = self._api_body(page, lambda: json.dumps(
-                {"topics": CONSOLE.topics()}, ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/topic":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.topic_detail(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/deliveries":
-            # 交付物页：全部已交付项目的一览（扫 manifest，不依赖索引新不新）。
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.deliveries(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/delivery":
-            # 一个项目的交付包：说明/报告/文件清单（~/deliverables/<topic>/）。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.delivery(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/delivery_file":
-            # 交付包内的文件：文本/图片内联，其余一律附件。路径越界由
-            # 数据层（deliverables.resolve_file）拦，不在这里另写一套。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            rel = (q.get("path") or [""])[0]
-            download = (q.get("download") or ["0"])[0].lower() in ("1", "true", "yes", "on")
-            from agent_stack.store.topic import TopicStore
-            res = CONSOLE.delivery_file(TopicStore(), name, rel)
-            if not res.get("ok"):
-                self._send(404, str(res.get("why") or "not found").encode(),
-                           "text/plain; charset=utf-8")
-            else:
-                extra = [("X-Content-Type-Options", "nosniff"),
-                         ("Content-Security-Policy", "sandbox")]
-                if download or str(res.get("ctype", "")).startswith(
-                        "application/octet-stream"):
-                    fn = urllib.parse.quote(str(res.get("name") or "download"))
-                    extra.append(("Content-Disposition",
-                                  f"attachment; filename*=UTF-8''{fn}"))
-                self._send(200, res["bytes"], res["ctype"], extra)
-        elif page == "/api/console/events":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            topic = (q.get("topic") or [""])[0]
-            try:
-                lim = max(1, min(500, int((q.get("limit") or ["120"])[0])))
-            except ValueError:
-                lim = 120
-            from agent_stack.store.topic import TopicStore
-            body = self._api_body(page, lambda: json.dumps(
-                {"events": CONSOLE.events(TopicStore(), topic, limit=lim)},
-                ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/architecture":
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.architecture(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/graph":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.topic_graph(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/topology":
-            # 同一路由两种口径：带 name = 单个 topic 的回放拓扑；不带 = 系统图（全局流水线）。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.topology(), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-            elif not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.topic_topology(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/diagnostics":
-            # 全系统体检：检查项 + 证据 + 每主题审计。比普通 api 贵（要扫
-            # 账本/转录/交付包），单独给 6 秒缓存；动作后 invalidate("api:")
-            # 会连它一起清掉。
-            body = cached("api:" + page, 6.0, lambda: json.dumps(
-                CONSOLE.diagnostics(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/trace":
-            # 深度追踪：一条主题的全部账本按时间合并（topic/unit/session/
-            # intervention/transcript/delivery）。用于"最后一个事件是什么、
-            # 谁写的、后面为什么没动"的定点排查。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            try:
-                lim = max(1, min(4000, int((q.get("limit") or ["1200"])[0])))
-            except ValueError:
-                lim = 1200
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.topic_trace(TopicStore(), name, limit=lim),
-                    ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/swarm":
-            # swarm 面只读投影：拓扑/gate/tool-approval/面板分歧/
-            # 触发源/A2A 委派/guardrail 命中（数据层在
-            # apps/swarm_views.py，HTML 在 console.html #p-swarm、
-            # 渲染在 console.js renderSwarm，只读）。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            body = self._api_body(page, lambda: json.dumps(
-                SWARM.swarm_overview(TopicStore(), name),
-                ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/runtime":
-            # 系统架构 / 运行逻辑页：真实链路、活状态、预算与队列。
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.runtime(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/project_tree":
-            # 项目树：一个 topic 的真实树 + 可点击节点/边上的会话键。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.project_tree(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/quad_unit":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            unit_id = (q.get("unit_id") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            store = TopicStore()
-            if not name or not unit_id or not store.exists(name):
-                self._send(404, b'{"ok":false,"why":"topic or unit not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.quad_unit_detail(store, name, unit_id), ensure_ascii=False).encode())
-                self._send(200 if json.loads(body).get("ok") else 404, body,
-                           "application/json; charset=utf-8")
-        elif page == "/api/console/blackboard":
-            # 黑板/契约库只读观测（B1 起才有内容；未启用也返回 200，
-            # 前端按 enabled=false 收起卡片——看一眼不是错误）。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.blackboard_state(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/timeline":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("name") or [""])[0]
-            from agent_stack.store.topic import TopicStore
-            if not name or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(
-                    CONSOLE.topic_timeline(TopicStore(), name), ensure_ascii=False).encode())
-                self._send(200, body, "application/json; charset=utf-8")
-        elif page == "/api/console/session":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("topic") or [""])[0]
-            key = (q.get("key") or [""])[0]
-            try:
-                seq = int((q.get("seq") or ["-1"])[0])
-            except ValueError:
-                seq = -1
-            try:
-                lim = max(1, min(2000, int((q.get("limit") or ["80"])[0])))
-            except ValueError:
-                lim = 80
-            try:
-                offset = max(0, min(200000, int((q.get("offset") or ["0"])[0])))
-            except ValueError:
-                offset = 0
-            full = (q.get("full") or ["0"])[0].lower() in ("1", "true", "yes", "on")
-            from agent_stack.store.topic import TopicStore
-            if not name or not key or not TopicStore().exists(name):
-                self._send(404, b'{"ok":false,"why":"topic not found"}',
-                           "application/json; charset=utf-8")
-            else:
-                body = self._api_body(page, lambda: json.dumps(CONSOLE.session_messages(
-                    TopicStore(), name, key, seq=seq, limit=lim, full=full,
-                    offset=offset), ensure_ascii=False).encode())
-                self._send(200 if body and json.loads(body).get("ok") else 404,
-                           body, "application/json; charset=utf-8")
-        elif page == "/api/console/settings":
-            body = self._api_body(page, lambda: json.dumps(
-                CONSOLE.settings(), ensure_ascii=False).encode())
-            self._send(200, body, "application/json; charset=utf-8")
-        elif self.path.startswith("/api/activity"):
-            # "哪个 agent 干了什么、内容是什么"——会话库 messages 表里的原始动作。
-            # 逻辑在 agent_stack.apps.activity（同一份数据也给 CLI 和 Telegram 用）。
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            try:
-                lim = max(1, min(400, int((q.get("limit") or ["60"])[0])))
-                mins = max(1, min(7 * 24 * 60, int((q.get("minutes") or ["180"])[0])))
-            except (TypeError, ValueError):  # noqa: swallow（参数坏了就用默认值）
-                lim, mins = 60, 180
-            body = json.dumps({"now": time.strftime("%Y-%m-%d %H:%M:%S"),
-                               "current": ACTIVITY.current(),
-                               "events": ACTIVITY.feed(limit=lim, minutes=mins)},
-                              ensure_ascii=False).encode()
-            self._send(200, body, "application/json; charset=utf-8")
-        elif self.path.startswith("/api/flow"):
-            body = json.dumps(flow_snapshot(), ensure_ascii=False).encode()
-            self._send(200, body, "application/json; charset=utf-8")
-        elif self.path.startswith("/api/state"):
-            body = json.dumps(snapshot(), ensure_ascii=False).encode()
-            self._send(200, body, "application/json; charset=utf-8")
         else:
-            self._send(404, b"not found", "text/plain")
+            self._route_api(page, query)
+
+
+_GET_API_ROUTES = {
+    "/api/console/pulse": Handler._route_pulse,
+    "/api/console/overview": Handler._route_overview,
+    "/api/console/agents": Handler._route_agents,
+    "/api/console/cockpit": Handler._route_cockpit,
+    "/api/console/tasks_topology": Handler._route_tasks_topology,
+    "/api/metrics": Handler._route_metrics,
+    "/api/console/topics": Handler._route_topics,
+    "/api/console/topic": Handler._route_topic,
+    "/api/console/deliveries": Handler._route_deliveries,
+    "/api/console/delivery": Handler._route_delivery,
+    "/api/console/delivery_file": Handler._route_delivery_file,
+    "/api/console/events": Handler._route_events,
+    "/api/console/architecture": Handler._route_architecture,
+    "/api/console/graph": Handler._route_graph,
+    "/api/console/topology": Handler._route_topology,
+    "/api/console/diagnostics": Handler._route_diagnostics,
+    "/api/console/trace": Handler._route_trace,
+    "/api/console/swarm": Handler._route_swarm,
+    "/api/console/runtime": Handler._route_runtime,
+    "/api/console/project_tree": Handler._route_project_tree,
+    "/api/console/quad_unit": Handler._route_quad_unit,
+    "/api/console/blackboard": Handler._route_blackboard,
+    "/api/console/timeline": Handler._route_timeline,
+    "/api/console/session": Handler._route_session,
+    "/api/console/settings": Handler._route_settings,
+}
 
 
 class DashboardHTTPServer(ThreadingHTTPServer):

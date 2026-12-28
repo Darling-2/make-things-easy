@@ -13,6 +13,7 @@ jobs:
     timeout-minutes: 45
     env:
       AGENT_STACK_TEST_JOBS: "4"
+      AGENT_STACK_TEST_TIMEOUT_S: "900"
     steps:
       - uses: actions/checkout@v7
         with:

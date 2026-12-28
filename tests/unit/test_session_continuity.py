@@ -70,6 +70,8 @@ class SessionContinuityTests(unittest.TestCase):
         self.home.mkdir(parents=True)
         self._env = patch.dict(os.environ, {
             "HOME": str(self.home),
+            # Windows 的 Path.home() 优先读 USERPROFILE 而非 HOME，两者都钉住。
+            "USERPROFILE": str(self.home),
             "AGENT_STACK_HOME": str(self.home),
             "AGENT_STACK_TOPICS": str(self.topics_root),
             "AGENT_STACK_SESSION_ITEMS_DB": str(self.base / "items.db"),

@@ -306,6 +306,98 @@ def _workflow_of(obj: dict) -> dict:
     return dict(wf) if isinstance(wf, dict) else {}
 
 
+def _plan_part_id(p: dict, i: int, seen: dict[str, int],
+                  notes: list[str]) -> str:
+    pid = str(p.get("id") or f"p{i}").strip()
+    # 去重：模型给两个 p1 时，后一个改名为 p1-2
+    if pid in seen:
+        seen[pid] += 1
+        notes.append(f"id {pid} 重复，第 {seen[pid]} 个改名为 {pid}-{seen[pid]}")
+        pid = f"{pid}-{seen[pid]}"
+    else:
+        seen[pid] = 1
+    return pid
+
+
+def _plan_part_agent(p: dict, pid: str, valid_agents: set[str],
+                     notes: list[str]) -> str:
+    agent = str(p.get("agent") or p.get("role") or "executor").strip().lower()
+    if agent not in DISPATCHABLE:
+        if agent in valid_agents:
+            notes.append(f"{pid} 的 agent={agent} 是控制面角色，改派 executor")
+        else:
+            notes.append(f"{pid} 的 agent={agent} 未知，改派 executor")
+        agent = "executor"
+    return agent
+
+
+def _plan_part_flow_stage(p: dict, pid: str,
+                          notes: list[str]) -> tuple[str, int]:
+    _flow = str(p.get("flow") or "").strip().lower()
+    if _flow not in ("direct", ""):
+        notes.append(f"{pid} 的 flow={_flow!r} 未知，按默认 review 处理")
+        _flow = ""
+    try:
+        _stage = int(p.get("stage") or 0)
+    except (TypeError, ValueError):
+        _stage = 0
+    return _flow, max(0, _stage)
+
+
+def _plan_part_workstream(p: dict, *, pid: str, topic: str, agent: str,
+                          flow: str, stage: int, diff: str,
+                          shared_contract: str) -> Workstream:
+    outreach = p.get("outreach") if isinstance(p.get("outreach"), dict) else {}
+    return Workstream(
+        id=pid, topic=topic,
+        flow=flow,
+        stage=stage,
+        part=str(p.get("part") or "").strip()[:200],
+        agent=agent,
+        goal=str(p.get("goal") or "").strip(),
+        write_set=[str(x).strip() for x in (p.get("write_set") or [])
+                   if str(x).strip()],
+        read_set=[str(x).strip() for x in (p.get("read_set") or [])
+                  if str(x).strip()],
+        verify_commands=[str(x).strip() for x in (p.get("verify_commands") or [])
+                         if str(x).strip()],
+        depends_on=[str(x).strip() for x in (p.get("depends_on") or [])
+                    if str(x).strip()],
+        difficulty=diff,
+        edge_cases=[str(x).strip() for x in (p.get("edge_cases") or [])
+                    if str(x).strip()],
+        ui_impact=str(p.get("ui_impact") or "").strip(),
+        human_decisions=[str(x).strip()
+                         for x in (p.get("human_decisions") or [])
+                         if str(x).strip()],
+        docs_impact=str(p.get("docs_impact") or "").strip(),
+        cleanup=str(p.get("cleanup") or "").strip(),
+        shared_context=shared_contract,
+        requirement_ids=[str(x).strip()
+                         for x in (p.get("requirement_ids") or [])
+                         if str(x).strip()],
+        approval=str(p.get("approval") or "").strip().lower(),
+        outreach=outreach,
+    )
+
+
+def _plan_workstream_from_part(p: dict, i: int, *, topic: str,
+                               valid_agents: set[str], seen: dict[str, int],
+                               notes: list[str],
+                               shared_contract: str) -> Workstream:
+    pid = _plan_part_id(p, i, seen, notes)
+    agent = _plan_part_agent(p, pid, valid_agents, notes)
+
+    diff = str(p.get("difficulty") or "normal").strip().lower()
+    if diff not in ("light", "normal", "heavy"):
+        diff = "normal"
+
+    flow, stage = _plan_part_flow_stage(p, pid, notes)
+    return _plan_part_workstream(
+        p, pid=pid, topic=topic, agent=agent, flow=flow, stage=stage,
+        diff=diff, shared_contract=shared_contract)
+
+
 def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
                   raw: str = "") -> PlanResult:
     """把一个计划 dict 归一成 `Workstream` 列表。
@@ -343,67 +435,9 @@ def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
     for i, p in enumerate(parts[:limit], 1):
         if not isinstance(p, dict):
             continue
-        pid = str(p.get("id") or f"p{i}").strip()
-        # 去重：模型给两个 p1 时，后一个改名为 p1-2
-        if pid in seen:
-            seen[pid] += 1
-            notes.append(f"id {pid} 重复，第 {seen[pid]} 个改名为 {pid}-{seen[pid]}")
-            pid = f"{pid}-{seen[pid]}"
-        else:
-            seen[pid] = 1
-
-        agent = str(p.get("agent") or p.get("role") or "executor").strip().lower()
-        if agent not in DISPATCHABLE:
-            if agent in valid_agents:
-                notes.append(f"{pid} 的 agent={agent} 是控制面角色，改派 executor")
-            else:
-                notes.append(f"{pid} 的 agent={agent} 未知，改派 executor")
-            agent = "executor"
-
-        diff = str(p.get("difficulty") or "normal").strip().lower()
-        if diff not in ("light", "normal", "heavy"):
-            diff = "normal"
-
-        outreach = p.get("outreach") if isinstance(p.get("outreach"), dict) else {}
-        _flow = str(p.get("flow") or "").strip().lower()
-        if _flow not in ("direct", ""):
-            notes.append(f"{pid} 的 flow={_flow!r} 未知，按默认 review 处理")
-            _flow = ""
-        try:
-            _stage = int(p.get("stage") or 0)
-        except (TypeError, ValueError):
-            _stage = 0
-        out.append(Workstream(
-            id=pid, topic=topic,
-            flow=_flow,
-            stage=max(0, _stage),
-            part=str(p.get("part") or "").strip()[:200],
-            agent=agent,
-            goal=str(p.get("goal") or "").strip(),
-            write_set=[str(x).strip() for x in (p.get("write_set") or [])
-                       if str(x).strip()],
-            read_set=[str(x).strip() for x in (p.get("read_set") or [])
-                      if str(x).strip()],
-            verify_commands=[str(x).strip() for x in (p.get("verify_commands") or [])
-                             if str(x).strip()],
-            depends_on=[str(x).strip() for x in (p.get("depends_on") or [])
-                        if str(x).strip()],
-            difficulty=diff,
-            edge_cases=[str(x).strip() for x in (p.get("edge_cases") or [])
-                        if str(x).strip()],
-            ui_impact=str(p.get("ui_impact") or "").strip(),
-            human_decisions=[str(x).strip()
-                             for x in (p.get("human_decisions") or [])
-                             if str(x).strip()],
-            docs_impact=str(p.get("docs_impact") or "").strip(),
-            cleanup=str(p.get("cleanup") or "").strip(),
-            shared_context=shared_contract,
-            requirement_ids=[str(x).strip()
-                             for x in (p.get("requirement_ids") or [])
-                             if str(x).strip()],
-            approval=str(p.get("approval") or "").strip().lower(),
-            outreach=outreach,
-        ))
+        out.append(_plan_workstream_from_part(
+            p, i, topic=topic, valid_agents=valid_agents, seen=seen,
+            notes=notes, shared_contract=shared_contract))
 
     if not out:
         return PlanResult(rc=1, raw=raw, note="没有可用的部分")

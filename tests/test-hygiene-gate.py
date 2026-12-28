@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -142,6 +144,15 @@ with tempfile.TemporaryDirectory() as td:
           not any("config/agents.json" in t for t in titles), str(titles))
     check("无 example 模板的 config 引用仍被点名",
           any("config/ghost.json" in t for t in titles), str(titles))
+
+# ── 4c. Windows 控制台编码下入口闸门不因中文输出崩溃 ─────────
+_cp = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+_r = subprocess.run(
+    [sys.executable, str(STACK / "scripts" / "entrypoint-check.py")],
+    capture_output=True, text=True, timeout=60, env=_cp)
+check("PYTHONIOENCODING=cp1252 时 entrypoint-check 仍通过（不 UnicodeEncodeError）",
+      _r.returncode == 0 and "入口清单一致" in _r.stdout,
+      f"rc={_r.returncode} err={_r.stderr[-200:]}")
 
 # ── 5. 测试目录豁免零引用提名（runner 按约定发现它们）────────
 with tempfile.TemporaryDirectory() as td:

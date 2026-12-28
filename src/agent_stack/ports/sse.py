@@ -53,6 +53,14 @@ def _abort(resp) -> None:
             sock.close()
         except OSError:  # noqa: swallow（关闭失败由上下文释放兜底）
             pass
+    # 让后续 HTTPResponse.close()（read_sse 的 finally、调用方 with 退出）
+    # 不再去拿读线程仍持有的 BufferedReader 锁：Windows 上 shutdown 未必
+    # 唤醒阻塞 recv，close() 会一直等对端断开（实测 4s），"早断"失效。
+    try:
+        if getattr(resp, "fp", None) is not None:
+            resp.fp = None
+    except Exception:  # noqa: BLE001  # noqa: swallow（非标准响应对象不允许写属性）
+        pass
 
 
 def _now(clock) -> float:

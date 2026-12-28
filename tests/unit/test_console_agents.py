@@ -430,13 +430,14 @@ try:
     check("[E] engine=command 但模板非法：argv_template_ok=False（不假装可用）",
           d["engine"]["argv_template"] == []
           and d["engine"]["argv_template_ok"] is False, str(d["engine"]))
+    _claude_bin = shim_bin / ("claude.cmd" if os.name == "nt" else "claude")
     (root / "config" / "runtime.json").write_text(
-        json.dumps({"engine": "hermes", "bin": str(shim_bin / "claude")}),
+        json.dumps({"engine": "hermes", "bin": str(_claude_bin)}),
         encoding="utf-8")
     d = _call()
     check("[E] 配置 bin 指向存在的文件时 bin_exists=True",
           d["engine"]["engine"] == "hermes"
-          and d["engine"]["bin"] == str(shim_bin / "claude")
+          and d["engine"]["bin"] == str(_claude_bin)
           and d["engine"]["bin_exists"] is True, str(d["engine"]))
     (root / "config" / "runtime.json").unlink()
 

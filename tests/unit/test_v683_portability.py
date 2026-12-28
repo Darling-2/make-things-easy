@@ -416,19 +416,26 @@ def test_packaging_resources_and_entry_point(tmp: Path) -> None:
     for token in ("config/*.json", "roles/*.md", "dashboard/*.html",
                   "dashboard/vendor/light-ui/light-ui.js"):
         check(f"MANIFEST.in 带 {token}", token in manifest)
-    # 用户配置根：XDG 优先
-    uroot = DISC.user_config_root({"XDG_CONFIG_HOME": str(tmp / "xdg")})
-    check("用户配置根走 XDG", uroot == tmp / "xdg" / "agent-stack",
-          str(uroot))
-    # 显式给空 XDG_CONFIG_HOME：_env_get 对“缺键”会回落到进程环境，
-    # 测试要隔离宿主的 XDG_CONFIG_HOME（run-local 自身会设它）。
+    # 用户配置根：POSIX 走 XDG，Windows 走 %APPDATA%（不认 XDG）
+    if os.name == "nt":
+        uroot = DISC.user_config_root({"APPDATA": str(tmp / "appdata")})
+        want_uroot = tmp / "appdata" / "agent-stack"
+    else:
+        uroot = DISC.user_config_root({"XDG_CONFIG_HOME": str(tmp / "xdg")})
+        want_uroot = tmp / "xdg" / "agent-stack"
+    check("用户配置根走平台配置目录（XDG / Windows APPDATA）",
+          uroot == want_uroot, str(uroot))
+    # 显式给空配置根环境变量：_env_get 对“缺键”会回落到进程环境，
+    # 测试要隔离宿主的环境变量（run-local 自身会设它）。
     uroot_home = DISC.user_config_root({
         "AGENT_STACK_HOME": str(tmp / "iso-home"),
         "XDG_CONFIG_HOME": "",
+        "APPDATA": "",
     })
+    want_home_root = (tmp / "iso-home" / ("AppData" / "Roaming" if os.name == "nt"
+                                          else ".config") / "agent-stack")
     check("用户配置根认 AGENT_STACK_HOME（隔离不串真家）",
-          uroot_home == tmp / "iso-home" / ".config" / "agent-stack",
-          str(uroot_home))
+          uroot_home == want_home_root, str(uroot_home))
     from agent_stack.store import session_items as SI
     sip = SI.default_session_items_path(
         {"AGENT_STACK_HOME": str(tmp / "iso-home")})

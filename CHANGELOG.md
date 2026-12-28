@@ -6,6 +6,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-28（会话连续性、交接边界与跨平台 CI 迭代）
+
+### Fixed
+- Quad 会话槽键去掉 epoch 依赖（`root:unit:role[:task:id]`）：打回/定向重开/重规划后继续同一条会话，不再以新会话重灌 prompt 伪装连续；旧 `:eN:` 槽首次访问自动迁入（`adopted-legacy`）。
+- handoff 收紧为「同一会话压缩多次」触发的交接：`agents/context.py` 有压缩遥测时只看 `flow.handoff_compress_limit`，仅遥测不可用才退回超窗口兜底。
+- 控制台与转录按选中 `session_id` 精确对应会话记录（`store/transcripts.py::messages` 支持过滤，`session_messages` 回退保留 `seq/total`）；Unit 详情与时间线兼容旧/新两种会话键。
+- 跨平台修复：`store/event_envelope.py` 单句柄回读 `seq`（Windows 强制锁下不再全部为 1）；`ports/sse.py` 中止不等待阻塞式 `close()`；`runtime/sandbox.py` 拒绝 Windows 盘符根；`api_agent` 补 `python3` 解释器拒绝前缀；`bin/agent-stack` 选 `python` 兜底；`scripts/demo.py` Windows 命令引用；测试夹具平台化（.cmd 假 CLI、字节写入、平台化命令构造等）。
+- CI：入口闸门与卫生脚本 stdout/stderr 强制 UTF-8、job 级 `PYTHONIOENCODING=utf-8`/`PYTHONUTF8=1`（修 Windows cp1252 `UnicodeEncodeError`）；全量回归步骤加 `shell: bash` + `pipefail` 防 `tee` 吞退出码；新增 cp1252 编码回归测试。
+- 提示词契约：`TASK.md` 收尾指引结论/决策/假设/风险/未决问题/证据小节（对齐 `quad_handoff` 抽取）；指针提示补交付物与验收执行说明。
+
+### Verification
+- 定向测试：`test_quad_unit`、`test_quad_intervention`、`test_console_api`、`test-handoff`、`test_transcripts`、`test_prompt_pack`、`test_demo` 等通过；`lint` / `docscheck` / `arch-map --check` / `test-architecture` / `entrypoint-check` / `privacy-scan` 全绿；本地 `PYTHONIOENCODING=cp1252` 复现验证入口与卫生闸门通过。
+
 ## [Unreleased] — 2026-12-28（全量测试、修复与仓库整理）
 
 ### Added

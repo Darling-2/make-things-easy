@@ -89,9 +89,17 @@ def extract_python_snippet(command: str) -> str | None:
     rest = parts[1:]
     if rest and rest[0] == "-u":
         rest = rest[1:]
-    if len(rest) != 2 or rest[0] != "-c" or not rest[1].strip():
+    if len(rest) != 2 or rest[0] != "-c":
         return None
-    return rest[1]
+    code = rest[1]
+    if os.name == "nt" and len(code) >= 2 and code[0] == code[-1] \
+            and code[0] in ('"', "'"):
+        # Windows 用 shlex(posix=False) 切分：参数外层引号会留在 token 里。
+        # 不剥掉的话 AST 求值到的是字符串字面量（不 print），总是“没输出”。
+        code = code[1:-1]
+    if not code.strip():
+        return None
+    return code
 
 
 # 子进程引导：stdin 收 {"code", "timeout"}，stdout 末行输出

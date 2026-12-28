@@ -235,7 +235,12 @@ def t_sandbox() -> None:
     sec("sandbox / priv — 执行边界", "模型命令进 bwrap；特权只走 priv-exec")
     try:
         from agent_stack.runtime import sandbox as SB
-        argv, note = SB.wrap("echo hi", HOME)
+        # HOME 本身被沙箱硬边界拒绝（最小可见不许把宿主 HOME 整个挂进去）；
+        # 工作目录必须是 HOME 下的工作区子目录——run-local 已把 HOME 隔离到
+        # 临时目录，直接传 HOME 会在任何平台都报拒绝。
+        wd = HOME / "sandbox-probe"
+        wd.mkdir(parents=True, exist_ok=True)
+        argv, note = SB.wrap("echo hi", wd)
         joined = " ".join(argv)
         if SB.BWRAP:
             ok = "bwrap" in joined and "已隔离" in note

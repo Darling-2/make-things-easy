@@ -42,6 +42,40 @@ ok() { printf '  %s✓%s %s\n' "$c_g" "$c_0" "$*"; }
 warn() { printf '  %s!%s %s\n' "$c_y" "$c_0" "$*"; }
 bad() { printf '  %s✗%s %s\n' "$c_r" "$c_0" "$*"; }
 
+# 本机主 IP（只用于打印看板访问地址）：跨平台回退，绝不把平台命令错误
+# 泄漏到 stderr。旧版直接 `hostname -I`，macOS 上该选项不存在，连
+# `dash token` / `console token` 这类不需要 IP 的命令都会打印 usage 噪音，
+# 打印出的地址也是空的 `http://:9200`。
+_primary_ip() {
+  local ip=""
+  if command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [ -z "$ip" ] && command -v ipconfig >/dev/null 2>&1; then
+    local iface
+    for iface in en0 en1 en2; do
+      ip="$(ipconfig getifaddr "$iface" 2>/dev/null || true)"
+      [ -n "$ip" ] && break
+    done
+  fi
+  if [ -z "$ip" ]; then
+    ip="$(python3 - <<'PY' 2>/dev/null || true
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(("192.0.2.1", 80))
+    ip = s.getsockname()[0]
+except OSError:
+    ip = ""
+finally:
+    s.close()
+print(ip if ip and not ip.startswith(("0.", "127.")) else "")
+PY
+)"
+  fi
+  printf '%s\n' "${ip:-127.0.0.1}"
+}
+
 # `systemctl --user` 要先有 XDG_RUNTIME_DIR 和总线地址。非登录 shell 里
 # （cron、functest、不带 -t 的 ssh、CI）这两个常常是空的，systemctl 根本连不上。
 # 原来写的是 `systemctl --user is-active "$1" 2>/dev/null || echo inactive`：
@@ -91,10 +125,10 @@ loop_state()   { _engine_q 'from agent_stack.ops import engine as EN; print(EN.s
 # 只停一个等于没停）。
 loop_units_all() { _engine_q 'from agent_stack.ops import engine as EN
 print(" ".join(EN.LOOP_UNITS))' || echo agent-flow.service; }
-# 租约现在真的在谁手里（"意图"与"事实"分叉时只有这个说得清）
+# 只读租约文件里的最后记录；内核 flock 是否仍被持有不能从 JSON 推断。
 loop_holder()  { _engine_q 'from agent_stack.ops import engine as EN
 d = EN.holder()
-print("%s pid=%s 自 %s" % (d.get("loop") or "?", d.get("pid") or "?", d.get("at") or "?") if d else "没人占着")'; }
+print("%s pid=%s 自 %s（仅为文件记录）" % (d.get("loop") or "?", d.get("pid") or "?", d.get("at") or "?") if d else "无可读记录（持锁状态未知）")'; }
 # resolve 的降级原因（双跑/两个都启用/没总线）。空串 = 判定是干净的。
 loop_why()     { _engine_q 'from agent_stack.ops import engine as EN
 r = EN.resolve()
@@ -254,7 +288,7 @@ print(" ".join(u.removesuffix(".service") for u in EN.LOOP_UNITS))')"
       bad "$(printf '%-26s %s' "$label" "$c")"; all_ok=0
     fi
   done
-  echo "      租约（谁真的在推 topic）：$(loop_holder)"
+  echo "      租约文件记录：$(loop_holder)"
   _why="$(loop_why)"
   [ -n "$_why" ] && warn "推进器判定降级：$_why"
   # 定时 RSI 已停用，改由任务完成事件触发
@@ -437,7 +471,16 @@ else:
 PY
 
   hdr "资源"
-  free -m | awk 'NR==2{printf "  内存   可用 %sMB / %sMB\n", $7, $2}'
+  python3 - <<'PY'
+from agent_stack.runtime.platform_resources import memory_status
+m = memory_status()
+if m.known:
+    total = f"{m.total_mb}MB" if m.total_mb is not None else "未知"
+    print(f"  内存   可用 {m.avail_mb}MB / {total}")
+else:
+    detail = f"{m.source}: {m.reason[:120]}" if m.reason else m.source
+    print(f"  内存   未知（{detail}）")
+PY
   awk '{printf "  温度   %.1f°C\n", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null
   uptime | sed 's/.*load/  负载   /'
   echo
@@ -661,7 +704,7 @@ PY
   fi
   _why="$(loop_why)"
   [ -n "$_why" ] && { warn "推进器判定降级：$_why"; fail=1; }
-  printf '      租约：%s\n' "$(loop_holder)"
+  printf '      租约文件记录：%s\n' "$(loop_holder)"
   # 审计必须跨模型，同家族等于自己给自己打分
   python3 - "$STACK/config/life.json" <<'PY'
 import json, sys
@@ -1175,7 +1218,10 @@ PYEOF
   python3 - <<'PY' || fail=1
 import sys, yaml, pathlib
 p = pathlib.Path.home()/".hermes"/"config.yaml"
-c = yaml.safe_load(p.read_text()) or {}
+if not p.is_file():
+    print("  \033[33m!\033[0m 未找到 ~/.hermes/config.yaml（本机未安装 Hermes 运行时），跳过付费后端检查")
+    raise SystemExit(0)
+c = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 w = c.get("web") or {}; b = c.get("browser") or {}
 bad = []
 if w.get("search_backend") in (None, "nous", "firecrawl", "exa", "parallel", "tavily", "perplexity"):
@@ -1311,10 +1357,68 @@ PY
 # ─────────────────────────── keys ───────────────────────────
 cmd_keys() {
   case "${1:-list}" in
-    list|"") bash "$STACK/scripts/add-key.sh" --list ;;
-    test)    bash "$STACK/scripts/add-key.sh" --test ;;
-    login)   bash "$STACK/scripts/login.sh" "${2:-}" ;;
-    *)       bash "$STACK/scripts/add-key.sh" "$@" ;;
+    list|"")
+      AGENT_STACK_KEYS_TEMPLATE="$STACK/config/stack.env.example" python3 - <<'PY'
+import os
+import re
+from pathlib import Path
+
+from agent_stack import config as C
+
+names: list[str] = []
+template = Path(os.environ.get("AGENT_STACK_KEYS_TEMPLATE", ""))
+if template.is_file():
+    for line in template.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^\s*([A-Z][A-Z0-9_]*)\s*=", line)
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
+# 模型供应商声明的 key_env 可能不在模板里：补进来，避免“有密钥却列表看不见”。
+try:
+    import json
+    providers = json.loads((C.CONFIG / "providers.json").read_text(encoding="utf-8"))
+    for row in (providers.get("providers") or {}).values():
+        key_env = str((row or {}).get("key_env") or "").strip()
+        if key_env and key_env not in names:
+            names.append(key_env)
+except Exception:
+    pass
+
+print("上游/平台密钥（只报是否已配置，不打印密钥值）")
+configured = 0
+for name in names:
+    if C.secret(name):
+        configured += 1
+        print(f"  ✓ {name:<24} 已配置")
+    else:
+        print(f"  · {name:<24} 未配置")
+print(f"\n已配置 {configured}/{len(names)} 项")
+files = C.secret_files()
+for path in files:
+    print(f"  {path}: {'存在' if path.is_file() else '缺失'}")
+issues = C.secret_permission_issues()
+if issues:
+    print("  ! 敏感文件权限过宽：")
+    for issue in issues:
+        print(f"    - {issue}")
+PY
+      ;;
+    test)
+      # 真实连通性探测（会调用模型网关；不打印密钥）。
+      python3 "$STACK/scripts/selftest.py" models
+      ;;
+    login)
+      local plat="${2:-}"
+      if [ "$plat" = "wecom" ] || [ "$plat" = "telegram" ]; then
+        warn "消息平台直接配置用：agent-stack platform $plat ...（上游模型密钥写入 config/private/secrets.env）"
+        return 2
+      fi
+      bad "用法: agent-stack keys login <wecom|telegram>（上游模型密钥请写入 config/private/secrets.env）"
+      return 2
+      ;;
+    *)
+      bad "用法: agent-stack keys [list|test|login <平台>]"
+      return 2
+      ;;
   esac
 }
 
@@ -1394,7 +1498,6 @@ PY
 
 # ─────────────────────────── 看板 ───────────────────────────
 cmd_dash() {
-  local ip; ip="$(hostname -I | awk '{print $1}')"
   local tok; tok="${AGENT_DASH_TOKEN:-}"
   [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/private/secrets.env" 2>/dev/null | cut -d= -f2- || true)"
   [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/stack.env" 2>/dev/null | cut -d= -f2- || true)"
@@ -1406,6 +1509,7 @@ cmd_dash() {
         systemctl --user start agent-dashboard 2>/dev/null; sleep 2
       fi
       hdr "Agent 活动看板"
+      local ip; ip="$(_primary_ip)"
       if [ -n "$tok" ]; then
         # 带令牌的地址：首次打开会种 cookie，之后可以直接用不带参数的地址
         echo "  http://$ip:9200/?t=$tok"
@@ -1434,7 +1538,6 @@ cmd_dash() {
 }
 
 cmd_console() {
-  local ip; ip="$(hostname -I | awk '{print $1}')"
   local tok; tok="${AGENT_DASH_TOKEN:-}"
   [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/private/secrets.env" 2>/dev/null | cut -d= -f2- || true)"
   [ -n "$tok" ] || tok="$(grep -E '^DASH_TOKEN=' "$STACK/config/stack.env" 2>/dev/null | cut -d= -f2- || true)"
@@ -1446,6 +1549,7 @@ cmd_console() {
         systemctl --user start agent-dashboard 2>/dev/null; sleep 2
       fi
       hdr "控制台 v4（Lancer）"
+      local ip; ip="$(_primary_ip)"
       if [ -n "$tok" ]; then
         echo "  http://$ip:9200/console?t=$tok"
       else
@@ -1491,8 +1595,9 @@ cmd_enter() {
   echo "  agent-stack doctor               自检（升级后先跑这个）"
   echo "  agent-stack bench                同预算基准（默认 fake，只验 harness 形状）"
   echo
-  echo "  管理看板  http://$(hostname -I | awk '{print $1}'):${DASH_PORT}        (凭据由部署环境配置)"
-  echo "  Agent看板 http://$(hostname -I | awk '{print $1}'):9200        每个 agent 在干什么"
+  local ip; ip="$(_primary_ip)"
+  echo "  管理看板  http://$ip:${DASH_PORT}        (凭据由部署环境配置)"
+  echo "  Agent看板 http://$ip:9200        每个 agent 在干什么"
   echo
   echo "  ${c_dim}普通 Hermes 仍然可用：直接敲 hermes${c_0}"
   echo
@@ -1753,7 +1858,7 @@ cmd_resume() {
   fi
   # 服务 active ≠ 真的在开车：租约还在上一任手里时，新引擎会自己退场，
   # 而 systemd 那边看起来"起好了"。这一句是给"恢复了但没在干活"留的证据。
-  echo "      租约：$(loop_holder)"
+  echo "      租约文件记录：$(loop_holder)"
 }
 
 
@@ -1933,7 +2038,7 @@ case "${1:-enter}" in
         # 和正常一模一样——而双跑是这套系统里最贵的故障（同批 topic 被踩）。
         printf '  引擎: %s\n' "$(loop_engine)（${_cu}）"
         printf '  服务: %s（当前该开车的那个）\n' "$(svc_state "$_cu")"
-        printf '  租约: %s\n' "$(loop_holder)"
+        printf '  租约文件记录: %s\n' "$(loop_holder)"
         _w="$(loop_why)"; [ -n "$_w" ] && printf '  ⚠ 判定降级: %s\n' "$_w"
         # 看门狗新旧也在这一屏：`install` 之后服务没重启，代码就没生效，
         # 而"服务/租约"两行看起来全绿。

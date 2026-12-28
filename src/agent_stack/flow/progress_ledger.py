@@ -17,10 +17,21 @@ def assess(rows: list[dict], *, window: int = 8) -> dict:
                 "n": 0, "success_rate": None}
     outcomes = [str(r.get("outcome") or "") for r in recent]
     successes = sum(1 for o in outcomes if o in {"pass", "success", "accepted"})
-    fingerprints = [str(r.get("defect_fingerprint") or r.get("fingerprint") or "")
-                    for r in recent]
-    repeated = [fp for fp, c in Counter(f for f in fingerprints if f).items()
-                if c >= 3]
+    # 只看「最近一次成功之后」仍活跃的失败：历史里同关三次失败后来已通过
+    # 不应继续被当成停滞；pass 行本身也不携带缺陷指纹。
+    last_ok = None
+    for i, outcome in enumerate(outcomes):
+        if outcome in {"pass", "success", "accepted"}:
+            last_ok = i
+    active_rows = recent[(last_ok + 1):] if last_ok is not None else recent
+    fingerprints = []
+    for row, outcome in zip(active_rows, outcomes[(last_ok + 1):] if last_ok is not None else outcomes):
+        if outcome in {"pass", "success", "accepted"}:
+            continue
+        fp = str(row.get("defect_fingerprint") or row.get("fingerprint") or "")
+        if fp:
+            fingerprints.append(fp)
+    repeated = [fp for fp, c in Counter(fingerprints).items() if c >= 3]
     tokens = sum(int(r.get("tokens") or 0) for r in recent)
     reasons: list[str] = []
     if repeated:

@@ -41,9 +41,8 @@ from agent_stack.runtime.paths import stack_root as _stack_root
 from agent_stack.runtime.paths import topics_dir as _topics_dir
 from agent_stack.flow import plan_check as PC
 
-# 执行者按角色约定要追加的流水文件。它**不是交付物**，但也不是越界：
-# roles/executor.md 明确写了"每步结束追加到 progress.jsonl"，而越界检查
-# 只认 write_set——两条规则打架，结果就是每一轮都因为"越界修改"返工。
+# 执行期工作日志 progress.jsonl：**不是交付物**，但也不算越界。
+# 越界检查只认 write_set，避免每轮因日志文件被误判"越界修改"而返工。
 EXECUTOR_JOURNAL = {"progress.jsonl"}
 
 # 上游全挂时 hermes/网关的输出特征。用它们区分"执行者做错了"和"没额度"。
@@ -987,6 +986,116 @@ def _verify_neutralize(text: str) -> str:
     return str(text or "").replace("||VERIFY_ENV", "|| VERIFY_ENV")
 
 
+def _normalize_verify_command(c: str) -> str:
+    """把模型判据里作为命令调用的 ``python`` / ``pytest`` 归一为本机可用形式。
+
+    只改 shell 命令位上的可执行词：绝不改引号字符串、参数或 heredoc 正文。
+    旧版对整个命令串做 `re.sub(r"\\bpython\\b(?!3)", "python3", c)`，会把
+    内联验收脚本里的字面量 `'python'` 改成 `'python3'`，导致判据自伤、任务
+    被误判失败并空转返工（真实 e2e-multi 已踩中）。Windows 不归一。
+    """
+    if os.name == "nt":
+        return str(c)
+    s = str(c)
+    out: list[str] = []
+    i, n = 0, len(s)
+    cmd_pos = True
+    quote: str | None = None
+    heredoc: str | None = None
+    while i < n:
+        ch = s[i]
+        if heredoc is not None:
+            j = s.find("\n", i)
+            line = s[i:] if j == -1 else s[i:j + 1]
+            out.append(line)
+            if line.strip().rstrip("\r") == heredoc:
+                heredoc = None
+                cmd_pos = True
+            i = n if j == -1 else j + 1
+            continue
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                out.append(s[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            cmd_pos = False
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if s.startswith("<<", i) and not s.startswith("<<<", i):
+            m = re.match(
+                r"<<-?\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\1|([A-Za-z_][A-Za-z0-9_]*))",
+                s[i:])
+            if m:
+                out.append(m.group(0))
+                i += len(m.group(0))
+                heredoc = m.group(2) or m.group(3)
+                continue
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            cmd_pos = True
+            continue
+        if ch in " \t\r":
+            out.append(ch)
+            i += 1
+            continue
+        if s.startswith("&&", i) or s.startswith("||", i):
+            out.append(s[i:i + 2])
+            i += 2
+            cmd_pos = True
+            continue
+        if ch in ";|&()":
+            out.append(ch)
+            i += 1
+            cmd_pos = True
+            continue
+        if cmd_pos:
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i:])
+            if m:
+                word = m.group(0)
+                end = i + len(word)
+                if end < n and s[end] == "=":
+                    j = end + 1
+                    while j < n and s[j] not in " \t\r\n;|&()":
+                        j += 1
+                    out.append(s[i:j])
+                    i = j
+                    continue
+                if word == "python" and (end == n or s[end] in " \t\r\n;|&()<>"):
+                    out.append("python3")
+                    i = end
+                    cmd_pos = False
+                    continue
+                if word == "pytest" and (end == n or s[end] in " \t\r\n;|&()<>"):
+                    out.append("python3 -m pytest")
+                    i = end
+                    cmd_pos = False
+                    continue
+                out.append(word)
+                i = end
+                cmd_pos = False
+                continue
+            out.append(ch)
+            i += 1
+            cmd_pos = False
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
     """控制面**直接**跑验证命令。不过 → 不进检查者。
 
@@ -1009,13 +1118,7 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
         # **只在 POSIX 上归一**：Windows 的 `python` 是真实命令、`python3`
         # 反而常常不存在；照搬会把一条能跑的命令改写成 127，验收被当成
         # "环境问题"退回待办，叶子永远到不了 succeeded。
-        if os.name != "nt":
-            c = re.sub(r"\bpython\b(?!3)", "python3", str(c))
-            # 裸 `pytest` 同理：本机只有 `python3 -m pytest`（实测 m4-p2 的
-            # `pytest tests/...` rc=127，永远循环在 VERIFY_ENV 待办里）。
-            c = re.sub(r"(?<!-m )\bpytest\b", "python3 -m pytest", str(c))
-        else:
-            c = str(c)
+        c = _normalize_verify_command(str(c))
         why = SANDBOX.refuse_reason(c)
         if why:
             details.append(_verify_neutralize(f"✗ {str(c)[:60]} {why}"))

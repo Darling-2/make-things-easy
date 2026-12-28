@@ -401,6 +401,78 @@ class GitHardeningTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertFalse((Path(td) / "PWNED").exists())
 
+    def test_task_diff_allocation_keeps_every_file_visible(self):
+        from agent_stack.flow import quad_runner as QR
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "REPORT.md").write_text("R" * 6000 + "\n", encoding="utf-8")
+            (ws / "a.py").write_text("def core():\n    return 3\n", encoding="utf-8")
+            (ws / "z_test.py").write_text("assert True\n", encoding="utf-8")
+            ok, detail = WS.commit_worktree(
+                ws, {"write_set": ["REPORT.md", "a.py", "z_test.py"], "goal": "t"})
+            self.assertTrue(ok, detail)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ws,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            diff = QR._task_diff_text(ws, [{"task_id": "t2", "commit": head}], limit=1500)
+        for name in ("REPORT.md", "a.py", "z_test.py"):
+            self.assertIn(f"diff --git a/{name}", diff)
+        self.assertIn("+def core():", diff)
+
+    def test_cumulative_diff_spans_rework_commits(self):
+        from agent_stack.flow import quad_runner as QR
+        def commit(files, goal):
+            ok, detail = WS.commit_worktree(
+                ws, {"write_set": list(files), "goal": goal})
+            self.assertTrue(ok, detail)
+            return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ws,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
+            base = commit(["seed.txt"], "seed")
+            (ws / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (ws / "REPORT.md").write_text("R" * 4000 + "\n", encoding="utf-8")
+            c1 = commit(["a.py", "REPORT.md"], "first")
+            (ws / "a.py").write_text("VALUE = 2\n", encoding="utf-8")
+            (ws / "b.py").write_text("B = True\n", encoding="utf-8")
+            commit(["a.py", "b.py"], "rework")
+            diff = QR._cumulative_diff_text(
+                ws,
+                [{"task_id": "t1", "base_ref": base},
+                 {"task_id": "t2", "base_ref": c1}],
+                ["a.py", "b.py", "REPORT.md"], limit=1600)
+        for name in ("a.py", "b.py", "REPORT.md"):
+            self.assertIn(f"diff --git a/{name}", diff)
+        self.assertIn("+VALUE = 2", diff)
+
+    def test_task_diff_uses_original_baseline_and_task_paths(self):
+        from agent_stack.flow import quad_runner as QR
+        def commit(files, goal):
+            ok, detail = WS.commit_worktree(
+                ws, {"write_set": list(files), "goal": goal})
+            self.assertTrue(ok, detail)
+            return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ws,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._repo(td)
+            (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
+            base = commit(["seed.txt"], "seed")
+            (ws / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (ws / "REPORT.md").write_text("R" * 3000 + "\n", encoding="utf-8")
+            commit(["a.py", "REPORT.md"], "first attempt")
+            (ws / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+            commit(["other.py"], "another task")
+            (ws / "a.py").write_text("VALUE = 2\n", encoding="utf-8")
+            head = commit(["a.py"], "rework")
+            diff = QR._task_diff_text(
+                ws, [{"task_id": "t2", "base_ref": head,
+                      "original_base_ref": base, "commit": head,
+                      "write_set": ["a.py"]}], limit=3000)
+        self.assertIn("diff --git a/a.py", diff)
+        self.assertIn("+VALUE = 2", diff)
+        self.assertNotIn("REPORT.md", diff)
+        self.assertNotIn("other.py", diff)
+
     def test_checker_and_quad_runner_git_paths_hardened(self):
         """残余裸跑面收口后：checker 只读 status 与 quad_runner show
         同样不执行预置 fsmonitor，filter 配置同样 fail-closed。"""

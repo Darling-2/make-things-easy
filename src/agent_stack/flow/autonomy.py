@@ -641,8 +641,8 @@ def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
         lines.append(
             "# 推进器\n"
             f"- 该开：{res.get('engine')}（{res.get('why', '')}）\n"
-            f"- 租约持有者：{hold.get('loop') or '（无人）'}"
-            f" pid={hold.get('pid') or '?'} 自 {hold.get('since') or '?'}\n"
+            f"- 租约文件记录（不证明当前持锁）：{hold.get('loop') or '（无可读记录）'}"
+            f" pid={hold.get('pid') or '?'} 自 {hold.get('at') or '?'}\n"
             f"- 急停：{'是' if EN.halted().exists() else '否'}")
     except Exception as exc:  # noqa: BLE001
         lines.append(f"# 推进器\n- 读不到：{type(exc).__name__}: {exc}")

@@ -320,15 +320,26 @@ def _paid(e: dict) -> bool:
     忘了写 `free: false`，它会被当成免费直接用上，而且**没有任何提示**。
 
     现在反过来：只有**显式** `free: true` 才算免费；缺字段、写错、写了个
-    别的东西，一律按收费处理。要放行个别条目，写进 `policy.paid_allow`。
+    别的东西，一律按收费处理。`free_default: false` 的供应商还要求逐模型
+    注册表明确 `free: true`，不接受 rank 快照背书。要放行个别条目，写进
+    `policy.paid_allow`。
 
     为什么敢这么严：实测 717 条里 614 条本来就写了 `free: true`，
     补完剩下 69 条缺字段的之后，打开 `free_only` 只少了 **1 个还活着的模型**
     （其余 8 个是死的）。严一点几乎不损失能力，但堵住了"悄悄用上付费模型"。
     """
+    provider_name = str(e.get("provider") or "")
+    model = str(e.get("model") or "")
+    if provider_name:
+        from . import providers as _providers
+        provider = _providers.all_providers().get(provider_name)
+        if (provider is not None
+                and isinstance(provider.spec, dict)
+                and provider.spec.get("free_default") is False):
+            return provider.meta(model).get("free") is not True
     if e.get("free") is True:
         return False
-    m = str(e.get("model") or "")
+    m = model
     # 2026-11-13 免费误伤修复：同一权重在**任何**上游路线已知免费
     # （兄弟条目 free:true），本条目就不再按付费挡——兄弟路线才是真正
     # 在被用的那条，把这条路挡掉只是白白损失一个候选。

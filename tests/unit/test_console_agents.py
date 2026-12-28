@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.agents import drivers as DRIVERS
+from agent_stack.agents import manifests as MANIFESTS
 from agent_stack.agents import registry as REGISTRY
 from agent_stack.apps import console as C
 
@@ -113,9 +114,10 @@ try:
           d["default"] == "cli" and d["default_state"]["known"] is True
           and d["default_state"]["available"] is None
           and bool(d["default_state"]["why"]), str(d["default_state"]))
-    check("[A] 种子 CLI 清单 10 个 builtin，与 MANIFESTS.BUILTIN 一致",
-          d["summary"]["builtin_known"] == 10
-          and d["known_manifests"] == sorted(d["known_manifests"])
+    check("[A] 种子 CLI 清单与 MANIFESTS.BUILTIN 一致（当前 %d 个）"
+          % len(MANIFESTS.BUILTIN),
+          d["summary"]["builtin_known"] == len(MANIFESTS.BUILTIN)
+          and d["known_manifests"] == sorted(MANIFESTS.BUILTIN)
           and "claude" in d["known_manifests"]
           and "codex" in d["known_manifests"], str(d["known_manifests"]))
     check("[A] 无 agent 时 route 预览为 null（不编路由）",

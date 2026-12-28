@@ -209,7 +209,7 @@ class QuadStepTests(unittest.TestCase):
                                     "child commits stray"], cwd=cwd, check=True,
                                    capture_output=True)
             elif role == "explorer":
-                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
                 paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
                 for rel in paths:
                     (cwd / rel).write_text("research\n", encoding="utf-8")
@@ -385,10 +385,38 @@ class QuadStepTests(unittest.TestCase):
         self.assertIn("existing.txt", prompts[0])
         self.assertIn("Knowledge Sources", materials[0])
         self.assertIn("先验证真实边界", materials[0])
+        self.assertIn("不要让默认字段替你做决定", prompts[0])
+        self.assertNotIn("按三步做", prompts[0])
         self.assertEqual(qs.load("root").usage.get("calls"), 2)
         self.assertEqual((self.store.dir(name) / "nodes" / "root"
                           / "phase1_knowledge.md").read_text(encoding="utf-8"),
                          "- sandbox：先验证真实边界")
+
+    def test_assembler_fact_boundary_marks_unrun_tasks(self):
+        from agent_stack.flow.quad_runner import _assembler_fact_boundary
+        tasks = [{"id": "t1", "kind": "explorer"},
+                 {"id": "t2", "kind": "executor"}]
+        note = _assembler_fact_boundary(tasks, {"t1": {"status": "completed"}})
+        self.assertIn("已完成任务：t1", note)
+        self.assertIn("尚未运行/未完成的任务：t2(executor)", note)
+        all_done = _assembler_fact_boundary(
+            tasks, {"t1": {"status": "completed"}, "t2": {"status": "completed"}})
+        self.assertIn("已完成任务：t1、t2", all_done)
+        self.assertNotIn("尚未运行", all_done)
+        self.assertEqual(_assembler_fact_boundary([], {}), "")
+
+    def test_planner_prompt_avoids_repeating_unit_goal(self):
+        from agent_stack.flow import quad_runner as QR
+        unit = SimpleNamespace(goal="实现一个文本汇总工具",
+                               spec={"goal": "实现一个文本汇总工具",
+                                     "cognitive_type": "code", "acceptance": ""})
+        self.assertEqual(QR._compact_unit_spec(unit), {"cognitive_type": "code"})
+        brief = "任务书 objective：实现一个文本汇总工具\n任务类型：code_change\n交付物：notes.py"
+        with patch.object(QR, "_brief_text", return_value=brief):
+            got = QR._planner_brief_block(SimpleNamespace(), unit)
+        self.assertIn("见上方", got)
+        self.assertNotIn("任务书 objective：实现一个文本汇总工具", got)
+        self.assertIn("notes.py", got)
 
     def test_knowledge_failure_is_fail_open(self):
         from agent_stack.flow import quad_runner as QR
@@ -866,6 +894,8 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(root.phase, QuadPhase.FAILED.value)
         self.assertEqual(root.rounds.get("C4"), 2)
         self.assertGreaterEqual(len(macro_calls), 2)
+        self.assertIn("signals 可省略", macro_calls[0])
+        self.assertNotIn("按四步做", macro_calls[0])
         record = self.QuadStore(self.store, name).list_escalations("root")[0]
         self.assertEqual(record["cause"], "subdivision_rejected")
         self.assertEqual(record["failed_from_phase"], QuadPhase.MACRO_PLANNING.value)
@@ -1072,7 +1102,7 @@ class QuadStepTests(unittest.TestCase):
             fresh_flags.append((role, bool(kw.get("fresh")), kw.get("toolsets")))
             cwd = Path(cwd)
             if role == "explorer":
-                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
                 paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
                 for rel in paths:
                     (cwd / rel).write_text("research\n", encoding="utf-8")
@@ -1418,10 +1448,25 @@ class QuadStepTests(unittest.TestCase):
         ws = WS.topic_workspace(name)
         for rel in ("root-research.md", "frontend.txt", "backend.txt", "system.txt"):
             self.assertTrue((ws / rel).is_file(), rel)
-        self.assertIn("frontend", prompts["system-build"])
-        self.assertIn("backend", prompts["system-build"])
-        self.assertIn("parent_brief", prompts["frontend-build"])
-        self.assertIn("parent_brief", prompts["backend-build"])
+        # 文件模式下任务上下文落在 prompts/task-*/TASK.md；内联模式在 prompt 本身。
+        pack_root = self.store.dir(name) / "nodes"
+
+        def _packs_containing(needle: str) -> str:
+            chunks = []
+            for path in pack_root.glob("*/prompts/task-*/TASK.md"):
+                text = path.read_text(encoding="utf-8")
+                if needle in text:
+                    chunks.append(text)
+            return "\n".join(chunks)
+
+        self.assertIn("frontend", prompts["system-build"]
+                      + _packs_containing("目标：system-build"))
+        self.assertIn("backend", prompts["system-build"]
+                      + _packs_containing("目标：system-build"))
+        self.assertIn("parent_brief", prompts["frontend-build"]
+                      + _packs_containing("目标：frontend-build"))
+        self.assertIn("parent_brief", prompts["backend-build"]
+                      + _packs_containing("目标：backend-build"))
         root = self.QuadStore(self.store, name).load("root")
         self.assertEqual(set(root.checks), {"C1", "C2", "C3", "C4", "E1", "F1"})
         child_rows = {self.QuadStore(self.store, name).load(x).goal:
@@ -1476,6 +1521,33 @@ class QuadStepTests(unittest.TestCase):
             t.join(timeout=5)
         self.assertEqual(sorted(entered), ["a", "b"], entered)
 
+    def test_staged_aggregation_defers_c3_until_all_tasks_ran(self):
+        from agent_stack.flow.quad_runner import run_once
+        name = self.topic()
+        assembly_calls = []
+        def checker(material, **kw):
+            if kw.get("gate") == "assembly":
+                assembly_calls.append(material)
+            return {"verdict": "pass", "reasons": []}
+        ctx = self.context(name, checker=checker)
+        roles = []
+        base_session = ctx.session
+        def session(role, *a, **kw):
+            roles.append(role)
+            return base_session(role, *a, **kw)
+        ctx.session = session
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=40)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        # 探索后尚有 executor 未运行：阶段汇总不应调用 assembler 或 C3；
+        # 只有全部任务完成后的最终聚合才调用一次 assembler 和 C3。
+        self.assertEqual(len(assembly_calls), 1)
+        self.assertEqual(roles.count("assembler"), 1)
+        root = self.QuadStore(self.store, name).load("root")
+        self.assertEqual(root.rounds.get("C3", 0), 0)
+        events = [json.loads(line) for line in (self.store.dir(name) / "nodes" / "root" / "events.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(e.get("event") == "unit.assembly.staged_deferred" for e in events))
+        self.assertFalse(any(e.get("event") == "unit.assembly.staged_fallback" for e in events))
+
     def test_c2_is_exploration_only_and_e1_is_execution(self):
         from agent_stack.flow.quad_runner import run_once
         name = self.topic()
@@ -1499,7 +1571,7 @@ class QuadStepTests(unittest.TestCase):
         ctx.llm = llm
         result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
         self.assertEqual(result["outcome"], "COMPLETED", result)
-        self.assertEqual(gates, ["plan", "discovery", "assembly", "macro",
+        self.assertEqual(gates, ["plan", "discovery", "macro",
                                  "execute", "assembly", "macro", "final"])
         root = self.QuadStore(self.store, name).load("root")
         self.assertEqual(set(root.checks), {"C1", "C2", "C3", "C4", "E1", "F1"})
@@ -1701,7 +1773,7 @@ class QuadStepTests(unittest.TestCase):
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
             if role == "explorer":
-                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
                 for rel in (re.findall(r"'([^']+)'", match.group(1)) if match else []):
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
@@ -1797,7 +1869,7 @@ class QuadStepTests(unittest.TestCase):
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
             if role == "explorer":
-                match = re.search(r"允许写集：\[(.*?)\]", prompt)
+                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
                 for rel in (re.findall(r"'([^']+)'", match.group(1)) if match else []):
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
@@ -2038,7 +2110,7 @@ class QuadStepTests(unittest.TestCase):
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
             if role == "explorer":
-                m = re.search(r"允许写集：\[(.*?)\]", prompt)
+                m = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
                 for rel in (re.findall(r"'([^']+)'", m.group(1)) if m else []):
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
@@ -2268,6 +2340,66 @@ class StateMatrixTests(unittest.TestCase):
         self.assertEqual([v["unit_id"] for v in rep["violations"]],
                          ["old_terminal_paused", "ghost", "broken"])
         self.assertEqual(rows, snap)  # 只报告不改
+
+
+@unittest.skipIf(os.name == "nt", "POSIX 解释器归一；Windows 保留 python 原样")
+class VerifyInterpreterNormalizationTests(unittest.TestCase):
+    """验收命令归一只能改命令位的解释器词，不能改脚本字面量/heredoc。"""
+
+    def test_only_command_positions_are_rewritten(self):
+        from agent_stack.flow import workspace as WS
+        norm = WS._normalize_verify_command
+        self.assertEqual(norm("python -m unittest"), "python3 -m unittest")
+        self.assertEqual(norm("pytest -q"), "python3 -m pytest -q")
+        self.assertEqual(
+            norm("cd sub && python -m unittest && pytest -q"),
+            "cd sub && python3 -m unittest && python3 -m pytest -q")
+        # 参数 / 引号内 / echo 字面量不能动
+        self.assertEqual(norm("echo python pytest"),
+                         "echo python pytest")
+        self.assertEqual(norm("""python -c "print('python pytest')\""""),
+                         """python3 -c "print('python pytest')\"""")
+
+    def test_heredoc_body_is_never_rewritten(self):
+        from agent_stack.flow import workspace as WS
+        norm = WS._normalize_verify_command
+        cmd = ("python - <<'PY'\n"
+               "assert {'word': 'python'}['word'] == 'python'\n"
+               "assert 'pytest' == 'pytest'\n"
+               "PY\n"
+               "echo python")
+        expected = ("python3 - <<'PY'\n"
+                    "assert {'word': 'python'}['word'] == 'python'\n"
+                    "assert 'pytest' == 'pytest'\n"
+                    "PY\n"
+                    "echo python")
+        self.assertEqual(norm(cmd), expected)
+
+
+class CheckerUnitGoalScopeTests(unittest.TestCase):
+    """子 Unit 的闸门目标必须写明授权边界，不能拿根任务书要求子单元全包。"""
+
+    def test_child_goal_declares_scope_and_parent_brief(self):
+        from types import SimpleNamespace
+        from agent_stack.flow import quad_runner as QR
+        root = SimpleNamespace(unit_id="root", goal="完成 alpha 和 beta 两个子项目")
+        child = SimpleNamespace(unit_id="child", goal="完成 alpha 子项目")
+        root_text = QR._checker_unit_goal(root, "root")
+        self.assertEqual(root_text, "当前 Unit 目标：完成 alpha 和 beta 两个子项目")
+        self.assertNotIn("子单元", root_text)
+        child_text = QR._checker_unit_goal(child, "root")
+        self.assertIn("当前 Unit 目标：完成 alpha 子项目", child_text)
+        self.assertIn("子单元", child_text)
+        self.assertIn("不能因为本单元未独立覆盖根任务书", child_text)
+        self.assertIn("父级整合", child_text)
+
+    def test_child_goal_is_truncated(self):
+        from types import SimpleNamespace
+        from agent_stack.flow import quad_runner as QR
+        huge = SimpleNamespace(unit_id="c", goal="目" * 2000)
+        text = QR._checker_unit_goal(huge, "root")
+        self.assertIn("当前 Unit 目标：", text)
+        self.assertLess(len(text), 1300)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 - 相关：`flow/quad_runner.py`（5747→5537 行）、`flow/quad_verify_view.py`、
   `flow/quad_human_text.py`、`tests/unit/test_write_set_paths.py`、
   `tests/unit/test_quad_intervention.py`、
-  [系统架构评审与目标架构设计.md](../../analysis/系统架构评审与目标架构设计.md) §6 F1
+  原架构评审提案 §6 F1（内部评审记录，不随发布树分发）
 
 ## 上下文
 

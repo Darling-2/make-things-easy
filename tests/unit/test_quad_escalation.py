@@ -752,7 +752,8 @@ class QuadEscalationTests(unittest.TestCase):
             encoding="utf-8")
         self.assertIn('if not ok and "||VERIFY_ENV" in verify:', source)
         self.assertIn('raise QuadInfra(f"{task[\'id\']} 验证环境不可用：{verify}")', source)
-        self.assertIn('"\\n\\n## Assembler Draft\\n"', source)
+        self.assertIn('Assembler 收尾说明（非权威会话回复，不是交付物；', source)
+        self.assertIn('_C3_MATERIAL_CONTRACT', source)
 
     def test_checker_infra_trips_circuit_without_burning_product_round(self):
         from agent_stack.flow import quad_runner as QR
@@ -799,6 +800,42 @@ class QuadEscalationTests(unittest.TestCase):
         self.assertEqual(targets, ["a", "b", "c"])
         rows = json.loads(state.read_text())["tasks"]
         self.assertTrue(all(row["status"] == "needs_rework" for row in rows.values()))
+
+    def test_task_result_merge_preserves_rework_lineage(self):
+        from agent_stack.flow import quad_runner as QR
+        prev = {"status": "needs_rework", "base_ref": "B1",
+                "original_base_ref": "B0", "attempt_fingerprints": ["fp1"],
+                "attempt_level": 2, "review_gate": "E1"}
+        merged = QR._merge_task_result(
+            prev, {"base_ref": "B2", "commit": "C2", "verify_ok": True},
+            "completed")
+        self.assertEqual(merged["status"], "completed")
+        self.assertEqual(merged["base_ref"], "B2")
+        self.assertEqual(merged["original_base_ref"], "B0")
+        self.assertEqual(merged["attempt_fingerprints"], ["fp1"])
+        self.assertEqual(merged["attempt_level"], 2)
+        first = QR._merge_task_result(
+            {"status": "completed", "base_ref": "B1"},
+            {"base_ref": "B2", "commit": "C2"}, "completed")
+        self.assertEqual(first["original_base_ref"], "B1")
+
+    def test_schedule_rework_records_original_baseline(self):
+        from agent_stack.flow import quad_runner as QR
+        self.topic()
+        unit = self.advance("root", QuadPhase.EXECUTING.value)
+        tasks = [{"id": "a", "kind": "executor", "write_set": ["a"],
+                  "depends_on": []}]
+        state = self.node / "task_runs.json"
+        state.write_text(json.dumps({"tasks": {
+            "a": {"status": "completed", "base_ref": "B0", "commit": "C0"},
+        }}), encoding="utf-8")
+        QR._schedule_task_rework(
+            self.context(), unit, {"target_tasks": ["a"], "reasons": ["bad"]},
+            tasks, kind="executor", label="E1")
+        row = json.loads(state.read_text())["tasks"]["a"]
+        self.assertEqual(row["original_base_ref"], "B0")
+        self.assertEqual(len(row["attempt_fingerprints"]), 1)
+        self.assertEqual(row["attempt_level"], 1)
 
     def test_tree_and_console_expose_escalation_and_resolver(self):
         from agent_stack.apps import console as C

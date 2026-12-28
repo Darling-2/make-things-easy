@@ -55,11 +55,17 @@ def _excerpt(workspace: Path, rel: str, budget: int) -> str:
         return f"[{rel}] 拒绝：敏感路径"
     if not target.is_file():
         return f"[{rel}] 不存在或不是文件"
+    limit = min(MAX_FILE_CHARS, max(0, budget))
     try:
-        text = target.read_text(encoding="utf-8", errors="replace")
+        with target.open(encoding="utf-8", errors="replace") as source:
+            text = source.read(limit + 1)
     except OSError as exc:
         return f"[{rel}] 读取失败：{type(exc).__name__}"
-    return f"[{rel}] ({len(text)} chars)\n" + text[:min(MAX_FILE_CHARS, budget)]
+    truncated = len(text) > limit
+    text = text[:limit]
+    length = (f"first {len(text)} chars; truncated" if truncated
+              else f"{len(text)} chars")
+    return f"[{rel}] ({length})\n{text}"
 
 
 def _search(workspace: Path, pattern: str, budget: int) -> str:
@@ -68,25 +74,28 @@ def _search(workspace: Path, pattern: str, budget: int) -> str:
         return "[search] 空关键词"
     hits: list[str] = []
     total = 0
+    root = workspace.resolve()
     for path in sorted(workspace.rglob("*")):
         if total >= budget or len(hits) >= 40:
             break
-        if not path.is_file() or _sensitive(path):
+        if path.is_symlink() or not path.is_file() or _sensitive(path):
             continue
         if any(part in _SKIP_DIRS for part in path.parts):
             continue
         try:
-            if path.stat().st_size > 512_000:
+            resolved = path.resolve()
+            resolved.relative_to(root)
+            if resolved.stat().st_size > 512_000:
                 continue
             for no, line in enumerate(
-                    path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                    resolved.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 if needle.lower() in line.lower():
                     hit = f"{path.relative_to(workspace).as_posix()}:{no}: {line.strip()[:160]}"
                     hits.append(hit)
                     total += len(hit)
                     if len(hits) >= 40:
                         break
-        except OSError:  # noqa: swallow（单个文件不可读不阻断搜索）
+        except (OSError, RuntimeError, ValueError):  # noqa: swallow（单个不可用/越界文件不阻断搜索）
             continue
     return f"[search {needle!r}] {len(hits)} hits\n" + "\n".join(hits)
 

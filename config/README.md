@@ -27,3 +27,5 @@
 | `tool-approval.example.json`、`triggers.example.json`、`a2a-delegates.example.json` | 可选集成（默认关） | 工具审批策略、多触发源 intake、A2A 委派 |
 | `stack.env.example` | 密钥占位模板（只列键名） | 复制到 `config/private/secrets.env`（0700/0600，已忽略） |
 
+`providers.json` 的 `free_default: false` 表示该供应商未明确标记为免费的模型都按收费处理；旧 `model-rank*.json` 快照中的 `free: true` 不能覆盖它。只有逐模型显式 `free: true` 才能作为免费证据。LLM7 当前注册为需 `LLM7_TOKEN` 的直连供应商；2026-12-27 实时目录没有免费档，所列模型均有正单价。目录和价格可能变化，运行前应重新核实供应商实时目录，不能把静态 rank 快照当成计费凭据。
+

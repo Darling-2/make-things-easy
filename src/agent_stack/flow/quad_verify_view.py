@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import re
+
 from pathlib import Path
 
 from agent_stack.ports import gitcmd as GITCMD
@@ -73,59 +75,144 @@ def _verify_output(stage_rows: list[dict], tasks: list[dict],
     return _cap("\n".join(lines) or "(no task results)", limit)
 
 
+def _diff_budget_text(commits: list[tuple[str, str, list[str]]],
+                      limit: int) -> str:
+    """按「提交 → 文件」两级公平分配 diff 预算并拼回可读文本。"""
+    if not commits:
+        return ""
+    headers = [f"\n--- diff {i + 1} ---\n# task {tid} commit {sha}\n"
+               for i, (tid, sha, _chunks) in enumerate(commits)]
+    pool = max(0, limit - sum(len(h) for h in headers))
+    flat: list[tuple[int, int]] = []
+    for ci, (_tid, _sha, chunks) in enumerate(commits):
+        for fi in range(len(chunks)):
+            flat.append((ci, fi))
+    if not flat:
+        return ""
+    alloc = [min(len(commits[ci][2][fi]), pool // len(flat))
+             for ci, fi in flat]
+    left = pool - sum(alloc)
+    for idx, (ci, fi) in enumerate(flat):
+        if left <= 0:
+            break
+        body = commits[ci][2][fi]
+        need = len(body) - alloc[idx]
+        if need <= 0:
+            continue
+        extra = min(need, left)
+        alloc[idx] += extra
+        left -= extra
+    per_commit: dict[int, list[str]] = {}
+    skipped: dict[int, int] = {}
+    for idx, (ci, fi) in enumerate(flat):
+        body = commits[ci][2][fi]
+        if alloc[idx] <= 0:
+            skipped[ci] = skipped.get(ci, 0) + 1
+            continue
+        if alloc[idx] < len(body):
+            piece = body[:max(0, alloc[idx] - 30)] + "\n…[diff truncated]"
+        else:
+            piece = body
+        per_commit.setdefault(ci, []).append(piece)
+    out: list[str] = []
+    for ci, (_tid, _sha, chunks) in enumerate(commits):
+        pieces = per_commit.get(ci)
+        if not pieces:
+            out.append(headers[ci].rstrip("\n")
+                       + f"\n…该提交 {len(chunks)} 个文件的 diff 超出审查材料预算，未展开")
+            continue
+        body = "\n".join(pieces)
+        if skipped.get(ci):
+            body += f"\n…另有 {skipped[ci]} 个文件的 diff 超出审查材料预算，未展开"
+        out.append(headers[ci] + body)
+    return "".join(out).strip()
+
+
 def _task_diff_text(wt: Path, stage_rows: list[dict], *, limit: int = 3200) -> str:
     """Committed per-task diffs; `git diff HEAD` is empty after task commits.
 
-    预算按提交公平分配：先给每个提交一份份额（pool // n），没用完的份额
-    再按顺序补给被截断的提交。原来单趟先到先得，前面的任务把预算吃光后，
-    后面的任务只剩一句"超出预算未展开"——检查者看不到它们改了什么。
+    预算按「提交 → 文件」两级公平分配：先保证每个提交里的每个文件都有
+    份额，再用剩余预算补给被截断的大文件。原来只在提交间分配，一个
+    任务提交了多个文件时，按路径排序靠前的 REPORT.md 会吃光整段预算，
+    检查者完全看不到代码/测试 diff（真实 e2e 2026-12-28：E1 因此把
+    evidence_coverage 压到 0.72 触发返工）。
     """
-    items: list[tuple[str, str]] = []       # (task_id, body)
+    commits: list[tuple[str, str, list[str]]] = []
     for row in stage_rows:
         commit = str(row.get("commit") or "").strip()
         if not commit:
             continue
-        res = GITCMD.run(["show", "--format=", "--no-ext-diff", "--unified=3", commit],
-            cwd=str(wt), capture_output=True, text=True)
-        if getattr(res, "returncode", 1) != 0:
-            body = f"# task {row.get('task_id')}: 读不到提交 {commit[:12]} 的 diff"
-        else:
-            body = (getattr(res, "stdout", "") or "").strip()
-            if not body:
+        tid = str(row.get("task_id") or "?")
+        # 返工任务必须展示从原基线到最新提交的累计 diff：只看最后一次
+        # 提交会把之前已落下的代码/测试隐藏掉，验收者看不到任务全貌。
+        # 限制在该任务声明的 write_set + 实际 changed_files，避免把
+        # 期间其他 task 合并进来的改动算到本任务头上。
+        base = str(row.get("original_base_ref") or row.get("base_ref") or "").strip()
+        paths: list[str] = []
+        for key in ("write_set", "changed_files"):
+            raw_paths = row.get(key)
+            if not isinstance(raw_paths, (list, tuple)):
                 continue
-            body = f"# task {row.get('task_id')} commit {commit[:12]}\n{body}"
-        items.append((str(row.get("task_id") or "?"), body))
-    if not items:
-        return ""
-    n = len(items)
-    headers = [f"\n--- diff {i + 1} ---\n" for i in range(n)]
-    pool = max(0, limit - sum(len(h) for h in headers))
-    alloc = [min(len(body), pool // n) for _tid, body in items]
-    left = pool - sum(alloc)
-    for i, (_tid, body) in enumerate(items):
-        if left <= 0:
-            break
-        need = len(body) - alloc[i]
-        if need <= 0:
+            for value in raw_paths:
+                text = str(value or "").strip()
+                if text and text not in paths:
+                    paths.append(text)
+        raw = ""
+        label = commit[:12]
+        if base and paths and base != commit:
+            res = GITCMD.run(
+                ["diff", "--no-ext-diff", "--unified=3", base, commit, "--", *paths],
+                cwd=str(wt), capture_output=True, text=True)
+            if getattr(res, "returncode", 1) == 0:
+                raw = (getattr(res, "stdout", "") or "").strip()
+                if raw:
+                    label = f"{base[:12]}..{commit[:12]}"
+        if not raw:
+            res = GITCMD.run(["show", "--format=", "--no-ext-diff", "--unified=3", commit],
+                cwd=str(wt), capture_output=True, text=True)
+            if getattr(res, "returncode", 1) != 0:
+                commits.append((tid, label, [f"# task {tid}: 读不到提交 {commit[:12]} 的 diff"]))
+                continue
+            raw = (getattr(res, "stdout", "") or "").strip()
+        if not raw:
             continue
-        extra = min(need, left)
-        alloc[i] += extra
-        left -= extra
-    chunks: list[str] = []
-    skipped = 0
-    for i, (_tid, body) in enumerate(items):
-        if alloc[i] <= 0:
-            skipped += 1
-            continue
-        if alloc[i] < len(body):
-            piece = body[:max(0, alloc[i] - 30)] + "\n…[diff truncated]"
-        else:
-            piece = body
-        chunks.append(headers[i] + piece)
-    if skipped:
-        chunks.append(f"\n…另有 {skipped} 个提交的 diff 超出审查材料预算，未展开")
-    return "".join(chunks).strip()
+        chunks = [c for c in re.split(r"(?m)(?=^diff --git )", raw) if c.strip()]
+        commits.append((tid, label, chunks if chunks else [raw]))
+    return _diff_budget_text(commits, limit)
 
+
+def _cumulative_diff_text(wt: Path, stage_rows: list[dict], paths: list[str],
+                          *, limit: int = 3200) -> str:
+    """从本 Unit 最早基线到当前 HEAD 的累计 diff（只看指定交付路径）。
+
+    C3 汇总审查要判断“整条链是否真的交付了”，只看最后一次返工提交的
+    增量 diff 看不到之前落下的代码/报告；真实 e2e 2026-12-28 中 C3 因
+    材料只见报告/清单不见完整改动，把 evidence_coverage 压到 0.65 触发
+    单家族降级返工。
+    """
+    bases = [str(row.get("base_ref") or "").strip()
+             for row in stage_rows if str(row.get("base_ref") or "").strip()]
+    clean_paths = [str(p).strip() for p in paths if str(p).strip()]
+    if not bases or not clean_paths:
+        return ""
+    base = ""
+    for ref in bases:
+        if not base:
+            base = ref
+            continue
+        anc = GITCMD.run(["merge-base", "--is-ancestor", ref, base],
+                         cwd=str(wt), capture_output=True, text=True)
+        if getattr(anc, "returncode", 1) == 0:
+            base = ref
+    res = GITCMD.run(["diff", "--no-ext-diff", "--unified=3", base, "HEAD", "--",
+                      *clean_paths], cwd=str(wt), capture_output=True, text=True)
+    if getattr(res, "returncode", 1) != 0:
+        return ""
+    raw = (getattr(res, "stdout", "") or "").strip()
+    if not raw:
+        return ""
+    chunks = [c for c in re.split(r"(?m)(?=^diff --git )", raw) if c.strip()]
+    return _diff_budget_text([("all", f"{base[:12]}..HEAD", chunks or [raw])], limit)
 
 def _phase2_verify(text: str) -> str:
     """Extract the Verify Output section from a Phase 2 deliverable."""

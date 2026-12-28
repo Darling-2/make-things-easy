@@ -6,7 +6,7 @@
 - 日期：2026-12-27
 - 相关：`store/topic.py::append_event`、`store/quad.py::append_event`、
   `store/event_envelope.py`、`tests/unit/test_event_envelope.py`、
-  [系统架构评审与目标架构设计.md](../../analysis/系统架构评审与目标架构设计.md) §5.4 / §6 F3
+  原架构评审提案 §5.4 / §6 F3（内部评审记录，不随发布树分发）
 
 ## 上下文
 

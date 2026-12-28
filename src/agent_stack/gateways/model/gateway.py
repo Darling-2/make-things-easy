@@ -120,12 +120,19 @@ def _free_only() -> bool:
 def _free_known(model: str, p) -> bool:
     """这个模型名在这条路上**已知免费**吗。
 
-    两个来源：排序表里**同一供应商**的 `free: true` 条目，或注册表里这家
-    自己声明的 meta。别的 provider 的 free:true 不能给这条按量计费路线
-    背书——同名模型在 custom 免费、在 groq 收费是常态，跨 provider 放行
-    会把入口筛选的放宽变成真实账单。查不到 = 不已知 = 按付费处理
-    （fail-closed，同 policy._paid 口径）。
+    默认接受排序表里**同一供应商**的 `free: true` 条目或注册表的模型 meta。
+    但 `free_default: false` 的供应商必须有逐模型 `free: true` 才能放行，
+    避免旧 rank 快照把未知模型误报成免费。别的 provider 的 free:true
+    不能给这条按量计费路线背书——同名模型在 custom 免费、在 groq 收费是常态。
+    查不到 = 不已知 = 按付费处理（fail-closed，同 policy._paid 口径）。
     """
+    try:
+        meta = p.meta(model)
+    except Exception:  # noqa: BLE001  # noqa: swallow（同上，读取失败不能证明免费）
+        meta = {}
+    spec = getattr(p, "spec", {})
+    if isinstance(spec, dict) and spec.get("free_default") is False:
+        return meta.get("free") is True
     prov = str(getattr(p, "name", "") or "")
     try:
         from . import policy as _policy
@@ -140,10 +147,7 @@ def _free_known(model: str, p) -> bool:
     # 名字自带免费声明（上游目录的命名约定，如 ...:free）。
     if str(model or "").endswith(":free"):
         return True
-    try:
-        return p.meta(model).get("free") is True
-    except Exception:  # noqa: BLE001  # noqa: swallow（同上）
-        return False
+    return meta.get("free") is True
 
 
 def paid_block_reason(model: str, provider: str) -> str | None:
@@ -155,7 +159,7 @@ def paid_block_reason(model: str, provider: str) -> str | None:
       2. 解析出的供应商声明了 `allow_paid: true` → 不拦（供应商粒度开洞）。
       3. 这家**不按量计费**（metered=False）→ 不拦——llmhub 这类聚合器的
          统一 key 没有按次计费，挂牌收费条目实际走免费上游；keyless 层
-         （g4f/llm7）同理。真实账单风险只存在于"direct + 有自己凭据"的
+         （g4f）同理。真实账单风险只存在于"direct + 有自己凭据"的
          供应商（groq/mistral/…），闸只设防这一层。
       4. 按量计费但凭据还没配 → 不拦（产生不了账单）。
       5. 模型名"已知免费"（rank 表或注册表有 `free: true`）→ 放行。

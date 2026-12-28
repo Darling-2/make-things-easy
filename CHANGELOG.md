@@ -6,6 +6,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-28（全量测试、修复与仓库整理）
+
+### Added
+- 文件任务包 `src/agent_stack/flow/prompt_pack.py`（能力型 CLI agent 读文件任务包、探针能力不满足时回退内联）及 `tests/unit/test_prompt_pack.py`。
+- 角色提示与任务材料改为自主判断型（`roles/*.md`、`flow/quad_runner.py`）；`flow/planner_investigation.py`、`flow/context_budget.py` 等支持文件读取交接。
+- 真实多 Unit 验收：`e2e-multi-1228`（textkit 6 文件，final_verify 10/10、scorecard 100、F1 pass）与 `e2e-split-1228`（alpha/beta/根整合 3 子 Unit + 父级反向整合，final_verify 21/21、scorecard 100 8/8、F1 pass、`closed/succeeded`）。
+- 新增 `CheckerUnitGoalScopeTests`（`tests/unit/test_quad_unit.py`）、`VerifyInterpreterNormalizationTests`、`ShellCliPortabilityTests`（`tests/unit/test_cli_parity.py`）。
+
+### Fixed
+- 验收命令解释器归一（`flow/workspace.py::_normalize_verify_command`）仅在 shell 命令位归一 `python`/`pytest`，不再改写引号/heredoc 内的字面量（修复真实 e2e 脚本自伤导致 E1 假失败与空转返工）。
+- 子 Unit 闸门授权边界：`_check()` 向所有 checker 注入当前 Unit 目标（`_checker_unit_goal`），子 Unit 明确只对本 Unit 目标/合同负责，根任务书由多子 Unit 与父级整合共同兑现；Micro-Planner 与 C1 材料任务书标题同步说明，修复真实拆分后子 Unit C1 被根任务书误判缺失的问题。
+- macOS CLI：`bin/agent-stack` 的 `dash`/`console`/`enter` 用跨平台 `_primary_ip()` 取代无条件 `hostname -I`；`keys` 自包含实现（`keys list` 不打印密钥值）；`scripts/flow.py phases` 适配当前 Topic 生命周期与 Quad 九态，不再导入已删除的 `runner.HANDLERS`。
+- 阶段汇总直通与 `evidence.json` 保留 `verify_ok`；返工谱系、探索 `PLAN_CHANGE` 文件触发、C3 材料口径、进度账本停滞判断与 checker 评分口径（见同日前序批次及 `docs/STATUS_ZH.md`）。
+- 测试可移植性：`run-local.py` `PORTABLE_TESTS` 补 9 个被误跳过的可移植测试；`test_console_agents` 按 `MANIFESTS.BUILTIN` 动态断言；`test_v683_portability` 隔离宿主 `XDG_CONFIG_HOME`。
+
+### Changed / Removed
+- 文档同步：重写 `docs/系统运行手册-当前实现与验收状态.md`（当前 v6.85.0 实现），重建 `docs/README.md` 索引并区分当前文档与历史只读文档；同步 `docs/TESTING-INVENTORY.md`、`docs/PUBLICATION_MANIFEST.md`、`docs/SECURITY_AND_GITHUB_ZH.md`、`docs/PROJECT-MAP.md`、`docs/adr/0006–0010`、中英文 README 与 `docs/STATUS_ZH.md`。
+- 仓库整理：移除公开树中的内部 `analysis/` 工作分析（16 文件）、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、过时的 `docs/DELETION_PLAN_ZH.md`（历史保留在 Git 中），跟踪文件 909 → 892（移除 19 个旧文件、新增 2 个 prompt_pack 文件）；`docs/adr` 去掉指向内部评审稿的链接。
+- 公开边界：Git 跟踪口径 `privacy-scan.py` 0 命中；本机运行配置、`config/private/`、`topics/`、`deliverables/`、`.workbuddy/`、`.localtest/` 与缓存不进入版本库。
+
+### Verification
+- 本地 macOS 全量回归 `tests/run-local.py`：**324 通过 / 0 失败 / 31 跳过**；`test_quad_unit.py` 86/86；lint（377 文件）、docscheck、privacy-scan（892 跟踪文件 0 命中）、arch-map `--check`（0 失败）、`test-architecture.py`（45/0）、`entrypoint-check.py`、`hygiene.py --summary`、`git diff --check`、`bash -n bin/agent-stack` 全绿。
+
 ## [Unreleased] — 2026-12-27（深度优化批次）
 
 ### Added

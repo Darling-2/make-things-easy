@@ -7,7 +7,7 @@ model= 的调用（脚本兜底、人工调试）不经过 acquire——所以�
 本文件钉七件事：
   [A] 面板总开关 models.free_only 关掉 → 闸让路（开关归面板管）；
   [B] 供应商声明 allow_paid: true → 放行（供应商粒度开洞）；
-  [C] keyless 供应商（g4f/llm7 免 key 层）→ 永不拦（没有凭据就没有账单）；
+  [C] keyless 供应商（g4f）→ 永不拦（没有凭据就没有账单）；
   [D] 需要凭据但 key 没配 → 不拦（同样产生不了账单，拦了只会挡住免费兜底）；
   [E] 有 key + 模型无免费依据 → 拦（PAID_BLOCKED）；
   [F] rank 表里同一供应商的 free:true 条目 → 放行；跨供应商的 free:true 不背书；
@@ -53,12 +53,13 @@ class FakeP:
     """假供应商：只实现闸读的字段（allow_paid/metered/needs_key/key/meta）。"""
 
     def __init__(self, *, allow_paid=False, metered=True, needs_key=True,
-                 key="sk-live", meta=None, name="fake"):
+                 key="sk-live", meta=None, name="fake", spec=None):
         self.allow_paid = allow_paid
         self.metered = metered
         self.needs_key = needs_key
         self.key = key
         self.name = name
+        self.spec = dict(spec or {})
         self._meta = dict(meta or {})
 
     def meta(self, model):
@@ -101,7 +102,7 @@ try:
     _restore()
 
     # ── [C] keyless 永不拦 ──────────────────────────────────
-    print("\n[C] keyless（g4f/llm7 免 key 层）→ 永不拦")
+    print("\n[C] keyless（g4f）→ 永不拦")
     _install(provider=FakeP(needs_key=False, metered=False), entries=[])
     check("没有凭据就没有账单，拦它只会挡住免费兜底",
           gw.paid_block_reason("g4f-anything", "g4f") is None)
@@ -152,6 +153,26 @@ try:
     check("供应商自己声明免费即可",
           gw.paid_block_reason("meta-model", "groq") is None)
     _restore()
+
+    # ── [G2] 严格收费默认不能被 rank 旧快照覆盖 ─────────────
+    print("\n[G2] free_default=false 覆盖 rank 中过期的 free:true")
+    _install(provider=FakeP(
+        name="llm7", spec={"free_default": False},
+        meta={"explicit-free": {"free": True}}),
+        entries=[{"model": "stale-paid", "provider": "llm7", "free": True}])
+    why = gw.paid_block_reason("stale-paid", "llm7")
+    check("供应商收费默认优先于 rank 的过期免费标记",
+          why is not None and "PAID_BLOCKED" in why, str(why))
+    check("模型级明确 free:true 仍可证明免费",
+          gw.paid_block_reason("explicit-free", "llm7") is None)
+    _restore()
+
+    from agent_stack.gateways.model import providers as providers_mod
+    with patch.object(providers_mod, "all_providers", return_value={
+            "llm7": FakeP(name="llm7", spec={"free_default": False})}):
+        check("策略层也拒绝 strict provider 的旧 free:true rank 标记",
+              _policy_mod._paid({"model": "stale-paid", "provider": "llm7",
+                                 "free": True}) is True)
 
     # ── [H] _is_down 认 PAID_BLOCKED ────────────────────────
     print("\n[H] _is_down：PAID_BLOCKED = 该换人")

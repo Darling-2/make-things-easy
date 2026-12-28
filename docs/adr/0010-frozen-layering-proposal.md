@@ -4,7 +4,7 @@
 - 日期：2026-12-27
 - 相关：`config/frozen.json`、`tests/test-architecture.py` A5、
   `flow/autonomy.py`、`ops/engine.py`
-- 来源：[系统架构评审与目标架构设计.md](../../analysis/系统架构评审与目标架构设计.md) F11 / ADR-0010
+- 来源：原架构评审提案 F11 / ADR-0010（内部评审记录，不随发布树分发）
 
 ## 背景
 

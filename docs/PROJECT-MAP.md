@@ -33,7 +33,14 @@
 systemd 服务模板、离线测试、无密钥配置样例与公开文档。
 
 **排除**：真实密钥与个人配置、运行目录与数据库、日志、聊天记录、真实交付物、
-个人研究/提案、历史归档、截图、live 探针与个人密钥查看脚本。
+内部工作分析（`analysis/`）、未进入现役的设计草稿、历史归档、截图、live 探针与个人密钥查看脚本。
+2026-12-28 已从公开树移除内部 `analysis/` 报告、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html` 与过时的
+内部删除计划文档；这些内容只保留在 Git 历史中，不再作为当前源码或文档入口。
+
+**测试口径（2026-12-28）**：`tests/unit/` 275 个单测文件、`tests/` 75 个顶层回归脚本；
+`tests/run-local.py` 在当前 macOS 验收基线为 **324 通过 / 0 失败 / 31 跳过**；
+`docs/TESTING-INVENTORY.md` 记录跳过原因与平台边界。Linux/Windows 保持可移植与测试可跑，
+当前真实运行验收以 macOS 为准。
 
 ## 4. 如何验证当前项目完整
 
@@ -49,7 +56,6 @@ python3 scripts/privacy-scan.py
 ./bin/agent-stack doctor
 ```
 
-Linux / Raspberry Pi 上跑全量；Windows / macOS 可跑可移植用例与静态闸，
-依赖 Linux 内核/服务的用例会在汇总里列明跳过原因。
-发布副本不包含真实密钥与运行数据，解压后不能直接连模型；部署前按
+Linux / Raspberry Pi / Windows 可跑对应可移植用例与静态闸，依赖 Linux 内核/服务的用例会在汇总里列明跳过原因；
+真实运行验收以 macOS 本机为准。发布内容不包含真实密钥与运行数据，克隆后不能直接连模型；部署前按
 `config/README.md` 配置。

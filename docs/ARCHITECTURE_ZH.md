@@ -91,6 +91,24 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 - **主线对齐**：C1 微观计划、C4 宏观决策、task 执行提示词、C3 汇总与
   F1 终审都携带同一份任务书；`_canonical_report` 输出标准四节
   （结论 / 交付物 / 验证 / 限制），限制必须诚实写明未产出项。
+- **能力感知提示词交付（`flow/prompt_pack.py`）**：会话型 agent
+  （executor / explorer / assembler，本机 CLI 带文件工具）只拿短提示词——
+  任务目标、写集、读文件清单与输出约定；任务书、契约、继承上下文、
+  可见性、打回意见落 `<unit>/prompts/task-<id>/`（汇总任务落
+  `phase3_aggregated/ASSEMBLY_TASK.md`），由 agent 自己按需读。planner /
+  checker 等无工具单次 JSON 通道仍内联，但先做继承上下文去重、证据紧凑
+  JSON（避免 `material[:12000]` 拦腰截断）与 Unit 树紧凑文本。
+  `AGENT_STACK_PROMPT_FILES=0/off/1/on` 或角色配置的
+  `roles.<role>.prompt_files`（显式布尔，优先于自动探测）可覆盖；
+  Linux strict 沙箱经 `session.run(extra_read_only=...)` 只读挂载任务包目录与
+  `BRIEF.md`（精确路径，不放开整个 topics 目录），保证 worktree 之外的任务文件
+  在沙箱内可读。每次交付落 `unit.task_prompt.delivered` /
+  `unit.assembly_prompt.delivered` 事件（mode / prompt_chars / pack_chars）
+  便于审计与前后对比。生成式 holdout 提交前另经独立 verify 复核逐条重算
+  断言期望，只剔除与任务书明确矛盾的命令并留 `review_status` 计数；本地 CLI
+  瞬时失败重试一次，仍不可用则保留原命令不阻断。任务包重跑会清理过期可选材料
+  （`write_text_pack(prune=True)`），避免读到上一轮残留的 FEEDBACK/VISIBILITY。系统自暂停（infra/upstream/budget 等无 Unit pause_id）
+  也支持 `flow.py resume` 立即清暂停投影后重试。
 - **确定性交付评分卡（`flow/delivery_standard.py`）**：根 F1 调用模型前，
   控制面先检查任务书完整、报告四节齐全、聚合证据可读、产物 sha256 与
   聚合快照逐字节一致、存在运行级验收信号、Unit 树无失败成员。必需项
@@ -147,7 +165,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 一致性与恢复
 
-持久化状态在 Topic/Quad Store 与文件工件之间流转。执行循环用 lease 避免多主推进，容量账本保护预算，Supervisor 监测服务。外部交付回执走 `delivery-outbox`：Topic 终态时先收口 `~/deliverables/<topic>/`，再按请求身份与 outcome 写幂等回执行并尝试投递；旧 tag 的 `reply_to` 有独立 legacy 身份，长 `request_id` 使用稳定哈希键。发送前抢带随机 token 的租约，迟到 worker 不能覆盖接管者状态；失败指数退避，超过上限转 dead，外部用 `stack_deliveries` 取回、`stack_delivery_ack` 确认。终态同名 Topic 收到新请求时，HTTP/插件入口经 `flow.delivery_dispatch.submit_external` 受理并立即补建该请求的回执，不重开执行。Quad Topic 的交付物从各 Unit 的 `phase3_aggregated/manifest.json` 收集到 `files/units/<unit_id>/...`，根报告作为 `report.md`，根 C1/C2/E1/C3/C4/F1 checks 作为验证证据。对于掉电、进程被杀、重复调用、文件写入与数据库状态不同步等情况，仍需要按路线图补上幂等键、原子事务/Outbox、一致性巡检和恢复演练，不能只凭进程存活判断端到端任务可靠。
+持久化状态在 Topic/Quad Store 与文件工件之间流转。执行循环通过内核 `flock` lease 避免多主推进；`loop.lease` 中的 JSON 只是最后写入的记录，不能证明进程仍持锁，获取结果以 `claim()` 为准。容量账本保护预算，Supervisor 监测服务。外部交付回执走 `delivery-outbox`：Topic 终态时先收口 `~/deliverables/<topic>/`，再按请求身份与 outcome 写幂等回执行并尝试投递；旧 tag 的 `reply_to` 有独立 legacy 身份，长 `request_id` 使用稳定哈希键。发送前抢带随机 token 的租约，迟到 worker 不能覆盖接管者状态；失败指数退避，超过上限转 dead，外部用 `stack_deliveries` 取回、`stack_delivery_ack` 确认。终态同名 Topic 收到新请求时，HTTP/插件入口经 `flow.delivery_dispatch.submit_external` 受理并立即补建该请求的回执，不重开执行。Quad Topic 的交付物从各 Unit 的 `phase3_aggregated/manifest.json` 收集到 `files/units/<unit_id>/...`，根报告作为 `report.md`，根 C1/C2/E1/C3/C4/F1 checks 作为验证证据。对于掉电、进程被杀、重复调用、文件写入与数据库状态不同步等情况，仍需要按路线图补上幂等键、原子事务/Outbox、一致性巡检和恢复演练，不能只凭进程存活判断端到端任务可靠。
 
 ### 事件账本与统一信封（F3，2026-12-27 阶段 1）
 
@@ -187,6 +205,8 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   sha256、死信与积压）、待处理状态（介入/升级/`needs-human` 待人工）、资源与
   准入（内存/CPU/磁盘/会话槽/等待者/API 压力/今日模型调用失败率）、配置
   （limits.json 可解析性）。
+  推进器租约诊断只能读取 `loop.lease` 文件记录，匹配记录也会显示 `unknown`；
+  该文件不是内核锁状态，不能据此判断当前持锁进程。
 - 扫描预算：最多深扫 80 个最相关主题（在跑优先，其次按更新时间），每主题最多
   600 个 Unit、事件尾部窗口 2MB/2000 行、转录 800 行；超出时明确标 `partial`
   或 `truncated`，**不把抽样说成全量**。
@@ -397,7 +417,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（274 个，[A14] 会核对这张表）
+### 14.1 单测清单（275 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -518,6 +538,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_tree_surgery_scoring.py` | 树手术纯函数（rebalance 守恒/终态冻结、真 prune 不伤兄弟、份额失衡）与多候选计划评分（硬问题淘汰、接地防刷分） |
 | `test_capability_ceiling.py` | 能力上限线：计量缝未知不免费、接地信号压自报、份额真分配、校准词表/成本护栏、bench 预算执法与 claim 门槛、S1 基线臂与 passed 主指标 |
 | `test_quad_delegation.py` | 自适应委派经济学、动态单子节点委派与父级恢复、探索后 replan、typed spec/handoff、预算预留、失败子隔离/替代重试、验绿才合入 |
+| `test_prompt_pack.py` | 能力感知提示词文件包：角色能力探测与环境覆盖、短提示词 + TASK.md/反馈/可见性/召回文件、内联回退、继承上下文去重截断、evidence 紧凑 JSON 与 Unit 树紧凑文本、角色模板收敛 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
 | `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |

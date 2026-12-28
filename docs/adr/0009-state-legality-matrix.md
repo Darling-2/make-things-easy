@@ -4,7 +4,7 @@
 - 日期：2026-12-27
 - 相关：`contracts/unit.py`（`validate_state` / `LEGAL_STATES` / `audit_unit_states`）、
   `tests/unit/test_quad_unit.py::StateMatrixTests`
-- 来源：[系统架构评审与目标架构设计.md](../../analysis/系统架构评审与目标架构设计.md) F2 / B5
+- 来源：原架构评审提案 F2 / B5（内部评审记录，不随发布树分发）
 
 ## 背景
 

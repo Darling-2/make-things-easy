@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -27,6 +28,32 @@ class InvestigationTests(unittest.TestCase):
             self.assertIn("逃逸", out)
             self.assertIn("mod.py:1", out)
             self.assertNotIn("SECRET=1", out)
+
+    def test_search_skips_symlinked_files_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as outside, \
+                tempfile.TemporaryDirectory() as inside:
+            external = Path(outside) / "external.txt"
+            external.write_text("unique-outside-marker")
+            (Path(inside) / "linked.txt").symlink_to(external)
+
+            out = PI.investigate(Path(inside), [
+                {"search": "unique-outside-marker"}])
+
+            self.assertNotIn("linked.txt:1:", out)
+            self.assertIn("0 hits", out)
+
+    def test_excerpt_reads_only_its_output_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "large.txt").write_text("x" * (PI.MAX_FILE_CHARS + 100))
+
+            with mock.patch.object(
+                    Path, "read_text",
+                    side_effect=AssertionError("unbounded text read")):
+                out = PI.investigate(ws, [{"path": "large.txt"}])
+
+            self.assertIn(
+                f"first {PI.MAX_FILE_CHARS} chars; truncated", out)
 
     def test_requests_bounded(self):
         plan = {"investigate": [{"path": f"f{i}.py"} for i in range(20)]}

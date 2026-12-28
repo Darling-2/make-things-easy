@@ -390,6 +390,24 @@ class DeliverySecurityTests(unittest.TestCase):
         self.assertTrue(any(path.endswith("gone.txt") for path in paths), paths)
         self.assertTrue(any(path.endswith("empty-dir") for path in paths), paths)
 
+    def test_skipped_declared_files_do_not_mark_delivery_incomplete(self) -> None:
+        # 聚合器会把真实改动过的跳过文件（progress.jsonl 等）写进 declared；
+        # 它们本就不进交付包，不得被当成缺件把完整交付标成 incomplete。
+        name = "declared-skipped"
+        agg = self.quad(name)
+        body = b"present\n"
+        (agg / "a.txt").write_bytes(body)
+        (agg / "progress.jsonl").write_text("{}\n", encoding="utf-8")
+        write_manifest(self.store, name, [{
+            "path": "a.txt", "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest()}], fill_bytes=False,
+            declared=["a.txt", "progress.jsonl", ".gitkeep"])
+
+        manifest = self.collect(name)
+        completeness = manifest["completeness"]
+        self.assertEqual(completeness["status"], "complete", completeness)
+        self.assertEqual(completeness["file_count"], 1, completeness)
+
     def test_missing_or_invalid_hash_and_bytes_are_unverified(self) -> None:
         body = b"verify me\n"
         digest = hashlib.sha256(body).hexdigest()

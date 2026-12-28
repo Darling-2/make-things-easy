@@ -765,17 +765,30 @@ def cmd_handoff(args) -> int:
 
 def cmd_phases(args) -> int:
     from agent_stack.contracts import PHASE_ORDER, TopicPhase
-    from agent_stack.flow.runner import HANDLERS
-    print("阶段机：")
+    from agent_stack.contracts.unit import QuadPhase
+    print("Topic 生命周期（Quad 唯一引擎；实际推进在内部 Unit 树）：")
     for p in PHASE_ORDER:
-        h = HANDLERS.get(p.value)
-        print(f"  {p.value:14s} → {h.__name__ if h else '（无 handler）'}")
-    for p in (TopicPhase.PAUSED, TopicPhase.FAILED):
-        # 旁路不是死路：说清"谁负责把它带回来"，否则"转人工"就只是一句道歉。
+        print(f"  {p.value:14s}")
+    for p in (TopicPhase.PAUSED, TopicPhase.FAILED, TopicPhase.QUARANTINED):
         out = ("← intake.resume_paused 自动恢复（冷却 + 抢占者是否在场两道闸）"
                if p is TopicPhase.PAUSED else
-               "← flow retry <topic> 由人放回；不自动重试")
-        print(f"  {p.value:14s} → （旁路，不推进）{out}")
+               "← flow retry <topic> 由人放回" if p is TopicPhase.FAILED else
+               "← flow quad-escalation-resolve 决议放行")
+        print(f"  {p.value:14s} → （旁路，不自动推进）{out}")
+    labels = {
+        QuadPhase.INIT: "新建，等待首个推进步",
+        QuadPhase.MICRO_PLANNING: "微观规划（C1）",
+        QuadPhase.EXPLORING: "探索/调查",
+        QuadPhase.EXECUTING: "执行任务（可动态委派后恢复）",
+        QuadPhase.AGGREGATING: "阶段/最终汇总（C3）",
+        QuadPhase.MACRO_PLANNING: "宏观规划/拆分/收尾（C4）",
+        QuadPhase.WAITING_CHILDREN: "等待子 Unit 完成并整合",
+        QuadPhase.COMPLETED: "完成",
+        QuadPhase.FAILED: "失败（可升级/重开）",
+    }
+    print("\nUnit 九态（C1/C2/E1/C3/C4/F1 闸门在状态转换内执行）：")
+    for p in QuadPhase:
+        print(f"  {p.value:18s} {labels.get(p, '')}")
     return 0
 
 

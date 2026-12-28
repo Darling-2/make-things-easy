@@ -290,6 +290,12 @@ def normalize_plan(plan: dict) -> list[dict]:
                     verify.append(cmd[:_MAX_TEXT])
         rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
                          or item.get("acceptance_rubric"), task_id)
+        write_set = _relative_write_set(item.get("write_set"), task_id)
+        if kind == "explorer" and not write_set:
+            # 调查结论不能只藏在被截断的会话回复里：没有声明写集时给一个
+            # 默认调查文档，让 C2/下游能读到完整证据（真实 e2e 2026-12-28：
+            # explorer write_set 为空，输出在验收材料里被截断导致证据覆盖降级）。
+            write_set = [f"INVESTIGATION-{task_id}.md"]
         tasks.append({
             "id": task_id, "kind": kind, "goal": goal[:_MAX_TEXT],
             # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
@@ -298,7 +304,7 @@ def normalize_plan(plan: dict) -> list[dict]:
                               task_id=task_id).lower(),
             "deliverable": _plain(item.get("deliverable"), field="deliverable",
                                   task_id=task_id)[:_MAX_TEXT],
-            "write_set": _relative_write_set(item.get("write_set"), task_id),
+            "write_set": write_set,
             "verify_commands": verify,
             "rubric": rubric,
             "depends_on": deps,

@@ -85,6 +85,17 @@ PORTABLE_TESTS = {
     "test_agent_shell.py": "无 bwrap 平台走拒绝执行分支，假 HTTP/驱动测试可移植",
     "test_agent_drivers.py": "bwrap 只出现在断言文案，假驱动/配置测试可移植",
     "test_orca_bridge.py": "bwrap 只在注释/文案里；假 Orca CLI 契约测试可移植",
+    # 2026-12-28 macOS 实测可移植：Linux 字样只出现在夹具/断言文案，
+    # 或测试显式走非 Linux 分支；加入后真实运行不再按关键词误跳过。
+    "test_checker_readonly.py": "bwrap 只出现在只读边界断言文案里，纯 mock 会话",
+    "test_v683_portability.py": "假 CLI /bin/sh 只在夹具；测试显式覆盖无 bwrap 分支",
+    "test_console_agents.py": "假 CLI /bin/sh 只在夹具，临时目录+空 PATH 不碰主机",
+    "test_mcp_client.py": "bwrap 只在沙箱拒绝分支断言里；假 MCP 服务可移植",
+    "test_swarm_ast_fallback.py": "bwrap 缺失分支用 mock 替换 BWRAP，不调 OS 沙箱",
+    "test_swarm_doctor_hermes.py": "假 CLI 包装说明里的 /bin/sh 注释；全程临时目录",
+    "test_swarm_doctor_perf.py": "假 CLI 包装说明里的 /bin/sh 注释；全程临时目录",
+    "test_swarm_tool_approval_cli.py": "bwrap 可用性打桩，只测 env 白名单",
+    "test_write_set_paths.py": "假 hook /bin/sh 只在夹具；写集规范化与合并逻辑可移植",
 }
 
 

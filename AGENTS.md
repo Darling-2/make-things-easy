@@ -141,7 +141,7 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 项目级工作区 / 写集锁 | `flow/workspace.py` |
 | 统一并发准入（CPU/内存/API/系统上限） | `runtime/capacity.py` |
 | Unit 状态机 / 子节点创建 / 依赖校验 | `store/quad.py`、`contracts/unit.py` |
-| 升级、失败重开、缺陷路由 | `flow/quad_escalation.py`、`flow/escalation.py` |
+| 升级、失败重开、缺陷路由 | `flow/quad_escalation.py` |
 | 人工介入 / 暂停 / 急停 | `flow/quad_intervention.py`、`flow/intervention.py` |
 | 递归上下文 / 工件检索 | `flow/quad_artifacts.py`、`flow/context_budget.py` |
 | 交付包收集 / 回执投递 | `flow/deliverables.py`、`flow/delivery_dispatch.py`、`store/delivery_outbox.py` |

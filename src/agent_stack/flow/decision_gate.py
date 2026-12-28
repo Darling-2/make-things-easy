@@ -736,6 +736,105 @@ def install_orca_gate_sink(*, life: Path | None = None) -> bool:
 
 _TOOL_APPROVAL_TIMEOUT_ENV = "AGENT_STACK_TOOL_APPROVAL_TIMEOUT_S"
 _TOOL_APPROVAL_DEFAULT_WAIT_S = 300.0
+#: 迟批 allow 可消费窗口：等待超时后人迟批，同一调用在窗口内
+#: 重试可原子 claim 这次批准（只消费一次）；超窗批准作废建新 gate。
+_TOOL_APPROVAL_CLAIM_WINDOW_ENV = "AGENT_STACK_TOOL_APPROVAL_CLAIM_WINDOW_S"
+_TOOL_APPROVAL_DEFAULT_CLAIM_WINDOW_S = 3600.0
+#: deny 负缓存窗口：同调用被拒后窗口内重试直接回 deny 不再建
+#: gate 刷审批；超窗可重新申请（情况可能已变）。
+_TOOL_APPROVAL_DENY_CACHE_ENV = "AGENT_STACK_TOOL_APPROVAL_DENY_CACHE_S"
+_TOOL_APPROVAL_DEFAULT_DENY_CACHE_S = 300.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else default
+    except ValueError:  # noqa: swallow（写错退默认，不猜测放宽/缩短窗口）
+        return default
+
+
+def _claim_allow(life: Path | None, gate_id: str, fp: str) -> bool:
+    """原子 claim 一次 allow：锁内校验 resolved/allow/指纹/未消费
+    后写 claimed_at。并发同调用只有一个能 claim 成功，另一个
+    必须建新 gate 重新审批——批准只对一次执行有效。"""
+    state = {"ok": False}
+
+    def apply(gate: DecisionGate) -> bool:
+        if gate.status != "resolved":
+            return False
+        if str(gate.resolution.get("option") or "") != "allow":
+            return False
+        ext = gate.external if isinstance(gate.external, dict) else {}
+        if ext.get("claimed_at"):
+            return False
+        bound = str(ext.get("content_fingerprint") or "")
+        if fp and bound and bound != fp:
+            return False
+        gate.external = {**ext, "claimed_at": _fmt(None),
+                         "claim_count": int(ext.get("claim_count") or 0) + 1}
+        state["ok"] = True
+        return True
+
+    try:
+        _mutate(life, gate_id, apply)
+    except DecisionGateError:
+        return False
+    return state["ok"]
+
+
+def _prior_tool_decision(life: Path | None, dedupe_key: str,
+                         fp: str) -> dict | None:
+    """同 dedupe_key 的既往裁决处置（迟批 allow / deny 负缓存）。
+
+    返回 sink 结论 dict 表示可直接定案；None 表示无可用既往裁决，
+    走正常建 gate/等待。pending 不在这里定案（等待环复用它）。
+    指纹不一致的既往裁决一律不适用（被审对象已变）。
+    """
+    if not dedupe_key:
+        return None
+    now = datetime.now()
+    claim_window = _env_seconds(
+        _TOOL_APPROVAL_CLAIM_WINDOW_ENV,
+        _TOOL_APPROVAL_DEFAULT_CLAIM_WINDOW_S)
+    deny_window = _env_seconds(
+        _TOOL_APPROVAL_DENY_CACHE_ENV,
+        _TOOL_APPROVAL_DEFAULT_DENY_CACHE_S)
+    for row in reversed(_rows(life)):
+        if row.get("dedupe_key") != dedupe_key:
+            continue
+        if row.get("status") == "pending":
+            return None  # 有 pending 在等：复用等待，不看更旧裁决
+        if row.get("status") != "resolved":
+            continue
+        ext = row.get("external") if isinstance(
+            row.get("external"), dict) else {}
+        bound = str(ext.get("content_fingerprint") or "")
+        if fp and bound and bound != fp:
+            continue
+        option = str((row.get("resolution") or {}).get("option") or "")
+        resolved_at = _parse(str(
+            (row.get("resolution") or {}).get("at") or ""))
+        age = (now - resolved_at).total_seconds() \
+            if resolved_at else None
+        gate_id = str(row.get("gate_id") or "")
+        if option == "allow" and not ext.get("claimed_at"):
+            if age is not None and age <= claim_window:
+                if _claim_allow(life, gate_id, fp):
+                    return {"decision": "allow", "gate_id": gate_id,
+                            "detail": "迟批批准已原子消费（只对这一次"
+                                      "调用有效）",
+                            "content_fingerprint": fp}
+                return None  # 被并发抢先 claim：建新 gate
+            return None  # 批准已超窗作废：建新 gate
+        if option == "deny" and deny_window > 0 \
+                and age is not None and age <= deny_window:
+            return {"decision": "deny", "gate_id": gate_id,
+                    "detail": (f"同一调用 {int(age)}s 前已被拒绝"
+                               f"（负缓存 {deny_window:g}s 内不重复"
+                               "建 gate 刷审批），未执行，换路继续")}
+        return None  # 最近裁决已消费/超窗：建新 gate
+    return None
 
 
 def _tool_approval_wait_s(explicit: float | None) -> float:
@@ -780,6 +879,10 @@ def gate_for_tool_approval(request: dict, *,
     except ValueError as exc:
         return {"decision": "error", "gate_id": "",
                 "detail": f"工具审批主体标注非法，未执行：{exc}"}
+    prior = _prior_tool_decision(
+        life, str(request.get("dedupe_key") or ""), fp)
+    if prior is not None:
+        return prior
     fp_line = f"内容指纹：{fp}\n" if fp else ""
     question = (f"工具审批：{tool}（{category}）"
                 f"{'，' + str(request.get('reason')) if request.get('reason') else ''}\n"
@@ -836,6 +939,13 @@ def gate_for_tool_approval(request: dict, *,
                             "detail": ("批准的对象内容指纹与当前调用不一致"
                                        "（被审对象已变化），原批准不适用；"
                                        "请重新发起审批")}
+                # 原子 claim：并发等同一 gate 的两个调用只有一个
+                # 能消费这次批准，另一个建新 gate 重新审批。
+                if not _claim_allow(life, gate_id, fp):
+                    return {"decision": "deny", "gate_id": gate_id,
+                            "detail": ("批准已被并发的同一调用消费"
+                                       "（批准只对一次执行有效），"
+                                       "未执行；重试将建新 gate")}
                 return {"decision": "allow", "gate_id": gate_id,
                         "detail": "裁决人已批准这一次调用",
                         "content_fingerprint": fp}
@@ -852,8 +962,9 @@ def gate_for_tool_approval(request: dict, *,
         if time.monotonic() >= deadline:
             return {"decision": "timeout", "gate_id": gate_id,
                     "detail": f"等待审批 {wait:g}s 超时未裁决，未执行；"
-                              f"gate {gate_id} 仍 pending，裁决后重试"
-                              "同一调用将复用该 gate"}
+                              f"gate {gate_id} 仍 pending，迟批 allow "
+                              "后在消费窗口内重试同一调用可原子消费"
+                              "该批准（只一次）"}
         time.sleep(max(0.01, min(poll_s,
                                  deadline - time.monotonic())))
 

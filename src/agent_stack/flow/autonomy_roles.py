@@ -44,6 +44,35 @@ from agent_stack.flow.progress_ledger import assess, novelty
 REUSE_MODES = ("adopt", "adapt", "reject")
 ORIGIN_KINDS = ("external", "internal")
 
+#: 提案字段单一事实源：normalize 产出、evolution 账本、autonomy 投影与
+#: seed 装配共用同一张表。以前三处各写一份白名单且都漏掉
+#: alternatives/touched_paths/new_dimensions/producer_model——normalize
+#: 保住的字段在入账时被丢，frozen 检查只能扫正文，触冻结区提案正文
+#: 不写路径就自动入选。新增字段只改这里。
+PROPOSAL_FIELDS = (
+    "id", "source", "author", "origin_kind", "problem", "proposal",
+    "evidence", "sources", "diff_vs_self", "reuse_mode",
+    "root_cause", "expected_benefit", "cost", "risks", "theme",
+    "analyzer", "alternatives", "touched_paths", "new_dimensions",
+    "producer_model", "created_at", "effort", "extra_proposals",
+    "streams", "completeness",
+)
+
+#: 一条可审查提案应带的字段（manager/explorer schema 要求面）。
+#: 缺失不拒绝入库（探索者顺带提议常缺），但必须显式标注完整性，
+#: 检查者与评分能区分"查过没有风险"与"根本没填"。
+PROPOSAL_REQUIRED_FIELDS = (
+    "evidence", "risks", "alternatives", "touched_paths",
+    "expected_benefit",
+)
+
+
+def proposal_completeness(prop: dict) -> dict:
+    """提案字段完整性：{complete, missing[]}。空列表/空串 = 缺失。"""
+    missing = [k for k in PROPOSAL_REQUIRED_FIELDS
+               if not (prop or {}).get(k)]
+    return {"complete": not missing, "missing": missing}
+
 
 def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | None:
     """把任意来源的提议收成统一结构；缺 problem/proposal 返回 None。
@@ -105,7 +134,7 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         if reuse:
             risks.append(f"reuse_mode 非法值 {reuse!r} 已降为 adapt")
         reuse = "adapt"
-    return {
+    out = {
         "id": str(raw.get("id") or "") or _proposal_id(origin_kind, problem),
         "source": author, "author": author, "origin_kind": origin_kind,
         "problem": problem[:1200], "proposal": proposal[:1200],
@@ -135,6 +164,11 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
         "used_at": str(raw.get("used_at") or "")[:32],
     }
+    # 完整性显式标注：缺 evidence/risks/alternatives/touched_paths/
+    # expected_benefit 的提案不拒绝，但检查者/评分必须看得出缺了什么，
+    # 不能把"没填"读成"查过且没有"。
+    out["completeness"] = proposal_completeness(out)
+    return out
 
 
 def _proposal_id(origin_kind: str, problem: str) -> str:

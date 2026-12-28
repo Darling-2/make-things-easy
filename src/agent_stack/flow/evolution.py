@@ -239,6 +239,13 @@ def _frozen_touch(prop: dict, frozen: list[str] | None) -> list[str]:
     text = " ".join(str(prop.get(k) or "") for k in
                     ("problem", "proposal", "diff_vs_self", "root_cause"))
     tokens = set(re.findall(r"[A-Za-z0-9_./*-]+/[A-Za-z0-9_./*-]+", text))
+    # touched_paths 是结构化影响面：正文不写路径、只在字段里声明的
+    # 冻结触碰同样必须命中（以前字段在入账时被丢、这里又不看，
+    # 双重失效下触冻结区提案可自动入选）。
+    for p in prop.get("touched_paths") or []:
+        tok = str(p or "").strip().strip(".,;:()[]{}'\"`")
+        if tok:
+            tokens.add(tok)
     hits = []
     for tok in tokens:
         tok = tok.strip(".,;:()[]{}'\"`")
@@ -264,6 +271,8 @@ def risk_grade(prop: dict, frozen: list[str] | None = None) -> str:
                     ("problem", "proposal", "diff_vs_self", "root_cause"))
     tokens = [t.strip(".,;:()[]{}'\"`") for t in
               re.findall(r"[A-Za-z0-9_./*-]+/[A-Za-z0-9_./*-]+", text)]
+    tokens += [str(p).strip() for p in (prop.get("touched_paths") or [])
+               if str(p or "").strip()]
     if tokens and all(t.startswith(("docs/", "skills/")) for t in tokens):
         return "auto"
     return "guarded"
@@ -443,11 +452,11 @@ def record_proposals(new: list[dict], *, now: float | None = None,
                                f"与历史提案相似度 {nov['max_similarity']}"
                                "（新颖度不足）"})
             continue
-        prop = {k: raw.get(k) for k in (
-            "id", "source", "author", "origin_kind", "problem", "proposal",
-            "evidence", "sources", "diff_vs_self", "reuse_mode",
-            "root_cause", "expected_benefit", "cost", "risks", "theme",
-            "analyzer") if raw.get(k) not in (None, "")}
+        # 字段表与 normalize/autonomy 投影共用单一事实源
+        # （autonomy_roles.PROPOSAL_FIELDS），不在这里再写一份白名单。
+        from agent_stack.flow.autonomy_roles import PROPOSAL_FIELDS
+        prop = {k: raw.get(k) for k in PROPOSAL_FIELDS
+                if raw.get(k) not in (None, "")}
         events.append({"event": "proposed", "id": pid, "ts": ts,
                        "at": _fmt(ts), "proposal": prop})
         added.append({**prop, "state": ("rejected_knowledge"
@@ -489,8 +498,10 @@ def mark_selected(pid: str, topic: str, *, now: float | None = None,
 def mark_evaluation_failed(pid: str, *, note: str = "",
                            now: float | None = None,
                            path: Path | None = None) -> bool:
+    # note 是检查者否决理由的唯一回流通道（digest/seed_feedback 都读它），
+    # 300 字截断会把缺陷清单腰斩；放宽到 1000 并保留结构。
     return _transition(pid, "evaluation_failed",
-                       outcome={"note": str(note or "")[:300]},
+                       outcome={"note": str(note or "")[:1000]},
                        now=now, path=path)
 
 

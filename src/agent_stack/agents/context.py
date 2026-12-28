@@ -198,17 +198,31 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
             break
     if not rows:
         return ""
-    rows.reverse()
-    out: list[str] = []
+    # rows 是 timestamp desc（最新在前）。从最新整条往回选，超预算
+    # 丢的是最旧整条，绝不像旧实现那样 reverse 后从头累加、把最新
+    # 进展截掉。最新一条本身超限时保留其尾部（结论通常在尾部）并
+    # 留截断标记，不返空串让交接误以为没有历史。
+    if max_chars <= 0:
+        return ""
+    picked: list[str] = []
     total = 0
     for role, tool, content in rows:
         tag = f"{role}:{tool}" if tool else role
         line = f"### {tag}\n{content}\n"
-        if total + len(line) > max_chars:
-            break
-        out.append(line)
-        total += len(line)
-    return "".join(out)
+        if total + len(line) <= max_chars:
+            picked.append(line)
+            total += len(line)
+            continue
+        if not picked:
+            marker = f"### {tag}\n…[单条超限，已保留尾部]\n"
+            if max_chars <= len(marker):
+                return line[-max_chars:]
+            keep = max(0, max_chars - len(marker) - 1)
+            picked.append(marker + str(content)[-keep:] + "\n"
+                          if keep else marker)
+        break
+    picked.reverse()
+    return "".join(picked)
 
 
 def _all_dbs() -> list[Path]:

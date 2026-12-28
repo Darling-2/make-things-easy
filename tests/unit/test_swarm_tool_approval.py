@@ -126,11 +126,14 @@ def _resolve_when_pending(life: Path, option: str) -> threading.Thread:
     def run():
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            items = DG.list_gates(life=life)["items"]
-            if items:
-                DG.resolve_gate(items[0]["gate_id"], option,
-                                by="human", life=life)
-                return
+            try:
+                items = DG.list_gates(life=life)["items"]
+                if items:
+                    DG.resolve_gate(items[0]["gate_id"], option,
+                                    by="human", life=life)
+                    return
+            except Exception:  # noqa: BLE001（并发创建/落盘瞬态：下一轮重试）
+                pass
             time.sleep(0.02)
     t = threading.Thread(target=run, daemon=True)
     t.start()

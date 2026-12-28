@@ -39,7 +39,7 @@
 | `review_loop.py` / `merged_verify.py` / `final_review.py` / `final_verify.py` | 生产⇄检查⇄返工环、合并复验、终审、最终验收 |
 | `checker_panel.py` / `checker_panel_wiring.py` / `holdout_quality.py` | 检查者面板（opt-in）与留出验收质量 |
 | `calibration.py` / `capability_report.py` / `quad_bench.py` | 校准、能力报告、同预算基准 |
-| `assembly.py` / `features.py` / `lessons.py` / `proposal_lineage.py` / `evidence_ledger.py` | 汇总、功能账本、经验、提案血统、证据账 |
+| `features.py` / `lessons.py` / `proposal_lineage.py` / `evidence_ledger.py` | 汇总、功能账本、经验、提案血统、证据账 |
 
 ### 3. 交付
 
@@ -48,7 +48,6 @@
 | `deliverables.py` | 交付包收集（含 Quad 按 Unit 分区；RESULT/BRIEF/scorecard 入包） |
 | `delivery_standard.py` | 确定性交付评分卡 + 统一结果卡（F1 前置闸、`RESULT.md`） |
 | `delivery_dispatch.py` | 终态收口、回执入箱、投递 |
-| `delivery_gate.py` | 交付闸 |
 
 ### 4. 入口、控制与自主
 
@@ -61,7 +60,6 @@
 | `runner.py` | 推进器入口（恢复暂停、消费人工介入、按容量路由） |
 | `roles.py` | 可派角色注册表（`_RUNNABLE`） |
 | `autonomy.py` / `autonomy_roles.py` / `evolution.py` | 自主双角色（探索者向外 / 管理者向内）与自进化 |
-| `slots.py` / `budget.py` | 槽位、预算账本 |
 | `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交/验绿合并/冻结区 |
 | `cancel_queue.py` | 取消子树持久队列 |
 | `discovery.py` | 资源/技能发现 |
@@ -72,7 +70,7 @@
 | 文件 | 职责 |
 |---|---|
 | `unit_aggregation.py` / `unit_acceptance.py` | 旧链聚合与验收剧本（保留给历史记录/兼容调用） |
-| `workstream.py` / `intervention.py` / `escalation.py` | 旧 Workstream 状态机、人工介入、升级（兼容别名） |
+| `intervention.py` | 人工介入（旧 Workstream 状态机/升级模块已删除） |
 
 ## 放置规则
 

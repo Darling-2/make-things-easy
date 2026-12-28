@@ -176,6 +176,8 @@ def _recover_target(t, phase: str = "") -> tuple[str, str]:
 
 def actions_for(row: dict, store: TopicStore | None) -> list[str]:
     acts = ["resolve", "snooze"]
+    if str(row.get("gate_id") or "").strip():
+        acts += ["allow", "deny"]  # gate 镜像行：裁决直达 gate
     topic = str(row.get("topic") or "").strip()
     if topic and store is not None and store.exists(topic):
         t = store.load(topic)
@@ -215,6 +217,7 @@ def list_pending(*, life: Path | None = None,
             "blocked_by": str(row.get("blocked_by") or ""),
             "dead_key": str(row.get("dead_key") or ""),
             "snooze_until": str(row.get("snooze_until") or ""),
+            "gate_id": str(row.get("gate_id") or ""),
             "actions": actions_for(row, store),
         })
     return {"count": len(items), "items": items,
@@ -424,9 +427,15 @@ def _mutate_row(life: Path | None, code: str, nowkey: str,
 # ── 动作 ─────────────────────────────────────────────────────────────
 
 def resolve(ref: str, *, note: str = "", who: str = "human",
+            option: str = "",
             life: Path | None = None,
             now: datetime | None = None) -> dict:
-    """人已处理：行内打 resolved 收据（不删行，sig 去重语义不破）。"""
+    """人已处理：行内打 resolved 收据（不删行，sig 去重语义不破）。
+
+    gate 镜像行（gate_id 且 gate pending）必须带 option 直达
+    decision_gate 裁决，只打收据不放行是此前断链；gate 已裁决
+    时（DG 回调同步收口）只补收据不递归。
+    """
     refused = _begin(life, who=who, action="resolve", target=str(ref))
     if refused is not None:
         return refused
@@ -436,6 +445,31 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
         return _finish(life, {"ok": False, "why": why}, who=who,
                        action="resolve", target=str(ref), now=now)
     code = short_code(row)
+    gate_id = str(row.get("gate_id") or "").strip()
+    if gate_id and not row.get("resolved"):
+        from agent_stack.flow import decision_gate as DG
+        gate = DG.get_gate(gate_id, life=life)
+        if gate is not None and gate.get("status") == "pending":
+            opt = str(option or "").strip()
+            if not opt:
+                opts = "/".join(str(o.get("id") or "")
+                                for o in gate.get("options") or []
+                                if isinstance(o, dict))
+                return _finish(life, {"ok": False, "gate_id": gate_id,
+                    "why": (f"该条目是 decision gate {gate_id} 镜像行，"
+                            f"必须带裁决选项（{opts}）：resolve <编号> "
+                            "allow|deny；只打收据不会放行")},
+                    who=who, action="resolve", target=code, now=now)
+            out_gate = DG.resolve_gate(gate_id, opt, by=who,
+                                       note=note, life=life, now=now)
+            if not out_gate.get("ok"):
+                return _finish(life, {"ok": False, "gate_id": gate_id,
+                    "why": str(out_gate.get("why") or "gate 裁决失败")},
+                    who=who, action="resolve", target=code, now=now)
+            return _finish(life, {"ok": True, "result": "ok",
+                "id": code, "gate_id": gate_id, "option": opt,
+                "detail": f"decision gate {gate_id} 已裁决 {opt}，阻塞解除"},
+                who=who, action="resolve", target=code, now=now)
     if row.get("resolved"):
         return _finish(life, {"ok": True, "result": "already", "id": code,
                               "detail": "该条目此前已 resolved"},
@@ -679,7 +713,7 @@ def retry(ref: str, *, phase: str = "", who: str = "human",
 # ── CLI ──────────────────────────────────────────────────────────────
 
 _USAGE = """用法: agent-stack needs-human [list]
-      agent-stack needs-human resolve <编号> [--note 说明]
+      agent-stack needs-human resolve <编号> [allow|deny] [--note 说明]  （gate 镜像行必须带裁决选项）
       agent-stack needs-human snooze <编号> <时长>   （90m / 24h / 3d）
       agent-stack needs-human retry <编号> [--phase 阶段]
       agent-stack needs-human recover <Q编号|topic名> [--phase 阶段]
@@ -709,8 +743,13 @@ def _print_list(store: TopicStore | None = None) -> int:
             print(f"    为什么该你来：{it['reason'][:110]}")
         print(f"    {age} · 首次 {first[:16]}"
               + (f" · topic {it['topic']}" if it["topic"] else ""))
-        hints = [f"needs-human resolve {it['id']}",
-                 f"needs-human snooze {it['id']} 24h"]
+        if it.get("gate_id"):
+            hints = [f"needs-human resolve {it['id']} allow",
+                     f"needs-human resolve {it['id']} deny",
+                     f"needs-human snooze {it['id']} 24h"]
+        else:
+            hints = [f"needs-human resolve {it['id']}",
+                     f"needs-human snooze {it['id']} 24h"]
         if "retry" in it["actions"]:
             hints.append(f"needs-human retry {it['id']}")
         print("    可执行：" + "；".join(hints))
@@ -752,8 +791,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     note, rest = _opt(rest, "--note")
     phase, rest = _opt(rest, "--phase")
+    option, rest = _opt(rest, "--option")
+    if cmd == "resolve" and len(rest) == 2 and not option:
+        option, rest = rest[1], rest[:1]
     if cmd == "resolve" and len(rest) == 1:
-        out = resolve(rest[0], note=note)
+        out = resolve(rest[0], note=note, option=option)
     elif cmd == "snooze" and len(rest) == 2:
         out = snooze(rest[0], rest[1])
     elif cmd == "retry" and len(rest) == 1:

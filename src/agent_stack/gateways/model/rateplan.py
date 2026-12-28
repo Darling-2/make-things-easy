@@ -63,6 +63,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 
 from ... import config, limits
 from ...core import filecache
@@ -76,6 +77,8 @@ RESERVATIONS = "request-reservations.jsonl"
 MAX_REQUEST_TIMEOUT_S = 3600
 RESERVATION_GRACE_S = 30
 _RESERVATION_LOCK = threading.RLock()
+#: 最近 20 次 gate 内部异常 traceback（排障可见性；热路径不刷 stderr）。
+LAST_ERRORS: list[str] = []
 COVERAGE = {
     "scope": "local_http_attempts_only",
     "true_upstream_usage": None,
@@ -926,7 +929,11 @@ def gate(model: str, provider: str, *, agent: str = "",
                    f"{key} {top.get('limit')} {top.get('used')}/{top.get('cap')} 已满"
                    f"（本地 HTTP 尝试限速计划，未发请求）")
     except Exception as exc:
-        why = f"RATEPLAN reservation unavailable: {type(exc).__name__}"
+        # 记最近 20 条完整 traceback 供排障（有界、内存常量），错误串带异常摘要。
+        LAST_ERRORS.append(traceback.format_exc(limit=6))
+        del LAST_ERRORS[:-20]
+        msg = str(exc).replace("\n", " ")[:120]
+        why = f"RATEPLAN reservation unavailable: {type(exc).__name__}: {msg}"
     if why:
         try:
             usage.record(model, provider=provider, agent=agent, kind=kind, ok=False,

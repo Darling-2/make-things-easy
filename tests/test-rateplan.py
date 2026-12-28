@@ -571,7 +571,7 @@ try:
                 admission = [events.get(timeout=15) for _ in range(8)]
                 check(f"并发 processes={processes} cap={cap} HTTP 不超发", admission.count("http") == cap
                       and admission.count("blocked") == 8 - cap,
-                      f"{admission} reject_reasons={rejects[:4]}")
+                      f"{admission} reject_reasons={rejects[:4]} last_trace={rateplan.LAST_ERRORS[-2:]}")
                 done.set()
                 final = [events.get(timeout=15) for _ in range(cap)]
                 check(f"并发 processes={processes} cap={cap} 允许请求完成", final == ["ok"] * cap, str(final))
@@ -651,9 +651,12 @@ try:
           str(cooldown.call_count))
 
 finally:
+    # 不在 finally 里 sys.exit：否则会把 try 体里尚未处理的异常（如 queue.Empty
+    # 超时）静默吞掉，只留下第一条 check 失败，排障时完全看不到真栈。
     print("\n" + "=" * 50)
     print(f"通过 {_ok} / 失败 {len(_bad)}")
     if _bad:
         print("失败项：" + ", ".join(_bad))
-        sys.exit(1)
+if _bad:
+    sys.exit(1)
 print("全部通过")

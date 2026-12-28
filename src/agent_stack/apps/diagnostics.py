@@ -717,14 +717,8 @@ def _service_checks(checks: list[dict], topics: list[dict]) -> None:
            source="ops/engine.is_active()")
 
 
-def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
-    if scope.get("errors"):
-        _check(checks, "store.root", "store", "账本根目录", "error",
-               "；".join(scope["errors"]),
-               paths=[scope.get("root") or "~/topics"],
-               remedy="确认 AGENT_STACK_TOPICS / 磁盘挂载；账本根不存在时所有统计都不可信",
-               source="TopicStore.root")
-        return
+def _store_basic_checks(checks: list[dict], topics: list[dict],
+                        scope: dict) -> None:
     _check(checks, "store.root", "store", "账本根目录", "ok",
            f"{scope.get('total')} 个主题目录（本次深扫 {scope.get('scanned')} 个"
            + (f"，省略 {scope.get('skipped')} 个更早主题" if scope.get("skipped") else "")
@@ -796,6 +790,8 @@ def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
         _check(checks, "store.files", "store", "工作流/会话账", "ok",
                "全部可解析", source="~/topics/*/{workstreams,sessions}.json")
 
+
+def _store_tmp_check(checks: list[dict], topics: list[dict], scope: dict) -> None:
     leftovers: list[str] = []
     now = time.time()
     for top in topics:
@@ -822,6 +818,8 @@ def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
         _check(checks, "store.tmp", "store", "写入残留", "ok",
                "没有陈旧的 .tmp 残留", source="~/topics/*/*.tmp")
 
+
+def _store_backup_check(checks: list[dict]) -> None:
     backup = home() / "backups" / "auto"
     if not backup.is_dir():
         _check(checks, "store.backup", "store", "本地备份", "warn",
@@ -829,52 +827,54 @@ def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
                paths=[_rel(backup)],
                remedy="运行 `python3 scripts/backup.py --once`（或等定时任务）后复查",
                source="~/backups/auto")
-    else:
-        backup_error = False
+        return
+    backup_error = False
+    try:
+        subs = sorted((p for p in backup.iterdir()
+                       if p.is_dir() and not p.is_symlink()), reverse=True)
+    except OSError as exc:  # noqa: swallow（备份目录读不到：检查项报 unknown，不写"有备份"）
+        subs = []
+        backup_error = True
+        _check(checks, "store.backup", "store", "本地备份", "unknown",
+               f"备份目录读不到：{type(exc).__name__}", paths=[_rel(backup)],
+               remedy="核对目录权限", source="~/backups/auto")
+    if subs:
         try:
-            subs = sorted((p for p in backup.iterdir()
-                           if p.is_dir() and not p.is_symlink()), reverse=True)
-        except OSError as exc:  # noqa: swallow（备份目录读不到：检查项报 unknown，不写"有备份"）
-            subs = []
-            backup_error = True
+            age_h = (time.time() - subs[0].stat().st_mtime) / 3600
+        except OSError:  # noqa: swallow（最新备份刚被删：按"读不到年龄"处理）
+            age_h = None
+        if age_h is None:
             _check(checks, "store.backup", "store", "本地备份", "unknown",
-                   f"备份目录读不到：{type(exc).__name__}", paths=[_rel(backup)],
-                   remedy="核对目录权限", source="~/backups/auto")
-        if subs:
-            try:
-                age_h = (time.time() - subs[0].stat().st_mtime) / 3600
-            except OSError:  # noqa: swallow（最新备份刚被删：按"读不到年龄"处理）
-                age_h = None
-            if age_h is None:
-                _check(checks, "store.backup", "store", "本地备份", "unknown",
-                       f"读到 {len(subs)} 份备份，但读不出最新一份的时间",
-                       paths=[_rel(subs[0])],
-                       remedy="核对备份目录权限与时间戳", source="~/backups/auto")
-            elif age_h >= 24 * 30:
-                _check(checks, "store.backup", "store", "本地备份", "error",
-                       f"最新备份已是 {age_h / 24:.0f} 天前",
-                       evidence=[_ev("最新", subs[0].name)],
-                       paths=[_rel(subs[0])],
-                       remedy="先跑一次备份并检查定时任务；一个月没备份等于没有回退点",
-                       source="~/backups/auto")
-            elif age_h >= 24 * 7:
-                _check(checks, "store.backup", "store", "本地备份", "warn",
-                       f"最新备份已是 {age_h / 24:.1f} 天前",
-                       evidence=[_ev("最新", subs[0].name)],
-                       paths=[_rel(subs[0])],
-                       remedy="检查备份定时任务是否还在跑",
-                       source="~/backups/auto")
-            else:
-                _check(checks, "store.backup", "store", "本地备份", "ok",
-                       f"{len(subs)} 份，最新 {subs[0].name}（{age_h:.1f}h 前）",
-                       paths=[_rel(subs[0])], source="~/backups/auto")
-        elif not backup_error:
-            _check(checks, "store.backup", "store", "本地备份", "warn",
-                   "备份目录存在但还没有任何备份",
-                   paths=[_rel(backup)],
-                   remedy="运行一次备份脚本，确认它能真的产出目录",
+                   f"读到 {len(subs)} 份备份，但读不出最新一份的时间",
+                   paths=[_rel(subs[0])],
+                   remedy="核对备份目录权限与时间戳", source="~/backups/auto")
+        elif age_h >= 24 * 30:
+            _check(checks, "store.backup", "store", "本地备份", "error",
+                   f"最新备份已是 {age_h / 24:.0f} 天前",
+                   evidence=[_ev("最新", subs[0].name)],
+                   paths=[_rel(subs[0])],
+                   remedy="先跑一次备份并检查定时任务；一个月没备份等于没有回退点",
                    source="~/backups/auto")
+        elif age_h >= 24 * 7:
+            _check(checks, "store.backup", "store", "本地备份", "warn",
+                   f"最新备份已是 {age_h / 24:.1f} 天前",
+                   evidence=[_ev("最新", subs[0].name)],
+                   paths=[_rel(subs[0])],
+                   remedy="检查备份定时任务是否还在跑",
+                   source="~/backups/auto")
+        else:
+            _check(checks, "store.backup", "store", "本地备份", "ok",
+                   f"{len(subs)} 份，最新 {subs[0].name}（{age_h:.1f}h 前）",
+                   paths=[_rel(subs[0])], source="~/backups/auto")
+    elif not backup_error:
+        _check(checks, "store.backup", "store", "本地备份", "warn",
+               "备份目录存在但还没有任何备份",
+               paths=[_rel(backup)],
+               remedy="运行一次备份脚本，确认它能真的产出目录",
+               source="~/backups/auto")
 
+
+def _store_stale_check(checks: list[dict], topics: list[dict]) -> None:
     stale = []
     for t in topics:
         age = t.get("last_seen_age_s")
@@ -891,6 +891,20 @@ def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
                topics=[t["name"] for t, _ in stale],
                remedy="打开「项目追踪」看它最后一个事件，再决定介入/暂停/隔离",
                source="meta.updated_at + events.jsonl + nodes/*/events.jsonl")
+
+
+def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
+    if scope.get("errors"):
+        _check(checks, "store.root", "store", "账本根目录", "error",
+               "；".join(scope["errors"]),
+               paths=[scope.get("root") or "~/topics"],
+               remedy="确认 AGENT_STACK_TOPICS / 磁盘挂载；账本根不存在时所有统计都不可信",
+               source="TopicStore.root")
+        return
+    _store_basic_checks(checks, topics, scope)
+    _store_tmp_check(checks, topics, scope)
+    _store_backup_check(checks)
+    _store_stale_check(checks, topics)
 
 
 def _dag_checks(checks: list[dict], topics: list[dict]) -> None:

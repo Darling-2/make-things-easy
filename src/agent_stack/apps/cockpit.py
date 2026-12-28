@@ -271,6 +271,103 @@ def _next_actions(state: str, name: str, *, has_decision: bool) -> list[dict]:
     return acts
 
 
+def _task_state(phase: str, *, decisions: list[dict], quarantined,
+                paused_units: list, blocked_units: list,
+                running: list) -> str:
+    if decisions or quarantined or phase == "quarantined":
+        return "needs_you"
+    if phase == "closed":
+        return "done"
+    if phase == "failed":
+        return "failed"
+    if phase == "legacy":
+        return "legacy"
+    if phase == "paused" or paused_units:
+        return "paused"
+    if phase in _QUEUED_PHASES:
+        return "queued"
+    if phase in _RUNNING_PHASES:
+        return "blocked" if (blocked_units and not running) else "running"
+    return "unknown"
+
+
+def _task_sentence(state: str, topic, phase: str, running: list,
+                   paused_units: list, blocked_units: list) -> str:
+    if state == "done":
+        return "已交付，看结果卡验收"
+    if state == "failed":
+        return _clip(topic.closed_reason or "已失败，等待处理后重跑", 120)
+    if state == "needs_you":
+        return "停在需要你决定的地方，不会自行推进"
+    if running:
+        parts = [f"{UNIT_PHASE_LABEL.get(u.phase, '在推进')}："
+                 f"{_clip(u.goal, 60)}" for u in running[:3]]
+        sentence = "；".join(parts)
+        if len(running) > 3:
+            sentence += f"；另有 {len(running) - 3} 个子任务并行"
+        return sentence
+    if paused_units:
+        return "已在安全点暂停，恢复后从原地继续"
+    if phase in _QUEUED_PHASES:
+        return "排队中，轮到后自动开始"
+    if blocked_units:
+        return "子任务在等前置依赖完成"
+    return TOPIC_PHASE_LABEL.get(phase, "状态未知")
+
+
+def _task_blocker(topic, *, decisions: list[dict], quarantined,
+                  failed: list, state: str, blocked_units: list,
+                  live: list):
+    if quarantined:
+        return {"kind": "quarantine", "owner": "human",
+                "label": _clip(quarantined.get("reason")
+                               or "任务被隔离", 160)}
+    if decisions:
+        return {"kind": "needs_human", "owner": "human",
+                "label": _clip(decisions[0].get("needs")
+                               or decisions[0].get("problem"), 160)}
+    if failed and state not in ("done",):
+        return {"kind": "unit_failed", "owner": "system",
+                "label": _clip(failed[0].failure_reason
+                               or f"子任务失败：{failed[0].goal}", 160)}
+    if str(getattr(topic, "budget_state", "ok") or "ok") != "ok":
+        return {"kind": "budget", "owner": "human",
+                "label": f"预算状态异常（{topic.budget_state}），"
+                         "需要人确认是否追加预算"}
+    if blocked_units:
+        deps = []
+        by_id = {u.unit_id: u for u in live}
+        for u in blocked_units:
+            for dep in u.blocked_by or []:
+                if dep in by_id:
+                    deps.append(_clip(by_id[dep].goal, 50))
+        return {"kind": "dependency", "owner": "system",
+                "label": ("在等：" + "、".join(deps[:3])) if deps
+                         else "子任务被依赖阻塞"}
+    return None
+
+
+def _task_decision(decisions: list[dict], quarantined):
+    if decisions:
+        return _decision(decisions[0])
+    if not quarantined:
+        return None
+    return {
+        "id": quarantined.get("id", ""),
+        "question": "任务被隔离了，要恢复推进吗？",
+        "problem": _clip(quarantined.get("reason"), 200),
+        "options": ([{"action": "recover", "label": "一键恢复",
+                      "effect": DECISION_OPTIONS["recover"][1],
+                      "cmd": "agent-stack needs-human recover "
+                             f"{quarantined.get('id', '')}"}]
+                    if quarantined.get("recoverable") else []),
+        "default_if_no_decision": "保持隔离：不会自行恢复",
+        "deadline": None,
+        "deadline_unknown_reason": "隔离无截止时间",
+        "why_not_recoverable": quarantined.get("why_not", ""),
+    }
+
+
 def task_view(store: TopicStore, topic, *, decisions: list[dict],
               quarantined: dict | None, now: datetime) -> dict:
     """单个任务的人读投影。decisions 为该任务的 needs-human 条目。"""
@@ -288,99 +385,20 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
                      and u.control_state == "running"]
     paused_units = [u for u in live
                     if u.control_state in ("paused", "pausing", "requested")]
-
-    # ── 人类状态：需要人 > 卡住 > 失败 > 暂停 > 推进/排队/完成 ──
-    if decisions or quarantined or phase == "quarantined":
-        state = "needs_you"
-    elif phase == "closed":
-        state = "done"
-    elif phase == "failed":
-        state = "failed"
-    elif phase == "legacy":
-        state = "legacy"
-    elif phase == "paused" or paused_units:
-        state = "paused"
-    elif phase in _QUEUED_PHASES:
-        state = "queued"
-    elif phase in _RUNNING_PHASES:
-        state = "blocked" if (blocked_units and not running) else "running"
-    else:
-        state = "unknown"
-
-    # ── 现在在干什么：一句人话 ──
-    if state == "done":
-        now_sentence = "已交付，看结果卡验收"
-    elif state == "failed":
-        now_sentence = _clip(topic.closed_reason
-                             or "已失败，等待处理后重跑", 120)
-    elif state == "needs_you":
-        now_sentence = "停在需要你决定的地方，不会自行推进"
-    elif running:
-        parts = [f"{UNIT_PHASE_LABEL.get(u.phase, '在推进')}："
-                 f"{_clip(u.goal, 60)}" for u in running[:3]]
-        now_sentence = "；".join(parts)
-        if len(running) > 3:
-            now_sentence += f"；另有 {len(running) - 3} 个子任务并行"
-    elif paused_units:
-        now_sentence = "已在安全点暂停，恢复后从原地继续"
-    elif phase in _QUEUED_PHASES:
-        now_sentence = "排队中，轮到后自动开始"
-    elif blocked_units:
-        now_sentence = "子任务在等前置依赖完成"
-    else:
-        now_sentence = TOPIC_PHASE_LABEL.get(phase, "状态未知")
-
-    # ── 卡在哪 ──
-    blocker = None
-    if quarantined:
-        blocker = {"kind": "quarantine", "owner": "human",
-                   "label": _clip(quarantined.get("reason")
-                                  or "任务被隔离", 160)}
-    elif decisions:
-        blocker = {"kind": "needs_human", "owner": "human",
-                   "label": _clip(decisions[0].get("needs")
-                                  or decisions[0].get("problem"), 160)}
-    elif failed and state not in ("done",):
-        blocker = {"kind": "unit_failed", "owner": "system",
-                   "label": _clip(failed[0].failure_reason
-                                  or f"子任务失败：{failed[0].goal}", 160)}
-    elif str(getattr(topic, "budget_state", "ok") or "ok") != "ok":
-        blocker = {"kind": "budget", "owner": "human",
-                   "label": f"预算状态异常（{topic.budget_state}），"
-                            "需要人确认是否追加预算"}
-    elif blocked_units:
-        deps = []
-        by_id = {u.unit_id: u for u in live}
-        for u in blocked_units:
-            for dep in u.blocked_by or []:
-                if dep in by_id:
-                    deps.append(_clip(by_id[dep].goal, 50))
-        blocker = {"kind": "dependency", "owner": "system",
-                   "label": ("在等：" + "、".join(deps[:3])) if deps
-                            else "子任务被依赖阻塞"}
-
+    state = _task_state(phase, decisions=decisions, quarantined=quarantined,
+                        paused_units=paused_units, blocked_units=blocked_units,
+                        running=running)
+    now_sentence = _task_sentence(state, topic, phase, running,
+                                  paused_units, blocked_units)
+    blocker = _task_blocker(topic, decisions=decisions,
+                            quarantined=quarantined, failed=failed,
+                            state=state, blocked_units=blocked_units,
+                            live=live)
     remaining = [_clip(u.goal, 80) for u in live if not u.terminal][:8]
     updated = parse_ts(str(topic.updated_at or ""))
     age_s = (round((now - updated.replace(tzinfo=None)).total_seconds())
              if updated else None)
-
-    decision = _decision(decisions[0]) if decisions else None
-    if decision is None and quarantined:
-        decision = {
-            "id": quarantined.get("id", ""),
-            "question": "任务被隔离了，要恢复推进吗？",
-            "problem": _clip(quarantined.get("reason"), 200),
-            "options": ([{"action": "recover", "label": "一键恢复",
-                          "effect": DECISION_OPTIONS["recover"][1],
-                          "cmd": "agent-stack needs-human recover "
-                                 f"{quarantined.get('id', '')}"}]
-                        if quarantined.get("recoverable") else []),
-            "default_if_no_decision": "保持隔离：不会自行恢复",
-            "deadline": None,
-            "deadline_unknown_reason": "隔离无截止时间",
-            "why_not_recoverable": quarantined.get("why_not", ""),
-        }
-
+    decision = _task_decision(decisions, quarantined)
     headline = f"{STATE_LABEL[state]} · {now_sentence}"
     return {
         "id": name,

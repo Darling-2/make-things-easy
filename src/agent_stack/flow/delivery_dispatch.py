@@ -380,53 +380,46 @@ def _clear_pending(store: TopicStore, topic: str) -> None:
         pass
 
 
-def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
-                           collect: bool, sink=None) -> dict:
+def _topic_requests(store: TopicStore, topic: str, t) -> list[dict]:
     from agent_stack.store import external_requests as REQ
-
-    t = store.load(topic)
-    if t.phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
-        return {}
     requests = REQ.for_topic(store, topic)
     if not requests and (str(t.tag.request_id or "") or str(t.tag.reply_to or "")):
-        # 旧 Topic 尚未经过新 intake：从 tag 构造与索引一致的稳定身份，
-        # 但不落索引；之后迁移为 legacy key 时不会换 ID 重发。
         old_rid = str(t.tag.request_id or "")
         old_reply = str(t.tag.reply_to or "")
         identity = old_rid or (REQ.legacy_key(topic, old_reply) if old_reply else topic)
         requests = [{"request_id": old_rid, "reply_to": old_reply,
                      "request_key": identity}]
-    if not force and str(t.tag.origin) != "external" and not requests:
-        # 内部 Topic 不入回执箱，但"关单即收口"同样属于终态流程：Quad 内部
-        # Topic 不经过 unit_runner 的关单显式 collect，只靠这里收口。失败
-        # 原样上抛 → finalize_topic 写 pending 标记，由对账/回填重试，不能
-        # 静默跳过留下空交付包。
-        if collect:
-            from agent_stack.flow import deliverables as DLV
-            try:
-                DLV.collect(store, topic)
-            except Exception as exc:  # noqa: BLE001
-                store.append_event(topic, {
-                    "event": "delivery.collect_failed",
-                    "why": f"{type(exc).__name__}: {exc}"[:240]})
-                raise
-        return {}
-    marker = _marker_path(store, topic)
-    key = _marker_key(t)
-    previous = _read_marker(marker)
+    return requests
+
+
+def _finalize_plain_topic(store: TopicStore, topic: str, t, requests: list[dict],
+                          *, force: bool, collect: bool) -> bool:
+    if force or str(t.tag.origin) == "external" or requests:
+        return False
+    if collect:
+        from agent_stack.flow import deliverables as DLV
+        try:
+            DLV.collect(store, topic)
+        except Exception as exc:  # noqa: BLE001
+            store.append_event(topic, {
+                "event": "delivery.collect_failed",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+            raise
+    return True
+
+
+def _prior_delivery_index(previous: dict, topic: str) -> dict[str, str]:
+    from agent_stack.store import external_requests as REQ
     prior_rows = previous.get("rows") or []
     if not isinstance(prior_rows, list):
         prior_rows = []
-    prior_by_rid = {}
     prior_row_ids = {str(x.get("id") or "") for x in prior_rows
                      if isinstance(x, dict) and x.get("id")}
     if previous.get("id"):
         prior_row_ids.add(str(previous["id"]))
-    # 旧 marker 可能只有顶层 id，或 rows 只有 {request_id,id}。以持久化
-    # outbox 行为准补齐 idempotency_key/request_key/legacy 别名；不能只信
-    # marker 摘要，否则旧回执在迁移后会重复入箱、重复 sink。
     prior_records = [x for x in prior_rows if isinstance(x, dict)]
     prior_records.extend({"id": row_id} for row_id in prior_row_ids)
+    prior_by_rid: dict[str, str] = {}
     for x in prior_records:
         row_id = str(x.get("id") or "")
         saved = OUTBOX.load(row_id) if row_id else {}
@@ -437,42 +430,37 @@ def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
         reply = str(source.get("reply_to") or x.get("reply_to") or "")
         source_rid = str(source.get("request_id") or "")
         if reply and not source_rid:
-            # 只有匿名/旧 tag 才以 reply_to 作为稳定身份。不同具名请求可能
-            # 来自同一会话，不能共用 legacy 别名，否则 B 会被 A 的回执吞掉。
             keys.add(REQ.legacy_key(topic, reply))
         if not source_rid and not reply:
             keys.add(topic)
         for identity in keys:
             if identity and row_id:
                 prior_by_rid[identity] = row_id
-    # 完全没有 request_id 的内部/旧调用仍使用 Topic 级单 marker。
-    if not requests and previous.get("key") == key and previous.get("id") and not force:
-        row = OUTBOX.load(str(previous["id"]))
-        if row:
-            return row
-    manifest = None
+    return prior_by_rid
+
+
+def _collect_final_manifest(store: TopicStore, topic: str, *, collect: bool):
+    from agent_stack.flow import deliverables as DLV
     if collect:
-        from agent_stack.flow import deliverables as DLV
         try:
             manifest = DLV.collect(store, topic)
         except Exception as exc:  # noqa: BLE001
             store.append_event(topic, {
                 "event": "delivery.collect_failed",
                 "why": f"{type(exc).__name__}: {exc}"[:240]})
-            # fail-closed：收口失败不能改用上一版 manifest 生成回执——那会把
-            # 陈旧交付（旧产物/旧完整性）说成这一次的交付。上抛后由
-            # finalize_topic 写 pending 标记，对账重试收口。
             raise
     else:
         try:
-            from agent_stack.flow import deliverables as DLV
             manifest = DLV.load_manifest(topic)
         except Exception:  # noqa: BLE001
             manifest = None
-    # 显式给 {} 而不是 None：build_payload 对 None 会再读一次磁盘清单，
-    # collect 明确没有产出（无 workspace）时不能把上一版 manifest 捞回来。
-    manifest = manifest if isinstance(manifest, dict) else {}
-    requests = requests or [{"request_id": "", "reply_to": ""}]
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def _enqueue_delivery_rows(store: TopicStore, topic: str, requests: list[dict],
+                           manifest: dict, *, force: bool, key: str,
+                           previous: dict, prior_by_rid: dict[str, str],
+                           sink) -> list[dict]:
     rows = []
     for request in requests:
         rid = str(request.get("request_id") or "")
@@ -483,8 +471,6 @@ def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
                 rows.append(existing)
                 continue
         payload = build_payload(store, topic, manifest=manifest, request=request)
-        # 空外部 request_id 的 legacy 请求也必须有独立幂等身份，否则会与
-        # 同 Topic 的其他空 ID/新请求共用 delivery_id(topic, "", outcome)。
         delivery_key = identity or payload["request_id"] or topic
         row = OUTBOX.enqueue(
             topic, outcome=payload["outcome"],
@@ -502,15 +488,18 @@ def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
         if row.get("state") in (OUTBOX.QUEUED, OUTBOX.SENDING):
             row = dispatch_one(row, store, sink=sink)
         rows.append(row)
-    primary = rows[0] if rows else {}
-    # 在锁内重读当前 marker，只合并本 key 的请求；其他 epoch/key 的历史
-    # 记录保留，不能用本次 rows 覆盖掉。
+    return rows
+
+
+def _merge_delivery_marker(marker: Path, key: str, requests: list[dict],
+                           rows: list[dict], primary: dict) -> None:
     latest = _read_marker(marker)
     merged: dict[str, dict] = {}
     if latest.get("key") == key:
         for item in latest.get("rows") or []:
             if isinstance(item, dict):
-                merged[str(item.get("request_id") or item.get("request_key") or "")] = item
+                merged[str(item.get("request_id")
+                           or item.get("request_key") or "")] = item
     for request, row in zip(requests, rows):
         identity = str(request.get("request_key") or row.get("request_id") or "")
         merged[identity] = {
@@ -522,6 +511,32 @@ def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
         "outcome": primary.get("outcome"), "at": now(),
         "rows": list(merged.values()),
     })
+
+
+def _finalize_topic_locked(store: TopicStore, topic: str, *, force: bool,
+                           collect: bool, sink=None) -> dict:
+    t = store.load(topic)
+    if t.phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+        return {}
+    requests = _topic_requests(store, topic, t)
+    if _finalize_plain_topic(store, topic, t, requests,
+                             force=force, collect=collect):
+        return {}
+    marker = _marker_path(store, topic)
+    key = _marker_key(t)
+    previous = _read_marker(marker)
+    prior_by_rid = _prior_delivery_index(previous, topic)
+    if not requests and previous.get("key") == key and previous.get("id") and not force:
+        row = OUTBOX.load(str(previous["id"]))
+        if row:
+            return row
+    manifest = _collect_final_manifest(store, topic, collect=collect)
+    requests = requests or [{"request_id": "", "reply_to": ""}]
+    rows = _enqueue_delivery_rows(
+        store, topic, requests, manifest, force=force, key=key,
+        previous=previous, prior_by_rid=prior_by_rid, sink=sink)
+    primary = rows[0] if rows else {}
+    _merge_delivery_marker(marker, key, requests, rows, primary)
     return primary
 
 

@@ -105,13 +105,29 @@ class SessionStore:
     def history(self, topic: str, key: str) -> list[dict]:
         return list((self.load(topic).get("sessions") or {}).get(key) or [])
 
-    def record(self, topic: str, key: str, sid: str, model: str = "",
-               note: str = "") -> None:
+    @staticmethod
+    def _write_locked(p: Path, d: dict) -> None:
+        """在已持有 `.lock` 的前提下原子替换 sessions.json。"""
         import json
         import tempfile
 
-        from agent_stack.ports import filelock as FILELOCK
         from agent_stack.ports.state import fsync_dir
+
+        fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+            fsync_dir(p.parent)
+        except Exception:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    def record(self, topic: str, key: str, sid: str, model: str = "",
+               note: str = "") -> None:
+        from agent_stack.ports import filelock as FILELOCK
 
         if not sid:
             return
@@ -128,23 +144,60 @@ class SessionStore:
                         return          # 同一个会话，不重复记
                     hist.append({"id": sid, "model": model, "note": note,
                                  "at": _now()})
-                    fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
-                    try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            json.dump(d, f, ensure_ascii=False, indent=1)
-                            f.flush()
-                            os.fsync(f.fileno())
-                        os.replace(tmp, p)
-                        fsync_dir(p.parent)
-                    except Exception:
-                        Path(tmp).unlink(missing_ok=True)
-                        raise
+                    self._write_locked(p, d)
                 finally:
                     FILELOCK.unlock(fh)
         except OSError:
             # 记不下会话 id 不该让任务失败：下一轮重开一个新会话，
             # 代价是一段记忆，不是一条活。
             _log(f"  ! 会话记录写入失败（{p}），本轮不记")
+
+    def incarnation(self, topic: str, key: str, *, fresh: bool = False) -> str:
+        """槽位当前“会话化身”的稳定本地句柄（`local-...`）。
+
+        为什么需要它：OpenAI/Anthropic 兼容的无状态 API 驱动不会返回服务端
+        session_id，`sessions.json` 里一直记不到 id → 下一轮 `get` 为空 →
+        既无法回放上下文续跑，也无法在 handoff 时确认“槽位已切到新会话”。
+
+        约定：
+        - `fresh=False`：已有化身句柄就沿用（同一任 agent 继续）；
+        - `fresh=True`（handoff 轮换 / 显式 fresh 策略）：铸一个新句柄，
+          旧句柄连同它的历史仍留在 `sessions` / 转录 / session_items 里。
+        """
+        import uuid
+
+        from agent_stack.ports import filelock as FILELOCK
+
+        p = self._path(topic)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            lock = p.with_suffix(p.suffix + ".lock")
+            with open(lock, "a+") as fh:
+                FILELOCK.lock(fh)
+                try:
+                    d = self.load(topic)
+                    incs = d.get("incarnations")
+                    if not isinstance(incs, dict):
+                        incs = {}
+                    cur = str(incs.get(key) or "")
+                    if not fresh and cur:
+                        return cur
+                    handle = f"local-{uuid.uuid4().hex[:20]}"
+                    incs[key] = handle
+                    d["incarnations"] = incs
+                    self._write_locked(p, d)
+                    return handle
+                finally:
+                    FILELOCK.unlock(fh)
+        except OSError as exc:
+            # 与 record 同一条纪律：存储故障不砸会话，本轮退化为一次性本地句柄。
+            _log(f"  ! 会话化身写入失败（{p}）：{exc}")
+            return f"local-{uuid.uuid4().hex[:20]}"
+
+
+def is_local_handle(sid: str) -> bool:
+    """是否为系统自铸的本地化身句柄（不是远端运行时的 session_id）。"""
+    return str(sid or "").startswith("local-")
 
 
 def as_session_store(obj: Any = None) -> SessionStore:

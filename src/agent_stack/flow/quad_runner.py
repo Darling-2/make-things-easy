@@ -2348,7 +2348,18 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     sid = "" if fresh else store.get(*session)
     if not fresh and sid:
         from agent_stack.agents import context as CTX
-        budget = CTX.tracker().budget(sid)
+        import inspect as _ins
+        _budget_fn = CTX.tracker().budget
+        try:
+            _bp = _ins.signature(_budget_fn).parameters
+        except (TypeError, ValueError):
+            _bp = {}
+        if "topic" in _bp or any(v.kind == _ins.Parameter.VAR_KEYWORD
+                                 for v in _bp.values()):
+            budget = _budget_fn(sid, topic=ctx.topic,
+                                meter_root=ctx.topics.root)
+        else:
+            budget = _budget_fn(sid)
         if budget.should_handoff:
             result = _handoff_session(ctx, u, role, cwd, model,
                                       task, toolsets, budget)

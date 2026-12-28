@@ -3904,22 +3904,8 @@ def gateway_states(env: dict | None = None,
     }
 
 
-def _warnings(switches: list[dict], configs: list[dict],
-              deps: list[dict], a2a: dict | None = None,
-              triggers: dict | None = None,
-              ledgers: dict | None = None,
-              session: dict | None = None,
-              gateway: dict | None = None) -> list[dict]:
-    """开关与配置/依赖错配：开了没配、配了没装、半开。"""
-    sw = {s["name"]: s for s in switches}
-    cfg = {c["name"]: c for c in configs}
-    dep = {d["name"]: d for d in deps}
-    out = []
-
-    def warn(code: str, message: str, remedy: str) -> None:
-        out.append({"code": code, "level": "warn",
-                    "message": message, "remedy": remedy})
-
+def _warnings_switches(sw: dict, cfg: dict, dep: dict, warn) -> None:
+    """开关与依赖错配告警。"""
     if sw["guardrails"]["effective"] == "off":
         warn("guardrails_off", "guardrails 全关（output 密钥护栏不在岗）",
              "确认是有意关闭；恢复删 AGENT_STACK_GUARDRAILS 或设 output,input")
@@ -3993,6 +3979,10 @@ def _warnings(switches: list[dict], configs: list[dict],
         warn("agent_card_partial",
              "agent-card 只配了 DESCRIPTION/URL 之一，well-known 路由回 503",
              "两个都配或都撤")
+
+
+def _warnings_a2a(sw: dict, a2a: dict, out: list, warn) -> None:
+    """A2A 声明与委派/推送账本告警。"""
     if a2a:
         rows = a2a["delegates"].get("delegates") or []
         for row in rows:
@@ -4035,6 +4025,11 @@ def _warnings(switches: list[dict], configs: list[dict],
                  "push hints 开但账本不存在（从未收到回调或路径不对），"
                  "互斥提示永不命中",
                  "确认 gateway push 回调真在收，或关 hints")
+
+
+def _warnings_triggers_ledgers(triggers: dict | None, ledgers: dict | None,
+                               out: list, warn) -> None:
+    """触发源与各账本可读性/坏账/拒绝趋势告警。"""
     if triggers:
         for row in triggers.get("sources") or []:
             for issue in row["issues"]:
@@ -4115,6 +4110,29 @@ def _warnings(switches: list[dict], configs: list[dict],
                         "level": issue["level"],
                         "message": issue["message"],
                         "remedy": issue["remedy"]})
+
+
+def _warnings(switches: list[dict], configs: list[dict],
+              deps: list[dict], a2a: dict | None = None,
+              triggers: dict | None = None,
+              ledgers: dict | None = None,
+              session: dict | None = None,
+              gateway: dict | None = None) -> list[dict]:
+    """开关与配置/依赖错配：开了没配、配了没装、半开。"""
+    sw = {s["name"]: s for s in switches}
+    cfg = {c["name"]: c for c in configs}
+    dep = {d["name"]: d for d in deps}
+    out = []
+
+    def warn(code: str, message: str, remedy: str) -> None:
+        out.append({"code": code, "level": "warn",
+                    "message": message, "remedy": remedy})
+
+    _warnings_switches(sw, cfg, dep, warn)
+    if a2a:
+        _warnings_a2a(sw, a2a, out, warn)
+    if triggers or ledgers:
+        _warnings_triggers_ledgers(triggers, ledgers, out, warn)
     if session:
         for issue in session.get("issues") or []:
             if issue["level"] in ("warn", "error"):
@@ -4139,7 +4157,6 @@ def _warnings(switches: list[dict], configs: list[dict],
                         "message": f"{c['name']} 配置校验失败：{c['error']}",
                         "remedy": f"修 {c['path']}（loader 当场报错口径）"})
     return out
-
 
 # 九面耗时剖面的面名/中文名与慢面 remedy（第五十二批）：面名与
 # snapshot 键同名，定位时对得上；remedy 只指本面最常见的慢因，

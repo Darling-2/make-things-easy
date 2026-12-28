@@ -1094,31 +1094,106 @@ def runtime(store: TopicStore | None = None) -> dict:
 
 
 # ── 项目树 ──────────────────────────────────────────────────
-def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
-    """一个项目的真实拓扑树：只画这个项目账本里真的走过的分支。
+def _tree_rev_sub(rv) -> str:
+    if not rv:
+        return "未发生"
+    return f"{rv.get('count') or 0} 次 · {rv.get('last_outcome') or '?'}"
 
-    阶段轨（PIPELINE）是参考；这棵树按 `rounds`、事件和 `workstreams.json`
-    生长：人提交的项目没有 discovering 就不画探索；没有工作流就只有根和
-    受理；异常态单独挂在最后。节点带 `session_keys`，边带 `session_keys`
-    与 `gate`，前端点节点/边时据此取会话与审查事件。
-    """
-    from agent_stack.flow import intervention as IV
-    from agent_stack.flow import plan_check
 
-    store = store or TopicStore()
-    t = store.load(name)
-    wss = store.load_workstreams(name)
-    sess = sessions(store, name)
-    evs = events(store, name, limit=800)
-    ivs = IV.summary(store, name)
-    try:
-        graph = topic_graph(store, name)
-    except Exception:  # noqa: swallow（图数据坏了：树仍可用工作流与事件重建）
-        graph = {}
-    rounds = dict(t.rounds or {})
-    reviews = {str(r.get("gate") or ""): r for r in (graph.get("reviews") or [])}
-    # 按 target 拆开的审查史：execute.review 带 target=<工作流 id>，gate 级
-    # 合并值分不清是哪个部分被判的（图上每个检查者徽标要各自的次数与结局）。
+def _tree_rev_state(rv) -> str:
+    out = str((rv or {}).get("last_outcome") or "")
+    if out in ("pass", "accept"):
+        return "done"
+    if out in ("infra", "error"):
+        return "warn"
+    if out in ("stalled", "blocked", "exhausted"):
+        return "bad"
+    return "current"
+
+
+class _ProjectTreeView:
+    """project_tree 的只读视图助手：把节点/键/审查状态的闭包逻辑挪出主函数。"""
+
+    def __init__(self, sess, reviews, t, seen, wss, *, exception, stop_phase):
+        self.sess = sess
+        self.reviews = reviews
+        self.t = t
+        self.seen = seen
+        self.wss = wss
+        self.exception = exception
+        self.stop_phase = stop_phase
+
+    def ph_state(self, p: str) -> str:
+        if self.exception and p == self.stop_phase:
+            return self.t.phase
+        if self.t.phase == "closed":
+            return "closed" if p == "closed" else (
+                "done" if p in self.seen else "pending")
+        if p == self.t.phase:
+            return "current"
+        return "done" if p in self.seen else "pending"
+
+    def keys(self, scope=None, target=None, role=None) -> list[str]:
+        out = []
+        for s in self.sess:
+            if scope is not None and s.get("scope") != scope:
+                continue
+            if target is not None and s.get("target") != target:
+                continue
+            if role is not None and s.get("role") != role:
+                continue
+            out.append(str(s.get("key") or ""))
+        return [x for x in out if x]
+
+    @staticmethod
+    def node(nid, kind, title, sub, state, **kw) -> dict:
+        d = {"id": nid, "kind": kind, "title": title, "sub": sub,
+             "state": state, "children": [], "session_keys": [],
+             "event_prefixes": []}
+        d.update(kw)
+        return d
+
+    def review_node(self, nid, gate, title):
+        rv = self.reviews.get(gate)
+        if not rv:
+            return None
+        return self.node(nid, "review", title, _tree_rev_sub(rv),
+                         _tree_rev_state(rv), gate=gate,
+                         event_prefixes=[gate + "."],
+                         session_keys=(self.keys(scope="final")
+                                       if gate == "final" else []))
+
+    def agent(self, nid, role, title, sub, state, **kw):
+        return self.node(nid, "agent", title, sub, state, role=role, **kw)
+
+    def model_of(self, ks) -> str:
+        for s in self.sess:
+            if s.get("key") in ks:
+                m = (s.get("current") or {}).get("model")
+                if m:
+                    return str(m)
+        return ""
+
+    def ws_groups(self):
+        try:
+            from agent_stack.flow import plan_check
+            waves = plan_check.schedule(
+                [w.to_dict() for w in self.wss])
+            wave_of = {w["id"]: i for i, wave in enumerate(waves) for w in wave}
+            out: dict[int, list] = {}
+            for w in self.wss:
+                out.setdefault(wave_of.get(w.id, 0), []).append(w)
+            return out
+        except Exception:  # noqa: swallow（分波失败退回单波：少一层排序，不改账本）
+            return {0: list(self.wss)}
+
+
+def _pt_edge(src, dst, kind, label, **kw) -> dict:
+    return {"id": f"{kind}:{src}:{dst}", "src": src, "dst": dst,
+            "kind": kind, "label": label, **kw}
+
+
+def _pt_seen_and_reviews(evs, rounds, t):
     rev_by_target: dict[str, dict] = {}
     for e in evs:
         ev = str(e.get("event") or "")
@@ -1159,274 +1234,205 @@ def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
     if t.paused_at_phase:
         seen.add(t.paused_at_phase)
     seen.add("received")
+    return rev_by_target, seen
 
-    stop_phase = t.paused_at_phase or t.failed_at_phase or ""
-    exception = t.phase in ("paused", "failed", "quarantined")
-    def ph_state(p: str) -> str:
-        if exception and p == stop_phase:
-            return t.phase
-        if t.phase == "closed":
-            return "closed" if p == "closed" else ("done" if p in seen else "pending")
-        if p == t.phase:
-            return "current"
-        return "done" if p in seen else "pending"
 
-    def keys(scope=None, target=None, role=None) -> list[str]:
-        out = []
-        for s in sess:
-            if scope is not None and s.get("scope") != scope:
-                continue
-            if target is not None and s.get("target") != target:
-                continue
-            if role is not None and s.get("role") != role:
-                continue
-            out.append(str(s.get("key") or ""))
-        return [x for x in out if x]
+def _pt_manager_node(view):
+    if view.t.tag.origin != "manager":
+        return None
+    return view.agent("agent:manager", "manager", "manager",
+                      "自主线提议 · 无项目内会话槽", "done",
+                      scope="topic", session_keys=[],
+                      event_prefixes=["autonomy.", "topic."], via="自主发起")
 
-    def rev_sub(rv) -> str:
-        if not rv:
-            return "未发生"
-        return f"{rv.get('count') or 0} 次 · {rv.get('last_outcome') or '?'}"
 
-    def rev_state(rv) -> str:
-        out = str((rv or {}).get("last_outcome") or "")
-        if out in ("pass", "accept"):
-            return "done"
-        if out in ("infra", "error"):
-            return "warn"
-        if out in ("stalled", "blocked", "exhausted"):
-            return "bad"
-        return "current"
+def _pt_discovery_node(view, reviews):
+    if "discovering" not in view.seen:
+        return None
+    eks = [s["key"] for s in view.sess
+           if s.get("role") == "explorer" and s.get("scope") != "workstream"]
+    discovery = view.agent(
+        "agent:explorer:discover", "explorer", "explorer · 发现",
+        (f"{view.model_of(eks)} · 发现" if eks else "无独立会话槽 · 发现"),
+        view.ph_state("discovering"), scope="topic", session_keys=eks,
+        event_prefixes=["discovery."], via="自主发现")
+    rv = reviews.get("discovery")
+    discovery["children"].append(view.agent(
+        "agent:checker:discover", "checker", "checker · 发现",
+        (_tree_rev_sub(rv) if rv else "发现已落库 · 判位未记录") + " · 薄调用",
+        _tree_rev_state(rv) if rv else "done",
+        gate="discovery", event_prefixes=["discovery."], session_keys=[],
+        scope="topic", via="提交审查"))
+    return discovery
 
-    def N(nid, kind, title, sub, state, **kw) -> dict:
-        d = {"id": nid, "kind": kind, "title": title, "sub": sub,
-             "state": state, "children": [], "session_keys": [],
-             "event_prefixes": []}
-        d.update(kw)
-        return d
 
-    def review_node(nid, gate, title):
-        rv = reviews.get(gate)
-        if not rv:
-            return None
-        return N(nid, "review", title, rev_sub(rv), rev_state(rv),
-                 gate=gate, event_prefixes=[gate + "."],
-                 session_keys=(keys(scope="final") if gate == "final" else []))
+def _pt_workstream_node(view, w, rev_by_target):
+    sk = view.keys(scope="workstream", target=w.id)
+    wnode = view.agent(
+        f"agent:ws:{w.id}", w.agent, f"{w.id} · {w.agent}",
+        f"{WS_LABEL.get(w.state, w.state)} · {w.rounds or 0} 轮",
+        w.state, scope="workstream", target=w.id,
+        phase="running", session_keys=sk,
+        event_prefixes=["execute.", "workstream."],
+        part=w.part, write_set=list(w.write_set or []),
+        read_set=list(w.read_set or []),
+        depends_on=list(w.depends_on or []),
+        verify_commands=list(w.verify_commands or [])[:8],
+        evidence=(w.evidence or "")[:400],
+        model=w.model or "", worktree=w.worktree or "",
+        last_defects=list(w.last_defects or [])[:6],
+        # 递归三角单元（B0b 字段；explorer/active 是默认值，
+        # 前端只对偏离值渲染徽章——零行为期视觉不变）。
+        role_phase=w.role_phase or "",
+        ws_control=w.control_state or "",
+        ws_terminal=w.terminal_outcome or "",
+        unit_id=w.unit_id or "",
+        contract_pins=dict(w.contract_pins or {}),
+        rework_round=int(w.rework_round or 0),
+        supplement_rounds=int(w.supplement_rounds or 0),
+        digest_ref=bool(w.digest_ref),
+        dispatch_id=w.dispatch_id or "",
+        via="派发")
+    ck_state = ("done" if w.state == "succeeded"
+                else "bad" if w.state in ("blocked", "cancelled")
+                else "warn" if w.state == "stalled"
+                else "current" if w.state in INFLIGHT_WS
+                else "pending")
+    ck_keys = view.keys(scope="workstream", target=w.id, role="checker")
+    # 这条工作流自己的审查史（execute.review target=<id>）：判过
+    # 几次、最近结局——sub 用真实判次，不再用"薄调用"猜。
+    wrv = rev_by_target.get(w.id)
+    ck_sub = ((f"{wrv['count']} 次 · {wrv['last_outcome']}" if wrv
+               else ("执行判位" if ck_keys else "薄调用"))
+              + f" · {w.rounds or 0} 轮")
+    wnode["children"].append(view.agent(
+        f"agent:checker:{w.id}", "checker", f"checker · {w.id}",
+        ck_sub, ck_state,
+        gate="execute", target=w.id,
+        event_prefixes=["execute."],
+        session_keys=ck_keys,
+        scope="workstream", via="提交审查"))
+    return wnode
 
-    # 项目树只长 agent 节点：每个角色/每个工作流实例一个节点。
-    # 阶段不画成节点（阶段轨只做参考）；边是派发、提交审查、返工、依赖、汇总。
-    branches = []
-    groups: dict[int, list] = {}
 
-    def A(nid, role, title, sub, state, **kw):
-        return N(nid, "agent", title, sub, state, role=role, **kw)
+def _pt_planner_node(view, groups, reviews, rev_by_target):
+    t = view.t
+    if not ("planning" in view.seen or "dispatched" in view.seen or view.wss):
+        return None
+    pks = view.keys(scope="plan")
+    planner = view.agent(
+        "agent:planner", "planner", "planner",
+        f"{view.model_of(pks) or '会话槽已轮转'} · 规划 {int(t.rounds.get('planning', 0) or 0)} 轮",
+        view.ph_state("planning"), scope="plan", session_keys=pks,
+        event_prefixes=["plan."], via="派发")
+    rv = reviews.get("plan")
+    planner["children"].append(view.agent(
+        "agent:checker:plan", "checker", "checker · 规划",
+        (_tree_rev_sub(rv) if rv else "规划已落库 · 判位未记录") + " · 薄调用",
+        _tree_rev_state(rv) if rv else "done",
+        gate="plan", event_prefixes=["plan."], session_keys=[],
+        scope="plan", via="提交审查"))
+    for wi in sorted(groups):
+        for w in groups[wi]:
+            planner["children"].append(
+                _pt_workstream_node(view, w, rev_by_target))
+    return planner
 
-    def model_of(ks):
-        for s in sess:
-            if s.get("key") in ks:
-                m = (s.get("current") or {}).get("model")
-                if m:
-                    return str(m)
-        return ""
 
-    def ws_groups():
-        try:
-            waves = plan_check.schedule([w.to_dict() for w in wss])
-            wave_of = {w["id"]: i for i, wave in enumerate(waves) for w in wave}
-            out: dict[int, list] = {}
-            for w in wss:
-                out.setdefault(wave_of.get(w.id, 0), []).append(w)
-            return out
-        except Exception:  # noqa: swallow（分波失败退回单波：少一层排序，不改账本）
-            return {0: list(wss)}
+def _pt_assembly_node(view, reviews):
+    t = view.t
+    if not ("assembling" in view.seen or "merging" in view.seen
+            or "final_review" in view.seen):
+        return None
+    aks = view.keys(scope="assembly")
+    asm_state = ("current" if t.phase in ("assembling", "merging")
+                 else view.ph_state("assembling"))
+    asm = view.agent(
+        "agent:assembler", "assembler", "assembler",
+        f"{view.model_of(aks) or '会话槽已轮转'} · 汇总 {int(t.rounds.get('assembling', 0) or 0)} 轮",
+        asm_state, scope="assembly", session_keys=aks,
+        event_prefixes=["assembly."], via="收口")
+    rv = reviews.get("assembly")
+    asm["children"].append(view.agent(
+        "agent:checker:assembly", "checker", "checker · 汇总",
+        (_tree_rev_sub(rv) if rv else "汇总已落库 · 判位未记录") + " · 薄调用",
+        _tree_rev_state(rv) if rv else "done",
+        gate="assembly", event_prefixes=["assembly."], session_keys=[],
+        scope="assembly", via="提交审查"))
+    if "final_review" in view.seen or reviews.get("final") or view.keys(scope="final"):
+        fks = view.keys(scope="final")
+        frv = reviews.get("final")
+        fstate = ("done" if t.phase == "closed"
+                  else "current" if t.phase == "final_review"
+                  else _tree_rev_state(frv) if frv else "done")
+        asm["children"].append(view.agent(
+            "agent:checker:final", "checker", "checker · 终审",
+            f"{view.model_of(fks) or '无独立会话槽'} · " + (_tree_rev_sub(frv) if frv else "终审已落库"),
+            fstate, gate="final", scope="final", session_keys=fks,
+            event_prefixes=["final."], via="提交终审"))
+    return asm
 
-    groups = ws_groups() if wss else {}
 
-    # manager 只在 manager 来源时画；autonomous 来源从 explorer 开始。
-    manager = None
-    if t.tag.origin == "manager":
-        manager = A("agent:manager", "manager", "manager",
-                    "自主线提议 · 无项目内会话槽", "done",
-                    scope="topic", session_keys=[],
-                    event_prefixes=["autonomy.", "topic."], via="自主发起")
-        branches.append(manager)
-
-    discovery = None
-    if "discovering" in seen:
-        eks = [s["key"] for s in sess
-               if s.get("role") == "explorer" and s.get("scope") != "workstream"]
-        discovery = A("agent:explorer:discover", "explorer", "explorer · 发现",
-                      (f"{model_of(eks)} · 发现" if eks else "无独立会话槽 · 发现"),
-                      ph_state("discovering"), scope="topic", session_keys=eks,
-                      event_prefixes=["discovery."], via="自主发现")
-        rv = reviews.get("discovery")
-        discovery["children"].append(A(
-            "agent:checker:discover", "checker", "checker · 发现",
-            (rev_sub(rv) if rv else "发现已落库 · 判位未记录") + " · 薄调用",
-            rev_state(rv) if rv else "done",
-            gate="discovery", event_prefixes=["discovery."], session_keys=[],
-            scope="topic", via="提交审查"))
-        branches.append(discovery)
-
-    planner = None
-    if "planning" in seen or "dispatched" in seen or wss:
-        pks = keys(scope="plan")
-        planner = A("agent:planner", "planner", "planner",
-                    f"{model_of(pks) or '会话槽已轮转'} · 规划 {int(rounds.get('planning', 0) or 0)} 轮",
-                    ph_state("planning"), scope="plan", session_keys=pks,
-                    event_prefixes=["plan."], via="派发")
-        rv = reviews.get("plan")
-        planner["children"].append(A(
-            "agent:checker:plan", "checker", "checker · 规划",
-            (rev_sub(rv) if rv else "规划已落库 · 判位未记录") + " · 薄调用",
-            rev_state(rv) if rv else "done",
-            gate="plan", event_prefixes=["plan."], session_keys=[],
-            scope="plan", via="提交审查"))
-        for wi in sorted(groups):
-            for w in groups[wi]:
-                sk = keys(scope="workstream", target=w.id)
-                wnode = A(f"agent:ws:{w.id}", w.agent, f"{w.id} · {w.agent}",
-                          f"{WS_LABEL.get(w.state, w.state)} · {w.rounds or 0} 轮",
-                          w.state, scope="workstream", target=w.id,
-                          phase="running", session_keys=sk,
-                          event_prefixes=["execute.", "workstream."],
-                          part=w.part, write_set=list(w.write_set or []),
-                          read_set=list(w.read_set or []),
-                          depends_on=list(w.depends_on or []),
-                          verify_commands=list(w.verify_commands or [])[:8],
-                          evidence=(w.evidence or "")[:400],
-                          model=w.model or "", worktree=w.worktree or "",
-                          last_defects=list(w.last_defects or [])[:6],
-                          # 递归三角单元（B0b 字段；explorer/active 是默认值，
-                          # 前端只对偏离值渲染徽章——零行为期视觉不变）。
-                          role_phase=w.role_phase or "",
-                          ws_control=w.control_state or "",
-                          ws_terminal=w.terminal_outcome or "",
-                          unit_id=w.unit_id or "",
-                          contract_pins=dict(w.contract_pins or {}),
-                          rework_round=int(w.rework_round or 0),
-                          supplement_rounds=int(w.supplement_rounds or 0),
-                          digest_ref=bool(w.digest_ref),
-                          dispatch_id=w.dispatch_id or "",
-                          via="派发")
-                ck_state = ("done" if w.state == "succeeded"
-                            else "bad" if w.state in ("blocked", "cancelled")
-                            else "warn" if w.state == "stalled"
-                            else "current" if w.state in INFLIGHT_WS
-                            else "pending")
-                ck_keys = keys(scope="workstream", target=w.id, role="checker")
-                # 这条工作流自己的审查史（execute.review target=<id>）：判过
-                # 几次、最近结局——sub 用真实判次，不再用"薄调用"猜。
-                wrv = rev_by_target.get(w.id)
-                ck_sub = ((f"{wrv['count']} 次 · {wrv['last_outcome']}" if wrv
-                           else ("执行判位" if ck_keys else "薄调用"))
-                          + f" · {w.rounds or 0} 轮")
-                wnode["children"].append(A(
-                    f"agent:checker:{w.id}", "checker", f"checker · {w.id}",
-                    ck_sub, ck_state,
-                    gate="execute", target=w.id,
-                    event_prefixes=["execute."],
-                    session_keys=ck_keys,
-                    scope="workstream", via="提交审查"))
-                planner["children"].append(wnode)
-        branches.append(planner)
-
-    asm = None
-    if "assembling" in seen or "merging" in seen or "final_review" in seen:
-        aks = keys(scope="assembly")
-        asm_state = "current" if t.phase in ("assembling", "merging") else ph_state("assembling")
-        asm = A("agent:assembler", "assembler", "assembler",
-                f"{model_of(aks) or '会话槽已轮转'} · 汇总 {int(rounds.get('assembling', 0) or 0)} 轮",
-                asm_state, scope="assembly", session_keys=aks,
-                event_prefixes=["assembly."], via="收口")
-        rv = reviews.get("assembly")
-        asm["children"].append(A(
-            "agent:checker:assembly", "checker", "checker · 汇总",
-            (rev_sub(rv) if rv else "汇总已落库 · 判位未记录") + " · 薄调用",
-            rev_state(rv) if rv else "done",
-            gate="assembly", event_prefixes=["assembly."], session_keys=[],
-            scope="assembly", via="提交审查"))
-        if "final_review" in seen or reviews.get("final") or keys(scope="final"):
-            fks = keys(scope="final")
-            frv = reviews.get("final")
-            fstate = ("done" if t.phase == "closed"
-                      else "current" if t.phase == "final_review"
-                      else rev_state(frv) if frv else "done")
-            asm["children"].append(A(
-                "agent:checker:final", "checker", "checker · 终审",
-                f"{model_of(fks) or '无独立会话槽'} · " + (rev_sub(frv) if frv else "终审已落库"),
-                fstate, gate="final", scope="final", session_keys=fks,
-                event_prefixes=["final."], via="提交终审"))
-        branches.append(asm)
-
-    if not branches:
-        branches.append(N("agent:none", "empty", "无 agent 记录",
-                          "这条项目没有 agent 会话/工作流", "pending", via=""))
-
-    root_state = ("closed" if t.phase == "closed"
-                  else t.phase if (exception or t.phase == "legacy") else "current")
-    root = N("root", "topic", name,
-             f"{PHASE_LABEL.get(t.phase, t.phase)} · P{t.priority} · {t.tag.origin}",
-             root_state, phase=t.phase, goal=t.goal, priority=t.priority,
-             origin=t.tag.origin, scope="topic", event_prefixes=["topic."],
-             session_keys=keys(scope="topic"), children=branches,
-             # 递归三角单元字段：抽屉详情直接读节点字段；默认值前端不渲染。
-             unit_id=t.unit_id, depth=int(t.depth or 0),
-             unit_kind=t.unit_kind, child_topics=list(t.children or []),
-             control_state=t.control_state,
-             terminal_outcome=t.terminal_outcome,
-             escalation_round=int(t.escalation_round or 0),
-             repair_round=int(t.repair_round or 0),
-             skeleton_version=int(t.skeleton_version or 0),
-             budget_state=t.budget_state, budget=dict(t.budget or {}),
-             degraded=list(t.degraded or []),
-             roster_count=len(t.roster or []),
-             suspend_ts=float(t.suspend_ts or 0))
-
+def _pt_edges_top(view, reviews, manager, discovery, planner):
     edges = []
-    def E(src, dst, kind, label, **kw):
-        edges.append({"id": f"{kind}:{src}:{dst}", "src": src, "dst": dst,
-                      "kind": kind, "label": label, **kw})
-
     if manager and discovery:
-        E("agent:manager", "agent:explorer:discover", "flow", "提议")
+        edges.append(_pt_edge("agent:manager", "agent:explorer:discover", "flow", "提议"))
     elif manager and planner:
-        E("agent:manager", "agent:planner", "flow", "立项")
+        edges.append(_pt_edge("agent:manager", "agent:planner", "flow", "立项"))
     if discovery and planner:
-        E("agent:checker:discover", "agent:planner", "flow", "通过")
-
+        edges.append(_pt_edge("agent:checker:discover", "agent:planner", "flow", "通过"))
     if planner:
         rv = reviews.get("plan")
         if rv and (int(rv.get("count") or 0) > 1
                    or str(rv.get("last_outcome") or "") not in ("pass", "accept")):
-            E("agent:checker:plan", "agent:planner", "rework", "返工",
-              gate="plan", event_prefixes=["plan."], session_keys=keys(scope="plan"))
+            edges.append(_pt_edge(
+                "agent:checker:plan", "agent:planner", "rework", "返工",
+                gate="plan", event_prefixes=["plan."],
+                session_keys=view.keys(scope="plan")))
+    return edges
 
+
+def _pt_edges_workstreams(view, wss, asm):
+    edges = []
     for w in wss:
-        sk = keys(scope="workstream", target=w.id)
+        sk = view.keys(scope="workstream", target=w.id)
         for dep in (w.depends_on or []):
             if any(x.id == dep for x in wss):
-                E(f"agent:ws:{dep}", f"agent:ws:{w.id}", "dependency", "依赖",
-                  session_keys=keys(scope="workstream", target=dep) + sk)
+                edges.append(_pt_edge(
+                    f"agent:ws:{dep}", f"agent:ws:{w.id}", "dependency", "依赖",
+                    session_keys=view.keys(scope="workstream", target=dep) + sk))
         if asm:
-            E(f"agent:ws:{w.id}", "agent:assembler", "flow", "汇总",
-              session_keys=sk + keys(scope="assembly"))
+            edges.append(_pt_edge(
+                f"agent:ws:{w.id}", "agent:assembler", "flow", "汇总",
+                session_keys=sk + view.keys(scope="assembly")))
         if int(w.rounds or 0) > 1 or (w.last_defects or []):
-            E(f"agent:checker:{w.id}", f"agent:ws:{w.id}", "rework", "返工",
-              gate="execute", event_prefixes=["execute."], session_keys=sk)
+            edges.append(_pt_edge(
+                f"agent:checker:{w.id}", f"agent:ws:{w.id}", "rework", "返工",
+                gate="execute", event_prefixes=["execute."], session_keys=sk))
+    return edges
 
-    if asm:
-        rv = reviews.get("assembly")
-        if rv and (int(rv.get("count") or 0) > 1
-                   or str(rv.get("last_outcome") or "") not in ("pass", "accept")):
-            E("agent:checker:assembly", "agent:assembler", "rework", "返工",
-              gate="assembly", event_prefixes=["assembly."],
-              session_keys=keys(scope="assembly"))
-        if (reviews.get("final") or keys(scope="final")) and t.phase != "closed":
-            E("agent:checker:final", "agent:assembler", "rework", "打回",
-              gate="final", event_prefixes=["final.", "assembly."],
-              session_keys=keys(scope="final") + keys(scope="assembly"))
 
+def _pt_edges_assembly(view, reviews, asm):
+    if not asm:
+        return []
+    edges = []
+    rv = reviews.get("assembly")
+    if rv and (int(rv.get("count") or 0) > 1
+               or str(rv.get("last_outcome") or "") not in ("pass", "accept")):
+        edges.append(_pt_edge(
+            "agent:checker:assembly", "agent:assembler", "rework", "返工",
+            gate="assembly", event_prefixes=["assembly."],
+            session_keys=view.keys(scope="assembly")))
+    if (reviews.get("final") or view.keys(scope="final")) and view.t.phase != "closed":
+        edges.append(_pt_edge(
+            "agent:checker:final", "agent:assembler", "rework", "打回",
+            gate="final", event_prefixes=["final.", "assembly."],
+            session_keys=view.keys(scope="final") + view.keys(scope="assembly")))
+    return edges
+
+
+def _pt_reference(view, evs):
+    t, rounds = view.t, dict(view.t.rounds or {})
     # 参考轨（2026-11-18）：容器主题（unit_runner 接管）走递归流水线，
     # 经典主线对它几乎全"未走"——照画就是误导。容器主题的相位轨迹来自
     # unit.phase 事件（CAS 推进的唯一审计源），按首次到达顺序铺开；
@@ -1448,75 +1454,145 @@ def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
             seq.append(t.phase)
         if t.phase == "closed" and "closed" not in seq:
             seq.append("closed")
-        ref = [{"phase": p, "label": PHASE_LABEL.get(p, p),
-                "rounds": int(container_counts.get(p, 0) or 0),
-                "seen": True, "current": p == t.phase,
-                "stopped": p == stop_phase}
-               for p in seq if p]
-    else:
-        ref = [{"phase": p, "label": PHASE_LABEL.get(p, p),
-                "rounds": int(rounds.get(p, 0) or 0),
-                "seen": p in seen, "current": p == t.phase,
-                "stopped": p == stop_phase}
-               for p in PIPELINE]
+        return [{"phase": p, "label": PHASE_LABEL.get(p, p),
+                 "rounds": int(container_counts.get(p, 0) or 0),
+                 "seen": True, "current": p == t.phase,
+                 "stopped": p == view.stop_phase}
+                for p in seq if p]
+    return [{"phase": p, "label": PHASE_LABEL.get(p, p),
+             "rounds": int(rounds.get(p, 0) or 0),
+             "seen": p in view.seen, "current": p == t.phase,
+             "stopped": p == view.stop_phase}
+            for p in PIPELINE]
+
+
+def _pt_topic_payload(view, rounds):
+    t = view.t
+    return {
+        "name": t.name, "goal": t.goal, "phase": t.phase,
+        "priority": t.priority, "origin": t.tag.origin,
+        # 队列控制（提前/复原）要的字段：主题详情收口到项目树后，队列
+        # 控制落在这里（renderProjectHead），不再依赖旧主题表页。
+        "queue_boost": t.queue_boost,
+        "created_at": t.created_at, "updated_at": t.updated_at,
+        "closed_reason": t.closed_reason,
+        "failed_at_phase": t.failed_at_phase,
+        "paused_by": t.paused_by, "paused_at_phase": t.paused_at_phase,
+        "quarantine_reason": t.quarantine_reason,
+        **_auto_retry_fields(t),
+        "rounds": rounds,
+        # 递归三角单元字段（B0b 起落库，B2 起才有非默认值）。默认值语义
+        # = "本项目无单元行为"，前端对默认值一律不渲染——今天视觉零
+        # 变化，递归引擎接线后控制台自动点亮，不用再改前端。
+        "unit_id": t.unit_id, "depth": int(t.depth or 0),
+        "unit_kind": t.unit_kind, "children": list(t.children or []),
+        "control_state": t.control_state,
+        "terminal_outcome": t.terminal_outcome,
+        "planner_phase": t.planner_phase,
+        "escalation_round": int(t.escalation_round or 0),
+        "repair_round": int(t.repair_round or 0),
+        "skeleton_version": int(t.skeleton_version or 0),
+        "budget_state": t.budget_state,
+        "budget": dict(t.budget or {}),
+        "total_units": int(t.total_units or 0),
+        "degraded": list(t.degraded or []),
+        "roster_count": len(t.roster or []),
+        # B3 budget_tick 起 suspend_ts 才有非零值：挂起起点的 72h 计时
+        # 是"整树 quarantine 倒计时"的输入——先透出，前端按需渲染。
+        "suspend_ts": float(t.suspend_ts or 0),
+    }
+
+
+def _pt_child_units(store, t):
+    # 递归子树（B2 起 children 才非空）：每个子容器给一份轻量摘要，
+    # 让项目树能把"根项目横跨多个 topic"画成一棵可点击跳转的树。
+    # 摘要只来自已提交的 store API（load/load_workstreams），不耦合
+    # unit_runner 的 WIP 视图。诚实纪律：children 声明了但账本读不到
+    # 的子容器是**异常状态**，必须以 missing 标记原样出现——静默丢弃
+    # 会把账本不一致藏进一个好看的空。
+    return [
+        {"name": str(cname), "missing": True}
+        if not store.exists(str(cname))
+        else {
+            "name": ct.name, "phase": ct.phase,
+            "depth": int(ct.depth or 0),
+            "control_state": ct.control_state,
+            "terminal_outcome": ct.terminal_outcome,
+            "unit_id": ct.unit_id,
+            "goal": str(ct.goal or "")[:100],
+            "ws": {"total": len(cw), "succeeded": sum(1 for w in cw if w.ok)},
+        }
+        for cname in (t.children or [])
+        for ct in [store.load(str(cname))]
+        for cw in [store.load_workstreams(str(cname))]
+    ]
+
+
+def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
+    """一个项目的真实拓扑树：只画这个项目账本里真的走过的分支。
+
+    阶段轨（PIPELINE）是参考；这棵树按 `rounds`、事件和 `workstreams.json`
+    生长：人提交的项目没有 discovering 就不画探索；没有工作流就只有根和
+    受理；异常态单独挂在最后。节点带 `session_keys`，边带 `session_keys`
+    与 `gate`，前端点节点/边时据此取会话与审查事件。
+    """
+    from agent_stack.flow import intervention as IV
+
+    store = store or TopicStore()
+    t = store.load(name)
+    wss = store.load_workstreams(name)
+    sess = sessions(store, name)
+    evs = events(store, name, limit=800)
+    ivs = IV.summary(store, name)
+    try:
+        graph = topic_graph(store, name)
+    except Exception:  # noqa: swallow（图数据坏了：树仍可用工作流与事件重建）
+        graph = {}
+    rounds = dict(t.rounds or {})
+    reviews = {str(r.get("gate") or ""): r for r in (graph.get("reviews") or [])}
+    rev_by_target, seen = _pt_seen_and_reviews(evs, rounds, t)
+    stop_phase = t.paused_at_phase or t.failed_at_phase or ""
+    exception = t.phase in ("paused", "failed", "quarantined")
+    view = _ProjectTreeView(sess, reviews, t, seen, wss,
+                            exception=exception, stop_phase=stop_phase)
+    groups = view.ws_groups() if wss else {}
+    manager = _pt_manager_node(view)
+    discovery = _pt_discovery_node(view, reviews)
+    planner = _pt_planner_node(view, groups, reviews, rev_by_target)
+    asm = _pt_assembly_node(view, reviews)
+    branches = [b for b in (manager, discovery, planner, asm) if b]
+    if not branches:
+        branches.append(view.node("agent:none", "empty", "无 agent 记录",
+                                  "这条项目没有 agent 会话/工作流", "pending", via=""))
+    root_state = ("closed" if t.phase == "closed"
+                  else t.phase if (exception or t.phase == "legacy") else "current")
+    root = view.node(
+        "root", "topic", name,
+        f"{PHASE_LABEL.get(t.phase, t.phase)} · P{t.priority} · {t.tag.origin}",
+        root_state, phase=t.phase, goal=t.goal, priority=t.priority,
+        origin=t.tag.origin, scope="topic", event_prefixes=["topic."],
+        session_keys=view.keys(scope="topic"), children=branches,
+        # 递归三角单元字段：抽屉详情直接读节点字段；默认值前端不渲染。
+        unit_id=t.unit_id, depth=int(t.depth or 0),
+        unit_kind=t.unit_kind, child_topics=list(t.children or []),
+        control_state=t.control_state,
+        terminal_outcome=t.terminal_outcome,
+        escalation_round=int(t.escalation_round or 0),
+        repair_round=int(t.repair_round or 0),
+        skeleton_version=int(t.skeleton_version or 0),
+        budget_state=t.budget_state, budget=dict(t.budget or {}),
+        degraded=list(t.degraded or []),
+        roster_count=len(t.roster or []),
+        suspend_ts=float(t.suspend_ts or 0))
+    edges = (_pt_edges_top(view, reviews, manager, discovery, planner)
+             + _pt_edges_workstreams(view, wss, asm)
+             + _pt_edges_assembly(view, reviews, asm))
+    ref = _pt_reference(view, evs)
     return {
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "name": name,
-        "topic": {
-            "name": t.name, "goal": t.goal, "phase": t.phase,
-            "priority": t.priority, "origin": t.tag.origin,
-            # 队列控制（提前/复原）要的字段：主题详情收口到项目树后，队列
-            # 控制落在这里（renderProjectHead），不再依赖旧主题表页。
-            "queue_boost": t.queue_boost,
-            "created_at": t.created_at, "updated_at": t.updated_at,
-            "closed_reason": t.closed_reason,
-            "failed_at_phase": t.failed_at_phase,
-            "paused_by": t.paused_by, "paused_at_phase": t.paused_at_phase,
-            "quarantine_reason": t.quarantine_reason,
-            **_auto_retry_fields(t),
-            "rounds": rounds,
-            # 递归三角单元字段（B0b 起落库，B2 起才有非默认值）。默认值语义
-            # = "本项目无单元行为"，前端对默认值一律不渲染——今天视觉零
-            # 变化，递归引擎接线后控制台自动点亮，不用再改前端。
-            "unit_id": t.unit_id, "depth": int(t.depth or 0),
-            "unit_kind": t.unit_kind, "children": list(t.children or []),
-            "control_state": t.control_state,
-            "terminal_outcome": t.terminal_outcome,
-            "planner_phase": t.planner_phase,
-            "escalation_round": int(t.escalation_round or 0),
-            "repair_round": int(t.repair_round or 0),
-            "skeleton_version": int(t.skeleton_version or 0),
-            "budget_state": t.budget_state,
-            "budget": dict(t.budget or {}),
-            "total_units": int(t.total_units or 0),
-            "degraded": list(t.degraded or []),
-            "roster_count": len(t.roster or []),
-            # B3 budget_tick 起 suspend_ts 才有非零值：挂起起点的 72h 计时
-            # 是"整树 quarantine 倒计时"的输入——先透出，前端按需渲染。
-            "suspend_ts": float(t.suspend_ts or 0),
-        },
-        # 递归子树（B2 起 children 才非空）：每个子容器给一份轻量摘要，
-        # 让项目树能把"根项目横跨多个 topic"画成一棵可点击跳转的树。
-        # 摘要只来自已提交的 store API（load/load_workstreams），不耦合
-        # unit_runner 的 WIP 视图。诚实纪律：children 声明了但账本读不到
-        # 的子容器是**异常状态**，必须以 missing 标记原样出现——静默丢弃
-        # 会把账本不一致藏进一个好看的空。
-        "child_units": [
-            {"name": str(cname), "missing": True}
-            if not store.exists(str(cname))
-            else {
-                "name": ct.name, "phase": ct.phase,
-                "depth": int(ct.depth or 0),
-                "control_state": ct.control_state,
-                "terminal_outcome": ct.terminal_outcome,
-                "unit_id": ct.unit_id,
-                "goal": str(ct.goal or "")[:100],
-                "ws": {"total": len(cw), "succeeded": sum(1 for w in cw if w.ok)},
-            }
-            for cname in (t.children or [])
-            for ct in [store.load(str(cname))]
-            for cw in [store.load_workstreams(str(cname))]
-        ],
+        "topic": _pt_topic_payload(view, rounds),
+        "child_units": _pt_child_units(store, t),
         "reference": ref,
         "actual": [p for p in PIPELINE if p in seen],
         "tree": root,

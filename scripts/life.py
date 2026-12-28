@@ -2917,15 +2917,7 @@ def target_modified(rel: str) -> bool:
         return False
 
 
-def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
-    """按风险分级落地。A 直接落，B 先检查点再落、失败自动回滚，C 拒绝。
-
-    分级的目的不是"多一道审批"，而是决定**验证强度和恢复方式**。
-    """
-    c = cfg()
-    st = load_state()
-    today = date.today().isoformat()
-
+def _integrate_cap(st: dict, today: str, c: dict):
     cap = int(c["max_integrations_per_day"] or 0)
     used = sum(1 for x in st.get("integrated", []) if x.get("date") == today)
     # cap=0 是**不限量**。原来直接写 `used >= cap`，那么把上限调成 0（本意是"关掉"）
@@ -2933,7 +2925,10 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     # 看起来像额度问题，实际是自己把自己锁死了。
     if cap and used >= cap:
         return {"applied": False, "why": f"今日已集成 {used} 次，达上限 {cap}"}
+    return None
 
+
+def _integrate_precheck(aid: str, verdict: dict, proposal: dict):
     if verdict.get("verdict") != "pass":
         # **把真实原因写出来，不要只写一个词。**
         # 实测 2026-11-02 02:54：日志是「[integrate] 未落地：审计未通过：error」，
@@ -2963,7 +2958,11 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     ok, probs = verify_artifacts(proposal, aid)
     if not ok:
         return {"applied": False, "why": f"确定性检查未通过：{probs[0][:80]}"}
+    return None
 
+
+def _integrate_manager_review(aid: str, proposal: dict, verdict: dict,
+                              risk: str):
     # 系统管理者：**落地前的全局影响审查**。
     # 审计判"产物对不对"，冻结区判"能不能自动改"，管理者判"放进整个系统
     # 会不会碰到别人的接口/topic/服务路径"——三个问题互不替代。
@@ -2982,38 +2981,10 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
                 "why": (f"管理者{_mv.get('verdict')}："
                         f"{(_rs or _ch or ['?'])[0]}"),
                 "manager": _mv}
+    return None
 
-    # 只看**这次要写的文件**有没有未提交改动，不看整仓。
-    # 整仓判脏会让任何无关文件（并行会话、遗留 stat 变化）把落地无限期堵死。
-    dests = [d for d in (rel_dest(t.get("dest") or "")
-                         for t in (proposal.get("targets") or [])) if d]
-    dirty = [d for d in dests if target_modified(d)]
-    if dirty:
-        return {"applied": False,
-                "why": f"目标文件有未提交改动，跳过：{', '.join(dirty[:3])}"}
 
-    # B 类：先建检查点（独立于 life.py，坏了也能恢复）
-    cp_id = ""
-    if risk == "guarded":
-        cp_id = make_checkpoint(f"before {aid}")
-        if cp_id:
-            print(f"            checkpoint={cp_id}")
-
-    # **改动前先取一次金丝雀快照**，作为"这次改动有没有弄坏东西"的对照。
-    #
-    # 必须在这里（apply 之前），而不是拿三天前存的基线：门控要回答的是
-    # "这次改动前后有没有差别"。拿旧基线比，等于把期间任何一次抖动都算到
-    # 这次改动头上——实测 2026-11-02 06:17：一次 pass 0.95 的改动被一条本来
-    # 就时好时坏的 `invariants` 挡住回滚，同一个文件放回去 8/8 全过。
-    pre_canary: dict = {}
-    if any(str(a).startswith(CODE_PATHS) for a in [t.get("dest") or ""
-                                                   for t in proposal.get("targets") or []]):
-        pre_canary = canary_snapshot()
-        if pre_canary:
-            _bad0 = [k for k, v in pre_canary.items() if not v]
-            print(f"            pre-canary {len(pre_canary) - len(_bad0)}/{len(pre_canary)} 通过"
-                  + (f"（改动前就不稳：{'、'.join(_bad0[:3])}）" if _bad0 else ""))
-
+def _integrate_apply_targets(aid: str, proposal: dict, cp_id: str):
     src_dir = ATTEMPTS / aid / "artifact"
     applied: list[str] = []
     unchanged: list[str] = []
@@ -3024,11 +2995,13 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
         src = src_dir / name
         if not src.is_file():
             why = rollback(cp_id, applied) if applied else "未落地任何文件"
-            return {"applied": False, "why": f"产物缺失：{name}（{why}）"}
+            return [], [], {"applied": False,
+                            "why": f"产物缺失：{name}（{why}）"}
         dst = resolve_dest(dest)
         if dst is None:
             why = rollback(cp_id, applied) if applied else "未落地任何文件"
-            return {"applied": False, "why": f"目标路径非法：{dest}（{why}）"}
+            return [], [], {"applied": False,
+                            "why": f"目标路径非法：{dest}（{why}）"}
         # 内容完全相同就不算集成。否则「什么都没改」也会被记成一次成功，
         # 集成率会虚高，而且会往 git 里塞空提交。
         try:
@@ -3042,69 +3015,27 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
         # 记归一化后的仓库相对路径：原始 dest 可能是 agent-stack/docs/X.md，
         # 拿它去做 git checkout 回滚会失败（路径不存在）。
         applied.append(rel_dest(dest) or dest)
-
     if not applied:
         if unchanged:
-            return {"applied": False,
-                    "why": f"产物与现有文件完全相同，无需落地：{', '.join(unchanged)}"}
-        return {"applied": False, "why": "没有可落地的产物"}
+            return [], unchanged, {
+                "applied": False,
+                "why": f"产物与现有文件完全相同，无需落地：{', '.join(unchanged)}"}
+        return [], unchanged, {"applied": False, "why": "没有可落地的产物"}
+    return applied, unchanged, None
 
-    # ── 外部可验证信号 1：提案自己声明的验证命令 ──────────────
-    # 这是把"验收标准"从散文变成可执行断言的落点。原来 acceptance 只是一段
-    # 文字，交给模型判断；现在要求提案给出能跑的命令，退出码 0 才算过。
-    v_ok, v_details = run_checks(proposal.get("verify_commands") or [])
-    if not v_ok:
-        why = rollback(cp_id, applied)
-        return {"applied": False, "why": f"验证命令未通过（{why}）",
-                "checks": v_details}
 
-    # ── 外部可验证信号 2：回归基线（held-out gate）────────────
-    g_ok, g_why = regression_gate(applied, pre_canary)
-    if not g_ok:
-        why = rollback(cp_id, applied)
-        return {"applied": False, "why": f"回归门控未通过：{g_why}（{why}）"}
-
-    # 落地后冒烟检查；不过就回滚
-    smoke_ok, smoke_why = post_apply_check(applied)
-    if not smoke_ok:
-        why = rollback(cp_id, applied)
-        return {"applied": False, "why": f"冒烟检查失败：{smoke_why}（{why}）"}
-
-    msg = (f"life: {proposal.get('problem', '')[:60]}\n\n"
-           f"风险={risk} 审计={verdict.get('verdict')} (conf {verdict.get('confidence')})\n"
-           f"检查点={cp_id or '无'}\n来源尝试={aid}")
-
-    # ── 产物先落独立分支，审批全过再合并进主线 ─────────────────
-    #
-    # 为什么不直接 commit 到当前分支：自主线和用户任务线该守同一套规矩——
-    # 改动在一个隔离分支上成型，确定性检查 / 验证命令 / 回归门控 / 冒烟 /
-    # 跨家族盲审全部跑完，最后才 merge 回主线。直接 commit 意味着任何一次
-    # 误判都当场污染主线，而回滚只能靠人肉 git reset，且事后看不出哪几行
-    # 是自主改的。
-    #
-    # 一次尝试一个分支（life/<attempt>）：历史可追溯、可单独 revert。
-    # merge 用 --no-ff 保留边界，自主改动在 git log 里永远是独立的一笔。
+def _integrate_git_commit(aid: str, proposal: dict, risk: str,
+                          cp_id: str, applied: list[str], msg: str):
     base = _git_out(["rev-parse", "--abbrev-ref", "HEAD"]) or "main"
     branch = f"life/{aid}"
-
     r = _gitrun(["checkout", "-q", "-b", branch], cwd=STACK)
     if r.returncode != 0:
         why = rollback(cp_id, applied)
-        return {"applied": False,
-                "why": f"建分支失败：{(r.stderr or '')[:100]}（{why}）"}
-
+        return base, branch, {"applied": False,
+                              "why": f"建分支失败：{(r.stderr or '')[:100]}（{why}）"}
     # **只暂存这一轮真正落地的文件，不要 `git add -A`。**
-    #
-    # 原来这里是 `add -A`：把整个工作区里所有未提交的改动（人正在改的、
-    # 别的 agent 在飞的、调试用的临时文件）一起卷进 `life/<aid>` 分支并
-    # merge 到主线。后果有两层：
-    #   1. 自主提交里混进别人的工作，事后分不清哪几行是自主改的——
-    #      而这段代码的注释恰恰声称"自主改动在 git log 里永远是独立的一笔"；
-    #   2. 一旦后续检查失败走 rollback，`git checkout --` 会把这些卷进来的
-    #      未提交改动**一起丢掉**。
-    # `applied` 里可能混着 `~/...` 这种仓库外的绝对目标，git 会直接报错，
-    # 所以先筛成仓库内相对路径；筛完为空（只改了仓库外文件）就用 --allow-empty
-    # 留下一个诚实的空提交，而不是把别人的改动拉进来凑数。
+    # applied 里可能混着 `~/...` 这种仓库外的绝对目标，git 会直接报错，
+    # 所以先筛成仓库内相对路径；筛完为空就用 --allow-empty 留下诚实的空提交。
     repo_paths = [str(a) for a in applied
                   if a and not str(a).startswith(("~", "/"))]
     _gitrun(["add", "-A", "--", *repo_paths], cwd=STACK)
@@ -3118,8 +3049,14 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
         _gitrun(["checkout", "-q", base], cwd=STACK)
         why = rollback(cp_id, applied)
         _gitrun(["branch", "-D", branch], cwd=STACK)
-        return {"applied": False, "why": f"git commit 失败：{(r.stderr or '')[:100]}（{why}）"}
+        return base, branch, {
+            "applied": False,
+            "why": f"git commit 失败：{(r.stderr or '')[:100]}（{why}）"}
+    return base, branch, None
 
+
+def _integrate_git_merge(aid: str, applied: list[str], cp_id: str,
+                         base: str, branch: str):
     # 回主线合并。冲突说明主线在审批期间被动过——宁可拒绝，不自动解冲突：
     # 自动解冲突等于让模型替人决定两份改动的语义，这一步不该自动化。
     _gitrun(["checkout", "-q", base], cwd=STACK)
@@ -3130,10 +3067,108 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
     if r.returncode != 0:
         _gitrun(["merge", "--abort"], cwd=STACK)
         why = rollback(cp_id, applied)
-        return {"applied": False,
-                "why": f"合并失败（主线在审批期间变动）：{(r.stderr or '')[:100]}（{why}）"}
+        return None, {"applied": False,
+                      "why": f"合并失败（主线在审批期间变动）：{(r.stderr or '')[:100]}（{why}）"}
+    return _git_out(["rev-parse", "--short", "HEAD"]), None
 
-    head = _git_out(["rev-parse", "--short", "HEAD"])
+
+def _integrate_dirty_targets(proposal: dict) -> list[str]:
+    dests = [d for d in (rel_dest(t.get("dest") or "")
+                         for t in (proposal.get("targets") or [])) if d]
+    return [d for d in dests if target_modified(d)]
+
+
+def _integrate_pre_canary(proposal: dict) -> dict:
+    pre_canary: dict = {}
+    if any(str(a).startswith(CODE_PATHS) for a in [t.get("dest") or ""
+                                                   for t in proposal.get("targets") or []]):
+        pre_canary = canary_snapshot()
+        if pre_canary:
+            _bad0 = [k for k, v in pre_canary.items() if not v]
+            print(f"            pre-canary {len(pre_canary) - len(_bad0)}/{len(pre_canary)} 通过"
+                  + (f"（改动前就不稳：{'、'.join(_bad0[:3])}）" if _bad0 else ""))
+    return pre_canary
+
+
+def _integrate_verify(applied: list[str], proposal: dict, pre_canary: dict,
+                      cp_id: str):
+    # ── 外部可验证信号 1：提案自己声明的验证命令 ──────────────
+    v_ok, v_details = run_checks(proposal.get("verify_commands") or [])
+    if not v_ok:
+        why = rollback(cp_id, applied)
+        return {"applied": False, "why": f"验证命令未通过（{why}）",
+                "checks": v_details}
+    # ── 外部可验证信号 2：回归基线（held-out gate）────────────
+    g_ok, g_why = regression_gate(applied, pre_canary)
+    if not g_ok:
+        why = rollback(cp_id, applied)
+        return {"applied": False, "why": f"回归门控未通过：{g_why}（{why}）"}
+    # 落地后冒烟检查；不过就回滚
+    smoke_ok, smoke_why = post_apply_check(applied)
+    if not smoke_ok:
+        why = rollback(cp_id, applied)
+        return {"applied": False, "why": f"冒烟检查失败：{smoke_why}（{why}）"}
+    return None
+
+
+def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
+    """按风险分级落地。A 直接落，B 先检查点再落、失败自动回滚，C 拒绝。
+
+    分级的目的不是"多一道审批"，而是决定**验证强度和恢复方式**。
+    """
+    c = cfg()
+    st = load_state()
+    today = date.today().isoformat()
+    early = _integrate_cap(st, today, c)
+    if early is not None:
+        return early
+    early = _integrate_precheck(aid, verdict, proposal)
+    if early is not None:
+        return early
+    risk = classify_risk(proposal)
+    early = _integrate_manager_review(aid, proposal, verdict, risk)
+    if early is not None:
+        return early
+
+    # 只看**这次要写的文件**有没有未提交改动，不看整仓。
+    # 整仓判脏会让任何无关文件（并行会话、遗留 stat 变化）把落地无限期堵死。
+    dirty = _integrate_dirty_targets(proposal)
+    if dirty:
+        return {"applied": False,
+                "why": f"目标文件有未提交改动，跳过：{', '.join(dirty[:3])}"}
+
+    # B 类：先建检查点（独立于 life.py，坏了也能恢复）
+    cp_id = ""
+    if risk == "guarded":
+        cp_id = make_checkpoint(f"before {aid}")
+        if cp_id:
+            print(f"            checkpoint={cp_id}")
+
+    # **改动前先取一次金丝雀快照**，作为"这次改动有没有弄坏东西"的对照。
+    # 必须在这里（apply 之前），而不是拿三天前存的基线。
+    pre_canary = _integrate_pre_canary(proposal)
+
+    applied, _unchanged, early = _integrate_apply_targets(aid, proposal, cp_id)
+    if early is not None:
+        return early
+
+    early = _integrate_verify(applied, proposal, pre_canary, cp_id)
+    if early is not None:
+        return early
+
+    msg = (f"life: {proposal.get('problem', '')[:60]}\n\n"
+           f"风险={risk} 审计={verdict.get('verdict')} (conf {verdict.get('confidence')})\n"
+           f"检查点={cp_id or '无'}\n来源尝试={aid}")
+
+    # ── 产物先落独立分支，审批全过再合并进主线 ─────────────────
+    base, branch, early = _integrate_git_commit(
+        aid, proposal, risk, cp_id, applied, msg)
+    if early is not None:
+        return early
+    head, early = _integrate_git_merge(aid, applied, cp_id, base, branch)
+    if early is not None:
+        return early
+
     st.setdefault("integrated", []).append({
         "date": today, "attempt": aid, "files": applied, "commit": head,
         "at": now(), "risk": risk, "checkpoint": cp_id,

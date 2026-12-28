@@ -91,6 +91,11 @@ def main() -> int:
         SessionHistoryDriver, maybe_wrap)
     from agent_stack.store.session_items import SessionItems
 
+    def _items_count(db, sid: str) -> int:
+        # Windows 上未关闭的 sqlite 连接会让 TemporaryDirectory 清理 WinError 32。
+        with SessionItems(sid, Path(db)) as _s:
+            return _s.count()
+
     # ── 标记面 ────────────────────────────────────────────────
     bare = OpenAIAgentsDriver("sdk1", {})
     check("未包装驱动标记为 False",
@@ -125,10 +130,9 @@ def main() -> int:
                   and "session_items" in r.error, r.error)
             check("双开未调用 Runner", seen["runs"] == 0, str(seen))
             check("双开未往 SDK session 写历史",
-                  SessionItems("slot-1", Path(sdk_db)).count() == 0)
+                  _items_count(sdk_db, "slot-1") == 0)
             check("双开未往包装层写历史",
-                  SessionItems("slot:t1:k1:executor",
-                               Path(wrap_db)).count() == 0)
+                  _items_count(wrap_db, "slot:t1:k1:executor") == 0)
 
             # ── 双开：session + 仅 session_replay（也会包装）──
             drv = build({"session": {"id": "slot-2", "path": sdk_db},
@@ -165,7 +169,7 @@ def main() -> int:
                   r.rc == 0 and r.session_id == "slot-1"
                   and seen["runs"] == 1, r.error)
             check("单开 SDK session 历史真入账",
-                  SessionItems("slot-1", Path(sdk_db)).count() == 2)
+                  _items_count(sdk_db, "slot-1") == 2)
 
             # ── 单开包装层：行为不变 ──────────────────────────
             drv = build({"session_items": wrap_db})

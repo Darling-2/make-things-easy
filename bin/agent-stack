@@ -19,7 +19,7 @@ if command -v cygpath >/dev/null 2>&1; then
   STACK_NATIVE="$(cygpath -m "$STACK" 2>/dev/null || printf '%s' "$STACK")"
 fi
 export AGENT_STACK_ROOT="${AGENT_STACK_ROOT:-$STACK_NATIVE}"
-export PYTHONPATH="$STACK_NATIVE/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
 DASH_PORT=9119

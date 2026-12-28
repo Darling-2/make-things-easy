@@ -389,6 +389,12 @@ def _sanitize_export(obj, *, base: Path, path: str,
                            (str(Path.home()), "~")):
             if raw and raw != "/":
                 text = text.replace(raw, token)
+        if os.name == "nt":
+            # Windows 导出：`~\work` / `<config-root>\config` 统一成正斜杠，
+            # 跨平台导入与测试按 `~/work` 解析（Path/expanduser 不认反斜杠）。
+            text = re.sub(r"(~|<config-root>)\\([^\s\"']*)",
+                          lambda m: m.group(1) + "/"
+                          + m.group(2).replace("\\", "/"), text)
         return text
     return obj
 

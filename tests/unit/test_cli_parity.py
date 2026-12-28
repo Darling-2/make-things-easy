@@ -24,6 +24,32 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.ops import docscheck as DC  # noqa: E402
 
+
+def _bash_bin() -> str | None:
+    """找可用的 bash 绝对路径：Windows 上 PATH 里的 `bash` 可能先命中
+    System32 的 WSL 启动器（没装发行版 → 直接 exit 1，把所有 CLI 冒烟测红）。
+    优先找 Git for Windows 自带的 bash（相对于 git 可执行文件定位）。"""
+    cands: list[str] = []
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            root = Path(git).resolve().parent.parent
+            cands += [str(root / "bin" / "bash.exe"),
+                      str(root / "usr" / "bin" / "bash.exe")]
+        cands += [r"C:\Program Files\Git\bin\bash.exe",
+                  r"C:\Program Files\Git\usr\bin\bash.exe"]
+    found = shutil.which("bash")
+    if found:
+        cands.append(found)
+    for c in cands:
+        if c and Path(c).is_file() and (
+                os.name != "nt" or "system32" not in c.lower()):
+            return c
+    return None
+
+
+BASH = _bash_bin()
+
 SKILL_V1 = """---
 name: cli-skill
 description: "CLI 契约测试技能"
@@ -226,17 +252,19 @@ class SearchAndMemoryCliTests(unittest.TestCase):
 
 class BinAndDocscheckParityTests(unittest.TestCase):
     def test_bin_dispatch_and_help_and_bash_syntax(self):
+        if not BASH:
+            self.skipTest("没有可用的 bash（Windows 仅找到未安装发行版的 WSL 启动器）")
         bin_file = ROOT / "bin" / "agent-stack"
         text = bin_file.read_text(encoding="utf-8")
         for name in ("skills", "search", "memory"):
             self.assertRegex(text, rf"(?m)^\s*{name}\)\s+shift;")
             self.assertIn(f"scripts/{name}.py", text)
-        syntax = subprocess.run(["bash", "-n", str(bin_file)],
+        syntax = subprocess.run([BASH, "-n", str(bin_file)],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(syntax.returncode, 0,
                          f"{syntax.stdout!r} {syntax.stderr!r}")
         help_run = subprocess.run(
-            ["bash", str(bin_file), "--help"], capture_output=True, text=True,
+            [BASH, str(bin_file), "--help"], capture_output=True, text=True,
             timeout=60, env=dict(os.environ, AGENT_STACK_HOME=str(ROOT)))
         self.assertEqual(help_run.returncode, 0,
                          f"{help_run.stdout[:300]!r} {help_run.stderr[:300]!r}")
@@ -246,13 +274,15 @@ class BinAndDocscheckParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="bin-mem-") as td:
             env = _base_env(Path(td))
             run = subprocess.run(
-                ["bash", str(bin_file), "memory", "status", "--json"],
+                [BASH, str(bin_file), "memory", "status", "--json"],
                 capture_output=True, text=True, timeout=60, env=env)
             self.assertEqual(run.returncode, 0,
                              f"out={run.stdout[:300]!r} err={run.stderr[:300]!r}")
             self.assertEqual(json.loads(run.stdout)["limits"]["USER"], 1375)
 
     def test_status_uses_portable_memory_reader_and_labels_lease_record(self):
+        if not BASH:
+            self.skipTest("没有可用的 bash（Windows 仅找到未安装发行版的 WSL 启动器）")
         with tempfile.TemporaryDirectory(prefix="bin-status-") as td:
             home = Path(td)
             life = home / "life"
@@ -263,7 +293,7 @@ class BinAndDocscheckParityTests(unittest.TestCase):
                 encoding="utf-8")
             env = _base_env(home)
             run = subprocess.run(
-                ["bash", str(ROOT / "bin" / "agent-stack"), "status"],
+                [BASH, str(ROOT / "bin" / "agent-stack"), "status"],
                 cwd=str(ROOT), env=env, capture_output=True, text=True,
                 timeout=60)
         output = run.stdout + run.stderr
@@ -275,6 +305,8 @@ class BinAndDocscheckParityTests(unittest.TestCase):
         self.assertNotIn("谁真的在推 topic", output)
 
     def test_topic_status_list_and_tasks_show_quad_state(self):
+        if not BASH:
+            self.skipTest("没有可用的 bash（Windows 仅找到未安装发行版的 WSL 启动器）")
         with tempfile.TemporaryDirectory(prefix="quad-topic-cli-") as td:
             home = Path(td)
             tdir = home / "topics" / "q1"
@@ -306,7 +338,7 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             self.assertIn("q1", listed.stdout)
             self.assertIn("closed/succeeded", listed.stdout)
             tasks = subprocess.run(
-                ["bash", str(ROOT / "bin" / "agent-stack"), "tasks"],
+                [BASH, str(ROOT / "bin" / "agent-stack"), "tasks"],
                 cwd=str(ROOT), env=env, capture_output=True, text=True,
                 timeout=60)
             tout = tasks.stdout + tasks.stderr
@@ -320,7 +352,7 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             env2["HOME"] = str(home / "empty-home")
             (home / "empty-home").mkdir()
             tasks2 = subprocess.run(
-                ["bash", str(ROOT / "bin" / "agent-stack"), "tasks"],
+                [BASH, str(ROOT / "bin" / "agent-stack"), "tasks"],
                 cwd=str(ROOT), env=env2, capture_output=True, text=True,
                 timeout=60)
             t2 = tasks2.stdout + tasks2.stderr
@@ -361,11 +393,13 @@ class ShellCliPortabilityTests(unittest.TestCase):
     """macOS/跨平台 CLI 冒烟：不依赖 Linux 的 hostname -I，且无失效脚本引用。"""
 
     def test_dash_commands_do_not_call_linux_hostname_flag(self):
+        if not BASH:
+            self.skipTest("没有可用的 bash（Windows 仅找到未安装发行版的 WSL 启动器）")
         with tempfile.TemporaryDirectory(prefix="bin-dash-") as td:
             env = _base_env(Path(td))
             for sub in ("dash", "console"):
                 run = subprocess.run(
-                    ["bash", str(ROOT / "bin" / "agent-stack"), sub, "token"],
+                    [BASH, str(ROOT / "bin" / "agent-stack"), sub, "token"],
                     cwd=str(ROOT), env=env, capture_output=True, text=True,
                     timeout=60)
                 self.assertEqual(run.returncode, 0,
@@ -374,11 +408,13 @@ class ShellCliPortabilityTests(unittest.TestCase):
                 self.assertNotIn("illegal option", run.stderr)
 
     def test_keys_list_is_self_contained_and_never_prints_secret(self):
+        if not BASH:
+            self.skipTest("没有可用的 bash（Windows 仅找到未安装发行版的 WSL 启动器）")
         with tempfile.TemporaryDirectory(prefix="bin-keys-") as td:
             env = _base_env(Path(td))
             env["GATEWAY_KEY"] = "super-secret-value-for-test"
             run = subprocess.run(
-                ["bash", str(ROOT / "bin" / "agent-stack"), "keys", "list"],
+                [BASH, str(ROOT / "bin" / "agent-stack"), "keys", "list"],
                 cwd=str(ROOT), env=env, capture_output=True, text=True,
                 timeout=60)
         self.assertEqual(run.returncode, 0,

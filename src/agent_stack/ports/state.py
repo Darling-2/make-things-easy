@@ -18,10 +18,30 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
 from agent_stack.ports import filelock as FILELOCK
+
+
+def _replace(src: Path, dst: Path) -> None:
+    """原子替换；Windows 上目标被短暂占用（Defender/并发读句柄）时短重试，
+    不把偶发 sharing violation 当成整笔事务失败（否则 rateplan 并发里会
+    凭空多出一个 blocked）。"""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    last: OSError | None = None
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.3):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last = exc
+            time.sleep(delay)
+    if last is not None:
+        raise last
 
 
 class StatePort(Protocol):
@@ -120,7 +140,7 @@ class JsonState:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, p)
+            _replace(tmp, p)
             tmp = None
             fsync_dir(p.parent)
             return True
@@ -164,7 +184,7 @@ class JsonState:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, p)
+            _replace(tmp, p)
             tmp = None
             fsync_dir(p.parent)
             return True

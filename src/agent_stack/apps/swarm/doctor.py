@@ -3131,6 +3131,287 @@ def _provider_routes(rows: list[dict], egress: str | None,
                         "via": via or ["self"], "usable": usable}
 
 
+def _adr_entry(drivers: dict, name: str) -> dict:
+    raw = drivers.get(name)
+    if isinstance(raw, str):
+        return {"type": raw}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _adr_ref_name(ref) -> str:
+    if isinstance(ref, str):
+        return ref.strip()
+    if isinstance(ref, dict):
+        return str(ref.get("driver") or "").strip()
+    return ""
+
+
+def _adr_selected_closure(drivers: dict, default: str,
+                          roles: dict) -> set[str]:
+    selected: set[str] = set()
+    queue = [n for n in [default, *roles.values()] if n]
+    while queue:
+        name = queue.pop()
+        if name in selected or name not in drivers:
+            continue
+        selected.add(name)
+        entry = _adr_entry(drivers, name)
+        if str(entry.get("type") or name).strip().lower() == "shell":
+            for field in ("agent", "api"):
+                target = _adr_ref_name(entry.get(field))
+                if target:
+                    queue.append(target)
+    return selected
+
+
+def _adr_parse_roles(data: dict, drivers: dict, issues: list[dict],
+                     summary: dict) -> tuple[dict, dict]:
+    roles_raw = data.get("roles")
+    roles: dict[str, str] = {}
+    role_opts: dict[str, dict] = {}
+    if roles_raw is not None and not isinstance(roles_raw, dict):
+        _gw_issue(issues, "agents_roles_shape", "warn",
+                  "agents.json roles 不是对象（运行时当空表）",
+                  "roles 写 {角色: 驱动名或 {driver, …}}", "agents")
+    elif isinstance(roles_raw, dict):
+        for role, ref in roles_raw.items():
+            if isinstance(ref, str):
+                name = ref.strip()
+                opts = {}
+            elif isinstance(ref, dict):
+                name = str(ref.get("driver") or "").strip()
+                opts = {k: v for k, v in ref.items()
+                        if k != "driver"}
+            else:
+                name, opts = "", {}
+                _gw_issue(issues, "agents_role_ref_shape", "warn",
+                          f"agents.json roles.{role} 引用形状非法",
+                          "写驱动名字符串或 {driver: 名字} 对象",
+                          "agents")
+            if name:
+                roles[str(role)] = name
+                if opts:
+                    role_opts[str(role)] = opts
+                if name not in drivers and name not in (
+                        "cli", "hermes", "command"):
+                    _gw_issue(issues, "agents_role_missing",
+                              "error",
+                              f"agents.json roles.{role} 指向未"
+                              f"声明驱动 {name}",
+                              "补声明该驱动或改角色引用", "agents")
+    summary["roles"] = roles
+    return roles, role_opts
+
+
+def _adr_role_overrides(role_opts: dict, roles: dict, env: dict,
+                        issues: list[dict]) -> list[dict]:
+    overrides: list[dict] = []
+    for role, opts in sorted(role_opts.items()):
+        override_issues: list[dict] = []
+        endpoint = None
+        if "endpoint" in opts:
+            endpoint, _key, problems = _endpoint_state(
+                opts.get("endpoint"), kind="agent_openai")
+            for code, level, message, remedy in problems:
+                _gw_issue(override_issues, code, level,
+                          f"roles.{role} 覆盖 {message}", remedy,
+                          f"role:{role}")
+        key_env = str(opts.get("api_key_env") or "").strip() \
+            if isinstance(opts.get("api_key_env"), str) else ""
+        if key_env and not _raw(env, key_env):
+            _gw_issue(override_issues, "agent_credential_missing",
+                      "warn",
+                      f"roles.{role} 覆盖 api_key_env={key_env} "
+                      "但进程 env 未设置（驱动只读进程 env，"
+                      "不读密钥文件）",
+                      "在进程 env 设置该变量", f"role:{role}")
+        plain = _plaintext_secret_fields(opts)
+        if plain:
+            _gw_issue(override_issues,
+                      "plaintext_secret_in_config", "error",
+                      f"roles.{role} 覆盖含明文凭据字段 "
+                      f"{', '.join(plain)}（值不回显）",
+                      "凭据改走 api_key_env", f"role:{role}")
+        overrides.append({
+            "role": role, "driver": roles.get(role),
+            "endpoint": endpoint,
+            "api_key_env": key_env or None,
+            "api_key_set": bool(_raw(env, key_env))
+            if key_env else None,
+            "issues": override_issues})
+        issues.extend(override_issues)
+    return overrides
+
+
+def _adr_driver_base(name: str, raw, is_selected: bool,
+                     row_issues: list[dict]) -> tuple[dict, str]:
+    if isinstance(raw, str):
+        entry = {"type": raw}
+    elif isinstance(raw, dict):
+        entry = raw
+    else:
+        entry = {}
+        _gw_issue(row_issues, "agent_driver_shape", "error",
+                  f"驱动 {name} 条目不是对象/字符串",
+                  "条目写 {type, endpoint, …} 对象", name)
+    typ = str(entry.get("type") or name).strip().lower()
+    if typ not in _KNOWN_DRIVER_TYPES:
+        _gw_issue(row_issues, "agent_driver_type_unknown",
+                  "error" if is_selected else "warn",
+                  f"驱动 {name} type={typ!r} 未知（选中时"
+                  " fail-closed 报错）",
+                  "type 改 cli/http/mailbox/api/orca/"
+                  "scripted/openai_agents/shell", name)
+    plain = _plaintext_secret_fields(entry)
+    if plain:
+        _gw_issue(row_issues, "plaintext_secret_in_config",
+                  "error",
+                  f"驱动 {name} 配置含明文凭据字段 "
+                  f"{', '.join(plain)}（值不回显）",
+                  "凭据改走 api_key_env + 进程 env", name)
+    headers = entry.get("headers")
+    if headers is not None and not isinstance(headers, dict):
+        _gw_issue(row_issues, "agent_headers_shape", "warn",
+                  f"驱动 {name} headers 不是对象",
+                  "headers 写 {头名: 值} 对象", name)
+    return entry, typ
+
+
+def _adr_driver_endpoint(name: str, typ: str, entry: dict,
+                         is_selected: bool, row_issues: list[dict],
+                         keys: dict):
+    mode = None
+    endpoint = None
+    if typ not in ("api", "http"):
+        return mode, endpoint
+    mode = str(entry.get("mode") or
+               ("openai" if typ == "api" else "envelope")
+               ).strip().lower()
+    if mode not in ("openai", "envelope"):
+        _gw_issue(row_issues, "agent_mode_unknown", "warn",
+                  f"驱动 {name} mode={mode!r} 不是 "
+                  "openai/envelope（运行时按 envelope 发）",
+                  "mode 改 openai 或 envelope", name)
+    endpoint, key, problems = _endpoint_state(
+        entry.get("endpoint"),
+        kind="agent_openai" if mode == "openai"
+        else "agent_envelope")
+    keys[name] = key
+    for code, level, message, remedy in problems:
+        _gw_issue(row_issues, code, level,
+                  f"驱动 {name} {message}", remedy, name)
+    if not endpoint["set"]:
+        _gw_issue(row_issues, "agent_endpoint_missing",
+                  "error" if is_selected else "warn",
+                  f"驱动 {name} 未声明 endpoint"
+                  "（运行时当场报错）",
+                  "补完整 endpoint URL", name)
+    elif endpoint["scheme"] == "http" \
+            and endpoint["host_kind"] in ("public_ip", "hostname"):
+        _gw_issue(row_issues, "agent_endpoint_plain_http",
+                  "warn",
+                  f"驱动 {name} endpoint 是非回环/非私网 "
+                  "http 明文",
+                  "改 https，或确认是受信内网主机名", name)
+    return mode, endpoint
+
+
+def _adr_driver_credential(name: str, entry: dict, env: dict,
+                           is_selected: bool,
+                           row_issues: list[dict]) -> tuple[str, dict]:
+    key_env_raw = entry.get("api_key_env")
+    key_env = str(key_env_raw).strip() \
+        if isinstance(key_env_raw, str) else ""
+    if key_env_raw is not None and not key_env:
+        _gw_issue(row_issues, "agent_key_env_shape", "warn",
+                  f"驱动 {name} api_key_env 不是非空字符串",
+                  "api_key_env 写环境变量名或撤掉", name)
+    elif key_env and not _ENV_NAME_RE.match(key_env):
+        _gw_issue(row_issues, "agent_key_env_name", "warn",
+                  f"驱动 {name} api_key_env 名形状非法："
+                  f"{key_env}",
+                  "环境变量名只用字母/数字/下划线", name)
+        key_env = ""
+    credential = {"env": key_env or None,
+                  "set": bool(_raw(env, key_env))
+                  if key_env else None,
+                  "source": "process_env" if key_env
+                  and _raw(env, key_env) else "none"
+                  if key_env else None}
+    if key_env and not credential["set"]:
+        critical = is_selected or name in (
+            "magpie", "litellm", "api-model")
+        _gw_issue(row_issues, "agent_credential_missing",
+                  "warn" if critical else "info",
+                  f"驱动 {name} api_key_env={key_env} 进程 "
+                  "env 未设置（驱动只读进程 env，不读密钥"
+                  "文件；请求将无 Authorization 头）",
+                  "在进程 env 设置该变量（secrets.env 里有"
+                  "也不算数）", name)
+    return key_env, credential
+
+
+def _adr_shell_refs(name: str, typ: str, entry: dict, drivers: dict,
+                    row_issues: list[dict]) -> dict | None:
+    if typ != "shell":
+        return None
+    refs: dict = {}
+    for field in ("agent", "api"):
+        target = _adr_ref_name(entry.get(field))
+        refs[field] = target or None
+        if target and target not in drivers \
+                and target not in ("cli", "hermes", "command"):
+            _gw_issue(row_issues, "shell_ref_missing",
+                      "error",
+                      f"壳 {name} {field} 指向未声明驱动 "
+                      f"{target}",
+                      "补声明目标驱动或改引用", name)
+        elif target in drivers and str(
+                _adr_entry(drivers, target).get("type") or target
+                ).strip().lower() == "shell":
+            _gw_issue(row_issues, "shell_nested", "error",
+                      f"壳 {name} {field} 指向另一个壳 "
+                      f"{target}（禁止嵌套）",
+                      "壳里只放 agent/api 驱动", name)
+    if not refs["agent"] and not refs["api"]:
+        _gw_issue(row_issues, "shell_empty", "error",
+                  f"壳 {name} 既没有 agent 也没有 api"
+                  "（运行时拒绝起会话）",
+                  "给壳指定 agent 或 api 驱动", name)
+    elif refs["agent"] and refs["api"]:
+        _gw_issue(row_issues, "shell_agent_wins", "info",
+                  f"壳 {name} agent 与 api 同声明：运行时"
+                  "只用 agent，api 闲置",
+                  "确认闲置是有意的，否则删一侧", name)
+    return refs
+
+
+def _adr_driver_row(name: str, raw, drivers: dict, selected: set[str],
+                    env: dict, issues: list[dict], keys: dict) -> dict:
+    row_issues: list[dict] = []
+    is_selected = name in selected
+    entry, typ = _adr_driver_base(name, raw, is_selected, row_issues)
+    mode, endpoint = _adr_driver_endpoint(
+        name, typ, entry, is_selected, row_issues, keys)
+    _key_env, credential = _adr_driver_credential(
+        name, entry, env, is_selected, row_issues)
+    refs = _adr_shell_refs(name, typ, entry, drivers, row_issues)
+    row = {
+        "name": name, "type": typ, "mode": mode,
+        "selected": is_selected, "endpoint": endpoint,
+        "model_set": bool(str(entry.get("model") or "")
+                          .strip()),
+        "credential": credential, "refs": refs,
+        "provider_match": None,
+        "endpoint_matches_provider": None,
+        "endpoint_matches_route": None,
+        "key_env_matches_provider": None,
+        "issues": row_issues,
+    }
+    issues.extend(row_issues)
+    return row
+
+
 def _agent_driver_rows(data: dict | None, env: dict,
                        issues: list[dict]) -> tuple[dict, dict]:
     """agents.json endpoint 驱动行 + 引用一致性。
@@ -3169,242 +3450,15 @@ def _agent_driver_rows(data: dict | None, env: dict,
         _gw_issue(issues, "agents_default_missing", "error",
                   f"agents.json default 指向未声明驱动 {default}",
                   "补声明该驱动或改 default", "agents")
-    roles_raw = data.get("roles")
-    roles: dict[str, str] = {}
-    role_opts: dict[str, dict] = {}
-    if roles_raw is not None and not isinstance(roles_raw, dict):
-        _gw_issue(issues, "agents_roles_shape", "warn",
-                  "agents.json roles 不是对象（运行时当空表）",
-                  "roles 写 {角色: 驱动名或 {driver, …}}", "agents")
-    elif isinstance(roles_raw, dict):
-        for role, ref in roles_raw.items():
-            if isinstance(ref, str):
-                name = ref.strip()
-                opts = {}
-            elif isinstance(ref, dict):
-                name = str(ref.get("driver") or "").strip()
-                opts = {k: v for k, v in ref.items()
-                        if k != "driver"}
-            else:
-                name, opts = "", {}
-                _gw_issue(issues, "agents_role_ref_shape", "warn",
-                          f"agents.json roles.{role} 引用形状非法",
-                          "写驱动名字符串或 {driver: 名字} 对象",
-                          "agents")
-            if name:
-                roles[str(role)] = name
-                if opts:
-                    role_opts[str(role)] = opts
-                if name not in drivers and name not in (
-                        "cli", "hermes", "command"):
-                    _gw_issue(issues, "agents_role_missing",
-                              "error",
-                              f"agents.json roles.{role} 指向未"
-                              f"声明驱动 {name}",
-                              "补声明该驱动或改角色引用", "agents")
-    summary["roles"] = roles
-    # selected 闭包：default + roles + shell 的 agent/api 目标
-    def _entry(name: str) -> dict:
-        raw = drivers.get(name)
-        if isinstance(raw, str):
-            return {"type": raw}
-        return raw if isinstance(raw, dict) else {}
-
-    def _ref_name(ref) -> str:
-        if isinstance(ref, str):
-            return ref.strip()
-        if isinstance(ref, dict):
-            return str(ref.get("driver") or "").strip()
-        return ""
-
-    selected: set[str] = set()
-    queue = [n for n in [default, *roles.values()] if n]
-    while queue:
-        name = queue.pop()
-        if name in selected or name not in drivers:
-            continue
-        selected.add(name)
-        entry = _entry(name)
-        if str(entry.get("type") or name).strip().lower() == "shell":
-            for field in ("agent", "api"):
-                target = _ref_name(entry.get(field))
-                if target:
-                    queue.append(target)
+    roles, role_opts = _adr_parse_roles(data, drivers, issues, summary)
+    selected = _adr_selected_closure(drivers, default, roles)
     summary["selected"] = sorted(selected)
-    for role, opts in sorted(role_opts.items()):
-        override_issues: list[dict] = []
-        endpoint = None
-        if "endpoint" in opts:
-            endpoint, _key, problems = _endpoint_state(
-                opts.get("endpoint"), kind="agent_openai")
-            for code, level, message, remedy in problems:
-                _gw_issue(override_issues, code, level,
-                          f"roles.{role} 覆盖 {message}", remedy,
-                          f"role:{role}")
-        key_env = str(opts.get("api_key_env") or "").strip() \
-            if isinstance(opts.get("api_key_env"), str) else ""
-        if key_env and not _raw(env, key_env):
-            _gw_issue(override_issues, "agent_credential_missing",
-                      "warn",
-                      f"roles.{role} 覆盖 api_key_env={key_env} "
-                      "但进程 env 未设置（驱动只读进程 env，"
-                      "不读密钥文件）",
-                      "在进程 env 设置该变量", f"role:{role}")
-        plain = _plaintext_secret_fields(opts)
-        if plain:
-            _gw_issue(override_issues,
-                      "plaintext_secret_in_config", "error",
-                      f"roles.{role} 覆盖含明文凭据字段 "
-                      f"{', '.join(plain)}（值不回显）",
-                      "凭据改走 api_key_env", f"role:{role}")
-        summary["role_overrides"].append({
-            "role": role, "driver": roles.get(role),
-            "endpoint": endpoint,
-            "api_key_env": key_env or None,
-            "api_key_set": bool(_raw(env, key_env))
-            if key_env else None,
-            "issues": override_issues})
-        issues.extend(override_issues)
+    summary["role_overrides"] = _adr_role_overrides(
+        role_opts, roles, env, issues)
     rows: list[dict] = []
     for name in drivers:
-        raw = drivers[name]
-        row_issues: list[dict] = []
-        if isinstance(raw, str):
-            entry = {"type": raw}
-        elif isinstance(raw, dict):
-            entry = raw
-        else:
-            entry = {}
-            _gw_issue(row_issues, "agent_driver_shape", "error",
-                      f"驱动 {name} 条目不是对象/字符串",
-                      "条目写 {type, endpoint, …} 对象", name)
-        typ = str(entry.get("type") or name).strip().lower()
-        is_selected = name in selected
-        if typ not in _KNOWN_DRIVER_TYPES:
-            _gw_issue(row_issues, "agent_driver_type_unknown",
-                      "error" if is_selected else "warn",
-                      f"驱动 {name} type={typ!r} 未知（选中时"
-                      " fail-closed 报错）",
-                      "type 改 cli/http/mailbox/api/orca/"
-                      "scripted/openai_agents/shell", name)
-        plain = _plaintext_secret_fields(entry)
-        if plain:
-            _gw_issue(row_issues, "plaintext_secret_in_config",
-                      "error",
-                      f"驱动 {name} 配置含明文凭据字段 "
-                      f"{', '.join(plain)}（值不回显）",
-                      "凭据改走 api_key_env + 进程 env", name)
-        headers = entry.get("headers")
-        if headers is not None and not isinstance(headers, dict):
-            _gw_issue(row_issues, "agent_headers_shape", "warn",
-                      f"驱动 {name} headers 不是对象",
-                      "headers 写 {头名: 值} 对象", name)
-        mode = None
-        endpoint = None
-        if typ in ("api", "http"):
-            mode = str(entry.get("mode") or
-                       ("openai" if typ == "api" else "envelope")
-                       ).strip().lower()
-            if mode not in ("openai", "envelope"):
-                _gw_issue(row_issues, "agent_mode_unknown", "warn",
-                          f"驱动 {name} mode={mode!r} 不是 "
-                          "openai/envelope（运行时按 envelope 发）",
-                          "mode 改 openai 或 envelope", name)
-            endpoint, key, problems = _endpoint_state(
-                entry.get("endpoint"),
-                kind="agent_openai" if mode == "openai"
-                else "agent_envelope")
-            keys[name] = key
-            for code, level, message, remedy in problems:
-                _gw_issue(row_issues, code, level,
-                          f"驱动 {name} {message}", remedy, name)
-            if not endpoint["set"]:
-                _gw_issue(row_issues, "agent_endpoint_missing",
-                          "error" if is_selected else "warn",
-                          f"驱动 {name} 未声明 endpoint"
-                          "（运行时当场报错）",
-                          "补完整 endpoint URL", name)
-            elif endpoint["scheme"] == "http" \
-                    and endpoint["host_kind"] in ("public_ip",
-                                                  "hostname"):
-                _gw_issue(row_issues, "agent_endpoint_plain_http",
-                          "warn",
-                          f"驱动 {name} endpoint 是非回环/非私网 "
-                          "http 明文",
-                          "改 https，或确认是受信内网主机名", name)
-        key_env_raw = entry.get("api_key_env")
-        key_env = str(key_env_raw).strip() \
-            if isinstance(key_env_raw, str) else ""
-        if key_env_raw is not None and not key_env:
-            _gw_issue(row_issues, "agent_key_env_shape", "warn",
-                      f"驱动 {name} api_key_env 不是非空字符串",
-                      "api_key_env 写环境变量名或撤掉", name)
-        elif key_env and not _ENV_NAME_RE.match(key_env):
-            _gw_issue(row_issues, "agent_key_env_name", "warn",
-                      f"驱动 {name} api_key_env 名形状非法："
-                      f"{key_env}",
-                      "环境变量名只用字母/数字/下划线", name)
-            key_env = ""
-        credential = {"env": key_env or None,
-                      "set": bool(_raw(env, key_env))
-                      if key_env else None,
-                      "source": "process_env" if key_env
-                      and _raw(env, key_env) else "none"
-                      if key_env else None}
-        if key_env and not credential["set"]:
-            critical = is_selected or name in (
-                "magpie", "litellm", "api-model")
-            _gw_issue(row_issues, "agent_credential_missing",
-                      "warn" if critical else "info",
-                      f"驱动 {name} api_key_env={key_env} 进程 "
-                      "env 未设置（驱动只读进程 env，不读密钥"
-                      "文件；请求将无 Authorization 头）",
-                      "在进程 env 设置该变量（secrets.env 里有"
-                      "也不算数）", name)
-        refs = None
-        if typ == "shell":
-            refs = {}
-            for field in ("agent", "api"):
-                target = _ref_name(entry.get(field))
-                refs[field] = target or None
-                if target and target not in drivers \
-                        and target not in ("cli", "hermes",
-                                           "command"):
-                    _gw_issue(row_issues, "shell_ref_missing",
-                              "error",
-                              f"壳 {name} {field} 指向未声明驱动 "
-                              f"{target}",
-                              "补声明目标驱动或改引用", name)
-                elif target in drivers and str(
-                        _entry(target).get("type") or target
-                        ).strip().lower() == "shell":
-                    _gw_issue(row_issues, "shell_nested", "error",
-                              f"壳 {name} {field} 指向另一个壳 "
-                              f"{target}（禁止嵌套）",
-                              "壳里只放 agent/api 驱动", name)
-            if not refs["agent"] and not refs["api"]:
-                _gw_issue(row_issues, "shell_empty", "error",
-                          f"壳 {name} 既没有 agent 也没有 api"
-                          "（运行时拒绝起会话）",
-                          "给壳指定 agent 或 api 驱动", name)
-            elif refs["agent"] and refs["api"]:
-                _gw_issue(row_issues, "shell_agent_wins", "info",
-                          f"壳 {name} agent 与 api 同声明：运行时"
-                          "只用 agent，api 闲置",
-                          "确认闲置是有意的，否则删一侧", name)
-        rows.append({
-            "name": name, "type": typ, "mode": mode,
-            "selected": is_selected, "endpoint": endpoint,
-            "model_set": bool(str(entry.get("model") or "")
-                              .strip()),
-            "credential": credential, "refs": refs,
-            "provider_match": None,
-            "endpoint_matches_provider": None,
-            "endpoint_matches_route": None,
-            "key_env_matches_provider": None,
-            "issues": row_issues,
-        })
-        issues.extend(row_issues)
+        rows.append(_adr_driver_row(
+            name, drivers[name], drivers, selected, env, issues, keys))
     summary["drivers"] = rows
     return summary, keys
 

@@ -153,9 +153,8 @@ _old_topics = D.TOPICS
 D.TOPICS = _td
 try:
     _act = D.topics_activity(time.time() - 3600)
-    _act_old = D.topics_activity(
-        __import__("datetime").datetime.strptime("2026-12-29 00:00:00",
-                                                "%Y-%m-%d %H:%M:%S").timestamp())
+    # 用相对当前时间的未来窗口作对照，避免硬编码日期随系统时间过期。
+    _act_old = D.topics_activity(time.time() + 3600)
 finally:
     D.TOPICS = _old_topics
 check("Quad 节点活动进入日报窗口",

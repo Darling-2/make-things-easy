@@ -141,7 +141,6 @@ check("[S7] clear() 清旗与条件", SHUTDOWN.requested() is False)
 # ═══ [D] 生产者血统契约 ════════════════════════════════════
 print("\n[D] 生产者名字必须进得了账本、出得来")
 from agent_stack.contracts import Finding, Workstream, WorkstreamResult  # noqa: E402
-from agent_stack.flow import workstream as WSR  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
 PRODUCER = "fixture/producer-1"
@@ -161,14 +160,6 @@ st.create("t", "产出 a.md", tag_for("human"))
 st.save_workstreams("t", [w])
 check("TopicStore 存取一轮之后 model 还在",
       st.load_workstreams("t")[0].model == PRODUCER, "")
-check("_res 带 unit 时把生产者写进结论",
-      WSR._res(w, "succeeded", 0.0, note="n",
-               unit=WSR.WorkUnit(ws=w, agent=None, store=st,
-                                 worktree=tmp, last_model=PRODUCER)).model
-      == PRODUCER)
-check("_res 不带 unit 时明确留空（不是猜一个）",
-      WSR._res(w, "blocked", 0.0, note="n").model == "")
-
 print("\n" + "=" * 50)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

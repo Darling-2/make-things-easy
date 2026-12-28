@@ -974,6 +974,93 @@ def check_plan(tasks: list[dict], *, require_part: bool = False,
     return bad
 
 
+#: build 类 purpose：必须有可失败 verify_commands，rubric 只补充。
+_BUILD_PURPOSES = frozenset({"environment", "build", "verify", "integrate"})
+
+
+def deterministic_plan_problems(
+        tasks: list[dict], *, frozen: list[str] | None = None,
+        stack: list[dict] | None = None, stack_note: str = ""
+        ) -> dict[str, list[str]]:
+    """Quad C1 确定性子集闸：零 token、程序落权，不等模型 checker。
+
+    只判四类硬事实（其余语义覆盖交 C1 checker）：
+      1. write_set 碰冻结区（frozen 清单，调用方必须传）；
+      2. 跨切片验收引用未声明 depends_on/read_set；
+      3. stack 选型/许可证（stack_problems，含依赖清单触发）；
+      4. approval：未知类型、疑似对外发送未标 external_contact、
+         external_contact 缺收件人/渠道/正文/证据；
+      5. build 类 executor 无 verify_commands（rubric 不能逃逸
+         客观验证；调研/设计/文档类 purpose 走 rubric 合法）。
+    返回 {task_id: [问题]}，计划级问题挂 ``__stack__``。
+    """
+    bad: dict[str, list[str]] = {}
+    owners: dict[str, str] = {}
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        for x in (t.get("write_set") or []):
+            rel = norm_rel(str(x))
+            if rel:
+                owners.setdefault(rel, tid)
+    for t in tasks:
+        tid = str(t.get("id") or "?")
+        probs: list[str] = []
+        ws = [str(x).strip() for x in (t.get("write_set") or [])
+              if str(x).strip()]
+        hits = frozen_match(ws, frozen or [])
+        if hits:
+            probs.append(f"目标是冻结区文件，不许自主改动：{'、'.join(hits[:3])}")
+        own = {norm_rel(x) for x in ws}
+        read = {norm_rel(x) for x in (t.get("read_set") or [])}
+        deps = {str(d) for d in (t.get("depends_on") or [])}
+        for pth, owner in _cross_slice_refs(t, owners):
+            if pth not in own and pth not in read and owner not in deps:
+                probs.append(f"验收命令引用 {owner} 的产物 {pth} 却没有依赖它"
+                             "（跑到的时机它可能还不存在）：加 depends_on，"
+                             "或把它写进 read_set/write_set")
+        purpose = str(t.get("purpose") or "").strip().lower()
+        kind = str(t.get("kind") or t.get("agent") or "executor").lower()
+        given = [str(c) for c in (t.get("verify_commands") or [])
+                 if str(c).strip()]
+        if kind == "executor" and purpose in _BUILD_PURPOSES and not given:
+            probs.append(
+                f"purpose={purpose} 是工程类任务，必须给可失败的 "
+                "verify_commands；rubric 只能补充核验，不能替代客观验证"
+                "（调研/设计/文档类 purpose 才走 rubric 轨道）")
+        approval = str(t.get("approval") or "").strip().lower()
+        if approval and approval != "external_contact":
+            probs.append(f"未知审批类型：{approval}")
+        if (not approval and _OUTREACH_HINT.search(
+                f"{t.get('part') or ''} {t.get('goal') or ''}")):
+            probs.append("疑似对外发送动作，必须标 approval=external_contact "
+                         "并给出收件人/正文/证据路径；不得自行联系")
+        if approval == "external_contact":
+            outreach = t.get("outreach") if isinstance(
+                t.get("outreach"), dict) else {}
+            if not (outreach.get("recipients") or []):
+                probs.append("external_contact 缺 recipients（收件人名单）")
+            if not str(outreach.get("channel") or "").strip():
+                probs.append("external_contact 缺 channel（邮件/私信/表单…）")
+            if not str(outreach.get("body") or "").strip():
+                probs.append("external_contact 缺 body（发送内容）")
+            try:
+                min_records = int(outreach.get("min_records") or 0)
+            except (TypeError, ValueError):
+                min_records = 0
+            if min_records < 1:
+                probs.append("external_contact 缺 min_records（至少几条可核记录）")
+            if "outreach/evidence.jsonl" not in [norm_rel(x) for x in ws]:
+                probs.append("external_contact 的 write_set 必须包含 "
+                             "outreach/evidence.jsonl")
+        if probs:
+            bad[tid] = probs
+    if stack is not None:
+        sp = stack_problems(stack, stack_note, tasks)
+        if sp:
+            bad.setdefault("__stack__", []).extend(sp)
+    return bad
+
+
 def requirement_uncovered(requirements: list[dict] | None,
                           tasks: list[dict]) -> list[str]:
     """Epic 的每条需求是否被计划真的覆盖。

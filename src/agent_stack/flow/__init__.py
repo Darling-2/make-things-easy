@@ -12,8 +12,6 @@ v3 拆成六个阶段 + 一个通用循环：
   `review_loop.py`  生产 → 审查 → 返工。**全系统只有这一个循环实现**
   `intake.py`       打标签、定优先级、抢占
   `discovery.py`    探索 → 检查 → 立项
-    `workstream.py`   单个并行工作流（内部用自己的 review_loop）
-  `assembly.py`     汇总拼装 → 检查
   `final_review.py` 高 rank 终审
   `runner.py`       `{phase: handler}` 表驱动
 
@@ -24,5 +22,5 @@ v3 拆成六个阶段 + 一个通用循环：
 
 from __future__ import annotations
 
-__all__ = ["plan_check", "review_loop", "intake", "discovery", 
-           "workstream", "assembly", "final_review", "runner"]
+__all__ = ["plan_check", "review_loop", "intake", "discovery",
+           "final_review", "runner"]

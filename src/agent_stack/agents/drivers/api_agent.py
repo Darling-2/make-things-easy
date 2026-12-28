@@ -449,7 +449,9 @@ class ApiAgent:
         """
         from agent_stack.agents import tool_approval as TA
         outcome = TA.request_approval(name, args, context={
-            "topic": req.topic, "key": req.key, "role": req.role})
+            "topic": getattr(req, "topic", "") or "",
+            "key": getattr(req, "key", "") or "",
+            "role": getattr(req, "role", "") or ""})
         # 执行前复核被审对象内容指纹：批准后参数/命令被改动 → 拒绝并要求重新审批。
         outcome = TA.verify_approved_call(outcome, name, args)
         self._approval_log.append(outcome.to_dict())
@@ -894,6 +896,20 @@ class ApiAgent:
         return self._cu
 
     def _tool(self, req: RunRequest, name: str, args: dict) -> str:
+        """工具执行唯一拦截点：原生 tool_calls 与 JSON-action 都经此。
+
+        此前审批只挂在 JSON-action 分支，原生 tool_calls（默认主
+        路径）直调执行面，审批开关开了也绕过 write/run/MCP/桌面。
+        下沉到这里后两条路径同口径、只审一次；deny/timeout 返回
+        未执行理由给模型换路，绝不执行。
+        """
+        if self._approval_enabled():
+            deny = self._approve_tool(req, name, args or {})
+            if deny:
+                return deny
+        return self._execute_tool(req, name, args)
+
+    def _execute_tool(self, req: RunRequest, name: str, args: dict) -> str:
         from agent_stack.agents import computer_use as CU
         if name in CU.TOOL_NAMES:
             if not self.computer_use:
@@ -1332,10 +1348,9 @@ class ApiAgent:
             name = _TOOL_ALIASES.get(name, name)
             if tools and name in tools:
                 args = action.get("args") if isinstance(action.get("args"), dict) else {}
-                deny = self._approve_tool(req, name, args) \
-                    if self._approval_enabled() else ""
-                result_text = (deny or self._tool(req, name, args))[
-                    :MAX_TOOL_OUTPUT]
+                # 审批在 _tool 单一拦截点（与原生 tool_calls 同口径），
+                # 这里不再单独审，避免双重审批/双建 gate。
+                result_text = self._tool(req, name, args)[:MAX_TOOL_OUTPUT]
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user",
                                  "content": f"TOOL_RESULT {name}:\n{result_text}"})

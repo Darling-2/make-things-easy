@@ -104,6 +104,48 @@ def main() -> int:
             check("三分区目录齐全",
                   all((zones[z]).is_dir() for z in ("private", "forward_out",
                                                     "reverse_out", "contracts")))
+        # typed handoff 进父级有界摘要：decisions/risks/open_questions/
+        # verification 不再整段丢弃，截断留痕。
+        hrows = [{
+            "unit_id": "child-1", "goal": "做接口", "summary": "摘要",
+            "handoff": {
+                "decisions": ["采用接口 A"], "risks": ["限流未知"],
+                "open_questions": ["是否缓存"], "assumptions": ["上游稳定"],
+                "evidence_refs": ["test 通过"],
+                "verification": [{"task_id": "build", "status": "completed",
+                                  "verify": "ok", "commit": "abc123"}],
+                "complete": True,
+            },
+        }]
+        hout = CB.bounded_child_results(hrows, max_chars=4000)
+        hh = hout[0]["handoff"]
+        check("handoff decisions 保留", hh["decisions"] == ["采用接口 A"])
+        check("handoff risks 保留", hh["risks"] == ["限流未知"])
+        check("handoff open_questions 保留",
+              hh["open_questions"] == ["是否缓存"])
+        check("handoff verification 保留",
+              hh["verification"][0]["status"] == "completed")
+        check("handoff complete 保留", hh["complete"] is True)
+        # 小预算：字段被压但留痕，不静默消失。
+        big_h = [{
+            "unit_id": "child-2", "goal": "g", "summary": "s" * 500,
+            "handoff": {
+                "decisions": [f"决策{i}" + "d" * 200 for i in range(8)],
+                "risks": [f"风险{i}" + "r" * 200 for i in range(8)],
+                "open_questions": ["q" * 200],
+                "complete": False,
+                "incomplete_reasons": ["missing_open_questions"],
+            },
+        }]
+        bout = CB.bounded_child_results(big_h, max_chars=900)
+        check("小预算 handoff 仍在", "handoff" in bout[0], str(bout[0]))
+        check("小预算截断留痕", bool(bout[0].get("handoff_truncated")),
+              str(bout[0]))
+        check("incomplete 原因保留",
+              bout[0]["handoff"].get("incomplete_reasons")
+              == ["missing_open_questions"])
+        total_b = len(json.dumps(bout, ensure_ascii=False, sort_keys=True))
+        check("小预算总量受控", total_b <= 900 + 400, f"chars={total_b}")
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

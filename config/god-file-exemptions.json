@@ -1,0 +1,8 @@
+{
+  "src/agent_stack/apps/swarm/doctor.py": {"max_lines": 7026, "reason": "存量上帝文件（Swarm doctor 十五面），已物理隔离在 apps/swarm；只许拆小不许增长"},
+  "src/agent_stack/flow/quad_runner.py": {"max_lines": 6032, "reason": "Quad 唯一引擎存量；已有 quad_verify_view/quad_human_text/quad_plan_views/quad_rebuttal/quad_checker_material 拆分先例，只许拆小不许增长"},
+  "scripts/life.py": {"max_lines": 4646, "reason": "存量自治入口脚本；只许拆小不许增长"},
+  "src/agent_stack/apps/swarm/views.py": {"max_lines": 4109, "reason": "存量 Swarm 视图面，已隔离；只许拆小不许增长"},
+  "src/agent_stack/apps/console.py": {"max_lines": 3797, "reason": "存量控制台数据层；只许拆小不许增长"},
+  "scripts/eval_paper.py": {"max_lines": 3601, "reason": "存量评估脚本；只许拆小不许增长"}
+}

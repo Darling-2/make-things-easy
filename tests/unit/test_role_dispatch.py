@@ -140,52 +140,6 @@ code = PC.ensure_verify({"agent": "executor", "write_set": ["a.py"],
 check("对照：executor 按产物类型做语法检查（不误塞标题检查）",
       "py_compile" in code[0] and "grep" not in code[0], str(code))
 
-# ── [6] 漏网时失败点带着角色名，而不是空消息异常 ───────────
-print("\n[6] 真的派下去时：BLOCKED + 角色名，不留 running 的尸体")
-if not sys.platform.startswith("linux"):
-    print("  - 跳过：这一段要 import flow.workstream（模块级 fcntl），"
-          "真判定在设备上跑；[1]–[5] 是纯逻辑，本地已经跑过了。")
-    if _bad:
-        print("失败项：" + "、".join(_bad))
-        sys.exit(1)
-    print(f"通过 {_ok} / 失败 0（[1]–[5]）；[6] 未跑")
-    sys.exit(0)
-from pathlib import Path  # noqa: E402
-
-from agent_stack.flow import workstream as WSR  # noqa: E402
-from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
-
-tmp = tempfile.mkdtemp()
-st = TopicStore(os.path.join(tmp, "life"))
-st.create("roletest", "整理报告", tag_for("human"))
-ws_ghost = Workstream(id="p9", part="一块", agent="ghost", goal="g",
-                      write_set=["x.md"], verify_commands=["test -s x.md"])
-st.save_workstreams("roletest", [ws_ghost])
-
-# worktree 这一段与"派错角色"无关，但它排在 agent_for 之前：不桩掉它，
-# 这个测试测的就是 git 而不是角色映射。桩到"能走到 agent_for"为止。
-wt = Path(tmp) / "wt"
-wt.mkdir(parents=True, exist_ok=True)
-_real_git, _real_wt = WSR.WS.ensure_git, WSR.WS.make_worktree
-WSR.WS.ensure_git = lambda *a, **k: None
-WSR.WS.make_worktree = lambda *a, **k: wt
-try:
-    res = WSR.run(topic="roletest", ws=ws_ghost, store=st,
-                  ws_root=Path(tmp) / "ws", log=lambda m: None)
-finally:
-    WSR.WS.ensure_git, WSR.WS.make_worktree = _real_git, _real_wt
-check("未知角色 → BLOCKED（不是崩，也不是伪装成上游不可用）",
-      res.state == WorkstreamState.BLOCKED.value, f"{res.state}｜{(res.note or '')[:120]}")
-check("失败原因里写着角色名和能派清单",
-      "ghost" in (res.note or "") and "planner" in (res.note or ""),
-      (res.note or "")[:160])
-stored = [w for w in st.load_workstreams("roletest") if w.id == "p9"]
-check("账本里的这条工作流也停在 blocked（不能只在内存里认输）",
-      bool(stored) and stored[0].state == WorkstreamState.BLOCKED.value,
-      stored[0].state if stored else "没有这条工作流")
-check("这不是 infra：没跑成的账要留给上游故障，派错人是计划缺陷",
-      res.infra is False, str(res.infra))
-
 print("\n" + "=" * 60)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

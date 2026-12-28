@@ -399,35 +399,6 @@ class CapacityPressureTests(unittest.TestCase):
         self.assertFalse(result.stopped)
         self.assertEqual(result.reason, "API saturated")
 
-    def test_workstream_and_assembly_deferral_do_not_charge_rounds(self):
-        from agent_stack.flow.assembly import AssemblyUnit
-        from agent_stack.flow.workstream import WorkUnit
-
-        deferred = AgentResult(rc=capacity.CAPACITY_DEFERRED_RC, deferred=True,
-                               reason="API saturated")
-        agent = Mock()
-        agent.act.return_value = deferred
-        verdict = Mock()
-        verdict.feedback_text.return_value = "fix"
-        verdict.actionable = []
-        verdict.route_to = ""
-
-        work = WorkUnit(ws=Mock(id="ws", agent="executor", model=""),
-                        agent=agent, store=Mock(), worktree=ROOT, rounds=1)
-        with patch.object(work, "_task", return_value=AgentTask()):
-            self.assertFalse(work.revise(verdict))
-        self.assertEqual(work.rounds, 1)
-        self.assertTrue(work.infra)
-        self.assertFalse(work.stopped)
-
-        assembly = AssemblyUnit(goal="goal", agent=agent, rounds=1)
-        with patch.object(assembly, "_task", return_value=AgentTask()):
-            self.assertFalse(assembly.revise(verdict))
-        self.assertEqual(assembly.rounds, 1)
-        self.assertTrue(assembly.infra)
-        self.assertTrue(assembly.deferred)
-        self.assertFalse(assembly.stopped)
-
     def test_model_layer_registers_reader(self):
         import agent_stack.gateways.model as model
         importlib.reload(model)

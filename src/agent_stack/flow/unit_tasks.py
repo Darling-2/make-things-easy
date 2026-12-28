@@ -179,14 +179,80 @@ def _rubric(raw, task_id: str) -> list[str]:
     return out
 
 
+#: planner 字段契约表：schema（C1 prompt）↔ normalize ↔ prompt 渲染
+#: （prompt_pack）↔ plan_check 四者共用同一词表。语义字段必须透传到
+#: executor/checker，不许白名单静默丢弃；未知字段进 extra 有界透传。
+TASK_FIELDS = (
+    "id", "kind", "purpose", "goal", "deliverable", "write_set",
+    "read_set", "inputs", "outputs", "ports", "verify_commands",
+    "rubric", "depends_on", "parallel", "approval", "outreach",
+    "requirement_ids", "edge_cases", "human_decisions", "docs_impact",
+    "cleanup", "ui_impact", "shared_context",
+)
+#: planner 别名字段（消费后不进 extra，避免重复渲染）。
+TASK_FIELD_ALIASES = frozenset({
+    "name", "part", "role_phase", "agent", "acceptance",
+    "evidence_checklist", "acceptance_rubric", "shared_contract",
+})
+#: 方案五要素（plan_advisories 检查、prompt_pack 下达 executor）。
+FIVE_ELEMENTS = ("edge_cases", "human_decisions", "docs_impact",
+                 "cleanup", "ui_impact")
+
+
+def _bounded_extra(value, *, depth: int = 0):
+    """未知字段有界透传：只留 JSON 形状，字符串/容器都封顶。"""
+    if depth > 3:
+        return "…[过深省略]"
+    if isinstance(value, dict):
+        return {str(k)[:80]: _bounded_extra(v, depth=depth + 1)
+                for k, v in list(value.items())[:16]}
+    if isinstance(value, (list, tuple)):
+        return [_bounded_extra(v, depth=depth + 1) for v in list(value)[:16]]
+    if isinstance(value, str):
+        return value[:1000]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:1000]
+
+
+def _path_list(raw, task_id: str, field: str) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise TaskPlanError(f"{task_id}: {field} 必须是列表")
+    out = []
+    for value in raw[:64]:
+        if not isinstance(value, str):
+            raise TaskPlanError(f"{task_id}: {field} 路径必须是字符串")
+        try:
+            normalized = WP.normalize_write_path(value)
+        except ValueError:
+            raise TaskPlanError(
+                f"{task_id}: {field} 路径必须是安全相对路径：{value!r}") from None
+        if normalized not in out:
+            out.append(normalized)
+    return out
+
+
 def task_track(task: dict) -> str:
-    """验收轨道：command（可执行命令）或 rubric（结构化证据核验清单）。"""
+    """验收轨道：command（可执行命令）或 rubric（结构化证据核验清单）。
+
+    判据顺序（purpose 定轨道，rubric 不能逃逸客观验证）：
+    explorer / discover|reference|design|deliver → rubric；
+    environment|build|verify|integrate → command，即使写了 rubric
+    也只是补充核验，不能替代可失败的 verify_commands。
+    purpose 缺失/未知时才按已声明的验收形状推断。
+    """
+    purpose = str(task.get("purpose") or "").strip().lower()
+    if task.get("kind") == "explorer" or purpose in RUBRIC_PURPOSES:
+        return "rubric"
+    if purpose in COMMAND_PURPOSES:
+        return "command"
     if [str(c).strip() for c in (task.get("verify_commands") or []) if str(c).strip()]:
         return "command"
     if [str(r).strip() for r in (task.get("rubric") or []) if str(r).strip()]:
-        return "rubric"
-    purpose = str(task.get("purpose") or "").strip().lower()
-    if task.get("kind") == "explorer" or purpose in RUBRIC_PURPOSES:
         return "rubric"
     return "command"
 
@@ -328,6 +394,24 @@ def normalize_plan(plan: dict) -> list[dict]:
             # plan_advisories 读 shared_context；别名不接等于写了也报没写。
             "shared_context": _advisory_text(
                 item.get("shared_context") or item.get("shared_contract")),
+            # 语义字段透传（字段契约表 TASK_FIELDS）：checker 批准的
+            # read_set/inputs/outputs/ports/approval/requirement_ids
+            # 必须到达 executor 与 plan_check，不许白名单静默丢弃。
+            "read_set": _path_list(item.get("read_set"), task_id, "read_set"),
+            "inputs": _bounded_extra(item.get("inputs")) if item.get("inputs") else [],
+            "outputs": _bounded_extra(item.get("outputs")) if item.get("outputs") else [],
+            "ports": _bounded_extra(item.get("ports")) if item.get("ports") else [],
+            "approval": _plain(item.get("approval"), field="approval",
+                               task_id=task_id).lower(),
+            "outreach": (_bounded_extra(item.get("outreach"))
+                         if isinstance(item.get("outreach"), dict) else {}),
+            "requirement_ids": _text_list(item.get("requirement_ids"), limit=32),
+            # 未知字段有界透传并标注来源：planner 写了语义就不能
+            # 在 normalize 这一跳消失；渲染时标为 planner 附加字段，
+            # 不冒充控制面指令。
+            "extra": {str(k): _bounded_extra(v) for k, v in item.items()
+                      if k not in TASK_FIELDS
+                      and k not in TASK_FIELD_ALIASES},
         })
     # 正向期只规划探索任务或简单任务直通都是合法的；不再硬性要求
     # 同时存在 explorer + executor。只保留 task DAG 的结构安全校验。
@@ -413,4 +497,5 @@ __all__ = ["TaskPlanError", "normalize_plan", "plan_parallelism",
            "plan_verify_timeout", "DEFAULT_VERIFY_TIMEOUT", "ready_wave",
            "task_result", "task_track", "normalize_execution_mode",
            "EXECUTION_MODES", "RUBRIC_PURPOSES", "COMMAND_PURPOSES",
-           "DEFAULT_PARALLEL_ENABLED", "DEFAULT_MAX_PARALLEL"]
+           "DEFAULT_PARALLEL_ENABLED", "DEFAULT_MAX_PARALLEL",
+           "TASK_FIELDS", "TASK_FIELD_ALIASES", "FIVE_ELEMENTS"]

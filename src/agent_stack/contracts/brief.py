@@ -598,32 +598,70 @@ def brief_to_markdown(brief) -> str:
 
 
 def brief_prompt_text(brief, limit: int = 2200) -> str:
-    """给规划/执行/终审提示词的紧凑任务书（有界）。"""
+    """给规划/执行/终审提示词的紧凑任务书（有界，章节预算装配）。
+
+    合同章节（交付物验收/非目标/假设/DoD）优先于 objective 长文：
+    objective 再长也不能把验收硬切掉。超预算逐节截断带标记，
+    省略的节显式列出，不静默丢。
+    """
     if not isinstance(brief, dict) or not brief:
         return ""
-    parts = [
-        # 不写 "目标：" 前缀：各提示词里 "目标：<unit goal>" 是 Unit 级锚点，
-        # 任务书是 Topic 级合同；同前缀会让"按目标定位当前 Unit"的解析串线。
-        f"任务书 objective：{_clean(brief.get('objective'))}",
-        f"任务类型：{_clean(brief.get('task_type'))}",
-    ]
+    limit = max(400, int(limit or 2200))
+    # 不写 "目标：" 前缀：各提示词里 "目标：<unit goal>" 是 Unit 级锚点，
+    # 任务书是 Topic 级合同；同前缀会让"按目标定位当前 Unit"的解析串线。
+    objective = _clean(brief.get("objective"))
+    sections: list[tuple[str, str, int]] = []  # (标题, 正文, 预算权重)
     dels = [d for d in (brief.get("deliverables") or []) if isinstance(d, dict)]
     if dels:
-        parts.append("交付物（逐条对齐）：")
-        for d in dels[:10]:
-            parts.append(
-                f"- [{_clean(d.get('id'))}] {_clean(d.get('name'))}："
-                f"{_clean(d.get('description'))}；验收：{_clean(d.get('acceptance'))}")
-    cons = [str(x) for x in (brief.get("constraints") or []) if str(x).strip()]
-    if cons:
-        parts.append("约束：" + "；".join(_clean(x) for x in cons[:6]))
+        sections.append(("交付物（逐条对齐）", "\n".join(
+            f"- [{_clean(d.get('id'))}] {_clean(d.get('name'))}："
+            f"{_clean(d.get('description'))}；验收：{_clean(d.get('acceptance'))}"
+            for d in dels[:10]), 40))
+    for key, label, weight in (
+            ("constraints", "约束", 10), ("non_goals", "不做范围", 10),
+            ("assumptions", "默认假设", 10),
+            ("definition_of_done", "完成定义 DoD", 14)):
+        rows = [str(x) for x in (brief.get(key) or []) if str(x).strip()]
+        if rows:
+            sections.append((label, "；".join(_clean(x) for x in rows[:8]),
+                             weight))
     rubric = [r for r in (brief.get("quality_rubric") or [])
               if isinstance(r, dict)]
     if rubric:
-        parts.append("质量评分标准：" + "；".join(
+        sections.append(("质量评分标准", "；".join(
             f"{_clean(r.get('label')) or _clean(r.get('dimension'))}="
-            f"{_clean(r.get('bar'))}" for r in rubric[:8]))
+            f"{_clean(r.get('bar'))}" for r in rubric[:8]), 12))
+    clar = [r for r in (brief.get("clarifications") or [])
+            if isinstance(r, dict)]
+    if clar:
+        sections.append(("待澄清（已采用默认答案）", "；".join(
+            # 避免「目标：」锚点串线（见 objective 注释）。
+            f"{_clean(r.get('question')).replace('目标：', '目标问题：')}→"
+            f"{_clean(r.get('default_assumption'))}"
+            for r in clar[:6]), 8))
+    header = f"任务类型：{_clean(brief.get('task_type'))}"
+    # objective 最多占 30% 预算，长目标截断留标记，合同节不陪葬。
+    obj_budget = max(160, limit * 3 // 10)
+    if len(objective) > obj_budget:
+        objective = objective[:obj_budget] + "…[objective 截断，完整见 BRIEF.md]"
+    head = f"任务书 objective：{objective}\n{header}"
+    room = limit - len(head) - 120  # 省略说明预留
+    total_weight = sum(w for _, _, w in sections) or 1
+    parts = [head]
+    omitted: list[str] = []
+    for label, body, weight in sections:
+        budget = max(120, room * weight // total_weight)
+        text = f"{label}：{body}"
+        if len(text) > budget:
+            if budget < 160:
+                omitted.append(label)
+                continue
+            text = text[:budget - 24] + "…[本节截断，完整见 BRIEF.md]"
+        parts.append(text)
+    if omitted:
+        parts.append("省略章节（预算不足）：" + "、".join(omitted)
+                     + "（完整任务书见 BRIEF.md）")
     text = "\n".join(parts)
-    if len(text) > limit:
-        text = text[: max(0, limit - 24)] + "\n…（完整任务书见 BRIEF.md）"
+    if len(text) > limit:  # 兜底：仍超限只切尾部并留标记
+        text = text[:limit - 24] + "\n…（完整任务书见 BRIEF.md）"
     return text

@@ -335,6 +335,42 @@ def _summary(rep: dict) -> str:
             "（报告型侦察，不拦门；--json 看全文）")
 
 
+
+#: 上帝文件增长闸（批F）：存量豁免名单在 config/god-file-exemptions.json
+#: （{文件: {max_lines, reason}}）。新文件 ≥GOD_FILE_LINES、或存量文件
+#: 超过豁免上限增长，hygiene 直接红——拆分速度跑不过增长速度的根治。
+#: 豁免只能调低或删行（拆小了就收紧），调高必须在 reason 里说明并人审。
+def god_file_violations(stack: Path) -> list[dict]:
+    cfg_path = stack / "config" / "god-file-exemptions.json"
+    try:
+        exemptions = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 # noqa: swallow（豁免表读不到按空表：所有上帝文件都红，fail-closed）
+        exemptions = {}
+    if not isinstance(exemptions, dict):
+        exemptions = {}
+    bad: list[dict] = []
+    for root in DEAD_SCAN_ROOTS:
+        for p in sorted((stack / root).rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            try:
+                lines = len(p.read_text(encoding="utf-8",
+                                        errors="replace").splitlines())
+            except OSError:  # noqa: swallow（读不了的文件 lint 独立报）
+                continue
+            if lines < GOD_FILE_LINES:
+                continue
+            rel = p.relative_to(stack).as_posix()
+            ex = exemptions.get(rel)
+            cap = ex.get("max_lines") if isinstance(ex, dict) else None
+            if not isinstance(cap, int) or lines > cap:
+                bad.append({"file": rel, "lines": lines,
+                            "exempt_cap": cap,
+                            "why": "新上帝文件无豁免" if cap is None
+                            else f"存量上帝文件增长超豁免上限 {cap}"})
+    return bad
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="hygiene")
     ap.add_argument("--summary", action="store_true", help="只打印一行摘要")
@@ -343,6 +379,11 @@ def main() -> int:
                     help="扫描指定项目工作区（终审卫生档案），打印那一节材料")
     args = ap.parse_args()
 
+    god_bad = god_file_violations(STACK)
+    for v in god_bad:
+        print(f"  ✗ 上帝文件增长闸：{v['file']} {v['lines']} 行"
+              f"（{v['why']}；拆分或在 config/god-file-exemptions.json"
+              f" 写明理由调豁免）")
     if args.workspace:
         sec = OH.workspace_section(Path(args.workspace))
         print(sec or f"✓ 工作区干净（无重复/零引用/文档失效发现）")
@@ -351,7 +392,7 @@ def main() -> int:
     rep = collect()
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
-        return 0
+        return 1 if god_bad else 0
     if not args.summary:
         # 报告落盘走 PSTATE（JSON 读写棘轮认它；直接 write_text 会撑红 L2）
         name = f"hygiene/report-{datetime.now().strftime('%Y%m%d')}.json"
@@ -368,7 +409,7 @@ def main() -> int:
                 print(f"  · {json.dumps(r, ensure_ascii=False)[:150]}")
         print(f"\n全文落盘：~/life/{name}")
     print(_summary(rep))
-    return 0
+    return 1 if god_bad else 0
 
 
 if __name__ == "__main__":

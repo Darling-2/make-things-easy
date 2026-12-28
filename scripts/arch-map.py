@@ -45,9 +45,25 @@ if hasattr(sys.stdout, "reconfigure"):
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "src"))
 
-LAYERS = ["contracts", "ports", "runtime", "gateways", "agents", "flow",
-          "apps"]
-RANK = {n: i for i, n in enumerate(LAYERS)}
+#: 分层秩的**唯一事实源**（2026-12-29 批F 收敛：此前 arch-map 7 层、
+#: test-architecture A4 旧表、A11 V3_RANK 三套并存且口径不一）。
+#: test-architecture 直接 import 本表，不再自带副本。数字小=更基础，
+#: 只许 import ≤ 自己的层；含函数内延迟 import（AST 全树扫描）。
+LAYER_RANK = {
+    "contracts": 0, "ports": 0, "core": 0, "runtime": 0,
+    "store": 1, "gateways": 2, "llm": 3, "ops": 4,
+    "agents": 5, "flow": 6, "apps": 7,
+}
+#: 顶层单文件模块（src/agent_stack/*.py）的层归属：config/limits/dep_parser
+#: 是基础配置面（0），wiring 是组装根（7，只许被入口引用）。
+TOP_MODULE_RANK = {"config": 0, "limits": 0, "dep_parser": 0, "wiring": 7}
+#: 具名分层例外（文件, 目标层）→ 理由：只许叶子工具级依赖，新增必须写理由。
+LAYER_EXCEPTIONS = {
+    ("limits.py", "store"): "limits 落盘只用 store.jsonio.atomic_json 叶子工具；"
+                            "runtime 反过来 import limits，秩上只能同为基础面",
+}
+LAYERS = sorted(LAYER_RANK, key=lambda n: (LAYER_RANK[n], n))
+RANK = LAYER_RANK
 
 
 def _src() -> Path:
@@ -61,14 +77,23 @@ def _imports(path: Path) -> set[str]:
     except (OSError, SyntaxError):
         return set()
     out: set[str] = set()
+    pkg = ["agent_stack", *path.relative_to(_src()).parts[:-1]] \
+        if _src() in path.parents else ["agent_stack"]
     for n in ast.walk(tree):
-        mod = ""
-        if isinstance(n, ast.ImportFrom) and n.module:
-            mod = n.module
+        mods: list[str] = []
+        if isinstance(n, ast.ImportFrom):
+            if n.level:
+                base = pkg[:len(pkg) - (n.level - 1)]
+                mods = [".".join(base + (n.module.split(".") if n.module else []))]
+            elif n.module:
+                mods = [n.module]
+                if n.module == "agent_stack":
+                    mods += [f"agent_stack.{a.name}" for a in n.names]
         elif isinstance(n, ast.Import):
-            mod = n.names[0].name if n.names else ""
-        if mod.startswith("agent_stack."):
-            out.add(mod.split(".")[1])
+            mods = [a.name for a in n.names]
+        for mod in mods:
+            if mod.startswith("agent_stack."):
+                out.add(mod.split(".")[1])
     return out
 
 
@@ -83,6 +108,14 @@ RETIRED_LEGACY_MODULES = {
     "agent_stack.flow.decompose",
     "agent_stack.flow.microfix",
     "agent_stack.flow.turnaround",
+    # 2026-12-29 批F：无生产 import 证明后物理删除（impl_budget 已迁
+    # budget_envelope；final_review 保留）。复制回来即红。
+    "agent_stack.flow.budget",
+    "agent_stack.flow.assembly",
+    "agent_stack.flow.delivery_gate",
+    "agent_stack.flow.escalation",
+    "agent_stack.flow.slots",
+    "agent_stack.flow.workstream",
 }
 
 
@@ -152,19 +185,31 @@ def scan() -> dict:
     # 方向判定用真实 import 重新算一遍（console 的 edges 是计数，方向要单独判）
     bad: list[dict] = []
     for p in _src().rglob("*.py"):
-        try:
-            me = p.relative_to(_src()).parts[0]
-        except ValueError:  # noqa: swallow（不在 src 之下的文件算不出层名，跳过它）
+        if "__pycache__" in p.parts:
             continue
-        if me not in RANK:
-            continue
-        for other in _imports(p):
-            if other not in RANK or other == me:
+        rel = p.relative_to(_src())
+        if len(rel.parts) == 1:  # 顶层单文件模块
+            me = rel.stem
+            my_rank = TOP_MODULE_RANK.get(me)
+            if my_rank is None:
                 continue
-            if RANK[other] > RANK[me]:
-                bad.append({"file": p.relative_to(_src()).as_posix(),
+        else:
+            me = rel.parts[0]
+            my_rank = RANK.get(me)
+            if my_rank is None:
+                continue
+        for other in _imports(p):
+            if other == me:
+                continue
+            other_rank = RANK.get(other, TOP_MODULE_RANK.get(other))
+            if other_rank is None:
+                continue
+            if (rel.as_posix(), other) in LAYER_EXCEPTIONS:
+                continue
+            if other_rank > my_rank:
+                bad.append({"file": rel.as_posix(),
                             "from": me, "to": other,
-                            "why": f"{me}({RANK[me]}) → {other}({RANK[other]}) 向上"})
+                            "why": f"{me}({my_rank}) → {other}({other_rank}) 向上"})
     data["violations"] = bad
     data["isolation"] = scan_isolation()
     return data

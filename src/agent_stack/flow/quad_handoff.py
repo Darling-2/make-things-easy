@@ -18,9 +18,10 @@ import re
 from agent_stack.agents.handoff_filter import (
     FilterPolicy, HandoffPayload, filter_handoff)
 
-#: 父级整合 prompt 使用裁剪 context 的开关。默认关：关时父级拿到的
-#: child_results 与接线前逐字节一致；开时每子节点多带 handoff_context
-#: （裁剪渲染文本）与 handoff_filter 留痕（dropped/truncated）。
+#: 父级整合 prompt 使用裁剪 context 的开关。默认开：父级 summary
+#: 是裁剪渲染文本（decisions/risks 优先保留）并带 dropped/truncated
+#: 留痕，而不是报告前 500 字；显式 0/false/off/no 才关，关时回退
+#: 报告头截断（旧行为，仅作逃生舱）。
 ENV_HANDOFF_FILTER = "AGENT_STACK_HANDOFF_FILTER"
 #: 裁剪预算字符数（可选覆盖，非法值回退默认并在留痕里注明口径）。
 ENV_HANDOFF_FILTER_BUDGET = "AGENT_STACK_HANDOFF_FILTER_BUDGET"
@@ -35,18 +36,47 @@ _FIELDS = {
 }
 
 
-def _clean_items(text: str, *, limit: int = 8, chars: int = 300) -> list[str]:
+def _clean_items_traced(text: str, *, limit: int = 8,
+                        chars: int = 300) -> tuple[list[str], dict]:
+    """抽取条目 + 截断留痕：超条数/超长/重复都不静默消失。
+
+    返回 (items, trace)；trace 只在真有损失时非空，含 dropped
+    （超 limit 未收条数）、duplicates、truncated_items/truncated_chars。
+    单条超长保留头部并加截断标记，父级能看出这条不完整。
+    """
     items: list[str] = []
+    dropped = duplicates = truncated_items = truncated_chars = 0
     for raw in str(text or "").splitlines():
-        line = raw.strip().strip("-*•0123456789.、)） ").strip()
+        # 只剥行首的 bullet/编号：旧 strip(字符集) 会把行尾数字
+        # 一起剥掉（"风险1"→"风险"），不同条目被误判重复丢弃。
+        line = re.sub(r"^[-*•]\s*", "", raw.strip())
+        line = re.sub(r"^\d+[.、)）]\s*", "", line).strip()
         if not line or line.startswith("#") or line.startswith("```"):
             continue
-        line = line[:chars]
-        if line not in items:
-            items.append(line)
+        if len(line) > chars:
+            truncated_items += 1
+            truncated_chars += len(line) - chars
+            line = line[:chars] + "…[截断]"
+        if line in items:
+            duplicates += 1
+            continue
         if len(items) >= limit:
-            break
-    return items
+            dropped += 1
+            continue
+        items.append(line)
+    trace: dict = {}
+    if dropped:
+        trace["dropped"] = dropped
+    if duplicates:
+        trace["duplicates"] = duplicates
+    if truncated_items:
+        trace["truncated_items"] = truncated_items
+        trace["truncated_chars"] = truncated_chars
+    return items, trace
+
+
+def _clean_items(text: str, *, limit: int = 8, chars: int = 300) -> list[str]:
+    return _clean_items_traced(text, limit=limit, chars=chars)[0]
 
 
 def _sections(report: str) -> dict[str, str]:
@@ -94,12 +124,14 @@ def build_payload(handoff: dict, *, from_unit: str = "",
 
 
 def handoff_filter_enabled() -> bool:
-    """父级裁剪开关：仅显式 1/true/on/yes 才开，写错词按关处理。
+    """父级裁剪开关：默认开，仅显式 0/false/off/no 才关。
 
-    与 checker 面板开关同口径：笔误不能悄悄改变父级 prompt 形状。
+    裁剪带 dropped/truncated 留痕且 decisions/risks 优先保留，
+    默认开不会静默丢信息；关掉反而回到报告前 500 字硬截断。
+    写错词按默认开处理——笔误不能悄悄把保真通道关掉。
     """
-    return os.environ.get(ENV_HANDOFF_FILTER, "").strip().lower() in (
-        "1", "true", "on", "yes")
+    return os.environ.get(ENV_HANDOFF_FILTER, "").strip().lower() not in (
+        "0", "false", "off", "no")
 
 
 def parent_context(handoff: dict, *, from_unit: str = "",
@@ -154,6 +186,7 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
     """
     sections = _sections(report)
     handoff: dict[str, object] = {"schema": HANDOFF_SCHEMA}
+    truncation: dict[str, dict] = {}
     for field, aliases in _FIELDS.items():
         text = ""
         for alias in aliases:
@@ -163,7 +196,10 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
                     break
             if text:
                 break
-        handoff[field] = _clean_items(text)
+        items, trace = _clean_items_traced(text)
+        handoff[field] = items
+        if trace:
+            truncation[field] = trace
     deliverables = []
     for row in manifest or []:
         if not isinstance(row, dict):
@@ -182,7 +218,25 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
                 # 父级按 path 找文件会拿到另一份内容还不自知。
                 "snapshot": str(row.get("snapshot") or "")[:300],
             })
+    if len(deliverables) > 24:
+        truncation["deliverables"] = {"dropped": len(deliverables) - 24}
     handoff["deliverables"] = deliverables[:24]
+    # 指纹完整性：sha256 已给出就必须像 sha256（64 位 hex）。
+    # 格式坏的指纹比没有指纹更危险——父级会拿它做校验并误判
+    # 内容一致。缺指纹只计数留痕，不冒充已校验。
+    integrity_errors: list[str] = []
+    fingerprint_missing = 0
+    for row in handoff["deliverables"]:
+        sha = str(row.get("sha256") or "")
+        if not sha:
+            fingerprint_missing += 1
+        elif not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            integrity_errors.append(
+                f"invalid_artifact_fingerprint:{row.get('path') or '?'}")
+    if fingerprint_missing:
+        handoff["fingerprint_missing"] = fingerprint_missing
+    if integrity_errors:
+        handoff["integrity_errors"] = integrity_errors
     verification = []
     for task_id, row in sorted((task_runs or {}).items()):
         if not isinstance(row, dict):
@@ -197,9 +251,29 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
             "model": str(row.get("model") or "")[:120],
             "error": str(row.get("error") or "")[:300],
         })
+    if len(verification) > 24:
+        truncation["verification"] = {"dropped": len(verification) - 24}
     handoff["verification"] = verification[:24]
-    handoff["complete"] = bool(
-        handoff["decisions"] and (handoff["deliverables"] or verification))
+    if truncation:
+        handoff["truncation"] = truncation
+    # complete 更严：decisions + 交付/验证证据之外，risks 与
+    # open_questions 必须显式出现（没有就写“无”，assembler 提示
+    # 已如此要求）；缺失或指纹坏都标 incomplete_reasons，
+    # outcome 随之 in_progress，不把没交代风险的交接冒充完成。
+    incomplete: list[str] = []
+    if not handoff["decisions"]:
+        incomplete.append("missing_decisions")
+    if not (handoff["deliverables"] or handoff["verification"]):
+        incomplete.append("missing_deliverables_or_verification")
+    if not handoff["risks"]:
+        incomplete.append("missing_risks")
+    if not handoff["open_questions"]:
+        incomplete.append("missing_open_questions")
+    incomplete.extend(integrity_errors)
+    handoff["complete"] = not incomplete
+    if incomplete:
+        handoff["incomplete_reasons"] = incomplete
+        handoff["incomplete_reason"] = ";".join(incomplete)
     handoff["payload"] = build_payload(
         handoff, from_unit=from_unit, to_unit=to_unit)
     return handoff

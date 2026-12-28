@@ -121,7 +121,8 @@ class TaskPackTest(unittest.TestCase):
                 feedback="returncode=1 失败", sibling_contracts=[{"k": "v"}],
                 brief_path=str(Path(td) / "BRIEF.md"))
             self.assertEqual(set(pack),
-                             {"TASK.md", "FEEDBACK.md", "VISIBILITY.md", "RECALLED.md"})
+                             {"TASK.md", "FEEDBACK.md", "VISIBILITY.md",
+                              "RECALLED.md", "pack_manifest.json"})
             self.assertTrue(Path(pack["TASK.md"]).is_absolute())
             task_md = Path(pack["TASK.md"]).read_text(encoding="utf-8")
             for piece in ("Unit 总目标", "实现函数 x", "pytest -q", "有测试",
@@ -162,7 +163,7 @@ class TaskPackTest(unittest.TestCase):
             pack = PP.write_task_pack(
                 td, pack_name="task-x", role="executor", unit_id="u1",
                 unit_goal="Unit 目标", task=self._task(), context_json="{}")
-            self.assertEqual(set(pack), {"TASK.md"})
+            self.assertEqual(set(pack), {"TASK.md", "pack_manifest.json"})
             self.assertFalse((Path(td) / "prompts" / "task-x" / "FEEDBACK.md").exists())
             self.assertFalse((Path(td) / "prompts" / "task-x" / "VISIBILITY.md").exists())
 
@@ -203,12 +204,64 @@ class TaskPackTest(unittest.TestCase):
                 td, pack_name="task-x", role="explorer", unit_id="u1",
                 unit_goal="Unit 目标", task=self._task(),
                 context_json="{}")
-            self.assertEqual(set(pack), {"TASK.md"})
+            self.assertEqual(set(pack), {"TASK.md", "pack_manifest.json"})
             task_md = Path(pack["TASK.md"]).read_text(encoding="utf-8")
             self.assertIn("PLAN_CHANGE", task_md)
             self.assertNotIn("DELEGATION_JSON", task_md)
             self.assertNotIn("## 父树契约", task_md)   # 空契约/空上下文不写噪音小节
             self.assertNotIn("## 继承上下文", task_md)
+
+
+class SiblingContractsAndManifestTest(unittest.TestCase):
+    def test_sibling_contracts_never_cut_into_invalid_json(self):
+        contracts = [{
+            "provider_id": f"unit-{i}", "consumer_id": "parent",
+            "interface_name": f"api-{i}", "version": "1",
+            "interface": "x" * 500, "notes": "y" * 500,
+        } for i in range(10)]
+        text = PP.sibling_contracts_json(contracts)
+        data = json.loads(text)  # 旧 [:1800] 在这里直接 JSONDecodeError
+        self.assertLessEqual(len(text), 1800)
+        self.assertTrue(data["contracts"])
+        self.assertEqual(data["contracts"][0]["provider_id"], "unit-0")
+        self.assertGreater(data["dropped_contracts"], 0)
+        self.assertTrue(data["truncated_fields"])
+        # 装得下时形状不变（list 原样）。
+        small = PP.sibling_contracts_json([{"k": "v"}])
+        self.assertEqual(json.loads(small), [{"k": "v"}])
+        # 两条渲染路径都走合法 JSON。
+        md = PP.task_markdown(role="executor", unit_id="u", unit_goal="g",
+                              task={"id": "t"}, context_json="{}",
+                              sibling_contracts=contracts)
+        self.assertIn("dropped_contracts", md)
+
+    def test_pack_manifest_receipt_and_prune_keeps_it(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            pack = PP.write_text_pack(td, "task-x", {"TASK.md": "目标\n",
+                                                     "FEEDBACK.md": "缺陷\n"})
+            self.assertIn("pack_manifest.json", pack)
+            manifest = json.loads(
+                Path(pack["pack_manifest.json"]).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema"], "prompt_pack_manifest_v1")
+            by_name = {f["name"]: f for f in manifest["files"]}
+            self.assertEqual(
+                by_name["TASK.md"]["sha256"],
+                hashlib.sha256("目标\n".encode()).hexdigest())
+            self.assertEqual(by_name["TASK.md"]["bytes"],
+                             len("目标\n".encode()))
+            self.assertEqual(len(manifest["pack_sha"]), 64)
+            # 返工重写：FEEDBACK 被 prune，manifest 保留并更新为新回执。
+            pack2 = PP.write_text_pack(td, "task-x", {"TASK.md": "新目标\n"},
+                                       prune=True)
+            self.assertEqual(set(pack2), {"TASK.md", "pack_manifest.json"})
+            self.assertFalse(
+                (Path(td) / "prompts" / "task-x" / "FEEDBACK.md").exists())
+            manifest2 = json.loads(
+                Path(pack2["pack_manifest.json"]).read_text(encoding="utf-8"))
+            self.assertNotEqual(manifest2["pack_sha"], manifest["pack_sha"])
+            self.assertEqual([f["name"] for f in manifest2["files"]],
+                             ["TASK.md"])
 
 
 class InlineFallbackTest(unittest.TestCase):
@@ -426,6 +479,277 @@ class QuadRunnerPromptDeliveryTest(unittest.TestCase):
         self.assertIn("不要要求汇总报告本身登记进 manifest",
                       _C3_MATERIAL_CONTRACT)
         self.assertIn("不是任务交付物", _C3_MATERIAL_CONTRACT)
+
+
+
+class FeedbackRenderTest(unittest.TestCase):
+    """批A：反馈保真 / task 归属 / vague 分流 / REBUTTAL 闭环负向测试。"""
+
+    VERDICT = {
+        "verdict": "revise",
+        "reasons": ["核心逻辑有空指针"],
+        "suggestions": ["补一个空输入单测"],
+        "uncertainties": ["并发路径未覆盖"],
+        "route_to": "explorer",
+        "issues": [
+            {"where": "src/a.py:42", "what": "空指针", "fix": "判空返回默认值",
+             "severity": "blocker", "category": "correctness",
+             "repro": {"cmd": "python -m pytest tests/test_a.py",
+                       "expected": "通过", "actual": "TypeError"}},
+            {"where": "src/xa.py:7", "what": "命名不清", "fix": "改名",
+             "severity": "major", "category": "style"},
+            {"where": "", "what": "感觉不够好", "fix": "",
+             "severity": "blocker", "category": "correctness"},
+        ],
+    }
+
+    def test_render_keeps_all_fields_and_defect_ids(self):
+        from agent_stack.flow import feedback_render as FR
+        defects = FR.annotate_defects(self.VERDICT, gate="E1", round_no=2)
+        text = FR.render_feedback(self.VERDICT, gate="E1", round_no=2,
+                                  defects=defects)
+        for needle in ("核心逻辑有空指针", "src/a.py:42", "判空返回默认值",
+                       "blocker/correctness", "python -m pytest",
+                       "补一个空输入单测", "并发路径未覆盖",
+                       "待补证缺陷", "感觉不够好", "route_to",
+                       "不自动换人"):
+            self.assertIn(needle, text)
+        ids = [d["defect_id"] for d in defects]
+        self.assertEqual(len(ids), len(set(ids)))
+        for defect_id in ids:
+            self.assertIn(defect_id, text)
+            self.assertTrue(defect_id.startswith("E1-r2-"), defect_id)
+        # 确定性：同输入重渲染 ID 不变
+        again = FR.annotate_defects(self.VERDICT, gate="E1", round_no=2)
+        self.assertEqual(ids, [d["defect_id"] for d in again])
+
+    def test_attribution_exact_path_not_substring(self):
+        from agent_stack.flow import feedback_render as FR
+        tasks = [{"id": "t1", "kind": "executor", "write_set": ["src/a.py"]},
+                 {"id": "t2", "kind": "executor", "write_set": ["src/xa.py"]}]
+        defects = FR.annotate_defects(self.VERDICT, gate="E1", round_no=1)
+        assigned, unassigned = FR.attribute_defects(defects, tasks)
+        self.assertEqual([d["where"] for d in assigned["t1"]], ["src/a.py:42"])
+        self.assertEqual([d["where"] for d in assigned["t2"]], ["src/xa.py:7"])
+        self.assertEqual(len(unassigned), 1)
+        self.assertEqual(unassigned[0]["attribution"], "unassigned")
+
+    def test_vague_does_not_block_pass(self):
+        from agent_stack.contracts.review import Defect, Verdict
+        vague = Verdict(verdict="pass", issues=[
+            Defect(where="", what="感觉不够好", fix="", severity="blocker")])
+        self.assertTrue(vague.passed)
+        hard = Verdict(verdict="pass", issues=[
+            Defect(where="a.py:1", what="错", fix="改", severity="blocker")])
+        self.assertFalse(hard.passed)
+        self.assertIn("待补证", vague.feedback_text())
+
+    def test_rebuttal_unknown_id_and_no_evidence_rejected(self):
+        from agent_stack.flow import feedback_render as FR
+        known = {"E1-r1-1-deadbeef"}
+        out = (
+            'REBUTTAL_JSON: {"defect_id": "E1-r1-1-deadbeef", '
+            '"claim": "已判空", "evidence": ["pytest 3 passed"]}\n'
+            'REBUTTAL_JSON: {"defect_id": "E1-r9-9-00000000", '
+            '"claim": "伪造", "evidence": ["x"]}\n'
+            'REBUTTAL_JSON: {"claim": "无 id", "evidence": ["x"]}\n'
+            'REBUTTAL_JSON: {"defect_id": "E1-r1-1-deadbeef", '
+            '"claim": "无证据", "evidence": []}\n'
+            'REBUTTAL_JSON: 不是JSON\n')
+        entries, errors = FR.parse_rebuttals(out)
+        records = FR.validate_rebuttals(entries, known, errors)
+        statuses = [r["status"] for r in records]
+        self.assertEqual(statuses.count("pending_checker_review"), 1)
+        self.assertEqual(statuses.count("rejected"), 4)
+        pending = [r for r in records
+                   if r["status"] == "pending_checker_review"][0]
+        self.assertIn("未撤回", pending["reason"])
+
+
+class FeedbackQuadWiringTest(unittest.TestCase):
+    """_reject/_schedule_task_rework/_record_rebuttals 真接线（非替身）。"""
+
+    ENV_KEYS = ("AGENT_STACK_HOME", "AGENT_STACK_TOPICS",
+                "AGENT_STACK_LIFE_DIR", "AGENT_STACK_WORKTREES",
+                "AGENT_STACK_TEST", "AGENT_STACK_PROMPT_FILES")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pp-runner-test-")
+        self.home = Path(self.tmp.name)
+        self.saved = {k: os.environ.get(k) for k in self.ENV_KEYS}
+        os.environ["AGENT_STACK_HOME"] = str(self.home)
+        os.environ["AGENT_STACK_TOPICS"] = str(self.home / "topics")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(self.home / "life")
+        os.environ["AGENT_STACK_WORKTREES"] = str(self.home / "worktrees")
+        os.environ["AGENT_STACK_TEST"] = "1"
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _build(self):
+        from agent_stack.store.topic import TopicStore, tag_for
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.flow.quad_runner import QuadContext
+        topics = TopicStore()
+        name = "pp-runner"
+        goal = "交付一个可验证的工具"
+        topics.create(name, goal, tag_for("human"))
+        topics.ensure_workspace(name)
+        topics.set_phase(name, "received", engine_version="quad_step_v1",
+                         unit_id="root", root_topic_id="root")
+        long_ctx = "父级很长的背景材料 " * 300
+        qs = QuadStore(topics, name)
+        qs.init_root("root", goal, {"root_goal": goal,
+                                    "parent_brief": long_ctx,
+                                    "root_context": long_ctx})
+        u = qs.load("root")
+        ctx = QuadContext(topics=topics, topic=name, root_id="root",
+                          llm=lambda *a, **k: {}, session=lambda *a, **k: (0, ""),
+                          checker=lambda *a, **k: {})
+        task = {"id": "t1", "kind": "executor", "goal": "实现工具核心",
+                "purpose": "build", "deliverable": "tool.txt",
+                "write_set": ["tool.txt"],
+                "verify_commands": ["test -s tool.txt"]}
+        return ctx, u, task
+
+
+    def _tasks(self):
+        return [
+            {"id": "t1", "kind": "executor", "goal": "改 a",
+             "write_set": ["src/a.py"], "depends_on": []},
+            {"id": "t2", "kind": "executor", "goal": "改 xa",
+             "write_set": ["src/xa.py"], "depends_on": []},
+            {"id": "t3", "kind": "executor", "goal": "下游整合",
+             "write_set": ["src/c.py"], "depends_on": ["t1"]},
+        ]
+
+    def test_schedule_rework_filters_per_task(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx, u, _task = self._build()
+        targets = QR._schedule_task_rework(
+            ctx, u, dict(FeedbackRenderTest.VERDICT), self._tasks(),
+            kind="executor", label="E1")
+        self.assertEqual(targets, ["t1", "t2", "t3"])
+        node = ctx.topics.dir(ctx.topic) / "nodes" / "root"
+        fb1 = json.loads((node / "task_feedback" / "executor-t1.json")
+                         .read_text(encoding="utf-8"))
+        self.assertIn("src/a.py:42", fb1["feedback"])
+        self.assertNotIn("src/xa.py:7", fb1["feedback"])
+        self.assertIn("未归属", fb1["feedback"])  # vague 未归属显式标注
+        self.assertTrue(fb1["defect_ids"])
+        fb3 = json.loads((node / "task_feedback" / "executor-t3.json")
+                         .read_text(encoding="utf-8"))
+        self.assertIn("连带重跑", fb3["feedback"])
+        self.assertNotIn("空指针", fb3["feedback"].split("连带重跑")[1]
+                         .split("检查者结论理由")[0])
+        self.assertEqual(fb3["defects"], [])
+
+    def test_reject_renders_structured_and_vague_refunds_round(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx, u, _task = self._build()
+        # 先记一轮，模拟 _check 已计数
+        fresh = ctx.store.load("root")
+        ctx.store.update("root", expected_rev=fresh.rev,
+                         rounds={"C1": 1})
+        verdict = {"verdict": "revise", "reasons": ["感觉不够好"],
+                   "issues": [{"where": "", "what": "感觉不够好", "fix": "",
+                               "severity": "blocker"}]}
+        action, _msg = QR._reject(ctx, ctx.store.load("root"), "C1",
+                                  "MICRO_PLANNING", verdict)
+        self.assertEqual(action, "stay")
+        # vague-only：轮次退还，不烧返工轮次
+        self.assertEqual(ctx.store.load("root").rounds.get("C1"), 0)
+        node = ctx.topics.dir(ctx.topic) / "nodes" / "root"
+        feedback = (node / "micro_planning_feedback.txt").read_text(
+            encoding="utf-8")
+        self.assertIn("待补证缺陷", feedback)
+        self.assertIn("C1-r1-1-", feedback)
+        events = (node / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("unit.rework.vague_defect_refund", events)
+
+    def test_record_rebuttals_events_and_pending_only(self):
+        from agent_stack.flow import feedback_render as FR
+        from agent_stack.flow import quad_runner as QR
+        ctx, u, task = self._build()
+        defects = FR.annotate_defects(FeedbackRenderTest.VERDICT,
+                                      gate="E1", round_no=1)
+        feedback_text = json.dumps({"defects": defects}, ensure_ascii=False)
+        good_id = defects[0]["defect_id"]
+        out = (f'REBUTTAL_JSON: {{"defect_id": "{good_id}", '
+               '"claim": "已判空", "evidence": ["pytest passed"]}\n'
+               'REBUTTAL_JSON: {"defect_id": "E1-r1-1-00000000", '
+               '"claim": "伪造", "evidence": ["x"]}')
+        records = QR._record_rebuttals(ctx, u, task, out, feedback_text)
+        self.assertEqual([r["status"] for r in records],
+                         ["pending_checker_review", "rejected"])
+        node = ctx.topics.dir(ctx.topic) / "nodes" / "root"
+        events = (node / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"unit.rework.rebuttal"', events)
+        self.assertIn("unit.rework.rebuttal_rejected", events)
+        self.assertNotIn("rebuttal.accepted", events)
+
+class MaterialContractTest(unittest.TestCase):
+    """批D：checker 材料装配/字段契约下达/brief 章节预算。"""
+
+    def test_gate_prompt_contract_first_dedupe_and_omitted(self):
+        from agent_stack.ops import checker as CK
+        evidence = "## Diff\n" + ("+line\n" * 400)
+        material = ("## Diff\n" + ("+line\n" * 400)
+                    + "\n\n## Task Specs\nCONTRACT-MARKER verify=test -s a.py"
+                    + "\n\n## Report\n" + ("report " * 3000))
+        prompt = CK.gate_prompt(material, gate="execute", evidence=evidence)
+        self.assertIn("CONTRACT-MARKER", prompt)
+        self.assertEqual(prompt.count("## Diff"), 1)  # evidence 去重
+        self.assertIn("材料装配说明", prompt)
+        self.assertLess(prompt.index("CONTRACT-MARKER"),
+                        prompt.index("## Report"))
+
+    def test_task_contract_lines_five_and_upstream(self):
+        task = {"id": "t2", "depends_on": ["t1"], "read_set": ["a.py"],
+                "inputs": ["in"], "ports": [{"name": "api"}],
+                "approval": "external_contact", "requirement_ids": ["r1"],
+                "edge_cases": ["空输入"], "human_decisions": ["无"],
+                "docs_impact": "README", "cleanup": "删旧实现",
+                "ui_impact": "无", "extra": {"custom": "x"}}
+        md = PP.task_markdown(
+            role="executor", unit_id="u", unit_goal="g", task=task,
+            context_json="{}",
+            upstream=[{"id": "t1", "goal": "上游目标",
+                       "deliverable": "a.py", "write_set": ["a.py"]}])
+        for marker in ("依赖上游", "上游目标", "read_set", "ports",
+                       "external_contact", "requirement_ids",
+                       "edge_cases", "human_decisions", "docs_impact",
+                       "cleanup", "ui_impact", "planner 附加字段"):
+            self.assertIn(marker, md)
+        inline = PP.task_inline_fallback(
+            role="executor", unit_id="u", unit_goal="g", task=task,
+            context_json="{}")
+        self.assertIn("edge_cases", inline)
+        self.assertIn("依赖上游", inline)
+
+    def test_brief_long_objective_keeps_contract_sections(self):
+        from agent_stack.contracts.brief import brief_prompt_text
+        brief = {
+            "objective": "长目标" * 2000, "task_type": "build_tool",
+            "deliverables": [{"id": "d1", "name": "产物",
+                              "description": "说明",
+                              "acceptance": "ACCEPT-MARKER"}],
+            "constraints": ["约束一"], "non_goals": ["NONGOAL-MARKER"],
+            "assumptions": ["ASSUME-MARKER"],
+            "definition_of_done": ["DOD-MARKER"],
+            "quality_rubric": [{"dimension": "correctness",
+                                "label": "正确", "bar": "达标"}],
+        }
+        text = brief_prompt_text(brief, limit=1400)
+        self.assertLessEqual(len(text), 1400)
+        for marker in ("ACCEPT-MARKER", "NONGOAL-MARKER",
+                       "ASSUME-MARKER", "DOD-MARKER"):
+            self.assertIn(marker, text)
 
 
 if __name__ == "__main__":

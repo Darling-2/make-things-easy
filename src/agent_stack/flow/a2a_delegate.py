@@ -54,8 +54,16 @@ ON_FAILURE_POLICIES = ("fallback_local", "fail")
 #: 远端结果进材料前的上限（checker 材料本身另有截断口径）。
 MAX_RESULT_CHARS = 60_000
 _TERMINAL_OK = "completed"
-_TERMINAL_BAD = {"failed", "canceled", "cancelled", "rejected",
-                 "input-required", "auth-required"}
+_TERMINAL_BAD = {"failed", "canceled", "cancelled", "rejected"}
+#: 可恢复中断：远端要补充输入/授权，不是失败终态。建 decision
+#: gate 转 needs-human 可见，保留 task_id/context_id 与已产文本，
+#: 人补齐后凭 task_id 续跑，不丢已做工作。
+_RECOVERABLE = {"input-required", "auth-required"}
+#: 单次调用 timeout 上限与委派总时长硬上限（配置再大也钳制，
+#: 防 fetch/send/每 poll 各吃满一个无上限 timeout 叠成数小时）。
+MAX_TIMEOUT_S = 600.0
+MAX_TOTAL_TIMEOUT_S = 3600.0
+_POLL_BACKOFF_CAP_S = 30.0
 _POLLABLE = {"submitted", "working", ""}
 
 
@@ -80,6 +88,7 @@ class DelegateConfig:
     poll_attempts: int = 10
     poll_interval_s: float = 2.0
     stream: bool = False
+    total_timeout_s: float = 0.0  # 0=按 timeout/poll 推导（有硬上限）
 
     def matches(self, unit) -> bool:
         """任一声明条件命中即委派；无条件在 load 时已被拒绝。"""
@@ -111,6 +120,8 @@ class DelegationOutcome:
     stream_fallback: str = ""
     stream_events: int = 0
     stream_event_kinds: dict = field(default_factory=dict)
+    recoverable: bool = False
+    gate_id: str = ""
 
     def ledger_row(self) -> dict:
         """进 Unit 账本/记录文件的形状（全文只进 deliverable 材料）。"""
@@ -125,6 +136,7 @@ class DelegationOutcome:
             "stream_fallback": self.stream_fallback[:240],
             "stream_events": self.stream_events,
             "stream_event_kinds": dict(self.stream_event_kinds),
+            "recoverable": self.recoverable, "gate_id": self.gate_id,
             "text_chars": len(self.text), "truncated": self.truncated,
             "text_sha256": hashlib.sha256(
                 self.text.encode("utf-8")).hexdigest() if self.text else "",
@@ -195,13 +207,16 @@ def _parse_one(raw, index: int) -> DelegateConfig:
         cfg.timeout_s = float(raw.get("timeout_s") or A2A.DEFAULT_TIMEOUT)
         cfg.poll_attempts = int(raw.get("poll_attempts", 10))
         cfg.poll_interval_s = float(raw.get("poll_interval_s", 2.0))
+        cfg.total_timeout_s = float(raw.get("total_timeout_s") or 0)
     except (TypeError, ValueError) as exc:
         raise A2ADelegateConfigError(
             f"delegate {name!r} 数值字段非法：{exc}") from exc
     if cfg.timeout_s <= 0 or cfg.poll_attempts < 0 \
-            or cfg.poll_interval_s < 0:
+            or cfg.poll_interval_s < 0 or cfg.total_timeout_s < 0:
         raise A2ADelegateConfigError(
             f"delegate {name!r} timeout/poll 数值必须非负且 timeout>0")
+    cfg.timeout_s = min(cfg.timeout_s, MAX_TIMEOUT_S)
+    cfg.total_timeout_s = min(cfg.total_timeout_s, MAX_TOTAL_TIMEOUT_S)
     cfg.poll_attempts = min(cfg.poll_attempts, 120)
     cfg.poll_interval_s = min(cfg.poll_interval_s, 60.0)
     return cfg
@@ -247,19 +262,23 @@ def build_prompt(unit, *, role: str = "") -> str:
     不带本地文件路径/密钥/账本内容；验收口径明说给远端，但远端
     自报达标不算证据——回来仍过本地 checker。
     """
+    from agent_stack.ports.obslog import clean_fields, redact
     spec = dict(getattr(unit, "spec", None) or {})
     lines = [f"# 委派任务（{role or 'executor'}）",
-             f"## 目标\n{str(unit.goal or '').strip()}"]
+             f"## 目标\n{redact(str(unit.goal or '').strip())}"]
     for key, title in (("deliverable", "交付物"),
                        ("acceptance", "验收口径"),
                        ("interface", "接口契约")):
-        value = str(spec.get(key) or "").strip()
+        value = redact(str(spec.get(key) or "").strip())
         if value:
             lines.append(f"## {title}\n{value[:2000]}")
     inherit = getattr(unit, "inherit_context", None) or {}
     if isinstance(inherit, dict) and inherit:
-        summary = json.dumps(inherit, ensure_ascii=False,
-                             sort_keys=True, default=str)[:3000]
+        # 外发前脱敏：敏感键整值打码、密钥形状 redact（与账本
+        # 同口径），此前原样截 3000 字外发与模块头承诺不符。
+        summary = redact(json.dumps(
+            clean_fields(inherit), ensure_ascii=False,
+            sort_keys=True, default=str))[:3000]
         lines.append(f"## 继承上下文（摘要）\n{summary}")
     lines.append("## 回报要求\n给出完整产物文本与依据；不要只报状态。")
     return "\n\n".join(lines)
@@ -290,8 +309,72 @@ def _outcome_from(cfg: DelegateConfig, result: A2A.A2AResult,
                              truncated=truncated, **base)
 
 
+def _recoverable_outcome(cfg, unit, result, *, polls, stream,
+                         life=None) -> DelegationOutcome:
+    """input-required/auth-required → 建 gate 转 needs-human。
+
+    不判失败终态：已产文本/task_id/context_id 全保留在 outcome，
+    gate 镜像 needs-human 清单可见；人补输入/授权后凭 task_id
+    续跑。建 gate 失败也如实留痕 why，不伪装已转人工。
+    """
+    text = str(result.text or "")[:MAX_RESULT_CHARS]
+    gate_id, gate_note = "", ""
+    try:
+        from agent_stack.flow import decision_gate as DG
+        kind = ("permission" if result.state == "auth-required"
+                else "question")
+        out = DG.create_gate(
+            f"A2A 远端 {cfg.name} 任务 {result.task_id or '(无 id)'} "
+            f"状态 {result.state}，需要补充"
+            + ("授权" if kind == "permission" else "输入")
+            + (f"：{text[:300]}" if text.strip() else ""),
+            kind=kind,
+            options=None if kind == "permission" else [
+                {"id": "provided", "label": "已提供所需输入（见备注）"},
+                {"id": "abandon", "label": "放弃远端任务，本地继续"}],
+            topic=str(getattr(unit, "topic", "") or ""),
+            unit_id=str(getattr(unit, "unit_id", "") or ""),
+            task_id="" if getattr(unit, "unit_id", "") else (
+                result.task_id or "a2a-delegate"),
+            asked_by=f"a2a:{cfg.name}",
+            mirror_needs_human=True,
+            external={"source": "a2a_delegate", "delegate": cfg.name,
+                      "a2a_task_id": result.task_id,
+                      "context_id": result.context_id,
+                      "state": result.state},
+            dedupe_key=(f"a2a:{cfg.name}:{result.task_id}:"
+                        f"{result.state}"),
+            life=life)
+        if out.get("ok"):
+            gate_id = str((out.get("gate") or {}).get("gate_id") or "")
+        else:
+            gate_note = f"；建 gate 失败：{out.get('why') or '未知'}"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（转人工失败留痕，不改可恢复定性）
+        gate_note = f"；建 gate 异常：{type(exc).__name__}: {exc}"
+    return DelegationOutcome(
+        ok=False, delegate=cfg.name, card_name=result.card_name,
+        skill=cfg.skill, task_id=result.task_id,
+        context_id=result.context_id, state=result.state,
+        text=text, truncated=len(str(result.text or "")) > MAX_RESULT_CHARS,
+        error_kind=result.state.replace("-", "_"), polls=polls,
+        recoverable=True, gate_id=gate_id, **stream,
+        why=(f"远端任务 {result.task_id or '(无 id)'} {result.state}："
+             "可恢复中断，已转 needs-human"
+             + (f"（gate {gate_id}）" if gate_id else "")
+             + "，补齐后凭 task_id 续跑，不丢已产文本" + gate_note))
+
+
+def _total_budget_s(cfg: DelegateConfig) -> float:
+    if cfg.total_timeout_s > 0:
+        return min(cfg.total_timeout_s, MAX_TOTAL_TIMEOUT_S)
+    derived = (cfg.timeout_s * (2 + cfg.poll_attempts)
+               + cfg.poll_attempts * _POLL_BACKOFF_CAP_S)
+    return min(derived, 1800.0)
+
+
 def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
-                   sleep=time.sleep) -> DelegationOutcome:
+                   sleep=time.sleep, life=None,
+                   clock=time.monotonic) -> DelegationOutcome:
     """fetch card → send → 有界轮询。一切失败归一化 ok=False。
 
     不抛 A2AClientError（调用方按策略处置）；编程错误照常抛。
@@ -299,8 +382,24 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
     stream: dict = {"stream_requested": bool(cfg.stream),
                     "stream_used": False, "stream_fallback": "",
                     "stream_events": 0, "stream_event_kinds": {}}
+    # 总 deadline：fetch+send+poll 合计有界，每次调用 timeout
+    # 取 min(配置, 剩余)，不再各吃满一个 timeout 叠加。
+    deadline = clock() + _total_budget_s(cfg)
+
+    def remaining() -> float:
+        return deadline - clock()
+
+    def call_timeout() -> float:
+        left = remaining()
+        if left <= 0:
+            raise A2A.A2AClientError(
+                "deadline_exceeded",
+                f"委派总时长上限 {_total_budget_s(cfg):g}s 已耗尽，"
+                "不再发起新请求")
+        return min(cfg.timeout_s, left)
+
     try:
-        card = A2A.fetch_card(cfg.card_url, timeout=cfg.timeout_s,
+        card = A2A.fetch_card(cfg.card_url, timeout=call_timeout(),
                               token_env=cfg.token_env)
         # card 声明 oauth2 → 任务面走 OAuth，token_env 只拉了
         # card；同时传给 send 会被 client 判口径冲突。
@@ -318,7 +417,7 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
 
             result = A2A.send_task_stream(
                 card, prompt, skill_id=cfg.skill, on_event=_count,
-                timeout=cfg.timeout_s, token_env=task_token_env,
+                timeout=call_timeout(), token_env=task_token_env,
                 **oauth_kw)
             stream.update(stream_used=True,
                           stream_events=sum(kinds.values()),
@@ -331,15 +430,23 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
                     "message/send + 有界轮询")
             result = A2A.send_task(card, prompt,
                                    skill_id=cfg.skill,
-                                   timeout=cfg.timeout_s,
+                                   timeout=call_timeout(),
                                    token_env=task_token_env, **oauth_kw)
         polls = 0
         while result.state in _POLLABLE and result.task_id \
                 and polls < cfg.poll_attempts:
-            if cfg.poll_interval_s:
-                sleep(cfg.poll_interval_s)
+            if remaining() <= 0:
+                break
+            # 指数退避（封顶 30s）：远端长任务不被高频轮询打爆，
+            # 睡眠也不越过总 deadline。
+            wait = min(cfg.poll_interval_s * (2 ** polls),
+                       _POLL_BACKOFF_CAP_S, max(0.0, remaining()))
+            if wait:
+                sleep(wait)
+            if remaining() <= 0:
+                break
             result = A2A.get_task(card, result.task_id,
-                                  timeout=cfg.timeout_s,
+                                  timeout=call_timeout(),
                                   token_env=task_token_env, **oauth_kw)
             polls += 1
         if result.state in _POLLABLE:
@@ -351,6 +458,10 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
                 why=(f"远端任务 {result.task_id or '(无 id)'} 轮询 "
                      f"{polls} 次仍 {result.state or '(未知)'}，"
                      "有界放弃（远端可能仍在跑，凭 task_id 人工查）"))
+        if result.state in _RECOVERABLE:
+            return _recoverable_outcome(
+                cfg, unit, result, polls=polls, stream=stream,
+                life=life)
         if result.state in _TERMINAL_BAD or result.state == _TERMINAL_OK:
             return _outcome_from(cfg, result, polls=polls, stream=stream)
         return DelegationOutcome(

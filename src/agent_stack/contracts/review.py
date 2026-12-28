@@ -48,6 +48,12 @@ class Defect(Contract):
     #: 重放得出 = 可核缺陷；重放不出 = unverifiable，进抽查不进必修。
     repro: dict = field(default_factory=dict)
     repro_ok: bool | None = None     # None=未重放；True/False=重放结论
+    #: 控制面分配的确定性 ID（flow/feedback_render.defect_id）：
+    #: gate+round+序号+内容哈希。申辩 REBUTTAL_JSON 必须引用它；
+    #: checker 自报 ID 不采信，防伪造/撞号。
+    defect_id: str = ""
+    #: checker 指明的归属 task（空 = 由控制面按 where/write_set 归属）。
+    target_task: str = ""
 
     @classmethod
     def from_dict(cls, d):
@@ -64,10 +70,15 @@ class Defect(Contract):
         return bool(self.where.strip() and self.fix.strip())
 
     def render(self) -> str:
-        head = f"[{self.severity}/{self.category}] {self.where or '（无位置）'}"
-        body = f"    问题：{self.what or '（未说明）'}"
-        fix = f"    修复：{self.fix or '（未给出）'}"
-        return f"{head}\n{body}\n{fix}"
+        ident = f"[{self.defect_id}] " if self.defect_id else ""
+        head = (f"{ident}[{self.severity}/{self.category}] "
+                f"{self.where or '（无位置）'}")
+        lines = [head,
+                 f"    问题：{self.what or '（未说明）'}",
+                 f"    修复：{self.fix or '（未给出）'}"]
+        if self.repro:
+            lines.append(f"    复现：{self.repro}")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -103,6 +114,9 @@ class Verdict(Contract):
     #: 应该由哪个角色接手（explorer/executor/...）。空 = 按原生产者返工。
     #: 引擎只在返工派发时采纳（合法角色才换人），审查权仍在检查者手里。
     route_to: str = ""
+    #: checker 明确无法确认的点（ops/checker normalize 产出）：不阻塞，
+    #: 但必须传到生产者面前回应，不能在 dict→Verdict 时丢弃。
+    uncertainties: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d):
@@ -126,8 +140,11 @@ class Verdict(Contract):
         于是规划被无限返工直到轮数耗尽。两次都不会让任何测试变红——
         因为测试用的是自己造的 `pass`。
         """
+        # vague 缺陷（无 where/fix）不阻断 pass：它没有可执行内容，
+        # 拿它烧返工轮次只会让生产者猜；分流为待补证（见 feedback_text）。
         return (self.verdict in ("pass", "accept")) and not self.infra \
-            and not any(d.severity != "minor" for d in self.issues)
+            and not any(d.actionable and d.severity != "minor"
+                        for d in self.issues)
 
     @property
     def actionable(self) -> list[Defect]:
@@ -144,17 +161,36 @@ class Verdict(Contract):
 
         排序：blocker 在前。生产者一轮改不完时，先修 blocker 才有意义。
         """
-        if not self.issues:
-            return "；".join(self.defects) or "（检查者未给出具体缺陷）"
         order = {DefectSeverity.BLOCKER.value: 0,
                  DefectSeverity.MAJOR.value: 1,
                  DefectSeverity.MINOR.value: 2}
-        items = sorted(self.issues, key=lambda x: order.get(x.severity, 9))
-        lines = [f"{i}. {x.render()}" for i, x in enumerate(items, 1)]
+        lines: list[str] = []
+        if self.reasons:
+            lines.append("检查者结论理由：")
+            lines += [f"- {r}" for r in self.reasons]
+        must = sorted(self.actionable,
+                      key=lambda x: order.get(x.severity, 9))
+        if must:
+            lines.append("必修缺陷（逐条处理；申辩时引用 defect_id）：")
+            lines += [f"{i}. {x.render()}" for i, x in enumerate(must, 1)]
+        if self.vague:
+            lines.append(
+                "待补证缺陷（无位置或修复建议，不作为必修、不烧返工轮次）：")
+            lines += [f"- {x.render()}" for x in self.vague]
+        if not self.issues and self.defects:
+            lines += [f"- {d}" for d in self.defects]
         if self.suggestions:
             lines.append("建议：")
             lines += [f"  - {s}" for s in self.suggestions]
-        return "\n".join(lines)
+        pending = self.uncertainties or self.unresolved
+        if pending:
+            lines.append("未决/不确定项（不阻塞，但需回应）：")
+            lines += [f"  - {s}" for s in pending]
+        if self.route_to:
+            lines.append(
+                f"检查者建议下一棒由 {self.route_to} 接手（route_to）："
+                "已记录，派发不自动换人。")
+        return "\n".join(lines) or "（检查者未给出具体缺陷）"
 
 
 @dataclass(frozen=True)

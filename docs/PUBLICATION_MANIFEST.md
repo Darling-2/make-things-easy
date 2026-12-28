@@ -38,7 +38,8 @@
   - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
   - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
   - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
-  - 当前跟踪文件总数：828（2026-12-26 实测 `git ls-files`；`privacy-scan.py` 同口径 0 命中）。
+  - 当前跟踪文件总数：**892**（2026-12-28 实测 `git ls-files`；`privacy-scan.py` Git 跟踪口径 0 命中；2026-12-26 历史口径为 828）。
+  - 2026-12-28 整理：移除内部 `analysis/` 工作分析、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、内部清理计划文档；重写运行手册并同步全部文档与测试口径（`tests/unit` 275 个、`run-local` 324 通过 / 0 失败 / 31 跳过）。
 
 ## 排除
 
@@ -149,5 +150,12 @@ Hermes/模型端到端联调仍以目标部署环境复跑为准。
 - 修正 `SECURITY.md` 中「tracked files 泄漏扫描」的不准确描述（原 `doctor`
   只扫模型可见配置文件），并重写 Issue 模板，明确禁止粘贴密钥、`?t=` 令牌、
   私密日志与个人信息。
-- 全仓扫描结果：548 个跟踪文件 0 命中（当时口径；2026-12-26 复核为 828 个跟踪文件 0 命中；唯一命中的是 `ag_contract.py` 注释里的 `C:/Users/...` 省略写法，已归入占位符白名单）。
+- 全仓扫描结果：548 个跟踪文件 0 命中（当时口径；2026-12-26 复核为 828 个；2026-12-28 整理后复核为 **892 个跟踪文件 0 命中**；唯一历史误报是 `ag_contract.py` 注释里的 `C:/Users/...` 省略写法，已归入占位符白名单）。
+
+### 2026-12-28 整理与发布复验
+
+- 公开树移除内部工作分析（`analysis/`）、未进入现役的设计草稿（`DESIGN-SPEC.md`、`DESIGN-PREVIEW.html`）与过时的内部删除计划文档；历史内容保留在 Git 历史中。
+- `docs/系统运行手册-当前实现与验收状态.md` 更新为当前 v6.85.0 实现；`docs/README.md` 重建索引并区分当前文档与历史只读文档；`docs/adr/0006–0010` 去掉指向已移除内部评审稿的链接。
+- 公开仓库仅包含源码、离线测试、通用配置样例、服务模板与公开文档；个人模型配置（`config/agents.json`、`config/hermes-profiles.json`）、`config/private/`、运行数据、`topics/`、`deliverables/`、`.workbuddy/`、`.localtest/` 与缓存均不进入版本库（`.envrc` / `environment.yml` 是通用 conda 开发环境模板，使用 `$HOME` 变量）。
+- 发布前复验：`tests/run-local.py` 324 通过 / 0 失败 / 31 跳过；`lint`、`docscheck`、`privacy-scan`（Git 跟踪口径）、`arch-map --check`、`test-architecture`、`entrypoint-check`、`hygiene --summary` 全绿；真实 Topic `e2e-example`（10/10）与 `e2e-example`（21/21、3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass。
 

@@ -1,7 +1,7 @@
 # ADR-0006：保持模块化单体 + 单 driver 租约，不做服务化
 
 - 状态：**Accepted**（决策即现状，非新增改动）
-- 日期：2026-12-27（补记；原评审提案于同日 [系统架构评审与目标架构设计.md](../../analysis/系统架构评审与目标架构设计.md) §6）
+- 日期：2026-12-27（补记；原评审提案 §6，提案正文不随发布树分发）
 - 相关：`ops/engine.py`（唯一 driver 租约）、`runtime/capacity.py`（单机容量准入）、
   `pyproject.toml`（`dependencies = []`）、AGENTS.md §2
 

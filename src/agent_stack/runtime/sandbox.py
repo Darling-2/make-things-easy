@@ -1345,13 +1345,18 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
 
 def wrap_quad(argv: list[str], wd: Path, *, profile: str,
               env: dict[str, str] | None = None,
-              pydeps_key: str = "") -> tuple[list[str], str]:
+              pydeps_key: str = "",
+              extra_read_only: tuple[Path, ...] = ()) -> tuple[list[str], str]:
     """Strict minimal-visibility Quad sandbox for a Hermes profile.
 
     可见面只有：系统必需路径 + Python 前缀 + agent 二进制工具链闭包 +
     Hermes installs（只读，leases tmpfs 与锁文件覆盖其上）+ 本 profile
     分区（运行时 tmpfs、配置只读、state.db 等可写文件）+ workspace
     （.git 只读）。宿主其余路径（含其他 profile、~/.ssh）不存在。
+
+    ``extra_read_only`` 供控制面显式点名本任务文件包（TASK.md /
+    FEEDBACK.md 等）与 BRIEF.md：它们在 worktree 之外，Linux strict
+    沙箱中默认不可见；只读挂载这些精确路径，不放开整个 topics 目录。
     """
     profile_path = Path(str(profile))
     if profile_path.is_absolute() or len(profile_path.parts) != 1 or profile in {".", ".."}:
@@ -1393,6 +1398,13 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str,
     git = Path(wd) / ".git"
     if git.exists():
         ro = (git, *ro)
+    extra = tuple(Path(p) for p in (extra_read_only or ()) if str(p).strip())
+    if extra:
+        # 任务文件包必须位于 agent 可见面内，否则文件包模式在 Linux
+        # strict 沙箱里只能看到指针、读不到 TASK.md。
+        for ep in extra:
+            _reject_root_path(ep, "extra_read_only")
+        ro = (*extra, *ro)
     # Hermes 运行时本体在 installs 下（pm-runtime/environments），
     # 作为工具链闭包只读挂入；leases tmpfs 与锁的可写绑定后挂覆盖。
     installs = home / ".hermes" / "installs"

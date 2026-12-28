@@ -247,6 +247,28 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(json.loads(run.stdout)["limits"]["USER"], 1375)
 
+    def test_status_uses_portable_memory_reader_and_labels_lease_record(self):
+        with tempfile.TemporaryDirectory(prefix="bin-status-") as td:
+            home = Path(td)
+            life = home / "life"
+            life.mkdir()
+            (life / "loop.lease").write_text(
+                json.dumps({"loop": "flow", "pid": 2147483647,
+                            "at": "2026-12-27 12:00:00"}),
+                encoding="utf-8")
+            env = _base_env(home)
+            run = subprocess.run(
+                ["bash", str(ROOT / "bin" / "agent-stack"), "status"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True,
+                timeout=60)
+        output = run.stdout + run.stderr
+        self.assertEqual(run.returncode, 0, output[-1000:])
+        self.assertNotIn("free: command not found", output)
+        self.assertRegex(output, r"内存\s+(可用|未知)")
+        self.assertIn("租约文件记录：", output)
+        self.assertIn("（仅为文件记录）", output)
+        self.assertNotIn("谁真的在推 topic", output)
+
     def test_docscheck_skill_stub_gate_positive_and_negative(self):
         self.assertEqual(DC.skill_stub_mismatches(20, ROOT), [])
         with tempfile.TemporaryDirectory(prefix="stub-gate-") as td:
@@ -274,6 +296,46 @@ class BinAndDocscheckParityTests(unittest.TestCase):
                 "no frontmatter", encoding="utf-8")
             bad = DC.skill_stub_mismatches(20, stack)
             self.assertTrue(any("缺 frontmatter" in m["title"] for m in bad))
+
+
+class ShellCliPortabilityTests(unittest.TestCase):
+    """macOS/跨平台 CLI 冒烟：不依赖 Linux 的 hostname -I，且无失效脚本引用。"""
+
+    def test_dash_commands_do_not_call_linux_hostname_flag(self):
+        with tempfile.TemporaryDirectory(prefix="bin-dash-") as td:
+            env = _base_env(Path(td))
+            for sub in ("dash", "console"):
+                run = subprocess.run(
+                    ["bash", str(ROOT / "bin" / "agent-stack"), sub, "token"],
+                    cwd=str(ROOT), env=env, capture_output=True, text=True,
+                    timeout=60)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("hostname", run.stderr)
+                self.assertNotIn("illegal option", run.stderr)
+
+    def test_keys_list_is_self_contained_and_never_prints_secret(self):
+        with tempfile.TemporaryDirectory(prefix="bin-keys-") as td:
+            env = _base_env(Path(td))
+            env["GATEWAY_KEY"] = "super-secret-value-for-test"
+            run = subprocess.run(
+                ["bash", str(ROOT / "bin" / "agent-stack"), "keys", "list"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True,
+                timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("GATEWAY_KEY", run.stdout)
+        self.assertIn("已配置", run.stdout)
+        self.assertNotIn("super-secret-value-for-test", run.stdout + run.stderr)
+        self.assertNotIn("add-key.sh", run.stderr)
+
+    def test_flow_phases_prints_current_engines_without_stale_import(self):
+        run = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "flow.py"), "phases"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertIn("MICRO_PLANNING", run.stdout)
+        self.assertIn("WAITING_CHILDREN", run.stdout)
+        self.assertIn("received", run.stdout)
 
 
 if __name__ == "__main__":

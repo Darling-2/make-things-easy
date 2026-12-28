@@ -115,6 +115,19 @@ def test_forward_only_plan_without_executor_is_allowed():
     assert rows[0]["parallel"] is True
 
 
+def test_explorer_without_write_set_gets_investigation_artifact():
+    rows = normalize_plan({"tasks": [
+        {"id": "probe", "kind": "explorer", "goal": "查清冲突", "write_set": []},
+        {"id": "probe2", "kind": "explorer", "goal": "查清风险"},
+    ]})
+    assert rows[0]["write_set"] == ["INVESTIGATION-probe.md"], rows[0]
+    assert rows[1]["write_set"] == ["INVESTIGATION-probe2.md"], rows[1]
+    explicit = normalize_plan({"tasks": [
+        {"id": "probe", "kind": "explorer", "goal": "查清冲突",
+         "write_set": ["notes/findings.md"]}]})
+    assert explicit[0]["write_set"] == ["notes/findings.md"]
+
+
 def test_ready_wave_defaults_to_parallel_and_explorers_run_together():
     rows = normalize_plan({"tasks": [
         task("e1", kind="explorer", writes=["same.md"]),
@@ -184,6 +197,7 @@ if __name__ == "__main__":
     test_parallel_flag_accepts_string_false_and_normalizes()
     test_plan_rejects_too_many_tasks()
     test_verify_timeout_normalization()
+    test_explorer_without_write_set_gets_investigation_artifact()
     test_advisory_fields_survive_normalize_plan()
     test_advisory_alias_and_text_coercion()
     print("unit task DAG tests passed")

@@ -40,6 +40,9 @@ repro；只读核对材料中的真实 verify 输出，证据不足时明确说�
    blocker/major 应附 `repro`（cmd、steps、expected、actual）；不可重放不等于不存在，
    不得靠降低严重度、缩减验收标准或用尽预算放行真实 major。
 4. **不要为了显得严格而挑刺**：产物达标就判过，minor 可以留在 `suggestions`。
+   面对模糊需求，材料已明确写出的合理假设、未决点与验证/降级路径不阻塞；只有把未验证
+   推测写成事实、忽略会改变方向的关键未知或拿不出可验收结果才作为缺陷，无法确认的点
+   写进 `unresolved` / `uncertainties`。
    返工时可用 `route_to` 指名 explorer/executor/planner/scribe；空值由原生产者接棒。
    仲裁必须逐条核对原 issue、生产者材料/反驳、真实 verify 输出与上一轮指纹，
    撤销误报要给对应证据。

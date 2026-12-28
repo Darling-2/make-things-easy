@@ -573,28 +573,37 @@ def _engine_checks(checks: list[dict], topics: list[dict]) -> None:
            remedy="只保留一个启用的推进器：`systemctl --user disable --now` 另一个",
            source="ops/engine.resolve()")
 
-    holder = {}
+    lease_record = {}
     try:
-        holder = EN.holder() or {}
-    except Exception:  # noqa: BLE001  # noqa: swallow（租约文件坏=没人，不阻断其余检查）
-        holder = {}
+        lease_record = EN.holder() or {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（记录不可读不证明无人持锁）
+        lease_record = {}
     running = resolved.get("running")
     lease_level = "ok"
-    lease_summary = "租约在预期推进器手里"
+    lease_summary = "当前没有未完成主题需要持有推进器租约"
     if running is not True:
         lease_level = "unknown"
         lease_summary = "推进器未运行或无法判定，租约状态不适用（不代表没有别的进程在写）"
-    elif holder and holder.get("loop") not in (None, "", resolved.get("engine")):
+    elif lease_record and lease_record.get("loop") not in (
+            None, "", resolved.get("engine")):
         lease_level = "warn"
-        lease_summary = f"租约被 {holder.get('loop')} 持有，但判定的推进器是 {resolved.get('engine')}"
-    elif open_topics and not holder:
+        lease_summary = (f"租约文件记录为 {lease_record.get('loop')}，"
+                         f"但判定的推进器是 {resolved.get('engine')}；"
+                         "文件记录不证明当前持锁")
+    elif lease_record:
+        lease_level = "unknown"
+        lease_summary = ("读到匹配的租约文件记录，但无法据此确认内核 flock "
+                         "当前仍由该推进器持有")
+    elif open_topics:
         lease_level = "warn"
-        lease_summary = f"有 {len(open_topics)} 个在跑主题，但没有读到租约持有者"
+        lease_summary = f"有 {len(open_topics)} 个在跑主题，但没有读到租约文件记录"
     _check(checks, "engine.lease", "engine", "推进器租约", lease_level, lease_summary,
-           evidence=[_ev("holder", json.dumps(holder, ensure_ascii=False)[:180] if holder else "空")],
+           evidence=[_ev("lease_file_record",
+                         json.dumps(lease_record, ensure_ascii=False)[:180]
+                         if lease_record else "空")],
            paths=[_rel(EN.lease_path())],
-           remedy="核对租约文件与 `systemctl --user status agent-flow`；双跑时先停掉多余的那个",
-           source="ops/engine.holder()")
+           remedy="核对推进器进程及 claim() 结果；loop.lease 文件记录不等价于 flock 状态",
+           source="ops/engine.holder() [lease-file record only]")
 
     state_file = Path(EN.state_file())
     age = None

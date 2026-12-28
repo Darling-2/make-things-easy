@@ -11,9 +11,9 @@ v4-final / v5-final），不在工作区里。
    不新建 `config/loop-engine.json` 之类的第二份状态——两份状态迟早分叉，
    而所有下游组件都按配置文件汇报，于是报表在说谎。
    开关就是 enable/disable 本身，重启后也成立。
-2. `claim()` / `holder()`：跨进程租约（flock）。enable 是"意图"，租约是
-   "事实"。运维在 shell 里直接调试、或 systemd stop/start 的窗口期，
-   意图和事实会不一致——只有租约能当场挡住第二个开车的人。
+2. `claim()` / `holder()`：跨进程租约（flock）。`claim()` 的内核锁是事实；
+   `holder()` 只读租约文件的最后记录，不能证明锁当前仍被持有。运维在 shell
+   里直接调试、或 systemd stop/start 的窗口期，意图和事实会不一致。
 3. `state_file()`：推进器累计状态写/读哪份文件。
 4. `running_stale()`：**在跑的进程是不是旧代码**（按 import 闭包比较；
    2026-11-04 实测：文件落盘 ≠ 生效，Python 启动时已把模块读进内存）。
@@ -313,11 +313,11 @@ def claim(loop: str, path: Path | None = None, run=_sh):
 
 
 def holder(path: Path | None = None) -> dict:
-    """现在锁在谁手里。`{}` = 没人开车 / 读不出。
+    """租约文件最后记录的 owner。`{}` = 没有可读记录，不代表内核锁空闲。
 
-    读不出**不等于**没人占着：锁是内核状态，文件内容坏了也可能仍被持有。
-    所以这里只如实返回空 dict，占用与否由 `claim()` 的返回值说了算——
-    调用方永远不该拿 `holder()` 去推断"可以放心启动"。
+    文件内容在进程退出后会保留；它也可能损坏，而内核锁仍被持有。因此调用方
+    只能把此值作为诊断线索，不能据此判断正在运行的 owner 或安全启动。
+    是否拿到锁只以 `claim()` 的结果为准。
     """
     try:
         p = Path(path) if path else lease_path()

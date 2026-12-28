@@ -1,10 +1,10 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-27 **第二轮收尾复验**：本地 macOS 全量 `tests/run-local.py` 带本机 `config/agents.json` **314 通过 / 0 失败 / 40 跳过（EXIT=0）**；整仓副本删 `config/agents.json` 对照同为 314/0/40；同日首轮 313/0/40、2026-12-26 基线 292 通过 / 1 失败（`test_execution_adapter` 因本机禁 `ps`）/ 44 跳过）
+版本：agent-stack 6.85.0（2026-12-28 **全量功能测试与发布前复验**：本地 macOS 全量 `tests/run-local.py` **324 通过 / 0 失败 / 31 跳过（EXIT=0）**；`test_quad_unit.py` 86/86；`test_prompt_pack.py` 通过；真实 Topic `e2e-example` 10/10 判据、`e2e-example` 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
 
 ## 规模
 
-- `tests/unit/`：**274 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；第二轮新增 `test_event_envelope.py`）
+- `tests/unit/`：**275 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-28 新增 `test_prompt_pack.py`，并扩展 `test_quad_unit.py`、`test_cli_parity.py` 等）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；

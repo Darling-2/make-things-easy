@@ -39,7 +39,7 @@ class HardeningTests(unittest.TestCase):
             frozen_match(["CONFIG/RUNTIME.JSON"], ["config/runtime.json"]),
             ["CONFIG/RUNTIME.JSON"])
 
-    def test_delegation_requires_signals_and_prefix_write_overlap(self):
+    def test_delegation_derives_signals_and_rejects_prefix_write_overlap(self):
         child = {
             "name": "a", "goal": "独立完成接口证据收集与核验",
             "kind": "discover", "deliverable": "证据表",
@@ -51,6 +51,15 @@ class HardeningTests(unittest.TestCase):
             "parent_retains": "父级负责整合与最终验收",
             "children": [child]})
         request, problems = QD.parse_delegation_request(text)
+        self.assertIsNotNone(request, problems)
+        self.assertFalse(problems)
+        self.assertEqual(request.get("signals_source"), "derived")
+        self.assertNotIn(request["decision"]["shape"], {"solo", "scout_solo"})
+        bad = "DELEGATION_JSON: " + json.dumps({
+            "reason": "并行收益明显大于协调成本且上下文可隔离",
+            "parent_retains": "父级负责整合与最终验收",
+            "signals": "not-an-object", "children": [child]})
+        request, problems = QD.parse_delegation_request(bad)
         self.assertIsNone(request)
         self.assertTrue(any("signals" in x for x in problems))
         other = dict(child, name="b", goal="独立完成另一模块实现与测试",

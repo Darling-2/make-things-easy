@@ -230,7 +230,7 @@ try:
           str(supply._penalty("mQ", "pvQ", "review")))
 
     # ── [F] providers.json 显式 free:false 不被目录脚本洗白 ──
-    print("\n[F] declared_free 尊重 free:false；rank 与 providers.json 声明一致")
+    print("\n[F] provider 免费策略与 rank 快照一致")
     import importlib.util as _iu
     for fname, modname in (("build-model-catalog.py", "bmc_free_check"),
                            ("model-supply-sync.py", "mss_free_check")):
@@ -241,8 +241,36 @@ try:
               mod.declared_free({"id": "x", "free": False}) is False)
         check(f"{fname} declared_free(未写) 默认 True",
               mod.declared_free({"id": "x"}) is True)
+        if fname == "model-supply-sync.py":
+            check("strict provider 未知模型按收费处理",
+                  mod.declared_free({}, {"free_default": False}) is False)
+            check("显式免费模型可覆盖 strict provider 默认",
+                  mod.declared_free({"id": "x", "free": True},
+                                    {"free_default": False}) is True)
+            check("零价旧快照不能覆盖 strict provider 收费默认",
+                  mod.free_for_row(
+                      {"paid_input_per_m": 0, "paid_output_per_m": 0},
+                      {}, {"free_default": False}) is False)
+            check("正价格不能被显式 free:true 覆盖",
+                  mod.free_for_row(
+                      {"paid_input_per_m": 0.01}, {"free": True}, {}) is False)
+            check("显式 free:false 不能被零价快照覆盖",
+                  mod.free_for_row(
+                      {"paid_input_per_m": 0}, {"free": False}, {}) is False)
     providers = json.loads(
         (ROOT / "config" / "providers.json").read_text(encoding="utf-8"))
+    llm7 = (providers.get("providers") or {}).get("llm7") or {}
+    llm7_models = llm7.get("models") or []
+    check("LLM7 需 token 且收费默认不可被免密推断",
+          llm7.get("key_env") == "LLM7_TOKEN"
+          and llm7.get("keyless") is not True
+          and llm7.get("free_default") is False)
+    check("LLM7 注册模型均有明确正单价并标记收费",
+          bool(llm7_models) and all(
+              m.get("free") is False
+              and float((m.get("pricing") or {}).get("input") or 0) > 0
+              and float((m.get("pricing") or {}).get("output") or 0) > 0
+              for m in llm7_models))
     rank = json.loads(
         (ROOT / "config" / "model-rank.json").read_text(encoding="utf-8"))
     rank_free = {(e.get("provider"), e.get("model")): e.get("free") is True
@@ -252,9 +280,10 @@ try:
         for m in (spec or {}).get("models") or []:
             if isinstance(m, dict) and m.get("free") is False:
                 mid = str(m.get("id") or "")
-                if rank_free.get((pname, mid)):
+                if (rank_free.get((pname, mid))
+                        and spec.get("free_default") is not False):
                     conflicts.append(f"{pname}/{mid}")
-    check("providers.json 显式 free:false 的模型在 rank 表里不得 free:true",
+    check("非 strict provider 的 free:false 模型在 rank 表里不得 free:true",
           not conflicts, str(conflicts))
 
 finally:

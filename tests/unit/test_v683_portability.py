@@ -415,8 +415,12 @@ def test_packaging_resources_and_entry_point(tmp: Path) -> None:
     uroot = DISC.user_config_root({"XDG_CONFIG_HOME": str(tmp / "xdg")})
     check("用户配置根走 XDG", uroot == tmp / "xdg" / "agent-stack",
           str(uroot))
-    uroot_home = DISC.user_config_root(
-        {"AGENT_STACK_HOME": str(tmp / "iso-home")})
+    # 显式给空 XDG_CONFIG_HOME：_env_get 对“缺键”会回落到进程环境，
+    # 测试要隔离宿主的 XDG_CONFIG_HOME（run-local 自身会设它）。
+    uroot_home = DISC.user_config_root({
+        "AGENT_STACK_HOME": str(tmp / "iso-home"),
+        "XDG_CONFIG_HOME": "",
+    })
     check("用户配置根认 AGENT_STACK_HOME（隔离不串真家）",
           uroot_home == tmp / "iso-home" / ".config" / "agent-stack",
           str(uroot_home))

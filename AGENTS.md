@@ -119,7 +119,7 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 4 | [docs/BEGINNER_GUIDE_ZH.md](docs/BEGINNER_GUIDE_ZH.md) | 一条消息从进入系统到结果返回的完整流程 |
 | 5 | [docs/EXTERNAL-HERMES-GUIDE.md](docs/EXTERNAL-HERMES-GUIDE.md) | 外部 Hermes 如何提交、取拓扑、取回执 |
 | 6 | [docs/AGENT-ADAPTER.md](docs/AGENT-ADAPTER.md) | 任何 CLI/HTTP/系统外 agent 如何接入；转录与产物落哪 |
-| 7 | [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md)、[docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) | 当前边界与后续优先级 |
+| 7 | [docs/STATUS_ZH.md](docs/STATUS_ZH.md)、[docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)（历史审计快照见 `docs/AUDIT_FINDINGS_ZH.md`，不作为现状依据） | 当前验证状态、已知限制与后续优先级 |
 
 ## 4. 找什么去哪（问题 → 权威位置）
 
@@ -213,23 +213,28 @@ python3 scripts/hygiene.py --summary  # 长期卫生周检（报告型，不拦�
 ./bin/agent-stack doctor              # 部署体检（含 running_stale）
 ```
 
-`run-local.py` 会在 Windows/macOS 上运行可移植测试，并明确跳过真实依赖
-Linux 内核/服务的用例；有 Git 时也可运行 worktree 与聚合测试。bwrap 沙箱、
-systemd、Hermes/Gateway 生产联调仍须在 Linux / Pi 上复跑。非 Linux 上
-`sandbox: auto` 会显式关闭 OS 隔离，只限可信任务。全绿 ≠ 功能正确：
+`run-local.py` 在 `config/agents.json` 存在或缺失时均可运行；当前真实运行验收平台为
+macOS 本机，Linux / Pi 与 Windows 保持可移植与测试可跑（真实依赖 Linux 内核/服务的用例
+按 `TESTING-INVENTORY.md` 的跳过原因如实跳过，不作为本阶段阻塞缺口）。
+bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植测试。
+非 Linux 上 `sandbox: auto` 会显式关闭 OS 隔离，只限可信任务。全绿 ≠ 功能正确：
 闸门查的是它声明查的东西，先看清检查内容再引用结论。
 
-## 9. 当前主要缺口（2026-12-26；最新口径见 docs/STATUS_ZH.md）
+## 9. 当前主要缺口（2026-12-28；最新口径见 docs/STATUS_ZH.md）
 
 - 多目标自由定向返工仍走现有升级（任意层父级 `reject_child` 逐层打回已实现，见 §2）。
-- C1/C2/E1/C3/C4/F1 仍共用 checker 接口，角色/模型隔离不足；standard/full 已默认要求跨家族盲审，单家族降级事件+阈值提高；direct 保持配置口径。
+- C1/C2/E1/C3/C4/F1 仍共用 checker 接口；测试阶段按用户约定统一路由 doubao，允许同模型在独立上下文检查；
+  单家族降级事件与更高阈值（0.75）保留，跨家族盲审能力保留配置等待未来恢复。
 - `write_set` 是提交/合并闸，不是运行期文件系统 ACL。
 - 动态 Unit 预算已按真实 calls/tokens/时长推导，仍缺任务类型驱动的更细估算与大型任务基准。
 - 项目级单工作区的写集锁按路径粒度工作；真正冲突的写仍会排队。跨 Topic 的
   调度仍由单一 `agent-flow` 驱动，文件层互不影响，但“多个 Topic 同时跑”属于
   调度策略，不是工作区隔离能自动提供的。
 - 控制台尚未单列 `delivery-outbox` 回执页。
-- Linux / Pi 全量回归与公开 CI 复绿仍需在真机完成。
-- 外部驱动（http/mailbox）与跨平台执行器目前只有离线契约测试；
-  Windows / macOS 上的真实长任务回归、以及非 Linux 无沙箱路径的故障注入
-  仍待补。Linux 仍是唯一提供 OS 隔离的平台。
+- 当前真实运行验收以 macOS 本机为唯一平台（2026-12-28：`run-local` 324 通过 / 0 失败 / 31 跳过；
+  `e2e-example` 10/10、`e2e-example` 21/21、scorecard 100、F1 pass、`closed/succeeded`）。
+  Linux / Pi 与 Windows 保持可移植与测试可跑，但不在本阶段做真机验收，不作为阻塞缺口。
+- 外部驱动（http/mailbox）与跨平台执行器已有离线契约与 macOS 真实链路验证；
+  非 Linux 无沙箱路径的故障注入与 Linux bwrap/systemd 生产联调仍按平台边界保留。
+- 公开仓库不包含内部工作分析（`analysis/`）、设计草稿、历史清理计划、个人配置与运行数据；
+  发布前以 `scripts/privacy-scan.py` 与 `git status` 复核，历史内容只在 Git 历史中可追溯。

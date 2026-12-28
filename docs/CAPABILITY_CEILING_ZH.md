@@ -72,14 +72,16 @@ python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
 ```
 
 供给配置：`config/providers.json` 的 egress 指向可用 provider，
-密钥放 `config/stack.env`（模板 `config/stack.env.example`，只填
-变量名对应的值，不要把密钥写进仓库其他文件）；本地网关型供给
+密钥通过环境变量或 `config/private/secrets.env` 提供（模板
+`config/stack.env.example` 只列变量名，不要把密钥写进仓库其他文件）；
+本地网关型供给
 （127.0.0.1）preflight 会做 TCP 连通性检查，网关没起直接报错
 中止，不假跑。live 必须显式 `--yes-live`（preflight 先报格数与
 帽上限再确认）。预计成本量级：20 题分层帽单臂合计 6.4M，k=3 两臂 120 格
 帽上限 38.4M；按免费池/聚合网关供给现金成本可为零，付费供给
 按你的单价 × 实际消耗（报告里有每臂 tokens/success 与总消耗）
 估算，先 k=1 跑 40 格（帽上限 12.8M）看实际量级再决定 k=3。
+“免费”必须以供应商当前实时目录、凭据要求和出口计费闸共同验证；rank 表是可变快照，不是价格证明。当前 LLM7 实时目录无免费档且直连需 `LLM7_TOKEN`，故配置为默认收费，不能作为免密免费测试路线。
 
 ## 判读标准（预注册，跑前钉死）
 
@@ -389,3 +391,30 @@ test_quad_sandbox 5 项与 test_unit_aggregation 1 项在 origin/main
   holdout_quality/capability_report）为新增文件，冲突面低；
   `docs/ARCHITECTURE_ZH.md` §14.1 计数 122 与
   `docs/TESTING-INVENTORY.md` 需与其它线新测试合并后重数。
+
+## 第二十一批（生成式 holdout 提交前复核与 strict 沙箱提示修正，2026-12-28）
+
+- 真实缺陷：`e2e-example` 中生成式 holdout 把 `longest_word("alpha beta gamma")`
+  的等长并列期望写成 `"gamma"`（任务书为等长取最先出现，应为 `"alpha"`），导致
+  正确实现被 F1 干净快照复验误杀并连续返工升级。生成 prompt 现要求断言前按
+  任务书逐字核对边界规则（并列/等长/先后/大小写/空白/排序/空输入/异常）、
+  优先不变量断言、字面量先重算。
+- 提交前新增独立 `verify_holdout_review` 逐条复核：对每个 assert 找出任务书
+  规则，涉及边界的必须重算；只剔除与任务书明确矛盾的整条命令，全部剔除则
+  显式降级 `review_rejected_all`，复核失败/不可用保留原命令不阻断；复核发生在
+  一次承诺 commit 之前，不改变 holdout 判据承诺后不可改写的纪律；事件只记
+  `review_status`/`review_rejected` 不记命令原文。`test_holdout_panel.py` 覆盖
+  保留/剔除/全拒/不可用四条路径。
+- `context_budget` 的 Tier 3 提示改为如实说明 strict 沙箱只挂载工作区与任务包，
+  宿主 repo/topic 路径不可达时不要反复重试或绕过沙箱（宽松沙箱仍全树只读可寻址）。
+## 第二十二批（任务包重跑卫生、短 planner 角色说明与复核瞬时重试，2026-12-28）
+
+- `prompt_pack.write_text_pack(..., prune=True)`：同一 task 重跑/返工重写文件包时
+  清掉上一轮遗留且本轮不再生成的材料文件（例如 FEEDBACK.md / VISIBILITY.md），
+  避免 agent 扫目录读到过期打回意见；`visibility_markdown` 抬头不再无条件声称
+  Tier 3 全树可寻址，改为说明 strict 沙箱只挂载工作区与任务包、不可达时直接用已有材料。
+- `roles/planner.md` 收短为与 executor/explorer 一致的任务型角色说明，去掉与 Quad
+  任务会话不一致的旧 v2 JSON 任务图模板；控制面 C1/C4 结构化规划仍走独立 JSON 通道。
+- `_review_generated_holdout` 对本地 CLI 瞬时失败重试一次后再判 unavailable；真实 e2e
+  `e2e-example` closed/succeeded（scorecard 100，F1 pass，holdout 5 条），
+  运行轮次复核瞬时 unavailable 后独立真实模型复跑返回全 keep；单测覆盖重试成功路径。

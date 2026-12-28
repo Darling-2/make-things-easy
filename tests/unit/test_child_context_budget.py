@@ -80,6 +80,8 @@ def main() -> int:
                   "node:parent/forward_out/details/research.md" in fwd["recommended_files"])
             check("Tier 3 提示含 search_archive/inspect_artifact",
                   "search_archive" in fwd_text and "inspect_artifact" in fwd_text)
+            check("Tier 3 提示如实说明 strict 沙箱挂载边界",
+                  "strict" in fwd_text and "不要反复重试" in fwd_text)
             check("Tier 1 核心摘要预算 ≤ 2KB",
                   fwd["tier1_budget_chars"] <= CB.TIER1_MAX_CHARS
                   and fwd["tier1_chars"] <= CB.TIER1_MAX_CHARS,

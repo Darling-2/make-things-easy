@@ -84,6 +84,9 @@ class GeneratedHoldoutTests(HoldoutPanelBase):
 
         def llm(prompt, **kw):
             prompts.append((prompt, kw))
+            if kw.get("kind") == "verify_holdout_review":
+                return {"reviews": [{"index": 0, "verdict": "keep",
+                                     "why": "ok"}]}
             self.assertEqual(kw.get("kind"), "verify_holdout")
             return {"holdout_commands": [SECRET_CMD]}
 
@@ -93,8 +96,12 @@ class GeneratedHoldoutTests(HoldoutPanelBase):
         self.assertEqual(out["source"], "generated_verify")
         self.assertTrue(out["sha256"])
         # 生成 prompt 只给目标/任务书，不给 executor 计划细节
+        self.assertEqual(len(prompts), 2)
         self.assertNotIn("phase1_plan", prompts[0][0])
         self.assertNotIn("verify_commands\":", prompts[0][0].split("只输出")[0])
+        # 复核只看任务书与候选命令，同样没有计划细节
+        self.assertEqual(prompts[1][1].get("kind"), "verify_holdout_review")
+        self.assertNotIn("phase1_plan", prompts[1][0])
         # 原文只在私有 holdout.json；brief/prompt/材料面不可见
         brief = TB.ensure_brief(self.store, name)
         self.assertNotIn("secret_mod", json.dumps(brief, ensure_ascii=False))
@@ -111,14 +118,90 @@ class GeneratedHoldoutTests(HoldoutPanelBase):
                 "rubric": []}
         prompt = QR._task_prompt(ctx, qs.load("root"), "executor", task, "")
         self.assertNotIn("secret_mod", prompt)
-        # 事件账本只记 count+sha，不记原文
+        # 事件账本只记 count+sha+复核计数，不记原文
         events = (self.store.dir(name) / "events.jsonl").read_text()
         self.assertNotIn("secret_mod", events)
+        unit_events = (self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"review_status": "ok"', unit_events)
+        self.assertNotIn("secret_mod", unit_events)
         # 二次调用零成本：不再烧生成模型
         again = QR._maybe_generate_holdout(
             self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
                 AssertionError("不应重生成"))), qs.load("root"))
         self.assertEqual(again["commands"], [SECRET_CMD])
+
+    def test_holdout_review_filters_contradictory_command(self):
+        name, qs = self.topic()
+        good = "python3 -c \"import secret_mod; assert secret_mod.answer() == 42\""
+        bad = "python3 -c \"import secret_mod; assert secret_mod.answer() == 99\""
+
+        def llm(prompt, **kw):
+            if kw.get("kind") == "verify_holdout_review":
+                return {"reviews": [
+                    {"index": 0, "verdict": "keep", "why": "ok"},
+                    {"index": 1, "verdict": "reject",
+                     "why": "任务书写 42"}]}
+            return {"holdout_commands": [good, bad]}
+
+        out = QR._maybe_generate_holdout(self.ctx(name, llm), qs.load("root"))
+        self.assertEqual(out["commands"], [good])
+        unit_events = (self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"review_status": "filtered"', unit_events)
+        self.assertIn('"review_rejected": 1', unit_events)
+        self.assertNotIn("secret_mod", unit_events)
+
+    def test_holdout_review_all_rejected_degrades(self):
+        name, qs = self.topic()
+
+        def llm(prompt, **kw):
+            if kw.get("kind") == "verify_holdout_review":
+                return {"reviews": [
+                    {"index": 0, "verdict": "reject"},
+                    {"index": "1", "verdict": "REJECT"}]}
+            return {"holdout_commands": [SECRET_CMD,
+                    "python3 -c \"import secret_mod; assert secret_mod.ok()\""]}
+
+        out = QR._maybe_generate_holdout(self.ctx(name, llm), qs.load("root"))
+        self.assertTrue(out["degraded"])
+        self.assertEqual(out["reason"], "review_rejected_all")
+        self.assertEqual(out["commands"], [])
+
+    def test_holdout_review_unavailable_keeps_original_commands(self):
+        name, qs = self.topic()
+
+        def llm(prompt, **kw):
+            if kw.get("kind") == "verify_holdout_review":
+                raise RuntimeError("review upstream down")
+            return {"holdout_commands": [SECRET_CMD]}
+
+        out = QR._maybe_generate_holdout(self.ctx(name, llm), qs.load("root"))
+        self.assertFalse(out.get("degraded"))
+        self.assertEqual(out["commands"], [SECRET_CMD])
+        unit_events = (self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"review_status": "unavailable"', unit_events)
+
+    def test_holdout_review_retries_transient_failure(self):
+        name, qs = self.topic()
+        review_calls = []
+
+        def llm(prompt, **kw):
+            if kw.get("kind") == "verify_holdout_review":
+                review_calls.append(1)
+                if len(review_calls) == 1:
+                    return {"verdict": "error", "reasons": ["transient cli failure"]}
+                return {"reviews": [{"index": 0, "verdict": "keep", "why": "ok"}]}
+            return {"holdout_commands": [SECRET_CMD]}
+
+        out = QR._maybe_generate_holdout(self.ctx(name, llm), qs.load("root"))
+        self.assertFalse(out.get("degraded"))
+        self.assertEqual(out["commands"], [SECRET_CMD])
+        self.assertEqual(len(review_calls), 2)
+        unit_events = (self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"review_status": "ok"', unit_events)
 
     def test_toothless_and_unsafe_degrade_without_commit(self):
         for commands, why in (

@@ -503,6 +503,11 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
                         note_missing({"path": f"units/{unit.unit_id}/{value}",
                                       "why": "C1 声明路径非法，无法核对产物"}, "missing")
                         continue
+                    if _skipped(rel):
+                        # 跳过文件（progress.jsonl/.gitkeep/__pycache__ 等）
+                        # 本就不进交付包；即便聚合器把它写进 declared 也不
+                        # 该按缺件把完整交付标成 incomplete。
+                        continue
                     covered = any(x == rel or x.startswith(rel + "/")
                                   for x in generated | reported_missing)
                     if not covered:

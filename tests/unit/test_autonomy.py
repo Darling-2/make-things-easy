@@ -225,7 +225,7 @@ try:
     import agent_stack.ops.engine as EN
     real_resolve, real_holder = EN.resolve, EN.holder
     EN.resolve = lambda: {"engine": "flow", "why": "测试"}
-    EN.holder = lambda: {"loop": "flow", "pid": 123, "since": "2026-11-04 10:00:00"}
+    EN.holder = lambda: {"loop": "flow", "pid": 123, "at": "2026-11-04 10:00:00"}
     A.digest = _real_digest
     try:
         text = A.digest(st)
@@ -233,6 +233,11 @@ try:
         EN.resolve, EN.holder = real_resolve, real_holder
     for key in ("# 推进器", "# 设备", "# 服务", "# 最近事件", "# 模块规模"):
         check(f"摘要含 {key}", key in text, text[:200])
+    check("摘要不把租约文件记录称为活跃持锁",
+          "租约文件记录（不证明当前持锁）" in text
+          and "租约持有者" not in text, text[:300])
+    check("摘要读取租约记录的真实时间字段",
+          "自 2026-11-04 10:00:00" in text, text[:300])
     check("摘要含 topic 账本分节",
           any(k in text for k in ("# 异常 topic", "# 在飞 topic",
                                   "# 最近收尾的 topic")), text[:300])

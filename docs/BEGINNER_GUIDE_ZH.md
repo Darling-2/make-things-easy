@@ -55,7 +55,7 @@ python3 scripts/flow.py accept first-task        # 满意就验收
 
 ### 2. 唯一执行循环领取任务
 
-`agent-flow.service` 持续运行 `flow.py --loop`。`flow.runner` 选择符合优先级、依赖和容量条件的 Topic，并持有执行 lease，避免两个主循环同时推进同一任务。Engine Router 根据 Topic 的 `engine_version` 把新任务送入 Quad 引擎；legacy 引擎已删除，旧 Topic 只保留账本、不再推进（`intake.retry` 明确拒绝，需要以 Quad 重新提交）。
+`agent-flow.service` 持续运行 `flow.py --loop`。`flow.runner` 选择符合优先级、依赖和容量条件的 Topic，并通过内核 `flock` 获取执行 lease，避免两个主循环同时推进同一任务。`loop.lease` 的 JSON 只保留最后一次写入记录，不证明进程仍持锁；锁是否获取成功以 `claim()` 的结果为准。Engine Router 根据 Topic 的 `engine_version` 把新任务送入 Quad 引擎；legacy 引擎已删除，旧 Topic 只保留账本、不再推进（`intake.retry` 明确拒绝，需要以 Quad 重新提交）。
 
 ### 3. 从根向下探索并决定拆分
 

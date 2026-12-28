@@ -177,6 +177,10 @@ chmod 600 config/private/secrets.env
 
 Legacy 说明：经典 pipeline 与 legacy unit 引擎已删除，Quad 是唯一交付引擎，`scripts/legacy-drain.py` 只观测遗留 legacy topic 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
 
+## 2026-12-28 全量验证、修复与整理
+
+新增面向能力型 CLI agent 的文件任务包（`flow/prompt_pack.py`，能力不支持时回退内联）；验收命令归一化只在 shell 命令位改写 `python`/`pytest`，不再破坏引号与 heredoc 内的脚本字面量；所有闸门收到当前 Unit 目标与子 Unit 授权边界，避免把只负责子项目的子 Unit 拿根任务书误判；修复 macOS CLI（`hostname -I` 回退、自包含 `keys`、可用的 `flow phases`）。真实 Topic 验收通过：`e2e-example`（10/10 判据）与 `e2e-example`（C4 拆出 3 个子 Unit + 根整合，21/21 判据、scorecard 100、F1 pass）。公开树清理内部工作分析、v7 设计草稿与过时删除计划（跟踪文件 892 个），重写运行手册并同步全部文档。最终本地 macOS 回归：**324 通过 / 0 失败 / 31 跳过**；lint、docscheck、privacy-scan（Git 跟踪口径 0 命中）、arch-map、entrypoint-check 与 test-architecture 全绿。详见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+
 ## v6.81–v6.85 做了什么
 
 overlay 会话与 ApiAgent 严格默认拒绝沙箱、控制台收敛到单一入口（v6.81）；七线整合——一致性/试点准备、能力上限、可移植生态、Swarm/Orca 复用、自进化、产品 UX、可靠性与安全（v6.84）；Swarm 批次 13–70 全量纳入——工具执行审批、A2A 客户端/流式/推送/OAuth、多触发源 intake（GitHub/Slack/Linear）、decision gate、护栏裁决、账本轮转、控制台 Swarm 面板、OTel metrics（v6.85）。2026-12-26 收口：缺陷修复批次（hygiene 除零、批量 CAS 回滚、状态临时文件/路径越界、unit_spec 重复键、Windows 文件锁）、CI 补 hygiene/entrypoint-check/可执行位闸门与 Python 3.10–3.12 矩阵、首启 `setup` / `doctor --quick`、只读 `config explain/profile` 与 `validate --strict`、`/cockpit` 接入控制台、控制台生命带每桶 tokens、死代码候选清零。核心运行期仍零第三方依赖；Swarm 新开关默认关。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。

@@ -641,6 +641,36 @@ def resume_task(store: TopicStore, name: str, *, steer: str = "",
     paused = [u for u in units if u.control_state == "paused"
               and u.pause_id]
     if not paused:
+        topic = store.load(name)
+        # 系统自暂停（infra / upstream / budget / fair / unit:error / p0）只把
+        # Topic 投影成 paused，没有 Unit 级 pause_id；此前 resume_task 只查
+        # Unit 暂停 → cockpit 提示「恢复推进」但 resume 必报不在暂停状态。
+        # 人工点名恢复时清掉 Topic 暂停投影，让下一拍照常推进；冷却/退避
+        # 仍是自动恢复的默认节拍，这里等价于「立即试一次」。
+        if str(topic.phase) == "paused":
+            back = topic.paused_at_phase or "running"
+            prev = topic.paused_by or ""
+            store.set_phase(name, back, paused_by="", paused_at_phase="",
+                            control_state="active")
+            # 自暂停还会把根 Unit 标成 blocked_by=infra/budget；清掉它，
+            # 否则 resume 后到下一拍前驾驶舱仍显示「卡住了」。
+            try:
+                from agent_stack.store.quad import QuadStore
+                qs = QuadStore(store, name)
+                root = qs.load(str(topic.unit_id or "root"))
+                if (not root.terminal
+                        and str(root.schedule_state) == "blocked"
+                        and set(root.blocked_by or ()) <= {"infra", "budget"}):
+                    qs.update(root.unit_id, expected_rev=root.rev,
+                              schedule_state="ready", blocked_by=[])
+            except Exception:  # noqa: BLE001 # noqa: swallow（清投影失败不阻恢复）
+                pass
+            store.append_event(name, {
+                "event": "topic.resumed", "to": back,
+                "by": who, "from": prev, "manual": True})
+            return {"ok": True, "task": name, "action": "resume",
+                    "detail": {"self_pause": True, "from": prev, "to": back},
+                    "next": f"python3 scripts/flow.py watch {name}"}
         raise UserError(
             code="invalid_state", what=f"任务 {name} 不在暂停状态",
             why="没有处于 paused 的子任务（可能还在暂停中或已在推进）",

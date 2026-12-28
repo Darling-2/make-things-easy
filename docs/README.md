@@ -6,7 +6,7 @@
 
 - [新手指南：一条消息如何变成最终交付](BEGINNER_GUIDE_ZH.md)
 - [开发入口：给冷启动 AI agent 的单一入口](../AGENTS.md)
-- [系统运行手册：当前实现与验收状态](系统运行手册-当前实现与验收状态.md)
+- [运行与验收手册（当前实现）](系统运行手册-当前实现与验收状态.md)
 
 ## 架构与契约
 
@@ -23,17 +23,15 @@
 ## 现状与路线
 
 - [系统现状：定位、架构、六目标、版本演进、限制与下一步](STATUS_ZH.md)
-- [深度优化执行报告 2026-12-27：已实现 / 已验证 / 待确认](../analysis/深度优化执行报告-2026-12-27.md)
-- [集成一致性只读审查 2026-12-27：A/B/C/D 四条线 + 证据](../analysis/集成一致性审查-2026-12-27.md)
-- [最终收尾与发布报告 2026-12-27：第二轮优化 / 闸门 / 隐私 / push](../analysis/最终收尾与发布报告-2026-12-27.md)
-- [系统架构评审与目标架构设计：F1–F11 差距、ADR-0006~0010 提案与分批路径（0006–0008/0010 已落 adr 档案）](../analysis/系统架构评审与目标架构设计.md)
 - [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
 - [多路并发稳定供应：加权并发池、供应商/设备并发与节奏、事件级判活、当轮改派、持久化与运维](SUPPLY_STABILITY_ZH.md)
 - [企业级可靠性与安全专题：审计 P0、四批修复、行为变更与未证明项](RELIABILITY_SECURITY_ZH.md)
-- [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
-- [系统审计发现：能力、缺陷与限制](AUDIT_FINDINGS_ZH.md)
-- [删除清单：过时/废弃/与设计冲突](DELETION_PLAN_ZH.md)
 - [工程完善路线图](ROADMAP_ZH.md)
+
+## 历史记录（只读，结论以 STATUS_ZH.md 为准）
+
+- [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
+- [系统审计发现：能力、缺陷与限制（6.62 时期快照）](AUDIT_FINDINGS_ZH.md)
 - [Swarm / Orca 复用对照表：adopt/adapt/reject 与功能面映射](SWARM_ORCA_REUSE_ZH.md)
 - [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
 - [自主进化闭环：设计记录与历史断点（feat/self-evolution）](SELF_EVOLUTION_ZH.md)

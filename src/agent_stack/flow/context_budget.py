@@ -370,8 +370,11 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
             "遇到接口背景或实现疑问，优先通过 read_file 查阅此清单"
             "（路径形如 node:<unit_id>/<相对路径>）。"),
         "tier3_hint": (
-            "全树所有历史与文件物理只读可寻址；疑难杂症/多模块深层冲突时，"
-            "可用全局 FTS5 搜索或带审计 inspect 自主深挖（必须填写 reason）：\n"
+            "宿主/宽松沙箱下全树所有历史与文件物理只读可寻址；strict 沙箱"
+            "默认只挂载工作区与任务包，下列宿主路径可能不可达，不可达时直接"
+            "使用本包/工作区已有材料，不要反复重试或尝试绕过沙箱。"
+            "疑难杂症/多模块深层冲突时可用全局 FTS5 搜索或带审计 inspect "
+            "自主深挖（必须填写 reason）：\n"
             f"- python3 {_quad_archive()} search --topic {topic} --query \"关键词\"\n"
             f"- python3 {_quad_archive()} inspect --topic {topic} "
             "--unit <unit_id> --path forward_out/details/report.md "
@@ -380,7 +383,7 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
             "inspect_artifact(topic_dir, unit_id, path, reason)）。"),
         "read_only_hint": (
             "详情为只读路径；需要时用 inspect_artifact 或 search_archive "
-            "按需查阅并留审计（Tier 3 全树可读）。"),
+            "按需查阅并留审计（Tier 3 全树可读，受当前沙箱挂载边界约束）。"),
     }
 
 

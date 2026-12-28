@@ -726,6 +726,12 @@ class QuadInterventionTests(unittest.TestCase):
         self.executing()
         self.qs.transition("root", QuadPhase.AGGREGATING.value)
         self.plan()
+        # 本测试只关心汇总/终审面上的指令可见性；模拟两个任务都已运行并验收
+        # 完成（有未运行任务时阶段汇总会走确定性直通，不调用 assembler/C3）。
+        (self.node / "task_runs.json").write_text(json.dumps({"tasks": {
+            "research": {"status": "completed", "verify_ok": True, "output": "done"},
+            "t": {"status": "completed", "verify_ok": True, "output": "done"},
+        }}), encoding="utf-8")
         wt = WS.ensure_project_workspace("qi")
         (wt / "root.txt").write_text("root\n", encoding="utf-8")
         ctx0 = self.qs.load("root")

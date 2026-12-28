@@ -348,8 +348,37 @@ def validate_children(children, *, parent_goal="", allow_single=True,
     return problems
 
 
-def parse_delegation_request(text):
-    """解析输出尾部的 DELEGATION_JSON；普通闲聊不触发调度。"""
+def signals_from_children(children) -> dict:
+    """未提供 signals 时由子任务契约保守推导；不替代子契约校验。
+
+    只描述「这组子任务看起来是否像可并行的独立切片」，默认偏向中等耦合，
+    让缺失/残缺契约仍被 validate_children 拦下；显式 signals 仍可覆盖。
+    """
+    rows = [c for c in children if isinstance(c, dict)] if isinstance(children, list) else []
+    count = len(rows)
+    independent = {0: 0.55, 1: 0.72}.get(count, min(0.88, 0.72 + 0.04 * count))
+    interface_ok = all(len(_text(c.get("interface"))) >= 2 for c in rows)
+    accept_ok = all(len(_text(c.get("acceptance"))) >= 2 for c in rows)
+    return {
+        "independent_slices": independent,
+        "coupling": 0.22,
+        "shared_state": 0.2,
+        "interface_clarity": 0.8 if interface_ok else 0.4,
+        "context_load": min(0.7, 0.5 + 0.04 * max(1, count)),
+        "uncertainty": 0.42,
+        "verifiability": 0.78 if accept_ok else 0.45,
+        "risk": 0.38,
+        "irreversibility": 0.2,
+        "latency_pressure": 0.35,
+        "budget_pressure": 0.35,
+    }
+
+
+def parse_delegation_request(text, *, parent_goal=""):
+    """解析输出尾部的 DELEGATION_JSON；普通闲聊不触发调度。
+
+    ``parent_goal`` 用于拒绝把父目标原样转交（子任务必须真正产生分解）。
+    """
     raw = str(text or "")
     pos = raw.rfind(_DELEGATION_MARKER)
     if pos < 0:
@@ -368,19 +397,25 @@ def parse_delegation_request(text):
         problems.append("委派必须说明为何收益大于单 agent 继续做的协调成本")
     if len(_text(request.get("parent_retains"))) < 8:
         problems.append("委派必须说明父 agent 保留的整合责任")
-    signals = request.get("signals")
-    if not isinstance(signals, dict):
-        problems.append("signals 必须是对象；省略信号不能绕过 solo 判定")
+    raw_signals = request.get("signals")
+    signals_source = "provided"
+    if raw_signals is None:
+        signals = signals_from_children(request.get("children"))
+        signals_source = "derived"
+    elif isinstance(raw_signals, dict):
+        signals = raw_signals
+    else:
+        signals = signals_from_children(request.get("children"))
+        problems.append("signals 如提供必须是对象；省略即由系统按子任务契约推导")
     try:
         from agent_stack.flow import calibration as CAL
         thresholds = CAL.current()
     except Exception:  # noqa: BLE001  # noqa: swallow（校准层不可用回落设计门槛，委派判定不被拖垮）
         thresholds = None
-    decision = assess(signals if isinstance(signals, dict) else None,
-                      thresholds=thresholds)
+    decision = assess(signals, thresholds=thresholds)
     if decision.shape in {"solo", "scout_solo"}:
         problems.append(
-            "自报信号不支持拆分（耦合/共享状态过高或接口不清）："
+            "当前工作形状不支持拆分（耦合/共享状态过高或接口不清）："
             + "；".join(decision.rationale))
     children = request.get("children")
     if (isinstance(children, list) and decision.max_children
@@ -388,41 +423,69 @@ def parse_delegation_request(text):
         problems.append(
             f"形状 {decision.shape} 最多 {decision.max_children} 个子 Unit，"
             f"本次 {len(children)} 个；收敛切片或改形状")
-    problems.extend(validate_children(request.get("children")))
+    problems.extend(validate_children(
+        request.get("children"), parent_goal=str(parent_goal or "")))
     if problems:
         return None, problems
     request = dict(request)
+    request["signals"] = signals
     request["decision"] = decision.to_dict()
+    request["signals_source"] = signals_source
     return request, []
 
 
 def guidance_text() -> str:
-    """给 planner / lead agent 的短引导：放大自主性，同时约束拆分质量。"""
+    """给 planner / lead agent 的短引导：只给判断原则，不塞协议模板。"""
     return (
-        "【Unit 委派原则】默认由一个 lead agent 连贯完成；拆分不是仪式，"
-        "必须证明并行/上下文隔离/风险隔离收益大于交接与汇总成本。"
-        "按可独立验收的产物和清晰接口拆，不按 explorer/planner/checker "
-        "等角色拆。耦合强、共享隐含状态多、接口说不清时不要拆，先侦察或"
-        "由同一 agent 推进。执行中发现可隔离子问题时，可以动态委派："
-        "在输出末尾追加 DELEGATION_JSON: {\"reason\":\"为何值得拆\","
-        "\"parent_retains\":\"父级保留的整合责任\",\"signals\":{"
-        "\"independent_slices\":0.8,\"coupling\":0.2,\"shared_state\":0.2,"
-        "\"interface_clarity\":0.8,\"context_load\":0.6,\"uncertainty\":0.4,"
-        "\"verifiability\":0.8,\"risk\":0.4},\"children\":[{\"name\":\"...\","
-        "\"goal\":\"...\",\"kind\":\"build|discover|design|verify|integrate|deliver\","
-        "\"deliverable\":\"...\",\"acceptance\":\"...\",\"interface\":\"输入/输出/边界\","
-        "\"independence\":\"为何可独立推进\",\"budget_share\":0.3}]}。"
-        "子 Unit 完成后你会恢复原任务并负责整合；不要用委派逃避验收，"
-        "也不要把父目标原样转交。若 partial_delivery 显示失败子 Unit，"
-        "可用新子 Unit 换策略重试，并在该 child 写 "
-        "replaces_unit_id=<失败子 Unit ID>；旧失败分支会被替代并退役，"
-        "不能靠降级交付把失败藏起来。"
+        "【工作形状由你判断】默认由一个负责到底的 agent 连贯完成；只有当存在"
+        "边界清晰、可独立验收、并行或上下文隔离收益明显大于协调成本的子问题时才拆分或委派。"
+        "按可独立交付的产物切分，不按角色切分；耦合强、共享状态多或接口说不清时不要拆，"
+        "先侦察或自己推进。规划阶段把拆分直接写进本阶段 JSON；执行中发现这样的子问题，"
+        "可按任务包 `DELEGATION.md` 的简短协议动态委派，父任务始终保留整合与验收责任，不要把父目标原样转交。"
+    )
+
+
+def delegation_reference_text() -> str:
+    """可选参考文件 DELEGATION.md：只在确实要动态委派时才需要读。"""
+    return (
+        "## 动态委派（可选）\n\n"
+        "只有当你发现在执行中确实存在边界清晰、可独立交付/验收、且并行或上下文隔离"
+        "收益大于协调成本的子问题时才用。耦合强、共享状态多、接口说不清时不要拆。\n\n"
+        "在最终回复末尾另起一段写 `DELEGATION_JSON:`，跟一个 JSON 对象：\n\n"
+        "```json\n"
+        "{\n"
+        "  \"reason\": \"为什么这块值得独立交出去（收益 > 协调成本）\",\n"
+        "  \"parent_retains\": \"你保留什么整合/验收责任\",\n"
+        "  \"children\": [{\n"
+        "    \"name\": \"child-name\",\n"
+        "    \"goal\": \"独立可交付的子目标\",\n"
+        "    \"kind\": \"build|discover|design|verify|integrate|deliver\",\n"
+        "    \"deliverable\": \"最终可检查的产物\",\n"
+        "    \"acceptance\": \"怎样判定完成\",\n"
+        "    \"interface\": \"输入/输出/边界\",\n"
+        "    \"independence\": \"为何可独立推进\",\n"
+        "    \"write_set\": [\"只写这里\"],\n"
+        "    \"budget_share\": 0.3\n"
+        "  }]\n"
+        "}\n"
+        "```\n\n"
+        "规则很少但都是硬约束：一次最多 6 个子 Unit、每轮最多 3 波；"
+        "`budget_share` 合计 ≤ 0.85（父级保留 ≥15% 给整合、验证和返工）；"
+        "兄弟写集不能重叠，子目标不要复述父目标或互相重复；子 Unit 的材料与结果会"
+        "受项目可见性边界保护。`signals` 可以省略——控制面会按子任务契约估算拆分收益；"
+        "如你有特殊判断，也可以附 `signals` 对象补充（independent_slices / coupling / "
+        "shared_state / interface_clarity / context_load / uncertainty / verifiability / "
+        "risk 等，0..1）。\n\n"
+        "子 Unit 完成后你会被恢复，需要读取它们的交付并整合、自测；"
+        "若 partial_delivery 显示失败子 Unit，可换策略重试并在对应 child 写 "
+        "`replaces_unit_id=<失败子 Unit ID>`，旧失败分支会被替代退役，不能藏失败。"
     )
 
 
 __all__ = [
     "MAX_DELEGATION_WAVES", "MAX_DYNAMIC_CHILDREN", "WORK_SHAPES",
     "WorkSignals", "DelegationDecision", "assess", "verification_level",
-    "validate_children", "parse_delegation_request", "guidance_text",
+    "validate_children", "signals_from_children", "parse_delegation_request",
+    "guidance_text", "delegation_reference_text",
     "blend_signals", "structural_shape", "allocate_budget_shares",
 ]

@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -57,6 +58,7 @@ for _sub in ("topics", "life"):
 try:
     from agent_stack.apps import console as C
     from agent_stack.apps import diagnostics as D
+    from agent_stack.ops import engine as EN
     from agent_stack.store import delivery_outbox as OUT
     from agent_stack.store.quad import QuadStore
     from agent_stack.store.topic import TopicStore, tag_for
@@ -97,6 +99,19 @@ try:
     check("[A] 备份/待人工/模型调用三项都在",
           {"store.backup", "state.needs_human", "capacity.model"} <= ids,
           str(sorted(ids)))
+
+    with patch.object(EN, "resolve", return_value={
+            "engine": "flow", "unit": "agent-flow.service", "running": True,
+            "degraded": False, "why": ""}), \
+            patch.object(EN, "holder", return_value={
+                "loop": "flow", "pid": os.getpid(), "at": "now"}):
+        lease_snap = D.snapshot(st)
+    lease_check = next(c for c in lease_snap["checks"]
+                       if c["id"] == "engine.lease")
+    check("[A] 匹配的 lease 文件记录不会伪装成内核锁已持有",
+          lease_check["level"] == "unknown"
+          and "flock" in lease_check["summary"],
+          str(lease_check))
 
     # ── [B] 坏数据真的能被看见 ───────────────────────────────
     print("\n[B] 坏数据被发现")

@@ -551,6 +551,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
         sandbox: bool = False,
         agent: str = "",
         role_prompt: bool = True,
+        extra_read_only: tuple[Path, ...] = (),
         ) -> SessionResult:
     """起一个会话，并先拿**全局会话槽**（跨项目共享的内存/CPU 边界）。
 
@@ -624,7 +625,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
                 session=session, store=store, inst=inst, model=model,
                 toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
                 log_fn=log_fn, sandbox=sandbox, agent=agent,
-                role_prompt=role_prompt)
+                role_prompt=role_prompt, extra_read_only=extra_read_only)
 
         from dataclasses import replace as _dc_replace
         from agent_stack.agents import supply_pool as _SP
@@ -659,7 +660,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
                     session=session, store=store, inst=inst, model=model,
                     toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
                     log_fn=log_fn, sandbox=sandbox, agent=chosen,
-                    role_prompt=role_prompt)
+                    role_prompt=role_prompt, extra_read_only=extra_read_only)
             finally:
                 _SP.release(chosen)
             ev = None
@@ -687,7 +688,7 @@ def run(role: str, prompt: str, cwd: Path | str, *,
             session=session, store=store, inst=inst, model=model,
             toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
             log_fn=log_fn, sandbox=sandbox, agent=agent,
-            role_prompt=role_prompt)
+            role_prompt=role_prompt, extra_read_only=extra_read_only)
     finally:
         if managed:
             try:
@@ -712,6 +713,7 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         log_fn: Callable[[str], None] | None = None,
         sandbox: bool = False,
         role_prompt: bool = True,
+        extra_read_only: tuple[Path, ...] = (),
         ) -> SessionResult:
     """起一个会话。返回 `SessionResult`。
 
@@ -1076,9 +1078,12 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
             # runner_env 已白名单化（含 provider_env）；显式声明给
             # 沙箱，bwrap --clearenv 后只带这些 + 安全白名单，宿主
             # 其它密钥不进会话。降级/裸跑时 runner 仍用同一份 env。
+            wrap_kw = {"pydeps_key": topic_k}
+            if extra_read_only:
+                wrap_kw["extra_read_only"] = tuple(extra_read_only)
             argv, note = SANDBOX.wrap_quad(
                 argv, cwd, profile=_execution_profile(), env=runner_env,
-                pydeps_key=topic_k)
+                **wrap_kw)
             log(f"  · {role} 会话隔离：{note}")
         return runner(argv, cwd, runner_env, limit, since, sid)
 

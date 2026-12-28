@@ -186,9 +186,35 @@ def _recent_stats() -> dict[tuple[str, str], dict]:
     return out
 
 
-def declared_free(m) -> bool:
-    """providers.json 声明里该模型是否免费：未写默认 True，显式 false 保留。"""
-    return bool((m or {}).get("free", True))
+def declared_free(m, provider_spec=None) -> bool:
+    """优先遵守模型/供应商的明确收费策略；未知模型可按供应商设为收费。"""
+    if isinstance(m, dict) and "free" in m:
+        return m.get("free") is True
+    strict_default = (isinstance(provider_spec, dict)
+                      and provider_spec.get("free_default") is False)
+    return not strict_default
+
+
+def free_for_row(row: dict, model_meta=None, provider_spec=None) -> bool:
+    """数据库标价或明确收费策略不能被旧的零价/免费快照覆盖。"""
+    for field in ("paid_input_per_m", "paid_output_per_m"):
+        value = row.get(field)
+        if value in (None, ""):
+            continue
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(price) or price != 0:
+            return False
+    return declared_free(model_meta, provider_spec)
+
+
+def _provider_registry() -> dict:
+    try:
+        return json.loads((CONFIG / "providers.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def _load_bmc():
@@ -419,6 +445,15 @@ def build() -> tuple[dict, dict, dict]:
     gw = _http_models()
     rows = _db_rows()
     stats = _recent_stats()
+    reg = _provider_registry()
+    provider_specs = reg.get("providers") or {}
+    provider_models = {
+        (pname, str(m.get("id") or "")): m
+        for pname, spec in provider_specs.items()
+        if isinstance(spec, dict)
+        for m in (spec.get("models") or [])
+        if isinstance(m, dict) and m.get("id")
+    }
     try:
         old_rank = json.loads((CONFIG / "model-rank.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -455,7 +490,8 @@ def build() -> tuple[dict, dict, dict]:
             "score": round(score, 1), "score_src": src, "family": family,
             "tier": str(old.get("tier") or
                         ("strong" if score >= 43 else "fast" if score <= 36 else "")),
-            "free": not (r.get("paid_input_per_m") or r.get("paid_output_per_m")),
+            "free": free_for_row(
+                r, provider_models.get((plat, mid)), provider_specs.get(plat)),
             # busy 仍可被选中（_dead 只杀 no_key/gone），但 alive=false 让
             # `_by_pool_group` 把它排到真正平静的模型之后——第一次调用
             # 不该先去撞一个刚 429/超时的模型。
@@ -490,11 +526,7 @@ def build() -> tuple[dict, dict, dict]:
     # 合法的路由名；漏掉会让 `providers.resolve()` 能解析、rank 表却找不到，
     # 等于把已声明的额度白扔。magpie 的伪模型保留但标 gone：网关不认它，
     # 放成 alive 会让它顶到候选表头（2026-11-12 实测 route_miss）。
-    try:
-        reg = json.loads((CONFIG / "providers.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        reg = {}
-    for pname, spec in (reg.get("providers") or {}).items():
+    for pname, spec in provider_specs.items():
         if pname == "gateway" or not isinstance(spec, dict):
             continue
         for m in spec.get("models") or []:
@@ -515,9 +547,9 @@ def build() -> tuple[dict, dict, dict]:
                 "score_src": str(old.get("score_src") or "proxy"),
                 "family": bmc.guess_family(mid),
                 "tier": str(old.get("tier") or ""),
-                # 尊重 provider 声明的付费标记：未写默认免费（与旧表口径一致），
-                # 显式 free:false 必须保留，不能被重建洗成 true。
-                "free": declared_free(m),
+                # 尊重逐模型 free 标记与 provider 的 free_default；正面收费
+                # 策略不能被 rank 快照重建为免费。
+                "free": declared_free(m, spec),
                 "alive": state in ("ok", "unlisted"),
                 "state": state,
                 "probed_at": TODAY,

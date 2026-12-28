@@ -937,29 +937,71 @@
     "llm7": {
       "kind": "openai",
       "base_url": "https://api.llm7.io/v1",
-      "keyless": true,
+      "key_env": "LLM7_TOKEN",
       "direct": true,
+      "free_default": false,
       "priority": 85,
       "models": [
         {
-          "id": "DeepSeek-V4-Flash-0731",
+          "id": "deepseek-v4.1-flash-1017",
           "family": "deepseek",
           "tier": "fast",
           "chat": true,
           "score": 38.0,
-          "free": true,
-          "note": "LLM7 免 key 层；实测 503 频繁，末位兜底"
+          "free": false,
+          "pricing": {
+            "input": 0.02,
+            "output": 0.04,
+            "cached_input": 0.01,
+            "currency": "USD",
+            "unit": "1M tokens"
+          }
         },
         {
-          "id": "GLM-5.3-Flash",
+          "id": "glm-5.3-flash",
           "family": "glm",
           "tier": "fast",
           "chat": true,
           "score": 37.0,
-          "free": true
+          "free": false,
+          "pricing": {
+            "input": 0.01,
+            "output": 0.03,
+            "cached_input": 0.01,
+            "currency": "USD",
+            "unit": "1M tokens"
+          }
+        },
+        {
+          "id": "gpt-oss:20b",
+          "family": "gpt-oss",
+          "tier": "fast",
+          "chat": true,
+          "score": 33.8,
+          "free": false,
+          "pricing": {
+            "input": 0.03,
+            "output": 0.04,
+            "currency": "USD",
+            "unit": "1M tokens"
+          }
+        },
+        {
+          "id": "mistral-Nemo-Instruct-2407",
+          "family": "mistral",
+          "tier": "fast",
+          "chat": true,
+          "score": 34.0,
+          "free": false,
+          "pricing": {
+            "input": 0.03,
+            "output": 0.03,
+            "currency": "USD",
+            "unit": "1M tokens"
+          }
         }
       ],
-      "notes": "LLM7.io 免 key 免费层（无需卡、无需翻墙）：官方口径 100K tokens/天、250 请求/时、60 RPM。**定位：末位兜底**——网关和 magpie 全冷却时还有东西可试，失败由冷却机制兜住，不参与正常选型（score 压在 38 以下）。要放宽就注册拿 token 填 LLM7_TOKEN（本条目暂未声明 key_env，keyless 即用）。"
+      "notes": "2026-12-27 live /v1/models returned 81 models and no tier=free entries. The listed model prices are positive USD per 1M tokens; an unauthenticated completion returned HTTP 401. Direct calls require LLM7_TOKEN. Treat unlisted models as paid unless this registry explicitly marks a model free; refresh live metadata before use."
     },
     "groq": {
       "kind": "openai",

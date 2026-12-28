@@ -138,6 +138,46 @@ class QuadSandboxTests(unittest.TestCase):
         self.assertEqual(argv, ["/bin/true"])
         self.assertIn("Quad 沙箱", note)
 
+    def test_extra_read_only_mounts_task_pack_and_brief(self):
+        """文件包模式：Linux strict 沙箱需只读挂载 worktree 外的任务包与 BRIEF。"""
+        import inspect
+        self.assertIn("extra_read_only", inspect.signature(SESS.run).parameters)
+        pack = self.base / "promptpack"
+        pack.mkdir()
+        (pack / "TASK.md").write_text("TASK_PACK_OK\n", encoding="utf-8")
+        brief = self.base / "BRIEF.md"
+        brief.write_text("BRIEF_OK\n", encoding="utf-8")
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True):
+            argv, _ = SB.wrap_quad(
+                ["/bin/true"], self.wt, profile="worker",
+                extra_read_only=(pack, brief))
+        bounds = {(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
+                  if a == "--ro-bind" and i + 2 < len(argv)}
+        self.assertIn((str(pack.resolve()), str(pack)), bounds)
+        self.assertIn((str(brief.resolve()), str(brief)), bounds)
+        # 只点名精确路径，不放开整个 topics / HOME
+        self.assertFalse(any(dst == str(self.base) for _, dst in bounds))
+
+    @unittest.skipUnless(SB.BWRAP, "bwrap unavailable on this host")
+    def test_real_extra_read_only_prompt_pack_readable(self):
+        pack = self.base / "realpack"
+        pack.mkdir()
+        (pack / "TASK.md").write_text("TASK_PACK_REAL_OK\n", encoding="utf-8")
+        brief = self.base / "REAL_BRIEF.md"
+        brief.write_text("BRIEF_REAL_OK\n", encoding="utf-8")
+        script = 'cat "$1/TASK.md"; cat "$2"'
+        try:
+            argv, _ = SB.wrap_quad(
+                ["/bin/sh", "-c", script, "sh", str(pack), str(brief)],
+                self.wt, profile="worker", extra_read_only=(pack, brief))
+        except SB.SandboxUnavailable as exc:
+            self.skipTest(f"bwrap 本机建不了命名空间：{exc}")
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TASK_PACK_REAL_OK", result.stdout)
+        self.assertIn("BRIEF_REAL_OK", result.stdout)
+
     def test_profile_traversal_is_rejected(self):
         with self.assertRaises(SB.SandboxUnavailable):
             SB.wrap_quad(["/bin/true"], self.wt, profile="../worker")

@@ -155,6 +155,32 @@ class CockpitTests(unittest.TestCase):
             CK.resume_task(self.store, "demo")
         self.assertIn("cockpit", ctx.exception.next_cmd)
 
+    def test_d3_resume_topic_level_self_pause_without_unit_pause_id(self):
+        """infra/upstream 等自暂停没有 Unit pause_id，人工 resume 也要生效。"""
+        from agent_stack.contracts import PausedBy
+        self.store.set_phase(
+            "demo", "paused", paused_by=PausedBy.INFRA.value,
+            paused_at_phase="running", control_state="suspended")
+        root = self.qs.load("root")
+        self.qs.update("root", expected_rev=root.rev,
+                       schedule_state="blocked", blocked_by=["infra"])
+        self.assertEqual(self._view()["state"]["code"], "paused")
+        out = CK.resume_task(self.store, "demo", who="tester")
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["detail"]["self_pause"])
+        topic = self.store.load("demo")
+        self.assertEqual(topic.phase, "running")
+        self.assertEqual(topic.paused_by, "")
+        self.assertEqual(topic.paused_at_phase, "")
+        self.assertEqual(topic.control_state, "active")
+        root = self.qs.load("root")
+        self.assertEqual(root.schedule_state, "ready")
+        self.assertEqual(list(root.blocked_by or []), [])
+        self.assertEqual(self._view()["state"]["code"], "running")
+        events = (self.home / "topics" / "demo" / "events.jsonl").read_text(
+            encoding="utf-8")
+        self.assertIn('"manual": true', events)
+
     # [E] 错误契约
     def test_e_user_error_requires_next_cmd(self):
         with self.assertRaises(ValueError):

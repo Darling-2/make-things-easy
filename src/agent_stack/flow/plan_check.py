@@ -134,12 +134,13 @@ _PY_CAN_FAIL = re.compile(
 # 它只会稳定地失败（把任务卡死），或者被换成 `grep` 本地占位文件后通过。
 # 这两种都不是交付。这里把"明显是占位/示例"的命令单独拦出来。
 _BRACE_PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+_TODO_PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER)\b(?!\.\w)", re.I)
 _PLACEHOLDER_PATTERNS = (
     (_BRACE_PLACEHOLDER, "含未替换的占位变量（{owner}/{repo}/…）"),
     (re.compile(r"\bexample\.(com|org|net)\b", re.I), "指向 example.com 示例站点"),
     (re.compile(r"github\.com/(user|example|your[-_]?name)/", re.I),
      "指向 github.com/user|example|your-name 示例仓库"),
-    (re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER)\b(?!\.\w)", re.I), "含 TODO/FIXME/PLACEHOLDER"),
+    (_TODO_PLACEHOLDER, "含 TODO/FIXME/PLACEHOLDER"),
 )
 # 整条命令就是一段 Python 代码（`python -c '…'` / `python - <<EOF`）：花括号
 # 是语言语法（dict 字面量、f-string 插值 `f"{name}"`），不是"未替换的占位符"。
@@ -164,10 +165,12 @@ def placeholder_verify(cmd: str) -> str:
     必须把这两类都拦住。
     """
     s = str(cmd or "")
-    python_code = bool(_PYTHON_CMD_RX.match(s))
+    python_code = bool(_PYTHON_CMD_RX.match(s) or _PY_INLINE.search(s))
     for rx, why in _PLACEHOLDER_PATTERNS:
-        if rx is _BRACE_PLACEHOLDER and python_code:
-            continue  # Python 代码里的 {name}/{'a': 1} 是语法，不是占位符
+        if python_code and rx in (_BRACE_PLACEHOLDER, _TODO_PLACEHOLDER):
+            # Python 代码里的 {name}/{'a': 1} 是语法；TODO 也可能是被测业务数据
+            # （例如任务本身就是实现 TODO 解析器），不是未填写的占位符。
+            continue
         if rx.search(s):
             return why
     if _BARE_CHAT_HOME.search(s):

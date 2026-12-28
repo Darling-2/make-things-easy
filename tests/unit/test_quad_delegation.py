@@ -14,6 +14,16 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 
+def _prompt_with_pack(prompt: str) -> str:
+    """文件模式下把短提示词指向的 TASK.md 一起读出来（内联模式原样返回）。"""
+    m = re.search(r"：([^\n]+?TASK\.md)", prompt)
+    if m:
+        path = Path(m.group(1))
+        if path.is_file():
+            return prompt + "\n" + path.read_text(encoding="utf-8")
+    return prompt
+
+
 class DelegationPolicyTests(unittest.TestCase):
     def test_solo_is_default_when_coupling_is_high(self):
         from agent_stack.flow.quad_delegation import assess
@@ -55,6 +65,20 @@ class DelegationPolicyTests(unittest.TestCase):
             'DELEGATION_JSON: {"reason":"太短","children":[]}')
         self.assertIsNone(request)
         self.assertTrue(problems)
+
+    def test_parse_rejects_restating_parent_goal(self):
+        from agent_stack.flow.quad_delegation import parse_delegation_request
+        payload = (
+            'DELEGATION_JSON: {"reason":"把整个任务交给一个子单元处理",'
+            '"parent_retains":"我负责最终整合验收",'
+            '"children":[{"name":"all","goal":"完成整个复杂系统交付",'
+            '"kind":"build","deliverable":"完整系统","acceptance":"测试通过",'
+            '"interface":"输入需求输出系统","independence":"独立目录",'
+            '"budget_share":0.5}]}')
+        request, problems = parse_delegation_request(
+            payload, parent_goal="完成整个复杂系统交付")
+        self.assertIsNone(request)
+        self.assertTrue(any("复述父目标" in x for x in problems), problems)
 
     def test_budget_share_reserves_parent_integration(self):
         from agent_stack.flow.quad_delegation import validate_children
@@ -213,7 +237,7 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                 (cwd / "root.txt").write_text("partial\n", encoding="utf-8")
                 return 0, "DELEGATION_JSON: " + json.dumps(
                     delegation, ensure_ascii=False)
-            self.assertIn("child_deliverables", prompt)
+            self.assertIn("child_deliverables", _prompt_with_pack(prompt))
             (cwd / "root.txt").write_text("final with api evidence\n",
                                           encoding="utf-8")
             return 0, "DONE"
@@ -331,6 +355,70 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                          "revise")
         self.assertEqual(root.handoff["decisions"], ["改用新接口"])
 
+    def test_exploration_replan_reads_plan_change_from_artifact(self):
+        from agent_stack.flow.quad_runner import QuadContext, run_once
+        from agent_stack.store.quad import QuadStore
+        name, goal = "exploration-file-replan", "build researched deliverable"
+        store = self._make_topic(name, goal)
+
+        def llm(prompt, *, kind="", **kw):
+            if "EXPLORATION_REPLAN" in prompt:
+                self.assertIn("research.md", prompt)
+                return {"action": "revise",
+                        "reason": "调查文档证明旧接口不可用",
+                        "tasks": [{
+                            "id": "build-new", "kind": "executor",
+                            "purpose": "build", "goal": "build new deliverable",
+                            "deliverable": "new.txt", "write_set": ["new.txt"],
+                            "verify_commands": ["test -s new.txt"],
+                            "rubric": [], "depends_on": ["probe"],
+                            "parallel": True}]}
+            if kind == "macro":
+                return {"subdivide": False, "reason": "leaf", "children": []}
+            return {"execution_mode": "standard", "mode": "executing",
+                    "tasks": [
+                        {"id": "probe", "kind": "explorer",
+                         "purpose": "discover", "goal": "probe interface",
+                         "deliverable": "research.md",
+                         "write_set": ["research.md"],
+                         "verify_commands": [], "rubric": ["证据可复核"],
+                         "depends_on": [], "parallel": True},
+                        {"id": "build-old", "kind": "executor",
+                         "purpose": "build", "goal": "build old deliverable",
+                         "deliverable": "old.txt", "write_set": ["old.txt"],
+                         "verify_commands": ["test -s old.txt"],
+                         "rubric": [], "depends_on": ["probe"],
+                         "parallel": True}]}
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            if role == "explorer":
+                (cwd / "research.md").write_text(
+                    "# 调查\n" + "证据\n" * 2000 + "PLAN_CHANGE: 旧接口已移除\n",
+                    encoding="utf-8")
+                return 0, "调查完成，详情见 research.md"
+            if role == "assembler":
+                (cwd / "report.md").write_text(
+                    "## 结论\n- 调查完成\n## 交付物\n- research.md\n"
+                    "## 验证\n- 已核对\n## 限制\n- 旧方案需调整\n",
+                    encoding="utf-8")
+                return 0, "DONE"
+            self.assertIn("build new deliverable", prompt)
+            (cwd / "new.txt").write_text("new\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = QuadContext(store, name, "root", llm, session,
+                          lambda *a, **kw: {"verdict": "pass", "reasons": []},
+                          max_check_rounds=2, max_units=10, max_depth=3)
+        result = run_once(name, topics=store, ctx=ctx, max_steps=50)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        workspace = store.dir(name) / "workspace"
+        self.assertTrue((workspace / "new.txt").is_file())
+        self.assertFalse((workspace / "old.txt").exists())
+        root = QuadStore(store, name).load("root")
+        self.assertEqual(root.inherit_context["exploration_replan"]["action"],
+                         "revise")
+
     def test_failed_child_is_isolated_for_parent_decision(self):
         from agent_stack.flow.quad_runner import QuadContext, run_once
         from agent_stack.store.quad import QuadStore
@@ -404,13 +492,14 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                     encoding="utf-8")
             elif "本任务：retry bad module" in prompt:
                 (cwd / "bad.txt").write_text("bad retry\n", encoding="utf-8")
-            elif ('"partial_delivery":' in prompt
-                    or '"partial_delivery_resolved":' in prompt):
-                partial_calls.append(prompt)
+            elif ('"partial_delivery":' in _prompt_with_pack(prompt)
+                    or '"partial_delivery_resolved":' in _prompt_with_pack(prompt)):
+                text = _prompt_with_pack(prompt)
+                partial_calls.append(text)
                 if len(partial_calls) == 1:
                     failed_id = re.search(
                         r'"failed": \[{.*?"unit_id": "([^"]+)"',
-                        prompt).group(1)
+                        text).group(1)
                     return 0, "DELEGATION_JSON: " + json.dumps({
                         "reason": "失败模块可隔离换策略重试，收益大于协调成本",
                         "parent_retains": "整合 good 与 retry 结果并完成交付",

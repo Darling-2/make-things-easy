@@ -91,6 +91,10 @@ check("非 python 的 {name} 仍拦",
       "占位" in PC.placeholder_verify("grep -q '{name}' out.txt"))
 check("python -c 里的 example.com 仍拦",
       "example" in PC.placeholder_verify("python3 -c 'import urllib.request as u; u.urlopen(\"https://example.com\")'"))
+check("python -c 里测试 TODO 解析不误杀",
+      PC.placeholder_verify("python3 -c 'from n import summarize; assert summarize(\"TODO: x\")[\"todos\"]'") == "")
+check("非 python 的 TODO 占位命令仍拦",
+      "TODO" in PC.placeholder_verify("grep TODO out.txt"))
 
 
 print("\n[N] 路径归一（不能吃掉开头的点）")

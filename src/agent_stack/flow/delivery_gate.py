@@ -238,27 +238,7 @@ def _check_sources(workspace: Path, root: str, problems: list) -> None:
             "补真实 URL、不同域名和同类产品行；不得用 example.com/占位链接"))
 
 
-def check(*, topic: str, goal: str, report: str, workspace: Path,
-          workstreams: list, delivery: dict, log=None) -> list[dict]:
-    """返回阻塞性缺陷列表。空 = 客观闸门通过。"""
-    log = log or (lambda m: None)
-    delivery = delivery or {}
-    has_outreach = any(
-        str(getattr(w, "approval", "") or "") == "external_contact"
-        for w in workstreams)
-    if not delivery and not has_outreach:
-        return []
-    workspace = Path(workspace)
-    topic_dir = workspace.parent
-    problems: list[dict] = []
-
-    if delivery and not str(report or "").strip():
-        problems.append(_problem(
-            "ASSEMBLY-REPORT.md",
-            "交付契约 topic 没有汇总报告，终审没有可核的交付说明",
-            "让汇总者产出 ASSEMBLY-REPORT.md，逐条说明需求/证据/未完成项"))
-
-    # 1) 报告自己承认未解决的 P0 / 草案状态
+def _check_report_unresolved(report: str, problems: list[dict]) -> None:
     for line in str(report or "").splitlines():
         if _UNRESOLVED_RE.search(line):
             problems.append(_problem(
@@ -267,7 +247,9 @@ def check(*, topic: str, goal: str, report: str, workspace: Path,
                 "按原始交付范围修复该项并补验收证据；P0 未解决必须保持阻塞，不能关闭"))
             break
 
-    # 2) 交付文件里的占位/示例地址
+
+def _check_placeholder_content(workstreams: list, workspace: Path,
+                               problems: list[dict]) -> None:
     for w in workstreams:
         for rel in (getattr(w, "write_set", None) or []):
             p = workspace / str(rel)
@@ -286,35 +268,40 @@ def check(*, topic: str, goal: str, report: str, workspace: Path,
                     "换成项目专属邀请链接或删除该入口",
                     route_to=_route_to(str(rel), workstreams)))
 
-    # 3) 项目身份：README/演示不能写成上游 Hermes
-    project = delivery.get("project") or {}
-    pname = str(project.get("name") or "").strip()
-    if pname:
-        for w in workstreams:
-            for rel in (getattr(w, "write_set", None) or []):
-                base = Path(str(rel)).name.lower()
-                if not (base.startswith("readme") or "video_script" in base
-                        or "demo" in base):
-                    continue
-                text = _text(workspace / str(rel))
-                if text and "Hermes Agent" in text and pname not in text:
-                    problems.append(_problem(
-                        str(rel),
-                        f"产物描述的是上游 Hermes Agent，不是本项目 {pname}",
-                        "按项目事实重写：项目名、真实 CLI、真实能力边界",
-                        route_to=_route_to(str(rel), workstreams)))
 
-    # 4) 外联先验证绑定、审批和证据；这里只验收，不发送消息。
-    requirements = delivery.get("requirements") or []
-    external = {str(r["id"]): r for r in requirements
-                if r.get("req_class") == "external_contact" and r.get("id")}
+def _check_project_identity(project: dict, pname: str, workstreams: list,
+                            workspace: Path, problems: list[dict]) -> None:
+    if not pname:
+        return
+    for w in workstreams:
+        for rel in (getattr(w, "write_set", None) or []):
+            base = Path(str(rel)).name.lower()
+            if not (base.startswith("readme") or "video_script" in base
+                    or "demo" in base):
+                continue
+            text = _text(workspace / str(rel))
+            if text and "Hermes Agent" in text and pname not in text:
+                problems.append(_problem(
+                    str(rel),
+                    f"产物描述的是上游 Hermes Agent，不是本项目 {pname}",
+                    "按项目事实重写：项目名、真实 CLI、真实能力边界",
+                    route_to=_route_to(str(rel), workstreams)))
+
+
+def _check_outreach_requirements(workstreams: list, topic_dir: Path,
+                                 workspace: Path, problems: list[dict],
+                                 external: dict) -> set[str]:
     ready_external: set[str] = set()
     for w in workstreams:
         if str(getattr(w, "approval", "") or "") == "external_contact":
             if _check_outreach(topic_dir, workspace, w, problems, external):
                 ready_external.update(str(x) for x in w.requirement_ids)
+    return ready_external
 
-    # 5) 原始需求验收命令：在合并工作区里真的跑。
+
+def _check_requirement_commands(requirements: list, ready_external: set[str],
+                                report: str, workspace: Path, log,
+                                problems: list[dict]) -> None:
     for r in requirements:
         rid = str(r.get("id") or "?")
         cls = str(r.get("req_class") or "")
@@ -367,22 +354,71 @@ def check(*, topic: str, goal: str, report: str, workspace: Path,
                     f"报告没有覆盖需求 {rid}（{cls}）",
                     "在报告里逐条写明该需求的验收证据和结论"))
 
+
+def _check_media_evidence(goal: str, workspace: Path,
+                          problems: list[dict]) -> None:
+    if not _MEDIA_RE.search(goal or ""):
+        return
+    raw = (list(workspace.glob("assets/*.mp4"))
+           + list(workspace.glob("assets/*.mov"))
+           + list(workspace.glob("recordings/*")))
+    evidence = workspace / "docs" / "media-evidence.md"
+    if not raw and not evidence.is_file():
+        problems.append(_problem(
+            "assets / docs/media-evidence.md",
+            "视频/演示类交付没有原始录制或媒体证据，只有文件存在不算",
+            "保存原始录屏/会话日志/逐帧映射，或写 docs/media-evidence.md "
+            "说明时长、来源、录制命令"))
+
+
+def check(*, topic: str, goal: str, report: str, workspace: Path,
+          workstreams: list, delivery: dict, log=None) -> list[dict]:
+    """返回阻塞性缺陷列表。空 = 客观闸门通过。"""
+    log = log or (lambda m: None)
+    delivery = delivery or {}
+    has_outreach = any(
+        str(getattr(w, "approval", "") or "") == "external_contact"
+        for w in workstreams)
+    if not delivery and not has_outreach:
+        return []
+    workspace = Path(workspace)
+    topic_dir = workspace.parent
+    problems: list[dict] = []
+
+    if delivery and not str(report or "").strip():
+        problems.append(_problem(
+            "ASSEMBLY-REPORT.md",
+            "交付契约 topic 没有汇总报告，终审没有可核的交付说明",
+            "让汇总者产出 ASSEMBLY-REPORT.md，逐条说明需求/证据/未完成项"))
+
+    # 1) 报告自己承认未解决的 P0 / 草案状态
+    _check_report_unresolved(report, problems)
+
+    # 2) 交付文件里的占位/示例地址
+    _check_placeholder_content(workstreams, workspace, problems)
+
+    # 3) 项目身份：README/演示不能写成上游 Hermes
+    project = delivery.get("project") or {}
+    pname = str(project.get("name") or "").strip()
+    _check_project_identity(project, pname, workstreams, workspace, problems)
+
+    # 4) 外联先验证绑定、审批和证据；这里只验收，不发送消息。
+    requirements = delivery.get("requirements") or []
+    external = {str(r["id"]): r for r in requirements
+                if r.get("req_class") == "external_contact" and r.get("id")}
+    ready_external = _check_outreach_requirements(
+        workstreams, topic_dir, workspace, problems, external)
+
+    # 5) 原始需求验收命令：在合并工作区里真的跑。
+    _check_requirement_commands(
+        requirements, ready_external, report, workspace, log, problems)
+
     # 6) 发现切片的研究基线（只在 m0 要求；后续切片 workspace 独立）
     if delivery.get("requires_sources"):
         _check_sources(workspace, str(project.get("root") or ""), problems)
 
     # 7) 视频/演示：不能只有合成 GIF
-    if _MEDIA_RE.search(goal or ""):
-        raw = (list(workspace.glob("assets/*.mp4"))
-               + list(workspace.glob("assets/*.mov"))
-               + list(workspace.glob("recordings/*")))
-        evidence = workspace / "docs" / "media-evidence.md"
-        if not raw and not evidence.is_file():
-            problems.append(_problem(
-                "assets / docs/media-evidence.md",
-                "视频/演示类交付没有原始录制或媒体证据，只有文件存在不算",
-                "保存原始录屏/会话日志/逐帧映射，或写 docs/media-evidence.md "
-                "说明时长、来源、录制命令"))
+    _check_media_evidence(goal, workspace, problems)
 
     if problems:
         log(f"  ⊘ 交付闸门拦下 {len(problems)} 项："

@@ -1181,6 +1181,69 @@ def _guardrail_adjudication(meta: dict, hit_kinds: list[str],
     return out, bad, orphan
 
 
+def _guardrail_parse_replay(replay, kind_ledger: dict, state: dict):
+    """解析一条 session_items_guardrail 记录并更新回放统计。"""
+    if not isinstance(replay, dict):
+        state["replay_bad_shapes"] += 1
+        return None
+    state["replay_checked"] += 1
+    tripped = replay.get("tripped")
+    markers_raw = replay.get("markers")
+    markers = None
+    marker_labels: list[str] = []
+    if isinstance(markers_raw, bool):
+        state["replay_bad_shapes"] += 1
+    elif isinstance(markers_raw, int):
+        if markers_raw >= 0:
+            markers = markers_raw
+        else:
+            state["replay_bad_shapes"] += 1
+    elif isinstance(markers_raw, list):
+        marker_labels, bad_items, _shape = _guardrail_reason_items(markers_raw)
+        kind_ledger["replay_prescreen"]["bad_reason_items"] += bad_items
+        markers = len(marker_labels)
+    elif markers_raw is not None:
+        state["replay_bad_shapes"] += 1
+    if markers is None:
+        state["markers_unknown"] += 1
+        state["markers_dist"]["unknown"] += 1
+    else:
+        state["markers_known"] += 1
+        state["markers_total"] += markers
+        bucket = str(markers) if markers < 3 else "3+"
+        state["markers_dist"][bucket] += 1
+    error_raw = replay.get("error")
+    has_error = False
+    if error_raw:
+        if isinstance(error_raw, str):
+            has_error = True
+            state["replay_errors"] += 1
+            etype = _guardrail_label(error_raw.split(":", 1)[0], 64) \
+                or "unknown"
+            state["replay_error_types"][etype] = \
+                state["replay_error_types"].get(etype, 0) + 1
+        else:
+            state["replay_bad_shapes"] += 1
+    if not isinstance(tripped, bool):
+        state["replay_bad_shapes"] += 1
+        return None
+    if tripped:
+        if markers is not None:
+            state["markers_tripped_known"] += 1
+            state["markers_tripped_total"] += markers
+            if markers == 0:
+                state["tripped_without_markers"] += 1
+        reasons = marker_labels or [
+            "prompt-injection: markers="
+            + (str(markers) if markers is not None else "unknown")]
+        return ("replay_prescreen", reasons, markers)
+    if not has_error:
+        state["replay_clean"] += 1
+    if markers:
+        state["clean_with_markers"] += 1
+    return None
+
+
 def guardrail_summary(store: TopicStore | None = None, name: str = "",
                       *, recent: int = 10,
                       per_key_limit: int = 200) -> dict:
@@ -1235,13 +1298,15 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
         "checked_entries": None, "clean_entries": None,
         "errors": 0, "bad_shapes": 0, "bad_reason_items": 0,
     } for kind in _GUARDRAIL_KINDS}
-    replay_checked = replay_clean = replay_errors = 0
-    replay_bad_shapes = 0
-    markers_total = markers_known = markers_unknown = 0
-    markers_tripped_known = markers_tripped_total = 0
-    markers_dist = {"0": 0, "1": 0, "2": 0, "3+": 0, "unknown": 0}
-    tripped_without_markers = clean_with_markers = 0
-    replay_error_types: dict[str, int] = {}
+    replay_state = {
+        "replay_checked": 0, "replay_clean": 0, "replay_errors": 0,
+        "replay_bad_shapes": 0, "markers_total": 0, "markers_known": 0,
+        "markers_unknown": 0,
+        "markers_dist": {"0": 0, "1": 0, "2": 0, "3+": 0, "unknown": 0},
+        "markers_tripped_known": 0, "markers_tripped_total": 0,
+        "tripped_without_markers": 0, "clean_with_markers": 0,
+        "replay_error_types": {},
+    }
     adjudicated = marked_fp = confirmed = unknown_verdict = 0
     adjudication_bad = adjudication_orphan = 0
     adjudication_entries = 0
@@ -1303,69 +1368,10 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
                 replay = meta.get("session_items_guardrail")
                 if replay is not None:
                     kind_ledger["replay_prescreen"]["present_entries"] += 1
-                    if not isinstance(replay, dict):
-                        replay_bad_shapes += 1
-                    else:
-                        replay_checked += 1
-                        tripped = replay.get("tripped")
-                        markers_raw = replay.get("markers")
-                        markers: int | None = None
-                        marker_labels: list[str] = []
-                        if isinstance(markers_raw, bool):
-                            replay_bad_shapes += 1
-                        elif isinstance(markers_raw, int):
-                            if markers_raw >= 0:
-                                markers = markers_raw
-                            else:
-                                replay_bad_shapes += 1
-                        elif isinstance(markers_raw, list):
-                            marker_labels, bad_items, _shape = \
-                                _guardrail_reason_items(markers_raw)
-                            kind_ledger["replay_prescreen"][
-                                "bad_reason_items"] += bad_items
-                            markers = len(marker_labels)
-                        elif markers_raw is not None:
-                            replay_bad_shapes += 1
-                        if markers is None:
-                            markers_unknown += 1
-                            markers_dist["unknown"] += 1
-                        else:
-                            markers_known += 1
-                            markers_total += markers
-                            bucket = str(markers) if markers < 3 else "3+"
-                            markers_dist[bucket] += 1
-                        error_raw = replay.get("error")
-                        has_error = False
-                        if error_raw:
-                            if isinstance(error_raw, str):
-                                has_error = True
-                                replay_errors += 1
-                                etype = _guardrail_label(
-                                    error_raw.split(":", 1)[0], 64) \
-                                    or "unknown"
-                                replay_error_types[etype] = \
-                                    replay_error_types.get(etype, 0) + 1
-                            else:
-                                replay_bad_shapes += 1
-                        if not isinstance(tripped, bool):
-                            replay_bad_shapes += 1
-                        elif tripped:
-                            if markers is not None:
-                                markers_tripped_known += 1
-                                markers_tripped_total += markers
-                                if markers == 0:
-                                    tripped_without_markers += 1
-                            reasons = marker_labels or [
-                                "prompt-injection: markers="
-                                + (str(markers) if markers is not None
-                                   else "unknown")]
-                            found.append(("replay_prescreen", reasons,
-                                          markers))
-                        else:
-                            if not has_error:
-                                replay_clean += 1
-                            if markers:
-                                clean_with_markers += 1
+                    replay_found = _guardrail_parse_replay(
+                        replay, kind_ledger, replay_state)
+                    if replay_found is not None:
+                        found.append(replay_found)
                 hit_kinds = [kind for kind, _r, _m in found]
                 verdicts, adj_bad, adj_orphan = \
                     _guardrail_adjudication(meta, hit_kinds)
@@ -1441,6 +1447,19 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
         adj_ledger_applied += len(adj_applied_targets)
         adj_ledger_unapplied += (
             len(adj_latest) - len(adj_applied_targets))
+    replay_checked = replay_state["replay_checked"]
+    replay_clean = replay_state["replay_clean"]
+    replay_errors = replay_state["replay_errors"]
+    replay_bad_shapes = replay_state["replay_bad_shapes"]
+    markers_total = replay_state["markers_total"]
+    markers_known = replay_state["markers_known"]
+    markers_unknown = replay_state["markers_unknown"]
+    markers_dist = replay_state["markers_dist"]
+    markers_tripped_known = replay_state["markers_tripped_known"]
+    markers_tripped_total = replay_state["markers_tripped_total"]
+    tripped_without_markers = replay_state["tripped_without_markers"]
+    clean_with_markers = replay_state["clean_with_markers"]
+    replay_error_types = replay_state["replay_error_types"]
     total_hits = sum(hits.values())
     replay_ledger = kind_ledger["replay_prescreen"]
     replay_ledger["checked_entries"] = replay_checked

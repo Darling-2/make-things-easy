@@ -62,9 +62,18 @@ if [ -z "$AGENT_STACK_PY" ]; then
   printf '%s\n' "  可用 AGENT_STACK_PYTHON=/path/to/python 指定，或在 PATH 中启用 conda 的 Python）。" >&2
   exit 127
 fi
-if [ "$AGENT_STACK_PY" != "python3" ]; then
-  python3() { "$AGENT_STACK_PY" "$@"; }
-fi
+# heredoc 模式（`python3 - ... <<'PY'`）不依赖 PYTHONPATH 的跨壳转换：
+# MSYS/Git Bash 对 PYTHONPATH 的转换在不同环境不稳定（Windows 上实测
+# Agent 无法 import agent_stack），改为显式把源码根插入 sys.path 再执行 stdin。
+export AGENT_STACK_PYSRC="$STACK_NATIVE/src"
+_agent_stack_py() {
+  if [ "${1:-}" = "-" ]; then
+    command "$AGENT_STACK_PY" -c 'import os, sys; sys.path.insert(0, os.environ["AGENT_STACK_PYSRC"]); sys.argv = ["-"] + sys.argv[2:]; exec(compile(sys.stdin.buffer.read().decode("utf-8", "replace"), "<stdin>", "exec"), {"__name__": "__main__", "__file__": "<stdin>"})' "$@"
+  else
+    command "$AGENT_STACK_PY" "$@"
+  fi
+}
+python3() { _agent_stack_py "$@"; }
 
 c_dim=$'\033[2m'; c_b=$'\033[1m'; c_g=$'\033[32m'; c_y=$'\033[33m'; c_r=$'\033[31m'; c_0=$'\033[0m'
 if [ ! -t 1 ]; then c_dim=""; c_b=""; c_g=""; c_y=""; c_r=""; c_0=""; fi

@@ -432,8 +432,9 @@ def test_packaging_resources_and_entry_point(tmp: Path) -> None:
         "XDG_CONFIG_HOME": "",
         "APPDATA": "",
     })
-    want_home_root = (tmp / "iso-home" / ("AppData" / "Roaming" if os.name == "nt"
-                                          else ".config") / "agent-stack")
+    want_home_root = (
+        (tmp / "iso-home" / "AppData" / "Roaming") if os.name == "nt"
+        else (tmp / "iso-home" / ".config")) / "agent-stack"
     check("用户配置根认 AGENT_STACK_HOME（隔离不串真家）",
           uroot_home == want_home_root, str(uroot_home))
     from agent_stack.store import session_items as SI

@@ -262,7 +262,20 @@ def main(argv: list[str]) -> int:
             # 被切掉，聚合器里只看得见一堆 ✓（2026-11-04 实测：真实失败在
             # [B] 段，打印出来的全是 [F] 段的绿灯，排一次错要多跑一轮）。
             trace_at = out.rfind("Traceback (most recent call last):")
-            if trace_at >= 0:
+            tb_count = out.count("Traceback (most recent call last):")
+            if tb_count > 1:
+                _lines = out.splitlines()
+                _pick: list[str] = []
+                for _i, _l in enumerate(_lines):
+                    if _l.startswith(("FAIL:", "ERROR:")):
+                        _pick.append(_l)
+                        for _n in _lines[_i + 1:_i + 45]:
+                            if ("AssertionError" in _n or _n.startswith("AssertionError")
+                                    or _n.startswith("Ran ")):
+                                _pick.append(_n.strip())
+                detail = ("[multi-failure]\n" + "\n".join(_pick[:60])
+                          if _pick else out[trace_at:])
+            elif trace_at >= 0:
                 detail = out[trace_at:]
             else:
                 keep = [l for l in out.splitlines()

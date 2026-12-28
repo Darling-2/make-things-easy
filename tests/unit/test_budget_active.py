@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -252,7 +253,7 @@ class BudgetLeaseTests(unittest.TestCase):
         usage = dict(self.usage(ctx))
         entry = dict(usage["reservations"][dead["id"]])
         entry["owner_pid"] = 999999
-        entry["created_at"] = 0.0  # 触发 TTL 到期回收
+        entry["created_at"] = time.time() - 3 * 3600  # 触发 TTL 到期回收（非 POSIX 无 pid 判死）
         usage["reservations"] = {dead["id"]: entry}
         ctx.store.update("root", usage=usage)
         # 带 budgets 的结算：对账回收和结算同一次调用，不能 KeyError，

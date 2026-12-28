@@ -233,11 +233,13 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             self.assertIn(f"scripts/{name}.py", text)
         syntax = subprocess.run(["bash", "-n", str(bin_file)],
                                 capture_output=True, text=True, timeout=30)
-        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertEqual(syntax.returncode, 0,
+                         f"{syntax.stdout!r} {syntax.stderr!r}")
         help_run = subprocess.run(
             ["bash", str(bin_file), "--help"], capture_output=True, text=True,
             timeout=60, env=dict(os.environ, AGENT_STACK_HOME=str(ROOT)))
-        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        self.assertEqual(help_run.returncode, 0,
+                         f"{help_run.stdout[:300]!r} {help_run.stderr[:300]!r}")
         for needle in ("skills list|get", "search [关键词]",
                        "memory status|get|write"):
             self.assertIn(needle, help_run.stdout)
@@ -246,7 +248,8 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             run = subprocess.run(
                 ["bash", str(bin_file), "memory", "status", "--json"],
                 capture_output=True, text=True, timeout=60, env=env)
-            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.returncode, 0,
+                             f"out={run.stdout[:300]!r} err={run.stderr[:300]!r}")
             self.assertEqual(json.loads(run.stdout)["limits"]["USER"], 1375)
 
     def test_status_uses_portable_memory_reader_and_labels_lease_record(self):
@@ -365,7 +368,8 @@ class ShellCliPortabilityTests(unittest.TestCase):
                     ["bash", str(ROOT / "bin" / "agent-stack"), sub, "token"],
                     cwd=str(ROOT), env=env, capture_output=True, text=True,
                     timeout=60)
-                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.returncode, 0,
+                                 f"out={run.stdout[:300]!r} err={run.stderr[:300]!r}")
                 self.assertNotIn("hostname", run.stderr)
                 self.assertNotIn("illegal option", run.stderr)
 
@@ -377,7 +381,8 @@ class ShellCliPortabilityTests(unittest.TestCase):
                 ["bash", str(ROOT / "bin" / "agent-stack"), "keys", "list"],
                 cwd=str(ROOT), env=env, capture_output=True, text=True,
                 timeout=60)
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.returncode, 0,
+                         f"out={run.stdout[:300]!r} err={run.stderr[:300]!r}")
         self.assertIn("GATEWAY_KEY", run.stdout)
         self.assertIn("已配置", run.stdout)
         self.assertNotIn("super-secret-value-for-test", run.stdout + run.stderr)

@@ -522,7 +522,7 @@ def test_minimax_cli_envelope_and_control_plane(tmp: Path) -> None:
     script = (
         "import json, sys\n"
         f"open({str(log)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "prompt = sys.argv[-1]\n"
+        "prompt = ' '.join(sys.argv)\n"
         "if 'GATE_JSON' in prompt:\n"
         "    out = json.dumps({'verdict': 'accept', 'confidence': 0.9,"
         " 'evidence_coverage': 0.9, 'reasons': ['ok']})\n"

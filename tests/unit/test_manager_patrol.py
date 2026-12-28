@@ -129,6 +129,42 @@ try:
     ])
     _age(st, "p-stale", OLD)
 
+    # [Q] Quad 巡检：没有 legacy workstreams 也必须看得到未收敛/失联/烧尽
+    from agent_stack.flow.engine_router import QUAD_ENGINE
+    from agent_stack.store.quad import QuadStore
+
+    def _quad_topic(name, phase, *, unit_phase, sched="running",
+                    rounds=None, updated_iso=OLD):
+        st.create(name, f"Quad {name}", tag_for("human", submitted_by="t"))
+        st.set_phase(name, phase)
+        _age(st, name, updated_iso)
+        meta_p = st.dir(name) / "meta.json"
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        meta["engine_version"] = QUAD_ENGINE
+        meta_p.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        qs = QuadStore(st, name)
+        root = qs.init_root("root", f"Quad {name} 目标")
+        if phase not in ("closed", "failed"):
+            qs.transition("root", "MICRO_PLANNING")
+        if unit_phase not in ("INIT", "MICRO_PLANNING"):
+            if qs.load("root").phase == "MICRO_PLANNING":
+                qs.transition("root", "EXPLORING")
+            if unit_phase not in ("EXPLORING",):
+                qs.transition("root", unit_phase)
+        qs.update("root", expected_rev=qs.load("root").rev,
+                  schedule_state=sched, rounds=dict(rounds or {}))
+        return qs
+
+    _quad_topic("q-stale", "running", unit_phase="EXPLORING",
+                sched="running", rounds={"C2": 1})
+    _quad_topic("q-burn", "running", unit_phase="EXPLORING",
+                sched="blocked", rounds={"C2": 4})
+    _quad_topic("q-closed", "closed", unit_phase="FAILED",
+                sched="blocked", rounds={"C3": 2})
+    _quad_topic("q-fresh", "running", unit_phase="EXPLORING",
+                sched="running", rounds={"C2": 1},
+                updated_iso="2099-01-01T00:00:00")
+
     anoms = MP.scan(st)
     sig = {(a["signal"], a["topic"]) for a in anoms}
     check("[A] closed 带未收敛被抓", ("closed_unfinished", "p-closed") in sig,
@@ -140,6 +176,13 @@ try:
           ("never_dispatched", "p-idle") in sig)
     check("[C] 烧尽被抓", ("stalled_burnout", "p-burn") in sig)
     check("[C] 在飞失联被抓", ("stale_running", "p-stale") in sig)
+    check("[Q] Quad 运行中失联被抓", ("stale_running", "q-stale") in sig, str(sig))
+    check("[Q] Quad 全 blocked 烧尽被抓",
+          ("stalled_burnout", "q-burn") in sig, str(sig))
+    check("[Q] Quad closed 带未处置 failed Unit 被抓",
+          ("closed_unfinished", "q-closed") in sig, str(sig))
+    check("[Q] 新鲜 Quad 不误报",
+          not any(a["topic"] == "q-fresh" for a in anoms))
 
     # 新鲜异常不抢（引擎正在干）：把 p-stale 的更新时间拨回现在
     st.create("p-fresh", "刚更新", tag_for("human", submitted_by="t"))
@@ -254,6 +297,24 @@ try:
           rows6[1]["done"] is True and rows6[1]["action"] == "escalate"
           and "outbox" in rows6[1]["note"],
           str(rows6[1]))
+
+    # [Q2] --report 严格只读：即使 PATROL_EXEC 未关也不轮询治理/不写文件
+    import contextlib
+    import io
+    from unittest.mock import patch
+    calls = []
+    old_argv = sys.argv
+    os.environ["AGENT_STACK_PATROL_EXEC"] = "1"
+    try:
+        with patch("agent_stack.flow.quad_governance.poll_pending_requests",
+                   side_effect=lambda *a, **k: calls.append(1) or []):
+            sys.argv = ["manager_patrol.py", "--report"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = MP.main()
+    finally:
+        sys.argv = old_argv
+        os.environ["AGENT_STACK_PATROL_EXEC"] = "0"
+    check("[Q] --report 只读不轮询治理", rc == 0 and not calls)
 
     # 暂停中的 topic 不碰
     st.create("p-pause", "被人按住", tag_for("human", submitted_by="t"))

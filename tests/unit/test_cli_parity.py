@@ -311,6 +311,19 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             self.assertIn("q1", tout)
             self.assertIn("Quad closed/succeeded", tout)
             self.assertNotIn("还没有任何 topic 账本", tout)
+            # bin tasks 也必须走 runtime.paths（AGENT_STACK_HOME），
+            # 不能写死 $HOME/topics 读错隔离实例。
+            env2 = dict(env)
+            env2["HOME"] = str(home / "empty-home")
+            (home / "empty-home").mkdir()
+            tasks2 = subprocess.run(
+                ["bash", str(ROOT / "bin" / "agent-stack"), "tasks"],
+                cwd=str(ROOT), env=env2, capture_output=True, text=True,
+                timeout=60)
+            t2 = tasks2.stdout + tasks2.stderr
+            self.assertEqual(tasks2.returncode, 0, t2[-1000:])
+            self.assertIn("q1", t2)
+            self.assertIn("Quad closed/succeeded", t2)
 
     def test_docscheck_skill_stub_gate_positive_and_negative(self):
         self.assertEqual(DC.skill_stub_mismatches(20, ROOT), [])

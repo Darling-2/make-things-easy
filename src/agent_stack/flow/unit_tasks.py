@@ -286,8 +286,15 @@ def normalize_plan(plan: dict) -> list[dict]:
                     raise TaskPlanError(
                         f"{task_id}: verify_commands 第 {j} 条必须是字符串")
                 cmd = cmd.strip()
+                if len(cmd) > _MAX_TEXT:
+                    # 验收命令不能静默截断：截断后的 shell 片段可能少引号/少
+                    # heredoc 结束符，从“一条长断言”变成“另一条错误命令”。
+                    # 与 holdout 的 command_too_long 一致，明确拒绝让规划者拆短。
+                    raise TaskPlanError(
+                        f"{task_id}: verify_commands 第 {j} 条超过 "
+                        f"{_MAX_TEXT} 字符，请拆短或提炼成可独立执行的断言")
                 if cmd and cmd not in verify:
-                    verify.append(cmd[:_MAX_TEXT])
+                    verify.append(cmd)
         rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
                          or item.get("acceptance_rubric"), task_id)
         write_set = _relative_write_set(item.get("write_set"), task_id)

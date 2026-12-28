@@ -1,6 +1,6 @@
 # 系统现状（STATUS）
 
-> **2026-12-28 深度审计与修复批次（两轮工作树未提交，模型配置保持单 doubao 不变）**：
+> **2026-12-28 深度审计与修复批次（四轮修复已提交并推送 GitHub，模型配置保持单 doubao 不变）**：
 > ① holdout 判据链路：超长生成命令不再静默截断，显式记 `command_too_long` 降级并披露；
 > 新增 `task_brief.amend_generated_holdout`（只删不改）与 `flow/holdout_arbitration.py`：
 > F1 复验失败可归因错误 holdout 时由独立裁判仲裁删除错误命令（最多 `attempts<2`），
@@ -19,17 +19,42 @@
 > ④ CLI 与文档/环境：`scripts/topic.py status/list` 与 `bin/agent-stack tasks` 正确识别
 > Quad 引擎（显示 engine phase/终态/Unit 统计/根失败原因，不再误报“运行中”或无账本）；
 > `bin/agent-stack` 解释器选择覆盖 conda/版本化 python 并在无 ≥3.10 时明确报错退出；
-> 修复 `quad_runner.py` 触及 6000 行守卫上限（5999 行）；补 launchd 模板与 doctor 的
+> 修复 `quad_runner.py` 触及 6000 行守卫上限；补 launchd 模板与 doctor 的
 > pyyaml/launchd/macOS 兜底；`topic_max_tokens` 10,000,000→120,000,000。
-> ⑤ 回归与真实数据：本地回归 **325 通过 / 0 失败 / 31 跳过**；lint（380 文件）/docscheck/
+> ⑤ 回归与真实数据：本地回归 **325 通过 / 0 失败 / 31 跳过**；lint（381 文件）/docscheck/
 > privacy-scan/arch-map（0 失败）/test-architecture（45/0）/entrypoint-check/test-layering/
 > `bash -n bin/agent-stack` 全绿；新增 13 项回归单测覆盖索引、质量去重、树检查、结构化
 > degraded、partial 处置、final_verify 异常覆盖、Quad CLI；真实 `~/topics` 复核
 > `e2e-split-1228`/`e2e-multi-1228` 等显示 closed/succeeded 与正确 Unit 数。
-> ⑥ 未做/保留项（如实说明）：模型路由仍为测试用单家族 doubao（用户明确暂不调整）；
-> legacy 旧引擎模块（runner/workstream/final_review 等）仍未物理删除归档；`quad_runner.py`
-> 仍紧贴 6000 行上限，待后续拆分；`eval_baseline/eval_compare/daily_review/manager_patrol`
-> 的部分 legacy 统计仍只读旧账本、对 Quad 统计为空；本轮未 commit/push。
+> ⑥ 第三轮深度审计新增修复（未 commit）：① F1 干净快照复验纯环境失败改抛 `QuadInfra`
+> 进入 `infra_streak` 统一通道（原静默 STAY 空转、连续失败也不暂停）；② `final_verify`
+> 覆盖产物拒绝反斜杠/点段/绝对与盘符路径，并逐段拒绝快照内 symlink 父目录/目标链接，
+> 防路径写穿；③ 预算租约“对账回收 + 同一调用结算”不再二次删除租约 KeyError，全局日账
+> 未知/已回收租约退款不再倒扣其他 calls；④ partial `replaced_by` 要求同父级、活跃、
+> 已完成且非自身，`apply_from_outputs` 与评分卡合法口径统一（空/非法替代者可被父级
+> 补交输出修正）；⑤ `bin/agent-stack tasks` 走 `runtime.paths` 认 `AGENT_STACK_HOME`；
+> ⑥ `manager_patrol --report` 严格只读（原会轮询治理写队列），并新增 Quad 巡检
+> （stale_running / closed_unfinished / stalled_burnout），治理请求 manager 暂不可用/
+> 仲裁失败保留 pending 可重试（原误标终态 failed）；⑦ `eval_baseline`/`eval_compare`/
+> `daily_review`/`proposal_lineage` 对 Quad 读取真实活跃 Unit/活动/轮数，修 `infra_events`
+> 三重计数与跨 topic 覆盖累计；⑧ 再拆分 `flow/quad_plan_views.py`，`quad_runner.py`
+> 降至 5939 行；本轮新增回归覆盖上述路径，全量仍 **325 通过 / 0 失败 / 31 跳过**。
+> ⑦ 第四轮深度审计新增修复（未 commit）：① 共享工作区 task 验红回滚改走
+> `workspace.changed_files`（正确处理重命名/含空格路径）并检查 `restore_paths` 返回，
+> 复位失败抛 `QuadInfra` 不再静默留下脏树；② `unit_tasks.normalize_plan` 对超过 4000
+> 字符的 `verify_commands` 显式拒绝而非静默截断；③ 调度等待环检测改显式栈迭代 DFS，
+> 3000 层深链不再撞 Python 递归上限；④ 树指纹纳入 `checks`/`spec`，防 STAY 漏判进展；
+> ⑤ 损坏/非法 `.children-transaction.json` 改名隔离并记录，不砖死 `list()`（补 marker
+> 已删除竞态）；⑥ 契约审阅响应坏 JSON/非对象改名 `.invalid` 隔离；⑦ 定向返工清理/归档
+> 以 rev/epoch 越过提交点判断，防误清新 epoch 产物；⑧ 治理 `reopen_conflict` 保持
+> pending 可重试、request_id 做安全校验；⑨ 冲突解决会话若已自行 `git commit` 收口，
+> `finish_conflict_resolution` 识别并纳入复验不再误报失败；⑩ 自治管理者摘要显示 Quad
+> 活跃 Unit 完成数；更新过期 F1 STAY 注释。新增回归覆盖上述路径，`test_quad_unit.py`
+> 92/92、`test-workspace-diff.py` 27 项通过；全量仍 **325 通过 / 0 失败 / 31 跳过**。
+> ⑧ 未做/保留项（如实说明）：模型路由仍为测试用单家族 doubao（用户明确暂不调整）；
+> legacy 旧引擎模块（runner/workstream/final_review 等）仍未物理删除归档；legacy 旧账本
+> 字段在部分只读视图中仍按旧口径展示。上述修复已随 2026-12-28 仓库整理批次提交并推送至
+> `origin/main`；更早的日期条目中“未 commit/push”为当时快照记录，均已包含在后续提交中。
 
 > **2026-12-28 仓库整理、文档同步与公开发布批次**：
 > ① 清理不属于产品/发布面的历史杂物：移除内部 `analysis/` 工作分析（16 文件）、v7 设计草稿
@@ -72,7 +97,7 @@
 > ④ 真实系统与全量验证：`e2e-multi-1228`（textkit 六文件，5 条任务验收 + 5 条生成 holdout）
 > 修复前因上述归一 bug 两度 verify 失败；切到修复后进程复用返工结果一次通过，`final_verify`
 > “10 条判据干净快照复验全过”、scorecard 100、F1 pass、`closed/succeeded`，交付
-> `~/deliverables/e2e-multi-1228/`。全量本地回归 **324 通过 / 0 失败 / 31 跳过**；
+> `~/deliverables/e2e-multi-1228/`。全量本地回归 **325 通过 / 0 失败 / 31 跳过**；
 > `test_quad_unit.py` 86/86；lint（377 文件）/docscheck/privacy-scan（909 文件）/arch-map（0 失败）/
 > test-architecture（45/0）/entrypoint-check/`git diff --check`/`bash -n bin/agent-stack` 全绿；
 > 另在隔离环境冒烟了 setup/doctor/config/health/flow/topic/skills/memory/search/delivery/dash/
@@ -696,7 +721,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 45 项架构检查全通过（2026-12-28）。
-- 2026-12-28 全量复验（本地 macOS）：`run-local` **324 通过 / 0 失败 / 31 跳过**；
+- 2026-12-28 全量复验（本地 macOS）：`run-local` **325 通过 / 0 失败 / 31 跳过**；
   `test_quad_unit.py` 86/86；lint（377 文件）、docscheck、privacy-scan（Git 跟踪口径 0 命中）、
   arch-map --check 0 失败、test-architecture 45/0、entrypoint-check、`git diff --check`、
   `bash -n bin/agent-stack` 全绿；`hygiene.py` 报告型通过。

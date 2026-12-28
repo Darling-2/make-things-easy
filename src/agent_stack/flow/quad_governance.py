@@ -34,7 +34,8 @@ def _requests_dir(store, topic: str) -> Path:
 
 
 def _request_path(store, topic: str, request_id: str) -> Path:
-    return _requests_dir(store, topic) / f"{request_id}.json"
+    rid = QI._safe_id(request_id)
+    return _requests_dir(store, topic) / f"{rid}.json"
 
 
 def request_review(store, topic: str, unit_id: str, *, kind: str,
@@ -268,9 +269,16 @@ def handle_escalation(store, topic: str, unit_id: str, escalation_id: str = "",
     except (ValueError, KeyError, QE.QuadEscalationError) as exc:
         return {"ok": False, "status": "decision_rejected",
                 "error": str(exc)[:300]}
+    if out.get("ok"):
+        status = "handled"
+    elif str(out.get("status") or "") == "reopen_conflict":
+        # CAS 冲突是可重试的并发状态，不是终局失败：保持 pending，
+        # 下一次巡检重新取最新 rev/epoch 再决议。
+        status = "pending"
+    else:
+        status = "failed"
     _update_request(store, topic, f"escalation-{esc_id}",
-                    status="handled" if out.get("ok") else "failed",
-                    result=out)
+                    status=status, result=out)
     return out
 
 
@@ -351,8 +359,20 @@ def resolve_request(store, topic: str, request_id: str, *,
                    "action": action, "request_id": directive["request_id"]}
     else:
         out = {"ok": False, "status": "unknown_kind", "kind": kind}
-    _update_request(store, topic, request_id,
-                    status="handled" if out.get("ok") else "failed", result=out)
+    if out.get("ok"):
+        _update_request(store, topic, request_id,
+                        status="handled", result=out)
+    elif str(out.get("status") or "") in {
+            "manager_unavailable", "arbitrate_failed", "poll_error",
+            "reopen_conflict"}:
+        # 可重试失败（管理者暂时不可用/协议异常/仲裁异常）不能把请求
+        # 标成终态 failed，否则下一班巡检只轮询 pending，请求永远丢失。
+        _update_request(store, topic, request_id,
+                        status=str(row.get("status") or "pending"),
+                        result=out)
+    else:
+        _update_request(store, topic, request_id,
+                        status="failed", result=out)
     return out
 
 

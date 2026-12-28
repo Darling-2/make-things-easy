@@ -197,6 +197,48 @@ class PartialDeliveryTests(unittest.TestCase):
             card = DS.evaluate(self.store, "t1", unit_id="root")
             self.assertTrue(card["degraded"])
 
+    def test_proposal_lineage_quad_outcome_uses_active_units(self):
+        from agent_stack.flow import proposal_lineage as PL
+        self._write_partial({"unit_id": "c-bad",
+                             "disposition": "degraded",
+                             "unmet_acceptance": ["验收 X 未达成"]})
+        PL_ledger = Path(self.tmp.name) / "proposals" / "lineage.jsonl"
+        old_path = PL._ledger_path
+        PL._ledger_path = lambda: PL_ledger
+        try:
+            self.store.set_phase("t1", "closed", closed_reason="降级交付")
+            ok = PL.mark_outcome("t1", store=self.store)
+            rows = [r for r in PL._read_rows() if r.get("event") == "outcome"]
+        finally:
+            PL._ledger_path = old_path
+        self.assertTrue(ok)
+        self.assertEqual(rows[0]["ws_ok"], "1")
+        self.assertEqual(rows[0]["ws_total"], "3")
+
+    def test_incomplete_replaced_by_can_be_fixed_from_parent_output(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import partial_delivery as PD
+        self._write_partial({"unit_id": "c-bad",
+                             "disposition": "replaced_by",
+                             "replaced_by": ""})
+        # 显式写空替代者时 scorecard 应判未处置（硬拦），但父级补交输出
+        # 指向完成替代者 c-ok 必须能被 apply_from_outputs 接收，而不是
+        # 因为旧状态“看似有 disposition”提前 return 0 永久卡死。
+        card = DS.evaluate(self.store, "t1", unit_id="root")
+        self.assertIn("tree", card["failures"])
+        tasks = [{"id": "t1", "kind": "executor"}]
+        output = (
+            "整合完成\nPARTIAL_DISPOSITION_JSON: "
+            '{"failed":[{"unit_id":"c-bad","disposition":"replaced_by",'
+            '"replaced_by":"c-ok"}]}')
+        n = PD.apply_from_outputs_safe(
+            self.store, "t1", "root", "executor", tasks,
+            {"t1": {"status": "completed", "output": output}})
+        self.assertEqual(n, 1)
+        card = DS.evaluate(self.store, "t1", unit_id="root")
+        self.assertNotIn("tree", card["failures"])
+        self.assertTrue(card["degraded"])
+
     def test_partial_disposition_marker_writes_and_invalid_rejected(self):
         from agent_stack.flow import delivery_standard as DS
         from agent_stack.flow import partial_delivery as PD
@@ -260,6 +302,75 @@ class PartialDeliveryTests(unittest.TestCase):
         self.assertFalse(row["ok"])
         self.assertFalse(row["applicable"])
         self.assertIn("boom", row["detail"])
+
+    def test_overlay_artifacts_blocks_traversal_and_symlink_parent(self):
+        from agent_stack.flow import final_verify as FV
+        self.assertIsNone(FV._safe_rel("../escape.txt"))
+        self.assertIsNone(FV._safe_rel("sub/../../escape.txt"))
+        self.assertIsNone(FV._safe_rel("a\\..\\escape.txt"))
+        self.assertIsNone(FV._safe_rel("/etc/passwd"))
+        self.assertIsNone(FV._safe_rel("C:/win.txt"))
+        self.assertEqual(FV._safe_rel("sub/ok.txt"), "sub/ok.txt")
+        agg = self.store.dir("t1") / "nodes/root/phase3_aggregated"
+        ev = json.loads((agg / "evidence.json").read_text(encoding="utf-8"))
+        ev["manifest"] = [
+            {"path": "good.txt", "snapshot": "a.txt"},
+            {"path": "../escape.txt", "snapshot": "a.txt"},
+            {"path": "a\\..\\escape.txt", "snapshot": "a.txt"},
+            {"path": "link/pwn.txt", "snapshot": "a.txt"},
+        ]
+        (agg / "evidence.json").write_text(json.dumps(ev), encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            snap = Path(td) / "snap"
+            snap.mkdir()
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            (snap / "link").symlink_to(outside, target_is_directory=True)
+            copied = FV._overlay_artifacts(self.store, "t1", snap)
+            self.assertEqual(copied, 1)
+            self.assertEqual((snap / "good.txt").read_bytes(), b"artifact\n")
+            self.assertFalse((Path(td) / "escape.txt").exists())
+            self.assertFalse((outside / "pwn.txt").exists())
+
+    def test_replaced_by_requires_same_parent_active_replacement(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import partial_delivery as PD
+        self._write_partial({"unit_id": "c-bad", "disposition": "replaced_by",
+                             "replaced_by": "c-ok"})
+        # c-ok 退役/被替代后不再算有效替代者
+        node = self.store.dir("t1") / "nodes/root"
+        raw = json.loads((node / "partial_delivery.json").read_text(encoding="utf-8"))
+        raw["failed"][0]["replaced_by"] = "c-other"
+        (node / "partial_delivery.json").write_text(json.dumps(raw), encoding="utf-8")
+        from agent_stack.contracts.unit import QuadPhase
+        from agent_stack.store.quad import QuadStore
+        qs = QuadStore(self.store, "t1")
+        qs.create_children("root", [{"unit_id": "c-other", "name": "other",
+                                     "goal": "另一个完成分支"}], append=True)
+        qs.transition("c-other", QuadPhase.MICRO_PLANNING.value)
+        qs.transition("c-other", QuadPhase.EXECUTING.value,
+                      mode=QuadPhase.EXECUTING.value)
+        qs.transition("c-other", QuadPhase.AGGREGATING.value)
+        qs.transition("c-other", QuadPhase.MACRO_PLANNING.value)
+        qs.transition("c-other", QuadPhase.COMPLETED.value)
+        # 同父级且活跃完成 -> 合法（先验证约束不是误杀）
+        out = PD.apply_entries(self.store, "t1", "root", [{
+            "unit_id": "c-bad", "disposition": "replaced_by",
+            "replaced_by": "c-other"}])
+        self.assertEqual(out["problems"], [])
+        self.assertTrue(DS.evaluate(self.store, "t1", unit_id="root")
+                        .get("degraded"))
+        # 退役替代者（superseded_by）必须被拒绝
+        cur = qs.load("c-other")
+        qs.update("c-other", expected_rev=cur.rev,
+                  control_state="retired", superseded_by="ghost-new")
+        raw = json.loads((node / "partial_delivery.json").read_text(encoding="utf-8"))
+        raw["failed"][0]["disposition"] = "replaced_by"
+        raw["failed"][0]["replaced_by"] = "c-other"
+        (node / "partial_delivery.json").write_text(json.dumps(raw), encoding="utf-8")
+        disp = DS.partial_dispositions(
+            self.store, "t1", qs.list())
+        self.assertNotIn("c-bad", disp)
 
     def test_replaced_by_requires_completed_replacement(self):
         from agent_stack.flow import delivery_standard as DS

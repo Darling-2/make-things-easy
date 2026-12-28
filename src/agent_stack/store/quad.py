@@ -225,15 +225,54 @@ class QuadStore:
         out.sort(key=lambda u: (u.created_seq, u.unit_id))
         return out
 
+    def _quarantine_child_tx_marker_locked(self, marker: Path,
+                                           reason: str) -> None:
+        """隔离损坏/不可解释的子节点事务 marker，避免一个坏文件砖死整棵树。"""
+        target = self.root / (
+            f".children-transaction.corrupt.{int(time.time() * 1000)}"
+            f"-{os.getpid()}.json")
+        try:
+            marker.replace(target)
+        except OSError as exc:
+            raise RuntimeError(
+                f"子 Unit 事务标记损坏且无法隔离：{reason[:120]}：{exc}") from exc
+        rows = list(getattr(self, "corrupt_transactions", []) or [])
+        rows.append({"path": str(target), "reason": reason[:240]})
+        self.corrupt_transactions = rows
+
     def _recover_children_transaction_locked(self) -> None:
         """Remove only orphan child dirs recorded by an interrupted create transaction."""
         marker = self.root / ".children-transaction.json"
-        journal = self._read(marker)
-        if not journal:
+        # list() 的 exists() 检查在锁外：等锁期间另一事务可能已完成并删掉
+        # marker。缺文件是正常竞态，不是损坏，不能误隔离/抛错。
+        if not marker.exists():
             return
-        parent_id = self._safe_id(journal.get("parent_id"))
-        child_ids = [self._safe_id(x) for x in journal.get("child_ids", [])]
-        parent = self.load(parent_id)
+        try:
+            journal = self._read(marker)
+        except Exception as exc:  # noqa: BLE001（坏 marker 隔离不删数据，不能砖死 list）
+            self._quarantine_child_tx_marker_locked(
+                marker, f"读不出事务标记：{type(exc).__name__}: {exc}")
+            return
+        if not isinstance(journal, dict) or not journal:
+            self._quarantine_child_tx_marker_locked(
+                marker, "事务标记不是非空 JSON 对象")
+            return
+        try:
+            parent_id = self._safe_id(journal.get("parent_id"))
+            raw_children = journal.get("child_ids")
+            if not isinstance(raw_children, list):
+                raise ValueError("child_ids 不是列表")
+            child_ids = [self._safe_id(x) for x in raw_children]
+        except ValueError as exc:
+            self._quarantine_child_tx_marker_locked(
+                marker, f"事务标记字段非法：{exc}")
+            return
+        try:
+            parent = self.load(parent_id)
+        except Exception as exc:  # noqa: BLE001（父记录缺失/损坏：无法判断归属，隔离 marker 留原始目录）
+            self._quarantine_child_tx_marker_locked(
+                marker, f"事务父 Unit 不可读：{parent_id}：{type(exc).__name__}: {exc}")
+            return
         committed = set(parent.children_ids or [])
         if not set(child_ids).issubset(committed):
             for uid in child_ids:
@@ -794,6 +833,7 @@ class QuadStore:
                 settle_entry = dict(reservations[sid] or {})
 
             # ── 预留前对账回收过期租约 + legacy 余量 ──
+            reclaimed_settle = False
             if budgets:
                 now_ts = time.time()
                 for rid, entry in list(reservations.items()):
@@ -811,6 +851,8 @@ class QuadStore:
                     usage["estimated_tokens"] += est
                     del reservations[rid]
                     settled[rid] = {"at": now_ts, "state": "reclaimed"}
+                    if settle_entry is not None and rid == str(settle_reservation_id):
+                        reclaimed_settle = True
                     reclaimed.append({"id": rid, "role": entry.get("role", ""),
                                       "tokens": est, "legacy": False})
                 ledger_tokens = sum(
@@ -864,17 +906,28 @@ class QuadStore:
             new["active_s"] += max(0.0, float(active_s))
             if settle_entry is not None:
                 # 释放量以租约账为准；重复/伪造的负 reserve_* 不参与。
+                # 若本次带 budgets 触发的对账回收已经把这条租约回收，
+                # 预留额度已释放并计入估算，不能再重复释放/二次 del。
                 rel_tokens = max(0, int(settle_entry.get("tokens") or 0))
                 rel_active = max(0.0, float(settle_entry.get("active_s") or 0))
-                new["reserved_tokens"] = max(
-                    0, usage["reserved_tokens"] - rel_tokens)
-                new["reserved_active_s"] = max(
-                    0.0, usage["reserved_active_s"] - rel_active)
-                eff_tokens = -rel_tokens
-                eff_active = -rel_active
-                del reservations[str(settle_reservation_id)]
-                settled[str(settle_reservation_id)] = {
-                    "at": time.time(), "state": "settled"}
+                if reclaimed_settle or str(settle_reservation_id) not in reservations:
+                    new["reserved_tokens"] = max(0, usage["reserved_tokens"])
+                    new["reserved_active_s"] = max(
+                        0.0, usage["reserved_active_s"])
+                    eff_tokens = 0
+                    eff_active = 0.0
+                    settled.setdefault(str(settle_reservation_id), {
+                        "at": time.time(), "state": "reclaimed"})
+                else:
+                    new["reserved_tokens"] = max(
+                        0, usage["reserved_tokens"] - rel_tokens)
+                    new["reserved_active_s"] = max(
+                        0.0, usage["reserved_active_s"] - rel_active)
+                    eff_tokens = -rel_tokens
+                    eff_active = -rel_active
+                    del reservations[str(settle_reservation_id)]
+                    settled[str(settle_reservation_id)] = {
+                        "at": time.time(), "state": "settled"}
             else:
                 # 释放不得把预留打成负数（旧式结算钳到 0）。
                 new["reserved_tokens"] = max(0, usage["reserved_tokens"] + eff_tokens)
@@ -1066,7 +1119,9 @@ class QuadStore:
                 row["reserved_tokens"] = max(
                     0, int(row["reserved_tokens"])
                     - max(0, int((entry or {}).get("tokens") or 0)))
-            if refund_call:
+            if refund_call and entry is not None:
+                # 未知/已回收的 id 并没有对应的当日 calls 可退，不能倒扣
+                # 其它派发的 calls。
                 row["calls"] = max(0, int(row["calls"]) - 1)
             else:
                 row["tokens"] = int(row["tokens"]) + max(0, int(actual_tokens))

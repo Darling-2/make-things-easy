@@ -257,7 +257,7 @@ def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
     翻译成评分卡行。语义：
     · 无记录 → 判不了（applicable=False），不冒充通过；
     · 产物失败 / censored → 必需项未过；
-    · 纯环境失败 → 判不了（infra 由 F1 走 STAY，不烧轮次）；
+    · 纯环境失败 → 判不了（infra 由 F1 走 QuadInfra 通道，不烧轮次）；
     · 构建类零判据 → 必需项未过（pass 通道堵死）；
     · 非构建类零判据 → 判不了（rubric 验收）。
     """
@@ -326,6 +326,7 @@ def partial_dispositions(store, topic: str, units) -> dict:
             continue
         if not isinstance(rec, dict):
             continue
+        parent_id = str(rec.get("parent_id") or path.parent.name)
         for entry in rec.get("failed") or []:
             if not isinstance(entry, dict):
                 continue
@@ -337,16 +338,24 @@ def partial_dispositions(store, topic: str, units) -> dict:
                      if str(x).strip()]
             if not uid or disp not in PARTIAL_DISPOSITIONS:
                 continue
+            failed = by_id.get(uid)
+            if (failed is None
+                    or str(failed.parent_id or "") != parent_id):
+                continue
             if disp in ("degraded", "pruned") and not unmet:
                 continue
             if disp == "replaced_by":
-                repl = by_id.get(str(entry.get("replaced_by") or ""))
-                if repl is None or repl.phase != "COMPLETED":
+                repl_id = str(entry.get("replaced_by") or "")
+                repl = by_id.get(repl_id)
+                if (repl is None or repl.phase != "COMPLETED"
+                        or repl.control_state == "retired"
+                        or str(repl.superseded_by or "")
+                        or str(repl.parent_id or "") != parent_id
+                        or repl_id == uid):
                     continue
             out[uid] = {"disposition": disp, "unmet_acceptance": unmet,
                         "replaced_by": str(entry.get("replaced_by") or ""),
-                        "parent_id": str(rec.get("parent_id")
-                                         or path.parent.name)}
+                        "parent_id": parent_id}
     return out
 
 

@@ -1,6 +1,6 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-28 **全量功能测试与发布前复验**：本地 macOS 全量 `tests/run-local.py` **324 通过 / 0 失败 / 31 跳过（EXIT=0）**；`test_quad_unit.py` 86/86；`test_prompt_pack.py` 通过；真实 Topic `e2e-multi-1228` 10/10 判据、`e2e-split-1228` 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
+版本：agent-stack 6.85.0（2026-12-28 **全量功能测试与发布前复验**：本地 macOS 全量 `tests/run-local.py` **325 通过 / 0 失败 / 31 跳过（EXIT=0）**；`test_quad_unit.py` 92/92；`test_prompt_pack.py` 通过；真实 Topic `e2e-multi-1228` 10/10 判据、`e2e-split-1228` 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
 
 ## 规模
 

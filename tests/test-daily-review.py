@@ -132,6 +132,37 @@ check("记录判定者 rank 且不低于终审档位",
       float(vj.get("auditor_rank") or 0) >= 44, str(vj.get("auditor_rank")))
 check("报告里写得出判定者", "判定者：" in D.render(EV, vj), D.render(EV, vj)[:200])
 
+print("\n[5] 日报活动统计不能漏掉 Quad topic（无 ledger.json）")
+import tempfile
+import time
+from agent_stack.flow.engine_router import QUAD_ENGINE
+_td = Path(tempfile.mkdtemp(prefix="daily-quad-"))
+_q = _td / "q1"
+(_q / "nodes" / "u1").mkdir(parents=True)
+(_q / "meta.json").write_text(json.dumps({
+    "phase": "closed", "engine_version": QUAD_ENGINE}), encoding="utf-8")
+(_q / "nodes" / "u1" / "unit.json").write_text(json.dumps({
+    "unit_id": "u1", "phase": "COMPLETED", "goal": "Quad 交付目标"}),
+    encoding="utf-8")
+from datetime import datetime as _dt
+(_q / "nodes" / "u1" / "events.jsonl").write_text(
+    json.dumps({"ts": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "event": "unit.step"}) + "\n",
+    encoding="utf-8")
+_old_topics = D.TOPICS
+D.TOPICS = _td
+try:
+    _act = D.topics_activity(time.time() - 3600)
+    _act_old = D.topics_activity(
+        __import__("datetime").datetime.strptime("2026-12-29 00:00:00",
+                                                "%Y-%m-%d %H:%M:%S").timestamp())
+finally:
+    D.TOPICS = _old_topics
+check("Quad 节点活动进入日报窗口",
+      any(a["topic"] == "q1" and a["task"] == "u1"
+          and a["state"] == "COMPLETED" for a in _act), str(_act))
+check("窗口外 Quad 活动不混入", not _act_old, str(_act_old))
+
 print("\n" + "=" * 50)
 print(f"通过 {len(PASS)} / 失败 {len(FAIL)}")
 if FAIL:

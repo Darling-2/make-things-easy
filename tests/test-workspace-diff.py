@@ -115,6 +115,41 @@ try:
 finally:
     shutil.rmtree(_td, ignore_errors=True)
 
+print("\n[5] 冲突解决会话已自行提交：finish_conflict_resolution 不误报失败")
+_td2 = Path(tempfile.mkdtemp(prefix="ws-conflict-"))
+try:
+    git(_td2, "init", "-q")
+    (_td2 / "shared.py").write_text("v = 0\n", encoding="utf-8")
+    git(_td2, "add", "-A")
+    git(_td2, "commit", "-qm", "init")
+    _main = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"],
+                           cwd=str(_td2), capture_output=True, text=True).stdout.strip()
+    git(_td2, "checkout", "-qb", "feat")
+    (_td2 / "shared.py").write_text("v = 2\n", encoding="utf-8")
+    git(_td2, "add", "-A")
+    git(_td2, "commit", "-qm", "feat")
+    git(_td2, "checkout", "-q", _main)
+    (_td2 / "shared.py").write_text("v = 1\n", encoding="utf-8")
+    git(_td2, "add", "-A")
+    git(_td2, "commit", "-qm", "main")
+    _base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(_td2),
+                           capture_output=True, text=True).stdout.strip()
+    _m = subprocess.run(["git", "-c", "user.name=t",
+                         "-c", "user.email=t@example.invalid",
+                         "merge", "--no-ff", "-m", "merge feat", "feat"],
+                        cwd=str(_td2), capture_output=True, text=True)
+    check("构造出合并冲突", _m.returncode != 0, _m.stdout + _m.stderr)
+    # 模拟冲突解决会话自行完成解决并 git commit。
+    (_td2 / "shared.py").write_text("v = 3\n", encoding="utf-8")
+    git(_td2, "add", "-A")
+    git(_td2, "commit", "-qm", "resolved by session")
+    _done, _detail, _changed = PL.finish_conflict_resolution(
+        _td2, base_head=_base)
+    check("已自行提交的冲突解决判成功", _done is True, _detail)
+    check("变更清单基于解决前基线", "shared.py" in _changed, str(_changed))
+finally:
+    shutil.rmtree(_td2, ignore_errors=True)
+
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

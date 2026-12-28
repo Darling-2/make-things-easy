@@ -241,6 +241,48 @@ class BudgetLeaseTests(unittest.TestCase):
         self.assertEqual(usage["reserved_tokens"], fresh["tokens"])
         self.assertNotEqual(os.getpid(), 999999)
 
+    def test_settle_and_reclaim_same_call_no_crash_or_double_release(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx = self.make_ctx({"topic_max_calls": 100,
+                             "topic_max_tokens": 5000,
+                             "topic_max_active_wall_h": 10})
+        root = ctx.store.load("root")
+        dead = QR._reserve_call(ctx, root, "executor", est_tokens=900,
+                                est_wall_s=9.0)
+        usage = dict(self.usage(ctx))
+        entry = dict(usage["reservations"][dead["id"]])
+        entry["owner_pid"] = 999999
+        entry["created_at"] = 0.0  # 触发 TTL 到期回收
+        usage["reservations"] = {dead["id"]: entry}
+        ctx.store.update("root", usage=usage)
+        # 带 budgets 的结算：对账回收和结算同一次调用，不能 KeyError，
+        # 也不能把已经回收的 900 预留再释放一次。
+        cur = ctx.store.adjust_usage(
+            "root", tokens_in=50, tokens_out=10, active_s=1.0,
+            settle_reservation_id=dead["id"], budgets=QR._budgets(ctx))
+        self.assertFalse(cur.get("duplicate_settle"))
+        usage = self.usage(ctx)
+        self.assertNotIn(dead["id"], usage["reservations"])
+        self.assertEqual(usage["reserved_tokens"], 0)
+        self.assertEqual(usage["tokens_in"], 950)  # 回收估算 900 + 实际 50
+        self.assertEqual(usage["tokens_out"], 10)
+        self.assertEqual(usage["estimated_tokens"], 900)
+
+    def test_global_unknown_settle_refund_does_not_decrement_other_calls(self):
+        ctx = self.make_ctx({"topic_max_calls": 100,
+                             "topic_max_tokens": 100000,
+                             "topic_max_active_wall_h": 10})
+        g = ctx.store.global_reserve("live-1", est_tokens=10,
+                                     cap_calls=5, cap_tokens=1000)
+        day = g["day"]
+        before = ctx.store._global_read()["days"][day]["calls"]
+        self.assertEqual(before, 1)
+        out = ctx.store.global_settle("no-such-reservation",
+                                      actual_tokens=0, refund_call=True)
+        self.assertTrue(out.get("unknown"))
+        after = ctx.store._global_read()["days"][day]["calls"]
+        self.assertEqual(after, before)
+
     def test_zero_missing_nan_caps_fall_back_not_unlimited(self):
         import math
         from agent_stack.flow import quad_runner as QR

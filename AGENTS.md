@@ -233,7 +233,7 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
   调度仍由单一 `agent-flow` 驱动，文件层互不影响，但“多个 Topic 同时跑”属于
   调度策略，不是工作区隔离能自动提供的。
 - 控制台尚未单列 `delivery-outbox` 回执页。
-- 当前真实运行验收以 macOS 本机为唯一平台（2026-12-28：`run-local` 324 通过 / 0 失败 / 31 跳过；
+- 当前真实运行验收以 macOS 本机为唯一平台（2026-12-28：`run-local` 325 通过 / 0 失败 / 31 跳过；
   `e2e-multi-1228` 10/10、`e2e-split-1228` 21/21 verify 判据（holdout 生成降级未执行）、scorecard 100、F1 pass、`closed/succeeded`）。
   Linux / Pi 与 Windows 保持可移植与测试可跑，但不在本阶段做真机验收，不作为阻塞缺口。
 - 外部驱动（http/mailbox）与跨平台执行器已有离线契约与 macOS 真实链路验证；

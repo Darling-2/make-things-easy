@@ -105,6 +105,46 @@ check("近 7 天跳过占比 1/3（t-skip 是唯一近期跳过）",
 check("库存口径不受影响", base3["skip_continue_rate"] == round(2 / 4, 3),
       str(base3["skip_continue_rate"]))
 
+print("\n[E6] Quad 主题不能伪装成 0 工作流 / 0 轮：读 nodes/*/unit.json")
+_qst = TopicStore(tmp / "topics")
+_qst.create("t-quad", "Quad 交付", tag_for("human"))
+_qst.set_phase("t-quad", "closed", closed_reason="终审通过")
+_qst.append_event("t-quad", {"event": "topic.retried", "by": "auto-retry"})
+_qd = tmp / "topics" / "t-quad"
+_jmeta = PSTATE.JsonState(_qd)
+_m = _jmeta.read("meta.json")
+_m["engine_version"] = "quad_step_v1"
+_jmeta.write("meta.json", _m)
+for _uid, _phase, _state, _sup, _rounds in (
+        ("u-done", "COMPLETED", "running", "", {"planning": 2, "execution": 1}),
+        ("u-fail", "FAILED", "running", "", {"execution": 1}),
+        ("u-old", "COMPLETED", "retired", "u-new", {"planning": 5})):
+    _nd = _qd / "nodes" / _uid
+    _nd.mkdir(parents=True, exist_ok=True)
+    PSTATE.JsonState(_nd).write("unit.json", {
+        "unit_id": _uid, "phase": _phase, "control_state": _state,
+        "superseded_by": _sup, "rounds": _rounds})
+base4 = EB.collect()
+_gq = next(g for g in base4["goldens"] if g["topic"] == "t-quad")
+check("Quad ws 统计来自活跃 Unit：1/2", (_gq["ws_ok"], _gq["ws_total"]) == (1, 2),
+      str((_gq["ws_ok"], _gq["ws_total"])))
+check("Quad 轮数汇总活跃 Unit rounds：4", _gq["rounds"] == 4,
+      str(_gq["rounds"]))
+import eval_compare as EC                              # noqa: E402
+_cm = EC.metrics(_qst, "t-quad")
+check("eval_compare 对 Quad 也报真实 ws/rounds",
+      (_cm["ws_ok"], _cm["ws_total"], _cm["rounds"]) == (1, 2, 4),
+      str((_cm["ws_ok"], _cm["ws_total"], _cm["rounds"])))
+
+print("\n[E7] infra_events 累计不覆盖、不按阶段重复三倍")
+_jst = TopicStore(tmp / "topics")
+_jst.append_event("t-first-pass", {"event": "planning.infra"})
+_jst.append_event("t-first-pass", {"event": "execute.infra"})
+_jst.append_event("t-retried", {"event": "execute.infra"})
+base5 = EB.collect()
+check("3 条 infra 事件 = 3（不是 9，也不是只算最后一个 topic）",
+      base5["infra_events"] == 3, str(base5["infra_events"]))
+
 print("\n" + "=" * 52)
 print(f"通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

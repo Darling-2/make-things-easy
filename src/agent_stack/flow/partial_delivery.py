@@ -118,6 +118,13 @@ def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
         if uid not in idx_by_id:
             problems.append(f"不是本父级的失败子 Unit：{uid}")
             continue
+        fu = by_unit.get(uid)
+        if fu is None:
+            problems.append(f"{uid}: Unit 账本中不存在")
+            continue
+        if str(fu.parent_id or "") != str(parent_id):
+            problems.append(f"{uid}: 归属父 Unit 不是 {parent_id}")
+            continue
         row = rows[idx_by_id[uid]]
         disp = str(entry.get("disposition") or "").strip()
         if disp not in PARTIAL_DISPOSITIONS:
@@ -137,8 +144,13 @@ def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
                 problems.append(f"{uid}: replaced_by 缺替代 Unit ID")
                 continue
             ru = by_unit.get(repl)
-            if ru is None or str(ru.phase or "") != "COMPLETED":
-                problems.append(f"{uid}: replaced_by={repl} 不是已完成 Unit")
+            if (ru is None or str(ru.phase or "") != "COMPLETED"
+                    or ru.control_state == "retired"
+                    or str(ru.superseded_by or "")
+                    or str(ru.parent_id or "") != str(parent_id)
+                    or repl == uid):
+                problems.append(
+                    f"{uid}: replaced_by={repl} 不是本父级活跃的已完成替代 Unit")
                 continue
         row.update({
             "disposition": disp,
@@ -184,18 +196,19 @@ def apply_from_outputs(store, topic: str, parent_id: str, role: str,
     failed_rows = [r for r in rec.get("failed") or [] if isinstance(r, dict)]
     if not failed_rows:
         return 0
-    pending = False
-    for row in failed_rows:
-        disp = str(row.get("disposition") or "").strip()
-        unmet = [str(x).strip() for x in (row.get("unmet_acceptance") or [])
-                 if str(x).strip()]
-        if disp not in PARTIAL_DISPOSITIONS:
-            pending = True
-            break
-        if disp in ("degraded", "pruned") and not unmet:
-            pending = True
-            break
-    if not pending:
+    # “是否还有待处置”必须与 delivery_standard 的合法性口径一致：
+    # replaced_by 缺替代者/指向未完成或退役 Unit 也算未处置，否则父级
+    # 补交的新 PARTIAL_DISPOSITION_JSON 会被这里提前 return 0 忽略。
+    try:
+        from agent_stack.flow.delivery_standard import partial_dispositions
+        from agent_stack.store.quad import QuadStore
+        legal = partial_dispositions(
+            store, topic, QuadStore(store, topic).list())
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到账本按仍需处置继续解析输出）
+        legal = {}
+    failed_ids = [str(r.get("unit_id") or "").strip()
+                  for r in failed_rows if str(r.get("unit_id") or "").strip()]
+    if failed_ids and all(uid in legal for uid in failed_ids):
         return 0
     entries: list[dict] = []
     problems: list[str] = []

@@ -100,6 +100,15 @@ def test_plan_rejects_too_many_tasks():
     assert "最多" in _reject({"tasks": rows})
 
 
+def test_plan_rejects_overlong_verify_command_instead_of_truncating():
+    rows = normalize_plan(plan([task("a", writes=["a.py"])]))
+    assert rows[1]["verify_commands"][0].startswith("test -s")
+    bad = plan([task("a", writes=["a.py"])])
+    bad["tasks"][1]["verify_commands"] = ["true #" + "x" * 4100]
+    msg = _reject(bad)
+    assert "verify_commands" in msg and "4000" in msg, msg
+
+
 def test_verify_timeout_normalization():
     assert plan_verify_timeout({}) == 120
     assert plan_verify_timeout({"verify_timeout_s": 600}) == 600

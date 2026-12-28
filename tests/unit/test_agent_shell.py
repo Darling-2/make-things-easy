@@ -535,22 +535,29 @@ def test_minimax_cli_envelope_and_control_plane(tmp: Path) -> None:
         " 'model': {'providerId': 'minimax', 'modelId': 'MiniMax-M3.1-Flash'}},"
         " ensure_ascii=False))\n")
     if os.name == "nt":
-        # Windows 不能直接 CreateProcess 无扩展名脚本：写 .py + .cmd 包装器。
+        # Windows 不能直接 CreateProcess 无扩展名脚本；.cmd 的 %* 又会拆掉
+        # 含换行的 prompt（planner 判定提示带多行），这里用定制 argv_template
+        # 直接经 sys.executable 启动假 CLI，仍走 manifest/routing/信封全链。
         fake_py = tmp / "fake_mcode.py"
         fake_py.write_text(script, encoding="utf-8")
-        fake = tmp / "fake_mcode.cmd"
-        fake.write_text(
-            f'@echo off\r\n"{sys.executable}" "{fake_py}" %*\r\n',
-            encoding="utf-8")
+        _drv = {"type": "cli", "family": "minimax", "resume": True,
+                "command": sys.executable,
+                "argv_template": [
+                    sys.executable, str(fake_py), "exec",
+                    "--output-format", "json",
+                    {"when": "resume",
+                     "argv": ["--session", "{resume}"]},
+                    "--", "{prompt}"]}
     else:
         fake = tmp / "fake_mcode"
         fake.write_text("#!/usr/bin/env python3\n" + script, encoding="utf-8")
         fake.chmod(0o755)
+        _drv = {"type": "cli", "command": str(fake),
+                "family": "minimax", "resume": True}
     cfg = tmp / "agents-minimax.json"
     old = _agents_cfg(cfg, {
         "schema_version": 1, "default": "minimax", "roles": {},
-        "drivers": {"minimax": {"type": "cli", "command": str(fake),
-                                "family": "minimax", "resume": True}},
+        "drivers": {"minimax": _drv},
     })
     SHUTDOWN.clear()
     S.set_llm(None, None)

@@ -61,10 +61,16 @@ from agent_stack.flow.quad_human_text import (  # noqa: F401  再导出：既有
     _HUMAN_TEXT_CHARS, _governance_text, _human_key_scope,
     _human_scopes_for_surface, _human_text,
 )
+from agent_stack.flow.quad_verdict_rules import (  # noqa: F401  再导出：既有引用面不变（拆分 4）
+    _annotate_check_verdict,
+    _downgrade_inconsistent_pass,
+    _downgrade_low_scores,
+)
 from agent_stack.flow.quad_plan_views import (  # noqa: F401  再导出：既有引用面不变（拆分 3）
     _brief_text, _ensure_brief, _evidence_entries, _macro_material,
     _node_dir, _planner_brief_block, _planner_evidence_text, _read_json,
     _workspace_listing, _write_json, _write_text,
+    _producer_families,
 )
 
 
@@ -801,10 +807,6 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     return prompt
 
 
-def _producer_families(models: list[str]) -> str:
-    from agent_stack.ops.checker import model_family
-    return ",".join(sorted({family for model in models
-                            if (family := model_family(str(model or "")))}))
 
 
 def _primary_producer(models: list[str]) -> str:
@@ -939,26 +941,11 @@ def _attempt_fenced(ctx: QuadContext, uid: str, epoch0: int,
     return True
 
 
-def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
-           material: str, producer_model: str = "", *,
-           exclude_family_extra: str = "",
-           require_independent: bool | None = None,
-           evidence: str = "",
-           count_round: bool = True,
-           verify_tier: dict | None = None) -> tuple[dict, bool, bool]:
-    _ensure_running(ctx, u)
-    u = ctx.store.load(u.unit_id)
-    epoch0 = int(u.epoch)
-    # 三档盲审策略：
-    # - standard/full：默认要求跨家族盲审，不再以环境是否已配置
-    #   ≥2 个模型家族为前提（多家族时真独立，单家族时显式降级）；
-    # - direct：通常不走 _check（已跳过 C2/C3），保留配置口径；
-    # - 单家族降级不是免费通过：同家族隔离 + 更高的 pass 阈值
-    #   （confidence / evidence_coverage 均 0.75，见下方降级判定），
-    #   且 verdict 标注 family_degraded，事后能看出这次审查打了折。
-    # 家族集合为空（策略表不可读/未登记）不算单家族：仍按独立要求
-    # 交给 checker 选人，选不到独立裁判由 checker 层判 infra，
-    # 不在这里预先降级成同家族自审。
+def _check_policy(ctx: QuadContext, u: QuadUnit, label: str,
+                  producer_model: str, require_independent: bool | None,
+                  verify_tier: dict | None, exclude_family_extra: str,
+                  evidence: str, gate: str):
+    """计算盲审独立性、阈值和 checker 调用参数（含降级事件）。"""
     mode = str(getattr(u, "execution_mode", "standard") or "standard")
     families = _available_model_families()
     single_family = len(families) == 1
@@ -1009,120 +996,16 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
         # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
         kwargs["evidence"] = str(evidence)
-    # 预留紧贴派发：预留与 try 之间不再有可抛错的裸奔窗口泄漏租约。
-    reservation = _reserve_call(ctx, u, label)
-    started = time.monotonic()
-    meter: dict = {}
-    verdict = None
-    try:
-        with _metered() as meter:
-            verdict = _dispatch_checker(ctx, u, label, material, kwargs,
-                                        producer_model=producer_model,
-                                        exclude_family_extra=exclude_family_extra)
-    except Exception as exc:
-        raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
-    finally:
-        _settle_reservation(ctx, u, reservation,
-                            active_s=time.monotonic() - started,
-                            meter=meter, result=verdict)
-    verdict = verdict if isinstance(verdict, dict) else {}
-    infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
-    passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
-    if family_degraded:
-        # 无论 pass/reject/infra 都标注：这次判定没有独立家族背书。
-        verdict = {**verdict, "family_degraded": True}
-    if tier_name:
-        # 等级与命中理由落 verdict：事后对账能按 tier 分组看
-        # 返工率，校准阈值（当前未校准，见 verify_tier）。
-        verdict = {**verdict, "verify_tier": tier_name,
-                   "verify_tier_reasons":
-                       list((verify_tier or {}).get("reasons") or [])[:6]}
-    # 纵深防线：即使某条 checker 通道没走 normalize，也不能让"自称 pass
-    # 却列出 blocker/major 缺陷（或未分级缺陷）"的裁决通过。与
-    # ops.checker.normalize / Verdict.passed 同口径，minor 仍允许 pass。
-    if passed:
-        _raw_issues = verdict.get("issues")
-        if not isinstance(_raw_issues, (list, tuple)):
-            _raw_issues = verdict.get("defects")
-        _hard_issues: list = []
-        for item in (_raw_issues if isinstance(_raw_issues, (list, tuple))
-                     else []):
-            if isinstance(item, dict):
-                _sev = str(item.get("severity") or "blocker").strip().lower()
-                if _sev != "minor":
-                    _hard_issues.append(item)
-            elif str(item or "").strip():
-                _hard_issues.append(item)
-        if _hard_issues:
-            passed = False
-            _old_reasons = verdict.get("reasons")
-            _old_reasons = (list(_old_reasons)
-                            if isinstance(_old_reasons, (list, tuple))
-                            else ([str(_old_reasons)] if _old_reasons else []))
-            verdict = {
-                **verdict, "verdict": "revise", "issues_downgrade": True,
-                "downgraded": f"pass 但列出 {len(_hard_issues)} 条 blocker/major 缺陷",
-                "reasons": _old_reasons + [
-                    f"checker 裁决自相矛盾：verdict=pass 但列出 {len(_hard_issues)} "
-                    "条 blocker/major/未分级缺陷，按 revise 处理"]}
-    # 低置信度/低证据覆盖的 pass 不与高置信度同权：checker 自报
-    # confidence 或 evidence_coverage 低于阈值时 pass 降为 rework。
-    # 阈值 standard/full 为 0.5、单家族降级时为 0.75（见上方）。
-    # 未降级（多家族独立）时无字段（缺席/None/非数值）不惩罚——量不到 ≠ 低；
-    # 单家族降级时相反（fail-closed）：缺数值评分就无法核对 0.75 阈值，
-    # 不能默认放行，降为返工复核并标注 missing_scores_downgrade。
-    if passed:
-        def _reported(key: str) -> float | None:
-            value = verdict.get(key)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return None
-            return float(value)
+    return (mode, family_degraded, confidence_threshold,
+            evidence_threshold, tier_name, kwargs)
 
-        _downgrades: dict[str, bool] = {}
-        _extra_reasons: list[str] = []
-        _conf = _reported("confidence")
-        _coverage = _reported("evidence_coverage")
-        if family_degraded:
-            missing = []
-            if _conf is None:
-                missing.append("confidence")
-            if evidence_threshold is not None and _coverage is None:
-                missing.append("evidence_coverage")
-            if missing:
-                _downgrades["missing_scores_downgrade"] = True
-                _extra_reasons.append(
-                    "单家族降级审查缺少数值评分（"
-                    + "、".join(missing)
-                    + "），无法核对 0.75 阈值，pass 降为返工复核")
-        if _conf is not None and _conf < confidence_threshold:
-            _downgrades["low_confidence_downgrade"] = True
-            _extra_reasons.append(
-                f"checker 置信度过低（{_conf} < {confidence_threshold}），"
-                "pass 降为返工复核")
-        if (evidence_threshold is not None and _coverage is not None
-                and _coverage < evidence_threshold):
-            _downgrades["low_evidence_downgrade"] = True
-            _extra_reasons.append(
-                f"checker 证据覆盖过低（{_coverage} < {evidence_threshold}），"
-                "pass 降为返工复核")
-        if _downgrades:
-            passed = False
-            _reasons = verdict.get("reasons")
-            _reasons = (list(_reasons) if isinstance(_reasons, (list, tuple))
-                        else [str(_reasons)] if _reasons else [])
-            verdict = {**verdict, **_downgrades,
-                       "reasons": _reasons + _extra_reasons}
-    # checker 是长模型调用；返回后必须把结论合并进**最新**的 Unit 记录。
-    # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
-    # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
-    uid = u.unit_id
+
+def _merge_check_record(ctx: QuadContext, uid: str, u: QuadUnit, label: str,
+                        verdict: dict, infra: bool, passed: bool,
+                        count_round: bool, epoch0: int):
+    """把判定合并进最新 Unit 记录；返回 (更新后的 u, 是否被 fence 丢弃, streak)。"""
     if _attempt_fenced(ctx, uid, epoch0, f"check.{label}"):
-        # 旧 epoch 的判定不合并进新一轮 Unit、不进 attempt 账；
-        # 按 infra 返回，调用方走重试/恢复口径而不是采信过期结论。
-        return ({"verdict": "error", "infra": True, "fenced": True,
-                 "reasons": [f"attempt 已被 epoch fence："
-                             f"stale={epoch0}，判定丢弃"]},
-                False, True)
+        return None, True, 0
     streak = 0
     for attempt in range(4):
         fresh = ctx.store.load(uid)
@@ -1142,16 +1025,14 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         except RuntimeError as exc:
             if "CAS" not in str(exc) or attempt == 3:
                 raise
-    _write_json(_node_dir(ctx, uid) / "checks" / f"{label}.json", verdict)
-    _defect_fp = ""
-    if not passed and not infra:
-        _issues = verdict.get("issues")
-        _issue_text = "；".join(
-            f"{d.get('where', '')}: {d.get('what', '')}"
-            for d in (_issues or []) if isinstance(d, dict))
-        _reason_text = "；".join(str(x) for x in (verdict.get("reasons") or []))
-        _basis = (_issue_text or _reason_text or label)
-        _defect_fp = AS.fingerprint(_basis)
+    return u, False, streak
+
+
+def _record_check_feedback(ctx: QuadContext, uid: str, label: str, u: QuadUnit,
+                           mode: str, verdict: dict, passed: bool, infra: bool,
+                           tier_name: str, started: float, meter: dict,
+                           epoch0: int, _defect_fp: str) -> None:
+    """attempt 账本 + 反馈学习环（失败不阻断判定）。"""
     try:
         from agent_stack.flow.attempt_ledger import append_attempt
         append_attempt(ctx.topics.dir(ctx.topic), {
@@ -1213,6 +1094,74 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
                 "version": _tuned.get("version")})
     except Exception:  # noqa: BLE001  # noqa: swallow（学习环失败不阻断判定，阈值保持上次值）
         pass
+
+
+def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
+           material: str, producer_model: str = "", *,
+           exclude_family_extra: str = "",
+           require_independent: bool | None = None,
+           evidence: str = "",
+           count_round: bool = True,
+           verify_tier: dict | None = None) -> tuple[dict, bool, bool]:
+    _ensure_running(ctx, u)
+    u = ctx.store.load(u.unit_id)
+    epoch0 = int(u.epoch)
+    (mode, family_degraded, confidence_threshold, evidence_threshold,
+     tier_name, kwargs) = _check_policy(
+        ctx, u, label, producer_model, require_independent, verify_tier,
+        exclude_family_extra, evidence, gate)
+    # 预留紧贴派发：预留与 try 之间不再有可抛错的裸奔窗口泄漏租约。
+    reservation = _reserve_call(ctx, u, label)
+    started = time.monotonic()
+    meter: dict = {}
+    verdict = None
+    try:
+        with _metered() as meter:
+            verdict = _dispatch_checker(ctx, u, label, material, kwargs,
+                                        producer_model=producer_model,
+                                        exclude_family_extra=exclude_family_extra)
+    except Exception as exc:
+        raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started,
+                            meter=meter, result=verdict)
+    verdict = verdict if isinstance(verdict, dict) else {}
+    infra = bool(verdict.get("infra")) or str(verdict.get("verdict") or "").lower() == "error"
+    passed = (not infra) and str(verdict.get("verdict") or "").lower() in {"pass", "accept"}
+    verdict = _annotate_check_verdict(
+        verdict, family_degraded=family_degraded, tier_name=tier_name,
+        verify_tier=verify_tier)
+    verdict, passed = _downgrade_inconsistent_pass(verdict, passed)
+    verdict, passed = _downgrade_low_scores(
+        verdict, passed, family_degraded=family_degraded,
+        confidence_threshold=confidence_threshold,
+        evidence_threshold=evidence_threshold)
+    # checker 是长模型调用；返回后必须把结论合并进**最新**的 Unit 记录。
+    # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
+    # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
+    uid = u.unit_id
+    u, fenced, streak = _merge_check_record(ctx, uid, u, label, verdict, infra,
+                                            passed, count_round, epoch0)
+    if fenced:
+        # 旧 epoch 的判定不合并进新一轮 Unit、不进 attempt 账；
+        # 按 infra 返回，调用方走重试/恢复口径而不是采信过期结论。
+        return ({"verdict": "error", "infra": True, "fenced": True,
+                 "reasons": [f"attempt 已被 epoch fence："
+                             f"stale={epoch0}，判定丢弃"]},
+                False, True)
+    _write_json(_node_dir(ctx, uid) / "checks" / f"{label}.json", verdict)
+    _defect_fp = ""
+    if not passed and not infra:
+        _issues = verdict.get("issues")
+        _issue_text = "；".join(
+            f"{d.get('where', '')}: {d.get('what', '')}"
+            for d in (_issues or []) if isinstance(d, dict))
+        _reason_text = "；".join(str(x) for x in (verdict.get("reasons") or []))
+        _basis = (_issue_text or _reason_text or label)
+        _defect_fp = AS.fingerprint(_basis)
+    _record_check_feedback(ctx, uid, label, u, mode, verdict, passed, infra,
+                           tier_name, started, meter, epoch0, _defect_fp)
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
                                  "reasons": list(verdict.get("reasons") or [])[:6]})
@@ -1229,7 +1178,6 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     if infra and streak >= ctx.infra_pause_streak:
         raise QuadInfra(f"{label} checker 连续基础设施失败 {streak} 次")
     return verdict, passed, infra
-
 
 def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
             verdict: dict, *, extra: str = "") -> tuple[str, str]:

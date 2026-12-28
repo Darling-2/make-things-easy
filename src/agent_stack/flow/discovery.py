@@ -160,8 +160,8 @@ def _harvest_extras(f, log=None) -> int:
     if not props:
         return 0
     try:
-        from agent_stack.flow import autonomy as AUT
-        return AUT.note_explorer_proposals(props, log=log)
+        from agent_stack.flow.autonomy_state import note_explorer_proposals
+        return note_explorer_proposals(props, log=log)
     except Exception as exc:  # noqa: swallow（种子库写不进只丢几条线索：本次发现与立项照常走完；autonomy 流水行会缺这一条，下次探索还能再发现）
         log(f"  ! 顺带提议入种子库失败（不阻断本次发现）：{type(exc).__name__}: {exc}")
         return 0

@@ -21,7 +21,7 @@ import json
 import time
 from pathlib import Path
 
-from agent_stack.flow.engine_router import QUAD_ENGINE
+from agent_stack.flow.engine_const import QUAD_ENGINE
 from agent_stack.runtime.paths import life_dir as _paths_life_dir
 
 LEDGER_NAME = "lineage.jsonl"

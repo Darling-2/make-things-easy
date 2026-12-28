@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import agent_stack.agents.drivers.desktop as DESK
+import agent_stack.agents.gui_backend as DESK
 
 TOOL_NAMES = (
     "desktop_apps", "desktop_open", "desktop_ui", "desktop_click",

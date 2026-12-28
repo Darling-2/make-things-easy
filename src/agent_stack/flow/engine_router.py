@@ -8,18 +8,11 @@ legacy Unit 引擎（unit_runner）与经典相位机均已删除（用户确认
 from __future__ import annotations
 
 from agent_stack.store.topic import TopicStore
-
-
-QUAD_ENGINE = "quad_step_v1"
-
-
-class LegacyEngineRetiredError(RuntimeError):
-    """Topic 不是 Quad 引擎：legacy 已删除，明确拒绝推进。"""
-
-
-def engine_of(topic) -> str:
-    version = str(getattr(topic, "engine_version", "") or "").strip()
-    return "quad" if version == QUAD_ENGINE else "legacy"
+from agent_stack.flow.engine_const import (
+    QUAD_ENGINE,
+    LegacyEngineRetiredError,
+    engine_of,
+)
 
 
 def _require_quad(topic, name: str) -> None:

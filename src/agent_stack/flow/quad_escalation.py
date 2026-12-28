@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 
 from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
-from agent_stack.flow import quad_intervention as QI
+from agent_stack.flow.quad_unit_archive import _archive_unit, _clean_live
+from agent_stack.flow import quad_governance_queue as QG
 from agent_stack.store.quad import QuadStore, _json_fingerprint
 from agent_stack.store.topic import TopicPhase, TopicStore, now
 
@@ -107,7 +108,6 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
     })
     # 失败升级直接路由给树外 Topic Manager（无人值守自动治理闭环）。
     try:
-        from agent_stack.flow import quad_governance as QG
         QG.request_review(
             ctx.topics, ctx.topic, fresh.unit_id, kind="escalation",
             ticket={"escalation_id": esc_id, "cause": cause, "gate": label,
@@ -318,7 +318,7 @@ def _apply_resolution(store: TopicStore, topic: str, unit_id: str,
             if current.phase != QuadPhase.FAILED.value or current.active_attempt_id:
                 raise QuadEscalationConflict(
                     f"Unit 已不是空闲失败态：{item['unit_id']}")
-            QI._archive_unit(store, topic, item["unit_id"], {
+            _archive_unit(store, topic, item["unit_id"], {
                 "request_id": resolution["request_id"],
                 "unit_id": item["unit_id"], "escalation_id": item["escalation_id"],
                 "decision": "reopen", "reason": resolution["reason"],
@@ -357,7 +357,7 @@ def _apply_resolution(store: TopicStore, topic: str, unit_id: str,
         if (reopened[uid].rev == int(item["expected_rev"]) + 1
                 and item["resume_phase"] in {QuadPhase.INIT.value,
                                              QuadPhase.MICRO_PLANNING.value}):
-            QI._clean_live(store, topic, uid)
+            _clean_live(store, topic, uid)
         record = qs.load_escalation(uid, item["escalation_id"])
         if record.get("status") == "open":
             qs.save_escalation(uid, {

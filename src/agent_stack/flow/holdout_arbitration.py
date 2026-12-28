@@ -71,7 +71,7 @@ def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
     同一 topic 最多仲裁 2 次（attempts），防反复烧调用。
     """
     from agent_stack.flow import task_brief as TB
-    from agent_stack.flow.quad_runner import _brief_text, _producer_families
+    from agent_stack.flow.quad_plan_views import _brief_text, _producer_families
     if not isinstance(final_verify, dict) or not final_verify:
         return False
     failed_idx = _failed_holdout_indices(final_verify)

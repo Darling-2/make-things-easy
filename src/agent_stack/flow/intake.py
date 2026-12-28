@@ -190,7 +190,7 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     抢占（store.pause_lower，与外部入口同一份实现，两条入口同为 P0）。
     """
     import uuid
-    from agent_stack.flow.engine_router import QUAD_ENGINE
+    from agent_stack.flow.engine_const import QUAD_ENGINE
     from agent_stack.store.quad import QuadStore
     tag = tag_for(origin, submitted_by=submitted_by, channel=channel, note=note)
     # 撞名保护：显式 name 撞不同目标 → ValueError；自动 slug 撞不同目标

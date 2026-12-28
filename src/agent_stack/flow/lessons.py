@@ -242,7 +242,7 @@ def _changed(lesson: dict, old: str) -> bool:
 
 
 def _defects_of(store, name: str) -> list[str]:
-    from agent_stack.flow.autonomy import _review_defects
+    from agent_stack.flow.review_facts import _review_defects
     return _review_defects(store, name)
 
 

@@ -64,7 +64,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from agent_stack.contracts import TopicPhase
-from agent_stack.flow.engine_router import engine_of
+from agent_stack.flow.engine_const import engine_of
 from agent_stack.gateways.external import ledger_rotation as ROT
 from agent_stack.ports import audit as PAUDIT
 from agent_stack.ports import state as PSTATE

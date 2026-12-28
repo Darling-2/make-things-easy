@@ -140,6 +140,34 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from agent_stack.gateways.external import trigger_ledger as LEDGER
+from agent_stack.gateways.external.trigger_base import (  # noqa: F401  再导出旧命名空间
+    GITHUB_DEFAULT_EVENTS,
+    GITHUB_EVENT_TYPES,
+    LINEAR_DEFAULT_EVENTS,
+    LINEAR_EVENT_TYPES,
+    WORKFLOW_FAILURE_CONCLUSIONS,
+    NormalizedRequest,
+    TriggerError,
+    _GOAL_MAX,
+    _REPLY_TO_MAX,
+    _compose_goal,
+    _request,
+)
+from agent_stack.gateways.external.trigger_normalize import (  # noqa: F401  再导出
+    normalize_github_event,
+    normalize_github_issue,
+    normalize_linear,
+)
+from agent_stack.gateways.external.trigger_slack_text import (  # noqa: F401  再导出
+    _SLACK_MENTION,
+    _slack_attachment_str,
+    _slack_inline_text,
+    _slack_rich_text_lines,
+    _slack_text_obj,
+    _strip_slack_mention_prefix,
+    extract_slack_attachments_text,
+    extract_slack_blocks_text,
+)
 from agent_stack.gateways.message.flows import trigger_subject
 
 WEBHOOK = "webhook"
@@ -170,29 +198,17 @@ _SLACK_SLASH_COMMAND = re.compile(r"^/[a-z0-9][a-z0-9_-]*$")
 #: payload type 的小写）；默认只开 issue = 旧行为，comment /
 #: project / cycle / document 配置开启才受理。其余类型
 #: （Initiative 等）过滤不报错。
-LINEAR_EVENT_TYPES = ("issue", "comment", "project", "cycle",
-                      "document")
-LINEAR_DEFAULT_EVENTS = ("issue",)
 #: GitHub 可受理事件类型（github_events 开关的合法域）；默认
 #: issues/pull_request/push = 旧行为，workflow_run / release /
 #: discussion 配置开启才受理（workflow_run 只受理
 #: completed+失败结论、release 只 published、discussion 只
 #: created）。ping 与其余事件类型过滤不报错。
-GITHUB_EVENT_TYPES = ("issues", "pull_request", "push", "workflow_run",
-                      "release", "discussion")
-GITHUB_DEFAULT_EVENTS = ("issues", "pull_request", "push")
 #: workflow_run 受理的失败结论词表（CI 变红才是任务）。
-WORKFLOW_FAILURE_CONCLUSIONS = ("failure", "timed_out",
-                                "startup_failure")
 LINEAR_REPLAY_WINDOW_S = 60
 
 #: api.submit 的目标长度上限（gateways/external/api.py 同口径）。
-_GOAL_MAX = 2000
-_REPLY_TO_MAX = 400
 
 
-class TriggerError(ValueError):
-    """触发配置或事件形状非法：明确拒绝，不静默跳过或猜。"""
 
 
 def _validate_event_switch(name: str, field_name: str, events,
@@ -357,18 +373,6 @@ class TriggerConfig:
             raise TriggerError(f"文件投递触发源 {self.name!r} 缺 directory")
 
 
-@dataclass(frozen=True)
-class NormalizedRequest:
-    """归一化后的 intake 请求：字段与 api.submit 入参一一对应。"""
-
-    goal: str
-    submitted_by: str
-    note: str
-    request_id: str          # 幂等键
-    reply_to: str = ""
-    source: str = ""         # webhook/schedule/github_issue/file_drop
-    trigger_name: str = ""
-    meta: dict = field(default_factory=dict)
 
 
 def _config_path() -> Path:
@@ -482,33 +486,8 @@ def load_triggers(path: Path | str | None = None) -> list[TriggerConfig]:
     return out
 
 
-def _compose_goal(title: str, body: str, template: str = "") -> str:
-    """拼目标并守 api.submit 的 2000 字上限：截断留痕不静默。"""
-    title, body = str(title or "").strip(), str(body or "").strip()
-    if template.strip():
-        goal = template.replace("{title}", title).replace("{body}", body)
-    else:
-        goal = title if not body else f"{title}\n\n{body}" if title else body
-    goal = goal.strip()
-    if len(goal) > _GOAL_MAX:
-        goal = goal[:_GOAL_MAX - 20].rstrip() + "\n…（触发正文已截断）"
-    if len(goal) < 4:
-        raise TriggerError("触发事件拼不出有效目标（至少 4 个字）")
-    return goal
 
 
-def _request(cfg: TriggerConfig, *, goal: str, event_key: str,
-             note: str, reply_to: str = "", meta: dict | None = None
-             ) -> NormalizedRequest:
-    if not str(event_key or "").strip():
-        raise TriggerError(f"触发源 {cfg.name!r} 事件缺稳定标识，无法幂等")
-    return NormalizedRequest(
-        goal=goal,
-        submitted_by=trigger_subject(cfg.name)[:200],
-        note=note[:400],
-        request_id=f"trigger:{cfg.name}:{event_key}",
-        reply_to=(reply_to or cfg.reply_to)[:_REPLY_TO_MAX],
-        source=cfg.kind, trigger_name=cfg.name, meta=dict(meta or {}))
 
 
 # ── 四类归一化 ─────────────────────────────────────────────────────
@@ -570,347 +549,27 @@ def is_due(cfg: TriggerConfig, *, last_run: datetime | None,
     return False
 
 
-def normalize_github_issue(cfg: TriggerConfig, payload: dict
-                           ) -> NormalizedRequest | None:
-    """GitHub issues webhook 形状。不受理的 action/label 返回 None
-    （这是过滤不是错误）；形状坏掉抛 TriggerError。"""
-    if not isinstance(payload, dict) or not isinstance(payload.get("issue"), dict):
-        raise TriggerError("github_issue payload 缺 issue 对象")
-    action = str(payload.get("action") or "")
-    if cfg.actions and action not in cfg.actions:
-        return None
-    issue = payload["issue"]
-    labels = [str(x.get("name") or "") if isinstance(x, dict) else str(x)
-              for x in (issue.get("labels") or [])]
-    if cfg.labels and not (set(labels) & set(cfg.labels)):
-        return None
-    repo = str((payload.get("repository") or {}).get("full_name") or "")
-    number = issue.get("number")
-    if not repo or number is None:
-        raise TriggerError("github_issue payload 缺 repository.full_name/issue.number")
-    # 幂等键：投递 id 优先（同一次投递重试去重）；没有就用
-    # repo#号+action+updated_at（同状态重放去重，issue 更新后可再触发）。
-    delivery = str(payload.get("delivery_id") or "")
-    event_key = delivery or (
-        f"{repo}#{number}:{action}:{issue.get('updated_at') or ''}")
-    user = str((issue.get("user") or {}).get("login") or "")
-    return _request(
-        cfg,
-        goal=_compose_goal(str(issue.get("title") or ""),
-                           str(issue.get("body") or ""), cfg.goal_template),
-        event_key=event_key,
-        note=f"GitHub issue {repo}#{number} {action}"
-             f"{f' by {user}' if user else ''}",
-        reply_to=str(issue.get("html_url") or ""),
-        meta={"repo": repo, "number": number, "action": action,
-              "labels": labels})
 
 
 # ── 平台 payload 归一化（验签之后，形状随 scheme 选）──────────────
 
-_SLACK_MENTION = re.compile(r"<@[A-Za-z0-9]+(?:\|[^>]*)?>\s*")
 
 
-def _strip_slack_mention_prefix(text: str) -> str:
-    """只剥正文开头的 @提及前缀（app_mention 的 @机器人）。
-
-    正文中间的提及是任务内容（如附件 fields 里的值班人
-    <@U9>、blocks fields 的负责人），全文替换会误删，
-    只剥行首连续提及。
-    """
-    cleaned = text.lstrip()
-    while True:
-        stripped = _SLACK_MENTION.sub("", cleaned, count=1) \
-            if _SLACK_MENTION.match(cleaned) else cleaned
-        if stripped == cleaned:
-            return cleaned.strip()
-        cleaned = stripped.lstrip()
 #: message 子类型里只有广播回复是真人新消息，其余（编辑/删除/
 #: bot/入群等）过滤，防 bot 自触发回环与旧消息重复建账。
 _SLACK_MESSAGE_SUBTYPES = ("", "thread_broadcast")
 
 
-def _slack_text_obj(obj: object, where: str) -> str:
-    """Block Kit 文本对象 {type: mrkdwn|plain_text, text} 取文本。
-
-    形状不对抛 TriggerError：文本字段不是字符串时拿 str() 拼
-    正文等于编造，宁可明确拒绝让部署层看见形状漂移。
-    """
-    if not isinstance(obj, dict) \
-            or obj.get("type") not in ("mrkdwn", "plain_text") \
-            or not isinstance(obj.get("text"), str):
-        raise TriggerError(f"Slack blocks {where} 不是文本对象形状"
-                           "（{{type: mrkdwn|plain_text, text: str}}）")
-    return obj["text"]
 
 
-def _slack_inline_text(elements: object, where: str) -> str:
-    """rich_text 内联元素列拼一行文本。
-
-    已知类型字段类型不对抛 TriggerError；未知类型跳过不编造
-    （Slack 新增内联类型向前兼容，跳过不等于伪造其内容）。
-    提及类元素还原成 mrkdwn 形状（<@U…> 等），与 text 字段
-    同口径，后续剥 @机器人 前缀逻辑不用分叉。
-    """
-    if not isinstance(elements, list):
-        raise TriggerError(f"Slack blocks {where} elements 不是列表")
-    parts: list[str] = []
-    for i, el in enumerate(elements):
-        at = f"{where}[{i}]"
-        if not isinstance(el, dict) \
-                or not isinstance(el.get("type"), str) \
-                or not el["type"]:
-            raise TriggerError(f"Slack blocks {at} 不是带 type 的对象")
-        kind = el["type"]
-        if kind == "text":
-            if not isinstance(el.get("text"), str):
-                raise TriggerError(f"Slack blocks {at} text 不是字符串")
-            parts.append(el["text"])
-        elif kind == "link":
-            url = el.get("url")
-            label = el.get("text")
-            if not isinstance(url, str) or not url \
-                    or (label is not None
-                        and not isinstance(label, str)):
-                raise TriggerError(f"Slack blocks {at} link 缺 url 字符串")
-            parts.append(f"{label} ({url})"
-                         if label and label != url else url)
-        elif kind in ("user", "channel", "usergroup"):
-            key = {"user": "user_id", "channel": "channel_id",
-                   "usergroup": "usergroup_id"}[kind]
-            ident = el.get(key)
-            if not isinstance(ident, str) or not ident:
-                raise TriggerError(f"Slack blocks {at} {kind} 缺 {key}")
-            parts.append({"user": f"<@{ident}>",
-                          "channel": f"<#{ident}>",
-                          "usergroup": f"<!subteam^{ident}>"}[kind])
-        elif kind == "emoji":
-            name = el.get("name")
-            if not isinstance(name, str) or not name:
-                raise TriggerError(f"Slack blocks {at} emoji 缺 name")
-            parts.append(f":{name}:")
-        elif kind == "broadcast":
-            rng = el.get("range")
-            if rng not in ("here", "channel", "everyone"):
-                raise TriggerError(
-                    f"Slack blocks {at} broadcast range 不在词表")
-            parts.append(f"@{rng}")
-        elif kind == "date":
-            fallback = el.get("fallback")
-            stamp = el.get("timestamp")
-            if isinstance(fallback, str) and fallback:
-                parts.append(fallback)
-            elif isinstance(stamp, (int, float)) \
-                    and not isinstance(stamp, bool):
-                parts.append(str(int(stamp)))
-            else:
-                raise TriggerError(
-                    f"Slack blocks {at} date 缺 fallback/timestamp")
-        elif kind == "color":
-            if not isinstance(el.get("value"), str):
-                raise TriggerError(f"Slack blocks {at} color 缺 value")
-            # 颜色不承载任务文本，校验形状后不拼进正文。
-        # 未知内联类型：跳过，不编造其文本。
-    return "".join(parts)
 
 
-def _slack_rich_text_lines(block: dict, where: str) -> list[str]:
-    """rich_text block → 行列表（section/list/preformatted/quote）。"""
-    elements = block.get("elements")
-    if not isinstance(elements, list):
-        raise TriggerError(f"Slack blocks {where} rich_text 缺 elements 列表")
-    lines: list[str] = []
-    for i, sub in enumerate(elements):
-        at = f"{where}.elements[{i}]"
-        if not isinstance(sub, dict) \
-                or not isinstance(sub.get("type"), str) \
-                or not sub["type"]:
-            raise TriggerError(f"Slack blocks {at} 不是带 type 的对象")
-        kind = sub["type"]
-        if kind in ("rich_text_section", "rich_text_preformatted"):
-            lines.append(_slack_inline_text(sub.get("elements"), at))
-        elif kind == "rich_text_quote":
-            text = _slack_inline_text(sub.get("elements"), at)
-            lines.append(f"> {text}" if text.strip() else "")
-        elif kind == "rich_text_list":
-            style = sub.get("style", "bullet")
-            indent = sub.get("indent", 0)
-            items = sub.get("elements")
-            if style not in ("bullet", "ordered") \
-                    or not isinstance(indent, int) \
-                    or isinstance(indent, bool) or indent < 0 \
-                    or not isinstance(items, list):
-                raise TriggerError(
-                    f"Slack blocks {at} rich_text_list 形状不对")
-            pad = "  " * min(indent, 10)
-            for j, item in enumerate(items):
-                if not isinstance(item, dict) \
-                        or item.get("type") != "rich_text_section":
-                    raise TriggerError(
-                        f"Slack blocks {at}[{j}] 不是 rich_text_section")
-                text = _slack_inline_text(
-                    item.get("elements"), f"{at}[{j}]")
-                mark = f"{j + 1}. " if style == "ordered" else "- "
-                lines.append(f"{pad}{mark}{text}")
-        # 未知 rich_text 子类型：跳过，不编造。
-    return lines
 
 
-def extract_slack_blocks_text(blocks: object) -> str:
-    """Slack Block Kit blocks → 纯文本正文（行间 \\n）。
-
-    认 rich_text / section（text+fields）/ header / context，
-    image 的 title/alt_text 是真文本一并取；divider/actions
-    等无文本 block 与未知类型跳过不编造。已知形状坏掉抛
-    TriggerError 明确拒绝。提取为空返回空串，由调用方决定
-    回退 text 字段还是按正文为空拒绝。
-    """
-    if not isinstance(blocks, list):
-        raise TriggerError("Slack event blocks 不是列表，形状不符")
-    lines: list[str] = []
-    for i, block in enumerate(blocks):
-        where = f"blocks[{i}]"
-        if not isinstance(block, dict) \
-                or not isinstance(block.get("type"), str) \
-                or not block["type"]:
-            raise TriggerError(f"Slack {where} 不是带 type 的对象")
-        kind = block["type"]
-        if kind == "rich_text":
-            lines.extend(_slack_rich_text_lines(block, where))
-        elif kind == "section":
-            text_obj, fields = block.get("text"), block.get("fields")
-            if text_obj is None and fields is None:
-                raise TriggerError(
-                    f"Slack {where} section 缺 text/fields")
-            if text_obj is not None:
-                lines.append(_slack_text_obj(text_obj, f"{where}.text"))
-            if fields is not None:
-                if not isinstance(fields, list):
-                    raise TriggerError(
-                        f"Slack {where} section fields 不是列表")
-                lines.extend(_slack_text_obj(f, f"{where}.fields[{j}]")
-                             for j, f in enumerate(fields))
-        elif kind == "header":
-            lines.append(_slack_text_obj(block.get("text"),
-                                         f"{where}.text"))
-        elif kind == "context":
-            elements = block.get("elements")
-            if not isinstance(elements, list):
-                raise TriggerError(
-                    f"Slack {where} context 缺 elements 列表")
-            parts = []
-            for j, el in enumerate(elements):
-                at = f"{where}.elements[{j}]"
-                if not isinstance(el, dict) \
-                        or not isinstance(el.get("type"), str):
-                    raise TriggerError(f"Slack {at} 不是带 type 的对象")
-                if el["type"] in ("mrkdwn", "plain_text"):
-                    parts.append(_slack_text_obj(el, at))
-                elif el["type"] == "image":
-                    alt = el.get("alt_text")
-                    if alt is not None and not isinstance(alt, str):
-                        raise TriggerError(f"Slack {at} alt_text 不是字符串")
-                    if alt:
-                        parts.append(alt)
-                # 未知 context 元素跳过不编造。
-            if parts:
-                lines.append(" ".join(parts))
-        elif kind == "image":
-            title, alt = block.get("title"), block.get("alt_text")
-            if title is not None:
-                lines.append(_slack_text_obj(title, f"{where}.title"))
-            if alt is not None:
-                if not isinstance(alt, str):
-                    raise TriggerError(f"Slack {where} alt_text 不是字符串")
-                if alt:
-                    lines.append(alt)
-        # divider/actions/input 等无任务文本与未知类型：跳过。
-    return "\n".join(lines).strip("\n")
 
 
-def _slack_attachment_str(att: dict, key: str, where: str) -> str:
-    """attachment 文本字段取字符串：缺失/None 按无此字段，
-    非字符串抛 TriggerError（与 blocks 文本字段同口径，
-    不拿 repr 拼正文）。"""
-    value = att.get(key)
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise TriggerError(
-            f"Slack {where}.{key} 不是字符串，形状不符")
-    return value
 
 
-def extract_slack_attachments_text(attachments: object) -> str:
-    """Slack attachments 附件列 → 纯文本正文（行间 \\n）。
-
-    逐个附件提取 pretext/title/text/fields；attachment 内嵌
-    blocks（Block Kit 附件形态）走 extract_slack_blocks_text
-    且优先于该附件的结构化字段。`fallback` 是给不支持附件
-    渲染的客户端的纯文本摘要，与 title/text 内容重复，只在
-    该附件提取不到其它文本时才用。color/author/footer/ts
-    等元数据不拼正文。已知形状坏掉（非列表、附件非对象、
-    文本字段非字符串、fields 非列表/字段缺 title 与 value）
-    抛 TriggerError 明确拒绝；空附件不产行。提取为空返回
-    空串，由调用方决定回退 text 还是按正文为空拒绝。
-    """
-    if not isinstance(attachments, list):
-        raise TriggerError(
-            "Slack event attachments 不是列表，形状不符")
-    lines: list[str] = []
-    for i, att in enumerate(attachments):
-        where = f"attachments[{i}]"
-        if not isinstance(att, dict):
-            raise TriggerError(f"Slack {where} 不是对象，形状不符")
-        # 先把已知文本字段全部校验一遍：形状坏掉明确拒绝，
-        # 不因内嵌 blocks 优先就静默忽略坏字段。
-        pretext = _slack_attachment_str(att, "pretext", where)
-        title = _slack_attachment_str(att, "title", where)
-        title_link = _slack_attachment_str(att, "title_link", where)
-        text = _slack_attachment_str(att, "text", where)
-        fallback = _slack_attachment_str(att, "fallback", where)
-        fields = att.get("fields")
-        field_lines: list[str] = []
-        if fields is not None:
-            if not isinstance(fields, list):
-                raise TriggerError(
-                    f"Slack {where}.fields 不是列表，形状不符")
-            for j, fld in enumerate(fields):
-                at = f"{where}.fields[{j}]"
-                if not isinstance(fld, dict):
-                    raise TriggerError(
-                        f"Slack {at} 不是对象，形状不符")
-                f_title = _slack_attachment_str(fld, "title", at)
-                f_value = _slack_attachment_str(fld, "value", at)
-                short = fld.get("short")
-                if short is not None and not isinstance(short, bool):
-                    raise TriggerError(
-                        f"Slack {at}.short 不是布尔，形状不符")
-                if not f_title and not f_value:
-                    raise TriggerError(
-                        f"Slack {at} 缺 title 与 value，形状不符")
-                field_lines.append(
-                    f"{f_title}：{f_value}"
-                    if f_title and f_value else f_title or f_value)
-        att_lines: list[str] = []
-        if att.get("blocks") is not None:
-            blocks_text = extract_slack_blocks_text(att["blocks"])
-            if blocks_text.strip():
-                att_lines.extend(blocks_text.splitlines())
-        if not att_lines:
-            if pretext.strip():
-                att_lines.append(pretext)
-            if title.strip():
-                att_lines.append(
-                    f"{title} ({title_link})"
-                    if title_link and title_link != title else title)
-            if text.strip():
-                att_lines.append(text)
-            att_lines.extend(field_lines)
-        if not att_lines and fallback.strip():
-            att_lines.append(fallback)
-        lines.extend(att_lines)
-    return "\n".join(lines).strip("\n")
 
 
 def platform_challenge(cfg: TriggerConfig, payload: dict) -> str | None:
@@ -1191,487 +850,16 @@ def filter_reason(cfg: TriggerConfig, payload: dict | None) -> str:
     return ""
 
 
-def _linear_opt_str(data: dict, key: str, label: str) -> str:
-    """Linear 可选字符串字段：缺失/None 写空串，有值必须是
-    字符串——类型不对是形状坏掉，明确拒绝，不拿 repr 拼正文。"""
-    value = data.get(key)
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise TriggerError(f"linear {label} data.{key} 不是字符串")
-    return value
 
 
-def _linear_opt_obj(data: dict, key: str, label: str) -> dict:
-    """Linear 可选嵌套对象（team/project/creator）：缺失/None
-    写空 dict，有值必须是对象，形状坏掉明确拒绝。"""
-    value = data.get(key)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise TriggerError(f"linear {label} data.{key} 不是对象")
-    return value
 
 
-def normalize_linear(cfg: TriggerConfig, payload: dict
-                     ) -> NormalizedRequest | None:
-    """Linear webhook 形状：{action, type, data, webhookTimestamp}。
-
-    受理类型由 cfg.linear_events 开关决定（默认只开 issue，
-    comment/project/cycle/document 配置开启才受理）；remove、
-    未开启类型与未知类型（Initiative 等）是结构合法但不建
-    任务，过滤返回 None。Comment/Document 只受理 create
-    （编辑不是新任务）；Issue/Project 受理 create/update；
-    Cycle 受理 create 与带 completedAt 的 update（进度类
-    update 高频触发，过滤防噪音）。幂等键投递 id 优先
-    （gateway 注入 Linear-Delivery），否则
-    data.id+action+updatedAt（同状态重放去重，对象更新后
-    可再触发）。
-    """
-    if not isinstance(payload, dict):
-        raise TriggerError("linear payload 不是对象")
-    action = str(payload.get("action") or "")
-    obj_type = str(payload.get("type") or "")
-    data = payload.get("data")
-    if action not in ("create", "update", "remove") or not obj_type \
-            or not isinstance(data, dict):
-        raise TriggerError(
-            "linear payload 缺 action(create/update/remove)/type/data，"
-            "拒绝按通用形状受理")
-    kind = obj_type.lower()
-    if kind not in LINEAR_EVENT_TYPES or kind not in cfg.linear_events \
-            or action == "remove":
-        return None
-    if kind in ("comment", "document") and action != "create":
-        return None
-    if kind == "cycle" and action == "update" \
-            and not data.get("completedAt"):
-        return None
-    obj_id = str(data.get("id") or "")
-    delivery = str(payload.get("delivery_id") or "")
-    stamp = str(data.get("updatedAt") or data.get("createdAt") or "")
-    event_key = delivery or f"{obj_id}:{action}:{stamp}"
-    if kind == "comment":
-        body = str(data.get("body") or "").strip()
-        if not obj_id or not body:
-            raise TriggerError("linear Comment 缺 data.id/data.body")
-        issue = data.get("issue") \
-            if isinstance(data.get("issue"), dict) else {}
-        identifier = str(issue.get("identifier") or "")
-        issue_title = str(issue.get("title") or "")
-        title = (f"Linear 评论 {identifier}：{issue_title}"
-                 if identifier or issue_title else "Linear 新评论")
-        user = data.get("user") if isinstance(data.get("user"), dict) \
-            else {}
-        return _request(
-            cfg,
-            goal=_compose_goal(title, body, cfg.goal_template),
-            event_key=event_key,
-            note=f"Linear comment {identifier or obj_id} {action}",
-            reply_to=str(issue.get("url") or payload.get("url") or ""),
-            meta={"platform": "linear", "action": action,
-                  "type": obj_type, "identifier": identifier,
-                  "issue_id": str(data.get("issueId")
-                                  or issue.get("id") or ""),
-                  "user": str(user.get("name") or "")})
-    if kind == "project":
-        name = str(data.get("name") or "")
-        if not obj_id or not name:
-            raise TriggerError("linear Project 缺 data.id/data.name")
-        state = data.get("state")
-        if isinstance(state, dict):
-            state_name = str(state.get("name") or "")
-        elif isinstance(data.get("status"), dict):
-            state_name = str(data["status"].get("name") or "")
-        else:
-            state_name = str(state or "")
-        return _request(
-            cfg,
-            goal=_compose_goal(name, str(data.get("description") or ""),
-                               cfg.goal_template),
-            event_key=event_key,
-            note=f"Linear project {name} {action}",
-            reply_to=str(data.get("url") or payload.get("url") or ""),
-            meta={"platform": "linear", "action": action,
-                  "type": obj_type, "state": state_name})
-    if kind == "cycle":
-        name = _linear_opt_str(data, "name", "Cycle").strip()
-        number = data.get("number")
-        if number is not None and (isinstance(number, bool)
-                                   or not isinstance(number, int)
-                                   or number <= 0):
-            raise TriggerError("linear Cycle data.number 不是正整数")
-        starts = _linear_opt_str(data, "startsAt", "Cycle").strip()
-        ends = _linear_opt_str(data, "endsAt", "Cycle").strip()
-        completed = _linear_opt_str(
-            data, "completedAt", "Cycle").strip()
-        if not obj_id or not starts or not ends \
-                or (not name and number is None):
-            raise TriggerError(
-                "linear Cycle 缺 data.id/data.startsAt/data.endsAt，"
-                "或 name 与 number 都没有")
-        team = _linear_opt_obj(data, "team", "Cycle")
-        team_label = _linear_opt_str(team, "key", "Cycle.team") \
-            or _linear_opt_str(team, "name", "Cycle.team")
-        if name and number is not None:
-            title = f"Linear Cycle {number}：{name}"
-        elif name:
-            title = f"Linear Cycle：{name}"
-        else:
-            title = f"Linear Cycle {number}"
-        lines = [_linear_opt_str(data, "description", "Cycle").strip(),
-                 f"周期：{starts} → {ends}"]
-        if team_label:
-            lines.append(f"团队：{team_label}")
-        if completed:
-            lines.append(f"已完成：{completed}")
-        return _request(
-            cfg,
-            goal=_compose_goal(title, "\n".join(
-                line for line in lines if line), cfg.goal_template),
-            event_key=event_key,
-            note=f"Linear cycle {number if number is not None else obj_id}"
-                 f" {action}",
-            reply_to=_linear_opt_str(data, "url", "Cycle")
-            or str(payload.get("url") or ""),
-            meta={"platform": "linear", "action": action,
-                  "type": obj_type, "number": number, "name": name,
-                  "starts_at": starts, "ends_at": ends,
-                  "completed_at": completed, "team": team_label})
-    if kind == "document":
-        title = _linear_opt_str(data, "title", "Document").strip()
-        if not obj_id or not title:
-            raise TriggerError("linear Document 缺 data.id/data.title")
-        content = _linear_opt_str(data, "content", "Document")
-        project = _linear_opt_obj(data, "project", "Document")
-        project_name = _linear_opt_str(
-            project, "name", "Document.project").strip()
-        creator = _linear_opt_obj(data, "creator", "Document")
-        body = content.strip()
-        if project_name:
-            body = (f"{body}\n\n所属项目：{project_name}"
-                    if body else f"所属项目：{project_name}")
-        return _request(
-            cfg,
-            goal=_compose_goal(title, body, cfg.goal_template),
-            event_key=event_key,
-            note=f"Linear document {title} {action}",
-            reply_to=_linear_opt_str(data, "url", "Document")
-            or _linear_opt_str(project, "url", "Document.project")
-            or str(payload.get("url") or ""),
-            meta={"platform": "linear", "action": action,
-                  "type": obj_type,
-                  "project_id": _linear_opt_str(
-                      data, "projectId", "Document")
-                  or _linear_opt_str(project, "id", "Document.project"),
-                  "project": project_name,
-                  "creator": _linear_opt_str(
-                      creator, "name", "Document.creator"),
-                  "slug_id": _linear_opt_str(
-                      data, "slugId", "Document")})
-    title = str(data.get("title") or "")
-    if not obj_id or not title:
-        raise TriggerError("linear Issue 缺 data.id/data.title")
-    identifier = str(data.get("identifier") or "")
-    state = data.get("state") if isinstance(data.get("state"), dict) else {}
-    team = data.get("team") if isinstance(data.get("team"), dict) else {}
-    return _request(
-        cfg,
-        goal=_compose_goal(title, str(data.get("description") or ""),
-                           cfg.goal_template),
-        event_key=event_key,
-        note=f"Linear issue {identifier or obj_id} {action}",
-        reply_to=str(data.get("url") or payload.get("url") or ""),
-        meta={"platform": "linear", "action": action, "type": obj_type,
-              "identifier": identifier,
-              "state": str(state.get("name") or ""),
-              "team": str(team.get("key") or team.get("name") or "")})
 
 
-def _github_opt_str(obj: dict, key: str, label: str) -> str:
-    """GitHub 可选字符串字段：缺失/None 写空串，有值必须是
-    字符串，否则形状从严拒绝（不拿 repr 拼正文）。"""
-    value = obj.get(key)
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise TriggerError(f"github {label} 必须是字符串，收到 {value!r}")
-    return value
 
 
-def _github_login(obj: dict, key: str, label: str) -> str:
-    """GitHub user/author 对象取 login：缺失写空串，有值必须
-    是对象且 login 是字符串。"""
-    who = obj.get(key)
-    if who is None:
-        return ""
-    if not isinstance(who, dict):
-        raise TriggerError(f"github {label} 必须是对象，收到 {who!r}")
-    return _github_opt_str(who, "login", f"{label}.login")
 
 
-def normalize_github_event(cfg: TriggerConfig, payload: dict
-                           ) -> NormalizedRequest | None:
-    """GitHub webhook 形状（kind=webhook + scheme=github）。
-
-    事件类型优先认 gateway 注入的 X-GitHub-Event 头
-    （payload["github_event"]），没有就按形状推断
-    （issue/pull_request/push/workflow_run/release/
-    discussion/ping）。受理类型由 cfg.github_events 开关决定
-    （默认 issues/pull_request/push，workflow_run/release/
-    discussion 配置开启才受理）：issues 复用 github_issue
-    口径含 action/label 过滤、pull_request action 过
-    cfg.actions、push 删分支过滤、workflow_run 只受理
-    completed + 失败结论（CI 变红才是任务，成功/取消/进行中
-    过滤）、release 只受理 published、discussion 只受理
-    created；ping、未开启类型与其余已知事件类型过滤返回
-    None；形状认不出来抛错，通用 {id,title,body} 喂给
-    github 源明确拒绝。
-    """
-    if not isinstance(payload, dict):
-        raise TriggerError("github payload 不是对象")
-    event_type = str(payload.get("github_event") or "")
-    if not event_type:
-        if isinstance(payload.get("issue"), dict):
-            event_type = "issues"
-        elif isinstance(payload.get("pull_request"), dict):
-            event_type = "pull_request"
-        elif isinstance(payload.get("workflow_run"), dict):
-            event_type = "workflow_run"
-        elif isinstance(payload.get("release"), dict):
-            event_type = "release"
-        elif isinstance(payload.get("discussion"), dict):
-            event_type = "discussion"
-        elif "ref" in payload and "commits" in payload:
-            event_type = "push"
-        elif "zen" in payload and "hook_id" in payload:
-            event_type = "ping"
-        else:
-            raise TriggerError(
-                "github payload 认不出事件形状（缺 X-GitHub-Event "
-                "且无 issue/pull_request/push/workflow_run/"
-                "release/discussion 字段），拒绝按通用形状受理")
-    if event_type == "ping":
-        return None
-    if event_type in GITHUB_EVENT_TYPES and \
-            event_type not in cfg.github_events:
-        return None
-    if event_type == "issues":
-        return normalize_github_issue(cfg, payload)
-    repo = str((payload.get("repository") or {}).get("full_name") or "")
-    delivery = str(payload.get("delivery_id") or "")
-    if event_type == "pull_request":
-        pr = payload.get("pull_request")
-        if not isinstance(pr, dict):
-            raise TriggerError("github pull_request 事件缺 pull_request 对象")
-        action = str(payload.get("action") or "")
-        if cfg.actions and action not in cfg.actions:
-            return None
-        number = pr.get("number") or payload.get("number")
-        if not repo or number is None:
-            raise TriggerError(
-                "github pull_request 缺 repository.full_name/number")
-        user = str((pr.get("user") or {}).get("login") or "")
-        return _request(
-            cfg,
-            goal=_compose_goal(str(pr.get("title") or ""),
-                               str(pr.get("body") or ""),
-                               cfg.goal_template),
-            event_key=delivery or (
-                f"{repo}#pr{number}:{action}:{pr.get('updated_at') or ''}"),
-            note=f"GitHub PR {repo}#{number} {action}"
-                 f"{f' by {user}' if user else ''}",
-            reply_to=str(pr.get("html_url") or ""),
-            meta={"platform": "github", "event_type": event_type,
-                  "repo": repo, "number": number, "action": action})
-    if event_type == "push":
-        if not repo or not str(payload.get("ref") or ""):
-            raise TriggerError("github push 缺 repository.full_name/ref")
-        if payload.get("deleted"):
-            return None
-        head = payload.get("head_commit") \
-            if isinstance(payload.get("head_commit"), dict) else {}
-        commits = [c for c in (payload.get("commits") or [])
-                   if isinstance(c, dict)]
-        messages = [str(c.get("message") or "").strip()
-                    for c in commits]
-        messages = [m for m in messages if m]
-        ref = str(payload.get("ref") or "")
-        title = (str(head.get("message") or "").strip().splitlines()
-                 or [f"push {ref}"])[0][:120]
-        after = str(payload.get("after") or "")
-        if not delivery and not after:
-            raise TriggerError("github push 缺 delivery id/after，无法幂等")
-        pusher = str((payload.get("pusher") or {}).get("name") or "")
-        return _request(
-            cfg,
-            goal=_compose_goal(title, "\n\n".join(messages),
-                               cfg.goal_template),
-            event_key=delivery or f"{repo}:{ref}:{after}",
-            note=f"GitHub push {repo} {ref}"
-                 f"{f' by {pusher}' if pusher else ''}",
-            reply_to=str(head.get("url") or payload.get("compare") or ""),
-            meta={"platform": "github", "event_type": event_type,
-                  "repo": repo, "ref": ref, "after": after,
-                  "commits": len(commits)})
-    if event_type == "workflow_run":
-        run = payload.get("workflow_run")
-        if not isinstance(run, dict):
-            raise TriggerError(
-                "github workflow_run 事件缺 workflow_run 对象")
-        action = str(payload.get("action") or "")
-        conclusion = str(run.get("conclusion") or "")
-        if action != "completed" or \
-                conclusion not in WORKFLOW_FAILURE_CONCLUSIONS:
-            return None
-        run_id = run.get("id")
-        workflow = payload.get("workflow") \
-            if isinstance(payload.get("workflow"), dict) else {}
-        name = str(run.get("name") or workflow.get("name") or "")
-        if not repo or run_id is None or not name:
-            raise TriggerError(
-                "github workflow_run 缺 repository.full_name/"
-                "workflow_run.id/name")
-        branch = str(run.get("head_branch") or "")
-        sha = str(run.get("head_sha") or "")
-        attempt = run.get("run_attempt")
-        actor = str((run.get("actor") or {}).get("login") or "")
-        body_lines = [f"workflow {name} 在 {repo}"
-                      f"{f' 的 {branch} 分支' if branch else ''}"
-                      f"运行失败（结论 {conclusion}），定位并修复。"]
-        if sha:
-            body_lines.append(f"head_sha: {sha}")
-        if run.get("event"):
-            body_lines.append(f"触发事件: {run['event']}")
-        return _request(
-            cfg,
-            goal=_compose_goal(
-                f"CI 失败：{name}"
-                f"{f'（{branch}）' if branch else ''}",
-                "\n".join(body_lines), cfg.goal_template),
-            event_key=delivery or (
-                f"{repo}:workflow_run:{run_id}:"
-                f"{attempt if attempt is not None else run.get('updated_at') or ''}"),
-            note=f"GitHub workflow_run {repo} {name} {conclusion}"
-                 f"{f' by {actor}' if actor else ''}",
-            reply_to=str(run.get("html_url") or ""),
-            meta={"platform": "github", "event_type": event_type,
-                  "repo": repo, "run_id": run_id, "workflow": name,
-                  "branch": branch, "head_sha": sha,
-                  "conclusion": conclusion,
-                  "run_attempt": attempt})
-    if event_type == "release":
-        action = str(payload.get("action") or "")
-        if action != "published":
-            # created 是草稿落账、prereleased/released/edited/
-            # deleted 都不是正式发布：过滤，不验形状。
-            return None
-        rel = payload.get("release")
-        if not isinstance(rel, dict):
-            raise TriggerError("github release 事件缺 release 对象")
-        rel_id = rel.get("id")
-        tag = _github_opt_str(rel, "tag_name", "release.tag_name")
-        if not repo or rel_id is None or \
-                isinstance(rel_id, bool) or not tag.strip():
-            raise TriggerError(
-                "github release 缺 repository.full_name/"
-                "release.id/tag_name")
-        draft = rel.get("draft")
-        prerelease = rel.get("prerelease")
-        for flag, label in ((draft, "draft"),
-                            (prerelease, "prerelease")):
-            if flag is not None and not isinstance(flag, bool):
-                raise TriggerError(
-                    f"github release.{label} 必须是布尔，收到 {flag!r}")
-        if draft:
-            raise TriggerError(
-                "github release action=published 却 draft=true，"
-                "形状自相矛盾，明确拒绝")
-        name = _github_opt_str(rel, "name", "release.name").strip()
-        body = _github_opt_str(rel, "body", "release.body")
-        author = _github_login(rel, "author", "release.author")
-        target = _github_opt_str(rel, "target_commitish",
-                                 "release.target_commitish")
-        published_at = _github_opt_str(rel, "published_at",
-                                       "release.published_at")
-        lines = [f"{repo} 发布 {tag}"
-                 f"{'（预发布）' if prerelease else ''}"
-                 f"{f'，目标 {target}' if target else ''}。"]
-        if body.strip():
-            lines.append(body.strip())
-        return _request(
-            cfg,
-            goal=_compose_goal(f"发布：{name or tag}",
-                               "\n\n".join(lines), cfg.goal_template),
-            event_key=delivery or (
-                f"{repo}:release:{rel_id}:"
-                f"{published_at or action}"),
-            note=f"GitHub release {repo} {tag} {action}"
-                 f"{f' by {author}' if author else ''}",
-            reply_to=_github_opt_str(rel, "html_url",
-                                     "release.html_url"),
-            meta={"platform": "github", "event_type": event_type,
-                  "repo": repo, "release_id": rel_id, "tag": tag,
-                  "name": name, "action": action,
-                  "prerelease": bool(prerelease),
-                  "target_commitish": target,
-                  "published_at": published_at})
-    if event_type == "discussion":
-        action = str(payload.get("action") or "")
-        if action != "created":
-            # 编辑/删除/答复标记不是新任务：过滤，不验形状。
-            return None
-        disc = payload.get("discussion")
-        if not isinstance(disc, dict):
-            raise TriggerError(
-                "github discussion 事件缺 discussion 对象")
-        number = disc.get("number")
-        disc_id = disc.get("id")
-        title = _github_opt_str(disc, "title",
-                                "discussion.title").strip()
-        if not repo or not title or \
-                (number is None and disc_id is None) or \
-                isinstance(number, bool) or \
-                isinstance(disc_id, bool):
-            raise TriggerError(
-                "github discussion 缺 repository.full_name/"
-                "discussion.number 与 id/title")
-        body = _github_opt_str(disc, "body", "discussion.body")
-        author = _github_login(disc, "user", "discussion.user")
-        category = disc.get("category")
-        cat_name = cat_slug = ""
-        if category is not None:
-            if not isinstance(category, dict):
-                raise TriggerError(
-                    f"github discussion.category 必须是对象，"
-                    f"收到 {category!r}")
-            cat_name = _github_opt_str(category, "name",
-                                       "discussion.category.name")
-            cat_slug = _github_opt_str(category, "slug",
-                                       "discussion.category.slug")
-        lines = [f"{repo} 新讨论"
-                 f"{f'（{cat_name}）' if cat_name else ''}：{title}"]
-        if body.strip():
-            lines.append(body.strip())
-        return _request(
-            cfg,
-            goal=_compose_goal(f"讨论：{title}",
-                               "\n\n".join(lines), cfg.goal_template),
-            event_key=delivery or (
-                f"{repo}:discussion:"
-                f"{number if number is not None else disc_id}:created"),
-            note=f"GitHub discussion {repo}"
-                 f"{f'#{number}' if number is not None else ''} "
-                 f"{action}{f' by {author}' if author else ''}",
-            reply_to=_github_opt_str(disc, "html_url",
-                                     "discussion.html_url"),
-            meta={"platform": "github", "event_type": event_type,
-                  "repo": repo, "number": number,
-                  "discussion_id": disc_id, "action": action,
-                  "category": cat_name, "category_slug": cat_slug})
-    # 已知事件类型但本触发面不处理：过滤明说，不误受理也不报错
-    # （GitHub 对非 2xx 会标记投递失败并重试，过滤走 202）。
-    return None
 
 
 def scan_file_drop(cfg: TriggerConfig) -> list[NormalizedRequest]:

@@ -20,6 +20,8 @@ from agent_stack.contracts.port import normalize_port, port_fingerprint, validat
 from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
 from agent_stack.store.quad import QuadStore, _json_fingerprint
 from agent_stack.store.topic import now
+from agent_stack.flow import quad_governance_queue as QG
+from agent_stack.flow.quad_unit_archive import _archive_unit
 
 MAX_CR_ROUNDS = 2
 
@@ -240,7 +242,6 @@ def submit_contract_cr(qs: QuadStore, unit_id: str, cr: dict) -> dict:
         }
         saved = qs.save_contract_cr(parent_id, record)
         try:
-            from agent_stack.flow import quad_governance as QG
             QG.request_review(qs.topics, qs.topic, parent_id,
                               kind="contract_stalemate", ticket=saved,
                               reason=record["reason_stalemate"])
@@ -266,7 +267,6 @@ def _refresh_branch(qs: QuadStore, parent_id: str, uid: str,
                     contracts: list[dict], version: int,
                     request: dict) -> bool:
     """按版本号精准刷新绑定旧契约版本的受影响分支。"""
-    from agent_stack.flow import quad_intervention as QI
     unit = qs.load(uid)
     ctx = dict(unit.inherit_context or {})
     if AGC.contract_version_number(ctx.get("contract_version", 1)) != int(request.get("old_version") or 1):
@@ -274,7 +274,7 @@ def _refresh_branch(qs: QuadStore, parent_id: str, uid: str,
     if unit.control_state == ControlState.RETIRED.value:
         return False
     try:
-        QI._archive_unit(qs.topics, qs.topic, uid, request)
+        _archive_unit(qs.topics, qs.topic, uid, request)
     except Exception:  # noqa: BLE001  # noqa: swallow（归档失败不阻断契约刷新）
         pass
     visible = [c for c in contracts
@@ -362,7 +362,6 @@ def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
                     })
                     saved_cr = qs.save_contract_cr(parent_id, cr)
                     try:
-                        from agent_stack.flow import quad_governance as QG
                         QG.request_review(qs.topics, qs.topic, parent_id,
                                           kind="contract_stalemate", ticket=saved_cr,
                                           reason=cr["reason_stalemate"])
@@ -469,7 +468,6 @@ def process_contract_crs(qs: QuadStore, parent_id: str) -> list[dict]:
             cr["reason_stalemate"] = "ContractCR 审阅僵局，交 Topic Manager 拍板"
             saved = qs.save_contract_cr(parent_id, cr)
             try:
-                from agent_stack.flow import quad_governance as QG
                 QG.request_review(qs.topics, qs.topic, parent_id,
                                   kind="contract_stalemate", ticket=saved,
                                   reason=cr["reason_stalemate"])

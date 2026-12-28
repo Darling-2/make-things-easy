@@ -458,117 +458,73 @@ class WorkUnit:
 
 
 # ── 跑一个工作流 ────────────────────────────────────────────
-def run(*, topic: str, ws: Workstream, store: TopicStore,
-        checker=None, ws_root: Path | None = None,
-        max_review_rounds: int = 3, log=None,
-        seed_feedback: str = "") -> WorkstreamResult:
-    """跑一个工作流：开工 → 验证 → 审查 → 提交 → 合并。
+def _claim_external_approval(topic: str, ws: Workstream, store: TopicStore,
+                             log):
+    """外部联系审批闸：未批/被拒/被他人认领时返回早退结果。"""
+    if str(ws.approval or "") != "external_contact":
+        return ws, {}, "", None
+    from agent_stack.store.outbox import Outbox
+    box = Outbox(store)
+    approval_item = box.approved_for(topic, ws.id, action=outreach_action(ws))
+    if not approval_item:
+        rejected = box.rejected_for(topic, ws.id, action=outreach_action(ws))
+        state = (WorkstreamState.CANCELLED.value if rejected
+                 else WorkstreamState.AWAITING_APPROVAL.value)
+        note = ("用户拒绝了外部联系审批，不发送" if rejected
+                else "等待用户审批外部联系，未起会话")
+        store.update_workstream(topic, ws.id, state=state, evidence=note)
+        log(f"  {'⊘' if rejected else '⏸'} {ws.id} {note}")
+        return ws, {}, "", WorkstreamResult(
+            id=ws.id, part=ws.part, agent=ws.agent, state=state,
+            rounds=0, note=note, files=list(ws.write_set))
+    try:
+        claimed = box.claim_execution(
+            topic, str(approval_item.get("id") or ""),
+            owner=f"workstream:{ws.id}")
+    except ValueError as exc:
+        note = f"外部联系审批已被另一执行者认领，未起会话：{exc}"
+        store.update_workstream(
+            topic, ws.id, state=WorkstreamState.AWAITING_APPROVAL.value,
+            evidence=note)
+        log(f"  ⏸ {ws.id} {note}")
+        return ws, {}, "", WorkstreamResult(
+            id=ws.id, part=ws.part, agent=ws.agent,
+            state=WorkstreamState.AWAITING_APPROVAL.value,
+            rounds=0, note=note, files=list(ws.write_set))
+    claim_token = str(
+        (claimed.get("execution_lease") or {}).get("token") or "")
+    cmd = _outreach_verify_cmd(ws.outreach)
+    if cmd not in (ws.verify_commands or []):
+        ws = replace(ws, verify_commands=[*list(ws.verify_commands), cmd])
+        store.update_workstream(topic, ws.id,
+                                verify_commands=list(ws.verify_commands))
+    log(f"  ✓ {ws.id} 已获外部联系审批 id={approval_item.get('id')}")
+    return ws, approval_item, claim_token, None
 
-    `seed_feedback`：人工介入的原话（或任何"开跑前就该看到"的意见）。
-    它和汇总打回意见合并成同一个 `seed`——执行者只需要一个"为什么重跑"，
-    分两个字段会让其中一段在某条路径上被漏掉。
-    """
-    from agent_stack.agents.checker import Checker
 
-    log = log or (lambda m: None)
-    t0 = time.time()
-    store = store or TopicStore()
-    checker = checker or Checker(gate=ReviewGate.EXECUTE.value, log=log)
-
-    workspace = Path(ws_root or _topic_workspace(topic))
-
-    # 外部联系：审批没下来之前**不起会话**。这不是提示词约束，是控制面闸门：
-    # 会话一旦启动，执行者就有 terminal/email/browser，能直接联系真人。
-    approval_item: dict = {}
-    approval_claim_token = ""
-    if str(ws.approval or "") == "external_contact":
-        from agent_stack.store.outbox import Outbox
-        box = Outbox(store)
-        approval_item = box.approved_for(topic, ws.id, action=outreach_action(ws))
-        if not approval_item:
-            rejected = box.rejected_for(topic, ws.id,
-                                        action=outreach_action(ws))
-            state = (WorkstreamState.CANCELLED.value if rejected
-                     else WorkstreamState.AWAITING_APPROVAL.value)
-            note = ("用户拒绝了外部联系审批，不发送" if rejected
-                    else "等待用户审批外部联系，未起会话")
-            store.update_workstream(topic, ws.id, state=state, evidence=note)
-            log(f"  {'⊘' if rejected else '⏸'} {ws.id} {note}")
-            return WorkstreamResult(
-                id=ws.id, part=ws.part, agent=ws.agent, state=state,
-                rounds=0, note=note, files=list(ws.write_set))
-        # 原子认领执行权：approved_for 只是查询，两个执行者同时
-        # 看到 approved 时只有认领成功者能起会话，另一个在这里
-        # 停住——这是防重复对外发送的互斥闸口。
-        try:
-            claimed = box.claim_execution(
-                topic, str(approval_item.get("id") or ""),
-                owner=f"workstream:{ws.id}")
-        except ValueError as exc:
-            note = f"外部联系审批已被另一执行者认领，未起会话：{exc}"
-            store.update_workstream(
-                topic, ws.id, state=WorkstreamState.AWAITING_APPROVAL.value,
-                evidence=note)
-            log(f"  ⏸ {ws.id} {note}")
-            return WorkstreamResult(
-                id=ws.id, part=ws.part, agent=ws.agent,
-                state=WorkstreamState.AWAITING_APPROVAL.value,
-                rounds=0, note=note, files=list(ws.write_set))
-        approval_claim_token = str(
-            (claimed.get("execution_lease") or {}).get("token") or "")
-        cmd = _outreach_verify_cmd(ws.outreach)
-        if cmd not in (ws.verify_commands or []):
-            ws = replace(ws, verify_commands=[*list(ws.verify_commands), cmd])
-            store.update_workstream(topic, ws.id,
-                                    verify_commands=list(ws.verify_commands))
-        log(f"  ✓ {ws.id} 已获外部联系审批 id={approval_item.get('id')}")
-
-    store.update_workstream(topic, ws.id, state=WorkstreamState.RUNNING.value)
-
-    # ① 建 worktree（工作区必须是 git 仓库，否则 make_worktree 会抛）。
-    # 注：容器链探索/执行当前是两棵树（探索=D8 盖戳树，执行=平铺树）——
-    # 探索原文对执行者的可见性由 digest 注入 + 全文指针（黑板归档路径）
-    # 保证（unit_runner._DIGEST_FULLTEXT_PTR），不靠挪树。同树统一
-    # （workspace.resolve_worktree，已测）留待 bench 场景织物适配后启用。
+def _prepare_worktree(topic: str, ws: Workstream, workspace: Path,
+                      store: TopicStore, t0: float, log):
+    """建工作树；基建失败返回早退结果（PENDING+infra）。"""
     try:
         workspace.mkdir(parents=True, exist_ok=True)
         WS.ensure_git(workspace)
-        wt = WS.make_worktree(workspace, topic, ws.id)
+        return WS.make_worktree(workspace, topic, ws.id), None
     except Exception as exc:  # noqa: BLE001
-        # 建 worktree 属于**基建**（.git 损坏/磁盘/并发竞态），不是产物的错。
-        # 判 BLOCKED 会把 topic 推向"全部工作流失败"死刑（实测 github-m1）；
-        # 判 PENDING+infra 走上游同路：自暂停→冷却→自愈重试（make_worktree
-        # 已带 force-init 自愈）。
         log(f"  ✗ {ws.id} 建 worktree 失败（基建）：{exc}")
         store.update_workstream(topic, ws.id, state=WorkstreamState.PENDING.value)
-        return _res(ws, WorkstreamState.PENDING.value, t0,
-                    note=f"建 worktree 失败（基建）：{exc}", infra=True)
+        return None, _res(ws, WorkstreamState.PENDING.value, t0,
+                          note=f"建 worktree 失败（基建）：{exc}", infra=True)
 
-    try:
-        agent = agent_for(ws.agent)
-    except UnknownRole as exc:
-        # 派错了人不是"上游不可用"：这是**计划的缺陷**，要作为产物问题记下来，
-        # 让规划者/审查看见并改掉，而不是让整轮带着一个空消息异常死掉。
-        log(f"  ✗ {ws.id} 无法开工：{exc}")
-        store.update_workstream(topic, ws.id,
-                                state=WorkstreamState.BLOCKED.value)
-        return _res(ws, WorkstreamState.BLOCKED.value, t0, note=str(exc))
 
-    unit = WorkUnit(ws=ws, agent=agent, store=store,
-                    worktree=wt, topic=topic, log=log)
-
-    # ② 第一轮。**若是被汇总打回后重跑的**，把汇总者的意见作为初始 feedback
-    # 喂给执行者。否则执行者不知道上一版为什么被打回，只会原样再做一遍，
-    # 然后再次被打回，直到轮数耗尽——"问题带着意见打回"就成了一句空话。
+def _initial_feedback(ws: Workstream, unit: WorkUnit, seed_feedback: str,
+                      approval_item: dict, log) -> tuple[str, str]:
+    """组装重跑/人工/驳回/审批意见，并选出种子重跑要换的模型。"""
     seed = _rework_reason(ws.evidence)
     if seed_feedback:
         seed = (seed + "\n\n" if seed else "") + seed_feedback
         log(f"  ↻ {ws.id} 带人工意见重跑：{seed_feedback[:120]}")
     if seed:
         log(f"  ↻ {ws.id} 带打回意见重跑：{seed[:120]}")
-    # 上一轮被检查者驳回的缺陷记在账本里（`last_defects`）。它们只被外部
-    # API 读过一次（给人看），**从来没有回流到执行者**——那这一格就是装饰。
-    # 走同一扇门交给下一个人，才是"带意见打回"的另一半。
     prev = [str(d).strip() for d in (ws.last_defects or []) if str(d).strip()]
     if prev:
         seed = (seed + "\n\n" if seed else "") + \
@@ -594,11 +550,6 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
             "未收到回复写 pending，**不得写 replied**；不得编造回复或截图。"
             "写完后运行控制面验收命令。"
         )
-    # `fresh_reason`：worktree 是**重建**的（见 ① 与 `make_worktree`），上一轮
-    # 未提交的产物已经不在磁盘上。续上一轮的会话等于把"描述一批不存在的
-    # 文件"的记忆交给下一个 agent，实测（2026-11-04 p2/p3）交接包因此写成
-    # "已完成：创建了 fragments/engine.md"，而同一份包的事实层写着 `bytes=0`，
-    # 下一轮还先白付一次上下文超限交接。真实的历史由账本带回来（上面两段）。
     retry_model = ""
     if ws.model and seed:
         from agent_stack.gateways.model import policy
@@ -609,8 +560,130 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
             kind=ROLE_KIND.get(str(ws.agent or ""), ""))
         if candidates:
             retry_model = str(candidates[0].get("model") or "")
-    res = unit.agent.act(unit._task(feedback=seed), store=store, log=log,
-                         model=retry_model,
+    return retry_model, seed
+
+
+def _verify_and_probe(topic: str, ws: Workstream, unit: WorkUnit, wt,
+                      store: TopicStore, log):
+    """初始验证 + 变异验收；返回 (ok, detail)。"""
+    ok, detail = WS.verify(ws.to_dict(), wt,
+                           timeout=WS.topic_verify_timeout(store, topic))
+    unit.verify_ok, unit.verify_detail = ok, detail
+    log(f"  {'✓' if ok else '✗'} {ws.id} 验证：{detail[:200]}")
+    if ok:
+        weak, fwhy = _falsify_probe(
+            ws.to_dict(), wt,
+            timeout=WS.topic_verify_timeout(store, topic))
+        if weak:
+            unit.verify_weak = fwhy
+            store.append_event(topic, {"event": "verify.weak", "id": ws.id,
+                                       "why": fwhy[:200]})
+            log(f"  ⚠ {ws.id} weak_verify：{fwhy[:160]}")
+    return ok, detail
+
+def _handle_noop_round(topic: str, ws: Workstream, unit: WorkUnit, r,
+                       detail: str, noop: int, switch_model: str,
+                       store: TopicStore, t0: float, log):
+    """返工空转止损：更新连续空转计数/换家族模型，必要时返回早退结果。"""
+    _noop = (float(getattr(r, "elapsed", 0) or 0) < 25
+             and len((r.out or "").strip()) < 600)
+    try:
+        if not WS.changed_files(unit.worktree):
+            _noop = True
+    except Exception:  # noqa: BLE001  # noqa: swallow（变更读不出=按旧判据）
+        pass
+    if not _noop:
+        return 0, switch_model, None
+    noop += 1
+    if noop == 1:
+        try:
+            from agent_stack.gateways.model import policy as _PNOOP
+            _PNOOP.fail(unit.last_model or "", "gateway",
+                        reason="noop 空转止损 cool=600")
+        except Exception:  # noqa: BLE001  # noqa: swallow（供给状态写不进=退回待办照旧）
+            pass
+        _alts = None
+        try:
+            from agent_stack.gateways.model import policy
+            from agent_stack.agents.session import ROLE_KIND
+            from agent_stack.ops.checker import model_family
+            _c = policy.available(
+                exclude_family=model_family(unit.last_model or ""),
+                provider="gateway",
+                kind=ROLE_KIND.get(str(ws.agent or ""), ""))
+            _alts = [str(x.get("model") or "") for x in (_c or [])
+                     if x.get("model")]
+        except Exception:  # noqa: BLE001  # noqa: swallow（选不出备选就原模型再试）
+            _alts = None
+        switch_model = _alts[0] if _alts else ""
+        if _alts is not None and not _alts:
+            log(f"  ⊘ {ws.id} 返工轮空转"
+                f"（{float(getattr(r, 'elapsed', 0) or 0):.0f}s/"
+                f"{len((r.out or '').strip())}字）且无备选家族，"
+                "立即止损退回待办")
+            store.update_workstream(
+                topic, ws.id, state=WorkstreamState.PENDING.value,
+                evidence=f"返工空转且无备选家族（快速止损）：{detail[:200]}")
+            return noop, switch_model, _res(
+                ws, WorkstreamState.PENDING.value, t0,
+                note="返工空转且无备选家族（快速止损）", unit=unit, infra=True)
+        log(f"  ↻ {ws.id} 返工轮空转"
+            f"（{float(getattr(r, 'elapsed', 0) or 0):.0f}s/"
+            f"{len((r.out or '').strip())}字），下一轮换 "
+            f"{switch_model or '（无备选，原模型）'}")
+    elif noop >= 2:
+        log(f"  ⊘ {ws.id} 连续 {noop} 轮返工空转，快速止损判 stalled")
+        store.update_workstream(
+            topic, ws.id, state=WorkstreamState.STALLED.value,
+            evidence=f"连续 {noop} 轮返工空转（快速止损）：{detail[:240]}")
+        return noop, switch_model, _res(
+            ws, WorkstreamState.STALLED.value, t0,
+            note=f"连续 {noop} 轮返工空转（快速止损）：{detail[:160]}",
+            unit=unit)
+    return noop, switch_model, None
+
+
+def run(*, topic: str, ws: Workstream, store: TopicStore,
+        checker=None, ws_root: Path | None = None,
+        max_review_rounds: int = 3, log=None,
+        seed_feedback: str = "") -> WorkstreamResult:
+    """跑一个工作流：开工 → 验证 → 审查 → 提交 → 合并。
+
+    `seed_feedback`：人工介入的原话（或任何"开跑前就该看到"的意见）。
+    它和汇总打回意见合并成同一个 `seed`——执行者只需要一个"为什么重跑"，
+    分两个字段会让其中一段在某条路径上被漏掉。
+    """
+    from agent_stack.agents.checker import Checker
+
+    log = log or (lambda m: None)
+    t0 = time.time()
+    store = store or TopicStore()
+    checker = checker or Checker(gate=ReviewGate.EXECUTE.value, log=log)
+    workspace = Path(ws_root or _topic_workspace(topic))
+
+    ws, approval_item, approval_claim_token, early = _claim_external_approval(
+        topic, ws, store, log)
+    if early is not None:
+        return early
+    store.update_workstream(topic, ws.id, state=WorkstreamState.RUNNING.value)
+
+    wt, early = _prepare_worktree(topic, ws, workspace, store, t0, log)
+    if early is not None:
+        return early
+    try:
+        agent = agent_for(ws.agent)
+    except UnknownRole as exc:
+        log(f"  ✗ {ws.id} 无法开工：{exc}")
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.BLOCKED.value)
+        return _res(ws, WorkstreamState.BLOCKED.value, t0, note=str(exc))
+
+    unit = WorkUnit(ws=ws, agent=agent, store=store,
+                    worktree=wt, topic=topic, log=log)
+    retry_model, task_feedback = _initial_feedback(
+        ws, unit, seed_feedback, approval_item, log)
+    res = unit.agent.act(unit._task(feedback=task_feedback), store=store,
+                         log=log, model=retry_model,
                          fresh_reason="这一部分重建了 worktree，开新一轮")
     unit.last_model = res.model or ""
     unit.rounds = 1
@@ -623,8 +696,6 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                     note=f"API/资源饱和，暂缓执行：{res.reason[:160]}",
                     unit=unit, infra=True)
     if res.stopped:
-        # 停止中：这一部分回到"待办"，**不判 stalled、不写缺陷**。
-        # 它是唯一一个"什么都没发生"的出口：下一班进程起来会照常重跑。
         if res.rc == SHUTDOWN.STOPPED_RC:
             unit.rounds = 0
         log(f"  ⇢ {ws.id} 停止中：这一轮不算产物好坏")
@@ -632,14 +703,12 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
         return _res(ws, WorkstreamState.PENDING.value, t0,
                     note="停止中：这一轮未起会话或会话被打断",
                     unit=unit, stopped=True)
-
     if res.blocked:
         log(f"  ⊘ {ws.id} 执行者报告 BLOCKED：{res.reason[:160]}")
         store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
                                 evidence=res.reason[:300])
         return _res(ws, WorkstreamState.BLOCKED.value, t0,
                     note=f"BLOCKED：{res.reason[:200]}", unit=unit)
-
     if WS.is_upstream_failure(res.rc, res.out):
         ex = _upstream_excerpt(res.out)
         log(f"  ! {ws.id} 上游不可用，本轮不计失败：{ex}")
@@ -649,29 +718,10 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                     note=f"执行者这次没跑成（上游不可用）：{ex[:120]}", unit=unit,
                     infra=True)
 
-    # ③ 控制面验证
-    ok, detail = WS.verify(ws.to_dict(), wt,
-                           timeout=WS.topic_verify_timeout(store, topic))
-    unit.verify_ok, unit.verify_detail = ok, detail
-    log(f"  {'✓' if ok else '✗'} {ws.id} 验证：{detail[:200]}")
-
-    # ③b 变异验收（falsify）：验证通过后把产物弄坏重跑同一套命令——
-    # 弄坏了还能过 = 判据偏弱。弱验收进审查材料（检查者裁决加强验收）
-    # + 账本事件（基线可数）。纯本地 shell，无模型调用。
-    if ok:
-        weak, fwhy = _falsify_probe(
-            ws.to_dict(), wt,
-            timeout=WS.topic_verify_timeout(store, topic))
-        if weak:
-            unit.verify_weak = fwhy
-            store.append_event(topic, {"event": "verify.weak", "id": ws.id,
-                                       "why": fwhy[:200]})
-            log(f"  ⚠ {ws.id} weak_verify：{fwhy[:160]}")
-
-    # 验证不过 → 先进返工循环，不浪费审查
+    ok, detail = _verify_and_probe(topic, ws, unit, wt, store, log)
     guard = 0
-    noop = 0            # 连续空转轮数（见循环内的空转止损）
-    switch_model = ""   # 空转后换上的备选家族模型（""=不指定）
+    noop = 0
+    switch_model = ""
     while not ok and guard < 3:
         guard += 1
         fb = f"验证命令没有通过，必须让它通过：\n{detail}"
@@ -689,9 +739,6 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                         note=f"API/资源饱和，暂缓返工：{r.reason[:160]}",
                         unit=unit, infra=True)
         if r.stopped:
-            # **这就是 2026-11-04 08:57:59 漏掉的那一格**：SIGTERM 打死了在跑的
-            # 会话（rc=-15），验证自然不过，于是走进这个返工环，又在同一秒里
-            # 起了下一条会话——主进程越过 TimeoutStopUSec，被 systemd SIGKILL。
             if r.rc == SHUTDOWN.STOPPED_RC:
                 unit.rounds -= 1
             log(f"  ⇢ {ws.id} 停止中：返工不再起会话")
@@ -707,8 +754,6 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                         note=f"验证不过且执行者 BLOCKED：{r.reason[:160]}",
                         unit=unit)
         if WS.is_upstream_failure(r.rc, r.out):
-            # 返工途中上游挂了。继续重验会把一次网络故障记成
-            # "验证连续 3 轮不过 → stalled"，而事实是执行者没答话。
             ex = _upstream_excerpt(r.out)
             log(f"  ! {ws.id} 返工途中上游不可用，不再重验：{ex}")
             store.update_workstream(topic, ws.id,
@@ -716,80 +761,13 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
             return _res(ws, WorkstreamState.PENDING.value, t0,
                         note=f"返工第 {guard} 次没跑成（上游不可用）：{ex[:120]}",
                         unit=unit, infra=True)
-        # ── 空转止损（2026-11-12）：两类实证形态都算空转——
-        #   ① rc=0、秒回、几乎没输出（同一模型 6.7s/584 字连答三遍空话）；
-        #   ② 长会话零产出（448.7s/4 字）——执行者的产出是**文件**不是
-        #     stdout，返工轮 worktree 零变更 = 零进度，说再多也是空话。
-        # 第 1 次空转就换家族（policy 排除当前），连续 2 次快速止损，
-        # 不再烧满 guard 预算。
-        _noop = (float(getattr(r, "elapsed", 0) or 0) < 25
-                 and len((r.out or "").strip()) < 600)
-        try:
-            if not WS.changed_files(unit.worktree):
-                _noop = True
-        except Exception:  # noqa: BLE001  # noqa: swallow（变更读不出=按旧判据）
-            pass
-        if _noop:
-            noop += 1
-            if noop == 1:
-                # 空转模型记一次软失败（2026-11-13）：noop 是 rc=0，供给
-                # 学习原本不知道它刚产了垃圾——止损退回待办后重派还会选它，
-                # 就是"退回待办 → 重派同一个人 → 再空转"的环（41 次「无备选
-                # 家族」止损多是这种）。cool=600 精确冷却：足够让下次派工
-                # 换人，不至于把模型冻死；fails+1 让 ok_rate 学习也看到它。
-                try:
-                    from agent_stack.gateways.model import policy as _PNOOP
-                    _PNOOP.fail(unit.last_model or "", "gateway",
-                                reason="noop 空转止损 cool=600")
-                except Exception:  # noqa: BLE001  # noqa: swallow（供给状态写不进=退回待办照旧）
-                    pass
-                _alts = None  # None = 查询本身失败（闸坏了别乱下结论）
-                try:
-                    from agent_stack.gateways.model import policy
-                    from agent_stack.agents.session import ROLE_KIND
-                    from agent_stack.ops.checker import model_family
-                    _c = policy.available(
-                        exclude_family=model_family(unit.last_model or ""),
-                        provider="gateway",
-                        kind=ROLE_KIND.get(str(ws.agent or ""), ""))
-                    _alts = [str(x.get("model") or "") for x in (_c or [])
-                             if x.get("model")]
-                except Exception:  # noqa: BLE001  # noqa: swallow（选不出备选就原模型再试）
-                    _alts = None
-                switch_model = _alts[0] if _alts else ""
-                if _alts is not None and not _alts:
-                    # 池子里真没有别的家族：同一模型刚证明它此刻产不出东西，
-                    # 再喂剩余轮数也是空话（实测 p4「无备选，原模型」又烧
-                    # 一轮）——立即止损，退回待办走 infra 冷却。
-                    log(f"  ⊘ {ws.id} 返工轮空转"
-                        f"（{float(getattr(r, 'elapsed', 0) or 0):.0f}s/"
-                        f"{len((r.out or '').strip())}字）且无备选家族，"
-                        "立即止损退回待办")
-                    store.update_workstream(
-                        topic, ws.id, state=WorkstreamState.PENDING.value,
-                        evidence=f"返工空转且无备选家族（快速止损）：{detail[:200]}")
-                    return _res(ws, WorkstreamState.PENDING.value, t0,
-                                note="返工空转且无备选家族（快速止损）",
-                                unit=unit, infra=True)
-                log(f"  ↻ {ws.id} 返工轮空转"
-                    f"（{float(getattr(r, 'elapsed', 0) or 0):.0f}s/"
-                    f"{len((r.out or '').strip())}字），下一轮换 "
-                    f"{switch_model or '（无备选，原模型）'}")
-            elif noop >= 2:
-                log(f"  ⊘ {ws.id} 连续 {noop} 轮返工空转，快速止损判 stalled")
-                store.update_workstream(
-                    topic, ws.id, state=WorkstreamState.STALLED.value,
-                    evidence=f"连续 {noop} 轮返工空转（快速止损）：{detail[:240]}")
-                return _res(ws, WorkstreamState.STALLED.value, t0,
-                            note=f"连续 {noop} 轮返工空转（快速止损）：{detail[:160]}",
-                            unit=unit)
-        else:
-            noop = 0
+        noop, switch_model, early = _handle_noop_round(
+            topic, ws, unit, r, detail, noop, switch_model, store, t0, log)
+        if early is not None:
+            return early
         ok, detail = WS.verify(ws.to_dict(), wt,
                                timeout=WS.topic_verify_timeout(store, topic))
         if "||VERIFY_ENV" in detail:
-            # 验证命令本身不可执行（rc=127 归一后仍缺命令）——环境问题，
-            # 照上游不可用同路：不判 stalled、不烧轮数，退回待办等修。
             ex = detail.split("||VERIFY_ENV")[0]
             log(f"  ! {ws.id} 验证命令不可执行（环境问题），不记产物：{ex[:120]}")
             store.update_workstream(topic, ws.id,
@@ -799,19 +777,15 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                         unit=unit, infra=True)
         unit.verify_ok, unit.verify_detail = ok, detail
         log(f"  {'✓' if ok else '✗'} {ws.id} 重验：{detail[:160]}")
-
     if not ok:
         log(f"  ⊘ {ws.id} 验证连续 {guard} 轮不过，判 stalled")
-        store.update_workstream(topic, ws.id, state=WorkstreamState.STALLED.value,
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.STALLED.value,
                                 evidence=detail[:300])
         return _res(ws, WorkstreamState.STALLED.value, t0,
                     note=f"验证连续 {guard} 轮不过：{detail[:160]}", unit=unit)
 
-    # ④ 审查循环
     if str(getattr(ws, "flow", "") or "") == "direct":
-        # 直传流转（2026-11-14 用户口径）：紧耦合工作包验证通过即交接给
-        # 下游——本部分**跳过 execute 审查环**，审查合并到下游（下游 checker
-        # 材料+终审整体兜底，审查不消失只延期）。省一次跨家族审查调用。
         store.update_workstream(
             topic, ws.id, state=WorkstreamState.SUCCEEDED.value,
             rounds=sum(int(v) for v in (unit.rounds or {}).values()), evidence=f"直传流转：验证通过（{detail[:160]}）",
@@ -829,16 +803,11 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
 
     if not loop.passed:
         if loop.stopped:
-            # 同 INFRA 的处置（不判产物好坏、留在待办），但**不计入上游故障**：
-            # 一次计划内的重启不是网关出了问题。
             store.update_workstream(topic, ws.id,
                                     state=WorkstreamState.PENDING.value)
             return _res(ws, WorkstreamState.PENDING.value, t0,
                         note="停止中：审查未跑完", unit=unit, stopped=True)
         if loop.infra:
-            # 检查者没答话 ≠ 产物不合格。判 BLOCKED 会把它永久逐出重试队列
-            # （`done` 包含 blocked），而 `last_defects` 会写进一批**不存在的**
-            # 缺陷——下一轮规划和交接材料读到的就是幻觉。
             store.update_workstream(topic, ws.id,
                                     state=WorkstreamState.PENDING.value)
             return _res(ws, WorkstreamState.PENDING.value, t0,
@@ -852,7 +821,6 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                                 last_defects=[d.render() for d in loop.verdict.issues][:6])
         return _res(ws, state, t0, note=loop.explain(), unit=unit)
 
-    # ⑤ 提交 + 合并（唯一不可逆的一步，放在最后）
     task = ws.to_dict()
     cok, cwhy = WS.commit_worktree(wt, task)
     if not cok:
@@ -862,7 +830,6 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
         return _res(ws, WorkstreamState.BLOCKED.value, t0,
                     note=f"提交失败：{cwhy}", unit=unit)
     unit.committed = True
-
     mok, mwhy = WS.merge(topic, task, workspace)
     if not mok:
         log(f"  ✗ {ws.id} 合并失败：{mwhy}")
@@ -870,12 +837,10 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                                 evidence=mwhy[:300])
         return _res(ws, WorkstreamState.BLOCKED.value, t0,
                     note=f"合并失败：{mwhy}", unit=unit)
-
     store.update_workstream(topic, ws.id, state=WorkstreamState.SUCCEEDED.value,
                             rounds=sum(int(v) for v in (unit.rounds or {}).values()), evidence="验证+审查通过",
                             worktree=str(wt), model=unit.last_model)
     if approval_item:
-        # 审批包从"已批准"推进到"已执行"——只在这里、且只在证据验证通过后。
         try:
             from agent_stack.store.outbox import Outbox
             Outbox(store).mark_executed(
@@ -887,12 +852,8 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
     store.append_event(topic, {"event": "workstream.succeeded", "id": ws.id,
                                "rounds": unit.rounds})
     log(f"  ✓ {ws.id} 完成（{unit.rounds} 轮，{round(time.time() - t0, 1)}s）")
-    # 走同一个 `_res`：成功路径以前自己拼了一份 WorkstreamResult，
-    # 而失败路径拼另一份——只有前者填了 `rounds`，这就是"失败结论永远
-    # 写 rounds=0"的来源。一份装配函数，两个字段就不可能各写各的。
     return _res(ws, WorkstreamState.SUCCEEDED.value, t0,
                 note="验证+审查通过", unit=unit)
-
 
 def _res(ws: Workstream, state: str, t0: float, *, note: str,
          unit: WorkUnit | None = None,

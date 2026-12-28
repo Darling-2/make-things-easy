@@ -4800,28 +4800,7 @@ def _credential_desc(credential: dict | None) -> str:
     return f"{label}（来源 {credential.get('source')}）"
 
 
-def render_text(snap: dict) -> str:
-    compat = schema_compatibility(snap)
-    if compat["status"] == "current":
-        schema_desc = f"schema v{compat['schema_version']}"
-    elif compat["status"] == "legacy_unversioned":
-        schema_desc = "schema 未版本化（遗留形状）"
-    elif compat["status"] == "newer":
-        schema_desc = (f"schema v{compat['schema_version']} "
-                       "高于本模块支持版本")
-    else:
-        schema_desc = "schema 非法"
-    lines = [f"swarm doctor: {snap['level']}（{schema_desc}）"]
-    lines.append("开关:")
-    for s in snap["switches"]:
-        lines.append(f"  {s['name']}: {s['effective']}"
-                     f"（默认 {s['default']}）"
-                     + (f" — {s['note']}" if s["note"] else ""))
-    lines.append("配置:")
-    for c in snap["configs"]:
-        state = f"{c['count']} 条" if c["exists"] and c["level"] == "ok" \
-            else "校验失败" if c["exists"] else "不存在"
-        lines.append(f"  {c['name']}: {state}（{c['path']}）")
+def _render_dependencies(snap: dict, lines: list[str]) -> None:
     lines.append("可选依赖:")
     for d in snap["dependencies"]:
         line = (f"  {d['name']}: "
@@ -4860,10 +4839,9 @@ def render_text(snap: dict) -> str:
                      f"、版本 {hver.get('detected_version') or '未知'}"
                      f"、状态 {hver.get('status') or '未知'}）")
         lines.append(line)
-    led = snap["ledger"]
-    lines.append(f"账本隔离: 坏 topic {led['corrupt_topics']}、"
-                 f"坏 unit {led['corrupt_units']}"
-                 + ("（partial 扫描）" if led.get("partial") else ""))
+
+
+def _render_a2a(snap: dict, lines: list[str]) -> None:
     a2a = snap.get("a2a") or {}
     if a2a:
         lines.append("A2A/OAuth:")
@@ -4893,6 +4871,9 @@ def render_text(snap: dict) -> str:
             f"task {push['distinct_tasks']}"
             + ("（窗口截断）" if push.get("truncated") else "")
             + f"，hints {'开' if a2a['push_hints_enabled'] else '关'}")
+
+
+def _render_triggers(snap: dict, lines: list[str]) -> None:
     triggers = snap.get("triggers") or {}
     if triggers:
         lines.append("触发源:")
@@ -4958,6 +4939,9 @@ def render_text(snap: dict) -> str:
                 + f"）、坏行 {tledger['bad_rows']}"
                 + ("（窗口截断）" if tledger.get("truncated")
                    else ""))
+
+
+def _render_ledgers(snap: dict, lines: list[str]) -> None:
     ledgers = snap.get("ledgers") or {}
     if ledgers:
         th = ledgers["thresholds"]
@@ -5058,6 +5042,9 @@ def render_text(snap: dict) -> str:
                          f"手工 {rot.get('manual_archive_count')}）")
             lines.append(f"  {r['label']}: {size}、{state}、{arch}"
                          f"（{r['path']}）")
+
+
+def _render_session_items(snap: dict, lines: list[str]) -> None:
     session = snap.get("session_items") or {}
     if session:
         caps = session.get("default_caps") or {}
@@ -5109,6 +5096,9 @@ def render_text(snap: dict) -> str:
                 f"journal {session['journal_mode']}、空闲页 "
                 f"{session['freelist_bytes']} 字节，{cap_desc}"
                 f"（{session['path']}）")
+
+
+def _render_gateway(snap: dict, lines: list[str]) -> None:
     gateway = snap.get("model_gateway") or {}
     if gateway:
         registry = gateway.get("registry") or {}
@@ -5181,6 +5171,9 @@ def render_text(snap: dict) -> str:
         if info_count:
             lines.append(f"  gateway 面 info 提示 {info_count} 条"
                          "（只记行内，不进 warnings）")
+
+
+def _render_performance(snap: dict, lines: list[str]) -> None:
     perf = snap.get("performance") or {}
     if perf:
         lines.append(
@@ -5197,6 +5190,41 @@ def render_text(snap: dict) -> str:
         if perf.get("threshold_error"):
             lines.append(f"  阈值配置错误：{perf['threshold_error']}，"
                          "已回默认")
+
+
+def render_text(snap: dict) -> str:
+    compat = schema_compatibility(snap)
+    if compat["status"] == "current":
+        schema_desc = f"schema v{compat['schema_version']}"
+    elif compat["status"] == "legacy_unversioned":
+        schema_desc = "schema 未版本化（遗留形状）"
+    elif compat["status"] == "newer":
+        schema_desc = (f"schema v{compat['schema_version']} "
+                       "高于本模块支持版本")
+    else:
+        schema_desc = "schema 非法"
+    lines = [f"swarm doctor: {snap['level']}（{schema_desc}）"]
+    lines.append("开关:")
+    for s in snap["switches"]:
+        lines.append(f"  {s['name']}: {s['effective']}"
+                     f"（默认 {s['default']}）"
+                     + (f" — {s['note']}" if s["note"] else ""))
+    lines.append("配置:")
+    for c in snap["configs"]:
+        state = f"{c['count']} 条" if c["exists"] and c["level"] == "ok" \
+            else "校验失败" if c["exists"] else "不存在"
+        lines.append(f"  {c['name']}: {state}（{c['path']}）")
+    _render_dependencies(snap, lines)
+    led = snap["ledger"]
+    lines.append(f"账本隔离: 坏 topic {led['corrupt_topics']}、"
+                 f"坏 unit {led['corrupt_units']}"
+                 + ("（partial 扫描）" if led.get("partial") else ""))
+    _render_a2a(snap, lines)
+    _render_triggers(snap, lines)
+    _render_ledgers(snap, lines)
+    _render_session_items(snap, lines)
+    _render_gateway(snap, lines)
+    _render_performance(snap, lines)
     if snap["warnings"]:
         lines.append("警告:")
         for w in snap["warnings"]:

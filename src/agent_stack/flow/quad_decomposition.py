@@ -146,49 +146,9 @@ def _unique_nonempty(rows: list[dict], key: str, label: str) -> tuple[list[str],
     return values, problems
 
 
-def tree_problems(decision: dict, *, parent_goal: str = "",
-                  existing_unit_ids: set[str] | None = None,
-                  allowed_unit_ids: set[str] | None = None,
-                  warnings: list[str] | None = None) -> list[str]:
-    """C4 细分决策的确定性契约。返回问题列表；空列表 = 结构上可落地。
-
-    只检查“声明是否完整、互相引用是否成立”；某个子目标是否真的必要、
-    aspect 是否覆盖充分，交给 C4 Checker 判断。
-    字段长度 / JSON 体积等“官僚上限”降级为 warnings（仅记录，不打回）。
-
-    `existing_unit_ids`：本 Topic 已有的 Unit ID，用来拦子单元重名。
-    `allowed_unit_ids`：跨父级依赖允许引用的 Unit ID（不含祖先/失败/退役）。
-    传 None 表示没有上下文可查（纯单测），只检查同一批子节点之间的依赖。
-    """
-    if not tree_schema_active(decision):
-        return []
-    bad: list[str] = []
-    soft: list[str] = warnings if warnings is not None else []
-
-    def warn(message: str) -> None:
-        soft.append(message)
-
-    reason = _text(decision.get("reason"))
-    if not reason:
-        bad.append("C4 决策缺 reason：必须说明为什么拆 / 转执行 / 收尾")
-    elif len(reason) > MAX_REASON:
-        warn(f"C4 reason 超过 {MAX_REASON} 字符（建议收敛，不阻塞）")
-    size = len(json.dumps(decision, ensure_ascii=False, sort_keys=True))
-    if size > MAX_TREE_JSON:
-        warn(f"C4 决策 JSON 超过 {MAX_TREE_JSON} 字符（当前 {size}）；建议长材料放文件")
-    if not _flag(decision.get("subdivide")):
-        return bad
-
-    children = decision.get("children")
-    if not isinstance(children, list):
-        return bad + ["C4 细分决策的 children 必须是数组"]
-    if len(children) < 2:
-        bad.append("细分至少需要 2 个可独立交付的子目标；拒绝线性拆链")
-    if len(children) > MAX_CHILDREN:
-        bad.append(f"一次细分最多 {MAX_CHILDREN} 个子单元；更多目标请拆成两层")
-    existing = set(existing_unit_ids or ())
-    allowed = set(allowed_unit_ids or ())
-
+def _check_child_entries(children: list, parent_goal: str, existing: set[str],
+                         bad: list[str], warn) -> dict:
+    """校验子单元自身字段并收集依赖/引用图输入。"""
     names, name_problems = _unique_nonempty(children, "name", "子单元")
     bad.extend(name_problems)
     goals: list[str] = []
@@ -237,7 +197,7 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
             warn(f"{label} 的 acceptance 超过 {MAX_ACCEPTANCE} 字符（建议收敛，不阻塞）")
         raw_deps = child.get("depends_on")
         if raw_deps is None:
-            deps = []
+            deps: list[str] = []
         elif not isinstance(raw_deps, list):
             bad.append(f"{label} 的 depends_on 必须是数组")
             deps = []
@@ -270,10 +230,19 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
                 bad.append(f"{label} 与 {deliverables[key]} 的 deliverable 相同：拆分重叠")
             else:
                 deliverables[key] = label
+    return {
+        "names": names,
+        "child_kinds": child_kinds,
+        "deps_by_child": deps_by_child,
+        "own_refs": own_refs,
+        "sibling_refs": sibling_refs,
+    }
 
-    # 依赖引用：只能指向同一批子节点（name/unit_id）或上下文允许的已有 Unit。
-    # 未知 ID、自依赖、依赖祖先/失败/退役都必须在规划期拦下，不能等到
-    # create_children 才硬失败。
+
+def _check_child_dependencies(deps_by_child: dict, own_refs: dict,
+                              sibling_refs: set[str], allowed_unit_ids,
+                              allowed: set[str], bad: list[str]) -> None:
+    """依赖引用只能指向同批兄弟或上下文允许的已有 Unit。"""
     for label, deps in deps_by_child.items():
         for dep in deps:
             if dep in (own_refs.get(label) or {label}):
@@ -282,13 +251,16 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
                   and dep not in sibling_refs and dep not in allowed):
                 bad.append(f"{label} 的依赖不存在或不可引用：{dep}")
 
-    # 兄弟接口契约区（v1）与跨深度早发布承诺（可选）。
-    known_refs = set(sibling_refs) | {label for label in deps_by_child}
+
+def _check_exports(children: list, known_refs: set[str],
+                   bad: list[str]) -> dict[str, str]:
+    """校验兄弟接口 exports / consume_exports 声明，返回 export key→owner。"""
     export_keys: dict[str, str] = {}
     for i, child in enumerate(children, 1):
         if not isinstance(child, dict):
             continue
         label = _text(child.get("name")) or f"第 {i} 个子单元"
+        own = {_text(child.get("name")), _text(child.get("unit_id"))}
         exports = child.get("exports")
         if exports is not None:
             if not isinstance(exports, list):
@@ -320,34 +292,39 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
                         bad.append(f"{label} 的 consume_exports 第 {j} 项缺 key")
                     if not src or src not in known_refs:
                         bad.append(f"{label} 的 consume_exports 第 {j} 项 from 不存在：{src!r}")
-                    elif src in (own_refs.get(label) or {label}):
+                    elif src in own:
                         bad.append(f"{label} 不允许消费自己的导出：{key}")
-    raw_contracts = decision.get("contracts")
-    if raw_contracts is not None:
-        if not isinstance(raw_contracts, list):
-            bad.append("C4 决策的 contracts 必须是数组")
-        else:
-            seen_contracts: set[tuple] = set()
-            for i, item in enumerate(raw_contracts, 1):
-                if not isinstance(item, dict):
-                    bad.append(f"contracts 第 {i} 项必须是对象")
-                    continue
-                provider = _text(item.get("provider_id"))
-                consumer = _text(item.get("consumer_id"))
-                iface = _text(item.get("interface_name"))
-                if not provider or provider not in known_refs:
-                    bad.append(f"contracts 第 {i} 项 provider_id 不存在：{provider!r}")
-                if not consumer or consumer not in known_refs:
-                    bad.append(f"contracts 第 {i} 项 consumer_id 不存在：{consumer!r}")
-                if not iface:
-                    bad.append(f"contracts 第 {i} 项缺 interface_name")
-                triple = (provider, consumer, iface)
-                if triple in seen_contracts:
-                    bad.append(f"contracts 第 {i} 项重复：{provider}->{consumer}:{iface}")
-                seen_contracts.add(triple)
+    return export_keys
 
-    # 兄弟依赖环：A 等 B、B 等 A。create_children 会做全图环检测，
-    # 但规划期发现可以带反馈重拆，而不是硬失败。
+
+def _check_contracts(raw_contracts, known_refs: set[str], bad: list[str]) -> None:
+    if raw_contracts is None:
+        return
+    if not isinstance(raw_contracts, list):
+        bad.append("C4 决策的 contracts 必须是数组")
+        return
+    seen_contracts: set[tuple] = set()
+    for i, item in enumerate(raw_contracts, 1):
+        if not isinstance(item, dict):
+            bad.append(f"contracts 第 {i} 项必须是对象")
+            continue
+        provider = _text(item.get("provider_id"))
+        consumer = _text(item.get("consumer_id"))
+        iface = _text(item.get("interface_name"))
+        if not provider or provider not in known_refs:
+            bad.append(f"contracts 第 {i} 项 provider_id 不存在：{provider!r}")
+        if not consumer or consumer not in known_refs:
+            bad.append(f"contracts 第 {i} 项 consumer_id 不存在：{consumer!r}")
+        if not iface:
+            bad.append(f"contracts 第 {i} 项缺 interface_name")
+        triple = (provider, consumer, iface)
+        if triple in seen_contracts:
+            bad.append(f"contracts 第 {i} 项重复：{provider}->{consumer}:{iface}")
+        seen_contracts.add(triple)
+
+
+def _check_dependency_cycles(children: list, deps_by_child: dict,
+                             bad: list[str]) -> None:
     ref_to_child: dict[str, str] = {}
     for child in children:
         if not isinstance(child, dict):
@@ -379,16 +356,9 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
     for node in graph:
         _visit(node)
 
-    aspects = decision.get("aspects")
-    if not isinstance(aspects, list) or not aspects:
-        # aspects 是覆盖提示不是仪式闸：缺失只 warn；但构建类树下面仍会因
-        # 缺 context / verification 责任面硬拒（真闸门不随仪式一起拆）。
-        warn("C4 细分未给出 aspects 覆盖矩阵（现状/环境/工具/参考/实现/验证…；"
-             "软提示，覆盖充分性交 Checker）")
-        aspects = []
-    if len(aspects) > MAX_ASPECTS:
-        bad.append(f"aspects 最多 {MAX_ASPECTS} 项；覆盖矩阵要收敛，不是清单越长越好")
 
+def _check_aspects(aspects: list, names: list[str], bad: list[str], warn) -> tuple[set[str], list]:
+    """校验 aspects 覆盖矩阵（大部分只 warn，缺 question 等硬拒）。"""
     aspect_ids: set[str] = set()
     aspect_kinds: set[str] = set()
     owned: set[str] = set()
@@ -441,18 +411,79 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
         else:  # not_applicable
             if len(evidence) < _MIN_REASON:
                 warn(f"{label} 标为 not_applicable 但没写理由（软提示，不阻塞）")
-
     if names and aspects:
         orphans = [name for name in names if name not in owned]
         if orphans:
             warn(f"没有 aspect 认领的子单元：{orphans}（软提示，覆盖交 Checker）")
+    verify = [a for a in aspects if isinstance(a, dict)
+              and _text(a.get("kind")).lower() == "verification"]
+    return aspect_kinds, verify
 
-    if child_kinds & BUILD_CHILD_KINDS:
+
+def tree_problems(decision: dict, *, parent_goal: str = "",
+                  existing_unit_ids: set[str] | None = None,
+                  allowed_unit_ids: set[str] | None = None,
+                  warnings: list[str] | None = None) -> list[str]:
+    """C4 细分决策的确定性契约。返回问题列表；空列表 = 结构上可落地。
+
+    只检查“声明是否完整、互相引用是否成立”；某个子目标是否真的必要、
+    aspect 是否覆盖充分，交给 C4 Checker 判断。
+    字段长度 / JSON 体积等“官僚上限”降级为 warnings（仅记录，不打回）。
+
+    `existing_unit_ids`：本 Topic 已有的 Unit ID，用来拦子单元重名。
+    `allowed_unit_ids`：跨父级依赖允许引用的 Unit ID（不含祖先/失败/退役）。
+    传 None 表示没有上下文可查（纯单测），只检查同一批子节点之间的依赖。
+    """
+    if not tree_schema_active(decision):
+        return []
+    bad: list[str] = []
+    soft: list[str] = warnings if warnings is not None else []
+
+    def warn(message: str) -> None:
+        soft.append(message)
+
+    reason = _text(decision.get("reason"))
+    if not reason:
+        bad.append("C4 决策缺 reason：必须说明为什么拆 / 转执行 / 收尾")
+    elif len(reason) > MAX_REASON:
+        warn(f"C4 reason 超过 {MAX_REASON} 字符（建议收敛，不阻塞）")
+    size = len(json.dumps(decision, ensure_ascii=False, sort_keys=True))
+    if size > MAX_TREE_JSON:
+        warn(f"C4 决策 JSON 超过 {MAX_TREE_JSON} 字符（当前 {size}）；建议长材料放文件")
+    if not _flag(decision.get("subdivide")):
+        return bad
+
+    children = decision.get("children")
+    if not isinstance(children, list):
+        return bad + ["C4 细分决策的 children 必须是数组"]
+    if len(children) < 2:
+        bad.append("细分至少需要 2 个可独立交付的子目标；拒绝线性拆链")
+    if len(children) > MAX_CHILDREN:
+        bad.append(f"一次细分最多 {MAX_CHILDREN} 个子单元；更多目标请拆成两层")
+    existing = set(existing_unit_ids or ())
+    allowed = set(allowed_unit_ids or ())
+    parsed = _check_child_entries(children, parent_goal, existing, bad, warn)
+    deps_by_child = parsed["deps_by_child"]
+    _check_child_dependencies(deps_by_child, parsed["own_refs"],
+                              parsed["sibling_refs"], allowed_unit_ids,
+                              allowed, bad)
+    known_refs = set(parsed["sibling_refs"]) | set(deps_by_child)
+    _check_exports(children, known_refs, bad)
+    _check_contracts(decision.get("contracts"), known_refs, bad)
+    _check_dependency_cycles(children, deps_by_child, bad)
+
+    aspects = decision.get("aspects")
+    if not isinstance(aspects, list) or not aspects:
+        warn("C4 细分未给出 aspects 覆盖矩阵（现状/环境/工具/参考/实现/验证…；"
+             "软提示，覆盖充分性交 Checker）")
+        aspects = []
+    if len(aspects) > MAX_ASPECTS:
+        bad.append(f"aspects 最多 {MAX_ASPECTS} 项；覆盖矩阵要收敛，不是清单越长越好")
+    aspect_kinds, verify = _check_aspects(aspects, parsed["names"], bad, warn)
+    if parsed["child_kinds"] & BUILD_CHILD_KINDS:
         if not aspect_kinds & CONTEXT_ASPECTS:
             bad.append("要构建的树必须交代现状/环境/工具/参考项目之一"
                        "（aspects 缺 context 面）")
-        verify = [a for a in aspects if isinstance(a, dict)
-                  and _text(a.get("kind")).lower() == "verification"]
         if not verify:
             bad.append("要构建的树必须交代 verification：由子单元、父级集成"
                        "还是已有证据负责")
@@ -460,7 +491,6 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
             bad.append("构建类树的 verification 不能标 not_applicable："
                        "至少要有验收责任方")
     return bad
-
 
 def _independence_pairs(tasks: list[dict]) -> list[tuple[str, str]]:
     """同一阶段内写集不相交、互不依赖的 task 对。"""

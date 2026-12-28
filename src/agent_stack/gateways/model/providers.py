@@ -460,11 +460,10 @@ def family(model: str, provider: str = "") -> str:
     m = str(model or "").strip()
     if not m:
         return ""
-    # 延迟导入：policy 读的是 config，不反过来依赖本模块的注册表，
-    # 但放在函数内可以保证 import 顺序怎么变都不会成环。
+    # 直接读低层排序表模块：不经过 policy，避免 providers ↔ policy 导入环。
     try:
-        from . import policy as _policy
-        rows = _policy.entries()
+        from . import rank_table as _rank_table
+        rows = _rank_table.entries()
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到表就往下走）
         rows = []
     for e in rows:

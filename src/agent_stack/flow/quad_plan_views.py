@@ -146,3 +146,9 @@ def _evidence_entries(ctx: QuadContext, u: QuadUnit,
     except Exception:  # noqa: swallow（证据账本读失败不阻断规划/拆分闸）
         pass
     return EL.dedupe(entries)
+
+
+def _producer_families(models: list[str]) -> str:
+    from agent_stack.ops.checker import model_family
+    return ",".join(sorted({family for model in models
+                            if (family := model_family(str(model or "")))}))

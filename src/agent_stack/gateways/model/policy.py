@@ -51,6 +51,7 @@ from agent_stack.ports.obslog import redact as _redact
 from ... import config
 from ...core import filecache
 from . import failure as _FAILURE
+from .rank_table import _norm_group, _rank_path, entries
 from . import usage
 
 # 租约 = **心跳式**，不是"最长 20 分钟"。
@@ -442,7 +443,7 @@ def _dead(e: dict, *, external_supply: bool = False) -> bool:
         ep = p.endpoint
         if ep.needs_key and not ep.key:
             return True
-    from . import probe
+    from . import probe_state as probe
     st = ("" if external_supply else
           probe.state_of(str(e.get("model") or ""),
                          str(e.get("provider") or "")))
@@ -489,7 +490,7 @@ def _dead_view():
     条目自身的 `alive/state` 来自排名表，已包含在签名里。
     """
     global _dead_memo, _dead_memo_sig
-    from . import probe, providers
+    from . import probe_state as probe, providers
     # 探活结论有 TTL（`state_of` 过期后按"未知"处理，退回排名表），
     # 所以签名必须带时间桶：否则长跑进程会一直拿 30 分钟前的快照当"现在"。
     ttl = float(probe.DEFAULT_TTL or 0)
@@ -527,15 +528,6 @@ def _dead_view():
 DEFAULT_DIFFICULTY = {"light": 40.0, "normal": 52.0, "heavy": 100.0}
 
 
-def _rank_path() -> Path:
-    """排序表的位置。默认 `config/model-rank.json`。
-
-    `AGENT_STACK_RANK` 可以指到别处——两个真实用途：
-      1. 在 worktree 里跑测试时，读**分支**的表而不是部署仓库的；
-      2. 用一份候选表做灰度，不改线上那份。
-    """
-    p = os.environ.get("AGENT_STACK_RANK")
-    return Path(p) if p else (config.CONFIG / "model-rank.json")
 
 
 def _raw_cfg() -> dict:
@@ -556,108 +548,10 @@ def ceiling_for(difficulty: str) -> float | None:
 
 
 # ── 排序表 ───────────────────────────────────────────────────
-_rank_cache: tuple[float, list[dict]] | None = None
 
 
-def _norm_group(e: dict) -> str:
-    """家族归一的组键：忽略大小写与所有分隔符。
-
-    `group` 的定义是"同一个模型的不同供应商行"，但表里同一个底座模型
-    会被写成多种形式：`gptoss120b` / `gpt oss 120b`、
-    `agenttools` / `agent-tools`、`metaai` / `meta-ai`。它们必须归到
-    同一个键上，否则 `family` 归一就是漏的。
-    """
-    raw = str(e.get("group") or e.get("model") or "")
-    return "".join(ch for ch in raw.lower() if ch.isalnum())
 
 
-def entries() -> list[dict]:
-    """按能力从高到低返回条目。同 group（同模型不同供应商）相邻。
-
-    缓存按 mtime 失效——改 json 后不用重启进程。
-    """
-    global _rank_cache
-    p = _rank_path()
-    try:
-        mtime = p.stat().st_mtime
-    except Exception:  # noqa: BLE001  # noqa: swallow（没有排序表就退回空）
-        return []
-    if _rank_cache and _rank_cache[0] == mtime:
-        return _rank_cache[1]
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001  # noqa: swallow（坏文件当空，别让调用方崩）
-        return []
-    rows = [e for e in (d.get("entries") or []) if e.get("model")]
-
-    # ── 家族别名归一（2026-11-02）──────────────────────────────
-    #
-    # 为什么必须在**读表时**做：跨家族盲审拿 `family` 做排除。表里同一个
-    # 底座模型的不同行把 family 写成了不同形式，排除就等于没排除——
-    # 实测 `gpt-oss-120b` 的 family 是 `gpt-oss`，而 `GPT OSS 120B` 是
-    # `gpt oss 120b`、`openai/gpt-oss-120b` 甚至被 providers 判成 `openai`。
-    # 结果是执行者用 gpt-oss、裁判仍可能是同一个底座，自我偏好直接回来。
-    #
-    # 口径：同一个归一化 group 内取**出现最多**的 family；票数相同取更短的
-    # 写法（`mistral` 胜过 `ministral-14b-latest`），仍并列取字典序。
-    # 这样任何别名组合都会收敛到**同一个字符串**，而不是"各自看着都对、
-    # 互相却不相等"。
-    #
-    # **只改内存返回值，不改文件**：`model-rank.json` 由探测脚本重建，
-    # 手工修一次下次又漂；归一必须跟着代码走。
-    _votes: dict[str, dict[str, int]] = {}
-    for e in rows:
-        fam = str(e.get("family") or "").strip()
-        if not fam:
-            continue
-        v = _votes.setdefault(_norm_group(e), {})
-        v[fam] = v.get(fam, 0) + 1
-    _canon = {k: sorted(v.items(),
-                        key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[0][0]
-              for k, v in _votes.items()}
-    for e in rows:
-        fam = _canon.get(_norm_group(e))
-        if fam:
-            e["family"] = fam
-
-    # 排序契约（2026-10-31 定）：**以 group 为单位，可用性优先，再按分数**。
-    #
-    # 为什么按 group 而不是按条目排：同一个模型的网关版和 AMD 版必须相邻
-    # （先试另一家供应商再降级）。按条目排会让"一个可用一个不可用"的组被
-    # 拆成两段——第一版就是这样，测试立刻抓到了。
-    #
-    # 为什么可用性压过分数：实测 28 个候选里 13 个不可用（502/HTML/超时），
-    # 而它们恰好占着分数榜前几名。只按分数排，每次运行都要先在死模型上
-    # 浪费一次调用才知道它挂了——一晚就是这么烧掉额度的。
-    #
-    # `alive` 是上次探测的快照（probe 脚本写入）。没探测过的按"可用"处理
-    # （乐观），由运行时冷却兜底。
-    buckets: dict[str, list[dict]] = {}
-    order: list[str] = []
-    for e in rows:
-        g = str(e.get("group") or e["model"])
-        if g not in buckets:
-            buckets[g] = []
-            order.append(g)
-        buckets[g].append(e)
-
-    def _alive(x: dict) -> bool:
-        return bool(x.get("alive", True))
-
-    def _group_key(g: str) -> tuple:
-        members = buckets[g]
-        any_alive = any(_alive(m) for m in members)
-        best = max(float(m.get("score") or 0) for m in members)
-        return (0 if any_alive else 1, -best, g)
-
-    grouped: list[dict] = []
-    for g in sorted(order, key=_group_key):
-        # 组内：可用的在前，再按分数
-        grouped.extend(sorted(buckets[g],
-                              key=lambda m: (0 if _alive(m) else 1,
-                                             -float(m.get("score") or 0))))
-    _rank_cache = (mtime, grouped)
-    return grouped
 
 
 # ── 可用性判定 ───────────────────────────────────────────────

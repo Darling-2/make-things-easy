@@ -243,7 +243,8 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
             return 0, "DONE"
 
         def checker(material, **kw):
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = QuadContext(store, name, "root", llm, session, checker,
                           max_check_rounds=2, max_units=10, max_depth=3)
@@ -343,7 +344,8 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
             return 0, "DONE"
 
         ctx = QuadContext(store, name, "root", llm, session,
-                          lambda *a, **kw: {"verdict": "pass", "reasons": []},
+                          lambda *a, **kw: {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9},
                           max_check_rounds=2, max_units=10, max_depth=3)
         result = run_once(name, topics=store, ctx=ctx, max_steps=50)
         self.assertEqual(result["outcome"], "COMPLETED", result)
@@ -408,7 +410,8 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
             return 0, "DONE"
 
         ctx = QuadContext(store, name, "root", llm, session,
-                          lambda *a, **kw: {"verdict": "pass", "reasons": []},
+                          lambda *a, **kw: {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9},
                           max_check_rounds=2, max_units=10, max_depth=3)
         result = run_once(name, topics=store, ctx=ctx, max_steps=50)
         self.assertEqual(result["outcome"], "COMPLETED", result)
@@ -529,7 +532,8 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
             return 0, "DONE"
 
         ctx = QuadContext(store, name, "root", llm, session,
-                          lambda *a, **kw: {"verdict": "pass", "reasons": []},
+                          lambda *a, **kw: {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9},
                           max_check_rounds=2, max_units=10, max_depth=3)
         result = run_once(name, topics=store, ctx=ctx, max_steps=80)
         self.assertEqual(result["outcome"], "COMPLETED", result)

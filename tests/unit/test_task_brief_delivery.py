@@ -271,7 +271,8 @@ class DeliveryStandardTests(unittest.TestCase):
 
         def checker(material, **kw):
             calls.append(material)
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = QR.QuadContext(
             topics=self.store, topic="gate-topic", root_id="root",

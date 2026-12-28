@@ -22,6 +22,8 @@
    "调整一处要改五处"的候选名单，集中放在一起才看得出来。
 4. 前端样式重合：dashboard/*.html 各自定义的 CSS 变量有多少互相重复
    （重合度涨 = 新页面又在抄一套配色，该抽公共样式了）。
+5. 复杂度热点：圈复杂度 ≥40 或 ≥250 行的函数，以及 ≥3000 行的模块
+   （上帝函数/上帝模块的存量清单，给重构排优先级）。
 
 用法
 ----
@@ -223,6 +225,58 @@ def css_overlap(stack: Path) -> list[dict]:
     return out
 
 
+#: 复杂度热点阈值：圈复杂度 ≥40 或函数体 ≥250 行（Top 10 提名，只侦察不拦门）。
+COMPLEXITY_THRESHOLD = 40
+LONG_FUNCTION_LINES = 250
+GOD_FILE_LINES = 3000
+
+
+def complexity_hotspots(stack: Path) -> list[dict]:
+    """上帝函数 / 上帝模块候选：圈复杂度与函数长度双视角。
+
+    与 lint 的 dup-logic 一样只管增长、不替存量判死刑：这里把最值得
+    拆分的 10 个函数与 >3000 行的文件列出来，供每周卫生复核与重构排序，
+    不设硬门禁（存量 224 个 >30 复杂度的函数不可能一天清零）。
+    """
+    rows: list[dict] = []
+    god_files: list[dict] = []
+    for root in DEAD_SCAN_ROOTS:
+        for p in sorted((stack / root).rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            try:
+                src = p.read_text(encoding="utf-8", errors="replace")
+                tree = ast.parse(src)
+            except (OSError, SyntaxError):  # noqa: swallow（读不了/语法错的文件无 AST，lint 独立报）
+                continue
+            rel = str(p.relative_to(stack))
+            lines = len(src.splitlines())
+            if lines >= GOD_FILE_LINES:
+                god_files.append({"file": rel, "lines": lines})
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                comp = 1 + sum(
+                    isinstance(x, (ast.If, ast.For, ast.AsyncFor, ast.While,
+                                   ast.Try, ast.ExceptHandler, ast.With,
+                                   ast.AsyncWith, ast.BoolOp, ast.IfExp,
+                                   ast.comprehension))
+                    for x in ast.walk(node))
+                length = (node.end_lineno or node.lineno) - node.lineno + 1
+                if comp >= COMPLEXITY_THRESHOLD or length >= LONG_FUNCTION_LINES:
+                    rows.append({
+                        "file": rel, "line": node.lineno, "name": node.name,
+                        "complexity": comp, "lines": length,
+                    })
+    rows.sort(key=lambda r: (-r["complexity"], -r["lines"]))
+    god_files.sort(key=lambda r: -r["lines"])
+    return {
+        "over_30": sum(1 for r in rows if r["complexity"] > 30),
+        "top": rows[:10],
+        "god_files": god_files,
+    }
+
+
 def stale_doc_paths(stack: Path) -> list[dict]:
     """docs 引用但仓库不存在的文件（复用 docscheck 的同款检查）。"""
     import docscheck
@@ -251,6 +305,7 @@ def collect() -> dict:
         "small_dups": small_dups(STACK),
         "magic_numbers": magic_numbers(STACK),
         "css_overlap": css_overlap(STACK),
+        "complexity_hotspots": complexity_hotspots(STACK),
         "stale_doc_paths": stale_doc_paths(STACK),
         "stale_docs": stale_source_docs(STACK),
         "orphan_docs": orphan_docs(STACK),
@@ -266,6 +321,8 @@ def _summary(rep: dict) -> str:
             f"小重复组 {len(rep['small_dups'])} / "
             f"魔法数字 {len(rep['magic_numbers'])} / "
             f"样式重合 {len(rep['css_overlap'])} 对 / "
+            f"复杂度热点 {rep['complexity_hotspots']['over_30']} 处 / "
+            f"上帝模块 {len(rep['complexity_hotspots']['god_files'])} 个 / "
             f"文档失效 {len(rep['stale_doc_paths'])} / "
             f"文档过期候选 {len(rep['stale_docs'])} / "
             f"孤儿文档 {len(rep['orphan_docs'])}"

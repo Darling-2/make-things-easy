@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS 版推进器（等价于 Linux 的 systemd --user agent-flow.service）。
+  安装前把 __STACK__ / __PYTHON__ / __HOME__ 换成你的绝对路径，见 launchd/README.md。
+  KeepAlive=true：进程退出由 launchd 拉起；loop.lease 文件锁保证不会双跑。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agent-stack.flow</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__STACK__/scripts/flow.py</string>
+    <string>run</string>
+    <string>--loop</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__STACK__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>AGENT_STACK_ROOT</key>
+    <string>__STACK__</string>
+    <key>PYTHONPATH</key>
+    <string>__STACK__/src</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/life/logs/agent-flow.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/life/logs/agent-flow.err.log</string>
+</dict>
+</plist>

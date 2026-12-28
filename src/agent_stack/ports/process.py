@@ -16,10 +16,13 @@ import errno
 import os
 import shutil
 import signal
+import sys
 
 __all__ = ["alive", "terminate", "identity", "loadavg", "disk_free_mb"]
 
 _WIN_API = None
+_DARWIN_LIBPROC = None
+_DARWIN_LIBPROC_UNAVAILABLE = False
 
 
 def _win_kernel32():
@@ -111,11 +114,77 @@ def _win_identity(pid: int) -> str | None:
         k32.CloseHandle(handle)
 
 
+def _darwin_libproc_identity(pid: int) -> str | None:
+    """macOS 原生指纹：libproc `proc_pidinfo(PROC_PIDTBSDINFO)` 的
+    `pbi_start_tvsec` / `pbi_start_tvusec`（微秒级进程启动时刻）。
+
+    相比外部 `ps` 命令：不启子进程（快、无进程数/沙箱拦截风险）、
+    微秒分辨率消除同秒 pid 复用撞指纹、不受 locale/TZ 影响。
+    受限沙箱或最小镜像里 `ps` 被拦/缺失时，这一条是主通道；
+    读不到返回 None，由 `identity()` 回落到 `_ps_identity()`。
+    """
+    global _DARWIN_LIBPROC, _DARWIN_LIBPROC_UNAVAILABLE
+    if sys.platform != "darwin" or _DARWIN_LIBPROC_UNAVAILABLE:
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        if _DARWIN_LIBPROC is None:
+            lib_name = ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib"
+            lib = ctypes.CDLL(lib_name)
+            lib.proc_pidinfo.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            _DARWIN_LIBPROC = lib
+
+        # sys/proc_info.h::struct proc_bsdinfo（PROC_PIDTBSDINFO = 3）
+        class _ProcBsdInfo(ctypes.Structure):
+            _fields_ = [
+                ("pbi_flags", ctypes.c_uint32),
+                ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32),
+                ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32),
+                ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32),
+                ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32),
+                ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32),
+                ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16),
+                ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32),
+                ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32),
+                ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32),
+                ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64),
+                ("pbi_start_tvusec", ctypes.c_uint64),
+            ]
+
+        info = _ProcBsdInfo()
+        size = ctypes.sizeof(info)
+        n = _DARWIN_LIBPROC.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size)
+        if n != size or info.pbi_pid != pid:
+            return None
+        sec, usec = int(info.pbi_start_tvsec), int(info.pbi_start_tvusec)
+        if not sec and not usec:
+            return None
+        return f"proc-start:{sec}:{usec}"
+    except Exception:  # noqa: BLE001,S110  # noqa: swallow（libproc 缺失或目标进程刚退出时放弃原生通道，交由 ps 回落，不伪造指纹）
+        _DARWIN_LIBPROC_UNAVAILABLE = True
+        return None
+
+
 def _ps_identity(pid: int) -> str | None:
-    """无 /proc 的 POSIX（macOS/BSD）指纹：`ps -o lstart=` 的启动时刻。
-    秒级分辨率——同秒内 pid 复用理论上撞指纹，概率远低于无校验；
-    LC_ALL/TZ 钉死，免得记录与复核时 locale/时区不同把同一进程
-    读成两个指纹（误拒方向安全，但会让合法 terminate 失败）。"""
+    """无 /proc 的 POSIX（BSD / macOS 原生通道不可用时的兜底）指纹：
+    `ps -o lstart=` 的启动时刻。秒级分辨率——同秒内 pid 复用理论上
+    撞指纹；LC_ALL/TZ 钉死，免得记录与复核时 locale/时区不同把同一
+    进程读成两个指纹（误拒方向安全，但会让合法 terminate 失败）。"""
     from . import exec as _PEXEC
     result = _PEXEC.run(["ps", "-o", "lstart=", "-p", str(pid)],
                         timeout=10, env={"LC_ALL": "C", "TZ": "UTC0"})
@@ -130,7 +199,8 @@ def identity(pid: int) -> str | None:
     同时记 identity，terminate 前传回校验，防误杀复用者。
 
     Linux 读 /proc/<pid>/stat 的 starttime（第 22 字段，自开机以来的
-    时钟滴答）；macOS/BSD 无 /proc，走 `ps -o lstart=`；Windows 走
+    时钟滴答）；macOS 先走 libproc 的 proc_pidinfo（微秒级、不启子进程），
+    失败才回落 `ps -o lstart=`；BSD 走 `ps -o lstart=`；Windows 走
     GetProcessTimes 创建时间。读不到 → None（未知，不伪造）；调用方
     拿到 None 时 terminate 的身份校验降级为只看 pid，这一点在
     terminate 文档明示。
@@ -146,8 +216,8 @@ def identity(pid: int) -> str | None:
     try:
         raw = open(f"/proc/{pid}/stat", "rb").read().decode(
             "utf-8", "replace")
-    except OSError:  # noqa: swallow（无 /proc 走 ps；进程已不在 ps 也读不到）
-        return _ps_identity(pid)
+    except OSError:  # noqa: swallow（无 /proc 走 macOS libproc / ps；进程已不在也读不到）
+        return _darwin_libproc_identity(pid) or _ps_identity(pid)
     # comm 字段在括号内且可含空格/括号，从最后一个 ')' 后切分：
     # 其后字段依次是 state(3) ppid(4) ... starttime(22)，下标 19。
     try:

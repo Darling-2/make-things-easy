@@ -72,8 +72,9 @@ class HoldoutPanelBase(unittest.TestCase):
         return QR.QuadContext(
             topics=self.store, topic=name, root_id="root", llm=llm,
             session=lambda *a, **k: (0, ""),
-            checker=checker or (lambda *a, **k: {"verdict": "pass",
-                                                 "reasons": []}),
+            checker=checker or (lambda *a, **k: {
+                "verdict": "pass", "reasons": [],
+                "confidence": 0.9, "evidence_coverage": 0.9}),
             max_check_rounds=3, planner_model="planner-model-x")
 
 
@@ -251,6 +252,210 @@ class GeneratedHoldoutTests(HoldoutPanelBase):
         self.assertEqual(out, {})
 
 
+class HoldoutIntegrityTests(HoldoutPanelBase):
+    """2026-12-28 审计修复：超长命令不静默丢、降级账本一致、错误判据可仲裁删除、
+    holdout 降级在评分卡/结果卡显式披露。"""
+
+    def test_overlong_command_degrades_with_consistent_events(self):
+        name, qs = self.topic()
+        long_cmd = ('python3 -c "' + "x = 1; " * 300 + 'assert x == 1"')
+        self.assertGreater(len(long_cmd), TB._MAX_HOLDOUT_CMD)
+        prompts = []
+
+        def llm(prompt, **kw):
+            prompts.append(kw.get("kind"))
+            return {"holdout_commands": [SECRET_CMD, long_cmd]}
+
+        out = QR._maybe_generate_holdout(self.ctx(name, llm), qs.load("root"))
+        self.assertTrue(out["degraded"])
+        self.assertEqual(out["reason"], "command_too_long")
+        self.assertEqual(out["commands"], [])
+        # 生成层就拦下，不进入复核（不会出现"生成 N 条→提交全丢"）
+        self.assertEqual(prompts, ["verify_holdout"])
+        unit_events = (self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"event": "unit.holdout.degraded"', unit_events)
+        self.assertNotIn('"event": "unit.holdout.generated"', unit_events)
+        self.assertIn('"count": 0', unit_events)
+        # 直接提交也显式降级，不静默丢弃
+        name2, _qs2 = self.topic()
+        direct = TB.commit_generated_holdout(
+            self.store, name2, [SECRET_CMD, long_cmd])
+        self.assertTrue(direct["degraded"])
+        self.assertEqual(direct["reason"], "command_too_long")
+        self.assertEqual(TB.load_holdout(self.store, name2)["commands"], [])
+
+    def test_holdout_arbitration_removes_wrong_command_once(self):
+        name, qs = self.topic()
+        bad_cmd = ('python3 -c "import numkit; '
+                   'assert numkit.clamp(0, -10, -2) == -10"')
+        TB.commit_generated_holdout(
+            self.store, name, [SECRET_CMD, bad_cmd],
+            quality={"status": "strong"})
+        fv = {
+            "ok": False, "evaluated": True,
+            "commands": [
+                {"source": "plan", "command": "test -s a.txt", "ok": True},
+                {"source": "holdout", "command": "", "ok": True},
+                {"source": "holdout", "command": "", "ok": False, "rc": 1},
+            ],
+        }
+        prompts = []
+
+        def llm(prompt, **kw):
+            prompts.append((prompt, kw))
+            self.assertEqual(kw.get("kind"), "holdout_arbitration")
+            return {"verdict": "holdout_wrong", "reject_indexes": [1],
+                    "why": "clamp(0,-10,-2) 应为 -2（任务书规则）"}
+
+        ctx = self.ctx(name, llm)
+        changed = QR._maybe_arbitrate_holdout(ctx, qs.load("root"), fv)
+        self.assertTrue(changed)
+        holdout = TB.load_holdout(self.store, name)
+        self.assertEqual(holdout["commands"], [SECRET_CMD])
+        self.assertFalse(holdout["degraded"])
+        # 仲裁者能看到编号命令原文与失败序号；不是 executor 可见面
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("numkit", prompts[0][0])
+        self.assertIn("【复验失败的命令序号】[1]", prompts[0][0])
+        unit_events = (self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"event": "unit.holdout.arbitrated"', unit_events)
+        self.assertIn('"removed": 1', unit_events)
+        # 修正后重跑的复验不再失败 → 不再仲裁、不烧调用
+        clean_fv = {"ok": True, "evaluated": True, "commands": [
+            {"source": "plan", "command": "test -s a.txt", "ok": True},
+            {"source": "holdout", "command": "", "ok": True}]}
+        again = QR._maybe_arbitrate_holdout(
+            self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("无 holdout 失败不应仲裁"))),
+            qs.load("root"), clean_fv)
+        self.assertFalse(again)
+
+    def test_holdout_index_survives_plan_dedupe_for_arbitration(self):
+        from agent_stack.flow import final_verify as FV
+        name, qs = self.topic()
+        node = self.store.dir(name) / "nodes" / "root"
+        node.mkdir(parents=True, exist_ok=True)
+        plan = {"schema": "micro_plan_v2", "tasks": [{
+            "id": "t1", "kind": "executor", "goal": "实现并自测",
+            "deliverable": "done.txt", "write_set": ["done.txt"],
+            "verify_commands": ["python3 -m unittest -v",
+                                "test -s done.txt"],
+            "rubric": []}]}
+        (node / "phase1_plan.json").write_text(
+            json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        bad_cmd = ('python3 -c "import numkit; '
+                   'assert numkit.clamp(0, -10, -2) == -10"')
+        cmds = ["python3 -m unittest -v", bad_cmd, "test -s done.txt"]
+        TB.commit_generated_holdout(
+            self.store, name, cmds, quality={"status": "strong"})
+        collected = FV.collect_verify_commands(self.store, name)
+        self.assertEqual([c["source"] for c in collected],
+                         ["plan", "plan", "holdout"])
+        self.assertEqual(collected[2].get("holdout_index"), 1)
+        rows = []
+        for cmd in collected:
+            row = FV._public_row(cmd)
+            row.update({"ok": cmd["source"] == "plan",
+                        "env_failure": False, "censored": False})
+            rows.append(row)
+        fv = {"ok": False, "evaluated": True, "commands": rows}
+        # 关键：plan 重复命令（holdout 第 0 条）不生成 holdout 行，
+        # 失败索引必须仍指向原始第 1 条，而不是错位成 0。
+        self.assertEqual(QR._failed_holdout_indices(fv), [1])
+        prompts = []
+
+        def llm(prompt, **kw):
+            prompts.append(prompt)
+            return {"verdict": "holdout_wrong", "reject_indexes": [1],
+                    "why": "clamp(0,-10,-2) 应为 -2"}
+
+        changed = QR._maybe_arbitrate_holdout(
+            self.ctx(name, llm), qs.load("root"), fv)
+        self.assertTrue(changed)
+        self.assertIn("【复验失败的命令序号】[1]", prompts[0])
+        # 只删原始第 1 条；与 plan 重复的第 0/2 条保留在承诺里
+        self.assertEqual(TB.load_holdout(self.store, name)["commands"],
+                         ["python3 -m unittest -v", "test -s done.txt"])
+
+    def test_holdout_arbitration_right_marks_done_and_no_mutation(self):
+        name, qs = self.topic()
+        TB.commit_generated_holdout(self.store, name, [SECRET_CMD])
+        fv = {"ok": False, "evaluated": True, "commands": [
+            {"source": "holdout", "command": "", "ok": False, "rc": 1}]}
+        calls = []
+
+        def llm(prompt, **kw):
+            calls.append(1)
+            return {"verdict": "holdout_right", "reject_indexes": [],
+                    "why": "产物没达标"}
+
+        ctx = self.ctx(name, llm)
+        self.assertFalse(
+            QR._maybe_arbitrate_holdout(ctx, qs.load("root"), fv))
+        self.assertEqual(TB.load_holdout(self.store, name)["commands"],
+                         [SECRET_CMD])
+        # 判 holdout 正确后落 done：下一轮不再重复仲裁
+        self.assertFalse(
+            QR._maybe_arbitrate_holdout(ctx, qs.load("root"), fv))
+        self.assertEqual(len(calls), 1)
+
+    def test_amend_generated_holdout_only_deletes(self):
+        name, _qs = self.topic()
+        TB.commit_generated_holdout(self.store, name, [SECRET_CMD])
+        with self.assertRaises(ValueError):
+            TB.amend_generated_holdout(
+                self.store, name, [SECRET_CMD, "python3 -c \"assert 2 == 2\""])
+        # 外部/intake 判据不允许仲裁改写
+        name2, _qs2 = self.topic(delivery={"holdout_commands": [SECRET_CMD]})
+        TB.ensure_brief(self.store, name2)
+        with self.assertRaises(ValueError):
+            TB.amend_generated_holdout(self.store, name2, [])
+
+    def test_degraded_holdout_disclosed_in_scorecard_and_result_md(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import final_verify as FV
+        name, _qs = self.topic()
+        TB.mark_holdout_degraded(self.store, name, "command_too_long")
+        FV._save(self.store, name, {
+            "schema": FV.FINAL_VERIFY_SCHEMA, "topic": name, "root_id": "root",
+            "build_like": True, "holdout_count": 0,
+            "holdout_sha256": "", "holdout_source": "generated_verify",
+            "holdout_degraded": True, "holdout_reason": "command_too_long",
+            "holdout_quality": {}, "holdout_quality_degraded": False,
+            "commands": [{
+                "command": "test -s a.txt", "unit": "root", "task": "build",
+                "source": "plan", "ok": True, "rc": 0,
+                "env_failure": False, "censored": False}],
+            "evaluated": True, "ok": True, "degraded": False,
+            "censored": False, "env_failure": False,
+            "detail": "1 条判据干净快照复验全过"})
+        check_row = DS._final_verify_check(self.store, name, "root", {})
+        self.assertTrue(check_row["ok"])
+        self.assertIn("holdout 隔离判据未执行", check_row["detail"])
+        self.assertIn("command_too_long", check_row["detail"])
+        md = DS.render_result_md({
+            "topic": name, "phase": "closed", "outcome": "succeeded",
+            "brief": {},
+            "scorecard": {"applicable": True, "status": "ready",
+                          "score": 100, "checks": []},
+            "delivery": {"ready": True, "dir": "/tmp/out", "files": 1,
+                         "completeness": {
+                             "status": "complete",
+                             "holdout": {"present": False, "degraded": True,
+                                         "count": 0,
+                                         "reason": "command_too_long"}}},
+            "usage": {"calls": 39, "tokens_in": 256000, "tokens_out": 0,
+                      "estimated_tokens": 256000, "estimated": True,
+                      "active_s": 2782.4},
+            "files": [], "verification": {}, "limitations": [],
+            "next_steps": [], "generated_at": "2026-12-28 00:00:00"})
+        self.assertIn("holdout 隔离判据：未执行", md)
+        self.assertIn("command_too_long", md)
+        self.assertIn("含估算 256,000", md)
+
+
 class PanelTriggerTests(unittest.TestCase):
     def test_panel_needed_matrix(self):
         green = {"ok": True}
@@ -325,7 +530,8 @@ class PanelWiringTests(HoldoutPanelBase):
         single_calls = []
         ctx = self.ctx(name, lambda *a, **k: {},
                        checker=lambda *a, **k: single_calls.append(1)
-                       or {"verdict": "pass", "reasons": []})
+                       or {"verdict": "pass", "reasons": [],
+                           "confidence": 0.9, "evidence_coverage": 0.9})
         panel_calls = []
 
         def fake_run(**kw):
@@ -395,7 +601,8 @@ class PanelWiringTests(HoldoutPanelBase):
         single_calls = []
         ctx = self.ctx(name, lambda *a, **k: {},
                        checker=lambda *a, **k: single_calls.append(1)
-                       or {"verdict": "pass", "reasons": []})
+                       or {"verdict": "pass", "reasons": [],
+                           "confidence": 0.9, "evidence_coverage": 0.9})
         with patch.object(FR, "run", side_effect=AssertionError(
                 "小任务不应 panel")):
             action, why = QR._final_review(ctx, qs.load("root"))

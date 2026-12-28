@@ -659,7 +659,7 @@ class QuadInterventionTests(unittest.TestCase):
                   expected_epoch=0, steer="交付物改中文")
         ctx = QR.QuadContext(self.store, "qi", "root", llm=lambda *a, **k: {},
                              session=lambda *a, **k: (1, ""),
-                             checker=lambda *a, **k: {"verdict": "pass"})
+                             checker=lambda *a, **k: {"verdict": "pass", "confidence": 0.9, "evidence_coverage": 0.9})
         text = QR._human_text(ctx)
         self.assertIn("补充验收标准", text)
         self.assertIn("人工重规划指令", text)
@@ -674,7 +674,7 @@ class QuadInterventionTests(unittest.TestCase):
         QR.apply_pending_human(self.store, "qi")
         ctx = QR.QuadContext(self.store, "qi", "root", llm=lambda *a, **k: {},
                              session=lambda *a, **k: (1, ""),
-                             checker=lambda *a, **k: {"verdict": "pass"})
+                             checker=lambda *a, **k: {"verdict": "pass", "confidence": 0.9, "evidence_coverage": 0.9})
         plan_text = QR._human_text(ctx, "plan")
         exec_text = QR._human_text(ctx, "execute")
         asm_text = QR._human_text(ctx, "assembly")
@@ -701,7 +701,7 @@ class QuadInterventionTests(unittest.TestCase):
     def test_human_text_caps_blocks_keeping_most_recent(self):
         ctx = QR.QuadContext(self.store, "qi", "root", llm=lambda *a, **k: {},
                              session=lambda *a, **k: (1, ""),
-                             checker=lambda *a, **k: {"verdict": "pass"})
+                             checker=lambda *a, **k: {"verdict": "pass", "confidence": 0.9, "evidence_coverage": 0.9})
         for i in range(12):
             self.store.put_human_feedback(
                 "qi", f"human:topic:h-{i:02d}", f"第{i}条 " + "x" * 900)
@@ -745,11 +745,12 @@ class QuadInterventionTests(unittest.TestCase):
 
         def fake_check(ctx, u, label, gate, material, *a, **k):
             checks.append((label, material, k.get("evidence") or ""))
-            return {"verdict": "pass", "reasons": []}, True, False
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}, True, False
 
         ctx = QR.QuadContext(self.store, "qi", "root", llm=lambda *a, **k: {},
                              session=lambda *a, **k: (1, ""),
-                             checker=lambda *a, **k: {"verdict": "pass"})
+                             checker=lambda *a, **k: {"verdict": "pass", "confidence": 0.9, "evidence_coverage": 0.9})
         with patch.object(QR, "_run_session", side_effect=fake_session), \
                 patch.object(QR, "_check", side_effect=fake_check):
             action, why = QR._aggregating(ctx, self.qs.load("root"))
@@ -776,7 +777,8 @@ class QuadInterventionTests(unittest.TestCase):
 
         def f1_checker(material, **kw):
             f1_materials.append((material, kw.get("evidence") or ""))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx_f1 = QR.QuadContext(self.store, "qi", "root", llm=lambda *a, **k: {},
                                 session=lambda *a, **k: (1, ""),
@@ -888,9 +890,10 @@ class QuadInterventionTests(unittest.TestCase):
         self.assertEqual(u.phase, QuadPhase.EXECUTING.value)
         self.assertFalse((self.store.dir("qi") / "workspace" / "root.txt").exists())
         self.assertFalse((self.node / "phase3_aggregated").exists())
-        self.assertIn(":e0:executor", observed["session_key"][1])
+        self.assertEqual(observed["session_key"][1],
+                         "root:root:executor:task:t")
 
-    def test_replan_uses_fresh_epoch_and_session_identity(self):
+    def test_replan_keeps_session_slot_across_epoch(self):
         self.executing()
         self.plan()
         QI.request_pause(self.store, "qi", "root", instruction="重做", request_id="fresh")
@@ -914,7 +917,8 @@ class QuadInterventionTests(unittest.TestCase):
             QR._run_session(ctx, self.qs.load("root"), "executor", "work", wt, "")
         from agent_stack.flow import workspace as WS
         self.assertEqual(Path(observed["cwd"]), WS.topic_workspace("qi"))
-        self.assertIn(":e1:executor", observed["session"][1])
+        self.assertEqual(self.qs.load("root").epoch, 1)
+        self.assertEqual(observed["session"][1], "root:root:executor")
 
 
     def test_governance_inject_directive_and_prune_replan(self):

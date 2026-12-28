@@ -185,6 +185,32 @@ class ExecHardLimitsTest(unittest.TestCase):
                 child.kill()
                 child.wait(timeout=10)
 
+    def test_darwin_identity_independent_of_ps(self):
+        # 受限沙箱里外部 ps 可能被拦（EPERM）；macOS 原生 libproc 通道
+        # 必须仍能给出非零指纹，且同一进程稳定、不同进程不同。
+        if sys.platform != "darwin":
+            self.skipTest("仅 macOS 验证 libproc 通道")
+        import subprocess as sp
+        from unittest import mock
+
+        a = sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                     stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        b = sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                     stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        try:
+            with mock.patch.object(PPROC, "_ps_identity",
+                                   side_effect=AssertionError("不应回落到 ps")):
+                ia = PPROC.identity(a.pid)
+                ib = PPROC.identity(b.pid)
+            self.assertTrue(ia)
+            self.assertTrue(ib)
+            self.assertNotEqual(ia, ib)
+            self.assertEqual(ia, PPROC.identity(a.pid))
+        finally:
+            for proc in (a, b):
+                proc.kill()
+                proc.wait(timeout=10)
+
 
 if __name__ == "__main__":
     unittest.main()

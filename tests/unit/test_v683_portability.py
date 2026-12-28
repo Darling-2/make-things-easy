@@ -33,6 +33,17 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         raise AssertionError(f"{name} {detail}".strip() or name)
 
 
+def _fake_cli(bindir: Path, name: str) -> None:
+    """在 bindir 放一个当前平台可发现的假 CLI（Windows 写 .cmd，否则 sh 脚本）。"""
+    if os.name == "nt":
+        (bindir / f"{name}.cmd").write_text(
+            "@echo off\r\necho hi\r\n", encoding="utf-8")
+        return
+    p = bindir / name
+    p.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    p.chmod(0o755)
+
+
 def _cfg(tmp: Path, cfg: dict) -> tuple:
     path = tmp / "agents.json"
     path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -76,11 +87,9 @@ def test_two_cli_agents_different_argv(tmp: Path) -> None:
     bindir = tmp / "bin"
     bindir.mkdir()
     for name in ("claude", "codex"):
-        f = bindir / name
-        f.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-        f.chmod(0o755)
+        _fake_cli(bindir, name)
     old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{bindir}:{old_path}"
+    os.environ["PATH"] = f"{bindir}{os.pathsep}{old_path}"
     old = _cfg(tmp, {"default": "cli", "drivers": {
         "claude": {"type": "cli", "command": "claude"},
         "codex": {"type": "cli", "command": "codex"}}})
@@ -119,11 +128,9 @@ def test_zero_config_discovered(tmp: Path) -> None:
     # PATH 上有假 claude、agents.json 没声明：Unit 指定 claude 应可用
     bindir = tmp / "bin"
     bindir.mkdir()
-    fake = bindir / "claude"
-    fake.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-    fake.chmod(0o755)
+    _fake_cli(bindir, "claude")
     old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{bindir}:{old_path}"
+    os.environ["PATH"] = f"{bindir}{os.pathsep}{old_path}"
     old = _cfg(tmp, {"default": "cli", "drivers": {}})
     try:
         d = SHELL.resolve("executor", agent="claude")
@@ -141,11 +148,9 @@ def test_fallback_and_fail_closed(tmp: Path) -> None:
     # 装没装（Ubuntu CI 无 codex 时旧写法把未知 agent 放行）。
     bindir = tmp / "bin-fallback"
     bindir.mkdir(exist_ok=True)
-    fake = bindir / "codex"
-    fake.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-    fake.chmod(0o755)
+    _fake_cli(bindir, "codex")
     old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{bindir}:{old_path}"
+    os.environ["PATH"] = f"{bindir}{os.pathsep}{old_path}"
     old = _cfg(tmp, {"default": "cli",
                      "fallbacks": ["codex"],
                      "drivers": {

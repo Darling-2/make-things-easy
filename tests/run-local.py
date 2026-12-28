@@ -267,7 +267,17 @@ def main(argv: list[str]) -> int:
             else:
                 keep = [l for l in out.splitlines()
                         if "✗" in l or "失败项" in l or "FAILED" in l]
-                detail = "\n".join(keep[:25]) or out[-900:]
+                # 探针式脚本（如 test-modules.py）在 ✗ 行后紧跟「输入 / 输出」
+                # 两行才给出真实原因（异常类型、rc、错误文本）。只留 ✗ 行
+                # 会让 CI 日志只剩失败标签，贡献者无法定位（2026-12-28 实测）。
+                lines = out.splitlines()
+                for idx, l in enumerate(lines):
+                    if "✗" in l:
+                        for nxt in lines[idx + 1:idx + 3]:
+                            if nxt.startswith("      ") and (
+                                    "输入:" in nxt or "输出:" in nxt):
+                                keep.append(nxt)
+                detail = "\n".join(keep[:50]) or out[-900:]
             failed.append((f.name, r.returncode, detail))
 
     # 守护仓库配置：测试只能改临时副本，不能把本机限额/引擎配置当草稿纸。

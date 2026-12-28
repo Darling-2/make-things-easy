@@ -390,10 +390,19 @@ def count(root: Path | str, topic: str, key: str) -> int:
     return len(_rows(transcript_path(root, topic, key)))
 
 
-def messages(root: Path | str, topic: str, key: str) -> list[dict]:
-    """把转录展开成控制台认识的 `{role, tool, content, ts}` 消息行。"""
+def messages(root: Path | str, topic: str, key: str, *,
+             session_id: str | None = None) -> list[dict]:
+    """把转录展开成控制台认识的 `{role, tool, content, ts}` 消息行。
+
+    `session_id` 非空时只展开该会话的轮次：同一槽位可能发生过 fresh /
+    handoff 换人，控制台按历史选中的那条会话必须精确对应到它自己的记录，
+    不能把整个槽里所有会话混成一段"看起来连续的对话"。
+    """
     rows: list[dict] = []
+    want = str(session_id or "")
     for entry in _rows(transcript_path(root, topic, key)):
+        if want and str(entry.get("session_id") or "") != want:
+            continue
         at = str(entry.get("at") or "")
         role = str(entry.get("role") or "")
         who = str(entry.get("driver") or "cli")

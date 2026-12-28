@@ -385,9 +385,10 @@ def parse_delegation_request(text, *, parent_goal=""):
         return None, []
     payload = raw[pos + len(_DELEGATION_MARKER):].strip()
     payload = re.sub(r"^```(?:json)?\s*", "", payload)
-    payload = re.sub(r"\s*```$", "", payload)
     try:
-        request = json.loads(payload)
+        # raw_decode 容忍 JSON 后的 Markdown 围栏或后续 *_JSON 标记，
+        # 避免同一回复里既委派又声明处置时整段解析失败。
+        request, _end = json.JSONDecoder().raw_decode(payload)
     except (TypeError, ValueError) as exc:
         return None, [f"DELEGATION_JSON 不是合法 JSON：{exc}"]
     if not isinstance(request, dict):
@@ -477,8 +478,16 @@ def delegation_reference_text() -> str:
         "shared_state / interface_clarity / context_load / uncertainty / verifiability / "
         "risk 等，0..1）。\n\n"
         "子 Unit 完成后你会被恢复，需要读取它们的交付并整合、自测；"
-        "若 partial_delivery 显示失败子 Unit，可换策略重试并在对应 child 写 "
+        "若 partial_delivery 显示失败子 Unit：优先换策略重试并在对应 child 写 "
         "`replaces_unit_id=<失败子 Unit ID>`，旧失败分支会被替代退役，不能藏失败。"
+        "若重试后仍决定降级交付/剪枝，在最终回复末尾另起一段写 "
+        "`PARTIAL_DISPOSITION_JSON:`，跟一个 JSON 对象：\n\n"
+        "```json\n{\"failed\":[{\"unit_id\":\"<失败子 Unit ID>\","
+        "\"disposition\":\"degraded|pruned|replaced_by\","
+        "\"unmet_acceptance\":[\"未满足的验收项\"],"
+        "\"replaced_by\":\"可选已完成替代 Unit ID\"}]}\n```\n\n"
+        "degraded/pruned 必须列明未满足验收，replaced_by 必须指向已完成 Unit；"
+        "控制面只接受 partial_delivery 中已列出的失败子 Unit。"
     )
 
 

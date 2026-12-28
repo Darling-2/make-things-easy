@@ -1,0 +1,73 @@
+# Good First Issues (curated from real repo data)
+
+> Updated 2026-12-28 from `scripts/hygiene.py --json` and `docs/HEALTH_AUDIT_2026-12-28.md`.
+> These are **real, measurable backlog items**, not invented beginner tasks. Claim one by opening an issue referencing its ID before starting.
+
+## Before you start
+
+```bash
+./bin/agent-stack demo                 # see the real control plane in 30s, no keys
+python3 tests/run-local.py             # full offline regression baseline
+python3 scripts/hygiene.py --summary   # live reconnaissance numbers
+```
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for the pre-PR gate list and [GETTING_STARTED_EN.md](GETTING_STARTED_EN.md) for the English walkthrough.
+
+---
+
+## GF-1 · Translate one core doc to English ⭐ Easy
+
+**Why:** The README is bilingual but most deep docs are Chinese; this is the main barrier for non-Chinese contributors and users.
+**Where:** Pick the Chinese beginner guide or the Chinese architecture doc under `docs/`; write an accurate English counterpart in the same directory, keeping all `path:line` references and commands. Register it in `docs/README.md`.
+**Acceptance:** `python3 scripts/docscheck.py` green; no broken paths; link added in `docs/README.md` and mentioned in PR.
+
+## GF-2 · Fix one small-duplicate group ⭐ Easy
+
+**Why:** `scripts/hygiene.py` currently reports 10 groups of <40-node duplicated functions. Each is a maintenance trap where two copies drift apart.
+**Where:** Run `python3 scripts/hygiene.py --json` and look at `small_dups`. Example pair: `src/agent_stack/apps/swarm/doctor.py::_trend_number` and `src/agent_stack/flow/verify_tier.py::_num`. Extract the shared helper into the appropriate `src/agent_stack/ops/` module (dependency direction must stay downward), keep behavior identical.
+**Acceptance:** `small_dups` count decreases; `python3 scripts/lint.py`, `python3 scripts/arch-map.py --check`, `python3 tests/test-architecture.py` and affected unit tests green; add a test pinning the shared helper.
+
+## GF-3 · Refresh one stale doc ⭐ Easy
+
+**Why:** `stale_docs` flags documents whose referenced source files were changed after the doc's last commit (file still exists, description may not).
+**Where:** Run `python3 scripts/hygiene.py --json` → `stale_docs`. Good candidates: `docs/ENTRYPOINTS.md` (CLI entry list) and `docs/AGENT-ADAPTER.md` (agent shell contract). Verify the described commands/flags against actual code and update.
+**Acceptance:** `stale_docs` count decreases for that doc; `python3 scripts/docscheck.py` green; PR lists which code changes made the doc stale.
+
+## GF-4 · Add a screenshot-free visual walkthrough for the web console ⭐ Easy–Medium
+
+**Why:** The console (`:9200`) has rich data but no English visual guide.
+**Where:** `docs/GETTING_STARTED_EN.md` §5 and `dashboard/`. Document the 5 most useful read-only screens with exact URLs/query params (token-gated).
+**Acceptance:** All URLs verified against `scripts/agent-dashboard.py`; `python3 scripts/docscheck.py` green; no real tokens or host paths in examples.
+
+## GF-5 · Coverage measurement for the offline suite ⭐⭐ Medium
+
+**Why:** 350+ offline test scripts exist, but the project has **no coverage number** — a key engineering gap in `docs/HEALTH_AUDIT_2026-12-28.md`.
+**Where:** `scripts/` + `.github/workflows/ci.yml`. Propose a zero-runtime-dependency or single-CI-leg approach (e.g. `coverage` with `COVERAGE_PROCESS_START` + subprocess sitecustomize) that measures `src/agent_stack` across `tests/run-local.py` child processes.
+**Acceptance:** Reproducible command outputs a coverage percentage on macOS and Ubuntu; CI step reports without failing the matrix; doc updated in `docs/TESTING-INVENTORY.md`.
+
+## GF-6 · Split one god function ⭐⭐ Medium–Hard
+
+**Why:** `scripts/hygiene.py --summary` reports 139 complexity hotspots (≥40 cyclomatic complexity) and 6 modules >3000 lines. Top target: `src/agent_stack/agents/session.py::_run_inner` (complexity 253, 728 lines).
+**Where:** Choose one of the Top 3 reported in `complexity_hotspots.top`; extract cohesive pure helpers with unit tests, preserving exact behavior.
+**Acceptance:** Reported complexity number drops; no new `lint.py` or `arch-map.py` violations; full `tests/run-local.py` green; PR explains the decomposition boundaries.
+
+## GF-7 · Triage & fix a cross-platform CI failure ⭐⭐ Medium
+
+**Why:** Public CI on `main` has been red; recent `ci.yml` now uploads `run-local.log` as an artifact on failure, making this debuggable without repo admin rights.
+**Where:** Download a failing matrix job artifact, identify the first failing test, reproduce locally, fix the root cause (not the test skip list unless the skip is genuinely platform-bound), and document why.
+**Acceptance:** 5/5 matrix jobs green on a PR; if a skip is added, `tests/run-local.py` prints the concrete reason.
+
+## GF-8 · Run a real-model equal-budget pilot ⭐⭐⭐ Advanced
+
+**Why:** The README honestly states that Quad's superiority over a single lead agent is **not yet measured**; real data would be the single strongest evidence for the project.
+**Where:** `scripts/quad-bench.py` and `scripts/eval_paper.py` (use `--mode command --adapter-cmd` with a real adapter and explicit token caps).
+**Acceptance:** A reproducible run ledger with `mode=live`, `capability_claim` audited by `quad_bench.equal_budget_audit`, submitted as `eval/` data + short write-up. Never mix fake rows into live reports.
+
+---
+
+## What NOT to do
+
+- Do not weaken `runtime/sandbox.py`, `src/agent_stack/ops/checker.py`, `src/agent_stack/ops/privacy.py`, or any gate to make a test pass.
+- Do not silently expand skip lists in `tests/run-local.py`: every skip must print a concrete reason.
+- Do not commit real API keys, personal home paths or live logs — `scripts/privacy-scan.py` runs in CI and will reject them.
+- Changes under `config/frozen.json` require Maintainer confirmation per [GOVERNANCE.md](../GOVERNANCE.md).

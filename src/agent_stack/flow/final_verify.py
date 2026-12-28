@@ -10,10 +10,12 @@ scorecard 的 verification 项只查"验收材料存在"。于是"通过"在交�
 本模块在 F1 前由控制面确定性执行：
 1. 收集全树 executor task 的 verify_commands（去重、带归属 unit/task）
    + 任务书 holdout_commands（topic 私有区，executor 不可见）。
-2. 在干净快照里跑：git worktree detach HEAD（共享工作区的未提交残留
-   与 executor 临时文件不进判据），再叠加各 Unit 聚合 manifest 的
-   交付产物（交付形态 = 主线代码 + 聚合产物，与 deliverables 收口
-   口径一致）。非 git / worktree 失败回落当前工作区并标 degraded。
+2. 在干净快照里跑：git worktree detach HEAD 得到隔离快照，再把当前
+   工作区形态整体叠加进去（未提交交付产物也纳入，已删除的跟踪文件
+   同步删除；.git/__pycache__/*.pyc 不入快照），最后叠加各 Unit 聚合
+   manifest 的交付产物（交付形态 = HEAD + 工作区当前形态 + 聚合产物，
+   与 deliverables 收口口径一致）。verify 写回只落在快照，不污染共享
+   工作区。非 git / worktree 失败回落当前工作区并标 degraded。
 3. 执行复用 workspace.verify（沙箱 wrap、rc=127 环境分类、
    ||VERIFY_ENV 防伪造）；逐条调用以保留每条的 rc/归属。
 4. 总超时封顶（topic_verify_timeout × 命令数）；超限标 censored，
@@ -65,12 +67,17 @@ def collect_verify_commands(topics, topic: str) -> list[dict]:
 
     返回 [{command, unit, task, source}]，source=plan|holdout；
     同命令多处声明只跑一次，归属取首个（units 列全）。
+    holdout 行额外带 ``holdout_index``（原始 holdout 命令序号）：holdout
+    与 plan 命令重复时该命令保留 plan 归属（可见判据不由 holdout 仲裁，
+    也不因失败误删）；其余 holdout 行的序号必须按原始列表对齐，不能按
+    去重后的行序重编号，否则仲裁会删错命令。
     """
     tdir = topics.dir(topic)
     out: list[dict] = []
     by_command: dict[str, dict] = {}
 
-    def add(command: str, unit: str, task: str, source: str) -> None:
+    def add(command: str, unit: str, task: str, source: str,
+            holdout_index: int | None = None) -> None:
         cmd = str(command or "").strip()
         if not cmd:
             return
@@ -81,6 +88,8 @@ def collect_verify_commands(topics, topic: str) -> list[dict]:
             return
         row = {"command": cmd, "unit": unit, "task": task,
                "source": source, "units": [unit] if unit else []}
+        if holdout_index is not None:
+            row["holdout_index"] = int(holdout_index)
         by_command[cmd] = row
         out.append(row)
 
@@ -106,8 +115,8 @@ def collect_verify_commands(topics, topic: str) -> list[dict]:
 
     from agent_stack.flow import task_brief as TB
     holdout = TB.load_holdout(topics, topic)
-    for cmd in holdout.get("commands") or []:
-        add(cmd, "", "holdout", "holdout")
+    for idx, cmd in enumerate(holdout.get("commands") or []):
+        add(cmd, "", "holdout", "holdout", holdout_index=idx)
     return out
 
 
@@ -290,6 +299,7 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
         "holdout_sha256": str(holdout.get("sha256") or ""),
         "holdout_source": str(holdout.get("source") or ""),
         "holdout_degraded": bool(holdout.get("degraded")),
+        "holdout_reason": str(holdout.get("reason") or ""),
         "holdout_quality": holdout.get("quality") or {},
         "holdout_quality_degraded": bool(
             holdout.get("quality_degraded")),
@@ -382,14 +392,18 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
 
 
 def _public_row(cmd: dict) -> dict:
-    """落盘行：holdout 只留来源/归属，不留命令原文。"""
-    return {
+    """落盘行：holdout 只留来源/归属/原始序号，不留命令原文。"""
+    row = {
         "command": "" if cmd.get("source") == "holdout" else cmd.get("command", ""),
         "unit": cmd.get("unit", ""),
         "units": list(cmd.get("units") or []),
         "task": cmd.get("task", ""),
         "source": cmd.get("source", "plan"),
     }
+    idx = cmd.get("holdout_index")
+    if isinstance(idx, int) and not isinstance(idx, bool):
+        row["holdout_index"] = idx
+    return row
 
 
 def _save(topics, topic: str, result: dict) -> None:
@@ -397,6 +411,41 @@ def _save(topics, topic: str, result: dict) -> None:
     target.mkdir(parents=True, exist_ok=True)
     atomic_json(target / FINAL_VERIFY_JSON, result, indent=2, sort_keys=True,
                 trailing_newline=True)
+
+
+def record_env_failure(topics, topic: str, *, root_id: str = "",
+                       detail: str = "") -> dict:
+    """复验执行本身异常时落盘显式 env_failure 记录。
+
+    必须覆盖旧 final_verify.json：否则评分卡/RESULT/manifest 会继续沿用
+    上一次成功或失败的复验结果，与本次 F1 看到的 infra 结论矛盾。
+    """
+    from agent_stack.flow import task_brief as TB
+    holdout = TB.load_holdout(topics, topic)
+    brief = TB.load_brief(topics, topic)
+    result: dict = {
+        "schema": FINAL_VERIFY_SCHEMA,
+        "topic": topic,
+        "root_id": root_id,
+        "generated_at": _now(),
+        "build_like": build_like(topics, topic, brief),
+        "holdout_count": len(holdout.get("commands") or []),
+        "holdout_sha256": str(holdout.get("sha256") or ""),
+        "holdout_source": str(holdout.get("source") or ""),
+        "holdout_degraded": bool(holdout.get("degraded")),
+        "holdout_reason": str(holdout.get("reason") or ""),
+        "holdout_quality": holdout.get("quality") or {},
+        "holdout_quality_degraded": bool(holdout.get("quality_degraded")),
+        "commands": [],
+        "evaluated": False,
+        "ok": False,
+        "degraded": False,
+        "censored": False,
+        "env_failure": True,
+        "detail": str(detail or "复验执行异常")[:240],
+    }
+    _save(topics, topic, result)
+    return result
 
 
 def load_final_verify(topics, topic: str) -> dict:

@@ -11,8 +11,9 @@
 2. 行为覆盖分类：existence（仅存在性）/ behavior（内容/行为
    断言）/ unknown。全部仅存在性 = 弱判据，承诺带 quality
    降级标注落账，终审材料可见，不静默当强判据放行。
-3. 冗余检测：归一化重复、同目标同类、token 高重叠的后续命令
-   剔除（不增加判定力只增加终审成本与误报面）。
+3. 冗余检测：归一化重复、同目标同类**存在性**、token 高重叠的后续
+   命令剔除（不增加判定力只增加终审成本与误报面）；同目标不同断言的
+   行为命令不在此列——删掉会削弱隐藏判据覆盖。
 
 评估结果不含命令原文（只记序号/分类/目标路径），可安全进
 事件账本与终审材料，不泄漏 holdout 原文。
@@ -82,7 +83,8 @@ def _redundant_with(cmd: str, kept: list[dict]) -> int | None:
     for row in kept:
         if norm == row["_norm"]:
             return row["index"]
-        if cls == row["class"] and tgts and tgts == set(row["targets"]):
+        if (cls == "existence" and row["class"] == "existence"
+                and tgts and tgts == set(row["targets"])):
             return row["index"]
         other = row["_tokens"]
         if toks and other:
@@ -107,8 +109,12 @@ def probe_initial(commands: list[str], *, timeout_s: int = PROBE_TIMEOUT_S,
                              timeout=timeout_s)
     out: list[str] = []
     with tempfile.TemporaryDirectory(prefix="holdout-probe-") as tmp:
-        wd = Path(tmp)
-        for cmd in commands:
+        base = Path(tmp)
+        for i, cmd in enumerate(commands):
+            # 每条命令独立空子目录：前一条留下的文件不能影响后一条的
+            # 初始态实测结果（否则剔除/保留排序会互相污染）。
+            wd = base / f"probe-{i}"
+            wd.mkdir(parents=True, exist_ok=True)
             try:
                 ok, detail = runner(cmd, wd)
             except Exception:  # noqa: BLE001  # noqa: swallow（实测异常=判不了，标 unknown 不误杀）

@@ -112,10 +112,21 @@ def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
     existing = load_holdout(store, topic)
     if existing.get("commands"):
         return existing
+    raw = (delivery or {}).get("holdout_commands") if isinstance(delivery, dict) else None
+    raw_items = [str(x or "").strip() for x in raw] if isinstance(raw, list) else []
     commands = _clean_holdout_commands(delivery)
     if not commands:
         return existing if existing.get("degraded") else {}
-    return _commit_holdout(store, topic, commands, source="intake", log=log)
+    out = _commit_holdout(store, topic, commands, source="intake", log=log)
+    dropped = sum(1 for x in raw_items if x) - len(commands)
+    if dropped > 0 and store.exists(topic):
+        # intake 判据被清洗丢弃（超长/重复）必须留痕，不静默少判据。
+        store.append_event(topic, {
+            "event": "topic.holdout.trimmed",
+            "count": len(commands),
+            "dropped": dropped,
+            "reason": "too_long_or_duplicate"})
+    return out
 
 
 def _commit_holdout(store, topic: str, commands: list[str], *,
@@ -167,13 +178,77 @@ def _commit_holdout(store, topic: str, commands: list[str], *,
 
 def commit_generated_holdout(store, topic: str, commands, *,
                              log=None, quality=None) -> dict:
-    """控制面提交生成式 holdout（独立 verify 角色产出，不经 workspace）。"""
-    cleaned = _clean_holdout_commands({"holdout_commands": commands})
+    """控制面提交生成式 holdout（独立 verify 角色产出，不经 workspace）。
+
+    清洗不得静默丢命令：存在超长命令时显式降级（command_too_long），
+    不出现"生成事件记 N 条、承诺却 0 条"的账本矛盾。
+    """
+    raw = [str(x or "").strip() for x in (commands or [])]
+    raw = [x for x in raw if x]
+    if any(len(x) > _MAX_HOLDOUT_CMD for x in raw):
+        return mark_holdout_degraded(store, topic, "command_too_long")
+    cleaned = _clean_holdout_commands({"holdout_commands": raw})
     if not cleaned:
         return mark_holdout_degraded(store, topic, "empty_commands")
     return _commit_holdout(store, topic, cleaned,
                            source="generated_verify", log=log,
                            quality=quality)
+
+
+def amend_generated_holdout(store, topic: str, commands, *,
+                            reason: str = "",
+                            arbitration: dict | None = None) -> dict:
+    """F1 仲裁后修正生成式 holdout：**只允许删除**与任务书矛盾的命令。
+
+    这是唯一允许改写已承诺生成式判据的通道（用户/intake 判据不可改）；
+    不允许新增或改写命令文本（防按产物偷换判据）。删空则落显式降级。
+    落事件 ``topic.holdout.amended``（只记数量/sha/原因，不记原文）。
+    """
+    existing = load_holdout(store, topic)
+    if str(existing.get("source") or "") not in ("generated_verify", ""):
+        raise ValueError("只有生成式 holdout 可以仲裁修正")
+    old = list(existing.get("commands") or [])
+    if not old:
+        raise ValueError("没有可仲裁修正的生成式 holdout 命令")
+    new = [str(x or "").strip() for x in (commands or [])]
+    new = [x for x in new if x]
+    if any(c not in old for c in new) or len(set(new)) != len(new):
+        raise ValueError("仲裁只能删除现有命令，不能新增/改写")
+    if len(new) == len(old):
+        return existing
+    from agent_stack.flow.final_verify import holdout_sha256
+    kept_quality = (existing.get("quality")
+                    if isinstance(existing.get("quality"), dict) else {})
+    record = {
+        "schema": HOLDOUT_SCHEMA,
+        "commands": new,
+        "sha256": holdout_sha256(new),
+        "source": "generated_verify",
+        "status": "committed" if new else "degraded",
+        "degraded": not new,
+        "reason": ("" if new
+                   else str(reason or "arbitration_rejected_all")[:120]),
+        "quality": kept_quality,
+        "arbitration": arbitration if isinstance(arbitration, dict) else {},
+    }
+    target = store.dir(topic)
+    target.mkdir(parents=True, exist_ok=True)
+    atomic_json(target / HOLDOUT_JSON, record, indent=2, sort_keys=True,
+                trailing_newline=True)
+    if store.exists(topic):
+        store.append_event(topic, {
+            "event": "topic.holdout.amended",
+            "removed": len(old) - len(new),
+            "count": len(new),
+            "sha256": record["sha256"],
+            "source": "generated_verify",
+            "reason": record["reason"]})
+    return {"commands": new, "sha256": record["sha256"],
+            "source": "generated_verify", "status": record["status"],
+            "degraded": not new, "reason": record["reason"],
+            "quality": kept_quality,
+            "quality_degraded": bool(
+                kept_quality.get("status") == "weak")}
 
 
 def mark_holdout_degraded(store, topic: str, reason: str) -> dict:
@@ -275,4 +350,5 @@ __all__ = [
     "brief_path", "load_brief", "ensure_brief", "brief_text", "summary",
     "holdout_path", "load_holdout", "ensure_holdout",
     "commit_generated_holdout", "mark_holdout_degraded",
+    "amend_generated_holdout",
 ]

@@ -66,7 +66,10 @@ CEILING_EXEC = 0
 # 265 → 266（2026-11-19，B4-r1）：flow/promotion.py（promotion intent 崩溃矩阵逐行读账需容忍撕裂，JsonState 读坏文件=整文件当没有、做不到行级容忍——直接 json.loads 是行级账本的最低要求）
 # 与 react_baseline/mast_annotate/paper_common（评测器族收割与标注 IO）——
 # 均为「读给别人看/评测记录」报告型 IO，与 v6.14.0/v6.25.0 先例同类；状态账仍走 PSTATE。
-CEILING_STATE = 266
+# 266 → 270（2026-12-28）：scripts/demo.py（零密钥 30 秒演示脚本）在一次性临时
+# 工作区写 3 个假 executor 产物、读 unit 事件日志做汇总打印——与 eval_paper.py
+# 同类的演示/报告型 IO；真正的 topic/unit 状态仍全部走 QuadStore/StatePort。
+CEILING_STATE = 270
 
 P = F = 0
 FAILED: list[str] = []
@@ -165,7 +168,8 @@ try:
     PEXEC.set_default(_FakeExec())
     check("exec 默认实现可替换", PEXEC.run(["x"]).out == "fake")
     PEXEC.set_default(old_e)
-    check("恢复后仍是真实实现", PEXEC.run(["/bin/echo", "real"]).out == "real")
+    real = PEXEC.run([sys.executable, "-c", "print('real')"])
+    check("恢复后仍是真实实现", real.out.strip() == "real", real.all[:120])
 
     import tempfile
     old_s = PSTATE._default

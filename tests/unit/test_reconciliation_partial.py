@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -165,6 +166,100 @@ class PartialDeliveryTests(unittest.TestCase):
         if not card["failures"]:
             self.assertEqual(card["status"], "degraded")
         self.assertIn("降级", DS.scorecard_prompt_text(card))
+
+    def test_tree_check_covers_unfinished_grandchildren(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.store.quad import QuadStore
+        self._write_partial({"unit_id": "c-bad",
+                             "disposition": "degraded",
+                             "unmet_acceptance": ["验收 X 未达成"]})
+        card = DS.evaluate(self.store, "t1", unit_id="root")
+        self.assertNotIn("tree", card["failures"])
+        qs = QuadStore(self.store, "t1")
+        qs.create_children("c-ok", [{
+            "unit_id": "gc1", "name": "gc1", "goal": "孙目标"}])
+        card = DS.evaluate(self.store, "t1", unit_id="root")
+        self.assertIn("tree", card["failures"])
+        tree = next(c for c in card["checks"] if c["id"] == "tree")
+        self.assertIn("gc1", tree["detail"])
+
+    def test_degraded_flag_is_structured_not_text_inferred(self):
+        from agent_stack.flow import delivery_standard as DS
+        self._write_partial({"unit_id": "c-bad",
+                             "disposition": "degraded",
+                             "unmet_acceptance": ["验收 X 未达成"]})
+        with patch.object(DS, "_tree_check",
+                          return_value=(True, "降级交付（文案含关键字）", False)):
+            card = DS.evaluate(self.store, "t1", unit_id="root")
+            self.assertFalse(card["degraded"])
+        with patch.object(DS, "_tree_check",
+                          return_value=(True, "全部完成", True)):
+            card = DS.evaluate(self.store, "t1", unit_id="root")
+            self.assertTrue(card["degraded"])
+
+    def test_partial_disposition_marker_writes_and_invalid_rejected(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import partial_delivery as PD
+        self._write_partial({"unit_id": "c-bad", "disposition": "",
+                             "unmet_acceptance": ["验收 X"]})
+        tasks = [{"id": "t1", "kind": "executor"}]
+        output = (
+            "整合完成\nPARTIAL_DISPOSITION_JSON: "
+            '{"failed":[{"unit_id":"c-bad","disposition":"degraded",'
+            '"unmet_acceptance":["验收 X 未达成"]}]}')
+        n = PD.apply_from_outputs_safe(
+            self.store, "t1", "root", "executor", tasks,
+            {"t1": {"status": "completed", "output": output}})
+        self.assertEqual(n, 1)
+        rec = json.loads((self.store.dir("t1") / "nodes" / "root"
+                          / "partial_delivery.json").read_text(encoding="utf-8"))
+        self.assertEqual(rec["failed"][0]["disposition"], "degraded")
+        self.assertIn("验收 X 未达成", rec["failed"][0]["unmet_acceptance"])
+        card = DS.evaluate(self.store, "t1", unit_id="root")
+        self.assertNotIn("tree", card["failures"])
+        self.assertTrue(card["degraded"])
+        # 非法处置（不是本父级的失败子 Unit）整批拒绝，文件不被改写
+        self._write_partial({"unit_id": "c-bad", "disposition": "",
+                             "unmet_acceptance": ["验收 X"]})
+        bad = ('PARTIAL_DISPOSITION_JSON: {"failed":[{"unit_id":"ghost",'
+               '"disposition":"degraded","unmet_acceptance":["x"]}]}')
+        n = PD.apply_from_outputs_safe(
+            self.store, "t1", "root", "executor", tasks,
+            {"t1": {"status": "completed", "output": bad}})
+        self.assertEqual(n, 0)
+        rec = json.loads((self.store.dir("t1") / "nodes" / "root"
+                          / "partial_delivery.json").read_text(encoding="utf-8"))
+        self.assertEqual(rec["failed"][0]["disposition"], "")
+        events = (self.store.dir("t1") / "nodes" / "root"
+                  / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"event": "unit.partial.disposition_rejected"', events)
+
+    def test_final_verify_env_failure_overwrites_stale_record(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import final_verify as FV
+        stale = {"schema": "final_verify_v1", "topic": "t1",
+                 "root_id": "root", "ok": True, "evaluated": True,
+                 "build_like": True, "env_failure": False, "censored": False,
+                 "degraded": False, "commands": [
+                     {"command": "test -s a.txt", "source": "plan",
+                      "ok": True}], "detail": "旧的成功记录",
+                 "generated_at": "2026-01-01 00:00:00"}
+        (self.store.dir("t1") / "final_verify.json").write_text(
+            json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+        rec = FV.record_env_failure(
+            self.store, "t1", root_id="root",
+            detail="复验执行异常：RuntimeError: boom")
+        self.assertTrue(rec["env_failure"])
+        self.assertFalse(rec["ok"])
+        loaded = FV.load_final_verify(self.store, "t1")
+        self.assertTrue(loaded["env_failure"])
+        self.assertFalse(loaded["ok"])
+        self.assertEqual(loaded["commands"], [])
+        self.assertIn("boom", loaded["detail"])
+        row = DS._final_verify_check(self.store, "t1", "root", {})
+        self.assertFalse(row["ok"])
+        self.assertFalse(row["applicable"])
+        self.assertIn("boom", row["detail"])
 
     def test_replaced_by_requires_completed_replacement(self):
         from agent_stack.flow import delivery_standard as DS

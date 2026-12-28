@@ -6,12 +6,13 @@
 判据的选择
 ----------
 用户口径（2026-11-07）：**交接发生在"窗口满→压缩"反复多次之后**，
-不是窗口还没满就提前交。所以没有占比早触发，只有两个信号：
+不是窗口还没满就提前交。所以触发以压缩次数为准：
 
 1. 同会话压缩次数 >= limit（默认 2）——窗口满了压缩一次还能忍；
    压缩两次说明摘要已经摘要过了，信息损耗开始大于收益
-2. 上下文真的超限（`input_tokens >= window`）——硬事实兜底：压缩
-   机制坏掉/被关时，超窗口本身就是必须换人的证据
+2. **仅在压缩遥测不可用时**才退回"上下文真的超限（`input_tokens >= window`）"
+   兜底：读不到压缩记录的旧库/别的引擎不能假装安全，但能读到压缩次数时
+   不再让单次超窗抢先换人（那违背"多次压缩后才交接"的口径）。
 
 历史教训（为什么一度用占比早触发，为什么现在敢退掉它）：v2 曾同时
 用"占比 ≥0.65"和"压缩次数 ≥2"，而当时压缩计数把跨会话历史算进来，
@@ -112,18 +113,20 @@ class ContextTracker:
             # 就能滚成交接风暴。真正的超预算必然伴随"库里读得到大数字"，
             # 那条路在下面；这里只能诚实地返回"无法判定"。
             return Budget(session_id=session_id, window=self.window)
-        tin, tout, ncompress = row
+        tin, tout, ncompress, comp_known = row
         reasons: list[str] = []
-        if tin >= self.window:
-            reasons.append(f"上下文已超窗口（{tin}/{self.window}）")
         if ncompress >= self.compress_limit:
             reasons.append(f"同会话压缩 {ncompress} 次 ≥ {self.compress_limit}")
+        if tin >= self.window and not comp_known:
+            # 有压缩遥测时只认压缩次数；读不到压缩遥测才用"超窗口"兜底，
+            # 避免旧库/别的引擎让交接能力静默失效。
+            reasons.append(f"上下文已超窗口（{tin}/{self.window}，压缩遥测不可用）")
         return Budget(session_id=session_id, input_tokens=tin,
                       output_tokens=tout, window=self.window,
                       compress_count=ncompress,
                       reasons=tuple(reasons))
 
-    def _row(self, session_id: str) -> tuple[int, int, int] | None:
+    def _row(self, session_id: str) -> tuple[int, int, int, bool] | None:
         for db in self.dbs:
             try:
                 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -135,8 +138,8 @@ class ContextTracker:
                     (session_id,)).fetchone()
                 if not r:
                     continue
-                n = self._compress_count(con, session_id)
-                return int(r[0] or 0), int(r[1] or 0), n
+                n, known = self._compress_count(con, session_id)
+                return int(r[0] or 0), int(r[1] or 0), n, known
             except sqlite3.Error:  # noqa: swallow（这个库查不动就试下一个（多库轮询））
                 continue
             finally:
@@ -144,23 +147,25 @@ class ContextTracker:
         return None
 
     @staticmethod
-    def _compress_count(con: sqlite3.Connection, session_id: str) -> int:
-        """同会话的压缩次数。表/列不存在时返回 0，不报错。
+    def _compress_count(con: sqlite3.Connection, session_id: str) -> tuple[int, bool]:
+        """同会话的压缩次数；`known=False` 表示压缩遥测读不到（旧库/缺表）。
 
         schema 自适应是必须的：`session_model_usage` 的列在 Hermes 不同版本里
         变过。硬写列名会 OperationalError，而那个异常会被上层当成"读库失败"
-        吞掉——于是这个信号静默失效，看起来一切正常。
+        吞掉——于是这个信号静默失效，看起来一切正常。返回 known 让调用方
+        区分"确实 0 次压缩"与"读不到压缩遥测"：只有后者才允许用超窗口兜底。
         """
         try:
             cols = {r[1] for r in con.execute("pragma table_info(session_model_usage)")}
             if "session_id" not in cols or "task" not in cols:
-                return 0
-            return int(con.execute(
+                return 0, False
+            n = int(con.execute(
                 "select count(*) from session_model_usage "
                 "where task='compression' and session_id=?", (session_id,)
             ).fetchone()[0] or 0)
+            return n, True
         except sqlite3.Error:
-            return 0
+            return 0, False
 
 
 def transcript(session_id: str, dbs: list[Path] | None = None, *,

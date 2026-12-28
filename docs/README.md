@@ -4,6 +4,7 @@
 
 ## 入门
 
+- [English Getting Started：demo → 真模型 → 首次交付](GETTING_STARTED_EN.md)
 - [新手指南：一条消息如何变成最终交付](BEGINNER_GUIDE_ZH.md)
 - [开发入口：给冷启动 AI agent 的单一入口](../AGENTS.md)
 - [运行与验收手册（当前实现）](系统运行手册-当前实现与验收状态.md)
@@ -23,10 +24,12 @@
 ## 现状与路线
 
 - [系统现状：定位、架构、六目标、版本演进、限制与下一步](STATUS_ZH.md)
+- [全景体检与改进报告（2026-12-28：六维评分、风险清单、实际改进）](HEALTH_AUDIT_2026-12-28.md)
 - [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
 - [多路并发稳定供应：加权并发池、供应商/设备并发与节奏、事件级判活、当轮改派、持久化与运维](SUPPLY_STABILITY_ZH.md)
 - [企业级可靠性与安全专题：审计 P0、四批修复、行为变更与未证明项](RELIABILITY_SECURITY_ZH.md)
 - [工程完善路线图](ROADMAP_ZH.md)
+- [可认领的新手任务（基于真实卫生扫描数据）](GOOD_FIRST_ISSUES.md)
 
 ## 历史记录（只读，结论以 STATUS_ZH.md 为准）
 

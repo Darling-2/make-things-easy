@@ -106,7 +106,7 @@
     "max_supplement": 2,
     "contract_revision_cap": 3,
     "topic_max_calls": 3000,
-    "topic_max_tokens": 10000000,
+    "topic_max_tokens": 120000000,
     "topic_max_active_wall_h": 72,
     "session_timeout_s": 900,
     "infra_pause_streak": 3,

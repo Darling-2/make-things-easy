@@ -223,8 +223,15 @@ class QuadStepTests(unittest.TestCase):
     @staticmethod
     def checker_factory(verdict="pass", infra=False):
         def checker(*a, **kw):
-            return {"verdict": "error" if infra else verdict,
-                    "infra": infra, "reasons": [] if verdict == "pass" else ["bad"]}
+            out = {"verdict": "error" if infra else verdict,
+                   "infra": infra,
+                   "reasons": [] if verdict == "pass" else ["bad"]}
+            if verdict == "pass" and not infra:
+                # 单家族降级（本机仅配置一个 CLI 家族）会核对 0.75 数值阈值；
+                # 缺分数按 fail-closed 降为返工，桩给明确高分以保留 pass 语义。
+                out["confidence"] = 0.9
+                out["evidence_coverage"] = 0.9
+            return out
         return checker
 
     def context(self, name, *, children=None, checker=None, stray=False,
@@ -370,7 +377,8 @@ class QuadStepTests(unittest.TestCase):
             return base_llm(prompt, **kw)
         def checker(material, **kw):
             materials.append(material)
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         ctx = self.context(name, checker=checker)
         ctx.llm = llm
         workspace = self.store.dir(name) / "workspace"
@@ -412,7 +420,8 @@ class QuadStepTests(unittest.TestCase):
                                      "cognitive_type": "code", "acceptance": ""})
         self.assertEqual(QR._compact_unit_spec(unit), {"cognitive_type": "code"})
         brief = "任务书 objective：实现一个文本汇总工具\n任务类型：code_change\n交付物：notes.py"
-        with patch.object(QR, "_brief_text", return_value=brief):
+        from agent_stack.flow import quad_plan_views as QPV
+        with patch.object(QPV, "_brief_text", return_value=brief):
             got = QR._planner_brief_block(SimpleNamespace(), unit)
         self.assertIn("见上方", got)
         self.assertNotIn("任务书 objective：实现一个文本汇总工具", got)
@@ -539,6 +548,40 @@ class QuadStepTests(unittest.TestCase):
                     budget=lambda sid: budget)):
             with self.assertRaisesRegex(QR.QuadInfra, "交接历史读失败"):
                 QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)
+
+    def test_session_slot_is_stable_across_rework_epoch(self):
+        from types import SimpleNamespace
+        from agent_stack.flow import quad_runner as QR
+        ctx = SimpleNamespace(topic="t", root_id="root")
+        a = SimpleNamespace(unit_id="u1", epoch=1)
+        b = SimpleNamespace(unit_id="u1", epoch=2)
+        k1 = QR._session_key(ctx, a, "executor", "build")
+        k2 = QR._session_key(ctx, b, "executor", "build")
+        self.assertEqual(k1, k2)
+        self.assertEqual(k1[1], "root:u1:executor:task:build")
+        self.assertNotRegex(k1[1], r":e\d+:")
+
+    def test_legacy_epoch_slot_adopted_into_canonical_slot(self):
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.ports.session import SessionStore
+        store = SessionStore(self.home / "topics")
+        topic = "adopt-topic"
+        store.record(topic, "root:u1:e1:executor:task:build",
+                     "older-sid", "m0", "new")
+        store.record(topic, "root:u1:e2:executor:task:build",
+                     "legacy-sid", "m-old", "new")
+        store.record(topic, "root:u1:e9:planner", "plan-sid", "mp", "new")
+        canonical = (topic, "root:u1:executor:task:build")
+        QR._adopt_legacy_session(store, topic, canonical, root_id="root",
+                                 unit_id="u1", role="executor", task_id="build")
+        self.assertEqual(store.get(*canonical), "legacy-sid")
+        self.assertEqual(store.history(*canonical)[-1]["note"],
+                         "adopted-legacy")
+        # 已有会话的新槽不被旧槽覆盖。
+        store.record(topic, canonical[1], "fresh-sid", "m2", "new")
+        QR._adopt_legacy_session(store, topic, canonical, root_id="root",
+                                 unit_id="u1", role="executor", task_id="build")
+        self.assertEqual(store.get(*canonical), "fresh-sid")
 
     def test_resumed_session_usage_records_delta_not_cumulative_total(self):
         from agent_stack.agents import context as CTX
@@ -789,7 +832,8 @@ class QuadStepTests(unittest.TestCase):
 
         def checker(material, **kw):
             materials.append(material)
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = self.context(name, checker=checker)
         action, why = QR._final_review(ctx, qs.load("root"))
@@ -841,7 +885,8 @@ class QuadStepTests(unittest.TestCase):
                 def checker(*a, _gate=gate, **kw):
                     if kw.get("gate") == _gate:
                         return {"verdict": "reject", "reasons": ["blocked"]}
-                    return {"verdict": "pass", "reasons": []}
+                    return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
                 result = run_once(name, topics=self.store,
                                   ctx=self.context(name, checker=checker), max_steps=30)
                 self.assertEqual(result["outcome"], "FAILED")
@@ -910,7 +955,8 @@ class QuadStepTests(unittest.TestCase):
             if kw.get("gate") == "macro" and rejects["left"] > 0:
                 rejects["left"] -= 1
                 return {"verdict": "reject", "reasons": ["覆盖矩阵不完整"]}
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = self.context(name, checker=checker)
         ctx.llm = self.llm_factory(children=[{"name": "u1", "goal": "u1"},
@@ -1074,7 +1120,8 @@ class QuadStepTests(unittest.TestCase):
         def checker(*a, **kw):
             if kw.get("gate") == "discovery":
                 return {"verdict": "reject", "reasons": ["blocked"]}
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         result = run_once(name, topics=self.store,
                           ctx=self.context(name, checker=checker,
                                            task_kind="explorer"), max_steps=30)
@@ -1115,7 +1162,8 @@ class QuadStepTests(unittest.TestCase):
         def checker(material, **kw):
             calls.append(kw)
             materials.append((kw.get("gate"), material, kw))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         ctx = QuadContext(self.store, name, "root", self.llm_factory(), session,
                           checker, max_check_rounds=2, max_units=10, max_depth=2)
         run_once(name, topics=self.store, ctx=ctx, max_steps=30)
@@ -1187,7 +1235,8 @@ class QuadStepTests(unittest.TestCase):
         captured = []
         def checker(material, **kw):
             captured.append((kw.get("gate"), material, kw))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         ctx = QuadContext(self.store, name, "root", self.llm_factory(),
                           self.session_factory(), checker,
                           max_check_rounds=2, max_units=10, max_depth=2)
@@ -1226,7 +1275,8 @@ class QuadStepTests(unittest.TestCase):
             return {"subdivide": False, "reason": "leaf", "children": []}
         def checker(material, **kw):
             seen_gates.append(kw.get("gate"))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         ctx = QuadContext(self.store, name, "root", llm, self.session_factory(),
                           checker, max_check_rounds=2, max_units=10, max_depth=2)
         result = run_once(name, topics=self.store, ctx=ctx, max_steps=8)
@@ -1241,7 +1291,8 @@ class QuadStepTests(unittest.TestCase):
         seen = []
         def checker(material, **kw):
             seen.append(kw)
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         from agent_stack.flow import quad_runner as QR
         ctx = self.context(name, checker=checker,
                            require_independent_checker=True)
@@ -1528,7 +1579,8 @@ class QuadStepTests(unittest.TestCase):
         def checker(material, **kw):
             if kw.get("gate") == "assembly":
                 assembly_calls.append(material)
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         ctx = self.context(name, checker=checker)
         roles = []
         base_session = ctx.session
@@ -1554,7 +1606,8 @@ class QuadStepTests(unittest.TestCase):
         gates = []
         def checker(material, **kw):
             gates.append(kw.get("gate"))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
         def llm(prompt, *, kind="", **kw):
             if kind == "plan":
                 return {"mode": "executing", "tasks": [
@@ -2071,7 +2124,8 @@ class QuadStepTests(unittest.TestCase):
 
         def checker(material, **kw):
             gates.append(kw.get("gate"))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = QuadContext(self.store, name, "root", llm, session, checker,
                           max_check_rounds=2, max_units=10, max_depth=2)
@@ -2162,7 +2216,8 @@ class QuadStepTests(unittest.TestCase):
 
         def checker(material, **kw):
             gates.append(kw.get("gate"))
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = QuadContext(self.store, name, "root", llm, session, checker,
                           max_check_rounds=2, max_units=10, max_depth=2)
@@ -2180,7 +2235,8 @@ class QuadStepTests(unittest.TestCase):
         unit = qs.update("root", expected_rev=unit.rev, execution_mode="full")
         seen = []
         ctx = self.context(name, checker=lambda material, **kw: (
-            seen.append(kw) or {"verdict": "pass", "reasons": []}))
+            seen.append(kw) or {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}))
         with patch.object(QR, "_available_model_families",
                           return_value={"fam-a", "fam-b"}):
             QR._check(ctx, qs.load("root"), "C1", "plan", "m", "producer")

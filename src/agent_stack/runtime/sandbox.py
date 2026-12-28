@@ -361,6 +361,10 @@ def _path_reject_reason(resolved: Path, *, secret_files: bool = False,
     s = str(resolved)
     if s in _SYSTEM_SENSITIVE_ROOTS:
         return "根目录被拒绝" if s == "/" else f"系统敏感根被拒绝（{s}）"
+    if resolved.parent == resolved:
+        # Windows 盘符根（C:\\ / D:\\）没有父级，与 POSIX "/" 同罪：
+        # 只比对字面 "/" 会让 Windows 上 cwd=根目录绕过拒绝。
+        return f"根目录被拒绝（{s}）"
     if resolved in _home_roots():
         return "宿主 HOME 本身被拒绝"
     parts = resolved.parts

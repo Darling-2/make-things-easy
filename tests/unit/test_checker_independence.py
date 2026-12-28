@@ -10,8 +10,9 @@ evidence_coverage 低时 pass 降级。
   pass 阈值由 0.5 抬到 0.75。
 - evidence_coverage 低于阈值（standard/full 0.5、降级时 0.75）的
   pass 降为 rework，标注 low_evidence_downgrade + reasons。
-- 无 confidence/evidence_coverage 字段（缺席/None）的旧/假判定
-  不惩罚：量不到 ≠ 低。
+- 多家族（未降级）时无 confidence/evidence_coverage 字段（缺席/None）
+  的判定不惩罚：量不到 ≠ 低；单家族降级时 fail-closed：缺数值评分
+  无法核对 0.75 阈值，pass 降为 rework 并标 missing_scores_downgrade。
 
 ctx/checker fake 的构造复用 test_quad_unit.QuadStepTests 的形态：
 真 TopicStore/QuadStore 落临时目录，checker 换成记录 kwargs 的桩，
@@ -231,28 +232,47 @@ class CheckerIndependenceTests(unittest.TestCase):
         self.assertTrue(verdict["low_confidence_downgrade"])
         self.assertNotIn("low_evidence_downgrade", verdict)
 
-    # ── 无字段不惩罚（兼容旧/假判定） ───────────────────────────
-    def test_missing_fields_are_not_punished(self):
-        for families in ({"fam-a", "fam-b"}, {"fam-a"}):
-            for verdict_in in ({"verdict": "pass", "reasons": []},
-                               {"verdict": "pass", "reasons": [],
-                                "confidence": None,
-                                "evidence_coverage": None}):
-                with self.subTest(families=families, verdict=verdict_in):
-                    _name, qs, make_ctx = self._topic(mode="standard")
-                    ctx, _seen = make_ctx(verdict_in)
-                    with patch.object(QR, "_available_model_families",
-                                      return_value=families):
-                        verdict, passed, infra = QR._check(
-                            ctx, qs.load("root"), "C1", "plan", "material",
-                            "producer")
-                    self.assertTrue(passed)
-                    self.assertFalse(infra)
-                    self.assertNotIn("low_confidence_downgrade", verdict)
-                    self.assertNotIn("low_evidence_downgrade", verdict)
-                    # 单家族仍如实标注降级，只是不因缺字段误杀 pass。
-                    self.assertEqual(bool(verdict.get("family_degraded")),
-                                     len(families) == 1)
+    # ── 缺字段：多家族不惩罚；单家族降级 fail-closed ────────────
+    def test_missing_fields_not_punished_with_independent_family(self):
+        for verdict_in in ({"verdict": "pass", "reasons": []},
+                           {"verdict": "pass", "reasons": [],
+                            "confidence": None,
+                            "evidence_coverage": None}):
+            with self.subTest(verdict=verdict_in):
+                _name, qs, make_ctx = self._topic(mode="standard")
+                ctx, _seen = make_ctx(verdict_in)
+                with patch.object(QR, "_available_model_families",
+                                  return_value={"fam-a", "fam-b"}):
+                    verdict, passed, infra = QR._check(
+                        ctx, qs.load("root"), "C1", "plan", "material",
+                        "producer")
+                self.assertTrue(passed)
+                self.assertFalse(infra)
+                self.assertNotIn("low_confidence_downgrade", verdict)
+                self.assertNotIn("low_evidence_downgrade", verdict)
+                self.assertNotIn("missing_scores_downgrade", verdict)
+
+    def test_missing_scores_fail_closed_under_family_degraded(self):
+        for verdict_in in ({"verdict": "pass", "reasons": []},
+                           {"verdict": "pass", "reasons": [],
+                            "confidence": None,
+                            "evidence_coverage": None}):
+            with self.subTest(verdict=verdict_in):
+                _name, qs, make_ctx = self._topic(mode="standard")
+                ctx, _seen = make_ctx(verdict_in)
+                with patch.object(QR, "_available_model_families",
+                                  return_value={"fam-a"}):
+                    verdict, passed, infra = QR._check(
+                        ctx, qs.load("root"), "C1", "plan", "material",
+                        "producer")
+                # 单家族降级下缺评分无法核对 0.75 阈值：不能默认放行。
+                self.assertFalse(passed)
+                self.assertFalse(infra)
+                self.assertTrue(verdict["family_degraded"])
+                self.assertTrue(verdict["missing_scores_downgrade"])
+                reasons = "；".join(verdict["reasons"])
+                self.assertIn("缺少数值评分", reasons)
+                self.assertIn("0.75", reasons)
 
     # ── direct 保持配置口径 ─────────────────────────────────────
     def test_direct_keeps_config_semantics(self):

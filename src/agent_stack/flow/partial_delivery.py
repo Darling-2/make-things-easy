@@ -1,0 +1,286 @@
+"""失败子 Unit 的结构化处置通道（partial_delivery.json）。
+
+为什么需要这个模块
+------------------
+`_waiting_children` 把失败子 Unit 的缺口写进父节点 private 区的
+`partial_delivery.json`，并要求父级显式落 disposition（degraded / pruned /
+replaced_by）才能通过评分卡 `tree` 检查。但此前没有任何写入口：父级
+executor 在 workspace 里工作，无法改 topic private 文件；结果只能靠人工
+手改 JSON，正常流程里"显式降级"走不通。
+
+两条写入路径共用本模块的校验与落盘：
+  · 父级 executor 在最终回复末尾附 ``PARTIAL_DISPOSITION_JSON:`` 声明；
+  · 控制面/测试直接调 :func:`apply_entries`。
+
+校验口径与 ``delivery_standard.partial_dispositions`` 一致：只能处置本父级
+partial_delivery.json 里已列出的失败子 Unit；degraded/pruned 必须有非空
+未满足验收清单；replaced_by 必须指向 COMPLETED 的 Unit。非法声明整批拒绝
+（不部分应用），并落事件留痕。
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from agent_stack.flow.delivery_standard import PARTIAL_DISPOSITIONS
+from agent_stack.store.jsonio import atomic_json, read_json
+
+MARKER = "PARTIAL_DISPOSITION_JSON"
+
+
+def parse_disposition_request(text) -> tuple[list[dict] | None, list[str]]:
+    """解析输出中的 PARTIAL_DISPOSITION_JSON 标记。
+
+    返回 (entries, problems)。未出现标记 → (None, [])；出现但结构非法 →
+    (None, problems)。容忍 JSON 后面的 Markdown 围栏或后续标记文本。
+    """
+    raw = str(text or "")
+    pos = raw.rfind(MARKER)
+    if pos < 0:
+        return None, []
+    payload = raw[pos + len(MARKER):].lstrip()
+    payload = re.sub(r"^[:：]\s*", "", payload)
+    payload = re.sub(r"^```(?:json)?\s*", "", payload)
+    try:
+        data, _end = json.JSONDecoder().raw_decode(payload)
+    except (TypeError, ValueError) as exc:
+        return None, [f"PARTIAL_DISPOSITION_JSON 不是合法 JSON：{exc}"]
+    if not isinstance(data, dict):
+        return None, ["PARTIAL_DISPOSITION_JSON 必须是对象"]
+    items = data.get("failed")
+    if not isinstance(items, list) or not items:
+        return None, ["PARTIAL_DISPOSITION_JSON.failed 必须是非空数组"]
+    out: list[dict] = []
+    problems: list[str] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            problems.append(f"failed[{i}] 必须是对象")
+            continue
+        uid = str(item.get("unit_id") or "").strip()
+        disp = str(item.get("disposition") or "").strip()
+        if not uid:
+            problems.append(f"failed[{i}] 缺 unit_id")
+        if disp not in PARTIAL_DISPOSITIONS:
+            problems.append(f"failed[{i}] disposition 不合法：{disp!r}")
+        unmet = item.get("unmet_acceptance")
+        if unmet is not None and not isinstance(unmet, list):
+            problems.append(f"failed[{i}] unmet_acceptance 必须是数组")
+            unmet = []
+        out.append({
+            "unit_id": uid, "disposition": disp,
+            "unmet_acceptance": [str(x).strip() for x in (unmet or [])
+                                 if str(x).strip()],
+            "replaced_by": str(item.get("replaced_by") or "").strip(),
+        })
+    if problems:
+        return None, problems
+    return out, []
+
+
+def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
+                  source: str = "parent") -> dict:
+    """把处置声明写入父节点 partial_delivery.json（整批校验后一次落盘）。"""
+    from agent_stack.store.quad import QuadStore
+    qs = QuadStore(store, topic)
+    node = store.dir(topic) / "nodes" / parent_id
+    path = node / "partial_delivery.json"
+    if not path.is_file():
+        return {"applied": [],
+                "problems": ["没有 partial_delivery.json（无失败子 Unit 待处置）"]}
+    rec = read_json(path, None, errors="replace")
+    if not isinstance(rec, dict):
+        return {"applied": [], "problems": ["partial_delivery.json 不是对象"]}
+    failed_rows = rec.get("failed")
+    if not isinstance(failed_rows, list) or not failed_rows:
+        return {"applied": [], "problems": ["partial_delivery.json 没有 failed 记录"]}
+    rows = [dict(r) for r in failed_rows if isinstance(r, dict)]
+    idx_by_id = {str(r.get("unit_id") or ""): i
+                 for i, r in enumerate(rows)
+                 if str(r.get("unit_id") or "")}
+    try:
+        by_unit = {u.unit_id: u for u in qs.list()}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到账本=校验不了替代者，按拒绝上报）
+        return {"applied": [],
+                "problems": [f"Unit 账本读不出：{type(exc).__name__}: {exc}"]}
+    applied: list[dict] = []
+    problems: list[str] = []
+    seen: set[str] = set()
+    for entry in entries or []:
+        uid = str(entry.get("unit_id") or "").strip()
+        if not uid:
+            problems.append("处置条目缺 unit_id")
+            continue
+        if uid in seen:
+            problems.append(f"重复处置同一失败子 Unit：{uid}")
+            continue
+        seen.add(uid)
+        if uid not in idx_by_id:
+            problems.append(f"不是本父级的失败子 Unit：{uid}")
+            continue
+        row = rows[idx_by_id[uid]]
+        disp = str(entry.get("disposition") or "").strip()
+        if disp not in PARTIAL_DISPOSITIONS:
+            problems.append(f"{uid}: disposition 不合法：{disp!r}")
+            continue
+        unmet = [str(x).strip() for x in (entry.get("unmet_acceptance") or [])
+                 if str(x).strip()]
+        if not unmet:
+            unmet = [str(x).strip() for x in
+                     (row.get("unmet_acceptance") or []) if str(x).strip()]
+        if disp in ("degraded", "pruned") and not unmet:
+            problems.append(f"{uid}: {disp} 必须列出未满足验收清单")
+            continue
+        repl = str(entry.get("replaced_by") or "").strip()
+        if disp == "replaced_by":
+            if not repl:
+                problems.append(f"{uid}: replaced_by 缺替代 Unit ID")
+                continue
+            ru = by_unit.get(repl)
+            if ru is None or str(ru.phase or "") != "COMPLETED":
+                problems.append(f"{uid}: replaced_by={repl} 不是已完成 Unit")
+                continue
+        row.update({
+            "disposition": disp,
+            "unmet_acceptance": unmet[:20],
+            "replaced_by": repl if disp == "replaced_by" else "",
+            "disposed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "disposed_source": str(source or "parent")[:40],
+        })
+        applied.append({"unit_id": uid, "disposition": disp,
+                        "replaced_by": row["replaced_by"]})
+    if problems:
+        return {"applied": [], "problems": problems}
+    if not applied:
+        return {"applied": [], "problems": ["没有可应用的处置条目"]}
+    rec = {**rec, "failed": rows}
+    atomic_json(path, rec, indent=2, sort_keys=True, trailing_newline=True)
+    try:
+        qs.append_event(parent_id, {
+            "event": "unit.partial.disposition_applied",
+            "source": str(source or "parent")[:40],
+            "applied": applied})
+    except Exception:  # noqa: BLE001  # noqa: swallow（事件写入失败不回滚已落盘处置）
+        pass
+    return {"applied": applied, "problems": []}
+
+
+def apply_from_outputs(store, topic: str, parent_id: str, role: str,
+                       tasks: list, runs: dict, *,
+                       source: str = "parent") -> int:
+    """执行期解析父级 executor 输出里的处置声明并落盘，返回应用条数。
+
+    只在父节点已有 partial_delivery.json 且尚有失败子 Unit 未处置时工作；
+    声明非法时整批拒绝并落事件，不阻断执行（评分卡 tree 检查仍会硬拦）。
+    """
+    if role != "executor":
+        return 0
+    path = store.dir(topic) / "nodes" / parent_id / "partial_delivery.json"
+    if not path.is_file():
+        return 0
+    rec = read_json(path, None, errors="replace")
+    if not isinstance(rec, dict) or not isinstance(rec.get("failed"), list):
+        return 0
+    failed_rows = [r for r in rec.get("failed") or [] if isinstance(r, dict)]
+    if not failed_rows:
+        return 0
+    pending = False
+    for row in failed_rows:
+        disp = str(row.get("disposition") or "").strip()
+        unmet = [str(x).strip() for x in (row.get("unmet_acceptance") or [])
+                 if str(x).strip()]
+        if disp not in PARTIAL_DISPOSITIONS:
+            pending = True
+            break
+        if disp in ("degraded", "pruned") and not unmet:
+            pending = True
+            break
+    if not pending:
+        return 0
+    entries: list[dict] = []
+    problems: list[str] = []
+    for task in tasks or []:
+        if not isinstance(task, dict) or task.get("kind") != "executor":
+            continue
+        row = (runs or {}).get(task.get("id")) or {}
+        if not isinstance(row, dict) or row.get("status") != "completed":
+            continue
+        req, found = parse_disposition_request(row.get("output"))
+        if found:
+            problems.extend(f"{task.get('id')}: {x}" for x in found)
+        elif req:
+            entries.extend(req)
+    if problems:
+        try:
+            from agent_stack.store.quad import QuadStore
+            QuadStore(store, topic).append_event(parent_id, {
+                "event": "unit.partial.disposition_rejected",
+                "problems": problems[:6]})
+        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不阻断执行）
+            pass
+        return 0
+    if not entries:
+        return 0
+    out = apply_entries(store, topic, parent_id, entries, source=source)
+    if out.get("problems"):
+        try:
+            from agent_stack.store.quad import QuadStore
+            QuadStore(store, topic).append_event(parent_id, {
+                "event": "unit.partial.disposition_rejected",
+                "problems": list(out["problems"])[:6]})
+        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不阻断执行）
+            pass
+        return 0
+    return len(out.get("applied") or [])
+
+
+def apply_from_outputs_safe(store, topic: str, parent_id: str, role: str,
+                            tasks: list, runs: dict) -> int:
+    """runner 调用入口：任何解析/落盘异常只留痕，不阻断执行。"""
+    try:
+        return apply_from_outputs(store, topic, parent_id, role, tasks, runs)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（处置解析失败不阻断执行）
+        try:
+            from agent_stack.store.quad import QuadStore
+            QuadStore(store, topic).append_event(parent_id, {
+                "event": "unit.partial.disposition_error",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不阻断执行）
+            pass
+        return 0
+
+
+def _main(argv=None) -> int:
+    """人工/脚本入口：python -m agent_stack.flow.partial_delivery ..."""
+    import argparse
+
+    from agent_stack.store.topic import TopicStore
+    ap = argparse.ArgumentParser(
+        prog="partial_delivery",
+        description="写入失败子 Unit 的结构化处置（partial_delivery.json）")
+    ap.add_argument("--topic", required=True)
+    ap.add_argument("--parent", required=True)
+    ap.add_argument("--unit", required=True)
+    ap.add_argument("--disposition", required=True, choices=list(PARTIAL_DISPOSITIONS))
+    ap.add_argument("--unmet", action="append", default=[])
+    ap.add_argument("--replaced-by", default="")
+    a = ap.parse_args(argv)
+    out = apply_entries(
+        TopicStore(), a.topic, a.parent,
+        [{"unit_id": a.unit, "disposition": a.disposition,
+          "unmet_acceptance": a.unmet, "replaced_by": a.replaced_by}],
+        source="cli")
+    if out.get("problems"):
+        for p in out["problems"]:
+            print(f"✗ {p}")
+        return 1
+    print(f"✓ 已处置 {a.unit}: {a.disposition}")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_main())
+
+
+__all__ = ["MARKER", "parse_disposition_request", "apply_entries",
+           "apply_from_outputs", "apply_from_outputs_safe"]

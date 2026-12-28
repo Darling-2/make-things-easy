@@ -7,6 +7,7 @@
 每个模块打印三行：输入 / 输出 / 判定。
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -19,7 +20,13 @@ sys.path.insert(0, str(STACK / "src"))
 from _fixtures import offline_model_config
 offline_model_config()
 
-RESULTS = []
+RESULTS: list[tuple[str, bool]] = []
+NA: list[tuple[str, str]] = []
+
+#: 加固部署机基线（无免密 sudo、docker 组已摘、已部署服务）。CI runner 与
+#: 开发机不是加固主机：这类基线探针记 n/a，不冒充通过也不误报为模块回归；
+#: 在真实部署机上设 AGENT_STACK_HOST_BASELINE=1 强制断言。
+HOST_BASELINE_STRICT = os.environ.get("AGENT_STACK_HOST_BASELINE") == "1"
 
 
 def sec(name: str, desc: str) -> None:
@@ -30,10 +37,19 @@ def sec(name: str, desc: str) -> None:
     print("=" * 66)
 
 
-def probe(label: str, inp: str, out: str, ok: bool) -> None:
-    RESULTS.append((label, ok))
-    mark = "✓" if ok else "✗"
-    print(f"  {mark} {label}")
+def probe(label: str, inp: str, out: str, ok: bool, *,
+          host_baseline: bool = False) -> None:
+    if ok:
+        RESULTS.append((label, True))
+        mark = "✓"
+    elif host_baseline and not HOST_BASELINE_STRICT:
+        NA.append((label, out))
+        mark = "–"
+    else:
+        RESULTS.append((label, False))
+        mark = "✗"
+    print(f"  {mark} {label}" + ("（n/a：环境基线不满足，非模块接口失败）"
+                                 if mark == "–" else ""))
     print(f"      输入: {inp}")
     print(f"      输出: {out}")
 
@@ -220,16 +236,25 @@ def t_sandbox() -> None:
     try:
         from agent_stack.runtime import sandbox as SB
         argv, note = SB.wrap("echo hi", HOME)
-        probe("sandbox.wrap(cmd, wd) → bwrap argv", "'echo hi'",
-              f"{'bwrap' in ' '.join(argv)}｜{note[:40]}", "bwrap" in " ".join(argv))
+        joined = " ".join(argv)
+        if SB.BWRAP:
+            ok = "bwrap" in joined and "已隔离" in note
+            shown = f"bwrap｜{note[:40]}"
+        else:
+            # 没装 bwrap：契约是「明确标注未隔离、不静默假装隔离」，
+            # 而不是每台机器都必须装 bwrap。
+            ok = "bwrap" not in joined and "未隔离" in note
+            shown = f"无 bwrap 降级标注｜{note[:60]}"
+        probe("sandbox.wrap(cmd, wd) → bwrap argv 或明确降级标注",
+              "'echo hi'", shown, ok)
     except Exception as e:
         probe("sandbox.wrap()", "'echo hi'", f"异常 {type(e).__name__}: {e}", False)
 
     # 实测：无密码 sudo 必须失败（不用管道，否则 rc 是 head 的）
     r = subprocess.run(["sudo", "-n", "id"], capture_output=True, text=True, timeout=30)
     out = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " ")[:80]
-    probe("无密码 sudo 被拒", "sudo -n id",
-          f"rc={r.returncode} {out}", r.returncode != 0)
+    probe("无密码 sudo 被拒（加固部署机基线）", "sudo -n id",
+          f"rc={r.returncode} {out}", r.returncode != 0, host_baseline=True)
 
     # 特权通路：白名单外的子命令必须拒绝
     r2 = subprocess.run(["sudo", "-n", "/usr/local/bin/priv-exec", "definitely-not-allowed"],
@@ -240,8 +265,8 @@ def t_sandbox() -> None:
 
     # docker 组已摘
     r3 = subprocess.run(["docker", "ps"], capture_output=True, text=True, timeout=30)
-    probe("docker 不可直连（组已摘）", "docker ps",
-          f"rc={r3.returncode}", r3.returncode != 0)
+    probe("docker 不可直连（组已摘，加固部署机基线）", "docker ps",
+          f"rc={r3.returncode}", r3.returncode != 0, host_baseline=True)
 
 
 # ── 6. 恢复与金丝雀 ────────────────────────────────────────────
@@ -252,8 +277,9 @@ def t_recover() -> None:
                        capture_output=True, text=True, timeout=180)
     out = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
     tail = out[-1][:90] if out else ""
-    probe("recover --status → 只读自检", "recover.py --status",
-          f"rc={r.returncode} {round(time.time()-t0,1)}s | {tail}", r.returncode == 0)
+    probe("recover --status → 只读自检（已部署主机）", "recover.py --status",
+          f"rc={r.returncode} {round(time.time()-t0,1)}s | {tail}",
+          r.returncode == 0, host_baseline=True)
 
     r2 = subprocess.run([sys.executable, str(STACK / "scripts" / "canary.py"), "check"],
                         capture_output=True, text=True, timeout=240)
@@ -303,11 +329,16 @@ def main() -> int:
     bad = len(RESULTS) - ok
     print()
     print("=" * 66)
-    print(f"结果：{ok} 通过 / {bad} 失败（共 {len(RESULTS)} 项）")
+    print(f"结果：{ok} 通过 / {bad} 失败 / {len(NA)} 不适用"
+          f"（共 {len(RESULTS) + len(NA)} 项）")
     if bad:
         for label, o in RESULTS:
             if not o:
                 print(f"  ✗ {label}")
+    if NA:
+        print("不适用（环境基线探针；加固部署机设 AGENT_STACK_HOST_BASELINE=1 强制断言）：")
+        for label, why in NA:
+            print(f"  – {label}: {why[:140]}")
     return 0 if bad == 0 else 1
 
 

@@ -1,0 +1,14 @@
+# 冻结区与核心边界由 Maintainer 亲自审批；其余路径开放给 Reviewer。
+* @Darling-2
+
+/src/agent_stack/contracts/ @Darling-2
+/src/agent_stack/ports/ @Darling-2
+/src/agent_stack/runtime/ @Darling-2
+/src/agent_stack/store/ @Darling-2
+/src/agent_stack/ops/checker.py @Darling-2
+/src/agent_stack/ops/privacy.py @Darling-2
+/src/agent_stack/flow/quad_runner.py @Darling-2
+/bin/agent-stack @Darling-2
+/config/frozen.json @Darling-2
+/config/limits.json @Darling-2
+/.github/workflows/ @Darling-2

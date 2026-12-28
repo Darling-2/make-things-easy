@@ -139,7 +139,8 @@ def read_sse(resp, *, stall_s: float = 0.0,
         finally:
             q.put(("eof", None))
 
-    threading.Thread(target=_pump, daemon=True).start()
+    pump = threading.Thread(target=_pump, daemon=True)
+    pump.start()
     last_activity = started
     poll = 0.2 if (stall_s and stall_s > 0) else 0.5
     finished = {"clean": False}
@@ -240,12 +241,20 @@ def read_sse(resp, *, stall_s: float = 0.0,
                 state["reasoning"].append(delta["reasoning"])
             _append_tool_calls(state, delta.get("tool_calls"))
     finally:
-        if not finished["clean"]:
+        aborted = not finished["clean"]
+        if aborted:
             _abort(resp)
-        try:
-            resp.close()
-        except Exception:  # noqa: BLE001  # noqa: swallow（关闭已断连接失败无可挽回）
-            pass
+            # Windows 上 shutdown 不保证唤醒阻塞在 recv 的读线程；此时
+            # resp.close() 会等读线程持有的 BufferedReader 锁直到对端
+            # 断开（实测 4s，远晚于事件级早断窗口）。底层 socket 已由
+            # _abort 关闭，daemon 读线程会随对端断开退出——不等它，
+            # 否则"早断"在 Windows 上退化成等满整段静默。
+            pump.join(timeout=0.2)
+        if not aborted or not pump.is_alive():
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001  # noqa: swallow（关闭已断连接失败无可挽回）
+                pass
 
     data, err = _finalize(state)
     meta = _meta("")

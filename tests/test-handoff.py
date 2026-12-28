@@ -408,6 +408,55 @@ def test_summarize_prefers_old_session_self_summary():
         check("退回路径读了会话库", mk_t.call_count >= 1, str(mk_t.call_count))
 
 
+def test_context_handoff_only_after_compression() -> None:
+    """用户口径：handoff 只因同一会话压缩多次触发；有压缩遥测时单次超窗不换人。"""
+    import sqlite3
+    import tempfile
+    from agent_stack.agents import context as CTX
+
+    base = Path(tempfile.mkdtemp(prefix="handoff-compress-"))
+    try:
+        db = base / "state.db"
+        con = sqlite3.connect(db)
+        con.execute("create table sessions(id text, input_tokens int, output_tokens int)")
+        con.execute("create table session_model_usage(session_id text, task text)")
+        con.execute("insert into sessions values('s-big', 200000, 10)")
+        con.execute("insert into sessions values('s-comp', 5000, 10)")
+        con.execute("insert into session_model_usage values('s-comp','compression')")
+        con.commit()
+        con.close()
+        t = CTX.ContextTracker(dbs=[db], window=1000, compress_limit=2)
+        b_big = t.budget("s-big")
+        check("有压缩遥测：超窗但 0 次压缩不交接", not b_big.should_handoff,
+              b_big.explain())
+        check("压缩计数如实为 0（有遥测时不拿超窗顶替）",
+              b_big.compress_count == 0, str(b_big.compress_count))
+        b_one = t.budget("s-comp")
+        check("压缩 1 次（<limit=2）仍不交接", not b_one.should_handoff,
+              b_one.explain())
+        con = sqlite3.connect(db)
+        con.execute("insert into session_model_usage values('s-comp','compression')")
+        con.commit()
+        con.close()
+        b_two = t.budget("s-comp")
+        check("同会话压缩 2 次触发交接",
+              b_two.should_handoff and "压缩 2 次" in b_two.explain()
+              and b_two.compress_count == 2, b_two.explain())
+
+        db2 = base / "state2.db"
+        con = sqlite3.connect(db2)
+        con.execute("create table sessions(id text, input_tokens int, output_tokens int)")
+        con.execute("insert into sessions values('s-old', 200000, 10)")
+        con.commit()
+        con.close()
+        t2 = CTX.ContextTracker(dbs=[db2], window=1000, compress_limit=2)
+        b2 = t2.budget("s-old")
+        check("压缩遥测不可用时超窗兜底交接",
+              b2.should_handoff and "遥测不可用" in b2.explain(), b2.explain())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main() -> int:
     test_facts_lists_commands()
     test_summarize_pkg_keeps_verify()
@@ -417,6 +466,7 @@ def main() -> int:
     test_act_breaks_rehandoff_loop()
     test_budget_missing_session_does_not_handoff()
     test_act_handoff_cap_blocks_instead_of_looping()
+    test_context_handoff_only_after_compression()
     return H.summary()
 
 

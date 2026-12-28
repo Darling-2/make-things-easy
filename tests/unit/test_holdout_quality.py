@@ -79,6 +79,34 @@ class AssessTests(unittest.TestCase):
         self.assertEqual(q["removed_redundant"], 2)
         self.assertEqual(q["status"], "strong")
 
+    def test_same_target_behavior_assertions_are_not_redundant(self):
+        # 同目标文件的 behavior 命令若断言不同，删掉会削弱隐藏判据覆盖。
+        c1 = ("python3 -c \"import app; assert app.answer() == 42\" "
+              "dist/app.py")
+        c2 = ("python3 -c \"import app; assert app.double(3) == 6\" "
+              "dist/app.py")
+        self.assertEqual(HQ.classify(c1), "behavior")
+        self.assertEqual(HQ.classify(c2), "behavior")
+        self.assertEqual(HQ.targets(c1), HQ.targets(c2))
+        kept, q = HQ.assess([c1, c2], runner=fake_runner({}))
+        self.assertEqual(kept, [c1, c2])
+        self.assertEqual(q["removed_redundant"], 0)
+        self.assertEqual(q["status"], "strong")
+
+    def test_probe_isolates_each_command_in_fresh_empty_dir(self):
+        seen = []
+
+        def runner(cmd, wd):
+            seen.append((cmd, wd, sorted(p.name for p in wd.iterdir())))
+            if cmd == "first":
+                (wd / "leftover.txt").write_text("x", encoding="utf-8")
+            return False, "✗ rc=1"
+
+        out = HQ.probe_initial(["first", "second"], runner=runner)
+        self.assertEqual(out, ["fail", "fail"])
+        self.assertEqual([row[2] for row in seen], [[], []])
+        self.assertNotEqual(seen[0][1], seen[1][1])
+
     def test_env_unknown_not_removed_but_weak(self):
         kept, q = HQ.assess([BEHAVIOR],
                             runner=fake_runner({BEHAVIOR: "env"}))

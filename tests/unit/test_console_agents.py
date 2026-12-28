@@ -75,6 +75,26 @@ for _d in (home / "life", home / "topics", root / "config", empty_bin,
 
 
 def _shim(name: str, body: str) -> None:
+    """在临时 PATH 目录放一个当前平台可执行的假 CLI。
+
+    Windows 不认无扩展名的 `#!/bin/sh`（shutil.which 按 PATHEXT 找
+    .exe/.cmd），必须写 .cmd 批处理，否则发现逻辑永远看不到它。
+    """
+    if os.name == "nt":
+        lines = []
+        for part in body.split(";"):
+            token = part.strip()
+            if not token:
+                continue
+            if token.startswith("exit "):
+                lines.append(f"exit /b {token.split(None, 1)[1]}")
+            elif token.startswith("echo "):
+                lines.append("echo " + token[5:].strip().replace('"', ""))
+            else:
+                lines.append(token)
+        (shim_bin / f"{name}.cmd").write_text(
+            "@echo off\r\n" + "\r\n".join(lines) + "\r\n", encoding="utf-8")
+        return
     p = shim_bin / name
     p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
     p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

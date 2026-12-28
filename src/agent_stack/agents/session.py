@@ -58,6 +58,7 @@ from typing import Any, Callable
 # agents 层只负责"扮演一个角色起一次会话"的编排，不再自己实现 IO。
 from agent_stack.ports.session import (
     SessionStore,
+    is_local_handle,
     latest_session_id,
     session_exists,
     topics_root,
@@ -273,6 +274,36 @@ def _apply_output_guardrail(rc: int, out: str, error: str, *, role: str,
     return rc, out, error, hits
 
 
+def _maybe_wrap_history_driver(driver, log: Callable[[str], None]):
+    """给未包装、无自带会话库的外部驱动套上跨轮历史存储/回放。
+
+    规则：
+    - 已经被 `opts.session_items` / `session_replay` 包装过的不再重复包
+      （`SessionHistoryDriver` 本身已支持 `req.history_key`）；
+    - 用户显式 `opts.session_items: false`、或环境变量
+      `AGENT_STACK_SESSION_HISTORY=0/off/false/no` 时退出；
+    - `openai_agents` 自带 SDK Session（`session_opts` 非空）时不包装，
+      避免触发“会话历史双开”拦截；
+    - 包装层只在 `req.resume` 为空（对端没有可续的原生会话 id）时回放历史，
+      不会给已持有服务端状态的 HTTP agent 重复灌上下文。
+    """
+    try:
+        from agent_stack.agents.drivers.session_history import (
+            SessionHistoryDriver)
+        if isinstance(driver, SessionHistoryDriver):
+            return driver
+        hopts = getattr(driver, "history_opts", None) or {}
+        env_flag = os.environ.get("AGENT_STACK_SESSION_HISTORY", "").strip().lower()
+        if env_flag in ("0", "off", "false", "no"):
+            return driver
+        if hopts.get("session_items") is False or getattr(driver, "session_opts", None):
+            return driver
+        return SessionHistoryDriver(driver, replay_resume=False)
+    except Exception as exc:  # noqa: swallow（包装失败退回原驱动直跑，不阻断会话）
+        log(f"  ! 跨轮历史包装不可用（{type(exc).__name__}），本轮原样调用驱动")
+        return driver
+
+
 def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                     timeout: int, difficulty: str, session, store,
                     model: str, log: Callable[[str], None], fresh: bool,
@@ -296,13 +327,28 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     if sandbox:
         log(f"  ! {role} 走壳内外部 agent {label}："
             f"隔离由对方运行时提供，本机不再套 bwrap")
+    # 本地化身句柄：无状态外部驱动（如 OpenAI/Anthropic API）不返回服务端
+    # session_id，用化身句柄让同一任 agent 跨轮稳定（`local-...`），交接时
+    # 换成新句柄。远端只收它自己认的原生 resume id，不塞 `local-` 句柄。
+    st = store or SessionStore(topics_root())
+    inc = ""
+    if session and topic_k:
+        try:
+            inc = st.incarnation(topic_k, skey, fresh=bool(fresh))
+        except Exception as exc:  # noqa: swallow（化身句柄是连续性增强，失败退回旧行为）
+            log(f"  ! 化身句柄记录不可用（{type(exc).__name__}），本轮按无本地句柄处理")
+            inc = ""
+    native_resume = "" if is_local_handle(resume_id) else str(resume_id or "")
+    history_key = f"inc:{topic_k}:{skey}:{inc}" if inc else ""
     req = RunRequest(role=role, prompt=prompt, cwd=cwd, timeout=timeout,
-                     model=model, resume=resume_id, topic=topic_k, key=skey,
-                     difficulty=difficulty, toolsets=toolsets or "")
+                     model=model, resume=native_resume, topic=topic_k, key=skey,
+                     difficulty=difficulty, toolsets=toolsets or "",
+                     history_key=history_key)
     modes = _guardrail_modes(log)
     input_hits = _input_prescreen(prompt, log) if "input" in modes else []
+    run_driver = _maybe_wrap_history_driver(driver, log)
     try:
-        res = driver.run(req)
+        res = run_driver.run(req)
         _report_supply_outcome(shell_meta, res.rc == 0, str(res.error or ""))
     except Exception as exc:  # noqa: BLE001
         elapsed = round(time.time() - started, 1)
@@ -328,7 +374,7 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
             {**item, "content": redact(str(item.get("content") or ""))}
             if isinstance(item, dict) else item
             for item in (conversation or [])]
-    sid = str(res.session_id or "")
+    sid = str(res.session_id or "") or inc
     if sid and session:
         try:
             (store or SessionStore(topics_root())).record(
@@ -356,6 +402,18 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                 meta={**res.meta, **shell_meta, **guard_meta,
                       "sandbox": "external"},
                 log=log)
+    if sid and topic_k:
+        try:
+            from agent_stack.agents import context as CTX
+            ctx_tok, comp_delta, comp_known = CTX.api_meter_observation(
+                res.meta, conversation)
+            CTX.record_turn_meter(
+                session_id=sid, topic=topic_k,
+                meter_root=(getattr(store, "root", None) or topics_root()),
+                context_tokens=ctx_tok, compressions_delta=comp_delta,
+                comp_known=comp_known, output_tokens=int(res.output_tokens or 0))
+        except Exception:  # noqa: swallow（计量旁路失败不阻断会话结果）
+            pass
     if USAGE_SINK is not None:
         try:
             USAGE_SINK(role=role, cwd=str(cwd), tin=int(res.input_tokens),
@@ -1396,6 +1454,21 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
                            **guard_meta,
                            "sandbox": sandbox_note or "off",
                            "resumed": resumed}, log=log)
+        if sid and topic_k:
+            try:
+                from agent_stack.agents import context as CTX
+                # 非 Hermes CLI（如 CodeBuddy）的上下文遥测在运行时自己的会话文件里；
+                # 有就读真实 contextTokens 与压缩收缩次数，没有则如实记遥测不可用。
+                cb_ctx, cb_comp, cb_known = CTX.codebuddy_context_meter(sid)
+                CTX.record_turn_meter(
+                    session_id=sid, topic=topic_k,
+                    meter_root=(getattr(store, "root", None) or topics_root()),
+                    context_tokens=(cb_ctx if cb_ctx else None),
+                    compressions_abs=(cb_comp if cb_known else None),
+                    comp_known=(True if cb_known else None),
+                    output_tokens=int(tout or 0))
+            except Exception:  # noqa: swallow（CLI 计量旁路失败不阻断会话结果）
+                pass
         return SessionResult(rc=rc, out=out, model=model, session_id=sid,
                              resumed=resumed, input_tokens=tin,
                              output_tokens=tout, stopped=killed_by_us,

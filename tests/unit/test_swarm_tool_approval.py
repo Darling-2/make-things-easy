@@ -173,12 +173,42 @@ def test_gate_sink(tmp: Path) -> None:
           == TA.content_fingerprint("write_file",
                                     {"path": "a.txt", "content": "hi"}),
           str(gates[0].get("external")))
-    # 重试同一调用复用 pending gate，裁决 allow 后放行
-    t = _resolve_when_pending(life, "allow")
-    out = DG.gate_for_tool_approval(
-        _request(args={"path": "a.txt", "content": "hi"}),
-        life=life, wait_s=15, poll_s=0.02)
-    t.join(timeout=20)
+    # 重试同一调用复用 pending gate，裁决 allow 后放行。
+    # 竞态防护：若裁决线程在主线程 create_gate(dedupe_key) 之前就把 G1 裁成
+    # resolved，dedupe（只复用 status=='pending'）会新建 G2 而裁决线程已退出，
+    # G2 必超时。故裁决线程先等 attached 事件（主线程首次 get_gate 即已进入
+    # 等待循环、已确定复用 G1）再动手，时序完全确定。
+    attached = threading.Event()
+    orig_get_gate = DG.get_gate
+
+    def _wrapped_get_gate(gid, **kw):
+        row = orig_get_gate(gid, **kw)
+        attached.set()
+        return row
+
+    # 直接用 Event 包装 _resolve_when_pending 的底层逻辑：先等 attached 再启动
+    def _synced_resolver(life_p: Path, opt: str) -> threading.Thread:
+        errs: list[str] = []
+
+        def _run():
+            if not attached.wait(timeout=10):
+                errs.append("attached timeout (10s)")
+                return
+            inner = _resolve_when_pending(life_p, opt)
+            inner.join(timeout=20)
+            errs.extend(getattr(inner, "errors", [])[-5:])
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.errors = errs
+        return t
+
+    with patch.object(DG, "get_gate", side_effect=_wrapped_get_gate):
+        t = _synced_resolver(life, "allow")
+        out = DG.gate_for_tool_approval(
+            _request(args={"path": "a.txt", "content": "hi"}),
+            life=life, wait_s=15, poll_s=0.02)
+        t.join(timeout=20)
     check("裁决线程已结束", not t.is_alive())
     check("重试复用 gate 且 allow 放行",
           out["decision"] == "allow"

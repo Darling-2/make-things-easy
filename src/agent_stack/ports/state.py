@@ -33,7 +33,7 @@ def _replace(src: Path, dst: Path) -> None:
         os.replace(src, dst)
         return
     last: OSError | None = None
-    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.3):
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.8, 1.2):
         try:
             os.replace(src, dst)
             return

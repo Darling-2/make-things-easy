@@ -6,6 +6,17 @@
 # Hermes 升级后跑一次 `agent-stack install` 即可恢复。
 set -uo pipefail
 
+# Git Bash 由 Windows 进程（Python subprocess）直接拉起时，PATH 可能只有
+# Windows 路径、缺 MSYS 的 /usr/bin：dirname/readlink/cygpath 全在那边，
+# 缺了会把 STACK 算错、所有 heredoc 子命令 ModuleNotFoundError。
+# 这里只用 shell 内建 test 与参数展开，不依赖任何外部命令。
+if [ -d /usr/bin ]; then
+  case ":$PATH:" in
+    *:/usr/bin:*) ;;
+    *) PATH="/usr/bin:$PATH"; export PATH ;;
+  esac
+fi
+
 _self="${BASH_SOURCE[0]}"
 if command -v cygpath >/dev/null 2>&1; then
   # Git Bash 里由 Windows Python 调起时 BASH_SOURCE 可能是 `D:\a\...\agent-stack`：
@@ -19,7 +30,7 @@ if command -v cygpath >/dev/null 2>&1; then
   STACK_NATIVE="$(cygpath -m "$STACK" 2>/dev/null || printf '%s' "$STACK")"
 fi
 export AGENT_STACK_ROOT="${AGENT_STACK_ROOT:-$STACK_NATIVE}"
-export PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$STACK_NATIVE/src${PYTHONPATH:+:$PYTHONPATH}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-$HOME/.local/bin/hermes}"
 DASH_PORT=9119

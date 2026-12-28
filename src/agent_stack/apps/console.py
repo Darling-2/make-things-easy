@@ -826,27 +826,7 @@ def _quad_runtime_summary(store: TopicStore, topic) -> dict | None:
 
 
 # ── 运行架构 / 运行逻辑 ─────────────────────────────────────
-def runtime(store: TopicStore | None = None) -> dict:
-    """系统架构与运行逻辑页的数据层：真实链路 + 活状态 + 预算。
-
-    和 `topology()` 的分工：
-      · `topology()` 回答"每个阶段停了几条、今天的调用账"；
-      · 这一份回答"谁把材料交给谁、程序在哪一步落权、此刻卡在哪个循环"。
-    两者都只读账本；读不到写 null，不写 0。
-    """
-    from agent_stack.flow import autonomy as AUTO
-    from agent_stack.flow import runner as RUN
-    from agent_stack.gateways.external import api as EXT
-    from agent_stack.gateways.model import usage as U
-    from agent_stack.ops import engine as EN
-
-    store = store or TopicStore()
-    rows = store.list()
-    quad = {t.name: _quad_runtime_summary(store, t) for t in rows}
-    wss = {t.name: store.load_workstreams(t.name) for t in rows}
-    open_ts = store.open_topics()
-
-    # 阶段分布（含隔离）。主线阶段与旁路分开返回，前端据此画状态机。
+def _runtime_phases(rows):
     by_phase: dict[str, int] = {}
     for t in rows:
         by_phase[t.phase] = by_phase.get(t.phase, 0) + 1
@@ -873,18 +853,17 @@ def runtime(store: TopicStore | None = None) -> dict:
                         "quarantine_reason": t.quarantine_reason}
                        for t in rows_p[:6]],
         })
+    return by_phase, phases, exceptions
 
-    # 自主线：它不在 flow 的阶段机里，但会往队列里立项。
+
+def _runtime_autonomy_engine():
+    from agent_stack.flow import autonomy as AUTO
+    from agent_stack.ops import engine as EN
     auto = {}
     try:
         auto = AUTO.status()
     except Exception as exc:  # noqa: swallow（自主状态读不到：节点显示未知，不挡架构图）
         auto = {"error": f"{type(exc).__name__}: {exc}"}
-    auto_state = auto.get("state") if isinstance(auto.get("state"), dict) else {}
-    auto_pending = auto.get("pending_proposals")
-    auto_pending_n = len(auto_pending) if isinstance(auto_pending, list) else 0
-
-    # 推进器：唯一事实源在 ops/engine；flow.json 只提供"这一轮在推谁"。
     engine = {"engine": None, "why": "", "lease": {}, "halted": None}
     try:
         r = EN.resolve()
@@ -894,12 +873,12 @@ def runtime(store: TopicStore | None = None) -> dict:
         engine["why"] = f"读不到：{type(exc).__name__}: {exc}"
     loop_state = read_json(life_dir() / "flow.json", {}) or {}
     heartbeat = read_json(life_dir() / "heartbeat.json", {}) or {}
+    return auto, engine, loop_state, heartbeat
 
-    # 角色活动：running/verifying/reviewing/revising 都算在干活；会话是账本
-    # 里的历史槽位，标签写"记账轮次"而不是"在线"。
+
+def _runtime_role_activity(open_ts, wss, store):
     role_sessions: dict[str, int] = {}
     role_models: dict[str, str] = {}
-    role_active_topics: dict[str, set] = {r: set() for r in ROLE_FILE}
     for t in open_ts:
         for s in sessions(store, t.name):
             role = str(s.get("role") or "")
@@ -909,20 +888,24 @@ def runtime(store: TopicStore | None = None) -> dict:
             model = (s.get("current") or {}).get("model")
             if model and role not in role_models:
                 role_models[role] = str(model)
-    roles = []
     running_by_role: dict[str, int] = {r: 0 for r in ROLE_FILE}
+    role_active_topics: dict[str, set] = {r: set() for r in ROLE_FILE}
     for t in open_ts:
         for w in wss.get(t.name, []):
             if w.agent in running_by_role and w.state in INFLIGHT_WS:
                 running_by_role[w.agent] += 1
                 role_active_topics.setdefault(w.agent, set()).add(t.name)
-    # 推进器是串行的：一次只推一条 topic。角色"当班"看这一条的真实阶段，
-    # 不能拿"所有 open topic 的阶段并集"当活跃灯——那会让七八个角色同时亮。
+    return role_sessions, role_models, running_by_role, role_active_topics
+
+
+def _runtime_role_cards(open_ts, wss, rows, store, auto, auto_state,
+                        loop_state):
+    role_sessions, role_models, running_by_role, role_active_topics = \
+        _runtime_role_activity(open_ts, wss, store)
     current_name = str(loop_state.get("topic") or "")
     current_phase = next((t.phase for t in rows if t.name == current_name), "")
     if not current_phase and open_ts:
         current_name, current_phase = open_ts[0].name, open_ts[0].phase
-    # 阶段提示只用于"这个角色此刻应在场"的当班灯，不代表它一定持有会话。
     hint = {"explorer": {"discovering"},
             "planner": {"planning", "dispatched", "running"},
             "executor": {"running"},
@@ -933,7 +916,9 @@ def runtime(store: TopicStore | None = None) -> dict:
     manager_recent = bool(
         auto.get("enabled") and auto_state.get("last_kind") == "manager"
         and str(auto_state.get("last_at") or "")
-        >= time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 900)))
+        >= time.strftime("%Y-%m-%d %H:%M:%S",
+                         time.localtime(time.time() - 900)))
+    roles = []
     for role, desc in ROLE_FILE.items():
         duty = bool(hint.get(role, set()) & {current_phase}) if current_phase else False
         active = running_by_role.get(role, 0) > 0
@@ -949,8 +934,12 @@ def runtime(store: TopicStore | None = None) -> dict:
             "active": active, "duty": duty,
             "active_topics": sorted(role_active_topics.get(role, set()))[:6],
         })
+    return roles, current_name, current_phase
 
-    # 网关与外部闸
+
+def _runtime_gateways(store):
+    from agent_stack.gateways.external import api as EXT
+    from agent_stack.gateways.model import usage as U
     calls = {"calls": None, "ok": None, "fail": None, "tokens": None}
     try:
         u = U.today()
@@ -968,8 +957,10 @@ def runtime(store: TopicStore | None = None) -> dict:
         gate = EXT.external_gate(store)
     except Exception as exc:  # noqa: swallow（外部闸读不到：提交口显示未知）
         gate = {"error": f"{type(exc).__name__}: {exc}"}
+    return calls, queues, gate
 
-    # 执行与持久化：工作树、会话槽、交接、报告都是账本派生量。
+
+def _runtime_execution(open_ts, wss, store):
     worktrees = 0
     session_slots = 0
     handoffs = 0
@@ -987,8 +978,11 @@ def runtime(store: TopicStore | None = None) -> dict:
         reports = len(list((life_dir() / "reports").glob("*.md")))
     except OSError:  # noqa: swallow（报告目录不可读：数字写 null）
         pass
+    return {"worktrees": worktrees, "sessions": session_slots,
+            "handoffs": handoffs, "reports": reports}
 
-    # 当前预算：每次建 Context 时读面板，这里展示的就是下一轮会生效的值。
+
+def _runtime_budget(RUN):
     try:
         budget_raw = RUN.panel_limits()
     except Exception:  # noqa: BLE001  # noqa: swallow（面板坏了退回出厂值：与 runner 的行为一致）
@@ -998,34 +992,10 @@ def runtime(store: TopicStore | None = None) -> dict:
                    "assembly_rework", "wave_concurrency", "infra_rounds",
                    "resume_cooldown_s", "max_handoffs", "handoff_window",
                    "handoff_compress_limit")
-    budget = {k: budget_raw.get(k, RUN.DEFAULTS.get(k)) for k in budget_keys}
+    return {k: budget_raw.get(k, RUN.DEFAULTS.get(k)) for k in budget_keys}
 
-    queue = [{
-        "name": t.name, "goal": t.goal[:160], "phase": t.phase,
-        "engine_version": t.engine_version, "quad": quad.get(t.name),
-        "priority": t.priority, "origin": t.tag.origin,
-        "updated_at": t.updated_at, "queue_boost": t.queue_boost,
-        "workstreams": {
-            "total": len(wss.get(t.name, [])),
-            "succeeded": sum(1 for w in wss.get(t.name, []) if w.ok),
-            "inflight": sum(1 for w in wss.get(t.name, [])
-                            if w.state in INFLIGHT_WS),
-            "pending": sum(1 for w in wss.get(t.name, [])
-                           if w.state == "pending"),
-            "blocked": sum(1 for w in wss.get(t.name, [])
-                           if w.state in ("blocked", "stalled")),
-        },
-    } for t in open_ts[:16]]
-    quarantined = [{"name": t.name, "goal": t.goal[:120],
-                    "priority": t.priority, "origin": t.tag.origin,
-                    "updated_at": t.updated_at,
-                    "closed_reason": t.closed_reason,
-                    "quarantine_reason": t.quarantine_reason,
-                    "failed_at_phase": t.failed_at_phase}
-                   for t in rows if t.phase == TopicPhase.QUARANTINED.value]
 
-    current_topic = next((t for t in rows if t.name == current_name), None)
-    # 当前面板里的 Quad 预算（逻辑页"循环与预算"读这份，不再展示旧阶段轮数）。
+def _runtime_quad_budget():
     quad_budget: dict = {}
     try:
         from agent_stack import limits as L
@@ -1047,10 +1017,68 @@ def runtime(store: TopicStore | None = None) -> dict:
             quad_budget[key] = L.get(path)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（面板读不到：写 error，不编 0）
         quad_budget = {"error": f"{type(exc).__name__}: {exc}"}
+    return quad_budget
+
+
+def _runtime_queue(open_ts, wss, quad):
+    return [{
+        "name": t.name, "goal": t.goal[:160], "phase": t.phase,
+        "engine_version": t.engine_version, "quad": quad.get(t.name),
+        "priority": t.priority, "origin": t.tag.origin,
+        "updated_at": t.updated_at, "queue_boost": t.queue_boost,
+        "workstreams": {
+            "total": len(wss.get(t.name, [])),
+            "succeeded": sum(1 for w in wss.get(t.name, []) if w.ok),
+            "inflight": sum(1 for w in wss.get(t.name, [])
+                            if w.state in INFLIGHT_WS),
+            "pending": sum(1 for w in wss.get(t.name, [])
+                           if w.state == "pending"),
+            "blocked": sum(1 for w in wss.get(t.name, [])
+                           if w.state in ("blocked", "stalled")),
+        },
+    } for t in open_ts[:16]]
+
+
+def _runtime_quarantined(rows):
+    return [{"name": t.name, "goal": t.goal[:120],
+             "priority": t.priority, "origin": t.tag.origin,
+             "updated_at": t.updated_at,
+             "closed_reason": t.closed_reason,
+             "quarantine_reason": t.quarantine_reason,
+             "failed_at_phase": t.failed_at_phase}
+            for t in rows if t.phase == TopicPhase.QUARANTINED.value]
+
+
+def runtime(store: TopicStore | None = None) -> dict:
+    """系统架构与运行逻辑页的数据层：真实链路 + 活状态 + 预算。
+
+    和 `topology()` 的分工：
+      · `topology()` 回答"每个阶段停了几条、今天的调用账"；
+      · 这一份回答"谁把材料交给谁、程序在哪一步落权、此刻卡在哪个循环"。
+    两者都只读账本；读不到写 null，不写 0。
+    """
+    from agent_stack.flow import runner as RUN
+    store = store or TopicStore()
+    rows = store.list()
+    quad = {t.name: _quad_runtime_summary(store, t) for t in rows}
+    wss = {t.name: store.load_workstreams(t.name) for t in rows}
+    open_ts = store.open_topics()
+    by_phase, phases, exceptions = _runtime_phases(rows)
+    auto, engine, loop_state, heartbeat = _runtime_autonomy_engine()
+    auto_state = auto.get("state") if isinstance(auto.get("state"), dict) else {}
+    auto_pending = auto.get("pending_proposals")
+    auto_pending_n = len(auto_pending) if isinstance(auto_pending, list) else 0
+    roles, current_name, current_phase = _runtime_role_cards(
+        open_ts, wss, rows, store, auto, auto_state, loop_state)
+    calls, queues, gate = _runtime_gateways(store)
+    execution = _runtime_execution(open_ts, wss, store)
+    budget = _runtime_budget(RUN)
+    quad_budget = _runtime_quad_budget()
     by_quad_phase: dict[str, int] = {}
     for summary in quad.values():
         for phase, count in (summary or {}).get("by_phase", {}).items():
             by_quad_phase[phase] = by_quad_phase.get(phase, 0) + count
+    current_topic = next((t for t in rows if t.name == current_name), None)
     return {
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "engine": engine,
@@ -1082,12 +1110,11 @@ def runtime(store: TopicStore | None = None) -> dict:
             "external": gate,
         },
         "services": units(),
-        "execution": {"worktrees": worktrees, "sessions": session_slots,
-                      "handoffs": handoffs, "reports": reports},
+        "execution": execution,
         "budget": budget,
         "quad_budget": quad_budget,
-        "queue": queue,
-        "quarantined": quarantined,
+        "queue": _runtime_queue(open_ts, wss, quad),
+        "quarantined": _runtime_quarantined(rows),
         "store": {"topics": len(rows), "open": len(open_ts),
                   "by_phase": by_phase, "by_quad_phase": by_quad_phase},
     }
@@ -2922,22 +2949,14 @@ def topic_timeline(store: TopicStore, name: str, *, limit: int = 400) -> dict:
     return {"topic": name, "count": len(rows), "timeline": rows[-limit:]}
 
 
-def topic_trace(store: TopicStore, name: str, *, limit: int = 1200) -> dict:
-    """一条主题的深度追踪：把**所有账本**按时间合并成一条可排查时间轴。
+class _TraceCollector:
+    """用于 topic_trace 的账本收集器，把各来源收集逻辑从主函数拆出。"""
 
-    与 `topic_timeline` 的分工：timeline 是"做过什么"的摘要（事件 + 会话 +
-    介入 + 报告）；trace 是排障用的全来源合并，额外并进 Quad Unit 自己的
-    `nodes/*/events.jsonl`、每轮转录的最后一条、外部回执与交付收口。
-    前端按 source 过滤，点一行就能看到具体账本；这里**不推断、不补写**，
-    没有时间戳的行直接不要（编一个"大概时间"会让因果顺序变成猜测）。
-    """
-    if not store.exists(name):
-        return {"ok": False, "why": "topic not found"}
-    t = store.load(name)
-    rows: list[dict] = []
-    seen: set[tuple] = set()
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self.seen: set[tuple] = set()
 
-    def add(ts, source: str, unit_id: str, kind: str, title: str,
+    def add(self, ts, source: str, unit_id: str, kind: str, title: str,
             detail: str) -> None:
         stamp = str(ts or "")[:32]
         if not stamp:
@@ -2946,25 +2965,19 @@ def topic_trace(store: TopicStore, name: str, *, limit: int = 1200) -> dict:
                "kind": str(kind or "")[:80], "title": str(title or "")[:160],
                "detail": str(detail or "")[:320]}
         key = (row["ts"], row["source"], row["unit_id"], row["title"], row["detail"])
-        if key in seen:
+        if key in self.seen:
             return
-        seen.add(key)
-        rows.append(row)
+        self.seen.add(key)
+        self.rows.append(row)
 
-    # ① 主题级事件（经典主线与 Quad 根节点共用的账本）
-    for e in events(store, name, limit=4000):
-        ev = str(e.get("event") or e.get("kind") or "")
-        add(e.get("ts"), "topic", str(e.get("unit") or e.get("unit_id") or ""),
-            ev, _event_title(ev), _event_detail(e) or ev)
+    def add_topic_events(self, store: TopicStore, name: str) -> None:
+        for e in events(store, name, limit=4000):
+            ev = str(e.get("event") or e.get("kind") or "")
+            self.add(e.get("ts"), "topic",
+                     str(e.get("unit") or e.get("unit_id") or ""),
+                     ev, _event_title(ev), _event_detail(e) or ev)
 
-    # ② Quad Unit 自己的事件（根节点之外的 Unit 只写在这里）
-    nodes = store.dir(name) / "nodes"
-    if nodes.is_dir() and not nodes.is_symlink():
-        try:
-            unit_dirs = sorted(p for p in nodes.iterdir()
-                               if p.is_dir() and not p.is_symlink())
-        except OSError:  # noqa: swallow（nodes 目录读不到：追踪少 Unit 事件，主题事件照常）
-            unit_dirs = []
+    def add_unit_events(self, unit_dirs: list) -> None:
         for d in unit_dirs:
             if d.name.startswith("."):
                 continue
@@ -2980,87 +2993,123 @@ def topic_trace(store: TopicStore, name: str, *, limit: int = 1200) -> dict:
                 if not isinstance(e, dict):
                     continue
                 ev = str(e.get("event") or "")
-                add(e.get("ts"), "unit", d.name, ev, _event_title(ev),
-                    _event_detail(e) or ev)
+                self.add(e.get("ts"), "unit", d.name, ev, _event_title(ev),
+                         _event_detail(e) or ev)
 
-    # ③ 会话槽：每次换会话/交接都在 sessions.json 里留一行
-    sf = read_json(store.dir(name) / "sessions.json", {}) or {}
-    slots = sf.get("sessions") if isinstance(sf.get("sessions"), dict) else {}
-    for key, hist in slots.items():
-        key = str(key)
-        parts = key.split(":")
-        unit_id = parts[1] if len(parts) >= 3 and parts[0] not in ("planner", "checker",
-                                                                  "assembler") else ""
-        for h in [x for x in (hist or []) if isinstance(x, dict)][-40:]:
-            add(h.get("at"), "session", unit_id, "session",
-                f"会话：{parts[-1] or parts[0]}",
-                f"key={key} model={h.get('model') or '?'} note={h.get('note') or '?'}")
+    def add_sessions(self, store: TopicStore, name: str) -> None:
+        sf = read_json(store.dir(name) / "sessions.json", {}) or {}
+        slots = sf.get("sessions") if isinstance(sf.get("sessions"), dict) else {}
+        for key, hist in slots.items():
+            key = str(key)
+            parts = key.split(":")
+            unit_id = (parts[1] if len(parts) >= 3
+                       and parts[0] not in ("planner", "checker", "assembler")
+                       else "")
+            for h in [x for x in (hist or []) if isinstance(x, dict)][-40:]:
+                self.add(h.get("at"), "session", unit_id, "session",
+                         f"会话：{parts[-1] or parts[0]}",
+                         f"key={key} model={h.get('model') or '?'} "
+                         f"note={h.get('note') or '?'}")
 
-    # ④ 人工介入：经典主题在 topic/interventions/，Quad 在 nodes/*/interventions/
-    iv_dir = store.dir(name) / "interventions"
-    try:
-        iv_files = sorted(iv_dir.glob("*.json")) if iv_dir.is_dir() else []
-    except OSError:  # noqa: swallow（介入目录读不到：追踪少一类来源）
-        iv_files = []
-    for p in iv_files:
-        req = read_json(p, {}) or {}
-        add(req.get("created_at") or req.get("at"), "human", "", "intervention",
-            f"人工介入（{req.get('scope') or 'topic'}）",
-            str(req.get("prompt") or req.get("instruction") or "")[:200])
-    if nodes.is_dir() and not nodes.is_symlink():
-        for d in unit_dirs:
+    def add_interventions(self, store: TopicStore, name: str,
+                          nodes, unit_dirs: list) -> None:
+        iv_dir = store.dir(name) / "interventions"
+        try:
+            iv_files = sorted(iv_dir.glob("*.json")) if iv_dir.is_dir() else []
+        except OSError:  # noqa: swallow（介入目录读不到：追踪少一类来源）
+            iv_files = []
+        for p in iv_files:
+            req = read_json(p, {}) or {}
+            self.add(req.get("created_at") or req.get("at"), "human", "",
+                     "intervention",
+                     f"人工介入（{req.get('scope') or 'topic'}）",
+                     str(req.get("prompt") or req.get("instruction") or "")[:200])
+        if nodes.is_dir() and not nodes.is_symlink():
+            for d in unit_dirs:
+                try:
+                    reqs = sorted((d / "interventions").glob("*/request.json"))
+                except OSError:  # noqa: swallow（该 Unit 介入目录读不到，跳过）
+                    continue
+                for p in reqs:
+                    req = read_json(p, {}) or {}
+                    self.add(req.get("created_at"), "human", d.name,
+                             "intervention",
+                             f"Quad 介入：{req.get('status') or 'open'}",
+                             str(req.get("instruction") or "")[:200])
+
+    def add_transcripts(self, store: TopicStore, name: str) -> None:
+        tr = store.dir(name) / "transcripts"
+        try:
+            tr_files = sorted(tr.glob("*.jsonl")) if tr.is_dir() else []
+        except OSError:  # noqa: swallow（转录目录读不到：追踪少一类来源）
+            tr_files = []
+        for p in tr_files[:80]:
             try:
-                reqs = sorted((d / "interventions").glob("*/request.json"))
-            except OSError:  # noqa: swallow（该 Unit 介入目录读不到，跳过）
+                tail = _tail_lines(p, 1)
+            except OSError:  # noqa: swallow（转录文件刚被删/没权限：跳过这一个槽）
                 continue
-            for p in reqs:
-                req = read_json(p, {}) or {}
-                add(req.get("created_at"), "human", d.name, "intervention",
-                    f"Quad 介入：{req.get('status') or 'open'}",
-                    str(req.get("instruction") or "")[:200])
+            if not tail:
+                continue
+            try:
+                row = json.loads(tail[0])
+            except ValueError:  # noqa: swallow（最后一行写了一半：这条转录不参与追踪）
+                continue
+            if not isinstance(row, dict):
+                continue
+            self.add(row.get("at"), "transcript", "", "transcript",
+                     f"转录：{row.get('role') or p.stem}",
+                     f"model={row.get('model') or '?'} rc={row.get('rc')} "
+                     f"driver={row.get('driver') or '?'}")
 
-    # ⑤ 转录：每个槽只取最后一行（完整内容在会话抽屉里看）
-    tr = store.dir(name) / "transcripts"
-    try:
-        tr_files = sorted(tr.glob("*.jsonl")) if tr.is_dir() else []
-    except OSError:  # noqa: swallow（转录目录读不到：追踪少一类来源）
-        tr_files = []
-    for p in tr_files[:80]:
+    def add_delivery(self, name: str) -> None:
         try:
-            tail = _tail_lines(p, 1)
-        except OSError:  # noqa: swallow（转录文件刚被删/没权限：跳过这一个槽）
-            continue
-        if not tail:
-            continue
+            from agent_stack.store import delivery_outbox as OUT
+            for row in OUT.list(topic=name, limit=200):
+                self.add(row.get("created_at"), "delivery", "", "outbox",
+                         f"外部回执：{row.get('state') or '?'}",
+                         f"outcome={row.get('outcome') or '?'} "
+                         f"attempts={row.get('attempts')} "
+                         f"{row.get('last_error') or ''}")
+        except Exception:  # noqa: BLE001  # noqa: swallow（回执箱读不到：追踪少一类来源，不影响其它时间轴）
+            pass
         try:
-            row = json.loads(tail[0])
-        except ValueError:  # noqa: swallow（最后一行写了一半：这条转录不参与追踪）
-            continue
-        if not isinstance(row, dict):
-            continue
-        add(row.get("at"), "transcript", "", "transcript",
-            f"转录：{row.get('role') or p.stem}",
-            f"model={row.get('model') or '?'} rc={row.get('rc')} "
-            f"driver={row.get('driver') or '?'}")
+            man = _dlv().load_manifest(name)
+        except Exception:  # noqa: BLE001  # noqa: swallow（交付清单读不到：跳过收口行）
+            man = None
+        if isinstance(man, dict):
+            self.add(man.get("collected_at"), "delivery", "", "collected",
+                     "交付包已收集",
+                     f"{len(man.get('files') or [])} 个文件 → {man.get('dir') or ''}")
 
-    # ⑥ 外部回执与交付收口
-    try:
-        from agent_stack.store import delivery_outbox as OUT
-        for row in OUT.list(topic=name, limit=200):
-            add(row.get("created_at"), "delivery", "", "outbox",
-                f"外部回执：{row.get('state') or '?'}",
-                f"outcome={row.get('outcome') or '?'} attempts={row.get('attempts')} "
-                f"{row.get('last_error') or ''}")
-    except Exception:  # noqa: BLE001  # noqa: swallow（回执箱读不到：追踪少一类来源，不影响其它时间轴）
-        pass
-    try:
-        man = _dlv().load_manifest(name)
-    except Exception:  # noqa: BLE001  # noqa: swallow（交付清单读不到：跳过收口行）
-        man = None
-    if isinstance(man, dict):
-        add(man.get("collected_at"), "delivery", "", "collected", "交付包已收集",
-            f"{len(man.get('files') or [])} 个文件 → {man.get('dir') or ''}")
 
+def topic_trace(store: TopicStore, name: str, *, limit: int = 1200) -> dict:
+    """一条主题的深度追踪：把所有账本按时间合并成一条可排查时间轴。
+
+    与 `topic_timeline` 的分工：timeline 是"做过什么"的摘要（事件 + 会话 +
+    介入 + 报告）；trace 是排障用的全来源合并，额外并进 Quad Unit 自己的
+    `nodes/*/events.jsonl`、每轮转录的最后一条、外部回执与交付收口。
+    前端按 source 过滤，点一行就能看到具体账本；这里不推断、不补写，
+    没有时间戳的行直接不要。
+    """
+    if not store.exists(name):
+        return {"ok": False, "why": "topic not found"}
+    t = store.load(name)
+    collector = _TraceCollector()
+    nodes = store.dir(name) / "nodes"
+    unit_dirs: list = []
+    if nodes.is_dir() and not nodes.is_symlink():
+        try:
+            unit_dirs = sorted(p for p in nodes.iterdir()
+                               if p.is_dir() and not p.is_symlink())
+        except OSError:  # noqa: swallow（nodes 目录读不到：追踪少 Unit 事件，主题事件照常）
+            unit_dirs = []
+    collector.add_topic_events(store, name)
+    collector.add_unit_events(unit_dirs)
+    collector.add_sessions(store, name)
+    collector.add_interventions(store, name, nodes, unit_dirs)
+    collector.add_transcripts(store, name)
+    collector.add_delivery(name)
+    rows = collector.rows
     rows.sort(key=lambda r: (r["ts"], r["source"], r["unit_id"]))
     total = len(rows)
     kept = rows[-max(1, int(limit)):]

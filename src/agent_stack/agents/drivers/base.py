@@ -34,6 +34,11 @@ class RunRequest:
     key: str = ""
     difficulty: str = "normal"
     toolsets: str = ""
+    #: 显式会话历史桶键（session 层按“槽位 + 化身句柄”给出）。
+    #: 非空时 session_history 包装层用它定位历史，避免 `req.resume` 在
+    #: 空串/本地句柄/远端原生 id 之间切换时把同一任对话拆进不同桶；
+    #: 空串保持旧 session_key 规则（兼容直接用包装层的调用方）。
+    history_key: str = ""
 
 
 @dataclass

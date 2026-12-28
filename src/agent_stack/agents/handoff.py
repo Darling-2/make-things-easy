@@ -261,7 +261,7 @@ def summarize(*, role: str, task_id: str, topic: str = "",
     if not via_self:
         try:
             from agent_stack.agents import context as CTX
-            text = CTX.transcript(session_id)
+            text = CTX.transcript(session_id, topic=topic)
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到对话不该让交接失败）
             log(f"  ! 读对话失败：{type(exc).__name__}: {exc}")
 

@@ -91,7 +91,15 @@ def select(role: str) -> tuple[str, dict]:
 
 
 def _wrap(driver, opts: dict):
-    """opts.session_items 为真时套对话项存储包装层（默认关）。"""
+    """opts.session_items 为真时套对话项存储包装层（默认关）。
+
+    顺手在内层驱动上留一份 `history_opts`：session 层默认启用跨轮历史
+    存储时需要识别用户是否显式写了 `session_items: false` 退出。
+    """
+    try:
+        setattr(driver, "history_opts", dict(opts or {}))
+    except Exception:  # noqa: swallow（不可 setattr 的驱动只是少了 opt-out 元数据）
+        pass
     from agent_stack.agents.drivers.session_history import maybe_wrap
     return maybe_wrap(driver, opts)
 

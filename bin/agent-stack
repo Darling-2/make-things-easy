@@ -180,9 +180,12 @@ halted() { [ -f "$HOME/life/HALTED" ]; }
 # 只在 `import agent_stack` 本身失败时才走到这里，那一刻整个仓库已经不可用，
 # 停着不动作比"报一个错的单元名"安全。
 _engine_q() {
-  # 追加而不是覆盖 PYTHONPATH：顶上已经导出了 $STACK/src，这里再钉一次是
-  # 给"从别的目录、别的环境调进来"的情况兜底；直接赋值会把别人加的路径抹掉。
-  PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}" python3 -c "$1" 2>/dev/null
+  # 走 stdin 包装器（python3 - 模式）：源码根由 wrapper 显式插入 sys.path，
+  # 不依赖 PYTHONPATH 在不同 shell/Windows 转换下的稳定性。
+  python3 - "$1" <<'PY' 2>/dev/null
+import sys
+exec(compile(sys.argv[1], "<engine-q>", "exec"), {"__name__": "__main__"})
+PY
 }
 loop_unit()    { _engine_q 'from agent_stack.ops import engine as EN; print(EN.loop_unit())'      || echo agent-flow.service; }
 loop_engine()   { _engine_q 'from agent_stack.ops import engine as EN; print(EN.resolve()["engine"])'; }

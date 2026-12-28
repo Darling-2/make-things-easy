@@ -525,122 +525,137 @@ def _independence_pairs(tasks: list[dict]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]]:
-    """C1 计划的硬问题与软提示（warnings）。"""
-    if not micro_schema_active(plan):
-        return [], []
-    bad: list[str] = []
-    soft: list[str] = []
-
-    def warn(message: str) -> None:
-        soft.append(message)
-
+def _micro_header_issues(plan: dict, bad: list[str], soft: list[str]) -> None:
     size = len(json.dumps(plan, ensure_ascii=False, sort_keys=True))
     if size > MAX_PLAN_JSON:
-        warn(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；建议长材料放文件")
-    if "verify_timeout_s" in plan:
-        raw_timeout = plan.get("verify_timeout_s")
-        try:
-            timeout_value = int(raw_timeout)
-        except (TypeError, ValueError):
-            timeout_value = 0
-        if (isinstance(raw_timeout, bool)
-                or not MIN_VERIFY_TIMEOUT <= timeout_value <= MAX_VERIFY_TIMEOUT):
-            bad.append(f"verify_timeout_s 必须是 {MIN_VERIFY_TIMEOUT}.."
-                       f"{MAX_VERIFY_TIMEOUT} 的整数")
-    by_id = {task["id"]: task for task in tasks}
+        soft.append(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；建议长材料放文件")
+    if "verify_timeout_s" not in plan:
+        return
+    raw_timeout = plan.get("verify_timeout_s")
+    try:
+        timeout_value = int(raw_timeout)
+    except (TypeError, ValueError):
+        timeout_value = 0
+    if (isinstance(raw_timeout, bool)
+            or not MIN_VERIFY_TIMEOUT <= timeout_value <= MAX_VERIFY_TIMEOUT):
+        bad.append(f"verify_timeout_s 必须是 {MIN_VERIFY_TIMEOUT}.."
+                   f"{MAX_VERIFY_TIMEOUT} 的整数")
+
+
+def _micro_verify_issues(tid: str, task: dict, bad: list[str]) -> None:
     from agent_stack.flow.unit_tasks import task_track
-
-    for task in tasks:
-        tid = task["id"]
-        purpose = _text(task.get("purpose")).lower()
-        allowed = EXPLORER_PURPOSES if task["kind"] == "explorer" else EXECUTOR_PURPOSES
-        if purpose not in TASK_PURPOSES:
-            warn(f"{tid} 缺 purpose 或不在词表（{sorted(TASK_PURPOSES)}；"
-                 "路由提示，不阻塞）")
-        elif purpose not in allowed:
-            warn(f"{tid} 的 purpose={purpose!r} 与 kind={task['kind']} 不匹配"
-                 "（路由提示，不阻塞）")
-        deliverable = _text(task.get("deliverable"))
-        if not deliverable:
-            bad.append(f"{tid} 缺 deliverable（本 task 最终可检查的产物）")
-        elif len(deliverable) > MAX_TASK_DELIVERABLE:
-            warn(f"{tid} 的 deliverable 超过 {MAX_TASK_DELIVERABLE} 字符（建议收敛，不阻塞）")
-        if not task.get("write_set"):
-            # write_set 降级为软分工建议：允许空，仅提示减少冲突概率。
-            warn(f"{tid} 未声明 write_set（软指引；不阻塞，冲突由乐观合并处理）")
-        track = task_track(task)
-        given = [str(c).strip() for c in (task.get("verify_commands") or [])
-                 if str(c).strip()]
-        rubric = [str(r).strip() for r in (task.get("rubric") or []) if str(r).strip()]
-        if task["kind"] == "executor":
-            from agent_stack.flow import plan_check as PC
-            if track == "command":
-                if not given:
-                    bad.append(f"{tid} 缺 verify_commands（代码/工程类 executor 必须声明"
-                               "至少一条可执行、能失败的验收命令；不能只靠执行者自述）")
-                else:
-                    # 非空只是形状。恒真命令（echo/true/`|| echo` 兜底）、占位 URL、
-                    # 语法坏掉的 python -c 都不能作为验收证据；Quad 路径不过
-                    # ensure_verify，这里是唯一的确定性拦截点。
-                    for c in given:
-                        why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
-                               or PC._malformed_verify(c))
-                        if why:
-                            bad.append(f"{tid} 的 verify_commands 有一条无效命令"
-                                       f"（{why}）：{c[:80]!r}；要能失败、非占位、"
-                                       "语法可解析的验收命令")
+    track = task_track(task)
+    given = [str(c).strip() for c in (task.get("verify_commands") or [])
+             if str(c).strip()]
+    rubric = [str(r).strip() for r in (task.get("rubric") or [])
+              if str(r).strip()]
+    if task["kind"] == "executor":
+        from agent_stack.flow import plan_check as PC
+        if track == "command":
+            if not given:
+                bad.append(f"{tid} 缺 verify_commands（代码/工程类 executor 必须声明"
+                           "至少一条可执行、能失败的验收命令；不能只靠执行者自述）")
             else:
-                if not rubric and not given:
-                    bad.append(f"{tid} 缺 rubric（调研/设计/文档类 executor 用结构化"
-                               "证据核验清单；不再要求无意义的 grep 命令）")
-        elif given:
-            from agent_stack.flow import plan_check as PC
-            for c in given:
-                why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
-                       or PC._malformed_verify(c))
-                if why:
-                    bad.append(f"{tid} 的 verify_commands 有一条无效命令"
-                               f"（{why}）：{c[:80]!r}")
+                for c in given:
+                    why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
+                           or PC._malformed_verify(c))
+                    if why:
+                        bad.append(f"{tid} 的 verify_commands 有一条无效命令"
+                                   f"（{why}）：{c[:80]!r}；要能失败、非占位、"
+                                   "语法可解析的验收命令")
+        elif not rubric and not given:
+            bad.append(f"{tid} 缺 rubric（调研/设计/文档类 executor 用结构化"
+                       "证据核验清单；不再要求无意义的 grep 命令）")
+    elif given:
+        from agent_stack.flow import plan_check as PC
+        for c in given:
+            why = (PC.toothless_verify(c) or PC.placeholder_verify(c)
+                   or PC._malformed_verify(c))
+            if why:
+                bad.append(f"{tid} 的 verify_commands 有一条无效命令"
+                           f"（{why}）：{c[:80]!r}")
 
+
+def _micro_task_issues(task: dict, bad: list[str], soft: list[str]) -> None:
+    tid = task["id"]
+    purpose = _text(task.get("purpose")).lower()
+    allowed = (EXPLORER_PURPOSES if task["kind"] == "explorer"
+               else EXECUTOR_PURPOSES)
+    if purpose not in TASK_PURPOSES:
+        soft.append(f"{tid} 缺 purpose 或不在词表（{sorted(TASK_PURPOSES)}；"
+                    "路由提示，不阻塞）")
+    elif purpose not in allowed:
+        soft.append(f"{tid} 的 purpose={purpose!r} 与 kind={task['kind']} 不匹配"
+                    "（路由提示，不阻塞）")
+    deliverable = _text(task.get("deliverable"))
+    if not deliverable:
+        bad.append(f"{tid} 缺 deliverable（本 task 最终可检查的产物）")
+    elif len(deliverable) > MAX_TASK_DELIVERABLE:
+        soft.append(f"{tid} 的 deliverable 超过 {MAX_TASK_DELIVERABLE} 字符（建议收敛，不阻塞）")
+    if not task.get("write_set"):
+        soft.append(f"{tid} 未声明 write_set（软指引；不阻塞，冲突由乐观合并处理）")
+    _micro_verify_issues(tid, task, bad)
+
+
+def _micro_unknown_issues(plan: dict, by_id: dict, bad: list[str],
+                          soft: list[str]) -> None:
     unknowns = plan.get("unknowns")
-    if unknowns is not None:
-        if not isinstance(unknowns, list):
-            bad.append("unknowns 必须是数组")
+    if unknowns is None:
+        return
+    if not isinstance(unknowns, list):
+        bad.append("unknowns 必须是数组")
+        return
+    if len(unknowns) > 24:
+        bad.append("unknowns 最多 24 项；先收敛到会阻断实现的关键未知")
+    seen: set[str] = set()
+    for i, item in enumerate(unknowns, 1):
+        if not isinstance(item, dict):
+            bad.append(f"第 {i} 个未知项不是对象")
+            continue
+        uid = _text(item.get("id")) or f"u{i}"
+        if uid in seen:
+            bad.append(f"未知项 id 重复：{uid}")
+        seen.add(uid)
+        question = _text(item.get("question"))
+        if not question:
+            bad.append(f"未知项 {uid} 缺 question")
+        elif len(question) > MAX_UNKNOWN_QUESTION:
+            soft.append(f"未知项 {uid} 的 question 超过 {MAX_UNKNOWN_QUESTION} 字符（不阻塞）")
+        area = _text(item.get("area")).lower()
+        if area and area not in UNKNOWN_AREAS:
+            bad.append(f"未知项 {uid} 的 area={area!r} 不在词表")
+        probe = _text(item.get("resolved_by"))
+        if probe:
+            if probe not in by_id:
+                bad.append(f"未知项 {uid} 的 resolved_by={probe!r} 不是本计划的 task")
+        elif any(_text(item.get(key))
+                 for key in ("assumption", "risk", "fallback")):
+            soft.append(f"未知项 {uid} 无 task 认领，已标 assumption/risk/fallback"
+                        "（软提示，假设是否成立交 Checker）")
         else:
-            if len(unknowns) > 24:
-                bad.append("unknowns 最多 24 项；先收敛到会阻断实现的关键未知")
-            seen: set[str] = set()
-            for i, item in enumerate(unknowns, 1):
-                if not isinstance(item, dict):
-                    bad.append(f"第 {i} 个未知项不是对象")
-                    continue
-                uid = _text(item.get("id")) or f"u{i}"
-                if uid in seen:
-                    bad.append(f"未知项 id 重复：{uid}")
-                seen.add(uid)
-                question = _text(item.get("question"))
-                if not question:
-                    bad.append(f"未知项 {uid} 缺 question")
-                elif len(question) > MAX_UNKNOWN_QUESTION:
-                    warn(f"未知项 {uid} 的 question 超过 {MAX_UNKNOWN_QUESTION} 字符（不阻塞）")
-                area = _text(item.get("area")).lower()
-                if area and area not in UNKNOWN_AREAS:
-                    bad.append(f"未知项 {uid} 的 area={area!r} 不在词表")
-                probe = _text(item.get("resolved_by"))
-                if probe:
-                    # 任一 task 都可认领未知（executor 在实现中查明同样成立），
-                    # 不再强制 explorer；指向不存在的 task 仍是引用错误，硬拒。
-                    if probe not in by_id:
-                        bad.append(f"未知项 {uid} 的 resolved_by={probe!r} 不是本计划的 task")
-                elif any(_text(item.get(key))
-                         for key in ("assumption", "risk", "fallback")):
-                    warn(f"未知项 {uid} 无 task 认领，已标 assumption/risk/fallback"
-                         "（软提示，假设是否成立交 Checker）")
-                else:
-                    bad.append(f"未知项 {uid} 没有 task 认领，也没有标 "
-                               "assumption/risk/fallback；等于带着未验证假设开工")
+            bad.append(f"未知项 {uid} 没有 task 认领，也没有标 "
+                       "assumption/risk/fallback；等于带着未验证假设开工")
 
+
+def _micro_parallel_reason_issues(plan: dict, soft: list[str]) -> None:
+    parallel_reason = _text(plan.get("parallel_reason"))
+    if not parallel_reason:
+        soft.append("声明并行但缺 parallel_reason（软提示：建议写清可并行收益）")
+    elif len(parallel_reason) > MAX_PARALLEL_REASON:
+        soft.append(f"parallel_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
+
+
+def _micro_serial_reason_issues(plan: dict, soft: list[str], pairs: list) -> None:
+    serial_reason = _text(plan.get("serial_reason"))
+    if not serial_reason:
+        soft.append("存在可并行的 task 但未写 serial_reason（软提示，不阻塞；"
+                    f"例如：{pairs[:3]}）")
+    elif len(serial_reason) > MAX_PARALLEL_REASON:
+        soft.append(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
+
+
+def _micro_parallel_issues(plan: dict, tasks: list[dict], by_id: dict,
+                           bad: list[str], soft: list[str]) -> None:
     enabled, _cap = plan_parallelism(plan)
     parallel_cfg = plan.get("parallelism")
     parallel_cfg = parallel_cfg if isinstance(parallel_cfg, dict) else {}
@@ -656,35 +671,36 @@ def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]
     def _parallel(task: dict) -> bool:
         return _flag(task.get("parallel", True))
 
-    if enabled:
-        if isinstance(raw_cap, bool) or not 1 <= cap_value <= 8:
-            bad.append("max_parallel 必须是 1..8 的整数")
-        elif cap_value < 2:
-            bad.append("parallel_enabled=true 但 max_parallel<2")
-        parallel_reason = _text(plan.get("parallel_reason"))
-        if not parallel_reason:
-            warn("声明并行但缺 parallel_reason（软提示：建议写清可并行收益）")
-        elif len(parallel_reason) > MAX_PARALLEL_REASON:
-            warn(f"parallel_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
-        marked = [(a, b) for a, b in pairs
-                  if _parallel(by_id[a]) and _parallel(by_id[b])]
-        if not marked and explicit_parallel:
-            warn("声明并行但没有两个写集不相交、互不依赖且标记 parallel 的 task"
-                 "（软提示，调度将自然串行）")
-        elif not marked and pairs:
-            serial_reason = _text(plan.get("serial_reason"))
-            if not serial_reason:
-                warn("存在可并行的 task 但未写 serial_reason（软提示，不阻塞；"
-                     f"例如：{pairs[:3]}）")
-            elif len(serial_reason) > MAX_PARALLEL_REASON:
-                warn(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
-    elif pairs:
-        serial_reason = _text(plan.get("serial_reason"))
-        if not serial_reason:
-            warn("存在可并行的 task 但未写 serial_reason（软提示，不阻塞；"
-                 f"例如：{pairs[:3]}）")
-        elif len(serial_reason) > MAX_PARALLEL_REASON:
-            warn(f"serial_reason 超过 {MAX_PARALLEL_REASON} 字符（建议收敛，不阻塞）")
+    if not enabled:
+        if pairs:
+            _micro_serial_reason_issues(plan, soft, pairs)
+        return
+    if isinstance(raw_cap, bool) or not 1 <= cap_value <= 8:
+        bad.append("max_parallel 必须是 1..8 的整数")
+    elif cap_value < 2:
+        bad.append("parallel_enabled=true 但 max_parallel<2")
+    _micro_parallel_reason_issues(plan, soft)
+    marked = [(a, b) for a, b in pairs
+              if _parallel(by_id[a]) and _parallel(by_id[b])]
+    if not marked and explicit_parallel:
+        soft.append("声明并行但没有两个写集不相交、互不依赖且标记 parallel 的 task"
+                    "（软提示，调度将自然串行）")
+    elif not marked and pairs:
+        _micro_serial_reason_issues(plan, soft, pairs)
+
+
+def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]]:
+    """C1 计划的硬问题与软提示（warnings）。"""
+    if not micro_schema_active(plan):
+        return [], []
+    bad: list[str] = []
+    soft: list[str] = []
+    _micro_header_issues(plan, bad, soft)
+    by_id = {task["id"]: task for task in tasks}
+    for task in tasks:
+        _micro_task_issues(task, bad, soft)
+    _micro_unknown_issues(plan, by_id, bad, soft)
+    _micro_parallel_issues(plan, tasks, by_id, bad, soft)
     return bad, soft
 
 

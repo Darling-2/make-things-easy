@@ -1091,9 +1091,7 @@ class ApiAgent:
         return compressor
 
     # ── 主入口 ──────────────────────────────────────────────
-    def run(self, req: RunRequest) -> RunResult:
-        started = time.time()
-        self._approval_log = []
+    def _preflight_error(self, req: RunRequest):
         if not self.endpoint:
             return RunResult(
                 rc=1,
@@ -1102,8 +1100,6 @@ class ApiAgent:
                       "（magpie/litellm/ollama/openrouter）",
                 meta={"protocol": PROTOCOL})
         if self.mode in ("openai", "anthropic") and not (req.model or self.model):
-            # 空 model 不发请求：网关只会回一个看不懂的 400。
-            # 给出拿到可选模型的路（探测面已存在，别让用户猜）。
             src = (f"provider {self.provider} 的 /models 清单"
                    if self.provider else "该 endpoint 的 /models 清单")
             return RunResult(
@@ -1113,6 +1109,272 @@ class ApiAgent:
                       "可选清单跑 python3 scripts/bootstrap.py --check"
                       " 或 agent-stack agents 看网关探测结果",
                 meta={"protocol": PROTOCOL, "provider": self.provider})
+        return None
+
+    def _timeout_result(self, req: RunRequest, *, last: str, total_in: int,
+                        total_out: int, started: float, messages: list[dict],
+                        compressor, step: int) -> RunResult:
+        return RunResult(
+            rc=124, out=last, model=req.model or self.model,
+            input_tokens=total_in, output_tokens=total_out,
+            elapsed=round(time.time() - started, 1),
+            error="默认 agent 超出时间预算",
+            conversation=messages,
+            meta=_with_compress(
+                {"protocol": PROTOCOL,
+                 "backend": "api-default-agent",
+                 "tools": self.tools, "steps": step}, compressor))
+
+    def _http_failure_result(self, req: RunRequest, *, last: str,
+                             total_in: int, total_out: int, started: float,
+                             error: str, status: int,
+                             supply_chain: list[dict], messages: list[dict],
+                             compressor, step: int) -> RunResult:
+        return RunResult(
+            rc=1, out=last, model=req.model or self.model,
+            input_tokens=total_in, output_tokens=total_out,
+            elapsed=round(time.time() - started, 1), error=error,
+            conversation=messages,
+            meta=_with_compress(
+                {"protocol": PROTOCOL,
+                 "backend": "api-default-agent",
+                 "tools": self.tools, "steps": step,
+                 "http_status": status,
+                 **_supply_meta(supply_chain)}, compressor))
+
+    def _parse_failure_result(self, req: RunRequest, *, last: str,
+                              total_in: int, total_out: int, started: float,
+                              parse_error: str, messages: list[dict],
+                              compressor, step: int) -> RunResult:
+        return RunResult(
+            rc=1, out=last, model=req.model or self.model,
+            input_tokens=total_in, output_tokens=total_out,
+            elapsed=round(time.time() - started, 1),
+            error=parse_error, conversation=messages,
+            meta=_with_compress(
+                {"protocol": PROTOCOL,
+                 "backend": "api-default-agent",
+                 "tools": self.tools, "steps": step}, compressor))
+
+    def _tool_disabled_result(self, req: RunRequest, *, last: str,
+                              total_in: int, total_out: int, started: float,
+                              messages: list[dict], compressor,
+                              step: int) -> RunResult:
+        return RunResult(
+            rc=1, out=last,
+            model=req.model or self.model,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            elapsed=round(time.time() - started, 1),
+            error="模型返回 tool_calls 但工具未开启",
+            conversation=messages,
+            meta=_with_compress(
+                {"protocol": PROTOCOL,
+                 "backend": "api-default-agent",
+                 "tools": self.tools, "steps": step},
+                compressor))
+
+    def _post_with_overflow(self, req: RunRequest, messages: list[dict],
+                            tool_schemas: list[dict], *, deadline: float,
+                            limit: float, max_tokens: int, endpoint: str,
+                            compressor, compressed_retry: bool):
+        status, data, error = self._post(
+            req, messages, tool_schemas, timeout=limit,
+            max_tokens=max_tokens, endpoint=endpoint)
+        if (data is None and compressor is not None
+                and not compressed_retry
+                and SC.is_context_overflow(status, error)):
+            messages, cev = compressor.maybe_compress(
+                messages, force_hygiene=True)
+            if cev and cev.get("changed"):
+                compressed_retry = True
+                limit2 = self._call_timeout(deadline)
+                if limit2:
+                    status, data, error = self._post(
+                        req, messages, tool_schemas, timeout=limit2,
+                        max_tokens=max_tokens, endpoint=endpoint)
+        return status, data, error, compressed_retry, messages
+
+    def _supply_failure_switch(self, ev, *, endpoint: str, status: int,
+                               attempt: int, session_key: str, tried: set,
+                               supply_chain: list[dict], deadline: float):
+        if self._supply_pool is None:
+            return None
+        self._supply_pool.on_result(
+            endpoint, False, kind=ev.kind, retry_after_s=ev.retry_after_s)
+        nxt = self._supply_pool.allocate(key=session_key, exclude=tried)
+        has_alt = bool(nxt.supply and nxt.supply.name != endpoint)
+        dec = _RES.decide(
+            ev, mode=_RES.MODE_DIRECT, attempt=attempt,
+            budget_s=max(0.0, deadline - time.time()),
+            has_alternatives=has_alt)
+        supply_chain.append({
+            "endpoint": endpoint, "status": status,
+            "kind": ev.kind, "action": dec.kind,
+            "weight_after": self._supply_pool.states[endpoint].weight,
+            "wait_s": round(dec.wait_s, 2)})
+        if dec.should_switch and has_alt and attempt < 2:
+            return nxt.supply.name
+        return None
+
+    def _transient_retry_action(self, ev, *, status: int, error: str,
+                                attempt: int, deadline: float,
+                                cur_tokens: int):
+        if not (attempt < 2 and deadline - time.time() > 3 and (
+                status in TRANSIENT_STATUS
+                or _TB.is_token_limit_error(f"HTTP {status}: {error}"))):
+            return False, cur_tokens
+        if _TB.is_token_limit_error(f"HTTP {status}: {error}"):
+            nxt = _TB.shrink(cur_tokens)
+            if nxt < cur_tokens:
+                return True, nxt
+            return False, cur_tokens
+        if status in TRANSIENT_STATUS:
+            wdec = _RES.decide(
+                ev, mode=_RES.MODE_DIRECT, attempt=attempt,
+                wait_base_s=1.5, wait_cap_s=8.0,
+                jitter=os.environ.get(
+                    "AGENT_STACK_API_SUPPLY_JITTER", "1") != "0")
+            time.sleep(min(wdec.wait_s, (deadline - time.time()) / 4))
+            return True, cur_tokens
+        return False, cur_tokens
+
+    def _call_step(self, req: RunRequest, messages: list[dict],
+                   tool_schemas: list[dict], *, deadline: float,
+                   started: float, session_key: str,
+                   supply_chain: list[dict], compressor, step: int,
+                   last: str, total_in: int, total_out: int, sid: str):
+        content, tin, tout, call_sid, parse_error = "", 0, 0, "", ""
+        tool_calls: list[dict] = []
+        cur_tokens = self.max_tokens
+        compressed_retry = False
+        endpoint = self.endpoint
+        tried: set[str] = set()
+        data = None
+        for attempt in range(3):
+            limit = self._call_timeout(deadline)
+            if not limit:
+                return self._timeout_result(
+                    req, last=last, total_in=total_in, total_out=total_out,
+                    started=started, messages=messages,
+                    compressor=compressor, step=step), None
+            if self._supply_pool is not None and endpoint not in tried:
+                alloc = self._supply_pool.allocate(
+                    key=session_key, exclude=tried)
+                if alloc.supply is not None:
+                    endpoint = alloc.supply.name
+                    if alloc.panic:
+                        supply_chain.append({"endpoint": endpoint,
+                                             "panic": True})
+            tried.add(endpoint)
+            (status, data, error, compressed_retry,
+             messages) = self._post_with_overflow(
+                req, messages, tool_schemas, deadline=deadline, limit=limit,
+                max_tokens=cur_tokens, endpoint=endpoint,
+                compressor=compressor, compressed_retry=compressed_retry)
+            if data is None:
+                ev = _supply_failure(error, status)
+                switched = self._supply_failure_switch(
+                    ev, endpoint=endpoint, status=status, attempt=attempt,
+                    session_key=session_key, tried=tried,
+                    supply_chain=supply_chain, deadline=deadline)
+                if switched is not None:
+                    endpoint = switched
+                    continue
+                retry, cur_tokens = self._transient_retry_action(
+                    ev, status=status, error=error, attempt=attempt,
+                    deadline=deadline, cur_tokens=cur_tokens)
+                if retry:
+                    continue
+                return self._http_failure_result(
+                    req, last=last, total_in=total_in, total_out=total_out,
+                    started=started, error=error, status=status,
+                    supply_chain=supply_chain, messages=messages,
+                    compressor=compressor, step=step), None
+            if self._supply_pool is not None:
+                self._supply_pool.on_result(endpoint, True)
+                supply_chain.append({"endpoint": endpoint, "ok": True})
+            (content, tin, tout, call_sid, parse_error,
+             tool_calls) = self._parse(data)
+            total_in += tin
+            total_out += tout
+            sid = call_sid or sid
+            if not parse_error:
+                break
+            if (parse_error.startswith(("EMPTY:", "TRUNCATED:"))
+                    and attempt < 2 and deadline - time.time() > 3):
+                cur_tokens = _TB.escalate(cur_tokens)
+                time.sleep(1.5)
+                continue
+            break
+        return None, {
+            "data": data, "content": content, "parse_error": parse_error,
+            "tool_calls": tool_calls, "total_in": total_in,
+            "total_out": total_out, "sid": sid, "messages": messages,
+        }
+
+    def _run_native_tool_calls(self, req: RunRequest, content: str,
+                               tool_calls: list[dict], tools: list[str],
+                               messages: list[dict]) -> None:
+        messages.append({
+            "role": "assistant",
+            "content": content or None,
+            "tool_calls": [c["raw"] for c in tool_calls],
+        })
+        for call in tool_calls:
+            name = _TOOL_ALIASES.get(call["name"], call["name"])
+            if call["args_error"]:
+                result_text = f"ERROR: {call['args_error']}"
+            elif name in tools:
+                result_text = self._tool(req, name, call["args"])
+            else:
+                result_text = f"ERROR: 未知或未开启的工具 {call['name']}"
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": result_text[:MAX_TOOL_OUTPUT],
+            })
+
+    def _apply_text_tool_action(self, req: RunRequest, content: str,
+                                tools: list[str], messages: list[dict]) -> bool:
+        action = extract_json(content)
+        name = str(action.get("tool") or action.get("action") or "") \
+            if isinstance(action, dict) else ""
+        name = _TOOL_ALIASES.get(name, name)
+        if not (tools and name in tools):
+            return False
+        args = action.get("args") if isinstance(action.get("args"), dict) else {}
+        deny = self._approve_tool(req, name, args) \
+            if self._approval_enabled() else ""
+        result_text = (deny or self._tool(req, name, args))[:MAX_TOOL_OUTPUT]
+        messages.append({"role": "assistant", "content": content})
+        messages.append({"role": "user",
+                         "content": f"TOOL_RESULT {name}:\n{result_text}"})
+        return True
+
+    def _final_text_result(self, req: RunRequest, data: dict, content: str, *,
+                           sid: str, total_in: int, total_out: int,
+                           started: float, messages: list[dict], compressor,
+                           step: int, supply_chain: list[dict]) -> RunResult:
+        return RunResult(
+            rc=0, out=content, model=str(data.get("model") or
+                                         req.model or self.model),
+            session_id=sid, input_tokens=total_in,
+            output_tokens=total_out,
+            elapsed=round(time.time() - started, 1),
+            conversation=messages,
+            meta=_with_compress(
+                {**self._meta(step),
+                 "negotiated_params": sorted(self._negotiated(
+                     req.model or self.model)),
+                 **_supply_meta(supply_chain)}, compressor))
+
+    def run(self, req: RunRequest) -> RunResult:
+        started = time.time()
+        self._approval_log = []
+        preflight = self._preflight_error(req)
+        if preflight is not None:
+            return preflight
         messages: list[dict] = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
@@ -1121,8 +1383,6 @@ class ApiAgent:
         prompt = req.prompt + (self._tool_help(tools) if tools
                                or self._mcp_errors else "")
         messages.append({"role": "user", "content": prompt})
-        # 总预算：调用方给了就用它的；没给就按一次 API 超时封顶，
-        # 不让工具循环把 8 次 600 秒叠成 80 分钟。
         budget = int(req.timeout or self.timeout_s)
         deadline = started + budget
         compressor = self._make_compressor(req, deadline)
@@ -1145,214 +1405,46 @@ class ApiAgent:
                                      compressor))
             if compressor is not None:
                 messages, _cev = compressor.maybe_compress(messages)
-            content, tin, tout, call_sid, parse_error = "", 0, 0, "", ""
-            tool_calls: list[dict] = []
-            status = 0
-            cur_tokens = self.max_tokens
-            compressed_retry = False
-            endpoint = self.endpoint
-            tried: set[str] = set()
-            for _try in range(3):
-                limit = self._call_timeout(deadline)
-                if not limit:
-                    return RunResult(
-                        rc=124, out=last, model=req.model or self.model,
-                        input_tokens=total_in, output_tokens=total_out,
-                        elapsed=round(time.time() - started, 1),
-                        error="默认 agent 超出时间预算",
-                        conversation=messages,
-                        meta=_with_compress(
-                            {"protocol": PROTOCOL,
-                             "backend": "api-default-agent",
-                             "tools": self.tools, "steps": step}, compressor))
-                if self._supply_pool is not None and endpoint not in tried:
-                    alloc = self._supply_pool.allocate(
-                        key=session_key, exclude=tried)
-                    if alloc.supply is not None:
-                        endpoint = alloc.supply.name
-                        if alloc.panic:
-                            supply_chain.append({"endpoint": endpoint,
-                                                 "panic": True})
-                tried.add(endpoint)
-                status, data, error = self._post(
-                    req, messages, tool_schemas, timeout=limit,
-                    max_tokens=cur_tokens, endpoint=endpoint)
-                if (data is None and compressor is not None
-                        and not compressed_retry
-                        and SC.is_context_overflow(status, error)):
-                    # 上游报上下文/请求体超长：强制卫生压缩（先修剪，再摘要）
-                    # 后同一步重试一次；压缩没改变任何消息就不空转重试。
-                    messages, cev = compressor.maybe_compress(
-                        messages, force_hygiene=True)
-                    if cev and cev.get("changed"):
-                        compressed_retry = True
-                        limit2 = self._call_timeout(deadline)
-                        if limit2:
-                            status, data, error = self._post(
-                                req, messages, tool_schemas, timeout=limit2,
-                                max_tokens=cur_tokens, endpoint=endpoint)
-                if data is None:
-                    ev = _supply_failure(error, status)
-                    if self._supply_pool is not None:
-                        # 单一决策点：真实响应先落供应池记账（软降权），再按
-                        # decide 决定「换健康端点（等待 0）」还是「原地退避重试」。
-                        self._supply_pool.on_result(
-                            endpoint, False, kind=ev.kind,
-                            retry_after_s=ev.retry_after_s)
-                        nxt = self._supply_pool.allocate(
-                            key=session_key, exclude=tried)
-                        has_alt = bool(nxt.supply
-                                       and nxt.supply.name != endpoint)
-                        dec = _RES.decide(
-                            ev, mode=_RES.MODE_DIRECT, attempt=_try,
-                            budget_s=max(0.0, deadline - time.time()),
-                            has_alternatives=has_alt)
-                        supply_chain.append({
-                            "endpoint": endpoint, "status": status,
-                            "kind": ev.kind, "action": dec.kind,
-                            "weight_after": self._supply_pool.states[endpoint].weight,
-                            "wait_s": round(dec.wait_s, 2)})
-                        if dec.should_switch and has_alt and _try < 2:
-                            endpoint = nxt.supply.name
-                            continue
-                if data is None and _try < 2 \
-                        and deadline - time.time() > 3 and (
-                            status in TRANSIENT_STATUS
-                            or _TB.is_token_limit_error(
-                                f"HTTP {status}: {error}")):
-                    # 瞬态（429/5xx/网络）有界重试；max_tokens 超小模型
-                    # 上限则降档重试。原来两者都是一次判死整轮。
-                    if _TB.is_token_limit_error(f"HTTP {status}: {error}"):
-                        nxt = _TB.shrink(cur_tokens)
-                        if nxt < cur_tokens:
-                            cur_tokens = nxt
-                            continue
-                    elif status in TRANSIENT_STATUS:
-                        # 等多久也由 decide() 单一决策（与供应池同一函数）：
-                        # 退避口径保持原样（1.5s 起、封顶 8s、抖动可关），
-                        # 不在这里另算一份 backoff_s。
-                        wdec = _RES.decide(
-                            ev, mode=_RES.MODE_DIRECT, attempt=_try,
-                            wait_base_s=1.5, wait_cap_s=8.0,
-                            jitter=os.environ.get(
-                                "AGENT_STACK_API_SUPPLY_JITTER", "1") != "0")
-                        time.sleep(min(wdec.wait_s,
-                                       (deadline - time.time()) / 4))
-                        continue
-                if data is None:
-                    return RunResult(
-                        rc=1, out=last, model=req.model or self.model,
-                        input_tokens=total_in, output_tokens=total_out,
-                        elapsed=round(time.time() - started, 1), error=error,
-                        conversation=messages,
-                        meta=_with_compress(
-                            {"protocol": PROTOCOL,
-                             "backend": "api-default-agent",
-                             "tools": self.tools, "steps": step,
-                             "http_status": status,
-                             **_supply_meta(supply_chain)}, compressor))
-                if self._supply_pool is not None:
-                    self._supply_pool.on_result(endpoint, True)
-                    supply_chain.append({"endpoint": endpoint, "ok": True})
-                (content, tin, tout, call_sid, parse_error,
-                 tool_calls) = self._parse(data)
-                total_in += tin
-                total_out += tout
-                sid = call_sid or sid
-                if not parse_error:
-                    break
-                if parse_error.startswith(("EMPTY:", "TRUNCATED:")) \
-                        and _try < 2 and deadline - time.time() > 3:
-                    # 推理模型偶发只返回 reasoning / 预算被烧完截断：
-                    # 同一步升档重试（有界），不把已完成的工具成果整轮
-                    # 判死（否则 explorer 反复从头再来），也不把半截
-                    # 工具 JSON 当最终答复。
-                    cur_tokens = _TB.escalate(cur_tokens)
-                    time.sleep(1.5)
-                    continue
-                break
+            failure, outcome = self._call_step(
+                req, messages, tool_schemas, deadline=deadline,
+                started=started, session_key=session_key,
+                supply_chain=supply_chain, compressor=compressor, step=step,
+                last=last, total_in=total_in, total_out=total_out, sid=sid)
+            if failure is not None:
+                return failure
+            data = outcome["data"]
+            content = outcome["content"]
+            parse_error = outcome["parse_error"]
+            tool_calls = outcome["tool_calls"]
+            total_in = outcome["total_in"]
+            total_out = outcome["total_out"]
+            sid = outcome["sid"]
+            messages = outcome["messages"]
             if parse_error:
-                return RunResult(
-                    rc=1, out=last, model=req.model or self.model,
-                    input_tokens=total_in, output_tokens=total_out,
-                    elapsed=round(time.time() - started, 1),
-                    error=parse_error, conversation=messages,
-                    meta=_with_compress(
-                        {"protocol": PROTOCOL,
-                         "backend": "api-default-agent",
-                         "tools": self.tools, "steps": step}, compressor))
+                return self._parse_failure_result(
+                    req, last=last, total_in=total_in, total_out=total_out,
+                    started=started, parse_error=parse_error,
+                    messages=messages, compressor=compressor, step=step)
             last = content
             if tool_calls:
                 if not tools:
-                    # 没发 tools 字段却回 tool_calls：无工具可执行，
-                    # 如实报错不假装完成（有文本则按文本收尾）。
                     if not content:
-                        return RunResult(
-                            rc=1, out=last,
-                            model=req.model or self.model,
-                            input_tokens=total_in,
-                            output_tokens=total_out,
-                            elapsed=round(time.time() - started, 1),
-                            error="模型返回 tool_calls 但工具未开启",
-                            conversation=messages,
-                            meta=_with_compress(
-                                {"protocol": PROTOCOL,
-                                 "backend": "api-default-agent",
-                                 "tools": self.tools, "steps": step},
-                                compressor))
+                        return self._tool_disabled_result(
+                            req, last=last, total_in=total_in,
+                            total_out=total_out, started=started,
+                            messages=messages, compressor=compressor,
+                            step=step)
                 else:
-                    # 原生工具调用：assistant 消息原样带 tool_calls
-                    # 回填，结果逐条 role=tool 按 id 配对。未开启/
-                    # 未知工具不执行，结果里明说让模型自纠。
-                    messages.append({
-                        "role": "assistant",
-                        "content": content or None,
-                        "tool_calls": [c["raw"] for c in tool_calls],
-                    })
-                    for call in tool_calls:
-                        name = _TOOL_ALIASES.get(call["name"],
-                                                 call["name"])
-                        if call["args_error"]:
-                            result_text = f"ERROR: {call['args_error']}"
-                        elif name in tools:
-                            result_text = self._tool(
-                                req, name, call["args"])
-                        else:
-                            result_text = (
-                                f"ERROR: 未知或未开启的工具 {call['name']}")
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": result_text[:MAX_TOOL_OUTPUT],
-                        })
+                    self._run_native_tool_calls(
+                        req, content, tool_calls, tools, messages)
                     continue
-            action = extract_json(content)
-            name = str(action.get("tool") or action.get("action") or "") \
-                if isinstance(action, dict) else ""
-            name = _TOOL_ALIASES.get(name, name)
-            if tools and name in tools:
-                args = action.get("args") if isinstance(action.get("args"), dict) else {}
-                deny = self._approve_tool(req, name, args) \
-                    if self._approval_enabled() else ""
-                result_text = (deny or self._tool(req, name, args))[
-                    :MAX_TOOL_OUTPUT]
-                messages.append({"role": "assistant", "content": content})
-                messages.append({"role": "user",
-                                 "content": f"TOOL_RESULT {name}:\n{result_text}"})
+            if self._apply_text_tool_action(req, content, tools, messages):
                 continue
             messages.append({"role": "assistant", "content": content})
-            return RunResult(
-                rc=0, out=content, model=str(data.get("model") or
-                                             req.model or self.model),
-                session_id=sid, input_tokens=total_in,
-                output_tokens=total_out,
-                elapsed=round(time.time() - started, 1),
-                conversation=messages,
-                meta=_with_compress(
-                    {**self._meta(step),
-                     "negotiated_params": sorted(self._negotiated(
-                         req.model or self.model)),
-                     **_supply_meta(supply_chain)}, compressor))
+            return self._final_text_result(
+                req, data, content, sid=sid, total_in=total_in,
+                total_out=total_out, started=started, messages=messages,
+                compressor=compressor, step=step, supply_chain=supply_chain)
         return RunResult(
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,

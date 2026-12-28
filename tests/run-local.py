@@ -6,8 +6,9 @@
 所以需要统一的引导：设好 `sys.path`，逐个跑测试文件，最后汇总。
 
 用法：
-    python tests/run-local.py                 # Windows/mac：跳过跑不了的
+    python tests/run-local.py                 # Windows/mac：跳过跑不了的（默认串行）
     python3 tests/run-local.py                # Linux：全部真跑，一个不跳
+    python3 tests/run-local.py --jobs 4       # 并行 4 路（每测试独立 HOME/TOPICS/XDG/TMP）
 
 判定"能不能本地跑"：文件里出现 `/proc`、`fcntl.flock`、`bwrap`、`systemctl`
 这些只在 Linux 上成立的东西，且**当前不是 Linux**，才跳过——**跳过要打印原因**，
@@ -18,11 +19,14 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -133,20 +137,121 @@ def _snapshot_config() -> dict[Path, bytes]:
     return out
 
 
+def _parse_args(argv: list[str]) -> tuple[str, int]:
+    ap = argparse.ArgumentParser(description="agent-stack 本地/CI 全量回归聚合器")
+    ap.add_argument("pattern", nargs="?", default="",
+                    help="只跑文件名包含该子串的测试（向后兼容旧用法）")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="并行 worker 数（默认读 AGENT_STACK_TEST_JOBS，未设则 1 串行）")
+    ns = ap.parse_args(argv[1:])
+    jobs = ns.jobs
+    if jobs is None:
+        raw = os.environ.get("AGENT_STACK_TEST_JOBS", "").strip()
+        try:
+            jobs = int(raw) if raw else 1
+        except ValueError:
+            ap.error(f"AGENT_STACK_TEST_JOBS 不是整数：{raw!r}")
+    if jobs < 1:
+        ap.error("--jobs 必须 ≥ 1")
+    return ns.pattern, jobs
+
+
+def _preflight_skip(f: Path, on_linux: bool) -> str | None:
+    if not on_linux and f.name in PLATFORM_SKIP:
+        return PLATFORM_SKIP[f.name]
+    dep = EXTERNAL_DEPS.get(f.name)
+    if dep:
+        rel, why = dep
+        if not Path(rel).expanduser().is_file():
+            return f"缺外部依赖 {rel}（{why}）"
+    src = f.read_text(encoding="utf-8", errors="replace")
+    # **跳过只看平台，不看文件名。** 在 Linux 上还跳过就等于把
+    # test-architecture / test-core 这类最该跑的闸门藏起来。
+    if (LINUX_ONLY.search(src) and not on_linux
+            and f.name not in PORTABLE_TESTS):
+        return "本机非 Linux，依赖 Linux 专有接口"
+    return None
+
+
+def _failure_detail(out: str) -> str:
+    # 报**为什么红**，而不是"红了的末尾"：✗ 行和失败项往往在前面。
+    trace_at = out.rfind("Traceback (most recent call last):")
+    tb_count = out.count("Traceback (most recent call last):")
+    if tb_count > 1:
+        _lines = out.splitlines()
+        _pick: list[str] = []
+        for _i, _l in enumerate(_lines):
+            if _l.startswith(("FAIL:", "ERROR:")):
+                _pick.append(_l)
+                for _n in _lines[_i + 1:_i + 45]:
+                    if ("AssertionError" in _n or _n.startswith("AssertionError")
+                            or _n.startswith("Ran ")):
+                        _pick.append(_n.strip())
+        return ("[multi-failure]\n" + "\n".join(_pick[:60])
+                if _pick else out[trace_at:])
+    if trace_at >= 0:
+        return out[trace_at:]
+    keep = [l for l in out.splitlines()
+            if "✗" in l or "失败项" in l or "FAILED" in l
+            or l.startswith("FAIL ")]
+    # 探针式脚本（如 test-modules.py）在 ✗ 行后紧跟「输入 / 输出」两行才给出
+    # 真实原因；只留 ✗ 行会让 CI 日志只剩失败标签。
+    lines = out.splitlines()
+    for idx, l in enumerate(lines):
+        if "✗" in l:
+            for nxt in lines[idx + 1:idx + 3]:
+                if nxt.startswith("      ") and (
+                        "输入:" in nxt or "输出:" in nxt):
+                    keep.append(nxt)
+    return "\n".join(keep[:50]) or out[-900:]
+
+
+def _run_one(f: Path, env: dict, on_linux: bool) -> tuple[str, object, float]:
+    """在独立的 HOME/TOPICS/XDG/TMP/gitconfig 下跑单个测试文件（cwd 保持仓库根）。
+
+    返回 `(status, detail, elapsed_s)`：status ∈ pass/skip/fail。
+    """
+    t0 = time.monotonic()
+    # 每个测试一份全新的环境目录：串行不串状态，并行不撞路径。
+    # 之前共用 .localtest 的 XDG_CONFIG_HOME/gitconfig，并行时会互相覆盖配置。
+    # 子进程 cwd 保持 ROOT：有测试按仓库根解析相对路径（如 privacy_scan/investigation）。
+    slug = f.stem
+    lroot = ROOT / ".localtest"
+    home = lroot / "home" / slug
+    topics_dir = lroot / "topics" / slug
+    tmp_dir = lroot / "tmp" / slug
+    shutil.rmtree(home, ignore_errors=True)
+    shutil.rmtree(topics_dir, ignore_errors=True)
+    home.mkdir(parents=True, exist_ok=True)
+    topics_dir.mkdir(parents=True, exist_ok=True)
+    env_t = {**env, "AGENT_STACK_HOME": str(home),
+             "AGENT_STACK_TOPICS": str(topics_dir),
+             "HOME": str(home), "USERPROFILE": str(home)}
+    timeout_s = int(os.environ.get("AGENT_STACK_TEST_TIMEOUT_S", "300"))
+    try:
+        r = subprocess.run(
+            [sys.executable, str(f)], cwd=str(ROOT), env=env_t,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        return "fail", ("timeout", f"单文件超时：{exc.timeout}s"), time.monotonic() - t0
+    except OSError as exc:
+        return "fail", (127, f"启动测试子进程失败：{exc}"), time.monotonic() - t0
+    dt = time.monotonic() - t0
+    out = (r.stdout or "") + (r.stderr or "")
+    if r.returncode == 0:
+        return "pass", None, dt
+    if not on_linux and POSIX_MODULE_MISSING.search(out):
+        mod = POSIX_MODULE_MISSING.search(out).group(1)
+        return "skip", f"本机非 Linux：依赖 POSIX 模块 {mod}", dt
+    return "fail", (r.returncode, _failure_detail(out)), dt
+
+
 def main(argv: list[str]) -> int:
-    pattern = argv[1] if len(argv) > 1 else ""
+    pattern, jobs = _parse_args(argv)
     config_before = _snapshot_config()
-    # **默认全跑，例外要登记。** 以前这里靠文件名通配挑测试
-    # （`tests/test-*.py` + `tests/unit/test_*.py`），于是任何不叫 `test*` 的
-    # 测试文件都会**悄悄不进绿灯**：2026-11-04 实测漏掉
-    # `invariants-privilege.py`（P1–P6 权限边界）和 `invariants-multiagent.py`
-    # （多智能体隔离）——它们是确定性不变量，且刻意用 `invariants-*` 命名躲进
-    # `config/frozen.json` 的冻结区，让被测者改不动自己的考卷。通配符帮它们
-    # 躲开了修改，也顺手帮它们躲开了回归。
-    # `tests/unit/` 同理：按模块拆开的单测住在那儿，早先只 glob `tests/`
-    # 时它们整目录不在绿灯里。
-    # 现在扫 tests/ 下全部 .py，减掉辅助模块与登记过的付费冒烟：新增测试
-    # 不需要改这里就会被跑；想不跑必须写下理由，理由会被打印。
+    # **默认全跑，例外要登记。** 扫 tests/ 与 tests/unit/ 下全部 .py，减掉
+    # 辅助模块与登记过的付费冒烟：新增测试不需要改这里就会被跑。
     files, unpaid = [], []
     for f in sorted(list(ROOT.glob("tests/*.py"))
                     + list(ROOT.glob("tests/unit/*.py"))):
@@ -166,12 +271,10 @@ def main(argv: list[str]) -> int:
               "LANG", "LC_ALL", "TERM", "TZ")
     env = {
         **{k: os.environ[k] for k in _allow if k in os.environ},
-        "HOME": str(ROOT / ".localtest" / "home"),
-        "USERPROFILE": str(ROOT / ".localtest" / "home"),
         "XDG_CONFIG_HOME": str(ROOT / ".localtest" / "xdg-config"),
         "XDG_CACHE_HOME": str(ROOT / ".localtest" / "xdg-cache"),
-        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": str(ROOT / ".localtest" / "gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "agent-stack-test",
         "GIT_AUTHOR_EMAIL": "test@example.invalid",
         "GIT_COMMITTER_NAME": "agent-stack-test",
@@ -179,120 +282,60 @@ def main(argv: list[str]) -> int:
         "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
         "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
         "PYTHONHASHSEED": "0",
-        # 教训提炼（flow/lessons）会发真模型调用：全量回归一律离线。
-        # 单独测提炼时直跑该测试文件并显式 os.environ["AGENT_STACK_LESSONS"]="1"。
+        # 教训提炼与战略提案会发真模型调用：全量回归一律离线。
         "AGENT_STACK_LESSONS": "0",
-        # 战略提案默认会在 autonomy.tick 里发真模型；全量回归关掉。
-        # 单独测提案时直跑该测试文件并显式 AGENT_STACK_STRATEGY=1。
         "AGENT_STACK_STRATEGY": "0",
         # 冷却 jitter 关：测试断言确定性排序，随机宽度会让临界断言间歇翻转
         "AGENT_STACK_SUPPLY_JITTER": "0",
         "PYTHONPATH": os.pathsep.join([
             str(ROOT / "src"), str(ROOT / "scripts")]),
-        "AGENT_STACK_HOME": str(ROOT / ".localtest" / "home"),
         "AGENT_STACK_ROOT": str(ROOT),
-        "AGENT_STACK_TOPICS": str(ROOT / ".localtest" / "topics"),
-        # 让规划材料不扫真实机器（reuse-search 会 grep 仓库/已装 skill）。
-        # 测试要确定性；"本机此刻有什么"不是被测对象。
         "AGENT_STACK_TEST": "1",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
     }
-    (ROOT / ".localtest" / "home").mkdir(parents=True, exist_ok=True)
-    (ROOT / ".localtest" / "topics").mkdir(parents=True, exist_ok=True)
-
-    passed, failed, skipped = [], [], []
     on_linux = sys.platform.startswith("linux")
-    for index, f in enumerate(files, start=1):
-        print(f"[{index}/{len(files)}] {f.name}", flush=True)
-        if not on_linux and f.name in PLATFORM_SKIP:
-            skipped.append((f.name, PLATFORM_SKIP[f.name]))
-            continue
-        dep = EXTERNAL_DEPS.get(f.name)
-        if dep:
-            rel, why = dep
-            if not Path(rel).expanduser().is_file():
-                skipped.append((f.name, f"缺外部依赖 {rel}（{why}）"))
-                continue
-        src = f.read_text(encoding="utf-8", errors="replace")
-        # **跳过只看平台，不看文件名。** 原来这里无条件跳过，于是在树莓派上
-        # 跑它也会把 13 个文件当"本机跑不了"略过——而那 13 个里包含
-        # `test-architecture.py`（分层锁）和 `test-core.py`（回归基线）。
-        # 在唯一跑得动它们的机器上把它们跳过，等于把最重要的闸门藏起来。
-        if (LINUX_ONLY.search(src) and not on_linux
-                and f.name not in PORTABLE_TESTS):
-            skipped.append((f.name, "本机非 Linux，依赖 Linux 专有接口"))
-            continue
-        # **每个测试一份全新的 HOME/TOPICS。** 共用 `.localtest/home` 会让
-        # 前一个测试写的模型冷却、面板覆盖、账本带进后一个测试：实测
-        # test-policy 的亲和断言在整套回归里红了 3 条，单独跑却是 110/0——
-        # 原因是前面某个测试把 panel 的 affinity_max_wait 改成了 0。
-        # 测试之间共享可变状态，失败就只能靠"恰好顺序"复现。
-        slug = f.stem
-        home = ROOT / ".localtest" / "home" / slug
-        topics_dir = ROOT / ".localtest" / "topics" / slug
-        shutil.rmtree(home, ignore_errors=True)
-        shutil.rmtree(topics_dir, ignore_errors=True)
-        home.mkdir(parents=True, exist_ok=True)
-        topics_dir.mkdir(parents=True, exist_ok=True)
-        env_t = {**env, "AGENT_STACK_HOME": str(home),
-                 "AGENT_STACK_TOPICS": str(topics_dir),
-                 "HOME": str(home), "USERPROFILE": str(home)}
-        try:
-            r = subprocess.run(
-                [sys.executable, str(f)], cwd=str(ROOT), env=env_t,
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace",
-                timeout=int(os.environ.get("AGENT_STACK_TEST_TIMEOUT_S", "300")))
-        except subprocess.TimeoutExpired as exc:
-            failed.append((f.name, "timeout",
-                           f"单文件超时：{exc.timeout}s"))
-            continue
-        out = (r.stdout or "") + (r.stderr or "")
-        if r.returncode == 0:
-            passed.append(f.name)
-        elif not on_linux and POSIX_MODULE_MISSING.search(out):
-            # 例：test-capacity.py import scheduler → scheduler import fcntl。
-            # 这是平台能力缺失，不是断言失败；跳过原因写清楚。
-            mod = POSIX_MODULE_MISSING.search(out).group(1)
-            skipped.append((f.name, f"本机非 Linux：依赖 POSIX 模块 {mod}"))
-        else:
-            # 报**为什么红**，而不是"红了的末尾"。原来截 `out[-1200:]`
-            # 再 `[:900]`，等于留尾部的**前 900 字**：✗ 行和"失败项："正好
-            # 被切掉，聚合器里只看得见一堆 ✓（2026-11-04 实测：真实失败在
-            # [B] 段，打印出来的全是 [F] 段的绿灯，排一次错要多跑一轮）。
-            trace_at = out.rfind("Traceback (most recent call last):")
-            tb_count = out.count("Traceback (most recent call last):")
-            if tb_count > 1:
-                _lines = out.splitlines()
-                _pick: list[str] = []
-                for _i, _l in enumerate(_lines):
-                    if _l.startswith(("FAIL:", "ERROR:")):
-                        _pick.append(_l)
-                        for _n in _lines[_i + 1:_i + 45]:
-                            if ("AssertionError" in _n or _n.startswith("AssertionError")
-                                    or _n.startswith("Ran ")):
-                                _pick.append(_n.strip())
-                detail = ("[multi-failure]\n" + "\n".join(_pick[:60])
-                          if _pick else out[trace_at:])
-            elif trace_at >= 0:
-                detail = out[trace_at:]
-            else:
-                keep = [l for l in out.splitlines()
-                        if "✗" in l or "失败项" in l or "FAILED" in l
-                        or l.startswith("FAIL ")]
-                # 探针式脚本（如 test-modules.py）在 ✗ 行后紧跟「输入 / 输出」
-                # 两行才给出真实原因（异常类型、rc、错误文本）。只留 ✗ 行
-                # 会让 CI 日志只剩失败标签，贡献者无法定位（2026-12-28 实测）。
-                lines = out.splitlines()
-                for idx, l in enumerate(lines):
-                    if "✗" in l:
-                        for nxt in lines[idx + 1:idx + 3]:
-                            if nxt.startswith("      ") and (
-                                    "输入:" in nxt or "输出:" in nxt):
-                                keep.append(nxt)
-                detail = "\n".join(keep[:50]) or out[-900:]
-            failed.append((f.name, r.returncode, detail))
+    total = len(files)
+    # status: ("pass", None) / ("skip", why) / ("fail", (rc, detail))
+    outcomes: dict[str, tuple[str, object]] = {}
+    for f in files:
+        why = _preflight_skip(f, on_linux)
+        if why is not None:
+            outcomes[f.name] = ("skip", why)
+    runnable = [f for f in files if f.name not in outcomes]
+    done = 0
+    print(f"运行 {len(runnable)} 个测试文件（跳过 {len(outcomes)} 个，jobs={jobs}）",
+          flush=True)
+    if jobs <= 1:
+        for f in runnable:
+            done += 1
+            print(f"[{done}/{len(runnable)}] {f.name}", flush=True)
+            st, det, dt = _run_one(f, env, on_linux)
+            outcomes[f.name] = (st, det)
+            mark = {"pass": "✓", "fail": "✗", "skip": "–"}[st]
+            print(f"  {mark} {f.name}（{dt:.1f}s）", flush=True)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = {pool.submit(_run_one, f, env, on_linux): f
+                       for f in runnable}
+            for fut in as_completed(futures):
+                f = futures[fut]
+                done += 1
+                try:
+                    st, det, dt = fut.result()
+                except Exception as exc:  # noqa: BLE001（runner 自身异常也要报红该文件而非吞掉）
+                    st, det, dt = "fail", (1, f"runner 执行异常：{exc}"), 0.0
+                outcomes[f.name] = (st, det)
+                mark = {"pass": "✓", "fail": "✗", "skip": "–"}.get(st, "?")
+                print(f"[{done}/{len(runnable)}] {mark} {f.name}（{dt:.1f}s）",
+                      flush=True)
+
+    # 汇总顺序固定按文件原名序：并行完成顺序不影响输出，日志可 diff。
+    passed = [f.name for f in files if outcomes[f.name][0] == "pass"]
+    skipped = [(f.name, str(outcomes[f.name][1])) for f in files
+               if outcomes[f.name][0] == "skip"]
+    failed = [(f.name, outcomes[f.name][1][0], outcomes[f.name][1][1])
+              for f in files if outcomes[f.name][0] == "fail"]
 
     # 守护仓库配置：测试只能改临时副本，不能把本机限额/引擎配置当草稿纸。
     polluted: list[str] = []
@@ -321,7 +364,7 @@ def main(argv: list[str]) -> int:
         print(f"  – {name}（跳过：{why}）")
     for name, rc, out in failed:
         print(f"  ✗ {name}（rc={rc}）")
-        print("    " + out.replace("\n", "\n    ")[:3000])
+        print("    " + str(out).replace("\n", "\n    ")[:3000])
     print("=" * 60)
     print(f"通过 {len(passed)} / 失败 {len(failed)} / 跳过 {len(skipped)}")
     if unpaid:

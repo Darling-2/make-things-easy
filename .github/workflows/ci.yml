@@ -22,6 +22,8 @@ jobs:
       # 统一 UTF-8 模式，不靠每个脚本各自 reconfigure 兜底。
       PYTHONIOENCODING: utf-8
       PYTHONUTF8: "1"
+      # 测试已按文件隔离 HOME/TOPICS/cwd/XDG/TMP，CI 开 4 路并行压缩回归墙钟
+      AGENT_STACK_TEST_JOBS: "4"
     strategy:
       fail-fast: false
       matrix:

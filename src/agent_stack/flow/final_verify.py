@@ -28,6 +28,8 @@ scorecard 的 verification 项只查"验收材料存在"。于是"通过"在交�
 
 from __future__ import annotations
 
+from agent_stack.flow.holdout_digest import holdout_sha256  # noqa: F401  (兼容重导出)
+
 import hashlib
 import json
 import re
@@ -512,10 +514,6 @@ def prompt_text(result: dict) -> str:
     return "\n".join(lines)
 
 
-def holdout_sha256(commands: list[str]) -> str:
-    payload = json.dumps(list(commands), ensure_ascii=False,
-                         separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 __all__ = [

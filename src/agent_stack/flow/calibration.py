@@ -594,7 +594,7 @@ def decomposition_review(rows: list[dict], *,
     }
     suggestions = []
     if total >= min_n:
-        from agent_stack.flow.plan_scoring import WEIGHTS
+        from agent_stack.flow.plan_weights import WEIGHTS
         half = max(2, min_n // 2)
         for label, buckets, weight_key in (
                 ("evidence_coverage", by_coverage, "evidence_coverage"),

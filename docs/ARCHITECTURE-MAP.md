@@ -66,7 +66,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | 模块 | 职责 |
 |---|---|
 | `store/topic.py` | Topic 元数据、事件、相位、租约 |
-| `store/quad.py` | Quad Unit 持久化、CAS、子节点创建/append 波次、依赖校验、调度就绪、spec/handoff 落盘 |
+| `store/quad.py`（+ `quad_common.py` / `quad_children.py` / `quad_budget.py` / `quad_escalation.py` / `quad_contracts.py`） | Quad Unit 持久化核心（原子写/CAS/相位迁移/重开）与子域 mixin：公共校验与预留租约、子节点创建/append 波次、用量与全局日账、失败升级与决议、事件/契约导出/树视图；`QuadStore` 组合全部 mixin 并保持旧导入路径兼容 |
 | `store/event_envelope.py` | F3 统一事件信封：`events.jsonl` 双写 sidecar `events.envelope.jsonl`（schema_version/seq/ts/topic/unit/kind/actor/from/to/refs/outcome/reason_code/payload；失败不连累 legacy）+ 只读投影 `read_events`/`diagnose`（legacy 回退 partial/seq 补号）；唯一内部依赖 ports.filelock |
 | `contracts/unit.py` / `contracts/topic.py` | Unit/Topic 数据形状 |
 | `contracts/brief.py` | 任务书契约：模糊目标 → 交付物/验收标准/约束/默认假设/rubric/DoD（零依赖纯函数） |
@@ -102,7 +102,10 @@ contracts → ports → runtime → gateways → agents → flow → apps
 
 | 模块 | 职责 |
 |---|---|
-| `flow/deliverables.py` | 交付包收集（含 Quad `files/units/<uid>/...`）；写入 RESULT/BRIEF/scorecard |
+| `flow/deliverables.py` | 交付包收集（`_DeliveryCollector` 分步收集含 Quad `files/units/<uid>/...`）；写入交付清单、RESULT/BRIEF/scorecard |
+| `flow/delivery_manifest.py` | 交付目录与 manifest 读取原语（`root`/`delivery_dir`/`load_manifest`），供 deliverables 与 delivery_standard 共用以打破循环依赖 |
+| `flow/holdout_digest.py` | holdout 验收命令集确定性 sha256（final_verify 与 task_brief 共用，打破循环依赖） |
+| `flow/plan_weights.py` | 多候选计划评分共享权重（plan_scoring 与 calibration 共用，打破循环依赖） |
 | `flow/delivery_standard.py` | 确定性交付标准评分卡 + 统一结果卡（`RESULT.md` / `result_card`）；必需项未过直接打回 F1 |
 | `flow/delivery_dispatch.py` | 终态收口、回执入箱、投递 |
 | `flow/delivery_gate.py` | 交付闸 |
@@ -141,7 +144,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 
 | 模块 | 职责 |
 |---|---|
-| `apps/console.py` | 控制台只读数据层 |
+| `apps/console.py` | 控制台只读数据层（`_needs_human` 等只读账本原语拆分到 `apps/needs_human.py`，由 console/diagnostics 共用） |
+| `apps/amendment_ledger.py` | 任务书修订账本只读层，供 amendment 与 cockpit 共用（打破循环依赖） |
 | `apps/activity.py` | 活动流水 |
 | `ops/engine.py` | 唯一 driver 租约 |
 | `ops/checker.py` / `reviewlog.py` | 检查者调用与评审账 |

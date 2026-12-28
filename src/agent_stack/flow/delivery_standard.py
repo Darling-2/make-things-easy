@@ -530,7 +530,7 @@ def limitations_from_report(report: str) -> list[str]:
 
 def result_card(store, topic: str) -> dict:
     """统一结果卡（CLI / 控制台 / RESULT.md 共用，只读）。"""
-    from agent_stack.flow import deliverables as DLV
+    from agent_stack.flow import delivery_manifest as DM
 
     if not store.exists(topic):
         return {"schema": RESULT_SCHEMA, "ok": False, "topic": topic,
@@ -538,7 +538,7 @@ def result_card(store, topic: str) -> dict:
     t = store.load(topic)
     brief = TB.load_brief(store, topic)
     scorecard = load_scorecard(store, topic) or evaluate(store, topic)
-    manifest = DLV.load_manifest(topic) or {}
+    manifest = DM.load_manifest(topic) or {}
     files = []
     for row in (manifest.get("files") or [])[:200]:
         if not isinstance(row, dict):
@@ -582,7 +582,7 @@ def result_card(store, topic: str) -> dict:
                 encoding="utf-8", errors="replace")
         except OSError:
             report = ""
-    delivery_dir = str(DLV.delivery_dir(topic))
+    delivery_dir = str(DM.delivery_dir(topic))
     ready = bool(manifest)
     if t.phase == "closed":
         next_steps = [

@@ -415,7 +415,7 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
 
 def _amendment_summary(store: TopicStore, name: str) -> dict:
     try:
-        from agent_stack.apps import amendment as AM
+        from agent_stack.apps import amendment_ledger as AM
         rows = AM.amendments(store, name)
     except Exception:  # noqa: swallow（修订账读不到时投影标注未知，不整页崩）
         return {"version": None, "latest": None,

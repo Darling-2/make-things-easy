@@ -108,16 +108,16 @@ class SkillCuratorTests(unittest.TestCase):
         # 拒绝后可重新起草。
         self._draft(V2)
         path = SC.draft_path(self.root, "demo-skill")
-        path.write_text(V1, encoding="utf-8")
+        path.write_bytes(V1.encode("utf-8"))
         with self.assertRaises(SC.CuratorError) as ctx:
             SC.review("demo-skill", checker="checker-2", verdict="pass",
                       skills_dir=self.root)
         self.assertEqual(ctx.exception.code, "draft_changed")
         # 重新起草并通过审查，但发布前又被改 → publish 指纹不一致。
-        path.write_text(V2, encoding="utf-8")
+        path.write_bytes(V2.encode("utf-8"))
         SC.review("demo-skill", checker="checker-2", verdict="pass",
                   skills_dir=self.root)
-        path.write_text(V1, encoding="utf-8")
+        path.write_bytes(V1.encode("utf-8"))
         with self.assertRaises(SC.CuratorError) as ctx:
             SC.publish("demo-skill", version="1.0.0", skills_dir=self.root)
         self.assertEqual(ctx.exception.code, "fingerprint_mismatch")

@@ -136,6 +136,24 @@ _DOC_PATH_RE = re.compile(
     + "|".join(s[1:] for s in _DOC_PATH_SUFFIXES) + r"))`")
 
 
+def _local_generated_config(path: str, base: Path) -> bool:
+    """`config/<name>.json` 缺失但存在 `config/<name>.example.json` → 本机生成配置。
+
+    密钥/个人路径类运行配置（如 `config/agents.json`、
+    `config/hermes-profiles.json`）只提交 `.example.json` 模板，真实文件
+    被 .gitignore 排除。文档写用户复制后的实际路径是正确的；干净 checkout
+    上这些文件本就不该存在，不能按"失效引用"误报（2026-12-28 CI macOS
+    文档一致性红即此因）。只有确实有对应示例模板才放行，其余
+    `config/*.json` 失效引用仍照常点名，不放宽真腐烂检测。
+    """
+    if not path.startswith("config/") or not path.endswith(".json"):
+        return False
+    name = path[len("config/"):-len(".json")]
+    if not name or "/" in name:
+        return False
+    return (base / "config" / f"{name}.example.json").is_file()
+
+
 def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
     """docs/*.md 反引号里引用的仓库文件，必须真的存在。
 
@@ -165,7 +183,7 @@ def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
             if key in seen:
                 continue
             seen.add(key)
-            if (base / path).exists():
+            if (base / path).exists() or _local_generated_config(path, base):
                 continue
             line_no = txt[:m.start()].count("\n") + 1
             out.append({

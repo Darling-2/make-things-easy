@@ -159,12 +159,34 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
     """
     from agent_stack.ops import checker as GATE
 
-    ok, _manifest = local_cli("checker")
+    ok, manifest = local_cli("checker")
     if not ok:
         return GATE.judge(material, gate=gate, producer_model=producer_model,
                           evidence=evidence, goal=goal, history=history,
                           memory=memory, arbitration=arbitration,
                           timeout=timeout, **kw)
+    # CLI 路径不能静默吞掉独立性参数：调用方明确要求 require_independent
+    # 时，本机 CLI checker 若与生产者同家族/在被排除家族内/家族不明，
+    # fail-closed 判 infra，不伪装成独立裁判（网关路径由 GATE.judge 自己
+    # 校验 avoid_family/exclude_family_extra）。
+    if bool(kw.get("require_independent")):
+        fam = str(manifest.get("family") or manifest.get("name") or "").strip()
+        excluded = {x.strip() for x in str(
+            kw.get("exclude_family_extra") or "").split(",") if x.strip()}
+        producer_fam = str(producer_model or "").split("/")[0].strip()
+        conflict = (bool(kw.get("avoid_family")) or not fam
+                    or fam in excluded
+                    or (producer_fam and fam == producer_fam))
+        if conflict:
+            return {
+                "verdict": "error", "infra": True,
+                "reasons": [
+                    "本机 CLI checker 无法满足 require_independent："
+                    f"checker_family={fam or '未知'}，"
+                    f"producer_family={producer_fam or '未知'}，"
+                    f"excluded={','.join(sorted(excluded)) or '无'}；"
+                    "独立家族不可用，fail-closed 判 infra"],
+                "auditor_route": "shell-cli-refused"}
     prompt = GATE.GATE_SYS + "\n\n" + GATE.gate_prompt(
         material, gate=gate, goal=goal, evidence=evidence,
         history=history, memory=memory, arbitration=arbitration)

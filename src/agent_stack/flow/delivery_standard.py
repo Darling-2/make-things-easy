@@ -243,8 +243,10 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
 
     checks.append(_final_verify_check(store, topic, root_id, brief))
 
-    tree_ok, tree_detail = _tree_check(store, topic, root_id)
-    checks.append(_check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail))
+    tree_ok, tree_detail, tree_degraded = _tree_check(store, topic, root_id)
+    tree_row = _check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail)
+    tree_row["degraded"] = bool(tree_degraded)
+    checks.append(tree_row)
     return checks
 
 
@@ -268,13 +270,13 @@ def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
                       required=True, applicable=False)
     rows = [r for r in (result.get("commands") or []) if isinstance(r, dict)]
     detail = str(result.get("detail") or "")
-    if not rows:
-        if result.get("build_like"):
-            return _check("final_verify", title, False,
-                          detail or "构建类树零 verify/holdout 判据")
-        return _check("final_verify", title, False,
-                      detail or "无可执行判据（rubric 类）",
-                      required=True, applicable=False)
+    # holdout 降级（未生成判据）必须在评分卡行里显式披露：不能只写
+    # "verify + holdout 全过" 让读者误以为隔离判据真的跑过。
+    if result.get("holdout_degraded"):
+        why = str(result.get("holdout_reason") or "").strip()
+        detail += ("；holdout 隔离判据未执行（生成降级"
+                   + (f"：{why}" if why else "")
+                   + "），本次复验仅覆盖 verify_commands")
     failed = FV.failures(result)
     if failed:
         units = sorted({str(r.get("unit") or "holdout") for r in failed})
@@ -284,8 +286,17 @@ def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
         return _check("final_verify", title, False,
                       detail or "复验超时被截断（censored，不标 pass）")
     if result.get("env_failure"):
+        # 环境不可执行（含复验执行异常落盘的空命令 env_failure 记录）是
+        # infra 判不了，不是"构建类零判据"的确定性产物失败。
         return _check("final_verify", title, False,
                       detail or "判据环境不可执行（infra，判不了）",
+                      required=True, applicable=False)
+    if not rows:
+        if result.get("build_like"):
+            return _check("final_verify", title, False,
+                          detail or "构建类树零 verify/holdout 判据")
+        return _check("final_verify", title, False,
+                      detail or "无可执行判据（rubric 类）",
                       required=True, applicable=False)
     return _check("final_verify", title, bool(result.get("ok")), detail)
 
@@ -340,44 +351,69 @@ def partial_dispositions(store, topic: str, units) -> dict:
 
 
 
-def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str]:
+def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str, bool]:
+    """全树交付完整性检查 → (ok, detail, degraded)。
+
+    不只查根的直接子节点：任何活跃非 COMPLETED 后代（退休/被替代祖先
+    之下的分支、已合法处置的失败子树除外）都会拦住交付。degraded 是
+    结构化布尔值，调用方不再靠中文文案匹配推断降级交付。
+    """
     try:
         from agent_stack.store.quad import QuadStore
         units = QuadStore(store, topic).list()
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到账本=判不了，按不通过报给终审）
-        return False, f"Unit 账本读不出：{type(exc).__name__}: {exc}"
+        return False, f"Unit 账本读不出：{type(exc).__name__}: {exc}", False
     if not units:
-        return False, "没有 Unit 账本记录"
-    root = next((u for u in units if u.unit_id == root_id), None)
-    active = [u for u in units
-              if u.control_state != "retired" and not str(u.superseded_by or "")]
-    failed = [u.unit_id for u in active if u.phase == "FAILED"]
+        return False, "没有 Unit 账本记录", False
+    by_id = {u.unit_id: u for u in units}
+    root = by_id.get(root_id)
+    if root is None:
+        return False, f"根 Unit 不存在：{root_id}", False
+    if root.control_state == "retired" or str(root.superseded_by or ""):
+        return False, "根 Unit 已退役/被替代，不属于有效交付树", False
     dispositions = partial_dispositions(store, topic, units)
+
+    def _ancestors(unit):
+        cur = by_id.get(str(unit.parent_id or ""))
+        seen: set[str] = set()
+        while cur is not None and cur.unit_id not in seen:
+            seen.add(cur.unit_id)
+            yield cur
+            cur = by_id.get(str(cur.parent_id or ""))
+
+    active = []
+    for u in units:
+        if u.control_state == "retired" or str(u.superseded_by or ""):
+            continue
+        if any((anc.control_state == "retired"
+                or str(anc.superseded_by or "")
+                or anc.unit_id in dispositions) for anc in _ancestors(u)):
+            continue  # 退役分支 / 已处置失败分支的遗留后代不在交付树里
+        active.append(u)
+    failed = [u.unit_id for u in active if u.phase == "FAILED"]
     uncovered = [x for x in failed if x not in dispositions]
     if uncovered:
         return False, ("存在未处置失败 Unit（须结构化降级记录 "
                        "degraded/pruned/replaced_by + 未满足验收清单）："
-                       + "、".join(uncovered[:4]))
-    if root is not None and root.children_ids:
-        by_id = {u.unit_id: u for u in units}
-        unfinished = []
-        for cid in root.children_ids:
-            child = by_id.get(cid)
-            if child is None:
-                unfinished.append(f"{cid}(缺失)")
-            elif (child.control_state != "retired"
-                  and not str(child.superseded_by or "")
-                  and child.phase != "COMPLETED"):
-                if cid not in dispositions:
-                    unfinished.append(f"{cid}({child.phase})")
-        if unfinished:
-            return False, "根子 Unit 未全部完成：" + "、".join(unfinished[:4])
+                       + "、".join(uncovered[:4])), False
+    unfinished = [f"{cid}(缺失)" for cid in (root.children_ids or [])
+                  if cid not in by_id]
+    for u in active:
+        if u.unit_id == root_id or u.phase == "COMPLETED":
+            continue
+        if u.phase == "FAILED" and u.unit_id in dispositions:
+            continue
+        unfinished.append(f"{u.unit_id}({u.phase})")
+    if unfinished:
+        unfinished = list(dict.fromkeys(unfinished))
+        return False, ("存在未完成/缺失 Unit 且无结构化处置（全树检查）："
+                       + "、".join(unfinished[:6])), False
     if failed:
         kinds = sorted({dispositions[x]["disposition"] for x in failed})
         return True, (f"降级交付：{len(failed)} 个失败 Unit 已结构化处置"
                       f"（{'/'.join(kinds)}），未满足验收见 "
-                      "partial_delivery.json")
-    return True, f"{len(active)} 个活跃 Unit 均无失败终态"
+                      "partial_delivery.json"), True
+    return True, f"{len(active)} 个活跃 Unit 均无失败终态", False
 
 
 def evaluate(store, topic: str, *, unit_id: str = "") -> dict:
@@ -409,8 +445,8 @@ def evaluate(store, topic: str, *, unit_id: str = "") -> dict:
     failures = [c["id"] for c in counted if not c["ok"]]
     passed = len(counted) - len(failures)
     score = int(round(100 * passed / len(counted))) if counted else None
-    degraded = any("降级交付" in str(c.get("detail") or "")
-                   for c in checks if c.get("id") == "tree")
+    degraded = any(bool(c.get("degraded")) for c in checks
+                   if c.get("id") == "tree")
     status = "needs_work" if failures else (
         "degraded" if degraded else "ready")
     return {**base, "status": status, "score": score, "checks": checks,
@@ -505,6 +541,27 @@ def result_card(store, topic: str) -> dict:
             "source": str(row.get("source") or ""),
         })
     root_id = str(t.root_topic_id or t.unit_id or "")
+    # 用量披露：CLI 模式下 token 多为控制面估算值（上游未回报真实 usage），
+    # 结果卡必须明示 estimated，不能让人把估算当真实账单。
+    usage: dict = {}
+    try:
+        from agent_stack.store.quad import QuadStore
+        root_unit = QuadStore(store, topic).load(root_id)
+        raw_usage = dict(root_unit.usage or {})
+        if raw_usage:
+            est = int(raw_usage.get("estimated_tokens") or 0)
+            usage = {
+                "calls": int(raw_usage.get("calls") or 0),
+                "tokens_in": int(raw_usage.get("tokens_in") or 0),
+                "tokens_out": int(raw_usage.get("tokens_out") or 0),
+                "estimated_tokens": est,
+                "estimated": bool(est > 0),
+                "active_s": round(float(raw_usage.get("active_s") or 0), 1),
+                "note": ("token 用量含估算（上游 CLI 未回报真实 usage，"
+                         "估算值不代表真实账单）" if est > 0 else ""),
+            }
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到 usage 就不展示，不编造）
+        usage = {}
     report_path = (store.dir(topic) / "nodes" / root_id
                    / "phase3_aggregated" / "report.md")
     report = ""
@@ -555,6 +612,7 @@ def result_card(store, topic: str) -> dict:
         },
         "files": files,
         "verification": manifest.get("verify") or {},
+        "usage": usage,
         "limitations": limitations_from_report(report),
         "next_steps": next_steps,
         "generated_at": _now(),
@@ -601,6 +659,27 @@ def render_result_md(card: dict) -> str:
             + (f" · 完整性 `{comp.get('status')}`" if comp else ""))
     else:
         lines.append("- 交付包：尚未收口（关闭后自动生成）")
+    comp = delivery.get("completeness") or {}
+    ho = comp.get("holdout") if isinstance(comp.get("holdout"), dict) else None
+    if ho:
+        if ho.get("degraded"):
+            lines.append("- holdout 隔离判据：未执行（生成降级"
+                         + (f"：{ho.get('reason')}" if ho.get("reason") else "")
+                         + "）")
+        elif ho.get("present"):
+            lines.append(f"- holdout 隔离判据：{ho.get('count')} 条"
+                         "（终审干净快照复验）")
+    usage = c.get("usage") or {}
+    if usage.get("calls"):
+        tok = (int(usage.get("tokens_in") or 0)
+               + int(usage.get("tokens_out") or 0))
+        est_txt = ""
+        if usage.get("estimated"):
+            est_txt = (f"（含估算 {int(usage.get('estimated_tokens') or 0):,}，"
+                       "上游未回报真实 token）")
+        lines.append(
+            f"- 用量：{usage.get('calls')} 次调用 · {tok:,} tokens{est_txt}"
+            f" · 活跃 {round(float(usage.get('active_s') or 0) / 60.0, 1)} 分钟")
 
     if brief:
         lines += ["", "## 系统如何理解你的目标（任务书）", ""]
@@ -644,9 +723,10 @@ def render_result_md(card: dict) -> str:
         for g in gates[:12]:
             if isinstance(g, dict):
                 mark = "✓" if g.get("passed") else "✗"
+                count = g.get("failures") or g.get("notes") or 0
+                label = ("条缺陷" if g.get("failures") else "条判定备注")
                 lines.append(f"- [{mark}] {g.get('gate')}"
-                             + (f"（{g.get('failures')} 条缺陷）"
-                                if g.get("failures") else ""))
+                             + (f"（{count} {label}）" if count else ""))
 
     limits = c.get("limitations") or []
     lines += ["", "## 已知限制", ""]

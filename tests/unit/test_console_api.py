@@ -880,7 +880,18 @@ try:
                            "at": "2026-11-27 12:00:00"}],
         "root:other:e0:executor": [{"id": "sid-other", "model": "model-b",
                                     "at": "2026-11-27 12:00:00"}],
+        "root:root:executor:task:research": [
+            {"id": "sid-exec", "model": "model-a", "note": "new",
+             "at": "2026-11-27 12:02:00"},
+            {"id": "sid-exec-2", "model": "model-a", "note": "handoff",
+             "at": "2026-11-27 12:09:00"}],
     }}), encoding="utf-8")
+    from agent_stack.store import transcripts as TR8
+    for _sid, _p, _o in (("sid-exec", "exec-first", "answer-first"),
+                         ("sid-exec-2", "exec-second", "answer-second")):
+        TR8.record(st8.root, "inspect-quad",
+                   "root:root:executor:task:research", role="executor",
+                   driver="cli", prompt=_p, output=_o, session_id=_sid)
     hermes = Path(_stmp) / ".hermes"
     hermes.mkdir(parents=True)
     db = sqlite3.connect(hermes / "state.db")
@@ -901,12 +912,39 @@ try:
           detail["events"][0]["unit_id"] == "root"
           and detail["interventions"][0]["instruction"] == "补充验证",
           str(detail))
-    check("[S] 只关联当前 Unit 的对话槽",
-          [x["key"] for x in detail["sessions"]] == ["root:root:e0:planner"],
+    _keys = sorted(x["key"] for x in detail["sessions"])
+    check("[S] 只关联当前 Unit 的对话槽（兼容旧 epoch 键与新无 epoch 键）",
+          _keys == ["root:root:e0:planner",
+                    "root:root:executor:task:research"],
           str(detail["sessions"]))
-    check("[S] Unit 详情包含该槽全部历史会话",
-          len(detail["sessions"][0]["history"]) == 2,
-          str(detail["sessions"][0]))
+    _bykey = {x["key"]: x for x in detail["sessions"]}
+    check("[S] 旧键与新键都能解析出角色/任务",
+          _bykey["root:root:e0:planner"]["role"] == "planner"
+          and _bykey["root:root:executor:task:research"]["role"] == "executor"
+          and _bykey["root:root:executor:task:research"]["task_id"] == "research",
+          str(_bykey))
+    check("[S] Unit 详情包含该槽全部历史会话（换人记录不丢）",
+          len(_bykey["root:root:e0:planner"]["history"]) == 2
+          and len(_bykey["root:root:executor:task:research"]["history"]) == 2
+          and _bykey["root:root:executor:task:research"]["history"][1]["note"] == "handoff",
+          str(_bykey["root:root:executor:task:research"]))
+    _h0 = C.session_messages(st8, "inspect-quad",
+                             "root:root:executor:task:research", seq=0)
+    _h1 = C.session_messages(st8, "inspect-quad",
+                             "root:root:executor:task:research", seq=1)
+    check("[S] 非 Hermes 会话按选中的 session_id 精确取转录（不混同槽其它会话）",
+          _h0.get("ok") and _h0.get("source") == "transcript"
+          and _h0.get("session_id") == "sid-exec"
+          and _h0.get("seq") == 0 and _h0.get("total") == 2
+          and any("exec-first" in m["content"] for m in _h0["messages"])
+          and not any("exec-second" in m["content"] for m in _h0["messages"]),
+          str(_h0)[:300])
+    check("[S] 选中交接后的新会话只返回它自己的轮次",
+          _h1.get("ok") and _h1.get("session_id") == "sid-exec-2"
+          and _h1.get("seq") == 1
+          and any("exec-second" in m["content"] for m in _h1["messages"])
+          and not any("exec-first" in m["content"] for m in _h1["messages"]),
+          str(_h1)[:300])
     page1 = C.session_messages(st8, "inspect-quad", "root:root:e0:planner",
                                limit=2, full=True)
     page2 = C.session_messages(st8, "inspect-quad", "root:root:e0:planner",

@@ -104,8 +104,8 @@ _WIN_DENY_TOKENS = (
 
 
 _WIN_INTERPRETER_PREFIXES = (
-    "python ", "python.exe ", "py ", "py.exe ", "pytest ",
-    "python -m ", "py -m ",
+    "python ", "python.exe ", "python3 ", "python3.exe ", "py ", "py.exe ",
+    "pytest ", "python -m ", "py -m ",
 )
 
 

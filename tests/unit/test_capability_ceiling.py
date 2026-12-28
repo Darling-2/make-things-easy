@@ -7,7 +7,9 @@ censored 按失败计、fake 不支撑能力主张、shape 真落盘。
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +18,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
+
+
+def _py_cmd(code: str) -> str:
+    """当前平台 shell 都能执行的 `python -c <code>`（Windows cmd 不认单引号）。"""
+    if os.name == "nt":
+        return subprocess.list2cmdline([sys.executable, "-c", code])
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
 
 
 class MeterTests(unittest.TestCase):
@@ -149,10 +158,9 @@ class BenchTests(unittest.TestCase):
         return {"budget": {"tokens": 1000, "wall_s": 30, "tool_calls": 10},
                 "tasks": [{"id": "t1", "family": "parallel_breadth",
                            "prompt": "create out.txt",
-                           "hidden_acceptance":
-                           f"{shlex.quote(sys.executable)} -c \"import pathlib,sys; "
-                           "sys.exit(0 if pathlib.Path('out.txt')"
-                           ".read_text()=='done' else 1)\"",
+                           "hidden_acceptance": _py_cmd(
+                               "import pathlib,sys; sys.exit(0 if "
+                               "pathlib.Path('out.txt').read_text()=='done' else 1)"),
                            "setup_files": {"../escape.txt": "x"}}]}
 
     def test_manifest_rejects_escape_and_bool_budget(self):
@@ -170,10 +178,10 @@ class BenchTests(unittest.TestCase):
         manifest["tasks"][0]["setup_files"] = {}
         rows = bench.command_run(
             manifest, ["single_lead"],
-            f"{shlex.quote(sys.executable)} -c \"import json,pathlib; "
-            "pathlib.Path('out.txt').write_text('done'); "
-            "pathlib.Path('bench_usage.json').write_text("
-            "json.dumps({'tokens': 99999, 'model': 'm1'}))\"")
+            _py_cmd("import json,pathlib; "
+                    "pathlib.Path('out.txt').write_text('done'); "
+                    "pathlib.Path('bench_usage.json').write_text("
+                    "json.dumps({'tokens': 99999, 'model': 'm1'}))"))
         self.assertFalse(rows[0]["passed"])
         self.assertTrue(rows[0]["censored"])
         self.assertIn("budget_exceeded", rows[0]["failure_reason"])

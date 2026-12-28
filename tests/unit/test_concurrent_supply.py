@@ -319,6 +319,32 @@ dt = time.monotonic() - t0
 check("SSE 静默挂死 → 事件级早断（远早于总超时）并报 no response",
       data is None and "no response" in err and dt < 2.5, (err, round(dt, 2)))
 
+# 中止路径不得被阻塞式 close() 拖住：Windows 上 shutdown 未必唤醒阻塞读，
+# 读线程还活着时 resp.close() 会等 BufferedReader 锁直到对端断开（实测 4s）。
+from agent_stack.ports import sse as SSE  # noqa: E402
+
+
+class _SlowCloseResp:
+    def __init__(self):
+        self.release = threading.Event()
+
+    def __iter__(self):
+        self.release.wait(5.0)
+        return iter(())
+
+    def close(self):
+        self.release.wait(5.0)
+
+
+_slow = _SlowCloseResp()
+_t0 = time.monotonic()
+_res, _rerr, _rmeta = SSE.read_sse(_slow, stall_s=0.1)
+_dt = time.monotonic() - _t0
+_slow.release.set()
+check("SSE 中止不等阻塞式 resp.close()（早断窗口生效）",
+      _res is None and "stalled" in _rerr and _dt < 2.0,
+      (_rerr, round(_dt, 2)))
+
 st, data, err = TR.post_json(sbase + "/reasoning", {"stream": True},
                              timeout=10, stall_s=0.6)
 check("思考增量/心跳持续到达 → 不被误杀，最终拿到正文",

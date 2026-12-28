@@ -15,9 +15,47 @@
 
 [![Agent Stack banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
-[Design](#design-philosophy) · [How it works](#how-it-works) · [Core mechanisms](#core-mechanisms) · [Quick start](#quick-start) · [Safety](#safety-boundaries) · [Limits](#honest-limits) · [Docs](#documentation)
+[30-second demo](#try-it-in-30-seconds) · [Why Agent Stack](#why-agent-stack) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Safety](#safety-boundaries) · [Limits](#honest-limits) · [Docs](#documentation)
 
 </div>
+
+## Try it in 30 seconds
+
+**No API key. No network. No third-party runtime dependencies.** Run the real Quad control plane end-to-end with a deterministic scripted agent (the verification command is genuinely executed):
+
+```bash
+git clone https://github.com/Darling-2/make-things-easy.git
+cd make-things-easy
+python3 scripts/demo.py        # or: ./bin/agent-stack demo
+```
+
+```
+Unit 状态链  : MICRO_PLANNING → EXECUTING → AGGREGATING → MACRO_PLANNING
+verify 命令  : python3 -m unittest -q test_greeting.py
+  ✓ rc=0  Ran 3 tests in 0.000s  OK
+final_verify : True · scorecard: 100/100
+结果    : closed / COMPLETED · 5 步 · ~1.4s · 0 API keys · 0 network
+产物    : README.md, greeting.py, test_greeting.py
+```
+
+[![Agent Stack 30-second demo](docs/assets/demo.svg)](docs/assets/demo.svg)
+
+The planner, agent and checker in this demo are **deterministic scripts** (`mode=fake`); the state machine, gates, verify execution, task brief, scorecard and delivery closure are the **real production code**. It proves the control plane works — not that a real model produces this quality. For real tasks, see [Quick start](#quick-start).
+
+## Why Agent Stack
+
+Most agent frameworks are either chat loops or fixed DAGs where the model decides when it is done. Agent Stack flips the authority: **models produce work and judgments; the program owns state, verification, commits and delivery.**
+
+| | Agent Stack | Typical agent frameworks | Coding agents (CLI/IDE) |
+|---|---|---|---|
+| Unit of work | Typed **Unit contract** (goal, deliverable, acceptance, write set, budget share) | Message / prompt / graph node | Session / turn |
+| Who decides "done" | Deterministic `verify_commands` + independent checker gates (C1/C2/E1/C3/C4/F1) | Model self-report or human | Model self-report |
+| Decomposition | Adaptive: solo by default, split only when parallel/context/risk benefit beats coordination cost | Often fixed roles or static graph | Implicit / manual |
+| Execution boundary | Project-level workspace, verified-before-merge branches, bwrap sandbox on Linux | Varies / often host-only | Host-only |
+| Auditability | Task brief, transcripts, attempt ledger, delivery scorecard, `RESULT.md` | Usually logs only | Session history |
+| Runtime footprint | **Python stdlib only**, runs on a 4 GB Raspberry Pi | Often many dependencies | Native binary + cloud service |
+
+If you want a turnkey SaaS or a chat-with-your-repo assistant, this is not it. If you want an inspectable, self-hosted runtime that can be trusted to attempt long tasks and **refuse to call failure a success**, keep reading.
 
 ## What this is
 
@@ -77,7 +115,7 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 - Objective verify failure does not buy a model checker; `NO_CHANGE:` is a legitimate outcome when verification passes.
 - Isolated task changes are verified before merge; verify-failed branches are discarded. Merged results are re-verified, and failure resets to the pre-merge HEAD. Shared-workspace verify failure rolls back changed paths.
 - **Attempt strategy ladder:** defect fingerprints are normalized so rewording does not reset the count — first failure fixes precisely, second forces a fresh session and strategy change, third forbids same-route retry (delegate, replan or degrade explicitly).
-- Checker confidence/evidence coverage are recorded for calibration, never used as an uncalibrated rejection threshold.
+- Checker-reported confidence/evidence coverage gate pass: below 0.5 (standard/full), or below 0.75 under single-family degraded review, a pass is downgraded to rework; under single-family degraded review missing numeric scores also fail closed (`missing_scores_downgrade`). These fixed thresholds are not yet calibrated against a real ledger (see `flow/verify_tier.py`).
 
 ### Measurement
 - Append-only attempt ledger (locked, bounded fields, spec hashed) plus `recommend()` calibration by success rate and tokens per success; insufficient samples produce no recommendation.
@@ -96,9 +134,8 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 **Requirements:** Python ≥ 3.10, standard library only at runtime. The installer's config check also uses PyYAML (`python3 -m pip install pyyaml`) if you run `install.sh` or installer tests on Linux.
 
 ```bash
-git clone https://github.com/Darling-2/make-things-easy.git
-cd make-things-easy
-./bin/agent-stack setup             # first step: 5s blocked-only check, one next command
+./bin/agent-stack demo              # 30s, zero keys — start here
+./bin/agent-stack setup             # 5s blocked-only check, one next command
 python3 scripts/bootstrap.py --check   # capability matrix, zero writes
 python3 scripts/bootstrap.py           # generate config from what is installed
 # development checks:
@@ -139,7 +176,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | Platform | What works |
 |---|---|
 | **Linux** | Full capability: bwrap sandbox (fail-closed), systemd user units, `install.sh`, worktree/commit gates. |
-| **macOS / Windows** | Control plane, Quad orchestration, data layer, external drivers. `sandbox: "auto"` degrades explicitly (logged) because bwrap is Linux-only; use trusted tasks only, or `sandbox: "required"` on Linux. |
+| **macOS / Windows** | Control plane, Quad orchestration, data layer, external drivers. `sandbox: "auto"` degrades explicitly (logged) because bwrap is Linux-only; use trusted tasks only, or `sandbox: "required"` on Linux. macOS has no systemd: use the `launchd/` plist templates (`launchd/README.md`) for the flow loop and dashboard; `agent-supervisor` is systemd-only and stays absent on macOS (launchd `KeepAlive` covers crash restart). |
 
 ## Repository map
 
@@ -155,11 +192,14 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | `dashboard/`, `roles/`, `skills/`, `config/`, `systemd/` | Web console, role prompts, skills, config templates, service units |
 | `tests/` | Script-style offline tests with negative cases for gates |
 
-Legacy note: the classic pipeline and legacy unit engine are deleted; Quad is the sole delivery engine, and `scripts/legacy-drain.py` only observes leftover legacy topic records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
+Legacy note: Quad is the sole delivery engine — intake routing rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Legacy pipeline/unit modules are still present in the tree (referenced by tests, a few console/autonomy paths) and are pending archival/deletion; they are not an active engine path. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
+
+<details>
+<summary>Release notes &amp; stabilization log (v6.65–v6.85) — click to expand</summary>
 
 ## 2026-12-28 stabilization, validation & cleanup
 
-File-based prompt packs (`flow/prompt_pack.py`) for capable CLI agents with inline fallback; verify-command normalization now only rewrites the `python`/`pytest` command word outside quotes and heredocs; checker gates receive the current Unit goal and explicit child-Unit scope so sub-units are not judged against the whole root brief; macOS CLI fixes (`hostname -I` fallback, self-contained `keys`, working `flow phases`); real Topic validation passed both single-executor (`e2e-example`: 10/10 checks) and macro-split (`e2e-example`: 3 child Units + root integration, 21/21 checks, scorecard 100, F1 pass). Cleanup removed internal analysis reports, v7 design drafts and the stale deletion plan from the public tree (892 tracked files), rewrote the runbook and synchronized docs. Final local macOS regression: **324 passed / 0 failed / 31 skipped**; lint, docscheck, privacy-scan (tracked files: 0 findings), arch-map, entrypoint-check and test-architecture all green. Details: [docs/STATUS_ZH.md](docs/STATUS_ZH.md) · [CHANGELOG.md](CHANGELOG.md).
+File-based prompt packs (`flow/prompt_pack.py`) for capable CLI agents with inline fallback; verify-command normalization now only rewrites the `python`/`pytest` command word outside quotes and heredocs; checker gates receive the current Unit goal and explicit child-Unit scope so sub-units are not judged against the whole root brief; macOS CLI fixes (`hostname -I` fallback, self-contained `keys`, working `flow phases`); real Topic validation passed both single-executor (`e2e-example`: 10/10 checks) and macro-split (`e2e-example`: 3 child Units + root integration, 21/21 verify checks, scorecard 100, F1 pass — its generated holdout was degraded/not executed in that run, now disclosed in the scorecard and result card). Cleanup removed internal analysis reports, v7 design drafts and the stale deletion plan from the public tree (892 tracked files), rewrote the runbook and synchronized docs. Final local macOS regression: **324 passed / 0 failed / 31 skipped**; lint, docscheck, privacy-scan (tracked files: 0 findings), arch-map, entrypoint-check and test-architecture all green. Details: [docs/STATUS_ZH.md](docs/STATUS_ZH.md) · [CHANGELOG.md](CHANGELOG.md).
 
 ## What changed in v6.81–v6.85
 
@@ -173,13 +213,29 @@ External-reuse batch (progress-ledger stall detection, proposal novelty dedup, c
 
 Adaptive dynamic delegation and typed handoff; whole-project hardening (sandbox env/`.git`, frozen fail-closed, gateway checks, typed ports, checker confidence, attempt ledger, bench skeleton, CI isolation); subtree budget quotas and planner evidence; merge re-verify and shared rollback; attempt strategy ladder, capture/dashboard hardening, bench command adapter; outbox/terminal guards, legacy-drain observability, entrypoint manifest, model provenance; CI repair across three OSes; planner investigation loop, scheduling value+aging, budget degradation action; sandbox network policy and port fingerprint invalidation; transcript redaction and calibration consumer; continuous-refill scheduling. See [CHANGELOG.md](CHANGELOG.md) and [docs/UNIT_TREE_REDESIGN_ZH.md](docs/UNIT_TREE_REDESIGN_ZH.md).
 
+</details>
+
 ## Honest limits
 
 - No equal-budget single-agent benchmark result yet: mechanism design is principled, superiority is **not** yet measured. Run the bench pilot with a real adapter before claiming gains.
 - Planner investigation is control-plane excerpt readback, not a free tool session. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
 - Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and the legacy scripts/ overlay sessions still have weaker isolation.
-- Legacy engine and classic pipeline are deleted; plane split, CLI consolidation and generated-data removal remain roadmap items, not done.
+- Legacy engine/classic pipeline are off the routing path (Quad is the only engine), but legacy modules still exist in the tree pending archival/deletion; plane split, CLI consolidation and generated-data removal remain roadmap items, not done.
 - This is a self-hosted source release for review, not a turnkey product. Audit and roadmap docs are the authority on boundaries: [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md), [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md).
+
+## Contributing & community
+
+Contributions are welcome — especially **English documentation** (deep docs are currently mostly Chinese), real-model benchmark pilots, cross-platform CI fixes, and splitting up the large modules listed by `scripts/hygiene.py --summary`.
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — dev setup, gates, frozen-zone rules
+- [GOVERNANCE.md](GOVERNANCE.md) — maintainer roles & decision process
+- [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) — current health score, risks and prioritized work
+- [.github/CODEOWNERS](.github/CODEOWNERS) — review ownership
+- [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) — 8 curated, data-backed starter tasks
+- [docs/GETTING_STARTED_EN.md](docs/GETTING_STARTED_EN.md) — English 10-minute walkthrough
+- Please run `python3 scripts/demo.py` first and include its output in bug reports.
+
+If this project saves you time or teaches you something, **star the repo** — it helps a solo-maintained open-source project grow a community.
 
 ## Documentation
 

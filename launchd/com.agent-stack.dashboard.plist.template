@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS 版看板（等价于 Linux 的 agent-dashboard.service）。
+  默认只绑回环 127.0.0.1（macOS 无 systemd 的 user 总线隔离，回环更保守）。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agent-stack.dashboard</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__STACK__/scripts/agent-dashboard.py</string>
+    <string>--port</string>
+    <string>9200</string>
+    <string>--bind</string>
+    <string>127.0.0.1</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__STACK__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>AGENT_STACK_ROOT</key>
+    <string>__STACK__</string>
+    <key>PYTHONPATH</key>
+    <string>__STACK__/src</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/life/logs/agent-dashboard.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/life/logs/agent-dashboard.err.log</string>
+</dict>
+</plist>

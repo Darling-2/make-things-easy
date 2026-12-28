@@ -2021,6 +2021,31 @@ def topic_detail(store: TopicStore, name: str) -> dict:
     }
 
 
+def _unit_session_info(key: str, unit_id: str) -> dict | None:
+    """会话槽键 → `{role, task_id}`；只认当前 Unit 的槽。
+
+    兼容两种键形状：
+      · 新（跨 epoch 延续）：`<root>:<unit>:<role>[:task:<task_id>]`
+      · 旧（历史账本）：    `<root>:<unit>:e<N>:<role>[:task:<task_id>]`
+    旧键不能因为改了格式就从 Unit 详情里消失——历史会话仍要能点进去看。
+    """
+    parts = str(key or "").split(":")
+    if len(parts) < 3 or parts[1] != str(unit_id):
+        return None
+    idx = 2
+    if idx < len(parts) and parts[idx].startswith("e") \
+            and parts[idx][1:].isdigit():
+        idx += 1
+    if idx >= len(parts) or not parts[idx]:
+        return None
+    role = parts[idx]
+    rest = parts[idx + 1:]
+    task_id = ""
+    if len(rest) >= 2 and rest[0] == "task":
+        task_id = ":".join(rest[1:])
+    return {"role": role, "task_id": task_id}
+
+
 def quad_unit_detail(store: TopicStore | None = None, name: str = "",
                      unit_id: str = "") -> dict:
     """Read one Quad Unit's plan, task receipts, events, interventions and sessions."""
@@ -2140,20 +2165,19 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
         read_errors.append(f"interventions: {type(exc).__name__}")
 
     unit_sessions = []
-    marker = f":{unit_id}:e"
     usage = unit.session_usage or {}
     session_file = read_json(store.dir(name) / "sessions.json", {}) or {}
     session_rows = session_file.get("sessions") if isinstance(session_file, dict) else {}
     for key, history in (session_rows or {}).items():
         key = str(key)
-        if marker not in key:
+        info = _unit_session_info(key, unit_id)
+        if info is None:
             continue
-        parts = key.split(":")
         history = [item for item in (history or []) if isinstance(item, dict)]
         unit_sessions.append({
             "key": key,
-            "role": parts[3] if len(parts) > 3 else "",
-            "task_id": key.split(":task:", 1)[1] if ":task:" in key else "",
+            "role": info["role"],
+            "task_id": info["task_id"],
             "count": len(history),
             "current": history[-1] if history else {},
             "history": [{**h, "usage": usage.get(str(h.get("id") or ""), {})}
@@ -2261,14 +2285,18 @@ def topic_graph(store: TopicStore, name: str) -> dict:
 
 
 def _transcript_reply(store: TopicStore, name: str, key: str, *,
-                      limit: int, offset: int) -> dict | None:
+                      limit: int, offset: int,
+                      session_id: str = "", seq: int = 0,
+                      total: int = 0) -> dict | None:
     """Hermes 会话库读不到时的回退：系统自己的转录账本。
 
     HTTP / mailbox 驱动没有 Hermes state.db；CLI 换引擎后也可能没有。
     转录层与运行时无关，控制台必须能从这里读到同一段对话，而不是空白。
+    `session_id` 非空时只取该会话的轮次（槽位里换过人就按选中那条会话过滤）。
     """
     from agent_stack.store import transcripts as TR
-    rows = TR.messages(store.root, name, key)
+    rows = TR.messages(store.root, name, key,
+                       session_id=session_id or None)
     if not rows:
         return None
     hard = max(1, min(int(limit or 80), 2000))
@@ -2277,7 +2305,8 @@ def _transcript_reply(store: TopicStore, name: str, key: str, *,
     start = max(0, end - hard)
     shown = rows[start:end]
     return {"ok": True, "source": "transcript", "key": key,
-            "session_id": "", "seq": 0, "total": 1,
+            "session_id": session_id, "seq": seq,
+            "total": total or 1,
             "count": len(rows), "returned": len(shown),
             "truncated": start > 0, "has_more": start > 0,
             "next_offset": offset + len(shown), "offset": offset,
@@ -2355,7 +2384,8 @@ def session_messages(store: TopicStore, name: str, key: str,
             break
     if not found:
         fallback = _transcript_reply(store, name, key, limit=limit,
-                                     offset=offset)
+                                     offset=offset, session_id=sid, seq=idx,
+                                     total=len(hist))
         if fallback is not None:
             return fallback
         return {"ok": False, "why": f"会话 {sid} 在会话库里读不到（可能被清理）"}
@@ -2917,7 +2947,7 @@ def topic_trace(store: TopicStore, name: str, *, limit: int = 1200) -> dict:
     for key, hist in slots.items():
         key = str(key)
         parts = key.split(":")
-        unit_id = parts[1] if len(parts) > 3 and parts[0] not in ("planner", "checker",
+        unit_id = parts[1] if len(parts) >= 3 and parts[0] not in ("planner", "checker",
                                                                   "assembler") else ""
         for h in [x for x in (hist or []) if isinstance(x, dict)][-40:]:
             add(h.get("at"), "session", unit_id, "session",

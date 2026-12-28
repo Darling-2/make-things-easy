@@ -62,6 +62,7 @@ from agent_stack.ports import filelock as FILELOCK  # 唯一文件锁实现（�
 from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402  默认拒绝最小可见沙箱
 
 from agent_stack.runtime.paths import home as _paths_home
+from agent_stack.flow.engine_router import QUAD_ENGINE  # noqa: E402  单一引擎事实源
 
 HOME = _paths_home()
 ROOT = HOME / "topics"
@@ -193,6 +194,80 @@ def set_goal(name: str, goal: str) -> tuple[int, str]:
                if meta["goal"] else f"{name} 的目标已清空")
 
 
+def _is_quad_meta(meta: dict) -> bool:
+    return str(meta.get("engine_version") or "") == QUAD_ENGINE
+
+
+def _count_jsonl(path: Path) -> int:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:  # noqa: swallow（读不到事件文件=0 条，不阻断列表）
+        return 0
+
+
+def _quad_snapshot(d: Path, meta: dict) -> dict:
+    """Quad topic 的 state 事实来自 meta.json + nodes/*/unit.json，而不是
+    legacy 的 ledger.json（Quad topic 根本没有账本文件，旧读法会误报
+    "运行中 / 任务 0"）。"""
+    nodes: list[dict] = []
+    try:
+        paths = sorted((d / "nodes").glob("*/unit.json"))
+    except OSError:  # noqa: swallow（无 nodes 目录=没有 Unit）
+        paths = []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # noqa: swallow（单个坏节点文件读不出：该 Unit 不计入汇总，其余节点仍统计）
+            continue
+        if isinstance(data, dict):
+            nodes.append(data)
+    active = [u for u in nodes
+              if str(u.get("control_state") or "") != "retired"
+              and not str(u.get("superseded_by") or "")]
+    by_phase: dict[str, int] = {}
+    for u in active:
+        ph = str(u.get("phase") or "?")
+        by_phase[ph] = by_phase.get(ph, 0) + 1
+    root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
+    root = next((u for u in nodes
+                 if str(u.get("unit_id") or "") == root_id), None)
+    events = _count_jsonl(d / "events.jsonl")
+    try:
+        node_events = sorted((d / "nodes").glob("*/events.jsonl"))
+    except OSError:  # noqa: swallow（无 nodes 目录）
+        node_events = []
+    for path in node_events:
+        events += _count_jsonl(path)
+    phase = str(meta.get("phase") or ("running" if nodes else "unknown"))
+    outcome = str(meta.get("terminal_outcome") or "")
+    root_phase = str((root or {}).get("phase") or "")
+    paused_by = str(meta.get("paused_by") or "")
+    paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
+              or bool(paused_by))
+    completed = sum(1 for u in active
+                    if str(u.get("phase") or "") == "COMPLETED")
+    failed = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
+    pending = max(0, len(active) - completed - failed)
+    if paused:
+        state = "paused" + (f"/{root_phase}" if root_phase else "")
+    elif phase in ("closed", "failed"):
+        state = f"{phase}/{outcome or root_phase or '?'}"
+    else:
+        state = f"{phase}/{root_phase or '?'}"
+    return {
+        "phase": phase, "terminal_outcome": outcome,
+        "root_id": root_id, "root_phase": root_phase,
+        "root_failure_reason": str(
+            (root or {}).get("failure_reason")
+            or meta.get("failure_reason") or ""),
+        "paused": paused, "paused_by": paused_by, "state": state,
+        "by_phase": by_phase, "events": events,
+        "units_total": len(nodes), "units_active": len(active),
+        "completed": completed, "failed": failed, "pending": pending,
+    }
+
+
 def list_topics() -> list[dict]:
     if not ROOT.is_dir():
         return []
@@ -201,16 +276,31 @@ def list_topics() -> list[dict]:
         if not (d / "meta.json").exists():
             continue
         meta = _read_json(d / "meta.json", {})
+        if _is_quad_meta(meta):
+            q = _quad_snapshot(d, meta)
+            out.append({
+                "name": d.name, "paused": q["paused"],
+                "created_at": meta.get("created_at"),
+                "tasks": q["units_active"], "succeeded": q["completed"],
+                "pending": q["pending"], "engine": "quad",
+                "state": q["state"], "phase": q["phase"],
+                "terminal_outcome": q["terminal_outcome"],
+                "root_phase": q["root_phase"],
+                "units_total": q["units_total"],
+            })
+            continue
         led = _read_json(d / "ledger.json", {"tasks": {}})
         tasks = led.get("tasks") or {}
+        paused = bool(meta.get("paused"))
         out.append({
-            "name": d.name,
-            "paused": bool(meta.get("paused")),
+            "name": d.name, "paused": paused,
             "created_at": meta.get("created_at"),
             "tasks": len(tasks),
             "succeeded": sum(1 for t in tasks.values() if t.get("state") == "succeeded"),
             "pending": sum(1 for t in tasks.values()
                            if t.get("state") in ("pending", "claimed", "running", "verifying")),
+            "engine": "legacy",
+            "state": "已暂停" if paused else "运行中",
         })
     return out
 
@@ -220,16 +310,32 @@ def status(name: str) -> tuple[int, dict]:
     if not (d / "meta.json").exists():
         return 1, {}
     meta = _read_json(d / "meta.json", {})
+    if _is_quad_meta(meta):
+        q = _quad_snapshot(d, meta)
+        return 0, {
+            "name": name, "paused": q["paused"], "dir": str(d),
+            "tasks": q["units_active"], "by_state": q["by_phase"],
+            "events": q["events"], "engine": "quad", "state": q["state"],
+            "phase": q["phase"], "terminal_outcome": q["terminal_outcome"],
+            "root_id": q["root_id"], "root_phase": q["root_phase"],
+            "root_failure_reason": q["root_failure_reason"],
+            "paused_by": q["paused_by"],
+            "units_total": q["units_total"],
+            "units_active": q["units_active"],
+            "completed": q["completed"], "failed": q["failed"],
+            "pending": q["pending"],
+        }
     led = _read_json(d / "ledger.json", {"tasks": {}})
     tasks = led.get("tasks") or {}
     by_state: dict[str, int] = {}
     for t in tasks.values():
         by_state[t.get("state", "?")] = by_state.get(t.get("state", "?"), 0) + 1
+    paused = bool(meta.get("paused"))
     return 0, {
-        "name": name, "paused": bool(meta.get("paused")),
+        "name": name, "paused": paused,
         "dir": str(d), "tasks": len(tasks), "by_state": by_state,
-        "events": sum(1 for _ in (d / "events.jsonl").open(encoding="utf-8"))
-        if (d / "events.jsonl").exists() else 0,
+        "events": _count_jsonl(d / "events.jsonl"),
+        "engine": "legacy", "state": "已暂停" if paused else "运行中",
     }
 
 
@@ -322,7 +428,7 @@ def set_paused(name: str, paused: bool) -> tuple[int, str]:
         return 1, f"没有 topic {name}"
     with Locked(d):
         meta = _read_json(d / "meta.json", {})
-    if meta.get("engine_version") == "quad_step_v1":
+    if meta.get("engine_version") == QUAD_ENGINE:
         from agent_stack.flow import quad_intervention as QI
         from agent_stack.store.topic import TopicStore
         if not paused:
@@ -702,15 +808,32 @@ def main() -> int:
         rows = list_topics()
         if not rows:
             print("还没有任何 topic（先 topic new _idle）"); return 0
-        print(f"  {'名字':<14}{'暂停':<6}{'任务':<6}{'完成':<6}{'进行中':<6}创建")
+        print(f"  {'名字':<22}{'状态':<24}{'任务':<6}{'完成':<6}{'进行中':<6}创建")
         for r0 in rows:
-            print(f"  {r0['name']:<14}{'是' if r0['paused'] else '否':<6}"
+            print(f"  {r0['name']:<22}{str(r0.get('state') or '?'):<24}"
                   f"{r0['tasks']:<6}{r0['succeeded']:<6}{r0['pending']:<6}{r0['created_at']}")
         return 0
     if a.cmd == "status":
         rc, d = status(a.name)
         if rc:
             print(f"没有 topic {a.name}"); return rc
+        if d.get("engine") == "quad":
+            print(f"topic {d['name']}  {d['state']}（Quad 引擎）")
+            print(f"  目录 {d['dir']}")
+            print(f"  Unit 活跃 {d['units_active']}/{d['units_total']}"
+                  f"（完成 {d['completed']} / 进行中 {d['pending']} / 失败 {d['failed']}）"
+                  f"  事件 {d['events']}")
+            root_id = str(d.get("root_id") or "")
+            print(f"  根 Unit {root_id[:12] or '—'}  相位 {d.get('root_phase') or '—'}"
+                  f"  结局 {d.get('terminal_outcome') or '—'}")
+            if d.get("paused_by"):
+                print(f"  暂停来源 {d['paused_by']}")
+            if d.get("root_failure_reason"):
+                print(f"  失败原因 {str(d['root_failure_reason'])[:200]}")
+            if d["by_state"]:
+                print("  相位 " + " · ".join(
+                    f"{k}={v}" for k, v in sorted(d["by_state"].items())))
+            return 0
         print(f"topic {d['name']}  {'已暂停' if d['paused'] else '运行中'}")
         print(f"  目录 {d['dir']}")
         print(f"  任务 {d['tasks']}  事件 {d['events']}")

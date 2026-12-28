@@ -46,6 +46,8 @@ def _base_env(tmp: Path) -> dict:
         env.pop(key, None)
     env.update({
         "HOME": str(tmp),
+        # Windows 的 Path.home() 读 USERPROFILE 不读 HOME：不设它隔离会漏到真实用户目录。
+        "USERPROFILE": str(tmp),
         "AGENT_STACK_HOME": str(tmp),
         "AGENT_STACK_LIFE_DIR": str(tmp / "life"),
         "AGENT_STACK_SKILLS_DIR": str(tmp / "skills"),
@@ -268,6 +270,47 @@ class BinAndDocscheckParityTests(unittest.TestCase):
         self.assertIn("租约文件记录：", output)
         self.assertIn("（仅为文件记录）", output)
         self.assertNotIn("谁真的在推 topic", output)
+
+    def test_topic_status_list_and_tasks_show_quad_state(self):
+        with tempfile.TemporaryDirectory(prefix="quad-topic-cli-") as td:
+            home = Path(td)
+            tdir = home / "topics" / "q1"
+            node = tdir / "nodes" / "root"
+            node.mkdir(parents=True)
+            (tdir / "meta.json").write_text(json.dumps({
+                "engine_version": "quad_step_v1", "phase": "closed",
+                "terminal_outcome": "succeeded", "unit_id": "root",
+                "root_topic_id": "root", "created_at": "2026-12-28 10:00:00",
+            }, ensure_ascii=False), encoding="utf-8")
+            (node / "unit.json").write_text(json.dumps({
+                "unit_id": "root", "parent_id": None, "phase": "COMPLETED",
+                "control_state": "running", "superseded_by": "",
+            }), encoding="utf-8")
+            (node / "events.jsonl").write_text(
+                '{"event":"unit.done"}\n{"event":"unit.closed"}\n',
+                encoding="utf-8")
+            env = _base_env(home)
+            env["AGENT_STACK_TOPICS"] = str(home / "topics")
+            status = _run(["scripts/topic.py", "status", "q1"], env)
+            out = status.stdout + status.stderr
+            self.assertEqual(status.returncode, 0, out)
+            self.assertIn("closed/succeeded", out)
+            self.assertIn("Quad", out)
+            self.assertIn("Unit 活跃 1/1", out)
+            self.assertNotIn("运行中", out)
+            listed = _run(["scripts/topic.py", "list"], env)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("q1", listed.stdout)
+            self.assertIn("closed/succeeded", listed.stdout)
+            tasks = subprocess.run(
+                ["bash", str(ROOT / "bin" / "agent-stack"), "tasks"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True,
+                timeout=60)
+            tout = tasks.stdout + tasks.stderr
+            self.assertEqual(tasks.returncode, 0, tout[-1000:])
+            self.assertIn("q1", tout)
+            self.assertIn("Quad closed/succeeded", tout)
+            self.assertNotIn("还没有任何 topic 账本", tout)
 
     def test_docscheck_skill_stub_gate_positive_and_negative(self):
         self.assertEqual(DC.skill_stub_mismatches(20, ROOT), [])

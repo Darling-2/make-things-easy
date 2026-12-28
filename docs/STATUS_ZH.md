@@ -1,5 +1,36 @@
 # 系统现状（STATUS）
 
+> **2026-12-28 深度审计与修复批次（两轮工作树未提交，模型配置保持单 doubao 不变）**：
+> ① holdout 判据链路：超长生成命令不再静默截断，显式记 `command_too_long` 降级并披露；
+> 新增 `task_brief.amend_generated_holdout`（只删不改）与 `flow/holdout_arbitration.py`：
+> F1 复验失败可归因错误 holdout 时由独立裁判仲裁删除错误命令（最多 `attempts<2`），
+> 修复 plan 命令与 holdout 重复时索引错位（行内落 `holdout_index`，不再误删 plan 可见判据）；
+> `holdout_quality` 只对 existence 类做同目标去重（保留同目标不同断言 behavior 命令），
+> 每条探针命令独立空目录执行防残留污染；单家族降级阈值 0.75 缺评分 fail-closed；
+> `gate_judge` CLI 增加独立性守卫；评分卡/RESULT/manifest 如实披露 holdout 降级。
+> ② 交付终态：评分卡 tree 检查覆盖全树所有活跃未完成后代并输出结构化 `degraded` 布尔
+> （不再匹配中文文案）；`final_verify` 异常时 `record_env_failure` 覆盖落盘完整记录，
+> 不再沿用旧成功记录；`_final_verify_check` 先判 `env_failure` 防空列表误判。
+> ③ 缺失写入通道：新增 `flow/partial_delivery.py`，父 executor 可在输出中写
+> `PARTIAL_DISPOSITION_JSON:`（或人工 `python -m agent_stack.flow.partial_delivery`）对
+> 失败子 Unit 落 degraded/pruned/replaced_by，非法/越权整批拒绝留事件；父级重试与整合
+> 提示词同步协议；`_check` 在阈值降档前兜底硬缺陷（blocker/major/未分级）不得 pass；
+> `parse_delegation_request` 容忍 JSON 后置标记。
+> ④ CLI 与文档/环境：`scripts/topic.py status/list` 与 `bin/agent-stack tasks` 正确识别
+> Quad 引擎（显示 engine phase/终态/Unit 统计/根失败原因，不再误报“运行中”或无账本）；
+> `bin/agent-stack` 解释器选择覆盖 conda/版本化 python 并在无 ≥3.10 时明确报错退出；
+> 修复 `quad_runner.py` 触及 6000 行守卫上限（5999 行）；补 launchd 模板与 doctor 的
+> pyyaml/launchd/macOS 兜底；`topic_max_tokens` 10,000,000→120,000,000。
+> ⑤ 回归与真实数据：本地回归 **325 通过 / 0 失败 / 31 跳过**；lint（380 文件）/docscheck/
+> privacy-scan/arch-map（0 失败）/test-architecture（45/0）/entrypoint-check/test-layering/
+> `bash -n bin/agent-stack` 全绿；新增 13 项回归单测覆盖索引、质量去重、树检查、结构化
+> degraded、partial 处置、final_verify 异常覆盖、Quad CLI；真实 `~/topics` 复核
+> `e2e-example`/`e2e-example` 等显示 closed/succeeded 与正确 Unit 数。
+> ⑥ 未做/保留项（如实说明）：模型路由仍为测试用单家族 doubao（用户明确暂不调整）；
+> legacy 旧引擎模块（runner/workstream/final_review 等）仍未物理删除归档；`quad_runner.py`
+> 仍紧贴 6000 行上限，待后续拆分；`eval_baseline/eval_compare/daily_review/manager_patrol`
+> 的部分 legacy 统计仍只读旧账本、对 Quad 统计为空；本轮未 commit/push。
+
 > **2026-12-28 仓库整理、文档同步与公开发布批次**：
 > ① 清理不属于产品/发布面的历史杂物：移除内部 `analysis/` 工作分析（16 文件）、v7 设计草稿
 > `DESIGN-SPEC.md` + `DESIGN-PREVIEW.html`、过时的内部清理计划文档，并同步改写
@@ -55,7 +86,7 @@
 > 子单元只对齐属于本单元的部分；新增 `CheckerUnitGoalScopeTests` 2 项。重启同一 Topic 后 alpha/beta
 > 子单元重新规划并 C1 通过，进入 direct 执行（C4 已正常拆出 alpha、beta、根整合 3 个子 Unit）；
 > 随后按依赖唤醒根整合子 Unit，父 Unit 在 3 个子 Unit 全部 COMPLETED 后唤醒，执行反向整合任务、
-> E1/C3/C4/F1 全过；`final_verify` 21/21 条判据干净快照复验全过、`delivery_scorecard` 100（8/8）、
+> E1/C3/C4/F1 全过；`final_verify` 21/21 条 verify 判据干净快照复验全过（该轮生成式 holdout 因超长命令被静默截断而降级未执行）、`delivery_scorecard` 100（8/8）、
 > Topic `closed/succeeded`，交付 `~/deliverables/e2e-example/` 含 4 个 Unit 的 18 个文件
 > （alpha/beta 各自模块、CLI、unittest、根 README 与证据/报告）。
 > 本轮未 commit/push；本轮触及的 frozen 覆盖文件：`bin/agent-stack`、`flow/workspace.py`、

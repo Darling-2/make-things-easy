@@ -2,9 +2,10 @@
 
 ## 先读什么
 
+0. 第一次接触？先跑 `./bin/agent-stack demo`（30 秒、零密钥，真实控制面 + 真 verify），再看 [docs/GETTING_STARTED_EN.md](docs/GETTING_STARTED_EN.md) 或 [docs/BEGINNER_GUIDE_ZH.md](docs/BEGINNER_GUIDE_ZH.md)。想找具体可做的任务，看 [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md)。
 1. 接手仓库先读 [AGENTS.md](AGENTS.md)（地图）与 [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md)（现状）。
 2. 确认边界看 [docs/ARCHITECTURE-MAP.md](docs/ARCHITECTURE-MAP.md)（分层/新代码放哪）、[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md)（历史审计）与 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)（当前限制）。
-3. 改冻结区（`config/frozen.json` 列出的路径）必须先人工确认，不走自动提交。
+3. 改冻结区（`config/frozen.json` 列出的路径）必须先人工确认，不走自动提交；评审与晋升规则见 [GOVERNANCE.md](GOVERNANCE.md)，路径归属见 [.github/CODEOWNERS](.github/CODEOWNERS)。
 
 ## 开发约定
 

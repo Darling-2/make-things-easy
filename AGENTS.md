@@ -12,7 +12,7 @@
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，
 根节点在提交给用户前做一次 F1 终审后关闭。
-Quad 是唯一引擎（`unit.intake_cutover=true`）；legacy unit 引擎与经典 pipeline 已删除，legacy topic 明确拒绝不假装执行。
+Quad 是唯一引擎（`unit.intake_cutover=true`）；legacy topic 明确拒绝不假装执行。legacy unit 引擎/经典 pipeline 模块仍在树内（仅测试与少量控制台/自治路径引用），尚未归档删除，不属于活跃链路。
 
 **系统经由“壳”使用 agent**（`agents/shell.py`）：默认壳是 CLI（Hermes /
 argv 模板，行为与旧版一致）；壳里可以换成 `http`（任意 HTTP agent）、
@@ -73,7 +73,9 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   隔离改动**验绿才合入**共享主线，验收失败不污染兄弟分支。合并阶段先确定性
   git merge，无冲突直接过并记录真实变更清单，真撞车由单元内汇总 Agent 解决。
   子 Unit 失败先局部隔离：健康兄弟继续，父级拿到 `partial_delivery` 后必须
-  换策略重试（`replaces_unit_id` 替代退役旧分支）或显式降级，不能藏失败。
+  换策略重试（`replaces_unit_id` 替代退役旧分支）或显式降级（输出写
+  `PARTIAL_DISPOSITION_JSON:` 或 `python -m agent_stack.flow.partial_delivery`
+  落 degraded/pruned/replaced_by），不能藏失败。
   不同 Topic 有独立工作区和锁目录，互不影响。规划/审查等 read-only 阶段始终可并行。
 - **可见性与契约**：Unit 目录三分区 `private/`（永不对外）、`forward_out/`（summary +
   details）、`reverse_out/`（manifest + artifacts），父节点持有 `contracts/` 兄弟接口契约；
@@ -232,7 +234,7 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
   调度策略，不是工作区隔离能自动提供的。
 - 控制台尚未单列 `delivery-outbox` 回执页。
 - 当前真实运行验收以 macOS 本机为唯一平台（2026-12-28：`run-local` 324 通过 / 0 失败 / 31 跳过；
-  `e2e-example` 10/10、`e2e-example` 21/21、scorecard 100、F1 pass、`closed/succeeded`）。
+  `e2e-example` 10/10、`e2e-example` 21/21 verify 判据（holdout 生成降级未执行）、scorecard 100、F1 pass、`closed/succeeded`）。
   Linux / Pi 与 Windows 保持可移植与测试可跑，但不在本阶段做真机验收，不作为阻塞缺口。
 - 外部驱动（http/mailbox）与跨平台执行器已有离线契约与 macOS 真实链路验证；
   非 Linux 无沙箱路径的故障注入与 Linux bwrap/systemd 生产联调仍按平台边界保留。

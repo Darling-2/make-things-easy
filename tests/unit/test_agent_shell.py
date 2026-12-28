@@ -372,10 +372,13 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
         check("沙箱命令循环成功", result.rc == 0, str(result.error))
         tool_text = "\n".join(str(m.get("content"))
                               for m in result.conversation)
-        if "命令未执行" in tool_text:
-            # netns 不可用（如本机 VM）时降级 fail-closed：命令不跑、
+        refused = ("命令未执行" in tool_text
+                   or "Windows 安全策略拒绝" in tool_text
+                   or "被硬黑名单拒绝" in tool_text)
+        if refused:
+            # 无 bwrap / Windows 安全策略拒绝时 fail-closed：命令不跑、
             # workspace 无产物、secret 更不可见——拒绝本身就是正确结果。
-            check("网络未隔离时拒绝执行且无产物",
+            check("网络未隔离或安全策略拒绝时无产物",
                   not (ws / "made.txt").exists(), tool_text[:200])
         else:
             check("命令真跑了", "marker" in tool_text, tool_text[:200])
@@ -385,10 +388,10 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
                   "HOSTSECRET" not in tool_text, tool_text[:200])
         else:
             # 无 bwrap 且未显式 opt-in：默认 fail-closed 拒绝执行（"命令未执行"），
-            # 不再走"降级标注后照跑"；两种措辞都说明没有假装隔离。
+            # 不再走"降级标注后照跑"；Windows 额外有命令白名单拒绝分支。
             check("无 bwrap 时明确标注降级或拒绝执行",
-                  "沙箱降级" in tool_text or "命令未执行" in tool_text,
-                  tool_text[:200])
+                  "沙箱降级" in tool_text or "命令未执行" in tool_text
+                  or "Windows 安全策略拒绝" in tool_text, tool_text[:200])
 
         # 负向：没装 bwrap → 降级事件 + 结果标注，不假装已隔离
         before = obslog.counters().get(
@@ -895,6 +898,42 @@ def test_shell_backend_prose_fallback(tmp: Path) -> None:
         GATE.judge, LLM.complete_json = old_judge, old_llm
 
 
+def test_gate_judge_cli_independent_guard(tmp: Path) -> None:
+    """CLI checker 路径不能吞掉 require_independent：冲突时 fail-closed 判 infra。"""
+    from agent_stack.agents import shell_backend as SB
+
+    old_local, old_run = SB.local_cli, SB._run_json
+    SB.local_cli = lambda role: (True, {"argv_template": ["x", "{prompt}"],
+                                         "family": "doubao"})
+    try:
+        out = SB.gate_judge("材料", gate="final", producer_model="doubao/cli",
+                            require_independent=True)
+        check("同家族 CLI checker + require_independent → 拒绝并判 infra",
+              out.get("verdict") == "error" and out.get("infra") is True
+              and out.get("auditor_route") == "shell-cli-refused", str(out))
+        out2 = SB.gate_judge("材料", gate="final", producer_model="other/cli",
+                             require_independent=True,
+                             exclude_family_extra="doubao")
+        check("CLI checker 在被排除家族内 → 同样拒绝",
+              out2.get("infra") is True, str(out2))
+        out3 = SB.gate_judge("材料", gate="final", producer_model="other/cli",
+                             require_independent=True, avoid_family=True)
+        check("avoid_family=True 要求避开同家族 → CLI 拒绝",
+              out3.get("infra") is True, str(out3))
+        # 单家族降级路径（require_independent=False）不拦，照常走 CLI
+        SB._run_json = lambda role, prompt, **kw: (
+            {"verdict": "accept", "reasons": ["ok"],
+             "confidence": 0.9, "evidence_coverage": 0.9},
+            "", {"model": "doubao/cli"})
+        ok = SB.gate_judge("材料", gate="final", producer_model="doubao/cli",
+                           require_independent=False)
+        check("未要求独立时 CLI checker 照常判定",
+              ok.get("verdict") in ("pass", "accept")
+              and ok.get("auditor_route") == "shell-cli", str(ok))
+    finally:
+        SB.local_cli, SB._run_json = old_local, old_run
+
+
 def main() -> int:
     try:
         with tempfile.TemporaryDirectory() as raw:
@@ -914,6 +953,7 @@ def main() -> int:
             test_shell_backend_falls_back_when_not_local_cli(tmp)
             test_shell_backend_json_retry_attempts(tmp)
             test_shell_backend_prose_fallback(tmp)
+            test_gate_judge_cli_independent_guard(tmp)
             test_exec_nproc_limit()
         print("全部通过")
         return 0

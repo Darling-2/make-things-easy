@@ -114,9 +114,13 @@ class CounterPersistenceTests(unittest.TestCase):
         from agent_stack.ports import obslog as OBS
         self.OBS = OBS
         self._saved = os.environ.get(OBS.ENV_COUNTER_FILE)
+        self._saved_event = os.environ.get(OBS.ENV_EVENT_FILE)
         self._tmp = tempfile.TemporaryDirectory()
         self.path = Path(self._tmp.name) / "counters.json"
         os.environ[OBS.ENV_COUNTER_FILE] = str(self.path)
+        # 隔离宿主事件总线：直接跑单测时不合并真实 ~/life/events.jsonl
+        # 里其它进程的 counter 行，否则计数断言随机器历史波动。
+        os.environ[OBS.ENV_EVENT_FILE] = "off"
         OBS.reset_for_tests()
 
     def tearDown(self):
@@ -125,6 +129,10 @@ class CounterPersistenceTests(unittest.TestCase):
             os.environ.pop(self.OBS.ENV_COUNTER_FILE, None)
         else:
             os.environ[self.OBS.ENV_COUNTER_FILE] = self._saved
+        if self._saved_event is None:
+            os.environ.pop(self.OBS.ENV_EVENT_FILE, None)
+        else:
+            os.environ[self.OBS.ENV_EVENT_FILE] = self._saved_event
         self._tmp.cleanup()
 
     def test_restart_keeps_counters(self):

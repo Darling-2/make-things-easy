@@ -75,7 +75,7 @@ flowchart TD
 
 Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING`。C1 出计划；正向期允许只规划 explorer（父级容器的反向整合 executor 在子节点交付后动态生成）；C2 只判**前期探索**，没有探索任务就跳过；C4 只判“继续拆 / 转执行 / 收尾”，不是终审。叶子进入 `EXECUTING`（`phase_mode=REVERSE`），执行完过 **E1** 再回到 C3/C4。`QuadUnit.execution_mode` 支持 `direct`（单会话探+写+自测，跳过 C2/E1/C3 模型审查，只留客观校验）/`standard`（并行 Worker+汇总；单任务且客观验收通过跳过冗余 C3 组装审查）/`full`（完整闸门并强制跨模型家族盲审）。拆分不再有固定树深：Macro 拆分要求至少 2 个可独立交付的子目标且剩余 Unit 预算足够；执行期动态委派允许 lead executor 剥离 1 个可隔离子问题（每波 ≤6、每 Unit ≤3 波、子契约含 deliverable/acceptance/interface/independence、`budget_share` 合计 ≤0.85），父级转 `WAITING_CHILDREN` 后恢复原任务整合。深度由资源预算和实际分解自然决定，`unit.max_depth=0` 即此模式。默认 solo，拆分必须证明并行/上下文隔离/风险隔离收益超过协调成本；`direct` 必须有可执行验收，rubric-only 升 `standard`。探索计划声明 `unknowns` 或 explorer 输出 `PLAN_CHANGE:` 时，C4 转执行前必须基于证据 confirm/revise executor 计划。`QuadUnit.spec/handoff` 保存 typed 工作契约与决策/假设/风险/未决问题/证据交接。全项目只有根节点在提交给用户前跑一次 **F1** 独立终审；F1 缺陷定位到子 Unit 时统一走 `quad_rework.reject_child()` 严格逐层打回直接子节点（禁止跨层穿透），连续两次相同 `error_fingerprint` 或打回超次触发软挂起并上报 Topic Manager。C1/C4 的拆分声明另由 `flow/quad_decomposition.py` 做确定性结构闸：C1 的未知项必须落到 explorer task，task 必须有 purpose/deliverable；`write_set`、`serial_reason`/`parallel_reason` 与字段长度上限已降级为软提示 warnings；验收双轨（代码/工程类 `verify_commands`，调研/设计/文档类结构化 `rubric`）；C4 细分必须同时给出 `children`（kind/deliverable/acceptance）与 `aspects` 项目解剖覆盖矩阵（现状/环境/工具/参考项目/实现/验证/交付），无孤儿分支、构建类树必须有验收责任方，依赖引用/重名/自依赖/兄弟环在规划期预检。损坏的 plan/decision 会带原因重建；已创建但未进入等待的子 Unit 重入时直接恢复等待；已进入 EXECUTING 后 Macro 层不再事后改树，但 executor 可走动态委派追加新波次；`create_children(append=True)` 保留既有子树，默认幂等语义仍供崩溃恢复。隔离 task 改动验绿才合入共享主线。结构拒绝先落 feedback 再记轮次，回合耗尽才升级。调度器对退役依赖/子节点直接结构化失败（不再无声等待）；聚合按路径去重并写 `task_runs` 审计摘要；C1 计划可声明 `verify_timeout_s`（60..1200），规划提示词附项目工作区文件清单。取消、人工介入、重试、失败和交付状态属于旁路/终态，具体状态以 `contracts/unit.py` 和 `flow/quad_runner.py` 为准。
 
-子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级在子级全部终结后恢复；单个子失败先局部隔离、健康兄弟继续，父级收到 `partial_delivery` 缺口清单后换策略重试（新子 Unit 以 `replaces_unit_id` 替代并退役旧失败分支）或显式降级，F1 评分卡仍拒绝未替代的失败成员。就绪队列按下游解锁数、阶段、深度、创建序做关键路径优先排序。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
+子级的 `depends_on` 可引用同一 Topic 已存在的 Unit（跨父级/跨分支），形成全局等待 DAG；未知 ID、祖先依赖、失败/退役 Unit、自依赖与环在 `create_children` 写入前 fail-closed。父等子也是等待边，调度器会把 `children_ids` 与 `depends_on` 合并检查，能抓到「父等子、子等叔、叔等父」这类隐式死锁。调度器只将依赖已成功的节点放入 ready 集合；容量决定每个 wave 的并行数。父级在子级全部终结后恢复；单个子失败先局部隔离、健康兄弟继续，父级收到 `partial_delivery` 缺口清单后换策略重试（新子 Unit 以 `replaces_unit_id` 替代并退役旧失败分支）或显式降级；父 executor 可在输出中写 `PARTIAL_DISPOSITION_JSON:`（或经 `python -m agent_stack.flow.partial_delivery` 人工写入）提交 degraded/pruned/replaced_by 处置，非法或非本父级失败成员整批拒绝并留事件；F1 评分卡检查全树所有活跃未完成后代，仍拒绝未处置的失败成员。就绪队列按下游解锁数、阶段、深度、创建序做关键路径优先排序。树形层级描述拆分关系，DAG 描述兄弟/跨分支先后关系，两者不能互相替代。
 
 ## 任务书与交付标准（模糊目标 → 标准化交付）
 
@@ -106,7 +106,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   `unit.assembly_prompt.delivered` 事件（mode / prompt_chars / pack_chars）
   便于审计与前后对比。生成式 holdout 提交前另经独立 verify 复核逐条重算
   断言期望，只剔除与任务书明确矛盾的命令并留 `review_status` 计数；本地 CLI
-  瞬时失败重试一次，仍不可用则保留原命令不阻断。任务包重跑会清理过期可选材料
+  瞬时失败重试一次，仍不可用则保留原命令不阻断。F1 复验失败可归因错误生成 holdout 时，
+  经 `flow/holdout_arbitration.py` 独立裁判按原始 `holdout_index` 只删错误命令（最多 attempts<2）；
+  超长命令显式 `command_too_long` 降级不静默截断。任务包重跑会清理过期可选材料
   （`write_text_pack(prune=True)`），避免读到上一轮残留的 FEEDBACK/VISIBILITY。系统自暂停（infra/upstream/budget 等无 Unit pause_id）
   也支持 `flow.py resume` 立即清暂停投影后重试。
 - **确定性交付评分卡（`flow/delivery_standard.py`）**：根 F1 调用模型前，
@@ -114,7 +116,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   聚合快照逐字节一致、存在运行级验收信号、Unit 树无失败成员。必需项
   未达标时**不调用模型终审**，直接带结构化缺陷打回并按既有 F1 轮次/
   定向返工路径处理；评分卡写入 `delivery_scorecard.json` 并进入 F1
-  材料/证据。没有真实聚合证据时状态是 `not_evaluated`（判不了 ≠ 正常）。
+  材料/证据，`degraded` 为结构化布尔并披露 holdout 降级；复验执行异常时
+  `final_verify.json` 覆盖为 `env_failure` 记录，不沿用旧成功结论。
+  没有真实聚合证据时状态是 `not_evaluated`（判不了 ≠ 正常）。
 - **交付包与结果卡**：`flow/deliverables.py` 收口时写入 `RESULT.md`
   （人读结果卡：目标理解/产物/验证/评分卡/限制/下一步）、`BRIEF.md`、
   `scorecard.json`；`manifest.json` 增加 `brief`/`scorecard`/`result`
@@ -252,6 +256,15 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   （不换供应商、不重放上下文），重试用尽才进入"每次会话最多换一次家族"预算；
   普通任务失败不再冷却模型；续会话失败重跑后若再遇 429 同样走限流重试
   （新会话，不沿用失效 `resume_id`）。
+- **会话槽与交接边界**（`flow/quad_runner.py::_session_key`、`agents/context.py`）：
+  Quad 的会话槽键是 `<root>:<unit>:<role>[:task:<id>]`，**不含 epoch**——
+  打回/定向重开使 epoch 前进时仍续同一条会话（旧 `:eN:` 槽首次访问自动
+  迁入并记 `adopted-legacy`），不再用新会话重灌 prompt 假装连续；
+  只有 handoff 才替换 agent：触发条件是同一会话压缩次数达到
+  `flow.handoff_compress_limit`（压缩遥测不可用时才退回"超窗口"兜底），
+  `attempt_strategy` 的显式 fresh 策略与 assembler 的阶段重置各自在会话历史
+  里留独立记录。控制台按槽位历史选中的 `session_id` 精确取该会话的
+  转录/消息，不把同槽多次换人的记录混成一段对话。
 - **行为旋钮**（默认值即上述行为）：`AGENT_STACK_MODEL_RATE_RETRIES`（默认 2，
   0–5）、`AGENT_STACK_MODEL_RATE_WAIT_S`（默认取上游给的秒数或 15s，上限 180s）、
   `AGENT_STACK_MODEL_SOFT_AFFINITY`（`1`=外部供给在线时不占模型锁，默认随
@@ -417,7 +430,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（275 个，[A14] 会核对这张表）
+### 14.1 单测清单（276 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -453,6 +466,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_daily_digest.py` | 每日摘要 dead-man switch |
 | `test_delivery_dispatch.py` | 回执收口/投递/退避/重投 |
 | `test_delivery_outbox.py` | 回执箱幂等/租约更新/退避/确认/清理 |
+| `test_demo.py` | 零密钥 demo：真控制面 closed/COMPLETED、真跑 unittest verify、scorecard 100、两次运行确定、mode=fake 诚实标注 |
 | `test_depgraph.py` | 依赖图三种形状 |
 | `test_due_dispatch.py` | 到期维护派发形状 |
 | `test_dynamic_route.py` | 检查者动态路由留痕 |

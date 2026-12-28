@@ -40,7 +40,10 @@ class QuadPauseRequested(RuntimeError):
 #: 上限缺省（limits 也读不到时的 fail-closed 保守值，与出厂
 #: config/limits.json 的 unit.topic_max_* 同值）。
 _DEFAULT_TOPIC_MAX_CALLS = 3000
-_DEFAULT_TOPIC_MAX_TOKENS = 10_000_000
+# 与 calls 上限同口径：3000 次 × 40k 预留估算/次（_EST_SESSION_TOKENS）
+# = 120M tokens。旧值 10M 在 3000 calls 上限的 1/12 处就熔断，
+# calls 旋钮形同虚设；两旋钮应约束同一量级的工作量。
+_DEFAULT_TOPIC_MAX_TOKENS = _DEFAULT_TOPIC_MAX_CALLS * 40_000
 _DEFAULT_TOPIC_MAX_ACTIVE_WALL_H = 72.0
 
 

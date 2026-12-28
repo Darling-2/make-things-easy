@@ -126,6 +126,23 @@ check("核心模块在 src 层（src 不反向 import scripts 的前提）",
       (STACK / "src" / "agent_stack" / "ops" / "docscheck.py").is_file()
       and (STACK / "src" / "agent_stack" / "ops" / "hygiene.py").is_file())
 
+# ── 4b. gitignored 本机配置的文档引用不误报（干净 checkout 必过）──
+with tempfile.TemporaryDirectory() as td:
+    ws = Path(td)
+    (ws / "config").mkdir()
+    (ws / "config" / "agents.example.json").write_text("{}\n", encoding="utf-8")
+    (ws / "docs").mkdir()
+    (ws / "docs" / "setup.md").write_text(
+        "复制 `config/agents.example.json` 为 `config/agents.json`；"
+        "另见 `config/ghost.json`\n",
+        encoding="utf-8")
+    found = docscheck.stale_doc_paths(20, stack=ws)
+    titles = [r["title"] for r in found]
+    check("有 example 模板的本机配置不算失效引用",
+          not any("config/agents.json" in t for t in titles), str(titles))
+    check("无 example 模板的 config 引用仍被点名",
+          any("config/ghost.json" in t for t in titles), str(titles))
+
 # ── 5. 测试目录豁免零引用提名（runner 按约定发现它们）────────
 with tempfile.TemporaryDirectory() as td:
     ws = Path(td)

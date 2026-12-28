@@ -39,6 +39,19 @@ def check(name: str, cond, detail: str = "") -> bool:
 
 ON = {FB.FALLBACK_ENV: "1", FB.ACK_ENV: FB.ACK_PHRASE}
 
+# 命令字符串要过当前平台 shell：Windows cmd 不认单引号，且解释器名是 python。
+_PY = "python" if os.name == "nt" else "python3"
+
+
+def _pycmd(code: str) -> str:
+    return f'{_PY} -c "{code}"'
+
+
+def _refused(out: str) -> bool:
+    """无 opt-in 的拒绝：沙箱不可用 fail-closed 或 Windows 安全策略拒绝都算。"""
+    return (out.startswith("ERROR") and "42" not in out
+            and ("命令未执行" in out or "安全策略拒绝" in out))
+
 # --- 1. 双键闸 ---
 check("双键齐才启用", FB.enabled(ON))
 check("只有开关不启用", not FB.enabled({FB.FALLBACK_ENV: "1"}))
@@ -98,39 +111,37 @@ with tempfile.TemporaryDirectory() as tmp:
         for k in saved_env:
             os.environ.pop(k, None)
         out = agent._tool(req, "run_command",
-                          {"command": "python3 -c 'print(6*7)'"})
+                          {"command": _pycmd("print(6*7)")})
         check("无 opt-in：沙箱不可用 fail-closed 拒绝不执行（负向）",
-              out.startswith("ERROR") and "42" not in out
-              and "命令未执行" in out, out)
+              _refused(out), out)
         os.environ[FB.FALLBACK_ENV] = "1"
         os.environ[FB.ACK_ENV] = FB.ACK_PHRASE
         out = agent._tool(req, "run_command",
-                          {"command": "python3 -c 'print(6*7)'"})
+                          {"command": _pycmd("print(6*7)")})
         check("只有 AST 双键：不单独构成裸跑授权，仍拒绝（负向）",
-              out.startswith("ERROR") and "42" not in out
-              and "命令未执行" in out, out)
+              _refused(out), out)
         for k in (FB.FALLBACK_ENV, FB.ACK_ENV):
             os.environ.pop(k, None)
         os.environ[ALLOW_UNSANDBOXED_ENV] = "1"
         out = agent._tool(req, "run_command",
-                          {"command": "python3 -c 'print(6*7)'"})
+                          {"command": _pycmd("print(6*7)")})
         check("运维 opt-in + AST 关：降级裸跑原路径"
               "（未隔离标注、无 AST 字样）",
               "42" in out and "未隔离" in out and "AST" not in out, out)
         os.environ[FB.FALLBACK_ENV] = "1"
         os.environ[FB.ACK_ENV] = FB.ACK_PHRASE
         out = agent._tool(req, "run_command",
-                          {"command": "python3 -c 'print(6*7)'"})
+                          {"command": _pycmd("print(6*7)")})
         check("运维 opt-in + AST 双键开：走 AST 降级层且明说非真沙箱",
               "42" in out and "AST 白名单降级" in out and "非真沙箱" in out,
               out)
         out = agent._tool(req, "run_command",
-                          {"command": "python3 -c 'import os'"})
+                          {"command": _pycmd("import os")})
         check("运维 opt-in + AST 双键开：越界片段被白名单拒绝",
               "拒绝" in out, out)
         SPOLICY.mode = lambda: "required"
         out = agent._tool(req, "run_command",
-                          {"command": "python3 -c 'print(6*7)'"})
+                          {"command": _pycmd("print(6*7)")})
         check("required 永不降级、明确拒绝不执行",
               out.startswith("ERROR") and "42" not in out, out)
     finally:

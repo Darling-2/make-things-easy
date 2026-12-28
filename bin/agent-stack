@@ -19,17 +19,28 @@ DASH_PORT=9119
 # `python3 ...` 调用都落到它上面（不导出给子进程，帮助文本保持原样）。
 _agent_stack_pick_python() {
   local c
-  for c in "${AGENT_STACK_PYTHON:-}" python3.12 python3.11 python3.10 python3; do
+  # 末尾 `python` 是 Windows Git Bash 兜底：官方安装器只有 python.exe /
+  # py.exe，没有 python3 这个名字，缺了它所有 heredoc 子命令都会失败。
+  # `$HOME/miniconda3/bin/python` 覆盖 macOS 从 Finder/LaunchAgent 启动、
+  # PATH 里只有系统 python3(3.9) 的场景（本机约定 conda 装在 ~/miniconda3）。
+  for c in "${AGENT_STACK_PYTHON:-}" python3.14 python3.13 python3.12 python3.11 \
+           python3.10 "$HOME/miniconda3/bin/python" "$HOME/miniconda3/bin/python3" \
+           python3 python; do
     [ -n "$c" ] || continue
     command -v "$c" >/dev/null 2>&1 || continue
     if "$c" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
       printf '%s\n' "$c"; return 0
     fi
   done
-  command -v python3 2>/dev/null || printf '%s\n' python3
+  return 1
 }
-AGENT_STACK_PY="$(_agent_stack_pick_python)"
-if [ -n "$AGENT_STACK_PY" ] && [ "$AGENT_STACK_PY" != "python3" ]; then
+AGENT_STACK_PY="$(_agent_stack_pick_python || true)"
+if [ -z "$AGENT_STACK_PY" ]; then
+  printf '%s\n' "agent-stack: 需要 Python ≥3.10（解释器含 $(command -v python3 2>/dev/null || echo python3)，" >&2
+  printf '%s\n' "  可用 AGENT_STACK_PYTHON=/path/to/python 指定，或在 PATH 中启用 conda 的 Python）。" >&2
+  exit 127
+fi
+if [ "$AGENT_STACK_PY" != "python3" ]; then
   python3() { "$AGENT_STACK_PY" "$@"; }
 fi
 
@@ -83,6 +94,29 @@ PY
 # 自检说假话比没有自检更糟，它训练人去忽略红叉。现在分不清就说"查不到"。
 svc_state() {
   local u="$1" s=""
+  # macOS 没有 systemd：按 launchd 模板（launchd/README.md）的标签映射
+  # 查 gui/<uid> 域；没装的标签返回 inactive，查不了的单元仍返回 unknown。
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ] \
+     && ! command -v systemctl >/dev/null 2>&1; then
+    local lbl=""
+    case "$u" in
+      agent-flow|agent-flow.service|agent-conductor|agent-conductor.service)
+        lbl="com.agent-stack.flow" ;;
+      agent-dashboard|agent-dashboard.service)
+        lbl="com.agent-stack.dashboard" ;;
+      *) printf 'unknown\n'; return 0 ;;
+    esac
+    if launchctl print "gui/$(id -u)/$lbl" >/dev/null 2>&1; then
+      if launchctl print "gui/$(id -u)/$lbl" 2>/dev/null | grep -q "state = running"; then
+        printf 'active\n'
+      else
+        printf 'inactive\n'
+      fi
+    else
+      printf 'inactive\n'
+    fi
+    return 0
+  fi
   [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"
   [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] ||
     export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
@@ -335,7 +369,12 @@ PYNH
 
   hdr "模型链路"
   python3 - <<'PY' 2>/dev/null
-import yaml, pathlib
+import pathlib
+try:
+    import yaml
+except ImportError:
+    print("  ! 未装 pyyaml：跳过模型链路检查（用项目 conda 环境的 python 运行 doctor）")
+    raise SystemExit(0)
 p = pathlib.Path.home() / ".hermes" / "config.yaml"
 c = yaml.safe_load(p.read_text()) or {}
 m = c.get("model") or {}
@@ -395,7 +434,12 @@ PY
 
   hdr "免费后端"
   python3 - <<'PY' 2>/dev/null
-import yaml, pathlib
+import pathlib
+try:
+    import yaml
+except ImportError:
+    print("  ! 未装 pyyaml：跳过免费后端检查（用项目 conda 环境的 python 运行 doctor）")
+    raise SystemExit(0)
 for name, p in [("主profile", pathlib.Path.home()/".hermes"/"config.yaml"),
                 ("worker",   pathlib.Path.home()/".hermes"/"profiles"/"worker"/"config.yaml")]:
     if not p.exists(): continue
@@ -844,9 +888,14 @@ PYEOF
   # 3h2. token 护栏（2026-10-30 加）——这三个开关是实测出来的三个黑洞，
   #      任何一个被改回去都会让系统在几天内烧掉几千万 token。
   python3 - "$STACK/scripts/agent-bridge.py" <<'PYEOF'
-import sys, pathlib, yaml
+import sys, pathlib
 bridge = pathlib.Path(sys.argv[1])
 _hp = pathlib.Path.home()/".hermes"/"config.yaml"
+try:
+    import yaml
+except ImportError:
+    print("  \033[33m!\033[0m 未装 pyyaml：跳过 token 护栏检查（用项目 conda 环境的 python 运行 doctor）")
+    raise SystemExit(0)
 cfg = (yaml.safe_load(_hp.read_text()) or {}) if _hp.exists() else {}
 bad = []
 
@@ -881,6 +930,8 @@ PYEOF
   if [ -f "$STACK/scripts/recover.py" ]; then
     if [ "$(svc_state agent-supervisor.service)" = "active" ]; then
       ok "独立恢复路径在跑（agent-supervisor 事件驱动 → recover.py）"
+    elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+      warn "macOS 无 agent-supervisor（它绑 systemd --user）：进程崩溃由 launchd KeepAlive 兜底，心跳看门狗缺位"
     else
       warn "agent-supervisor 未运行：主执行器卡死/配置改坏时没人兜底"
     fi
@@ -902,21 +953,38 @@ PYEOF
   #      写死之后切到 v3 的第二天这一行就永远红了，而"永远红的一行"教会人的
   #      是忽略 doctor 的输出——和上面那些退役 timer 造成的后果一模一样。
   local down="" unseen="" st _want="$(loop_unit)"
-  for u in hermes-gateway hermes-dashboard agent-dashboard \
-           agent-bridge.path "$_want" agent-supervisor.service; do
-    st="$(svc_state "$u")"
-    [ "$st" = "active" ] || down="$down $u"
-    [ "$st" = "unknown" ] && unseen="$unseen $u"
-  done
-  if [ -n "$unseen" ]; then
-    # 连状态都取不到，就没有资格说人家没跑
-    bad "查不到这些常驻单元的状态（user 总线不可达？）：$unseen"; fail=1
-  elif [ -z "$down" ]; then
-    ok "6 个常驻单元全部 active"
-  elif halted; then
-    warn "急停中，按设计停着：$down"
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && ! command -v systemctl >/dev/null 2>&1; then
+    # macOS 没有 systemd / Hermes 的 user 总线单元：只查 launchd 模板
+    # （launchd/com.agent-stack.*.plist.template）覆盖的两个常驻进程，
+    # 不把"user 总线不可达"这种误导性红叉印给 macOS 用户。
+    for u in agent-dashboard "$_want"; do
+      st="$(svc_state "$u")"
+      [ "$st" = "active" ] || down="$down $u"
+    done
+    if halted; then
+      warn "急停中，按设计停着：$down"
+    elif [ -z "$down" ]; then
+      ok "macOS launchd 常驻运行中（agent-dashboard + ${_want}）"
+    else
+      warn "macOS 常驻未安装/未运行：${down}（装法见 launchd/README.md；hermes-gateway/agent-bridge/agent-supervisor 仅 Linux）"
+    fi
   else
-    bad "未运行：$down"; fail=1
+    for u in hermes-gateway hermes-dashboard agent-dashboard \
+             agent-bridge.path "$_want" agent-supervisor.service; do
+      st="$(svc_state "$u")"
+      [ "$st" = "active" ] || down="$down $u"
+      [ "$st" = "unknown" ] && unseen="$unseen $u"
+    done
+    if [ -n "$unseen" ]; then
+      # 连状态都取不到，就没有资格说人家没跑
+      bad "查不到这些常驻单元的状态（user 总线不可达？）：$unseen"; fail=1
+    elif [ -z "$down" ]; then
+      ok "6 个常驻单元全部 active"
+    elif halted; then
+      warn "急停中，按设计停着：$down"
+    else
+      bad "未运行：$down"; fail=1
+    fi
   fi
 
   # 3a2. 到期维护真的有人做吗
@@ -1216,7 +1284,12 @@ PYEOF
 
   # 4. 付费后端是否被钉死
   python3 - <<'PY' || fail=1
-import sys, yaml, pathlib
+import sys, pathlib
+try:
+    import yaml
+except ImportError:
+    print("  \033[33m!\033[0m 未装 pyyaml：跳过付费后端检查（用项目 conda 环境的 python 运行 doctor）")
+    raise SystemExit(0)
 p = pathlib.Path.home()/".hermes"/"config.yaml"
 if not p.is_file():
     print("  \033[33m!\033[0m 未找到 ~/.hermes/config.yaml（本机未安装 Hermes 运行时），跳过付费后端检查")
@@ -1259,7 +1332,11 @@ from pathlib import Path
 from agent_stack import config as CFG
 cfg = json.loads((CFG.CONFIG / "hermes-profiles.json").read_text(encoding="utf-8"))
 prof = cfg.get("execution_profile") or "worker"
-import yaml
+try:
+    import yaml
+except ImportError:
+    print("NOPYYAML")
+    raise SystemExit(0)
 d = yaml.safe_load((Path.home() / ".hermes" / "profiles" / prof / "config.yaml").read_text(encoding="utf-8")) or {}
 mcp = sorted((d.get("mcp_servers") or {}).keys())
 want = cfg.get("required_profile_settings", {}).get("mcp_servers", [])
@@ -1277,7 +1354,9 @@ def _find(d, key):
 sub = _find(d, "subagent_auto_approve")
 print(f"{prof}|{miss}|{sub}")
 ' 2>/dev/null)"
-  if [ -n "$_pc" ]; then
+  if [ "$_pc" = "NOPYYAML" ]; then
+    warn "未装 pyyaml：无法检查 hermes 适配契约（用项目 conda 环境的 python 运行 doctor）"
+  elif [ -n "$_pc" ]; then
     _pp="${_pc%%|*}"; _rest="${_pc#*|}"; _pmiss="${_rest%%|*}"; _psub="${_rest##*|}"
     if [ "$_pmiss" = "[]" ] && [ "$_psub" = "True" ]; then
       ok "hermes 适配契约：$_pp profile（MCP=filesystem+git，子agent 自动批准）"
@@ -1310,15 +1389,15 @@ cmd_tiers() {
 
 # ─────────────────────────── tasks ───────────────────────────
 cmd_tasks() {
-  hdr "任务账本"
-  # 读 ~/topics/*/ledger.json，不是 hermes kanban。
-  # 系统在 2026-10-30 之后把任务状态放进了 topic 账本，kanban 那条路
-  # 早就不写了——原来这里转发 `hermes kanban list`，输出永远是
-  # "(no matching tasks)" 加两句英文提示，等于告诉用户"你没有任务"。
+  hdr "任务与 Unit"
+  # 同时读 legacy ~/topics/*/ledger.json 与 Quad topic（meta.json +
+  # nodes/*/unit.json）：Quad 没有 ledger.json，旧读法把真实完成/失败的
+  # Quad topic 全过滤掉，只剩空账本提示。
   python3 - "$HOME/topics" <<'PY'
 import json
 import pathlib
 import sys
+from datetime import datetime
 
 root = pathlib.Path(sys.argv[1])
 if not root.is_dir():
@@ -1327,6 +1406,57 @@ if not root.is_dir():
 
 rows = []
 for d in sorted(root.iterdir()):
+    if not d.is_dir():
+        continue
+    meta_path = d / "meta.json"
+    meta = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+    if str(meta.get("engine_version") or "") == "quad_step_v1":
+        units = []
+        for p in sorted((d / "nodes").glob("*/unit.json")):
+            try:
+                u = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(u, dict):
+                units.append(u)
+        active = [u for u in units
+                  if str(u.get("control_state") or "") != "retired"
+                  and not str(u.get("superseded_by") or "")]
+        done = sum(1 for u in active
+                   if str(u.get("phase") or "") == "COMPLETED")
+        fail = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
+        pend = max(0, len(active) - done - fail)
+        root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
+        root_unit = next((u for u in units
+                          if str(u.get("unit_id") or "") == root_id), None)
+        phase = str(meta.get("phase") or "?")
+        outcome = str(meta.get("terminal_outcome") or "")
+        root_phase = str((root_unit or {}).get("phase") or "")
+        paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
+                  or bool(meta.get("paused_by")))
+        if paused:
+            state = "paused"
+        elif phase in ("closed", "failed"):
+            state = f"{phase}/{outcome or root_phase or '?'}"
+        else:
+            state = f"{phase}/{root_phase or '?'}"
+        mtimes = []
+        for p in [meta_path, *((d / "nodes").glob("*/unit.json")),
+                  *((d / "nodes").glob("*/events.jsonl"))]:
+            try:
+                mtimes.append(p.stat().st_mtime)
+            except OSError:
+                pass
+        last = (datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d %H:%M")
+                if mtimes else "—")
+        rows.append(f"  {d.name:<22} Quad {state:<22} Unit 共 {len(active)}"
+                    f" / 完成 {done} / 进行中 {pend} / 失败 {fail}   最近 {last}")
+        continue
     led = d / "ledger.json"
     if not led.is_file():
         continue
@@ -1340,18 +1470,20 @@ for d in sorted(root.iterdir()):
     done = sum(1 for s in states if s == "succeeded")
     fail = sum(1 for s in states if s.startswith("failed"))
     last = max([str(v.get("updated_at") or "") for v in tasks.values()] or [""])
-    rows.append((d.name, pend, run, done, fail, last[:16] or "—"))
+    rows.append(f"  {d.name:<22} 待办 {pend} / 进行中 {run} / 已完成 {done}"
+                f" / 失败 {fail}   最近 {last[:16] or '—'}")
 
 if not rows:
-    print("  （还没有任何账本）")
+    print("  （还没有任何 topic 账本）")
     raise SystemExit(0)
 
-for name, pend, run, done, fail, last in rows:
-    print(f"  {name:<12} 待办 {pend} / 进行中 {run} / 已完成 {done} / 失败 {fail}   最近 {last}")
+for row in rows:
+    print(row)
 PY
   echo
   echo "  某个项目的详情: agent-stack topic status <topic>"
-  echo "  自主推进器:     agent-stack loop status（司机是谁由 systemd enable 状态决定）"
+  echo "  Quad 交付结果:  agent-stack result <topic>"
+  echo "  自主推进器:     agent-stack loop status（司机是谁由 systemd/launchd 状态决定）"
 }
 
 # ─────────────────────────── keys ───────────────────────────
@@ -1611,7 +1743,8 @@ cmd_help() {
 agent-stack — 多智能体系统
 
   不知道从哪开始？
-    agent-stack setup      首次上手：5 秒体检，只给一条下一步（推荐第一步）
+    agent-stack demo       30 秒零密钥跑通真实控制面（推荐第一步）
+    agent-stack setup      首次上手：5 秒体检，只给一条下一步
     agent-stack            拉起服务 + 显示全栈状态（最常用，只读）
     agent-stack doctor     自检；有红项先跑这个（--quick 等价 setup）
 
@@ -1635,8 +1768,9 @@ agent-stack — 多智能体系统
     inbox <agent>          看某个 agent 的收件箱
     room say "..."         群聊；@名字 会让它动手
 
-  评测 · 不花真额度（fake 只验 harness 形状）
-    bench [--manifest f]   同预算基准：Quad vs 单 agent（默认 eval/quad-bench-pilot.json）
+  30 秒演示与评测 · 不花真额度（fake 只验 harness 形状）
+    demo [--json|--keep DIR]  零密钥跑通真实控制面：C1→verify→F1→交付（推荐第一步）
+    bench [--manifest f]      同预算基准：Quad vs 单 agent（默认 eval/quad-bench-pilot.json）
                            真跑加 --mode command --adapter-cmd '<你的 agent 命令>'
 
   诊断与修复
@@ -2007,6 +2141,9 @@ case "${1:-enter}" in
   agents)   cmd_agents ;;
   mcp)      shift; python3 "$STACK/scripts/mcp-tools.py" "$@" ;;
   config)   shift; python3 -m agent_stack.apps.config_cli "$@" ;;
+  demo)
+    shift
+    python3 "$STACK/scripts/demo.py" "$@" ;;
   bench)
     shift
     if [ $# -eq 0 ]; then

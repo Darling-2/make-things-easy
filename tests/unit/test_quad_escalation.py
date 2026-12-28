@@ -442,7 +442,8 @@ class QuadEscalationTests(unittest.TestCase):
         def checker(material, **kwargs):
             if rejecting["value"] and kwargs.get("gate") == "plan":
                 return {"verdict": "reject", "reasons": ["blocked"]}
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = QR.QuadContext(self.store, self.name, "root", llm, session, checker,
                              max_check_rounds=2, max_units=10, max_depth=2)
@@ -627,7 +628,8 @@ class QuadEscalationTests(unittest.TestCase):
 
         def checker(material, **kwargs):
             seen.update(kwargs)
-            return {"verdict": "pass", "reasons": []}
+            return {"verdict": "pass", "reasons": [],
+             "confidence": 0.9, "evidence_coverage": 0.9}
 
         ctx = self.context()
         ctx.root_id = "root"

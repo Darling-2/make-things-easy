@@ -102,16 +102,13 @@ def build_envelope(row: dict, *, seq: int | None = None,
     return env
 
 
-def _next_seq(path: Path) -> int:
-    """sidecar 下一条的 seq：读最后一条有效行的 seq + 1；读不出则按行数 + 1。
+def _next_seq_text(data: str) -> int:
+    """从 sidecar 现有全文推下一条 seq：读最后一条有效行的 seq + 1；
+    读不出则按行数 + 1。
 
     只追加，所以"最后一条"就是当前最大 seq（除非文件被外部截断/写坏，
     这时退回数行数，保证不倒退也不重复成 0）。
     """
-    try:
-        data = path.read_text(encoding="utf-8")
-    except OSError:
-        return 1
     lines = [ln for ln in data.splitlines() if ln.strip()]
     if not lines:
         return 1
@@ -125,6 +122,14 @@ def _next_seq(path: Path) -> int:
     return next_seq
 
 
+def _next_seq(path: Path) -> int:
+    try:
+        data = path.read_text(encoding="utf-8")
+    except OSError:
+        return 1
+    return _next_seq_text(data)
+
+
 def dual_write(events_path, legacy_row: dict, *, topic=None,
                unit=None) -> dict:
     """在 legacy 写入成功之后，把同一条事件以统一信封追加到 sidecar。
@@ -132,13 +137,19 @@ def dual_write(events_path, legacy_row: dict, *, topic=None,
     返回写出的信封。**这里不吞异常**：IO 错误抛给调用方（store 的
     append_event 用 try/except 兜住并 stderr 留痕），这样双写失败可以在
     调用方统一决定"不影响 legacy 写入"。
+
+    必须用**同一个** `a+` 句柄回读已有内容再算 seq：Windows 的 msvcrt
+    字节区间锁是强制的，持锁期间另开句柄读第 0 字节会被 PermissionError
+    拒绝（旧写法 `_next_seq(env_path)` 把它当空文件，Windows 上每条 seq
+    都变 1）；POSIX flock 是建议锁，掩盖了这个差异。
     """
     env_path = envelope_path(events_path)
     env_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(env_path, "a", encoding="utf-8") as f:
+    with open(env_path, "a+", encoding="utf-8") as f:
         FILELOCK.lock(f)
         try:
-            seq = _next_seq(env_path)
+            f.seek(0)
+            seq = _next_seq_text(f.read())
             env = build_envelope(legacy_row, seq=seq, topic=topic, unit=unit)
             f.write(json.dumps(env, ensure_ascii=False) + "\n")
             f.flush()

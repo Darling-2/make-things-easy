@@ -15,9 +15,47 @@
 
 [![Agent Stack banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
-[设计](#设计哲学) · [如何工作](#如何工作) · [核心机制](#核心机制) · [快速开始](#快速开始) · [安全](#安全边界) · [边界](#诚实边界) · [文档](#文档)
+[30 秒演示](#30-秒零密钥演示) · [为什么是它](#为什么是-agent-stack) · [如何工作](#如何工作) · [快速开始](#快速开始) · [安全](#安全边界) · [边界](#诚实边界) · [文档](#文档)
 
 </div>
+
+## 30 秒零密钥演示
+
+**不需要 API key、不需要联网、不需要任何第三方运行依赖。** 用确定性剧本驱动真实的 Quad 控制面跑完一条完整交付链，验证命令由控制面真实执行：
+
+```bash
+git clone https://github.com/Darling-2/make-things-easy.git
+cd make-things-easy
+python3 scripts/demo.py        # 或 ./bin/agent-stack demo
+```
+
+```
+Unit 状态链  : MICRO_PLANNING → EXECUTING → AGGREGATING → MACRO_PLANNING
+verify 命令  : python3 -m unittest -q test_greeting.py
+  ✓ rc=0  Ran 3 tests in 0.000s  OK
+final_verify : True · scorecard: 100/100
+结果    : closed / COMPLETED · 5 步 · ~1.4s · 0 API keys · 0 network
+产物    : README.md, greeting.py, test_greeting.py
+```
+
+[![Agent Stack 30 秒零密钥演示](docs/assets/demo.svg)](docs/assets/demo.svg)
+
+演示中的 planner / agent / checker 是确定性剧本（`mode=fake`）；状态机、闸门、verify 执行、任务书、评分卡与交付收口全部是**生产代码**。它证明控制面真的在运转，不代表真实模型的产出质量。真实任务见[快速开始](#快速开始)。
+
+## 为什么是 Agent Stack
+
+多数 agent 框架要么是聊天循环，要么是模型自己宣布完成的固定 DAG。Agent Stack 翻转了权威归属：**模型产出工作和判断，程序拥有状态、验证、提交与交付权。**
+
+| | Agent Stack | 常见 agent 框架 | 编码 agent（CLI/IDE） |
+|---|---|---|---|
+| 工作单元 | 类型化 **Unit 合同**（目标/交付物/验收/写集/预算份额） | 消息 / 提示词 / 图节点 | 会话 / 轮次 |
+| 谁判「完成」 | 确定性 `verify_commands` + 独立检查闸门（C1/C2/E1/C3/C4/F1） | 模型自报或人工 | 模型自报 |
+| 分解方式 | 自适应：默认 solo，收益超过协调成本才拆 | 固定角色或静态图 | 隐式 / 手动 |
+| 执行边界 | 项目级工作区、验绿才合入、Linux bwrap 沙箱 | 各异，常直连宿主 | 直接宿主 |
+| 可审计性 | 任务书、转录、attempt 账本、评分卡、`RESULT.md` | 通常只有日志 | 会话历史 |
+| 运行依赖 | **仅 Python 标准库**，4GB 树莓派可跑 | 通常多依赖 | 原生二进制 + 云服务 |
+
+如果你要的是开箱 SaaS 或聊天式代码助手，它不是。如果你要的是一套自托管、可检查、能挑战长任务且**拒绝把失败伪装成成功**的运行时，请继续。
 
 ## 这是什么
 
@@ -95,9 +133,8 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 **要求：** Python ≥ 3.10，运行时仅标准库。安装器配置校验另需 PyYAML（`python3 -m pip install pyyaml`，跑 `install.sh` 或安装器测试时）。
 
 ```bash
-git clone https://github.com/Darling-2/make-things-easy.git
-cd make-things-easy
-./bin/agent-stack setup               # 第一步：5 秒体检，只给一条下一步（只读）
+./bin/agent-stack demo                # 30 秒零密钥跑通真实控制面（推荐第一步）
+./bin/agent-stack setup               # 5 秒体检，只给一条下一步（只读）
 python3 scripts/bootstrap.py --check   # 能力矩阵：本机 agent/网关/配置，零写入
 python3 scripts/bootstrap.py           # 按探测生成配置（不覆盖已有文件）
 python3 scripts/flow.py setup   # 等价 agent-stack setup；--init 跑最小配置向导
@@ -159,7 +196,7 @@ chmod 600 config/private/secrets.env
 | 平台 | 能力 |
 |---|---|
 | **Linux** | 全能力：bwrap 沙箱（fail-closed）、systemd user units、`install.sh`、worktree/提交闸门。 |
-| **macOS / Windows** | 控制面、Quad 编排、数据层、外部驱动。bwrap 为 Linux 专属，`sandbox: "auto"` 显式降级并记录；只跑可信任务，严格隔离用 Linux `sandbox: "required"`。 |
+| **macOS / Windows** | 控制面、Quad 编排、数据层、外部驱动。bwrap 为 Linux 专属，`sandbox: "auto"` 显式降级并记录；只跑可信任务，严格隔离用 Linux `sandbox: "required"`。macOS 没有 systemd：推进器与看板用 `launchd/` 模板（见 `launchd/README.md`）；`agent-supervisor` 绑定 systemd，macOS 上缺位（进程崩溃重启由 launchd `KeepAlive` 承担）。 |
 
 ## 仓库地图
 
@@ -175,11 +212,14 @@ chmod 600 config/private/secrets.env
 | `dashboard/`、`roles/`、`skills/`、`config/`、`systemd/` | Web 控制台、角色提示、技能、配置模板、服务单元 |
 | `tests/` | 脚本式离线测试，闸门带负向用例 |
 
-Legacy 说明：经典 pipeline 与 legacy unit 引擎已删除，Quad 是唯一交付引擎，`scripts/legacy-drain.py` 只观测遗留 legacy topic 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
+Legacy 说明：Quad 是唯一交付引擎，intake 路由拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录；但 legacy pipeline/unit 模块仍留在树内（被测试与少量控制台/自治路径引用），尚未归档删除，不属于活跃引擎链路。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
+
+<details>
+<summary>发布记录与稳定化日志（v6.65–v6.85）——点击展开</summary>
 
 ## 2026-12-28 全量验证、修复与整理
 
-新增面向能力型 CLI agent 的文件任务包（`flow/prompt_pack.py`，能力不支持时回退内联）；验收命令归一化只在 shell 命令位改写 `python`/`pytest`，不再破坏引号与 heredoc 内的脚本字面量；所有闸门收到当前 Unit 目标与子 Unit 授权边界，避免把只负责子项目的子 Unit 拿根任务书误判；修复 macOS CLI（`hostname -I` 回退、自包含 `keys`、可用的 `flow phases`）。真实 Topic 验收通过：`e2e-example`（10/10 判据）与 `e2e-example`（C4 拆出 3 个子 Unit + 根整合，21/21 判据、scorecard 100、F1 pass）。公开树清理内部工作分析、v7 设计草稿与过时删除计划（跟踪文件 892 个），重写运行手册并同步全部文档。最终本地 macOS 回归：**324 通过 / 0 失败 / 31 跳过**；lint、docscheck、privacy-scan（Git 跟踪口径 0 命中）、arch-map、entrypoint-check 与 test-architecture 全绿。详见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+新增面向能力型 CLI agent 的文件任务包（`flow/prompt_pack.py`，能力不支持时回退内联）；验收命令归一化只在 shell 命令位改写 `python`/`pytest`，不再破坏引号与 heredoc 内的脚本字面量；所有闸门收到当前 Unit 目标与子 Unit 授权边界，避免把只负责子项目的子 Unit 拿根任务书误判；修复 macOS CLI（`hostname -I` 回退、自包含 `keys`、可用的 `flow phases`）。真实 Topic 验收通过：`e2e-example`（10/10 判据）与 `e2e-example`（C4 拆出 3 个子 Unit + 根整合，21/21 verify 判据、scorecard 100、F1 pass——该轮生成式 holdout 降级未执行，现在会在评分卡与结果卡中明确披露）。公开树清理内部工作分析、v7 设计草稿与过时删除计划（跟踪文件 892 个），重写运行手册并同步全部文档。最终本地 macOS 回归：**324 通过 / 0 失败 / 31 跳过**；lint、docscheck、privacy-scan（Git 跟踪口径 0 命中）、arch-map、entrypoint-check 与 test-architecture 全绿。详见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## v6.81–v6.85 做了什么
 
@@ -193,13 +233,29 @@ overlay 会话与 ApiAgent 严格默认拒绝沙箱、控制台收敛到单一�
 
 自适应动态委派与类型化 handoff；全项目硬化（沙箱环境/`.git`、frozen fail-closed、gateway 校验、类型化端口、checker 置信、attempt 账本、bench 骨架、CI 隔离）；子树预算配额与规划证据包；合并复验与共享回滚；attempt 策略阶梯、capture/dashboard 硬化、bench command adapter；outbox/终态守卫、legacy-drain 观测、入口清单、模型 provenance；三平台 CI 修复；规划调查回路、调度价值+老化、预算降级动作；沙箱网络策略与端口指纹失效；转录脱敏与校准消费者；连续补位调度。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/UNIT_TREE_REDESIGN_ZH.md](docs/UNIT_TREE_REDESIGN_ZH.md)。
 
+</details>
+
 ## 诚实边界
 
 - 尚无同预算单 agent 对照实测：机制设计有原理依据，优越性**尚未**被测量。先用真实 adapter 跑 bench pilot，再谈收益。
 - 规划调查是控制面摘录回读，不是自由工具会话；委派/调度/预算评分是待校准启发式。
 - 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与 scripts/ 旧 overlay 会话隔离仍较弱。
-- Legacy 引擎与经典 pipeline 已删除；平面拆分、CLI 整合、生成数据移出仓库仍是路线图项，未完成。
+- Legacy 引擎/经典 pipeline 已退出路由（Quad 是唯一引擎），但遗留模块仍在树内待归档删除；平面拆分、CLI 整合、生成数据移出仓库仍是路线图项，未完成。
 - 这是自托管源码发布，不是开箱产品；边界以审计与路线图为准：[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md)、[docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。
+
+## 参与共建
+
+欢迎贡献，尤其是**英文文档**（当前深度文档以中文为主）、真实模型基准试点、跨平台 CI 修复，以及按 `scripts/hygiene.py --summary` 的清单拆分巨型模块。
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — 开发环境、门禁与冻结区规则
+- [GOVERNANCE.md](GOVERNANCE.md) — 维护者角色与决策流程
+- [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) — 健康度评分、风险与优先级
+- [.github/CODEOWNERS](.github/CODEOWNERS) — 评审归属
+- [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) — 8 个基于真实扫描数据的可认领任务
+- [docs/GETTING_STARTED_EN.md](docs/GETTING_STARTED_EN.md) — 英文 10 分钟上手指南
+- 提 bug 时请先跑 `python3 scripts/demo.py` 并附上输出。
+
+如果这个项目帮到了你或让你学到东西，欢迎 **Star** —— 这对单人维护的开源项目非常重要。
 
 ## 文档
 

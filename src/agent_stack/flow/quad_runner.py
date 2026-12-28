@@ -61,6 +61,11 @@ from agent_stack.flow.quad_human_text import (  # noqa: F401  再导出：既有
     _HUMAN_TEXT_CHARS, _governance_text, _human_key_scope,
     _human_scopes_for_surface, _human_text,
 )
+from agent_stack.flow.quad_plan_views import (  # noqa: F401  再导出：既有引用面不变（拆分 3）
+    _brief_text, _ensure_brief, _evidence_entries, _macro_material,
+    _node_dir, _planner_brief_block, _planner_evidence_text, _read_json,
+    _workspace_listing, _write_json, _write_text,
+)
 
 
 def _convergence_state(ctx: QuadContext, env: dict) -> dict:
@@ -300,22 +305,6 @@ def default_context(topic: str, *, topics: TopicStore | None = None) -> QuadCont
         session_timeout_s=max(1, int(ul.get("session_timeout_s") or 900)),
         infra_pause_streak=max(1, int(ul.get("infra_pause_streak") or 3)),
     )
-
-
-def _node_dir(ctx: QuadContext, uid: str) -> Path:
-    return ctx.topics.dir(ctx.topic) / "nodes" / uid
-
-
-def _read_json(path: Path, default=None):
-    return read_json(path, default, errors="replace")
-
-
-def _write_json(path: Path, d: dict) -> None:
-    atomic_json(path, d, indent=2, sort_keys=True, trailing_newline=True)
-
-
-def _write_text(path: Path, text: str) -> None:
-    atomic_text(path, text)
 
 
 def _decision_valid(decision) -> bool:
@@ -604,67 +593,6 @@ def _dependency_candidates(ctx: QuadContext, u: QuadUnit) -> list[dict]:
     return out[:40]
 
 
-def _ensure_brief(ctx: QuadContext) -> dict:
-    """读 Topic 级任务书；缺失时确定性补建（幂等，不调模型）。"""
-    from agent_stack.flow import task_brief as TB
-    try:
-        brief = TB.load_brief(ctx.topics, ctx.topic)
-        if not brief:
-            brief = TB.ensure_brief(ctx.topics, ctx.topic)
-        return brief if isinstance(brief, dict) else {}
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（任务书补建失败不阻断推进，C1/F1 仍按目标原文走并留痕）
-        ctx.store.append_event(ctx.root_id, {
-            "event": "topic.brief.error",
-            "why": f"{type(exc).__name__}: {exc}"[:200]})
-        return {}
-
-
-def _brief_text(ctx: QuadContext, limit: int = 1600) -> str:
-    brief = _ensure_brief(ctx)
-    if not brief:
-        return ""
-    from agent_stack.contracts.brief import brief_prompt_text
-    return brief_prompt_text(brief, limit=limit)
-
-
-def _planner_brief_block(ctx: QuadContext, u: QuadUnit, limit: int = 1400) -> str:
-    """规划提示里的任务书块：保留交付物/约束/rubric，但不再重复整段 Unit 目标。"""
-    text = _brief_text(ctx, limit=limit)
-    goal = " ".join(str(u.goal or "").split())
-    if not text or not goal:
-        return text
-    lines = text.splitlines()
-    out = []
-    removed = False
-    for line in lines:
-        if line.startswith("任务书 objective："):
-            body = " ".join(line.split("：", 1)[1].split()) if "：" in line else ""
-            if not removed and (body.startswith(goal[:120]) or goal.startswith(body[:120])):
-                out.append("任务书 objective：（见上方「目标」，此处不重复）")
-                removed = True
-                continue
-        out.append(line)
-    return "\n".join(out)
-
-
-def _macro_material(decision: dict, brief_block: str, report_text: str,
-                    evidence_text: str) -> str:
-    """C4 检查材料：总长压在 gate_prompt 的 12K 截断线以内且结构完整。
-
-    decision / 任务书 / 报告各留预算；证据用紧凑 JSON 而非原始 20K 文本，
-    避免 ``material[:12000]`` 截在 JSON 中间。细节走 evidence= 参数（不截断）。
-    """
-    from agent_stack.flow import prompt_pack as PP
-    return (
-        _cap(json.dumps(decision, ensure_ascii=False, sort_keys=True), 4200)
-        + "\n\n## 任务书（交付合同，C4 必须核对决策是否对齐）\n"
-        + (brief_block or "（无）")
-        + "\n\n## Delivery Report\n" + _cap(report_text, 1800)
-        + "\n\n## Evidence\n"
-        + PP.compact_evidence_text(evidence_text, limit=3400, phase2_limit=800,
-                                   task_verify_limit=300, task_output_limit=300))
-
-
 def apply_pending_human(topics: TopicStore, topic: str, *, log=None) -> list[str]:
     """把人工介入队列（flow.intervention）送进 Quad 台账。
 
@@ -752,60 +680,6 @@ def _settle_human(ctx: QuadContext, scopes, *, clear: bool = False) -> list[str]
     except Exception as exc:  # noqa: BLE001 # noqa: swallow（回执失败只少一笔审计：闸门已过，不回滚不清槽）
         _ = exc
     return delivered
-
-
-def _workspace_listing(ctx: QuadContext, limit: int = 200) -> str:
-    """项目工作区里已有的一层文件。规划器没有工具，必须把“现状”作为事实给它。"""
-    from agent_stack.flow import workspace as WS
-    try:
-        ws = WS.topic_workspace(ctx.topic)
-        entries = [p for p in ws.iterdir() if p.name != ".git"]
-        entries.sort(key=lambda p: (p.is_dir(), p.name))
-    except OSError:
-        return ""
-    if not entries:
-        return ""
-    rows = [p.name[:80] + ("/" if p.is_dir() else "") for p in entries[:limit]]
-    if len(entries) > limit:
-        rows.append(f"…（共 {len(entries)} 项，只列前 {limit} 项）")
-    return "\n".join(rows)
-
-
-def _planner_evidence_text(ctx: QuadContext, u: QuadUnit) -> str:
-    from agent_stack.flow import workspace as WS
-    try:
-        units = ctx.store.list()
-        siblings = [x for x in units if x.parent_id == u.parent_id
-                    and x.unit_id != u.unit_id] if u.parent_id else []
-        failures = [x.failure_reason for x in units if x.failure_reason]
-        pack = PE.evidence_pack(WS.topic_workspace(ctx.topic), siblings, failures)
-        return PE.evidence_text(pack)
-    except Exception:  # noqa: BLE001  # noqa: swallow（证据包失败不阻断规划）
-        return ""
-
-
-def _evidence_entries(ctx: QuadContext, u: QuadUnit,
-                      grounded_evidence: dict | None = None) -> list:
-    """汇总本 Unit 可引用证据：调查回读账本 + explorer 聚合工件
-    + 接地耦合图。读失败降级为空，不阻断规划。"""
-    node = _node_dir(ctx, u.unit_id)
-    entries: list = []
-    try:
-        stored = _read_json(node / "evidence_ledger.json", {})
-        if isinstance(stored, dict):
-            entries += stored.get("entries") or []
-        agg = node / "phase3_aggregated"
-        evidence = _read_json(agg / "evidence.json", {})
-        report = agg / "report.md"
-        report_text = (report.read_text(encoding="utf-8", errors="replace")
-                       if report.exists() else "")
-        entries += EL.entries_from_aggregation(
-            evidence if isinstance(evidence, dict) else {}, report_text)
-        if grounded_evidence:
-            entries += EL.entries_from_grounded(grounded_evidence)
-    except Exception:  # noqa: swallow（证据账本读失败不阻断规划/拆分闸）
-        pass
-    return EL.dedupe(entries)
 
 
 def _planner_call(ctx: QuadContext, u: QuadUnit, prompt: str, **kw) -> dict:
@@ -1163,11 +1037,40 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         verdict = {**verdict, "verify_tier": tier_name,
                    "verify_tier_reasons":
                        list((verify_tier or {}).get("reasons") or [])[:6]}
+    # 纵深防线：即使某条 checker 通道没走 normalize，也不能让"自称 pass
+    # 却列出 blocker/major 缺陷（或未分级缺陷）"的裁决通过。与
+    # ops.checker.normalize / Verdict.passed 同口径，minor 仍允许 pass。
+    if passed:
+        _raw_issues = verdict.get("issues")
+        if not isinstance(_raw_issues, (list, tuple)):
+            _raw_issues = verdict.get("defects")
+        _hard_issues: list = []
+        for item in (_raw_issues if isinstance(_raw_issues, (list, tuple))
+                     else []):
+            if isinstance(item, dict):
+                _sev = str(item.get("severity") or "blocker").strip().lower()
+                if _sev != "minor":
+                    _hard_issues.append(item)
+            elif str(item or "").strip():
+                _hard_issues.append(item)
+        if _hard_issues:
+            passed = False
+            _old_reasons = verdict.get("reasons")
+            _old_reasons = (list(_old_reasons)
+                            if isinstance(_old_reasons, (list, tuple))
+                            else ([str(_old_reasons)] if _old_reasons else []))
+            verdict = {
+                **verdict, "verdict": "revise", "issues_downgrade": True,
+                "downgraded": f"pass 但列出 {len(_hard_issues)} 条 blocker/major 缺陷",
+                "reasons": _old_reasons + [
+                    f"checker 裁决自相矛盾：verdict=pass 但列出 {len(_hard_issues)} "
+                    "条 blocker/major/未分级缺陷，按 revise 处理"]}
     # 低置信度/低证据覆盖的 pass 不与高置信度同权：checker 自报
     # confidence 或 evidence_coverage 低于阈值时 pass 降为 rework。
     # 阈值 standard/full 为 0.5、单家族降级时为 0.75（见上方）。
-    # 无字段（缺席/None/非数值）的旧/假判定不惩罚——量不到 ≠ 低；
-    # 显式报 0.0 才是低。两项可同时触发，标注与 reasons 都保留。
+    # 未降级（多家族独立）时无字段（缺席/None/非数值）不惩罚——量不到 ≠ 低；
+    # 单家族降级时相反（fail-closed）：缺数值评分就无法核对 0.75 阈值，
+    # 不能默认放行，降为返工复核并标注 missing_scores_downgrade。
     if passed:
         def _reported(key: str) -> float | None:
             value = verdict.get(key)
@@ -1178,12 +1081,24 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
         _downgrades: dict[str, bool] = {}
         _extra_reasons: list[str] = []
         _conf = _reported("confidence")
+        _coverage = _reported("evidence_coverage")
+        if family_degraded:
+            missing = []
+            if _conf is None:
+                missing.append("confidence")
+            if evidence_threshold is not None and _coverage is None:
+                missing.append("evidence_coverage")
+            if missing:
+                _downgrades["missing_scores_downgrade"] = True
+                _extra_reasons.append(
+                    "单家族降级审查缺少数值评分（"
+                    + "、".join(missing)
+                    + "），无法核对 0.75 阈值，pass 降为返工复核")
         if _conf is not None and _conf < confidence_threshold:
             _downgrades["low_confidence_downgrade"] = True
             _extra_reasons.append(
                 f"checker 置信度过低（{_conf} < {confidence_threshold}），"
                 "pass 降为返工复核")
-        _coverage = _reported("evidence_coverage")
         if (evidence_threshold is not None and _coverage is not None
                 and _coverage < evidence_threshold):
             _downgrades["low_evidence_downgrade"] = True
@@ -1583,6 +1498,7 @@ def _generated_holdout_problems(commands) -> tuple[list[str], str]:
     等于按生成结果选判据，承诺的独立性就没了。
     """
     from agent_stack.flow import plan_check as PC
+    from agent_stack.flow import task_brief as TB
     if not isinstance(commands, list) or not commands:
         return [], "empty_commands"
     cleaned: list[str] = []
@@ -1590,6 +1506,10 @@ def _generated_holdout_problems(commands) -> tuple[list[str], str]:
         cmd = str(item or "").strip()
         if not cmd or cmd in cleaned:
             continue
+        # 长度上限与承诺清洗共用同一常量：超长命令显式降级，
+        # 绝不出现"生成 N 条→提交时静默丢光"的账本矛盾。
+        if len(cmd) > TB._MAX_HOLDOUT_CMD:
+            return [], "command_too_long"
         if _HOLDOUT_UNSAFE.search(cmd):
             return [], "unsafe_command"
         if (PC.toothless_verify(cmd) or PC.placeholder_verify(cmd)
@@ -1682,6 +1602,13 @@ def _review_generated_holdout(ctx: QuadContext, u: QuadUnit,
         return kept, "filtered", len(bad)
     return list(commands), "unavailable", 0
 
+
+from agent_stack.flow.holdout_arbitration import (  # noqa: F401  再导出：既有引用面不变（F1 拆分 3）
+    HOLDOUT_ARBITRATION_JSON, _degrade_holdout, _failed_holdout_indices,
+    _maybe_arbitrate_holdout,
+)
+
+
 def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
     """C1 规划时生成 holdout：无用户判据 + build 类才生成，一次承诺。
 
@@ -1734,37 +1661,50 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
     except (QuadPauseRequested, QuadBudgetExceeded):
         raise
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（生成失败显式降级，不阻断 C1）
-        return TB.mark_holdout_degraded(
-            ctx.topics, ctx.topic, f"generation_failed:{type(exc).__name__}")
+        return _degrade_holdout(
+            ctx, u, f"generation_failed:{type(exc).__name__}")
     commands = result.get("holdout_commands") if isinstance(result, dict) else None
     if isinstance(result, dict) and (result.get("verdict") == "error"
                                      or result.get("error")):
-        return TB.mark_holdout_degraded(ctx.topics, ctx.topic,
-                                        "generation_error_response")
+        return _degrade_holdout(ctx, u, "generation_error_response")
     cleaned, why = _generated_holdout_problems(commands)
     if why:
-        return TB.mark_holdout_degraded(ctx.topics, ctx.topic, why)
+        return _degrade_holdout(ctx, u, why)
     cleaned, review_status, review_rejected = _review_generated_holdout(
         ctx, u, cleaned, brief_text, excluded)
     if not cleaned:
-        return TB.mark_holdout_degraded(ctx.topics, ctx.topic,
-                                        "review_rejected_all")
+        return _degrade_holdout(ctx, u, "review_rejected_all")
     # 判据强度评估：初始态实测剔除无判定力命令、冗余剔除、
     # 存在性-only 标 weak 随承诺落账（不静默当强判据）。
     # 全部被剔 = 无有效判据，显式降级不编造。
     from agent_stack.flow import holdout_quality as HQ
     kept, quality = HQ.assess(cleaned)
     if not kept:
-        return TB.mark_holdout_degraded(
-            ctx.topics, ctx.topic,
+        return _degrade_holdout(
+            ctx, u,
             "no_discriminating_commands:"
             f"initial_pass={quality['removed_initial_pass']},"
             f"redundant={quality['removed_redundant']}")
     committed = TB.commit_generated_holdout(
         ctx.topics, ctx.topic, kept, quality=quality)
+    if committed.get("degraded"):
+        # 提交通道显式降级：事件必须与落盘事实一致（count=0），
+        # 不能再记 count=N 的成功事件。
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.holdout.degraded",
+            "count": 0,
+            "sha256": str(committed.get("sha256") or ""),
+            "source": "generated_verify",
+            "reason": str(committed.get("reason") or "unknown"),
+            "review_status": review_status,
+            "review_rejected": review_rejected,
+            "quality_status": quality["status"],
+            "removed_initial_pass": quality["removed_initial_pass"],
+            "removed_redundant": quality["removed_redundant"]})
+        return committed
     ctx.store.append_event(u.unit_id, {
         "event": "unit.holdout.generated",
-        "count": len(kept),
+        "count": len(committed.get("commands") or []),
         "sha256": str(committed.get("sha256") or ""),
         "source": "generated_verify",
         "review_status": review_status,
@@ -1994,8 +1934,68 @@ def _ensure_worktree(ctx: QuadContext, u: QuadUnit) -> Path:
 
 def _session_key(ctx: QuadContext, u: QuadUnit, role: str,
                  task_id: str = "") -> tuple[str, str]:
+    """逻辑会话槽：同一 (unit, role, task) 跨 epoch 复用同一条会话。
+
+    历史实现把 `e{epoch}` 编进键里：Unit 每次被打回/定向重开 epoch 就 +1，
+    下一个 epoch 必然换成新槽、开新会话，再把约束/背景重新灌进 prompt，
+    表面像"同一位 agent 连续在干"，实际旧会话的上下文永远接不上。
+    会话延续只认"是不是同一份工作"；只有 handoff（同会话压缩多次）
+    或显式 fresh 策略才允许换人。epoch 仍要用于 attempt fence，但不参与
+    会话槽身份。
+    """
     task_suffix = f":task:{task_id}" if task_id else ""
-    return ctx.topic, f"{ctx.root_id}:{u.unit_id}:e{u.epoch}:{role}{task_suffix}"
+    return ctx.topic, f"{ctx.root_id}:{u.unit_id}:{role}{task_suffix}"
+
+
+def _adopt_legacy_session(store, topic: str, session: tuple[str, str], *,
+                          root_id: str, unit_id: str, role: str,
+                          task_id: str = "") -> None:
+    """把旧版带 epoch 的会话槽迁到无 epoch 槽（只迁同 unit/role/task 的最近一条）。
+
+    升级后第一次跑旧项目时新槽还是空的：不能直接开新会话，否则旧项目
+    也失去上下文。找到 `root:unit:eN:role[:task:id]` 里最近一次记录，
+    把它的 session id 记入新槽（note=adopted-legacy），后续照常 resume。
+    只在真实会话存储上做（测试的假 store 没有 load/record 时跳过）。
+    """
+    if not (hasattr(store, "load") and hasattr(store, "record")):
+        return
+    try:
+        if store.get(*session):
+            return
+        rows = (store.load(topic) or {}).get("sessions") or {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（读失败按没有旧槽处理，新会话照常开）
+        return
+    if not isinstance(rows, dict):
+        return
+    suffix = f":task:{task_id}" if task_id else ""
+    prefix = f"{root_id}:{unit_id}:e"
+    want = f"{role}{suffix}"
+    best_epoch, best_at, best_id, best_model, best_key = -1, "", "", "", ""
+    for key, hist in rows.items():
+        key = str(key)
+        if not key.startswith(prefix):
+            continue
+        head, sep, tail = key[len(prefix):].partition(":")
+        if not sep or not head.isdigit() or tail != want:
+            continue
+        items = [x for x in (hist or [])
+                 if isinstance(x, dict) and str(x.get("id") or "")]
+        if not items:
+            continue
+        last = items[-1]
+        at = str(last.get("at") or "")
+        epoch = int(head)
+        if epoch > best_epoch or (epoch == best_epoch and at > best_at):
+            best_epoch, best_at = epoch, at
+            best_id = str(last.get("id") or "")
+            best_model = str(last.get("model") or "")
+            best_key = key
+    if best_id and best_key != session[1]:
+        try:
+            store.record(topic, session[1], best_id, best_model,
+                         note="adopted-legacy")
+        except Exception:  # noqa: BLE001  # noqa: swallow（迁移失败退化为新会话，不阻断执行）
+            pass
 
 
 def _session_store(ctx: QuadContext):
@@ -2339,7 +2339,12 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
         except SANDBOX.SandboxUnavailable as exc:
             raise QuadInfra(f"Quad 沙箱不可用：{exc}") from exc
     store = _session_store(ctx)
-    session = _session_key(ctx, u, role, str((task or {}).get("id") or ""))
+    task_id = str((task or {}).get("id") or "")
+    session = _session_key(ctx, u, role, task_id)
+    if not fresh:
+        _adopt_legacy_session(store, ctx.topic, session,
+                              root_id=ctx.root_id, unit_id=u.unit_id,
+                              role=role, task_id=task_id)
     sid = "" if fresh else store.get(*session)
     if not fresh and sid:
         from agent_stack.agents import context as CTX
@@ -3216,6 +3221,8 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         ctx, ctx.store.load(u.unit_id), role, tasks, runs)
     if delegated is not None:
         return delegated
+    from agent_stack.flow import partial_delivery as PD
+    PD.apply_from_outputs_safe(ctx.store, ctx.topic, u.unit_id, role, tasks, runs)
     from agent_stack.flow import workspace as WS
     evidence = []
     write_set = [rel for t in tasks for rel in (t.get("write_set") or [])]
@@ -4742,9 +4749,11 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         final_verify = FV.run_final_verify(ctx.topics, ctx.topic,
                                            root_id=u.unit_id)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（复验本身崩=环境问题，记 infra 不冒充产物失败）
-        final_verify = {"ok": False, "evaluated": False, "commands": [],
-                        "env_failure": True, "censored": False,
-                        "detail": f"复验执行异常：{type(exc).__name__}: {exc}"[:200]}
+        # 同时覆盖落盘 final_verify.json：否则评分卡/RESULT/manifest 会
+        # 继续沿用上一次成功/失败的旧复验记录，与本轮 infra 结论矛盾。
+        final_verify = FV.record_env_failure(
+            ctx.topics, ctx.topic, root_id=u.unit_id,
+            detail=f"复验执行异常：{type(exc).__name__}: {exc}"[:200])
     ctx.store.append_event(u.unit_id, {
         "event": "unit.delivery.final_verify",
         "ok": bool(final_verify.get("ok")),
@@ -4803,8 +4812,14 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         producer_models += list(row.producer_models or [])
     producer_models = [m for m in producer_models if str(m or "").strip()]
     if scorecard.get("applicable") and scorecard.get("failures"):
-        # 确定性交付标准未达标：不烧一次模型终审，直接带结构化缺陷打回。
         failures = set(scorecard.get("failures") or [])
+        # 失败归属生成式 holdout 时先独立仲裁：错误断言不应让 executor
+        # 空转到轮次耗尽。剔除错误判据后原相位重跑终审（不烧 F1 轮次）。
+        if "final_verify" in failures and _maybe_arbitrate_holdout(
+                ctx, u, final_verify):
+            return FlowAction.STAY.value, (
+                "holdout 判据经独立仲裁剔除与任务书矛盾的断言，重跑终审")
+        # 确定性交付标准未达标：不烧一次模型终审，直接带结构化缺陷打回。
         reasons, issues = [], []
         for row in scorecard.get("checks") or []:
             if not isinstance(row, dict) or row.get("id") not in failures:
@@ -5347,8 +5362,9 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             "parent_decision_required": (
                 "父级必须显式选择并落 disposition：degraded（降级交付）"
                 "/pruned（剪枝）/replaced_by（替代者已完成），且列未满足"
-                "验收清单；无结构化处置 scorecard 硬拦，不得把失败子"
-                "分支当作已完成，也不得原样转发部分结果。"),
+                "验收清单；父级 executor 可在最终回复末尾写 PARTIAL_DISPOSITION_JSON"
+                "（见 DELEGATION.md），或由人工写入本节点 partial_delivery.json；"
+                "无结构化处置 scorecard 硬拦，不得当作已完成或原样转发部分结果。"),
         }
         context["partial_delivery"] = partial
         _write_json(_node_dir(ctx, u.unit_id) / "partial_delivery.json", partial)

@@ -624,11 +624,14 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
                 if not isinstance(verdict, dict):
                     continue
                 value = str(verdict.get("verdict") or "").lower()
+                # failures 只用于旧 unit-acceptance 闸账（失败缺陷清单）；
+                # Quad checks 的 issues/reasons 是判定备注（accept 也可带
+                # 非阻塞说明），单列 notes 不冒充"失败数"。
                 gates.append({
                     "gate": str(key),
                     "passed": value in {"pass", "accept", "accepted", "ok"},
                     "pin": str(verdict.get("check_id") or verdict.get("pin") or "")[:16],
-                    "failures": len(verdict.get("issues") or verdict.get("reasons") or []),
+                    "notes": len(verdict.get("issues") or verdict.get("reasons") or []),
                 })
         except Exception:  # noqa: BLE001  # noqa: swallow（根 checks 读不到：证据留空，不编造）
             gates = []
@@ -678,6 +681,18 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
     from agent_stack.flow import task_brief as TB
     from agent_stack.flow import delivery_standard as DS
     brief = TB.load_brief(store, topic)
+    # 完整性必须带上 holdout 维度：只有 verify_commands 全绿、隔离判据
+    # 根本没生成时，不能对外只给一个无保留的 complete。
+    try:
+        holdout = TB.load_holdout(store, topic)
+    except Exception:  # noqa: BLE001  # noqa: swallow（holdout 读不到=按缺失披露，不编造）
+        holdout = {}
+    completeness["holdout"] = {
+        "present": bool(holdout.get("commands")),
+        "count": len(holdout.get("commands") or []),
+        "degraded": bool(holdout.get("degraded")),
+        "reason": str(holdout.get("reason") or ""),
+    }
     card = DS.load_scorecard(store, topic) or DS.evaluate(store, topic)
     brief_entry = None
     if brief:

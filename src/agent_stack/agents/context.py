@@ -25,10 +25,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
+
+METER_FILE = "session_meter.json"
+_METER_MAX_SESSIONS = 500
 
 DEFAULT_WINDOW = int(os.environ.get("HANDOFF_CONTEXT_WINDOW", "131072"))
 DEFAULT_COMPRESS_LIMIT = int(os.environ.get("HANDOFF_COMPRESS_LIMIT", "2"))
@@ -101,11 +105,33 @@ class ContextTracker:
         from agent_stack.ports.session import default_dbs
         return default_dbs()
 
-    def budget(self, session_id: str) -> Budget:
+    def budget(self, session_id: str, *, topic: str = "",
+               meter_root: Path | None = None) -> Budget:
         if not session_id:
             return Budget(window=self.window)
         row = self._row(session_id)
         if row is None:
+            # 非 Hermes 会话不在 `~/.hermes/state.db` 里——此前这里直接返回
+            # 空 Budget，导致 claude/codebuddy/mcode/API 会话的 handoff 永远不触发。
+            # 只有调用方显式给了 topic/meter_root（热路径由 _run_session 传入
+            # 当前 topic 根）才查系统自己的计量账本；纯 dbs 注入的单测不碰文件系统。
+            if topic or meter_root is not None:
+                mrow = read_turn_meter(
+                    session_id, topic=topic, meter_root=meter_root)
+                if mrow is not None:
+                    ctx_tok, ncompress, comp_known, tout = mrow
+                    reasons: list[str] = []
+                    if ncompress >= self.compress_limit:
+                        reasons.append(
+                            f"同会话压缩 {ncompress} 次 ≥ {self.compress_limit}")
+                    if ctx_tok >= self.window and not comp_known:
+                        reasons.append(
+                            f"上下文已超窗口（{ctx_tok}/{self.window}，"
+                            "压缩遥测不可用）")
+                    return Budget(session_id=session_id, input_tokens=ctx_tok,
+                                  output_tokens=tout, window=self.window,
+                                  compress_count=ncompress,
+                                  reasons=tuple(reasons))
             # 会话还没落库（刚起，hermes 写库有延迟）或已被清理。
             # **不当成"超预算"**：判定不了就是判定不了，给 reasons 会让
             # should_handoff=True——每个新会话一上来就触发一次无意义的交接，
@@ -169,8 +195,13 @@ class ContextTracker:
 
 
 def transcript(session_id: str, dbs: list[Path] | None = None, *,
-               limit: int = 240, max_chars: int = 60000) -> str:
+               limit: int = 240, max_chars: int = 60000,
+               topic: str = "", root: Path | str | None = None) -> str:
     """从会话库读原始对话。**交接总结的输入必须是事实，不是模型的回忆。**
+
+    Hermes `state.db` 查不到时（非 Hermes CLI / HTTP / API 驱动），若给了
+    `topic` 则回退读系统自己的转录账本 `<topics>/<topic>/transcripts/*.jsonl`
+    中该 `session_id` 的轮次，不再让交接摘要拿不到非 Hermes 的对话事实。
 
     截断策略：取**最后** `limit` 条而不是最前。交接要的是"干到哪了"，
     最早的寒暄与角色提示词对下一个 agent 没有价值。
@@ -196,6 +227,9 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
             con.close()
         if rows:
             break
+    if not rows and topic:
+        rows = _own_transcript_rows(session_id, topic=topic, root=root,
+                                    limit=limit)
     if not rows:
         return ""
     rows.reverse()
@@ -214,3 +248,226 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
 def _all_dbs() -> list[Path]:
     from agent_stack.ports.session import default_dbs
     return default_dbs()
+
+
+# ── 非 Hermes 会话计量账本（上下文占用 + 压缩次数） ─────────────────
+def _meter_path(topic: str, meter_root: Path | str | None = None) -> Path | None:
+    if not topic:
+        return None
+    base: Path | None
+    if meter_root is not None:
+        base = Path(meter_root)
+    else:
+        from agent_stack.ports.session import topics_root
+        base = topics_root()
+    from agent_stack.store import transcripts as TR
+    return TR.transcript_dir(base, topic).parent / METER_FILE
+
+
+def record_turn_meter(*, session_id: str, topic: str,
+                      meter_root: Path | str | None = None,
+                      context_tokens: int | None = None,
+                      compressions_delta: int = 0,
+                      compressions_abs: int | None = None,
+                      comp_known: bool | None = None,
+                      output_tokens: int | None = None) -> None:
+    """把本轮观测到的上下文占用/压缩遥测记到 `<topic>/session_meter.json`。
+
+    旁路观测账本：任何读写失败都只丢一次观测，绝不抛进会话主链路。
+    """
+    if not session_id or not topic:
+        return
+    p = _meter_path(topic, meter_root)
+    if p is None:
+        return
+    from agent_stack.ports import filelock as FILELOCK
+    from datetime import datetime
+    import tempfile
+
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lock = p.with_suffix(p.suffix + ".lock")
+        with open(lock, "a+") as fh:
+            FILELOCK.lock(fh)
+            try:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        data = {}
+                except (OSError, ValueError):
+                    data = {}
+                prev = data.get(session_id)
+                entry = dict(prev) if isinstance(prev, dict) else {}
+                ncomp = int(entry.get("compressions") or 0)
+                if compressions_abs is not None:
+                    ncomp = max(ncomp, max(0, int(compressions_abs)))
+                if compressions_delta:
+                    ncomp += max(0, int(compressions_delta))
+                entry["compressions"] = ncomp
+                if context_tokens is not None:
+                    entry["context_tokens"] = max(0, int(context_tokens))
+                else:
+                    entry.setdefault("context_tokens", 0)
+                if comp_known is not None:
+                    entry["comp_known"] = bool(comp_known)
+                else:
+                    entry.setdefault("comp_known", False)
+                if output_tokens is not None:
+                    entry["output_tokens"] = max(0, int(output_tokens))
+                entry["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                data[session_id] = entry
+                if len(data) > _METER_MAX_SESSIONS:
+                    oldest = sorted(
+                        data.items(),
+                        key=lambda kv: str((kv[1] or {}).get("updated_at") or "")
+                        if isinstance(kv[1], dict) else "")[:len(data) - _METER_MAX_SESSIONS]
+                    for k, _ in oldest:
+                        data.pop(k, None)
+                fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=1)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, p)
+                except Exception:
+                    Path(tmp).unlink(missing_ok=True)
+                    raise
+            finally:
+                FILELOCK.unlock(fh)
+    except Exception:  # noqa: swallow（计量旁路写不进去不影响会话结果，预算按未知处理）
+        pass
+
+
+def read_turn_meter(session_id: str, *, topic: str,
+                    meter_root: Path | str | None = None
+                    ) -> tuple[int, int, bool, int] | None:
+    """读某会话的非 Hermes 计量：`(context_tokens, compressions, comp_known, output_tokens)`。"""
+    p = _meter_path(topic, meter_root)
+    if p is None or not session_id:
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(session_id)
+    if not isinstance(entry, dict):
+        return None
+    return (int(entry.get("context_tokens") or 0),
+            int(entry.get("compressions") or 0),
+            bool(entry.get("comp_known")),
+            int(entry.get("output_tokens") or 0))
+
+
+def api_meter_observation(meta: dict | None,
+                          conversation: list | None
+                          ) -> tuple[int | None, int, bool | None]:
+    """从 API 驱动结果里提取本轮上下文占用估计与压缩增量。
+
+    `api_agent` 的 `input_tokens` 是本轮工具循环所有请求的 prompt_tokens
+    **累加值**（10 步工具循环会累加 10 次上下文），拿它跟窗口比会误判超窗。
+    真正的当前上下文占用看 `conversation` 估算 token；压缩增量取
+    `SessionCompressor` 上报的 `compressions`（摘要压缩次数，不含免费修剪）。
+    """
+    ctx_tok: int | None = None
+    if conversation:
+        try:
+            from agent_stack.agents import session_compress as SC
+            ctx_tok = int(SC.estimate_messages(conversation))
+        except Exception:  # noqa: swallow（估算失败退回 None，保留上一轮读数）
+            ctx_tok = None
+    sc = (meta or {}).get("session_compress")
+    if isinstance(sc, dict):
+        delta = max(0, int(sc.get("compressions") or 0))
+        known = True if sc.get("enabled") else False
+        return ctx_tok, delta, known
+    return ctx_tok, 0, None
+
+
+def codebuddy_context_meter(session_id: str) -> tuple[int, int, bool]:
+    """读 CodeBuddy 自己的会话 JSONL 里的 `context-usage` 遥测。
+
+    返回 `(context_tokens, compressions, comp_known)`：
+    - `contextTokens` 是运行时记录的真实上下文 token 占用（非模型自报）；
+    - 非交互 `--resume` 会话里上下文只会因压缩而大幅收缩：相邻两次
+      context-usage 记录满足「前次 ≥30000 且本次 ≤前次一半且差 ≥20000」
+      记为一次上下文压缩。该阈值很严，日常工具输入波动不会触发；
+    - 找不到该会话的 context-usage 记录时 `comp_known=False`（遥测不可用）。
+    """
+    if not session_id or "/" in session_id or "\\" in session_id \
+            or ".." in session_id:
+        return 0, 0, False
+    proj_root = Path.home() / ".codebuddy" / "projects"
+    try:
+        files = sorted(proj_root.glob(f"*/{session_id}.jsonl"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:  # noqa: swallow（目录读不了当无 CodeBuddy 遥测，由调用方按未知处理）
+        return 0, 0, False
+    for f in files:
+        vals: list[int] = []
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"context-usage"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:  # noqa: swallow（半截/坏 JSON 行跳过，其余行仍可用）
+                        continue
+                    if isinstance(obj, dict) and obj.get("type") == "context-usage":
+                        v = obj.get("contextTokens")
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                            vals.append(int(v))
+        except OSError:  # noqa: swallow（单文件读取失败换下一个候选文件）
+            continue
+        if vals:
+            drops = sum(
+                1 for a, b in zip(vals, vals[1:])
+                if a >= 30000 and b <= a // 2 and a - b >= 20000)
+            return vals[-1], drops, True
+    return 0, 0, False
+
+
+def _own_transcript_rows(session_id: str, *, topic: str,
+                         root: Path | str | None = None,
+                         limit: int = 240) -> list[tuple[str, str, str]]:
+    """从系统转录账本里捞某个 `session_id` 的轮次（按时间正序返回末尾 limit 条）。"""
+    from agent_stack.store import transcripts as TR
+    if root is None:
+        from agent_stack.ports.session import topics_root
+        base = topics_root()
+    else:
+        base = Path(root)
+    tdir = TR.transcript_dir(base, topic)
+    try:
+        files = sorted(tdir.glob("*.jsonl"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)[:80]
+    except OSError:  # noqa: swallow（目录不存在/不可读返回空，由 summarize 走事实层兜底）
+        return []
+    items: list[tuple[str, str, str]] = []
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if session_id not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:  # noqa: swallow（坏 JSON 行跳过，不混进交接摘要）
+                        continue
+                    if not isinstance(row, dict) or row.get("session_id") != session_id:
+                        continue
+                    at = str(row.get("at") or "")
+                    p_txt = str(row.get("prompt") or "")
+                    o_txt = str(row.get("output") or "")
+                    if p_txt:
+                        items.append((at, "user", p_txt))
+                    if o_txt:
+                        items.append((at, "assistant", o_txt))
+        except OSError:  # noqa: swallow（单文件读取异常跳过，保留已读到的轮次）
+            continue
+    items.sort(key=lambda t: t[0])
+    tail = items[-max(1, int(limit)):] if items else []
+    return [(role, "", content) for _at, role, content in tail]

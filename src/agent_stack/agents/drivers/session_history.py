@@ -28,8 +28,12 @@
     侧结合来源裁决，启发式不是安全边界）；
   · 历史完整性校验失败（篡改/损坏）→ 本轮明确失败、不调用驱动，
     绝不把坏历史喂给模型（回放开/关都一样）；
-  · 每轮成功后追加 user/assistant 两项（驱动交回 conversation
-    时以它为准），失败轮次不入历史（错误回复不是对话事实）；
+  · 每轮成功后追加本轮增量项（原始 user prompt + 本轮 assistant/工具项；
+    不重复追加驱动累计返回的整段 conversation、不把回放块嵌回历史），
+    失败轮次不入历史（错误回复不是对话事实）；
+  · 存储桶键：优先 `req.history_key`（session 层按槽位+化身给定，交接
+    换新化身自动用新桶，不会把上一任原始历史灌进接替者）；未给时保持
+    旧 `session_key` 规则（req.resume 优先，否则 slot 键）；
   · 包装时给内层驱动打 SESSION_HISTORY_MARKER 标记：自带历史
     存储的驱动（openai_agents 的 SDK Session）据此在 run 前
     拦截双开并明确失败——两边都存会重复入账/回放两遍，二选一。
@@ -73,9 +77,39 @@ def _default_path() -> Path:
 
 
 def session_key(req: RunRequest) -> str:
+    # 显式桶键优先：session 层按“槽位+化身”给定后，不随 req.resume 在
+    # 空串/本地句柄/远端原生 id 之间切换而换桶。
+    explicit = str(getattr(req, "history_key", "") or "").strip()
+    if explicit:
+        return explicit
     if req.resume:
         return f"resume:{req.resume}"
     return f"slot:{req.topic}:{req.key}:{req.role}"
+
+
+def _turn_items(conversation: list | None, *, prompt: str,
+                out: str) -> list[dict]:
+    """只提取本轮新增的干净对话项，供追加进存储。
+
+    为什么不能用 `store.add_items(result.conversation)` 原样追加：
+    `api_agent` 返回的 `conversation` 是从本轮 `messages` 起点累积的完整
+    列表（含 system、以及拼进了回放文本的那个 user 消息）。原样整表追加
+    会（a）在驱动侧累积时把历史重复写多遍；（b）把 `render_history` 的
+    输出嵌进 user 正文，下一轮回放再把上一轮的回放块一起渲染——每轮
+    体积递归翻倍。
+
+    这里统一记成：`user(本轮原始 prompt)` + 本轮首个 user 之后的增量项
+    （assistant / 工具结果等，不含 system——system 由每次调用的配置决定）。
+    """
+    body = [dict(c) for c in (conversation or [])
+            if isinstance(c, dict) and c.get("role") != "system"]
+    if not body:
+        return [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": out},
+        ]
+    tail = body[1:] if body[0].get("role") == "user" else body
+    return [{"role": "user", "content": prompt}] + tail
 
 
 def _line(item: dict) -> str:
@@ -241,10 +275,17 @@ class SessionHistoryDriver:
             pass
 
     def run(self, req: RunRequest) -> RunResult:
-        store = SessionItems(session_key(req), self.path,
-                             max_items=self.max_items,
-                             max_bytes=self.max_bytes,
-                             max_sessions=self.max_sessions)
+        try:
+            store = SessionItems(session_key(req), self.path,
+                                 max_items=self.max_items,
+                                 max_bytes=self.max_bytes,
+                                 max_sessions=self.max_sessions)
+        except Exception as exc:  # noqa: BLE001（存储库打不开降级直跑；篡改校验在打开后单独 fail-closed）
+            result = self.inner.run(req)
+            result.meta = {**result.meta,
+                           "session_items": "unavailable",
+                           "session_items_error": f"{type(exc).__name__}: {exc}"[:200]}
+            return result
         try:
             try:
                 items = store.get_items()
@@ -281,14 +322,9 @@ class SessionHistoryDriver:
                     }
             result = self.inner.run(effective)
             if result.ok:
-                if result.conversation:
-                    store.add_items([dict(c) for c in result.conversation
-                                     if isinstance(c, dict)])
-                else:
-                    store.add_items([
-                        {"role": "user", "content": req.prompt},
-                        {"role": "assistant", "content": result.out},
-                    ])
+                store.add_items(_turn_items(
+                    result.conversation, prompt=req.prompt,
+                    out=result.out))
             result.meta = {**result.meta, **replay_meta,
                            "session_items_replayed": replayed,
                            "session_items_total": store.count(),

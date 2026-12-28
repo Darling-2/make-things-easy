@@ -265,6 +265,15 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   `attempt_strategy` 的显式 fresh 策略与 assembler 的阶段重置各自在会话历史
   里留独立记录。控制台按槽位历史选中的 `session_id` 精确取该会话的
   转录/消息，不把同槽多次换人的记录混成一段对话。
+  非 Hermes 会话（OpenAI/Anthropic 无状态 API、CodeBuddy 等 CLI）同样成立：
+  对不返回 `session_id` 的外部驱动，`SessionStore.incarnation` 按“槽位 +
+  化身”铸 `local-...` 句柄记进 `sessions.json`（handoff/`fresh` 换化身时铸新
+  句柄），`SessionHistoryDriver` 按化身桶键回放干净的增量历史（不把回放块
+  嵌回存储，对端已有原生 `resume` 时不重复回放；`opts.session_items: false`
+  或 `AGENT_STACK_SESSION_HISTORY=0` 可关）；压缩/上下文遥测写入
+  `<topic>/session_meter.json`（API `SessionCompressor` 压缩次数累加 + 上下文
+  估算，CodeBuddy 读运行时 `context-usage` 的 `contextTokens` 与严格大幅收缩），
+  `ContextTracker` 在 Hermes 库查不到时读该账本。
 - **行为旋钮**（默认值即上述行为）：`AGENT_STACK_MODEL_RATE_RETRIES`（默认 2，
   0–5）、`AGENT_STACK_MODEL_RATE_WAIT_S`（默认取上游给的秒数或 15s，上限 180s）、
   `AGENT_STACK_MODEL_SOFT_AFFINITY`（`1`=外部供给在线时不占模型锁，默认随
@@ -430,12 +439,13 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（276 个，[A14] 会核对这张表）
+### 14.1 单测清单（277 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
 | `test_acceptance_strength.py` | 验收强度分级：分类器四态 + 检查者材料弱验收提示 + manifest/README |
 | `test_agent_drivers.py` | 驱动选择默认 cli、mailbox 派发/超时、http 两协议、可移植执行、沙箱策略、会话分发落转录 |
+| `test_session_continuity.py` | 无状态驱动化身句柄与跨轮上下文回放（不重复入账）、非 Hermes 压缩 2 次后真实 handoff 换人与按 session 隔离转录、CodeBuddy context-usage 遥测 |
 | `test_agent_gateway.py` | Agent HTTP 接口：鉴权、提交、拓扑、转录、未知路由 JSON |
 | `test_v682_closure.py` | v6.82 闭环：scripts 预算单一源、console 身份不可冒充、冻结路径第二梯队、digest 旋钮删除、dashboard op 全入口、token 用量接缝结算 |
 | `test_v683_batch.py` | v6.83 批次：promotion 接线默认开有界、计数器持久化重启不清零、quad_runner 拆分同一性 |

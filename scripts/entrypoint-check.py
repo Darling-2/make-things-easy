@@ -14,7 +14,15 @@ ExecStart 形如 ``%h/agent-stack/scripts/autonomy.py``——所以单元侧
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    # Windows 默认控制台是 cp1252：直接 print 中文会 UnicodeEncodeError，
+    # 闸门在 CI 上会以"脚本崩了"的形式失败（2026-12-28 实锤）。
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
 # manifest 里入口写在反引号里；单元文件里是裸路径。同一条路径正则，

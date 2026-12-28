@@ -17,6 +17,11 @@ jobs:
   tests:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # Windows runner 默认 cp1252：中文输出/UTF-8 文件会 UnicodeEncodeError。
+      # 统一 UTF-8 模式，不靠每个脚本各自 reconfigure 兜底。
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:

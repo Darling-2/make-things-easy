@@ -22,7 +22,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+# 本文件在 tests/ 下（不是 tests/unit/）：parents[1] 才是仓库根，多取一层会指到
+# 仓库外层目录，导致裸跑 `python3 tests/test-worktree-roots.py` 找不到 src。
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.flow import workspace as WS
@@ -121,6 +123,48 @@ check("未提交草稿按纪律清除", not (wt2 / "services/e/draft.py").is_fil
 _executor_commit(wt2, "services/e/file2.py")  # 下一轮接着干
 ok, why = _merge_ok(ws_e, "te", "t1")
 check("续做后合并成功（分支仍可交付）", ok, why)
+
+print("\n[F] 嵌套在外层 git 仓库内的损坏 .git 不逃逸污染外层仓库（P0 边界）")
+import shutil
+
+outer = tmp / "outer-parent"
+outer.mkdir(parents=True)
+_git(["init", "-q"], outer)
+(outer / "README.md").write_text("outer repo\n", encoding="utf-8")
+_git(["add", "-A"], outer)
+_git(["commit", "-qm", "outer-init"], outer)
+outer_head0 = _git(["rev-parse", "HEAD"], outer).stdout.strip()
+
+ws_nested = outer / "deep" / "ws"
+(ws_nested / ".git").mkdir(parents=True)  # 空 .git 目录（损坏）
+(ws_nested / "inner.txt").write_text("inner work\n", encoding="utf-8")
+WS.ensure_git(ws_nested)
+top_out = _git(["rev-parse", "--show-toplevel"], ws_nested).stdout.strip()
+check("嵌套坏 .git 经 ensure_git 后归属自身仓库而非外层父仓库",
+      bool(top_out) and Path(top_out).resolve() == ws_nested.resolve()
+      and (ws_nested / ".git" / "HEAD").is_file(), top_out)
+
+ws_nested2 = outer / "deep" / "ws2"
+(ws_nested2 / ".git").mkdir(parents=True)  # 同样空 .git，走 make_worktree 自愈
+wt_n = WS.make_worktree(ws_nested2, "tesc", "u1",
+                        root=tmp / "nested-worktrees")
+_executor_commit(wt_n, "docs/esc.md")
+ok_e, why_e = WS.merge("tesc", {"id": "u1", "goal": "x"}, ws_nested2)
+outer_head1 = _git(["rev-parse", "HEAD"], outer).stdout.strip()
+outer_status = _git(["status", "--porcelain"], outer).stdout.strip()
+outer_branches = _git(["branch", "--list", "pipe/*"], outer).stdout.strip()
+check("嵌套坏 .git 的建 worktree + 提交 + merge 成功且落在外层工作区自身",
+      ok_e and WS._head_born(ws_nested2)
+      and (ws_nested2 / "docs" / "esc.md").is_file(), f"{ok_e} {why_e}")
+# outer 本来就包含 deep/ 子目录（未跟踪属正常文件系统事实）；要钉的是
+# outer 的 HEAD 未前进、无 tracked 改动、无 deep/ 之外的文件混入、无 pipe 分支。
+_outer_dirty_outside = [ln for ln in outer_status.splitlines()
+                        if ln.strip() and not ln.startswith("?? deep/")]
+check("外层父仓库 HEAD 未变、无已跟踪改动、deep/ 外零混入、无 pipe/* 分支",
+      outer_head1 == outer_head0 and not _outer_dirty_outside
+      and outer_branches == "",
+      f"head_same={outer_head1 == outer_head0} dirty={_outer_dirty_outside} br={outer_branches!r}")
+shutil.rmtree(tmp, ignore_errors=True)
 
 print("\n" + "=" * 60)
 print(f"通过 {_ok} / 失败 {len(_bad)}")

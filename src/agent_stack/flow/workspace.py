@@ -277,6 +277,10 @@ def commit_lock(ws: Path):
 # 实现下沉 ports/gitcmd（全仓共用）；本文件只保留 _git 薄封装，
 # 调用点不变。硬化口径见 ports/gitcmd.py docstring。
 def _git(args: list[str], *, cwd: Path | str, **kwargs):
+    # workspace 的所有 git 调用都以「仓库/worktree 根」为 cwd：绝不许 git 因
+    # cwd 下 .git 缺失/损坏而向上借用外层父仓库（否则 merge/reset/add 会写进
+    # 用户的父仓库）。no_ascend 经 GIT_CEILING_DIRECTORIES 硬隔离。
+    kwargs.setdefault("no_ascend", True)
     return GITCMD.run(args, cwd=cwd, **kwargs)
 
 
@@ -503,9 +507,18 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
             _ENSURED_ROOT[str(ws)] = sig
 
 
+def _repo_valid(ws: Path) -> bool:
+    """cwd 自身是否是有效 git 仓库（受 _git 的 no_ascend 约束，不借父仓库）。"""
+    r = _git(["rev-parse", "--git-dir"], cwd=str(ws), capture_output=True)
+    return r.returncode == 0
+
+
 def ensure_git(ws: Path) -> None:
     ws = Path(ws)
-    if not (ws / ".git").exists():
+    dot = ws / ".git"
+    # `.git` 是目录但缺 HEAD（空目录/半初始化）时也幂等 `git init` 补齐，
+    # 不让它假装成已建好的仓库继续跑后续 worktree/merge。
+    if not dot.exists() or (dot.is_dir() and not (dot / "HEAD").is_file()):
         _git(["init", "-q"], cwd=str(ws), capture_output=True)
     _ensure_root_commit(ws)
 
@@ -567,8 +580,12 @@ def make_worktree(ws: Path, topic: str, tid: str,
                 cwd=str(ws), capture_output=True, text=True)
 
         r = _add()
-        if r.returncode != 0 and ("不是 Git 仓库" in (r.stderr or "")
-                                  or "not a git repository" in (r.stderr or "")):
+        # 语言无关判据：stderr 本地化文案可能随系统语言变化（中文/英文），
+        # 失败分支再用一次 no_ascend 的 rev-parse 判本目录是否有效仓库。
+        if r.returncode != 0 and (
+                not _repo_valid(ws)
+                or "not a git repository" in (r.stderr or "")
+                or "不是" in (r.stderr or "")):
             # .git 目录存在但已损坏/半初始化（实测：epic 切片 topic 的
             # workspace 曾出现"目录在、仓库无效"）——git init 幂等，强制
             # 重建后重试一次，把瞬时竞态变成自愈而不是整条工作流 blocked。

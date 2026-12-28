@@ -735,10 +735,8 @@ def test_multi_cli_manifest_envelopes_and_routing(tmp: Path) -> None:
           and meta.get("session_id") == "cb_sess_2", str(meta))
 
     # 假 codebuddy：数组信封 + 记录 argv，验证会话层拆包与 --resume 续跑
-    fake = tmp / "fake_codebuddy"
     log = tmp / "fake_codebuddy_argv.jsonl"
-    fake.write_text(
-        "#!/usr/bin/env python3\n"
+    _cb_script = (
         "import json, sys\n"
         f"open({str(log)!r}, 'a', encoding='utf-8').write("
         "json.dumps(sys.argv[1:]) + '\\n')\n"
@@ -748,14 +746,28 @@ def test_multi_cli_manifest_envelopes_and_routing(tmp: Path) -> None:
         "  {'type': 'result', 'subtype': 'success', 'is_error': False,"
         " 'result': 'DONE 壳里干完了', 'session_id': 'cb_fake',"
         " 'usage': {'input_tokens': 9, 'output_tokens': 2}}],"
-        " ensure_ascii=False))\n",
-        encoding="utf-8")
-    fake.chmod(0o755)
+        " ensure_ascii=False))\n")
+    if os.name == "nt":
+        fake_py = tmp / "fake_codebuddy.py"
+        fake_py.write_text(_cb_script, encoding="utf-8")
+        _cb_drv = {"type": "cli", "family": "codebuddy", "resume": True,
+                   "command": sys.executable,
+                   "argv_template": [
+                       sys.executable, str(fake_py), "-p", "{prompt}",
+                       "--output-format", "json", "-y",
+                       {"when": "resume",
+                        "argv": ["--resume", "{resume}"]}]}
+    else:
+        fake = tmp / "fake_codebuddy"
+        fake.write_text("#!/usr/bin/env python3\n" + _cb_script,
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        _cb_drv = {"type": "cli", "command": str(fake),
+                   "family": "codebuddy", "resume": True}
     cfg = tmp / "agents-codebuddy.json"
     old = _agents_cfg(cfg, {
         "schema_version": 1, "default": "codebuddy", "roles": {},
-        "drivers": {"codebuddy": {"type": "cli", "command": str(fake),
-                                  "family": "codebuddy", "resume": True}},
+        "drivers": {"codebuddy": _cb_drv},
     })
     SHUTDOWN.clear()
     S.set_llm(None, None)

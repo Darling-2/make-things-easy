@@ -700,7 +700,7 @@ def run(*, root=None, check: bool = False, force: bool = False,
                             import_data["agent_manifests"][name]))
         written, skipped_conflicts = [], []
         for target, doc in targets:
-            rel = str(target.relative_to(base))
+            rel = target.relative_to(base).as_posix()
             if target.is_file() and not force:
                 skipped_conflicts.append(rel)
                 actions.append({

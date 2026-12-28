@@ -2959,239 +2959,185 @@ def _maybe_a2a_delegate(ctx: QuadContext, u: QuadUnit, role: str,
     return FlowAction.ADVANCE.value, f"A2A 委派 {label} 通过，进入汇总"
 
 
-def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
-    node = _node_dir(ctx, u.unit_id)
-    plan = _read_json(node / "phase1_plan.json", {})
-    tasks = _tasks(plan)
-    role = "explorer" if u.phase == QuadPhase.EXPLORING.value else "executor"
-    # C2 只判前期探索；执行阶段用独立的 E1，不再复用探索关。
-    label = "C2" if role == "explorer" else "E1"
-    gate = "discovery" if role == "explorer" else "execute"
-    from agent_stack.flow.unit_tasks import ready_wave
-    selected = [t for t in tasks if t["kind"] == role]
-    # A2A 远端委派（开关默认关）：命中且收口时整段替代本地 task
-    # 执行，但产物仍过既有 checker；失败降级本地时返回 None 继续。
-    delegated = _maybe_a2a_delegate(ctx, u, role, label, gate, node)
-    if delegated is not None:
-        return delegated
-    # 委派尝试的预算记账会推进 unit rev；降级本地前重读，
-    # 否则本地路径拿旧快照写 worktree 会 CAS 冲突。
-    u = ctx.store.load(u.unit_id)
-    # 整个项目只有一个工作区；子 Unit 的提交和父级探索文件都在同一棵树上，
-    # 不再需要“父级执行前先把子分支合并进来”的同步步骤。
-    wt = _ensure_worktree(ctx, u)
-    u = ctx.store.load(u.unit_id)
-    deliverable = node / "phase2_deliverable.md"
-    producer_models = list(u.producer_models or [])
-    from agent_stack.flow.unit_tasks import plan_parallelism, plan_verify_timeout
-    parallel_enabled, max_parallel = plan_parallelism(plan)
-    verify_timeout_s = plan_verify_timeout(plan)
+def _phase_task_capacity(parallel_enabled: bool, max_parallel: int):
+    try:
+        from agent_stack.runtime import capacity as CAP
+        slots = max(0, CAP.session_budget() - CAP.active_sessions())
+        if slots <= 0:
+            return 0, "", "等待全局会话容量槽释放"
+        requested = min(max_parallel if parallel_enabled else 1, slots)
+        task_capacity, capacity_reason = CAP.wave_target(requested)
+        if task_capacity <= 0:
+            return 0, capacity_reason, f"task wave 被设备资源闸门暂缓：{capacity_reason}"
+        return min(requested, int(task_capacity)), capacity_reason, None
+    except Exception as exc:
+        return 1, f"capacity fallback: {type(exc).__name__}", None
+
+def _run_phase_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
+                    wt: Path, feedback_root: Path, verify_timeout_s: float,
+                    isolate_wave: bool):
+    from agent_stack.flow import workspace as WS
+    from agent_stack.runtime import capacity as CAP
+    if isolate_wave:
+        try:
+            task_wt, branch = WS.make_isolated_tree(
+                wt, ctx.topic, u.unit_id, str(task.get("id") or ""))
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（无法建隔离树时退回共享路径，但必须留痕）
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.task.isolation_fallback_shared",
+                "task_id": task.get("id"),
+                "why": f"{type(exc).__name__}: {exc}"[:200]})
+            task_wt, branch = wt, ""
+        if branch:
+            head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
+                             capture_output=True, text=True)
+            if head.returncode != 0:
+                WS.remove_isolated_tree(wt, task_wt, branch)
+                raise QuadInfra(f"{task['id']}: 无法读取项目工作区 HEAD")
+            base_ref = (head.stdout or "").strip()
+            try:
+                with CAP.priority_scope(CAP.PRIORITY_TASK):
+                    return _run_shared_task(
+                        ctx, u, role, task, base_ref, feedback_root,
+                        task_wt, verify_timeout_s=verify_timeout_s,
+                        isolated=True, branch=branch)
+            except Exception:
+                WS.remove_isolated_tree(wt, task_wt, branch)
+                raise
+    # 锁覆盖读基线→会话→验收→提交；基线在锁内读，避免混入 base_ref..HEAD 之外提交。
+    with WS.project_write_lock(wt, task.get("write_set") or []):
+        head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
+                         capture_output=True, text=True)
+        if head.returncode != 0:
+            raise QuadInfra(f"{task['id']}: 无法读取项目工作区 HEAD")
+        base_ref = (head.stdout or "").strip()
+        try:
+            with CAP.priority_scope(CAP.PRIORITY_TASK):
+                return _run_shared_task(ctx, u, role, task, base_ref,
+                                        feedback_root, wt,
+                                        verify_timeout_s=verify_timeout_s)
+        except Exception as exc:
+            _discard_uncommitted(
+                ctx, u, wt, base_ref, task.get("write_set") or [],
+                str(task.get("id") or ""),
+                f"{type(exc).__name__}: {exc}")
+            raise
+
+def _load_phase_runs(ctx: QuadContext, u: QuadUnit):
     runs_doc = _load_task_runs(ctx, u)
     runs = dict(runs_doc["tasks"])
     completed = {task_id for task_id, row in runs.items()
                  if row.get("status") == "completed"}
-    # 上一波（或暂停前那一波）已落盘的 task 行也要计入生产者模型：逐任务
-    # 落盘后，暂停恢复时不会重跑已完成 task，其模型只能从这里补回，否则
-    # 检查者排除同族生产者的约束会漏掉它们。
+    producer_models = list(u.producer_models or [])
     for row in runs.values():
         model = str(row.get("model") or "")
-        if row.get("status") in {"completed", "needs_review"} and model \
-                and model not in producer_models:
+        if row.get("status") in {"completed", "needs_review"} and model and model not in producer_models:
             producer_models.append(model)
-    stage_ids = {t["id"] for t in selected}
-    # C1 allows a phase to have zero work (for example no new exploration needed).
-    # It still produces explicit evidence for C2 instead of secretly running the
-    # other phase's tasks under the wrong role.
-    while stage_ids - completed:
+    return runs, completed, producer_models
+
+def _record_wave_task_result(ctx: QuadContext, u: QuadUnit, wt: Path,
+                             role: str, task_id: str, result: dict,
+                             runs: dict, producer_models: list,
+                             completed: set, wave_epoch: int,
+                             capacity_reason: str) -> None:
+    ok = bool(result.get("verify_ok")) and bool(result.get("committed") or result.get("no_change"))
+    status = "completed" if ok else "needs_review"
+    runs[task_id] = _merge_task_result(runs.get(task_id), result, status)
+    if result.get("model"):
+        producer_models.append(result["model"])
+    event = "unit.task.completed" if ok else "unit.task.verify_failed"
+    if result.get("policy_rejected"):
+        event = "unit.task.policy_rejected"
+    try:
+        from agent_stack.flow.attempt_ledger import append_attempt
+        append_attempt(ctx.topics.dir(ctx.topic), {
+            "arm": "quad_adaptive", "unit_id": u.unit_id,
+            "task_id": task_id, "kind": role,
+            "model": result.get("model") or "",
+            "execution_mode": u.execution_mode,
+            "shape": str((u.spec or {}).get("shape") or ""),
+            "verify_ok": ok, "rework": not ok,
+            "adopted": bool(result.get("merged") or result.get("committed")),
+            "epoch": wave_epoch,
+            "spec": u.spec or {}})
+    except Exception:  # noqa: swallow（attempt 账本失败不阻断任务落盘）
+        pass
+    ctx.store.append_event(u.unit_id, {
+        "event": event, "task_id": task_id, "kind": role,
+        "capacity": capacity_reason,
+        "commit": str(result.get("commit") or ""),
+        "verify": str(result.get("verify") or "")[:240]})
+    if ok:
+        completed.add(task_id)
         try:
-            from agent_stack.runtime import capacity as CAP
-            slots = max(0, CAP.session_budget() - CAP.active_sessions())
-            if slots <= 0:
-                return FlowAction.STAY.value, "等待全局会话容量槽释放"
-            # 写集不相交的 task 可以并行；相交的由 ready_wave 和路径锁排队。
-            requested = min(max_parallel if parallel_enabled else 1, slots)
-            task_capacity, capacity_reason = CAP.wave_target(requested)
-            if task_capacity <= 0:
-                return FlowAction.STAY.value, f"task wave 被设备资源闸门暂缓：{capacity_reason}"
-            task_capacity = min(requested, int(task_capacity))
-        except Exception as exc:
-            task_capacity, capacity_reason = 1, f"capacity fallback: {type(exc).__name__}"
-        wave = ready_wave(tasks, kind=role, completed=completed,
-                          parallel_enabled=parallel_enabled,
-                          max_parallel=min(max_parallel, task_capacity))
-        wave = [t for t in wave if t["id"] in stage_ids]
-        if not wave:
-            blocked = sorted(stage_ids - completed)
-            raise QuadInfra(f"C1 task DAG 无可运行节点（依赖尚未满足或跨阶段顺序非法）：{blocked[:6]}")
-        prepared = []
-        for task in wave:
-            row = dict(runs.get(task["id"]) or {})
-            if row.get("status") == "completed":
-                completed.add(task["id"])
+            from agent_stack.flow import quad_contracts as QC
+            QC.publish_unit_exports(
+                ctx.store, ctx.store.load(u.unit_id), wt,
+                producer_task=task_id)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（早发布失败留痕，不阻断任务完成）
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.export.publish_error",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+    _write_json(_task_state_path(ctx, u), {"tasks": runs})
+
+def _execute_task_wave(ctx: QuadContext, u: QuadUnit, wt: Path, role: str,
+                       prepared: list, parallel_enabled: bool, runs: dict,
+                       producer_models: list, completed: set, wave_epoch: int,
+                       capacity_reason: str, verify_timeout_s: float,
+                       feedback_root: Path, isolate_wave: bool):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    failures = {}
+    pauses = []
+    budget_error = None
+    workers = len(prepared) if parallel_enabled else 1
+    with ThreadPoolExecutor(max_workers=max(1, workers),
+                            thread_name_prefix=f"quad-{role}") as pool:
+        futures = {pool.submit(_run_phase_task, ctx, u, role, task, wt,
+                               feedback_root, verify_timeout_s, isolate_wave):
+                   task["id"] for task in prepared}
+        for future in as_completed(futures):
+            task_id = futures[future]
+            try:
+                result = future.result()
+                if _attempt_fenced(ctx, u.unit_id, wave_epoch,
+                                   f"task.{task_id}"):
+                    failures[task_id] = (
+                        f"attempt 已被 epoch fence：stale={wave_epoch}")
+                    continue
+                if result.get("isolated"):
+                    result = _merge_isolated_result(ctx, u, wt, result)
+            except QuadPauseRequested as exc:
+                pauses.append(exc)
                 continue
-            row.update({"status": "running", "kind": role, "cwd": str(wt)})
-            runs[task["id"]] = row
-            prepared.append(task)
+            except QuadBudgetExceeded as exc:
+                budget_error = budget_error or exc
+                continue
+            except Exception as exc:
+                failures[task_id] = f"{type(exc).__name__}: {exc}"
+                continue
+            _record_wave_task_result(ctx, u, wt, role, task_id, result, runs,
+                                     producer_models, completed, wave_epoch,
+                                     capacity_reason)
+    return failures, pauses, budget_error
+
+def _record_wave_failures(ctx: QuadContext, u: QuadUnit, runs: dict,
+                          failures: dict) -> None:
+    if failures:
+        for task_id, reason in failures.items():
+            runs[task_id] = {**runs.get(task_id, {}), "status": "failed", "error": reason[:1000]}
+            ctx.store.append_event(u.unit_id, {"event": "unit.task.infra",
+                                               "task_id": task_id,
+                                               "why": reason[:240]})
         _write_json(_task_state_path(ctx, u), {"tasks": runs})
-        feedback_root = node / "task_feedback"
 
-        # 每个 task 都在独立轻量 worktree/分支中构建（叶子独立 Worktree），
-        # 合并期确定性 git merge；无法建隔离树时才退回项目工作区共享路径。
-        isolate_wave = True
 
-        def run_task(task):
-            from agent_stack.flow import workspace as WS
-            from agent_stack.runtime import capacity as CAP
-            if isolate_wave:
-                try:
-                    task_wt, branch = WS.make_isolated_tree(
-                        wt, ctx.topic, u.unit_id, str(task.get("id") or ""))
-                except Exception as exc:  # noqa: BLE001  # noqa: swallow（无法建隔离树时退回共享路径，但必须留痕）
-                    ctx.store.append_event(u.unit_id, {
-                        "event": "unit.task.isolation_fallback_shared",
-                        "task_id": task.get("id"),
-                        "why": f"{type(exc).__name__}: {exc}"[:200]})
-                    task_wt, branch = wt, ""
-                if branch:
-                    head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
-                                     capture_output=True, text=True)
-                    if head.returncode != 0:
-                        WS.remove_isolated_tree(wt, task_wt, branch)
-                        raise QuadInfra(f"{task['id']}: 无法读取项目工作区 HEAD")
-                    base_ref = (head.stdout or "").strip()
-                    try:
-                        with CAP.priority_scope(CAP.PRIORITY_TASK):
-                            return _run_shared_task(
-                                ctx, u, role, task, base_ref, feedback_root,
-                                task_wt, verify_timeout_s=verify_timeout_s,
-                                isolated=True, branch=branch)
-                    except Exception:
-                        WS.remove_isolated_tree(wt, task_wt, branch)
-                        raise
-            # 锁覆盖“读基线 + 会话 + 验收 + 提交”整段：基线必须在锁内读，
-            # 否则另一个 Unit 的提交会混进 base_ref..HEAD。
-            with WS.project_write_lock(wt, task.get("write_set") or []):
-                head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
-                                 capture_output=True, text=True)
-                if head.returncode != 0:
-                    raise QuadInfra(f"{task['id']}: 无法读取项目工作区 HEAD")
-                base_ref = (head.stdout or "").strip()
-                try:
-                    # 同 Unit 内并行 task 是最高优先级：槽位紧张时先于
-                    # 同 Topic 的其他 Unit、以及其他 Topic 拿槽。
-                    with CAP.priority_scope(CAP.PRIORITY_TASK):
-                        return _run_shared_task(ctx, u, role, task, base_ref,
-                                                feedback_root, wt,
-                                                verify_timeout_s=verify_timeout_s)
-                except Exception as exc:
-                    _discard_uncommitted(
-                        ctx, u, wt, base_ref, task.get("write_set") or [],
-                        str(task.get("id") or ""),
-                        f"{type(exc).__name__}: {exc}")
-                    raise
+def _resolve_wave_errors(pauses: list, failures: dict) -> None:
+    if pauses:
+        raise pauses[0]
+    if failures:
+        raise QuadInfra("并行 task 会话失败：" + "; ".join(f"{k}: {v[:120]}" for k, v in failures.items()))
 
-        wave_epoch = int(u.epoch)
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        failures = {}
-        pauses = []
-        budget_error = None
-        # 并行度由 ready_wave 的默认并行 + capacity 实测槽位决定。
-        workers = len(prepared) if parallel_enabled else 1
-        with ThreadPoolExecutor(max_workers=max(1, workers),
-                                thread_name_prefix=f"quad-{role}") as pool:
-            futures = {pool.submit(run_task, task): task["id"] for task in prepared}
-            for future in as_completed(futures):
-                task_id = futures[future]
-                try:
-                    result = future.result()
-                    if _attempt_fenced(ctx, u.unit_id, wave_epoch,
-                                       f"task.{task_id}"):
-                        # 旧 epoch 的 task 结果不合并、不落 runs、
-                        # 不计 completed；新一轮按自己的计划重跑。
-                        failures[task_id] = (
-                            f"attempt 已被 epoch fence：stale={wave_epoch}")
-                        continue
-                    if result.get("isolated"):
-                        result = _merge_isolated_result(ctx, u, wt, result)
-                except QuadPauseRequested as exc:
-                    pauses.append(exc)
-                    continue
-                except QuadBudgetExceeded as exc:
-                    # 不在循环里直接抛：继续把波里已完成的兄弟结果逐个落盘，
-                    # 否则预算暂停恢复后整波重跑（重复会话 + 重复提交）。
-                    budget_error = budget_error or exc
-                    continue
-                except Exception as exc:
-                    failures[task_id] = f"{type(exc).__name__}: {exc}"
-                    continue
-                ok = bool(result.get("verify_ok")) and bool(
-                    result.get("committed") or result.get("no_change"))
-                status = "completed" if ok else "needs_review"
-                runs[task_id] = _merge_task_result(runs.get(task_id), result, status)
-                if result.get("model"):
-                    producer_models.append(result["model"])
-                event = "unit.task.completed" if ok else "unit.task.verify_failed"
-                if result.get("policy_rejected"):
-                    event = "unit.task.policy_rejected"
-                try:
-                    from agent_stack.flow.attempt_ledger import append_attempt
-                    append_attempt(ctx.topics.dir(ctx.topic), {
-                        "arm": "quad_adaptive", "unit_id": u.unit_id,
-                        "task_id": task_id, "kind": role,
-                        "model": result.get("model") or "",
-                        "execution_mode": u.execution_mode,
-                        "shape": str((u.spec or {}).get("shape") or ""),
-                        "verify_ok": ok, "rework": not ok,
-                        "adopted": bool(result.get("merged") or result.get("committed")),
-                        "epoch": wave_epoch,
-                        "spec": u.spec or {}})
-                except Exception:  # noqa: swallow（attempt 账本失败不阻断任务落盘）
-                    pass
-                ctx.store.append_event(u.unit_id, {
-                    "event": event, "task_id": task_id, "kind": role,
-                    "capacity": capacity_reason,
-                    "commit": str(result.get("commit") or ""),
-                    "verify": str(result.get("verify") or "")[:240]})
-                if ok:
-                    completed.add(task_id)
-                    try:
-                        from agent_stack.flow import quad_contracts as QC
-                        QC.publish_unit_exports(
-                            ctx.store, ctx.store.load(u.unit_id), wt,
-                            producer_task=task_id)
-                    except Exception as exc:  # noqa: BLE001  # noqa: swallow（早发布失败留痕，不阻断任务完成）
-                        ctx.store.append_event(u.unit_id, {
-                            "event": "unit.export.publish_error",
-                            "why": f"{type(exc).__name__}: {exc}"[:240]})
-                _write_json(_task_state_path(ctx, u), {"tasks": runs})
-        if failures:
-            for task_id, reason in failures.items():
-                runs[task_id] = {**runs.get(task_id, {}), "status": "failed",
-                                 "error": reason[:1000]}
-                ctx.store.append_event(u.unit_id, {"event": "unit.task.infra",
-                                                   "task_id": task_id,
-                                                   "why": reason[:240]})
-            _write_json(_task_state_path(ctx, u), {"tasks": runs})
-        if budget_error is not None:
-            raise budget_error
-        if pauses:
-            raise pauses[0]
-        if failures:
-            raise QuadInfra("并行 task 会话失败：" + "; ".join(
-                f"{k}: {v[:120]}" for k, v in failures.items()))
-        # 每个 task 在写锁内完成“会话 → 验收 → 提交”，所以这里不再有
-        # task 分支合并；项目工作区的 HEAD 就是所有已完成 task 的累积结果。
-        if any(runs.get(t["id"], {}).get("status") != "completed" for t in prepared):
-            break
-    delegated = _maybe_dynamic_delegation(
-        ctx, ctx.store.load(u.unit_id), role, tasks, runs)
-    if delegated is not None:
-        return delegated
-    from agent_stack.flow import partial_delivery as PD
-    PD.apply_from_outputs_safe(ctx.store, ctx.topic, u.unit_id, role, tasks, runs)
-    from agent_stack.flow import workspace as WS
-    evidence = []
-    write_set = [rel for t in tasks for rel in (t.get("write_set") or [])]
+def _stage_rows_for(selected: list, runs: dict) -> list[dict]:
     stage_rows = []
     for task_def in selected:
         row = dict(runs.get(task_def["id"])
@@ -3199,16 +3145,18 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         row.setdefault("task_id", task_def["id"])
         row["write_set"] = list(task_def.get("write_set") or [])
         stage_rows.append(row)
-    # 取证据也要和写会话互斥：否则读到一半另一个 Unit 正在改同一棵树，
-    # 哈希与内容会对不上（Windows 上表现为 export_changed_while_reading）。
-    # 验证强度分级：spec 风险/写集规模/证据账本 hub 命中定级。
-    # high 级材料深度翻倍、direct 不跳模型审查（见下方 direct
-    # 分支）；low/standard 与分级前逐字节一致，不加税不降级。
+    return stage_rows
+
+def _build_phase_material(ctx: QuadContext, u: QuadUnit, node: Path, wt: Path,
+                          tasks: list, selected: list, stage_rows: list,
+                          runs: dict, producer_models: list):
+    from agent_stack.flow import workspace as WS
     from agent_stack.flow import verify_tier as VT
+    write_set = [rel for t in tasks for rel in (t.get("write_set") or [])]
+    evidence = []
     _ledger = _read_json(node / "evidence_ledger.json", {})
     _entries = _ledger.get("entries") if isinstance(_ledger, dict) else []
-    tier = VT.assess(u.spec or {}, write_set=write_set,
-                     hub_paths=VT.hub_paths_from_ledger(_entries))
+    tier = VT.assess(u.spec or {}, write_set=write_set, hub_paths=VT.hub_paths_from_ledger(_entries))
     scale = int(tier["policy"].get("material_scale") or 1)
     with WS.project_snapshot_lock(wt):
         for rel in write_set:
@@ -3216,14 +3164,10 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             if path.is_file():
                 evidence.append({"path": rel, "bytes": path.stat().st_size,
                                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-        # task 已提交到 HEAD，`git diff HEAD` 恒为空；按每个 task 的提交
-        # 取真实 diff，检查者才能看到到底改了什么而不是只看执行者自述。
         diff_text = _task_diff_text(wt, stage_rows, limit=4800 * scale)
     artifacts_json = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
     artifact_text = _cap(artifacts_json, 1800 * scale)
     verify_text = _verify_output(stage_rows, selected, limit=2200 * scale)
-    # 关键证据放在 material 前部（真实检查者只读前 12000 字），并通过
-    # `evidence=` 传给 checker（gate_prompt 不截断该节）。
     check_evidence = (
         "## Artifact Evidence\n```json\n" + artifact_text + "\n```\n\n"
         "## Verify Output\n" + verify_text + "\n\n"
@@ -3243,48 +3187,60 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         + "\n```\n\n## Inherit Context\n" + _context_text(u) + "\n"
     )
     _ensure_running(ctx, u)
-    _write_text(deliverable, material)
+    _write_text(node / "phase2_deliverable.md", material)
     fresh = ctx.store.load(u.unit_id)
     u = ctx.store.update(u.unit_id, expected_rev=fresh.rev,
                          producer_models=sorted(set(producer_models)))
-    material = deliverable.read_text(encoding="utf-8", errors="replace")
+    material = (node / "phase2_deliverable.md").read_text(
+        encoding="utf-8", errors="replace")
     producer_models = list(u.producer_models or [])
-    if not selected:
-        # 没有探索任务就没有 C2；没有执行任务就没有 E1。阶段本身仍然前进，
-        # 但不为一张空材料调用检查者，也不记一轮空检查。
-        _ensure_running(ctx, u)
-        u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.phase", "to": u.phase,
-            "reason": f"{label} 无任务，跳过检查"})
-        return FlowAction.ADVANCE.value, f"{label} 无任务，直接进入汇总"
-    direct = (str(u.execution_mode or "standard") == "direct"
-              and role == "executor"
-              and tier["policy"].get("skip_model_review") is not False)
-    if direct:
-        # direct 快车道：跳过 E1 模型审查，只保留程序化客观验收。
-        verification_failed = any(row.get("status") == "needs_review"
-                                  for row in stage_rows)
-        if verification_failed:
-            verdict = {"verdict": "reject", "reasons": [
-                "direct 模式客观验收未通过：",
-                *(f"{r['task_id']}: {runs.get(r['task_id'], {}).get('verify', '')}"
-                  for r in stage_rows if r.get("status") == "needs_review")]}
-            _record_forced_reject(ctx, u, "E1", verdict)
-            _schedule_task_rework(ctx, u, verdict, tasks, kind=role, label="E1")
-            for task_id in [r["task_id"] for r in stage_rows
-                            if r.get("status") == "needs_review"]:
-                _write_json(node / "task_feedback" / f"{role}-{task_id}.json", {
-                    "kind": "verification_failure", "task_id": task_id,
-                    "result": runs[task_id].get("verify", "")})
-            return _reject(ctx, ctx.store.load(u.unit_id), "E1", u.phase, verdict)
-        _ensure_running(ctx, u)
-        u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.phase", "to": u.phase,
-            "execution_mode": "direct",
-            "reason": "direct 模式跳过 E1 模型审查，仅保留客观验收"})
-        return FlowAction.ADVANCE.value, "direct 模式客观验收通过，进入汇总"
+    return u, material, check_evidence, tier, producer_models
+
+def _phase_no_tasks(ctx: QuadContext, u: QuadUnit, label: str):
+    _ensure_running(ctx, u)
+    u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.phase", "to": u.phase,
+        "reason": f"{label} 无任务，跳过检查"})
+    return FlowAction.ADVANCE.value, f"{label} 无任务，直接进入汇总"
+
+def _write_verification_feedback(node: Path, role: str, stage_rows: list,
+                                 runs: dict) -> None:
+    for task_id in [r["task_id"] for r in stage_rows
+                    if r.get("status") == "needs_review"]:
+        _write_json(node / "task_feedback" / f"{role}-{task_id}.json", {
+            "kind": "verification_failure", "task_id": task_id,
+            "result": runs[task_id].get("verify", "")})
+
+def _finish_direct_phase(ctx: QuadContext, u: QuadUnit, node: Path,
+                         role: str, stage_rows: list, runs: dict, tasks: list):
+    verification_failed = any(row.get("status") == "needs_review" for row in stage_rows)
+    if verification_failed:
+        verdict = {"verdict": "reject", "reasons": [
+            "direct 模式客观验收未通过：",
+            *(f"{r['task_id']}: {runs.get(r['task_id'], {}).get('verify', '')}"
+              for r in stage_rows if r.get("status") == "needs_review")]}
+        _record_forced_reject(ctx, u, "E1", verdict)
+        _schedule_task_rework(ctx, u, verdict, tasks, kind=role, label="E1")
+        for task_id in [r["task_id"] for r in stage_rows
+                        if r.get("status") == "needs_review"]:
+            _write_json(node / "task_feedback" / f"{role}-{task_id}.json", {
+                "kind": "verification_failure", "task_id": task_id,
+                "result": runs[task_id].get("verify", "")})
+        return _reject(ctx, ctx.store.load(u.unit_id), "E1", u.phase, verdict)
+    _ensure_running(ctx, u)
+    u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.phase", "to": u.phase,
+        "execution_mode": "direct",
+        "reason": "direct 模式跳过 E1 模型审查，仅保留客观验收"})
+    return FlowAction.ADVANCE.value, "direct 模式客观验收通过，进入汇总"
+
+def _finish_verified_phase(ctx: QuadContext, u: QuadUnit, node: Path,
+                           role: str, label: str, gate: str, tasks: list,
+                           stage_rows: list, runs: dict, tier: dict,
+                           material: str, check_evidence: str,
+                           producer_models: list):
     verification_failed = any(row.get("status") == "needs_review" for row in stage_rows)
     if verification_failed:
         # 客观验收已失败时，模型审查无权豁免；先返工，不为注定拒绝付费。
@@ -3313,17 +3269,90 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             return rejected
         _schedule_task_rework(ctx, u, verdict, tasks, kind=role, label=label)
         if verification_failed:
-            failed_ids = [r["task_id"] for r in stage_rows if r.get("status") == "needs_review"]
-            for task_id in failed_ids:
-                _write_json(node / "task_feedback" / f"{role}-{task_id}.json", {
-                    "kind": "verification_failure", "task_id": task_id,
-                    "result": runs[task_id].get("verify", "")})
+            _write_verification_feedback(node, role, stage_rows, runs)
         return _reject(ctx, u, label, u.phase, verdict)
     _ensure_running(ctx, u)
     u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
     ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": u.phase})
     return FlowAction.ADVANCE.value, f"{label} 通过，进入汇总"
 
+def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+    node = _node_dir(ctx, u.unit_id)
+    plan = _read_json(node / "phase1_plan.json", {})
+    tasks = _tasks(plan)
+    role = "explorer" if u.phase == QuadPhase.EXPLORING.value else "executor"
+    # C2 只判前期探索；执行阶段用独立的 E1，不再复用探索关。
+    label = "C2" if role == "explorer" else "E1"
+    gate = "discovery" if role == "explorer" else "execute"
+    from agent_stack.flow.unit_tasks import ready_wave
+    selected = [t for t in tasks if t["kind"] == role]
+    # A2A 远端委派（开关默认关）：命中且收口时整段替代本地 task
+    # 执行，但产物仍过既有 checker；失败降级本地时返回 None 继续。
+    delegated = _maybe_a2a_delegate(ctx, u, role, label, gate, node)
+    if delegated is not None:
+        return delegated
+    u = ctx.store.load(u.unit_id)
+    wt = _ensure_worktree(ctx, u)
+    u = ctx.store.load(u.unit_id)
+    from agent_stack.flow.unit_tasks import plan_parallelism, plan_verify_timeout
+    parallel_enabled, max_parallel = plan_parallelism(plan)
+    verify_timeout_s = plan_verify_timeout(plan)
+    runs, completed, producer_models = _load_phase_runs(ctx, u)
+    stage_ids = {t["id"] for t in selected}
+    while stage_ids - completed:
+        task_capacity, capacity_reason, early_reason = _phase_task_capacity(
+            parallel_enabled, max_parallel)
+        if early_reason is not None:
+            return FlowAction.STAY.value, early_reason
+        wave = ready_wave(tasks, kind=role, completed=completed,
+                          parallel_enabled=parallel_enabled,
+                          max_parallel=min(max_parallel, task_capacity))
+        wave = [t for t in wave if t["id"] in stage_ids]
+        if not wave:
+            blocked = sorted(stage_ids - completed)
+            raise QuadInfra(f"C1 task DAG 无可运行节点（依赖尚未满足或跨阶段顺序非法）：{blocked[:6]}")
+        prepared = []
+        for task in wave:
+            row = dict(runs.get(task["id"]) or {})
+            if row.get("status") == "completed":
+                completed.add(task["id"])
+                continue
+            row.update({"status": "running", "kind": role, "cwd": str(wt)})
+            runs[task["id"]] = row
+            prepared.append(task)
+        _write_json(_task_state_path(ctx, u), {"tasks": runs})
+        feedback_root = node / "task_feedback"
+        isolate_wave = True
+        wave_epoch = int(u.epoch)
+        failures, pauses, budget_error = _execute_task_wave(
+            ctx, u, wt, role, prepared, parallel_enabled, runs,
+            producer_models, completed, wave_epoch, capacity_reason,
+            verify_timeout_s, feedback_root, isolate_wave)
+        _record_wave_failures(ctx, u, runs, failures)
+        if budget_error is not None:
+            raise budget_error
+        _resolve_wave_errors(pauses, failures)
+        if any(runs.get(t["id"], {}).get("status") != "completed" for t in prepared):
+            break
+    delegated = _maybe_dynamic_delegation(
+        ctx, ctx.store.load(u.unit_id), role, tasks, runs)
+    if delegated is not None:
+        return delegated
+    from agent_stack.flow import partial_delivery as PD
+    PD.apply_from_outputs_safe(ctx.store, ctx.topic, u.unit_id, role, tasks, runs)
+    stage_rows = _stage_rows_for(selected, runs)
+    u, material, check_evidence, tier, producer_models = _build_phase_material(
+        ctx, u, node, wt, tasks, selected, stage_rows, runs, producer_models)
+    if not selected:
+        return _phase_no_tasks(ctx, u, label)
+    direct = (str(u.execution_mode or "standard") == "direct"
+              and role == "executor"
+              and tier["policy"].get("skip_model_review") is not False)
+    if direct:
+        return _finish_direct_phase(ctx, u, node, role, stage_rows, runs, tasks)
+    return _finish_verified_phase(
+        ctx, u, node, role, label, gate, tasks, stage_rows, runs, tier,
+        material, check_evidence, producer_models)
 
 def _depth(ctx: QuadContext, u: QuadUnit) -> int:
     depth = 0

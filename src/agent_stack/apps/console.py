@@ -2528,247 +2528,266 @@ def settings() -> dict:
 
 
 # ── 动作 ────────────────────────────────────────────────────
+def _action_intervene(payload: dict, store, name: str, actor: str, who: str,
+                      claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import intervention as IV
+    iv = IV.submit(store, name,
+                   scope=str(payload.get("scope") or "topic"),
+                   target=str(payload.get("target") or ""),
+                   prompt=str(payload.get("prompt") or ""),
+                   mode=str(payload.get("mode") or "steer"),
+                   author=actor)
+    return {"ok": not iv.error, "id": iv.id, "why": iv.error,
+            "intervention": iv.to_dict()}
+
+
+def _action_quad_pause(payload: dict, store, name: str, actor: str, who: str,
+                       claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import quad_intervention as QI
+    unit_id = str(payload.get("unit_id") or payload.get("unit") or "").strip()
+    return QI.request_pause(
+        store, name, unit_id,
+        instruction=str(payload.get("instruction") or ""),
+        request_id=str(payload.get("request_id") or ""),
+        who=actor)
+
+
+def _action_quad_resume(payload: dict, store, name: str, actor: str,
+                        who: str, claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import quad_intervention as QI
+    unit_id = str(payload.get("unit_id") or payload.get("unit") or "").strip()
+    return QI.resume(
+        store, name, unit_id,
+        request_id=str(payload.get("request_id") or ""),
+        expected_epoch=int(payload.get("expected_epoch") or 0),
+        steer=str(payload.get("steer") or ""),
+        who=actor)
+
+
+def _action_quad_escalation_resolve(payload: dict, store, name: str,
+                                    actor: str, who: str,
+                                    claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import quad_escalation as QE
+    unit_id = str(payload.get("unit_id") or payload.get("unit") or "").strip()
+    evidence = payload.get("evidence") or []
+    if not isinstance(evidence, list):
+        return {"ok": False, "why": "evidence 必须是列表"}
+    return QE.resolve(
+        store, name, unit_id,
+        escalation_id=str(payload.get("escalation_id") or ""),
+        decision=str(payload.get("decision") or ""),
+        request_id=str(payload.get("request_id") or ""),
+        expected_rev=int(payload.get("expected_rev") or 0),
+        expected_epoch=int(payload.get("expected_epoch") or 0),
+        reason=str(payload.get("reason") or ""), evidence=evidence,
+        who=actor)
+
+
+def _action_pause(payload: dict, store, name: str, actor: str, who: str,
+                  claimed_author: str, act: str) -> dict:
+    t = store.load(name)
+    if t.engine_version == "quad_step_v1":
+        return {"ok": False, "why": "Quad Topic 请使用 quad_pause 指定 Unit"}
+    if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
+                   TopicPhase.LEGACY.value):
+        return {"ok": False, "why": f"{t.phase} 不能暂停"}
+    store.set_phase(name, TopicPhase.PAUSED.value,
+                    paused_by=PausedBy.MANUAL.value,
+                    paused_at_phase=t.phase)
+    store.append_event(name, {"event": "topic.paused",
+                              "by": PausedBy.MANUAL.value,
+                              "from": t.phase, "who": who})
+    return {"ok": True, "phase": TopicPhase.PAUSED.value}
+
+
+def _action_resume(payload: dict, store, name: str, actor: str, who: str,
+                   claimed_author: str, act: str) -> dict:
+    t = store.load(name)
+    if t.engine_version == "quad_step_v1":
+        return {"ok": False, "why": "Quad Topic 请使用 quad_resume 指定 Unit/request_id/epoch"}
+    if t.phase != TopicPhase.PAUSED.value:
+        return {"ok": False, "why": f"{name} 现在是 {t.phase}，不是 paused"}
+    back = t.paused_at_phase or TopicPhase.TAGGED.value
+    store.set_phase(name, back, paused_by="", paused_at_phase="")
+    store.append_event(name, {"event": "topic.resumed", "to": back,
+                              "who": who, "by": "human"})
+    return {"ok": True, "phase": back}
+
+
+def _action_close(payload: dict, store, name: str, actor: str, who: str,
+                  claimed_author: str, act: str) -> dict:
+    t = store.load(name)
+    if t.phase in (TopicPhase.CLOSED.value, TopicPhase.LEGACY.value):
+        return {"ok": False, "why": f"{t.phase} 不能终止"}
+    outcome = ((t.terminal_outcome or "failed")
+               if t.phase == TopicPhase.FAILED.value else "cancelled")
+    store.set_phase(name, TopicPhase.CLOSED.value,
+                    terminal_outcome=outcome,
+                    closed_reason=str(payload.get("reason")
+                                      or "人工终止")[:200])
+    store.append_event(name, {"event": "topic.closed", "by": who,
+                              "reason": "human", "outcome": outcome})
+    try:
+        from agent_stack.flow import delivery_dispatch as DD
+        DD.finalize_topic(store, name)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（收口失败留痕；finalize_topic 已落 pending 标记供对账重试）
+        store.append_event(name, {
+            "event": "delivery.finalize_failed",
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+    return {"ok": True, "phase": TopicPhase.CLOSED.value,
+            "outcome": outcome}
+
+
+def _action_nh_do(payload: dict, store, name: str, actor: str, who: str,
+                  claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import human_actions as HA
+    op = str(payload.get("op") or "").strip()
+    iid = str(payload.get("id") or "").strip()
+    if op == "resolve":
+        return HA.resolve(iid, note=str(payload.get("note") or ""),
+                          who=actor)
+    if op == "snooze":
+        try:
+            hours = min(max(int(payload.get("hours") or 168), 1), 168)
+        except (TypeError, ValueError):
+            hours = 168
+        return HA.snooze(iid, f"{hours}h", who=actor)
+    if op == "retry":
+        return HA.retry(iid, phase=str(payload.get("phase") or ""),
+                        who=actor, store=store)
+    if op == "recover":
+        return HA.recover(iid, phase=str(payload.get("phase") or ""),
+                          who=actor, store=store)
+    return {"ok": False, "why": f"未知待人工动作：{op!r}"}
+
+
+def _action_nh_sig(payload: dict, store, name: str, actor: str, who: str,
+                   claimed_author: str, act: str) -> dict:
+    if not (act in ("nh_resolve", "nh_snooze")):
+        return {"ok": False, "why": f"未知提醒动作：{act}"}
+    sig = str(payload.get("sig") or "").strip()
+    if not (8 <= len(sig) <= 40) or not all(
+            c in "0123456789abcdef" for c in sig):
+        return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
+    from agent_stack.flow import human_actions as HA
+    if act == "nh_resolve":
+        out = HA.resolve(sig, note=str(payload.get("note") or ""), who=actor)
+        what = "resolved"
+    else:
+        try:
+            hours = min(max(int(payload.get("hours") or 24), 1), 168)
+        except (TypeError, ValueError):
+            hours = 24
+        out = HA.snooze(sig, f"{hours}h", who=actor)
+        what = "snoozed"
+    if not out.get("ok"):
+        return {"ok": False, "sig": sig,
+                "why": str(out.get("why") or "处置失败")}
+    return {"ok": True, "sig": sig, "what": what,
+            "result": out.get("result") or "ok"}
+
+
+def _action_priority(payload: dict, store, name: str, actor: str, who: str,
+                     claimed_author: str, act: str) -> dict:
+    t = store.load(name)
+    if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
+                   TopicPhase.LEGACY.value):
+        return {"ok": False, "why": f"{t.phase} 不在队列里"}
+    store.boost(name, on=(act == "prioritize"))
+    store.append_event(name, {
+        "event": "queue.boosted" if act == "prioritize"
+                 else "queue.restored", "who": who})
+    pos = next((i for i, x in enumerate(store.open_topics())
+                if x.name == name), None)
+    return {"ok": True, "queue_pos": pos}
+
+
+def _action_submit(payload: dict, store, name: str, actor: str, who: str,
+                   claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import intake
+    goal = str(payload.get("goal") or "").strip()
+    if not goal:
+        return {"ok": False, "why": "目标为空"}
+    r = intake.submit(goal, origin="human",
+                      submitted_by=actor,
+                      channel="console", store=store,
+                      note=(f"claimed_author:{claimed_author}"
+                            if claimed_author else ""))
+    return {"ok": True, "topic": r.topic.name, "phase": r.topic.phase,
+            "priority": r.priority, "preempted": r.preempted}
+
+
+def _action_set_limit(payload: dict, store, name: str, actor: str, who: str,
+                      claimed_author: str, act: str) -> dict:
+    from agent_stack import limits as L
+    return L.set_value(str(payload.get("path") or ""),
+                       payload.get("value"), who=who)
+
+
+def _action_preset(payload: dict, store, name: str, actor: str, who: str,
+                   claimed_author: str, act: str) -> dict:
+    from agent_stack import limits as L
+    return L.apply_preset(str(payload.get("preset") or ""), who=who)
+
+
+def _action_outbox(payload: dict, store, name: str, actor: str, who: str,
+                   claimed_author: str, act: str) -> dict:
+    from agent_stack.store.outbox import Outbox
+    item = str(payload.get("item") or "").strip()
+    if not name or not item:
+        return {"ok": False, "why": "审批必须指定 topic 和 item"}
+    data = Outbox(store).decide(
+        name, item, approved=(act == "outbox_approve"), who=actor)
+    return {"ok": True, "topic": name, "id": item,
+            "state": data.get("state")}
+
+
+def _action_strategy(payload: dict, store, name: str, actor: str, who: str,
+                     claimed_author: str, act: str) -> dict:
+    from agent_stack.flow import strategy as S
+    item = str(payload.get("item") or "").strip()
+    if not item:
+        return {"ok": False, "why": "缺少提案 id"}
+    if act == "strategy_dismiss":
+        return S.dismiss(item, who=who)
+    return S.accept(store, item, who=who)
+
+
+_ACTION_HANDLERS = {
+    "intervene": _action_intervene,
+    "quad_pause": _action_quad_pause,
+    "quad_resume": _action_quad_resume,
+    "quad_escalation_resolve": _action_quad_escalation_resolve,
+    "pause": _action_pause,
+    "resume": _action_resume,
+    "close": _action_close,
+    "nh_do": _action_nh_do,
+    "nh_resolve": _action_nh_sig,
+    "nh_snooze": _action_nh_sig,
+    "prioritize": _action_priority,
+    "deprioritize": _action_priority,
+    "submit": _action_submit,
+    "set_limit": _action_set_limit,
+    "preset": _action_preset,
+    "outbox_approve": _action_outbox,
+    "outbox_reject": _action_outbox,
+    "strategy_accept": _action_strategy,
+    "strategy_dismiss": _action_strategy,
+}
+
+
 def _action(payload: dict, *, who: str = "web") -> dict:
-    """控制台写动作实现；公开入口负责失效缓存。
-
-    身份口径（审计不可冒充）：`who` 只由服务端调用方给（dashboard
-    handler 在令牌校验后固定传 "web"；CLI/测试传自己的主体名）。
-    请求体里的 author/who/origin/submitted_by 一律忽略——它们是
-    客户端自报，落进审计账本就等于允许冒充他人/冒充 autonomous
-    来源改优先级。submit 的 origin 因此固定 human（控制台就是
-    人工操作面）；author/submitted_by 记认证 actor（who="web"
-    时为 dashboard-token），payload 自报 author 只作
-    claimed_author 备注，永不作为身份。
-    """
-    from agent_stack.flow import intake, intervention as IV
-
+    """控制台写动作实现；公开入口负责失效缓存。"""
     store = TopicStore()
     act = str(payload.get("action") or "").strip()
     name = str(payload.get("topic") or "").strip()
-    # 身份只认认证口径：dashboard token 认证后 who="web"，审计身份记
-    # dashboard-token；payload 里的 author 是自报字符串，只作备注，
-    # 永不作为 actor（冒充他人批准/处置的旁路在此关闭）。
     actor = "dashboard-token" if who in ("web", "") else who
     claimed_author = str(payload.get("author") or "").strip()
-
     try:
-        if act == "intervene":
-            iv = IV.submit(store, name,
-                           scope=str(payload.get("scope") or "topic"),
-                           target=str(payload.get("target") or ""),
-                           prompt=str(payload.get("prompt") or ""),
-                           mode=str(payload.get("mode") or "steer"),
-                           author=actor)
-            return {"ok": not iv.error, "id": iv.id, "why": iv.error,
-                    "intervention": iv.to_dict()}
-
-        if act == "quad_pause":
-            from agent_stack.flow import quad_intervention as QI
-            unit_id = str(payload.get("unit_id") or payload.get("unit") or "").strip()
-            return QI.request_pause(
-                store, name, unit_id,
-                instruction=str(payload.get("instruction") or ""),
-                request_id=str(payload.get("request_id") or ""),
-                who=actor)
-
-        if act == "quad_resume":
-            from agent_stack.flow import quad_intervention as QI
-            unit_id = str(payload.get("unit_id") or payload.get("unit") or "").strip()
-            return QI.resume(
-                store, name, unit_id,
-                request_id=str(payload.get("request_id") or ""),
-                expected_epoch=int(payload.get("expected_epoch") or 0),
-                steer=str(payload.get("steer") or ""),
-                who=actor)
-
-        if act == "quad_escalation_resolve":
-            from agent_stack.flow import quad_escalation as QE
-            unit_id = str(payload.get("unit_id") or payload.get("unit") or "").strip()
-            evidence = payload.get("evidence") or []
-            if not isinstance(evidence, list):
-                return {"ok": False, "why": "evidence 必须是列表"}
-            return QE.resolve(
-                store, name, unit_id,
-                escalation_id=str(payload.get("escalation_id") or ""),
-                decision=str(payload.get("decision") or ""),
-                request_id=str(payload.get("request_id") or ""),
-                expected_rev=int(payload.get("expected_rev") or 0),
-                expected_epoch=int(payload.get("expected_epoch") or 0),
-                reason=str(payload.get("reason") or ""), evidence=evidence,
-                who=actor)
-
-        if act == "pause":
-            t = store.load(name)
-            if t.engine_version == "quad_step_v1":
-                return {"ok": False, "why": "Quad Topic 请使用 quad_pause 指定 Unit"}
-            if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
-                           TopicPhase.LEGACY.value):
-                return {"ok": False, "why": f"{t.phase} 不能暂停"}
-            store.set_phase(name, TopicPhase.PAUSED.value,
-                            paused_by=PausedBy.MANUAL.value,
-                            paused_at_phase=t.phase)
-            store.append_event(name, {"event": "topic.paused",
-                                      "by": PausedBy.MANUAL.value,
-                                      "from": t.phase, "who": who})
-            return {"ok": True, "phase": TopicPhase.PAUSED.value}
-
-        if act == "resume":
-            t = store.load(name)
-            if t.engine_version == "quad_step_v1":
-                return {"ok": False, "why": "Quad Topic 请使用 quad_resume 指定 Unit/request_id/epoch"}
-            if t.phase != TopicPhase.PAUSED.value:
-                return {"ok": False, "why": f"{name} 现在是 {t.phase}，不是 paused"}
-            back = t.paused_at_phase or TopicPhase.TAGGED.value
-            store.set_phase(name, back, paused_by="", paused_at_phase="")
-            store.append_event(name, {"event": "topic.resumed", "to": back,
-                                      "who": who, "by": "human"})
-            return {"ok": True, "phase": back}
-
-        if act == "close":
-            t = store.load(name)
-            if t.phase in (TopicPhase.CLOSED.value, TopicPhase.LEGACY.value):
-                return {"ok": False, "why": f"{t.phase} 不能终止"}
-            # 终态口径必须随相位一起落账：交付收口按 terminal_outcome 写回执
-            # 结论，缺省会被 build_payload 当成 succeeded——人工终止却被报
-            # 成"成功"。failed 的 topic 被关掉时保留失败口径；其余一律
-            # cancelled。
-            outcome = ((t.terminal_outcome or "failed")
-                       if t.phase == TopicPhase.FAILED.value else "cancelled")
-            store.set_phase(name, TopicPhase.CLOSED.value,
-                            terminal_outcome=outcome,
-                            closed_reason=str(payload.get("reason")
-                                              or "人工终止")[:200])
-            store.append_event(name, {"event": "topic.closed", "by": who,
-                                      "reason": "human", "outcome": outcome})
-            # 关单即收口：交付包与外部回执不能等维护任务补发（Quad 的
-            # 自动投影走的是同一条 finalize_topic）。失败留痕，不回滚终止。
-            try:
-                from agent_stack.flow import delivery_dispatch as DD
-                DD.finalize_topic(store, name)
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（收口失败留痕；finalize_topic 已落 pending 标记供对账重试）
-                store.append_event(name, {
-                    "event": "delivery.finalize_failed",
-                    "why": f"{type(exc).__name__}: {exc}"[:240]})
-            return {"ok": True, "phase": TopicPhase.CLOSED.value,
-                    "outcome": outcome}
-
-        if act == "nh_do":
-            # 与 CLI `agent-stack needs-human` 同源：全部委托
-            # flow.human_actions（resolve/snooze/retry/recover），
-            # 账本与审计口径一致。旧 nh_resolve/nh_snooze sig 别名
-            # 保留兼容，但同走 human_actions 审计路径（见下）。
-            from agent_stack.flow import human_actions as HA
-
-            op = str(payload.get("op") or "").strip()
-            iid = str(payload.get("id") or "").strip()
-            if op == "resolve":
-                return HA.resolve(iid, note=str(payload.get("note") or ""),
-                                  who=actor)
-            if op == "snooze":
-                try:
-                    hours = min(max(int(payload.get("hours") or 168), 1), 168)
-                except (TypeError, ValueError):
-                    hours = 168
-                return HA.snooze(iid, f"{hours}h", who=actor)
-            if op == "retry":
-                return HA.retry(iid,
-                                phase=str(payload.get("phase") or ""),
-                                who=actor, store=store)
-            if op == "recover":
-                # 隔离区一键恢复（Q 编号或 topic 名），与 CLI recover
-                # 对齐；以前控制台没有这个动作，隔离只能去敲 CLI。
-                return HA.recover(iid,
-                                  phase=str(payload.get("phase") or ""),
-                                  who=actor, store=store)
-            return {"ok": False, "why": f"未知待人工动作：{op!r}"}
-
-        if act in ("nh_resolve", "nh_snooze"):
-            # 旧 sig 别名保留兼容，但与 nh_do 同走
-            # flow.human_actions（sig 定位、审计先行落哈希链），
-            # 不再直接改 needs-human.jsonl 绕过审计；返回形状
-            # 保持 {ok, sig, what} 兼容前端。
-            sig = str(payload.get("sig") or "").strip()
-            if not (8 <= len(sig) <= 40) or not all(
-                    c in "0123456789abcdef" for c in sig):
-                return {"ok": False, "why": "sig 无效（8-40 位 hex）"}
-            from agent_stack.flow import human_actions as HA
-
-            if act == "nh_resolve":
-                out = HA.resolve(sig, note=str(payload.get("note") or ""),
-                                 who=actor)
-                what = "resolved"
-            else:
-                try:
-                    hours = min(max(int(payload.get("hours") or 24), 1), 168)
-                except (TypeError, ValueError):
-                    hours = 24
-                out = HA.snooze(sig, f"{hours}h", who=actor)
-                what = "snoozed"
-            if not out.get("ok"):
-                return {"ok": False, "sig": sig,
-                        "why": str(out.get("why") or "处置失败")}
-            return {"ok": True, "sig": sig, "what": what,
-                    "result": out.get("result") or "ok"}
-
-        if act in ("prioritize", "deprioritize"):
-            # 队列调序：同优先级内提前/恢复 FIFO。只动排序不动优先级——
-            # P0 内部人/外部的先后是"队列形式，可自由调换"（用户设计）。
-            t = store.load(name)
-            if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
-                           TopicPhase.LEGACY.value):
-                return {"ok": False, "why": f"{t.phase} 不在队列里"}
-            store.boost(name, on=(act == "prioritize"))
-            store.append_event(name, {
-                "event": "queue.boosted" if act == "prioritize"
-                         else "queue.restored", "who": who})
-            pos = next((i for i, x in enumerate(store.open_topics())
-                        if x.name == name), None)
-            return {"ok": True, "queue_pos": pos}
-
-        if act == "submit":
-            goal = str(payload.get("goal") or "").strip()
-            if not goal:
-                return {"ok": False, "why": "目标为空"}
-            # origin 固定 human：payload 自报 origin 可冒充
-            # autonomous 改优先级，永不采信；claimed_author
-            # 只作备注落 note，submitted_by 记认证 actor。
-            r = intake.submit(goal, origin="human",
-                              submitted_by=actor,
-                              channel="console", store=store,
-                              note=(f"claimed_author:{claimed_author}"
-                                    if claimed_author else ""))
-            return {"ok": True, "topic": r.topic.name, "phase": r.topic.phase,
-                    "priority": r.priority, "preempted": r.preempted}
-
-        if act == "set_limit":
-            from agent_stack import limits as L
-            return L.set_value(str(payload.get("path") or ""),
-                               payload.get("value"), who=who)
-
-        if act == "preset":
-            from agent_stack import limits as L
-            return L.apply_preset(str(payload.get("preset") or ""), who=who)
-
-        if act in ("outbox_approve", "outbox_reject"):
-            from agent_stack.store.outbox import Outbox
-            item = str(payload.get("item") or "").strip()
-            if not name or not item:
-                return {"ok": False, "why": "审批必须指定 topic 和 item"}
-            data = Outbox(store).decide(
-                name, item, approved=(act == "outbox_approve"), who=actor)
-            return {"ok": True, "topic": name, "id": item,
-                    "state": data.get("state")}
-
-        if act in ("strategy_accept", "strategy_dismiss"):
-            from agent_stack.flow import strategy as S
-            item = str(payload.get("item") or "").strip()
-            if not item:
-                return {"ok": False, "why": "缺少提案 id"}
-            if act == "strategy_dismiss":
-                return S.dismiss(item, who=who)
-            return S.accept(store, item, who=who)
-
-        return {"ok": False, "why": f"未知动作：{act}"}
+        handler = _ACTION_HANDLERS.get(act)
+        if handler is None:
+            return {"ok": False, "why": f"未知动作：{act}"}
+        return handler(payload, store, name, actor, who, claimed_author, act)
     except (ValueError, KeyError) as exc:
         return {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:  # noqa: BLE001

@@ -822,6 +822,125 @@ def plan_advisories(tasks: list[dict]) -> list[str]:
     return out[:12]
 
 
+def _plan_role_problems(t: dict, roles: set[str], can) -> list[str]:
+    probs: list[str] = []
+    role = role_of(t)
+    if role not in roles:
+        probs.append(f"未知角色：{role}")
+    elif can is not None and role not in can:
+        probs.append(f"角色 {role} 在注册表里但流程跑不起来（没有 Agent 实现），"
+                     f"能派：{'、'.join(sorted(can))}")
+    return probs
+
+
+def _plan_shape_problems(t: dict, require_part: bool) -> list[str]:
+    # 工作流形状声明校验（2026-11-14）：flow 枚举 / stage 非负整数
+    probs: list[str] = []
+    fv = str(t.get("flow") or "").strip().lower()
+    if fv and fv not in ("direct", "review"):
+        probs.append(f"flow={fv!r} 不是 direct|review")
+    try:
+        if int(t.get("stage") or 0) < 0:
+            probs.append("stage 不能为负")
+    except (TypeError, ValueError):
+        probs.append("stage 必须是整数")
+    if require_part and not str(t.get("part") or "").strip():
+        probs.append("part 为空（无法判断属于哪个部分）")
+    return probs
+
+
+def _plan_write_problems(ws: list[str], frozen: list[str] | None) -> list[str]:
+    probs: list[str] = []
+    if not ws:
+        probs.append("write_set 为空（没有产出物，无法验证）")
+    for raw in ws:
+        try:
+            rel = WP.normalize_write_path(raw)
+        except ValueError:
+            normalized_raw = str(raw).strip().replace("\\", "/")
+            if normalized_raw.startswith("/") or re.match(
+                    r"^[A-Za-z]:", normalized_raw):
+                probs.append(f"绝对路径：{raw}")
+            elif not normalized_raw:
+                probs.append(f"路径为空：{raw!r}")
+            else:
+                probs.append(f"路径越界或不是安全相对路径：{raw}")
+            continue
+        if rel.startswith(".git/"):
+            probs.append(f"目标是 .git 内部路径：{raw}")
+    hits = frozen_match(ws, frozen or [])
+    if hits:
+        probs.append(f"目标是冻结区文件，不许自主改动：{'、'.join(hits[:3])}")
+    return probs
+
+
+def _plan_dep_problems(t: dict, ids: set[str]) -> list[str]:
+    probs: list[str] = []
+    for dep in (t.get("depends_on") or []):
+        if str(dep) not in ids:
+            probs.append(f"依赖的任务不存在：{dep}")
+    return probs
+
+
+def _plan_verify_problems(t: dict, ws: list[str],
+                          owners: dict[str, str]) -> list[str]:
+    probs: list[str] = []
+    given = [str(c) for c in (t.get("verify_commands") or []) if str(c).strip()]
+    if given and all(toothless_verify(c) for c in given):
+        probs.append("验证命令全部恒真（失败也返回 0）")
+    ph = [f"{c[:60]}（{placeholder_verify(c)}）" for c in given
+          if placeholder_verify(c)]
+    if ph:
+        probs.append("验收命令含占位/示例地址：" + "；".join(ph[:2]))
+    junk = [c for c in given if _JUNK_VERIFY_RX.match(str(c).strip())]
+    if junk:
+        probs.append("验收命令不是可执行命令（像状态词）："
+                     + "；".join(c[:40] for c in junk[:2]))
+    own = {norm_rel(x) for x in ws}
+    read = {norm_rel(x) for x in (t.get("read_set") or [])}
+    deps = {str(d) for d in (t.get("depends_on") or [])}
+    for pth, owner in _cross_slice_refs(t, owners):
+        if pth not in own and pth not in read and owner not in deps:
+            probs.append(f"验收命令引用 {owner} 的产物 {pth} 却没有依赖它"
+                         "（跑到的时机它可能还不存在）：加 depends_on，"
+                         "或把它写进本任务 write_set")
+    for c in given:
+        why = _malformed_verify(c)
+        if why:
+            probs.append(f"验收命令本身是坏的（{c[:60]}）：{why}——"
+                         "换一条语法完整、能失败、验得到产物的命令")
+            break
+    return probs
+
+
+def _plan_outreach_problems(t: dict, ws: list[str]) -> list[str]:
+    probs: list[str] = []
+    approval = str(t.get("approval") or "").strip().lower()
+    if approval and approval != "external_contact":
+        probs.append(f"未知审批类型：{approval}")
+    if (not approval and _OUTREACH_HINT.search(
+            f"{t.get('part') or ''} {t.get('goal') or ''}")):
+        probs.append("疑似对外发送动作，必须标 approval=external_contact "
+                     "并给出收件人/正文/证据路径；不得自行联系")
+    if approval == "external_contact":
+        outreach = t.get("outreach") if isinstance(t.get("outreach"), dict) else {}
+        if not (outreach.get("recipients") or []):
+            probs.append("external_contact 缺 recipients（收件人名单）")
+        if not str(outreach.get("channel") or "").strip():
+            probs.append("external_contact 缺 channel（邮件/私信/表单…）")
+        if not str(outreach.get("body") or "").strip():
+            probs.append("external_contact 缺 body（发送内容）")
+        try:
+            min_records = int(outreach.get("min_records") or 0)
+        except (TypeError, ValueError):
+            min_records = 0
+        if min_records < 1:
+            probs.append("external_contact 缺 min_records（至少几条可核记录）")
+        if "outreach/evidence.jsonl" not in [norm_rel(x) for x in ws]:
+            probs.append("external_contact 的 write_set 必须包含 outreach/evidence.jsonl")
+    return probs
+
+
 def check_plan(tasks: list[dict], *, require_part: bool = False,
                frozen: list[str] | None = None,
                runnable: list[str] | tuple[str, ...] | None = None,
@@ -868,96 +987,15 @@ def check_plan(tasks: list[dict], *, require_part: bool = False,
                 owners.setdefault(_rel, _tid)
     for t in tasks:
         tid = str(t.get("id") or "")
-        probs: list[str] = []
-        role = role_of(t)
-        if role not in roles:
-            probs.append(f"未知角色：{role}")
-        elif can is not None and role not in can:
-            probs.append(f"角色 {role} 在注册表里但流程跑不起来（没有 Agent 实现），"
-                         f"能派：{'、'.join(sorted(can))}")
-        # 工作流形状声明校验（2026-11-14）：flow 枚举 / stage 非负整数
-        _fv = str(t.get("flow") or "").strip().lower()
-        if _fv and _fv not in ("direct", "review"):
-            probs.append(f"flow={_fv!r} 不是 direct|review")
-        try:
-            if int(t.get("stage") or 0) < 0:
-                probs.append("stage 不能为负")
-        except (TypeError, ValueError):
-            probs.append("stage 必须是整数")
-        if require_part and not str(t.get("part") or "").strip():
-            probs.append("part 为空（无法判断属于哪个部分）")
         ws = [str(x).strip() for x in (t.get("write_set") or []) if str(x).strip()]
-        if not ws:
-            probs.append("write_set 为空（没有产出物，无法验证）")
-        for raw in ws:
-            try:
-                rel = WP.normalize_write_path(raw)
-            except ValueError:
-                normalized_raw = str(raw).strip().replace("\\", "/")
-                if normalized_raw.startswith("/") or re.match(
-                        r"^[A-Za-z]:", normalized_raw):
-                    probs.append(f"绝对路径：{raw}")
-                elif not normalized_raw:
-                    probs.append(f"路径为空：{raw!r}")
-                else:
-                    probs.append(f"路径越界或不是安全相对路径：{raw}")
-                continue
-            if rel.startswith(".git/"):
-                probs.append(f"目标是 .git 内部路径：{raw}")
-        hits = frozen_match(ws, frozen or [])
-        if hits:
-            probs.append(f"目标是冻结区文件，不许自主改动：{'、'.join(hits[:3])}")
-        for dep in (t.get("depends_on") or []):
-            if str(dep) not in ids:
-                probs.append(f"依赖的任务不存在：{dep}")
-        given = [str(c) for c in (t.get("verify_commands") or []) if str(c).strip()]
-        if given and all(toothless_verify(c) for c in given):
-            probs.append("验证命令全部恒真（失败也返回 0）")
-        ph = [f"{c[:60]}（{placeholder_verify(c)}）" for c in given
-              if placeholder_verify(c)]
-        if ph:
-            probs.append("验收命令含占位/示例地址：" + "；".join(ph[:2]))
-        junk = [c for c in given if _JUNK_VERIFY_RX.match(str(c).strip())]
-        if junk:
-            probs.append("验收命令不是可执行命令（像状态词）："
-                         + "；".join(c[:40] for c in junk[:2]))
-        _own = {norm_rel(x) for x in ws}
-        _read = {norm_rel(x) for x in (t.get("read_set") or [])}
-        _deps = {str(d) for d in (t.get("depends_on") or [])}
-        for pth, owner in _cross_slice_refs(t, owners):
-            if pth not in _own and pth not in _read and owner not in _deps:
-                probs.append(f"验收命令引用 {owner} 的产物 {pth} 却没有依赖它"
-                             "（跑到的时机它可能还不存在）：加 depends_on，"
-                             "或把它写进本任务 write_set")
-        for c in given:
-            why = _malformed_verify(c)
-            if why:
-                probs.append(f"验收命令本身是坏的（{c[:60]}）：{why}——"
-                             "换一条语法完整、能失败、验得到产物的命令")
-                break
-        approval = str(t.get("approval") or "").strip().lower()
-        if approval and approval != "external_contact":
-            probs.append(f"未知审批类型：{approval}")
-        if (not approval and _OUTREACH_HINT.search(
-                f"{t.get('part') or ''} {t.get('goal') or ''}")):
-            probs.append("疑似对外发送动作，必须标 approval=external_contact "
-                         "并给出收件人/正文/证据路径；不得自行联系")
-        if approval == "external_contact":
-            outreach = t.get("outreach") if isinstance(t.get("outreach"), dict) else {}
-            if not (outreach.get("recipients") or []):
-                probs.append("external_contact 缺 recipients（收件人名单）")
-            if not str(outreach.get("channel") or "").strip():
-                probs.append("external_contact 缺 channel（邮件/私信/表单…）")
-            if not str(outreach.get("body") or "").strip():
-                probs.append("external_contact 缺 body（发送内容）")
-            try:
-                min_records = int(outreach.get("min_records") or 0)
-            except (TypeError, ValueError):
-                min_records = 0
-            if min_records < 1:
-                probs.append("external_contact 缺 min_records（至少几条可核记录）")
-            if "outreach/evidence.jsonl" not in [norm_rel(x) for x in ws]:
-                probs.append("external_contact 的 write_set 必须包含 outreach/evidence.jsonl")
+        probs = (
+            _plan_role_problems(t, roles, can)
+            + _plan_shape_problems(t, require_part)
+            + _plan_write_problems(ws, frozen)
+            + _plan_dep_problems(t, ids)
+            + _plan_verify_problems(t, ws, owners)
+            + _plan_outreach_problems(t, ws)
+        )
         if probs:
             bad[tid] = probs
     for tid, why in _chain_depth_problems(tasks):

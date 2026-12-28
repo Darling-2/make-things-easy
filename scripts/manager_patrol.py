@@ -108,185 +108,191 @@ def _is_paused(t) -> bool:
     return bool(getattr(t, "paused_by", ""))
 
 
+def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
+    finished = {"succeeded"}
+    # ① closed/failed 但工作流没收敛（含"陪葬的 pending"）
+    if t.phase in ("closed", "failed"):
+        unfinished = [w for w in wss if w.state not in finished]
+        if unfinished:
+            out.append({
+                "signal": "closed_unfinished", "topic": t.name,
+                "ws": [w.id for w in unfinished],
+                "detail": f"phase={t.phase}({t.closed_reason or t.failed_at_phase}) "
+                          f"但有 {len(unfinished)} 个工作流未收敛: "
+                          + ", ".join(f"{w.id}:{w.state}({_rounds_of(w)}轮)"
+                                      for w in unfinished),
+                "age_h": round(_age_h(t.updated_at), 1),
+            })
+    # ② 在飞失联：running 的工作流 + topic 久无更新
+    if t.phase not in ("closed", "failed", "paused"):
+        stale = [w for w in wss if w.state == "running"]
+        if stale and _age_h(t.updated_at) > MIN_AGE_H["stale_running"]:
+            out.append({
+                "signal": "stale_running", "topic": t.name,
+                "ws": [w.id for w in stale],
+                "detail": f"running 工作流 {len(stale)} 个但 topic 已 "
+                          f"{_age_h(t.updated_at):.1f}h 无更新",
+                "age_h": round(_age_h(t.updated_at), 1),
+            })
+    # ③ 烧尽：非 closed topic 全部工作流卡死且轮数燃尽
+    if t.phase not in ("closed", "legacy") and wss and \
+            all(s in ("stalled", "blocked") for s in states) and \
+            max((_rounds_of(w) for w in wss), default=0) >= 3:
+        out.append({
+            "signal": "stalled_burnout", "topic": t.name,
+            "ws": [w.id for w in wss],
+            "detail": f"全部 {len(wss)} 个工作流 stalled/blocked，"
+                      f"最高 {max(_rounds_of(w) for w in wss)} 轮",
+            "age_h": round(_age_h(t.updated_at), 1),
+        })
+    # ④ 参与缺岗：pending 0 轮且该角色从无会话（该来的 agent 没来过）
+    if t.phase not in ("closed", "failed", "paused", "legacy"):
+        try:
+            sess = CONSOLE.sessions(store, t.name)
+        except Exception:  # noqa: swallow（会话库读不到：这一信号跳过，其余照扫）
+            sess = []
+        seen_roles = {str(s.get("role") or "").split(":")[0] for s in sess}
+        idle = [w for w in wss if w.state == "pending" and not _rounds_of(w)
+                and w.agent not in seen_roles]
+        if idle:
+            out.append({
+                "signal": "never_dispatched", "topic": t.name,
+                "ws": [w.id for w in idle],
+                "detail": f"pending 0 轮且 {set(w.agent for w in idle)} "
+                          f"从无会话参与（该来的角色没来）",
+                "age_h": round(_age_h(t.updated_at), 1),
+            })
+
+
+def _scan_quad(store: TopicStore, t, out: list[dict]) -> None:
+    # ④b Quad 巡检：Quad 没有 legacy workstreams，旧信号看不到它的
+    # 未收敛/失联/烧尽；这里直接读活跃 nodes 的单元真实状态。
+    is_quad = getattr(t, "engine_version", "") == QUAD_ENGINE
+    quad_units: list = []
+    quad_disposed: dict = {}
+    quad_qs = None
+    if is_quad:
+        try:
+            from agent_stack.store.quad import QuadStore
+            from agent_stack.flow import delivery_standard as DS
+            quad_qs = QuadStore(store, t.name)
+            quad_units = [u for u in quad_qs.list()
+                          if u.control_state != "retired"
+                          and not str(u.superseded_by or "")]
+            if t.phase in ("closed", "failed"):
+                quad_disposed = DS.partial_dispositions(store, t.name, quad_units)
+        except Exception:  # noqa: swallow（Quad 账读不到：旧信号跳过，其余照扫）
+            quad_units = []
+    if is_quad and quad_units:
+        unfinished_units = [u for u in quad_units
+                            if u.phase != "COMPLETED"
+                            and u.unit_id not in quad_disposed]
+        if (t.phase in ("closed", "failed")
+                and "跳过续做" not in str(t.closed_reason or "")
+                and "部分交付" not in str(t.closed_reason or "")
+                and unfinished_units):
+            out.append({
+                "signal": "closed_unfinished", "topic": t.name,
+                "ws": [u.unit_id for u in unfinished_units],
+                "detail": (f"Quad phase={t.phase} 但有 "
+                           f"{len(unfinished_units)} 个活跃 Unit 未收敛/未合法处置: "
+                           + ", ".join(f"{u.unit_id}:{u.phase}"
+                                       for u in unfinished_units)),
+                "age_h": round(_age_h(t.updated_at), 1),
+            })
+        if (t.phase not in ("closed", "failed", "paused")
+                and _age_h(t.updated_at) > MIN_AGE_H["stale_running"]
+                and unfinished_units):
+            out.append({
+                "signal": "stale_running", "topic": t.name,
+                "ws": [u.unit_id for u in unfinished_units],
+                "detail": (f"Quad {len(unfinished_units)} 个 Unit 未完成但 topic 已 "
+                           f"{_age_h(t.updated_at):.1f}h 无更新: "
+                           + ", ".join(f"{u.unit_id}:{u.phase}"
+                                       for u in unfinished_units[:6])),
+                "age_h": round(_age_h(t.updated_at), 1),
+            })
+        if (t.phase not in ("closed", "failed", "paused")
+                and unfinished_units
+                and all(u.schedule_state in ("stalled", "blocked")
+                        for u in unfinished_units)
+                and max((_rounds_of(u) for u in unfinished_units),
+                        default=0) >= 3):
+            out.append({
+                "signal": "stalled_burnout", "topic": t.name,
+                "ws": [u.unit_id for u in unfinished_units],
+                "detail": (f"Quad 全部 {len(unfinished_units)} 个活跃 Unit "
+                           f"blocked/stalled，最高 "
+                           f"{max(_rounds_of(u) for u in unfinished_units)} 轮"),
+                "age_h": round(_age_h(t.updated_at), 1),
+            })
+    # ⑤ Quad 失败升级：等待树外 Topic Manager 自动治理裁决
+    if is_quad and quad_qs is not None:
+        try:
+            qs = quad_qs
+            for unit in qs.list():
+                for record in qs.list_escalations(unit.unit_id):
+                    if record.get("status") != "open":
+                        continue
+                    esc_age = _age_h(record.get("created_at"))
+                    out.append({
+                        "signal": "quad_escalation", "topic": t.name,
+                        "ws": [unit.unit_id], "unit_id": unit.unit_id,
+                        "escalation_id": record.get("escalation_id"),
+                        "detail": (f"Unit {unit.unit_id} 失败升级 "
+                                   f"{record.get('escalation_id')} "
+                                   f"cause={record.get('cause')} "
+                                   f"gate={record.get('gate')} "
+                                   f"reason={str(record.get('reason') or '')[:120]}"),
+                        "age_h": round(esc_age, 2),
+                    })
+        except Exception:  # noqa: swallow（Quad 账本读不到：这一信号跳过，其余照扫）
+            pass
+
+
+def _scan_needs_human(out: list[dict]) -> None:
+    # ⑥ 转人工积压：needs-human 里躺了 48h+ 的（走 StatePort 行级读）
+    if not (LIFE / "needs-human.jsonl").exists():
+        return
+    try:
+        for row in PSTATE.JsonState(LIFE).read_lines(
+                "needs-human.jsonl", limit=40):
+            # 已拍板的（带 resolved 块，如 2026-11-13 供应链三包逐包升级）
+            # 不算积压：控制台的 needs_human 计数会看 resolved，这里不看
+            # 就成了两边对不上——控制台 0、巡检却报"76h 无人复核"。
+            if row.get("resolved"):
+                continue
+            age = _age_h(row.get("at") or row.get("ts"))
+            if age > 48:
+                out.append({
+                    "signal": "needs_human_backlog", "topic": row.get("topic", "?"),
+                    "ws": [],
+                    "detail": f"转人工 {age:.0f}h 无人复核",
+                    "age_h": round(age, 1),
+                })
+    except OSError:  # noqa: swallow（账本读不到：少一节）
+        pass
+
+
 def scan(store: TopicStore) -> list[dict]:
     """第一段：纯程序扫描。返回异常清单，每条 {signal, topic, ws, detail}。"""
     out: list[dict] = []
     for t in store.list():
         if t.phase in ("legacy", "quarantined"):
             continue
-        wss = store.load_workstreams(t.name)
-        states = [w.state for w in wss]
-        finished = {"succeeded"}
-
-        # ① closed/failed 但工作流没收敛（含"陪葬的 pending"）
         # 跳过续做/部分交付是**合法结局**（2026-11-07 口径 73917d1：不需要人
         # 的环节不存在，过不去的部分主动取消、报告如实声明）——其中的
         # cancelled 不是"未收敛"，是决定。巡检把它们当异常反复复活，
         # 实测 wp7e-ops-kit 一天被恢复 4 次、同一条任务在列表里反复出现。
-        if t.phase in ("closed", "failed") and                 ("跳过续做" in str(t.closed_reason or "")
-                 or "部分交付" in str(t.closed_reason or "")):
+        if t.phase in ("closed", "failed") and (
+                "跳过续做" in str(t.closed_reason or "")
+                or "部分交付" in str(t.closed_reason or "")):
             continue
-        if t.phase in ("closed", "failed"):
-            unfinished = [w for w in wss if w.state not in finished]
-            if unfinished:
-                out.append({
-                    "signal": "closed_unfinished", "topic": t.name,
-                    "ws": [w.id for w in unfinished],
-                    "detail": f"phase={t.phase}({t.closed_reason or t.failed_at_phase}) "
-                              f"但有 {len(unfinished)} 个工作流未收敛: "
-                              + ", ".join(f"{w.id}:{w.state}({_rounds_of(w)}轮)"
-                                          for w in unfinished),
-                    "age_h": round(_age_h(t.updated_at), 1),
-                })
-
-        # ② 在飞失联：running 的工作流 + topic 久无更新
-        if t.phase not in ("closed", "failed", "paused"):
-            stale = [w for w in wss if w.state == "running"]
-            if stale and _age_h(t.updated_at) > MIN_AGE_H["stale_running"]:
-                out.append({
-                    "signal": "stale_running", "topic": t.name,
-                    "ws": [w.id for w in stale],
-                    "detail": f"running 工作流 {len(stale)} 个但 topic 已 "
-                              f"{_age_h(t.updated_at):.1f}h 无更新",
-                    "age_h": round(_age_h(t.updated_at), 1),
-                })
-
-        # ③ 烧尽：非 closed topic 全部工作流卡死且轮数燃尽
-        if t.phase not in ("closed", "legacy") and wss and \
-                all(s in ("stalled", "blocked") for s in states) and \
-                max((_rounds_of(w) for w in wss), default=0) >= 3:
-            out.append({
-                "signal": "stalled_burnout", "topic": t.name,
-                "ws": [w.id for w in wss],
-                "detail": f"全部 {len(wss)} 个工作流 stalled/blocked，"
-                          f"最高 {max(_rounds_of(w) for w in wss)} 轮",
-                "age_h": round(_age_h(t.updated_at), 1),
-            })
-
-        # ④ 参与缺岗：pending 0 轮且该角色从无会话（该来的 agent 没来过）
-        if t.phase not in ("closed", "failed", "paused", "legacy"):
-            try:
-                sess = CONSOLE.sessions(store, t.name)
-            except Exception:  # noqa: swallow（会话库读不到：这一信号跳过，其余照扫）
-                sess = []
-            seen_roles = {str(s.get("role") or "").split(":")[0] for s in sess}
-            idle = [w for w in wss if w.state == "pending" and not _rounds_of(w)
-                    and w.agent not in seen_roles]
-            if idle:
-                out.append({
-                    "signal": "never_dispatched", "topic": t.name,
-                    "ws": [w.id for w in idle],
-                    "detail": f"pending 0 轮且 {set(w.agent for w in idle)} "
-                              f"从无会话参与（该来的角色没来）",
-                    "age_h": round(_age_h(t.updated_at), 1),
-                })
-
-        # ④b Quad 巡检：Quad 没有 legacy workstreams，旧信号看不到它的
-        # 未收敛/失联/烧尽；这里直接读活跃 nodes 的单元真实状态。
-        is_quad = getattr(t, "engine_version", "") == QUAD_ENGINE
-        quad_units: list = []
-        quad_disposed: dict = {}
-        quad_qs = None
-        if is_quad:
-            try:
-                from agent_stack.store.quad import QuadStore
-                from agent_stack.flow import delivery_standard as DS
-                quad_qs = QuadStore(store, t.name)
-                quad_units = [u for u in quad_qs.list()
-                              if u.control_state != "retired"
-                              and not str(u.superseded_by or "")]
-                if t.phase in ("closed", "failed"):
-                    quad_disposed = DS.partial_dispositions(store, t.name, quad_units)
-            except Exception:  # noqa: swallow（Quad 账读不到：旧信号跳过，其余照扫）
-                quad_units = []
-        if is_quad and quad_units:
-            unfinished_units = [u for u in quad_units
-                                if u.phase != "COMPLETED"
-                                and u.unit_id not in quad_disposed]
-            if (t.phase in ("closed", "failed")
-                    and "跳过续做" not in str(t.closed_reason or "")
-                    and "部分交付" not in str(t.closed_reason or "")
-                    and unfinished_units):
-                out.append({
-                    "signal": "closed_unfinished", "topic": t.name,
-                    "ws": [u.unit_id for u in unfinished_units],
-                    "detail": (f"Quad phase={t.phase} 但有 "
-                               f"{len(unfinished_units)} 个活跃 Unit 未收敛/未合法处置: "
-                               + ", ".join(f"{u.unit_id}:{u.phase}"
-                                           for u in unfinished_units)),
-                    "age_h": round(_age_h(t.updated_at), 1),
-                })
-            if (t.phase not in ("closed", "failed", "paused")
-                    and _age_h(t.updated_at) > MIN_AGE_H["stale_running"]
-                    and unfinished_units):
-                out.append({
-                    "signal": "stale_running", "topic": t.name,
-                    "ws": [u.unit_id for u in unfinished_units],
-                    "detail": (f"Quad {len(unfinished_units)} 个 Unit 未完成但 topic 已 "
-                               f"{_age_h(t.updated_at):.1f}h 无更新: "
-                               + ", ".join(f"{u.unit_id}:{u.phase}"
-                                           for u in unfinished_units[:6])),
-                    "age_h": round(_age_h(t.updated_at), 1),
-                })
-            if (t.phase not in ("closed", "failed", "paused")
-                    and unfinished_units
-                    and all(u.schedule_state in ("stalled", "blocked")
-                            for u in unfinished_units)
-                    and max((_rounds_of(u) for u in unfinished_units),
-                            default=0) >= 3):
-                out.append({
-                    "signal": "stalled_burnout", "topic": t.name,
-                    "ws": [u.unit_id for u in unfinished_units],
-                    "detail": (f"Quad 全部 {len(unfinished_units)} 个活跃 Unit "
-                               f"blocked/stalled，最高 "
-                               f"{max(_rounds_of(u) for u in unfinished_units)} 轮"),
-                    "age_h": round(_age_h(t.updated_at), 1),
-                })
-
-        # ⑤ Quad 失败升级：等待树外 Topic Manager 自动治理裁决
-        if is_quad and quad_qs is not None:
-            try:
-                qs = quad_qs
-                for unit in qs.list():
-                    for record in qs.list_escalations(unit.unit_id):
-                        if record.get("status") != "open":
-                            continue
-                        esc_age = _age_h(record.get("created_at"))
-                        out.append({
-                            "signal": "quad_escalation", "topic": t.name,
-                            "ws": [unit.unit_id], "unit_id": unit.unit_id,
-                            "escalation_id": record.get("escalation_id"),
-                            "detail": (f"Unit {unit.unit_id} 失败升级 "
-                                       f"{record.get('escalation_id')} "
-                                       f"cause={record.get('cause')} "
-                                       f"gate={record.get('gate')} "
-                                       f"reason={str(record.get('reason') or '')[:120]}"),
-                            "age_h": round(esc_age, 2),
-                        })
-            except Exception:  # noqa: swallow（Quad 账本读不到：这一信号跳过，其余照扫）
-                pass
-
-    # ⑥ 转人工积压：needs-human 里躺了 48h+ 的（走 StatePort 行级读）
-    if (LIFE / "needs-human.jsonl").exists():
-        try:
-            for row in PSTATE.JsonState(LIFE).read_lines(
-                    "needs-human.jsonl", limit=40):
-                # 已拍板的（带 resolved 块，如 2026-11-13 供应链三包逐包升级）
-                # 不算积压：控制台的 needs_human 计数会看 resolved，这里不看
-                # 就成了两边对不上——控制台 0、巡检却报"76h 无人复核"。
-                if row.get("resolved"):
-                    continue
-                age = _age_h(row.get("at") or row.get("ts"))
-                if age > 48:
-                    out.append({
-                        "signal": "needs_human_backlog", "topic": row.get("topic", "?"),
-                        "ws": [],
-                        "detail": f"转人工 {age:.0f}h 无人复核",
-                        "age_h": round(age, 1),
-                    })
-        except OSError:  # noqa: swallow（账本读不到：少一节）
-            pass
-
+        wss = store.load_workstreams(t.name)
+        states = [w.state for w in wss]
+        _scan_legacy(store, t, wss, states, out)
+        _scan_quad(store, t, out)
+    _scan_needs_human(out)
     # 新鲜异常滤掉（引擎正在干），paused_by 人手的不碰
     store_rows = {t.name: t for t in store.list()}
     return [a for a in out

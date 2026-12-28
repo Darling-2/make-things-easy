@@ -3417,30 +3417,11 @@ def metrics() -> str:
 
 
 # ── 执行者：本机可用 CLI agent / 路由 / 沙箱（只读）───────────────
-def agents_overview(*, probe: bool = False) -> dict:
-    """执行者视图：本机能干活的是谁、怎么路由、沙箱怎么管（只读）。
-
-    数据源全是既有事实源，不另立口径：
-      · `agents/registry.build_registry`：PATH 发现 + agents.json 合并，
-        available 只表示"二进制在 / endpoint 配了"，不证明登录态与 flag 语义；
-      · `agents/manifests`：启动模板与 template_source（builtin-unverified /
-        user-manifest / configured）；
-      · `agents/shell.load_agents_config`：default / roles / fallbacks / mcp_servers；
-      · `core/sandbox_policy`：平台沙箱决策（auto/required/off）。
-    `probe=True` 时才逐个跑 `--version`（有界 2s），默认不起子进程。
-    坏配置/读不到明说进 `errors`，不伪造可用；密钥面只给名字与目标，不回显值。
-    """
-    import sys as _sys
-    from urllib.parse import urlsplit as _urlsplit
+def _ao_config(errors):
     from agent_stack.agents import drivers as DRIVERS
-    from agent_stack.agents import manifests as MANIFESTS
-    from agent_stack.agents import registry as REGISTRY
     from agent_stack.agents import shell as SHELL
-    from agent_stack.core import execution as EXEC
-    from agent_stack.core import sandbox_policy as SPOLICY
     from agent_stack.runtime.paths import config_file
 
-    errors: list[str] = []
     agents_path = None
     try:
         agents_path = config_file("agents.json")
@@ -3457,7 +3438,6 @@ def agents_overview(*, probe: bool = False) -> dict:
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（坏 JSON：明说后按默认展示）
             errors.append(
                 f"config/agents.json 解析失败：{type(exc).__name__}: {exc}")
-
     raw_cfg: dict = {}
     try:
         raw_cfg = DRIVERS.config(reload=True)
@@ -3473,82 +3453,89 @@ def agents_overview(*, probe: bool = False) -> dict:
     sv = cfg.get("schema_version")
     if isinstance(sv, int) and not isinstance(sv, bool):
         schema_version = sv
+    return agents_path, cfg_exists, cfg, drivers_cfg, schema_version, DRIVERS, SHELL
 
+
+def _ao_safe_endpoint(raw: str, urlsplit) -> str:
+    if not raw:
+        return ""
     try:
-        reg = REGISTRY.build_registry(drivers_cfg, probe=bool(probe))
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（注册表构建失败：空表 + errors，不判整页死）
-        reg = []
-        errors.append(f"注册表构建失败：{type(exc).__name__}: {exc}")
+        sp = urlsplit(raw)
+        host = sp.hostname or ""
+        port = f":{sp.port}" if sp.port else ""
+        return (f"{sp.scheme}://{host}{port}{sp.path}"
+                if sp.scheme and host else raw.split("?")[0])
+    except Exception:  # noqa: BLE001  # noqa: swallow（非法 URL：不显示，不猜）
+        return ""
 
+
+def _ao_agent_item(d, drivers_cfg, probe, errors, MANIFESTS, REGISTRY, urlsplit):
+    name = str(d.get("name") or "")
+    m = d.get("manifest")
+    if not isinstance(m, dict) or not m:
+        entry_opts = drivers_cfg.get(name)
+        try:
+            m = MANIFESTS.manifest_for(
+                name, entry_opts if isinstance(entry_opts, dict)
+                else None) or {}
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（manifest 坏了：字段留空并明说）
+            m = {}
+            errors.append(f"{name} 的 manifest 解析失败：{exc}")
+    item = {
+        "name": name,
+        "kind": str(d.get("kind") or "cli"),
+        "available": bool(d.get("available")),
+        "why": str(d.get("unavailable_why") or ""),
+        "command": str(d.get("command") or ""),
+        "configured": bool(d.get("configured")),
+        "capabilities": [str(c) for c in (d.get("capabilities") or [])],
+        "family": str(d.get("family") or ""),
+        "protocols": [str(p) for p in (d.get("protocols") or [])],
+        "native": bool(d.get("native") or m.get("native")),
+        "template_source": str(
+            d.get("template_source") or m.get("template_source") or ""),
+        "argv_template": list(m.get("argv_template") or []),
+        "resume": bool(m.get("resume")),
+        "session_id_regex": bool(m.get("session_id_regex")),
+    }
+    if isinstance(d.get("probe"), dict):
+        item["probe"] = d["probe"]
+    # 端点只给脱敏后的 scheme://host:port/path（去掉 userinfo 与查询串，
+    # 避免把带 token 的 URL 回显到页面）。
+    opts_raw = drivers_cfg.get(name)
+    opts = (opts_raw if isinstance(opts_raw, dict)
+            else ({"type": opts_raw} if isinstance(opts_raw, str) else {}))
+    item["endpoint"] = _ao_safe_endpoint(str(opts.get("endpoint") or ""), urlsplit)
+    # probe=True 时：PATH 上发现的 CLI 已在 build_registry 里探过；
+    # 配置声明的 CLI 若二进制存在也补一次有界 --version（同样只证版本）。
+    if probe and "probe" not in item and item["kind"] in (
+            "cli", "hermes", "command") and item["available"]:
+        _cmd = str(d.get("command") or "")
+        if _cmd:
+            _vcmd = m.get("version_cmd") if isinstance(m, dict) else None
+            if not (isinstance(_vcmd, list) and _vcmd):
+                _vcmd = None
+            try:
+                item["probe"] = REGISTRY.probe_cli(_cmd, version_cmd=_vcmd)
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
+                item["probe"] = {"ok": False, "version": "",
+                                 "error": f"{type(exc).__name__}: {exc}",
+                                 "proves": "binary+version only"}
+    return item
+
+
+def _ao_agents(reg, drivers_cfg, probe, errors, MANIFESTS, REGISTRY, urlsplit):
     agents: list[dict] = []
     by_name: dict[str, dict] = {}
     for d in sorted(reg, key=lambda x: str(x.get("name") or "")):
-        name = str(d.get("name") or "")
-        m = d.get("manifest")
-        if not isinstance(m, dict) or not m:
-            entry_opts = drivers_cfg.get(name)
-            try:
-                m = MANIFESTS.manifest_for(
-                    name, entry_opts if isinstance(entry_opts, dict)
-                    else None) or {}
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（manifest 坏了：字段留空并明说）
-                m = {}
-                errors.append(f"{name} 的 manifest 解析失败：{exc}")
-        item = {
-            "name": name,
-            "kind": str(d.get("kind") or "cli"),
-            "available": bool(d.get("available")),
-            "why": str(d.get("unavailable_why") or ""),
-            "command": str(d.get("command") or ""),
-            "configured": bool(d.get("configured")),
-            "capabilities": [str(c) for c in (d.get("capabilities") or [])],
-            "family": str(d.get("family") or ""),
-            "protocols": [str(p) for p in (d.get("protocols") or [])],
-            "native": bool(d.get("native") or m.get("native")),
-            "template_source": str(
-                d.get("template_source") or m.get("template_source") or ""),
-            "argv_template": list(m.get("argv_template") or []),
-            "resume": bool(m.get("resume")),
-            "session_id_regex": bool(m.get("session_id_regex")),
-        }
-        if isinstance(d.get("probe"), dict):
-            item["probe"] = d["probe"]
-        # 端点只给脱敏后的 scheme://host:port/path（去掉 userinfo 与查询串，
-        # 避免把带 token 的 URL 回显到页面）。
-        _ep_raw = ""
-        _opts_raw = drivers_cfg.get(name)
-        _opts = (_opts_raw if isinstance(_opts_raw, dict)
-                 else ({"type": _opts_raw} if isinstance(_opts_raw, str) else {}))
-        _ep_raw = str(_opts.get("endpoint") or "")
-        _ep_safe = ""
-        if _ep_raw:
-            try:
-                _sp = _urlsplit(_ep_raw)
-                _host = _sp.hostname or ""
-                _port = f":{_sp.port}" if _sp.port else ""
-                _ep_safe = (f"{_sp.scheme}://{_host}{_port}{_sp.path}"
-                            if _sp.scheme and _host else _ep_raw.split("?")[0])
-            except Exception:  # noqa: BLE001  # noqa: swallow（非法 URL：不显示，不猜）
-                _ep_safe = ""
-        item["endpoint"] = _ep_safe
-        # probe=True 时：PATH 上发现的 CLI 已在 build_registry 里探过；
-        # 配置声明的 CLI 若二进制存在也补一次有界 --version（同样只证版本）。
-        if probe and "probe" not in item and item["kind"] in (
-                "cli", "hermes", "command") and item["available"]:
-            _cmd = str(d.get("command") or "")
-            if _cmd:
-                _vcmd = m.get("version_cmd") if isinstance(m, dict) else None
-                if not (isinstance(_vcmd, list) and _vcmd):
-                    _vcmd = None
-                try:
-                    item["probe"] = REGISTRY.probe_cli(_cmd, version_cmd=_vcmd)
-                except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
-                    item["probe"] = {"ok": False, "version": "",
-                                     "error": f"{type(exc).__name__}: {exc}",
-                                     "proves": "binary+version only"}
+        item = _ao_agent_item(d, drivers_cfg, probe, errors,
+                              MANIFESTS, REGISTRY, urlsplit)
         agents.append(item)
-        by_name[name] = item
+        by_name[str(d.get("name") or "")] = item
+    return agents, by_name
 
+
+def _ao_role_entries(cfg, drivers_cfg, by_name, DRIVERS):
     default = str(cfg.get("default") or "cli")
     fbs = cfg.get("fallbacks")
     fallbacks = [str(f) for f in fbs if str(f)] if isinstance(fbs, list) else []
@@ -3576,7 +3563,10 @@ def agents_overview(*, probe: bool = False) -> dict:
             "why": (str(r.get("why") or "") if r
                     else "未声明且本机未发现（路由时 fail-closed）"),
         })
+    return default, fallbacks, roles_cfg, roles
 
+
+def _ao_route_state(reg, default, fallbacks, by_name, REGISTRY, DRIVERS):
     route = None
     if reg:
         try:
@@ -3601,18 +3591,22 @@ def agents_overview(*, probe: bool = False) -> dict:
                 else ("内建 CLI 名称，由启动模板/二进制解析" if default in DRIVERS.CLI_TYPES
                       else "未在注册表：agents.json 未声明且本机未发现")),
     }
+    return route, default_state
 
-    platform = _sys.platform
+
+def _ao_sandbox(SPOLICY, platform):
     try:
         enabled, required, why = SPOLICY.decision()
-        sandbox = {"mode": SPOLICY.mode(), "enabled": bool(enabled),
-                   "required": bool(required), "why": str(why),
-                   "platform": platform}
+        return {"mode": SPOLICY.mode(), "enabled": bool(enabled),
+                "required": bool(required), "why": str(why),
+                "platform": platform}
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（策略读不到：enabled 写 null 不写关）
-        sandbox = {"mode": "", "enabled": None, "required": None,
-                   "why": f"读不到沙箱策略：{type(exc).__name__}: {exc}",
-                   "platform": platform}
+        return {"mode": "", "enabled": None, "required": None,
+                "why": f"读不到沙箱策略：{type(exc).__name__}: {exc}",
+                "platform": platform}
 
+
+def _ao_engine(EXEC):
     try:
         from pathlib import Path as _Path
         ecfg = EXEC.config(reload=True)
@@ -3629,11 +3623,14 @@ def agents_overview(*, probe: bool = False) -> dict:
             # engine_bin 只算路径（env > 配置 bin > ~/.local/bin），不验证存在；
             # 这里如实标出文件在不在，前端不把「默认路径」画成「已安装」。
             engine["bin_exists"] = bool(b and _Path(b).is_file())
+        return engine
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（引擎配置读不到：写 null）
-        engine = {"engine": None, "bin": "", "bin_exists": None,
-                  "argv_template": [], "argv_template_ok": None,
-                  "why": f"读不到执行引擎配置：{type(exc).__name__}: {exc}"}
+        return {"engine": None, "bin": "", "bin_exists": None,
+                "argv_template": [], "argv_template_ok": None,
+                "why": f"读不到执行引擎配置：{type(exc).__name__}: {exc}"}
 
+
+def _ao_mcp_servers(cfg) -> list[dict]:
     mcp_servers: list[dict] = []
     mcp_cfg = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
     for name in sorted(mcp_cfg):
@@ -3646,32 +3643,10 @@ def agents_overview(*, probe: bool = False) -> dict:
             "transport": "http" if url else ("stdio" if cmd else "unknown"),
             "target": url or cmd,
         })
+    return mcp_servers
 
-    try:
-        known_manifests = MANIFESTS.known_names()
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（agents.d 坏文件：清单留空并明说）
-        known_manifests = []
-        errors.append(f"已知 CLI 清单读取失败：{type(exc).__name__}: {exc}")
 
-    # ── 默认后端能不能跑：系统自己的「首次使用闭环」判定 ──────────
-    # 与 scripts/flow.py 受理、manager 巡检、autonomy 立项用的是同一个
-    # 函数（agents/shell.backend_status），不是本页另编一套口径。
-    try:
-        backend = SHELL.backend_status()
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定失败是结果不是异常）
-        backend = {"ok": None, "backend": "", "why": f"后端判定失败：{type(exc).__name__}: {exc}",
-                   "hint": ""}
-
-    # ── 内建角色名册：agents/roles 的 6 个角色 + 配置里出现的额外角色 ──
-    # 事实源：ROLE_FILE（职责）/ flow.roles.runnable_roles（能否被规划者派活）/
-    # roles/<role>.md（提示词档案与模型任务类型）/ backend_status(role)
-    # （这个角色现在派发一轮能不能跑、不能跑怎么修）。
-    try:
-        from agent_stack.flow import roles as FLOW_ROLES
-        runnable_set = set(FLOW_ROLES.runnable_roles())
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到写 null 不写空集合）
-        runnable_set = None
-        errors.append(f"可派角色表读取失败：{type(exc).__name__}: {exc}")
+def _ao_role_prompts(errors):
     role_files: dict[str, dict] = {}
     skipped_prompts = 0
     rdir = _stack() / "roles"
@@ -3689,6 +3664,20 @@ def agents_overview(*, probe: bool = False) -> dict:
             }
     if skipped_prompts:
         errors.append(f"{skipped_prompts} 个角色提示词文件读不到（roles/*.md）")
+    return role_files
+
+
+def _ao_rolebook(roles_cfg, role_files, DRIVERS, SHELL, errors):
+    # ── 内建角色名册：agents/roles 的 6 个角色 + 配置里出现的额外角色 ──
+    # 事实源：ROLE_FILE（职责）/ flow.roles.runnable_roles（能否被规划者派活）/
+    # roles/<role>.md（提示词档案与模型任务类型）/ backend_status(role)
+    # （这个角色现在派发一轮能不能跑、不能跑怎么修）。
+    try:
+        from agent_stack.flow import roles as FLOW_ROLES
+        runnable_set = set(FLOW_ROLES.runnable_roles())
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到写 null 不写空集合）
+        runnable_set = None
+        errors.append(f"可派角色表读取失败：{type(exc).__name__}: {exc}")
     rolebook: list[dict] = []
     for role in sorted(set(ROLE_FILE) | set(roles_cfg)):
         raw_decl = roles_cfg.get(role)
@@ -3726,7 +3715,10 @@ def agents_overview(*, probe: bool = False) -> dict:
             "why": str(st.get("why") or ""),
             "hint": str(st.get("hint") or ""),
         })
+    return rolebook
 
+
+def _ao_kind_catalog(agents) -> list[dict]:
     # ── 驱动类型目录：当前代码真能构建的 kind，各被哪些已声明驱动使用 ──
     used_by: dict[str, list[str]] = {}
     for a in agents:
@@ -3750,12 +3742,15 @@ def agents_overview(*, probe: bool = False) -> dict:
             "needs_en": "use one of cli / http / api / mailbox / orca / scripted / openai_agents / shell",
             "used_by": used_by[k],
         })
+    return kinds
 
+
+def _ao_onboarding(backend):
     # ── 首次上手判定（只读）：现在能不能跑第一个任务、差了哪一步 ──
     try:
         from agent_stack.apps import onboarding as ONBOARD
         ob = ONBOARD.quick_check(backend=backend)
-        onboarding = {
+        return {
             "ready": bool(ob.get("ready")),
             "verdict": str(ob.get("verdict") or ""),
             "checks": [c for c in (ob.get("checks") or []) if isinstance(c, dict)],
@@ -3763,16 +3758,75 @@ def agents_overview(*, probe: bool = False) -> dict:
             "example_task": str(ob.get("example_task") or ""),
         }
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定读不到就留 null 并明说）
-        onboarding = {"ready": None, "verdict": f"上手判定不可用：{type(exc).__name__}: {exc}",
-                      "checks": [], "next_step": None, "example_task": ""}
+        return {"ready": None, "verdict": f"上手判定不可用：{type(exc).__name__}: {exc}",
+                "checks": [], "next_step": None, "example_task": ""}
 
+
+def _ao_backend(SHELL):
+    # ── 默认后端能不能跑：系统自己的「首次使用闭环」判定 ──────────
+    # 与 scripts/flow.py 受理、manager 巡检、autonomy 立项用的是同一个
+    # 函数（agents/shell.backend_status），不是本页另编一套口径。
+    try:
+        return SHELL.backend_status()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定失败是结果不是异常）
+        return {"ok": None, "backend": "", "why": f"后端判定失败：{type(exc).__name__}: {exc}",
+                "hint": ""}
+
+
+def agents_overview(*, probe: bool = False) -> dict:
+    """执行者视图：本机能干活的是谁、怎么路由、沙箱怎么管（只读）。
+
+    数据源全是既有事实源，不另立口径：
+      · `agents/registry.build_registry`：PATH 发现 + agents.json 合并，
+        available 只表示"二进制在 / endpoint 配了"，不证明登录态与 flag 语义；
+      · `agents/manifests`：启动模板与 template_source（builtin-unverified /
+        user-manifest / configured）；
+      · `agents/shell.load_agents_config`：default / roles / fallbacks / mcp_servers；
+      · `core/sandbox_policy`：平台沙箱决策（auto/required/off）。
+    `probe=True` 时才逐个跑 `--version`（有界 2s），默认不起子进程。
+    坏配置/读不到明说进 `errors`，不伪造可用；密钥面只给名字与目标，不回显值。
+    """
+    import sys as _sys
+    from urllib.parse import urlsplit as _urlsplit
+    from agent_stack.agents import manifests as MANIFESTS
+    from agent_stack.agents import registry as REGISTRY
+    from agent_stack.core import execution as EXEC
+    from agent_stack.core import sandbox_policy as SPOLICY
+
+    errors: list[str] = []
+    (agents_path, cfg_exists, cfg, drivers_cfg, schema_version,
+     DRIVERS, SHELL) = _ao_config(errors)
+    try:
+        reg = REGISTRY.build_registry(drivers_cfg, probe=bool(probe))
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（注册表构建失败：空表 + errors，不判整页死）
+        reg = []
+        errors.append(f"注册表构建失败：{type(exc).__name__}: {exc}")
+    agents, by_name = _ao_agents(
+        reg, drivers_cfg, probe, errors, MANIFESTS, REGISTRY, _urlsplit)
+    default, fallbacks, roles_cfg, roles = _ao_role_entries(
+        cfg, drivers_cfg, by_name, DRIVERS)
+    route, default_state = _ao_route_state(
+        reg, default, fallbacks, by_name, REGISTRY, DRIVERS)
+    platform = _sys.platform
+    sandbox = _ao_sandbox(SPOLICY, platform)
+    engine = _ao_engine(EXEC)
+    mcp_servers = _ao_mcp_servers(cfg)
+    try:
+        known_manifests = MANIFESTS.known_names()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（agents.d 坏文件：清单留空并明说）
+        known_manifests = []
+        errors.append(f"已知 CLI 清单读取失败：{type(exc).__name__}: {exc}")
+    backend = _ao_backend(SHELL)
+    role_files = _ao_role_prompts(errors)
+    rolebook = _ao_rolebook(roles_cfg, role_files, DRIVERS, SHELL, errors)
+    kinds = _ao_kind_catalog(agents)
+    onboarding = _ao_onboarding(backend)
     mechanisms = [{"role": k, "desc": v} for k, v in SERVICE_FILE.items()]
     try:
         usage = _cached("agents", 30.0, agents_usage)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（画像读不到：留 null 不写零调用）
         usage = {"hermes": [], "gateway": None, "hermes_ok": False, "gateway_ok": False,
                  "why": f"{type(exc).__name__}: {exc}"}
-
     return {
         "ok": not errors,
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),

@@ -4002,8 +4002,7 @@ def run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
                               if_idle=if_idle, topic=topic))
 
 
-def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
-         topic: str = "") -> dict:
+def _life_setup(dry_run: bool, seed: str, if_idle: bool):
     prune()
     st = load_state()
     # 首次运行播种回归基线。否则 regression_gate 只要求"0 失败"，
@@ -4014,21 +4013,14 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
     st["cycles"] = st.get("cycles", 0) + 1
     st["last_run"] = now()
     save_state(st)
-
     c0 = cfg()
-
     # ① 用户在忙 → 整轮让路。用户的额度永远优先于后台探索。
     if if_idle and c0.get("defer_when_user_busy", True) and not seed:
         busy, why = user_busy()
         if busy:
             print(f"[skip] 用户在用（{why}），本轮让路")
-            return {"stage": "deferred", "reason": why}
-
-    # ② 当日预算：后台探索再有意思，也不能无限烧额度。
-    #
-    # 必须按小时摊开。实测：12 次额度在 09:05 就烧光了，之后 10:05~14:05
-    # 连续 5 个小时全在 [skip] 空转——既没产出，也没省下额度（只是把
-    # 全天的量堆在早上）。现在允许量随小时增长，保证全天都有机会。
+            return c0, {"stage": "deferred", "reason": why}
+    # ② 当日预算：后台探索再有意思，也不能无限烧额度。必须按小时摊开。
     cap = int(c0.get("max_attempts_per_day", 6))
     used = attempts_today(st)
     allowed = cap
@@ -4040,269 +4032,195 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
         allowed = min(cap, paced)
     if cap > 0 and used >= allowed and not seed:
         print(f"[skip] 今日已尝试 {used}/{allowed} 次（全天上限 {cap}，按小时摊开），稍后再试")
-        return {"stage": "budget", "used": used, "cap": cap, "allowed_now": allowed}
+        return c0, {"stage": "budget", "used": used, "cap": cap, "allowed_now": allowed}
+    return c0, None
 
-    # ③ 锁定 topic 模式：跳过候选挑选，直接做这个项目。
-    #
-    # 为什么需要：原来每轮都重算一遍候选，于是"做哪个项目"每 5 分钟变一次
-    # ——上一轮刚复盘完 A，下一轮可能跑去 B，A 做到一半就搁着了。
-    # 项目制应该是「锁一个做到结束，再换下一个」。
-    # 预算和用户忙碌两道闸门在上面已经过完了，这里不再重复判。
-    if topic:
-        print(f"[project] 锁定 topic：{topic}（做完再换下一个）")
-        r = run_project(topic, dry_run)
-        r.setdefault("topic", topic)
-        return r
 
+def _seed_findings(seed: str) -> list[dict]:
+    # 人工指定问题：跳过观察，直接进流程。格式：标题|证据|验收标准
+    parts = [p.strip() for p in seed.split("|")]
+    while len(parts) < 3:
+        parts.append("")
+    findings = [{"id": "seeded", "severity": "medium",
+                 "title": parts[0], "evidence": parts[1], "measurable": parts[2]}]
+    print(f"[seed] {parts[0]}")
+    return findings
+
+
+def _observe_system_findings() -> list[dict]:
+    facts = observe()
+    write_json(FINDINGS / f"{date.today().isoformat()}-{int(time.time())}.json", facts)
+    return [f for f in derive_findings(facts, persist=True)
+            if f.get("actionable", True)]
+
+
+def _explore_findings():
+    # 探索性任务**排在系统自检前面**（项目改进收益开放，自检边际递减）。
+    try:
+        import idle as IDLE
+        report = IDLE.explore_report()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] 探索性任务生成失败：{type(exc).__name__}: {exc}")
+        report = {"candidates": [], "blocked": {}, "streak": 0,
+                  "fingerprint": "", "next_eligible": None}
+    explore = report.get("candidates") or []
+    if not explore:
+        print(f"[explore] 候选池见底（连续 {report.get('streak', 0)} 轮，"
+              f"指纹 {report.get('fingerprint') or '?'}）：")
+        for _k, _v in (report.get("blocked") or {}).items():
+            print(f"          · {_k}={_v.get('state')}：{str(_v.get('why'))[:120]}")
+        _ne = report.get("next_eligible")
+        if _ne is not None:
+            print(f"          最近一个冷却到期：{_ne / 60:.0f} 分钟后")
+    return explore, report
+
+
+def _filter_backoff(findings: list[dict], c0: dict):
+    # 刚试过的问题直接跳过（不是排后面）——重复跑只是再烧一次额度
+    backoff = int(c0.get("retry_after_hours", 12))
+    fresh = [f for f in findings
+             if not recently_attempted(f["title"], backoff)
+             and not finding_recently_tried(f.get("id") or "", backoff)]
+    skipped = len(findings) - len(fresh)
+    if skipped:
+        print(f"[skip] {skipped} 个问题在 {backoff}h 内已试过，跳过")
+    if fresh:
+        return fresh, None
+    print("没有新的、值得动手的问题。")
+    # 退避到期是一个可算的转移点：算"还剩多久"，不是窗口有多长。
+    lefts = []
+    for _f in findings:
+        _age = attempt_age(_f.get("title") or "", _f.get("id") or "")
+        if _age is not None:
+            lefts.append(max(0.0, float(backoff) * 3600 - _age))
+    ne = min(lefts) if lefts else float(backoff) * 3600
+    try:
+        _rep = explore_report()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（写不出来不影响睡）
+        _rep = ""
+        print(f"            ! 探索报告异常：{type(exc).__name__}")
+    return None, {
+        "stage": "idle",
+        "reason": (f"{skipped} 个候选都在 {backoff}h 退避内"
+                   f"（最早 {ne / 60:.0f} 分钟后解封）"
+                   + (f"，已写探索报告 {_rep}" if _rep else "")),
+        "next_eligible": ne}
+
+
+def _apply_system_history(system_findings: list[dict]) -> None:
+    # 系统自检的发现也吃同一份历史教训；降权量封顶 0.5。
+    try:
+        import idle as IDLE
+        _recs = IDLE._archive_recent()
+        for _f in system_findings:
+            _pen, _why = IDLE._history_penalty(_f, _recs)
+            _f["penalty"] = _pen
+            _f["priority"] = round(float(_f.get("priority") or 0) - _pen, 4)
+            if _pen:
+                _f["penalty_reason"] = _why
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] 系统发现的历史降权失败：{type(exc).__name__}")
+
+
+def _apply_diversity_penalty(findings: list[dict]) -> None:
+    # 单一 kind 垄断候选链 = 系统性重复劳动：按最近 40 次占比降权。
+    try:
+        _recent = [str(a.get("kind") or "") for a in
+                   (load_state().get("attempts") or [])[-40:] if a.get("kind")]
+        if _recent:
+            from collections import Counter as _C
+            _cnt, _tot = _C(_recent), float(len(_recent))
+            for _f in findings:
+                _share = _cnt.get(str(_f.get("kind") or ""), 0.0) / _tot
+                if _share >= 0.35:
+                    _f["priority"] = round(float(_f.get("priority") or 0)
+                                           - 3.0 * _share, 4)
+                    _f["diversity"] = f"{_f.get('kind')} 占最近 {_share:.0%}"
+                    print(f"[observe] 多样性降权：{_f['title'][:40]} → {_f['diversity']}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] 候选多样性降权失败：{type(exc).__name__}")
+
+
+def _sort_findings(findings: list[dict], done: list[str]) -> None:
+    SEV = {"high": 10.0, "medium": 5.0, "low": 0.0}
+    findings.sort(key=lambda f: (1 if any(f["title"][:20] in d for d in done) else 0,
+                                 -(SEV.get(f["severity"], 0.0)
+                                   + float(f.get("priority") or 0))))
+
+
+def _collect_findings(dry_run: bool, seed: str, c0: dict):
     if seed:
-        # 人工指定问题：跳过观察，直接进流程。
-        # 格式：标题|证据|验收标准
-        parts = [p.strip() for p in seed.split("|")]
-        while len(parts) < 3:
-            parts.append("")
-        findings = [{"id": "seeded", "severity": "medium",
-                     "title": parts[0], "evidence": parts[1], "measurable": parts[2]}]
-        print(f"[seed] {parts[0]}")
+        return _seed_findings(seed), None
+    system_findings = _observe_system_findings()
+    explore_findings, report = _explore_findings()
+    findings = explore_findings + system_findings
+    if not findings:
+        print("没有任何可行动的问题（探索候选与系统自检都为空）。")
+        # 把「下一次状态转移还要多久」交给 conductor。
+        return None, {"stage": "idle", "reason": "候选池见底，系统自检也无发现",
+                      "next_eligible": report.get("next_eligible")}
+    fresh, early = _filter_backoff(findings, c0)
+    if early is not None:
+        return None, early
+    findings = fresh
+    done = seen_problems()
+    _apply_system_history(system_findings)
+    _apply_diversity_penalty(findings)
+    _sort_findings(findings, done)
+    return findings, None
+
+
+def _dispatch_candidate(cand: dict, dry_run: bool):
+    kind = cand.get("kind")
+    print(f"[observe] 试：{cand['title'][:70]}")
+    if cand.get("penalty_reason"):
+        print(f"          （降权 {cand.get('penalty')}：{cand['penalty_reason']}）")
+    print(f"          证据：{str(cand.get('evidence') or '')[:150]}")
+    # ── 项目复盘：走 Quad intake，**不走 life 的自改路径** ──
+    if kind == "project" and cand.get("topic"):
+        r = run_project(cand["topic"], dry_run)
+    elif kind == "curiosity":
+        r = run_curiosity(cand.get("seed") or "", dry_run)
+    elif kind == "hypothesis":
+        r = run_hypothesis(cand.get("hypo") or "", dry_run)
     else:
-        facts = observe()
-        write_json(FINDINGS / f"{date.today().isoformat()}-{int(time.time())}.json", facts)
-        system_findings = [f for f in derive_findings(facts, persist=True)
-                           if f.get("actionable", True)]
-        # 探索性任务**排在系统自检前面**。
-        #
-        # 实测教训（2026-10-30）：backlog 5 条全部是代码规则命中的系统问题
-        # （untested 3 / swallowed 1 / duplicate 1），topic 字段全是 none。
-        # 也就是说闲置时间 100% 花在"自己体检自己"上，用户交的项目再烂
-        # 也没有人去看一眼——而原来这里还有一句 `if not findings: return idle`，
-        # 连"没有系统问题"时都直接空转。
-        #
-        # 自检的边际收益递减最快（查过的再查一遍几乎总是同样结论），
-        # 项目改进与能力扩展的收益是开放的。所以顺序反过来。
+        r = None
+    if r is not None and r.get("stage") != "idle":
+        # 记账：这一轮真的动了这一类。
         try:
             import idle as IDLE
-            report = IDLE.explore_report()
+            IDLE.record(kind)
         except Exception as exc:  # noqa: BLE001
-            print(f"[warn] 探索性任务生成失败：{type(exc).__name__}: {exc}")
-            report = {"candidates": [], "blocked": {}, "streak": 0,
-                      "fingerprint": "", "next_eligible": None}
-        explore_findings = report.get("candidates") or []
-        # 日志口径改了：不再打印「N 条候选」——那会暗示有一堆活在排队，而这套系统
-        # 是"做完一个再想下一个"（conductor 的 STEP_PAUSE=10s）。只打印"下一个"。
-        #
-        # 更重要的是候选为空时：原来无论什么原因都只说一句「没有新的、值得动手的问题」，
-        # 那句话同时盖住了 ①「查过了，真没有」和 ②「根本没在查（结构性枯竭）」。
-        # 实测 2026-11-01：24h 里 169/189 轮打的是这句话，而真实原因是 curiosity
-        # 6 颗种子被永久闸门挡住、capability 是常量兜底——日志一个字都没提。
-        #
-        # **「下一个」不在这里打印**（2026-11-02 改）。原来这里打的是
-        # `explore_findings[0]`，而退避过滤在 40 行之后才发生——于是日志长这样：
-        #     [explore] 下一个：agent-bridge.py::hops_of 没有测试覆盖
-        #     [skip] 3 个问题在 2h 内已试过，跳过
-        #     没有新的、值得动手的问题。
-        # 三句话互相矛盾，读日志的人（和 dashboard）以为它要做那件事，
-        # 实际上什么都不会做。候选为空时的"枯竭自证"留在原地，因为那时
-        # 本来就没有"下一个"可言。
-        if not explore_findings:
-            print(f"[explore] 候选池见底（连续 {report.get('streak', 0)} 轮，"
-                  f"指纹 {report.get('fingerprint') or '?'}）：")
-            for _k, _v in (report.get("blocked") or {}).items():
-                print(f"          · {_k}={_v.get('state')}：{str(_v.get('why'))[:120]}")
-            _ne = report.get("next_eligible")
-            if _ne is not None:
-                print(f"          最近一个冷却到期：{_ne / 60:.0f} 分钟后")
-        findings = explore_findings + system_findings
-        if not findings:
-            print("没有任何可行动的问题（探索候选与系统自检都为空）。")
-            # 把「下一次状态转移还要多久」交给 conductor：它据此决定睡多久，
-            # 而不是固定睡 EMPTY_WAIT。没有已知转移点时是 None，conductor 走原逻辑。
-            return {"stage": "idle", "reason": "候选池见底，系统自检也无发现",
-                    "next_eligible": report.get("next_eligible")}
-        # 刚试过的问题直接跳过（不是排后面）——重复跑只是再烧一次额度
-        backoff = int(c0.get("retry_after_hours", 12))
-        fresh = [f for f in findings
-                 if not recently_attempted(f["title"], backoff)
-                 and not finding_recently_tried(f.get("id") or "", backoff)]
-        skipped = len(findings) - len(fresh)
-        if skipped:
-            print(f"[skip] {skipped} 个问题在 {backoff}h 内已试过，跳过")
-        if not fresh:
-            print("没有新的、值得动手的问题。")
-            # 候选都在 retry_after_hours 退避里。退避到期是一个可算的转移点：
-            # 睡到那一刻，而不是固定 1800s 后再来问一遍同样的答案。
-            #
-            # **要算"还剩多久"，不是"退避窗口有多长"**。
-            # 原来无条件返回 float(backoff)*3600：一个 5.9 小时前试过的候选
-            # 明明 6 分钟后就能重试，系统却睡满 6 小时。候选池小的时候，
-            # 这一句就是"一整天只醒一次"的来源——看起来像枯竭，其实是睡过头。
-            lefts = []
-            for _f in findings:
-                _age = attempt_age(_f.get("title") or "", _f.get("id") or "")
-                if _age is not None:
-                    lefts.append(max(0.0, float(backoff) * 3600 - _age))
-            ne = min(lefts) if lefts else float(backoff) * 3600
-            # 空转的时候别干睡：让探索者带工具看一圈、写份报告。
-            # 有 `explore_note_hours` 兜着，不会每个空转轮次都写。
-            try:
-                _rep = explore_report()
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（写不出来不影响睡）
-                _rep = ""
-                print(f"            ! 探索报告异常：{type(exc).__name__}")
-            return {"stage": "idle",
-                    "reason": (f"{skipped} 个候选都在 {backoff}h 退避内"
-                               f"（最早 {ne / 60:.0f} 分钟后解封）"
-                               + (f"，已写探索报告 {_rep}" if _rep else "")),
-                    "next_eligible": ne}
-        findings = fresh
-        done = seen_problems()
-        # 系统自检的发现也吃**同一份**历史教训：同一个运维问题反复试不通，
-        # 不该每次都排在最前。实测 archive 里「swap 已用 869MB」、
-        # 「omniroute 占用过多内存」这类被反复提过多次。
-        #
-        # 降权量封顶 0.5，而 high 的基数是 10——所以"服务挂了"永远压得住降权，
-        # 只有同一严重度内部的排序会被历史影响。
-        try:
-            _recs = IDLE._archive_recent()
-            for _f in system_findings:
-                _pen, _why = IDLE._history_penalty(_f, _recs)
-                _f["penalty"] = _pen
-                _f["priority"] = round(float(_f.get("priority") or 0) - _pen, 4)
-                if _pen:
-                    _f["penalty_reason"] = _why
-        except Exception as exc:  # noqa: BLE001
-            print(f"[warn] 系统发现的历史降权失败：{type(exc).__name__}")
-        # 排序口径：严重度给基数，配额缺口做加成。
-        #
-        # 原来只按 severity 排，`explore()` 里按 `_deficit`（配额缺口）算出的顺序
-        # 被整段压掉——config 里的 6/4/3/1/1 只在同类严重度平局时才起作用，
-        # 而 capability/meta 永远是 low，project 非 idle_opt 也是 low，
-        # 所以"平局"几乎总是成立，权重实际上只影响同 kind 内的偶然顺序。
-        # 现在把缺口折进排序键：high=10 / medium=5 / low=0 做基数，缺口做加成。
-        # 「服务挂了」仍然压过一切，而同一严重度内，长期没轮到的类别真的会被优先。
-        SEV = {"high": 10.0, "medium": 5.0, "low": 0.0}
-        # **单一 kind 垄断候选链 = 系统性重复劳动。**
-        # 实测 2026-11-02：最近 77 次尝试全是「`X::Y` 没有测试覆盖」这一类——
-        # untested 一条规则就能产 115 个候选，而排序只看严重度，同类基数相同，
-        # 于是它永远霸榜前几。curiosity / capability / hypothesis 不是被禁用，
-        # 是**被淹没**：一轮只动一件，它们永远排不到。
-        # 这里按「最近 40 次尝试里该 kind 的占比」降权：占比越高降得越多。
-        #
-        # 这不是又一个额度上限：不剔除任何候选，只是让"做哪一类"由历史分布决定。
-        # 高危项基数是 10，3 倍的降权压不动它——服务挂了仍然排第一。
-        try:
-            _recent = [str(a.get("kind") or "") for a in
-                       (load_state().get("attempts") or [])[-40:] if a.get("kind")]
-            if _recent:
-                from collections import Counter as _C
-                _cnt, _tot = _C(_recent), float(len(_recent))
-                for _f in findings:
-                    _share = _cnt.get(str(_f.get("kind") or ""), 0.0) / _tot
-                    if _share >= 0.35:
-                        _f["priority"] = round(float(_f.get("priority") or 0)
-                                               - 3.0 * _share, 4)
-                        _f["diversity"] = f"{_f.get('kind')} 占最近 {_share:.0%}"
-                        print(f"[observe] 多样性降权：{_f['title'][:40]} → {_f['diversity']}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[warn] 候选多样性降权失败：{type(exc).__name__}")
-        findings.sort(key=lambda f: (1 if any(f["title"][:20] in d for d in done) else 0,
-                                     -(SEV.get(f["severity"], 0.0)
-                                       + float(f.get("priority") or 0))))
-    # ── 逐条试：一件做不了就换下一件 ──
-    #
-    # 为什么不是只取 findings[0]：实测（2026-10-31 01:42）好奇因为模型暂时
-    # 不可用返回了 idle，而它占着第一顺位，于是每轮都重试它、
-    # capability 永远轮不到——**活锁**。一件做不了就顺延到下一件，
-    # 这样"暂时做不了"不会堵住整条链路。
-    f0 = findings[0]
-    for _cand in findings:
-        kind = _cand.get("kind")
-        print(f"[observe] 试：{_cand['title'][:70]}")
-        # 降权原因就印在"要试的这条"旁边。原来它在候选选择阶段打，
-        # 而那时还没做退避过滤——打出来的"下一个"可能下一秒就被 [skip] 掉。
-        if _cand.get("penalty_reason"):
-            print(f"          （降权 {_cand.get('penalty')}：{_cand['penalty_reason']}）")
-        print(f"          证据：{str(_cand.get('evidence') or '')[:150]}")
+            print(f"[warn] 冷却记账失败：{type(exc).__name__}")
+    return r
 
-        # ── 项目复盘：走 Quad intake，**不走 life 的自改路径** ──
-        # 自改路径改的是 agent-stack 仓库本身（检查点→执行→验证→回滚）；
-        # 项目改进改的是 topics/<t>/workspace，必须经过 Quad 的隔离工作区 /
-        # 验证 / 盲审 / 合并，否则等于绕开整套验收。
-        if kind == "project" and _cand.get("topic"):
-            r = run_project(_cand["topic"], dry_run)
-        elif kind == "curiosity":
-            r = run_curiosity(_cand.get("seed") or "", dry_run)
-        elif kind == "hypothesis":
-            r = run_hypothesis(_cand.get("hypo") or "", dry_run)
-        else:
-            r = None
 
-        if r is not None and r.get("stage") != "idle":
-            # 记账：这一轮真的动了这一类。
-            #
-            # `record()` 原来全仓只有 `idle.project_review()` 一处调用，
-            # capability/curiosity/meta 的冷却键从来不存在，`_age()` 于是返回
-            # `time.time()-0` ≈ 57 年——冷却形同虚设，capability 在 24h 的
-            # 189 轮里 189 次都出现。这里补上走专用 runner 的三类；
-            # capability/meta 走下面的自改路径，由 `idle._evidence_age()` 用产物
-            # mtime 兜底，不依赖"有人记得记账"。
-            try:
-                IDLE.record(kind)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[warn] 冷却记账失败：{type(exc).__name__}")
-
-        if r is None:
-            # 不是 project / curiosity —— 落到下面的自改路径，用这一条
-            f0 = _cand
-            break
-        if r.get("stage") != "idle":
-            return r                     # 真的做了一件（成功或失败都算）
-        print(f"          ↷ 这件暂时做不了（{r.get('reason') or '无产出'}），换下一件")
-
-    else:
-        # 所有候选都做不了
-        return {"stage": "idle", "reason": "本轮所有候选都暂时做不了"}
-
-    aid = datetime.now().strftime("%Y%m%d-%H%M%S")
-
-    # 需要特权的问题直接判 manual，**不进入 propose/implement/audit**。
-    #
-    # 为什么要在调模型之前拦：实测一轮"swap 已用 869MB"的提案，
-    # 模型老老实实写了个 clear_swap.sh，实现 rc=0，审计给出 3 条缺陷
-    # （没有 sudo、&& 短路、不满足数值验收）后 reject——整整 4 万 token
-    # 换回一个"这个问题本来就做不了"的结论。
-    # 白名单里根本没有 swapoff/swapon，也没有 docker 资源参数，
-    # 所以这类问题的正确答案是"交给人"，而不是"再试一次更聪明的脚本"。
+def _defer_manual(f0: dict, aid: str):
     need = f0.get("needs") or ""
     reason = defer_reason(f0)
-    if reason:
-        prop = {"kind": "manual", "problem": f0.get("title") or "", "reason": reason}
-        write_json(PROPOSALS / f"{aid}.json", prop)
-        archive(aid, prop, {"verdict": "manual"}, {"applied": False, "why": reason},
-                f0.get("id") or "", f0.get("title") or "")
-        record_needs_human(aid, prop, reason)
-        print(f"[manual ] {reason}")
-        # 归档后 recently_attempted() 会在 retry_after_hours 内跳过它，
-        # 不会每小时重复打印同一条
-        return {"stage": "manual", "proposal": prop, "needs": need}
+    if not reason:
+        return None
+    prop = {"kind": "manual", "problem": f0.get("title") or "", "reason": reason}
+    write_json(PROPOSALS / f"{aid}.json", prop)
+    archive(aid, prop, {"verdict": "manual"}, {"applied": False, "why": reason},
+            f0.get("id") or "", f0.get("title") or "")
+    record_needs_human(aid, prop, reason)
+    print(f"[manual ] {reason}")
+    return {"stage": "manual", "proposal": prop, "needs": need}
 
+
+def _propose_checked(f0: dict, aid: str):
     prop = propose(f0)
     if prop.get("kind") in ("error", None):
         print(f"[propose] 失败：{prop.get('reason')}")
-        return {"stage": "propose", "error": prop.get("reason")}
-
-    # **目标路径必须是一个文件路径。** 提案模型经常把 `dest` 写成仓库目录名
-    # 或者干脆只写文件名，把完整路径塞进 `artifact`。实测 2026-11-02 05:02：
-    #     dest="agent-stack"   artifact="tests/test-gen-kind_of.py"
-    # 于是 `classify_risk()` 认不出这是 `tests/` 下的文件 → 判 C 类拒绝落地。
-    # 那一轮实现 rc=0、审计 pass 0.95、测试真写出来了，最后死在一个字符串上。
+        return f0, prop, {"stage": "propose", "error": prop.get("reason")}
+    # 目标路径必须是文件路径（提案模型经常写成目录名或只写文件名）。
     fixes = normalize_targets(prop)
     if fixes:
         print(f"[propose] 修正目标路径：{fixes[0]}")
     bad = [str(t.get("dest") or "") for t in (prop.get("targets") or [])
            if not looks_like_file(str(t.get("dest") or ""))]
     if bad and prop.get("kind") in ("code", "system"):
-        # 修不好就带着错误重提一次。**不要**带着错路径往下走——那会烧掉
-        # 实现 + 审计两轮模型调用（实测 6 分钟、约 4 万 token），
-        # 然后死在落地那一步的路径判断上。
         print(f"[propose] 目标不是文件路径：{bad[:3]}，带意见重提一次")
         f0 = {**f0, "evidence": (str(f0.get("evidence") or "")
                                 + f"\n\n（上一版 targets 的 dest 不是文件路径：{bad[:3]}。"
@@ -4310,20 +4228,20 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
         prop = propose(f0)
         if prop.get("kind") in ("error", None):
             print(f"[propose] 重提失败：{prop.get('reason')}")
-            return {"stage": "propose", "error": prop.get("reason")}
+            return f0, prop, {"stage": "propose", "error": prop.get("reason")}
         normalize_targets(prop)
         bad2 = [str(t.get("dest") or "") for t in (prop.get("targets") or [])
                 if not looks_like_file(str(t.get("dest") or ""))]
         if bad2:
             print(f"[manual ] 两次都给不出文件路径：{bad2[:3]}，交给人")
-            return {"stage": "manual", "proposal": prop}
-
+            return f0, prop, {"stage": "manual", "proposal": prop}
     write_json(PROPOSALS / f"{aid}.json", prop)
     print(f"[propose] kind={prop.get('kind')} risk={prop.get('risk')}：{prop.get('problem')}")
+    return f0, prop, None
 
+
+def _gate_manual_proposal(prop: dict, f0: dict, aid: str):
     # 冻结区拦截：在 implement/audit **之前**判 manual。
-    # 放在这里而不是 integrate，是因为那时已经烧掉实现+审计两轮模型调用，
-    # 而结论必然是"不许动"——白花 3-4 万 token。
     fh = frozen_hit(prop.get("targets") or [])
     if fh:
         reason = (f"目标触碰冻结区：{', '.join(fh[:3])}。"
@@ -4336,15 +4254,9 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
                 f0.get("id") or "", f0.get("title") or "")
         record_needs_human(aid, prop, reason)
         print(f"[manual ] {reason}")
-        return {"stage": "manual", "proposal": prop, "frozen": fh}
-
+        return prop, {"stage": "manual", "proposal": prop, "frozen": fh}
     if prop.get("kind") == "manual":
-        # **先问一句：这个 manual 是真的吗？**
-        #
-        # 提案模型有两条偷懒路径：拿"我没法执行命令"当理由、或者编一个不存在的
-        # skill 说"已经覆盖了"。这两种都不该出现在**人的**待办清单里——
-        # 用户每看到一次就得判断一次，而它其实只是没干活。
-        # 带着纠正重提一次；还不行就按一次失败处理（不进待办、不计"需要人"）。
+        # **先问一句：这个 manual 是真的吗？** 带着纠正重提一次。
         _cat, _why = manual_verdict(prop, skills_inventory())
         if _cat != "ok":
             print(f"[propose] 判 manual 但理由是「{_cat}」：{_why[:70]}")
@@ -4361,85 +4273,71 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
                 archive(aid, prop, {"verdict": "error", "infra": False},
                         {"applied": False, "why": f"提案两次都推给人：{_cat2}"},
                         f0.get("id") or "", f0.get("title") or "")
-                return {"stage": "error", "reason": f"提案两次都推给人：{_cat2}",
-                        "proposal": prop}
+                return prop, {"stage": "error", "reason": f"提案两次都推给人：{_cat2}"}
         archive(aid, prop, {"verdict": "manual"}, {"applied": False, "why": "需要人工"},
                 f0.get("id") or "", f0.get("title") or "")
         record_needs_human(aid, prop, str(prop.get("reason") or "需要人工"))
         print(f"[manual ] 交给人：{prop.get('reason')}")
-        return {"stage": "manual", "proposal": prop}
+        return prop, {"stage": "manual", "proposal": prop}
+    return prop, None
 
-    # 系统级动作：白名单 → 检查点 → 执行 → 验证 → 失败回滚
-    # 这条路不需要模型审计——验证命令的退出码比模型判断可靠
-    if prop.get("kind") == "system":
-        print(f"[system ] 白名单校验 → 检查点 → 执行 → 验证…")
-        res = execute_system(prop, aid)
-        ok = bool(res.get("ok"))
-        # **白名单拒绝 ≠ 失败。**
-        #
-        # 它的意思是"这件事系统没有权限做"，和 manual 完全同义：判断是对的，
-        # 只是不该由它动手。原来一律按 ok=False 返回 done，于是连续三次
-        # "想调容器内存上限"就把推进器打进 30 分钟长冷却——而系统一次错都没犯。
-        # 实测 2026-11-01 23:41 恢复后的第一轮就是这种：
-        #   ✗ done 未通过（连续 1/3）：未通过   ← 实际是 "不在白名单：docker update"
-        if not ok and res.get("rejected"):
-            reason = str(res.get("reason") or "白名单拒绝")
-            prop2 = {"kind": "manual", "problem": prop.get("problem") or "",
-                     "reason": reason, "rejected": res.get("rejected")}
-            write_json(PROPOSALS / f"{aid}.json", prop2)
-            archive(aid, prop2, {"verdict": "manual"},
-                    {"applied": False, "why": reason}, f0.get("id") or "")
-            record_needs_human(aid, prop2, reason)
-            print(f"[manual ] {reason}（不在白名单 → 交给人，不计失败）")
-            return {"stage": "manual", "attempt": aid, "proposal": prop2,
-                    "rejected": res.get("rejected")}
-        verdict = {
-            "verdict": "pass" if ok else "reject",
-            "reasons": [res.get("reason") or "验证命令全部通过"],
-            "executor": "action-exec",
+
+def _run_system_attempt(prop: dict, f0: dict, aid: str):
+    # 系统级动作：白名单 → 检查点 → 执行 → 验证 → 失败回滚（不烧模型审计）
+    print(f"[system ] 白名单校验 → 检查点 → 执行 → 验证…")
+    res = execute_system(prop, aid)
+    ok = bool(res.get("ok"))
+    if not ok and res.get("rejected"):
+        # 白名单拒绝 ≠ 失败：和 manual 同义，不计失败。
+        reason = str(res.get("reason") or "白名单拒绝")
+        prop2 = {"kind": "manual", "problem": prop.get("problem") or "",
+                 "reason": reason, "rejected": res.get("rejected")}
+        write_json(PROPOSALS / f"{aid}.json", prop2)
+        archive(aid, prop2, {"verdict": "manual"},
+                {"applied": False, "why": reason}, f0.get("id") or "")
+        record_needs_human(aid, prop2, reason)
+        print(f"[manual ] {reason}（不在白名单 → 交给人，不计失败）")
+        return {"stage": "manual", "attempt": aid, "proposal": prop2,
+                "rejected": res.get("rejected")}
+    verdict = {
+        "verdict": "pass" if ok else "reject",
+        "reasons": [res.get("reason") or "验证命令全部通过"],
+        "executor": "action-exec",
+        "checkpoint": res.get("checkpoint"),
+        "audited_at": now(),
+    }
+    write_json(ATTEMPTS / aid / "verdict.json", verdict)
+    print(f"        {'✓ 已执行并通过验证' if ok else '✗ ' + str(res.get('reason'))[:120]}")
+    integ = {"applied": ok, "why": res.get("reason"),
+             "checkpoint": res.get("checkpoint")}
+    archive(aid, prop, verdict, integ, f0.get("id") or "", f0.get("title") or "")
+    st = load_state()
+    st.setdefault("attempts", []).append({
+        "date": date.today().isoformat(), "at": now(), "attempt": aid,
+        "problem": (prop.get("problem") or "")[:80],
+        "verdict": verdict["verdict"], "integrated": ok,
+        "kind": (f0.get("kind") or "system"),
+    })
+    st["attempts"] = st["attempts"][-200:]
+    if ok:
+        st.setdefault("integrated", []).append({
+            "date": date.today().isoformat(), "attempt": aid,
+            "files": [], "commit": "", "at": now(), "risk": "system",
             "checkpoint": res.get("checkpoint"),
-            "audited_at": now(),
-        }
-        write_json(ATTEMPTS / aid / "verdict.json", verdict)
-        print(f"        {'✓ 已执行并通过验证' if ok else '✗ ' + str(res.get('reason'))[:120]}")
-        integ = {"applied": ok, "why": res.get("reason"),
-                 "checkpoint": res.get("checkpoint")}
-        archive(aid, prop, verdict, integ, f0.get("id") or "", f0.get("title") or "")
-        st = load_state()
-        st.setdefault("attempts", []).append({
-            "date": date.today().isoformat(), "at": now(), "attempt": aid,
-            "problem": (prop.get("problem") or "")[:80],
-            "verdict": verdict["verdict"], "integrated": ok,
-            # 这里原来硬写 "kind": "system"。真实候选的 kind 是 untested /
-            # docs-drift / failure 这一类，写死成 system 会让多样性统计数到
-            # 一个根本不存在的类别——最占名额的那一类反而永远不被降权。
-            "kind": (f0.get("kind") or "system"),
+            "problem": (prop.get("problem") or "")[:100],
         })
-        st["attempts"] = st["attempts"][-200:]
-        if ok:
-            st.setdefault("integrated", []).append({
-                "date": date.today().isoformat(), "attempt": aid,
-                "files": [], "commit": "", "at": now(), "risk": "system",
-                "checkpoint": res.get("checkpoint"),
-                "problem": (prop.get("problem") or "")[:100],
-            })
-            st["last_integrated_at"] = now()
-        save_state(st)
-        return OUT.make("done", ok=ok, attempt=aid, verdict=verdict["verdict"],
-                        integrated=ok, kind="system", proposal=prop)
+        st["last_integrated_at"] = now()
+    save_state(st)
+    return OUT.make("done", ok=ok, attempt=aid, verdict=verdict["verdict"],
+                    integrated=ok, kind="system", proposal=prop)
 
+
+def _run_code_attempt(prop: dict, f0: dict, aid: str, dry_run: bool):
     print(f"[implement] 起独立会话（profile={cfg()['implementer_profile']}）…")
     impl = implement(prop, aid)
     print(f"            rc={impl['rc']} 产物={impl['files']} 自测={'有' if impl['has_selftest'] else '无'}")
-
     if not impl["files"]:
-        # 没有产物就不用审了——审一份空气只会浪费一次模型调用，
-        # 还会把"实现失败"误记成"审计驳回"，掩盖真正的原因。
-        #
-        # 理由里必须带上**抢救次数**：「一次会话没写东西」和「缩题重跑两次
-        # 还是没写出来」是两件不同的事。前者值得再试，后者说明这道题本身
-        # 需要拆开——失败种子（curiosity._failure_seeds）读的就是这句话，
-        # 它决定下一轮问的是"怎么重试"还是"这个方向是不是错了"。
+        # 没有产物就不用审了——审一份空气只会浪费一次模型调用。
         _sv = int(impl.get("salvage") or 0)
         verdict = {"verdict": "error", "stage": "implement",
                    "reasons": ["实现者没有产出任何文件"
@@ -4456,36 +4354,27 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
         for d in (verdict.get("defects") or [])[:3]:
             print(f"        - 缺陷：{d}")
         if verdict.get("infra"):
-            # 审计没跑成 → **不进 integrate**，也不写 last-failure。
-            # 归档保留（排查要用），但带 infra 标记，下游不会把它当"试过了"。
+            # 审计没跑成 → 不进 integrate，也不写 last-failure。
             why = "审计模型两次都没返回可解析 JSON（上游/解析问题，不是驳回）"
             print(f"[infra ] {why}")
             archive(aid, prop, verdict, {"applied": False, "why": why},
                     f0.get("id") or "")
             return {"stage": "infra", "attempt": aid, "reason": why}
-
     integ = {"applied": False, "why": "dry-run"}
     if not dry_run:
         integ = integrate(aid, verdict, prop)
         print(f"[integrate] {'已落地 ' + str(integ.get('files')) if integ['applied'] else '未落地：' + str(integ.get('why'))}")
-        # 失败原因必须打全。只写「验证命令未通过」等于让人去猜是哪一条、
-        # 报了什么错——实测（2026-10-31 01:56）第一轮就卡在这里，
-        # 日志里只有结论没有证据，只能翻提案文件倒推。
         if not integ["applied"]:
-            _write_last_failure(integ)      # 证据留给下一次提案
+            _write_last_failure(integ)
             for _c in (integ.get("checks") or []):
                 print(f"            {_c}")
     else:
         print("[integrate] dry-run，跳过落地")
-
     archive(aid, prop, verdict, integ, f0.get("id") or "", f0.get("title") or "")
-
     # 记一次尝试：每日预算靠这个数
     st = load_state()
     st.setdefault("attempts", []).append({
         "date": date.today().isoformat(), "at": now(), "attempt": aid,
-        # kind 进账：候选多样性降权读的就是这个字段。没有它，那段降权代码
-        # 永远数到 0 个 kind——一个看着在动、实际什么都不做的机制，比没有更糟。
         "kind": (f0.get("kind") or ""),
         "finding": f0.get("id") or "",
         "stage": verdict.get("stage") or "audit",
@@ -4494,13 +4383,51 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
     })
     st["attempts"] = st["attempts"][-200:]
     save_state(st)
-
-    # 落地失败（验证没过 / 被回滚）**不是成功**。
-    # 原来无论 applied 与否都返回 stage=done，conductor 一律 done+1——
-    # 于是"跑了但没落地"的轮次也会让指标上涨，和"三振"完全脱节。
     return OUT.make("done", ok=bool(integ.get("applied")) or dry_run,
                     attempt=aid, verdict=verdict.get("verdict"),
                     integrated=integ.get("applied"), proposal=prop)
+
+
+def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
+         topic: str = "") -> dict:
+    c0, early = _life_setup(dry_run, seed, if_idle)
+    if early is not None:
+        return early
+    # ③ 锁定 topic 模式：跳过候选挑选，直接做这个项目。
+    if topic:
+        print(f"[project] 锁定 topic：{topic}（做完再换下一个）")
+        r = run_project(topic, dry_run)
+        r.setdefault("topic", topic)
+        return r
+    findings, early = _collect_findings(dry_run, seed, c0)
+    if early is not None:
+        return early
+    # ── 逐条试：一件做不了就换下一件 ──
+    f0 = findings[0]
+    for _cand in findings:
+        r = _dispatch_candidate(_cand, dry_run)
+        if r is None:
+            # 不是 project / curiosity —— 落到下面的自改路径，用这一条
+            f0 = _cand
+            break
+        if r.get("stage") != "idle":
+            return r                     # 真的做了一件（成功或失败都算）
+        print(f"          ↷ 这件暂时做不了（{r.get('reason') or '无产出'}），换下一件")
+    else:
+        return {"stage": "idle", "reason": "本轮所有候选都暂时做不了"}
+    aid = datetime.now().strftime("%Y%m%d-%H%M%S")
+    early = _defer_manual(f0, aid)
+    if early is not None:
+        return early
+    f0, prop, early = _propose_checked(f0, aid)
+    if early is not None:
+        return early
+    prop, early = _gate_manual_proposal(prop, f0, aid)
+    if early is not None:
+        return early
+    if prop.get("kind") == "system":
+        return _run_system_attempt(prop, f0, aid)
+    return _run_code_attempt(prop, f0, aid, dry_run)
 
 
 def revert(attempt_id: str) -> int:

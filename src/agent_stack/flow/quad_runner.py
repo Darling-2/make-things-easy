@@ -4667,8 +4667,8 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
     return verdict, passed, infra
 
 
-def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
-    """根节点交付前的唯一一次终审。非根 Unit 不走这里。"""
+def _final_collect(ctx: QuadContext, u: QuadUnit):
+    """收集 F1 终审材料：存活 Unit 摘要、变更文件、根报告与证据文本。"""
     node = _node_dir(ctx, u.unit_id)
     agg = node / "phase3_aggregated"
     report = agg / "report.md"
@@ -4702,15 +4702,11 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                    if report.is_file() else "")
     evidence_text = (evidence.read_text(encoding="utf-8", errors="replace")
                      if evidence.is_file() else "")
-    human = _human_text(ctx, "final")
-    from agent_stack.flow import delivery_standard as DS
-    from agent_stack.flow import final_verify as FV
-    from agent_stack.flow import prompt_pack as PP
-    _ensure_brief(ctx)
-    brief_block = _brief_text(ctx, limit=1200)
-    # 干净快照复验：最终形态整体重跑全树 verify + holdout（控制面
-    # 确定性执行，不烧模型）。必须在评分卡前跑，scorecard 的
-    # final_verify 检查项读它的落盘结果；失败走现有确定性打回通道。
+    return node, units, changed_files, report_text, evidence_text
+
+
+def _final_snapshot(ctx: QuadContext, u: QuadUnit, FV) -> tuple[dict, str]:
+    """干净快照复验：最终形态整体重跑全树 verify + holdout。"""
     try:
         final_verify = FV.run_final_verify(ctx.topics, ctx.topic,
                                            root_id=u.unit_id)
@@ -4730,7 +4726,11 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         "env_failure": bool(final_verify.get("env_failure")),
         "censored": bool(final_verify.get("censored")),
         "degraded": bool(final_verify.get("degraded"))})
-    final_verify_text = FV.prompt_text(final_verify)
+    return final_verify, FV.prompt_text(final_verify)
+
+
+def _final_scorecard(ctx: QuadContext, u: QuadUnit, DS) -> tuple[dict, str]:
+    """确定性的交付标准评分卡：评估、落盘、记事件，返回供提示词使用的文本。"""
     scorecard = DS.evaluate(ctx.topics, ctx.topic, unit_id=u.unit_id)
     try:
         DS.save_scorecard(ctx.topics, ctx.topic, scorecard)
@@ -4742,9 +4742,14 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         "event": "unit.delivery.scorecard",
         "status": scorecard.get("status"), "score": scorecard.get("score"),
         "failures": list(scorecard.get("failures") or [])[:6]})
-    scorecard_text = DS.scorecard_prompt_text(scorecard)
-    # F1 材料总长压进 gate_prompt 的 12K 截断线：evidence 用紧凑 JSON、
-    # Unit 树用每 Unit 一行的紧凑文本；完整值在节点文件与 evidence= 节。
+    return scorecard, DS.scorecard_prompt_text(scorecard)
+
+
+def _final_material(u: QuadUnit, *, human: str, brief_block: str,
+                    scorecard_text: str, final_verify_text: str,
+                    report_text: str, evidence_text: str,
+                    units: list[dict], PP) -> tuple[str, str]:
+    """把 F1 材料压进 gate_prompt 的 12K 截断线；完整值在节点文件与 evidence= 节。"""
     material = (
         "# Final Delivery Review\n\n## Root Goal\n" + _cap(str(u.goal or ""), 600)
         + "\n\n## Human Directives\n" + (_cap(human, 1000) or "(none)")
@@ -4762,7 +4767,6 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         + "\n\n## Unit Tree\n" + PP.compact_tree_text(units, limit=1500)
         + "\n"
     )
-    _write_text(node / "final_review_material.md", material)
     final_evidence = ("## Root Evidence\n"
                       + PP.compact_evidence_text(evidence_text, limit=5000,
                                                  phase2_limit=1200)
@@ -4771,140 +4775,100 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                       + "\n\n## 任务书\n" + (brief_block or "(none)")
                       + "\n\n## 交付标准评分卡\n" + scorecard_text
                       + "\n\n## 干净快照复验\n" + final_verify_text)
-    # 生产者集合取全树 + planner：只排除根 producer_models 会漏掉
-    # 子 Unit 执行者与规划者，终审可能与真正生产者同家族。
-    producer_models = [ctx.planner_model]
-    for row in ctx.store.list():
-        producer_models += list(row.producer_models or [])
-    producer_models = [m for m in producer_models if str(m or "").strip()]
-    if scorecard.get("applicable") and scorecard.get("failures"):
-        failures = set(scorecard.get("failures") or [])
-        # 失败归属生成式 holdout 时先独立仲裁：错误断言不应让 executor
-        # 空转到轮次耗尽。剔除错误判据后原相位重跑终审（不烧 F1 轮次）。
-        if "final_verify" in failures and _maybe_arbitrate_holdout(
-                ctx, u, final_verify):
-            return FlowAction.STAY.value, (
-                "holdout 判据经独立仲裁剔除与任务书矛盾的断言，重跑终审")
-        # 确定性交付标准未达标：不烧一次模型终审，直接带结构化缺陷打回。
-        reasons, issues = [], []
-        for row in scorecard.get("checks") or []:
-            if not isinstance(row, dict) or row.get("id") not in failures:
-                continue
-            reasons.append(f"{row.get('title')}：{row.get('detail')}")
-            if row.get("id") == "final_verify":
-                # 复验失败逐条带归属喂定向返工；F1 一次只定向一个
-                # target（首个非根失败 Unit），其余只写 where。
-                # holdout 原文不进 issues，防判据经返工反馈泄漏。
-                tree_ids = {r.unit_id for r in ctx.store.list()}
-                target_set = False
-                fv_rows = FV.failures(final_verify) or [
-                    r for r in (final_verify.get("commands") or [])
-                    if isinstance(r, dict) and r.get("censored")]
-                if not fv_rows:
-                    issues.append({
-                        "where": "final_verify",
-                        "what": row.get("detail") or "零判据/复验未过",
-                        "fix": "补齐可执行 verify_commands 或 holdout 判据后重跑终审",
-                    })
-                for fr in fv_rows[:8]:
-                    unit_id = str(fr.get("unit") or "")
-                    issue = {
-                        "where": (f"final_verify.{unit_id or 'holdout'}"
-                                  f".{fr.get('task') or ''}"),
-                        "what": ("holdout 验收未通过（原文隔离）"
-                                 if fr.get("source") == "holdout"
-                                 else f"复验未过 rc={fr.get('rc')}："
-                                      f"{str(fr.get('command') or '')[:120]}"),
-                        "fix": "修复产物使该验收命令在干净快照下通过后重跑终审",
-                    }
-                    if (not target_set and unit_id and unit_id != u.unit_id
-                            and unit_id in tree_ids):
-                        issue["target_unit"] = unit_id
-                        target_set = True
-                    issues.append(issue)
-                continue
-            issues.append({
-                "where": f"delivery_scorecard.{row.get('id')}",
-                "what": row.get("detail") or row.get("title"),
-                "fix": "按任务书补齐该交付标准后重跑（见 BRIEF.md）",
-            })
-        verdict = {
-            "verdict": "reject",
-            "reasons": (reasons or ["交付标准评分卡未通过"])[:6],
-            "issues": issues[:12],
-            "deterministic": True,
-            "scorecard": {"status": scorecard.get("status"),
-                          "score": scorecard.get("score"),
-                          "failures": sorted(failures)},
-        }
-        _record_verdict_no_round(ctx, u, "F1", verdict)
-        passed, infra = False, False
-    elif (final_verify.get("env_failure")
-          and not FV.failures(final_verify)
-          and not final_verify.get("censored")):
-        # 判据环境不可执行（rc=127/沙箱不可用/复验异常）：按 infra 走
-        # QuadInfra 统一通道，计入 infra_streak，连续失败由 step 暂停，
-        # 不再每拍原样 STAY 空转；不烧 F1 轮次。
-        raise QuadInfra(
-            "F1 干净快照复验环境失败（infra，不烧轮数）："
-            + str(final_verify.get("detail") or "")[:160])
-    else:
-        panel, panel_reason = _panel_needed(
-            unit_count=len(units), changed_files=len(set(changed_files)),
-            scorecard=scorecard, final_verify=final_verify)
-        if panel:
-            # 大树/degraded 交付：双独立家族裁判；panel 供给不可用
-            # （infra）时回落单裁判独立终审并标注，不无限 STAY 挂死，
-            # 也不降级放行——单裁判仍须独立家族且判定照常记账。
-            verdict, passed, infra = _panel_final_check(
-                ctx, u, producer_models=producer_models,
-                report=(report_text + "\n\n## 任务书\n" + (brief_block or "(none)")
-                        + "\n\n## 交付标准评分卡\n" + scorecard_text
-                        + "\n\n## 干净快照复验\n" + final_verify_text),
-                merged=sorted(set(changed_files))[:40], human=human,
-                reason=panel_reason)
-            if infra:
-                verdict, passed, infra = _check(
-                    ctx, u, "F1", "final", material,
-                    _primary_producer(producer_models),
-                    exclude_family_extra=_producer_families(producer_models),
-                    evidence=final_evidence, count_round=False,
-                    require_independent=True)
-                if isinstance(verdict, dict):
-                    verdict = dict(verdict)
-                    verdict["panel_fallback"] = panel_reason
-        else:
+    return material, final_evidence
+
+
+def _final_scorecard_issues(u: QuadUnit, scorecard: dict, failures: set[str],
+                            final_verify: dict, FV, tree_ids: set[str]):
+    """把评分卡失败项转成结构化缺陷；final_verify 按归属定向返工。"""
+    reasons, issues = [], []
+    for row in scorecard.get("checks") or []:
+        if not isinstance(row, dict) or row.get("id") not in failures:
+            continue
+        reasons.append(f"{row.get('title')}：{row.get('detail')}")
+        if row.get("id") == "final_verify":
+            # 复验失败逐条带归属喂定向返工；F1 一次只定向一个
+            # target（首个非根失败 Unit），其余只写 where。
+            # holdout 原文不进 issues，防判据经返工反馈泄漏。
+            target_set = False
+            fv_rows = FV.failures(final_verify) or [
+                r for r in (final_verify.get("commands") or [])
+                if isinstance(r, dict) and r.get("censored")]
+            if not fv_rows:
+                issues.append({
+                    "where": "final_verify",
+                    "what": row.get("detail") or "零判据/复验未过",
+                    "fix": "补齐可执行 verify_commands 或 holdout 判据后重跑终审",
+                })
+            for fr in fv_rows[:8]:
+                unit_id = str(fr.get("unit") or "")
+                issue = {
+                    "where": (f"final_verify.{unit_id or 'holdout'}"
+                              f".{fr.get('task') or ''}"),
+                    "what": ("holdout 验收未通过（原文隔离）"
+                             if fr.get("source") == "holdout"
+                             else f"复验未过 rc={fr.get('rc')}："
+                                  f"{str(fr.get('command') or '')[:120]}"),
+                    "fix": "修复产物使该验收命令在干净快照下通过后重跑终审",
+                }
+                if (not target_set and unit_id and unit_id != u.unit_id
+                        and unit_id in tree_ids):
+                    issue["target_unit"] = unit_id
+                    target_set = True
+                issues.append(issue)
+            continue
+        issues.append({
+            "where": f"delivery_scorecard.{row.get('id')}",
+            "what": row.get("detail") or row.get("title"),
+            "fix": "按任务书补齐该交付标准后重跑（见 BRIEF.md）",
+        })
+    return reasons, issues
+
+
+def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
+                     material: str, final_evidence: str, scorecard: dict,
+                     units: list[dict], changed_files: list[str],
+                     report_text: str, brief_block: str, scorecard_text: str,
+                     final_verify_text: str, human: str, final_verify: dict):
+    """执行 F1 模型检查：符合条件走 panel，否则单裁判。"""
+    panel, panel_reason = _panel_needed(
+        unit_count=len(units), changed_files=len(set(changed_files)),
+        scorecard=scorecard, final_verify=final_verify)
+    verdict, passed, infra = None, False, False
+    if panel:
+        # 大树/degraded 交付：双独立家族裁判；panel 供给不可用
+        # （infra）时回落单裁判独立终审并标注，不无限 STAY 挂死，
+        # 也不降级放行——单裁判仍须独立家族且判定照常记账。
+        verdict, passed, infra = _panel_final_check(
+            ctx, u, producer_models=producer_models,
+            report=(report_text + "\n\n## 任务书\n" + (brief_block or "(none)")
+                    + "\n\n## 交付标准评分卡\n" + scorecard_text
+                    + "\n\n## 干净快照复验\n" + final_verify_text),
+            merged=sorted(set(changed_files))[:40], human=human,
+            reason=panel_reason)
+        if infra:
             verdict, passed, infra = _check(
                 ctx, u, "F1", "final", material,
                 _primary_producer(producer_models),
                 exclude_family_extra=_producer_families(producer_models),
                 evidence=final_evidence, count_round=False,
                 require_independent=True)
-    if infra:
-        return FlowAction.STAY.value, "F1 没跑成（infra，不烧轮数）"
-    if passed and not scorecard.get("applicable"):
-        # 判不了不等于通过：无聚合证据/任务书时 checker 的 pass
-        # 不能单独放行交付（此前 scorecard 未评估照样交 LLM 放行）。
-        # checker 的 reject 仍按原路定向返工，只堵 pass 通道。
-        verdict = {
-            "verdict": "reject",
-            "reasons": [f"交付标准未评估：{scorecard.get('detail') or '无聚合证据'}"],
-            "issues": [{"where": "delivery_scorecard",
-                        "what": str(scorecard.get("detail") or "not_evaluated"),
-                        "fix": "补齐聚合证据 evidence.json 与任务书后重跑终审"}],
-            "deterministic": True,
-            "scorecard": {"status": scorecard.get("status"),
-                          "score": scorecard.get("score"),
-                          "failures": ["not_evaluated"]},
-        }
-        _record_verdict_no_round(ctx, u, "F1", verdict)
-        passed = False
-    if passed:
-        # 根 F1 通过 = 整个 Topic 交付：所有面都已过完，人工意见清槽并
-        # 全部记 delivered，账本不留悬账。
-        _settle_human(ctx, {"plan", "assembly", "final", "topic"}, clear=True)
-        _record_reconciliation(ctx, u, "completed")
-        return FlowAction.ADVANCE.value, "F1 终审通过"
+            if isinstance(verdict, dict):
+                verdict = dict(verdict)
+                verdict["panel_fallback"] = panel_reason
+    else:
+        verdict, passed, infra = _check(
+            ctx, u, "F1", "final", material,
+            _primary_producer(producer_models),
+            exclude_family_extra=_producer_families(producer_models),
+            evidence=final_evidence, count_round=False,
+            require_independent=True)
+    return verdict, passed, infra
+
+
+def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
+                        node: Path) -> tuple[str, str]:
+    """F1 未通过后的落账与返工：逐层打回直接子 Unit，或退回 executor 排期。"""
     from agent_stack.flow import quad_rework as QR
 
     # _check 已写入本次 verdict；后续 request_id/plan 必须基于最新 rev，
@@ -5006,6 +4970,98 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     ctx.store.append_event(current.unit_id, {
         "event": "unit.rework.scheduled", "gate": "F1", "targets": targets})
     return _reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+
+
+def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+    """根节点交付前的唯一一次终审。非根 Unit 不走这里。"""
+    from agent_stack.flow import delivery_standard as DS
+    from agent_stack.flow import final_verify as FV
+    from agent_stack.flow import prompt_pack as PP
+
+    node, units, changed_files, report_text, evidence_text = _final_collect(ctx, u)
+    human = _human_text(ctx, "final")
+    _ensure_brief(ctx)
+    brief_block = _brief_text(ctx, limit=1200)
+    # 干净快照复验和评分卡必须在 F1 检查前完成并落盘。
+    final_verify, final_verify_text = _final_snapshot(ctx, u, FV)
+    scorecard, scorecard_text = _final_scorecard(ctx, u, DS)
+    material, final_evidence = _final_material(
+        u, human=human, brief_block=brief_block, scorecard_text=scorecard_text,
+        final_verify_text=final_verify_text, report_text=report_text,
+        evidence_text=evidence_text, units=units, PP=PP)
+    _write_text(node / "final_review_material.md", material)
+    # 生产者集合取全树 + planner：只排除根 producer_models 会漏掉
+    # 子 Unit 执行者与规划者，终审可能与真正生产者同家族。
+    producer_models = [ctx.planner_model]
+    for row in ctx.store.list():
+        producer_models += list(row.producer_models or [])
+    producer_models = [m for m in producer_models if str(m or "").strip()]
+    if scorecard.get("applicable") and scorecard.get("failures"):
+        failures = set(scorecard.get("failures") or [])
+        # 失败归属生成式 holdout 时先独立仲裁：错误断言不应让 executor
+        # 空转到轮次耗尽。剔除错误判据后原相位重跑终审（不烧 F1 轮次）。
+        if "final_verify" in failures and _maybe_arbitrate_holdout(
+                ctx, u, final_verify):
+            return FlowAction.STAY.value, (
+                "holdout 判据经独立仲裁剔除与任务书矛盾的断言，重跑终审")
+        # 确定性交付标准未达标：不烧一次模型终审，直接带结构化缺陷打回。
+        tree_ids = {r.unit_id for r in ctx.store.list()}
+        reasons, issues = _final_scorecard_issues(
+            u, scorecard, failures, final_verify, FV, tree_ids)
+        verdict = {
+            "verdict": "reject",
+            "reasons": (reasons or ["交付标准评分卡未通过"])[:6],
+            "issues": issues[:12],
+            "deterministic": True,
+            "scorecard": {"status": scorecard.get("status"),
+                          "score": scorecard.get("score"),
+                          "failures": sorted(failures)},
+        }
+        _record_verdict_no_round(ctx, u, "F1", verdict)
+        passed, infra = False, False
+    elif (final_verify.get("env_failure")
+          and not FV.failures(final_verify)
+          and not final_verify.get("censored")):
+        # 判据环境不可执行（rc=127/沙箱不可用/复验异常）：按 infra 走
+        # QuadInfra 统一通道，计入 infra_streak，连续失败由 step 暂停，
+        # 不再每拍原样 STAY 空转；不烧 F1 轮次。
+        raise QuadInfra(
+            "F1 干净快照复验环境失败（infra，不烧轮数）："
+            + str(final_verify.get("detail") or "")[:160])
+    else:
+        verdict, passed, infra = _final_run_check(
+            ctx, u, producer_models=producer_models, material=material,
+            final_evidence=final_evidence, scorecard=scorecard, units=units,
+            changed_files=changed_files, report_text=report_text,
+            brief_block=brief_block, scorecard_text=scorecard_text,
+            final_verify_text=final_verify_text, human=human,
+            final_verify=final_verify)
+    if infra:
+        return FlowAction.STAY.value, "F1 没跑成（infra，不烧轮数）"
+    if passed and not scorecard.get("applicable"):
+        # 判不了不等于通过：无聚合证据/任务书时 checker 的 pass
+        # 不能单独放行交付（此前 scorecard 未评估照样交 LLM 放行）。
+        # checker 的 reject 仍按原路定向返工，只堵 pass 通道。
+        verdict = {
+            "verdict": "reject",
+            "reasons": [f"交付标准未评估：{scorecard.get('detail') or '无聚合证据'}"],
+            "issues": [{"where": "delivery_scorecard",
+                        "what": str(scorecard.get("detail") or "not_evaluated"),
+                        "fix": "补齐聚合证据 evidence.json 与任务书后重跑终审"}],
+            "deterministic": True,
+            "scorecard": {"status": scorecard.get("status"),
+                          "score": scorecard.get("score"),
+                          "failures": ["not_evaluated"]},
+        }
+        _record_verdict_no_round(ctx, u, "F1", verdict)
+        passed = False
+    if passed:
+        # 根 F1 通过 = 整个 Topic 交付：所有面都已过完，人工意见清槽并
+        # 全部记 delivered，账本不留悬账。
+        _settle_human(ctx, {"plan", "assembly", "final", "topic"}, clear=True)
+        _record_reconciliation(ctx, u, "completed")
+        return FlowAction.ADVANCE.value, "F1 终审通过"
+    return _final_apply_rework(ctx, u, verdict, node)
 
 
 def _ensure_reverse_plan(ctx: QuadContext, u: QuadUnit,

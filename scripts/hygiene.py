@@ -44,6 +44,12 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    # Windows 默认控制台 cp1252 打印中文会崩（同 entrypoint-check）。
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 STACK = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(STACK / "src"))
 sys.path.insert(0, str(STACK / "scripts"))

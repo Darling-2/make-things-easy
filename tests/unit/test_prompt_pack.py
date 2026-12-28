@@ -148,6 +148,9 @@ class TaskPackTest(unittest.TestCase):
             self.assertIn("FEEDBACK.md", prompt)
             self.assertNotIn("parent_brief", prompt)
             self.assertNotIn("pytest -q", prompt)
+            self.assertIn("交付物：x.py", prompt)
+            self.assertIn("控制面会真实执行验收", prompt)
+            self.assertIn("typed handoff", task_md)
             self.assertLess(len(prompt), 1500)
 
     def test_rework_clears_stale_optional_material(self):

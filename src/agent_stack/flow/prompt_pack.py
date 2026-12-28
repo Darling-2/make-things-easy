@@ -423,7 +423,10 @@ def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
         "",
         "## 收尾",
         "- 完成后自行验证，在最终回复里简短说明：做了什么、怎么验证的、还有哪些假设/风险/未决点；"
-        "不需要套固定模板或固定结尾标记。",
+        "不需要固定结尾标记（不要写 DONE 之类的尾部口令）。",
+        "- 结论/决策/假设/风险/未决问题/证据请分别用二级标题小节"
+        "（`## 结论`、`## 决策`、`## 假设`、`## 风险`、`## 未决问题`、`## 证据`；没有的小节省略）："
+        "上级控制面按这些标题抽取 typed handoff，缺标题时上级只能拿到截断摘要。",
         "- 若判断完全不需要改动，写 `NO_CHANGE: <理由与证据>`。",
         "- 确实无法继续写 `BLOCKED: <原因>`；需要人拍板写 `QUESTION: <问题>`（尽量具体）。",
     ]
@@ -508,6 +511,10 @@ def task_pointer_prompt(*, role: str, task: dict, pack: dict[str, str],
         lines.append(f"已完成子 Unit 工件检索：{pack['RECALLED.md']}")
     if brief_path:
         lines.append(f"任务书（交付合同，可选读）：{brief_path}")
+    deliverable = str(task.get("deliverable") or "").strip()
+    if deliverable:
+        lines.append(f"交付物：{deliverable}")
+    lines.append("验收命令与 rubric 原文在 TASK.md；控制面会真实执行验收，不通过即打回。")
     lines += [
         "读材料后按你认为合适的方式推进（本机有文件与命令工具；路径是绝对路径）："
         "可自行探索、设计、实现和自测；信息不全时可做可逆假设并记录，不要被空泛规则拖住。",

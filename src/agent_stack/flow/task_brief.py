@@ -139,7 +139,7 @@ def _commit_holdout(store, topic: str, commands: list[str], *,
     existing = load_holdout(store, topic)
     if existing.get("commands"):
         return existing
-    from agent_stack.flow.final_verify import holdout_sha256
+    from agent_stack.flow.holdout_digest import holdout_sha256
     record = {
         "schema": HOLDOUT_SCHEMA,
         "commands": commands,
@@ -216,7 +216,7 @@ def amend_generated_holdout(store, topic: str, commands, *,
         raise ValueError("仲裁只能删除现有命令，不能新增/改写")
     if len(new) == len(old):
         return existing
-    from agent_stack.flow.final_verify import holdout_sha256
+    from agent_stack.flow.holdout_digest import holdout_sha256
     kept_quality = (existing.get("quality")
                     if isinstance(existing.get("quality"), dict) else {})
     record = {
@@ -259,7 +259,7 @@ def mark_holdout_degraded(store, topic: str, reason: str) -> dict:
     existing = load_holdout(store, topic)
     if existing.get("commands") or existing.get("degraded"):
         return existing
-    from agent_stack.flow.final_verify import holdout_sha256
+    from agent_stack.flow.holdout_digest import holdout_sha256
     record = {
         "schema": HOLDOUT_SCHEMA,
         "commands": [],

@@ -34,6 +34,7 @@ from agent_stack.core.hash import sha256_file
 from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_text, read_json, read_json_object
 from agent_stack.store.topic import TopicStore
+from agent_stack.flow.delivery_manifest import MANIFEST, delivery_dir, load_manifest, root
 from agent_stack.flow.unit_acceptance import acceptance_strength
 
 #: 除 write_set 外必收的报告类文件
@@ -44,7 +45,6 @@ BRIEF_COPY = "BRIEF.md"
 SCORECARD_COPY = "scorecard.json"
 RESULT_COPY = "RESULT.md"
 README = "README.md"
-MANIFEST = "manifest.json"
 FILES_DIR = "files"
 #: 单文件副本上限（防呆：账本/日志误入 write_set 时别把 1GB 拷进来）
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -58,22 +58,7 @@ _TEXT_SUFFIX = {
 }
 
 
-# ── 路径 ────────────────────────────────────────────────────
-def root() -> Path:
-    """交付物根。AGENT_STACK_DELIVERABLES 供测试/多 home 隔离。"""
-    return Path(os.environ.get("AGENT_STACK_DELIVERABLES")
-                or (_home() / "deliverables"))
-
-
-def delivery_dir(topic: str) -> Path:
-    return root() / str(topic or "").strip()
-
-
-def load_manifest(topic: str) -> dict | None:
-    d = read_json(delivery_dir(topic) / MANIFEST, None)
-    return d if isinstance(d, dict) else None
-
-
+# ── 清单读取（路径与 load_manifest 已下沉到 delivery_manifest）────
 def load_all() -> list[dict]:
     """全部交付包的 manifest（按关闭时间倒序）。读不到单个就跳过该目录。"""
     out: list[dict] = []
@@ -272,6 +257,558 @@ def _prune(dest: Path, keep: set[str], old: set[str]) -> int:
     return removed
 
 
+class _DeliveryCollector:
+    """一次交付收集的状态与步骤；各阶段共享 files/missing/seen 账本。"""
+
+    def __init__(self, *, store: TopicStore, topic: str, t, tdir: Path,
+                 ws_dir: Path, meta: dict, wss: list, log) -> None:
+        self.store = store
+        self.topic = topic
+        self.t = t
+        self.tdir = tdir
+        self.ws_dir = ws_dir
+        self.meta = meta
+        self.wss = wss
+        self.log = log
+        self.dest = delivery_dir(topic)
+        self.old = load_manifest(topic)
+        self.files: list[dict] = []
+        self.missing: list[dict] = []
+        self.seen: dict[str, str] = {}
+        self.quad_units: list[dict] = []
+        self.report_entry: dict | None = None
+        self.report_body = ""
+        self.verify: dict | None = None
+
+    def note_missing(self, row: dict, kind: str = "") -> None:
+        """记录交付缺口；kind 供回执/控制台汇总，不靠前端解析中文原因。"""
+        why = str(row.get("why") or "")
+        if not kind:
+            if "哈希" in why:
+                kind = "hash_mismatch"
+            elif "超过" in why or "上限" in why:
+                kind = "too_large"
+            elif "拷贝失败" in why:
+                kind = "copy_failed"
+            elif "清单损坏" in why or "收集失败" in why:
+                kind = "manifest_error"
+            else:
+                kind = "missing"
+        row["kind"] = kind
+        self.missing.append(row)
+
+    def add_source(self, src_rel: str, workstream: str,
+                   root: Path | None = None) -> None:
+        hit = False
+        base = root or self.ws_dir
+        for rel, src, error in _iter_files(base, src_rel):
+            hit = True
+            if error:
+                self.note_missing({"path": rel, "why": error}, "copy_failed")
+                continue
+            if rel in self.seen:
+                continue
+            try:
+                from agent_stack.flow import unit_aggregation as UA
+                data = UA._read(base, rel)
+                if len(data) > MAX_FILE_BYTES:
+                    self.note_missing(
+                        {"path": rel,
+                         "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
+                        "too_large")
+                    continue
+                self.files.append(
+                    _file_entry(self.dest, rel, src, workstream, data=data))
+                self.seen[rel] = workstream
+            except (OSError, ValueError) as exc:
+                self.log(f"  ! {rel} 安全读取或拷贝失败：{exc}")
+                self.note_missing(
+                    {"path": rel, "why": f"{type(exc).__name__}: {exc}"},
+                    "copy_failed")
+        if not hit:
+            self.note_missing(
+                {"path": src_rel,
+                 "why": "源文件不存在、为空目录或为符号链接"}, "missing")
+
+    def collect_workstreams(self) -> None:
+        for w in self.wss:
+            for f in (w.write_set or []):
+                if str(f).strip():
+                    self.add_source(str(f), str(w.id))
+        for extra in REPORT_FILES:
+            if _norm_rel(extra) not in self.seen:
+                if str(getattr(self.t, "engine_version", "")) == "quad_step_v1":
+                    continue
+                self.add_source(extra, "报告")
+
+    # ── Quad 单元树 ───────────────────────────────────────────
+    def collect_quad_units(self) -> None:
+        if not (str(getattr(self.t, "engine_version", "")) == "quad_step_v1"
+                and str(getattr(self.t, "root_topic_id", "") or "").strip()):
+            return
+        try:
+            from agent_stack.store.quad import QuadStore
+            q = QuadStore(self.store, self.topic)
+            for unit in q.list():
+                if unit.control_state == "retired" or str(unit.superseded_by or "").strip():
+                    continue
+                self.quad_units.append({
+                    "unit_id": unit.unit_id, "goal": str(unit.goal or "")[:240],
+                    "phase": unit.phase,
+                    "outcome": ("succeeded" if unit.phase == "COMPLETED"
+                                else "failed" if unit.phase == "FAILED" else ""),
+                    "children": list(unit.children_ids or []),
+                    "depends_on": list(unit.depends_on or []),
+                })
+                agg = self.tdir / "nodes" / unit.unit_id / "phase3_aggregated"
+                self._collect_unit_manifest(unit, agg)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（Quad 收集失败：交付照收，缺项如实记）
+            self.note_missing(
+                {"path": "units", "why": f"{type(exc).__name__}: {exc}"},
+                "manifest_error")
+
+    def _collect_unit_manifest(self, unit, agg: Path) -> None:
+        man_path = agg / "manifest.json"
+        from agent_stack.flow import unit_aggregation as UA
+        if not man_path.is_file():
+            if unit.phase == "COMPLETED" and not unit.superseded_by:
+                self.note_missing(
+                    {"path": f"units/{unit.unit_id}/manifest.json",
+                     "why": "已完成 Unit 缺少聚合清单，无法证明交付完整"},
+                    "manifest_error")
+            return
+        try:
+            man_data = UA._read(agg, "manifest.json")
+            man = json.loads(man_data.decode("utf-8"))
+            if not isinstance(man, dict):
+                raise ValueError("manifest_not_object")
+        except (OSError, ValueError):
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}",
+                 "why": "聚合清单损坏或不是安全普通文件，无法核对产物"},
+                "manifest_error")
+            return
+        raw_entries = man.get("files")
+        if not isinstance(raw_entries, list):
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/manifest.json",
+                 "why": "聚合清单 files 不是列表"}, "manifest_error")
+            raw_entries = []
+        generated: set[str] = set()
+        for entry in raw_entries:
+            self._collect_unit_entry(unit, agg, entry, generated)
+        reported_missing = self._note_unit_missing(unit, man)
+        self._note_unit_declared(unit, man, generated, reported_missing)
+
+    def _collect_unit_entry(self, unit, agg: Path, entry, generated: set[str]) -> None:
+        if not isinstance(entry, dict):
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/manifest.json",
+                 "why": "聚合清单条目不是 object"}, "unverified")
+            return
+        rel = _norm_rel(str(entry.get("path") or ""))
+        if not rel:
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/manifest.json",
+                 "why": "聚合清单条目路径非法"}, "unverified")
+            return
+        if _skipped(rel):
+            return
+        generated.add(rel)
+        out_rel = f"units/{unit.unit_id}/{rel}"
+        if out_rel in self.seen:
+            return
+        try:
+            from agent_stack.flow import unit_aggregation as UA
+            data = UA._read(agg, str(entry.get("snapshot") or rel))
+        except FileNotFoundError:
+            self.note_missing(
+                {"path": out_rel, "why": "聚合清单登记但文件不存在"}, "missing")
+            return
+        except (OSError, ValueError) as exc:
+            self.note_missing(
+                {"path": out_rel,
+                 "why": f"聚合文件不是安全普通文件或读取失败：{exc}"},
+                "copy_failed")
+            return
+        expected = entry.get("sha256")
+        size = entry.get("bytes")
+        if (not isinstance(expected, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", expected)
+                or isinstance(size, bool) or not isinstance(size, int)
+                or size < 0):
+            self.note_missing(
+                {"path": out_rel,
+                 "why": "聚合清单缺少有效 sha256 或 bytes 形状非法"},
+                "unverified")
+            return
+        actual = hashlib.sha256(data).hexdigest()
+        if actual.lower() != expected.lower():
+            self.note_missing(
+                {"path": out_rel, "why": "聚合清单哈希与实际文件不符"},
+                "hash_mismatch")
+            return
+        if len(data) != size:
+            self.note_missing(
+                {"path": out_rel, "why": "聚合清单 bytes 与实际内容不符"},
+                "unverified")
+            return
+        if len(data) > MAX_FILE_BYTES:
+            self.note_missing(
+                {"path": out_rel,
+                 "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
+                "too_large")
+            return
+        try:
+            self.files.append(_file_entry(
+                self.dest, out_rel, agg / rel, f"unit:{unit.unit_id}", data=data))
+            self.seen[out_rel] = f"unit:{unit.unit_id}"
+        except (OSError, ValueError) as exc:
+            self.note_missing(
+                {"path": out_rel, "why": f"{type(exc).__name__}: {exc}"},
+                "copy_failed")
+
+    def _note_unit_missing(self, unit, man: dict) -> set[str]:
+        reported_missing: set[str] = set()
+        raw_missing = man.get("missing") or []
+        if not isinstance(raw_missing, list):
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/manifest.json",
+                 "why": "聚合清单 missing 不是列表"}, "manifest_error")
+            raw_missing = []
+        for row in raw_missing:
+            if not isinstance(row, dict):
+                continue
+            rel = _norm_rel(str(row.get("path") or ""))
+            if not rel:
+                continue
+            reported_missing.add(rel)
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/{rel}",
+                 "why": str(row.get("why") or "C1 声明的产物未生成")},
+                "missing")
+        return reported_missing
+
+    def _note_unit_declared(self, unit, man: dict, generated: set[str],
+                            reported_missing: set[str]) -> None:
+        declared = man.get("declared") or []
+        if not isinstance(declared, list):
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/manifest.json",
+                 "why": "聚合清单 declared 不是列表"}, "manifest_error")
+            declared = []
+        for value in declared:
+            rel = _norm_rel(str(value or ""))
+            if not rel:
+                self.note_missing(
+                    {"path": f"units/{unit.unit_id}/{value}",
+                     "why": "C1 声明路径非法，无法核对产物"}, "missing")
+                continue
+            if _skipped(rel):
+                continue
+            covered = any(x == rel or x.startswith(rel + "/")
+                          for x in generated | reported_missing)
+            if not covered:
+                self.note_missing(
+                    {"path": f"units/{unit.unit_id}/{rel}",
+                     "why": "C1 已声明，但聚合清单和工作区均无产物"},
+                    "missing")
+
+    # ── 叶树成果回收 ─────────────────────────────────────────
+    def collect_leaf_worktrees(self) -> None:
+        for w in self.wss:
+            if str(w.state) not in ("succeeded", "blocked", "stalled"):
+                continue
+            wt_src = Path(str(w.worktree or "")).expanduser()
+            if not wt_src.is_dir():
+                continue
+            for f in (w.write_set or []):
+                self._collect_leaf_file(w, wt_src, str(f).strip())
+
+    def _collect_leaf_file(self, w, wt_src: Path, rel: str) -> None:
+        if not rel or rel in self.seen or _norm_rel(rel) in self.seen:
+            return
+        try:
+            from agent_stack.flow import unit_aggregation as UA
+            data = UA._read(wt_src, _norm_rel(rel))
+            if len(data) > MAX_FILE_BYTES:
+                self.note_missing(
+                    {"path": f"leaf_output/{w.id}/{rel}",
+                     "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
+                    "too_large")
+                return
+            leaf_rel = f"leaf_output/{w.id}/{_norm_rel(rel)}"
+            entry = _file_entry(self.dest, leaf_rel, wt_src / rel,
+                                str(w.id), data=data)
+            entry["source"] = "leaf_worktree"
+            entry["merged"] = False
+            self.files.append(entry)
+            self.seen[_norm_rel(leaf_rel)] = str(w.id)
+        except (OSError, ValueError) as exc:
+            self.note_missing(
+                {"path": f"leaf_output/{w.id}/{rel}",
+                 "why": f"安全读取失败：{type(exc).__name__}: {exc}"},
+                "copy_failed")
+
+    # ── 报告与验证证据 ───────────────────────────────────────
+    def collect_report(self) -> None:
+        report_src = self.tdir / "report.md"
+        report_from_agg = False
+        if not report_src.is_file() and self.quad_units:
+            root_id = str(getattr(self.t, "root_topic_id", "")
+                          or getattr(self.t, "unit_id", ""))
+            candidate = self.tdir / "nodes" / root_id / "phase3_aggregated" / "report.md"
+            if candidate.is_file():
+                report_src = candidate
+                report_from_agg = True
+        if report_src.is_file():
+            try:
+                from agent_stack.flow import unit_aggregation as UA
+                if report_from_agg:
+                    body = UA._read(report_src.parent, REPORT_COPY).decode(
+                        "utf-8", errors="replace")
+                else:
+                    body = UA._read(report_src.parent, report_src.name).decode(
+                        "utf-8", errors="replace")
+                if not body.strip():
+                    self.note_missing({"path": REPORT_COPY, "why": "汇总报告为空"},
+                                      "report_failed")
+                if body.strip():
+                    atomic_text(self.dest / REPORT_COPY, body)
+                    self.report_body = body
+                    self.report_entry = {
+                        "path": REPORT_COPY,
+                        "bytes": (self.dest / REPORT_COPY).stat().st_size,
+                        "sha256": sha256_file(self.dest / REPORT_COPY)}
+            except (OSError, ValueError) as exc:
+                self.log(f"  ! report.md 副本失败：{exc}")
+                self.note_missing(
+                    {"path": REPORT_COPY,
+                     "why": f"汇总报告副本失败：{type(exc).__name__}: {exc}"},
+                    "report_failed")
+        if self.report_entry is None:
+            try:
+                (self.dest / REPORT_COPY).unlink(missing_ok=True)
+            except OSError:  # noqa: swallow（删不掉旧报告：manifest 已标明没有）
+                pass
+
+    def collect_verification(self) -> None:
+        gates: list = []
+        try:
+            acc = json.loads((self.tdir / "unit-acceptance.json")
+                             .read_text(encoding="utf-8"))
+            gates = [{"gate": str(k),
+                      "passed": bool((v or {}).get("passed")),
+                      "pin": str((v or {}).get("pin") or "")[:16],
+                      "failures": len((v or {}).get("failures") or [])}
+                     for k, v in sorted(acc.items()) if isinstance(v, dict)] \
+                if isinstance(acc, dict) else []
+        except (OSError, ValueError):  # noqa: swallow（验收账读不到=闸证据留空，不编造）
+            gates = []
+        if not gates and self.quad_units:
+            gates = self._quad_gates()
+        acc_map = {str(w.id or w.part or ""):
+                   acceptance_strength(w.verify_commands) for w in self.wss}
+        if gates or acc_map:
+            self.verify = {"gates": gates, "acceptance": acc_map}
+
+    def _quad_gates(self) -> list:
+        gates: list = []
+        try:
+            from agent_stack.store.quad import QuadStore
+            root = QuadStore(self.store, self.topic).load(
+                str(getattr(self.t, "root_topic_id", "")
+                    or getattr(self.t, "unit_id", "")))
+            for key, verdict in sorted((root.checks or {}).items()):
+                if not isinstance(verdict, dict):
+                    continue
+                value = str(verdict.get("verdict") or "").lower()
+                gates.append({
+                    "gate": str(key),
+                    "passed": value in {"pass", "accept", "accepted", "ok"},
+                    "pin": str(verdict.get("check_id") or verdict.get("pin") or "")[:16],
+                    "notes": len(verdict.get("issues") or verdict.get("reasons") or []),
+                })
+        except Exception:  # noqa: BLE001  # noqa: swallow（根 checks 读不到：证据留空，不编造）
+            return []
+        return gates
+
+    def finalize(self, audit: dict | None) -> dict:
+        completeness = self._completeness()
+        from agent_stack.contracts.brief import brief_summary, brief_to_markdown
+        from agent_stack.flow import task_brief as TB
+        from agent_stack.flow import delivery_standard as DS
+        brief = TB.load_brief(self.store, self.topic)
+        try:
+            holdout = TB.load_holdout(self.store, self.topic)
+        except Exception:  # noqa: BLE001  # noqa: swallow（holdout 读不到=按缺失披露，不编造）
+            holdout = {}
+        completeness["holdout"] = {
+            "present": bool(holdout.get("commands")),
+            "count": len(holdout.get("commands") or []),
+            "degraded": bool(holdout.get("degraded")),
+            "reason": str(holdout.get("reason") or ""),
+        }
+        card = DS.load_scorecard(self.store, self.topic) or DS.evaluate(self.store, self.topic)
+        brief_entry = self._copy_brief(brief, brief_to_markdown)
+        card_entry = self._copy_scorecard(card)
+        manifest = self._manifest(audit=audit, brief=brief, card=card,
+                                  completeness=completeness,
+                                  brief_entry=brief_entry,
+                                  card_entry=card_entry)
+        result_card = self._result_card(manifest, meta=self.meta, card=card,
+                                        completeness=completeness)
+        try:
+            atomic_text(self.dest / RESULT_COPY, DS.render_result_md(result_card))
+            manifest["result"] = {
+                "path": RESULT_COPY,
+                "bytes": (self.dest / RESULT_COPY).stat().st_size,
+                "sha256": sha256_file(self.dest / RESULT_COPY),
+            }
+        except OSError as exc:
+            self.log(f"  ! RESULT.md 生成失败：{exc}")
+        keep = {f["path"] for f in self.files} | (
+            {REPORT_COPY} if self.report_entry else set())
+        keep |= {README, MANIFEST, BRIEF_COPY, SCORECARD_COPY, RESULT_COPY}
+        removed = _prune(self.dest, keep, _old_paths(self.old))
+        atomic_text(self.dest / README, _render_readme(manifest))
+        atomic_text(self.dest / MANIFEST,
+                    json.dumps(manifest, ensure_ascii=False, indent=1) + "\n")
+        rebuild_index()
+        self.log(f"  ⊙ 交付物已集中：deliverables/{self.topic}（{len(self.files)} 个文件"
+                 + (f"，缺 {len(self.missing)}" if self.missing else "")
+                 + (f"，清理旧副本 {removed}" if removed else "") + "）")
+        return manifest
+
+    def _completeness(self) -> dict:
+        counts: dict[str, int] = {}
+        for row in self.missing:
+            kind = str(row.get("kind") or "missing")
+            counts[kind] = counts.get(kind, 0) + 1
+        quad_topic = str(getattr(self.t, "engine_version", "")) == "quad_step_v1"
+        if not self.files and (not self.report_entry or quad_topic):
+            counts["empty"] = 1
+        if counts.get("hash_mismatch"):
+            completeness_status = "hash_failed"
+        elif counts.get("unverified") and not self.missing:
+            completeness_status = "unverified"
+        elif self.missing:
+            completeness_status = "incomplete"
+        elif counts.get("empty"):
+            completeness_status = "empty"
+        else:
+            completeness_status = "complete"
+        return {
+            "status": completeness_status,
+            "complete": completeness_status == "complete",
+            "file_count": len(self.files),
+            "issue_count": len(self.missing) + int(counts.get("empty", 0)),
+            "missing_count": len(self.missing),
+            "empty": bool(counts.get("empty")),
+            "counts": counts,
+            "examples": [{"path": str(x.get("path") or "")[:240],
+                          "kind": str(x.get("kind") or "missing"),
+                          "why": str(x.get("why") or "")[:300]}
+                         for x in self.missing[:8]],
+        }
+
+    def _copy_brief(self, brief, brief_to_markdown):
+        if not brief:
+            return None
+        try:
+            atomic_text(self.dest / BRIEF_COPY, brief_to_markdown(brief))
+            return {"path": BRIEF_COPY,
+                    "bytes": (self.dest / BRIEF_COPY).stat().st_size,
+                    "sha256": sha256_file(self.dest / BRIEF_COPY)}
+        except OSError as exc:
+            self.log(f"  ! BRIEF.md 副本失败：{exc}")
+            return None
+
+    def _copy_scorecard(self, card):
+        if not (isinstance(card, dict) and (card.get("applicable") or card.get("checks"))):
+            return None
+        try:
+            atomic_text(self.dest / SCORECARD_COPY,
+                        json.dumps(card, ensure_ascii=False, indent=1) + "\n")
+            return {"path": SCORECARD_COPY,
+                    "bytes": (self.dest / SCORECARD_COPY).stat().st_size,
+                    "sha256": sha256_file(self.dest / SCORECARD_COPY)}
+        except OSError as exc:
+            self.log(f"  ! scorecard.json 副本失败：{exc}")
+            return None
+
+    def _manifest(self, *, audit: dict | None, brief, card,
+                  completeness: dict, brief_entry, card_entry) -> dict:
+        from agent_stack.contracts.brief import brief_summary
+        meta = self.meta
+        return {
+            "version": 2,
+            "topic": self.topic,
+            "goal": str(meta.get("goal") or self.t.goal or ""),
+            "phase": str(meta.get("phase") or self.t.phase or ""),
+            "origin": str((meta.get("tag") or {}).get("origin") or ""),
+            "submitted_by": str((meta.get("tag") or {}).get("submitted_by") or ""),
+            "source_epic": str(meta.get("delivery", {}).get("source_epic")
+                               or "") if isinstance(meta.get("delivery"), dict) else "",
+            "created_at": str(meta.get("created_at") or ""),
+            "closed_at": str(meta.get("updated_at") or ""),
+            "closed_reason": str(meta.get("closed_reason") or ""),
+            "rounds": {k: int(v) for k, v in (meta.get("rounds") or {}).items()
+                       if isinstance(v, (int, float)) and k != "infra_streak"},
+            "audit": audit or None,
+            "verify": self.verify,
+            "workstreams": [{"id": w.id, "part": str(w.part or ""),
+                             "agent": w.agent, "state": w.state,
+                             "rounds": int(w.rounds or 0),
+                             "model": str(w.model or ""),
+                             "files": [str(x) for x in (w.write_set or [])],
+                             "evidence": str(w.evidence or "")[:240]}
+                            for w in self.wss],
+            "files": self.files,
+            "missing": self.missing,
+            "completeness": completeness,
+            "quad_units": self.quad_units,
+            "report": self.report_entry or None,
+            "brief": brief_summary(brief) if brief else None,
+            "brief_file": brief_entry,
+            "scorecard": ({**card, "file": card_entry}
+                          if card_entry and isinstance(card, dict) else None),
+            "result": None,
+            "commit": _git_head(self.ws_dir),
+            "dir": str(self.dest),
+            "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    def _result_card(self, manifest: dict, *, meta: dict, card,
+                     completeness: dict) -> dict:
+        from agent_stack.flow import delivery_standard as DS
+        return {
+            "schema": DS.RESULT_SCHEMA, "ok": True, "topic": self.topic,
+            "goal": manifest["goal"], "phase": manifest["phase"],
+            "outcome": str(meta.get("terminal_outcome")
+                           or getattr(self.t, "terminal_outcome", "") or ""),
+            "closed_reason": manifest["closed_reason"],
+            "brief": manifest.get("brief") or {},
+            "scorecard": card if isinstance(card, dict) else {},
+            "delivery": {
+                "ready": True, "dir": str(self.dest),
+                "files": len(self.files),
+                "bytes": sum(int(f.get("bytes") or 0) for f in self.files),
+                "completeness": completeness,
+                "report": REPORT_COPY if self.report_entry else "",
+                "collected_at": manifest["collected_at"],
+            },
+            "files": self.files,
+            "verification": self.verify or {},
+            "limitations": DS.limitations_from_report(self.report_body),
+            "next_steps": [
+                f"打开 {self.dest}/README.md 与 RESULT.md 查看交付说明",
+                "按 manifest.json 校验每个文件的 sha256（命令见 README.md）",
+            ],
+            "generated_at": manifest["collected_at"],
+        }
+
+
 def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
             log=None) -> dict | None:
     """收集一个 topic 的最终产物。返回 manifest；没有 workspace 时 None。
@@ -287,515 +824,26 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
     ws_dir = tdir / "workspace"
     if not ws_dir.is_dir():
         return None
-
     meta: dict = {}
     try:
         meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):  # noqa: swallow（meta 缺：字段留空照收）
         pass
-
     wss = []
     try:
         wss = store.load_workstreams(topic)
     except Exception:  # noqa: BLE001  # noqa: swallow（账读不到：文件清单靠报告兜底）
         pass
-
-    dest = delivery_dir(topic)
-    old = load_manifest(topic)
-    files: list[dict] = []
-    missing: list[dict] = []
-    seen: dict[str, str] = {}
-    quad_units: list[dict] = []
-
-    def note_missing(row: dict, kind: str = "") -> None:
-        """记录交付缺口；kind 供回执/控制台汇总，不靠前端解析中文原因。"""
-        why = str(row.get("why") or "")
-        if not kind:
-            if "哈希" in why:
-                kind = "hash_mismatch"
-            elif "超过" in why or "上限" in why:
-                kind = "too_large"
-            elif "拷贝失败" in why:
-                kind = "copy_failed"
-            elif "清单损坏" in why or "收集失败" in why:
-                kind = "manifest_error"
-            else:
-                kind = "missing"
-        row["kind"] = kind
-        missing.append(row)
-
-    def add(src_rel: str, workstream: str, root: Path | None = None) -> None:
-        hit = False
-        base = root or ws_dir
-        for rel, src, error in _iter_files(base, src_rel):
-            hit = True
-            if error:
-                note_missing({"path": rel, "why": error}, "copy_failed")
-                continue
-            if rel in seen:
-                continue
-            try:
-                from agent_stack.flow import unit_aggregation as UA
-                data = UA._read(base, rel)
-                if len(data) > MAX_FILE_BYTES:
-                    note_missing({"path": rel,
-                                  "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
-                                 "too_large")
-                    continue
-                files.append(_file_entry(dest, rel, src, workstream, data=data))
-                seen[rel] = workstream
-            except (OSError, ValueError) as exc:  # 链接/硬链接/读取变化/拷贝失败均不复制
-                log(f"  ! {rel} 安全读取或拷贝失败：{exc}")
-                note_missing({"path": rel, "why": f"{type(exc).__name__}: {exc}"},
-                             "copy_failed")
-        if not hit:
-            note_missing({"path": src_rel,
-                          "why": "源文件不存在、为空目录或为符号链接"}, "missing")
-
-    for w in wss:
-        for f in (w.write_set or []):
-            if str(f).strip():
-                add(str(f), str(w.id))
-    for extra in REPORT_FILES:
-        if _norm_rel(extra) not in seen:
-            # Quad 的根报告来自 phase3_aggregated/report.md，不要求
-            # workspace 里再有一份 ASSEMBLY-REPORT.md；否则 manifest 会
-            # 多出一条假的 missing。
-            if str(getattr(t, "engine_version", "")) == "quad_step_v1":
-                continue
-            add(extra, "报告")
-
-    # ── Quad 单元树：从每个 Unit 的 phase3_aggregated 收交付 ──────────
-    # Quad Topic 没有 workstream，上面的 write_set 收集会得到空包。
-    # 这里按 Unit 的聚合清单收：交付目录用 units/<unit_id>/<path> 分区，
-    # 避免不同 Unit 同名文件互相覆盖；sha256 以实际副本重算为准。
-    if str(getattr(t, "engine_version", "")) == "quad_step_v1" \
-            and str(getattr(t, "root_topic_id", "") or "").strip():
-        try:
-            from agent_stack.store.quad import QuadStore
-            q = QuadStore(store, topic)
-            for unit in q.list():
-                # 退役/被替代的 Unit 不进入最终交付：它们的产物是旧轮次，
-                # 收进来会让交付包看起来有两个版本。
-                if unit.control_state == "retired" or str(unit.superseded_by or "").strip():
-                    continue
-                quad_units.append({
-                    "unit_id": unit.unit_id, "goal": str(unit.goal or "")[:240],
-                    "phase": unit.phase,
-                    "outcome": ("succeeded" if unit.phase == "COMPLETED"
-                                else "failed" if unit.phase == "FAILED" else ""),
-                    "children": list(unit.children_ids or []),
-                    "depends_on": list(unit.depends_on or []),
-                })
-                agg = tdir / "nodes" / unit.unit_id / "phase3_aggregated"
-                man_path = agg / "manifest.json"
-                from agent_stack.flow import unit_aggregation as UA
-                if not man_path.is_file():
-                    if unit.phase == "COMPLETED" and not unit.superseded_by:
-                        note_missing({"path": f"units/{unit.unit_id}/manifest.json",
-                                      "why": "已完成 Unit 缺少聚合清单，无法证明交付完整"},
-                                     "manifest_error")
-                    continue
-                try:
-                    man_data = UA._read(agg, "manifest.json")
-                    man = json.loads(man_data.decode("utf-8"))
-                    if not isinstance(man, dict):
-                        raise ValueError("manifest_not_object")
-                except (OSError, ValueError):
-                    note_missing({"path": f"units/{unit.unit_id}",
-                                  "why": "聚合清单损坏或不是安全普通文件，无法核对产物"},
-                                 "manifest_error")
-                    continue
-                raw_entries = man.get("files")
-                if not isinstance(raw_entries, list):
-                    note_missing({"path": f"units/{unit.unit_id}/manifest.json",
-                                  "why": "聚合清单 files 不是列表"}, "manifest_error")
-                    raw_entries = []
-                generated: set[str] = set()
-                for entry in raw_entries:
-                    if not isinstance(entry, dict):
-                        note_missing({"path": f"units/{unit.unit_id}/manifest.json",
-                                      "why": "聚合清单条目不是 object"}, "unverified")
-                        continue
-                    rel = _norm_rel(str(entry.get("path") or ""))
-                    if not rel:
-                        note_missing({"path": f"units/{unit.unit_id}/manifest.json",
-                                      "why": "聚合清单条目路径非法"}, "unverified")
-                        continue
-                    if _skipped(rel):
-                        continue
-                    generated.add(rel)
-                    out_rel = f"units/{unit.unit_id}/{rel}"
-                    if out_rel in seen:
-                        continue
-                    expected = entry.get("sha256")
-                    size = entry.get("bytes")
-                    try:
-                        # 保留名同名交付物的快照在 _snapshot/（manifest.snapshot）。
-                        data = UA._read(
-                            agg, str(entry.get("snapshot") or rel))
-                    except FileNotFoundError:
-                        note_missing({"path": out_rel,
-                                      "why": "聚合清单登记但文件不存在"}, "missing")
-                        continue
-                    except (OSError, ValueError) as exc:
-                        note_missing({"path": out_rel,
-                                      "why": f"聚合文件不是安全普通文件或读取失败：{exc}"},
-                                     "copy_failed")
-                        continue
-                    if not isinstance(expected, str) \
-                            or not re.fullmatch(r"[0-9a-fA-F]{64}", expected) \
-                            or isinstance(size, bool) or not isinstance(size, int) \
-                            or size < 0:
-                        note_missing({"path": out_rel,
-                                      "why": "聚合清单缺少有效 sha256 或 bytes 形状非法"},
-                                     "unverified")
-                        continue
-                    actual = hashlib.sha256(data).hexdigest()
-                    if actual.lower() != expected.lower():
-                        note_missing({"path": out_rel,
-                                      "why": "聚合清单哈希与实际文件不符"},
-                                     "hash_mismatch")
-                        continue
-                    if len(data) != size:
-                        note_missing({"path": out_rel,
-                                      "why": "聚合清单 bytes 与实际内容不符"},
-                                     "unverified")
-                        continue
-                    if len(data) > MAX_FILE_BYTES:
-                        note_missing({
-                            "path": out_rel,
-                            "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
-                            "too_large")
-                        continue
-                    try:
-                        files.append(_file_entry(dest, out_rel, agg / rel,
-                                                 f"unit:{unit.unit_id}", data=data))
-                        seen[out_rel] = f"unit:{unit.unit_id}"
-                    except (OSError, ValueError) as exc:
-                        note_missing({"path": out_rel,
-                                      "why": f"{type(exc).__name__}: {exc}"},
-                                     "copy_failed")
-                reported_missing: set[str] = set()
-                raw_missing = man.get("missing") or []
-                if not isinstance(raw_missing, list):
-                    note_missing({"path": f"units/{unit.unit_id}/manifest.json",
-                                  "why": "聚合清单 missing 不是列表"}, "manifest_error")
-                    raw_missing = []
-                for row in raw_missing:
-                    if not isinstance(row, dict):
-                        continue
-                    rel = _norm_rel(str(row.get("path") or ""))
-                    if not rel:
-                        continue
-                    reported_missing.add(rel)
-                    note_missing({"path": f"units/{unit.unit_id}/{rel}",
-                                  "why": str(row.get("why") or "C1 声明的产物未生成")},
-                                 "missing")
-                declared = man.get("declared") or []
-                if not isinstance(declared, list):
-                    note_missing({"path": f"units/{unit.unit_id}/manifest.json",
-                                  "why": "聚合清单 declared 不是列表"}, "manifest_error")
-                    declared = []
-                for value in declared:
-                    rel = _norm_rel(str(value or ""))
-                    if not rel:
-                        note_missing({"path": f"units/{unit.unit_id}/{value}",
-                                      "why": "C1 声明路径非法，无法核对产物"}, "missing")
-                        continue
-                    if _skipped(rel):
-                        # 跳过文件（progress.jsonl/.gitkeep/__pycache__ 等）
-                        # 本就不进交付包；即便聚合器把它写进 declared 也不
-                        # 该按缺件把完整交付标成 incomplete。
-                        continue
-                    covered = any(x == rel or x.startswith(rel + "/")
-                                  for x in generated | reported_missing)
-                    if not covered:
-                        note_missing({"path": f"units/{unit.unit_id}/{rel}",
-                                      "why": "C1 已声明，但聚合清单和工作区均无产物"},
-                                     "missing")
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（Quad 收集失败：交付照收，缺项如实记）
-            note_missing({"path": "units", "why": f"{type(exc).__name__}: {exc}"},
-                         "manifest_error")
-
-    # 叶树成果回收（2026-11-21 第一性审计）：partial/failed 关单时聚合区
-    # 可能没有叶子真做的活（交付包缺失/聚合被拒/装配空转），但叶子工作树
-    # 里的产出是真实的——按 write_set 从行里盖戳的 worktree 收进
-    # leaf_output/<ws_id>/，manifest 标 source=leaf_worktree、merged=false。
-    # 只收 write_set 声明过的文件（不捞散件）；聚合区已收的同一 rel 不重收
-    # （避免同内容双份）。SSO 实锤：四叶真代码在平铺工作树、交付包 0——
-    # 不回收的话 partial 关单交出去的是空包。
-    for w in wss:
-        if str(w.state) not in ("succeeded", "blocked", "stalled"):
-            continue
-        wt_src = Path(str(w.worktree or "")).expanduser()
-        if not wt_src.is_dir():
-            continue
-        for f in (w.write_set or []):
-            rel = str(f).strip()
-            if not rel or rel in seen or _norm_rel(rel) in seen:
-                continue
-            try:
-                from agent_stack.flow import unit_aggregation as UA
-                data = UA._read(wt_src, _norm_rel(rel))
-                if len(data) > MAX_FILE_BYTES:
-                    note_missing({"path": f"leaf_output/{w.id}/{rel}",
-                                  "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
-                                 "too_large")
-                    continue
-                leaf_rel = f"leaf_output/{w.id}/{_norm_rel(rel)}"
-                entry = _file_entry(dest, leaf_rel, wt_src / rel, str(w.id), data=data)
-                entry["source"] = "leaf_worktree"
-                entry["merged"] = False
-                files.append(entry)
-                seen[_norm_rel(leaf_rel)] = str(w.id)
-            except (OSError, ValueError) as exc:
-                note_missing({"path": f"leaf_output/{w.id}/{rel}",
-                              "why": f"安全读取失败：{type(exc).__name__}: {exc}"},
-                             "copy_failed")
-
-    # 汇总报告副本：workspace 里有 ASSEMBLY-REPORT.md，topic 根有 report.md。
-    # 两者都在交付包里各放一份：report.md 是人打开就先看到的那一页。
-    report_entry: dict | None = None
-    report_body = ""
-    report_src = tdir / "report.md"
-    report_from_agg = False
-    if not report_src.is_file() and quad_units:
-        root_id = str(getattr(t, "root_topic_id", "") or getattr(t, "unit_id", ""))
-        candidate = tdir / "nodes" / root_id / "phase3_aggregated" / "report.md"
-        if candidate.is_file():
-            report_src = candidate
-            report_from_agg = True
-    if report_src.is_file():
-        try:
-            if report_from_agg:
-                from agent_stack.flow import unit_aggregation as UA
-                body = UA._read(report_src.parent, REPORT_COPY).decode(
-                    "utf-8", errors="replace")
-            else:
-                from agent_stack.flow import unit_aggregation as UA
-                body = UA._read(report_src.parent, report_src.name).decode(
-                    "utf-8", errors="replace")
-            if not body.strip():
-                note_missing({"path": REPORT_COPY, "why": "汇总报告为空"},
-                             "report_failed")
-            if body.strip():
-                atomic_text(dest / REPORT_COPY, body)
-                report_body = body
-                report_entry = {"path": REPORT_COPY, "bytes": (dest / REPORT_COPY).stat().st_size,
-                                "sha256": sha256_file(dest / REPORT_COPY)}
-        except (OSError, ValueError) as exc:  # 链接/硬链接/读取变化也按报告不可信处理
-            log(f"  ! report.md 副本失败：{exc}")
-            note_missing({"path": REPORT_COPY,
-                          "why": f"汇总报告副本失败：{type(exc).__name__}: {exc}"},
-                         "report_failed")
-    if report_entry is None:
-        try:
-            (dest / REPORT_COPY).unlink(missing_ok=True)
-        except OSError:  # noqa: swallow（删不掉旧报告：manifest 已标明没有）
-            pass
-
+    c = _DeliveryCollector(store=store, topic=topic, t=t, tdir=tdir,
+                           ws_dir=ws_dir, meta=meta, wss=wss, log=log)
+    c.collect_workstreams()
+    c.collect_quad_units()
+    c.collect_leaf_worktrees()
+    c.collect_report()
     if audit is None:
         audit = _audit_from_events(tdir)
-    # 验证证据随交付走（2026-11-21 第一性审计）：unit-acceptance.json 是
-    # 控制面三道闸的真实账本（record 时逐闸落盘）——成果必须自带"验没验过"
-    # 的证据，而不是让用户自己翻事件流。只读真账，没有就是 null，不编造。
-    verify: dict | None = None
-    gates: list = []
-    try:
-        acc = json.loads((tdir / "unit-acceptance.json")
-                         .read_text(encoding="utf-8"))
-        gates = [{"gate": str(k),
-                  "passed": bool((v or {}).get("passed")),
-                  "pin": str((v or {}).get("pin") or "")[:16],
-                  "failures": len((v or {}).get("failures") or [])}
-                 for k, v in sorted(acc.items()) if isinstance(v, dict)] \
-            if isinstance(acc, dict) else []
-    except (OSError, ValueError):  # noqa: swallow（验收账读不到=闸证据留空，不编造）
-        gates = []
-    # Quad 没有 unit-acceptance.json：把根 Unit 的 C1/C2/E1/C3/C4/F1 checks
-    # 作为验证证据。
-    if not gates and quad_units:
-        try:
-            from agent_stack.store.quad import QuadStore
-            root = QuadStore(store, topic).load(
-                str(getattr(t, "root_topic_id", "") or getattr(t, "unit_id", "")))
-            for key, verdict in sorted((root.checks or {}).items()):
-                if not isinstance(verdict, dict):
-                    continue
-                value = str(verdict.get("verdict") or "").lower()
-                # failures 只用于旧 unit-acceptance 闸账（失败缺陷清单）；
-                # Quad checks 的 issues/reasons 是判定备注（accept 也可带
-                # 非阻塞说明），单列 notes 不冒充"失败数"。
-                gates.append({
-                    "gate": str(key),
-                    "passed": value in {"pass", "accept", "accepted", "ok"},
-                    "pin": str(verdict.get("check_id") or verdict.get("pin") or "")[:16],
-                    "notes": len(verdict.get("issues") or verdict.get("reasons") or []),
-                })
-        except Exception:  # noqa: BLE001  # noqa: swallow（根 checks 读不到：证据留空，不编造）
-            gates = []
-    # 验收强度随交付走（2026-11-21 第一性审计）：用户打开交付包要能一眼看到
-    # "验没验过、验的是什么强度"——existence/none=能用未被执行级判据证明
-    # （叶树回收件尤其如此）。独立于闸账：闸账缺失也照出强度。
-    acc_map = {str(w.id or w.part or ""):
-               acceptance_strength(w.verify_commands) for w in wss}
-    if gates or acc_map:
-        verify = {"gates": gates, "acceptance": acc_map}
-    counts: dict[str, int] = {}
-    for row in missing:
-        kind = str(row.get("kind") or "missing")
-        counts[kind] = counts.get(kind, 0) + 1
-    quad_topic = str(getattr(t, "engine_version", "")) == "quad_step_v1"
-    if not files and (not report_entry or quad_topic):
-        # Quad 的 report.md 是控制面自动生成的汇总，不是登记交付物；旧
-        # Topic 没有 write_set 时，真实 report/README 仍可作为报告交付。
-        counts["empty"] = 1
-    if counts.get("hash_mismatch"):
-        completeness_status = "hash_failed"
-    elif counts.get("unverified") and not missing:
-        completeness_status = "unverified"
-    elif missing:
-        completeness_status = "incomplete"
-    elif counts.get("empty"):
-        completeness_status = "empty"
-    else:
-        completeness_status = "complete"
-    completeness = {
-        "status": completeness_status,
-        "complete": completeness_status == "complete",
-        "file_count": len(files),
-        "issue_count": len(missing) + int(counts.get("empty", 0)),
-        "missing_count": len(missing),
-        "empty": bool(counts.get("empty")),
-        "counts": counts,
-        "examples": [{"path": str(x.get("path") or "")[:240],
-                      "kind": str(x.get("kind") or "missing"),
-                      "why": str(x.get("why") or "")[:300]}
-                     for x in missing[:8]],
-    }
-    # 任务书 / 交付标准评分卡 / 结果卡：交付包要能直接回答"用户要什么、
-    # 系统理解成什么、交付了什么、验没验过、还差什么"。没有的就不写、
-    # 不编造（旧项目回填时这些字段可以是 None）。
-    from agent_stack.contracts.brief import brief_summary, brief_to_markdown
-    from agent_stack.flow import task_brief as TB
-    from agent_stack.flow import delivery_standard as DS
-    brief = TB.load_brief(store, topic)
-    # 完整性必须带上 holdout 维度：只有 verify_commands 全绿、隔离判据
-    # 根本没生成时，不能对外只给一个无保留的 complete。
-    try:
-        holdout = TB.load_holdout(store, topic)
-    except Exception:  # noqa: BLE001  # noqa: swallow（holdout 读不到=按缺失披露，不编造）
-        holdout = {}
-    completeness["holdout"] = {
-        "present": bool(holdout.get("commands")),
-        "count": len(holdout.get("commands") or []),
-        "degraded": bool(holdout.get("degraded")),
-        "reason": str(holdout.get("reason") or ""),
-    }
-    card = DS.load_scorecard(store, topic) or DS.evaluate(store, topic)
-    brief_entry = None
-    if brief:
-        try:
-            atomic_text(dest / BRIEF_COPY, brief_to_markdown(brief))
-            brief_entry = {"path": BRIEF_COPY,
-                           "bytes": (dest / BRIEF_COPY).stat().st_size,
-                           "sha256": sha256_file(dest / BRIEF_COPY)}
-        except OSError as exc:
-            log(f"  ! BRIEF.md 副本失败：{exc}")
-    card_entry = None
-    if isinstance(card, dict) and (card.get("applicable") or card.get("checks")):
-        try:
-            atomic_text(dest / SCORECARD_COPY,
-                        json.dumps(card, ensure_ascii=False, indent=1) + "\n")
-            card_entry = {"path": SCORECARD_COPY,
-                          "bytes": (dest / SCORECARD_COPY).stat().st_size,
-                          "sha256": sha256_file(dest / SCORECARD_COPY)}
-        except OSError as exc:
-            log(f"  ! scorecard.json 副本失败：{exc}")
-    manifest = {
-        "version": 2,
-        "topic": topic,
-        "goal": str(meta.get("goal") or t.goal or ""),
-        "phase": str(meta.get("phase") or t.phase or ""),
-        "origin": str((meta.get("tag") or {}).get("origin") or ""),
-        "submitted_by": str((meta.get("tag") or {}).get("submitted_by") or ""),
-        "source_epic": str(meta.get("delivery", {}).get("source_epic")
-                           or "") if isinstance(meta.get("delivery"), dict) else "",
-        "created_at": str(meta.get("created_at") or ""),
-        "closed_at": str(meta.get("updated_at") or ""),
-        "closed_reason": str(meta.get("closed_reason") or ""),
-        "rounds": {k: int(v) for k, v in (meta.get("rounds") or {}).items()
-                   if isinstance(v, (int, float)) and k != "infra_streak"},
-        "audit": audit or None,
-        "verify": verify,
-        "workstreams": [{"id": w.id, "part": str(w.part or ""),
-                         "agent": w.agent, "state": w.state,
-                         "rounds": int(w.rounds or 0),
-                         "model": str(w.model or ""),
-                         "files": [str(x) for x in (w.write_set or [])],
-                         "evidence": str(w.evidence or "")[:240]}
-                        for w in wss],
-        "files": files,
-        "missing": missing,
-        "completeness": completeness,
-        "quad_units": quad_units,
-        "report": report_entry or None,
-        "brief": brief_summary(brief) if brief else None,
-        "brief_file": brief_entry,
-        "scorecard": ({**card, "file": card_entry}
-                      if card_entry and isinstance(card, dict) else None),
-        "result": None,
-        "commit": _git_head(ws_dir),
-        "dir": str(dest),
-        "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    result_card = {
-        "schema": DS.RESULT_SCHEMA, "ok": True, "topic": topic,
-        "goal": manifest["goal"], "phase": manifest["phase"],
-        "outcome": str(meta.get("terminal_outcome")
-                       or getattr(t, "terminal_outcome", "") or ""),
-        "closed_reason": manifest["closed_reason"],
-        "brief": manifest.get("brief") or {},
-        "scorecard": card if isinstance(card, dict) else {},
-        "delivery": {
-            "ready": True, "dir": str(dest), "files": len(files),
-            "bytes": sum(int(f.get("bytes") or 0) for f in files),
-            "completeness": completeness,
-            "report": REPORT_COPY if report_entry else "",
-            "collected_at": manifest["collected_at"],
-        },
-        "files": files,
-        "verification": verify or {},
-        "limitations": DS.limitations_from_report(report_body),
-        "next_steps": [
-            f"打开 {dest}/README.md 与 RESULT.md 查看交付说明",
-            "按 manifest.json 校验每个文件的 sha256（命令见 README.md）",
-        ],
-        "generated_at": manifest["collected_at"],
-    }
-    try:
-        atomic_text(dest / RESULT_COPY, DS.render_result_md(result_card))
-        manifest["result"] = {
-            "path": RESULT_COPY,
-            "bytes": (dest / RESULT_COPY).stat().st_size,
-            "sha256": sha256_file(dest / RESULT_COPY),
-        }
-    except OSError as exc:
-        log(f"  ! RESULT.md 生成失败：{exc}")
-    keep = {f["path"] for f in files} | ({REPORT_COPY} if report_entry else set())
-    keep |= {README, MANIFEST, BRIEF_COPY, SCORECARD_COPY, RESULT_COPY}
-    removed = _prune(dest, keep, _old_paths(old))
-
-    atomic_text(dest / README, _render_readme(manifest))
-    atomic_text(dest / MANIFEST,
-                  json.dumps(manifest, ensure_ascii=False, indent=1) + "\n")
-    rebuild_index()
-    log(f"  ⊙ 交付物已集中：deliverables/{topic}（{len(files)} 个文件"
-        + (f"，缺 {len(missing)}" if missing else "")
-        + (f"，清理旧副本 {removed}" if removed else "") + "）")
-    return manifest
-
+    c.collect_verification()
+    return c.finalize(audit)
 
 # ── 人读说明与索引 ──────────────────────────────────────────
 def _cell(v, limit: int = 60) -> str:

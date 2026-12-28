@@ -25,16 +25,8 @@ from agent_stack.flow import plan_check as PC
 from agent_stack.flow.quad_decomposition import TREE_SCHEMA, tree_problems
 from agent_stack.flow.quad_delegation import assess, blend_signals
 
-# 未校准初值：经济学占主导，覆盖次之，其余为结构卫生项。
-WEIGHTS = {
-    "economics": 0.30,
-    "coverage": 0.20,
-    "write_disjoint": 0.15,
-    "critical_path": 0.10,
-    "estimate_fit": 0.10,
-    "contract_completeness": 0.05,
-    "evidence_coverage": 0.10,
-}
+from agent_stack.flow.plan_weights import WEIGHTS
+
 CLOSE_CALL_MARGIN = 0.05
 UNCERTAIN_BAND = (-0.15, 0.25)
 

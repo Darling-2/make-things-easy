@@ -1219,8 +1219,8 @@ def _state_checks(checks: list[dict], topics: list[dict]) -> None:
                "没有未决升级", source="nodes/*/escalations/*.json")
 
     try:
-        from agent_stack.apps import console as C
-        nh = C._needs_human(limit=5)
+        from agent_stack.apps.needs_human import needs_human
+        nh = needs_human(limit=5)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（待人工账读不到：检查项 unknown，不写 0）
         _check(checks, "state.needs_human", "state", "待人工清单", "unknown",
                f"读不到 ~/life/needs-human.jsonl：{type(exc).__name__}: {exc}",

@@ -699,6 +699,723 @@ def run(role: str, prompt: str, cwd: Path | str, *,
                 pass
 
 
+@dataclass
+class _InnerPrep:
+    role: str
+    prompt: str
+    cwd: Path
+    t_start: float
+    session: tuple[str, str] | None
+    store: SessionStore | None
+    fresh: bool
+    fresh_note: str
+    topic_k: str
+    skey: str
+    resume_id: str
+    full: str
+    kind: str
+    shell_meta: dict
+    manifest_local: bool
+    manifest: dict
+    envelope: "_CliEnvelope"
+    guard_modes: set[str]
+    input_hits: list[str]
+    sandbox: bool
+    sandbox_note: str
+
+
+class _CliEnvelope:
+    """CLI 结果信封拆包器；持有本轮解析出的会话/模型/用量元数据。"""
+
+    def __init__(self, manifest_local: bool, manifest: dict):
+        self.manifest_local = manifest_local
+        self.manifest = manifest
+        self.meta: dict = {}
+
+    def unwrap(self, out_text: str, code: int) -> str:
+        if not (self.manifest_local and int(code) == 0):
+            return out_text
+        from agent_stack.core import execution as _execu
+        text, meta = _execu.unwrap_cli_output(
+            out_text, self.manifest.get("json_output"))
+        if meta:
+            self.meta = meta
+        return text
+
+
+@dataclass
+class _ModelLease:
+    model: str
+    hp: str
+    hold_key: str
+    soft_affinity: bool
+    magpie_on: bool
+    magpie_sid: str
+    llm: Any
+
+
+def _prepare_inner(role: str, prompt: str, cwd: Path | str, *,
+                   timeout: int, difficulty: str,
+                   session: tuple[str, str] | None,
+                   store: SessionStore | None, inst: str, model: str,
+                   toolsets: str | None, fresh: bool, agent: str,
+                   fresh_note: str, log: Callable[[str], None],
+                   sandbox: bool, role_prompt: bool,
+                   extra_read_only: tuple[Path, ...],
+                   kind: str) -> _InnerPrep | SessionResult:
+    """参数校验、会话槽/提示词准备、壳选择与沙箱策略。"""
+    if toolsets is not None and not str(toolsets).strip():
+        raise ValueError(
+            "toolsets 不能传空串：hermes 的 -t 不接受空值，空串会被当成\"没给\" "
+            "从而带上全量工具。要角色默认传 None；要无工具的模型调用请走 "
+            "gateways.model.complete_json。（实测 2026-11-04：`-t \"\"` 带着 "
+            "terminal 跑掉了规划的 195k token 会话，`-t none` 则 rc=2 被拒）")
+
+    if SHUTDOWN.requested():
+        log(f"  ⇢ 停止中，不起 {role} 会话（{SHUTDOWN.reason()}）")
+        return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
+                             error=f"停止中：{SHUTDOWN.reason()}")
+
+    cwd = Path(cwd).expanduser().resolve()
+    t_start = time.time()
+
+    topic_k, skey = session if session else ("", "")
+    resume_id = "" if fresh else (
+        (store or SessionStore(topics_root())).get(topic_k, skey)
+        if session else "")
+    if resume_id:
+        log(f"  · {role} 续会话 {resume_id}")
+
+    from agent_stack.core import capabilities as CAP
+    sysmsg = ("" if (resume_id or not role_prompt)
+              else CAP.role_prompt(role, _stack_root()))
+    full = f"{sysmsg}\n\n---\n\n{prompt}" if sysmsg else prompt
+
+    try:
+        from agent_stack.agents import shell as SHELL
+        decision = SHELL.resolve(role, agent=agent)
+    except Exception as exc:  # noqa: BLE001
+        return SessionResult(rc=1, error=f"agent 壳配置错误：{exc}")
+    if decision.external:
+        return _run_via_driver(
+            decision.driver, role=role, prompt=full, cwd=cwd, timeout=timeout,
+            difficulty=difficulty, session=session, store=store, model=model,
+            log=log, fresh=fresh, fresh_note=fresh_note,
+            resume_id=resume_id, topic_k=topic_k, skey=skey,
+            sandbox=sandbox, toolsets=toolsets or "",
+            shell_meta=decision.meta)
+    shell_meta = decision.meta
+    _manifest = shell_meta.get("manifest") or {}
+    _manifest_local = bool(_manifest.get("argv_template")
+                           and not _manifest.get("native"))
+    if _manifest_local:
+        log(f"  · {role} 本机 CLI agent：{_manifest.get('name', '')}"
+            f"（模板来源 {_manifest.get('template_source', '')}，"
+            "模型供给归该 agent 自身，不占本机模型租约）")
+
+    envelope = _CliEnvelope(_manifest_local, _manifest)
+
+    try:
+        from agent_stack.gateways.mcp_tools import cached_surface
+        from agent_stack.gateways.mcp_tools import tool_prompt_block
+        _surface = cached_surface()
+        if _surface.servers or _surface.errors:
+            _block = tool_prompt_block(_surface.tools(),
+                                       errors=_surface.errors,
+                                       cli_hint=True)
+            if _block:
+                full = f"{full}\n\n{_block}"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
+        log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
+
+    guard_modes = _guardrail_modes(log)
+    input_hits = _input_prescreen(full, log) \
+        if "input" in guard_modes else []
+
+    sandbox_note = ""
+    if sandbox:
+        from agent_stack.core import sandbox_policy as SPOLICY
+        enabled, required, sandbox_why = SPOLICY.decision()
+        if required:
+            from agent_stack.runtime import sandbox as SANDBOX
+            try:
+                SANDBOX.require_quad_sandbox()
+            except SANDBOX.SandboxUnavailable as exc:
+                return SessionResult(rc=1, out=str(exc), error=str(exc))
+        if not enabled:
+            log(f"  ! {role} 沙箱按平台策略关闭：{sandbox_why}")
+            sandbox = False
+            sandbox_note = "off"
+        else:
+            sandbox_note = "on"
+
+    return _InnerPrep(
+        role=role, prompt=prompt, cwd=cwd, t_start=t_start,
+        session=session, store=store, fresh=fresh, fresh_note=fresh_note,
+        topic_k=topic_k, skey=skey, resume_id=resume_id, full=full,
+        kind=kind, shell_meta=shell_meta, manifest_local=_manifest_local,
+        manifest=_manifest, envelope=envelope, guard_modes=guard_modes,
+        input_hits=input_hits, sandbox=sandbox, sandbox_note=sandbox_note)
+
+
+def _acquire_model(role: str, difficulty: str, *,
+                   session: tuple[str, str] | None,
+                   topic_k: str, skey: str, inst: str, model: str,
+                   kind: str, fresh: bool, manifest_local: bool,
+                   manifest: dict, resume_id: str,
+                   log: Callable[[str], None]) -> _ModelLease | SessionResult:
+    """为本轮选择模型并持有模型租约（或返回暂缓结论）。"""
+    hp = ""
+    _slot = inst or (f"{topic_k}:{skey}" if session else uuid.uuid4().hex[:8])
+    hold_key = f"{role}#{os.getpid()}#{_slot}"
+    soft_affinity = _soft_affinity()
+    magpie_on = _magpie_active()
+    magpie_sid = ""
+    if magpie_on:
+        try:
+            from agent_stack.gateways.model import magpie as _MAGPIE
+            magpie_sid = _MAGPIE.session_id(topic_k, skey, role,
+                                            resume_id or inst or "")
+        except Exception:  # noqa: BLE001  # noqa: swallow（标识算不出 = 不传会话头）
+            magpie_sid = ""
+    if manifest_local:
+        model = model or str(manifest.get("model") or "")
+        llm = None
+    elif model:
+        llm, provs = _get_llm()
+        try:
+            hp = provs.hermes_provider_of(model) if provs else ""
+        except Exception:
+            hp = ""
+    else:
+        llm, provs = _get_llm()
+        affinity = (f"ws:{topic_k}:{skey}:{role}"
+                    if session and not fresh else "")
+        from agent_stack.runtime import capacity as _CAP
+        try:
+            e = llm.acquire(hold_key, difficulty=difficulty,
+                            affinity=affinity, hermes_only=True,
+                            kind=kind, hold=not soft_affinity)
+            model = str((e or {}).get("model") or "")
+            if model and provs:
+                try:
+                    hp = provs.hermes_provider_of(model)
+                except Exception:
+                    hp = ""
+        except Exception as exc:
+            log(f"  ! 取模型失败，暂缓本轮（不退回 profile 默认）："
+                f"{type(exc).__name__}: {exc}")
+            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                                 error=f"取模型失败：{type(exc).__name__}: {exc}")
+        if not model:
+            log("  ! 策略没有可独占的模型（全部被占/冷却/被闸门挡住），"
+                "暂缓本轮（不退回 profile 默认：那会绕过并发=1 与免费硬闸）")
+            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                                 error="没有可独占的模型：暂缓本轮")
+    if model:
+        log(f"  · {role} 用 {model}（难度 {difficulty}）")
+    return _ModelLease(model=model, hp=hp, hold_key=hold_key,
+                       soft_affinity=soft_affinity, magpie_on=magpie_on,
+                       magpie_sid=magpie_sid, llm=llm)
+
+
+def _build_session_env(*, role: str, topic_k: str, skey: str,
+                       session: tuple[str, str] | None,
+                       manifest_local: bool, manifest: dict,
+                       sandbox: bool, log: Callable[[str], None],
+                       ) -> tuple[dict, dict]:
+    """构造会话环境与沙箱白名单环境；集中处理 provider/审批/看门狗变量。"""
+    env = {**os.environ, "PYTHONUNBUFFERED": "1",
+           "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
+    if session:
+        env["AGENT_STACK_TOPIC"] = str(session[0] or "")
+        env["AGENT_STACK_SESSION_KEY"] = str(session[1] or "")
+    provider_env: dict[str, str] = {}
+    if manifest_local:
+        for k, v in (manifest.get("env") or {}).items():
+            env[str(k)] = str(v)
+            provider_env[str(k)] = str(v)
+    else:
+        try:
+            _, provs = _get_llm()
+            if provs:
+                provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
+                env.update(provider_env)
+        except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
+            pass
+
+    runner_env = env
+    if sandbox:
+        from agent_stack.runtime import sandbox as SANDBOX
+        allowed = {
+            "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+            "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV", "TMPDIR",
+            "AGENT_STACK_HOME", "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
+            "AGENT_STACK_TOOL_APPROVAL",
+            "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
+            "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
+            *provider_env,
+        }
+        runner_env = {k: v for k, v in env.items() if k in allowed}
+        runner_env[SANDBOX.SANDBOXED_ENV] = "1"
+        runner_env["AGENT_STACK_SANDBOX_POLICY"] = "quad-v1"
+        runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    try:
+        from agent_stack.agents import supply_pool as _SP
+        _stall = _SP.stall_s()
+        if _stall > 0 and "AGENT_STACK_SESSION_STALL_S" not in env:
+            env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
+            if not sandbox:
+                runner_env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到旋钮 = 看门狗关，退回总超时）
+        pass
+    return env, runner_env
+
+
+class _SessionExecutor:
+    """负责 argv 构造与一次实际子进程执行；不承担重试/选模决策。"""
+
+    def __init__(self, *, role: str, prompt: str, full: str, cwd: Path,
+                 sandbox: bool, manifest_local: bool, manifest: dict,
+                 env: dict, runner_env: dict, runner: Callable, log: Callable[[str], None],
+                 topic_k: str, extra_read_only: tuple[Path, ...],
+                 tools: str, envelope: _CliEnvelope):
+        self.role = role
+        self.prompt = prompt
+        self.full = full
+        self.cwd = cwd
+        self.sandbox = sandbox
+        self.manifest_local = manifest_local
+        self.manifest = manifest
+        self.env = env
+        self.runner_env = runner_env
+        self.runner = runner
+        self.log = log
+        self.topic_k = topic_k
+        self.extra_read_only = extra_read_only
+        self.tools = tools
+        self.envelope = envelope
+
+    def build(self, use_resume: str, use_model: str = "",
+              use_provider: str = "") -> list[str]:
+        from agent_stack.core import execution as _exec
+        if self.manifest_local:
+            return _exec.render_template(
+                list(self.manifest.get("argv_template") or []),
+                profile=_execution_profile(), tools=self.tools,
+                prompt=(self.prompt if use_resume else self.full),
+                model=use_model, provider=use_provider,
+                resume=use_resume)
+        custom = _exec.custom_argv(
+            profile=_execution_profile(), tools=self.tools,
+            prompt=(self.prompt if use_resume else self.full),
+            model=use_model, provider=use_provider, resume=use_resume)
+        if custom is not None:
+            return custom
+        c = [_hermes_bin(), "--profile", _execution_profile(), "-t", self.tools]
+        if use_resume:
+            c += ["--resume", use_resume, "--no-restore-cwd"]
+        c += ["-z", (self.prompt if use_resume else self.full)]
+        if use_model:
+            c += ["-m", use_model]
+            if use_provider:
+                c += ["--provider", use_provider]
+        return c
+
+    def execute(self, argv: list[str], limit: int, since: float,
+                sid: str) -> tuple[int, str]:
+        if self.sandbox:
+            from agent_stack.runtime import sandbox as SANDBOX
+            wrap_kw = {"pydeps_key": self.topic_k}
+            if self.extra_read_only:
+                wrap_kw["extra_read_only"] = tuple(self.extra_read_only)
+            argv, note = SANDBOX.wrap_quad(
+                argv, self.cwd, profile=_execution_profile(),
+                env=self.runner_env, **wrap_kw)
+            self.log(f"  · {self.role} 会话隔离：{note}")
+        return self.runner(argv, self.cwd, self.runner_env, limit, since, sid)
+
+
+class _AttemptLoop:
+    """一次会话尝试及其失败恢复：续会话回退、限流重试、换模型一次。"""
+
+    def __init__(self, *, prep: _InnerPrep, lease: _ModelLease,
+                 executor: _SessionExecutor, log: Callable[[str], None]):
+        self.prep = prep
+        self.lease = lease
+        self.executor = executor
+        self.log = log
+        self.role = prep.role
+        self.kind = prep.kind
+        self.difficulty = ""
+        self.session = prep.session
+        self.topic_k = prep.topic_k
+        self.skey = prep.skey
+        self.timeout = 0
+        self.t_start = prep.t_start
+        self.model = lease.model
+        self.hp = lease.hp
+        self.llm = lease.llm
+        self.manifest_local = prep.manifest_local
+        self.manifest = prep.manifest
+        self.resume_id = prep.resume_id
+        self.rc = 0
+        self.out = ""
+        self.garbage = False
+        self.killed_by_us = False
+        self.deadline = 0.0
+        self.reported: set[str] = set()
+        self.upstreamish = False
+        self.external_busy = False
+        self.resumed = False
+        self._FAIL = None
+        self.can_failover = False
+
+    def _remaining(self) -> int:
+        return int(self.deadline - time.time()) if self.deadline else 0
+
+    def _report(self, model_name: str, kind: str, text: str) -> None:
+        if not model_name or self.llm is None or model_name in self.reported:
+            return
+        self.reported.add(model_name)
+        try:
+            self.llm.report_failure(model_name, kind, text)
+        except Exception:  # noqa: BLE001  # noqa: swallow（上报失败不该挡住主流程）
+            pass
+
+    def _resume_fallback(self) -> None:
+        log = self.log
+        log(f"  ! 会话 {self.resume_id} 续不上（{self.out.strip()[:80]}），改用新会话重跑")
+        self.t_start = time.time()
+        self.rc, self.out = self.executor.execute(
+            self.executor.build("", self.model, self.hp), self.timeout,
+            self.t_start, "")
+        self.out = self.prep.envelope.unwrap(self.out, self.rc)
+        self.resume_id = ""
+        self.garbage = bool(self.rc == 0 and _looks_like_garbage(self.out))
+        if self.garbage:
+            log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+
+    def _rate_retry(self) -> None:
+        if not self.can_failover:
+            return
+        if self.lease.magpie_on:
+            return
+        try:
+            from agent_stack.agents import supply_pool as _SP
+            if _SP.enabled():
+                return
+        except Exception:  # noqa: BLE001  # noqa: swallow（读不到开关 = 沿用旧重试）
+            pass
+        _FAIL = self._FAIL
+        ev0 = (_FAIL.classify(self.out)
+               if self.rc != 0 and _looks_like_upstream(self.out) else None)
+        waits = 0
+        while (ev0 is not None and ev0.kind == _FAIL.RATE_LIMITED
+               and waits < _rate_retries()):
+            from agent_stack.gateways.model import resilience as _RES
+            budget = (float(self._remaining()) - 60.0) if self.deadline else 0.0
+            dec = _RES.decide(
+                ev0, mode=_RES.MODE_DIRECT, attempt=waits,
+                budget_s=budget, retry_wait_s=_rate_wait_s(ev0))
+            if not dec.should_retry:
+                break
+            wait_s = dec.wait_s
+            waits += 1
+            self.log(f"  ⏳ 上游限流（{self.model}）：等 {wait_s:g}s 后用同一模型重试"
+                     f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")
+            if wait_s > 0:
+                time.sleep(wait_s)
+            self.t_start = time.time()
+            self.rc, self.out = self.executor.execute(
+                self.executor.build(self.resume_id, self.model, self.hp),
+                self._remaining() if self.deadline else self.timeout,
+                self.t_start, self.resume_id)
+            self.out = self.prep.envelope.unwrap(self.out, self.rc)
+            self.garbage = bool(self.rc == 0 and _looks_like_garbage(self.out))
+            self.log(f"  ← {self.role} 限流重试后结束 rc={self.rc} "
+                     f"（{round(time.time() - self.t_start, 1)}s，"
+                     f"输出 {len(self.out or '')} 字）")
+            ev0 = (_FAIL.classify(self.out)
+                   if self.rc != 0 and _looks_like_upstream(self.out) else None)
+            if self.rc == 0 and not self.garbage:
+                break
+            if self.garbage:
+                self.log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+                break
+
+    def _external_busy(self) -> bool:
+        if not (self.lease.magpie_on and self.upstreamish and not self.garbage):
+            return False
+        try:
+            from agent_stack.gateways.model import magpie as _MAGPIE
+            verdict = _MAGPIE.failure_verdict(self.out, self.lease.magpie_sid)
+            busy = verdict.get("verdict") == "busy"
+            if busy:
+                self.log("  · 外部供给（Magpie）报告全员忙/等超时：不换模型、"
+                         "不记本地失败，保留上下文")
+            return busy
+        except Exception:  # noqa: BLE001  # noqa: swallow（判定失败 = 按本地保底）
+            return False
+
+    def _maybe_failover(self) -> None:
+        if not (self.can_failover and (self.upstreamish or self.garbage)
+                and not self.external_busy):
+            return
+        _FAIL = self._FAIL
+        fam = ""
+        try:
+            _, provs2 = _get_llm()
+            fam = provs2.family(self.model) if provs2 else ""
+        except Exception:  # noqa: BLE001
+            fam = ""
+        self._report(self.model, "model" if self.garbage else "gateway",
+                     (self.out or "")[:200])
+        try:
+            self.llm.release(self.lease.hold_key)
+        except Exception:  # noqa: swallow（释放失败也会到期回收）
+            pass
+        alt = ""
+        try:
+            e2 = self.llm.acquire(
+                self.lease.hold_key, difficulty=self.difficulty, kind=self.kind,
+                affinity=(f"ws:{self.topic_k}:{self.skey}:{self.role}"
+                          if self.session else ""),
+                hermes_only=True, exclude_family=fam,
+                hold=not _soft_affinity())
+            alt = str((e2 or {}).get("model") or "")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"  ! 换模型失败：{type(exc).__name__}: {exc}")
+        left = self._remaining()
+        if alt and alt != self.model and (not self.deadline or left >= 60):
+            hp2 = ""
+            try:
+                _, provs2 = _get_llm()
+                hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
+            except Exception:  # noqa: BLE001
+                hp2 = ""
+            reason = "模型输出不可用" if self.garbage else "上游不可用"
+            kind_s = _FAIL.classify(self.out, garbage=self.garbage).kind
+            self.log(f"  ↻ {reason}（{self.model}，{kind_s}），换 {alt} 重试一次"
+                     f"（家族 {fam or '?'} 已排除）")
+            self.model, self.hp = alt, hp2
+            self.t_start = time.time()
+            self.resume_id = ""
+            self.rc, self.out = self.executor.execute(
+                self.executor.build("", self.model, self.hp),
+                (left if self.deadline else self.timeout), self.t_start, "")
+            self.out = self.prep.envelope.unwrap(self.out, self.rc)
+            self.log(f"  ← {self.role} 换模型后结束 rc={self.rc} "
+                     f"（{round(time.time() - self.t_start, 1)}s，"
+                     f"输出 {len(self.out or '')} 字）")
+            if self.rc == 0 and _looks_like_garbage(self.out):
+                self.rc = 1
+                self.log("  ! 换模型后仍是垃圾回答（音频标签/canned 垃圾）：如实记这一轮失败")
+
+    def run(self, *, timeout: int, difficulty: str) -> None:
+        self.timeout = timeout
+        self.difficulty = difficulty
+        log = self.log
+        log(f"  → {self.role} 会话启动（cwd={self.prep.cwd}）")
+        self.rc, self.out = self.executor.execute(
+            self.executor.build(self.resume_id, self.model, self.hp),
+            self.timeout, self.t_start, self.resume_id)
+        self.out = self.prep.envelope.unwrap(self.out, self.rc)
+        log(f"  ← {self.role} 会话结束 rc={self.rc} "
+            f"（{round(time.time() - self.t_start, 1)}s，输出 {len(self.out or '')} 字）")
+        self.killed_by_us = self.rc < 0 and SHUTDOWN.requested()
+        self.deadline = (self.t_start + self.timeout) \
+            if self.timeout and self.timeout > 0 else 0.0
+        self.garbage = bool(self.rc == 0 and _looks_like_garbage(self.out))
+        if self.garbage:
+            log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+        self._FAIL = _failure_mod()
+        self.can_failover = bool(
+            self.model and self.llm is not None and not self.killed_by_us
+            and not self.manifest_local
+            and (_llm is not None or not _is_injected()))
+
+        if (self.resume_id and not self.killed_by_us and self.rc != 0
+                and _looks_like_resume_failure(self.out)):
+            self._resume_fallback()
+
+        self._rate_retry()
+        self.upstreamish = bool(self.rc != 0 and _looks_like_upstream(self.out))
+        self.external_busy = self._external_busy()
+        self._maybe_failover()
+        self.resumed = bool(self.resume_id)
+        if self.rc != 0 and self.model and self.llm is not None \
+                and not self.killed_by_us:
+            if _looks_like_upstream(self.out) and not self.external_busy:
+                self._report(self.model, "gateway", self.out[:200])
+
+
+def _start_heartbeat(llm, hold_key: str, stop_hb: threading.Event,
+                     log: Callable[[str], None], *, enabled: bool) -> None:
+    def _heartbeat() -> None:
+        try:
+            interval = getattr(getattr(llm, "policy", None), "HOLD_HEARTBEAT", 30)
+        except Exception:  # noqa: BLE001  # noqa: swallow（拿不到旋钮就用出厂间隔，不值得让心跳线程起不来）
+            interval = 30
+        miss = 0
+        while not stop_hb.wait(interval):
+            try:
+                if not llm.renew(hold_key):
+                    return
+                miss = 0
+            except Exception as exc:
+                miss += 1
+                if miss in (1, 20):
+                    log(f"  ! 模型租约续租异常 ×{miss}（并发保护可能已失效）："
+                        f"{type(exc).__name__}: {exc}")
+
+    if not enabled:
+        return
+    hb = threading.Thread(target=_heartbeat, daemon=True)
+    hb.start()
+
+
+def _reset_rss_sample() -> None:
+    try:
+        from agent_stack.runtime import liveness as _LIVE0
+        _reset = getattr(_LIVE0, "reset_last_rss", None)
+        if callable(_reset):
+            _reset()
+    except Exception:  # noqa: BLE001  # noqa: swallow（清不掉残留样本：最坏把一条旧峰值重复记一次，不阻断会话）
+        pass
+
+
+def _cleanup_session(role: str, llm, hold_key: str,
+                     stop_hb: threading.Event) -> None:
+    stop_hb.set()
+    if _runner is None:
+        try:
+            from agent_stack.runtime import admission as ADM
+            from agent_stack.runtime import liveness as _LIVE
+            read = getattr(_LIVE, "last_rss_mb", None)
+            mb = read() if callable(read) else getattr(
+                _LIVE, "last_session_rss_mb", 0.0)
+            if mb > 0:
+                ADM.observe(role, mb)
+        except Exception:  # noqa: swallow（采样失败 = 少一条样本）
+            pass
+    try:
+        llm.release(hold_key)
+    except Exception:  # noqa: swallow（不释放也会被租约到期回收）
+        pass
+
+
+def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
+                    attempt: _AttemptLoop, log: Callable[[str], None]) -> SessionResult:
+    """会话收口：会话 id、记账、用量、输出护栏、转录与返回。"""
+    role = prep.role
+    model = attempt.model
+    resumed = attempt.resumed
+    rc, out = attempt.rc, attempt.out
+    killed_by_us = attempt.killed_by_us
+    sandbox_note = prep.sandbox_note
+    envelope = prep.envelope
+    sid = ""
+    if prep.manifest_local and envelope.meta.get("session_id"):
+        sid = str(envelope.meta["session_id"])
+    if prep.session or prep.sandbox:
+        deadline = time.monotonic() + 2.0 if prep.sandbox else 0.0
+        while True:
+            if prep.manifest_local:
+                break
+            sid = (attempt.resume_id
+                   if prep.sandbox and resumed and session_exists(attempt.resume_id)
+                   else latest_session_id(attempt.t_start, str(prep.cwd)))
+            if sid or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        if not sid:
+            from agent_stack.core import execution as _exec
+            sid = _exec.session_id_from_output(
+                out, str(prep.manifest.get("session_id_regex") or ""))
+        if not sid and prep.manifest_local and resumed:
+            sid = attempt.resume_id
+        if prep.sandbox and not sid and not prep.manifest_local:
+            detail = (out or "").strip()[-300:]
+            error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
+                     + (f"：{detail}" if detail else ""))
+            _, error, _guard_error, _hits = _apply_output_guardrail(
+                1, error, "", role=role,
+                modes=prep.guard_modes, log=log)
+            if _hits:
+                error = f"{error}；{_guard_error}"
+            log(f"  ! {error}")
+            return SessionResult(rc=1, out=error, model=model,
+                                 resumed=resumed,
+                                 elapsed=round(time.time() - prep.t_start, 1),
+                                 error=error)
+        if sid and prep.session:
+            _rec_model = ((str(envelope.meta.get("model") or "") or model)
+                          if prep.manifest_local else model)
+            (prep.store or SessionStore(topics_root())).record(
+                prep.topic_k, prep.skey, sid, _rec_model,
+                ((prep.fresh_note or "handoff") if prep.fresh
+                 else ("resumed" if resumed else "new")))
+
+    if prep.manifest_local and envelope.meta:
+        model = str(envelope.meta.get("model") or "") or model
+    tin, tout = usage(sid) if sid else (0, 0)
+    if prep.manifest_local and envelope.meta:
+        if int(envelope.meta.get("input_tokens") or 0) > 0:
+            tin = int(envelope.meta["input_tokens"])
+        if int(envelope.meta.get("output_tokens") or 0) > 0:
+            tout = int(envelope.meta["output_tokens"])
+    if USAGE_SINK is not None:
+        try:
+            USAGE_SINK(role=role, cwd=str(prep.cwd), tin=int(tin),
+                       tout=int(tout), model=str(model))
+        except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
+            pass
+    elapsed = round(time.time() - prep.t_start, 1)
+    rc, out, guard_error, guard_hits = _apply_output_guardrail(
+        int(rc), out or "", "", role=role,
+        modes=prep.guard_modes, log=log)
+    note = "stopped" if killed_by_us else \
+        ("sandbox-off" if sandbox_note == "off" else "")
+    if guard_hits:
+        note = (note + ";" if note else "") + "guardrail-tripwire"
+    guard_meta = {}
+    if guard_hits:
+        guard_meta["guardrail_tripped"] = guard_hits
+    if prep.input_hits:
+        guard_meta["input_prescreen"] = prep.input_hits
+    if lease.magpie_on:
+        guard_meta["supply"] = "magpie"
+        if lease.magpie_sid:
+            guard_meta["magpie_session"] = lease.magpie_sid
+    _report_supply_outcome(
+        prep.shell_meta, int(rc) == 0 and not attempt.garbage,
+        "" if int(rc) == 0 else str(out or ""))
+    _transcribe(
+        root=(getattr(prep.store, "root", None) or topics_root()),
+        role=role, driver="cli", topic=prep.topic_k, key=prep.skey,
+        prompt=prep.full, out=(out or ""), rc=int(rc), model=model,
+        session_id=sid, input_tokens=tin, output_tokens=tout,
+        elapsed=elapsed,
+        error=(guard_error if guard_hits else
+               ("" if int(rc) == 0 else str(out or "")[:400])),
+        note=(note or ("stopped" if killed_by_us else
+              ("sandbox-off" if sandbox_note == "off" else ""))),
+        cwd=prep.cwd, meta={**{k: v for k, v in prep.shell_meta.items()
+                               if k != "manifest"},
+                            "manifest": {k: v for k, v in
+                                         (prep.shell_meta.get("manifest")
+                                          or {}).items() if k != "env"},
+                            **guard_meta,
+                            "sandbox": sandbox_note or "off",
+                            "resumed": resumed}, log=log)
+    return SessionResult(rc=rc, out=out, model=model, session_id=sid,
+                         resumed=resumed, input_tokens=tin,
+                         output_tokens=tout, stopped=killed_by_us,
+                         elapsed=elapsed, error=guard_error)
+
+
 def _run_inner(role: str, prompt: str, cwd: Path | str, *,
         timeout: int = 0,
         difficulty: str = "normal",
@@ -727,707 +1444,55 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     `model` 显式指定时不再走策略（用于固定模型的场景，如自检）。
     """
     log = log_fn or _log
-    # **参数校验放在最前**：一次会话一旦起起来就有真副作用（state.db 里会
-    # 多一条会话、可能写文件）。空串必须在碰任何东西之前被拦下。
-    # 角色 → 任务类型：见模块级 ROLE_KIND（单一事实源，2026-11-13 从局部
-    # 表提升——workstream 返工换模型也要按角色取 kind）。
     kind = ROLE_KIND.get(str(role or ""), "")
+    prep = _prepare_inner(
+        role, prompt, cwd, timeout=timeout, difficulty=difficulty,
+        session=session, store=store, inst=inst, model=model,
+        toolsets=toolsets, fresh=fresh, agent=agent, fresh_note=fresh_note,
+        log=log, sandbox=sandbox, role_prompt=role_prompt,
+        extra_read_only=extra_read_only, kind=kind)
+    if isinstance(prep, SessionResult):
+        return prep
 
-    if toolsets is not None and not str(toolsets).strip():
-        raise ValueError(
-            "toolsets 不能传空串：hermes 的 -t 不接受空值，空串会被当成\"没给\" "
-            "从而带上全量工具。要角色默认传 None；要无工具的模型调用请走 "
-            "gateways.model.complete_json。（实测 2026-11-04：`-t ""` 带着 "
-            "terminal 跑掉了规划的 195k token 会话，`-t none` 则 rc=2 被拒）")
+    lease = _acquire_model(
+        role, difficulty, session=session, topic_k=prep.topic_k,
+        skey=prep.skey, inst=inst, model=model, kind=kind, fresh=fresh,
+        manifest_local=prep.manifest_local, manifest=prep.manifest,
+        resume_id=prep.resume_id, log=log)
+    if isinstance(lease, SessionResult):
+        return lease
 
-    # **停止中不许起新会话。** 这一条在所有副作用之前：不起进程、不占模型租约、
-    # 不读角色提示词、不写会话账本。为什么查在这里而不是查在各处循环里，
-    # 见 `runtime/shutdown.py` 开头那段实测日志（2026-11-04 08:57:59：SIGTERM
-    # 之后返工环又起了一个新会话，主进程越过 TimeoutStopUSec 被 SIGKILL）。
-    # 这里拦的是**v3 的副作用**；真正 fork 前的最后一道在通路层
-    # （`runtime/liveness.wait_session`），因为 v2 的三条老通路不经过这里。
-    if SHUTDOWN.requested():
-        log(f"  ⇢ 停止中，不起 {role} 会话（{SHUTDOWN.reason()}）")
-        return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
-                             error=f"停止中：{SHUTDOWN.reason()}")
-
-    # **cwd 必须解析成绝对路径。**
-    # 相对路径（尤其是默认的 `"."`）会让 `wait_session` 的 `session_cwd`
-    # 与 hermes 记在 `sessions.cwd` 里的真实路径对不上，于是判活永远
-    # 找不到这条会话——进程早就退出了，`wait_session` 还在等 pidfd/inotify，
-    # 表现为"规划中…"卡十几分钟没有下一行日志。实测踩过一次。
-    cwd = Path(cwd).expanduser().resolve()
-    t_start = time.time()
-
-    topic_k, skey = session if session else ("", "")
-    resume_id = "" if fresh else (
-        (store or SessionStore(topics_root())).get(topic_k, skey)
-        if session else "")
-    if resume_id:
-        log(f"  · {role} 续会话 {resume_id}")
-
-    # 角色提示词只拼给**新会话**。注释和实现曾经是两回事：原来这行
-    # 无条件拼，续上的会话里本来就有它——base.act 在续会话时也拼了一份
-    # 自己的（`self.prompt()`），于是每个续会话的角色提示词都发两遍，
-    # 实测一次会话多出近千字节的重复身份说明。fresh/resume 的判定必须
-    # 在拼接之前完成，所以这段挪到了 resume_id 计算之后。
     from agent_stack.core import capabilities as CAP
-    # role_prompt=False：控制面经壳发起的纯判定/JSON 调用（shell_backend），
-    # 提示词自带全部口径，不拼角色说明书（roles/planner.md 是子规划者说明，
-    # 与 micro_plan_v2 的 schema 不一致，拼进去只会干扰）。
-    sysmsg = ("" if (resume_id or not role_prompt)
-              else CAP.role_prompt(role, _stack_root()))
-    full = f"{sysmsg}\n\n---\n\n{prompt}" if sysmsg else prompt
-
-    # ① 后端选择：配置把某个角色交给外部驱动时，从这里分出去。
-    #    CLI 驱动返回 None，走下面逐字节不变的 Hermes / argv 模板路径。
-    #    外部驱动拿到的是 `full`（含角色身份），与 CLI 新会话看到的一致。
-    try:
-        from agent_stack.agents import shell as SHELL
-        decision = SHELL.resolve(role, agent=agent)
-    except Exception as exc:  # noqa: BLE001
-        return SessionResult(rc=1, error=f"agent 壳配置错误：{exc}")
-    if decision.external:
-        return _run_via_driver(
-            decision.driver, role=role, prompt=full, cwd=cwd, timeout=timeout,
-            difficulty=difficulty, session=session, store=store, model=model,
-            log=log, fresh=fresh, fresh_note=fresh_note,
-            resume_id=resume_id, topic_k=topic_k, skey=skey,
-            sandbox=sandbox, toolsets=toolsets or "",
-            shell_meta=decision.meta)
-    shell_meta = decision.meta
-    _manifest = shell_meta.get("manifest") or {}
-    _manifest_local = bool(_manifest.get("argv_template")
-                           and not _manifest.get("native"))
-    if _manifest_local:
-        log(f"  · {role} 本机 CLI agent：{_manifest.get('name', '')}"
-            f"（模板来源 {_manifest.get('template_source', '')}，"
-            "模型供给归该 agent 自身，不占本机模型租约）")
-
-    # manifest 声明了 json_output 的 CLI（如 mcode exec --output-format json）：
-    # stdout 是单条 JSON 结果信封。成功时拆出正文/会话 id/用量/模型，
-    # 让下游看到的是正文（角色协议的 DONE 仍在正文末尾）而不是信封。
-    _env_meta: dict = {}
-
-    def _unwrap_cli(out_text: str, code: int) -> str:
-        nonlocal _env_meta
-        if not (_manifest_local and int(code) == 0):
-            return out_text
-        from agent_stack.core import execution as _execu
-        text, meta = _execu.unwrap_cli_output(
-            out_text, _manifest.get("json_output"))
-        if meta:
-            _env_meta = meta
-        return text
-
-    # CLI agent 的 MCP 工具清单：声明了启用的 MCP server 才注入
-    # （发现结果进程内缓存 5 分钟）；调用走 `agent-stack mcp call`
-    # 过控制面审计，agent 不自己拉 server。无声明零开销零污染。
-    try:
-        from agent_stack.gateways.mcp_tools import cached_surface
-        from agent_stack.gateways.mcp_tools import tool_prompt_block
-        _surface = cached_surface()
-        if _surface.servers or _surface.errors:
-            _block = tool_prompt_block(_surface.tools(),
-                                       errors=_surface.errors,
-                                       cli_hint=True)
-            if _block:
-                full = f"{full}\n\n{_block}"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
-        log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
-
-    # input 注入预筛（CLI/Hermes 路径，与外部驱动同口径）：prompt 已
-    # 定稿（含角色身份与 MCP 清单）、执行前只记录命中，永不阻断；
-    # 命中进转录 meta 留痕。modes 在此算一次，下方 output 护栏收口
-    # 复用同一份，配置笔误警告只打一次。
-    guard_modes = _guardrail_modes(log)
-    input_hits = _input_prescreen(full, log) \
-        if "input" in guard_modes else []
-
-    # ② 沙箱策略：Linux 默认 fail-closed；无 bwrap 的平台按配置显式降级。
-    sandbox_note = ""
-    if sandbox:
-        from agent_stack.core import sandbox_policy as SPOLICY
-        enabled, required, sandbox_why = SPOLICY.decision()
-        if required:
-            from agent_stack.runtime import sandbox as SANDBOX
-            try:
-                SANDBOX.require_quad_sandbox()
-            except SANDBOX.SandboxUnavailable as exc:
-                return SessionResult(rc=1, out=str(exc), error=str(exc))
-        if not enabled:
-            log(f"  ! {role} 沙箱按平台策略关闭：{sandbox_why}")
-            sandbox = False
-            sandbox_note = "off"
-        else:
-            sandbox_note = "on"
-
-    # 模型：显式给了就用给的，否则走策略
-    hp = ""
-    # 租约键**只算一次**：acquire / 心跳续租 / finally 释放必须用同一个键。
-    # 没有 session 槽位的并发调用（探索扇出）用随机后缀，保证每个会话
-    # 拿到不同的模型；有槽位时用槽位名，续会话仍粘住同一个模型。
-    # 租约键必须带 **topic**：不同项目里的同名工作流（都叫 assembler:assembly）
-    # 如果只用 role#pid#skey，会被策略当成同一个 agent，三个项目拿到同一个
-    # 模型并互相覆盖 hold——多项目并行时这是"每模型并发=1"失效的直接原因。
-    _slot = inst or (f"{topic_k}:{skey}" if session else uuid.uuid4().hex[:8])
-    hold_key = f"{role}#{os.getpid()}#{_slot}"
-    soft_affinity = _soft_affinity()
-    magpie_on = _magpie_active()
-    magpie_sid = ""
-    if magpie_on:
-        try:
-            from agent_stack.gateways.model import magpie as _MAGPIE
-            magpie_sid = _MAGPIE.session_id(topic_k, skey, role,
-                                            resume_id or inst or "")
-        except Exception:  # noqa: BLE001  # noqa: swallow（标识算不出 = 不传会话头）
-            magpie_sid = ""
-    if _manifest_local:
-        # 本机 CLI agent 自带供给：显式 model 透传给模板 {model}，
-        # 没给就用 agent 自己的默认，不领本机租约、不查 Hermes provider。
-        model = model or str(_manifest.get("model") or "")
-    elif model:
-        _, provs = _get_llm()
-        try:
-            hp = provs.hermes_provider_of(model) if provs else ""
-        except Exception:
-            hp = ""
-    else:
-        llm, provs = _get_llm()
-        # **亲和按工作流槽位隔离，不按角色全局粘住。**
-        # 原来的 `role:executor` 是全局键：一个角色在某个项目里碰巧用了
-        # nemotron-lightning，之后所有项目的所有 executor 都会优先回它，
-        # 导致 700+ 个免费模型里只有少数几个被反复调用、额度很快打满。
-        # 现在同一 (topic, workstream) 内仍然粘住（避免重 prime 上下文），
-        # 不同项目/不同工作流各自选型，模型池自然分散。
-        # **没有会话槽位就没有亲和**：发现扇出、life、bridge 这类一次性
-        # 调用不该留下 `role:explorer` 这种全局粘性——那会让"某个项目的
-        # 一个 agent 上次用过某模型"变成所有项目/所有 agent 的默认首选。
-        # 亲和只在同一 (topic, workstream) 槽位内有效；模型本身从不被
-        # affinity 占用，其他 agent 随时可以 acquire 它（占用只看 hold 租约）。
-        # handoff（fresh=True，真交接）不受模型亲和影响（2026-11-14 用户
-        # 口径）：交接是新会话新开始，选型按当前池况重新判断。续会话
-        # （非 fresh）保持 (topic, workstream) 槽位粘性，避免重 prime。
-        affinity = (f"ws:{topic_k}:{skey}:{role}"
-                    if session and not fresh else "")
-        from agent_stack.runtime import capacity as _CAP
-        try:
-            e = llm.acquire(hold_key, difficulty=difficulty,
-                            affinity=affinity, hermes_only=True,
-                            kind=kind, hold=not soft_affinity)
-            model = str((e or {}).get("model") or "")
-            if model and provs:
-                try:
-                    hp = provs.hermes_provider_of(model)
-                except Exception:
-                    hp = ""
-        except Exception as exc:
-            # 策略取模型失败 ≠ "可以用 profile 默认模型"：退回 profile 默认
-            # 会绕过并发=1 的租约和免费硬闸（默认指向什么都由 profile 说了算）。
-            # 这是一个暂缓条件（资源/策略暂时给不出模型），不烧任务轮数。
-            log(f"  ! 取模型失败，暂缓本轮（不退回 profile 默认）："
-                f"{type(exc).__name__}: {exc}")
-            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                                 error=f"取模型失败：{type(exc).__name__}: {exc}")
-        if not model:
-            log("  ! 策略没有可独占的模型（全部被占/冷却/被闸门挡住），"
-                "暂缓本轮（不退回 profile 默认：那会绕过并发=1 与免费硬闸）")
-            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                                 error="没有可独占的模型：暂缓本轮")
-    if model:
-        log(f"  · {role} 用 {model}（难度 {difficulty}）")
-
-
     tool_str = CAP.role_toolsets(role) if toolsets is None else toolsets.strip()
-
-    def _build(use_resume: str, use_model: str = "", use_provider: str = "") -> list[str]:
-        # v6.5 执行引擎适配缝：config/runtime.json engine=command 时改走
-        # 自定义 argv 模板（docs/RUNTIME-ADAPTER.md）；缺省/坏档逐字节
-        # 等价下面的 hermes 出厂路径。
-        from agent_stack.core import execution as _exec
-        if _manifest_local:
-            return _exec.render_template(
-                list(_manifest.get("argv_template") or []),
-                profile=_execution_profile(), tools=tool_str,
-                prompt=(prompt if use_resume else full),
-                model=use_model, provider=use_provider,
-                resume=use_resume)
-        custom = _exec.custom_argv(profile=_execution_profile(), tools=tool_str,
-                                   prompt=(prompt if use_resume else full),
-                                   model=use_model, provider=use_provider,
-                                   resume=use_resume)
-        if custom is not None:
-            return custom
-        c = [_hermes_bin(), "--profile", _execution_profile(), "-t", tool_str]
-        if use_resume:
-            # --no-restore-cwd：会话里记的 cwd 是上一轮的 worktree，
-            # 而 worktree 每轮都会被重建。不关掉恢复，hermes 会 cd 到
-            # 一个可能已经不存在的目录。
-            c += ["--resume", use_resume, "--no-restore-cwd"]
-        c += ["-z", (prompt if use_resume else full)]
-        if use_model:
-            c += ["-m", use_model]
-            # **必须带 --provider**：不带的话 hermes 会把模型名发给它的
-            # 默认 provider，对方不认识这个模型名 → 先失败再回退，白等一轮。
-            if use_provider:
-                c += ["--provider", use_provider]
-        return c
-
-    env = {**os.environ, "PYTHONUNBUFFERED": "1",
-           "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
-    if session:
-        # CLI agent 经 `agent-stack mcp call` 调 MCP 工具时，审批
-        # gate 要绑回 topic/unit（第十四批）；key 形如
-        # "<topic>:<unit>:..." 时 decision_gate 自行解析 unit。
-        env["AGENT_STACK_TOPIC"] = str(session[0] or "")
-        env["AGENT_STACK_SESSION_KEY"] = str(session[1] or "")
-    provider_env: dict[str, str] = {}
-    if _manifest_local:
-        # manifest 声明的 env 才注入；Hermes provider 环境与该 agent
-        # 无关，不往里塞（密钥面最小化）。
-        for k, v in (_manifest.get("env") or {}).items():
-            env[str(k)] = str(v)
-            provider_env[str(k)] = str(v)
-    else:
-        try:
-            _, provs = _get_llm()
-            if provs:
-                provider_env = {str(k): str(v) for k, v in (provs.hermes_env() or {}).items()}
-                env.update(provider_env)
-        except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
-            pass
-
-    runner_env = env
-    if sandbox:
-        allowed = {
-            "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
-            "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV", "TMPDIR",
-            "AGENT_STACK_HOME", "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
-            # 工具审批开关与会话绑定必须穿过沙箱 env 白名单，否则
-            # CLI 路径审批在沙箱内恒关（第十四批）；开关未设时
-            # 白名单里多两个名字不改变任何行为。
-            "AGENT_STACK_TOOL_APPROVAL",
-            "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
-            "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
-            *provider_env,
-        }
-        runner_env = {k: v for k, v in env.items() if k in allowed}
-        runner_env[SANDBOX.SANDBOXED_ENV] = "1"
-        runner_env["AGENT_STACK_SANDBOX_POLICY"] = "quad-v1"
-        runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-    # 并发供应池开启时给生产执行器装事件级空闲看门狗：思考/心跳有字节就
-    # 续命，真挂死早停（rc=124 + STALL），让这一轮迅速分给另一路供应。
-    # 注入的测试 runner 不读这个环境变量，行为不变。
-    try:
-        from agent_stack.agents import supply_pool as _SP
-        _stall = _SP.stall_s()
-        if _stall > 0 and "AGENT_STACK_SESSION_STALL_S" not in env:
-            env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
-            if not sandbox:
-                runner_env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不到旋钮 = 看门狗关，退回总超时）
-        pass
-
+    env, runner_env = _build_session_env(
+        role=role, topic_k=prep.topic_k, skey=prep.skey, session=session,
+        manifest_local=prep.manifest_local, manifest=prep.manifest,
+        sandbox=prep.sandbox, log=log)
     runner = _get_runner()
-    llm, _ = (None, None) if _manifest_local else _get_llm()
-
-    # 心跳：会话在跑就续租。不续的话租约 2 分钟被回收，另一个 agent 会拿到
-    # 同一个模型——那正是"并发用不同模型"要避免的。反过来会话停了这个线程
-    # 也停，租约自动过期，优质模型不会被一个不干活的会话长期占着。
+    llm = lease.llm
     stop_hb = threading.Event()
-
-    def _heartbeat() -> None:
-        try:
-            interval = getattr(getattr(llm, "policy", None), "HOLD_HEARTBEAT", 30)
-        except Exception:  # noqa: BLE001  # noqa: swallow（拿不到旋钮就用出厂间隔，不值得让心跳线程起不来）
-            interval = 30
-        miss = 0
-        while not stop_hb.wait(interval):
-            try:
-                if not llm.renew(hold_key):
-                    return
-                miss = 0
-            except Exception as exc:
-                # 续"不上"和续"报错"是两件事：不上是租约确实没了（别人可以拿这个
-                # 模型），报错时租约可能已经过期而我们还在跑。静默吞掉 = 没有任何
-                # 人知道"并发用同一模型"的保护已经不在了。
-                miss += 1
-                if miss in (1, 20):
-                    log(f"  ! 模型租约续租异常 ×{miss}（并发保护可能已失效）："
-                        f"{type(exc).__name__}: {exc}")
-
-    hb = threading.Thread(target=_heartbeat, daemon=True)
-    if (model and llm is not None and not _is_injected()
-            and not soft_affinity):
-        hb.start()
-
-    # 清掉本线程上一轮会话的峰值样本：非 Linux 的本地执行器把采样回填在
-    # 线程本地量里，本轮若没测到（启动失败/被闸门挡住）读到的必须是 0，
-    # 不能把上一轮的值再记一次。
+    _start_heartbeat(
+        llm, lease.hold_key, stop_hb, log,
+        enabled=bool(lease.model and llm is not None and not _is_injected()
+                     and not lease.soft_affinity))
+    _reset_rss_sample()
+    executor = _SessionExecutor(
+        role=role, prompt=prompt, full=prep.full, cwd=prep.cwd,
+        sandbox=prep.sandbox, manifest_local=prep.manifest_local,
+        manifest=prep.manifest, env=env, runner_env=runner_env, runner=runner,
+        log=log, topic_k=prep.topic_k, extra_read_only=extra_read_only,
+        tools=tool_str, envelope=prep.envelope)
+    attempt = _AttemptLoop(prep=prep, lease=lease, executor=executor, log=log)
     try:
-        from agent_stack.runtime import liveness as _LIVE0
-        _reset = getattr(_LIVE0, "reset_last_rss", None)
-        if callable(_reset):
-            _reset()
-    except Exception:  # noqa: BLE001  # noqa: swallow（清不掉残留样本：最坏把一条旧峰值重复记一次，不阻断会话）
-        pass
-
-    def _execute(argv: list[str], limit: int, since: float, sid: str) -> tuple[int, str]:
-        if sandbox:
-            # runner_env 已白名单化（含 provider_env）；显式声明给
-            # 沙箱，bwrap --clearenv 后只带这些 + 安全白名单，宿主
-            # 其它密钥不进会话。降级/裸跑时 runner 仍用同一份 env。
-            wrap_kw = {"pydeps_key": topic_k}
-            if extra_read_only:
-                wrap_kw["extra_read_only"] = tuple(extra_read_only)
-            argv, note = SANDBOX.wrap_quad(
-                argv, cwd, profile=_execution_profile(), env=runner_env,
-                **wrap_kw)
-            log(f"  · {role} 会话隔离：{note}")
-        return runner(argv, cwd, runner_env, limit, since, sid)
-
-    try:
-        log(f"  → {role} 会话启动（cwd={cwd}）")
-        rc, out = _execute(_build(resume_id, model, hp), timeout, t_start, resume_id)
-        out = _unwrap_cli(out, rc)
-        log(f"  ← {role} 会话结束 rc={rc} "
-            f"（{round(time.time() - t_start, 1)}s，输出 {len(out or '')} 字）")
-        # **负 rc + 停止旗 = 我们自己把这个会话打死的**。systemd 的
-        # `KillMode=control-group` 会把子进程一起 SIGTERM，实测 journal 里
-        # 就是 `rc=-15`。它既不是上游故障，也不该触发换模型。
-        killed_by_us = rc < 0 and SHUTDOWN.requested()
-
-        # **上游把这一轮打回来了 → 换一个家族再试一次。**
-        # 为什么必须换家族而不是"同一个模型再来一次"：429/额度耗尽不是
-        # 抖动，是"这家现在不给"。实测 2026-11-04 17:10 的探索会话：
-        # qwen-3.8-27b 走 llmhub，三次重试全是 rate-limited，403 秒后
-        # rc=2 交白卷——而同一时刻 gemini-3.6-flash / nemotron 都活着。
-        # 只换会话不换模型，等于让同一个人拿着同一张欠费卡再刷一次。
-        # 注入 runner 的测试默认不换模型（没有可用的假 llm 时会去碰真网关）；
-        # 显式注入了 llm 的测试则允许，这样这条路径本身也能被单测。
-        # **换人不能重新领一份完整预算。** 一次会话的 timeout 是"这件事
-        # 最多花多久"，不是"每个模型各花这么久"。实测 2026-11-04 17:21：
-        # nemotron 159s 失败 → 换 gpt-oss-120b 又跑满 420s → 总耗时 580s，
-        # 外层 900s 的探索窗口被吃掉三分之二，而两次都没产出。
-        # 这里把 deadline 钉在第一次调用之前，换人只能用剩下的时间。
-        deadline = (t_start + timeout) if timeout and timeout > 0 else 0.0
-
-        def _remaining() -> int:
-            return int(deadline - time.time()) if deadline else 0
-
-        garbage = bool(rc == 0 and _looks_like_garbage(out))
-        if garbage:
-            log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
-        _FAIL = _failure_mod()
-        reported: set[str] = set()
-
-        def _report(model_name: str, kind: str, text: str) -> None:
-            # 一次失败只记一次；普通任务报错（UNKNOWN）不走这里，不冷却模型。
-            if not model_name or llm is None or model_name in reported:
-                return
-            reported.add(model_name)
-            try:
-                llm.report_failure(model_name, kind, text)
-            except Exception:  # noqa: BLE001  # noqa: swallow（上报失败不该挡住主流程）
-                pass
-
-        can_failover = bool(model and llm is not None and not killed_by_us
-                            and not _manifest_local
-                            and (_llm is not None or not _is_injected()))
-
-        # 临时限流（429）：等一等，用**同一模型**重试——不换供应商、不重放
-        # 上下文。以前任何 429 都 report_failure + exclude_family 换人，一次
-        # 抖动就把厂商 prompt cache 整段丢掉。只有等不起（剩余时间不够）
-        # 或重试用尽，才走下面"每次会话最多切换一次"的路径。
-        #
-        # 2026-12-26 修：抽成可重复调用的函数。此前它只在首次调用后跑一次，
-        # 若首次是"续会话失败 → 换新会话重跑"，重跑拿到 429 就没人再管了。
-        # 现在续会话重跑也走同一套限流重试（此时 resume_id 已清空，_build
-        # 传的是新会话而不是那条失效的 resume_id）。
-        def _rate_retry() -> None:
-            nonlocal rc, out, garbage, t_start
-            if not can_failover:
-                return
-            if magpie_on:
-                # 单一决策者：外部供给已按真实响应做过 429 退避 / group patience
-                # / 账号轮换，再把最终报错本地睡一次并重跑整轮会话，只会叠加
-                # 等待并打碎会话亲和。此时直接交给下面的 failure_verdict。
-                return
-            try:
-                from agent_stack.agents import supply_pool as _SP
-                if _SP.enabled():
-                    # 多路并发模式：429 几秒就恢复，不原地睡 15s 重打同一家；
-                    # 立刻把这一轮分给池中另一路，原路短软降权后自动回轮转。
-                    return
-            except Exception:  # noqa: BLE001  # noqa: swallow（读不到开关 = 沿用旧重试）
-                pass
-            ev0 = (_FAIL.classify(out)
-                   if rc != 0 and _looks_like_upstream(out) else None)
-            waits = 0
-            while (ev0 is not None and ev0.kind == _FAIL.RATE_LIMITED
-                   and waits < _rate_retries()):
-                from agent_stack.gateways.model import resilience as _RES
-                # 单一决策者：同一模型重试「等多久」（env 覆盖 / Retry-After /
-                # 默认 15s）与「剩余时间够不够等」都交给 decide() 判定；
-                # 这里只执行它的结论，不再自算 wait、不再二次判预算。
-                # 预算里预留 60s：会话收尾落盘还要时间，不能把 deadline 睡穿。
-                budget = (float(_remaining()) - 60.0) if deadline else 0.0
-                dec = _RES.decide(
-                    ev0, mode=_RES.MODE_DIRECT, attempt=waits,
-                    budget_s=budget, retry_wait_s=_rate_wait_s(ev0))
-                if not dec.should_retry:
-                    break
-                wait_s = dec.wait_s
-                waits += 1
-                log(f"  ⏳ 上游限流（{model}）：等 {wait_s:g}s 后用同一模型重试"
-                    f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")
-                if wait_s > 0:
-                    time.sleep(wait_s)
-                t_start = time.time()
-                rc, out = _execute(_build(resume_id, model, hp),
-                                   _remaining() if deadline else timeout,
-                                   t_start, resume_id)
-                out = _unwrap_cli(out, rc)
-                garbage = bool(rc == 0 and _looks_like_garbage(out))
-                log(f"  ← {role} 限流重试后结束 rc={rc} "
-                    f"（{round(time.time() - t_start, 1)}s，"
-                    f"输出 {len(out or '')} 字）")
-                ev0 = (_FAIL.classify(out)
-                       if rc != 0 and _looks_like_upstream(out) else None)
-                if rc == 0 and not garbage:
-                    break
-                if garbage:
-                    log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
-                    break
-
-        # 续不上就换新会话重跑一次，而不是让整个任务失败。放在限流重试 /
-        # 换模型之前：重跑的结果与首次调用走同一套失败处理（429 同模型
-        # 重试、真上游失败换家族），且 resume_id 已清空，不会再续那条死会话。
-        if (resume_id and not killed_by_us and rc != 0
-                and _looks_like_resume_failure(out)):
-            log(f"  ! 会话 {resume_id} 续不上（{out.strip()[:80]}），改用新会话重跑")
-            t_start = time.time()
-            # 新会话仍用策略选出的模型/供应商：原来是 _build("") 把
-            # -m/--provider 一起丢了，重跑会落到 profile 默认模型上。
-            rc, out = _execute(_build("", model, hp), timeout, t_start, "")
-            out = _unwrap_cli(out, rc)
-            resume_id = ""
-            garbage = bool(rc == 0 and _looks_like_garbage(out))
-            if garbage:
-                log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
-
-        _rate_retry()
-        upstreamish = bool(rc != 0 and _looks_like_upstream(out))
-        # 外部供给（Magpie）模式下，429/忙/等超时由 Magpie 基于真实响应与
-        # Rest 处理（组 patience、账号休息、探针恢复）。它最终报错说明"全员
-        # 忙、等超时"——此时换模型会丢掉上下文缓存，而且本地再记一遍冷却/
-        # 排除家族就是两套判据互相放大。只有真下线（404/401/额度）才允许换。
-        external_busy = False
-        if magpie_on and upstreamish and not garbage:
-            try:
-                from agent_stack.gateways.model import magpie as _MAGPIE
-                verdict = _MAGPIE.failure_verdict(out, magpie_sid)
-                external_busy = verdict.get("verdict") == "busy"
-                if external_busy:
-                    log("  · 外部供给（Magpie）报告全员忙/等超时：不换模型、"
-                        "不记本地失败，保留上下文")
-            except Exception:  # noqa: BLE001  # noqa: swallow（判定失败 = 按本地保底）
-                external_busy = False
-        if can_failover and (upstreamish or garbage) and not external_busy:
-            fam = ""
-            try:
-                _, provs2 = _get_llm()
-                fam = provs2.family(model) if provs2 else ""
-            except Exception:  # noqa: BLE001
-                fam = ""
-            _report(model, "model" if garbage else "gateway",
-                    (out or "")[:200])
-            try:
-                llm.release(hold_key)
-            except Exception:  # noqa: swallow（释放失败也会到期回收）
-                pass
-            alt = ""
-            try:
-                e2 = llm.acquire(hold_key, difficulty=difficulty, kind=kind,
-                                 affinity=(f"ws:{topic_k}:{skey}:{role}"
-                                           if session else ""),
-                                 hermes_only=True, exclude_family=fam,
-                                 hold=not _soft_affinity())
-                alt = str((e2 or {}).get("model") or "")
-            except Exception as exc:  # noqa: BLE001
-                log(f"  ! 换模型失败：{type(exc).__name__}: {exc}")
-            left = _remaining()
-            if alt and alt != model and (not deadline or left >= 60):
-                hp2 = ""
-                try:
-                    _, provs2 = _get_llm()
-                    hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
-                except Exception:  # noqa: BLE001
-                    hp2 = ""
-                reason = "模型输出不可用" if garbage else "上游不可用"
-                kind_s = _FAIL.classify(out, garbage=garbage).kind
-                log(f"  ↻ {reason}（{model}，{kind_s}），换 {alt} 重试一次"
-                    f"（家族 {fam or '?'} 已排除）")
-                model, hp = alt, hp2
-                t_start = time.time()
-                # 新会话而不是续：旧会话绑的是那个已经不可用的模型，
-                # 而且它没有产出任何可继承的东西。
-                resume_id = ""
-                rc, out = _execute(_build("", model, hp),
-                                   (left if deadline else timeout), t_start, "")
-                out = _unwrap_cli(out, rc)
-                log(f"  ← {role} 换模型后结束 rc={rc} "
-                    f"（{round(time.time() - t_start, 1)}s，"
-                    f"输出 {len(out or '')} 字）")
-                if rc == 0 and _looks_like_garbage(out):
-                    # 换人后仍是垃圾回答（音频标签/canned 垃圾）：如实判失败。
-                    # rc=0 会让上层以为"这一轮成功了只是没写文件"。
-                    rc = 1
-                    log("  ! 换模型后仍是垃圾回答（音频标签/canned 垃圾）：如实记这一轮失败")
-        resumed = bool(resume_id)
-        if rc != 0 and model and llm is not None and not killed_by_us:
-            # 只有像上游失败的输出才记到模型头上；任务自身的报错（语法错、
-            # 测试失败）不再冷却模型。外部供给判定的"全员忙"不记（归 Magpie）。
-            if _looks_like_upstream(out) and not external_busy:
-                _report(model, "gateway", out[:200])
-
-        sid = ""
-        if _manifest_local and _env_meta.get("session_id"):
-            # JSON 信封自带会话 id（如 mcode --output-format json 的 sessionId）：
-            # 比正则更可靠，直接作为续会话锚点。
-            sid = str(_env_meta["session_id"])
-        if session or sandbox:
-            deadline = time.monotonic() + 2.0 if sandbox else 0.0
-            while True:
-                if _manifest_local:
-                    break  # 无 Hermes state.db：只认信封/输出正则，不查账本
-                sid = (resume_id if sandbox and resumed and session_exists(resume_id)
-                       else latest_session_id(t_start, str(cwd)))
-                if sid or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.1)
-            if not sid:
-                # 没有 Hermes state.db 的执行引擎（claude/codex/自研 runner）
-                # 可以把会话 id 打在输出里；配置正则就抓一次，抓不到不伪造。
-                from agent_stack.core import execution as _exec
-                sid = _exec.session_id_from_output(
-                    out, str(_manifest.get("session_id_regex") or ""))
-            if not sid and _manifest_local and resumed:
-                # 续会话成功但信封没回 id：保留原会话 id，别把槽位清成空。
-                sid = resume_id
-            if sandbox and not sid and not _manifest_local:
-                detail = (out or "").strip()[-300:]
-                error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
-                         + (f"：{detail}" if detail else ""))
-                # 早退点同样带输出尾巴回调用方，过同一道 output 护栏。
-                _, error, _guard_error, _hits = _apply_output_guardrail(
-                    1, error, "", role=role,
-                    modes=guard_modes, log=log)
-                if _hits:
-                    error = f"{error}；{_guard_error}"
-                log(f"  ! {error}")
-                return SessionResult(rc=1, out=error, model=model,
-                                     resumed=resumed, elapsed=round(time.time() - t_start, 1),
-                                     error=error)
-            if sid and session:
-                _rec_model = (str(_env_meta.get("model") or "") or model
-                              if _manifest_local else model)
-                (store or SessionStore(topics_root())).record(
-                    topic_k, skey, sid, _rec_model,
-                    ((fresh_note or "handoff") if fresh
-                     else ("resumed" if resumed else "new")))
-
-        if _manifest_local and _env_meta:
-            # 信封回报的真实模型名（如 minimax/MiniMax-M3.1-Flash）进转录与
-            # SessionResult.model；CLI 自带供给下这是唯一可信的模型事实源。
-            model = str(_env_meta.get("model") or "") or model
-        tin, tout = usage(sid) if sid else (0, 0)
-        if _manifest_local and _env_meta:
-            if int(_env_meta.get("input_tokens") or 0) > 0:
-                tin = int(_env_meta["input_tokens"])
-            if int(_env_meta.get("output_tokens") or 0) > 0:
-                tout = int(_env_meta["output_tokens"])
-        if USAGE_SINK is not None:
-            try:
-                USAGE_SINK(role=role, cwd=str(cwd), tin=int(tin),
-                           tout=int(tout), model=str(model))
-            except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
-                pass
-        elapsed = round(time.time() - t_start, 1)
-        # output 护栏收口点：换模型/续会话重跑都已结束、完整输出已
-        # 组装，在落转录/回调用方之前判定（与外部驱动路径同口径）。
-        rc, out, guard_error, guard_hits = _apply_output_guardrail(
-            int(rc), out or "", "", role=role,
-            modes=guard_modes, log=log)
-        # 会话结束后先把这一轮写进系统自己的转录账本：Hermes 的 state.db
-        # 之外也必须留住"谁、用什么模型、看了什么、说了什么、产出了什么"。
-        note = "stopped" if killed_by_us else \
-            ("sandbox-off" if sandbox_note == "off" else "")
-        if guard_hits:
-            note = (note + ";" if note else "") + "guardrail-tripwire"
-        guard_meta = {}
-        if guard_hits:
-            guard_meta["guardrail_tripped"] = guard_hits
-        if input_hits:
-            guard_meta["input_prescreen"] = input_hits
-        if magpie_on:
-            guard_meta["supply"] = "magpie"
-            if magpie_sid:
-                guard_meta["magpie_session"] = magpie_sid
-        _report_supply_outcome(
-            shell_meta, int(rc) == 0 and not garbage,
-            "" if int(rc) == 0 else str(out or ""))
-        _transcribe(
-            root=(getattr(store, "root", None) or topics_root()),
-            role=role, driver="cli", topic=topic_k, key=skey,
-            prompt=full, out=(out or ""), rc=int(rc), model=model,
-            session_id=sid, input_tokens=tin, output_tokens=tout,
-            elapsed=elapsed,
-            error=(guard_error if guard_hits else
-                   ("" if int(rc) == 0 else str(out or "")[:400])),
-            note=(note or ("stopped" if killed_by_us else
-                  ("sandbox-off" if sandbox_note == "off" else ""))),
-            cwd=cwd, meta={**{k: v for k, v in shell_meta.items()
-                              if k != "manifest"},
-                           "manifest": {k: v for k, v in
-                                        (shell_meta.get("manifest")
-                                         or {}).items() if k != "env"},
-                           **guard_meta,
-                           "sandbox": sandbox_note or "off",
-                           "resumed": resumed}, log=log)
-        return SessionResult(rc=rc, out=out, model=model, session_id=sid,
-                             resumed=resumed, input_tokens=tin,
-                             output_tokens=tout, stopped=killed_by_us,
-                             elapsed=elapsed, error=guard_error)
-    except Exception as exc:
+        attempt.run(timeout=timeout, difficulty=difficulty)
+        return _finalize_inner(prep, lease, attempt, log)
+    except Exception as exc:  # noqa: BLE001
         return SessionResult(rc=1, out=f"{type(exc).__name__}: {exc}",
-                             model=model, session_id=resume_id,
-                             elapsed=round(time.time() - t_start, 1),
+                             model=attempt.model, session_id=attempt.resume_id,
+                             elapsed=round(time.time() - prep.t_start, 1),
                              error=f"{type(exc).__name__}: {exc}")
     finally:
-        stop_hb.set()
-        # 实测 RSS 喂给准入层（V5-D6）：子进程的 VmHWM 在 reap 前才读得到，
-        # 这里进程刚退（或正被杀）——读不到就是 0，admission 会忽略。
-        # 只认默认 liveness 执行器：注入的测试 runner 不产生真实子进程，
-        # 不能把线程里上一轮的残留值再记一遍。
-        if _runner is None:
-            try:
-                from agent_stack.runtime import admission as ADM
-                from agent_stack.runtime import liveness as _LIVE
-                # 线程本地量：并发会话不会互相串味；结束/超时/被杀都算样本。
-                read = getattr(_LIVE, "last_rss_mb", None)
-                mb = read() if callable(read) else getattr(
-                    _LIVE, "last_session_rss_mb", 0.0)
-                if mb > 0:
-                    ADM.observe(role, mb)
-            except Exception:  # noqa: swallow（采样失败 = 少一条样本）
-                pass
-        try:
-            llm.release(hold_key)
-        except Exception:  # noqa: swallow（不释放也会被租约到期回收）
-            pass
-
+        _cleanup_session(role, llm, lease.hold_key, stop_hb)
 
 def _is_injected() -> bool:
     return _runner is not None

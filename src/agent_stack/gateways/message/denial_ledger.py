@@ -58,7 +58,7 @@ import os
 import time
 from pathlib import Path
 
-from agent_stack.gateways.external import ledger_rotation as ROT
+import agent_stack.gateways.external.ledger_rotation as ROT
 from agent_stack.gateways.message.flows import (
     DENY_CATEGORIES, deny_category, parse_address, subject_kind)
 from agent_stack.ports.obslog import redact

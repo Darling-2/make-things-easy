@@ -6645,39 +6645,53 @@ def _flag_value_error(flag: str, value: str) -> str | None:
     return None
 
 
-def _trend_main(args: list[str]) -> int:
-    """--trend [--archive-dir <dir>] [--trend-limit <N>] [--json]
-    [--trend-alert] [--trend-alert-worsened <N>]
-    [--trend-alert-error-streak <N>]
-    [--trend-export csv|jsonl [--trend-export-stdout |
-    --trend-export-file <path> |
-    --trend-export-dir <dir> [--trend-export-keep <N>]]]。
+def _trend_usage_error(message: str) -> int:
+    print(f"swarm doctor trend: {message}\n{_MAIN_USAGE}", file=sys.stderr)
+    return 2
 
-    只读已有存档，不生成新 snapshot、不存档、不轮转。退出码：
-    0 趋势可读且最新 level 非 error，1 无可用存档/含坏存档
-    跳过/最新 level=error，2 用法错。告警闸 opt-in
-    （--trend-alert 或任一阈值参数开启，第五十八批）：开启后
-    趋势告警触发（连续 worsened/新 error code 持续达阈值）
-    亦退出 1——只加严不放松既有口径。--trend-export
-    csv|jsonl（第五十九批）把趋势摘要行打到 stdout，与
-    --json 同用用法错退出 2；告警闸注走 stderr 不污染
-    导出流，退出码口径不变。--trend-export-file <path>
-    （第六十一批）改原子落文件（0600、不覆盖、fsync），
-    须配 --trend-export 明示格式不按后缀猜；落盘失败
-    退出 1 且不回退打 stdout，趋势退出码口径不变（坏
-    存档/最新 error/告警闸触发时文件照常落、退出仍 1）。
-    --trend-export-dir <dir>（第六十二批）改周期轮转落
-    目录：带时间戳+序号命名、保留最近 keep 份（默认 20，
-    --trend-export-keep/env 可调），目录 opt-in 才创建；
-    env AGENT_STACK_DOCTOR_EXPORT_DIR 同样作轮转目录
-    （配 --trend-export 才触发，显式 --trend-export-file
-    压过 env 走单份）；flag 目录与单文件同用是用法错。
-    --trend-export-stdout（第六十三批）显式把目的地钉回
-    stdout 压过 env 轮转目录（不建目录、不落文件、不
-    咨询 env keep，stderr 明说）；须配 --trend-export
-    明示格式，与 --trend-export-file/--trend-export-dir/
-    --trend-export-keep/--json 同用用法错退出 2。
-    """
+
+def _trend_parse_value_flag(arg: str, value: str, opts: dict):
+    if arg == "--trend-export":
+        if value not in TREND_EXPORT_FORMATS:
+            return _trend_usage_error(
+                "--trend-export 须为 " + "/".join(TREND_EXPORT_FORMATS)
+                + f"（{value!r}）")
+        opts["export"] = value
+    elif arg == "--trend-export-file":
+        if not value.strip():
+            return _trend_usage_error("--trend-export-file 不能是空路径")
+        opts["export_file"] = value
+    elif arg == "--archive-dir":
+        if not value.strip():
+            return _trend_usage_error("--archive-dir 不能是空路径")
+        opts["archive_dir"] = value
+    elif arg == "--trend-export-dir":
+        if not value.strip():
+            return _trend_usage_error("--trend-export-dir 不能是空路径")
+        opts["export_dir"] = value
+        opts["export_dir_flag"] = True
+    elif arg == "--trend-export-keep":
+        keep, err = _keep_value(value, "--trend-export-keep",
+                                "至少保留最新一份导出")
+        if err is not None:
+            return _trend_usage_error(err)
+        opts["export_keep"] = keep
+    else:
+        limit, err = _history_keep(value, arg)
+        if err is not None:
+            return _trend_usage_error(err)
+        if arg == "--trend-limit":
+            opts["limit"] = limit
+        elif arg == "--trend-alert-worsened":
+            opts["alert_worsened"] = limit
+            opts["alert_gate"] = True
+        else:
+            opts["alert_error_streak"] = limit
+            opts["alert_gate"] = True
+    return None
+
+
+def _trend_parse_args(args: list[str]):
     opts = {"json": False, "archive_dir": None, "limit": None,
             "alert_gate": False, "alert_worsened": None,
             "alert_error_streak": None, "export": None,
@@ -6685,6 +6699,11 @@ def _trend_main(args: list[str]) -> int:
             "export_dir_flag": False, "export_keep": None,
             "export_stdout": False}
     seen_value_flags: set[str] = set()
+    value_flags = ("--archive-dir", "--trend-limit",
+                   "--trend-alert-worsened",
+                   "--trend-alert-error-streak",
+                   "--trend-export", "--trend-export-file",
+                   "--trend-export-dir", "--trend-export-keep")
     i = 0
     while i < len(args):
         arg = args[i]
@@ -6697,177 +6716,89 @@ def _trend_main(args: list[str]) -> int:
         elif arg == "--trend-export-stdout":
             opts["export_stdout"] = True
         elif arg in _SELF_ONLY_FLAGS:
-            print(f"swarm doctor trend: {arg} 是自检模式参数，"
-                  f"不能与 --trend 同用\n{_MAIN_USAGE}",
-                  file=sys.stderr)
-            return 2
-        elif arg in ("--archive-dir", "--trend-limit",
-                     "--trend-alert-worsened",
-                     "--trend-alert-error-streak",
-                     "--trend-export", "--trend-export-file",
-                     "--trend-export-dir",
-                     "--trend-export-keep"):
+            return None, _trend_usage_error(
+                f"{arg} 是自检模式参数，不能与 --trend 同用")
+        elif arg in value_flags:
             if arg in seen_value_flags:
-                print(f"swarm doctor trend: {arg} 重复给出"
-                      f"（带值参数只给一次，不静默取最后一个）\n"
-                      f"{_MAIN_USAGE}", file=sys.stderr)
-                return 2
+                return None, _trend_usage_error(
+                    f"{arg} 重复给出（带值参数只给一次，不静默取最后一个）")
             seen_value_flags.add(arg)
             if i + 1 >= len(args):
-                print(f"swarm doctor trend: {arg} 缺参数值\n"
-                      f"{_MAIN_USAGE}", file=sys.stderr)
-                return 2
+                return None, _trend_usage_error(f"{arg} 缺参数值")
             value = args[i + 1]
             value_err = _flag_value_error(arg, value)
             if value_err is not None:
-                print(f"swarm doctor trend: {value_err}\n"
-                      f"{_MAIN_USAGE}", file=sys.stderr)
-                return 2
+                return None, _trend_usage_error(value_err)
             i += 1
-            if arg == "--trend-export":
-                if value not in TREND_EXPORT_FORMATS:
-                    print("swarm doctor trend: --trend-export "
-                          f"须为 {'/'.join(TREND_EXPORT_FORMATS)}"
-                          f"（{value!r}）\n{_MAIN_USAGE}",
-                          file=sys.stderr)
-                    return 2
-                opts["export"] = value
-            elif arg == "--trend-export-file":
-                if not value.strip():
-                    print("swarm doctor trend: "
-                          "--trend-export-file 不能是空路径\n"
-                          f"{_MAIN_USAGE}", file=sys.stderr)
-                    return 2
-                opts["export_file"] = value
-            elif arg == "--archive-dir":
-                if not value.strip():
-                    print("swarm doctor trend: --archive-dir "
-                          f"不能是空路径\n{_MAIN_USAGE}",
-                          file=sys.stderr)
-                    return 2
-                opts["archive_dir"] = value
-            elif arg == "--trend-export-dir":
-                if not value.strip():
-                    print("swarm doctor trend: "
-                          "--trend-export-dir 不能是空路径\n"
-                          f"{_MAIN_USAGE}", file=sys.stderr)
-                    return 2
-                opts["export_dir"] = value
-                opts["export_dir_flag"] = True
-            elif arg == "--trend-export-keep":
-                keep, err = _keep_value(
-                    value, "--trend-export-keep",
-                    "至少保留最新一份导出")
-                if err is not None:
-                    print(f"swarm doctor trend: {err}\n"
-                          f"{_MAIN_USAGE}", file=sys.stderr)
-                    return 2
-                opts["export_keep"] = keep
-            else:
-                limit, err = _history_keep(value, arg)
-                if err is not None:
-                    print(f"swarm doctor trend: {err}\n"
-                          f"{_MAIN_USAGE}", file=sys.stderr)
-                    return 2
-                if arg == "--trend-limit":
-                    opts["limit"] = limit
-                elif arg == "--trend-alert-worsened":
-                    opts["alert_worsened"] = limit
-                    opts["alert_gate"] = True
-                else:
-                    opts["alert_error_streak"] = limit
-                    opts["alert_gate"] = True
+            rc = _trend_parse_value_flag(arg, value, opts)
+            if rc is not None:
+                return None, rc
         else:
-            print(f"swarm doctor trend: 未知参数 {arg}\n"
-                  f"{_MAIN_USAGE}", file=sys.stderr)
-            return 2
+            return None, _trend_usage_error(f"未知参数 {arg}")
         i += 1
-    if opts["json"] and opts["export"]:
-        print("swarm doctor trend: --json 与 --trend-export "
-              f"不能同用（两种 stdout 形态）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_stdout"] and not opts["export"]:
-        print("swarm doctor trend: --trend-export-stdout 须配 "
-              "--trend-export csv|jsonl 明示格式"
-              f"（不猜格式）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_stdout"] and opts["export_file"]:
-        print("swarm doctor trend: --trend-export-stdout 与 "
-              "--trend-export-file 不能同用（stdout 与单份"
-              f"落文件二选一）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_stdout"] and opts["export_dir_flag"]:
-        print("swarm doctor trend: --trend-export-stdout 与 "
-              "--trend-export-dir 不能同用（stdout 与轮转"
-              f"落目录二选一）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_stdout"] and opts["export_keep"] is not None:
-        print("swarm doctor trend: --trend-export-stdout 与 "
-              "--trend-export-keep 不能同用（keep 只对轮转"
-              f"落目录有意义）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_file"] and not opts["export"]:
-        print("swarm doctor trend: --trend-export-file 须配 "
-              "--trend-export csv|jsonl 明示格式"
-              f"（不按文件后缀猜）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_dir_flag"] and not opts["export"]:
-        print("swarm doctor trend: --trend-export-dir 须配 "
-              "--trend-export csv|jsonl 明示格式"
-              f"（不按目录猜）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_dir_flag"] and opts["export_file"]:
-        print("swarm doctor trend: --trend-export-dir 与 "
-              "--trend-export-file 不能同用（轮转落目录与"
-              f"单份落文件二选一）\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    if opts["export_keep"] is not None and (
-            not opts["export"] or opts["export_file"]):
-        print("swarm doctor trend: --trend-export-keep 须配 "
-              "--trend-export 与轮转目录"
-              f"（--trend-export-dir 或 env {EXPORT_DIR_ENV}）"
-              f"\n{_MAIN_USAGE}", file=sys.stderr)
-        return 2
+    return opts, None
+
+
+def _trend_validate_stdout(opts: dict):
+    checks = [
+        (opts["json"] and opts["export"],
+         "--json 与 --trend-export 不能同用（两种 stdout 形态）"),
+        (opts["export_stdout"] and not opts["export"],
+         "--trend-export-stdout 须配 --trend-export csv|jsonl 明示格式（不猜格式）"),
+        (opts["export_stdout"] and opts["export_file"],
+         "--trend-export-stdout 与 --trend-export-file 不能同用（stdout 与单份落文件二选一）"),
+        (opts["export_stdout"] and opts["export_dir_flag"],
+         "--trend-export-stdout 与 --trend-export-dir 不能同用（stdout 与轮转落目录二选一）"),
+        (opts["export_stdout"] and opts["export_keep"] is not None,
+         "--trend-export-stdout 与 --trend-export-keep 不能同用（keep 只对轮转落目录有意义）"),
+    ]
+    for bad, message in checks:
+        if bad:
+            return _trend_usage_error(message)
+    return None
+
+
+def _trend_validate_file_dir(opts: dict):
+    checks = [
+        (opts["export_file"] and not opts["export"],
+         "--trend-export-file 须配 --trend-export csv|jsonl 明示格式（不按文件后缀猜）"),
+        (opts["export_dir_flag"] and not opts["export"],
+         "--trend-export-dir 须配 --trend-export csv|jsonl 明示格式（不按目录猜）"),
+        (opts["export_dir_flag"] and opts["export_file"],
+         "--trend-export-dir 与 --trend-export-file 不能同用（轮转落目录与单份落文件二选一）"),
+        (opts["export_keep"] is not None
+         and (not opts["export"] or opts["export_file"]),
+         "--trend-export-keep 须配 --trend-export 与轮转目录"
+         f"（--trend-export-dir 或 env {EXPORT_DIR_ENV}）"),
+    ]
+    for bad, message in checks:
+        if bad:
+            return _trend_usage_error(message)
+    return None
+
+
+def _trend_resolve_options(opts: dict):
     env_export_suppressed = False
     if not opts["export_dir"] and not opts["export_file"]:
-        # env 导出目录是部署级 opt-in：配了 --trend-export
-        # 才触发轮转（不配格式时 --trend/--json 照常只读，
-        # env 不劫持）；显式单文件与显式 stdout 都压过 env
-        # （单文件上面已排除；stdout 第六十三批，不建目录、
-        # 不落文件、env keep 不咨询，stderr 明说）。
-        env_export_dir = os.environ.get(
-            EXPORT_DIR_ENV, "").strip()
+        env_export_dir = os.environ.get(EXPORT_DIR_ENV, "").strip()
         if env_export_dir and opts["export_stdout"]:
             env_export_suppressed = True
         elif env_export_dir:
             opts["export_dir"] = env_export_dir
     if opts["export_keep"] is not None and not opts["export_dir"]:
-        print("swarm doctor trend: --trend-export-keep 需要"
-              "轮转目录：给 --trend-export-dir 或设 env "
-              f"{EXPORT_DIR_ENV}\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
+        return False, env_export_suppressed, _trend_usage_error(
+            "--trend-export-keep 需要轮转目录：给 --trend-export-dir 或设 env "
+            f"{EXPORT_DIR_ENV}")
     rotating = bool(opts["export"] and opts["export_dir"]
                     and not opts["export_file"]
                     and not opts["export_stdout"])
     if rotating and opts["export_keep"] is None:
         env_keep = os.environ.get(EXPORT_KEEP_ENV, "").strip()
         if env_keep:
-            keep, err = _keep_value(
-                env_keep, EXPORT_KEEP_ENV,
-                "至少保留最新一份导出")
+            keep, err = _keep_value(env_keep, EXPORT_KEEP_ENV,
+                                    "至少保留最新一份导出")
             if err is not None:
-                print(f"swarm doctor trend: {err}\n"
-                      f"{_MAIN_USAGE}", file=sys.stderr)
-                return 2
+                return False, env_export_suppressed, _trend_usage_error(err)
             opts["export_keep"] = keep
         else:
             opts["export_keep"] = EXPORT_KEEP_DEFAULT
@@ -6876,34 +6807,17 @@ def _trend_main(args: list[str]) -> int:
         if env_dir:
             opts["archive_dir"] = env_dir
     if not opts["archive_dir"]:
-        print("swarm doctor trend: 需要存档目录：给 "
-              f"--archive-dir 或设 env {HISTORY_DIR_ENV}\n"
-              f"{_MAIN_USAGE}", file=sys.stderr)
-        return 2
-    trend = history_trend(
-        opts["archive_dir"],
-        opts["limit"] if opts["limit"] is not None
-        else TREND_DEFAULT_LIMIT,
-        alert_worsened_steps=opts["alert_worsened"]
-        if opts["alert_worsened"] is not None
-        else TREND_ALERT_DEFAULT_WORSENED_STEPS,
-        alert_error_streak=opts["alert_error_streak"]
-        if opts["alert_error_streak"] is not None
-        else TREND_ALERT_DEFAULT_ERROR_STREAK)
-    alert_triggered = bool(trend["alerts"]["triggered"])
-    gate_note = ("  趋势告警闸 "
-                 + ("已开启：" + ("触发，退出 1" if alert_triggered
-                                   else "未触发")
-                    if opts["alert_gate"] else
-                    "未开启（告警只报告不影响退出码；"
-                    "--trend-alert 开启）"))
+        return False, env_export_suppressed, _trend_usage_error(
+            f"需要存档目录：给 --archive-dir 或设 env {HISTORY_DIR_ENV}")
+    return rotating, env_export_suppressed, None
+
+
+def _trend_emit(trend: dict, opts: dict, rotating: bool, gate_note: str,
+                alert_triggered: bool, env_export_suppressed: bool) -> bool:
     export_failed = False
     if rotating:
-        # 周期轮转落目录：stdout 不打导出，确认/失败与闸注
-        # 都走 stderr；失败不回退 stdout（同单份口径）。
         outcome = rotate_trend_export(
-            trend, opts["export"], opts["export_dir"],
-            opts["export_keep"])
+            trend, opts["export"], opts["export_dir"], opts["export_keep"])
         if outcome["written"]:
             print(f"  趋势导出已轮转落文件 {outcome['name']}"
                   f"（{outcome['format']}，{outcome['rows']} 行，"
@@ -6917,8 +6831,6 @@ def _trend_main(args: list[str]) -> int:
         export_failed = bool(outcome["errors"])
         print(gate_note, file=sys.stderr)
     elif opts["export"] and opts["export_file"]:
-        # 原子落文件：stdout 不打导出，确认/失败与闸注都走
-        # stderr；失败不回退 stdout（导出不进日志流）。
         outcome = write_trend_export_file(
             trend, opts["export"], opts["export_file"])
         if outcome["written"]:
@@ -6931,9 +6843,7 @@ def _trend_main(args: list[str]) -> int:
         export_failed = bool(outcome["errors"])
         print(gate_note, file=sys.stderr)
     elif opts["export"]:
-        # 导出流只放摘要行；闸注走 stderr 不污染 CSV/JSONL。
-        sys.stdout.write(
-            render_trend_export(trend, opts["export"]))
+        sys.stdout.write(render_trend_export(trend, opts["export"]))
         if env_export_suppressed:
             print("  显式 --trend-export-stdout 压过 env "
                   f"{EXPORT_DIR_ENV} 轮转目录：本次只打 "
@@ -6953,6 +6863,46 @@ def _trend_main(args: list[str]) -> int:
     else:
         print(render_trend_text(trend))
         print(gate_note)
+    return export_failed
+
+
+def _trend_main(args: list[str]) -> int:
+    """--trend [--archive-dir <dir>] [--trend-limit <N>] [--json]
+    [--trend-alert] ...（只读已有存档，不生成新 snapshot、不存档、
+    不轮转；退出码 0 正常，1 无可用/坏存档/最新 error/告警触发/
+    导出失败，2 用法错）。"""
+    opts, rc = _trend_parse_args(args)
+    if rc is not None:
+        return rc
+    rc = _trend_validate_stdout(opts)
+    if rc is not None:
+        return rc
+    rc = _trend_validate_file_dir(opts)
+    if rc is not None:
+        return rc
+    rotating, env_export_suppressed, rc = _trend_resolve_options(opts)
+    if rc is not None:
+        return rc
+    trend = history_trend(
+        opts["archive_dir"],
+        opts["limit"] if opts["limit"] is not None
+        else TREND_DEFAULT_LIMIT,
+        alert_worsened_steps=opts["alert_worsened"]
+        if opts["alert_worsened"] is not None
+        else TREND_ALERT_DEFAULT_WORSENED_STEPS,
+        alert_error_streak=opts["alert_error_streak"]
+        if opts["alert_error_streak"] is not None
+        else TREND_ALERT_DEFAULT_ERROR_STREAK)
+    alert_triggered = bool(trend["alerts"]["triggered"])
+    gate_note = ("  趋势告警闸 "
+                 + ("已开启：" + ("触发，退出 1" if alert_triggered
+                                   else "未触发")
+                    if opts["alert_gate"] else
+                    "未开启（告警只报告不影响退出码；"
+                    "--trend-alert 开启）"))
+    export_failed = _trend_emit(
+        trend, opts, rotating, gate_note, alert_triggered,
+        env_export_suppressed)
     if trend["errors"] or trend["skipped"] \
             or not trend["included"] \
             or trend["level"]["latest"] == "error" \

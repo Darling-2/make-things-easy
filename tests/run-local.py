@@ -105,6 +105,20 @@ PORTABLE_TESTS = {
 
 #: 辅助模块，不是测试。
 HELPER = {"run-local.py", "_fixtures.py"}
+
+#: 关键单元测试显式登记。tests/unit/*.py 仍由目录扫描自动发现；这里的
+#: 列表用于审计/缺失预检，避免新增评测收口测试后只靠 glob 隐式生效。
+EXPLICIT_UNIT_TEST_FILES = (
+    "tests/unit/test_prompt_eval.py",
+    "tests/unit/test_pilot_package.py",
+    "tests/unit/test_benchmark_contracts.py",
+    "tests/unit/test_trajectory_annotation.py",
+)
+
+
+def missing_explicit_unit_tests(root: Path = ROOT) -> list[str]:
+    return [rel for rel in EXPLICIT_UNIT_TEST_FILES
+            if not (root / rel).is_file()]
 #: **会打真模型/花真额度**的文件：默认不跑。不跑是一个决定，所以要写下
 #: 理由，理由要在汇总里打印出来——"悄悄不在范围内"和"忘了跑"长得一模一样。
 PAID = {
@@ -249,6 +263,10 @@ def _run_one(f: Path, env: dict, on_linux: bool) -> tuple[str, object, float]:
 
 def main(argv: list[str]) -> int:
     pattern, jobs = _parse_args(argv)
+    missing = missing_explicit_unit_tests()
+    if missing:
+        print("缺少显式登记的单元测试：" + ", ".join(missing))
+        return 1
     config_before = _snapshot_config()
     # **默认全跑，例外要登记。** 扫 tests/ 与 tests/unit/ 下全部 .py，减掉
     # 辅助模块与登记过的付费冒烟：新增测试不需要改这里就会被跑。

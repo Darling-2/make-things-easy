@@ -70,6 +70,41 @@ class PreflightTests(unittest.TestCase):
                                     out=str(Path(td) / "r.jsonl"))
         self.assertFalse(pf["ok"])
 
+    def test_external_private_holdout_passes_pilot_preflight(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            holdout = Path(td) / "holdout.json"
+            holdout.write_text(json.dumps(
+                {"commands": ["python3 -c 'assert True'"],
+                 "canary": "secret-canary"}), encoding="utf-8")
+            tasks = _tasks(1)
+            tasks[0].pop("hidden_acceptance")
+            tasks[0]["private_holdout_file"] = str(holdout)
+            pf = EP.pilot_preflight(
+                tasks, ["Q1", "S1"], 1, budget_tokens=300000,
+                executor="fake", out=str(Path(td) / "r.jsonl"),
+                repo_root=root)
+        self.assertTrue(pf["ok"], pf["errors"])
+
+    def test_holdout_inside_repo_rejected_by_pilot_preflight(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            holdout = root / "hidden.json"
+            holdout.write_text(json.dumps(
+                {"commands": ["true"]}), encoding="utf-8")
+            tasks = _tasks(1)
+            tasks[0].pop("hidden_acceptance")
+            tasks[0]["holdout_file"] = "hidden.json"
+            pf = EP.pilot_preflight(
+                tasks, ["Q1", "S1"], 1, budget_tokens=300000,
+                executor="fake", out=str(Path(td) / "r.jsonl"),
+                repo_root=root)
+        self.assertFalse(pf["ok"])
+        self.assertTrue(any("私有 holdout 不可用" in e for e in pf["errors"]),
+                        pf["errors"])
+
     def test_live_without_supply_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

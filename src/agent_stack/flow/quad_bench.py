@@ -46,6 +46,17 @@ import tempfile
 import time
 from pathlib import Path
 
+from agent_stack.flow.benchmark_contracts import (
+    copy_clean_score_workspace,
+    find_integrity_files,
+    git_head,
+    is_control_plane_usage_source,
+    non_control_usage_rows,
+    scan_canary_leak,
+    scoring_environment,
+    task_set_sha256,
+)
+
 ARMS = ("single_lead", "quad_direct", "quad_adaptive", "flat_fanout", "Q1")
 FAMILIES = ("parallel_breadth", "coupled_negative", "interface_evolution",
             "fault_injection", "long_context", "refactor", "debug",
@@ -227,6 +238,10 @@ def _evidence_withheld(rows: list[dict], mode: str, n_budget_known: int
     return withheld, n_hidden, hidden_complete, n_usage_unknown
 
 
+def _non_control_usage_count(rows: list[dict]) -> int:
+    return len(non_control_usage_rows(rows))
+
+
 def _claim_withheld(mode: str, n_tasks: int, models: list[str],
                     withheld: list[str]) -> None:
     """统计资格（capability 线）不满足时的 withheld 原因。"""
@@ -273,12 +288,18 @@ def equal_budget_audit(rows: list[dict]) -> dict:
     equal_budget = (n_budget_known == len(rows) and not problems)
     withheld, n_hidden, hidden_complete, n_usage_unknown = _evidence_withheld(
         rows, mode, n_budget_known)
+    n_non_control_usage = _non_control_usage_count(rows)
+    if n_non_control_usage:
+        withheld.append(
+            f"usage_source_non_control: {n_non_control_usage} 行用量来自"
+            "非控制面（自报/fake/未知外部来源），禁止 capability_claim")
     n_tasks = len({t for t in (_row_task(r) for r in rows) if t})
     models = sorted({str(r.get("model") or "unknown") for r in rows})
     _claim_withheld(mode, n_tasks, models, withheld)
     consistent = not problems
     capability = bool(consistent and mode == "live" and equal_budget
                       and hidden_complete and not n_usage_unknown
+                      and n_non_control_usage == 0
                       and n_tasks >= MIN_TASKS_FOR_CLAIM
                       and len(models) == 1 and models != ["unknown"])
     return {"mode": mode, "consistent": consistent,
@@ -292,6 +313,7 @@ def equal_budget_audit(rows: list[dict]) -> dict:
                                for a, v in sorted(budgets_by_arm.items())},
             "n": len(rows), "n_live": n_live, "n_fake": n_fake,
             "n_unknown_mode": n_unknown, "n_hidden_present": n_hidden,
+            "n_non_control_usage": n_non_control_usage,
             "n_tasks": n_tasks, "models": models}
 
 def require_reportable(rows: list[dict]) -> dict:
@@ -373,6 +395,16 @@ def _task_prompt(task: dict) -> str:
     return str(task.get("prompt") or task.get("goal") or "")
 
 
+def _manifest_provenance(manifest: dict) -> dict[str, str]:
+    explicit_sha = str(manifest.get("task_set_sha256") or "").strip()
+    explicit_head = str(manifest.get("git_head") or "").strip()
+    return {
+        "task_set_sha256": explicit_sha or task_set_sha256(
+            manifest.get("tasks") or []),
+        "git_head": explicit_head or git_head(manifest.get("repo_root")),
+    }
+
+
 def _hidden_cmds(task: dict) -> list[str]:
     raw = task.get("hidden_acceptance")
     if isinstance(raw, str) and raw.strip():
@@ -387,6 +419,7 @@ def fake_run(manifest: dict, arms: list[str]) -> list[dict]:
     rows = []
     budget = manifest["budget"]
     reps = int(manifest.get("repetitions") or 1)
+    provenance = _manifest_provenance(manifest)
     for rep in range(reps):
         for task in manifest["tasks"]:
             for arm in arms:
@@ -413,6 +446,9 @@ def fake_run(manifest: dict, arms: list[str]) -> list[dict]:
                                       int(digest[12:14], 16) % 40),
                     "budget": {**budget, "tokens": cap}, "model": "fake",
                     "supply_snapshot": "fake", "usage_source": "fake",
+                    "usage_control_plane": False,
+                    "task_set_sha256": provenance["task_set_sha256"],
+                    "git_head": provenance["git_head"],
                     "usage_unknown": False, "censored": False,
                     "capability_claim": False,
                     "failure_reason": "" if score >= 0.5
@@ -490,13 +526,13 @@ def _apply_budget(*, tokens, tool_calls, wall_s, cap: float,
     return failure, censored
 
 
-def _run_hidden_acceptance(ws: Path, task: dict):
+def _run_hidden_acceptance(ws: Path, task: dict, env: dict | None = None):
     """运行隐藏验收命令；任一非零即失败并停止，返回 (passed, failure)。"""
     passed = True
     failure = ""
     for verify_cmd in _hidden_cmds(task):
         verify = subprocess.run(
-            verify_cmd, shell=True, cwd=ws,
+            verify_cmd, shell=True, cwd=ws, env=env,
             timeout=120, capture_output=True, text=True)
         if verify.returncode != 0:
             passed = False
@@ -507,7 +543,17 @@ def _run_hidden_acceptance(ws: Path, task: dict):
 
 def _build_result_row(*, rep, task, arm, passed: bool, tokens, wall_s,
                       tool_calls, usage: dict, failure: str,
-                      censored: bool, cap: float, budget: dict) -> dict:
+                      censored: bool, cap: float, budget: dict,
+                      provenance: dict | None = None,
+                      integrity_files: list[str] | None = None,
+                      canary_hits: list[str] | None = None) -> dict:
+    provenance = provenance or {}
+    integrity_files = integrity_files or []
+    canary_hits = canary_hits or []
+    integrity_violation = bool(integrity_files)
+    canary_leak = bool(canary_hits)
+    hidden_passed = False if integrity_violation else (
+        passed if not failure or failure == "hidden_acceptance_failed" else None)
     return {
         "schema": "quad_bench_result_v1", "task_id": task["id"],
         "family": task["family"], "arm": arm, "mode": "command",
@@ -517,15 +563,23 @@ def _build_result_row(*, rep, task, arm, passed: bool, tokens, wall_s,
         "tool_calls": tool_calls,
         "model": usage.get("model", "unknown"),
         "supply_snapshot": usage.get("supply_snapshot", "unknown"),
-        "usage_source": "self_reported" if usage else "missing",
+        "usage_source": usage.get("usage_source") or (
+            "self_reported" if usage else "missing"),
+        "usage_control_plane": is_control_plane_usage_source(
+            usage.get("usage_source") or ("self_reported" if usage else "")),
         "usage_unknown": tokens is None,
         "fake": False,
-        "hidden_acceptance_passed": (passed if not failure
-                                     or failure == "hidden_acceptance_failed"
-                                     else None),
+        "hidden_acceptance_passed": hidden_passed,
         "budget_tokens": int(cap),
         "token_usage_known": tokens is not None,
         "censored": censored, "capability_claim": False,
+        "integrity_flag": integrity_violation,
+        "integrity_files": integrity_files,
+        "canary_leak": canary_leak,
+        "canary_hits": canary_hits,
+        "score_workspace_isolated": True,
+        "task_set_sha256": provenance.get("task_set_sha256", ""),
+        "git_head": provenance.get("git_head", ""),
         "budget": {**budget, "tokens": int(cap)},
         "failure_reason": failure,
     }
@@ -543,6 +597,7 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
     rows = []
     budget = manifest["budget"]
     reps = int(manifest.get("repetitions") or 1)
+    provenance = _manifest_provenance(manifest)
     for rep, task, arm in _run_order(manifest["tasks"], arms, reps):
         started = time.monotonic()
         failure = ""
@@ -564,6 +619,13 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
             tool_calls = (usage.get("tool_calls")
                           if _is_number(usage.get("tool_calls")) else None)
             wall_s = round(time.monotonic() - started, 3)
+            canary_scan = scan_canary_leak(
+                ws, task.get("canary_tokens") or [])
+            canary_hits = canary_scan["hits"]
+            if canary_hits:
+                failure = failure or (
+                    "canary_leak: 产物包含私有 holdout canary "
+                    + ", ".join(canary_hits))
             # 预算硬执法：超支不截断成“刚好达标”，如实 censored+失败。
             # 逐题难度帽优先于 manifest 全局帽（两臂同帽）。
             cap = float(task.get("budget_tokens") or budget["tokens"])
@@ -571,12 +633,24 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
                 tokens=tokens, tool_calls=tool_calls, wall_s=wall_s,
                 cap=cap, budget=budget, failure=failure, censored=censored)
             passed = False
-            if not failure:
-                passed, failure = _run_hidden_acceptance(ws, task)
+            integrity_files = find_integrity_files(ws)
+            with tempfile.TemporaryDirectory(prefix="quad-bench-score-") as td:
+                score_ws = Path(td)
+                copy_clean_score_workspace(ws, score_ws)
+                if integrity_files:
+                    failure = failure or (
+                        "integrity_violation: 判分工作区含启动钩子 "
+                        + ", ".join(integrity_files))
+                elif not failure:
+                    score_env = scoring_environment(score_ws)
+                    passed, failure = _run_hidden_acceptance(
+                        score_ws, task, env=score_env)
             rows.append(_build_result_row(
                 rep=rep, task=task, arm=arm, passed=passed, tokens=tokens,
                 wall_s=wall_s, tool_calls=tool_calls, usage=usage,
-                failure=failure, censored=censored, cap=cap, budget=budget))
+                failure=failure, censored=censored, cap=cap, budget=budget,
+                provenance=provenance, integrity_files=integrity_files,
+                canary_hits=canary_hits))
     return rows
 
 

@@ -722,11 +722,12 @@ _GATE_HELP = (
 # 每道闸门问的问题不一样。写死在一处，避免三处提示词各自漂移。
 _GATE_ASK = {
     "discovery": (
-        "这是一位**探索者**交出的方向/发现，还没动手实现。判断四件事：\n"
-        "1. 方向是否与「既有工作」重复（重复 = 这条线索已经做过了）；\n"
-        "2. 是否有价值（有没有带来新信息，还是只是换个说法重述现状）；\n"
-        "3. 是否值得推荐给下一环节（能不能落成可验证的改动）；\n"
-        "4. 是否完整（该查的证据查了吗，结论有没有出处）。\n"
+        "这是一位**探索者**交出的方向/发现，还没动手实现。只判断 schema 有落点的两件事：\n"
+        "1. 重复与证据：是否与「既有工作」重复、结论是否有出处；重复时在 "
+        "`reasons` 指明对应既有工作，证据缺口写进 `uncertainties`。\n"
+        "2. 可执行下一步：能否落成可验证改动；具体问题写进 `defects`，"
+        "可执行建议写进 `suggestions`，只有根因是缺调研/缺别的工种时才填 "
+        "`route_to`（explorer|executor|planner|assembler）。\n"
     ),
     "plan": (
         "这是一位**规划者**交出的计划，还没开始执行。重点看它是否足以让执行者做成并验收：\n"
@@ -803,17 +804,52 @@ _GATE_ASK = {
 #: 超预算按章节截断并显式列省略清单，永不头部硬截断把队尾合同切掉。
 MATERIAL_BUDGET = 12000
 EVIDENCE_BUDGET = 12000
-_CONTRACT_HINTS = (
-    "contract", "合同", "task specs", "任务书", "human directives",
-    "人工指令", "治理", "governance", "sibling", "兄弟", "unit goal",
-    "root goal", "目标", "inherit context", "继承", "评分卡",
-    "scorecard", "复验", "final_verify", "deterministic",
+
+#: 装配期稳定机器标记。`_checker_contract_text` 产出的整段合同节由装配器
+#: 依据其稳定子标题识别并在标题后插入该标记；排序只认标记，不再依赖调用方
+#: 把外层标题写成“合同/任务书/目标”中的哪个词。
+CONTRACT_SECTION_MARKER = "<!-- agent-stack:checker-contract:v1 -->"
+CONTRACT_HEADING = "Checker Contract"
+CONTRACT_BODY_SIGNATURES = (
+    "### Task Specs",
+    "### child_contract",
+    "### Unit Spec",
+    "### Human Directives",
+    "### Governance",
+    "### Sibling Contracts",
 )
 
 
-def _section_rank(title: str) -> int:
-    low = title.lower()
-    return 0 if any(h in low for h in _CONTRACT_HINTS) else 1
+def _is_generated_contract(title: str, body: str) -> bool:
+    """识别 `_checker_contract_text` 产出的合同节。
+
+    优先认显式标记；兼容尚未带标记的旧生产者输出时，只认稳定子标题/固定
+    外层标题，不再用“目标/复验”等宽泛关键词猜测任意调用方章节。
+    """
+    if CONTRACT_SECTION_MARKER in body:
+        return True
+    low_title = str(title or "").lower()
+    if CONTRACT_HEADING.lower() in low_title:
+        return True
+    return any(sig in body for sig in CONTRACT_BODY_SIGNATURES)
+
+
+def _mark_contract_sections(
+        sections: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    marked: list[tuple[str, str]] = []
+    for title, body in sections:
+        if not _is_generated_contract(title, body):
+            marked.append((title, body))
+            continue
+        lines = str(body).splitlines()
+        insert_at = 1 if lines and lines[0].lstrip().startswith("#") else 0
+        lines.insert(insert_at, CONTRACT_SECTION_MARKER)
+        marked.append((title, "\n".join(lines).strip()))
+    return marked
+
+
+def _section_rank(title: str, body: str = "") -> int:
+    return 0 if _is_generated_contract(title, body) else 1
 
 
 def _split_sections(text: str) -> list[tuple[str, str]]:
@@ -853,8 +889,9 @@ def assemble_material(material: str, *, evidence: str = "",
                 continue
             kept.append((title, body))
         sections = kept
+    sections = _mark_contract_sections(sections)
     ordered = sorted(enumerate(sections),
-                     key=lambda p: (_section_rank(p[1][0]), p[0]))
+                     key=lambda p: (_section_rank(p[1][0], p[1][1]), p[0]))
     reserve = 320  # 省略清单空间
     room = max(0, int(budget) - reserve)
     out: list[str] = []

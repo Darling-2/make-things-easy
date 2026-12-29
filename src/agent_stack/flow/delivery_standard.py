@@ -321,6 +321,43 @@ PARTIAL_SCHEMA = "partial_delivery_v1"
 PARTIAL_DISPOSITIONS = ("degraded", "pruned", "replaced_by")
 
 
+def _partial_replacement_valid(entry: dict, parent_id: str, uid: str,
+                               by_id: dict) -> bool:
+    repl_id = str(entry.get("replaced_by") or "")
+    repl = by_id.get(repl_id)
+    if repl is None or repl.phase != "COMPLETED":
+        return False
+    if repl.control_state == "retired" or str(repl.superseded_by or ""):
+        return False
+    if str(repl.parent_id or "") != parent_id:
+        return False
+    return repl_id != uid
+
+
+def _partial_entry(entry, parent_id: str, by_id: dict,
+                   rec_disp="") -> tuple[str, dict] | None:
+    if not isinstance(entry, dict):
+        return None
+    uid = str(entry.get("unit_id") or "")
+    disp = str(entry.get("disposition") or rec_disp or "").strip()
+    unmet = [str(x).strip() for x in
+             (entry.get("unmet_acceptance") or [])
+             if str(x).strip()]
+    if not uid or disp not in PARTIAL_DISPOSITIONS:
+        return None
+    failed = by_id.get(uid)
+    if failed is None or str(failed.parent_id or "") != parent_id:
+        return None
+    if disp in ("degraded", "pruned") and not unmet:
+        return None
+    if disp == "replaced_by" and not _partial_replacement_valid(
+            entry, parent_id, uid, by_id):
+        return None
+    return uid, {"disposition": disp, "unmet_acceptance": unmet,
+                 "replaced_by": str(entry.get("replaced_by") or ""),
+                 "parent_id": parent_id}
+
+
 def partial_dispositions(store, topic: str, units) -> dict:
     """收集各节点 partial_delivery.json 的结构化降级处置。
 
@@ -344,36 +381,54 @@ def partial_dispositions(store, topic: str, units) -> dict:
             continue
         parent_id = str(rec.get("parent_id") or path.parent.name)
         for entry in rec.get("failed") or []:
-            if not isinstance(entry, dict):
-                continue
-            uid = str(entry.get("unit_id") or "")
-            disp = str(entry.get("disposition")
-                       or rec.get("disposition") or "").strip()
-            unmet = [str(x).strip() for x in
-                     (entry.get("unmet_acceptance") or [])
-                     if str(x).strip()]
-            if not uid or disp not in PARTIAL_DISPOSITIONS:
-                continue
-            failed = by_id.get(uid)
-            if (failed is None
-                    or str(failed.parent_id or "") != parent_id):
-                continue
-            if disp in ("degraded", "pruned") and not unmet:
-                continue
-            if disp == "replaced_by":
-                repl_id = str(entry.get("replaced_by") or "")
-                repl = by_id.get(repl_id)
-                if (repl is None or repl.phase != "COMPLETED"
-                        or repl.control_state == "retired"
-                        or str(repl.superseded_by or "")
-                        or str(repl.parent_id or "") != parent_id
-                        or repl_id == uid):
-                    continue
-            out[uid] = {"disposition": disp, "unmet_acceptance": unmet,
-                        "replaced_by": str(entry.get("replaced_by") or ""),
-                        "parent_id": parent_id}
+            parsed = _partial_entry(entry, parent_id, by_id,
+                                    rec.get("disposition"))
+            if parsed is not None:
+                uid, row = parsed
+                out[uid] = row
     return out
 
+
+def _tree_ancestors(unit, by_id: dict):
+    cur = by_id.get(str(unit.parent_id or ""))
+    seen: set[str] = set()
+    while cur is not None and cur.unit_id not in seen:
+        seen.add(cur.unit_id)
+        yield cur
+        cur = by_id.get(str(cur.parent_id or ""))
+
+
+def _tree_retired_branch(unit, by_id: dict, dispositions: dict) -> bool:
+    for anc in _tree_ancestors(unit, by_id):
+        if (anc.control_state == "retired"
+                or str(anc.superseded_by or "")
+                or anc.unit_id in dispositions):
+            return True
+    return False
+
+
+def _tree_active_units(units, by_id: dict, dispositions: dict) -> list:
+    active = []
+    for u in units:
+        if u.control_state == "retired" or str(u.superseded_by or ""):
+            continue
+        if _tree_retired_branch(u, by_id, dispositions):
+            continue  # 退役分支 / 已处置失败分支的遗留后代不在交付树里
+        active.append(u)
+    return active
+
+
+def _tree_unfinished(active, root_id: str, by_id: dict,
+                     dispositions: dict, root) -> list[str]:
+    unfinished = [f"{cid}(缺失)" for cid in (root.children_ids or [])
+                  if cid not in by_id]
+    for u in active:
+        if u.unit_id == root_id or u.phase == "COMPLETED":
+            continue
+        if u.phase == "FAILED" and u.unit_id in dispositions:
+            continue
+        unfinished.append(f"{u.unit_id}({u.phase})")
+    return list(dict.fromkeys(unfinished))
 
 
 def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str, bool]:
@@ -397,40 +452,16 @@ def _tree_check(store, topic: str, root_id: str) -> tuple[bool, str, bool]:
     if root.control_state == "retired" or str(root.superseded_by or ""):
         return False, "根 Unit 已退役/被替代，不属于有效交付树", False
     dispositions = partial_dispositions(store, topic, units)
-
-    def _ancestors(unit):
-        cur = by_id.get(str(unit.parent_id or ""))
-        seen: set[str] = set()
-        while cur is not None and cur.unit_id not in seen:
-            seen.add(cur.unit_id)
-            yield cur
-            cur = by_id.get(str(cur.parent_id or ""))
-
-    active = []
-    for u in units:
-        if u.control_state == "retired" or str(u.superseded_by or ""):
-            continue
-        if any((anc.control_state == "retired"
-                or str(anc.superseded_by or "")
-                or anc.unit_id in dispositions) for anc in _ancestors(u)):
-            continue  # 退役分支 / 已处置失败分支的遗留后代不在交付树里
-        active.append(u)
+    active = _tree_active_units(units, by_id, dispositions)
     failed = [u.unit_id for u in active if u.phase == "FAILED"]
     uncovered = [x for x in failed if x not in dispositions]
     if uncovered:
         return False, ("存在未处置失败 Unit（须结构化降级记录 "
                        "degraded/pruned/replaced_by + 未满足验收清单）："
                        + "、".join(uncovered[:4])), False
-    unfinished = [f"{cid}(缺失)" for cid in (root.children_ids or [])
-                  if cid not in by_id]
-    for u in active:
-        if u.unit_id == root_id or u.phase == "COMPLETED":
-            continue
-        if u.phase == "FAILED" and u.unit_id in dispositions:
-            continue
-        unfinished.append(f"{u.unit_id}({u.phase})")
+    unfinished = _tree_unfinished(
+        active, root_id, by_id, dispositions, root)
     if unfinished:
-        unfinished = list(dict.fromkeys(unfinished))
         return False, ("存在未完成/缺失 Unit 且无结构化处置（全树检查）："
                        + "、".join(unfinished[:6])), False
     if failed:
@@ -544,6 +575,88 @@ def limitations_from_report(report: str) -> list[str]:
     return out[:8]
 
 
+def _result_files(manifest: dict) -> list[dict]:
+    files = []
+    for row in (manifest.get("files") or [])[:200]:
+        if not isinstance(row, dict):
+            continue
+        files.append({
+            "path": str(row.get("path") or ""),
+            "bytes": row.get("bytes"),
+            "sha256": str(row.get("sha256") or ""),
+            "source": str(row.get("source") or ""),
+        })
+    return files
+
+
+def _result_usage(store, topic: str, root_id: str) -> dict:
+    # 用量披露：CLI 模式下 token 多为控制面估算值（上游未回报真实 usage），
+    # 结果卡必须明示 estimated，不能让人把估算当真实账单。
+    try:
+        from agent_stack.store.quad import QuadStore
+        root_unit = QuadStore(store, topic).load(root_id)
+        raw_usage = dict(root_unit.usage or {})
+        if not raw_usage:
+            return {}
+        est = int(raw_usage.get("estimated_tokens") or 0)
+        return {
+            "calls": int(raw_usage.get("calls") or 0),
+            "tokens_in": int(raw_usage.get("tokens_in") or 0),
+            "tokens_out": int(raw_usage.get("tokens_out") or 0),
+            "estimated_tokens": est,
+            "estimated": bool(est > 0),
+            "active_s": round(float(raw_usage.get("active_s") or 0), 1),
+            "note": ("token 用量含估算（上游 CLI 未回报真实 usage，"
+                     "估算值不代表真实账单）" if est > 0 else ""),
+        }
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到 usage 就不展示，不编造）
+        return {}
+
+
+def _result_report(store, topic: str, root_id: str) -> str:
+    report_path = (store.dir(topic) / "nodes" / root_id
+                   / "phase3_aggregated" / "report.md")
+    try:
+        return report_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        try:
+            return (store.dir(topic) / "report.md").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+
+def _result_next_steps(t, delivery_dir: str, topic: str) -> list[str]:
+    if t.phase == "closed":
+        return [
+            f"打开交付包：{delivery_dir}/README.md 与 RESULT.md",
+            "按 manifest.json 校验文件 sha256（命令见 README.md）",
+        ]
+    if t.phase in ("failed", "quarantined"):
+        return [
+            f"查看失败原因与升级记录：agent-stack topic status {topic}",
+            f"查看任务书与评分卡：agent-stack brief {topic}",
+        ]
+    return [
+        f"查看进度：agent-stack topic status {topic}",
+        f"完成后查看结果：agent-stack result {topic}",
+    ]
+
+
+def _result_delivery(manifest: dict, delivery_dir: str,
+                     files: list[dict]) -> dict:
+    return {
+        "ready": bool(manifest),
+        "dir": delivery_dir,
+        "files": len(files),
+        "bytes": sum(int(f.get("bytes") or 0) for f in files
+                     if isinstance(f.get("bytes"), int)),
+        "completeness": manifest.get("completeness") or {},
+        "report": str((manifest.get("report") or {}).get("path") or ""),
+        "collected_at": str(manifest.get("collected_at") or ""),
+    }
+
+
 def result_card(store, topic: str) -> dict:
     """统一结果卡（CLI / 控制台 / RESULT.md 共用，只读）。"""
     from agent_stack.flow import delivery_manifest as DM
@@ -555,66 +668,11 @@ def result_card(store, topic: str) -> dict:
     brief = TB.load_brief(store, topic)
     scorecard = load_scorecard(store, topic) or evaluate(store, topic)
     manifest = DM.load_manifest(topic) or {}
-    files = []
-    for row in (manifest.get("files") or [])[:200]:
-        if not isinstance(row, dict):
-            continue
-        files.append({
-            "path": str(row.get("path") or ""),
-            "bytes": row.get("bytes"),
-            "sha256": str(row.get("sha256") or ""),
-            "source": str(row.get("source") or ""),
-        })
+    files = _result_files(manifest)
     root_id = str(t.root_topic_id or t.unit_id or "")
-    # 用量披露：CLI 模式下 token 多为控制面估算值（上游未回报真实 usage），
-    # 结果卡必须明示 estimated，不能让人把估算当真实账单。
-    usage: dict = {}
-    try:
-        from agent_stack.store.quad import QuadStore
-        root_unit = QuadStore(store, topic).load(root_id)
-        raw_usage = dict(root_unit.usage or {})
-        if raw_usage:
-            est = int(raw_usage.get("estimated_tokens") or 0)
-            usage = {
-                "calls": int(raw_usage.get("calls") or 0),
-                "tokens_in": int(raw_usage.get("tokens_in") or 0),
-                "tokens_out": int(raw_usage.get("tokens_out") or 0),
-                "estimated_tokens": est,
-                "estimated": bool(est > 0),
-                "active_s": round(float(raw_usage.get("active_s") or 0), 1),
-                "note": ("token 用量含估算（上游 CLI 未回报真实 usage，"
-                         "估算值不代表真实账单）" if est > 0 else ""),
-            }
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不到 usage 就不展示，不编造）
-        usage = {}
-    report_path = (store.dir(topic) / "nodes" / root_id
-                   / "phase3_aggregated" / "report.md")
-    report = ""
-    try:
-        report = report_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        try:
-            report = (store.dir(topic) / "report.md").read_text(
-                encoding="utf-8", errors="replace")
-        except OSError:
-            report = ""
+    usage = _result_usage(store, topic, root_id)
+    report = _result_report(store, topic, root_id)
     delivery_dir = str(DM.delivery_dir(topic))
-    ready = bool(manifest)
-    if t.phase == "closed":
-        next_steps = [
-            f"打开交付包：{delivery_dir}/README.md 与 RESULT.md",
-            "按 manifest.json 校验文件 sha256（命令见 README.md）",
-        ]
-    elif t.phase in ("failed", "quarantined"):
-        next_steps = [
-            f"查看失败原因与升级记录：agent-stack topic status {topic}",
-            f"查看任务书与评分卡：agent-stack brief {topic}",
-        ]
-    else:
-        next_steps = [
-            f"查看进度：agent-stack topic status {topic}",
-            f"完成后查看结果：agent-stack result {topic}",
-        ]
     return {
         "schema": RESULT_SCHEMA,
         "ok": True,
@@ -625,21 +683,12 @@ def result_card(store, topic: str) -> dict:
         "closed_reason": str(t.closed_reason or ""),
         "brief": brief_summary(brief) if brief else {},
         "scorecard": scorecard,
-        "delivery": {
-            "ready": ready,
-            "dir": delivery_dir,
-            "files": len(files),
-            "bytes": sum(int(f.get("bytes") or 0) for f in files
-                         if isinstance(f.get("bytes"), int)),
-            "completeness": manifest.get("completeness") or {},
-            "report": str((manifest.get("report") or {}).get("path") or ""),
-            "collected_at": str(manifest.get("collected_at") or ""),
-        },
+        "delivery": _result_delivery(manifest, delivery_dir, files),
         "files": files,
         "verification": manifest.get("verify") or {},
         "usage": usage,
         "limitations": limitations_from_report(report),
-        "next_steps": next_steps,
+        "next_steps": _result_next_steps(t, delivery_dir, topic),
         "generated_at": _now(),
     }
 

@@ -304,20 +304,9 @@ def _maybe_wrap_history_driver(driver, log: Callable[[str], None]):
         return driver
 
 
-def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
-                    timeout: int, difficulty: str, session, store,
-                    model: str, log: Callable[[str], None], fresh: bool,
-                    fresh_note: str, resume_id: str, topic_k: str, skey: str,
-                    sandbox: bool, toolsets: str,
-                    shell_meta: dict | None = None) -> SessionResult:
-    """走壳里的外部 agent（HTTP / 信箱 / 默认 agent + API）。
-
-    隔离、模型与用量由对方负责；`shell_meta` 记录这一轮由哪个壳、哪种
-    后端执行，写进转录供排查。
-    """
-    from agent_stack.agents.drivers.base import RunRequest
-
-    started = time.time()
+def _driver_context(driver, shell_meta: dict | None, *, model: str,
+                    role: str, log: Callable[[str], None],
+                    sandbox: bool) -> tuple[dict, str, str]:
     shell_meta = dict(shell_meta or {})
     shell_name = str(shell_meta.get("shell") or "")
     backend = str(shell_meta.get("backend") or driver.name)
@@ -327,30 +316,51 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     if sandbox:
         log(f"  ! {role} 走壳内外部 agent {label}："
             f"隔离由对方运行时提供，本机不再套 bwrap")
+    return shell_meta, label, model
 
+
+def _driver_incarnation(st, session, topic_k: str, skey: str, fresh: bool,
+                        log: Callable[[str], None]) -> str:
+    if not (session and topic_k):
+        return ""
+    try:
+        return st.incarnation(topic_k, skey, fresh=bool(fresh))
+    except Exception as exc:  # noqa: swallow（化身句柄是连续性增强，失败退回旧行为）
+        log(f"  ! 化身句柄记录不可用（{type(exc).__name__}），本轮按无本地句柄处理")
+        return ""
+
+
+def _driver_prepare(driver, *, role: str, prompt: str, cwd: Path,
+                    timeout: int, difficulty: str, session, store,
+                    fresh: bool, resume_id: str, topic_k: str, skey: str,
+                    toolsets: str, model: str,
+                    log: Callable[[str], None]):
+    from agent_stack.agents.drivers.base import RunRequest
     # 本地化身句柄：无状态外部驱动（如 OpenAI/Anthropic API）不返回服务端
     # session_id，用化身句柄让同一任 agent 跨轮稳定（`local-...`），交接时
     # 换成新句柄。远端只收它自己认的原生 resume id，不塞 `local-` 句柄。
     st = store or SessionStore(topics_root())
-    inc = ""
-    if session and topic_k:
-        try:
-            inc = st.incarnation(topic_k, skey, fresh=bool(fresh))
-        except Exception as exc:  # noqa: swallow（化身句柄是连续性增强，失败退回旧行为）
-            log(f"  ! 化身句柄记录不可用（{type(exc).__name__}），本轮按无本地句柄处理")
-            inc = ""
+    inc = _driver_incarnation(st, session, topic_k, skey, fresh, log)
     native_resume = "" if is_local_handle(resume_id) else str(resume_id or "")
     history_key = f"inc:{topic_k}:{skey}:{inc}" if inc else ""
     req = RunRequest(role=role, prompt=prompt, cwd=cwd, timeout=timeout,
-                     model=model, resume=native_resume, topic=topic_k, key=skey,
-                     difficulty=difficulty, toolsets=toolsets or "",
-                     history_key=history_key)
+                     model=model, resume=native_resume,
+                     topic=topic_k, key=skey, difficulty=difficulty,
+                     toolsets=toolsets or "", history_key=history_key)
     modes = _guardrail_modes(log)
     input_hits = _input_prescreen(prompt, log) if "input" in modes else []
     run_driver = _maybe_wrap_history_driver(driver, log)
+    return inc, req, run_driver, modes, input_hits
+
+
+def _driver_run(run_driver, driver, req, *, role: str, prompt: str,
+                topic_k: str, skey: str, model: str, cwd: Path,
+                started: float, store, shell_meta: dict,
+                log: Callable[[str], None]):
     try:
         res = run_driver.run(req)
         _report_supply_outcome(shell_meta, res.rc == 0, str(res.error or ""))
+        return res
     except Exception as exc:  # noqa: BLE001
         elapsed = round(time.time() - started, 1)
         error = f"驱动 {driver.name} 执行失败：{type(exc).__name__}: {exc}"
@@ -363,35 +373,131 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                           "driver_error": type(exc).__name__}, log=log)
         return SessionResult(rc=1, error=error, elapsed=elapsed)
 
-    elapsed = float(res.elapsed or round(time.time() - started, 1))
+
+def _driver_record_session(store, topic_k: str, skey: str, sid: str,
+                           res_model: str, model: str, *, fresh: bool,
+                           fresh_note: str, resume_id: str,
+                           log: Callable[[str], None]) -> None:
+    try:
+        (store or SessionStore(topics_root())).record(
+            topic_k, skey, sid, res_model or model,
+            ((fresh_note or "handoff") if fresh
+             else ("resumed" if resume_id else "new")))
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ! 会话槽记录失败（{type(exc).__name__}: {exc}）")
+
+
+def _driver_guard_conversation(conversation, guard_hits: list[str]):
+    if not guard_hits:
+        return conversation
+    from agent_stack.ports.obslog import redact
+    return [
+        {**item, "content": redact(str(item.get("content") or ""))}
+        if isinstance(item, dict) else item
+        for item in (conversation or [])]
+
+
+def _driver_record_meter(sid: str, topic_k: str, res_meta: dict,
+                         conversation, output_tokens: int, store) -> None:
+    try:
+        from agent_stack.agents import context as CTX
+        ctx_tok, comp_delta, comp_known = CTX.api_meter_observation(
+            res_meta, conversation)
+        CTX.record_turn_meter(
+            session_id=sid, topic=topic_k,
+            meter_root=(getattr(store, "root", None) or topics_root()),
+            context_tokens=ctx_tok, compressions_delta=comp_delta,
+            comp_known=comp_known, output_tokens=int(output_tokens or 0))
+    except Exception:  # noqa: swallow（计量旁路失败不阻断会话结果）
+        pass
+
+
+def _driver_usage_sink(role: str, cwd: Path, res, model: str) -> None:
+    if USAGE_SINK is None:
+        return
+    try:
+        USAGE_SINK(role=role, cwd=str(cwd), tin=int(res.input_tokens),
+                   tout=int(res.output_tokens), model=str(res.model or model))
+    except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路）
+        pass
+
+
+def _driver_guard(res, role: str, modes: set[str],
+                  log: Callable[[str], None]):
     # output 护栏在落转录/回调用方**之前**判：tripwire 时本轮判失败，
     # 输出与对话先脱敏再往下走，密钥原文不进转录、不回上层。
     rc, out, error, guard_hits = _apply_output_guardrail(
         res.rc, res.out, res.error, role=role, modes=modes, log=log)
-    conversation = res.conversation
-    if guard_hits:
-        from agent_stack.ports.obslog import redact
-        conversation = [
-            {**item, "content": redact(str(item.get("content") or ""))}
-            if isinstance(item, dict) else item
-            for item in (conversation or [])]
-    sid = str(res.session_id or "") or inc
-    if sid and session:
-        try:
-            (store or SessionStore(topics_root())).record(
-                topic_k, skey, sid, res.model or model,
-                ((fresh_note or "handoff") if fresh
-                 else ("resumed" if resume_id else "new")))
-        except Exception as exc:  # noqa: BLE001
-            log(f"  ! 会话槽记录失败（{type(exc).__name__}: {exc}）")
+    conversation = _driver_guard_conversation(res.conversation, guard_hits)
+    return rc, out, error, guard_hits, conversation
+
+
+def _driver_sid(res, inc: str) -> str:
+    return str(res.session_id or "") or inc
+
+
+def _driver_note(res, fresh: bool, guard_hits: list[str]) -> str:
     note = "stopped" if res.stopped else ("handoff" if fresh else "")
     if guard_hits:
         note = (note + ";" if note else "") + "guardrail-tripwire"
+    return note
+
+
+def _driver_guard_meta(guard_hits: list[str],
+                       input_hits: list[str]) -> dict:
     guard_meta = {}
     if guard_hits:
         guard_meta["guardrail_tripped"] = guard_hits
     if input_hits:
         guard_meta["input_prescreen"] = input_hits
+    return guard_meta
+
+
+def _driver_result(res, *, model: str, sid: str,
+                   resumed: bool, rc: int, out: str, error: str,
+                   elapsed: float) -> SessionResult:
+    return SessionResult(rc=rc, out=out, model=res.model or model,
+                         session_id=sid, resumed=resumed,
+                         input_tokens=res.input_tokens,
+                         output_tokens=res.output_tokens, elapsed=elapsed,
+                         error=error, stopped=res.stopped)
+
+
+def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
+                    timeout: int, difficulty: str, session, store,
+                    model: str, log: Callable[[str], None], fresh: bool,
+                    fresh_note: str, resume_id: str, topic_k: str, skey: str,
+                    sandbox: bool, toolsets: str,
+                    shell_meta: dict | None = None) -> SessionResult:
+    """走壳里的外部 agent（HTTP / 信箱 / 默认 agent + API）。
+
+    隔离、模型与用量由对方负责；`shell_meta` 记录这一轮由哪个壳、哪种
+    后端执行，写进转录供排查。
+    """
+    started = time.time()
+    shell_meta, label, model = _driver_context(
+        driver, shell_meta, model=model, role=role, log=log, sandbox=sandbox)
+    inc, req, run_driver, modes, input_hits = _driver_prepare(
+        driver, role=role, prompt=prompt, cwd=cwd, timeout=timeout,
+        difficulty=difficulty, session=session, store=store, fresh=fresh,
+        resume_id=resume_id, topic_k=topic_k, skey=skey,
+        toolsets=toolsets, model=model, log=log)
+    res = _driver_run(run_driver, driver, req, role=role, prompt=prompt,
+                      topic_k=topic_k, skey=skey, model=model, cwd=cwd,
+                      started=started, store=store, shell_meta=shell_meta,
+                      log=log)
+    if isinstance(res, SessionResult):
+        return res
+    elapsed = float(res.elapsed or round(time.time() - started, 1))
+    rc, out, error, guard_hits, conversation = _driver_guard(
+        res, role, modes, log)
+    sid = _driver_sid(res, inc)
+    if sid and session:
+        _driver_record_session(store, topic_k, skey, sid, res.model or model,
+                               model, fresh=fresh, fresh_note=fresh_note,
+                               resume_id=resume_id, log=log)
+    note = _driver_note(res, fresh, guard_hits)
+    guard_meta = _driver_guard_meta(guard_hits, input_hits)
     _transcribe(root=(getattr(store, "root", None) or topics_root()),
                 role=role, driver=driver.name, topic=topic_k, key=skey,
                 prompt=prompt, out=out, rc=rc,
@@ -404,31 +510,14 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
                       "sandbox": "external"},
                 log=log)
     if sid and topic_k:
-        try:
-            from agent_stack.agents import context as CTX
-            ctx_tok, comp_delta, comp_known = CTX.api_meter_observation(
-                res.meta, conversation)
-            CTX.record_turn_meter(
-                session_id=sid, topic=topic_k,
-                meter_root=(getattr(store, "root", None) or topics_root()),
-                context_tokens=ctx_tok, compressions_delta=comp_delta,
-                comp_known=comp_known, output_tokens=int(res.output_tokens or 0))
-        except Exception:  # noqa: swallow（计量旁路失败不阻断会话结果）
-            pass
-    if USAGE_SINK is not None:
-        try:
-            USAGE_SINK(role=role, cwd=str(cwd), tin=int(res.input_tokens),
-                       tout=int(res.output_tokens), model=str(res.model or model))
-        except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路）
-            pass
+        _driver_record_meter(sid, topic_k, res.meta, conversation,
+                             int(res.output_tokens or 0), store)
+    _driver_usage_sink(role, cwd, res, model)
     log(f"  ← {role}（{label}）结束 rc={rc}"
         f"（{elapsed}s，输出 {len(out or '')} 字）")
-    return SessionResult(rc=rc, out=out, model=res.model or model,
-                         session_id=sid,
-                         resumed=bool(resume_id and sid and sid == resume_id),
-                         input_tokens=res.input_tokens,
-                         output_tokens=res.output_tokens, elapsed=elapsed,
-                         error=error, stopped=res.stopped)
+    resumed = bool(resume_id and sid and sid == resume_id)
+    return _driver_result(res, model=model, sid=sid, resumed=resumed,
+                          rc=rc, out=out, error=error, elapsed=elapsed)
 
 
 # ── 会话存储 / 用量计量 ─────────────────────────────────────
@@ -596,6 +685,183 @@ ROLE_KIND: dict = {"planner": "plan", "executor": "code",
                    "manager": "ops", "handoff": "ops"}
 
 
+def _is_external_agent(role: str, agent: str) -> bool:
+    # 壳里若是外部 agent / 默认 API agent，不经过本机模型层；壳里若是
+    # CLI（含默认 Hermes），仍需模型层。配置坏时交给 _run_inner 报真因。
+    try:
+        from agent_stack.agents import shell as SHELL
+        decision = SHELL.resolve(role, agent=agent)
+        manifest = (decision.meta or {}).get("manifest") or {}
+        # 非 Hermes 本机 CLI 自带模型供给：不经过本机模型层租约，
+        # 与外部驱动同口径（隔离仍由本机沙箱负责，见 _run_inner）。
+        return decision.external or bool(
+            manifest.get("argv_template") and not manifest.get("native"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _run_inner fail-closed 报出，这里只决定要不要模型层）
+        return True
+
+
+def _supply_pool_ready(role: str, supply_key: str) -> bool | SessionResult:
+    """多路并发供应：无副作用准入预检；池满/饱和时返回暂缓结论。"""
+    try:
+        from agent_stack.agents import supply_pool as _SP
+        if not _SP.enabled():
+            return False
+        pre = _SP.pick(role=role, session=supply_key)
+        if pre.supply is None and pre.reason in (
+                "saturated", "paced", "device_busy"):
+            from agent_stack.runtime import capacity as CAP
+            wait_note = f"，等 {pre.wait_s:g}s" if pre.wait_s > 0 else ""
+            return SessionResult(
+                rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                error=(f"供应池暂缓（{pre.reason}{wait_note}）："
+                       "不超发并发/节奏"))
+        return True
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到池配置=退回旧路径）
+        return False
+
+
+def _acquire_global_slot(
+        log_fn: Callable[[str], None] | None,
+        ) -> tuple[SessionResult | None, tuple[Any, bool]]:
+    from agent_stack.runtime import capacity as CAP
+    managed = False
+    try:
+        held = CAP.acquire_session_slot()
+        managed = True
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（槽位管理器坏了不挡会话）
+        log = log_fn or _log
+        log(f"  ! 会话槽管理器不可用，按无限制继续：{type(exc).__name__}: {exc}")
+        held = True      # 降级为"不受槽位管理"，不要误判成停止
+    if not held:
+        if not SHUTDOWN.requested() and CAP.api_pressure()[0] == "saturated":
+            return SessionResult(rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                                 error="API 饱和：暂缓新会话"), (held, managed)
+        return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
+                             error="停止中：未取得会话槽"), (held, managed)
+    return None, (held, managed)
+
+
+def _release_global_slot(held, managed: bool) -> None:
+    if not managed:
+        return
+    from agent_stack.runtime import capacity as CAP
+    try:
+        # 带 token 释放：只删本会话的跨进程租约，重复/错 token
+        # 不会扣掉别的进程的槽（租约 TTL 是最终兜底）。
+        CAP.release_session_slot(held)
+    except Exception:  # noqa: BLE001  # noqa: swallow（释放失败最多少一个槽）
+        pass
+
+
+def _supply_remaining(timeout: int, started: float) -> int:
+    if not timeout or timeout <= 0:
+        return 0
+    return max(1, int(timeout - (time.time() - started)))
+
+
+def _pool_reserve(role: str, supply_key: str, tried: list[str], _SP):
+    alloc = _SP.reserve(role=role, session=supply_key, exclude=set(tried))
+    chosen = str(alloc.supply.name) if alloc.supply is not None else ""
+    if not chosen:
+        if not tried and alloc.reason in (
+                "saturated", "paced", "device_busy"):
+            from agent_stack.runtime import capacity as CAP
+            return "", SessionResult(
+                rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
+                error=f"供应池暂缓（{alloc.reason}）：不超发并发/节奏")
+        return "", None
+    return chosen, None
+
+
+def _pool_execute(role: str, prompt: str, cwd: Path | str, *,
+                  left: int, difficulty: str, session, store,
+                  inst: str, model: str, toolsets: str | None, fresh: bool,
+                  fresh_note: str, log_fn, sandbox: bool, chosen: str,
+                  role_prompt: bool, extra_read_only: tuple[Path, ...],
+                  _SP):
+    try:
+        res = _run_inner(
+            role, prompt, cwd, timeout=left, difficulty=difficulty,
+            session=session, store=store, inst=inst, model=model,
+            toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
+            log_fn=log_fn, sandbox=sandbox, agent=chosen,
+            role_prompt=role_prompt, extra_read_only=extra_read_only)
+    finally:
+        _SP.release(chosen)
+    ev = None
+    if not res.ok and not res.stopped and not res.deferred:
+        ev = _failure_mod().classify(
+            f"{res.error or ''}\n{(res.out or '')[:800]}")
+    _SP.report(chosen, res.ok,
+               kind=(ev.kind if ev is not None else ""),
+               retry_after_s=(ev.retry_after_s if ev is not None else 0.0))
+    return res, ev
+
+
+def _pool_should_stop(res: SessionResult, ev, tried: list[str], _SP) -> bool:
+    if res.stopped or res.deferred:
+        return True
+    if ev is None or ev.kind not in _failure_mod().SUPPLY_KINDS:
+        return True
+    return (len(tried) >= 3
+            or len(tried) >= max(1, len(_SP.build_pool().supplies)))
+
+
+def _run_supply_pool(role: str, prompt: str, cwd: Path | str, *,
+                     timeout: int, difficulty: str, session, store,
+                     inst: str, model: str, toolsets: str | None, fresh: bool,
+                     fresh_note: str, log_fn, sandbox: bool, agent: str,
+                     role_prompt: bool, extra_read_only: tuple[Path, ...],
+                     supply_key: str, log: Callable[[str], None],
+                     ) -> SessionResult:
+    # 多路并发供应：当轮失败（429/忙/静默/硬失败/垃圾回答）时**不把失败
+    # 交回上层等下一轮**，而是在剩余预算内立刻改派给池中另一路，最多 3 路；
+    # 原路已由供应池软降权，稍后自动回轮转。启动前用 reserve() 原子占一个
+    # 供应商在途位（受自适应并发/供应商节奏/设备容量约束），结束即释放；
+    # 池满则暂缓（deferred）交回调度，不超发。未点名 agent + 开启池才生效。
+    from dataclasses import replace as _dc_replace
+    from agent_stack.agents import supply_pool as _SP
+    started = time.time()
+    tried: list[str] = []
+    res: SessionResult | None = None
+    for _attempt in range(3):
+        if tried and timeout and timeout > 0 \
+                and _supply_remaining(timeout, started) < 30:
+            break
+        chosen, deferred = _pool_reserve(role, supply_key, tried, _SP)
+        if deferred is not None:
+            return deferred
+        if not chosen:
+            break
+        tried.append(chosen)
+        left = timeout if len(tried) == 1 else _supply_remaining(
+            timeout, started)
+        res, ev = _pool_execute(
+            role, prompt, cwd, left=left, difficulty=difficulty,
+            session=session, store=store, inst=inst, model=model,
+            toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
+            log_fn=log_fn, sandbox=sandbox, chosen=chosen,
+            role_prompt=role_prompt, extra_read_only=extra_read_only,
+            _SP=_SP)
+        res = _dc_replace(res, supply=chosen, supply_tried=tuple(tried))
+        if res.ok:
+            if supply_key:
+                _SP.pin(role, supply_key, chosen)
+            break
+        if _pool_should_stop(res, ev, tried, _SP):
+            break
+        log(f"  ↻ 供应 {chosen} 本轮失败（{ev.kind}），剩余预算内改派下一路"
+            f"（已试 {len(tried)} 路）")
+    if res is not None:
+        return res
+    return _run_inner(
+        role, prompt, cwd, timeout=timeout, difficulty=difficulty,
+        session=session, store=store, inst=inst, model=model,
+        toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
+        log_fn=log_fn, sandbox=sandbox, agent=agent,
+        role_prompt=role_prompt, extra_read_only=extra_read_only)
+
+
 def run(role: str, prompt: str, cwd: Path | str, *,
         timeout: int = 0,
         difficulty: str = "normal",
@@ -619,65 +885,25 @@ def run(role: str, prompt: str, cwd: Path | str, *,
     内存低于 300MB 或 CPU≥90% 且有会话在跑时，新会话等待而不是失败；
     API 已观测饱和时立即暂缓，不占模型租约、不起进程。
     """
-    from agent_stack.runtime import capacity as CAP
-    # 壳里若是外部 agent / 默认 API agent，不经过本机模型层；壳里若是
-    # CLI（含默认 Hermes），仍需模型层。配置坏时交给 _run_inner 报真因。
-    external = False
-    try:
-        from agent_stack.agents import shell as SHELL
-        _decision = SHELL.resolve(role, agent=agent)
-        _manifest = (_decision.meta or {}).get("manifest") or {}
-        # 非 Hermes 本机 CLI 自带模型供给：不经过本机模型层租约，
-        # 与外部驱动同口径（隔离仍由本机沙箱负责，见 _run_inner）。
-        external = _decision.external or bool(
-            _manifest.get("argv_template") and not _manifest.get("native"))
-    except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _run_inner fail-closed 报出，这里只决定要不要模型层）
-        external = True
+    external = _is_external_agent(role, agent)
     if _llm is None and not external:
         try:
             _get_llm()
         except Exception as exc:  # noqa: BLE001（模型层没装好=会话失败）
             return SessionResult(rc=1, error=f"模型层不可用：{exc}")
-    # 多路并发供应：先做一次无副作用的准入预检（供应商并发/节奏/设备），
-    # 池已满就立刻暂缓，不占会话槽、不等待、更不额外开一路 agent。
-    pool_on = False
     supply_key = f"{session[0]}:{session[1]}" if session else ""
+    pool_on = False
     if not agent:
-        try:
-            from agent_stack.agents import supply_pool as _SP
-            pool_on = _SP.enabled()
-            if pool_on:
-                _pre = _SP.pick(role=role, session=supply_key)
-                if _pre.supply is None and _pre.reason in (
-                        "saturated", "paced", "device_busy"):
-                    wait_note = (f"，等 {_pre.wait_s:g}s"
-                                 if _pre.wait_s > 0 else "")
-                    return SessionResult(
-                        rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                        error=(f"供应池暂缓（{_pre.reason}{wait_note}）："
-                               "不超发并发/节奏"))
-        except Exception:  # noqa: BLE001  # noqa: swallow（读不到池配置=退回旧路径）
-            pool_on = False
-    managed = False
+        ready = _supply_pool_ready(role, supply_key)
+        if isinstance(ready, SessionResult):
+            return ready
+        pool_on = ready
+    blocked, slot = _acquire_global_slot(log_fn)
+    if blocked is not None:
+        return blocked
+    held, managed = slot
+    log = log_fn or _log
     try:
-        held = CAP.acquire_session_slot()
-        managed = True
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（槽位管理器坏了不挡会话）
-        log = log_fn or _log
-        log(f"  ! 会话槽管理器不可用，按无限制继续：{type(exc).__name__}: {exc}")
-        held = True      # 降级为"不受槽位管理"，不要误判成停止
-    if not held:
-        if not SHUTDOWN.requested() and CAP.api_pressure()[0] == "saturated":
-            return SessionResult(rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                                 error="API 饱和：暂缓新会话")
-        return SessionResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
-                             error="停止中：未取得会话槽")
-    try:
-        # 多路并发供应：当轮失败（429/忙/静默/硬失败/垃圾回答）时**不把失败
-        # 交回上层等下一轮**，而是在剩余预算内立刻改派给池中另一路，最多 3 路；
-        # 原路已由供应池软降权，稍后自动回轮转。启动前用 reserve() 原子占一个
-        # 供应商在途位（受自适应并发/供应商节奏/设备容量约束），结束即释放；
-        # 池满则暂缓（deferred）交回调度，不超发。未点名 agent + 开启池才生效。
         if not pool_on:
             return _run_inner(
                 role, prompt, cwd, timeout=timeout, difficulty=difficulty,
@@ -685,77 +911,15 @@ def run(role: str, prompt: str, cwd: Path | str, *,
                 toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
                 log_fn=log_fn, sandbox=sandbox, agent=agent,
                 role_prompt=role_prompt, extra_read_only=extra_read_only)
-
-        from dataclasses import replace as _dc_replace
-        from agent_stack.agents import supply_pool as _SP
-        started = time.time()
-        tried: list[str] = []
-        log = log_fn or _log
-        res: SessionResult | None = None
-
-        def _remaining() -> int:
-            if not timeout or timeout <= 0:
-                return 0
-            return max(1, int(timeout - (time.time() - started)))
-
-        for _attempt in range(3):
-            if tried and timeout and timeout > 0 and _remaining() < 30:
-                break
-            alloc = _SP.reserve(role=role, session=supply_key,
-                                exclude=set(tried))
-            chosen = str(alloc.supply.name) if alloc.supply is not None else ""
-            if not chosen:
-                if not tried and alloc.reason in (
-                        "saturated", "paced", "device_busy"):
-                    return SessionResult(
-                        rc=CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                        error=f"供应池暂缓（{alloc.reason}）：不超发并发/节奏")
-                break
-            tried.append(chosen)
-            left = timeout if len(tried) == 1 else _remaining()
-            try:
-                res = _run_inner(
-                    role, prompt, cwd, timeout=left, difficulty=difficulty,
-                    session=session, store=store, inst=inst, model=model,
-                    toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
-                    log_fn=log_fn, sandbox=sandbox, agent=chosen,
-                    role_prompt=role_prompt, extra_read_only=extra_read_only)
-            finally:
-                _SP.release(chosen)
-            ev = None
-            if not res.ok and not res.stopped and not res.deferred:
-                ev = _failure_mod().classify(
-                    f"{res.error or ''}\n{(res.out or '')[:800]}")
-            _SP.report(chosen, res.ok,
-                       kind=(ev.kind if ev is not None else ""),
-                       retry_after_s=(ev.retry_after_s if ev is not None else 0.0))
-            res = _dc_replace(res, supply=chosen, supply_tried=tuple(tried))
-            if res.ok:
-                if supply_key:
-                    _SP.pin(role, supply_key, chosen)
-                break
-            if res.stopped or res.deferred:
-                break
-            if ev is None or ev.kind not in _failure_mod().SUPPLY_KINDS:
-                break
-            if len(tried) >= 3 or len(tried) >= max(1, len(_SP.build_pool().supplies)):
-                break
-            log(f"  ↻ 供应 {chosen} 本轮失败（{ev.kind}），剩余预算内改派下一路"
-                f"（已试 {len(tried)} 路）")
-        return res if res is not None else _run_inner(
+        return _run_supply_pool(
             role, prompt, cwd, timeout=timeout, difficulty=difficulty,
             session=session, store=store, inst=inst, model=model,
             toolsets=toolsets, fresh=fresh, fresh_note=fresh_note,
             log_fn=log_fn, sandbox=sandbox, agent=agent,
-            role_prompt=role_prompt, extra_read_only=extra_read_only)
+            role_prompt=role_prompt, extra_read_only=extra_read_only,
+            supply_key=supply_key, log=log)
     finally:
-        if managed:
-            try:
-                # 带 token 释放：只删本会话的跨进程租约，重复/错 token
-                # 不会扣掉别的进程的槽（租约 TTL 是最终兜底）。
-                CAP.release_session_slot(held)
-            except Exception:  # noqa: BLE001  # noqa: swallow（释放失败最多少一个槽）
-                pass
+        _release_global_slot(held, managed)
 
 
 @dataclass
@@ -1365,15 +1529,9 @@ def _cleanup_session(role: str, llm, hold_key: str,
         pass
 
 
-def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
-                    attempt: _AttemptLoop, log: Callable[[str], None]) -> SessionResult:
-    """会话收口：会话 id、记账、用量、输出护栏、转录与返回。"""
-    role = prep.role
-    model = attempt.model
-    resumed = attempt.resumed
-    rc, out = attempt.rc, attempt.out
-    killed_by_us = attempt.killed_by_us
-    sandbox_note = prep.sandbox_note
+def _final_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str,
+                      log: Callable[[str], None],
+                      ) -> tuple[str, SessionResult | None]:
     envelope = prep.envelope
     sid = ""
     if prep.manifest_local and envelope.meta.get("session_id"):
@@ -1384,7 +1542,8 @@ def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
             if prep.manifest_local:
                 break
             sid = (attempt.resume_id
-                   if prep.sandbox and resumed and session_exists(attempt.resume_id)
+                   if prep.sandbox and attempt.resumed
+                   and session_exists(attempt.resume_id)
                    else latest_session_id(attempt.t_start, str(prep.cwd)))
             if sid or time.monotonic() >= deadline:
                 break
@@ -1393,30 +1552,37 @@ def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
             from agent_stack.core import execution as _exec
             sid = _exec.session_id_from_output(
                 out, str(prep.manifest.get("session_id_regex") or ""))
-        if not sid and prep.manifest_local and resumed:
+        if not sid and prep.manifest_local and attempt.resumed:
             sid = attempt.resume_id
         if prep.sandbox and not sid and not prep.manifest_local:
             detail = (out or "").strip()[-300:]
             error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
                      + (f"：{detail}" if detail else ""))
             _, error, _guard_error, _hits = _apply_output_guardrail(
-                1, error, "", role=role,
+                1, error, "", role=prep.role,
                 modes=prep.guard_modes, log=log)
             if _hits:
                 error = f"{error}；{_guard_error}"
             log(f"  ! {error}")
-            return SessionResult(rc=1, out=error, model=model,
-                                 resumed=resumed,
-                                 elapsed=round(time.time() - prep.t_start, 1),
-                                 error=error)
-        if sid and prep.session:
-            _rec_model = ((str(envelope.meta.get("model") or "") or model)
-                          if prep.manifest_local else model)
-            (prep.store or SessionStore(topics_root())).record(
-                prep.topic_k, prep.skey, sid, _rec_model,
-                ((prep.fresh_note or "handoff") if prep.fresh
-                 else ("resumed" if resumed else "new")))
+            return "", SessionResult(
+                rc=1, out=error, model=attempt.model, resumed=attempt.resumed,
+                elapsed=round(time.time() - prep.t_start, 1), error=error)
+    return sid, None
 
+
+def _final_record_session(prep: _InnerPrep, attempt: _AttemptLoop,
+                          envelope: _CliEnvelope, model: str, sid: str,
+                          resumed: bool) -> None:
+    _rec_model = ((str(envelope.meta.get("model") or "") or model)
+                  if prep.manifest_local else model)
+    (prep.store or SessionStore(topics_root())).record(
+        prep.topic_k, prep.skey, sid, _rec_model,
+        ((prep.fresh_note or "handoff") if prep.fresh
+         else ("resumed" if resumed else "new")))
+
+
+def _final_usage(prep: _InnerPrep, envelope: _CliEnvelope, sid: str,
+                 model: str) -> tuple[str, int, int]:
     if prep.manifest_local and envelope.meta:
         model = str(envelope.meta.get("model") or "") or model
     tin, tout = usage(sid) if sid else (0, 0)
@@ -1425,17 +1591,27 @@ def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
             tin = int(envelope.meta["input_tokens"])
         if int(envelope.meta.get("output_tokens") or 0) > 0:
             tout = int(envelope.meta["output_tokens"])
-    if USAGE_SINK is not None:
-        try:
-            USAGE_SINK(role=role, cwd=str(prep.cwd), tin=int(tin),
-                       tout=int(tout), model=str(model))
-        except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
-            pass
-    elapsed = round(time.time() - prep.t_start, 1)
+    return model, tin, tout
+
+
+def _final_usage_sink(role: str, cwd: Path, tin: int, tout: int,
+                      model: str) -> None:
+    if USAGE_SINK is None:
+        return
+    try:
+        USAGE_SINK(role=role, cwd=str(cwd), tin=int(tin),
+                   tout=int(tout), model=str(model))
+    except Exception:  # noqa: BLE001  # noqa: swallow（用量桥坏了不炸会话主链路：账少一笔 ≠ 会话失败）
+        pass
+
+
+def _final_guard(prep: _InnerPrep, lease: _ModelLease, attempt: _AttemptLoop,
+                 rc: int, out: str, sandbox_note: str,
+                 log: Callable[[str], None]):
     rc, out, guard_error, guard_hits = _apply_output_guardrail(
-        int(rc), out or "", "", role=role,
+        int(rc), out or "", "", role=prep.role,
         modes=prep.guard_modes, log=log)
-    note = "stopped" if killed_by_us else \
+    note = "stopped" if attempt.killed_by_us else \
         ("sandbox-off" if sandbox_note == "off" else "")
     if guard_hits:
         note = (note + ";" if note else "") + "guardrail-tripwire"
@@ -1448,18 +1624,26 @@ def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
         guard_meta["supply"] = "magpie"
         if lease.magpie_sid:
             guard_meta["magpie_session"] = lease.magpie_sid
+    return rc, out, guard_error, guard_hits, note, guard_meta
+
+
+def _final_emit(prep: _InnerPrep, attempt: _AttemptLoop, model: str, sid: str,
+                tin: int, tout: int, elapsed: float, rc: int, out: str,
+                guard_error: str, guard_hits: list[str], note: str,
+                guard_meta: dict, sandbox_note: str, resumed: bool,
+                log: Callable[[str], None]) -> None:
     _report_supply_outcome(
         prep.shell_meta, int(rc) == 0 and not attempt.garbage,
         "" if int(rc) == 0 else str(out or ""))
     _transcribe(
         root=(getattr(prep.store, "root", None) or topics_root()),
-        role=role, driver="cli", topic=prep.topic_k, key=prep.skey,
+        role=prep.role, driver="cli", topic=prep.topic_k, key=prep.skey,
         prompt=prep.full, out=(out or ""), rc=int(rc), model=model,
         session_id=sid, input_tokens=tin, output_tokens=tout,
         elapsed=elapsed,
         error=(guard_error if guard_hits else
                ("" if int(rc) == 0 else str(out or "")[:400])),
-        note=(note or ("stopped" if killed_by_us else
+        note=(note or ("stopped" if attempt.killed_by_us else
               ("sandbox-off" if sandbox_note == "off" else ""))),
         cwd=prep.cwd, meta={**{k: v for k, v in prep.shell_meta.items()
                                if k != "manifest"},
@@ -1469,24 +1653,53 @@ def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
                             **guard_meta,
                             "sandbox": sandbox_note or "off",
                             "resumed": resumed}, log=log)
-    if sid and prep.topic_k:
-        try:
-            from agent_stack.agents import context as CTX
-            # 非 Hermes CLI（如 CodeBuddy）的上下文遥测在运行时自己的会话文件里；
-            # 有就读真实 contextTokens 与压缩收缩次数，没有则如实记遥测不可用。
-            cb_ctx, cb_comp, cb_known = CTX.codebuddy_context_meter(sid)
-            CTX.record_turn_meter(
-                session_id=sid, topic=prep.topic_k,
-                meter_root=(getattr(prep.store, "root", None) or topics_root()),
-                context_tokens=(cb_ctx if cb_ctx else None),
-                compressions_abs=(cb_comp if cb_known else None),
-                comp_known=(True if cb_known else None),
-                output_tokens=int(tout or 0))
-        except Exception:  # noqa: swallow（CLI 计量旁路失败不阻断会话结果）
-            pass
+
+
+def _final_meter(prep: _InnerPrep, sid: str, tout: int) -> None:
+    if not (sid and prep.topic_k):
+        return
+    try:
+        from agent_stack.agents import context as CTX
+        # 非 Hermes CLI（如 CodeBuddy）的上下文遥测在运行时自己的会话文件里；
+        # 有就读真实 contextTokens 与压缩收缩次数，没有则如实记遥测不可用。
+        cb_ctx, cb_comp, cb_known = CTX.codebuddy_context_meter(sid)
+        CTX.record_turn_meter(
+            session_id=sid, topic=prep.topic_k,
+            meter_root=(getattr(prep.store, "root", None) or topics_root()),
+            context_tokens=(cb_ctx if cb_ctx else None),
+            compressions_abs=(cb_comp if cb_known else None),
+            comp_known=(True if cb_known else None),
+            output_tokens=int(tout or 0))
+    except Exception:  # noqa: swallow（CLI 计量旁路失败不阻断会话结果）
+        pass
+
+
+def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
+                    attempt: _AttemptLoop, log: Callable[[str], None]) -> SessionResult:
+    """会话收口：会话 id、记账、用量、输出护栏、转录与返回。"""
+    role = prep.role
+    model = attempt.model
+    resumed = attempt.resumed
+    rc, out = attempt.rc, attempt.out
+    sandbox_note = prep.sandbox_note
+    envelope = prep.envelope
+    sid, early = _final_session_id(prep, attempt, out, log)
+    if early is not None:
+        return early
+    if sid and prep.session:
+        _final_record_session(prep, attempt, envelope, model, sid, resumed)
+    model, tin, tout = _final_usage(prep, envelope, sid, model)
+    _final_usage_sink(role, prep.cwd, tin, tout, model)
+    elapsed = round(time.time() - prep.t_start, 1)
+    rc, out, guard_error, guard_hits, note, guard_meta = _final_guard(
+        prep, lease, attempt, rc, out, sandbox_note, log)
+    _final_emit(prep, attempt, model, sid, tin, tout, elapsed, rc, out,
+                guard_error, guard_hits, note, guard_meta, sandbox_note,
+                resumed, log)
+    _final_meter(prep, sid, tout)
     return SessionResult(rc=rc, out=out, model=model, session_id=sid,
                          resumed=resumed, input_tokens=tin,
-                         output_tokens=tout, stopped=killed_by_us,
+                         output_tokens=tout, stopped=attempt.killed_by_us,
                          elapsed=elapsed, error=guard_error)
 
 

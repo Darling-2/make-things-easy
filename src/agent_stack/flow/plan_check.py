@@ -386,6 +386,47 @@ def toothless_verify(cmd: str) -> str:
     return ""
 
 
+def _verify_write_files(task: dict) -> list[str]:
+    return [str(x).strip() for x in (task.get("write_set") or [])
+            if str(x).strip()]
+
+
+def _verify_filter_commands(task: dict, log) -> tuple[list[str], list[str]]:
+    given = [str(c).strip() for c in (task.get("verify_commands") or [])
+             if str(c).strip()]
+    good, bad = [], []
+    for c in given:
+        why = toothless_verify(c) or placeholder_verify(c)
+        (bad if why else good).append((c, why) if why else c)
+    for c, why in bad:
+        log(f"  ! 剔掉一条无效的验证命令（{why}）：{c[:90]}")
+    return given, good
+
+
+def _verify_enhance(task: dict, given: list[str], good: list[str],
+                    protected: set[str] | None, log) -> list[str]:
+    prot = {str(x).strip() for x in (protected or set()) if str(x).strip()}
+    weak = [c for c in good if _existence_only(c)]
+    keep_weak = [c for c in weak if c in prot]
+    drop_weak = [c for c in weak if c not in prot]
+    if weak:
+        files = _verify_write_files(task)
+        strong = [_strong_verify_for(f) for f in files[:4]]
+        if strong:
+            log(f"  ↑ 增强存在性判据（{len(weak)} 条 → 结构/语法/内容检查）："
+                f"{', '.join(files[:2])}")
+            good = [c for c in good if c not in drop_weak] + strong + keep_weak
+    if good:
+        return good
+    files = _verify_write_files(task)
+    if files and given:
+        log(f"  ! 规划给的验证命令都不能失败，改用产物存在性兜底：{files[:2]}")
+    # 报告型角色（explorer/planner/assembler…）的 md 产物走结构检查；
+    # 实现型角色的 py/json/html/sh 产物走语法/结构检查。按后缀分派，
+    # 不再按角色分两套——两套口径迟早漂。
+    return [_strong_verify_for(f) for f in files]
+
+
 def ensure_verify(task: dict, log=None,
                   protected: set[str] | None = None) -> list[str]:
     """保证这个任务至少有一条**能失败**的验证命令。
@@ -404,36 +445,8 @@ def ensure_verify(task: dict, log=None,
     write_set 也为空 → 返回空 → 登记失败 → 该任务不执行（"计划没有产出物"）。
     """
     log = log or (lambda m: None)
-    given = [str(c).strip() for c in (task.get("verify_commands") or [])
-             if str(c).strip()]
-    good, bad = [], []
-    for c in given:
-        why = toothless_verify(c) or placeholder_verify(c)
-        (bad if why else good).append((c, why) if why else c)
-    for c, why in bad:
-        log(f"  ! 剔掉一条无效的验证命令（{why}）：{c[:90]}")
-    prot = {str(x).strip() for x in (protected or set()) if str(x).strip()}
-    weak = [c for c in good if _existence_only(c)]
-    keep_weak = [c for c in weak if c in prot]
-    drop_weak = [c for c in weak if c not in prot]
-    if weak:
-        files = [str(x).strip() for x in (task.get("write_set") or [])
-                 if str(x).strip()]
-        strong = [_strong_verify_for(f) for f in files[:4]]
-        if strong:
-            log(f"  ↑ 增强存在性判据（{len(weak)} 条 → 结构/语法/内容检查）："
-                f"{', '.join(files[:2])}")
-            good = [c for c in good if c not in drop_weak] + strong + keep_weak
-    if good:
-        return good
-    files = [str(x).strip() for x in (task.get("write_set") or [])
-             if str(x).strip()]
-    if files and given:
-        log(f"  ! 规划给的验证命令都不能失败，改用产物存在性兜底：{files[:2]}")
-    # 报告型角色（explorer/planner/assembler…）的 md 产物走结构检查；
-    # 实现型角色的 py/json/html/sh 产物走语法/结构检查。按后缀分派，
-    # 不再按角色分两套——两套口径迟早漂。
-    return [_strong_verify_for(f) for f in files]
+    given, good = _verify_filter_commands(task, log)
+    return _verify_enhance(task, given, good, protected, log)
 
 
 def _existence_only(cmd: str) -> bool:
@@ -1026,6 +1039,47 @@ def check_plan(tasks: list[dict], *, require_part: bool = False,
 _BUILD_PURPOSES = frozenset({"environment", "build", "verify", "integrate"})
 
 
+def _det_write_problems(t: dict, owners: dict[str, str],
+                        frozen: list[str]) -> list[str]:
+    ws = [str(x).strip() for x in (t.get("write_set") or [])
+          if str(x).strip()]
+    hits = frozen_match(ws, frozen)
+    problems: list[str] = []
+    if hits:
+        problems.append(
+            f"目标是冻结区文件，不许自主改动：{'、'.join(hits[:3])}")
+    own = {norm_rel(x) for x in ws}
+    read = {norm_rel(x) for x in (t.get("read_set") or [])}
+    deps = {str(d) for d in (t.get("depends_on") or [])}
+    for pth, owner in _cross_slice_refs(t, owners):
+        if pth not in own and pth not in read and owner not in deps:
+            problems.append(f"验收命令引用 {owner} 的产物 {pth} 却没有依赖它"
+                            "（跑到的时机它可能还不存在）：加 depends_on，"
+                            "或把它写进 read_set/write_set")
+    return problems
+
+
+def _det_build_problems(t: dict) -> list[str]:
+    purpose = str(t.get("purpose") or "").strip().lower()
+    kind = str(t.get("kind") or t.get("agent") or "executor").lower()
+    given = [str(c) for c in (t.get("verify_commands") or [])
+             if str(c).strip()]
+    if kind == "executor" and purpose in _BUILD_PURPOSES and not given:
+        return [f"purpose={purpose} 是工程类任务，必须给可失败的 "
+                "verify_commands；rubric 只能补充核验，不能替代客观验证"
+                "（调研/设计/文档类 purpose 才走 rubric 轨道）"]
+    return []
+
+
+def _det_task_problems(t: dict, owners: dict[str, str],
+                       frozen: list[str]) -> list[str]:
+    ws = [str(x).strip() for x in (t.get("write_set") or [])
+          if str(x).strip()]
+    return [*_det_write_problems(t, owners, frozen),
+            *_det_build_problems(t),
+            *_plan_outreach_problems(t, ws)]
+
+
 def deterministic_plan_problems(
         tasks: list[dict], *, frozen: list[str] | None = None,
         stack: list[dict] | None = None, stack_note: str = ""
@@ -1051,57 +1105,9 @@ def deterministic_plan_problems(
             if rel:
                 owners.setdefault(rel, tid)
     for t in tasks:
-        tid = str(t.get("id") or "?")
-        probs: list[str] = []
-        ws = [str(x).strip() for x in (t.get("write_set") or [])
-              if str(x).strip()]
-        hits = frozen_match(ws, frozen or [])
-        if hits:
-            probs.append(f"目标是冻结区文件，不许自主改动：{'、'.join(hits[:3])}")
-        own = {norm_rel(x) for x in ws}
-        read = {norm_rel(x) for x in (t.get("read_set") or [])}
-        deps = {str(d) for d in (t.get("depends_on") or [])}
-        for pth, owner in _cross_slice_refs(t, owners):
-            if pth not in own and pth not in read and owner not in deps:
-                probs.append(f"验收命令引用 {owner} 的产物 {pth} 却没有依赖它"
-                             "（跑到的时机它可能还不存在）：加 depends_on，"
-                             "或把它写进 read_set/write_set")
-        purpose = str(t.get("purpose") or "").strip().lower()
-        kind = str(t.get("kind") or t.get("agent") or "executor").lower()
-        given = [str(c) for c in (t.get("verify_commands") or [])
-                 if str(c).strip()]
-        if kind == "executor" and purpose in _BUILD_PURPOSES and not given:
-            probs.append(
-                f"purpose={purpose} 是工程类任务，必须给可失败的 "
-                "verify_commands；rubric 只能补充核验，不能替代客观验证"
-                "（调研/设计/文档类 purpose 才走 rubric 轨道）")
-        approval = str(t.get("approval") or "").strip().lower()
-        if approval and approval != "external_contact":
-            probs.append(f"未知审批类型：{approval}")
-        if (not approval and _OUTREACH_HINT.search(
-                f"{t.get('part') or ''} {t.get('goal') or ''}")):
-            probs.append("疑似对外发送动作，必须标 approval=external_contact "
-                         "并给出收件人/正文/证据路径；不得自行联系")
-        if approval == "external_contact":
-            outreach = t.get("outreach") if isinstance(
-                t.get("outreach"), dict) else {}
-            if not (outreach.get("recipients") or []):
-                probs.append("external_contact 缺 recipients（收件人名单）")
-            if not str(outreach.get("channel") or "").strip():
-                probs.append("external_contact 缺 channel（邮件/私信/表单…）")
-            if not str(outreach.get("body") or "").strip():
-                probs.append("external_contact 缺 body（发送内容）")
-            try:
-                min_records = int(outreach.get("min_records") or 0)
-            except (TypeError, ValueError):
-                min_records = 0
-            if min_records < 1:
-                probs.append("external_contact 缺 min_records（至少几条可核记录）")
-            if "outreach/evidence.jsonl" not in [norm_rel(x) for x in ws]:
-                probs.append("external_contact 的 write_set 必须包含 "
-                             "outreach/evidence.jsonl")
+        probs = _det_task_problems(t, owners, frozen or [])
         if probs:
-            bad[tid] = probs
+            bad[str(t.get("id") or "?")] = probs
     if stack is not None:
         sp = stack_problems(stack, stack_note, tasks)
         if sp:

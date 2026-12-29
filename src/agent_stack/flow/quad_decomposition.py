@@ -146,6 +146,87 @@ def _unique_nonempty(rows: list[dict], key: str, label: str) -> tuple[list[str],
     return values, problems
 
 
+def _child_identity(index: int, child: dict, existing: set[str],
+                    sibling_refs: set[str], bad: list[str]) -> tuple[str, str, str]:
+    label = _text(child.get("name")) or f"第 {index} 个子单元"
+    name = _text(child.get("name"))
+    if name and existing and name in existing:
+        bad.append(f"{label} 与已有 Unit ID 重名；子单元 name 必须唯一")
+    sibling_id = _text(child.get("unit_id"))
+    if sibling_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", sibling_id):
+            bad.append(f"{label} 的 unit_id 非法：{sibling_id!r}")
+        sibling_refs.add(sibling_id)
+    return label, name, sibling_id
+
+
+def _child_goal_check(label: str, goal: str, parent_goal: str,
+                      goals: list[str], bad: list[str], warn) -> None:
+    if not goal:
+        bad.append(f"{label} 缺 goal")
+    elif goal == _text(parent_goal):
+        bad.append(f"{label} 的 goal 与父目标完全相同，没有产生分解")
+    elif goal in goals:
+        bad.append(f"子目标重复：{goal}")
+    else:
+        if len(goal) > MAX_GOAL:
+            warn(f"{label} 的 goal 超过 {MAX_GOAL} 字符（建议收敛，不阻塞）")
+        goals.append(goal)
+
+
+def _child_contract_fields(label: str, child: dict, bad: list[str],
+                           warn) -> tuple[str, bool, str]:
+    kind = _text(child.get("kind")).lower()
+    kind_ok = kind in CHILD_KINDS
+    if not kind_ok:
+        bad.append(f"{label} 的 kind={kind!r} 不在 {sorted(CHILD_KINDS)}")
+    deliverable = _text(child.get("deliverable"))
+    if not deliverable:
+        bad.append(f"{label} 缺 deliverable（这一块最终可检查的产物）")
+    elif len(deliverable) > MAX_DELIVERABLE:
+        warn(f"{label} 的 deliverable 超过 {MAX_DELIVERABLE} 字符（建议收敛，不阻塞）")
+    acceptance = _text(child.get("acceptance"))
+    if not acceptance:
+        bad.append(f"{label} 缺 acceptance（可观察的验收方式）")
+    elif len(acceptance) > MAX_ACCEPTANCE:
+        warn(f"{label} 的 acceptance 超过 {MAX_ACCEPTANCE} 字符（建议收敛，不阻塞）")
+    return kind, kind_ok, deliverable
+
+
+def _child_dependency_list(label: str, child: dict,
+                           bad: list[str]) -> list[str]:
+    raw_deps = child.get("depends_on")
+    if raw_deps is None:
+        return []
+    if not isinstance(raw_deps, list):
+        bad.append(f"{label} 的 depends_on 必须是数组")
+        return []
+    if len(raw_deps) > 16:
+        bad.append(f"{label} 的 depends_on 最多 16 项")
+    deps: list[str] = []
+    for j, dep in enumerate(raw_deps, 1):
+        if not isinstance(dep, str):
+            bad.append(f"{label} 的 depends_on 第 {j} 项必须是字符串")
+            continue
+        dep = dep.strip()
+        if not dep:
+            continue
+        if dep in deps:
+            bad.append(f"{label} 的 depends_on 重复：{dep}")
+        else:
+            deps.append(dep)
+    return deps
+
+
+def _child_aux_fields(label: str, child: dict, bad: list[str]) -> None:
+    constraints = child.get("constraints")
+    if constraints is not None and not isinstance(constraints, dict):
+        bad.append(f"{label} 的 constraints 必须是对象")
+    affinity = child.get("session_affinity")
+    if affinity is not None and not isinstance(affinity, str):
+        bad.append(f"{label} 的 session_affinity 必须是字符串")
+
+
 def _check_child_entries(children: list, parent_goal: str, existing: set[str],
                          bad: list[str], warn) -> dict:
     """校验子单元自身字段并收集依赖/引用图输入。"""
@@ -160,70 +241,18 @@ def _check_child_entries(children: list, parent_goal: str, existing: set[str],
     for i, child in enumerate(children, 1):
         if not isinstance(child, dict):
             continue
-        label = _text(child.get("name")) or f"第 {i} 个子单元"
-        name = _text(child.get("name"))
-        if name and existing and name in existing:
-            bad.append(f"{label} 与已有 Unit ID 重名；子单元 name 必须唯一")
-        sibling_id = _text(child.get("unit_id"))
-        if sibling_id:
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", sibling_id):
-                bad.append(f"{label} 的 unit_id 非法：{sibling_id!r}")
-            sibling_refs.add(sibling_id)
+        label, name, sibling_id = _child_identity(
+            i, child, existing, sibling_refs, bad)
         goal = _text(child.get("goal"))
-        if not goal:
-            bad.append(f"{label} 缺 goal")
-        elif goal == _text(parent_goal):
-            bad.append(f"{label} 的 goal 与父目标完全相同，没有产生分解")
-        elif goal in goals:
-            bad.append(f"子目标重复：{goal}")
-        else:
-            if len(goal) > MAX_GOAL:
-                warn(f"{label} 的 goal 超过 {MAX_GOAL} 字符（建议收敛，不阻塞）")
-            goals.append(goal)
-        kind = _text(child.get("kind")).lower()
-        if kind not in CHILD_KINDS:
-            bad.append(f"{label} 的 kind={kind!r} 不在 {sorted(CHILD_KINDS)}")
-        else:
+        _child_goal_check(label, goal, parent_goal, goals, bad, warn)
+        kind, kind_ok, deliverable = _child_contract_fields(
+            label, child, bad, warn)
+        if kind_ok:
             child_kinds.add(kind)
-        deliverable = _text(child.get("deliverable"))
-        if not deliverable:
-            bad.append(f"{label} 缺 deliverable（这一块最终可检查的产物）")
-        elif len(deliverable) > MAX_DELIVERABLE:
-            warn(f"{label} 的 deliverable 超过 {MAX_DELIVERABLE} 字符（建议收敛，不阻塞）")
-        acceptance = _text(child.get("acceptance"))
-        if not acceptance:
-            bad.append(f"{label} 缺 acceptance（可观察的验收方式）")
-        elif len(acceptance) > MAX_ACCEPTANCE:
-            warn(f"{label} 的 acceptance 超过 {MAX_ACCEPTANCE} 字符（建议收敛，不阻塞）")
-        raw_deps = child.get("depends_on")
-        if raw_deps is None:
-            deps: list[str] = []
-        elif not isinstance(raw_deps, list):
-            bad.append(f"{label} 的 depends_on 必须是数组")
-            deps = []
-        else:
-            if len(raw_deps) > 16:
-                bad.append(f"{label} 的 depends_on 最多 16 项")
-            deps = []
-            for j, dep in enumerate(raw_deps, 1):
-                if not isinstance(dep, str):
-                    bad.append(f"{label} 的 depends_on 第 {j} 项必须是字符串")
-                    continue
-                dep = dep.strip()
-                if not dep:
-                    continue
-                if dep in deps:
-                    bad.append(f"{label} 的 depends_on 重复：{dep}")
-                else:
-                    deps.append(dep)
+        deps = _child_dependency_list(label, child, bad)
         deps_by_child[name or label] = deps
         own_refs[name or label] = {x for x in (name, sibling_id) if x}
-        constraints = child.get("constraints")
-        if constraints is not None and not isinstance(constraints, dict):
-            bad.append(f"{label} 的 constraints 必须是对象")
-        affinity = child.get("session_affinity")
-        if affinity is not None and not isinstance(affinity, str):
-            bad.append(f"{label} 的 session_affinity 必须是字符串")
+        _child_aux_fields(label, child, bad)
         if deliverable and kind in BUILD_CHILD_KINDS:
             key = deliverable.replace("\\", "/").lower()
             if key in deliverables:

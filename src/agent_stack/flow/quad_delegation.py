@@ -273,6 +273,83 @@ def _similarity(left: str, right: str) -> float:
     return len(a & b) / len(a | b)
 
 
+def _norm_delegated_write(x) -> str:
+    return _text(x).replace("\\", "/").strip("/").casefold()
+
+
+def _delegated_child_problems(index: int, child: dict, names: set[str],
+                              parent_goal: str,
+                              require_charter: bool) -> tuple[
+                                  list[str], tuple[str, str],
+                                  tuple[str, set[str]] | None, float]:
+    problems: list[str] = []
+    name = _text(child.get("name")) or f"child-{index}"
+    if name in names:
+        problems.append(f"子 Unit name 重复：{name}")
+    names.add(name)
+    goal = _text(child.get("goal"))
+    if len(goal) < 8:
+        problems.append(f"{name}: goal 太短，无法形成独立责任边界")
+    if parent_goal and _similarity(goal, parent_goal) >= 0.92:
+        problems.append(f"{name}: goal 几乎复述父目标，没有产生分解")
+    kind = _text(child.get("kind")).lower()
+    if kind in _ROLE_ONLY_KINDS:
+        problems.append(f"{name}: kind={kind} 是角色不是交付物；按产物拆分")
+    if require_charter:
+        for field_name, label in (
+            ("deliverable", "deliverable（交什么）"),
+            ("acceptance", "acceptance（怎样判定完成）"),
+            ("interface", "interface（输入/输出/边界）"),
+            ("independence", "independence（为何可独立推进）"),
+        ):
+            if len(_text(child.get(field_name))) < 2:
+                problems.append(f"{name}: 缺少 {label}")
+    share_value = 0.0
+    share = child.get("budget_share")
+    if share is not None:
+        try:
+            value = float(share)
+        except (TypeError, ValueError):
+            problems.append(f"{name}: budget_share 不是数字")
+        else:
+            if not 0.03 <= value <= 0.85:
+                problems.append(f"{name}: budget_share 必须在 0.03..0.85")
+            share_value = value
+    raw_write = child.get("write_set") or []
+    write_pair = None
+    if isinstance(raw_write, list):
+        write_pair = (name, {_text(x) for x in raw_write if _text(x)})
+    return problems, (name, goal), write_pair, share_value
+
+
+def _delegated_goal_overlaps(goals: list[tuple[str, str]]) -> list[str]:
+    problems: list[str] = []
+    for i, (left_name, left_goal) in enumerate(goals):
+        for right_name, right_goal in goals[i + 1:]:
+            if _similarity(left_goal, right_goal) >= 0.82:
+                problems.append(
+                    f"{left_name} 与 {right_name} 的 goal 高度重叠")
+    return problems
+
+
+def _delegated_write_overlaps(
+        write_sets: list[tuple[str, set[str]]]) -> list[str]:
+    problems: list[str] = []
+    for i, (left_name, left_writes) in enumerate(write_sets):
+        for right_name, right_writes in write_sets[i + 1:]:
+            overlap = sorted(
+                f"{a}~{b}" for a in left_writes for b in right_writes
+                if _norm_delegated_write(a) == _norm_delegated_write(b)
+                or _norm_delegated_write(a).startswith(
+                    _norm_delegated_write(b) + "/")
+                or _norm_delegated_write(b).startswith(
+                    _norm_delegated_write(a) + "/"))
+            if overlap:
+                problems.append(
+                    f"{left_name} 与 {right_name} 写集重叠：{overlap[:4]}")
+    return problems
+
+
 def validate_children(children, *, parent_goal="", allow_single=True,
                       require_charter=True):
     """校验子 Unit 契约；动态委派允许单个可隔离子问题。"""
@@ -283,68 +360,28 @@ def validate_children(children, *, parent_goal="", allow_single=True,
         problems.append(f"一次委派最多 {MAX_DYNAMIC_CHILDREN} 个子 Unit")
     if not allow_single and len(children) < 2:
         problems.append("本次拆分至少需要 2 个子 Unit")
-    names = set()
-    goals = []
-    write_sets = []
+    names: set[str] = set()
+    goals: list[tuple[str, str]] = []
+    write_sets: list[tuple[str, set[str]]] = []
     budget_total = 0.0
     for index, child in enumerate(children, 1):
         if not isinstance(child, dict):
             problems.append(f"第 {index} 个子 Unit 不是对象")
             continue
-        name = _text(child.get("name")) or f"child-{index}"
-        if name in names:
-            problems.append(f"子 Unit name 重复：{name}")
-        names.add(name)
-        goal = _text(child.get("goal"))
-        if len(goal) < 8:
-            problems.append(f"{name}: goal 太短，无法形成独立责任边界")
-        if parent_goal and _similarity(goal, parent_goal) >= 0.92:
-            problems.append(f"{name}: goal 几乎复述父目标，没有产生分解")
-        goals.append((name, goal))
-        kind = _text(child.get("kind")).lower()
-        if kind in _ROLE_ONLY_KINDS:
-            problems.append(f"{name}: kind={kind} 是角色不是交付物；按产物拆分")
-        if require_charter:
-            for field_name, label in (
-                ("deliverable", "deliverable（交什么）"),
-                ("acceptance", "acceptance（怎样判定完成）"),
-                ("interface", "interface（输入/输出/边界）"),
-                ("independence", "independence（为何可独立推进）"),
-            ):
-                if len(_text(child.get(field_name))) < 2:
-                    problems.append(f"{name}: 缺少 {label}")
-        share = child.get("budget_share")
-        if share is not None:
-            try:
-                value = float(share)
-            except (TypeError, ValueError):
-                problems.append(f"{name}: budget_share 不是数字")
-            else:
-                if not 0.03 <= value <= 0.85:
-                    problems.append(f"{name}: budget_share 必须在 0.03..0.85")
-                budget_total += value
-        raw_write = child.get("write_set") or []
-        if isinstance(raw_write, list):
-            write_sets.append((name, {_text(x) for x in raw_write if _text(x)}))
+        child_problems, goal_pair, write_pair, share = (
+            _delegated_child_problems(
+                index, child, names, parent_goal, require_charter))
+        problems.extend(child_problems)
+        goals.append(goal_pair)
+        if write_pair is not None:
+            write_sets.append(write_pair)
+        budget_total += share
     if budget_total > 0.85:
         problems.append(
             f"子 Unit budget_share 合计 {budget_total:.2f} 超过 0.85；"
             "父级至少保留 15% 给整合、验证与返工")
-    for i, (left_name, left_goal) in enumerate(goals):
-        for right_name, right_goal in goals[i + 1:]:
-            if _similarity(left_goal, right_goal) >= 0.82:
-                problems.append(f"{left_name} 与 {right_name} 的 goal 高度重叠")
-    for i, (left_name, left_writes) in enumerate(write_sets):
-        for right_name, right_writes in write_sets[i + 1:]:
-            def norm_write(x):
-                return _text(x).replace("\\", "/").strip("/").casefold()
-            overlap = sorted(
-                f"{a}~{b}" for a in left_writes for b in right_writes
-                if norm_write(a) == norm_write(b)
-                or norm_write(a).startswith(norm_write(b) + "/")
-                or norm_write(b).startswith(norm_write(a) + "/"))
-            if overlap:
-                problems.append(f"{left_name} 与 {right_name} 写集重叠：{overlap[:4]}")
+    problems.extend(_delegated_goal_overlaps(goals))
+    problems.extend(_delegated_write_overlaps(write_sets))
     return problems
 
 

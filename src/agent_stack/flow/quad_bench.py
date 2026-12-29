@@ -303,6 +303,40 @@ def require_reportable(rows: list[dict]) -> dict:
     return audit
 
 
+def _manifest_task_difficulty(task: dict, tid: str, out: list[str]) -> None:
+    diff = str(task.get("difficulty") or "")
+    if not diff:
+        return
+    if diff not in DIFFICULTY_BUDGETS:
+        out.append(f"{tid}: difficulty 不在 {sorted(DIFFICULTY_BUDGETS)}")
+    elif int(task.get("budget_tokens") or 0) != DIFFICULTY_BUDGETS[diff]:
+        out.append(
+            f"{tid}: budget_tokens 与难度 {diff} 帽 "
+            f"{DIFFICULTY_BUDGETS[diff]} 不一致")
+
+
+def _manifest_task_hidden(task: dict, tid: str, prompt: str,
+                          out: list[str]) -> None:
+    hidden = task.get("hidden_acceptance")
+    hidden_text = hidden if isinstance(hidden, str) else json.dumps(
+        hidden, ensure_ascii=False) if hidden else ""
+    if not hidden_text.strip():
+        out.append(f"{tid}: hidden_acceptance 为空")
+    elif hidden_text.strip() in prompt:
+        out.append(f"{tid}: 隐藏验收泄漏进 prompt")
+
+
+def _manifest_task_setup(task: dict, tid: str, out: list[str]) -> None:
+    setup = task.get("setup_files") or {}
+    if not isinstance(setup, dict):
+        out.append(f"{tid}: setup_files 必须是对象")
+        return
+    for rel in setup:
+        parts = Path(str(rel)).parts
+        if Path(str(rel)).is_absolute() or ".." in parts:
+            out.append(f"{tid}: setup_files 路径逃逸工作区：{rel!r}")
+
+
 def validate_manifest(data: dict) -> list[str]:
     problems = []
     tasks = data.get("tasks") if isinstance(data, dict) else None
@@ -326,32 +360,12 @@ def validate_manifest(data: dict) -> list[str]:
         seen.add(tid)
         if task.get("family") not in FAMILIES:
             problems.append(f"{tid}: family 不在 {FAMILIES}")
-        diff = str(task.get("difficulty") or "")
-        if diff:
-            if diff not in DIFFICULTY_BUDGETS:
-                problems.append(f"{tid}: difficulty 不在 {sorted(DIFFICULTY_BUDGETS)}")
-            elif int(task.get("budget_tokens") or 0) != DIFFICULTY_BUDGETS[diff]:
-                problems.append(
-                    f"{tid}: budget_tokens 与难度 {diff} 帽 "
-                    f"{DIFFICULTY_BUDGETS[diff]} 不一致")
+        _manifest_task_difficulty(task, tid, problems)
         prompt = str(task.get("prompt") or task.get("goal") or "")
         if not prompt.strip():
             problems.append(f"{tid}: prompt 为空")
-        hidden = task.get("hidden_acceptance")
-        hidden_text = hidden if isinstance(hidden, str) else json.dumps(
-            hidden, ensure_ascii=False) if hidden else ""
-        if not hidden_text.strip():
-            problems.append(f"{tid}: hidden_acceptance 为空")
-        elif hidden_text.strip() and hidden_text.strip() in prompt:
-            problems.append(f"{tid}: 隐藏验收泄漏进 prompt")
-        setup = task.get("setup_files") or {}
-        if not isinstance(setup, dict):
-            problems.append(f"{tid}: setup_files 必须是对象")
-        else:
-            for rel in setup:
-                parts = Path(str(rel)).parts
-                if Path(str(rel)).is_absolute() or ".." in parts:
-                    problems.append(f"{tid}: setup_files 路径逃逸工作区：{rel!r}")
+        _manifest_task_hidden(task, tid, prompt, problems)
+        _manifest_task_setup(task, tid, problems)
     return problems
 
 

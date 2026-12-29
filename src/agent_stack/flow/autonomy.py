@@ -1150,6 +1150,86 @@ def _recent_evaluation_feedback(*, limit: int = 3) -> str:
             "带来新证据并正面回应否决理由）：\n" + "\n".join(lines))
 
 
+def _discover_personal(store: TopicStore, DISC,
+                       log) -> dict | None:
+    # 个人上下文探索（2026-11-14 用户口径）：≥20h 一次；种子来自主人的
+    # 身份/项目/个人信息；提案与系统自身无关时**不自主立项**，落
+    # needs-human 请示。账读 autonomy.jsonl，不新增 state 键。
+    if not _personal_due():
+        return None
+    pseed = DISC.personal_seed(log=log)
+    if not pseed:
+        return None
+    cfg0 = _limits()
+    log(f"  · 探索（来源=personal）：{pseed.splitlines()[0][:90]}")
+    r0 = DISC.run(seed=pseed, context=knowledge_context(pseed),
+                  store=store, cwd=_research_cwd(),
+                  max_rounds=int(cfg0["discovery_rounds"]),
+                  create_topic=True, origin=Origin.AUTONOMOUS.value,
+                  seed_class="personal", log=log)
+    topic0 = r0.topic.name if r0.topic else ""
+    ok0 = bool(r0.ok and r0.topic)
+    _log_row({"kind": "discover", "source": "personal",
+              "seed": pseed[:200], "ok": ok0, "topic": topic0,
+              "from_failure": "", "note": str(r0.note or "")[:300]})
+    return {"kind": "discover", "source": "personal", "ok": ok0,
+            "topic": topic0, "note": r0.note or ""}
+
+
+def _remember_topic_source(topic: str, source: str) -> dict:
+    st = load_state()
+    ts = st.get("topics_src") or {}
+    ts[topic] = source
+    st["topics_src"] = dict(list(ts.items())[-50:])
+    _save(st)
+    return st
+
+
+def _mark_proposal_used(st: dict, pid: str, topic: str, ok: bool) -> None:
+    if not pid:
+        return
+    for p in st.get("proposals") or []:
+        if str(p.get("id")) == pid:
+            p["used_at"] = now()
+            p["outcome"] = "立项 " + topic if ok else "未通过"
+
+
+def _proposal_feedback(r) -> str:
+    try:
+        if r.loop is not None:
+            return r.loop.verdict.feedback_text()
+    except Exception:  # noqa: BLE001  # noqa: swallow（反馈渲染失败退回 note）
+        return ""
+    return ""
+
+
+def _record_proposal_outcome(r, pid: str, ok: bool, topic: str) -> None:
+    if not pid:
+        return
+    # 进化账本：discovery 审查结论落账（通过→selected，
+    # 否决→evaluation_failed 冷却）。此前只有 state.used_at
+    # 半程账且会被截尾挤掉，结局更无人回写（见 evolution.py）。
+    EV = _evolution()
+    if ok and topic:
+        EV.mark_selected(pid, topic)
+        return
+    # 否决理由全文回流：r.note 常为空/一句话，检查者结构化
+    # 反馈在 loop.verdict 里——只记 note 等于把理由丢掉，
+    # 下一轮 seed_feedback 无从喂回。
+    EV.mark_evaluation_failed(
+        pid, note=(_proposal_feedback(r) or str(r.note or ""))[:1000])
+
+
+def _mark_lineage_selected(pid: str, topic: str, source: str, log) -> None:
+    # 血统账（lineage.jsonl）兼容保留；结局由 tick 对账回写
+    # （reconcile_evolution），不再等不存在的关闭路径通知。
+    from agent_stack.flow import proposal_lineage as _PL
+    try:
+        _PL.mark_selected(pid, topic, source, log=log)
+    except Exception as _exc:  # noqa: swallow（血统账失败不挡立项：进化账本是权威）
+        log(f"  ! 提案血统写账失败：{type(_exc).__name__}: {_exc}")
+
+
 def discover_tick(store: TopicStore, *, log=None) -> dict:
     """探索者调研 → 检查者评估 → （通过则）立项。"""
     from agent_stack.flow import discovery as DISC
@@ -1161,26 +1241,9 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（消费失败不挡本轮探索）
         log(f"  ! 个人提案消费异常：{type(exc).__name__}: {exc}")
     st = load_state()
-    # 个人上下文探索（2026-11-14 用户口径）：≥20h 一次；种子来自主人的
-    # 身份/项目/个人信息；提案与系统自身无关时**不自主立项**，落
-    # needs-human 请示。账读 autonomy.jsonl，不新增 state 键。
-    if _personal_due():
-        pseed = DISC.personal_seed(log=log)
-        if pseed:
-            cfg0 = _limits()
-            log(f"  · 探索（来源=personal）：{pseed.splitlines()[0][:90]}")
-            r0 = DISC.run(seed=pseed, context=knowledge_context(pseed),
-                          store=store, cwd=_research_cwd(),
-                          max_rounds=int(cfg0["discovery_rounds"]),
-                          create_topic=True, origin=Origin.AUTONOMOUS.value,
-                          seed_class="personal", log=log)
-            topic0 = r0.topic.name if r0.topic else ""
-            ok0 = bool(r0.ok and r0.topic)
-            _log_row({"kind": "discover", "source": "personal",
-                      "seed": pseed[:200], "ok": ok0, "topic": topic0,
-                      "from_failure": "", "note": str(r0.note or "")[:300]})
-            return {"kind": "discover", "source": "personal", "ok": ok0,
-                    "topic": topic0, "note": r0.note or ""}
+    personal = _discover_personal(store, DISC, log)
+    if personal is not None:
+        return personal
     seed, source, pid, tried_topic = _pick_seed(store, st)
     cfg = _limits()
     log(f"  · 探索（来源={source}）：{seed.splitlines()[0][:90]}")
@@ -1200,43 +1263,11 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     if ok and topic:
         # 立项时把"这条 topic 来自哪个种子来源"记进 state：
         # 交付时 note_integrated 靠它做来源归因（哪条线真的在产出）。
-        st = load_state()
-        ts = st.get("topics_src") or {}
-        ts[topic] = source
-        st["topics_src"] = dict(list(ts.items())[-50:])
-        _save(st)
-    if pid:
-        for p in st.get("proposals") or []:
-            if str(p.get("id")) == pid:
-                p["used_at"] = now()
-                p["outcome"] = "立项 " + topic if ok else "未通过"
-    if pid:
-        # 进化账本：discovery 审查结论落账（通过→selected，
-        # 否决→evaluation_failed 冷却）。此前只有 state.used_at
-        # 半程账且会被截尾挤掉，结局更无人回写（见 evolution.py）。
-        EV = _evolution()
-        if ok and topic:
-            EV.mark_selected(pid, topic)
-        else:
-            # 否决理由全文回流：r.note 常为空/一句话，检查者结构化
-            # 反馈在 loop.verdict 里——只记 note 等于把理由丢掉，
-            # 下一轮 seed_feedback 无从喂回。
-            feedback = ""
-            try:
-                if r.loop is not None:
-                    feedback = r.loop.verdict.feedback_text()
-            except Exception:  # noqa: BLE001  # noqa: swallow（反馈渲染失败退回 note）
-                feedback = ""
-            EV.mark_evaluation_failed(
-                pid, note=(feedback or str(r.note or ""))[:1000])
+        st = _remember_topic_source(topic, source)
+    _mark_proposal_used(st, pid, topic, ok)
+    _record_proposal_outcome(r, pid, ok, topic)
     if pid and ok and topic:
-        # 血统账（lineage.jsonl）兼容保留；结局由 tick 对账回写
-        # （reconcile_evolution），不再等不存在的关闭路径通知。
-        from agent_stack.flow import proposal_lineage as _PL
-        try:
-            _PL.mark_selected(pid, topic, source, log=log)
-        except Exception as _exc:  # noqa: swallow（血统账失败不挡立项：进化账本是权威）
-            log(f"  ! 提案血统写账失败：{type(_exc).__name__}: {_exc}")
+        _mark_lineage_selected(pid, topic, source, log)
     if tried_topic:
         # **无论这次探索成没成都要退休它**：这条失败已经被拿来查过一次根因。
         # 只在成功时记等于"没查明白就可以永远重查"，而那正是打转的成因。

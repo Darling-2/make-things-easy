@@ -177,8 +177,8 @@ def _gh_sig(secret: str, raw: bytes) -> str:
                                 hashlib.sha256).hexdigest()
 
 
-def run_gateway_checks(gw_url: str, token: str) -> None:
-    print("[1] Agent Card / 鉴权声明")
+def _check_agent_card(gw_url: str, token: str) -> None:
+    """[1] Agent Card 缺省 503、声明 bearer 后 200 且字段完整。"""
     os.environ.pop("AGENT_STACK_CARD_DESCRIPTION", None)
     os.environ.pop("AGENT_STACK_CARD_URL", None)
     code, body, _ = _json_call(gw_url + "/.well-known/agent-card.json",
@@ -212,7 +212,9 @@ def run_gateway_checks(gw_url: str, token: str) -> None:
           and body.get("securityRequirements") == body.get("security"),
           str(body))
 
-    print("[2] Slack Events API / Slash Command")
+
+def _check_slack(gw_url: str, token: str) -> None:
+    """[2] Slack URL 校验、事件幂等、坏签名 401、slash form。"""
     slack_ts = str(int(time.time()))
     challenge_body = json.dumps({"type": "url_verification",
                                  "challenge": "harness-challenge"}).encode()
@@ -264,7 +266,9 @@ def run_gateway_checks(gw_url: str, token: str) -> None:
           code == 200 and body.get("response_type") == "ephemeral",
           f"{code} {body}")
 
-    print("[3] GitHub webhook 签名与 delivery 幂等")
+
+def _check_github(gw_url: str, token: str) -> None:
+    """[3] GitHub webhook 验签、delivery 幂等、坏签名 401。"""
     gh = {"action": "opened", "repository": {"full_name": "acme/repo"},
           "issue": {"number": 7, "title": "修复 CI 失败",
                     "body": "失败日志见附件", "updated_at": "2026-12-29T00:00:00Z",
@@ -288,6 +292,15 @@ def run_gateway_checks(gw_url: str, token: str) -> None:
                  "X-GitHub-Event": "issues",
                  "X-GitHub-Delivery": "delivery-1"})
     check("GitHub 签名不符 401", code3 == 401, str(code3))
+
+
+def run_gateway_checks(gw_url: str, token: str) -> None:
+    print("[1] Agent Card / 鉴权声明")
+    _check_agent_card(gw_url, token)
+    print("[2] Slack Events API / Slash Command")
+    _check_slack(gw_url, token)
+    print("[3] GitHub webhook 签名与 delivery 幂等")
+    _check_github(gw_url, token)
 
 
 def run_a2a_checks(gw_url: str, remote_url: str, token: str) -> None:

@@ -219,6 +219,67 @@ def default_context(topic: str, *, topics: TopicStore | None = None) -> QuadCont
 
 
 
+def _attach_rebuttals(result: dict, rebuttals: list) -> dict:
+    """失败结果附加反驳记录与待 checker 复审的缺陷 id 列表。"""
+    if not rebuttals:
+        return result
+    return {**result, "rebuttals": rebuttals,
+            "rebuttal_pending_checker": [
+                r["defect_id"] for r in rebuttals
+                if r["status"] == "pending_checker_review"]}
+
+
+def _reset_shared_worktree(ctx: QuadContext, u: QuadUnit, task: dict,
+                         wt: Path, base_ref: str, isolated: bool,
+                         branch: str, out: str, model: str, detail: str,
+                         changed: list[str] | None, rebuttals: list) -> dict:
+    """冻结区等策略拒绝：隔离树直接丢弃，共享树按写集+改动回滚。"""
+    from agent_stack.flow import workspace as WS
+    if isolated:
+        GITCMD.run(["reset", "--hard", base_ref], cwd=str(wt),
+                  capture_output=True)
+        GITCMD.run(["clean", "-fd"], cwd=str(wt), capture_output=True)
+    else:
+        ok_reset, why = WS.restore_paths(
+            wt, list(task.get("write_set") or []) + list(changed or []),
+            base_ref)
+        if not ok_reset:
+            raise QuadInfra(
+                f"{task['id']} 项目工作区无法安全复位：{why[:160]}")
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.task.policy_rejected", "task_id": task["id"],
+        "why": detail[:240]})
+    result = {"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
+              "output": out, "model": model, "verify_ok": False,
+              "verify": f"policy rejection: {detail}", "committed": False,
+              "policy_rejected": True, "isolated": isolated,
+              "branch": branch, "worktree_path": str(wt)}
+    return _attach_rebuttals(result, rebuttals)
+
+
+def _handle_commit_failure(ctx: QuadContext, u: QuadUnit, task: dict,
+                          wt: Path, base_ref: str, isolated: bool,
+                          branch: str, out: str, model: str, ok: bool,
+                          verify: str, detail: str, changed_files: list,
+                          rebuttals: list) -> dict:
+    """提交失败分流：冻结区回滚、无改动/无暂存按 no_change 判定，其余基础设施错。"""
+    if "冻结区" in detail:
+        return _reset_shared_worktree(
+            ctx, u, task, wt, base_ref, isolated, branch, out, model,
+            detail, changed_files, rebuttals)
+    if any(x in detail for x in ("没有产生任何改动", "没能进暂存区")):
+        no_change = "NO_CHANGE:" in str(out or "") and ok
+        result = {"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
+                  "output": out, "model": model,
+                  "verify_ok": bool(no_change),
+                  "verify": verify if no_change else detail,
+                  "committed": False, "no_change": bool(no_change),
+                  "changed_files": changed_files, "isolated": isolated,
+                  "branch": branch, "worktree_path": str(wt)}
+        return _attach_rebuttals(result, rebuttals)
+    raise QuadInfra(f"{task['id']} 提交失败：{detail[:200]}")
+
+
 def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                      base_ref: str, feedback_root: Path, wt: Path,
                      verify_timeout_s: int = 120, *, isolated: bool = False,
@@ -250,13 +311,6 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                               fresh=fresh, extra_read_only=tuple(extra_ro))
     rebuttals = _record_rebuttals(ctx, u, task, out, feedback_text)
 
-    def _attach(result: dict) -> dict:
-        if rebuttals:
-            result = {**result, "rebuttals": rebuttals,
-                      "rebuttal_pending_checker": [
-                          r["defect_id"] for r in rebuttals
-                          if r["status"] == "pending_checker_review"]}
-        return result
     verify = "not_required"
     ok = True
     if task.get("verify_commands"):
@@ -264,52 +318,23 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         if not ok and "||VERIFY_ENV" in verify:
             raise QuadInfra(f"{task['id']} 验证环境不可用：{verify}")
 
-    def _reset(detail: str, changed: list[str] | None = None) -> dict:
-        """冻结区等策略拒绝：回滚本 task 的改动（隔离树直接丢弃）。"""
-        if isolated:
-            GITCMD.run(["reset", "--hard", base_ref], cwd=str(wt),
-                      capture_output=True)
-            GITCMD.run(["clean", "-fd"], cwd=str(wt), capture_output=True)
-        else:
-            ok_reset, why = WS.restore_paths(
-                wt, list(task.get("write_set") or []) + list(changed or []),
-                base_ref)
-            if not ok_reset:
-                raise QuadInfra(f"{task['id']} 项目工作区无法安全复位：{why[:160]}")
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.task.policy_rejected", "task_id": task["id"],
-            "why": detail[:240]})
-        return _attach({"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
-                "output": out, "model": model, "verify_ok": False,
-                "verify": f"policy rejection: {detail}", "committed": False,
-                "policy_rejected": True, "isolated": isolated,
-                "branch": branch, "worktree_path": str(wt)})
-
     if not isolated and not ok and task.get("verify_commands"):
         changed = _rollback_shared_verify(ctx, u, task, wt, base_ref)
-        return _attach({"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
-                "output": out, "model": model, "verify_ok": False,
-                "verify": verify, "committed": False, "isolated": False,
-                "branch": branch, "worktree_path": str(wt),
-                "changed_files": changed})
+        return _attach_rebuttals({
+            "task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
+            "output": out, "model": model, "verify_ok": False,
+            "verify": verify, "committed": False, "isolated": False,
+            "branch": branch, "worktree_path": str(wt),
+            "changed_files": changed}, rebuttals)
     task_commit = {"id": f"{u.unit_id}-e{u.epoch}-task-{task['id']}",
                    "goal": task["goal"], "write_set": task.get("write_set") or []}
     # base_ref..HEAD + 工作区改动一起纳入真实变更清单（允许执行者自行 commit）。
     committed, detail, changed_files = WS.commit_optimistic(
         wt, task_commit, base_ref=base_ref)
     if not committed:
-        if "冻结区" in detail:
-            return _reset(detail, changed_files)
-        if any(x in detail for x in ("没有产生任何改动", "没能进暂存区")):
-            no_change = "NO_CHANGE:" in str(out or "") and ok
-            return _attach({"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
-                    "output": out, "model": model,
-                    "verify_ok": bool(no_change),
-                    "verify": verify if no_change else detail,
-                    "committed": False, "no_change": bool(no_change),
-                    "changed_files": changed_files, "isolated": isolated,
-                    "branch": branch, "worktree_path": str(wt)})
-        raise QuadInfra(f"{task['id']} 提交失败：{detail[:200]}")
+        return _handle_commit_failure(
+            ctx, u, task, wt, base_ref, isolated, branch, out, model, ok,
+            verify, detail, changed_files, rebuttals)
     head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
                      capture_output=True, text=True)
     commit = (head.stdout or "").strip() if head.returncode == 0 else ""
@@ -531,6 +556,39 @@ def _execute_task_wave(ctx: QuadContext, u: QuadUnit, wt: Path, role: str,
 
 
 
+def _prepare_wave_tasks(wave: list, runs: dict, role: str, wt: Path,
+                        completed: set) -> list:
+    """把本波未完成 task 置 running 并落状态；已完成的补记 completed。"""
+    prepared = []
+    for task in wave:
+        row = dict(runs.get(task["id"]) or {})
+        if row.get("status") == "completed":
+            completed.add(task["id"])
+            continue
+        row.update({"status": "running", "kind": role, "cwd": str(wt)})
+        runs[task["id"]] = row
+        prepared.append(task)
+    return prepared
+
+
+def _finish_stage_phase(ctx: QuadContext, u: QuadUnit, node: Path, wt: Path,
+                        role: str, label: str, gate: str, tasks: list,
+                        selected: list, runs: dict, producer_models):
+    """阶段任务耗尽后的产物聚合、材料构建与 direct/verified 收尾分发。"""
+    stage_rows = _stage_rows_for(selected, runs)
+    u, material, check_evidence, tier, producer_models = _build_phase_material(
+        ctx, u, node, wt, tasks, selected, stage_rows, runs, producer_models)
+    if not selected:
+        return _phase_no_tasks(ctx, u, label)
+    direct = _direct_phase(u, role, tier)
+    if direct:
+        return _finish_direct_phase(
+            ctx, u, node, role, stage_rows, runs, tasks)
+    return _finish_verified_phase(
+        ctx, u, node, role, label, gate, tasks, stage_rows, runs, tier,
+        material, check_evidence, producer_models)
+
+
 def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     plan = _read_json(node / "phase1_plan.json", {})
@@ -566,15 +624,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         if not wave:
             blocked = sorted(stage_ids - completed)
             raise QuadInfra(f"C1 task DAG 无可运行节点（依赖尚未满足或跨阶段顺序非法）：{blocked[:6]}")
-        prepared = []
-        for task in wave:
-            row = dict(runs.get(task["id"]) or {})
-            if row.get("status") == "completed":
-                completed.add(task["id"])
-                continue
-            row.update({"status": "running", "kind": role, "cwd": str(wt)})
-            runs[task["id"]] = row
-            prepared.append(task)
+        prepared = _prepare_wave_tasks(wave, runs, role, wt, completed)
         _write_json(_task_state_path(ctx, u), {"tasks": runs})
         feedback_root = node / "task_feedback"
         isolate_wave = True
@@ -595,17 +645,9 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return delegated
     from agent_stack.flow import partial_delivery as PD
     PD.apply_from_outputs_safe(ctx.store, ctx.topic, u.unit_id, role, tasks, runs)
-    stage_rows = _stage_rows_for(selected, runs)
-    u, material, check_evidence, tier, producer_models = _build_phase_material(
-        ctx, u, node, wt, tasks, selected, stage_rows, runs, producer_models)
-    if not selected:
-        return _phase_no_tasks(ctx, u, label)
-    direct = _direct_phase(u, role, tier)
-    if direct:
-        return _finish_direct_phase(ctx, u, node, role, stage_rows, runs, tasks)
-    return _finish_verified_phase(
-        ctx, u, node, role, label, gate, tasks, stage_rows, runs, tier,
-        material, check_evidence, producer_models)
+    return _finish_stage_phase(
+        ctx, u, node, wt, role, label, gate, tasks, selected, runs,
+        producer_models)
 
 
 

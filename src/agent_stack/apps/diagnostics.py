@@ -418,30 +418,47 @@ def _store_meta_checks(checks: list[dict], topics: list[dict],
                "没有缺 meta.json 的主题目录", source="~/topics/*")
 
 
+def _events_meta(t: dict) -> dict:
+    """取主题事件账统计块；缺失回退空 dict。"""
+    return t.get("events") or {}
+
+
+def _event_bad_evidence(item: tuple) -> dict:
+    name, e = item
+    return _ev(name,
+               f"坏行 {e['bad']} / {e['lines']}　样例 {e.get('samples') or ''}")
+
+
+def _event_schema_evidence(item: tuple) -> dict:
+    name, e = item
+    return _ev(name, f"漂移 {e['schema']} / {e['lines']}")
+
+
 def _store_event_check(checks: list[dict], topics: list[dict]) -> None:
-    bad_events = [(t["name"], t["events"]) for t in topics
-                  if (t.get("events") or {}).get("bad")]
-    schema_events = [(t["name"], t["events"]) for t in topics
-                     if (t.get("events") or {}).get("schema")]
+    bad_events = [(t["name"], _events_meta(t)) for t in topics
+                  if _events_meta(t).get("bad")]
+    schema_events = [(t["name"], _events_meta(t)) for t in topics
+                     if _events_meta(t).get("schema")]
     if bad_events:
         _check(checks, "store.events", "store", "主题事件账", "warn",
                f"{len(bad_events)} 个主题有坏事件行（扫描窗口内）",
-               evidence=[_ev(t, f"坏行 {e['bad']} / {e['lines']}　样例 {e.get('samples') or ''}") for t, e in bad_events],
+               evidence=[_event_bad_evidence(item) for item in bad_events],
                topics=[t for t, _ in bad_events],
                remedy="坏行意味着那一步在审计里不存在；对照 backups 找最后一条完整事件",
                source="~/topics/*/events.jsonl")
     elif schema_events:
         _check(checks, "store.events", "store", "主题事件账", "warn",
                f"{len(schema_events)} 个主题的事件缺少 event 键（结构漂移）",
-               evidence=[_ev(t, f"漂移 {e['schema']} / {e['lines']}") for t, e in schema_events],
+               evidence=[_event_schema_evidence(item) for item in schema_events],
                topics=[t for t, _ in schema_events],
                remedy="查写入方是否改了事件名口径；事件名是回放与统计的唯一键",
                source="~/topics/*/events.jsonl")
     else:
-        total_lines = sum((t.get("events") or {}).get("lines") or 0 for t in topics)
+        total_lines = sum(_events_meta(t).get("lines") or 0 for t in topics)
+        partial = any(_events_meta(t).get("partial") for t in topics)
         _check(checks, "store.events", "store", "主题事件账", "ok",
                f"扫描 {total_lines} 行事件，未发现坏行"
-               + ("（尾部窗口）" if any((t.get("events") or {}).get("partial") for t in topics) else ""),
+               + ("（尾部窗口）" if partial else ""),
                source="~/topics/*/events.jsonl")
 
 
@@ -827,6 +844,31 @@ def _delivery_files_check(checks: list[dict], root, manifests: list) -> None:
                source="~/deliverables/*/manifest.json + 磁盘文件")
 
 
+def _dead_letter_evidence(OUT) -> list:
+    """死信明细 + 分类指标；任一读取失败都不影响死信告警本身。"""
+    try:
+        rows = OUT.list(state=OUT.DEAD, limit=5)
+    except Exception:  # noqa: BLE001  # noqa: swallow（死信明细读不到：计数仍然可用）
+        rows = []
+    try:
+        dead_metrics = OUT.dead_letter_metrics()
+    except Exception:  # noqa: BLE001（指标读取失败不影响死信告警本身）
+        dead_metrics = {}
+    evidence = [
+        _ev(r.get("topic") or "?", r.get("last_error") or "无错误信息")
+        for r in rows]
+    if dead_metrics:
+        evidence.extend([
+            _ev("dead_by_category", json.dumps(
+                dead_metrics.get("dead_by_error_category") or {},
+                ensure_ascii=False, sort_keys=True)),
+            _ev("oldest_dead_age_s",
+                dead_metrics.get("oldest_dead_age_s") or ""),
+            _ev("clock_jumps", dead_metrics.get("clock_jumps") or 0),
+        ])
+    return evidence
+
+
 def _delivery_outbox_check(checks: list[dict], OUT) -> None:
     try:
         stats = OUT.stats()
@@ -841,28 +883,8 @@ def _delivery_outbox_check(checks: list[dict], OUT) -> None:
     sending = int(stats.get("sending") or 0)
     oldest = str(stats.get("oldest_queued_at") or "")
     oldest_age = _age_s(oldest)
-    rows = []
-    try:
-        rows = OUT.list(state=OUT.DEAD, limit=5)
-    except Exception:  # noqa: BLE001  # noqa: swallow（死信明细读不到：计数仍然可用）
-        rows = []
     if dead:
-        try:
-            dead_metrics = OUT.dead_letter_metrics()
-        except Exception:  # noqa: BLE001（指标读取失败不影响死信告警本身）
-            dead_metrics = {}
-        evidence = [
-            _ev(r.get("topic") or "?", r.get("last_error") or "无错误信息")
-            for r in rows]
-        if dead_metrics:
-            evidence.extend([
-                _ev("dead_by_category", json.dumps(
-                    dead_metrics.get("dead_by_error_category") or {},
-                    ensure_ascii=False, sort_keys=True)),
-                _ev("oldest_dead_age_s",
-                    dead_metrics.get("oldest_dead_age_s") or ""),
-                _ev("clock_jumps", dead_metrics.get("clock_jumps") or 0),
-            ])
+        evidence = _dead_letter_evidence(OUT)
         _check(checks, "delivery.outbox", "delivery", "外部回执箱", "error",
                f"{dead} 条回执已判死（重试耗尽或不可重试错误）",
                evidence=evidence,

@@ -127,6 +127,46 @@ def _amend_and_record(ctx: QuadContext, u: QuadUnit, TB, cmds: list,
     return not amended.get("degraded")
 
 
+def _arbitration_context(ctx: QuadContext, final_verify: dict):
+    """仲裁前置资格检查；不满足返回 None，否则返回 (TB, cmds, failed_idx,
+    meta_path, meta)。本函数只读 meta，不递增 attempts。"""
+    from agent_stack.flow import task_brief as TB
+    if not isinstance(final_verify, dict) or not final_verify:
+        return None
+    failed_idx = _failed_holdout_indices(final_verify)
+    if not failed_idx:
+        return None
+    holdout = TB.load_holdout(ctx.topics, ctx.topic)
+    if str(holdout.get("source") or "") != "generated_verify":
+        return None
+    cmds = list(holdout.get("commands") or [])
+    if not cmds:
+        return None
+    meta_path, meta = _arbitration_meta(ctx, ctx.topic)
+    attempts = int(meta.get("attempts") or 0)
+    if meta.get("done") or attempts >= 2:
+        return None
+    return TB, cmds, failed_idx, meta_path, meta
+
+
+def _invoke_arbitrator(ctx: QuadContext, u: QuadUnit, prompt: str,
+                        kw: dict):
+    """调用仲裁 LLM；暂停/预算异常原样上抛，其余异常归一为 None。"""
+    try:
+        return _call_llm(ctx, u, prompt, **kw)
+    except (QuadPauseRequested, QuadBudgetExceeded):
+        raise
+    except Exception:  # noqa: BLE001 # noqa: swallow（仲裁失败按不可用处理，走原打回）
+        return None
+
+
+def _mark_arbitration_done(meta_path, meta: dict, last_verdict: str) -> None:
+    """终结本次仲裁（done=True 并记录最后裁决），落盘。"""
+    meta["done"] = True
+    meta["last_verdict"] = last_verdict
+    _write_json(meta_path, meta)
+
+
 def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
                              final_verify: dict) -> bool:
     """F1 失败归属 holdout 时做一次独立仲裁，剔除与任务书矛盾的断言。
@@ -139,24 +179,12 @@ def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
     判 holdout_right / 不可用 / 无有效索引时返回 False，走既有打回。
     同一 topic 最多仲裁 2 次（attempts），防反复烧调用。
     """
-    from agent_stack.flow import task_brief as TB
     from agent_stack.flow.quad_plan_views import _brief_text, _producer_families
-    if not isinstance(final_verify, dict) or not final_verify:
+    eligible = _arbitration_context(ctx, final_verify)
+    if eligible is None:
         return False
-    failed_idx = _failed_holdout_indices(final_verify)
-    if not failed_idx:
-        return False
-    holdout = TB.load_holdout(ctx.topics, ctx.topic)
-    if str(holdout.get("source") or "") != "generated_verify":
-        return False
-    cmds = list(holdout.get("commands") or [])
-    if not cmds:
-        return False
-    meta_path, meta = _arbitration_meta(ctx, ctx.topic)
-    attempts = int(meta.get("attempts") or 0)
-    if meta.get("done") or attempts >= 2:
-        return False
-    meta["attempts"] = attempts + 1
+    TB, cmds, failed_idx, meta_path, meta = eligible
+    meta["attempts"] = int(meta.get("attempts") or 0) + 1
     _write_json(meta_path, meta)
     brief_text = _brief_text(ctx, limit=1800) or "（无）"
     prompt = _arbitration_prompt(u, brief_text, failed_idx, cmds)
@@ -165,11 +193,8 @@ def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
     excluded = _producer_families([ctx.planner_model])
     if excluded:
         kw["exclude_family"] = excluded
-    try:
-        res = _call_llm(ctx, u, prompt, **kw)
-    except (QuadPauseRequested, QuadBudgetExceeded):
-        raise
-    except Exception:  # noqa: BLE001 # noqa: swallow（仲裁失败按不可用处理，走原打回）
+    res = _invoke_arbitrator(ctx, u, prompt, kw)
+    if res is None:
         return False
     if (not isinstance(res, dict) or res.get("verdict") == "error"
             or res.get("error")):
@@ -177,15 +202,11 @@ def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
     verdict = str(res.get("verdict") or "").strip().lower()
     raw_idx = res.get("reject_indexes")
     if verdict != "holdout_wrong" or not isinstance(raw_idx, list):
-        meta["done"] = True
-        meta["last_verdict"] = verdict or "invalid"
-        _write_json(meta_path, meta)
+        _mark_arbitration_done(meta_path, meta, verdict or "invalid")
         return False
     bad = _rejected_indexes(raw_idx, cmds, failed_idx)
     if not bad:
-        meta["done"] = True
-        meta["last_verdict"] = "no_valid_index"
-        _write_json(meta_path, meta)
+        _mark_arbitration_done(meta_path, meta, "no_valid_index")
         return False
     return _amend_and_record(ctx, u, TB, cmds, bad, failed_idx, res, verdict,
                              meta, meta_path)

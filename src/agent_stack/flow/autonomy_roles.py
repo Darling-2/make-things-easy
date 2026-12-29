@@ -132,6 +132,56 @@ def _proposal_reuse(raw: dict, origin_kind: str) -> tuple[str, str]:
     return (reuse if origin_kind == "external" else ""), note
 
 
+def _pstr(raw: dict, *keys: str, cap: int | None = None) -> str:
+    """取第一个真值字段并可选截断；全空返回 ""。
+
+    等价于原内联的 ``str(raw.get(k) or "")``（指定 cap 时再 ``[:cap]``），
+    但支持多个回退键（如 cost 回退 effort），避免每个字段都写一遍 ``or``。
+    """
+    for key in keys:
+        value = raw.get(key)
+        if value:
+            text = str(value)
+            return text[:cap] if cap is not None else text
+    return ""
+
+
+def _build_proposal_dict(raw: dict, *, problem: str, proposal: str,
+                        origin_kind: str, author: str, sources: list,
+                        reuse: str, risks: list) -> dict:
+    """把已校验/归一化的字段组装成统一 proposal 结构（纯字段映射）。"""
+    return {
+        "id": str(raw.get("id") or "") or _proposal_id(origin_kind, problem),
+        "source": author, "author": author, "origin_kind": origin_kind,
+        "problem": problem[:1200], "proposal": proposal[:1200],
+        "evidence": _proposal_ls(raw, "evidence"), "sources": sources,
+        "diff_vs_self": _pstr(raw, "diff_vs_self", cap=800),
+        "reuse_mode": reuse,
+        "root_cause": _pstr(raw, "root_cause", cap=800),
+        "expected_benefit": _pstr(raw, "expected_benefit", cap=600),
+        "cost": _pstr(raw, "cost", "effort", cap=200),
+        "risks": risks[:6],
+        "theme": _pstr(raw, "theme", cap=80),
+        # 分析器来源：model / deterministic / deterministic-fallback:<因>。
+        # 深度对比与保底评估的产出质量不同，检查者必须能区分。
+        "analyzer": _pstr(raw, "analyzer", cap=80),
+        # Finding 形状字段保真：manager 的 Finding.to_dict() 经这里入队，
+        # 以前 alternatives/touched_paths/new_dimensions/producer_model/
+        # extra_proposals/streams 全被丢掉，检查者看不到备选与影响面，
+        # 立项审查也排除不了生产者家族。
+        "alternatives": _proposal_ls(raw, "alternatives"),
+        "touched_paths": _proposal_ls(raw, "touched_paths", cap=16, width=300),
+        "new_dimensions": _proposal_ls(raw, "new_dimensions"),
+        "producer_model": _pstr(raw, "producer_model", cap=120),
+        "created_at": _pstr(raw, "created_at", cap=32),
+        "effort": _pstr(raw, "effort", cap=32),
+        "extra_proposals": _proposal_dicts(raw, "extra_proposals", 2),
+        "streams": _proposal_dicts(raw, "streams", 8),
+        # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
+        "used_at": _pstr(raw, "used_at", cap=32),
+    }
+
+
 def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | None:
     """把任意来源的提议收成统一结构；缺 problem/proposal 返回 None。
 
@@ -154,36 +204,9 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
     reuse, reuse_note = _proposal_reuse(raw, origin_kind)
     if reuse_note:
         risks.append(reuse_note)
-    out = {
-        "id": str(raw.get("id") or "") or _proposal_id(origin_kind, problem),
-        "source": author, "author": author, "origin_kind": origin_kind,
-        "problem": problem[:1200], "proposal": proposal[:1200],
-        "evidence": _proposal_ls(raw, "evidence"), "sources": sources,
-        "diff_vs_self": str(raw.get("diff_vs_self") or "")[:800],
-        "reuse_mode": reuse,
-        "root_cause": str(raw.get("root_cause") or "")[:800],
-        "expected_benefit": str(raw.get("expected_benefit") or "")[:600],
-        "cost": str(raw.get("cost") or raw.get("effort") or "")[:200],
-        "risks": risks[:6],
-        "theme": str(raw.get("theme") or "")[:80],
-        # 分析器来源：model / deterministic / deterministic-fallback:<因>。
-        # 深度对比与保底评估的产出质量不同，检查者必须能区分。
-        "analyzer": str(raw.get("analyzer") or "")[:80],
-        # Finding 形状字段保真：manager 的 Finding.to_dict() 经这里入队，
-        # 以前 alternatives/touched_paths/new_dimensions/producer_model/
-        # extra_proposals/streams 全被丢掉，检查者看不到备选与影响面，
-        # 立项审查也排除不了生产者家族。
-        "alternatives": _proposal_ls(raw, "alternatives"),
-        "touched_paths": _proposal_ls(raw, "touched_paths", cap=16, width=300),
-        "new_dimensions": _proposal_ls(raw, "new_dimensions"),
-        "producer_model": str(raw.get("producer_model") or "")[:120],
-        "created_at": str(raw.get("created_at") or "")[:32],
-        "effort": str(raw.get("effort") or "")[:32],
-        "extra_proposals": _proposal_dicts(raw, "extra_proposals", 2),
-        "streams": _proposal_dicts(raw, "streams", 8),
-        # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
-        "used_at": str(raw.get("used_at") or "")[:32],
-    }
+    out = _build_proposal_dict(
+        raw, problem=problem, proposal=proposal, origin_kind=origin_kind,
+        author=author, sources=sources, reuse=reuse, risks=risks)
     # 完整性显式标注：缺 evidence/risks/alternatives/touched_paths/
     # expected_benefit 的提案不拒绝，但检查者/评分必须看得出缺了什么，
     # 不能把"没填"读成"查过且没有"。
@@ -464,6 +487,61 @@ class HttpFetcher:
         return [d for d in docs if d["url"]]
 
 
+def _doc_license(d: dict) -> str:
+    return str(d.get("license") or "")
+
+
+def _doc_blockers(d: dict, license_id: str) -> list[str]:
+    """外部方案不能直接借鉴的硬信号（许可证/归档/无摘要）。"""
+    blockers = []
+    if d.get("kind") == "github" and license_id in ("", "None",
+                                                    "NOASSERTION"):
+        blockers.append("许可证不清晰")
+    if d.get("archived"):
+        blockers.append("仓库已归档")
+    if not str(d.get("summary") or "").strip():
+        blockers.append("无摘要证据")
+    return blockers
+
+
+def _doc_evidence(d: dict, cover: float, blockers: list[str],
+                  license_id: str) -> list[str]:
+    """单条文档的证据行：来源、覆盖率、阻断项、stars/license、摘要。"""
+    return [
+        f"{d['kind']} {d['url']}",
+        f"相关性覆盖率 {cover:.2f}"
+        + (f"；阻断项：{'、'.join(blockers)}" if blockers else "")
+        + (f"；stars={d.get('stars')} license={license_id}"
+           if d.get("kind") == "github" else "")
+        + f"；摘要：{d.get('summary', '')[:200]}",
+    ]
+
+
+def _default_analyzer_proposal(task: dict, d: dict, cover: float,
+                               blockers: list[str], license_id: str,
+                               mode: str, verb: str) -> dict:
+    """把单条外部文档的相关性判定组装成 proposal 结构。"""
+    title_or_url = d['title'] or d['url']
+    return {
+        "problem": f"能力缺口「{task['gap']}」：外部方案 {title_or_url} "
+                   f"与自身现状（{task['baseline']}）的差距未评估",
+        "proposal": f"{verb} {title_or_url} 的做法：先核对许可证/"
+                    "维护活跃度/依赖，再决定替换或增强自身哪一块；"
+                    "落地前过 discovery 检查者与同预算验证",
+        "evidence": _doc_evidence(d, cover, blockers, license_id),
+        "sources": [d],
+        "diff_vs_self": f"自身：{task['baseline']}；外部："
+                        f"{d.get('summary', '')[:240]}",
+        "reuse_mode": mode,
+        "expected_benefit": "补齐该能力缺口（量化需落地后同预算对比）",
+        "cost": "small" if mode == "reject" else "medium",
+        "risks": ["外部方案与 stdlib-only/不锁死原则冲突时必须 reject",
+                  "许可证不清晰不得 adopt"],
+        "theme": task["theme"],
+        "analyzer": "deterministic",
+    }
+
+
 def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
     """确定性对比分析：相关性打分 → adopt/adapt/reject 提议。
 
@@ -481,41 +559,14 @@ def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
         cover = (sum(1 for w in words if w in text) / len(words)) if words else 0
         # 结构化信号参与判定：无许可证/已归档/无摘要的外部方案，
         # 相关性再高也不 adapt——借鉴的前提是能合法且持续地用。
-        license_id = str(d.get("license") or "")
-        blockers = []
-        if d.get("kind") == "github" and license_id in ("", "None",
-                                                        "NOASSERTION"):
-            blockers.append("许可证不清晰")
-        if d.get("archived"):
-            blockers.append("仓库已归档")
-        if not str(d.get("summary") or "").strip():
-            blockers.append("无摘要证据")
+        license_id = _doc_license(d)
+        blockers = _doc_blockers(d, license_id)
         if cover >= 0.34 and not blockers:
             mode, verb = "adapt", "借鉴改造"
         else:
             mode, verb = "reject", "明确不学"
-        out.append({
-            "problem": f"能力缺口「{task['gap']}」：外部方案 {d['title'] or d['url']} "
-                       f"与自身现状（{task['baseline']}）的差距未评估",
-            "proposal": f"{verb} {d['title'] or d['url']} 的做法：先核对许可证/"
-                        "维护活跃度/依赖，再决定替换或增强自身哪一块；"
-                        "落地前过 discovery 检查者与同预算验证",
-            "evidence": [f"{d['kind']} {d['url']}",
-                         f"相关性覆盖率 {cover:.2f}"
-                         + (f"；阻断项：{'、'.join(blockers)}" if blockers else "")
-                         + (f"；stars={d.get('stars')} license={license_id}"
-                            if d.get("kind") == "github" else "")
-                         + f"；摘要：{d.get('summary', '')[:200]}"],
-            "sources": [d],
-            "diff_vs_self": f"自身：{task['baseline']}；外部：{d.get('summary', '')[:240]}",
-            "reuse_mode": mode,
-            "expected_benefit": "补齐该能力缺口（量化需落地后同预算对比）",
-            "cost": "small" if mode == "reject" else "medium",
-            "risks": ["外部方案与 stdlib-only/不锁死原则冲突时必须 reject",
-                      "许可证不清晰不得 adopt"],
-            "theme": task["theme"],
-            "analyzer": "deterministic",
-        })
+        out.append(_default_analyzer_proposal(
+            task, d, cover, blockers, license_id, mode, verb))
     return out
 
 
@@ -603,11 +654,8 @@ def _default_model_runner(prompt: str, *, timeout_s: int) -> str:
     return res.out
 
 
-def _model_item_proposal(item: dict, bounded: list[dict], task: dict):
-    """校验单条模型提议：来源编号必须落在实际文档内，reuse_mode 必须合法。
-
-    不可核对来源或没有明确复用判定时返回 None（整条丢弃，不修补）。
-    """
+def _picked_sources(item: dict, bounded: list[dict]) -> list[dict]:
+    """把模型给的来源编号解析成实际文档（越界/非数字编号跳过）。"""
     idx = item.get("source_indexes") or item.get("sources") or []
     picked = []
     for x in idx if isinstance(idx, list) else [idx]:
@@ -617,21 +665,37 @@ def _model_item_proposal(item: dict, bounded: list[dict], task: dict):
             continue
         if 1 <= n <= len(bounded):
             picked.append(bounded[n - 1])
+    return picked
+
+
+def _model_evidence(item: dict, picked: list[dict]) -> list:
+    """模型显式 evidence 优先；为空时回退到引用文档的 kind/url。"""
+    evidence = [str(e) for e in (item.get("evidence") or [])][:6]
+    if evidence:
+        return evidence
+    return [f"{d['kind']} {d['url']}" for d in picked]
+
+
+def _model_item_proposal(item: dict, bounded: list[dict], task: dict):
+    """校验单条模型提议：来源编号必须落在实际文档内，reuse_mode 必须合法。
+
+    不可核对来源或没有明确复用判定时返回 None（整条丢弃，不修补）。
+    """
+    picked = _picked_sources(item, bounded)
     if not picked:
         return None  # 无可核对来源 = 伪造风险，整条丢弃不修补
     mode = str(item.get("reuse_mode") or "").strip().lower()
     if mode not in REUSE_MODES:
         return None  # 模型没给出明确复用判定，不替它猜
     return {
-        "problem": str(item.get("problem") or ""),
-        "proposal": str(item.get("proposal") or ""),
-        "evidence": [str(e) for e in (item.get("evidence") or [])][:6]
-                    or [f"{d['kind']} {d['url']}" for d in picked],
+        "problem": _pstr(item, "problem"),
+        "proposal": _pstr(item, "proposal"),
+        "evidence": _model_evidence(item, picked),
         "sources": picked,
-        "diff_vs_self": str(item.get("diff_vs_self") or ""),
+        "diff_vs_self": _pstr(item, "diff_vs_self"),
         "reuse_mode": mode,
-        "expected_benefit": str(item.get("expected_benefit") or ""),
-        "cost": str(item.get("cost") or "medium"),
+        "expected_benefit": _pstr(item, "expected_benefit"),
+        "cost": _pstr(item, "cost") or "medium",
         "risks": [str(r) for r in (item.get("risks") or [])][:6],
         "theme": task["theme"],
         "analyzer": "model",
@@ -859,27 +923,56 @@ def _metric_weak_themes(failures: Counter, stall: dict, tokens: int,
     return weak
 
 
-def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> dict:
-    """读自身账本与代码，产出可核对的内部指标（不是模型自述）。"""
+def _read_all_attempts(store, topics) -> list:
+    """逐 topic 读 attempt 账本；单个 topic 账坏不拖全表。"""
     rows: list[dict] = []
-    topics = []
-    try:
-        topics = store.list()
-    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到=指标为空，不伪造）
-        topics = []
     for t in topics:
         try:
             rows += read_attempts(store.dir(t.name))
         except Exception:  # noqa: BLE001  # noqa: swallow（单 topic 账坏不拖全表）
             continue
+    return rows
+
+
+def _tokens_total(rows: list[dict]) -> int:
+    return sum(int(r.get("tokens_in") or 0) + int(r.get("tokens_out") or 0)
+               for r in rows)
+
+
+def _stall_assessment(rows: list[dict]):
+    """把 attempt 行映射成 stall 评估所需的 outcome/tokens 形状。"""
+    return assess([{
+        **r,
+        "outcome": ("pass" if r.get("verify_ok") else "fail"),
+        "tokens": int(r.get("tokens_in") or 0)
+        + int(r.get("tokens_out") or 0),
+    } for r in rows])
+
+
+def _window_rows(rows: list[dict], now_ts: float, recent: bool) -> list:
+    """近 7 天（recent=True）或更早的历史窗口（recent=False）。
+
+    只统计有合法 ts 的行；窗口边界与原内联比较完全一致。
+    """
+    cutoff = now_ts - 7 * 86400
+    if recent:
+        return [r for r in rows if float(r.get("ts") or 0) > cutoff]
+    return [r for r in rows
+            if 0 < float(r.get("ts") or 0) <= cutoff]
+
+
+def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> dict:
+    """读自身账本与代码，产出可核对的内部指标（不是模型自述）。"""
+    try:
+        topics = store.list()
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到=指标为空，不伪造）
+        topics = []
+    rows = _read_all_attempts(store, topics)
     summary = summarize(rows)
     failures = _metric_failures(rows)
     disagree = _metric_disagreements(rows)
-    tokens = sum(int(r.get("tokens_in") or 0) + int(r.get("tokens_out") or 0)
-                 for r in rows)
-    stall = assess([{**r, "outcome": ("pass" if r.get("verify_ok") else "fail"),
-                     "tokens": int(r.get("tokens_in") or 0)
-                     + int(r.get("tokens_out") or 0)} for r in rows])
+    tokens = _tokens_total(rows)
+    stall = _stall_assessment(rows)
     phases = Counter(str(getattr(t, "phase", "") or "") for t in topics)
     code = _code_signals(Path(stack_root)) if stack_root else {}
     weak = _metric_weak_themes(failures, stall, tokens, rows)
@@ -887,9 +980,8 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
     # 近 7 天 vs 此前（有 ts 的行）分开算，管理者看的是"在变好
     # 还是变坏"，不是一本永远只增不减的旧账。
     now_ts = time.time()
-    recent = [r for r in rows if float(r.get("ts") or 0) > now_ts - 7 * 86400]
-    prior = [r for r in rows
-             if 0 < float(r.get("ts") or 0) <= now_ts - 7 * 86400]
+    recent = _window_rows(rows, now_ts, True)
+    prior = _window_rows(rows, now_ts, False)
     return {
         "attempts": len(rows), "summary": summary,
         "failure_modes": failures.most_common(5),

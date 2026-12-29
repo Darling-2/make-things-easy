@@ -2178,8 +2178,11 @@ class QuadStepTests(unittest.TestCase):
         self.assertFalse(QC._reservation_expired(live, 1000.0 - 50))
         self.assertTrue(QC._reservation_expired(
             live, 1000.0 + QC.RESERVATION_TTL_S + 1))
-        dead = {"created_at": 1000.0, "owner_pid": 99999999}
-        self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
+        # 死 pid 立即回收仅在 POSIX 可判定：非 POSIX（如 Windows）下
+        # _pid_alive fail-open 恒视为存活，只靠 TTL 回收，不做该断言。
+        if os.name == "posix":
+            dead = {"created_at": 1000.0, "owner_pid": 99999999}
+            self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
 
     def test_reservation_expiry_pid_reuse_start_token(self):
         """P1-2：pid 存活但启动令牌不一致（PID 被复用）可立即回收；
@@ -2210,10 +2213,12 @@ class QuadStepTests(unittest.TestCase):
         legacy = dict(fresh)
         with _patch.object(QC, "_pid_start_token", return_value="different"):
             self.assertFalse(QC._reservation_expired(legacy, 1000.0 + 10))
-        # 死 pid 即便带令牌也立即回收（_pid_alive 先判）。
-        dead = {"created_at": 1000.0, "owner_pid": 99999999,
-                "owner_start": "boot-x"}
-        self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
+        # 死 pid 即便带令牌也立即回收（_pid_alive 先判）；非 POSIX 平台
+        # _pid_alive fail-open 恒视为存活，跳过该断言（仍由 TTL 兜底）。
+        if _os.name == "posix":
+            dead = {"created_at": 1000.0, "owner_pid": 99999999,
+                    "owner_start": "boot-x"}
+            self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
 
     def test_reservation_start_token_recorded_on_write(self):
         """预留写入时自动补 owner_start；显式传入的令牌保留；

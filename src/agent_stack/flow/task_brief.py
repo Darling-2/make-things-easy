@@ -195,27 +195,29 @@ def commit_generated_holdout(store, topic: str, commands, *,
                            quality=quality)
 
 
-def amend_generated_holdout(store, topic: str, commands, *,
-                            reason: str = "",
-                            arbitration: dict | None = None) -> dict:
-    """F1 仲裁后修正生成式 holdout：**只允许删除**与任务书矛盾的命令。
+def _clean_holdout_text(commands) -> list[str]:
+    raw = [str(x or "").strip() for x in (commands or [])]
+    return [x for x in raw if x]
 
-    这是唯一允许改写已承诺生成式判据的通道（用户/intake 判据不可改）；
-    不允许新增或改写命令文本（防按产物偷换判据）。删空则落显式降级。
-    落事件 ``topic.holdout.amended``（只记数量/sha/原因，不记原文）。
-    """
-    existing = load_holdout(store, topic)
+
+def _require_generated_holdout(existing: dict) -> list:
+    """仲裁修正前置校验：来源必须是生成式（或旧版缺省），且有可删命令。"""
     if str(existing.get("source") or "") not in ("generated_verify", ""):
         raise ValueError("只有生成式 holdout 可以仲裁修正")
     old = list(existing.get("commands") or [])
     if not old:
         raise ValueError("没有可仲裁修正的生成式 holdout 命令")
-    new = [str(x or "").strip() for x in (commands or [])]
-    new = [x for x in new if x]
+    return old
+
+
+def _validate_deletion_only(old: list, new: list) -> None:
+    """新列表必须是旧命令的去重子集：不能新增、改写或重复。"""
     if any(c not in old for c in new) or len(set(new)) != len(new):
         raise ValueError("仲裁只能删除现有命令，不能新增/改写")
-    if len(new) == len(old):
-        return existing
+
+
+def _build_amended_record(existing: dict, new: list, reason: str,
+                          arbitration) -> tuple[dict, dict]:
     from agent_stack.flow.holdout_digest import holdout_sha256
     kept_quality = (existing.get("quality")
                     if isinstance(existing.get("quality"), dict) else {})
@@ -231,18 +233,44 @@ def amend_generated_holdout(store, topic: str, commands, *,
         "quality": kept_quality,
         "arbitration": arbitration if isinstance(arbitration, dict) else {},
     }
+    return record, kept_quality
+
+
+def _append_holdout_amended_event(store, topic: str, old: list, new: list,
+                                 record: dict) -> None:
+    if not store.exists(topic):
+        return
+    store.append_event(topic, {
+        "event": "topic.holdout.amended",
+        "removed": len(old) - len(new),
+        "count": len(new),
+        "sha256": record["sha256"],
+        "source": "generated_verify",
+        "reason": record["reason"]})
+
+
+def amend_generated_holdout(store, topic: str, commands, *,
+                            reason: str = "",
+                            arbitration: dict | None = None) -> dict:
+    """F1 仲裁后修正生成式 holdout：**只允许删除**与任务书矛盾的命令。
+
+    这是唯一允许改写已承诺生成式判据的通道（用户/intake 判据不可改）；
+    不允许新增或改写命令文本（防按产物偷换判据）。删空则落显式降级。
+    落事件 ``topic.holdout.amended``（只记数量/sha/原因，不记原文）。
+    """
+    existing = load_holdout(store, topic)
+    old = _require_generated_holdout(existing)
+    new = _clean_holdout_text(commands)
+    _validate_deletion_only(old, new)
+    if len(new) == len(old):
+        return existing
+    record, kept_quality = _build_amended_record(
+        existing, new, reason, arbitration)
     target = store.dir(topic)
     target.mkdir(parents=True, exist_ok=True)
     atomic_json(target / HOLDOUT_JSON, record, indent=2, sort_keys=True,
                 trailing_newline=True)
-    if store.exists(topic):
-        store.append_event(topic, {
-            "event": "topic.holdout.amended",
-            "removed": len(old) - len(new),
-            "count": len(new),
-            "sha256": record["sha256"],
-            "source": "generated_verify",
-            "reason": record["reason"]})
+    _append_holdout_amended_event(store, topic, old, new, record)
     return {"commands": new, "sha256": record["sha256"],
             "source": "generated_verify", "status": record["status"],
             "degraded": not new, "reason": record["reason"],

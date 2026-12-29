@@ -551,16 +551,19 @@ def _provider_key_env(name, spec: dict, issues: list[dict]) -> str:
     return key_env
 
 
-def _provider_credential(name, spec: dict, env: dict, config_dir: Path, *,
-                         env_injected: bool, critical: set[str],
-                         endpoint: dict, flags: dict, key_env: str,
-                         issues: list[dict], secret_files):
-    key_file = _key_file_state(spec, env, config_dir,
-                               env_injected=env_injected,
-                               issues=issues, scope=name)
-    keyless = flags["keyless"]
-    needs_key = (not keyless) and bool(key_env
-                                       or key_file["declared"])
+def _credential_source(key_file: dict) -> str:
+    """key_file 凭据来源标签：已设/明确缺失/未知。"""
+    if key_file["field_set"]:
+        return "key_file"
+    if key_file["field_set"] is False:
+        return "none"
+    return "unknown"
+
+
+def _provider_credential_conflicts(name: str, key_env: str,
+                                   key_file: dict, keyless: bool,
+                                   issues: list[dict]) -> None:
+    """keyless 与凭据声明并存、key_file 遮蔽 key_env 两类提示。"""
     if keyless and (key_env or key_file["declared"]):
         _gw_issue(issues, "provider_keyless_conflict", "warn",
                   f"provider {name} 同时声明 keyless 与 "
@@ -574,45 +577,73 @@ def _provider_credential(name, spec: dict, env: dict, config_dir: Path, *,
                   f"provider {name} key_file 与 key_env 同"
                   "声明：运行时只读 key_file，key_env 闲置",
                   "确认遮蔽是有意的，否则删一侧", name)
+
+
+def _provider_credential_dict(name: str, key_file: dict, key_env: str,
+                               keyless: bool, env: dict,
+                               secret_files, endpoint: dict,
+                               issues: list[dict]) -> dict:
+    """按 keyless/key_file/key_env/无凭据四态构造 credential 行。"""
     if keyless:
-        credential = {"required": False, "set": None,
-                      "source": "keyless", "key_env": key_env
-                      or None, "key_file": key_file}
-    elif key_file["declared"]:
-        credential = {"required": True,
-                      "set": key_file["field_set"],
-                      "source": "key_file"
-                      if key_file["field_set"] else "none"
-                      if key_file["field_set"] is False
-                      else "unknown",
-                      "key_env": key_env or None,
-                      "key_file": key_file}
-    elif key_env:
+        return {"required": False, "set": None,
+                "source": "keyless", "key_env": key_env or None,
+                "key_file": key_file}
+    if key_file["declared"]:
+        return {"required": True,
+                "set": key_file["field_set"],
+                "source": _credential_source(key_file),
+                "key_env": key_env or None, "key_file": key_file}
+    if key_env:
         presence = _secret_presence(env, key_env, secret_files)
-        credential = {"required": True, "set": presence["set"],
-                      "source": presence["source"],
-                      "key_env": key_env, "key_file": key_file}
-    else:
-        credential = {"required": False, "set": None,
-                      "source": "none", "key_env": None,
-                      "key_file": key_file}
-        if endpoint["set"] and not endpoint["loopback"]:
-            _gw_issue(issues, "provider_no_auth_declared",
-                      "info",
-                      f"provider {name} 非回环 endpoint 未声明"
-                      "任何凭据（keyless/key_env/key_file 皆无）",
-                      "免密钥显式写 keyless，要鉴权补 key_env",
-                      name)
-    if needs_key and credential["set"] is False:
-        _gw_issue(issues, "provider_credential_missing",
-                  "warn" if name in critical else "info",
-                  f"provider {name} 凭据未设置"
-                  + (f"（{key_env} 在进程 env/private "
-                     "secrets/stack.env 皆无）" if key_env
-                     and not key_file["declared"] else
-                     "（key_file 字段缺失）"),
-                  "把凭据填进 private/secrets.env 或进程 env"
-                  "（值不要写进 providers.json）", name)
+        return {"required": True, "set": presence["set"],
+                "source": presence["source"],
+                "key_env": key_env, "key_file": key_file}
+    credential = {"required": False, "set": None, "source": "none",
+                  "key_env": None, "key_file": key_file}
+    if endpoint["set"] and not endpoint["loopback"]:
+        _gw_issue(issues, "provider_no_auth_declared",
+                  "info",
+                  f"provider {name} 非回环 endpoint 未声明"
+                  "任何凭据（keyless/key_env/key_file 皆无）",
+                  "免密钥显式写 keyless，要鉴权补 key_env",
+                  name)
+    return credential
+
+
+def _provider_missing_issue(name: str, critical: set, key_env: str,
+                            key_file: dict, needs_key: bool,
+                            credential: dict, issues: list[dict]) -> None:
+    """需要凭据但实际未设置时，按 key_env/key_file 给出缺失说明。"""
+    if not (needs_key and credential["set"] is False):
+        return
+    detail = (f"（{key_env} 在进程 env/private "
+              "secrets/stack.env 皆无）"
+              if key_env and not key_file["declared"]
+              else "（key_file 字段缺失）")
+    _gw_issue(issues, "provider_credential_missing",
+              "warn" if name in critical else "info",
+              f"provider {name} 凭据未设置" + detail,
+              "把凭据填进 private/secrets.env 或进程 env"
+              "（值不要写进 providers.json）", name)
+
+
+def _provider_credential(name, spec: dict, env: dict, config_dir: Path, *,
+                         env_injected: bool, critical: set[str],
+                         endpoint: dict, flags: dict, key_env: str,
+                         issues: list[dict], secret_files):
+    key_file = _key_file_state(spec, env, config_dir,
+                               env_injected=env_injected,
+                               issues=issues, scope=name)
+    keyless = flags["keyless"]
+    needs_key = (not keyless) and bool(key_env
+                                       or key_file["declared"])
+    _provider_credential_conflicts(
+        name, key_env, key_file, keyless, issues)
+    credential = _provider_credential_dict(
+        name, key_file, key_env, keyless, env, secret_files,
+        endpoint, issues)
+    _provider_missing_issue(
+        name, critical, key_env, key_file, needs_key, credential, issues)
     return key_file, keyless, needs_key, credential
 
 

@@ -262,30 +262,41 @@ def task_track(task: dict) -> str:
 EXECUTION_MODES = frozenset({"direct", "standard", "full"})
 
 
-def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
-    """把 C1 计划归一为三档执行模式；direct 仅在存在 executor 任务时生效。"""
+def _initial_execution_mode(plan: dict, tasks: list[dict]) -> str:
+    """按显式配置 → fast_path → 单 executor 任务的顺序初判模式。"""
     raw = str((plan or {}).get("execution_mode") or "").strip().lower()
     if raw in EXECUTION_MODES:
-        mode = raw
-    elif bool((plan or {}).get("fast_path")):
-        mode = "direct"
-    elif len(tasks) == 1 and tasks[0].get("kind") == "executor":
-        mode = "direct"
-    else:
-        mode = "standard"
+        return raw
+    if bool((plan or {}).get("fast_path")):
+        return "direct"
+    if len(tasks) == 1 and tasks[0].get("kind") == "executor":
+        return "direct"
+    return "standard"
+
+
+def _direct_blocked_by_explorer_mix(tasks: list[dict]) -> bool:
+    """无 executor 或混入 explorer 时不允许 direct（混合计划需探索先行）。"""
+    return (not any(t.get("kind") == "executor" for t in tasks)
+            or any(t.get("kind") == "explorer" for t in tasks))
+
+
+def _direct_blocked_by_missing_verify(tasks: list[dict]) -> bool:
+    """存在无客观验收命令的 executor 时不能零审查直通（rubric-only 不够）。"""
+    return any(
+        t.get("kind") == "executor"
+        and not [c for c in (t.get("verify_commands") or [])
+                 if str(c).strip()]
+        for t in tasks)
+
+
+def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
+    """把 C1 计划归一为三档执行模式；direct 仅在存在 executor 任务时生效。"""
+    mode = _initial_execution_mode(plan, tasks)
     if mode == "direct" and (
-            not any(t.get("kind") == "executor" for t in tasks)
-            or any(t.get("kind") == "explorer" for t in tasks)):
+            _direct_blocked_by_explorer_mix(tasks)
+            or _direct_blocked_by_missing_verify(tasks)):
         # direct = 单会话探+写+自测；带 explorer 的混合计划退回 standard，
-        # 避免静默跳过探索任务。
-        return "standard"
-    if mode == "direct" and any(
-            t.get("kind") == "executor"
-            and not [c for c in (t.get("verify_commands") or [])
-                     if str(c).strip()]
-            for t in tasks):
-        # direct 跳过模型审查的前提是客观验收存在。rubric-only 只能证明
-        # 执行者自述符合清单，不能零审查直通；升为 standard 保留 E1。
+        # 避免静默跳过探索任务；rubric-only 也只能证明自述，保留 E1。
         return "standard"
     return mode
 
@@ -346,28 +357,26 @@ def _normalize_verify(task_id: str, item: dict) -> list[str]:
     return verify
 
 
-def _normalize_task(item, i: int, ids: set) -> dict:
-    if not isinstance(item, dict):
-        raise TaskPlanError(f"第 {i} 个 task 不是 object")
-    task_id = _normalize_task_id(item, i, ids)
+def _normalize_kind(item: dict, task_id: str) -> str:
     kind = _plain(item.get("kind") or item.get("role_phase")
                   or item.get("agent") or "executor",
                   field="kind", task_id=task_id).lower()
-    kind = "explorer" if kind in {"explore", "research", "explorer"} else "executor"
+    return ("explorer" if kind in {"explore", "research", "explorer"}
+            else "executor")
+
+
+def _normalize_goal(item: dict, task_id: str) -> str:
     goal = _plain(item.get("goal") or item.get("part"),
                   field="goal", task_id=task_id)
     if not goal:
         raise TaskPlanError(f"{task_id}: 缺少 goal")
-    deps = _normalize_deps(task_id, item.get("depends_on"))
-    verify = _normalize_verify(task_id, item)
-    rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
-                     or item.get("acceptance_rubric"), task_id)
-    write_set = _relative_write_set(item.get("write_set"), task_id)
-    if kind == "explorer" and not write_set:
-        # 调查结论不能只藏在被截断的会话回复里：没有声明写集时给一个
-        # 默认调查文档，让 C2/下游能读到完整证据（真实 e2e 2026-12-28：
-        # explorer write_set 为空，输出在验收材料里被截断导致证据覆盖降级）。
-        write_set = [f"INVESTIGATION-{task_id}.md"]
+    return goal
+
+
+def _build_task_record(*, task_id: str, kind: str, goal: str, deps: list,
+                       verify: list, rubric: str, write_set: list,
+                       item: dict) -> dict:
+    """组装归一化 task 字典；语义字段与未知字段有界透传，不做白名单丢弃。"""
     return {
         "id": task_id, "kind": kind, "goal": goal[:_MAX_TEXT],
         # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
@@ -412,6 +421,27 @@ def _normalize_task(item, i: int, ids: set) -> dict:
                   if k not in TASK_FIELDS
                   and k not in TASK_FIELD_ALIASES},
     }
+
+
+def _normalize_task(item, i: int, ids: set) -> dict:
+    if not isinstance(item, dict):
+        raise TaskPlanError(f"第 {i} 个 task 不是 object")
+    task_id = _normalize_task_id(item, i, ids)
+    kind = _normalize_kind(item, task_id)
+    goal = _normalize_goal(item, task_id)
+    deps = _normalize_deps(task_id, item.get("depends_on"))
+    verify = _normalize_verify(task_id, item)
+    rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
+                     or item.get("acceptance_rubric"), task_id)
+    write_set = _relative_write_set(item.get("write_set"), task_id)
+    if kind == "explorer" and not write_set:
+        # 调查结论不能只藏在被截断的会话回复里：没有声明写集时给一个
+        # 默认调查文档，让 C2/下游能读到完整证据（真实 e2e 2026-12-28：
+        # explorer write_set 为空，输出在验收材料里被截断导致证据覆盖降级）。
+        write_set = [f"INVESTIGATION-{task_id}.md"]
+    return _build_task_record(
+        task_id=task_id, kind=kind, goal=goal, deps=deps, verify=verify,
+        rubric=rubric, write_set=write_set, item=item)
 
 
 def _validate_task_graph(tasks: list[dict]) -> None:
@@ -464,31 +494,29 @@ def normalize_plan(plan: dict) -> list[dict]:
     _validate_task_graph(tasks)
     return tasks
 
-def ready_wave(tasks: list[dict], *, kind: str, completed: set[str],
-               parallel_enabled: bool = True,
-               max_parallel: int = DEFAULT_MAX_PARALLEL) -> list[dict]:
-    """返回一个稳定 wave。
-
-    默认并行：同阶段无依赖的探索任务全部默认并发；执行任务写集不重叠
-    （或未声明写集）默认并发，显式 `parallel: false` 才串行。写集仅作
-    软分工建议——冲突留给乐观合并与汇总 Agent 解决，真实并发度由容量准入
-    决定，不在这里硬卡死。
-    """
-    pending = [t for t in tasks if t["kind"] == kind and t["id"] not in completed]
-    ready = [t for t in pending if set(t["depends_on"]).issubset(completed)]
-    if not ready:
-        return []
+def _wave_cap(max_parallel) -> int:
     if isinstance(max_parallel, bool):
+        return 1
+    try:
+        cap = int(max_parallel)
+    except (TypeError, ValueError):
         cap = 1
-    else:
-        try:
-            cap = int(max_parallel)
-        except (TypeError, ValueError):
-            cap = 1
-    cap = max(1, min(8, cap))
-    first = ready[0]
-    if not _flag(parallel_enabled) or cap <= 1 or not _flag(first.get("parallel", True)):
-        return [first]
+    return max(1, min(8, cap))
+
+
+def _parallel_wave_allowed(first: dict, parallel_enabled: bool,
+                           cap: int) -> bool:
+    return (_flag(parallel_enabled) and cap > 1
+            and _flag(first.get("parallel", True)))
+
+
+def _extend_wave(ready: list[dict], first: dict, kind: str,
+                 cap: int) -> list[dict]:
+    """按容量与写集重叠规则把后续 ready 任务并入 wave。
+
+    explorer 不做写集冲突判断（调查产物默认追加）；executor 写集重叠则
+    留给乐观合并/汇总解决，本函数只决定是否同波并发。
+    """
     wave = [first]
     writes = list(first.get("write_set") or [])
     for task in ready[1:]:
@@ -505,6 +533,28 @@ def ready_wave(tasks: list[dict], *, kind: str, completed: set[str],
             wave.append(task)
             writes.extend(candidate)
     return wave
+
+
+def ready_wave(tasks: list[dict], *, kind: str, completed: set[str],
+               parallel_enabled: bool = True,
+               max_parallel: int = DEFAULT_MAX_PARALLEL) -> list[dict]:
+    """返回一个稳定 wave。
+
+    默认并行：同阶段无依赖的探索任务全部默认并发；执行任务写集不重叠
+    （或未声明写集）默认并发，显式 `parallel: false` 才串行。写集仅作
+    软分工建议——冲突留给乐观合并与汇总 Agent 解决，真实并发度由容量准入
+    决定，不在这里硬卡死。
+    """
+    pending = [t for t in tasks
+               if t["kind"] == kind and t["id"] not in completed]
+    ready = [t for t in pending if set(t["depends_on"]).issubset(completed)]
+    if not ready:
+        return []
+    cap = _wave_cap(max_parallel)
+    first = ready[0]
+    if not _parallel_wave_allowed(first, parallel_enabled, cap):
+        return [first]
+    return _extend_wave(ready, first, kind, cap)
 
 
 def task_result(task_id: str, *, status: str, output: str = "",

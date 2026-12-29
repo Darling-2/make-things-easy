@@ -58,6 +58,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/quad_contracts.py`、`flow/quad_governance.py` | 跨分支契约协商/导出；树外 Topic Manager 干预队列 |
 | `flow/recovery_policy.py`、`flow/progress_ledger.py`、`flow/context_allocation.py` | 恢复策略、进展账本、上下文分配 |
 | `flow/checker_panel.py`、`flow/holdout_quality.py` | 检查者面板（opt-in）、留出验收质量 |
+| `flow/decision_gate.py` / `decision_gate_approval.py` | 决策 gate 状态机、超时/裁决/工具审批；审批超时、字段、文案与 claim 原语拆在 approval helper |
+| `flow/plan_check.py` / `plan_check_verify.py` | 计划验收命令/占位符/shell 片段质量检查；正则与 shell 解析 helper 拆在 verify 模块 |
 | `contracts/unit_spec.py、contracts/port.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
 | `flow/orca_bridge.py` | Orca 编排桥：Topic↔Run/Unit↔Task/attempt↔Dispatch 幂等映射、`prepare_dispatch`（只建 Run+Task）/`create_dispatch`/`wait_for_done`、check 收件箱事件归一化与游标、worker_done 只作证据、question/escalation 建 gate、alive/exited/unknown 存活语义与 divergence 对账；`quad_runner._maybe_orca_dispatch` 默认关闭接线 |
@@ -93,7 +95,8 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `core/execution.py` | CLI 引擎模板、bin 解析、`session_id_regex` |
 | `core/sandbox_policy.py` | 沙箱策略：Linux fail-closed，其他平台显式降级 |
 | `flow/workspace.py` | 项目级工作区、写锁、提交/合并、write-set 校验 |
-| `runtime/sandbox.py` | bwrap 沙箱，fail-closed；命令词表拦截 + 不可绕过硬黑名单（`hard_deny_reason`：清盘/fork bomb/写块设备/关机，approval=off 也拒绝） |
+| `runtime/sandbox.py` / `sandbox_env.py` | bwrap 沙箱，fail-closed；命令词表拦截 + 不可绕过硬黑名单（`hard_deny_reason`：清盘/fork bomb/写块设备/关机，approval=off 也拒绝）；环境白名单、PATH 清洗与 pydeps bootstrap 在 `sandbox_env.py` |
+| `runtime/ast_executor.py` / `ast_executor_code.py` / `ast_executor_support.py` | 受限 AST 执行器；代码解析/超时入口在 `ast_executor_code.py`，授权导入、异常、安全求值原语在 `ast_executor_support.py` |
 | `ports/masking.py` | 出站脱敏：敏感值（密钥/私钥/token/DSN/JWT/邮箱/卡号）→ 稳定 keyed-hash 占位符（同值同号保 prompt prefix cache），回包/工具参数/流式分片还原；默认关（`AGENT_STACK_OUTBOUND_MASK`） |
 | `runtime/capacity.py` / `admission.py` | 并发/内存准入 |
 | `runtime/capability_host.py` | 外部能力绑定宿主（Magpie/Orca 等）：三模式解析、探活与缓存、降级原因、不可信任务拒绝；只负责“谁提供能力”，不替业务执行 |
@@ -121,7 +124,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | 模块 | 职责 |
 |---|---|
 | `gateways/model/providers.py` | provider 注册表 |
-| `gateways/model/policy.py` | 按 kind 排行、家族排除、策略（429 计 `rate_fails` 不增 `fails`，真无响应连败升级冷却） |
+| `gateways/model/policy.py` / `policy_scoring/tuning.py` | 按 kind 排行、家族排除、策略（429 计 `rate_fails` 不增 `fails`，真无响应连败升级冷却）；租约、亲和等待与冷却台阶等可调常量/解释函数在 `policy_scoring/tuning.py` |
 | `gateways/model/failure.py` | 统一失败证据分类（429/额度/鉴权/下线/无响应/过载/传输/垃圾/UNKNOWN）与 Retry-After 解析，纯函数零依赖 |
 | `gateways/model/magpie.py` | Magpie 供给适配：能力绑定解析、base_url/密钥、稳定 `X-Magpie-Session`、`/api/providers` Rest（支持 `admin_url` + `MAGPIE_WEB_KEY` Cookie，真机 0.1.7433 核实）与 `/v1/magpie/route` 真实证据、忙/下线判定 |
 | `gateways/model/rateplan.py` | 额度/限速/冷却 |
@@ -147,15 +150,17 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | 模块 | 职责 |
 |---|---|
 | `apps/console.py` | 控制台只读数据层（`_needs_human` 等只读账本原语拆分到 `apps/needs_human.py`，由 console/diagnostics 共用） |
+| `apps/console_outbox.py` | 控制台外部投递回执箱只读投影：pending/sent/failed/dead 归并桶、原始计数与 unknown 容错、字段裁剪/过滤/分页及 GET 路由；与待人工审批的 `store/outbox.py` 区分 |
 | `apps/amendment_ledger.py` | 任务书修订账本只读层，供 amendment 与 cockpit 共用（打破循环依赖） |
 | `apps/activity.py` | 活动流水 |
 | `ops/engine.py` | 唯一 driver 租约 |
-| `ops/checker.py` / `reviewlog.py` | 检查者调用与评审账 |
+| `ops/checker.py` / `checker_gate_prompts.py` / `reviewlog.py` | 检查者调用、裁决归一与评审账；各闸门系统提示、schema、问题模板在 `checker_gate_prompts.py`（`GATE_SCHEMA` 保留在 `checker.py` 供静态副本检查） |
 | `ops/docscheck.py` / `hygiene.py` | 文档/卫生闸 |
 | `ops/privacy.py` | 发布前密钥/个人信息扫描（`scripts/privacy-scan.py` 的核心） |
 | `ops/loopd.py` / `manager.py` | 常驻壳与管理巡检 |
 | `ops/dispatch.py` / `verdicts.py` / `ledger_rotate.py` | 派发、结论校验、账本轮转 |
 | `apps/console.py`、`apps/cockpit.py`、`apps/diagnostics.py`（共享原语 `diagnostics_common.py`、检查组 `diagnostics_checks.py`）、`apps/config_cli.py`、`apps/bootstrap.py`、`apps/onboarding.py`、`apps/swarm_doctor.py`、`apps/swarm_views.py` | 控制台数据层、驾驶舱、体检、配置 CLI、引导、Swarm 诊断/视图 |
+| `scripts/agent-dashboard.py` / `agent_dashboard_http.py` | 本地控制台 HTTP 服务；CSP/安全响应头与 ETag 条件请求协商在 `agent_dashboard_http.py` |
 
 ## 4. 一次任务的拓扑
 

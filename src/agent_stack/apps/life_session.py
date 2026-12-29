@@ -86,6 +86,62 @@ def _session_read_only(role: str) -> tuple[Path, ...]:
     return tuple(p for p in _role_read if p.exists())
 
 
+def _prepare_session_target(writable, spec):
+    """可写目录：显式参数优先，否则用角色默认；先建目录供 bwrap bind。
+
+    建不出来（权限/路径问题）时降级为不挂可写目录，而不是让整个会话失败。
+    """
+    target = writable if writable is not None else spec.get("writable")
+    if target is not None:
+        try:
+            target = Path(target)
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            target = None
+    return target
+
+
+def _prepare_session_workdir(workdir):
+    """cwd 一律是仓库根；建不出来时退到 life 目录。"""
+    wd = workdir or _H().STACK
+    try:
+        wd.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        wd = _H().LIFE
+    return wd
+
+
+def _build_session_argv(prompt: str, profile: str, toolsets: str,
+                        model: str) -> list[str]:
+    """拼 hermes 启动参数；工具集只有一份来源（capabilities）。"""
+    hermes = str(_H().HOME / ".local" / "bin" / "hermes")
+    inner = [hermes, "--profile", profile]
+    if toolsets:
+        inner += ["-t", toolsets]
+    inner += ["-z", prompt]
+    if model:
+        inner += ["-m", model]
+    return inner
+
+
+def _wait_session_result(argv, wd, profile: str, timeout: float,
+                         t_start: float):
+    """等会话结束；启动/等待异常返回 (错误文本, -1)，超时原样带出原因。"""
+    try:
+        rc, out = _H().LIVE.wait_session(
+            argv, _H().STACK, env={**os.environ, "AGENT_STACK_DEPTH": "1",
+                              "AGENT_STACK_SELF": "life"},
+            profile=profile, since=t_start, session_cwd=str(wd),
+            operator_timeout=float(timeout or 0))
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}", -1
+    if rc == 124 and out:
+        # 走到这里只有两种：会话账本判定为 orphaned（没有合法持有者），
+        # 或者运维显式设了上限。原因由 liveness 写在 out 里，原样带出去。
+        return out, rc
+    return (out or "").strip(), rc
+
+
 def agent_session(prompt: str, *, role: str, model: str = "",
                   writable: Path | None = None,
                   hide: tuple[Path, ...] = (), timeout: float = 0,
@@ -115,15 +171,8 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     hide = tuple(hide or spec.get("hide") or ())
     # 可写目录：调用方显式给优先，否则用角色默认（propose/audit/explore）。
     # 目录先建出来：bwrap 的 `--bind` 要求目标存在，不存在会直接失败。
-    target = writable if writable is not None else spec.get("writable")
-    if target is not None:
-        try:
-            target = Path(target)
-            target.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            target = None
+    target = _prepare_session_target(writable, spec)
 
-    hermes = str(_H().HOME / ".local" / "bin" / "hermes")
     # **盲审不能和实现者共用一个 profile。**
     # 实现者用 `life` profile，`state.db` 里存着完整执行会话；审计带工具后
     # 如果也绑 `profiles/life`，它可以直接读那个库，`attempts/` 不挂载
@@ -131,12 +180,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     # 审计改用 worker profile（任务线执行者用的那个），它看不到
     # life 实现者的历史；每条审计都是 `-z` 新会话，也不续审计自己的历史。
     profile = _H()._session_profile(role)
-    inner = [hermes, "--profile", profile]
-    if toolsets:
-        inner += ["-t", toolsets]
-    inner += ["-z", prompt]
-    if model:
-        inner += ["-m", model]
+    inner = _build_session_argv(prompt, profile, toolsets, model)
 
     # **cwd 一律是仓库根**，不是可写目录。
     #
@@ -145,11 +189,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     # 因为 cwd 被设成了 `~/life/notes`。仓库是显式 overlay 挂着的，绝对路径能读，
     # 但相对路径全废。**给了工具却给错工作目录，等于工具没用。**
     # 可写目录靠 `--bind` 单独挂，不靠 cwd。
-    wd = workdir or _H().STACK
-    try:
-        wd.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        wd = _H().LIFE
+    wd = _prepare_session_workdir(workdir)
 
     writable_paths = tuple(
         p for p in (_H()._profile_dir(profile), target) if p is not None)
@@ -169,19 +209,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     if "降级" in note or "未隔离" in note:
         print(f"            ! {role} 会话沙箱{note}")
     t_start = time.time()
-    try:
-        rc, out = _H().LIVE.wait_session(
-            argv, _H().STACK, env={**os.environ, "AGENT_STACK_DEPTH": "1",
-                              "AGENT_STACK_SELF": "life"},
-            profile=profile, since=t_start, session_cwd=str(wd),
-            operator_timeout=float(timeout or 0))
-    except Exception as exc:  # noqa: BLE001
-        return f"{type(exc).__name__}: {exc}", -1
-    if rc == 124 and out:
-        # 走到这里只有两种：会话账本判定为 orphaned（没有合法持有者），
-        # 或者运维显式设了上限。原因由 liveness 写在 out 里，原样带出去。
-        return out, rc
-    return (out or "").strip(), rc
+    return _wait_session_result(argv, wd, profile, timeout, t_start)
 
 
 def explore_report(aid: str = "") -> str:

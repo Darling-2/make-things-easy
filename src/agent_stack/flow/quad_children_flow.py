@@ -120,54 +120,67 @@ def _remaining_budget_ratio(ctx: QuadContext, u: QuadUnit):
     return None
 
 
+def _unmet_acceptance(x: QuadUnit, spec: dict, prev: dict) -> list[str]:
+    """取未达标验收项；历史无记录时从 spec 验收字段兜底，再退化为目标描述。"""
+    unmet = [str(v).strip() for v in
+             (prev.get("unmet_acceptance") or []) if str(v).strip()]
+    if unmet:
+        return unmet
+    acc = str(spec.get("acceptance")
+              or (spec.get("child_contract") or {}).get(
+                  "acceptance") or "").strip()
+    return [acc] if acc else [f"子目标未达成：{x.goal}"]
+
+
+def _build_one_failed_row(x: QuadUnit, prev: dict, remaining_ratio,
+                          has_completed_siblings: bool) -> dict:
+    """构造单个失败分支的瘦身落账行（含确定性恢复建议）。"""
+    from agent_stack.flow import recovery_policy as RP
+    spec = dict(x.spec or {})
+    unmet = _unmet_acceptance(x, spec, prev)
+    disposition = str(prev.get("disposition") or "")
+    auto = bool(prev.get("auto"))
+    # 不自动落 degraded：父级应先有机会隔离失败分支换策略
+    # 重试（replaced_by）或显式降级；自动处置会短路恢复路径。
+    # 行保持瘦身：完整 spec 会撑爆父级 prompt 预算并截断
+    # unit_id，父级就无法引用失败分支做替代/处置。
+    _rec = RP.recommend(
+        RP.classify_failure(x.failure_reason,
+                            getattr(x, "checks", None)),
+        remaining_ratio=remaining_ratio,
+        evidence_coverage=spec.get("evidence_coverage"),
+        attempts=sum(int(v or 0) for v in
+                     (getattr(x, "rounds", None) or {}).values()),
+        has_completed_siblings=has_completed_siblings,
+        infra_streak=int(getattr(x, "infra_streak", 0) or 0))
+    _override = RP.override_record(_rec, disposition)
+    return {
+        "unit_id": x.unit_id, "goal": x.goal,
+        "failure_reason": x.failure_reason,
+        "kind": str(spec.get("kind") or ""),
+        "deliverable": str(spec.get("deliverable") or ""),
+        "disposition": disposition, "auto": auto,
+        "unmet_acceptance": unmet,
+        "replaced_by": str(prev.get("replaced_by") or ""),
+        "recovery_recommendation": _rec,
+        **({"recovery_override": _override} if _override else {}),
+    }
+
+
 def _build_failed_rows(ctx: QuadContext, u: QuadUnit,
                        children: list[QuadUnit], failed: list[QuadUnit],
                        prior: dict):
-    from agent_stack.flow import recovery_policy as RP
     # 恢复策略建议：失败分类×剩余预算×证据覆盖的确定性默认
     # 路径落账，父级可推翻但推翻落 override 记录（见
     # recovery_policy）。剩余比取收敛压力比补数，无帽为未知。
-    _remaining_ratio = _remaining_budget_ratio(ctx, u)
-    _has_siblings = any(
+    remaining_ratio = _remaining_budget_ratio(ctx, u)
+    has_siblings = any(
         c.phase == QuadPhase.COMPLETED.value for c in children)
     failed_rows = []
     for x in failed:
         prev = prior.get(x.unit_id) or {}
-        spec = dict(x.spec or {})
-        unmet = [str(v).strip() for v in
-                 (prev.get("unmet_acceptance") or []) if str(v).strip()]
-        if not unmet:
-            acc = str(spec.get("acceptance")
-                      or (spec.get("child_contract") or {}).get(
-                          "acceptance") or "").strip()
-            unmet = [acc] if acc else [f"子目标未达成：{x.goal}"]
-        disposition = str(prev.get("disposition") or "")
-        auto = bool(prev.get("auto"))
-        # 不自动落 degraded：父级应先有机会隔离失败分支换策略
-        # 重试（replaced_by）或显式降级；自动处置会短路恢复路径。
-        # 行保持瘦身：完整 spec 会撑爆父级 prompt 预算并截断
-        # unit_id，父级就无法引用失败分支做替代/处置。
-        _rec = RP.recommend(
-            RP.classify_failure(x.failure_reason,
-                                getattr(x, "checks", None)),
-            remaining_ratio=_remaining_ratio,
-            evidence_coverage=spec.get("evidence_coverage"),
-            attempts=sum(int(v or 0) for v in
-                         (getattr(x, "rounds", None) or {}).values()),
-            has_completed_siblings=_has_siblings,
-            infra_streak=int(getattr(x, "infra_streak", 0) or 0))
-        _override = RP.override_record(_rec, disposition)
-        failed_rows.append({
-            "unit_id": x.unit_id, "goal": x.goal,
-            "failure_reason": x.failure_reason,
-            "kind": str(spec.get("kind") or ""),
-            "deliverable": str(spec.get("deliverable") or ""),
-            "disposition": disposition, "auto": auto,
-            "unmet_acceptance": unmet,
-            "replaced_by": str(prev.get("replaced_by") or ""),
-            "recovery_recommendation": _rec,
-            **({"recovery_override": _override} if _override else {}),
-        })
+        failed_rows.append(
+            _build_one_failed_row(x, prev, remaining_ratio, has_siblings))
     return failed_rows
 
 

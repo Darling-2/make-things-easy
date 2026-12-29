@@ -175,22 +175,35 @@ def _save(state: JsonState, record: dict) -> None:
         raise OSError("aggregation_journal_not_durable")
 
 
-def _spec(plan: dict, uid: str) -> tuple[dict, list[str], list[str]]:
+def _find_declared_unit(plan: dict, uid: str) -> dict:
+    """定位唯一且身份匹配的 topic 子 Unit 声明。"""
     units = plan.get("units", [])
     if not isinstance(units, list):
         raise ValueError("child_export_units_not_list")
-    matches = [u for u in units if isinstance(u, dict) and u.get("unit_id") == uid]
+    matches = [u for u in units
+               if isinstance(u, dict) and u.get("unit_id") == uid]
     if len(matches) != 1 or not isinstance(matches[0], dict):
         raise ValueError("child_export_declaration_missing_or_ambiguous")
     spec = matches[0]
-    if spec.get("unit_kind", "topic") != "topic" or spec.get("unit_id", uid) != uid:
+    if spec.get("unit_kind", "topic") != "topic" \
+            or spec.get("unit_id", uid) != uid:
         raise ValueError("child_export_declaration_identity_mismatch")
+    return spec
+
+
+def _validated_write_paths(spec: dict) -> list[str]:
+    """写集必须非空、可相对化且无重复。"""
     paths = spec.get("write_set")
     if not isinstance(paths, list) or not paths:
         raise ValueError("child_export_write_set_missing")
     paths = [_relative(p) for p in paths]
     if len(paths) != len(set(paths)):
         raise ValueError("child_export_duplicate_path")
+    return paths
+
+
+def _acceptance_commands(spec: dict) -> list[str]:
+    """acceptance 归一为命令字符串列表；字符串会包成单元素列表。"""
     acceptance = spec.get("acceptance")
     if isinstance(acceptance, str):
         acceptance = [acceptance]
@@ -202,6 +215,13 @@ def _spec(plan: dict, uid: str) -> tuple[dict, list[str], list[str]]:
         if not isinstance(cmd, str) or not cmd.strip():
             raise ValueError("child_export_acceptance_invalid")
         commands.append(cmd.strip())
+    return commands
+
+
+def _spec(plan: dict, uid: str) -> tuple[dict, list[str], list[str]]:
+    spec = _find_declared_unit(plan, uid)
+    paths = _validated_write_paths(spec)
+    commands = _acceptance_commands(spec)
     return spec, paths, commands
 
 

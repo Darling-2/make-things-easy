@@ -144,6 +144,38 @@ def _as_int(value, default: int) -> tuple[int, bool]:
     return int(round(f)), True
 
 
+def _parse_order(raw_order, known_set: set,
+                 default_order: list[str]) -> tuple[list[str], bool]:
+    """过滤出已知且去重的任务 id；无有效项时回退默认序，再补齐缺失项。"""
+    order: list[str] = []
+    order_valid = False
+    if isinstance(raw_order, list):
+        for x in raw_order:
+            tid = str(x).strip()
+            if tid in known_set and tid not in order:
+                order.append(tid)
+        # 部分有效也算有效：缺的按默认序补，顺序仍由模型主导。
+        order_valid = bool(order)
+    if not order_valid:
+        order = list(default_order)
+    for tid in default_order:
+        if tid not in order:
+            order.append(tid)
+    return order, order_valid
+
+
+def _fallback_reason(order_valid: bool, mp_valid: bool,
+                     used_model: bool) -> str:
+    """模型未给自由文本 reason 时，按实际生效字段生成审计说明。"""
+    if order_valid and not mp_valid:
+        return "模型只给了顺序"
+    if mp_valid and not order_valid:
+        return "模型只给了并发"
+    if used_model:
+        return "模型给了顺序与并发"
+    return "顾问未给出可用字段，按默认执行"
+
+
 def parse_decision(raw, runnable: list[dict], cap: int) -> dict:
     """校验并收敛顾问输出。永不抛异常，永远返回可执行的决策。
 
@@ -158,33 +190,17 @@ def parse_decision(raw, runnable: list[dict], cap: int) -> dict:
 
     known: list[str] = [_task_id(t, i) for i, t in enumerate(runnable)]
     known_set = set(known)
-    order: list[str] = []
-    order_valid = False
-    raw_order = raw.get("order")
-    if isinstance(raw_order, list):
-        for x in raw_order:
-            tid = str(x).strip()
-            if tid in known_set and tid not in order:
-                order.append(tid)
-        # 部分有效也算有效：缺的按默认序补，顺序仍由模型主导。
-        order_valid = bool(order)
+    order, order_valid = _parse_order(
+        raw.get("order"), known_set, default["order"])
 
     max_parallel, mp_valid = _as_int(raw.get("max_parallel"), cap)
     max_parallel = max(1, min(cap, max_parallel))
 
     used_model = order_valid or mp_valid
-    if not order_valid:
-        order = list(default["order"])
-    for tid in default["order"]:
-        if tid not in order:
-            order.append(tid)
 
     reason = re.sub(r"\s+", " ", str(raw.get("reason") or "")).strip()[:160]
     if not reason:
-        reason = ("模型只给了顺序" if order_valid and not mp_valid else
-                  "模型只给了并发" if mp_valid and not order_valid else
-                  "模型给了顺序与并发" if used_model else
-                  "顾问未给出可用字段，按默认执行")
+        reason = _fallback_reason(order_valid, mp_valid, used_model)
     return {
         "order": order,
         "max_parallel": max_parallel,

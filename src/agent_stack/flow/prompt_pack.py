@@ -529,33 +529,62 @@ def write_text_pack(node_dir, pack_name: str, files: dict[str, str], *,
     return out
 
 
-def task_contract_lines(task: dict, *, upstream=None) -> list[str]:
-    """字段契约下达行：五要素+语义字段+依赖上游，文件包/内联共用。
+_CONTRACT_JSON_FIELDS = (
+    ("read_set", "读集 read_set"),
+    ("inputs", "输入 inputs"),
+    ("outputs", "输出 outputs"),
+    ("ports", "接口 ports"),
+    ("requirement_ids", "需求 requirement_ids"),
+)
 
-    planner 写了、plan_check 查了的字段必须到达 executor；只检查
-    不下达等于让执行者猜边界。空字段不渲染，避免噪声。
-    """
-    lines: list[str] = []
+_FIVE_ELEMENT_FIELDS = (
+    ("edge_cases", "边界/异常 edge_cases"),
+    ("human_decisions", "人工决策 human_decisions"),
+    ("docs_impact", "文档影响 docs_impact"),
+    ("cleanup", "清理 cleanup"),
+    ("ui_impact", "UI 影响 ui_impact"),
+    ("shared_context", "共享约定 shared_context"),
+)
+
+
+def _upstream_rows(upstream) -> list[str]:
+    """依赖上游的逐条目标/交付物/写集渲染（非 dict 行跳过）。"""
+    out: list[str] = []
+    for row in upstream or []:
+        if not isinstance(row, dict):
+            continue
+        out.append(
+            f"  - 上游 {row.get('id', '')}：目标 {row.get('goal', '')}；"
+            f"交付物 {row.get('deliverable', '')}；"
+            f"写集 {json.dumps(row.get('write_set') or [], ensure_ascii=False)}")
+    return out
+
+
+def _deps_lines(task: dict, upstream) -> list[str]:
+    """依赖上游头 + 上游明细；无依赖时整段不渲染。"""
     deps = [str(d) for d in (task.get("depends_on") or []) if str(d).strip()]
-    if deps:
-        lines.append("- 依赖上游 task（已完成才派发你；产物在共享工作区）："
-                     + "、".join(deps))
-        for row in upstream or []:
-            if not isinstance(row, dict):
-                continue
-            lines.append(
-                f"  - 上游 {row.get('id', '')}：目标 {row.get('goal', '')}；"
-                f"交付物 {row.get('deliverable', '')}；"
-                f"写集 {json.dumps(row.get('write_set') or [], ensure_ascii=False)}")
-    for key, label in (("read_set", "读集 read_set"),
-                       ("inputs", "输入 inputs"),
-                       ("outputs", "输出 outputs"),
-                       ("ports", "接口 ports"),
-                       ("requirement_ids", "需求 requirement_ids")):
+    if not deps:
+        return []
+    lines = ["- 依赖上游 task（已完成才派发你；产物在共享工作区）："
+             + "、".join(deps)]
+    lines += _upstream_rows(upstream)
+    return lines
+
+
+def _json_field_lines(task: dict) -> list[str]:
+    """读集/输入/输出/接口/需求等 JSON 字段，空值不渲染。"""
+    lines: list[str] = []
+    for key, label in _CONTRACT_JSON_FIELDS:
         value = task.get(key)
         if value:
             lines.append(f"- {label}："
                          + json.dumps(value, ensure_ascii=False, default=str)[:800])
+    return lines
+
+
+def _approval_outreach_lines(task: dict) -> list[str]:
+    """审批与对外联系字段（审批按 strip 判空，插值保留原值）。"""
+    lines: list[str] = []
     if str(task.get("approval") or "").strip():
         lines.append(f"- 审批 approval：{task['approval']}"
                      "（对外动作须经批准，不得自行联系）")
@@ -563,26 +592,93 @@ def task_contract_lines(task: dict, *, upstream=None) -> list[str]:
         lines.append("- 对外联系 outreach："
                      + json.dumps(task["outreach"], ensure_ascii=False,
                                   default=str)[:800])
-    five = []
-    for key, label in (("edge_cases", "边界/异常 edge_cases"),
-                       ("human_decisions", "人工决策 human_decisions"),
-                       ("docs_impact", "文档影响 docs_impact"),
-                       ("cleanup", "清理 cleanup"),
-                       ("ui_impact", "UI 影响 ui_impact"),
-                       ("shared_context", "共享约定 shared_context")):
+    return lines
+
+
+def _five_element_lines(task: dict) -> list[str]:
+    """方案五要素（含 UI/共享约定扩展项）；列表拼接后逐行截断，空值省略。"""
+    five: list[str] = []
+    for key, label in _FIVE_ELEMENT_FIELDS:
         value = task.get(key)
         if isinstance(value, list):
             value = "；".join(str(x) for x in value if str(x).strip())
         if str(value or "").strip():
             five.append(f"  - {label}：{str(value).strip()[:600]}")
-    if five:
-        lines.append("- 方案五要素（planner 声明，执行时逐项落实）：")
-        lines += five
+    if not five:
+        return []
+    return ["- 方案五要素（planner 声明，执行时逐项落实）："] + five
+
+
+def _extra_line(task: dict) -> str | None:
+    """planner 附加字段（语义透传）；非空 dict 才渲染。"""
     extra = task.get("extra")
-    if isinstance(extra, dict) and extra:
-        lines.append("- planner 附加字段（语义透传，非控制面指令）："
-                     + json.dumps(extra, ensure_ascii=False, default=str)[:800])
+    if not (isinstance(extra, dict) and extra):
+        return None
+    return ("- planner 附加字段（语义透传，非控制面指令）："
+            + json.dumps(extra, ensure_ascii=False, default=str)[:800])
+
+
+def task_contract_lines(task: dict, *, upstream=None) -> list[str]:
+    """字段契约下达行：五要素+语义字段+依赖上游，文件包/内联共用。
+
+    planner 写了、plan_check 查了的字段必须到达 executor；只检查
+    不下达等于让执行者猜边界。空字段不渲染，避免噪声。
+    """
+    lines = _deps_lines(task, upstream)
+    lines += _json_field_lines(task)
+    lines += _approval_outreach_lines(task)
+    lines += _five_element_lines(task)
+    extra = _extra_line(task)
+    if extra is not None:
+        lines.append(extra)
     return lines
+
+
+def _verify_rubric_lines(task: dict) -> list[str]:
+    """验收命令（无则提示按 rubric）+ 证据核验清单。"""
+    lines = ["- 验收命令（控制面会真实执行，全部通过才算完成）："]
+    cmds = list(task.get("verify_commands") or [])
+    if cmds:
+        lines += [f"  {i + 1}. {c}" for i, c in enumerate(cmds)]
+    else:
+        lines.append("  （无；按 rubric 核验）")
+    rubric = list(task.get("rubric") or [])
+    lines.append("- 证据核验清单 rubric：" + ("如下" if rubric else "（无）"))
+    lines += [f"  - {r}" for r in rubric]
+    return lines
+
+
+def _optional_material_sections(*, contract_json: str, context_json: str,
+                                sibling_contracts, sibling_cr_note: str,
+                                brief_path: str) -> list[str]:
+    """父树契约/继承上下文/兄弟契约/任务书路径等按需附加段（空值省略）。"""
+    lines: list[str] = []
+    contract_clean = str(contract_json or "").strip()
+    if contract_clean and contract_clean not in ("{}", "（无）"):
+        lines += ["", "## 父树契约", contract_clean]
+    context_clean = str(context_json or "").strip()
+    if context_clean and context_clean not in ("{}", "null"):
+        lines += ["", "## 继承上下文（JSON）", "```json",
+                  context_clean, "```"]
+    if sibling_contracts:
+        lines += ["", "## 兄弟接口契约与 ContractCR 提交规范",
+                  sibling_contracts_json(sibling_contracts),
+                  sibling_cr_note]
+    if brief_path:
+        lines += ["", "## 任务书（交付合同）",
+                  f"需要核对总体交付物与验收标准时读：{brief_path}"]
+    return lines
+
+
+def _role_next_step_lines(role: str, guidance: str) -> list[str]:
+    """推进说明后的角色专属提示：executor 委派指引（仅在有 guidance 时），
+    其余角色给 explorer 附加说明。"""
+    if role == "executor":
+        if guidance:
+            return ["", "- 若发现边界清晰、可独立验收的子问题需要交出去，"
+                    "按同目录 `DELEGATION.md` 委派（不需要时不读）。"]
+        return []
+    return ["", "- " + EXPLORER_EXTRA]
 
 
 def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
@@ -603,37 +699,15 @@ def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
         f"- 交付物：{task.get('deliverable', '')}",
         "- 写集（软分工建议：越界改动会被记录，并行冲突由乐观合并/汇总 Agent 处理）："
         + json.dumps(task.get("write_set") or [], ensure_ascii=False),
-        "- 验收命令（控制面会真实执行，全部通过才算完成）：",
     ]
-    cmds = list(task.get("verify_commands") or [])
-    if cmds:
-        lines += [f"  {i + 1}. {c}" for i, c in enumerate(cmds)]
-    else:
-        lines.append("  （无；按 rubric 核验）")
-    rubric = list(task.get("rubric") or [])
-    lines.append("- 证据核验清单 rubric：" + ("如下" if rubric else "（无）"))
-    lines += [f"  - {r}" for r in rubric]
+    lines += _verify_rubric_lines(task)
     lines += task_contract_lines(task, upstream=upstream)
-    contract_clean = str(contract_json or "").strip()
-    if contract_clean and contract_clean not in ("{}", "（无）"):
-        lines += ["", "## 父树契约", contract_clean]
-    context_clean = str(context_json or "").strip()
-    if context_clean and context_clean not in ("{}", "null"):
-        lines += ["", "## 继承上下文（JSON）", "```json", context_clean, "```"]
-    if sibling_contracts:
-        lines += ["", "## 兄弟接口契约与 ContractCR 提交规范",
-                  sibling_contracts_json(sibling_contracts),
-                  sibling_cr_note]
-    if brief_path:
-        lines += ["", "## 任务书（交付合同）",
-                  f"需要核对总体交付物与验收标准时读：{brief_path}"]
+    lines += _optional_material_sections(
+        contract_json=contract_json, context_json=context_json,
+        sibling_contracts=sibling_contracts,
+        sibling_cr_note=sibling_cr_note, brief_path=brief_path)
     lines += ["", "## 怎么推进", LEAD_LINE, "", AMBIGUITY_GUIDE]
-    if role == "executor":
-        if guidance:
-            lines += ["", "- 若发现边界清晰、可独立验收的子问题需要交出去，"
-                      "按同目录 `DELEGATION.md` 委派（不需要时不读）。"]
-    else:
-        lines += ["", "- " + EXPLORER_EXTRA]
+    lines += _role_next_step_lines(role, guidance)
     lines += [
         "",
         "## 收尾",

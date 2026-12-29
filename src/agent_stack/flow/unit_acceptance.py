@@ -111,6 +111,54 @@ def _check_delivery_shape(env: dict, entry: dict, row) -> list[str]:
     return paths
 
 
+def _snapshot_member(uid: str, entry: dict, row, workspace, bb,
+                     failures: list, accepted: list, evidence: list) -> None:
+    """处理单个 roster 成员：缺行/未成功/交付形状与 sha 校验，就地追加结果。"""
+    if row is None:
+        failures.append({"id": uid, "note": "roster_member_missing"})
+        return
+    identity, succeeded, label = _member_identity(entry, row)
+    item = {"unit_id": uid, "identity": identity}
+    evidence.append(item)
+    if not succeeded:
+        failures.append({"id": label, "note": "member_not_succeeded"})
+        return
+    try:
+        env = bb.read_delivery(uid)
+        paths = _check_delivery_shape(env, entry, row)
+        item["delivery"] = env
+        item["files"] = {rel: _file_sha(workspace, rel) for rel in paths}
+        item["file_modes"] = {rel: (workspace / rel).stat().st_mode & 0o777
+                              for rel in paths}
+        if any(item["files"][f["path"]] != f["sha256"] for f in env["files"]):
+            raise ValueError("delivery_sha_mismatch")
+        accepted.append(uid)
+    except (OSError, ValueError, RuntimeError) as exc:
+        failures.append({"id": label, "note": str(exc)[:300]})
+
+
+def _snapshot_contracts(plan: dict, bb, unit: str,
+                        failures: list) -> list:
+    """汇总 plan 声明的契约当前提交值；未提交记失败。"""
+    contracts = []
+    for edge in plan.get("edges") or []:
+        current = bb.read_current(edge["key"])
+        contracts.append({"key": edge["key"], "current": current})
+        if current is None:
+            failures.append({"id": unit, "note": "contract_not_committed"})
+    return contracts
+
+
+def _report_hashes(store, unit: str, workspace) -> tuple[str, str]:
+    report = store.dir(unit) / "report.md"
+    report_sha = (hashlib.sha256(report.read_bytes()).hexdigest()
+                  if report.is_file() else "")
+    assembly_path = workspace / "ASSEMBLY-REPORT.md"
+    assembly_sha = (_file_sha(workspace, "ASSEMBLY-REPORT.md")
+                    if assembly_path.exists() else "")
+    return report_sha, assembly_sha
+
+
 def snapshot(ctx) -> dict:
     store, unit, bb = ctx.store, ctx.unit, ctx.bb
     topic = store.load(unit)
@@ -126,38 +174,14 @@ def snapshot(ctx) -> dict:
     if not roster:
         failures.append({"id": unit, "note": "empty_join_set"})
     for uid, entry in required.items():
-        row = rows.get(uid) if entry["unit_kind"] == "workstream" else children.get(uid)
-        if row is None:
-            failures.append({"id": uid, "note": "roster_member_missing"})
-            continue
-        identity, succeeded, label = _member_identity(entry, row)
-        item = {"unit_id": uid, "identity": identity}
-        evidence.append(item)
-        if not succeeded:
-            failures.append({"id": label, "note": "member_not_succeeded"})
-            continue
-        try:
-            env = bb.read_delivery(uid)
-            paths = _check_delivery_shape(env, entry, row)
-            item["delivery"] = env
-            item["files"] = {rel: _file_sha(workspace, rel) for rel in paths}
-            item["file_modes"] = {rel: (workspace / rel).stat().st_mode & 0o777
-                                  for rel in paths}
-            if any(item["files"][f["path"]] != f["sha256"] for f in env["files"]):
-                raise ValueError("delivery_sha_mismatch")
-            accepted.append(uid)
-        except (OSError, ValueError, RuntimeError) as exc:
-            failures.append({"id": label, "note": str(exc)[:300]})
-    contracts = []
-    for edge in plan.get("edges") or []:
-        current = bb.read_current(edge["key"])
-        contracts.append({"key": edge["key"], "current": current})
-        if current is None:
-            failures.append({"id": unit, "note": "contract_not_committed"})
-    report = store.dir(unit) / "report.md"
-    report_sha = hashlib.sha256(report.read_bytes()).hexdigest() if report.is_file() else ""
-    assembly_sha = _file_sha(workspace, "ASSEMBLY-REPORT.md") \
-        if (workspace / "ASSEMBLY-REPORT.md").exists() else ""
+        if entry["unit_kind"] == "workstream":
+            row = rows.get(uid)
+        else:
+            row = children.get(uid)
+        _snapshot_member(uid, entry, row, workspace, bb,
+                         failures, accepted, evidence)
+    contracts = _snapshot_contracts(plan, bb, unit, failures)
+    report_sha, assembly_sha = _report_hashes(store, unit, workspace)
     pin = _sha({"roster": roster, "evidence": evidence, "contracts": contracts,
                 "skeleton": bb.read_skeleton(), "plan": plan,
                 "delivery": topic.delivery, "goal": topic.goal,

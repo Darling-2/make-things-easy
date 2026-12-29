@@ -123,6 +123,44 @@ def _event_detail(e: dict) -> str:
     return "；".join(parts)[:200]
 
 
+def _tl_event_row(e: dict) -> dict:
+    """事件账的一条时间线行。"""
+    ev = str(e.get("event") or e.get("kind") or "")
+    return {"ts": str(e.get("ts") or ""), "kind": "event",
+            "title": _event_title(ev),
+            "detail": _event_detail(e) or ev}
+
+
+def _tl_session_row(x: dict) -> dict:
+    """会话账的一条时间线行。"""
+    return {"ts": str(x.get("started_at") or x.get("at") or ""),
+            "kind": "session",
+            "title": f"会话：{x.get('role', '?')}（{x.get('key') or ''}）",
+            "detail": f"model={x.get('model') or '?'} "
+                      f"state={x.get('state') or '?'}"}
+
+
+def _tl_intervene_row(x: dict) -> dict:
+    """人工介入流水的一条时间线行。"""
+    return {"ts": str(x.get("created_at") or ""), "kind": "intervene",
+            "title": f"人工介入（{x.get('scope', '?')}）",
+            "detail": str(x.get("prompt") or "")[:160]}
+
+
+def _tl_report_rows(name: str) -> list:
+    """life/reports 下该 topic 的交付报告文件行（按 mtime 排序由外层统一做）。"""
+    import time as _time
+
+    rp = life_dir() / "reports"
+    rows = []
+    if rp.exists():
+        for f in sorted(rp.glob(f"{name}-*.md")):
+            rows.append({"ts": _time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime)),
+                "kind": "report", "title": "交付报告", "detail": f.name})
+    return rows
+
+
 def topic_timeline(store: TopicStore, name: str, *, limit: int = 400) -> dict:
     """这条 topic 从立项到此刻干过的每一件事（四路账本合并，只读）。
 
@@ -132,29 +170,12 @@ def topic_timeline(store: TopicStore, name: str, *, limit: int = 400) -> dict:
     按 ts 升序，每条 {ts, kind, title, detail}——kind 决定前端图标。
     事件标题走 EVENT_TITLES 人话映射（2026-11-22 网页端适配）。
     """
-    import time as _time
     rows: list[dict] = []
-    for e in events(store, name, limit=600):
-        ev = str(e.get("event") or e.get("kind") or "")
-        rows.append({"ts": str(e.get("ts") or ""), "kind": "event",
-                     "title": _event_title(ev),
-                     "detail": _event_detail(e) or ev})
-    for x in sessions(store, name):
-        rows.append({"ts": str(x.get("started_at") or x.get("at") or ""),
-                     "kind": "session",
-                     "title": f"会话：{x.get('role', '?')}（{x.get('key') or ''}）",
-                     "detail": f"model={x.get('model') or '?'} state={x.get('state') or '?'}"})
+    rows.extend(_tl_event_row(e) for e in events(store, name, limit=600))
+    rows.extend(_tl_session_row(x) for x in sessions(store, name))
     iv = (topic_detail(store, name).get("interventions") or {}).get("items") or []
-    for x in iv:
-        rows.append({"ts": str(x.get("created_at") or ""), "kind": "intervene",
-                     "title": f"人工介入（{x.get('scope', '?')}）",
-                     "detail": str(x.get("prompt") or "")[:160]})
-    rp = life_dir() / "reports"
-    if rp.exists():
-        for f in sorted(rp.glob(f"{name}-*.md")):
-            rows.append({"ts": _time.strftime(
-                "%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime)),
-                "kind": "report", "title": "交付报告", "detail": f.name})
+    rows.extend(_tl_intervene_row(x) for x in iv)
+    rows.extend(_tl_report_rows(name))
     rows = [r for r in rows if r["ts"]]
     rows.sort(key=lambda x: x["ts"])
     return {"topic": name, "count": len(rows), "timeline": rows[-limit:]}
@@ -381,6 +402,37 @@ def topic_topology(store: TopicStore, name: str) -> dict:
                       for w in tasks]}
 
 
+def _task_progress(wss) -> dict:
+    """工作流的总数与各状态计数。"""
+    return {
+        "total": len(wss),
+        "succeeded": sum(1 for w in wss if w.ok),
+        "running": sum(1 for w in wss if w.state == "running"),
+        "pending": sum(1 for w in wss if w.state == "pending"),
+        "blocked": sum(1 for w in wss if w.state in ("blocked", "stalled")),
+    }
+
+
+def _task_root_tfields(t) -> dict:
+    """根节点的 topic 标量字段；t 缺失时给全 None/空默认。"""
+    if t is None:
+        return {
+            "goal": "", "phase": None, "origin": None, "priority": 0,
+            "updated_at": None, "rounds": {}, "paused_by": None,
+            "failed_at_phase": None, "closed_reason": None}
+    return {
+        "goal": t.goal[:120],
+        "phase": t.phase,
+        "origin": t.tag.origin,
+        "priority": t.priority,
+        "updated_at": t.updated_at,
+        "rounds": t.rounds,
+        "paused_by": t.paused_by,
+        "failed_at_phase": t.failed_at_phase,
+        "closed_reason": t.closed_reason,
+    }
+
+
 def _task_root(store: TopicStore, name: str) -> dict:
     """一张任务拓扑的根节点：目标、阶段、真实进度。全部来自账本。"""
     from agent_stack.flow import intervention as IV
@@ -389,22 +441,8 @@ def _task_root(store: TopicStore, name: str) -> dict:
     ivs = IV.summary(store, name)
     return {
         "id": name,
-        "goal": (t.goal if t else "")[:120],
-        "phase": t.phase if t else None,
-        "origin": t.tag.origin if t else None,
-        "priority": t.priority if t else 0,
-        "updated_at": t.updated_at if t else None,
-        "rounds": t.rounds if t else {},
-        "paused_by": t.paused_by if t else None,
-        "failed_at_phase": t.failed_at_phase if t else None,
-        "closed_reason": t.closed_reason if t else None,
-        "progress": {
-            "total": len(wss),
-            "succeeded": sum(1 for w in wss if w.ok),
-            "running": sum(1 for w in wss if w.state == "running"),
-            "pending": sum(1 for w in wss if w.state == "pending"),
-            "blocked": sum(1 for w in wss if w.state in ("blocked", "stalled")),
-        },
+        **_task_root_tfields(t),
+        "progress": _task_progress(wss),
         "interventions_pending": ivs.get("pending", 0),
     }
 

@@ -110,6 +110,58 @@ def _adjudication_word(value) -> str | None:
     return None
 
 
+def _adjudication_field(raw):
+    """处理单个裁决字段。
+
+    返回 (kind_map, global_word, bad)：按 kind 分键时 kind_map 非空、
+    global_word 为 None；全局词时反之；无法解析时 bad=1。
+    """
+    if isinstance(raw, dict) and any(
+            k in raw for k in _GUARDRAIL_KINDS):
+        kind_map: dict[str, str] = {}
+        bad = 0
+        for kind in _GUARDRAIL_KINDS:
+            if kind not in raw:
+                continue
+            word = _adjudication_word(raw[kind])
+            if word is None:
+                bad += 1
+            else:
+                kind_map[kind] = word
+        return kind_map, None, bad
+    word = _adjudication_word(raw)
+    if word is None:
+        return None, None, 1
+    return None, word, 0
+
+
+def _split_adjudication_kinds(per_kind: dict, hit_kinds: list):
+    """把按 kind 的裁决拆成命中/孤儿两类。"""
+    out: dict[str, str] = {}
+    orphan = 0
+    for kind, word in per_kind.items():
+        if kind in hit_kinds:
+            out[kind] = word
+        else:
+            orphan += 1
+    return out, orphan
+
+
+def _apply_global_adjudication(hit_kinds: list, out: dict,
+                               global_word) -> int:
+    """全局裁决词补到未被 per-kind 覆盖的命中 kind；返回孤儿增量。"""
+    if global_word is None:
+        return 0
+    applied = False
+    for kind in hit_kinds:
+        if kind not in out:
+            out[kind] = global_word
+            applied = True
+    if not applied and not hit_kinds:
+        return 1
+    return 0
+
+
 def _guardrail_adjudication(meta: dict, hit_kinds: list[str],
                             ) -> tuple[dict, int, int]:
     """读显式误报裁决标记（只读口径，第六十七批）。
@@ -133,51 +185,23 @@ def _guardrail_adjudication(meta: dict, hit_kinds: list[str],
         if field not in meta:
             continue
         present = True
-        raw = meta[field]
-        if isinstance(raw, dict) and any(
-                k in raw for k in _GUARDRAIL_KINDS):
-            for kind in _GUARDRAIL_KINDS:
-                if kind not in raw:
-                    continue
-                word = _adjudication_word(raw[kind])
-                if word is None:
-                    bad += 1
-                elif kind not in per_kind:
+        kind_map, gword, bad_inc = _adjudication_field(meta[field])
+        bad += bad_inc
+        if kind_map is not None:
+            for kind, word in kind_map.items():
+                if kind not in per_kind:
                     per_kind[kind] = word
-            continue
-        word = _adjudication_word(raw)
-        if word is None:
-            bad += 1
-        elif global_word is None:
-            global_word = word
+        elif gword is not None and global_word is None:
+            global_word = gword
     if not present:
         return {}, 0, 0
-    out: dict[str, str] = {}
-    orphan = 0
-    for kind, word in per_kind.items():
-        if kind in hit_kinds:
-            out[kind] = word
-        else:
-            orphan += 1
-    if global_word is not None:
-        applied = False
-        for kind in hit_kinds:
-            if kind not in out:
-                out[kind] = global_word
-                applied = True
-        if not applied and not hit_kinds:
-            orphan += 1
+    out, orphan = _split_adjudication_kinds(per_kind, hit_kinds)
+    orphan += _apply_global_adjudication(hit_kinds, out, global_word)
     return out, bad, orphan
 
 
-def _guardrail_parse_replay(replay, kind_ledger: dict, state: dict):
-    """解析一条 session_items_guardrail 记录并更新回放统计。"""
-    if not isinstance(replay, dict):
-        state["replay_bad_shapes"] += 1
-        return None
-    state["replay_checked"] += 1
-    tripped = replay.get("tripped")
-    markers_raw = replay.get("markers")
+def _parse_replay_markers(markers_raw, kind_ledger: dict, state: dict):
+    """解析 markers 字段并更新未知/已知/分桶计数；返回 (markers, labels)。"""
     markers = None
     marker_labels: list[str] = []
     if isinstance(markers_raw, bool):
@@ -188,7 +212,8 @@ def _guardrail_parse_replay(replay, kind_ledger: dict, state: dict):
         else:
             state["replay_bad_shapes"] += 1
     elif isinstance(markers_raw, list):
-        marker_labels, bad_items, _shape = _guardrail_reason_items(markers_raw)
+        marker_labels, bad_items, _shape = \
+            _guardrail_reason_items(markers_raw)
         kind_ledger["replay_prescreen"]["bad_reason_items"] += bad_items
         markers = len(marker_labels)
     elif markers_raw is not None:
@@ -201,18 +226,34 @@ def _guardrail_parse_replay(replay, kind_ledger: dict, state: dict):
         state["markers_total"] += markers
         bucket = str(markers) if markers < 3 else "3+"
         state["markers_dist"][bucket] += 1
-    error_raw = replay.get("error")
-    has_error = False
-    if error_raw:
-        if isinstance(error_raw, str):
-            has_error = True
-            state["replay_errors"] += 1
-            etype = _guardrail_label(error_raw.split(":", 1)[0], 64) \
-                or "unknown"
-            state["replay_error_types"][etype] = \
-                state["replay_error_types"].get(etype, 0) + 1
-        else:
-            state["replay_bad_shapes"] += 1
+    return markers, marker_labels
+
+
+def _parse_replay_error(error_raw, state: dict) -> bool:
+    """解析 error 字段；合法字符串计错误类型，其他形状计坏行。返回是否有错误。"""
+    if not error_raw:
+        return False
+    if isinstance(error_raw, str):
+        state["replay_errors"] += 1
+        etype = _guardrail_label(error_raw.split(":", 1)[0], 64) \
+            or "unknown"
+        state["replay_error_types"][etype] = \
+            state["replay_error_types"].get(etype, 0) + 1
+        return True
+    state["replay_bad_shapes"] += 1
+    return False
+
+
+def _guardrail_parse_replay(replay, kind_ledger: dict, state: dict):
+    """解析一条 session_items_guardrail 记录并更新回放统计。"""
+    if not isinstance(replay, dict):
+        state["replay_bad_shapes"] += 1
+        return None
+    state["replay_checked"] += 1
+    tripped = replay.get("tripped")
+    markers, marker_labels = _parse_replay_markers(
+        replay.get("markers"), kind_ledger, state)
+    has_error = _parse_replay_error(replay.get("error"), state)
     if not isinstance(tripped, bool):
         state["replay_bad_shapes"] += 1
         return None

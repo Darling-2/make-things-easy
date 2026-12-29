@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（278 个，[A14] 会核对这张表）
+### 14.1 单测清单（280 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -468,6 +468,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_cockpit.py` | 任务驾驶舱投影/决策卡/人话控制/错误契约/上手体检 |
 | `test_console_api.py` | 控制台数据层每个数字来自账本 |
 | `test_console_agents.py` | 控制台执行者视图：空配置不伪造可用、驱动/角色/回退/沙箱/MCP 声明、probe 只证二进制与版本、坏配置点名不抛、quad_budget 面板值 |
+| `test_console_outbox_view.py` | 外部投递回执箱只读视图：pending/sent/failed/dead 归并口径、failed 与 dead 重叠、目录缺失真零与统计失败 unknown、过滤截断和 GET 路由 |
 | `test_dashboard_bind.py` | 控制台默认回环、非回环必须配置令牌、`--once` 不启动端口 |
 | `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |
 | `test_delivery_completeness.py` | 缺件/哈希失败/无 sha/空包/链接逃逸/父目录 TOCTOU/旧清单 unknown 与 partial 回执降级 |
@@ -495,6 +496,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_capability_host.py` | 能力宿主（builtin/prefer/external 三模式、探活缓存、降级原因、不可信拒绝） |
 | `test_pilot_taskset.py` | pilot 任务集 20 题十 family/难度分层帽/初始隐藏验收全失败 |
 | `test_pilot_package.py` | pilot 落地包：preflight 拒绝假跑/判读门槛/报告渲染、私有 holdout 仓库外校验与 SHA-256 预检 |
+| `test_packaging_smoke.py` | 打包资产一致性：discovery REQUIRED_RESOURCES、pyproject data-files、MANIFEST.in 与磁盘资产对齐，本机运行态/密钥不进 sdist，入口与 console 可导入 |
 | `test_benchmark_contracts.py` | benchmark 契约：控制面 usage 来源判定（非控制面禁 capability_claim）、判分隔离与 integrity 扫描（sitecustomize 等）、task_set_sha256/git_head  provenance、canary 泄漏判定 |
 | `test_trajectory_annotation.py` | 统一轨迹导出 trajectory_row_v1（Q1 attempt/session 同构）与离线 MAST 标注候选、judge 校准 kappa/confusion |
 | `test_execution_adapter.py` | 执行引擎适配缝 |

@@ -371,80 +371,118 @@ def _apply_keep_failed(store: TopicStore, topic: str, unit_id: str,
     return _view(store, topic, unit_id, escalation_id, resolution)
 
 
-def _apply_resolution(store: TopicStore, topic: str, unit_id: str,
-                      escalation_id: str, resolution: dict) -> dict:
-    qs = QuadStore(store, topic)
-    affected = _validate_linked_resolution(qs, topic, unit_id, escalation_id, resolution)
+def _archive_idle_failed_units(store: TopicStore, topic: str, qs: QuadStore,
+                               affected: list[dict], resolution: dict) -> None:
+    """CAS 命中的空闲失败 Unit 先归档（reopen 前保留现场）。"""
     for item in affected:
         current = qs.load(item["unit_id"])
-        if current.rev == int(item["expected_rev"]):
-            if current.phase != QuadPhase.FAILED.value or current.active_attempt_id:
-                raise QuadEscalationConflict(
-                    f"Unit 已不是空闲失败态：{item['unit_id']}")
-            _archive_unit(store, topic, item["unit_id"], {
-                "request_id": resolution["request_id"],
-                "unit_id": item["unit_id"], "escalation_id": item["escalation_id"],
-                "decision": "reopen", "reason": resolution["reason"],
-                "evidence": resolution["evidence"], "who": resolution["who"],
-                "created_at": resolution["created_at"],
-                "affected_unit_ids": [x["unit_id"] for x in affected],
-            })
+        if current.rev != int(item["expected_rev"]):
+            continue
+        if current.phase != QuadPhase.FAILED.value or current.active_attempt_id:
+            raise QuadEscalationConflict(
+                f"Unit 已不是空闲失败态：{item['unit_id']}")
+        _archive_unit(store, topic, item["unit_id"], {
+            "request_id": resolution["request_id"],
+            "unit_id": item["unit_id"], "escalation_id": item["escalation_id"],
+            "decision": "reopen", "reason": resolution["reason"],
+            "evidence": resolution["evidence"], "who": resolution["who"],
+            "created_at": resolution["created_at"],
+            "affected_unit_ids": [x["unit_id"] for x in affected],
+        })
+
+
+def _build_reopen_updates(qs: QuadStore, affected: list[dict]):
+    """构造 reopen 期望 rev/epoch/阶段与每 Unit 重置字段。"""
     expected = {x["unit_id"]: int(x["expected_rev"]) for x in affected}
     epochs = {x["unit_id"]: int(x["expected_epoch"]) for x in affected}
     phases = {x["unit_id"]: x["resume_phase"] for x in affected}
     updates = {}
     for item in affected:
         uid = item["unit_id"]
-        reset_plan = item["resume_phase"] in {QuadPhase.INIT.value,
-                                              QuadPhase.MICRO_PLANNING.value}
+        reset_plan = item["resume_phase"] in {
+            QuadPhase.INIT.value, QuadPhase.MICRO_PLANNING.value}
+        current = qs.load(uid)
         updates[uid] = {
             "epoch": int(item["expected_epoch"]) + 1,
             "schedule_state": ScheduleState.READY.value,
             "blocked_by": [], "checks": {}, "rounds": {},
-            "worktree": "" if reset_plan else qs.load(uid).worktree,
-            "producer_models": ([] if reset_plan else qs.load(uid).producer_models),
+            "worktree": "" if reset_plan else current.worktree,
+            "producer_models": ([] if reset_plan else current.producer_models),
             "failure_reason": "", "active_attempt_id": "",
             "pause_id": "", "replan_pending": False, "context_handoff": {},
             "session_usage": {}, "infra_streak": 0, "last_infra_at": "",
             "control_state": ControlState.RUNNING.value,
             # 回到 INIT/MICRO_PLANNING 是一次全新规划：清掉旧 mode 与
             # “已拆过”标记，否则上一轮的 EXECUTING 状态会挡住这一轮细分。
-            "mode": "" if reset_plan else qs.load(uid).mode,
+            "mode": "" if reset_plan else current.mode,
             "macro_subdivision_used": (False if reset_plan
-                                       else qs.load(uid).macro_subdivision_used),
+                                       else current.macro_subdivision_used),
         }
-    reopened = qs.reopen_many(expected, updates, expected_epochs=epochs,
-                              resume_phases=phases)
+    return expected, epochs, phases, updates
+
+
+def _post_reopen_cleanup(store: TopicStore, topic: str, qs: QuadStore,
+                         affected: list[dict], reopened: dict,
+                         resolution: dict) -> None:
+    """新规划起点清 live 残留，并把仍 open 的升级记录置为 reopened。"""
     for item in affected:
         uid = item["unit_id"]
         if (reopened[uid].rev == int(item["expected_rev"]) + 1
-                and item["resume_phase"] in {QuadPhase.INIT.value,
-                                             QuadPhase.MICRO_PLANNING.value}):
+                and item["resume_phase"] in {
+                    QuadPhase.INIT.value, QuadPhase.MICRO_PLANNING.value}):
             _clean_live(store, topic, uid)
         record = qs.load_escalation(uid, item["escalation_id"])
-        if record.get("status") == "open":
-            qs.save_escalation(uid, {
-                **record, "status": "reopened",
-                "resolution_request_id": resolution["request_id"],
-                "resolved_at": now(), "resolved_by": resolution["who"],
-            }, expected_revision=int(record.get("revision") or 0))
+        if record.get("status") != "open":
+            continue
+        qs.save_escalation(uid, {
+            **record, "status": "reopened",
+            "resolution_request_id": resolution["request_id"],
+            "resolved_at": now(), "resolved_by": resolution["who"],
+        }, expected_revision=int(record.get("revision") or 0))
+
+
+def _reopen_failed_topic(store: TopicStore, topic: str,
+                         expected: dict, resolution: dict) -> None:
+    """若根 Topic 处于 FAILED 且在本次 reopen 集合内，复位为 RUNNING。"""
     topic_row = store.load(topic)
-    if topic_row.unit_id in expected and topic_row.phase == TopicPhase.FAILED.value:
-        store.set_phase(topic, TopicPhase.RUNNING.value, control_state="active",
-                        terminal_outcome="", failed_at_phase="", closed_reason="")
-        store.append_event(topic, {"event": "topic.escalation.reopened",
-                                   "request_id": resolution["request_id"],
-                                   "who": resolution["who"], "by": "quad"})
-    resolution = qs.save_resolution(unit_id, escalation_id, {
-        **resolution, "status": "applied", "applied_at": now(),
-    }, expected_revision=int(resolution.get("revision") or 0))
+    if topic_row.unit_id not in expected \
+            or topic_row.phase != TopicPhase.FAILED.value:
+        return
+    store.set_phase(topic, TopicPhase.RUNNING.value, control_state="active",
+                    terminal_outcome="", failed_at_phase="", closed_reason="")
+    store.append_event(topic, {"event": "topic.escalation.reopened",
+                                "request_id": resolution["request_id"],
+                                "who": resolution["who"], "by": "quad"})
+
+
+def _emit_reopened_events(qs: QuadStore, affected: list[dict],
+                          resolution: dict) -> None:
+    """向每个受影响 Unit 发 reopened 事件。"""
     for item in affected:
         qs.append_event(item["unit_id"], {
             "event": "unit.escalation.reopened",
             "escalation_id": item["escalation_id"],
-            "request_id": resolution["request_id"], "who": resolution["who"],
+            "request_id": resolution["request_id"],
+            "who": resolution["who"],
             "resume_phase": item["resume_phase"],
         })
+
+
+def _apply_resolution(store: TopicStore, topic: str, unit_id: str,
+                      escalation_id: str, resolution: dict) -> dict:
+    qs = QuadStore(store, topic)
+    affected = _validate_linked_resolution(
+        qs, topic, unit_id, escalation_id, resolution)
+    _archive_idle_failed_units(store, topic, qs, affected, resolution)
+    expected, epochs, phases, updates = _build_reopen_updates(qs, affected)
+    reopened = qs.reopen_many(
+        expected, updates, expected_epochs=epochs, resume_phases=phases)
+    _post_reopen_cleanup(store, topic, qs, affected, reopened, resolution)
+    _reopen_failed_topic(store, topic, expected, resolution)
+    resolution = qs.save_resolution(unit_id, escalation_id, {
+        **resolution, "status": "applied", "applied_at": now(),
+    }, expected_revision=int(resolution.get("revision") or 0))
+    _emit_reopened_events(qs, affected, resolution)
     return _view(store, topic, unit_id, escalation_id, resolution)
 
 

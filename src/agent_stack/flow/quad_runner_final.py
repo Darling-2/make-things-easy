@@ -165,6 +165,33 @@ def _panel_run(ctx: QuadContext, u: QuadUnit, producer_models: list[str],
 
 
 
+def _normalize_panel_issues(v) -> list:
+    """把 panel issues 归一化为 dict 列表；非 dict 项抽取 where/what/fix。"""
+    issues = []
+    for d in (getattr(v, "issues", None) or [])[:12]:
+        if isinstance(d, dict):
+            issues.append(d)
+        else:
+            issues.append({
+                "where": str(getattr(d, "where", "") or ""),
+                "what": str(getattr(d, "what", "") or ""),
+                "fix": str(getattr(d, "fix", "") or "")})
+    return issues
+
+
+def _panel_status(passed: bool, infra: bool, v) -> str:
+    if passed:
+        return "pass"
+    if infra:
+        return "error"
+    return str(getattr(v, "verdict", "") or "reject")
+
+
+def _panel_reasons(v, result) -> list:
+    return (list(getattr(v, "reasons", None) or [])[:6]
+            or ([result.note] if result.note else []))
+
+
 def _panel_verdict(result, reason: str, crash: str) -> tuple[dict, bool, bool]:
     if result is None:
         verdict = {"verdict": "error", "infra": True,
@@ -175,23 +202,11 @@ def _panel_verdict(result, reason: str, crash: str) -> tuple[dict, bool, bool]:
     infra = bool(getattr(v, "infra", False) or result.stopped
                  or result.shallow or result.unparseable)
     passed = bool(result.passed) and not infra
-    issues = []
-    for d in (getattr(v, "issues", None) or [])[:12]:
-        if isinstance(d, dict):
-            issues.append(d)
-        else:
-            issues.append({
-                "where": str(getattr(d, "where", "") or ""),
-                "what": str(getattr(d, "what", "") or ""),
-                "fix": str(getattr(d, "fix", "") or "")})
     verdict = {
-        "verdict": ("pass" if passed else
-                    "error" if infra else
-                    str(getattr(v, "verdict", "") or "reject")),
+        "verdict": _panel_status(passed, infra, v),
         "infra": infra,
-        "reasons": list(getattr(v, "reasons", None) or [])[:6]
-                   or ([result.note] if result.note else []),
-        "issues": issues,
+        "reasons": _panel_reasons(v, result),
+        "issues": _normalize_panel_issues(v),
         "confidence": getattr(v, "confidence", None),
         "auditor_model": str(getattr(v, "auditor_model", "") or ""),
         "cross_family": bool(getattr(v, "cross_family", False)),
@@ -293,41 +308,63 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
 
 
 
+def _is_retired_unit(row) -> bool:
+    """退役/被替代单元不进入最终交付树（其报告不应触发终审缺陷）。"""
+    return (row.control_state == "retired"
+            or bool(str(row.superseded_by or "")))
+
+
+def _unit_manifest_files(ctx, row) -> list:
+    man = _node_dir(ctx, row.unit_id) / "phase3_aggregated" / "manifest.json"
+    if not man.is_file():
+        return []
+    files = _read_json(man, {}).get("files", [])
+    return files if isinstance(files, list) else []
+
+
+def _changed_paths_from_files(files: list) -> list[str]:
+    paths = []
+    for x in files:
+        if isinstance(x, dict) and x.get("path"):
+            paths.append(str(x["path"]))
+    return paths
+
+
+def _unit_summary(row, files: list) -> dict:
+    return {
+        "unit_id": row.unit_id,
+        "parent_id": row.parent_id,
+        "goal": str(row.goal or "")[:160],
+        "phase": row.phase,
+        "children_ids": list(row.children_ids or []),
+        "depends_on": list(row.depends_on or []),
+        "producer_models": list(row.producer_models or [])[:4],
+        "files": [{"path": x.get("path"), "sha256": x.get("sha256")}
+                  for x in files[:12] if isinstance(x, dict)],
+        "checks": {k: (v.get("verdict") if isinstance(v, dict) else v)
+                   for k, v in (row.checks or {}).items()},
+    }
+
+
+def _read_optional_text(path: Path) -> str:
+    return (path.read_text(encoding="utf-8", errors="replace")
+            if path.is_file() else "")
+
+
 def _final_collect(ctx: QuadContext, u: QuadUnit):
     """收集 F1 终审材料：存活 Unit 摘要、变更文件、根报告与证据文本。"""
     node = _node_dir(ctx, u.unit_id)
     agg = node / "phase3_aggregated"
-    report = agg / "report.md"
-    evidence = agg / "evidence.json"
     units = []
     changed_files: list[str] = []
     for row in ctx.store.list():
-        # 退役/被替代的单元不在最终交付树里：把它们的报告塞进 F1 材料
-        # 只会让终审对不存在的产物提缺陷。
-        if row.control_state == "retired" or str(row.superseded_by or ""):
+        if _is_retired_unit(row):
             continue
-        man = _node_dir(ctx, row.unit_id) / "phase3_aggregated" / "manifest.json"
-        files = _read_json(man, {}).get("files", []) if man.is_file() else []
-        for x in files if isinstance(files, list) else []:
-            if isinstance(x, dict) and x.get("path"):
-                changed_files.append(str(x["path"]))
-        units.append({
-            "unit_id": row.unit_id,
-            "parent_id": row.parent_id,
-            "goal": str(row.goal or "")[:160],
-            "phase": row.phase,
-            "children_ids": list(row.children_ids or []),
-            "depends_on": list(row.depends_on or []),
-            "producer_models": list(row.producer_models or [])[:4],
-            "files": [{"path": x.get("path"), "sha256": x.get("sha256")}
-                      for x in files[:12] if isinstance(x, dict)],
-            "checks": {k: (v.get("verdict") if isinstance(v, dict) else v)
-                       for k, v in (row.checks or {}).items()},
-        })
-    report_text = (report.read_text(encoding="utf-8", errors="replace")
-                   if report.is_file() else "")
-    evidence_text = (evidence.read_text(encoding="utf-8", errors="replace")
-                     if evidence.is_file() else "")
+        files = _unit_manifest_files(ctx, row)
+        changed_files.extend(_changed_paths_from_files(files))
+        units.append(_unit_summary(row, files))
+    report_text = _read_optional_text(agg / "report.md")
+    evidence_text = _read_optional_text(agg / "evidence.json")
     return node, units, changed_files, report_text, evidence_text
 
 
@@ -509,6 +546,62 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
 
 
 
+def _apply_f1_targeted_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
+                              target: str, f1_round: int) -> tuple[str, str]:
+    """F1 定位到子 Unit 时严格逐层打回：处理触顶/作废/冲突/拒绝等终态。"""
+    from agent_stack.flow import quad_rework as QR
+    try:
+        # F1 统一走 reject_child 严格逐层打回：只能打回直接子节点，深层目标
+        # 逐层传导；同错误指纹/打回超次触发软着陆并升级 Topic Manager。
+        by_id = {row.unit_id: row for row in ctx.store.list()}
+        direct = QR._direct_child_on_path(by_id, u.unit_id, target)
+        defects = list(verdict.get("issues") or [])[:12]
+        reasons = [str(x) for x in (verdict.get("reasons") or [])[:6]]
+        ticket = QR.make_reject_ticket(
+            u.unit_id, direct, gate="F1", target_unit=target,
+            defects=defects, failure_logs=reasons,
+            unmet_goals=[f"{d.get('where', '')}: {d.get('what', '')}"
+                         for d in defects if isinstance(d, dict)],
+            reason="F1 终审定位到子 Unit，需要逐层修复",
+            evidence=[f"nodes/{u.unit_id}/checks/F1.json"])
+        applied = QR.reject_child(
+            ctx.store, u.unit_id, direct, ticket, root_id=u.unit_id,
+            acting_attempt=str(u.active_attempt_id or ""),
+            acting_unit=u.unit_id,
+            request_id=QR.request_id_for(u, target, f1_round),
+            consumed_f1_round=f1_round)
+        if applied.get("escalated"):
+            _QR._bump_round(ctx, u.unit_id, "F1")
+            return FlowAction.STAY.value, (
+                "F1 打回触顶已软挂起并通知 Topic Manager："
+                + str(applied.get("reason") or "")[:160])
+        if applied.get("abandoned"):
+            return FlowAction.STAY.value, (
+                "定向返工计划因 CAS 变化作废，下一拍按最新状态重建："
+                + str(applied.get("error") or "")[:160])
+        if ctx.topics.load(ctx.topic).phase in (
+                TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+            ctx.topics.set_phase(
+                ctx.topic, TopicPhase.RUNNING.value, control_state="active",
+                terminal_outcome="", failed_at_phase="", closed_reason="")
+        return FlowAction.STAY.value, (
+            f"F1 缺陷已逐层打回直接子 Unit {direct}（目标 {target}），等待重新执行")
+    except QR.TargetedReworkConflict as exc:
+        # 并发人工干预/另一轮推进：不能当产品缺陷烧 F1 轮次，下一拍重算。
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.rework.target_conflict", "gate": "F1",
+            "target_unit": target, "why": str(exc)[:300]})
+        return FlowAction.STAY.value, f"定向返工 CAS 冲突，下一拍重试：{exc}"
+    except QR.TargetedReworkError as exc:
+        verdict = dict(verdict)
+        verdict["targeted_rework_error"] = str(exc)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.rework.target_rejected", "gate": "F1",
+            "target_unit": target, "why": str(exc)[:300]})
+        _QR._bump_round(ctx, u.unit_id, "F1")
+        return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+
+
 def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
                         node: Path) -> tuple[str, str]:
     """F1 未通过后的落账与返工：逐层打回直接子 Unit，或退回 executor 排期。"""
@@ -546,56 +639,8 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         _QR._bump_round(ctx, u.unit_id, "F1")
         return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
     if target:
-        try:
-            # F1 统一走 reject_child 严格逐层打回：只能打回直接子节点，深层目标
-            # 逐层传导；同错误指纹/打回超次触发软着陆并升级 Topic Manager。
-            by_id = {row.unit_id: row for row in ctx.store.list()}
-            direct = QR._direct_child_on_path(by_id, u.unit_id, target)
-            defects = list(verdict.get("issues") or [])[:12]
-            reasons = [str(x) for x in (verdict.get("reasons") or [])[:6]]
-            ticket = QR.make_reject_ticket(
-                u.unit_id, direct, gate="F1", target_unit=target,
-                defects=defects, failure_logs=reasons,
-                unmet_goals=[f"{d.get('where', '')}: {d.get('what', '')}"
-                             for d in defects if isinstance(d, dict)],
-                reason="F1 终审定位到子 Unit，需要逐层修复",
-                evidence=[f"nodes/{u.unit_id}/checks/F1.json"])
-            applied = QR.reject_child(
-                ctx.store, u.unit_id, direct, ticket, root_id=u.unit_id,
-                acting_attempt=str(u.active_attempt_id or ""),
-                acting_unit=u.unit_id,
-                request_id=QR.request_id_for(u, target, f1_round),
-                consumed_f1_round=f1_round)
-            if applied.get("escalated"):
-                _QR._bump_round(ctx, u.unit_id, "F1")
-                return FlowAction.STAY.value, (
-                    "F1 打回触顶已软挂起并通知 Topic Manager："
-                    + str(applied.get("reason") or "")[:160])
-            if applied.get("abandoned"):
-                return FlowAction.STAY.value, (
-                    "定向返工计划因 CAS 变化作废，下一拍按最新状态重建："
-                    + str(applied.get("error") or "")[:160])
-            if ctx.topics.load(ctx.topic).phase in (
-                    TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
-                ctx.topics.set_phase(
-                    ctx.topic, TopicPhase.RUNNING.value, control_state="active",
-                    terminal_outcome="", failed_at_phase="", closed_reason="")
-            return FlowAction.STAY.value, (
-                f"F1 缺陷已逐层打回直接子 Unit {direct}（目标 {target}），等待重新执行")
-        except QR.TargetedReworkConflict as exc:
-            # 并发人工干预/另一轮推进：不能当产品缺陷烧 F1 轮次，下一拍重算。
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.rework.target_conflict", "gate": "F1",
-                "target_unit": target, "why": str(exc)[:300]})
-            return FlowAction.STAY.value, f"定向返工 CAS 冲突，下一拍重试：{exc}"
-        except QR.TargetedReworkError as exc:
-            verdict = dict(verdict)
-            verdict["targeted_rework_error"] = str(exc)
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.rework.target_rejected", "gate": "F1",
-                "target_unit": target, "why": str(exc)[:300]})
-            _QR._bump_round(ctx, u.unit_id, "F1")
-            return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+        return _apply_f1_targeted_rework(
+            ctx, u, verdict, target, f1_round)
     _ensure_running(ctx, u)
     _QR._bump_round(ctx, u.unit_id, "F1")
     plan = _read_json(node / "phase1_plan.json", {})
@@ -615,6 +660,85 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
     return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
 
 
+
+
+def _final_scorecard_reject(ctx: QuadContext, u: QuadUnit, scorecard: dict,
+                            failures: set, final_verify: dict, FV,
+                            tree_ids: set) -> dict:
+    """确定性交付标准未达标：组装结构化 reject verdict 并落账（不烧模型轮）。"""
+    reasons, issues = _QR._final_scorecard_issues(
+        u, scorecard, failures, final_verify, FV, tree_ids)
+    verdict = {
+        "verdict": "reject",
+        "reasons": (reasons or ["交付标准评分卡未通过"])[:6],
+        "issues": issues[:12],
+        "deterministic": True,
+        "scorecard": {"status": scorecard.get("status"),
+                      "score": scorecard.get("score"),
+                      "failures": sorted(failures)},
+    }
+    _QR._record_verdict_no_round(ctx, u, "F1", verdict)
+    return verdict
+
+
+def _final_unassessed_reject(ctx: QuadContext, u: QuadUnit,
+                             scorecard: dict) -> dict:
+    """评分卡未评估时，checker 的 pass 不能单独放行；构造结构化 reject。"""
+    verdict = {
+        "verdict": "reject",
+        "reasons": [f"交付标准未评估：{scorecard.get('detail') or '无聚合证据'}"],
+        "issues": [{"where": "delivery_scorecard",
+                    "what": str(scorecard.get("detail") or "not_evaluated"),
+                    "fix": "补齐聚合证据 evidence.json 与任务书后重跑终审"}],
+        "deterministic": True,
+        "scorecard": {"status": scorecard.get("status"),
+                      "score": scorecard.get("score"),
+                      "failures": ["not_evaluated"]},
+    }
+    _QR._record_verdict_no_round(ctx, u, "F1", verdict)
+    return verdict
+
+
+def _decide_final_outcome(ctx: QuadContext, u: QuadUnit, scorecard: dict,
+                          final_verify: dict, FV, *, producer_models: list,
+                          material: str, final_evidence: dict, units: list,
+                          changed_files: list, report_text: str,
+                          brief_block: str, scorecard_text: str,
+                          final_verify_text: str, human: str):
+    """F1 判定分流：返回 (kind, ...)。
+
+    kind=early 时为 ("early", action, reason)；kind=infra 时为 ("infra",)；
+    其余为 ("done", verdict, passed)。环境不可执行直接抛 QuadInfra。
+    """
+    if scorecard.get("applicable") and scorecard.get("failures"):
+        failures = set(scorecard.get("failures") or [])
+        if ("final_verify" in failures
+                and _maybe_arbitrate_holdout(ctx, u, final_verify)):
+            return ("early", FlowAction.STAY.value,
+                    "holdout 判据经独立仲裁剔除与任务书矛盾的断言，重跑终审")
+        tree_ids = {r.unit_id for r in ctx.store.list()}
+        verdict = _final_scorecard_reject(
+            ctx, u, scorecard, failures, final_verify, FV, tree_ids)
+        return ("done", verdict, False)
+    if (final_verify.get("env_failure")
+            and not FV.failures(final_verify)
+            and not final_verify.get("censored")):
+        raise QuadInfra(
+            "F1 干净快照复验环境失败（infra，不烧轮数）："
+            + str(final_verify.get("detail") or "")[:160])
+    verdict, passed, infra = _QR._final_run_check(
+        ctx, u, producer_models=producer_models, material=material,
+        final_evidence=final_evidence, scorecard=scorecard, units=units,
+        changed_files=changed_files, report_text=report_text,
+        brief_block=brief_block, scorecard_text=scorecard_text,
+        final_verify_text=final_verify_text, human=human,
+        final_verify=final_verify)
+    if infra:
+        return ("infra",)
+    if passed and not scorecard.get("applicable"):
+        verdict = _final_unassessed_reject(ctx, u, scorecard)
+        passed = False
+    return ("done", verdict, passed)
 
 
 def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
@@ -641,65 +765,18 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     for row in ctx.store.list():
         producer_models += list(row.producer_models or [])
     producer_models = [m for m in producer_models if str(m or "").strip()]
-    if scorecard.get("applicable") and scorecard.get("failures"):
-        failures = set(scorecard.get("failures") or [])
-        # 失败归属生成式 holdout 时先独立仲裁：错误断言不应让 executor
-        # 空转到轮次耗尽。剔除错误判据后原相位重跑终审（不烧 F1 轮次）。
-        if "final_verify" in failures and _maybe_arbitrate_holdout(
-                ctx, u, final_verify):
-            return FlowAction.STAY.value, (
-                "holdout 判据经独立仲裁剔除与任务书矛盾的断言，重跑终审")
-        # 确定性交付标准未达标：不烧一次模型终审，直接带结构化缺陷打回。
-        tree_ids = {r.unit_id for r in ctx.store.list()}
-        reasons, issues = _QR._final_scorecard_issues(
-            u, scorecard, failures, final_verify, FV, tree_ids)
-        verdict = {
-            "verdict": "reject",
-            "reasons": (reasons or ["交付标准评分卡未通过"])[:6],
-            "issues": issues[:12],
-            "deterministic": True,
-            "scorecard": {"status": scorecard.get("status"),
-                          "score": scorecard.get("score"),
-                          "failures": sorted(failures)},
-        }
-        _QR._record_verdict_no_round(ctx, u, "F1", verdict)
-        passed, infra = False, False
-    elif (final_verify.get("env_failure")
-          and not FV.failures(final_verify)
-          and not final_verify.get("censored")):
-        # 判据环境不可执行（rc=127/沙箱不可用/复验异常）：按 infra 走
-        # QuadInfra 统一通道，计入 infra_streak，连续失败由 step 暂停，
-        # 不再每拍原样 STAY 空转；不烧 F1 轮次。
-        raise QuadInfra(
-            "F1 干净快照复验环境失败（infra，不烧轮数）："
-            + str(final_verify.get("detail") or "")[:160])
-    else:
-        verdict, passed, infra = _QR._final_run_check(
-            ctx, u, producer_models=producer_models, material=material,
-            final_evidence=final_evidence, scorecard=scorecard, units=units,
-            changed_files=changed_files, report_text=report_text,
-            brief_block=brief_block, scorecard_text=scorecard_text,
-            final_verify_text=final_verify_text, human=human,
-            final_verify=final_verify)
-    if infra:
+    kind, *rest = _decide_final_outcome(
+        ctx, u, scorecard, final_verify, FV,
+        producer_models=producer_models, material=material,
+        final_evidence=final_evidence, units=units,
+        changed_files=changed_files, report_text=report_text,
+        brief_block=brief_block, scorecard_text=scorecard_text,
+        final_verify_text=final_verify_text, human=human)
+    if kind == "early":
+        return rest[0], rest[1]
+    if kind == "infra":
         return FlowAction.STAY.value, "F1 没跑成（infra，不烧轮数）"
-    if passed and not scorecard.get("applicable"):
-        # 判不了不等于通过：无聚合证据/任务书时 checker 的 pass
-        # 不能单独放行交付（此前 scorecard 未评估照样交 LLM 放行）。
-        # checker 的 reject 仍按原路定向返工，只堵 pass 通道。
-        verdict = {
-            "verdict": "reject",
-            "reasons": [f"交付标准未评估：{scorecard.get('detail') or '无聚合证据'}"],
-            "issues": [{"where": "delivery_scorecard",
-                        "what": str(scorecard.get("detail") or "not_evaluated"),
-                        "fix": "补齐聚合证据 evidence.json 与任务书后重跑终审"}],
-            "deterministic": True,
-            "scorecard": {"status": scorecard.get("status"),
-                          "score": scorecard.get("score"),
-                          "failures": ["not_evaluated"]},
-        }
-        _QR._record_verdict_no_round(ctx, u, "F1", verdict)
-        passed = False
+    verdict, passed = rest
     if passed:
         # 根 F1 通过 = 整个 Topic 交付：所有面都已过完，人工意见清槽并
         # 全部记 delivered，账本不留悬账。

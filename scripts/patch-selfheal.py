@@ -432,6 +432,65 @@ def cmd_heal(dry: bool = False) -> int:
     return 0
 
 
+def _record_watch_outcome(r: dict, entry: dict, pkg_key: str,
+                          pkg_name: str, at: str) -> None:
+    """盯梢条目自愈后的台账/通知分支；顺序与原 cmd_watch 内联逻辑一致。"""
+    oc = r.get("outcome")
+    if oc == "healed":
+        _append_ledger(SELFHEAL_LEDGER, {"at": at, "pkg": r["pkg"],
+                                         "outcome": "healed",
+                                         "from": r["from"], "to": r["to"],
+                                         "verify": r.get("verify") or [],
+                                         "via": "upstream-unlock"})
+        _state().update_lines(WATCH_LEDGER,
+                              lambda rr: [x for x in rr
+                                          if str(x.get("pkg") or "") != pkg_key])
+        _notify(f"🟢 上游解锁，供应链自愈完成：{r['pkg']} "
+                f"{r['from']}→{r['to']}",
+                event="selfheal:unlock", dedupe_h=1)
+    elif oc == "blocked":
+        def mut(rr: list[dict]) -> list[dict]:
+            for x in rr:
+                if str(x.get("pkg") or "") == pkg_key:
+                    x["attempts"] = int(x.get("attempts") or 0) + 1
+                    x["last_checked"] = at
+                    x["blocker"] = (r.get("blocker") or "")[-300:]
+            return rr
+
+        _state().update_lines(WATCH_LEDGER, mut)
+        print(f"    ↳ 仍被阻塞（第 {entry.get('attempts', 0) + 1} 次盯梢）")
+    elif oc == "failed":
+        _append_ledger(SELFHEAL_LEDGER, {"at": at, "pkg": r["pkg"],
+                                         "outcome": "failed",
+                                         "stage": r.get("stage") or "",
+                                         "why": (r.get("why") or "")[:300],
+                                         "via": "upstream-unlock"})
+        print("    ↳ 解锁后自愈失败，已记台账（下次盯梢重试）")
+    elif oc == "escalate":
+        rec = {"at": at, "sig": "selfheal-esc-" + pkg_name.lower(),
+               "problem": f"上游解锁后的自愈无法执行：{pkg_key}",
+               "reason": str(r.get("why") or "")[:300],
+               "needs": "按 why 决定人工介入方式"}
+        _append_ledger(NEEDS_HUMAN, rec)
+
+
+def _process_watch_entry(entry: dict, dry: bool) -> None:
+    """处理单个盯梢包：取最新 want 版本跑自愈，并按 outcome 落账。"""
+    pkg_key = str(entry.get("pkg") or "")
+    pkg_name = pkg_key.split("==")[0].strip()
+    want = str(entry.get("want") or "")
+    if not pkg_name or not want:
+        return
+    r = heal_target({"pkg": pkg_key, "fixed": [want]}, dry=dry)
+    oc = r.get("outcome")
+    print(f"  · {pkg_key}: {oc}"
+          + (f" {r.get('from')}→{r.get('to')}" if r.get("to") else ""))
+    if dry:
+        return
+    at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _record_watch_outcome(r, entry, pkg_key, pkg_name, at)
+
+
 def cmd_watch(dry: bool = False) -> int:
     rows = _watch_rows()
     if not rows:
@@ -439,52 +498,7 @@ def cmd_watch(dry: bool = False) -> int:
         return 0
     print(f"上游盯梢：{len(rows)} 个被阻塞包")
     for entry in rows:
-        pkg_key = str(entry.get("pkg") or "")
-        pkg_name = pkg_key.split("==")[0].strip()
-        want = str(entry.get("want") or "")
-        if not pkg_name or not want:
-            continue
-        r = heal_target({"pkg": pkg_key, "fixed": [want]}, dry=dry)
-        oc = r.get("outcome")
-        print(f"  · {pkg_key}: {oc}"
-              + (f" {r.get('from')}→{r.get('to')}" if r.get("to") else ""))
-        if dry:
-            continue
-        at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if oc == "healed":
-            _append_ledger(SELFHEAL_LEDGER, {"at": at, "pkg": r["pkg"],
-                                             "outcome": "healed",
-                                             "from": r["from"], "to": r["to"],
-                                             "verify": r.get("verify") or [],
-                                             "via": "upstream-unlock"})
-            _state().update_lines(WATCH_LEDGER,
-                                  lambda rr: [x for x in rr
-                                              if str(x.get("pkg") or "") != pkg_key])
-            _notify(f"🟢 上游解锁，供应链自愈完成：{r['pkg']} {r['from']}→{r['to']}",
-                    event="selfheal:unlock", dedupe_h=1)
-        elif oc == "blocked":
-            def mut(rr: list[dict]) -> list[dict]:
-                for x in rr:
-                    if str(x.get("pkg") or "") == pkg_key:
-                        x["attempts"] = int(x.get("attempts") or 0) + 1
-                        x["last_checked"] = at
-                        x["blocker"] = (r.get("blocker") or "")[-300:]
-                return rr
-            _state().update_lines(WATCH_LEDGER, mut)
-            print(f"    ↳ 仍被阻塞（第 {entry.get('attempts', 0) + 1} 次盯梢）")
-        elif oc == "failed":
-            _append_ledger(SELFHEAL_LEDGER, {"at": at, "pkg": r["pkg"],
-                                             "outcome": "failed",
-                                             "stage": r.get("stage") or "",
-                                             "why": (r.get("why") or "")[:300],
-                                             "via": "upstream-unlock"})
-            print(f"    ↳ 解锁后自愈失败，已记台账（下次盯梢重试）")
-        elif oc == "escalate":
-            rec = {"at": at, "sig": "selfheal-esc-" + pkg_name.lower(),
-                   "problem": f"上游解锁后的自愈无法执行：{pkg_key}",
-                   "reason": str(r.get("why") or "")[:300],
-                   "needs": "按 why 决定人工介入方式"}
-            _append_ledger(NEEDS_HUMAN, rec)
+        _process_watch_entry(entry, dry)
     return 0
 
 

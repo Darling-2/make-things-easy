@@ -46,6 +46,38 @@ class NormalizedRequest:
     meta: dict = field(default_factory=dict)
 
 
+def _text(value) -> str:
+    """None/假值归一为空串后转字符串，等价于 ``str(value or "")``。"""
+    return str(value or "")
+
+
+def _clean(value) -> str:
+    """转字符串并去首尾空白，等价于 ``str(value or "").strip()``。"""
+    return str(value or "").strip()
+
+
+def _as_dict(value) -> dict:
+    """是 dict 原样返回，否则空 dict；等价于
+    ``value if isinstance(value, dict) else {}``，不做类型校验。"""
+    return value if isinstance(value, dict) else {}
+
+
+def _or_dict(value) -> dict:
+    """等价于 ``value or {}``：仅假值回退空 dict，真值的非 dict
+    原样保留（后续 .get 仍会按原语义抛 AttributeError）。"""
+    return value or {}
+
+
+def _paren_suffix(value) -> str:
+    """拼 ``（value）`` 后缀；空值返回空串，等价于内联条件 f-string。"""
+    return f"（{value}）" if value else ""
+
+
+def _by_suffix(name) -> str:
+    """拼 `` by {name}`` 后缀；空名字返回空串，等价于内联条件 f-string。"""
+    return f" by {name}" if name else ""
+
+
 def _compose_goal(title: str, body: str, template: str = "") -> str:
     """拼目标并守 api.submit 的 2000 字上限：截断留痕不静默。"""
     title, body = str(title or "").strip(), str(body or "").strip()

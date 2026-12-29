@@ -91,6 +91,31 @@ from .ast_executor_support import (
     FinalAnswerException, CodeOutput,
 )
 
+from .ast_executor_code import evaluate_python_code as _evaluate_python_code
+
+
+@wraps(_evaluate_python_code)
+def evaluate_python_code(
+    code: str,
+    static_tools: dict[str, Callable] | None = None,
+    custom_tools: dict[str, Callable] | None = None,
+    state: dict[str, Any] | None = None,
+    authorized_imports: list[str] = BASE_BUILTIN_MODULES,
+    max_print_outputs_length: int = DEFAULT_MAX_LEN_OUTPUT,
+    timeout_seconds: int | None = MAX_EXECUTION_TIME_SECONDS,
+):
+    """兼容旧公开签名；求值器由本模块注入，避免 helper 反向 import。"""
+    return _evaluate_python_code(
+        evaluate_ast,
+        code,
+        static_tools=static_tools,
+        custom_tools=custom_tools,
+        state=state,
+        authorized_imports=authorized_imports,
+        max_print_outputs_length=max_print_outputs_length,
+        timeout_seconds=timeout_seconds,
+    )
+
 
 def evaluate_attribute(
     expression: ast.Attribute,
@@ -284,6 +309,86 @@ def evaluate_function_def(
     return custom_tools[func_def.name]
 
 
+def _class_metaclass(bases: list) -> type:
+    """返回第一个带自定义元类的基类的元类；没有则用内置 type。"""
+    for base in bases:
+        base_metaclass = type(base)
+        if base_metaclass is not type:
+            return base_metaclass
+    return type
+
+
+def _prepare_class_dict(class_name: str, bases: list, metaclass: type) -> dict:
+    """元类提供 __prepare__ 时用它构造类命名空间（如 Enum 的 _EnumDict）。"""
+    if hasattr(metaclass, "__prepare__"):
+        return metaclass.__prepare__(class_name, bases)
+    return {}
+
+
+def _apply_class_annassign(stmt: ast.AnnAssign, class_dict: dict,
+                            state: dict[str, Any],
+                            static_tools: dict[str, Callable],
+                            custom_tools: dict[str, Callable],
+                            authorized_imports: list[str]) -> None:
+    """处理类体内的带注解赋值（Name/Attribute/Subscript 三种目标）。
+
+    即使没有赋值（纯注解），也会求值注解或目标对象，保持与原实现一致的
+    求值副作用；只有带 value 时才真正写入。
+    """
+    value = evaluate_ast(stmt.value, state, static_tools, custom_tools,
+                         authorized_imports) if stmt.value else None
+    target = stmt.target
+    if isinstance(target, ast.Name):
+        # Simple variable annotation like "x: int"
+        annotation = evaluate_ast(stmt.annotation, state, static_tools,
+                                  custom_tools, authorized_imports)
+        class_dict.setdefault("__annotations__", {})[target.id] = annotation
+        if stmt.value:
+            class_dict[target.id] = value
+    elif isinstance(target, ast.Attribute):
+        # Attribute annotation like "obj.attr: int"
+        obj = evaluate_ast(target.value, class_dict, static_tools,
+                           custom_tools, authorized_imports)
+        if stmt.value:
+            setattr(obj, target.attr, value)
+    elif isinstance(target, ast.Subscript):
+        # Subscript annotation like "dict[key]: int"
+        container = evaluate_ast(target.value, class_dict, static_tools,
+                                 custom_tools, authorized_imports)
+        index = evaluate_ast(target.slice, state, static_tools,
+                             custom_tools, authorized_imports)
+        if stmt.value:
+            container[index] = value
+    else:
+        raise InterpreterError(
+            f"Unsupported AnnAssign target in class body: {type(target).__name__}")
+
+
+def _apply_class_assign(stmt: ast.Assign, class_dict: dict,
+                        state: dict[str, Any],
+                        static_tools: dict[str, Callable],
+                        custom_tools: dict[str, Callable],
+                        authorized_imports: list[str]) -> None:
+    """处理类体内的普通赋值；支持 Name 与 Attribute 目标。"""
+    value = evaluate_ast(stmt.value, state, static_tools, custom_tools,
+                         authorized_imports)
+    for target in stmt.targets:
+        if isinstance(target, ast.Name):
+            class_dict[target.id] = value
+        elif isinstance(target, ast.Attribute):
+            obj = evaluate_ast(target.value, class_dict, static_tools,
+                               custom_tools, authorized_imports)
+            setattr(obj, target.attr, value)
+
+
+def _is_class_docstring(stmt: ast.stmt, body: list) -> bool:
+    """类体第一条语句且是字符串字面量表达式时视为 docstring。"""
+    return (isinstance(stmt, ast.Expr)
+            and stmt == body[0]
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str))
+
+
 def evaluate_class_def(
     class_def: ast.ClassDef,
     state: dict[str, Any],
@@ -296,65 +401,25 @@ def evaluate_class_def(
 
     # Determine the metaclass to use
     # If any base class has a custom metaclass, use it
-    metaclass = type
-    for base in bases:
-        base_metaclass = type(base)
-        if base_metaclass is not type:
-            metaclass = base_metaclass
-            break
+    metaclass = _class_metaclass(bases)
 
     # Use __prepare__ if the metaclass provides it (e.g., Enum uses _EnumDict)
-    if hasattr(metaclass, "__prepare__"):
-        class_dict = metaclass.__prepare__(class_name, bases)
-    else:
-        class_dict = {}
+    class_dict = _prepare_class_dict(class_name, bases, metaclass)
 
     for stmt in class_def.body:
         if isinstance(stmt, ast.FunctionDef):
             class_dict[stmt.name] = evaluate_ast(stmt, state, static_tools, custom_tools, authorized_imports)
         elif isinstance(stmt, ast.AnnAssign):
-            if stmt.value:
-                value = evaluate_ast(stmt.value, state, static_tools, custom_tools, authorized_imports)
-            target = stmt.target
-            # Handle target types for annotation
-            if isinstance(target, ast.Name):
-                # Simple variable annotation like "x: int"
-                annotation = evaluate_ast(stmt.annotation, state, static_tools, custom_tools, authorized_imports)
-                class_dict.setdefault("__annotations__", {})[target.id] = annotation
-                # Assign value if provided
-                if stmt.value:
-                    class_dict[target.id] = value
-            elif isinstance(target, ast.Attribute):
-                # Attribute annotation like "obj.attr: int"
-                obj = evaluate_ast(target.value, class_dict, static_tools, custom_tools, authorized_imports)
-                # If there's a value assignment, set the attribute
-                if stmt.value:
-                    setattr(obj, target.attr, value)
-            elif isinstance(target, ast.Subscript):
-                # Subscript annotation like "dict[key]: int"
-                container = evaluate_ast(target.value, class_dict, static_tools, custom_tools, authorized_imports)
-                index = evaluate_ast(target.slice, state, static_tools, custom_tools, authorized_imports)
-                # If there's a value assignment, set the item
-                if stmt.value:
-                    container[index] = value
-            else:
-                raise InterpreterError(f"Unsupported AnnAssign target in class body: {type(target).__name__}")
+            _apply_class_annassign(
+                stmt, class_dict, state, static_tools, custom_tools,
+                authorized_imports)
         elif isinstance(stmt, ast.Assign):
-            value = evaluate_ast(stmt.value, state, static_tools, custom_tools, authorized_imports)
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    class_dict[target.id] = value
-                elif isinstance(target, ast.Attribute):
-                    obj = evaluate_ast(target.value, class_dict, static_tools, custom_tools, authorized_imports)
-                    setattr(obj, target.attr, value)
+            _apply_class_assign(
+                stmt, class_dict, state, static_tools, custom_tools,
+                authorized_imports)
         elif isinstance(stmt, ast.Pass):
             pass
-        elif (
-            isinstance(stmt, ast.Expr)
-            and stmt == class_def.body[0]
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-        ):
+        elif _is_class_docstring(stmt, class_def.body):
             # Check if it is a docstring: first statement in class body which is a string literal expression
             class_dict["__doc__"] = stmt.value.value
         else:
@@ -1182,6 +1247,66 @@ _EVAL_DIRECT = (
 _UNHANDLED_NODE = object()
 
 
+def _lit_tuple(node: ast.Tuple, params) -> tuple:
+    return tuple((evaluate_ast(elt, *params) for elt in node.elts))
+
+
+def _lit_list(node: ast.List, params) -> list:
+    return [evaluate_ast(elt, *params) for elt in node.elts]
+
+
+def _lit_set(node: ast.Set, params) -> set:
+    return set((evaluate_ast(elt, *params) for elt in node.elts))
+
+
+def _lit_dict(node: ast.Dict, params) -> dict:
+    # Dict -> evaluate all keys and values
+    keys = (evaluate_ast(k, *params) for k in node.keys)
+    values = (evaluate_ast(v, *params) for v in node.values)
+    return dict(zip(keys, values))
+
+
+def _lit_joined_str(node: ast.JoinedStr, params) -> str:
+    return "".join([str(evaluate_ast(v, *params)) for v in node.values])
+
+
+def _lit_formatted_value(node: ast.FormattedValue, params):
+    # Formatted value (part of f-string) -> evaluate the content and format it
+    value = evaluate_ast(node.value, *params)
+    if not node.format_spec:
+        return value
+    format_spec = evaluate_ast(node.format_spec, *params)
+    return format(value, format_spec)
+
+
+def _lit_if_exp(node: ast.IfExp, params):
+    test_val = evaluate_ast(node.test, *params)
+    if test_val:
+        return evaluate_ast(node.body, *params)
+    return evaluate_ast(node.orelse, *params)
+
+
+def _lit_slice(node: ast.Slice, params) -> slice:
+    def _eval_part(part):
+        return evaluate_ast(part, *params) if part is not None else None
+    return slice(_eval_part(node.lower), _eval_part(node.upper),
+                 _eval_part(node.step))
+
+
+#: 字面量/容器节点 → 求值函数的有序分发表；isinstance 语义（含子类）保持。
+_LITERAL_DISPATCH = (
+    (ast.Constant, lambda node, params: node.value),
+    (ast.Tuple, _lit_tuple),
+    (ast.List, _lit_list),
+    (ast.Set, _lit_set),
+    (ast.Dict, _lit_dict),
+    (ast.JoinedStr, _lit_joined_str),
+    (ast.FormattedValue, _lit_formatted_value),
+    (ast.IfExp, _lit_if_exp),
+    (ast.Slice, _lit_slice),
+)
+
+
 def _evaluate_literal_node(
     expression: ast.AST,
     state: dict[str, Any],
@@ -1191,39 +1316,9 @@ def _evaluate_literal_node(
 ):
     """字面量/容器/表达式值类节点；不是这类节点返回哨兵。"""
     params = (state, static_tools, custom_tools, authorized_imports)
-    if isinstance(expression, ast.Constant):
-        return expression.value
-    if isinstance(expression, ast.Tuple):
-        return tuple((evaluate_ast(elt, *params) for elt in expression.elts))
-    if isinstance(expression, ast.List):
-        return [evaluate_ast(elt, *params) for elt in expression.elts]
-    if isinstance(expression, ast.Set):
-        return set((evaluate_ast(elt, *params) for elt in expression.elts))
-    if isinstance(expression, ast.Dict):
-        # Dict -> evaluate all keys and values
-        keys = (evaluate_ast(k, *params) for k in expression.keys)
-        values = (evaluate_ast(v, *params) for v in expression.values)
-        return dict(zip(keys, values))
-    if isinstance(expression, ast.JoinedStr):
-        return "".join([str(evaluate_ast(v, *params)) for v in expression.values])
-    if isinstance(expression, ast.FormattedValue):
-        # Formatted value (part of f-string) -> evaluate the content and format it
-        value = evaluate_ast(expression.value, *params)
-        if not expression.format_spec:
-            return value
-        format_spec = evaluate_ast(expression.format_spec, *params)
-        return format(value, format_spec)
-    if isinstance(expression, ast.IfExp):
-        test_val = evaluate_ast(expression.test, *params)
-        if test_val:
-            return evaluate_ast(expression.body, *params)
-        return evaluate_ast(expression.orelse, *params)
-    if isinstance(expression, ast.Slice):
-        return slice(
-            evaluate_ast(expression.lower, *params) if expression.lower is not None else None,
-            evaluate_ast(expression.upper, *params) if expression.upper is not None else None,
-            evaluate_ast(expression.step, *params) if expression.step is not None else None,
-        )
+    for node_type, handler in _LITERAL_DISPATCH:
+        if isinstance(expression, node_type):
+            return handler(expression, params)
     return _UNHANDLED_NODE
 
 
@@ -1298,93 +1393,6 @@ def evaluate_ast(
     if result is not _UNHANDLED_NODE:
         return result
     return _evaluate_misc_node(expression, *common_params)
-
-
-def evaluate_python_code(
-    code: str,
-    static_tools: dict[str, Callable] | None = None,
-    custom_tools: dict[str, Callable] | None = None,
-    state: dict[str, Any] | None = None,
-    authorized_imports: list[str] = BASE_BUILTIN_MODULES,
-    max_print_outputs_length: int = DEFAULT_MAX_LEN_OUTPUT,
-    timeout_seconds: int | None = MAX_EXECUTION_TIME_SECONDS,
-):
-    """
-    Evaluate a python expression using the content of the variables stored in a state and only evaluating a given set
-    of functions.
-
-    This function will recurse through the nodes of the tree provided.
-
-    Args:
-        code (`str`):
-            The code to evaluate.
-        static_tools (`Dict[str, Callable]`):
-            The functions that may be called during the evaluation. These can also be agents in a multiagent setting.
-            These tools cannot be overwritten in the code: any assignment to their name will raise an error.
-        custom_tools (`Dict[str, Callable]`):
-            The functions that may be called during the evaluation.
-            These tools can be overwritten in the code: any assignment to their name will overwrite them.
-        state (`Dict[str, Any]`):
-            A dictionary mapping variable names to values. The `state` should contain the initial inputs but will be
-            updated by this function to contain all variables as they are evaluated.
-            The print outputs will be stored in the state under the key "_print_outputs".
-        timeout_seconds (`int`, *optional*, defaults to `MAX_EXECUTION_TIME_SECONDS`):
-            Maximum time in seconds allowed for code execution. Set to `None` to disable timeout.
-    """
-    try:
-        expression = ast.parse(code)
-    except SyntaxError as e:
-        raise InterpreterError(
-            f"Code parsing failed on line {e.lineno} due to: {type(e).__name__}: {str(e)}\n"
-            f"{e.text}"
-            f"{' ' * (e.offset or 0)}^"
-        )
-
-    if state is None:
-        state = {}
-    static_tools = static_tools.copy() if static_tools is not None else {}
-    custom_tools = custom_tools if custom_tools is not None else {}
-    state["_print_outputs"] = PrintContainer()
-    state["_operations_count"] = {"counter": 0}
-
-    if "final_answer" in static_tools:
-        previous_final_answer = static_tools["final_answer"]
-
-        def final_answer(*args, **kwargs):  # Allow arbitrary arguments to be passed
-            raise FinalAnswerException(previous_final_answer(*args, **kwargs))
-
-        static_tools["final_answer"] = final_answer
-
-    # Define the actual execution logic
-    def _execute_code():
-        result = None
-        try:
-            for node in expression.body:
-                result = evaluate_ast(node, state, static_tools, custom_tools, authorized_imports)
-            state["_print_outputs"].value = truncate_content(
-                str(state["_print_outputs"]), max_length=max_print_outputs_length
-            )
-            is_final_answer = False
-            return result, is_final_answer
-        except FinalAnswerException as e:
-            state["_print_outputs"].value = truncate_content(
-                str(state["_print_outputs"]), max_length=max_print_outputs_length
-            )
-            is_final_answer = True
-            return e.value, is_final_answer
-        except Exception as e:
-            state["_print_outputs"].value = truncate_content(
-                str(state["_print_outputs"]), max_length=max_print_outputs_length
-            )
-            raise InterpreterError(
-                f"Code execution failed at line '{ast.get_source_segment(code, node)}' due to: {type(e).__name__}: {e}"
-            )
-
-    # Apply timeout if specified
-    if timeout_seconds is not None:
-        _execute_code = timeout(timeout_seconds)(_execute_code)
-
-    return _execute_code()
 
 
 class LocalPythonExecutor:

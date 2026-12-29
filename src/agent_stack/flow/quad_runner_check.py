@@ -254,6 +254,64 @@ def _attempt_fenced(ctx: QuadContext, uid: str, epoch0: int,
 
 
 
+def _want_independent_checker(ctx: QuadContext, mode: str,
+                              require_independent: bool | None) -> bool:
+    """显式参数优先；direct 看 ctx 开关；standard/full 默认要求独立。"""
+    if require_independent is not None:
+        return bool(require_independent)
+    if mode == "direct":
+        return bool(getattr(ctx, "require_independent_checker", False))
+    return True
+
+
+def _apply_verify_tier_thresholds(confidence_threshold: float,
+                                  evidence_threshold,
+                                  tier_policy: dict):
+    """verify_tier 阈值只抬不降；与单家族降级阈值取 max。"""
+    if tier_policy.get("confidence_threshold") is not None:
+        confidence_threshold = max(
+            confidence_threshold, float(tier_policy["confidence_threshold"]))
+    if tier_policy.get("evidence_threshold") is not None:
+        evidence_threshold = max(
+            evidence_threshold or 0.0,
+            float(tier_policy["evidence_threshold"]))
+    return confidence_threshold, evidence_threshold
+
+
+def _emit_family_degraded(ctx: QuadContext, u: QuadUnit, label: str,
+                          mode: str, families: list,
+                          confidence_threshold, evidence_threshold) -> None:
+    """单家族降级告警；事件失败不影响检查执行。"""
+    try:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.checker.family_degraded", "gate": label,
+            "mode": mode,
+            "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离，"
+                      "pass 阈值提高（confidence/evidence_coverage ≥0.75）",
+            "families": sorted(families),
+            "confidence_threshold": confidence_threshold,
+            "evidence_threshold": evidence_threshold})
+    except Exception:  # noqa: BLE001  # noqa: swallow（降级告警事件失败不影响检查执行）
+        pass
+
+
+def _build_check_kwargs(u: QuadUnit, gate: str, producer_model: str,
+                        independent: bool, exclude_family_extra: str,
+                        evidence: str, root_id: str) -> dict:
+    """组装 checker 调用参数；独立时带额外排除家族与显式证据。"""
+    kwargs = {"gate": gate, "producer_model": producer_model,
+              "require_independent": independent,
+              "avoid_family": not independent,
+              "goal": _checker_unit_goal(u, root_id)}
+    if independent and exclude_family_extra:
+        kwargs["exclude_family_extra"] = exclude_family_extra
+    if str(evidence or "").strip():
+        # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
+        # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
+        kwargs["evidence"] = str(evidence)
+    return kwargs
+
+
 def _check_policy(ctx: QuadContext, u: QuadUnit, label: str,
                   producer_model: str, require_independent: bool | None,
                   verify_tier: dict | None, exclude_family_extra: str,
@@ -262,12 +320,8 @@ def _check_policy(ctx: QuadContext, u: QuadUnit, label: str,
     mode = str(getattr(u, "execution_mode", "standard") or "standard")
     families = _QR._available_model_families()
     single_family = len(families) == 1
-    if require_independent is not None:
-        want_independent = bool(require_independent)
-    elif mode == "direct":
-        want_independent = bool(getattr(ctx, "require_independent_checker", False))
-    else:
-        want_independent = True
+    want_independent = _want_independent_checker(
+        ctx, mode, require_independent)
     family_degraded = bool(want_independent and single_family)
     independent = want_independent and not family_degraded
     # pass 阈值：降级时双双抬到 0.75；未降级时 confidence 沿用 0.5，
@@ -280,35 +334,16 @@ def _check_policy(ctx: QuadContext, u: QuadUnit, label: str,
     # low/standard policy 阈值为 None，口径与分级前完全一致。
     tier_name = str((verify_tier or {}).get("tier") or "")
     tier_policy = (verify_tier or {}).get("policy") or {}
-    if tier_policy.get("confidence_threshold") is not None:
-        confidence_threshold = max(
-            confidence_threshold, float(tier_policy["confidence_threshold"]))
-    if tier_policy.get("evidence_threshold") is not None:
-        evidence_threshold = max(
-            evidence_threshold or 0.0,
-            float(tier_policy["evidence_threshold"]))
+    confidence_threshold, evidence_threshold = \
+        _apply_verify_tier_thresholds(
+            confidence_threshold, evidence_threshold, tier_policy)
     if family_degraded:
-        try:
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.checker.family_degraded", "gate": label,
-                "mode": mode,
-                "reason": "仅单模型家族可用，跨家族盲审降级为同家族隔离，"
-                          "pass 阈值提高（confidence/evidence_coverage ≥0.75）",
-                "families": sorted(families),
-                "confidence_threshold": confidence_threshold,
-                "evidence_threshold": evidence_threshold})
-        except Exception:  # noqa: BLE001  # noqa: swallow（降级告警事件失败不影响检查执行）
-            pass
-    kwargs = {"gate": gate, "producer_model": producer_model,
-              "require_independent": independent,
-              "avoid_family": not independent,
-              "goal": _checker_unit_goal(u, ctx.root_id)}
-    if independent and exclude_family_extra:
-        kwargs["exclude_family_extra"] = exclude_family_extra
-    if str(evidence or "").strip():
-        # gate_prompt 会把 evidence 放在未被 12000 字截断的“验证证据”节；
-        # 关键验收/diff 不能只依赖 material 末尾，否则真实检查者看不到。
-        kwargs["evidence"] = str(evidence)
+        _emit_family_degraded(
+            ctx, u, label, mode, families,
+            confidence_threshold, evidence_threshold)
+    kwargs = _build_check_kwargs(
+        u, gate, producer_model, independent,
+        exclude_family_extra, evidence, ctx.root_id)
     return (mode, family_degraded, confidence_threshold,
             evidence_threshold, tier_name, kwargs)
 

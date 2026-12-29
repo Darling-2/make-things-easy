@@ -484,6 +484,62 @@ def append_event(d: Path, ev: dict) -> None:
         f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
 
+def _created_task(ev: dict, name: str) -> dict:
+    """task.created 事件 → 账本初始任务结构。"""
+    return {
+        "task_id": ev.get("task_id"),
+        "parent": ev.get("parent") or "",
+        "topic": name,
+        "role": ev.get("role") or "worker",
+        "goal": ev.get("goal") or "",
+        "priority": ev.get("priority") or "P3",
+        "depends_on": list(ev.get("depends_on") or []),
+        "verify_commands": list(ev.get("verify_commands") or []),
+        "state": "pending",
+        "created_at": ev.get("ts"),
+        "updated_at": ev.get("ts"),
+        "attempts": 0,
+        "artifacts": [],
+        "evidence": "",
+    }
+
+
+def _apply_state_event(tasks: dict, tid: str, ev: dict) -> None:
+    """task.state：更新状态/时间戳，attempts 存在时覆盖。"""
+    tasks[tid]["state"] = ev.get("state") or tasks[tid]["state"]
+    tasks[tid]["updated_at"] = ev.get("ts")
+    if "attempts" in ev:
+        tasks[tid]["attempts"] = int(ev["attempts"])
+
+
+def _apply_verified_event(tasks: dict, tid: str, ev: dict) -> None:
+    """task.verified：落证据并置 succeeded。"""
+    tasks[tid]["evidence"] = ev.get("evidence") or ""
+    tasks[tid]["state"] = "succeeded"
+    tasks[tid]["updated_at"] = ev.get("ts")
+
+
+def _apply_artifact_event(tasks: dict, tid: str, ev: dict) -> None:
+    """task.artifact：把产物路径追加进 artifacts。"""
+    tasks[tid].setdefault("artifacts", []).append(ev.get("path") or "")
+
+
+def _apply_event(tasks: dict, ev: dict, name: str) -> None:
+    """按事件类型把单行事件应用到内存账本；无 task_id 的行忽略。"""
+    tid = ev.get("task_id")
+    if not tid:
+        return
+    kind = ev.get("event")
+    if kind == "task.created":
+        tasks[tid] = _created_task(ev, name)
+    elif kind == "task.state" and tid in tasks:
+        _apply_state_event(tasks, tid, ev)
+    elif kind == "task.verified" and tid in tasks:
+        _apply_verified_event(tasks, tid, ev)
+    elif kind == "task.artifact" and tid in tasks:
+        _apply_artifact_event(tasks, tid, ev)
+
+
 def rebuild(name: str) -> dict:
     """由事件日志重建账本。用于账本损坏/丢失时的恢复，也是不变量的检验手段。"""
     d = topic_dir(name)
@@ -496,38 +552,7 @@ def rebuild(name: str) -> dict:
             ev = json.loads(line)
         except Exception:  # noqa: BLE001  # noqa: swallow（事件流里的坏行跳过，账本重建只看能解析的事件——少一格比整本读不出好）
             continue
-        tid = ev.get("task_id")
-        if not tid:
-            continue
-        kind = ev.get("event")
-        if kind == "task.created":
-            tasks[tid] = {
-                "task_id": tid,
-                "parent": ev.get("parent") or "",
-                "topic": name,
-                "role": ev.get("role") or "worker",
-                "goal": ev.get("goal") or "",
-                "priority": ev.get("priority") or "P3",
-                "depends_on": list(ev.get("depends_on") or []),
-                "verify_commands": list(ev.get("verify_commands") or []),
-                "state": "pending",
-                "created_at": ev.get("ts"),
-                "updated_at": ev.get("ts"),
-                "attempts": 0,
-                "artifacts": [],
-                "evidence": "",
-            }
-        elif kind == "task.state" and tid in tasks:
-            tasks[tid]["state"] = ev.get("state") or tasks[tid]["state"]
-            tasks[tid]["updated_at"] = ev.get("ts")
-            if "attempts" in ev:
-                tasks[tid]["attempts"] = int(ev["attempts"])
-        elif kind == "task.verified" and tid in tasks:
-            tasks[tid]["evidence"] = ev.get("evidence") or ""
-            tasks[tid]["state"] = "succeeded"
-            tasks[tid]["updated_at"] = ev.get("ts")
-        elif kind == "task.artifact" and tid in tasks:
-            tasks[tid].setdefault("artifacts", []).append(ev.get("path") or "")
+        _apply_event(tasks, ev, name)
     return {"version": 1, "topic": name, "tasks": tasks}
 
 

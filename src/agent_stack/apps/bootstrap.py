@@ -476,8 +476,8 @@ def build_export(base: Path, matrix: dict) -> tuple[dict, list[str]]:
     return bundle, redactions
 
 
-def parse_export(text: str) -> dict:
-    """迁移包文本 → 校验后的包。坏 JSON/缺字段/未来版本点名拒绝。"""
+def _parse_export_json(text: str) -> dict:
+    """导入文本解析为顶层对象；坏 JSON/非对象一律 ValueError。"""
     try:
         data = json.loads(text)
     except ValueError as exc:
@@ -485,6 +485,11 @@ def parse_export(text: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("导入文件顶层必须是对象（bootstrap --export "
                          "生成的迁移包）")
+    return data
+
+
+def _require_export_version(data: dict) -> int:
+    """校验 export_version 存在、为正整数且不高于本版，返回版本号。"""
     version = data.get("export_version")
     if version is None:
         raise ValueError("导入文件缺 export_version：不是 bootstrap "
@@ -497,27 +502,47 @@ def parse_export(text: str) -> dict:
         raise ValueError(
             f"export_version={version} 高于本版支持的 "
             f"{EXPORT_VERSION}：拒绝降级导入，请升级 agent-stack")
-    if not isinstance(data.get("agents_config"), dict):
-        raise ValueError("导入文件缺 agents_config 对象")
-    manifests = data.get("agent_manifests") or {}
+    return version
+
+
+def _validate_agent_manifests(manifests) -> None:
+    """agent_manifests 须为 {文件名.json: 对象}，键不得路径穿越。"""
     if not isinstance(manifests, dict) or not all(
             isinstance(v, dict) and k.endswith(".json")
             and "/" not in k and "\\" not in k
             for k, v in manifests.items()):
         raise ValueError("导入文件 agent_manifests 应为 "
                          "{文件名.json: 对象}（不许路径穿越）")
-    secret_keys = data.get("secret_keys") or []
+
+
+def _validate_secret_keys(secret_keys) -> None:
+    """secret_keys 须为合法环境变量名的字符串清单（不含值）。"""
     if not isinstance(secret_keys, list) or not all(
             isinstance(k, str) and re.fullmatch(
                 r"[A-Za-z_][A-Za-z0-9_]*", k) for k in secret_keys):
         raise ValueError("导入文件 secret_keys 应为键名清单"
                          "（合法环境变量名，不含值）")
+
+
+def _validate_imported_schema(data: dict) -> None:
+    """拒绝高于本版支持的 agents_config schema_version。"""
     schema = data["agents_config"].get("schema_version")
     if isinstance(schema, int) and not isinstance(schema, bool) \
             and schema > AGENTS_SCHEMA_VERSION:
         raise ValueError(
             f"导入的 agents_config schema_version={schema} 高于本版"
             f"支持的 {AGENTS_SCHEMA_VERSION}，拒绝导入")
+
+
+def parse_export(text: str) -> dict:
+    """迁移包文本 → 校验后的包。坏 JSON/缺字段/未来版本点名拒绝。"""
+    data = _parse_export_json(text)
+    _require_export_version(data)
+    if not isinstance(data.get("agents_config"), dict):
+        raise ValueError("导入文件缺 agents_config 对象")
+    _validate_agent_manifests(data.get("agent_manifests") or {})
+    _validate_secret_keys(data.get("secret_keys") or [])
+    _validate_imported_schema(data)
     return data
 
 

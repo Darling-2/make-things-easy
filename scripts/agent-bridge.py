@@ -773,6 +773,49 @@ def run_agent(agent: str, prompt: str, depth: int = 0,
         return 1, f"问答失败：{type(exc).__name__}"
 
 
+def _terminal_skip_reason(rec: dict | None) -> str | None:
+    """任务账本已处于成功/失败终态时的跳过原因；否则 None。"""
+    if rec and rec.get("state") in ("succeeded", "failed_terminal"):
+        return f"账本已是 {rec.get('state')}，跳过"
+    return None
+
+
+def _backoff_reason(msg: dict) -> str | None:
+    """仍在 retry_after 退避窗口内时返回剩余等待提示。"""
+    ra = float(msg.get("retry_after") or 0)
+    if ra and time.time() < ra:
+        return f"退避中（还剩 {int(ra - time.time())}s）"
+    return None
+
+
+def _total_budget_reason(msg: dict) -> str | None:
+    """从首次认领起算的总预算耗尽提示；0=不限，预算读取失败也不拦。"""
+    first = float(msg.get("first_at") or 0)
+    if not first:
+        return None
+    try:
+        _budget = _budget_seconds(_SCHED.task_budget()[0])
+    except Exception:  # noqa: BLE001
+        _budget = None
+    if _budget is not None:
+        total_budget = _budget * 2
+        if time.time() - first > total_budget:
+            return (f"任务总预算耗尽（已 {int(time.time()-first)}s > "
+                    f"{total_budget}s，{msg.get('attempts') or 0} 次尝试）")
+    return None
+
+
+def _dependency_reason(tasks: dict, msg: dict) -> str | None:
+    """依赖不存在或未成功时返回原因；全部满足返回 None。"""
+    for d in (msg.get("depends_on") or []):
+        rec = tasks.get(d)
+        if not rec:
+            return f"依赖 {d} 不存在"
+        if rec.get("state") != "succeeded":
+            return f"依赖 {d} 未完成（{rec.get('state')}）"
+    return None
+
+
 def _topic_ready(tdir: Path, msg: dict, ledger: dict) -> tuple[bool, str]:
     """这条 topic 任务现在能不能执行。
 
@@ -794,36 +837,23 @@ def _topic_ready(tdir: Path, msg: dict, ledger: dict) -> tuple[bool, str]:
     # demo 的 t-7cded8ee 已经 succeeded，下一轮 bridge 又跑了一遍（32s + 一次模型调用）。
     # 判据用账本而不是队列文件：队列文件可能因为崩溃没被搬走，账本才是事实。
     rec = tasks.get(msg.get("id") or "")
-    if rec and rec.get("state") in ("succeeded", "failed_terminal"):
-        return False, f"账本已是 {rec.get('state')}，跳过"
+    why = _terminal_skip_reason(rec)
+    if why:
+        return False, why
 
     # **总预算，不是每次预算。**
     # 原来 TIMEOUT 是"单次"，重试 3 次就是 3×300s = 15 分钟——实测一个任务
     # 卡了 5 分半还在跑。任务的总时间必须从第一次认领开始算。
-    ra = float(msg.get("retry_after") or 0)
-    if ra and time.time() < ra:
-        return False, f"退避中（还剩 {int(ra - time.time())}s）"
+    why = _backoff_reason(msg)
+    if why:
+        return False, why
+    why = _total_budget_reason(msg)
+    if why:
+        return False, why
 
-    first = float(msg.get("first_at") or 0)
-    if first:
-        # 总预算同样遵守"0 = 不限"：原来 `task_budget()[0] * 2` 在 0 时
-        # 变成 0，于是任务第一次检查就被判"总预算耗尽"——和单次超时是同一个病。
-        try:
-            _budget = _budget_seconds(_SCHED.task_budget()[0])
-        except Exception:  # noqa: BLE001
-            _budget = None
-        if _budget is not None:
-            total_budget = _budget * 2
-            if time.time() - first > total_budget:
-                return False, (f"任务总预算耗尽（已 {int(time.time()-first)}s > "
-                               f"{total_budget}s，{msg.get('attempts') or 0} 次尝试）")
-
-    for d in (msg.get("depends_on") or []):
-        rec = tasks.get(d)
-        if not rec:
-            return False, f"依赖 {d} 不存在"
-        if rec.get("state") != "succeeded":
-            return False, f"依赖 {d} 未完成（{rec.get('state')}）"
+    why = _dependency_reason(tasks, msg)
+    if why:
+        return False, why
     return True, ""
 
 
@@ -953,6 +983,40 @@ def _reclaim_stale_processing(tdir) -> None:
             pass
 
 
+def _is_triggering_msg(msg: dict) -> bool:
+    """只有 trigger 类型（request/task_assignment 等）才会触发执行。"""
+    return str(msg.get("type") or "") in TRIGGERING
+
+
+def _already_terminal(msg: dict, rec: dict) -> bool:
+    """队列或账本已处于终结/已提交/取消状态的消息不再触发。"""
+    return (msg.get("state") in ("submitted", "failed_terminal")
+            or rec.get("state") in (
+                "succeeded", "submitted", "failed_terminal", "cancelled"))
+
+
+def _topic_meta_paused(tdir: Path):
+    """读 topic meta 判断是否暂停；读失败返回 None（调用方保留队列项）。"""
+    try:
+        meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log(f"topic metadata unavailable; retained queue item: "
+            f"{type(exc).__name__}")
+        return None
+    return bool(meta.get("paused") or meta.get("phase") == "paused")
+
+
+def _is_human_mailbox_item(role: str, qf) -> bool:
+    """收件人是人类信箱，或文件已落在 done/failed/submitted 目录。"""
+    return (role in HUMAN_MAILBOX
+            or qf.parent.name in ("done", "failed", "submitted"))
+
+
+def _is_self_loop(role: str, sender: str, depth: int) -> bool:
+    """自发自收或深度超限时不再处理。"""
+    return sender == role or depth >= _depth_limit()
+
+
 def _bridge_ready_item(qf, tdir, ledger: dict, seen: set):
     """读取并过滤一条队列消息；返回 (msg, tid, role, sender, body, depth) 或 None。"""
     if SHUTDOWN.requested():
@@ -970,27 +1034,22 @@ def _bridge_ready_item(qf, tdir, ledger: dict, seen: set):
     # 漏了这个过滤，交付消息会被当成任务再跑一遍——实测发生过：
     # demo 里的 resp-17933（交付给 human 的报告）被执行，
     # 还因为 profile 'human' 不存在回退到了 default。
-    if str(msg.get("type") or "") not in TRIGGERING:
+    if not _is_triggering_msg(msg):
         return None
     # 源 topic 只作为背景，不沿用其来源/优先级来冒充人类授权。
     rec = (ledger.get("tasks") or {}).get(tid) or {}
-    if msg.get("state") in ("submitted", "failed_terminal") or rec.get("state") in (
-            "succeeded", "submitted", "failed_terminal", "cancelled"):
+    if _already_terminal(msg, rec):
         return None
-    try:
-        meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        log(f"topic metadata unavailable; retained queue item: {type(exc).__name__}")
-        return None
-    if meta.get("paused") or meta.get("phase") == "paused":
+    paused = _topic_meta_paused(tdir)
+    if paused is None or paused:
         return None
     role = str(msg.get("recipient") or qf.parent.name)
-    if role in HUMAN_MAILBOX or qf.parent.name in ("done", "failed", "submitted"):
+    if _is_human_mailbox_item(role, qf):
         return None
     sender = str(msg.get("sender") or "")
     body = str(msg.get("content") or "")
     depth = depth_of(body)
-    if sender == role or depth >= _depth_limit():
+    if _is_self_loop(role, sender, depth):
         return None
     return msg, tid, role, sender, body, depth
 
@@ -1187,6 +1246,62 @@ def _prepare_message(agent: str, msg, seen: set[str]):
     return mpath, st, attempts
 
 
+def _skip_self_or_depth(agent: str, msg, depth: int, attempts: int,
+                        mpath, dry_run: bool) -> bool:
+    """自发自收或超过深度上限时收尾并返回 True；否则返回 False。"""
+    if msg.sender == agent:
+        if not dry_run:
+            _finish(mpath, True, attempts, "self-send skipped", "skipped")
+            mark_read(msg.message_id)
+        return True
+
+    cap_d = _depth_limit()
+    if depth >= cap_d:
+        log(f"↷ {msg.sender}→{agent} 深度已达上限({depth}/{cap_d})，丢弃")
+        if not dry_run:
+            _finish(mpath, True, attempts, "depth limit", "skipped")
+            mark_read(msg.message_id)
+        return True
+    return False
+
+
+def _run_chat_reply(agent: str, sender: str, body: str, depth: int):
+    """执行只读问答；预算耗尽时返回 (None, None, True)。"""
+    ok_budget, _ran = _runs_budget_ok()
+    if not ok_budget:
+        return None, None, True
+    if SHUTDOWN.requested():
+        return SHUTDOWN.STOPPED_RC, "停止中：未调用模型", False
+    _bump_runs()
+    code, out = run_agent(
+        agent, f"来自「{sender}」的信息问答：\n{body}", depth=depth + 1)
+    return code, out, False
+
+
+def _finish_processed_message(agent: str, msg, body: str, depth: int,
+                               attempts: int, mpath, code: int, out: str,
+                               topic_id: str) -> str:
+    """写入提交/失败状态并发送回执；停机时返回 stop，否则返回 count。"""
+    if code == SHUTDOWN.STOPPED_RC:
+        _patch_state(mpath, state="pending", read=False,
+                     attempts=max(0, attempts - 1), worker_pid=0,
+                     error="停止中：未执行或提交")
+        return "stop"
+
+    if code == 0 and topic_id:
+        _patch_state(mpath, state="submitted", submitted_topic=topic_id,
+                     read=True, worker_pid=0, finished_at=time.time())
+        status = "submitted"
+    else:
+        status = _finish(mpath, code == 0, attempts, out[:300])
+        if code != 0:
+            _patch_state(mpath, read=False)
+
+    log(f"← {agent} {status}，输出 {len(out)} 字符")
+    _reply(agent, msg.sender, body, depth, status, out)
+    return "count"
+
+
 def _pass(dry_run: bool, limit: int, seen: set[str]) -> int:
     """扫一遍队列并处理，返回本轮处理条数。
 
@@ -1220,28 +1335,15 @@ def _pass(dry_run: bool, limit: int, seen: set[str]) -> int:
             mpath, st, attempts = prep
             seen.add(msg.message_id)
 
-            # broadcast() 会给每个 agent 都放一份副本，包括发起人自己。
-            # 跳过自发自收，否则 human 会去执行自己刚说的话。
-            if msg.sender == agent:
-                if not dry_run:
-                    _finish(mpath, True, attempts, "self-send skipped", "skipped")
-                    mark_read(msg.message_id)
-                continue
-
             depth = depth_of(msg)
-            cap_d = _depth_limit()
-            if depth >= cap_d:
-                log(f"↷ {msg.sender}→{agent} 深度已达上限({depth}/{cap_d})，丢弃")
-                if not dry_run:
-                    _finish(mpath, True, attempts, "depth limit", "skipped")
-                    mark_read(msg.message_id)
+            if _skip_self_or_depth(
+                    agent, msg, depth, attempts, mpath, dry_run):
                 continue
 
             body = strip_hops(msg.content)
-
             log(f"→ {msg.sender} → {agent}  [{msg.type}/{msg.priority}] "
-                f"{'受审提交' if st['requires_submission'] else '只读问答'} {body[:60]}")
-
+                f"{'受审提交' if st['requires_submission'] else '只读问答'} "
+                f"{body[:60]}")
             if dry_run:
                 handled += 1
                 continue
@@ -1257,34 +1359,19 @@ def _pass(dry_run: bool, limit: int, seen: set[str]) -> int:
                 code, out, topic_id = _submit_work(
                     agent, msg.sender, body, st["verify_commands"])
             else:
-                ok_budget, ran = _runs_budget_ok()
-                if not ok_budget:
+                code, out, budget_exhausted = _run_chat_reply(
+                    agent, msg.sender, body, depth)
+                if budget_exhausted:
                     _patch_state(mpath, state="failed_retryable", read=False,
                                  error="hourly chat budget exhausted")
                     continue
-                if SHUTDOWN.requested():
-                    code, out = SHUTDOWN.STOPPED_RC, "停止中：未调用模型"
-                else:
-                    _bump_runs()
-                    code, out = run_agent(
-                        agent, f"来自「{msg.sender}」的信息问答：\n{body}",
-                        depth=depth + 1)
-            if code == SHUTDOWN.STOPPED_RC:
-                _patch_state(mpath, state="pending", read=False,
-                             attempts=max(0, attempts - 1), worker_pid=0,
-                             error="停止中：未执行或提交")
+
+            action = _finish_processed_message(
+                agent, msg, body, depth, attempts, mpath,
+                code, out, topic_id)
+            if action == "stop":
                 break
-            if code == 0 and topic_id:
-                _patch_state(mpath, state="submitted", submitted_topic=topic_id,
-                             read=True, worker_pid=0, finished_at=time.time())
-                status = "submitted"
-            else:
-                status = _finish(mpath, code == 0, attempts, out[:300])
-                if code != 0:
-                    _patch_state(mpath, read=False)
             handled += 1
-            log(f"← {agent} {status}，输出 {len(out)} 字符")
-            _reply(agent, msg.sender, body, depth, status, out)
 
     return handled
 

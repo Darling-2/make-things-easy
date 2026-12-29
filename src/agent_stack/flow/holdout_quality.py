@@ -128,6 +128,39 @@ def probe_initial(commands: list[str], *, timeout_s: int = PROBE_TIMEOUT_S,
     return out
 
 
+def _classify_keep_row(i: int, cmd: str, initial_state: str,
+                       kept_rows: list[dict]):
+    """判定单行去留：返回 (展示行, 状态 initial/redundant/kept, 归一化行)。
+
+    状态为 kept 时第三个返回值是带 _norm/_tokens 的去重索引行；否则 None。
+    """
+    row = {"index": i, "class": classify(cmd),
+           "targets": targets(cmd), "initial": initial_state,
+           "kept": False, "removed": ""}
+    if initial_state == "pass":
+        row["removed"] = "initial_pass"
+        return row, "initial", None
+    dup = _redundant_with(cmd, kept_rows)
+    if dup is not None:
+        row["removed"] = f"redundant_with:{dup}"
+        return row, "redundant", None
+    row["kept"] = True
+    norm_row = {**row, "_norm": _normalized(cmd), "_tokens": _tokens(cmd)}
+    return row, "kept", norm_row
+
+
+def _weak_reasons(kept: list[str], rows: list[dict],
+                  behavior: int, existence: int) -> list[str]:
+    """保留命令的 weak 标记：无行为断言/初始未探测。"""
+    reasons: list[str] = []
+    if kept and behavior == 0:
+        reasons.append("existence_only" if existence else
+                       "no_behavior_assertion")
+    if kept and any(r["initial"] == "unknown" for r in rows if r["kept"]):
+        reasons.append("initial_unprobed")
+    return reasons
+
+
 def assess(commands, *, probe: bool = True, runner=None,
            timeout_s: int = PROBE_TIMEOUT_S) -> tuple[list[str], dict]:
     """返回 (保留命令, quality 评估)。剔除初始通过与冗余命令；
@@ -141,34 +174,20 @@ def assess(commands, *, probe: bool = True, runner=None,
     rows: list[dict] = []
     removed_initial = removed_redundant = 0
     for i, cmd in enumerate(cmds):
-        row = {"index": i, "class": classify(cmd),
-               "targets": targets(cmd), "initial": initial[i],
-               "kept": False, "removed": ""}
-        if initial[i] == "pass":
-            row["removed"] = "initial_pass"
-            removed_initial += 1
-            rows.append(row)
-            continue
-        dup = _redundant_with(cmd, kept_rows)
-        if dup is not None:
-            row["removed"] = f"redundant_with:{dup}"
-            removed_redundant += 1
-            rows.append(row)
-            continue
-        row["kept"] = True
+        row, status, norm_row = _classify_keep_row(
+            i, cmd, initial[i], kept_rows)
         rows.append(row)
-        kept.append(cmd)
-        kept_rows.append({**row, "_norm": _normalized(cmd),
-                          "_tokens": _tokens(cmd)})
+        if status == "initial":
+            removed_initial += 1
+        elif status == "redundant":
+            removed_redundant += 1
+        else:
+            kept.append(cmd)
+            kept_rows.append(norm_row)
     kept_classes = [r["class"] for r in rows if r["kept"]]
     behavior = kept_classes.count("behavior")
     existence = kept_classes.count("existence")
-    weak_reasons: list[str] = []
-    if kept and behavior == 0:
-        weak_reasons.append("existence_only" if existence else
-                            "no_behavior_assertion")
-    if kept and any(r["initial"] == "unknown" for r in rows if r["kept"]):
-        weak_reasons.append("initial_unprobed")
+    weak_reasons = _weak_reasons(kept, rows, behavior, existence)
     quality = {
         "schema": QUALITY_SCHEMA,
         "status": ("empty" if not kept else

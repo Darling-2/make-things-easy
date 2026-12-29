@@ -55,6 +55,18 @@ from . import failure as _FAILURE
 from .rank_table import _norm_group, _rank_path, entries
 from . import usage
 
+from .policy_scoring.tuning import (
+    HOLD_TTL,
+    HOLD_HEARTBEAT,
+    STALE_AFTER,
+    AFFINITY_MAX_WAIT,
+    AFFINITY_TTL,
+    COOLDOWN_STEPS,
+    STATE_NAME,
+    _affinity_wait,
+    _cooldown_steps,
+)
+
 from .policy_scoring import (
     EXPECTED_ROUNDS,
     MID_BAND,
@@ -81,64 +93,6 @@ from .policy_scoring import (
 from . import policy_scoring as _POLICY_SCORING
 
 _POLICY_SCORING._bind_policy_module(sys.modules[__name__])
-
-# 租约 = **心跳式**，不是"最长 20 分钟"。
-#
-# 为什么改：原来只有 pid 存活 + 20 分钟 TTL 两个条件，于是出现一种情况——
-# 进程还活着（比如 bridge 卡住、或某个 shell 替 agent 持有），但会话早就
-# 不干活了，优质模型被长期占着，别的 agent 只能用次一档的。
-#
-# 用户的要求：**只有正在干活的会话才占模型**；停掉的会话不能一直占着优质模型，
-# 但也不能删它的会话状态（它可能随时重启）。
-#
-# 所以：持有者每 HOLD_HEARTBEAT 秒续一次；超过 HOLD_TTL 没续就自动释放。
-# 进程死了也立刻释放（pid 检查）。**只释放"模型使用权"，不碰会话本身。**
-HOLD_TTL = 120              # 2 分钟没心跳 → 释放（心跳间隔的 4 倍，容忍抖动）
-HOLD_HEARTBEAT = 30         # 建议续租间隔
-STALE_AFTER = 90            # 超过这个时长没心跳，状态里标为 stale（只是提示）
-
-# ── 模型亲和 ────────────────────────────────────────────────
-# 用户的要求：**重启时优先用回原来的模型**，因为切换一次代价很大
-# （上下文要重新 prime、tokenizer 不同、缓存全失效）。
-#
-# 所以除了"按能力排序选"，还记一条"这个角色上次用的是谁"。
-# 下次同样的角色来要模型，先试那个；它只是在冷却的话**宁可等一会儿**
-# 也不切走——等 20 秒比切一次便宜。
-AFFINITY_MAX_WAIT = 45      # 首选模型冷却剩余 ≤ 这个值就等它，不切换
-AFFINITY_TTL = 12 * 3600    # 亲和保留 12 小时：同一工作流内够粘，跨项目会自然轮换
-                            # （30 天会把整个角色永久钉在一个模型上，700+ 免费池
-                            #   实际只用得到 3~5 个，额度很快打满）
-COOLDOWN_STEPS = (45, 120, 240, 420)
-STATE_NAME = "model-policy.json"
-
-
-def _affinity_wait() -> int:
-    """首选模型最多愿意等多久（秒）——面板值优先，模块常量只是退路。
-
-    这个数决定"等原模型"还是"切走"，直接影响长回合并上下文要不要白白重
-    prime。写死在源码里就等于编译期决定了 agent 的耐心，面板必须调得动。
-    """
-    try:
-        from agent_stack import limits as _L
-        v = _L.overlay_models_policy().get("affinity_max_wait")
-        if v is not None:
-            return max(0, int(v))
-    except Exception:  # noqa: BLE001  面板不可用时保持既有策略  # noqa: swallow（面板不可用时保持既有策略）
-        pass
-    return AFFINITY_MAX_WAIT
-
-
-def _cooldown_steps() -> tuple[int, ...]:
-    """失败退避台阶。面板给的是"秒"列表，长度不限——台阶越多，越往后越耐心。"""
-    try:
-        from agent_stack import limits as _L
-        v = _L.overlay_models_policy().get("cooldown_steps")
-        if isinstance(v, (list, tuple)) and v:
-            return tuple(max(1, int(x)) for x in v)
-    except Exception:  # noqa: BLE001  # noqa: swallow（面板不可用时保持既有冷却表）
-        pass
-    return COOLDOWN_STEPS
-
 
 def _state_path() -> Path:
     d = config.HERMES / "state"
@@ -1023,6 +977,42 @@ def _take(st: dict, e: dict, agent: str, hold: bool, capped: bool,
             "cap": cap if cap is not None else None}
 
 
+def _affinity_identity(st: dict, affinity: str):
+    """取亲和记录与归一化的模型/供应商标识（缺省值与原内联一致）。"""
+    rec = (st.get("affinity") or {}).get(affinity) or {}
+    m0 = str(rec.get("model") or "")
+    p0 = str(rec.get("provider") or "gateway")
+    return rec, m0, p0
+
+
+def _affinity_resolve(st: dict, affinity: str, cap: float | None,
+                      exclude_family: str, provider: str,
+                      hermes_only: bool, rounds: int,
+                      policy_cfg: dict | None,
+                      dead_check: Callable[[dict], bool] | None):
+    """亲和候选的前置校验：记录存在、未过期、条目仍在、失败未超阈值、
+    通过资格与剩余额度检查。任一不过返回 None，否则返回 (m0,p0,e0)。"""
+    rec, m0, p0 = _affinity_identity(st, affinity)
+    if not m0:
+        return None
+    if time.time() - float(rec.get("at") or 0) > AFFINITY_TTL:
+        return None
+    e0 = next((x for x in entries()
+               if x["model"] == m0
+               and (x.get("provider") or "gateway") == p0), None)
+    if e0 is None:
+        return None
+    rec0 = (st.get("entries") or {}).get(key_of(m0, p0)) or {}
+    if int(rec0.get("fails") or 0) >= 3:
+        return None
+    if not _eligible(e0, cap, exclude_family, provider, hermes_only,
+                     policy_cfg, dead_check):
+        return None
+    if rounds > 0 and _insufficient(e0, rounds, _daily_calls()):
+        return None
+    return m0, p0, e0
+
+
 def _try_affinity(agent: str, affinity: str, cap: float | None,
                   exclude_family: str, provider: str, hold: bool,
                   hermes_only: bool = False, rounds: int = 0,
@@ -1038,29 +1028,14 @@ def _try_affinity(agent: str, affinity: str, cap: float | None,
     """
     with _Locked():
         st = _prune(_read())
-        rec = (st.get("affinity") or {}).get(affinity) or {}
-        m0 = str(rec.get("model") or "")
-        if not m0:
+        resolved = _affinity_resolve(
+            st, affinity, cap, exclude_family, provider, hermes_only,
+            rounds, policy_cfg, dead_check)
+        if resolved is None:
+            # 无记录/过期/消失/连续失败≥3/不满足资格或额度：正常重选。
+            # 偏好记录仍保留，等它恢复并被重新选中时再刷新。
             return None, 0.0
-        if time.time() - float(rec.get("at") or 0) > AFFINITY_TTL:
-            return None, 0.0
-        p0 = str(rec.get("provider") or "gateway")
-        e0 = next((x for x in entries()
-                   if x["model"] == m0 and (x.get("provider") or "gateway") == p0),
-                  None)
-        if e0 is None:
-            return None, 0.0          # 这个模型已从排序表里消失
-        _rec0 = (st.get("entries") or {}).get(key_of(m0, p0)) or {}
-        if int(_rec0.get("fails") or 0) >= 3:
-            # 偏好模型已经连续失败 ≥3 次：本次不再"优先等它"，交给正常
-            # 排序（可靠性压位会把它排后）。偏好记录仍保留，等它真的恢复
-            # 并被重新选中时再刷新；不会因此永久拉黑一个偶发坏的模型。
-            return None, 0.0
-        if not _eligible(e0, cap, exclude_family, provider, hermes_only,
-                         policy_cfg, dead_check):
-            return None, 0.0          # 难度上限/家族/供应商不允许，正常重选
-        if rounds > 0 and _insufficient(e0, rounds, _daily_calls()):
-            return None, 0.0          # 剩余额度撑不完本任务：本次割爱（保留偏好）
+        m0, p0, e0 = resolved
         ok, left = _free_now(st, e0, time.time(), agent)
         if ok:
             # 走到这里说明 _eligible 已经通过，所以 capped=True 成立

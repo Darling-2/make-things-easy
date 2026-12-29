@@ -535,49 +535,78 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
             self._commit_batch_locked(prepared)
             return out
 
+    def _validate_resume_fields(self, uid: str, update: dict,
+                                 resume_phase: str) -> None:
+        """恢复前的字段白名单与可运行阶段校验。"""
+        allowed = set(QuadUnit.__dataclass_fields__) - {
+            "unit_id", "topic_id", "rev", "phase"}
+        unknown = sorted(set(update) - allowed)
+        if unknown:
+            raise ValueError(f"Unit 更新含未知字段：{unknown}")
+        if resume_phase not in {x.value for x in QuadPhase} - {
+                QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+            raise ValueError(f"恢复阶段不是可运行阶段：{uid}/{resume_phase}")
+
+    def _resume_cas_classify(self, uid: str, rec: QuadUnit,
+                              expected_rev: int, expected_epoch: int,
+                              replan: bool) -> bool:
+        """判定单条恢复的 CAS 结果。
+
+        返回 True 表示本轮应提交（rev 匹配且 paused/epoch 合法）；
+        False 表示已被其他调用方恢复（幂等跳过）；其余情况抛冲突。
+        """
+        if rec.rev == int(expected_rev):
+            if rec.control_state != ControlState.PAUSED.value:
+                raise RuntimeError(f"Unit 不是 paused，不能恢复：{uid}")
+            if int(rec.epoch) != int(expected_epoch):
+                raise RuntimeError(f"Unit epoch 冲突：{uid}")
+            return True
+        epoch_floor = int(expected_epoch) + (1 if replan else 0)
+        already_applied = (
+            rec.rev >= int(expected_rev) + 1
+            and int(rec.epoch) >= epoch_floor
+            and rec.pause_id == ""
+            and rec.control_state == ControlState.RUNNING.value)
+        if already_applied:
+            return False
+        raise RuntimeError(
+            f"Unit CAS 冲突：{uid} expected rev={expected_rev} actual={rec.rev}")
+
+    def _build_resume_batch(self, recs: dict, pending: set,
+                            updates: dict, resume_phases: dict) -> tuple[dict, list]:
+        """把待提交 Unit 应用更新并构造批量写入条目；未命中 pending 的原样返回。"""
+        out = {}
+        prepared = []
+        for uid, rec in recs.items():
+            if uid not in pending:
+                out[uid] = rec
+                continue
+            d = rec.to_dict()
+            d.update(updates[uid])
+            d.update(phase=resume_phases[uid], rev=rec.rev + 1)
+            fresh = QuadUnit.from_dict(d)
+            prepared.append(self._prepare_batch_entry(fresh))
+            out[uid] = fresh
+        return out, prepared
+
     def resume_many(self, expected_revs: dict[str, int],
                     updates: dict[str, dict], *, expected_epochs: dict[str, int],
                     resume_phases: dict[str, str], replan: bool = False) -> dict[str, QuadUnit]:
         ids = {self._safe_id(x) for x in expected_revs}
         if set(updates) != ids or set(expected_epochs) != ids or set(resume_phases) != ids:
             raise ValueError("恢复 Unit 的 expected_revs/updates/epochs/phases 不一致")
-        allowed = set(QuadUnit.__dataclass_fields__) - {"unit_id", "topic_id", "rev", "phase"}
         with self._locked():
             recs = {uid: self.load(uid) for uid in ids}
             pending = set()
             for uid, rec in recs.items():
-                unknown = sorted(set(updates[uid]) - allowed)
-                if unknown:
-                    raise ValueError(f"Unit 更新含未知字段：{unknown}")
-                if resume_phases[uid] not in {x.value for x in QuadPhase} - {
-                        QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
-                    raise ValueError(f"恢复阶段不是可运行阶段：{uid}/{resume_phases[uid]}")
-                if rec.rev == int(expected_revs[uid]):
-                    if rec.control_state != ControlState.PAUSED.value:
-                        raise RuntimeError(f"Unit 不是 paused，不能恢复：{uid}")
-                    if int(rec.epoch) != int(expected_epochs[uid]):
-                        raise RuntimeError(f"Unit epoch 冲突：{uid}")
+                self._validate_resume_fields(
+                    uid, updates[uid], resume_phases[uid])
+                if self._resume_cas_classify(
+                        uid, rec, expected_revs[uid],
+                        expected_epochs[uid], replan):
                     pending.add(uid)
-                else:
-                    if (rec.rev >= int(expected_revs[uid]) + 1
-                            and int(rec.epoch) >= int(expected_epochs[uid]) + (1 if replan else 0)
-                            and rec.pause_id == ""
-                            and rec.control_state == ControlState.RUNNING.value):
-                        continue
-                    raise RuntimeError(
-                        f"Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}")
-            out = {}
-            prepared = []
-            for uid, rec in recs.items():
-                if uid not in pending:
-                    out[uid] = rec
-                    continue
-                d = rec.to_dict()
-                d.update(updates[uid])
-                d.update(phase=resume_phases[uid], rev=rec.rev + 1)
-                fresh = QuadUnit.from_dict(d)
-                prepared.append(self._prepare_batch_entry(fresh))
-                out[uid] = fresh
+            out, prepared = self._build_resume_batch(
+                recs, pending, updates, resume_phases)
             self._commit_batch_locked(prepared)
             return out
 

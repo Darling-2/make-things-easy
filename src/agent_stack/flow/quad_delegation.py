@@ -93,6 +93,52 @@ def verification_level(signals: WorkSignals) -> str:
     return "objective_or_rubric"
 
 
+def _fanout_or_tree(s: WorkSignals):
+    """切片可并行时，按上下文/不确定性选择递归树或普通 fanout。"""
+    if s.context_load >= 0.75 and s.uncertainty >= 0.55:
+        return ("tree", "standard", 6,
+                "独立切片仍有高上下文/高不确定性，允许递归所有权")
+    return ("fanout", "standard", 6,
+            "切片独立、耦合低、接口清楚：并行收益大于协调成本")
+
+
+def _classify_work_shape(s: WorkSignals, net: float,
+                         net_threshold: float, fanout_min: float):
+    """按信号与净收益做初始形状分类，返回 (shape, mode, max_children, rationale)。"""
+    rationale: list[str] = []
+    if (s.risk >= 0.7 and s.verifiability <= 0.4
+            and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7):
+        shape, mode, max_children = "tournament", "standard", 3
+        rationale.append("高风险且难客观判定：独立多路尝试的信息价值高于细拆")
+    elif (s.independent_slices >= fanout_min and s.coupling <= 0.45
+            and s.interface_clarity >= 0.6 and net > net_threshold):
+        shape, mode, max_children, note = _fanout_or_tree(s)
+        rationale.append(note)
+    elif (s.independent_slices >= 0.45 and s.coupling >= 0.6
+            and s.interface_clarity >= 0.65):
+        shape, mode, max_children = "pipeline", "standard", 4
+        rationale.append("切片存在但强耦合：按依赖串行交接，不伪装并行")
+    elif s.uncertainty >= 0.65 and s.context_load < 0.85:
+        shape, mode, max_children = "scout_solo", "direct", 0
+        rationale.append("未知会改变路线：先由同一 lead agent 侦察，再决定是否拆")
+    else:
+        shape, mode, max_children = "solo", "direct", 0
+        rationale.append("拆分收益未证明大于交接、汇总和上下文损失：单 lead agent 直通")
+    return shape, mode, max_children, rationale
+
+
+def _apply_shape_guards(s: WorkSignals, shape: str, mode: str,
+                        max_children: int, rationale: list[str]):
+    """预算高压与强耦合两条硬性降级/收敛规则，原地追加理由。"""
+    if s.budget_pressure >= 0.75 and shape in {"tree", "tournament"}:
+        shape, mode, max_children = "fanout", "standard", 3
+        rationale.append("预算压力高：限制递归/多路尝试的协调与调用成本")
+    if s.coupling >= 0.8 and shape in {"fanout", "tree"}:
+        shape, mode, max_children = "solo", "direct", 0
+        rationale.append("共享状态过强：拆开会制造接口猜测和合并冲突")
+    return shape, mode, max_children
+
+
 def assess(raw_signals: dict | WorkSignals | None,
            thresholds: dict | None = None) -> DelegationDecision:
     """决定工作形状。默认 solo；拆分必须跨过协调成本门槛。
@@ -121,37 +167,10 @@ def assess(raw_signals: dict | WorkSignals | None,
         + 0.20 * s.budget_pressure
     )
     net = round(benefit - cost, 4)
-    rationale: list[str] = []
-
-    if (s.risk >= 0.7 and s.verifiability <= 0.4
-            and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7):
-        shape, mode, max_children = "tournament", "standard", 3
-        rationale.append("高风险且难客观判定：独立多路尝试的信息价值高于细拆")
-    elif (s.independent_slices >= fanout_min and s.coupling <= 0.45
-            and s.interface_clarity >= 0.6 and net > net_threshold):
-        if s.context_load >= 0.75 and s.uncertainty >= 0.55:
-            shape, mode, max_children = "tree", "standard", 6
-            rationale.append("独立切片仍有高上下文/高不确定性，允许递归所有权")
-        else:
-            shape, mode, max_children = "fanout", "standard", 6
-            rationale.append("切片独立、耦合低、接口清楚：并行收益大于协调成本")
-    elif (s.independent_slices >= 0.45 and s.coupling >= 0.6
-            and s.interface_clarity >= 0.65):
-        shape, mode, max_children = "pipeline", "standard", 4
-        rationale.append("切片存在但强耦合：按依赖串行交接，不伪装并行")
-    elif s.uncertainty >= 0.65 and s.context_load < 0.85:
-        shape, mode, max_children = "scout_solo", "direct", 0
-        rationale.append("未知会改变路线：先由同一 lead agent 侦察，再决定是否拆")
-    else:
-        shape, mode, max_children = "solo", "direct", 0
-        rationale.append("拆分收益未证明大于交接、汇总和上下文损失：单 lead agent 直通")
-
-    if s.budget_pressure >= 0.75 and shape in {"tree", "tournament"}:
-        shape, mode, max_children = "fanout", "standard", 3
-        rationale.append("预算压力高：限制递归/多路尝试的协调与调用成本")
-    if s.coupling >= 0.8 and shape in {"fanout", "tree"}:
-        shape, mode, max_children = "solo", "direct", 0
-        rationale.append("共享状态过强：拆开会制造接口猜测和合并冲突")
+    shape, mode, max_children, rationale = _classify_work_shape(
+        s, net, net_threshold, fanout_min)
+    shape, mode, max_children = _apply_shape_guards(
+        s, shape, mode, max_children, rationale)
 
     return DelegationDecision(
         shape=shape,

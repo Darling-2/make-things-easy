@@ -78,12 +78,17 @@ from pathlib import Path
 from agent_stack.runtime import paths as PATHS
 from agent_stack.runtime.paths import home as _home
 
-BWRAP = shutil.which("bwrap")
+from .sandbox_env import (
+    SANDBOXED_ENV,
+    _SAFE_ENV_KEYS,
+    _ENV_KEY_OK,
+    _clean_path,
+    _env_args,
+    PYDEPS_ENV,
+    _PYDEPS_BOOTSTRAP,
+)
 
-# 标记"当前进程已经在沙箱里"。父进程 bwrap 用 --setenv 传下来。
-# 为什么需要：bwrap 不能套娃（非特权用户命名空间只能建一层），
-# 而"验证命令里再跑一次本项目的验证/测试"是完全合法的用法。
-SANDBOXED_ENV = "AGENT_STACK_SANDBOXED"
+BWRAP = shutil.which("bwrap")
 
 #: =1 时 netns 不可用且 allow_network=False 直接拒绝执行（fail-closed），
 #: 而不是带警告降级。给"宁可不跑也不能联网"的部署用。
@@ -123,94 +128,6 @@ _SYSTEM_RO_PATHS = (
 
 class SandboxUnavailable(RuntimeError):
     """Required OS isolation is unavailable; callers must not run unsandboxed."""
-
-
-#: 沙箱默认带入的非密钥环境变量（从宿主 env 取值）。不在此表、且
-#: 调用方没经 env= 显式声明的变量一律不进沙箱。
-_SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
-                  "SHELL")
-_ENV_KEY_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def _clean_path(value: str) -> str:
-    """PATH 清洗：只留绝对条目，去空/相对/"."（防 cwd 同名文件劫持）。"""
-    seen: list[str] = []
-    for entry in (value or "").split(os.pathsep):
-        entry = entry.strip()
-        if entry.startswith("/") and entry not in seen:
-            seen.append(entry)
-    return os.pathsep.join(seen) or "/usr/local/bin:/usr/bin:/bin"
-
-
-def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
-    """bwrap env 参数：--clearenv + 安全白名单 + 调用方显式声明。
-
-    `home` 由沙箱语义决定（strict/overlay 保留宿主 HOME、非 strict
-    /tmp/home），显式 env 里的 HOME/SANDBOXED_ENV 不得覆盖。
-    显式变量名非法直接报错（fail-closed，不拼半条 argv）。
-    """
-    declared: dict[str, str] = {}
-    for key, value in (env or {}).items():
-        key = str(key)
-        if not _ENV_KEY_OK.match(key):
-            raise ValueError(f"沙箱 env 变量名非法：{key!r}")
-        if key in ("HOME", SANDBOXED_ENV):
-            continue
-        declared[key] = str(value)
-    out = ["--clearenv",
-           "--setenv", SANDBOXED_ENV, "1",
-           "--setenv", "HOME", home]
-    for key in _SAFE_ENV_KEYS:
-        value = declared.pop(key, None)
-        if value is None:
-            value = os.environ.get(key) or ""
-        if not value:
-            continue
-        if key == "PATH":
-            value = _clean_path(value)
-        out += ["--setenv", key, value]
-    if not any(out[i] == "PATH" for i in range(len(out))):
-        out += ["--setenv", "PATH", _clean_path("")]
-    for key in sorted(declared):
-        value = declared[key]
-        out += ["--setenv", key, value]
-    return out
-
-
-
-#: pydeps 隔离目录的环境指针。只由沙箱层 setenv 写入（后写覆盖
-#: 调用方 env 声明），bootstrap 据此把隔离目录插到 stdlib 之后。
-PYDEPS_ENV = "AGENT_STACK_PYDEPS"
-_PYDEPS_BOOTSTRAP = "\n".join([
-    "# Control-plane pydeps bootstrap (mounted read-only).",
-    "# PYTHONPATH entries always precede the standard library, so a",
-    "# writable package dir there lets a planted json.py shadow stdlib.",
-    "# This sitecustomize inserts per-topic pydeps after stdlib entries:",
-    "# workspace/PYTHONPATH and stdlib win; pydeps only supplies the rest.",
-    "import os",
-    "import sys",
-    "import sysconfig",
-    "",
-    "_pydeps = os.environ.get('AGENT_STACK_PYDEPS') or ''",
-    "if _pydeps and _pydeps not in sys.path:",
-    "    _stdlib = set()",
-    "    for _key in ('stdlib', 'platstdlib'):",
-    "        try:",
-    "            _stdlib.add(os.path.realpath(sysconfig.get_path(_key)))",
-    "        except Exception:",
-    "            pass",
-    "    _idx = 0",
-    "    for _i, _entry in enumerate(sys.path):",
-    "        try:",
-    "            _real = os.path.realpath(_entry or os.getcwd())",
-    "        except Exception:",
-    "            continue",
-    "        if _real in _stdlib or any(",
-    "                _real.startswith(_root + os.sep) for _root in _stdlib):",
-    "            _idx = _i + 1",
-    "    sys.path.insert(_idx, _pydeps)",
-    "",
-])
 
 
 def _pydeps_root() -> Path:
@@ -920,44 +837,30 @@ def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
     return out
 
 
-def _toolchain_closure(argv: list[str], wd: Path,
-                       ) -> tuple[list[tuple[Path, Path]], list[str]]:
-    """strict 路径的工具链闭包 + 降级警告。
+def _resolve_toolchain_exe(raw0: str, wd: Path):
+    """把 argv[0] 解析成可执行 Path；不存在/不在 PATH 时返回警告文案。
 
-    闭包 = argv[0] 的二进制目录闭包（见 `_closure_dirs`）+
-    `TOOLCHAIN_RO_ENV` 显式点名的只读路径。解析不了/不存在/点名
-    根目录都不放宽可见性：跳过该项并记一条降级警告，由调用方
-    进 note 与 obslog 事件——agent 可能因此起不来，但失败是显式
-    的，绝不静默回退全盘只读。
+    返回 `(exe, warning)`，exe 为 None 且 warning 为 "" 表示未给 argv[0]。
     """
-    warnings: list[str] = []
-    paths: list[tuple[Path, Path]] = []
-    raw0 = str(argv[0]) if argv else ""
-    exe: Path | None = None
     if "/" in raw0:
         cand = Path(raw0).expanduser()
         if not cand.is_absolute():
             cand = wd / cand
         if cand.exists():
-            exe = cand
-        else:
-            warnings.append(f"agent 可执行文件不存在：{raw0}，未挂其工具链目录")
-    elif raw0:
+            return cand, ""
+        return None, f"agent 可执行文件不存在：{raw0}，未挂其工具链目录"
+    if raw0:
         found = shutil.which(raw0)
         if found:
-            exe = Path(found)
-        else:
-            warnings.append(
-                f"agent 可执行文件不在 PATH：{raw0}，未挂其工具链目录")
-    if exe is not None:
-        closure = _closure_dirs(exe)
-        if not closure and not _covered_by_system_ro(
-                str(exe.parent)):
-            # 闭包为空且不在系统路径：多半是 agent 直接放在 HOME
-            # 本身/敏感根下被硬边界挡下——明示降级，不静默裸奔。
-            warnings.append(
-                f"agent 工具链目录被沙箱硬边界拒绝，未挂载：{exe.parent}")
-        paths += closure
+            return Path(found), ""
+        return None, f"agent 可执行文件不在 PATH：{raw0}，未挂其工具链目录"
+    return None, ""
+
+
+def _toolchain_env_mounts(warnings: list[str]
+                          ) -> list[tuple[Path, Path]]:
+    """解析 TOOLCHAIN_RO_ENV 点名的只读路径；非法/不存在项只记警告跳过。"""
+    mounts: list[tuple[Path, Path]] = []
     for entry in (os.environ.get(TOOLCHAIN_RO_ENV) or "").split(os.pathsep):
         entry = entry.strip()
         if not entry:
@@ -974,8 +877,13 @@ def _toolchain_closure(argv: list[str], wd: Path,
         if reason is not None:
             warnings.append(f"{TOOLCHAIN_RO_ENV} 点名{reason}：{entry}")
         elif not _covered_by_system_ro(str(src)):
-            paths.append((p, src))
-    # 去重 + 被已挂目录覆盖的不重复挂（后挂覆盖先挂，同内容无意义）。
+            mounts.append((p, src))
+    return mounts
+
+
+def _dedupe_covered_mounts(paths: list[tuple[Path, Path]]
+                           ) -> list[tuple[Path, Path]]:
+    """去重并剔除已被先挂目录覆盖的目标（后挂覆盖先挂，同内容无意义）。"""
     deduped: list[tuple[Path, Path]] = []
     for dst, src in paths:
         s = str(dst)
@@ -983,7 +891,36 @@ def _toolchain_closure(argv: list[str], wd: Path,
                for q, _ in deduped):
             continue
         deduped.append((dst, src))
-    return deduped, warnings
+    return deduped
+
+
+def _toolchain_closure(argv: list[str], wd: Path,
+                       ) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """strict 路径的工具链闭包 + 降级警告。
+
+    闭包 = argv[0] 的二进制目录闭包（见 `_closure_dirs`）+
+    `TOOLCHAIN_RO_ENV` 显式点名的只读路径。解析不了/不存在/点名
+    根目录都不放宽可见性：跳过该项并记一条降级警告，由调用方
+    进 note 与 obslog 事件——agent 可能因此起不来，但失败是显式
+    的，绝不静默回退全盘只读。
+    """
+    warnings: list[str] = []
+    paths: list[tuple[Path, Path]] = []
+    raw0 = str(argv[0]) if argv else ""
+    exe, exe_warning = _resolve_toolchain_exe(raw0, wd)
+    if exe_warning:
+        warnings.append(exe_warning)
+    if exe is not None:
+        closure = _closure_dirs(exe)
+        if not closure and not _covered_by_system_ro(
+                str(exe.parent)):
+            # 闭包为空且不在系统路径：多半是 agent 直接放在 HOME
+            # 本身/敏感根下被硬边界挡下——明示降级，不静默裸奔。
+            warnings.append(
+                f"agent 工具链目录被沙箱硬边界拒绝，未挂载：{exe.parent}")
+        paths += closure
+    paths += _toolchain_env_mounts(warnings)
+    return _dedupe_covered_mounts(paths), warnings
 
 
 def _emit_strict_degraded(warnings: list[str]) -> None:
@@ -1099,6 +1036,52 @@ def _overlay_hide_args(hide_paths: tuple[Path, ...], wd: Path,
     return out
 
 
+def _overlay_home_dir_args(home: str) -> list[str]:
+    """HOME 是真实非根目录时挂一个空目录节点，供点名子树挂载。"""
+    if home and home != "/":
+        return ["--dir", home]
+    return []
+
+
+def _append_overlay_mounts(out: list[str], overlays,
+                           overlay_supported: bool,
+                           mounted: list[Path],
+                           mounted_src: list[Path]) -> None:
+    """逐路径追加 overlay 挂载；不支持 overlay 时降级为只读绑定。"""
+    for dst, src in overlays:
+        if overlay_supported:
+            out += ["--overlay-src", str(src), "--tmp-overlay", str(dst)]
+        else:
+            out += ["--ro-bind", str(src), str(dst)]
+        mounted.append(dst)
+        mounted_src.append(src)
+
+
+def _prepare_overlay_pydeps(*, pydeps: bool, pydeps_key: str,
+                            writable_pydeps: bool, wd: Path,
+                            warnings: list[str]):
+    """按需准备隔离 pydeps；建不出来时记降级警告且不回退共享目录。"""
+    if not pydeps:
+        return None
+    prepared = _prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
+    if prepared is None:
+        warnings.append("隔离 pydeps 建不出来，未挂载"
+                        "（不回退旧共享 ~/life/pydeps）")
+    return prepared
+
+
+def _overlay_final_note(warnings: list[str], net_warn: str,
+                        egress_warn: str) -> str:
+    """汇总 overlay 包装的降级事件与最终 note。"""
+    note = "bwrap 已隔离（overlay 最小可见）"
+    if warnings:
+        emit_degraded("sandbox.overlay.degraded", warnings,
+                      fallback="minimal-visibility")
+        note += ("（降级：" + "；".join(warnings)
+                 + "；仍最小可见，未回退全盘）")
+    return _note(note, _join_warn(net_warn, egress_warn))
+
+
 def wrap_overlay_session(
         argv: list[str], *, wd: Path,
         overlay_paths: tuple[Path, ...] = (),
@@ -1183,11 +1166,9 @@ def wrap_overlay_session(
             "本机 bwrap 不支持 overlay，overlay 树降级为只读绑定："
             + "、".join(str(dst) for dst, _ in overlays))
 
-    prepared = (_prepare_pydeps(wd, pydeps_key, create=writable_pydeps)
-                if pydeps else None)
-    if pydeps and prepared is None:
-        warnings.append("隔离 pydeps 建不出来，未挂载"
-                        "（不回退旧共享 ~/life/pydeps）")
+    prepared = _prepare_overlay_pydeps(
+        pydeps=pydeps, pydeps_key=pydeps_key,
+        writable_pydeps=writable_pydeps, wd=wd, warnings=warnings)
     home = os.environ.get("HOME") or ""
     out = [BWRAP,
            *_env_args(env, home=home if home and home != "/"
@@ -1196,21 +1177,15 @@ def wrap_overlay_session(
            *_minimal_system_args(),
            "--unshare-pid", "--new-session", "--die-with-parent",
            "--chdir", str(wd)]
-    if home and home != "/":
-        # HOME 目录节点要在沙箱里存在（点名子树挂在它下面）；
-        # 节点是空的，宿主 HOME 内容不因此可见。
-        out += ["--dir", home]
+    # HOME 目录节点要在沙箱里存在（点名子树挂在它下面）；
+    # 节点是空的，宿主 HOME 内容不因此可见。
+    out += _overlay_home_dir_args(home)
     out += net_args
     mounted: list[Path] = [Path(p) for p in _SYSTEM_RO_PATHS]
     mounted_src: list[Path] = list(mounted)
     _append_bind_pairs(out, mounted, mounted_src, closure, "--ro-bind")
-    for dst, src in overlays:
-        if overlay_supported:
-            out += ["--overlay-src", str(src), "--tmp-overlay", str(dst)]
-        else:
-            out += ["--ro-bind", str(src), str(dst)]
-        mounted.append(dst)
-        mounted_src.append(src)
+    _append_overlay_mounts(out, overlays, overlay_supported,
+                           mounted, mounted_src)
     _append_bind_pairs(out, mounted, mounted_src, read_only, "--ro-bind")
     _append_bind_pairs(out, mounted, mounted_src, writable, "--bind")
     if prepared is not None:
@@ -1222,13 +1197,8 @@ def wrap_overlay_session(
     # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载不受影响。
     out += ["--remount-ro", "/"]
     out += inner
-    note = "bwrap 已隔离（overlay 最小可见）"
-    if warnings:
-        emit_degraded("sandbox.overlay.degraded", warnings,
-                      fallback="minimal-visibility")
-        note += ("（降级：" + "；".join(warnings)
-                 + "；仍最小可见，未回退全盘）")
-    return out, _note(note, _join_warn(net_warn, egress_warn))
+    return out, _overlay_final_note(
+        warnings, net_warn, egress_warn)
 
 
 def _sandbox_passthrough(argv: list[str], strict: bool, allow_network: bool):
@@ -1405,6 +1375,79 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     return out, _note("bwrap 已隔离", _join_warn(net_warn, egress_warn))
 
 
+_QUAD_LOCK_NAMES = {
+    ".env.lock", ".mcp-discovery.lock", "auth.lock", "processes.json",
+    "shell-hooks-allowlist.json.lock", "state.db.auto-maintenance.lock",
+    "state.db.fts_rebuild.lock", "state.db.quarantine.lock",
+}
+_QUAD_RUNTIME_NAMES = {
+    "logs", "cache", "runtime", "sessions", "terminal-sessions", "audio_cache",
+    "image_cache", "cron", "source-checks", "plugin-update-checks", "memories",
+    ".hermes_history",
+}
+
+
+def _quad_validate_profile(profile: str):
+    """校验 Quad profile 名与目录/状态库形状，返回 `(home, pdir, db)`。
+
+    非法名字、符号链接目录、缺失或被链接的 state.db 都 fail-closed 抛
+    SandboxUnavailable。
+    """
+    profile_path = Path(str(profile))
+    if (profile_path.is_absolute() or len(profile_path.parts) != 1
+            or profile in {".", ".."}):
+        raise SandboxUnavailable(
+            f"Quad 隔离不可用：非法 profile 名：{profile!r}")
+    home = _home()
+    pdir = home / ".hermes" / "profiles" / str(profile)
+    if pdir.is_symlink():
+        raise SandboxUnavailable(
+            f"Quad 隔离不可用：Hermes profile 目录为符号链接：{pdir}")
+    db = pdir / "state.db"
+    if not db.is_file() or db.is_symlink():
+        raise SandboxUnavailable(
+            f"Quad 隔离不可用：Hermes 状态库不存在或为符号链接：{db}")
+    return home, pdir, db
+
+
+def _quad_profile_mounts(home: Path, pdir: Path, db: Path):
+    """计算 profile 分区的只读/可写绑定与 leases tmpfs 路径。
+
+    返回 `(profile_ro, writable, leases)`：锁与运行时目录可写/特殊处理，
+    其余 profile 文件只读；state.db 及其 wal/shm/journal 存在才挂。
+    """
+    state_files = tuple(p for p in (db, Path(str(db) + "-wal"),
+                                    Path(str(db) + "-shm"),
+                                    Path(str(db) + "-journal"))
+                        if p.exists())
+    install_locks = tuple(
+        (home / ".hermes" / "installs").glob("*/.install.lock"))
+    prepare_locks = tuple((home / ".hermes" / "installs").glob(
+        "*/pm-runtime/.prepare.lock"))
+    state_names = {p.name for p in state_files}
+    profile_locks = tuple(p for p in pdir.iterdir()
+                          if p.name in _QUAD_LOCK_NAMES and p.is_file())
+    profile_ro = tuple(p for p in pdir.iterdir()
+                       if p.name not in (_QUAD_RUNTIME_NAMES
+                                         | _QUAD_LOCK_NAMES | state_names))
+    writable = tuple(p for p in (*state_files, *install_locks,
+                                 *prepare_locks, *profile_locks)
+                     if p.is_file())
+    leases = tuple(
+        (home / ".hermes" / "installs").glob("*/environments/*/.leases")) + tuple(
+        (home / ".hermes" / "installs").glob(
+            "*/pm-runtime/generations/*/.leases"))
+    return profile_ro, writable, leases
+
+
+def _quad_extra_paths(extra_read_only: tuple[Path, ...]) -> tuple[Path, ...]:
+    """清洗并硬边界校验显式点名的额外只读任务文件；空项过滤。"""
+    extra = tuple(Path(p) for p in (extra_read_only or ()) if str(p).strip())
+    for ep in extra:
+        _reject_root_path(ep, "extra_read_only")
+    return extra
+
+
 def wrap_quad(argv: list[str], wd: Path, *, profile: str,
               env: dict[str, str] | None = None,
               pydeps_key: str = "",
@@ -1420,52 +1463,16 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str,
     FEEDBACK.md 等）与 BRIEF.md：它们在 worktree 之外，Linux strict
     沙箱中默认不可见；只读挂载这些精确路径，不放开整个 topics 目录。
     """
-    profile_path = Path(str(profile))
-    if profile_path.is_absolute() or len(profile_path.parts) != 1 or profile in {".", ".."}:
-        raise SandboxUnavailable(f"Quad 隔离不可用：非法 profile 名：{profile!r}")
-    home = _home()
-    pdir = home / ".hermes" / "profiles" / str(profile)
-    if pdir.is_symlink():
-        raise SandboxUnavailable(f"Quad 隔离不可用：Hermes profile 目录为符号链接：{pdir}")
-    db = pdir / "state.db"
-    if not db.is_file() or db.is_symlink():
-        raise SandboxUnavailable(f"Quad 隔离不可用：Hermes 状态库不存在或为符号链接：{db}")
-    state_files = tuple(p for p in (db, Path(str(db) + "-wal"),
-                                    Path(str(db) + "-shm"), Path(str(db) + "-journal"))
-                        if p.exists())
-    install_locks = tuple((home / ".hermes" / "installs").glob("*/.install.lock"))
-    prepare_locks = tuple((home / ".hermes" / "installs").glob(
-        "*/pm-runtime/.prepare.lock"))
-    lock_names = {
-        ".env.lock", ".mcp-discovery.lock", "auth.lock", "processes.json",
-        "shell-hooks-allowlist.json.lock", "state.db.auto-maintenance.lock",
-        "state.db.fts_rebuild.lock", "state.db.quarantine.lock",
-    }
-    runtime_names = {
-        "logs", "cache", "runtime", "sessions", "terminal-sessions", "audio_cache",
-        "image_cache", "cron", "source-checks", "plugin-update-checks", "memories",
-        ".hermes_history",
-    }
-    state_names = {p.name for p in state_files}
-    profile_locks = tuple(p for p in pdir.iterdir()
-                          if p.name in lock_names and p.is_file())
-    profile_ro = tuple(p for p in pdir.iterdir()
-                       if p.name not in runtime_names | lock_names | state_names)
-    writable = tuple(p for p in (*state_files, *install_locks, *prepare_locks,
-                                 *profile_locks) if p.is_file())
-    leases = tuple((home / ".hermes" / "installs").glob(
-        "*/environments/*/.leases")) + tuple(
-        (home / ".hermes" / "installs").glob("*/pm-runtime/generations/*/.leases"))
+    home, pdir, db = _quad_validate_profile(profile)
+    profile_ro, writable, leases = _quad_profile_mounts(home, pdir, db)
     ro: tuple[Path, ...] = profile_ro
     git = Path(wd) / ".git"
     if git.exists():
         ro = (git, *ro)
-    extra = tuple(Path(p) for p in (extra_read_only or ()) if str(p).strip())
+    extra = _quad_extra_paths(extra_read_only)
     if extra:
         # 任务文件包必须位于 agent 可见面内，否则文件包模式在 Linux
         # strict 沙箱里只能看到指针、读不到 TASK.md。
-        for ep in extra:
-            _reject_root_path(ep, "extra_read_only")
         ro = (*extra, *ro)
     # Hermes 运行时本体在 installs 下（pm-runtime/environments），
     # 作为工具链闭包只读挂入；leases tmpfs 与锁的可写绑定后挂覆盖。

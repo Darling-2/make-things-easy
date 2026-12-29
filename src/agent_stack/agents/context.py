@@ -281,6 +281,68 @@ def _meter_path(topic: str, meter_root: Path | str | None = None) -> Path | None
     return TR.transcript_dir(base, topic).parent / METER_FILE
 
 
+def _meter_load(p: Path) -> dict:
+    """读取计量文件；缺失/损坏/非对象都按空账本处理。"""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        return data
+    except (OSError, ValueError):
+        return {}
+
+
+def _meter_apply_telemetry(entry: dict, *, context_tokens,
+                           compressions_delta: int, compressions_abs,
+                           comp_known, output_tokens) -> None:
+    """把本轮遥测合并进单会话 entry（压缩数取绝对值/增量的较大口径）。"""
+    ncomp = int(entry.get("compressions") or 0)
+    if compressions_abs is not None:
+        ncomp = max(ncomp, max(0, int(compressions_abs)))
+    if compressions_delta:
+        ncomp += max(0, int(compressions_delta))
+    entry["compressions"] = ncomp
+    if context_tokens is not None:
+        entry["context_tokens"] = max(0, int(context_tokens))
+    else:
+        entry.setdefault("context_tokens", 0)
+    if comp_known is not None:
+        entry["comp_known"] = bool(comp_known)
+    else:
+        entry.setdefault("comp_known", False)
+    if output_tokens is not None:
+        entry["output_tokens"] = max(0, int(output_tokens))
+    from datetime import datetime
+    entry["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _meter_evict(data: dict) -> None:
+    """超过会话数上限时，按 updated_at 最旧的条目淘汰。"""
+    if len(data) <= _METER_MAX_SESSIONS:
+        return
+    oldest = sorted(
+        data.items(),
+        key=lambda kv: str((kv[1] or {}).get("updated_at") or "")
+        if isinstance(kv[1], dict) else "")[:len(data) - _METER_MAX_SESSIONS]
+    for k, _ in oldest:
+        data.pop(k, None)
+
+
+def _meter_atomic_write(p: Path, data: dict) -> None:
+    """临时文件 + fsync + os.replace 原子落盘；失败清理临时文件后抛出。"""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except Exception:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def record_turn_meter(*, session_id: str, topic: str,
                       meter_root: Path | str | None = None,
                       context_tokens: int | None = None,
@@ -298,8 +360,6 @@ def record_turn_meter(*, session_id: str, topic: str,
     if p is None:
         return
     from agent_stack.ports import filelock as FILELOCK
-    from datetime import datetime
-    import tempfile
 
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -307,49 +367,17 @@ def record_turn_meter(*, session_id: str, topic: str,
         with open(lock, "a+") as fh:
             FILELOCK.lock(fh)
             try:
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict):
-                        data = {}
-                except (OSError, ValueError):
-                    data = {}
+                data = _meter_load(p)
                 prev = data.get(session_id)
                 entry = dict(prev) if isinstance(prev, dict) else {}
-                ncomp = int(entry.get("compressions") or 0)
-                if compressions_abs is not None:
-                    ncomp = max(ncomp, max(0, int(compressions_abs)))
-                if compressions_delta:
-                    ncomp += max(0, int(compressions_delta))
-                entry["compressions"] = ncomp
-                if context_tokens is not None:
-                    entry["context_tokens"] = max(0, int(context_tokens))
-                else:
-                    entry.setdefault("context_tokens", 0)
-                if comp_known is not None:
-                    entry["comp_known"] = bool(comp_known)
-                else:
-                    entry.setdefault("comp_known", False)
-                if output_tokens is not None:
-                    entry["output_tokens"] = max(0, int(output_tokens))
-                entry["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                _meter_apply_telemetry(
+                    entry, context_tokens=context_tokens,
+                    compressions_delta=compressions_delta,
+                    compressions_abs=compressions_abs,
+                    comp_known=comp_known, output_tokens=output_tokens)
                 data[session_id] = entry
-                if len(data) > _METER_MAX_SESSIONS:
-                    oldest = sorted(
-                        data.items(),
-                        key=lambda kv: str((kv[1] or {}).get("updated_at") or "")
-                        if isinstance(kv[1], dict) else "")[:len(data) - _METER_MAX_SESSIONS]
-                    for k, _ in oldest:
-                        data.pop(k, None)
-                fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=1)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(tmp, p)
-                except Exception:
-                    Path(tmp).unlink(missing_ok=True)
-                    raise
+                _meter_evict(data)
+                _meter_atomic_write(p, data)
             finally:
                 FILELOCK.unlock(fh)
     except Exception:  # noqa: swallow（计量旁路写不进去不影响会话结果，预算按未知处理）

@@ -48,67 +48,94 @@ def _usage() -> str:
             "  --stack   指定仓库根（默认本仓库）")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv: list[str]) -> tuple[dict | None, int | None]:
+    """解析命令行参数。
+
+    返回 ``(opts, rc)``：rc 非 None 时调用方应直接以该退出码结束（用法/错误
+    文案已在本函数打印）；正常情况 rc 为 None，opts 含 as_json/staged/
+    everything/stack。
+    """
     args = list(sys.argv[1:] if argv is None else argv)
-    as_json = False
-    staged = False
-    everything = False
-    stack = STACK
+    opts = {"as_json": False, "staged": False, "everything": False,
+            "stack": STACK}
     while args:
         a = args.pop(0)
         if a == "--json":
-            as_json = True
+            opts["as_json"] = True
         elif a == "--staged":
-            staged = True
+            opts["staged"] = True
         elif a == "--all":
-            everything = True
+            opts["everything"] = True
         elif a == "--stack":
             if not args:
                 print("privacy-scan: --stack 需要一个目录参数", file=sys.stderr)
-                return 2
-            stack = Path(args.pop(0))
+                return None, 2
+            opts["stack"] = Path(args.pop(0))
         elif a in ("--help", "-h"):
             print(_usage())
-            return 0
+            return None, 0
         else:
             print(f"privacy-scan: 未知参数 {a}\n{_usage()}", file=sys.stderr)
-            return 2
-    if staged and everything:
-        print("privacy-scan: --staged 与 --all 不能同时给", file=sys.stderr)
-        return 2
+            return None, 2
+    return opts, None
 
+
+def _select_files(stack: Path, staged: bool, everything: bool):
+    """按扫描模式确定待扫文件清单与范围文案。
+
+    返回 ``(rels, scope, error)``；error 非 None 时表示该模式无法取文件，
+    调用方打印后以退出码 2 结束。
+    """
     if everything:
-        rels = PRIV.worktree_files(stack)
-        scope = "工作目录全部文件"
-    elif staged:
+        return PRIV.worktree_files(stack), "工作目录全部文件", None
+    if staged:
         rels = PRIV.staged_files(stack)
         if rels is None:
-            print(f"privacy-scan: {stack} 不是 Git 仓库，无法读暂存区", file=sys.stderr)
-            return 2
-        scope = "暂存区"
-    else:
-        rels = PRIV.tracked_files(stack)
-        if rels is None:
-            rels = PRIV.worktree_files(stack)
-            scope = "工作目录（未检测到 Git，退回全目录）"
-        else:
-            scope = "Git 跟踪的文件"
+            return None, "暂存区", (
+                f"privacy-scan: {stack} 不是 Git 仓库，无法读暂存区")
+        return rels, "暂存区", None
+    rels = PRIV.tracked_files(stack)
+    if rels is None:
+        return PRIV.worktree_files(stack), "工作目录（未检测到 Git，退回全目录）", None
+    return rels, "Git 跟踪的文件", None
 
-    findings = PRIV.scan(stack, rels)
+
+def _render_findings(findings: list[dict], scope: str, scanned: int,
+                     as_json: bool) -> int:
+    """按 JSON 或人类可读格式输出扫描结果，返回进程退出码。"""
     if as_json:
-        print(json.dumps({"scope": scope, "scanned": len(rels),
+        print(json.dumps({"scope": scope, "scanned": scanned,
                           "findings": findings}, ensure_ascii=False, indent=2))
         return 1 if findings else 0
-
     if not findings:
-        print(f"✓ 发布卫生检查通过（{scope}，{len(rels)} 个文件：无密钥/个人信息命中）")
+        print(f"✓ 发布卫生检查通过（{scope}，{scanned} 个文件："
+              f"无密钥/个人信息命中）")
         return 0
     for f in findings:
         loc = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
         print(f"  ✗ [{f['kind']}] {loc}  {f['evidence']}")
-    print(f"\n共 {len(findings)} 处命中（{scope}，{len(rels)} 个文件）——"
+    print(f"\n共 {len(findings)} 处命中（{scope}，{scanned} 个文件）——"
           "发布前必须清理或改为占位符")
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    opts, rc = _parse_args(argv)
+    if rc is not None:
+        return rc
+    assert opts is not None
+    if opts["staged"] and opts["everything"]:
+        print("privacy-scan: --staged 与 --all 不能同时给", file=sys.stderr)
+        return 2
+
+    rels, scope, error = _select_files(
+        opts["stack"], opts["staged"], opts["everything"])
+    if error is not None:
+        print(error, file=sys.stderr)
+        return 2
+
+    findings = PRIV.scan(opts["stack"], rels)
+    return _render_findings(findings, scope, len(rels), opts["as_json"])
 
 
 if __name__ == "__main__":

@@ -268,6 +268,29 @@ def _q1_failure_reason(passed: bool, why: str, root, topic,
                 f"last_step={last_action}: {last_why}"))
 
 
+def _token_usage_known(executor: str, in_tok: int, out_tok: int,
+                       usage: dict) -> bool:
+    """计量是否可用于报告：fake 恒已知；live 有 token 或零调用也视为已知。"""
+    return (executor == "fake"
+            or in_tok + out_tok > 0
+            or int(usage.get("calls") or 0) == 0)
+
+
+def _first_pass(topic, root) -> bool:
+    """closed 且 F1 轮数 <=1 算一次过。"""
+    return (topic.phase == "closed"
+            and int((root.rounds or {}).get("F1") or 0) <= 1)
+
+
+def _budget_fields(cap, budget_wall, budget_tools) -> dict:
+    """预算行：wall/tool 帽缺省为 None（不把 0 当帽）。"""
+    return {
+        "tokens": cap,
+        "wall_s": float(budget_wall) if budget_wall else None,
+        "tool_calls": int(budget_tools) if budget_tools else None,
+    }
+
+
 def _q1_build_row(*, task_id: str, k: int, run_id: str, run_ts: str,
                   sha: str, sha_post: str, executor: str, preflight,
                   in_tok: int, out_tok: int, usage: dict, cap,
@@ -286,14 +309,12 @@ def _q1_build_row(*, task_id: str, k: int, run_id: str, run_ts: str,
         "preflight": _q1_preflight_evidence(preflight),
         # live 有调用却零 token = usage 没回账，实测成本未知，
         # 报告层据此 withheld；fake 是确定性注入计量，恒已知。
-        "token_usage_known": (executor == "fake"
-                              or in_tok + out_tok > 0
-                              or int(usage.get("calls") or 0) == 0),
+        "token_usage_known": _token_usage_known(
+            executor, in_tok, out_tok, usage),
         "topic": topic.name, "phase": str(topic.phase or ""),
         "outcome": str(getattr(topic, "terminal_outcome", "") or ""),
         "root_phase": str(root.phase or ""),
-        "first_pass": topic.phase == "closed"
-                      and int((root.rounds or {}).get("F1") or 0) <= 1,
+        "first_pass": _first_pass(topic, root),
         "passed": passed, "score": 1.0 if passed else 0.0,
         "hidden_acceptance_passed": hidden,
         "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
@@ -304,11 +325,7 @@ def _q1_build_row(*, task_id: str, k: int, run_id: str, run_ts: str,
         "duration_s": round(time.time() - t0, 3),
         "wall_s": round(time.time() - t0, 3),
         "active_s": round(float(usage.get("active_s") or 0), 3),
-        "budget": {"tokens": cap,
-                   "wall_s": (float(budget_wall)
-                              if budget_wall else None),
-                   "tool_calls": (int(budget_tools)
-                                  if budget_tools else None)},
+        "budget": _budget_fields(cap, budget_wall, budget_tools),
         # 解析后的实际帽（live 经 preflight 必为正数；fake 缺省时
         # 回落 staged limits 帽）——报告审计读这个，不读原始入参。
         "budget_tokens": cap,
@@ -549,6 +566,43 @@ def _single_row(task_id: str, k: int, executor: str, sha: str,
     }
 
 
+def _single_execute_turn(*, executor: str, task: dict, task_id: str,
+                         k: int, workspace: Path, spec: dict, home,
+                         budget_wall, t0: float, prev_cum: tuple,
+                         prompt: str, turn: int) -> dict:
+    """执行 S1 一个会话轮次，归一化计量增量/输出/失败原因/usage 未知标记。"""
+    if executor == "fake":
+        in_delta, out_delta, out_text = _single_fake_turn(
+            task, task_id, workspace)
+        return {"in": in_delta, "out": out_delta, "out_text": out_text,
+                "usage_unknown": False, "model": "", "ok": True,
+                "why": "", "prev_cum": prev_cum}
+    info = _single_live_turn(
+        spec, task_id, k, home, workspace, prompt, turn,
+        budget_wall, t0, prev_cum)
+    return {
+        "in": info["in_delta"], "out": info["out_delta"],
+        "out_text": info["out_text"],
+        "usage_unknown": info["usage_unknown"], "model": info["model"],
+        "ok": info["ok"], "why": info["why"], "prev_cum": info["prev_cum"]}
+
+
+def _single_advance_done(ok: bool, out_text: str, verifies: list,
+                         done: bool) -> tuple[bool, bool]:
+    """按验收结果与 DONE 文本推进 done 状态，返回 (done, 是否结束循环)。
+
+    有验收命令时必须验收通过且输出含 DONE；无验收命令时，未通过也允许
+    依据输出里的 DONE 结束（保留旧语义：done 可能在验收失败时被置真）。
+    """
+    if ok and "DONE" in out_text:
+        return True, True
+    if ok and not verifies:
+        done = "DONE" in out_text
+        if done:
+            return done, True
+    return done, False
+
+
 def _run_one_single(spec: dict, task: dict, *, executor: str,
                     budget_tokens, repo_root: Path, task_id: str,
                     k: int, log, preflight: dict | None = None) -> dict:
@@ -591,33 +645,27 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
                 break
             prompt = _single_prompt(goal, verifies, feedback)
             turns += 1
-            if executor == "fake":
-                in_delta, out_delta, out_text = _single_fake_turn(
-                    task, task_id, workspace)
-                in_tok += in_delta
-                out_tok += out_delta
-            else:
-                info = _single_live_turn(
-                    spec, task_id, k, home, workspace, prompt, turn,
-                    budget_wall, t0, prev_cum)
-                if info["usage_unknown"]:
-                    usage_unknown = True
-                in_tok += info["in_delta"]
-                out_tok += info["out_delta"]
-                prev_cum = info["prev_cum"]
-                model = info["model"] or model
-                out_text = info["out_text"]
-                if not info["ok"]:
-                    why = info["why"]
-                    break
-            ok, feedback = _visible_verify(task, workspace)
-            if ok and "DONE" in out_text:
-                done = True
+            turn_info = _single_execute_turn(
+                executor=executor, task=task, task_id=task_id, k=k,
+                workspace=workspace, spec=spec, home=home,
+                budget_wall=budget_wall, t0=t0, prev_cum=prev_cum,
+                prompt=prompt, turn=turn)
+            if turn_info["usage_unknown"]:
+                usage_unknown = True
+            in_tok += turn_info["in"]
+            out_tok += turn_info["out"]
+            prev_cum = turn_info["prev_cum"]
+            if turn_info["model"]:
+                model = turn_info["model"]
+            out_text = turn_info["out_text"]
+            if not turn_info["ok"]:
+                why = turn_info["why"]
                 break
-            if ok and not verifies:
-                done = "DONE" in out_text
-                if done:
-                    break
+            ok, feedback = _visible_verify(task, workspace)
+            done, should_break = _single_advance_done(
+                ok, out_text, verifies, done)
+            if should_break:
+                break
         hidden = _hidden_acceptance(task, workspace, repo_root)
         passed = bool(hidden) if hidden is not None else done
         if censored:
@@ -637,6 +685,18 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
 
 # ── 单 run 全链 ───────────────────────────────────────────────
 
+def _validate_run_spec(arm: str, executor: str) -> None:
+    """进入隔离前校验臂/执行器；R0 与已退役经典臂显式拒绝（不烧资源）。"""
+    if arm not in ARMS:
+        raise ValueError(f"未知臂 {arm!r}（可选：{'/'.join(ARMS)}）")
+    if arm in ("S0", "C0"):
+        raise RetiredArmError(_RETIRED_MSG.format(arm=arm))
+    if arm == "R0":
+        raise R0NotImplemented(_R0_MSG)
+    if executor not in ("fake", "live"):
+        raise ValueError(f"未知执行器 {executor!r}（fake|live）")
+
+
 def run_one(spec: dict) -> dict:
     """跑一个 run（task×arm×k 的一格）并返回收割行。
 
@@ -647,15 +707,8 @@ def run_one(spec: dict) -> dict:
     """
     task = dict(spec.get("task") or {})
     arm = str(spec.get("arm") or "")
-    if arm not in ARMS:
-        raise ValueError(f"未知臂 {arm!r}（可选：{'/'.join(ARMS)}）")
-    if arm in ("S0", "C0"):
-        raise RetiredArmError(_RETIRED_MSG.format(arm=arm))
-    if arm == "R0":
-        raise R0NotImplemented(_R0_MSG)
     executor = str(spec.get("executor") or "fake")
-    if executor not in ("fake", "live"):
-        raise ValueError(f"未知执行器 {executor!r}（fake|live）")
+    _validate_run_spec(arm, executor)
     budget_tokens = spec.get("budget_tokens")
     repo_root = Path(spec.get("repo_root") or REPO)
     task_id = str(task.get("id") or f"task-{int(time.time())}")
@@ -784,6 +837,34 @@ def done_keys(out: str) -> set[tuple[str, str, int]]:
     return keys
 
 
+def _build_matrix_cells(tasks: list[dict], arms: list[str], k: int,
+                        budget_tokens) -> list[tuple]:
+    """构造笛卡尔积格子；ABBA 交错（同题两臂相邻、逐题翻转）防顺序漂移。"""
+    cells = []
+    for index, task in enumerate(tasks):
+        tb = task.get("budget_tokens")
+        cap = int(tb) if tb is not None else budget_tokens
+        seq = list(arms) if index % 2 == 0 else list(reversed(arms))
+        for i in range(1, max(1, int(k)) + 1):
+            for arm in seq:
+                cells.append((task, arm, i, cap))
+    return cells
+
+
+def _execute_matrix_cell(spec: dict, one_fn, log, task_id: str,
+                         arm: str, i: int) -> tuple[bool, dict | None]:
+    """执行单格并把异常/两种 one_fn 契约归一为 (ok, row)；崩格不抛。"""
+    try:
+        res = one_fn(spec)
+        if isinstance(res, tuple):    # _run_one_subprocess 的 (ok, row, rc)
+            return bool(res[0]), res[1]
+        return res is not None, res  # 注入契约：返回 row 或 None
+    except Exception as exc:  # noqa: BLE001（一格崩 = 隔离记缺，矩阵继续）
+        log(f"  ! {task_id}/{arm}/k{i} 执行器异常："
+            f"{type(exc).__name__}: {exc}")
+        return False, None
+
+
 def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
                budget_tokens: int | None, executor: str, out: str,
                budget_wall_s=None, budget_tool_calls=None,
@@ -816,14 +897,7 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
     done = done_keys(out)
     # ABBA 交错：同题两臂相邻、顺序逐题翻转，防供给漂移/时段效应
     # 系统性偏向先跑的臂（此前 tasks×arms×k 顺序全臂跑完才换臂）。
-    cells = []
-    for index, task in enumerate(tasks):
-        tb = task.get("budget_tokens")
-        cap = int(tb) if tb is not None else budget_tokens
-        seq = list(arms) if index % 2 == 0 else list(reversed(arms))
-        for i in range(1, max(1, int(k)) + 1):
-            for arm in seq:
-                cells.append((task, arm, i, cap))
+    cells = _build_matrix_cells(tasks, arms, k, budget_tokens)
     total = len(cells)
     n_done = sum(1 for t, a, i, _c in cells
                  if (str(t.get("id") or ""), a, i) in done)
@@ -844,16 +918,7 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
                 "max_steps": max_steps}
         if preflight is not None:
             spec["preflight"] = preflight
-        try:
-            res = one_fn(spec)
-            if isinstance(res, tuple):    # _run_one_subprocess 的 (ok, row, rc)
-                ok, row = bool(res[0]), res[1]
-            else:                          # 注入 one_fn 的契约：返回 row 或 None
-                row, ok = res, res is not None
-        except Exception as exc:  # noqa: BLE001（一格崩 = 隔离记缺，矩阵继续）
-            log(f"  ! {task_id}/{arm}/k{i} 执行器异常："
-                f"{type(exc).__name__}: {exc}")
-            ok, row = False, None
+        ok, row = _execute_matrix_cell(spec, one_fn, log, task_id, arm, i)
         if not ok:
             n_fail += 1
             log(f"[{idx}/{total}] {task_id}/{arm}/k{i} ✗ 本 run 记缺"

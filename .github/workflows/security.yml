@@ -1,0 +1,75 @@
+name: security
+
+# 独立于 ci.yml：安全扫描失败不影响主回归 job。
+# - CodeQL：Python 静态分析，告警以 SARIF 上传到 Security 标签页，
+#   默认不因"发现告警"让 job 失败（分析本身报错才红）。
+# - dependency-audit：核心 dependencies 为空，这里针对可选 extras
+#   （dev/otel/tokenizer）做 pip-audit。当前无 lockfile、版本未钉死，
+#   先以咨询式（continue-on-error）跑，输出供人工 triage；等依赖钉版/
+#   有 lockfile 后再改为阻断式门禁。
+# 若仓库已在 GitHub 侧开启 CodeQL default setup，本 workflow 的 init
+# 会报"already configured"；二选一：关闭 default setup，或删除本文件
+# 的 codeql job（default setup 已覆盖同样能力）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 每周一 18:00 UTC 跑一次依赖审计与全量 CodeQL
+    - cron: "0 18 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  codeql:
+    name: CodeQL（Python 静态分析）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  dependency-audit:
+    name: 可选依赖漏洞审计（pip-audit，咨询式）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: 安装包（含可选 extras）与 pip-audit
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          python -m pip install --disable-pip-version-check \
+            ".[dev,otel,tokenizer]" pip-audit
+      - name: pip-audit（发现已知漏洞时不阻断，仅留痕）
+        continue-on-error: true
+        run: |
+          python -m pip_audit --progress-spinner off --format columns

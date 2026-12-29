@@ -284,6 +284,93 @@ def _normalize_protocol(name: str, raw: dict) -> tuple[str, str]:
     return mode, version
 
 
+def _command_url(name: str, raw: dict):
+    """校验 command/url 为字符串（None 允许），返回原始值。"""
+    command = raw.get("command")
+    url = raw.get("url")
+    for field, value in (("command", command), ("url", url)):
+        if value is not None and not isinstance(value, str):
+            raise McpError(f"mcp_servers.{name}.{field} 必须是字符串",
+                           server=name, kind="config")
+    return command, url
+
+
+def _parse_timeout(name: str, raw: dict) -> float:
+    """timeout_s 缺省/非法/非正的解析与报错。"""
+    try:
+        timeout_s = float(raw.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    except (TypeError, ValueError):
+        raise McpError(f"mcp_servers.{name}.timeout_s 不是数字",
+                       server=name, kind="config") from None
+    if timeout_s <= 0:
+        raise McpError(f"mcp_servers.{name}.timeout_s 必须为正数",
+                       server=name, kind="config")
+    return timeout_s
+
+
+def _parse_allowed_tools(name: str, raw: dict) -> list[str]:
+    """allowed_tools 必须是非空字符串数组，返回去空白后的列表。"""
+    allowed_tools = raw.get("allowed_tools") or []
+    if not isinstance(allowed_tools, list) or not all(
+            isinstance(t, str) and t.strip() for t in allowed_tools):
+        raise McpError(
+            f"mcp_servers.{name}.allowed_tools 必须是非空字符串数组",
+            server=name, kind="config")
+    return [t.strip() for t in allowed_tools]
+
+
+def _is_str_item(value, nonempty: bool) -> bool:
+    if not isinstance(value, str):
+        return False
+    return (not nonempty) or bool(value.strip())
+
+
+def _parse_str_list(name: str, raw: dict, field: str, *,
+                    nonempty: bool, expand: bool) -> list[str]:
+    """args/路径类字符串数组校验。
+
+    nonempty=True 时每项必须是非空（去空白后）字符串；否则允许空串。
+    expand=True 时对每项做 expanduser（路径/args），否则原样返回。
+    """
+    value = raw.get(field) or []
+    if not isinstance(value, list) or not all(
+            _is_str_item(t, nonempty) for t in value):
+        label = "非空字符串数组" if nonempty else "字符串数组"
+        raise McpError(
+            f"mcp_servers.{name}.{field} 必须是{label}",
+            server=name, kind="config")
+    if expand:
+        return [os.path.expanduser(t.strip() if nonempty else t)
+                for t in value]
+    return list(value)
+
+
+def _parse_env(name: str, raw: dict) -> dict:
+    """env 必须是对象，键值统一转字符串。"""
+    env = raw.get("env") or {}
+    if not isinstance(env, dict):
+        raise McpError(f"mcp_servers.{name}.env 必须是对象",
+                       server=name, kind="config")
+    return {str(k): str(v) for k, v in env.items()}
+
+
+def _parse_cwd(name: str, raw: dict) -> str:
+    cwd = raw.get("cwd") or ""
+    if not isinstance(cwd, str):
+        raise McpError(f"mcp_servers.{name}.cwd 必须是字符串",
+                       server=name, kind="config")
+    return cwd
+
+
+def _parse_bool(name: str, raw: dict, field: str, default):
+    value = raw.get(field, default)
+    if not isinstance(value, bool):
+        raise McpError(
+            f"mcp_servers.{name}.{field} 必须是布尔值",
+            server=name, kind="config")
+    return value
+
+
 def _normalize(name: str, raw) -> dict:
     """一条 server 声明 → 归一化 dict。非法即 McpError(config)，
     fail-closed：不猜传输形态、不静默丢参数。
@@ -298,12 +385,7 @@ def _normalize(name: str, raw) -> dict:
     if not isinstance(raw, dict):
         raise McpError(f"mcp_servers.{name} 必须是对象",
                        server=name, kind="config")
-    command = raw.get("command")
-    url = raw.get("url")
-    for field, value in (("command", command), ("url", url)):
-        if value is not None and not isinstance(value, str):
-            raise McpError(f"mcp_servers.{name}.{field} 必须是字符串",
-                           server=name, kind="config")
+    command, url = _command_url(name, raw)
     has_command = bool((command or "").strip())
     has_url = bool((url or "").strip())
     if has_command and has_url:
@@ -316,28 +398,16 @@ def _normalize(name: str, raw) -> dict:
             f"mcp_servers.{name} 缺少 command（stdio）或 "
             "url（Streamable HTTP）声明",
             server=name, kind="config")
-    try:
-        timeout_s = float(raw.get("timeout_s") or DEFAULT_TIMEOUT_S)
-    except (TypeError, ValueError):
-        raise McpError(f"mcp_servers.{name}.timeout_s 不是数字",
-                       server=name, kind="config") from None
-    if timeout_s <= 0:
-        raise McpError(f"mcp_servers.{name}.timeout_s 必须为正数",
-                       server=name, kind="config")
+    timeout_s = _parse_timeout(name, raw)
     # allowed_tools 是工具面分级（两种传输同口径），在公共层解析；
     # sandbox_paths/read_only_paths/allow_network 只属 stdio 子进程，
     # http 形状里保留空默认值使归一化幂等、形状统一。
-    allowed_tools = raw.get("allowed_tools") or []
-    if not isinstance(allowed_tools, list) or not all(
-            isinstance(t, str) and t.strip() for t in allowed_tools):
-        raise McpError(
-            f"mcp_servers.{name}.allowed_tools 必须是非空字符串数组",
-            server=name, kind="config")
+    allowed_tools = _parse_allowed_tools(name, raw)
     protocol_mode, protocol_version = _normalize_protocol(name, raw)
     base = {"name": name, "command": "", "args": [], "env": {},
             "cwd": "", "url": "", "headers": {},
             "timeout_s": timeout_s,
-            "allowed_tools": [t.strip() for t in allowed_tools],
+            "allowed_tools": allowed_tools,
             "sandbox_paths": [], "read_only_paths": [],
             "allow_network": False,
             "protocol_mode": protocol_mode,
@@ -354,38 +424,17 @@ def _normalize_stdio(name: str, raw: dict, command: str) -> dict:
         raise McpError(
             f"mcp_servers.{name}.headers 只对 url（HTTP）声明有效",
             server=name, kind="config")
-    args = raw.get("args") or []
-    if not isinstance(args, list) or not all(
-            isinstance(a, str) for a in args):
-        raise McpError(f"mcp_servers.{name}.args 必须是字符串数组",
-                       server=name, kind="config")
-    env = raw.get("env") or {}
-    if not isinstance(env, dict):
-        raise McpError(f"mcp_servers.{name}.env 必须是对象",
-                       server=name, kind="config")
-    cwd = raw.get("cwd") or ""
-    if not isinstance(cwd, str):
-        raise McpError(f"mcp_servers.{name}.cwd 必须是字符串",
-                       server=name, kind="config")
-    path_fields: dict[str, list[str]] = {}
-    for field in ("sandbox_paths", "read_only_paths"):
-        value = raw.get(field) or []
-        if not isinstance(value, list) or not all(
-                isinstance(t, str) and t.strip() for t in value):
-            raise McpError(
-                f"mcp_servers.{name}.{field} 必须是非空字符串数组",
-                server=name, kind="config")
-        path_fields[field] = [os.path.expanduser(t.strip())
-                              for t in value]
-    allow_network = raw.get("allow_network", False)
-    if not isinstance(allow_network, bool):
-        raise McpError(
-            f"mcp_servers.{name}.allow_network 必须是布尔值",
-            server=name, kind="config")
+    args = _parse_str_list(name, raw, "args", nonempty=False, expand=True)
+    env = _parse_env(name, raw)
+    cwd = _parse_cwd(name, raw)
+    path_fields = {
+        field: _parse_str_list(name, raw, field, nonempty=True, expand=True)
+        for field in ("sandbox_paths", "read_only_paths")}
+    allow_network = _parse_bool(name, raw, "allow_network", False)
     return {
         "command": os.path.expanduser(command),
-        "args": [os.path.expanduser(a) for a in args],
-        "env": {str(k): str(v) for k, v in env.items()},
+        "args": args,
+        "env": env,
         "cwd": os.path.expanduser(cwd) if cwd else "",
         "sandbox_paths": path_fields["sandbox_paths"],
         "read_only_paths": path_fields["read_only_paths"],

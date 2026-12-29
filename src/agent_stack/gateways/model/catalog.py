@@ -65,6 +65,31 @@ def _as_list(v) -> list[str]:
     return [str(x) for x in v]
 
 
+def _text(v) -> str:
+    """None/假值归一为空串后转字符串。"""
+    return str(v or "")
+
+
+def _i0(v) -> int:
+    """None/假值按 0 转 int。"""
+    return int(v or 0)
+
+
+def _f0(v) -> float:
+    """None/假值按 0.0 转 float。"""
+    return float(v or 0)
+
+
+def _provider_of(e: dict) -> str:
+    """条目厂商，缺省 gateway。"""
+    return _text(e.get("provider")) or "gateway"
+
+
+def _dig0(obj, key: str) -> float:
+    """嵌套 dict 取字段并按 0.0 兜底（obj 为 None 时不抛）。"""
+    return _f0((obj or {}).get(key))
+
+
 def _spec(spec: dict | None, kw: dict) -> dict:
     s = dict(spec or {})
     s.update({k: v for k, v in kw.items() if v is not None})
@@ -80,35 +105,26 @@ def _live_state(e: dict) -> tuple[str, bool]:
     return str(e.get("state") or ("ok" if e.get("alive", True) else "busy")), False
 
 
-def _row_for_entry(e: dict, *, fams: set, provs: set, include_dead: bool,
-                   used: dict, hot_cap: int, recent, daily) -> dict | None:
-    """单条排序表条目 → 展示行；被家族/厂商/死亡过滤时返回 None。"""
-    if fams and str(e.get("family") or "") in fams:
-        return None
-    if provs and str(e.get("provider") or "gateway") in provs:
-        return None
-    st, fresh = _live_state(e)
-    dead = st in policy.DEAD_STATES
-    if dead and not include_dead:
-        return None
-    u = used.get(str(e["model"])) or {}
-    calls = int(u.get("calls") or 0)
+def _build_entry_row(e: dict, st: str, fresh: bool, dead: bool,
+                     calls: int, u: dict, hot_cap: int, recent, daily) -> dict:
+    """把单条排序表条目与用量聚合成展示行。"""
+    model = str(e["model"])
+    provider = _provider_of(e)
     return {
-        "model": str(e["model"]),
-        "provider": str(e.get("provider") or "gateway"),
-        "family": str(e.get("family") or ""),
-        "tier": str(e.get("tier") or ""),
-        "score": float(e.get("score") or 0),
-        "key": e.get("key") or policy.key_of(str(e["model"]),
-                                             e.get("provider") or "gateway"),
+        "model": model,
+        "provider": provider,
+        "family": _text(e.get("family")),
+        "tier": _text(e.get("tier")),
+        "score": _f0(e.get("score")),
+        "key": e.get("key") or policy.key_of(model, provider),
         "state": st,
         "health_fresh": fresh,
         "dead": dead,
         "busy": st == probe_mod.BUSY,
         "calls": calls,
-        "ok_rate": float(u.get("ok_rate") or 0),
-        "avg_ms": int(u.get("avg_ms") or 0),
-        "last_used": int(u.get("last_at") or 0),
+        "ok_rate": _f0(u.get("ok_rate")),
+        "avg_ms": _i0(u.get("avg_ms")),
+        "last_used": _i0(u.get("last_at")),
         "hot": bool(hot_cap and calls >= hot_cap),
         "free": e.get("free") is not False,   # 厂商挂牌价是否为 0（不是账单）
         "rpm": e.get("rpm"),
@@ -117,6 +133,23 @@ def _row_for_entry(e: dict, *, fams: set, provs: set, include_dead: bool,
         "held_by": "",           # 由 status() 补；rows() 不管占用
         "_raw": e,
     }
+
+
+def _row_for_entry(e: dict, *, fams: set, provs: set, include_dead: bool,
+                   used: dict, hot_cap: int, recent, daily) -> dict | None:
+    """单条排序表条目 → 展示行；被家族/厂商/死亡过滤时返回 None。"""
+    if fams and _text(e.get("family")) in fams:
+        return None
+    if provs and _provider_of(e) in provs:
+        return None
+    st, fresh = _live_state(e)
+    dead = st in policy.DEAD_STATES
+    if dead and not include_dead:
+        return None
+    u = used.get(str(e["model"])) or {}
+    calls = _i0(u.get("calls"))
+    return _build_entry_row(
+        e, st, fresh, dead, calls, u, hot_cap, recent, daily)
 
 
 def rows(*, tier: str = "", best: bool = False, kind: str = "chat",
@@ -230,6 +263,23 @@ def release(agent: str) -> None:
     policy.release(agent)
 
 
+def _hold_entry(agent: str, h):
+    """解析单个持有记录为 (key, 展示条目)；无 key 返回 (None, None)。"""
+    key = _text((h or {}).get("key"))
+    if not key:
+        return None, None
+    age_s = int(time.time() - _dig0(h, "at"))
+    return key, {"agent": agent, "age_s": age_s}
+
+
+def _in_use_row(e: dict, h: dict) -> dict:
+    """拼一条被占用模型的展示行。"""
+    return {"model": str(e["model"]),
+            "provider": _provider_of(e),
+            "agent": h["agent"], "held_s": h["age_s"],
+            "stale": h["age_s"] > policy.STALE_AFTER}
+
+
 def status(window_s: float | None = None, *, refresh: bool = False) -> dict:
     """一页纸回答：谁在用、哪些可用、哪些过热。
 
@@ -242,31 +292,27 @@ def status(window_s: float | None = None, *, refresh: bool = False) -> dict:
     holds = snap.get("holds") or {}
     held: dict[str, dict] = {}
     for agent, h in holds.items():
-        k = str((h or {}).get("key") or "")
-        if not k:
-            continue
-        held[k] = {"agent": agent,
-                   "age_s": int(time.time() - float((h or {}).get("at") or 0))}
+        k, entry = _hold_entry(agent, h)
+        if k:
+            held[k] = entry
 
     ents = policy.entries()
     by_state: dict[str, int] = {}
     usable = 0
     in_use = []
     for e in ents:
-        st, fresh = _live_state(e)
+        st, _fresh = _live_state(e)
         by_state[st] = by_state.get(st, 0) + 1
         if st not in policy.DEAD_STATES:
             usable += 1
-        k = policy.key_of(str(e["model"]), e.get("provider") or "gateway")
+        k = policy.key_of(str(e["model"]), _provider_of(e))
         h = held.get(k)
         if h:
-            in_use.append({"model": str(e["model"]),
-                           "provider": e.get("provider") or "gateway",
-                           "agent": h["agent"], "held_s": h["age_s"],
-                           "stale": h["age_s"] > policy.STALE_AFTER})
+            in_use.append(_in_use_row(e, h))
 
     snap_h = probe_mod.load()
-    age = int(time.time() - float(snap_h.get("updated") or 0)) if snap_h.get("updated") else -1
+    updated = snap_h.get("updated")
+    age = int(time.time() - _f0(updated)) if updated else -1
     paid_n = sum(1 for e in ents if e.get("free") is False)
     return {
         "now": int(time.time()),
@@ -289,6 +335,27 @@ def status(window_s: float | None = None, *, refresh: bool = False) -> dict:
     }
 
 
+def _scan_provider(p, only, eg: str, known: set):
+    """扫单个供应商的候选模型。
+
+    返回 ``(live_count, candidates)``；``None`` 表示被 only 过滤、
+    不应在 per 里计数；``(0, [])`` 表示非出口供应商（记 0 后跳过）。
+    """
+    if only and p.name not in only:
+        return None
+    if eg and p.name != eg:
+        return 0, []
+    live = _live_models(p.name)
+    candidates: list[tuple[str, str]] = []
+    for m in live:
+        if not m or (m, p.name) in known:
+            continue
+        if any(m.lower().startswith(x) for x in _NOT_A_MODEL):
+            continue
+        candidates.append((m, p.name))
+    return len(live), candidates
+
+
 def discover(*, probe: bool = False, limit: int = 0, timeout: int = 20,
              workers: int = 6, only: list[str] | None = None) -> dict:
     """找出各家列了、但排序表里没有的模型。
@@ -305,7 +372,7 @@ def discover(*, probe: bool = False, limit: int = 0, timeout: int = 20,
     混着图片/搜索/工具端点和路由器伪模型，它们对 ping 也会正常回话，
     光看名字分不出来。宁可多花几十秒探一次，也不要往表里塞一堆非 chat 条目。
     """
-    known = {(str(e.get("model") or ""), str(e.get("provider") or "gateway"))
+    known = {(_text(e.get("model")), _provider_of(e))
              for e in policy.entries()}
     # 2026-11-02 起单一出口：只有出口的目录能收编新模型。其他来源的
     # `/v1/models` 现在也返回出口目录（Gateway.models 已统一），再循环一遍
@@ -314,19 +381,12 @@ def discover(*, probe: bool = False, limit: int = 0, timeout: int = 20,
     per: dict[str, int] = {}
     cand: list[tuple[str, str]] = []
     for p in _sources():
-        if only and p.name not in only:
+        scanned = _scan_provider(p, only, eg, known)
+        if scanned is None:
             continue
-        if eg and p.name != eg:
-            per[p.name] = 0
-            continue
-        live = _live_models(p.name)
-        per[p.name] = len(live)
-        for m in live:
-            if not m or (m, p.name) in known:
-                continue
-            if any(m.lower().startswith(x) for x in _NOT_A_MODEL):
-                continue
-            cand.append((m, p.name))
+        count, new_cand = scanned
+        per[p.name] = count
+        cand.extend(new_cand)
     cand.sort()
     if limit:
         cand = cand[:limit]

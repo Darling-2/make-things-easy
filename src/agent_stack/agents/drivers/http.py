@@ -119,6 +119,47 @@ class HttpDriver:
             meta={**meta, "protocol": PROTOCOL,
                   "endpoint": self.endpoint, "mode": self.mode})
 
+    def _shrink_for_token_limit(self, status: int, error: str,
+                                attempt: int, remaining: float,
+                                cur_tokens: int):
+        """命中可降档的 token 超限且确实缩小了预算时返回新 token 数。
+
+        条件不满足或缩不动（返回值未变小）都返回 None——调用方据此按失败回报，
+        不再空转重试。
+        """
+        if not (self.mode == "openai" and attempt < 2 and remaining > 3
+                and _TB.is_token_limit_error(f"HTTP {status}: {error}")):
+            return None
+        nxt = _TB.shrink(cur_tokens)
+        return nxt if nxt < cur_tokens else None
+
+    def _backoff_transient(self, status: int, attempt: int,
+                           deadline: float) -> bool:
+        """瞬态 HTTP 状态且仍有预算时指数退避；返回是否已 sleep 并应重试。"""
+        if not (self.mode == "openai" and attempt < 2
+                and status in TRANSIENT_STATUS
+                and deadline - time.time() > 3):
+            return False
+        time.sleep(min(1.5 * (attempt + 1),
+                       (deadline - time.time()) / 4))
+        return True
+
+    def _should_escalate(self, result: RunResult, attempt: int,
+                         deadline: float) -> bool:
+        """EMPTY/TRUNCATED 且仍有预算时允许升档重试。"""
+        return (attempt < 2 and deadline - time.time() > 3
+                and str(result.error or "").startswith(
+                    ("EMPTY:", "TRUNCATED:")))
+
+    def _http_error_result(self, started: float, status: int,
+                           error: str) -> RunResult:
+        """构造一次 HTTP 失败的统一 RunResult。"""
+        return RunResult(
+            rc=1, elapsed=round(time.time() - started, 1),
+            error=error,
+            meta={"protocol": PROTOCOL, "endpoint": self.endpoint,
+                  "http_status": status})
+
     # ── 主入口 ──────────────────────────────────────────────
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
@@ -145,29 +186,17 @@ class HttpDriver:
                 headers=auth_headers(self.headers, self.api_key_env),
                 timeout=max(1, int(left)))
             if data is None:
-                if self.mode == "openai" and _try < 2 \
-                        and deadline - time.time() > 3 \
-                        and _TB.is_token_limit_error(
-                            f"HTTP {status}: {error}"):
-                    nxt = _TB.shrink(cur_tokens)
-                    if nxt < cur_tokens:
-                        cur_tokens = nxt
-                        continue
-                if self.mode == "openai" and _try < 2 \
-                        and status in TRANSIENT_STATUS \
-                        and deadline - time.time() > 3:
-                    time.sleep(min(1.5 * (_try + 1),
-                                   (deadline - time.time()) / 4))
+                remaining = deadline - time.time()
+                nxt = self._shrink_for_token_limit(
+                    status, error, _try, remaining, cur_tokens)
+                if nxt is not None:
+                    cur_tokens = nxt
                     continue
-                return RunResult(
-                    rc=1, elapsed=round(time.time() - started, 1),
-                    error=error,
-                    meta={"protocol": PROTOCOL, "endpoint": self.endpoint,
-                          "http_status": status})
+                if self._backoff_transient(status, _try, deadline):
+                    continue
+                return self._http_error_result(started, status, error)
             result = self._parse(data, req.model or self.default_model)
-            if _try < 2 and deadline - time.time() > 3 \
-                    and str(result.error or "").startswith(
-                        ("EMPTY:", "TRUNCATED:")):
+            if self._should_escalate(result, _try, deadline):
                 cur_tokens = _TB.escalate(cur_tokens)
                 time.sleep(1.5)
                 continue

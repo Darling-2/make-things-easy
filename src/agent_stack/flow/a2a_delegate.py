@@ -166,43 +166,35 @@ def _str_list(raw, field_name: str, name: str) -> list[str]:
     return [v.strip() for v in raw]
 
 
-def _parse_one(raw, index: int) -> DelegateConfig:
+def _stripped(raw: dict, key: str) -> str:
+    """读取可选字符串字段：None/缺省按空串处理，去除首尾空白。"""
+    return str(raw.get(key) or "").strip()
+
+
+def _require_identity(raw, index: int) -> tuple[str, str]:
+    """校验 delegate 行是对象且 name/card_url 非空，返回两者。"""
     if not isinstance(raw, dict):
         raise A2ADelegateConfigError(f"delegates[{index}] 必须是对象")
-    name = str(raw.get("name") or "").strip()
-    card_url = str(raw.get("card_url") or "").strip()
+    name = _stripped(raw, "name")
+    card_url = _stripped(raw, "card_url")
     if not name:
         raise A2ADelegateConfigError(f"delegates[{index}] 缺 name")
     if not card_url:
         raise A2ADelegateConfigError(f"delegate {name!r} 缺 card_url")
-    cfg = DelegateConfig(
-        name=name, card_url=card_url,
-        skill=str(raw.get("skill") or "").strip(),
-        unit_ids=_str_list(raw.get("unit_ids"), "unit_ids", name),
-        goal_contains=_str_list(
-            raw.get("goal_contains"), "goal_contains", name),
-        spec_kinds=_str_list(raw.get("spec_kinds"), "spec_kinds", name),
-        on_failure=str(raw.get("on_failure")
-                       or "fallback_local").strip(),
-        token_env=str(raw.get("token_env") or "").strip(),
-        oauth_client_id_env=str(
-            raw.get("oauth_client_id_env") or "").strip(),
-        oauth_client_secret_env=str(
-            raw.get("oauth_client_secret_env") or "").strip(),
-        oauth_scope=str(raw.get("oauth_scope") or "").strip())
+    return name, card_url
+
+
+def _validate_stream(raw, name: str, cfg: "DelegateConfig") -> None:
+    """stream 必须是布尔值，校验通过后写回 cfg。"""
     stream_raw = raw.get("stream", False)
     if not isinstance(stream_raw, bool):
         raise A2ADelegateConfigError(
             f"delegate {name!r} stream 必须是布尔值：{stream_raw!r}")
     cfg.stream = stream_raw
-    if not (cfg.unit_ids or cfg.goal_contains or cfg.spec_kinds):
-        raise A2ADelegateConfigError(
-            f"delegate {name!r} 无匹配条件（unit_ids/goal_contains/"
-            "spec_kinds 至少一项），拒绝把所有 Unit 都派给远端")
-    if cfg.on_failure not in ON_FAILURE_POLICIES:
-        raise A2ADelegateConfigError(
-            f"delegate {name!r} on_failure={cfg.on_failure!r} 不认识"
-            f"（可选 {ON_FAILURE_POLICIES}）")
+
+
+def _parse_timing(raw, name: str, cfg: "DelegateConfig") -> None:
+    """解析并校验 timeout/poll 数值字段，再按上限钳制。"""
     try:
         cfg.timeout_s = float(raw.get("timeout_s") or A2A.DEFAULT_TIMEOUT)
         cfg.poll_attempts = int(raw.get("poll_attempts", 10))
@@ -219,6 +211,33 @@ def _parse_one(raw, index: int) -> DelegateConfig:
     cfg.total_timeout_s = min(cfg.total_timeout_s, MAX_TOTAL_TIMEOUT_S)
     cfg.poll_attempts = min(cfg.poll_attempts, 120)
     cfg.poll_interval_s = min(cfg.poll_interval_s, 60.0)
+
+
+def _parse_one(raw, index: int) -> DelegateConfig:
+    name, card_url = _require_identity(raw, index)
+    cfg = DelegateConfig(
+        name=name, card_url=card_url,
+        skill=_stripped(raw, "skill"),
+        unit_ids=_str_list(raw.get("unit_ids"), "unit_ids", name),
+        goal_contains=_str_list(
+            raw.get("goal_contains"), "goal_contains", name),
+        spec_kinds=_str_list(raw.get("spec_kinds"), "spec_kinds", name),
+        on_failure=str(raw.get("on_failure")
+                       or "fallback_local").strip(),
+        token_env=_stripped(raw, "token_env"),
+        oauth_client_id_env=_stripped(raw, "oauth_client_id_env"),
+        oauth_client_secret_env=_stripped(raw, "oauth_client_secret_env"),
+        oauth_scope=_stripped(raw, "oauth_scope"))
+    _validate_stream(raw, name, cfg)
+    if not (cfg.unit_ids or cfg.goal_contains or cfg.spec_kinds):
+        raise A2ADelegateConfigError(
+            f"delegate {name!r} 无匹配条件（unit_ids/goal_contains/"
+            "spec_kinds 至少一项），拒绝把所有 Unit 都派给远端")
+    if cfg.on_failure not in ON_FAILURE_POLICIES:
+        raise A2ADelegateConfigError(
+            f"delegate {name!r} on_failure={cfg.on_failure!r} 不认识"
+            f"（可选 {ON_FAILURE_POLICIES}）")
+    _parse_timing(raw, name, cfg)
     return cfg
 
 
@@ -372,6 +391,84 @@ def _total_budget_s(cfg: DelegateConfig) -> float:
     return min(derived, 1800.0)
 
 
+def _send_or_stream(card, cfg: DelegateConfig, prompt: str,
+                    task_token_env: str, oauth_kw: dict, stream: dict,
+                    call_timeout) -> "A2ATaskResult":
+    """优先流式发送（card 声明支持时），否则回退同步 send；更新流统计。"""
+    if cfg.stream and card.supports_streaming:
+        kinds: dict[str, int] = {}
+
+        def _count(event) -> None:
+            kinds[event.kind] = kinds.get(event.kind, 0) + 1
+
+        result = A2A.send_task_stream(
+            card, prompt, skill_id=cfg.skill, on_event=_count,
+            timeout=call_timeout(), token_env=task_token_env,
+            **oauth_kw)
+        stream.update(stream_used=True,
+                      stream_events=sum(kinds.values()),
+                      stream_event_kinds=kinds)
+        return result
+    if cfg.stream:
+        stream["stream_fallback"] = (
+            f"card {card.name!r} 未声明 "
+            "capabilities.streaming=true，回退同步 "
+            "message/send + 有界轮询")
+    return A2A.send_task(card, prompt,
+                         skill_id=cfg.skill,
+                         timeout=call_timeout(),
+                         token_env=task_token_env, **oauth_kw)
+
+
+def _poll_until_terminal(card, result, cfg: DelegateConfig,
+                         task_token_env: str, oauth_kw: dict, *,
+                         remaining, call_timeout, sleep) -> tuple:
+    """有界轮询直到终态/无 task_id/次数耗尽/总 deadline 到；返回 (result, polls)。"""
+    polls = 0
+    while result.state in _POLLABLE and result.task_id \
+            and polls < cfg.poll_attempts:
+        if remaining() <= 0:
+            break
+        # 指数退避（封顶 30s）：远端长任务不被高频轮询打爆，
+        # 睡眠也不越过总 deadline。
+        wait = min(cfg.poll_interval_s * (2 ** polls),
+                   _POLL_BACKOFF_CAP_S, max(0.0, remaining()))
+        if wait:
+            sleep(wait)
+        if remaining() <= 0:
+            break
+        result = A2A.get_task(card, result.task_id,
+                              timeout=call_timeout(),
+                              token_env=task_token_env, **oauth_kw)
+        polls += 1
+    return result, polls
+
+
+def _terminal_outcome(cfg: DelegateConfig, card, unit, result, *, polls: int,
+                      stream: dict, life) -> DelegationOutcome:
+    """按终态分类生成归一化结果：轮询耗尽/可恢复/确定终态/未知状态。"""
+    if result.state in _POLLABLE:
+        return DelegationOutcome(
+            ok=False, delegate=cfg.name, card_name=card.name,
+            skill=cfg.skill, task_id=result.task_id,
+            context_id=result.context_id, state=result.state,
+            error_kind="poll_exhausted", polls=polls, **stream,
+            why=(f"远端任务 {result.task_id or '(无 id)'} 轮询 "
+                 f"{polls} 次仍 {result.state or '(未知)'}，"
+                 "有界放弃（远端可能仍在跑，凭 task_id 人工查）"))
+    if result.state in _RECOVERABLE:
+        return _recoverable_outcome(
+            cfg, unit, result, polls=polls, stream=stream, life=life)
+    if result.state in _TERMINAL_BAD or result.state == _TERMINAL_OK:
+        return _outcome_from(cfg, result, polls=polls, stream=stream)
+    return DelegationOutcome(
+        ok=False, delegate=cfg.name, card_name=card.name,
+        skill=cfg.skill, task_id=result.task_id,
+        context_id=result.context_id, state=result.state,
+        error_kind="remote_state", polls=polls, **stream,
+        why=f"远端任务状态 {result.state!r} 不认识，不猜完成")
+
+
 def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
                    sleep=time.sleep, life=None,
                    clock=time.monotonic) -> DelegationOutcome:
@@ -409,67 +506,13 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
             "oauth_client_secret_env": cfg.oauth_client_secret_env,
             "oauth_scope": cfg.oauth_scope}
         prompt = build_prompt(unit, role=role)
-        if cfg.stream and card.supports_streaming:
-            kinds: dict[str, int] = {}
-
-            def _count(event) -> None:
-                kinds[event.kind] = kinds.get(event.kind, 0) + 1
-
-            result = A2A.send_task_stream(
-                card, prompt, skill_id=cfg.skill, on_event=_count,
-                timeout=call_timeout(), token_env=task_token_env,
-                **oauth_kw)
-            stream.update(stream_used=True,
-                          stream_events=sum(kinds.values()),
-                          stream_event_kinds=kinds)
-        else:
-            if cfg.stream:
-                stream["stream_fallback"] = (
-                    f"card {card.name!r} 未声明 "
-                    "capabilities.streaming=true，回退同步 "
-                    "message/send + 有界轮询")
-            result = A2A.send_task(card, prompt,
-                                   skill_id=cfg.skill,
-                                   timeout=call_timeout(),
-                                   token_env=task_token_env, **oauth_kw)
-        polls = 0
-        while result.state in _POLLABLE and result.task_id \
-                and polls < cfg.poll_attempts:
-            if remaining() <= 0:
-                break
-            # 指数退避（封顶 30s）：远端长任务不被高频轮询打爆，
-            # 睡眠也不越过总 deadline。
-            wait = min(cfg.poll_interval_s * (2 ** polls),
-                       _POLL_BACKOFF_CAP_S, max(0.0, remaining()))
-            if wait:
-                sleep(wait)
-            if remaining() <= 0:
-                break
-            result = A2A.get_task(card, result.task_id,
-                                  timeout=call_timeout(),
-                                  token_env=task_token_env, **oauth_kw)
-            polls += 1
-        if result.state in _POLLABLE:
-            return DelegationOutcome(
-                ok=False, delegate=cfg.name, card_name=card.name,
-                skill=cfg.skill, task_id=result.task_id,
-                context_id=result.context_id, state=result.state,
-                error_kind="poll_exhausted", polls=polls, **stream,
-                why=(f"远端任务 {result.task_id or '(无 id)'} 轮询 "
-                     f"{polls} 次仍 {result.state or '(未知)'}，"
-                     "有界放弃（远端可能仍在跑，凭 task_id 人工查）"))
-        if result.state in _RECOVERABLE:
-            return _recoverable_outcome(
-                cfg, unit, result, polls=polls, stream=stream,
-                life=life)
-        if result.state in _TERMINAL_BAD or result.state == _TERMINAL_OK:
-            return _outcome_from(cfg, result, polls=polls, stream=stream)
-        return DelegationOutcome(
-            ok=False, delegate=cfg.name, card_name=card.name,
-            skill=cfg.skill, task_id=result.task_id,
-            context_id=result.context_id, state=result.state,
-            error_kind="remote_state", polls=polls, **stream,
-            why=f"远端任务状态 {result.state!r} 不认识，不猜完成")
+        result = _send_or_stream(
+            card, cfg, prompt, task_token_env, oauth_kw, stream, call_timeout)
+        result, polls = _poll_until_terminal(
+            card, result, cfg, task_token_env, oauth_kw,
+            remaining=remaining, call_timeout=call_timeout, sleep=sleep)
+        return _terminal_outcome(
+            cfg, card, unit, result, polls=polls, stream=stream, life=life)
     except A2A.A2AClientError as exc:
         if cfg.stream and not stream["stream_used"]:
             # 流式中途失败：回调计数随异常丢失，client 带的

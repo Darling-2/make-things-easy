@@ -409,6 +409,29 @@ def _merge_extras(findings: list[Finding]) -> list:
     return extras
 
 
+def _scope_problem_lines(scopes: list[dict],
+                         findings: list[Finding]) -> list[str]:
+    """按 scope 标题拼装非空 problem 行，保留分片出处。"""
+    return [f"[{s['title']}] {f.problem}"
+            for s, f in zip(scopes, findings)
+            if f is not None and f.problem]
+
+
+def _scope_proposal_blocks(scopes: list[dict],
+                           findings: list[Finding]) -> list[str]:
+    """按 scope 标题拼装非空 proposal 块。"""
+    return [f"### {s['title']}\n{f.proposal}"
+            for s, f in zip(scopes, findings)
+            if f is not None and f.proposal]
+
+
+def _merge_source(good: list[Finding]) -> str:
+    """多分片标 multi，单分片沿用其 source（缺省 repo）。"""
+    if len(good) > 1:
+        return "multi"
+    return good[0].source or "repo"
+
+
 def _merge_findings(findings: list[Finding], scopes: list[dict], *,
                     seed: str = "") -> Finding | None:
     """把多个分片合并成一份可审查的 Finding（不丢出处、不选边）。"""
@@ -416,10 +439,8 @@ def _merge_findings(findings: list[Finding], scopes: list[dict], *,
     if not good:
         return None
     by_model = _uniq([f.producer_model for f in good], cap=12)
-    problems = [f"[{s['title']}] {f.problem}" for s, f in zip(scopes, findings)
-                if f is not None and f.problem]
-    proposals = [f"### {s['title']}\n{f.proposal}" for s, f in zip(scopes, findings)
-                 if f is not None and f.proposal]
+    problems = _scope_problem_lines(scopes, findings)
+    proposals = _scope_proposal_blocks(scopes, findings)
     benefits = _uniq([f.expected_benefit for f in good], cap=12)
     risks = _uniq([r for f in good for r in f.risks], cap=80)
     alts = _uniq([a for f in good for a in f.alternatives], cap=60)
@@ -428,8 +449,7 @@ def _merge_findings(findings: list[Finding], scopes: list[dict], *,
     extras = _merge_extras(good)
     return Finding(
         id=f"f-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}",
-        source=("multi" if len(good) > 1
-                else (good[0].source or "repo")),
+        source=_merge_source(good),
         problem=("\n\n".join(problems) or str(seed))[:3000],
         evidence=evidence,
         proposal=("\n\n".join(proposals))[:4000],

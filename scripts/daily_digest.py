@@ -201,63 +201,79 @@ _INTERESTING = ("running", "planning", "dispatched", "assembling", "merging",
                 "received", "discovering")
 
 
-def render(d: dict) -> str:
-    """dict → 摘要文本。纯函数，测试只打这里。"""
-    L: list[str] = [f"agent-stack 日报 {d.get('at', '')}"]
-
-    # 服务
+def _service_line(d: dict) -> str:
+    """服务段：读不到 / 不在岗 / 在岗计数三态。"""
     if d.get("down") is None:
-        L.append(f"· 服务：读不到{d.get('_svc_why', '')}")
-    elif d["down"]:
-        L.append(f"· 服务：⚠ 不在岗 {', '.join(d['down'])}")
-    else:
-        L.append(f"· 服务：{d.get('up_n', 0)}/{d.get('total_n', 0)} 在岗"
-                 if d.get("total_n", 0) > 0 else "· 服务：在岗")
+        return f"· 服务：读不到{d.get('_svc_why', '')}"
+    if d["down"]:
+        return f"· 服务：⚠ 不在岗 {', '.join(d['down'])}"
+    if d.get("total_n", 0) > 0:
+        return f"· 服务：{d.get('up_n', 0)}/{d.get('total_n', 0)} 在岗"
+    return "· 服务：在岗"
 
-    # 任务：只报有活儿的相位 + 待人工
+
+def _topic_lines(d: dict) -> list[str]:
+    """任务相位段、待人工行，以及存在 outbox 数据时的审查箱两行。"""
+    lines: list[str] = []
     ph = d.get("phases")
     if ph is None:
-        L.append(f"· 任务：读不到{d.get('_topic_why', '')}")
+        lines.append(f"· 任务：读不到{d.get('_topic_why', '')}")
     else:
         hot = {p: n for p, n in sorted(ph.items()) if p in _INTERESTING}
         closed = ph.get("closed", 0)
         frag = " ｜ ".join(f"{p.lower()} {n}" for p, n in hot.items())
-        L.append("· 任务：" + (frag or "无在跑") +
-                 (f" ｜ 累计交付 {closed}" if closed else ""))
+        lines.append("· 任务：" + (frag or "无在跑") +
+                     (f" ｜ 累计交付 {closed}" if closed else ""))
     nh = d.get("needs_human")
-    L.append("· 待人工：读不到" + d.get("_nh_why", "")
-             if nh is None else f"· 待人工：{nh}")
-
+    lines.append("· 待人工：读不到" + d.get("_nh_why", "")
+                 if nh is None else f"· 待人工：{nh}")
     if "outbox_pending" in d:
-        L.append(f"· 审查箱：outbox 待批 {d['outbox_pending']}；隔离未交付 {d['quarantined']}")
-        L.append("  审查入口：agent-stack flow outbox / flow topics --phase quarantined")
+        lines.append(
+            f"· 审查箱：outbox 待批 {d['outbox_pending']}；"
+            f"隔离未交付 {d['quarantined']}")
+        lines.append("  审查入口：agent-stack flow outbox / "
+                     "flow topics --phase quarantined")
+    return lines
 
-    # 设备
+
+def _device_line(d: dict) -> str:
+    """设备段：读不到时给原因，否则拼内存/磁盘/load 的非空项。"""
     if d.get("_dev_why"):
-        L.append(f"· 设备：读不到{d['_dev_why']}")
-    else:
-        mem = d.get("mem_avail_gb")
-        dsk = d.get("disk_free_gb")
-        ld = d.get("load1")
-        frag = " ｜ ".join(x for x in [
-            f"内存可用 {mem:.1f}G" if mem is not None else "",
-            f"磁盘剩 {dsk:.0f}G" if dsk is not None else "",
-            f"load {ld}" if ld else "",
-        ] if x)
-        L.append("· 设备：" + (frag or "—"))
+        return f"· 设备：读不到{d['_dev_why']}"
+    mem = d.get("mem_avail_gb")
+    dsk = d.get("disk_free_gb")
+    ld = d.get("load1")
+    frag = " ｜ ".join(x for x in [
+        f"内存可用 {mem:.1f}G" if mem is not None else "",
+        f"磁盘剩 {dsk:.0f}G" if dsk is not None else "",
+        f"load {ld}" if ld else "",
+    ] if x)
+    return "· 设备：" + (frag or "—")
 
-    # 备份（本地 + 异地）——备份断了必须每天戳脸，直到有人修
+
+def _backup_lines(d: dict) -> list[str]:
+    """备份段（读不到/一份没有/本地年龄）与异地备份行。"""
+    lines: list[str] = []
     bk = d.get("backup")
     if bk is None:
-        L.append(f"· 备份：读不到{d.get('_bk_why', '')}")
+        lines.append(f"· 备份：读不到{d.get('_bk_why', '')}")
     elif bk.get("name") is None:
-        L.append("· 备份：⚠ 一份都没有（agent-stack backup）")
+        lines.append("· 备份：⚠ 一份都没有（agent-stack backup）")
     else:
         mark = "⚠" if bk.get("age_h", 0) > 30 else "✓"
-        L.append(f"· 备份：{mark} 本地 {bk['age_h']}h 前（{bk['name']}）")
+        lines.append(f"· 备份：{mark} 本地 {bk['age_h']}h 前（{bk['name']}）")
     if d.get("offsite"):
-        L.append(f"· 异地：{d['offsite']}")
+        lines.append(f"· 异地：{d['offsite']}")
+    return lines
 
+
+def render(d: dict) -> str:
+    """dict → 摘要文本。纯函数，测试只打这里。"""
+    L: list[str] = [f"agent-stack 日报 {d.get('at', '')}"]
+    L.append(_service_line(d))
+    L.extend(_topic_lines(d))
+    L.append(_device_line(d))
+    L.extend(_backup_lines(d))
     dash_url = os.environ.get("AGENT_STACK_DASHBOARD_URL",
                               "http://127.0.0.1:9200/console")
     L.append(f"· 控制台：{dash_url}")

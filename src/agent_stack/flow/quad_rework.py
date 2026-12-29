@@ -702,12 +702,16 @@ def _archive(qs: QuadStore, journal: dict) -> None:
         QI._archive_unit(qs.topics, qs.topic, uid, request)
 
 
-def _invalidate_tasks(qs: QuadStore, uid: str, journal: dict) -> None:
-    """只让 executor task 失去 completed 跳过标记；C1/C2 材料保留。"""
-    node = qs.root / uid
+def _task_id_sets(journal: dict, uid: str):
+    """取出该 Unit 的 executor/explorer task id 集合（缺省为空）。"""
     ids = (journal.get("task_ids") or {}).get(uid) or {}
     executor_ids = {str(x) for x in (ids.get("executor") or [])}
     explorer_ids = {str(x) for x in (ids.get("explorer") or [])}
+    return executor_ids, explorer_ids
+
+
+def _load_task_runs(node: Path):
+    """读取 task_runs.json；损坏/结构非法时回退空 tasks（不能当成全部完成）。"""
     state_path = node / "task_runs.json"
     try:
         state = json.loads(state_path.read_text(encoding="utf-8")) \
@@ -717,27 +721,55 @@ def _invalidate_tasks(qs: QuadStore, uid: str, journal: dict) -> None:
         state = {"tasks": {}}
     if not isinstance(state, dict) or not isinstance(state.get("tasks"), dict):
         state = {"tasks": {}}
+    return state, state_path
+
+
+def _invalidate_task_rows(state: dict, executor_ids: set, explorer_ids: set,
+                          request_id: str) -> None:
+    """把 executor task 标为 needs_rework；纯 explorer task（非 executor）保留。"""
     for tid, row in list(state["tasks"].items()):
         preserve_explorer = tid in explorer_ids and tid not in executor_ids
         if isinstance(row, dict) and not preserve_explorer:
             row.update({"status": "needs_rework", "review_gate": "F1-targeted",
-                        "invalidated_by": journal["request_id"]})
-    qs._atomic(state_path, state)
+                        "invalidated_by": request_id})
 
-    feedback_dir = node / "task_feedback"
-    feedback_dir.mkdir(parents=True, exist_ok=True)
+
+def _rework_feedback_text(journal: dict, uid: str) -> str:
+    """汇总终审原因；目标 Unit 且带缺陷时追加 where/what/fix 清单。"""
     defects = journal.get("defects") or []
     text = journal["reason"] or "根终审要求重新执行"
     if uid == journal["target_unit"] and defects:
         text += "\n" + "\n".join(
             f"- {d.get('where', '')}: {d.get('what', '')} 修复：{d.get('fix', '')}"
             for d in defects if isinstance(d, dict))
+    return text
+
+
+def _write_executor_feedback(qs: QuadStore, node: Path, executor_ids: set,
+                            journal: dict, text: str) -> None:
+    """为每个 executor task 落 targeted_rework 反馈文件。"""
+    feedback_dir = node / "task_feedback"
+    feedback_dir.mkdir(parents=True, exist_ok=True)
+    defects = journal.get("defects") or []
     for tid in sorted(executor_ids):
         qs._atomic(feedback_dir / f"executor-{tid}.json", {
             "kind": "targeted_rework", "gate": "F1", "task_id": tid,
-            "request_id": journal["request_id"], "target_unit": journal["target_unit"],
+            "request_id": journal["request_id"],
+            "target_unit": journal["target_unit"],
             "defects": defects, "feedback": text,
         })
+
+
+def _invalidate_tasks(qs: QuadStore, uid: str, journal: dict) -> None:
+    """只让 executor task 失去 completed 跳过标记；C1/C2 材料保留。"""
+    node = qs.root / uid
+    executor_ids, explorer_ids = _task_id_sets(journal, uid)
+    state, state_path = _load_task_runs(node)
+    _invalidate_task_rows(
+        state, executor_ids, explorer_ids, str(journal["request_id"]))
+    qs._atomic(state_path, state)
+    text = _rework_feedback_text(journal, uid)
+    _write_executor_feedback(qs, node, executor_ids, journal, text)
 
 
 def _cleanup(qs: QuadStore, journal: dict) -> None:
@@ -837,99 +869,135 @@ def _apply_locked(qs: QuadStore, journal: dict, *, acting_attempt: str) -> dict:
     return recs
 
 
+def _replay_existing_journal(qs: QuadStore, path: Path, journal: dict,
+                             request_id: str) -> dict:
+    """重放已存在的同 request_id 日志：abandoned 留审计副本，指纹不符拒绝，
+    一致则以旧日志为准。"""
+    if not path.exists():
+        return journal
+    saved = qs._read(path)
+    if saved.get("status") == "abandoned":
+        # 旧计划在 CAS 前已失效：保留审计副本，允许同一 F1 回合
+        # 用最新 rev/epoch 重建计划，而不是永久阻塞 step。
+        archive = path.with_name(
+            path.name + f".abandoned-{__import__('uuid').uuid4().hex[:8]}")
+        qs._atomic(archive, saved)
+        return journal
+    if saved.get("fingerprint") != journal.get("fingerprint"):
+        raise TargetedReworkConflict("request_id 已用于不同定向返工")
+    return saved
+
+
+def _has_partial_commit(qs: QuadStore, journal: dict, request_id: str) -> bool:
+    """是否已有任意受影响 Unit 进入新 epoch（或日志已 committed）。"""
+    any_committed = any(
+        str((qs.load(uid).context_handoff or {})
+            .get("last_targeted_rework") or "") == request_id
+        for uid in journal["affected_unit_ids"])
+    return bool(any_committed or journal.get("status") == "committed")
+
+
+def _handle_apply_conflict(qs: QuadStore, path: Path, journal: dict,
+                           exc: TargetedReworkConflict,
+                           request_id: str) -> dict:
+    """CAS 冲突处置：部分提交则保留状态并拒绝放弃；零提交则标 abandoned 返回。"""
+    if _has_partial_commit(qs, journal, request_id):
+        # 部分 Unit 已进入新 epoch，绝不能把 journal 标成
+        # abandoned：剩余 COMPLETED Unit 会被调度器永久跳过，
+        # 旧 manifest 也可能继续进入 F1。保留 prepared/committed
+        # 状态，交给 step 显式失败升级或人工核对后恢复。
+        journal["last_conflict"] = str(exc)[:300]
+        journal["partial_commit"] = True
+        qs._atomic(path, journal)
+        qs.append_event(journal["root_id"], {
+            "event": "unit.rework.commit_conflict",
+            "request_id": request_id,
+            "target_unit": journal.get("target_unit", ""),
+            "partial_commit": True, "why": str(exc)[:300]})
+        raise TargetedReworkConflict(
+            f"定向返工已有部分提交，拒绝放弃剩余闭包：{exc}",
+            partial_commit=True) from exc
+    # 没有任何 Unit 提交：计划在 CAS 前已失效，可保留审计副本并
+    # abandoned；F1 下一拍按最新 rev/epoch 重建，不阻塞 step。
+    journal["status"] = "abandoned"
+    journal["abandon_reason"] = str(exc)[:300]
+    journal["partial_commit"] = False
+    qs._atomic(path, journal)
+    qs.append_event(journal["root_id"], {
+        "event": "unit.rework.abandoned", "request_id": request_id,
+        "target_unit": journal.get("target_unit", ""),
+        "partial_commit": False, "why": str(exc)[:300]})
+    return {"ok": False, "abandoned": True, "request_id": request_id,
+            "partial_commit": False, "error": str(exc)}
+
+
+def _emit_targeted_events(qs: QuadStore, journal: dict,
+                          request_id: str) -> None:
+    """为尚未记录 targeted 事件的受影响 Unit 补发重开事件。"""
+    for uid in journal["affected_unit_ids"]:
+        if _has_event(qs, uid, request_id):
+            continue
+        qs.append_event(uid, {
+            "event": "unit.rework.targeted", "gate": "F1",
+            "request_id": request_id,
+            "target_unit": journal["target_unit"],
+            "affected_unit_ids": journal["affected_unit_ids"],
+            "resume_phase": journal["phases"][uid],
+            "epoch": int(journal["expected_epochs"][uid]) + 1,
+            "reason": journal["reason"][:300],
+            "evidence": journal["evidence"], "who": "quad-f1",
+        })
+
+
+def _record_reject_edge_if_any(qs: QuadStore, journal: dict,
+                              request_id: str) -> None:
+    """若本次返工来自 reject_edge，补记拒绝历史与 applied ticket 审计副本。"""
+    edge = journal.get("reject_edge")
+    if not (isinstance(edge, dict) and edge.get("parent_id")
+            and edge.get("child_id")):
+        return
+    _record_reject_history(
+        qs, str(edge["parent_id"]), str(edge["child_id"]),
+        str(edge.get("ticket_id") or request_id),
+        str(edge.get("error_fingerprint") or ""),
+        request_id=request_id)
+    try:
+        ticket = dict(journal.get("ticket") or {})
+        ticket.update({"status": "applied", "request_id": request_id,
+                       "parent_id": edge.get("parent_id"),
+                       "child_id": edge.get("child_id"),
+                       "error_fingerprint": edge.get("error_fingerprint"),
+                       "applied_at": now()})
+        qs._atomic(_ticket_path(qs, str(edge["parent_id"]), request_id),
+                   {"version": 1, "request_id": request_id,
+                    "parent_id": edge.get("parent_id"),
+                    "child_id": edge.get("child_id"),
+                    "status": "applied", "ticket": ticket,
+                    "created_at": journal.get("created_at") or now()})
+    except Exception:  # noqa: BLE001  # noqa: swallow（ticket 审计副本写失败不影响已提交的重开）
+        pass
+
+
 def apply(qs: QuadStore, journal: dict, *, acting_attempt: str = "") -> dict:
     """归档、CAS、清理并记事件；同 request_id 重放可恢复。"""
     request_id = journal["request_id"]
     finalize_fingerprint(journal)
     path = _journal_path(qs, request_id)
     with qs.escalation_control_locked():
-        if path.exists():
-            saved = qs._read(path)
-            if saved.get("status") == "abandoned":
-                # 旧计划在 CAS 前已失效：保留审计副本，允许同一 F1 回合
-                # 用最新 rev/epoch 重建计划，而不是永久阻塞 step。
-                archive = path.with_name(
-                    path.name + f".abandoned-{__import__('uuid').uuid4().hex[:8]}")
-                qs._atomic(archive, saved)
-            elif saved.get("fingerprint") != journal.get("fingerprint"):
-                raise TargetedReworkConflict("request_id 已用于不同定向返工")
-            else:
-                journal = saved
+        journal = _replay_existing_journal(qs, path, journal, request_id)
         _write_journal(qs, journal)
         _archive(qs, journal)
         with qs._locked():
             try:
                 _apply_locked(qs, journal, acting_attempt=acting_attempt)
             except TargetedReworkConflict as exc:
-                any_committed = any(
-                    str((qs.load(uid).context_handoff or {})
-                        .get("last_targeted_rework") or "") == request_id
-                    for uid in journal["affected_unit_ids"])
-                if any_committed or journal.get("status") == "committed":
-                    # 部分 Unit 已进入新 epoch，绝不能把 journal 标成
-                    # abandoned：剩余 COMPLETED Unit 会被调度器永久跳过，
-                    # 旧 manifest 也可能继续进入 F1。保留 prepared/committed
-                    # 状态，交给 step 显式失败升级或人工核对后恢复。
-                    journal["last_conflict"] = str(exc)[:300]
-                    journal["partial_commit"] = True
-                    qs._atomic(path, journal)
-                    qs.append_event(journal["root_id"], {
-                        "event": "unit.rework.commit_conflict",
-                        "request_id": request_id,
-                        "target_unit": journal.get("target_unit", ""),
-                        "partial_commit": True, "why": str(exc)[:300]})
-                    raise TargetedReworkConflict(
-                        f"定向返工已有部分提交，拒绝放弃剩余闭包：{exc}",
-                        partial_commit=True) from exc
-                # 没有任何 Unit 提交：计划在 CAS 前已失效，可保留审计副本并
-                # abandoned；F1 下一拍按最新 rev/epoch 重建，不阻塞 step。
-                journal["status"] = "abandoned"
-                journal["abandon_reason"] = str(exc)[:300]
-                journal["partial_commit"] = False
-                qs._atomic(path, journal)
-                qs.append_event(journal["root_id"], {
-                    "event": "unit.rework.abandoned", "request_id": request_id,
-                    "target_unit": journal.get("target_unit", ""),
-                    "partial_commit": False, "why": str(exc)[:300]})
-                return {"ok": False, "abandoned": True, "request_id": request_id,
-                        "partial_commit": False, "error": str(exc)}
+                return _handle_apply_conflict(
+                    qs, path, journal, exc, request_id)
             journal["status"] = "committed"
             _write_journal(qs, journal)
         _cleanup(qs, journal)
-        for uid in journal["affected_unit_ids"]:
-            if not _has_event(qs, uid, request_id):
-                qs.append_event(uid, {
-                    "event": "unit.rework.targeted", "gate": "F1",
-                    "request_id": request_id,
-                    "target_unit": journal["target_unit"],
-                    "affected_unit_ids": journal["affected_unit_ids"],
-                    "resume_phase": journal["phases"][uid],
-                    "epoch": int(journal["expected_epochs"][uid]) + 1,
-                    "reason": journal["reason"][:300],
-                    "evidence": journal["evidence"], "who": "quad-f1",
-                })
-        edge = journal.get("reject_edge")
-        if isinstance(edge, dict) and edge.get("parent_id") and edge.get("child_id"):
-            _record_reject_history(
-                qs, str(edge["parent_id"]), str(edge["child_id"]),
-                str(edge.get("ticket_id") or request_id),
-                str(edge.get("error_fingerprint") or ""),
-                request_id=request_id)
-            try:
-                ticket = dict(journal.get("ticket") or {})
-                ticket.update({"status": "applied", "request_id": request_id,
-                               "parent_id": edge.get("parent_id"),
-                               "child_id": edge.get("child_id"),
-                               "error_fingerprint": edge.get("error_fingerprint"),
-                               "applied_at": now()})
-                qs._atomic(_ticket_path(qs, str(edge["parent_id"]), request_id),
-                           {"version": 1, "request_id": request_id,
-                            "parent_id": edge.get("parent_id"),
-                            "child_id": edge.get("child_id"),
-                            "status": "applied", "ticket": ticket,
-                            "created_at": journal.get("created_at") or now()})
-            except Exception:  # noqa: BLE001  # noqa: swallow（ticket 审计副本写失败不影响已提交的重开）
-                pass
+        _emit_targeted_events(qs, journal, request_id)
+        _record_reject_edge_if_any(qs, journal, request_id)
         journal["status"] = "done"
         journal["completed_at"] = now()
         _write_journal(qs, journal)

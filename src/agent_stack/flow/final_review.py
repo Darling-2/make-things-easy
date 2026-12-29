@@ -217,6 +217,29 @@ def build_material(*, topic: str, goal: str, workspace: Path,
     return "\n\n".join(parts)
 
 
+def _producer_models(producer_model: str,
+                     producer_models: list[str] | None) -> tuple[str, list[str]]:
+    """汇总去重后的生产者模型列表，并选出代表模型（显式指定优先）。"""
+    models = sorted({m for m in (list(producer_models or [])
+                                 + [producer_model]) if m})
+    rep = producer_model or (models[0] if models else "")
+    return rep, models
+
+
+def _excluded_families(models: list[str], exclude_auditor: str,
+                       log) -> list[str]:
+    """生产者家族 + 上一轮答不出裁决的坏裁判家族（换会话连带排除整个家族）。"""
+    from agent_stack.ops import checker as GATE
+    fams = sorted({f for f in (GATE.model_family(m) for m in models) if f})
+    # 上一位答不出裁决的裁判：换会话只解决"照着抄"，要连带解决"还是他答"。
+    bad_fam = GATE.model_family(exclude_auditor) if exclude_auditor else ""
+    if bad_fam and bad_fam not in fams:
+        fams = sorted([*fams, bad_fam])
+        log(f"  · 终审换裁判：{exclude_auditor}（家族={bad_fam}）上一轮答的"
+            f"不是裁决，本轮整个家族不再被选中")
+    return fams
+
+
 def _final_auditor(*, producer_model: str, producer_models: list[str] | None,
                    exclude_auditor: str, log) -> tuple[str, list[str], dict | None, int]:
     """选 final 档终审裁判并排除生产者/坏裁判家族。
@@ -224,29 +247,22 @@ def _final_auditor(*, producer_model: str, producer_models: list[str] | None,
     返回 (代表生产者, 排除家族列表, 选中的 pick 或 None, rank 下限)。
     """
     from agent_stack.ops import checker as GATE
-    _models = sorted({m for m in (list(producer_models or [])
-                                  + [producer_model]) if m})
-    _rep = producer_model or (_models[0] if _models else "")
-    _fams = sorted({f for f in (GATE.model_family(m) for m in _models) if f})
-    # 上一位答不出裁决的裁判：换会话只解决"照着抄"，要连带解决"还是他答"。
-    _bad_fam = GATE.model_family(exclude_auditor) if exclude_auditor else ""
-    if _bad_fam and _bad_fam not in _fams:
-        _fams = sorted([*_fams, _bad_fam])
-        log(f"  · 终审换裁判：{exclude_auditor}（家族={_bad_fam}）上一轮答的"
-            f"不是裁决，本轮整个家族不再被选中")
-    pick = GATE.choose_auditor(_rep, gate=ReviewGate.FINAL.value,
-                               exclude_family_extra=",".join(sorted(_fams)),
+    rep, models = _producer_models(producer_model, producer_models)
+    fams = _excluded_families(models, exclude_auditor, log)
+    pick = GATE.choose_auditor(rep, gate=ReviewGate.FINAL.value,
+                               exclude_family_extra=",".join(sorted(fams)),
                                require_independent=True)
     floor = GATE.GATE_POLICY[ReviewGate.FINAL.value]["min"]
-    if not _rep or not pick["model"] or pick["family"] in _fams or pick["score"] < floor:
+    if not rep or not pick["model"] or pick["family"] in fams \
+            or pick["score"] < floor:
         log("  终审拒绝：生产者未知或没有独立高 rank 候选")
-        return _rep, _fams, None, floor
+        return rep, fams, None, floor
     if pick["degraded"]:
         log(f"  ! 终审裁判降级：{pick['why']}")
     log(f"  · 终审裁判={pick['model'] or '（无候选）'}"
         f"（家族={pick['family'] or '?'} rank={pick['score']:.0f}，"
-        f"生产者={_rep or '未知'}）")
-    return _rep, _fams, pick, floor
+        f"生产者={rep or '未知'}）")
+    return rep, fams, pick, floor
 
 
 def _inspect_final(checker, task, *, store, log, model: str,
@@ -486,6 +502,74 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
     return FinalResult(passed=False, verdict=v, raw=raw,
                        note=f"终审未通过（{v.verdict}）")
 
+def _f1_panel_n() -> int:
+    """面板成员数：环境变量坏值回 3，钳制在 1..7。"""
+    import os
+    try:
+        n = int(os.environ.get("AGENT_STACK_CHECKER_PANEL_N", "") or 3)
+    except ValueError:  # noqa: swallow（坏值回默认 3，开关面不崩终审）
+        n = 3
+    return max(1, min(7, n))
+
+
+def _f1_panel_member(*, i: int, checker, task, store, log, rep: str,
+                     fams: list[str], used: set, floor: int, raw: str):
+    """跑 F1 面板的第 i 位（i 从 1 起）成员。
+
+    返回 ``(early, vote, calls_added)``：
+    - 候选不足/执行异常/停止/浅评审/身份不合格时 ``early`` 是直接收口的
+      FinalResult，``vote=None``；
+    - 成功时 ``early=None``、``vote`` 是可入面板的 PanelVote，并把该家族
+      加入 ``used``；inspect 成功（含随后提前返回）时 calls_added=1。
+    """
+    from agent_stack.flow import checker_panel as PANEL
+    from agent_stack.ops import checker as GATE
+    excl = sorted(set(fams) | used)
+    pick = GATE.choose_auditor(
+        rep, gate=ReviewGate.FINAL.value,
+        exclude_family_extra=",".join(excl), require_independent=True)
+    if not pick["model"] or pick["family"] in excl \
+            or pick["score"] < floor:
+        log("  ! F1 面板：独立高 rank 家族不足，拒绝放行（不降级）")
+        return FinalResult(
+            passed=False,
+            verdict=Verdict(verdict="error", infra=True,
+                            reasons=["F1 面板缺独立家族终审员"]),
+            raw=raw, note="F1 面板候选不足，未放行",
+            unparseable=True), None, 0
+    try:
+        vi, raw_i = checker.inspect(
+            task, store=store, log=log, model=pick["model"],
+            producer_model=rep,
+            fresh_reason=f"F1 面板第 {i + 1} 位终审员")
+    except Exception as exc:  # noqa: BLE001
+        return FinalResult(
+            passed=False, raw="",
+            verdict=Verdict(verdict=VerdictKind.ERROR.value,
+                            infra=True,
+                            reasons=[f"F1 面板成员 {type(exc).__name__}: {exc}"]),
+            note="F1 面板成员未跑成（上游不可用）", unparseable=True), None, 0
+    if SHUTDOWN.requested():
+        return FinalResult(passed=False, verdict=vi, raw=raw_i,
+                           stopped=True, note="停止中：F1 面板未作结论"), None, 1
+    if getattr(vi, "shallow", False):
+        return FinalResult(passed=False, verdict=vi, raw=raw_i,
+                           shallow=True, note="F1 面板成员不达深度下限"), None, 1
+    fam = GATE.model_family(vi.auditor_model)
+    if vi.infra or not fam or fam in fams or fam in used \
+            or GATE.model_score(vi.auditor_model) < floor:
+        return FinalResult(
+            passed=False,
+            verdict=Verdict(verdict="error", infra=True,
+                            reasons=["F1 面板成员身份不合格或未跑成"]),
+            raw=raw_i, note="F1 面板成员校验失败，未放行",
+            unparseable=True), None, 1
+    used.add(fam)
+    vote = PANEL.PanelVote(
+        checker_id=vi.auditor_model or f"panel-{i}", verdict=vi)
+    return None, vote, 1
+
+
 def _f1_panel(*, checker, task, store, log, first, raw, mode, rep,
               fams, floor) -> FinalResult:
     """F1 面板聚合：第一位已判，再派 N-1 位不同家族终审员。
@@ -495,65 +579,22 @@ def _f1_panel(*, checker, task, store, log, first, raw, mode, rep,
     信封记账在 quad_runner._dispatch_checker。成员候选不足/
     infra/身份不合格一律 fail-closed（不降级单裁判放行）。
     """
-    import os
-
     from agent_stack.flow import checker_panel as PANEL
     from agent_stack.ops import checker as GATE
 
-    try:
-        n = int(os.environ.get("AGENT_STACK_CHECKER_PANEL_N", "") or 3)
-    except ValueError:  # noqa: swallow（坏值回默认 3，开关面不崩终审）
-        n = 3
-    n = max(1, min(7, n))
+    n = _f1_panel_n()
     votes = [PANEL.PanelVote(
         checker_id=first.auditor_model or "panel-0", verdict=first)]
     used = {GATE.model_family(first.auditor_model)} - {""}
     calls = 1
     for i in range(1, n):
-        excl = sorted(set(fams) | used)
-        pick = GATE.choose_auditor(
-            rep, gate=ReviewGate.FINAL.value,
-            exclude_family_extra=",".join(excl), require_independent=True)
-        if not pick["model"] or pick["family"] in excl \
-                or pick["score"] < floor:
-            log("  ! F1 面板：独立高 rank 家族不足，拒绝放行（不降级）")
-            return FinalResult(
-                passed=False,
-                verdict=Verdict(verdict="error", infra=True,
-                                reasons=["F1 面板缺独立家族终审员"]),
-                raw=raw, note="F1 面板候选不足，未放行",
-                unparseable=True)
-        try:
-            vi, _raw_i = checker.inspect(
-                task, store=store, log=log, model=pick["model"],
-                producer_model=rep,
-                fresh_reason=f"F1 面板第 {i + 1} 位终审员")
-        except Exception as exc:  # noqa: BLE001
-            return FinalResult(
-                passed=False, raw="",
-                verdict=Verdict(verdict=VerdictKind.ERROR.value,
-                                infra=True,
-                                reasons=[f"F1 面板成员 {type(exc).__name__}: {exc}"]),
-                note="F1 面板成员未跑成（上游不可用）", unparseable=True)
-        calls += 1
-        if SHUTDOWN.requested():
-            return FinalResult(passed=False, verdict=vi, raw=_raw_i,
-                               stopped=True, note="停止中：F1 面板未作结论")
-        if getattr(vi, "shallow", False):
-            return FinalResult(passed=False, verdict=vi, raw=_raw_i,
-                               shallow=True, note="F1 面板成员不达深度下限")
-        fam = GATE.model_family(vi.auditor_model)
-        if vi.infra or not fam or fam in fams or fam in used \
-                or GATE.model_score(vi.auditor_model) < floor:
-            return FinalResult(
-                passed=False,
-                verdict=Verdict(verdict="error", infra=True,
-                                reasons=["F1 面板成员身份不合格或未跑成"]),
-                raw=_raw_i, note="F1 面板成员校验失败，未放行",
-                unparseable=True)
-        used.add(fam)
-        votes.append(PANEL.PanelVote(
-            checker_id=vi.auditor_model or f"panel-{i}", verdict=vi))
+        early, vote, added = _f1_panel_member(
+            i=i, checker=checker, task=task, store=store, log=log,
+            rep=rep, fams=fams, used=used, floor=floor, raw=raw)
+        calls += added
+        if early is not None:
+            return early
+        votes.append(vote)
     panel = (PANEL.majority_vote(votes) if mode == "majority"
              else PANEL.mixture_aggregate(votes))
     panel.meta.update({"mode": mode, "requested_n": n, "calls": calls,

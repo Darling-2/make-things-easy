@@ -171,35 +171,46 @@ def _is_success(row: dict) -> bool:
             or row.get("verdict") in ("pass", "accept"))
 
 
+def _shape_group(row: dict) -> str | None:
+    """把一行归入 solo/split；非 dict、对账汇总行、未知形状返回 None。"""
+    if not isinstance(row, dict) \
+            or row.get("record_kind") == "reconciliation":
+        return None  # 对账汇总行计入会与 attempt 行双计
+    shape = str(row.get("shape") or "")
+    if shape in ("solo", "scout_solo"):
+        return "solo"
+    if shape in _SPLIT_SHAPES:
+        return "split"
+    return None
+
+
+def _shape_group_stats(items: list[dict]) -> dict:
+    """单形状组的成功率/成本统计；无成本或无成功时对应指标记 None。"""
+    n = len(items)
+    ok = sum(1 for r in items if _is_success(r))
+    per_row = [float(r.get("tokens_in") or 0)
+               + float(r.get("tokens_out") or 0) for r in items]
+    known = [t for t in per_row if t > 0]
+    tokens = int(sum(per_row))
+    return {
+        "n": n, "success": ok,
+        "success_rate": (ok / n) if n else None,
+        "tokens": tokens,
+        # 成本归一：无成本数据记 None（未知不写 0），不拿它当证据。
+        "tokens_per_success": (round(sum(known) / ok, 1)
+                               if known and ok else None),
+        "cost_coverage": round(len(known) / n, 4) if n else None,
+    }
+
+
 def _shape_stats(rows: list[dict]) -> dict:
     groups: dict[str, list[dict]] = {"solo": [], "split": []}
     for row in rows or []:
-        if not isinstance(row, dict) \
-                or row.get("record_kind") == "reconciliation":
-            continue  # 对账汇总行计入会与 attempt 行双计
-        shape = str(row.get("shape") or "")
-        if shape in ("solo", "scout_solo"):
-            groups["solo"].append(row)
-        elif shape in _SPLIT_SHAPES:
-            groups["split"].append(row)
-    out = {}
-    for name, items in groups.items():
-        n = len(items)
-        ok = sum(1 for r in items if _is_success(r))
-        per_row = [float(r.get("tokens_in") or 0)
-                   + float(r.get("tokens_out") or 0) for r in items]
-        known = [t for t in per_row if t > 0]
-        tokens = int(sum(per_row))
-        out[name] = {
-            "n": n, "success": ok,
-            "success_rate": (ok / n) if n else None,
-            "tokens": tokens,
-            # 成本归一：无成本数据记 None（未知不写 0），不拿它当证据。
-            "tokens_per_success": (round(sum(known) / ok, 1)
-                                   if known and ok else None),
-            "cost_coverage": round(len(known) / n, 4) if n else None,
-        }
-    return out
+        group = _shape_group(row)
+        if group is not None:
+            groups[group].append(row)
+    return {name: _shape_group_stats(items)
+            for name, items in groups.items()}
 
 
 def _overall(rows: list[dict]) -> dict:
@@ -239,6 +250,26 @@ def _fingerprint(rows: list[dict]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+def _fresh_rows_since(rows: list[dict], tuned_at: float) -> list[dict]:
+    """只保留调参时间戳之后的有效 dict 行。"""
+    return [r for r in (rows or []) if isinstance(r, dict)
+            and float(r.get("ts") or 0) > tuned_at]
+
+
+def _evaluation_degraded(after: dict, base_sr, base_rw) -> bool:
+    """成功率下滑或返工率上升达到阈值（基线/新样本缺值则该通道不判）。"""
+    return (
+        (base_sr is not None and after["success_rate"] is not None
+         and base_sr - after["success_rate"] >= _EVAL_DEGRADE)
+        or (base_rw is not None and after["rework_rate"] is not None
+            and after["rework_rate"] - base_rw >= _EVAL_DEGRADE))
+
+
+def _push_history(state: dict, entry: dict) -> None:
+    """追加一条历史并保留最近 50 条。"""
+    state["history"] = (state["history"] + [entry])[-50:]
+
+
 def _evaluate_pending(state: dict, rows: list[dict],
                       now_ts: float) -> dict | None:
     """调后评估。返回评估结论 dict（可能触发自动回滚改 state），
@@ -247,19 +278,14 @@ def _evaluate_pending(state: dict, rows: list[dict],
     if not pending:
         return None
     tuned_at = float(pending.get("at") or 0)
-    fresh = [r for r in (rows or []) if isinstance(r, dict)
-             and float(r.get("ts") or 0) > tuned_at]
+    fresh = _fresh_rows_since(rows, tuned_at)
     after = _overall(fresh)
     if after["n"] < EVAL_MIN_N:
         return None
     baseline = pending.get("baseline") or {}
     base_sr = baseline.get("success_rate")
     base_rw = baseline.get("rework_rate")
-    degraded = (
-        (base_sr is not None and after["success_rate"] is not None
-         and base_sr - after["success_rate"] >= _EVAL_DEGRADE)
-        or (base_rw is not None and after["rework_rate"] is not None
-            and after["rework_rate"] - base_rw >= _EVAL_DEGRADE))
+    degraded = _evaluation_degraded(after, base_sr, base_rw)
     state["pending_evaluation"] = None
     if not degraded:
         entry = {"kind": "evaluation_passed", "at": int(now_ts),
@@ -269,7 +295,7 @@ def _evaluate_pending(state: dict, rows: list[dict],
                             f"返工率 {after['rework_rate']}（基线 "
                             f"{base_sr}/{base_rw}）"),
                  "values": dict(state["values"])}
-        state["history"] = (state["history"] + [entry])[-50:]
+        _push_history(state, entry)
         return {"verdict": "passed", "after": after, "baseline": baseline}
     before = pending.get("values_before") or dict(DEFAULTS)
     restored = {k: _clamp(k, before.get(k, DEFAULTS[k])) for k in DEFAULTS}
@@ -283,7 +309,7 @@ def _evaluate_pending(state: dict, rows: list[dict],
                         f"返工率 {after['rework_rate']}（基线 {base_rw}）"),
              "values": dict(restored)}
     state["values"] = restored
-    state["history"] = (state["history"] + [entry])[-50:]
+    _push_history(state, entry)
     return {"verdict": "auto_rollback", "after": after,
             "baseline": baseline, "changes": entry["changes"]}
 

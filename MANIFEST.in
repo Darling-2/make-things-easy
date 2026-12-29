@@ -13,3 +13,9 @@ include dashboard/vendor/light-ui/LICENSE
 include dashboard/vendor/light-ui/NOTICE
 global-exclude *.pyc
 prune config/private
+
+# 上面的 include config/*.json 是通配，会把工作树里的本机运行态 JSON
+# （被 .gitignore 忽略、可能含本机 endpoint/密钥引用）一并带进 sdist。
+# 显式排除；wheel 走 pyproject data-files 白名单，本就不含这些文件。
+exclude config/agents.json config/hermes-profiles.json
+exclude config/life.json config/capabilities.json config/stack.env

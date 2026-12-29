@@ -175,6 +175,39 @@ def validate_private_holdout(path: Path, repo_root: Path | None) -> None:
         f"私有 holdout 必须在任务仓库外：{path} 位于 {root} 内")
 
 
+def _collect_canary_tokens(payload) -> list[str]:
+    """从 dict 载荷的各 canary 键收集非空 token（字符串或列表）。"""
+    if not isinstance(payload, dict):
+        return []
+    canary_tokens: list[str] = []
+    for key in HOLDOUT_CANARY_KEYS:
+        raw_tokens = payload.get(key)
+        if isinstance(raw_tokens, str) and raw_tokens.strip():
+            canary_tokens.append(raw_tokens.strip())
+        elif isinstance(raw_tokens, list):
+            canary_tokens.extend(
+                str(token).strip() for token in raw_tokens
+                if str(token).strip())
+    return canary_tokens
+
+
+def _extract_holdout_commands(payload) -> list[str]:
+    """从 dict（按命令键优先级）或顶层列表提取非空命令；其余形状为空。"""
+    if isinstance(payload, dict):
+        for key in HOLDOUT_COMMAND_KEYS:
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return [value.strip()]
+            if isinstance(value, list):
+                commands = [str(c).strip() for c in value if str(c).strip()]
+                if commands:
+                    return commands
+        return []
+    if isinstance(payload, list):
+        return [str(c).strip() for c in payload if str(c).strip()]
+    return []
+
+
 def resolve_holdout_acceptance(
         task: dict,
         repo_root: str | Path | None = None) -> dict:
@@ -193,30 +226,8 @@ def resolve_holdout_acceptance(
     if not path.is_file():
         raise FileNotFoundError(f"私有 holdout 文件不存在：{path}")
     payload = json.loads(path.read_text(encoding="utf-8"))
-    canary_tokens: list[str] = []
-    if isinstance(payload, dict):
-        for key in HOLDOUT_CANARY_KEYS:
-            raw_tokens = payload.get(key)
-            if isinstance(raw_tokens, str) and raw_tokens.strip():
-                canary_tokens.append(raw_tokens.strip())
-            elif isinstance(raw_tokens, list):
-                canary_tokens.extend(
-                    str(token).strip() for token in raw_tokens
-                    if str(token).strip())
-        commands: list[str] = []
-        for key in HOLDOUT_COMMAND_KEYS:
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                commands = [value.strip()]
-                break
-            if isinstance(value, list):
-                commands = [str(c).strip() for c in value if str(c).strip()]
-                if commands:
-                    break
-    elif isinstance(payload, list):
-        commands = [str(c).strip() for c in payload if str(c).strip()]
-    else:
-        commands = []
+    canary_tokens = _collect_canary_tokens(payload)
+    commands = _extract_holdout_commands(payload)
     if not commands:
         raise ValueError(f"私有 holdout 无有效命令：{path}")
     return {

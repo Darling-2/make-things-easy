@@ -16,37 +16,62 @@ PORT_SCHEMA = "port_v2"
 _KINDS = {"json", "file", "python", "cli", "http", "text"}
 
 
-def normalize_port(raw) -> dict:
-    if isinstance(raw, str):
-        return {"schema": PORT_SCHEMA, "name": raw.strip(), "kind": "text",
-                "version": "1", "artifact": "", "producer_task": "",
-                "verify_commands": [], "interface": {}, "description": ""}
-    raw = raw if isinstance(raw, dict) else {}
+def _first_truthy_str(*values, default: str = "") -> str:
+    """返回第一个真值字段的 str 形式（`or` 短路语义），否则 default。"""
+    for value in values:
+        if value:
+            return str(value)
+    return default
+
+
+def _port_interface(raw: dict) -> dict:
+    """取 interface 副本；顶层 schema 折进 interface（否则校验会放行）。"""
     interface = dict(raw.get("interface")) if isinstance(
         raw.get("interface"), dict) else {}
     # 顶层 schema（JSON schema 子集）是常见写法：不折进 interface
     # 就会被丢掉，validate_port_artifact 拿空 interface 校验等于放行。
     if isinstance(raw.get("schema"), dict):
         interface.setdefault("schema", raw["schema"])
+    return interface
+
+
+def _port_kind(raw: dict, interface: dict) -> str:
+    """kind 归一为小写并限定在封闭词表内，非法值回退 text。"""
     kind = str(raw.get("kind") or interface.get("kind") or "text").lower()
-    if kind not in _KINDS:
-        kind = "text"
+    return kind if kind in _KINDS else "text"
+
+
+def _port_commands(raw: dict, interface: dict) -> list:
+    """verify_commands 取顶层优先、interface 兜底；过滤空串并截断前 8 条。"""
     cmds = raw.get("verify_commands") or interface.get("verify_commands") or []
+    if not isinstance(cmds, list):
+        return []
+    return [str(x) for x in cmds if str(x).strip()][:8]
+
+
+def normalize_port(raw) -> dict:
+    if isinstance(raw, str):
+        return {"schema": PORT_SCHEMA, "name": raw.strip(), "kind": "text",
+                "version": "1", "artifact": "", "producer_task": "",
+                "verify_commands": [], "interface": {}, "description": ""}
+    raw = raw if isinstance(raw, dict) else {}
+    interface = _port_interface(raw)
     return {
         "schema": PORT_SCHEMA,
-        "name": str(raw.get("name") or raw.get("key") or "").strip(),
-        "kind": kind,
-        "version": str(raw.get("version") or interface.get("version") or "1"),
-        "artifact": str(raw.get("artifact") or interface.get("artifact") or ""),
-        "producer_task": str(raw.get("producer_task")
-                             or interface.get("producer_task") or ""),
-        "verify_commands": [str(x) for x in cmds if str(x).strip()][:8]
-        if isinstance(cmds, list) else [],
+        "name": _first_truthy_str(raw.get("name"), raw.get("key")).strip(),
+        "kind": _port_kind(raw, interface),
+        "version": _first_truthy_str(
+            raw.get("version"), interface.get("version"), default="1"),
+        "artifact": _first_truthy_str(
+            raw.get("artifact"), interface.get("artifact")),
+        "producer_task": _first_truthy_str(
+            raw.get("producer_task"), interface.get("producer_task")),
+        "verify_commands": _port_commands(raw, interface),
         "interface": interface,
         # 描述性字段保真：消费者靠 description 判断要不要提前开工，
         # 丢掉它 port 就只剩名字。未知键仍不透传（形状封闭）。
-        "description": str(raw.get("description")
-                           or interface.get("description") or "")[:600],
+        "description": _first_truthy_str(
+            raw.get("description"), interface.get("description"))[:600],
     }
 
 

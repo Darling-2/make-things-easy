@@ -156,6 +156,26 @@ class QuadContractsMixin:
         return max(common, key=lambda uid: (depth.get(uid, 0),
                                             -len(units[uid].children_ids or [])))
 
+    def _resolve_export_lca(self, provider: str,
+                            consumers: list[str]) -> str:
+        """有消费者时取多方 LCA；无消费者时退到 provider 父级或自身。"""
+        if consumers:
+            return self.find_lca([provider, *consumers])
+        unit = self.load(provider)
+        return unit.parent_id or provider
+
+    def _apply_export_version(self, record: dict, previous: dict | None,
+                              prev_port: str, new_port: str) -> None:
+        """按上一版 port 指纹决定版本：形状变更递增并留 superseded 标记，
+        同形状重发沿用旧版本号。"""
+        if previous and prev_port and new_port and prev_port != new_port:
+            # 接口形状变了：版本递增并留 superseded 事件，消费者不能
+            # 拿着旧形状的 READY 继续假装兼容。
+            record["version"] = int(previous.get("version") or 1) + 1
+            record["supersedes_port_sha256"] = prev_port
+        elif previous:
+            record["version"] = int(previous.get("version") or 1)
+
     def publish_export(self, provider_id: str, key: str, payload: dict | None = None,
                        *, consumer_ids: list[str] | None = None,
                        status: str = "ready", version: int = 1) -> dict:
@@ -165,11 +185,7 @@ class QuadContractsMixin:
         if not key:
             raise ValueError("export key 不能为空")
         consumers = [self._safe_id(x) for x in (consumer_ids or [])]
-        if consumers:
-            lca = self.find_lca([provider, *consumers])
-        else:
-            unit = self.load(provider)
-            lca = unit.parent_id or provider
+        lca = self._resolve_export_lca(provider, consumers)
         record = {
             "version": int(version), "key": key, "status": str(status),
             "provider_id": provider, "consumer_ids": consumers,
@@ -183,13 +199,7 @@ class QuadContractsMixin:
         prev_port = str(((previous or {}).get("payload") or {}).get(
             "port_sha256") or "")
         new_port = str(record["payload"].get("port_sha256") or "")
-        if previous and prev_port and new_port and prev_port != new_port:
-            # 接口形状变了：版本递增并留 superseded 事件，消费者不能
-            # 拿着旧形状的 READY 继续假装兼容。
-            record["version"] = int(previous.get("version") or 1) + 1
-            record["supersedes_port_sha256"] = prev_port
-        elif previous:
-            record["version"] = int(previous.get("version") or 1)
+        self._apply_export_version(record, previous, prev_port, new_port)
         with self._locked():
             self._atomic(path, record)
         self.append_event(provider, {"event": "unit.export.published",

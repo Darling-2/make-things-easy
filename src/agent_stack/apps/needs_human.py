@@ -9,6 +9,35 @@ from agent_stack.runtime.paths import life_dir
 from agent_stack.store.topic import TopicStore
 
 
+def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
+    """把一条未解决、未 snooze 的账本行投影成清单条目；跳过返回 None。"""
+    if not isinstance(d, dict):
+        return None  # 非对象行不是待办，不能让它拖垮第一屏
+    if d.get("resolved"):
+        return None
+    until = str(d.get("snooze_until") or "")
+    if until and until > nowkey:
+        return None
+    return {"id": HA.item_id(d, seq),
+            "at": d.get("at") or "", "first_seen": d.get("first_seen") or "",
+            "problem": str(d.get("problem") or "")[:160],
+            "reason": str(d.get("reason") or "")[:300],
+            "needs": str(d.get("needs") or "")[:200],
+            "topic": d.get("topic") or "",
+            "kind": str(d.get("kind") or ""),
+            "by": str(d.get("by") or ""),
+            "sig": str(d.get("sig") or ""),
+            "blocked_by": str(d.get("blocked_by") or "")[:200]}
+
+
+def _attach_human_actions(kept: list, HA) -> None:
+    """只读透出可执行动作（编号/口径与 CLI needs-human 同源）。"""
+    # retry 只在关联 topic 确可恢复时出现。
+    store = TopicStore() if any(i.get("topic") for i in kept) else None
+    for it in kept:
+        it["actions"] = HA.actions_for(it, store)
+
+
 def needs_human(*, limit: int = 12) -> dict:
     """待人工清单——控制台第一屏必须回答的就是"要不要我出手"。
 
@@ -32,31 +61,15 @@ def needs_human(*, limit: int = 12) -> dict:
                     d = json.loads(ln)
                 except ValueError:  # noqa: swallow（写了一半的 JSON 坏行跳过）
                     continue
-                if not isinstance(d, dict):
-                    continue  # 非对象行不是待办，不能让它拖垮第一屏
-                if d.get("resolved"):
-                    continue
-                until = str(d.get("snooze_until") or "")
-                if until and until > nowkey:
+                item = _build_needs_human_item(
+                    d, nowkey, pending + 1, HA)
+                if item is None:
                     continue
                 pending += 1
-                items.append({"id": HA.item_id(d, pending),
-                              "at": d.get("at") or "", "first_seen": d.get("first_seen") or "",
-                              "problem": str(d.get("problem") or "")[:160],
-                              "reason": str(d.get("reason") or "")[:300],
-                              "needs": str(d.get("needs") or "")[:200],
-                              "topic": d.get("topic") or "",
-                              "kind": str(d.get("kind") or ""),
-                              "by": str(d.get("by") or ""),
-                              "sig": str(d.get("sig") or ""),
-                              "blocked_by": str(d.get("blocked_by") or "")[:200]})
+                items.append(item)
         out["count"] = pending
         kept = list(items)
-        # 可执行动作只读透出（编号/动作口径与 CLI needs-human 同源：
-        # flow.human_actions）；retry 只在关联 topic 确可恢复时出现。
-        store = TopicStore() if any(i.get("topic") for i in kept) else None
-        for it in kept:
-            it["actions"] = HA.actions_for(it, store)
+        _attach_human_actions(kept, HA)
         out["items"] = kept
     except FileNotFoundError:  # noqa: swallow（没有这本账 = 确实没有待人工）
         out["count"] = 0

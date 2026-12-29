@@ -49,7 +49,9 @@ class QuadEscalationMixin:
             raise ValueError(f"升级记录原因非法：{uid}/{esc_id}")
         return row
 
-    def _validate_resolution(self, unit_id: str, escalation_id: str, row: dict) -> dict:
+    def _require_resolution_target(self, unit_id: str, escalation_id: str,
+                                   row: dict) -> tuple[str, str, dict]:
+        """决议归属与 affected 形状校验；返回归一化 uid/esc_id 与本单元目标项。"""
         if not isinstance(row, dict):
             raise ValueError("升级决议必须是 JSON 对象")
         uid = self._safe_id(unit_id)
@@ -67,7 +69,11 @@ class QuadEscalationMixin:
                    and x.get("escalation_id") == esc_id]
         if len(targets) != 1:
             raise ValueError(f"升级决议缺少目标 Unit：{uid}/{esc_id}")
-        target = targets[0]
+        return uid, esc_id, targets[0]
+
+    def _check_resolution_fingerprints(self, row: dict, target: dict,
+                                       uid: str, esc_id: str) -> None:
+        """决议正文指纹与 affected 集合指纹必须与重算值一致。"""
         expected_fingerprint = _json_fingerprint({
             "topic": self.topic, "unit_id": uid, "escalation_id": esc_id,
             "decision": row.get("decision"), "expected_rev": target.get("expected_rev"),
@@ -78,20 +84,32 @@ class QuadEscalationMixin:
             raise ValueError(f"升级决议指纹不匹配：{uid}/{esc_id}")
         if row.get("affected_fingerprint") != _json_fingerprint({"affected": row["affected"]}):
             raise ValueError(f"升级决议受影响集合指纹不匹配：{uid}/{esc_id}")
-        if row.get("status") not in {"reopening", "keeping_failed", "applied", "kept_failed"}:
-            raise ValueError(f"升级决议状态非法：{uid}/{esc_id}")
-        if row.get("decision") not in {"reopen", "keep_failed"}:
-            raise ValueError(f"升级决议类型非法：{uid}/{esc_id}")
-        for item in row["affected"]:
+
+    def _validate_resolution_affected(self, affected: list,
+                                      uid: str, esc_id: str) -> None:
+        """逐条校验 affected：id 合法、期望版本非负整数、恢复阶段非终态。"""
+        non_terminal_phases = {
+            x.value for x in QuadPhase
+        } - {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}
+        for item in affected:
             self._safe_id(item.get("unit_id"))
             self._safe_id(item.get("escalation_id"))
             for key in ("expected_rev", "expected_epoch"):
                 value = item.get(key)
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise ValueError(f"升级决议 {key} 非法：{uid}/{esc_id}")
-            if item.get("resume_phase") not in {
-                    x.value for x in QuadPhase} - {QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
+            if item.get("resume_phase") not in non_terminal_phases:
                 raise ValueError(f"升级决议恢复阶段非法：{uid}/{esc_id}")
+
+    def _validate_resolution(self, unit_id: str, escalation_id: str, row: dict) -> dict:
+        uid, esc_id, target = self._require_resolution_target(
+            unit_id, escalation_id, row)
+        self._check_resolution_fingerprints(row, target, uid, esc_id)
+        if row.get("status") not in {"reopening", "keeping_failed", "applied", "kept_failed"}:
+            raise ValueError(f"升级决议状态非法：{uid}/{esc_id}")
+        if row.get("decision") not in {"reopen", "keep_failed"}:
+            raise ValueError(f"升级决议类型非法：{uid}/{esc_id}")
+        self._validate_resolution_affected(row["affected"], uid, esc_id)
         return row
 
     def list_escalations(self, unit_id: str) -> list[dict]:

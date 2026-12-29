@@ -249,6 +249,31 @@ def _resources() -> dict:
     return out
 
 
+def _topic_inflight(tasks: dict) -> list[dict]:
+    """收集处于 IN_FLIGHT 状态的任务摘要，最多 10 条。"""
+    inflight: list[dict] = []
+    for tid, t in tasks.items():
+        st = str((t or {}).get("state") or "")
+        if st not in IN_FLIGHT:
+            continue
+        inflight.append({
+            "id": tid, "state": st, "role": t.get("role"),
+            "goal": str(t.get("goal") or "")[:160],
+            "write_set": [str(x) for x in (t.get("write_set") or [])][:12],
+        })
+        if len(inflight) >= 10:
+            break
+    return inflight
+
+
+def _queue_pending(tdir: Path) -> int:
+    """统计 topic 队列里的消息文件数；目录不可读时为 0。"""
+    try:
+        return sum(1 for _ in (tdir / "queue").glob("*/*.json"))
+    except OSError:
+        return 0
+
+
 def _topics(limit: int = 30) -> list[dict]:
     out: list[dict] = []
     if not TOPICS.is_dir():
@@ -259,28 +284,12 @@ def _topics(limit: int = 30) -> list[dict]:
         meta = _json(tdir / "meta.json", {}) or {}
         led = _json(tdir / "ledger.json", {}) or {}
         tasks = led.get("tasks") or {}
-        inflight = []
-        for tid, t in tasks.items():
-            st = str((t or {}).get("state") or "")
-            if st not in IN_FLIGHT:
-                continue
-            inflight.append({
-                "id": tid, "state": st, "role": t.get("role"),
-                "goal": str(t.get("goal") or "")[:160],
-                "write_set": [str(x) for x in (t.get("write_set") or [])][:12],
-            })
-            if len(inflight) >= 10:
-                break
-        try:
-            pending = sum(1 for _ in (tdir / "queue").glob("*/*.json"))
-        except OSError:
-            pending = 0
         out.append({
             "name": tdir.name,
             "paused": bool(meta.get("paused")),
             "pause_reason": str(meta.get("pause_reason") or "")[:120],
-            "pending": pending,
-            "in_flight": inflight,
+            "pending": _queue_pending(tdir),
+            "in_flight": _topic_inflight(tasks),
         })
         if len(out) >= limit:
             break
@@ -426,25 +435,11 @@ def _sandbox(pdir: Path, inner: list[str],
         print(f"  ! manager 会话沙箱{note}", file=sys.stderr)
     return argv
 
-def _session(prompt: str, log_fn=print,
-             exclude_family: str = "") -> tuple[str, str, bool]:
-    """起一个带工具的 manager 会话，返回 (输出, 模型, 是否降级)。
+def _acquire_manager_model(exclude_family: str, log_fn) -> tuple[str, bool]:
+    """选 manager hermes 模型；跨家族候选为空时降级同家族并留痕。
 
-    `exclude_family`：**复核也要跨家族**。管理者看的是全局影响，但仍然
-    可能是同一个底座在给自己判分；能排除就先排除。排到没有任何候选时
-    **降级并留痕**，而不是直接阻断——管理者超时/无模型已经会让流水线停摆，
-    再因为"找不到第二个家族"把正常改动全部 block，代价大于收益。
-
-    收工期间**会话和单次直连调用都不发**：这条函数的兜底分支会走
-    `LLM.complete_json`，只在 `wait_session` 设闸等于把"别起会话"变成
-    "改花一次直连 HTTP"，最坏等满 `MANAGER_REVIEW_CAP_S`——那正是把
-    优雅停止拖过 `TimeoutStopSec` 的东西。返回的第二个位置用 `"stopped"`
-    当模型名，调用方据此知道"这一版没审过"，而不是"审了但没通过"。
+    取模型本身抛错时退化为 profile 默认（model 为空），不阻断会话。
     """
-    if SHUTDOWN.requested():
-        return (f"停止中：管理者复核未跑（{SHUTDOWN.reason()}）", "stopped",
-                False)
-    pdir = _ensure_profile()
     model = ""
     degraded = False
     try:
@@ -458,6 +453,11 @@ def _session(prompt: str, log_fn=print,
         model = str((picked or {}).get("model") or "")
     except Exception as exc:  # noqa: BLE001
         log_fn(f"  ! manager 取模型失败，用 profile 默认：{type(exc).__name__}")
+    return model, degraded
+
+
+def _build_manager_command(model: str, prompt: str):
+    """组装 hermes 命令与两套环境：全量 env 给 wait_session，provider_env 给沙箱。"""
     inner = [str(HOME / ".local" / "bin" / "hermes"),
              "--profile", MANAGER_PROFILE,
              "-t", CAP.role_toolsets("manager"),
@@ -479,8 +479,11 @@ def _session(prompt: str, log_fn=print,
         env.update(provider_env)
     except Exception:  # noqa: BLE001  # noqa: swallow（拿不到 provider 环境变量时用已有 env）
         pass
-    # 沙箱内只声明出口密钥；wait_session 的 env 供降级裸跑路径用。
-    argv = _sandbox(pdir, inner, env=provider_env)
+    return inner, env, provider_env
+
+
+def _run_manager_session(argv, env: dict, log_fn) -> tuple[int, str]:
+    """跑 manager 会话并在结束时释放模型槽位；会话异常归一为 rc=1。"""
     t0 = time.time()
     try:
         rc, out = LIVE.wait_session(
@@ -495,6 +498,50 @@ def _session(prompt: str, log_fn=print,
             LLM.release("manager")
         except Exception:  # noqa: BLE001  # noqa: swallow（槽位回收失败由下一次调用重新计算）
             pass
+    return rc, out
+
+
+def _direct_review(prompt: str, exclude_family: str,
+                   degraded: bool) -> tuple[str, str, bool]:
+    """会话不可用且未停机时的单次直连 JSON 审查兜底；调用失败返回 block JSON。"""
+    try:
+        d = LLM.complete_json(
+            prompt, kind="review", agent="manager",
+            exclude_family=exclude_family,
+            system=MANAGER_REVIEW_SYS,
+            max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
+    except Exception as exc:  # noqa: BLE001
+        return (f'{{"verdict":"block","reasons":["manager 调用失败：'
+                f'{type(exc).__name__}"]}}',
+                "unavailable", degraded)
+    return json.dumps(d, ensure_ascii=False), "direct", degraded
+
+
+def _session(prompt: str, log_fn=print,
+             exclude_family: str = "") -> tuple[str, str, bool]:
+    """起一个带工具的 manager 会话，返回 (输出, 模型, 是否降级)。
+
+    `exclude_family`：**复核也要跨家族**。管理者看的是全局影响，但仍然
+    可能是同一个底座在给自己判分；能排除就先排除。排到没有任何候选时
+    **降级并留痕**，而不是直接阻断——管理者超时/无模型已经会让流水线停摆，
+    再因为"找不到第二个家族"把正常改动全部 block，代价大于收益。
+
+    收工期间**会话和单次直连调用都不发**：这条函数的兜底分支会走
+    `LLM.complete_json`，只在 `wait_session` 设闸等于把"别起会话"变成
+    "改花一次直连 HTTP"，最坏等满 `MANAGER_REVIEW_CAP_S`——那正是把
+    优雅停止拖过 `TimeoutStopSec` 的东西。返回的第二个位置用 `"stopped"`
+    当模型名，调用方据此知道"这一版没审过"，而不是"审了但没通过"。
+    """
+    if SHUTDOWN.requested():
+        return (f"停止中：管理者复核未跑（{SHUTDOWN.reason()}）", "stopped",
+                False)
+    pdir = _ensure_profile()
+    model, degraded = _acquire_manager_model(exclude_family, log_fn)
+    inner, env, provider_env = _build_manager_command(model, prompt)
+    # 沙箱内只声明出口密钥；wait_session 的 env 供降级裸跑路径用。
+    argv = _sandbox(pdir, inner, env=provider_env)
+    rc, out = _run_manager_session(argv, env, log_fn)
+
     if rc == 0 and (out or "").strip():
         return out, model or "profile-default", degraded
 
@@ -513,16 +560,7 @@ def _session(prompt: str, log_fn=print,
     tail = " ".join((out or "").split())
     log_fn(f"  ! manager 会话不可用（rc={rc}），退回单次审查"
            + (f"；最后输出：{tail[-600:]}" if tail else ""))
-    try:
-        d = LLM.complete_json(
-            prompt, kind="review", agent="manager",
-            exclude_family=exclude_family,
-            system=MANAGER_REVIEW_SYS,
-            max_tokens=_TB.MANAGER_TOKENS, timeout=180) or {}
-    except Exception as exc:  # noqa: BLE001
-        return f'{{"verdict":"block","reasons":["manager 调用失败：{type(exc).__name__}"]}}', \
-            "unavailable", degraded
-    return json.dumps(d, ensure_ascii=False), "direct", degraded
+    return _direct_review(prompt, exclude_family, degraded)
 
 
 def review(scope: str, payload: dict, *, topic: str = "", diff: str = "",

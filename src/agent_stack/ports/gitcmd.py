@@ -103,6 +103,36 @@ def config_path(cwd: Path) -> Path | None:
     return gitdir / "config"
 
 
+def _section_parts(section: str) -> tuple[str, str]:
+    """把 `filter "lfs"` 这类 section 拆成 (族名, 子段名)，引号剥掉。"""
+    head = section.split()[0].strip('"') if section else ""
+    sub = section[len(head):].strip().strip('"') if section else ""
+    return head, sub
+
+
+def _header_danger(head: str) -> str:
+    """include/includeif 可引入外部配置，属于命令执行面。"""
+    if head in ("include", "includeif"):
+        return f".git/config 含 {head}（可引入外部命令型配置）"
+    return ""
+
+
+def _key_danger(head: str, sub: str, key: str, line: str) -> str:
+    """识别 filter/diff/merge/submodule 下的命令执行型键；无危险返回空串。"""
+    if head == "filter" and sub != "lfs" and key in ("clean", "smudge",
+                                                     "process"):
+        return f".git/config 含 filter.{sub}.{key}（add/checkout 时执行）"
+    if head == "diff" and key in ("command", "textconv"):
+        return f".git/config 含 diff.{sub}.{key}（diff 时执行）"
+    if head == "merge" and key == "driver":
+        return f".git/config 含 merge.{sub}.driver（merge 时执行）"
+    if head == "submodule" and key == "update":
+        value = line.split("=", 1)[1].strip() if "=" in line else ""
+        if value.startswith("!"):
+            return ".git/config 含 submodule update 自定义命令"
+    return ""
+
+
 def config_danger(cwd: Path) -> str:
     """-c 覆盖不了的命令执行型配置族，出现即返回拒绝理由。"""
     cfg = config_path(cwd)
@@ -119,24 +149,16 @@ def config_danger(cwd: Path) -> str:
             continue
         if line.startswith("["):
             section = line[1:].split("]")[0].strip().lower()
-            head = section.split()[0].strip('"') if section else ""
-            if head in ("include", "includeif"):
-                return f".git/config 含 {head}（可引入外部命令型配置）"
+            head, _sub = _section_parts(section)
+            danger = _header_danger(head)
+            if danger:
+                return danger
             continue
         key = line.split("=", 1)[0].strip().lower()
-        head = section.split()[0].strip('"') if section else ""
-        sub = section[len(head):].strip().strip('"') if section else ""
-        if head == "filter" and sub != "lfs" and key in ("clean", "smudge",
-                                                         "process"):
-            return f".git/config 含 filter.{sub}.{key}（add/checkout 时执行）"
-        if head == "diff" and key in ("command", "textconv"):
-            return f".git/config 含 diff.{sub}.{key}（diff 时执行）"
-        if head == "merge" and key == "driver":
-            return f".git/config 含 merge.{sub}.driver（merge 时执行）"
-        if head == "submodule" and key == "update":
-            value = line.split("=", 1)[1].strip() if "=" in line else ""
-            if value.startswith("!"):
-                return ".git/config 含 submodule update 自定义命令"
+        head, sub = _section_parts(section)
+        danger = _key_danger(head, sub, key, line)
+        if danger:
+            return danger
     return ""
 
 

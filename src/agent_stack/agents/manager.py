@@ -70,37 +70,52 @@ _GOVERNANCE_ACTIONS = frozenset({
 })
 
 
+def _load_governance_obj(raw):
+    """把 dict 或内嵌 JSON 文本解析成对象；失败返回 `(None, 错误信息)`。"""
+    if isinstance(raw, dict):
+        return raw, ""
+    from agent_stack.core.jsonx import find_json_object
+    body = find_json_object(str(raw or ""))
+    if not body:
+        return None, "没有 JSON"
+    try:
+        return json.loads(body), ""
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def _nonempty_str_list(values, limit: int) -> list[str]:
+    """保留原始字符串（不 strip 输出），仅过滤空白项并截断到 limit 条。"""
+    return [str(x) for x in (values or []) if str(x or "").strip()][:limit]
+
+
+def _normalize_governance_fields(obj: dict, action: str) -> dict:
+    """把治理决策的自由字段归一化到固定形状与长度上限。"""
+    out = dict(obj)
+    out["action"] = action
+    out["reason"] = str(obj.get("reason") or obj.get("why") or "").strip()[:1000]
+    out["instruction"] = str(
+        obj.get("instruction") or obj.get("prompt") or "").strip()[:2000]
+    out["target_units"] = _nonempty_str_list(obj.get("target_units"), 12)
+    out["merge_units"] = _nonempty_str_list(obj.get("merge_units"), 12)
+    out["parent_id"] = str(obj.get("parent_id") or "").strip()
+    out["cr_id"] = str(obj.get("cr_id") or "").strip()
+    out["approve"] = bool(obj.get("approve", True))
+    return out
+
+
 def parse_governance_decision(raw) -> dict:
     """解析 Topic Manager 治理决策；非法形状返回 `{"action": ""}`。"""
-    from agent_stack.core.jsonx import find_json_object
-    if isinstance(raw, dict):
-        obj = raw
-    else:
-        body = find_json_object(str(raw or ""))
-        if not body:
-            return {"action": "", "reason": "", "parse_error": "没有 JSON"}
-        try:
-            obj = json.loads(body)
-        except ValueError as exc:
-            return {"action": "", "reason": "", "parse_error": str(exc)}
+    obj, parse_error = _load_governance_obj(raw)
+    if parse_error:
+        return {"action": "", "reason": "", "parse_error": parse_error}
     if not isinstance(obj, dict):
         return {"action": "", "reason": "", "parse_error": "不是对象"}
     action = str(obj.get("action") or "").strip().lower()
     if action not in _GOVERNANCE_ACTIONS:
         return {"action": "", "reason": str(obj.get("reason") or ""),
                 "parse_error": f"非法 action：{action!r}"}
-    out = dict(obj)
-    out["action"] = action
-    out["reason"] = str(obj.get("reason") or obj.get("why") or "").strip()[:1000]
-    out["instruction"] = str(obj.get("instruction") or obj.get("prompt") or "").strip()[:2000]
-    out["target_units"] = [str(x) for x in (obj.get("target_units") or [])
-                           if str(x or "").strip()][:12]
-    out["merge_units"] = [str(x) for x in (obj.get("merge_units") or [])
-                          if str(x or "").strip()][:12]
-    out["parent_id"] = str(obj.get("parent_id") or "").strip()
-    out["cr_id"] = str(obj.get("cr_id") or "").strip()
-    out["approve"] = bool(obj.get("approve", True))
-    return out
+    return _normalize_governance_fields(obj, action)
 
 
 def parse_flow_report(raw: str) -> dict:
@@ -130,6 +145,85 @@ def parse_flow_report(raw: str) -> dict:
     }
 
 
+def _finding_id(index: int) -> str:
+    """生成带秒级时间戳与序号的 Finding id（与原内联格式一致）。"""
+    return f"m-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{index}"
+
+
+def _finding_created_at() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _proposal_finding(p: dict, index: int, author: str, problem: str) -> Finding:
+    """把一条 proposal 原文构造成 Finding；problem 已由调用方去空白/去重。"""
+    ev = p.get("evidence")
+    return Finding(
+        id=_finding_id(index),
+        source="manager",
+        problem=problem[:1200],
+        evidence=[str(x) for x in ev][:8] if isinstance(ev, list) else [],
+        proposal=str(p.get("proposal") or "").strip()[:1200],
+        expected_benefit=str(p.get("expected_benefit") or "").strip()[:600],
+        risks=[str(x) for x in (p.get("risks") or [])][:6],
+        alternatives=[],
+        effort="medium",
+        touched_paths=[],
+        created_at=_finding_created_at(),
+        author=author,
+    )
+
+
+def _problem_finding(p: dict, index: int, author: str,
+                     where: str, what: str, fix: str, problem: str) -> Finding:
+    """把一条带位置/修法的 problem 构造成 Finding。"""
+    return Finding(
+        id=_finding_id(index),
+        source="manager",
+        problem=problem,
+        evidence=[f"{where}：{what}"[:800]],
+        proposal=fix[:1200],
+        expected_benefit=str(p.get("impact") or "").strip()[:600],
+        risks=[],
+        alternatives=[],
+        effort="medium",
+        touched_paths=[],
+        created_at=_finding_created_at(),
+        author=author,
+    )
+
+
+def _findings_from_proposals(report: dict, author: str,
+                             out: list[Finding], seen: set[str]) -> bool:
+    """从 proposals 提取 Finding；达到 3 条返回 True 让主流程提前结束。"""
+    for p in (report.get("proposals") or [])[:3]:
+        problem = str(p.get("problem") or "").strip()
+        if not problem or problem in seen:
+            continue
+        seen.add(problem)
+        out.append(_proposal_finding(p, len(out), author, problem))
+        if len(out) >= 3:
+            return True
+    return False
+
+
+def _findings_from_problems(report: dict, author: str,
+                            out: list[Finding], seen: set[str]) -> None:
+    """从 problems 中提取有位置+修法的缺陷；最多补足到 3 条。"""
+    for p in (report.get("problems") or [])[:6]:
+        where = str(p.get("where") or "").strip()
+        what = str(p.get("what") or "").strip()
+        fix = str(p.get("fix") or "").strip()
+        if not (where and what and fix):
+            continue
+        problem = f"{where}：{what}"[:1200]
+        if problem in seen:
+            continue
+        seen.add(problem)
+        out.append(_problem_finding(p, len(out), author, where, what, fix, problem))
+        if len(out) >= 3:
+            break
+
+
 def to_findings(report: dict, *, author: str = "manager") -> list[Finding]:
     """把管理者报告里的**提议与可执行问题**转成 `Finding`，交给探索者去查。
 
@@ -143,56 +237,11 @@ def to_findings(report: dict, *, author: str = "manager") -> list[Finding]:
     """
     out: list[Finding] = []
     seen: set[str] = set()
-    for p in (report.get("proposals") or [])[:3]:
-        problem = str(p.get("problem") or "").strip()
-        if not problem or problem in seen:
-            continue
-        seen.add(problem)
-        ev = p.get("evidence")
-        out.append(Finding(
-            id=f"m-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{len(out)}",
-            source="manager",
-            problem=problem[:1200],
-            evidence=[str(x) for x in ev][:8] if isinstance(ev, list) else [],
-            proposal=str(p.get("proposal") or "").strip()[:1200],
-            expected_benefit=str(p.get("expected_benefit") or "").strip()[:600],
-            risks=[str(x) for x in (p.get("risks") or [])][:6],
-            alternatives=[],
-            effort="medium",
-            touched_paths=[],
-            created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            author=author,
-        ))
-        if len(out) >= 3:
-            return out
+    if _findings_from_proposals(report, author, out, seen):
+        return out
 
     # `problems` 里的具体缺陷（有位置 + 修法）同样值得进入改进回路。
-    for p in (report.get("problems") or [])[:6]:
-        where = str(p.get("where") or "").strip()
-        what = str(p.get("what") or "").strip()
-        fix = str(p.get("fix") or "").strip()
-        if not (where and what and fix):
-            continue
-        problem = f"{where}：{what}"[:1200]
-        if problem in seen:
-            continue
-        seen.add(problem)
-        out.append(Finding(
-            id=f"m-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{len(out)}",
-            source="manager",
-            problem=problem,
-            evidence=[f"{where}：{what}"[:800]],
-            proposal=fix[:1200],
-            expected_benefit=str(p.get("impact") or "").strip()[:600],
-            risks=[],
-            alternatives=[],
-            effort="medium",
-            touched_paths=[],
-            created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            author=author,
-        ))
-        if len(out) >= 3:
-            break
+    _findings_from_problems(report, author, out, seen)
     return out
 
 

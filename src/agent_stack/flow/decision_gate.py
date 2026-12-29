@@ -84,6 +84,20 @@ from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import state as PSTATE
 from agent_stack.runtime.paths import life_dir
 
+from .decision_gate_approval import (
+    _TOOL_APPROVAL_TIMEOUT_ENV,
+    _TOOL_APPROVAL_DEFAULT_WAIT_S,
+    _TOOL_APPROVAL_CLAIM_WINDOW_ENV,
+    _TOOL_APPROVAL_DEFAULT_CLAIM_WINDOW_S,
+    _TOOL_APPROVAL_DENY_CACHE_ENV,
+    _TOOL_APPROVAL_DEFAULT_DENY_CACHE_S,
+    _env_seconds,
+    _tool_approval_wait_s,
+    _tool_approval_fields,
+    _tool_approval_question,
+    _claim_allow,
+)
+
 GATES_FILE = "decision-gates.jsonl"
 
 #: escalation 分级 → needs-human kind（镜像时写入，旧清单可按 kind 筛）。
@@ -521,19 +535,15 @@ def _gate_create_output(outcome: dict, gate: DecisionGate,
     return out
 
 
-def create_gate(question: str, *, options=None, kind: str = "blocker",
-                topic: str = "", unit_id: str = "", task_id: str = "",
-                decider: str = "human", asked_by: str = "",
-                timeout_policy: str = "hold", default_option: str = "",
-                timeout: timedelta | None = None, dedupe_key: str = "",
-                mirror_needs_human: bool = False,
-                external: dict | None = None,
-                life: Path | None = None,
-                now: datetime | None = None) -> dict:
-    """建一个阻塞裁决点。dedupe_key 相同且仍 pending → 返回已有 gate
-    （result=already，不重复建、不重复阻塞计数）。"""
-    base = now or datetime.now()
-    gate = DecisionGate(
+def _build_new_gate(question: str, *, options=None, kind: str = "blocker",
+                   topic: str = "", unit_id: str = "", task_id: str = "",
+                   decider: str = "human", asked_by: str = "",
+                   timeout_policy: str = "hold", default_option: str = "",
+                   timeout: timedelta | None = None, dedupe_key: str = "",
+                   external: dict | None = None,
+                   base: datetime) -> DecisionGate:
+    """构造未持久化的 DecisionGate（统一各字段的 None/空值归一化）。"""
+    return DecisionGate(
         gate_id="gate_" + uuid.uuid4().hex[:12],
         question=str(question or "")[:2000],
         options=_normalize_options(options, kind),
@@ -548,48 +558,88 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
         thread=[{"at": _fmt(base), "who": str(asked_by or "system"),
                  "kind": "ask", "body": str(question or "")[:2000]}],
     )
-    _validate_new(gate)
-    if mirror_needs_human:
-        gate.mirrored_sig = "decision-gate:" + hashlib.sha256(
-            gate.gate_id.encode("utf-8")).hexdigest()[:16]
 
-    outcome: dict = {"result": "ok", "gate": gate}
-    rotation: dict = {"rotated": False, "archive": None, "pruned": 0,
-                      "expired": [], "rotation_error": "",
-                      "config_error": "", "rotation_enabled": True}
+
+def _persist_gate_creation(life: Path | None, gate: DecisionGate,
+                           base: datetime, rotation: dict,
+                           asked_by: str) -> tuple[dict, dict | None]:
+    """锁内执行去重/轮转/写盘。
+
+    返回 ``(outcome, error_response)``：写盘失败时 ``error_response`` 是
+    已收尾的失败返回（调用方直接 return）；dedupe 命中时 outcome 为 already，
+    且不触发轮转。
+    """
     path = _gates_path(life)
     with _locked(life, exclusive=True):
         segments = _read_segments(life)
         duplicate = _dedupe_pending_gate(segments, gate)
         if duplicate is not None:
-            outcome.update(result="already", gate=duplicate)
-        else:
-            # 轮转只在真创建时触发：dedupe 命中不轮转、不清理，
-            # 不能把刚返回的 pending gate 顺手过期掉。
-            cfg = ROT.rotation_config()
-            rotation["config_error"] = cfg["error"]
-            rotation["rotation_enabled"] = cfg["enabled"]
-            new_active, excess, tombstones = _rotation_rows(
-                life, path, segments, cfg, gate, now, rotation)
-            if not _state(life).write_lines(GATES_FILE, new_active):
-                return _finish(
-                    life, {"ok": False, "why": "gate 账本写不进去",
-                           "rotation": rotation},
-                    who=asked_by or "system", action="gate_create",
-                    target=gate.gate_id, now=now)
-            rotation["expired"] = [t["gate_id"] for t in tombstones]
-            _delete_excess_segments(excess, rotation)
+            return {"result": "already", "gate": duplicate}, None
+        # 轮转只在真创建时触发：dedupe 命中不轮转、不清理，
+        # 不能把刚返回的 pending gate 顺手过期掉。
+        cfg = ROT.rotation_config()
+        rotation["config_error"] = cfg["error"]
+        rotation["rotation_enabled"] = cfg["enabled"]
+        new_active, excess, tombstones = _rotation_rows(
+            life, path, segments, cfg, gate, base, rotation)
+        if not _state(life).write_lines(GATES_FILE, new_active):
+            error_response = _finish(
+                life, {"ok": False, "why": "gate 账本写不进去",
+                       "rotation": rotation},
+                who=asked_by or "system", action="gate_create",
+                target=gate.gate_id, now=base)
+            return None, error_response
+        rotation["expired"] = [t["gate_id"] for t in tombstones]
+        _delete_excess_segments(excess, rotation)
+    return {"result": "ok", "gate": gate}, None
+
+
+def _audit_rotated_expirations(life: Path | None, rotation: dict,
+                               now: datetime) -> None:
+    """为本次轮转清理掉的 pending gate 写过期审计行。"""
     for gid in rotation["expired"]:
         _audit(life, who="system", action="gate_expire_rotation",
                target=gid, result="expired",
                detail="所在账本段被轮转清理，pending 明说过期，阻塞解除",
                now=now)
+
+
+def create_gate(question: str, *, options=None, kind: str = "blocker",
+                topic: str = "", unit_id: str = "", task_id: str = "",
+                decider: str = "human", asked_by: str = "",
+                timeout_policy: str = "hold", default_option: str = "",
+                timeout: timedelta | None = None, dedupe_key: str = "",
+                mirror_needs_human: bool = False,
+                external: dict | None = None,
+                life: Path | None = None,
+                now: datetime | None = None) -> dict:
+    """建一个阻塞裁决点。dedupe_key 相同且仍 pending → 返回已有 gate
+    （result=already，不重复建、不重复阻塞计数）。"""
+    base = now or datetime.now()
+    gate = _build_new_gate(
+        question, options=options, kind=kind, topic=topic, unit_id=unit_id,
+        task_id=task_id, decider=decider, asked_by=asked_by,
+        timeout_policy=timeout_policy, default_option=default_option,
+        timeout=timeout, dedupe_key=dedupe_key, external=external, base=base)
+    _validate_new(gate)
+    if mirror_needs_human:
+        gate.mirrored_sig = "decision-gate:" + hashlib.sha256(
+            gate.gate_id.encode("utf-8")).hexdigest()[:16]
+
+    rotation: dict = {"rotated": False, "archive": None, "pruned": 0,
+                      "expired": [], "rotation_error": "",
+                      "config_error": "", "rotation_enabled": True}
+    outcome, error_response = _persist_gate_creation(
+        life, gate, base, rotation, asked_by)
+    if error_response is not None:
+        return error_response
+    _audit_rotated_expirations(life, rotation, base)
     gate = outcome["gate"]
     if outcome["result"] == "ok" and gate.mirrored_sig:
         _mirror_gate_needs_human(life, gate)
     return _finish(life, _gate_create_output(outcome, gate, rotation),
                    who=asked_by or "system", action="gate_create",
-                   target=gate.gate_id, now=now)
+                   target=gate.gate_id, now=base)
 
 
 # ── 查询与阻塞谓词 ───────────────────────────────────────────────────
@@ -682,6 +732,39 @@ def wiring_enabled() -> bool:
     return os.environ.get(_WIRING_ENV, "").strip().lower() in _TRUTHY
 
 
+def _orca_notice_question(ntype: str, subject: str, body: str) -> str:
+    """把 Orca 通知的 subject/body 合成给裁决人的问题文案。"""
+    question = subject or body or f"Orca worker {ntype or 'notice'} 待裁决"
+    if body and subject and body not in subject:
+        question = f"{subject}\n{body}"
+    return question
+
+
+def _orca_notice_dedupe_key(task_id: str, dispatch_id: str, ntype: str,
+                            approval_id: str, subject: str,
+                            body: str) -> str:
+    """task/dispatch/type/subject/body 哈希，同一条重复投递只建一个 gate。"""
+    dedupe_src = "|".join([
+        task_id, dispatch_id, ntype, approval_id, subject, body])
+    return "orca:" + hashlib.sha256(
+        dedupe_src.encode("utf-8")).hexdigest()[:24]
+
+
+def _orca_notice_external(notice: dict, ntype: str,
+                          approval_id: str) -> dict:
+    """透传给 gate.external 的 Orca 通知上下文字段。"""
+    return {
+        "source": "orca", "notice_type": ntype,
+        "dispatch_id": str(notice.get("dispatch_id") or ""),
+        "approval_id": approval_id,
+        "allowed_actions": [str(a) for a in
+                            notice.get("allowed_actions") or []],
+        "person_only": bool(notice.get("person_only")),
+        "message_id": str(notice.get("message_id") or ""),
+        "thread_id": str(notice.get("thread_id") or ""),
+    }
+
+
 def gate_from_orca_notice(notice: dict, *, topic: str = "",
                           unit_id: str = "",
                           life: Path | None = None) -> dict:
@@ -697,35 +780,24 @@ def gate_from_orca_notice(notice: dict, *, topic: str = "",
     kind = "permission" if ntype == "escalation" else "question"
     subject = str(notice.get("subject") or "").strip()
     body = str(notice.get("body") or "").strip()
-    question = subject or body or f"Orca worker {ntype or 'notice'} 待裁决"
-    if body and subject and body not in subject:
-        question = f"{subject}\n{body}"
+    question = _orca_notice_question(ntype, subject, body)
     task_id = str(notice.get("task_id") or "")
     approval_id = str(notice.get("approval_id") or "")
-    dedupe_src = "|".join([
-        task_id, str(notice.get("dispatch_id") or ""), ntype,
-        approval_id, subject, body])
+    dispatch_id = str(notice.get("dispatch_id") or "")
+    dedupe_key = _orca_notice_dedupe_key(
+        task_id, dispatch_id, ntype, approval_id, subject, body)
+    external = _orca_notice_external(notice, ntype, approval_id)
+    options = None if kind == "permission" else [
+        {"id": "provided", "label": "已提供所需信息（见裁决备注）"},
+        {"id": "proceed_without", "label": "无此信息继续（换路）"}]
+    # 绑定维度：unit_id 优先，其次 topic，再次 Orca task_id；
+    # 已有 topic/unit 绑定时不再用 task_id，避免无主维度歧义。
+    bound_task_id = "" if (topic or unit_id) else task_id
     return create_gate(
-        question, kind=kind,
-        options=None if kind == "permission" else [
-            {"id": "provided", "label": "已提供所需信息（见裁决备注）"},
-            {"id": "proceed_without", "label": "无此信息继续（换路）"}],
-        topic=topic, unit_id=unit_id,
-        task_id="" if (topic or unit_id) else task_id,
-        asked_by="orca-worker",
-        external={
-            "source": "orca", "notice_type": ntype,
-            "dispatch_id": str(notice.get("dispatch_id") or ""),
-            "approval_id": approval_id,
-            "allowed_actions": [str(a) for a in
-                                notice.get("allowed_actions") or []],
-            "person_only": bool(notice.get("person_only")),
-            "message_id": str(notice.get("message_id") or ""),
-            "thread_id": str(notice.get("thread_id") or ""),
-        },
-        dedupe_key="orca:" + hashlib.sha256(
-            dedupe_src.encode("utf-8")).hexdigest()[:24],
-        life=life)
+        question, kind=kind, options=options,
+        topic=topic, unit_id=unit_id, task_id=bound_task_id,
+        asked_by="orca-worker", external=external,
+        dedupe_key=dedupe_key, life=life)
 
 
 def install_orca_gate_sink(*, life: Path | None = None) -> bool:
@@ -766,55 +838,6 @@ def install_orca_gate_sink(*, life: Path | None = None) -> bool:
 # 不形成 blanket 放行：裁决后同调用再来会建新 gate 重新批。
 # 镜像 needs-human 清单让旧清单可见（裁决时 resolve_gate 同步收口）。
 
-_TOOL_APPROVAL_TIMEOUT_ENV = "AGENT_STACK_TOOL_APPROVAL_TIMEOUT_S"
-_TOOL_APPROVAL_DEFAULT_WAIT_S = 300.0
-#: 迟批 allow 可消费窗口：等待超时后人迟批，同一调用在窗口内
-#: 重试可原子 claim 这次批准（只消费一次）；超窗批准作废建新 gate。
-_TOOL_APPROVAL_CLAIM_WINDOW_ENV = "AGENT_STACK_TOOL_APPROVAL_CLAIM_WINDOW_S"
-_TOOL_APPROVAL_DEFAULT_CLAIM_WINDOW_S = 3600.0
-#: deny 负缓存窗口：同调用被拒后窗口内重试直接回 deny 不再建
-#: gate 刷审批；超窗可重新申请（情况可能已变）。
-_TOOL_APPROVAL_DENY_CACHE_ENV = "AGENT_STACK_TOOL_APPROVAL_DENY_CACHE_S"
-_TOOL_APPROVAL_DEFAULT_DENY_CACHE_S = 300.0
-
-
-def _env_seconds(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    try:
-        return max(0.0, float(raw)) if raw else default
-    except ValueError:  # noqa: swallow（写错退默认，不猜测放宽/缩短窗口）
-        return default
-
-
-def _claim_allow(life: Path | None, gate_id: str, fp: str) -> bool:
-    """原子 claim 一次 allow：锁内校验 resolved/allow/指纹/未消费
-    后写 claimed_at。并发同调用只有一个能 claim 成功，另一个
-    必须建新 gate 重新审批——批准只对一次执行有效。"""
-    state = {"ok": False}
-
-    def apply(gate: DecisionGate) -> bool:
-        if gate.status != "resolved":
-            return False
-        if str(gate.resolution.get("option") or "") != "allow":
-            return False
-        ext = gate.external if isinstance(gate.external, dict) else {}
-        if ext.get("claimed_at"):
-            return False
-        bound = str(ext.get("content_fingerprint") or "")
-        if fp and bound and bound != fp:
-            return False
-        gate.external = {**ext, "claimed_at": _fmt(None),
-                         "claim_count": int(ext.get("claim_count") or 0) + 1}
-        state["ok"] = True
-        return True
-
-    try:
-        _mutate(life, gate_id, apply)
-    except DecisionGateError:
-        return False
-    return state["ok"]
-
-
 _PRIOR_ROW_SKIP = object()
 
 
@@ -837,7 +860,7 @@ def _prior_row_context(row: dict, *, dedupe_key: str, fp: str):
 def _prior_allow_decision(life: Path | None, gate_id: str, fp: str,
                           age, claim_window: float):
     if age is not None and age <= claim_window:
-        if _claim_allow(life, gate_id, fp):
+        if _claim_allow(life, gate_id, fp, _mutate, _fmt, DecisionGateError):
             return {"decision": "allow", "gate_id": gate_id,
                     "detail": "迟批批准已原子消费（只对这一次"
                               "调用有效）",
@@ -908,44 +931,6 @@ def _prior_tool_decision(life: Path | None, dedupe_key: str,
     return None
 
 
-def _tool_approval_wait_s(explicit: float | None) -> float:
-    if explicit is not None:
-        return max(0.0, float(explicit))
-    raw = os.environ.get(_TOOL_APPROVAL_TIMEOUT_ENV, "").strip()
-    try:
-        return max(0.0, float(raw)) if raw \
-            else _TOOL_APPROVAL_DEFAULT_WAIT_S
-    except ValueError:  # noqa: swallow（等待时长写错退默认，不猜测缩短/放宽）
-        return _TOOL_APPROVAL_DEFAULT_WAIT_S
-
-
-def _tool_approval_fields(request: dict) -> tuple:
-    tool = str(request.get("tool") or "")
-    category = str(request.get("category") or "")
-    summary = str(request.get("arguments_summary") or "")
-    topic = str(request.get("topic") or "")
-    unit_id = str(request.get("unit_id") or "")
-    key = str(request.get("key") or "")
-    fp = str(request.get("content_fingerprint") or "")
-    if not unit_id and key:
-        parts = key.split(":")
-        unit_id = parts[1] if len(parts) >= 3 and parts[0] else ""
-    return tool, category, summary, topic, unit_id, key, fp
-
-
-def _tool_approval_question(request: dict, tool: str, category: str,
-                            summary: str, topic: str, unit_id: str,
-                            fp: str) -> str:
-    fp_line = f"内容指纹：{fp}\n" if fp else ""
-    return (f"工具审批：{tool}（{category}）"
-            f"{'，' + str(request.get('reason')) if request.get('reason') else ''}\n"
-            f"参数：{summary}\n"
-            f"{fp_line}"
-            f"来源 role={request.get('role') or '-'} "
-            f"topic={topic or '-'} unit={unit_id or '-'}。"
-            "allow 只批准这一次调用；deny 后模型换路继续。")
-
-
 def _create_tool_approval_gate(request: dict, *, tool: str, category: str,
                                summary: str, topic: str, unit_id: str,
                                key: str, fp: str, asked_by: str,
@@ -986,7 +971,7 @@ def _tool_approval_row_result(row: dict, gate_id: str, fp: str,
                                    "请重新发起审批")}
             # 原子 claim：并发等同一 gate 的两个调用只有一个
             # 能消费这次批准，另一个建新 gate 重新审批。
-            if not _claim_allow(life, gate_id, fp):
+            if not _claim_allow(life, gate_id, fp, _mutate, _fmt, DecisionGateError):
                 return {"decision": "deny", "gate_id": gate_id,
                         "detail": ("批准已被并发的同一调用消费"
                                    "（批准只对一次执行有效），"
@@ -1167,40 +1152,58 @@ def pushback_enabled() -> bool:
     return os.environ.get(_PUSHBACK_ENV, "").strip().lower() in _TRUTHY
 
 
+def _pushback_reason(gate: dict, option: str, note: str) -> str:
+    """回推给 Orca 的裁决理由（优先用户备注，截断 500 字）。"""
+    return (note or f"decision gate {gate.get('gate_id')} "
+            f"裁决：{option}")[:500]
+
+
+def _permission_pushback(gate: dict, ext: dict, option: str,
+                         reason: str) -> tuple[list, str]:
+    """permission 类 gate 的 approve/deny argv；不可回推时返回错误原因。"""
+    if option not in ("allow", "deny"):
+        return [], f"permission gate 选项 {option!r} 非 allow/deny"
+    if option == "allow" and ext.get("person_only"):
+        return [], ("Orca 标记 personOnly：只有人能在 Orca 里 allow，"
+                    "coordinator 回推会被拒，不试")
+    allowed = [str(a) for a in ext.get("allowed_actions") or []]
+    if allowed and option not in allowed:
+        return [], f"Orca allowedActions={allowed} 不含 {option}"
+    dispatch = str(ext.get("dispatch_id") or "")
+    approval = str(ext.get("approval_id") or "")
+    if not dispatch or not approval:
+        return [], ("escalation 未带 dispatch_id/approval_id，"
+                    "Orca approve/deny 无从定位（unsupported）")
+    verb = "approve" if option == "allow" else "deny"
+    return (["orchestration", verb, "--dispatch", dispatch,
+             "--prompt", approval, "--reason", reason, "--json"], "")
+
+
+def _question_pushback(gate: dict, ext: dict, option: str,
+                        reason: str) -> tuple[list, str]:
+    """question 类 gate 的 send --for argv；缺 message_id 时返回错误原因。"""
+    message_id = str(ext.get("message_id") or "")
+    if not message_id:
+        return [], ("question 未带 message_id，send --for 无从定位"
+                    "（unsupported）")
+    label = next((str(o.get("label") or o.get("id"))
+                  for o in gate.get("options") or []
+                  if str(o.get("id")) == option), option)
+    return (["orchestration", "send", "--for", message_id,
+             "--subject", f"decision gate 裁决：{label}"[:200],
+             "--body", reason, "--json"], "")
+
+
 def _pushback_argv(gate: dict, option: str, note: str) -> tuple[list, str]:
     """裁决 → Orca argv；无法回推返回 ([], unsupported 原因)。"""
     ext = gate.get("external") or {}
-    reason = (note or f"decision gate {gate.get('gate_id')} "
-              f"裁决：{option}")[:500]
-    if gate.get("kind") == "permission":
-        if option not in ("allow", "deny"):
-            return [], f"permission gate 选项 {option!r} 非 allow/deny"
-        if option == "allow" and ext.get("person_only"):
-            return [], ("Orca 标记 personOnly：只有人能在 Orca 里 allow，"
-                        "coordinator 回推会被拒，不试")
-        allowed = [str(a) for a in ext.get("allowed_actions") or []]
-        if allowed and option not in allowed:
-            return [], f"Orca allowedActions={allowed} 不含 {option}"
-        dispatch = str(ext.get("dispatch_id") or "")
-        approval = str(ext.get("approval_id") or "")
-        if not dispatch or not approval:
-            return [], ("escalation 未带 dispatch_id/approval_id，"
-                        "Orca approve/deny 无从定位（unsupported）")
-        verb = "approve" if option == "allow" else "deny"
-        return (["orchestration", verb, "--dispatch", dispatch,
-                 "--prompt", approval, "--reason", reason, "--json"], "")
-    if gate.get("kind") == "question":
-        message_id = str(ext.get("message_id") or "")
-        if not message_id:
-            return [], ("question 未带 message_id，send --for 无从定位"
-                        "（unsupported）")
-        label = next((str(o.get("label") or o.get("id"))
-                      for o in gate.get("options") or []
-                      if str(o.get("id")) == option), option)
-        return (["orchestration", "send", "--for", message_id,
-                 "--subject", f"decision gate 裁决：{label}"[:200],
-                 "--body", reason, "--json"], "")
-    return [], f"kind={gate.get('kind')!r} 无 Orca 回推命令面"
+    reason = _pushback_reason(gate, option, note)
+    kind = gate.get("kind")
+    if kind == "permission":
+        return _permission_pushback(gate, ext, option, reason)
+    if kind == "question":
+        return _question_pushback(gate, ext, option, reason)
+    return [], f"kind={kind!r} 无 Orca 回推命令面"
 
 
 def pushback_to_orca(gate: dict, option: str, *, by: str = "human",
@@ -1414,27 +1417,35 @@ _USAGE = """用法: decision_gate list
 创建 gate 走程序 API（create_gate），CLI 只做裁决面。"""
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    cmd = args[0] if args else "list"
-    rest = args[1:] if args else []
+def _extract_cli_note(rest: list[str]) -> tuple[str, list[str]]:
+    """从参数里取出 ``--note <text>``，返回 (note, 剩余参数)。"""
     note = ""
     if "--note" in rest:
         i = rest.index("--note")
         if i + 1 < len(rest):
             note, rest = rest[i + 1], rest[:i] + rest[i + 2:]
-    if cmd in ("list", "ls"):
-        out = list_gates()
-        if not out["items"]:
-            print("没有 pending decision gate。")
-        for g in out["items"]:
-            print(f"  [{g['gate_id']}] ({g['kind']}) {g['question'][:64]}")
-            print(f"    阻塞 topic={g['topic'] or '-'} "
-                  f"unit={g['unit_id'] or '-'} 裁决人 {g['decider']}"
-                  + (" · 已超时" if g["overdue"] else ""))
-            print("    选项：" + " / ".join(
-                f"{o['id']}={o['label']}" for o in g["options"]))
-        return 0
+    return note, rest
+
+
+def _print_gate_list(out: dict) -> None:
+    """打印 pending gate 列表（含超时标记与选项）。"""
+    if not out["items"]:
+        print("没有 pending decision gate。")
+        return
+    for g in out["items"]:
+        print(f"  [{g['gate_id']}] ({g['kind']}) {g['question'][:64]}")
+        print(f"    阻塞 topic={g['topic'] or '-'} "
+              f"unit={g['unit_id'] or '-'} 裁决人 {g['decider']}"
+              + (" · 已超时" if g["overdue"] else ""))
+        print("    选项：" + " / ".join(
+            f"{o['id']}={o['label']}" for o in g["options"]))
+
+
+def _run_cli_action(cmd: str, rest: list[str], note: str) -> int | None:
+    """执行 resolve/cancel/sweep 动作并打印结果。
+
+    命令不匹配（参数个数不对或未知动作）时返回 None，由调用方打印用法。
+    """
     if cmd == "resolve" and len(rest) == 2:
         out = resolve_gate(rest[0], rest[1], note=note)
     elif cmd == "cancel" and len(rest) == 1:
@@ -1444,13 +1455,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0
     else:
-        print(_USAGE, file=sys.stderr)
-        return 2
+        return None
     if out.get("ok"):
         print("✓ " + str(out.get("detail") or "ok"))
         return 0
     print("✗ " + str(out.get("why") or "失败"), file=sys.stderr)
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    cmd = args[0] if args else "list"
+    rest = args[1:] if args else []
+    note, rest = _extract_cli_note(rest)
+    if cmd in ("list", "ls"):
+        _print_gate_list(list_gates())
+        return 0
+    rc = _run_cli_action(cmd, rest, note)
+    if rc is None:
+        print(_USAGE, file=sys.stderr)
+        return 2
+    return rc
 
 
 if __name__ == "__main__":

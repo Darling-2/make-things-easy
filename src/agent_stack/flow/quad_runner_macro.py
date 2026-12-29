@@ -354,6 +354,113 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
 
 
 
+_PHASE_PROGRESS = {
+    "INIT": 0.0, "MICRO_PLANNING": 0.1, "EXPLORING": 0.25,
+    "AGGREGATING": 0.4, "MACRO_PLANNING": 0.5, "EXECUTING": 0.65,
+    "WAITING_CHILDREN": 0.8,
+}
+
+
+def _build_descendants(units: list) -> dict[str, list]:
+    """按 parent_id 聚合子单元，供子树终态占比统计。"""
+    descendants: dict[str, list] = {}
+    for unit in units:
+        descendants.setdefault(unit.parent_id or "", []).append(unit)
+    return descendants
+
+
+def _subtree_progress(descendants: dict, child) -> float | None:
+    """容器子看子树终态叶子占比；叶子看阶段序位；都没有返回 None。
+
+    封顶 0.8（阶段表最高值），未终态不冒充接近完成。
+    """
+    stack, total_n, terminal_n = [child], 0, 0
+    seen: set[str] = set()
+    while stack:
+        cur = stack.pop()
+        if cur.unit_id in seen:
+            continue
+        seen.add(cur.unit_id)
+        kids = descendants.get(cur.unit_id) or []
+        if kids:
+            stack.extend(kids)
+        else:
+            total_n += 1
+            if cur.terminal:
+                terminal_n += 1
+    if total_n > 1:
+        return terminal_n / total_n
+    return _PHASE_PROGRESS.get(str(child.phase or ""))
+
+
+def _build_rebalance_rows(children: list, parent_cap: float,
+                          descendants: dict) -> list[dict]:
+    """构造份额调剂输入行（含 token 用量与可选进度信号）。"""
+    rows = []
+    for child in children:
+        usage = child.usage or {}
+        row = {
+            "unit_id": child.unit_id, "phase": child.phase,
+            "control_state": child.control_state,
+            "spec": dict(child.spec or {}),
+            "usage_tokens": int(usage.get("tokens_in") or 0)
+            + int(usage.get("tokens_out") or 0),
+            "parent_cap_tokens": parent_cap,
+        }
+        progress = _subtree_progress(descendants, child)
+        if progress is not None:
+            row["progress_ratio"] = progress
+        rows.append(row)
+    return rows
+
+
+def _rebalance_verdict(TS, rows: list[dict]) -> dict:
+    """burn-rate 事前投影优先；无失衡再退回事后份额失衡判定。"""
+    verdict = TS.burn_rate_rebalance(rows)
+    if not verdict.get("imbalanced"):
+        verdict = TS.share_imbalance(rows)
+    return verdict
+
+
+def _auto_rebalance_request_id(u, verdict: dict) -> str:
+    """由父单元 epoch 与提议份额确定性生成幂等 request_id。"""
+    import hashlib
+    material = json.dumps(
+        {"parent": u.unit_id, "epoch": int(u.epoch),
+         "shares": verdict["proposed_shares"]},
+        ensure_ascii=False, sort_keys=True)
+    return "auto-rebalance-" + hashlib.sha256(
+        material.encode("utf-8")).hexdigest()[:20]
+
+
+def _submit_and_emit_rebalance(ctx: QuadContext, u: QuadUnit,
+                               verdict: dict, rid: str) -> None:
+    """走 governance 安全点队列提交调剂并立即执行，发自动调剂事件。"""
+    QI.submit_governance(
+        ctx.topics, ctx.topic, u.unit_id, "rebalance_shares",
+        {"shares": verdict["proposed_shares"],
+         "instruction": "份额失衡自动调剂（非破坏性）",
+         "source": verdict.get("source") or "share_imbalance",
+         "hungry": verdict.get("hungry") or []},
+        request_id=rid, who="control-plane")
+    results = QI.apply_pending_governance(ctx.topics, ctx.topic)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.surgery.auto_rebalance", "request_id": rid,
+        "hungry": verdict.get("hungry") or [],
+        "proposed_shares": verdict["proposed_shares"],
+        "results": [r for r in results if r.get("request_id") == rid]})
+
+
+def _emit_rebalance_error(ctx: QuadContext, u: QuadUnit, exc: Exception) -> None:
+    """自动调剂失败留错误事件；留痕本身失败也不阻断等待推进。"""
+    try:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.surgery.auto_rebalance_error",
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+    except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败也不阻断）
+        pass
+
+
 def _maybe_auto_rebalance(ctx: QuadContext, u: QuadUnit,
                           children: list) -> None:
     """份额失衡自动 rebalance（非破坏性）：饥饿子 + 可调剂来源才动。
@@ -371,86 +478,16 @@ def _maybe_auto_rebalance(ctx: QuadContext, u: QuadUnit,
         units = ctx.store.list()
         by_id = {x.unit_id: x for x in units}
         parent_cap = root_cap * BE.share_path(by_id, u.unit_id)
-        # 进度信号：容器子看子树终态占比，叶子看阶段序位（封顶
-        # 0.8，未终态不冒充接近完成）；无子树无阶段信号则不传，
-        # burn-rate 列 unknown 不编造速率。
-        phase_progress = {"INIT": 0.0, "MICRO_PLANNING": 0.1,
-                          "EXPLORING": 0.25, "AGGREGATING": 0.4,
-                          "MACRO_PLANNING": 0.5, "EXECUTING": 0.65,
-                          "WAITING_CHILDREN": 0.8}
-        descendants: dict[str, list] = {}
-        for unit in units:
-            descendants.setdefault(unit.parent_id or "", []).append(unit)
-
-        def _progress(child) -> float | None:
-            stack, total_n, terminal_n = [child], 0, 0
-            seen: set[str] = set()
-            while stack:
-                cur = stack.pop()
-                if cur.unit_id in seen:
-                    continue
-                seen.add(cur.unit_id)
-                kids = descendants.get(cur.unit_id) or []
-                if kids:
-                    stack.extend(kids)
-                else:
-                    total_n += 1
-                    if cur.terminal:
-                        terminal_n += 1
-            if total_n > 1:
-                return terminal_n / total_n
-            return phase_progress.get(str(child.phase or ""))
-
-        rows = []
-        for child in children:
-            usage = child.usage or {}
-            row = {
-                "unit_id": child.unit_id, "phase": child.phase,
-                "control_state": child.control_state,
-                "spec": dict(child.spec or {}),
-                "usage_tokens": int(usage.get("tokens_in") or 0)
-                + int(usage.get("tokens_out") or 0),
-                "parent_cap_tokens": parent_cap,
-            }
-            progress = _progress(child)
-            if progress is not None:
-                row["progress_ratio"] = progress
-            rows.append(row)
-        # burn-rate 事前投影优先（烧光前调剂），事后失衡兜底。
-        verdict = TS.burn_rate_rebalance(rows)
-        if not verdict.get("imbalanced"):
-            verdict = TS.share_imbalance(rows)
+        descendants = _build_descendants(units)
+        rows = _build_rebalance_rows(children, parent_cap, descendants)
+        verdict = _rebalance_verdict(TS, rows)
         if not verdict.get("imbalanced"):
             return
-        import hashlib
-        material = json.dumps(
-            {"parent": u.unit_id, "epoch": int(u.epoch),
-             "shares": verdict["proposed_shares"]},
-            ensure_ascii=False, sort_keys=True)
-        rid = "auto-rebalance-" + hashlib.sha256(
-            material.encode("utf-8")).hexdigest()[:20]
+        rid = _auto_rebalance_request_id(u, verdict)
         existing = {r.get("request_id") for r in
                     QI.list_governance(ctx.topics, ctx.topic)}
         if rid in existing:
             return
-        QI.submit_governance(
-            ctx.topics, ctx.topic, u.unit_id, "rebalance_shares",
-            {"shares": verdict["proposed_shares"],
-             "instruction": "份额失衡自动调剂（非破坏性）",
-             "source": verdict.get("source") or "share_imbalance",
-             "hungry": verdict.get("hungry") or []},
-            request_id=rid, who="control-plane")
-        results = QI.apply_pending_governance(ctx.topics, ctx.topic)
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.surgery.auto_rebalance", "request_id": rid,
-            "hungry": verdict.get("hungry") or [],
-            "proposed_shares": verdict["proposed_shares"],
-            "results": [r for r in results
-                        if r.get("request_id") == rid]})
+        _submit_and_emit_rebalance(ctx, u, verdict, rid)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动调剂失败留痕，不阻断等待推进）
-        try:
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.surgery.auto_rebalance_error",
-                "why": f"{type(exc).__name__}: {exc}"[:240]})
-        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败也不阻断）
-            pass
+        _emit_rebalance_error(ctx, u, exc)

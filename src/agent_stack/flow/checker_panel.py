@@ -191,6 +191,31 @@ def _tally(votes: list, weighted: bool) -> tuple:
     return ranked[0][0], ranked[0][1] / total, tie
 
 
+def _weight(v, weighted: bool) -> float:
+    """加权时取非负权重，否则每票权重 1。"""
+    return max(0.0, float(v.weight)) if weighted else 1.0
+
+
+def _confidence(conf_pool: list, weighted: bool) -> float:
+    """胜方（或指定）票的加权平均置信度；空池/零权重记 0。"""
+    if not conf_pool:
+        return 0.0
+    wsum = sum(_weight(v, weighted) for v in conf_pool)
+    if wsum <= 0:
+        return 0.0
+    return sum(v.confidence * _weight(v, weighted)
+               for v in conf_pool) / wsum
+
+
+def _panel_meta(meta: Optional[dict], weighted: bool, tie: bool,
+                downgraded: bool, winner: str, share: float) -> dict:
+    m = dict(meta or {})
+    m.update({"weighted": weighted, "tie": tie,
+              "pass_downgraded_by_defects": downgraded,
+              "winner": winner, "winner_share": round(share, 4)})
+    return m
+
+
 def _panel(votes: list, topology: str, *, weighted: bool = False,
            defect_votes: Optional[list] = None,
            confidence_votes: Optional[list] = None,
@@ -218,18 +243,8 @@ def _panel(votes: list, topology: str, *, weighted: bool = False,
         downgraded = True
     conf_pool = confidence_votes if confidence_votes is not None else \
         [v for v in valid if v.word == winner]
-    if conf_pool:
-        wsum = sum(max(0.0, float(v.weight)) if weighted else 1.0
-                   for v in conf_pool)
-        confidence = (sum(v.confidence *
-                          (max(0.0, float(v.weight)) if weighted else 1.0)
-                          for v in conf_pool) / wsum) if wsum > 0 else 0.0
-    else:
-        confidence = 0.0
-    m = dict(meta or {})
-    m.update({"weighted": weighted, "tie": tie,
-              "pass_downgraded_by_defects": downgraded,
-              "winner": winner, "winner_share": round(share, 4)})
+    confidence = _confidence(conf_pool, weighted)
+    m = _panel_meta(meta, weighted, tie, downgraded, winner, share)
     return PanelVerdict(
         conclusion=conclusion, topology=topology,
         disagreement_rate=round(1.0 - share, 4),
@@ -257,6 +272,41 @@ def mixture_aggregate(votes: Iterable[PanelVote], *,
                   defect_votes=vs, confidence_votes=valid)
 
 
+def _revise_valid(valid: list,
+                  revise: Callable[[PanelVote, list], PanelVote]) -> list:
+    """每位有效 checker 收到其他人的缺陷并集后复判。"""
+    revised: list = []
+    for v in valid:
+        others = [o for o in valid if o is not v]
+        revised.append(revise(v, _union_defects(others)))
+    return revised
+
+
+def _normalize_judge_word(word: str) -> str:
+    """裁判词归一到 pass/reject/manual；非法词交人（manual）。"""
+    if word in _PASS:
+        return "pass"
+    if word in _REJECT:
+        return "reject"
+    if word != "manual":
+        return "manual"
+    return word
+
+
+def _apply_judge_verdict(second: PanelVerdict, revised: list,
+                         judge: Callable[[list, PanelVerdict], str]) -> None:
+    """裁判给结论；pass 但并集有硬缺陷时降级 manual 并留痕。"""
+    word = str(judge(revised, second) or "").strip().lower()
+    word = _normalize_judge_word(word)
+    hard = [d for d in second.defects if d.defect.severity != "minor"]
+    second.meta["judge_word"] = word
+    if word == "pass" and hard:
+        second.conclusion = "manual"
+        second.meta["judge_pass_blocked_by_defects"] = True
+    else:
+        second.conclusion = word
+
+
 def debate_judge(votes: Iterable[PanelVote],
                  revise: Callable[[PanelVote, list], PanelVote],
                  *, judge: Optional[Callable[[list, PanelVerdict], str]]
@@ -277,10 +327,7 @@ def debate_judge(votes: Iterable[PanelVote],
             "no_valid_votes" if first.valid_votes == 0 else "unanimous")
         return first
     valid = [v for v in vs if v.word != "infra"]
-    revised: list = []
-    for v in valid:
-        others = [o for o in valid if o is not v]
-        revised.append(revise(v, _union_defects(others)))
+    revised = _revise_valid(valid, revise)
     second = _panel(revised, "debate", weighted=weighted, rounds=2)
     second.votes = vs + revised          # 两轮原判都留痕
     second.infra_votes = first.infra_votes
@@ -289,18 +336,5 @@ def debate_judge(votes: Iterable[PanelVote],
         "disagreement_rate": first.disagreement_rate}
     if judge is not None and (second.meta.get("tie")
                               or second.disagreement_rate > 0):
-        word = str(judge(revised, second) or "").strip().lower()
-        if word in _PASS:
-            word = "pass"
-        elif word in _REJECT:
-            word = "reject"
-        elif word != "manual":
-            word = "manual"              # judge 没给出合法词：交人，不猜
-        hard = [d for d in second.defects if d.defect.severity != "minor"]
-        second.meta["judge_word"] = word
-        if word == "pass" and hard:
-            second.conclusion = "manual"
-            second.meta["judge_pass_blocked_by_defects"] = True
-        else:
-            second.conclusion = word
+        _apply_judge_verdict(second, revised, judge)
     return second

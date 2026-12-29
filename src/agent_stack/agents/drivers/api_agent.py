@@ -1348,20 +1348,86 @@ class ApiAgent:
                      req.model or self.model)),
                  **_supply_meta(supply_chain)}, compressor))
 
+    def _initial_messages(self, req: RunRequest, tools: list) -> list[dict]:
+        """组装 system（若有）+ 带工具说明的首条 user 消息。"""
+        messages: list[dict] = []
+        if self.system_prompt:
+            messages.append({"role": "system", "content": self.system_prompt})
+        prompt = req.prompt + (self._tool_help(tools) if tools
+                               or self._mcp_errors else "")
+        messages.append({"role": "user", "content": prompt})
+        return messages
+
+    def _shutdown_result(self, req: RunRequest, started: float, last: str,
+                         messages: list[dict], compressor) -> RunResult:
+        """循环中收到停机信号时的停止结果。"""
+        return RunResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
+                         out=last, model=req.model or self.model,
+                         elapsed=round(time.time() - started, 1),
+                         error=f"停止中：{SHUTDOWN.reason()}",
+                         conversation=messages,
+                         meta=_with_compress(
+                             {"protocol": PROTOCOL,
+                              "backend": "api-default-agent"},
+                             compressor))
+
+    def _process_step_outcome(self, req: RunRequest, outcome: dict, *,
+                              tools: list, messages: list[dict],
+                              compressor, step: int, started: float,
+                              supply_chain: list[dict], last: str):
+        """处理单步调用结果。
+
+        返回 `(last, messages, terminal, total_in, total_out, sid)`：
+        `terminal` 非 None 表示应直接结束循环并返回该 RunResult；为 None
+        表示继续下一步（工具执行/文本动作）。token 计数与会话 id 始终回传，
+        供下一轮 `_call_step` 使用。
+        """
+        data = outcome["data"]
+        content = outcome["content"]
+        parse_error = outcome["parse_error"]
+        tool_calls = outcome["tool_calls"]
+        total_in = outcome["total_in"]
+        total_out = outcome["total_out"]
+        sid = outcome["sid"]
+        messages = outcome["messages"]
+        if parse_error:
+            terminal = self._parse_failure_result(
+                req, last=last, total_in=total_in, total_out=total_out,
+                started=started, parse_error=parse_error,
+                messages=messages, compressor=compressor, step=step)
+            return last, messages, terminal, total_in, total_out, sid
+        last = content
+        if tool_calls:
+            if not tools:
+                if not content:
+                    terminal = self._tool_disabled_result(
+                        req, last=last, total_in=total_in,
+                        total_out=total_out, started=started,
+                        messages=messages, compressor=compressor,
+                        step=step)
+                    return last, messages, terminal, total_in, total_out, sid
+            else:
+                self._run_native_tool_calls(
+                    req, content, tool_calls, tools, messages)
+                return last, messages, None, total_in, total_out, sid
+        if self._apply_text_tool_action(req, content, tools, messages):
+            return last, messages, None, total_in, total_out, sid
+        messages.append({"role": "assistant", "content": content})
+        terminal = self._final_text_result(
+            req, data, content, sid=sid, total_in=total_in,
+            total_out=total_out, started=started, messages=messages,
+            compressor=compressor, step=step, supply_chain=supply_chain)
+        return last, messages, terminal, total_in, total_out, sid
+
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
         self._approval_log = []
         preflight = self._preflight_error(req)
         if preflight is not None:
             return preflight
-        messages: list[dict] = []
-        if self.system_prompt:
-            messages.append({"role": "system", "content": self.system_prompt})
         tools = self._allowed_tools()
         tool_schemas = self._tool_schemas(tools)
-        prompt = req.prompt + (self._tool_help(tools) if tools
-                               or self._mcp_errors else "")
-        messages.append({"role": "user", "content": prompt})
+        messages = self._initial_messages(req, tools)
         budget = int(req.timeout or self.timeout_s)
         deadline = started + budget
         compressor = self._make_compressor(req, deadline)
@@ -1373,15 +1439,8 @@ class ApiAgent:
         steps = self.max_steps if tools else 1
         for step in range(1, steps + 1):
             if SHUTDOWN.requested():
-                return RunResult(rc=SHUTDOWN.STOPPED_RC, stopped=True,
-                                 out=last, model=req.model or self.model,
-                                 elapsed=round(time.time() - started, 1),
-                                 error=f"停止中：{SHUTDOWN.reason()}",
-                                 conversation=messages,
-                                 meta=_with_compress(
-                                     {"protocol": PROTOCOL,
-                                      "backend": "api-default-agent"},
-                                     compressor))
+                return self._shutdown_result(
+                    req, started, last, messages, compressor)
             if compressor is not None:
                 messages, _cev = compressor.maybe_compress(messages)
             failure, outcome = self._call_step(
@@ -1391,39 +1450,13 @@ class ApiAgent:
                 last=last, total_in=total_in, total_out=total_out, sid=sid)
             if failure is not None:
                 return failure
-            data = outcome["data"]
-            content = outcome["content"]
-            parse_error = outcome["parse_error"]
-            tool_calls = outcome["tool_calls"]
-            total_in = outcome["total_in"]
-            total_out = outcome["total_out"]
-            sid = outcome["sid"]
-            messages = outcome["messages"]
-            if parse_error:
-                return self._parse_failure_result(
-                    req, last=last, total_in=total_in, total_out=total_out,
-                    started=started, parse_error=parse_error,
-                    messages=messages, compressor=compressor, step=step)
-            last = content
-            if tool_calls:
-                if not tools:
-                    if not content:
-                        return self._tool_disabled_result(
-                            req, last=last, total_in=total_in,
-                            total_out=total_out, started=started,
-                            messages=messages, compressor=compressor,
-                            step=step)
-                else:
-                    self._run_native_tool_calls(
-                        req, content, tool_calls, tools, messages)
-                    continue
-            if self._apply_text_tool_action(req, content, tools, messages):
-                continue
-            messages.append({"role": "assistant", "content": content})
-            return self._final_text_result(
-                req, data, content, sid=sid, total_in=total_in,
-                total_out=total_out, started=started, messages=messages,
-                compressor=compressor, step=step, supply_chain=supply_chain)
+            (last, messages, terminal, total_in, total_out,
+             sid) = self._process_step_outcome(
+                req, outcome, tools=tools, messages=messages,
+                compressor=compressor, step=step, started=started,
+                supply_chain=supply_chain, last=last)
+            if terminal is not None:
+                return terminal
         return RunResult(
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,

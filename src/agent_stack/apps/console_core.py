@@ -239,6 +239,41 @@ def units(*, refresh: bool = False) -> list[dict]:
 
 
 # ── 总览 ────────────────────────────────────────────────────
+def _series_row_bucket(r: dict, edge: float, minutes: int):
+    """判定一条模型调用行的去向。
+
+    返回 (kind, index, ts)："bad"=时间戳不可解析（计 skipped）；
+    "skip"=探活/本机拦截/超出窗口（不进桶）；"ok"=index 为桶下标、ts 已解析。
+    """
+    if r.get("probe") or r.get("local"):
+        return "skip", None, 0.0
+    try:
+        ts = float(r.get("ts") or 0)
+    except (TypeError, ValueError):
+        return "bad", None, 0.0
+    back = int((edge - ts) // 60)
+    if back < 0:
+        back = 0
+    if back >= minutes:
+        return "skip", None, ts
+    return "ok", minutes - 1 - back, ts
+
+
+def _series_totals(buckets: list, unknown: int, newest: float,
+                   now: float) -> dict:
+    """从分钟桶汇总总量、峰值、token 下界与最后调用年龄。"""
+    return {
+        "buckets": buckets,
+        "total": sum(b["ok"] for b in buckets),
+        "fail": sum(b["fail"] for b in buckets),
+        "peak": max((b["ok"] + b["fail"]) for b in buckets),
+        "tokens_total": sum(b["tokens"] for b in buckets),
+        "tokens_rows_unknown": unknown,
+        "tokens_known": unknown == 0,
+        "last_age_s": int(now - newest) if newest else None,
+    }
+
+
 def _call_series(*, minutes: int = 60) -> dict:
     """近 N 分钟、按分钟分桶的模型调用——控制台顶部「生命带」的数据。
 
@@ -269,19 +304,13 @@ def _call_series(*, minutes: int = 60) -> dict:
         newest = 0.0
         unknown = 0
         for r in U.rows(minutes * 60):
-            if r.get("probe") or r.get("local"):
-                continue
-            try:
-                ts = float(r.get("ts") or 0)
-            except (TypeError, ValueError):
+            kind, idx, ts = _series_row_bucket(r, edge, minutes)
+            if kind == "bad":
                 out["skipped"] += 1        # 读不懂 ≠ 没发生：单独报数，不静默丢
                 continue
-            back = int((edge - ts) // 60)
-            if back < 0:
-                back = 0
-            if back >= minutes:
+            if kind == "skip":
                 continue
-            bucket = buckets[minutes - 1 - back]
+            bucket = buckets[idx]
             bucket["ok" if r.get("ok") else "fail"] += 1
             if U.tokens_known(r):
                 bucket["tokens"] += (int(r.get("in_tok") or 0)
@@ -289,14 +318,7 @@ def _call_series(*, minutes: int = 60) -> dict:
             else:
                 unknown += 1
             newest = max(newest, ts)
-        out["buckets"] = buckets
-        out["total"] = sum(b["ok"] for b in buckets)
-        out["fail"] = sum(b["fail"] for b in buckets)
-        out["peak"] = max((b["ok"] + b["fail"]) for b in buckets)
-        out["tokens_total"] = sum(b["tokens"] for b in buckets)
-        out["tokens_rows_unknown"] = unknown
-        out["tokens_known"] = unknown == 0
-        out["last_age_s"] = int(now - newest) if newest else None
+        out.update(_series_totals(buckets, unknown, newest, now))
         out["ok"] = True
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {exc}"
@@ -367,6 +389,32 @@ def _selfheal_summary(*, limit: int = 4) -> dict:
     return out
 
 
+def _outbox_recipient_names(action: dict) -> list:
+    """从动作的 recipients 抽名称/地址（非字典条目忽略）。"""
+    recipients = action.get("recipients") or []
+    return [str(r.get("name") or r.get("address") or "")
+            for r in recipients if isinstance(r, dict)]
+
+
+def _outbox_item(x: dict) -> dict:
+    """单条待审批外部动作的看板行（摘要与收件人截断）。"""
+    action = x.get("action") or {}
+    recipients = action.get("recipients") or []
+    names = _outbox_recipient_names(action)
+    return {
+        "topic": x.get("topic") or "",
+        "id": x.get("id") or "",
+        "reason": str(x.get("reason") or "")[:160],
+        "prepared_at": str(x.get("prepared_at") or ""),
+        "summary": (f"{len(recipients)} 位收件人 · "
+                    f"{action.get('channel') or '?'} · "
+                    f"{(action.get('subject') or '')[:60]}"),
+        "recipients": names[:12],
+        "body": str(action.get("body") or "")[:400],
+        "min_records": action.get("min_records") or 0,
+    }
+
+
 def _outbox_items(*, limit: int = 12) -> dict:
     """待审批的外部联系动作（只读列表；批准/拒绝走 action）。"""
     from agent_stack.store.outbox import Outbox
@@ -376,23 +424,7 @@ def _outbox_items(*, limit: int = 12) -> dict:
                 if str(x.get("state") or "") == "awaiting_approval"]
         rows.sort(key=lambda x: str(x.get("prepared_at") or ""), reverse=True)
         out["count"] = len(rows)
-        for x in rows[:limit]:
-            action = x.get("action") or {}
-            recipients = action.get("recipients") or []
-            names = [str(r.get("name") or r.get("address") or "")
-                     for r in recipients if isinstance(r, dict)]
-            out["items"].append({
-                "topic": x.get("topic") or "",
-                "id": x.get("id") or "",
-                "reason": str(x.get("reason") or "")[:160],
-                "prepared_at": str(x.get("prepared_at") or ""),
-                "summary": (f"{len(recipients)} 位收件人 · "
-                            f"{action.get('channel') or '?'} · "
-                            f"{(action.get('subject') or '')[:60]}"),
-                "recipients": names[:12],
-                "body": str(action.get("body") or "")[:400],
-                "min_records": action.get("min_records") or 0,
-            })
+        out["items"] = [_outbox_item(x) for x in rows[:limit]]
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到审批包：看板显示未知，不影响 CLI）
         out["unreadable"] = f"{type(exc).__name__}: {exc}"
     return out

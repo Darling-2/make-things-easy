@@ -158,8 +158,8 @@ def _aggregate_kinds(
     return kinds, models_of
 
 
-def _build_provider_limit(provider: str, ks: list[str], models: list[str],
-                          e, ccfg: dict, pcfg: dict) -> _RES.ProviderLimit:
+def _kind_rate_defaults(ks: list[str], ccfg: dict, pcfg: dict):
+    """按供应类型（magpie/cli/普通 api）给并发上限与最小间隔默认值。"""
     cli = any(k in ("cli", "hermes", "command") for k in ks)
     magpie = any(k == "magpie" for k in ks)
     if magpie:
@@ -172,9 +172,15 @@ def _build_provider_limit(provider: str, ks: list[str], models: list[str],
     else:
         max_inflight = int(ccfg.get("api_max_inflight", 4))
         min_gap = float(ccfg.get("api_min_gap_s", 0.25))
-    initial = int(ccfg.get("initial_inflight", 1))
-    rpm = 0
-    increase_after = 0
+    return max_inflight, min_gap
+
+
+def _apply_explicit_limit(e, max_inflight: int, initial: int,
+                           min_gap: float, rpm: int, increase_after: int):
+    """显式 provider_limits 覆盖默认值；返回更新后的字段与来源标记。
+
+    `gap_explicit` 表示最小间隔由显式配置给定，后续参考节奏不得覆盖它。
+    """
     gap_explicit = False
     source = "default"
     if isinstance(e, dict):
@@ -186,13 +192,15 @@ def _build_provider_limit(provider: str, ks: list[str], models: list[str],
             gap_explicit = True
         rpm = int(e.get("rpm", rpm))
         increase_after = int(e.get("increase_after", increase_after))
+    return (max_inflight, initial, min_gap, rpm, increase_after,
+            gap_explicit, source)
 
-    ref = _PRIOR.get(provider, models)
-    prior_rpm = int(ref.rpm or 0)
-    prior_spacing = round(float(ref.spacing_s or 0.0), 3)
-    learned = round(float(ref.learned_spacing_s or 0.0), 3)
-    ref_spacing = float(ref.effective_spacing_s or 0.0)
 
+def _blend_reference_rhythm(*, source: str, rpm: int, min_gap: float,
+                            gap_explicit: bool, prior_rpm: int,
+                            ref_spacing: float, learned: float,
+                            ref_origin: str) -> tuple[int, float, str]:
+    """把历史/学到的节奏参考与显式配置融合，返回 (rpm, min_gap, source)。"""
     if source != "explicit":
         if prior_rpm > 0:
             rpm = rpm or prior_rpm
@@ -200,15 +208,39 @@ def _build_provider_limit(provider: str, ks: list[str], models: list[str],
             min_gap = max(min_gap, ref_spacing)
         if learned > 0:
             source = "learned"
-        elif ref.origin:
-            source = ref.origin
-    else:
-        if rpm > 0 and not gap_explicit:
-            min_gap = max(min_gap, 60.0 / float(rpm))
-        elif not gap_explicit and ref_spacing > 0:
-            min_gap = max(min_gap, ref_spacing)
-        if rpm == 0 and prior_rpm > 0:
-            rpm = prior_rpm
+        elif ref_origin:
+            source = ref_origin
+        return rpm, min_gap, source
+
+    if rpm > 0 and not gap_explicit:
+        min_gap = max(min_gap, 60.0 / float(rpm))
+    elif not gap_explicit and ref_spacing > 0:
+        min_gap = max(min_gap, ref_spacing)
+    if rpm == 0 and prior_rpm > 0:
+        rpm = prior_rpm
+    return rpm, min_gap, source
+
+
+def _build_provider_limit(provider: str, ks: list[str], models: list[str],
+                          e, ccfg: dict, pcfg: dict) -> _RES.ProviderLimit:
+    max_inflight, min_gap = _kind_rate_defaults(ks, ccfg, pcfg)
+    initial = int(ccfg.get("initial_inflight", 1))
+    rpm = 0
+    increase_after = 0
+    (max_inflight, initial, min_gap, rpm, increase_after,
+     gap_explicit, source) = _apply_explicit_limit(
+        e, max_inflight, initial, min_gap, rpm, increase_after)
+
+    ref = _PRIOR.get(provider, models)
+    prior_rpm = int(ref.rpm or 0)
+    prior_spacing = round(float(ref.spacing_s or 0.0), 3)
+    learned = round(float(ref.learned_spacing_s or 0.0), 3)
+    ref_spacing = float(ref.effective_spacing_s or 0.0)
+
+    rpm, min_gap, source = _blend_reference_rhythm(
+        source=source, rpm=rpm, min_gap=min_gap, gap_explicit=gap_explicit,
+        prior_rpm=prior_rpm, ref_spacing=ref_spacing, learned=learned,
+        ref_origin=ref.origin)
 
     return _RES.ProviderLimit(
         max_inflight=max(1, max_inflight),

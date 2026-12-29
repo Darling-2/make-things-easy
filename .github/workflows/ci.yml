@@ -88,3 +88,125 @@ jobs:
           name: ci-log-${{ matrix.os }}-${{ matrix.python-version }}
           path: run-local.log
           if-no-files-found: ignore
+
+  # 真实构建 + 干净 venv 安装 + 入口自检。清单漂移的秒级断言在
+  # tests/unit/test_packaging_smoke.py；本 job 验证"从源码构建的产物"
+  # 确实带齐 dashboard/roles/config 资产、不混本机运行态文件，且装完
+  # console 入口可跑、资源可物化。核心 dependencies 为空，--no-deps 即完整安装。
+  packaging-smoke:
+    name: 打包冒烟（sdist/wheel + 干净 venv + 入口）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: 注入本机运行态文件（负向：验证 MANIFEST exclude）
+        run: |
+          printf '{"_ci_marker": "must-not-be-packaged"}\n' > config/agents.json
+          printf '{"_ci_marker": "must-not-be-packaged"}\n' > config/hermes-profiles.json
+      - name: 安装构建工具
+        run: python -m pip install --disable-pip-version-check build
+      - name: 构建 sdist 与 wheel
+        run: python -m build
+      - name: 校验 sdist/wheel 资产与本机文件排除
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import glob, tarfile, zipfile
+
+          required = [
+              "config/frozen.json",
+              "config/capabilities.example.json",
+              "config/stack.env.example",
+              "config/schemas/runtime.schema.json",
+              "roles/executor.md",
+              "roles/scribe.md",
+              "dashboard/console.html",
+              "dashboard/console.js",
+              "dashboard/manifest.webmanifest",
+              "dashboard/icon-192.png",
+              "dashboard/vendor/light-ui/light-ui.js",
+              "dashboard/vendor/light-ui/LICENSE",
+          ]
+          local = [
+              "config/agents.json",
+              "config/hermes-profiles.json",
+              "config/life.json",
+              "config/capabilities.json",
+          ]
+
+          sd = sorted(glob.glob("dist/*.tar.gz"))
+          assert sd, "缺少 sdist"
+          with tarfile.open(sd[0]) as tf:
+              names = {n.lstrip("./") for n in tf.getnames()}
+          def in_sdist(rel):
+              return any(n.endswith("/" + rel) or n == rel for n in names)
+          miss = [r for r in required if not in_sdist(r)]
+          assert not miss, f"sdist 缺资产: {miss}"
+          leaked = [r for r in local if in_sdist(r)]
+          assert not leaked, f"sdist 混入本机运行态文件: {leaked}"
+          assert not any("config/private/" in n for n in names), "sdist 混入 config/private"
+
+          wh = sorted(glob.glob("dist/*.whl"))
+          assert wh, "缺少 wheel"
+          with zipfile.ZipFile(wh[0]) as zf:
+              wnames = zf.namelist()
+          def in_wheel(rel):
+              return any(n.endswith("share/agent-stack/" + rel) for n in wnames)
+          miss_w = [r for r in required if not in_wheel(r)]
+          assert not miss_w, f"wheel 缺资产: {miss_w}"
+          leaked_w = [r for r in local if in_wheel(r)]
+          assert not leaked_w, f"wheel 混入本机运行态文件: {leaked_w}"
+          assert any(n.endswith(".dist-info/entry_points.txt")
+                     for n in wnames), "wheel 缺 entry_points"
+          print(f"打包产物校验通过：{sd[0]} / {wh[0]}")
+          PY
+      - name: 干净 venv 安装 wheel（核心零依赖）
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/as-venv
+          /tmp/as-venv/bin/python -m pip install --disable-pip-version-check --no-deps dist/*.whl
+      - name: 入口自检（--help / 隔离 HOME 只读检查 / 资源物化）
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/as-venv/bin/agent-stack-bootstrap --help >/dev/null
+          rm -rf /tmp/as-home /tmp/as-xdg
+          XDG_CONFIG_HOME=/tmp/as-xdg AGENT_STACK_HOME=/tmp/as-home \
+            /tmp/as-venv/bin/agent-stack-bootstrap --check --json \
+            > /tmp/as-check.json
+          /tmp/as-venv/bin/python - <<'PY'
+          import json, tempfile, pathlib
+          from agent_stack.apps import discovery, bootstrap
+
+          root = discovery.resource_root()
+          assert root is not None and (root / "config" / "frozen.json").is_file(), root
+          missing = [r for r in discovery.REQUIRED_RESOURCES
+                     if not (root / r).is_file()]
+          assert not missing, f"wheel 缺资源: {missing}"
+
+          with tempfile.TemporaryDirectory() as td:
+              base = pathlib.Path(td) / "usercfg"
+              acts = bootstrap.materialize_resources(base)
+              assert acts and acts[0]["action"] == "materialized", acts
+              assert all((base / r).is_file()
+                         for r in discovery.REQUIRED_RESOURCES)
+              again = bootstrap.materialize_resources(base)
+              assert again[0]["action"] == "exists", again
+
+          data = json.load(open("/tmp/as-check.json", encoding="utf-8"))
+          inst = data["matrix"]["install"]
+          assert data["install_mode"] == "user-config", data["install_mode"]
+          assert inst["resources_present"] is True, inst
+          print(f"入口与物化自检通过：{len(discovery.REQUIRED_RESOURCES)} 项 "
+                f"资源 @ {root}")
+          PY
+      - name: 清理注入的本机文件
+        if: always()
+        run: rm -f config/agents.json config/hermes-profiles.json

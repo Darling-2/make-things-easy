@@ -258,6 +258,19 @@ def _auth_error_note(last_err: str, *, gateway: bool) -> tuple[str, str] | None:
     return None
 
 
+def _new_failure_state(last_err: str, stale_busy: bool,
+                       gateway: bool) -> tuple[str, str]:
+    """最近一次失败的归因：鉴权错误优先；超时过久按可恢复；否则忙/失败。"""
+    auth = _auth_error_note(last_err, gateway=gateway)
+    if auth is not None:
+        return auth
+    if stale_busy:
+        return "unlisted", "最近一次失败已超过 6 小时，按可恢复处理"
+    if gateway:
+        return "busy", "网关最近一次 429/5xx/超时（忙，不是停用）"
+    return "busy", "最近一次调用失败（429/5xx/超时）"
+
+
 def _state_of(row: dict, gw: dict, st: dict) -> tuple[str, str]:
     """返回 (state, note)。state 词表与 model-rank.json 一致。"""
     mid, plat = str(row["model_id"]), str(row["platform"])
@@ -276,47 +289,45 @@ def _state_of(row: dict, gw: dict, st: dict) -> tuple[str, str]:
     if g and avail is not False:
         if fail_newer:
             # 网关列了它但最近一次是失败：按错误类型判
-            auth = _auth_error_note(last_err, gateway=True)
-            if auth is not None:
-                return auth
-            if stale_busy:
-                return "unlisted", "最近一次失败已超过 6 小时，按可恢复处理"
-            return "busy", "网关最近一次 429/5xx/超时（忙，不是停用）"
+            return _new_failure_state(last_err, stale_busy, gateway=True)
         return "ok", "网关目录可用"
     if recent_ok and not fail_newer:
         return "unlisted", "网关规范名没列出，但最近一次调用成功"
+    # 网关外的鉴权错误优先于"是否新失败"判定。
     auth = _auth_error_note(last_err, gateway=False)
     if auth is not None:
         return auth
     if fail_newer:
-        if stale_busy:
-            return "unlisted", "最近一次失败已超过 6 小时，按可恢复处理"
-        return "busy", "最近一次调用失败（429/5xx/超时）"
+        return _new_failure_state(last_err, stale_busy, gateway=False)
     if row.get("key_id") or plat in _KEYED_PLATFORMS or g:
         # 有 key / 网关认识这个平台：乐观（运行时冷却兜底）
         return "unlisted", "有凭据/网关认识，但暂未观测到调用"
     return "no_key", "平台没配密钥（留档）"
 
 
-def _limits_of(row: dict) -> dict:
-    """DB + 官方覆盖 → 逐模型限额。返回空 dict = 不限。"""
-    mid, plat = str(row["model_id"]), str(row["platform"])
-    out = {}
+def _db_limits(row: dict) -> dict:
+    """freeapi.db 里的逐模型限速字段（非法值跳过该字段）。"""
+    out: dict = {}
     for k in ("rpm", "rpd", "tpm", "tpd"):
         v = row.get(f"{k}_limit")
-        if v is not None:
-            try:
-                v = int(v)
-            except (TypeError, ValueError):  # noqa: swallow（丢这一个限速字段的本地覆盖：该模型其余字段照常入库，上游声明值仍在，冷却逻辑用默认值兜底）
-                continue
-            if v > 0:
-                out[k] = v
-    # 官方覆盖：按 (平台, 模型) 精确 → (平台, 通配) → 取更紧的
+        if v is None:
+            continue
+        try:
+            v = int(v)
+        except (TypeError, ValueError):  # noqa: swallow（丢这一个限速字段的本地覆盖：该模型其余字段照常入库，上游声明值仍在，冷却逻辑用默认值兜底）
+            continue
+        if v > 0:
+            out[k] = v
+    return out
+
+
+def _official_limits(mid: str, plat: str, out: dict) -> None:
+    """官方覆盖：按 (平台, 模型) 精确 → (平台, 通配) 匹配，取更紧的限额。"""
     for (p, pattern), spec in OFFICIAL_LIMITS.items():
         if p != plat:
             continue
         if pattern != "*" and not (pattern == mid or
-                                   (pattern.endswith(":free") and mid.endswith(":free"))):
+                                  (pattern.endswith(":free") and mid.endswith(":free"))):
             continue
         for k in ("rpm", "rpd", "tpm", "tpd"):
             if spec.get(k) is None:
@@ -325,6 +336,13 @@ def _limits_of(row: dict) -> dict:
             out[k] = min(int(spec[k]), cur) if cur else int(spec[k])
         out.setdefault("daily_reset", spec.get("daily_reset") or "utc")
         out["source"] = spec.get("source") or "freeapi.db"
+
+
+def _limits_of(row: dict) -> dict:
+    """DB + 官方覆盖 → 逐模型限额。返回空 dict = 不限。"""
+    mid, plat = str(row["model_id"]), str(row["platform"])
+    out = _db_limits(row)
+    _official_limits(mid, plat, out)
     if out:
         out.setdefault("daily_reset", "utc")
         out.setdefault("source", "freeapi.db")
@@ -390,14 +408,15 @@ def _supply_stats() -> dict:
     return out
 
 
-def _append_kind_scores(scored: dict, *, r: dict, mid: str, n: str, st: str,
-                       max_rank: int, quality: dict | None, supply: dict) -> None:
-    """单行模型的质量/配额分，并按各 kind 权重追加进 scored。"""
+def _quality_components(r: dict, n: str, max_rank: int,
+                        quality: dict | None) -> tuple[float, float, float, float]:
+    """质量/速度/上下文/工具四个归一化分量。
+
+    FLM 的 intelligence_rank 是跨模型综合名次，但对代码/审查会把小模型排高，
+    所以用本机 rank 榜单/人工分做第二信号：0.6 本机分 + 0.4 DB 名次分。
+    """
     intel = r.get("intelligence_rank")
     iq = (1.0 - (float(intel) - 1.0) / max(1.0, max_rank - 1.0)) if intel else 0.5
-    # FLM 的 intelligence_rank 是跨模型的综合名次，但对"代码/审查"这类
-    # 能力它会把小模型排得过高。用本机 rank 的榜单/人工分做第二信号：
-    # 0.6 * 本机分 + 0.4 * DB 名次分，避免单一榜单决定选型。
     rq = float((quality or {}).get(n) or iq)
     q = 0.6 * rq + 0.4 * iq
     sr = r.get("speed_rank")
@@ -405,8 +424,11 @@ def _append_kind_scores(scored: dict, *, r: dict, mid: str, n: str, st: str,
     ctx = min(1.0, max(0.0, (math.log10(max(1, int(r.get("context_window") or 8000)
                                        )) - 3.0) / 3.0))
     tools = 1.0 if r.get("supports_tools") else 0.0
-    sup = supply.get(n) or {}
-    lim = _limits_of(r)
+    return q, spd, ctx, tools
+
+
+def _quota_score(r: dict, lim: dict) -> float:
+    """按 rpd/rpm 限额对数折算的配额分；无限额给 1.0。"""
     rpd = lim.get("rpd")
     rpm = lim.get("rpm")
     quota = 1.0
@@ -414,25 +436,43 @@ def _append_kind_scores(scored: dict, *, r: dict, mid: str, n: str, st: str,
         quota = min(1.0, math.log10(max(1, int(rpd))) / 3.0)
     elif rpm is not None:
         quota = min(1.0, math.log10(max(1, int(rpm))) / 2.0)
+    return quota
+
+
+def _kind_base_score(kind: str, w: dict, q: float, spd: float, ctx: float,
+                     tools: float, quota: float, ok: float, low: str,
+                     st: str) -> float:
+    """单个 kind 的加权基础分（含家族加成与 busy 折减）。"""
+    base = (w.get("q", 0) * q + w.get("spd", 0) * spd
+            + w.get("ctx", 0) * ctx + w.get("tools", 0) * tools
+            + w.get("quota", 0) * quota + w.get("ok", 0) * ok)
+    for fam, bonus in _FAMILY_BONUS.get(kind, ()):
+        if fam in low:
+            base += bonus
+            break
+    if st == "busy":
+        base *= 0.90    # 当前忙：仍然可用，但不该压过平静的强模型
+    return base
+
+
+def _append_kind_scores(scored: dict, *, r: dict, mid: str, n: str, st: str,
+                       max_rank: int, quality: dict | None, supply: dict) -> None:
+    """单行模型的质量/配额分，并按各 kind 权重追加进 scored。"""
+    q, spd, ctx, tools = _quality_components(r, n, max_rank, quality)
+    sup = supply.get(n) or {}
+    quota = _quota_score(r, _limits_of(r))
     row = {"model": mid, "provider": str(r["platform"]),
            "state": st,
            "q": round(q, 4), "spd": round(spd, 4),
            "ctx": round(ctx, 4), "tools": tools,
            "quota": round(quota, 4),
            "ok": float(sup.get("ok") or 0.5)}
+    low = mid.lower()
     for kind, w in _KIND_WEIGHTS.items():
         ok = float((sup.get("kinds") or {}).get(kind, {}).get("ok")
                    or sup.get("ok") or 0.5)
-        base = (w.get("q", 0) * q + w.get("spd", 0) * spd
-                + w.get("ctx", 0) * ctx + w.get("tools", 0) * tools
-                + w.get("quota", 0) * quota + w.get("ok", 0) * ok)
-        low = mid.lower()
-        for fam, bonus in _FAMILY_BONUS.get(kind, ()):
-            if fam in low:
-                base += bonus
-                break
-        if st == "busy":
-            base *= 0.90    # 当前忙：仍然可用，但不该压过平静的强模型
+        base = _kind_base_score(
+            kind, w, q, spd, ctx, tools, quota, ok, low, st)
         scored.setdefault(kind, []).append((round(base, 4), row))
 
 

@@ -133,6 +133,100 @@ def _delegate_oauth_rows(env: dict, config_dir: Path | None) -> dict:
     return out
 
 
+def _card_declaration(CARD, env: dict, out: dict):
+    """读取本机 security 声明；解析失败时写 out 并返回 None。"""
+    fn = getattr(CARD, "security_declaration_from_env", None)
+    if fn is None:
+        return None
+    try:
+        return fn(env)
+    except Exception as exc:  # noqa: swallow（声明形状错是报告内容）
+        out["valid"] = False
+        out["error"] = str(exc)
+        out["issues"].append({
+            "code": "card_security_declaration_invalid",
+            "level": "error",
+            "message": f"card security 声明无效：{exc}",
+            "remedy": "修 AGENT_STACK_CARD_SECURITY* 配置"})
+        return None
+
+
+def _build_system_card(CARD, env: dict, desc, url, declaration, out: dict):
+    """构造 system_card；旧版无 security 参数时回退；异常写 out。
+
+    返回 (card, missing)；构造抛错时返回 (None, None) 且 out.valid=False。
+    """
+    name = _raw(env, "AGENT_STACK_CARD_NAME") or "agent-stack"
+    try:
+        return CARD.system_card(
+            [], name=name, description=desc, url=url, security=declaration)
+    except TypeError:  # system_card 尚无 security 参数（整合顺序差）
+        return CARD.system_card(
+            [], name=name, description=desc, url=url)
+    except Exception as exc:  # noqa: swallow（声明建不出 schemes 是报告内容）
+        out["valid"] = False
+        out["error"] = str(exc)
+        out["issues"].append({
+            "code": "card_security_declaration_invalid", "level": "error",
+            "message": f"card security 声明建不出 schemes：{exc}",
+            "remedy": "修 AGENT_STACK_CARD_SECURITY* 配置"})
+        return None, None
+
+
+def _append_card_consistency(CARD, env: dict, declaration, out: dict) -> None:
+    """把 gateway 同源 security 一致性问题逐条加入 out。"""
+    consistency = getattr(CARD, "security_consistency_problems", None)
+    if consistency is None or not declaration:
+        return
+    external = getattr(CARD, "external_auth_attested", None)
+    external_auth = bool(external(env)) if external else False
+    for problem in consistency(
+            declaration,
+            gateway_token_configured=bool(
+                _raw(env, "AGENT_STACK_GATEWAY_TOKEN")),
+            external_auth=external_auth):
+        out["issues"].append({
+            "code": "card_security_inconsistent", "level": "error",
+            "message": problem,
+            "remedy": "配 gateway token、撤声明，或显式声明前置层终止鉴权"})
+
+
+def _validate_own_card(card, url: str, out: dict) -> bool:
+    """用 client 校验器验自己发出的 card，并回填安全字段/告警。"""
+    try:
+        from agent_stack.gateways.external.a2a_client import validate_card
+        parsed = validate_card(card)
+    except Exception as exc:  # noqa: swallow（自己发出的 card 过不了自家校验器=报告内容）
+        out["valid"] = False
+        out["error"] = str(exc)
+        out["issues"].append({
+            "code": "own_card_invalid", "level": "error",
+            "message": f"本机 agent-card 过不了 client 校验器：{exc}",
+            "remedy": "修 AGENT_STACK_CARD_* 配置（多半是 URL 形状）"})
+        return False
+    out["valid"] = True
+    out["security_schemes"] = sorted(parsed.security_schemes)
+    out["security_requirements"] = len(parsed.security)
+    out["declares_oauth"] = parsed.declares_oauth
+    out["supports_push"] = parsed.supports_push
+    out["supports_streaming"] = parsed.supports_streaming
+    if not parsed.security_schemes and not parsed.security:
+        out["issues"].append({
+            "code": "card_no_security_declaration", "level": "warn",
+            "message": "本机 card 未声明 securitySchemes/security，"
+                       "但 gateway 路由同鉴权（token/回环）：远端 "
+                       "client 读 card 会以为免鉴权",
+            "remedy": "对外开放前给 card 补 security 声明，"
+                      "或明确只作回环内发现面"})
+    if url.lower().startswith("http://") and not any(
+            h in url.lower() for h in ("127.0.0.1", "localhost", "[::1]")):
+        out["issues"].append({
+            "code": "card_url_plain_http", "level": "warn",
+            "message": "AGENT_STACK_CARD_URL 是非回环 http 明文地址",
+            "remedy": "对外 card 地址走 https"})
+    return True
+
+
 def _own_card_state(env: dict) -> dict:
     """本机 agent-card 的 security 声明一致性。
 
@@ -156,84 +250,21 @@ def _own_card_state(env: dict) -> dict:
         return out
     # security 声明与 gateway 同源读 env（第二十二批并行面）；
     # 声明写错/oauth2 缺 token_url 当场报，不静默当未声明。
-    declaration = None
-    decl_from_env = getattr(CARD, "security_declaration_from_env", None)
-    if decl_from_env is not None:
-        try:
-            declaration = decl_from_env(env)
-        except Exception as exc:  # noqa: swallow（声明形状错是报告内容）
-            out["valid"] = False
-            out["error"] = str(exc)
-            out["issues"].append({
-                "code": "card_security_declaration_invalid",
-                "level": "error",
-                "message": f"card security 声明无效：{exc}",
-                "remedy": "修 AGENT_STACK_CARD_SECURITY* 配置"})
-            return out
-    out["security_declared"] = sorted(declaration) if declaration else []
-    try:
-        card, missing = CARD.system_card(
-            [], name=_raw(env, "AGENT_STACK_CARD_NAME") or "agent-stack",
-            description=desc, url=url, security=declaration)
-    except TypeError:  # system_card 尚无 security 参数（整合顺序差）
-        card, missing = CARD.system_card(
-            [], name=_raw(env, "AGENT_STACK_CARD_NAME") or "agent-stack",
-            description=desc, url=url)
-    except Exception as exc:  # noqa: swallow（声明建不出 schemes 是报告内容）
-        out["valid"] = False
-        out["error"] = str(exc)
-        out["issues"].append({
-            "code": "card_security_declaration_invalid", "level": "error",
-            "message": f"card security 声明建不出 schemes：{exc}",
-            "remedy": "修 AGENT_STACK_CARD_SECURITY* 配置"})
+    declaration = _card_declaration(CARD, env, out)
+    if out["valid"] is False:
         return out
-    consistency = getattr(CARD, "security_consistency_problems", None)
-    if consistency is not None and declaration:
-        external = getattr(CARD, "external_auth_attested", None)
-        for problem in consistency(
-                declaration,
-                gateway_token_configured=bool(
-                    _raw(env, "AGENT_STACK_GATEWAY_TOKEN")),
-                external_auth=bool(external(env)) if external else False):
-            out["issues"].append({
-                "code": "card_security_inconsistent", "level": "error",
-                "message": problem,
-                "remedy": "配 gateway token、撤声明，或显式声明前置层终止鉴权"})
+    out["security_declared"] = sorted(declaration) if declaration else []
+    card, missing = _build_system_card(
+        CARD, env, desc, url, declaration, out)
+    if out["valid"] is False:
+        return out
+    _append_card_consistency(CARD, env, declaration, out)
     if card is None:  # desc/url 都在时不应发生；发生了如实报
         out["valid"] = False
         out["error"] = f"system_card 缺 {missing}"
         return out
-    try:
-        from agent_stack.gateways.external.a2a_client import validate_card
-        parsed = validate_card(card)
-    except Exception as exc:  # noqa: swallow（自己发出的 card 过不了自家校验器=报告内容）
-        out["valid"] = False
-        out["error"] = str(exc)
-        out["issues"].append({
-            "code": "own_card_invalid", "level": "error",
-            "message": f"本机 agent-card 过不了 client 校验器：{exc}",
-            "remedy": "修 AGENT_STACK_CARD_* 配置（多半是 URL 形状）"})
+    if not _validate_own_card(card, url, out):
         return out
-    out["valid"] = True
-    out["security_schemes"] = sorted(parsed.security_schemes)
-    out["security_requirements"] = len(parsed.security)
-    out["declares_oauth"] = parsed.declares_oauth
-    out["supports_push"] = parsed.supports_push
-    out["supports_streaming"] = parsed.supports_streaming
-    if not parsed.security_schemes and not parsed.security:
-        out["issues"].append({
-            "code": "card_no_security_declaration", "level": "warn",
-            "message": "本机 card 未声明 securitySchemes/security，"
-                       "但 gateway 路由同鉴权（token/回环）：远端 "
-                       "client 读 card 会以为免鉴权",
-            "remedy": "对外开放前给 card 补 security 声明，"
-                      "或明确只作回环内发现面"})
-    if url.lower().startswith("http://") and not any(
-            h in url.lower() for h in ("127.0.0.1", "localhost", "[::1]")):
-        out["issues"].append({
-            "code": "card_url_plain_http", "level": "warn",
-            "message": "AGENT_STACK_CARD_URL 是非回环 http 明文地址",
-            "remedy": "对外 card 地址走 https"})
     return out
 
 
@@ -349,49 +380,71 @@ def _trigger_ledger_state(env: dict, *, env_injected: bool) -> dict:
     return summary
 
 
-def _trigger_platform_fields(cfg, scheme: str, TR) -> dict:
-    github_webhook = cfg.kind == TR.WEBHOOK and scheme == "github"
-    slack = scheme == "slack"
+def _slack_trigger_fields(cfg, TR, active: bool) -> dict:
+    """Slack 事件/斜杠命令开关；非 slack 源一律 None（该面不适用）。"""
+    if not active:
+        return {"slack_events": None, "slack_events_disabled": None,
+                "slack_slash_commands": None, "slack_slash_enabled": None}
     return {
-        "slack_events": list(cfg.slack_events) if slack else None,
+        "slack_events": list(cfg.slack_events),
         "slack_events_disabled": [ev for ev in TR.SLACK_EVENT_TYPES
-                                  if ev not in cfg.slack_events]
-        if slack else None,
-        "slack_slash_commands": list(cfg.slack_slash_commands)
-        if slack else None,
-        # slash 默认关：空白名单 = 未开启，明示不靠缺席猜；
-        # 非 slack 源写 null（该面不适用，声明非空配置期已拒）。
-        "slack_slash_enabled": bool(cfg.slack_slash_commands)
-        if slack else None,
-        # linear/github 事件开关同构：开启集、未开启集、默认关
-        # 集合三列，默认关类型没开是明示事实不是缺席。不适用
-        # 的源写 null（github 只认 webhook+github，github_issue
-        # kind 声明非默认值配置期已拒）。
-        "linear_events": list(cfg.linear_events)
-        if scheme == "linear" else None,
+                                 if ev not in cfg.slack_events],
+        "slack_slash_commands": list(cfg.slack_slash_commands),
+        # slash 默认关：空白名单 = 未开启，明示不靠缺席猜。
+        "slack_slash_enabled": bool(cfg.slack_slash_commands),
+    }
+
+
+def _linear_trigger_fields(cfg, TR, active: bool) -> dict:
+    """Linear 事件开启集/未开启集/默认关集合；非 linear 写 None。"""
+    if not active:
+        return {"linear_events": None, "linear_events_disabled": None,
+                "linear_default_off_events": None}
+    return {
+        "linear_events": list(cfg.linear_events),
         "linear_events_disabled": [
             ev for ev in TR.LINEAR_EVENT_TYPES
-            if ev not in cfg.linear_events]
-        if scheme == "linear" else None,
+            if ev not in cfg.linear_events],
+        # 默认关类型没开是明示事实不是缺席。
         "linear_default_off_events": [
             ev for ev in TR.LINEAR_EVENT_TYPES
-            if ev not in TR.LINEAR_DEFAULT_EVENTS]
-        if scheme == "linear" else None,
-        "github_events": list(cfg.github_events)
-        if github_webhook else None,
+            if ev not in TR.LINEAR_DEFAULT_EVENTS],
+    }
+
+
+def _github_trigger_fields(cfg, TR, active: bool) -> dict:
+    """GitHub webhook 事件开关三列；非 github-webhook 写 None。"""
+    if not active:
+        return {"github_events": None, "github_events_disabled": None,
+                "github_default_off_events": None}
+    return {
+        "github_events": list(cfg.github_events),
         "github_events_disabled": [
             ev for ev in TR.GITHUB_EVENT_TYPES
-            if ev not in cfg.github_events]
-        if github_webhook else None,
+            if ev not in cfg.github_events],
         "github_default_off_events": [
             ev for ev in TR.GITHUB_EVENT_TYPES
-            if ev not in TR.GITHUB_DEFAULT_EVENTS]
-        if github_webhook else None,
-        "actions": list(cfg.actions)
-        if cfg.kind == TR.GITHUB_ISSUE else None,
-        "labels": list(cfg.labels)
-        if cfg.kind == TR.GITHUB_ISSUE else None,
+            if ev not in TR.GITHUB_DEFAULT_EVENTS],
     }
+
+
+def _github_issue_trigger_fields(cfg, TR) -> dict:
+    """github_issue kind 的 actions/labels；其他 kind 写 None。"""
+    active = cfg.kind == TR.GITHUB_ISSUE
+    return {
+        "actions": list(cfg.actions) if active else None,
+        "labels": list(cfg.labels) if active else None,
+    }
+
+
+def _trigger_platform_fields(cfg, scheme: str, TR) -> dict:
+    github_webhook = cfg.kind == TR.WEBHOOK and scheme == "github"
+    out: dict = {}
+    out.update(_slack_trigger_fields(cfg, TR, scheme == "slack"))
+    out.update(_linear_trigger_fields(cfg, TR, scheme == "linear"))
+    out.update(_github_trigger_fields(cfg, TR, github_webhook))
+    out.update(_github_issue_trigger_fields(cfg, TR))
+    return out
 
 
 def _trigger_row(cfg, e: dict, TR, payload_shapes: dict) -> dict:

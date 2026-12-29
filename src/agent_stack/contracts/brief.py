@@ -375,32 +375,40 @@ def extract_constraints(goal: str) -> list[str]:
     return out
 
 
-def _merge_delivery(deliverables: list[dict], delivery) -> list[dict]:
-    """把外部交付契约里的 requirements 合并成交付物（保持向后兼容）。"""
-    if not isinstance(delivery, dict):
-        return deliverables
+_DELIVERY_META_KEYS = {"intake_cutover", "source_epic", "milestone",
+                       "project", "open_ended"}
+
+
+def _requirement_rows(reqs) -> list[tuple[str, str, str]]:
+    """requirements 列表 → (rid, text, acceptance) 行；dict 与纯 str 两种形态。"""
     rows: list[tuple[str, str, str]] = []
-    reqs = delivery.get("requirements")
-    if isinstance(reqs, list):
-        for i, req in enumerate(reqs, 1):
-            if isinstance(req, dict):
-                rid = _clean(req.get("id")) or f"req-{i}"
-                text = _clean(req.get("text")) or _clean(req.get("name"))
-                cmd = _clean(req.get("cmd"))
-                if text:
-                    rows.append((rid, text, cmd or text))
-            elif isinstance(req, str) and req.strip():
-                rows.append((f"req-{i}", _clean(req), _clean(req)))
-    else:
-        for i, (key, value) in enumerate(delivery.items()):
-            k = _clean(key)
-            if not k or k in {"intake_cutover", "source_epic", "milestone",
-                              "project", "open_ended"}:
-                continue
-            if isinstance(value, str) and value.strip():
-                rows.append((k, _clean(value), _clean(value)))
-    if not rows:
-        return deliverables
+    for i, req in enumerate(reqs, 1):
+        if isinstance(req, dict):
+            rid = _clean(req.get("id")) or f"req-{i}"
+            text = _clean(req.get("text")) or _clean(req.get("name"))
+            cmd = _clean(req.get("cmd"))
+            if text:
+                rows.append((rid, text, cmd or text))
+        elif isinstance(req, str) and req.strip():
+            rows.append((f"req-{i}", _clean(req), _clean(req)))
+    return rows
+
+
+def _delivery_field_rows(delivery: dict) -> list[tuple[str, str, str]]:
+    """非 requirements 形态的 delivery：把非元数据的非空字符串字段当交付物。"""
+    rows: list[tuple[str, str, str]] = []
+    for key, value in delivery.items():
+        k = _clean(key)
+        if not k or k in _DELIVERY_META_KEYS:
+            continue
+        if isinstance(value, str) and value.strip():
+            rows.append((k, _clean(value), _clean(value)))
+    return rows
+
+
+def _append_external_rows(deliverables: list[dict],
+                          rows: list[tuple[str, str, str]]) -> list[dict]:
+    """把外部需求行去重（ext:<rid>）后追加为 external 交付物。"""
     known = {d.get("id") for d in deliverables if isinstance(d, dict)}
     merged = [dict(d) for d in deliverables if isinstance(d, dict)]
     for rid, text, acceptance in rows:
@@ -414,6 +422,20 @@ def _merge_delivery(deliverables: list[dict], delivery) -> list[dict]:
             "external": True,
         })
     return merged
+
+
+def _merge_delivery(deliverables: list[dict], delivery) -> list[dict]:
+    """把外部交付契约里的 requirements 合并成交付物（保持向后兼容）。"""
+    if not isinstance(delivery, dict):
+        return deliverables
+    reqs = delivery.get("requirements")
+    if isinstance(reqs, list):
+        rows = _requirement_rows(reqs)
+    else:
+        rows = _delivery_field_rows(delivery)
+    if not rows:
+        return deliverables
+    return _append_external_rows(deliverables, rows)
 
 
 def build_brief(goal: str, *, delivery=None, task_type: str = "",
@@ -458,6 +480,52 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
     }
 
 
+def _deliverable_problems(deliverables) -> list[str]:
+    """校验交付物列表：非空 list，逐条校验 id 非空/不重复、name、acceptance。"""
+    if not isinstance(deliverables, list) or not deliverables:
+        return ["deliverables.empty"]
+    bad: list[str] = []
+    seen: set[str] = set()
+    for i, row in enumerate(deliverables, 1):
+        if not isinstance(row, dict):
+            bad.append(f"deliverables[{i}].not_dict")
+            continue
+        did = _clean(row.get("id"))
+        if not did:
+            bad.append(f"deliverables[{i}].id.empty")
+        elif did in seen:
+            bad.append(f"deliverables[{i}].id.duplicate")
+        else:
+            seen.add(did)
+        if not _clean(row.get("name")):
+            bad.append(f"deliverables[{i}].name.empty")
+        if not _clean(row.get("acceptance")):
+            bad.append(f"deliverables[{i}].acceptance.empty")
+    return bad
+
+
+def _rubric_problems(rubric) -> list[str]:
+    """校验评分卡：非空 list，逐条要求 dimension 与 bar 均非空。"""
+    if not isinstance(rubric, list) or not rubric:
+        return ["quality_rubric.empty"]
+    bad: list[str] = []
+    for i, row in enumerate(rubric, 1):
+        if not isinstance(row, dict):
+            bad.append(f"quality_rubric[{i}].not_dict")
+        elif not _clean(row.get("dimension")) or not _clean(row.get("bar")):
+            bad.append(f"quality_rubric[{i}].incomplete")
+    return bad
+
+
+def _list_field_problems(brief: dict, keys) -> list[str]:
+    """constraints/non_goals/assumptions/clarifications 必须是 list。"""
+    bad: list[str] = []
+    for key in keys:
+        if not isinstance(brief.get(key), list):
+            bad.append(f"{key}.not_list")
+    return bad
+
+
 def validate_brief(brief) -> list[str]:
     """fail-closed 校验：返回稳定违规码列表（空 = 通过）。"""
     if not isinstance(brief, dict):
@@ -469,41 +537,13 @@ def validate_brief(brief) -> list[str]:
         bad.append("objective.empty")
     if _clean(brief.get("task_type")) not in TASK_TYPES:
         bad.append("task_type.invalid")
-    deliverables = brief.get("deliverables")
-    if not isinstance(deliverables, list) or not deliverables:
-        bad.append("deliverables.empty")
-    else:
-        seen: set[str] = set()
-        for i, row in enumerate(deliverables, 1):
-            if not isinstance(row, dict):
-                bad.append(f"deliverables[{i}].not_dict")
-                continue
-            did = _clean(row.get("id"))
-            if not did:
-                bad.append(f"deliverables[{i}].id.empty")
-            elif did in seen:
-                bad.append(f"deliverables[{i}].id.duplicate")
-            else:
-                seen.add(did)
-            if not _clean(row.get("name")):
-                bad.append(f"deliverables[{i}].name.empty")
-            if not _clean(row.get("acceptance")):
-                bad.append(f"deliverables[{i}].acceptance.empty")
-    rubric = brief.get("quality_rubric")
-    if not isinstance(rubric, list) or not rubric:
-        bad.append("quality_rubric.empty")
-    else:
-        for i, row in enumerate(rubric, 1):
-            if not isinstance(row, dict):
-                bad.append(f"quality_rubric[{i}].not_dict")
-            elif not _clean(row.get("dimension")) or not _clean(row.get("bar")):
-                bad.append(f"quality_rubric[{i}].incomplete")
+    bad.extend(_deliverable_problems(brief.get("deliverables")))
+    bad.extend(_rubric_problems(brief.get("quality_rubric")))
     dod = brief.get("definition_of_done")
     if not isinstance(dod, list) or not dod:
         bad.append("definition_of_done.empty")
-    for key in ("constraints", "non_goals", "assumptions", "clarifications"):
-        if not isinstance(brief.get(key), list):
-            bad.append(f"{key}.not_list")
+    bad.extend(_list_field_problems(
+        brief, ("constraints", "non_goals", "assumptions", "clarifications")))
     return bad
 
 

@@ -90,6 +90,38 @@ def _text_items(value) -> list[str]:
     return [str(value)] if value else []
 
 
+def _merge_unresolved(raw: dict) -> list[str]:
+    """questions/unresolved/uncertainties 三种叫法的并集，保序去重。"""
+    return list(dict.fromkeys(
+        _text_items(raw.get("questions")) + _text_items(raw.get("unresolved"))
+        + _text_items(raw.get("uncertainties"))))
+
+
+def _verdict_confidence(raw: dict) -> float:
+    """优先用 5 分制 score 归一；没有 score 时回退 confidence 原值。"""
+    if raw.get("score"):
+        return float(raw.get("score") or 0) / 5.0
+    return float(raw.get("confidence") or 0.0)
+
+
+def _apply_cross_family_guard(raw: dict, verdict: str, infra: bool):
+    """同家族审查却给 pass/accept 时 fail-closed 改成 error+infra。
+
+    会就地把跨家族原因插到 reasons 最前；返回更新后的 `(verdict, infra)`。
+    """
+    if (verdict in ("pass", "accept") and raw.get("producer_model")
+            and not raw.get("cross_family")):
+        verdict, infra = "error", True
+        raw["reasons"] = ["审查模型身份未满足跨家族约束"] + raw["reasons"]
+    return verdict, infra
+
+
+def _verdict_effort(raw: dict) -> dict:
+    """effort 仅在是 dict 时透传，否则为空（不猜形状）。"""
+    effort = raw.get("effort")
+    return dict(effort) if isinstance(effort, dict) else {}
+
+
 def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdict:
     """`ops/checker.judge()` 的 dict → 结构化 `Verdict`。
 
@@ -110,21 +142,16 @@ def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdic
     raw = raw or {}
     raw = GATE.normalize(raw, producer_model=str(raw.get("producer_model") or ""))
     issues = [_as_defect(x) for x in raw["defects"]]
-    verdict, infra = raw["verdict"], raw["infra"]
-    if verdict in ("pass", "accept") and raw.get("producer_model") and not raw.get("cross_family"):
-        verdict, infra = "error", True
-        raw["reasons"] = ["审查模型身份未满足跨家族约束"] + raw["reasons"]
+    verdict, infra = _apply_cross_family_guard(
+        raw, raw["verdict"], raw["infra"])
     return Verdict(
         verdict=verdict,
         defects=[str(x) for x in (raw.get("defects") or [])],
         reasons=[str(x) for x in (raw.get("reasons") or [])],
         # uncertainties 与 unresolved 是同一件事的两种叫法（无工具判定用
         # uncertainties，inspect 用 unresolved）：并集合并，两份都不丢。
-        unresolved=list(dict.fromkeys(
-            _text_items(raw.get("questions")) + _text_items(raw.get("unresolved"))
-            + _text_items(raw.get("uncertainties")))),
-        confidence=float(raw.get("score") or 0) / 5.0 if raw.get("score")
-                   else float(raw.get("confidence") or 0.0),
+        unresolved=_merge_unresolved(raw),
+        confidence=_verdict_confidence(raw),
         auditor_model=str(raw.get("auditor_model") or ""),
         infra=infra,
         audited_at=str(raw.get("audited_at") or ""),
@@ -136,8 +163,7 @@ def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdic
         producer_model=str(raw.get("producer_model") or ""),
         # effort/shallow 是 Verdict 契约字段（评审投入与深度下限）：
         # dict 入口不带过来，落盘的裁决就永远查不到评审深度。
-        effort=dict(raw["effort"]) if isinstance(raw.get("effort"), dict)
-        else {},
+        effort=_verdict_effort(raw),
         shallow=bool(raw.get("shallow")),
         route_to=raw["route_to"],
     )

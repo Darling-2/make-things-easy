@@ -155,6 +155,51 @@ def _split_top(s: str) -> list[str]:
     return parts
 
 
+_COMPOUND_UNMATCHED = object()
+
+
+def _parse_array_type(s: str, depth: int):
+    """解析 array<...> 臂；前缀不匹配时返回 _COMPOUND_UNMATCHED 让调用方继续。"""
+    if s.startswith("array<") and s.endswith(">"):
+        inner = parse_type(s[6:-1], depth + 1)
+        return ("array", inner) if inner is not None else None
+    return _COMPOUND_UNMATCHED
+
+
+def _parse_union_type(s: str, depth: int):
+    """解析 union[...] 臂；任一成员 malformed 即整体 None。"""
+    if s.startswith("union[") and s.endswith("]"):
+        inner = s[6:-1]
+        if not inner:
+            return None
+        members = [parse_type(p, depth + 1) for p in _split_top(inner)]
+        if any(m is None for m in members):
+            return None
+        return ("union", members)
+    return _COMPOUND_UNMATCHED
+
+
+def _parse_enum_type(s: str, depth: int):
+    """解析 enum[...] 臂；空值成员按 malformed 处理。"""
+    if s.startswith("enum[") and s.endswith("]"):
+        inner = s[5:-1]
+        if not inner:
+            return None
+        values = [unicodedata.normalize("NFC", v) for v in _split_top(inner)]
+        if any(v == "" for v in values):
+            return None
+        return ("enum", values)
+    return _COMPOUND_UNMATCHED
+
+
+def _parse_ref_type(s: str, depth: int):
+    """解析 ref:<name> 臂；name 不合标识符词法按 malformed（None）。"""
+    if s.startswith("ref:"):
+        name = s[4:]
+        return ("ref", name) if NAME_RE.match(name) else None
+    return _COMPOUND_UNMATCHED
+
+
 def parse_type(t, depth: int = 0):
     """类型词汇解析。返回
       ("atomic", 名) | ("array", 内层) | ("union", [成员]) | ("enum", [值])
@@ -174,28 +219,11 @@ def parse_type(t, depth: int = 0):
         return None
     if s in ATOMIC_TYPES:
         return ("atomic", s)
-    if s.startswith("array<") and s.endswith(">"):
-        inner = parse_type(s[6:-1], depth + 1)
-        return ("array", inner) if inner is not None else None
-    if s.startswith("union[") and s.endswith("]"):
-        inner = s[6:-1]
-        if not inner:
-            return None
-        members = [parse_type(p, depth + 1) for p in _split_top(inner)]
-        if any(m is None for m in members):
-            return None
-        return ("union", members)
-    if s.startswith("enum[") and s.endswith("]"):
-        inner = s[5:-1]
-        if not inner:
-            return None
-        values = [unicodedata.normalize("NFC", v) for v in _split_top(inner)]
-        if any(v == "" for v in values):
-            return None
-        return ("enum", values)
-    if s.startswith("ref:"):
-        name = s[4:]
-        return ("ref", name) if NAME_RE.match(name) else None
+    for parse_arm in (_parse_array_type, _parse_union_type,
+                      _parse_enum_type, _parse_ref_type):
+        result = parse_arm(s, depth)
+        if result is not _COMPOUND_UNMATCHED:
+            return result
     return None
 
 
@@ -405,6 +433,26 @@ def _validate_interface(d: dict) -> list[str]:
     return out
 
 
+def _validate_ds_property_entries(props: dict) -> list[str]:
+    """校验 data_schema.properties 各字段：键非空、值只含合法 type。"""
+    out: list[str] = []
+    for f in sorted(props):
+        pv = props[f]
+        if (not f.strip() or not isinstance(pv, dict)
+                or set(pv) != {"type"} or parse_type(pv.get("type")) is None):
+            out.append(f"interface.data_schema.properties[{_safe(f)}].bad")
+    return out
+
+
+def _validate_ds_required(req, props) -> list[str]:
+    """校验 required 为非空 str 列表且每个字段都在 properties 中。"""
+    if (not isinstance(req, list)
+            or any(not isinstance(x, str) or not x.strip() for x in req)
+            or any(x not in props for x in req)):
+        return ["interface.data_schema.required_bad"]
+    return []
+
+
 def _validate_data_schema(ds) -> list[str]:
     """B6：data_schema 的 object 必须含 properties/required/additionalProperties
     三键——缺 additionalProperties 时「consumer 多发字段拦不拦」没有答案，
@@ -416,22 +464,13 @@ def _validate_data_schema(ds) -> list[str]:
         return ["interface.data_schema_not_a_dict"]
     if set(ds) != {"properties", "required", "additionalProperties"}:
         return [f"interface.data_schema.bad_shape:keys={_safe(sorted(map(str, ds)))}"]
-    out: list[str] = []
     props = ds["properties"]
     if not isinstance(props, dict):
         return ["interface.data_schema.properties_not_a_dict"]
     if any(not isinstance(k, str) for k in props):
         return ["interface.data_schema.property_key_not_str"]
-    for f in sorted(props):
-        pv = props[f]
-        if (not f.strip() or not isinstance(pv, dict)
-                or set(pv) != {"type"} or parse_type(pv.get("type")) is None):
-            out.append(f"interface.data_schema.properties[{_safe(f)}].bad")
-    req = ds["required"]
-    if (not isinstance(req, list)
-            or any(not isinstance(x, str) or not x.strip() for x in req)
-            or any(x not in props for x in req)):
-        out.append("interface.data_schema.required_bad")
+    out = _validate_ds_property_entries(props)
+    out.extend(_validate_ds_required(ds["required"], props))
     if not isinstance(ds["additionalProperties"], bool):
         out.append("interface.data_schema.additionalProperties_not_bool")
     return out
@@ -502,40 +541,57 @@ def _validate_artifact(d: dict) -> list[str]:
     return out
 
 
+def _check_argv_problems(argv) -> list[str]:
+    """校验 argv：禁字符串命令、非空列表、每个元素是非空 str。"""
+    if isinstance(argv, str):
+        # 禁字符串命令：那是 shell 拼接——本仓库对 shell=True 的老教训
+        return ["check.argv_string_command"]
+    if not isinstance(argv, list) or not argv:
+        return ["check.empty_argv"]
+    out: list[str] = []
+    for i, a in enumerate(argv):
+        if not isinstance(a, str) or not a.strip():
+            out.append(f"check.argv[{i}].bad_element")
+    return out
+
+
+def _check_expect_entry_problem(k, v) -> str | None:
+    """单个 expect 键值校验；返回违规串或 None。"""
+    if k not in EXPECT_KEYS:
+        return f"check.expect_unknown_key:{_safe(k)}"
+    if k == "exit":
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 255:
+            return f"check.expect_exit_bad:{_safe(v)}"
+        return None
+    if not isinstance(v, str) or not v.strip():
+        return f"check.expect_regex_bad:{_safe(k)}"
+    try:
+        re.compile(v)
+    except re.error:
+        # 正则编不过：这条检查在运行期必然抛异常，提交期就得拦
+        return f"check.expect_regex_bad:{_safe(k)}"
+    return None
+
+
+def _check_expect_problems(expect) -> list[str]:
+    """校验 expect：必须是非空 dict；逐键校验 exit 范围与正则可编译。"""
+    if not isinstance(expect, dict) or not expect:
+        # 空 expect = 一条什么都不判的检查：白耗一次执行还假装验证过
+        return ["check.empty_expect"]
+    out: list[str] = []
+    for k in sorted(expect):
+        problem = _check_expect_entry_problem(k, expect[k])
+        if problem:
+            out.append(problem)
+    return out
+
+
 def _validate_check(d: dict) -> list[str]:
     out = _unknown_keys(d, CHECK_KEYS, "check.unknown_field")
     if not isinstance(d.get("id"), str) or not d["id"].strip():
         out.append("check.empty_id")
-    argv = d.get("argv")
-    if isinstance(argv, str):
-        # 禁字符串命令：那是 shell 拼接——本仓库对 shell=True 的老教训
-        out.append("check.argv_string_command")
-    elif not isinstance(argv, list) or not argv:
-        out.append("check.empty_argv")
-    else:
-        for i, a in enumerate(argv):
-            if not isinstance(a, str) or not a.strip():
-                out.append(f"check.argv[{i}].bad_element")
-    expect = d.get("expect")
-    if not isinstance(expect, dict) or not expect:
-        # 空 expect = 一条什么都不判的检查：白耗一次执行还假装验证过
-        out.append("check.empty_expect")
-        expect = {}
-    for k in sorted(expect):
-        v = expect[k]
-        if k not in EXPECT_KEYS:
-            out.append(f"check.expect_unknown_key:{_safe(k)}")
-        elif k == "exit":
-            if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 255:
-                out.append(f"check.expect_exit_bad:{_safe(v)}")
-        elif not isinstance(v, str) or not v.strip():
-            out.append(f"check.expect_regex_bad:{_safe(k)}")
-        else:
-            try:
-                re.compile(v)
-            except re.error:
-                # 正则编不过：这条检查在运行期必然抛异常，提交期就得拦
-                out.append(f"check.expect_regex_bad:{_safe(k)}")
+    out.extend(_check_argv_problems(d.get("argv")))
+    out.extend(_check_expect_problems(d.get("expect")))
     ts = d.get("timeout_s")
     if isinstance(ts, bool) or not isinstance(ts, int) or not 1 <= ts <= 600:
         out.append(f"check.timeout_bad:{_safe(ts)}")
@@ -644,6 +700,45 @@ def _validate_ag_contract(d: dict) -> list[str]:
     return out
 
 
+def _skeleton_id_problem(a: dict, i: int, seen: set) -> None:
+    """校验 artifact id：非空 str、同骨架内不重复；重复时不加入 seen。"""
+    aid = a["id"]
+    if not isinstance(aid, str) or not aid.strip():
+        return f"skeleton.artifacts[{i}].bad_id"
+    if aid in seen:
+        return f"skeleton.artifacts[{i}].duplicate_id:{_safe(aid)}"
+    seen.add(aid)
+    return None
+
+
+def _skeleton_list_fields_problem(a: dict, i: int) -> list[str]:
+    """校验 depends_on/write_set/satisfies 均为非空 str 列表。"""
+    out: list[str] = []
+    for lk in ("depends_on", "write_set", "satisfies"):
+        lv = a[lk]
+        if (not isinstance(lv, list)
+                or any(not isinstance(x, str) or not x.strip() for x in lv)):
+            out.append(f"skeleton.artifacts[{i}].bad_{lk}")
+    return out
+
+
+def _validate_skeleton_artifact(a, i: int, seen: set, out: list[str]) -> None:
+    """校验单个 skeleton artifact 的形状与各字段；坏形状直接跳过其余字段。"""
+    if not isinstance(a, dict) or set(a) != SKELETON_ART_KEYS:
+        out.append(f"skeleton.artifacts[{i}].bad_shape")
+        return
+    id_problem = _skeleton_id_problem(a, i, seen)
+    if id_problem:
+        out.append(id_problem)
+    if not isinstance(a["producer"], str) or not a["producer"].strip():
+        out.append(f"skeleton.artifacts[{i}].bad_producer")
+    if a["kind"] not in ARTIFACT_KINDS:
+        out.append(f"skeleton.artifacts[{i}].bad_kind:{_safe(a['kind'])}")
+    out.extend(_skeleton_list_fields_problem(a, i))
+    if a["scope"] not in SKELETON_SCOPES:
+        out.append(f"skeleton.artifacts[{i}].bad_scope:{_safe(a['scope'])}")
+
+
 def _validate_skeleton(d: dict) -> list[str]:
     out = _unknown_keys(d, SKELETON_KEYS, "skeleton.unknown_field")
     ver = d.get("version")
@@ -656,27 +751,7 @@ def _validate_skeleton(d: dict) -> list[str]:
         return out
     seen: set = set()
     for i, a in enumerate(arts):
-        if not isinstance(a, dict) or set(a) != SKELETON_ART_KEYS:
-            out.append(f"skeleton.artifacts[{i}].bad_shape")
-            continue
-        aid = a["id"]
-        if not isinstance(aid, str) or not aid.strip():
-            out.append(f"skeleton.artifacts[{i}].bad_id")
-        elif aid in seen:
-            out.append(f"skeleton.artifacts[{i}].duplicate_id:{_safe(aid)}")
-        else:
-            seen.add(aid)
-        if not isinstance(a["producer"], str) or not a["producer"].strip():
-            out.append(f"skeleton.artifacts[{i}].bad_producer")
-        if a["kind"] not in ARTIFACT_KINDS:
-            out.append(f"skeleton.artifacts[{i}].bad_kind:{_safe(a['kind'])}")
-        for lk in ("depends_on", "write_set", "satisfies"):
-            lv = a[lk]
-            if (not isinstance(lv, list)
-                    or any(not isinstance(x, str) or not x.strip() for x in lv)):
-                out.append(f"skeleton.artifacts[{i}].bad_{lk}")
-        if a["scope"] not in SKELETON_SCOPES:
-            out.append(f"skeleton.artifacts[{i}].bad_scope:{_safe(a['scope'])}")
+        _validate_skeleton_artifact(a, i, seen, out)
     return out
 
 
@@ -840,6 +915,83 @@ def _type_pair(ta, tg, where: str, a_spec: dict, g_spec: dict,
     return _assignable(pa, pg, a_spec, g_spec, max_depth, where)
 
 
+def _assignable_union_sub(vs, sup, a_spec, g_spec, max_depth, where,
+                          depth, chain_a, chain_g) -> list[str]:
+    """union ⊆ X：每个成员都得装进 X（逐成员报，arbiter 要完整分类）。"""
+    out: list[str] = []
+    for m in vs:
+        out.extend(_assignable(m, sup, a_spec, g_spec, max_depth, where,
+                               depth, chain_a, chain_g))
+    return out
+
+
+def _assignable_union_sup(sub, vp, a_spec, g_spec, max_depth, where,
+                          depth, chain_a, chain_g) -> list[str]:
+    """X ⊆ union：装进任一成员即可；全都装不进时按第一支报（输出稳定）。"""
+    for m in vp:
+        if not _assignable(sub, m, a_spec, g_spec, max_depth, where,
+                           depth, chain_a, chain_g):
+            return []
+    return _assignable(sub, vp[0], a_spec, g_spec, max_depth, where,
+                       depth, chain_a, chain_g)
+
+
+def _assignable_ref_sub(vs, sup, a_spec, g_spec, max_depth, where,
+                        depth, chain_a, chain_g) -> list[str]:
+    """sub 侧 ref 展开：拒环、拒不可解析，递归到解析出的类型。"""
+    if vs in chain_a:
+        return [f"ref.cycle:{where}:{vs}"]
+    nxt = _resolve_ref(vs, a_spec)
+    if nxt is None:
+        return [f"ref.unresolvable:{where}:{vs}"]
+    return _assignable(nxt, sup, a_spec, g_spec, max_depth, where,
+                       depth + 1, chain_a + (vs,), chain_g)
+
+
+def _assignable_ref_sup(sub, vp, a_spec, g_spec, max_depth, where,
+                        depth, chain_a, chain_g) -> list[str]:
+    """sup 侧 ref 展开：拒环、拒不可解析，递归到解析出的类型。"""
+    if vp in chain_g:
+        return [f"ref.cycle:{where}:{vp}"]
+    nxt = _resolve_ref(vp, g_spec)
+    if nxt is None:
+        return [f"ref.unresolvable:{where}:{vp}"]
+    return _assignable(sub, nxt, a_spec, g_spec, max_depth, where,
+                       depth + 1, chain_a, chain_g + (vp,))
+
+
+def _assignable_ref(sub, sup, a_spec, g_spec, max_depth, where,
+                    depth, chain_a, chain_g) -> list[str]:
+    """ref 分支：先判深度上限，再按 sub/sup 哪侧是 ref 展开。"""
+    if depth + 1 > max_depth:
+        return [f"ref.too_deep:{where}"]
+    ks = sub[0]
+    if ks == "ref":
+        return _assignable_ref_sub(sub[1], sup, a_spec, g_spec, max_depth,
+                                   where, depth, chain_a, chain_g)
+    return _assignable_ref_sup(sub, sup[1], a_spec, g_spec, max_depth,
+                              where, depth, chain_a, chain_g)
+
+
+def _assignable_simple(sub, sup, a_spec, g_spec, max_depth, where,
+                       depth, chain_a, chain_g) -> list[str]:
+    """非 union/ref 的结构类型：array 协变、enum 集合包含、integer⊆number。"""
+    ks, vs = sub
+    kp, vp = sup
+    if ks == "array" and kp == "array":
+        return _assignable(vs, vp, a_spec, g_spec, max_depth, where,
+                           depth, chain_a, chain_g)
+    if ks == "enum" and kp == "enum":
+        missing = sorted(set(vs) - set(vp))
+        if missing:
+            return [f"enum.value_missing:{where}={','.join(missing)}"]
+        return []
+    if (ks == "atomic" and kp == "atomic"
+            and vs == "integer" and vp == "number"):
+        return []      # 整数集 ⊂ 实数集——B6 唯一的跨类型相容
+    return [f"type.not_assignable:{where}:a={_show(sub)};g={_show(sup)}"]
+
+
 def _assignable(sub, sup, a_spec: dict, g_spec: dict, max_depth: int, where: str,
                 depth: int = 0, chain_a: tuple = (), chain_g: tuple = ()) -> list[str]:
     """sub 类型的值能否装进 sup（B6 可赋值规则）。空列表 = 可赋值。
@@ -854,50 +1006,16 @@ def _assignable(sub, sup, a_spec: dict, g_spec: dict, max_depth: int, where: str
     ks, vs = sub
     kp, vp = sup
     if ks == "union":
-        # union ⊆ X：每个成员都得装进 X（逐成员报，arbiter 要完整分类）
-        out: list[str] = []
-        for m in vs:
-            out.extend(_assignable(m, sup, a_spec, g_spec, max_depth, where,
-                                   depth, chain_a, chain_g))
-        return out
+        return _assignable_union_sub(vs, sup, a_spec, g_spec, max_depth, where,
+                                     depth, chain_a, chain_g)
     if kp == "union":
-        # X ⊆ union：装进任一成员即可；全都装不进时按第一支报（输出稳定）
-        for m in vp:
-            if not _assignable(sub, m, a_spec, g_spec, max_depth, where,
-                               depth, chain_a, chain_g):
-                return []
-        return _assignable(sub, vp[0], a_spec, g_spec, max_depth, where,
-                           depth, chain_a, chain_g)
+        return _assignable_union_sup(sub, vp, a_spec, g_spec, max_depth, where,
+                                     depth, chain_a, chain_g)
     if ks == "ref" or kp == "ref":
-        if depth + 1 > max_depth:
-            return [f"ref.too_deep:{where}"]
-        if ks == "ref":
-            if vs in chain_a:
-                return [f"ref.cycle:{where}:{vs}"]
-            nxt = _resolve_ref(vs, a_spec)
-            if nxt is None:
-                return [f"ref.unresolvable:{where}:{vs}"]
-            return _assignable(nxt, sup, a_spec, g_spec, max_depth, where,
-                               depth + 1, chain_a + (vs,), chain_g)
-        if vp in chain_g:
-            return [f"ref.cycle:{where}:{vp}"]
-        nxt = _resolve_ref(vp, g_spec)
-        if nxt is None:
-            return [f"ref.unresolvable:{where}:{vp}"]
-        return _assignable(sub, nxt, a_spec, g_spec, max_depth, where,
-                           depth + 1, chain_a, chain_g + (vp,))
-    if ks == "array" and kp == "array":
-        return _assignable(vs, vp, a_spec, g_spec, max_depth, where,
-                           depth, chain_a, chain_g)
-    if ks == "enum" and kp == "enum":
-        missing = sorted(set(vs) - set(vp))
-        if missing:
-            return [f"enum.value_missing:{where}={','.join(missing)}"]
-        return []
-    if (ks == "atomic" and kp == "atomic"
-            and vs == "integer" and vp == "number"):
-        return []      # 整数集 ⊂ 实数集——B6 唯一的跨类型相容
-    return [f"type.not_assignable:{where}:a={_show(sub)};g={_show(sup)}"]
+        return _assignable_ref(sub, sup, a_spec, g_spec, max_depth, where,
+                               depth, chain_a, chain_g)
+    return _assignable_simple(sub, sup, a_spec, g_spec, max_depth, where,
+                              depth, chain_a, chain_g)
 
 
 def _resolve_ref(name: str, spec: dict):
@@ -918,27 +1036,34 @@ def _resolve_ref(name: str, spec: dict):
     return None
 
 
-def _compat_interface(a: dict, g: dict, max_depth: int) -> list[str]:
-    """接口相容（B6 方向）：provider 接受 ⊇ consumer 发送；
-    provider 返回 ⊆ consumer 接受。"""
-    out: list[str] = []
+def _interface_name_problem(a: dict, g: dict) -> str | None:
+    """接口名必须是非空且 NFC 归一后相等；否则返回 name_mismatch 违规串。"""
     an, gn = a.get("name"), g.get("name")
     if isinstance(an, str) and isinstance(gn, str):
         an = unicodedata.normalize("NFC", an)
         gn = unicodedata.normalize("NFC", gn)
     if not isinstance(an, str) or not isinstance(gn, str) or not an or not gn or an != gn:
         # name 相等是可比前提；双方都必须真有名字（空名 = 没说清比的是哪个接口）
-        out.append(f"interface.name_mismatch:a={_safe(a.get('name'))};"
-                   f"g={_safe(g.get('name'))}")
+        return (f"interface.name_mismatch:a={_safe(a.get('name'))};"
+                f"g={_safe(g.get('name'))}")
+    return None
+
+
+def _interface_param_lists(a: dict, g: dict, out: list[str]) -> tuple[list, list]:
+    """取双方 params 列表；非 list（含缺失）报 malformed 并归一为空列表。"""
     aps = a.get("params") if isinstance(a.get("params"), list) else None
     gps = g.get("params") if isinstance(g.get("params"), list) else None
     if aps is None or gps is None:
         out.append("params.malformed:not_a_list")
         aps = aps or []
         gps = gps or []
-    am = _pmap(aps, "a", out)
-    gm = _pmap(gps, "g", out)
-    g_open = _open_extra(g.get("data_schema"))
+    return aps, gps
+
+
+def _interface_param_compat(am: dict, gm: dict, g_open: bool,
+                            a: dict, g: dict, max_depth: int,
+                            out: list[str]) -> None:
+    """参数级相容：未知参数、必发未承诺、共有参数类型可赋值。"""
     for nm in sorted(am):
         if nm not in gm and not g_open:
             out.append(f"params.unknown_to_provider:{nm}")
@@ -955,6 +1080,20 @@ def _compat_interface(a: dict, g: dict, max_depth: int) -> list[str]:
     for nm in sorted(set(am) & set(gm)):
         out.extend(_type_pair(am[nm].get("type"), gm[nm].get("type"),
                               f"params.{nm}", a, g, max_depth))
+
+
+def _compat_interface(a: dict, g: dict, max_depth: int) -> list[str]:
+    """接口相容（B6 方向）：provider 接受 ⊇ consumer 发送；
+    provider 返回 ⊆ consumer 接受。"""
+    out: list[str] = []
+    name_problem = _interface_name_problem(a, g)
+    if name_problem:
+        out.append(name_problem)
+    aps, gps = _interface_param_lists(a, g, out)
+    am = _pmap(aps, "a", out)
+    gm = _pmap(gps, "g", out)
+    _interface_param_compat(am, gm, _open_extra(g.get("data_schema")),
+                           a, g, max_depth, out)
     # returns：provider 返回 g ⊆ consumer 接受 a（方向与参数相反）
     out.extend(_type_pair(g.get("returns"), a.get("returns"), "returns", a, g, max_depth))
     out.extend(_compat_data_schema(a.get("data_schema"), g.get("data_schema"),
@@ -1081,10 +1220,8 @@ def contract_version_number(version) -> int:
     return value if value > 0 else 0
 
 
-def validate_contract_cr(cr: dict) -> list[str]:
-    """校验子 Unit 提交的 ContractCR（diff + 理由）结构；fail-closed。"""
-    if not isinstance(cr, dict):
-        return ["contract_cr 必须是对象"]
+def _cr_identity_problems(cr: dict) -> list[str]:
+    """校验三个身份字段非空 str 且 reason 非空。"""
     bad: list[str] = []
     for key in ("provider_id", "consumer_id", "interface_name"):
         value = cr.get(key)
@@ -1092,25 +1229,43 @@ def validate_contract_cr(cr: dict) -> list[str]:
             bad.append(f"contract_cr 缺 {key}")
     if not isinstance(cr.get("reason"), str) or not cr["reason"].strip():
         bad.append("contract_cr 缺 reason（为什么需要改接口）")
-    diff = cr.get("diff")
+    return bad
+
+
+def _cr_diff_problems(diff) -> list[str]:
+    """校验 diff 是非空对象，键封闭，set/contract 为对象。"""
     if not isinstance(diff, dict) or not diff:
-        bad.append("contract_cr 缺非空 diff")
-    else:
-        unknown = sorted(set(diff) - CR_DIFF_KEYS)
-        if unknown:
-            bad.append(f"contract_cr diff 含未知键：{unknown}")
-        if "set" in diff and not isinstance(diff["set"], dict):
-            bad.append("contract_cr diff.set 必须是对象")
-        if "contract" in diff and not isinstance(diff["contract"], dict):
-            bad.append("contract_cr diff.contract 必须是对象")
-    base = contract_version_number(cr.get("base_version", 1))
-    if base <= 0:
-        bad.append("contract_cr base_version 必须是正整数")
-    affected = cr.get("affected_units")
+        return ["contract_cr 缺非空 diff"]
+    bad: list[str] = []
+    unknown = sorted(set(diff) - CR_DIFF_KEYS)
+    if unknown:
+        bad.append(f"contract_cr diff 含未知键：{unknown}")
+    if "set" in diff and not isinstance(diff["set"], dict):
+        bad.append("contract_cr diff.set 必须是对象")
+    if "contract" in diff and not isinstance(diff["contract"], dict):
+        bad.append("contract_cr diff.contract 必须是对象")
+    return bad
+
+
+def _cr_affected_problems(affected) -> list[str]:
+    """affected_units 允许缺省（None）；给出时必须是非空 str 列表。"""
     if affected is not None and (
             not isinstance(affected, list)
             or any(not isinstance(x, str) or not x.strip() for x in affected)):
-        bad.append("contract_cr affected_units 必须是字符串列表")
+        return ["contract_cr affected_units 必须是字符串列表"]
+    return []
+
+
+def validate_contract_cr(cr: dict) -> list[str]:
+    """校验子 Unit 提交的 ContractCR（diff + 理由）结构；fail-closed。"""
+    if not isinstance(cr, dict):
+        return ["contract_cr 必须是对象"]
+    bad = _cr_identity_problems(cr)
+    bad.extend(_cr_diff_problems(cr.get("diff")))
+    base = contract_version_number(cr.get("base_version", 1))
+    if base <= 0:
+        bad.append("contract_cr base_version 必须是正整数")
+    bad.extend(_cr_affected_problems(cr.get("affected_units")))
     return bad
 
 

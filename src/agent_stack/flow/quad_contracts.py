@@ -168,6 +168,35 @@ def build_bundle(decision: dict, children: list[dict],
     return {"version": 1, "contracts": contracts, "exports": exports,
             "name_to_id": name_to_id, "consume_by_child": consume_by_child}
 
+def _finalize_child_context(qs: QuadStore, parent_id: str, uid: str,
+                            saved: dict, bundle: dict) -> None:
+    """把该子 Unit 可见的兄弟契约、导出承诺与消费声明写入 inherit_context。"""
+    unit = qs.load(uid)
+    visible = [
+        c for c in saved["contracts"]
+        if uid in {c.get("provider_id"), c.get("consumer_id")}
+    ]
+    promises = [
+        {"key": e["key"], "artifact": e.get("artifact", ""),
+         "interface": e.get("interface") or {}, "port": e.get("port") or {},
+         "port_sha256": e.get("port_sha256") or "",
+         "producer_task": e.get("producer_task") or "",
+         "version": e.get("version") or "1",
+         "consumers": list(e.get("consumers") or [])}
+        for e in saved["exports"] if e.get("provider_id") == uid
+    ]
+    export_deps = list(bundle["consume_by_child"].get(uid) or [])
+    context = dict(unit.inherit_context or {})
+    context.update({
+        "sibling_contracts": visible,
+        "contracts_ref": f"node:{parent_id}/contracts/current.json",
+        "contract_version": 1,
+        "export_promises": promises,
+        "export_deps": export_deps,
+    })
+    qs.update(uid, expected_rev=unit.rev, inherit_context=context)
+
+
 def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
                        children: list[dict], made: list) -> dict:
     """写父级 contracts/ 并把兄弟接口/导出承诺挂到各子 Unit inherit_context。"""
@@ -182,30 +211,7 @@ def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
         uid = name_to_id.get(_name(spec)) or name_to_id.get(str(spec.get("unit_id") or ""))
         if not uid or uid not in made_by_id:
             continue
-        unit = qs.load(uid)
-        visible = [
-            c for c in saved["contracts"]
-            if uid in {c.get("provider_id"), c.get("consumer_id")}
-        ]
-        promises = [
-            {"key": e["key"], "artifact": e.get("artifact", ""),
-             "interface": e.get("interface") or {}, "port": e.get("port") or {},
-             "port_sha256": e.get("port_sha256") or "",
-             "producer_task": e.get("producer_task") or "",
-             "version": e.get("version") or "1",
-             "consumers": list(e.get("consumers") or [])}
-            for e in saved["exports"] if e.get("provider_id") == uid
-        ]
-        export_deps = list(bundle["consume_by_child"].get(uid) or [])
-        context = dict(unit.inherit_context or {})
-        context.update({
-            "sibling_contracts": visible,
-            "contracts_ref": f"node:{parent_id}/contracts/current.json",
-            "contract_version": 1,
-            "export_promises": promises,
-            "export_deps": export_deps,
-        })
-        qs.update(uid, expected_rev=unit.rev, inherit_context=context)
+        _finalize_child_context(qs, parent_id, uid, saved, bundle)
     return saved
 
 
@@ -240,8 +246,8 @@ def cr_id_for(parent_id: str, cr: dict) -> str:
     return "cr-" + _json_fingerprint(material)[:24]
 
 
-def submit_contract_cr(qs: QuadStore, unit_id: str, cr: dict) -> dict:
-    """子 Unit 正向探索期提交 ContractCR；返回待审阅/僵局记录。"""
+def _validate_submit_context(qs: QuadStore, unit_id: str, cr: dict):
+    """校验 CR 合法性/父级/目标契约/版本基线，返回 (parent_id, triple, 版本)。"""
     bad = AGC.validate_contract_cr(cr)
     if bad:
         raise ValueError("ContractCR 非法：" + "；".join(bad[:6]))
@@ -262,29 +268,53 @@ def submit_contract_cr(qs: QuadStore, unit_id: str, cr: dict) -> dict:
     if base_version != current_version:
         raise ValueError(
             f"ContractCR base_version 过期：{base_version} != {current_version}")
+    return parent_id, triple
+
+
+def _active_rounds(existing: dict, triple: tuple[str, str, str]) -> list[dict]:
+    """同一契约仍在协商/僵局中的历史轮次。"""
+    return [row for row in existing.values()
+            if _contract_triple(row) == triple
+            and row.get("status") in {"reviewing", "proposed", "stalemate"}]
+
+
+def _request_stalemate_review(qs: QuadStore, parent_id: str,
+                              saved: dict, reason: str, cr_id: str) -> None:
+    """请求 Topic Manager 仲裁僵局；治理失败时降级为事件留痕，不丢僵局状态。"""
+    try:
+        QG.request_review(qs.topics, qs.topic, parent_id,
+                          kind="contract_stalemate", ticket=saved,
+                          reason=reason)
+    except Exception:  # noqa: BLE001  # noqa: swallow（治理模块失败仍保留 CR 僵局状态）
+        qs.append_event(parent_id, {"event": "unit.contract_cr.stalemate",
+                                    "cr_id": cr_id})
+
+
+def _submit_stalemate(qs: QuadStore, parent_id: str, cr: dict, cr_id: str,
+                      triple: tuple[str, str, str], rounds: list[dict]) -> dict:
+    """协商轮次耗尽：落僵局记录并请求 Topic Manager 拍板。"""
+    reason = f"ContractCR 已达 {MAX_CR_ROUNDS} 轮上限，交 Topic Manager 拍板"
+    record = {
+        **dict(cr), "cr_id": cr_id, "status": "stalemate",
+        "round": len(rounds) + 1, "reviews": {},
+        "affected_units": _affected_units(qs, parent_id, triple),
+        "reason_stalemate": reason,
+    }
+    saved = qs.save_contract_cr(parent_id, record)
+    _request_stalemate_review(qs, parent_id, saved, reason, cr_id)
+    return saved
+
+
+def submit_contract_cr(qs: QuadStore, unit_id: str, cr: dict) -> dict:
+    """子 Unit 正向探索期提交 ContractCR；返回待审阅/僵局记录。"""
+    parent_id, triple = _validate_submit_context(qs, unit_id, cr)
     cr_id = str(cr.get("cr_id") or cr.get("request_id") or cr_id_for(parent_id, cr))
     existing = {row.get("cr_id"): row for row in qs.list_contract_crs(parent_id)}
     if cr_id in existing:
         return existing[cr_id]
-    rounds = [row for row in existing.values()
-              if _contract_triple(row) == triple
-              and row.get("status") in {"reviewing", "proposed", "stalemate"}]
+    rounds = _active_rounds(existing, triple)
     if len(rounds) >= MAX_CR_ROUNDS:
-        record = {
-            **dict(cr), "cr_id": cr_id, "status": "stalemate",
-            "round": len(rounds) + 1, "reviews": {},
-            "affected_units": _affected_units(qs, parent_id, triple),
-            "reason_stalemate": f"ContractCR 已达 {MAX_CR_ROUNDS} 轮上限，交 Topic Manager 拍板",
-        }
-        saved = qs.save_contract_cr(parent_id, record)
-        try:
-            QG.request_review(qs.topics, qs.topic, parent_id,
-                              kind="contract_stalemate", ticket=saved,
-                              reason=record["reason_stalemate"])
-        except Exception:  # noqa: BLE001  # noqa: swallow（治理模块失败仍保留 CR 僵局状态）
-            qs.append_event(parent_id, {"event": "unit.contract_cr.stalemate",
-                                        "cr_id": cr_id})
-        return saved
+        return _submit_stalemate(qs, parent_id, cr, cr_id, triple, rounds)
     record = {
         **dict(cr), "cr_id": cr_id, "status": "reviewing",
         "round": len(rounds) + 1, "reviews": {},
@@ -355,77 +385,57 @@ def _refresh_branch(qs: QuadStore, parent_id: str, uid: str,
     return True
 
 
-def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
-                        approve: bool, reason: str = "",
-                        actor: str = "engine") -> dict:
-    """拍板一个 ContractCR：批准则升级 v2 并精准刷新受影响分支。"""
-    crs = {row.get("cr_id"): row for row in qs.list_contract_crs(parent_id)}
-    cr = crs.get(cr_id)
-    if not cr:
-        raise KeyError(f"ContractCR 不存在：{parent_id}/{cr_id}")
-    if cr.get("status") in {"applied", "rejected"}:
-        return cr
-    bundle = qs.read_contract_bundle(parent_id)
-    contracts = [dict(c) for c in (bundle.get("contracts") or [])]
-    triple = (str(cr.get("provider_id")), str(cr.get("consumer_id")),
-              str(cr.get("interface_name")))
-    if not approve:
-        cr.update({"status": "rejected", "resolved_at": now(),
-                   "resolved_by": actor, "resolution_reason": str(reason or "")[:500]})
-        saved = qs.save_contract_cr(parent_id, cr)
-        qs.append_event(parent_id, {"event": "unit.contract_cr.rejected",
-                                    "cr_id": cr_id, "by": actor})
-        return saved
-    old_version = int(bundle.get("version") or 1)
-    new_version = old_version + 1
-    replaced = False
-    candidate_row = None
-    for idx, row in enumerate(contracts):
-        if _contract_triple(row) == triple:
-            candidate_row = AGC.apply_contract_cr(row, cr)
-            candidate_row["version"] = str(new_version)
-            violations = AGC.validate_contract_update(row, candidate_row)
-            if violations:
-                # 确定性相容性门禁：不兼容拒绝自动升版，退回协商或交 Topic Manager。
-                round_no = int(cr.get("round") or 1)
-                cr["compatibility_violations"] = list(violations)[:12]
-                if round_no >= MAX_CR_ROUNDS:
-                    cr.update({
-                        "status": "stalemate",
-                        "reason_stalemate": "ContractCR 不相容且协商轮次耗尽："
-                                            + "；".join(violations[:4]),
-                        "round": round_no,
-                    })
-                    saved_cr = qs.save_contract_cr(parent_id, cr)
-                    try:
-                        QG.request_review(qs.topics, qs.topic, parent_id,
-                                          kind="contract_stalemate", ticket=saved_cr,
-                                          reason=cr["reason_stalemate"])
-                    except Exception:  # noqa: BLE001  # noqa: swallow（治理请求失败保留僵局状态）
-                        qs.append_event(parent_id, {
-                            "event": "unit.contract_cr.stalemate",
-                            "cr_id": cr_id})
-                else:
-                    cr.update({
-                        "status": "reviewing", "round": round_no + 1,
-                        "reviews": {},
-                        "last_incompatible_at": now(),
-                    })
-                    saved_cr = qs.save_contract_cr(parent_id, cr)
-                qs.append_event(parent_id, {
-                    "event": "unit.contract_cr.incompatible", "cr_id": cr_id,
-                    "round": cr.get("round"), "status": cr["status"],
-                    "violations": list(violations)[:8]})
-                return saved_cr
-            contracts[idx] = candidate_row
-            replaced = True
-            break
-    if not replaced or candidate_row is None:
-        raise ValueError(f"契约不存在：{triple}")
+def _reject_contract_cr(qs: QuadStore, parent_id: str, cr: dict, cr_id: str,
+                         actor: str, reason: str) -> dict:
+    """拒绝 CR：落 rejected 状态并通知事件流。"""
+    cr.update({"status": "rejected", "resolved_at": now(),
+               "resolved_by": actor, "resolution_reason": str(reason or "")[:500]})
+    saved = qs.save_contract_cr(parent_id, cr)
+    qs.append_event(parent_id, {"event": "unit.contract_cr.rejected",
+                                "cr_id": cr_id, "by": actor})
+    return saved
+
+
+def _handle_incompatible_cr(qs: QuadStore, parent_id: str, cr: dict, cr_id: str,
+                            violations: list, round_no: int) -> dict:
+    """相容性门禁失败：轮次耗尽转僵局，否则退回下一轮协商；发 incompatible 事件。"""
+    cr["compatibility_violations"] = list(violations)[:12]
+    if round_no >= MAX_CR_ROUNDS:
+        cr.update({
+            "status": "stalemate",
+            "reason_stalemate": "ContractCR 不相容且协商轮次耗尽："
+                                + "；".join(violations[:4]),
+            "round": round_no,
+        })
+        saved_cr = qs.save_contract_cr(parent_id, cr)
+        _request_stalemate_review(qs, parent_id, saved_cr,
+                                  cr["reason_stalemate"], cr_id)
+    else:
+        cr.update({
+            "status": "reviewing", "round": round_no + 1,
+            "reviews": {},
+            "last_incompatible_at": now(),
+        })
+        saved_cr = qs.save_contract_cr(parent_id, cr)
+    qs.append_event(parent_id, {
+        "event": "unit.contract_cr.incompatible", "cr_id": cr_id,
+        "round": cr.get("round"), "status": cr["status"],
+        "violations": list(violations)[:8]})
+    return saved_cr
+
+
+def _apply_approved_contract_cr(qs: QuadStore, parent_id: str, cr: dict,
+                                cr_id: str, actor: str, reason: str,
+                                old_version: int, new_version: int,
+                                contracts: list[dict], bundle: dict) -> dict:
+    """批准通过：写新版本 bundle、精准刷新受影响分支并落 applied 状态。"""
     saved_bundle = qs.write_contract_bundle(
         parent_id, contracts, version=new_version,
         exports=bundle.get("exports") or [])
-    affected = list(cr.get("affected_units") or _affected_units(qs, parent_id, triple))
+    triple = (str(cr.get("provider_id")), str(cr.get("consumer_id")),
+              str(cr.get("interface_name")))
+    affected = list(cr.get("affected_units")
+                    or _affected_units(qs, parent_id, triple))
     request = {"request_id": f"contract-{cr_id}", "parent_id": parent_id,
                "cr_id": cr_id, "old_version": old_version,
                "new_version": new_version, "who": actor,
@@ -445,6 +455,47 @@ def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
                                 "cr_id": cr_id, "version": new_version,
                                 "refreshed": refreshed, "by": actor})
     return saved
+
+
+def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
+                        approve: bool, reason: str = "",
+                        actor: str = "engine") -> dict:
+    """拍板一个 ContractCR：批准则升级 v2 并精准刷新受影响分支。"""
+    crs = {row.get("cr_id"): row for row in qs.list_contract_crs(parent_id)}
+    cr = crs.get(cr_id)
+    if not cr:
+        raise KeyError(f"ContractCR 不存在：{parent_id}/{cr_id}")
+    if cr.get("status") in {"applied", "rejected"}:
+        return cr
+    bundle = qs.read_contract_bundle(parent_id)
+    contracts = [dict(c) for c in (bundle.get("contracts") or [])]
+    triple = (str(cr.get("provider_id")), str(cr.get("consumer_id")),
+              str(cr.get("interface_name")))
+    if not approve:
+        return _reject_contract_cr(qs, parent_id, cr, cr_id, actor, reason)
+    old_version = int(bundle.get("version") or 1)
+    new_version = old_version + 1
+    replaced = False
+    candidate_row = None
+    for idx, row in enumerate(contracts):
+        if _contract_triple(row) != triple:
+            continue
+        candidate_row = AGC.apply_contract_cr(row, cr)
+        candidate_row["version"] = str(new_version)
+        violations = AGC.validate_contract_update(row, candidate_row)
+        if violations:
+            # 确定性相容性门禁：不兼容拒绝自动升版，退回协商或交 Topic Manager。
+            return _handle_incompatible_cr(
+                qs, parent_id, cr, cr_id, violations,
+                int(cr.get("round") or 1))
+        contracts[idx] = candidate_row
+        replaced = True
+        break
+    if not replaced or candidate_row is None:
+        raise ValueError(f"契约不存在：{triple}")
+    return _apply_approved_contract_cr(
+        qs, parent_id, cr, cr_id, actor, reason,
+        old_version, new_version, contracts, bundle)
 
 
 def _quarantine_invalid_review(path: Path) -> None:
@@ -549,6 +600,58 @@ def pending_cr_text(qs: QuadStore, unit_id: str, limit: int = 1200) -> str:
     return "\n".join(lines)[:limit]
 
 
+def _artifact_payload(workspace_dir: Path | str | None,
+                       artifact: str) -> tuple[dict, bool]:
+    """解析产物字段；返回 (待合并字段, 是否应跳过本次发布)。
+
+    有工作区时必须读到真实文件并计算 sha256；文件缺失/读取失败一律跳过，
+    等待下次任务验绿，不能把不存在的产物发布成 READY。
+    """
+    if not artifact:
+        return {}, False
+    if workspace_dir is None:
+        return {"artifact": artifact}, False
+    path = Path(workspace_dir) / artifact
+    try:
+        if not path.is_file():
+            return {}, True
+        data = path.read_bytes()
+    except OSError:  # noqa: swallow（导出产物读不到时跳过该 key，等待下次任务验绿）
+        return {}, True
+    return {"artifact": artifact,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data)}, False
+
+
+def _publish_one_export(qs: QuadStore, unit, item: dict,
+                        workspace_dir: Path | str | None,
+                        producer_task: str) -> dict | None:
+    """校验并发布单条导出承诺；不满足发布条件时返回 None。"""
+    key = str(item.get("key") or "").strip()
+    if not key:
+        return None
+    port = normalize_port(item.get("port") or item)
+    if port["producer_task"] and producer_task != port["producer_task"]:
+        return None
+    problems = validate_port_artifact(port, workspace_dir)
+    # 旧自由文本 export 保持兼容：没有 typed interface 时仍可由整 Unit
+    # 验绿发布；一旦声明 typed port，就必须真校验，不能假 READY。
+    if problems and (port["interface"] or port["kind"] != "text"):
+        return None
+    artifact = str(item.get("artifact") or port["artifact"] or "").strip()
+    extra, skip = _artifact_payload(workspace_dir, artifact)
+    if skip:
+        return None
+    payload: dict = {"unit_id": unit.unit_id, "key": key,
+                     "port": port, "port_sha256": port_fingerprint(port),
+                     "version": port["version"],
+                     "producer_task": producer_task}
+    payload.update(extra)
+    return qs.publish_export(
+        unit.unit_id, key, payload,
+        consumer_ids=list(item.get("consumers") or []), status="ready")
+
+
 def publish_unit_exports(qs: QuadStore, unit, workspace_dir: Path | str | None = None,
                          *, producer_task: str = "") -> list[dict]:
     """把 Unit 已验绿的承诺接口发布到 LCA contracts/exports/<key>（READY）。"""
@@ -559,40 +662,28 @@ def publish_unit_exports(qs: QuadStore, unit, workspace_dir: Path | str | None =
     for item in promises:
         if not isinstance(item, dict):
             continue
-        key = str(item.get("key") or "").strip()
-        if not key:
-            continue
-        port = normalize_port(item.get("port") or item)
-        if port["producer_task"] and producer_task != port["producer_task"]:
-            continue
-        problems = validate_port_artifact(port, workspace_dir)
-        # 旧自由文本 export 保持兼容：没有 typed interface 时仍可由整 Unit
-        # 验绿发布；一旦声明 typed port，就必须真校验，不能假 READY。
-        if problems and (port["interface"] or port["kind"] != "text"):
-            continue
-        payload: dict = {"unit_id": unit.unit_id, "key": key,
-                         "port": port, "port_sha256": port_fingerprint(port),
-                         "version": port["version"],
-                         "producer_task": producer_task}
-        artifact = str(item.get("artifact") or port["artifact"] or "").strip()
-        if artifact and workspace_dir is not None:
-            path = Path(workspace_dir) / artifact
-            try:
-                if not path.is_file():
-                    continue
-                data = path.read_bytes()
-                payload.update({"artifact": artifact,
-                                "sha256": hashlib.sha256(data).hexdigest(),
-                                "bytes": len(data)})
-            except OSError:  # noqa: swallow（导出产物读不到时跳过该 key，等待下次任务验绿）
-                continue
-        elif artifact:
-            payload["artifact"] = artifact
-        record = qs.publish_export(
-            unit.unit_id, key, payload,
-            consumer_ids=list(item.get("consumers") or []), status="ready")
-        published.append(record)
+        record = _publish_one_export(qs, unit, item, workspace_dir, producer_task)
+        if record is not None:
+            published.append(record)
     return published
+
+
+def _dep_record_version_ok(dep: dict, record: dict) -> bool:
+    """校验已 READY 的导出记录满足声明的版本/端口指纹约束。"""
+    expected = str(dep.get("expected_version") or "")
+    actual = str((record.get("payload") or {}).get("version")
+                 or record.get("version") or "")
+    if expected and actual != expected:
+        return False
+    expected_port = str(dep.get("expected_port_sha256") or "")
+    actual_port = str((record.get("payload") or {}).get("port_sha256") or "")
+    return not (expected_port and actual_port != expected_port)
+
+
+def _one_dep_satisfied(qs: QuadStore, unit, dep_id: str, dep: dict) -> bool:
+    """单个消费声明对应的导出是否 READY 且版本/指纹匹配。"""
+    record = qs.export_ready(dep_id, str(dep.get("key") or ""), unit.unit_id)
+    return record is not None and _dep_record_version_ok(dep, record)
 
 
 def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
@@ -601,21 +692,7 @@ def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
             if isinstance(x, dict) and str(x.get("from") or "") == str(dep_id)]
     if not deps:
         return False
-    for dep in deps:
-        record = qs.export_ready(dep_id, str(dep.get("key") or ""), unit.unit_id)
-        if record is None:
-            return False
-        expected = str(dep.get("expected_version") or "")
-        actual = str((record.get("payload") or {}).get("version")
-                     or record.get("version") or "")
-        if expected and actual != expected:
-            return False
-        expected_port = str(dep.get("expected_port_sha256") or "")
-        actual_port = str((record.get("payload") or {}).get(
-            "port_sha256") or "")
-        if expected_port and actual_port != expected_port:
-            return False
-    return True
+    return all(_one_dep_satisfied(qs, unit, dep_id, dep) for dep in deps)
 
 
 __all__ = [

@@ -23,21 +23,28 @@ def _num(value, default=0.0):
         return default
 
 
-def row_weight(row: dict) -> dict:
-    """单行权重与分级。返回 {weight, tier, signals}，信号缺席如实标。"""
-    row = row if isinstance(row, dict) else {}
-    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
-    failed = (str(row.get("phase") or "").upper() == "FAILED"
-              or bool(str(row.get("failure_reason") or "").strip()))
-    dependents = max(0.0, _num(row.get("dependents")))
-    critical = max(0.0, _num(row.get("critical_weight")))
+def _row_failed(row: dict) -> bool:
+    """phase=FAILED 或有非空失败原因，视为失败分支。"""
+    return (str(row.get("phase") or "").upper() == "FAILED"
+            or bool(str(row.get("failure_reason") or "").strip()))
+
+
+def _evidence_coverage(row: dict, spec: dict):
+    """显式覆盖度优先；否则按 evidence_refs 数量估算（空/非列表不给值）。"""
     coverage = row.get("evidence_coverage")
-    if coverage is None:
-        refs = spec.get("evidence_refs") or row.get("evidence_refs")
-        coverage = min(1.0, len(refs) / 3.0) if isinstance(refs, list) and refs else None
-    share = _num(spec.get("budget_share") or row.get("budget_share"))
-    signals = []
+    if coverage is not None:
+        return coverage
+    refs = spec.get("evidence_refs") or row.get("evidence_refs")
+    if isinstance(refs, list) and refs:
+        return min(1.0, len(refs) / 3.0)
+    return None
+
+
+def _accumulate_weight(*, failed: bool, dependents: float, critical: float,
+                       coverage, share: float) -> tuple[float, list[str]]:
+    """按失败/依赖/关键路径/证据/份额逐项加分并记录命中信号。"""
     weight = 1.0
+    signals: list[str] = []
     if failed:
         weight += 3.0
         signals.append("failed")
@@ -53,14 +60,36 @@ def row_weight(row: dict) -> dict:
     if share:
         weight += min(1.0, share)
         signals.append("budget_share")
+    return weight, signals
+
+
+def _tier_floor(*, failed: bool, dependents: float, critical: float,
+                signals: list[str]) -> tuple[str, int]:
+    """失败 > 关键路径 > 有信号普通 > 无信号叶子，返回分级与保底字符。"""
     if failed:
-        tier, floor = "failed", FLOOR_FAILED
-    elif dependents >= 2 or critical >= 1.0:
-        tier, floor = "critical", FLOOR_CRITICAL
-    elif signals:
-        tier, floor = "normal", FLOOR_NORMAL
-    else:
-        tier, floor = "leaf", FLOOR_LEAF
+        return "failed", FLOOR_FAILED
+    if dependents >= 2 or critical >= 1.0:
+        return "critical", FLOOR_CRITICAL
+    if signals:
+        return "normal", FLOOR_NORMAL
+    return "leaf", FLOOR_LEAF
+
+
+def row_weight(row: dict) -> dict:
+    """单行权重与分级。返回 {weight, tier, signals}，信号缺席如实标。"""
+    row = row if isinstance(row, dict) else {}
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    failed = _row_failed(row)
+    dependents = max(0.0, _num(row.get("dependents")))
+    critical = max(0.0, _num(row.get("critical_weight")))
+    coverage = _evidence_coverage(row, spec)
+    share = _num(spec.get("budget_share") or row.get("budget_share"))
+    weight, signals = _accumulate_weight(
+        failed=failed, dependents=dependents, critical=critical,
+        coverage=coverage, share=share)
+    tier, floor = _tier_floor(
+        failed=failed, dependents=dependents, critical=critical,
+        signals=signals)
     return {"weight": round(weight, 4), "tier": tier, "floor": floor,
             "signals": signals}
 

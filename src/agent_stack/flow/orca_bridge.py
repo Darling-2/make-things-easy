@@ -298,6 +298,38 @@ def prepare_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
             "task_id": task_id, "error": ""}
 
 
+def _dispatch_runtime_fields(driver, cwd, agent: str, worktree: str,
+                             prep: dict, link: dict) -> dict:
+    """从 prepare 结果/已有 link/驱动属性解析 worker-start 运行时字段。"""
+    run_id = str(prep.get("run_id") or link.get("run_id") or "")
+    task_id = str(prep.get("task_id") or link.get("task_id") or "")
+    cwd_s = str(cwd or ".")
+    timeout = float(getattr(driver, "command_timeout_s", 30) or 30)
+    agent_s = str(agent or getattr(driver, "agent", "") or "").strip()
+    terminal_s = str(getattr(driver, "terminal", "") or "").strip()
+    wt = worktree or getattr(driver, "worktree", "current") or "current"
+    return {"run_id": run_id, "task_id": task_id, "cwd_s": cwd_s,
+            "timeout": timeout, "agent_s": agent_s,
+            "terminal_s": terminal_s, "wt": wt}
+
+
+def _worker_start_args(*, role: str, task_id: str, run_id: str, wt: str,
+                       agent_s: str, terminal_s: str) -> list[str] | None:
+    """拼 worker-start CLI 参数；agent/terminal 都缺时返回 None（调用方报错）。"""
+    if not agent_s and not terminal_s:
+        return None
+    args = ["orchestration", "worker-start", "--task", task_id,
+            "--worktree", wt, "--run", run_id]
+    if wt != "current":
+        args += ["--name", f"{role or 'unit'}-{task_id[-8:]}"]
+    if agent_s:
+        args += ["--agent", agent_s]
+    else:
+        args += ["--terminal", terminal_s]
+    args.append("--json")
+    return args
+
+
 def create_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
                     attempt_no: int = 1, wave: int = 0, prompt: str,
                     cwd, role: str = "", agent: str = "", trust: str = "",
@@ -326,28 +358,19 @@ def create_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
     if not prep.get("ok"):
         return prep
     link = prep.get("link") or {}
-    run_id = str(prep.get("run_id") or link.get("run_id") or "")
-    task_id = str(prep.get("task_id") or link.get("task_id") or "")
-    cwd_s = str(cwd or ".")
-    timeout = float(getattr(driver, "command_timeout_s", 30) or 30)
-    agent_s = str(agent or getattr(driver, "agent", "") or "").strip()
-    terminal_s = str(getattr(driver, "terminal", "") or "").strip()
-    if not agent_s and not terminal_s:
+    fields = _dispatch_runtime_fields(
+        driver, cwd, agent, worktree, prep, link)
+    run_id, task_id = fields["run_id"], fields["task_id"]
+    args = _worker_start_args(
+        role=role, task_id=task_id, run_id=run_id, wt=fields["wt"],
+        agent_s=fields["agent_s"], terminal_s=fields["terminal_s"])
+    if args is None:
         return {"ok": False, "key": key, "binding": binding, "link": link,
                 "run_id": run_id, "task_id": task_id,
                 "error": "Orca worker-start 需要 --agent 或 --terminal"
                          "（真机 1.4.321 要求二选一）"}
-    wt = worktree or getattr(driver, "worktree", "current") or "current"
-    args = ["orchestration", "worker-start", "--task", task_id,
-            "--worktree", wt, "--run", run_id]
-    if wt != "current":
-        args += ["--name", f"{role or 'unit'}-{task_id[-8:]}"]
-    if agent_s:
-        args += ["--agent", agent_s]
-    else:
-        args += ["--terminal", terminal_s]
-    args.append("--json")
-    rc, payload, err = driver._call(args, cwd_s, timeout)
+    rc, payload, err = driver._call(
+        args, fields["cwd_s"], fields["timeout"])
     if rc != 0:
         return {"ok": False, "key": key, "binding": binding,
                 "run_id": run_id, "task_id": task_id,
@@ -357,8 +380,9 @@ def create_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
                             attempt_no=attempt_no, wave=wave,
                             run_id=run_id, task_id=task_id,
                             dispatch_id=dispatch_id, status="dispatched",
-                            meta={"role": role, "agent": agent_s,
-                                  "terminal": terminal_s, "worktree": wt})
+                            meta={"role": role, "agent": fields["agent_s"],
+                                  "terminal": fields["terminal_s"],
+                                  "worktree": fields["wt"]})
     return {"ok": True, "created": True, "duplicate": False, "key": key,
             "link": reg["link"], "conflict": reg["conflict"],
             "binding": binding, "error": ""}

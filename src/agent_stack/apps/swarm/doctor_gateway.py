@@ -863,6 +863,49 @@ def _gw_magpie_checks(magpie_row, magpie_agent, provider_preset_match,
         issues.append(issue)
 
 
+def _magpie_provider_fields(row) -> dict:
+    """magpie provider 行的投影字段；未声明时全 None。"""
+    if row is None:
+        return {"direct": None, "dynamic": None, "usable": None,
+                "endpoint": None, "credential": None}
+    return {
+        "direct": row["direct"],
+        "dynamic": row["dynamic"],
+        "usable": row["route"]["usable"],
+        "endpoint": row["endpoint"],
+        "credential": row["credential"]}
+
+
+def _magpie_agent_fields(agent) -> dict:
+    """magpie 同名 agent 驱动的投影字段；未声明时全 None。"""
+    if agent is None:
+        return {"agent_endpoint": None, "agent_credential": None,
+                "endpoint_match": None, "key_env_match": None}
+    return {
+        "agent_endpoint": agent["endpoint"],
+        "agent_credential": agent["credential"],
+        "endpoint_match": agent["endpoint_matches_provider"],
+        "key_env_match": agent["key_env_matches_provider"]}
+
+
+def _magpie_related_issues(row, agent, base_issues: list) -> list:
+    """汇总 magpie 自身检查与 provider/agent 行内 issues。"""
+    return (base_issues
+            + (row["issues"] if row else [])
+            + (agent["issues"] if agent else []))
+
+
+def _magpie_consistency(row, agent, related: list, usable) -> bool | None:
+    """provider/agent 声明与问题、可用性推出的一致性三态。"""
+    if row is None and agent is None:
+        return None
+    if any(i["level"] in ("warn", "error") for i in related):
+        return False
+    if usable is None:
+        return None
+    return bool(usable)
+
+
 def _gw_magpie_summary(provider_by_name, provider_keys, agent_by_name,
                        agent_keys, issues):
     # magpie 汇总：provider + 同名 agent 驱动 + preset 参照
@@ -879,35 +922,17 @@ def _gw_magpie_summary(provider_by_name, provider_keys, agent_by_name,
                           if magpie_agent_base is not None else None)
     _gw_magpie_checks(magpie_row, magpie_agent, provider_preset_match,
                       magpie_issues, issues)
-    magpie_related = magpie_issues + (
-        magpie_row["issues"] if magpie_row else []) + (
-        magpie_agent["issues"] if magpie_agent else [])
+    magpie_related = _magpie_related_issues(
+        magpie_row, magpie_agent, magpie_issues)
     magpie_usable = magpie_row["route"]["usable"] \
         if magpie_row else False
-    magpie_consistent: bool | None
-    if magpie_row is None and magpie_agent is None:
-        magpie_consistent = None
-    elif any(i["level"] in ("warn", "error") for i in magpie_related):
-        magpie_consistent = False
-    elif magpie_usable is None:
-        magpie_consistent = None
-    else:
-        magpie_consistent = bool(magpie_usable)
+    magpie_consistent = _magpie_consistency(
+        magpie_row, magpie_agent, magpie_related, magpie_usable)
     return {
         "provider_declared": magpie_row is not None,
         "agent_declared": magpie_agent is not None,
-        "direct": magpie_row["direct"] if magpie_row else None,
-        "dynamic": magpie_row["dynamic"] if magpie_row else None,
-        "usable": magpie_usable if magpie_row else None,
-        "endpoint": magpie_row["endpoint"] if magpie_row else None,
-        "credential": magpie_row["credential"] if magpie_row else None,
-        "agent_endpoint": magpie_agent["endpoint"] if magpie_agent else None,
-        "agent_credential": magpie_agent["credential"]
-        if magpie_agent else None,
-        "endpoint_match": magpie_agent[
-            "endpoint_matches_provider"] if magpie_agent else None,
-        "key_env_match": magpie_agent[
-            "key_env_matches_provider"] if magpie_agent else None,
+        **_magpie_provider_fields(magpie_row),
+        **_magpie_agent_fields(magpie_agent),
         "provider_preset_match": provider_preset_match,
         "agent_preset_match": agent_preset_match,
         "consistent": magpie_consistent,

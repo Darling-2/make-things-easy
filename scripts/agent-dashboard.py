@@ -59,6 +59,12 @@ obs_snapshot = OBS.obs_snapshot
 obs_etag = OBS.obs_etag
 OBS_SERVICES = OBS.OBS_SERVICES
 
+from agent_dashboard_http import (
+    HTML_CSP,
+    html_security_headers,
+    etag_negotiation,
+)
+
 from agent_stack.runtime.paths import home as _paths_home
 
 HOME = _paths_home()
@@ -247,11 +253,6 @@ MAX_BODY_BYTES = 64 * 1024
 # 完整读取大/慢请求体又会耗尽线程。超过任一边界就响应并关闭连接。
 MAX_BODY_DRAIN_BYTES = 256 * 1024
 MAX_BODY_DRAIN_SECONDS = 1.0
-HTML_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            "font-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
-            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
-            "form-action 'self'")
 HTML_CACHE = "private,no-cache"
 ASSET_CACHE = "private,max-age=0,must-revalidate"
 
@@ -783,24 +784,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code: int, body: bytes, ctype: str, extra: list[tuple[str, str]] | None = None) -> None:
         headers = list(extra or [])
-        if ctype.startswith("text/html"):
-            headers.extend([
-                ("Content-Security-Policy", HTML_CSP),
-                ("X-Content-Type-Options", "nosniff"),
-                ("X-Frame-Options", "DENY"),
-                ("Referrer-Policy", "no-referrer"),
-            ])
-        conditional = (code == 200 and self.command == "GET"
-                       and (ctype.startswith("application/json")
-                            or ctype.startswith("text/plain; version=0.0.4"))
-                       and not any(k.lower() == "etag" for k, _ in headers))
-        if conditional:
-            etag = '"' + hashlib.sha1(body).hexdigest() + '"'
-            headers.extend([("ETag", etag), ("Cache-Control", "no-cache")])
-            inm = [x.strip() for x in (self.headers.get("If-None-Match") or "").split(",")
-                   if x.strip()]
-            if "*" in inm or etag in inm or f"W/{etag}" in inm:
-                code, body = 304, b""
+        headers.extend(html_security_headers(ctype))
+        code, body, etag_headers = etag_negotiation(
+            self, code, body, ctype, headers)
+        headers.extend(etag_headers)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         if code != 304:
@@ -1117,6 +1104,22 @@ class Handler(BaseHTTPRequestHandler):
                           f"attachment; filename*=UTF-8''{fn}"))
         self._send(200, res["bytes"], res["ctype"], extra)
 
+    def _route_delivery_outbox(self, page: str, _query) -> None:
+        # 外部回执箱只读视图：pending/sent/failed/dead 统计 + 最近投递记录。
+        # 只读 GET，不提供 redrive/ack 等写动作（写操作仍走带角色与 CSRF
+        # 门的 POST /api/console/action；本页不暴露任何状态迁移）。
+        q = self._query_dict()
+        try:
+            limit = max(1, min(200, int((q.get("limit") or ["50"])[0])))
+        except (TypeError, ValueError):
+            limit = 50
+        bucket = str((q.get("bucket") or ["all"])[0] or "all")
+        topic = str((q.get("topic") or [""])[0] or "").strip()
+        self._send_json(
+            page,
+            lambda: CONSOLE.delivery_outbox_view(
+                limit=limit, bucket=bucket, topic=topic))
+
     def _route_events(self, page: str, _query) -> None:
         q = self._query_dict()
         topic = (q.get("topic") or [""])[0]
@@ -1355,6 +1358,7 @@ _GET_API_ROUTES = {
     "/api/console/deliveries": Handler._route_deliveries,
     "/api/console/delivery": Handler._route_delivery,
     "/api/console/delivery_file": Handler._route_delivery_file,
+    "/api/console/delivery_outbox": Handler._route_delivery_outbox,
     "/api/console/events": Handler._route_events,
     "/api/console/architecture": Handler._route_architecture,
     "/api/console/graph": Handler._route_graph,

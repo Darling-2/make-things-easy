@@ -595,6 +595,41 @@ def _max_wait_s() -> float:
     return max(0.0, v)
 
 
+def _text(value) -> str:
+    """None/假值归一为空串后转字符串，等价于 ``str(value or "")``。"""
+    return str(value or "")
+
+
+def _failure_kind(err: str):
+    """429 归 0（限流），5xx/超时/坏体归 1（上游故障），其余 None。"""
+    if err == "HTTP 429":
+        return 0
+    if err in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+               "TimeoutError", "BAD_BODY", "EMPTY"):
+        return 1
+    return None
+
+
+def _row_tokens(row: dict, known: bool) -> int:
+    """token 覆盖已知时求和 in/out，否则计 0。"""
+    if not known:
+        return 0
+    return int(row.get("in_tok") or 0) + int(row.get("out_tok") or 0)
+
+
+def _accumulate_window(s: dict, ts: float, now: float, day0: dict,
+                       reset: str, tok: int, known: bool) -> None:
+    """把一条用量计入 60s 与当日窗口；rolling24 要求严格晚于日界。"""
+    if ts > now - 60.0:
+        s["r60"] += 1
+        s["t60"] += tok
+        s["known60"] = s["known60"] and known
+    if ts >= day0[reset] and (reset != "rolling24" or ts > day0[reset]):
+        s["r_day"] += 1
+        s["t_day"] += tok
+        s["known_day"] = s["known_day"] and known
+
+
 def _pressure_observation(scopes: set[tuple[str, bool, str, str]],
                           ledger: list[dict], reserved: list[dict],
                           now: float) -> tuple[dict[str, list[int]],
@@ -618,35 +653,23 @@ def _pressure_observation(scopes: set[tuple[str, bool, str, str]],
         if row.get("local"):
             return
         ts = float(row.get("ts") or 0)
-        key = str(row.get("prov") or "gateway")
-        model = str(row.get("model") or "")
+        key = _text(row.get("prov")) or "gateway"
+        model = _text(row.get("model"))
         if failures_too and not row.get("ok") and ts >= cutoff:
             counts = failures.setdefault(key, [0, 0])
             scoped = model_failures.setdefault((key, model), [0, 0])
-            err = str(row.get("err") or "")
-            if err == "HTTP 429":
-                counts[0] += 1
-                scoped[0] += 1
-            elif err in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
-                         "TimeoutError", "BAD_BODY", "EMPTY"):
-                counts[1] += 1
-                scoped[1] += 1
+            kind = _failure_kind(_text(row.get("err")))
+            if kind is not None:
+                counts[kind] += 1
+                scoped[kind] += 1
         if ts > now:
             return
         known = usage.tokens_known(row)
-        tok = int(row.get("in_tok") or 0) + int(row.get("out_tok") or 0) if known else 0
+        tok = _row_tokens(row, known)
         for scope in chain(provider_scopes.get(key, ()),
                            model_scopes.get((key, model), ())):
-            s = stats[scope]
-            if ts > now - 60.0:
-                s["r60"] += 1
-                s["t60"] += tok
-                s["known60"] = s["known60"] and known
-            reset = scope[3]
-            if ts >= day0[reset] and (reset != "rolling24" or ts > day0[reset]):
-                s["r_day"] += 1
-                s["t_day"] += tok
-                s["known_day"] = s["known_day"] and known
+            _accumulate_window(stats[scope], ts, now, day0,
+                               scope[3], tok, known)
 
     for row in ledger:
         observe(row, failures_too=True)
@@ -978,6 +1001,25 @@ def _reserve_with_retry(model: str, provider: str, attempt_id: str,
     return []
 
 
+def _wait_for_window(v: list[dict], mw: float) -> bool:
+    """等待时间落在 (0, mw] 时短睡（+0.05 余量），返回是否睡过。"""
+    wait = max(float(x.get("wait_s") or 0) for x in v)
+    if 0 < wait <= mw:
+        time.sleep(min(wait + 0.05, mw))
+        return True
+    return False
+
+
+def _rate_limit_why(model: str, provider: str, v: list[dict]) -> str:
+    """按当前阻塞条目拼限速原因文案。"""
+    wait = max(float(x.get("wait_s") or 0) for x in v)
+    _, key = plan_for(model, provider)
+    top = v[0]
+    return (f"RATEPLAN cool={max(COOL_MIN_S, int(round(wait)))}s "
+            f"{key} {top.get('limit')} {top.get('used')}/{top.get('cap')} 已满"
+            f"（本地 HTTP 尝试限速计划，未发请求）")
+
+
 def gate(model: str, provider: str, *, agent: str = "",
          kind: str = "chat", attempt_id: str = "", timeout: float = 180,
          probe: bool = False) -> str | None:
@@ -992,29 +1034,18 @@ def gate(model: str, provider: str, *, agent: str = "",
     why = None
     try:
         v = check(model, provider) if enabled else []
-        if v:
-            wait = max(float(x.get("wait_s") or 0) for x in v)
-            if 0 < wait <= mw:
-                time.sleep(min(wait + 0.05, mw))
-                v = check(model, provider)
+        if v and _wait_for_window(v, mw):
+            v = check(model, provider)
         if not v:
             _spacing_wait(model, mw)
             if attempt_id:
                 v = _reserve_with_retry(model, provider, attempt_id,
                                          timeout, enabled)
-                if v:
-                    wait = max(float(x.get("wait_s") or 0) for x in v)
-                    if 0 < wait <= mw:
-                        time.sleep(min(wait + 0.05, mw))
-                        v = _reserve_with_retry(model, provider, attempt_id,
-                                         timeout, enabled)
+                if v and _wait_for_window(v, mw):
+                    v = _reserve_with_retry(model, provider, attempt_id,
+                                             timeout, enabled)
         if v:
-            wait = max(float(x.get("wait_s") or 0) for x in v)
-            _, key = plan_for(model, provider)
-            top = v[0]
-            why = (f"RATEPLAN cool={max(COOL_MIN_S, int(round(wait)))}s "
-                   f"{key} {top.get('limit')} {top.get('used')}/{top.get('cap')} 已满"
-                   f"（本地 HTTP 尝试限速计划，未发请求）")
+            why = _rate_limit_why(model, provider, v)
     except Exception as exc:
         # 记最近 20 条完整 traceback 供排障（有界、内存常量），错误串带异常摘要。
         LAST_ERRORS.append(traceback.format_exc(limit=6))
@@ -1056,6 +1087,45 @@ def _model_plan_keys() -> dict[str, str]:
     return rev
 
 
+def _row_penalty(model: str, label: str, provider_plans: dict,
+                 rev: dict, model_limits: dict, now: float,
+                 cache: dict, strain_cache: dict) -> float:
+    """单条候选的排序惩罚（同 (model,label) 只算一次并缓存）。"""
+    ck = (model, label)
+    pen = cache.get(ck)
+    if pen is not None:
+        return pen
+    # 与 resolve_key 同一条解析顺序，但用反查表代替逐条 resolve
+    if label and label in provider_plans:
+        key = label
+    else:
+        key = rev.get(model, "gateway")
+    pen = 0.0
+    provider_plan = provider_plans.get(key)
+    provider_plan = (provider_plan if isinstance(provider_plan, dict)
+                     else {})
+    model_plan = model_limit(model, label, _data=model_limits)
+    plan_context = (
+        _merge_plan(model, key, provider_plan, model_plan)
+        if provider_plan else
+        plan_for(model, label) if model_plan else None)
+    if provider_plan or model_plan:
+        plan, plan_key = plan_context
+        v = _check_plan(model, plan_key, plan, now)
+        if v:
+            pen = OVER_PENALTY
+        else:
+            pen = _pace_penalty(model, label, now, plan_context)
+    if pen < OVER_PENALTY:
+        st = strain_cache.get(key)
+        if st is None:
+            st = provider_strain(key)[0]
+            strain_cache[key] = st
+        pen += st * STRAIN_MAX_PEN
+    cache[ck] = pen
+    return pen
+
+
 def order_penalty(rows: list[dict]) -> list[dict]:
     """把"现在不该先打"的条目压到最后（稳定排序，不剔除）。
 
@@ -1079,40 +1149,11 @@ def order_penalty(rows: list[dict]) -> list[dict]:
         strain_cache: dict[str, float] = {}
         scored = []
         for i, row in enumerate(rows):
-            model = str(row.get("model") or "")
-            label = str(row.get("provider") or row.get("prov") or "")
-            ck = (model, label)
-            pen = cache.get(ck)
-            if pen is None:
-                # 与 resolve_key 同一条解析顺序，但用反查表代替逐条 resolve
-                if label and label in provider_plans:
-                    key = label
-                else:
-                    key = rev.get(model, "gateway")
-                pen = 0.0
-                provider_plan = provider_plans.get(key)
-                provider_plan = (provider_plan if isinstance(provider_plan, dict)
-                                 else {})
-                model_plan = model_limit(model, label, _data=model_limits)
-                plan_context = (
-                    _merge_plan(model, key, provider_plan, model_plan)
-                    if provider_plan else
-                    plan_for(model, label) if model_plan else None)
-                if provider_plan or model_plan:
-                    plan, plan_key = plan_context
-                    v = _check_plan(model, plan_key, plan, now)
-                    if v:
-                        pen = OVER_PENALTY
-                    else:
-                        pen = _pace_penalty(model, label, now,
-                                            plan_context)
-                if pen < OVER_PENALTY:
-                    st = strain_cache.get(key)
-                    if st is None:
-                        st = provider_strain(key)[0]
-                        strain_cache[key] = st
-                    pen += st * STRAIN_MAX_PEN
-                cache[ck] = pen
+            model = _text(row.get("model"))
+            label = _text(row.get("provider") or row.get("prov"))
+            pen = _row_penalty(
+                model, label, provider_plans, rev, model_limits, now,
+                cache, strain_cache)
             scored.append((i + pen, i, row))
         if not any(p > 0 for p, _, _ in scored):
             return rows                  # 全部平静：原序返回，零扰动

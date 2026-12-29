@@ -304,6 +304,54 @@ def heal_units(dry: bool) -> list[str]:
 
 
 # ── 2b. 容器参数自愈 ────────────────────────────────────────
+def _latest_container_snapshot() -> dict | None:
+    """取最新检查点里的 containers.json；坏检查点跳过并记日志。"""
+    cps = sorted((life_dir() / "checkpoints").glob("2*"), reverse=True)
+    for c in cps:
+        f = c / "containers.json"
+        if not f.exists():
+            continue
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            # 盲审 C2：恢复路径里"看不见的失败"最危险，必须记录
+            log(f"! 检查点 {c.name} 的 containers.json 读不出来："
+                f"{type(exc).__name__}")
+            continue
+    return None
+
+
+def _heal_container_memory(name: str, hc: dict, wc: dict, dry: bool,
+                           problems: list[str]) -> None:
+    """内存上限不一致时按快照还原；dry-run 只打印。"""
+    if int(hc.get("Memory") or 0) == int(wc.get("Memory") or 0):
+        return
+    m = int(wc.get("Memory") or 0)
+    log(f"! {name} 内存上限 {hc.get('Memory')} ≠ 快照 {m}")
+    if dry:
+        log(f"[dry-run] 会 docker update --memory {m} {name}")
+        return
+    if m <= 0:
+        return
+    rc, out = sh(PRIV.docker(
+        ["docker", "update", "--memory", str(m), name]), timeout=30)
+    if rc == 0:
+        fixed(f"已还原 {name} 内存上限为 {m}")
+    else:
+        problems.append(f"{name} 内存还原失败：{out[:60]}")
+        log(f"✗ {name} 还原失败：{out[:60]}")
+
+
+def _report_restart_drift(name: str, hc: dict, wc: dict) -> None:
+    """重启策略不一致只报告（改策略需要重建容器，超出可逆操作范围）。"""
+    cur_policy = str((hc.get("RestartPolicy") or {}).get("Name") or "")
+    want_policy = str((wc.get("RestartPolicy") or {}).get("Name") or "")
+    if cur_policy == want_policy:
+        return
+    log(f"! {name} 重启策略 {cur_policy} ≠ "
+        f"快照 {want_policy}（需重建容器，只报告）")
+
+
 def heal_containers(dry: bool) -> list[str]:
     """比对容器当前参数与最近检查点里的快照，不一致就还原。
 
@@ -312,19 +360,7 @@ def heal_containers(dry: bool) -> list[str]:
     被改小会直接导致上游 502/超时——这正是"改坏了没人修"的典型场景。
     """
     problems: list[str] = []
-    cps = sorted((life_dir() / "checkpoints").glob("2*"), reverse=True)
-    snap = None
-    for c in cps:
-        f = c / "containers.json"
-        if f.exists():
-            try:
-                snap = json.loads(f.read_text(encoding="utf-8"))
-                break
-            except Exception as exc:  # noqa: BLE001
-                # 盲审 C2：恢复路径里"看不见的失败"最危险，必须记录
-                log(f"! 检查点 {c.name} 的 containers.json 读不出来："
-                    f"{type(exc).__name__}")
-                continue
+    snap = _latest_container_snapshot()
     if not snap:
         log("· 没有容器快照（先跑一次 checkpoint.py create）")
         return problems
@@ -344,23 +380,8 @@ def heal_containers(dry: bool) -> list[str]:
         wc = (want.get("HostConfig") or {})
         # 只比对这两项：内存上限与重启策略。其它参数（端口/挂载）改动需要重建容器，
         # 超出"可逆操作"的范围，只报告不动手。
-        if int(hc.get("Memory") or 0) != int(wc.get("Memory") or 0):
-            m = int(wc.get("Memory") or 0)
-            log(f"! {name} 内存上限 {hc.get('Memory')} ≠ 快照 {m}")
-            if dry:
-                log(f"[dry-run] 会 docker update --memory {m} {name}")
-            elif m > 0:
-                rc, out = sh(PRIV.docker(
-                    ["docker", "update", "--memory", str(m), name]), timeout=30)
-                if rc == 0:
-                    fixed(f"已还原 {name} 内存上限为 {m}")
-                else:
-                    problems.append(f"{name} 内存还原失败：{out[:60]}")
-                    log(f"✗ {name} 还原失败：{out[:60]}")
-        if str(hc.get("RestartPolicy", {}).get("Name") or "") != \
-                str(wc.get("RestartPolicy", {}).get("Name") or ""):
-            log(f"! {name} 重启策略 {hc.get('RestartPolicy', {}).get('Name')} ≠ "
-                f"快照 {wc.get('RestartPolicy', {}).get('Name')}（需重建容器，只报告）")
+        _heal_container_memory(name, hc, wc, dry, problems)
+        _report_restart_drift(name, hc, wc)
     return problems
 
 

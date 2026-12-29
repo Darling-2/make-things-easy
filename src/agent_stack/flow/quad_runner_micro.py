@@ -255,32 +255,31 @@ def _review_generated_holdout(ctx: QuadContext, u: QuadUnit,
 
 
 
-def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
-    """C1 规划时生成 holdout：无用户判据 + build 类才生成，一次承诺。
+def _holdout_precheck(ctx: QuadContext, u: QuadUnit):
+    """已有承诺/降级直接复用；非构建类任务返回跳过；否则返回 brief 继续。
 
-    独立性：生成 prompt 只给目标/任务书/工作区文件名，不给 executor
-    计划细节（计划此刻甚至还没生成）；排除 planner 家族选模；
-    结果直交控制面落 topic 私有区，不经 workspace，executor 的
-    prompt/材料永不出现原文。生成后由独立复核剔除与任务书明确矛盾的
-    断言，再经确定性质量闸后一次承诺；复核失败不阻断，降级显式落账。
-    失败/恒真显式 degraded 不编造，且降级标记防每轮 C1 反复重烧。
-    预算/暂停是控制信号原样上抛。
+    返回 (early, brief)：early 非 None 时调用方直接返回该结果（含 {} 跳过）。
     """
     from agent_stack.flow import final_verify as FV
     from agent_stack.flow import task_brief as TB
     try:
         existing = TB.load_holdout(ctx.topics, ctx.topic)
         if existing.get("commands") or existing.get("degraded"):
-            return existing
+            return existing, None
         brief = _ensure_brief(ctx)
         # 只对任务书显式声明的构建类生成：spec.kind 推断会在无任务书
         # 的内部/测试树上平白多烧一次模型调用并扰动调用序列。
         if str((brief or {}).get("task_type") or "") not in FV.BUILD_TASK_TYPES:
-            return {}
+            return {}, brief
     except Exception:  # noqa: swallow（判据生成前置读失败不阻断 C1，F1 零判据闸仍在）
-        return {}
-    brief_text = _brief_text(ctx, limit=1800) or "（无）"
-    prompt = (
+        return {}, None
+    return None, brief
+
+
+def _build_holdout_prompt(ctx: QuadContext, u: QuadUnit,
+                          brief_text: str) -> str:
+    """组装只含目标/任务书/文件名的隔离生成 prompt（不含 executor 计划）。"""
+    return (
         "你是独立 verify 角色，与规划者、执行者隔离。基于目标与任务书，"
         "设计隐藏验收命令（holdout）：执行者看不到这些命令，终审时控制面"
         "会在干净快照里重跑。\n"
@@ -297,33 +296,116 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
           "写死，字面量期望值先按任务书手工算一遍。"
           '只输出 JSON：{"holdout_commands":["python3 -c \"...assert...\""]}'
     )
+
+
+def _generate_holdout_raw(ctx: QuadContext, u: QuadUnit, prompt: str,
+                          excluded: list):
+    """调用 checker 生成；预算/暂停原样上抛，其余失败显式降级。
+
+    返回 (result, degraded)：degraded 非 None 时调用方直接返回该降级记录。
+    """
+    kw = {"kind": "verify_holdout", "agent": "checker",
+          "timeout": 180, "max_tokens": 2048}
+    if excluded:
+        kw["exclude_family"] = excluded
     try:
-        kw = {"kind": "verify_holdout", "agent": "checker",
-              "timeout": 180, "max_tokens": 2048}
-        excluded = _producer_families([ctx.planner_model])
-        if excluded:
-            kw["exclude_family"] = excluded
-        result = _call_llm(ctx, u, prompt, **kw)
+        return _call_llm(ctx, u, prompt, **kw), None
     except (QuadPauseRequested, QuadBudgetExceeded):
         raise
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（生成失败显式降级，不阻断 C1）
-        return _degrade_holdout(
+        return None, _degrade_holdout(
             ctx, u, f"generation_failed:{type(exc).__name__}")
-    commands = result.get("holdout_commands") if isinstance(result, dict) else None
+
+
+def _clean_and_review_holdout(ctx: QuadContext, u: QuadUnit, result,
+                              brief_text: str, excluded: list):
+    """结构校验 + 独立复核剔除矛盾断言。
+
+    返回 (cleaned, review_status, review_rejected, degraded)；
+    degraded 非 None 表示应直接落降级并返回。
+    """
+    commands = result.get("holdout_commands") \
+        if isinstance(result, dict) else None
     if isinstance(result, dict) and (result.get("verdict") == "error"
                                      or result.get("error")):
-        return _degrade_holdout(ctx, u, "generation_error_response")
+        return None, None, None, _degrade_holdout(
+            ctx, u, "generation_error_response")
     cleaned, why = _QR._generated_holdout_problems(commands)
     if why:
-        return _degrade_holdout(ctx, u, why)
+        return None, None, None, _degrade_holdout(ctx, u, why)
     cleaned, review_status, review_rejected = _QR._review_generated_holdout(
         ctx, u, cleaned, brief_text, excluded)
     if not cleaned:
-        return _degrade_holdout(ctx, u, "review_rejected_all")
+        return None, review_status, review_rejected, _degrade_holdout(
+            ctx, u, "review_rejected_all")
+    return cleaned, review_status, review_rejected, None
+
+
+def _holdout_event_base(committed: dict, quality: dict,
+                        review_status, review_rejected) -> dict:
+    """成功/降级事件共用的 sha/复核/质量字段。"""
+    return {
+        "sha256": str(committed.get("sha256") or ""),
+        "source": "generated_verify",
+        "review_status": review_status,
+        "review_rejected": review_rejected,
+        "quality_status": quality["status"],
+        "removed_initial_pass": quality["removed_initial_pass"],
+        "removed_redundant": quality["removed_redundant"],
+    }
+
+
+def _commit_and_emit_holdout(ctx: QuadContext, u: QuadUnit, kept: list,
+                             quality: dict, review_status,
+                             review_rejected) -> dict:
+    """提交 holdout 并按提交结果发降级/成功事件（count 与落盘事实一致）。"""
+    from agent_stack.flow import task_brief as TB
+    committed = TB.commit_generated_holdout(
+        ctx.topics, ctx.topic, kept, quality=quality)
+    base = _holdout_event_base(
+        committed, quality, review_status, review_rejected)
+    if committed.get("degraded"):
+        # 提交通道显式降级：事件必须与落盘事实一致（count=0），
+        # 不能再记 count=N 的成功事件。
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.holdout.degraded", "count": 0,
+            "reason": str(committed.get("reason") or "unknown"), **base})
+        return committed
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.holdout.generated",
+        "count": len(committed.get("commands") or []), **base})
+    return committed
+
+
+def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
+    """C1 规划时生成 holdout：无用户判据 + build 类才生成，一次承诺。
+
+    独立性：生成 prompt 只给目标/任务书/工作区文件名，不给 executor
+    计划细节（计划此刻甚至还没生成）；排除 planner 家族选模；
+    结果直交控制面落 topic 私有区，不经 workspace，executor 的
+    prompt/材料永不出现原文。生成后由独立复核剔除与任务书明确矛盾的
+    断言，再经确定性质量闸后一次承诺；复核失败不阻断，降级显式落账。
+    失败/恒真显式 degraded 不编造，且降级标记防每轮 C1 反复重烧。
+    预算/暂停是控制信号原样上抛。
+    """
+    from agent_stack.flow import holdout_quality as HQ
+    early, _brief = _holdout_precheck(ctx, u)
+    if early is not None:
+        return early
+    brief_text = _brief_text(ctx, limit=1800) or "（无）"
+    prompt = _build_holdout_prompt(ctx, u, brief_text)
+    excluded = _producer_families([ctx.planner_model])
+    result, degraded = _generate_holdout_raw(ctx, u, prompt, excluded)
+    if degraded is not None:
+        return degraded
+    cleaned, review_status, review_rejected, degraded = \
+        _clean_and_review_holdout(
+            ctx, u, result, brief_text, excluded)
+    if degraded is not None:
+        return degraded
     # 判据强度评估：初始态实测剔除无判定力命令、冗余剔除、
     # 存在性-only 标 weak 随承诺落账（不静默当强判据）。
     # 全部被剔 = 无有效判据，显式降级不编造。
-    from agent_stack.flow import holdout_quality as HQ
     kept, quality = HQ.assess(cleaned)
     if not kept:
         return _degrade_holdout(
@@ -331,34 +413,8 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
             "no_discriminating_commands:"
             f"initial_pass={quality['removed_initial_pass']},"
             f"redundant={quality['removed_redundant']}")
-    committed = TB.commit_generated_holdout(
-        ctx.topics, ctx.topic, kept, quality=quality)
-    if committed.get("degraded"):
-        # 提交通道显式降级：事件必须与落盘事实一致（count=0），
-        # 不能再记 count=N 的成功事件。
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.holdout.degraded",
-            "count": 0,
-            "sha256": str(committed.get("sha256") or ""),
-            "source": "generated_verify",
-            "reason": str(committed.get("reason") or "unknown"),
-            "review_status": review_status,
-            "review_rejected": review_rejected,
-            "quality_status": quality["status"],
-            "removed_initial_pass": quality["removed_initial_pass"],
-            "removed_redundant": quality["removed_redundant"]})
-        return committed
-    ctx.store.append_event(u.unit_id, {
-        "event": "unit.holdout.generated",
-        "count": len(committed.get("commands") or []),
-        "sha256": str(committed.get("sha256") or ""),
-        "source": "generated_verify",
-        "review_status": review_status,
-        "review_rejected": review_rejected,
-        "quality_status": quality["status"],
-        "removed_initial_pass": quality["removed_initial_pass"],
-        "removed_redundant": quality["removed_redundant"]})
-    return committed
+    return _commit_and_emit_holdout(
+        ctx, u, kept, quality, review_status, review_rejected)
 
 
 

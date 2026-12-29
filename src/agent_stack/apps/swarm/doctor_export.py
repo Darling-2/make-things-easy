@@ -235,6 +235,79 @@ def render_trend_export(trend: dict, fmt: str = "csv") -> str:
     return buf.getvalue()
 
 
+def _export_preflight(trend: dict, fmt: str, path, result: dict):
+    """渲染并校验路径/已存在/父目录；失败已写 result.errors，返回 None。
+
+    成功返回 (target, text)，并回填 name/rows。
+    """
+    try:
+        text = render_trend_export(trend, fmt)
+    except ValueError as exc:
+        result["errors"].append(str(exc))
+        return None
+    if not str(path).strip():
+        result["errors"].append("导出文件路径不能为空")
+        return None
+    target = Path(path)
+    result["name"] = target.name
+    result["rows"] = len(trend_export_rows(trend))
+    if os.path.lexists(target):
+        result["errors"].append(
+            f"导出文件已存在，不覆盖：{target.name}")
+        return None
+    parent = target.parent
+    if not parent.is_dir():
+        result["errors"].append(
+            f"导出文件父目录不存在，不创建：{parent.name or parent}")
+        return None
+    return target, text
+
+
+def _open_export_tmp(parent: Path, target: Path):
+    """在父目录创建 0600 独占临时文件，撞名换序号；耗尽抛 OSError。"""
+    fd = None
+    tmp = None
+    for seq in range(100):
+        candidate = parent / (
+            f".{target.name}.{os.getpid()}.{seq}.tmp")
+        try:
+            fd = os.open(candidate,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+        except FileExistsError:  # noqa: swallow（临时名撞车，换序号重试）
+            continue
+        tmp = candidate
+        break
+    if fd is None:
+        raise OSError("导出临时文件序号耗尽，未落盘")
+    return fd, tmp
+
+
+def _fsync_export_dir(parent: Path) -> None:
+    """POSIX 下 fsync 父目录，保证终名目录项耐久；Windows 跳过。"""
+    if os.name != "posix":
+        return
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _unlink_export_tmp(tmp, result: dict) -> None:
+    """清理临时文件；已被清理视为正常，其他清理错误入账。"""
+    if tmp is None:
+        return
+    try:
+        tmp.unlink()
+    except FileNotFoundError:  # noqa: swallow（临时名已被清理，终名已落盘或已放弃）
+        pass
+    except OSError as exc:
+        result["errors"].append(
+            f"导出临时文件清理失败（{tmp.name}）："
+            f"{exc.strerror or exc}")
+
+
 def write_trend_export_file(trend: dict, fmt: str,
                             path: Path | str) -> dict:
     """趋势导出原子落文件（第六十一批），返回报告 dict。
@@ -250,43 +323,15 @@ def write_trend_export_file(trend: dict, fmt: str,
     """
     result = {"written": False, "name": None, "format": fmt,
               "bytes": None, "rows": None, "errors": []}
-    try:
-        text = render_trend_export(trend, fmt)
-    except ValueError as exc:
-        result["errors"].append(str(exc))
+    checked = _export_preflight(trend, fmt, path, result)
+    if checked is None:
         return result
-    if not str(path).strip():
-        result["errors"].append("导出文件路径不能为空")
-        return result
-    target = Path(path)
-    result["name"] = target.name
-    result["rows"] = len(trend_export_rows(trend))
-    if os.path.lexists(target):
-        result["errors"].append(
-            f"导出文件已存在，不覆盖：{target.name}")
-        return result
+    target, text = checked
     parent = target.parent
-    if not parent.is_dir():
-        result["errors"].append(
-            f"导出文件父目录不存在，不创建：{parent.name or parent}")
-        return result
     payload = text.encode("utf-8")
     tmp = None
     try:
-        fd = None
-        for seq in range(100):
-            candidate = parent / (
-                f".{target.name}.{os.getpid()}.{seq}.tmp")
-            try:
-                fd = os.open(candidate,
-                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                             0o600)
-            except FileExistsError:  # noqa: swallow（临时名撞车，换序号重试）
-                continue
-            tmp = candidate
-            break
-        if fd is None:
-            raise OSError("导出临时文件序号耗尽，未落盘")
+        fd, tmp = _open_export_tmp(parent, target)
         with os.fdopen(fd, "wb") as fh:
             # umask 可能再削权限位，显式钉回 0600。Windows 无
             # fchmod 也无 POSIX 权限位（ACL 口径），跳过不崩。
@@ -303,14 +348,9 @@ def write_trend_export_file(trend: dict, fmt: str,
             return result
         result["written"] = True
         result["bytes"] = len(payload)
-        if os.name == "posix":
-            # 终名目录项耐久：文件 fsync 只保内容，link 的
-            # 目录项要靠父目录 fsync（Windows 无此口径）。
-            dir_fd = os.open(parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+        # 终名目录项耐久：文件 fsync 只保内容，link 的
+        # 目录项要靠父目录 fsync（Windows 无此口径）。
+        _fsync_export_dir(parent)
     except OSError as exc:
         if result["written"]:
             result["errors"].append(
@@ -321,15 +361,7 @@ def write_trend_export_file(trend: dict, fmt: str,
                 f"导出落文件失败（{target.name}）："
                 f"{exc.strerror or exc}")
     finally:
-        if tmp is not None:
-            try:
-                tmp.unlink()
-            except FileNotFoundError:  # noqa: swallow（临时名已被清理，终名已落盘或已放弃）
-                pass
-            except OSError as exc:
-                result["errors"].append(
-                    f"导出临时文件清理失败（{tmp.name}）："
-                    f"{exc.strerror or exc}")
+        _unlink_export_tmp(tmp, result)
     return result
 
 

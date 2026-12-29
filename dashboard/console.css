@@ -1846,3 +1846,27 @@ tr.click:hover .tn{color:var(--accent)}
   .ag-base{grid-template-columns:1fr 1fr}
   .ag-kind-grid{grid-template-columns:1fr}
 }
+
+/* ── 外部回执箱（delivery_outbox 只读视图） ───────────────── */
+.ob-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
+.ob-kpis .kv2.bad{color:var(--bad)}
+.ob-kpis .kv2.warn{color:var(--warn)}
+.ob-kpis .kv2.ok{color:var(--ok)}
+.ob-kpis .kv2.unknown{color:var(--faint);font-size:22px}
+.ob-st{white-space:nowrap}
+.ob-st.queued,.ob-st.sending{background:rgba(var(--warn-rgb),.15);color:var(--warn)}
+.ob-st.delivered,.ob-st.acked{background:rgba(var(--ok-rgb),.16);color:var(--ok)}
+.ob-st.dead{background:rgba(var(--bad-rgb),.13);color:var(--bad)}
+.ob-oc{white-space:nowrap}
+.ob-oc.succeeded{background:rgba(var(--ok-rgb),.16);color:var(--ok)}
+.ob-oc.partial{background:rgba(var(--warn-rgb),.15);color:var(--warn)}
+.ob-oc.failed,.ob-oc.cancelled{background:rgba(var(--bad-rgb),.13);color:var(--bad)}
+.ob-err{color:var(--bad);font-size:12px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-sum{color:var(--dim);font-size:12px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-topic{font-family:var(--mono);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-time{font-family:var(--mono);font-size:12px;color:var(--dim);white-space:nowrap}
+.ob-corrupt{margin:0 0 12px;border:1px solid rgba(var(--warn-rgb),.4);background:rgba(var(--warn-rgb),.08);
+  border-radius:10px;padding:10px 14px;font-size:12.5px;color:var(--warn)}
+.ob-corrupt code{font-family:var(--mono)}
+@media(max-width:1080px){ .ob-kpis{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:18px} }
+@media(max-width:640px){ .ob-kpis{grid-template-columns:1fr} }

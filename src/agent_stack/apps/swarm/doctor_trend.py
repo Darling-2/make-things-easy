@@ -94,15 +94,8 @@ def _trend_median(values: list[float]) -> float | None:
     return round((ordered[mid - 1] + ordered[mid]) / 2, 3)
 
 
-def _trend_point(index: int, path: Path, snap: dict,
-                 compat: dict) -> tuple[dict | None, str | None]:
-    """一份存档 → 趋势样本点；读不出核心面返回跳过原因。"""
-    level = snap.get("level")
-    if level not in _SNAPSHOT_LEVELS:
-        return None, f"level 非法（{level!r}）"
-    warnings = snap.get("warnings")
-    if not isinstance(warnings, list):
-        return None, "warnings 缺失或不是 list"
+def _trend_warning_counts(warnings: list):
+    """统计警告的 warn/error/畸形行数与按 code 聚合的等级集合。"""
     by_code: dict[str, dict] = {}
     warn_count = error_count = malformed = 0
     for w in warnings:
@@ -119,32 +112,49 @@ def _trend_point(index: int, path: Path, snap: dict,
             w["code"], {"count": 0, "levels": set()})
         row["count"] += 1
         row["levels"].add(w["level"])
-    perf = snap.get("performance")
-    perf_point = None
+    return warn_count, error_count, malformed, by_code
+
+
+def _trend_perf_point(perf):
+    """抽取性能面：慢面板列表、最慢面、总耗时与阈值；返回 (point, rows)。"""
+    if not isinstance(perf, dict):
+        return None, []
     face_rows: list[dict] = []
-    if isinstance(perf, dict):
-        for row in perf.get("faces") or []:
-            if isinstance(row, dict) \
-                    and isinstance(row.get("name"), str):
-                face_rows.append({
-                    "name": row["name"],
-                    "elapsed_ms": _trend_number(
-                        row.get("elapsed_ms")),
-                    "slow": row.get("slow") is True})
-        slow_faces = perf.get("slow_faces")
-        if isinstance(slow_faces, list) and all(
-                isinstance(x, str) for x in slow_faces):
-            slow_list = list(slow_faces)
-        else:
-            slow_list = [r["name"] for r in face_rows if r["slow"]]
-        slowest = perf.get("slowest_face")
-        perf_point = {
-            "slow_faces": slow_list,
-            "slowest_face": slowest if isinstance(slowest, str)
-            else None,
-            "total_ms": _trend_number(perf.get("total_ms")),
-            "warn_threshold_ms": _trend_number(
-                perf.get("warn_threshold_ms"))}
+    for row in perf.get("faces") or []:
+        if isinstance(row, dict) \
+                and isinstance(row.get("name"), str):
+            face_rows.append({
+                "name": row["name"],
+                "elapsed_ms": _trend_number(row.get("elapsed_ms")),
+                "slow": row.get("slow") is True})
+    slow_faces = perf.get("slow_faces")
+    if isinstance(slow_faces, list) and all(
+            isinstance(x, str) for x in slow_faces):
+        slow_list = list(slow_faces)
+    else:
+        slow_list = [r["name"] for r in face_rows if r["slow"]]
+    slowest = perf.get("slowest_face")
+    point = {
+        "slow_faces": slow_list,
+        "slowest_face": slowest if isinstance(slowest, str) else None,
+        "total_ms": _trend_number(perf.get("total_ms")),
+        "warn_threshold_ms": _trend_number(
+            perf.get("warn_threshold_ms"))}
+    return point, face_rows
+
+
+def _trend_point(index: int, path: Path, snap: dict,
+                 compat: dict) -> tuple[dict | None, str | None]:
+    """一份存档 → 趋势样本点；读不出核心面返回跳过原因。"""
+    level = snap.get("level")
+    if level not in _SNAPSHOT_LEVELS:
+        return None, f"level 非法（{level!r}）"
+    warnings = snap.get("warnings")
+    if not isinstance(warnings, list):
+        return None, "warnings 缺失或不是 list"
+    warn_count, error_count, malformed, by_code = \
+        _trend_warning_counts(warnings)
+    perf_point, face_rows = _trend_perf_point(snap.get("performance"))
     point = {
         "index": index, "name": path.name,
         "timestamp": _history_stamp(path.name),
@@ -274,6 +284,49 @@ def _trend_warning_summary(points: list[dict]) -> dict:
                            if r["persistent_all"]]}
 
 
+def _new_face_agg(name: str, label: str) -> dict:
+    """单个慢面的聚合累加器。"""
+    return {"face": name, "label": label, "samples": 0,
+            "slow_count": 0, "_elapsed": [],
+            "latest_slow": None, "latest_elapsed_ms": None}
+
+
+def _accumulate_face_row(agg: dict, row: dict, is_last: bool,
+                         slow_set: set) -> None:
+    """把一条 face 行计入聚合；末样本同时记录最新耗时/慢标记。"""
+    agg["samples"] += 1
+    is_slow = row["slow"] or row["name"] in slow_set
+    if is_slow:
+        agg["slow_count"] += 1
+    if row["elapsed_ms"] is not None:
+        agg["_elapsed"].append(row["elapsed_ms"])
+    if is_last:
+        agg["latest_slow"] = bool(is_slow)
+        agg["latest_elapsed_ms"] = row["elapsed_ms"]
+
+
+def _accumulate_missing_slow(name: str, faces: dict, labels: dict,
+                             is_last: bool) -> None:
+    """slow_faces 声明但 face_rows 缺席的面：慢次数照记、不冒充耗时。"""
+    agg = faces.setdefault(name, _new_face_agg(
+        name, labels.get(name, name)))
+    agg["slow_count"] += 1
+    if is_last:
+        agg["latest_slow"] = True
+
+
+def _finalize_face_row(agg: dict) -> dict:
+    """弹出内部耗时列表，补 slow_rate/中位数/最大值后输出。"""
+    elapsed = agg.pop("_elapsed")
+    return {**agg,
+            "slow_rate": round(
+                agg["slow_count"] / agg["samples"], 3)
+            if agg["samples"] else None,
+            "median_elapsed_ms": _trend_median(elapsed),
+            "max_elapsed_ms": round(max(elapsed), 3)
+            if elapsed else None}
+
+
 def _trend_slow_summary(samples: list[dict]) -> dict:
     labels = {name: label for name, label, _r in _PERF_FACES}
     faces: dict[str, dict] = {}
@@ -286,50 +339,25 @@ def _trend_slow_summary(samples: list[dict]) -> dict:
         if perf is None:
             continue
         perf_samples += 1
+        is_last = pos == len(samples) - 1
         if perf["total_ms"] is not None:
             totals.append(perf["total_ms"])
-            if pos == len(samples) - 1:
+            if is_last:
                 latest_total = perf["total_ms"]
         if perf["warn_threshold_ms"] is not None:
             thresholds.add(perf["warn_threshold_ms"])
         slow_set = set(perf["slow_faces"])
         seen = set()
         for row in sample["face_rows"]:
-            agg = faces.setdefault(row["name"], {
-                "face": row["name"],
-                "label": labels.get(row["name"], row["name"]),
-                "samples": 0, "slow_count": 0, "_elapsed": [],
-                "latest_slow": None, "latest_elapsed_ms": None})
-            agg["samples"] += 1
-            if row["slow"] or row["name"] in slow_set:
-                agg["slow_count"] += 1
-            if row["elapsed_ms"] is not None:
-                agg["_elapsed"].append(row["elapsed_ms"])
+            agg = faces.setdefault(
+                row["name"],
+                _new_face_agg(row["name"],
+                              labels.get(row["name"], row["name"])))
+            _accumulate_face_row(agg, row, is_last, slow_set)
             seen.add(row["name"])
-            if pos == len(samples) - 1:
-                agg["latest_slow"] = bool(
-                    row["slow"] or row["name"] in slow_set)
-                agg["latest_elapsed_ms"] = row["elapsed_ms"]
         for name in slow_set - seen:
-            # slow_faces 声明了慢但 faces 行缺席：慢次数照记，
-            # samples 不冒充读到过该面耗时。
-            agg = faces.setdefault(name, {
-                "face": name, "label": labels.get(name, name),
-                "samples": 0, "slow_count": 0, "_elapsed": [],
-                "latest_slow": None, "latest_elapsed_ms": None})
-            agg["slow_count"] += 1
-            if pos == len(samples) - 1:
-                agg["latest_slow"] = True
-    rows = []
-    for agg in faces.values():
-        elapsed = agg.pop("_elapsed")
-        rows.append({**agg,
-                     "slow_rate": round(
-                         agg["slow_count"] / agg["samples"], 3)
-                     if agg["samples"] else None,
-                     "median_elapsed_ms": _trend_median(elapsed),
-                     "max_elapsed_ms": round(max(elapsed), 3)
-                     if elapsed else None})
+            _accumulate_missing_slow(name, faces, labels, is_last)
+    rows = [_finalize_face_row(agg) for agg in faces.values()]
     rows.sort(key=lambda r: (-r["slow_count"],
                              -(r["max_elapsed_ms"] or -1),
                              r["face"]))
@@ -529,6 +557,37 @@ def trend_alerts(points: list[dict], *,
     return base
 
 
+def _trend_archive_sample(path: Path, index: int):
+    """读一份历史存档并契约校验。
+
+    成功返回 (sample, None)；失败返回 (None, (code, reason, schema_version))，
+    code 取 unreadable/bad_json/newer_schema/invalid_schema/
+    contract_invalid/bad_shape。
+    """
+    try:
+        snap = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return None, ("unreadable", f"读不到：{exc.strerror or exc}", None)
+    except ValueError as exc:
+        return None, ("bad_json", f"不是合法 JSON：{exc}", None)
+    compat = schema_compatibility(snap)
+    if compat["status"] == "current":
+        errors = validate_snapshot(snap)
+        if errors:
+            return None, ("contract_invalid",
+                          "契约校验失败：" + "；".join(errors),
+                          compat["schema_version"])
+    elif compat["status"] != "legacy_unversioned":
+        code = ("newer_schema" if compat["status"] == "newer"
+                else "invalid_schema")
+        return None, (code, f"{compat['status']}：{compat['note']}",
+                      compat["schema_version"])
+    sample, reason = _trend_point(index, path, snap, compat)
+    if sample is None:
+        return None, ("bad_shape", reason, compat["schema_version"])
+    return sample, None
+
+
 def history_trend(history_dir: Path | str,
                   limit: int = TREND_DEFAULT_LIMIT, *,
                   alert_worsened_steps: int =
@@ -586,40 +645,11 @@ def history_trend(history_dir: Path | str,
     samples: list[dict] = []
     offset = base["omitted_older"]
     for pos, path in enumerate(considered):
-        try:
-            snap = json.loads(path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            base["skipped"].append(_trend_skipped(
-                path, "unreadable",
-                f"读不到：{exc.strerror or exc}"))
-            continue
-        except ValueError as exc:
-            base["skipped"].append(_trend_skipped(
-                path, "bad_json", f"不是合法 JSON：{exc}"))
-            continue
-        compat = schema_compatibility(snap)
-        if compat["status"] == "current":
-            errors = validate_snapshot(snap)
-            if errors:
-                base["skipped"].append(_trend_skipped(
-                    path, "contract_invalid",
-                    "契约校验失败：" + "；".join(errors),
-                    compat["schema_version"]))
-                continue
-        elif compat["status"] != "legacy_unversioned":
-            code = ("newer_schema" if compat["status"] == "newer"
-                    else "invalid_schema")
-            base["skipped"].append(_trend_skipped(
-                path, code,
-                f"{compat['status']}：{compat['note']}",
-                compat["schema_version"]))
-            continue
-        sample, reason = _trend_point(offset + pos, path, snap,
-                                      compat)
-        if sample is None:
-            base["skipped"].append(_trend_skipped(
-                path, "bad_shape", reason,
-                compat["schema_version"]))
+        sample, skip = _trend_archive_sample(path, offset + pos)
+        if skip is not None:
+            code, reason, version = skip
+            base["skipped"].append(
+                _trend_skipped(path, code, reason, version))
             continue
         samples.append(sample)
     points = [s["point"] for s in samples]

@@ -356,6 +356,59 @@ _SNAPSHOT_DICT_KEYS = ("ledger", "a2a", "triggers", "ledgers",
 _SNAPSHOT_LEVELS = ("ok", "warn", "error")
 
 
+def _snapshot_version_error(version, allow_legacy: bool):
+    """返回 schema_version 错误串；legacy 且允许时返回 None。"""
+    if version is None:
+        if allow_legacy:
+            return None
+        return ("缺 schema_version（版本化前遗留形状，"
+                "不能假装当前契约；尽力读核心键用 allow_legacy）")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return f"schema_version 不是整数（{version!r}）"
+    if version < 1:
+        return f"schema_version 非法（{version}）"
+    if version > SNAPSHOT_SCHEMA_VERSION:
+        return (f"schema_version={version} 高于本模块支持的 "
+                f"{SNAPSHOT_SCHEMA_VERSION}，先升级消费方再读")
+    return None
+
+
+def _validate_snapshot_keys(snap: dict, errors: list) -> None:
+    """level 枚举与 list/dict 核心键形状校验。"""
+    if snap.get("level") not in _SNAPSHOT_LEVELS:
+        errors.append(f"level 非法（{snap.get('level')!r}，"
+                      f"应在 {_SNAPSHOT_LEVELS} 内）")
+    for key in _SNAPSHOT_LIST_KEYS:
+        if not isinstance(snap.get(key), list):
+            errors.append(f"{key} 缺失或不是 list")
+    for key in _SNAPSHOT_DICT_KEYS:
+        if not isinstance(snap.get(key), dict):
+            errors.append(f"{key} 缺失或不是 dict")
+
+
+def _validate_snapshot_warnings(warnings, errors: list) -> None:
+    """逐条校验 warning 的必填字符串字段与 level 枚举。"""
+    if not isinstance(warnings, list):
+        return
+    for i, w in enumerate(warnings):
+        if not isinstance(w, dict) or any(
+                not isinstance(w.get(k), str)
+                for k in ("code", "level", "message", "remedy")):
+            errors.append(
+                f"warnings[{i}] 形状坏（须含字符串 "
+                "code/level/message/remedy）")
+        elif w["level"] not in ("warn", "error"):
+            errors.append(f"warnings[{i}].level 非法"
+                          f"（{w['level']!r}）")
+
+
+def _validate_perf_faces(perf, errors: list) -> None:
+    """performance 存在时 faces 必须是 list。"""
+    if isinstance(perf, dict) and not isinstance(
+            perf.get("faces"), list):
+        errors.append("performance.faces 缺失或不是 list")
+
+
 def validate_snapshot(snap, *, allow_legacy: bool = False) -> list:
     """校验 snapshot 是否符合当前 JSON 契约，返回错误清单（空=过）。
 
@@ -368,45 +421,13 @@ def validate_snapshot(snap, *, allow_legacy: bool = False) -> list:
     errors: list[str] = []
     if not isinstance(snap, dict):
         return [f"snapshot 不是 dict（{type(snap).__name__}）"]
-    version = snap.get("schema_version")
-    if version is None:
-        if not allow_legacy:
-            errors.append(
-                "缺 schema_version（版本化前遗留形状，"
-                "不能假装当前契约；尽力读核心键用 allow_legacy）")
-    elif isinstance(version, bool) or not isinstance(version, int):
-        errors.append(f"schema_version 不是整数（{version!r}）")
-    elif version < 1:
-        errors.append(f"schema_version 非法（{version}）")
-    elif version > SNAPSHOT_SCHEMA_VERSION:
-        errors.append(
-            f"schema_version={version} 高于本模块支持的 "
-            f"{SNAPSHOT_SCHEMA_VERSION}，先升级消费方再读")
-    if snap.get("level") not in _SNAPSHOT_LEVELS:
-        errors.append(f"level 非法（{snap.get('level')!r}，"
-                      f"应在 {_SNAPSHOT_LEVELS} 内）")
-    for key in _SNAPSHOT_LIST_KEYS:
-        if not isinstance(snap.get(key), list):
-            errors.append(f"{key} 缺失或不是 list")
-    for key in _SNAPSHOT_DICT_KEYS:
-        if not isinstance(snap.get(key), dict):
-            errors.append(f"{key} 缺失或不是 dict")
-    warnings = snap.get("warnings")
-    if isinstance(warnings, list):
-        for i, w in enumerate(warnings):
-            if not isinstance(w, dict) or any(
-                    not isinstance(w.get(k), str)
-                    for k in ("code", "level", "message", "remedy")):
-                errors.append(
-                    f"warnings[{i}] 形状坏（须含字符串 "
-                    "code/level/message/remedy）")
-            elif w["level"] not in ("warn", "error"):
-                errors.append(f"warnings[{i}].level 非法"
-                              f"（{w['level']!r}）")
-    perf = snap.get("performance")
-    if isinstance(perf, dict) and not isinstance(
-            perf.get("faces"), list):
-        errors.append("performance.faces 缺失或不是 list")
+    version_error = _snapshot_version_error(
+        snap.get("schema_version"), allow_legacy)
+    if version_error:
+        errors.append(version_error)
+    _validate_snapshot_keys(snap, errors)
+    _validate_snapshot_warnings(snap.get("warnings"), errors)
+    _validate_perf_faces(snap.get("performance"), errors)
     try:
         json.dumps(snap, ensure_ascii=False)
     except (TypeError, ValueError) as exc:

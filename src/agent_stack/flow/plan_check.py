@@ -24,6 +24,33 @@ from agent_stack.contracts import AgentRole, TaskState
 from agent_stack.contracts.ag_contract import compat
 from agent_stack.core import workspace_paths as WP
 
+from .plan_check_verify import (
+    _TOOTHLESS_TAIL,
+    _TRIVIAL_TAIL,
+    _SHELL_WRAP,
+    _TRIVIAL_ACTIONS,
+    _PY_INLINE,
+    _PY_CAN_FAIL,
+    _BRACE_PLACEHOLDER,
+    _TODO_PLACEHOLDER,
+    _PLACEHOLDER_PATTERNS,
+    _PYTHON_CMD_RX,
+    _BARE_CHAT_HOME,
+    _OUTREACH_HINT,
+    OUTREACH_EVIDENCE_REL,
+    OUTREACH_REQUIRED_FIELDS,
+    outreach_prompt_clause,
+    placeholder_verify,
+    _shell_body,
+    _only_trivial,
+    _shell_segments,
+    _echo_or_trivial_segment,
+    _last_segment_toothless,
+    _echo_tail_reason,
+    _shell_body_toothless_reason,
+    toothless_verify,
+)
+
 # ── 路径归一（**安全相关**，别改成 lstrip）───────────────────
 def norm_rel(p: str) -> str:
     """把仓库内相对路径归一成可比较的形状。
@@ -98,111 +125,6 @@ def frozen_match(paths: list[str], patterns: list[str]) -> list[str]:
     return hits
 
 
-# ── 恒真验证检测 ────────────────────────────────────────────
-# 一条"永远返回 0"的验证命令长什么样。
-# 末尾用 `||` 兜住 = 失败也走兜底分支 = 退出码恒 0 = 它证明不了任何事。
-_TOOTHLESS_TAIL = re.compile(r"\|\|\s*(true|:|exit\s+0|echo\b.*)\s*$", re.S)
-# `&& true` / `; true` 同样是恒真：前半段失败时，后半段根本不会跑，
-# 但**整条命令的退出码仍然由 true 决定**（这里只看"整体能不能失败"）。
-_TRIVIAL_TAIL = re.compile(r"(?:\|\||&&|;)\s*(true|:|exit\s+0)\s*$", re.S)
-
-# `bash -c '…'` / `sh -c '…'` 的包装。
-#
-# 原来只拦裸的 `true` / `exit 0`，于是
-#     bash -c 'exit 0'
-#     sh -c 'test -f x && true'
-# 这两类一路通过——它们的"唯一动作"就是返回 0，和裸 true 没有区别。
-# **不能误杀 `bash -c 'pytest tests/'`**：包装体里只要有一个真动作，
-# 退出码就由那个动作决定，必须放行。
-_SHELL_WRAP = re.compile(
-    r"^(?:\S*/)?(?:bash|dash|zsh|sh)\s+-[A-Za-z]*c\s+(.+)$", re.S)
-_TRIVIAL_ACTIONS = {"true", ":", "exit", "exit 0", "exit 0;",
-                    "/bin/true", "/usr/bin/true"}
-
-# `python3 -c "…print(…)"` 这种：python 进程退出码只取决于有没有抛异常，
-# `print` 永远是 0。所以它**无论查什么结论都是"通过"**。
-_PY_INLINE = re.compile(r"""python3?\s+-c\s+("|')""", re.S)
-# unittest 的 assertEqual/assertRaises 等断言方法同样会抛 AssertionError，
-# 也能让退出码非零；不能因为它们不是 bare `assert` 就判成永远返回 0。
-_PY_CAN_FAIL = re.compile(
-    r"\b(sys\.exit|raise\b|assert\b|exit\(|SystemExit)"
-    r"|\.assert[A-Z]\w*\s*\(|\bself\.fail\s*\(")
-
-# ── 占位符检测 ──────────────────────────────────────────────
-# `toothless_verify` 只回答"这条命令能不能失败"。一条能失败但指向
-# `github.com/example/repo` 的命令，仍然证明不了真实世界交付：
-# 它只会稳定地失败（把任务卡死），或者被换成 `grep` 本地占位文件后通过。
-# 这两种都不是交付。这里把"明显是占位/示例"的命令单独拦出来。
-_BRACE_PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
-_TODO_PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER)\b(?!\.\w)", re.I)
-_PLACEHOLDER_PATTERNS = (
-    (_BRACE_PLACEHOLDER, "含未替换的占位变量（{owner}/{repo}/…）"),
-    (re.compile(r"\bexample\.(com|org|net)\b", re.I), "指向 example.com 示例站点"),
-    (re.compile(r"github\.com/(user|example|your[-_]?name)/", re.I),
-     "指向 github.com/user|example|your-name 示例仓库"),
-    (_TODO_PLACEHOLDER, "含 TODO/FIXME/PLACEHOLDER"),
-)
-# 整条命令就是一段 Python 代码（`python -c '…'` / `python - <<EOF`）：花括号
-# 是语言语法（dict 字面量、f-string 插值 `f"{name}"`），不是"未替换的占位符"。
-# 真机实测（2026-12-27 e2e-smoke4）：planner 写 `python3 -c 'assert f"{name}" ...'`
-# 被 `{name}` 规则误杀，白烧一轮 C1 重规划。
-_PYTHON_CMD_RX = re.compile(r"^\s*(?:env\s+)?(?:\S*/)?python[\d.]*\b")
-_BARE_CHAT_HOME = re.compile(
-    r"https?://(?:www\.)?(?:discord\.com|slack\.com)/?(?:[\"'\s]|$)", re.I)
-#: 明显是"对外发送"的动作。只认发送类动词，避免把"收集联系记录/整理媒体名单"
-#: 这类纯调研误判成外部联系。
-_OUTREACH_HINT = re.compile(
-    r"发送邮件|发邮件|发私信|私信联系|邮件联系|联系媒体|联系博主|"
-    r"投稿|投递|约采访|采访邀请|发出邀请|发送消息", re.I)
-
-#: 对外联系任务的证据文件。提示词、确定性闸、测试都从这里取路径，
-#: 避免提示词写 outreach/evidence.jsonl、校验却认另一个文件名。
-OUTREACH_EVIDENCE_REL = "outreach/evidence.jsonl"
-
-#: external_contact 必需字段。kind 只用于生成提示词；校验保持历史兼容
-#: （非空字符串/列表、整数容忍 bool 等），不借单一事实源悄悄收紧行为。
-OUTREACH_REQUIRED_FIELDS = (
-    ("recipients", "list", "收件人名单"),
-    ("channel", "text", "渠道"),
-    ("body", "text", "发送内容"),
-    ("min_records", "int", "至少几条可核记录"),
-)
-
-
-def outreach_prompt_clause() -> str:
-    """生成 micro planner 提示词中的 external_contact 硬字段说明。"""
-    fields = "、".join(f"{key}（{label}）"
-                       for key, _kind, label in OUTREACH_REQUIRED_FIELDS)
-    return (
-        "对外联系类任务（发邮件/提 issue/联系外部团队）"
-        "必须给 approval=external_contact，并在 outreach 里写 "
-        f"{fields}，且 write_set 必须含 {OUTREACH_EVIDENCE_REL}；"
-        "缺任一项会被确定性闸直接打回。"
-    )
-
-
-def placeholder_verify(cmd: str) -> str:
-    """这条验收命令是不是指向占位/示例地址？是就返回原因，否则空串。
-
-    为什么和 `toothless_verify` 分开：一条命令可以既"能失败"又"永远证明不了
-    目标"——`curl -f https://discord.com` 能失败，但它验证的是厂商首页；
-    `jq -e '.download_url'` 能失败，但占位 URL 也能被读出来。真实世界交付
-    必须把这两类都拦住。
-    """
-    s = str(cmd or "")
-    python_code = bool(_PYTHON_CMD_RX.match(s) or _PY_INLINE.search(s))
-    for rx, why in _PLACEHOLDER_PATTERNS:
-        if python_code and rx in (_BRACE_PLACEHOLDER, _TODO_PLACEHOLDER):
-            # Python 代码里的 {name}/{'a': 1} 是语法；TODO 也可能是被测业务数据
-            # （例如任务本身就是实现 TODO 解析器），不是未填写的占位符。
-            continue
-        if rx.search(s):
-            return why
-    if _BARE_CHAT_HOME.search(s):
-        return "指向 discord.com/slack.com 通用首页，不是项目专属入口"
-    return ""
-
-
 #: 整条"命令"就是一个大写状态词（BLOCKED/TBD/N/A…）——不是可执行命令。
 _JUNK_VERIFY_RX = re.compile(r"^[A-Z][A-Z_]{1,}$")
 #: 验收命令里像文件路径的 token（带扩展名；/tmp 等绝对路径没人 write，
@@ -260,155 +182,6 @@ def _chain_depth_problems(tasks: list[dict], *, limit: int = 6) -> list[tuple[st
             out.append((tid, f"依赖链深 {d} ≥ {limit}：逐条检查每条边是否"
                         "真有数据依赖，能并行的部分并行"))
     return out
-
-
-def _shell_body(cmd: str) -> str:
-    """取出 `bash -c '…'` 的包装体（剥掉外层引号）。不是包装命令返回空串。"""
-    m = _SHELL_WRAP.match(str(cmd or "").strip())
-    if not m:
-        return ""
-    body = m.group(1).strip()
-    if len(body) >= 2 and body[0] in ("'", '"') and body[-1] == body[0]:
-        body = body[1:-1].strip()
-    return body
-
-
-def _only_trivial(body: str) -> bool:
-    """包装体是不是"由 true/exit 0 串起来、没有任何真动作"。"""
-    acts = [p.strip() for p in re.split(r"\|\||&&|;|\n", body) if p.strip()]
-    return bool(acts) and all(a in _TRIVIAL_ACTIONS for a in acts)
-
-
-def _shell_segments(cmd: str) -> list[tuple[str, str]]:
-    """按**未加引号**的 shell 控制符切成 [(简单命令, 前导控制符)]。
-
-    只看"最后一段 + 它的前导控制符"是为了判断整条命令的退出码由谁决定，
-    而不是看到开头是 echo/printf 就判死。真机实测（2026-12-27 e2e-smoke2）：
-        printf 'hello\\n' | cmp -s - hello.txt
-    被"echo/printf 永远返回 0"误杀——管道退出码由最后的 `cmp` 决定，它**能
-    失败**。同理 `test -f x && echo ok` 在 test 失败时返回非零（能失败）；
-    而 `test -f x; echo ok`、`test -f x | echo ok` 的退出码恒由 echo 决定（恒真）。
-    引号里的控制符不算分隔（`echo "a; b"` 仍是一段）。
-    """
-    s = str(cmd or "")
-    segs: list[tuple[str, str]] = []
-    cur: list[str] = []
-    op = ""
-    quote = ""
-    i = 0
-
-    def _flush(next_op: str) -> None:
-        nonlocal cur, op
-        text = "".join(cur).strip()
-        if text:
-            segs.append((text, op))
-        cur = []
-        op = next_op
-
-    while i < len(s):
-        ch = s[i]
-        if quote:
-            cur.append(ch)
-            if ch == "\\" and quote == '"' and i + 1 < len(s):
-                cur.append(s[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = ""
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < len(s):
-            cur.append(ch)
-            cur.append(s[i + 1])
-            i += 2
-            continue
-        if ch == "&" and i + 1 < len(s) and s[i + 1] == "&":
-            _flush("&&")
-            i += 2
-            continue
-        if ch == "|" and i + 1 < len(s) and s[i + 1] == "|":
-            _flush("||")
-            i += 2
-            continue
-        if ch in (";", "\n", "&", "|"):
-            _flush(ch)
-            i += 1
-            continue
-        cur.append(ch)
-        i += 1
-    _flush("")
-    return segs
-
-
-def _echo_or_trivial_segment(seg: str) -> bool:
-    """这一段简单命令是否恒返回 0（echo/printf/true/:/exit 0）。"""
-    s = seg.strip()
-    if s in _TRIVIAL_ACTIONS or s in ("echo", "printf"):
-        return True
-    return s.startswith("echo ") or s.startswith("printf ")
-
-
-def _last_segment_toothless(segs: list[tuple[str, str]]) -> bool:
-    """最后一段是不是"恒真的 echo/printf/true/:"且不受前面 && 的条件保护。
-
-    `A && echo ok`：A 失败时整体非零 → 能失败，不算恒真；
-    `A; echo ok` / `A | echo ok` / 裸 `echo ok`：退出码永远归 echo → 恒真。
-    `A || echo ok` 由 `_TOOTHLESS_TAIL` 单独报（兜住了失败）。
-    """
-    if not segs:
-        return False
-    last, op = segs[-1]
-    if op in ("&&", "||"):
-        return False
-    return _echo_or_trivial_segment(last)
-
-
-def toothless_verify(cmd: str) -> str:
-    """这条验证命令能不能**失败**？不能失败就返回原因（空串 = 能失败，合格）。
-
-    为什么必须判：实测 2026-11-02 00:24，规划者给执行者的验证命令是
-        test -f .git/hooks/pre-commit && test -x .git/hooks/pre-commit || echo HOOK_INVALID
-    文件根本不存在，`test -f` 失败，但 `|| echo` 把退出码兜成 0——于是
-    "验证通过"了，产物其实没做成。验证器是整条流水线**唯一的客观证据**，
-    一条恒真的验证命令等于把这道闸拆了，而且不会有任何测试变红。
-
-    echo/printf 只在退出码归它时才算恒真（见 `_last_segment_toothless`）。
-    """
-    s = str(cmd or "").strip()
-    if not s:
-        return "空命令"
-    # 尾分号不改变语义（`exit 0;` 与 `exit 0` 等价）。
-    if s.rstrip(";").strip() in ("true", ":", "exit 0", "/bin/true",
-                                 "/usr/bin/true"):
-        return "恒真命令"
-    segs = _shell_segments(s)
-    if segs and _last_segment_toothless(segs):
-        last = segs[-1][0]
-        if last.startswith(("echo ", "printf ")) or last in ("echo", "printf"):
-            return "echo/printf 永远返回 0"
-    if _TOOTHLESS_TAIL.search(s):
-        return "末尾用 || 兜住了退出码（失败也返回 0）"
-    if _TRIVIAL_TAIL.search(s):
-        return "末尾用 &&/; + true 兜住了退出码（前面失败也返回 0）"
-    body = _shell_body(s)
-    if body:
-        bsegs = _shell_segments(body)
-        if _only_trivial(body):
-            return "shell -c 包装体里唯一动作是 true/exit 0"
-        if bsegs and _last_segment_toothless(bsegs):
-            blast = bsegs[-1][0]
-            if blast.startswith(("echo ", "printf ")) or blast in ("echo", "printf"):
-                return "shell -c 包装体是 echo/printf，永远返回 0"
-        if _TOOTHLESS_TAIL.search(body) or _TRIVIAL_TAIL.search(body):
-            return "shell -c 包装体用 true 兜住了退出码"
-    if _PY_INLINE.search(s) and not _PY_CAN_FAIL.search(s):
-        return "python -c 片段里没有 sys.exit/raise/assert，print 永远返回 0"
-    return ""
 
 
 def _verify_write_files(task: dict) -> list[str]:
@@ -835,20 +608,37 @@ def _is_executor_task(task: dict) -> bool:
     return str(task.get("kind") or task.get("agent") or "") == "executor"
 
 
+def _clean_str_list(value) -> list[str]:
+    """把可能为 None/非列表的字段归一成去空白后的非空字符串列表。"""
+    return [str(x).strip() for x in (value or []) if str(x).strip()]
+
+
+#: executor 任务四要素缺口：(字段, 判定类型, 提示文案)。
+#: list 字段看是否有非空条目；text 字段看去空白后是否为空。
+_EXECUTOR_GAP_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("edge_cases", "list",
+     "没写 edge_cases（边界/异常场景与处理策略）"),
+    ("human_decisions", "list",
+     "没写 human_decisions（需人工决策的节点；没有就写「无」）"),
+    ("docs_impact", "text",
+     "没写 docs_impact（要更新哪份文档，或「无（理由）」）"),
+    ("cleanup", "text",
+     "没写 cleanup（替换旧方案要删什么，或「无（理由）」）"),
+)
+
+
 def _executor_advisories(t: dict) -> list[str]:
     """单个 executor 任务的五要素缺口与前端 ui_impact 提醒。"""
-    out: list[str] = []
     tid = str(t.get("id") or "?")
-    if not [x for x in (t.get("edge_cases") or []) if str(x).strip()]:
-        out.append(f"{tid}: 没写 edge_cases（边界/异常场景与处理策略）")
-    if not [x for x in (t.get("human_decisions") or []) if str(x).strip()]:
-        out.append(f"{tid}: 没写 human_decisions（需人工决策的节点；"
-                   "没有就写「无」）")
-    if not str(t.get("docs_impact") or "").strip():
-        out.append(f"{tid}: 没写 docs_impact（要更新哪份文档，或「无（理由）」）")
-    if not str(t.get("cleanup") or "").strip():
-        out.append(f"{tid}: 没写 cleanup（替换旧方案要删什么，或「无（理由）」）")
-    frontend = [norm_rel(x) for x in (t.get("write_set") or [])
+    out: list[str] = []
+    for field, kind, detail in _EXECUTOR_GAP_FIELDS:
+        if kind == "list":
+            missing = not _clean_str_list(t.get(field))
+        else:
+            missing = not str(t.get(field) or "").strip()
+        if missing:
+            out.append(f"{tid}: {detail}")
+    frontend = [norm_rel(x) for x in _clean_str_list(t.get("write_set"))
                 if norm_rel(x).lower().endswith(FRONTEND_SUFFIXES)]
     if frontend and not str(t.get("ui_impact") or "").strip():
         out.append(f"{tid}: 涉及前端文件（{'、'.join(frontend[:3])}）"
@@ -1024,6 +814,59 @@ def _plan_outreach_problems(t: dict, ws: list[str]) -> list[str]:
     return probs
 
 
+def _task_id(t: dict) -> str:
+    """任务 id 的统一取法（缺省空串），避免散落的 ``or ""`` 分支。"""
+    return str(t.get("id") or "")
+
+
+def _build_write_owners(tasks: list[dict]) -> dict[str, str]:
+    """归一化写集路径 → 首个声明该路径的任务 id（跨切片引用闸数据）。"""
+    owners: dict[str, str] = {}
+    for t in tasks:
+        tid = _task_id(t)
+        for x in (t.get("write_set") or []):
+            rel = norm_rel(str(x))
+            if rel:
+                owners.setdefault(rel, tid)
+    return owners
+
+
+def _one_task_plan_problems(
+        t: dict, *, roles: set[str], can, require_part: bool,
+        frozen: list[str] | None, ids: set[str],
+        owners: dict[str, str]) -> list[str]:
+    """单个任务的六类计划问题（角色/形状/写集/依赖/验证/对外发送）。"""
+    ws = _clean_str_list(t.get("write_set"))
+    return (
+        _plan_role_problems(t, roles, can)
+        + _plan_shape_problems(t, require_part)
+        + _plan_write_problems(ws, frozen)
+        + _plan_dep_problems(t, ids)
+        + _plan_verify_problems(t, ws, owners)
+        + _plan_outreach_problems(t, ws)
+    )
+
+
+def _append_dependency_problems(bad: dict[str, list[str]],
+                                tasks: list[dict]) -> None:
+    """跨任务的依赖深度与缺失实现依赖问题，挂到对应任务上。"""
+    for tid, why in _chain_depth_problems(tasks):
+        bad.setdefault(tid, []).append(why)
+    for tid, probs in _missing_impl_deps(tasks).items():
+        bad.setdefault(tid, []).extend(probs)
+
+
+def _append_stack_problems(bad: dict[str, list[str]],
+                           stack: list[dict] | None, stack_note: str,
+                           tasks: list[dict]) -> None:
+    """计划级选型闸：``stack=None`` 表示调用方没接这道闸。"""
+    if stack is None:
+        return
+    sp = stack_problems(stack, stack_note, tasks)
+    if sp:
+        bad.setdefault("__stack__", []).extend(sp)
+
+
 def check_plan(tasks: list[dict], *, require_part: bool = False,
                frozen: list[str] | None = None,
                runnable: list[str] | tuple[str, ...] | None = None,
@@ -1055,43 +898,25 @@ def check_plan(tasks: list[dict], *, require_part: bool = False,
 
     返回 {task_id: [问题…]}，空字典表示全部合格。
     """
-    ids = {str(t.get("id") or "") for t in tasks}
+    ids = {_task_id(t) for t in tasks}
     roles = {x.value for x in AgentRole}
     can = {str(r).strip().lower() for r in runnable} if runnable is not None else None
-    bad: dict[str, list[str]] = {}
     # 跨切片验收引用闸的数据：谁写哪个文件。setdefault = 同路径多任务声明
     # 时归第一个（写集相交另有闸管）。
-    owners: dict[str, str] = {}
+    owners = _build_write_owners(tasks)
+    bad: dict[str, list[str]] = {}
     for t in tasks:
-        _tid = str(t.get("id") or "")
-        for x in (t.get("write_set") or []):
-            _rel = norm_rel(str(x))
-            if _rel:
-                owners.setdefault(_rel, _tid)
-    for t in tasks:
-        tid = str(t.get("id") or "")
-        ws = [str(x).strip() for x in (t.get("write_set") or []) if str(x).strip()]
-        probs = (
-            _plan_role_problems(t, roles, can)
-            + _plan_shape_problems(t, require_part)
-            + _plan_write_problems(ws, frozen)
-            + _plan_dep_problems(t, ids)
-            + _plan_verify_problems(t, ws, owners)
-            + _plan_outreach_problems(t, ws)
-        )
+        tid = _task_id(t)
+        probs = _one_task_plan_problems(
+            t, roles=roles, can=can, require_part=require_part,
+            frozen=frozen, ids=ids, owners=owners)
         if probs:
             bad[tid] = probs
-    for tid, why in _chain_depth_problems(tasks):
-        bad.setdefault(tid, []).append(why)
-    for tid, probs in _missing_impl_deps(tasks).items():
-        bad.setdefault(tid, []).extend(probs)
+    _append_dependency_problems(bad, tasks)
     # 选型闸是**计划级**的：不能靠"剔掉某个任务"绕过许可证问题。
     # `stack=None` = 调用方没接这道闸（与 frozen 的契约一致，接线条目
     # 由 test-frozen-gate 的 AST 扫描钉住 planning.py 的真实调用点）。
-    if stack is not None:
-        sp = stack_problems(stack, stack_note, tasks)
-        if sp:
-            bad.setdefault("__stack__", []).extend(sp)
+    _append_stack_problems(bad, stack, stack_note, tasks)
     return bad
 
 
@@ -1265,6 +1090,52 @@ def _priority(t) -> int:
     return max(0, min(9, int(round(f))))
 
 
+def _build_dep_graph(tasks: list[dict]):
+    """构建拓扑排序所需的位置/入度/子节点图（id 与对象映射）。
+
+    依赖指向本批不存在的 id、或任务自依赖时忽略该边（与原内联逻辑一致）。
+    """
+    ids = {_task_id(t) for t in tasks}
+    pos = {id(t): i for i, t in enumerate(tasks)}
+    indeg: dict[int, int] = {id(t): 0 for t in tasks}
+    kids: dict[int, list[dict]] = {id(t): [] for t in tasks}
+    by_id = {_task_id(t): t for t in tasks}
+    for t in tasks:
+        tid = _task_id(t)
+        for d in (t.get("depends_on") or []):
+            d = str(d)
+            if d in ids and d != tid:
+                indeg[id(t)] += 1
+                kids[id(by_id[d])].append(t)
+    return pos, indeg, kids
+
+
+def _kahn_ready_order(tasks: list[dict], pos: dict[int, int],
+                      indeg: dict[int, int],
+                      kids: dict[int, list[dict]]) -> list[dict]:
+    """Kahn 出队：就绪队列按 priority 降序、同优先级按原序（稳定）。"""
+    ready = [t for t in tasks if indeg[id(t)] == 0]
+    out: list[dict] = []
+    while ready:
+        ready.sort(key=lambda x: (-_priority(x.get("priority")), pos[id(x)]))
+        t = ready.pop(0)
+        out.append(t)
+        for k in kids[id(t)]:
+            indeg[id(k)] -= 1
+            if indeg[id(k)] == 0:
+                ready.append(k)
+    return out
+
+
+def _append_cycle_remainder(tasks: list[dict],
+                            out: list[dict]) -> list[dict]:
+    """有环时把未出队的任务按原序追加（不抛异常，交给 wave_gate 判 blocked）。"""
+    if len(out) >= len(tasks):
+        return out
+    done = {id(x) for x in out}
+    return out + [t for t in tasks if id(t) not in done]
+
+
 def topo_order(tasks: list[dict]) -> list[dict]:
     """按依赖做**稳定拓扑排序**；就绪任务按 planner 的 priority 降序。
 
@@ -1276,31 +1147,9 @@ def topo_order(tasks: list[dict]) -> list[dict]:
     有环时**不抛异常**：环上的任务按原序输出，交给 `wave_gate()` 判 blocked，
     这样"排不出来"是可见的，而不是崩掉。
     """
-    ids = {str(t.get("id") or "") for t in tasks}
-    pos = {id(t): i for i, t in enumerate(tasks)}
-    indeg: dict[int, int] = {id(t): 0 for t in tasks}
-    kids: dict[int, list[dict]] = {id(t): [] for t in tasks}
-    by_id = {str(t.get("id") or ""): t for t in tasks}
-    for t in tasks:
-        for d in (t.get("depends_on") or []):
-            d = str(d)
-            if d in ids and d != str(t.get("id") or ""):
-                indeg[id(t)] += 1
-                kids[id(by_id[d])].append(t)
-
-    ready = [t for t in tasks if indeg[id(t)] == 0]
-    out: list[dict] = []
-    while ready:
-        ready.sort(key=lambda x: (-_priority(x.get("priority")), pos[id(x)]))
-        t = ready.pop(0)
-        out.append(t)
-        for k in kids[id(t)]:
-            indeg[id(k)] -= 1
-            if indeg[id(k)] == 0:
-                ready.append(k)
-    if len(out) < len(tasks):
-        out += [t for t in tasks if id(t) not in {id(x) for x in out}]
-    return out
+    pos, indeg, kids = _build_dep_graph(tasks)
+    out = _kahn_ready_order(tasks, pos, indeg, kids)
+    return _append_cycle_remainder(tasks, out)
 
 
 # 兼容 v2 的名字：`pipeline._topo_order` 有测试直接引用它。

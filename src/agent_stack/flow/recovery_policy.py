@@ -72,6 +72,55 @@ def _ratio(value) -> float | None:
     return max(0.0, min(1.0, v))
 
 
+def _budget_low(cls: str, remaining) -> bool:
+    return cls == "budget" or (remaining is not None
+                               and remaining < _BUDGET_LOW)
+
+
+def _unknown_choice(has_completed_siblings: bool) -> tuple[str, str]:
+    if has_completed_siblings:
+        return ("local_rework",
+                "失败分类未知，保守默认：有健康兄弟先局部返工")
+    return ("escalate_human",
+            "失败分类未知，保守默认：无健康兄弟升级人工")
+
+
+def _choose_recovery(cls: str, remaining, coverage, attempts: int,
+                     has_completed_siblings: bool,
+                     infra_streak: int) -> tuple[str, str]:
+    """按固定优先级返回 (建议路径, 理由)。
+
+    规则顺序与原 recommend 内联分支一致：infra → 预算 → checker 打转 →
+    verify 证据薄弱 → 局部返工 → 未知保守默认。
+    """
+    if cls == "infra":
+        if infra_streak >= 3:
+            return ("escalate_human",
+                    f"infra 连发 {infra_streak} 次，环境问题升级人工")
+        return ("wait_infra",
+                "infra 不是产物失败，不烧返工轮次，等待恢复后同策略重试")
+    if _budget_low(cls, remaining):
+        if has_completed_siblings:
+            return ("degrade",
+                    "预算将尽且有健康兄弟完成，降级交付保已完成部分")
+        return ("escalate_human",
+                "预算将尽且无健康兄弟，不静默剪唯一分支，升级人工决策")
+    if cls == "checker" and attempts >= 2:
+        return ("retry_replace",
+                f"checker 已 reject {attempts} 轮，同策略打转，换策略重试")
+    if cls == "verify" and coverage is not None \
+            and coverage < _COVERAGE_LOW:
+        return ("retry_replace",
+                f"证据覆盖 {coverage:.2f} 薄弱，分解未接地，"
+                "换策略重试而非局部返工")
+    if cls in ("verify", "checker"):
+        if coverage is not None and coverage >= _COVERAGE_HIGH:
+            return ("local_rework",
+                    f"证据覆盖 {coverage:.2f} 扎实，失败是局部问题，定向返工")
+        return ("local_rework", "产物类失败且预算允许，先定向返工")
+    return _unknown_choice(has_completed_siblings)
+
+
 def recommend(failure_class: str, *, remaining_ratio=None,
               evidence_coverage=None, attempts: int = 0,
               has_completed_siblings: bool = False,
@@ -85,44 +134,14 @@ def recommend(failure_class: str, *, remaining_ratio=None,
         attempts = max(0, int(attempts))
     except (TypeError, ValueError):
         attempts = 0
-    reasons: list[str] = []
     unknown = [name for name, val in
                (("remaining_ratio", remaining),
                 ("evidence_coverage", coverage)) if val is None]
 
-    if cls == "infra":
-        if infra_streak >= 3:
-            path = "escalate_human"
-            reasons.append(f"infra 连发 {infra_streak} 次，环境问题升级人工")
-        else:
-            path = "wait_infra"
-            reasons.append("infra 不是产物失败，不烧返工轮次，等待恢复后同策略重试")
-    elif cls == "budget" or (remaining is not None
-                             and remaining < _BUDGET_LOW):
-        if has_completed_siblings:
-            path = "degrade"
-            reasons.append("预算将尽且有健康兄弟完成，降级交付保已完成部分")
-        else:
-            path = "escalate_human"
-            reasons.append("预算将尽且无健康兄弟，不静默剪唯一分支，升级人工决策")
-    elif cls == "checker" and attempts >= 2:
-        path = "retry_replace"
-        reasons.append(f"checker 已 reject {attempts} 轮，同策略打转，换策略重试")
-    elif cls == "verify" and coverage is not None \
-            and coverage < _COVERAGE_LOW:
-        path = "retry_replace"
-        reasons.append(f"证据覆盖 {coverage:.2f} 薄弱，分解未接地，换策略重试而非局部返工")
-    elif cls in ("verify", "checker"):
-        path = "local_rework"
-        if coverage is not None and coverage >= _COVERAGE_HIGH:
-            reasons.append(f"证据覆盖 {coverage:.2f} 扎实，失败是局部问题，定向返工")
-        else:
-            reasons.append("产物类失败且预算允许，先定向返工")
-    else:
-        path = "local_rework" if has_completed_siblings else "escalate_human"
-        reasons.append("失败分类未知，保守默认：" +
-                       ("有健康兄弟先局部返工" if has_completed_siblings
-                        else "无健康兄弟升级人工"))
+    path, reason = _choose_recovery(
+        cls, remaining, coverage, attempts,
+        has_completed_siblings, infra_streak)
+    reasons = [reason]
     return {
         "schema": "recovery_recommendation_v1",
         "path": path,

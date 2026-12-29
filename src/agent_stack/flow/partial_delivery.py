@@ -29,23 +29,65 @@ from agent_stack.store.jsonio import atomic_json, read_json
 MARKER = "PARTIAL_DISPOSITION_JSON"
 
 
-def parse_disposition_request(text) -> tuple[list[dict] | None, list[str]]:
-    """解析输出中的 PARTIAL_DISPOSITION_JSON 标记。
+def _extract_disposition_json(text) -> tuple[object, str | None, bool]:
+    """定位最后一个 marker 并 raw_decode；返回 (data, error, found)。
 
-    返回 (entries, problems)。未出现标记 → (None, [])；出现但结构非法 →
-    (None, problems)。容忍 JSON 后面的 Markdown 围栏或后续标记文本。
+    未出现 marker 时 found=False；出现但 JSON 非法时 error 为中文问题。
+    容忍 JSON 后面的 Markdown 围栏或后续标记文本。
     """
     raw = str(text or "")
     pos = raw.rfind(MARKER)
     if pos < 0:
-        return None, []
+        return None, None, False
     payload = raw[pos + len(MARKER):].lstrip()
     payload = re.sub(r"^[:：]\s*", "", payload)
     payload = re.sub(r"^```(?:json)?\s*", "", payload)
     try:
         data, _end = json.JSONDecoder().raw_decode(payload)
     except (TypeError, ValueError) as exc:
-        return None, [f"PARTIAL_DISPOSITION_JSON 不是合法 JSON：{exc}"]
+        return None, f"PARTIAL_DISPOSITION_JSON 不是合法 JSON：{exc}", True
+    return data, None, True
+
+
+def _parse_failed_item(i: int, item) -> tuple[dict | None, list[str]]:
+    """校验单个 failed 条目。
+
+    非对象返回 (None, [问题])；对象即使缺字段/处置非法也仍构造行
+    （问题由调用方汇总后整体拒绝），unmet_acceptance 类型错时清空。
+    """
+    if not isinstance(item, dict):
+        return None, [f"failed[{i}] 必须是对象"]
+    problems: list[str] = []
+    uid = str(item.get("unit_id") or "").strip()
+    disp = str(item.get("disposition") or "").strip()
+    if not uid:
+        problems.append(f"failed[{i}] 缺 unit_id")
+    if disp not in PARTIAL_DISPOSITIONS:
+        problems.append(f"failed[{i}] disposition 不合法：{disp!r}")
+    unmet = item.get("unmet_acceptance")
+    if unmet is not None and not isinstance(unmet, list):
+        problems.append(f"failed[{i}] unmet_acceptance 必须是数组")
+        unmet = []
+    row = {
+        "unit_id": uid, "disposition": disp,
+        "unmet_acceptance": [str(x).strip() for x in (unmet or [])
+                             if str(x).strip()],
+        "replaced_by": str(item.get("replaced_by") or "").strip(),
+    }
+    return row, problems
+
+
+def parse_disposition_request(text) -> tuple[list[dict] | None, list[str]]:
+    """解析输出中的 PARTIAL_DISPOSITION_JSON 标记。
+
+    返回 (entries, problems)。未出现标记 → (None, [])；出现但结构非法 →
+    (None, problems)。容忍 JSON 后面的 Markdown 围栏或后续标记文本。
+    """
+    data, error, found = _extract_disposition_json(text)
+    if not found:
+        return None, []
+    if error is not None:
+        return None, [error]
     if not isinstance(data, dict):
         return None, ["PARTIAL_DISPOSITION_JSON 必须是对象"]
     items = data.get("failed")
@@ -54,25 +96,10 @@ def parse_disposition_request(text) -> tuple[list[dict] | None, list[str]]:
     out: list[dict] = []
     problems: list[str] = []
     for i, item in enumerate(items):
-        if not isinstance(item, dict):
-            problems.append(f"failed[{i}] 必须是对象")
-            continue
-        uid = str(item.get("unit_id") or "").strip()
-        disp = str(item.get("disposition") or "").strip()
-        if not uid:
-            problems.append(f"failed[{i}] 缺 unit_id")
-        if disp not in PARTIAL_DISPOSITIONS:
-            problems.append(f"failed[{i}] disposition 不合法：{disp!r}")
-        unmet = item.get("unmet_acceptance")
-        if unmet is not None and not isinstance(unmet, list):
-            problems.append(f"failed[{i}] unmet_acceptance 必须是数组")
-            unmet = []
-        out.append({
-            "unit_id": uid, "disposition": disp,
-            "unmet_acceptance": [str(x).strip() for x in (unmet or [])
-                                 if str(x).strip()],
-            "replaced_by": str(item.get("replaced_by") or "").strip(),
-        })
+        row, item_problems = _parse_failed_item(i, item)
+        problems.extend(item_problems)
+        if row is not None:
+            out.append(row)
     if problems:
         return None, problems
     return out, []

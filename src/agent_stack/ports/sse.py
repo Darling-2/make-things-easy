@@ -151,6 +151,30 @@ def _sse_watchdog_error(now: float, started: float, last_activity: float, *,
     return None
 
 
+def _record_chunk_meta(chunk: dict, state: dict) -> None:
+    """累积模型名、请求 id、usage 等块级元字段。"""
+    if chunk.get("model"):
+        state["model"] = str(chunk["model"])
+    if chunk.get("id"):
+        state["id"] = str(chunk["id"])
+    if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+        state["usage"] = chunk["usage"]
+
+
+def _accumulate_choice_delta(ch: dict, state: dict) -> None:
+    """累积首个 choice 的 finish_reason、正文/推理内容与工具调用。"""
+    if ch.get("finish_reason"):
+        state["finish"] = str(ch["finish_reason"])
+    delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+    if isinstance(delta.get("content"), str):
+        state["content"].append(delta["content"])
+    if isinstance(delta.get("reasoning_content"), str):
+        state["reasoning"].append(delta["reasoning_content"])
+    if isinstance(delta.get("reasoning"), str):
+        state["reasoning"].append(delta["reasoning"])
+    _append_tool_calls(state, delta.get("tool_calls"))
+
+
 def _sse_process_line(line: str, now: float, monitor, state: dict,
                       finished: dict) -> tuple[str, str] | None:
     """处理一行 SSE；返回 None=继续，("", "done")=流正常结束，或 (err, reason)。"""
@@ -178,26 +202,12 @@ def _sse_process_line(line: str, now: float, monitor, state: dict,
         return (
             f"HTTP 200 流内错误：{str(chunk.get('error'))[:300]}",
             "stream_error")
-    if chunk.get("model"):
-        state["model"] = str(chunk["model"])
-    if chunk.get("id"):
-        state["id"] = str(chunk["id"])
-    if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-        state["usage"] = chunk["usage"]
+    _record_chunk_meta(chunk, state)
     choices = chunk.get("choices")
     if not isinstance(choices, list) or not choices:
         return None
     ch = choices[0] if isinstance(choices[0], dict) else {}
-    if ch.get("finish_reason"):
-        state["finish"] = str(ch["finish_reason"])
-    delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
-    if isinstance(delta.get("content"), str):
-        state["content"].append(delta["content"])
-    if isinstance(delta.get("reasoning_content"), str):
-        state["reasoning"].append(delta["reasoning_content"])
-    if isinstance(delta.get("reasoning"), str):
-        state["reasoning"].append(delta["reasoning"])
-    _append_tool_calls(state, delta.get("tool_calls"))
+    _accumulate_choice_delta(ch, state)
     return None
 
 

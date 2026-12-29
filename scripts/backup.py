@@ -125,29 +125,20 @@ def _snap_db(src: Path, dst: Path) -> tuple[bool, str]:
                 pass
 
 
-def make(keep: int = 7, dry: bool = False) -> int:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest = ROOT / stamp
-    if dry:
-        print(f"[dry-run] 会写到 {dest}")
-        print(f"[dry-run] 会打包 {', '.join(INCLUDE)}；保留最近 {keep} 份")
-        return 0
-    dest.mkdir(parents=True, exist_ok=True)
-
-    # ① git 全量：所有分支和 tag，一个文件就能还原整个仓库
+def _git_bundle(dest: Path) -> str | None:
+    """创建全量 git bundle 并当场 verify；失败返回打印用错误文案。"""
     bundle = dest / "agent-stack.bundle"
     rc, out = _git_sh(["bundle", "create", str(bundle), "--all"], cwd=STACK)
     if rc != 0:
-        print(f"✗ git bundle 失败：{out[:300]}")
-        return 1
-    # 校验：bundle 写坏等于没有备份，必须当场验
+        return f"✗ git bundle 失败：{out[:300]}"
     vrc, vout = _git_sh(["bundle", "verify", str(bundle)], cwd=STACK)
     if vrc != 0:
-        print(f"✗ bundle 校验失败：{vout[:300]}")
-        return 1
+        return f"✗ bundle 校验失败：{vout[:300]}"
+    return None
 
-    # ② 运行态：life + topics
-    tarball = dest / "state.tar.gz"
+
+def _pack_state(tarball: Path) -> tuple[int, str | None]:
+    """把 life/topics 等运行态打进 tar.gz；返回 (清理的 checkpoint 数, 错误文案)。"""
     dropped = _prune_checkpoints()
     try:
         with tarfile.open(tarball, "w:gz") as tf:
@@ -162,27 +153,40 @@ def make(keep: int = 7, dry: bool = False) -> int:
                     if p.is_file():
                         tf.add(p, arcname=rel, recursive=False)
     except (OSError, tarfile.TarError) as exc:
-        print(f"✗ 打包失败：{type(exc).__name__}: {exc}")
-        return 1
+        return dropped, f"✗ 打包失败：{type(exc).__name__}: {exc}"
+    return dropped, None
 
-    # ②½ 会话库快照：库存在但快不出来 = 备份残缺，宁可报错重试，
-    # 不能让"缺了整本回忆的备份"顶着绿色清单混进保留轮换。
-    db_bytes = 0
-    db_ok, db_why = False, "missing"
-    if STATE_DB.is_file():
-        snap = dest / "state.db"
-        db_ok, db_why = _snap_db(STATE_DB, snap)
-        if not db_ok:
-            snap.unlink(missing_ok=True)
-            print(f"✗ state.db 快照失败：{db_why}")
-            return 1
-        db_bytes = snap.stat().st_size
 
-    # ③ 清单：以后要判断"这份备份完不完整"靠它
+def _snapshot_state_db(dest: Path) -> tuple[int, bool, str, str | None]:
+    """在线快照 state.db；返回 (字节数, 是否成功, 原因, 致命错误文案)。
+
+    库不存在时返回 missing；快照失败时删掉半成品文件并给出致命错误。
+    """
+    if not STATE_DB.is_file():
+        return 0, False, "missing", None
+    snap = dest / "state.db"
+    db_ok, db_why = _snap_db(STATE_DB, snap)
+    if not db_ok:
+        snap.unlink(missing_ok=True)
+        return 0, False, db_why, f"✗ state.db 快照失败：{db_why}"
+    return snap.stat().st_size, True, db_why, None
+
+
+def _count_tar_members(tarball: Path) -> int:
+    """统计已打包文件数；tar 不存在时为 0。"""
+    if not tarball.exists():
+        return 0
+    with tarfile.open(tarball, "r:gz") as tf:
+        return sum(1 for _ in tf.getmembers())
+
+
+def _write_manifest(dest: Path, tarball: Path, bundle: Path,
+                    dropped: int, db_bytes: int, db_ok: bool,
+                    db_why: str) -> tuple[dict, int]:
+    """收集 git HEAD/分支、体积与快照结果，原子写 MANIFEST.txt。"""
     rc2, head = _git_sh(["rev-parse", "--short", "HEAD"], cwd=STACK)
     rc3, branches = _git_sh(["branch", "--format=%(refname:short)"], cwd=STACK)
-    files = sum(1 for _ in tarfile.open(tarball, "r:gz").getmembers()) \
-        if tarball.exists() else 0
+    files = _count_tar_members(tarball)
     man = {
         "at": datetime.now().isoformat(timespec="seconds"),
         "git_head": head if rc2 == 0 else "?",
@@ -198,6 +202,50 @@ def make(keep: int = 7, dry: bool = False) -> int:
     }
     # 走 StatePort：原子写（tmp + os.replace），断电不会留半截清单。
     PSTATE.JsonState(dest).write("MANIFEST.txt", man)
+    return man, files
+
+
+def _rotate_old(dest: Path, keep: int) -> None:
+    """只保留最近 keep 份，其余删除并逐份打印。"""
+    subs = sorted((p for p in ROOT.iterdir() if p.is_dir()), reverse=True)
+    for old in subs[keep:]:
+        shutil.rmtree(old, ignore_errors=True)
+        print(f"  · 删除旧备份 {old.name}")
+
+
+def make(keep: int = 7, dry: bool = False) -> int:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = ROOT / stamp
+    if dry:
+        print(f"[dry-run] 会写到 {dest}")
+        print(f"[dry-run] 会打包 {', '.join(INCLUDE)}；保留最近 {keep} 份")
+        return 0
+    dest.mkdir(parents=True, exist_ok=True)
+
+    # ① git 全量：所有分支和 tag，一个文件就能还原整个仓库
+    bundle = dest / "agent-stack.bundle"
+    bundle_err = _git_bundle(dest)
+    if bundle_err:
+        print(bundle_err)
+        return 1
+
+    # ② 运行态：life + topics
+    tarball = dest / "state.tar.gz"
+    dropped, pack_err = _pack_state(tarball)
+    if pack_err:
+        print(pack_err)
+        return 1
+
+    # ②½ 会话库快照：库存在但快不出来 = 备份残缺，宁可报错重试，
+    # 不能让"缺了整本回忆的备份"顶着绿色清单混进保留轮换。
+    db_bytes, db_ok, db_why, db_fatal = _snapshot_state_db(dest)
+    if db_fatal:
+        print(db_fatal)
+        return 1
+
+    # ③ 清单：以后要判断"这份备份完不完整"靠它
+    man, files = _write_manifest(
+        dest, tarball, bundle, dropped, db_bytes, db_ok, db_why)
 
     print(f"✓ 备份完成 {dest}")
     print(f"  bundle {man['bundle_bytes'] / 1e6:.1f} MB（已校验）"
@@ -210,10 +258,7 @@ def make(keep: int = 7, dry: bool = False) -> int:
         print(f"  checkpoints 只带了最近 5 个（跳过 {dropped} 个旧快照）")
 
     # ④ 清理：只留最近 keep 份
-    subs = sorted((p for p in ROOT.iterdir() if p.is_dir()), reverse=True)
-    for old in subs[keep:]:
-        shutil.rmtree(old, ignore_errors=True)
-        print(f"  · 删除旧备份 {old.name}")
+    _rotate_old(dest, keep)
     return 0
 
 

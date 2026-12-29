@@ -207,29 +207,50 @@ def _service_checks(checks: list[dict], topics: list[dict]) -> None:
     _service_support_check(checks, states)
 
 
+def _transcript_meta(t: dict) -> dict:
+    """取主题的转录统计块；缺失/非 dict 时回退空 dict。"""
+    return t.get("transcripts") or {}
+
+
+def _transcript_bad_evidence(t: dict) -> dict:
+    tx = _transcript_meta(t)
+    return _ev(t["name"],
+               f"坏行 {tx['bad']} / {tx['lines']}"
+               f"　样例 {tx.get('samples') or ''}")
+
+
+def _transcript_drift_evidence(t: dict) -> dict:
+    tx = _transcript_meta(t)
+    return _ev(t["name"], f"漂移 {tx['schema']} / {tx['lines']}")
+
+
+def _transcript_totals(topics: list[dict]):
+    """汇总可解析文件数、行数与是否存在尾部窗口截断标记。"""
+    files = sum(_transcript_meta(t).get("files") or 0 for t in topics)
+    lines = sum(_transcript_meta(t).get("lines") or 0 for t in topics)
+    partial = any(_transcript_meta(t).get("partial") for t in topics)
+    return files, lines, partial
+
+
 def _transcript_integrity_check(checks: list[dict], topics: list[dict]) -> None:
-    bad = [t for t in topics if (t.get("transcripts") or {}).get("bad")]
-    drift = [t for t in topics if (t.get("transcripts") or {}).get("schema")]
+    bad = [t for t in topics if _transcript_meta(t).get("bad")]
+    drift = [t for t in topics if _transcript_meta(t).get("schema")]
     if bad:
         _check(checks, "transcripts.integrity", "transcripts", "转录完整性", "warn",
                f"{len(bad)} 个主题有坏转录行（扫描窗口内）",
-               evidence=[_ev(t["name"], f"坏行 {t['transcripts']['bad']} / {t['transcripts']['lines']}"
-                                       f"　样例 {t['transcripts'].get('samples') or ''}") for t in bad],
+               evidence=[_transcript_bad_evidence(t) for t in bad],
                topics=[t["name"] for t in bad],
                remedy="坏行说明那一轮对话丢了；对照 captures 与 provider 账本核对",
                source="~/topics/*/transcripts/*.jsonl")
     elif drift:
         _check(checks, "transcripts.integrity", "transcripts", "转录完整性", "warn",
                f"{len(drift)} 个主题的转录行缺少 kind/role（结构漂移）",
-               evidence=[_ev(t["name"], f"漂移 {t['transcripts']['schema']} / {t['transcripts']['lines']}")
-                         for t in drift],
+               evidence=[_transcript_drift_evidence(t) for t in drift],
                topics=[t["name"] for t in drift],
                remedy="查 transcripts.record() 的调用方是否绕过了统一入口",
                source="~/topics/*/transcripts/*.jsonl")
     else:
-        files = sum((t.get("transcripts") or {}).get("files") or 0 for t in topics)
-        lines = sum((t.get("transcripts") or {}).get("lines") or 0 for t in topics)
-        partial = any((t.get("transcripts") or {}).get("partial") for t in topics)
+        files, lines, partial = _transcript_totals(topics)
         _check(checks, "transcripts.integrity", "transcripts", "转录完整性", "ok",
                f"{files} 个转录文件、{lines} 行可解析"
                + ("（尾部窗口，更早的行未参与统计）" if partial else ""),

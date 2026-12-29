@@ -80,35 +80,63 @@ def _rate(numer: float, denom: float) -> float:
     return round(numer / denom, 3) if denom else 0
 
 
+def _classify_loop_records(recs: list[dict]) -> dict:
+    """把每轮记录按 verdict/kind 与失败阶段归类成计数。
+
+    关键区分：error 可能来自 propose（模型没吐出方案）也可能来自 implement
+    （会话失败/没产出文件）。老记录没有 stage 字段，按"实现失败"处理
+    （历史上 error 全是实现阶段）。
+    """
+    verdicts: Counter = Counter()
+    kinds: Counter = Counter()
+    integrated = rejected = errored = manual = 0
+    err_impl = err_prop = 0
+    last_error_stage = None
+    for r in recs:
+        verdicts[r.get("verdict")] += 1
+        kinds[r.get("kind")] += 1
+        if r.get("integrated"):
+            integrated += 1
+        verdict = r.get("verdict")
+        if verdict == "reject":
+            rejected += 1
+        elif verdict == "error":
+            errored += 1
+            stage = r.get("stage") or "implement"
+            last_error_stage = stage
+            if stage == "propose":
+                err_prop += 1
+            else:
+                err_impl += 1
+        elif verdict == "manual":
+            manual += 1
+    return {
+        "verdicts": verdicts, "kinds": kinds,
+        "integrated": integrated, "rejected": rejected, "errored": errored,
+        "manual": manual, "err_impl": err_impl, "err_prop": err_prop,
+        "last_error_stage": last_error_stage,
+    }
+
+
 def loop_metrics(recs: list[dict]) -> dict:
     n = len(recs)
     if not n:
         return {"rounds": 0}
-    verdicts = Counter(r.get("verdict") for r in recs)
-    kinds = Counter(r.get("kind") for r in recs)
-    integrated = [r for r in recs if r.get("integrated")]
-    rejected = [r for r in recs if r.get("verdict") == "reject"]
-    errored = [r for r in recs if r.get("verdict") == "error"]
-    # 关键区分：error 可能来自 propose（模型没吐出方案）也可能来自 implement
-    # （会话失败/没产出文件）。两者修法完全不同，混在一起会让人去修错的地方。
-    # 老记录没有 stage 字段，按"实现失败"处理（历史上 error 全是实现阶段）。
-    err_impl = [r for r in errored if (r.get("stage") or "implement") != "propose"]
-    err_prop = [r for r in errored if r.get("stage") == "propose"]
-    manual = [r for r in recs if r.get("verdict") == "manual"]
+    c = _classify_loop_records(recs)
     # "可执行"= 不是 error（模型没吐出可用方案）也不是 manual（本来就该人做）
-    actionable = n - len(errored) - len(manual)
+    actionable = n - c["errored"] - c["manual"]
     return {
         "rounds": n,
-        "verdicts": dict(verdicts),
-        "kinds": dict(kinds),
+        "verdicts": dict(c["verdicts"]),
+        "kinds": dict(c["kinds"]),
         "proposal_actionable_rate": _rate(actionable, n),
-        "audit_reject_rate": _rate(len(rejected), actionable),
-        "integration_rate": _rate(len(integrated), n),
-        "model_error_rate": _rate(len(errored), n),
-        "implement_error_rate": _rate(len(err_impl), n),
-        "propose_error_rate": _rate(len(err_prop), n),
-        "last_error_stage": (errored[-1].get("stage") or "implement") if errored else None,
-        "manual_rate": _rate(len(manual), n),
+        "audit_reject_rate": _rate(c["rejected"], actionable),
+        "integration_rate": _rate(c["integrated"], n),
+        "model_error_rate": _rate(c["errored"], n),
+        "implement_error_rate": _rate(c["err_impl"], n),
+        "propose_error_rate": _rate(c["err_prop"], n),
+        "last_error_stage": c["last_error_stage"],
+        "manual_rate": _rate(c["manual"], n),
     }
 
 

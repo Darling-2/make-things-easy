@@ -62,19 +62,29 @@ def _fetch_advisor_data() -> tuple[list | None, object, dict]:
     return rows, known, lat
 
 
+def _model_name(r: dict) -> str:
+    """取候选行的模型名（缺失归一为空串）。"""
+    return str(r.get("model") or "")
+
+
+def _latency_ms(r: dict, lat: dict) -> int:
+    """取候选模型实测延迟；无样本/空值按 0 处理（等价原 `int(x or 0)`）。"""
+    return int(lat.get(_model_name(r)) or 0)
+
+
+def _is_free_known(r: dict, known: object) -> bool:
+    """免费且（无在册目录，或模型在目录中）的候选才参与排序。"""
+    return r.get("free") is True and (not known or _model_name(r) in known)
+
+
 def _rank_advisor_rows(rows: list, known: object, lat: dict) -> tuple[list, list, list]:
     """按延迟把免费候选分成 brisk / unknown / slow 三组，brisk 组内部排序。"""
-    free = [r for r in rows
-            if r.get("free") is True
-            and (not known or str(r.get("model") or "") in known)]
-    briskm = [r for r in free
-              if int(lat.get(str(r.get("model") or "")) or 0) > 0
-              and int(lat.get(str(r.get("model") or ""))) <= ADVISOR_BRISK_MS]
-    briskm.sort(key=lambda r: (int(lat.get(str(r.get("model") or "")) or 0),
+    free = [r for r in rows if _is_free_known(r, known)]
+    briskm = [r for r in free if 0 < _latency_ms(r, lat) <= ADVISOR_BRISK_MS]
+    briskm.sort(key=lambda r: (_latency_ms(r, lat),
                                -float(r.get("score") or 0)))
-    unknown = [r for r in free if not int(lat.get(str(r.get("model") or "")) or 0)]
-    slow = [r for r in free
-            if int(lat.get(str(r.get("model") or "")) or 0) > ADVISOR_BRISK_MS]
+    unknown = [r for r in free if _latency_ms(r, lat) == 0]
+    slow = [r for r in free if _latency_ms(r, lat) > ADVISOR_BRISK_MS]
     return briskm, unknown, slow
 
 

@@ -79,24 +79,8 @@ INTERVENTION_CONTROL_STATES = frozenset({ControlState.REQUESTED.value,
                                          ControlState.PAUSED.value})
 
 
-def validate_state(phase: str, schedule_state: str,
-                   control_state: str) -> list[str]:
-    """校验三轴组合；返回违规说明列表（空列表 = 合法）。
-
-    规则：
-    R1 枚举域：三轴取值必须都在各自枚举里（其余规则都建立在域内取值上）。
-    R2 终态 ⇒ done：COMPLETED/FAILED 的 schedule_state 必须是 done
-       （store.transition / complete_unit / escalation 强制写 done）。
-    R3 done ⇒ 终态或 retired：非终态且未退役的 Unit 不得是 done——它在调度器
-       （只派 ready）和控制台"未完成"视图里都会消失，是幽灵 Unit。
-    R4 干预态 ⇒ blocked：requested/pausing/paused 必为 blocked
-       （quad_intervention 写这些状态时同时写 BLOCKED + blocked_by=["intervention"]）。
-    R5 retired ⇒ done：退役是"收尾"，与终态同口径（quad_intervention /
-       quad_runner 替代退役 / promotion 均写 RETIRED+DONE）。
-    R6 running ⇒ 非终态且 control ∈ {running, replanning}：正在跑的 Unit 不可能
-       同时被暂停/封锁/退役（_step_unit 写 RUNNING 前已拒绝干预态）。
-    R7 replanning 不能在终态（重规划态只描述"未完成的活"）。
-    """
+def _enum_domain_problems(phase, schedule_state, control_state) -> list[str]:
+    """R1：三轴取值必须都在各自枚举里。"""
     phases = {p.value for p in QuadPhase}
     schedules = {s.value for s in ScheduleState}
     controls = {c.value for c in ControlState}
@@ -107,8 +91,12 @@ def validate_state(phase: str, schedule_state: str,
         bad.append(f"R1 schedule_state 非法：{schedule_state!r}")
     if str(control_state) not in controls:
         bad.append(f"R1 control_state 非法：{control_state!r}")
-    if bad:
-        return bad
+    return bad
+
+
+def _cross_state_problems(phase, schedule_state, control_state) -> list[str]:
+    """R2–R7：枚举域内的跨轴一致性规则（调用方保证 R1 已通过）。"""
+    bad: list[str] = []
     terminal = phase in UNIT_TERMINAL_PHASES
     if terminal and schedule_state != ScheduleState.DONE.value:
         bad.append(f"R2 终态 Unit({phase}) 的 schedule_state 必须是 done，"
@@ -132,6 +120,30 @@ def validate_state(phase: str, schedule_state: str,
     if control_state == ControlState.REPLANNING.value and terminal:
         bad.append(f"R7 replanning 不能在终态({phase})")
     return bad
+
+
+def validate_state(phase: str, schedule_state: str,
+                   control_state: str) -> list[str]:
+    """校验三轴组合；返回违规说明列表（空列表 = 合法）。
+
+    规则：
+    R1 枚举域：三轴取值必须都在各自枚举里（其余规则都建立在域内取值上）。
+    R2 终态 ⇒ done：COMPLETED/FAILED 的 schedule_state 必须是 done
+       （store.transition / complete_unit / escalation 强制写 done）。
+    R3 done ⇒ 终态或 retired：非终态且未退役的 Unit 不得是 done——它在调度器
+       （只派 ready）和控制台"未完成"视图里都会消失，是幽灵 Unit。
+    R4 干预态 ⇒ blocked：requested/pausing/paused 必为 blocked
+       （quad_intervention 写这些状态时同时写 BLOCKED + blocked_by=["intervention"]）。
+    R5 retired ⇒ done：退役是"收尾"，与终态同口径（quad_intervention /
+       quad_runner 替代退役 / promotion 均写 RETIRED+DONE）。
+    R6 running ⇒ 非终态且 control ∈ {running, replanning}：正在跑的 Unit 不可能
+       同时被暂停/封锁/退役（_step_unit 写 RUNNING 前已拒绝干预态）。
+    R7 replanning 不能在终态（重规划态只描述"未完成的活"）。
+    """
+    bad = _enum_domain_problems(phase, schedule_state, control_state)
+    if bad:
+        return bad
+    return _cross_state_problems(phase, schedule_state, control_state)
 
 
 def _build_legal_states() -> frozenset[tuple[str, str, str]]:

@@ -208,22 +208,31 @@ def _get_json(url: str, timeout: float = DEFAULT_TIMEOUT_S,
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _first_value(*values, default=""):
+    """返回第一个真值；全假时返回 default（等价于 ``a or b or ...``）。"""
+    for value in values:
+        if value:
+            return value
+    return default
+
+
 def _norm_rest(raw: dict, *, provider: str = "", key: str = "") -> dict:
     """一条 KeyRest / RouteRest → 稳定小字典（缺字段留空，不编造）。"""
     if not isinstance(raw, dict):
         return {}
-    until = raw.get("until") or raw.get("Until") or ""
     return {
-        "provider": str(provider or raw.get("provider") or ""),
-        "key": str(key or raw.get("key") or raw.get("Key") or ""),
-        "why": str(raw.get("why") or raw.get("Why") or ""),
-        "status": int(raw.get("status") or raw.get("Status") or 0),
-        "until": str(until),
-        "by": str(raw.get("by") or raw.get("By") or ""),
-        "model": str(raw.get("model") or raw.get("Model") or ""),
-        "rate": str(raw.get("rate") or raw.get("Rate") or ""),
-        "error": str(raw.get("error") or raw.get("Error") or "")[:200],
-        "probed": bool(raw.get("probed") or raw.get("Probed") or False),
+        "provider": str(_first_value(provider, raw.get("provider"))),
+        "key": str(_first_value(key, raw.get("key"), raw.get("Key"))),
+        "why": str(_first_value(raw.get("why"), raw.get("Why"))),
+        "status": int(_first_value(raw.get("status"), raw.get("Status"),
+                                  default=0)),
+        "until": str(_first_value(raw.get("until"), raw.get("Until"))),
+        "by": str(_first_value(raw.get("by"), raw.get("By"))),
+        "model": str(_first_value(raw.get("model"), raw.get("Model"))),
+        "rate": str(_first_value(raw.get("rate"), raw.get("Rate"))),
+        "error": str(_first_value(raw.get("error"), raw.get("Error")))[:200],
+        "probed": bool(_first_value(raw.get("probed"), raw.get("Probed"),
+                                    default=False)),
     }
 
 

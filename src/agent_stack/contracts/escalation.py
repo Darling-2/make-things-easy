@@ -68,6 +68,41 @@ class Escalation(Contract):
         return _from_dict(cls, d)
 
 
+def _bad_enum_problem(value, allowed: tuple, code: str) -> str | None:
+    """枚举字段校验：非 str 或不在词表时返回违规串。"""
+    if not isinstance(value, str) or value not in allowed:
+        return f"escalation.{code}:{value!r}"
+    return None
+
+
+def _dict_fields_problems(d: dict) -> list[str]:
+    """defect / boundary_info 必须是 dict。"""
+    out: list[str] = []
+    for key in ("defect", "boundary_info"):
+        if not isinstance(d.get(key), dict):
+            out.append(f"escalation.{key}_not_a_dict")
+    return out
+
+
+def _optional_str_fields_problems(d: dict) -> list[str]:
+    """可缺省的字符串字段：给出时必须是 str（None 表示未携带）。"""
+    out: list[str] = []
+    for key in ("from_unit", "to_unit", "origin_unit_id",
+                "defect_fingerprint", "plan_fingerprint", "evidence_sha256"):
+        v = d.get(key)
+        if v is not None and not isinstance(v, str):
+            out.append(f"escalation.{key}_not_a_str")
+    return out
+
+
+def _evidence_problem(ev) -> str | None:
+    """evidence_sha256 非空时必须是 64 位小写 hex。"""
+    if isinstance(ev, str) and ev:
+        if len(ev) != 64 or any(c not in _HEX for c in ev):
+            return "escalation.bad_evidence_sha256"
+    return None
+
+
 def validate(esc) -> list[str]:
     """fail-closed 校验：返回违规码列表（稳定、带原因码），空 = 合法。
 
@@ -83,32 +118,24 @@ def validate(esc) -> list[str]:
         return ["escalation.bad_shape"]
     out: list[str] = []
 
-    it = d.get("impasse_type")
-    if not isinstance(it, str) or it not in IMPASSE_TYPES:
-        out.append(f"escalation.bad_impasse_type:{it!r}")
-
-    act = d.get("action")
-    if not isinstance(act, str) or act not in ACTIONS:
-        out.append(f"escalation.bad_action:{act!r}")
+    impasse = _bad_enum_problem(
+        d.get("impasse_type"), IMPASSE_TYPES, "bad_impasse_type")
+    if impasse:
+        out.append(impasse)
+    action = _bad_enum_problem(d.get("action"), ACTIONS, "bad_action")
+    if action:
+        out.append(action)
 
     rnd = d.get("round")
     if isinstance(rnd, bool) or not isinstance(rnd, int) or rnd < 0:
         out.append("escalation.bad_round")
 
-    for key in ("defect", "boundary_info"):
-        if not isinstance(d.get(key), dict):
-            out.append(f"escalation.{key}_not_a_dict")
+    out.extend(_dict_fields_problems(d))
+    out.extend(_optional_str_fields_problems(d))
 
-    for key in ("from_unit", "to_unit", "origin_unit_id",
-                "defect_fingerprint", "plan_fingerprint", "evidence_sha256"):
-        v = d.get(key)
-        if v is not None and not isinstance(v, str):
-            out.append(f"escalation.{key}_not_a_str")
-
-    ev = d.get("evidence_sha256")
-    if isinstance(ev, str) and ev:
-        if len(ev) != 64 or any(c not in _HEX for c in ev):
-            out.append("escalation.bad_evidence_sha256")
+    evidence = _evidence_problem(d.get("evidence_sha256"))
+    if evidence:
+        out.append(evidence)
     return out
 
 

@@ -76,38 +76,55 @@ def _ts(v: str) -> datetime | None:
         return None
 
 
+def _read_meta(d: Path) -> dict:
+    """读 topic meta；缺失/损坏时返回空 dict（指标留空）。"""
+    try:
+        return PSTATE.JsonState(d).read("meta.json") or {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（meta 缺 = 指标留空）
+        return {}
+
+
+def _meta_rounds(meta: dict) -> int:
+    """meta.rounds 各阶段之和（infra_streak 除外，与 note_integrated 同口径）。"""
+    return sum(int(v) for k, v in (meta.get("rounds") or {}).items()
+               if isinstance(v, (int, float)) and k != "infra_streak")
+
+
+def _workstream_stats(store: TopicStore, name: str) -> tuple[int, int]:
+    """legacy 工作流口径：(ok, total)；读不出时为 (0, 0)。"""
+    try:
+        wss = store.load_workstreams(name)
+    except Exception:  # noqa: swallow（读不出工作流 = 0/0）
+        return 0, 0
+    return sum(1 for w in wss if w.ok), len(wss)
+
+
+def _count_infra_events(d: Path) -> int:
+    """统计 events.jsonl 里的 infra 类事件行数；无事件文件 = 0。"""
+    try:
+        lines = (d / "events.jsonl").read_text(
+            encoding="utf-8").splitlines()
+    except OSError:  # noqa: swallow（没有事件文件 = 0）
+        return 0
+    return sum(1 for ln in lines if ln.strip() and _INFRA_RX.search(ln))
+
+
 def metrics(store: TopicStore, name: str) -> dict:
     t = next((x for x in store.list() if x.name == name), None)
     if t is None:
         return {"name": name, "missing": True}
     d = store.dir(name)
-    meta: dict = {}
-    try:
-        meta = PSTATE.JsonState(d).read("meta.json")
-    except Exception:  # noqa: BLE001  # noqa: swallow（meta 缺 = 指标留空）
-        pass
+    meta = _read_meta(d)
     c, u = _ts(meta.get("created_at")), _ts(meta.get("updated_at"))
     hours = round((u - c).total_seconds() / 3600, 1) if c and u else None
-    rounds = sum(int(v) for k, v in (meta.get("rounds") or {}).items()
-                 if isinstance(v, (int, float)) and k != "infra_streak")
+    rounds = _meta_rounds(meta)
     ok = total = 0
     quad = _quad_metrics(d)
     if quad is not None:
         ok, total, rounds = quad
     else:
-        try:
-            wss = store.load_workstreams(name)
-            total = len(wss)
-            ok = sum(1 for w in wss if w.ok)
-        except Exception:  # noqa: swallow（读不出工作流 = 0/0）
-            pass
-    infra = 0
-    try:
-        for ln in (d / "events.jsonl").read_text(encoding="utf-8").splitlines():
-            if ln.strip() and _INFRA_RX.search(ln):
-                infra += 1
-    except OSError:  # noqa: swallow（没有事件文件 = 0）
-        pass
+        ok, total = _workstream_stats(store, name)
+    infra = _count_infra_events(d)
     return {"name": name, "phase": t.phase, "hours": hours, "rounds": rounds,
             "ws_ok": ok, "ws_total": total, "infra_events": infra,
             "closed_reason": str(meta.get("closed_reason") or "")[:80],

@@ -71,24 +71,71 @@ def _comm_queue_root(queue_root, env_map: dict, env, queue_mod):
     return None, "unconfigured"
 
 
-def _scan_comm_files(qroot: Path, cap: int, recent: int, pol,
-                     validate_message, deny_category, Q) -> tuple[str, dict]:
-    from collections import Counter
+def _comm_file_mtime(p) -> float:
+    """stat 失败按最旧时间处理（排序不崩，读时再判坏文件）。"""
+    try:
+        return p.stat().st_mtime
+    except OSError:  # noqa: swallow（stat 失败按最旧排，读时再判坏）
+        return 0.0
+
+
+def _comm_json_files(qroot: Path):
+    """收集队列一级子目录下的 *.json；目录不可读返回 (None, 错误串)。"""
     files: list = []
     try:
         for sub in sorted(qroot.iterdir()):
             if sub.is_dir() and not sub.is_symlink():
                 files.extend(sub.glob("*.json"))
     except OSError as exc:
-        return f"队列目录读不出来：{type(exc).__name__}: {exc}", {}
+        return None, f"队列目录读不出来：{type(exc).__name__}: {exc}"
+    return files, ""
 
-    def _mtime(p):
-        try:
-            return p.stat().st_mtime
-        except OSError:  # noqa: swallow（stat 失败按最旧排，读时再判坏）
-            return 0.0
 
-    files.sort(key=lambda p: (-_mtime(p), str(p)))
+def _new_comm_accumulator() -> dict:
+    """通信扫描的计数器集合（方向/对端/类型/状态/优先级/拒绝原因）。"""
+    from collections import Counter
+    return {
+        "directions": Counter(), "pairs": Counter(), "types": Counter(),
+        "states": Counter(), "priorities": Counter(),
+        "read": 0, "triggering": 0, "group": 0, "violations": 0,
+        "denied_reasons": Counter(), "denied_recent": [],
+    }
+
+
+def _accumulate_comm_message(m, acc: dict, pol, validate_message,
+                             deny_category, recent: int) -> None:
+    """把单条消息的维度计数、校验违规与拒绝明细累加进 acc。"""
+    acc["directions"][f"{m.sender_kind}->{m.recipient_kind}"] += 1
+    acc["pairs"][f"{m.sender} -> {m.recipient}"] += 1
+    acc["types"][m.type or "(空)"] += 1
+    acc["states"][m.state or "(未认领)"] += 1
+    acc["priorities"][m.priority or "(空)"] += 1
+    acc["read"] += 1 if m.read else 0
+    acc["triggering"] += 1 if m.triggering else 0
+    if m.recipient_kind.startswith("group:"):
+        acc["group"] += 1
+    ok_msg, _ = validate_message(m.recipient, m.type)
+    if not ok_msg:
+        acc["violations"] += 1
+    if pol is not None:
+        ok, reason = pol.check_message(m.sender, m.recipient, m.type)
+        if not ok:
+            cat = deny_category(reason)
+            acc["denied_reasons"][cat] += 1
+            if len(acc["denied_recent"]) < recent:
+                acc["denied_recent"].append({
+                    "sender": m.sender,
+                    "recipient": m.recipient,
+                    "type": m.type, "category": cat})
+
+
+def _scan_comm_files(qroot: Path, cap: int, recent: int, pol,
+                     validate_message, deny_category, Q) -> tuple[str, dict]:
+    files, err = _comm_json_files(qroot)
+    if err:
+        return err, {}
+
+    files.sort(key=lambda p: (-_comm_file_mtime(p), str(p)))
     window = files[:cap]
     messages = []
     bad = 0
@@ -98,37 +145,21 @@ def _scan_comm_files(qroot: Path, cap: int, recent: int, pol,
             bad += 1
         else:
             messages.append(m)
-    directions: Counter = Counter()
-    pairs: Counter = Counter()
-    types: Counter = Counter()
-    states: Counter = Counter()
-    priorities: Counter = Counter()
-    read_n = triggering_n = group_n = violations = 0
-    denied_reasons: Counter = Counter()
-    denied_recent = []
+    acc = _new_comm_accumulator()
     for m in messages:
-        directions[f"{m.sender_kind}->{m.recipient_kind}"] += 1
-        pairs[f"{m.sender} -> {m.recipient}"] += 1
-        types[m.type or "(空)"] += 1
-        states[m.state or "(未认领)"] += 1
-        priorities[m.priority or "(空)"] += 1
-        read_n += 1 if m.read else 0
-        triggering_n += 1 if m.triggering else 0
-        if m.recipient_kind.startswith("group:"):
-            group_n += 1
-        ok_msg, _ = validate_message(m.recipient, m.type)
-        if not ok_msg:
-            violations += 1
-        if pol is not None:
-            ok, reason = pol.check_message(m.sender, m.recipient, m.type)
-            if not ok:
-                cat = deny_category(reason)
-                denied_reasons[cat] += 1
-                if len(denied_recent) < recent:
-                    denied_recent.append({
-                        "sender": m.sender,
-                        "recipient": m.recipient,
-                        "type": m.type, "category": cat})
+        _accumulate_comm_message(
+            m, acc, pol, validate_message, deny_category, recent)
+    directions = acc["directions"]
+    pairs = acc["pairs"]
+    types = acc["types"]
+    states = acc["states"]
+    priorities = acc["priorities"]
+    read_n = acc["read"]
+    triggering_n = acc["triggering"]
+    group_n = acc["group"]
+    violations = acc["violations"]
+    denied_reasons = acc["denied_reasons"]
+    denied_recent = acc["denied_recent"]
     pair_rows, pair_other, pair_trunc = _capped_pairs(dict(pairs))
     out = {
         "candidate_count": len(files), "truncated": len(files) > cap,

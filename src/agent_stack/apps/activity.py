@@ -161,6 +161,56 @@ def _rows(db: Path, since_ts: float, limit: int) -> list[dict]:
     return rows
 
 
+def _safe_timestamp(r: dict) -> float:
+    try:
+        return float(r.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _assistant_row(r: dict, ts: float, prof: str,
+                  events: list, pending: list) -> None:
+    """assistant 消息：解析工具调用入流并配对，再抽“人话”文本。"""
+    calls = r.get("tool_calls")
+    if calls:
+        try:
+            arr = json.loads(calls) if isinstance(calls, str) else calls
+        except (ValueError, TypeError):  # noqa: swallow（tool_calls 不是合法 JSON：这条消息就当没有工具调用）
+            arr = []
+        for call in (arr or []):
+            fn = (call or {}).get("function") or {}
+            name = str(fn.get("name") or "")
+            ev = {"ts": ts, "agent": prof, "kind": "act",
+                  "text": _describe(name, _args(call)),
+                  "detail": ""}
+            events.append(ev)
+            pending.append(ev)
+    txt = str(r.get("content") or "").strip()
+    # 只留"人话"：JSON（计划/参数）和空串不进流，否则满屏是花括号
+    if txt and not txt.lstrip().startswith(("{", "[")):
+        events.append({"ts": ts, "agent": prof, "kind": "say",
+                       "text": _clip(txt, 140), "detail": ""})
+
+
+def _tool_result_row(r: dict, pending: list) -> None:
+    """tool 结果并入最近一个未配对的工具调用；无结果行也出队。"""
+    if not pending:
+        return
+    line = _result_line(r)
+    if line:
+        pending[-1]["detail"] = line
+    pending.pop()
+
+
+def _attach_event_clock(events: list) -> None:
+    """把 ts 格式化成 HH:MM:SS；越界时间戳显示占位而非编造时刻。"""
+    for e in events:
+        try:
+            e["at"] = datetime.fromtimestamp(e["ts"]).strftime("%H:%M:%S")
+        except (OSError, ValueError, OverflowError):  # noqa: swallow（时间戳超出历法范围：显示成 ??:??:??，不编一个假时刻）
+            e["at"] = "??:??:??"
+
+
 def feed(limit: int = 40, minutes: int = 180, hermes: Path | None = None) -> list[dict]:
     """跨 profile 的动作流，按时间正序。
 
@@ -173,42 +223,14 @@ def feed(limit: int = 40, minutes: int = 180, hermes: Path | None = None) -> lis
         rows = _rows(db, since, limit * 3)
         pending: list[dict] = []     # 还没配上结果的工具调用
         for r in rows:
-            try:
-                ts = float(r.get("timestamp") or 0)
-            except (TypeError, ValueError):
-                ts = 0.0
+            ts = _safe_timestamp(r)
             role = str(r.get("role") or "")
             if role == "assistant":
-                calls = r.get("tool_calls")
-                if calls:
-                    try:
-                        arr = json.loads(calls) if isinstance(calls, str) else calls
-                    except (ValueError, TypeError):  # noqa: swallow（tool_calls 不是合法 JSON：这条消息就当没有工具调用）
-                        arr = []
-                    for call in (arr or []):
-                        fn = (call or {}).get("function") or {}
-                        name = str(fn.get("name") or "")
-                        ev = {"ts": ts, "agent": prof, "kind": "act",
-                              "text": _describe(name, _args(call)),
-                              "detail": ""}
-                        events.append(ev)
-                        pending.append(ev)
-                txt = str(r.get("content") or "").strip()
-                # 只留"人话"：JSON（计划/参数）和空串不进流，否则满屏是花括号
-                if txt and not txt.lstrip().startswith(("{", "[")):
-                    events.append({"ts": ts, "agent": prof, "kind": "say",
-                                   "text": _clip(txt, 140), "detail": ""})
-            elif role == "tool" and pending:
-                line = _result_line(r)
-                if line:
-                    pending[-1]["detail"] = line
-                pending.pop()
+                _assistant_row(r, ts, prof, events, pending)
+            elif role == "tool":
+                _tool_result_row(r, pending)
     events.sort(key=lambda e: e["ts"])
-    for e in events:
-        try:
-            e["at"] = datetime.fromtimestamp(e["ts"]).strftime("%H:%M:%S")
-        except (OSError, ValueError, OverflowError):  # noqa: swallow（时间戳超出历法范围：显示成 ??:??:??，不编一个假时刻）
-            e["at"] = "??:??:??"
+    _attach_event_clock(events)
     return events[-limit:]
 
 

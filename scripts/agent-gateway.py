@@ -191,6 +191,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _guard_host_parts(host: str):
+        """校验 Host 字面量，返回 (小写主机名, 端口)；非法或非 IP/localhost 返回 None。"""
+        if not host or any(c in host for c in " \t/@\\"):
+            return None
+        try:
+            target = urlparse("//" + host)
+            host_name = (target.hostname or "").lower()
+            host_port = target.port
+        except ValueError:
+            return None
+        if host_name != "localhost":
+            try:
+                ipaddress.ip_address(host_name)
+            except ValueError:
+                return None
+        return host_name, host_port
+
+    @staticmethod
+    def _guard_origin_matches(origin: str, host_name: str, host_port) -> bool:
+        """Origin 存在时必须与 Host 精确同源；空 Origin 放行（由调用方决定）。"""
+        if not origin:
+            return True
+        try:
+            source = urlparse(origin)
+            origin_name = (source.hostname or "").lower()
+            origin_port = source.port or (
+                443 if source.scheme == "https" else 80)
+        except ValueError:
+            return False
+        if (source.scheme not in ("http", "https")
+                or source.username or source.password
+                or source.path not in ("", "/")
+                or origin_name != host_name):
+            return False
+        # Host 未带端口时按 Origin scheme 的默认端口比对；带了就
+        # 必须与 Origin 端口逐字相等。
+        if host_port is not None and origin_port != host_port:
+            return False
+        return True
+
     def _request_guard_ok(self) -> bool:
         """Host/Origin 守卫，与 agent-dashboard.py 的 _host_ok/_origin_ok
         同口径、各自独立实现（两脚本独立运行，不共享模块）。
@@ -201,37 +242,13 @@ class Handler(BaseHTTPRequestHandler):
         前缀匹配会被 http://127.0.0.1.evil.com 绕过，禁止再用。
         """
         host = str(self.headers.get("Host") or "").strip()
-        if not host or any(c in host for c in " \t/@\\"):
+        parts = self._guard_host_parts(host)
+        if parts is None:
             return False
-        try:
-            target = urlparse("//" + host)
-            host_name = (target.hostname or "").lower()
-            host_port = target.port
-        except ValueError:
-            return False
-        if host_name != "localhost":
-            try:
-                ipaddress.ip_address(host_name)
-            except ValueError:
-                return False
+        host_name, host_port = parts
         origin = str(self.headers.get("Origin") or "").strip()
-        if origin:
-            try:
-                source = urlparse(origin)
-                origin_name = (source.hostname or "").lower()
-                origin_port = source.port or (
-                    443 if source.scheme == "https" else 80)
-            except ValueError:
-                return False
-            if source.scheme not in ("http", "https") \
-                    or source.username or source.password \
-                    or source.path not in ("", "/") \
-                    or origin_name != host_name:
-                return False
-            # Host 未带端口时按 Origin scheme 的默认端口比对；带了就
-            # 必须与 Origin 端口逐字相等。
-            if host_port is not None and origin_port != host_port:
-                return False
+        if not self._guard_origin_matches(origin, host_name, host_port):
+            return False
         fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").lower()
         if fetch_site in {"cross-site", "same-site"}:
             return False

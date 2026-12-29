@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.flow import pilot_stats as _PS
 from agent_stack.flow.eval_paper_metrics import (
     BOOTSTRAP_N,
     BOOTSTRAP_SEED,
@@ -192,6 +193,38 @@ def _env_key_names(repo_root: Path) -> set[str]:
     return names
 
 
+def _hidden_acceptance_commands(hidden) -> list:
+    if isinstance(hidden, dict):
+        return hidden.get("verify_commands") or []
+    if isinstance(hidden, list):
+        return [c for c in hidden if str(c).strip()]
+    if isinstance(hidden, str) and hidden.strip():
+        return [hidden]
+    return []
+
+
+def _check_pilot_task(t: dict, tid: str, *, budget_tokens,
+                      errors: list[str]) -> None:
+    hidden = t.get("hidden_acceptance")
+    if not _hidden_acceptance_commands(hidden):
+        errors.append(f"任务 {tid} 缺 hidden_acceptance 命令"
+                      "（主指标 passed 无从判定）")
+    if not isinstance(t.get("setup_files") or {}, dict):
+        errors.append(f"任务 {tid} setup_files 不是 object")
+    diff = str(t.get("difficulty") or "")
+    if diff and diff not in DIFFICULTY_BUDGETS:
+        errors.append(f"任务 {tid} difficulty={diff!r} 不在 "
+                      f"{sorted(DIFFICULTY_BUDGETS)}")
+    tb = t.get("budget_tokens")
+    cap = int(tb) if tb is not None else budget_tokens
+    if diff in DIFFICULTY_BUDGETS and cap != DIFFICULTY_BUDGETS[diff]:
+        errors.append(f"任务 {tid} 预算帽 {cap} 与难度 {diff} 帽 "
+                      f"{DIFFICULTY_BUDGETS[diff]} 不一致（分层口径）")
+    if not cap or int(cap) <= 0:
+        errors.append(f"任务 {tid} 无 token 预算帽（逐题 budget_tokens "
+                      "或 --budget-tokens 必须给正数，equal-budget 前提）")
+
+
 def _pilot_task_checks(tasks: list[dict], *, budget_tokens,
                        errors: list[str], warnings: list[str]) -> dict[str, int]:
     seen: set[str] = set()
@@ -205,32 +238,7 @@ def _pilot_task_checks(tasks: list[dict], *, budget_tokens,
         if not fam:
             warnings.append(f"任务 {tid} 缺 family（分 family 判读会缺一格）")
         families[fam] = families.get(fam, 0) + 1
-        hidden = t.get("hidden_acceptance")
-        if isinstance(hidden, dict):
-            cmds = hidden.get("verify_commands") or []
-        elif isinstance(hidden, list):
-            cmds = [c for c in hidden if str(c).strip()]
-        elif isinstance(hidden, str) and hidden.strip():
-            cmds = [hidden]
-        else:
-            cmds = []
-        if not cmds:
-            errors.append(f"任务 {tid} 缺 hidden_acceptance 命令"
-                          "（主指标 passed 无从判定）")
-        if not isinstance(t.get("setup_files") or {}, dict):
-            errors.append(f"任务 {tid} setup_files 不是 object")
-        diff = str(t.get("difficulty") or "")
-        if diff and diff not in DIFFICULTY_BUDGETS:
-            errors.append(f"任务 {tid} difficulty={diff!r} 不在 "
-                          f"{sorted(DIFFICULTY_BUDGETS)}")
-        tb = t.get("budget_tokens")
-        cap = int(tb) if tb is not None else budget_tokens
-        if diff in DIFFICULTY_BUDGETS and cap != DIFFICULTY_BUDGETS[diff]:
-            errors.append(f"任务 {tid} 预算帽 {cap} 与难度 {diff} 帽 "
-                          f"{DIFFICULTY_BUDGETS[diff]} 不一致（分层口径）")
-        if not cap or int(cap) <= 0:
-            errors.append(f"任务 {tid} 无 token 预算帽（逐题 budget_tokens "
-                          "或 --budget-tokens 必须给正数，equal-budget 前提）")
+        _check_pilot_task(t, tid, budget_tokens=budget_tokens, errors=errors)
     return families
 
 
@@ -415,30 +423,23 @@ def _pilot_claim_blockers(rows: list[dict], diff, arm: str,
 
 def _pilot_verdict_word(claimable: bool, mean_diff, ci: list,
                         cost_ratio) -> str:
-    if not claimable:
-        return "not_claimable"
-    if (mean_diff is not None and mean_diff >= PILOT_GO_DIFF
-            and ci[0] is not None and ci[0] > PILOT_GO_CI_LO
-            and cost_ratio is not None
-            and cost_ratio <= PILOT_MAX_COST_RATIO):
-        return "go"
-    if mean_diff is not None and mean_diff <= 0:
-        return "no-go"
-    return "inconclusive"
+    return _PS.pilot_verdict_word(
+        claimable, mean_diff, ci, cost_ratio, go_diff=PILOT_GO_DIFF,
+        go_ci_lo=PILOT_GO_CI_LO, max_cost_ratio=PILOT_MAX_COST_RATIO)
 
 
 def _pilot_per_family(rows: list[dict], base: str, arm: str) -> dict:
-    fam_rows: dict[str, list[dict]] = {}
-    for r in rows:
-        if r.get("family"):
-            fam_rows.setdefault(str(r["family"]), []).append(r)
-    per_family = {}
-    for fam, rs in sorted(fam_rows.items()):
-        d = next((x for x in paired_bootstrap(rs, "passed", base)
-                  if x["arm"] == arm), None)
-        if d:
-            per_family[fam] = d
-    return per_family
+    return _PS.per_family_paired(rows, base, arm, paired_bootstrap)
+
+
+def pilot_superiority_gate(rows: list[dict], *, base: str = "S1",
+                           arm: str = "Q1",
+                           _verdict: dict | None = None) -> dict:
+    """独立于 go 扩样门槛的严格优越性门槛（默认调 pilot_verdict 取口径/CI）。"""
+    v = _verdict if _verdict is not None else pilot_verdict(
+        rows, base=base, arm=arm)
+    return _PS.superiority_gate(rows, base=base, arm=arm, verdict=v,
+                                max_cost_ratio=PILOT_MAX_COST_RATIO)
 
 
 def pilot_verdict(rows: list[dict], *, base: str = "S1",
@@ -465,25 +466,32 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
     n_tasks = int((diff or {}).get("n_tasks") or 0)
     mean_diff = (diff or {}).get("mean_diff")
     ci = (diff or {}).get("ci") or [None, None]
-    verdict = _pilot_verdict_word(claimable, mean_diff, ci, cost_ratio)
-    per_family = _pilot_per_family(rows, base, arm)
-    return {"verdict": verdict, "capability_claim": claimable,
-            "claim_blockers": reasons, "arm": arm, "base": base,
-            "n_rows": len(rows), "n_tasks_paired": n_tasks,
-            "passed_diff": mean_diff, "passed_ci": ci,
-            "permutation_p": (perm or {}).get("p_value"),
-            "arm_pass_rate": m_arm.get("hidden_pass_rate"),
-            "base_pass_rate": m_base.get("hidden_pass_rate"),
-            "arm_tokens_per_success": cps_arm,
-            "base_tokens_per_success": cps_base,
-            "cost_ratio": cost_ratio,
-            "arm_censored": m_arm.get("censored"),
-            "base_censored": m_base.get("censored"),
-            "per_family": per_family,
-            "thresholds": {"go_diff": PILOT_GO_DIFF,
-                           "go_ci_lo": PILOT_GO_CI_LO,
-                           "max_cost_ratio": PILOT_MAX_COST_RATIO,
-                           "min_tasks": PILOT_MIN_TASKS}}
+    verdict = _PS.pilot_verdict_word(
+        claimable, mean_diff, ci, cost_ratio, go_diff=PILOT_GO_DIFF,
+        go_ci_lo=PILOT_GO_CI_LO, max_cost_ratio=PILOT_MAX_COST_RATIO)
+    per_family = _PS.per_family_paired(rows, base, arm, paired_bootstrap)
+    v = {"verdict": verdict, "capability_claim": claimable,
+         "claim_blockers": reasons, "arm": arm, "base": base,
+         "n_rows": len(rows), "n_tasks_paired": n_tasks,
+         "passed_diff": mean_diff, "passed_ci": ci,
+         "permutation_p": (perm or {}).get("p_value"),
+         "arm_pass_rate": m_arm.get("hidden_pass_rate"),
+         "base_pass_rate": m_base.get("hidden_pass_rate"),
+         "arm_tokens_per_success": cps_arm,
+         "base_tokens_per_success": cps_base,
+         "cost_ratio": cost_ratio,
+         "arm_censored": m_arm.get("censored"),
+         "base_censored": m_base.get("censored"),
+         "per_family": per_family,
+         "thresholds": {"go_diff": PILOT_GO_DIFF,
+                        "go_ci_lo": PILOT_GO_CI_LO,
+                        "max_cost_ratio": PILOT_MAX_COST_RATIO,
+                        "min_tasks": PILOT_MIN_TASKS}}
+    # 严格优越性门槛独立于 go 扩样门槛；直接传已算好的 v，避免递归。
+    gate = _PS.superiority_gate(rows, base=base, arm=arm, verdict=v,
+                                max_cost_ratio=PILOT_MAX_COST_RATIO)
+    v.update(_PS.superiority_fields(gate))
+    return v
 
 
 def render_pilot_markdown(v: dict, *, runs: str = "") -> str:
@@ -530,6 +538,7 @@ def render_pilot_markdown(v: dict, *, runs: str = "") -> str:
         "分解经济学/调度再测；中间地带加题不加 k。10 题只能检出大效应，"
         "同题重复是伪重复。",
     ]
+    lines += _PS.render_superiority_note(v)
     if v["per_family"]:
         lines += ["", "## 分 family 配对差", "",
                   "| family | 题数 | passed 差 | 95% CI |",

@@ -65,34 +65,29 @@ def row_weight(row: dict) -> dict:
             "signals": signals}
 
 
-def allocate(rows: list[dict], total_chars: int, *,
-             per_row_max: int | None = None) -> list[dict]:
-    """把 total_chars 分给各行 summary。返回与 rows 等长的分配表。
+def _empty_allocation(infos: list[dict], demands: list[int]) -> list[dict]:
+    return [{**info, "chars": 0, "demand": d}
+            for info, d in zip(infos, demands)]
 
-    保底先行（预算不足时按 tier 优先级缩放，失败保底最后才动），
-    剩余按权重×需求水位填充，单行不超 summary 实际长度与
-    per_row_max。坏输入不崩：非 dict 行按空行处理。
-    """
-    rows = [r if isinstance(r, dict) else {} for r in (rows or [])]
-    total = max(0, int(total_chars or 0))
-    infos = [row_weight(r) for r in rows]
-    demands = [len(str(r.get("summary") or "")) for r in rows]
-    caps = [min(d, per_row_max) if per_row_max else d for d in demands]
-    alloc = [0] * len(rows)
-    if not rows or total <= 0:
-        return [{**info, "chars": 0, "demand": d}
-                for info, d in zip(infos, demands)]
+
+def _allocate_floors(infos: list[dict], caps: list[int], total: int):
     # 保底：tier 优先级 failed > critical > normal > leaf。
-    order = sorted(range(len(rows)),
+    order = sorted(range(len(infos)),
                    key=lambda i: -infos[i]["floor"])
+    alloc = [0] * len(infos)
     left = total
     for i in order:
         grant = min(infos[i]["floor"], caps[i], left)
         alloc[i] = grant
         left -= grant
+    return alloc, left
+
+
+def _fill_by_weight(infos: list[dict], caps: list[int], alloc: list[int],
+                    left: int) -> None:
     # 剩余按权重水位填充：反复给未达 cap 者按权重比例补。
     while left > 0:
-        active = [i for i in range(len(rows)) if alloc[i] < caps[i]]
+        active = [i for i in range(len(infos)) if alloc[i] < caps[i]]
         if not active:
             break
         wsum = sum(infos[i]["weight"] for i in active) or 1.0
@@ -108,6 +103,25 @@ def allocate(rows: list[dict], total_chars: int, *,
             progressed = True
         if not progressed:
             break
+
+
+def allocate(rows: list[dict], total_chars: int, *,
+             per_row_max: int | None = None) -> list[dict]:
+    """把 total_chars 分给各行 summary。返回与 rows 等长的分配表。
+
+    保底先行（预算不足时按 tier 优先级缩放，失败保底最后才动），
+    剩余按权重×需求水位填充，单行不超 summary 实际长度与
+    per_row_max。坏输入不崩：非 dict 行按空行处理。
+    """
+    rows = [r if isinstance(r, dict) else {} for r in (rows or [])]
+    total = max(0, int(total_chars or 0))
+    infos = [row_weight(r) for r in rows]
+    demands = [len(str(r.get("summary") or "")) for r in rows]
+    caps = [min(d, per_row_max) if per_row_max else d for d in demands]
+    if not rows or total <= 0:
+        return _empty_allocation(infos, demands)
+    alloc, left = _allocate_floors(infos, caps, total)
+    _fill_by_weight(infos, caps, alloc, left)
     return [{**info, "chars": alloc[i], "demand": demands[i]}
             for i, info in enumerate(infos)]
 

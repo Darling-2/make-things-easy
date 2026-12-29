@@ -274,6 +274,55 @@ def _validate_runtime(runtime, problems: list[str]) -> None:
                 "config/runtime.json: engine=command 必须有非空 argv_template")
 
 
+def _validate_provider_refs(providers: dict, table: dict,
+                            problems: list[str]) -> None:
+    for key in ("default", "egress"):
+        ref = providers.get(key)
+        if ref and ref not in table:
+            problems.append(
+                f"config/providers.json: {key} 指向未声明 provider {ref!r}")
+
+
+def _validate_provider_endpoint(where: str, spec: dict,
+                                problems: list[str]) -> None:
+    if spec.get("base_url"):
+        why = _url_problem(spec["base_url"])
+        if why:
+            problems.append(f"{where}.base_url {why}")
+    key_env = spec.get("key_env")
+    if key_env and not (isinstance(key_env, str)
+                        and _ENV_NAME.match(key_env)):
+        problems.append(
+            f"{where}.key_env 必须是环境变量名（实际 {key_env!r}）")
+    for field in ("api_key", "key", "token", "password", "secret"):
+        why = _secret_literal_problem(where, field, spec.get(field))
+        if why:
+            problems.append(why)
+    key_file = spec.get("key_file")
+    if key_file is not None and not (
+            isinstance(key_file, dict)
+            and isinstance(key_file.get("path"), str)
+            and isinstance(key_file.get("field"), str)):
+        problems.append(f"{where}.key_file 必须是 {{path, field}} 对象")
+
+
+def _validate_provider_limits(where: str, spec: dict,
+                              problems: list[str]) -> None:
+    if "priority" in spec and not _is_num(spec["priority"]):
+        problems.append(f"{where}.priority 必须是数字")
+    if "models" in spec and not isinstance(spec["models"], list):
+        problems.append(f"{where}.models 必须是数组")
+
+
+def _validate_provider_spec(name: str, spec, problems: list[str]) -> None:
+    where = f"config/providers.json: providers.{name}"
+    if not isinstance(spec, dict):
+        problems.append(f"{where} 必须是对象")
+        return
+    _validate_provider_endpoint(where, spec, problems)
+    _validate_provider_limits(where, spec, problems)
+
+
 def _validate_providers(providers, problems: list[str]) -> None:
     if not isinstance(providers, dict):
         problems.append("config/providers.json: 顶层必须是对象")
@@ -282,39 +331,9 @@ def _validate_providers(providers, problems: list[str]) -> None:
     if not isinstance(table, dict) or not table:
         problems.append("config/providers.json: providers 缺失或为空")
         return
-    for key in ("default", "egress"):
-        ref = providers.get(key)
-        if ref and ref not in table:
-            problems.append(
-                f"config/providers.json: {key} 指向未声明 provider {ref!r}")
+    _validate_provider_refs(providers, table, problems)
     for name, spec in table.items():
-        where = f"config/providers.json: providers.{name}"
-        if not isinstance(spec, dict):
-            problems.append(f"{where} 必须是对象")
-            continue
-        if spec.get("base_url"):
-            why = _url_problem(spec["base_url"])
-            if why:
-                problems.append(f"{where}.base_url {why}")
-        key_env = spec.get("key_env")
-        if key_env and not (isinstance(key_env, str)
-                            and _ENV_NAME.match(key_env)):
-            problems.append(
-                f"{where}.key_env 必须是环境变量名（实际 {key_env!r}）")
-        for field in ("api_key", "key", "token", "password", "secret"):
-            why = _secret_literal_problem(where, field, spec.get(field))
-            if why:
-                problems.append(why)
-        key_file = spec.get("key_file")
-        if key_file is not None and not (
-                isinstance(key_file, dict)
-                and isinstance(key_file.get("path"), str)
-                and isinstance(key_file.get("field"), str)):
-            problems.append(f"{where}.key_file 必须是 {{path, field}} 对象")
-        if "priority" in spec and not _is_num(spec["priority"]):
-            problems.append(f"{where}.priority 必须是数字")
-        if "models" in spec and not isinstance(spec["models"], list):
-            problems.append(f"{where}.models 必须是数组")
+        _validate_provider_spec(name, spec, problems)
 
 
 def _validate_life_bool_fields(life: dict, problems: list[str]) -> None:

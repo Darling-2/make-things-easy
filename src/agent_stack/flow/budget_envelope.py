@@ -39,13 +39,21 @@ def share_path(units_by_id: dict, unit_id: str) -> float:
     return share
 
 
-def subtree_spent(units: list, unit_id: str) -> dict:
-    by_parent: dict[str, list] = {}
-    for u in units:
-        by_parent.setdefault(u.parent_id or "", []).append(u)
+def _root_spent_snapshot(unit) -> dict:
+    root_usage = (unit.usage or {}) if unit else {}
+    # 在途预留（派发前按估算占用的 tokens/wall）也算已承诺占用：
+    # 软上限判定若只看实际，并行未结算时会误判还有额度可委派。
+    return {"calls": int(root_usage.get("calls") or 0),
+            "tokens": int(root_usage.get("tokens_in") or 0)
+            + int(root_usage.get("tokens_out") or 0)
+            + int(root_usage.get("reserved_tokens") or 0),
+            "active_s": float(root_usage.get("active_s") or 0)
+            + float(root_usage.get("reserved_active_s") or 0)}
+
+
+def _descendant_spent(by_id: dict, by_parent: dict, unit_id: str) -> dict:
     spent = {"calls": 0, "tokens": 0, "active_s": 0.0}
     stack, seen = [unit_id], set()
-    by_id = {u.unit_id: u for u in units}
     while stack:
         uid = stack.pop()
         if uid in seen or uid not in by_id:
@@ -60,17 +68,18 @@ def subtree_spent(units: list, unit_id: str) -> dict:
                 usage.get("tokens_out") or 0)
             spent["active_s"] += float(usage.get("active_s") or 0)
         stack.extend(c.unit_id for c in by_parent.get(uid, []))
-    if not by_id.get(unit_id) or not by_id[unit_id].parent_id:
-        root_usage = (by_id.get(unit_id).usage or {}) if by_id.get(unit_id) else {}
-        # 在途预留（派发前按估算占用的 tokens/wall）也算已承诺占用：
-        # 软上限判定若只看实际，并行未结算时会误判还有额度可委派。
-        spent = {"calls": int(root_usage.get("calls") or 0),
-                 "tokens": int(root_usage.get("tokens_in") or 0)
-                 + int(root_usage.get("tokens_out") or 0)
-                 + int(root_usage.get("reserved_tokens") or 0),
-                 "active_s": float(root_usage.get("active_s") or 0)
-                 + float(root_usage.get("reserved_active_s") or 0)}
     return spent
+
+
+def subtree_spent(units: list, unit_id: str) -> dict:
+    by_id = {u.unit_id: u for u in units}
+    target = by_id.get(unit_id)
+    if target is None or not target.parent_id:
+        return _root_spent_snapshot(target)
+    by_parent: dict[str, list] = {}
+    for u in units:
+        by_parent.setdefault(u.parent_id or "", []).append(u)
+    return _descendant_spent(by_id, by_parent, unit_id)
 
 
 def envelope(units: list, unit_id: str, caps: dict) -> dict:

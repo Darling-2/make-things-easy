@@ -14,7 +14,7 @@
 
 Windows 注意
 ------------
-1. 锁区域固定为文件第 0 字节起的 1 字节（``OVERLAPPED`` 偏移 0、长度 1）。
+1. 锁区域固定为文件 1 MiB 偏移起的 1 字节（``OVERLAPPED`` 偏移 1 MiB、长度 1）。
    Windows 允许锁定超出 EOF 的区间，因此**绝不预写任何字节**：早先实现在
    空文件上 ``ftruncate`` 补 1 字节 0x00，会让追加式 JSONL（首个 append 打开
    时 size=0）的首行变成 ``\x00{...}``，Windows 上第一条事件/记录被静默
@@ -42,6 +42,9 @@ _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 #: 锁区域长度：1 字节。
 _LOCK_REGION_LEN = 1
+#: 锁区域偏移：放在 1 MiB 处（远高于租约/事件文件内容），避免 Windows
+#: 强制字节锁挡住其它句柄读取文件正文（engine.holder 要在持锁期间读 owner）。
+_LOCK_REGION_OFFSET = 1 << 20
 
 try:  # POSIX
     import fcntl
@@ -97,8 +100,8 @@ except ImportError:  # Windows
         if not blocking:
             flags |= _LOCKFILE_FAIL_IMMEDIATELY
         overlapped = _OVERLAPPED()
-        overlapped.Offset = 0
-        overlapped.OffsetHigh = 0
+        overlapped.Offset = _LOCK_REGION_OFFSET & 0xFFFFFFFF
+        overlapped.OffsetHigh = _LOCK_REGION_OFFSET >> 32
         overlapped.hEvent = None
         ok = _k32.LockFileEx(
             _os_handle(fh), flags, 0,
@@ -115,10 +118,10 @@ except ImportError:  # Windows
 
     def unlock(fh: IO) -> None:
         overlapped = _OVERLAPPED()
-        overlapped.Offset = 0
-        overlapped.OffsetHigh = 0
+        overlapped.Offset = _LOCK_REGION_OFFSET & 0xFFFFFFFF
+        overlapped.OffsetHigh = _LOCK_REGION_OFFSET >> 32
         overlapped.hEvent = None
-        # UnlockFileEx 只解锁与加锁时相同的区域（0 偏移、1 字节）。
+        # UnlockFileEx 只解锁与加锁时相同的区域（偏移 1 MiB、1 字节）。
         ok = _k32.UnlockFileEx(
             _os_handle(fh), 0, _LOCK_REGION_LEN, 0, ctypes.byref(overlapped))
         if not ok:

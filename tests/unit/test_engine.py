@@ -593,7 +593,7 @@ def _rels(base: Path, paths) -> set[str]:
     out: set[str] = set()
     for p in paths:
         try:
-            out.add(str(Path(p).relative_to(base)))
+            out.add(Path(p).relative_to(base).as_posix())
         except ValueError:
             out.add(f"<仓库外 {Path(p).name}>")
     return out

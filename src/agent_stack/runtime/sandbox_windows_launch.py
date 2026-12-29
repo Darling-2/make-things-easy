@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -696,14 +697,15 @@ def apply_acl(
             is_dir = entry.get("expected_kind") == "dir"
         mask = int(entry.get("mask", WRITE_DENY_MASK))
         hide = bool(mask & FILE_READ_DATA)
-        _debug(f"acl start protected {'hide' if hide else 'readonly'} {path}")
-        raw, was_protected = _snapshot_dacl(path)
-        _apply_protected_dacl(
-            sid, path, is_dir=is_dir, read_only_allow=not hide
-        )
-        protected_restores.append((path, raw, was_protected))
-        _debug(f"acl end protected {path}")
-        applied.append(path)
+        with _acl_path_lock():
+            _debug(f"acl start protected {'hide' if hide else 'readonly'} {path}")
+            raw, was_protected = _snapshot_dacl(path)
+            _apply_protected_dacl(
+                sid, path, is_dir=is_dir, read_only_allow=not hide
+            )
+            protected_restores.append((path, raw, was_protected))
+            _debug(f"acl end protected {path}")
+            applied.append(path)
 
     for entry in sorted(grant_entries, key=lambda e: e["path"].lower()):
         path = entry["path"]
@@ -738,49 +740,50 @@ def apply_acl(
             if is_dir and entry.get("inherit", True)
             else 0
         )
-        access = _explicit_access(sid, mask, GRANT_ACCESS, inheritance)
-        _debug(f"acl start grant {path}")
-        old_acl, sd = _get_dacl(path)
-        new_acl = c_void_p()
-        rc = advapi32.SetEntriesInAclW(
-            1, ctypes.byref(access), old_acl, ctypes.byref(new_acl)
-        )
-        if rc != 0:
+        with _acl_path_lock():
+            access = _explicit_access(sid, mask, GRANT_ACCESS, inheritance)
+            _debug(f"acl start grant {path}")
+            old_acl, sd = _get_dacl(path)
+            new_acl = c_void_p()
+            rc = advapi32.SetEntriesInAclW(
+                1, ctypes.byref(access), old_acl, ctypes.byref(new_acl)
+            )
+            if rc != 0:
+                if sd.value:
+                    kernel32.LocalFree(sd)
+                _raise_win32(rc, f"SetEntriesInAclW({path})")
+            no_propagate = bool(entry.get("no_propagate")) and not inheritance
+            if no_propagate:
+                # SetNamedSecurityInfoW / SetSecurityInfo 会触发自动继承传播：
+                # 给 C:\hostedtoolcache 这类祖先目录补一条非继承 ACE 也会
+                # 重新施加整棵子树继承模型，Python 工具链几万文件直接挂起。
+                # 老 API SetFileSecurityW 只写对象自身 DACL、不传播，正好用于
+                # 祖先目录的“仅遍历”ACE。
+                rc = _set_dacl_no_propagate(path, new_acl)
+            else:
+                rc = advapi32.SetNamedSecurityInfoW(
+                    _win32_path(path), 1, 0x00000004,
+                    None, None, new_acl, None,
+                )
+            if new_acl.value:
+                kernel32.LocalFree(new_acl)
             if sd.value:
                 kernel32.LocalFree(sd)
-            _raise_win32(rc, f"SetEntriesInAclW({path})")
-        no_propagate = bool(entry.get("no_propagate")) and not inheritance
-        if no_propagate:
-            # SetNamedSecurityInfoW / SetSecurityInfo 会触发自动继承传播：
-            # 给 C:\hostedtoolcache 这类祖先目录补一条非继承 ACE 也会
-            # 重新施加整棵子树继承模型，Python 工具链几万文件直接挂起。
-            # 老 API SetFileSecurityW 只写对象自身 DACL、不传播，正好用于
-            # 祖先目录的“仅遍历”ACE。
-            rc = _set_dacl_no_propagate(path, new_acl)
-        else:
-            rc = advapi32.SetNamedSecurityInfoW(
-                _win32_path(path), 1, 0x00000004,
-                None, None, new_acl, None,
+            _debug(
+                f"acl end {path} rc={rc} no_propagate={int(no_propagate)} "
+                f"mask=0x{int(entry.get('mask', 0)):08x}"
             )
-        if new_acl.value:
-            kernel32.LocalFree(new_acl)
-        if sd.value:
-            kernel32.LocalFree(sd)
-        _debug(
-            f"acl end {path} rc={rc} no_propagate={int(no_propagate)} "
-            f"mask=0x{int(entry.get('mask', 0)):08x}"
-        )
-        if rc != 0:
-            if rc == 5 and readonly_grant:
-                print(
-                    f"[agent-stack-windows] 跳过无权修改 ACL 的只读路径：{path}",
-                    file=sys.stderr,
-                )
-                continue
-            _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
-        applied.append(path)
-        if no_propagate and rc == 0:
-            no_propagate_paths.append(path)
+            if rc != 0:
+                if rc == 5 and readonly_grant:
+                    print(
+                        f"[agent-stack-windows] 跳过无权修改 ACL 的只读路径：{path}",
+                        file=sys.stderr,
+                    )
+                    continue
+                _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
+            applied.append(path)
+            if no_propagate and rc == 0:
+                no_propagate_paths.append(path)
     return applied
 
 
@@ -1181,6 +1184,16 @@ def _release_acl_mutex(handle: HANDLE | None) -> None:
         pass
 
 
+@contextmanager
+def _acl_path_lock():
+    """只锁一条路径的 DACL 读-改-写（毫秒级），不锁整轮 apply/树遍历。"""
+    handle = _acquire_acl_mutex()
+    try:
+        yield
+    finally:
+        _release_acl_mutex(handle)
+
+
 def _cmd_command_line(inner: list[str]) -> str | None:
     """cmd.exe 的 /s /c 命令串必须按 cmd 自己的引号规则拼接。
 
@@ -1349,15 +1362,11 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
 
         protected_restores: list[tuple[str, bytes, bool]] = []
         no_propagate_paths: list[str] = []
-        acl_lock = _acquire_acl_mutex()
-        try:
-            apply_acl(
-                sid, grants + denies, applied_paths,
-                protected_restores=protected_restores,
-                no_propagate_paths=no_propagate_paths,
-            )
-        finally:
-            _release_acl_mutex(acl_lock)
+        apply_acl(
+            sid, grants + denies, applied_paths,
+            protected_restores=protected_restores,
+            no_propagate_paths=no_propagate_paths,
+        )
         _debug(f"acl applied paths={len(applied_paths)} grants={len(grants)} denies={len(denies)}")
 
         # Low Integrity 标签：只处理宿主侧、确实需要写且没有被显式 deny 的
@@ -1440,16 +1449,13 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
                         file=sys.stderr,
                     )
             no_propagate_set = set(no_propagate_paths)
-            acl_lock = _acquire_acl_mutex()
-            try:
-                for path in original_paths:
-                    if path in applied_paths and path not in restored_paths:
+            for path in original_paths:
+                if path in applied_paths and path not in restored_paths:
+                    with _acl_path_lock():
                         revoke_sid_aces(
                             path, sid,
                             no_propagate=path in no_propagate_set,
                         )
-            finally:
-                _release_acl_mutex(acl_lock)
             _api()[1].FreeSid(sid)
         if job is not None:
             _api()[2].CloseHandle(job)

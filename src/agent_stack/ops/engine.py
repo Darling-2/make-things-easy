@@ -447,7 +447,7 @@ def _rel(p: Path, root: Path | None = None) -> str:
     """报告里给相对路径（`src/agent_stack/ops/engine.py`），仓库外的文件退回文件名。
     一行终端输出里，绝对路径读成"哪个文件"的成本比相对路径高，而两者指同一个东西。"""
     try:
-        return str(Path(p).relative_to(Path(root) if root else _repo_root()))
+        return Path(p).relative_to(Path(root) if root else _repo_root()).as_posix()
     except (ValueError, OSError):
         return p.name
 

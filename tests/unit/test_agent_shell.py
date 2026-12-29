@@ -465,6 +465,10 @@ def test_windows_command_guard() -> None:
 def test_exec_nproc_limit() -> None:
     """exec 子进程 NPROC 上限：默认不能低于现代桌面已有线程数（否则 fork 即 EAGAIN）。"""
     import os
+    if os.name == "nt":
+        print("  – NPROC rlimit 是 POSIX 能力：Windows 无 resource.RLIMIT_NPROC"
+              "（Job Object 并发上限在 sandbox_windows 的单测覆盖）")
+        return
     import resource
     from unittest.mock import patch
     from agent_stack.ports import exec as PEXEC

@@ -202,7 +202,7 @@ try:
     _att_real = str(_tmp_att.resolve())
     check("artifact 目录不会被 bwrap 挡在可写范围外",
           any(_att_real in str(Path(a).resolve()) for a in _argv
-              if isinstance(a, str) and a.startswith("/")),
+              if isinstance(a, str) and Path(a).is_absolute()),
           "没有 --bind <attempt>")
 finally:
     import shutil

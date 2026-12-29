@@ -1108,7 +1108,6 @@ def deterministic_plan_problems(
             bad.setdefault("__stack__", []).extend(sp)
     return bad
 
-
 def _outreach_hit(bound: list[dict], original_cmd: str, need: int) -> bool:
     """绑定审批工作流是否原样纳入验收命令且 min_records 达标。"""
     if not (original_cmd and need >= 1):

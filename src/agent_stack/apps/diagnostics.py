@@ -847,12 +847,28 @@ def _delivery_outbox_check(checks: list[dict], OUT) -> None:
     except Exception:  # noqa: BLE001  # noqa: swallow（死信明细读不到：计数仍然可用）
         rows = []
     if dead:
+        try:
+            dead_metrics = OUT.dead_letter_metrics()
+        except Exception:  # noqa: BLE001（指标读取失败不影响死信告警本身）
+            dead_metrics = {}
+        evidence = [
+            _ev(r.get("topic") or "?", r.get("last_error") or "无错误信息")
+            for r in rows]
+        if dead_metrics:
+            evidence.extend([
+                _ev("dead_by_category", json.dumps(
+                    dead_metrics.get("dead_by_error_category") or {},
+                    ensure_ascii=False, sort_keys=True)),
+                _ev("oldest_dead_age_s",
+                    dead_metrics.get("oldest_dead_age_s") or ""),
+                _ev("clock_jumps", dead_metrics.get("clock_jumps") or 0),
+            ])
         _check(checks, "delivery.outbox", "delivery", "外部回执箱", "error",
-               f"{dead} 条回执已判死（重试耗尽）",
-               evidence=[_ev(r.get("topic") or "?", r.get("last_error") or "无错误信息") for r in rows],
+               f"{dead} 条回执已判死（重试耗尽或不可重试错误）",
+               evidence=evidence,
                paths=[_rel(OUT.root())],
                remedy="修好收件端后用 CLI 重投或手工 ack；不要直接删死信",
-               source="store/delivery_outbox.stats()")
+               source="store/delivery_outbox.stats()+dead_letter_metrics()")
     elif (queued or sending) and oldest_age is not None and oldest_age >= 1800:
         _check(checks, "delivery.outbox", "delivery", "外部回执箱", "warn",
                f"{queued + sending} 条回执排队/发送中超过 {int(oldest_age // 60)} 分钟",

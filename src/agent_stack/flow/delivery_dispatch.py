@@ -318,9 +318,16 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
             "duplicate_risk": bool(row.get("duplicate_risk"))})
         return row
     except Exception as exc:  # noqa: BLE001
+        status_code = getattr(exc, "status_code", None) or getattr(
+            exc, "code", None)
+        headers = getattr(exc, "headers", None)
+        retry_after = getattr(exc, "retry_after", None) or getattr(
+            exc, "retry_after_s", None)
         try:
             row, applied = OUTBOX.try_mark_attempt(
-                item, f"{type(exc).__name__}: {exc}", lease_token=token)
+                item, f"{type(exc).__name__}: {exc}", lease_token=token,
+                error_obj=exc, status_code=status_code, headers=headers,
+                retry_after_s=retry_after)
         except Exception:  # noqa: BLE001（记账失败也要释放自己的租约）
             OUTBOX.release_claim(item, token)
             raise
@@ -331,6 +338,8 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
         event = "delivery.dead" if row.get("state") == OUTBOX.DEAD else "delivery.retry"
         store.append_event(str(row.get("topic") or ""), {
             "event": event, "id": row["id"], "attempts": row["attempts"],
+            "error_category": str(row.get("last_error_category") or ""),
+            "retry_after_s": row.get("last_retry_after_s"),
             "why": str(row.get("last_error") or "")[:240]})
         return row
 

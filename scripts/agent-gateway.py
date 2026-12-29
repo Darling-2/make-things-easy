@@ -496,6 +496,15 @@ class Handler(BaseHTTPRequestHandler):
                                         " AGENT_STACK_CARD_URL）",
                              "missing": missing})
             return
+        field_problems = CARD.card_field_consistency_problems(card)
+        if field_problems:
+            for problem in field_problems:
+                print(f"agent-card 字段一致性检查失败：{problem}",
+                      file=sys.stderr)
+            self._send(503, {"ok": False,
+                             "error": "Agent Card 字段一致性检查失败",
+                             "field_problems": field_problems})
+            return
         self._send(200, card)
 
     def _transcripts(self, name: str, query: dict) -> None:
@@ -767,9 +776,23 @@ class Handler(BaseHTTPRequestHandler):
         """
         from agent_stack.gateways.external import a2a_push as PUSH
         try:
-            row = PUSH.record_push_event(payload)
+            sent_tasks = PUSH.load_sent_tasks()
+            expected_credentials = {
+                task_id: {
+                    "credential_sha256": entry.get("credential_sha256"),
+                    "schemes": entry.get("authentication_schemes"),
+                }
+                for task_id, entry in sent_tasks.items()
+                if isinstance(entry, dict)
+            }
+            row = PUSH.record_push_event(
+                payload,
+                allowed_task_ids=PUSH.allowed_task_ids(),
+                expected_credentials=expected_credentials,
+                auth_header=str(self.headers.get("Authorization") or ""))
         except PUSH.A2APushError as exc:
-            self._send(400, {"ok": False, "error": str(exc)})
+            self._send(getattr(exc, "status_code", 400),
+                       {"ok": False, "error": str(exc)})
             return
         except OSError as exc:
             self._send(500, {"ok": False,

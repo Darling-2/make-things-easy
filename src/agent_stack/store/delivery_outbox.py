@@ -34,9 +34,11 @@ import json
 import math
 import os
 import random
+import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from agent_stack.contracts import serde as SERDE
@@ -65,9 +67,12 @@ def _validate_delivery(d: dict) -> None:
                     "reply_to", "goal", "summary", "delivery_dir",
                     "created_at", "delivered_at", "acked_at", "acked_by",
                     "dead_at", "last_error", "evidence", "payload_sha256",
-                    "sending_at", "last_recovery_at", "duplicate_notice"),
-        int_fields=("attempts", "max_attempts", "recovered_claims"),
-        float_fields=("created_ts", "next_attempt_ts"),
+                    "sending_at", "last_recovery_at", "duplicate_notice",
+                    "last_error_category", "last_clock_jump_at"),
+        int_fields=("attempts", "max_attempts", "recovered_claims",
+                    "clock_jump_count"),
+        float_fields=("created_ts", "next_attempt_ts",
+                      "last_retry_after_s", "dead_ts"),
         bool_fields=("duplicate_risk",),
         list_fields=("artifacts",),
         dict_fields=("completeness", "delivery_lease"),
@@ -91,6 +96,206 @@ corrupt_rows: list[dict] = []
 DEFAULT_MAX_ATTEMPTS = 8
 SUMMARY_MAX_CHARS = 2400
 ARTIFACT_LIMIT = 24
+
+#: 错误分类：可重试、不可重试、受 Retry-After/限流约束的延迟重试。
+ERROR_RETRYABLE = "retryable"
+ERROR_NON_RETRYABLE = "non_retryable"
+ERROR_DELAYED = "delayed"
+#: wall clock 与单调钟漂移超过该秒数才记为“大跳变”；只观测/留痕，
+#: 不改动既有 claim/退避状态机。
+DEFAULT_CLOCK_JUMP_THRESHOLD_S = 300.0
+_CLOCK_STATE_LOCK = threading.Lock()
+_last_clock_pair: tuple[float, float] | None = None
+clock_jump_count = 0
+last_clock_jump: dict | None = None
+
+
+def parse_retry_after(value, *, now: float | None = None) -> float | None:
+    """解析 HTTP ``Retry-After``：数字秒或 HTTP-date；非法/过去返回 0。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            seconds = float(text)
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(text)
+            except (TypeError, ValueError, IndexError):
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            current = time.time() if now is None else float(now)
+            seconds = (dt.timestamp() - current)
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _header_value(headers, name: str) -> str:
+    if headers is None:
+        return ""
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).lower() == name.lower():
+                return str(value or "")
+    return ""
+
+
+def classify_delivery_error(error=None, *, status_code: int | None = None,
+                            headers=None, retry_after=None,
+                            error_text: str = "") -> dict:
+    """把一次投递失败分成 retryable/non_retryable/delayed。
+
+    优先级：显式 Retry-After > 显式 HTTP 状态 > 错误文本启发式 >
+    默认 retryable（保留旧的指数退避语义，不把未知错误误判成毒信）。
+    返回 ``{category, retry_after_s, status_code}``。
+    """
+    status = status_code
+    if status is None and error is not None:
+        status = getattr(error, "status_code", None)
+        if status is None:
+            status = getattr(error, "status", None)
+    retry_value = retry_after
+    if not retry_value:
+        retry_value = _header_value(headers, "Retry-After")
+    if not retry_value and error is not None:
+        error_headers = getattr(error, "headers", None)
+        retry_value = _header_value(error_headers, "Retry-After")
+    if not retry_value and error is not None:
+        retry_value = getattr(error, "retry_after", None) \
+            or getattr(error, "retry_after_s", None)
+    retry_after_s = parse_retry_after(retry_value)
+
+    text = error_text or ""
+    if error is not None and not text:
+        text = f"{type(error).__name__}: {error}"
+    lowered = text.lower()
+
+    if retry_after_s is not None:
+        category = ERROR_DELAYED
+    elif status == 429:
+        category = ERROR_DELAYED
+    elif isinstance(status, int) and status in {
+            400, 401, 403, 404, 410, 415, 422}:
+        category = ERROR_NON_RETRYABLE
+    elif isinstance(status, int) and status in {
+            408, 409, 425, 500, 502, 503, 504}:
+        category = ERROR_RETRYABLE
+    elif any(token in lowered for token in (
+            "retry-after", "too many requests", "rate limit",
+            "rate limited", "429")):
+        category = ERROR_DELAYED
+    elif any(token in lowered for token in (
+            "400 bad request", "401 unauthorized", "403 forbidden",
+            "404 not found", "410 gone", "415 unsupported media",
+            "422 unprocessable", "invalid request", "bad request",
+            "unauthorized", "forbidden", "not found")):
+        category = ERROR_NON_RETRYABLE
+    else:
+        category = ERROR_RETRYABLE
+
+    if category == ERROR_DELAYED and retry_after_s is None:
+        retry_after_s = 1.0
+    return {"category": category, "retry_after_s": retry_after_s,
+            "status_code": int(status) if isinstance(status, int) else None}
+
+
+# 兼容任务描述/外部调用可能使用的短名。
+classify_error = classify_delivery_error
+
+
+def detect_wall_clock_jump(*, now: float | None = None,
+                           monotonic_now: float | None = None,
+                           threshold_s: float =
+                           DEFAULT_CLOCK_JUMP_THRESHOLD_S,
+                           reset: bool = False) -> dict:
+    """比较相邻 wall/monotonic 增量，检测系统时钟大跳变。
+
+    仅更新进程内观测状态并返回结果；不修改 outbox 状态机。持久行可
+    在 claim/mark_attempt 时另行记录 ``clock_jump_count``。
+    """
+    global _last_clock_pair, clock_jump_count, last_clock_jump
+    with _CLOCK_STATE_LOCK:
+        if reset:
+            _last_clock_pair = None
+            clock_jump_count = 0
+            last_clock_jump = None
+        wall = time.time() if now is None else float(now)
+        mono = time.monotonic() if monotonic_now is None \
+            else float(monotonic_now)
+        result = {
+            "detected": False, "threshold_s": float(threshold_s),
+            "wall_delta_s": None, "monotonic_delta_s": None,
+            "drift_s": None, "count": clock_jump_count,
+        }
+        if _last_clock_pair is not None:
+            prev_wall, prev_mono = _last_clock_pair
+            wall_delta = wall - prev_wall
+            mono_delta = mono - prev_mono
+            drift = abs(wall_delta - mono_delta)
+            result.update({
+                "wall_delta_s": wall_delta,
+                "monotonic_delta_s": mono_delta,
+                "drift_s": drift,
+            })
+            if drift >= float(threshold_s):
+                clock_jump_count += 1
+                last_clock_jump = {
+                    "at": _now(), "wall_delta_s": wall_delta,
+                    "monotonic_delta_s": mono_delta, "drift_s": drift,
+                    "count": clock_jump_count,
+                }
+                result["detected"] = True
+                result["count"] = clock_jump_count
+        _last_clock_pair = (wall, mono)
+        if last_clock_jump:
+            result["last_jump"] = dict(last_clock_jump)
+        return result
+
+
+def clock_guard_status() -> dict:
+    with _CLOCK_STATE_LOCK:
+        return {
+            "clock_jumps": clock_jump_count,
+            "last_clock_jump": dict(last_clock_jump or {}),
+        }
+
+
+def dead_letter_metrics(*, limit: int = 10_000) -> dict:
+    """死信告警指标：总数、错误分类分布、最老/最新死信时间。
+
+    只读统计，不改变 dead 行；供 diagnostics 汇总/告警使用。
+    """
+    dead = dead_letters(limit=limit)
+    by_category: dict[str, int] = {}
+    oldest_ts = None
+    newest_ts = None
+    for row in dead:
+        category = str(row.get("last_error_category") or "unknown")
+        by_category[category] = by_category.get(category, 0) + 1
+        ts = _num(row.get("dead_ts"))
+        if ts is None:
+            # 旧行只有格式化 dead_at；无法可靠转 epoch 时不猜年龄。
+            continue
+        oldest_ts = ts if oldest_ts is None else min(oldest_ts, ts)
+        newest_ts = ts if newest_ts is None else max(newest_ts, ts)
+    now = time.time()
+    return {
+        "dead_letters": len(dead),
+        "dead_by_error_category": by_category,
+        "oldest_dead_age_s": (now - oldest_ts) if oldest_ts is not None
+        else None,
+        "newest_dead_age_s": (now - newest_ts) if newest_ts is not None
+        else None,
+        "clock_jumps": clock_jump_count,
+    }
 
 
 def root() -> Path:
@@ -573,6 +778,7 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0,
       dead 并返回 None，不再多发一次。
     """
     claimed = False
+    clock_jump = detect_wall_clock_jump()
 
     def apply(row):
         nonlocal claimed
@@ -597,6 +803,12 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0,
                 _num(row.get("recovered_claims")) or 0) + 1
             row["duplicate_notice"] = DUPLICATE_NOTICE
             row["last_recovery_at"] = _now()
+        if clock_jump.get("detected"):
+            # 只留痕，不改变 claim/退避状态机；人工/对账可据此判断
+            # next_attempt_ts 是否因墙钟回拨/跳变而失真。
+            row["clock_jump_count"] = int(
+                _num(row.get("clock_jump_count")) or 0) + 1
+            row["last_clock_jump_at"] = _now()
         if attempts >= max_attempts:
             row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0,
                        last_error=str(row.get("last_error") or
@@ -662,7 +874,9 @@ def _mark_delivered(item: str, *, evidence: str = "",
                 or not _lease_ok(row, lease_token):
             return False
         row.update(state=DELIVERED, delivered_at=_now(), last_error="",
-                   next_attempt_ts=0.0, evidence=str(evidence or "")[:1000])
+                   next_attempt_ts=0.0, evidence=str(evidence or "")[:1000],
+                   last_error_category="")
+        row.pop("last_retry_after_s", None)
         row.pop("delivery_lease", None)
         row.pop("sending_at", None)
         return True
@@ -680,7 +894,21 @@ def try_mark_delivered(item: str, *, evidence: str = "",
 
 
 def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
-                  lease_token: str = "") -> tuple[dict, bool]:
+                  lease_token: str = "",
+                  error_category: str | None = None,
+                  retry_after_s: float | None = None,
+                  status_code: int | None = None,
+                  headers=None,
+                  error_obj=None) -> tuple[dict, bool]:
+    classification = classify_delivery_error(
+        error_obj if error_obj is not None else error,
+        status_code=status_code, headers=headers,
+        retry_after=retry_after_s, error_text=str(error or ""))
+    category = error_category or classification["category"]
+    server_delay = classification["retry_after_s"]
+    if retry_after_s is not None and server_delay is None:
+        server_delay = parse_retry_after(retry_after_s)
+
     def apply(row):
         if row.get("state") not in (SENDING, QUEUED) \
                 or not _lease_ok(row, lease_token):
@@ -689,11 +917,21 @@ def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
         # 否则"claim 计数 + 失败计数"会让配额消耗翻倍。
         attempts = int(_num(row.get("attempts")) or 0)
         row["last_error"] = str(error or "")[:1000]
+        row["last_error_category"] = str(category or "")
+        if server_delay is not None:
+            row["last_retry_after_s"] = float(server_delay)
         row.pop("delivery_lease", None)
         row.pop("sending_at", None)
+        if category == ERROR_NON_RETRYABLE:
+            # 4xx 鉴权/请求形状/不存在等错误重试不会改变结果，直接死信；
+            # 仍保留 attempts/last_error 供人工排障与 redrive。
+            row.update(state=DEAD, dead_at=_now(), dead_ts=time.time(),
+                       next_attempt_ts=0.0)
+            return True
         if attempts >= int(_num(row.get("max_attempts"))
                            or DEFAULT_MAX_ATTEMPTS):
-            row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0)
+            row.update(state=DEAD, dead_at=_now(), dead_ts=time.time(),
+                       next_attempt_ts=0.0)
             return True
         if backoff_s is not None:
             delay = max(1, int(backoff_s))
@@ -704,6 +942,9 @@ def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
             base = min(3600, 60 * (2 ** max(0, attempts - 1)))
             delay = min(3600, max(1, int(round(
                 base * random.uniform(0.75, 1.25)))))
+        if category == ERROR_DELAYED and server_delay is not None:
+            # 服务端明确给出 Retry-After 时，不被本地指数退避缩短。
+            delay = max(delay, math.ceil(float(server_delay)))
         row["state"] = QUEUED
         row["next_attempt_ts"] = time.time() + max(1, int(delay))
         return True
@@ -711,16 +952,28 @@ def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
 
 
 def mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
-                 lease_token: str = "") -> dict:
-    row, _ = _mark_attempt(item, error, backoff_s=backoff_s,
-                           lease_token=lease_token)
+                 lease_token: str = "",
+                 error_category: str | None = None,
+                 retry_after_s: float | None = None,
+                 status_code: int | None = None,
+                 headers=None, error_obj=None) -> dict:
+    row, _ = _mark_attempt(
+        item, error, backoff_s=backoff_s, lease_token=lease_token,
+        error_category=error_category, retry_after_s=retry_after_s,
+        status_code=status_code, headers=headers, error_obj=error_obj)
     return row
 
 
 def try_mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
-                     lease_token: str = "") -> tuple[dict, bool]:
-    return _mark_attempt(item, error, backoff_s=backoff_s,
-                         lease_token=lease_token)
+                     lease_token: str = "",
+                     error_category: str | None = None,
+                     retry_after_s: float | None = None,
+                     status_code: int | None = None,
+                     headers=None, error_obj=None) -> tuple[dict, bool]:
+    return _mark_attempt(
+        item, error, backoff_s=backoff_s, lease_token=lease_token,
+        error_category=error_category, retry_after_s=retry_after_s,
+        status_code=status_code, headers=headers, error_obj=error_obj)
 
 
 def mark_dead(item: str, error: str, *, lease_token: str = "") -> dict:
@@ -741,9 +994,11 @@ def mark_dead(item: str, error: str, *, lease_token: str = "") -> dict:
         if not _lease_ok(row, lease_token):
             raise ValueError(
                 "mark_dead 需要有效 lease_token（先 claim 取得处置权）")
-        row.update(state=DEAD, dead_at=_now(),
+        row.update(state=DEAD, dead_at=_now(), dead_ts=time.time(),
                    last_error=str(error or "")[:1000],
                    next_attempt_ts=0.0)
+        if not row.get("last_error_category"):
+            row["last_error_category"] = ERROR_NON_RETRYABLE
         row.pop("delivery_lease", None)
         row.pop("sending_at", None)
         applied = True
@@ -824,6 +1079,8 @@ def stats() -> dict:
     out["oldest_queued_at"] = (
         datetime.fromtimestamp(oldest).strftime("%Y-%m-%d %H:%M:%S")
         if oldest else "")
+    out.update(dead_letter_metrics())
+    out.update(clock_guard_status())
     return out
 
 
@@ -858,8 +1115,11 @@ def prune(*, days: int = 30) -> int:
     return removed
 
 
-__all__ = ["QUEUED", "DELIVERED", "ACKED", "DEAD", "ack", "claim",
-           "dead_letters", "release_claim", "delivery_id", "redrive",
-           "due", "enqueue", "list", "load", "mark_attempt", "mark_dead",
-           "mark_delivered", "prune", "root", "save_sent", "sent_path",
-           "stats"]
+__all__ = ["QUEUED", "SENDING", "DELIVERED", "ACKED", "DEAD",
+           "ERROR_RETRYABLE", "ERROR_NON_RETRYABLE", "ERROR_DELAYED",
+           "ack", "claim", "classify_delivery_error", "classify_error",
+           "parse_retry_after", "detect_wall_clock_jump",
+           "clock_guard_status", "dead_letter_metrics", "dead_letters",
+           "release_claim", "delivery_id", "redrive", "due", "enqueue",
+           "list", "load", "mark_attempt", "mark_dead", "mark_delivered",
+           "prune", "root", "save_sent", "sent_path", "stats"]

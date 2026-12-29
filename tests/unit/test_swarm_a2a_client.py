@@ -258,6 +258,147 @@ check("dispatch 走 api.submit 建 topic 且重放幂等",
       r1.ok and r1.created and r2.ok and not r2.created
       and r1.topic == r2.topic, f"{r1} / {r2}")
 
+# ── 工作流 B：Agent Card v1.0.1 与 A2A-Version/PascalCase 协商 ──
+REMOTE_URL = BASE + "/a2a"
+from unittest.mock import patch as _patch  # noqa: E402
+from agent_stack.gateways.external import agent_card as AC  # noqa: E402
+
+v1_descriptor = {
+    "name": "v1-agent",
+    "url": REMOTE_URL,
+    "description": "v1 卡片",
+    "capabilities": ["research"],
+    "input_modes": ["text", "application/json"],
+    "output_modes": ["text"],
+}
+v1_card = AC.descriptor_to_card(
+    v1_descriptor, security={"bearer": True})
+check("descriptor 投影 v1.0.1 必填字段",
+      v1_card["protocolVersion"] == AC.A2A_PROTOCOL_VERSION
+      and isinstance(v1_card["supportedInterfaces"], list)
+      and v1_card["supportedInterfaces"] == []
+      and v1_card["defaultInputModes"] == ["text", "application/json"]
+      and v1_card["defaultOutputModes"] == ["text"]
+      and [s["id"] for s in v1_card["skills"]] == ["research"]
+      and isinstance(v1_card["capabilities"], dict), str(v1_card))
+check("旧 url/security 字段保留且与 securityRequirements 一致",
+      v1_card["url"] == REMOTE_URL
+      and v1_card["security"] == v1_card["securityRequirements"]
+      and v1_card["securityRequirements"] == [{"bearer": []}],
+      str(v1_card))
+no_security_card = AC.descriptor_to_card({"name": "no-security"})
+check("无鉴权声明时 securityRequirements 为空数组而非缺字段",
+      no_security_card["securityRequirements"] == []
+      and "security" not in no_security_card, str(no_security_card))
+check("生成卡片通过字段一致性检查",
+      AC.card_field_consistency_problems(v1_card) == [],
+      str(AC.card_field_consistency_problems(v1_card)))
+explicit_interface_card = AC.descriptor_to_card({
+    "name": "explicit-interface",
+    "supported_interfaces": [{"url": REMOTE_URL + "/rpc"}],
+})
+check("显式 JSON-RPC 接口补全 binding/version 后输出",
+      explicit_interface_card["supportedInterfaces"] == [{
+          "url": REMOTE_URL + "/rpc",
+          "protocolBinding": AC.A2A_JSONRPC_BINDING,
+          "protocolVersion": AC.A2A_PROTOCOL_VERSION}],
+      str(explicit_interface_card["supportedInterfaces"]))
+
+system_v1, missing = AC.system_card(
+    [v1_descriptor], name="system-v1", description="系统卡",
+    url=REMOTE_URL, security={"bearer": True})
+check("system_card 同样补齐 v1 字段",
+      not missing and system_v1 is not None
+      and system_v1["protocolVersion"] == AC.A2A_PROTOCOL_VERSION
+      and system_v1["supportedInterfaces"] == [], str(missing))
+
+bad_card = dict(v1_card)
+bad_card["supportedInterfaces"] = [{"url": REMOTE_URL}]
+check("接口缺 binding/version 被一致性检查发现",
+      any("protocolBinding" in p or "protocolVersion" in p
+          for p in AC.card_field_consistency_problems(bad_card)),
+      str(AC.card_field_consistency_problems(bad_card)))
+unknown_security = dict(v1_card)
+unknown_security["securityRequirements"] = [{"oauth2": ["scope"]}]
+check("securityRequirements 引用未声明 scheme 被发现",
+      any("oauth2" in p for p in
+          AC.card_field_consistency_problems(unknown_security)),
+      str(AC.card_field_consistency_problems(unknown_security)))
+mismatched_security = dict(v1_card)
+mismatched_security["security"] = [{"oauth2": []}]
+check("新旧 security 不一致被发现",
+      any("不一致" in p for p in
+          AC.card_field_consistency_problems(mismatched_security)),
+      str(AC.card_field_consistency_problems(mismatched_security)))
+
+v1_remote = A2A.validate_card({
+    "name": "v1-remote",
+    "url": REMOTE_URL,
+    "protocolVersion": "1.0.1",
+    "supportedInterfaces": [{
+        "url": REMOTE_URL,
+        "protocolBinding": "JSONRPC",
+        "protocolVersion": "1.0.1",
+    }],
+    "capabilities": {},
+    "defaultInputModes": ["text"],
+    "defaultOutputModes": ["text"],
+    "skills": [],
+    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+    "securityRequirements": [{"bearer": []}],
+})
+check("client validate_card 接受 v1.0.1 接口和安全要求",
+      v1_remote.protocol_version == "1.0.1"
+      and v1_remote.supported_interfaces[0]["protocolBinding"]
+      == "JSONRPC"
+      and v1_remote.security_requirements == [{"bearer": []}],
+      str(v1_remote))
+check("v1 方言选择 PascalCase 方法与 A2A-Version",
+      A2A._protocol_dialect(v1_remote) == "v1"
+      and A2A._rpc_method(v1_remote, "message/send") == "SendMessage"
+      and A2A._rpc_method(v1_remote, "tasks/get") == "GetTask"
+      and A2A._rpc_headers(v1_remote)["A2A-Version"] == "1.0.1")
+with _patch.object(A2A, "_request_json", return_value={
+        "result": {"id": "task-v1", "status": {"state": "working"}}}) as fake_rpc:
+    A2A._rpc(v1_remote, "message/send",
+             {"message": {"role": "user", "parts": []}},
+             timeout=1, token_env="")
+sent_payload = fake_rpc.call_args.kwargs["payload"]
+sent_headers = fake_rpc.call_args.kwargs["extra_headers"]
+check("真实 RPC 出口使用 PascalCase 方法和版本头",
+      sent_payload["method"] == "SendMessage"
+      and sent_headers["A2A-Version"] == "1.0.1",
+      f"{sent_payload} {sent_headers}")
+
+legacy_remote = A2A.validate_card({
+    "name": "legacy-remote",
+    "url": REMOTE_URL,
+    "capabilities": {},
+    "skills": [],
+})
+check("旧卡继续使用斜杠方法且不带 A2A-Version",
+      A2A._protocol_dialect(legacy_remote) == "v0.2"
+      and A2A._rpc_method(legacy_remote, "message/send")
+      == "message/send"
+      and A2A._rpc_headers(legacy_remote) == {})
+with _patch.dict(os.environ, {A2A.A2A_PROTOCOL_ENV: "v0.2"}):
+    check("显式环境开关可把 v1 卡强制回退 v0.2",
+          A2A._protocol_dialect(v1_remote) == "v0.2"
+          and A2A._rpc_method(v1_remote, "tasks/get") == "tasks/get")
+
+try:
+    A2A.validate_card({
+        "name": "bad-v1",
+        "url": REMOTE_URL,
+        "protocolVersion": "1.0.1",
+        "supportedInterfaces": [{"url": REMOTE_URL}],
+        "skills": [],
+    })
+    raise AssertionError("缺 protocolBinding 的 v1 interface 应拒绝")
+except A2A.A2AClientError as exc:
+    check("client 拒绝不完整 v1 interface",
+          exc.kind == "bad_shape" and "protocolBinding" in str(exc), str(exc))
+
 server.shutdown()
 print(f"\n通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

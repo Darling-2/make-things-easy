@@ -150,8 +150,10 @@ check("capabilities 映射为 skills",
 check("读不到的 description/url/version 省略不编造",
       "description" not in card and "url" not in card
       and "version" not in card)
-check("未显式声明不宣称 streaming 等协议能力",
-      "capabilities" not in card)
+check("未显式声明时 v1.0.1 capabilities 为空对象且不宣称协议能力",
+      card.get("capabilities") == {}
+      and not any(card["capabilities"].values())
+      and card.get("protocolVersion") == "1.0.1")
 check("本机 command 路径不进 card，只记布尔事实",
       "/usr/local/bin/codex" not in json.dumps(card)
       and card["x-agent-stack"]["local_command"] is True)

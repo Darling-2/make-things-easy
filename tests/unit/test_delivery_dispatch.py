@@ -423,6 +423,65 @@ def main() -> int:
                   and skipped.get("recovered") == 0, str(skipped))
             check("非终态 pending 被清除", not open_pending.exists())
             check("非终态 topic 不被入箱", not O.list(topic="recover-open", limit=10))
+
+            # ── 工作流 B：dispatch_one 透传 HTTP 分类与 Retry-After ──
+            _external_topic(store, "rate-limit-dispatch")
+            rate_row = O.enqueue(
+                "rate-limit-dispatch", outcome="succeeded",
+                request_id="req-rate-dispatch")
+
+            class RateLimited(RuntimeError):
+                status_code = 429
+                headers = {"Retry-After": "12"}
+
+            def rate_sink(_row):
+                raise RateLimited("too many requests")
+
+            rate_out = DD.dispatch_one(
+                rate_row, store, sink=rate_sink, force=True)
+            check("dispatch 把 429/Retry-After 写进行",
+                  rate_out["state"] == O.QUEUED
+                  and rate_out["last_error_category"] == O.ERROR_DELAYED
+                  and float(rate_out.get("last_retry_after_s") or 0) == 12.0,
+                  str(rate_out))
+            rate_events = [json.loads(x) for x in
+                           (store.dir("rate-limit-dispatch")
+                            / "events.jsonl").read_text(
+                                encoding="utf-8").splitlines() if x.strip()]
+            check("delivery.retry 事件带分类和 Retry-After",
+                  any(e.get("event") == "delivery.retry"
+                      and e.get("error_category") == O.ERROR_DELAYED
+                      and e.get("retry_after_s") == 12.0
+                      for e in rate_events), str(rate_events[-3:]))
+
+            _external_topic(store, "forbidden-dispatch")
+            forbidden_row = O.enqueue(
+                "forbidden-dispatch", outcome="succeeded",
+                request_id="req-forbidden-dispatch")
+
+            class Forbidden(RuntimeError):
+                code = 403
+
+            def forbidden_sink(_row):
+                raise Forbidden("forbidden")
+
+            forbidden_out = DD.dispatch_one(
+                forbidden_row, store, sink=forbidden_sink, force=True)
+            check("dispatch 把 403 立即记为不可重试死信",
+                  forbidden_out["state"] == O.DEAD
+                  and forbidden_out["last_error_category"]
+                  == O.ERROR_NON_RETRYABLE, str(forbidden_out))
+            forbidden_events = [json.loads(x) for x in
+                                (store.dir("forbidden-dispatch")
+                                 / "events.jsonl").read_text(
+                                     encoding="utf-8").splitlines()
+                                if x.strip()]
+            check("delivery.dead 事件带不可重试分类",
+                  any(e.get("event") == "delivery.dead"
+                      and e.get("error_category")
+                      == O.ERROR_NON_RETRYABLE
+                      for e in forbidden_events),
+                  str(forbidden_events[-3:]))
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

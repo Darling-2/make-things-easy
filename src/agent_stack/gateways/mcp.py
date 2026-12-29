@@ -118,9 +118,12 @@ from agent_stack.ports import process as _process
 from agent_stack.runtime.paths import stack_root as _paths_stack_root
 
 __all__ = [
-    "PROTOCOL_VERSION", "McpError", "McpTimeoutError", "McpClient",
-    "McpHttpClient", "load_mcp_servers", "discover_tools", "call_tool",
-    "ALLOW_UNSANDBOXED_ENV",
+    "PROTOCOL_VERSION", "STATELESS_PROTOCOL_VERSION",
+    "PROTOCOL_MODE_AUTO", "PROTOCOL_MODE_LEGACY",
+    "PROTOCOL_MODE_STATELESS", "MCP_PROTOCOL_ENV",
+    "MCP_PROTOCOL_VERSION_ENV", "McpError", "McpTimeoutError",
+    "McpClient", "McpHttpClient", "load_mcp_servers", "discover_tools",
+    "call_tool", "ALLOW_UNSANDBOXED_ENV",
 ]
 
 #: 运维显式 opt-in 降级开关：无 bwrap 裸跑 / netns 不可用时
@@ -128,6 +131,23 @@ __all__ = [
 ALLOW_UNSANDBOXED_ENV = "AGENT_STACK_ALLOW_UNSANDBOXED_MCP"
 
 PROTOCOL_VERSION = "2024-11-05"
+#: 2026-07-28 stateless streamable HTTP：每请求协议头与 _meta 协商。
+STATELESS_PROTOCOL_VERSION = "2026-07-28"
+PROTOCOL_MODE_AUTO = "auto"
+PROTOCOL_MODE_LEGACY = "legacy"
+PROTOCOL_MODE_STATELESS = "stateless"
+MCP_PROTOCOL_ENV = "AGENT_STACK_MCP_PROTOCOL"
+MCP_PROTOCOL_VERSION_ENV = "AGENT_STACK_MCP_PROTOCOL_VERSION"
+_PROTOCOL_ALIASES = {
+    "auto": PROTOCOL_MODE_AUTO,
+    "legacy": PROTOCOL_MODE_LEGACY,
+    "v0.2": PROTOCOL_MODE_LEGACY,
+    "2024-11-05": PROTOCOL_MODE_LEGACY,
+    "stateless": PROTOCOL_MODE_STATELESS,
+    "new": PROTOCOL_MODE_STATELESS,
+    "v1": PROTOCOL_MODE_STATELESS,
+    "2026-07-28": PROTOCOL_MODE_STATELESS,
+}
 CLIENT_INFO = {"name": "agent-stack", "version": _SYSTEM_VERSION}
 DEFAULT_TIMEOUT_S = 30.0
 _CLOSE_GRACE_S = 2.0
@@ -232,6 +252,38 @@ class McpTimeoutError(McpError):
         super().__init__(message, server=server, kind="timeout")
 
 
+def _normalize_protocol(name: str, raw: dict) -> tuple[str, str]:
+    """解析 MCP 协议模式。
+
+    auto：先按旧 2024-11-05 initialize/session 握手，服务端在
+    initializeResult.protocolVersion 协商到新版本后切换；
+    stateless：直接走 2026-07-28 每请求头/_meta，不依赖 session；
+    legacy：强制旧握手。
+    """
+    value = None
+    for key in ("protocol", "mcp_protocol", "protocol_mode",
+                "protocolVersion", "protocol_version",
+                "mcpProtocolVersion"):
+        if key in raw and raw[key] not in (None, ""):
+            value = raw[key]
+            break
+    if value is None:
+        value = os.environ.get(MCP_PROTOCOL_ENV) \
+            or os.environ.get(MCP_PROTOCOL_VERSION_ENV)
+    if value is None:
+        return PROTOCOL_MODE_AUTO, PROTOCOL_VERSION
+    key = str(value).strip().lower()
+    mode = _PROTOCOL_ALIASES.get(key)
+    if mode is None:
+        raise McpError(
+            f"mcp_servers.{name}.protocol 不支持：{value!r}；"
+            "可选 auto/legacy/stateless 或 2024-11-05/2026-07-28",
+            server=name, kind="config")
+    version = (STATELESS_PROTOCOL_VERSION if mode == PROTOCOL_MODE_STATELESS
+               else PROTOCOL_VERSION)
+    return mode, version
+
+
 def _normalize(name: str, raw) -> dict:
     """一条 server 声明 → 归一化 dict。非法即 McpError(config)，
     fail-closed：不猜传输形态、不静默丢参数。
@@ -281,12 +333,15 @@ def _normalize(name: str, raw) -> dict:
         raise McpError(
             f"mcp_servers.{name}.allowed_tools 必须是非空字符串数组",
             server=name, kind="config")
+    protocol_mode, protocol_version = _normalize_protocol(name, raw)
     base = {"name": name, "command": "", "args": [], "env": {},
             "cwd": "", "url": "", "headers": {},
             "timeout_s": timeout_s,
             "allowed_tools": [t.strip() for t in allowed_tools],
             "sandbox_paths": [], "read_only_paths": [],
-            "allow_network": False}
+            "allow_network": False,
+            "protocol_mode": protocol_mode,
+            "protocol_version": protocol_version}
     if has_url:
         return {**base, "transport": "http",
                 **_normalize_http(name, raw, url.strip())}
@@ -566,10 +621,40 @@ class McpClient:
         self.notifications: list[dict] = []
         self.server_info: dict = {}
         self.server_capabilities: dict = {}
-        # 请求的版本是 PROTOCOL_VERSION；这里记协商结果（对端返回
+        # 请求的版本是配置/初始版本；这里记协商结果（对端返回
         # 什么用什么），两者不同不失败，调用方可据此判断方言。
-        self.protocol_version: str = ""
+        self.protocol_mode = self._cfg.get(
+            "protocol_mode", PROTOCOL_MODE_AUTO)
+        self.protocol_version = self._cfg.get(
+            "protocol_version") or PROTOCOL_VERSION
         self.negotiated_protocol_version: str = ""
+        self._meta_enabled = (
+            self.protocol_mode == PROTOCOL_MODE_STATELESS
+            or self.protocol_version == STATELESS_PROTOCOL_VERSION)
+
+    def _request_meta(self, method: str, params: dict | None) -> dict:
+        """2026-07-28：每个请求自描述的 _meta。
+
+        旧 initialize 握手和显式 legacy 模式不注入，避免改变已兼容
+        服务端的请求形状；auto 模式在握手协商到新版后才开启。
+        """
+        if not self._meta_enabled:
+            return params or {}
+        merged = dict(params or {})
+        meta = dict(merged.get("_meta") if isinstance(
+            merged.get("_meta"), dict) else {})
+        version = self.protocol_version or STATELESS_PROTOCOL_VERSION
+        # 规范键是命名空间键；同时保留无命名空间别名，方便旧测试/
+        # 简化网关读取。
+        meta.setdefault("io.modelcontextprotocol/protocolVersion", version)
+        meta.setdefault("protocolVersion", version)
+        meta.setdefault("io.modelcontextprotocol/clientCapabilities", {})
+        meta.setdefault("clientCapabilities", {})
+        meta.setdefault("io.modelcontextprotocol/clientInfo",
+                        dict(CLIENT_INFO))
+        meta.setdefault("clientInfo", dict(CLIENT_INFO))
+        merged["_meta"] = meta
+        return merged
 
     # ── 生命周期 ──────────────────────────────────────────────
     def start(self) -> "McpClient":
@@ -711,8 +796,9 @@ class McpClient:
                            server=self.name, kind="transport")
         self._next_id += 1
         req_id = self._next_id
+        request_params = self._request_meta(method, params)
         self._send({"jsonrpc": "2.0", "id": req_id, "method": method,
-                    "params": params or {}})
+                    "params": request_params})
         limit = self.timeout if timeout is None else float(timeout)
         deadline = time.monotonic() + limit
         while True:
@@ -796,7 +882,7 @@ class McpClient:
     # ── MCP 方法 ──────────────────────────────────────────────
     def _initialize(self) -> None:
         result = self._request("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": self.protocol_version or PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": dict(CLIENT_INFO),
         })
@@ -813,6 +899,11 @@ class McpClient:
                 server=self.name, kind="protocol")
         self.negotiated_protocol_version = negotiated.strip()
         self.protocol_version = self.negotiated_protocol_version
+        if self.protocol_version == STATELESS_PROTOCOL_VERSION:
+            # auto 握手成功协商到无状态新版：后续请求改为每请求自描述，
+            # 但已经发出的 initialize/initialized 不撤回。
+            self.protocol_mode = PROTOCOL_MODE_STATELESS
+            self._meta_enabled = True
         info = result.get("serverInfo")
         self.server_info = info if isinstance(info, dict) else {}
         caps = result.get("capabilities")
@@ -891,6 +982,13 @@ class McpHttpClient(McpClient):
         if self._started:
             return self
         self._started = True
+        if self.protocol_mode == PROTOCOL_MODE_STATELESS:
+            # 2026-07-28 无会话核心：不发 initialize/initialized，
+            # 不依赖 Mcp-Session-Id；每个请求自行带版本/_meta。
+            self.protocol_version = (
+                self.protocol_version or STATELESS_PROTOCOL_VERSION)
+            self._meta_enabled = True
+            return self
         try:
             self._initialize()
         except BaseException:
@@ -913,28 +1011,57 @@ class McpHttpClient(McpClient):
             pass
 
     # ── HTTP 传输核心 ─────────────────────────────────────────
-    def _request_headers(self, session_id: str | None = None) -> dict:
+    def _request_headers(self, session_id: str | None = None,
+                         rpc_method: str = "",
+                         rpc_name: str = "") -> dict:
         headers = {k: _expand_refs(v, server=self.name)
                    for k, v in self._cfg["headers"].items()}
         headers["Accept"] = "application/json, text/event-stream"
         sid = self._session_id if session_id is None else session_id
-        if sid:
+        # 2026-07-28 已移除协议级会话；无状态模式不再回带 session。
+        if sid and not self._meta_enabled:
             headers["Mcp-Session-Id"] = sid
-        if self.negotiated_protocol_version:
-            headers["MCP-Protocol-Version"] = (
-                self.negotiated_protocol_version)
+        protocol_version = (
+            self.protocol_version
+            or self.negotiated_protocol_version
+            or PROTOCOL_VERSION)
+        if protocol_version:
+            headers["MCP-Protocol-Version"] = protocol_version
+        if rpc_method:
+            headers["Mcp-Method"] = rpc_method
+        if rpc_name:
+            headers["Mcp-Name"] = rpc_name
         return headers
+
+    @staticmethod
+    def _rpc_target_name(payload: dict | None) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        params = payload.get("params")
+        if not isinstance(params, dict):
+            return ""
+        method = str(payload.get("method") or "")
+        if method in ("tools/call", "prompts/get"):
+            return str(params.get("name") or "")
+        if method == "resources/read":
+            return str(params.get("uri") or "")
+        return ""
 
     def _raw_request(self, method: str, payload: dict | None, *,
                      timeout: float,
-                     session_id: str | None = None):
+                     session_id: str | None = None,
+                     rpc_method: str = "",
+                     rpc_name: str = ""):
         """一次 HTTP 往返 → (status, 响应头小写 dict, body bytes)。
 
         非 2xx 不在这里抛：JSON-RPC error 可能搭在 4xx 上，
         由调用方先解析 body 再定性。连接/超时在此结构化。
         """
         data = None
-        headers = self._request_headers(session_id)
+        headers = self._request_headers(
+            session_id,
+            rpc_method=rpc_method or str((payload or {}).get("method") or ""),
+            rpc_name=rpc_name or self._rpc_target_name(payload))
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode(
                 "utf-8")
@@ -1067,10 +1194,11 @@ class McpHttpClient(McpClient):
         with self._http_lock:
             self._next_id += 1
             req_id = self._next_id
+            request_params = self._request_meta(method, params)
             try:
                 messages = self._post(
                     {"jsonrpc": "2.0", "id": req_id, "method": method,
-                     "params": params or {}}, timeout=limit)
+                     "params": request_params}, timeout=limit)
             except McpTimeoutError:
                 raise McpTimeoutError(
                     f"{method} 超时（{limit:g}s 内无响应）",

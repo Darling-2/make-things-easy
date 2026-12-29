@@ -349,19 +349,8 @@ def list_hits(root: Path | str, topic: str, key: str = "", *,
 BATCH_LIMIT_DEFAULT = 200
 
 
-def plan_batch(root: Path | str, topic: str, *, reason: str,
-               verdict, actor: str, kinds=None, key: str = "",
-               match: str = "exact",
-               include_adjudicated: bool = False,
-               limit: int = BATCH_LIMIT_DEFAULT) -> dict:
-    """批量裁决 dry-run 预览：零落账。
-
-    按理由标签匹配命中 kind（exact 精确 / contains 子串），
-    逐目标报现裁决与动作：mark（将落账）/ skip_same（已是
-    同裁决）/ skip_adjudicated（已裁决为别的值、未显式
-    include_adjudicated 不静默改判）。匹配超 limit 明说
-    truncated，adjudicate_batch 将整批拒绝（防误伤大批）。
-    """
+def _plan_validate(verdict, actor: str, reason: str, match: str,
+                   kinds, limit: int) -> tuple[str, str, str]:
     word = normalize_verdict(verdict)
     if word is None:
         raise ValueError(f"裁决词非法: {verdict!r}")
@@ -378,6 +367,56 @@ def plan_batch(root: Path | str, topic: str, *, reason: str,
                 raise ValueError(f"kind 非法: {kind!r}（可选 {KINDS}）")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError(f"limit 非法: {limit!r}（须 ≥1 整数）")
+    return word, selector, redact(str(actor).strip())[:_ACTOR_LIMIT]
+
+
+def _plan_target(skey: str, index: int, entry: dict, word: str,
+                 latest: dict, kinds, selector: str, match: str,
+                 include_adjudicated: bool) -> dict | None:
+    reasons = reasons_of(entry)
+    matched = [k for k, labels in reasons.items()
+               if (kinds is None or k in kinds)
+               and any(label == selector if match == "exact"
+                       else selector in label
+                       for label in labels)]
+    if not matched:
+        return None
+    fp = entry_fingerprint(entry)
+    current = {k: w for k, (w, _r)
+               in latest.get((skey, index, fp), {}).items()
+               if k in matched}
+    mark_kinds = [k for k in matched
+                  if k not in current
+                  or (include_adjudicated
+                      and current[k] != word)]
+    if mark_kinds:
+        action = "mark"
+    elif all(current.get(k) == word for k in matched):
+        action = "skip_same"
+    else:
+        action = "skip_adjudicated"
+    return {
+        "key": skey, "index": index, "fingerprint": fp,
+        "matched_kinds": matched, "mark_kinds": mark_kinds,
+        "reasons": {k: reasons[k] for k in matched},
+        "current_verdicts": current, "action": action}
+
+
+def plan_batch(root: Path | str, topic: str, *, reason: str,
+               verdict, actor: str, kinds=None, key: str = "",
+               match: str = "exact",
+               include_adjudicated: bool = False,
+               limit: int = BATCH_LIMIT_DEFAULT) -> dict:
+    """批量裁决 dry-run 预览：零落账。
+
+    按理由标签匹配命中 kind（exact 精确 / contains 子串），
+    逐目标报现裁决与动作：mark（将落账）/ skip_same（已是
+    同裁决）/ skip_adjudicated（已裁决为别的值、未显式
+    include_adjudicated 不静默改判）。匹配超 limit 明说
+    truncated，adjudicate_batch 将整批拒绝（防误伤大批）。
+    """
+    word, selector, actor_clean = _plan_validate(
+        verdict, actor, reason, match, kinds, limit)
     rows, bad = read_adjudications(root, topic)
     latest = latest_verdicts(rows)
     slots = [slot_key(key)] if key else [
@@ -385,38 +424,16 @@ def plan_batch(root: Path | str, topic: str, *, reason: str,
     targets: list[dict] = []
     for skey in slots:
         for index, entry in enumerate(_all_entries(root, topic, skey)):
-            reasons = reasons_of(entry)
-            matched = [k for k, labels in reasons.items()
-                       if (kinds is None or k in kinds)
-                       and any(label == selector if match == "exact"
-                               else selector in label
-                               for label in labels)]
-            if not matched:
-                continue
-            fp = entry_fingerprint(entry)
-            current = {k: w for k, (w, _r)
-                       in latest.get((skey, index, fp), {}).items()
-                       if k in matched}
-            mark_kinds = [k for k in matched
-                          if k not in current
-                          or (include_adjudicated
-                              and current[k] != word)]
-            if mark_kinds:
-                action = "mark"
-            elif all(current.get(k) == word for k in matched):
-                action = "skip_same"
-            else:
-                action = "skip_adjudicated"
-            targets.append({
-                "key": skey, "index": index, "fingerprint": fp,
-                "matched_kinds": matched, "mark_kinds": mark_kinds,
-                "reasons": {k: reasons[k] for k in matched},
-                "current_verdicts": current, "action": action})
+            target = _plan_target(
+                skey, index, entry, word, latest, kinds, selector, match,
+                include_adjudicated)
+            if target is not None:
+                targets.append(target)
     mark_count = sum(1 for t in targets if t["action"] == "mark")
     return {
         "topic": str(topic), "reason_selector": selector,
         "match": match, "verdict": word,
-        "actor": redact(str(actor).strip())[:_ACTOR_LIMIT],
+        "actor": actor_clean,
         "include_adjudicated": bool(include_adjudicated),
         "limit": limit, "matched_targets": len(targets),
         "mark_targets": mark_count,
@@ -428,7 +445,6 @@ def plan_batch(root: Path | str, topic: str, *, reason: str,
         "ledger_bad_rows": bad, "targets": targets,
         "note": "dry-run 预览零落账；已裁决默认跳过不静默改判",
     }
-
 
 def adjudicate_batch(root: Path | str, topic: str, *,
                      reason: str, verdict, actor: str, kinds=None,

@@ -166,6 +166,44 @@ def scope_of(provider: str) -> str:
         return "model"
 
 
+def _reset_wait_seconds(daily_reset: str, now: datetime) -> int:
+    """按重置口径算到下一个重置点的秒数。
+
+    local 用朴素本地时间（且 nxt 与差值各取一次当前时间，与原内联实现逐字
+    一致）；utc 用调用方传入的 timezone-aware ``now``；rolling24 保守给 24h。
+    """
+    if daily_reset == "rolling24":
+        return 86400
+    if daily_reset == "local":
+        nxt = (datetime.now() + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        return max(0, int((nxt - datetime.now()).total_seconds()))
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0,
+                                            microsecond=0)
+    return max(0, int((nxt - now).total_seconds()))
+
+
+def _rpd_provider_entry(plan: dict, model: str,
+                        provider: str) -> tuple[dict | None, str]:
+    """在 providers 中按 模型级覆盖 → provider 键 的顺序找 RPD 条目。
+
+    返回 ``(条目, daily_reset)``；找不到时条目为 None（reset 给默认 utc，
+    调用方在条目为空时不会使用它）。模型覆盖命中但本身无 rpd 时仍原样返回，
+    由调用方判定。
+    """
+    provs = plan.get("providers") or {}
+    mname = str(model or "")
+    for key, e in provs.items():
+        if not isinstance(e, dict):
+            continue
+        m_ov = (e.get("models") or {})
+        if mname and mname in m_ov and isinstance(m_ov[mname], dict):
+            return m_ov[mname], str(e.get("daily_reset") or "utc")
+        if key == str(provider or "") and e.get("rpd") is not None:
+            return e, str(e.get("daily_reset") or "utc")
+    return None, "utc"
+
+
 def rpd_cooldown_seconds(model: str, provider: str = "") -> int:
     """这个模型/供应商当日额度见底后，该冷却到重置点还有几秒。
 
@@ -181,7 +219,6 @@ def rpd_cooldown_seconds(model: str, provider: str = "") -> int:
         return 0
     ml = model_limit(model, provider)
     if ml.get("rpd") is not None:
-        ent = ml
         _reset = str(ml.get("daily_reset") or "utc")
         try:
             _cap = int(ml.get("rpd") or 0)
@@ -191,42 +228,12 @@ def rpd_cooldown_seconds(model: str, provider: str = "") -> int:
             return 0
         # 与下方同一套重置口径
         now = datetime.now(timezone.utc)
-        if _reset == "rolling24":
-            return 86400
-        if _reset == "local":
-            nxt = (datetime.now() + timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0)
-            return max(0, int((nxt - datetime.now()).total_seconds()))
-        nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0,
-                                                microsecond=0)
-        return max(0, int((nxt - now).total_seconds()))
-    provs = plan.get("providers") or {}
-    ent = None
-    mname = str(model or "")
-    for key, e in provs.items():
-        if not isinstance(e, dict):
-            continue
-        m_ov = (e.get("models") or {})
-        if mname and mname in m_ov and isinstance(m_ov[mname], dict):
-            ent = m_ov[mname]
-            _reset = e.get("daily_reset") or "utc"
-            break
-        if key == str(provider or "") and e.get("rpd") is not None:
-            ent = e
-            _reset = e.get("daily_reset") or "utc"
-            break
+        return _reset_wait_seconds(_reset, now)
+    ent, _reset = _rpd_provider_entry(plan, model, provider)
     if ent is None or ent.get("rpd") is None:
         return 0
     now = datetime.now(timezone.utc)
-    if _reset == "rolling24":
-        return 86400
-    if _reset == "local":
-        nxt = (datetime.now() + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0)
-        return max(0, int((nxt - datetime.now()).total_seconds()))
-    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0,
-                                            microsecond=0)
-    return max(0, int((nxt - now).total_seconds()))
+    return _reset_wait_seconds(_reset, now)
 
 
 def _plan_path() -> object:
@@ -639,6 +646,67 @@ def _pressure_observation(scopes: set[tuple[str, bool, str, str]],
     return failures, model_failures, stats
 
 
+def _pressure_route(route: dict):
+    """单条路由归一成 pressure spec。
+
+    返回 ``(spec, scope, has_key)``：非 dict 路由返回 None；``scope`` 仅在
+    该路由声明了真实限额时非空（用于聚合观测窗口）。无记账键时 reset 固定
+    "utc"、model_scope 固定 False，与原内联分支一致。
+    """
+    if not isinstance(route, dict):
+        return None
+    model = str(route.get("model") or "")
+    label = str(route.get("provider") or route.get("prov") or "")
+    available_now = route.get("available_now") is not False
+    plan, key = plan_for(model, label)
+    if not key:
+        return ({}, "", False, "", "utc", available_now), None, False
+    model_scope = bool(plan.get("_model_scope"))
+    reset = _reset(plan)
+    scoped_model = model if model_scope else ""
+    spec = (plan, key, model_scope, scoped_model, reset, available_now)
+    scope = ((key, model_scope, scoped_model, reset)
+             if _has_caps(plan) else None)
+    return spec, scope, True
+
+
+def _pressure_spec(spec: tuple, failures: dict, model_failures: dict,
+                    stats: dict) -> tuple[bool, float, list[str]]:
+    """判定一条路由当前是否饱和。
+
+    返回 ``(blocked, strain, reasons)``；reasons 按原追加顺序（unavailable /
+    命中的限额 / strain），由调用方统一 extend，保证每条路由的原因连续且顺序
+    不变。
+    """
+    plan, key, model_scope, model, reset, available_now = spec
+    observed = (model_failures.get((key, model), [0, 0]) if model_scope
+                else failures.get(key, [0, 0]))
+    n429, nbusy = observed
+    strain = min(1.0, n429 * STRAIN_429_W + nbusy * STRAIN_BUSY_W)
+    reasons: list[str] = []
+    exhausted = not available_now
+    if exhausted:
+        reasons.append(f"{key or 'unknown'}:unavailable")
+    elif _has_caps(plan):
+        s = stats[(key, model_scope, model, reset)]
+        for cap_name, field, known_field in (("rpm", "r60", "known60"),
+                                             ("rpd", "r_day", "known_day"),
+                                             ("tpm", "t60", "known60"),
+                                             ("tpd", "t_day", "known_day")):
+            cap = _num(plan.get(cap_name))
+            used = s[field]
+            if cap_name in ("tpm", "tpd") and not s[known_field]:
+                used = None
+            if cap is not None and used is not None and used >= cap:
+                exhausted = True
+                reasons.append(f"{key}:{cap_name}={used}/{cap}")
+                break
+    blocked = exhausted or strain >= 1.0
+    if strain >= 1.0:
+        reasons.append(f"{key}:strain={strain:.2f}")
+    return blocked, strain, reasons
+
+
 def api_pressure(routes: list[dict]) -> dict:
     """Summarize observed API saturation across eligible routes in one ledger read."""
     if not routes:
@@ -649,22 +717,15 @@ def api_pressure(routes: list[dict]) -> dict:
     scopes: set[tuple[str, bool, str, str]] = set()
     known = 0
     for route in routes:
-        if not isinstance(route, dict):
+        built = _pressure_route(route)
+        if built is None:
             continue
-        model = str(route.get("model") or "")
-        label = str(route.get("provider") or route.get("prov") or "")
-        available_now = route.get("available_now") is not False
-        plan, key = plan_for(model, label)
-        if not key:
-            specs.append(({}, "", False, "", "utc", available_now))
-            continue
-        known += 1
-        model_scope = bool(plan.get("_model_scope"))
-        reset = _reset(plan)
-        scoped_model = model if model_scope else ""
-        specs.append((plan, key, model_scope, scoped_model, reset, available_now))
-        if _has_caps(plan):
-            scopes.add((key, model_scope, scoped_model, reset))
+        spec, scope, has_key = built
+        specs.append(spec)
+        if has_key:
+            known += 1
+        if scope is not None:
+            scopes.add(scope)
     total = len(specs)
     if total == 0:
         return {"state": "unknown", "score": 0.0, "blocked": 0, "total": 0,
@@ -676,33 +737,13 @@ def api_pressure(routes: list[dict]) -> dict:
     blocked = 0
     max_strain = 0.0
     reasons: list[str] = []
-    for plan, key, model_scope, model, reset, available_now in specs:
-        observed = (model_failures.get((key, model), [0, 0]) if model_scope
-                    else failures.get(key, [0, 0]))
-        n429, nbusy = observed
-        strain = min(1.0, n429 * STRAIN_429_W + nbusy * STRAIN_BUSY_W)
+    for spec in specs:
+        is_blocked, strain, new_reasons = _pressure_spec(
+            spec, failures, model_failures, stats)
         max_strain = max(max_strain, strain)
-        exhausted = not available_now
-        if exhausted:
-            reasons.append(f"{key or 'unknown'}:unavailable")
-        elif _has_caps(plan):
-            s = stats[(key, model_scope, model, reset)]
-            for cap_name, field, known_field in (("rpm", "r60", "known60"),
-                                                 ("rpd", "r_day", "known_day"),
-                                                 ("tpm", "t60", "known60"),
-                                                 ("tpd", "t_day", "known_day")):
-                cap = _num(plan.get(cap_name))
-                used = s[field]
-                if cap_name in ("tpm", "tpd") and not s[known_field]:
-                    used = None
-                if cap is not None and used is not None and used >= cap:
-                    exhausted = True
-                    reasons.append(f"{key}:{cap_name}={used}/{cap}")
-                    break
-        if exhausted or strain >= 1.0:
+        if is_blocked:
             blocked += 1
-            if strain >= 1.0:
-                reasons.append(f"{key}:strain={strain:.2f}")
+        reasons.extend(new_reasons)
     if known == 0 and blocked == 0:
         return {"state": "unknown", "score": max_strain, "blocked": 0,
                 "total": total, "reason": "路由没有可观测的限额/账本键"}
@@ -790,6 +831,62 @@ def _spacing_wait(model: str, mw: float) -> None:
         return
 
 
+def _reserve_read_ledger() -> list[dict]:
+    """轮转账本 + 当前账本的拼接（只读）。"""
+    return (usage.STORE.read_lines(usage.ROTATED)
+            + usage.STORE.read_lines(usage.LEDGER))
+
+
+def _reserve_is_duplicate(stored: list[dict], ledger: list[dict],
+                          attempt_id: str) -> bool:
+    return any(r.get("attempt_id") == attempt_id for r in stored + ledger)
+
+
+def _reserve_pending(retained: list[dict], key: str, scope: bool,
+                     model: str) -> list[dict]:
+    """仍活跃且属于本 (key, model scope) 的预留租约（用于 token 类额度）。"""
+    return [r for r in retained if r.get("active")
+            and _matches(r, key, scope, model)]
+
+
+def _reserve_usage_violations(plan: dict, key: str, scope: bool, model: str,
+                              s: dict, now: float,
+                              retained: list[dict]) -> list[dict]:
+    """在窗口违规之外，补计本次请求将占用的 rpm/rpd 与活跃租约的 tpm/tpd。
+
+    rpm/rpd 已在窗口违规里出现同一 limit 时不重复追加（wait 仍按原逻辑取
+    当日重置秒数，rpm 最终用 60.0）；tpm/tpd 仅在声明了 cap 且 cap==0 或
+    存在活跃租约时追加。
+    """
+    violations = _violations(plan, s, now)
+    for limit, field in (("rpm", "r60"), ("rpd", "r_day")):
+        cap = _num(plan.get(limit))
+        if cap is not None and (s.get(field) or 0) + 1 > cap:
+            if not any(v["limit"] == limit for v in violations):
+                _, wait = _day_cut(_reset(plan), now)
+                violations.append({"limit": limit, "cap": cap,
+                                   "used": s.get(field) or 0,
+                                   "wait_s": 60.0 if limit == "rpm" else wait})
+    pending = _reserve_pending(retained, key, scope, model)
+    for limit in ("tpm", "tpd"):
+        cap = _num(plan.get(limit))
+        if cap is not None and (cap == 0 or pending):
+            violations.append({"limit": limit, "cap": cap, "used": None,
+                               "wait_s": min(float(r["expires_at"]) - now
+                                             for r in pending) if pending else 60.0})
+    return violations
+
+
+def _new_reservation_row(model: str, provider: str, key: str,
+                         attempt_id: str, now: float, timeout: float) -> dict:
+    return {"attempt_id": attempt_id, "model": model,
+            "prov": key or provider or "gateway", "ts": now,
+            "active": True, "token_usage_known": False,
+            "expires_at": now + max(1.0, min(float(timeout),
+                                           MAX_REQUEST_TIMEOUT_S))
+            + RESERVATION_GRACE_S}
+
+
 def _reserve(model: str, provider: str, attempt_id: str, timeout: float,
              enforce: bool) -> list[dict]:
     # 跨进程互斥由 `usage.STORE.update_lines` → `ports.filelock` 承担
@@ -805,37 +902,18 @@ def _reserve(model: str, provider: str, attempt_id: str, timeout: float,
     def transact(stored):
         nonlocal violations, acquired
         now = time.time()
-        ledger = (usage.STORE.read_lines(usage.ROTATED)
-                  + usage.STORE.read_lines(usage.LEDGER))
+        ledger = _reserve_read_ledger()
         retained = _retained(stored, ledger, now)
-        if any(r.get("attempt_id") == attempt_id for r in stored + ledger):
+        if _reserve_is_duplicate(stored, ledger, attempt_id):
             raise ValueError("duplicate attempt_id")
         s = snapshot(key, scope, model, _reset(plan), now=now, rows=ledger + retained)
         if enforce and plan and key:
-            violations = _violations(plan, s, now)
-            for limit, field in (("rpm", "r60"), ("rpd", "r_day")):
-                cap = _num(plan.get(limit))
-                if cap is not None and (s.get(field) or 0) + 1 > cap:
-                    if not any(v["limit"] == limit for v in violations):
-                        _, wait = _day_cut(_reset(plan), now)
-                        violations.append({"limit": limit, "cap": cap,
-                                           "used": s.get(field) or 0,
-                                           "wait_s": 60.0 if limit == "rpm" else wait})
-            pending = [r for r in retained if r.get("active")
-                       and _matches(r, key, scope, model)]
-            for limit in ("tpm", "tpd"):
-                cap = _num(plan.get(limit))
-                if cap is not None and (cap == 0 or pending):
-                    violations.append({"limit": limit, "cap": cap, "used": None,
-                                       "wait_s": min(float(r["expires_at"]) - now
-                                                     for r in pending) if pending else 60.0})
+            violations = _reserve_usage_violations(
+                plan, key, scope, model, s, now, retained)
         if violations:
             return retained
-        retained.append({"attempt_id": attempt_id, "model": model,
-                         "prov": key or provider or "gateway", "ts": now,
-                         "active": True, "token_usage_known": False,
-                         "expires_at": now + max(1.0, min(float(timeout),
-                                        MAX_REQUEST_TIMEOUT_S)) + RESERVATION_GRACE_S})
+        retained.append(_new_reservation_row(
+            model, provider, key, attempt_id, now, timeout))
         acquired = True
         return retained
 

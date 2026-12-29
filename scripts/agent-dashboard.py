@@ -574,7 +574,7 @@ def active_sessions() -> dict:
     return out
 
 
-def flow_snapshot() -> dict:
+def _flow_normalize_messages() -> list[dict]:
     # 广播目录在队列里叫 _broadcast，直接当节点名会冒出一个"_broadcast"，
     # 既不是 agent 也不好读。统一映射成 broadcast 节点。
     msgs = []
@@ -585,9 +585,10 @@ def flow_snapshot() -> dict:
         if str(m.get("from", "")).startswith("_"):
             m["from"] = "broadcast"
         msgs.append(m)
-    summ = {a["name"]: a for a in agent_summary() if not a["name"].startswith("_")}
-    sess = active_sessions()
+    return msgs
 
+
+def _flow_names(summ: dict, sess: dict, msgs: list[dict]) -> set[str]:
     # 节点集合 = 队列里的 agent ∪ 消息里出现过的收发双方 ∪ 活跃会话的 profile
     # ∪ 固定入口。**消息里的发送方必须收进来**：daily-review 这类只在发、
     # 没有收件箱目录的角色，否则会变成一条"来源不明"的边。
@@ -602,6 +603,38 @@ def flow_snapshot() -> dict:
         if sh(["systemctl", "--user", "is-active", _u]).strip() == "active":
             names.add(EN.persona_for(_u))
     names.discard("")
+    return names
+
+
+def _flow_edge_hot(ts: object, now: float) -> bool:
+    try:
+        age = now - datetime.strptime(str(ts)[:19],
+                                      "%Y-%m-%d %H:%M:%S").timestamp()
+        return age < 120
+    except Exception:  # noqa: BLE001  # noqa: swallow（时间戳格式坏就当不热；只是展示用的高亮，不值得中断整页）
+        return False
+
+
+def _flow_edges(msgs: list[dict], now: float) -> list[dict]:
+    edges: dict = {}
+    for m in msgs:
+        k = (m["from"], m["to"])
+        e = edges.setdefault(k, {"from": m["from"], "to": m["to"], "count": 0,
+                                 "last": "", "last_ts": "", "hot": False})
+        e["count"] += 1
+        if not e["last"]:                      # msgs 已按时间倒序
+            e["last"] = (m.get("content") or "")[:200]
+            e["last_ts"] = m.get("ts") or ""
+        if not e["hot"]:
+            e["hot"] = _flow_edge_hot(m.get("ts"), now)
+    return sorted(edges.values(), key=lambda x: -x["count"])
+
+
+def flow_snapshot() -> dict:
+    msgs = _flow_normalize_messages()
+    summ = {a["name"]: a for a in agent_summary() if not a["name"].startswith("_")}
+    sess = active_sessions()
+    names = _flow_names(summ, sess, msgs)
 
     agents = []
     for n in sorted(names):
@@ -624,31 +657,13 @@ def flow_snapshot() -> dict:
         })
 
     now = time.time()
-    edges: dict = {}
-    for m in msgs:
-        k = (m["from"], m["to"])
-        e = edges.setdefault(k, {"from": m["from"], "to": m["to"], "count": 0,
-                                 "last": "", "last_ts": "", "hot": False})
-        e["count"] += 1
-        if not e["last"]:                      # msgs 已按时间倒序
-            e["last"] = (m.get("content") or "")[:200]
-            e["last_ts"] = m.get("ts") or ""
-        if not e["hot"]:
-            try:
-                age = now - datetime.strptime(str(m.get("ts"))[:19],
-                                              "%Y-%m-%d %H:%M:%S").timestamp()
-                e["hot"] = age < 120
-            except Exception:  # noqa: BLE001  # noqa: swallow（时间戳格式坏就当不热；只是展示用的高亮，不值得中断整页）
-                pass
-
     return {
         "now": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "agents": agents,
-        "edges": sorted(edges.values(), key=lambda x: -x["count"]),
+        "edges": _flow_edges(msgs, now),
         "messages": msgs[:120],
         "demo": False,
     }
-
 
 def snapshot() -> dict:
     return {
@@ -1380,32 +1395,36 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._server_error(exc)
 
-    def _post(self) -> None:
+    def _post_prechecks(self) -> bool:
         if not self._host_ok():
             self._send(403, b"forbidden: Host must be localhost or an IP literal",
                        "text/plain")
-            return
+            return True
         if not self._network_ok():
             self._send(403, b"forbidden: LAN only", "text/plain")
-            return
-        if self.path.split("?")[0] == "/api/console/login":
+            return True
+        route = self.path.split("?")[0]
+        if route == "/api/console/login":
             self._handle_login()
-            return
-        if self.path.split("?")[0] == "/api/console/logout":
+            return True
+        if route == "/api/console/logout":
             _drop_session(self._cookie("dash_session"))
             self._send(200, b'{"ok": true}', "application/json",
                        [("Set-Cookie", "dash_session=; Path=/; HttpOnly; "
                          "SameSite=Strict; Max-Age=0")])
-            return
+            return True
         if not self._client_ok():
             self._send(403, b"forbidden: LAN only + token required", "text/plain")
-            return
+            return True
         if not _any_token_configured():
             self._send(403, b"forbidden: writing requires a dashboard token", "text/plain")
-            return
+            return True
         if not self._role_at_least("operate"):
             self._send(403, b"forbidden: read role cannot write", "text/plain")
-            return
+            return True
+        return False
+
+    def _post_read_payload(self) -> dict | None:
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -1414,56 +1433,43 @@ class Handler(BaseHTTPRequestHandler):
             # 已通过令牌校验的浏览器跨域 POST：请求体通常已经发出。先排空
             # 再回 403，否则 Windows 可能因未读数据 RST，客户端只看到断连。
             self._reject_body(403, b"forbidden: cross-origin write", n)
-            return
+            return None
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
         if ctype != "application/json":
             self._reject_body(415, b"expected application/json", n)
-            return
+            return None
         if n <= 0:
             self._send(400, b"bad content length", "text/plain")
-            return
+            return None
         if n > MAX_BODY_BYTES:
             self._reject_body_too_large(n)
-            return
+            return None
         try:
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
         except Exception:  # noqa: BLE001  # noqa: swallow（半截 JSON 就当坏请求）
             self._send(400, b"malformed json", "text/plain")
-            return
+            return None
         if not isinstance(payload, dict):
             self._send(400, b"expected json object", "text/plain")
+            return None
+        return payload
+
+    def _post_console_action(self, payload: dict) -> None:
+        if str(payload.get("action") or "") in APPROVE_ACTIONS \
+                and not self._role_at_least("approve"):
+            self._send(403, b"forbidden: approve role required",
+                       "text/plain")
             return
-        # 控制台的写入口和限额面板共用同一套门与限速。
-        if _take_rate_limit(_ACTION_HITS, self.client_address[0], 30):
-            self._send(429, json.dumps(
-                {"ok": False, "why": "操作过于频繁，5 分钟后重试"},
-                ensure_ascii=False).encode("utf-8"),
-                "application/json; charset=utf-8", [("Retry-After", "300")])
-            return
-        if self.path.split("?")[0] == "/api/console/cockpit_action":
-            # 驾驶舱写入口：与 CLI 人话动词同源（apps.cockpit/acceptance），
-            # 同一套 LAN/令牌/同源/限速门，只收白名单动作。
-            res = _cockpit_action(payload)
-            body = json.dumps(res, ensure_ascii=False).encode()
-            invalidate_cached("api:")
-            self._send(200 if res.get("ok") else 422, body,
-                       "application/json; charset=utf-8")
-            return
-        if self.path.split("?")[0] == "/api/console/action":
-            if str(payload.get("action") or "") in APPROVE_ACTIONS \
-                    and not self._role_at_least("approve"):
-                self._send(403, b"forbidden: approve role required",
-                           "text/plain")
-                return
-            try:
-                res = CONSOLE.action(payload, who="web")
-            except Exception as exc:  # noqa: BLE001
-                res = {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
-            body = json.dumps(res, ensure_ascii=False).encode()
-            invalidate_cached("api:")
-            self._send(200 if res.get("ok") else 422, body,
-                       "application/json; charset=utf-8")
-            return
+        try:
+            res = CONSOLE.action(payload, who="web")
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
+        body = json.dumps(res, ensure_ascii=False).encode()
+        invalidate_cached("api:")
+        self._send(200 if res.get("ok") else 422, body,
+                   "application/json; charset=utf-8")
+
+    def _post_apply_limits(self, payload: dict) -> None:
         try:
             from agent_stack import limits as L
             if payload.get("preset"):
@@ -1491,6 +1497,34 @@ class Handler(BaseHTTPRequestHandler):
                                         "error": f"{type(exc).__name__}: {exc}"},
                                        ensure_ascii=False).encode(),
                        "application/json; charset=utf-8")
+
+    def _post(self) -> None:
+        if self._post_prechecks():
+            return
+        payload = self._post_read_payload()
+        if payload is None:
+            return
+        # 控制台的写入口和限额面板共用同一套门与限速。
+        if _take_rate_limit(_ACTION_HITS, self.client_address[0], 30):
+            self._send(429, json.dumps(
+                {"ok": False, "why": "操作过于频繁，5 分钟后重试"},
+                ensure_ascii=False).encode("utf-8"),
+                "application/json; charset=utf-8", [("Retry-After", "300")])
+            return
+        route = self.path.split("?")[0]
+        if route == "/api/console/cockpit_action":
+            # 驾驶舱写入口：与 CLI 人话动词同源（apps.cockpit/acceptance），
+            # 同一套 LAN/令牌/同源/限速门，只收白名单动作。
+            res = _cockpit_action(payload)
+            body = json.dumps(res, ensure_ascii=False).encode()
+            invalidate_cached("api:")
+            self._send(200 if res.get("ok") else 422, body,
+                       "application/json; charset=utf-8")
+            return
+        if route == "/api/console/action":
+            self._post_console_action(payload)
+            return
+        self._post_apply_limits(payload)
 
     def _redirect_page(self, dest: str, query: list, *,
                        set_cookie: bool) -> None:

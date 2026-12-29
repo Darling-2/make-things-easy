@@ -974,28 +974,7 @@ def _by_tier_preference(rows: list[dict], kind: str,
         key=lambda t: (t[0], t[1]))]
 
 
-def _by_kind_rank(rows: list[dict], kind: str) -> list[dict]:
-    """per-kind 能力排行主序（2026-11-12）：不同任务类型的调用顺序应该不同。
-
-    来源与合成口径见 model-rank-kind.json 的 _synthesis（多份公开榜 +
-    池内实测）。表内条目按声明位置排；表外条目**稳定排尾**（保持原相对
-    顺序）。kind 不在表里/文件读不到 = 原行为（全局能力序），零风险。
-    硬健康闸（冷却/过热/租约/配额）在本函数之前的 acquire 路径已生效，
-    软压位（supply 间距/rateplan/经济路由）在其后照常叠——排行定"谁优先"，
-    压位定"此刻谁让路"。
-    """
-    if not kind or not rows:
-        return rows
-    try:
-        path = Path(os.environ.get("AGENT_STACK_KIND_RANK_FILE")
-                    or _kind_rank_file())
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):  # noqa: swallow（表读不到=原行为）
-        return rows
-    order = (data.get("kinds") or {}).get(kind) or []
-    if not order:
-        return rows
-    pos = {str(m): i for i, m in enumerate(order)}
+def _group_positions(rows: list[dict], pos: dict) -> dict[str, int]:
     # 组邻接（rank 的 _group_note：同模型多供应商相邻，撞墙先换另一家比
     # 降级更划算）：表里没点名的兄弟变体（ddgw/tinfoil/gpt-oss-120b 这类
     # alive 动态起伏的条目）**跟随其组的位次**，不被甩到全表尾部——否则
@@ -1018,6 +997,11 @@ def _by_kind_rank(rows: list[dict], kind: str) -> list[dict]:
                     gpos[g] = min(gpos.get(g, 10_000), pos[m])
         except Exception:  # noqa: BLE001  # noqa: swallow（表读不到：变体落尾）
             pass
+    return gpos
+
+
+def _rank_keyed(rows: list[dict], pos: dict,
+                gpos: dict[str, int]) -> list[tuple[int, int, dict]]:
     keyed = []
     for i, r in enumerate(rows):
         m = str(r.get("model") or "")
@@ -1027,6 +1011,35 @@ def _by_kind_rank(rows: list[dict], kind: str) -> list[dict]:
             g = str(r.get("group") or "")
             k = gpos[g] if g in gpos else 10_000 + i
         keyed.append((k, i, r))
+    return keyed
+
+
+def _by_kind_rank(rows: list[dict], kind: str) -> list[dict]:
+    """per-kind 能力排行主序（2026-11-12）：不同任务类型的调用顺序应该不同。
+
+    来源与合成口径见 model-rank-kind.json 的 _synthesis（多份公开榜 +
+    池内实测）。表内条目按声明位置排；表外条目**稳定排尾**（保持原相对
+    顺序）。kind 不在表里/文件读不到 = 原行为（全局能力序），零风险。
+    硬健康闸（冷却/过热/租约/配额）在本函数之前的 acquire 路径已生效，
+    软压位（supply 间距/rateplan/经济路由）在其后照常叠——排行定"谁优先"，
+    压位定"此刻谁让路"。
+    """
+    if not kind or not rows:
+        return rows
+    try:
+        path = Path(os.environ.get("AGENT_STACK_KIND_RANK_FILE")
+                    or _kind_rank_file())
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # noqa: swallow（表读不到=原行为）
+        return rows
+    order = (data.get("kinds") or {}).get(kind) or []
+    if not order:
+        return rows
+    pos = {str(m): i for i, m in enumerate(order)}
+    # 组邻接（rank 的 _group_note）：表里没点名的兄弟变体跟随其组的位次，
+    # 不被甩到全表尾部；组位次第二来源见 _group_positions。
+    gpos = _group_positions(rows, pos)
+    keyed = _rank_keyed(rows, pos, gpos)
     keyed.sort(key=lambda t: (t[0], t[1]))
     return [r for _, _, r in keyed]
 

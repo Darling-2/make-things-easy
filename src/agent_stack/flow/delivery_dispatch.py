@@ -125,34 +125,38 @@ def _identity(key: str, request: dict | None, tag_value: str) -> str:
     return str(tag_value or "")
 
 
-def build_payload(store: TopicStore, topic: str, *,
-                  manifest: dict | None = None,
-                  outcome: str = "", error: str = "",
-                  request: dict | None = None) -> dict:
-    """把终态 Topic 变成一行可投递的回执。只读，不写。
-
-    `request` 来自 external_requests 索引；同一 Topic 的不同请求只替换
-    request_id/reply_to，共享同一份目标、摘要、产物和验证结论。
-    """
+def _load_manifest(topic: str, manifest: dict | None):
     if manifest is None:
         try:
             from agent_stack.flow import deliverables as DLV
             manifest = DLV.load_manifest(topic)
         except Exception:  # noqa: BLE001
             manifest = None
-    t = store.load(topic)
-    dest = Path(str((manifest or {}).get("dir")
-                    or (store.dir(topic) / "workspace")))
+    return manifest
+
+
+def _resolve_summary(dest: Path, t, error: str) -> str:
     summary = _summary(dest) if dest.is_dir() else ""
     if not summary:
         summary = str(t.closed_reason or error or t.goal or "")[:1200]
-    resolved = str(outcome or t.terminal_outcome or
-                   ("succeeded" if t.phase == TopicPhase.CLOSED.value
-                    else "failed")).lower()
-    raw_completeness = (manifest or {}).get("completeness")
-    completeness = dict(raw_completeness) if isinstance(raw_completeness, dict) else {}
+    return summary
+
+
+def _resolve_outcome(outcome: str, t) -> str:
+    return str(outcome or t.terminal_outcome or
+               ("succeeded" if t.phase == TopicPhase.CLOSED.value
+                else "failed")).lower()
+
+
+def _normalize_completeness(raw) -> dict:
+    completeness = dict(raw) if isinstance(raw, dict) else {}
     if not str(completeness.get("status") or ""):
         completeness = {"status": "unknown", "complete": False}
+    return completeness
+
+
+def _apply_completeness(resolved: str, completeness: dict,
+                        summary: str) -> tuple[str, str]:
     # 任务终态与交付完整性是两件事：任务可以成功执行，但登记产物缺失时，
     # 对提交者必须如实降为 partial；任务本来 failed/cancelled 则不美化。
     if resolved == "succeeded" and completeness.get("status") != "complete":
@@ -169,6 +173,28 @@ def build_payload(store: TopicStore, topic: str, *,
                        + (f"；例如 {', '.join(paths)}" if paths else "")
                        + "]\n")
         summary = warning + summary
+    return resolved, summary
+
+
+def build_payload(store: TopicStore, topic: str, *,
+                  manifest: dict | None = None,
+                  outcome: str = "", error: str = "",
+                  request: dict | None = None) -> dict:
+    """把终态 Topic 变成一行可投递的回执。只读，不写。
+
+    `request` 来自 external_requests 索引；同一 Topic 的不同请求只替换
+    request_id/reply_to，共享同一份目标、摘要、产物和验证结论。
+    """
+    manifest = _load_manifest(topic, manifest)
+    t = store.load(topic)
+    dest = Path(str((manifest or {}).get("dir")
+                    or (store.dir(topic) / "workspace")))
+    summary = _resolve_summary(dest, t, error)
+    resolved = _resolve_outcome(outcome, t)
+    completeness = _normalize_completeness(
+        (manifest or {}).get("completeness"))
+    resolved, summary = _apply_completeness(
+        resolved, completeness, summary)
     return {
         "topic": t.name,
         "outcome": resolved,
@@ -408,8 +434,8 @@ def _finalize_plain_topic(store: TopicStore, topic: str, t, requests: list[dict]
     return True
 
 
-def _prior_delivery_index(previous: dict, topic: str) -> dict[str, str]:
-    from agent_stack.store import external_requests as REQ
+def _prior_records(previous: dict) -> list[dict]:
+    """汇总历史行：规范化 rows、补入顶层 id 作为合成记录。"""
     prior_rows = previous.get("rows") or []
     if not isinstance(prior_rows, list):
         prior_rows = []
@@ -419,23 +445,34 @@ def _prior_delivery_index(previous: dict, topic: str) -> dict[str, str]:
         prior_row_ids.add(str(previous["id"]))
     prior_records = [x for x in prior_rows if isinstance(x, dict)]
     prior_records.extend({"id": row_id} for row_id in prior_row_ids)
+    return prior_records
+
+
+def _index_prior_record(x: dict, topic: str,
+                        prior_by_rid: dict[str, str], REQ) -> None:
+    row_id = str(x.get("id") or "")
+    saved = OUTBOX.load(row_id) if row_id else {}
+    source = {**x, **saved}
+    keys = {str(source.get("request_key") or ""),
+            str(source.get("idempotency_key") or ""),
+            str(source.get("request_id") or "")}
+    reply = str(source.get("reply_to") or x.get("reply_to") or "")
+    source_rid = str(source.get("request_id") or "")
+    if reply and not source_rid:
+        keys.add(REQ.legacy_key(topic, reply))
+    if not source_rid and not reply:
+        keys.add(topic)
+    for identity in keys:
+        if identity and row_id:
+            prior_by_rid[identity] = row_id
+
+
+def _prior_delivery_index(previous: dict, topic: str) -> dict[str, str]:
+    from agent_stack.store import external_requests as REQ
+    prior_records = _prior_records(previous)
     prior_by_rid: dict[str, str] = {}
     for x in prior_records:
-        row_id = str(x.get("id") or "")
-        saved = OUTBOX.load(row_id) if row_id else {}
-        source = {**x, **saved}
-        keys = {str(source.get("request_key") or ""),
-                str(source.get("idempotency_key") or ""),
-                str(source.get("request_id") or "")}
-        reply = str(source.get("reply_to") or x.get("reply_to") or "")
-        source_rid = str(source.get("request_id") or "")
-        if reply and not source_rid:
-            keys.add(REQ.legacy_key(topic, reply))
-        if not source_rid and not reply:
-            keys.add(topic)
-        for identity in keys:
-            if identity and row_id:
-                prior_by_rid[identity] = row_id
+        _index_prior_record(x, topic, prior_by_rid, REQ)
     return prior_by_rid
 
 

@@ -368,12 +368,8 @@ def _task_decision(decisions: list[dict], quarantined):
     }
 
 
-def task_view(store: TopicStore, topic, *, decisions: list[dict],
-              quarantined: dict | None, now: datetime) -> dict:
-    """单个任务的人读投影。decisions 为该任务的 needs-human 条目。"""
-    name = topic.name
-    phase = str(topic.phase or "")
-    units, units_note = _units(store, name)
+def _classify_units(units: list) -> tuple[list, list, list, list, list, list]:
+    """按控制/调度状态把活跃 unit 分成六组。"""
     live = [u for u in units
             if u.control_state != "retired" and not u.superseded_by]
     done = [u for u in live if u.phase == "COMPLETED"]
@@ -385,6 +381,33 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
                      and u.control_state == "running"]
     paused_units = [u for u in live
                     if u.control_state in ("paused", "pausing", "requested")]
+    return live, done, failed, running, blocked_units, paused_units
+
+
+def _topic_age_s(topic, now: datetime):
+    updated = parse_ts(str(topic.updated_at or ""))
+    if not updated:
+        return None
+    return round((now - updated.replace(tzinfo=None)).total_seconds())
+
+
+def _freshness_block(topic, age_s, state: str) -> dict:
+    return {
+        "updated_at": str(topic.updated_at or "") or None,
+        "age_s": age_s,
+        "stale": bool(age_s is not None and age_s > 3600
+                      and state in ("running", "blocked")),
+    }
+
+
+def task_view(store: TopicStore, topic, *, decisions: list[dict],
+              quarantined: dict | None, now: datetime) -> dict:
+    """单个任务的人读投影。decisions 为该任务的 needs-human 条目。"""
+    name = topic.name
+    phase = str(topic.phase or "")
+    units, units_note = _units(store, name)
+    (live, done, failed, running, blocked_units,
+     paused_units) = _classify_units(units)
     state = _task_state(phase, decisions=decisions, quarantined=quarantined,
                         paused_units=paused_units, blocked_units=blocked_units,
                         running=running)
@@ -395,9 +418,7 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
                             state=state, blocked_units=blocked_units,
                             live=live)
     remaining = [_clip(u.goal, 80) for u in live if not u.terminal][:8]
-    updated = parse_ts(str(topic.updated_at or ""))
-    age_s = (round((now - updated.replace(tzinfo=None)).total_seconds())
-             if updated else None)
+    age_s = _topic_age_s(topic, now)
     decision = _task_decision(decisions, quarantined)
     headline = f"{STATE_LABEL[state]} · {now_sentence}"
     return {
@@ -422,10 +443,7 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
         "decision": decision,
         "next_actions": _next_actions(
             state, name, has_decision=bool(decision)),
-        "freshness": {"updated_at": str(topic.updated_at or "") or None,
-                      "age_s": age_s,
-                      "stale": bool(age_s is not None and age_s > 3600
-                                    and state in ("running", "blocked"))},
+        "freshness": _freshness_block(topic, age_s, state),
         "amendment": _amendment_summary(store, name),
         "_phase": phase,
     }
@@ -447,16 +465,14 @@ def _amendment_summary(store: TopicStore, name: str) -> dict:
                        "at": last.get("at", "")}}
 
 
-def snapshot(store: TopicStore | None = None, *,
-             life: Path | None = None,
-             now: datetime | None = None,
-             include_done: bool = False) -> dict:
-    """全部任务的驾驶舱投影。只读，不写账本。"""
-    store = store or TopicStore()
-    now = now or datetime.now()
+def _load_pending_decisions(store: TopicStore, life: Path | None):
+    """加载待人工条目并按 topic 归并；返回 (by_topic, orphans, quarantined)。
 
+    待人工账整体读不到时降级为一条 orphan 错误项，不整页崩。
+    """
     decisions_by_topic: dict[str, list[dict]] = {}
     orphan_decisions: list[dict] = []
+    quarantined: dict = {}
     try:
         from agent_stack.flow import human_actions as HA
         pending = HA.list_pending(life=life, store=store)
@@ -492,7 +508,12 @@ def snapshot(store: TopicStore | None = None, *,
         orphan_decisions = [{"id": "", "problem":
                              f"待人工清单读不到：{type(exc).__name__}: {exc}",
                              "needs": "检查 life 目录", "actions": []}]
+    return decisions_by_topic, orphan_decisions, quarantined
 
+
+def _build_task_views(store: TopicStore, decisions_by_topic: dict,
+                      quarantined: dict, now: datetime,
+                      include_done: bool) -> list[dict]:
     tasks = []
     for topic in store.list():
         if topic.phase == "closed" and not include_done:
@@ -503,27 +524,57 @@ def snapshot(store: TopicStore | None = None, *,
             quarantined=quarantined.get(topic.name), now=now))
     tasks.sort(key=lambda t: (t["state"]["severity"],
                               -(t["freshness"]["age_s"] or 0)))
+    return tasks
 
+
+def _build_attention(tasks: list[dict],
+                     orphan_decisions: list[dict]) -> list[dict]:
     attention = []
     for t in tasks:
         if t["decision"]:
             attention.append({"task": t["id"], **t["decision"]})
     for item in orphan_decisions:
         attention.append({"task": None, **_decision(item)})
+    return attention
 
+
+def _count_states(tasks: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for t in tasks:
         counts[t["state"]["code"]] = counts.get(t["state"]["code"], 0) + 1
+    return counts
+
+
+def _verdict(counts: dict[str, int], tasks: list[dict]) -> str:
     if counts.get("needs_you"):
-        verdict = f"{counts['needs_you']} 个任务需要你决定"
-    elif counts.get("blocked"):
-        verdict = f"{counts['blocked']} 个任务卡住了"
-    elif counts.get("running"):
-        verdict = f"{counts['running']} 个任务正在推进，无需你介入"
-    elif tasks:
-        verdict = "没有正在推进的任务"
-    else:
-        verdict = "还没有任务"
+        return f"{counts['needs_you']} 个任务需要你决定"
+    if counts.get("blocked"):
+        return f"{counts['blocked']} 个任务卡住了"
+    if counts.get("running"):
+        return f"{counts['running']} 个任务正在推进，无需你介入"
+    if tasks:
+        return "没有正在推进的任务"
+    return "还没有任务"
+
+
+def snapshot(store: TopicStore | None = None, *,
+             life: Path | None = None,
+             now: datetime | None = None,
+             include_done: bool = False) -> dict:
+    """全部任务的驾驶舱投影。只读，不写账本。"""
+    store = store or TopicStore()
+    now = now or datetime.now()
+
+    (decisions_by_topic, orphan_decisions,
+     quarantined) = _load_pending_decisions(store, life)
+
+    tasks = _build_task_views(
+        store, decisions_by_topic, quarantined, now, include_done)
+
+    attention = _build_attention(tasks, orphan_decisions)
+
+    counts = _count_states(tasks)
+    verdict = _verdict(counts, tasks)
     return {
         "contract": CONTRACT,
         "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),

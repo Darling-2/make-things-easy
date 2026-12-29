@@ -709,13 +709,14 @@ def adapt_swebench(rows: list[dict], version: str) -> list[dict]:
 
 
 # ── schema 校验 ───────────────────────────────────────────────────────────────
-def validate_task(task: dict) -> list[str]:
-    """统一 schema 校验；返回违例清单（空=合法）。"""
-    bad: list[str] = []
+def _validate_id(task: dict, bad: list[str]) -> None:
     if not isinstance(task.get("id"), str) or not task["id"]:
         bad.append("id 缺失或非字符串")
     elif "/" in task["id"]:
         bad.append("id 含路径分隔符")
+
+
+def _validate_dataset_goal(task: dict, bad: list[str]) -> None:
     dataset = task.get("dataset") or ""
     name, _, ver = dataset.partition("@")
     if not name or not ver:
@@ -724,6 +725,9 @@ def validate_task(task: dict) -> list[str]:
         bad.append(f"dataset 未知源 {name!r}")
     elif not task.get("goal"):
         bad.append("goal 缺失")
+
+
+def _validate_acceptance(task: dict, bad: list[str]) -> None:
     acc = task.get("acceptance") or {}
     vcs = acc.get("verify_commands")
     if not isinstance(vcs, list) or not vcs or not all(
@@ -733,18 +737,42 @@ def validate_task(task: dict) -> list[str]:
         if key in acc and (not isinstance(acc[key], list)
                            or not all(isinstance(x, str) for x in acc[key])):
             bad.append(f"acceptance.{key} 必须是 list[str]")
+
+
+def _validate_workspace(task: dict, bad: list[str]) -> None:
     if not isinstance(task.get("workspace_setup"), str) or not task["workspace_setup"]:
         bad.append("workspace_setup 缺失")
+
+
+def _validate_budget(task: dict, bad: list[str]) -> None:
     budget = task.get("budget_tokens")
     if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
         bad.append(f"budget_tokens 必须是正整数，收到 {budget!r}")
+
+
+def _validate_difficulty(task: dict, bad: list[str]) -> None:
     if task.get("difficulty") not in STRATA:
         bad.append(f"difficulty 必须取 {STRATA}，收到 {task.get('difficulty')!r}")
+
+
+def _validate_artifacts(task: dict, bad: list[str]) -> None:
     arts = task.get("artifacts")
     if arts is not None and (not isinstance(arts, list) or not all(
             isinstance(a, dict) and isinstance(a.get("path"), str)
             and isinstance(a.get("content"), str) for a in arts)):
         bad.append("artifacts 必须是 {path, content} 列表")
+
+
+def validate_task(task: dict) -> list[str]:
+    """统一 schema 校验；返回违例清单（空=合法）。"""
+    bad: list[str] = []
+    _validate_id(task, bad)
+    _validate_dataset_goal(task, bad)
+    _validate_acceptance(task, bad)
+    _validate_workspace(task, bad)
+    _validate_budget(task, bad)
+    _validate_difficulty(task, bad)
+    _validate_artifacts(task, bad)
     return bad
 
 

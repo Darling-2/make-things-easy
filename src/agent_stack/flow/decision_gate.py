@@ -118,6 +118,24 @@ def _parse(text: str) -> datetime | None:
         return None
 
 
+def _str_field(row: dict, key: str, default: str = "") -> str:
+    return str(row.get(key) or default)
+
+
+def _dict_list_field(row: dict, key: str) -> list[dict]:
+    return [dict(o) for o in (row.get(key) or []) if isinstance(o, dict)]
+
+
+def _dict_field(row: dict, key: str) -> dict:
+    return dict(row.get(key) or {})
+
+
+def _external_field(row: dict) -> dict:
+    if isinstance(row.get("external"), dict):
+        return dict(row["external"])
+    return {}
+
+
 @dataclass
 class DecisionGate:
     """一个阻塞裁决点。字段即账本行形状，to_dict/from_dict 往返。"""
@@ -168,29 +186,26 @@ class DecisionGate:
     @classmethod
     def from_dict(cls, row: dict) -> "DecisionGate":
         return cls(
-            gate_id=str(row.get("gate_id") or ""),
-            question=str(row.get("question") or ""),
-            options=[dict(o) for o in row.get("options") or []
-                     if isinstance(o, dict)],
-            kind=str(row.get("kind") or "blocker"),
-            topic=str(row.get("topic") or ""),
-            unit_id=str(row.get("unit_id") or ""),
-            task_id=str(row.get("task_id") or ""),
-            decider=str(row.get("decider") or "human"),
-            asked_by=str(row.get("asked_by") or ""),
-            status=str(row.get("status") or "pending"),
-            timeout_policy=str(row.get("timeout_policy") or "hold"),
-            default_option=str(row.get("default_option") or ""),
-            created_at=str(row.get("created_at") or ""),
-            deadline=str(row.get("deadline") or ""),
-            escalated_at=str(row.get("escalated_at") or ""),
-            resolution=dict(row.get("resolution") or {}),
-            thread=[dict(m) for m in row.get("thread") or []
-                    if isinstance(m, dict)],
-            dedupe_key=str(row.get("dedupe_key") or ""),
-            mirrored_sig=str(row.get("mirrored_sig") or ""),
-            external=dict(row["external"])
-            if isinstance(row.get("external"), dict) else {},
+            gate_id=_str_field(row, "gate_id"),
+            question=_str_field(row, "question"),
+            options=_dict_list_field(row, "options"),
+            kind=_str_field(row, "kind", "blocker"),
+            topic=_str_field(row, "topic"),
+            unit_id=_str_field(row, "unit_id"),
+            task_id=_str_field(row, "task_id"),
+            decider=_str_field(row, "decider", "human"),
+            asked_by=_str_field(row, "asked_by"),
+            status=_str_field(row, "status", "pending"),
+            timeout_policy=_str_field(row, "timeout_policy", "hold"),
+            default_option=_str_field(row, "default_option"),
+            created_at=_str_field(row, "created_at"),
+            deadline=_str_field(row, "deadline"),
+            escalated_at=_str_field(row, "escalated_at"),
+            resolution=_dict_field(row, "resolution"),
+            thread=_dict_list_field(row, "thread"),
+            dedupe_key=_str_field(row, "dedupe_key"),
+            mirrored_sig=_str_field(row, "mirrored_sig"),
+            external=_external_field(row),
         )
 
     @property
@@ -800,6 +815,52 @@ def _claim_allow(life: Path | None, gate_id: str, fp: str) -> bool:
     return state["ok"]
 
 
+_PRIOR_ROW_SKIP = object()
+
+
+def _prior_row_decision(row: dict, *, dedupe_key: str, fp: str, now,
+                        claim_window: float, deny_window: float,
+                        life: Path | None) -> object:
+    """评估单条既往裁决。
+
+    返回 ``_PRIOR_ROW_SKIP`` 表示该行不适用、继续看更旧记录；
+    返回 dict 表示可直接定案；返回 None 表示停止扫描并建新 gate/等待。
+    """
+    if row.get("dedupe_key") != dedupe_key:
+        return _PRIOR_ROW_SKIP
+    if row.get("status") == "pending":
+        return None  # 有 pending 在等：复用等待，不看更旧裁决
+    if row.get("status") != "resolved":
+        return _PRIOR_ROW_SKIP
+    ext = row.get("external") if isinstance(
+        row.get("external"), dict) else {}
+    bound = str(ext.get("content_fingerprint") or "")
+    if fp and bound and bound != fp:
+        return _PRIOR_ROW_SKIP
+    option = str((row.get("resolution") or {}).get("option") or "")
+    resolved_at = _parse(str(
+        (row.get("resolution") or {}).get("at") or ""))
+    age = (now - resolved_at).total_seconds() \
+        if resolved_at else None
+    gate_id = str(row.get("gate_id") or "")
+    if option == "allow" and not ext.get("claimed_at"):
+        if age is not None and age <= claim_window:
+            if _claim_allow(life, gate_id, fp):
+                return {"decision": "allow", "gate_id": gate_id,
+                        "detail": "迟批批准已原子消费（只对这一次"
+                                  "调用有效）",
+                        "content_fingerprint": fp}
+            return None  # 被并发抢先 claim：建新 gate
+        return None  # 批准已超窗作废：建新 gate
+    if option == "deny" and deny_window > 0 \
+            and age is not None and age <= deny_window:
+        return {"decision": "deny", "gate_id": gate_id,
+                "detail": (f"同一调用 {int(age)}s 前已被拒绝"
+                           f"（负缓存 {deny_window:g}s 内不重复"
+                           "建 gate 刷审批），未执行，换路继续")}
+    return None  # 最近裁决已消费/超窗：建新 gate
+
+
 def _prior_tool_decision(life: Path | None, dedupe_key: str,
                          fp: str) -> dict | None:
     """同 dedupe_key 的既往裁决处置（迟批 allow / deny 负缓存）。
@@ -818,39 +879,12 @@ def _prior_tool_decision(life: Path | None, dedupe_key: str,
         _TOOL_APPROVAL_DENY_CACHE_ENV,
         _TOOL_APPROVAL_DEFAULT_DENY_CACHE_S)
     for row in reversed(_rows(life)):
-        if row.get("dedupe_key") != dedupe_key:
+        decision = _prior_row_decision(
+            row, dedupe_key=dedupe_key, fp=fp, now=now,
+            claim_window=claim_window, deny_window=deny_window, life=life)
+        if decision is _PRIOR_ROW_SKIP:
             continue
-        if row.get("status") == "pending":
-            return None  # 有 pending 在等：复用等待，不看更旧裁决
-        if row.get("status") != "resolved":
-            continue
-        ext = row.get("external") if isinstance(
-            row.get("external"), dict) else {}
-        bound = str(ext.get("content_fingerprint") or "")
-        if fp and bound and bound != fp:
-            continue
-        option = str((row.get("resolution") or {}).get("option") or "")
-        resolved_at = _parse(str(
-            (row.get("resolution") or {}).get("at") or ""))
-        age = (now - resolved_at).total_seconds() \
-            if resolved_at else None
-        gate_id = str(row.get("gate_id") or "")
-        if option == "allow" and not ext.get("claimed_at"):
-            if age is not None and age <= claim_window:
-                if _claim_allow(life, gate_id, fp):
-                    return {"decision": "allow", "gate_id": gate_id,
-                            "detail": "迟批批准已原子消费（只对这一次"
-                                      "调用有效）",
-                            "content_fingerprint": fp}
-                return None  # 被并发抢先 claim：建新 gate
-            return None  # 批准已超窗作废：建新 gate
-        if option == "deny" and deny_window > 0 \
-                and age is not None and age <= deny_window:
-            return {"decision": "deny", "gate_id": gate_id,
-                    "detail": (f"同一调用 {int(age)}s 前已被拒绝"
-                               f"（负缓存 {deny_window:g}s 内不重复"
-                               "建 gate 刷审批），未执行，换路继续")}
-        return None  # 最近裁决已消费/超窗：建新 gate
+        return decision
     return None
 
 

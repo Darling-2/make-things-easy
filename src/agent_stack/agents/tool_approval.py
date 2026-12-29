@@ -494,6 +494,66 @@ def _dedupe_key(tool: str, arguments: Mapping | None,
         src.encode("utf-8")).hexdigest()[:24]
 
 
+def _build_approval_request(tool: str, risk, arguments, ctx: dict, fp: str) -> dict:
+    return {
+        "tool": risk.tool, "category": risk.category,
+        "reason": risk.reason,
+        "arguments_summary": summarize_arguments(tool, arguments),
+        "topic": str(ctx.get("topic") or ""),
+        "unit_id": str(ctx.get("unit_id") or ""),
+        "key": str(ctx.get("key") or ""),
+        "role": str(ctx.get("role") or ""),
+        "policy_source": risk.source,
+        "dedupe_key": _dedupe_key(risk.tool, arguments, ctx),
+        # 审批绑定被审对象内容指纹：gate 记录它，裁决放行时回传核对。
+        "content_fingerprint": fp,
+    }
+
+
+def _run_approval_sink(risk, request: dict, fp: str) -> ApprovalOutcome:
+    try:
+        out = APPROVAL_SINK(request)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（审批面故障 fail-closed 拒绝，不放行也不砸调用方）
+        return ApprovalOutcome(
+            tool=risk.tool, category=risk.category, allowed=False,
+            decision="error",
+            detail=f"审批面故障（fail-closed 不执行）: "
+                   f"{type(exc).__name__}: {exc}"[:300],
+            source=risk.source, content_fingerprint=fp)
+    if not isinstance(out, Mapping):
+        return ApprovalOutcome(
+            tool=risk.tool, category=risk.category, allowed=False,
+            decision="error",
+            detail="审批面故障（fail-closed 不执行）: sink 返回非 dict",
+            source=risk.source, content_fingerprint=fp)
+    decision = str(out.get("decision") or "").strip().lower()
+    if decision not in ("allow", "deny", "timeout", "cancelled",
+                        "error"):
+        return ApprovalOutcome(
+            tool=risk.tool, category=risk.category, allowed=False,
+            decision="error",
+            gate_id=str(out.get("gate_id") or ""),
+            detail=f"审批面故障（fail-closed 不执行）: "
+                   f"未知 decision {decision!r}", source=risk.source,
+            content_fingerprint=fp)
+    out_fp = str(out.get("content_fingerprint") or "")
+    if decision == "allow" and out_fp and out_fp != fp:
+        # sink 批准的是另一份内容（指纹不一致）：拒绝并要求重新审批。
+        return ApprovalOutcome(
+            tool=risk.tool, category=risk.category, allowed=False,
+            decision="fingerprint-mismatch",
+            gate_id=str(out.get("gate_id") or ""),
+            detail=("审批返回的对象内容指纹与本次调用不一致（被审对象已变化），"
+                    "原批准不适用；请重新发起审批"),
+            source=risk.source, content_fingerprint=fp)
+    return ApprovalOutcome(
+        tool=risk.tool, category=risk.category,
+        allowed=decision == "allow", decision=decision,
+        gate_id=str(out.get("gate_id") or ""),
+        detail=str(out.get("detail") or "")[:500],
+        source=risk.source, content_fingerprint=fp)
+
+
 def request_approval(tool: str, arguments: Mapping | None = None,
                      context: Mapping | None = None) -> ApprovalOutcome:
     """执行前审批。只读直接放行；需审批的走 sink（decision gate）。
@@ -549,60 +609,8 @@ def request_approval(tool: str, arguments: Mapping | None = None,
                    "（flow 层 install_tool_approval_sink 未调用），"
                    "fail-closed 不执行", source=risk.source,
             content_fingerprint=fp)
-    request = {
-        "tool": risk.tool, "category": risk.category,
-        "reason": risk.reason,
-        "arguments_summary": summarize_arguments(tool, arguments),
-        "topic": str(ctx.get("topic") or ""),
-        "unit_id": str(ctx.get("unit_id") or ""),
-        "key": str(ctx.get("key") or ""),
-        "role": str(ctx.get("role") or ""),
-        "policy_source": risk.source,
-        "dedupe_key": _dedupe_key(risk.tool, arguments, ctx),
-        # 审批绑定被审对象内容指纹：gate 记录它，裁决放行时回传核对。
-        "content_fingerprint": fp,
-    }
-    try:
-        out = APPROVAL_SINK(request)
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（审批面故障 fail-closed 拒绝，不放行也不砸调用方）
-        return ApprovalOutcome(
-            tool=risk.tool, category=risk.category, allowed=False,
-            decision="error",
-            detail=f"审批面故障（fail-closed 不执行）: "
-                   f"{type(exc).__name__}: {exc}"[:300],
-            source=risk.source, content_fingerprint=fp)
-    if not isinstance(out, Mapping):
-        return ApprovalOutcome(
-            tool=risk.tool, category=risk.category, allowed=False,
-            decision="error",
-            detail="审批面故障（fail-closed 不执行）: sink 返回非 dict",
-            source=risk.source, content_fingerprint=fp)
-    decision = str(out.get("decision") or "").strip().lower()
-    if decision not in ("allow", "deny", "timeout", "cancelled",
-                        "error"):
-        return ApprovalOutcome(
-            tool=risk.tool, category=risk.category, allowed=False,
-            decision="error",
-            gate_id=str(out.get("gate_id") or ""),
-            detail=f"审批面故障（fail-closed 不执行）: "
-                   f"未知 decision {decision!r}", source=risk.source,
-            content_fingerprint=fp)
-    out_fp = str(out.get("content_fingerprint") or "")
-    if decision == "allow" and out_fp and out_fp != fp:
-        # sink 批准的是另一份内容（指纹不一致）：拒绝并要求重新审批。
-        return ApprovalOutcome(
-            tool=risk.tool, category=risk.category, allowed=False,
-            decision="fingerprint-mismatch",
-            gate_id=str(out.get("gate_id") or ""),
-            detail=("审批返回的对象内容指纹与本次调用不一致（被审对象已变化），"
-                    "原批准不适用；请重新发起审批"),
-            source=risk.source, content_fingerprint=fp)
-    return ApprovalOutcome(
-        tool=risk.tool, category=risk.category,
-        allowed=decision == "allow", decision=decision,
-        gate_id=str(out.get("gate_id") or ""),
-        detail=str(out.get("detail") or "")[:500],
-        source=risk.source, content_fingerprint=fp)
+    request = _build_approval_request(tool, risk, arguments, ctx, fp)
+    return _run_approval_sink(risk, request, fp)
 
 
 def verify_approved_call(outcome: ApprovalOutcome, tool: str,

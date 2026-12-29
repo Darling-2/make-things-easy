@@ -288,6 +288,62 @@ def _pct(sorted_vals: list[int], q: float) -> int:
     return sorted_vals[idx]
 
 
+def _accumulate_row(per_model: dict, per_agent: dict, r: dict,
+                   include_probe: bool) -> None:
+    if r.get("probe") and not include_probe:
+        return
+    if r.get("local"):
+        # rateplan 闸拦下的：没发上游，不算一次调用（成败/延迟/额度
+        # 统计都不掺它）。拦了多少次去 rateplan.status() / problems 看。
+        return
+    m = str(r.get("model") or "")
+    if not m:
+        return
+    ok = bool(r.get("ok"))
+    ms = int(r.get("ms") or 0)
+    ts = float(r.get("ts") or 0)
+    a = str(r.get("agent") or "")
+
+    e = per_model.setdefault(m, {
+        "model": m, "provider": str(r.get("prov") or ""),
+        "calls": 0, "ok": 0, "fail": 0, "_ms": [], "last_at": 0.0,
+        "agents": {}, "errors": {},
+    })
+    e["calls"] += 1
+    e["ok" if ok else "fail"] += 1
+    if ms:
+        e["_ms"].append(ms)
+    e["last_at"] = max(e["last_at"], ts)
+    if a:
+        e["agents"][a] = e["agents"].get(a, 0) + 1
+    if not ok:
+        k = str(r.get("err") or "?")
+        e["errors"][k] = e["errors"].get(k, 0) + 1
+
+    if a:
+        g = per_agent.setdefault(a, {
+            "agent": a, "calls": 0, "ok": 0, "fail": 0,
+            "models": {}, "last_at": 0.0,
+        })
+        g["calls"] += 1
+        g["ok" if ok else "fail"] += 1
+        g["models"][m] = g["models"].get(m, 0) + 1
+        g["last_at"] = max(g["last_at"], ts)
+
+
+def _finalize_model_entry(e: dict) -> None:
+    vals = sorted(e.pop("_ms"))
+    e["ok_rate"] = round(e["ok"] / e["calls"], 3) if e["calls"] else 0.0
+    e["avg_ms"] = int(sum(vals) / len(vals)) if vals else 0
+    e["p95_ms"] = _pct(vals, 0.95)
+    e["last_at"] = int(e["last_at"])
+
+
+def _finalize_agent_entry(g: dict) -> None:
+    g["ok_rate"] = round(g["ok"] / g["calls"], 3) if g["calls"] else 0.0
+    g["last_at"] = int(g["last_at"])
+
+
 def _agg(window_s: float, include_probe: bool = False) -> dict:
     """聚合一次，`by_model` / `by_agent` / `summary` 共用。
 
@@ -304,55 +360,12 @@ def _agg(window_s: float, include_probe: bool = False) -> dict:
     per_model: dict[str, dict] = {}
     per_agent: dict[str, dict] = {}
     for r in rows(window_s):
-        if r.get("probe") and not include_probe:
-            continue
-        if r.get("local"):
-            # rateplan 闸拦下的：没发上游，不算一次调用（成败/延迟/额度
-            # 统计都不掺它）。拦了多少次去 rateplan.status() / problems 看。
-            continue
-        m = str(r.get("model") or "")
-        if not m:
-            continue
-        ok = bool(r.get("ok"))
-        ms = int(r.get("ms") or 0)
-        ts = float(r.get("ts") or 0)
-        a = str(r.get("agent") or "")
-
-        e = per_model.setdefault(m, {
-            "model": m, "provider": str(r.get("prov") or ""),
-            "calls": 0, "ok": 0, "fail": 0, "_ms": [], "last_at": 0.0,
-            "agents": {}, "errors": {},
-        })
-        e["calls"] += 1
-        e["ok" if ok else "fail"] += 1
-        if ms:
-            e["_ms"].append(ms)
-        e["last_at"] = max(e["last_at"], ts)
-        if a:
-            e["agents"][a] = e["agents"].get(a, 0) + 1
-        if not ok:
-            k = str(r.get("err") or "?")
-            e["errors"][k] = e["errors"].get(k, 0) + 1
-
-        if a:
-            g = per_agent.setdefault(a, {
-                "agent": a, "calls": 0, "ok": 0, "fail": 0,
-                "models": {}, "last_at": 0.0,
-            })
-            g["calls"] += 1
-            g["ok" if ok else "fail"] += 1
-            g["models"][m] = g["models"].get(m, 0) + 1
-            g["last_at"] = max(g["last_at"], ts)
+        _accumulate_row(per_model, per_agent, r, include_probe)
 
     for e in per_model.values():
-        vals = sorted(e.pop("_ms"))
-        e["ok_rate"] = round(e["ok"] / e["calls"], 3) if e["calls"] else 0.0
-        e["avg_ms"] = int(sum(vals) / len(vals)) if vals else 0
-        e["p95_ms"] = _pct(vals, 0.95)
-        e["last_at"] = int(e["last_at"])
+        _finalize_model_entry(e)
     for g in per_agent.values():
-        g["ok_rate"] = round(g["ok"] / g["calls"], 3) if g["calls"] else 0.0
-        g["last_at"] = int(g["last_at"])
+        _finalize_agent_entry(g)
 
     res = {
         "window_s": float(window_s),

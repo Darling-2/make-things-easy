@@ -204,17 +204,8 @@ def structural_shape(children: list) -> str:
     return "pipeline" if deps else "fanout"
 
 
-def allocate_budget_shares(children: list, *, total: float = 0.85) -> list[dict]:
-    """给子 Unit 真分配预算份额（此前 C4 不产出份额=每人拿父级全额）。
-
-    已声明份额的保留；未声明的按 estimates.tokens（次选 calls）
-    比例分剩余， 无估计时均分；单份下限 0.03，合计不超过 total
-    （父级保留 ≥15% 整合/验证/返工）。返回新 dict 列表，不改原参。
-    """
-    rows = [dict(c) if isinstance(c, dict) else c for c in (children or [])]
-    dicts = [c for c in rows if isinstance(c, dict)]
-    if not dicts:
-        return rows
+def _classify_budget_shares(dicts: list[dict], total: float):
+    """已声明且在 [0.03, total] 内的计入 declared，其余进 pending 待分。"""
     declared = 0.0
     pending = []
     for child in dicts:
@@ -227,25 +218,38 @@ def allocate_budget_shares(children: list, *, total: float = 0.85) -> list[dict]
             declared += value
         else:
             pending.append(child)
-    if pending:
-        remaining = max(0.03 * len(pending), total - declared)
-        weights = []
-        for child in pending:
-            est = child.get("estimates") if isinstance(
-                child.get("estimates"), dict) else {}
+    return declared, pending
+
+
+def _estimate_weight(child: dict) -> float:
+    """按 tokens（次选 calls/wall_s）取正权重；全缺或非法返回 0。"""
+    est = child.get("estimates") if isinstance(
+        child.get("estimates"), dict) else {}
+    weight = 0.0
+    for key in ("tokens", "calls", "wall_s"):
+        try:
+            weight = float(est.get(key) or 0)
+        except (TypeError, ValueError):
             weight = 0.0
-            for key in ("tokens", "calls", "wall_s"):
-                try:
-                    weight = float(est.get(key) or 0)
-                except (TypeError, ValueError):
-                    weight = 0.0
-                if weight > 0:
-                    break
-            weights.append(weight if weight > 0 else 1.0)
-        wsum = sum(weights) or 1.0
-        for child, weight in zip(pending, weights):
-            child["budget_share"] = round(
-                max(0.03, remaining * weight / wsum), 4)
+        if weight > 0:
+            break
+    return weight
+
+
+def _allocate_pending_shares(pending: list[dict], declared: float,
+                             total: float) -> None:
+    remaining = max(0.03 * len(pending), total - declared)
+    weights = []
+    for child in pending:
+        weight = _estimate_weight(child)
+        weights.append(weight if weight > 0 else 1.0)
+    wsum = sum(weights) or 1.0
+    for child, weight in zip(pending, weights):
+        child["budget_share"] = round(
+            max(0.03, remaining * weight / wsum), 4)
+
+
+def _clamp_shares_to_total(dicts: list[dict], total: float) -> None:
     # 舍入/下限可能让合计微超 total：按比例压回，保下限语义优先于精确。
     shares = [float(c["budget_share"]) for c in dicts
               if isinstance(c.get("budget_share"), (int, float))]
@@ -256,6 +260,23 @@ def allocate_budget_shares(children: list, *, total: float = 0.85) -> list[dict]
             if isinstance(child.get("budget_share"), (int, float)):
                 child["budget_share"] = round(
                     max(0.03, float(child["budget_share"]) * scale), 4)
+
+
+def allocate_budget_shares(children: list, *, total: float = 0.85) -> list[dict]:
+    """给子 Unit 真分配预算份额（此前 C4 不产出份额=每人拿父级全额）。
+
+    已声明份额的保留；未声明的按 estimates.tokens（次选 calls）
+    比例分剩余， 无估计时均分；单份下限 0.03，合计不超过 total
+    （父级保留 ≥15% 整合/验证/返工）。返回新 dict 列表，不改原参。
+    """
+    rows = [dict(c) if isinstance(c, dict) else c for c in (children or [])]
+    dicts = [c for c in rows if isinstance(c, dict)]
+    if not dicts:
+        return rows
+    declared, pending = _classify_budget_shares(dicts, total)
+    if pending:
+        _allocate_pending_shares(pending, declared, total)
+    _clamp_shares_to_total(dicts, total)
     return rows
 
 

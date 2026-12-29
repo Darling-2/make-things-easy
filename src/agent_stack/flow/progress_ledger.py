@@ -9,43 +9,81 @@ from __future__ import annotations
 from collections import Counter
 
 
-def assess(rows: list[dict], *, window: int = 8) -> dict:
-    """rows: attempt ledger 行（旧→新）。返回停滞评估。"""
-    recent = [r for r in (rows or []) if isinstance(r, dict)][-max(1, window):]
-    if not recent:
-        return {"action": "continue", "stall": False, "reasons": ["no_data"],
-                "n": 0, "success_rate": None}
-    outcomes = [str(r.get("outcome") or "") for r in recent]
-    successes = sum(1 for o in outcomes if o in {"pass", "success", "accepted"})
-    # 只看「最近一次成功之后」仍活跃的失败：历史里同关三次失败后来已通过
-    # 不应继续被当成停滞；pass 行本身也不携带缺陷指纹。
+_SUCCESS_OUTCOMES = {"pass", "success", "accepted"}
+
+
+def _recent_rows(rows: list[dict], window: int) -> list[dict]:
+    """只保留 dict 行并取最近 window 条（window 至少为 1）。"""
+    return [r for r in (rows or []) if isinstance(r, dict)][-max(1, window):]
+
+
+def _last_success_index(outcomes: list[str]):
+    """最后一次成功 outcome 的下标；没有成功返回 None。"""
     last_ok = None
     for i, outcome in enumerate(outcomes):
-        if outcome in {"pass", "success", "accepted"}:
+        if outcome in _SUCCESS_OUTCOMES:
             last_ok = i
-    active_rows = recent[(last_ok + 1):] if last_ok is not None else recent
+    return last_ok
+
+
+def _active_fingerprints(recent: list[dict], outcomes: list[str],
+                         last_ok) -> list[str]:
+    """最后一次成功之后仍失败的行的缺陷指纹（成功行跳过）。"""
+    if last_ok is not None:
+        active_rows = recent[(last_ok + 1):]
+        active_outcomes = outcomes[(last_ok + 1):]
+    else:
+        active_rows = recent
+        active_outcomes = outcomes
     fingerprints = []
-    for row, outcome in zip(active_rows, outcomes[(last_ok + 1):] if last_ok is not None else outcomes):
-        if outcome in {"pass", "success", "accepted"}:
+    for row, outcome in zip(active_rows, active_outcomes):
+        if outcome in _SUCCESS_OUTCOMES:
             continue
         fp = str(row.get("defect_fingerprint") or row.get("fingerprint") or "")
         if fp:
             fingerprints.append(fp)
-    repeated = [fp for fp, c in Counter(fingerprints).items() if c >= 3]
-    tokens = sum(int(r.get("tokens") or 0) for r in recent)
+    return fingerprints
+
+
+def _build_stall_reasons(*, repeated: list[str], n: int, successes: int,
+                         tokens: int) -> list[str]:
     reasons: list[str] = []
     if repeated:
         reasons.append("repeated_defect>=3")
-    if len(recent) >= 4 and successes == 0:
+    if n >= 4 and successes == 0:
         reasons.append("no_success_in_window")
-    if tokens > 0 and successes == 0 and len(recent) >= 4:
+    if tokens > 0 and successes == 0 and n >= 4:
         reasons.append("budget_burn_without_success")
-    stall = bool(reasons)
-    action = "continue"
+    return reasons
+
+
+def _decide_action(reasons: list[str], stall: bool) -> str:
     if "repeated_defect>=3" in reasons and "no_success_in_window" in reasons:
-        action = "escalate"
-    elif stall:
-        action = "replan"
+        return "escalate"
+    if stall:
+        return "replan"
+    return "continue"
+
+
+def assess(rows: list[dict], *, window: int = 8) -> dict:
+    """rows: attempt ledger 行（旧→新）。返回停滞评估。"""
+    recent = _recent_rows(rows, window)
+    if not recent:
+        return {"action": "continue", "stall": False, "reasons": ["no_data"],
+                "n": 0, "success_rate": None}
+    outcomes = [str(r.get("outcome") or "") for r in recent]
+    successes = sum(1 for o in outcomes if o in _SUCCESS_OUTCOMES)
+    # 只看「最近一次成功之后」仍活跃的失败：历史里同关三次失败后来已通过
+    # 不应继续被当成停滞；pass 行本身也不携带缺陷指纹。
+    last_ok = _last_success_index(outcomes)
+    fingerprints = _active_fingerprints(recent, outcomes, last_ok)
+    repeated = [fp for fp, c in Counter(fingerprints).items() if c >= 3]
+    tokens = sum(int(r.get("tokens") or 0) for r in recent)
+    reasons = _build_stall_reasons(
+        repeated=repeated, n=len(recent), successes=successes,
+        tokens=tokens)
+    stall = bool(reasons)
+    action = _decide_action(reasons, stall)
     return {"action": action, "stall": stall, "reasons": reasons,
             "n": len(recent),
             "success_rate": round(successes / len(recent), 3),

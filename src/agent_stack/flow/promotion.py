@@ -162,6 +162,42 @@ def _refines_problems(bb, pins: dict, refines: dict) -> tuple[dict, list[str]]:
     return out, problems
 
 
+def _resolve_refines(ws, bb, refines) -> tuple[dict, str | None]:
+    """契约 pin 细化提案裁决。返回 (refine_out, fail_code)；fail_code 非 None
+    表示应拒绝提升（与原 promote 内联分支的返回码一致）。"""
+    pins = getattr(ws, "contract_pins", None) or {}
+    if not pins:
+        return {}, None
+    # §5.10 细化提案流（B4-r2）：带契约 pin 的叶子必须附 refines 提案
+    # {key: {"guarantee":…, "assumes":…}}——程序对每个 pin key 读当前
+    # 契约跑 refines_check（方向序写死在 plan_check）；缺提案或方向
+    # 违反 → 拒。提案由父 planner 生产（提升决策点），程序只裁决。
+    if not refines:
+        return {}, "contract_refinement_required"
+    if bb is None:
+        return {}, "blackboard_unavailable"
+    refine_out, problems = _refines_problems(bb, pins, refines)
+    if problems:
+        return {}, "refines_violation:" + ";".join(problems)[:140]
+    return refine_out, None
+
+
+def _reuse_existing_intent(store, bb_root, uid: str) -> tuple[bool, str]:
+    """重入幂等：该单元已有在途/已提交 intent 时续做或返回。
+    返回 (handled, child_topic_id)；无匹配 intent 时 handled=False。"""
+    for it in read_intents(bb_root):
+        if str(it.get("origin_unit_id") or "") != uid \
+                or str(it.get("state")) not in ("prepared", "committed"):
+            continue
+        if it.get("state") == "committed":
+            return True, str(it["child_topic_id"])
+        _apply(store, it)
+        it["state"] = "committed"
+        write_intent(bb_root, it)
+        return True, str(it["child_topic_id"])
+    return False, ""
+
+
 def promote(store, bb_root, parent_name: str, ws, *, depth_cap: int,
             quiescent: bool = True, by: str = "unit",
             bb=None, refines: dict | None = None) -> tuple[bool, str]:
@@ -178,21 +214,9 @@ def promote(store, bb_root, parent_name: str, ws, *, depth_cap: int,
         return True, str(ws.promoted_to_topic_id)
     if not quiescent:
         return False, "session_not_quiescent"
-    pins = getattr(ws, "contract_pins", None) or {}
-    if pins:
-        # §5.10 细化提案流（B4-r2）：带契约 pin 的叶子必须附 refines 提案
-        # {key: {"guarantee":…, "assumes":…}}——程序对每个 pin key 读当前
-        # 契约跑 refines_check（方向序写死在 plan_check）；缺提案或方向
-        # 违反 → 拒。提案由父 planner 生产（提升决策点），程序只裁决。
-        if not refines:
-            return False, "contract_refinement_required"
-        if bb is None:
-            return False, "blackboard_unavailable"
-        refine_out, problems = _refines_problems(bb, pins, refines)
-        if problems:
-            return False, "refines_violation:" + ";".join(problems)[:140]
-    else:
-        refine_out = {}
+    refine_out, refine_error = _resolve_refines(ws, bb, refines)
+    if refine_error is not None:
+        return False, refine_error
     if int(getattr(parent, "depth", 0) or 0) + 1 > int(depth_cap):
         return False, "depth_cap"
     entries = {str(e.get("unit_id")): e
@@ -201,16 +225,9 @@ def promote(store, bb_root, parent_name: str, ws, *, depth_cap: int,
     if entry is None:
         return False, "ws_not_in_roster"
     # 重入幂等：该单元已有在途/已提交 intent → 续做或返回，绝不建第二个子容器
-    for it in read_intents(bb_root):
-        if str(it.get("origin_unit_id") or "") != uid \
-                or str(it.get("state")) not in ("prepared", "committed"):
-            continue
-        if it.get("state") == "committed":
-            return True, str(it["child_topic_id"])
-        _apply(store, it)
-        it["state"] = "committed"
-        write_intent(bb_root, it)
-        return True, str(it["child_topic_id"])
+    handled, existing_child = _reuse_existing_intent(store, bb_root, uid)
+    if handled:
+        return True, existing_child
     child = _free_name(store, f"{ws.id}-sub")
     intent = {
         "promotion_id": uuid.uuid4().hex[:12],
@@ -281,6 +298,79 @@ def _quad_promotion_id(failed_id: str) -> str:
     return f"promo-{failed_id}"
 
 
+def _count_promoted_prior(parent, store) -> int:
+    prior = 0
+    for cid in parent.children_ids or []:
+        try:
+            row = store.load(cid)
+        except Exception:  # noqa: BLE001  # noqa: swallow（坏子记录不计入提升配额，调度层另行隔离）
+            continue
+        if str((row.inherit_context or {}).get("promotion_of") or ""):
+            prior += 1
+    return prior
+
+
+def _promote_failed_leaf(store, parent_id: str, fid: str,
+                         max_units: int) -> dict | None:
+    """提升单个失败叶子。跳过（读不到/不符合条件）返回 None；成功返回
+    {"from": fid, "to": new_id}。"""
+    try:
+        failed = store.load(fid)
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到的失败叶子不提升，不猜状态）
+        return None
+    if (failed.parent_id != parent_id or failed.phase != "FAILED"
+            or failed.children_ids or failed.superseded_by
+            or failed.control_state == "retired"
+            or str(failed.execution_mode or "") == "direct"):
+        return None
+    new_id = _quad_promotion_id(fid)
+    existing = None
+    try:
+        existing = store.load(new_id)
+    except Exception:  # noqa: BLE001  # noqa: swallow（不存在即新建；存在走幂等续做）
+        existing = None
+    if existing is None:
+        spec = dict(failed.spec or {})
+        raw = {
+            "unit_id": new_id,
+            "name": new_id,
+            "goal": failed.goal,
+            "kind": spec.get("kind") or "",
+            "agent": spec.get("agent") or "",
+            "deliverable": spec.get("deliverable") or "",
+            "acceptance": spec.get("acceptance") or "",
+            "interface": spec.get("interface") or "",
+            "write_set": list(spec.get("write_set") or []),
+            "budget_share": spec.get("budget_share"),
+            "shape": "promotion",
+            "constraints": {
+                "promotion_of": fid,
+                "promotion_failure_reason":
+                    str(failed.failure_reason or "")[:500],
+                "promotion_directive": (
+                    "原叶子修复耗尽仍失败，证明粒度过大：本 Unit 必须"
+                    "先拆成更小的可独立交付子目标再执行，不得原样重试。"),
+            },
+        }
+        made = store.create_children(parent_id, [raw], append=True,
+                                    max_units=max_units)
+        existing = made[0]
+        # full 模式：强制走探索→宏观拆分，不许 direct 原样重试。
+        existing = store.update(new_id, expected_rev=existing.rev,
+                                execution_mode="full")
+    # 退役原失败分支（终态只放行退役类字段）；崩溃重入时补齐。
+    fresh = store.load(fid)
+    if not fresh.superseded_by:
+        store.update(fid, expected_rev=fresh.rev,
+                     superseded_by=new_id, control_state="retired")
+    store.append_event(parent_id, {
+        "event": COMMITTED_EVENT, "from": fid, "to": new_id,
+        "kind": "quad_failed_leaf"})
+    store.append_event(new_id, {
+        "event": "unit.promoted", "from": fid, "goal": failed.goal})
+    return {"from": fid, "to": new_id}
+
+
 def promote_failed_children(store, parent_id: str, failed_ids: list[str], *,
                             max_promotions: int = QUAD_MAX_PROMOTIONS_PER_PARENT,
                             max_units: int = 0) -> list[dict]:
@@ -291,71 +381,12 @@ def promote_failed_children(store, parent_id: str, failed_ids: list[str], *,
     不是粒度过大证据）；超过每父级终身上限的剩余失败叶子不提升。
     """
     parent = store.load(parent_id)
-    prior = 0
-    for cid in parent.children_ids or []:
-        try:
-            row = store.load(cid)
-        except Exception:  # noqa: BLE001  # noqa: swallow（坏子记录不计入提升配额，调度层另行隔离）
-            continue
-        if str((row.inherit_context or {}).get("promotion_of") or ""):
-            prior += 1
+    prior = _count_promoted_prior(parent, store)
     out: list[dict] = []
     for fid in failed_ids:
         if prior + len(out) >= max(0, int(max_promotions)):
             break
-        try:
-            failed = store.load(fid)
-        except Exception:  # noqa: BLE001  # noqa: swallow（读不到的失败叶子不提升，不猜状态）
-            continue
-        if (failed.parent_id != parent_id or failed.phase != "FAILED"
-                or failed.children_ids or failed.superseded_by
-                or failed.control_state == "retired"
-                or str(failed.execution_mode or "") == "direct"):
-            continue
-        new_id = _quad_promotion_id(fid)
-        existing = None
-        try:
-            existing = store.load(new_id)
-        except Exception:  # noqa: BLE001  # noqa: swallow（不存在即新建；存在走幂等续做）
-            existing = None
-        if existing is None:
-            spec = dict(failed.spec or {})
-            raw = {
-                "unit_id": new_id,
-                "name": new_id,
-                "goal": failed.goal,
-                "kind": spec.get("kind") or "",
-                "agent": spec.get("agent") or "",
-                "deliverable": spec.get("deliverable") or "",
-                "acceptance": spec.get("acceptance") or "",
-                "interface": spec.get("interface") or "",
-                "write_set": list(spec.get("write_set") or []),
-                "budget_share": spec.get("budget_share"),
-                "shape": "promotion",
-                "constraints": {
-                    "promotion_of": fid,
-                    "promotion_failure_reason":
-                        str(failed.failure_reason or "")[:500],
-                    "promotion_directive": (
-                        "原叶子修复耗尽仍失败，证明粒度过大：本 Unit 必须"
-                        "先拆成更小的可独立交付子目标再执行，不得原样重试。"),
-                },
-            }
-            made = store.create_children(parent_id, [raw], append=True,
-                                         max_units=max_units)
-            existing = made[0]
-            # full 模式：强制走探索→宏观拆分，不许 direct 原样重试。
-            existing = store.update(new_id, expected_rev=existing.rev,
-                                    execution_mode="full")
-        # 退役原失败分支（终态只放行退役类字段）；崩溃重入时补齐。
-        fresh = store.load(fid)
-        if not fresh.superseded_by:
-            store.update(fid, expected_rev=fresh.rev,
-                         superseded_by=new_id, control_state="retired")
-        store.append_event(parent_id, {
-            "event": COMMITTED_EVENT, "from": fid, "to": new_id,
-            "kind": "quad_failed_leaf"})
-        store.append_event(new_id, {
-            "event": "unit.promoted", "from": fid, "goal": failed.goal})
-        out.append({"from": fid, "to": new_id})
+        entry = _promote_failed_leaf(store, parent_id, fid, max_units)
+        if entry is not None:
+            out.append(entry)
     return out

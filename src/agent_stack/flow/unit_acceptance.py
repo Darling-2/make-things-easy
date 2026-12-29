@@ -75,6 +75,42 @@ def delivery_round(envelope: dict) -> int:
     return generations[0]
 
 
+def _member_identity(entry: dict, row):
+    """按工作流/子单元类型构造 identity，并给出 succeeded 与日志 label。"""
+    if entry["unit_kind"] == "workstream":
+        identity = {"state": row.state, "commands": row.verify_commands,
+                    "write_set": row.write_set, "pins": row.contract_pins,
+                    "rework_round": row.rework_round}
+        succeeded = row.state == WorkstreamState.SUCCEEDED.value
+        label = row.id
+    else:
+        identity = {"phase": row.phase, "outcome": row.terminal_outcome,
+                    "rev": row.rev}
+        succeeded = row.phase == "closed" and row.terminal_outcome == "succeeded"
+        label = row.name
+    return identity, succeeded, label
+
+
+def _check_delivery_shape(env: dict, entry: dict, row) -> list[str]:
+    """交付信封的形状/种类/路径/写集/轮次校验；失败抛 ValueError。
+
+    通过后返回去重前的文件路径列表。
+    """
+    problems = validate_envelope(env)
+    if problems or not env.get("files"):
+        raise ValueError("invalid_delivery:" + ";".join(problems))
+    if env.get("unit_kind") != entry["unit_kind"]:
+        raise ValueError("delivery_kind_mismatch")
+    paths = [f["path"] for f in env["files"]]
+    if len(paths) != len(set(paths)):
+        raise ValueError("duplicate_delivery_path")
+    if entry["unit_kind"] == "workstream" and set(paths) != set(row.write_set):
+        raise ValueError("delivery_write_set_mismatch")
+    if entry["unit_kind"] == "workstream" and delivery_round(env) != row.rework_round:
+        raise ValueError("delivery_generation_stale")
+    return paths
+
+
 def snapshot(ctx) -> dict:
     store, unit, bb = ctx.store, ctx.unit, ctx.bb
     topic = store.load(unit)
@@ -94,17 +130,7 @@ def snapshot(ctx) -> dict:
         if row is None:
             failures.append({"id": uid, "note": "roster_member_missing"})
             continue
-        if entry["unit_kind"] == "workstream":
-            identity = {"state": row.state, "commands": row.verify_commands,
-                        "write_set": row.write_set, "pins": row.contract_pins,
-                        "rework_round": row.rework_round}
-            succeeded = row.state == WorkstreamState.SUCCEEDED.value
-            label = row.id
-        else:
-            identity = {"phase": row.phase, "outcome": row.terminal_outcome,
-                        "rev": row.rev}
-            succeeded = row.phase == "closed" and row.terminal_outcome == "succeeded"
-            label = row.name
+        identity, succeeded, label = _member_identity(entry, row)
         item = {"unit_id": uid, "identity": identity}
         evidence.append(item)
         if not succeeded:
@@ -112,18 +138,7 @@ def snapshot(ctx) -> dict:
             continue
         try:
             env = bb.read_delivery(uid)
-            problems = validate_envelope(env)
-            if problems or not env.get("files"):
-                raise ValueError("invalid_delivery:" + ";".join(problems))
-            if env.get("unit_kind") != entry["unit_kind"]:
-                raise ValueError("delivery_kind_mismatch")
-            paths = [f["path"] for f in env["files"]]
-            if len(paths) != len(set(paths)):
-                raise ValueError("duplicate_delivery_path")
-            if entry["unit_kind"] == "workstream" and set(paths) != set(row.write_set):
-                raise ValueError("delivery_write_set_mismatch")
-            if entry["unit_kind"] == "workstream" and delivery_round(env) != row.rework_round:
-                raise ValueError("delivery_generation_stale")
+            paths = _check_delivery_shape(env, entry, row)
             item["delivery"] = env
             item["files"] = {rel: _file_sha(workspace, rel) for rel in paths}
             item["file_modes"] = {rel: (workspace / rel).stat().st_mode & 0o777

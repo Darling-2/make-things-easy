@@ -274,6 +274,58 @@ def _obs_job_sort_key(item: dict) -> tuple[int, float]:
     return (tier, -ts)
 
 
+def _obs_local_job_entry(topic_dir: Path, tid: str, task: dict,
+                          meta: dict) -> dict | None:
+    """把单条 ledger 任务映射成看板 job 条目；id 不合法返回 None。"""
+    jid = f"{topic_dir.name}.{tid}"
+    if not OBS_JOB_RE.fullmatch(jid):
+        return None
+    # 账本里没有开始时间，用 created_at/updated_at 兜底；
+    # 都没有就用 ledger 的 mtime——**不编时间**。
+    start = task.get("created_at") or task.get("started_at")
+    finish = task.get("updated_at") or task.get("finished_at")
+    job = {
+        "id": jid,
+        "goal": task.get("goal") or "",
+        "state": task.get("state") or "?",
+        "stage": task.get("stage") or "",
+        "topic": topic_dir.name,
+        "tier": meta.get("tier") or "",
+        "priority": task.get("priority") or "",
+        "created_at": start or "",
+        "started_at": start or "",
+        "finished_at": finish or "",
+        "attempts": task.get("attempts") or 0,
+    }
+    # **用任务自己的时间，不用 ledger.json 的 mtime。**
+    # 任何一次 ledger 写入（比如 `topic pause`）都会把 mtime 刷成"现在"，
+    # 于是三天前的任务看起来像刚刚跑过——实测 02:28 所有 ledger 被
+    # 统一 touch，20 个旧任务全被判定为"6 小时内"。
+    mt = _obs_ts(finish) or _obs_ts(start) or 0.0
+    if not mt:
+        try:
+            mt = (topic_dir / "ledger.json").stat().st_mtime
+        except OSError:  # noqa: swallow（文件刚被删，跳过这一个）
+            mt = 0.0
+    return {"job": job, "jid": jid, "path": topic_dir / "ledger.json",
+            "mtime": mt}
+
+
+def _obs_live_window_hours() -> float:
+    try:
+        return float(os.environ.get("AGENT_STACK_OBS_WINDOW_H", "6"))
+    except (TypeError, ValueError):  # noqa: swallow（配错就用默认值）
+        return 6.0
+
+
+def _obs_job_is_live(item: dict, cutoff: float) -> bool:
+    state = str(item["job"].get("state") or "")
+    # 非终态的一律保留（正在跑的不能因为时间被藏掉）
+    if state not in OBS_DONE_STATES:
+        return True
+    return item["mtime"] >= cutoff
+
+
 def _obs_local_jobs() -> list[dict]:
     """把**本系统的 pipeline 任务**映射成 job。
 
@@ -307,58 +359,16 @@ def _obs_local_jobs() -> list[dict]:
         for tid, t in tasks.items():
             if not isinstance(t, dict):
                 continue
-            jid = f"{d.name}.{tid}"
-            if not OBS_JOB_RE.fullmatch(jid):
-                continue
-            # 账本里没有开始时间，用 created_at/updated_at 兜底；
-            # 都没有就用 ledger 的 mtime——**不编时间**。
-            start = t.get("created_at") or t.get("started_at")
-            finish = t.get("updated_at") or t.get("finished_at")
-            job = {
-                "id": jid,
-                "goal": t.get("goal") or "",
-                "state": t.get("state") or "?",
-                "stage": t.get("stage") or "",
-                "topic": d.name,
-                "tier": meta.get("tier") or "",
-                "priority": t.get("priority") or "",
-                "created_at": start or "",
-                "started_at": start or "",
-                "finished_at": finish or "",
-                "attempts": t.get("attempts") or 0,
-            }
-            # **用任务自己的时间，不用 ledger.json 的 mtime。**
-            # 任何一次 ledger 写入（比如 `topic pause`）都会把 mtime 刷成"现在"，
-            # 于是三天前的任务看起来像刚刚跑过——实测 02:28 所有 ledger 被
-            # 统一 touch，20 个旧任务全被判定为"6 小时内"。
-            mt = _obs_ts(finish) or _obs_ts(start) or 0.0
-            if not mt:
-                try:
-                    mt = (d / "ledger.json").stat().st_mtime
-                except OSError:  # noqa: swallow（文件刚被删，跳过这一个）
-                    mt = 0.0
-            out.append({"job": job, "jid": jid, "path": d / "ledger.json",
-                        "mtime": mt})
+            entry = _obs_local_job_entry(d, tid, t, meta)
+            if entry is not None:
+                out.append(entry)
     # **只显示最近有动静的，或者还没结束的。**
     # 之前把 topics 里所有历史任务都列出来：实测 20 张卡里 18 张是几天前的
     # 测试产物（alpha.md / beta.md），看板上看起来"系统做了很多事"，
     # 实际上全是空的。看板的第一职责是回答"现在在干什么"，
     # 历史归档不该占满首屏。窗口可用 AGENT_STACK_OBS_WINDOW_H 调。
-    try:
-        window_h = float(os.environ.get("AGENT_STACK_OBS_WINDOW_H", "6"))
-    except (TypeError, ValueError):  # noqa: swallow（配错就用默认值）
-        window_h = 6.0
-    cutoff = time.time() - window_h * 3600
-    live = []
-    for item in out:
-        job = item["job"]
-        state = str(job.get("state") or "")
-        # 非终态的一律保留（正在跑的不能因为时间被藏掉）
-        if state not in OBS_DONE_STATES:
-            live.append(item)
-            continue
-        if item["mtime"] >= cutoff:
-            live.append(item)
+    cutoff = time.time() - _obs_live_window_hours() * 3600
+    live = [item for item in out if _obs_job_is_live(item, cutoff)]
     live.sort(key=_obs_job_sort_key)
     return live
 
@@ -469,6 +479,53 @@ def _obs_norm_msg(raw: dict, jid: str, idx: int) -> dict:
     }
 
 
+def _obs_unique_node_id(node: dict, used: set[str]) -> None:
+    base = node["id"]
+    suffix = 2
+    while node["id"] in used:      # 历史坏数据里 seq 可能重复，保证边不断
+        node["id"] = f"{base}.{suffix}"
+        suffix += 1
+    used.add(node["id"])
+
+
+def _obs_node_parent(node: dict, nodes: list[dict], last_pm: str | None,
+                     prev: str | None) -> str | None:
+    frm, to = node["from"], node["to"]
+    kind, task = node["kind"], node["task"]
+    if frm == "pm":
+        if kind in ("dispatch", "handoff") and to != "human":
+            parent = last_pm or prev
+            node["depth"] = 1
+            return parent
+        if to == "human" and kind == "decision":
+            node["depth"] = 0
+            return prev
+    elif to == "pm" and kind == "report":
+        for old in reversed(nodes):
+            if (old["kind"] == "dispatch" and old["to"] == frm
+                    and old["task"] == task):
+                node["depth"] = 2
+                return old["id"]
+        node["depth"] = 2
+        return last_pm or prev
+    node["depth"] = 1
+    return prev
+
+
+def _obs_mark_running(nodes: list[dict], job_state: str) -> None:
+    # running 只属于"当前正在推进的那一条"：最后一条派发，或最后一条报告
+    #（job 仍未终态）。历史节点不挂流动边框。
+    if job_state != "running" or not nodes:
+        return
+    last = nodes[-1]
+    dispatch = (last["from"] == "pm" and last["to"] != "human"
+                and last["kind"] in ("dispatch", "handoff"))
+    report = (last["from"] != "pm" and last["to"] == "pm"
+              and last["kind"] == "report")
+    if dispatch or report:
+        last["running"] = True
+
+
 def _obs_nodes(jid: str, raw_msgs: list[dict], job_state: str) -> tuple[list[dict], list[dict]]:
     """构建确定性 GitTree：parent/depth 只由消息序列决定。"""
     nodes: list[dict] = []
@@ -478,51 +535,16 @@ def _obs_nodes(jid: str, raw_msgs: list[dict], job_state: str) -> tuple[list[dic
     prev: str | None = None
     for idx, raw in enumerate(raw_msgs):
         node = _obs_norm_msg(raw, jid, idx)
-        base = node["id"]
-        suffix = 2
-        while node["id"] in used:      # 历史坏数据里 seq 可能重复，保证边不断
-            node["id"] = f"{base}.{suffix}"
-            suffix += 1
-        used.add(node["id"])
-        frm, to = node["from"], node["to"]
-        kind, task = node["kind"], node["task"]
-        if frm == "pm" and kind in ("dispatch", "handoff") and to != "human":
-            parent = last_pm or prev
-            node["depth"] = 1
-        elif frm != "pm" and to == "pm" and kind == "report":
-            parent = None
-            for old in reversed(nodes):
-                if (old["kind"] == "dispatch" and old["to"] == frm
-                        and old["task"] == task):
-                    parent = old["id"]
-                    break
-            if parent is None:
-                parent = last_pm or prev
-            node["depth"] = 2
-        elif frm == "pm" and to == "human" and kind == "decision":
-            parent = prev
-            node["depth"] = 0
-        else:
-            parent = prev
-            node["depth"] = 1
+        _obs_unique_node_id(node, used)
+        parent = _obs_node_parent(node, nodes, last_pm, prev)
         node["parent"] = parent
         nodes.append(node)
         if parent:
             edges.append({"from": parent, "to": node["id"]})
-        if frm == "pm":
+        if node["from"] == "pm":
             last_pm = node["id"]
         prev = node["id"]
-
-    # running 只属于"当前正在推进的那一条"：最后一条派发，或最后一条报告
-    #（job 仍未终态）。历史节点不挂流动边框。
-    if job_state == "running" and nodes:
-        last = nodes[-1]
-        dispatch = (last["from"] == "pm" and last["to"] != "human"
-                    and last["kind"] in ("dispatch", "handoff"))
-        report = (last["from"] != "pm" and last["to"] == "pm"
-                  and last["kind"] == "report")
-        if dispatch or report:
-            last["running"] = True
+    _obs_mark_running(nodes, job_state)
     return nodes, edges
 
 
@@ -800,8 +822,7 @@ def _obs_bridge_tail(home_root: Path, n: int = 40) -> list[str]:
         return []
 
 
-def _obs_events(jobs: list[dict], life: dict, v1: dict,
-                home_root: Path) -> list[dict]:
+def _obs_team_events(jobs: list[dict]) -> list[dict]:
     events: list[dict] = []
     for job in jobs:
         for n in job["nodes"]:
@@ -813,6 +834,11 @@ def _obs_events(jobs: list[dict], life: dict, v1: dict,
                 "kind": f'{n["kind"]}/{n["status"]}',
                 "text": _obs_text(f'{n["from"]}→{n["to"]} {n["summary"]}', 400),
             })
+    return events
+
+
+def _obs_life_events(life: dict) -> list[dict]:
+    events: list[dict] = []
     for a in life.get("attempts") or []:
         events.append({
             "ts": a.get("at") or "",
@@ -832,6 +858,11 @@ def _obs_events(jobs: list[dict], life: dict, v1: dict,
             "text": _obs_text(
                 f'落地 {x.get("attempt") or ""} {x.get("problem") or ""}', 300),
         })
+    return events
+
+
+def _obs_queue_events(v1: dict) -> list[dict]:
+    events: list[dict] = []
     for m in v1.get("messages") or []:
         events.append({
             "ts": m.get("ts") or "",
@@ -843,6 +874,11 @@ def _obs_events(jobs: list[dict], life: dict, v1: dict,
                 f'{m.get("from") or "?"}→{m.get("to") or "?"} '
                 f'{m.get("content") or ""}', 400),
         })
+    return events
+
+
+def _obs_bridge_events(home_root: Path) -> list[dict]:
+    events: list[dict] = []
     for line in _obs_bridge_tail(home_root):
         ts = ""
         m = re.match(r"^\[?(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)", line)
@@ -856,6 +892,10 @@ def _obs_events(jobs: list[dict], life: dict, v1: dict,
             "kind": "log",
             "text": _obs_text(line, 300),
         })
+    return events
+
+
+def _obs_cap_events(events: list[dict]) -> list[dict]:
     events.sort(key=lambda e: _obs_ts(e.get("ts")), reverse=True)
     if len(events) <= OBS_EVENT_LIMIT:
         return events
@@ -874,6 +914,16 @@ def _obs_events(jobs: list[dict], life: dict, v1: dict,
     out = reserved + rest[:OBS_EVENT_LIMIT - len(reserved)]
     out.sort(key=lambda e: _obs_ts(e.get("ts")), reverse=True)
     return out
+
+
+def _obs_events(jobs: list[dict], life: dict, v1: dict,
+                home_root: Path) -> list[dict]:
+    events: list[dict] = []
+    events.extend(_obs_team_events(jobs))
+    events.extend(_obs_life_events(life))
+    events.extend(_obs_queue_events(v1))
+    events.extend(_obs_bridge_events(home_root))
+    return _obs_cap_events(events)
 
 
 def _obs_collect() -> dict:

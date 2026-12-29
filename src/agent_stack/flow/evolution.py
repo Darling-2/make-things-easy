@@ -417,6 +417,53 @@ def select_next(*, weak_themes: set | None = None,
     return best
 
 
+def _history_problem_index(existing: dict, ts: float) -> list[tuple[str, float]]:
+    """构建历史问题列表；终局超过冷却期的同类问题不再抑制重提。"""
+    history_problems: list[tuple[str, float]] = []
+    for p in existing.values():
+        closed_ts = float(p.get("closed_ts") or 0)
+        if p["state"] in TERMINAL_STATES and closed_ts and \
+                ts - closed_ts > REVISIT_COOLDOWN_S:
+            continue  # 冷却期满：不再抑制同类重提
+        history_problems.append((str(p.get("problem") or ""), ts))
+    return history_problems
+
+
+def _evaluate_new_proposal(raw, existing: dict,
+                           history_problems: list[tuple[str, float]],
+                           ts: float):
+    """判定单条新提案。
+
+    返回：
+      ("skip", None)：非 dict，静默跳过（原循环无 suppressed 记录）；
+      ("suppress", reason_row)：需要计入 suppressed；
+      ("accept", pid, problem)：可入账。
+    """
+    if not isinstance(raw, dict):
+        return "skip", None
+    pid = str(raw.get("id") or "")
+    problem = str(raw.get("problem") or "")
+    if not pid or not problem:
+        return "suppress", {"id": pid, "reason": "缺 id/problem"}
+    cur = existing.get(pid)
+    if cur and cur["state"] not in TERMINAL_STATES:
+        return "suppress", {"id": pid, "reason":
+                            f"已在账（state={cur['state']}）"}
+    if cur and cur["state"] in TERMINAL_STATES:
+        closed_ts = float(cur.get("closed_ts") or
+                          cur.get("proposed_ts") or 0)
+        if ts - closed_ts <= REVISIT_COOLDOWN_S:
+            return "suppress", {"id": pid, "reason":
+                                f"终局 {cur['state']} 冷却期内，"
+                                "不重复提案"}
+    nov = novelty(problem, [h for h, _ in history_problems])
+    if not nov["novel"]:
+        return "suppress", {"id": pid, "reason":
+                            f"与历史提案相似度 {nov['max_similarity']}"
+                            "（新颖度不足）"}
+    return "accept", (pid, problem)
+
+
 def record_proposals(new: list[dict], *, now: float | None = None,
                      path: Path | None = None) -> dict:
     """新提案入账。返回 {added, suppressed:[{id,reason}], persisted}。
@@ -427,43 +474,19 @@ def record_proposals(new: list[dict], *, now: float | None = None,
     """
     ts = _now_ts(now)
     existing = _fold(_read_events(path))
-    history_problems: list[tuple[str, float]] = []
-    for p in existing.values():
-        closed_ts = float(p.get("closed_ts") or 0)
-        if p["state"] in TERMINAL_STATES and closed_ts and \
-                ts - closed_ts > REVISIT_COOLDOWN_S:
-            continue  # 冷却期满：不再抑制同类重提
-        history_problems.append((str(p.get("problem") or ""), ts))
+    history_problems = _history_problem_index(existing, ts)
     added: list[dict] = []
     suppressed: list[dict] = []
     events: list[dict] = []
     for raw in new or []:
-        if not isinstance(raw, dict):
+        action, payload = _evaluate_new_proposal(
+            raw, existing, history_problems, ts)
+        if action == "skip":
             continue
-        pid = str(raw.get("id") or "")
-        problem = str(raw.get("problem") or "")
-        if not pid or not problem:
-            suppressed.append({"id": pid, "reason": "缺 id/problem"})
+        if action == "suppress":
+            suppressed.append(payload)
             continue
-        cur = existing.get(pid)
-        if cur and cur["state"] not in TERMINAL_STATES:
-            suppressed.append({"id": pid, "reason":
-                               f"已在账（state={cur['state']}）"})
-            continue
-        if cur and cur["state"] in TERMINAL_STATES:
-            closed_ts = float(cur.get("closed_ts") or
-                              cur.get("proposed_ts") or 0)
-            if ts - closed_ts <= REVISIT_COOLDOWN_S:
-                suppressed.append({"id": pid, "reason":
-                                   f"终局 {cur['state']} 冷却期内，"
-                                   "不重复提案"})
-                continue
-        nov = novelty(problem, [h for h, _ in history_problems])
-        if not nov["novel"]:
-            suppressed.append({"id": pid, "reason":
-                               f"与历史提案相似度 {nov['max_similarity']}"
-                               "（新颖度不足）"})
-            continue
+        pid, problem = payload
         # 字段表与 normalize/autonomy 投影共用单一事实源
         # （autonomy_roles.PROPOSAL_FIELDS），不在这里再写一份白名单。
         from agent_stack.flow.autonomy_roles import PROPOSAL_FIELDS
@@ -607,14 +630,15 @@ def reconcile(store, *, now: float | None = None,
     return {"reconciled": done, "count": len(done)}
 
 
-def summary(*, now: float | None = None,
-            path: Path | None = None) -> dict:
-    """一页进化状态：各状态计数、待选 Top、战绩、最近终局。"""
-    rows = proposals(path=path)
+def _count_states(rows: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for p in rows:
         counts[p["state"]] = counts.get(p["state"], 0) + 1
-    record = track_record(rows)
+    return counts
+
+
+def _pending_top(rows: list[dict], record, now) -> list[dict]:
+    """待选提案打分并按分数降序（最多由调用方截断）。"""
     pend = []
     for p in rows:
         if p["state"] != "proposed":
@@ -629,37 +653,77 @@ def summary(*, now: float | None = None,
                      "risk_grade": scored["risk_grade"],
                      "why": scored["why"]})
     pend.sort(key=lambda x: -x["score"])
+    return pend
+
+
+def _recent_terminal(rows: list[dict]) -> list[dict]:
+    """终局提案按关闭/提议时间倒序。"""
     recent = [p for p in rows if p["state"] in TERMINAL_STATES]
     recent.sort(key=lambda p: -(p.get("closed_ts") or
                                 p.get("proposed_ts") or 0))
+    return recent
+
+
+def _revisit_times(recent: list[dict], ts: float) -> list[float]:
+    """仍在冷却期内的终局提案的可重提时间戳（> 当前）。"""
+    return [float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S
+            for p in recent
+            if float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S > ts]
+
+
+def _starvation_reason(eligible_n: int, human_n: int,
+                       pend: list[dict], counts: dict[str, int]) -> str:
+    """枯竭自证：没有合格提案时说清为什么。"""
+    if eligible_n:
+        return ""
+    if human_n and human_n == len(pend):
+        return "待选提案全部点名冻结区，等人批"
+    if pend:
+        return "待选提案均不合格（reject/冻结），等新提案"
+    if counts.get("selected"):
+        return "无待选提案，已立项提案在飞，等对账结局"
+    return "无待选提案，等 explorer/manager 下一轮产出"
+
+
+def _stalled_in_flight(rows: list[dict], ts: float) -> list[dict]:
+    """selected 超过 14 天无结局的在飞提案。"""
+    return [{"id": p["id"], "topic": p.get("topic", ""),
+             "days": round((ts - float(p.get("selected_ts") or
+                                       p.get("proposed_ts") or ts))
+                           / 86400, 1)}
+            for p in rows if p["state"] == "selected"
+            and ts - float(p.get("selected_ts") or
+                           p.get("proposed_ts") or ts) > 14 * 86400]
+
+
+def _recent_outcomes(recent: list[dict]) -> list[dict]:
+    return [{"id": p["id"], "state": p["state"],
+             "topic": p.get("topic", ""),
+             "problem": str(p.get("problem") or "")[:120],
+             "outcome": p.get("outcome") or {}}
+            for p in recent[:10]]
+
+
+def summary(*, now: float | None = None,
+            path: Path | None = None) -> dict:
+    """一页进化状态：各状态计数、待选 Top、战绩、最近终局。"""
+    rows = proposals(path=path)
+    counts = _count_states(rows)
+    record = track_record(rows)
+    pend = _pending_top(rows, record, now)
+    recent = _recent_terminal(rows)
     # 枯竭自证：没有合格提案时说清为什么、下次何时可能有，
     # 而不是只报一个空队列（查过真没有 vs 结构性枯竭要分开）。
     ts = _now_ts(now)
     eligible_n = sum(1 for x in pend if x["eligible"])
     human_n = sum(1 for x in pend if x["needs_human"])
-    revisit = [float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S
-               for p in recent
-               if float(p.get("closed_ts") or 0) + REVISIT_COOLDOWN_S > ts]
-    if eligible_n:
-        starvation = ""
-    elif human_n and human_n == len(pend):
-        starvation = "待选提案全部点名冻结区，等人批"
-    elif pend:
-        starvation = "待选提案均不合格（reject/冻结），等新提案"
-    elif counts.get("selected"):
-        starvation = "无待选提案，已立项提案在飞，等对账结局"
-    else:
-        starvation = "无待选提案，等 explorer/manager 下一轮产出"
+    revisit = _revisit_times(recent, ts)
+    starvation = _starvation_reason(
+        eligible_n, human_n, pend, counts)
     # 在飞停滞（Progress Ledger 语义）：selected 超过 14 天无
     # 结局的提案单独点名——立项了不等于在推进，manager 应复盘
     # 是 topic 卡住还是对账漏了，而不是只看 in_flight 计数。
-    stalled = [{"id": p["id"], "topic": p.get("topic", ""),
-                "days": round((ts - float(p.get("selected_ts") or
-                                          p.get("proposed_ts") or ts))
-                              / 86400, 1)}
-               for p in rows if p["state"] == "selected"
-               and ts - float(p.get("selected_ts") or
-                              p.get("proposed_ts") or ts) > 14 * 86400]
+    stalled = _stalled_in_flight(rows, ts)
     diagnostics = {
         "eligible_pending": eligible_n,
         "needs_human_pending": human_n,
@@ -673,11 +737,6 @@ def summary(*, now: float | None = None,
         "diagnostics": diagnostics,
         "pending_top": pend[:10],
         "track_record": record,
-        "recent_outcomes": [
-            {"id": p["id"], "state": p["state"],
-             "topic": p.get("topic", ""),
-             "problem": str(p.get("problem") or "")[:120],
-             "outcome": p.get("outcome") or {}}
-            for p in recent[:10]],
+        "recent_outcomes": _recent_outcomes(recent),
         "ledger": str(path or ledger_path()),
     }

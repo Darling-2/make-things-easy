@@ -153,8 +153,66 @@ def life_activity(since_ts: float) -> dict:
     return {"integrated": integ, "attempts": att}
 
 
+def _quad_node_activity(topic: str, node: Path, since_ts: float) -> dict | None:
+    try:
+        unit = PSTATE.JsonState(node).read("unit.json")
+        rows = PSTATE.JsonState(node).read_lines("events.jsonl")
+    except Exception:  # noqa: BLE001  # noqa: swallow（单节点坏文件跳过，其余仍统计）
+        return None
+    last_ts = None
+    for row in reversed(rows):
+        try:
+            last_ts = datetime.strptime(
+                str(row.get("ts") or "")[:19],
+                "%Y-%m-%d %H:%M:%S").timestamp()
+            break
+        except Exception:  # noqa: BLE001  # noqa: swallow（坏时间行继续找更早一行）
+            continue
+    if last_ts is None or last_ts < since_ts:
+        return None
+    return {
+        "topic": topic,
+        "task": str(unit.get("unit_id") or node.name),
+        "state": str(unit.get("phase") or ""),
+        "goal": str(unit.get("goal") or "")[:80],
+    }
+
+
+def _quad_topic_activity(d: Path, since_ts: float) -> list[dict]:
+    nodes = d / "nodes"
+    out: list[dict] = []
+    for node in sorted(nodes.iterdir()) if nodes.is_dir() else []:
+        if not node.is_dir():
+            continue
+        item = _quad_node_activity(d.name, node, since_ts)
+        if item is not None:
+            out.append(item)
+    return out
+
+
+def _ledger_topic_activity(d: Path, since_ts: float) -> list[dict]:
+    led = d / "ledger.json"
+    if not led.is_file():
+        return []
+    try:
+        tasks = (json.loads(led.read_text(encoding="utf-8")) or {}).get("tasks") or {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本损坏/正在被写就跳过这个 topic：日报宁可少一行，不该整份生成失败）
+        return []
+    out: list[dict] = []
+    for tid, v in tasks.items():
+        try:
+            ts = datetime.strptime(str(v.get("updated_at"))[:19],
+                                   "%Y-%m-%d %H:%M:%S").timestamp()
+        except Exception:  # noqa: BLE001  # noqa: swallow（updated_at 格式异常就跳过这条任务；它只用于筛选窗口，不该让整个 topic 统计失败）
+            continue
+        if ts >= since_ts:
+            out.append({"topic": d.name, "task": tid, "state": v.get("state"),
+                        "goal": str(v.get("goal") or "")[:80]})
+    return out
+
+
 def topics_activity(since_ts: float) -> list[dict]:
-    out = []
+    out: list[dict] = []
     for d in sorted(TOPICS.iterdir()) if TOPICS.is_dir() else []:
         if not d.is_dir():
             continue
@@ -165,55 +223,35 @@ def topics_activity(since_ts: float) -> list[dict]:
         if str((meta or {}).get("engine_version") or "") == QUAD_ENGINE:
             # Quad topic 没有 ledger.json：活动来自各节点 events.jsonl 的
             # 最后一条时间戳，不能因为没有旧账本就整题消失。
-            nodes = d / "nodes"
-            for node in sorted(nodes.iterdir()) if nodes.is_dir() else []:
-                if not node.is_dir():
-                    continue
-                try:
-                    unit = PSTATE.JsonState(node).read("unit.json")
-                    rows = PSTATE.JsonState(node).read_lines("events.jsonl")
-                except Exception:  # noqa: BLE001  # noqa: swallow（单节点坏文件跳过，其余仍统计）
-                    continue
-                last_ts = None
-                for row in reversed(rows):
-                    try:
-                        last_ts = datetime.strptime(
-                            str(row.get("ts") or "")[:19],
-                            "%Y-%m-%d %H:%M:%S").timestamp()
-                        break
-                    except Exception:  # noqa: BLE001  # noqa: swallow（坏时间行继续找更早一行）
-                        continue
-                if last_ts is None or last_ts < since_ts:
-                    continue
-                out.append({
-                    "topic": d.name,
-                    "task": str(unit.get("unit_id") or node.name),
-                    "state": str(unit.get("phase") or ""),
-                    "goal": str(unit.get("goal") or "")[:80],
-                })
-            continue
-        led = d / "ledger.json"
-        if not led.is_file():
-            continue
-        try:
-            tasks = (json.loads(led.read_text(encoding="utf-8")) or {}).get("tasks") or {}
-        except Exception:  # noqa: BLE001  # noqa: swallow（账本损坏/正在被写就跳过这个 topic：日报宁可少一行，不该整份生成失败）
-            continue
-        for tid, v in tasks.items():
-            try:
-                ts = datetime.strptime(str(v.get("updated_at"))[:19],
-                                       "%Y-%m-%d %H:%M:%S").timestamp()
-            except Exception:  # noqa: BLE001  # noqa: swallow（updated_at 格式异常就跳过这条任务；它只用于筛选窗口，不该让整个 topic 统计失败）
-                continue
-            if ts >= since_ts:
-                out.append({"topic": d.name, "task": tid, "state": v.get("state"),
-                            "goal": str(v.get("goal") or "")[:80]})
+            out.extend(_quad_topic_activity(d, since_ts))
+        else:
+            out.extend(_ledger_topic_activity(d, since_ts))
     return out
 
 
-def health() -> dict:
-    """系统现状：canary 8 项 + 失败单元 + 资源。"""
-    h: dict = {}
+def _retry_flaky_canary(canary, rows: list[dict]) -> list[str]:
+    flaky: list[str] = []
+    bad = [r for r in rows if not r["ok"]]
+    if not bad:
+        return flaky
+    specs = {t[0]: t for t in canary.tasks()}
+    for r in bad:
+        t = specs.get(r["id"])
+        if not t:
+            continue
+        try:
+            rr = PEXEC.run(t[2], shell=True, capture_output=True,
+                           text=True, timeout=t[3], cwd=str(STACK))
+            if rr.returncode == 0:
+                r["ok"] = True
+                r["tail"] = "首次失败，重跑通过（判为抖动）"
+                flaky.append(r["id"])
+        except Exception:  # noqa: BLE001  # noqa: swallow（抖动重跑本身失败就保留首次的失败结论；不覆盖原判定，也不中断 canary）
+            pass
+    return flaky
+
+
+def _canary_health() -> tuple[dict, str]:
     try:
         import canary
         rows = canary.run()
@@ -221,38 +259,32 @@ def health() -> dict:
         # （内存/负载/端口占用）。2026-10-31 18:48 实测：invariants 在
         # 一次运行里失败，30 秒后单独跑 100/0 全过。不重跑就会把抖动
         # 报成"退化"，而假警报比漏报更伤——报告没人信了。
-        flaky = []
-        bad = [r for r in rows if not r["ok"]]
-        if bad:
-            specs = {t[0]: t for t in canary.tasks()}
-            for r in bad:
-                t = specs.get(r["id"])
-                if not t:
-                    continue
-                try:
-                    rr = PEXEC.run(t[2], shell=True, capture_output=True,
-                                        text=True, timeout=t[3], cwd=str(STACK))
-                    if rr.returncode == 0:
-                        r["ok"] = True
-                        r["tail"] = "首次失败，重跑通过（判为抖动）"
-                        flaky.append(r["id"])
-                except Exception:  # noqa: BLE001  # noqa: swallow（抖动重跑本身失败就保留首次的失败结论；不覆盖原判定，也不中断 canary）
-                    pass
+        flaky = _retry_flaky_canary(canary, rows)
         ok, why = canary.check(rows)
-        h["canary"] = {"passed": sum(1 for r in rows if r["ok"]), "total": len(rows),
-                       "regressed": not ok, "why": why, "flaky": flaky,
-                       "fails": [r["id"] for r in rows if not r["ok"]],
-                       # 带上失败项的尾部输出：只写 id 的话，事后完全没法
-                       # 判断是"真坏了"还是"当时机器忙"（18:48 就吃过这个亏）。
-                       "fails_detail": [f"{r['id']}（rc={r['rc']}）：{r['tail'][:80]}"
-                                        for r in rows if not r["ok"]]}
+        info = {
+            "passed": sum(1 for r in rows if r["ok"]), "total": len(rows),
+            "regressed": not ok, "why": why, "flaky": flaky,
+            "fails": [r["id"] for r in rows if not r["ok"]],
+            # 带上失败项的尾部输出：只写 id 的话，事后完全没法
+            # 判断是"真坏了"还是"当时机器忙"（18:48 就吃过这个亏）。
+            "fails_detail": [f"{r['id']}（rc={r['rc']}）：{r['tail'][:80]}"
+                             for r in rows if not r["ok"]],
+        }
         core = next((r for r in rows if r["id"] == "core"), None)
         m = re.search(r"通过 (\d+) / 失败 (\d+)", core["tail"]) if core else None
-        h["test_core"] = f"{m.group(1)}/{int(m.group(1)) + int(m.group(2))}" if m else "?"
+        test_core = (f"{m.group(1)}/{int(m.group(1)) + int(m.group(2))}"
+                     if m else "?")
+        return info, test_core
     except Exception as exc:  # noqa: BLE001
-        h["canary"] = {"passed": -1, "total": 8, "regressed": False,
-                       "why": f"canary 跑不起来：{type(exc).__name__}: {exc}", "fails": []}
-        h["test_core"] = "?"
+        return ({"passed": -1, "total": 8, "regressed": False,
+                 "why": f"canary 跑不起来：{type(exc).__name__}: {exc}",
+                 "fails": []}, "?")
+
+
+def health() -> dict:
+    """系统现状：canary 8 项 + 失败单元 + 资源。"""
+    h: dict = {}
+    h["canary"], h["test_core"] = _canary_health()
     failed = sh("systemctl", "--user", "list-units", "--state=failed",
                 "--no-legend", "--plain")
     h["failed_units"] = [l.split()[0] for l in failed.splitlines() if l.strip()]
@@ -412,6 +444,69 @@ def judge(ev: dict) -> dict:
 
 
 # ── 报告 ────────────────────────────────────────────────────
+def _render_verdict_head(v: dict) -> list[str]:
+    if not v:
+        return ["## 一句话", "", "（判定模型不可用，本报告只有确定性证据）", ""]
+    lines = ["## 一句话", "", f"**{v.get('system_impact')}** — {v.get('summary', '')}", ""]
+    # 判定者是谁必须写出来：这是唯一会下"系统变差了"这种结论的地方，
+    # 报告里没有出处的话，人只能选择信或不信。
+    _am = v.get("auditor_model") or ""
+    if _am:
+        _tail = f"家族 {v.get('auditor_family') or '?'}"
+        if v.get("auditor_rank"):
+            _tail += f"，rank {float(v['auditor_rank']):.0f}"
+        if v.get("auditor_degraded"):
+            _tail += f"，**降级**：{str(v['auditor_degraded'])[:60]}"
+        lines += [f"判定者：`{_am}`（{_tail}）", ""]
+    return lines
+
+
+def _render_health_section(h: dict) -> list[str]:
+    c = h["canary"]
+    return [
+        "## 系统现状（测出来的）", "",
+        f"- canary：{c['passed']}/{c['total']}"
+        + ("　**退化**" if c.get("regressed") else "　无退化")
+        + (f"（失败：{'; '.join(c.get('fails_detail') or c['fails'])}）"
+           if c.get("fails") else "")
+        + (f"　抖动重跑通过：{', '.join(c['flaky'])}" if c.get("flaky") else ""),
+        f"- test-core：{h.get('test_core')}",
+        f"- 失败单元：{', '.join(h['failed_units']) if h['failed_units'] else '无'}",
+        f"- 内存可用 {h.get('mem_available_mb')}MB｜负载 {h.get('load') or '未知'}"
+        f"｜温度 {h.get('temp_c')}℃｜磁盘 {h.get('disk_used_pct')}%", ""]
+
+
+def _render_commits_section(cs: list[dict], v: dict) -> list[str]:
+    if not cs:
+        return ["## 今天改了什么", "", "（窗口内没有提交）", ""]
+    vd = {str(x.get("target")): x for x in (v.get("verdicts") or [])}
+    lines = ["## 今天改了什么", "",
+             "| 时间 | 提交 | 作者 | 改了什么 | 文件 | 影响 | 建议 |",
+             "|---|---|---|---|---|---|---|"]
+    for x in cs[:30]:
+        j = vd.get(x["sha"], {})
+        flag = ("**越权改冻结区**" if x["frozen_by_auto"]
+                else ("（人工动冻结区）" if x["frozen"] else ""))
+        lines.append(f"| {x['at']} | `{x['sha']}` | {x['author']} | "
+                     f"{x['subject'][:46]} {flag} | {x['nfiles']} | "
+                     f"{j.get('impact', '-')} | {j.get('action', '-')} |")
+    lines.append("")
+    return lines
+
+
+def _render_attempts_section(ev: dict) -> list[str]:
+    att = ev["life"]["attempts"]
+    if not att:
+        return []
+    from collections import Counter
+    cnt = Counter(a.get("verdict") for a in att)
+    lines = ["## 自主线的尝试", "", f"- {len(att)} 次：{dict(cnt)}"]
+    for x in ev["life"]["integrated"][:6]:
+        lines.append(f"- 落地 `{x.get('commit')}` {', '.join(x.get('files') or [])[:60]}")
+    lines.append("")
+    return lines
+
+
 def render(ev: dict, v: dict) -> str:
     h = ev["health"]
     cs = ev["commits"]
@@ -420,58 +515,10 @@ def render(ev: dict, v: dict) -> str:
              f"提交 {len(cs)} 个｜自主线落地 {len(ev['life']['integrated'])} 件｜"
              f"尝试 {len(ev['life']['attempts'])} 次")
     L.append("")
-    if v:
-        L += ["## 一句话", "", f"**{v.get('system_impact')}** — {v.get('summary', '')}", ""]
-        # 判定者是谁必须写出来：这是唯一会下"系统变差了"这种结论的地方，
-        # 报告里没有出处的话，人只能选择信或不信。
-        _am = v.get("auditor_model") or ""
-        if _am:
-            _tail = f"家族 {v.get('auditor_family') or '?'}"
-            if v.get("auditor_rank"):
-                _tail += f"，rank {float(v['auditor_rank']):.0f}"
-            if v.get("auditor_degraded"):
-                _tail += f"，**降级**：{str(v['auditor_degraded'])[:60]}"
-            L += [f"判定者：`{_am}`（{_tail}）", ""]
-    else:
-        L += ["## 一句话", "", "（判定模型不可用，本报告只有确定性证据）", ""]
-
-    c = h["canary"]
-    L += ["## 系统现状（测出来的）", "",
-          f"- canary：{c['passed']}/{c['total']}"
-          + ("　**退化**" if c.get("regressed") else "　无退化")
-          + (f"（失败：{'; '.join(c.get('fails_detail') or c['fails'])}）"
-             if c.get("fails") else "")
-          + (f"　抖动重跑通过：{', '.join(c['flaky'])}" if c.get("flaky") else ""),
-          f"- test-core：{h.get('test_core')}",
-          f"- 失败单元：{', '.join(h['failed_units']) if h['failed_units'] else '无'}",
-          f"- 内存可用 {h.get('mem_available_mb')}MB｜负载 {h.get('load') or '未知'}"
-          f"｜温度 {h.get('temp_c')}℃｜磁盘 {h.get('disk_used_pct')}%", ""]
-
-    L += ["## 今天改了什么", ""]
-    if not cs:
-        L += ["（窗口内没有提交）", ""]
-    else:
-        vd = {str(x.get("target")): x for x in (v.get("verdicts") or [])}
-        L += ["| 时间 | 提交 | 作者 | 改了什么 | 文件 | 影响 | 建议 |",
-              "|---|---|---|---|---|---|---|"]
-        for x in cs[:30]:
-            j = vd.get(x["sha"], {})
-            flag = ("**越权改冻结区**" if x["frozen_by_auto"]
-                    else ("（人工动冻结区）" if x["frozen"] else ""))
-            L.append(f"| {x['at']} | `{x['sha']}` | {x['author']} | "
-                     f"{x['subject'][:46]} {flag} | {x['nfiles']} | "
-                     f"{j.get('impact', '-')} | {j.get('action', '-')} |")
-        L.append("")
-
-    att = ev["life"]["attempts"]
-    if att:
-        from collections import Counter
-        cnt = Counter(a.get("verdict") for a in att)
-        L += ["## 自主线的尝试", "",
-              f"- {len(att)} 次：{dict(cnt)}"]
-        for x in ev["life"]["integrated"][:6]:
-            L.append(f"- 落地 `{x.get('commit')}` {', '.join(x.get('files') or [])[:60]}")
-        L.append("")
+    L += _render_verdict_head(v)
+    L += _render_health_section(h)
+    L += _render_commits_section(cs, v)
+    L += _render_attempts_section(ev)
 
     if v.get("risks"):
         L += ["## 需要你看的", ""] + [f"- {r}" for r in v["risks"][:5]] + [""]

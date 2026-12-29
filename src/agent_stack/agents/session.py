@@ -977,6 +977,42 @@ class _ModelLease:
     llm: Any
 
 
+def _inject_mcp_tools(full: str, log: Callable[[str], None]) -> str:
+    try:
+        from agent_stack.gateways.mcp_tools import cached_surface
+        from agent_stack.gateways.mcp_tools import tool_prompt_block
+        _surface = cached_surface()
+        if _surface.servers or _surface.errors:
+            _block = tool_prompt_block(_surface.tools(),
+                                       errors=_surface.errors,
+                                       cli_hint=True)
+            if _block:
+                full = f"{full}\n\n{_block}"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
+        log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
+    return full
+
+
+def _resolve_sandbox_note(role: str, sandbox: bool,
+                          log: Callable[[str], None]
+                          ) -> tuple[bool, str, SessionResult | None]:
+    """返回 (sandbox, sandbox_note, 提前失败结果)；required 沙箱不可用时给失败。"""
+    if not sandbox:
+        return sandbox, "", None
+    from agent_stack.core import sandbox_policy as SPOLICY
+    enabled, required, sandbox_why = SPOLICY.decision()
+    if required:
+        from agent_stack.runtime import sandbox as SANDBOX
+        try:
+            SANDBOX.require_quad_sandbox()
+        except SANDBOX.SandboxUnavailable as exc:
+            return sandbox, "", SessionResult(rc=1, out=str(exc), error=str(exc))
+    if not enabled:
+        log(f"  ! {role} 沙箱按平台策略关闭：{sandbox_why}")
+        return False, "off", None
+    return True, "on", None
+
+
 def _prepare_inner(role: str, prompt: str, cwd: Path | str, *,
                    timeout: int, difficulty: str,
                    session: tuple[str, str] | None,
@@ -1038,39 +1074,16 @@ def _prepare_inner(role: str, prompt: str, cwd: Path | str, *,
 
     envelope = _CliEnvelope(_manifest_local, _manifest)
 
-    try:
-        from agent_stack.gateways.mcp_tools import cached_surface
-        from agent_stack.gateways.mcp_tools import tool_prompt_block
-        _surface = cached_surface()
-        if _surface.servers or _surface.errors:
-            _block = tool_prompt_block(_surface.tools(),
-                                       errors=_surface.errors,
-                                       cli_hint=True)
-            if _block:
-                full = f"{full}\n\n{_block}"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 清单注入失败不阻断会话，日志留痕）
-        log(f"  ! MCP 工具清单注入失败（会话照常）：{exc}")
+    full = _inject_mcp_tools(full, log)
 
     guard_modes = _guardrail_modes(log)
     input_hits = _input_prescreen(full, log) \
         if "input" in guard_modes else []
 
-    sandbox_note = ""
-    if sandbox:
-        from agent_stack.core import sandbox_policy as SPOLICY
-        enabled, required, sandbox_why = SPOLICY.decision()
-        if required:
-            from agent_stack.runtime import sandbox as SANDBOX
-            try:
-                SANDBOX.require_quad_sandbox()
-            except SANDBOX.SandboxUnavailable as exc:
-                return SessionResult(rc=1, out=str(exc), error=str(exc))
-        if not enabled:
-            log(f"  ! {role} 沙箱按平台策略关闭：{sandbox_why}")
-            sandbox = False
-            sandbox_note = "off"
-        else:
-            sandbox_note = "on"
+    sandbox, sandbox_note, sandbox_error = _resolve_sandbox_note(
+        role, sandbox, log)
+    if sandbox_error is not None:
+        return sandbox_error
 
     return _InnerPrep(
         role=role, prompt=prompt, cwd=cwd, t_start=t_start,
@@ -1382,23 +1395,22 @@ class _AttemptLoop:
         except Exception:  # noqa: BLE001  # noqa: swallow（判定失败 = 按本地保底）
             return False
 
-    def _maybe_failover(self) -> None:
-        if not (self.can_failover and (self.upstreamish or self.garbage)
-                and not self.external_busy):
-            return
-        _FAIL = self._FAIL
+    def _current_family(self) -> str:
         fam = ""
         try:
             _, provs2 = _get_llm()
             fam = provs2.family(self.model) if provs2 else ""
         except Exception:  # noqa: BLE001
             fam = ""
-        self._report(self.model, "model" if self.garbage else "gateway",
-                     (self.out or "")[:200])
+        return fam
+
+    def _release_lease(self) -> None:
         try:
             self.llm.release(self.lease.hold_key)
         except Exception:  # noqa: swallow（释放失败也会到期回收）
             pass
+
+    def _acquire_alternative(self, fam: str) -> str:
         alt = ""
         try:
             e2 = self.llm.acquire(
@@ -1410,31 +1422,47 @@ class _AttemptLoop:
             alt = str((e2 or {}).get("model") or "")
         except Exception as exc:  # noqa: BLE001
             self.log(f"  ! 换模型失败：{type(exc).__name__}: {exc}")
+        return alt
+
+    def _retry_with_alternative(self, alt: str, fam: str) -> None:
         left = self._remaining()
-        if alt and alt != self.model and (not self.deadline or left >= 60):
+        if not (alt and alt != self.model
+                and (not self.deadline or left >= 60)):
+            return
+        hp2 = ""
+        try:
+            _, provs2 = _get_llm()
+            hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
+        except Exception:  # noqa: BLE001
             hp2 = ""
-            try:
-                _, provs2 = _get_llm()
-                hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
-            except Exception:  # noqa: BLE001
-                hp2 = ""
-            reason = "模型输出不可用" if self.garbage else "上游不可用"
-            kind_s = _FAIL.classify(self.out, garbage=self.garbage).kind
-            self.log(f"  ↻ {reason}（{self.model}，{kind_s}），换 {alt} 重试一次"
-                     f"（家族 {fam or '?'} 已排除）")
-            self.model, self.hp = alt, hp2
-            self.t_start = time.time()
-            self.resume_id = ""
-            self.rc, self.out = self.executor.execute(
-                self.executor.build("", self.model, self.hp),
-                (left if self.deadline else self.timeout), self.t_start, "")
-            self.out = self.prep.envelope.unwrap(self.out, self.rc)
-            self.log(f"  ← {self.role} 换模型后结束 rc={self.rc} "
-                     f"（{round(time.time() - self.t_start, 1)}s，"
-                     f"输出 {len(self.out or '')} 字）")
-            if self.rc == 0 and _looks_like_garbage(self.out):
-                self.rc = 1
-                self.log("  ! 换模型后仍是垃圾回答（音频标签/canned 垃圾）：如实记这一轮失败")
+        reason = "模型输出不可用" if self.garbage else "上游不可用"
+        kind_s = self._FAIL.classify(self.out, garbage=self.garbage).kind
+        self.log(f"  ↻ {reason}（{self.model}，{kind_s}），换 {alt} 重试一次"
+                 f"（家族 {fam or '?'} 已排除）")
+        self.model, self.hp = alt, hp2
+        self.t_start = time.time()
+        self.resume_id = ""
+        self.rc, self.out = self.executor.execute(
+            self.executor.build("", self.model, self.hp),
+            (left if self.deadline else self.timeout), self.t_start, "")
+        self.out = self.prep.envelope.unwrap(self.out, self.rc)
+        self.log(f"  ← {self.role} 换模型后结束 rc={self.rc} "
+                 f"（{round(time.time() - self.t_start, 1)}s，"
+                 f"输出 {len(self.out or '')} 字）")
+        if self.rc == 0 and _looks_like_garbage(self.out):
+            self.rc = 1
+            self.log("  ! 换模型后仍是垃圾回答（音频标签/canned 垃圾）：如实记这一轮失败")
+
+    def _maybe_failover(self) -> None:
+        if not (self.can_failover and (self.upstreamish or self.garbage)
+                and not self.external_busy):
+            return
+        fam = self._current_family()
+        self._report(self.model, "model" if self.garbage else "gateway",
+                     (self.out or "")[:200])
+        self._release_lease()
+        alt = self._acquire_alternative(fam)
+        self._retry_with_alternative(alt, fam)
 
     def run(self, *, timeout: int, difficulty: str) -> None:
         self.timeout = timeout

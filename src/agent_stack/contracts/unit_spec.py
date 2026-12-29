@@ -35,6 +35,59 @@ def cognitive_type(kind: str, goal: str = "") -> str:
     return "think"
 
 
+def _coerce_budget_share(value):
+    """budget_share 非空时转 float；非法/空值归一为 None。"""
+    try:
+        return float(value) if value != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _select_ports(raw: dict, contract: dict) -> dict:
+    """ports 优先取 raw，空 dict 时回退 contract。"""
+    ports = raw.get("ports") if isinstance(raw.get("ports"), dict) else {}
+    if not ports:
+        ports = contract.get("ports") if isinstance(
+            contract.get("ports"), dict) else {}
+    return ports
+
+
+def _normalize_write_set(value) -> list[str]:
+    if not isinstance(value, list):
+        value = []
+    return [str(x) for x in value if str(x).strip()][:32]
+
+
+def _normalize_shape(value) -> str:
+    shape = str(value or "").strip().lower()
+    if shape not in WORK_SHAPES:
+        shape = ""
+    return shape
+
+
+def _normalize_signals(raw_signals) -> dict:
+    signals = {}
+    if isinstance(raw_signals, dict):
+        for key in _SIGNAL_KEYS:
+            try:
+                signals[key] = round(
+                    max(0.0, min(1.0, float(raw_signals[key]))), 4)
+            except (KeyError, TypeError, ValueError):  # noqa: swallow（坏信号键丢弃，其余保留）
+                continue
+    return signals
+
+
+def _normalize_estimates(raw_estimates) -> dict:
+    estimates = {}
+    if isinstance(raw_estimates, dict):
+        for key in ("calls", "tokens", "wall_s", "files"):
+            try:
+                estimates[key] = max(0.0, float(raw_estimates[key]))
+            except (KeyError, TypeError, ValueError):  # noqa: swallow（坏信号键丢弃，其余保留）
+                continue
+    return estimates
+
+
 def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
     """把子 Unit 契约归一成一等 spec；旧记录缺字段时保持空值而非编造。"""
     raw = raw if isinstance(raw, dict) else {}
@@ -62,36 +115,12 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
             return ""
         return str(value or "")
 
-    budget_share = pick("budget_share")
-    try:
-        budget_share = float(budget_share) if budget_share != "" else None
-    except (TypeError, ValueError):
-        budget_share = None
-    ports = raw.get("ports") if isinstance(raw.get("ports"), dict) else {}
-    if not ports:
-        ports = contract.get("ports") if isinstance(contract.get("ports"), dict) else {}
-    write_set = pick("write_set")
-    if not isinstance(write_set, list):
-        write_set = []
-    shape = str(pick("shape") or "").strip().lower()
-    if shape not in WORK_SHAPES:
-        shape = ""
-    raw_signals = pick("signals")
-    signals = {}
-    if isinstance(raw_signals, dict):
-        for key in _SIGNAL_KEYS:
-            try:
-                signals[key] = round(max(0.0, min(1.0, float(raw_signals[key]))), 4)
-            except (KeyError, TypeError, ValueError):  # noqa: swallow（坏信号键丢弃，其余保留）
-                continue
-    raw_estimates = pick("estimates")
-    estimates = {}
-    if isinstance(raw_estimates, dict):
-        for key in ("calls", "tokens", "wall_s", "files"):
-            try:
-                estimates[key] = max(0.0, float(raw_estimates[key]))
-            except (KeyError, TypeError, ValueError):  # noqa: swallow（坏信号键丢弃，其余保留）
-                continue
+    budget_share = _coerce_budget_share(pick("budget_share"))
+    ports = _select_ports(raw, contract)
+    write_set = _normalize_write_set(pick("write_set"))
+    shape = _normalize_shape(pick("shape"))
+    signals = _normalize_signals(pick("signals"))
+    estimates = _normalize_estimates(pick("estimates"))
     return {
         "schema": SPEC_SCHEMA,
         "name": text("name"),
@@ -112,7 +141,7 @@ def normalize_spec(raw: dict | None, *, goal: str = "") -> dict:
         "estimates": estimates,
         "risk": pick("risk"),
         "uncertainty": pick("uncertainty"),
-        "write_set": [str(x) for x in write_set if str(x).strip()][:32],
+        "write_set": write_set,
         "ports": {
             "inputs": normalize_ports(
                 ports.get("inputs") if isinstance(ports.get("inputs"), list)

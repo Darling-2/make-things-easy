@@ -121,10 +121,86 @@ def fix_toolsets(c: dict) -> tuple[bool, str]:
     return True, f"cli toolset → {len(LEAN_TOOLSETS)} 个"
 
 
+def _check_profile(c: dict, name: str, pending: dict) -> int:
+    # --check 是这套系统唯一的体检入口，必须先算完再决定说什么。
+    # 原来把"没有 pending 就 continue"放在这里之前，而 check 模式下
+    # fb_changed/ts_changed 恒为 False —— 于是只要辅助调用都已关闭，
+    # 就直接打印"回退链正常"走人，`has_auto` 永远检查不到。
+    # 而回退链里含 auto:* 正是会话被判 error 的直接原因。
+    fbs = c.get("fallback_providers") or []
+    has_auto = any(str((f or {}).get("model", "")).startswith("auto:") for f in fbs)
+    pt = (c.get("platform_toolsets") or {}).get("cli")
+    lean = isinstance(pt, list) and len(pt) <= len(LEAN_TOOLSETS) + 2
+    if pending or has_auto or not lean:
+        print(f"  ! {name}: 开着 {', '.join(pending) or '—'}"
+              f"{'，回退链含 auto:*' if has_auto else ''}"
+              f"{'，cli toolset 未收窄' if not lean else ''}")
+        return 1
+    print(f"  · {name}: 辅助调用已关闭，回退链无 auto:*，cli toolset 已收窄")
+    return 0
+
+
+def _apply_profile_fixes(p, c: dict, name: str, pending: dict,
+                         fb_changed: bool, fb_note: str,
+                         ts_changed: bool, ts_note: str, yaml_mod) -> int:
+    if not pending and not fb_changed and not ts_changed:
+        print(f"  · {name}: 交互式辅助调用都已关闭，{fb_note or '回退链正常'}")
+        return 0
+    for v in pending.values():
+        v["enabled"] = False
+    p.write_text(yaml_mod.safe_dump(c, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    bits = []
+    if pending:
+        bits.append(f"关闭 {', '.join(pending)}")
+    if fb_changed:
+        bits.append(fb_note)
+    if ts_changed:
+        bits.append(ts_note)
+    print(f"  ✓ {name}: {'；'.join(bits)}")
+    return 1
+
+
+def _process_profile(name: str, p, check: bool, yaml_mod) -> tuple[int, int]:
+    """处理单个 profile。返回 (修改数增量, 问题数增量)；读不到/不存在返回 (0,0)。"""
+    if not p.exists():
+        return 0, 0
+    try:
+        c = yaml_mod.safe_load(p.read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ✗ {name}: 读不出来（{exc}）")
+        return 0, 0
+    comp = c.setdefault("compression", {})
+    aux = c.setdefault("auxiliary", {})
+    # 这几个辅助角色都要**吃整段对话**：review（回合终检）、
+    # approval（工具审批分类）、title_generation（会话标题）、
+    # triage_specifier（一句话扩写）。它们的模型窗口一旦小于系统提示，
+    # 每个调用都会失败，而失败会顺着 fallback_providers 一路回退，
+    # 最后把整个会话判成 error：
+    #   "This conversation is too long for auto:reviewer ..."
+    # 一次性会话不需要它们，全部关掉。
+    todo = {"compression": comp}
+    for k in ("review", "approval", "title_generation",
+              "triage_specifier", "background_review"):
+        todo[k] = aux.setdefault(k, {})
+    fb_changed, fb_note = (False, "")
+    ts_changed, ts_note = (False, "")
+    if not check:
+        fb_changed, fb_note = fix_fallbacks(c)
+        ts_changed, ts_note = fix_toolsets(c)
+    pending = {k: v for k, v in todo.items() if v.get("enabled") is not False}
+
+    if check:
+        return 0, _check_profile(c, name, pending)
+
+    changed = _apply_profile_fixes(
+        p, c, name, pending, fb_changed, fb_note, ts_changed, ts_note, yaml_mod)
+    return changed, 0
+
+
 def main() -> int:
     check = "--check" in sys.argv
     try:
-        import yaml
+        import yaml as yaml_mod
     except Exception as exc:  # noqa: BLE001
         print(f"跳过（没有 yaml 模块：{exc}）")
         return 0
@@ -133,67 +209,9 @@ def main() -> int:
     issues = 0
     for name in TARGETS:
         p = HERMES / "profiles" / name / "config.yaml"
-        if not p.exists():
-            continue
-        try:
-            c = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        except Exception as exc:  # noqa: BLE001
-            print(f"  ✗ {name}: 读不出来（{exc}）")
-            continue
-        comp = c.setdefault("compression", {})
-        aux = c.setdefault("auxiliary", {})
-        # 这几个辅助角色都要**吃整段对话**：review（回合终检）、
-        # approval（工具审批分类）、title_generation（会话标题）、
-        # triage_specifier（一句话扩写）。它们的模型窗口一旦小于系统提示，
-        # 每个调用都会失败，而失败会顺着 fallback_providers 一路回退，
-        # 最后把整个会话判成 error：
-        #   "This conversation is too long for auto:reviewer ..."
-        # 一次性会话不需要它们，全部关掉。
-        todo = {"compression": comp}
-        for k in ("review", "approval", "title_generation",
-                  "triage_specifier", "background_review"):
-            todo[k] = aux.setdefault(k, {})
-        fb_changed, fb_note = (False, "")
-        ts_changed, ts_note = (False, "")
-        if not check:
-            fb_changed, fb_note = fix_fallbacks(c)
-            ts_changed, ts_note = fix_toolsets(c)
-        pending = {k: v for k, v in todo.items() if v.get("enabled") is not False}
-
-        if check:
-            # --check 是这套系统唯一的体检入口，必须先算完再决定说什么。
-            # 原来把"没有 pending 就 continue"放在这里之前，而 check 模式下
-            # fb_changed/ts_changed 恒为 False —— 于是只要辅助调用都已关闭，
-            # 就直接打印"回退链正常"走人，`has_auto` 永远检查不到。
-            # 而回退链里含 auto:* 正是会话被判 error 的直接原因。
-            fbs = c.get("fallback_providers") or []
-            has_auto = any(str((f or {}).get("model", "")).startswith("auto:") for f in fbs)
-            pt = (c.get("platform_toolsets") or {}).get("cli")
-            lean = isinstance(pt, list) and len(pt) <= len(LEAN_TOOLSETS) + 2
-            if pending or has_auto or not lean:
-                issues += 1
-                print(f"  ! {name}: 开着 {', '.join(pending) or '—'}"
-                      f"{'，回退链含 auto:*' if has_auto else ''}"
-                      f"{'，cli toolset 未收窄' if not lean else ''}")
-            else:
-                print(f"  · {name}: 辅助调用已关闭，回退链无 auto:*，cli toolset 已收窄")
-            continue
-
-        if not pending and not fb_changed and not ts_changed:
-            print(f"  · {name}: 交互式辅助调用都已关闭，{fb_note or '回退链正常'}")
-            continue
-        for v in pending.values():
-            v["enabled"] = False
-        p.write_text(yaml.safe_dump(c, allow_unicode=True, sort_keys=False), encoding="utf-8")
-        bits = []
-        if pending:
-            bits.append(f"关闭 {', '.join(pending)}")
-        if fb_changed:
-            bits.append(fb_note)
-        if ts_changed:
-            bits.append(ts_note)
-        print(f"  ✓ {name}: {'；'.join(bits)}")
-        changed += 1
+        delta_changed, delta_issues = _process_profile(name, p, check, yaml_mod)
+        changed += delta_changed
+        issues += delta_issues
 
     if not check:
         print(f"  共修改 {changed} 个 profile")

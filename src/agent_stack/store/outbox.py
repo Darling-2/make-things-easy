@@ -540,6 +540,38 @@ class Outbox:
         except Exception:  # noqa: BLE001  # noqa: swallow（看板提示清不掉不影响审批结果）
             pass
 
+    def _validate_approved_content(self, topic: str, row: dict,
+                                   approved: bool) -> None:
+        # 内容校验只闸批准：拒绝是安全方向，产物已变/已丢时人仍
+        # 必须能把包关掉，否则坏包永久卡在 awaiting。
+        if not approved:
+            return
+        if row.get("action_sha256"):
+            body = json.dumps(row.get("action") or {}, ensure_ascii=False,
+                              sort_keys=True, separators=(",", ":"))
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            if digest != row.get("action_sha256"):
+                raise ValueError("审批动作已改变，旧审批包不能放行")
+            return
+        manifest = row.get("manifest")
+        if not isinstance(manifest, list) or not manifest:
+            raise ValueError(
+                "审批包 manifest 为空/形状不对，拒绝放行，"
+                "请重新生成审批包")
+        root = (self.store.dir(topic) / "workspace").resolve()
+        for entry in manifest:
+            if (not isinstance(entry, dict)
+                    or not entry.get("path")
+                    or not entry.get("sha256")):
+                raise ValueError(
+                    "审批包 manifest 条目形状不对，请重新生成审批包")
+            p = (root / str(entry["path"])).resolve()
+            if not p.is_relative_to(root) or not p.is_file():
+                raise ValueError("产物越界或丢失，请重新生成审批包")
+            digest = _file_sha256(p)
+            if digest != entry["sha256"]:
+                raise ValueError("产物已改变，旧审批包不能放行")
+
     def decide(self, topic: str, item: str, *, approved: bool,
                who: str = "") -> dict:
         """审批裁决：仅 awaiting_approval 可迁移（锁内复核，并发后写者报错）。
@@ -561,33 +593,7 @@ class Outbox:
                     f"outbox 项已裁决/已执行，不可重复 decide："
                     f"state={state or '(空)'} "
                     f"executed={bool(row.get('executed'))}（id={item}）")
-            # 内容校验只闸批准：拒绝是安全方向，产物已变/已丢时人仍
-            # 必须能把包关掉，否则坏包永久卡在 awaiting。
-            if approved and row.get("action_sha256"):
-                body = json.dumps(row.get("action") or {}, ensure_ascii=False,
-                                  sort_keys=True, separators=(",", ":"))
-                digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-                if digest != row.get("action_sha256"):
-                    raise ValueError("审批动作已改变，旧审批包不能放行")
-            elif approved:
-                manifest = row.get("manifest")
-                if not isinstance(manifest, list) or not manifest:
-                    raise ValueError(
-                        "审批包 manifest 为空/形状不对，拒绝放行，"
-                        "请重新生成审批包")
-                root = (self.store.dir(topic) / "workspace").resolve()
-                for entry in manifest:
-                    if (not isinstance(entry, dict)
-                            or not entry.get("path")
-                            or not entry.get("sha256")):
-                        raise ValueError(
-                            "审批包 manifest 条目形状不对，请重新生成审批包")
-                    p = (root / str(entry["path"])).resolve()
-                    if not p.is_relative_to(root) or not p.is_file():
-                        raise ValueError("产物越界或丢失，请重新生成审批包")
-                    digest = _file_sha256(p)
-                    if digest != entry["sha256"]:
-                        raise ValueError("产物已改变，旧审批包不能放行")
+            self._validate_approved_content(topic, row, approved)
             row.update(state="approved" if approved else "rejected",
                        decided_at=now(), decided_by=str(who or "")[:200],
                        executed=False)

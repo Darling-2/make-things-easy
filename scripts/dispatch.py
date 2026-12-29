@@ -42,21 +42,15 @@ ADVISOR_TRIES = int(os.environ.get("AGENT_STACK_DISPATCH_TRIES") or 3)
 ADVISOR_BRISK_MS = 8000
 
 
-def _pick_models(limit: int | None = None) -> list[str]:
-    """选几个**免费、在网关目录里、实测不慢**的顾问候选。
+def _fetch_advisor_data() -> tuple[list | None, object, dict]:
+    """拉取候选行、在册目录、延迟账本；首个失败即返回 None 行。
 
-    排序不是简单的能力榜：
-      1. 有实测延迟且 p95 ≤ 8s 的排最前（短 JSON 要的是"回得来"）；
-      2. 没有延迟样本的按能力榜顺序放在中间（给新模型机会）；
-      3. 实测很慢的排最后（只在前面都不可用时才试）。
-    只取免费条目：调度顾问是系统自身开销，不该悄悄产生付费调用。
-    同一模型名只留一次——单一出口下不同供应商标签打的是同一个网关请求。
+    每个数据源的失败降级语义不同，吞异常注释也各自保留。
     """
-    limit = ADVISOR_TRIES if limit is None else int(limit)
     try:
         rows = POL.available("dispatcher", max_score=ADVISOR_MAX_SCORE)
     except Exception:  # noqa: BLE001  # noqa: swallow（策略读不到就当没有）
-        return []
+        return None, None, {}
     try:
         known = POL.catalog_models()
     except Exception:  # noqa: BLE001  # noqa: swallow（目录读不到就不做"模型还在不在册"的过滤，宁多不漏）
@@ -65,7 +59,11 @@ def _pick_models(limit: int | None = None) -> list[str]:
         lat = usage.latency(min_calls=2)
     except Exception:  # noqa: BLE001  # noqa: swallow（延迟账本读不到就按无延迟数据排序）
         lat = {}
+    return rows, known, lat
 
+
+def _rank_advisor_rows(rows: list, known: object, lat: dict) -> tuple[list, list, list]:
+    """按延迟把免费候选分成 brisk / unknown / slow 三组，brisk 组内部排序。"""
     free = [r for r in rows
             if r.get("free") is True
             and (not known or str(r.get("model") or "") in known)]
@@ -77,15 +75,37 @@ def _pick_models(limit: int | None = None) -> list[str]:
     unknown = [r for r in free if not int(lat.get(str(r.get("model") or "")) or 0)]
     slow = [r for r in free
             if int(lat.get(str(r.get("model") or "")) or 0) > ADVISOR_BRISK_MS]
+    return briskm, unknown, slow
 
+
+def _dedupe_model_names(ordered: list, limit: int) -> list[str]:
+    """按给定顺序取模型名，去重并在达到 limit 时截断。"""
     out: list[str] = []
-    for r in briskm + unknown + slow:
+    for r in ordered:
         m = str(r.get("model") or "")
         if m and m not in out:
             out.append(m)
         if len(out) >= limit:
             break
     return out
+
+
+def _pick_models(limit: int | None = None) -> list[str]:
+    """选几个**免费、在网关目录里、实测不慢**的顾问候选。
+
+    排序不是简单的能力榜：
+      1. 有实测延迟且 p95 ≤ 8s 的排最前（短 JSON 要的是"回得来"）；
+      2. 没有延迟样本的按能力榜顺序放在中间（给新模型机会）；
+      3. 实测很慢的排最后（只在前面都不可用时才试）。
+    只取免费条目：调度顾问是系统自身开销，不该悄悄产生付费调用。
+    同一模型名只留一次——单一出口下不同供应商标签打的是同一个网关请求。
+    """
+    limit = ADVISOR_TRIES if limit is None else int(limit)
+    rows, known, lat = _fetch_advisor_data()
+    if rows is None:
+        return []
+    briskm, unknown, slow = _rank_advisor_rows(rows, known, lat)
+    return _dedupe_model_names(briskm + unknown + slow, limit)
 
 
 def _record(topic: str, decision: dict, runnable: list[dict],

@@ -227,6 +227,80 @@ def _order(rows: list[dict], producer_provider: str) -> list[dict]:
     )
 
 
+def _auditor_attempts(lo: float, hi: float, avoid_family: bool,
+                      require_independent: bool) -> list[tuple]:
+    """降级尝试序列：(lo, hi, excl_fam, cross_prov, why)。
+
+    独立仲裁在跨家族序列前两项之后追加一条"保持档位下限"的尝试；
+    显式关闭家族隔离时只有一条不排除生产者家族的尝试。
+    """
+    if not avoid_family:
+        return [(lo, hi, False, True, "按配置不排除生产者家族")]
+    attempts = [
+        (lo, hi, True, True, "档位内跨家族跨厂商"),
+        (lo, hi, True, False, "档位内跨家族（放弃跨厂商）"),
+        (0.0, 100.0, True, True, "跨家族但不限档位（档位内全在冷却）"),
+        (lo, 100.0, False, False, "只保档位下限（没有别的家族可用）"),
+    ]
+    if require_independent:
+        # 仲裁可用更高档裁判，但不降 rank 下限，也不退回生产者/原裁判家族。
+        attempts = attempts[:2] + [
+            (lo, 100.0, True, True, "独立仲裁（保持档位下限）")]
+    return attempts
+
+
+def _auditor_degraded(*, unknown: bool, unregistered: bool,
+                      cross_family: bool, why: str, baseline_why: str,
+                      avoid_family: bool) -> bool:
+    """降级标记：未知生产者/未登记闸门/未跨家族/偏离首选尝试/显式不隔离。"""
+    return bool(unknown or unregistered or not cross_family
+                or why != baseline_why or not avoid_family)
+
+
+def _auditor_why(*, gate: str, unregistered: bool, unknown: bool,
+                 avoid_family: bool, why: str) -> str:
+    """把闸门未登记、生产者未知、未隔离三条前缀拼到本次尝试说明前。"""
+    return ((("闸门 %r 未登记，按 execute 档跑；" % gate)
+             if unregistered else "")
+            + ("实现者模型未知，无法验证跨家族；" if unknown else "")
+            + ("按配置未启用跨家族隔离；" if not avoid_family else "")
+            + why)
+
+
+def _auditor_candidate_summaries(rows: list[dict]) -> list[dict]:
+    return [{"model": str(r.get("model") or ""),
+             "provider": str(r.get("provider") or ""),
+             "family": str(r.get("family") or ""),
+             "score": float(r.get("score") or 0)}
+            for r in rows[:3]]
+
+
+def _auditor_result(top: dict, rows: list[dict], *, gate: str,
+                    unregistered: bool, unknown: bool, avoid_family: bool,
+                    baseline_why: str, why: str, p_fam: str,
+                    p_prov: str) -> dict:
+    """选中首个可用候选后组装 choose_auditor 的返回 dict。"""
+    fam = str(top.get("family") or model_family(top.get("model") or ""))
+    prov = str(top.get("provider") or "")
+    cross_family = bool(p_fam and fam != p_fam)
+    return {
+        "model": str(top.get("model") or ""),
+        "provider": prov,
+        "family": fam,
+        "score": float(top.get("score") or 0),
+        "cross_family": cross_family,
+        "cross_provider": bool(p_prov and prov != p_prov),
+        "degraded": _auditor_degraded(
+            unknown=unknown, unregistered=unregistered,
+            cross_family=cross_family, why=why,
+            baseline_why=baseline_why, avoid_family=avoid_family),
+        "why": _auditor_why(gate=gate, unregistered=unregistered,
+                            unknown=unknown, avoid_family=avoid_family,
+                            why=why),
+        "candidates": _auditor_candidate_summaries(rows),
+    }
+
+
 def choose_auditor(producer_model: str = "", gate: str = "execute",
                    need_cross_family: bool = True,
                    exclude_family_extra: str = "",
@@ -301,48 +375,18 @@ def choose_auditor(producer_model: str = "", gate: str = "execute",
             rows = [r for r in rows if str(r.get("provider") or "") != p_prov] or rows
         return _order(rows, p_prov)
 
-    if not avoid_family:
-        # 用户明确要求“暂不换模型家族”：保留档位与跨厂商偏好，但不排除
-        # 生产者家族。此时 cross_family 必然为 False，审计里要能看见。
-        attempts = [(lo, hi, False, True, "按配置不排除生产者家族")]
-    else:
-        attempts = [
-            (lo, hi, True, True, "档位内跨家族跨厂商"),
-            (lo, hi, True, False, "档位内跨家族（放弃跨厂商）"),
-            (0.0, 100.0, True, True, "跨家族但不限档位（档位内全在冷却）"),
-            (lo, 100.0, False, False, "只保档位下限（没有别的家族可用）"),
-        ]
-        if require_independent:
-            # 仲裁可用更高档裁判，但不降 rank 下限，也不退回生产者/原裁判家族。
-            attempts = attempts[:2] + [
-                (lo, 100.0, True, True, "独立仲裁（保持档位下限）")]
+    # 用户明确要求“暂不换模型家族”：保留档位与跨厂商偏好，但不排除
+    # 生产者家族。此时 cross_family 必然为 False，审计里要能看见。
+    attempts = _auditor_attempts(lo, hi, avoid_family, require_independent)
+    baseline_why = attempts[0][4]
     for lo_, hi_, excl_fam, cross_prov, why in attempts:
         rows = _collect(lo_, hi_, excl_fam, cross_prov)
         if not rows:
             continue
-        top = rows[0]
-        fam = str(top.get("family") or model_family(top.get("model") or ""))
-        prov = str(top.get("provider") or "")
-        cross_family = bool(p_fam and fam != p_fam)
-        return {
-            "model": str(top.get("model") or ""),
-            "provider": prov,
-            "family": fam,
-            "score": float(top.get("score") or 0),
-            "cross_family": cross_family,
-            "cross_provider": bool(p_prov and prov != p_prov),
-            "degraded": bool(_unknown or _unregistered or not cross_family
-                             or why != attempts[0][4] or not avoid_family),
-            "why": (("闸门 %r 未登记，按 execute 档跑；" % gate if _unregistered else "")
-                    + ("实现者模型未知，无法验证跨家族；" if _unknown else "")
-                    + ("按配置未启用跨家族隔离；" if not avoid_family else "")
-                    + why),
-            "candidates": [{"model": str(r.get("model") or ""),
-                            "provider": str(r.get("provider") or ""),
-                            "family": str(r.get("family") or ""),
-                            "score": float(r.get("score") or 0)}
-                           for r in rows[:3]],
-        }
+        return _auditor_result(
+            rows[0], rows, gate=gate, unregistered=_unregistered,
+            unknown=_unknown, avoid_family=avoid_family,
+            baseline_why=baseline_why, why=why, p_fam=p_fam, p_prov=p_prov)
 
     return {"model": "", "provider": "", "family": "", "score": 0.0,
             "cross_family": False, "cross_provider": False, "degraded": True,
@@ -873,6 +917,74 @@ def gate_prompt(material: str, *, gate: str = "execute", goal: str = "",
     return "\n\n".join(parts)
 
 
+def _judge_candidates(pick: dict, tried: list[str], eligible) -> list[dict]:
+    """本轮可选候选：有模型名、未尝试过、且通过独立仲裁资格过滤。"""
+    return [c for c in (pick["candidates"] or [{"model": pick["model"]}])
+            if str(c.get("model") or "") and str(c.get("model")) not in tried
+            and eligible(str(c.get("model") or ""))]
+
+
+def _judge_one_candidate(c: dict, pick: dict, llm, *, prompt: str,
+                         gate: str, producer_model: str, evidence: str,
+                         max_tokens: int, timeout: int,
+                         require_independent: bool, eligible,
+                         tried: list[str], state: dict):
+    """尝试一个候选模型并按结果返回 ``(action, out)``。
+
+    action：
+      - ``"return"``：``out`` 是可直接返回的裁决（成功或独立仲裁不符）；
+      - ``"break"``：终止当前候选内层循环（预算/截止，或已试满 3 个）；
+      - ``"continue"``：该候选 infra 失败，继续下一个。
+    ``tried`` 就地追加；``state`` 就地更新 ``last`` / ``local_stop``。
+    """
+    name = str(c.get("model") or "")
+    v = llm.complete_json(prompt, kind="review", agent="checker",
+                          model=name,
+                          system=GATE_SYS, max_tokens=max_tokens,
+                          timeout=timeout)
+    reason = str((v.get("reasons") or [""])[0])
+    if reason.startswith(("__ERROR__ ATTEMPT_BUDGET",
+                          "__ERROR__ ATTEMPT_DEADLINE")):
+        state["last"] = state["local_stop"] = reason
+        if v.get("attempt_admitted") is True:
+            tried.append(name)
+        return "break", None
+    tried.append(name)
+    claimed = str(v.get("auditor_model") or name)
+    if require_independent and (claimed != name or not eligible(claimed)):
+        return "return", normalize(
+            {"verdict": "error",
+             "reasons": ["仲裁模型回报与独立候选不符"]},
+            producer_model=producer_model, auditor=claimed, gate=gate)
+    if classify(v) != "infra":
+        # model=name 已钉死 HTTP 模型；不要让 JSON 自报身份覆盖运行时身份。
+        out = normalize(v, producer_model=producer_model,
+                        auditor=name,
+                        evidence=evidence, gate=gate)
+        out["auditor_provider"] = str(c.get("provider") or pick["provider"])
+        out["auditor_rank"] = float(c.get("score") or pick["score"])
+        out["degraded"] = pick["degraded"]
+        out["pick_why"] = pick["why"]
+        return "return", out
+    state["last"] = reason
+    # 把这次失败**按真实 provider 记进冷却**。
+    # 为什么必须自己记：`complete_json(model=...)` 钉死模型时用的
+    # provider 是空串，`policy.fail` 会把冷却写到 `(model, "gateway")`；
+    # 而 `available()` 查的是 `(model, "custom"/"ovh"/…)`——
+    # **两把钥匙不一样，冷却写进去也没人读**，于是同一个死模型被反复选中。
+    # 实测（22:05）：rank 说 gemini-3.6-flash 可用，网关却回
+    # `HTTP 503 No candidate model has a configured, usable provider key`，
+    # 重选还是它，一次闸门白等 180 秒。
+    try:
+        llm.report_failure(name, str(c.get("provider") or ""),
+                           state["last"])
+    except Exception:  # noqa: BLE001  # 记不上冷却不影响判定  # noqa: swallow（记不上冷却不影响判定）
+        pass
+    if len(tried) >= 3:
+        return "break", None
+    return "continue", None
+
+
 @_bounded
 def judge(material: str, *, gate: str = "execute", producer_model: str = "",
           exclude_family_extra: str = "", require_independent: bool = False,
@@ -934,73 +1046,38 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
     # 而 `complete_json` 失败时会给该模型设冷却，所以**重选**就能自动换到下一个；
     # 死守第一轮的两个候选，会在明明还有 600 多个可用模型时判 infra。
     tried: list[str] = []
-    last = ""
-    local_stop = ""
+    state = {"last": "", "local_stop": ""}
     for _round in range(2):
         if SHUTDOWN.requested():
             break
         pick = choose_auditor(producer_model, **pick_kw)
-        cands = [c for c in (pick["candidates"] or [{"model": pick["model"]}])
-                 if str(c.get("model") or "") and str(c.get("model")) not in tried
-                 and eligible(str(c.get("model") or ""))]
+        cands = _judge_candidates(pick, tried, eligible)
         if not cands:
             break
         for c in cands[:2]:
             if SHUTDOWN.requested():
                 break
-            name = str(c.get("model") or "")
-            v = LLM.complete_json(prompt, kind="review", agent="checker",
-                                  model=name,
-                                  system=GATE_SYS, max_tokens=max_tokens,
-                                  timeout=timeout)
-            reason = str((v.get("reasons") or [""])[0])
-            if reason.startswith(("__ERROR__ ATTEMPT_BUDGET",
-                                  "__ERROR__ ATTEMPT_DEADLINE")):
-                last = local_stop = reason
-                if v.get("attempt_admitted") is True:
-                    tried.append(name)
-                break
-            tried.append(name)
-            claimed = str(v.get("auditor_model") or name)
-            if require_independent and (claimed != name or not eligible(claimed)):
-                return normalize({"verdict": "error",
-                                  "reasons": ["仲裁模型回报与独立候选不符"]},
-                                 producer_model=producer_model, auditor=claimed, gate=gate)
-            if classify(v) != "infra":
-                # model=name 已钉死 HTTP 模型；不要让 JSON 自报身份覆盖运行时身份。
-                out = normalize(v, producer_model=producer_model,
-                                auditor=name,
-                                evidence=evidence, gate=gate)
-                out["auditor_provider"] = str(c.get("provider") or pick["provider"])
-                out["auditor_rank"] = float(c.get("score") or pick["score"])
-                out["degraded"] = pick["degraded"]
-                out["pick_why"] = pick["why"]
+            action, out = _judge_one_candidate(
+                c, pick, LLM, prompt=prompt, gate=gate,
+                producer_model=producer_model, evidence=evidence,
+                max_tokens=max_tokens, timeout=timeout,
+                require_independent=require_independent, eligible=eligible,
+                tried=tried, state=state)
+            if action == "return":
                 return out
-            last = reason
-            # 把这次失败**按真实 provider 记进冷却**。
-            # 为什么必须自己记：`complete_json(model=...)` 钉死模型时用的
-            # provider 是空串，`policy.fail` 会把冷却写到 `(model, "gateway")`；
-            # 而 `available()` 查的是 `(model, "custom"/"ovh"/…)`——
-            # **两把钥匙不一样，冷却写进去也没人读**，于是同一个死模型被反复选中。
-            # 实测（22:05）：rank 说 gemini-3.6-flash 可用，网关回
-            # `HTTP 503 No candidate model has a configured, usable provider key`，
-            # 重选还是它，一次闸门白等 180 秒。
-            try:
-                LLM.report_failure(name, str(c.get("provider") or ""), last)
-            except Exception:  # noqa: BLE001  # 记不上冷却不影响判定  # noqa: swallow（记不上冷却不影响判定）
-                pass
-            if len(tried) >= 3:
+            if action == "break":
                 break
         if len(tried) >= 3:
             break
 
-    if local_stop:
+    if state["local_stop"]:
         return normalize({"verdict": "error",
                           "reasons": [f"闸门裁判请求未获准（实际尝试 {len(tried)} 个）："
-                                      f"{local_stop[:120]}"]},
+                                      f"{state['local_stop'][:120]}"]},
                          producer_model=producer_model, gate=gate)
     return normalize({"verdict": "error",
-                      "reasons": [f"闸门裁判都不可用（试过 {len(tried)} 个）：{last[:120]}"]},
+                      "reasons": [f"闸门裁判都不可用（试过 {len(tried)} 个）："
+                                  f"{state['last'][:120]}"]},
                      producer_model=producer_model, gate=gate)
 
 
@@ -1193,6 +1270,49 @@ def judge_pair(material: str, *, gate: str = "final", producer_model: str = "",
     return reconcile(first, second)
 
 
+def _reconcile_auditor_entries(a: dict, b: dict) -> list[dict]:
+    return [
+        {"model": a.get("auditor_model") or "", "family": a.get("auditor_family") or "",
+         "verdict": a.get("verdict"), "score": a.get("score")},
+        {"model": b.get("auditor_model") or "", "family": b.get("auditor_family") or "",
+         "verdict": b.get("verdict"), "score": b.get("score")},
+    ]
+
+
+def _reconcile_infra(a: dict, b: dict, ka: str, kb: str) -> dict:
+    """任一裁决为 infra：取 infra 那一份作为基底，强制 error/infra。"""
+    bad = a if ka == "infra" else b
+    out = dict(bad)
+    out["infra"] = True
+    out["verdict"] = "error"
+    out["disagreement"] = ka != kb
+    return out
+
+
+def _reconcile_disagreement_fields(a: dict, b: dict, ka: str,
+                                   kb: str) -> dict:
+    """分歧时的 verdict/reasons/defects/feedback 合并字段。
+
+    一 accept 一否决 → revise；两个都否决时，任一 abandon 取更重的 abandon，
+    否则 revise。理由按双方家族前缀拼接（各取前两条）。
+    """
+    if "accept" in (ka, kb):
+        verdict = "revise"
+    else:
+        verdict = ("abandon" if "abandon" in (
+            str(a.get("verdict") or ""), str(b.get("verdict") or ""))
+            else "revise")
+    reasons = [f"[{a.get('auditor_family') or '?'}] "
+               + "; ".join(str(x) for x in (a.get("reasons") or [])[:2]),
+               f"[{b.get('auditor_family') or '?'}] "
+               + "; ".join(str(x) for x in (b.get("reasons") or [])[:2])]
+    defects = list(a.get("defects") or []) + list(b.get("defects") or [])
+    feedback = "\n".join(
+        x for x in (str(a.get("feedback") or ""), str(b.get("feedback") or "")) if x)
+    return {"verdict": verdict, "reasons": reasons, "defects": defects,
+            "feedback": feedback}
+
+
 def reconcile(a: dict, b: dict) -> dict:
     """合并两份裁决。**分歧不平均、不静默取一**。
 
@@ -1207,20 +1327,10 @@ def reconcile(a: dict, b: dict) -> dict:
     b = normalize(b, producer_model=str((b or {}).get("producer_model") or ""))
     ka, kb = classify(a), classify(b)
     if "infra" in (ka, kb):
-        bad = a if ka == "infra" else b
-        out = dict(bad)
-        out["infra"] = True
-        out["verdict"] = "error"
-        out["disagreement"] = ka != kb
-        return out
+        return _reconcile_infra(a, b, ka, kb)
 
     out = dict(a)
-    out["auditors"] = [
-        {"model": a.get("auditor_model") or "", "family": a.get("auditor_family") or "",
-         "verdict": a.get("verdict"), "score": a.get("score")},
-        {"model": b.get("auditor_model") or "", "family": b.get("auditor_family") or "",
-         "verdict": b.get("verdict"), "score": b.get("score")},
-    ]
+    out["auditors"] = _reconcile_auditor_entries(a, b)
     if ka == kb:
         out["disagreement"] = False
         out["verdict"] = a.get("verdict")
@@ -1228,18 +1338,7 @@ def reconcile(a: dict, b: dict) -> dict:
 
     out["disagreement"] = True
     # 一 accept 一否决 → revise；两个都否决 → 取更重的那个
-    if "accept" in (ka, kb):
-        out["verdict"] = "revise"
-    else:
-        out["verdict"] = "abandon" if "abandon" in (
-            str(a.get("verdict") or ""), str(b.get("verdict") or "")) else "revise"
-    out["reasons"] = [f"[{a.get('auditor_family') or '?'}] "
-                      + "; ".join(str(x) for x in (a.get("reasons") or [])[:2]),
-                      f"[{b.get('auditor_family') or '?'}] "
-                      + "; ".join(str(x) for x in (b.get("reasons") or [])[:2])]
-    out["defects"] = list(a.get("defects") or []) + list(b.get("defects") or [])
-    out["feedback"] = "\n".join(
-        x for x in (str(a.get("feedback") or ""), str(b.get("feedback") or "")) if x)
+    out.update(_reconcile_disagreement_fields(a, b, ka, kb))
     return out
 
 

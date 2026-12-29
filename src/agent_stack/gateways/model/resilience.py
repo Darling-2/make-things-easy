@@ -530,6 +530,73 @@ class ConcurrentPool:
                 used.add(a.supply.name)
             return out
 
+    def _apply_success(self, sup, st, t: float, base: float,
+                       ttft_s: float | None) -> dict:
+        st.weight = min(base, st.weight * 1.25 + 0.02)
+        st.soft_until = 0.0
+        st.hard_until = 0.0
+        st.consecutive_hard = 0
+        st.consecutive_transient = 0
+        st.ok += 1
+        st.success_streak += 1
+        pl = self.provider_limits.get(self._provider_of(sup))
+        need = (pl.increase_after if pl is not None
+                and pl.increase_after > 0 else self.increase_after)
+        if self.adaptive and st.limit < self._ceiling(sup) \
+                and st.success_streak >= max(1, int(need)):
+            st.limit += 1
+            st.peak_limit = max(st.peak_limit, st.limit)
+            st.success_streak = 0
+        if ttft_s is not None and ttft_s >= 0:
+            st.ttft_ema = (ttft_s if st.ttft_ema is None
+                           else st.ttft_ema * 0.7 + float(ttft_s) * 0.3)
+        self._note_provider_fact(self._provider_of(sup), True, "")
+        return {"counted": True, "action": "recover",
+                "weight": round(st.weight, 3), "limit": st.limit}
+
+    def _apply_failure(self, sup, st, t: float, ra: float,
+                       floor_w: float, kind: str) -> dict:
+        st.success_streak = 0
+        self._note_provider_fact(self._provider_of(sup), False, kind)
+        if kind in _F.HARD:
+            st.consecutive_hard += 1
+            st.consecutive_transient = 0
+            st.weight = max(floor_w, st.weight * 0.3)
+            if self.adaptive:
+                st.limit = 1
+            pause = min(3600.0, 30.0 * (2 ** min(st.consecutive_hard - 1, 7)))
+            if ra:
+                pause = min(3600.0, max(pause, ra))
+            st.hard_until = t + pause
+            return {"counted": True, "action": "hard_pause",
+                    "cooldown_s": round(st.hard_until - t, 2),
+                    "weight": round(st.weight, 3), "limit": st.limit}
+
+        st.consecutive_transient += 1
+        st.consecutive_hard = 0
+        if self.adaptive:
+            st.limit = max(1, st.limit // 2)
+        if kind == _F.RATE_LIMITED:
+            st.rate_fails += 1
+            st.weight = max(floor_w, st.weight * 0.55)
+            st.soft_until = t + min(8.0, max(2.0, ra or self.soft_429_s))
+            if st.consecutive_transient >= 4 or ra > 30:
+                n = max(0, st.consecutive_transient - 4)
+                st.hard_until = t + min(
+                    300.0, max(15.0, ra or 20.0 * (2 ** min(n, 4))))
+            action = "soft_429"
+        else:
+            st.stalls += 1
+            st.weight = max(floor_w, st.weight * 0.65)
+            st.soft_until = t + min(10.0, max(2.0, ra or self.soft_busy_s))
+            if st.consecutive_transient >= 3:
+                n = max(0, st.consecutive_transient - 3)
+                st.hard_until = t + min(600.0, 20.0 * (2 ** min(n, 5)))
+            action = "soft_busy"
+        return {"counted": True, "action": action,
+                "cooldown_s": round(max(st.soft_until, st.hard_until) - t, 2),
+                "weight": round(st.weight, 3), "limit": st.limit}
+
     def on_result(self, name: str, ok: bool, *, kind: str = "",
                   retry_after_s: float = 0.0, ttft_s: float | None = None,
                   now: float | None = None) -> dict:
@@ -546,70 +613,12 @@ class ConcurrentPool:
             base = max(float(sup.weight), 1e-6)
             floor_w = max(float(sup.min_weight), 0.01)
             if ok:
-                st.weight = min(base, st.weight * 1.25 + 0.02)
-                st.soft_until = 0.0
-                st.hard_until = 0.0
-                st.consecutive_hard = 0
-                st.consecutive_transient = 0
-                st.ok += 1
-                st.success_streak += 1
-                pl = self.provider_limits.get(self._provider_of(sup))
-                need = (pl.increase_after if pl is not None
-                        and pl.increase_after > 0 else self.increase_after)
-                if self.adaptive and st.limit < self._ceiling(sup) \
-                        and st.success_streak >= max(1, int(need)):
-                    st.limit += 1
-                    st.peak_limit = max(st.peak_limit, st.limit)
-                    st.success_streak = 0
-                if ttft_s is not None and ttft_s >= 0:
-                    st.ttft_ema = (ttft_s if st.ttft_ema is None
-                                   else st.ttft_ema * 0.7 + float(ttft_s) * 0.3)
-                self._note_provider_fact(self._provider_of(sup), True, "")
-                return {"counted": True, "action": "recover",
-                        "weight": round(st.weight, 3), "limit": st.limit}
+                return self._apply_success(sup, st, t, base, ttft_s)
 
             if kind in (_F.UNKNOWN, _F.CONTEXT_OVERFLOW, ""):
                 return {"counted": False, "reason": "ignored_evidence"}
-            st.success_streak = 0
-            self._note_provider_fact(self._provider_of(sup), False, kind)
-            if kind in _F.HARD:
-                st.consecutive_hard += 1
-                st.consecutive_transient = 0
-                st.weight = max(floor_w, st.weight * 0.3)
-                if self.adaptive:
-                    st.limit = 1
-                pause = min(3600.0, 30.0 * (2 ** min(st.consecutive_hard - 1, 7)))
-                if ra:
-                    pause = min(3600.0, max(pause, ra))
-                st.hard_until = t + pause
-                return {"counted": True, "action": "hard_pause",
-                        "cooldown_s": round(st.hard_until - t, 2),
-                        "weight": round(st.weight, 3), "limit": st.limit}
+            return self._apply_failure(sup, st, t, ra, floor_w, kind)
 
-            st.consecutive_transient += 1
-            st.consecutive_hard = 0
-            if self.adaptive:
-                st.limit = max(1, st.limit // 2)
-            if kind == _F.RATE_LIMITED:
-                st.rate_fails += 1
-                st.weight = max(floor_w, st.weight * 0.55)
-                st.soft_until = t + min(8.0, max(2.0, ra or self.soft_429_s))
-                if st.consecutive_transient >= 4 or ra > 30:
-                    n = max(0, st.consecutive_transient - 4)
-                    st.hard_until = t + min(
-                        300.0, max(15.0, ra or 20.0 * (2 ** min(n, 4))))
-                action = "soft_429"
-            else:
-                st.stalls += 1
-                st.weight = max(floor_w, st.weight * 0.65)
-                st.soft_until = t + min(10.0, max(2.0, ra or self.soft_busy_s))
-                if st.consecutive_transient >= 3:
-                    n = max(0, st.consecutive_transient - 3)
-                    st.hard_until = t + min(600.0, 20.0 * (2 ** min(n, 5)))
-                action = "soft_busy"
-            return {"counted": True, "action": action,
-                    "cooldown_s": round(max(st.soft_until, st.hard_until) - t, 2),
-                    "weight": round(st.weight, 3), "limit": st.limit}
 
     def pin(self, key: str, name: str) -> None:
         with self._lock:
@@ -696,6 +705,50 @@ class ConcurrentPool:
                 for p, f in self._pfacts.items()}
             return {"version": 2, "supplies": out, "providers": facts}
 
+    def _restore_one_supply(self, sup, st, e: dict, t: float) -> bool:
+        try:
+            base = max(float(sup.weight), 1e-6)
+            floor_w = max(float(sup.min_weight), 0.01)
+            st.weight = min(base, max(floor_w,
+                                      float(e.get("weight") or base)))
+            ceil = self._ceiling(sup)
+            st.limit = max(1, min(ceil, int(e.get("limit")
+                                            or st.limit)))
+            st.peak_limit = max(st.limit, int(e.get("peak_limit")
+                                              or st.limit))
+            st.success_streak = int(e.get("success_streak") or 0)
+            st.soft_until = t + float(e.get("soft_left_s") or 0)
+            st.hard_until = t + float(e.get("hard_left_s") or 0)
+            st.consecutive_hard = int(e.get("consecutive_hard") or 0)
+            st.consecutive_transient = int(
+                e.get("consecutive_transient") or 0)
+            st.ok = int(e.get("ok") or 0)
+            st.rate_fails = int(e.get("rate_fails") or 0)
+            st.stalls = int(e.get("stalls") or 0)
+            st.last_kind = str(e.get("last_kind") or "")
+            idle = e.get("idle_s")
+            st.last_ts = (t - float(idle)) if idle is not None else 0.0
+            tt = e.get("ttft_ema")
+            st.ttft_ema = float(tt) if tt is not None else None
+        except (TypeError, ValueError):  # noqa: swallow（单条坏状态跳过，不阻断其它供应温启动）
+            return False
+        return True
+
+    def _import_provider_facts(self, pf: dict, known: set) -> None:
+        for p, e in pf.items():
+            key = str(p)
+            if key not in known or not isinstance(e, dict):
+                continue
+            f = self._pfacts.setdefault(key, ProviderFact())
+            try:
+                f.tight = min(PACE_TIGHT_CEIL,
+                              max(0.05, float(e.get("tight") or 1.0)))
+                f.ok_streak = int(e.get("ok_streak") or 0)
+                f.rate_429 = int(e.get("rate_429") or 0)
+                f.ok = int(e.get("ok") or 0)
+            except (TypeError, ValueError):  # noqa: swallow（单条供应商事实坏值跳过：该路退回参考节奏，不影响其它路温启动）
+                continue
+
     def import_state(self, doc: dict, *, max_age_s: float = 7 * 86400.0) -> int:
         """从落盘状态温启动；只恢复已知供应，过期计时自动丢弃。"""
         if not isinstance(doc, dict):
@@ -714,49 +767,12 @@ class ConcurrentPool:
                 st = self.states.get(str(name))
                 if sup is None or st is None or not isinstance(e, dict):
                     continue
-                try:
-                    base = max(float(sup.weight), 1e-6)
-                    floor_w = max(float(sup.min_weight), 0.01)
-                    st.weight = min(base, max(floor_w,
-                                              float(e.get("weight") or base)))
-                    ceil = self._ceiling(sup)
-                    st.limit = max(1, min(ceil, int(e.get("limit")
-                                                    or st.limit)))
-                    st.peak_limit = max(st.limit, int(e.get("peak_limit")
-                                                      or st.limit))
-                    st.success_streak = int(e.get("success_streak") or 0)
-                    st.soft_until = t + float(e.get("soft_left_s") or 0)
-                    st.hard_until = t + float(e.get("hard_left_s") or 0)
-                    st.consecutive_hard = int(e.get("consecutive_hard") or 0)
-                    st.consecutive_transient = int(
-                        e.get("consecutive_transient") or 0)
-                    st.ok = int(e.get("ok") or 0)
-                    st.rate_fails = int(e.get("rate_fails") or 0)
-                    st.stalls = int(e.get("stalls") or 0)
-                    st.last_kind = str(e.get("last_kind") or "")
-                    idle = e.get("idle_s")
-                    st.last_ts = (t - float(idle)) if idle is not None else 0.0
-                    tt = e.get("ttft_ema")
-                    st.ttft_ema = float(tt) if tt is not None else None
+                if self._restore_one_supply(sup, st, e, t):
                     n += 1
-                except (TypeError, ValueError):  # noqa: swallow（单条坏状态跳过，不阻断其它供应温启动）
-                    continue
             known = {self._provider_of(s) for s in self.supplies.values()}
             pf = doc.get("providers")
             if isinstance(pf, dict):
-                for p, e in pf.items():
-                    key = str(p)
-                    if key not in known or not isinstance(e, dict):
-                        continue
-                    f = self._pfacts.setdefault(key, ProviderFact())
-                    try:
-                        f.tight = min(PACE_TIGHT_CEIL,
-                                      max(0.05, float(e.get("tight") or 1.0)))
-                        f.ok_streak = int(e.get("ok_streak") or 0)
-                        f.rate_429 = int(e.get("rate_429") or 0)
-                        f.ok = int(e.get("ok") or 0)
-                    except (TypeError, ValueError):  # noqa: swallow（单条供应商事实坏值跳过：该路退回参考节奏，不影响其它路温启动）
-                        continue
+                self._import_provider_facts(pf, known)
             return n
 
 

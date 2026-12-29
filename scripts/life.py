@@ -1211,6 +1211,19 @@ def _provider_env() -> dict[str, str]:
         return {}
 
 
+def _session_profile(role: str) -> str:
+    return "worker" if role == "audit" else str(cfg().get("implementer_profile") or "life")
+
+
+def _session_read_only(role: str) -> tuple[Path, ...]:
+    # 角色要读的宿主路径显式点名只读挂入，不再靠全盘只读顺带可见：
+    # 探索者读归档与 needs-human，提案者读 attempts 历史；盲审审计
+    # 恰恰相反，attempts 不挂载（沙箱里不存在，见 ROLE_SESSIONS）。
+    _role_read = {"explore": (LIFE / "archive", NEEDS_HUMAN),
+                  "propose": (ATTEMPTS,)}.get(role, ())
+    return tuple(p for p in _role_read if p.exists())
+
+
 def agent_session(prompt: str, *, role: str, model: str = "",
                   writable: Path | None = None,
                   hide: tuple[Path, ...] = (), timeout: float = 0,
@@ -1255,8 +1268,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
     # 就白遮了（其它 profile 另由 _session_hide 在树内遮掉）。
     # 审计改用 worker profile（任务线执行者用的那个），它看不到
     # life 实现者的历史；每条审计都是 `-z` 新会话，也不续审计自己的历史。
-    profile = ("worker" if role == "audit"
-               else str(cfg().get("implementer_profile") or "life"))
+    profile = _session_profile(role)
     inner = [hermes, "--profile", profile]
     if toolsets:
         inner += ["-t", toolsets]
@@ -1279,12 +1291,7 @@ def agent_session(prompt: str, *, role: str, model: str = "",
 
     writable_paths = tuple(
         p for p in (_profile_dir(profile), target) if p is not None)
-    # 角色要读的宿主路径显式点名只读挂入，不再靠全盘只读顺带可见：
-    # 探索者读归档与 needs-human，提案者读 attempts 历史；盲审审计
-    # 恰恰相反，attempts 不挂载（沙箱里不存在，见 ROLE_SESSIONS）。
-    _role_read = {"explore": (LIFE / "archive", NEEDS_HUMAN),
-                  "propose": (ATTEMPTS,)}.get(role, ())
-    read_only = tuple(p for p in _role_read if p.exists())
+    read_only = _session_read_only(role)
     argv, note = SANDBOX.wrap_overlay_session(
         inner, wd=wd,
         overlay_paths=(HERMES, STACK),
@@ -1864,37 +1871,7 @@ def is_critical(proposal: dict) -> bool:
 # （manual_verdict / merge_audit_rounds 见上方 ops.verdicts 转发说明。）
 
 
-def audit(aid: str) -> dict:
-    """只把「产物 + 自测 + 验收标准 + 客观证据」交给另一个模型。
-
-    2026-11-01 起两件事交给 `agent_stack.ops.checker`：
-
-    · **选谁判**：按 rank 档位 + 跨家族 + 跨厂商挑，不再"按模型名排除"。
-      原来排除的只是**字符串**，而 `gpt-oss-120b` 与 `openai/gpt-oss-120b`
-      是同一个底座模型的两个别名（默认 proposer 就是后者、review 链首是前者），
-      实测被当成两个人 → 盲审成了自审，self-preference bias 原样回来。
-    · **失败怎么归类**：上游故障 / 无候选 / 两次都不是 JSON，一律 `infra`。
-      原来只有"解析失败"打标记，"上游 __ERROR__"不打，于是归档里 14 次审计
-      故障全部写成 `审计未通过：error`，进三振、进 12 小时冷却、还长出一颗
-      假教训种子——而它们其实一次判断都没做出来。
-    """
-    c = cfg()
-    d = ATTEMPTS / aid
-    proposal = json.loads((d / "proposal.json").read_text(encoding="utf-8"))
-
-    # 延迟导入，不放模块级：worktree 里跑测试时 `agent_stack` 可能解析到主仓库
-    # （editable 安装），那里还没有 ops/checker.py——模块级 import 会让整个
-    # life.py 加载失败，连带 test-core 全红。功能只在这里用，就没必要绑在加载期。
-    from agent_stack.ops import checker as CHECKER
-
-    # 审计模型必须和实现者不同家族——同模型给自己打分系统性偏高
-    impl_model = ""
-    try:
-        impl_model = (d / "model.txt").read_text(encoding="utf-8").strip()
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不到就留空串：后面按"不知道实现者是谁"选审计家族，不会给自己打分）
-        pass
-    # 选谁判放到 `_once()` 里：关键改动要跑三次，每次换一个家族。
-
+def _audit_parts(d: Path, proposal: dict) -> list[str]:
     parts = []
     for t in proposal.get("targets") or []:
         name = t.get("artifact") or ""
@@ -1904,27 +1881,27 @@ def audit(aid: str) -> dict:
             parts.append(f"### 产物 {name}\n```\n{body[:8000]}\n```")
         else:
             parts.append(f"### 产物 {name}\n（缺失）")
+    return parts
 
-    st = d / "selftest.txt"
-    selftest = st.read_text(encoding="utf-8", errors="replace")[:4000] if st.exists() else "（实现者没有留下自测输出）"
 
-    # 目标文件的性质：新建还是覆盖。这决定了"基线里没有它"是否算缺陷。
-    kind_lines = target_kinds(proposal)
-
-    # 确定性检查（语法/格式/二进制/路径）由程序做，不让模型猜。
+def _audit_lost_input(v: dict, parts: list[str], auditor: str) -> dict:
+    _rs = " ".join([str(x) for x in (v.get("reasons") or [])]
+                   + [str(x) for x in (v.get("defects") or [])])
+    print(f"            ! 裁判声称输入不完整，但产物 {len(parts)} 份都在——"
+          f"判 infra，不算驳回")
     try:
-        vok, vprobs = verify_artifacts(proposal, aid)
-        det = "全部通过" if vok else "；".join(vprobs[:5])
-    except Exception as exc:  # noqa: BLE001
-        det = f"（检查本身失败：{type(exc).__name__}）"
+        LLM.report_failure(auditor, "", "裁判声称输入不完整（产物其实在）")
+    except Exception:  # noqa: BLE001  # noqa: swallow（记不上冷却不影响判定）
+        pass
+    return {"verdict": "error", "infra": True,
+            "reasons": [f"裁判没有看到产物正文（它自己说的）：{_rs[:120]}"],
+            "auditor_model": auditor,
+            "auditor_family": v.get("auditor_family") or ""}
 
-    # 证据强度必须说出来：实测 27 份提案里 11 份（41%）根本没声明验证命令，
-    # 而 run_checks([]) 直接返回 True —— 不告诉裁判，等于默许它当没看见。
-    _vcmds = proposal.get("verify_commands") or []
-    ev = CHECKER.describe_evidence(_vcmds)
-    ev_lv = CHECKER.evidence_strength(_vcmds)
 
-    prompt = f"""请审计以下产物。产物是**待写入的候选内容**，现在还没有落进仓库。
+def _audit_prompt(proposal: dict, parts: list[str], kind_lines: list[str], det: str,
+                  ev: str, selftest: str) -> str:
+    return f"""请审计以下产物。产物是**待写入的候选内容**，现在还没有落进仓库。
 
 【验收标准】
 """ + "\n".join(f"- {a}" for a in (proposal.get("acceptance") or [])) + f"""
@@ -1995,6 +1972,90 @@ def audit(aid: str) -> dict:
   "defects": ["具体缺陷，没有就空数组"],
   "reasons": ["判断理由"]
 }}"""
+
+
+def _audit_fam_exclude(fams: list[str]) -> str:
+    return ",".join(f for f in fams if f)
+
+
+def _audit_critical_rounds(proposal: dict, once, v: dict, auditor: str,
+                           pick: dict) -> tuple[dict, list[dict]]:
+    rounds = [{"tag": "第一盲审", "model": auditor, "family": pick.get("family") or "",
+               "verdict": str(v.get("verdict") or "")}]
+    if is_critical(proposal):
+        print("            ! 改的是门控本体（scripts/life.py）→ 双盲 + 高 rank 终审")
+        fams = [str(pick.get("family") or "")]
+        if v.get("verdict") == "pass":
+            v2, aud2, pick2 = once("life", _audit_fam_exclude(fams), "第二裁判 ")
+            rounds.append({"tag": "第二盲审", "model": aud2,
+                           "family": pick2.get("family") or "",
+                           "verdict": str(v2.get("verdict") or "")})
+            fams.append(str(pick2.get("family") or ""))
+            if v2.get("verdict") == "pass":
+                v3, aud3, pick3 = once("final", _audit_fam_exclude(fams), "终审 ")
+                rounds.append({"tag": "高rank终审", "model": aud3,
+                               "family": pick3.get("family") or "",
+                               "verdict": str(v3.get("verdict") or "")})
+                v = v3
+            else:
+                v = v2
+        v = merge_audit_rounds(rounds, v, auditor)
+    return v, rounds
+
+
+def audit(aid: str) -> dict:
+    """只把「产物 + 自测 + 验收标准 + 客观证据」交给另一个模型。
+
+    2026-11-01 起两件事交给 `agent_stack.ops.checker`：
+
+    · **选谁判**：按 rank 档位 + 跨家族 + 跨厂商挑，不再"按模型名排除"。
+      原来排除的只是**字符串**，而 `gpt-oss-120b` 与 `openai/gpt-oss-120b`
+      是同一个底座模型的两个别名（默认 proposer 就是后者、review 链首是前者），
+      实测被当成两个人 → 盲审成了自审，self-preference bias 原样回来。
+    · **失败怎么归类**：上游故障 / 无候选 / 两次都不是 JSON，一律 `infra`。
+      原来只有"解析失败"打标记，"上游 __ERROR__"不打，于是归档里 14 次审计
+      故障全部写成 `审计未通过：error`，进三振、进 12 小时冷却、还长出一颗
+      假教训种子——而它们其实一次判断都没做出来。
+    """
+    c = cfg()
+    d = ATTEMPTS / aid
+    proposal = json.loads((d / "proposal.json").read_text(encoding="utf-8"))
+
+    # 延迟导入，不放模块级：worktree 里跑测试时 `agent_stack` 可能解析到主仓库
+    # （editable 安装），那里还没有 ops/checker.py——模块级 import 会让整个
+    # life.py 加载失败，连带 test-core 全红。功能只在这里用，就没必要绑在加载期。
+    from agent_stack.ops import checker as CHECKER
+
+    # 审计模型必须和实现者不同家族——同模型给自己打分系统性偏高
+    impl_model = ""
+    try:
+        impl_model = (d / "model.txt").read_text(encoding="utf-8").strip()
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到就留空串：后面按"不知道实现者是谁"选审计家族，不会给自己打分）
+        pass
+    # 选谁判放到 `_once()` 里：关键改动要跑三次，每次换一个家族。
+
+    parts = _audit_parts(d, proposal)
+
+    st = d / "selftest.txt"
+    selftest = st.read_text(encoding="utf-8", errors="replace")[:4000] if st.exists() else "（实现者没有留下自测输出）"
+
+    # 目标文件的性质：新建还是覆盖。这决定了"基线里没有它"是否算缺陷。
+    kind_lines = target_kinds(proposal)
+
+    # 确定性检查（语法/格式/二进制/路径）由程序做，不让模型猜。
+    try:
+        vok, vprobs = verify_artifacts(proposal, aid)
+        det = "全部通过" if vok else "；".join(vprobs[:5])
+    except Exception as exc:  # noqa: BLE001
+        det = f"（检查本身失败：{type(exc).__name__}）"
+
+    # 证据强度必须说出来：实测 27 份提案里 11 份（41%）根本没声明验证命令，
+    # 而 run_checks([]) 直接返回 True —— 不告诉裁判，等于默许它当没看见。
+    _vcmds = proposal.get("verify_commands") or []
+    ev = CHECKER.describe_evidence(_vcmds)
+    ev_lv = CHECKER.evidence_strength(_vcmds)
+
+    prompt = _audit_prompt(proposal, parts, kind_lines, det, ev, selftest)
     # 只用**已经挑好的**裁判（跨家族、档位内），失败就在候补里换人——
     # 不走 `chat()` 的兜底：它换的是 code 链，很可能正好是同家族，
     # 而且换完不回报实际用了谁，`auditor_model` 就成了谎话。
@@ -2074,27 +2135,7 @@ def audit(aid: str) -> dict:
     #
     # 三道**全过**才 pass。任一道 reject 就 reject；任一道 infra 就 infra
     # ——"没判出来"不能当成"通过了"。
-    _rounds: list[dict] = [{"tag": "第一盲审", "model": auditor,
-                            "family": pick.get("family") or "",
-                            "verdict": str(v.get("verdict") or "")}]
-    if is_critical(proposal):
-        print("            ! 改的是门控本体（scripts/life.py）→ 双盲 + 高 rank 终审")
-        _fams = [str(pick.get("family") or "")]
-        if v.get("verdict") == "pass":
-            v2, aud2, pick2 = _once("life", ",".join(f for f in _fams if f), "第二裁判 ")
-            _rounds.append({"tag": "第二盲审", "model": aud2,
-                            "family": pick2.get("family") or "",
-                            "verdict": str(v2.get("verdict") or "")})
-            _fams.append(str(pick2.get("family") or ""))
-            if v2.get("verdict") == "pass":
-                v3, aud3, pick3 = _once("final", ",".join(f for f in _fams if f), "终审 ")
-                _rounds.append({"tag": "高rank终审", "model": aud3,
-                                "family": pick3.get("family") or "",
-                                "verdict": str(v3.get("verdict") or "")})
-                v = v3
-            else:
-                v = v2
-        v = merge_audit_rounds(_rounds, v, auditor)
+    v, _rounds = _audit_critical_rounds(proposal, _once, v, auditor, pick)
     v["audit_rounds"] = _rounds
 
     # **裁判说"我看不到产物" ≠ "产物不行"。**
@@ -2114,18 +2155,7 @@ def audit(aid: str) -> dict:
     # 只认很窄的一种说法：「输入…缺/不全/仅含」。宽泛的"产物未提供…"不在此列
     # ——那多半是裁判对范围的理解错了，属于另一类问题，不该被这条吞掉。
     if judge_lost_input(v, parts):
-        _rs = " ".join([str(x) for x in (v.get("reasons") or [])]
-                       + [str(x) for x in (v.get("defects") or [])])
-        print(f"            ! 裁判声称输入不完整，但产物 {len(parts)} 份都在——"
-              f"判 infra，不算驳回")
-        try:
-            LLM.report_failure(auditor, "", "裁判声称输入不完整（产物其实在）")
-        except Exception:  # noqa: BLE001  # noqa: swallow（记不上冷却不影响判定）
-            pass
-        v = {"verdict": "error", "infra": True,
-             "reasons": [f"裁判没有看到产物正文（它自己说的）：{_rs[:120]}"],
-             "auditor_model": auditor,
-             "auditor_family": v.get("auditor_family") or ""}
+        v = _audit_lost_input(v, parts, auditor)
 
     if not v:
         # `infra=True` 是给下游看的**类型标记**：这次不是"审查认为不行"，
@@ -2572,6 +2602,66 @@ def count_asserts(src: str) -> int:
     return n
 
 
+def _check_python_artifact(src: Path, name: str, dest: str, probs: list[str]) -> None:
+    r = PEXEC.run([sys.executable, "-m", "py_compile", str(src)],
+                  capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        probs.append(f"{name}: Python 语法错误 → {(r.stderr or '')[:120]}")
+    elif dest.replace("\\", "/").startswith("tests/") or "/tests/" in dest:
+        # **测试文件必须真能失败。**
+        # 语法过了不代表它是测试：只有 print 的文件永远返回 0，
+        # 能通过任何"跑一下这个文件"的验证，却什么都没证明。
+        # 实测 2026-11-02 06:47 落地过一份零断言的 test-gen-*.py。
+        _n = count_asserts(src.read_text(encoding="utf-8", errors="replace"))
+        if _n < MIN_ASSERTS:
+            probs.append(
+                f"{name}: 测试里只有 {_n} 处断言（至少要 {MIN_ASSERTS} 处）。"
+                f"`python3 它` 只反映有没有抛异常——只有 print 的文件永远返回 0，"
+                f"什么都没证明。用 assert / sys.exit(1) / check(...) 写真实断言。")
+
+
+def _verify_artifact_ext(src: Path, name: str, dest: str, probs: list[str]) -> None:
+    ext = src.suffix.lower()
+    try:
+        if ext == ".py":
+            _check_python_artifact(src, name, dest, probs)
+        elif ext == ".sh":
+            r = PEXEC.run(["bash", "-n", str(src)],
+                          capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                probs.append(f"{name}: Shell 语法错误 → {(r.stderr or '')[:120]}")
+        elif ext == ".json":
+            json.loads(src.read_text(encoding="utf-8"))
+        elif ext in (".yaml", ".yml"):
+            import yaml as _yaml
+            _yaml.safe_load(src.read_text(encoding="utf-8"))
+        elif ext in (".md", ".txt"):
+            if src.stat().st_size == 0:
+                probs.append(f"{name}: 空文件")
+        else:
+            probs.append(f"{name}: 未预期的文件类型 {ext}，拒绝自动集成")
+    except Exception as exc:  # noqa: BLE001
+        probs.append(f"{name}: 解析失败 → {type(exc).__name__}: {str(exc)[:100]}")
+
+
+def _verify_dest_safety(dest: str, probs: list[str]) -> None:
+    # 路径安全检查：解析后的真实路径必须在白名单里（防 ../ 穿越）
+    try:
+        target = resolve_dest(dest)
+        if target is None:
+            probs.append(f"{dest}: 目标路径不在允许范围（可能路径穿越或未授权）")
+        elif dest.startswith("~/"):
+            if not str(target.resolve()).startswith(str(HERMES.resolve())):
+                probs.append(f"{dest}: 绝对目标越界")
+        else:
+            base = target.resolve()
+            if not any(str(base).startswith(str((STACK / p).resolve()))
+                       for p in cfg()["allowed_paths"]):
+                probs.append(f"{dest}: 解析后路径不在白名单（可能路径穿越）")
+    except Exception:  # noqa: BLE001
+        probs.append(f"{dest}: 路径解析失败")
+
+
 def verify_artifacts(proposal: dict, aid: str) -> tuple[bool, list[str]]:
     """确定性检查：语法/格式/类型。过不了就不许集成。
 
@@ -2600,58 +2690,8 @@ def verify_artifacts(proposal: dict, aid: str) -> tuple[bool, list[str]]:
             probs.append(f"{name}: 读不出来")
             continue
 
-        ext = src.suffix.lower()
-        try:
-            if ext == ".py":
-                r = PEXEC.run([sys.executable, "-m", "py_compile", str(src)],
-                                   capture_output=True, text=True, timeout=30)
-                if r.returncode != 0:
-                    probs.append(f"{name}: Python 语法错误 → {(r.stderr or '')[:120]}")
-                elif dest.replace("\\", "/").startswith("tests/") or "/tests/" in dest:
-                    # **测试文件必须真能失败。**
-                    # 语法过了不代表它是测试：只有 print 的文件永远返回 0，
-                    # 能通过任何"跑一下这个文件"的验证，却什么都没证明。
-                    # 实测 2026-11-02 06:47 落地过一份零断言的 test-gen-*.py。
-                    _n = count_asserts(src.read_text(encoding="utf-8", errors="replace"))
-                    if _n < MIN_ASSERTS:
-                        probs.append(
-                            f"{name}: 测试里只有 {_n} 处断言（至少要 {MIN_ASSERTS} 处）。"
-                            f"`python3 它` 只反映有没有抛异常——只有 print 的文件永远返回 0，"
-                            f"什么都没证明。用 assert / sys.exit(1) / check(...) 写真实断言。")
-            elif ext == ".sh":
-                r = PEXEC.run(["bash", "-n", str(src)],
-                                   capture_output=True, text=True, timeout=30)
-                if r.returncode != 0:
-                    probs.append(f"{name}: Shell 语法错误 → {(r.stderr or '')[:120]}")
-            elif ext == ".json":
-                json.loads(src.read_text(encoding="utf-8"))
-            elif ext in (".yaml", ".yml"):
-                import yaml as _yaml
-                _yaml.safe_load(src.read_text(encoding="utf-8"))
-            elif ext in (".md", ".txt"):
-                if src.stat().st_size == 0:
-                    probs.append(f"{name}: 空文件")
-            else:
-                probs.append(f"{name}: 未预期的文件类型 {ext}，拒绝自动集成")
-        except Exception as exc:  # noqa: BLE001
-            probs.append(f"{name}: 解析失败 → {type(exc).__name__}: {str(exc)[:100]}")
-
-        # 路径安全检查：解析后的真实路径必须在白名单里（防 ../ 穿越）
-        try:
-            target = resolve_dest(dest)
-            if target is None:
-                probs.append(f"{dest}: 目标路径不在允许范围（可能路径穿越或未授权）")
-            elif dest.startswith("~/"):
-                if not str(target.resolve()).startswith(str(HERMES.resolve())):
-                    probs.append(f"{dest}: 绝对目标越界")
-            else:
-                base = target.resolve()
-                if not any(str(base).startswith(str((STACK / p).resolve()))
-                           for p in cfg()["allowed_paths"]):
-                    probs.append(f"{dest}: 解析后路径不在白名单（可能路径穿越）")
-        except Exception:  # noqa: BLE001
-            probs.append(f"{dest}: 路径解析失败")
-
+        _verify_artifact_ext(src, name, dest, probs)
+        _verify_dest_safety(dest, probs)
     return (not probs), probs
 
 
@@ -3941,6 +3981,79 @@ def _drive_quad(name: str, store) -> None:
         lease.close()
 
 
+def _project_is_active(topic: str, idle) -> bool:
+    return topic in {p["topic"] for p in idle.active_projects(limit=50)}
+
+
+def _project_filter_failed(ideas: list[dict], r: dict, idle) -> list[dict]:
+    _failed = {idle.goal_key(g) for g in (r.get("failed") or [])}
+    if not _failed:
+        return ideas
+    _fresh = [i for i in ideas
+              if idle.goal_key(i.get("goal") or i.get("title") or "") not in _failed]
+    if len(_fresh) != len(ideas):
+        print(f"[project] 滤掉 {len(ideas) - len(_fresh)} 条「刚失败过」的候选")
+    if not _fresh:
+        print("[project] 候选全是刚失败过的目标，本轮不动手（换角度前先别重复烧）")
+    return _fresh
+
+
+def _project_tier(topic: str, goal: str) -> tuple[str, str]:
+    from agent_stack.flow.tier import decide_tier
+    _tier = ""
+    try:
+        _meta = PSTATE.JsonState(HOME / "topics").read(f"{topic}/meta.json", {}) or {}
+        _tier = str(_meta.get("tier") or "").strip()
+    except Exception:  # noqa: BLE001  # noqa: swallow（没有 meta/tier 就走规则判定）
+        _tier = ""
+    return decide_tier(goal, _tier)
+
+
+def _project_submit(topic: str, goal: str, tier: str):
+    quad_name = ""
+    acted = False
+    try:
+        from agent_stack.flow import intake
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore()
+        quad_name = _quad_topic_name(topic, goal, store)
+        ir = intake.submit(
+            goal, origin="autonomous", submitted_by="life-project-review",
+            channel="life", note=f"project:{topic} tier:{tier}",
+            name=quad_name, store=store, skip_complexity_gate=True,
+            log=print)
+        quad_name = ir.topic.name
+        acted = True
+        _drive_quad(quad_name, store)
+        after = store.load(quad_name)
+        rc = _quad_rc(after)
+        print(f"[project] Quad {quad_name} phase={after.phase} "
+              f"outcome={after.terminal_outcome or '-'} "
+              f"paused_by={after.paused_by or '-'} → rc={rc}")
+        return quad_name, after, rc
+    except Exception as exc:  # noqa: BLE001
+        import traceback; traceback.print_exc()
+        print(f"[project] Quad 落地抛异常：{type(exc).__name__}: {exc}")
+        return {"stage": "project", "topic": topic, "ok": False,
+                "acted": acted, "quad_topic": quad_name,
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _project_result(topic: str, quad_name: str, rc: int, after) -> dict:
+    if rc == 0:
+        return {"stage": "project", "topic": topic, "ok": True, "acted": True,
+                "quad_topic": quad_name}
+    if rc == 4:
+        return {"stage": "infra", "topic": topic, "ok": False, "acted": False,
+                "quad_topic": quad_name,
+                "reason": f"Quad 推进上游/后端不可用（paused_by={after.paused_by}）"}
+    if rc == 2:
+        return {"stage": "partial", "topic": topic, "ok": False, "acted": True,
+                "quad_topic": quad_name}
+    return {"stage": "project", "topic": topic, "ok": False, "acted": True,
+            "quad_topic": quad_name}
+
+
 def run_project(topic: str, dry_run: bool = False) -> dict:
     """复盘一个项目，并把最有价值的一条改进交给 Quad 落地。
 
@@ -3960,7 +4073,7 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
     # topic 返回 None，于是日志写"复盘未产出（模型不可用或无结果）"——
     # **真实原因是"这个 topic 已暂停"，不是模型挂了**。
     # 日志说谎比不写更糟：它会让人去查上游，而问题在本地一行配置。
-    if topic not in {p["topic"] for p in IDLE.active_projects(limit=50)}:
+    if not _project_is_active(topic, IDLE):
         print(f"[project] {topic} 已暂停或不在活跃列表，跳过（不调模型）")
         return {"stage": "idle", "topic": topic,
                 "reason": f"{topic} 已暂停/不在活跃列表"}
@@ -4000,17 +4113,10 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
     # 做不到的事情上无限循环，每圈 20 分钟。
     # 复盘阶段已经把"试过没成的"写进提示词了；这里是第二道闸：万一模型
     # 还是提了同一个，也不许再开一轮。
-    _failed = {IDLE.goal_key(g) for g in (r.get("failed") or [])}
-    if _failed:
-        _fresh = [i for i in ideas
-                  if IDLE.goal_key(i.get("goal") or i.get("title") or "") not in _failed]
-        if len(_fresh) != len(ideas):
-            print(f"[project] 滤掉 {len(ideas) - len(_fresh)} 条「刚失败过」的候选")
-        if not _fresh:
-            print("[project] 候选全是刚失败过的目标，本轮不动手（换角度前先别重复烧）")
-            return {"stage": "idle", "topic": topic,
-                    "reason": "复盘提出的改进都是最近失败过的目标"}
-        ideas = _fresh
+    ideas = _project_filter_failed(ideas, r, IDLE)
+    if not ideas:
+        return {"stage": "idle", "topic": topic,
+                "reason": "复盘提出的改进都是最近失败过的目标"}
 
     top = ideas[0]
     goal = str(top.get("goal") or top.get("title") or "")
@@ -4026,68 +4132,18 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
     # `flow/tier.decide_tier` 的同一套规则判（原 pipeline 判据，已迁移）。
     # tier 记进 intake note 供回溯；Quad 的拆分深度由分解闸按目标本身
     # 决定，不消费这个调度标签。
-    from agent_stack.flow.tier import decide_tier
-    _tier = ""
-    try:
-        _meta = PSTATE.JsonState(HOME / "topics").read(f"{topic}/meta.json", {}) or {}
-        _tier = str(_meta.get("tier") or "").strip()
-    except Exception:  # noqa: BLE001  # noqa: swallow（没有 meta/tier 就走规则判定）
-        _tier = ""
-    _tier, _tier_why = decide_tier(goal, _tier)
+    _tier, _tier_why = _project_tier(topic, goal)
     print(f"[project] 分级 {_tier}（{_tier_why}）")
 
     # **必须兜住**：落地路径任何异常都不该让整个生命循环退出。
     # 实测（2026-10-31 00:38）：经典 pipeline 抛 TypeError，life 进程
     # 直接 exit 1，systemd 把服务标成 failed，之后 39 分钟什么都没干。
     # 一个任务失败是**数据**，不是服务故障。Quad 路径同理兜住。
-    quad_name = ""
-    acted = False
-    try:
-        from agent_stack.flow import intake
-        from agent_stack.store.topic import TopicStore
-        store = TopicStore()
-        quad_name = _quad_topic_name(topic, goal, store)
-        ir = intake.submit(
-            goal, origin="autonomous", submitted_by="life-project-review",
-            channel="life", note=f"project:{topic} tier:{_tier}",
-            name=quad_name, store=store, skip_complexity_gate=True,
-            log=print)
-        quad_name = ir.topic.name
-        acted = True
-        _drive_quad(quad_name, store)
-        after = store.load(quad_name)
-        rc = _quad_rc(after)
-        print(f"[project] Quad {quad_name} phase={after.phase} "
-              f"outcome={after.terminal_outcome or '-'} "
-              f"paused_by={after.paused_by or '-'} → rc={rc}")
-    except Exception as exc:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print(f"[project] Quad 落地抛异常：{type(exc).__name__}: {exc}")
-        return {"stage": "project", "topic": topic, "ok": False,
-                "acted": acted, "quad_topic": quad_name,
-                "error": f"{type(exc).__name__}: {exc}"}
-    if rc == 0:
-        return {"stage": "project", "topic": topic, "ok": True, "acted": True,
-                "quad_topic": quad_name}
-    if rc == 4:
-        # 上游/后端不可用（Quad 因 flow:upstream / flow:infra 暂停）。
-        # **不是失败**：一次 502 不该记进三振，更不该把推进器停 30 分钟。
-        return {"stage": "infra", "topic": topic, "ok": False, "acted": False,
-                "quad_topic": quad_name,
-                "reason": f"Quad 推进上游/后端不可用（paused_by={after.paused_by}）"}
-    if rc == 2:
-        # 部分交付或仍在推进未收口（terminal_outcome=partial、预算/让位
-        # 暂停、run_once 步数用尽还没关单）。
-        #
-        # 原来 `ok = rc == 0` 把"实际落地了一部分"判成失败，于是落地了
-        # 的轮次也计进三振。单列 partial：不计失败，也不涨 done
-        # （指标不虚高）。下一轮复盘提出同一目标时会幂等续提同一
-        # Quad topic 继续推进，不重复立项。
-        return {"stage": "partial", "topic": topic, "ok": False, "acted": True,
-                "quad_topic": quad_name}
-    return {"stage": "project", "topic": topic, "ok": False, "acted": True,
-            "quad_topic": quad_name}
+    res = _project_submit(topic, goal, _tier)
+    if isinstance(res, dict):
+        return res
+    quad_name, after, rc = res
+    return _project_result(topic, quad_name, rc, after)
 
 
 def run(dry_run: bool = False, seed: str = "", if_idle: bool = True,

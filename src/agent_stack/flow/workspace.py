@@ -880,14 +880,8 @@ def restore_paths(wd: Path, paths: list[str], ref: str = "HEAD") -> tuple[bool, 
     return True, "restored"
 
 
-def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
-    """只提交本 task 的写集路径；其他 task 的未提交改动保持原样。"""
-    wd = Path(wd)
-    allowed = WP.normalize_write_set(paths)
-    if not allowed:
-        return False, "执行者没有声明写集，拒绝空提交"
-    changed = set(changed_files(wd))
-    normalized_changed = {WP.normalize_write_path(p): p for p in changed}
+def _collect_commit_targets(wd: Path, allowed: list[str],
+                             changed: set, normalized_changed: dict) -> list[str]:
     targets = []
     for rel in allowed:
         if rel in targets:
@@ -902,47 +896,79 @@ def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
     for p in EXECUTOR_JOURNAL:
         if p in changed and p not in targets:
             targets.append(p)
+    return targets
+
+
+def _reset_targets(wd: Path, targets: list[str]) -> None:
+    _git(["--literal-pathspecs", "reset", "-q", "--", *targets],
+         cwd=str(wd), capture_output=True)
+
+
+def _stage_and_validate(wd: Path, targets: list[str], allowed: list[str]):
+    """git add 并校验暂存区无写集外/冻结文件。
+
+    返回 (staged_targets, early)：early 非 None 时是可直接 return 的
+    （ok, msg）结果（含已落地判定）；否则 staged_targets 为可提交清单。
+    """
+    add = _git(["--literal-pathspecs", "add", "--", *targets],
+               cwd=str(wd), capture_output=True, text=True)
+    if add.returncode != 0:
+        return None, (False, ("暂存失败："
+                              + ((add.stdout or "") + (add.stderr or "")).strip()[:120]))
+    staged_run = _git(["diff", "--cached", "--name-only"],
+                      cwd=str(wd), capture_output=True, text=True)
+    if staged_run.returncode != 0:
+        return None, (False, "读不出暂存区清单，拒绝提交")
+    staged = [x for x in (staged_run.stdout or "").splitlines() if x.strip()]
+    stray = stray_files(staged, allowed)
+    if stray:
+        _reset_targets(wd, targets)
+        return None, (False, f"暂存区含写集外文件：{stray[:3]}")
+    frozen = frozen_hit(staged)
+    if frozen:
+        _reset_targets(wd, targets)
+        return None, (False, f"暂存区含冻结区文件：{frozen[:3]}")
+    staged_targets = [p for p in staged
+                      if _within_write_set(WP.normalize_write_path(p), allowed)
+                      or p in EXECUTOR_JOURNAL]
+    if not staged_targets:
+        return None, _already_landed(wd, {"write_set": allowed})
+    return staged_targets, None
+
+
+def _commit_staged(wd: Path, staged_targets: list[str], task: dict):
+    r = _git(["--literal-pathspecs",
+              "-c", "user.name=pipe", "-c", "user.email=pipe@local",
+              "commit", "-qm",
+              f"pipe: {str(task.get('goal') or '')[:60]}",
+              "--", *staged_targets],
+             cwd=str(wd), capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, ("提交失败："
+                       + ((r.stdout or "") + (r.stderr or "")).strip()[:120])
+    return True, "已提交"
+
+
+def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
+    """只提交本 task 的写集路径；其他 task 的未提交改动保持原样。"""
+    wd = Path(wd)
+    allowed = WP.normalize_write_set(paths)
+    if not allowed:
+        return False, "执行者没有声明写集，拒绝空提交"
+    changed = set(changed_files(wd))
+    normalized_changed = {WP.normalize_write_path(p): p for p in changed}
+    targets = _collect_commit_targets(wd, allowed, changed,
+                                       normalized_changed)
     if not targets:
         return _already_landed(wd, {"write_set": allowed})
     hit = frozen_hit(targets)
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}"
     with commit_lock(wd):
-        add = _git(["--literal-pathspecs", "add", "--", *targets],
-                        cwd=str(wd), capture_output=True, text=True)
-        if add.returncode != 0:
-            return False, ("暂存失败："
-                           + ((add.stdout or "") + (add.stderr or "")).strip()[:120])
-        staged_run = _git(["diff", "--cached", "--name-only"],
-                               cwd=str(wd), capture_output=True, text=True)
-        if staged_run.returncode != 0:
-            return False, "读不出暂存区清单，拒绝提交"
-        staged = [x for x in (staged_run.stdout or "").splitlines() if x.strip()]
-        stray = stray_files(staged, allowed)
-        if stray:
-            _git(["--literal-pathspecs", "reset", "-q", "--", *targets],
-                      cwd=str(wd), capture_output=True)
-            return False, f"暂存区含写集外文件：{stray[:3]}"
-        frozen = frozen_hit(staged)
-        if frozen:
-            _git(["--literal-pathspecs", "reset", "-q", "--", *targets],
-                      cwd=str(wd), capture_output=True)
-            return False, f"暂存区含冻结区文件：{frozen[:3]}"
-        staged_targets = [p for p in staged
-                          if _within_write_set(WP.normalize_write_path(p), allowed)
-                          or p in EXECUTOR_JOURNAL]
-        if not staged_targets:
-            return _already_landed(wd, {"write_set": allowed})
-        r = _git(["--literal-pathspecs",
-                       "-c", "user.name=pipe", "-c", "user.email=pipe@local",
-                       "commit", "-qm",
-                       f"pipe: {str(task.get('goal') or '')[:60]}",
-                       "--", *staged_targets],
-                      cwd=str(wd), capture_output=True, text=True)
-        if r.returncode != 0:
-            return False, ("提交失败："
-                           + ((r.stdout or "") + (r.stderr or "")).strip()[:120])
-    return True, "已提交"
+        staged_targets, early = _stage_and_validate(wd, targets, allowed)
+        if early is not None:
+            return early
+        return _commit_staged(wd, staged_targets, task)
 
 
 def merge(topic: str, task: dict, ws: Path) -> tuple[bool, str]:

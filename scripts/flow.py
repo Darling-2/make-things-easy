@@ -134,27 +134,13 @@ def _clock_ready(deadline_s: int = 180) -> bool:
     return False
 
 
-def _loop(st) -> int:
-    """`run --loop`：给 systemd 用的常驻循环。
+def _loop_preflight(st):
+    """时钟等待、认领租约、stale attempts 恢复、孤儿 triage、考卷换届、状态卡。
 
-    与 v2 的 conductor 是**并列**关系，不是替换——两者读同一批
-    `~/topics/*/meta.json`，同时跑会把同一个 topic 各推一步、把返工计数
-    互相拨快。所以第一件事是认领租约（`ops/loopd.acquire`），拿不到就退 0。
-    退出码 0 是有意的：`Restart=on-failure` 不会重拉正常退出的进程，否则
-    双跑会变成"每隔几秒撞一次锁"。
-
-    睡多久（空转间隔）由统一限额面板的 `flow.tick_s` 给，**每轮重新读**，
-    所以网页端改完下一轮生效。以前这个数写死在单元文件的 `--interval 60`
-    里：面板上看不见它，切档也动不了它——一个调不动的数比没有这个数更糟，
-    它看起来像节律，实际是常量。
+    返回已认领的 lease；拿不到租约返回 None（调用方按退出码 0 结束）。
     """
-    import signal
-    import threading
-    import time
-    import due as DUE
-    from agent_stack.flow import runner as R
     from agent_stack.ops import loopd as LOOPD
-    from agent_stack.runtime import shutdown as SHUTDOWN
+    from agent_stack.flow import quad_intervention as _QI
 
     # 启动时先等时钟同步。树莓派 RTC 可能是旧的：2026-11-11 实测启动时
     # 系统时间是 2026-07-28，70 秒后 chronyd 才拨正 106 天。在这段窗口里
@@ -164,9 +150,8 @@ def _loop(st) -> int:
 
     lease = LOOPD.acquire("flow", log=_log)
     if lease is None:
-        return 0
+        return None
 
-    from agent_stack.flow import quad_intervention as _QI
     for _topic in st.list():
         if _topic.engine_version == "quad_step_v1":
             _QI.recover_stale_attempts(st, _topic.name)
@@ -204,6 +189,71 @@ def _loop(st) -> int:
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（状态卡失败不挡启动）
         _log(f"! 状态卡刷新异常：{type(exc).__name__}: {exc}")
 
+    return lease
+
+
+def _make_busy_maintenance(beat, maint_last, stop, LOOPD, DUE):
+    """忙时维护钩子工厂：步骤边界每 5 分钟只放行一件超期较深的维护。"""
+    import time
+
+    def _busy_maintenance():
+        # 忙时维护钩子：随 run_topic 的步骤边界每 5 分钟被戳一次
+        # （见 runner.Context.maintenance）。忙时只放行超期较深的那件（≥4h 或 2×节律，取小者），派发走 systemd-run 异步，不占推进器时间片。空闲路径在下面 run_once 返回之后，那边不设门槛、每轮派一件。
+        # 步骤边界显式推进 progress：长 run_once（多步、每步真会话）期间靠这里证明主循环在干活，防 supervisor 45 分钟停滞判据误杀合法长轮。
+        beat.beat()
+        now_ts = time.monotonic()
+        if now_ts - maint_last[0] < 300.0:
+            return ""
+        maint_last[0] = now_ts
+        return LOOPD.idle_maintenance(
+            due=DUE, log=_log,
+            stopped=lambda: stop.is_set() or LOOPD.halted(),
+            min_overdue_h=4.0)
+
+    return _busy_maintenance
+
+
+def _idle_maintenance(out, *, stop, LOOPD, DUE):
+    """空闲/饥饿维护：无产出时常规派一件；有产出但维护未派出时再走 24h 饥饿保护。"""
+    did = "" if out else LOOPD.idle_maintenance(
+        due=DUE, log=_log,
+        stopped=lambda: stop.is_set() or LOOPD.halted())
+    if not did and out:
+        # 饥饿保护：重试/自愈链能让推进器一天不歇（实测 2026-11-09
+        # 07:47 机器重启后 17h 一件维护都没派），"只有没活才派维护"在忙系统上等于"永远不派"。忙时只放行超期超过 24h 的那件：真饿的才插队，systemd-run 异步跑，不占推进器时间片。
+        did = LOOPD.idle_maintenance(
+            due=DUE, log=_log,
+            stopped=lambda: stop.is_set() or LOOPD.halted(),
+            min_overdue_h=24.0)
+    return did
+
+
+def _loop(st) -> int:
+    """`run --loop`：给 systemd 用的常驻循环。
+
+    与 v2 的 conductor 是**并列**关系，不是替换——两者读同一批
+    `~/topics/*/meta.json`，同时跑会把同一个 topic 各推一步、把返工计数
+    互相拨快。所以第一件事是认领租约（`ops/loopd.acquire`），拿不到就退 0。
+    退出码 0 是有意的：`Restart=on-failure` 不会重拉正常退出的进程，否则
+    双跑会变成"每隔几秒撞一次锁"。
+
+    睡多久（空转间隔）由统一限额面板的 `flow.tick_s` 给，**每轮重新读**，
+    所以网页端改完下一轮生效。以前这个数写死在单元文件的 `--interval 60`
+    里：面板上看不见它，切档也动不了它——一个调不动的数比没有这个数更糟，
+    它看起来像节律，实际是常量。
+    """
+    import signal
+    import threading
+    import time
+    import due as DUE
+    from agent_stack.flow import runner as R
+    from agent_stack.ops import loopd as LOOPD
+    from agent_stack.runtime import shutdown as SHUTDOWN
+
+    lease = _loop_preflight(st)
+    if lease is None:
+        return 0
+
     stop = threading.Event()
     sig_at: list[float] = []      # 收到停止信号的那一刻，用来量"优雅"到底优不优雅
 
@@ -231,6 +281,8 @@ def _loop(st) -> int:
     ticks = steps = errors = 0
     # 忙时维护节流（单调钟秒，定义在 while 外：闭包每轮重建，状态不能跟着重置）。
     maint_last = [0.0]
+    busy_maintenance = _make_busy_maintenance(
+        beat, maint_last, stop, LOOPD, DUE)
     try:
         while not stop.is_set():
             nap = LOOPD.tick_interval()
@@ -254,28 +306,10 @@ def _loop(st) -> int:
                 # systemd 只给 120 秒——于是"优雅停止"实际总在 SIGKILL 收场。
                 # 两个来源合成一个判断：SIGTERM 说"做完手上这件就退"，HALTED 说
                 # "别开新活"；在步骤/波/会话边界上它们是同一件事——别起下一个会话。
-                def _busy_maintenance():
-                    # 忙时维护钩子：随 run_topic 的步骤边界每 5 分钟被戳一次
-                    # （见 runner.Context.maintenance）。忙时只放行超期较深的
-                    # 那件（≥4h 或 2×节律，取小者），派发走 systemd-run 异步，
-                    # 不占推进器时间片。空闲路径在下面 run_once 返回之后，
-                    # 那边不设门槛、每轮派一件。
-                    # 步骤边界显式推进 progress：长 run_once（多步、
-                    # 每步真会话）期间靠这里证明主循环在干活，防
-                    # supervisor 45 分钟停滞判据误杀合法长轮。
-                    beat.beat()
-                    now_ts = time.monotonic()
-                    if now_ts - maint_last[0] < 300.0:
-                        return ""
-                    maint_last[0] = now_ts
-                    return LOOPD.idle_maintenance(
-                        due=DUE, log=_log,
-                        stopped=lambda: stop.is_set() or LOOPD.halted(),
-                        min_overdue_h=4.0)
                 out = R.run_once(store=st, log=_log,
                                  should_stop=lambda: stop.is_set()
                                  or LOOPD.halted(),
-                                 maintenance=_busy_maintenance) or []
+                                 maintenance=busy_maintenance) or []
                 beat.beat()  # run_once 返回 = 一轮推进完成
                 steps += len(out)
                 now_topic = out[0][0] if out else ""
@@ -291,18 +325,7 @@ def _loop(st) -> int:
                 # 备份/日审/队列 GC 就再也没有调用点（实测超期 63h/49h/63h）。
                 # 不传 `due` 会怎样？传，且传模块本身：到期表是 scripts 里的
                 # 运维账本，不该被 src 反向 import（见 ops/loopd 的说明）。
-                did = "" if out else LOOPD.idle_maintenance(
-                    due=DUE, log=_log,
-                    stopped=lambda: stop.is_set() or LOOPD.halted())
-                if not did and out:
-                    # 饥饿保护：重试/自愈链能让推进器一天不歇（实测 2026-11-09
-                    # 07:47 机器重启后 17h 一件维护都没派），"只有没活才派维护"
-                    # 在忙系统上等于"永远不派"。忙时只放行超期超过 24h 的那件：
-                    # 真饿的才插队，systemd-run 异步跑，不占推进器时间片。
-                    did = LOOPD.idle_maintenance(
-                        due=DUE, log=_log,
-                        stopped=lambda: stop.is_set() or LOOPD.halted(),
-                        min_overdue_h=24.0)
+                did = _idle_maintenance(out, stop=stop, LOOPD=LOOPD, DUE=DUE)
                 # 有产出立刻再来一轮（不等节律）；刚派出一件维护也立刻再看一眼
                 # ——可能同时有几件到期，而一次只派一件。空转才睡。
                 stop.wait(1 if (out or did) else nap)

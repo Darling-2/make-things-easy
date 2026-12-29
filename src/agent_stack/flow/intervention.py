@@ -197,6 +197,71 @@ def feedback_key(iv: Intervention, current_phase: str) -> str:
     return current_phase or KEY_TOPIC
 
 
+def _reject_pending(store: TopicStore, topic: Topic, iv, err: str,
+                    log) -> None:
+    mark(store, topic.name, iv.id, error=err, applied_at=now())
+    store.append_event(topic.name, {"event": "intervention.rejected",
+                                    "id": iv.id, "why": err})
+    log(f"  ⊘ 介入 {iv.id} 被拒：{err}")
+
+
+def _merge_feedback(fb: dict, iv, key: str) -> None:
+    block = iv.prompt if iv.mode == InterventionMode.NOTE.value else (
+        f"人工介入（{iv.author}，{iv.created_at}）：\n{iv.prompt}")
+    fb[key] = (fb.get(key, "") + "\n\n" + block).strip() if fb.get(key) else block
+
+
+def _mark_applied(store: TopicStore, topic: Topic, iv, key: str) -> None:
+    # 审计流水：意见已经进了待交付队列
+    mark(store, topic.name, iv.id, applied_at=now(),
+         applied_phase=topic.phase, feedback_key=key,
+         rewind_to=SCOPE_TO_PHASE.get(iv.scope, "") or topic.phase)
+    store.append_event(topic.name, {
+        "event": "intervention.applied", "id": iv.id, "key": key,
+        "mode": iv.mode, "from": topic.phase,
+        "to": SCOPE_TO_PHASE.get(iv.scope, "") or topic.phase})
+
+
+def _reset_phase_rounds(store: TopicStore, topic: Topic,
+                        target_phase: str, fb: dict) -> str:
+    extra: dict = {"human_feedback": fb, "paused_by": "", "paused_at_phase": ""}
+    phase = topic.phase
+    if target_phase:
+        phase = target_phase
+        for r in RESET_ROUNDS.get(target_phase, (target_phase,)):
+            extra[f"rounds.{r}"] = 0
+    # `set_phase` 的 extra 是"直接覆盖 meta 的键"，不支持 `rounds.x` 这种路径。
+    # 所以轮数单独走 `set_round`（它有自己的锁，语义也更清楚）。
+    store.set_phase(topic.name, phase, **{k: v for k, v in extra.items()
+                                          if not k.startswith("rounds.")})
+    for r in RESET_ROUNDS.get(target_phase, ()):
+        store.set_round(topic.name, r, 0)
+    return phase
+
+
+def _rewind_running_workstreams(store: TopicStore, topic: Topic,
+                               applied: list) -> int:
+    # 只有**真的回 RUNNING 重跑工作流**的介入（scope=workstream）才动
+    # 工作流账，而且只动点名的那些——人改的是一个部分，不该把别的部分
+    # 的成果一起作废。scope_ids 为空时一个都不动（那说明提交方校验
+    # 失守了，让 _validate 去拦，不在这里把全部成果悄悄作废）。
+    scope_ids = [x.target for x in applied
+                 if x.scope == InterventionScope.WORKSTREAM.value]
+    rewound = 0
+    for w in store.load_workstreams(topic.name):
+        if w.id not in scope_ids:
+            continue
+        if w.state in (WorkstreamState.SUCCEEDED.value,
+                       WorkstreamState.STALLED.value,
+                       WorkstreamState.BLOCKED.value):
+            store.update_workstream(
+                topic.name, w.id, state=WorkstreamState.PENDING.value,
+                rounds=0,
+                evidence=f"{HUMAN_PREFIX}{w.id} 收到人工介入，重新执行")
+            rewound += 1
+    return rewound
+
+
 def apply_pending(store: TopicStore, topic: Topic, *,
                   log=None) -> list[Intervention]:
     """取用所有待处理意见。返回**真正生效**的那些。
@@ -221,61 +286,21 @@ def apply_pending(store: TopicStore, topic: Topic, *,
     for iv in todo:
         err = _validate(store, iv)
         if err:
-            mark(store, topic.name, iv.id, error=err, applied_at=now())
-            store.append_event(topic.name, {"event": "intervention.rejected",
-                                            "id": iv.id, "why": err})
-            log(f"  ⊘ 介入 {iv.id} 被拒：{err}")
+            _reject_pending(store, topic, iv, err, log)
             continue
         key = feedback_key(iv, topic.phase)
-        block = iv.prompt if iv.mode == InterventionMode.NOTE.value else (
-            f"人工介入（{iv.author}，{iv.created_at}）：\n{iv.prompt}")
-        fb[key] = (fb.get(key, "") + "\n\n" + block).strip() if fb.get(key) else block
+        _merge_feedback(fb, iv, key)
         applied.append(iv)
         if iv.mode == InterventionMode.STEER.value:
             target_phase = target_phase or SCOPE_TO_PHASE.get(iv.scope, "")
-        # 审计流水：意见已经进了待交付队列
-        mark(store, topic.name, iv.id, applied_at=now(),
-             applied_phase=topic.phase, feedback_key=key,
-             rewind_to=SCOPE_TO_PHASE.get(iv.scope, "") or topic.phase)
-        store.append_event(topic.name, {
-            "event": "intervention.applied", "id": iv.id, "key": key,
-            "mode": iv.mode, "from": topic.phase,
-            "to": SCOPE_TO_PHASE.get(iv.scope, "") or topic.phase})
+        _mark_applied(store, topic, iv, key)
 
     if not applied:
         return []
 
-    extra: dict = {"human_feedback": fb, "paused_by": "", "paused_at_phase": ""}
-    phase = topic.phase
-    if target_phase:
-        phase = target_phase
-        for r in RESET_ROUNDS.get(target_phase, (target_phase,)):
-            extra[f"rounds.{r}"] = 0
-    # `set_phase` 的 extra 是"直接覆盖 meta 的键"，不支持 `rounds.x` 这种路径。
-    # 所以轮数单独走 `set_round`（它有自己的锁，语义也更清楚）。
-    store.set_phase(topic.name, phase, **{k: v for k, v in extra.items()
-                                          if not k.startswith("rounds.")})
-    for r in RESET_ROUNDS.get(target_phase, ()):
-        store.set_round(topic.name, r, 0)
+    phase = _reset_phase_rounds(store, topic, target_phase, fb)
     if target_phase == TopicPhase.RUNNING.value:
-        # 只有**真的回 RUNNING 重跑工作流**的介入（scope=workstream）才动
-        # 工作流账，而且只动点名的那些——人改的是一个部分，不该把别的部分
-        # 的成果一起作废。scope_ids 为空时一个都不动（那说明提交方校验
-        # 失守了，让 _validate 去拦，不在这里把全部成果悄悄作废）。
-        scope_ids = [x.target for x in applied
-                     if x.scope == InterventionScope.WORKSTREAM.value]
-        rewound = 0
-        for w in store.load_workstreams(topic.name):
-            if w.id not in scope_ids:
-                continue
-            if w.state in (WorkstreamState.SUCCEEDED.value,
-                           WorkstreamState.STALLED.value,
-                           WorkstreamState.BLOCKED.value):
-                store.update_workstream(
-                    topic.name, w.id, state=WorkstreamState.PENDING.value,
-                    rounds=0,
-                    evidence=f"{HUMAN_PREFIX}{w.id} 收到人工介入，重新执行")
-                rewound += 1
+        rewound = _rewind_running_workstreams(store, topic, applied)
         store.append_event(topic.name, {"event": "topic.rewound",
                                         "to": phase, "rewound": rewound,
                                         "ids": [x.id for x in applied]})

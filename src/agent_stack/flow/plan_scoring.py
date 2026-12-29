@@ -135,6 +135,29 @@ def _estimate_fit(children: list[dict], envelope_remaining) -> tuple:
     return fit * (0.5 + 0.5 * completeness), total, completeness
 
 
+def _evidence_coverage(decision: dict, children: list) -> float:
+    """证据覆盖率：有账本标注取 coverage，否则按显式 evidence_refs 引用率。"""
+    ledger = decision.get("evidence_ledger")
+    if isinstance(ledger, dict) and ledger.get("children"):
+        return float(ledger.get("coverage") or 0.0)
+    if children:
+        # 未经账本标注的候选（如第二候选原始形）：按显式引用率计，
+        # 推断映射此时不存在，不给半权重。
+        return sum(1 for c in children if c.get("evidence_refs")) / len(children)
+    return 0.0
+
+
+def _interface_completeness(children: list) -> float:
+    """每个子单元同时有 interface 与 acceptance 文本的比例。"""
+    if not children:
+        return 0.0
+    return (
+        sum(1 for c in children
+            if str(c.get("interface") or "").strip()
+            and str(c.get("acceptance") or "").strip())
+        / len(children))
+
+
 def score_candidate(decision: dict, grounded_signals: dict | None = None,
                     envelope_remaining=None, *, parent_goal: str = "",
                     requirements: list | None = None) -> dict:
@@ -175,22 +198,9 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
     path = _critical_path(children)
     fit, est_total, est_completeness = _estimate_fit(
         children, envelope_remaining)
-    completeness = (
-        sum(1 for c in children
-            if str(c.get("interface") or "").strip()
-            and str(c.get("acceptance") or "").strip())
-        / len(children)) if children else 0.0
+    completeness = _interface_completeness(children)
 
-    ledger = decision.get("evidence_ledger")
-    if isinstance(ledger, dict) and ledger.get("children"):
-        evidence_cov = float(ledger.get("coverage") or 0.0)
-    elif children:
-        # 未经账本标注的候选（如第二候选原始形）：按显式引用率计，
-        # 推断映射此时不存在，不给半权重。
-        evidence_cov = sum(
-            1 for c in children if c.get("evidence_refs")) / len(children)
-    else:
-        evidence_cov = 0.0
+    evidence_cov = _evidence_coverage(decision, children)
     dimensions = {
         # net 典型区间约 [-0.6, 0.6]，线性压到 0..1 只为加权。
         "economics": max(0.0, min(1.0, (econ.net_value + 0.6) / 1.2)),
@@ -287,6 +297,36 @@ def pick_winner(scored: list[dict]) -> dict:
     }
 
 
+def _finite_number(v):
+    """仅接受有限数值（排除 bool/NaN/inf），其余返回 None。"""
+    return float(v) if isinstance(v, (int, float)) \
+        and not isinstance(v, bool) and math.isfinite(float(v)) else None
+
+
+def _select_winner_runner(cands: list, winner_hash: str):
+    """按 winner_hash 找胜者；runner 取第一个非胜者。"""
+    winner = next((c["score"] for c in cands
+                   if str(c["score"].get("candidate_hash") or "")
+                   == winner_hash), None)
+    runner = next((c["score"] for c in cands
+                   if c["score"] is not winner), None)
+    return winner, runner
+
+
+def _regret_flags(*, failed: bool, runner_eligible: bool,
+                  w_score, r_score, margin, w_cov, r_cov):
+    """返回 (落选真优, 分差近口, 证据覆盖优势) 三个判定。"""
+    regret = bool(
+        failed and runner_eligible and w_score is not None
+        and r_score > w_score)
+    close_call = bool(
+        failed and runner_eligible and margin is not None
+        and margin < CLOSE_CALL_MARGIN)
+    evidence_advantage = bool(
+        r_cov is not None and w_cov is not None and r_cov > w_cov)
+    return regret, close_call, evidence_advantage
+
+
 def candidate_regret(record, outcome: str) -> dict:
     """落选候选事后价值：选中失败时落选是否本应更优（纯函数）。
 
@@ -309,37 +349,32 @@ def candidate_regret(record, outcome: str) -> dict:
     if len(cands) < 2:
         return empty
     winner_hash = str(record.get("winner_hash") or "")
-    winner = next((c["score"] for c in cands
-                   if str(c["score"].get("candidate_hash") or "")
-                   == winner_hash), None)
-    runner = next((c["score"] for c in cands
-                   if c["score"] is not winner), None)
+    winner, runner = _select_winner_runner(cands, winner_hash)
     if winner is None or runner is None:
         return empty
-    def _num(v):
-        return float(v) if isinstance(v, (int, float)) \
-            and not isinstance(v, bool) and math.isfinite(float(v)) else None
-    w_score, r_score = _num(winner.get("score")), _num(runner.get("score"))
-    w_cov = _num((winner.get("dimensions") or {}).get("evidence_coverage"))
-    r_cov = _num((runner.get("dimensions") or {}).get("evidence_coverage"))
+    w_score, r_score = _finite_number(winner.get("score")), \
+        _finite_number(runner.get("score"))
+    w_cov = _finite_number((winner.get("dimensions") or {}).get(
+        "evidence_coverage"))
+    r_cov = _finite_number((runner.get("dimensions") or {}).get(
+        "evidence_coverage"))
     failed = str(outcome or "") == "failed"
     runner_eligible = bool(runner.get("eligible")) and r_score is not None
-    margin = _num(record.get("margin"))
+    margin = _finite_number(record.get("margin"))
     if margin is None and w_score is not None and r_score is not None:
         margin = round(abs(w_score - r_score), 6)
+    regret, close_call, evidence_advantage = _regret_flags(
+        failed=failed, runner_eligible=runner_eligible,
+        w_score=w_score, r_score=r_score, margin=margin,
+        w_cov=w_cov, r_cov=r_cov)
     return {
         "candidate_margin": margin,
         "winner_score": w_score,
         "runner_up_score": r_score if runner_eligible else None,
-        "candidate_regret": bool(
-            failed and runner_eligible and w_score is not None
-            and r_score > w_score),
-        "regret_close_call": bool(
-            failed and runner_eligible and margin is not None
-            and margin < CLOSE_CALL_MARGIN),
+        "candidate_regret": regret,
+        "regret_close_call": close_call,
         "runner_evidence_coverage": r_cov,
-        "runner_evidence_advantage": bool(
-            r_cov is not None and w_cov is not None and r_cov > w_cov),
+        "runner_evidence_advantage": evidence_advantage,
     }
 
 

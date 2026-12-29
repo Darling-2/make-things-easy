@@ -205,6 +205,44 @@ def validate_json_schema(value, schema: dict, path: str = "$") -> list[str]:
     return problems
 
 
+def _validate_json_artifact(target: Path, interface: dict) -> list[str]:
+    try:
+        value = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"JSON artifact 不可解析：{exc}"]
+    schema = interface.get("schema") if isinstance(
+        interface.get("schema"), dict) else interface
+    return validate_json_schema(value, schema)
+
+
+def _validate_python_artifact(target: Path, interface: dict) -> list[str]:
+    try:
+        tree = ast.parse(target.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError) as exc:
+        return [f"Python artifact 不可解析：{exc}"]
+    symbols = {n.name: n for n in tree.body
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef))}
+    problems = []
+    for spec in interface.get("symbols") or []:
+        if isinstance(spec, str):
+            name, params = spec, None
+        elif isinstance(spec, dict):
+            name, params = str(spec.get("name") or ""), spec.get("params")
+        else:
+            continue
+        node = symbols.get(name)
+        if node is None:
+            problems.append(f"Python symbol 不存在：{name}")
+        elif params is not None and isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            actual = [a.arg for a in node.args.posonlyargs + node.args.args]
+            if actual != [str(x) for x in params]:
+                problems.append(
+                    f"Python symbol {name} 参数 {actual} != {list(params)}")
+    return problems
+
+
 def validate_port_artifact(port: dict, workspace: Path | str | None) -> list[str]:
     """校验 artifact 真满足 port；自由文本 port 不能证明提前就绪。"""
     p = normalize_port(port)
@@ -223,39 +261,9 @@ def validate_port_artifact(port: dict, workspace: Path | str | None) -> list[str
         return [f"artifact 不存在：{artifact}"]
     interface = p["interface"]
     if p["kind"] == "json":
-        try:
-            value = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return [f"JSON artifact 不可解析：{exc}"]
-        schema = interface.get("schema") if isinstance(
-            interface.get("schema"), dict) else interface
-        return validate_json_schema(value, schema)
+        return _validate_json_artifact(target, interface)
     if p["kind"] == "python":
-        try:
-            tree = ast.parse(target.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError) as exc:
-            return [f"Python artifact 不可解析：{exc}"]
-        symbols = {n.name: n for n in tree.body
-                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                     ast.ClassDef))}
-        problems = []
-        for spec in interface.get("symbols") or []:
-            if isinstance(spec, str):
-                name, params = spec, None
-            elif isinstance(spec, dict):
-                name, params = str(spec.get("name") or ""), spec.get("params")
-            else:
-                continue
-            node = symbols.get(name)
-            if node is None:
-                problems.append(f"Python symbol 不存在：{name}")
-            elif params is not None and isinstance(
-                    node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                actual = [a.arg for a in node.args.posonlyargs + node.args.args]
-                if actual != [str(x) for x in params]:
-                    problems.append(
-                        f"Python symbol {name} 参数 {actual} != {list(params)}")
-        return problems
+        return _validate_python_artifact(target, interface)
     if p["kind"] in {"cli", "http"} and not p["verify_commands"]:
         return [f"{p['kind']} port 必须声明 contract verify_commands"]
     return []

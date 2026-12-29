@@ -120,6 +120,94 @@ class Agent:
         from agent_stack.core import capabilities as CAP
         return CAP.role_toolsets(self.role)
 
+    def _maybe_handoff(self, *, task, store, llm, log, toolsets: str,
+                       sandbox: bool, model: str, sid: str, budget,
+                       topic: str, key: str):
+        """预算超限时做上下文交接；返回 AgentResult（已交接/转人工/停止）。
+
+        未超限（或无需交接）返回 None，由调用方继续正常一轮。
+        """
+        from agent_stack.agents import handoff as HF
+        from agent_stack.agents import session as S
+
+        if not budget.should_handoff:
+            return None
+        # 交接次数闸：同一个槽位反复交接说明任务本身在膨胀（或交接
+        # 出的新会话还是装不下），到顶按**预算问题**报 BLOCKED——
+        # 预算问题的处置是转人工，不是让"交接-超限-再交接"滚成
+        # 死循环烧额度。只数真交接（note=="handoff"）；worktree 重建、
+        # 续会话失败换新都不算（它们不是超限引起的）。
+        cap = _flow_limit("max_handoffs", 3)
+        done = HF.handoff_count(store, topic, key) if task.session else 0
+        if done >= cap:
+            log(f"  ⊘ {self.role} 交接已达上限（{done}/{cap}），"
+                f"转人工而不是再交接一次")
+            return AgentResult(
+                rc=1, blocked=True, reason=(
+                    f"CONTEXT_LIMIT：上下文已超限，这个会话槽已交接 {done} 次"
+                    f"（上限 {cap}）。由恢复流程重新拆分未完成目标。"))
+        log(f"  ⇢ {self.role} 需要交接：{budget.explain()}")
+
+        def _self_resume(sid_: str, prompt_: str, timeout_: int):
+            # handoff 是程序不是 agent（用户口径 2026-11-07）：程序
+            # 给**旧会话本人**发总结指令（resume 同一槽位=旧 sid，
+            # 角色不变）。它跑不成时 summarize 自会退回读库压缩。
+            r = S.run(self.role, prompt_, task.cwd, timeout=timeout_,
+                      session=task.session, store=store, log_fn=log,
+                      toolsets=toolsets, sandbox=sandbox)
+            return r.out if (r is not None and not r.stopped
+                             and not r.deferred) else None
+
+        pkg = HF.summarize(
+            role=self.role, task_id=task.task_id or key or self.role,
+            topic=task.topic or topic, workstream=task.workstream,
+            session_id=sid, goal=task.goal,
+            constraints=[f"只能改：{', '.join(task.write_set) or '（未指定）'}"],
+            write_set=task.write_set, cwd=task.cwd,
+            verify_commands=task.verify_commands,
+            seq=HF.next_seq(task.task_id or key or self.role),
+            reason="context", tokens_used=budget.input_tokens,
+            window=budget.window, llm=llm, resume=_self_resume, log=log)
+        HF.save(pkg)
+        # session=task.session：新会话 id 记到**同一个 (topic,key) 槽**，
+        # 顶掉那条超限的旧 id。少了这一步，下一轮 store.get 拿到的还是
+        # 旧 id → 再判超限 → 再交接，就是"交接死循环"，活永远干不完。
+        rotated = HF.rotate(role=self.role, cwd=task.cwd, pkg=pkg,
+                            store=store, log=log,
+                            difficulty=task.difficulty,
+                            timeout=task.timeout,
+                            session=task.session,
+                            toolsets=toolsets,
+                            model=model, sandbox=sandbox)
+        # rotate 的提示词已要求新 agent"从 next_step 开始执行"，所以
+        # 这一轮**是有产出的**：按正常一轮解析它的收尾约定。硬编码
+        # done=False 会把新 agent 真的干完了也判成"只是交底"，白白
+        # 让工作流多跑一轮验证/返工。
+        if rotated.deferred:
+            return AgentResult(
+                rc=rotated.rc, out=rotated.out, model=rotated.model,
+                session_id=rotated.session_id, elapsed=rotated.elapsed,
+                handed_off=True, deferred=True,
+                reason=rotated.error or "API 饱和：交接后暂缓")
+        done, blocked, reason, qs = parse_output(rotated.out)
+        if rotated.stopped:
+            # 摘要跑完之后才收到停止：新会话没起来，交接包已经落盘。
+            # 这一样不算白做（包是给下一班人看的），但绝不能把
+            # "没人接手"报成正常一轮。
+            return AgentResult(
+                rc=rotated.rc, out=rotated.out, model=rotated.model,
+                session_id=rotated.session_id, elapsed=rotated.elapsed,
+                handed_off=True, stopped=True,
+                reason="停止中：交接包已写好，但下一班人没起来")
+        return AgentResult(
+            rc=rotated.rc, out=rotated.out, model=rotated.model,
+            session_id=rotated.session_id,
+            input_tokens=rotated.input_tokens,
+            output_tokens=rotated.output_tokens,
+            elapsed=rotated.elapsed, handed_off=True,
+            done=done, blocked=blocked, reason=reason, questions=qs,
+        )
+
     def act(self, task: AgentTask, *, store=None, tracker=None, llm=None,
             log=None, fresh_reason: str = "", toolsets: str | None = None,
             model: str = "", sandbox: bool = False) -> AgentResult:
@@ -147,7 +235,6 @@ class Agent:
         "不是那一家人"，这件事只能由调用方算好再传进来。
         """
         from agent_stack.agents import context as CTX
-        from agent_stack.agents import handoff as HF
         from agent_stack.agents import session as S
         from agent_stack.ports import session as PSESSION
         from agent_stack.runtime import shutdown as SHUTDOWN
@@ -174,82 +261,12 @@ class Agent:
         # ① 预算检查：超了就先交接，本轮直接在新会话里接着干
         if sid:
             b = tracker.budget(sid)
-            if b.should_handoff:
-                # 交接次数闸：同一个槽位反复交接说明任务本身在膨胀（或交接
-                # 出的新会话还是装不下），到顶按**预算问题**报 BLOCKED——
-                # 预算问题的处置是转人工，不是让"交接-超限-再交接"滚成
-                # 死循环烧额度。只数真交接（note=="handoff"）；worktree 重建、
-                # 续会话失败换新都不算（它们不是超限引起的）。
-                cap = _flow_limit("max_handoffs", 3)
-                done = HF.handoff_count(store, topic, key) if task.session else 0
-                if done >= cap:
-                    log(f"  ⊘ {self.role} 交接已达上限（{done}/{cap}），"
-                        f"转人工而不是再交接一次")
-                    return AgentResult(
-                        rc=1, blocked=True, reason=(
-                            f"CONTEXT_LIMIT：上下文已超限，这个会话槽已交接 {done} 次"
-                            f"（上限 {cap}）。由恢复流程重新拆分未完成目标。"))
-                log(f"  ⇢ {self.role} 需要交接：{b.explain()}")
-
-                def _self_resume(sid_: str, prompt_: str, timeout_: int):
-                    # handoff 是程序不是 agent（用户口径 2026-11-07）：程序
-                    # 给**旧会话本人**发总结指令（resume 同一槽位=旧 sid，
-                    # 角色不变）。它跑不成时 summarize 自会退回读库压缩。
-                    r = S.run(self.role, prompt_, task.cwd, timeout=timeout_,
-                              session=task.session, store=store, log_fn=log,
-                              toolsets=_ts, sandbox=sandbox)
-                    return r.out if (r is not None and not r.stopped
-                                     and not r.deferred) else None
-
-                pkg = HF.summarize(
-                    role=self.role, task_id=task.task_id or key or self.role,
-                    topic=task.topic or topic, workstream=task.workstream,
-                    session_id=sid, goal=task.goal,
-                    constraints=[f"只能改：{', '.join(task.write_set) or '（未指定）'}"],
-                    write_set=task.write_set, cwd=task.cwd,
-                    verify_commands=task.verify_commands,
-                    seq=HF.next_seq(task.task_id or key or self.role),
-                    reason="context", tokens_used=b.input_tokens,
-                    window=b.window, llm=llm, resume=_self_resume, log=log)
-                HF.save(pkg)
-                # session=task.session：新会话 id 记到**同一个 (topic,key) 槽**，
-                # 顶掉那条超限的旧 id。少了这一步，下一轮 store.get 拿到的还是
-                # 旧 id → 再判超限 → 再交接，就是"交接死循环"，活永远干不完。
-                rotated = HF.rotate(role=self.role, cwd=task.cwd, pkg=pkg,
-                                    store=store, log=log,
-                                    difficulty=task.difficulty,
-                                    timeout=task.timeout,
-                                    session=task.session,
-                                    toolsets=_ts,
-                                    model=model, sandbox=sandbox)
-                # rotate 的提示词已要求新 agent"从 next_step 开始执行"，所以
-                # 这一轮**是有产出的**：按正常一轮解析它的收尾约定。硬编码
-                # done=False 会把新 agent 真的干完了也判成"只是交底"，白白
-                # 让工作流多跑一轮验证/返工。
-                if rotated.deferred:
-                    return AgentResult(
-                        rc=rotated.rc, out=rotated.out, model=rotated.model,
-                        session_id=rotated.session_id, elapsed=rotated.elapsed,
-                        handed_off=True, deferred=True,
-                        reason=rotated.error or "API 饱和：交接后暂缓")
-                done, blocked, reason, qs = parse_output(rotated.out)
-                if rotated.stopped:
-                    # 摘要跑完之后才收到停止：新会话没起来，交接包已经落盘。
-                    # 这一样不算白做（包是给下一班人看的），但绝不能把
-                    # "没人接手"报成正常一轮。
-                    return AgentResult(
-                        rc=rotated.rc, out=rotated.out, model=rotated.model,
-                        session_id=rotated.session_id, elapsed=rotated.elapsed,
-                        handed_off=True, stopped=True,
-                        reason="停止中：交接包已写好，但下一班人没起来")
-                return AgentResult(
-                    rc=rotated.rc, out=rotated.out, model=rotated.model,
-                    session_id=rotated.session_id,
-                    input_tokens=rotated.input_tokens,
-                    output_tokens=rotated.output_tokens,
-                    elapsed=rotated.elapsed, handed_off=True,
-                    done=done, blocked=blocked, reason=reason, questions=qs,
-                )
+            handoff_result = self._maybe_handoff(
+                task=task, store=store, llm=llm, log=log,
+                toolsets=_ts, sandbox=sandbox, model=model, sid=sid,
+                budget=b, topic=topic, key=key)
+            if handoff_result is not None:
+                return handoff_result
 
         # ② 正常一轮
         body = self.prompt_body(task)

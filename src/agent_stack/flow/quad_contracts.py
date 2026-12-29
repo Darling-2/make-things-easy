@@ -447,40 +447,39 @@ def resolve_contract_cr(qs: QuadStore, parent_id: str, cr_id: str, *,
     return saved
 
 
-def process_contract_crs(qs: QuadStore, parent_id: str) -> list[dict]:
-    """收集受影响兄弟的审阅响应并推进 CR（批准/拒绝/僵局）。"""
-    if not parent_id:
-        return []
+def _quarantine_invalid_review(path: Path) -> None:
+    try:
+        path.replace(path.with_name(path.name + ".invalid"))
+    except OSError:  # noqa: swallow（改名失败下次再试，不阻断其他 CR）
+        pass
+
+
+def _handle_sibling_review(qs: QuadStore, parent_id: str, cid: str) -> None:
     # 兄弟可通过节点文件 contract_review_response.json 提交审阅结论。
-    parent = qs.load(parent_id)
-    for cid in parent.children_ids or []:
-        path = qs.root / cid / "contract_review_response.json"
-        if not path.is_file():
-            continue
+    path = qs.root / cid / "contract_review_response.json"
+    if not path.is_file():
+        return
+    try:
+        resp = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # 坏响应不能每拍重复占位：改名隔离留证，CR 保持待审阅。
+        _quarantine_invalid_review(path)
+        return
+    if not isinstance(resp, dict):
+        _quarantine_invalid_review(path)
+        return
+    cr_id = str(resp.get("cr_id") or "").strip()
+    decision = str(resp.get("decision") or "").strip().lower()
+    if cr_id and decision in {"approve", "reject", "abstain"}:
         try:
-            resp = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            # 坏响应不能每拍重复占位：改名隔离留证，CR 保持待审阅。
-            try:
-                path.replace(path.with_name(path.name + ".invalid"))
-            except OSError:  # noqa: swallow（改名失败下次再试，不阻断其他 CR）
-                pass
-            continue
-        if not isinstance(resp, dict):
-            try:
-                path.replace(path.with_name(path.name + ".invalid"))
-            except OSError:  # noqa: swallow（改名失败下次再试，不阻断其他 CR）
-                pass
-            continue
-        cr_id = str(resp.get("cr_id") or "").strip()
-        decision = str(resp.get("decision") or "").strip().lower()
-        if cr_id and decision in {"approve", "reject", "abstain"}:
-            try:
-                qs.record_cr_review(parent_id, cr_id, cid, decision,
-                                    str(resp.get("reason") or ""))
-            except (KeyError, ValueError):  # noqa: swallow（CR 已被裁决时丢弃迟到审阅）
-                pass
-            path.unlink(missing_ok=True)
+            qs.record_cr_review(parent_id, cr_id, cid, decision,
+                                str(resp.get("reason") or ""))
+        except (KeyError, ValueError):  # noqa: swallow（CR 已被裁决时丢弃迟到审阅）
+            pass
+        path.unlink(missing_ok=True)
+
+
+def _advance_reviewing_crs(qs: QuadStore, parent_id: str) -> list[dict]:
     results: list[dict] = []
     for cr in qs.list_contract_crs(parent_id):
         if cr.get("status") != "reviewing":
@@ -512,6 +511,16 @@ def process_contract_crs(qs: QuadStore, parent_id: str) -> list[dict]:
                                             "cr_id": cr["cr_id"]})
             results.append(saved)
     return results
+
+
+def process_contract_crs(qs: QuadStore, parent_id: str) -> list[dict]:
+    """收集受影响兄弟的审阅响应并推进 CR（批准/拒绝/僵局）。"""
+    if not parent_id:
+        return []
+    parent = qs.load(parent_id)
+    for cid in parent.children_ids or []:
+        _handle_sibling_review(qs, parent_id, cid)
+    return _advance_reviewing_crs(qs, parent_id)
 
 
 def pending_cr_text(qs: QuadStore, unit_id: str, limit: int = 1200) -> str:

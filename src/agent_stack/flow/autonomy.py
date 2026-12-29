@@ -60,18 +60,44 @@ from agent_stack.ports.state import JsonState
 from agent_stack.runtime.paths import home, life_dir, stack_root
 from agent_stack.store.topic import TopicStore, now
 from agent_stack.flow.autonomy_state import (  # noqa: F401  再导出兼容旧引用
+    ESCALATE_AFTER_RESETS,
+    INFRA_RETRY_MAX,
     LOG_NAME,
     STATE_NAME,
+    _INFRA_FAIL_RX,
+    _PRODUCT_FAIL_RX,
     _blank,
+    _distill,
     _enqueue_proposals,
+    _escalate_exhausted,
     _evolution,
+    _infra_failure,
+    _last_retry_fp,
     _log_row,
+    _progress_fingerprint,
+    _retry_apply,
+    _retry_cooldown_ready,
+    _retry_exhausted_action,
+    _retry_feedback,
+    _retry_gate_recheck,
+    _retry_zero_progress,
     _save,
     _state,
     _sync_proposals,
     load_state,
     note_explorer_proposals,
+    note_integrated,
     state_path,
+)
+from agent_stack.flow.autonomy_roles import (  # noqa: F401  再导出兼容旧引用
+    _digest_device,
+    _digest_engine,
+    _digest_events,
+    _digest_needs_human,
+    _digest_module_sizes,
+    _digest_services,
+    _digest_topic_row,
+    _digest_topic_sections,
 )
 from agent_stack.flow.review_facts import _review_defects  # noqa: F401  再导出兼容旧引用
 
@@ -354,103 +380,6 @@ def _tokenize(text: str) -> list[str]:
 
 
 
-def _distill(store, name: str, *, origin: str, goal: str,
-             rounds: dict, model: str, defects: list[str]) -> str:
-    """交付 → 知识沉淀（自进化的**写路径**）。
-
-    这条闭环在 v4 缺了一半：探索线读 `~/life/knowledge`（knowledge_context），
-    但交付之后没有任何东西写回去——经验只活在交付报告里，下次探索还得
-    重新查。这里**机械地**把"目标/轮数/主要缺陷/结论"落成一条知识条目：
-    不调模型、不编教训，每个字段都能对回账本。下次探索相似目标时，
-    knowledge_context 会把它带进起点。
-    """
-    kdir = life_dir() / "knowledge"
-    try:
-        kdir.mkdir(parents=True, exist_ok=True)
-        # 上限：landing 条目最多 100 条，超出删最旧的（知识库不是审计账，
-        # 审计在 topics/<t>/events.jsonl 与 ~/life/archive，永不删）。
-        landings = sorted(kdir.glob("*-landing-*.md"))
-        for old in landings[:-99]:
-            old.unlink(missing_ok=True)
-        ts = time.strftime("%Y%m%d-%H%M")
-        rsum = "、".join(f"{k} {v} 轮" for k, v in sorted(rounds.items()) if v)
-        lines = [
-            f"# landing: {name}",
-            f"- 来源：{origin or 'unknown'}｜汇总模型：{model or '?'}｜"
-            f"交付时间：{now()}",
-            f"- 目标：{goal[:300] or '（未记录）'}",
-            f"- 轮数账：{rsum or '（无记录）'}",
-        ]
-        if defects:
-            lines.append("- 一路上被检查者挑过的缺陷（去重前 5，说明这类目标的坑）：")
-            lines += [f"  - {d}" for d in defects[:5]]
-        lines.append("- 结论：终审通过，已合并交付。复用起点：先看上面的轮数与"
-                     "缺陷，别把试过的路再走一遍。")
-        path = kdir / f"{ts}-landing-{name}.md"
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return str(path.name)
-    except OSError as exc:  # noqa: swallow（知识库写不进：少一条沉淀，交付照常）
-        print(f"! 知识沉淀写不进：{type(exc).__name__}: {exc}", file=sys.stderr)
-        return ""
-
-
-def note_integrated(store, name: str, origin: str = "") -> None:
-    """一条 topic 交付关闭了 → 记产出账 + 沉淀知识（自进化的一步）。
-
-    这是一笔"进化有没有发生"的账：探索线立项 → 走完流程 → 真的交付，
-    才算这条自主线产生了价值。只有流水（kind=discover/manager）没有
-    产出账，"自主跑了 79 次、落地 17 次"这种数字就只能靠对账本猜。
-    `origin` 决定记在哪一栏；来源归因用 state 里立项时记的 topics_src。
-
-    质量维度：**轮数**。同样一件事花的轮数变少，才是"系统变聪明了"的
-    可判定信号（SICA 用 benchmark 分，我们用"同类目标的轮数趋势"——
-    没有基准测试的领域里最诚实的一个）。缺陷清单同时沉淀进知识库。
-    """
-    st = load_state()
-    src = (st.get("topics_src") or {}).get(name, "")
-    st["landed_total"] = int(st.get("landed_total") or 0) + 1
-    by_origin = st.setdefault("landed_by_origin", {})
-    key = origin or "unknown"
-    by_origin[key] = int(by_origin.get(key) or 0) + 1
-    if src:
-        by_src = st.setdefault("landed_by_source", {})
-        by_src[src] = int(by_src.get(src) or 0) + 1
-    # 立项来源映射只留最近 50 条：它只服务于归因，不是审计账（审计在 events）
-    ts = st.get("topics_src") or {}
-    ts.pop(name, None)
-    st["topics_src"] = dict(list(ts.items())[-50:])
-
-    # 质量事实：目标/轮数/汇总模型/缺陷，全部从账本读，不问模型
-    goal, rounds, model = "", {}, ""
-    try:
-        t = store.load(name)
-        goal = str(t.goal or "")
-        model = str(t.assembly_model or "")
-        # "infra_streak" 是连续故障计数（runner.INFRA_STREAK），不是阶段轮数；
-        # 字面量而不是 import：autonomy 不该为一把计数键牵出对 runner 的依赖。
-        rounds = {k: int(v) for k, v in (t.rounds or {}).items()
-                  if isinstance(v, (int, float)) and k != "infra_streak"}
-    except Exception:  # noqa: BLE001  # noqa: swallow（meta 读不到：产出账照记，质量格留空）
-        pass
-    defects = _review_defects(store, name)
-    n_rounds = sum(v for k, v in rounds.items() if k != "legacy")
-    st["landed_rounds"] = int(st.get("landed_rounds") or 0) + n_rounds
-    st["landed_last"] = {"topic": name, "rounds": n_rounds,
-                         "defects": len(defects), "at": now()}
-    _save(st)
-    path = _distill(store, name, origin=key, goal=goal, rounds=rounds,
-                    model=model, defects=defects)
-    _log_row({"kind": "integrated", "topic": name, "origin": key,
-              "from_source": src or "", "rounds": n_rounds,
-              "defects": len(defects), "knowledge": path})
-    # 教训层（可泛化）：landing 是事实，lesson 是抽象。失败不拖交付。
-    # 单次尝试（attempts=1）：这是**同步**挂在交付路径上的学习动作，
-    # 两次尝试最多挡状态机 3 分钟——为一条 nice-to-have 的教训不值。
-    from agent_stack.flow import lessons as LS
-    if LS.lessons_enabled():
-        LS.distill(store, name, kind="landed", life_dir=life_dir(), attempts=1)
-
-
 # ── 空闲判据 ────────────────────────────────────────────────
 def _idle(store: TopicStore, cfg: dict) -> tuple[bool, str]:
     """主线是不是闲到可以自主探索。返回 `(能不能, 为什么不能)`。"""
@@ -497,191 +426,6 @@ def _daily_ok(st: dict, cfg: dict) -> tuple[bool, str]:
     return True, ""
 
 
-# ── 系统摘要（管理者看的材料）────────────────────────────────
-def _digest_engine() -> str:
-    from agent_stack.ops import engine as EN
-    try:
-        res = EN.resolve()
-        hold = EN.holder()
-        return (
-            "# 推进器\n"
-            f"- 该开：{res.get('engine')}（{res.get('why', '')}）\n"
-            f"- 租约文件记录（不证明当前持锁）：{hold.get('loop') or '（无可读记录）'}"
-            f" pid={hold.get('pid') or '?'} 自 {hold.get('at') or '?'}\n"
-            f"- 急停：{'是' if EN.halted().exists() else '否'}")
-    except Exception as exc:  # noqa: BLE001
-        return f"# 推进器\n- 读不到：{type(exc).__name__}: {exc}"
-
-
-def _digest_device() -> str:
-    # 资源（跨平台：内存/磁盘/负载都走平台适配，Windows 上没有 /proc 也能读）
-    try:
-        from agent_stack.runtime import platform_resources as PR
-        mem = PR.memory_status()
-        load = PPROC.loadavg()
-        du = shutil.disk_usage(str(home()))
-        free_gb = du.free / 1e9
-        total_gb = du.total / 1e9
-        temp = ""
-        for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
-            try:
-                temp = f"{int(p.read_text().strip()) / 1000:.1f}°C"
-                break
-            except (OSError, ValueError):  # noqa: swallow（温度区有的读得到有的读不到（虚拟化/权限），跳过去拿下一个）
-                continue
-        mem_text = (f"{mem.avail_mb}MB / {mem.total_mb}MB"
-                    if mem.known and mem.total_mb is not None else "未知")
-        load_text = ("%.2f %.2f %.2f" % load) if load else "未知"
-        return (
-            "# 设备\n"
-            f"- 内存可用 {mem_text}\n"
-            f"- 负载 {load_text}\n"
-            f"- 磁盘 {free_gb:.1f}GB 可用 / {total_gb:.1f}GB\n"
-            f"- 温度 {temp or '未知'}")
-    except Exception as exc:  # noqa: BLE001
-        return f"# 设备\n- 读不到：{type(exc).__name__}: {exc}"
-
-
-def _digest_services() -> str:
-    # 服务状态：管理者的职责第一条就是"确认查过服务"，但它只有只读工具，
-    # 跑不了 systemctl。控制面把结果采集进来，它才能核对"某个服务是不是
-    # 真的挂了"，而不是凭感觉报正常/异常。
-    try:
-        from agent_stack.ports import exec as _PEXEC
-        units = ["agent-autonomy.service", "agent-dashboard.service",
-                 "agent-supervisor.service", "agent-bridge.service"]
-        try:
-            from agent_stack.ops import engine as _EN
-            # 推进器单元名**不写死**：`ops/engine` 是唯一事实源。
-            # 写死一份的后果和控制在别处写死一样——换引擎后这里还在看
-            # 一个不存在的单元，服务表永远显示 inactive。
-            units = list(dict.fromkeys([_EN.ENGINE_UNITS["flow"],
-                                        *units, *_EN.LOOP_UNITS]))
-        except Exception:  # noqa: BLE001  # noqa: swallow（引擎模块读不到：用固定清单，少几个别名）
-            pass
-        r = _PEXEC.run(["systemctl", "--user", "is-active", *units],
-                       timeout=8)
-        states = (r.out or "").split()
-        # 事件触发型单元 inactive 是**正常**：bridge 由消息队列的 path 单元
-        # 拉起，一轮处理完就退出。不标注的话，每次体检都会把它报成
-        # "服务挂了"，真正的异常反而被这条噪音淹没。
-        expect_inactive = {
-            "agent-bridge.service": "事件触发，inactive 正常",
-        }
-        if r.rc == 0 and len(states) == len(units):
-            return "# 服务（systemctl --user）\n" + "\n".join(
-                f"- {u}：{s}"
-                + (f"（{expect_inactive[u]}）"
-                   if u in expect_inactive and s != "active" else "")
-                for u, s in zip(units, states))
-        return f"# 服务（systemctl --user）\n- 读不到：rc={r.rc}"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到服务状态：明确写读不到，不写"正常"）
-        return (f"# 服务（systemctl --user）\n- 读不到："
-                f"{type(exc).__name__}: {exc}")
-
-
-def _digest_needs_human() -> str:
-    # 待人工（授权/外部动作）：管理者需要知道"有没有事在等人"，
-    # 否则它会把"人的授权没到"误判成"系统卡住"，或者反过来漏报。
-    try:
-        nh = life_dir() / "needs-human.jsonl"
-        rows: list[dict] = []
-        for line in nh.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                d = json.loads(line)
-            except ValueError:  # noqa: swallow（单行坏 JSON 跳过：其余待办照常上报）
-                continue
-            if isinstance(d, dict):
-                rows.append(d)
-        rows = rows[-5:]
-        return "# 待人工（授权/外部动作）\n" + (
-            "\n".join(f"- {x.get('topic') or '?'}｜{x.get('kind') or '?'}｜"
-                      f"{str(x.get('needs') or x.get('why') or '')[:120]}"
-                      for x in rows) if rows else "- 0 条")
-    except FileNotFoundError:  # noqa: swallow（没有清单 = 确实没有待人工）
-        return "# 待人工（授权/外部动作）\n- 0 条"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（清单坏了：写读不到，不猜 0 条）
-        return (f"# 待人工（授权/外部动作）\n- 读不到："
-                f"{type(exc).__name__}: {exc}")
-
-
-def _digest_topic_row(store: TopicStore, t) -> str:
-    ws = store.load_workstreams(t.name)
-    quad_note = ""
-    if getattr(t, "engine_version", "") == "quad_step_v1":
-        # Quad 的进度在 nodes/{unit}/unit.json，不在 workstream.json；
-        # 只读旧账本会让管理者看到的所有 Quad topic 都像空壳。
-        try:
-            from agent_stack.store.quad import QuadStore
-            units = [u for u in QuadStore(store, t.name).list()
-                     if u.control_state != "retired" and not u.superseded_by]
-            done_n = sum(1 for u in units
-                         if u.phase == QuadPhase.COMPLETED.value)
-            quad_note = f"｜units={len(units)}（完成 {done_n}）"
-        except Exception as exc:  # noqa: BLE001（单 topic 账本坏了不拖垮管理者摘要）
-            quad_note = f"｜units 读不到：{type(exc).__name__}"
-    return (f"- {t.name}｜{t.phase}｜P{t.priority}｜{t.tag.origin}｜"
-            f"rounds={json.dumps(t.rounds, ensure_ascii=False)}"
-            + quad_note
-            + (f"｜{t.closed_reason[:60]}" if t.closed_reason else "")
-            + (f"｜failed_at={t.failed_at_phase}" if t.failed_at_phase else "")
-            + (f"｜ws={len(ws)}（成功 {sum(1 for w in ws if w.ok)}）"
-               if ws else ""))
-
-
-def _digest_topic_sections(store: TopicStore, topics: list) -> list[str]:
-    # topic 账本：异常优先，其次在飞，最后最近收尾的几条。
-    # 以前这里 `store.list()` 排序后取 `rows[-20:]`，取到的是**目录名字典序
-    # 最后 20 个**，不是最近 20 个——管理者看到的可能是一批早已结束的旧 topic，
-    # 真正的失败/隔离反而被挤掉。
-    odd = [t for t in topics
-           if t.phase in (TopicPhase.FAILED.value,
-                          TopicPhase.QUARANTINED.value,
-                          TopicPhase.PAUSED.value)]
-    live = [t for t in topics
-            if t.phase not in (TopicPhase.CLOSED.value,
-                               TopicPhase.FAILED.value,
-                               TopicPhase.QUARANTINED.value,
-                               TopicPhase.PAUSED.value)]
-    done = sorted([t for t in topics if t.phase == TopicPhase.CLOSED.value],
-                  key=lambda t: (t.updated_at or "", t.name), reverse=True)[:8]
-    sections: list[str] = []
-    if odd:
-        sections.append("# 异常 topic（优先核对：失败/隔离/暂停）\n"
-                        + "\n".join(_digest_topic_row(store, t) for t in odd[:10]))
-    if live:
-        sections.append("# 在飞 topic\n"
-                        + "\n".join(_digest_topic_row(store, t) for t in live[:12]))
-    if done:
-        sections.append("# 最近收尾的 topic\n"
-                        + "\n".join(_digest_topic_row(store, t) for t in done))
-    return sections
-
-
-def _digest_events(store: TopicStore, topics: list) -> str:
-    # 最近事件：按更新时间取最近 6 个 topic，而不是目录名字典序的最后 6 个。
-    evs: list[str] = []
-    recent_topics = sorted(topics, key=lambda t: (t.updated_at or "", t.name),
-                           reverse=True)[:6]
-    for t in recent_topics:
-        p = store.dir(t.name) / "events.jsonl"
-        try:
-            tail = p.read_text(encoding="utf-8").splitlines()[-4:]
-        except OSError:  # noqa: swallow（这个 topic 还没产生事件文件，没有就是没有）
-            continue
-        for ln in tail:
-            try:
-                e = json.loads(ln)
-            except ValueError:  # noqa: swallow（坏行跳过——同一文件里其他事件照样进摘要）
-                continue
-            evs.append(f"- {e.get('ts')} {t.name} {e.get('event')}"
-                       f" {str({k: v for k, v in e.items() if k not in ('ts', 'event')})[:100]}")
-    return "# 最近事件\n" + ("\n".join(evs[-16:]) or "（无）")
-
-
-
 def _digest_proposal_outcomes() -> str:
     """自己提案的结局与被否原因：manager 不看结局就会重复提已被否的
     问题（靠 dedup 静默抑制，质量无法靠裁决改进）。账本是事实源，
@@ -715,24 +459,6 @@ def _digest_proposal_outcomes() -> str:
         return f"# 自己提案的结局\n- 读不到：{type(exc).__name__}: {exc}"
 
 
-def _digest_module_sizes() -> str:
-    # 代码规模（架构漂移的粗信号）
-    try:
-        src = _stack() / "src" / "agent_stack"
-        counts = {}
-        for d in sorted(p for p in src.iterdir()
-                        if p.is_dir() and not p.name.startswith("_")):
-            n = sum(1 for _ in d.rglob("*.py"))
-            counts[d.name] = n
-        return ("# 模块规模（.py 文件数）\n" +
-                "、".join(f"{k}={v}" for k, v in counts.items()))
-    except OSError as exc:
-        # 这一节是给管理者看架构漂移用的粗信号：读不到必须写成"读不到"。
-        # 整节消失会被读成"模块没变化"，那是相反的结论。
-        return (f"# 模块规模（.py 文件数）\n- 读不到："
-                f"{type(exc).__name__}: {exc}")
-
-
 def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
     """控制面采集的系统实况。**不是模型自述**，每条都能被第三方核对。"""
     lines: list[str] = [f"# 时间\n{now()}"]
@@ -746,6 +472,7 @@ def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
     lines.append(_digest_proposal_outcomes())
     lines.append(_digest_module_sizes())
     return "\n\n".join(lines)[:max_chars]
+
 
 def _all_attempt_rows(store: TopicStore) -> list[dict]:
     """全 topic attempt 账本（校准的全局证据面）。
@@ -770,13 +497,9 @@ def _all_attempt_rows(store: TopicStore) -> list[dict]:
 
 
 # ── 两类轮次 ────────────────────────────────────────────────
-def manager_tick(store: TopicStore, *, log=None) -> dict:
-    """管理者体检：只读地看流程/设备/架构，产出**提议**（不立项）。"""
-    from agent_stack.agents.manager import Manager, to_findings
-
-    log = log or (lambda m: None)
-    # 先消费树外治理待审请求（升级/僵局/打回触顶），再跑常规流程体检。
-    governed = []
+def _manager_poll_governance(store: TopicStore, log) -> list:
+    """先消费树外治理待审请求；轮询失败只记日志，不阻断常规体检。"""
+    governed: list = []
     try:
         from agent_stack.flow import quad_governance as QG
         governed = QG.poll_pending_requests(store, limit=3, who="topic-manager")
@@ -784,6 +507,78 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
             log(f"  · 树外治理待审请求处理 {len(governed)} 条")
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断体检）
         log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
+    return governed
+
+
+def _manager_raw_index(rep: dict) -> dict:
+    """模型原始 proposals/problems 按 problem 与 where:what 建索引。
+
+    to_findings 把 alternatives/touched_paths 写死为空、effort 写死
+    medium（agents/manager.py）；这里保留原始报告，供 findings 补字段。
+    """
+    raw_by_problem: dict = {}
+    for _src in list(rep.get("proposals") or []) + list(
+            rep.get("problems") or []):
+        if not isinstance(_src, dict):
+            continue
+        _key = str(_src.get("problem") or "").strip()
+        if _key:
+            raw_by_problem.setdefault(_key, _src)
+        _where = str(_src.get("where") or "").strip()
+        _what = str(_src.get("what") or "").strip()
+        if _where and _what:
+            raw_by_problem.setdefault(f"{_where}：{_what}", _src)
+    return raw_by_problem
+
+
+def _manager_normalize_findings(findings, raw_by_problem: dict, AR) -> list:
+    """把 manager findings 与原始报告对齐补齐后归一化为提议。
+
+    模型若给了 alternatives/touched_paths/risks/evidence/
+    new_dimensions/effort/where，在这里按 problem 对回补齐，不让影响面
+    在入队前被抹掉；补不到的由 completeness 显式标注缺失。
+    """
+    raw: list = []
+    for f in findings:
+        d = f.to_dict()
+        _raw = raw_by_problem.get(
+            str(d.get("problem") or "").strip()) or {}
+        for _k in ("alternatives", "touched_paths", "risks", "evidence",
+                   "new_dimensions"):
+            if not d.get(_k) and _raw.get(_k):
+                d[_k] = _raw[_k]
+        if _raw.get("effort"):
+            d["effort"] = _raw["effort"]
+        if not d.get("touched_paths") and _raw.get("where"):
+            d["touched_paths"] = [str(_raw["where"]).split(":")[0]]
+        d.setdefault("root_cause", "")
+        d.setdefault("analyzer", "model")
+        p = AR.normalize_proposal(d, origin_kind="internal", author="manager")
+        if p:
+            raw.append(p)
+    return raw
+
+
+def _manager_calibrate(store: TopicStore, log) -> dict:
+    """全局 attempt 账本调阈；校准失败保持上次阈值，不阻断体检。"""
+    calibration: dict = {}
+    try:
+        from agent_stack.flow import calibration as CAL
+        calibration = CAL.tune(_all_attempt_rows(store))
+        if calibration.get("changed") or calibration.get("evaluation"):
+            log(f"  · 校准：{calibration.get('reason')}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（校准失败不阻断体检，阈值保持上次值）
+        log(f"  ! 校准调阈失败：{type(exc).__name__}: {exc}")
+    return calibration
+
+
+def manager_tick(store: TopicStore, *, log=None) -> dict:
+    """管理者体检：只读地看流程/设备/架构，产出**提议**（不立项）。"""
+    from agent_stack.agents.manager import Manager, to_findings
+
+    log = log or (lambda m: None)
+    # 先消费树外治理待审请求（升级/僵局/打回触顶），再跑常规流程体检。
+    governed = _manager_poll_governance(store, log)
     log("  · 管理者体检…")
     rep = Manager().review_flow(material=digest(store), cwd=_stack(),
                                 store=store, log=log)
@@ -799,48 +594,11 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
         k: metrics.get(k) for k in
         ("attempts", "failure_modes", "checker_disagreements",
          "tokens_per_attempt", "code", "window_recent", "window_prior")}
-    raw = []
-    # to_findings 把 alternatives/touched_paths 写死为空、effort 写死
-    # medium（agents/manager.py）；原始报告 proposals/problems 里
-    # 模型若给了这些字段，在这里按 problem 对回补齐，不让影响面在
-    # 入队前被抹掉。补不到的由 completeness 显式标注缺失。
-    _raw_by_problem = {}
-    for _src in list(rep.get("proposals") or []) + list(
-            rep.get("problems") or []):
-        if isinstance(_src, dict):
-            _key = str(_src.get("problem") or "").strip()
-            if _key:
-                _raw_by_problem.setdefault(_key, _src)
-            _where = str(_src.get("where") or "").strip()
-            _what = str(_src.get("what") or "").strip()
-            if _where and _what:
-                _raw_by_problem.setdefault(f"{_where}：{_what}", _src)
-    for f in findings:
-        d = f.to_dict()
-        _raw = _raw_by_problem.get(str(d.get("problem") or "").strip()) or {}
-        for _k in ("alternatives", "touched_paths", "risks", "evidence",
-                   "new_dimensions"):
-            if not d.get(_k) and _raw.get(_k):
-                d[_k] = _raw[_k]
-        if _raw.get("effort"):
-            d["effort"] = _raw["effort"]
-        if not d.get("touched_paths") and _raw.get("where"):
-            d["touched_paths"] = [str(_raw["where"]).split(":")[0]]
-        d.setdefault("root_cause", "")
-        d.setdefault("analyzer", "model")
-        p = AR.normalize_proposal(d, origin_kind="internal", author="manager")
-        if p:
-            raw.append(p)
+    raw_by_problem = _manager_raw_index(rep)
+    raw = _manager_normalize_findings(findings, raw_by_problem, AR)
     added = _enqueue_proposals(st, raw + internal)
     # 校准全局调阈 + 调后评估（变差自动回滚，见 flow/calibration.py）
-    calibration = {}
-    try:
-        from agent_stack.flow import calibration as CAL
-        calibration = CAL.tune(_all_attempt_rows(store))
-        if calibration.get("changed") or calibration.get("evaluation"):
-            log(f"  · 校准：{calibration.get('reason')}")
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（校准失败不阻断体检，阈值保持上次值）
-        log(f"  ! 校准调阈失败：{type(exc).__name__}: {exc}")
+    calibration = _manager_calibrate(store, log)
     st["last_manager_at"] = now()
     _save(st)
     _log_row({"kind": "manager", "origin_kind": "internal",
@@ -933,34 +691,52 @@ def _failure_seed(t) -> tuple[str, str, str, str]:
             "failure", "", t.name)
 
 
+def _seed_inline(label: str, value) -> str:
+    """同一行追加的可选字段（来源类型后的「｜复用方式」）；空值省略。"""
+    return f"｜{label}：{value}" if value else ""
+
+
+def _seed_line(label: str, value) -> str:
+    """独占一行的可选标量字段；空值（含 0/空串/None）省略。"""
+    return f"\n{label}：{value}" if value else ""
+
+
+def _seed_list_line(label: str, value) -> str:
+    """独占一行的可选列表字段；非空才输出，元素用「；」连接。"""
+    if not value:
+        return ""
+    return f"\n{label}：{'；'.join(value or [])}"
+
+
 def _proposal_seed(p: dict) -> tuple[str, str, str, str]:
     src = str(p.get("source") or "explorer")
     srcs = "；".join(str(x.get("url") or "") for x in
                      (p.get("sources") or []) if isinstance(x, dict))
-    seed = (f"{p.get('problem', '')}\n\n"
-            f"提议：{p.get('proposal', '')}\n"
-            f"来源类型：{p.get('origin_kind') or src}"
-            + (f"｜复用方式：{p.get('reuse_mode')}" if p.get("reuse_mode") else "")
-            + f"\n选择评分：{p.get('score')}（{p.get('score_why', '')}）"
-            + (f"\n与自身差异：{p.get('diff_vs_self')}" if p.get("diff_vs_self") else "")
-            + (f"\n根因假设：{p.get('root_cause')}" if p.get("root_cause") else "")
-            + f"\n证据：{'；'.join(p.get('evidence') or [])}"
-            + (f"\n外部来源：{srcs}" if srcs else "")
-            + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
-            + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
-            + (f"\n风险：{'；'.join(p.get('risks') or [])}" if p.get("risks") else "")
-            + (f"\n备选方案：{'；'.join(p.get('alternatives') or [])}"
-               if p.get("alternatives") else "")
-            + (f"\n预计触及路径：{'；'.join(p.get('touched_paths') or [])}"
-               if p.get("touched_paths") else "")
-            + (f"\n新维度：{'；'.join(p.get('new_dimensions') or [])}"
-               if p.get("new_dimensions") else "")
-            + (f"\n字段完整性缺失：{'、'.join((p.get('completeness') or {}).get('missing') or [])}"
-               "（探索时补齐，不要当作已查过）"
-               if (p.get("completeness") or {}).get("missing") else "")
-            + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
-              "会不会弄坏现有系统。落地统一经 Quad intake；"
-              "验收标准必须能判定预期收益是否兑现（结局会回写进化账本复盘）。")
+    missing = (p.get("completeness") or {}).get("missing")
+    completeness = (
+        f"\n字段完整性缺失：{'、'.join(missing or [])}"
+        "（探索时补齐，不要当作已查过）"
+        if missing else "")
+    seed = (
+        f"{p.get('problem', '')}\n\n"
+        f"提议：{p.get('proposal', '')}\n"
+        f"来源类型：{p.get('origin_kind') or src}"
+        + _seed_inline("复用方式", p.get("reuse_mode"))
+        + f"\n选择评分：{p.get('score')}（{p.get('score_why', '')}）"
+        + _seed_line("与自身差异", p.get("diff_vs_self"))
+        + _seed_line("根因假设", p.get("root_cause"))
+        + f"\n证据：{'；'.join(p.get('evidence') or [])}"
+        + _seed_line("外部来源", srcs)
+        + _seed_line("预期收益", p.get("expected_benefit"))
+        + _seed_line("成本", p.get("cost"))
+        + _seed_list_line("风险", p.get("risks"))
+        + _seed_list_line("备选方案", p.get("alternatives"))
+        + _seed_list_line("预计触及路径", p.get("touched_paths"))
+        + _seed_list_line("新维度", p.get("new_dimensions"))
+        + completeness
+        + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
+          "会不会弄坏现有系统。落地统一经 Quad intake；"
+          "验收标准必须能判定预期收益是否兑现（结局会回写进化账本复盘）。")
     return seed, src, str(p.get("id") or ""), ""
 
 
@@ -1281,340 +1057,6 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
         f"（{r.note or ''}）")
     return {"kind": "discover", "source": source, "ok": ok,
             "topic": topic, "note": r.note or ""}
-
-
-# ── 失败自动复盘重试（高自主：能不转人工就不转人工）─────────
-#: 冷却重置攒满几轮就上升（「找不到目标会上升」，2026-11-10 用户口径）。
-#: 3 轮 × 封顶 24h = 至少 3 天的自愈期；没修好说明不是运气问题。
-ESCALATE_AFTER_RESETS = 3
-
-# ── 供给/基建类失败的判据（2026-11-12 深度升级）──────────────
-#: 这类失败重试**不烧产品重试额度**：上游 502/429 不是产物的错，把它
-#: 计入 auto_retry_max 会让"干得最多的 topic 最早被跳过"（尸检 11-11：
-#: 5 个跳过 topic 的取消证据逐字一致=「自动重试 1 次仍未收敛」）。
-_INFRA_FAIL_RX = re.compile(
-    r"VERIFY_ENV|rc=127|上游不可用|HTTP 50[23]|\b50[23]\b|\b429\b|"
-    r"ConnectError|超时|timeout|建 worktree|worktree 失败|无合并基线|"
-    r"index\.lock|基建|内存不足|OOM|No space left|磁盘", re.I)
-#: 产品类失败（有它在场就不算纯供给问题）：检查者/验证真的否了产物。
-_PRODUCT_FAIL_RX = re.compile(
-    r"验证连续|不过：|缺陷|过度声称|未通过|拒绝|全部恒真|不达深度", re.I)
-#: 连续 infra 重试上限：超过就落回「额度用尽」的既有路——上游长期故障
-#: （数小时级）时不无限烧模型，partial_review/escalate 照旧兜底。
-INFRA_RETRY_MAX = 4
-
-
-def _infra_failure(store, t) -> tuple[bool, int]:
-    """上一次失败是不是供给/基建类；顺带数事件里**连续** infra 重试次数。
-
-    判据用 closed_reason + 全部未过工作流的 evidence：closed_reason 是
-    推进器的机械结语（"RUNNING N 轮仍未结束…"），供给信号住在工作流
-    证据里。只有**全部**信号都指向供给/基建、且没有一条产品类否决在场
-    才算 infra——宁可把供给问题当产品问题烧额度，也不能把产品问题当
-    供给问题无限重试。
-    """
-    blob = str(t.closed_reason or "")
-    try:
-        wss = store.load_workstreams(t.name)
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不出工作流就按结语判）
-        wss = []
-    blob += " " + " ".join(str(w.evidence or "") for w in wss if not w.ok)
-    if _PRODUCT_FAIL_RX.search(blob) or not _INFRA_FAIL_RX.search(blob):
-        return False, 0
-    run = 0
-    p = store.dir(t.name) / "events.jsonl"
-    try:
-        rows = [ln for ln in
-                p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except OSError:  # noqa: swallow（没有事件文件 = 还没 infra 重试过）
-        return True, 0
-    # 数的是"这一段连续 infra 重试"，不是"最后几条事件恰好都是 infra"。
-    # 两次重试之间必然夹着 running.infra / topic.failed（一次运行结束的
-    # 正常流水），旧实现遇到它们就 break，于是每次 tick 都从 0 数起，
-    # `INFRA_RETRY_MAX` 永远到不了——上游一直 502 时系统会无限重试。
-    # 规则：
-    #   · auto_retry_infra → +1，继续往前数；
-    #   · auto_retry（产品重试）→ 断开，产品重试之后是新一轮；
-    #   · topic.retried（by != auto-retry，例如人/CLI 放回）→ 断开；
-    #   · 其余事件（running.infra / topic.failed / 审查流水）→ 只是过程，跳过。
-    for ln in reversed(rows):
-        try:
-            ev = json.loads(ln)
-        except ValueError:  # noqa: swallow（最后一行 JSON 截断 = 流水正在写/坏了；按"没重试过"处理，不影响下一行历史）
-            continue
-        name = str(ev.get("event") or "")
-        if name == "auto_retry_infra":
-            run += 1
-            continue
-        if name == "auto_retry":
-            break
-        if name == "topic.retried" and str(ev.get("by") or "") != "auto-retry":
-            break
-    return True, run
-
-
-def _escalate_exhausted(store: TopicStore, t, resets: int, *,
-                        log=None) -> None:
-    log = log or (lambda m: None)
-    reason = f"自愈 {resets} 轮后仍失败于 {t.failed_at_phase or '未知阶段'}：{t.closed_reason}"
-    store.set_phase(t.name, TopicPhase.QUARANTINED.value,
-                    quarantine_reason=reason, recovery_resets=resets)
-    store.append_event(t.name, {"event": "topic.quarantined",
-                                "resets": resets, "reason": reason,
-                                "delivered": False})
-    _state().append("quarantine.jsonl", {"at": now(), "topic": t.name,
-                                        "reason": reason, "delivered": False})
-    log(f"  隔离归档：{t.name}（保留产物与失败史，不等待人、不声称交付）")
-
-
-def _progress_fingerprint(store: TopicStore, t) -> str:
-    """重试前该 topic 的「结束态指纹」：工作流状态/轮数/证据摘要 + 相位轮数。
-
-    重试会重置工作流，所以比较的是**每次尝试的终态**：两次尝试的终态完全
-    一致 = 第二次重试在原地打转，没有任何新进展（Magentic-One 双账本的
-    最小落地：进度账本驱动 re-plan，而不是无限 retry）。指纹存 auto_retry
-    账行的 fp 字段，不新增 state 键。
-    """
-    import hashlib
-
-    try:
-        wss = store.load_workstreams(t.name)
-    except Exception:  # noqa: BLE001  # noqa: swallow（工作流账读不到=指纹空，不拦重试）
-        return ""
-    body = json.dumps(
-        [[w.id, str(w.state),
-          (w.rounds if isinstance(w.rounds, int)
-           else sum((w.rounds or {}).values()) if isinstance(w.rounds, dict)
-           else 0),
-          str(w.evidence or "")[:60]] for w in wss],
-        ensure_ascii=False, sort_keys=True)
-    body += json.dumps(dict(t.rounds or {}), ensure_ascii=False,
-                       sort_keys=True)
-    return hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
-
-
-def _last_retry_fp(topic: str) -> str:
-    """这个 topic 上一次产品重试账行里的指纹（账本倒序找最近一条）。"""
-    try:
-        for line in reversed(Path(life_dir()).joinpath("autonomy.jsonl")
-                             .read_text(encoding="utf-8",
-                                        errors="replace").splitlines()[-400:]):
-            if '"kind": "auto_retry"' not in line or topic not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except ValueError:  # noqa: swallow（丢一条 auto_retry 坏行：返回空 fp 等于"没有历史指纹"，重试链按首轮处理——保守方向安全）
-                continue
-            if str(d.get("topic") or "") == topic:
-                return str(d.get("fp") or "")
-        return ""
-    except OSError:  # noqa: swallow（没有账本=没有历史指纹）
-        return ""
-
-
-def _retry_exhausted_action(store: TopicStore, t, cfg: dict, cooldown: int,
-                            max_retries: int, infra_fail: bool,
-                            infra_run: int, log):
-    from agent_stack.flow import intervention as IV
-    # 重试额度用尽 → 真正转人工之前，把失败吃透一次（教训层）
-    if cfg.get("lessons") and not t.auto_lesson_at:
-        from agent_stack.flow import lessons as LS
-        r = LS.distill(store, t.name, kind="failed",
-                       life_dir=life_dir(),
-                       reason=t.closed_reason or "", log=log)
-        if r.get("ok") or r.get("why"):
-            store.set_phase(t.name, t.phase, auto_lesson_at=now())
-        _log_row({"kind": "auto_lesson", "topic": t.name,
-                  "ok": bool(r.get("ok")),
-                  "note": str(r.get("path") or r.get("why") or "")[:160]})
-    # 跳过续做闭环（2026-11-07 用户口径：不需要人的环节不存在）——
-    # 重试额度用尽后只有两条路，都不等人：
-    #   有可交付 → 取消未完成部分，部分交付关闭（跳过续做）；
-    #   无可交付 → 重置计数 + 指数冷却（封顶 24h），继续自愈。
-    wss = store.load_workstreams(t.name)
-    ok_n = sum(1 for w in wss if w.ok)
-    if ok_n > 0 and t.failed_at_phase == TopicPhase.RUNNING.value:
-        missing = [w.id for w in wss if not w.ok]
-        for w in wss:
-            if not w.ok:
-                store.update_workstream(
-                    t.name, w.id, state=WorkstreamState.CANCELLED.value,
-                    evidence="执行重试用尽：未交付，等待整体评审")
-        IV.review_set(store, t.name, IV.KEY_ASSEMBLY,
-                      f"未交付部分：{missing}。报告必须明确说明，不得改变原目标"
-                      "或声称完整交付；原目标未满足时终审必须拒绝。")
-        store.set_phase(t.name, TopicPhase.ASSEMBLING.value,
-                        closed_reason="", failed_at_phase="")
-        store.set_round(t.name, TopicPhase.ASSEMBLING.value, 0)
-        _log_row({"kind": "partial_review", "topic": t.name,
-                  "ok": ok_n, "total": len(wss)})
-        return "return", {"kind": "partial_review", "topic": t.name}
-    exhausted_context = any("CONTEXT_LIMIT" in w.evidence for w in wss)
-    if exhausted_context and not t.recovery_replanned:
-        store.set_phase(t.name, TopicPhase.PLANNING.value,
-                        recovery_replanned=True, rounds={},
-                        closed_reason="", failed_at_phase="")
-        IV.review_set(store, t.name, IV.KEY_PLAN,
-                      "上一轮因上下文交接到顶而失败。保留已落地产物，把未完成"
-                      "目标拆为更小写集与独立验收的部分；不得缩小原始需求。")
-        store.append_event(t.name, {"event": "recovery.replanned",
-                                   "reason": "CONTEXT_LIMIT"})
-        return "return", {"kind": "replan", "topic": t.name}
-    resets = t.recovery_resets + 1
-    if resets >= ESCALATE_AFTER_RESETS:
-        _escalate_exhausted(store, t, resets, log=log)
-        return "continue", None
-    back = min(max(cooldown, t.auto_backoff_s or cooldown) * 2, 86400)
-    store.set_phase(t.name, t.phase, auto_retries=0,
-                    auto_backoff_s=back, recovery_resets=resets)
-    _log_row({"kind": "auto_retry_reset", "topic": t.name,
-              "backoff_s": back, "resets": resets})
-    return "continue", None
-
-
-def _retry_cooldown_ready(t, now_ts: float, cooldown: int) -> bool:
-    # 冷却只管「两次自动重试之间」：首次失败在下一个 tick 就重试
-    # （高自主——失败常来自一句没传到的意见，带缺陷清单立刻重来是
-    # 最便宜的自愈；真正的连续撞墙由第二次起受冷却约束）。
-    back = int(getattr(t, "auto_backoff_s", 0) or 0)
-    if int(t.auto_retries or 0) >= 1 or back > 0:
-        try:
-            age = now_ts - datetime.strptime(
-                t.updated_at, "%Y-%m-%d %H:%M:%S").timestamp()
-        except (ValueError, TypeError):
-            age = cooldown + 1
-        # 首次失败立刻重试；重试过或被指数冷却拉长过的，按更长的等
-        if age < max(cooldown, back):
-            return False
-    return True
-
-
-def _retry_gate_recheck(store: TopicStore, t, log):
-    from agent_stack.flow import intervention as IV
-    # ── 存量计划的闸门复检（2026-11-12）：新闸上线后，accepted 于
-    # 旧版本的计划不会被追溯——盲重派只会再烧一轮同样的失败（实测
-    # m2-p1/p3 带着坏 verify 反复 stalled）。复检不过 → 直接回
-    # PLANNING 带意见重规划（走 review_feedback 队列，规划者开跑即见）。
-    from agent_stack.flow import plan_check as _PC
-    from agent_stack.flow.roles import runnable_roles
-    try:
-        from agent_stack.flow import workspace as _WSP
-        _wss = store.load_workstreams(t.name)
-        _probs = _PC.check_plan([w.to_dict() for w in _wss],
-                                runnable=runnable_roles(),
-                                frozen=_WSP.frozen_patterns())
-    except Exception:  # noqa: BLE001  # noqa: swallow（复检跑不出=按原路重派）
-        _probs = {}
-    if not _probs:
-        return None
-    _fb = ("自动重试前的计划复检不过（闸门升级后的追溯），重新规划：\n"
-           + "\n".join(f"- {tid}: {'；'.join(ps[:2])}"
-                       for tid, ps in list(_probs.items())[:4]))
-    IV.review_set(store, t.name, IV.KEY_PLAN, _fb[:IV.MAX_PROMPT])
-    store.set_phase(t.name, TopicPhase.PLANNING.value,
-                    rounds={}, closed_reason="", failed_at_phase="")
-    store.append_event(t.name, {"event": "replan.gate_recheck",
-                                "tasks": len(_probs)})
-    _log_row({"kind": "replan_gate_recheck", "topic": t.name,
-              "tasks": len(_probs)})
-    log(f"  ↻ {t.name} 计划复检不过（{len(_probs)} 个部分），"
-        "带意见重规划")
-    return {"kind": "replan", "topic": t.name, "why": "gate_recheck"}
-
-
-def _retry_feedback(store: TopicStore, t) -> list:
-    from agent_stack.flow import intervention as IV
-    # 组教训：closed_reason + 最后几次审查的缺陷（defects 来自账本）
-    defects = _review_defects(store, t.name)
-    fb = (f"上一次以「{t.closed_reason or '未知原因'}」失败在 "
-          f"{t.failed_at_phase or '未知阶段'}。这是自动复盘重试："
-          "下面是上一轮检查者挑过的缺陷，先逐条看，"
-          "不要重走已经证明不行的路。")
-    if defects:
-        fb += "\n" + "\n".join(f"- {d}" for d in defects[:6])
-    else:
-        fb += ("\n- （上一轮没有留下结构化缺陷，"
-               "从失败阶段重新核实基本假设）")
-    # 教训写进对应阶段的 review_feedback 队列（生产者开跑即见）
-    key = {TopicPhase.PLANNING.value: IV.KEY_PLAN,
-           TopicPhase.DISCOVERING.value: "discovering",
-           TopicPhase.ASSEMBLING.value: IV.KEY_ASSEMBLY,
-           TopicPhase.FINAL_REVIEW.value: IV.KEY_ASSEMBLY,
-           }.get(t.failed_at_phase or "", "")
-    if key:
-        IV.review_set(store, t.name, key, fb[:IV.MAX_PROMPT])
-    return defects
-
-
-def _retry_zero_progress(store: TopicStore, t, fp: str, log):
-    from agent_stack.flow import intervention as IV
-    # ── 进度账本：零进展就 re-plan，不盲重试（2026-11-14）────
-    # 连续两次重试的结束态指纹一致 = 原地打转：同一份缺陷清单喂下去
-    # 也是同一份结局。第三次改走 re-plan（保留已落地产物、换拆分/
-    # 换方法、不得缩小目标），recovery_replanned 旗防循环。
-    if (int(t.auto_retries or 0) >= 2
-            and not getattr(t, "recovery_replanned", False)
-            and fp and fp == _last_retry_fp(t.name)):
-        store.set_phase(t.name, TopicPhase.PLANNING.value,
-                        recovery_replanned=True, rounds={},
-                        closed_reason="", failed_at_phase="")
-        IV.review_set(store, t.name, IV.KEY_PLAN,
-                      "连续两次重试的结束态完全一致（零进展）：同一份"
-                      "拆分喂同一批角色不会有新结局。保留已落地产物，"
-                      "**换拆分或换方法**重新规划（更小的可验证部分、"
-                      "不同的实现路径、先做最不确定的一步）；不得缩小"
-                      "原始需求。")
-        store.append_event(t.name, {"event": "recovery.replanned",
-                                    "reason": "zero_progress",
-                                    "fp": fp})
-        _log_row({"kind": "replan", "topic": t.name,
-                  "reason": "zero_progress", "fp": fp})
-        log(f"  ↻ {t.name} 零进展（指纹 {fp}）→ re-plan 而不是第 "
-            f"{int(t.auto_retries or 0) + 1} 次重试")
-        return {"kind": "replan", "topic": t.name}
-    return None
-
-
-def _retry_apply(store: TopicStore, t, *, infra_fail: bool, infra_run: int,
-                 cooldown: int, defects: list, fp: str, intake, log):
-    ok, why = intake.retry(store, t.name, by="auto-retry")
-    if not ok:
-        # 拒收只跳过这一个候选并留痕，不堵整条自愈队列，也不许静默
-        # （实测 2026-11-10：老账 wp7e-ops-kit 缺 failed_at_phase，
-        # 每次 tick 都被它挡住，后面的 failed 一个都轮不到，还没有
-        # 任何日志——旧版在这里直接 return）。
-        _log_row({"kind": "auto_retry_refused", "topic": t.name,
-                  "why": str(why)[:120]})
-        store.set_phase(t.name, t.phase,
-                        auto_backoff_s=max(int(t.auto_backoff_s or 0),
-                                           cooldown))
-        log(f"  ⨯ 自动重试被拒：{t.name}｜{str(why)[:120]}"
-            f"（{cooldown}s 后再看）")
-        return "refused", None
-    if infra_fail:
-        # infra 重试：不计产品额度；退避指数拉长（封顶 24h），让上游
-        # 恢复的窗口自动变宽，而不是 30 分钟后原地再撞一次。
-        store.append_event(t.name, {"event": "auto_retry_infra"})
-        nxt = min(max(cooldown, 1800,
-                      int(getattr(t, "auto_backoff_s", 0) or 0) * 2), 86400)
-        store.set_phase(t.name, store.load(t.name).phase,
-                        auto_backoff_s=nxt)
-        _log_row({"kind": "auto_retry_infra", "topic": t.name,
-                  "backoff_s": nxt, "run": infra_run + 1,
-                  "why": str(t.closed_reason or "")[:100]})
-        log(f"  ↻ 供给类失败重试 {t.name}（infra 第 {infra_run + 1} 次，"
-            f"退避 {nxt}s，不占产品重试额度）")
-        return "return", {"kind": "auto_retry_infra", "topic": t.name,
-                          "attempt": infra_run + 1, "backoff_s": nxt}
-    store.set_phase(t.name, store.load(t.name).phase,
-                    auto_retries=int(t.auto_retries or 0) + 1)
-    _log_row({"kind": "auto_retry", "topic": t.name,
-              "attempt": int(t.auto_retries or 0) + 1,
-              "defects": len(defects), "fp": fp})
-    log(f"  ↻ 自动复盘重试 {t.name}（第 {int(t.auto_retries or 0) + 1} 次，"
-        f"带 {len(defects)} 条缺陷教训）")
-    return "return", {"kind": "auto_retry", "topic": t.name,
-                      "attempt": int(t.auto_retries or 0) + 1}
 
 
 def retrial_tick(store: TopicStore, *, log=None) -> dict:

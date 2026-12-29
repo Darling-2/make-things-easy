@@ -347,6 +347,43 @@ def _gates_unavailable(exc: OSError) -> dict:
             "source": _GATES_SOURCE}
 
 
+def _gate_expired_item(g: dict) -> dict:
+    resolution = g.get("resolution") if isinstance(
+        g.get("resolution"), dict) else {}
+    return {
+        "gate_id": g.get("gate_id", ""), "kind": g.get("kind", ""),
+        "question": g.get("question", ""),
+        "topic": g.get("topic", ""), "unit_id": g.get("unit_id", ""),
+        "task_id": g.get("task_id", ""),
+        "decider": g.get("decider", ""),
+        "asked_by": g.get("asked_by", ""),
+        "created_at": g.get("created_at", ""),
+        "expired_at": str(resolution.get("at") or ""),
+        "expired_note": str(resolution.get("note") or "")[:300],
+        "thread_count": len(g.get("thread") or []),
+    }
+
+
+def _gate_pending_item(g: dict, now: datetime) -> dict:
+    created = _parse_ts(g.get("created_at") or "")
+    return {
+        "gate_id": g.get("gate_id", ""), "kind": g.get("kind", ""),
+        "question": g.get("question", ""),
+        "options": [{"id": o.get("id", ""), "label": o.get("label", "")}
+                    for o in g.get("options") or []
+                    if isinstance(o, dict)],
+        "topic": g.get("topic", ""), "unit_id": g.get("unit_id", ""),
+        "task_id": g.get("task_id", ""),
+        "decider": g.get("decider", ""), "asked_by": g.get("asked_by", ""),
+        "created_at": g.get("created_at", ""),
+        "deadline": g.get("deadline", ""),
+        "overdue": bool(g.get("overdue")),
+        "wait_seconds": (max(0, int((now - created).total_seconds()))
+                         if created else None),
+        "thread_count": len(g.get("thread") or []),
+    }
+
+
 def pending_gates(*, life: Path | None = None,
                   now: datetime | None = None, limit: int = 50,
                   expired_limit: int = 10) -> dict:
@@ -382,43 +419,12 @@ def pending_gates(*, life: Path | None = None,
         gate_counts[status if status in gate_counts else "unknown"] += 1
     expired_rows = [g for g in rows
                     if str(g.get("status") or "") == "expired"]
-    expired_items = []
-    for g in reversed(expired_rows):
-        resolution = g.get("resolution") \
-            if isinstance(g.get("resolution"), dict) else {}
-        expired_items.append({
-            "gate_id": g.get("gate_id", ""), "kind": g.get("kind", ""),
-            "question": g.get("question", ""),
-            "topic": g.get("topic", ""), "unit_id": g.get("unit_id", ""),
-            "task_id": g.get("task_id", ""),
-            "decider": g.get("decider", ""),
-            "asked_by": g.get("asked_by", ""),
-            "created_at": g.get("created_at", ""),
-            "expired_at": str(resolution.get("at") or ""),
-            "expired_note": str(resolution.get("note") or "")[:300],
-            "thread_count": len(g.get("thread") or []),
-        })
+    expired_items = [_gate_expired_item(g) for g in reversed(expired_rows)]
     items = []
     for g in rows:
         if str(g.get("status") or "pending") != "pending":
             continue
-        created = _parse_ts(g.get("created_at") or "")
-        items.append({
-            "gate_id": g.get("gate_id", ""), "kind": g.get("kind", ""),
-            "question": g.get("question", ""),
-            "options": [{"id": o.get("id", ""), "label": o.get("label", "")}
-                        for o in g.get("options") or []
-                        if isinstance(o, dict)],
-            "topic": g.get("topic", ""), "unit_id": g.get("unit_id", ""),
-            "task_id": g.get("task_id", ""),
-            "decider": g.get("decider", ""), "asked_by": g.get("asked_by", ""),
-            "created_at": g.get("created_at", ""),
-            "deadline": g.get("deadline", ""),
-            "overdue": bool(g.get("overdue")),
-            "wait_seconds": (max(0, int((now - created).total_seconds()))
-                             if created else None),
-            "thread_count": len(g.get("thread") or []),
-        })
+        items.append(_gate_pending_item(g, now))
     # 老的在前；算不出等待的排最后（不冒充新/旧）。
     items.sort(key=lambda x: (x["wait_seconds"] is None,
                               -(x["wait_seconds"] or 0)))
@@ -952,32 +958,7 @@ def a2a_delegations(store: TopicStore | None = None, name: str = "",
 
 # ── A2A push 回调事件面 ──────────────────────────────────────────────
 
-def a2a_push_events(*, path: Path | str | None = None, recent: int = 10,
-                    scan_limit: int = 2000, max_tasks: int = 50) -> dict:
-    """A2A push 回调账本投影：最近事件/按 task 分组/终态计数。
-
-    只读扫账本尾部 scan_limit 行（truncated 明说窗口外还有），
-    计数都是窗口内真数过的。账本不存在 = 从未收到回调，count 0
-    是事实；账本读不出来写 error + count None，不冒充空账本。
-    坏行计数 bad_rows 不静默。by_task 按最近活动降序封顶
-    max_tasks，task_count 是窗口内全部 task 数，封顶明说
-    by_task_truncated。terminal 按每 task 最新一条是否 final
-    判（final 后续跑的 task 不算终态，与轮询互斥提示同口径）；
-    terminal_counts 是 final 事件按 state 的计数。
-    文本落账时已脱敏，这里只给预览截断不整包透传。
-    """
-    from agent_stack.gateways.external import a2a_push as PUSH
-
-    try:
-        scan = PUSH.scan_push_ledger(path=path, scan_limit=scan_limit)
-    except OSError as exc:  # noqa: swallow（读不出来计数写 null 明示）
-        return {"count": None, "error": f"{type(exc).__name__}: {exc}",
-                "recent": None, "by_task": None, "task_count": None,
-                "terminal_counts": None, "terminal_tasks": None,
-                "segments": None, "archive_segments": None,
-                "rotation": None,
-                "source": "a2a-push-events.jsonl 回调账本"}
-    rows = scan["rows"]
+def _a2a_push_accumulate(rows: list[dict]):
     by_kind: dict[str, int] = {}
     by_state: dict[str, int] = {}
     terminal_counts: dict[str, int] = {}
@@ -1009,12 +990,11 @@ def a2a_push_events(*, path: Path | str | None = None, recent: int = 10,
         t["latest_at"] = str(r.get("received_at") or "")
         t["terminal"] = r.get("final") is True
         t["_last_idx"] = idx
-    ordered = sorted(tasks.values(), key=lambda t: -t["_last_idx"])
-    by_task = {}
-    for t in ordered[:max(1, int(max_tasks))]:
-        by_task[t["task_id"]] = {k: v for k, v in t.items()
-                                 if not k.startswith("_")}
-    recent_rows = [{
+    return by_kind, by_state, terminal_counts, tasks
+
+
+def _a2a_push_recent(rows: list[dict], recent: int) -> list[dict]:
+    return [{
         "event_id": str(r.get("event_id") or ""),
         "received_at": str(r.get("received_at") or ""),
         "kind": str(r.get("kind") or ""), "task_id": str(r.get("task_id")),
@@ -1025,6 +1005,41 @@ def a2a_push_events(*, path: Path | str | None = None, recent: int = 10,
         "text_chars": len(str(r.get("text") or "")),
         "text_preview": str(r.get("text") or "")[:200],
     } for r in rows[-max(1, int(recent)):]]
+
+
+def a2a_push_events(*, path: Path | str | None = None, recent: int = 10,
+                    scan_limit: int = 2000, max_tasks: int = 50) -> dict:
+    """A2A push 回调账本投影：最近事件/按 task 分组/终态计数。
+
+    只读扫账本尾部 scan_limit 行（truncated 明说窗口外还有），
+    计数都是窗口内真数过的。账本不存在 = 从未收到回调，count 0
+    是事实；账本读不出来写 error + count None，不冒充空账本。
+    坏行计数 bad_rows 不静默。by_task 按最近活动降序封顶
+    max_tasks，task_count 是窗口内全部 task 数，封顶明说
+    by_task_truncated。terminal 按每 task 最新一条是否 final
+    判（final 后续跑的 task 不算终态，与轮询互斥提示同口径）；
+    terminal_counts 是 final 事件按 state 的计数。
+    文本落账时已脱敏，这里只给预览截断不整包透传。
+    """
+    from agent_stack.gateways.external import a2a_push as PUSH
+
+    try:
+        scan = PUSH.scan_push_ledger(path=path, scan_limit=scan_limit)
+    except OSError as exc:  # noqa: swallow（读不出来计数写 null 明示）
+        return {"count": None, "error": f"{type(exc).__name__}: {exc}",
+                "recent": None, "by_task": None, "task_count": None,
+                "terminal_counts": None, "terminal_tasks": None,
+                "segments": None, "archive_segments": None,
+                "rotation": None,
+                "source": "a2a-push-events.jsonl 回调账本"}
+    rows = scan["rows"]
+    by_kind, by_state, terminal_counts, tasks = _a2a_push_accumulate(rows)
+    ordered = sorted(tasks.values(), key=lambda t: -t["_last_idx"])
+    by_task = {}
+    for t in ordered[:max(1, int(max_tasks))]:
+        by_task[t["task_id"]] = {k: v for k, v in t.items()
+                                 if not k.startswith("_")}
+    recent_rows = _a2a_push_recent(rows, recent)
     return {
         "count": len(rows), "bad_rows": scan["bad_rows"],
         "ledger_exists": scan["exists"],
@@ -1601,6 +1616,76 @@ def _gw_issues(rows, cap: int = _GATEWAY_CAP) -> tuple[list, bool]:
     return out, len(rows) > cap
 
 
+def _gw_provider_rows(providers: list) -> list[dict]:
+    prov_rows = []
+    for r in providers[:_GATEWAY_CAP]:
+        if not isinstance(r, dict):
+            continue
+        route = r.get("route") if isinstance(
+            r.get("route"), dict) else {}
+        issues, _trunc = _gw_issues(r.get("issues"), cap=10)
+        prov_rows.append({
+            "name": r.get("name"), "kind": r.get("kind"),
+            "role": r.get("role"), "direct": r.get("direct"),
+            "dynamic": r.get("dynamic"), "keyless": r.get("keyless"),
+            "needs_key": r.get("needs_key"),
+            "fallback": r.get("fallback"),
+            "models_count": r.get("models_count"),
+            "endpoint": _gw_endpoint(r.get("endpoint")),
+            "credential": _gw_credential(r.get("credential")),
+            "route": {"endpoint_provider": route.get("endpoint_provider"),
+                      "via": route.get("via"),
+                      "usable": route.get("usable")},
+            "issues": issues,
+        })
+    return prov_rows
+
+
+def _gw_driver_rows(drivers: list) -> list[dict]:
+    driver_rows = []
+    for r in drivers[:_GATEWAY_CAP]:
+        if not isinstance(r, dict):
+            continue
+        issues, _trunc = _gw_issues(r.get("issues"), cap=10)
+        driver_rows.append({
+            "name": r.get("name"), "type": r.get("type"),
+            "mode": r.get("mode"), "selected": r.get("selected"),
+            "endpoint": _gw_endpoint(r.get("endpoint")),
+            "credential": _gw_credential(r.get("credential")),
+            "provider_match": r.get("provider_match"),
+            "endpoint_matches_provider": r.get("endpoint_matches_provider"),
+            "endpoint_matches_route": r.get("endpoint_matches_route"),
+            "key_env_matches_provider": r.get("key_env_matches_provider"),
+            "issues": issues,
+        })
+    return driver_rows
+
+
+def _gw_config_out(config: dict) -> dict:
+    config_out = {}
+    for name in ("providers", "agents", "life"):
+        row = config.get(name) if isinstance(
+            config.get(name), dict) else {}
+        config_out[name] = {
+            "exists": row.get("exists"),
+            "error": bool(row.get("error")),
+            "duplicate_keys": row.get("duplicate_keys") or []}
+    secrets = config.get("secrets") if isinstance(
+        config.get("secrets"), dict) else {}
+    config_out["secrets"] = {
+        name: {"exists": (row or {}).get("exists"),
+               "error": bool((row or {}).get("error"))}
+        for name, row in secrets.items() if isinstance(row, dict)}
+    return config_out
+
+
+def _gw_issue_counts(all_issues: list) -> dict:
+    return {level: sum(
+        1 for i in all_issues
+        if isinstance(i, dict) and i.get("level") == level)
+        for level in ("error", "warn", "info")}
+
+
 def gateway_view(env: dict | None = None, *,
                  config_dir: Path | str | None = None) -> dict:
     """gateway/magpie 配置一致性投影（第五十一批）。
@@ -1634,51 +1719,12 @@ def gateway_view(env: dict | None = None, *,
                 "note": "gateway 配置面读不出来，状态未知"
                         "（不是没有配置）",
                 "source": _GATEWAY_SOURCE}
-    providers = st.get("providers")         if isinstance(st.get("providers"), list) else []
-    prov_rows = []
-    for r in providers[:_GATEWAY_CAP]:
-        if not isinstance(r, dict):
-            continue
-        route = r.get("route") if isinstance(
-            r.get("route"), dict) else {}
-        issues, _trunc = _gw_issues(r.get("issues"), cap=10)
-        prov_rows.append({
-            "name": r.get("name"), "kind": r.get("kind"),
-            "role": r.get("role"), "direct": r.get("direct"),
-            "dynamic": r.get("dynamic"), "keyless": r.get("keyless"),
-            "needs_key": r.get("needs_key"),
-            "fallback": r.get("fallback"),
-            "models_count": r.get("models_count"),
-            "endpoint": _gw_endpoint(r.get("endpoint")),
-            "credential": _gw_credential(r.get("credential")),
-            "route": {"endpoint_provider":
-                      route.get("endpoint_provider"),
-                      "via": route.get("via"),
-                      "usable": route.get("usable")},
-            "issues": issues,
-        })
+    providers = st.get("providers") if isinstance(st.get("providers"), list) else []
+    prov_rows = _gw_provider_rows(providers)
     agents = st.get("agents") if isinstance(
         st.get("agents"), dict) else {}
-    drivers = agents.get("drivers")         if isinstance(agents.get("drivers"), list) else []
-    driver_rows = []
-    for r in drivers[:_GATEWAY_CAP]:
-        if not isinstance(r, dict):
-            continue
-        issues, _trunc = _gw_issues(r.get("issues"), cap=10)
-        driver_rows.append({
-            "name": r.get("name"), "type": r.get("type"),
-            "mode": r.get("mode"), "selected": r.get("selected"),
-            "endpoint": _gw_endpoint(r.get("endpoint")),
-            "credential": _gw_credential(r.get("credential")),
-            "provider_match": r.get("provider_match"),
-            "endpoint_matches_provider":
-                r.get("endpoint_matches_provider"),
-            "endpoint_matches_route":
-                r.get("endpoint_matches_route"),
-            "key_env_matches_provider":
-                r.get("key_env_matches_provider"),
-            "issues": issues,
-        })
+    drivers = agents.get("drivers") if isinstance(agents.get("drivers"), list) else []
+    driver_rows = _gw_driver_rows(drivers)
 
     def _summary(name: str) -> dict | None:
         row = st.get(name)
@@ -1707,26 +1753,10 @@ def gateway_view(env: dict | None = None, *,
 
     config = st.get("config") if isinstance(
         st.get("config"), dict) else {}
-    config_out = {}
-    for name in ("providers", "agents", "life"):
-        row = config.get(name) if isinstance(
-            config.get(name), dict) else {}
-        config_out[name] = {
-            "exists": row.get("exists"),
-            "error": bool(row.get("error")),
-            "duplicate_keys": row.get("duplicate_keys") or []}
-    secrets = config.get("secrets") if isinstance(
-        config.get("secrets"), dict) else {}
-    config_out["secrets"] = {
-        name: {"exists": (row or {}).get("exists"),
-               "error": bool((row or {}).get("error"))}
-        for name, row in secrets.items() if isinstance(row, dict)}
+    config_out = _gw_config_out(config)
     issues, issues_truncated = _gw_issues(st.get("issues"))
-    all_issues = st.get("issues")         if isinstance(st.get("issues"), list) else []
-    issue_counts = {level: sum(
-        1 for i in all_issues
-        if isinstance(i, dict) and i.get("level") == level)
-        for level in ("error", "warn", "info")}
+    all_issues = st.get("issues") if isinstance(st.get("issues"), list) else []
+    issue_counts = _gw_issue_counts(all_issues)
     usable = [r["route"]["usable"] for r in prov_rows]
     return {
         "registry": st.get("registry"),
@@ -2269,6 +2299,83 @@ def _probe_export_file(path: Path, suffix: str):
     return version
 
 
+def _doctor_exports_root(env: dict, history_root, export_dir):
+    if export_dir is not None and str(export_dir).strip():
+        return Path(export_dir), "param"
+    if str(env.get(EXPORT_DIR_ENV) or "").strip():
+        return Path(str(env[EXPORT_DIR_ENV]).strip()), "env"
+    if history_root is not None:
+        return history_root, "history_dir"
+    return None, "not_configured"
+
+
+def _export_scan_window(root: Path, scan_limit: int):
+    # 最近优先有界窗口：同后缀普通文件只以大小 scan_limit 的堆保留最近的，
+    # 候选总数照数；非普通文件不占验头名额、全量计 unrecognized。
+    window: list = []
+    candidate_count = 0
+    unrecognized = 0
+    for entry in root.iterdir():
+        suffix = entry.suffix.lower()
+        if suffix not in _EXPORT_FORMATS:
+            continue
+        try:
+            stat = entry.lstat()
+        except OSError:  # noqa: swallow（竞态消失按未认出计）
+            unrecognized += 1
+            continue
+        if not _stat.S_ISREG(stat.st_mode):
+            # 符号链接/目录等不跟随不冒充导出文件。
+            unrecognized += 1
+            continue
+        candidate_count += 1
+        item = (stat.st_mtime, entry.name, entry, suffix, stat.st_size)
+        if len(window) < scan_limit:
+            heapq.heappush(window, item)
+        elif item[:2] > window[0][:2]:
+            heapq.heapreplace(window, item)
+    return window, candidate_count, unrecognized
+
+
+def _export_recognized(window: list) -> tuple[list[dict], int]:
+    recognized: list[dict] = []
+    unrecognized = 0
+    for mtime, name, entry, suffix, size in window:
+        version = _probe_export_file(entry, suffix)
+        if version is None:
+            unrecognized += 1
+            continue
+        recognized.append({
+            "name": name, "format": suffix[1:],
+            "size_bytes": size,
+            "modified_at": datetime.fromtimestamp(
+                mtime).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "schema_version": version if version >= 0 else None,
+            "_mtime": mtime})
+    recognized.sort(key=lambda r: (r["_mtime"], r["name"]))
+    return recognized, unrecognized
+
+
+def _export_note(*, truncated: bool, recognized: list[dict],
+                 candidate_count: int, scan_limit: int,
+                 scanned_count: int, omitted_count: int, scope: str) -> str:
+    if truncated:
+        note = (
+            f"同后缀普通文件共 {candidate_count} 个，超扫描"
+            f"上限 {scan_limit}，只验最近 {scanned_count} 个"
+            f"（truncated，省略 {omitted_count} 个较旧文件"
+            "未验头）；份数/分格式/unrecognized 为窗口口径，"
+            "真实值只会更多。")
+        if not recognized:
+            note += ("窗口内尚无认出的趋势导出，最近一份"
+                     "未知（较旧未扫文件里可能有导出，"
+                     "不是零份）。")
+        return note + scope
+    if not recognized:
+        return f"约定目录内尚无认出的趋势导出（数过为零）。{scope}"
+    return scope
+
+
 def _doctor_exports_status(env: dict, history_root,
                            export_dir,
                            scan_limit=None) -> dict:
@@ -2301,15 +2408,7 @@ def _doctor_exports_status(env: dict, history_root,
     （计数 None + error 明说 env 名与原值、scan_limit
     写 None），参数给定时 env 不咨询。
     """
-    if export_dir is not None and str(export_dir).strip():
-        root, dir_source = Path(export_dir), "param"
-    elif str(env.get(EXPORT_DIR_ENV) or "").strip():
-        root = Path(str(env[EXPORT_DIR_ENV]).strip())
-        dir_source = "env"
-    elif history_root is not None:
-        root, dir_source = history_root, "history_dir"
-    else:
-        root, dir_source = None, "not_configured"
+    root, dir_source = _doctor_exports_root(env, history_root, export_dir)
     # 上限解析（第六十四批）：参数 > env > 默认，来源随
     # 投影明说；非法 limit 为 None、error 明说原值。
     scan_limit, scan_limit_source, limit_error = \
@@ -2352,30 +2451,9 @@ def _doctor_exports_status(env: dict, history_root,
     # 最近优先有界窗口（第六十三批）：同后缀普通文件只以
     # 大小 scan_limit 的堆保留最近的，候选总数照数；
     # 非普通文件不占验头名额、全量计 unrecognized。
-    window: list = []
-    candidate_count = 0
-    unrecognized = 0
     try:
-        for entry in root.iterdir():
-            suffix = entry.suffix.lower()
-            if suffix not in _EXPORT_FORMATS:
-                continue
-            try:
-                stat = entry.lstat()
-            except OSError:  # noqa: swallow（竞态消失按未认出计）
-                unrecognized += 1
-                continue
-            if not _stat.S_ISREG(stat.st_mode):
-                # 符号链接/目录等不跟随不冒充导出文件。
-                unrecognized += 1
-                continue
-            candidate_count += 1
-            item = (stat.st_mtime, entry.name, entry, suffix,
-                    stat.st_size)
-            if len(window) < scan_limit:
-                heapq.heappush(window, item)
-            elif item[:2] > window[0][:2]:
-                heapq.heapreplace(window, item)
+        window, candidate_count, unrecognized = _export_scan_window(
+            root, scan_limit)
     except OSError as exc:  # noqa: swallow（读不出写未知明说）
         return {**base, "exists": True,
                 "error": "导出目录读不出来，导出份数/最近"
@@ -2384,43 +2462,19 @@ def _doctor_exports_status(env: dict, history_root,
     scanned_count = len(window)
     omitted_count = candidate_count - scanned_count
     truncated = omitted_count > 0
-    recognized = []
-    for mtime, name, entry, suffix, size in window:
-        version = _probe_export_file(entry, suffix)
-        if version is None:
-            unrecognized += 1
-            continue
-        recognized.append({
-            "name": name, "format": suffix[1:],
-            "size_bytes": size,
-            "modified_at": datetime.fromtimestamp(
-                mtime).astimezone().strftime(
-                    "%Y-%m-%d %H:%M:%S %Z"),
-            "schema_version": version if version >= 0 else None,
-            "_mtime": mtime})
-    recognized.sort(key=lambda r: (r["_mtime"], r["name"]))
+    recognized, extra_unrecognized = _export_recognized(window)
+    unrecognized += extra_unrecognized
     latest = None
     if recognized:
         # 窗口是最近的候选：未扫的都更旧（同刻按文件名
         # 定序），窗口内最近认出即全目录最近认出。
         latest = {k: v for k, v in recognized[-1].items()
                   if not k.startswith("_")}
-    if truncated:
-        note = (
-            f"同后缀普通文件共 {candidate_count} 个，超扫描"
-            f"上限 {scan_limit}，只验最近 {scanned_count} 个"
-            f"（truncated，省略 {omitted_count} 个较旧文件"
-            "未验头）；份数/分格式/unrecognized 为窗口口径，"
-            "真实值只会更多。")
-        if not recognized:
-            note += ("窗口内尚无认出的趋势导出，最近一份"
-                     "未知（较旧未扫文件里可能有导出，"
-                     "不是零份）。")
-        note += scope
-    elif not recognized:
-        note = f"约定目录内尚无认出的趋势导出（数过为零）。{scope}"
-    else:
-        note = scope
+    note = _export_note(
+        truncated=truncated, recognized=recognized,
+        candidate_count=candidate_count, scan_limit=scan_limit,
+        scanned_count=scanned_count, omitted_count=omitted_count,
+        scope=scope)
     return {**base, "exists": True, "count": len(recognized),
             "by_format": {
                 fmt: sum(1 for r in recognized
@@ -2433,6 +2487,41 @@ def _doctor_exports_status(env: dict, history_root,
             "omitted_count": omitted_count,
             "truncated": truncated,
             "note": note}
+
+
+def _doctor_history_compare(rows: list[dict], readable: list[dict],
+                            latest: dict | None, trend_data: dict):
+    if latest is not None and latest["readable"]:
+        previous = readable[-2] if len(readable) >= 2 else None
+    else:
+        # 最新坏档：previous 是它之前最近一份可读（只作参照，
+        # 趋势仍 unknown，不冒充最新）。
+        previous = readable[-1] if readable else None
+    if latest is not None and not latest["readable"]:
+        trend = "unknown"
+        trend_note = ("最新一份存档读不出来（见 recent），"
+                      "趋势未知，不拿旧档冒充最新")
+    elif latest is None:
+        trend = "insufficient_data"
+        trend_note = "尚无存档，无趋势可判"
+    elif previous is None:
+        trend = "insufficient_data"
+        trend_note = "可读存档不足两份，无趋势可判"
+    else:
+        # 方向取 history_trend 的 latest_step（同账），本面
+        # 只做 same→stable 词表映射，不重算 level 高低。
+        step = trend_data["level"]["latest_step"]
+        trend = {"worsened": "worsened", "improved": "improved",
+                 "same": "stable"}.get(step, "unknown")
+        trend_note = (f"最新 {latest['level']} vs 上一份可读 "
+                      f"{previous['level']}"
+                      f"（窗口最近 {len(rows)} 份）")
+    warnings_delta = None
+    if latest is not None and latest["readable"] \
+            and previous is not None:
+        warnings_delta = (latest["warnings_count"]
+                          - previous["warnings_count"])
+    return previous, trend, trend_note, warnings_delta
 
 
 def doctor_history_view(env: dict | None = None, *,
@@ -2599,36 +2688,8 @@ def doctor_history_view(env: dict | None = None, *,
     rows = _history_rows(trend_data)
     readable = [r for r in rows if r["readable"]]
     latest = rows[-1] if rows else None
-    if latest is not None and latest["readable"]:
-        previous = readable[-2] if len(readable) >= 2 else None
-    else:
-        # 最新坏档：previous 是它之前最近一份可读（只作参照，
-        # 趋势仍 unknown，不冒充最新）。
-        previous = readable[-1] if readable else None
-    if latest is not None and not latest["readable"]:
-        trend = "unknown"
-        trend_note = ("最新一份存档读不出来（见 recent），"
-                      "趋势未知，不拿旧档冒充最新")
-    elif latest is None:
-        trend = "insufficient_data"
-        trend_note = "尚无存档，无趋势可判"
-    elif previous is None:
-        trend = "insufficient_data"
-        trend_note = "可读存档不足两份，无趋势可判"
-    else:
-        # 方向取 history_trend 的 latest_step（同账），本面
-        # 只做 same→stable 词表映射，不重算 level 高低。
-        step = trend_data["level"]["latest_step"]
-        trend = {"worsened": "worsened", "improved": "improved",
-                 "same": "stable"}.get(step, "unknown")
-        trend_note = (f"最新 {latest['level']} vs 上一份可读 "
-                      f"{previous['level']}"
-                      f"（窗口最近 {len(rows)} 份）")
-    warnings_delta = None
-    if latest is not None and latest["readable"] \
-            and previous is not None:
-        warnings_delta = (latest["warnings_count"]
-                          - previous["warnings_count"])
+    previous, trend, trend_note, warnings_delta = _doctor_history_compare(
+        rows, readable, latest, trend_data)
     recent = rows[-_DOCTOR_HISTORY_RECENT:]
     return {**base,
             "exists": root.exists(),
@@ -2657,7 +2718,6 @@ def doctor_history_view(env: dict | None = None, *,
                      f"趋势/level 计数只覆盖最近 {len(rows)} 份窗口"
                      f"（共 {trend_data['archives_total']} 份，"
                      "与 doctor --trend 同一读法）")}
-
 
 # ── handoff / 通信账本汇总（第六十七批）──────────────────────────────
 
@@ -3181,6 +3241,13 @@ def _run_faces_parallel(specs, skipped_keys, workers, timeout_ms):
     return results
 
 
+def _overview_probe_default(dep_env: dict, orca_enabled,
+                            orca_driver) -> bool:
+    query_enabled = orca_enabled if orca_enabled is not None else \
+        str(dep_env.get(ORCA_QUERY_ENV) or "").strip().lower() in _TRUTHY
+    return bool(query_enabled and orca_driver is None)
+
+
 def swarm_overview(store: TopicStore | None = None, name: str = "",
                    *, life: Path | None = None,
                    a2a_push_path: Path | str | None = None,
@@ -3252,11 +3319,8 @@ def swarm_overview(store: TopicStore | None = None, name: str = "",
     dep_env = dict(os.environ) if dependencies_env is None \
         else dict(dependencies_env)
     if dependency_probe_orca_version is None:
-        query_enabled = orca_enabled if orca_enabled is not None else \
-            str(dep_env.get(ORCA_QUERY_ENV) or "").strip().lower() \
-            in _TRUTHY
-        dependency_probe_orca_version = bool(
-            query_enabled and orca_driver is None)
+        dependency_probe_orca_version = _overview_probe_default(
+            dep_env, orca_enabled, orca_driver)
     enabled, workers, timeout_ms, config_error = _parallel_config(
         dep_env, parallel, parallel_workers, parallel_timeout_ms)
 
@@ -3611,6 +3675,59 @@ def _overview_diff_side(ov) -> tuple[dict, list]:
     return side, [f"{compat['status']}：{compat['note']}"]
 
 
+def _diff_failed_faces(failed_b, failed_a) -> dict:
+    if failed_b is None or failed_a is None:
+        return {"before": failed_b, "after": failed_a,
+                "added": None, "resolved": None,
+                "persisting": None}
+    return {
+        "before": failed_b, "after": failed_a,
+        "added": [f for f in _FACE_KEYS
+                  if f in failed_a and f not in failed_b],
+        "resolved": [f for f in _FACE_KEYS
+                     if f in failed_b and f not in failed_a],
+        "persisting": [f for f in _FACE_KEYS
+                       if f in failed_b and f in failed_a]}
+
+
+def _diff_face_result(face: str, before: dict, after: dict,
+                      state: dict) -> dict:
+    from agent_stack.apps.swarm.doctor import _diff_entry, _diff_value, _diff_walk
+    entries: list = []
+    omitted_before = state["omitted"]
+    if face not in before and face not in after:
+        return {"label": _DIFF_FACE_LABELS[face],
+                "changed": False, "entries": [],
+                "omitted": 0, "absent_both": True}
+    strip = _strip_meta_volatile if face == "meta" else _strip_volatile
+    if face not in before or face not in after:
+        kind = "added" if face in after else "removed"
+        present = strip(after.get(face) if face in after
+                        else before.get(face))
+        _diff_entry(entries, state, face, kind,
+                    None if kind == "added"
+                    else _diff_value(face, present),
+                    _diff_value(face, present)
+                    if kind == "added" else None)
+    else:
+        _diff_walk(face, face, strip(before[face]),
+                   strip(after[face]), entries, state)
+    return {"label": _DIFF_FACE_LABELS[face],
+            "changed": bool(entries) or state["omitted"] > omitted_before,
+            "entries": entries,
+            "omitted": state["omitted"] - omitted_before}
+
+
+def _diff_verdict(failed: dict, faces_changed: list[str]) -> str:
+    if failed["added"]:
+        return "worsened"
+    if failed["resolved"]:
+        return "improved"
+    if faces_changed:
+        return "changed"
+    return "unchanged"
+
+
 def diff_overviews(before, after) -> dict:
     """对比两份 overview，返回脱敏变化摘要（只读纯函数）。
 
@@ -3650,62 +3767,18 @@ def diff_overviews(before, after) -> dict:
                             "faces_changed": [],
                             "entries_total": 0,
                             "omitted_total": 0}}
-    failed_b, failed_a = side_b["failed_faces"], \
-        side_a["failed_faces"]
-    if failed_b is None or failed_a is None:
-        failed = {"before": failed_b, "after": failed_a,
-                  "added": None, "resolved": None,
-                  "persisting": None}
-    else:
-        failed = {
-            "before": failed_b, "after": failed_a,
-            "added": [f for f in _FACE_KEYS
-                      if f in failed_a and f not in failed_b],
-            "resolved": [f for f in _FACE_KEYS
-                         if f in failed_b and f not in failed_a],
-            "persisting": [f for f in _FACE_KEYS
-                           if f in failed_b and f in failed_a]}
+    failed_b, failed_a = side_b["failed_faces"], side_a["failed_faces"]
+    failed = _diff_failed_faces(failed_b, failed_a)
     faces: dict[str, dict] = {}
     state = {"omitted": 0}
     entries_total = 0
     for face in (*_FACE_KEYS, "meta"):
-        entries: list = []
-        omitted_before = state["omitted"]
-        if face not in before and face not in after:
-            faces[face] = {"label": _DIFF_FACE_LABELS[face],
-                           "changed": False, "entries": [],
-                           "omitted": 0, "absent_both": True}
-            continue
-        strip = _strip_meta_volatile if face == "meta" \
-            else _strip_volatile
-        if face not in before or face not in after:
-            kind = "added" if face in after else "removed"
-            present = strip(after.get(face) if face in after
-                            else before.get(face))
-            _diff_entry(entries, state, face, kind,
-                        None if kind == "added"
-                        else _diff_value(face, present),
-                        _diff_value(face, present)
-                        if kind == "added" else None)
-        else:
-            _diff_walk(face, face, strip(before[face]),
-                       strip(after[face]), entries, state)
-        entries_total += len(entries)
-        faces[face] = {"label": _DIFF_FACE_LABELS[face],
-                       "changed": bool(entries)
-                       or state["omitted"] > omitted_before,
-                       "entries": entries,
-                       "omitted": state["omitted"] - omitted_before}
+        block = _diff_face_result(face, before, after, state)
+        entries_total += len(block["entries"])
+        faces[face] = block
     faces_changed = [f for f in (*_FACE_KEYS, "meta")
                      if faces[f]["changed"]]
-    if failed["added"]:
-        verdict = "worsened"
-    elif failed["resolved"]:
-        verdict = "improved"
-    elif faces_changed:
-        verdict = "changed"
-    else:
-        verdict = "unchanged"
+    verdict = _diff_verdict(failed, faces_changed)
     return {**base, "failed_faces": failed, "faces": faces,
             "summary": {"verdict": verdict,
                         "faces_changed": faces_changed,

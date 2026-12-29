@@ -133,6 +133,69 @@ class Explorer(Agent):
         return "\n\n".join(parts)
 
     # ── 立项前的发现 ────────────────────────────────────────
+    @staticmethod
+    def _resolve_explore_timeout(timeout):
+        if timeout is None:
+            try:
+                from agent_stack import limits as L
+                timeout = int(L.get("timeout_budget.explore_note_s", 900) or 900)
+            except Exception:  # noqa: BLE001  # noqa: swallow（面板坏了用出厂 900，探索照常）
+                timeout = 900
+        return timeout
+
+    @staticmethod
+    def _build_discover_body(seed: str, context: str, feedback: str,
+                             timeout: int) -> str:
+        return "\n\n".join(x for x in [
+            EXPLORER_SYS,
+            f"# 探索方向\n{seed}",
+            # 会话有硬超时，模型不知道就会一直查。实测 2026-11-04 17:30：
+            # 420 秒被 SIGTERM，输出 19 字——连"我查到了什么"都没留下。
+            (f"# 时间预算\n你有约 {int(timeout)} 秒。到点前必须输出 JSON："
+             "宁可只查两个来源、给一个证据稍弱的结论，也不要拖到被中断。"
+             if timeout and timeout > 0 else ""),
+            f"# 背景\n{context}" if context else "",
+            "# 上一轮没通过，必须补上\n" + feedback if feedback else "",
+            "# 你可以用的手段\n"
+            "- 搜网页、查 GitHub、读本仓库代码、看设备实际状态（磁盘/内存/服务）\n"
+            "- 至少要查两处独立来源，不要只看一个网页就下结论",
+            f"# 输出\n{DISCOVER_SCHEMA}",
+        ] if x)
+
+    @staticmethod
+    def _wrap_up_finding(session, res, work, store, timeout, log):
+        # 2026-11-13 自主停摆修复：实测四种失败里三种是「调研做了、
+        # 收尾没按 schema」——散文结论（11-12 18:30 一次真实的提议核伪：
+        # "提议不成立，该行为 v6.2 已移除"，因格式不对被整轮丢弃）、
+        # 中途叙述（13:57）、超时截断。自主立项自 11-08 起停摆，主因在此。
+        # 补救：材料足够时做**一次**收尾会话，把已有调研整理成 Finding
+        # JSON；仍失败才放弃。限一次防打转。
+        raw = str(res.out or "")
+        if len(raw) < 200:
+            return None, res
+        log(f"  ↻ 发现不是 JSON（{len(raw)} 字），尝试一次收尾会话")
+        wrap_body = "\n\n".join([
+            "这是一次调研的原始输出。你的任务**只是格式整理，不要做任何"
+            "新的调研、不要使用任何工具**：把内容整理成一条 Finding，"
+            "严格按下面的 schema 只输出 JSON，第一个字符必须是 `{`。",
+            f"# 输出 schema\n{DISCOVER_SCHEMA}",
+            "# 调研原始输出\n" + raw[:12000],
+        ])
+        try:
+            res2 = session.run("explorer", wrap_body, work, session=None,
+                               store=store, timeout=min(600, timeout or 600),
+                               log_fn=log)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（收尾失败=按原路放弃，不掩盖原始失败）
+            log(f"  ! 收尾会话异常：{type(exc).__name__}: {exc}")
+            return None, res
+        if res2.stopped or res2.deferred:
+            return None, res
+        f = parse_finding(res2.out, author="explorer")
+        if f is None:
+            return None, res
+        log("  ✓ 收尾会话产出可判发现")
+        return f, res2
+
     def discover(self, *, seed: str, context: str = "", feedback: str = "",
                  cwd=None, timeout: int | None = None, store=None,
                  tracker=None, llm=None, log=None) -> Finding | None:
@@ -149,29 +212,9 @@ class Explorer(Agent):
         """
         from agent_stack.agents import session as S
 
-        if timeout is None:
-            try:
-                from agent_stack import limits as L
-                timeout = int(L.get("timeout_budget.explore_note_s", 900) or 900)
-            except Exception:  # noqa: BLE001  # noqa: swallow（面板坏了用出厂 900，探索照常）
-                timeout = 900
-
+        timeout = self._resolve_explore_timeout(timeout)
         log = log or (lambda m: None)
-        body = "\n\n".join(x for x in [
-            EXPLORER_SYS,
-            f"# 探索方向\n{seed}",
-            # 会话有硬超时，模型不知道就会一直查。实测 2026-11-04 17:30：
-            # 420 秒被 SIGTERM，输出 19 字——连"我查到了什么"都没留下。
-            (f"# 时间预算\n你有约 {int(timeout)} 秒。到点前必须输出 JSON："
-             "宁可只查两个来源、给一个证据稍弱的结论，也不要拖到被中断。"
-             if timeout and timeout > 0 else ""),
-            f"# 背景\n{context}" if context else "",
-            "# 上一轮没通过，必须补上\n" + feedback if feedback else "",
-            "# 你可以用的手段\n"
-            "- 搜网页、查 GitHub、读本仓库代码、看设备实际状态（磁盘/内存/服务）\n"
-            "- 至少要查两处独立来源，不要只看一个网页就下结论",
-            f"# 输出\n{DISCOVER_SCHEMA}",
-        ] if x)
+        body = self._build_discover_body(seed, context, feedback, timeout)
 
         from pathlib import Path
         work = Path(cwd).expanduser().resolve() if cwd else stack_root().resolve()
@@ -183,33 +226,8 @@ class Explorer(Agent):
             return None
         f = parse_finding(res.out, author="explorer")
         if f is None:
-            # 2026-11-13 自主停摆修复：实测四种失败里三种是「调研做了、
-            # 收尾没按 schema」——散文结论（11-12 18:30 一次真实的提议核伪：
-            # "提议不成立，该行为 v6.2 已移除"，因格式不对被整轮丢弃）、
-            # 中途叙述（13:57）、超时截断。自主立项自 11-08 起停摆，主因在此。
-            # 补救：材料足够时做**一次**收尾会话，把已有调研整理成 Finding
-            # JSON；仍失败才放弃。限一次防打转。
-            raw = str(res.out or "")
-            if len(raw) >= 200:
-                log(f"  ↻ 发现不是 JSON（{len(raw)} 字），尝试一次收尾会话")
-                wrap_body = "\n\n".join([
-                    "这是一次调研的原始输出。你的任务**只是格式整理，不要做任何"
-                    "新的调研、不要使用任何工具**：把内容整理成一条 Finding，"
-                    "严格按下面的 schema 只输出 JSON，第一个字符必须是 `{`。",
-                    f"# 输出 schema\n{DISCOVER_SCHEMA}",
-                    "# 调研原始输出\n" + raw[:12000],
-                ])
-                try:
-                    res2 = S.run("explorer", wrap_body, work, session=None,
-                                 store=store, timeout=min(600, timeout or 600),
-                                 log_fn=log)
-                    if not res2.stopped and not res2.deferred:
-                        f = parse_finding(res2.out, author="explorer")
-                        if f is not None:
-                            log("  ✓ 收尾会话产出可判发现")
-                            res = res2
-                except Exception as exc:  # noqa: BLE001  # noqa: swallow（收尾失败=按原路放弃，不掩盖原始失败）
-                    log(f"  ! 收尾会话异常：{type(exc).__name__}: {exc}")
+            f, res = self._wrap_up_finding(
+                S, res, work, store, timeout, log)
         if f is None:
             log(f"  ! 探索未产出可用发现：{res.out[:160]}")
             return None

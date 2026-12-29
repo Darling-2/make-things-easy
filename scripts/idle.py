@@ -256,6 +256,69 @@ def _cool_age(kind: str) -> float:
 
 
 # ── 项目：选出"该复盘哪个" ─────────────────────────────────────
+def _project_workspace_files(d: Path) -> list[Path]:
+    """收集 workspace 下的实体文件（排除 .git 目录）；无 workspace 则空列表。"""
+    ws = d / "workspace"
+    if not ws.is_dir():
+        return []
+    return [p for p in ws.rglob("*") if p.is_file() and ".git" not in p.parts]
+
+
+def _count_succeeded_tasks(d: Path) -> int:
+    """读账本统计 succeeded 任务数；账本缺失/损坏按 0。"""
+    try:
+        led = json.loads((d / "ledger.json").read_text(encoding="utf-8"))
+        return sum(1 for t in (led.get("tasks") or {}).values()
+                   if t.get("state") == "succeeded")
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本没有就是 0）
+        return 0
+
+
+def _load_ledger(d: Path) -> dict:
+    """读账本；账本还没建或正被写时返回空 dict（展示口径，不是判定依据）。"""
+    try:
+        return json.loads((d / "ledger.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本还没建或正被写：这一路项目按零任务呈现，是展示口径不是判定依据）
+        return {}
+
+
+def _task_updated_epoch(t: dict) -> float:
+    """单个任务的更新时间；非数字时间戳按 0 处理（与原内联表达式一致）。"""
+    raw = str(t.get("updated_at") or "")
+    if raw.replace(".", "").isdigit():
+        return float(t.get("updated_at") or 0)
+    return 0
+
+
+def _active_project_entry(d: Path) -> dict | None:
+    """评估单个 topic 目录是否可复盘；不可选时返回 None。"""
+    if not d.is_dir():
+        return None
+    try:
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（不是 topic 目录）
+        return None
+    if meta.get("paused"):
+        return None
+    files = _project_workspace_files(d)
+    if not files:
+        return None          # 空项目没什么可复盘
+    # 既没有声明目标、又没有完成过任务 → 没什么可复盘的。
+    # 实测：不过滤会把 forkdemo（0 任务、1 个文件、无目标）这种
+    # 测试残留当成"用户开启闲置优化的项目"选中，白烧一次复盘调用。
+    done_probe = _count_succeeded_tasks(d)
+    if not (str(meta.get("goal") or "").strip() or done_probe > 0):
+        return None
+    led = _load_ledger(d)
+    tasks = led.get("tasks") or {}
+    done = sum(1 for t in tasks.values() if t.get("state") == "succeeded")
+    last = max([_task_updated_epoch(t) for t in tasks.values()] or [0])
+    return {"topic": d.name, "goal": str(meta.get("goal") or ""),
+            "idle_opt": bool(meta.get("idle_optimize")),
+            "files": len(files), "done": done,
+            "tasks": len(tasks), "last": last}
+
+
 def active_projects(limit: int = 6) -> list[dict]:
     """按"用户明确要求 > 近期活跃"排序，返回可复盘的 topic。
 
@@ -266,44 +329,9 @@ def active_projects(limit: int = 6) -> list[dict]:
     if not TOPICS.is_dir():
         return out
     for d in sorted(TOPICS.iterdir()):
-        if not d.is_dir():
-            continue
-        try:
-            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001  # noqa: swallow（不是 topic 目录）
-            continue
-        if meta.get("paused"):
-            continue
-        ws = d / "workspace"
-        files = [p for p in ws.rglob("*") if p.is_file()
-                 and ".git" not in p.parts] if ws.is_dir() else []
-        if not files:
-            continue          # 空项目没什么可复盘
-        # 既没有声明目标、又没有完成过任务 → 没什么可复盘的。
-        # 实测：不过滤会把 forkdemo（0 任务、1 个文件、无目标）这种
-        # 测试残留当成"用户开启闲置优化的项目"选中，白烧一次复盘调用。
-        try:
-            _led = json.loads((d / "ledger.json").read_text(encoding="utf-8"))
-            _done = sum(1 for t in (_led.get("tasks") or {}).values()
-                        if t.get("state") == "succeeded")
-        except Exception:  # noqa: BLE001  # noqa: swallow（账本没有就是 0）
-            _done = 0
-        if not (str(meta.get("goal") or "").strip() or _done > 0):
-            continue
-        led = {}
-        try:
-            led = json.loads((d / "ledger.json").read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001  # noqa: swallow（账本还没建或正被写：这一路项目按零任务呈现，是展示口径不是判定依据）
-            pass
-        tasks = led.get("tasks") or {}
-        done = sum(1 for t in tasks.values() if t.get("state") == "succeeded")
-        last = max([float(t.get("updated_at") or 0) if str(t.get("updated_at") or "")
-                    .replace(".", "").isdigit() else 0
-                    for t in tasks.values()] or [0])
-        out.append({"topic": d.name, "goal": str(meta.get("goal") or ""),
-                    "idle_opt": bool(meta.get("idle_optimize")),
-                    "files": len(files), "done": done,
-                    "tasks": len(tasks), "last": last})
+        entry = _active_project_entry(d)
+        if entry is not None:
+            out.append(entry)
     out.sort(key=lambda x: (0 if x["idle_opt"] else 1, -x["last"]))
     return out[:limit]
 
@@ -823,28 +851,16 @@ def _next_eligible(c: dict, blocked: dict) -> float | None:
 
 
 # ── 汇总：这一轮该做什么 ───────────────────────────────────────
-def explore_report() -> dict:
-    """本轮该做什么 + **为什么别的不做**。
+def _note_blocked(blocked: dict[str, dict], kind: str, state: str, why: str) -> None:
+    blocked[kind] = {"state": state, "why": why}
 
-    为什么要把"为什么不做"一起返回：`explore()` 只返回候选列表时，
-    「没有候选」和「候选全被挡」在调用方看来都是空列表/被跳过，
-    `run()` 于是只能打印「没有新的、值得动手的问题」——一句话盖住了
-    ①「查过了，真没有」和 ②「根本没在查」两种完全不同的状态。
 
-    不调模型：只做确定性选择。真正的内容生成交给各自的执行路径。
-    """
-    c = _cfg()
-    out: list[dict] = []
-    blocked: dict[str, dict] = {}
-
-    def note(kind: str, state: str, why: str) -> None:
-        blocked[kind] = {"state": state, "why": why}
-
+def _explore_projects(c: dict, out: list[dict], blocked: dict[str, dict]) -> None:
     # 1) 项目复盘：有活跃项目且过冷却期
     cool_h = float(c.get("project_cooldown_hours", 24))
     projs = active_projects()
     if not projs:
-        note("project", "exhausted",
+        _note_blocked(blocked, "project", "exhausted",
              "active_projects() 返回 0：没有既声明目标、又有产出的 topic")
     else:
         for p in projs:
@@ -863,7 +879,7 @@ def explore_report() -> dict:
                 "measurable": "产出 review-*.md 且至少 1 条 idea 带可执行的 verify 命令",
                 "actionable": True,
             })
-            note("project", "produced", f"{p['topic']} 已过 {cool_h:g}h 冷却")
+            _note_blocked(blocked, "project", "produced", f"{p['topic']} 已过 {cool_h:g}h 冷却")
             break        # 一轮只复盘一个项目
         else:
             # 报"最早到期"的那个，不是"最近复盘"的那个。
@@ -874,12 +890,13 @@ def explore_report() -> dict:
             # 即"最近刚复盘过"的那个——它恰恰是**最晚**才会放行的。
             soon = max(projs, key=lambda p: _cool_age(f"project:{p['topic']}"))
             a = _cool_age(f"project:{soon['topic']}")
-            note("project", "cooldown",
+            _note_blocked(blocked, "project", "cooldown",
                  f"{len(projs)} 个项目全在 {cool_h:g}h 冷却内；最早到期的是 "
                  f"{soon['topic']}（{a / 3600:.1f}h 前复盘，还要 "
                  f"{max(0.0, cool_h - a / 3600):.1f}h）")
 
 
+def _explore_curiosity(c: dict, out: list[dict], blocked: dict[str, dict]) -> None:
     # 2) 好奇：外部新做法 / 自己没试过的
     #
     # 为什么要单列一类：explorer 的规则是"在已知问题类型里找坏了的地方"，
@@ -888,7 +905,7 @@ def explore_report() -> dict:
     cur_h = float(c.get("curiosity_cooldown_hours", 12))
     ca = _cool_age("curiosity")
     if ca <= cur_h * 3600:
-        note("curiosity", "cooldown", f"距上次好奇 {ca / 3600:.1f}h（冷却 {cur_h:g}h）")
+        _note_blocked(blocked, "curiosity", "cooldown", f"距上次好奇 {ca / 3600:.1f}h（冷却 {cur_h:g}h）")
     else:
         seed = None
         try:
@@ -901,11 +918,11 @@ def explore_report() -> dict:
             else:
                 # 这一句是本次改动的重点：以前这里什么都不说，
                 # 外面只能看到「好奇没产出」。实测 6/6 种子全被永久闸门挡住。
-                note("curiosity", "exhausted",
+                _note_blocked(blocked, "curiosity", "exhausted",
                      f"{rep['total']} 颗种子全部被新颖性闸门挡住"
                      f"（{', '.join(rep['blocked_ids'][:3])}…）")
         except Exception as exc:  # noqa: BLE001
-            note("curiosity", "error", f"种子生成失败：{type(exc).__name__}")
+            _note_blocked(blocked, "curiosity", "error", f"种子生成失败：{type(exc).__name__}")
             print(f"[warn] 好奇种子生成失败：{type(exc).__name__}")
         if seed:
             out.append({
@@ -918,8 +935,10 @@ def explore_report() -> dict:
                 "measurable": "产出 knowledge/*.md 一份 + hypotheses.jsonl 一条可验证假设",
                 "actionable": True,
             })
-            note("curiosity", "produced", f"种子 {seed['id']}")
+            _note_blocked(blocked, "curiosity", "produced", f"种子 {seed['id']}")
 
+
+def _explore_hypotheses(out: list[dict], blocked: dict[str, dict]) -> None:
     # 2.5) 验证假设：好奇提过、但还没跑过的
     #
     # 为什么单列：之前好奇只写不验，hypotheses.jsonl 躺了 5 条、tested 恒 0。
@@ -942,45 +961,50 @@ def explore_report() -> dict:
                               "confirm/refute/inconclusive/no-cmd",
                 "actionable": True,
             })
-            note("hypothesis", "produced", f"待验证 {h['id']}")
+            _note_blocked(blocked, "hypothesis", "produced", f"待验证 {h['id']}")
         else:
-            note("hypothesis", "empty",
+            _note_blocked(blocked, "hypothesis", "empty",
                  "hypotheses.jsonl 里没有待验证的假设（好奇没提，或提了都测完了）")
     except Exception as exc:  # noqa: BLE001
-        note("hypothesis", "error", f"读取失败：{type(exc).__name__}")
+        _note_blocked(blocked, "hypothesis", "error", f"读取失败：{type(exc).__name__}")
         print(f"[warn] 待验证假设读取失败：{type(exc).__name__}")
 
+
+def _explore_capability(c: dict, out: list[dict], blocked: dict[str, dict]) -> None:
     # 3) 能力扩展：按权重折算成间隔
-    w = weights()
     cap_h = float(c.get("capability_cooldown_hours", 48))
     ca = _cool_age("capability")
     if ca <= cap_h * 3600:
-        note("capability", "cooldown",
+        _note_blocked(blocked, "capability", "cooldown",
              f"距上次产出 skill {ca / 3600:.1f}h（冷却 {cap_h:g}h）")
     else:
         f = capability_finding()
         if f:
             out.append(f)
-            note("capability", "produced", str(f.get("evidence") or "")[:100])
+            _note_blocked(blocked, "capability", "produced", str(f.get("evidence") or "")[:100])
         else:
-            note("capability", "no-signal",
+            _note_blocked(blocked, "capability", "no-signal",
                  "archive 最近 7 天没有 ≥2 条同主题的 manual/未通过记录，"
                  "拿不出本次证据（旧版本在这里返回一条常量占位，所以每轮都有候选）")
 
+
+def _explore_meta(c: dict, out: list[dict], blocked: dict[str, dict]) -> None:
     # 3) 架构自省：有数据信号且 7 天没做过
     ca = _cool_age("meta")
     meta_days = float(c.get("meta_cooldown_days", 7))
     if ca <= meta_days * 86400:
-        note("meta", "cooldown", f"距上次架构自省 {ca / 3600:.1f}h（冷却 {meta_days:g} 天）")
+        _note_blocked(blocked, "meta", "cooldown", f"距上次架构自省 {ca / 3600:.1f}h（冷却 {meta_days:g} 天）")
     else:
         f = meta_finding()
         if f:
             out.append(f)
-            note("meta", "produced", str(f.get("title") or "")[:100])
+            _note_blocked(blocked, "meta", "produced", str(f.get("title") or "")[:100])
         else:
-            note("meta", "no-signal",
+            _note_blocked(blocked, "meta", "no-signal",
                  "所有 profile 近 7 天都有使用，没有可合并的证据")
 
+
+def _explore_system(out: list[dict], blocked: dict[str, dict]) -> None:
     # 4) 代码体检（explorer 的 6 条规则）：**只在别的都没得做时**才跑。
     #
     # 为什么要接这一路：`explorer.py` 的规则从 2026-10-30 写好后一直**没有消费者**
@@ -1028,12 +1052,14 @@ def explore_report() -> dict:
                     "measurable": "验证命令：" + "; ".join(EX.verify_for(it)),
                     "actionable": True,
                 })
-            note("system", "produced" if hits else "exhausted",
+            _note_blocked(blocked, "system", "produced" if hits else "exhausted",
                  f"explorer 6 条规则命中 {len(hits)} 条可落地" if hits
                  else "explorer 6 条规则没有可落地的命中（其余条目缺可执行判据）")
         except Exception as exc:  # noqa: BLE001
-            note("system", "error", f"代码体检失败：{type(exc).__name__}")
+            _note_blocked(blocked, "system", "error", f"代码体检失败：{type(exc).__name__}")
 
+
+def _score_and_sort_candidates(out: list[dict], w: dict) -> None:
     # 排序：项目（用户方向）> 好奇 > 验证假设 > 能力 > 架构自省
     #
     # 验证排在好奇后面：先有新认识，再去测它。但排在能力前面——
@@ -1062,6 +1088,8 @@ def explore_report() -> dict:
                             RANK.get(f["kind"], 9),
                             {"medium": 0, "low": 1}.get(f["severity"], 2)))
 
+
+def _append_starvation_candidate(out: list[dict], blocked: dict[str, dict]) -> tuple[float, float]:
     # ── 枯竭自证 ──────────────────────────────────────────────
     # "没有候选"本身是一条**信息**，不是"无事发生"。持续见底（按轮数或按时长）
     # 就把它升级成一条候选，让系统去查"为什么产不出来"，而不是继续打印同一句话。
@@ -1071,6 +1099,35 @@ def explore_report() -> dict:
         if f:
             f["priority"] = 0.0
             out.append(f)
+    return streak, elapsed
+
+
+def explore_report() -> dict:
+    """本轮该做什么 + **为什么别的不做**。
+
+    为什么要把"为什么不做"一起返回：`explore()` 只返回候选列表时，
+    「没有候选」和「候选全被挡」在调用方看来都是空列表/被跳过，
+    `run()` 于是只能打印「没有新的、值得动手的问题」——一句话盖住了
+    ①「查过了，真没有」和 ②「根本没在查」两种完全不同的状态。
+
+    不调模型：只做确定性选择。真正的内容生成交给各自的执行路径。
+    """
+    c = _cfg()
+    out: list[dict] = []
+    blocked: dict[str, dict] = {}
+
+    _explore_projects(c, out, blocked)
+    _explore_curiosity(c, out, blocked)
+    _explore_hypotheses(out, blocked)
+
+    w = weights()
+    _explore_capability(c, out, blocked)
+    _explore_meta(c, out, blocked)
+    _explore_system(out, blocked)
+
+    _score_and_sort_candidates(out, w)
+
+    streak, elapsed = _append_starvation_candidate(out, blocked)
 
     return {
         "candidates": out,

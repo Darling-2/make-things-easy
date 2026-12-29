@@ -75,6 +75,11 @@ def archive_records(days: int = 0) -> list[dict]:
     return out
 
 
+def _rate(numer: float, denom: float) -> float:
+    """比率保留三位；分母为 0 时记 0（不写假的无穷/NaN）。"""
+    return round(numer / denom, 3) if denom else 0
+
+
 def loop_metrics(recs: list[dict]) -> dict:
     n = len(recs)
     if not n:
@@ -96,14 +101,14 @@ def loop_metrics(recs: list[dict]) -> dict:
         "rounds": n,
         "verdicts": dict(verdicts),
         "kinds": dict(kinds),
-        "proposal_actionable_rate": round(actionable / n, 3) if n else 0,
-        "audit_reject_rate": round(len(rejected) / actionable, 3) if actionable else 0,
-        "integration_rate": round(len(integrated) / n, 3) if n else 0,
-        "model_error_rate": round(len(errored) / n, 3) if n else 0,
-        "implement_error_rate": round(len(err_impl) / n, 3) if n else 0,
-        "propose_error_rate": round(len(err_prop) / n, 3) if n else 0,
+        "proposal_actionable_rate": _rate(actionable, n),
+        "audit_reject_rate": _rate(len(rejected), actionable),
+        "integration_rate": _rate(len(integrated), n),
+        "model_error_rate": _rate(len(errored), n),
+        "implement_error_rate": _rate(len(err_impl), n),
+        "propose_error_rate": _rate(len(err_prop), n),
         "last_error_stage": (errored[-1].get("stage") or "implement") if errored else None,
-        "manual_rate": round(len(manual) / n, 3) if n else 0,
+        "manual_rate": _rate(len(manual), n),
     }
 
 

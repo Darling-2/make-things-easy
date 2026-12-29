@@ -250,6 +250,136 @@ def _append_events(root: Path, events: list[dict]) -> bool:
         return False
 
 
+def _fold_draft(st: dict, event: dict, name: str, proposals: dict) -> None:
+    st["draft"] = {
+        "sha256": event.get("sha256", ""),
+        "author": event.get("author", ""),
+        "provenance": dict(event.get("provenance") or {}),
+        "topic": event.get("topic", ""),
+        "ts": event.get("ts", 0), "status": "open",
+    }
+    st["review"] = None
+
+
+def _fold_review(st: dict, event: dict, name: str, proposals: dict) -> None:
+    draft = st.get("draft") or {}
+    if draft.get("sha256") == event.get("sha256"):
+        st["review"] = {
+            "sha256": event.get("sha256", ""),
+            "checker": event.get("checker", ""),
+            "verdict": event.get("verdict", ""),
+            "note": event.get("note", ""),
+            "ts": event.get("ts", 0),
+        }
+        if event.get("verdict") == "reject":
+            draft["status"] = "rejected"
+
+
+def _fold_published(st: dict, event: dict, name: str, proposals: dict) -> None:
+    archive = event.get("archive")
+    if isinstance(archive, dict) and archive.get("sha256"):
+        st["archives"].append(archive)
+    st["published"] = {
+        "version": event.get("version", ""),
+        "sha256": event.get("sha256", ""),
+        "draft_sha256": event.get("draft_sha256", ""),
+        "author": event.get("author", ""),
+        "checker": event.get("checker", ""),
+        "ts": event.get("ts", 0),
+    }
+    if st.get("draft"):
+        st["draft"]["status"] = "published"
+    st["archived"] = None
+
+
+def _fold_rolled_back(st: dict, event: dict, name: str, proposals: dict) -> None:
+    archive = event.get("archive")
+    if isinstance(archive, dict) and archive.get("sha256"):
+        st["archives"].append(archive)
+    st["published"] = {
+        "version": event.get("to_version", ""),
+        "sha256": event.get("sha256", ""),
+        "author": event.get("actor", ""),
+        "checker": "",
+        "ts": event.get("ts", 0),
+        "rolled_back": True,
+    }
+    st["archived"] = None
+
+
+def _fold_archived(st: dict, event: dict, name: str, proposals: dict) -> None:
+    archive = event.get("archive")
+    if isinstance(archive, dict) and archive.get("sha256"):
+        st["archives"].append(archive)
+    st["archived"] = {
+        "sha256": event.get("sha256", ""),
+        "version": event.get("version", ""),
+        "archived_path": event.get("archived_path", ""),
+        "reason": event.get("reason", ""),
+        "ts": event.get("ts", 0),
+    }
+    st["published"] = None
+
+
+def _fold_pin(st: dict, event: dict, name: str, proposals: dict) -> None:
+    st["pinned"] = True
+    st["pin_reason"] = event.get("reason", "")
+
+
+def _fold_unpin(st: dict, event: dict, name: str, proposals: dict) -> None:
+    st["pinned"] = False
+    st["pin_reason"] = ""
+
+
+def _fold_archive_proposed(st: dict, event: dict, name: str,
+                           proposals: dict) -> None:
+    pid = str(event.get("id") or "")
+    if pid:
+        proposals[pid] = {
+            "id": pid, "name": name,
+            "sha256": event.get("sha256", ""),
+            "reason": event.get("reason", ""),
+            "proposer": event.get("proposer", ""),
+            "status": "proposed", "review": None,
+            "ts": event.get("ts", 0),
+        }
+
+
+def _fold_archive_reviewed(st: dict, event: dict, name: str,
+                           proposals: dict) -> None:
+    pr = proposals.get(str(event.get("id") or ""))
+    if pr is not None:
+        pr["review"] = {
+            "checker": event.get("checker", ""),
+            "verdict": event.get("verdict", ""),
+            "sha256": event.get("sha256", ""),
+            "note": event.get("note", ""),
+        }
+        pr["status"] = ("approved" if event.get("verdict") == "pass"
+                        else "rejected")
+
+
+def _fold_archive_applied(st: dict, event: dict, name: str,
+                          proposals: dict) -> None:
+    pr = proposals.get(str(event.get("id") or ""))
+    if pr is not None:
+        pr["status"] = "applied"
+
+
+_FOLD_HANDLERS = {
+    "draft": _fold_draft,
+    "review": _fold_review,
+    "published": _fold_published,
+    "rolled_back": _fold_rolled_back,
+    "archived": _fold_archived,
+    "pin": _fold_pin,
+    "unpin": _fold_unpin,
+    "archive_proposed": _fold_archive_proposed,
+    "archive_reviewed": _fold_archive_reviewed,
+    "archive_applied": _fold_archive_applied,
+}
+
+
 def _fold(events: list[dict]) -> dict:
     """事件 → 每个技能的状态 + 全局提案表。非法/坏事件忽略（第二道防线）。"""
     skills: dict[str, dict] = {}
@@ -264,99 +394,9 @@ def _fold(events: list[dict]) -> dict:
             "published": None, "archives": [], "pinned": False,
             "pin_reason": "", "archived": None,
         })
-        if kind == "draft":
-            st["draft"] = {
-                "sha256": event.get("sha256", ""),
-                "author": event.get("author", ""),
-                "provenance": dict(event.get("provenance") or {}),
-                "topic": event.get("topic", ""),
-                "ts": event.get("ts", 0), "status": "open",
-            }
-            st["review"] = None
-        elif kind == "review":
-            draft = st.get("draft") or {}
-            if draft.get("sha256") == event.get("sha256"):
-                st["review"] = {
-                    "sha256": event.get("sha256", ""),
-                    "checker": event.get("checker", ""),
-                    "verdict": event.get("verdict", ""),
-                    "note": event.get("note", ""),
-                    "ts": event.get("ts", 0),
-                }
-                if event.get("verdict") == "reject":
-                    draft["status"] = "rejected"
-        elif kind == "published":
-            archive = event.get("archive")
-            if isinstance(archive, dict) and archive.get("sha256"):
-                st["archives"].append(archive)
-            st["published"] = {
-                "version": event.get("version", ""),
-                "sha256": event.get("sha256", ""),
-                "draft_sha256": event.get("draft_sha256", ""),
-                "author": event.get("author", ""),
-                "checker": event.get("checker", ""),
-                "ts": event.get("ts", 0),
-            }
-            if st.get("draft"):
-                st["draft"]["status"] = "published"
-            st["archived"] = None
-        elif kind == "rolled_back":
-            archive = event.get("archive")
-            if isinstance(archive, dict) and archive.get("sha256"):
-                st["archives"].append(archive)
-            st["published"] = {
-                "version": event.get("to_version", ""),
-                "sha256": event.get("sha256", ""),
-                "author": event.get("actor", ""),
-                "checker": "",
-                "ts": event.get("ts", 0),
-                "rolled_back": True,
-            }
-            st["archived"] = None
-        elif kind == "archived":
-            archive = event.get("archive")
-            if isinstance(archive, dict) and archive.get("sha256"):
-                st["archives"].append(archive)
-            st["archived"] = {
-                "sha256": event.get("sha256", ""),
-                "version": event.get("version", ""),
-                "archived_path": event.get("archived_path", ""),
-                "reason": event.get("reason", ""),
-                "ts": event.get("ts", 0),
-            }
-            st["published"] = None
-        elif kind == "pin":
-            st["pinned"] = True
-            st["pin_reason"] = event.get("reason", "")
-        elif kind == "unpin":
-            st["pinned"] = False
-            st["pin_reason"] = ""
-        elif kind == "archive_proposed":
-            pid = str(event.get("id") or "")
-            if pid:
-                proposals[pid] = {
-                    "id": pid, "name": name,
-                    "sha256": event.get("sha256", ""),
-                    "reason": event.get("reason", ""),
-                    "proposer": event.get("proposer", ""),
-                    "status": "proposed", "review": None,
-                    "ts": event.get("ts", 0),
-                }
-        elif kind == "archive_reviewed":
-            pr = proposals.get(str(event.get("id") or ""))
-            if pr is not None:
-                pr["review"] = {
-                    "checker": event.get("checker", ""),
-                    "verdict": event.get("verdict", ""),
-                    "sha256": event.get("sha256", ""),
-                    "note": event.get("note", ""),
-                }
-                pr["status"] = ("approved" if event.get("verdict") == "pass"
-                                else "rejected")
-        elif kind == "archive_applied":
-            pr = proposals.get(str(event.get("id") or ""))
-            if pr is not None:
-                pr["status"] = "applied"
+        handler = _FOLD_HANDLERS.get(kind)
+        if handler is not None:
+            handler(st, event, name, proposals)
     return {"skills": skills, "proposals": proposals}
 
 
@@ -575,6 +615,53 @@ def publish(name: str, *, version: str, actor: str = "",
             "provenance_path": str(prov_path)}
 
 
+def _rollback_candidates(st: dict, want: str) -> list[dict]:
+    """可回滚归档：文件存在，且指定版本时版本匹配。"""
+    return [a for a in st.get("archives") or []
+            if isinstance(a, dict) and a.get("path")
+            and Path(str(a["path"])).is_file()
+            and (not want or str(a.get("version")) == want)]
+
+
+def _load_verified_archive(chosen: dict) -> bytes:
+    """读归档字节并校验 sha256；不可读或不一致直接抛 archive_corrupt。"""
+    data, err = _read_skill_file(Path(str(chosen["path"])))
+    if data is None:
+        raise CuratorError("archive_corrupt", f"归档不可读：{err}")
+    if _sha256(data) != str(chosen.get("sha256")):
+        raise CuratorError("archive_corrupt",
+                           f"归档 {chosen['path']} 内容与记录 sha256 不一致")
+    return data
+
+
+def _archive_current_before_rollback(root: Path, nm: str, st: dict,
+                                     cur_bytes, data: bytes, chosen: dict,
+                                     now) -> dict | None:
+    """当前字节与归档不同时，先把当前版本归档（回滚也可撤销）。"""
+    if cur_bytes is None or cur_bytes == data:
+        return None
+    cur_fm, _ = parse_frontmatter(cur_bytes.decode("utf-8", errors="replace"))
+    cur_ver = (str(cur_fm.get("version") or "")
+               or str((st.get("published") or {}).get("version") or "unknown"))
+    return _archive_entry(
+        root, nm, cur_bytes, version=cur_ver,
+        reason=f"rollback to {chosen.get('version')}", now=now)
+
+
+def _write_restored_provenance(root: Path, nm: str, chosen: dict,
+                               data: bytes, actor: str, now) -> None:
+    """归档带 provenance 时，回写还原后的 PROVENANCE.json。"""
+    meta = read_json_object(Path(str(chosen.get("meta_path") or "")))
+    if isinstance(meta.get("provenance"), dict) and meta["provenance"]:
+        atomic_json(_safe_inside(root, root / nm / "PROVENANCE.json"), {
+            "name": nm, "version": str(chosen.get("version") or ""),
+            "sha256": _sha256(data),
+            "provenance": meta["provenance"],
+            "restored_at": _stamp(_ts(now)),
+            "restored_by": str(actor or ""),
+        })
+
+
 def rollback(name: str, *, to_version: str = "", actor: str = "",
              skills_dir: Path | str | None = None,
              now: float | None = None) -> dict:
@@ -587,43 +674,21 @@ def rollback(name: str, *, to_version: str = "", actor: str = "",
         raise CuratorError("not_found", f"技能 {nm} 没有生命周期记录")
     _require_unpinned(root, nm, st, "回滚")
     want = str(to_version or "").strip()
-    candidates = [a for a in st.get("archives") or []
-                  if isinstance(a, dict) and a.get("path")
-                  and Path(str(a["path"])).is_file()
-                  and (not want or str(a.get("version")) == want)]
+    candidates = _rollback_candidates(st, want)
     if not candidates:
         raise CuratorError(
             "archive_not_found",
             f"技能 {nm} 没有可回滚的归档版本"
             + (f"（version={want}）" if want else ""))
     chosen = candidates[-1]
-    data, err = _read_skill_file(Path(str(chosen["path"])))
-    if data is None:
-        raise CuratorError("archive_corrupt", f"归档不可读：{err}")
-    if _sha256(data) != str(chosen.get("sha256")):
-        raise CuratorError("archive_corrupt",
-                           f"归档 {chosen['path']} 内容与记录 sha256 不一致")
+    data = _load_verified_archive(chosen)
     target = _safe_inside(root, _skill_file(root, nm))
     cur_bytes, _ = _read_skill_file(target)
     from_sha = _sha256(cur_bytes) if cur_bytes is not None else ""
-    archive_info = None
-    if cur_bytes is not None and cur_bytes != data:
-        cur_fm, _ = parse_frontmatter(cur_bytes.decode("utf-8", errors="replace"))
-        cur_ver = (str(cur_fm.get("version") or "")
-                   or str((st.get("published") or {}).get("version") or "unknown"))
-        archive_info = _archive_entry(
-            root, nm, cur_bytes, version=cur_ver,
-            reason=f"rollback to {chosen.get('version')}", now=now)
+    archive_info = _archive_current_before_rollback(
+        root, nm, st, cur_bytes, data, chosen, now)
     _atomic_bytes(target, data)
-    meta = read_json_object(Path(str(chosen.get("meta_path") or "")))
-    if isinstance(meta.get("provenance"), dict) and meta["provenance"]:
-        atomic_json(_safe_inside(root, root / nm / "PROVENANCE.json"), {
-            "name": nm, "version": str(chosen.get("version") or ""),
-            "sha256": _sha256(data),
-            "provenance": meta["provenance"],
-            "restored_at": _stamp(_ts(now)),
-            "restored_by": str(actor or ""),
-        })
+    _write_restored_provenance(root, nm, chosen, data, actor, now)
     ts = _ts(now)
     event = {"event": "rolled_back", "name": nm,
              "to_version": str(chosen.get("version") or ""),

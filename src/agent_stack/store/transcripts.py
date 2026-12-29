@@ -164,6 +164,102 @@ def _contains_secret(path: Path) -> bool:
     return redact(text) != text
 
 
+def _capture_allowed_roots(root: Path, safe_topic: str,
+                          cwd: str | Path,
+                          allowed_roots: list[str | Path] | tuple[str | Path, ...] | None,
+                          ) -> list[Path]:
+    """允许根：显式 ``allowed_roots`` 优先；否则 topic 目录 + 可选 cwd。"""
+    if allowed_roots is not None:
+        return [Path(os.path.expanduser(str(r))) for r in allowed_roots]
+    roots = [root / safe_topic]
+    if cwd:
+        roots.append(Path(os.path.expanduser(str(cwd))))
+    return roots
+
+
+def _resolve_allowed_roots(roots: list[Path]) -> list[Path]:
+    """逐个 resolve 允许根；解析不了的根跳过（不影响其余根名下文件）。"""
+    resolved_roots: list[Path] = []
+    for r in roots:
+        try:
+            resolved_roots.append(r.resolve())
+        except OSError:  # noqa: swallow（允许根解析不了就不放行它名下的文件）
+            continue
+    return resolved_roots
+
+
+def _resolve_capture_source(raw: str, cwd: str | Path):
+    """相对路径按 cwd 拼合后 resolve；失败返回 ``(None, 原因)``。"""
+    src = Path(os.path.expanduser(str(raw)))
+    if not src.is_absolute() and cwd:
+        src = Path(cwd) / src
+    try:
+        return src.resolve(), None
+    except OSError:  # noqa: swallow（路径解析失败按"不存在"处理，原因写进 skipped）
+        return None, "路径不可解析"
+
+
+def _capture_precheck(src: Path, target_root: Path,
+                      resolved_roots: list[Path]) -> str | None:
+    """路径层面的拒绝原因；全部通过返回 None。
+
+    判定顺序与原内联实现一致：敏感路径 → 允许根 → 是否文件 → 已在 captures。
+    """
+    if _sensitive_path(src):
+        return "敏感路径拒绝捕获"
+    if not any(src == r or r in src.parents for r in resolved_roots):
+        return "越出允许根（工作区/topic）拒绝捕获"
+    if not src.is_file():
+        return "不是文件或不存在"
+    if target_root.resolve() in src.parents:
+        return "已在 captures 内，不重复复制"
+    return None
+
+
+def _capture_stat_and_scan(src: Path):
+    """stat 大小与源文件密钥扫描；返回 ``(size, 拒绝原因)``。"""
+    try:
+        size = src.stat().st_size
+    except OSError as exc:  # noqa: BLE001
+        return None, f"stat 失败：{type(exc).__name__}"
+    if size > MAX_CAPTURE_BYTES:
+        return None, f"超过单文件上限 {MAX_CAPTURE_BYTES} 字节"
+    if _contains_secret(src):
+        return None, "内容含密钥形状拒绝捕获"
+    return size, None
+
+
+def _copy_capture(src: Path, size: int, target_root: Path):
+    """复制单个已过校验的文件；返回 ``(captured 条目, 拒绝原因)``。
+
+    成功时原因为 None。复制后复扫命中密钥则删副本并返回拒绝原因；
+    复制阶段 OSError 同样转成原因字符串，由调用方记 skipped。
+    """
+    target_root.mkdir(parents=True, exist_ok=True)
+    try:
+        target_root.chmod(0o700)
+    except OSError:  # noqa: swallow（Windows ACL 不认 POSIX 位，副本 0600 仍在下面设）
+        pass
+    dest = target_root / src.name
+    n = 2
+    while dest.exists():
+        dest = target_root / f"{src.stem}-{n}{src.suffix}"
+        n += 1
+    try:
+        shutil.copy2(src, dest)
+        dest.chmod(0o600)
+        # 源在扫描与复制之间被换内容（TOCTOU）：以副本为准复扫，
+        # 命中就删副本拒绝，绝不留一份含密钥的捕获。
+        if _contains_secret(dest):
+            dest.unlink(missing_ok=True)
+            return None, "内容含密钥形状拒绝捕获"
+        return {"name": dest.name, "path": str(dest),
+                "source": str(src), "bytes": size,
+                "sha256": _hash(dest)}, None
+    except OSError as exc:  # noqa: BLE001
+        return None, f"复制失败：{type(exc).__name__}: {exc}"
+
+
 def capture_files(root: Path | str, topic: str, key: str,
                   files: list[str], *, cwd: str | Path = "",
                   stamp: str = "",
@@ -184,114 +280,36 @@ def capture_files(root: Path | str, topic: str, key: str,
     safe_topic = _safe_topic(topic)
     target_root = (root / safe_topic / CAPTURE_DIR / _safe_key(key)
                    / (stamp or _stamp()))
-    if allowed_roots is not None:
-        roots = [Path(os.path.expanduser(str(r))) for r in allowed_roots]
-    else:
-        roots = [root / safe_topic]
-        if cwd:
-            roots.append(Path(os.path.expanduser(str(cwd))))
-    resolved_roots: list[Path] = []
-    for r in roots:
-        try:
-            resolved_roots.append(r.resolve())
-        except OSError:  # noqa: swallow（允许根解析不了就不放行它名下的文件）
-            continue
+    roots = _capture_allowed_roots(root, safe_topic, cwd, allowed_roots)
+    resolved_roots = _resolve_allowed_roots(roots)
     captured: list[dict] = []
     skipped: list[dict] = []
     for raw in (files or [])[:MAX_CAPTURE_FILES]:
-        src = Path(os.path.expanduser(str(raw)))
-        if not src.is_absolute() and cwd:
-            src = Path(cwd) / src
-        try:
-            src = src.resolve()
-        except OSError:  # noqa: swallow（路径解析失败按"不存在"处理，原因写进 skipped）
-            skipped.append({"source": str(raw), "why": "路径不可解析"})
+        src, why = _resolve_capture_source(raw, cwd)
+        if why is not None:
+            skipped.append({"source": str(raw), "why": why})
             continue
-        if _sensitive_path(src):
-            skipped.append({"source": str(raw), "why": "敏感路径拒绝捕获"})
+        why = _capture_precheck(src, target_root, resolved_roots)
+        if why is not None:
+            skipped.append({"source": str(raw), "why": why})
             continue
-        if not any(src == r or r in src.parents for r in resolved_roots):
-            skipped.append({"source": str(raw),
-                            "why": "越出允许根（工作区/topic）拒绝捕获"})
+        size, why = _capture_stat_and_scan(src)
+        if why is not None:
+            skipped.append({"source": str(raw), "why": why})
             continue
-        if not src.is_file():
-            skipped.append({"source": str(raw), "why": "不是文件或不存在"})
-            continue
-        if target_root.resolve() in src.parents:
-            skipped.append({"source": str(raw), "why": "已在 captures 内，不重复复制"})
-            continue
-        try:
-            size = src.stat().st_size
-        except OSError as exc:  # noqa: BLE001
-            skipped.append({"source": str(raw),
-                            "why": f"stat 失败：{type(exc).__name__}"})
-            continue
-        if size > MAX_CAPTURE_BYTES:
-            skipped.append({"source": str(raw),
-                            "why": f"超过单文件上限 {MAX_CAPTURE_BYTES} 字节"})
-            continue
-        if _contains_secret(src):
-            skipped.append({"source": str(raw),
-                            "why": "内容含密钥形状拒绝捕获"})
-            continue
-        target_root.mkdir(parents=True, exist_ok=True)
-        try:
-            target_root.chmod(0o700)
-        except OSError:  # noqa: swallow（Windows ACL 不认 POSIX 位，副本 0600 仍在下面设）
-            pass
-        dest = target_root / src.name
-        n = 2
-        while dest.exists():
-            dest = target_root / f"{src.stem}-{n}{src.suffix}"
-            n += 1
-        try:
-            shutil.copy2(src, dest)
-            dest.chmod(0o600)
-            # 源在扫描与复制之间被换内容（TOCTOU）：以副本为准复扫，
-            # 命中就删副本拒绝，绝不留一份含密钥的捕获。
-            if _contains_secret(dest):
-                dest.unlink(missing_ok=True)
-                skipped.append({"source": str(raw),
-                                "why": "内容含密钥形状拒绝捕获"})
-                continue
-            captured.append({"name": dest.name, "path": str(dest),
-                             "source": str(src), "bytes": size,
-                             "sha256": _hash(dest)})
-        except OSError as exc:  # noqa: BLE001
-            skipped.append({"source": str(raw),
-                            "why": f"复制失败：{type(exc).__name__}: {exc}"})
+        entry, why = _copy_capture(src, size, target_root)
+        if entry is not None:
+            captured.append(entry)
+        else:
+            skipped.append({"source": str(raw), "why": why})
     for raw in (files or [])[MAX_CAPTURE_FILES:]:
         skipped.append({"source": str(raw),
                         "why": f"超过单轮 {MAX_CAPTURE_FILES} 个文件上限"})
     return captured, skipped
 
 
-def record(root: Path | str, topic: str, key: str, *,
-           role: str, driver: str, prompt: str, output: str,
-           rc: int = 0, model: str = "", session_id: str = "",
-           input_tokens: int = 0, output_tokens: int = 0,
-           elapsed: float = 0.0, error: str = "", note: str = "",
-           files: list[str] | None = None, cwd: str | Path = "",
-           conversation: list[dict] | None = None,
-           meta: dict | None = None,
-           allowed_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
-           ) -> dict:
-    """追加一轮转录。返回落盘的条目（含捕获结果）。**永不抛**。
-
-    转录是旁路：写不进去只意味着"控制台少一段对话"，绝不能反过来
-    让一次已经跑完的会话变成失败。
-    """
-    prompt_text, prompt_cut = _clip(redact(prompt))
-    output_text, output_cut = _clip(redact(output))
-    captured: list[dict] = []
-    skipped: list[dict] = []
-    if files:
-        try:
-            captured, skipped = capture_files(
-                root, topic, key, files, cwd=cwd,
-                allowed_roots=allowed_roots)
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（捕获失败降级为"没有文件副本"，转录行照样写）
-            skipped = [{"source": "<all>", "why": f"{type(exc).__name__}: {exc}"}]
+def _normalize_conversation(conversation: list[dict] | None) -> list[dict]:
+    """把外部 agent 交回的对话压成转录行（非 dict 项跳过，文本截断）。"""
     conv: list[dict] = []
     for item in (conversation or [])[:500]:
         if not isinstance(item, dict):
@@ -303,26 +321,15 @@ def record(root: Path | str, topic: str, key: str, *,
         if cut:
             row["truncated"] = True
         conv.append(row)
-    entry = {
-        "at": _now(), "kind": "session",
-        "role": redact(str(role or "")),
-        "driver": redact(str(driver or "cli")),
-        "model": redact(str(model or "")),
-        "session_id": redact(str(session_id or "")), "rc": int(rc),
-        "elapsed": float(elapsed or 0.0),
-        "input_tokens": max(0, int(input_tokens or 0)),
-        "output_tokens": max(0, int(output_tokens or 0)),
-        "prompt": prompt_text, "output": output_text,
-        "prompt_truncated": prompt_cut, "output_truncated": output_cut,
-        "error": redact(str(error or "")), "note": redact(str(note or "")),
-        "meta": _clean_meta(dict(meta or {})), "files": captured,
-    }
-    if conv:
-        entry["conversation"] = conv
-    if skipped:
-        entry["skipped_files"] = skipped
-    entry = SERDE.stamp_record(TRANSCRIPT_RECORD, entry)
-    path = transcript_path(root, topic, key)
+    return conv
+
+
+def _append_transcript(path: Path, entry: dict) -> str | None:
+    """加锁追加一行 JSON；写不进时返回错误描述，成功返回 None。
+
+    转录是旁路：目录/锁/权限的 OSError 都不向上抛，由调用方写进
+    ``_write_error``，不能反过来让已跑完的会话判失败。
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -351,7 +358,60 @@ def record(root: Path | str, topic: str, key: str, *,
             finally:
                 FILELOCK.unlock(fh)
     except OSError as exc:  # noqa: BLE001  # noqa: swallow（转录写不进=控制台少一段记录，不能把会话判失败）
-        entry["_write_error"] = f"{type(exc).__name__}: {exc}"
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def record(root: Path | str, topic: str, key: str, *,
+           role: str, driver: str, prompt: str, output: str,
+           rc: int = 0, model: str = "", session_id: str = "",
+           input_tokens: int = 0, output_tokens: int = 0,
+           elapsed: float = 0.0, error: str = "", note: str = "",
+           files: list[str] | None = None, cwd: str | Path = "",
+           conversation: list[dict] | None = None,
+           meta: dict | None = None,
+           allowed_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+           ) -> dict:
+    """追加一轮转录。返回落盘的条目（含捕获结果）。**永不抛**。
+
+    转录是旁路：写不进去只意味着"控制台少一段对话"，绝不能反过来
+    让一次已经跑完的会话变成失败。
+    """
+    prompt_text, prompt_cut = _clip(redact(prompt))
+    output_text, output_cut = _clip(redact(output))
+    captured: list[dict] = []
+    skipped: list[dict] = []
+    if files:
+        try:
+            captured, skipped = capture_files(
+                root, topic, key, files, cwd=cwd,
+                allowed_roots=allowed_roots)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（捕获失败降级为"没有文件副本"，转录行照样写）
+            skipped = [{"source": "<all>", "why": f"{type(exc).__name__}: {exc}"}]
+    conv = _normalize_conversation(conversation)
+    entry = {
+        "at": _now(), "kind": "session",
+        "role": redact(str(role or "")),
+        "driver": redact(str(driver or "cli")),
+        "model": redact(str(model or "")),
+        "session_id": redact(str(session_id or "")), "rc": int(rc),
+        "elapsed": float(elapsed or 0.0),
+        "input_tokens": max(0, int(input_tokens or 0)),
+        "output_tokens": max(0, int(output_tokens or 0)),
+        "prompt": prompt_text, "output": output_text,
+        "prompt_truncated": prompt_cut, "output_truncated": output_cut,
+        "error": redact(str(error or "")), "note": redact(str(note or "")),
+        "meta": _clean_meta(dict(meta or {})), "files": captured,
+    }
+    if conv:
+        entry["conversation"] = conv
+    if skipped:
+        entry["skipped_files"] = skipped
+    entry = SERDE.stamp_record(TRANSCRIPT_RECORD, entry)
+    path = transcript_path(root, topic, key)
+    write_error = _append_transcript(path, entry)
+    if write_error is not None:
+        entry["_write_error"] = write_error
     return entry
 
 
@@ -390,6 +450,44 @@ def count(root: Path | str, topic: str, key: str) -> int:
     return len(_rows(transcript_path(root, topic, key)))
 
 
+def _conversation_messages(conv: list, who: str, at: str) -> list[dict]:
+    """外部 agent 交回完整对话时，逐项展开成控制台消息行。"""
+    rows: list[dict] = []
+    for item in conv:
+        if not isinstance(item, dict):
+            continue
+        rows.append({
+            "role": str(item.get("role") or "assistant"),
+            "tool": who if str(item.get("role")) == "assistant" else "",
+            "content": str(item.get("content") or ""),
+            "ts": str(item.get("ts") or at),
+        })
+    return rows
+
+
+def _entry_messages(entry: dict, at: str, role: str, who: str) -> list[dict]:
+    """单轮转录展开：有完整对话以对话为准，否则用 prompt/output/error 拼。"""
+    conv = entry.get("conversation")
+    if isinstance(conv, list) and conv:
+        # 外部 agent 交回了完整对话：以它为准（里面通常已含最终回答），
+        # 不再用轮级 prompt/output 拼一份近似记录。
+        return _conversation_messages(conv, who, at)
+    rows: list[dict] = []
+    prompt = str(entry.get("prompt") or "")
+    output = str(entry.get("output") or "")
+    if prompt:
+        rows.append({"role": "user", "tool": "",
+                     "content": f"[{role}] {prompt}", "ts": at})
+    tail = output
+    err = str(entry.get("error") or "")
+    if err and err not in output:
+        tail = (tail + "\n\n" if tail else "") + f"ERROR: {err}"
+    if tail:
+        rows.append({"role": "assistant", "tool": who,
+                     "content": tail, "ts": at})
+    return rows
+
+
 def messages(root: Path | str, topic: str, key: str, *,
              session_id: str | None = None) -> list[dict]:
     """把转录展开成控制台认识的 `{role, tool, content, ts}` 消息行。
@@ -406,32 +504,7 @@ def messages(root: Path | str, topic: str, key: str, *,
         at = str(entry.get("at") or "")
         role = str(entry.get("role") or "")
         who = str(entry.get("driver") or "cli")
-        conv = entry.get("conversation")
-        if isinstance(conv, list) and conv:
-            # 外部 agent 交回了完整对话：以它为准（里面通常已含最终回答），
-            # 不再用轮级 prompt/output 拼一份近似记录。
-            for item in conv:
-                if not isinstance(item, dict):
-                    continue
-                rows.append({
-                    "role": str(item.get("role") or "assistant"),
-                    "tool": who if str(item.get("role")) == "assistant" else "",
-                    "content": str(item.get("content") or ""),
-                    "ts": str(item.get("ts") or at),
-                })
-            continue
-        prompt = str(entry.get("prompt") or "")
-        output = str(entry.get("output") or "")
-        if prompt:
-            rows.append({"role": "user", "tool": "",
-                         "content": f"[{role}] {prompt}", "ts": at})
-        tail = output
-        err = str(entry.get("error") or "")
-        if err and err not in output:
-            tail = (tail + "\n\n" if tail else "") + f"ERROR: {err}"
-        if tail:
-            rows.append({"role": "assistant", "tool": who,
-                         "content": tail, "ts": at})
+        rows.extend(_entry_messages(entry, at, role, who))
     return rows
 
 

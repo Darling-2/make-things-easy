@@ -96,6 +96,41 @@ def _workspace_diff(workspace: Path, merged: list[str],
         return ""
 
 
+def _delivery_contract_section(delivery: dict) -> str:
+    """把交付契约（需求逐条 + 验收命令/评分/模拟用户/外部联系）渲染成材料段。"""
+    reqs = delivery.get("requirements") or []
+    lines = ["# 交付契约（终审必须逐条核对，不能只看文件存在）"]
+    proj = delivery.get("project") or {}
+    if proj:
+        lines.append(f"- 项目：{proj.get('name')} @ {proj.get('root')}")
+    if delivery.get("open_ended"):
+        lines.append("- 开放性目标：需要判断是否真的达成现实结果，而不是只写了文件")
+    if delivery.get("requires_sources"):
+        lines.append("- 发现切片：需要项目身份卡 + 多来源外部基线 + 汇总")
+    for r in reqs:
+        lines.append(f"- [{r.get('priority')}/{r.get('req_class')}] "
+                     f"{r.get('id')}: {r.get('text')}")
+        if r.get("cmd"):
+            lines.append(f"  验收命令：`{r.get('cmd')}`"
+                         f"（expect_rc={r.get('expect_rc', 0)}"
+                         + (f"，输出须匹配 /{r.get('expect_pattern')}/"
+                            if r.get("expect_pattern") else "") + "）")
+        if r.get("req_class") == "model":
+            lines.append(f"  评分维度：{r.get('rubric') or []}"
+                         f"（阈值 {r.get('threshold')}）")
+        if r.get("req_class") == "simulated_user":
+            lines.append(f"  模拟用户：{r.get('persona')}")
+            for s in r.get("steps") or []:
+                lines.append(f"  走查步骤：{s}")
+            for a in r.get("assertions") or []:
+                lines.append(f"  断言：{a}")
+        if r.get("req_class") == "external_contact":
+            lines.append(f"  外部联系：必须已获用户批准，至少 "
+                         f"{r.get('min_evidence')} 条可核记录")
+    lines.append("任何一条没有证据、或报告只是在说'应该可以'，都判 reject。")
+    return "\n".join(lines)
+
+
 def build_material(*, topic: str, goal: str, workspace: Path,
                    report: str = "", results: list | None = None,
                    merged: list[str] | None = None,
@@ -140,37 +175,7 @@ def build_material(*, topic: str, goal: str, workspace: Path,
                      summarize_parts([r.to_dict() if hasattr(r, "to_dict") else r
                                       for r in results]))
     if delivery:
-        reqs = delivery.get("requirements") or []
-        lines = ["# 交付契约（终审必须逐条核对，不能只看文件存在）"]
-        proj = delivery.get("project") or {}
-        if proj:
-            lines.append(f"- 项目：{proj.get('name')} @ {proj.get('root')}")
-        if delivery.get("open_ended"):
-            lines.append("- 开放性目标：需要判断是否真的达成现实结果，而不是只写了文件")
-        if delivery.get("requires_sources"):
-            lines.append("- 发现切片：需要项目身份卡 + 多来源外部基线 + 汇总")
-        for r in reqs:
-            lines.append(f"- [{r.get('priority')}/{r.get('req_class')}] "
-                         f"{r.get('id')}: {r.get('text')}")
-            if r.get("cmd"):
-                lines.append(f"  验收命令：`{r.get('cmd')}`"
-                             f"（expect_rc={r.get('expect_rc', 0)}"
-                             + (f"，输出须匹配 /{r.get('expect_pattern')}/"
-                                if r.get("expect_pattern") else "") + "）")
-            if r.get("req_class") == "model":
-                lines.append(f"  评分维度：{r.get('rubric') or []}"
-                             f"（阈值 {r.get('threshold')}）")
-            if r.get("req_class") == "simulated_user":
-                lines.append(f"  模拟用户：{r.get('persona')}")
-                for s in r.get("steps") or []:
-                    lines.append(f"  走查步骤：{s}")
-                for a in r.get("assertions") or []:
-                    lines.append(f"  断言：{a}")
-            if r.get("req_class") == "external_contact":
-                lines.append(f"  外部联系：必须已获用户批准，至少 "
-                             f"{r.get('min_evidence')} 条可核记录")
-        lines.append("任何一条没有证据、或报告只是在说'应该可以'，都判 reject。")
-        parts.append("\n".join(lines))
+        parts.append(_delivery_contract_section(delivery))
     if report:
         parts.append(f"# 汇总报告\n{report[:8000]}")
     if human_note:

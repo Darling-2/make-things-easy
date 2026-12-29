@@ -786,7 +786,8 @@ def drift(name: str, against: str = "") -> int:
     return 0
 
 
-def main() -> int:
+def _build_parser():
+    import argparse
     ap = argparse.ArgumentParser(prog="topic")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -818,53 +819,79 @@ def main() -> int:
     st = sub.add_parser("set-state")
     st.add_argument("name"); st.add_argument("task"); st.add_argument("state")
     st.add_argument("--evidence", default="")
+    return ap
 
+
+def _cmd_goal(a) -> int:
+    if a.text is None:
+        meta = _read_json(topic_dir(a.name) / "meta.json", {})
+        cur = str(meta.get("goal") or "")
+        print(f"{a.name} 的目标：{cur or '（未设置）'}")
+        return 0 if cur else 1
+    rc, msg = set_goal(a.name, a.text); print(msg); return rc
+
+
+def _cmd_list(a) -> int:
+    rows = list_topics()
+    if not rows:
+        print("还没有任何 topic（先 topic new _idle）"); return 0
+    print(f"  {'名字':<22}{'状态':<24}{'任务':<6}{'完成':<6}{'进行中':<6}创建")
+    for r0 in rows:
+        print(f"  {r0['name']:<22}{str(r0.get('state') or '?'):<24}"
+              f"{r0['tasks']:<6}{r0['succeeded']:<6}{r0['pending']:<6}{r0['created_at']}")
+    return 0
+
+
+def _cmd_status(a) -> int:
+    rc, d = status(a.name)
+    if rc:
+        print(f"没有 topic {a.name}"); return rc
+    if d.get("engine") == "quad":
+        print(f"topic {d['name']}  {d['state']}（Quad 引擎）")
+        print(f"  目录 {d['dir']}")
+        print(f"  Unit 活跃 {d['units_active']}/{d['units_total']}"
+              f"（完成 {d['completed']} / 进行中 {d['pending']} / 失败 {d['failed']}）"
+              f"  事件 {d['events']}")
+        root_id = str(d.get("root_id") or "")
+        print(f"  根 Unit {root_id[:12] or '—'}  相位 {d.get('root_phase') or '—'}"
+              f"  结局 {d.get('terminal_outcome') or '—'}")
+        if d.get("paused_by"):
+            print(f"  暂停来源 {d['paused_by']}")
+        if d.get("root_failure_reason"):
+            print(f"  失败原因 {str(d['root_failure_reason'])[:200]}")
+        if d["by_state"]:
+            print("  相位 " + " · ".join(
+                f"{k}={v}" for k, v in sorted(d["by_state"].items())))
+        return 0
+    print(f"topic {d['name']}  {'已暂停' if d['paused'] else '运行中'}")
+    print(f"  目录 {d['dir']}")
+    print(f"  任务 {d['tasks']}  事件 {d['events']}")
+    if d["by_state"]:
+        print("  状态 " + " · ".join(f"{k}={v}" for k, v in sorted(d["by_state"].items())))
+    return 0
+
+
+def _cmd_rebuild(a) -> int:
+    reb = rebuild(a.name)
+    print(f"由事件重建：{len(reb['tasks'])} 个任务")
+    if a.compare:
+        ok, why = compare(a.name)
+        print(("✓ " if ok else "✗ ") + why)
+        return 0 if ok else 1
+    return 0
+
+
+def main() -> int:
+    ap = _build_parser()
     a = ap.parse_args()
     if a.cmd == "new":
         rc, msg = new(a.name, a.role, a.goal); print(msg); return rc
     if a.cmd == "goal":
-        if a.text is None:
-            meta = _read_json(topic_dir(a.name) / "meta.json", {})
-            cur = str(meta.get("goal") or "")
-            print(f"{a.name} 的目标：{cur or '（未设置）'}")
-            return 0 if cur else 1
-        rc, msg = set_goal(a.name, a.text); print(msg); return rc
+        return _cmd_goal(a)
     if a.cmd == "list":
-        rows = list_topics()
-        if not rows:
-            print("还没有任何 topic（先 topic new _idle）"); return 0
-        print(f"  {'名字':<22}{'状态':<24}{'任务':<6}{'完成':<6}{'进行中':<6}创建")
-        for r0 in rows:
-            print(f"  {r0['name']:<22}{str(r0.get('state') or '?'):<24}"
-                  f"{r0['tasks']:<6}{r0['succeeded']:<6}{r0['pending']:<6}{r0['created_at']}")
-        return 0
+        return _cmd_list(a)
     if a.cmd == "status":
-        rc, d = status(a.name)
-        if rc:
-            print(f"没有 topic {a.name}"); return rc
-        if d.get("engine") == "quad":
-            print(f"topic {d['name']}  {d['state']}（Quad 引擎）")
-            print(f"  目录 {d['dir']}")
-            print(f"  Unit 活跃 {d['units_active']}/{d['units_total']}"
-                  f"（完成 {d['completed']} / 进行中 {d['pending']} / 失败 {d['failed']}）"
-                  f"  事件 {d['events']}")
-            root_id = str(d.get("root_id") or "")
-            print(f"  根 Unit {root_id[:12] or '—'}  相位 {d.get('root_phase') or '—'}"
-                  f"  结局 {d.get('terminal_outcome') or '—'}")
-            if d.get("paused_by"):
-                print(f"  暂停来源 {d['paused_by']}")
-            if d.get("root_failure_reason"):
-                print(f"  失败原因 {str(d['root_failure_reason'])[:200]}")
-            if d["by_state"]:
-                print("  相位 " + " · ".join(
-                    f"{k}={v}" for k, v in sorted(d["by_state"].items())))
-            return 0
-        print(f"topic {d['name']}  {'已暂停' if d['paused'] else '运行中'}")
-        print(f"  目录 {d['dir']}")
-        print(f"  任务 {d['tasks']}  事件 {d['events']}")
-        if d["by_state"]:
-            print("  状态 " + " · ".join(f"{k}={v}" for k, v in sorted(d["by_state"].items())))
-        return 0
+        return _cmd_status(a)
     if a.cmd == "drift":
         return drift(a.name, a.against)
     if a.cmd == "idle-opt":
@@ -881,13 +908,7 @@ def main() -> int:
         rc, msg = enqueue(a.name, a.role, a.goal, a.verify, a.depends, a.priority)
         print(msg); return rc
     if a.cmd == "rebuild":
-        reb = rebuild(a.name)
-        print(f"由事件重建：{len(reb['tasks'])} 个任务")
-        if a.compare:
-            ok, why = compare(a.name)
-            print(("✓ " if ok else "✗ ") + why)
-            return 0 if ok else 1
-        return 0
+        return _cmd_rebuild(a)
     if a.cmd == "set-state":
         rc, msg = set_state(a.name, a.task, a.state, a.evidence); print(msg); return rc
     return 1

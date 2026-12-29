@@ -509,8 +509,12 @@ class OpenAIAgentsDriver:
             kwargs["output_guardrails"] = outputs
         return sdk.Agent(**kwargs)
 
-    def run(self, req: RunRequest) -> RunResult:
-        t0 = time.monotonic()
+    def _preflight(self, t0: float):
+        """双开/密钥/SDK 安装与形状预检。
+
+        返回 (failure, sdk, compat_meta)：failure 非 None 时调用方直接返回；
+        通过时 sdk 为导入的 agents 模块、compat_meta 为版本面元数据。
+        """
         # 双开拦截在最前面：配置错误先于密钥/SDK 检查报出，
         # 且不执行本轮、不往任何一边写历史。
         if self.session_opts and getattr(
@@ -525,13 +529,13 @@ class OpenAIAgentsDriver:
                        "session_replay；留包装层就删掉 opts.session。"
                        "本轮未执行"),
                 meta={"driver": "openai_agents",
-                      "session_double_open": True})
+                      "session_double_open": True}), None, None
         if self.api_key_env and not os.environ.get(self.api_key_env):
             return RunResult(
                 rc=1, elapsed=time.monotonic() - t0,
                 error=(f"环境变量 {self.api_key_env} 未设置："
                        "Agents SDK driver 需要它提供 API 密钥"),
-                meta={"driver": "openai_agents", "api_key_missing": True})
+                meta={"driver": "openai_agents", "api_key_missing": True}), None, None
         try:
             import agents as sdk
         except ImportError:
@@ -542,7 +546,7 @@ class OpenAIAgentsDriver:
                 meta={"driver": "openai_agents", "sdk_missing": True,
                       "sdk_version": None,
                       "sdk_version_source": "unknown",
-                      "sdk_surfaces": {}})
+                      "sdk_surfaces": {}}), None, None
         self._compat = sdk_compatibility(sdk)
         compat_meta = {"sdk_version": self._compat["version"],
                        "sdk_version_source":
@@ -557,9 +561,46 @@ class OpenAIAgentsDriver:
                        f"缺面 {self._compat['missing']}；"
                        f"升级/重装：{INSTALL_HINT}）"),
                 meta={"driver": "openai_agents",
-                      "sdk_incompatible": True, **compat_meta})
-        self._handoff_events = []
-        guardrail_state: list = []
+                      "sdk_incompatible": True, **compat_meta}), None, compat_meta
+        return None, sdk, compat_meta
+
+    def _config_error_result(self, exc: Exception, t0: float,
+                             compat_meta: dict) -> RunResult:
+        return RunResult(
+            rc=1, elapsed=time.monotonic() - t0,
+            error=f"Agents SDK driver 配置非法：{exc}",
+            meta={"driver": "openai_agents", "config_error": True,
+                  **compat_meta})
+
+    def _integrity_error_result(self, exc: Exception, t0: float,
+                                compat_meta: dict) -> RunResult:
+        return RunResult(
+            rc=1, elapsed=time.monotonic() - t0,
+            error=f"会话历史完整性校验失败，拒绝续跑：{exc}",
+            meta={"driver": "openai_agents",
+                  "session_items": "integrity_error",
+                  **compat_meta})
+
+    def _generic_error_result(self, exc: Exception, t0: float,
+                              compat_meta: dict,
+                              guardrail_state: list) -> RunResult:
+        meta = {"driver": "openai_agents", **compat_meta,
+                "guardrails": guardrail_state[0]
+                if guardrail_state else "",
+                "handoff_events": list(self._handoff_events)}
+        if "GuardrailTripwire" in type(exc).__name__:
+            meta["guardrail_tripwire"] = type(exc).__name__
+            return RunResult(
+                rc=1, elapsed=time.monotonic() - t0,
+                error=f"guardrail tripwire 熔断：{type(exc).__name__}",
+                meta=meta)
+        return RunResult(
+            rc=1, elapsed=time.monotonic() - t0,
+            error=f"Agents SDK 运行失败：{type(exc).__name__}: {exc}",
+            meta=meta)
+
+    def _execute_run(self, sdk, req: RunRequest, t0: float,
+                      compat_meta: dict, guardrail_state: list) -> RunResult:
         session_adapter = None
         session_items = None
         try:
@@ -571,42 +612,32 @@ class OpenAIAgentsDriver:
                 run_kwargs["session"] = session_adapter
             result = sdk.Runner.run_sync(agent, req.prompt, **run_kwargs)
         except _ConfigError as exc:
-            return RunResult(
-                rc=1, elapsed=time.monotonic() - t0,
-                error=f"Agents SDK driver 配置非法：{exc}",
-                meta={"driver": "openai_agents", "config_error": True,
-                      **compat_meta})
+            return self._config_error_result(exc, t0, compat_meta)
         except SessionIntegrityError as exc:
-            return RunResult(
-                rc=1, elapsed=time.monotonic() - t0,
-                error=f"会话历史完整性校验失败，拒绝续跑：{exc}",
-                meta={"driver": "openai_agents",
-                      "session_items": "integrity_error",
-                      **compat_meta})
+            return self._integrity_error_result(exc, t0, compat_meta)
         except Exception as exc:  # noqa: BLE001  # SDK 异常映射为明确失败，不冒泡砸流程
-            meta = {"driver": "openai_agents", **compat_meta,
-                    "guardrails": guardrail_state[0]
-                    if guardrail_state else "",
-                    "handoff_events": list(self._handoff_events)}
-            if "GuardrailTripwire" in type(exc).__name__:
-                meta["guardrail_tripwire"] = type(exc).__name__
-                return RunResult(
-                    rc=1, elapsed=time.monotonic() - t0,
-                    error=f"guardrail tripwire 熔断：{type(exc).__name__}",
-                    meta=meta)
-            return RunResult(
-                rc=1, elapsed=time.monotonic() - t0,
-                error=f"Agents SDK 运行失败：{type(exc).__name__}: {exc}",
-                meta=meta)
+            return self._generic_error_result(
+                exc, t0, compat_meta, guardrail_state)
         finally:
             if session_items is not None:
                 session_items.close()
+        return self._success_result(
+            result, req, t0, compat_meta, guardrail_state, session_adapter)
+
+    @staticmethod
+    def _coerce_final_output(result) -> str:
         out = getattr(result, "final_output", "")
         if not isinstance(out, str):
             try:
                 out = json.dumps(out, ensure_ascii=False)
             except (TypeError, ValueError):  # noqa: swallow（非 JSON 输出转 str 留痕）
                 out = str(out)
+        return out
+
+    def _success_result(self, result, req: RunRequest, t0: float,
+                        compat_meta: dict, guardrail_state: list,
+                        session_adapter) -> RunResult:
+        out = self._coerce_final_output(result)
         tin, tout, usage_known = self._usage(result)
         last = getattr(result, "last_agent", None)
         meta = {"driver": "openai_agents", **compat_meta,
@@ -633,6 +664,16 @@ class OpenAIAgentsDriver:
                          elapsed=time.monotonic() - t0, meta=meta,
                          session_id=session_adapter.session_id
                          if session_adapter is not None else "")
+
+    def run(self, req: RunRequest) -> RunResult:
+        t0 = time.monotonic()
+        failure, sdk, compat_meta = self._preflight(t0)
+        if failure is not None:
+            return failure
+        self._handoff_events = []
+        guardrail_state: list = []
+        return self._execute_run(
+            sdk, req, t0, compat_meta, guardrail_state)
 
     @staticmethod
     def _guardrail_results(result) -> list[dict]:

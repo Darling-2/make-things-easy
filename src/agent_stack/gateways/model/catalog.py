@@ -80,6 +80,45 @@ def _live_state(e: dict) -> tuple[str, bool]:
     return str(e.get("state") or ("ok" if e.get("alive", True) else "busy")), False
 
 
+def _row_for_entry(e: dict, *, fams: set, provs: set, include_dead: bool,
+                   used: dict, hot_cap: int, recent, daily) -> dict | None:
+    """单条排序表条目 → 展示行；被家族/厂商/死亡过滤时返回 None。"""
+    if fams and str(e.get("family") or "") in fams:
+        return None
+    if provs and str(e.get("provider") or "gateway") in provs:
+        return None
+    st, fresh = _live_state(e)
+    dead = st in policy.DEAD_STATES
+    if dead and not include_dead:
+        return None
+    u = used.get(str(e["model"])) or {}
+    calls = int(u.get("calls") or 0)
+    return {
+        "model": str(e["model"]),
+        "provider": str(e.get("provider") or "gateway"),
+        "family": str(e.get("family") or ""),
+        "tier": str(e.get("tier") or ""),
+        "score": float(e.get("score") or 0),
+        "key": e.get("key") or policy.key_of(str(e["model"]),
+                                             e.get("provider") or "gateway"),
+        "state": st,
+        "health_fresh": fresh,
+        "dead": dead,
+        "busy": st == probe_mod.BUSY,
+        "calls": calls,
+        "ok_rate": float(u.get("ok_rate") or 0),
+        "avg_ms": int(u.get("avg_ms") or 0),
+        "last_used": int(u.get("last_at") or 0),
+        "hot": bool(hot_cap and calls >= hot_cap),
+        "free": e.get("free") is not False,   # 厂商挂牌价是否为 0（不是账单）
+        "rpm": e.get("rpm"),
+        "rpd": e.get("rpd"),
+        "over_quota": policy.over_quota(e, recent, daily),
+        "held_by": "",           # 由 status() 补；rows() 不管占用
+        "_raw": e,
+    }
+
+
 def rows(*, tier: str = "", best: bool = False, kind: str = "chat",
          exclude_families=None, exclude_providers=None,
          include_dead: bool = False, window_s: float | None = None,
@@ -106,43 +145,47 @@ def rows(*, tier: str = "", best: bool = False, kind: str = "chat",
 
     out: list[dict] = []
     for e in raw:
-        if fams and str(e.get("family") or "") in fams:
-            continue
-        if provs and str(e.get("provider") or "gateway") in provs:
-            continue
-        st, fresh = _live_state(e)
-        dead = st in policy.DEAD_STATES
-        if dead and not include_dead:
-            continue
-        u = used.get(str(e["model"])) or {}
-        calls = int(u.get("calls") or 0)
-        out.append({
-            "model": str(e["model"]),
-            "provider": str(e.get("provider") or "gateway"),
-            "family": str(e.get("family") or ""),
-            "tier": str(e.get("tier") or ""),
-            "score": float(e.get("score") or 0),
-            "key": e.get("key") or policy.key_of(str(e["model"]),
-                                                 e.get("provider") or "gateway"),
-            "state": st,
-            "health_fresh": fresh,
-            "dead": dead,
-            "busy": st == probe_mod.BUSY,
-            "calls": calls,
-            "ok_rate": float(u.get("ok_rate") or 0),
-            "avg_ms": int(u.get("avg_ms") or 0),
-            "last_used": int(u.get("last_at") or 0),
-            "hot": bool(hot_cap and calls >= hot_cap),
-            "free": e.get("free") is not False,   # 厂商挂牌价是否为 0（不是账单）
-            "rpm": e.get("rpm"),
-            "rpd": e.get("rpd"),
-            "over_quota": policy.over_quota(e, _recent, _daily),
-            "held_by": "",           # 由 status() 补；rows() 不管占用
-            "_raw": e,
-        })
+        row = _row_for_entry(
+            e, fams=fams, provs=provs, include_dead=include_dead,
+            used=used, hot_cap=hot_cap, recent=_recent, daily=_daily)
+        if row is not None:
+            out.append(row)
     if any(r["hot"] for r in out):
         out = [r for r in out if not r["hot"]] + [r for r in out if r["hot"]]
     return out
+
+
+def _filter_candidates(cands: list[dict], min_score, allow_busy) -> list[dict]:
+    """分数下限与“不要忙模型”过滤；全被滤掉时保留原列表（可用性优先）。"""
+    if min_score is not None:
+        keep = [r for r in cands if r["score"] >= float(min_score)]
+        cands = keep or cands
+    if allow_busy is False:
+        keep = [r for r in cands if not r["busy"]]
+        cands = keep or cands          # 全是忙的也比没有强
+    return cands
+
+
+def _hold_pick(agent: str, pick: dict, affinity: str) -> None:
+    if not (pick and agent):
+        return
+    try:
+        policy.take(agent, pick["_raw"], affinity)
+    except Exception:  # noqa: BLE001  # noqa: swallow（占不住也要能返回，调用方看 held_by）
+        pass
+
+
+def _selection_why(pick: dict, *, best: bool, tier: str,
+                   exclude_families) -> str:
+    return (
+        f"{'最高性能' if best else (tier or '不限档')}"
+        f"｜分数 {pick['score']}"
+        + (f"｜{pick['state']}" if pick["state"] else "")
+        + (f"｜近窗口 {pick['calls']} 次" if pick["calls"] else "")
+        + ("｜免费" if pick.get("free") else "｜**付费**")
+        + (f"｜排除 {sorted(set(_as_list(exclude_families)))}"
+           if exclude_families else "")
+    )
 
 
 def select(spec: dict | None = None, **kw) -> dict | None:
@@ -168,31 +211,17 @@ def select(spec: dict | None = None, **kw) -> dict | None:
     if not cands:
         return None
 
-    min_score = s.get("min_score")
-    if min_score is not None:
-        keep = [r for r in cands if r["score"] >= float(min_score)]
-        cands = keep or cands
-    if s.get("allow_busy") is False:
-        keep = [r for r in cands if not r["busy"]]
-        cands = keep or cands          # 全是忙的也比没有强
+    cands = _filter_candidates(cands, s.get("min_score"),
+                               s.get("allow_busy"))
 
     pick = cands[0]
     if hold and agent:
-        try:
-            policy.take(agent, pick["_raw"], str(s.get("affinity") or ""))
-        except Exception:  # noqa: BLE001  # noqa: swallow（占不住也要能返回，调用方看 held_by）
-            pass
+        _hold_pick(agent, pick, str(s.get("affinity") or ""))
     res = {k: v for k, v in pick.items() if k != "_raw"}
     res["held_by"] = agent if (hold and agent) else ""
-    res["why"] = (
-        f"{'最高性能' if best else (tier or '不限档')}"
-        f"｜分数 {pick['score']}"
-        + (f"｜{pick['state']}" if pick["state"] else "")
-        + (f"｜近窗口 {pick['calls']} 次" if pick["calls"] else "")
-        + ("｜免费" if pick.get("free") else "｜**付费**")
-        + (f"｜排除 {sorted(set(_as_list(s.get('exclude_families'))))}"
-           if s.get("exclude_families") else "")
-    )
+    res["why"] = _selection_why(
+        pick, best=best, tier=tier,
+        exclude_families=s.get("exclude_families"))
     return res
 
 

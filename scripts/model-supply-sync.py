@@ -237,6 +237,27 @@ def _rank_maps(rank: dict) -> tuple[dict, dict]:
     return exact, byname
 
 
+def _fail_is_newer(recent_fail: bool, recent_ok: bool,
+                   age, ok_age) -> bool:
+    # 关键：**比较最近一次失败和最近一次成功谁更新**。只看"7 天内有过成功"
+    # 会让一个昨天成功、今天全部 5xx 的模型继续标 ok，然后被排到表头——
+    # 实测 gemini-3.8-pro 就是这样被反复选中又失败的。
+    return bool(recent_fail and (
+        not recent_ok
+        or (age is not None and ok_age is not None
+            and float(age) < float(ok_age))))
+
+
+def _auth_error_note(last_err: str, *, gateway: bool) -> tuple[str, str] | None:
+    """401/403/404 归类；非这类错误返回 None。文案随网关/直连口径不同。"""
+    prefix = "网关最近一次" if gateway else "最近一次"
+    if "401" in last_err or "403" in last_err:
+        return "no_key", f"{prefix} 401/403（密钥/权限）"
+    if "404" in last_err:
+        return "gone", f"{prefix} 404（模型名不存在）"
+    return None
+
+
 def _state_of(row: dict, gw: dict, st: dict) -> tuple[str, str]:
     """返回 (state, note)。state 词表与 model-rank.json 一致。"""
     mid, plat = str(row["model_id"]), str(row["platform"])
@@ -251,30 +272,22 @@ def _state_of(row: dict, gw: dict, st: dict) -> tuple[str, str]:
     _age = st.get("last_age_s")
     _ok_age = st.get("last_ok_age_s")
     stale_busy = _age is not None and float(_age) > 6 * 3600
-    # 关键：**比较最近一次失败和最近一次成功谁更新**。只看"7 天内有过成功"
-    # 会让一个昨天成功、今天全部 5xx 的模型继续标 ok，然后被排到表头——
-    # 实测 gemini-3.8-pro 就是这样被反复选中又失败的。
-    fail_newer = bool(recent_fail and (
-        not recent_ok
-        or (_age is not None and _ok_age is not None
-            and float(_age) < float(_ok_age))))
+    fail_newer = _fail_is_newer(recent_fail, recent_ok, _age, _ok_age)
     if g and avail is not False:
         if fail_newer:
             # 网关列了它但最近一次是失败：按错误类型判
-            if "401" in last_err or "403" in last_err:
-                return "no_key", "网关最近一次 401/403（密钥/权限）"
-            if "404" in last_err:
-                return "gone", "网关最近一次 404（模型名不存在）"
+            auth = _auth_error_note(last_err, gateway=True)
+            if auth is not None:
+                return auth
             if stale_busy:
                 return "unlisted", "最近一次失败已超过 6 小时，按可恢复处理"
             return "busy", "网关最近一次 429/5xx/超时（忙，不是停用）"
         return "ok", "网关目录可用"
     if recent_ok and not fail_newer:
         return "unlisted", "网关规范名没列出，但最近一次调用成功"
-    if "401" in last_err or "403" in last_err:
-        return "no_key", "最近一次 401/403（密钥/权限）"
-    if "404" in last_err:
-        return "gone", "最近一次 404（模型名不存在）"
+    auth = _auth_error_note(last_err, gateway=False)
+    if auth is not None:
+        return auth
     if fail_newer:
         if stale_busy:
             return "unlisted", "最近一次失败已超过 6 小时，按可恢复处理"
@@ -377,6 +390,52 @@ def _supply_stats() -> dict:
     return out
 
 
+def _append_kind_scores(scored: dict, *, r: dict, mid: str, n: str, st: str,
+                       max_rank: int, quality: dict | None, supply: dict) -> None:
+    """单行模型的质量/配额分，并按各 kind 权重追加进 scored。"""
+    intel = r.get("intelligence_rank")
+    iq = (1.0 - (float(intel) - 1.0) / max(1.0, max_rank - 1.0)) if intel else 0.5
+    # FLM 的 intelligence_rank 是跨模型的综合名次，但对"代码/审查"这类
+    # 能力它会把小模型排得过高。用本机 rank 的榜单/人工分做第二信号：
+    # 0.6 * 本机分 + 0.4 * DB 名次分，避免单一榜单决定选型。
+    rq = float((quality or {}).get(n) or iq)
+    q = 0.6 * rq + 0.4 * iq
+    sr = r.get("speed_rank")
+    spd = (1.0 - (float(sr) - 1.0) / 9.0) if sr else 0.5
+    ctx = min(1.0, max(0.0, (math.log10(max(1, int(r.get("context_window") or 8000)
+                                       )) - 3.0) / 3.0))
+    tools = 1.0 if r.get("supports_tools") else 0.0
+    sup = supply.get(n) or {}
+    lim = _limits_of(r)
+    rpd = lim.get("rpd")
+    rpm = lim.get("rpm")
+    quota = 1.0
+    if rpd is not None:
+        quota = min(1.0, math.log10(max(1, int(rpd))) / 3.0)
+    elif rpm is not None:
+        quota = min(1.0, math.log10(max(1, int(rpm))) / 2.0)
+    row = {"model": mid, "provider": str(r["platform"]),
+           "state": st,
+           "q": round(q, 4), "spd": round(spd, 4),
+           "ctx": round(ctx, 4), "tools": tools,
+           "quota": round(quota, 4),
+           "ok": float(sup.get("ok") or 0.5)}
+    for kind, w in _KIND_WEIGHTS.items():
+        ok = float((sup.get("kinds") or {}).get(kind, {}).get("ok")
+                   or sup.get("ok") or 0.5)
+        base = (w.get("q", 0) * q + w.get("spd", 0) * spd
+                + w.get("ctx", 0) * ctx + w.get("tools", 0) * tools
+                + w.get("quota", 0) * quota + w.get("ok", 0) * ok)
+        low = mid.lower()
+        for fam, bonus in _FAMILY_BONUS.get(kind, ()):
+            if fam in low:
+                base += bonus
+                break
+        if st == "busy":
+            base *= 0.90    # 当前忙：仍然可用，但不该压过平静的强模型
+        scored.setdefault(kind, []).append((round(base, 4), row))
+
+
 def _kind_scores(rows: list[dict], supply: dict,
                  states: dict[tuple[str, str], str] | None = None,
                  quality: dict[str, float] | None = None) -> dict:
@@ -392,47 +451,9 @@ def _kind_scores(rows: list[dict], supply: dict,
         if st in ("no_key", "gone"):
             continue       # 这个供应商不可用；同名模型可能还有另一家可用
         seen.add(n)
-        intel = r.get("intelligence_rank")
-        iq = (1.0 - (float(intel) - 1.0) / max(1.0, max_rank - 1.0)) if intel else 0.5
-        # FLM 的 intelligence_rank 是跨模型的综合名次，但对"代码/审查"这类
-        # 能力它会把小模型排得过高。用本机 rank 的榜单/人工分做第二信号：
-        # 0.6 * 本机分 + 0.4 * DB 名次分，避免单一榜单决定选型。
-        rq = float((quality or {}).get(n) or iq)
-        q = 0.6 * rq + 0.4 * iq
-        sr = r.get("speed_rank")
-        spd = (1.0 - (float(sr) - 1.0) / 9.0) if sr else 0.5
-        ctx = min(1.0, max(0.0, (math.log10(max(1, int(r.get("context_window") or 8000)
-                                           )) - 3.0) / 3.0))
-        tools = 1.0 if r.get("supports_tools") else 0.0
-        sup = supply.get(n) or {}
-        lim = _limits_of(r)
-        rpd = lim.get("rpd")
-        rpm = lim.get("rpm")
-        quota = 1.0
-        if rpd is not None:
-            quota = min(1.0, math.log10(max(1, int(rpd))) / 3.0)
-        elif rpm is not None:
-            quota = min(1.0, math.log10(max(1, int(rpm))) / 2.0)
-        row = {"model": mid, "provider": str(r["platform"]),
-               "state": st,
-               "q": round(q, 4), "spd": round(spd, 4),
-               "ctx": round(ctx, 4), "tools": tools,
-               "quota": round(quota, 4),
-               "ok": float(sup.get("ok") or 0.5)}
-        for kind, w in _KIND_WEIGHTS.items():
-            ok = float((sup.get("kinds") or {}).get(kind, {}).get("ok")
-                       or sup.get("ok") or 0.5)
-            base = (w.get("q", 0) * q + w.get("spd", 0) * spd
-                    + w.get("ctx", 0) * ctx + w.get("tools", 0) * tools
-                    + w.get("quota", 0) * quota + w.get("ok", 0) * ok)
-            low = mid.lower()
-            for fam, bonus in _FAMILY_BONUS.get(kind, ()):
-                if fam in low:
-                    base += bonus
-                    break
-            if st == "busy":
-                base *= 0.90    # 当前忙：仍然可用，但不该压过平静的强模型
-            scored.setdefault(kind, []).append((round(base, 4), row))
+        _append_kind_scores(
+            scored, r=r, mid=mid, n=n, st=st, max_rank=max_rank,
+            quality=quality, supply=supply)
     out = {}
     for kind, items in scored.items():
         items.sort(key=lambda t: (-t[0], t[1]["model"]))

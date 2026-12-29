@@ -97,15 +97,8 @@ _TOKEN_HINTS = ("token", "theme", "variable", "design-system", "design_system",
 _RAW_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b|rgba?\(")
 
 
-def _workspace_hardcodes(ws: Path, py_files: list[Path]) -> list[dict]:
-    """硬编码侦察：跨 ≥3 文件的重复字面量 + 前端散落的原始颜色值。
-
-    不改代码、不判死刑——它回答的是"调整一处要改几处"：同一个超时/端口/
-    配色在多个文件里各写一遍，就是五类失控里的"硬编码泛滥"。前端优先看
-    原始颜色：有设计令牌的项目里，颜色出现在令牌文件之外基本就是没复用。
-    """
-    out: list[dict] = []
-    # 1) 跨文件重复的数值字面量
+def _collect_magic_numbers(ws: Path, py_files: list[Path]):
+    """跨 ≥3 文件重复的数值字面量计数（bool/小浮点/豁免值除外）。"""
     occurs: dict[object, set[str]] = defaultdict(set)
     for p in py_files:
         try:
@@ -119,12 +112,20 @@ def _workspace_hardcodes(ws: Path, py_files: list[Path]) -> list[dict]:
                 if v in _WS_MAGIC_EXCLUDE or (isinstance(v, float) and v < 10):
                     continue
                 occurs[v].add(str(p.relative_to(ws)))
+    return occurs
+
+
+def _magic_number_rows(occurs: dict) -> list[dict]:
     rows = [(v, fs) for v, fs in occurs.items() if len(fs) >= 3]
     rows.sort(key=lambda kv: -len(kv[1]))
-    for v, fs in rows[:5]:
-        out.append({"kind": "magic_number", "value": v,
-                    "files": sorted(fs)[:5], "n_files": len(fs)})
-    # 2) 前端原始颜色
+    return [{"kind": "magic_number", "value": v,
+             "files": sorted(fs)[:5], "n_files": len(fs)}
+            for v, fs in rows[:5]]
+
+
+def _raw_color_rows(ws: Path) -> list[dict]:
+    """前端文件里出现 ≥3 处原始颜色（令牌文件/排除目录/400 文件上限除外）。"""
+    out: list[dict] = []
     scanned = 0
     for p in sorted(ws.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in _FRONTEND_SUFFIXES:
@@ -144,6 +145,18 @@ def _workspace_hardcodes(ws: Path, py_files: list[Path]) -> list[dict]:
         if n >= 3:
             out.append({"kind": "raw_color",
                         "where": str(p.relative_to(ws)), "count": n})
+    return out
+
+
+def _workspace_hardcodes(ws: Path, py_files: list[Path]) -> list[dict]:
+    """硬编码侦察：跨 ≥3 文件的重复字面量 + 前端散落的原始颜色值。
+
+    不改代码、不判死刑——它回答的是"调整一处要改几处"：同一个超时/端口/
+    配色在多个文件里各写一遍，就是五类失控里的"硬编码泛滥"。前端优先看
+    原始颜色：有设计令牌的项目里，颜色出现在令牌文件之外基本就是没复用。
+    """
+    out = _magic_number_rows(_collect_magic_numbers(ws, py_files))
+    out.extend(_raw_color_rows(ws))
     out.sort(key=lambda x: (-(x.get("count") or x.get("n_files") or 0)))
     return out[:8]
 
@@ -153,6 +166,82 @@ def _workspace_doc_health(ws: Path) -> tuple[list[dict], list[dict]]:
     from agent_stack.ops import docscheck as _DC
     return (_DC.stale_source_docs(4, stack=ws),
             _DC.orphan_docs(4, stack=ws))
+
+
+def _scan_duplicate_groups(ws: Path, files: list[Path]):
+    """逐字重复函数组（与 lint 闸同一套指纹口径）；同时返回源码文本表。"""
+    buckets: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+    texts: dict[str, str] = {}
+    for p in files:
+        src = p.read_text(encoding="utf-8", errors="replace")
+        texts[str(p)] = src
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:  # noqa: swallow（语法错项目里的 lint 会报，这里跳过不提名）
+            continue
+        lines = src.splitlines()
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if sum(1 for _ in ast.walk(node)) < DUP_MIN_NODES:
+                continue
+            def_line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else ""
+            if DUP_MARK in def_line:
+                continue
+            buckets.setdefault(dup_key(node), []).append(
+                (str(p.relative_to(ws)), node.name, node.lineno))
+    dup_groups = [{"members": [f"{f}:{ln} {nm}" for f, nm, ln in sites[:4]],
+                   "count": len(sites)}
+                  for sites in buckets.values() if len(sites) > 1]
+    dup_groups.sort(key=lambda g: -g["count"])
+    return dup_groups, texts
+
+
+def _read_extra_texts(ws: Path) -> dict[str, str]:
+    """非 .py 参考文本（md/html/json/…），读不了的文件跳过。"""
+    extra_texts: dict[str, str] = {}
+    for pat in ("*.md", "*.html", "*.json", "*.yaml", "*.yml", "*.toml", "*.sh"):
+        for p in ws.glob(pat):
+            if p.is_file():
+                try:
+                    extra_texts[str(p)] = p.read_text(
+                        encoding="utf-8", errors="replace")
+                except OSError:  # noqa: swallow（读不了的参考文本少一份，只会少提名）
+                    pass
+    return extra_texts
+
+
+def _collect_dead_candidates(ws: Path, files: list[Path],
+                              corpus: dict[str, str],
+                              texts: dict[str, str]) -> list[dict]:
+    """零引用模块级定义；测试目录整体豁免（runner 按约定发现入口）。"""
+    dead: list[dict] = []
+    for p in files:
+        rel = p.relative_to(ws).as_posix()
+        if rel.startswith("tests/") or p.name.startswith("test_"):
+            continue
+        try:
+            tree = ast.parse(texts[str(p)])
+        except SyntaxError:  # noqa: swallow（这个文件没有可解析的模块级定义可提名；语法错由 lint 的 syntax 闸独立报出）
+            continue
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                continue
+            name = node.name
+            if name.startswith("__") or name in DEAD_EXEMPT_NAMES:
+                continue
+            refs = 0
+            for tf, t in corpus.items():
+                hits = t.count(name)
+                if tf == str(p):
+                    hits -= 1
+                if hits > 0:
+                    refs += hits
+                    break
+            if refs == 0:
+                dead.append({"where": f"{rel}:{node.lineno}", "name": name})
+    return dead[:8]
 
 
 def scan_workspace(ws: Path) -> dict:
@@ -180,69 +269,12 @@ def scan_workspace(ws: Path) -> dict:
                 "skipped": f"工作区过大（{len(files)} 个 .py），深度扫描已跳过"}
 
     # 1) 逐字重复组（与 lint 闸同一套指纹口径）
-    buckets: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
-    texts: dict[str, str] = {}
-    for p in files:
-        src = p.read_text(encoding="utf-8", errors="replace")
-        texts[str(p)] = src
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:  # noqa: swallow（语法错项目里的 lint 会报，这里跳过不提名）
-            continue
-        lines = src.splitlines()
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if sum(1 for _ in ast.walk(node)) < DUP_MIN_NODES:
-                continue
-            def_line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else ""
-            if DUP_MARK in def_line:
-                continue
-            buckets.setdefault(dup_key(node), []).append(
-                (str(p.relative_to(ws)), node.name, node.lineno))
-    dup_groups = [{"members": [f"{f}:{ln} {nm}" for f, nm, ln in sites[:4]],
-                   "count": len(sites)}
-                  for sites in buckets.values() if len(sites) > 1]
-    dup_groups.sort(key=lambda g: -g["count"])
+    dup_groups, texts = _scan_duplicate_groups(ws, files)
 
     # 2) 零引用候选（测试目录整体豁免——它们是 runner 的发现入口）
-    extra_texts = {}
-    for pat in ("*.md", "*.html", "*.json", "*.yaml", "*.yml", "*.toml", "*.sh"):
-        for p in ws.glob(pat):
-            if p.is_file():
-                try:
-                    extra_texts[str(p)] = p.read_text(encoding="utf-8",
-                                                      errors="replace")
-                except OSError:  # noqa: swallow（读不了的参考文本少一份，只会少提名）
-                    pass
+    extra_texts = _read_extra_texts(ws)
     corpus = {**texts, **extra_texts}
-    dead: list[dict] = []
-    for p in files:
-        rel = p.relative_to(ws).as_posix()
-        if rel.startswith("tests/") or p.name.startswith("test_"):
-            continue
-        try:
-            tree = ast.parse(texts[str(p)])
-        except SyntaxError:  # noqa: swallow（这个文件没有可解析的模块级定义可提名；语法错由 lint 的 syntax 闸独立报出）
-            continue
-        for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                     ast.ClassDef)):
-                continue
-            name = node.name
-            if name.startswith("__") or name in DEAD_EXEMPT_NAMES:
-                continue
-            refs = 0
-            for tf, t in corpus.items():
-                hits = t.count(name)
-                if tf == str(p):
-                    hits -= 1
-                if hits > 0:
-                    refs += hits
-                    break
-            if refs == 0:
-                dead.append({"where": f"{rel}:{node.lineno}", "name": name})
-    dead = dead[:8]
+    dead = _collect_dead_candidates(ws, files, corpus, texts)
 
     # 3) 文档失效引用（docs/*.md，核心在 ops.docscheck）
     from agent_stack.ops import docscheck as _DC

@@ -536,6 +536,58 @@ def _cell(value, limit: int = 120) -> str:
     return text[:limit] + ("…" if len(text) > limit else "")
 
 
+def _md_deliverable_rows(b: dict) -> list[str]:
+    """交付物表格的数据行（表头由 brief_to_markdown 负责）。"""
+    rows: list[str] = []
+    for d in b.get("deliverables") or []:
+        if not isinstance(d, dict):
+            continue
+        rows.append(
+            f"| {_cell(d.get('id'), 24)} | {_cell(d.get('name'), 60)} "
+            f"| {_cell(d.get('description'), 120)} "
+            f"| {_cell(d.get('acceptance'), 140)} |")
+    return rows
+
+
+def _md_bullet_section(title: str, items, empty_line: str,
+                       item_prefix: str = "- ") -> list[str]:
+    """统一的「标题 + 项目符号列表 + 空列表兜底」章节。
+
+    empty_line 是列表为空时的完整行（已含列表前缀），与原内联 `or` 一致。
+    """
+    rows = [f"{item_prefix}{_clean(x)}" for x in (items or [])]
+    return ["", f"## {title}", ""] + (rows or [empty_line])
+
+
+def _md_clarifications(b: dict) -> list[str]:
+    """待澄清问题章节；无有效行时给「（无）」。"""
+    lines = ["", "## 待澄清问题（不阻塞，已采用默认答案）", ""]
+    clar = b.get("clarifications") or []
+    if clar:
+        for row in clar:
+            if not isinstance(row, dict):
+                continue
+            lines.append(f"- {_clean(row.get('question'))} → 默认："
+                         f"{_clean(row.get('default_assumption'))}")
+    else:
+        lines.append("- （无）")
+    return lines
+
+
+def _md_rubric(b: dict) -> list[str]:
+    """质量评分标准表格章节。"""
+    lines = ["", "## 质量评分标准（Rubric）", "",
+             "| 维度 | 达标线 |", "|---|---|"]
+    for row in b.get("quality_rubric") or []:
+        if not isinstance(row, dict):
+            continue
+        label = _clean(row.get("label"))
+        dim = _clean(row.get("dimension"))
+        name = f"{label}（{dim}）" if label else dim
+        lines.append(f"| {_cell(name, 80)} | {_cell(row.get('bar'), 160)} |")
+    return lines
+
+
 def brief_to_markdown(brief) -> str:
     """人读任务书（落盘 BRIEF.md / 交付包 BRIEF.md）。"""
     b = brief if isinstance(brief, dict) else {}
@@ -555,46 +607,85 @@ def brief_to_markdown(brief) -> str:
         "| ID | 交付物 | 说明 | 验收标准 |",
         "|---|---|---|---|",
     ]
-    for d in b.get("deliverables") or []:
-        if not isinstance(d, dict):
-            continue
-        lines.append(
-            f"| {_cell(d.get('id'), 24)} | {_cell(d.get('name'), 60)} "
-            f"| {_cell(d.get('description'), 120)} "
-            f"| {_cell(d.get('acceptance'), 140)} |")
-    lines += ["", "## 约束", ""]
-    constraints = b.get("constraints") or []
-    lines += [f"- {_clean(x)}" for x in constraints] or ["- （无显式约束）"]
-    lines += ["", "## 非目标", ""]
-    non_goals = b.get("non_goals") or []
-    lines += [f"- {_clean(x)}" for x in non_goals] or ["- （无）"]
-    lines += ["", "## 默认假设（无法实时确认时按此推进）", ""]
-    assumptions = b.get("assumptions") or []
-    lines += [f"- {_clean(x)}" for x in assumptions] or ["- （无）"]
-    lines += ["", "## 待澄清问题（不阻塞，已采用默认答案）", ""]
-    clar = b.get("clarifications") or []
-    if clar:
-        for row in clar:
-            if not isinstance(row, dict):
-                continue
-            lines.append(f"- {_clean(row.get('question'))} → 默认："
-                         f"{_clean(row.get('default_assumption'))}")
-    else:
-        lines.append("- （无）")
-    lines += ["", "## 质量评分标准（Rubric）", "",
-              "| 维度 | 达标线 |", "|---|---|"]
-    for row in b.get("quality_rubric") or []:
-        if not isinstance(row, dict):
-            continue
-        label = _clean(row.get("label"))
-        dim = _clean(row.get("dimension"))
-        name = f"{label}（{dim}）" if label else dim
-        lines.append(f"| {_cell(name, 80)} | {_cell(row.get('bar'), 160)} |")
-    lines += ["", "## 完成定义（Definition of Done）", ""]
-    dod = b.get("definition_of_done") or []
-    lines += [f"- [ ] {_clean(x)}" for x in dod] or ["- （无）"]
+    lines += _md_deliverable_rows(b)
+    lines += _md_bullet_section("约束", b.get("constraints"),
+                                "- （无显式约束）")
+    lines += _md_bullet_section("非目标", b.get("non_goals"), "- （无）")
+    lines += _md_bullet_section(
+        "默认假设（无法实时确认时按此推进）", b.get("assumptions"),
+        "- （无）")
+    lines += _md_clarifications(b)
+    lines += _md_rubric(b)
+    lines += _md_bullet_section(
+        "完成定义（Definition of Done）", b.get("definition_of_done"),
+        "- （无）", item_prefix="- [ ] ")
     lines.append("")
     return "\n".join(lines)
+
+
+def _prompt_deliverables_section(brief: dict):
+    """交付物合同节（最多 10 条）；无有效交付物返回 None。"""
+    dels = [d for d in (brief.get("deliverables") or [])
+            if isinstance(d, dict)]
+    if not dels:
+        return None
+    return ("交付物（逐条对齐）", "\n".join(
+        f"- [{_clean(d.get('id'))}] {_clean(d.get('name'))}："
+        f"{_clean(d.get('description'))}；验收：{_clean(d.get('acceptance'))}"
+        for d in dels[:10]), 40)
+
+
+def _prompt_list_section(brief: dict, key: str, label: str, weight: int):
+    """约束/非目标/假设/DoD 这类字符串列表节；过滤空白后为空则 None。"""
+    rows = [str(x) for x in (brief.get(key) or []) if str(x).strip()]
+    if not rows:
+        return None
+    return (label, "；".join(_clean(x) for x in rows[:8]), weight)
+
+
+def _prompt_rubric_section(brief: dict):
+    """质量评分节（最多 8 条）；无有效行返回 None。"""
+    rubric = [r for r in (brief.get("quality_rubric") or [])
+              if isinstance(r, dict)]
+    if not rubric:
+        return None
+    return ("质量评分标准", "；".join(
+        f"{_clean(r.get('label')) or _clean(r.get('dimension'))}="
+        f"{_clean(r.get('bar'))}" for r in rubric[:8]), 12)
+
+
+def _prompt_clarifications_section(brief: dict):
+    """待澄清节（最多 6 条）；无有效行返回 None。"""
+    clar = [r for r in (brief.get("clarifications") or [])
+            if isinstance(r, dict)]
+    if not clar:
+        return None
+    return ("待澄清（已采用默认答案）", "；".join(
+        # 避免「目标：」锚点串线（见 objective 注释）。
+        f"{_clean(r.get('question')).replace('目标：', '目标问题：')}→"
+        f"{_clean(r.get('default_assumption'))}"
+        for r in clar[:6]), 8)
+
+
+def _fit_prompt_sections(sections: list[tuple[str, str, int]],
+                         room: int) -> list[str]:
+    """按权重分配预算并逐节截断；预算不足的小节进入省略清单。"""
+    total_weight = sum(w for _, _, w in sections) or 1
+    parts: list[str] = []
+    omitted: list[str] = []
+    for label, body, weight in sections:
+        budget = max(120, room * weight // total_weight)
+        text = f"{label}：{body}"
+        if len(text) > budget:
+            if budget < 160:
+                omitted.append(label)
+                continue
+            text = text[:budget - 24] + "…[本节截断，完整见 BRIEF.md]"
+        parts.append(text)
+    if omitted:
+        parts.append("省略章节（预算不足）：" + "、".join(omitted)
+                     + "（完整任务书见 BRIEF.md）")
+    return parts
 
 
 def brief_prompt_text(brief, limit: int = 2200) -> str:
@@ -611,34 +702,22 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     # 任务书是 Topic 级合同；同前缀会让"按目标定位当前 Unit"的解析串线。
     objective = _clean(brief.get("objective"))
     sections: list[tuple[str, str, int]] = []  # (标题, 正文, 预算权重)
-    dels = [d for d in (brief.get("deliverables") or []) if isinstance(d, dict)]
-    if dels:
-        sections.append(("交付物（逐条对齐）", "\n".join(
-            f"- [{_clean(d.get('id'))}] {_clean(d.get('name'))}："
-            f"{_clean(d.get('description'))}；验收：{_clean(d.get('acceptance'))}"
-            for d in dels[:10]), 40))
+    dels_section = _prompt_deliverables_section(brief)
+    if dels_section is not None:
+        sections.append(dels_section)
     for key, label, weight in (
             ("constraints", "约束", 10), ("non_goals", "不做范围", 10),
             ("assumptions", "默认假设", 10),
             ("definition_of_done", "完成定义 DoD", 14)):
-        rows = [str(x) for x in (brief.get(key) or []) if str(x).strip()]
-        if rows:
-            sections.append((label, "；".join(_clean(x) for x in rows[:8]),
-                             weight))
-    rubric = [r for r in (brief.get("quality_rubric") or [])
-              if isinstance(r, dict)]
-    if rubric:
-        sections.append(("质量评分标准", "；".join(
-            f"{_clean(r.get('label')) or _clean(r.get('dimension'))}="
-            f"{_clean(r.get('bar'))}" for r in rubric[:8]), 12))
-    clar = [r for r in (brief.get("clarifications") or [])
-            if isinstance(r, dict)]
-    if clar:
-        sections.append(("待澄清（已采用默认答案）", "；".join(
-            # 避免「目标：」锚点串线（见 objective 注释）。
-            f"{_clean(r.get('question')).replace('目标：', '目标问题：')}→"
-            f"{_clean(r.get('default_assumption'))}"
-            for r in clar[:6]), 8))
+        section = _prompt_list_section(brief, key, label, weight)
+        if section is not None:
+            sections.append(section)
+    rubric_section = _prompt_rubric_section(brief)
+    if rubric_section is not None:
+        sections.append(rubric_section)
+    clar_section = _prompt_clarifications_section(brief)
+    if clar_section is not None:
+        sections.append(clar_section)
     header = f"任务类型：{_clean(brief.get('task_type'))}"
     # objective 最多占 30% 预算，长目标截断留标记，合同节不陪葬。
     obj_budget = max(160, limit * 3 // 10)
@@ -646,21 +725,7 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
         objective = objective[:obj_budget] + "…[objective 截断，完整见 BRIEF.md]"
     head = f"任务书 objective：{objective}\n{header}"
     room = limit - len(head) - 120  # 省略说明预留
-    total_weight = sum(w for _, _, w in sections) or 1
-    parts = [head]
-    omitted: list[str] = []
-    for label, body, weight in sections:
-        budget = max(120, room * weight // total_weight)
-        text = f"{label}：{body}"
-        if len(text) > budget:
-            if budget < 160:
-                omitted.append(label)
-                continue
-            text = text[:budget - 24] + "…[本节截断，完整见 BRIEF.md]"
-        parts.append(text)
-    if omitted:
-        parts.append("省略章节（预算不足）：" + "、".join(omitted)
-                     + "（完整任务书见 BRIEF.md）")
+    parts = [head] + _fit_prompt_sections(sections, room)
     text = "\n".join(parts)
     if len(text) > limit:  # 兜底：仍超限只切尾部并留标记
         text = text[:limit - 24] + "\n…（完整任务书见 BRIEF.md）"

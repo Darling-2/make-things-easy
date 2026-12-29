@@ -583,6 +583,111 @@ def _make_backup(db: sqlite3.Connection, path: Path,
     return dest
 
 
+def _schema_columns(db) -> list[str]:
+    return [str(r[1]) for r in db.execute(
+        "PRAGMA table_info(session_items)").fetchall()]
+
+
+def _schema_ok(cols: list[str], report: dict) -> bool:
+    required = {"session_id", "seq", "payload", "sha256", "created_at"}
+    if not required.issubset(cols):
+        report["error"] = ("缺 session_items 表或列不全"
+                           f"（现有列 {cols or '无'}），"
+                           "不是 session_items 库，未动")
+        return False
+    return True
+
+
+def _integrity_ok(db, report: dict) -> bool:
+    integrity = db.execute("PRAGMA integrity_check").fetchone()
+    if not integrity or integrity[0] != "ok":
+        report["error"] = (
+            f"integrity_check 未过（{integrity[0] if integrity else None}），"
+            "不在已损坏的库上 VACUUM，未动")
+        return False
+    return True
+
+
+def _digest_and_snapshot_ok(db, path: Path, report: dict) -> bool:
+    bad = _verify_all_digests(db)
+    report["before"] = _vacuum_snapshot(db, path)
+    if bad:
+        report["error"] = (
+            f"{bad} 行 sha256/形状核对失败，历史已损坏或被"
+            "篡改，不在坏历史上迁移，未动")
+        return False
+    return True
+
+
+def _prepare_vacuum_mode(report: dict) -> bool:
+    """已是 INCREMENTAL 或模式无法识别时落报告并返回 False。"""
+    mode = report["before"]["auto_vacuum"]
+    if mode == 2:
+        report.update(status="already_incremental",
+                      would_migrate=False,
+                      after=dict(report["before"]),
+                      verified=True)
+        return False
+    if mode not in (0, 1):
+        report["error"] = f"auto_vacuum={mode!r} 不认识，未动"
+        return False
+    return True
+
+
+def _backup_before_vacuum(db, path: Path, report: dict, backup: bool) -> bool:
+    if not backup:
+        return True
+    try:
+        report["backup_path"] = str(_make_backup(
+            db, path, report["before"]["items"]))
+        return True
+    except (OSError, sqlite3.Error) as exc:  # noqa: swallow（备份失败中止迁移是报告内容，原库未动）
+        report["error"] = f"备份失败中止迁移，原库未动：{exc}"
+        return False
+
+
+def _run_vacuum(db, report: dict) -> bool:
+    try:
+        db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        db.execute("VACUUM")
+        return True
+    except sqlite3.Error as exc:  # noqa: swallow（VACUUM 失败是报告内容，原库原子未动）
+        report["error"] = (
+            f"VACUUM 失败，原库未动（多为活跃写者/长事务占锁，"
+            f"停写窗口重试）：{exc}")
+        return False
+
+
+def _post_migration_problems(db, path: Path, report: dict) -> list[str]:
+    report["after"] = _vacuum_snapshot(db, path)
+    after_bad = _verify_all_digests(db)
+    integrity = db.execute("PRAGMA integrity_check").fetchone()
+    problems: list[str] = []
+    if report["after"]["auto_vacuum"] != 2:
+        problems.append(
+            f"auto_vacuum 仍为 {report['after']['auto_vacuum']}")
+    if report["after"]["items"] != report["before"]["items"] \
+            or report["after"]["sessions"] \
+            != report["before"]["sessions"]:
+        problems.append(
+            f"行数/session 数变化 {report['before']['items']}/"
+            f"{report['before']['sessions']} -> "
+            f"{report['after']['items']}/"
+            f"{report['after']['sessions']}")
+    if after_bad:
+        problems.append(f"{after_bad} 行 sha256 核对失败")
+    if not integrity or integrity[0] != "ok":
+        problems.append("迁移后 integrity_check 未过")
+    return problems
+
+
+def _set_post_migration_error(report: dict, problems: list[str]) -> None:
+    report["error"] = (
+        "迁移后复核失败：" + "；".join(problems)
+        + ("；备份在 " + report["backup_path"] + " 可恢复"
+           if report["backup_path"] else "；未做备份"))
+
+
 def migrate_auto_vacuum(path: Path | str, *, dry_run: bool = False,
                         backup: bool = True,
                         busy_timeout_ms: int = 5000) -> dict:
@@ -623,81 +728,26 @@ def migrate_auto_vacuum(path: Path | str, *, dry_run: bool = False,
                          isolation_level=None)
     try:
         db.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        cols = [str(r[1]) for r in db.execute(
-            "PRAGMA table_info(session_items)").fetchall()]
-        required = {"session_id", "seq", "payload", "sha256",
-                    "created_at"}
-        if not required.issubset(cols):
-            report["error"] = ("缺 session_items 表或列不全"
-                               f"（现有列 {cols or '无'}），"
-                               "不是 session_items 库，未动")
+        cols = _schema_columns(db)
+        if not _schema_ok(cols, report):
             return report
-        integrity = db.execute("PRAGMA integrity_check").fetchone()
-        if not integrity or integrity[0] != "ok":
-            report["error"] = (
-                f"integrity_check 未过（{integrity[0] if integrity else None}），"
-                "不在已损坏的库上 VACUUM，未动")
+        if not _integrity_ok(db, report):
             return report
-        bad = _verify_all_digests(db)
-        report["before"] = _vacuum_snapshot(db, path)
-        if bad:
-            report["error"] = (
-                f"{bad} 行 sha256/形状核对失败，历史已损坏或被"
-                "篡改，不在坏历史上迁移，未动")
+        if not _digest_and_snapshot_ok(db, path, report):
             return report
-        mode = report["before"]["auto_vacuum"]
-        if mode == 2:
-            report.update(status="already_incremental",
-                          would_migrate=False,
-                          after=dict(report["before"]),
-                          verified=True)
-            return report
-        if mode not in (0, 1):
-            report["error"] = f"auto_vacuum={mode!r} 不认识，未动"
+        if not _prepare_vacuum_mode(report):
             return report
         report["would_migrate"] = True
         if dry_run:
             report.update(status="dry_run", verified=True)
             return report
-        if backup:
-            try:
-                report["backup_path"] = str(_make_backup(
-                    db, path, report["before"]["items"]))
-            except (OSError, sqlite3.Error) as exc:  # noqa: swallow（备份失败中止迁移是报告内容，原库未动）
-                report["error"] = f"备份失败中止迁移，原库未动：{exc}"
-                return report
-        try:
-            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            db.execute("VACUUM")
-        except sqlite3.Error as exc:  # noqa: swallow（VACUUM 失败是报告内容，原库原子未动）
-            report["error"] = (
-                f"VACUUM 失败，原库未动（多为活跃写者/长事务占锁，"
-                f"停写窗口重试）：{exc}")
+        if not _backup_before_vacuum(db, path, report, backup):
             return report
-        report["after"] = _vacuum_snapshot(db, path)
-        after_bad = _verify_all_digests(db)
-        integrity = db.execute("PRAGMA integrity_check").fetchone()
-        problems = []
-        if report["after"]["auto_vacuum"] != 2:
-            problems.append(
-                f"auto_vacuum 仍为 {report['after']['auto_vacuum']}")
-        if report["after"]["items"] != report["before"]["items"] \
-                or report["after"]["sessions"] \
-                != report["before"]["sessions"]:
-            problems.append(
-                f"行数/session 数变化 {report['before']['items']}/"
-                f"{report['before']['sessions']} -> "
-                f"{report['after']['items']}/"
-                f"{report['after']['sessions']}")
-        if after_bad:
-            problems.append(f"{after_bad} 行 sha256 核对失败")
-        if not integrity or integrity[0] != "ok":
-            problems.append("迁移后 integrity_check 未过")
+        if not _run_vacuum(db, report):
+            return report
+        problems = _post_migration_problems(db, path, report)
         if problems:
-            report["error"] = (
-                "迁移后复核失败：" + "；".join(problems)
-                + ("；备份在 " + report["backup_path"] + " 可恢复"
-                   if report["backup_path"] else "；未做备份"))
+            _set_post_migration_error(report, problems)
             return report
         report.update(status="migrated", verified=True)
         return report

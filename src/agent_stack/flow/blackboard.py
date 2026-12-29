@@ -826,6 +826,111 @@ class Blackboard:
                 delivered += 1
         return delivered
 
+    def _reconcile_intent(self, ip, it: dict, idx: dict, report: dict) -> dict:
+        """单个 intent 的崩溃矩阵处置；返回可能更新过的 index。"""
+        if not isinstance(it, dict) or not isinstance(it.get("key_dir"), str) \
+                or not isinstance(it.get("version"), int):
+            raise BlackboardStateError(
+                f"intent {ip.name} 结构损坏（fail-closed）")
+        if not isinstance(it.get("key"), dict):
+            raise BlackboardStateError(
+                f"intent {ip.name} 缺 key（fail-closed）")
+        kd = it["key_dir"]
+        ver = it["version"]
+        canon = canonical_json(it["key"])
+        entry = idx["keys"].get(canon)
+        cur = int(entry["current"]) if entry else 0
+        v_path = self._v_path(kd, ver)
+
+        if it.get("status") == "committed":
+            # 已提交：index 必须已指向它或更晚版本（线性化次序：
+            # mark 晚于 index 写）。index 落后 = 不可恢复损坏。
+            if entry is None or cur < ver:
+                raise BlackboardStateError(
+                    f"intent {ip.name} 已 committed 但 index.current="
+                    f"{cur} 不一致（fail-closed）")
+            return idx
+
+        # ── prepared intent：按崩溃矩阵处置 ──
+        if cur > ver:
+            # 防御分支（正常流程不可达：pending intent 期间新提交
+            # 被拒）：事务已被超越 → 全量 abort，不留不可引用版本。
+            with contextlib.suppress(OSError):
+                ip.unlink()
+            with contextlib.suppress(OSError):
+                v_path.unlink()
+            report["aborted"].append({"key_dir": kd, "version": ver})
+            return idx
+
+        payload = self._read_json(v_path)
+        sha_ok = (isinstance(payload, dict)
+                  and sha256_hex(canonical_json(payload))
+                  == it.get("payload_sha256"))
+        if sha_ok and cur == ver:
+            # after_index / before_mark：index 已指新版本，只补 mark
+            self._write_atomic(
+                ip, canonical_json(dict(it, status="committed")) + "\n")
+            report["rolled_forward"].append(
+                {"key_dir": kd, "version": ver, "index_updated": False})
+        elif sha_ok:
+            # after_version：v 文件完好，rollforward 补 index + 补 mark
+            new_epoch = max(int(idx.get("epoch", 0)) + 1,
+                            int(it.get("epoch", 0)))
+            new_idx = {"keys": dict(idx["keys"]), "epoch": new_epoch}
+            new_idx["keys"][canon] = {
+                "current": ver,
+                "rev_count": int(it.get("rev_count", 0))}
+            self._write_atomic(self.index_path,
+                               canonical_json(new_idx) + "\n")
+            idx = new_idx
+            self._write_atomic(
+                ip, canonical_json(dict(it, status="committed")) + "\n")
+            report["rolled_forward"].append(
+                {"key_dir": kd, "version": ver, "index_updated": True})
+        else:
+            # after_intent：v 文件缺失/损坏。index 未指向它 → abort；
+            # index 已指向它 → v 丢了还声称已提交，不可恢复。
+            if entry is not None and cur == ver:
+                raise BlackboardStateError(
+                    f"index.current=v{ver} 但 v 文件损坏且 intent "
+                    f"未提交（fail-closed）")
+            with contextlib.suppress(OSError):
+                ip.unlink()
+            report["aborted"].append({"key_dir": kd, "version": ver})
+        return idx
+
+    def _sweep_orphan_versions(self, idx: dict, report: dict) -> None:
+        """清扫无 intent 引用且高于 current 的 v 文件，并校验 key 目录。"""
+        for kd_dir in sorted(self.contract_dir.iterdir()):
+            if (not kd_dir.is_dir() or kd_dir.name == "intents"
+                    or not _KEYDIR_RE.match(kd_dir.name)):
+                continue
+            stored = self._read_json(kd_dir / "key.txt")
+            if not isinstance(stored, dict):
+                raise BlackboardStateError(
+                    f"key 目录 {kd_dir.name} 缺 key.txt（fail-closed）")
+            k_dir_key = _validate_key(stored)
+            canon_dir = canonical_json(k_dir_key)
+            self._verify_key_dir(kd_dir, canon_dir)
+            entry = idx["keys"].get(canon_dir)
+            cur = int(entry["current"]) if entry else 0
+            for vf in sorted(kd_dir.glob("v*.json")):
+                m = _VERSION_RE.match(vf.name)
+                if not m:
+                    raise BlackboardStateError(
+                        f"key 目录 {kd_dir.name} 出现意外文件 {vf.name}"
+                        f"（fail-closed）")
+                v = int(m.group(1))
+                has_intent = self._intent_path(kd_dir.name, v).exists()
+                if v <= cur and not has_intent:
+                    raise BlackboardStateError(
+                        f"index.current={cur} 覆盖 v{v} 但其 intent 缺失"
+                        f"（fail-closed）")
+                if v > cur and not has_intent:
+                    vf.unlink()
+                    report["orphan_versions_removed"].append(
+                        f"{kd_dir.name}/v{v}")
+
     # ── reconcile：崩溃矩阵逐点收敛（幂等可重入）─────────
     def reconcile(self) -> dict:
         """规格修订版 §B7 崩溃矩阵。逐点处置（fp=AGENT_STACK_BB_FAILPOINT）：
@@ -857,106 +962,10 @@ class Blackboard:
             for ip in sorted(self.intents_dir.glob("*.json")):
                 report["scanned_intents"] += 1
                 it = self._read_json(ip)
-                if not isinstance(it, dict) or not isinstance(it.get("key_dir"), str) \
-                        or not isinstance(it.get("version"), int):
-                    raise BlackboardStateError(
-                        f"intent {ip.name} 结构损坏（fail-closed）")
-                if not isinstance(it.get("key"), dict):
-                    raise BlackboardStateError(
-                        f"intent {ip.name} 缺 key（fail-closed）")
-                kd = it["key_dir"]
-                ver = it["version"]
-                canon = canonical_json(it["key"])
-                entry = idx["keys"].get(canon)
-                cur = int(entry["current"]) if entry else 0
-                v_path = self._v_path(kd, ver)
-
-                if it.get("status") == "committed":
-                    # 已提交：index 必须已指向它或更晚版本（线性化次序：
-                    # mark 晚于 index 写）。index 落后 = 不可恢复损坏。
-                    if entry is None or cur < ver:
-                        raise BlackboardStateError(
-                            f"intent {ip.name} 已 committed 但 index.current="
-                            f"{cur} 不一致（fail-closed）")
-                    continue
-
-                # ── prepared intent：按崩溃矩阵处置 ──
-                if cur > ver:
-                    # 防御分支（正常流程不可达：pending intent 期间新提交
-                    # 被拒）：事务已被超越 → 全量 abort，不留不可引用版本。
-                    with contextlib.suppress(OSError):
-                        ip.unlink()
-                    with contextlib.suppress(OSError):
-                        v_path.unlink()
-                    report["aborted"].append({"key_dir": kd, "version": ver})
-                    continue
-
-                payload = self._read_json(v_path)
-                sha_ok = (isinstance(payload, dict)
-                          and sha256_hex(canonical_json(payload))
-                          == it.get("payload_sha256"))
-                if sha_ok and cur == ver:
-                    # after_index / before_mark：index 已指新版本，只补 mark
-                    self._write_atomic(
-                        ip, canonical_json(dict(it, status="committed")) + "\n")
-                    report["rolled_forward"].append(
-                        {"key_dir": kd, "version": ver, "index_updated": False})
-                elif sha_ok:
-                    # after_version：v 文件完好，rollforward 补 index + 补 mark
-                    new_epoch = max(int(idx.get("epoch", 0)) + 1,
-                                    int(it.get("epoch", 0)))
-                    new_idx = {"keys": dict(idx["keys"]), "epoch": new_epoch}
-                    new_idx["keys"][canon] = {
-                        "current": ver,
-                        "rev_count": int(it.get("rev_count", 0))}
-                    self._write_atomic(self.index_path,
-                                       canonical_json(new_idx) + "\n")
-                    idx = new_idx
-                    self._write_atomic(
-                        ip, canonical_json(dict(it, status="committed")) + "\n")
-                    report["rolled_forward"].append(
-                        {"key_dir": kd, "version": ver, "index_updated": True})
-                else:
-                    # after_intent：v 文件缺失/损坏。index 未指向它 → abort；
-                    # index 已指向它 → v 丢了还声称已提交，不可恢复。
-                    if entry is not None and cur == ver:
-                        raise BlackboardStateError(
-                            f"index.current=v{ver} 但 v 文件损坏且 intent "
-                            f"未提交（fail-closed）")
-                    with contextlib.suppress(OSError):
-                        ip.unlink()
-                    report["aborted"].append({"key_dir": kd, "version": ver})
+                idx = self._reconcile_intent(ip, it, idx, report)
 
             # 不可引用版本清扫：无 intent 引用且高于 current 的 v 文件。
-            for kd_dir in sorted(self.contract_dir.iterdir()):
-                if (not kd_dir.is_dir() or kd_dir.name == "intents"
-                        or not _KEYDIR_RE.match(kd_dir.name)):
-                    continue
-                stored = self._read_json(kd_dir / "key.txt")
-                if not isinstance(stored, dict):
-                    raise BlackboardStateError(
-                        f"key 目录 {kd_dir.name} 缺 key.txt（fail-closed）")
-                k_dir_key = _validate_key(stored)
-                canon_dir = canonical_json(k_dir_key)
-                self._verify_key_dir(kd_dir, canon_dir)
-                entry = idx["keys"].get(canon_dir)
-                cur = int(entry["current"]) if entry else 0
-                for vf in sorted(kd_dir.glob("v*.json")):
-                    m = _VERSION_RE.match(vf.name)
-                    if not m:
-                        raise BlackboardStateError(
-                            f"key 目录 {kd_dir.name} 出现意外文件 {vf.name}"
-                            f"（fail-closed）")
-                    v = int(m.group(1))
-                    has_intent = self._intent_path(kd_dir.name, v).exists()
-                    if v <= cur and not has_intent:
-                        raise BlackboardStateError(
-                            f"index.current={cur} 覆盖 v{v} 但其 intent 缺失"
-                            f"（fail-closed）")
-                    if v > cur and not has_intent:
-                        vf.unlink()
-                        report["orphan_versions_removed"].append(
-                            f"{kd_dir.name}/v{v}")
+            self._sweep_orphan_versions(idx, report)
 
             # 补投：mark 之后、events.jsonl 追加之前崩溃的窗口
             report["events_backfilled"] = self._backfill_events()
@@ -1105,6 +1114,87 @@ class Blackboard:
                 f"delivery 内容与文件名不符或损坏（碰撞守卫）：{u}.json")
         return row
 
+    def _collect_dispatches(self, unit_id: str) -> dict[str, list[dict]]:
+        """扫描 dispatch 目录并做内容↔文件名碰撞守卫；按 unit_id 分组。"""
+        dispatches: dict[str, list[dict]] = {}
+        ddir = self.root / DISPATCHES_DIR
+        if ddir.is_dir():
+            for p in sorted(ddir.glob("*.json")):
+                row = self._read_json(p)
+                u = row.get("unit_id") if isinstance(row, dict) else None
+                d = row.get("dispatch_id") if isinstance(row, dict) else None
+                if (not isinstance(row, dict)
+                        or not isinstance(u, str) or not u
+                        or not isinstance(d, str) or not d):
+                    raise BlackboardStateError(
+                        f"dispatches/{p.name} 结构损坏（fail-closed）")
+                if p.name != f"{u}-{d}.json":
+                    raise BlackboardStateError(
+                        f"dispatches/{p.name} 与内容 unit_id/dispatch_id"
+                        " 不符（碰撞守卫，fail-closed）")
+                if unit_id and u != unit_id:
+                    continue
+                dispatches.setdefault(u, []).append(row)
+        return dispatches
+
+    def _collect_deliveries(self, unit_id: str) -> set[str]:
+        """扫描 delivery 目录并做碰撞守卫；返回有交付的 unit 集合。"""
+        delivered: set[str] = set()
+        ldir = self.root / DELIVERIES_DIR
+        if ldir.is_dir():
+            for p in sorted(ldir.glob("*.json")):
+                row = self._read_json(p)
+                if (not isinstance(row, dict)
+                        or not isinstance(row.get("unit_id"), str)
+                        or not row["unit_id"]):
+                    raise BlackboardStateError(
+                        f"deliveries/{p.name} 结构损坏（fail-closed）")
+                u = row["unit_id"]
+                if p.name != f"{u}.json":
+                    raise BlackboardStateError(
+                        f"deliveries/{p.name} 与内容 unit_id 不符"
+                        "（碰撞守卫，fail-closed）")
+                if unit_id and u != unit_id:
+                    continue
+                delivered.add(u)
+        return delivered
+
+    def _file_stems(self, sub: str, suffix: str) -> set[str]:
+        """某目录下带后缀文件的去后缀 stem 集合（目录不存在→空集）。"""
+        dd = self.root / sub
+        if not dd.is_dir():
+            return set()
+        return {p.name[:-len(suffix)] for p in dd.glob(f"*{suffix}")
+                if p.name.endswith(suffix)}
+
+    @staticmethod
+    def _dispatch_seq_key(r: dict) -> tuple:
+        """latest 优先：created_seq 降序（缺省 0），再按 dispatch_id 稳定次序。"""
+        v = r.get("created_seq")
+        n = (-v if isinstance(v, int)
+             and not isinstance(v, bool) else 0)
+        return (n, str(r.get("dispatch_id") or ""))
+
+    def _unit_view(self, u: str, rows: list[dict], *, has_delivery: bool,
+                   digest_u: set, research_u: set,
+                   progress_u: set, usage_u: set) -> dict:
+        input_refs = [str(r["dispatch_id"]) for r in rows]
+        return {
+            "phase": "",
+            "control_state": ("delivered" if has_delivery
+                             else "dispatched" if rows else ""),
+            "input_refs": input_refs,
+            "output_ref": (f"{DELIVERIES_DIR}/{u}.json"
+                           if has_delivery else ""),
+            "memory_refs": {
+                "digest": f"digest/{u}.md" if u in digest_u else "",
+                "research": f"research/{u}" if u in research_u else "",
+                "progress": (f"progress/{u}.json"
+                            if u in progress_u else ""),
+                "usage": f"usage/{u}.jsonl" if u in usage_u else "",
+            },
+        }
+
     def units(self, unit_id: str = "") -> dict:
         """单元检查面（D6）：逐单元聚合 I/O 账本引用（只读、不读内容）。
 
@@ -1139,55 +1229,12 @@ class Blackboard:
             self._require_controller("units")
         out: dict = {}
         with self._locked(exclusive=False):  # ── 只读聚合：共享锁 ──
-            dispatches: dict[str, list[dict]] = {}
-            ddir = self.root / DISPATCHES_DIR
-            if ddir.is_dir():
-                for p in sorted(ddir.glob("*.json")):
-                    row = self._read_json(p)
-                    u = row.get("unit_id") if isinstance(row, dict) else None
-                    d = row.get("dispatch_id") if isinstance(row, dict) else None
-                    if (not isinstance(row, dict)
-                            or not isinstance(u, str) or not u
-                            or not isinstance(d, str) or not d):
-                        raise BlackboardStateError(
-                            f"dispatches/{p.name} 结构损坏（fail-closed）")
-                    if p.name != f"{u}-{d}.json":
-                        raise BlackboardStateError(
-                            f"dispatches/{p.name} 与内容 unit_id/dispatch_id"
-                            " 不符（碰撞守卫，fail-closed）")
-                    if unit_id and u != unit_id:
-                        continue
-                    dispatches.setdefault(u, []).append(row)
+            dispatches = self._collect_dispatches(unit_id)
+            delivered = self._collect_deliveries(unit_id)
 
-            delivered: set[str] = set()
-            ldir = self.root / DELIVERIES_DIR
-            if ldir.is_dir():
-                for p in sorted(ldir.glob("*.json")):
-                    row = self._read_json(p)
-                    if (not isinstance(row, dict)
-                            or not isinstance(row.get("unit_id"), str)
-                            or not row["unit_id"]):
-                        raise BlackboardStateError(
-                            f"deliveries/{p.name} 结构损坏（fail-closed）")
-                    u = row["unit_id"]
-                    if p.name != f"{u}.json":
-                        raise BlackboardStateError(
-                            f"deliveries/{p.name} 与内容 unit_id 不符"
-                            "（碰撞守卫，fail-closed）")
-                    if unit_id and u != unit_id:
-                        continue
-                    delivered.add(u)
-
-            def _stems(sub: str, suffix: str) -> set[str]:
-                dd = self.root / sub
-                if not dd.is_dir():
-                    return set()
-                return {p.name[:-len(suffix)] for p in dd.glob(f"*{suffix}")
-                        if p.name.endswith(suffix)}
-
-            progress_u = _stems("progress", ".json")
-            usage_u = _stems("usage", ".jsonl")
-            digest_u = _stems("digest", ".md")
+            progress_u = self._file_stems("progress", ".json")
+            usage_u = self._file_stems("usage", ".jsonl")
+            digest_u = self._file_stems("digest", ".md")
             rdir = self.root / "research"
             research_u = ({d.name for d in rdir.iterdir() if d.is_dir()}
                           if rdir.is_dir() else set())
@@ -1197,31 +1244,11 @@ class Blackboard:
             if unit_id:
                 all_units &= {unit_id}
 
-            def _seq_desc(r: dict) -> tuple:
-                """latest 优先：created_seq 降序（缺省 0），再按 dispatch_id
-                稳定次序。"""
-                v = r.get("created_seq")
-                n = (-v if isinstance(v, int)
-                     and not isinstance(v, bool) else 0)
-                return (n, str(r.get("dispatch_id") or ""))
-
             for u in sorted(all_units):
-                rows = sorted(dispatches.get(u, []), key=_seq_desc)
-                input_refs = [str(r["dispatch_id"]) for r in rows]
-                has_delivery = u in delivered
-                out[u] = {
-                    "phase": "",
-                    "control_state": ("delivered" if has_delivery
-                                      else "dispatched" if rows else ""),
-                    "input_refs": input_refs,
-                    "output_ref": (f"{DELIVERIES_DIR}/{u}.json"
-                                   if has_delivery else ""),
-                    "memory_refs": {
-                        "digest": f"digest/{u}.md" if u in digest_u else "",
-                        "research": f"research/{u}" if u in research_u else "",
-                        "progress": (f"progress/{u}.json"
-                                     if u in progress_u else ""),
-                        "usage": f"usage/{u}.jsonl" if u in usage_u else "",
-                    },
-                }
+                rows = sorted(dispatches.get(u, []),
+                              key=self._dispatch_seq_key)
+                out[u] = self._unit_view(
+                    u, rows, has_delivery=u in delivered,
+                    digest_u=digest_u, research_u=research_u,
+                    progress_u=progress_u, usage_u=usage_u)
         return out

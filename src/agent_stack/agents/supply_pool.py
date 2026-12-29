@@ -144,6 +144,81 @@ def _provider_name(name: str, opts: dict, desc: dict | None = None) -> str:
     return fam or str(name)
 
 
+def _aggregate_kinds(
+    grouping: list[tuple[str, str, dict]],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    kinds: dict[str, list[str]] = {}
+    models_of: dict[str, list[str]] = {}
+    for _supply, provider, opts in grouping:
+        kinds.setdefault(provider, []).append(
+            str(opts.get("type") or "api").lower())
+        m = str(opts.get("model") or "").strip()
+        if m:
+            models_of.setdefault(provider, []).append(m)
+    return kinds, models_of
+
+
+def _build_provider_limit(provider: str, ks: list[str], models: list[str],
+                          e, ccfg: dict, pcfg: dict) -> _RES.ProviderLimit:
+    cli = any(k in ("cli", "hermes", "command") for k in ks)
+    magpie = any(k == "magpie" for k in ks)
+    if magpie:
+        max_inflight = int(ccfg.get("magpie_max_inflight",
+                                    pcfg.get("magpie_max_inflight", 6)))
+        min_gap = float(ccfg.get("magpie_min_gap_s", 0.1))
+    elif cli:
+        max_inflight = int(ccfg.get("cli_max_inflight", 2))
+        min_gap = float(ccfg.get("cli_min_gap_s", 1.0))
+    else:
+        max_inflight = int(ccfg.get("api_max_inflight", 4))
+        min_gap = float(ccfg.get("api_min_gap_s", 0.25))
+    initial = int(ccfg.get("initial_inflight", 1))
+    rpm = 0
+    increase_after = 0
+    gap_explicit = False
+    source = "default"
+    if isinstance(e, dict):
+        source = "explicit"
+        max_inflight = int(e.get("max_inflight", max_inflight))
+        initial = int(e.get("initial_inflight", initial))
+        if "min_gap_s" in e:
+            min_gap = float(e["min_gap_s"])
+            gap_explicit = True
+        rpm = int(e.get("rpm", rpm))
+        increase_after = int(e.get("increase_after", increase_after))
+
+    ref = _PRIOR.get(provider, models)
+    prior_rpm = int(ref.rpm or 0)
+    prior_spacing = round(float(ref.spacing_s or 0.0), 3)
+    learned = round(float(ref.learned_spacing_s or 0.0), 3)
+    ref_spacing = float(ref.effective_spacing_s or 0.0)
+
+    if source != "explicit":
+        if prior_rpm > 0:
+            rpm = rpm or prior_rpm
+        if ref_spacing > 0 and not gap_explicit:
+            min_gap = max(min_gap, ref_spacing)
+        if learned > 0:
+            source = "learned"
+        elif ref.origin:
+            source = ref.origin
+    else:
+        if rpm > 0 and not gap_explicit:
+            min_gap = max(min_gap, 60.0 / float(rpm))
+        elif not gap_explicit and ref_spacing > 0:
+            min_gap = max(min_gap, ref_spacing)
+        if rpm == 0 and prior_rpm > 0:
+            rpm = prior_rpm
+
+    return _RES.ProviderLimit(
+        max_inflight=max(1, max_inflight),
+        initial_inflight=max(1, min(initial, max_inflight)),
+        rpm=max(0, rpm), min_gap_s=max(0.0, min_gap),
+        increase_after=max(0, increase_after),
+        prior_rpm=prior_rpm, prior_spacing_s=prior_spacing,
+        learned_spacing_s=learned, source=source)
+
+
 def _provider_limits(pcfg: dict,
                     grouping: list[tuple[str, str, dict]]) -> dict:
     """按供应商生成并发/节奏上限。
@@ -155,74 +230,13 @@ def _provider_limits(pcfg: dict,
     """
     ccfg = _concurrency_cfg(pcfg)
     explicit = ccfg.get("provider_limits") or {}
-    kinds: dict[str, list[str]] = {}
-    models_of: dict[str, list[str]] = {}
-    for _supply, provider, opts in grouping:
-        kinds.setdefault(provider, []).append(
-            str(opts.get("type") or "api").lower())
-        m = str(opts.get("model") or "").strip()
-        if m:
-            models_of.setdefault(provider, []).append(m)
+    kinds, models_of = _aggregate_kinds(grouping)
     out: dict[str, _RES.ProviderLimit] = {}
     for provider, ks in kinds.items():
-        cli = any(k in ("cli", "hermes", "command") for k in ks)
-        magpie = any(k == "magpie" for k in ks)
-        if magpie:
-            max_inflight = int(ccfg.get("magpie_max_inflight",
-                                        pcfg.get("magpie_max_inflight", 6)))
-            min_gap = float(ccfg.get("magpie_min_gap_s", 0.1))
-        elif cli:
-            max_inflight = int(ccfg.get("cli_max_inflight", 2))
-            min_gap = float(ccfg.get("cli_min_gap_s", 1.0))
-        else:
-            max_inflight = int(ccfg.get("api_max_inflight", 4))
-            min_gap = float(ccfg.get("api_min_gap_s", 0.25))
-        initial = int(ccfg.get("initial_inflight", 1))
-        rpm = 0
-        increase_after = 0
-        gap_explicit = False
-        source = "default"
         e = explicit.get(provider)
-        if isinstance(e, dict):
-            source = "explicit"
-            max_inflight = int(e.get("max_inflight", max_inflight))
-            initial = int(e.get("initial_inflight", initial))
-            if "min_gap_s" in e:
-                min_gap = float(e["min_gap_s"])
-                gap_explicit = True
-            rpm = int(e.get("rpm", rpm))
-            increase_after = int(e.get("increase_after", increase_after))
-
-        ref = _PRIOR.get(provider, models_of.get(provider) or [])
-        prior_rpm = int(ref.rpm or 0)
-        prior_spacing = round(float(ref.spacing_s or 0.0), 3)
-        learned = round(float(ref.learned_spacing_s or 0.0), 3)
-        ref_spacing = float(ref.effective_spacing_s or 0.0)
-
-        if source != "explicit":
-            if prior_rpm > 0:
-                rpm = rpm or prior_rpm
-            if ref_spacing > 0 and not gap_explicit:
-                min_gap = max(min_gap, ref_spacing)
-            if learned > 0:
-                source = "learned"
-            elif ref.origin:
-                source = ref.origin
-        else:
-            if rpm > 0 and not gap_explicit:
-                min_gap = max(min_gap, 60.0 / float(rpm))
-            elif not gap_explicit and ref_spacing > 0:
-                min_gap = max(min_gap, ref_spacing)
-            if rpm == 0 and prior_rpm > 0:
-                rpm = prior_rpm
-
-        out[provider] = _RES.ProviderLimit(
-            max_inflight=max(1, max_inflight),
-            initial_inflight=max(1, min(initial, max_inflight)),
-            rpm=max(0, rpm), min_gap_s=max(0.0, min_gap),
-            increase_after=max(0, increase_after),
-            prior_rpm=prior_rpm, prior_spacing_s=prior_spacing,
-            learned_spacing_s=learned, source=source)
+        models = models_of.get(provider) or []
+        out[provider] = _build_provider_limit(
+            provider, ks, models, e, ccfg, pcfg)
     return out
 
 
@@ -246,6 +260,61 @@ def _device_limit_fn(pcfg: dict):
             return None
 
     return _limit
+
+def _collect_driver_specs(drivers_cfg: dict, by_name: dict,
+                          specs: list, grouping: list) -> None:
+    for name, raw in drivers_cfg.items():
+        opts = raw if isinstance(raw, dict) else {"type": raw}
+        typ = str(opts.get("type") or name).strip().lower()
+        if typ == "shell":
+            continue
+        d = by_name.get(str(name)) or {}
+        if not d.get("available", True):
+            continue
+        try:
+            weight = max(0.01, float(opts.get("supply_weight") or 1.0))
+        except (TypeError, ValueError):  # noqa: swallow（坏权重按 1.0 处理，不影响建池）
+            weight = 1.0
+        try:
+            max_inflight = max(1, int(opts.get("supply_max_inflight")
+                                      or (2 if typ in ("cli", "hermes", "command") else 4)))
+        except (TypeError, ValueError):  # noqa: swallow（坏并发数退回类型默认）
+            max_inflight = 2 if typ in ("cli", "hermes", "command") else 4
+        provider = _provider_name(str(name), opts, d)
+        specs.append(_RES.Supply(str(name), kind=typ, provider=provider,
+                                 weight=weight, max_inflight=max_inflight))
+        grouping.append((str(name), provider, opts))
+
+
+def _collect_discovered_specs(reg: list, drivers_cfg: dict, pcfg: dict,
+                              specs: list, grouping: list) -> None:
+    if not pcfg.get("include_discovered", True):
+        return
+    for d in reg:
+        if d.get("kind") in ("cli", "hermes", "command") \
+                and d.get("available") and d["name"] not in drivers_cfg:
+            provider = _provider_name(d["name"], {}, d)
+            specs.append(_RES.Supply(
+                d["name"], kind="cli", provider=provider,
+                weight=float(pcfg.get("discovered_weight", 1.0)),
+                max_inflight=1))
+            grouping.append((d["name"], provider,
+                             {"type": "cli",
+                              "family": d.get("family") or ""}))
+
+
+def _collect_magpie_spec(pcfg: dict, specs: list, grouping: list) -> None:
+    try:
+        from agent_stack.gateways.model import magpie as _MAGPIE
+        if _MAGPIE.active():
+            specs.append(_RES.Supply(
+                "magpie", kind="magpie", provider="magpie",
+                weight=float(pcfg.get("magpie_weight", 1.5)),
+                max_inflight=int(pcfg.get("magpie_max_inflight", 6))))
+            grouping.append(("magpie", "magpie", {"type": "magpie"}))
+    except Exception:  # noqa: BLE001  # noqa: swallow（能力配置不可用 = 不加 Magpie 这一路）
+        pass
+
 
 def build_pool(cfg: dict | None = None, *, registry=None,
                include_magpie: bool = True) -> _RES.ConcurrentPool:
@@ -277,50 +346,10 @@ def build_pool(cfg: dict | None = None, *, registry=None,
     by_name = {d["name"]: d for d in reg}
     specs: list[_RES.Supply] = []
     grouping: list[tuple[str, str, dict]] = []
-    for name, raw in drivers_cfg.items():
-        opts = raw if isinstance(raw, dict) else {"type": raw}
-        typ = str(opts.get("type") or name).strip().lower()
-        if typ == "shell":
-            continue
-        d = by_name.get(str(name)) or {}
-        if not d.get("available", True):
-            continue
-        try:
-            weight = max(0.01, float(opts.get("supply_weight") or 1.0))
-        except (TypeError, ValueError):  # noqa: swallow（坏权重按 1.0 处理，不影响建池）
-            weight = 1.0
-        try:
-            max_inflight = max(1, int(opts.get("supply_max_inflight")
-                                      or (2 if typ in ("cli", "hermes", "command") else 4)))
-        except (TypeError, ValueError):  # noqa: swallow（坏并发数退回类型默认）
-            max_inflight = 2 if typ in ("cli", "hermes", "command") else 4
-        provider = _provider_name(str(name), opts, d)
-        specs.append(_RES.Supply(str(name), kind=typ, provider=provider,
-                                 weight=weight, max_inflight=max_inflight))
-        grouping.append((str(name), provider, opts))
-    if pcfg.get("include_discovered", True):
-        for d in reg:
-            if d.get("kind") in ("cli", "hermes", "command") \
-                    and d.get("available") and d["name"] not in drivers_cfg:
-                provider = _provider_name(d["name"], {}, d)
-                specs.append(_RES.Supply(
-                    d["name"], kind="cli", provider=provider,
-                    weight=float(pcfg.get("discovered_weight", 1.0)),
-                    max_inflight=1))
-                grouping.append((d["name"], provider,
-                                 {"type": "cli",
-                                  "family": d.get("family") or ""}))
+    _collect_driver_specs(drivers_cfg, by_name, specs, grouping)
+    _collect_discovered_specs(reg, drivers_cfg, pcfg, specs, grouping)
     if include_magpie:
-        try:
-            from agent_stack.gateways.model import magpie as _MAGPIE
-            if _MAGPIE.active():
-                specs.append(_RES.Supply(
-                    "magpie", kind="magpie", provider="magpie",
-                    weight=float(pcfg.get("magpie_weight", 1.5)),
-                    max_inflight=int(pcfg.get("magpie_max_inflight", 6))))
-                grouping.append(("magpie", "magpie", {"type": "magpie"}))
-        except Exception:  # noqa: BLE001  # noqa: swallow（能力配置不可用 = 不加 Magpie 这一路）
-            pass
+        _collect_magpie_spec(pcfg, specs, grouping)
     ccfg = _concurrency_cfg(pcfg)
     limits = _provider_limits(pcfg, grouping)
     pool = _RES.ConcurrentPool(

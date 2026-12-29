@@ -99,13 +99,8 @@ def _module_name(rel: str) -> str:
     return name[:-9] if name.endswith(".__init__") else name
 
 
-def coupling_graph(root: Path, *, max_files: int = 600) -> dict:
-    """Python 导入耦合图：边=模块间 import，hub=被多处依赖的共享状态。
-
-    只解析 AST 的 import 语句，不执行、不读正文进 prompt。相对导入
-    按包路径解析；解析不到的外部包不计边。返回有界摘要与每模块
-    出边（供接地信号算跨子 Unit 边界耦合，内部用）。
-    """
+def _index_py_files(root: Path, max_files: int) -> tuple[list[tuple[Path, str]],
+                                                          dict[str, str]]:
     modules: dict[str, str] = {}
     py_files: list[tuple[Path, str]] = []
     for path, name in _iter_files(root):
@@ -114,38 +109,58 @@ def coupling_graph(root: Path, *, max_files: int = 600) -> dict:
             modules[_module_name(name)] = name
             if name.startswith("src/"):
                 modules.setdefault(_module_name(name[4:]), name)
+    return py_files, modules
+
+
+def _resolve_file_imports(path: Path, name: str,
+                          modules: dict[str, str]) -> set[str] | None:
+    """解析单个文件的导入目标（按包名归一到仓库内模块）；坏文件返回 None。"""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8",
+                                        errors="replace"))
+    except (OSError, SyntaxError, ValueError):  # noqa: swallow（坏文件不进耦合图）
+        return None
+    full = _module_name(name)
+    package = full.rsplit(".", 1)[0] if "." in full else ""
+    targets: set[str] = set()
+    for node in ast.walk(tree):
+        imported: list[str] = []
+        if isinstance(node, ast.Import):
+            imported = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parts = package.split(".") if package else []
+                keep = parts[:len(parts) - node.level + 1] \
+                    if node.level > 1 else parts
+                base = ".".join([*keep, base] if base else keep)
+            imported = [base] if base else []
+            imported += [f"{base}.{a.name}" if base else a.name
+                         for a in node.names]
+        for mod in imported:
+            candidate = mod
+            while candidate:
+                if candidate in modules and modules[candidate] != name:
+                    targets.add(modules[candidate])
+                    break
+                candidate = candidate.rpartition(".")[0]
+    return targets
+
+
+def coupling_graph(root: Path, *, max_files: int = 600) -> dict:
+    """Python 导入耦合图：边=模块间 import，hub=被多处依赖的共享状态。
+
+    只解析 AST 的 import 语句，不执行、不读正文进 prompt。相对导入
+    按包路径解析；解析不到的外部包不计边。返回有界摘要与每模块
+    出边（供接地信号算跨子 Unit 边界耦合，内部用）。
+    """
+    py_files, modules = _index_py_files(root, max_files)
     edges: dict[str, list[str]] = {}
     indegree: dict[str, int] = {}
     for path, name in py_files:
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8",
-                                            errors="replace"))
-        except (OSError, SyntaxError, ValueError):  # noqa: swallow（坏文件不进耦合图）
+        targets = _resolve_file_imports(path, name, modules)
+        if targets is None:
             continue
-        full = _module_name(name)
-        package = full.rsplit(".", 1)[0] if "." in full else ""
-        targets: set[str] = set()
-        for node in ast.walk(tree):
-            imported: list[str] = []
-            if isinstance(node, ast.Import):
-                imported = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    parts = package.split(".") if package else []
-                    keep = parts[:len(parts) - node.level + 1] \
-                        if node.level > 1 else parts
-                    base = ".".join([*keep, base] if base else keep)
-                imported = [base] if base else []
-                imported += [f"{base}.{a.name}" if base else a.name
-                             for a in node.names]
-            for mod in imported:
-                candidate = mod
-                while candidate:
-                    if candidate in modules and modules[candidate] != name:
-                        targets.add(modules[candidate])
-                        break
-                    candidate = candidate.rpartition(".")[0]
         if targets:
             edges[name] = sorted(targets)
             for target in targets:
@@ -174,40 +189,64 @@ def _covers(prefix: str, path: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
+def _covered_edges(graph: dict, owners: list) -> list[tuple[str, str]]:
+    return [(src, dst) for src, dsts in graph["out_edges"].items()
+            for dst in dsts
+            if any(_covers(p, src) for ps in owners for p in ps)]
+
+
+def _owner_index(owners: list, path: str) -> int | None:
+    return next((i for i, ps in enumerate(owners)
+                 if any(_covers(p, path) for p in ps)), None)
+
+
+def _count_crossing(covered: list[tuple[str, str]], owners: list) -> int:
+    crossing = 0
+    for src, dst in covered:
+        src_owner = _owner_index(owners, src)
+        dst_owner = _owner_index(owners, dst)
+        if dst_owner is None or dst_owner != src_owner:
+            crossing += 1
+    return crossing
+
+
+def _shared_state_from_hubs(graph: dict, signals: dict,
+                           evidence: dict) -> None:
+    hub_dependents = sum(h["dependents"] for h in graph["hubs"])
+    signals["shared_state"] = round(min(
+        1.0, hub_dependents / max(1, graph["edges"])), 4)
+    evidence["coupling_basis"] = "no child write_set covers source"
+
+
+def _maybe_shared_hub_paths(graph: dict, owners: list, signals: dict,
+                           evidence: dict) -> None:
+    if "shared_state" in signals:
+        return
+    hub_paths = {h["path"] for h in graph["hubs"]
+                 if h["dependents"] >= 3}
+    if not hub_paths:
+        return
+    shared = sum(
+        1 for hub in hub_paths
+        if sum(1 for ps in owners
+               if any(_covers(p, hub) for p in ps)) != 1)
+    signals["shared_state"] = round(shared / len(hub_paths), 4)
+    evidence["shared_hubs"] = (
+        f"{shared}/{len(hub_paths)} hubs not owned by "
+        "exactly one child")
+
+
 def _analyze_coupling(graph: dict, owners: list, signals: dict,
                       evidence: dict) -> None:
-    covered = [(src, dst) for src, dsts in graph["out_edges"].items()
-               for dst in dsts
-               if any(_covers(p, src) for ps in owners for p in ps)]
+    covered = _covered_edges(graph, owners)
     if covered:
-        crossing = 0
-        for src, dst in covered:
-            src_owner = next((i for i, ps in enumerate(owners)
-                              if any(_covers(p, src) for p in ps)), None)
-            dst_owner = next((i for i, ps in enumerate(owners)
-                              if any(_covers(p, dst) for p in ps)), None)
-            if dst_owner is None or dst_owner != src_owner:
-                crossing += 1
+        crossing = _count_crossing(covered, owners)
         signals["coupling"] = round(crossing / len(covered), 4)
         evidence["coupling_basis"] = (
             f"{crossing}/{len(covered)} edges cross child boundary")
     else:
-        hub_dependents = sum(h["dependents"] for h in graph["hubs"])
-        signals["shared_state"] = round(min(
-            1.0, hub_dependents / max(1, graph["edges"])), 4)
-        evidence["coupling_basis"] = "no child write_set covers source"
-    if "shared_state" not in signals:
-        hub_paths = {h["path"] for h in graph["hubs"]
-                     if h["dependents"] >= 3}
-        if hub_paths:
-            shared = sum(
-                1 for hub in hub_paths
-                if sum(1 for ps in owners
-                       if any(_covers(p, hub) for p in ps)) != 1)
-            signals["shared_state"] = round(shared / len(hub_paths), 4)
-            evidence["shared_hubs"] = (
-                f"{shared}/{len(hub_paths)} hubs not owned by "
-                "exactly one child")
+        _shared_state_from_hubs(graph, signals, evidence)
+    _maybe_shared_hub_paths(graph, owners, signals, evidence)
 
 
 def _interface_clarity_signals(rows: list, signals: dict,

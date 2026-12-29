@@ -124,6 +124,36 @@ def _files_in(text: str) -> list[str]:
         str(text or ""))})
 
 
+def _score_topic(p: dict, words: set, low: str,
+                 named: list[str]) -> tuple[float, list, list[str]]:
+    inter = words & p["_words"]
+    # 分母用请求自己的词数：**请求里有多少能被这个 topic 解释**
+    score = len(inter) / max(1, len(words))
+    # 直接喊出项目名 → 强命中，不受分词影响
+    if p["name"] and p["name"] in low:
+        score = max(score, 0.9)
+    # 请求点名的文件正好在该 topic 工作区里 → 也算证据
+    hit_files = [f for f in named
+                 if any(f == x or f.endswith("/" + x) for x in p["files"])]
+    if hit_files:
+        score = max(score, 0.6)
+    return score, sorted(inter)[:8], hit_files
+
+
+def _classify_reason(kind: str, best: dict | None) -> tuple[str, str]:
+    # 归入阈值：0.34 大致相当于"请求里三分之一的词能被这个项目解释"。
+    # 低于它就建议新建——**塞错项目的代价远大于多建一个目录**。
+    if kind != "task":
+        return "", f"不是任务（kind={kind}），不需要建 topic"
+    if best and best["score"] >= 0.34:
+        return (best["name"],
+                f"和 {best['name']} 的重合度 {best['score']}"
+                f"（共同词：{'、'.join(best['shared'][:5]) or '项目名'}）")
+    return "", ("没有足够重合的现有项目"
+                + (f"（最高 {best['name']} {best['score']}）"
+                   if best else "（当前没有 topic）"))
+
+
 def classify(text: str) -> dict:
     """给出证据 + 一个建议。**不调模型。**"""
     t = str(text or "").strip()
@@ -141,36 +171,15 @@ def classify(text: str) -> dict:
     named = _files_in(t)
     scored = []
     for p in topics():
-        inter = words & p["_words"]
-        # 分母用请求自己的词数：**请求里有多少能被这个 topic 解释**
-        score = len(inter) / max(1, len(words))
-        # 直接喊出项目名 → 强命中，不受分词影响
-        if p["name"] and p["name"] in low:
-            score = max(score, 0.9)
-        # 请求点名的文件正好在该 topic 工作区里 → 也算证据
-        hit_files = [f for f in named
-                     if any(f == x or f.endswith("/" + x) for x in p["files"])]
-        if hit_files:
-            score = max(score, 0.6)
+        score, shared, hit_files = _score_topic(p, words, low, named)
         scored.append({**{k: v for k, v in p.items() if not k.startswith("_")},
                        "score": round(score, 3),
-                       "shared": sorted(inter)[:8],
+                       "shared": shared,
                        "shared_files": hit_files})
     scored.sort(key=lambda x: -x["score"])
     best = scored[0] if scored else None
 
-    # 归入阈值：0.34 大致相当于"请求里三分之一的词能被这个项目解释"。
-    # 低于它就建议新建——**塞错项目的代价远大于多建一个目录**。
-    if kind != "task":
-        topic, reason = "", f"不是任务（kind={kind}），不需要建 topic"
-    elif best and best["score"] >= 0.34:
-        topic = best["name"]
-        reason = (f"和 {best['name']} 的重合度 {best['score']}"
-                  f"（共同词：{'、'.join(best['shared'][:5]) or '项目名'}）")
-    else:
-        topic = ""
-        reason = ("没有足够重合的现有项目"
-                  + (f"（最高 {best['name']} {best['score']}）" if best else "（当前没有 topic）"))
+    topic, reason = _classify_reason(kind, best)
 
     return {
         "kind": kind,

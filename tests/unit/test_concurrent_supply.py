@@ -111,9 +111,11 @@ silent = [sys.executable, "-c", "import time; time.sleep(6)"]
 t0 = time.monotonic()
 r = ex.run(silent, timeout=8, stall_s=0.3)
 dt = time.monotonic() - t0
+# Windows 杀进程树走 taskkill（慢于 POSIX killpg），4 路并行 CI 上
+# 实测可达 ~2.5s；上限 4.5s 仍远早于 6s 静默进程自然结束与 8s 总超时。
 check("全程静默 → 早停而非干等总超时",
       r.rc == 124 and r.timed_out and r.stall_reason.startswith("no_activity_")
-      and dt < 2.5, (r.rc, r.stall_reason, round(dt, 2)))
+      and dt < 4.5, (r.rc, r.stall_reason, round(dt, 2)))
 thinking = [sys.executable, "-u", "-c",
             "import time;print('data: {\"delta\":{\"reasoning_content\":\"hmm\"}}',"
             "flush=True);time.sleep(1.0);"

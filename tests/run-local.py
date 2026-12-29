@@ -151,10 +151,18 @@ def _failure_detail(out: str) -> str:
         for _i, _l in enumerate(_lines):
             if _l.startswith(("FAIL:", "ERROR:")):
                 _pick.append(_l)
+                # Keep the actual reason (traceback tail / error message),
+                # not only AssertionError: Windows-only exceptions are often
+                # OSError/TypeError/RuntimeError and used to disappear.
+                _kept = 0
                 for _n in _lines[_i + 1:_i + 45]:
-                    if ("AssertionError" in _n or _n.startswith("AssertionError")
-                            or _n.startswith("Ran ")):
-                        _pick.append(_n.strip())
+                    if _n.startswith(("=", "-----")) and _kept:
+                        break
+                    if _n.strip():
+                        _pick.append(_n.rstrip())
+                        _kept += 1
+                    if _kept >= 24:
+                        break
         return ("[multi-failure]\n" + "\n".join(_pick[:60])
                 if _pick else out[trace_at:])
     if trace_at >= 0:

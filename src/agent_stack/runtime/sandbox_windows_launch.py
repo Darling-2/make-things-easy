@@ -1078,6 +1078,18 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
 
         apply_acl(sid, grants + denies, applied_paths)
         _debug(f"acl applied paths={len(applied_paths)} grants={len(grants)} denies={len(denies)}")
+        if os.environ.get("AGENT_STACK_LAUNCH_DEBUG"):
+            for entry in denies:
+                path = str(entry.get("path", ""))
+                if not path:
+                    continue
+                try:
+                    diag = subprocess.run(
+                        ["icacls", path], capture_output=True, text=True, timeout=5
+                    )
+                    print("FINAL " + diag.stdout.strip(), file=sys.stderr)
+                except OSError:  # noqa: swallow（仅调试阶段查看最终 DACL，失败不影响 ACL 结果）
+                    pass
 
         # Low Integrity 标签：只处理宿主侧、确实需要写且没有被显式 deny 的
         # 路径。会话临时根会整体删除，不需要改标签。

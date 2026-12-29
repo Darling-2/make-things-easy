@@ -1114,9 +1114,11 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
                     f"✗ {str(c)[:60]} rc=127 命令不可执行（环境问题，不记产物） {tail}"))
                 return False, "; ".join(details) + "||VERIFY_ENV"
             ok = r.returncode == 0
+            combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            # 取输出末尾：unittest/编译错误的真正原因在最后几行，取开头只会
+            # 看到启动器的提示行；成功时末尾同样是 "Ran N tests / OK"。
             tail = _verify_neutralize(
-                ((r.stdout or "") + (r.stderr or "")).strip()
-                .replace("\n", " ")[:100])
+                combined.replace("\n", " ")[-160:])
             details.append(_verify_neutralize(
                 f"{'✓' if ok else '✗'} {str(c)[:60]} "
                 f"rc={r.returncode} {tail}"))

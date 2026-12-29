@@ -64,6 +64,8 @@ from agent_stack import llm as LLM  # 模型中间件（唯一模型入口）
 from agent_stack import config as STACKCONF  # noqa: E402  密钥/敏感分区唯一入口
 from agent_stack.core import capabilities as CAP  # noqa: E402  角色能力唯一来源
 from agent_stack.core.jsonx import extract_json  # 纯 JSON 解析，住 core 层
+from agent_stack.ops import life_regression as LIFEREG  # noqa: E402
+from agent_stack.ops.life_regression import canary_regression  # noqa: E402,F401
 from agent_stack.ops.verdicts import (  # noqa: E402  裁决纯函数，住 ops 层
     _EXCUSE_RE, _INPUT_MISSING_RE, _REAL_HUMAN_RE, _SKILL_PUNT_RE,
     judge_lost_input, manual_verdict, merge_audit_rounds)
@@ -2329,93 +2331,6 @@ def canary_snapshot(out: Path | None = None) -> dict:
     return {str(r.get("id")): bool(r.get("ok")) for r in rows if isinstance(r, dict)}
 
 
-def canary_regression(pre: dict, post: dict) -> list[str]:
-    """改动前通过、改动后失败的项。**这才是"退化"的定义。**
-
-    不是"改动后和存好的基线不一样"——后者会把期间任何一次抖动都算到
-    这次改动头上。实测 2026-11-02 06:17：一次 `verdict=pass conf=0.95`
-    的改动被一条本来就时好时坏的 `invariants` 挡住回滚，而同一个文件
-    放回去跑 `canary check` 是 8/8 全过。
-
-    抽成纯函数是为了能在测试里直接喂两套快照——真跑金丝雀要 11 秒，
-    而且结果受运行时状态影响，测不出确定的东西。
-    """
-    return sorted(k for k, v in (post or {}).items()
-                  if not v and (pre or {}).get(k) is True)
-
-
-def _run_test_core(t: Path) -> tuple[bool, str, int]:
-    try:
-        r = PEXEC.run([sys.executable, str(t)], capture_output=True,
-                           text=True, timeout=300, cwd=str(STACK),
-                           env={**os.environ, "LIFE_IN_REGRESSION": "1"})
-        out = (r.stdout or "") + (r.stderr or "")
-    except Exception as exc:  # noqa: BLE001
-        return False, f"回归测试跑不起来：{type(exc).__name__}", 0
-    m = re.search(r"通过 (\d+) / 失败 (\d+)", out)
-    if not m:
-        return False, "回归测试输出无法解析（可能崩了）", 0
-    passed, failed = int(m.group(1)), int(m.group(2))
-    if failed:
-        bad = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("✗")][:3]
-        return False, f"回归失败 {failed} 项：{'; '.join(bad)}", passed
-    return True, "", passed
-
-
-def _check_privilege_invariants(inv: Path) -> tuple[bool, str]:
-    if not inv.exists():
-        return True, ""
-    try:
-        r2 = PEXEC.run([sys.executable, str(inv)], capture_output=True,
-                       text=True, timeout=180, cwd=str(STACK),
-                       env={**os.environ, "LIFE_IN_REGRESSION": "1"})
-        out2 = (r2.stdout or "") + (r2.stderr or "")
-        if r2.returncode != 0:
-            bad = [ln.strip() for ln in out2.splitlines()
-                   if ln.strip().startswith("✗")][:3]
-            return False, (f"特权不变量失败：{'; '.join(bad) or out2[-200:]}")
-    except Exception as exc:  # noqa: BLE001
-        return False, f"特权不变量跑不起来：{type(exc).__name__}"
-    return True, ""
-
-
-def _canary_check() -> tuple[bool, str]:
-    try:
-        c = PEXEC.run([sys.executable, str(STACK / "scripts" / "canary.py"), "check"],
-                           capture_output=True, text=True, timeout=300, cwd=str(STACK))
-        cwhy = ((c.stdout or "") + (c.stderr or "")).strip().splitlines()
-        ctail = cwhy[-1] if cwhy else "（无输出）"
-        if c.returncode == 2:
-            return False, f"金丝雀退化：{ctail[:160]}"
-        if c.returncode != 0:
-            # canary.py 的 check 只会返回 0 或 2；返回别的值是它自己崩了。
-            # 崩了不等于通过——这条闸门守着"能不能改代码"，报"通过"就是假绿。
-            return False, (f"金丝雀检查自身失败（rc={c.returncode}）："
-                           f"{ctail[:160] or '（无输出）'}")
-    except Exception as exc:  # noqa: BLE001
-        print(f"! 金丝雀跑不起来：{type(exc).__name__}: {exc}",
-              file=sys.stderr, flush=True)
-        return False, f"金丝雀跑不起来：{type(exc).__name__}: {exc}"
-    return True, ""
-
-
-def _canary_gate(pre: dict | None, post: dict | None, passed: int,
-                 base: int) -> tuple[bool, str]:
-    if pre and post:
-        bad = canary_regression(pre, post)
-        if bad:
-            return False, f"金丝雀退化（改动前通过、改动后失败）：{'、'.join(bad[:3])}"
-        fixed = [k for k, v in pre.items() if not v and post.get(k) is True]
-        tail = f"，另有 {len(fixed)} 条改动前就不稳、这次反而过了" if fixed else ""
-        return True, (f"回归通过 {passed} 项（基线 {base or passed}）"
-                      f"+ 金丝雀无退化（前后各 {len(post)} 条{tail}）")
-    # 拿不到 pre（快照命令失败）：退回和存好的基线比，宁可严一点
-    ok, why = _canary_check()
-    if not ok:
-        return False, why
-    return True, f"回归通过 {passed} 项（基线 {base or passed}）+ 金丝雀通过"
-
-
 def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, str]:
     """held-out gate：核心测试必须 0 失败，且通过数不低于基线。
 
@@ -2437,7 +2352,7 @@ def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, 
     t = STACK / "tests" / "test-core.py"
     if not t.exists():
         return True, "没有 test-core，跳过回归"
-    ok, why, passed = _run_test_core(t)
+    ok, why, passed = LIFEREG.run_test_core(STACK, t)
     if not ok:
         return False, why
 
@@ -2447,7 +2362,8 @@ def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, 
     # 而这条只在事后测试里才发现，那中间这些改动已经**自主合并**进主线了。
     # 冻结区（frozen.json）挡得住"直接改那几个文件"，挡不住"改了别的文件
     # 之后特权路径的行为变了"——只有行为断言挡得住。所以它和 test-core 同级。
-    ok, why = _check_privilege_invariants(STACK / "tests" / "invariants-privilege.py")
+    ok, why = LIFEREG.check_privilege_invariants(
+        STACK, STACK / "tests" / "invariants-privilege.py")
     if not ok:
         return False, why
 
@@ -2463,7 +2379,7 @@ def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, 
     # 期间任何一次抖动都记在这次改动头上，而这条链路本来就窄，被抖掉一次
     # 就等于一整轮白跑。
     post = canary_snapshot()
-    return _canary_gate(pre, post, passed, base)
+    return LIFEREG.canary_gate(pre, post, passed, base, stack=STACK)
 
 
 def baseline_ok(passed: int, base: int) -> tuple[bool, str]:

@@ -35,12 +35,9 @@ def _resolve_ref(ref: str, name_to_id: dict[str, str]) -> str:
     return name_to_id.get(ref, ref)
 
 
-def build_bundle(decision: dict, children: list[dict],
-                 made: list | None = None) -> dict:
-    """从 C4 决策与已创建子 Unit 生成契约 v1 与导出承诺。"""
+def _bundle_name_map(specs: list[dict], made_rows: list) -> dict[str, str]:
+    """名字/ID → 真实子 Unit ID 的解析表（优先取已创建的子 Unit ID）。"""
     name_to_id: dict[str, str] = {}
-    specs = [c for c in (children or []) if isinstance(c, dict)]
-    made_rows = list(made or [])
     for idx, spec in enumerate(specs):
         name = _name(spec)
         uid = str(spec.get("unit_id") or "").strip()
@@ -50,6 +47,11 @@ def build_bundle(decision: dict, children: list[dict],
             name_to_id[name] = uid
         if uid:
             name_to_id[uid] = uid
+    return name_to_id
+
+
+def _bundle_contracts(decision: dict, name_to_id: dict[str, str]) -> list[dict]:
+    """把 C4 决策里的兄弟接口契约解析成 ID 并补默认 key/version。"""
     contracts: list[dict] = []
     for row in decision.get("contracts") or []:
         if not isinstance(row, dict):
@@ -62,11 +64,24 @@ def build_bundle(decision: dict, children: list[dict],
             item["provider_id"], item["consumer_id"],
             item.get("interface_name", "")))
         contracts.append(item)
+    return contracts
+
+
+def _child_uid(spec: dict, name_to_id: dict[str, str]) -> str:
+    """子 Unit 的解析后 ID；解析不到时退回名字本身。"""
+    name = _name(spec)
+    return (name_to_id.get(name)
+            or name_to_id.get(str(spec.get("unit_id") or "")) or name)
+
+
+def _bundle_exports(specs: list[dict], name_to_id: dict[str, str]
+                    ) -> tuple[list[dict], dict[str, list[dict]]]:
+    """收集子 Unit 的导出承诺与消费声明。"""
     exports: list[dict] = []
     consume_by_child: dict[str, list[dict]] = {}
     for spec in specs:
         name = _name(spec)
-        uid = name_to_id.get(name) or name_to_id.get(str(spec.get("unit_id") or "")) or name
+        uid = _child_uid(spec, name_to_id)
         for item in spec.get("exports") or []:
             if not isinstance(item, dict):
                 continue
@@ -94,7 +109,13 @@ def build_bundle(decision: dict, children: list[dict],
                 if expected:
                     dep["expected_version"] = expected
                 consume_by_child.setdefault(uid, []).append(dep)
-    # 把消费方补进 export.consumers，并补默认兄弟接口契约。
+    return exports, consume_by_child
+
+
+def _wire_export_consumers(exports: list[dict],
+                           consume_by_child: dict[str, list[dict]],
+                           contracts: list[dict]) -> None:
+    """把消费方补进 export.consumers，并补默认兄弟接口契约。"""
     for exp in exports:
         for cid, items in consume_by_child.items():
             for item in items:
@@ -111,10 +132,14 @@ def build_bundle(decision: dict, children: list[dict],
                             "kind": "export", "key": AGC.contract_key(
                                 exp["provider_id"], cid, exp["key"]),
                         })
-    # 兄弟依赖默认生成一条接口契约（仅接口可见）。
+
+
+def _add_dependency_contracts(specs: list[dict], name_to_id: dict[str, str],
+                              contracts: list[dict]) -> None:
+    """兄弟依赖默认生成一条接口契约（仅接口可见）。"""
     for spec in specs:
         name = _name(spec)
-        uid = name_to_id.get(name) or name_to_id.get(str(spec.get("unit_id") or "")) or name
+        uid = _child_uid(spec, name_to_id)
         for dep in spec.get("depends_on") or []:
             provider = _resolve_ref(dep, name_to_id)
             if not provider or provider == uid:
@@ -128,9 +153,20 @@ def build_bundle(decision: dict, children: list[dict],
                 "kind": "dependency", "key": AGC.contract_key(
                     provider, uid, f"dep:{name or uid}"),
             })
+
+
+def build_bundle(decision: dict, children: list[dict],
+                 made: list | None = None) -> dict:
+    """从 C4 决策与已创建子 Unit 生成契约 v1 与导出承诺。"""
+    specs = [c for c in (children or []) if isinstance(c, dict)]
+    made_rows = list(made or [])
+    name_to_id = _bundle_name_map(specs, made_rows)
+    contracts = _bundle_contracts(decision, name_to_id)
+    exports, consume_by_child = _bundle_exports(specs, name_to_id)
+    _wire_export_consumers(exports, consume_by_child, contracts)
+    _add_dependency_contracts(specs, name_to_id, contracts)
     return {"version": 1, "contracts": contracts, "exports": exports,
             "name_to_id": name_to_id, "consume_by_child": consume_by_child}
-
 
 def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
                        children: list[dict], made: list) -> dict:

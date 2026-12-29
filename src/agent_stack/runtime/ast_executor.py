@@ -1509,6 +1509,117 @@ def evaluate_delete(
             raise InterpreterError(f"Deletion of {type(target).__name__} targets is not supported")
 
 
+#: evaluate_ast 的直接派发表：节点类型 → 同签名的求值函数（(node, state,
+#: static_tools, custom_tools, authorized_imports)）。表外节点走下面两个
+#: 小助手：字面量/容器一类、控制流/语句一类。
+_EVAL_DIRECT = (
+    (ast.Assign, evaluate_assign),
+    (ast.AnnAssign, evaluate_annassign),
+    (ast.AugAssign, evaluate_augassign),
+    (ast.Call, evaluate_call),
+    (ast.GeneratorExp, evaluate_generatorexp),
+    (ast.ListComp, evaluate_listcomp),
+    (ast.DictComp, evaluate_dictcomp),
+    (ast.SetComp, evaluate_setcomp),
+    (ast.UnaryOp, evaluate_unaryop),
+    (ast.BoolOp, evaluate_boolop),
+    (ast.BinOp, evaluate_binop),
+    (ast.Compare, evaluate_condition),
+    (ast.Lambda, evaluate_lambda),
+    (ast.FunctionDef, evaluate_function_def),
+    (ast.For, evaluate_for),
+    (ast.If, evaluate_if),
+    (ast.Subscript, evaluate_subscript),
+    (ast.Name, evaluate_name),
+    (ast.Attribute, evaluate_attribute),
+    (ast.While, evaluate_while),
+    (ast.ClassDef, evaluate_class_def),
+    (ast.Try, evaluate_try),
+    (ast.Raise, evaluate_raise),
+    (ast.Assert, evaluate_assert),
+    (ast.With, evaluate_with),
+    (ast.Delete, evaluate_delete),
+)
+
+#: 字面量/容器类节点未被处理时的哨兵（与任何合法求值结果都不冲突）。
+_UNHANDLED_NODE = object()
+
+
+def _evaluate_literal_node(
+    expression: ast.AST,
+    state: dict[str, Any],
+    static_tools: dict[str, Callable],
+    custom_tools: dict[str, Callable],
+    authorized_imports: list[str],
+):
+    """字面量/容器/表达式值类节点；不是这类节点返回哨兵。"""
+    params = (state, static_tools, custom_tools, authorized_imports)
+    if isinstance(expression, ast.Constant):
+        return expression.value
+    if isinstance(expression, ast.Tuple):
+        return tuple((evaluate_ast(elt, *params) for elt in expression.elts))
+    if isinstance(expression, ast.List):
+        return [evaluate_ast(elt, *params) for elt in expression.elts]
+    if isinstance(expression, ast.Set):
+        return set((evaluate_ast(elt, *params) for elt in expression.elts))
+    if isinstance(expression, ast.Dict):
+        # Dict -> evaluate all keys and values
+        keys = (evaluate_ast(k, *params) for k in expression.keys)
+        values = (evaluate_ast(v, *params) for v in expression.values)
+        return dict(zip(keys, values))
+    if isinstance(expression, ast.JoinedStr):
+        return "".join([str(evaluate_ast(v, *params)) for v in expression.values])
+    if isinstance(expression, ast.FormattedValue):
+        # Formatted value (part of f-string) -> evaluate the content and format it
+        value = evaluate_ast(expression.value, *params)
+        if not expression.format_spec:
+            return value
+        format_spec = evaluate_ast(expression.format_spec, *params)
+        return format(value, format_spec)
+    if isinstance(expression, ast.IfExp):
+        test_val = evaluate_ast(expression.test, *params)
+        if test_val:
+            return evaluate_ast(expression.body, *params)
+        return evaluate_ast(expression.orelse, *params)
+    if isinstance(expression, ast.Slice):
+        return slice(
+            evaluate_ast(expression.lower, *params) if expression.lower is not None else None,
+            evaluate_ast(expression.upper, *params) if expression.upper is not None else None,
+            evaluate_ast(expression.step, *params) if expression.step is not None else None,
+        )
+    return _UNHANDLED_NODE
+
+
+def _evaluate_misc_node(
+    expression: ast.AST,
+    state: dict[str, Any],
+    static_tools: dict[str, Callable],
+    custom_tools: dict[str, Callable],
+    authorized_imports: list[str],
+):
+    """控制流/语句/透传类节点；其余一律拒绝（与原实现一致）。"""
+    params = (state, static_tools, custom_tools, authorized_imports)
+    if isinstance(expression, ast.Expr):
+        return evaluate_ast(expression.value, *params)
+    if isinstance(expression, ast.Starred):
+        return evaluate_ast(expression.value, *params)
+    if isinstance(expression, ast.Break):
+        raise BreakException()
+    if isinstance(expression, ast.Continue):
+        raise ContinueException()
+    if isinstance(expression, (ast.Import, ast.ImportFrom)):
+        return evaluate_import(expression, state, authorized_imports)
+    if isinstance(expression, ast.Return):
+        raise ReturnException(
+            evaluate_ast(expression.value, *params) if expression.value else None)
+    if isinstance(expression, ast.Pass):
+        return None
+    if hasattr(ast, "Index") and isinstance(expression, ast.Index):
+        return evaluate_ast(expression.value, *params)
+    # For now we refuse anything else. Let's add things as we need them.
+    raise InterpreterError(f"{expression.__class__.__name__} is not supported.")
+
+
 @safer_eval
 def evaluate_ast(
     expression: ast.AST,
@@ -1543,127 +1654,13 @@ def evaluate_ast(
         )
     state["_operations_count"]["counter"] += 1
     common_params = (state, static_tools, custom_tools, authorized_imports)
-    if isinstance(expression, ast.Assign):
-        # Assignment -> we evaluate the assignment which should update the state
-        # We return the variable assigned as it may be used to determine the final result.
-        return evaluate_assign(expression, *common_params)
-    elif isinstance(expression, ast.AnnAssign):
-        return evaluate_annassign(expression, *common_params)
-    elif isinstance(expression, ast.AugAssign):
-        return evaluate_augassign(expression, *common_params)
-    elif isinstance(expression, ast.Call):
-        # Function call -> we return the value of the function call
-        return evaluate_call(expression, *common_params)
-    elif isinstance(expression, ast.Constant):
-        # Constant -> just return the value
-        return expression.value
-    elif isinstance(expression, ast.Tuple):
-        return tuple((evaluate_ast(elt, *common_params) for elt in expression.elts))
-    elif isinstance(expression, ast.GeneratorExp):
-        return evaluate_generatorexp(expression, *common_params)
-    elif isinstance(expression, ast.ListComp):
-        return evaluate_listcomp(expression, *common_params)
-    elif isinstance(expression, ast.DictComp):
-        return evaluate_dictcomp(expression, *common_params)
-    elif isinstance(expression, ast.SetComp):
-        return evaluate_setcomp(expression, *common_params)
-    elif isinstance(expression, ast.UnaryOp):
-        return evaluate_unaryop(expression, *common_params)
-    elif isinstance(expression, ast.Starred):
-        return evaluate_ast(expression.value, *common_params)
-    elif isinstance(expression, ast.BoolOp):
-        # Boolean operation -> evaluate the operation
-        return evaluate_boolop(expression, *common_params)
-    elif isinstance(expression, ast.Break):
-        raise BreakException()
-    elif isinstance(expression, ast.Continue):
-        raise ContinueException()
-    elif isinstance(expression, ast.BinOp):
-        # Binary operation -> execute operation
-        return evaluate_binop(expression, *common_params)
-    elif isinstance(expression, ast.Compare):
-        # Comparison -> evaluate the comparison
-        return evaluate_condition(expression, *common_params)
-    elif isinstance(expression, ast.Lambda):
-        return evaluate_lambda(expression, *common_params)
-    elif isinstance(expression, ast.FunctionDef):
-        return evaluate_function_def(expression, *common_params)
-    elif isinstance(expression, ast.Dict):
-        # Dict -> evaluate all keys and values
-        keys = (evaluate_ast(k, *common_params) for k in expression.keys)
-        values = (evaluate_ast(v, *common_params) for v in expression.values)
-        return dict(zip(keys, values))
-    elif isinstance(expression, ast.Expr):
-        # Expression -> evaluate the content
-        return evaluate_ast(expression.value, *common_params)
-    elif isinstance(expression, ast.For):
-        # For loop -> execute the loop
-        return evaluate_for(expression, *common_params)
-    elif isinstance(expression, ast.FormattedValue):
-        # Formatted value (part of f-string) -> evaluate the content and format it
-        value = evaluate_ast(expression.value, *common_params)
-        # Early return if no format spec
-        if not expression.format_spec:
-            return value
-        # Apply format specification
-        format_spec = evaluate_ast(expression.format_spec, *common_params)
-        return format(value, format_spec)
-    elif isinstance(expression, ast.If):
-        # If -> execute the right branch
-        return evaluate_if(expression, *common_params)
-    elif hasattr(ast, "Index") and isinstance(expression, ast.Index):
-        return evaluate_ast(expression.value, *common_params)
-    elif isinstance(expression, ast.JoinedStr):
-        return "".join([str(evaluate_ast(v, *common_params)) for v in expression.values])
-    elif isinstance(expression, ast.List):
-        # List -> evaluate all elements
-        return [evaluate_ast(elt, *common_params) for elt in expression.elts]
-    elif isinstance(expression, ast.Name):
-        # Name -> pick up the value in the state
-        return evaluate_name(expression, *common_params)
-    elif isinstance(expression, ast.Subscript):
-        # Subscript -> return the value of the indexing
-        return evaluate_subscript(expression, *common_params)
-    elif isinstance(expression, ast.IfExp):
-        test_val = evaluate_ast(expression.test, *common_params)
-        if test_val:
-            return evaluate_ast(expression.body, *common_params)
-        else:
-            return evaluate_ast(expression.orelse, *common_params)
-    elif isinstance(expression, ast.Attribute):
-        return evaluate_attribute(expression, *common_params)
-    elif isinstance(expression, ast.Slice):
-        return slice(
-            evaluate_ast(expression.lower, *common_params) if expression.lower is not None else None,
-            evaluate_ast(expression.upper, *common_params) if expression.upper is not None else None,
-            evaluate_ast(expression.step, *common_params) if expression.step is not None else None,
-        )
-    elif isinstance(expression, ast.While):
-        return evaluate_while(expression, *common_params)
-    elif isinstance(expression, (ast.Import, ast.ImportFrom)):
-        return evaluate_import(expression, state, authorized_imports)
-    elif isinstance(expression, ast.ClassDef):
-        return evaluate_class_def(expression, *common_params)
-    elif isinstance(expression, ast.Try):
-        return evaluate_try(expression, *common_params)
-    elif isinstance(expression, ast.Raise):
-        return evaluate_raise(expression, *common_params)
-    elif isinstance(expression, ast.Assert):
-        return evaluate_assert(expression, *common_params)
-    elif isinstance(expression, ast.With):
-        return evaluate_with(expression, *common_params)
-    elif isinstance(expression, ast.Set):
-        return set((evaluate_ast(elt, *common_params) for elt in expression.elts))
-    elif isinstance(expression, ast.Return):
-        raise ReturnException(evaluate_ast(expression.value, *common_params) if expression.value else None)
-    elif isinstance(expression, ast.Pass):
-        return None
-    elif isinstance(expression, ast.Delete):
-        return evaluate_delete(expression, *common_params)
-    else:
-        # For now we refuse anything else. Let's add things as we need them.
-        raise InterpreterError(f"{expression.__class__.__name__} is not supported.")
-
+    for node_type, handler in _EVAL_DIRECT:
+        if isinstance(expression, node_type):
+            return handler(expression, *common_params)
+    result = _evaluate_literal_node(expression, *common_params)
+    if result is not _UNHANDLED_NODE:
+        return result
+    return _evaluate_misc_node(expression, *common_params)
 
 class FinalAnswerException(BaseException):
     """Exception raised when final_answer is called.

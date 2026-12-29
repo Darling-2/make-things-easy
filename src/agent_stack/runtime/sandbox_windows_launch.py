@@ -45,8 +45,10 @@ from .sandbox_windows import (
     CREATE_UNICODE_ENVIRONMENT,
     DENY_ACCESS,
     EXTENDED_STARTUPINFO_PRESENT,
+    FILE_READ_DATA,
     FULL_GRANT_MASK,
     GENERIC_ALL,
+    READ_GRANT_MASK,
     GENERIC_READ,
     GENERIC_WRITE,
     GRANT_ACCESS,
@@ -262,6 +264,28 @@ def _api():
     advapi32.SetEntriesInAclW.argtypes = [
         DWORD, ctypes.POINTER(_EXPLICIT_ACCESS), c_void_p,
         ctypes.POINTER(c_void_p),
+    ]
+    advapi32.InitializeAcl.restype = BOOL
+    advapi32.InitializeAcl.argtypes = [c_void_p, DWORD, DWORD]
+    advapi32.AddAce.restype = BOOL
+    advapi32.AddAce.argtypes = [
+        c_void_p, DWORD, DWORD, c_void_p, DWORD
+    ]
+    advapi32.AddAccessAllowedAceEx.restype = BOOL
+    advapi32.AddAccessAllowedAceEx.argtypes = [
+        c_void_p, DWORD, DWORD, DWORD, c_void_p
+    ]
+    advapi32.GetSecurityDescriptorLength.restype = DWORD
+    advapi32.GetSecurityDescriptorLength.argtypes = [c_void_p]
+    advapi32.GetSecurityDescriptorControl.restype = BOOL
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        c_void_p, ctypes.POINTER(ctypes.c_ushort),
+        ctypes.POINTER(DWORD),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        c_void_p, ctypes.POINTER(BOOL), ctypes.POINTER(c_void_p),
+        ctypes.POINTER(BOOL),
     ]
     advapi32.GetAce.restype = BOOL
     advapi32.GetAce.argtypes = [c_void_p, DWORD, ctypes.POINTER(c_void_p)]
@@ -496,25 +520,162 @@ def _dacl_grants_appcontainer_read(path: str) -> bool:
             kernel32.LocalFree(sd)
 
 
+PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+
+
+def _snapshot_dacl(path: str) -> tuple[bytes, bool]:
+    """Save raw DACL security descriptor bytes and protection flag."""
+    advapi32, kernel32 = _api()[1], _api()[2]
+    _, sd = _get_dacl(path)
+    if not sd.value:
+        raise RuntimeError(f"GetNamedSecurityInfoW({path}) 无安全描述符")
+    try:
+        size = int(advapi32.GetSecurityDescriptorLength(sd))
+        raw = ctypes.string_at(sd, size)
+        control = ctypes.c_ushort()
+        revision = DWORD()
+        if not advapi32.GetSecurityDescriptorControl(
+            sd, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            raise RuntimeError(f"GetSecurityDescriptorControl({path}) 失败")
+        return raw, bool(control.value & 0x1000)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def _restore_dacl(path: str, raw: bytes, was_protected: bool) -> None:
+    advapi32 = _api()[1]
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    present = BOOL()
+    dacl = c_void_p()
+    defaulted = BOOL()
+    if not advapi32.GetSecurityDescriptorDacl(
+        buf, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+    ):
+        raise RuntimeError(f"GetSecurityDescriptorDacl({path}) 失败")
+    flags = 0x00000004 | (
+        PROTECTED_DACL_SECURITY_INFORMATION if was_protected
+        else UNPROTECTED_DACL_SECURITY_INFORMATION
+    )
+    rc = advapi32.SetNamedSecurityInfoW(
+        _win32_path(path), 1, flags, None, None,
+        dacl if present.value else None, None,
+    )
+    if rc != 0:
+        _raise_win32(rc, f"SetNamedSecurityInfoW(restore {path})")
+
+
+def _apply_protected_dacl(
+    sid: c_void_p, path: str, *, is_dir: bool, read_only_allow: bool
+) -> None:
+    """Replace DACL with a protected copy, optionally granting read-only SID.
+
+    AppContainer 的 deny ACE 对 Package SID 不生效（访问检查只对宿主用户/组
+    做拒绝判断）；要让只读/隐藏路径生效，只能把对象 DACL 设为受保护并重建：
+    保留原显式/继承 ACE（去掉 INHERITED 标志）保证宿主访问，再按需给
+    AppContainer SID 只读 ACE（隐藏时不加任何 Package SID allow）。
+    """
+    advapi32, kernel32 = _api()[1], _api()[2]
+    old_acl, sd = _get_dacl(path)
+    if not old_acl.value:
+        if sd.value:
+            kernel32.LocalFree(sd)
+        raise RuntimeError(f"GetNamedSecurityInfoW({path}) 无 DACL")
+    try:
+        info = _ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(
+            old_acl, ctypes.byref(info), ctypes.sizeof(info), 2
+        ):
+            raise RuntimeError(f"GetAclInformation({path}) 失败")
+        buffer_size = 65536
+        new_acl = ctypes.create_string_buffer(buffer_size)
+        if not advapi32.InitializeAcl(new_acl, buffer_size, 2):
+            raise RuntimeError(f"InitializeAcl({path}) 失败")
+        for index in range(int(info.AceCount)):
+            ace_ptr = c_void_p()
+            if not advapi32.GetAce(old_acl, index, ctypes.byref(ace_ptr)):
+                continue
+            if not ace_ptr.value:
+                continue
+            header = ctypes.cast(
+                ace_ptr, ctypes.POINTER(_ACE_HEADER)
+            ).contents
+            ace_size = int(header.AceSize)
+            raw_ace = ctypes.string_at(ace_ptr.value, ace_size)
+            if header.AceType in (0, 1) and advapi32.EqualSid(
+                sid, c_void_p(ace_ptr.value + 8)
+            ):
+                continue
+            mutable = ctypes.create_string_buffer(raw_ace, ace_size)
+            mutable[1] = bytes([mutable.raw[1] & ~0x10])
+            if not advapi32.AddAce(
+                new_acl, 2, 0xFFFFFFFF, mutable, ace_size
+            ):
+                raise RuntimeError(f"AddAce({path}) 失败")
+        if read_only_allow:
+            inherit_flags = 0x3 if is_dir else 0  # OI|CI
+            if not advapi32.AddAccessAllowedAceEx(
+                new_acl, 2, inherit_flags, READ_GRANT_MASK, sid
+            ):
+                raise RuntimeError(f"AddAccessAllowedAceEx({path}) 失败")
+        rc = advapi32.SetNamedSecurityInfoW(
+            _win32_path(path), 1,
+            0x00000004 | PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, ctypes.cast(new_acl, c_void_p), None,
+        )
+        if rc != 0:
+            _raise_win32(rc, f"SetNamedSecurityInfoW(protected {path})")
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+
+
 def apply_acl(
     sid: c_void_p,
     entries: list[dict[str, Any]],
     applied: list[str] | None = None,
+    protected_restores: list[tuple[str, bytes, bool]] | None = None,
 ) -> list[str]:
     """按 SID 合并 allow/deny ACE；成功处理的路径实时写入 ``applied``。"""
     _, advapi32, kernel32 = _api()
     if applied is None:
         applied = []
+    if protected_restores is None:
+        protected_restores = []
 
-    # 先写全部 grant，再写 deny：给父目录写可继承 ACE 会触发 NTFS 向子项
-    # 传播并重写入继承 ACE；若 deny 先落盘，随后父目录传播可能覆盖/重排
-    # 子项 DACL。把拒绝放到最后，确保显式 deny 是最终 DACL 的有效项。
-    ordered = sorted(entries, key=lambda e: 1 if e.get("deny") else 0)
-    for entry in ordered:
+    # 先处理受保护 DACL 的 deny/只读/hide 路径，再写普通 grant：必须
+    # 在父目录可继承写 ACE 传播之前把目标设为 SE_DACL_PROTECTED，否则
+    # 父目录的写权限会先继承到子项，而 AppContainer 的 deny ACE 对
+    # Package SID 又不生效（只读文件会被写成功）。退出时按快照恢复。
+    deny_entries = [e for e in entries if e.get("deny")]
+    grant_entries = [e for e in entries if not e.get("deny")]
+    for entry in deny_entries:
         path = entry["path"]
         if not Path(path).exists():
-            # 缺失路径没有 DACL 可写；调用方应在 prepare 阶段创建显式可写
-            # 文件/目录。只读/隐藏路径缺失时子进程本来也会得到“不存在”。
+            print(
+                f"[agent-stack-windows] 跳过不存在路径的 ACL：{path}",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            is_dir = Path(path).is_dir()
+        except OSError:  # noqa: swallow（无法判断类型时按计划继承标志处理）
+            is_dir = entry.get("expected_kind") == "dir"
+        mask = int(entry.get("mask", WRITE_DENY_MASK))
+        hide = bool(mask & FILE_READ_DATA)
+        _debug(f"acl start protected {'hide' if hide else 'readonly'} {path}")
+        raw, was_protected = _snapshot_dacl(path)
+        _apply_protected_dacl(
+            sid, path, is_dir=is_dir, read_only_allow=not hide
+        )
+        protected_restores.append((path, raw, was_protected))
+        _debug(f"acl end protected {path}")
+        applied.append(path)
+
+    for entry in sorted(grant_entries, key=lambda e: e["path"].lower()):
+        path = entry["path"]
+        if not Path(path).exists():
             print(
                 f"[agent-stack-windows] 跳过不存在路径的 ACL：{path}",
                 file=sys.stderr,
@@ -526,8 +687,7 @@ def apply_acl(
             is_dir = entry.get("expected_kind") == "dir"
         mask = int(entry.get("mask", GENERIC_ALL))
         readonly_grant = (
-            not entry.get("deny")
-            and (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
+            (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
         )
         if readonly_grant and _dacl_grants_appcontainer_read(path):
             _debug(f"acl skip existing appcontainer read {path}")
@@ -545,13 +705,8 @@ def apply_acl(
             if is_dir and entry.get("inherit", True)
             else 0
         )
-        access = _explicit_access(
-            sid,
-            int(entry.get("mask", GENERIC_ALL)),
-            DENY_ACCESS if entry.get("deny") else GRANT_ACCESS,
-            inheritance,
-        )
-        _debug(f"acl start {'deny' if entry.get('deny') else 'grant'} {path}")
+        access = _explicit_access(sid, mask, GRANT_ACCESS, inheritance)
+        _debug(f"acl start grant {path}")
         old_acl, sd = _get_dacl(path)
         new_acl = c_void_p()
         rc = advapi32.SetEntriesInAclW(
@@ -571,15 +726,6 @@ def apply_acl(
             kernel32.LocalFree(sd)
         _debug(f"acl end {path} rc={rc} mask=0x{int(entry.get('mask', 0)):08x}")
         if rc != 0:
-            mask = int(entry.get("mask", 0))
-            readonly_grant = (
-                not entry.get("deny")
-                and (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
-            )
-            # 系统/Program Files 等只读目录常由 TrustedInstaller/受保护 DACL
-            # 持有，非特权进程不能改 ACL；Windows 默认已给 ALL APPLICATION
-            # PACKAGES 读权限，跳过只是收紧访问（缺权限时子进程会失败，不会
-            # 因此获得额外权限）。写授权和 deny 一律硬失败。
             if rc == 5 and readonly_grant:
                 print(
                     f"[agent-stack-windows] 跳过无权修改 ACL 的只读路径：{path}",
@@ -1076,7 +1222,11 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
             if entry.get("path") not in original_paths:
                 original_paths.append(entry["path"])
 
-        apply_acl(sid, grants + denies, applied_paths)
+        protected_restores: list[tuple[str, bytes, bool]] = []
+        apply_acl(
+            sid, grants + denies, applied_paths,
+            protected_restores=protected_restores,
+        )
         _debug(f"acl applied paths={len(applied_paths)} grants={len(grants)} denies={len(denies)}")
         if os.environ.get("AGENT_STACK_LAUNCH_DEBUG"):
             for entry in denies:
@@ -1159,8 +1309,19 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
 
         # 先撤销宿主原始路径上的 ACE，再删 profile；临时副本随目录删除。
         if sid is not None:
+            restored_paths = set()
+            for path, raw, was_protected in protected_restores:
+                try:
+                    _restore_dacl(path, raw, was_protected)
+                    restored_paths.add(path)
+                except Exception as exc:  # noqa: BLE001（清理失败只告警）
+                    print(
+                        f"[agent-stack-windows] 警告：恢复 DACL 失败 {path}: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
             for path in original_paths:
-                if path in applied_paths:
+                if path in applied_paths and path not in restored_paths:
                     revoke_sid_aces(path, sid)
             _api()[1].FreeSid(sid)
         if job is not None:

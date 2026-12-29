@@ -175,6 +175,13 @@ REPO = _SELF.parents[1]
 # 本文件只复用，不另写一份判定，避免两处口径漂移。
 from agent_stack.flow.quad_bench import (  # noqa: E402
     ReportRefusedError, equal_budget_audit, require_reportable)
+from agent_stack.flow.eval_annotation import (  # noqa: E402
+    annotate_records,
+    calibrate_judge,
+    read_annotation_csv,
+    write_json,
+)
+from agent_stack.flow.trajectory_export import export_jsonl  # noqa: E402
 
 from agent_stack.flow.eval_paper_metrics import (
     RANK_FILE,
@@ -548,6 +555,23 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pa.add_argument("--runs", default="", help="runs.jsonl 路径（生成骨架）")
     pa.add_argument("--out", default="", help="骨架 CSV 输出路径")
     pa.add_argument("--check", default="", help="对已填 CSV 做一致性检查")
+    ptraj = sub.add_parser(
+        "trajectory-export",
+        help="Q1 attempt/events 与 S1 session/usage 导出为 trajectory_row_v1")
+    ptraj.add_argument("--runs", required=True, help="runs.jsonl 路径")
+    ptraj.add_argument("--out", required=True, help="trajectory JSONL 输出路径")
+    pmast = sub.add_parser(
+        "mast-suggest",
+        help="离线生成 MAST 候选标注（不调用模型；人工裁定后再写回）")
+    pmast.add_argument("--runs", required=True, help="runs.jsonl 路径")
+    pmast.add_argument("--out", required=True, help="候选标注 JSON 输出路径")
+    pcal = sub.add_parser(
+        "judge-calibrate",
+        help="judge 标签与人工 MAST 金标的 kappa/混淆矩阵（离线）")
+    pcal.add_argument("--annotations", required=True, help="标注 CSV 路径")
+    pcal.add_argument("--human-key", default="human_pattern")
+    pcal.add_argument("--judge-key", default="judge_pattern")
+    pcal.add_argument("--out", default="", help="可选 JSON 结果路径")
     ppf = sub.add_parser("pilot-preflight",
                          help="pilot 前置校验（任务集/预算/供给/续跑账本，不烧额度；"
                               "live 就绪检查是 preflight 子命令）")
@@ -578,6 +602,41 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _read_jsonl(path: str) -> list[dict]:
+    records: list[dict] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            records.append(json.loads(line))
+    return records
+
+
+def cmd_trajectory_export(args) -> int:
+    records = _read_jsonl(args.runs)
+    count = export_jsonl(records, args.out)
+    print(json.dumps({"ok": True, "rows": count, "out": args.out},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_mast_suggest(args) -> int:
+    records = _read_jsonl(args.runs)
+    payload = annotate_records(records)
+    write_json({"records": payload}, args.out)
+    print(json.dumps({"ok": True, "records": len(payload), "out": args.out},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_judge_calibrate(args) -> int:
+    rows = read_annotation_csv(args.annotations)
+    result = calibrate_judge(
+        rows, human_key=args.human_key, judge_key=args.judge_key)
+    if args.out:
+        write_json(result, args.out)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     a = _parse_args(list(sys.argv[1:]) if argv is None else list(argv))
     try:
@@ -597,6 +656,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_report(a)
         if a.cmd == "annotate":
             return cmd_annotate(a)
+        if a.cmd == "trajectory-export":
+            return cmd_trajectory_export(a)
+        if a.cmd == "mast-suggest":
+            return cmd_mast_suggest(a)
+        if a.cmd == "judge-calibrate":
+            return cmd_judge_calibrate(a)
         if a.cmd == "pilot-preflight":
             return cmd_pilot_preflight(a)
         if a.cmd == "pilot":

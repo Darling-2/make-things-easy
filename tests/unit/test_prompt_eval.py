@@ -93,5 +93,113 @@ class GoldenBaselineTests(unittest.TestCase):
         self.assertEqual(self.scorer.case_flags(row), [])
 
 
+class MicroPlanFieldSourceTests(unittest.TestCase):
+    def test_outreach_prompt_and_hard_gate_share_fields(self):
+        from agent_stack.flow import plan_check as PC
+        from agent_stack.flow.quad_runner_micro import _MICRO_PLAN_SPEC
+
+        clause = PC.outreach_prompt_clause()
+        for key, _kind, label in PC.OUTREACH_REQUIRED_FIELDS:
+            self.assertIn(key, clause)
+            self.assertIn(label, clause)
+            self.assertIn(key, _MICRO_PLAN_SPEC)
+        self.assertIn(PC.OUTREACH_EVIDENCE_REL, clause)
+        self.assertIn(PC.OUTREACH_EVIDENCE_REL, _MICRO_PLAN_SPEC)
+
+    def test_each_registered_outreach_field_is_really_rejected(self):
+        from agent_stack.flow import plan_check as PC
+
+        base_ws = ["outreach/evidence.jsonl"]
+        for key, _kind, _label in PC.OUTREACH_REQUIRED_FIELDS:
+            task = {
+                "id": "t1", "kind": "executor", "goal": "联系外部",
+                "deliverable": "证据", "approval": "external_contact",
+                "write_set": base_ws,
+                "outreach": {
+                    "recipients": ["a@example.com"],
+                    "channel": "email", "body": "hello", "min_records": 1,
+                },
+            }
+            if key == "min_records":
+                task["outreach"][key] = 0
+            elif key == "recipients":
+                task["outreach"][key] = []
+            else:
+                task["outreach"][key] = ""
+            problems = PC._plan_outreach_problems(task, base_ws)
+            self.assertTrue(
+                any(f"external_contact 缺 {key}" in p for p in problems),
+                f"{key} 未被硬拒：{problems}")
+
+    def test_evidence_path_is_single_source(self):
+        from agent_stack.flow import plan_check as PC
+
+        task = {
+            "id": "t1", "kind": "executor", "goal": "联系外部",
+            "deliverable": "证据", "approval": "external_contact",
+            "write_set": [],
+            "outreach": {
+                "recipients": ["a@example.com"], "channel": "email",
+                "body": "hello", "min_records": 1,
+            },
+        }
+        problems = PC._plan_outreach_problems(task, [])
+        self.assertTrue(
+            any(PC.OUTREACH_EVIDENCE_REL in p for p in problems))
+
+
+class DiscoveryGateLandingTests(unittest.TestCase):
+    def test_discovery_ask_only_uses_schema_consumers(self):
+        from agent_stack.ops import checker as CK
+
+        ask = CK._GATE_ASK["discovery"]
+        self.assertNotIn("是否有价值", ask)
+        self.assertNotIn("是否值得推荐", ask)
+        for consumer in ("reasons", "uncertainties", "defects",
+                         "suggestions", "route_to"):
+            self.assertIn(consumer, ask)
+        for field in ("duplicate", "valuable", "recommend"):
+            self.assertNotIn(f'"{field}"', CK.GATE_SCHEMA)
+
+
+class ContractSectionMarkerTests(unittest.TestCase):
+    def test_generated_contract_is_marked_independent_of_outer_title(self):
+        from agent_stack.ops import checker as CK
+
+        material = (
+            "## 调用方随便改的标题\n"
+            "### Task Specs\n```json\n{\"id\":\"t1\"}\n```\n"
+            "## Report\n" + ("report body " * 500)
+        )
+        assembled = CK.assemble_material(material, budget=5000)
+        self.assertIn(CK.CONTRACT_SECTION_MARKER, assembled)
+        self.assertLess(
+            assembled.index(CK.CONTRACT_SECTION_MARKER),
+            assembled.index("## Report"))
+
+    def test_title_keyword_alone_does_not_rank_contract(self):
+        from agent_stack.ops import checker as CK
+
+        self.assertEqual(CK._section_rank("目标与合同", "普通正文"), 1)
+        self.assertEqual(
+            CK._section_rank("任意标题", "### Task Specs\n{}"), 0)
+        self.assertEqual(
+            CK._section_rank("任意标题", CK.CONTRACT_SECTION_MARKER), 0)
+
+
+class ExplicitUnitRegistrationTests(unittest.TestCase):
+    def test_prompt_eval_and_pilot_package_are_registered(self):
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "run_local", ROOT / "tests" / "run-local.py")
+        run_local = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run_local)
+        self.assertEqual(run_local.missing_explicit_unit_tests(), [])
+        for rel in run_local.EXPLICIT_UNIT_TEST_FILES:
+            self.assertTrue((ROOT / rel).is_file(), rel)
+
+
 if __name__ == "__main__":
     unittest.main()

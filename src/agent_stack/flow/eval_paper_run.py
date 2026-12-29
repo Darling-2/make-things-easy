@@ -133,6 +133,7 @@ def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
     def checker(*a, **kw):
         counters["checker_calls"] = counters.get("checker_calls", 0) + 1
         return {"verdict": "pass", "confidence": 1.0,
+                "evidence_coverage": 1.0,
                 "reasons": ["Q1 fake 剧本：闸门复核通过"]}
 
     return QuadContext(topics=store, topic=topic_name, root_id=root_id,
@@ -140,13 +141,16 @@ def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
                        max_check_rounds=2, max_units=10, max_depth=2)
 
 
-def _hidden_acceptance(task: dict, workspace: Path) -> bool | None:
-    """隐藏验收后置执行：task.hidden_acceptance（命令字符串或列表）在
+def _hidden_acceptance(task: dict, workspace: Path,
+                       repo_root: Path | str | None = None) -> bool | None:
+    """隐藏验收后置执行：task.hidden_acceptance 或仓库外私有 holdout 在
     任务工作区真跑；未配置返回 None（不冒充通过，passed 退回看终态）。"""
-    raw = task.get("hidden_acceptance")
-    cmds = [str(raw)] if isinstance(raw, str) and raw.strip() else (
-        [str(c) for c in raw if str(c).strip()]
-        if isinstance(raw, list) else [])
+    from agent_stack.flow.benchmark_contracts import resolve_holdout_acceptance
+    try:
+        holdout = resolve_holdout_acceptance(task, repo_root=repo_root)
+    except (FileNotFoundError, ValueError):
+        return False
+    cmds = holdout.get("commands") or []
     if not cmds:
         return None
     from agent_stack.ports import exec as PEXEC
@@ -358,7 +362,9 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         topic_name = ir.topic.name
         if not ir.ok:
             raise RuntimeError(f"Q1 提交失败：{topic_name}")
-        _write_setup_files(task, store.dir(topic_name) / "workspace")
+        _write_setup_files(
+            task, store.dir(topic_name) / "workspace",
+            run_id=f"{task_id}-q1-k{k}")
         root_id = str(store.load(topic_name).unit_id or "")
         counters: dict = {}
         if executor == "fake":
@@ -376,7 +382,7 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         root = ctx.store.load(root_id)
         usage = root.usage or {}
         workspace = store.dir(topic_name) / "workspace"
-        hidden = _hidden_acceptance(task, workspace)
+        hidden = _hidden_acceptance(task, workspace, repo_root)
         in_tok = int(usage.get("tokens_in") or 0)
         out_tok = int(usage.get("tokens_out") or 0)
         tool_calls = _q1_tool_calls(usage, counters, executor)
@@ -403,10 +409,18 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
     return row
 
 
-def _write_setup_files(task: dict, workspace: Path) -> None:
+def _write_setup_files(task: dict, workspace: Path,
+                       run_id: str = "") -> None:
     """任务初始文件落工作区（两臂同初始状态）；路径逃逸直接拒绝。"""
     workspace.mkdir(parents=True, exist_ok=True)
-    for rel, content in (task.get("setup_files") or {}).items():
+    setup_files = task.get("setup_files") or {}
+    if task.get("memory_probe") or task.get("canary_probe"):
+        from agent_stack.flow.benchmark_contracts import (
+            inject_canary_setup, make_canary_token)
+        token = make_canary_token(
+            str(task.get("id") or ""), run_id or "run")
+        setup_files = inject_canary_setup(setup_files, token)
+    for rel, content in setup_files.items():
         target = (workspace / str(rel)).resolve()
         if not str(target).startswith(str(workspace.resolve())):
             raise ValueError(f"setup_files 路径逃逸工作区：{rel!r}")
@@ -556,7 +570,8 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
                               offline=(executor == "fake"))
         t0 = time.time()
         workspace = tmp / "workspace"
-        _write_setup_files(task, workspace)
+        _write_setup_files(
+            task, workspace, run_id=f"{task_id}-s1-k{k}")
         goal = str(task.get("goal") or task.get("prompt") or "")
         verifies = [str(v) for v in
                     ((task.get("acceptance") or {}).get("verify_commands")
@@ -603,7 +618,7 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
                 done = "DONE" in out_text
                 if done:
                     break
-        hidden = _hidden_acceptance(task, workspace)
+        hidden = _hidden_acceptance(task, workspace, repo_root)
         passed = bool(hidden) if hidden is not None else done
         if censored:
             passed = False

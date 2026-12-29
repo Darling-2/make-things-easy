@@ -20,6 +20,7 @@ from agent_stack.contracts import (
 )
 from agent_stack.contracts.unit import QuadPhase, QuadUnit, ScheduleState
 from agent_stack.flow import intake as INTAKE
+from agent_stack.flow import plan_check as PC
 from agent_stack.flow import quad_decomposition as QD
 from agent_stack.flow import quad_delegation as QDL
 from agent_stack.flow import quad_escalation as QE
@@ -444,11 +445,9 @@ _MICRO_PLAN_SPEC = (
     "edge_cases/human_decisions/docs_impact/cleanup/ui_impact 与 "
     "read_set/inputs/outputs/ports/approval/requirement_ids 写了会原样下达 "
     "executor 并过确定性闸（冻结区/跨切片/许可证/对外审批）；改依赖清单须写 "
-    "stack 选型或 stack_note。对外联系类任务（发邮件/提 issue/联系外部团队）"
-    "必须给 approval=external_contact，并在 outreach 里写 recipients（收件人）、"
-    "channel（渠道）、body（发送内容）、min_records（至少几条可核记录），"
-    "且 write_set 必须含 outreach/evidence.jsonl；缺任一项会被确定性闸直接打回。"
-    "unknowns 每项必须有 question，"
+    "stack 选型或 stack_note。"
+    + PC.outreach_prompt_clause()
+    + "unknowns 每项必须有 question，"
     "并用 resolved_by 指向本计划 task（或写 assumption/risk/fallback 说明怎样带未知推进）；"
     "unknowns.area 可省略，若填只能取 situation|environment|toolchain|reference|"
     "architecture|interface|risk；depends_on 只能引用本计划 task ID；"

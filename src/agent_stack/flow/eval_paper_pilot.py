@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_stack.flow import pilot_stats as _PS
+from agent_stack.flow.benchmark_contracts import resolve_holdout_acceptance
 from agent_stack.flow.eval_paper_metrics import (
     BOOTSTRAP_N,
     BOOTSTRAP_SEED,
@@ -204,9 +205,13 @@ def _hidden_acceptance_commands(hidden) -> list:
 
 
 def _check_pilot_task(t: dict, tid: str, *, budget_tokens,
-                      errors: list[str]) -> None:
-    hidden = t.get("hidden_acceptance")
-    if not _hidden_acceptance_commands(hidden):
+                      errors: list[str], repo_root: Path | None = None) -> None:
+    try:
+        holdout = resolve_holdout_acceptance(t, repo_root)
+    except (FileNotFoundError, ValueError) as exc:
+        errors.append(f"任务 {tid} 私有 holdout 不可用：{exc}")
+        holdout = {"commands": []}
+    if not holdout.get("commands"):
         errors.append(f"任务 {tid} 缺 hidden_acceptance 命令"
                       "（主指标 passed 无从判定）")
     if not isinstance(t.get("setup_files") or {}, dict):
@@ -226,7 +231,8 @@ def _check_pilot_task(t: dict, tid: str, *, budget_tokens,
 
 
 def _pilot_task_checks(tasks: list[dict], *, budget_tokens,
-                       errors: list[str], warnings: list[str]) -> dict[str, int]:
+                       errors: list[str], warnings: list[str],
+                       repo_root: Path | None = None) -> dict[str, int]:
     seen: set[str] = set()
     families: dict[str, int] = {}
     for t in tasks:
@@ -238,7 +244,8 @@ def _pilot_task_checks(tasks: list[dict], *, budget_tokens,
         if not fam:
             warnings.append(f"任务 {tid} 缺 family（分 family 判读会缺一格）")
         families[fam] = families.get(fam, 0) + 1
-        _check_pilot_task(t, tid, budget_tokens=budget_tokens, errors=errors)
+        _check_pilot_task(t, tid, budget_tokens=budget_tokens,
+                          errors=errors, repo_root=repo_root)
     return families
 
 
@@ -371,7 +378,8 @@ def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
     if int(k) < 1:
         errors.append(f"k 必须 ≥1（收到 {k}）")
     families = _pilot_task_checks(
-        tasks, budget_tokens=budget_tokens, errors=errors, warnings=warnings)
+        tasks, budget_tokens=budget_tokens, errors=errors, warnings=warnings,
+        repo_root=Path(repo_root))
     if len(tasks) < PILOT_MIN_TASKS:
         warnings.append(f"任务集只有 {len(tasks)} 题（< {PILOT_MIN_TASKS}）："
                         "只能验管道，capability_claim 不成立")

@@ -155,6 +155,31 @@ _OUTREACH_HINT = re.compile(
     r"发送邮件|发邮件|发私信|私信联系|邮件联系|联系媒体|联系博主|"
     r"投稿|投递|约采访|采访邀请|发出邀请|发送消息", re.I)
 
+#: 对外联系任务的证据文件。提示词、确定性闸、测试都从这里取路径，
+#: 避免提示词写 outreach/evidence.jsonl、校验却认另一个文件名。
+OUTREACH_EVIDENCE_REL = "outreach/evidence.jsonl"
+
+#: external_contact 必需字段。kind 只用于生成提示词；校验保持历史兼容
+#: （非空字符串/列表、整数容忍 bool 等），不借单一事实源悄悄收紧行为。
+OUTREACH_REQUIRED_FIELDS = (
+    ("recipients", "list", "收件人名单"),
+    ("channel", "text", "渠道"),
+    ("body", "text", "发送内容"),
+    ("min_records", "int", "至少几条可核记录"),
+)
+
+
+def outreach_prompt_clause() -> str:
+    """生成 micro planner 提示词中的 external_contact 硬字段说明。"""
+    fields = "、".join(f"{key}（{label}）"
+                       for key, _kind, label in OUTREACH_REQUIRED_FIELDS)
+    return (
+        "对外联系类任务（发邮件/提 issue/联系外部团队）"
+        "必须给 approval=external_contact，并在 outreach 里写 "
+        f"{fields}，且 write_set 必须含 {OUTREACH_EVIDENCE_REL}；"
+        "缺任一项会被确定性闸直接打回。"
+    )
+
 
 def placeholder_verify(cmd: str) -> str:
     """这条验收命令是不是指向占位/示例地址？是就返回原因，否则空串。
@@ -980,20 +1005,22 @@ def _plan_outreach_problems(t: dict, ws: list[str]) -> list[str]:
                      "并给出收件人/正文/证据路径；不得自行联系")
     if approval == "external_contact":
         outreach = t.get("outreach") if isinstance(t.get("outreach"), dict) else {}
-        if not (outreach.get("recipients") or []):
-            probs.append("external_contact 缺 recipients（收件人名单）")
-        if not str(outreach.get("channel") or "").strip():
-            probs.append("external_contact 缺 channel（邮件/私信/表单…）")
-        if not str(outreach.get("body") or "").strip():
-            probs.append("external_contact 缺 body（发送内容）")
-        try:
-            min_records = int(outreach.get("min_records") or 0)
-        except (TypeError, ValueError):
-            min_records = 0
-        if min_records < 1:
-            probs.append("external_contact 缺 min_records（至少几条可核记录）")
-        if "outreach/evidence.jsonl" not in [norm_rel(x) for x in ws]:
-            probs.append("external_contact 的 write_set 必须包含 outreach/evidence.jsonl")
+        for key, kind, _label in OUTREACH_REQUIRED_FIELDS:
+            value = outreach.get(key)
+            if kind == "int":
+                try:
+                    parsed = int(value or 0)
+                except (TypeError, ValueError):
+                    parsed = 0
+                missing = parsed < 1
+            else:
+                missing = not value if kind == "list" else not str(value or "").strip()
+            if missing:
+                probs.append(f"external_contact 缺 {key}（{_label}）")
+        evidence_rel = norm_rel(OUTREACH_EVIDENCE_REL)
+        if evidence_rel not in [norm_rel(x) for x in ws]:
+            probs.append(
+                f"external_contact 的 write_set 必须包含 {OUTREACH_EVIDENCE_REL}")
     return probs
 
 

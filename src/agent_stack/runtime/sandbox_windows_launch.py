@@ -641,11 +641,30 @@ def _apply_protected_dacl(
             kernel32.LocalFree(sd)
 
 
+def _set_dacl_no_propagate(path: str, acl: c_void_p) -> int:
+    """用老 API 只改对象自身 DACL，不做自动继承传播；返回 Win32 错误码。"""
+    _, advapi32, _kernel32 = _api()
+    file_sd = ctypes.create_string_buffer(64)
+    file_sd.value = b"\x00" * 64
+    if not advapi32.InitializeSecurityDescriptor(ctypes.byref(file_sd), 1):
+        return ctypes.get_last_error()
+    if not advapi32.SetSecurityDescriptorDacl(
+        ctypes.byref(file_sd), True, acl, False
+    ):
+        return ctypes.get_last_error()
+    if advapi32.SetFileSecurityW(
+        _win32_path(path), 0x00000004, ctypes.byref(file_sd)
+    ):
+        return 0
+    return ctypes.get_last_error()
+
+
 def apply_acl(
     sid: c_void_p,
     entries: list[dict[str, Any]],
     applied: list[str] | None = None,
     protected_restores: list[tuple[str, bytes, bool]] | None = None,
+    no_propagate_paths: list[str] | None = None,
 ) -> list[str]:
     """按 SID 合并 allow/deny ACE；成功处理的路径实时写入 ``applied``。"""
     _, advapi32, kernel32 = _api()
@@ -653,6 +672,8 @@ def apply_acl(
         applied = []
     if protected_restores is None:
         protected_restores = []
+    if no_propagate_paths is None:
+        no_propagate_paths = []
 
     # 先处理受保护 DACL 的 deny/只读/hide 路径，再写普通 grant：必须
     # 在父目录可继承写 ACE 传播之前把目标设为 SE_DACL_PROTECTED，否则
@@ -734,13 +755,13 @@ def apply_acl(
             # 重新施加整棵子树继承模型，Python 工具链几万文件直接挂起。
             # 老 API SetFileSecurityW 只写对象自身 DACL、不传播，正好用于
             # 祖先目录的“仅遍历”ACE。
-            file_sd = ctypes.create_string_buffer(64)
-            file_sd.value = b"\x00" * 64
-            if not advapi32.InitializeSecurityDescriptor(
-                ctypes.byref(file_sd), 1
-            ):
-                err = ctypes.get_last_error()
-                if new_acl.value:
+            rc = _set_dacl_no_propagate(path, new_acl)
+        else:
+            rc = advapi32.SetNamedSecurityInfoW(
+                _win32_path(path), 1, 0x00000004,
+                None, None, new_acl, None,
+            )
+        if new_acl.value:
                     kernel32.LocalFree(new_acl)
                 if sd.value:
                     kernel32.LocalFree(sd)
@@ -782,6 +803,8 @@ def apply_acl(
                 continue
             _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
         applied.append(path)
+        if no_propagate and rc == 0:
+            no_propagate_paths.append(path)
     return applied
 
 
@@ -848,7 +871,9 @@ def set_integrity_level(
         )
 
 
-def revoke_sid_aces(path: str, sid: c_void_p) -> None:
+def revoke_sid_aces(
+    path: str, sid: c_void_p, *, no_propagate: bool = False,
+) -> None:
     """删除该 AppContainer SID 在一个对象上的全部 ACE；失败只告警。"""
     _, advapi32, kernel32 = _api()
     try:
@@ -882,10 +907,13 @@ def revoke_sid_aces(path: str, sid: c_void_p) -> None:
             if advapi32.EqualSid(sid, ctypes.c_void_p(sid_start)):
                 advapi32.DeleteAce(old_acl, index)
 
-        rc = advapi32.SetNamedSecurityInfoW(
-            _win32_path(path), 1, 0x00000004,
-            None, None, old_acl, None,
-        )
+        if no_propagate:
+            rc = _set_dacl_no_propagate(path, old_acl)
+        else:
+            rc = advapi32.SetNamedSecurityInfoW(
+                _win32_path(path), 1, 0x00000004,
+                None, None, old_acl, None,
+            )
         if sd.value:
             kernel32.LocalFree(sd)
         if rc != 0:
@@ -1271,9 +1299,11 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
                 original_paths.append(entry["path"])
 
         protected_restores: list[tuple[str, bytes, bool]] = []
+        no_propagate_paths: list[str] = []
         apply_acl(
             sid, grants + denies, applied_paths,
             protected_restores=protected_restores,
+            no_propagate_paths=no_propagate_paths,
         )
         _debug(f"acl applied paths={len(applied_paths)} grants={len(grants)} denies={len(denies)}")
 
@@ -1356,9 +1386,13 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
                         f"{type(exc).__name__}: {exc}",
                         file=sys.stderr,
                     )
+            no_propagate_set = set(no_propagate_paths)
             for path in original_paths:
                 if path in applied_paths and path not in restored_paths:
-                    revoke_sid_aces(path, sid)
+                    revoke_sid_aces(
+                        path, sid,
+                        no_propagate=path in no_propagate_set,
+                    )
             _api()[1].FreeSid(sid)
         if job is not None:
             _api()[2].CloseHandle(job)

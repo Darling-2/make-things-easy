@@ -155,13 +155,14 @@ def _failure_detail(out: str) -> str:
                 # not only AssertionError: Windows-only exceptions are often
                 # OSError/TypeError/RuntimeError and used to disappear.
                 _kept = 0
-                for _n in _lines[_i + 1:_i + 45]:
-                    if _n.startswith(("=", "-----")) and _kept:
+                for _n in _lines[_i + 1:_i + 60]:
+                    if _n.startswith(("FAIL:", "ERROR:", "Ran ")) or _n.startswith("===="):
                         break
-                    if _n.strip():
-                        _pick.append(_n.rstrip())
-                        _kept += 1
-                    if _kept >= 24:
+                    if _n.startswith("----") or not _n.strip():
+                        continue
+                    _pick.append(_n.rstrip())
+                    _kept += 1
+                    if _kept >= 30:
                         break
         return ("[multi-failure]\n" + "\n".join(_pick[:60])
                 if _pick else out[trace_at:])

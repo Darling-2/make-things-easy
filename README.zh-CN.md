@@ -135,12 +135,17 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 
 ## 快速开始
 
-**要求：** Python ≥ 3.10，运行时仅标准库。安装器配置校验另需 PyYAML（`python3 -m pip install pyyaml`，跑 `install.sh` 或安装器测试时）。
+**要求：** Python ≥ 3.10，运行时仅标准库。安装器配置校验另需 PyYAML（`python3 -m pip install pyyaml`，跑 `install.sh` 或安装器测试时）。注意：`install.sh` 不是新用户安装入口——它把定制重新应用到已有 Hermes 部署；新用户走下面这条路。
+
+一条路走到底——demo → 生成配置 → 体检确认 → submit → run →
+cockpit → result：
 
 ```bash
 python3 scripts/demo.py                # 30 秒零密钥跑通真实控制面（推荐第一步）
-python3 scripts/bootstrap.py --check   # 能力矩阵：本机 agent/网关/配置，零写入
-python3 scripts/bootstrap.py           # 按探测生成配置（不覆盖已有文件）
+python3 scripts/flow.py setup --init   # 按本机已装 agent 生成配置（不覆盖、不碰密钥）
+# 完整等价版：python3 scripts/bootstrap.py --check   # 能力矩阵，零写入
+python3 scripts/bootstrap.py           # 或直接 bootstrap（另合并 secrets.env 模板键）
+python3 scripts/flow.py setup          # 体检确认：能不能开始、先敲哪一条
 # 开发验证（改代码时跑）：
 python3 tests/run-local.py
 python3 scripts/lint.py
@@ -155,10 +160,11 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
-python3 scripts/flow.py run --topic my-task   # 推进一轮（或 --loop 常驻自动接手）
+python3 scripts/flow.py run --topic my-task   # 推进一轮——submit 只受理不推进（或 --loop 常驻自动接手）
 python3 scripts/flow.py brief my-task     # 看系统如何理解目标与验收标准
 python3 scripts/flow.py cockpit           # 驾驶舱：在干什么/卡在哪/花多少/需要你什么
 python3 scripts/flow.py result my-task    # 交付结果卡（--json 机器可读）
+python3 scripts/flow.py accept my-task    # 验收交付（不满意 reject --reason "..."）
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
 python3 scripts/agent-dashboard.py --port 9200
 ```

@@ -6,19 +6,29 @@
 假绿、remedy 死循环指向会立刻退出的 install）。十分钟跑通第一
 个真任务基本不可能。
 
-本模块只做**只读探测 + 结论先行**，不写配置、不碰密钥：
+``quick_check()`` 只做**只读探测 + 结论先行**，不写配置、不碰密钥：
 
     quick_check() -> {verdict, ready, checks[{id,label,status,
-                      detail,next_cmd}], next_step{label,cmd}|None,
+                      detail,next_cmd}], next_step{label,cmd,then}|None,
                       example_task}
+
+``init_minimal()``（setup --init）是同一条上手路径的落盘半步：
+复用 bootstrap 的发现/生成逻辑（discovery 能力矩阵 →
+build_agents_config），探测到什么 agent 就把 default 指向什么；
+探测不到任何后端时**不生成配置**、如实报阻塞——旧版复制
+agents.example.json（default 落到 hermes）是「生成不可用配置
+冒充成功」，已退役。已有 agents.json 绝不覆盖，不碰密钥
+（secrets.env 模板合并仍是 bootstrap.py 的事）。
 
 纪律：
 - 只查阻塞项（Python 版本、agent 后端、数据目录可写），目标
-  5 秒内出结论；深度体检仍走 diagnostics / doctor --full。
+  5 秒内出结论；深度体检仍走 diagnostics / doctor。
 - 每条红项必须带 next_cmd（UserError 同纪律）；顶部只给**一条**
   下一步——新用户不需要一份清单，需要先敲哪一条。
 - 探测失败是结果不是异常；未知写明未知，不假绿。
-- ready 时直接给示例任务命令，让「装好了」落到「跑通第一个」。
+- ready 时直接给示例任务三步（submit → run → cockpit），让
+  「装好了」落到「跑通第一个」；submit 只受理不推进，漏了 run
+  任务会 queued 不动，三处 next-step 口径必须一致。
 """
 
 from __future__ import annotations
@@ -27,8 +37,8 @@ import os
 import sys
 from pathlib import Path
 
-EXAMPLE_GOAL = "在当前目录生成一份 README 草稿：说明这个项目做什么、怎么运行，"
-"写完后列出你实际验证过的命令"
+EXAMPLE_GOAL = ("在当前目录生成一份 README 草稿：说明这个项目做什么、"
+                "怎么运行，写完后列出你实际验证过的命令")
 
 
 def _check(cid: str, label: str, status: str, detail: str,
@@ -99,10 +109,14 @@ def quick_check(*, backend=None, topics_root: Path | None = None,
     ready = not blocked
     if ready:
         verdict = "可以开始了：后端可用，提交第一个任务试试"
+        # submit 只受理不推进：三步必须连着给，漏 run 任务会 queued
+        # 不动（与 submit 输出、cockpit next_actions 同一口径）。
         next_step = {
-            "label": "提交示例任务并盯着它跑",
-            "cmd": f'python3 scripts/flow.py submit "{EXAMPLE_GOAL}"',
-            "then": "python3 scripts/flow.py cockpit",
+            "label": "提交示例任务、推进一轮、看驾驶舱",
+            "cmd": f'python3 scripts/flow.py submit "{EXAMPLE_GOAL}"'
+                   " --name first-task",
+            "then": "python3 scripts/flow.py run --topic first-task",
+            "finally": "python3 scripts/flow.py cockpit",
         }
     else:
         first = blocked[0]
@@ -130,26 +144,43 @@ def render(report: dict) -> str:
     if step.get("cmd"):
         lines.append(f"  下一步（{step['label']}）：{step['cmd']}")
     if step.get("then"):
-        lines.append(f"  然后看驾驶舱：{step['then']}")
+        lines.append(f"  然后推进一轮（submit 只受理不推进）：{step['then']}")
+    if step.get("finally"):
+        lines.append(f"  然后看驾驶舱：{step['finally']}")
     lines.append(f"  {report['note']}")
     return "\n".join(lines)
 
 
+#: 旧版 setup --init 的 PATH 探测清单；现役发现走 registry manifest
+#: （discovery 能力矩阵），此常量保留给既有引用方，不再是判定面。
 AGENT_CLIS = ("hermes", "claude", "codex", "gemini", "aider")
+
+#: 探测不到任何后端时的安装指引：说清装什么、装完重跑哪一条。
+NO_BACKEND_NEXT = (
+    "装一个 CLI agent（claude/codex/gemini/opencode/aider/hermes 任一，"
+    "装到 PATH 上）或起本地网关（magpie/LiteLLM/Ollama）后重跑："
+    "python3 scripts/flow.py setup --init")
 
 
 def init_minimal(*, config_dir: Path | None = None,
                  topics_root: Path | None = None,
                  life_dir: Path | None = None,
-                 which=None) -> dict:
-    """最小配置向导（setup --init）：只做安全落盘，绝不覆盖/碰密钥。
+                 which=None, opener=None) -> dict:
+    """最小配置向导（setup --init）：安全落盘，绝不覆盖/碰密钥。
 
     - 数据目录不存在则创建；
-    - config/agents.json 不存在时从样例复制最小版（已存在原样保留）；
-    - 探测 PATH 上的 agent CLI 并如实报告（探测到不等于已接通，
-      backend_status 才是判定）；
-    - 返回每一步做了什么 + 一条下一步。
+    - agents.json 不存在时复用 bootstrap 发现/生成逻辑
+      （discovery 能力矩阵 → build_agents_config）：探测到
+      codex/claude 等 CLI agent 或活网关就生成 default 指向它的
+      可用配置；探测不到任何后端则**不生成**，如实报阻塞并给
+      安装指引（不再复制样例冒充成功）；
+    - agents.json 已存在原样保留（重跑不覆盖；整份重生成走
+      scripts/bootstrap.py --force，先备份）；
+    - 不碰 secrets.env（模板键合并是 bootstrap.py 的事）；
+    - 返回每一步做了什么 + 一条下一步。``which``/``opener``
+      可注入供测试（PATH 探测与网关探活）。
     """
+    import json
     import shutil
     which = which or shutil.which
     if config_dir is None:
@@ -173,27 +204,64 @@ def init_minimal(*, config_dir: Path | None = None,
             steps.append({"step": label, "result": "created",
                           "detail": str(path)})
 
-    agents_json = config_dir / "agents.json"
-    example = config_dir / "agents.example.json"
-    if agents_json.exists():
-        steps.append({"step": "config/agents.json", "result": "kept",
-                      "detail": "已存在，未覆盖"})
-    elif example.exists():
-        agents_json.write_text(example.read_text(encoding="utf-8"),
-                               encoding="utf-8")
-        steps.append({"step": "config/agents.json", "result": "created",
-                      "detail": "从 agents.example.json 复制最小配置"})
-    else:
-        steps.append({"step": "config/agents.json", "result": "skipped",
-                      "detail": "样例不存在，未生成"})
-
-    detected = [name for name in AGENT_CLIS if which(name)]
+    # 与 bootstrap 同一份发现逻辑：能力矩阵（CLI agent + 本地网关
+    # 探活）→ build_agents_config。root 取 config_dir 的父级
+    # （配置根布局 <root>/config/agents.json，与 discovery 同形）。
+    from agent_stack.apps import bootstrap as BS
+    from agent_stack.apps import discovery
+    matrix = discovery.report(
+        which=which, opener=opener, gateways=BS.BOOTSTRAP_GATEWAYS,
+        timeout=1.0, root=str(config_dir.parent))
+    detected = [str(a.get("name") or "")
+                for a in matrix.get("agents") or [] if a.get("name")]
+    live_gateways = [str(g.get("gateway") or "")
+                     for g in matrix.get("gateways") or [] if g.get("ok")]
+    has_backend = bool(detected or live_gateways)
     steps.append({"step": "agent CLI 探测",
                   "result": "found" if detected else "none",
                   "detail": ("PATH 上发现：" + "、".join(detected))
                   if detected else "PATH 上未发现已知 agent CLI"})
+    if live_gateways:
+        steps.append({"step": "本地网关探测", "result": "found",
+                      "detail": "活网关：" + "、".join(live_gateways)})
+
+    agents_json = config_dir / "agents.json"
+    default_driver = ""
+    if agents_json.exists():
+        steps.append({"step": "config/agents.json", "result": "kept",
+                      "detail": "已存在，未覆盖（整份重生成走 "
+                                "python3 scripts/bootstrap.py --force，"
+                                "先备份）"})
+    elif has_backend:
+        config = BS.build_agents_config(
+            matrix, generated_by="python3 scripts/flow.py setup --init")
+        default_driver = str(config.get("default") or "")
+        config_dir.mkdir(parents=True, exist_ok=True)
+        agents_json.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        steps.append({"step": "config/agents.json", "result": "created",
+                      "detail": f"按本机探测生成，default={default_driver}"
+                                f"（驱动 {sorted(config['drivers'])}）"})
+    else:
+        steps.append({"step": "config/agents.json", "result": "skipped",
+                      "detail": "未发现 CLI agent 且无活网关：未生成配置"
+                                "（不拿不可用配置冒充成功）"})
+
     report = quick_check(topics_root=topics_root)
+    ready, verdict = report["ready"], report["verdict"]
+    next_step = report["next_step"]
+    if not has_backend and not agents_json.exists():
+        # 阻塞原因就是「没后端」：结论与下一步以安装指引为准，
+        # 不让 quick_check 的后端 hint 把人绕回 bootstrap。
+        ready = False
+        verdict = "还差 1 步：先装一个 agent CLI（或起本地网关）"
+        next_step = {"label": "解决：Agent 后端",
+                     "cmd": NO_BACKEND_NEXT, "then": ""}
     return {"contract": "onboarding-init/v1", "steps": steps,
             "detected_agent_clis": detected,
-            "ready": report["ready"], "verdict": report["verdict"],
-            "next_step": report["next_step"]}
+            "live_gateways": live_gateways,
+            "has_backend": has_backend,
+            "default_driver": default_driver,
+            "ready": ready, "verdict": verdict,
+            "next_step": next_step}

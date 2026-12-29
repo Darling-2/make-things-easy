@@ -61,8 +61,29 @@ def _collect_real_flags(binf: Path) -> set[str]:
     return flags
 
 
+def _doc_files(base: Path) -> list[Path]:
+    """命令/路径核对的文档面：docs/*.md + 根 README 双语版。"""
+    files = sorted((base / "docs").glob("*.md"))
+    for name in ("README.md", "README.zh-CN.md"):
+        f = base / name
+        if f.is_file():
+            files.append(f)
+    return files
+
+
+def _collect_flow_subcommands(base: Path) -> set[str]:
+    """从 scripts/flow.py 的 add_parser 提取子命令集合。"""
+    try:
+        src = (base / "scripts" / "flow.py").read_text(
+            encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到就空集，调用方跳过 flow 核对）
+        return set()
+    return set(re.findall(r'add_parser\("([a-z][a-z0-9-]*)"', src))
+
+
 def _scan_one_doc(f: Path, subs: set[str], flags: set[str],
-                  limit: int, out: list[dict]) -> bool:
+                  limit: int, out: list[dict],
+                  flow_subs: set[str] | None = None) -> bool:
     """核对单个文档的子命令与选项；达到上限返回 True（调用方提前收尾）。"""
     try:
         lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -84,6 +105,47 @@ def _scan_one_doc(f: Path, subs: set[str], flags: set[str],
             })
             if len(out) >= limit:
                 return True
+        # 裸写 `agent-stack <cmd>`（无 bin/ 前缀）同样核对——
+        # 此前正则只认 bin/agent-stack，文档写错也放行（批4）。
+        # 版本散文 `agent-stack v6.85` 不是命令，v<数字> 豁免。
+        for m in re.finditer(
+                r"(?<![\w/.-])agent-stack\s+([a-z][a-z0-9-]*)", line):
+            sub = m.group(1)
+            if sub in subs or re.fullmatch(r"v\d+", sub):
+                continue
+            out.append({
+                "id": "docs-mismatch",
+                "severity": "low",
+                "title": f"文档里的子命令 `{sub}` 不存在（{f.name}:{i}）",
+                "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
+                            f"但 bin/agent-stack 只支持："
+                            f"{', '.join(sorted(subs))}",
+                "measurable": f"grep -n 'agent-stack {sub}' {f.name} "
+                              "无输出；且 ./bin/agent-stack --help 仍正常",
+            })
+            if len(out) >= limit:
+                return True
+        # flow.py 子命令核对：八动词等文档准确性此前无闸门。
+        if flow_subs:
+            for m in re.finditer(
+                    r"(?:scripts/)?flow\.py\s+([a-z][a-z0-9-]*)", line):
+                sub = m.group(1)
+                if sub in flow_subs:
+                    continue
+                out.append({
+                    "id": "docs-mismatch",
+                    "severity": "low",
+                    "title": f"文档里的 flow.py 子命令 `{sub}` "
+                             f"不存在（{f.name}:{i}）",
+                    "evidence": f"{f.name}:{i} 写着 "
+                                f"`{line.strip()[:110]}`，但 "
+                                f"scripts/flow.py 只支持："
+                                f"{', '.join(sorted(flow_subs))}",
+                    "measurable": f"grep -n 'flow.py {sub}' {f.name} "
+                                  "无输出",
+                })
+                if len(out) >= limit:
+                    return True
         if flags:
             for m in re.finditer(r"bin/agent-stack[^`\n]*?(--[a-z][a-z0-9-]+)", line):
                 flag = m.group(1)
@@ -132,9 +194,10 @@ def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
     # 真实选项：从 --help 输出里取，避免把注释里的示例当成事实
     flags = _collect_real_flags(binf)
 
-    docs = base / "docs"
-    for f in sorted(docs.glob("*.md")):
-        if _scan_one_doc(f, subs, flags, limit, out):
+    flow_subs = _collect_flow_subcommands(base)
+    for f in _doc_files(base):
+        if _scan_one_doc(f, subs, flags, limit, out,
+                         flow_subs=flow_subs):
             return out
     out += stale_doc_paths(limit - len(out), stack=base)
     return out
@@ -189,7 +252,7 @@ def stale_doc_paths(limit: int, stack: Path | None = None) -> list[dict]:
     base = stack or globals().get("STACK") or _stack_root()
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    for f in sorted((base / "docs").glob("*.md")):
+    for f in _doc_files(base):
         try:
             txt = f.read_text(encoding="utf-8", errors="replace")
         except Exception:  # noqa: BLE001  # noqa: swallow（单篇读不到就跳过，其余文档照样核对）
@@ -525,6 +588,65 @@ def skill_stub_mismatches(limit: int = 20, stack: Path | None = None) -> list[di
     return out
 
 
+#: help 反向完整性核对清单（批4 收窄版）：分发表全量核对会把
+#: 内部/别名命令（act/arch/unit 等 13 个不在 help）全判红，
+#: 那是刻意的内部面不是漂移；只核人真正会敲的核心命令必须
+#: 出现在 bin --help。八动词（cockpit/watch/pause/steer/ask/
+#: amend/accept/reject）尚不在 bin 分发（待用户决定是否进
+#: 主入口），改核它们出现在 flow.py --help，不假装已收敛。
+HELP_CORE_COMMANDS = (
+    "demo", "setup", "submit", "brief", "result", "doctor",
+    "dash", "needs-human", "halt", "resume", "status",
+    "agents", "config", "health",
+)
+FLOW_HUMAN_VERBS = (
+    "setup", "submit", "cockpit", "watch", "pause", "resume",
+    "steer", "result", "ask", "amend", "accept", "reject",
+)
+
+
+def help_mismatches(stack: Path | None = None) -> list[dict]:
+    """核心命令必须出现在 --help（反向完整性，收窄清单见上）。"""
+    base = Path(stack) if stack else (
+        globals().get("STACK") or _stack_root())
+    out: list[dict] = []
+    checks = (
+        ("bin/agent-stack", [str(base / "bin" / "agent-stack"),
+                             "--help"], HELP_CORE_COMMANDS),
+        ("scripts/flow.py", ["python3",
+                             str(base / "scripts" / "flow.py"),
+                             "--help"], FLOW_HUMAN_VERBS),
+    )
+    for label, argv, commands in checks:
+        try:
+            r = PEXEC.run(argv, capture_output=True, text=True,
+                          timeout=20)
+            text = (r.stdout or "") + (r.stderr or "")
+        except Exception:  # noqa: BLE001  # noqa: swallow（help 跑不动就报一条，不静默假绿）
+            text = ""
+        if not text:
+            out.append({
+                "id": "help-mismatch", "severity": "low",
+                "title": f"{label} --help 跑不动，无法核对完整性",
+                "evidence": f"{label} --help 无输出",
+                "measurable": f"{label} --help 正常输出",
+            })
+            continue
+        for cmd in commands:
+            if re.search(r"(?<![\w-])" + re.escape(cmd)
+                         + r"(?![\w-])", text):
+                continue
+            out.append({
+                "id": "help-mismatch", "severity": "low",
+                "title": f"核心命令 `{cmd}` 不在 {label} --help 里",
+                "evidence": f"{cmd} 是人会敲的核心命令，但 "
+                            f"{label} --help 全文没有它——"
+                            "用户从入口发现不了这个能力",
+                "measurable": f"{label} --help | grep -w {cmd} 有输出",
+            })
+    return out
+
+
 def main(argv: list[str]) -> int:
     """命令行入口：让这份检查**有一个能跑的调法**。
 
@@ -548,6 +670,7 @@ def main(argv: list[str]) -> int:
             return 0
 
     found = docs_mismatches(limit, stack)
+    found += help_mismatches(stack)
     found += stale_code_doc_refs(limit, stack)
     found += skill_stub_mismatches(limit, stack)
     drift = version_drift(stack)

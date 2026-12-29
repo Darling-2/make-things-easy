@@ -300,9 +300,21 @@ def _action_nh_do(payload: dict, store, name: str, actor: str, who: str,
     from agent_stack.flow import human_actions as HA
     op = str(payload.get("op") or "").strip()
     iid = str(payload.get("id") or "").strip()
+    note = str(payload.get("note") or "")
     if op == "resolve":
-        return HA.resolve(iid, note=str(payload.get("note") or ""),
-                          who=actor)
+        # choice=结构化业务选项 id，落 resolved.choice（与驾驶舱
+        # _cockpit_action 同形状，批4 前 console 侧透传缺失）。
+        return HA.resolve(iid, note=note, who=actor,
+                          choice=str(payload.get("choice") or ""))
+    if op in ("allow", "deny"):
+        # gate 镜像行真裁决：option 直达 decision_gate。此前
+        # console 白名单不认 allow/deny，按钮点了回未知动作。
+        return HA.resolve(iid, note=note, option=op, who=actor)
+    if op == "gate_option":
+        # gate 自定义裁决选项（provided 等）：option id 由
+        # human_actions 校验，非法明确拒绝不打假收据。
+        return HA.resolve(iid, note=note, who=actor,
+                          option=str(payload.get("option") or ""))
     if op == "snooze":
         try:
             hours = min(max(int(payload.get("hours") or 168), 1), 168)

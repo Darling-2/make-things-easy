@@ -152,7 +152,12 @@ def _recover_target(t, phase: str = "") -> tuple[str, str]:
 def actions_for(row: dict, store: TopicStore | None) -> list[str]:
     acts = ["resolve", "snooze"]
     if str(row.get("gate_id") or "").strip():
-        acts += ["allow", "deny"]  # gate 镜像行：裁决直达 gate
+        # gate 镜像行：裁决动作 = gate 自身选项 id（镜像 decision
+        # 字段携带；旧镜像行无 decision 时退回 allow/deny）。
+        # 此前一律 allow/deny，question 类 gate 的
+        # provided/proceed_without 等自定义选项在 Web 上是死路。
+        from agent_stack.flow.human_decision import choice_ids
+        acts += choice_ids(row.get("decision")) or ["allow", "deny"]
     topic = str(row.get("topic") or "").strip()
     if topic and store is not None and store.exists(topic):
         t = store.load(topic)
@@ -193,6 +198,10 @@ def list_pending(*, life: Path | None = None,
             "dead_key": str(row.get("dead_key") or ""),
             "snooze_until": str(row.get("snooze_until") or ""),
             "gate_id": str(row.get("gate_id") or ""),
+            # 结构化决策原样透传：此前不透传，驾驶舱要按 sig
+            # 回账本二次合并（整表读、无锁、失败静默）。
+            "decision": row.get("decision")
+            if isinstance(row.get("decision"), dict) else None,
             "actions": actions_for(row, store),
         })
     return {"count": len(items), "items": items,
@@ -352,8 +361,23 @@ def _resolve_gate_mirror(*, life, row: dict, gate_id: str,
         who=who, action="resolve", target=code, now=now)
 
 
+#: 无结构化 decision 的旧行按 kind 认的 choice id（驾驶舱对
+#: personal-proposal 旧行同样给推进/不做按钮，落账口径一致）。
+_KIND_CHOICE_IDS = {
+    "personal-proposal": ("approve", "reject"),
+}
+
+
+def _allowed_choice_ids(row: dict) -> list[str]:
+    from agent_stack.flow.human_decision import choice_ids
+    ids = choice_ids(row.get("decision"))
+    if ids:
+        return ids
+    return list(_KIND_CHOICE_IDS.get(str(row.get("kind") or ""), ()))
+
+
 def resolve(ref: str, *, note: str = "", who: str = "human",
-            option: str = "",
+            option: str = "", choice: str = "",
             life: Path | None = None,
             now: datetime | None = None) -> dict:
     """人已处理：行内打 resolved 收据（不删行，sig 去重语义不破）。
@@ -361,6 +385,11 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
     gate 镜像行（gate_id 且 gate pending）必须带 option 直达
     decision_gate 裁决，只打收据不放行是此前断链；gate 已裁决
     时（DG 回调同步收口）只补收据不递归。
+
+    ``choice`` 是结构化决策的选项 id，落 ``resolved.choice``
+    供消费端读（如个人提案 approve→立项）；不在该行选项集内
+    的 choice 明确拒绝，不落假账。option（gate 裁决）与
+    choice（业务选项）是两个概念，不混用。
     """
     refused = _begin(life, who=who, action="resolve", target=str(ref))
     if refused is not None:
@@ -377,15 +406,31 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
         who=who, code=code, now=now)
     if gate_result is not None:
         return gate_result
+    if str(option or "").strip():
+        # option 是 gate 裁决参数；非 pending gate 镜像行带
+        # option 是调用方搞混了 option/choice，拒绝不打假收据。
+        return _finish(life, {"ok": False,
+            "why": "option 只对待裁决的 gate 镜像行有效；"
+                   "业务选项请用 choice"},
+            who=who, action="resolve", target=code, now=now)
     if row.get("resolved"):
         return _finish(life, {"ok": True, "result": "already", "id": code,
                               "detail": "该条目此前已 resolved"},
                        who=who, action="resolve", target=code, now=now)
+    choice = str(choice or "").strip()
+    if choice and choice not in _allowed_choice_ids(row):
+        return _finish(life, {"ok": False,
+            "why": (f"choice {choice!r} 不在该条目的选项集内"
+                    f"（{'/'.join(_allowed_choice_ids(row)) or '无结构化选项'}），"
+                    "未落账")},
+            who=who, action="resolve", target=code, now=now)
     at = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
 
     def apply(r: dict) -> None:
         r["resolved"] = {"at": at, "by": who or "human",
                          "note": str(note or "")[:800]}
+        if choice:
+            r["resolved"]["choice"] = choice
 
     status, _ = _mutate_row(life, code, nowkey, apply)
     if status == "already":
@@ -394,7 +439,9 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
     elif status == "done":
         out = {"ok": True, "result": "ok", "id": code,
                "problem": str(row.get("problem") or "")[:160],
-               "detail": f"已标记 resolved（note={str(note or '')[:80]}）"}
+               "choice": choice,
+               "detail": f"已标记 resolved（note={str(note or '')[:80]}"
+                         + (f"，choice={choice}）" if choice else "）")}
     else:
         out = {"ok": False, "why": "条目状态已变化（被挂起或移除），未标记"}
     return _finish(life, out, who=who, action="resolve", target=code, now=now)
@@ -627,7 +674,8 @@ def retry(ref: str, *, phase: str = "", who: str = "human",
 # ── CLI ──────────────────────────────────────────────────────────────
 
 _USAGE = """用法: agent-stack needs-human [list]
-      agent-stack needs-human resolve <编号> [allow|deny] [--note 说明]  （gate 镜像行必须带裁决选项）
+      agent-stack needs-human resolve <编号> [裁决选项] [--note 说明]  （gate 镜像行必须带裁决选项）
+      agent-stack needs-human resolve <编号> --choice <选项id>  （结构化决策点选落账，如个人提案 approve/reject）
       agent-stack needs-human snooze <编号> <时长>   （90m / 24h / 3d）
       agent-stack needs-human retry <编号> [--phase 阶段]
       agent-stack needs-human recover <Q编号|topic名> [--phase 阶段]
@@ -695,13 +743,13 @@ def _opt(args: list[str], name: str) -> tuple[str, list[str]]:
 
 
 def _run_cli_action(cmd: str, rest: list[str], note: str, phase: str,
-                    option: str) -> dict | None:
+                    option: str, choice: str = "") -> dict | None:
     """执行 resolve/snooze/retry/recover；参数不匹配返回 None（打印用法）。"""
     if cmd == "resolve" and len(rest) == 2 and not option:
         # 兼容位置参数：resolve <id> <option>（--option 已显式给出时不覆盖）。
         option, rest = rest[1], rest[:1]
     if cmd == "resolve" and len(rest) == 1:
-        return resolve(rest[0], note=note, option=option)
+        return resolve(rest[0], note=note, option=option, choice=choice)
     if cmd == "snooze" and len(rest) == 2:
         return snooze(rest[0], rest[1])
     if cmd == "retry" and len(rest) == 1:
@@ -723,7 +771,8 @@ def main(argv: list[str] | None = None) -> int:
     note, rest = _opt(rest, "--note")
     phase, rest = _opt(rest, "--phase")
     option, rest = _opt(rest, "--option")
-    out = _run_cli_action(cmd, rest, note, phase, option)
+    choice, rest = _opt(rest, "--choice")
+    out = _run_cli_action(cmd, rest, note, phase, option, choice)
     if out is None:
         print(_USAGE, file=sys.stderr)
         return 2

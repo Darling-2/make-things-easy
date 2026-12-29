@@ -43,6 +43,15 @@ from agent_stack.core.jsonx import extract_json  # noqa: E402
 from agent_stack.ports import exec as PEXEC  # noqa: E402
 from agent_stack.ports import state as PSTATE  # noqa: E402
 
+def _selfheal_decision(question: str, options: list[dict]) -> dict:
+    """自愈升级行的结构化决策（形状单一事实源 flow.human_decision）。"""
+    from agent_stack.flow.human_decision import build_decision
+    return build_decision(
+        question=question, options=options,
+        default_if_no_decision="不人工介入，包保持现状，"
+                               "提醒一直挂着，自愈不再自动重试该包")
+
+
 HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
 LIFE = HOME / "life"
 NEEDS_HUMAN = "needs-human.jsonl"
@@ -389,6 +398,18 @@ def _record_heal_outcome(r: dict, sig: str, at: str, pkg_l: str) -> None:
                    "reason": "自动升级+回滚已按预案执行，仍不能收敛——"
                              "按全自愈口径，此时才轮到人",
                    "needs": "看 ~/life/selfheal.jsonl 最近失败原因，决定人工介入方式",
+                   "kind": "selfheal-failed",
+                   "decision": _selfheal_decision(
+                       f"自愈连续失败的 {r['pkg']} 怎么处置？",
+                       [{"id": "manual_fix", "label": "人工介入修复",
+                         "effect": "记录决定并关闭提醒；修复由人执行，"
+                                   "失败证据在 ~/life/selfheal.jsonl"},
+                        {"id": "accept_risk", "label": "认了这个风险",
+                         "effect": "记录认风险决定并关闭提醒；"
+                                   "漏洞保持现状"},
+                        {"id": "watch", "label": "转盯梢等上游",
+                         "effect": "记录转盯梢决定并关闭提醒；"
+                                   "上游解锁后自愈再试"}]),
                    "evidence": [f"stage={r.get('stage')}", (r.get("why") or "")[-160:]]}
             _append_ledger(NEEDS_HUMAN, rec)
             _notify(f"🔴 供应链自愈失败×{fails}：{r['pkg']}\n"
@@ -398,7 +419,18 @@ def _record_heal_outcome(r: dict, sig: str, at: str, pkg_l: str) -> None:
         rec = {"at": at, "sig": "selfheal-esc-" + pkg_l.split("==")[0].lower(),
                "problem": f"供应链 CRITICAL 无法自愈：{r['pkg']}",
                "reason": str(r.get("why") or "")[:300],
-               "needs": "按 why 里的缺口决定：补清单映射 / 人工升级 / 认风险"}
+               "needs": "按 why 里的缺口决定：补清单映射 / 人工升级 / 认风险",
+               "kind": "selfheal-escalate",
+               "decision": _selfheal_decision(
+                   f"无法自愈的 {r['pkg']} 怎么处置？",
+                   [{"id": "fix_mapping", "label": "补清单映射",
+                     "effect": "记录决定并关闭提醒；补齐映射后"
+                               "自愈可再跑"},
+                    {"id": "manual_upgrade", "label": "人工升级",
+                     "effect": "记录决定并关闭提醒；升级由人执行"},
+                    {"id": "accept_risk", "label": "认了这个风险",
+                     "effect": "记录认风险决定并关闭提醒；"
+                               "漏洞保持现状"}])}
         _append_ledger(NEEDS_HUMAN, rec)
 
 
@@ -470,7 +502,18 @@ def _record_watch_outcome(r: dict, entry: dict, pkg_key: str,
         rec = {"at": at, "sig": "selfheal-esc-" + pkg_name.lower(),
                "problem": f"上游解锁后的自愈无法执行：{pkg_key}",
                "reason": str(r.get("why") or "")[:300],
-               "needs": "按 why 决定人工介入方式"}
+               "needs": "按 why 决定人工介入方式",
+               "kind": "selfheal-escalate",
+               "decision": _selfheal_decision(
+                   f"上游解锁后仍无法自愈的 {pkg_key} 怎么处置？",
+                   [{"id": "manual_fix", "label": "人工介入修复",
+                     "effect": "记录决定并关闭提醒；修复由人执行"},
+                    {"id": "accept_risk", "label": "认了这个风险",
+                     "effect": "记录认风险决定并关闭提醒；"
+                               "漏洞保持现状"},
+                    {"id": "keep_watching", "label": "继续盯梢",
+                     "effect": "记录决定并关闭提醒；盯梢台账保留，"
+                               "下次解锁再试"}])}
         _append_ledger(NEEDS_HUMAN, rec)
 
 

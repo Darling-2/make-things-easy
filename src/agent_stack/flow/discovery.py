@@ -667,6 +667,7 @@ def _ask_owner(f: Finding, goal: str, *, log=None) -> None:
     import hashlib
     import time as _t
 
+    from agent_stack.flow.human_decision import build_decision
     from agent_stack.ports import state as PSTATE
     from agent_stack.store.topic import now as _now
     sig = hashlib.sha256(
@@ -681,7 +682,18 @@ def _ask_owner(f: Finding, goal: str, *, log=None) -> None:
         "reason": ("自主探索基于主人的项目/身份/个人信息产出、且与系统自身"
                    "升级无关的提案（口径：这类要问主人）。已过检查者评审"
                    "（最小验证）。"),
-        "needs": "点「已处理」并写 note：含「推进」→ 自主立项交付；含「不」→ 归档",
+        "needs": "请决定推进还是不做（驾驶舱点选项即落账；"
+                 "旧路径点「已处理」写 note 含「推进」/「不」仍兼容）",
+        "decision": build_decision(
+            question=f"这个个人提案要推进吗：{goal[:120]}",
+            options=[
+                {"id": "approve", "label": "推进",
+                 "effect": "按提案目标自主立项交付（已过检查者评审）"},
+                {"id": "reject", "label": "不做",
+                 "effect": "归档该提案，不立项；同类探索不再叠加请示"},
+            ],
+            default_if_no_decision="提案一直挂着等你拍板，"
+                                   "系统不立项、也不再叠加新个人提案"),
         "goal": goal,
         "evidence": [str(x)[:200] for x in (f.evidence or [])[:4]],
         "expected_benefit": str(f.expected_benefit or "")[:300],

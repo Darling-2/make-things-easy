@@ -1680,6 +1680,9 @@
   // "外部接入"排在最后：这两行管的是**外人**能不能往系统里写，不是自用节流。
   var GROUP_ORDER = ["每日额度", "冷却与间隔", "循环节律", "时间预算", "模型选择", "并发与深度", "外部接入"];
   var OPEN_BY_DEFAULT = { "每日额度": true, "并发与深度": true };
+  // STAGE_CN 是限额/用量阶段域（budget/idle/...），不是任务
+  // phase 翻译表——phase 标签单一事实源在后端 cockpit.labels()
+  // （批4），本页不渲染 phase，不要往这里加 phase 词条。
   var STAGE_CN = {
     budget: "被额度挡住", idle: "空闲", deferred: "让路", sleep: "休眠中",
     running: "在跑", infra: "上游故障", manual: "待人工", project: "项目",
@@ -2022,10 +2025,16 @@
         .then(function (j) {
           if (j && j.ok && j.usage) {
             if ($("stat-attempts")) $("stat-attempts").textContent = j.usage.attempts_today;
+            if ($("stat-attempts")) $("stat-attempts").title = "";
             if ($("stat-stage")) $("stat-stage").textContent = STAGE_CN[j.usage.stage] || j.usage.stage;
             if ($("stat-delivery")) $("stat-delivery").textContent = deliveryText(j.delivery);
           }
-        }).catch(function () { /* 轮询失败不影响看板 */ });
+        }).catch(function () {
+          // 限额轮询失败显形（批4）：此前静默吞掉，顶栏数字
+          // 悄悄变旧还冒充实时。标旧不清空，恢复后自动刷新。
+          if ($("stat-attempts")) $("stat-attempts").title = "限额数据已旧：/api/limits 刷新失败";
+          if ($("stat-stage")) $("stat-stage").textContent = "限额已旧";
+        });
     }, 20000);
   }
 

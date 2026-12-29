@@ -6,6 +6,17 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（产品与可观测四批：驾驶舱闭环/上手一条龙/决策闭环/同源收敛）
+
+### Added / Changed
+- 批1 驾驶舱闭环：snapshot 新增 recent_done 分区修验收死链（accept 按钮此前永远等不到数据）；驾驶舱补 submit/steer/pause 带 instruction/reject UI 形态；gate allow/deny 进 Web 白名单真裁决；attention 完整、verdict 按件计含 orphan；决策卡渲染 choices/deadline/等待时长；任务卡深链控制台。
+- 批2 上手一条龙：`setup --init` 接 bootstrap 发现生成可用配置（退役复制样例假向导，探测不到不生成假配置）；next-step 统一 submit→run→cockpit；watch 无推进器显形；UserError 推广到老命令、顶层异常收敛；不存在任务不再误报 legacy；指南/README 对齐一条路。
+- 批3 决策闭环：decision schema 下沉 `flow/human_decision.py` 单一事实源，五类系统写者迁移结构化 decision；gate 镜像带 options/deadline、Orca gate 可见、cancel/轮转收口僵尸卡；choice 落账 `resolved.choice` 消费端优先；单一动作契约测试防白名单漂移；ask 加锁/校验。
+- 批4 同源收敛：console 总览 hero 与待办卡改渲染 overview 内嵌 cockpit 摘要（机器健康降并列警示条）；console 白名单补 gate_option/choice；phase 标签后端 `cockpit.labels()` 下发、console.js 删自有译名表；cockpit/flow 条件请求+超时+旧数据标注、obs 限额失败显形；docscheck 补根 README/裸命令/flow.py 子命令/help 反向完整性；docs/README 补 §5 体检分工。
+
+### Verification
+- 各批相关单测与五闸门全绿（test_cockpit、test_console_api、test-obs 等）；未证明项不变：默认入口待用户决定、doctor bash 收敛、通知催办、outbox affordance、SSE 未做。
+
 ## [6.86.0] — 2026-12-29（agent 间交互质量：反馈/交接保真、安全闭环与结构收敛）
 
 ### Added / Changed

@@ -132,6 +132,8 @@ def _signature_seen(state, sig: str) -> bool:
 
 
 def _build_record(targets: list[dict], sig: str, at: str) -> dict:
+    from agent_stack.flow.human_decision import build_decision
+    pkgs = "、".join(t["pkg"] for t in targets)
     return {
         "at": at, "first_seen": at, "sig": sig,
         "problem": f"供应链扫描：{len(targets)} 个包有 CRITICAL 漏洞",
@@ -139,6 +141,23 @@ def _build_record(targets: list[dict], sig: str, at: str) -> dict:
                   "PyJWT 关系到网关鉴权），维护任务不该自己点头。"
                   "逐包：agent-stack doctor 之外看 `python3 scripts/security-audit.py`",
         "needs": "人的决定：逐个升 / 认了这个风险再挂起 / 换掉依赖",
+        "kind": "supply-chain",
+        "decision": build_decision(
+            question=f"{len(targets)} 个包有 CRITICAL 漏洞（{pkgs}），"
+                     "怎么处置？",
+            options=[
+                {"id": "upgrade", "label": "逐个升级",
+                 "effect": "记录升级决定；升级由维护流程/人执行，"
+                           "本条提醒关闭后扫描仍会复核"},
+                {"id": "accept_risk", "label": "认了这个风险",
+                 "effect": "记录认风险决定并关闭提醒；漏洞仍在，"
+                           "下轮扫描同 sig 不再重复报"},
+                {"id": "replace", "label": "换掉依赖",
+                 "effect": "记录换依赖决定；替换工作另行立项，"
+                           "本条提醒关闭"},
+            ],
+            default_if_no_decision="不升级、不换依赖，漏洞保持现状，"
+                                   "提醒一直挂着"),
         "packages": [t["pkg"] for t in targets],
         "upgrade_to": {t["pkg"]: t["fixed"] for t in targets},
     }

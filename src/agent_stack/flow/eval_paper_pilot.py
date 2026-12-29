@@ -194,16 +194,6 @@ def _env_key_names(repo_root: Path) -> set[str]:
     return names
 
 
-def _hidden_acceptance_commands(hidden) -> list:
-    if isinstance(hidden, dict):
-        return hidden.get("verify_commands") or []
-    if isinstance(hidden, list):
-        return [c for c in hidden if str(c).strip()]
-    if isinstance(hidden, str) and hidden.strip():
-        return [hidden]
-    return []
-
-
 def _check_pilot_task(t: dict, tid: str, *, budget_tokens,
                       errors: list[str], repo_root: Path | None = None) -> None:
     try:

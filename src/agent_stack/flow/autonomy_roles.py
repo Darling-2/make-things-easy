@@ -61,7 +61,8 @@ PROPOSAL_FIELDS = (
     "root_cause", "expected_benefit", "cost", "risks", "theme",
     "analyzer", "alternatives", "touched_paths", "new_dimensions",
     "producer_model", "created_at", "effort", "extra_proposals",
-    "streams", "completeness",
+    "streams", "completeness", "experiment", "parent_id",
+    "variant_note",
 )
 
 #: 一条可审查提案应带的字段（manager/explorer schema 要求面）。
@@ -179,6 +180,11 @@ def _build_proposal_dict(raw: dict, *, problem: str, proposal: str,
         "streams": _proposal_dicts(raw, "streams", 8),
         # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
         "used_at": _pstr(raw, "used_at", cap=32),
+        # 谱系：变体提案指向父提案 + 写清改了什么。没有谱系的
+        # "改进版"与原提案在新颖度检查下同罪，系统学不到哪条
+        # 谱系在进步（DGM archive 父代选择的确定性版）。
+        "parent_id": _pstr(raw, "parent_id", cap=80),
+        "variant_note": _pstr(raw, "variant_note", cap=400),
     }
 
 
@@ -211,6 +217,15 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
     # expected_benefit 的提案不拒绝，但检查者/评分必须看得出缺了什么，
     # 不能把"没填"读成"查过且没有"。
     out["completeness"] = proposal_completeness(out)
+    # 实验契约清洗：自报指标不在注册表（无法自动复测）→ 丢弃
+    # 契约本身而非整条提案，评分侧按无实验处理；baseline 在
+    # 立项派生时以实测回填，这里不采信自报基线。
+    from agent_stack.flow.evolution_experiment import (
+        normalize_experiment)
+    exp = normalize_experiment(raw.get("experiment"))
+    if exp is not None:
+        exp.pop("baseline", None)
+        out["experiment"] = exp
     return out
 
 
@@ -580,8 +595,13 @@ _ANALYZER_SCHEMA = """只输出一个 JSON 数组（不要解释文字），每�
  "source_indexes": [1],
  "expected_benefit": "预期收益（尽量量化）",
  "cost": "small|medium|large",
- "risks": ["许可证/依赖/锁死/维护风险"]}
+ "risks": ["许可证/依赖/锁死/维护风险"],
+ "experiment": {"hypothesis": "可证伪假设：落地后哪个指标应如何变",
+   "metric": "success_rate|tokens_per_attempt|checker_disagreement_rate|failure_mode_rate",
+   "window_days": 7}}
 铁律：
+- experiment.metric 只能从上面四个可自动复测指标里选；落地后
+  系统会按观察窗实测判定是否兑现，选错指标等于自证失败。
 - 只能引用下面给出的文档（source_indexes 填编号）；编造来源 = 整条作废。
 - adopt 只给许可证清晰、维护活跃、且不破坏 stdlib-only/不锁死原则的方案；
   拿不准就 adapt（借鉴想法自己实现）或 reject（写清不学理由）。
@@ -1181,9 +1201,18 @@ def internal_proposals(metrics: dict,
     out = [r for r in candidates if r]
     for r in out:
         r.setdefault("analyzer", "deterministic")
-    return [p for p in (normalize_proposal(r, origin_kind="internal",
-                                           author="manager") for r in out)
-            if p]
+    props = [p for p in (normalize_proposal(r, origin_kind="internal",
+                                            author="manager") for r in out)
+             if p]
+    # 管理者提案生来带实验契约：指标就是触发它的那个内部
+    # 指标，baseline 是当前实测——落地后观察窗满自动判兑现，
+    # 不再靠 expected_benefit 自由文本自说自话。
+    from agent_stack.flow.evolution_experiment import derive_experiment
+    for p in props:
+        exp = derive_experiment(p, metrics)
+        if exp is not None:
+            p["experiment"] = exp
+    return props
 
 __all__ = ["CAPABILITY_GAPS", "FetchError", "HttpFetcher",
            "normalize_proposal", "enqueue", "research_tasks",

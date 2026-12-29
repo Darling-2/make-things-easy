@@ -79,5 +79,30 @@ class CalibrationEvolutionTests(unittest.TestCase):
         self.assertNotEqual(CAL.current(self.path), CAL.DEFAULTS)
 
 
+    def test_unit_outcome_labels_preferred_over_gate_verdicts(self):
+        # attempt 行闸门全 pass（旧口径成功率 100%），但 Unit
+        # 终态对账行显示 split 大多失败——标签必须以终态为准，
+        # 不能学成"拆分大获全胜"去降委派门槛。
+        attempts = rows("solo", 40, 40) + rows("fanout", 40, 40)
+        recon = (
+            [{"record_kind": "reconciliation", "shape": "solo",
+              "outcome": "completed" if i < 36 else "failed",
+              "actual_tokens": 100, "unit_id": f"s{i}"}
+             for i in range(40)]
+            + [{"record_kind": "reconciliation", "shape": "fanout",
+                "outcome": "completed" if i < 16 else "failed",
+                "actual_tokens": 100, "unit_id": f"f{i}"}
+               for i in range(40)])
+        out = CAL.tune(attempts + recon, path=self.path, now=1000)
+        self.assertEqual(out["stats"]["solo"]["label_source"],
+                         "unit_outcome")
+        self.assertAlmostEqual(
+            out["stats"]["split"]["success_rate"], 0.4)
+        # split 终态显著劣于 solo → 门槛应升（更保守），不降
+        self.assertGreater(
+            out["values"]["delegation_net_threshold"],
+            CAL.DEFAULTS["delegation_net_threshold"])
+
+
 if __name__ == "__main__":
     unittest.main()

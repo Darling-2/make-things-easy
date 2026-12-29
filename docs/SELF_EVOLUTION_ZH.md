@@ -137,3 +137,51 @@ HALTED 急停同样生效。对账在关停时仍会做（账务不烂账），�
 - calibration 调后评估依赖 attempt 行的 `ts`（本分支起写入）；
   旧行无 ts 按基线处理，评估在新数据攒够后才触发。
 - life.py 死环未删：等用户决策后与 Hermes 绑定面一起退役。
+
+## 6. 二期（2026-12-30）：从"交付"到"兑现"
+
+一期审计后新发现的断点（代码证据）：
+
+1. **fitness 奖错了东西**：landed 直接 ~1.0，`expected_benefit`
+   自由文本从不对照真实指标——系统学的是"容易交付"，不是
+   "真的变好"（Goodhart）。
+2. **discover 调度饿死**：默认 `interval_s == explorer_every_s
+   == 3600` 且 explorer 配额 == 每日总配额 == 12，每轮 tick
+   explorer 必然到期，唯一消费提案立项的 discover 轮次
+   结构性永不发生——只产提案、不落地。
+3. **失败不能进化**：反思改进版与原样重提同罪，被新颖度
+   检查一并抑制；提案彼此独立、无谱系。
+
+二期落地：
+
+- **实验契约** `flow/evolution_experiment.py`：每条提案带
+  可证伪假设 + 可自动复测指标（注册表：success_rate /
+  tokens_per_attempt / checker_disagreement_rate /
+  failure_mode_rate）+ 立项时程序实测基线（不采信自报）+
+  target（夹合理区间，假目标刷不了 confirmed）+ 护栏指标
+  （GEPA Pareto 思想：主指标赢了护栏破了仍判 regressed）+
+  观察窗/最少样本。manager 确定性提案自动派生，explorer
+  模型 schema 要求自报，缺失者立项时按主题派生。
+- **兑现验证**：landed 观察窗满由 autonomy 对账顺带
+  `verify_landed` 判定 confirmed/regressed/inconclusive
+  落账；fitness 未验证封顶 0.6、confirmed 按 realized_rel
+  加分、regressed 转负且**自动生成回滚/修复提案入队**
+  （带 parent_id 谱系，经同一检查链立项）。
+- **backlog 感知调度**：有合格待选提案时 discover 优先于
+  explorer（先消费再生产），堆积 ≥3 时优先于 manager 排水。
+- **变体谱系**：`parent_id` + `variant_note`；合法变体
+  （父已终局/已 regressed、写清改动、每父 ≤3）豁免与父及
+  同父变体的新颖度抑制；评分含谱系潜力分项。
+
+外部机制判定（二期新增）：GEPA（arXiv:2507.19457，MIT）
+Pareto/护栏 **adapt**（护栏维度不可交易，不引入依赖）；
+DGM 经验验证（arXiv:2505.22954）从"验交付"深化为
+"验兑现" **adopt**；ADAS archive 父代选择
+（arXiv:2408.08435）落为谱系潜力分项 **adapt**；
+AlphaEvolve 式全自动代码进化 **reject**（与冻结区/生产
+判断分离冲突，同 DGM 全自改判定）。
+
+未证明：兑现判定需真实 attempt 数据积累（样本门槛保护，
+数据不足判 inconclusive 不硬判）；指标为全局近窗口径，
+单提案归因含任务结构噪声——护栏+样本门槛+噪声带是
+缓解，不是因果证明。

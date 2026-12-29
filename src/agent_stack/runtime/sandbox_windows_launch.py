@@ -506,8 +506,10 @@ def apply_acl(
     if applied is None:
         applied = []
 
-    # Deny 先写，保证同一对象上的拒绝优先于继承/已有允许。
-    ordered = sorted(entries, key=lambda e: 0 if e.get("deny") else 1)
+    # 先写全部 grant，再写 deny：给父目录写可继承 ACE 会触发 NTFS 向子项
+    # 传播并重写入继承 ACE；若 deny 先落盘，随后父目录传播可能覆盖/重排
+    # 子项 DACL。把拒绝放到最后，确保显式 deny 是最终 DACL 的有效项。
+    ordered = sorted(entries, key=lambda e: 1 if e.get("deny") else 0)
     for entry in ordered:
         path = entry["path"]
         if not Path(path).exists():

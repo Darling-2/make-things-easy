@@ -306,6 +306,7 @@ const state = { tab: "overview", topics: [], current: "", detail: null,
   diagTopic: "", diagTrace: null, diagTraceAt: 0, diagSrc: "all",
   swarm: null, swarmAt: 0, swarmTopic: "",
   agents: null, agentsAt: 0,
+  outbox: null, outboxAt: 0, outboxBucket: "all", outboxLoading: false,
   topicFilter: "", lang: "zh" };
 // 主题表排序持久化：用户的阅读习惯跨会话保留（坏值回落默认序）。
 try { state.topicSort = JSON.parse(localStorage.getItem("agentstack.topicsort") || "") || { k: "", dir: 1 }; }
@@ -361,11 +362,11 @@ const trSub = (t) => {
 // TAB_CN 同时是 setTab 的闸（不在这里的 tab 切不进去）、深链 #tab= 的白名单、
 // 顶栏标题的文案源。顺序与侧栏一致：观察 → 理解 → 操作。
 const TAB_CN = { overview: "总览", topology: "项目", deliverables: "交付物",
-  topics: "全部主题", events: "事件", diagnostics: "诊断", agents: "执行者",
-  swarm: "Swarm 面", logic: "运行逻辑", sysgraph: "运行时架构",
+  outbox: "回执", topics: "全部主题", events: "事件", diagnostics: "诊断",
+  agents: "执行者", swarm: "Swarm 面", logic: "运行逻辑", sysgraph: "运行时架构",
   architecture: "代码分层", settings: "设置" };
 const TAB_EN = { overview: "Overview", topology: "Projects",
-  deliverables: "Deliverables", topics: "Themes", events: "Events",
+  deliverables: "Deliverables", outbox: "Receipts", topics: "Themes", events: "Events",
   diagnostics: "Diagnostics", agents: "Agents", swarm: "Swarm",
   logic: "Runtime logic", sysgraph: "Runtime map", architecture: "Codebase",
   settings: "Settings" };
@@ -724,7 +725,7 @@ function renderOverview(o, dg = null) {
       <span class="lt"><span class="l1" title="${esc(x.topic)}">${esc(x.topic)}</span><span class="l2">${originPill(x)}${(x.workstreams || {}).blocked ? `<span class="pill" style="color:var(--bad)" title="阻塞/停滞工作流数">阻塞 ${esc((x.workstreams || {}).blocked)}</span>` : ""}</span></span>
       ${phasePill(x.phase)}${progBar(x.workstreams.succeeded, x.workstreams.total)}${CHEV}</button>`).join("")}</div>${moreN ? `<div class="note" style="margin-top:8px">${esc(tr(`还有 ${moreN} 个在飞主题未列出`, `+${moreN} more in flight`))}${esc(tr("——全量见「全部主题」", " — see Themes"))}</div>` : ""}`
     : `<div class="empty"><b>没有在飞主题</b>提交一个新目标，或等自主探索立项</div>`);
-  renderOutbox(o.outbox);
+  renderApprovalOutbox(o.outbox);
   renderStrategy(o.strategy);
 }
 
@@ -768,7 +769,7 @@ async function nhDo(op, id) {
   await act(payload);
 }
 
-function renderOutbox(x) {
+function renderApprovalOutbox(x) {
   const box = $("#ov-outbox"); if (!box) return;
   const items = (x && x.items) || [];
   const wrap = $("#ov-outbox-bento");
@@ -1699,15 +1700,16 @@ const PALETTE_PAGES = [
   ["overview", "总览", "系统状态、待办与在飞主题", "01"],
   ["topology", "项目", "按项目查看真实 agent 拓扑", "02"],
   ["deliverables", "交付物", "查看每个项目的最终结果与产物", "03"],
-  ["topics", "全部主题", "全部主题表 · 队列控制", "04"],
-  ["events", "事件", "全部账本事件 · 按来源筛选", "05"],
-  ["diagnostics", "诊断", "系统体检、证据链与项目追踪", "06"],
-  ["agents", "执行者", "本机 CLI agent、内建角色名册、后端类型、沙箱与 MCP", "07"],
-  ["swarm", "Swarm 面", "gate / 工具审批 / A2A / Orca / guardrail 只读投影", "08"],
-  ["logic", "运行逻辑", "Unit 九态阶段轨、调用顺序与 Quad 预算", "09"],
-  ["sysgraph", "运行时架构", "进程、端口与通道", "10"],
-  ["architecture", "代码分层", "分层、角色与入口闭合", "11"],
-  ["settings", "设置", "预算、节律与自主开关", "12"]
+  ["outbox", "回执", "外部投递回执：待发/已送达/失败/死信与最近记录", "04"],
+  ["topics", "全部主题", "全部主题表 · 队列控制", "05"],
+  ["events", "事件", "全部账本事件 · 按来源筛选", "06"],
+  ["diagnostics", "诊断", "系统体检、证据链与项目追踪", "07"],
+  ["agents", "执行者", "本机 CLI agent、内建角色名册、后端类型、沙箱与 MCP", "08"],
+  ["swarm", "Swarm 面", "gate / 工具审批 / A2A / Orca / guardrail 只读投影", "09"],
+  ["logic", "运行逻辑", "Unit 九态阶段轨、调用顺序与 Quad 预算", "10"],
+  ["sysgraph", "运行时架构", "进程、端口与通道", "11"],
+  ["architecture", "代码分层", "分层、角色与入口闭合", "12"],
+  ["settings", "设置", "预算、节律与自主开关", "13"]
 ];
 const PALETTE = { items: [], idx: 0 };
 const _phaseRank = (p) => ["paused", "failed", "quarantined"].includes(p) ? 0
@@ -2400,6 +2402,172 @@ async function loadDeliveries(force) {
     return;
   }
   ensureDeliverySelection();
+}
+
+// ── 外部回执箱（delivery_outbox 只读投影） ───────────────────────────
+// 队列状态与任务结果是两层：state 管投递（queued/sending/delivered/acked/dead），
+// outcome 管任务结果（succeeded/partial/failed/cancelled）。失败重试中的行
+// 仍是 queued/sending，只有耗尽或不可重试才转 dead；「结果失败」与「死信」
+// 会重叠，卡片副标题必须写明口径。读不到的计数是 null，显示「?」而不是 0。
+const OB_STATE_CN = { queued: "排队中", sending: "发送中", delivered: "已投递", acked: "已确认", dead: "死信" };
+const OB_OUTCOME_CN = { succeeded: "成功", partial: "部分成功", failed: "失败", cancelled: "已取消" };
+function obNum(v) { return v == null ? "?" : String(v); }
+function obAgeS(s) {
+  if (s == null || !isFinite(Number(s))) return "";
+  s = Number(s);
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) return `${(s / 3600).toFixed(1)}h`;
+  return `${(s / 86400).toFixed(1)}d`;
+}
+function obTime(s) {
+  return s ? `<span class="ob-time">${esc(s)}</span>` : '<span class="unknown">–</span>';
+}
+function obRowHtml(r) {
+  const st = OB_STATE_CN[r.state] || r.state || "?";
+  const oc = OB_OUTCOME_CN[r.outcome] || r.outcome || "?";
+  const detail = r.last_error
+    ? `<div class="ob-err" title="${esc(r.last_error)}">${esc(r.last_error)}</div>`
+    : (r.summary
+      ? `<div class="ob-sum" title="${esc(r.summary)}">${esc(r.summary)}</div>`
+      : '<span class="unknown">–</span>');
+  const terminal = r.dead_at || r.delivered_at || r.acked_at || "";
+  const dup = r.duplicate_risk
+    ? ` <span class="pill p1" title="${esc(tr("重复投递风险：同一 request_id 的重投可能造成重复处理",
+        "Duplicate delivery risk for the same request_id"))}">${tr("重复风险", "dup")}</span>`
+    : "";
+  return `<tr>
+    <td>${obTime(r.created_at)}</td>
+    <td><div class="ob-topic" title="${esc(r.topic || "")}">${esc(r.topic || "–")}</div>${dup}</td>
+    <td><span class="pill ob-oc ${esc(r.outcome || "")}">${esc(oc)}</span></td>
+    <td><span class="pill ob-st ${esc(r.state || "")}">${esc(st)}</span></td>
+    <td class="ob-time">${r.attempts == null ? "?" : r.attempts}${r.max_attempts ? `/${r.max_attempts}` : ""}</td>
+    <td><div class="ob-topic" title="${esc(r.reply_to || "")}">${esc(r.reply_to || "–")}</div></td>
+    <td>${detail}${terminal ? `<div class="ob-time">${esc(terminal)}</div>` : ""}</td>
+  </tr>`;
+}
+function renderOutbox(d) {
+  const rootEl = $("#ob-root");
+  if (!rootEl) return;
+  if (!d) {
+    rootEl.textContent = "";
+    return;
+  }
+  const c = d.counts || {};
+  const setKpi = (id, val, tone) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = obNum(val);
+    el.className = "kv2" + (val == null ? " unknown" : tone ? ` ${tone}` : "");
+  };
+  setKpi("#ob-pending", c.pending, c.pending ? "warn" : "");
+  setKpi("#ob-sent", c.sent, c.sent ? "ok" : "");
+  setKpi("#ob-failed", c.failed, c.failed ? "bad" : "");
+  setKpi("#ob-dead", c.dead, c.dead ? "bad" : "");
+
+  const sub = (id, parts) => { const el = $(id); if (el) el.textContent = parts; };
+  sub("#ob-pending-sub", c.queued == null
+    ? tr("队列计数读不到", "queue counts unavailable")
+    : `${tr("排队", "queued")} ${c.queued} · ${tr("发送中", "sending")} ${c.sending}`);
+  sub("#ob-sent-sub", c.delivered == null
+    ? tr("队列计数读不到", "queue counts unavailable")
+    : `${tr("已投递", "delivered")} ${c.delivered} · ${tr("已确认", "acked")} ${c.acked}`);
+  const partialTxt = c.partial == null ? ""
+    : ` · ${tr("部分成功", "partial")} ${c.partial}`;
+  sub("#ob-failed-sub", c.failed == null
+    ? tr("结果计数读不到", "outcome counts unavailable")
+    : `${tr("outcome=failed", "outcome=failed")} ${c.failed}${partialTxt}${tr("（含重试中与死信）", " (retrying & dead included)")}`);
+  const cat = c.dead_by_category || {};
+  const catKeys = Object.keys(cat);
+  const age = obAgeS(c.oldest_dead_age_s);
+  sub("#ob-dead-sub", c.dead == null
+    ? tr("死信计数读不到", "dead count unavailable")
+    : (catKeys.length
+      ? catKeys.map((k) => `${k}:${cat[k]}`).join(" · ") + (age ? ` · ${tr("最老", "oldest")} ${age}` : "")
+      : (age ? `${tr("最老死信", "oldest dead")} ${age}` : tr("无死信", "no dead letters"))));
+
+  rootEl.textContent = d.root ? `${d.root}${d.at ? " · " + d.at : ""}` : "";
+
+  const note = $("#ob-note");
+  if (note) {
+    if (d.unreadable) {
+      note.innerHTML = `<span class="bad">${esc(tr("回执箱读取不完整（计数为「?」不是 0）：",
+        "Partial read — \"?\" is not zero: "))}${esc(d.unreadable)}</span>`;
+    } else if (d.ok === false && d.why) {
+      note.innerHTML = `<span class="bad">${esc(tr("回执箱请求失败：",
+        "Outbox request failed: "))}${esc(d.why)}</span>`;
+    } else if (!d.root_exists) {
+      note.textContent = tr("回执箱目录尚不存在：还没有任何投递记录（真零，不是读取失败）。",
+        "Outbox directory does not exist yet: no deliveries recorded (a real zero, not a read failure).");
+    } else {
+      note.textContent = tr("只读视图：状态来自 delivery_outbox 目录；重试、死信重放等写操作请走控制面流程。",
+        "Read-only projection of the delivery_outbox directory; retries and dead-letter redrive go through the control plane.");
+    }
+  }
+
+  const corrupt = $("#ob-corrupt");
+  if (corrupt) {
+    const bad = d.corrupt_rows || [];
+    corrupt.innerHTML = bad.length
+      ? `<div class="ob-corrupt">${tr("有", "")} ${bad.length} ${tr("个损坏/无法解析的回执文件已被隔离：",
+          "corrupt receipt file(s) quarantined: ")}${bad.slice(0, 5).map((x) =>
+          `<code>${esc(String(x.path || "").split("/").pop() || x.path || "")}</code>`).join("、")}${
+          bad.length > 5 ? ` …` : ""}</div>`
+      : "";
+  }
+
+  const tbody = $("#ob-rows");
+  if (tbody) {
+    const rows = d.recent || [];
+    if (!rows.length) {
+      const why = d.ok === false
+        ? tr("回执记录读取失败，或当前筛选无数据；上方错误信息可区分。",
+            "Receipts unavailable or no rows for this filter; see the error above.")
+        : (d.bucket && d.bucket !== "all"
+          ? tr("当前筛选下没有记录。", "No records for this filter.")
+          : tr("还没有投递记录。", "No delivery records yet."));
+      tbody.innerHTML = `<tr><td colspan="7" class="empty">${esc(why)}</td></tr>`;
+    } else {
+      tbody.innerHTML = rows.map(obRowHtml).join("");
+    }
+  }
+  const foot = $("#ob-foot");
+  if (foot) {
+    const total = d.recent_total;
+    const parts = [];
+    if (total != null) {
+      parts.push(tr(`匹配 ${total} 条，显示 ${(d.recent || []).length} 条`,
+        `${total} matched, showing ${(d.recent || []).length}`));
+      if (d.recent_truncated) parts.push(tr("仅最近一页，更早记录请用主题过滤或调大 limit",
+        "only the latest page; filter by topic or raise limit for older rows"));
+    }
+    if (d.at) parts.push(d.at);
+    foot.textContent = parts.join(" · ");
+  }
+}
+async function loadOutbox(force) {
+  if (state.outboxLoading) return;
+  if (!force && state.outbox && Date.now() - state.outboxAt < 15000) {
+    renderOutbox(state.outbox);
+    return;
+  }
+  state.outboxLoading = true;
+  try {
+    const q = new URLSearchParams({ limit: "100", bucket: state.outboxBucket || "all" });
+    const d = await api(`/api/console/delivery_outbox?${q.toString()}`);
+    // 网络失败时保留旧快照（state.outbox 不变）；首次无缓存则把错误体
+    // 交给 renderOutbox，由它区分「真零」和「读不到」。
+    if (d && d.ok !== false) {
+      state.outbox = d;
+      state.outboxAt = Date.now();
+    } else if (!state.outbox) {
+      state.outbox = d || { ok: false, why: tr("回执箱请求失败", "Outbox request failed") };
+      state.outboxAt = Date.now();
+    }
+    renderOutbox(state.outbox);
+  } finally {
+    state.outboxLoading = false;
+  }
 }
 function renderDeliveryList() {
   const rows = _dlvFiltered();
@@ -6560,6 +6728,7 @@ async function refreshOnce() {
       && Date.now() - state.diagTraceAt >= 15000) await loadDiagTrace(true);
   if (state.tab === "agents" && Date.now() - state.agentsAt >= 15000) await loadAgents(!!state.agentsProbe);
   if (state.tab === "swarm" && Date.now() - state.swarmAt >= 15000) await loadSwarm();
+  if (state.tab === "outbox" && Date.now() - state.outboxAt >= 15000) await loadOutbox();
   if (state.tab === "topology" && state.treeTab === "sessions"
       && state.projectSel && state.projectSel.type === "node"
       && $("#tree-drawer").classList.contains("on")) {
@@ -6612,6 +6781,7 @@ function setTab(tab) {
   if (tab === "events") { state.eventsAt = Date.now(); loadEvents(); }
   if (tab === "topology") loadProjectTree();
   if (tab === "deliverables") loadDeliveries(true);
+  if (tab === "outbox") loadOutbox(true);
   if (tab === "sysgraph" || tab === "logic") loadRuntime();
   if (tab === "diagnostics") loadDiagnostics();
   if (tab === "agents") loadAgents(!!state.agentsProbe);
@@ -6681,6 +6851,13 @@ $("#dlv-tabs").onclick = (e) => {
   if (!b || !b.dataset.dt) return;
   state.dlvTab = b.dataset.dt;
   renderDeliveryBody();
+};
+$("#ob-filter").onclick = (e) => {
+  const b = e.target.closest("button");
+  if (!b || !b.dataset.bucket) return;
+  state.outboxBucket = b.dataset.bucket;
+  $$("#ob-filter button").forEach((x) => x.classList.toggle("on", x === b));
+  loadOutbox(true);
 };
 $("#tree-tools").onclick = (e) => {
   const b = e.target.closest("button"); if (!b) return;
@@ -7863,6 +8040,7 @@ function setLang(lang, persist) {
   requestAnimationFrame(() => {
     if (state.runtime) renderLogic(state.runtime);
     if (state.agents) renderAgents(state.agents);
+    if (state.outbox) renderOutbox(state.outbox);
     if (state.projectTree) renderProjectTree(state.projectTree);
     if (state.projectSel) renderTreeDrawer();
     if (state.topics) renderProjectList(state.topics);

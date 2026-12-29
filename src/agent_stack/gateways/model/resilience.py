@@ -224,6 +224,25 @@ class ProviderFact:
     ok: int = 0
 
 
+def _is_paused(state, now: float) -> bool:
+    """硬/软暂停截止时间任一未过即视为暂停。"""
+    return state.hard_until > now or state.soft_until > now
+
+
+def _max_wait(waits: list[tuple[float, str]]) -> float:
+    """取正等待时间的最大值；没有正值时为 0。"""
+    return max((x[0] for x in waits if x[0] > 0), default=0.0)
+
+
+def _wait_reason(waits: list[tuple[float, str]], w: float) -> str:
+    """根据等待原因集合与最大等待时间判定饱和/节奏/设备忙。"""
+    reasons = {why for _, why in waits}
+    if ("device_busy" in reasons and "inflight" not in reasons
+            and "provider_inflight" not in reasons and w <= 0):
+        return "device_busy"
+    return "paced" if w > 0 else "saturated"
+
+
 class ConcurrentPool:
     """加权并发供应池：所有供应同时活跃，按真实结果软升降权与调并发。
 
@@ -422,8 +441,7 @@ class ConcurrentPool:
             return Allocation(None, reason="no_supply")
         candidates = [s.name for s in rows]
         paused = [s for s in rows
-                  if self.states[s.name].hard_until > now
-                  or self.states[s.name].soft_until > now]
+                  if _is_paused(self.states[s.name], now)]
         if len(paused) == len(rows):
             # 全员暂停 → panic 兜底（按权重放一路，绝不整体断供）
             pinned = self._pins.get(self.pin_key(key)) if key else ""
@@ -442,13 +460,8 @@ class ConcurrentPool:
                 waits.append((wait, why))
         if not ready:
             waits.sort(reverse=True)
-            w = max([x[0] for x in waits if x[0] > 0], default=0.0)
-            reasons = {why for _, why in waits}
-            if "device_busy" in reasons and "inflight" not in reasons \
-                    and "provider_inflight" not in reasons and w <= 0:
-                reason = "device_busy"
-            else:
-                reason = "paced" if w > 0 else "saturated"
+            w = _max_wait(waits)
+            reason = _wait_reason(waits, w)
             return Allocation(None, wait_s=round(w, 2), reason=reason,
                               candidates=candidates)
         pinned = self._pins.get(self.pin_key(key)) if key else ""

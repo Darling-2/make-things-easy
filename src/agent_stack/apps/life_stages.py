@@ -72,6 +72,44 @@ def run_curiosity(seed_id: str = "", dry_run: bool = False) -> dict:
             "worth_trying": r["worth_trying"], "knowledge": r["knowledge"]}
 
 
+def _select_hypothesis(hid: str, HYP):
+    """按 id 取指定假设；否则取待验证队列第一条，没有则 None。"""
+    if hid:
+        return next((x for x in HYP.load() if x.get("id") == hid), None)
+    cands = HYP.pending()
+    return cands[0] if cands else None
+
+
+def _print_hypothesis_run(r: dict, tag: str) -> None:
+    """打印一次真实验证的结果行（rc/输出/说明）。"""
+    print(f"[hypothesis] 结果：{tag}"
+          + (f"（rc={r.get('rc')}，{r.get('secs')}s）"
+             if r.get("rc") is not None else ""))
+    if r.get("out"):
+        print(f"[hypothesis] 输出：{str(r['out'])[:160].replace(chr(10), ' / ')}")
+    if r.get("why"):
+        print(f"[hypothesis] 说明：{r['why']}")
+
+
+def _untested_outcome(h: dict, r: dict) -> dict:
+    """no-cmd：没验成，单独 stage，不涨 done 也不计三振。"""
+    return {"stage": "untested", "ok": False, "verdict": "no-cmd",
+            "hypothesis": h.get("hypothesis") or "",
+            "reason": f"没验成（no-cmd）：{r.get('why') or '模型没压出命令'}"}
+
+
+def _verified_outcome(h: dict, r: dict, tag: str, ok: bool) -> dict:
+    """组装有真实执行的验证结果；失败时把原因带回。"""
+    out = {"stage": "hypothesis", "ok": ok, "verdict": tag,
+           "hypothesis": h.get("hypothesis") or ""}
+    if not ok:
+        # 失败原因必须跟着返回。推进器只打印 error/note/reason，
+        # 都不给的话日志里就只剩「未通过」两个字——实测 02:18 就是这样，
+        # 还得回头翻 hypothesis-results.jsonl 才知道是 rc=127 命令不存在。
+        out["reason"] = f"验证没跑成（{tag}）：{r.get('why') or r.get('out') or '无输出'}"
+    return out
+
+
 def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
     """验一条好奇提出的假设：跑它的 test_cmd，记录 confirm/refute。
 
@@ -85,12 +123,7 @@ def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
     """
     import hypotheses as HYP
 
-    h = None
-    if hid:
-        h = next((x for x in HYP.load() if x.get("id") == hid), None)
-    else:
-        cands = HYP.pending()
-        h = cands[0] if cands else None
+    h = _select_hypothesis(hid, HYP)
     if not h:
         print("[hypothesis] 没有待验证的假设")
         return {"stage": "idle", "reason": "没有待验证的假设"}
@@ -120,27 +153,13 @@ def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
         print(f"[hypothesis] 结果：{tag}（没有可跑的命令，什么都没验证）")
         if r.get("why"):
             print(f"[hypothesis] 说明：{r['why']}")
-        return {"stage": "untested", "ok": False, "verdict": tag,
-                "hypothesis": h.get("hypothesis") or "",
-                "reason": f"没验成（no-cmd）：{r.get('why') or '模型没压出命令'}"}
+        return _untested_outcome(h, r)
     # inconclusive 仍算完成：命令真跑了，只是输出与假设无关。
     # 那是一次**有结果**的验证（结果就是"这条假设目前判不了"），
     # 和"根本没跑"必须区分开。
     ok = tag not in ("failed", "timeout", "refused")
-    print(f"[hypothesis] 结果：{tag}"
-          + (f"（rc={r.get('rc')}，{r.get('secs')}s）" if r.get("rc") is not None else ""))
-    if r.get("out"):
-        print(f"[hypothesis] 输出：{str(r['out'])[:160].replace(chr(10), ' / ')}")
-    if r.get("why"):
-        print(f"[hypothesis] 说明：{r['why']}")
-    out = {"stage": "hypothesis", "ok": ok, "verdict": tag,
-           "hypothesis": h.get("hypothesis") or ""}
-    if not ok:
-        # 失败原因必须跟着返回。推进器只打印 error/note/reason，
-        # 都不给的话日志里就只剩「未通过」两个字——实测 02:18 就是这样，
-        # 还得回头翻 hypothesis-results.jsonl 才知道是 rc=127 命令不存在。
-        out["reason"] = f"验证没跑成（{tag}）：{r.get('why') or r.get('out') or '无输出'}"
-    return out
+    _print_hypothesis_run(r, tag)
+    return _verified_outcome(h, r, tag, ok)
 
 
 def _quad_rc(topic) -> int:

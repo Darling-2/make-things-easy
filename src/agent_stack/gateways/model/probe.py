@@ -302,6 +302,37 @@ def ensure(max_age_s: float = DEFAULT_TTL, *, limit: int = 12,
         _release(f)
 
 
+def _apply_probe_result(e: dict, r: dict) -> bool:
+    """把单条探测结论写进排序表条目；非法状态返回 False（不写）。"""
+    st = str(r.get("state") or "")
+    if st not in STATES:
+        return False
+    e["state"] = st
+    e["alive"] = st in (OK, "unlisted")
+    e["probed_at"] = time.strftime(
+        "%Y-%m-%d", time.localtime(float(r.get("at") or 0)))
+    if r.get("ms"):
+        e["latency_s"] = round(float(r["ms"]) / 1000.0, 1)
+    if st == GONE:
+        e["gone"] = True
+    else:
+        e.pop("gone", None)
+    if st == BUSY:
+        e["busy"] = True
+    else:
+        e.pop("busy", None)
+    return True
+
+
+def _rank_state_counts(entries: list[dict]) -> dict[str, int]:
+    """按条目 state 计数（缺省按 BUSY 归桶）。"""
+    counts: dict[str, int] = {}
+    for e in entries:
+        k = str(e.get("state") or BUSY)
+        counts[k] = counts.get(k, 0) + 1
+    return counts
+
+
 def apply_to_rank(results: dict | None = None) -> dict:
     """把探测结论写回 `config/model-rank.json`。
 
@@ -325,32 +356,12 @@ def apply_to_rank(results: dict | None = None) -> dict:
     for e in entries:
         r = results.get(key_of(str(e.get("model") or ""),
                                str(e.get("provider") or "gateway")))
-        if not r:
-            continue
-        st = str(r.get("state") or "")
-        if st not in STATES:
-            continue
-        e["state"] = st
-        e["alive"] = st in (OK, "unlisted")
-        e["probed_at"] = time.strftime("%Y-%m-%d", time.localtime(float(r.get("at") or 0)))
-        if r.get("ms"):
-            e["latency_s"] = round(float(r["ms"]) / 1000.0, 1)
-        if st == GONE:
-            e["gone"] = True
-        else:
-            e.pop("gone", None)
-        if st == BUSY:
-            e["busy"] = True
-        else:
-            e.pop("busy", None)
-        n += 1
+        if r and _apply_probe_result(e, r):
+            n += 1
     if not n:
         return {"updated": 0}
     doc["updated"] = time.strftime("%Y-%m-%d")
-    counts: dict[str, int] = {}
-    for e in entries:
-        k = str(e.get("state") or BUSY)
-        counts[k] = counts.get(k, 0) + 1
+    counts = _rank_state_counts(entries)
     stats = doc.get("_stats") or {}
     stats.update({"rank_entries": len(entries),
                   "rank_alive": sum(1 for e in entries if e.get("alive")),

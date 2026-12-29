@@ -239,26 +239,20 @@ def _parse_rules(rows, where: str) -> tuple[ToolRule, ...]:
     return tuple(out)
 
 
-def parse_policy(data, *, path: str = "") -> ToolPolicy:
-    """配置 dict → ToolPolicy。形状非法一律 PolicyError 当场炸。
-
-    形状：``{rules: [{pattern, action}], roles: {<role>: {rules: [...]}
-    或直接 [...]}, default: allow|deny|ask}``。下划线开头键
-    （``_说明`` 等）是注释面放行，其余未知键报错防拼写静默失效。
-    空配置 ``{}`` 合法（等于无策略但文件在场，default 落回动词）。
-    """
-    if not isinstance(data, dict):
-        raise PolicyError(
-            f"工具审批策略顶层必须是对象：{type(data).__name__}")
+def _check_top_level_fields(data: dict) -> None:
+    """顶层只允许 rules/roles/default 与下划线注释键，否则当场报错。"""
     unknown = {k for k in data if not str(k).startswith("_")} \
         - {"rules", "roles", "default"}
     if unknown:
         raise PolicyError(
             f"工具审批策略未知字段 {sorted(unknown)}"
             "（只认 rules/roles/default）")
-    rules = _parse_rules(
-        [] if data.get("rules") is None else data["rules"], "rules")
-    raw_roles = {} if data.get("roles") is None else data["roles"]
+
+
+def _parse_role_policies(raw_roles) -> dict[str, tuple[ToolRule, ...]]:
+    """解析 roles 映射；校验角色名非空/不重名、角色内无未知字段。"""
+    if raw_roles is None:
+        raw_roles = {}
     if not isinstance(raw_roles, dict):
         raise PolicyError("工具审批策略 roles 必须是对象")
     roles: dict[str, tuple[ToolRule, ...]] = {}
@@ -278,11 +272,35 @@ def parse_policy(data, *, path: str = "") -> ToolPolicy:
                     f"工具审批策略 roles.{role} 未知字段 "
                     f"{sorted(extra)}（只认 rules）")
         roles[key] = _parse_rules(rows, f"roles.{role}")
+    return roles
+
+
+def _normalize_default_action(data: dict) -> str:
+    """校验 default 取值（空串表示未指定）并返回小写动作名。"""
     default = str(data.get("default") or "").strip().lower()
     if default and default not in ACTIONS:
         raise PolicyError(
             f"工具审批策略 default 非法：{data.get('default')!r}"
             "（只认 allow/deny/ask）")
+    return default
+
+
+def parse_policy(data, *, path: str = "") -> ToolPolicy:
+    """配置 dict → ToolPolicy。形状非法一律 PolicyError 当场炸。
+
+    形状：``{rules: [{pattern, action}], roles: {<role>: {rules: [...]}
+    或直接 [...]}, default: allow|deny|ask}``。下划线开头键
+    （``_说明`` 等）是注释面放行，其余未知键报错防拼写静默失效。
+    空配置 ``{}`` 合法（等于无策略但文件在场，default 落回动词）。
+    """
+    if not isinstance(data, dict):
+        raise PolicyError(
+            f"工具审批策略顶层必须是对象：{type(data).__name__}")
+    _check_top_level_fields(data)
+    rules = _parse_rules(
+        [] if data.get("rules") is None else data["rules"], "rules")
+    roles = _parse_role_policies(data.get("roles"))
+    default = _normalize_default_action(data)
     return ToolPolicy(rules=rules, roles=roles, default=default,
                       path=path)
 

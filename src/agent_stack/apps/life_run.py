@@ -315,34 +315,41 @@ def _run_system_attempt(prop: dict, f0: dict, aid: str):
                     integrated=ok, kind="system", proposal=prop)
 
 
-def _run_code_attempt(prop: dict, f0: dict, aid: str, dry_run: bool):
-    print(f"[implement] 起独立会话（profile={_H().cfg()['implementer_profile']}）…")
-    impl = _H().implement(prop, aid)
-    print(f"            rc={impl['rc']} 产物={impl['files']} 自测={'有' if impl['has_selftest'] else '无'}")
-    if not impl["files"]:
-        # 没有产物就不用审了——审一份空气只会浪费一次模型调用。
-        _sv = int(impl.get("salvage") or 0)
-        verdict = {"verdict": "error", "stage": "implement",
-                   "reasons": ["实现者没有产出任何文件"
-                               + (f"（已缩题重跑 {_sv} 次仍零产物：这道题要拆开，"
-                                  f"不是再试一次）" if _sv else "（单次会话零产物）")],
-                   "impl_rc": impl.get("rc"),
-                   "impl_sig": (impl.get("output") or "").strip().splitlines()[:1],
-                   "auditor_model": "skipped", "audited_at": _H().now()}
-        print("[audit] 跳过：没有产物可审")
-    else:
-        print(f"[audit] 盲审（model={_H().cfg()['auditor_model']}）…")
-        verdict = _H().audit(aid)
-        print(f"        verdict={verdict.get('verdict')} conf={verdict.get('confidence')}")
-        for d in (verdict.get("defects") or [])[:3]:
-            print(f"        - 缺陷：{d}")
-        if verdict.get("infra"):
-            # 审计没跑成 → 不进 integrate，也不写 last-failure。
-            why = "审计模型两次都没返回可解析 JSON（上游/解析问题，不是驳回）"
-            print(f"[infra ] {why}")
-            _H().archive(aid, prop, verdict, {"applied": False, "why": why},
-                    f0.get("id") or "")
-            return {"stage": "infra", "attempt": aid, "reason": why}
+def _zero_file_verdict(impl: dict, aid: str) -> dict:
+    """零产物时不浪费一次盲审，直接构造 error 裁决。"""
+    sv = int(impl.get("salvage") or 0)
+    return {"verdict": "error", "stage": "implement",
+            "reasons": ["实现者没有产出任何文件"
+                       + (f"（已缩题重跑 {sv} 次仍零产物：这道题要拆开，"
+                          f"不是再试一次）" if sv else "（单次会话零产物）")],
+            "impl_rc": impl.get("rc"),
+            "impl_sig": (impl.get("output") or "").strip().splitlines()[:1],
+            "auditor_model": "skipped", "audited_at": _H().now()}
+
+
+def _audit_code_attempt(aid: str, prop: dict, f0: dict):
+    """盲审并打印结果；审计基础设施失败时归档并返回 (verdict, early)。
+
+    正常路径 early 为 None；infra 失败时 early 是直接返回的 stage 包。
+    """
+    print(f"[audit] 盲审（model={_H().cfg()['auditor_model']}）…")
+    verdict = _H().audit(aid)
+    print(f"        verdict={verdict.get('verdict')} conf={verdict.get('confidence')}")
+    for d in (verdict.get("defects") or [])[:3]:
+        print(f"        - 缺陷：{d}")
+    if verdict.get("infra"):
+        # 审计没跑成 → 不进 integrate，也不写 last-failure。
+        why = "审计模型两次都没返回可解析 JSON（上游/解析问题，不是驳回）"
+        print(f"[infra ] {why}")
+        _H().archive(aid, prop, verdict, {"applied": False, "why": why},
+                     f0.get("id") or "")
+        return verdict, {"stage": "infra", "attempt": aid, "reason": why}
+    return verdict, None
+
+
+def _integrate_code_attempt(aid: str, verdict: dict, prop: dict,
+                            dry_run: bool) -> dict:
+    """落地或 dry-run；未落地时写 last-failure 并打印检查项。"""
     integ = {"applied": False, "why": "dry-run"}
     if not dry_run:
         integ = _H().integrate(aid, verdict, prop)
@@ -353,8 +360,12 @@ def _run_code_attempt(prop: dict, f0: dict, aid: str, dry_run: bool):
                 print(f"            {_c}")
     else:
         print("[integrate] dry-run，跳过落地")
-    _H().archive(aid, prop, verdict, integ, f0.get("id") or "", f0.get("title") or "")
-    # 记一次尝试：每日预算靠这个数
+    return integ
+
+
+def _record_code_attempt(aid: str, f0: dict, prop: dict,
+                         verdict: dict, integ: dict) -> None:
+    """记一次尝试（每日预算靠这个数），只保留最近 200 条。"""
     st = _H().load_state()
     st.setdefault("attempts", []).append({
         "date": date.today().isoformat(), "at": _H().now(), "attempt": aid,
@@ -366,6 +377,23 @@ def _run_code_attempt(prop: dict, f0: dict, aid: str, dry_run: bool):
     })
     st["attempts"] = st["attempts"][-200:]
     _H().save_state(st)
+
+
+def _run_code_attempt(prop: dict, f0: dict, aid: str, dry_run: bool):
+    print(f"[implement] 起独立会话（profile={_H().cfg()['implementer_profile']}）…")
+    impl = _H().implement(prop, aid)
+    print(f"            rc={impl['rc']} 产物={impl['files']} 自测={'有' if impl['has_selftest'] else '无'}")
+    if not impl["files"]:
+        # 没有产物就不用审了——审一份空气只会浪费一次模型调用。
+        verdict = _zero_file_verdict(impl, aid)
+        print("[audit] 跳过：没有产物可审")
+    else:
+        verdict, early = _audit_code_attempt(aid, prop, f0)
+        if early is not None:
+            return early
+    integ = _integrate_code_attempt(aid, verdict, prop, dry_run)
+    _H().archive(aid, prop, verdict, integ, f0.get("id") or "", f0.get("title") or "")
+    _record_code_attempt(aid, f0, prop, verdict, integ)
     return _H().OUT.make("done", ok=bool(integ.get("applied")) or dry_run,
                     attempt=aid, verdict=verdict.get("verdict"),
                     integrated=integ.get("applied"), proposal=prop)

@@ -149,6 +149,57 @@ def _check_file_entry(f: Any, idx: int) -> list[str]:
     return bad
 
 
+def _summary_section_problems(summary) -> list[str]:
+    """summary 必须包含全部规定的二级标题节。"""
+    h2 = _h2_lines(summary)
+    bad: list[str] = []
+    for word in SUMMARY_SECTIONS:
+        if not any(word in h for h in h2):
+            bad.append(f"summary.missing_section.{word}")
+    return bad
+
+
+def _files_problems(files) -> list[str]:
+    """files 必须是 list；逐条走 _check_file_entry。"""
+    if not isinstance(files, list):
+        return ["files.not_list"]
+    bad: list[str] = []
+    for i, f in enumerate(files):
+        bad.extend(_check_file_entry(f, i))
+    return bad
+
+
+def _artifacts_problems(artifacts) -> list[str]:
+    """artifacts 必须是 list；每项是 dict 且 artifact_id 非空。"""
+    if not isinstance(artifacts, list):
+        return ["artifacts.not_list"]
+    bad: list[str] = []
+    for a in artifacts:
+        if not isinstance(a, dict):
+            bad.append("artifacts[].not_dict")
+        elif (not isinstance(a.get("artifact_id"), str)
+              or not a["artifact_id"].strip()):
+            bad.append("artifacts[].artifact_id.empty")
+    return bad
+
+
+def _evidence_problems(evidence) -> list[str]:
+    """evidence 必须是 list；每项 cmd 非空且显式带 rc 键（rc=0 合法）。"""
+    if not isinstance(evidence, list):
+        return ["evidence.not_list"]
+    bad: list[str] = []
+    for e in evidence:
+        if not isinstance(e, dict):
+            bad.append("evidence[].not_dict")
+            continue
+        cmd = e.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip():
+            bad.append("evidence[].cmd.missing")
+        if "rc" not in e:
+            bad.append("evidence[].rc.missing")
+    return bad
+
+
 def validate_envelope(env: Any) -> list[str]:
     """D4 fail-closed 校验（纯函数、零 IO）：返回稳定违规码列表（空 = 通过）。
 
@@ -176,42 +227,10 @@ def validate_envelope(env: Any) -> list[str]:
     if not isinstance(uid, str) or not uid.strip():
         bad.append("unit_id.empty")
 
-    h2 = _h2_lines(d.get("summary"))
-    for word in SUMMARY_SECTIONS:
-        if not any(word in h for h in h2):
-            bad.append(f"summary.missing_section.{word}")
-
-    files = d.get("files")
-    if not isinstance(files, list):
-        bad.append("files.not_list")
-    else:
-        for i, f in enumerate(files):
-            bad.extend(_check_file_entry(f, i))
-
-    artifacts = d.get("artifacts")
-    if not isinstance(artifacts, list):
-        bad.append("artifacts.not_list")
-    else:
-        for a in artifacts:
-            if not isinstance(a, dict):
-                bad.append("artifacts[].not_dict")
-            elif (not isinstance(a.get("artifact_id"), str)
-                  or not a["artifact_id"].strip()):
-                bad.append("artifacts[].artifact_id.empty")
-
-    evidence = d.get("evidence")
-    if not isinstance(evidence, list):
-        bad.append("evidence.not_list")
-    else:
-        for e in evidence:
-            if not isinstance(e, dict):
-                bad.append("evidence[].not_dict")
-                continue
-            cmd = e.get("cmd")
-            if not isinstance(cmd, str) or not cmd.strip():
-                bad.append("evidence[].cmd.missing")
-            if "rc" not in e:
-                bad.append("evidence[].rc.missing")
+    bad.extend(_summary_section_problems(d.get("summary")))
+    bad.extend(_files_problems(d.get("files")))
+    bad.extend(_artifacts_problems(d.get("artifacts")))
+    bad.extend(_evidence_problems(d.get("evidence")))
 
     if not isinstance(d.get("tests"), list):
         bad.append("tests.not_list")

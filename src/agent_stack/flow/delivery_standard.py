@@ -174,6 +174,39 @@ def _evidence_check(evidence) -> dict:
         "evidence.json 可读" if evidence_ok else "evidence.json 缺失或形状不合法")
 
 
+def _artifact_row_problem(row, agg: Path, index: int) -> tuple[str | None, bool]:
+    """校验单个 manifest 行。
+
+    返回 ``(问题描述或 None, 是否已成功读到字节并完成比对)``；
+    第二个标志为 False 表示该行在读取前就被跳过（与旧循环的 continue 对齐，
+    不计入 6 条上限的截断检查）。
+    """
+    if not isinstance(row, dict):
+        return f"manifest[{index}] 不是对象", False
+    rel = str(row.get("path") or "")
+    sha = str(row.get("sha256") or "")
+    size = row.get("bytes")
+    if not rel:
+        return f"manifest[{index}] 缺 path", False
+    if not _SHA_RE.match(sha):
+        return f"{rel} 缺合法 sha256", False
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        return f"{rel} bytes 不合法", False
+    # 与 agg 保留名同名的交付物快照在 _snapshot/ 下（manifest.snapshot）。
+    target = _safe_agg_file(agg, str(row.get("snapshot") or rel))
+    if target is None:
+        return f"{rel} 在聚合快照中不存在或路径越界", False
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        return f"{rel} 读取失败：{type(exc).__name__}", False
+    if len(data) != size:
+        return f"{rel} 字节数与 manifest 不一致", True
+    if hashlib.sha256(data).hexdigest() != sha:
+        return f"{rel} sha256 与 manifest 不一致", True
+    return None, True
+
+
 def _artifact_check(agg: Path, evidence) -> dict:
     manifest = evidence.get("manifest") if isinstance(evidence, dict) else None
     manifest = manifest if isinstance(manifest, list) else []
@@ -181,37 +214,10 @@ def _artifact_check(agg: Path, evidence) -> dict:
     if not manifest:
         artifact_problems.append("manifest 为空（没有任何可校验产物）")
     for i, row in enumerate(manifest[:200]):
-        if not isinstance(row, dict):
-            artifact_problems.append(f"manifest[{i}] 不是对象")
-            continue
-        rel = str(row.get("path") or "")
-        sha = str(row.get("sha256") or "")
-        size = row.get("bytes")
-        if not rel:
-            artifact_problems.append(f"manifest[{i}] 缺 path")
-            continue
-        if not _SHA_RE.match(sha):
-            artifact_problems.append(f"{rel} 缺合法 sha256")
-            continue
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            artifact_problems.append(f"{rel} bytes 不合法")
-            continue
-        # 与 agg 保留名同名的交付物快照在 _snapshot/ 下（manifest.snapshot）。
-        target = _safe_agg_file(agg, str(row.get("snapshot") or rel))
-        if target is None:
-            artifact_problems.append(f"{rel} 在聚合快照中不存在或路径越界")
-            continue
-        try:
-            data = target.read_bytes()
-        except OSError as exc:
-            artifact_problems.append(
-                f"{rel} 读取失败：{type(exc).__name__}")
-            continue
-        if len(data) != size:
-            artifact_problems.append(f"{rel} 字节数与 manifest 不一致")
-        elif hashlib.sha256(data).hexdigest() != sha:
-            artifact_problems.append(f"{rel} sha256 与 manifest 不一致")
-        if len(artifact_problems) >= 6:
+        problem, checked = _artifact_row_problem(row, agg, i)
+        if problem:
+            artifact_problems.append(problem)
+        if checked and len(artifact_problems) >= 6:
             break
     return _check(
         "artifacts", "交付物已落盘且逐字节可校验", not artifact_problems,
@@ -219,27 +225,49 @@ def _artifact_check(agg: Path, evidence) -> dict:
         else f"{len(manifest)} 个产物 sha256 校验通过")
 
 
+def _phase2_verify_text(phase2) -> str:
+    """从 phase2 全文中截取 ## Verify Output 段（到 ## Diff 前）。"""
+    if "## Verify Output" not in phase2:
+        return ""
+    return phase2.split("## Verify Output", 1)[1].split(
+        "## Diff", 1)[0].strip()
+
+
+def _evidence_run_rows(evidence) -> list[dict]:
+    """提取 task_runs 中的对象行；非 dict 证据/非 dict runs 归一为空。"""
+    if not isinstance(evidence, dict):
+        return []
+    runs = evidence.get("task_runs")
+    if not isinstance(runs, dict):
+        return []
+    return [r for r in runs.values() if isinstance(r, dict)]
+
+
+def _failed_completed_rows(run_rows: list[dict]) -> list[dict]:
+    """已完成且 verify_ok 显式为 False 的运行行。"""
+    return [r for r in run_rows
+            if r.get("verify_ok") is False
+            and str(r.get("status") or "") == "completed"]
+
+
+def _has_verify_success(verify_text: str, run_rows: list[dict]) -> bool:
+    """phase2 验收输出存在，或任一运行行显式通过。"""
+    return bool(verify_text) or any(
+        r.get("verify_ok") is True for r in run_rows)
+
+
 def _verification_check(evidence) -> dict:
     phase2 = str(evidence.get("phase2") or "") if isinstance(evidence, dict) else ""
-    verify_text = ""
-    if "## Verify Output" in phase2:
-        verify_text = phase2.split("## Verify Output", 1)[1].split(
-            "## Diff", 1)[0].strip()
-    runs = evidence.get("task_runs") if isinstance(evidence, dict) else None
-    run_rows = [r for r in (runs.values() if isinstance(runs, dict) else [])
-                if isinstance(r, dict)]
+    verify_text = _phase2_verify_text(phase2)
+    run_rows = _evidence_run_rows(evidence)
     has_verify_material = bool(verify_text) or bool(run_rows)
     if not has_verify_material:
         return _check(
             "verification", "存在可复现的验收信号（运行级）", False,
             "未记录 phase2 验收输出或 task_runs（判不了，不当作已通过）",
             required=True, applicable=False)
-    failed_rows = [r for r in run_rows
-                   if r.get("verify_ok") is False
-                   and str(r.get("status") or "") == "completed"]
-    any_ok = bool(verify_text) or any(r.get("verify_ok") is True
-                                      for r in run_rows)
-    verify_ok = any_ok and not failed_rows
+    failed_rows = _failed_completed_rows(run_rows)
+    verify_ok = _has_verify_success(verify_text, run_rows) and not failed_rows
     detail = ("phase2 验收输出存在" if verify_text else "") + (
         ("；" if verify_text and run_rows else "")
         + f"task_runs {len(run_rows)} 条")
@@ -266,6 +294,38 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
     checks.append(tree_row)
     return checks
 
+def _holdout_degraded_detail(result: dict, detail: str) -> str:
+    """holdout 降级（未生成判据）必须在评分卡行显式披露。"""
+    if not result.get("holdout_degraded"):
+        return detail
+    why = str(result.get("holdout_reason") or "").strip()
+    return detail + ("；holdout 隔离判据未执行（生成降级"
+                     + (f"：{why}" if why else "")
+                     + "），本次复验仅覆盖 verify_commands")
+
+
+def _final_verify_blocked(result: dict, title: str, detail: str,
+                          rows: list[dict]) -> dict | None:
+    """失败归属之外的提前收口：截断/环境失败/零判据；无需提前收口返回 None。"""
+    if result.get("censored"):
+        return _check("final_verify", title, False,
+                      detail or "复验超时被截断（censored，不标 pass）")
+    if result.get("env_failure"):
+        # 环境不可执行（含复验执行异常落盘的空命令 env_failure 记录）是
+        # infra 判不了，不是"构建类零判据"的确定性产物失败。
+        return _check("final_verify", title, False,
+                      detail or "判据环境不可执行（infra，判不了）",
+                      required=True, applicable=False)
+    if not rows:
+        if result.get("build_like"):
+            return _check("final_verify", title, False,
+                          detail or "构建类树零 verify/holdout 判据")
+        return _check("final_verify", title, False,
+                      detail or "无可执行判据（rubric 类）",
+                      required=True, applicable=False)
+    return None
+
+
 def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
     """干净快照复验检查项：只读 final_verify.json，不在此跑命令。
 
@@ -285,35 +345,16 @@ def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
                       "尚无干净快照复验记录（判不了，不当作已通过）",
                       required=True, applicable=False)
     rows = [r for r in (result.get("commands") or []) if isinstance(r, dict)]
-    detail = str(result.get("detail") or "")
-    # holdout 降级（未生成判据）必须在评分卡行里显式披露：不能只写
-    # "verify + holdout 全过" 让读者误以为隔离判据真的跑过。
-    if result.get("holdout_degraded"):
-        why = str(result.get("holdout_reason") or "").strip()
-        detail += ("；holdout 隔离判据未执行（生成降级"
-                   + (f"：{why}" if why else "")
-                   + "），本次复验仅覆盖 verify_commands")
+    detail = _holdout_degraded_detail(
+        result, str(result.get("detail") or ""))
     failed = FV.failures(result)
     if failed:
         units = sorted({str(r.get("unit") or "holdout") for r in failed})
         return _check("final_verify", title, False,
                       f"{detail}；失败归属：{'、'.join(units[:4])}")
-    if result.get("censored"):
-        return _check("final_verify", title, False,
-                      detail or "复验超时被截断（censored，不标 pass）")
-    if result.get("env_failure"):
-        # 环境不可执行（含复验执行异常落盘的空命令 env_failure 记录）是
-        # infra 判不了，不是"构建类零判据"的确定性产物失败。
-        return _check("final_verify", title, False,
-                      detail or "判据环境不可执行（infra，判不了）",
-                      required=True, applicable=False)
-    if not rows:
-        if result.get("build_like"):
-            return _check("final_verify", title, False,
-                          detail or "构建类树零 verify/holdout 判据")
-        return _check("final_verify", title, False,
-                      detail or "无可执行判据（rubric 类）",
-                      required=True, applicable=False)
+    blocked = _final_verify_blocked(result, title, detail, rows)
+    if blocked is not None:
+        return blocked
     return _check("final_verify", title, bool(result.get("ok")), detail)
 
 

@@ -448,32 +448,38 @@ def all_values() -> dict:
     return flat
 
 
-def _validate(path: str, val):
-    if path in BOOLS:
-        if isinstance(val, bool):
-            return val
-        return str(val).strip().lower() in ("1", "true", "yes", "on")
-    if path == "concurrency.max_concurrent":
-        if isinstance(val, str) and val.strip() == "auto":
-            return "auto"
-        return int(float(val))
-    spec = LISTS.get(path)
-    if spec is not None:
-        parts = ([p for p in re.split(r"[,\s]+", val.strip()) if p]
-                 if isinstance(val, str) else list(val or []))
-        try:
-            nums = [int(float(p)) for p in parts]
-        except (TypeError, ValueError):
-            raise ValueError(f"{path} 需要逗号分隔的整数阶梯，收到 {val!r}") from None
-        if not nums:
-            raise ValueError(f"{path} 至少要留一级阶梯")
-        for n in nums:
-            if n < spec["min"] or n > spec["max"]:
-                raise ValueError(f"{path} 每一级需要在 {spec['min']}~{spec['max']} 之间，收到 {n}")
-        return nums[:spec["max_items"]]
-    lo_hi = RANGE.get(path)
-    if lo_hi is None:
-        raise KeyError(f"未知限额 {path}")
+def _validate_bool(val):
+    """布尔旋钮：原生 bool 原样返回，其余按常见真值字符串解析。"""
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _validate_concurrency(val):
+    """并发上限：允许字符串 auto，其余转整数（非法值自然抛 ValueError）。"""
+    if isinstance(val, str) and val.strip() == "auto":
+        return "auto"
+    return int(float(val))
+
+
+def _validate_int_list(path: str, val, spec: dict):
+    """整数阶梯旋钮：逗号/空白分隔，逐项校验范围并截断到最大级数。"""
+    parts = ([p for p in re.split(r"[,\s]+", val.strip()) if p]
+             if isinstance(val, str) else list(val or []))
+    try:
+        nums = [int(float(p)) for p in parts]
+    except (TypeError, ValueError):
+        raise ValueError(f"{path} 需要逗号分隔的整数阶梯，收到 {val!r}") from None
+    if not nums:
+        raise ValueError(f"{path} 至少要留一级阶梯")
+    for n in nums:
+        if n < spec["min"] or n > spec["max"]:
+            raise ValueError(f"{path} 每一级需要在 {spec['min']}~{spec['max']} 之间，收到 {n}")
+    return nums[:spec["max_items"]]
+
+
+def _validate_number(path: str, val, lo_hi) -> int | float:
+    """数值范围旋钮：校验区间；*_h 保留三位小数，其余整数化。"""
     lo, hi = float(lo_hi[0]), float(lo_hi[1])
     try:
         n = float(val)
@@ -486,6 +492,20 @@ def _validate(path: str, val):
     if path.endswith("_h"):
         return round(n, 3)
     return int(n) if n == int(n) else round(n, 3)
+
+
+def _validate(path: str, val):
+    if path in BOOLS:
+        return _validate_bool(val)
+    if path == "concurrency.max_concurrent":
+        return _validate_concurrency(val)
+    spec = LISTS.get(path)
+    if spec is not None:
+        return _validate_int_list(path, val, spec)
+    lo_hi = RANGE.get(path)
+    if lo_hi is None:
+        raise KeyError(f"未知限额 {path}")
+    return _validate_number(path, val, lo_hi)
 
 
 def set_value(path: str, val, who: str = "web") -> dict:

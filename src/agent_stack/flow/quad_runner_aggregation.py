@@ -375,6 +375,30 @@ def _apply_exploration_replan(ctx: QuadContext, u: QuadUnit, node: Path,
 
 
 
+def _explorer_completed_outputs(explorers: list, runs: dict) -> dict:
+    return {
+        t["id"]: str((runs.get(t["id"]) or {}).get("output") or "")[:3000]
+        for t in explorers
+        if (runs.get(t["id"]) or {}).get("status") == "completed"
+    }
+
+
+def _executor_has_completed(executors: list, runs: dict) -> bool:
+    return any((runs.get(t["id"]) or {}).get("status") == "completed"
+               for t in executors)
+
+
+def _flatten_plan_change_texts(explorer_outputs: dict,
+                               explorer_files: dict) -> list[str]:
+    return list(explorer_outputs.values()) + [
+        text for files in explorer_files.values() for text in files.values()]
+
+
+def _plan_unknowns(plan: dict) -> list:
+    unknowns = plan.get("unknowns")
+    return unknowns if isinstance(unknowns, list) else []
+
+
 def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
                      ) -> tuple[list[dict], list[dict], dict, dict, list, bool] | None:
     """收集探索后 replan 的证据；无触发证据/不满足前置条件返回 None。"""
@@ -387,14 +411,9 @@ def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
     executors = [t for t in tasks if t.get("kind") == "executor"]
     if not explorers:
         return None
-    if any((runs.get(t["id"]) or {}).get("status") == "completed"
-           for t in executors):
+    if _executor_has_completed(executors, runs):
         return None
-    explorer_outputs = {
-        t["id"]: str((runs.get(t["id"]) or {}).get("output") or "")[:3000]
-        for t in explorers
-        if (runs.get(t["id"]) or {}).get("status") == "completed"
-    }
+    explorer_outputs = _explorer_completed_outputs(explorers, runs)
     if not explorer_outputs:
         return None
     # 文件化交付后，完整调查写在 write_set 指定的调查文档里；会话输出可能
@@ -402,9 +421,9 @@ def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
     # 若只写在文件里而控制面只扫聊天输出，证据就改不了 executor 计划。
     wt = _QR._ensure_worktree(ctx, u)
     explorer_files = _QR._explorer_file_outputs(explorers, explorer_outputs, wt)
-    plan_change_texts = list(explorer_outputs.values()) + [
-        text for files in explorer_files.values() for text in files.values()]
-    unknowns = plan.get("unknowns") if isinstance(plan.get("unknowns"), list) else []
+    plan_change_texts = _flatten_plan_change_texts(
+        explorer_outputs, explorer_files)
+    unknowns = _plan_unknowns(plan)
     plan_change = any("PLAN_CHANGE:" in text for text in plan_change_texts)
     if not unknowns and not plan_change:
         return None
@@ -800,6 +819,26 @@ def _second_candidate_generate(ctx: QuadContext, u: QuadUnit, prompt: str
 
 
 
+def _candidate_identity(decision: dict) -> dict:
+    """剔除评分/成本等易变字段，只保留决定候选形状的身份字段。"""
+    return {k: v for k, v in decision.items() if k not in {
+        "economics", "plan_score", "second_candidate",
+        "candidate_cost_tokens", "candidates_close_call"}}
+
+
+def _same_candidate_generation(existing, first_hash: str, epoch: int) -> bool:
+    return (isinstance(existing, dict)
+            and existing.get("first_hash") == first_hash
+            and existing.get("epoch") == epoch)
+
+
+def _second_lens(shape: str) -> str:
+    return {
+        "fanout": "按风险隔离切分（高风险部分单独成子）",
+        "pipeline": "按交付物切分（每个子交付一个可验收产物）"}.get(
+        shape, "按模块边界切分（沿代码模块/接口边界）")
+
+
 def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
                             decision: dict) -> dict:
     """C4 第二候选：触发判定命中且成本封顶允许时生成并二选一。
@@ -820,20 +859,14 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     from agent_stack.flow import plan_scoring as PS
     node = _node_dir(ctx, u.unit_id)
     candidates_path = node / "phase4_candidates.json"
-    identity = {k: v for k, v in decision.items() if k not in {
-        "economics", "plan_score", "second_candidate",
-        "candidate_cost_tokens", "candidates_close_call"}}
+    identity = _candidate_identity(decision)
     first_hash = PS.candidate_hash(identity)
     existing = _read_json(candidates_path, {})
-    if isinstance(existing, dict) \
-            and existing.get("first_hash") == first_hash \
-            and existing.get("epoch") == int(u.epoch):
+    if _same_candidate_generation(existing, first_hash, int(u.epoch)):
         return decision
     children = decision.get("children") or []
     shape = str((decision.get("economics") or {}).get("shape") or "")
-    lens = {"fanout": "按风险隔离切分（高风险部分单独成子）",
-            "pipeline": "按交付物切分（每个子交付一个可验收产物）"}.get(
-                shape, "按模块边界切分（沿代码模块/接口边界）")
+    lens = _second_lens(shape)
     brief_block = _brief_text(ctx, limit=1400)
     prompt = _QR._second_candidate_prompt(ctx, u, children, shape, lens, brief_block)
     estimate, cap = _QR._second_candidate_cost_cap(ctx, u, prompt)

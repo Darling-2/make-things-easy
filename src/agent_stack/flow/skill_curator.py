@@ -542,18 +542,17 @@ def _archive_entry(root: Path, name: str, data: bytes, *,
             "meta_path": str(meta_path)}
 
 
-def publish(name: str, *, version: str, actor: str = "",
-            skills_dir: Path | str | None = None,
-            now: float | None = None) -> dict:
-    """发布草稿：必须已通过独立审查且草稿指纹未变；旧版先归档。"""
-    root = skills_root(skills_dir)
-    nm = _check_name(name)
+def _check_publish_version(version: str) -> str:
+    """校验并规范化发布版本号。"""
     ver = str(version or "").strip()
     if not VERSION_RE.fullmatch(ver):
         raise CuratorError("invalid_version",
                            f"版本号不合法：{version!r}（字母数字开头，可含 . _ -）")
-    state = _state(root)
-    st = state["skills"].get(nm)
+    return ver
+
+
+def _require_open_approved(nm: str, st: dict | None):
+    """草稿必须存在、处于 open 且审查 pass；返回 (draft_info, review)。"""
     draft_info = (st or {}).get("draft")
     if not draft_info:
         raise CuratorError("no_draft", f"技能 {nm} 没有可发布草稿")
@@ -564,6 +563,12 @@ def publish(name: str, *, version: str, actor: str = "",
     if not rev or rev.get("verdict") != "pass":
         raise CuratorError("not_approved",
                            f"技能 {nm} 草稿未通过独立审查，不能发布")
+    return draft_info, rev
+
+
+def _read_verified_draft(root, nm: str, draft_info: dict,
+                         rev: dict) -> tuple[bytes, str]:
+    """读草稿并校验文件可读、内容指纹与入账/审查绑定一致。"""
     draft_bytes, err = _read_skill_file(draft_path(root, nm))
     if draft_bytes is None:
         raise CuratorError("draft_missing", f"草稿文件不可读：{err}")
@@ -574,21 +579,44 @@ def publish(name: str, *, version: str, actor: str = "",
     if rev.get("sha256") != draft_sha:
         raise CuratorError("fingerprint_mismatch",
                            "审查绑定的指纹与当前草稿不一致，请重新审查")
+    return draft_bytes, draft_sha
+
+
+def _archive_previous_version(root, nm: str, st: dict | None, target: Path,
+                              final_bytes: bytes, draft_info: dict,
+                              ver: str, now) -> dict | None:
+    """旧正式版存在且内容不同则归档；否则返回 None。"""
+    old_bytes, _ = _read_skill_file(target)
+    if old_bytes is None or old_bytes == final_bytes:
+        return None
+    old_fm, _ = parse_frontmatter(old_bytes.decode("utf-8", errors="replace"))
+    old_ver = (str(old_fm.get("version") or "")
+               or str(((st or {}).get("published") or {}).get("version")
+                      or "unknown"))
+    return _archive_entry(
+        root, nm, old_bytes, version=old_ver, reason=f"publish {ver}",
+        meta=draft_info.get("provenance"), now=now)
+
+
+def publish(name: str, *, version: str, actor: str = "",
+            skills_dir: Path | str | None = None,
+            now: float | None = None) -> dict:
+    """发布草稿：必须已通过独立审查且草稿指纹未变；旧版先归档。"""
+    root = skills_root(skills_dir)
+    nm = _check_name(name)
+    ver = _check_publish_version(version)
+    state = _state(root)
+    st = state["skills"].get(nm)
+    draft_info, rev = _require_open_approved(nm, st)
+    draft_bytes, draft_sha = _read_verified_draft(root, nm, draft_info, rev)
     _require_unpinned(root, nm, st, "发布")
     content = draft_bytes.decode("utf-8")
     final_text = _with_version(content, ver)
     final_bytes = final_text.encode("utf-8")
     final_sha = _sha256(final_bytes)
     target = _safe_inside(root, _skill_file(root, nm))
-    archive_info = None
-    old_bytes, _ = _read_skill_file(target)
-    if old_bytes is not None and old_bytes != final_bytes:
-        old_fm, _ = parse_frontmatter(old_bytes.decode("utf-8", errors="replace"))
-        old_ver = (str(old_fm.get("version") or "")
-                   or str((st.get("published") or {}).get("version") or "unknown"))
-        archive_info = _archive_entry(
-            root, nm, old_bytes, version=old_ver, reason=f"publish {ver}",
-            meta=draft_info.get("provenance"), now=now)
+    archive_info = _archive_previous_version(
+        root, nm, st, target, final_bytes, draft_info, ver, now)
     _atomic_bytes(target, final_bytes)
     prov_payload = {
         "name": nm, "version": ver, "sha256": final_sha,

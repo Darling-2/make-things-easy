@@ -228,11 +228,43 @@ def judge_verdict(chat, h: dict, output: str) -> str:
 
 
 # ── 跑一条 ────────────────────────────────────────────────────
+def _early_result(rec: dict, verdict: str, why: str,
+                  hyp_path: Path | None) -> dict:
+    """命令不可执行/被拒等早退分支统一落账并返回。"""
+    rec.update(verdict=verdict, rc=None, out="", secs=0.0, why=why)
+    _record(rec, hyp_path)
+    return rec
+
+
+def _execute_test_cmd(cmd: str, timeout: int, t0: float
+                      ) -> tuple[int | None, str, str, str, float]:
+    """沙箱执行验证命令，返回 (rc, 截断输出, 初始 verdict, 沙箱说明, 耗时)。
+
+    超时不靠异常判断：ExecPort 契约是永不抛异常、用 rc=124/timed_out 表达。
+    """
+    import sandbox as SB
+
+    argv, note = SB.wrap(cmd, STACK, writable_wd=False)
+    rc: int | None = None
+    out = ""
+    verdict = "failed"
+    try:
+        p = PEXEC.run(argv, cwd=str(STACK), timeout=timeout)
+        rc = p.rc
+        out = ((p.out or "") + (p.err or "")).strip()
+        if p.timed_out or rc == 124:
+            rc, out, verdict = None, f"超时 {timeout}s 未结束", "timeout"
+        else:
+            verdict = "failed" if rc != 0 else "ran"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（起不来也算失败）
+        rc, out, verdict = None, f"{type(exc).__name__}: {exc}", "failed"
+    secs = round(time.time() - t0, 1)
+    return rc, out[-1200:], verdict, note, secs
+
+
 def run_one(h: dict, chat=None, timeout: int = TIMEOUT,
             hyp_path: Path | None = None) -> dict:
     """跑一条假设的验证命令，记录结果，返回结果字典。"""
-    import sandbox as SB
-
     hid = str(h.get("id") or "")
     cmd = str(h.get("test_cmd") or "").strip()
     rec: dict = {"id": hid, "at": datetime.now().isoformat(timespec="seconds"),
@@ -250,41 +282,23 @@ def run_one(h: dict, chat=None, timeout: int = TIMEOUT,
             rec["cmd_why"] = note
 
     if not cmd:
-        rec.update(verdict="no-cmd", rc=None, out="", secs=0.0,
-                   why=rec.get("cmd_why") or "模型没给出可执行命令，只有步骤描述")
-        _record(rec, hyp_path)
-        return rec
+        return _early_result(
+            rec, "no-cmd",
+            rec.get("cmd_why") or "模型没给出可执行命令，只有步骤描述",
+            hyp_path)
 
     if not _usable(cmd):
-        rec.update(verdict="no-cmd", rc=None, out="", secs=0.0,
-                   why=f"命令是占位符，不能执行（{cmd[:20]}）")
-        _record(rec, hyp_path)
-        return rec
+        return _early_result(
+            rec, "no-cmd", f"命令是占位符，不能执行（{cmd[:20]}）", hyp_path)
+
+    import sandbox as SB
 
     why = SB.refuse_reason(cmd)
     if why:
-        rec.update(verdict="refused", rc=None, out="", secs=0.0, why=why)
-        _record(rec, hyp_path)
-        return rec
+        return _early_result(rec, "refused", why, hyp_path)
 
-    argv, note = SB.wrap(cmd, STACK, writable_wd=False)
     t0 = time.time()
-    rc: int | None
-    try:
-        p = PEXEC.run(argv, cwd=str(STACK), timeout=timeout)
-        rc = p.rc
-        out = ((p.out or "") + (p.err or "")).strip()
-        # 超时**不再靠异常判断**：ExecPort 的契约是"永不抛异常，用 rc=124
-        # 和 timed_out 表达超时"。原来这里 `except TimeoutExpired` 变成了死代码，
-        # 超时被当成 failed（实测 2026-11-01 test-hypotheses 因此红了一条）。
-        if p.timed_out or rc == 124:
-            rc, out, verdict = None, f"超时 {timeout}s 未结束", "timeout"
-        else:
-            verdict = "failed" if rc != 0 else "ran"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（起不来也算失败）
-        rc, out, verdict = None, f"{type(exc).__name__}: {exc}", "failed"
-    secs = round(time.time() - t0, 1)
-    out = out[-1200:]
+    rc, out, verdict, note, secs = _execute_test_cmd(cmd, timeout, t0)
 
     # 跑通了才有资格谈"假设成立与否"。跑挂了就记 failed，不判读——
     # 让模型对着一段报错去猜结论，只会得到一段编出来的因果。

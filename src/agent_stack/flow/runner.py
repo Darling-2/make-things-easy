@@ -340,6 +340,74 @@ def run_startup_delivery_reconcile(store: TopicStore, *, log=None) -> int:
         _DELIVERY_STARTUP_RECONCILED = True
 
 
+def _apply_one_topic_interventions(store: TopicStore, ctx: "Context", t) -> None:
+    """应用单个 Topic 的待处理人工介入（quad 台账/legacy 拒绝/终态补应用）。"""
+    if str(t.unit_id or "").strip():
+        from agent_stack.flow import engine_router as ENGINE
+        if ENGINE.engine_of(t) == "quad":
+            # Quad 人工意见走 quad_runner 台账：human_feedback 的
+            # human:<id> 槽进每次 prompt；终态/无 workstream 诚实拒。
+            if IV.pending(store, t.name):
+                from agent_stack.flow import quad_runner as QR
+                try:
+                    QR.apply_pending_human(store, t.name, log=ctx.log)
+                except Exception as exc:  # noqa: BLE001（单 topic 意见落账失败不阻路由）
+                    store.append_event(t.name, {
+                        "event": "intervention.apply_error",
+                        "why": f"{type(exc).__name__}: {exc}"[:240]})
+            return
+        # legacy 引擎已删除：介入明确拒绝留痕，不静默吞。
+        for iv in IV.pending(store, t.name):
+            from agent_stack.store.topic import now as _now
+            IV.mark(store, t.name, iv.id,
+                    error="legacy 引擎已删除，介入无法执行",
+                    applied_at=_now())
+            store.append_event(t.name, {
+                "event": "intervention.rejected", "id": iv.id,
+                "why": "legacy_engine_deleted"})
+        return
+    if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value) \
+            and IV.pending(store, t.name):
+        IV.apply_pending(store, t, log=ctx.log)
+
+
+def _apply_pending_interventions(store: TopicStore, ctx: "Context") -> None:
+    """遍历全部 Topic，先把已结束 Topic 等人的介入应用掉。
+
+    `open_topics()` 排除 closed/failed，所以"人对一条失败的 topic 说从这里
+    重来"如果只靠 run_topic 里的 apply_pending，永远不会被取用——它压根进不
+    了选队。
+    """
+    for t in store.list():
+        _apply_one_topic_interventions(store, ctx, t)
+
+
+def _dispatch_due_receipts(store: TopicStore, ctx: "Context") -> None:
+    """外部回执重试/到期投递；单条失败不挡推进器。"""
+    try:
+        from agent_stack.flow import delivery_dispatch as DD
+        out = DD.dispatch_due(store)
+        retried = DD.retry_pending_finalize(store)
+        if retried.get("recovered") or retried.get("failed"):
+            ctx.log(f"  ✉ 回执补偿：恢复 {retried.get('recovered', 0)}，"
+                    f"仍失败 {retried.get('failed', 0)}")
+        if out.get("failed"):
+            ctx.log(f"  ✉ 回执投递：成功 {out.get('sent', 0)}，"
+                    f"失败 {out.get('failed', 0)}，待投 {out.get('queued', 0)}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（回执层故障不阻主循环）
+        ctx.log(f"  ! 回执投递异常：{type(exc).__name__}: {exc}")
+
+
+def _reconcile_startup_deliveries(store: TopicStore, ctx: "Context") -> None:
+    """首个 tick 对 closed 且缺 manifest 的 Topic 补收集（旁路补偿，不影响推进）。"""
+    try:
+        backfilled = run_startup_delivery_reconcile(store, log=ctx.log)
+        if backfilled:
+            ctx.log(f"  ✉ 启动交付对账：补收 {backfilled} 个缺清单的 closed Topic")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+        ctx.log(f"  ! 交付启动对账异常：{type(exc).__name__}: {exc}")
+
+
 def run_once(*, store: TopicStore | None = None, log=None,
              limits: dict | None = None,
              should_stop: Callable[[], bool] | None = None,
@@ -366,38 +434,10 @@ def run_once(*, store: TopicStore | None = None, log=None,
                   stop=should_stop or (lambda: False),
                   maintenance=maintenance)
 
-    # **已结束的 topic 也可能在等人。** `open_topics()` 排除 closed/failed，
-    # 所以"人对一条失败的 topic 说从这里重来"如果只靠 run_topic 里的
-    # apply_pending，永远不会被取用——它压根进不了选队。
-    # 这里先把这些介入应用掉，让 topic 回到某个进行中的阶段，再参与选队。
-    from agent_stack.flow import engine_router as ENGINE
-    for t in store.list():
-        if str(t.unit_id or "").strip():
-            if ENGINE.engine_of(t) == "quad":
-                # Quad 人工意见走 quad_runner 台账：human_feedback 的
-                # human:<id> 槽进每次 prompt；终态/无 workstream 诚实拒。
-                if IV.pending(store, t.name):
-                    from agent_stack.flow import quad_runner as QR
-                    try:
-                        QR.apply_pending_human(store, t.name, log=ctx.log)
-                    except Exception as exc:  # noqa: BLE001（单 topic 意见落账失败不阻路由）
-                        store.append_event(t.name, {
-                            "event": "intervention.apply_error",
-                            "why": f"{type(exc).__name__}: {exc}"[:240]})
-                continue
-            # legacy 引擎已删除：介入明确拒绝留痕，不静默吞。
-            for iv in IV.pending(store, t.name):
-                from agent_stack.store.topic import now as _now
-                IV.mark(store, t.name, iv.id,
-                        error="legacy 引擎已删除，介入无法执行",
-                        applied_at=_now())
-                store.append_event(t.name, {
-                    "event": "intervention.rejected", "id": iv.id,
-                    "why": "legacy_engine_deleted"})
-            continue
-        if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value) \
-                and IV.pending(store, t.name):
-            IV.apply_pending(store, t, log=ctx.log)
+    # **已结束的 topic 也可能在等人。** 先把这些介入应用掉，让 topic 回到
+    # 某个进行中的阶段，再参与选队；逐 topic 的引擎分流见
+    # `_apply_one_topic_interventions`。
+    _apply_pending_interventions(store, ctx)
 
     # 恢复被暂停的。冷却值必须**传进来**：`run_once` 是每个 tick 都调的，
     # 不带冷却的恢复等于"暂停只活一个 tick"。
@@ -426,30 +466,13 @@ def run_once(*, store: TopicStore | None = None, log=None,
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（维护钩子故障不阻推进）
             ctx.log(f"  ! 忙时维护钩子异常：{type(exc).__name__}: {exc}")
 
-    # 外部回执重试：到期行在这里投递；单条失败不挡推进器。
-    try:
-        from agent_stack.flow import delivery_dispatch as DD
-        out = DD.dispatch_due(store)
-        retried = DD.retry_pending_finalize(store)
-        if retried.get("recovered") or retried.get("failed"):
-            ctx.log(f"  ✉ 回执补偿：恢复 {retried.get('recovered', 0)}，"
-                    f"仍失败 {retried.get('failed', 0)}")
-        if out.get("failed"):
-            ctx.log(f"  ✉ 回执投递：成功 {out.get('sent', 0)}，"
-                    f"失败 {out.get('failed', 0)}，待投 {out.get('queued', 0)}")
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（回执层故障不阻主循环）
-        ctx.log(f"  ! 回执投递异常：{type(exc).__name__}: {exc}")
+    # 外部回执重试/到期投递；单条失败不挡推进器。
+    _dispatch_due_receipts(store, ctx)
 
     # 启动对账（每进程至多一次）：kill -9 打在 closed 投影之后、收口
     # manifest 写出之前时，没有 pending 标记可被 retry_pending_finalize
     # 扫描到；这里在首个 tick 对 closed 且缺 manifest 的 Topic 补收集。
-    # 独立 try：对账是旁路补偿，任何故障都不得影响主推进。
-    try:
-        backfilled = run_startup_delivery_reconcile(store, log=ctx.log)
-        if backfilled:
-            ctx.log(f"  ✉ 启动交付对账：补收 {backfilled} 个缺清单的 closed Topic")
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow
-        ctx.log(f"  ! 交付启动对账异常：{type(exc).__name__}: {exc}")
+    _reconcile_startup_deliveries(store, ctx)
 
     # 经典选择/并行尾段已随经典机拆除（2026-11-19 深度升级）：全库只剩
     # 容器 topic（带 unit_id 戳），上面头部路由已全部推进。冷却/并行

@@ -150,6 +150,55 @@ def llm_complete(prompt: str, *, kind: str = "chat", agent: str = "",
     return data
 
 
+def _cli_checker_family_conflict(manifest: dict, producer_model: str,
+                                 kw: dict):
+    """CLI checker 不满足独立性要求时返回 (冲突原因参数, 冲突布尔)。
+
+    仅在调用方显式 require_independent 时检查：同家族/被排除家族/家族不明/
+    调用方要求避开某家族，都算冲突。返回 `(fam, producer_fam, excluded,
+    conflict)`。
+    """
+    fam = str(manifest.get("family") or manifest.get("name") or "").strip()
+    excluded = {x.strip() for x in str(
+        kw.get("exclude_family_extra") or "").split(",") if x.strip()}
+    producer_fam = str(producer_model or "").split("/")[0].strip()
+    conflict = (bool(kw.get("avoid_family")) or not fam
+                or fam in excluded
+                or (producer_fam and fam == producer_fam))
+    return fam, producer_fam, excluded, conflict
+
+
+def _shell_cli_refused(fam: str, producer_fam: str,
+                       excluded: set) -> dict:
+    """独立性不满足时的 fail-closed infra 判定。"""
+    return {
+        "verdict": "error", "infra": True,
+        "reasons": [
+            "本机 CLI checker 无法满足 require_independent："
+            f"checker_family={fam or '未知'}，"
+            f"producer_family={producer_fam or '未知'}，"
+            f"excluded={','.join(sorted(excluded)) or '无'}；"
+            "独立家族不可用，fail-closed 判 infra"],
+        "auditor_route": "shell-cli-refused"}
+
+
+def _gate_judge_via_gateway(material: str, *, gate: str,
+                            producer_model: str, evidence: str, goal: str,
+                            history, memory, arbitration, timeout: int,
+                            kw: dict, cli_error: str = "") -> dict:
+    """CLI checker 失败后走网关 GATE.judge 兜底，并留下兜底标记。"""
+    from agent_stack.ops import checker as GATE
+    out = GATE.judge(material, gate=gate, producer_model=producer_model,
+                     evidence=evidence, goal=goal, history=history,
+                     memory=memory, arbitration=arbitration,
+                     timeout=timeout, **kw)
+    if isinstance(out, dict):
+        out = dict(out)
+        out["auditor_route"] = "shell-cli-fallback-gateway"
+        out["shell_cli_error"] = cli_error or "壳 checker 会话没给出 JSON 判定"
+    return out
+
+
 def gate_judge(material: str, *, gate: str = "execute", producer_model: str = "",
                evidence: str = "", goal: str = "", history=None, memory=None,
                arbitration=None, timeout: int = 150, **kw) -> dict:
@@ -170,23 +219,11 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
     # fail-closed 判 infra，不伪装成独立裁判（网关路径由 GATE.judge 自己
     # 校验 avoid_family/exclude_family_extra）。
     if bool(kw.get("require_independent")):
-        fam = str(manifest.get("family") or manifest.get("name") or "").strip()
-        excluded = {x.strip() for x in str(
-            kw.get("exclude_family_extra") or "").split(",") if x.strip()}
-        producer_fam = str(producer_model or "").split("/")[0].strip()
-        conflict = (bool(kw.get("avoid_family")) or not fam
-                    or fam in excluded
-                    or (producer_fam and fam == producer_fam))
+        fam, producer_fam, excluded, conflict = \
+            _cli_checker_family_conflict(manifest, producer_model, kw)
         if conflict:
-            return {
-                "verdict": "error", "infra": True,
-                "reasons": [
-                    "本机 CLI checker 无法满足 require_independent："
-                    f"checker_family={fam or '未知'}，"
-                    f"producer_family={producer_fam or '未知'}，"
-                    f"excluded={','.join(sorted(excluded)) or '无'}；"
-                    "独立家族不可用，fail-closed 判 infra"],
-                "auditor_route": "shell-cli-refused"}
+            return _shell_cli_refused(fam, producer_fam, excluded)
+
     prompt = GATE.GATE_SYS + "\n\n" + GATE.gate_prompt(
         material, gate=gate, goal=goal, evidence=evidence,
         history=history, memory=memory, arbitration=arbitration)
@@ -196,15 +233,10 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
         # 网关 checker 再判一次（与未配本机 CLI 时同一条 GATE.judge 路径，仍是
         # 控制面独立判，不是把散文当 accept）。结果里留下兜底标记与 CLI 失败
         # 原因；连网关也判不了时由 GATE.judge 自己给 error/infra，绝不假绿。
-        out = GATE.judge(material, gate=gate, producer_model=producer_model,
-                         evidence=evidence, goal=goal, history=history,
-                         memory=memory, arbitration=arbitration,
-                         timeout=timeout, **kw)
-        if isinstance(out, dict):
-            out = dict(out)
-            out["auditor_route"] = "shell-cli-fallback-gateway"
-            out["shell_cli_error"] = why or "壳 checker 会话没给出 JSON 判定"
-        return out
+        return _gate_judge_via_gateway(
+            material, gate=gate, producer_model=producer_model,
+            evidence=evidence, goal=goal, history=history, memory=memory,
+            arbitration=arbitration, timeout=timeout, kw=kw, cli_error=why)
     out = GATE.normalize(
         data, producer_model=producer_model,
         auditor=str(meta.get("model") or model_id("checker") or ""),

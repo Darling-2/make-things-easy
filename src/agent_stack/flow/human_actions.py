@@ -227,6 +227,49 @@ def list_quarantined(*, store: TopicStore | None = None) -> dict:
 
 # ── 编号定位 ─────────────────────────────────────────────────────────
 
+def _code_of_ref(ref: str) -> str:
+    """从 H<序号>-<短码> 或纯短码引用中取出短码；纯序号/sig 返回空串。"""
+    m = _ID_RE.match(ref)
+    return m.group(2) if m else (ref if _CODE_RE.match(ref) else "")
+
+
+def _find_by_code(ref: str, code: str, rows: list[dict],
+                  nowkey: str) -> tuple[dict | None, str]:
+    """按短码定位：未决唯一命中优先；否则区分已处置行/撞车/查无。"""
+    hits = [r for r in rows if short_code(r) == code]
+    pending = [r for r in hits if _is_pending(r, nowkey)]
+    if len(pending) > 1:
+        return None, f"短码 {code} 撞车（{len(pending)} 条未决同码），拒绝猜测"
+    if pending:
+        return pending[0], ""
+    if len(hits) == 1:
+        return hits[0], ""  # 已处置行：交给动作层回 already/报错
+    if hits:
+        return None, f"短码 {code} 对应多条已处置行，拒绝猜测"
+    return None, f"没有编号 {ref} 的待办（短码查无此行）"
+
+
+def _find_by_index(ref: str, rows: list[dict],
+                   nowkey: str) -> tuple[dict | None, str]:
+    """按未决列表序号定位。"""
+    pending = [r for r in rows if _is_pending(r, nowkey)]
+    n = int(ref)
+    if 1 <= n <= len(pending):
+        return pending[n - 1], ""
+    return None, f"序号 {n} 超出未决范围（共 {len(pending)} 条）"
+
+
+def _find_by_sig(ref: str, rows: list[dict]) -> tuple[dict | None, str]:
+    """按完整 sig 定位；多行撞车拒绝猜测。"""
+    hits = [r for r in rows if str(r.get("sig") or "") == ref]
+    if len(hits) == 1:
+        return hits[0], ""
+    if len(hits) > 1:
+        return None, f"sig {ref} 对应多行，拒绝猜测"
+    return None, (f"编号 {ref!r} 无效：用 list 里的 H<序号>-<短码>、"
+                  "短码、序号或完整 sig")
+
+
 def _find_row(ref: str, rows: list[dict],
               nowkey: str) -> tuple[dict | None, str]:
     """按编号/短码/序号/sig 定位一行。找不到或歧义 → (None, 原因)。
@@ -237,33 +280,12 @@ def _find_row(ref: str, rows: list[dict],
     ref = str(ref or "").strip()
     if not ref:
         return None, "缺编号（先 agent-stack needs-human list 看编号）"
-    m = _ID_RE.match(ref)
-    code = m.group(2) if m else (ref if _CODE_RE.match(ref) else "")
+    code = _code_of_ref(ref)
     if code:
-        hits = [r for r in rows if short_code(r) == code]
-        pending = [r for r in hits if _is_pending(r, nowkey)]
-        if len(pending) > 1:
-            return None, f"短码 {code} 撞车（{len(pending)} 条未决同码），拒绝猜测"
-        if pending:
-            return pending[0], ""
-        if len(hits) == 1:
-            return hits[0], ""  # 已处置行：交给动作层回 already/报错
-        if hits:
-            return None, f"短码 {code} 对应多条已处置行，拒绝猜测"
-        return None, f"没有编号 {ref} 的待办（短码查无此行）"
+        return _find_by_code(ref, code, rows, nowkey)
     if ref.isdigit():
-        pending = [r for r in rows if _is_pending(r, nowkey)]
-        n = int(ref)
-        if 1 <= n <= len(pending):
-            return pending[n - 1], ""
-        return None, f"序号 {n} 超出未决范围（共 {len(pending)} 条）"
-    hits = [r for r in rows if str(r.get("sig") or "") == ref]
-    if len(hits) == 1:
-        return hits[0], ""
-    if len(hits) > 1:
-        return None, f"sig {ref} 对应多行，拒绝猜测"
-    return None, (f"编号 {ref!r} 无效：用 list 里的 H<序号>-<短码>、"
-                  "短码、序号或完整 sig")
+        return _find_by_index(ref, rows, nowkey)
+    return _find_by_sig(ref, rows)
 
 
 def _mutate_row(life: Path | None, code: str, nowkey: str,
@@ -294,6 +316,42 @@ def _mutate_row(life: Path | None, code: str, nowkey: str,
 
 # ── 动作 ─────────────────────────────────────────────────────────────
 
+def _resolve_gate_mirror(*, life, row: dict, gate_id: str,
+                         option: str, note: str, who: str, code: str,
+                         now) -> dict | None:
+    """gate 镜像行的裁决直达：缺选项/裁决失败/裁决成功都在此收口。
+
+    返回 None 表示这一行不是"待裁决的 gate 镜像"（无 gate_id、已 resolved、
+    或 gate 已不在 pending），调用方继续走普通收据逻辑。
+    """
+    if not gate_id or row.get("resolved"):
+        return None
+    from agent_stack.flow import decision_gate as DG
+    gate = DG.get_gate(gate_id, life=life)
+    if gate is None or gate.get("status") != "pending":
+        return None
+    opt = str(option or "").strip()
+    if not opt:
+        opts = "/".join(str(o.get("id") or "")
+                        for o in gate.get("options") or []
+                        if isinstance(o, dict))
+        return _finish(life, {"ok": False, "gate_id": gate_id,
+            "why": (f"该条目是 decision gate {gate_id} 镜像行，"
+                    f"必须带裁决选项（{opts}）：resolve <编号> "
+                    "allow|deny；只打收据不会放行")},
+            who=who, action="resolve", target=code, now=now)
+    out_gate = DG.resolve_gate(gate_id, opt, by=who,
+                               note=note, life=life, now=now)
+    if not out_gate.get("ok"):
+        return _finish(life, {"ok": False, "gate_id": gate_id,
+            "why": str(out_gate.get("why") or "gate 裁决失败")},
+            who=who, action="resolve", target=code, now=now)
+    return _finish(life, {"ok": True, "result": "ok",
+        "id": code, "gate_id": gate_id, "option": opt,
+        "detail": f"decision gate {gate_id} 已裁决 {opt}，阻塞解除"},
+        who=who, action="resolve", target=code, now=now)
+
+
 def resolve(ref: str, *, note: str = "", who: str = "human",
             option: str = "",
             life: Path | None = None,
@@ -314,30 +372,11 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
                        action="resolve", target=str(ref), now=now)
     code = short_code(row)
     gate_id = str(row.get("gate_id") or "").strip()
-    if gate_id and not row.get("resolved"):
-        from agent_stack.flow import decision_gate as DG
-        gate = DG.get_gate(gate_id, life=life)
-        if gate is not None and gate.get("status") == "pending":
-            opt = str(option or "").strip()
-            if not opt:
-                opts = "/".join(str(o.get("id") or "")
-                                for o in gate.get("options") or []
-                                if isinstance(o, dict))
-                return _finish(life, {"ok": False, "gate_id": gate_id,
-                    "why": (f"该条目是 decision gate {gate_id} 镜像行，"
-                            f"必须带裁决选项（{opts}）：resolve <编号> "
-                            "allow|deny；只打收据不会放行")},
-                    who=who, action="resolve", target=code, now=now)
-            out_gate = DG.resolve_gate(gate_id, opt, by=who,
-                                       note=note, life=life, now=now)
-            if not out_gate.get("ok"):
-                return _finish(life, {"ok": False, "gate_id": gate_id,
-                    "why": str(out_gate.get("why") or "gate 裁决失败")},
-                    who=who, action="resolve", target=code, now=now)
-            return _finish(life, {"ok": True, "result": "ok",
-                "id": code, "gate_id": gate_id, "option": opt,
-                "detail": f"decision gate {gate_id} 已裁决 {opt}，阻塞解除"},
-                who=who, action="resolve", target=code, now=now)
+    gate_result = _resolve_gate_mirror(
+        life=life, row=row, gate_id=gate_id, option=option, note=note,
+        who=who, code=code, now=now)
+    if gate_result is not None:
+        return gate_result
     if row.get("resolved"):
         return _finish(life, {"ok": True, "result": "already", "id": code,
                               "detail": "该条目此前已 resolved"},
@@ -451,6 +490,36 @@ def _already_recovered(life: Path | None, topic: str) -> bool:
     return False
 
 
+def _resolve_quarantine_name(ref: str, store: TopicStore):
+    """把编号/短码/序号/topic 名解析成隔离 topic 名。
+
+    返回 ``(name, collision_code)``：解析不到时 name 为空；短码撞车时
+    collision_code 为该短码（调用方统一拒绝猜测）。已恢复 topic 不在隔离
+    列表时，靠 topic 名派生的短码反查 store 里的同名 topic 实现幂等。
+    """
+    if ref and store.exists(ref):
+        return ref, ""
+    items = list_quarantined(store=store)["items"]
+    code = _code_of_ref(ref)
+    if not code:
+        if ref.isdigit() and 1 <= int(ref) <= len(items):
+            return items[int(ref) - 1]["topic"], ""
+        return "", ""
+    hits = [i for i in items if i["code"] == code]
+    if len(hits) == 1:
+        return hits[0]["topic"], ""
+    if len(hits) > 1:
+        return "", code
+    # 隔离列表查无：短码由 topic 名派生，已恢复的 topic 仍可反查。
+    named = [t.name for t in store.list()
+             if quarantine_code(t.name) == code]
+    if len(named) == 1:
+        return named[0], ""
+    if len(named) > 1:
+        return "", code
+    return "", ""
+
+
 def recover(ref: str, *, phase: str = "", who: str = "human",
             life: Path | None = None,
             store: TopicStore | None = None,
@@ -465,34 +534,11 @@ def recover(ref: str, *, phase: str = "", who: str = "human",
         return refused
     store = store or TopicStore()
     ref = str(ref or "").strip()
-    name = ""
-    if ref and store.exists(ref):
-        name = ref
-    else:
-        items = list_quarantined(store=store)["items"]
-        m = _ID_RE.match(ref)
-        code = m.group(2) if m else (ref if _CODE_RE.match(ref) else "")
-        if code:
-            hits = [i for i in items if i["code"] == code]
-            if len(hits) == 1:
-                name = hits[0]["topic"]
-            elif not hits:
-                # 已恢复的 topic 不在隔离列表里，但短码由 topic 名派生、
-                # 仍然可反查——幂等 already 靠这条路认出「就是它」。
-                named = [t.name for t in store.list()
-                         if quarantine_code(t.name) == code]
-                if len(named) == 1:
-                    name = named[0]
-                elif len(named) > 1:
-                    out = {"ok": False, "why": f"短码 {code} 撞车，拒绝猜测"}
-                    return _finish(life, out, who=who, action="recover",
-                                   target=ref, now=now)
-            elif len(hits) > 1:
-                out = {"ok": False, "why": f"短码 {code} 撞车，拒绝猜测"}
-                return _finish(life, out, who=who, action="recover",
-                               target=ref, now=now)
-        elif ref.isdigit() and 1 <= int(ref) <= len(items):
-            name = items[int(ref) - 1]["topic"]
+    name, collision_code = _resolve_quarantine_name(ref, store)
+    if collision_code:
+        out = {"ok": False, "why": f"短码 {collision_code} 撞车，拒绝猜测"}
+        return _finish(life, out, who=who, action="recover",
+                       target=ref, now=now)
     if not name:
         out = {"ok": False,
                "why": (f"没有编号/topic {ref!r} 的隔离项"
@@ -648,6 +694,23 @@ def _opt(args: list[str], name: str) -> tuple[str, list[str]]:
     return "", args
 
 
+def _run_cli_action(cmd: str, rest: list[str], note: str, phase: str,
+                    option: str) -> dict | None:
+    """执行 resolve/snooze/retry/recover；参数不匹配返回 None（打印用法）。"""
+    if cmd == "resolve" and len(rest) == 2 and not option:
+        # 兼容位置参数：resolve <id> <option>（--option 已显式给出时不覆盖）。
+        option, rest = rest[1], rest[:1]
+    if cmd == "resolve" and len(rest) == 1:
+        return resolve(rest[0], note=note, option=option)
+    if cmd == "snooze" and len(rest) == 2:
+        return snooze(rest[0], rest[1])
+    if cmd == "retry" and len(rest) == 1:
+        return retry(rest[0], phase=phase)
+    if cmd == "recover" and len(rest) == 1:
+        return recover(rest[0], phase=phase)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cmd = args[0] if args else "list"
@@ -660,17 +723,8 @@ def main(argv: list[str] | None = None) -> int:
     note, rest = _opt(rest, "--note")
     phase, rest = _opt(rest, "--phase")
     option, rest = _opt(rest, "--option")
-    if cmd == "resolve" and len(rest) == 2 and not option:
-        option, rest = rest[1], rest[:1]
-    if cmd == "resolve" and len(rest) == 1:
-        out = resolve(rest[0], note=note, option=option)
-    elif cmd == "snooze" and len(rest) == 2:
-        out = snooze(rest[0], rest[1])
-    elif cmd == "retry" and len(rest) == 1:
-        out = retry(rest[0], phase=phase)
-    elif cmd == "recover" and len(rest) == 1:
-        out = recover(rest[0], phase=phase)
-    else:
+    out = _run_cli_action(cmd, rest, note, phase, option)
+    if out is None:
         print(_USAGE, file=sys.stderr)
         return 2
     if out.get("ok"):

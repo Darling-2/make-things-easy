@@ -474,6 +474,41 @@ def _is_tool_approval(g: dict) -> bool:
             or str(g.get("dedupe_key") or "").startswith("tool-approval:"))
 
 
+def _tool_approval_item(g: dict, now) -> dict:
+    """单条工具审批 gate 的控制台行（角色前缀剥离、等待秒数）。"""
+    ext = g.get("external") if isinstance(g.get("external"), dict) else {}
+    asked_by = str(g.get("asked_by") or "")
+    created = _parse_ts(g.get("created_at") or "")
+    return {
+        "gate_id": g.get("gate_id", ""),
+        "tool": str(ext.get("tool") or ""),
+        "category": str(ext.get("category") or ""),
+        "arguments_summary": str(ext.get("arguments_summary") or ""),
+        "role": (asked_by[len("tool-approval:"):]
+                 if asked_by.startswith("tool-approval:") else ""),
+        "topic": g.get("topic", ""), "unit_id": g.get("unit_id", ""),
+        "decider": g.get("decider", ""),
+        "created_at": g.get("created_at", ""),
+        "deadline": g.get("deadline", ""),
+        "overdue": bool(g.get("overdue")),
+        "escalated_at": g.get("escalated_at", ""),
+        "wait_seconds": (max(0, int((now - created).total_seconds()))
+                         if created else None),
+    }
+
+
+def _approval_category_counts(items: list) -> tuple[dict, dict]:
+    """按类别/工具聚合计数，空值归到 "(未知)"。"""
+    by_category: dict[str, int] = {}
+    by_tool: dict[str, int] = {}
+    for i in items:
+        cat = i["category"] or "(未知)"
+        tool = i["tool"] or "(未知)"
+        by_category[cat] = by_category.get(cat, 0) + 1
+        by_tool[tool] = by_tool.get(tool, 0) + 1
+    return by_category, by_tool
+
+
 def pending_tool_approvals(*, life: Path | None = None,
                            now: datetime | None = None,
                            limit: int = 50) -> dict:
@@ -500,34 +535,10 @@ def pending_tool_approvals(*, life: Path | None = None,
     for g in rows:
         if not _is_tool_approval(g):
             continue
-        ext = g.get("external") if isinstance(g.get("external"), dict) else {}
-        asked_by = str(g.get("asked_by") or "")
-        created = _parse_ts(g.get("created_at") or "")
-        items.append({
-            "gate_id": g.get("gate_id", ""),
-            "tool": str(ext.get("tool") or ""),
-            "category": str(ext.get("category") or ""),
-            "arguments_summary": str(ext.get("arguments_summary") or ""),
-            "role": (asked_by[len("tool-approval:"):]
-                     if asked_by.startswith("tool-approval:") else ""),
-            "topic": g.get("topic", ""), "unit_id": g.get("unit_id", ""),
-            "decider": g.get("decider", ""),
-            "created_at": g.get("created_at", ""),
-            "deadline": g.get("deadline", ""),
-            "overdue": bool(g.get("overdue")),
-            "escalated_at": g.get("escalated_at", ""),
-            "wait_seconds": (max(0, int((now - created).total_seconds()))
-                             if created else None),
-        })
+        items.append(_tool_approval_item(g, now))
     items.sort(key=lambda x: (x["wait_seconds"] is None,
                               -(x["wait_seconds"] or 0)))
-    by_category: dict[str, int] = {}
-    by_tool: dict[str, int] = {}
-    for i in items:
-        by_category[i["category"] or "(未知)"] = \
-            by_category.get(i["category"] or "(未知)", 0) + 1
-        by_tool[i["tool"] or "(未知)"] = \
-            by_tool.get(i["tool"] or "(未知)", 0) + 1
+    by_category, by_tool = _approval_category_counts(items)
     return {"count": len(items), "items": items[:limit],
             "overdue_count": sum(1 for i in items if i["overdue"]),
             "by_category": by_category, "by_tool": by_tool, "error": "",

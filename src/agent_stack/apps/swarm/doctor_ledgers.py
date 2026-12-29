@@ -615,6 +615,50 @@ def _ledger_file_row(name: str, label: str, *, env: dict,
     return row
 
 
+def _default_trigger_path(e: dict, env_injected: bool, tled: dict):
+    """trigger 账本关闭且无 path 时，按默认家目录口径补历史文件路径。
+
+    注入 env 又没有 home 时不猜，返回 None（不偷读真家目录）。
+    """
+    tpath = tled.get("path")
+    if tpath is not None or not tled.get("disabled"):
+        return tpath
+    home = _raw(e, "AGENT_STACK_HOME") or _raw(e, "HOME")
+    if not home and not env_injected:
+        home = str(Path.home())
+    if not home:
+        return None
+    return str(Path(home) / "life" / "trigger-dispatch-events.jsonl")
+
+
+def _default_denial_path(e: dict, env_injected: bool, denial: dict,
+                         ledger_name: str):
+    """denial 账本关闭且无 path 时，按队列根/家目录默认口径定位。"""
+    dpath = denial.get("path")
+    if dpath is not None or not denial.get("disabled"):
+        return dpath
+    qroot = _raw(e, "AGENT_STACK_QUEUE")
+    home = _raw(e, "AGENT_STACK_HOME") or _raw(e, "HOME")
+    if not home and not env_injected:
+        home = str(Path.home())
+    if qroot:
+        return str(Path(qroot) / ledger_name)
+    if home:
+        return str(Path(home) / ".hermes" / "autonomous"
+                   / "message_queue" / ledger_name)
+    return None
+
+
+def _denial_note(denial: dict) -> str:
+    """denial 行尾注：关闭/未配置/正常计数下限三态。"""
+    if denial.get("disabled"):
+        return "拒绝账本已关闭，历史拒绝不落账"
+    if denial.get("unconfigured"):
+        return "注入 env 未给队列根/家目录，计数 null"
+    return ("尾部窗口计数，保留段跨段读；落账失败/"
+            "关闭期间的拒绝不在账上，计数是下限")
+
+
 def ledger_states(env: dict | None = None, *,
                   a2a: dict | None = None,
                   triggers: dict | None = None) -> dict:
@@ -641,14 +685,7 @@ def ledger_states(env: dict | None = None, *,
     tled = triggers.get("ledger") or {}
     # trigger 账本关闭时汇总 path=None；文件面仍要报历史文件
     # 大小，按默认口径定位（注入 env 无 home 则 null 不偷读）。
-    tpath = tled.get("path")
-    if tpath is None and tled.get("disabled"):
-        home = _raw(e, "AGENT_STACK_HOME") or _raw(e, "HOME")
-        if not home and not env_injected:
-            home = str(Path.home())
-        if home:
-            tpath = str(Path(home) / "life"
-                        / "trigger-dispatch-events.jsonl")
+    tpath = _default_trigger_path(e, env_injected, tled)
     rows = [
         _ledger_file_row(
             "trigger", "trigger 受理账本", env=e, path=tpath,
@@ -728,17 +765,8 @@ def ledger_states(env: dict | None = None, *,
         env=e, scan_limit=_ledger_scan_window())
     # 关闭时汇总 path=None；文件面仍要报历史文件大小，按
     # 队列根默认口径定位（注入 env 无队列根/家目录则 null）。
-    dpath = denial.get("path")
-    if dpath is None and denial.get("disabled"):
-        qroot = _raw(e, "AGENT_STACK_QUEUE")
-        home = _raw(e, "AGENT_STACK_HOME") or _raw(e, "HOME")
-        if not home and not env_injected:
-            home = str(Path.home())
-        if qroot:
-            dpath = str(Path(qroot) / DLEDGER.LEDGER_NAME)
-        elif home:
-            dpath = str(Path(home) / ".hermes" / "autonomous"
-                        / "message_queue" / DLEDGER.LEDGER_NAME)
+    dpath = _default_denial_path(
+        e, env_injected, denial, DLEDGER.LEDGER_NAME)
     rows.append(_ledger_file_row(
         "denial", "通信拒绝账本", env=e, path=dpath,
         disabled=bool(denial.get("disabled")),
@@ -755,12 +783,7 @@ def ledger_states(env: dict | None = None, *,
                "unconfigured": denial.get("unconfigured"),
                "latest_at": denial.get("latest_at"),
                "trend": denial.get("trend"),
-               "note": ("拒绝账本已关闭，历史拒绝不落账"
-                        if denial.get("disabled") else
-                        "注入 env 未给队列根/家目录，计数 null"
-                        if denial.get("unconfigured") else
-                        "尾部窗口计数，保留段跨段读；落账失败/"
-                        "关闭期间的拒绝不在账上，计数是下限")}))
+               "note": _denial_note(denial)}))
     from agent_stack.gateways.external import ledger_rotation as ROT
     return {
         "ledgers": rows,

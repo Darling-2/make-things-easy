@@ -205,6 +205,64 @@ def date_stamp() -> str:
     return datetime.now().strftime("%Y%m%d")
 
 
+def _step_extra(name: str, r: dict) -> str:
+    """每个维护步骤打印在状态后面的附加计数/原因。"""
+    if name == "security" and r.get("findings") is not None:
+        return f"（{r['findings']} 条告警）"
+    if name == "worktree":
+        return (f"（可删 {len(r.get('removed') or [])} / "
+                f"保留 {len(r.get('kept') or [])}）")
+    if name == "sessions" and r.get("why"):
+        return f"（{r['why']}）"
+    return ""
+
+
+def _run_steps(wanted: set[str], dry_run: bool) -> list[dict]:
+    """按固定顺序跑选中的维护步骤，逐行打印状态；异常归一为 error 步骤。"""
+    steps: list[dict] = []
+    for name, fn in (("curator", step_curator), ("sessions", step_sessions),
+                     ("security", step_security), ("worktree", step_worktrees)):
+        if name not in wanted:
+            continue
+        try:
+            r = fn(dry_run)
+        except Exception as exc:  # noqa: BLE001
+            r = {"step": name, "error": f"{type(exc).__name__}: {exc}"}
+        r.setdefault("status", "ok")
+        steps.append(r)
+        tag = {"ok": "✓", "skipped": "·", "error": "✗"}.get(r["status"], "?")
+        print(f"  {tag} {name}{_step_extra(name, r)}")
+    return steps
+
+
+def _print_worktree_details(steps: list[dict]) -> None:
+    """worktree 步骤的删除/保留明细单独展开（人最需要看这个）。"""
+    for s in steps:
+        if s.get("step") != "worktree":
+            continue
+        print(f"    可删 {len(s.get('removed') or [])} 个 / "
+              f"保留 {len(s.get('kept') or [])} 个")
+        for x in (s.get("removed") or [])[:10]:
+            print(f"      - {x['path']}（{x['why']}）")
+
+
+def _persist_report(report: dict) -> None:
+    """写 JSON 报告并追加 jsonl 审计；写盘失败不影响维护本身。"""
+    try:
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        out = REPORTS / f"maintenance-{date_stamp()}.json"
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        with (LIFE / "maintenance.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(
+                {"at": report["at"], "dry": report["dry"],
+                 "steps": [s.get("step") for s in report["steps"]]},
+                ensure_ascii=False) + "\n")
+        print(f"  报告：{out}")
+    except Exception:  # noqa: BLE001  # noqa: swallow（写不下不影响维护本身）
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="maintenance")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不动手")
@@ -217,49 +275,17 @@ def main() -> int:
 
     print(f"[{now()}] 维护{'（dry-run）' if a.dry_run else ''}")
     report: dict = {"at": now(), "dry": a.dry_run, "steps": []}
+    report["steps"] = _run_steps(wanted, a.dry_run)
 
-    for name, fn in (("curator", step_curator), ("sessions", step_sessions),
-                     ("security", step_security), ("worktree", step_worktrees)):
-        if name not in wanted:
-            continue
-        try:
-            r = fn(a.dry_run)
-        except Exception as exc:  # noqa: BLE001
-            r = {"step": name, "error": f"{type(exc).__name__}: {exc}"}
-        r.setdefault("status", "ok")
-        report["steps"].append(r)
-        tag = {"ok": "✓", "skipped": "·", "error": "✗"}.get(r["status"], "?")
-        extra = ""
-        if name == "security" and r.get("findings") is not None:
-            extra = f"（{r['findings']} 条告警）"
-        elif name == "worktree":
-            extra = f"（可删 {len(r.get('removed') or [])} / 保留 {len(r.get('kept') or [])}）"
-        elif name == "sessions" and r.get("why"):
-            extra = f"（{r['why']}）"
-        print(f"  {tag} {name}{extra}")
+    _print_worktree_details(report["steps"])
 
-    # worktree 的明细单独展开（人最需要看这个）
-    for s in report["steps"]:
-        if s.get("step") == "worktree":
-            print(f"    可删 {len(s.get('removed') or [])} 个 / 保留 {len(s.get('kept') or [])} 个")
-            for x in (s.get("removed") or [])[:10]:
-                print(f"      - {x['path']}（{x['why']}）")
-
-    bad_steps = [s["step"] for s in report["steps"] if s.get("status") == "error"]
+    bad_steps = [s["step"] for s in report["steps"]
+                 if s.get("status") == "error"]
     report["ok"] = not bad_steps
-    print("  结论：" + ("全部正常" if not bad_steps else f"有 {len(bad_steps)} 个步骤出错：{bad_steps}"))
+    print("  结论：" + ("全部正常" if not bad_steps
+                       else f"有 {len(bad_steps)} 个步骤出错：{bad_steps}"))
 
-    try:
-        REPORTS.mkdir(parents=True, exist_ok=True)
-        out = REPORTS / f"maintenance-{date_stamp()}.json"
-        out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-        with (LIFE / "maintenance.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"at": report["at"], "dry": a.dry_run,
-                                "steps": [s.get("step") for s in report["steps"]]},
-                               ensure_ascii=False) + "\n")
-        print(f"  报告：{out}")
-    except Exception:  # noqa: BLE001  # noqa: swallow（写不下不影响维护本身）
-        pass
+    _persist_report(report)
     return 0
 
 

@@ -387,34 +387,60 @@ def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
             "estimate": estimate}
 
 
+def _has_fake_row(rows: list[dict]) -> bool:
+    """是否含 fake 行（mode=fake 或显式 fake 标记）。"""
+    return any(r.get("fake") or str(r.get("mode") or "") == "fake"
+               for r in rows)
+
+
+def _has_usage_unknown(rows: list[dict]) -> bool:
+    return any(r.get("usage_unknown") for r in rows)
+
+
+def _pilot_cell_counts(rows: list[dict]) -> dict[tuple[str, str], int]:
+    """统计 (task, arm) 格子数。"""
+    cells: dict[tuple[str, str], int] = {}
+    for r in rows:
+        key = (str(r.get("task") or ""), str(r.get("arm") or ""))
+        cells[key] = cells.get(key, 0) + 1
+    return cells
+
+
+def _first_unbalanced_task(cells: dict, arm: str, base: str) -> str | None:
+    """按任务名排序找第一个两臂格子不齐/缺格的任务，返回提示文案。"""
+    for t in sorted({t for t, _a in cells}):
+        if cells.get((t, arm), 0) != cells.get((t, base), 0) or \
+                cells.get((t, arm), 0) == 0:
+            return (f"任务 {t} 两臂格子不齐"
+                    f"（{arm}={cells.get((t, arm), 0)} "
+                    f"{base}={cells.get((t, base), 0)}）")
+    return None
+
+
+def _config_sha_drift(rows: list[dict]) -> bool:
+    """非 fake 行的供给表 sha 是否出现多个值（跑中供给漂移）。"""
+    shas = {str(r.get("config_sha") or "") for r in rows
+            if not r.get("fake")}
+    return len(shas) > 1
+
+
 def _pilot_claim_blockers(rows: list[dict], diff, arm: str,
                           base: str) -> list:
     reasons: list[str] = []
     if not rows:
         reasons.append("无 runs 数据")
-    if any(r.get("fake") or str(r.get("mode") or "") == "fake"
-           for r in rows):
+    if _has_fake_row(rows):
         reasons.append("含 fake 行（只验管道）")
-    if any(r.get("usage_unknown") for r in rows):
+    if _has_usage_unknown(rows):
         reasons.append("含 usage_unknown 行（成本不可比）")
     n_tasks = int((diff or {}).get("n_tasks") or 0)
     if n_tasks < PILOT_MIN_TASKS:
         reasons.append(f"配对题数 {n_tasks} < {PILOT_MIN_TASKS}")
-    cells: dict[tuple[str, str], int] = {}
-    for r in rows:
-        key = (str(r.get("task") or ""), str(r.get("arm") or ""))
-        cells[key] = cells.get(key, 0) + 1
-    tasks_seen = {t for t, _a in cells}
-    for t in sorted(tasks_seen):
-        if cells.get((t, arm), 0) != cells.get((t, base), 0) or \
-                cells.get((t, arm), 0) == 0:
-            reasons.append(f"任务 {t} 两臂格子不齐"
-                           f"（{arm}={cells.get((t, arm), 0)} "
-                           f"{base}={cells.get((t, base), 0)}）")
-            break
-    shas = {str(r.get("config_sha") or "") for r in rows
-            if not r.get("fake")}
-    if len(shas) > 1:
+    cells = _pilot_cell_counts(rows)
+    unbalanced = _first_unbalanced_task(cells, arm, base)
+    if unbalanced is not None:
+        reasons.append(unbalanced)
+    if _config_sha_drift(rows):
         reasons.append("供给表 config_sha 不一致（跑中供给漂移）")
     return reasons
 

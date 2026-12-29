@@ -12,8 +12,13 @@ from agent_stack.gateways.external.trigger_base import (
     WORKFLOW_FAILURE_CONCLUSIONS,
     NormalizedRequest,
     TriggerError,
+    _as_dict,
+    _by_suffix,
     _compose_goal,
+    _or_dict,
+    _paren_suffix,
     _request,
+    _text,
 )
 
 
@@ -92,49 +97,71 @@ def _linear_project_request(cfg: TriggerConfig, payload: dict,
               "type": obj_type, "state": state_name})
 
 
-def _linear_cycle_request(cfg: TriggerConfig, payload: dict,
-                          data: dict, *, obj_type: str, action: str,
-                          obj_id: str, event_key: str):
-    """Linear cycle 事件归一化（校验编号/起止与团队）。"""
-    name = _linear_opt_str(data, "name", "Cycle").strip()
-    number = data.get("number")
-    if number is not None and (isinstance(number, bool)
-                               or not isinstance(number, int)
-                               or number <= 0):
-        raise TriggerError("linear Cycle data.number 不是正整数")
-    starts = _linear_opt_str(data, "startsAt", "Cycle").strip()
-    ends = _linear_opt_str(data, "endsAt", "Cycle").strip()
-    completed = _linear_opt_str(
-        data, "completedAt", "Cycle").strip()
-    if not obj_id or not starts or not ends \
-            or (not name and number is None):
-        raise TriggerError(
-            "linear Cycle 缺 data.id/data.startsAt/data.endsAt，"
-            "或 name 与 number 都没有")
-    team = _linear_opt_obj(data, "team", "Cycle")
-    team_label = _linear_opt_str(team, "key", "Cycle.team") \
-        or _linear_opt_str(team, "name", "Cycle.team")
+def _cycle_number_invalid(number) -> bool:
+    """Cycle 编号非空时必须是正整数（bool 是 int 子类，需显式拒绝）。"""
+    if number is None:
+        return False
+    return (isinstance(number, bool) or not isinstance(number, int)
+            or number <= 0)
+
+
+def _cycle_missing(obj_id: str, starts: str, ends: str,
+                   name: str, number) -> bool:
+    """Cycle 缺 id/起止时间，或 name 与 number 同时为空。"""
+    return (not obj_id or not starts or not ends
+            or (not name and number is None))
+
+
+def _cycle_title(name: str, number) -> str:
+    """Cycle 标题：name 与 number 都在时组合，否则只取其一。"""
     if name and number is not None:
-        title = f"Linear Cycle {number}：{name}"
-    elif name:
-        title = f"Linear Cycle：{name}"
-    else:
-        title = f"Linear Cycle {number}"
+        return f"Linear Cycle {number}：{name}"
+    if name:
+        return f"Linear Cycle：{name}"
+    return f"Linear Cycle {number}"
+
+
+def _cycle_description(data: dict, starts: str, ends: str,
+                       team_label: str, completed: str) -> str:
+    """Cycle 正文：描述加起止区间，可选团队与完成时间，过滤空行。"""
     lines = [_linear_opt_str(data, "description", "Cycle").strip(),
              f"周期：{starts} → {ends}"]
     if team_label:
         lines.append(f"团队：{team_label}")
     if completed:
         lines.append(f"已完成：{completed}")
+    return "\n".join(line for line in lines if line)
+
+
+def _linear_cycle_request(cfg: TriggerConfig, payload: dict,
+                          data: dict, *, obj_type: str, action: str,
+                          obj_id: str, event_key: str):
+    """Linear cycle 事件归一化（校验编号/起止与团队）。"""
+    name = _linear_opt_str(data, "name", "Cycle").strip()
+    number = data.get("number")
+    if _cycle_number_invalid(number):
+        raise TriggerError("linear Cycle data.number 不是正整数")
+    starts = _linear_opt_str(data, "startsAt", "Cycle").strip()
+    ends = _linear_opt_str(data, "endsAt", "Cycle").strip()
+    completed = _linear_opt_str(
+        data, "completedAt", "Cycle").strip()
+    if _cycle_missing(obj_id, starts, ends, name, number):
+        raise TriggerError(
+            "linear Cycle 缺 data.id/data.startsAt/data.endsAt，"
+            "或 name 与 number 都没有")
+    team = _linear_opt_obj(data, "team", "Cycle")
+    team_label = _linear_opt_str(team, "key", "Cycle.team") \
+        or _linear_opt_str(team, "name", "Cycle.team")
+    title = _cycle_title(name, number)
+    body = _cycle_description(data, starts, ends, team_label, completed)
     return _request(
         cfg,
-        goal=_compose_goal(title, "\n".join(
-            line for line in lines if line), cfg.goal_template),
+        goal=_compose_goal(title, body, cfg.goal_template),
         event_key=event_key,
         note=f"Linear cycle {number if number is not None else obj_id}"
              f" {action}",
         reply_to=_linear_opt_str(data, "url", "Cycle")
-        or str(payload.get("url") or ""),
+        or _text(payload.get("url")),
         meta={"platform": "linear", "action": action,
               "type": obj_type, "number": number, "name": name,
               "starts_at": starts, "ends_at": ends,
@@ -200,6 +227,44 @@ def _linear_issue_request(cfg: TriggerConfig, payload: dict,
               "team": str(team.get("key") or team.get("name") or "")})
 
 
+def _linear_envelope(payload: dict):
+    """校验 Linear webhook 外层形状，返回 (action, obj_type, data)。"""
+    if not isinstance(payload, dict):
+        raise TriggerError("linear payload 不是对象")
+    action = _text(payload.get("action"))
+    obj_type = _text(payload.get("type"))
+    data = payload.get("data")
+    if action not in ("create", "update", "remove") or not obj_type \
+            or not isinstance(data, dict):
+        raise TriggerError(
+            "linear payload 缺 action(create/update/remove)/type/data，"
+            "拒绝按通用形状受理")
+    return action, obj_type, data
+
+
+def _linear_event_filtered(cfg, kind: str, action: str,
+                           data: dict) -> bool:
+    """结构合法但不建任务的事件：未开启类型/remove、Comment/Document
+    非 create、Cycle 无 completedAt 的 update（进度噪音）。"""
+    if kind not in LINEAR_EVENT_TYPES \
+            or kind not in cfg.linear_events or action == "remove":
+        return True
+    if kind in ("comment", "document") and action != "create":
+        return True
+    if kind == "cycle" and action == "update" \
+            and not data.get("completedAt"):
+        return True
+    return False
+
+
+_LINEAR_REQUEST_HANDLERS = {
+    "comment": _linear_comment_request,
+    "project": _linear_project_request,
+    "cycle": _linear_cycle_request,
+    "document": _linear_document_request,
+}
+
+
 def normalize_linear(cfg: TriggerConfig, payload: dict
                      ) -> NormalizedRequest | None:
     """Linear webhook 形状：{action, type, data, webhookTimestamp}。
@@ -215,40 +280,19 @@ def normalize_linear(cfg: TriggerConfig, payload: dict
     data.id+action+updatedAt（同状态重放去重，对象更新后
     可再触发）。
     """
-    if not isinstance(payload, dict):
-        raise TriggerError("linear payload 不是对象")
-    action = str(payload.get("action") or "")
-    obj_type = str(payload.get("type") or "")
-    data = payload.get("data")
-    if action not in ("create", "update", "remove") or not obj_type \
-            or not isinstance(data, dict):
-        raise TriggerError(
-            "linear payload 缺 action(create/update/remove)/type/data，"
-            "拒绝按通用形状受理")
+    action, obj_type, data = _linear_envelope(payload)
     kind = obj_type.lower()
-    if kind not in LINEAR_EVENT_TYPES or kind not in cfg.linear_events \
-            or action == "remove":
+    if _linear_event_filtered(cfg, kind, action, data):
         return None
-    if kind in ("comment", "document") and action != "create":
-        return None
-    if kind == "cycle" and action == "update" \
-            and not data.get("completedAt"):
-        return None
-    obj_id = str(data.get("id") or "")
-    delivery = str(payload.get("delivery_id") or "")
-    stamp = str(data.get("updatedAt") or data.get("createdAt") or "")
+    obj_id = _text(data.get("id"))
+    delivery = _text(payload.get("delivery_id"))
+    stamp = _text(data.get("updatedAt") or data.get("createdAt"))
     event_key = delivery or f"{obj_id}:{action}:{stamp}"
     kwargs = {"obj_type": obj_type, "action": action,
               "obj_id": obj_id, "event_key": event_key}
-    if kind == "comment":
-        return _linear_comment_request(cfg, payload, data, **kwargs)
-    if kind == "project":
-        return _linear_project_request(cfg, payload, data, **kwargs)
-    if kind == "cycle":
-        return _linear_cycle_request(cfg, payload, data, **kwargs)
-    if kind == "document":
-        return _linear_document_request(cfg, payload, data, **kwargs)
-    return _linear_issue_request(cfg, payload, data, **kwargs)
+    handler = _LINEAR_REQUEST_HANDLERS.get(
+        kind, _linear_issue_request)
+    return handler(cfg, payload, data, **kwargs)
 
 
 def _github_opt_str(obj: dict, key: str, label: str) -> str:
@@ -394,6 +438,25 @@ def _github_workflow_body(run: dict, name: str, repo: str, branch: str,
     return "\n".join(body_lines)
 
 
+def _workflow_is_failure(action: str, conclusion: str) -> bool:
+    """workflow_run 仅受理 completed 且结论属于失败集合。"""
+    return (action == "completed"
+            and conclusion in WORKFLOW_FAILURE_CONCLUSIONS)
+
+
+def _workflow_missing(repo: str, run_id, name: str) -> bool:
+    """workflow_run 必填仓库、run id 与名称。"""
+    return not repo or run_id is None or not name
+
+
+def _workflow_event_key(repo: str, run_id, attempt, updated_at,
+                        delivery: str) -> str:
+    """投递 id 优先，否则用 repo/run/attempt（无 attempt 用 updated_at）。"""
+    return delivery or (
+        f"{repo}:workflow_run:{run_id}:"
+        f"{attempt if attempt is not None else _text(updated_at)}")
+
+
 def _github_workflow_run_request(cfg: TriggerConfig, payload: dict, repo: str, delivery: str,
     event_type: str):
     """GitHub workflow_run 事件归一化（仅 completed 失败结论）。"""
@@ -401,36 +464,32 @@ def _github_workflow_run_request(cfg: TriggerConfig, payload: dict, repo: str, d
     if not isinstance(run, dict):
         raise TriggerError(
             "github workflow_run 事件缺 workflow_run 对象")
-    action = str(payload.get("action") or "")
-    conclusion = str(run.get("conclusion") or "")
-    if action != "completed" or \
-            conclusion not in WORKFLOW_FAILURE_CONCLUSIONS:
+    action = _text(payload.get("action"))
+    conclusion = _text(run.get("conclusion"))
+    if not _workflow_is_failure(action, conclusion):
         return None
     run_id = run.get("id")
-    workflow = payload.get("workflow") \
-        if isinstance(payload.get("workflow"), dict) else {}
-    name = str(run.get("name") or workflow.get("name") or "")
-    if not repo or run_id is None or not name:
+    workflow = _as_dict(payload.get("workflow"))
+    name = _text(run.get("name") or workflow.get("name"))
+    if _workflow_missing(repo, run_id, name):
         raise TriggerError(
             "github workflow_run 缺 repository.full_name/"
             "workflow_run.id/name")
-    branch = str(run.get("head_branch") or "")
-    sha = str(run.get("head_sha") or "")
+    branch = _text(run.get("head_branch"))
+    sha = _text(run.get("head_sha"))
     attempt = run.get("run_attempt")
-    actor = str((run.get("actor") or {}).get("login") or "")
+    actor = _text(_or_dict(run.get("actor")).get("login"))
     body = _github_workflow_body(run, name, repo, branch, sha, conclusion)
     return _request(
         cfg,
         goal=_compose_goal(
-            f"CI 失败：{name}"
-            f"{f'（{branch}）' if branch else ''}",
+            f"CI 失败：{name}{_paren_suffix(branch)}",
             body, cfg.goal_template),
-        event_key=delivery or (
-            f"{repo}:workflow_run:{run_id}:"
-            f"{attempt if attempt is not None else run.get('updated_at') or ''}"),
+        event_key=_workflow_event_key(
+            repo, run_id, attempt, run.get("updated_at"), delivery),
         note=f"GitHub workflow_run {repo} {name} {conclusion}"
-             f"{f' by {actor}' if actor else ''}",
-        reply_to=str(run.get("html_url") or ""),
+             f"{_by_suffix(actor)}",
+        reply_to=_text(run.get("html_url")),
         meta={"platform": "github", "event_type": event_type,
               "repo": repo, "run_id": run_id, "workflow": name,
               "branch": branch, "head_sha": sha,

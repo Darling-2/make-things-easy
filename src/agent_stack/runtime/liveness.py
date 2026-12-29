@@ -418,18 +418,48 @@ def _session_by_pid(profile: str, root_pid: int,
     return None, {}
 
 
-def classify(profile: str, session: dict | None,
-             lease: dict | None = None,
-             root_pid: int = 0) -> tuple[str, str]:
-    """返回 (phase, reason)。只做状态判定，不杀进程。"""
+def _session_terminal_phase(session: dict | None):
+    """无会话记录或已结束时的早期相位；否则返回 None 继续看租约。"""
     if not session:
         return "starting", "会话尚未写入 state.db"
     if session.get("ended_at"):
         return "ended", f"会话已结束（{session.get('end_reason') or 'unknown'}）"
+    return None
 
+
+def _resolve_session_lease(profile: str, session: dict,
+                           lease: dict | None) -> dict:
+    """优先用传入租约，否则按会话 id 查最新一行；查不到返回空 dict。"""
     sid = str(session.get("id") or "")
     leases = [lease] if lease else lease_rows(profile, sid)
-    lease = leases[0] if leases else {}
+    return leases[0] if leases else {}
+
+
+def _owner_in_current_tree(host: int, root_pid: int) -> bool:
+    """持有者是否属于本次进程树；未给 root_pid 时不做树校验（视为在树内）。"""
+    if not root_pid:
+        return True
+    return host > 0 and (host == root_pid or is_descendant(host, root_pid))
+
+
+def _lease_is_expired(lease: dict) -> bool:
+    """expires_at 无法解析时按未过期处理；仅当时间戳已到才算过期。"""
+    try:
+        expires = float(lease.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires = 0.0
+    return bool(expires) and expires <= time.time()
+
+
+def classify(profile: str, session: dict | None,
+             lease: dict | None = None,
+             root_pid: int = 0) -> tuple[str, str]:
+    """返回 (phase, reason)。只做状态判定，不杀进程。"""
+    terminal = _session_terminal_phase(session)
+    if terminal is not None:
+        return terminal
+
+    lease = _resolve_session_lease(profile, session, lease)
     if not lease:
         return "starting", "还没有轮次租约（启动中或轮次间隙）"
 
@@ -443,23 +473,18 @@ def classify(profile: str, session: dict | None,
     # 新进程刚启动、还没重新拿到 lease 的瞬间，如果直接按这行判 orphaned，
     # 就会把正在启动的新会话杀掉。所以先确认 owner 属于 root_pid 的进程树；
     # 不属于就只是"旧租约"，继续等新租约出现。
-    in_tree = True
-    if root_pid:
-        in_tree = host > 0 and (host == root_pid or is_descendant(host, root_pid))
-        if not in_tree:
-            return "starting", (
-                f"当前会话尚未建立自己的租约（看到旧 owner pid="
-                f"{holder_pid or '?'}，不属于本次进程树）")
+    in_tree = _owner_in_current_tree(host, root_pid)
+    if root_pid and not in_tree:
+        return "starting", (
+            f"当前会话尚未建立自己的租约（看到旧 owner pid="
+            f"{holder_pid or '?'}，不属于本次进程树）")
 
     if not host:
         return "orphaned", (
             f"轮次租约的持有进程已死（pid={holder_pid or '?'}"
             f"{', pidns=' + holder_ns if holder_ns else ''}）")
-    try:
+    if _lease_is_expired(lease):
         expires = float(lease.get("expires_at") or 0)
-    except (TypeError, ValueError):
-        expires = 0.0
-    if expires and expires <= time.time():
         return "orphaned", (
             f"轮次租约已过期（owner pid={host}，"
             f"过期 {int(time.time() - expires)}s 未续约）")

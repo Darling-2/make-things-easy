@@ -120,15 +120,36 @@ def _write_raw(task_id: str, d: dict) -> None:
     tmp.replace(p)
 
 
-def save(task_id: str, fields: dict) -> tuple[int, str]:
-    """写一个检查点。返回 (rc, 说明)。"""
-    d = _load_raw(task_id)
-    _mh = _max_handoffs()
-    if int(d.get("seq") or 0) >= _mh:
-        return 3, (f"任务 {task_id} 已交接 {d['seq']} 次，达上限 {_mh}。"
-                   f"按 R8 必须改策略（换模型/缩范围/拆任务）或暂停，不允许再开新实例。")
+def _workspace_root(fields: dict) -> Path:
+    """解析交接包工作区根：显式字段优先，否则 AGENT_STACK_ROOT/仓库根。"""
+    return Path(str(fields.get("workspace")
+                    or (Path(os.environ.get("AGENT_STACK_ROOT")
+                             or Path(__file__).resolve().parent.parent))
+                    )).expanduser()
 
-    ck = {
+
+def _fingerprint_changed_files(fields: dict, root: Path) -> list[dict]:
+    """把 fields.files 转成带 sha256 的 changed_files；相对路径按 workspace 解析。
+
+    **存相对路径**，指纹按 workspace 算。原来把相对路径解析成 ~/agent-stack 的
+    绝对路径，导致 topic 的 workspace（或 worktree）里的文件永远"不存在"——
+    校验必然失败。相对路径还能跨 worktree 复用（同一任务在不同 worktree 里跑）。
+    """
+    changed: list[dict] = []
+    for item in (fields.get("files") or []):
+        rel = str(item)
+        q = Path(rel).expanduser()
+        full = q if q.is_absolute() else (root / rel)
+        changed.append({
+            "path": rel,
+            "sha256": _sha(full) or "missing",
+        })
+    return changed
+
+
+def _build_checkpoint(task_id: str, fields: dict) -> dict:
+    """从调用方字段组装检查点结构（changed_files 稍后由指纹步骤填充）。"""
+    return {
         "task_id": task_id,
         "original_goal": str(fields.get("original_goal") or ""),
         "current_state": str(fields.get("current_state") or "running"),
@@ -147,22 +168,18 @@ def save(task_id: str, fields: dict) -> tuple[int, str]:
         "created_at": now(),
     }
 
-    # changed_files 必须带内容指纹，否则新实例无法核实"改了没有/改成什么了"。
-    #
-    # **存相对路径**，指纹按 workspace 算。原来把相对路径解析成 ~/agent-stack 的
-    # 绝对路径，导致 topic 的 workspace（或 worktree）里的文件永远"不存在"——
-    # 校验必然失败。相对路径还能跨 worktree 复用（同一任务在不同 worktree 里跑）。
-    root = Path(str(fields.get("workspace")
-                    or (Path(os.environ.get("AGENT_STACK_ROOT")
-                             or Path(__file__).resolve().parent.parent)))).expanduser()
-    for item in (fields.get("files") or []):
-        rel = str(item)
-        q = Path(rel).expanduser()
-        full = q if q.is_absolute() else (root / rel)
-        ck["changed_files"].append({
-            "path": rel,
-            "sha256": _sha(full) or "missing",
-        })
+
+def save(task_id: str, fields: dict) -> tuple[int, str]:
+    """写一个检查点。返回 (rc, 说明)。"""
+    d = _load_raw(task_id)
+    _mh = _max_handoffs()
+    if int(d.get("seq") or 0) >= _mh:
+        return 3, (f"任务 {task_id} 已交接 {d['seq']} 次，达上限 {_mh}。"
+                   f"按 R8 必须改策略（换模型/缩范围/拆任务）或暂停，不允许再开新实例。")
+
+    ck = _build_checkpoint(task_id, fields)
+    root = _workspace_root(fields)
+    ck["changed_files"] = _fingerprint_changed_files(fields, root)
 
     d["seq"] = int(d.get("seq") or 0) + 1
     d["latest"] = ck
@@ -523,26 +540,25 @@ def validate_pkg(path: Path, workspace: Path) -> tuple[bool, list[str]]:
     return (not probs), probs
 
 
-def scribe(task_id: str, topic: str, progress: Path, workspace: Path,
-           ledger_task: dict | None = None) -> tuple[int, str]:
-    """书记员兜底：用 progress.jsonl + git diff + 账本重建交接包。
-
-    为什么需要：执行者可能在崩溃前来不及写交接包（kill -9 就是这种情况）。
-    这时不能让人工去拼，得有一个**不依赖旧会话**的重建路径——
-    它读的是落盘的事实（进度、diff、账本），不是对话记忆。
-    """
+def _read_progress_outcomes(progress: Path) -> tuple[list[str], list[str]]:
+    """读 progress.jsonl 最近 20 行，按 ok 分成已完成/失败两条展示列表。"""
     works: list[str] = []
     failed: list[str] = []
-    if progress.exists():
-        for line in progress.read_text(encoding="utf-8").splitlines()[-20:]:
-            try:
-                r = json.loads(line)
-            except Exception:  # noqa: BLE001  # noqa: swallow（progress.jsonl 坏行跳过，已完成清单少这一条）
-                continue
-            tgt = f"{r.get('task')}：{r.get('note') or ''}（{r.get('duration')}s，"
-            tgt += f"{r.get('rounds')} 轮）"
-            (works if r.get("ok") else failed).append(tgt)
+    if not progress.exists():
+        return works, failed
+    for line in progress.read_text(encoding="utf-8").splitlines()[-20:]:
+        try:
+            r = json.loads(line)
+        except Exception:  # noqa: BLE001  # noqa: swallow（progress.jsonl 坏行跳过，已完成清单少这一条）
+            continue
+        tgt = f"{r.get('task')}：{r.get('note') or ''}（{r.get('duration')}s，"
+        tgt += f"{r.get('rounds')} 轮）"
+        (works if r.get("ok") else failed).append(tgt)
+    return works, failed
 
+
+def _changed_files_with_sha(workspace: Path) -> list[str]:
+    """git diff 出的改动文件，逐条附上 workspace 内 sha；git 不可用时返回空。"""
     changed: list[str] = []
     try:
         # workspace 是 agent 可写的，diff 走 gitcmd 硬化防 textconv 执行
@@ -554,17 +570,23 @@ def scribe(task_id: str, topic: str, progress: Path, workspace: Path,
             r = PEXEC.ExecResult(127, "", str(exc))
         for rel in (r.stdout or "").splitlines():
             if rel.strip():
-                changed.append(f"{rel.strip()} {_sha(workspace / rel.strip()) or 'missing'}")
+                changed.append(
+                    f"{rel.strip()} {_sha(workspace / rel.strip()) or 'missing'}")
     except Exception:  # noqa: BLE001  # noqa: swallow（git diff 跑不动就不列"改了哪些文件"：交接包少这一节，会话照样接上）
         pass
+    return changed
 
+
+def _scribe_fields(workspace: Path, ledger_task: dict | None,
+                  works: list[str], failed: list[str],
+                  changed: list[str]) -> dict:
+    """把进度/diff/账本组装成 save_pkg 所需 fields（空列表给占位文案）。"""
     lt = ledger_task or {}
-    fields = {
+    return {
         "original_goal": lt.get("goal") or "（书记员未能从账本取到目标）",
         "current_state": lt.get("state") or "running",
         "completed_work": works or ["（progress.jsonl 里没有成功记录）"],
         # 下面几项也必须非空，否则交接包过不了校验
-
         "failed_attempts": failed or ["（书记员未发现失败记录）"],
         "remaining_work": ["按 verify_commands 补齐未通过项"],
         "next_action": (lt.get("next_action")
@@ -578,6 +600,20 @@ def scribe(task_id: str, topic: str, progress: Path, workspace: Path,
         "verify_commands": lt.get("verify_commands") or [],
         "workspace": str(workspace),
     }
+
+
+def scribe(task_id: str, topic: str, progress: Path, workspace: Path,
+           ledger_task: dict | None = None) -> tuple[int, str]:
+    """书记员兜底：用 progress.jsonl + git diff + 账本重建交接包。
+
+    为什么需要：执行者可能在崩溃前来不及写交接包（kill -9 就是这种情况）。
+    这时不能让人工去拼，得有一个**不依赖旧会话**的重建路径——
+    它读的是落盘的事实（进度、diff、账本），不是对话记忆。
+    """
+    works, failed = _read_progress_outcomes(progress)
+    changed = _changed_files_with_sha(workspace)
+    fields = _scribe_fields(
+        workspace, ledger_task, works, failed, changed)
     return save_pkg(task_id, fields)
 
 

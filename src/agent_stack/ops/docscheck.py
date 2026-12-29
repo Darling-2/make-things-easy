@@ -436,6 +436,61 @@ def version_drift(stack: Path | None = None) -> list[dict]:
     return out
 
 
+def _parse_skill_frontmatter(text: str):
+    """解析 SKILL.md 顶部 YAML 风格 frontmatter；缺失返回 None。
+
+    返回 (字段 dict, frontmatter 之后的正文)。
+    """
+    m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?", text, re.S)
+    if not m:
+        return None
+    fm: dict[str, str] = {}
+    for line in m.group(1).splitlines():
+        if ":" in line and not line.startswith((" ", "\t", "-")):
+            key, _, value = line.partition(":")
+            fm[key.strip()] = value.strip().strip("\"'")
+    return fm, text[m.end():]
+
+
+def _skill_stub_problems(skill_md: Path,
+                         has_skills_cli: bool) -> list[tuple[str, str]]:
+    """单个 SKILL.md 的全部存根一致性问题，返回 (title, evidence) 列表。"""
+    directory = skill_md.parent
+    rel = f"skills/{directory.name}/SKILL.md"
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:  # noqa: swallow（单个技能文件读不到：报一条不一致，其余照查）
+        return [(f"技能存根不可读：{rel}",
+                 f"{type(exc).__name__}: {exc}")]
+    parsed = _parse_skill_frontmatter(text)
+    if parsed is None:
+        return [(f"技能缺 frontmatter：{rel}",
+                 "frontmatter 缺失，模型技能索引会变哑")]
+    fm, body = parsed
+    problems: list[tuple[str, str]] = []
+    if fm.get("name") != directory.name:
+        problems.append((f"技能 name 与目录不一致：{rel}",
+                         f"frontmatter name={fm.get('name')!r}，"
+                         f"目录名 {directory.name!r}"))
+    if not fm.get("description"):
+        problems.append((f"技能缺 description：{rel}",
+                         "description 为空，触发条件无法被发现"))
+    is_stub = (str(fm.get("stub") or "").strip().lower() in ("1", "true", "yes")
+               or "agent-stack skills get" in body)
+    if not is_stub:
+        return problems
+    guide = directory / "guide.md"
+    if not guide.is_file() or guide.stat().st_size == 0:
+        problems.append((f"技能存根缺权威正文：skills/{directory.name}/guide.md",
+                         f"skills/{directory.name}/SKILL.md 是存根，"
+                         "但同目录没有非空 guide.md"))
+    if not has_skills_cli:
+        problems.append(("技能存根指向的 CLI 入口缺失：bin/agent-stack skills",
+                         "存根要求 `agent-stack skills get <name>`，"
+                         "但 bin/agent-stack 没有 skills 分发"))
+    return problems
+
+
 def skill_stub_mismatches(limit: int = 20, stack: Path | None = None) -> list[dict]:
     """混合技能存根闸（R7）：每个 `skills/<dir>/SKILL.md` 都要能指到可执行入口。
 
@@ -465,41 +520,8 @@ def skill_stub_mismatches(limit: int = 20, stack: Path | None = None) -> list[di
                         "measurable": "修复 skills/ 存根或其 guide.md / CLI 入口后重跑 docscheck"})
 
     for skill_md in sorted(skills.glob("*/SKILL.md")):
-        directory = skill_md.parent
-        try:
-            text = skill_md.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:  # noqa: swallow（单个技能文件读不到：报一条不一致，其余照查）
-            _add(f"技能存根不可读：skills/{directory.name}/SKILL.md",
-                 f"{type(exc).__name__}: {exc}")
-            continue
-        m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?", text, re.S)
-        if not m:
-            _add(f"技能缺 frontmatter：skills/{directory.name}/SKILL.md",
-                 "frontmatter 缺失，模型技能索引会变哑")
-            continue
-        fm: dict[str, str] = {}
-        for line in m.group(1).splitlines():
-            if ":" in line and not line.startswith((" ", "\t", "-")):
-                key, _, value = line.partition(":")
-                fm[key.strip()] = value.strip().strip("\"'")
-        body = text[m.end():]
-        if fm.get("name") != directory.name:
-            _add(f"技能 name 与目录不一致：skills/{directory.name}/SKILL.md",
-                 f"frontmatter name={fm.get('name')!r}，目录名 {directory.name!r}")
-        if not fm.get("description"):
-            _add(f"技能缺 description：skills/{directory.name}/SKILL.md",
-                 "description 为空，触发条件无法被发现")
-        is_stub = (str(fm.get("stub") or "").strip().lower() in ("1", "true", "yes")
-                   or "agent-stack skills get" in body)
-        if not is_stub:
-            continue
-        guide = directory / "guide.md"
-        if not guide.is_file() or guide.stat().st_size == 0:
-            _add(f"技能存根缺权威正文：skills/{directory.name}/guide.md",
-                 f"skills/{directory.name}/SKILL.md 是存根，但同目录没有非空 guide.md")
-        if not has_skills_cli:
-            _add("技能存根指向的 CLI 入口缺失：bin/agent-stack skills",
-                 "存根要求 `agent-stack skills get <name>`，但 bin/agent-stack 没有 skills 分发")
+        for title, evidence in _skill_stub_problems(skill_md, has_skills_cli):
+            _add(title, evidence)
     return out
 
 

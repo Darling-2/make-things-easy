@@ -199,47 +199,68 @@ def _quad_snapshot(store: TopicStore, t) -> tuple:
     return quad_qs, quad_units, quad_disposed
 
 
-def _append_quad_unfinished_signals(t, unfinished_units: list,
-                                    out: list[dict]) -> None:
-    if (t.phase in ("closed", "failed")
+def _closed_unfinished_signal(t, unfinished_units: list) -> dict | None:
+    """已关闭/失败但仍有未收敛 Unit（且非合法跳过/部分交付结局）的信号。"""
+    if not (t.phase in ("closed", "failed")
             and "跳过续做" not in str(t.closed_reason or "")
             and "部分交付" not in str(t.closed_reason or "")
             and unfinished_units):
-        out.append({
-            "signal": "closed_unfinished", "topic": t.name,
-            "ws": [u.unit_id for u in unfinished_units],
-            "detail": (f"Quad phase={t.phase} 但有 "
-                       f"{len(unfinished_units)} 个活跃 Unit 未收敛/未合法处置: "
-                       + ", ".join(f"{u.unit_id}:{u.phase}"
-                                   for u in unfinished_units)),
-            "age_h": round(_age_h(t.updated_at), 1),
-        })
-    if (t.phase not in ("closed", "failed", "paused")
+        return None
+    return {
+        "signal": "closed_unfinished", "topic": t.name,
+        "ws": [u.unit_id for u in unfinished_units],
+        "detail": (f"Quad phase={t.phase} 但有 "
+                   f"{len(unfinished_units)} 个活跃 Unit 未收敛/未合法处置: "
+                   + ", ".join(f"{u.unit_id}:{u.phase}"
+                               for u in unfinished_units)),
+        "age_h": round(_age_h(t.updated_at), 1),
+    }
+
+
+def _stale_running_signal(t, unfinished_units: list) -> dict | None:
+    """运行中但长时间无更新的 Unit 未完成信号。"""
+    if not (t.phase not in ("closed", "failed", "paused")
             and _age_h(t.updated_at) > MIN_AGE_H["stale_running"]
             and unfinished_units):
-        out.append({
-            "signal": "stale_running", "topic": t.name,
-            "ws": [u.unit_id for u in unfinished_units],
-            "detail": (f"Quad {len(unfinished_units)} 个 Unit 未完成但 topic 已 "
-                       f"{_age_h(t.updated_at):.1f}h 无更新: "
-                       + ", ".join(f"{u.unit_id}:{u.phase}"
-                                   for u in unfinished_units[:6])),
-            "age_h": round(_age_h(t.updated_at), 1),
-        })
-    if (t.phase not in ("closed", "failed", "paused")
+        return None
+    return {
+        "signal": "stale_running", "topic": t.name,
+        "ws": [u.unit_id for u in unfinished_units],
+        "detail": (f"Quad {len(unfinished_units)} 个 Unit 未完成但 topic 已 "
+                   f"{_age_h(t.updated_at):.1f}h 无更新: "
+                   + ", ".join(f"{u.unit_id}:{u.phase}"
+                               for u in unfinished_units[:6])),
+        "age_h": round(_age_h(t.updated_at), 1),
+    }
+
+
+def _stalled_burnout_signal(t, unfinished_units: list) -> dict | None:
+    """全部 Unit 卡在 stalled/blocked 且最高轮次 >=3 的烧尽信号。"""
+    if not (t.phase not in ("closed", "failed", "paused")
             and unfinished_units
             and all(u.schedule_state in ("stalled", "blocked")
                     for u in unfinished_units)
             and max((_rounds_of(u) for u in unfinished_units),
                     default=0) >= 3):
-        out.append({
-            "signal": "stalled_burnout", "topic": t.name,
-            "ws": [u.unit_id for u in unfinished_units],
-            "detail": (f"Quad 全部 {len(unfinished_units)} 个活跃 Unit "
-                       f"blocked/stalled，最高 "
-                       f"{max(_rounds_of(u) for u in unfinished_units)} 轮"),
-            "age_h": round(_age_h(t.updated_at), 1),
-        })
+        return None
+    return {
+        "signal": "stalled_burnout", "topic": t.name,
+        "ws": [u.unit_id for u in unfinished_units],
+        "detail": (f"Quad 全部 {len(unfinished_units)} 个活跃 Unit "
+                   f"blocked/stalled，最高 "
+                   f"{max(_rounds_of(u) for u in unfinished_units)} 轮"),
+        "age_h": round(_age_h(t.updated_at), 1),
+    }
+
+
+def _append_quad_unfinished_signals(t, unfinished_units: list,
+                                    out: list[dict]) -> None:
+    for builder in (_closed_unfinished_signal,
+                    _stale_running_signal,
+                    _stalled_burnout_signal):
+        sig = builder(t, unfinished_units)
+        if sig is not None:
+            out.append(sig)
 
 
 def _append_quad_escalations(quad_qs, t, out: list[dict]) -> None:
@@ -436,41 +457,60 @@ def _patrol_gate(row: dict, act: str, t, name: str, why: str,
     return False
 
 
+def _exec_retry(row: dict, store: TopicStore, name: str, why: str) -> None:
+    """retry：调 intake.retry 并把结果写入 row。"""
+    ok, note = intake.retry(store, name, by="manager-patrol",
+                            note=f"巡检：{why}")
+    row["done"], row["note"] = ok, str(note)[:120]
+
+
+def _exec_intervene(row: dict, d: dict, name: str, why: str) -> None:
+    """intervene：通过 console 动作层介入工作流/topic。"""
+    from agent_stack.apps import console as C
+    prompt = str(d.get("prompt") or why
+                 or "巡检发现异常，请检查该工作流")
+    scope = "workstream" if (d.get("ws") or []) else "topic"
+    target = (d.get("ws") or [""])[0]
+    r = C.action({"action": "intervene", "topic": name,
+                  "prompt": prompt, "scope": scope,
+                  "target": target}, who="manager-patrol")
+    row["done"] = bool(r.get("ok"))
+    row["note"] = str(r.get("why") or r.get("error") or "已介入")[:120]
+
+
+def _exec_govern(row: dict, d: dict, store: TopicStore, name: str) -> None:
+    """govern：把 Quad 升级交给树外治理（可带预置 decision）。"""
+    from agent_stack.flow import quad_governance as QG
+    unit_id = str(d.get("unit_id") or (d.get("ws") or [""])[0] or "")
+    escalation_id = str(d.get("escalation_id") or "")
+    decision = d["governance"] if isinstance(d.get("governance"), dict) else None
+    r = QG.handle_escalation(store, name, unit_id, escalation_id,
+                             decision=decision, who="manager-patrol")
+    row["done"] = bool(r.get("ok"))
+    row["note"] = str(r.get("status") or r.get("error") or "")[:120]
+
+
+def _exec_escalate(row: dict, d: dict, store: TopicStore,
+                   name: str, why: str) -> None:
+    """escalate：把待授权的外部动作准备成 outbox 条目，不真正执行。"""
+    from agent_stack.store.outbox import Outbox
+    files = [p for w in store.load_workstreams(name) if w.ok
+             for p in w.write_set if "*" not in p]
+    entry = Outbox(store).prepare(name, why, files)
+    row["done"] = True
+    row["note"] = f"outbox 待审批：{entry['id']}，未执行外部动作"
+
+
 def _patrol_execute(row: dict, act: str, d: dict, store: TopicStore,
                     name: str, why: str) -> None:
     if act == "retry":
-        ok, note = intake.retry(store, name, by="manager-patrol",
-                                note=f"巡检：{why}")
-        row["done"], row["note"] = ok, str(note)[:120]
+        _exec_retry(row, store, name, why)
     elif act == "intervene":
-        from agent_stack.apps import console as C
-        prompt = str(d.get("prompt") or why
-                     or "巡检发现异常，请检查该工作流")
-        scope = "workstream" if (d.get("ws") or []) else "topic"
-        target = (d.get("ws") or [""])[0]
-        r = C.action({"action": "intervene", "topic": name,
-                      "prompt": prompt, "scope": scope,
-                      "target": target}, who="manager-patrol")
-        row["done"] = bool(r.get("ok"))
-        row["note"] = str(r.get("why") or r.get("error") or "已介入")[:120]
+        _exec_intervene(row, d, name, why)
     elif act == "govern":
-        from agent_stack.flow import quad_governance as QG
-        unit_id = str(d.get("unit_id") or (d.get("ws") or [""])[0] or "")
-        escalation_id = str(d.get("escalation_id") or "")
-        decision = None
-        if isinstance(d.get("governance"), dict):
-            decision = d["governance"]
-        r = QG.handle_escalation(store, name, unit_id, escalation_id,
-                                 decision=decision, who="manager-patrol")
-        row["done"] = bool(r.get("ok"))
-        row["note"] = str(r.get("status") or r.get("error") or "")[:120]
+        _exec_govern(row, d, store, name)
     elif act == "escalate":
-        from agent_stack.store.outbox import Outbox
-        files = [p for w in store.load_workstreams(name) if w.ok
-                 for p in w.write_set if "*" not in p]
-        entry = Outbox(store).prepare(name, why, files)
-        row["done"] = True
-        row["note"] = f"outbox 待审批：{entry['id']}，未执行外部动作"
+        _exec_escalate(row, d, store, name, why)
 
 
 def execute(decisions: list[dict], store: TopicStore, *,

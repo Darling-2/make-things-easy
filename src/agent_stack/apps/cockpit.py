@@ -465,6 +465,40 @@ def _amendment_summary(store: TopicStore, name: str) -> dict:
                        "at": last.get("at", "")}}
 
 
+def _merge_structured_decisions(life: Path | None, pending: dict) -> None:
+    """按 sig 从 needs-human 账本合并结构化 decision；失败静默走翻译兜底。"""
+    try:
+        from agent_stack.runtime.paths import life_dir as _life_dir
+        _ledger = (Path(life) if life else _life_dir()) \
+            / "needs-human.jsonl"
+        _by_sig = {}
+        for _ln in _ledger.read_text(
+                encoding="utf-8").splitlines():
+            if _ln.strip():
+                _row = json.loads(_ln)
+                if isinstance(_row, dict) and _row.get("decision"):
+                    _by_sig[str(_row.get("sig") or "")] = \
+                        _row["decision"]
+        for _item in pending.get("items") or []:
+            if str(_item.get("sig") or "") in _by_sig:
+                _item["decision"] = _by_sig[str(_item["sig"])]
+    except Exception:  # noqa: swallow（结构化合并失败时走自由文本翻译兜底）
+        pass
+
+
+def _group_pending_items(store: TopicStore, items: list):
+    """有现存 topic 的按 topic 归并，其余进 orphan。"""
+    by_topic: dict[str, list[dict]] = {}
+    orphans: list[dict] = []
+    for item in items:
+        topic_name = str(item.get("topic") or "")
+        if topic_name and store.exists(topic_name):
+            by_topic.setdefault(topic_name, []).append(item)
+        else:
+            orphans.append(item)
+    return by_topic, orphans
+
+
 def _load_pending_decisions(store: TopicStore, life: Path | None):
     """加载待人工条目并按 topic 归并；返回 (by_topic, orphans, quarantined)。
 
@@ -477,29 +511,9 @@ def _load_pending_decisions(store: TopicStore, life: Path | None):
         from agent_stack.flow import human_actions as HA
         pending = HA.list_pending(life=life, store=store)
         # list_pending 不透传 decision 字段；按 sig 从账本合并结构化决策
-        try:
-            from agent_stack.runtime.paths import life_dir as _life_dir
-            _ledger = (Path(life) if life else _life_dir()) \
-                / "needs-human.jsonl"
-            _by_sig = {}
-            for _ln in _ledger.read_text(
-                    encoding="utf-8").splitlines():
-                if _ln.strip():
-                    _row = json.loads(_ln)
-                    if isinstance(_row, dict) and _row.get("decision"):
-                        _by_sig[str(_row.get("sig") or "")] = \
-                            _row["decision"]
-            for _item in pending.get("items") or []:
-                if str(_item.get("sig") or "") in _by_sig:
-                    _item["decision"] = _by_sig[str(_item["sig"])]
-        except Exception:  # noqa: swallow（结构化合并失败时走自由文本翻译兜底）
-            pass
-        for item in pending.get("items") or []:
-            topic_name = str(item.get("topic") or "")
-            if topic_name and store.exists(topic_name):
-                decisions_by_topic.setdefault(topic_name, []).append(item)
-            else:
-                orphan_decisions.append(item)
+        _merge_structured_decisions(life, pending)
+        decisions_by_topic, orphan_decisions = _group_pending_items(
+            store, pending.get("items") or [])
         quarantined = {q["topic"]: q for q in
                        (HA.list_quarantined(store=store).get("items")
                         or [])}

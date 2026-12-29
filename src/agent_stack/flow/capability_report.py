@@ -189,20 +189,14 @@ def _fmt(value) -> str:
     return "—" if value is None else str(value)
 
 
-def render_report(report: dict) -> str:
-    """markdown 渲染：无数据写 —/无记录，不写 0 冒充。"""
-    lines = ["# 能力账本报告", "",
-             f"topic 数 {len(report.get('topics') or [])}，"
-             f"attempt 行 {report.get('attempt_rows', 0)}"
-             "（只读聚合，口径复用 calibration/attempt_ledger）",
-             ""]
-    rec = report.get("reconciliation") or {}
-    lines += ["## 拆分预测 vs 实际（对账）", "",
-              f"对账样本 total={rec.get('total', 0)}"
-              f"（门槛 {rec.get('min_n')}）；{rec.get('note', '')}",
-              "", "| shape | n | 成功率 | estimate_ratio "
-              "| score↔成功 | net↔成功 | 每成功 tokens |",
-              "|---|---|---|---|---|---|---|"]
+def _reconciliation_section(rec: dict) -> list[str]:
+    """拆分预测 vs 实际对账表；无 shape 时给空记录行。"""
+    lines = ["## 拆分预测 vs 实际（对账）", "",
+             f"对账样本 total={rec.get('total', 0)}"
+             f"（门槛 {rec.get('min_n')}）；{rec.get('note', '')}",
+             "", "| shape | n | 成功率 | estimate_ratio "
+             "| score↔成功 | net↔成功 | 每成功 tokens |",
+             "|---|---|---|---|---|---|---|"]
     if rec.get("shapes"):
         for shape, st in rec["shapes"].items():
             lines.append(
@@ -213,10 +207,14 @@ def render_report(report: dict) -> str:
                 f"| {_fmt(st['tokens_per_success'])} |")
     else:
         lines.append("| —（无对账记录） | 0 | — | — | — | — | — |")
-    dec = report.get("decomposition") or {}
-    lines += ["", "## 证据覆盖分布（预测覆盖分桶）", "",
-              "| 桶 | n | 成功率 | 平均返工 | 每成功 tokens |",
-              "|---|---|---|---|---|"]
+    return lines
+
+
+def _evidence_section(dec: dict) -> list[str]:
+    """证据覆盖分桶表与 coverage↔成功相关系数。"""
+    lines = ["", "## 证据覆盖分布（预测覆盖分桶）", "",
+            "| 桶 | n | 成功率 | 平均返工 | 每成功 tokens |",
+            "|---|---|---|---|---|"]
     for name, st in (dec.get("by_evidence_coverage") or {}).items():
         lines.append(
             f"| {name} | {st['n']} | {_fmt(st['success_rate'])} "
@@ -225,8 +223,13 @@ def render_report(report: dict) -> str:
     corr = (dec.get("correlations") or {}).get("coverage_success")
     lines += ["", f"coverage↔成功相关：{_fmt(corr)}"
               "（样本不足为 —，不编造）", ""]
-    lines += ["## 验证 tier 返工率", "",
-              "| tier | n | 返工率 | 成功率 |", "|---|---|---|---|"]
+    return lines
+
+
+def _verify_tier_section(report: dict) -> list[str]:
+    """验证 tier 返工率表；无 attempt 时给空记录行。"""
+    lines = ["## 验证 tier 返工率", "",
+             "| tier | n | 返工率 | 成功率 |", "|---|---|---|---|"]
     if report.get("verify_tier"):
         for tier, st in sorted(report["verify_tier"].items()):
             lines.append(
@@ -234,15 +237,19 @@ def render_report(report: dict) -> str:
                 f"| {_fmt(st['success_rate'])} |")
     else:
         lines.append("| —（无 attempt 记录） | 0 | — | — |")
-    recov = report.get("recovery") or {}
-    lines += ["", "## 恢复建议采纳率", "",
-              f"失败行 {recov.get('total_failed', 0)}：采纳 "
-              f"{recov.get('adopted', 0)} / 推翻 "
-              f"{recov.get('overridden', 0)} / 待决 "
-              f"{recov.get('pending', 0)} / 无建议 "
-              f"{recov.get('no_recommendation', 0)}；采纳率 "
-              f"{_fmt(recov.get('adoption_rate'))}"
-              "（待决不计入分母）", ""]
+    return lines
+
+
+def _recovery_section(recov: dict) -> list[str]:
+    """恢复建议采纳率汇总；有 by_path 时追加路径明细表。"""
+    lines = ["", "## 恢复建议采纳率", "",
+             f"失败行 {recov.get('total_failed', 0)}：采纳 "
+             f"{recov.get('adopted', 0)} / 推翻 "
+             f"{recov.get('overridden', 0)} / 待决 "
+             f"{recov.get('pending', 0)} / 无建议 "
+             f"{recov.get('no_recommendation', 0)}；采纳率 "
+             f"{_fmt(recov.get('adoption_rate'))}"
+             "（待决不计入分母）", ""]
     if recov.get("by_path"):
         lines += ["| 建议路径 | n | 采纳 | 推翻 | 待决 |",
                   "|---|---|---|---|---|"]
@@ -251,8 +258,12 @@ def render_report(report: dict) -> str:
                 f"| {path} | {st['n']} | {st['adopted']} "
                 f"| {st['overridden']} | {st['pending']} |")
         lines.append("")
-    history = report.get("convergence_history") or []
-    lines += ["## 收敛状态历史", ""]
+    return lines
+
+
+def _history_section(history: list) -> list[str]:
+    """收敛状态变化历史；无记录时给占位说明。"""
+    lines = ["## 收敛状态历史", ""]
     if history:
         for e in history:
             lines.append(f"- {_fmt(e.get('ts'))}: "
@@ -260,14 +271,34 @@ def render_report(report: dict) -> str:
                          f"（ratio={_fmt(e.get('ratio'))}）")
     else:
         lines.append("- 无收敛状态变化记录")
-    trend = report.get("cost_trend") or {}
-    lines += ["", "## 每成功成本趋势", "",
-              f"对账行 {trend.get('n', 0)}，滑动窗口 "
-              f"{trend.get('window')}：首个可算 "
-              f"{_fmt(trend.get('first'))} → 最新 "
-              f"{_fmt(trend.get('latest'))} tokens/success"
-              "（窗口无成功/用量未知为 —）", ""]
+    return lines
+
+
+def _cost_trend_section(trend: dict) -> list[str]:
+    """每成功成本滑动窗口趋势与可选序列点。"""
+    lines = ["", "## 每成功成本趋势", "",
+             f"对账行 {trend.get('n', 0)}，滑动窗口 "
+             f"{trend.get('window')}：首个可算 "
+             f"{_fmt(trend.get('first'))} → 最新 "
+             f"{_fmt(trend.get('latest'))} tokens/success"
+             "（窗口无成功/用量未知为 —）", ""]
     points = trend.get("points") or []
     if points:
         lines.append("序列：" + ", ".join(_fmt(p) for p in points))
+    return lines
+
+
+def render_report(report: dict) -> str:
+    """markdown 渲染：无数据写 —/无记录，不写 0 冒充。"""
+    lines = ["# 能力账本报告", "",
+             f"topic 数 {len(report.get('topics') or [])}，"
+             f"attempt 行 {report.get('attempt_rows', 0)}"
+             "（只读聚合，口径复用 calibration/attempt_ledger）",
+             ""]
+    lines += _reconciliation_section(report.get("reconciliation") or {})
+    lines += _evidence_section(report.get("decomposition") or {})
+    lines += _verify_tier_section(report)
+    lines += _recovery_section(report.get("recovery") or {})
+    lines += _history_section(report.get("convergence_history") or [])
+    lines += _cost_trend_section(report.get("cost_trend") or {})
     return "\n".join(lines) + "\n"

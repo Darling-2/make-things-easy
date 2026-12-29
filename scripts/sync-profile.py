@@ -176,25 +176,21 @@ def same_semantics(main_text: str, current: str, is_main: bool) -> bool:
     return cur == want
 
 
-def validate(path: Path) -> list[str]:
-    """读**最终文件**，返回问题列表（空 = 通过）。"""
-    import yaml
-
-    errs: list[str] = []
-    try:
-        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except Exception as exc:  # noqa: BLE001
-        return [f"YAML 解析失败：{exc}"]
-
+def _validate_liveness(cfg: dict, errs: list[str]) -> None:
+    """turn_liveness 的超时/轮询间隔必须为正数。"""
     tl = ((cfg.get("agent") or {}).get("turn_liveness") or {})
     if int(tl.get("timeout_s") or 0) <= 0:
         errs.append("agent.turn_liveness.timeout_s 未设置")
     if int(tl.get("poll_s") or 0) <= 0:
         errs.append("agent.turn_liveness.poll_s 未设置")
 
+
+def _validate_provider_timeouts(cfg: dict, errs: list[str]) -> dict:
+    """每个 provider 的超时键必须为正数；返回 providers 段（可能为空）。"""
     provs = cfg.get("providers") or {}
     if not provs:
         errs.append("providers 段为空")
+        return provs
     for name, p in provs.items():
         if not isinstance(p, dict):
             continue
@@ -205,19 +201,39 @@ def validate(path: Path) -> list[str]:
                 val = 0.0
             if val <= 0:
                 errs.append(f"providers.{name}.{key} 未设置")
+    return provs
 
-    # 主模型出口必须指向 providers 段里真实存在的 provider。
-    # 这一条防的是最隐蔽的绕过：所有执行路径都带 `-m --provider`，
-    # 但"不带 -m 的调用"（交互式、Hermes 后台任务、漏传参的脚本）走
-    # model.provider。它曾经是 nous（直连），而 doctor 当时只查 providers
-    # 段，永远发现不了。provider 不在表里同样危险：可能落到 Hermes 内置的
-    # 直连供应商上。
+
+def _validate_model_provider(cfg: dict, provs: dict, errs: list[str]) -> None:
+    """主模型出口必须指向 providers 段里真实存在的 provider。
+
+    这一条防的是最隐蔽的绕过：所有执行路径都带 `-m --provider`，
+    但"不带 -m 的调用"（交互式、Hermes 后台任务、漏传参的脚本）走
+    model.provider。它曾经是 nous（直连），而 doctor 当时只查 providers
+    段，永远发现不了。provider 不在表里同样危险：可能落到 Hermes 内置的
+    直连供应商上。
+    """
     mdl = cfg.get("model") or {}
     pname = str(mdl.get("provider") or "")
     if not pname:
         errs.append("model.provider 未设置（会落到 Hermes 默认供应商）")
     elif pname not in provs:
         errs.append(f"model.provider={pname} 不在 providers 段")
+
+
+def validate(path: Path) -> list[str]:
+    """读**最终文件**，返回问题列表（空 = 通过）。"""
+    import yaml
+
+    errs: list[str] = []
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001
+        return [f"YAML 解析失败：{exc}"]
+
+    _validate_liveness(cfg, errs)
+    provs = _validate_provider_timeouts(cfg, errs)
+    _validate_model_provider(cfg, provs, errs)
     return errs
 
 

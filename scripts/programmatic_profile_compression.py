@@ -73,29 +73,47 @@ def concrete_fallbacks() -> list[str]:
         return []
 
 
-def fix_fallbacks(c: dict) -> tuple[bool, str]:
-    """把 auto:* 从回退链里换掉。返回 (是否改动, 说明)。"""
-    fbs = c.get("fallback_providers") or []
-    if not isinstance(fbs, list) or not fbs:
-        return False, "无回退链"
-    bad = [f for f in fbs if str((f or {}).get("model", "")).startswith("auto:")]
-    if not bad:
-        return False, "回退链无 auto:*"
+def _is_auto_model(f: dict) -> bool:
+    """回退条目是否是 auto:* 档位别名。"""
+    return str((f or {}).get("model", "")).startswith("auto:")
 
-    keep = [f for f in fbs if not str((f or {}).get("model", "")).startswith("auto:")]
-    concrete = concrete_fallbacks()
+
+def _llmhub_credentials(bad: list[dict]) -> tuple[str, str]:
+    """从被替换的 llmhub 条目里继承 base_url/api_key（取最后一个非空值）。"""
     base_url = ""
     api_key = ""
     for f in bad:
         if f.get("provider") == "llmhub":
             base_url = f.get("base_url") or base_url
             api_key = f.get("api_key") or api_key
-    added = []
+    return base_url, api_key
+
+
+def _added_concrete(keep: list[dict], concrete: list[str],
+                     base_url: str, api_key: str) -> list[dict]:
+    """把尚未在保留链里的具体模型构造成 llmhub 回退条目。"""
+    added: list[dict] = []
     for m in concrete:
         if any(str((k or {}).get("model")) == m for k in keep):
             continue
         added.append({"provider": "llmhub", "model": m,
                       "base_url": base_url, "api_key": api_key})
+    return added
+
+
+def fix_fallbacks(c: dict) -> tuple[bool, str]:
+    """把 auto:* 从回退链里换掉。返回 (是否改动, 说明)。"""
+    fbs = c.get("fallback_providers") or []
+    if not isinstance(fbs, list) or not fbs:
+        return False, "无回退链"
+    bad = [f for f in fbs if _is_auto_model(f)]
+    if not bad:
+        return False, "回退链无 auto:*"
+
+    keep = [f for f in fbs if not _is_auto_model(f)]
+    concrete = concrete_fallbacks()
+    base_url, api_key = _llmhub_credentials(bad)
+    added = _added_concrete(keep, concrete, base_url, api_key)
     if not added and not keep:
         return False, "没有可替换的具体模型（保留原样）"
     # 具体模型排前面，g4f 之类的兜底留在最后

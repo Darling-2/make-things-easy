@@ -420,6 +420,69 @@ def write_trajectory(home: Path, run_id: str, history: list[dict]) -> Path:
     return p
 
 
+def _react_step(task: dict, wd: Path, history: list[dict], round_no: int,
+                max_rounds: int, cap: int | None, t0: float, home: Path,
+                log) -> str | None:
+    """跑一个 ReAct 轮次并追加 trajectory 条目。
+
+    返回终止原因（``llm_error`` / ``final`` / ``budget``）；None 表示继续。
+    """
+    prompt = build_prompt(task, wd, history, round_no, max_rounds)
+    text = _llm(prompt)
+    entry = {"round": round_no, "thought": "", "action": "",
+             "observation": "", "refused": "", "error": ""}
+    if text.startswith(_err_prefix()):
+        entry["observation"] = text[:OBS_TAIL]
+        entry["error"] = "llm"
+        history.append(entry)
+        log(f"  ! LLM 供给错误（第 {round_no} 轮）：{text[:120]}")
+        return "llm_error"
+    kind, payload, thought = parse_reply(text)
+    entry["thought"] = thought
+    if kind == "final":
+        entry["observation"] = "（agent 宣布完成，进入验收）"
+        history.append(entry)
+        return "final"
+    if kind == "none":
+        entry["observation"] = payload
+        history.append(entry)
+    else:
+        entry["action"] = payload
+        entry["observation"], meta = run_command(payload, wd)
+        entry["refused"] = str(meta.get("refused") or "")
+        history.append(entry)
+    if cap is not None:
+        u = usage_since(home, t0)
+        if u["in_tok"] + u["out_tok"] >= cap:
+            log(f"  ⛔ 预算帽触发（in+out={u['in_tok'] + u['out_tok']}"
+                f" ≥ {cap}）")
+            return "budget"
+    return None
+
+
+def _react_verify(task: dict, wd: Path, stop: str, log
+                  ) -> tuple[bool, list[dict]]:
+    """终态为 final/轮数尽时跑验收；预算帽不验收，其余失败态也不跑。"""
+    if stop in ("final", "rounds_exhausted"):
+        return run_verify(task, wd)
+    if stop == "budget":
+        log("  （预算帽已到：不再执行验收）")
+    return False, []
+
+
+def _react_outcome(stop: str, verify_ok: bool) -> str:
+    """停止原因 + 验收结果 → 收割行 outcome 枚举（顺序与原内联判定一致）。"""
+    if stop == "budget":
+        return "budget_censored"
+    if stop == "llm_error":
+        return "llm_error"
+    if verify_ok:
+        return "verify_passed"
+    if stop == "rounds_exhausted":
+        return "rounds_exhausted"
+    return "verify_failed"
+
+
 def run_react(task: dict, *, k: int = 1, budget_tokens: int | None = None,
               max_rounds: int = DEFAULT_MAX_ROUNDS, executor: str = "fake",
               repo_root: Path | None = None,
@@ -448,60 +511,18 @@ def run_react(task: dict, *, k: int = 1, budget_tokens: int | None = None,
         stop = ""
         censored = False
         for round_no in range(1, max(1, int(max_rounds)) + 1):
-            prompt = build_prompt(task, wd, history, round_no,
-                                  int(max_rounds))
-            text = _llm(prompt)
-            entry = {"round": round_no, "thought": "", "action": "",
-                     "observation": "", "refused": "", "error": ""}
-            if text.startswith(_err_prefix()):
-                entry["observation"] = text[:OBS_TAIL]
-                entry["error"] = "llm"
-                history.append(entry)
-                stop = "llm_error"
-                log(f"  ! LLM 供给错误（第 {round_no} 轮）：{text[:120]}")
-                break
-            kind, payload, thought = parse_reply(text)
-            entry["thought"] = thought
-            if kind == "final":
-                entry["observation"] = "（agent 宣布完成，进入验收）"
-                history.append(entry)
-                stop = "final"
-                break
-            if kind == "none":
-                entry["observation"] = payload
-                history.append(entry)
-            else:
-                entry["action"] = payload
-                entry["observation"], meta = run_command(payload, wd)
-                entry["refused"] = str(meta.get("refused") or "")
-                history.append(entry)
-            if cap is not None:
-                u = usage_since(home, t0)
-                if u["in_tok"] + u["out_tok"] >= cap:
+            stop = _react_step(
+                task, wd, history, round_no, int(max_rounds), cap, t0, home,
+                log)
+            if stop is not None:
+                if stop == "budget":
                     censored = True
-                    stop = "budget"
-                    log(f"  ⛔ 预算帽触发（in+out={u['in_tok'] + u['out_tok']}"
-                        f" ≥ {cap}）")
-                    break
+                break
         else:
             stop = "rounds_exhausted"
         traj = write_trajectory(home, f"{task_id}-{ARM}-{int(k):02d}", history)
-        verify_ok = False
-        verify_detail: list[dict] = []
-        if stop in ("final", "rounds_exhausted"):
-            verify_ok, verify_detail = run_verify(task, wd)
-        elif stop == "budget":
-            log("  （预算帽已到：不再执行验收）")
-        if stop == "budget":
-            outcome = "budget_censored"
-        elif stop == "llm_error":
-            outcome = "llm_error"
-        elif verify_ok:
-            outcome = "verify_passed"
-        elif stop == "rounds_exhausted":
-            outcome = "rounds_exhausted"
-        else:
-            outcome = "verify_failed"
+        verify_ok, verify_detail = _react_verify(task, wd, stop, log)
+        outcome = _react_outcome(stop, verify_ok)
         u = usage_since(home, t0)
         row = {
             # run_id 时间戳带微秒：eval_paper 每 run 一个子进程天然错开，

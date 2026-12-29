@@ -180,6 +180,34 @@ def agent_inbox(args: dict[str, Any], **_: Any) -> str:
     return _run([str(SCRIPTS / "tell.py"), "inbox", agent])
 
 
+def _busy_agents_line(busy: list[dict]) -> str:
+    """顶部「正在工作 N 个」摘要；没有忙的 agent 时不带名单。"""
+    if not busy:
+        return "正在工作 0 个 agent"
+    names = "、".join(
+        f"{a['name']}（{(a.get('current') or '')[:40]}）" for a in busy)
+    return f"正在工作 {len(busy)} 个 agent：{names}"
+
+
+def _agent_state_line(a: dict) -> str:
+    """单个 agent 的状态行：执行中优先，其次待处理，否则空闲。"""
+    if a.get("running"):
+        st = "执行中"
+    elif a.get("pending"):
+        st = f"待处理 {a['pending']}"
+    else:
+        st = "空闲"
+    return f"  {a['name']}: {st}"
+
+
+def _gateways_line(gws: list[dict]) -> str | None:
+    """网关在线状态汇总；无网关时返回 None（不输出该行）。"""
+    if not gws:
+        return None
+    return "网关 " + " · ".join(
+        f"{g['name']}{'✓' if g.get('up') else '✗'}" for g in gws)
+
+
 def agent_status(args: dict[str, Any], **_: Any) -> str:
     """复用看板快照，返回结构化摘要（比 status 命令更适合模型读）。"""
     try:
@@ -191,24 +219,16 @@ def agent_status(args: dict[str, Any], **_: Any) -> str:
     except Exception as exc:  # noqa: BLE001
         return f"取不到状态: {type(exc).__name__}: {exc}"
 
-    lines = []
-    busy = [a for a in d.get("agents", []) if a.get("running")]
-    lines.append(f"正在工作 {len(busy)} 个 agent" + (
-        "：" + "、".join(f"{a['name']}（{(a.get('current') or '')[:40]}）" for a in busy)
-        if busy else ""
-    ))
-    for a in d.get("agents", []):
-        st = "执行中" if a.get("running") else (
-            f"待处理 {a['pending']}" if a.get("pending") else "空闲"
-        )
-        lines.append(f"  {a['name']}: {st}")
+    agents = d.get("agents", [])
+    busy = [a for a in agents if a.get("running")]
+    lines = [_busy_agents_line(busy)]
+    lines.extend(_agent_state_line(a) for a in agents)
+
     c = (d.get("tasks") or {}).get("counts") or {}
     lines.append(f"任务 完成 {c.get('completed', 0)} · 排队 {c.get('queued', 0)} · 失败 {c.get('failed', 0)}")
-    gws = d.get("gateways") or []
-    if gws:
-        lines.append("网关 " + " · ".join(
-            f"{g['name']}{'✓' if g.get('up') else '✗'}" for g in gws
-        ))
+    gw_line = _gateways_line(d.get("gateways") or [])
+    if gw_line is not None:
+        lines.append(gw_line)
     r2 = d.get("resources") or {}
     lines.append(f"内存 {r2.get('mem_avail_mb')}/{r2.get('mem_total_mb')}MB · {r2.get('temp_c')}°C")
     s = d.get("rsi") or {}

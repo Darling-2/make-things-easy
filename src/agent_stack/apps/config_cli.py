@@ -429,14 +429,9 @@ def _validate_driver_headers(where: str, opts: dict,
             problems.append(why)
 
 
-def _validate_driver_options(name: str, raw, drivers: dict,
-                             problems: list[str]) -> None:
-    where = f"config/agents.json: drivers.{name}"
-    opts = {"type": raw} if isinstance(raw, str) else raw
-    if not isinstance(opts, dict):
-        problems.append(f"{where} 必须是对象或类型字符串")
-        return
-    typ = str(opts.get("type") or name).strip().lower()
+def _driver_type_endpoint_shell(where: str, typ: str, opts: dict,
+                                drivers: dict, problems: list[str]) -> None:
+    """校验驱动类型、HTTP endpoint 与 shell 引用的已声明驱动。"""
     if typ not in ("cli", "hermes", "command", "http", "mailbox",
                    "api", "shell"):
         problems.append(f"{where}.type 未知：{typ!r}")
@@ -450,6 +445,11 @@ def _validate_driver_options(name: str, raw, drivers: dict,
             if ref and ref not in drivers:
                 problems.append(
                     f"{where}.{ref_key} 指向未声明驱动 {ref!r}")
+
+
+def _driver_credentials(where: str, opts: dict,
+                       problems: list[str]) -> None:
+    """校验 api_key_env 形态与各明文字段是否为可疑密钥字面量。"""
     key_env = opts.get("api_key_env")
     if key_env and not (isinstance(key_env, str)
                         and _ENV_NAME.match(key_env)):
@@ -459,10 +459,28 @@ def _validate_driver_options(name: str, raw, drivers: dict,
         why = _secret_literal_problem(where, field, opts.get(field))
         if why:
             problems.append(why)
-    _validate_driver_headers(where, opts, problems)
+
+
+def _driver_numeric_options(where: str, opts: dict,
+                            problems: list[str]) -> None:
+    """timeout_s/poll_s 若出现必须为正数。"""
     for key in ("timeout_s", "poll_s"):
         if key in opts and (not _is_num(opts[key]) or opts[key] <= 0):
             problems.append(f"{where}.{key} 必须是正数")
+
+
+def _validate_driver_options(name: str, raw, drivers: dict,
+                             problems: list[str]) -> None:
+    where = f"config/agents.json: drivers.{name}"
+    opts = {"type": raw} if isinstance(raw, str) else raw
+    if not isinstance(opts, dict):
+        problems.append(f"{where} 必须是对象或类型字符串")
+        return
+    typ = str(opts.get("type") or name).strip().lower()
+    _driver_type_endpoint_shell(where, typ, opts, drivers, problems)
+    _driver_credentials(where, opts, problems)
+    _validate_driver_headers(where, opts, problems)
+    _driver_numeric_options(where, opts, problems)
 
 
 def _validate_mcp_servers(agents: dict, problems: list[str]) -> None:
@@ -786,6 +804,66 @@ def _flatten(obj: dict, prefix: str = ""):
             yield dotted, value
 
 
+def _load_show_agents(cfg_dir: Path) -> tuple[object, list[str]]:
+    """读取 agents.json；缺失/不可解析时返回空配置与回落说明行。"""
+    agents_path = cfg_dir / "agents.json"
+    if not agents_path.is_file():
+        return {}, ["  agents.json: 缺失（默认 CLI 驱动；"
+                    "复制 config/agents.example.json 可改）"]
+    try:
+        agents = json.loads(agents_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, [f"  agents.json: 不可解析（{exc}）——驱动回落 CLI"]
+    return agents, []
+
+
+def _agents_summary_lines(agents: dict) -> list[str]:
+    """agents.json 有效非空时的 schema/default/driver/mcp 摘要行。"""
+    lines: list[str] = []
+    drivers = agents.get("drivers") or {}
+    from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
+    version = agents.get("schema_version")
+    lines.append(
+        "  schema_version: "
+        + (f"{version}（本版支持 {AGENTS_SCHEMA_VERSION}）"
+           if version is not None else
+           f"缺失（旧格式，按 {AGENTS_SCHEMA_VERSION} 兼容；"
+           "bootstrap --upgrade 可迁移）"))
+    lines.append(f"  default 驱动: {agents.get('default') or '(未设)'}")
+    for name in sorted(drivers):
+        drv = drivers[name] if isinstance(drivers[name], dict) else {}
+        # model/mcp 在驱动条目顶层（整个条目即 opts），不在嵌套 opts 里
+        lines.append(
+            f"    driver {name}: type={drv.get('type')}"
+            + (f" model={drv.get('model')}" if drv.get("model")
+               else "")
+            + (" mcp=on" if drv.get("mcp") else ""))
+    mcp = agents.get("mcp_servers") or {}
+    for name in sorted(mcp):
+        decl = mcp[name] if isinstance(mcp[name], dict) else {}
+        target = (f"url={decl.get('url')}" if decl.get("url")
+                  else f"command={decl.get('command')}")
+        lines.append(
+            f"    mcp {name}: "
+            f"{'enabled' if decl.get('enabled') else 'disabled'}"
+            f" {target}")
+    return lines
+
+
+def _limits_summary_lines() -> list[str]:
+    """limits 旋钮摘要；观测面取数失败时返回不可用说明（不崩 show）。"""
+    try:
+        from agent_stack import limits as LIM
+        values = LIM.all_values()
+        return [
+            f"  autonomy   : enabled={values.get('autonomy.enabled')} "
+            f"(install 默认不开启服务，--with-autonomy opt-in)",
+            f"  limits 模式: {values.get('mode') or '(默认)'}",
+        ]
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（show 是观测面，limits 不可用标注不崩）
+        return [f"  limits     : 不可用（{exc}）"]
+
+
 def show(root: Path | None = None) -> str:
     root = root or stack_root()
     lines = ["agent-stack 生效配置（密钥只报有无）",
@@ -795,54 +873,11 @@ def show(root: Path | None = None) -> str:
              f"  home       : {home()}",
              f"  life_dir   : {life_dir()}"]
     cfg_dir = _config_dir(root)
-    agents_path = cfg_dir / "agents.json"
-    if agents_path.is_file():
-        try:
-            agents = json.loads(agents_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            lines.append(f"  agents.json: 不可解析（{exc}）——驱动回落 CLI")
-            agents = {}
-    else:
-        lines.append("  agents.json: 缺失（默认 CLI 驱动；"
-                     "复制 config/agents.example.json 可改）")
-        agents = {}
+    agents, agent_notice = _load_show_agents(cfg_dir)
+    lines.extend(agent_notice)
     if isinstance(agents, dict) and agents:
-        drivers = agents.get("drivers") or {}
-        from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
-        version = agents.get("schema_version")
-        lines.append(
-            "  schema_version: "
-            + (f"{version}（本版支持 {AGENTS_SCHEMA_VERSION}）"
-               if version is not None else
-               f"缺失（旧格式，按 {AGENTS_SCHEMA_VERSION} 兼容；"
-               "bootstrap --upgrade 可迁移）"))
-        lines.append(f"  default 驱动: {agents.get('default') or '(未设)'}")
-        for name in sorted(drivers):
-            drv = drivers[name] if isinstance(drivers[name], dict) else {}
-            # model/mcp 在驱动条目顶层（整个条目即 opts），不在嵌套 opts 里
-            lines.append(
-                f"    driver {name}: type={drv.get('type')}"
-                + (f" model={drv.get('model')}" if drv.get("model")
-                   else "")
-                + (" mcp=on" if drv.get("mcp") else ""))
-        mcp = agents.get("mcp_servers") or {}
-        for name in sorted(mcp):
-            decl = mcp[name] if isinstance(mcp[name], dict) else {}
-            target = (f"url={decl.get('url')}" if decl.get("url")
-                      else f"command={decl.get('command')}")
-            lines.append(
-                f"    mcp {name}: "
-                f"{'enabled' if decl.get('enabled') else 'disabled'}"
-                f" {target}")
-    try:
-        from agent_stack import limits as LIM
-        values = LIM.all_values()
-        lines.append(
-            f"  autonomy   : enabled={values.get('autonomy.enabled')} "
-            f"(install 默认不开启服务，--with-autonomy opt-in)")
-        lines.append(f"  limits 模式: {values.get('mode') or '(默认)'}")
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（show 是观测面，limits 不可用标注不崩）
-        lines.append(f"  limits     : 不可用（{exc}）")
+        lines.extend(_agents_summary_lines(agents))
+    lines.extend(_limits_summary_lines())
     private = cfg_dir / "private"
     secrets = private / "secrets.env"
     lines.append(f"  secrets.env: {'存在' if secrets.is_file() else '缺失'}"

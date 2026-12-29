@@ -93,12 +93,9 @@ MAX_LINE = 108
 _FAILURES: list[str] = []
 
 
-def _grep_files(kws: list[str], dirs: list[Path], timeout: float,
-                includes: list[str] | None = None) -> list[Path]:
-    """哪些文件里出现过任意关键词（-l 只列文件名，最快）。"""
-    existing = [str(d) for d in dirs if d.is_dir()]
-    if not existing:
-        return []
+def _grep_command(kws: list[str], existing: list[str],
+                  includes: list[str] | None) -> list[str]:
+    """组装 grep -rilE 命令（排除目录/后缀/include/关键词）。"""
     # -E 是必须的：默认 BRE 下 "|" 是字面量，多关键词会变成
     # 在找字符串 "pdf|merge"，永远搜不到东西（单关键词才碰巧能用）。
     cmd = ["grep", "-rilE", "--binary-files=without-match"]
@@ -109,33 +106,50 @@ def _grep_files(kws: list[str], dirs: list[Path], timeout: float,
     cmd.append("-e")
     cmd.append("|".join(re.escape(k) for k in kws))
     cmd.extend(["--"] + existing)
-    where = "、".join(Path(d).name for d in existing[:2])
-    try:
-        r = PEXEC.run(cmd, timeout=timeout)
-        if r.timed_out or r.rc == 124:
-            # 超时不再抛异常（ExecPort 的契约），必须显式判断，
-            # 否则"搜超时"会被当成"没搜到"，静默返回空。
-            _FAILURES.append(
-                f"{where} 搜索超时（{timeout}s）——结果不完整，别当成「没有」")
-            return []
-    except OSError as exc:
-        _FAILURES.append(f"{where} 搜索失败：{exc}")
-        return []
-    except OSError as exc:
-        _FAILURES.append(f"{where} 无法执行 grep：{exc}")
-        return []
-    # grep: 0=有命中, 1=无命中, 2=出错（但**可能仍然有命中**）。
-    #
-    # rc=2 最常见的原因是某个子目录权限不足（实测：free-llm-stack 里
-    # magpie-data/caller-keys.json 是 0600，grep 报 Permission denied 就退 2）。
-    # 这时 stdout 里其实已经有结果了——原来一律 return []，等于把搜到的
-    # 东西全扔掉，然后告诉 agent"本机没有现成的"。
+    return cmd
+
+
+def _grep_parse_output(where: str, r) -> list[Path]:
+    """解释 grep 退出码并返回命中文件；rc 非 0/1/2 记失败并返回空。
+
+    rc=2 常见于子目录权限不足，但 stdout 可能已有结果，不能像硬失败一样
+    全丢弃——只记一条"结果可能不全"的警告。
+    """
     if r.returncode == 2:
-        _FAILURES.append(f"{where} 部分文件无权限读取，结果可能不全：{(r.stderr or '').strip().splitlines()[0][:90] if r.stderr else 'rc=2'}")
+        err_first = ""
+        if r.stderr:
+            err_first = (r.stderr.strip().splitlines() or [""])[0][:90]
+        _FAILURES.append(
+            f"{where} 部分文件无权限读取，结果可能不全：{err_first or 'rc=2'}")
     elif r.returncode not in (0, 1):
-        _FAILURES.append(f"{where} grep 返回 {r.returncode}：{(r.stderr or '').strip()[:80]}")
+        _FAILURES.append(
+            f"{where} grep 返回 {r.returncode}："
+            f"{(r.stderr or '').strip()[:80]}")
         return []
     return [Path(p) for p in (r.stdout or "").splitlines() if p.strip()]
+
+
+def _grep_files(kws: list[str], dirs: list[Path], timeout: float,
+                includes: list[str] | None = None) -> list[Path]:
+    """哪些文件里出现过任意关键词（-l 只列文件名，最快）。"""
+    existing = [str(d) for d in dirs if d.is_dir()]
+    if not existing:
+        return []
+    where = "、".join(Path(d).name for d in existing[:2])
+    cmd = _grep_command(kws, existing, includes)
+    try:
+        r = PEXEC.run(cmd, timeout=timeout)
+    except OSError as exc:
+        # 原实现这里有两个同类型 except（第二条不可达），统一为一条。
+        _FAILURES.append(f"{where} 搜索失败：{exc}")
+        return []
+    if r.timed_out or r.rc == 124:
+        # 超时不再抛异常（ExecPort 的契约），必须显式判断，
+        # 否则"搜超时"会被当成"没搜到"，静默返回空。
+        _FAILURES.append(
+            f"{where} 搜索超时（{timeout}s）——结果不完整，别当成「没有」")
+        return []
+    return _grep_parse_output(where, r)
 
 
 def _first_line(path: Path, kws: list[str]) -> str:

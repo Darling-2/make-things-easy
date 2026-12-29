@@ -463,6 +463,58 @@ def _worktree_registered(ws: Path, d: Path) -> bool:
     return False
 
 
+def _root_commit_memo_hit(ws: Path, sig) -> bool:
+    """签名不变且上次已确认有根提交时命中 memo（持锁读 dict）。"""
+    if sig is None:
+        return False
+    with _ENSURED_LOCK:
+        return _ENSURED_ROOT.get(str(ws)) == sig
+
+
+def _remember_root_sig(ws: Path) -> None:
+    """重新计算仓库签名并写入根提交 memo（签名不可算时跳过）。"""
+    sig = _repo_sig(ws)
+    if sig is not None:
+        with _ENSURED_LOCK:
+            _ENSURED_ROOT[str(ws)] = sig
+
+
+def _pin_autocrlf(ws: Path, valid: bool) -> None:
+    """有效仓库未钉死 core.autocrlf=false 时用 --replace-all 收敛为单值。
+
+    Worktree exports are pinned by the exact file bytes in their manifest.
+    A global core.autocrlf=true rewrites LF files on checkout and invalidates
+    those hashes after a commit, so workspace repositories own this setting.
+    --replace-all：外部追加可让 core.autocrlf 在 config 里出现多值
+    （先 false 后 true），普通 `git config key value` 对多值直接报错
+    "cannot overwrite multiple values"，钉不回去；replace-all 收敛为单值。
+    """
+    if not valid or _autocrlf_pinned(ws):
+        return
+    configured = _git([
+        "config", "--replace-all", "core.autocrlf", "false"],
+        cwd=str(ws), capture_output=True, text=True)
+    if configured.returncode != 0:
+        detail = ((configured.stderr or "") + (configured.stdout or "")).strip()[:160]
+        raise RuntimeError(f"workspace 无法固定 Git 换行策略：{detail}")
+
+
+def _create_initial_commit(ws: Path, msg: str) -> None:
+    """unborn 且仓库有效时：写 .gitkeep → add → commit，失败即抛。"""
+    (ws / ".gitkeep").write_text("", encoding="utf-8")
+    r_add = _git(["add", "-A"], cwd=str(ws), capture_output=True, text=True)
+    if r_add.returncode != 0:
+        raise RuntimeError("workspace 根提交前置 git add 失败："
+                           + ((r_add.stderr or "") + (r_add.stdout or "")).strip()[:160])
+    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
+               "commit", "-qm", msg], cwd=str(ws), capture_output=True, text=True)
+    if not _head_born(ws):
+        detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
+        raise RuntimeError(
+            f"workspace 建不出根提交（HEAD 仍 unborn）："
+            f"{detail or 'commit 未产生提交'}")
+
+
 def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> None:
     """保证 workspace 至少有一个根提交（HEAD 可解析）。
 
@@ -485,10 +537,8 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
     # 「有效+已出生+autocrlf 已钉」结论仍成立，直接返回；任一
     # 相关文件变化签名必变，重新全检（见 _repo_sig）。
     sig = _repo_sig(ws)
-    if sig is not None:
-        with _ENSURED_LOCK:
-            if _ENSURED_ROOT.get(str(ws)) == sig:
-                return
+    if _root_commit_memo_hit(ws, sig):
+        return
     if not (ws / ".git").exists():
         _git(["init", "-q"], cwd=str(ws), capture_output=True)
     # 一次 rev-parse 同时判有效与出生：有效+unborn 时 stdout 有
@@ -497,24 +547,9 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
                  cwd=str(ws), capture_output=True, text=True)
     valid = bool((probe.stdout or "").strip())
     born = probe.returncode == 0
-    if valid and not _autocrlf_pinned(ws):
-        # Worktree exports are pinned by the exact file bytes in their manifest.
-        # A global core.autocrlf=true rewrites LF files on checkout and invalidates
-        # those hashes after a commit, so workspace repositories own this setting.
-        # --replace-all：外部追加可让 core.autocrlf 在 config 里出现多值
-        # （先 false 后 true），普通 `git config key value` 对多值直接报错
-        # "cannot overwrite multiple values"，钉不回去；replace-all 收敛为单值。
-        configured = _git([
-            "config", "--replace-all", "core.autocrlf", "false"],
-            cwd=str(ws), capture_output=True, text=True)
-        if configured.returncode != 0:
-            detail = ((configured.stderr or "") + (configured.stdout or "")).strip()[:160]
-            raise RuntimeError(f"workspace 无法固定 Git 换行策略：{detail}")
+    _pin_autocrlf(ws, valid)
     if born:
-        sig = _repo_sig(ws)
-        if sig is not None:
-            with _ENSURED_LOCK:
-                _ENSURED_ROOT[str(ws)] = sig
+        _remember_root_sig(ws)
         return
     if not valid:
         # .git 在但无效（半初始化/损坏）：strict=False 让路给 make_worktree
@@ -522,20 +557,8 @@ def _ensure_root_commit(ws: Path, msg: str = "init", *, strict: bool = True) -> 
         if strict:
             raise RuntimeError("workspace 不是有效 git 仓库，且此处需要根提交")
         return
-    (ws / ".gitkeep").write_text("", encoding="utf-8")
-    r_add = _git(["add", "-A"], cwd=str(ws), capture_output=True, text=True)
-    if r_add.returncode != 0:
-        raise RuntimeError("workspace 根提交前置 git add 失败："
-                           + ((r_add.stderr or "") + (r_add.stdout or "")).strip()[:160])
-    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
-                   "commit", "-qm", msg], cwd=str(ws), capture_output=True, text=True)
-    if not _head_born(ws):
-        detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
-        raise RuntimeError(f"workspace 建不出根提交（HEAD 仍 unborn）：{detail or 'commit 未产生提交'}")
-    sig = _repo_sig(ws)
-    if sig is not None:
-        with _ENSURED_LOCK:
-            _ENSURED_ROOT[str(ws)] = sig
+    _create_initial_commit(ws, msg)
+    _remember_root_sig(ws)
 
 
 def _repo_valid(ws: Path) -> bool:
@@ -1201,6 +1224,58 @@ def changed_since(wd: Path, base_ref: str = "") -> list[str]:
     return out
 
 
+def _changed_since_base(wd: Path, base_ref: str) -> tuple[list[str], str]:
+    """读 base_ref..HEAD 已提交改动；失败返回 (空表, 错误明细)。"""
+    if not base_ref:
+        return [], ""
+    r = _git(["diff", "--name-only", f"{base_ref}..HEAD"],
+             cwd=str(wd), capture_output=True, text=True)
+    if r.returncode != 0:
+        return [], ("读不出 base_ref..HEAD 提交改动："
+                    + ((r.stderr or "")[:160]))
+    return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()], ""
+
+
+def _normalize_changed_paths(all_changed: list[str]
+                             ) -> tuple[list[str], str]:
+    """逐条规范化改动路径；遇非法路径返回 (空表, 非法原始路径)。"""
+    normalized: list[str] = []
+    for rel in all_changed:
+        try:
+            normalized.append(WP.normalize_write_path(rel))
+        except ValueError:
+            return [], rel
+    return normalized, ""
+
+
+def _stage_and_commit(wd: Path, *, before: list[str],
+                      committed_since: list[str], normalized: list[str],
+                      task: dict) -> tuple[bool, str, list[str]]:
+    """暂存工作区改动并提交；无内容可提交时区分自提交/未进暂存/已落地。"""
+    if before:
+        add = _git(["add", "-A"], cwd=str(wd),
+                   capture_output=True, text=True)
+        if add.returncode != 0:
+            return False, ("暂存失败："
+                           + ((add.stdout or "") + (add.stderr or "")).strip()[:120]), normalized
+    if _nothing_staged(wd):
+        if committed_since:
+            return True, "执行者已自行提交（改动已记录）", normalized
+        if before:
+            return False, f"改动没能进暂存区：{before[:3]}", normalized
+        ok, detail = _already_landed(
+            wd, {"write_set": task.get("write_set") or []})
+        return ok, detail, normalized
+    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
+              "commit", "-qm",
+              f"pipe: {str(task.get('goal') or '')[:60]}"],
+             cwd=str(wd), capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, ("提交失败："
+                       + ((r.stdout or "") + (r.stderr or "")).strip()[:120]), normalized
+    return True, "已提交", normalized
+
+
 def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
                       ) -> tuple[bool, str, list[str]]:
     """提交一个 task 的全部真实改动（write_set 仅软指引，不因越界拒绝）。
@@ -1214,44 +1289,19 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
         before = changed_files(wd)
     except RuntimeError as exc:
         return False, str(exc), []
-    committed_since = []
-    if base_ref:
-        r = _git(["diff", "--name-only", f"{base_ref}..HEAD"],
-                      cwd=str(wd), capture_output=True, text=True)
-        if r.returncode != 0:
-            return False, ("读不出 base_ref..HEAD 提交改动："
-                           + ((r.stderr or "")[:160])), []
-        committed_since = [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+    committed_since, base_err = _changed_since_base(wd, base_ref)
+    if base_err:
+        return False, base_err, []
     all_changed = list(dict.fromkeys([*committed_since, *before]))
-    normalized: list[str] = []
-    for rel in all_changed:
-        try:
-            normalized.append(WP.normalize_write_path(rel))
-        except ValueError:
-            return False, f"改动路径非法：{rel!r}", []
+    normalized, bad_rel = _normalize_changed_paths(all_changed)
+    if bad_rel:
+        return False, f"改动路径非法：{bad_rel!r}", []
     hit = frozen_hit(normalized)
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}", normalized
-    if before:
-        add = _git(["add", "-A"], cwd=str(wd),
-                        capture_output=True, text=True)
-        if add.returncode != 0:
-            return False, ("暂存失败："
-                           + ((add.stdout or "") + (add.stderr or "")).strip()[:120]), normalized
-    if _nothing_staged(wd):
-        if committed_since:
-            return True, "执行者已自行提交（改动已记录）", normalized
-        if before:
-            return False, f"改动没能进暂存区：{before[:3]}", normalized
-        ok, detail = _already_landed(wd, {"write_set": task.get("write_set") or []})
-        return ok, detail, normalized
-    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
-                   "commit", "-qm", f"pipe: {str(task.get('goal') or '')[:60]}"],
-                  cwd=str(wd), capture_output=True, text=True)
-    if r.returncode != 0:
-        return False, ("提交失败："
-                       + ((r.stdout or "") + (r.stderr or "")).strip()[:120]), normalized
-    return True, "已提交", normalized
+    return _stage_and_commit(
+        wd, before=before, committed_since=committed_since,
+        normalized=normalized, task=task)
 
 
 def make_isolated_tree(ws: Path, topic: str, unit_id: str, task_id: str
@@ -1328,6 +1378,27 @@ def merge_isolated_branch(ws: Path, branch: str, message: str, *,
                 "conflicts": conflicts}
 
 
+def _executor_already_merged(ws: Path, base_head: str) -> list[str] | None:
+    """commit 失败时判断执行者是否已自行完成合并提交。
+
+    命中（HEAD 已离开 base 且 MERGE_HEAD 不存在）返回 base..HEAD 变更文件；
+    否则返回 None，由调用方按提交失败处理。
+    """
+    if not base_head:
+        return None
+    head = _git(["rev-parse", "HEAD"], cwd=str(ws),
+                capture_output=True, text=True)
+    now_head = (head.stdout or "").strip()
+    merge_head = _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                      cwd=str(ws), capture_output=True, text=True)
+    if not (head.returncode == 0 and now_head
+            and now_head != base_head and merge_head.returncode != 0):
+        return None
+    changed = _git(["diff", "--name-only", f"{base_head}..HEAD"],
+                    cwd=str(ws), capture_output=True, text=True)
+    return [x.strip() for x in (changed.stdout or "").splitlines() if x.strip()]
+
+
 def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve conflicts",
                                base_head: str = ""
                                ) -> tuple[bool, str, list[str]]:
@@ -1339,37 +1410,25 @@ def finish_conflict_resolution(ws: Path, *, message: str = "pipe: resolve confli
     ws = Path(ws)
     with repo_lock(ws):
         left = _git(["diff", "--name-only", "--diff-filter=U"],
-                         cwd=str(ws), capture_output=True, text=True)
+                     cwd=str(ws), capture_output=True, text=True)
         remaining = [x.strip() for x in (left.stdout or "").splitlines() if x.strip()]
         if remaining:
             return False, f"仍有未解决冲突：{remaining[:4]}", []
         add = _git(["add", "-A"], cwd=str(ws),
-                        capture_output=True, text=True)
+                   capture_output=True, text=True)
         if add.returncode != 0:
             return False, "暂存冲突解决结果失败", []
         r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
-                       "commit", "-qm", message], cwd=str(ws),
-                      capture_output=True, text=True)
+                  "commit", "-qm", message], cwd=str(ws),
+                 capture_output=True, text=True)
         if r.returncode != 0:
-            if base_head:
-                head = _git(["rev-parse", "HEAD"], cwd=str(ws),
-                            capture_output=True, text=True)
-                now_head = (head.stdout or "").strip()
-                merge_head = _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-                                  cwd=str(ws), capture_output=True, text=True)
-                if (head.returncode == 0 and now_head
-                        and now_head != base_head
-                        and merge_head.returncode != 0):
-                    changed = _git(["diff", "--name-only",
-                                    f"{base_head}..HEAD"],
-                                   cwd=str(ws), capture_output=True, text=True)
-                    return True, "冲突已由执行者提交解决", [
-                        x.strip() for x in (changed.stdout or "").splitlines()
-                        if x.strip()]
+            changed = _executor_already_merged(ws, base_head)
+            if changed is not None:
+                return True, "冲突已由执行者提交解决", changed
             return False, ("提交冲突解决失败："
                            + ((r.stdout or "") + (r.stderr or "")).strip()[:160]), []
         changed = _git(["diff", "--name-only", "HEAD~1..HEAD"],
-                            cwd=str(ws), capture_output=True, text=True)
+                       cwd=str(ws), capture_output=True, text=True)
         return True, "冲突已解决并合并", [
             x.strip() for x in (changed.stdout or "").splitlines() if x.strip()]
 

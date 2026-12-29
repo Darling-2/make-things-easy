@@ -248,6 +248,38 @@ def validate_message(recipient: str, message_type: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _idle_members(member_list: list[str], idle: Iterable[str]) -> list[str]:
+    """展开 idle 群：成员在空闲集合内的保留（保序）。"""
+    idle_set = {str(m) for m in idle}
+    return [m for m in member_list if m in idle_set]
+
+
+def _mapping_members(member_list: list[str],
+                     mapping: Mapping[str, str] | None,
+                     value: str) -> list[str]:
+    """按 ``member -> 某属性`` 映射值等于目标值过滤成员。"""
+    mapping = mapping or {}
+    return [m for m in member_list
+            if str(mapping.get(m, "")) == value]
+
+
+def _subject_members(address: Address, member_list: list[str]) -> list[str]:
+    """展开 subject 群：@a2a 全类 / 单实例 / tool-approval 各 role。
+
+    成员标注形状非法的跳过（不猜它属于哪类）。
+    """
+    gkind, _, gname = address.value.partition(":")
+    picked: list[str] = []
+    for m in member_list:
+        try:
+            subj = parse_subject(m)
+        except ValueError:  # noqa: swallow（成员标注非法不猜类别，跳过）
+            continue
+        if subj.kind == gkind and (not gname or subj.name == gname):
+            picked.append(m)
+    return picked
+
+
 def _pick_group_members(address: Address, member_list: list[str], *,
                         idle: Iterable[str],
                         agent_of: Mapping[str, str] | None,
@@ -256,29 +288,13 @@ def _pick_group_members(address: Address, member_list: list[str], *,
     if address.kind == "all":
         return list(member_list)
     if address.kind == "idle":
-        idle_set = {str(m) for m in idle}
-        return [m for m in member_list if m in idle_set]
+        return _idle_members(member_list, idle)
     if address.kind == "agent":
-        mapping = agent_of or {}
-        return [m for m in member_list
-                if str(mapping.get(m, "")) == address.value]
+        return _mapping_members(member_list, agent_of, address.value)
     if address.kind == "worktree":
-        mapping = worktree_of or {}
-        return [m for m in member_list
-                if str(mapping.get(m, "")) == address.value]
+        return _mapping_members(member_list, worktree_of, address.value)
     if address.kind == "subject":
-        # @a2a 全类 / @a2a:<card> 单实例 / @tool-approval 含各 role；
-        # 成员标注形状非法的跳过（不猜它属于哪类）。
-        gkind, _, gname = address.value.partition(":")
-        picked: list[str] = []
-        for m in member_list:
-            try:
-                subj = parse_subject(m)
-            except ValueError:  # noqa: swallow（成员标注非法不猜类别，跳过）
-                continue
-            if subj.kind == gkind and (not gname or subj.name == gname):
-                picked.append(m)
-        return picked
+        return _subject_members(address, member_list)
     return []
 
 
@@ -344,6 +360,43 @@ def _parse_flow(raw) -> tuple[str, str]:
     return sender, recipient
 
 
+def _sender_wildcards(s: str, subj) -> list[str]:
+    """发送方匹配集：字面量、命名空间类通配（如 ``a2a:*``）与全局 ``*``。"""
+    senders = [s]
+    if subj.is_namespaced and subj.name:
+        senders.append(f"{subj.kind}:{WILDCARD}")
+    senders.append(WILDCARD)
+    return senders
+
+
+def _group_recipient_wildcards(r: str, addr: Address) -> list[str]:
+    """群收件人匹配集：字面群地址、subject 全类（如 ``@a2a``）与全局 ``*``。"""
+    recipients = [r]
+    if addr.kind == "subject" and ":" in addr.value:
+        recipients.append("@" + addr.value.partition(":")[0])
+    recipients.append(WILDCARD)
+    return recipients
+
+
+def _subject_recipient_wildcards(r: str, rsubj) -> list[str]:
+    """主体收件人匹配集：字面量、命名空间类通配与全局 ``*``。"""
+    recipients = [r]
+    if rsubj.is_namespaced and rsubj.name:
+        recipients.append(f"{rsubj.kind}:{WILDCARD}")
+    recipients.append(WILDCARD)
+    return recipients
+
+
+def _edge_allowed(senders: list[str], recipients: list[str],
+                 edges: set[tuple[str, str]]) -> bool:
+    """任一发送方/收件方组合命中已声明边即放行。"""
+    for a in senders:
+        for b in recipients:
+            if (a, b) in edges:
+                return True
+    return False
+
+
 class CommunicationPolicy:
     """方向性通信权限矩阵。默认拒绝未声明边，通配必须显式声明。
 
@@ -385,32 +438,21 @@ class CommunicationPolicy:
             subj = parse_subject(s)
         except ValueError as exc:
             return False, f"发送者主体标注非法: {exc}"
-        senders = [s]
-        if subj.is_namespaced and subj.name:
-            senders.append(f"{subj.kind}:{WILDCARD}")
-        senders.append(WILDCARD)
+        senders = _sender_wildcards(s, subj)
         if r.startswith("@"):
             try:
                 addr = parse_address(r)
             except ValueError as exc:
                 return False, f"收件群地址非法: {exc}"
-            recipients = [r]
-            if addr.kind == "subject" and ":" in addr.value:
-                recipients.append("@" + addr.value.partition(":")[0])
-            recipients.append(WILDCARD)
+            recipients = _group_recipient_wildcards(r, addr)
         else:
             try:
                 rsubj = parse_subject(r)
             except ValueError as exc:
                 return False, f"收件人主体标注非法: {exc}"
-            recipients = [r]
-            if rsubj.is_namespaced and rsubj.name:
-                recipients.append(f"{rsubj.kind}:{WILDCARD}")
-            recipients.append(WILDCARD)
-        for a in senders:
-            for b in recipients:
-                if (a, b) in self._edges:
-                    return True, ""
+            recipients = _subject_recipient_wildcards(r, rsubj)
+        if _edge_allowed(senders, recipients, self._edges):
+            return True, ""
         return False, (f"未声明的通信边: {s} > {r}"
                        "（默认拒绝；要放行请在 flows 里显式声明）")
 

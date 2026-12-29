@@ -47,6 +47,24 @@ def _json(path: Path, default):
     return PSTATE.JsonState(path.parent).read(path.name, default)
 
 
+def _task_in_window(d, tid: str, t: dict, cutoff: float):
+    """单个任务若更新时间在窗口内，返回 (row, bucket)；否则 None。
+
+    bucket 为 "good"/"bad"：只有明确成功态进 good，其余（含未知态）都算未成。
+    """
+    ts = t.get("updated_at") or t.get("created_at") or ""
+    try:
+        when = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+    except (ValueError, TypeError):  # noqa: swallow（时间戳坏了就当不在窗口内）
+        return None
+    if when < cutoff:
+        return None
+    row = (d.name, tid, str(t.get("goal") or "")[:60],
+           str(t.get("state") or "?"))
+    bucket = "good" if row[3] in OK_STATES else "bad"
+    return row, bucket
+
+
 def _tasks_since(cutoff: float) -> tuple[list[tuple], list[tuple]]:
     """窗口内更新过的任务：(成功的, 没成的)。"""
     good: list[tuple] = []
@@ -60,17 +78,11 @@ def _tasks_since(cutoff: float) -> tuple[list[tuple], list[tuple]]:
         for tid, t in (led.get("tasks") or {}).items():
             if not isinstance(t, dict):
                 continue
-            ts = t.get("updated_at") or t.get("created_at") or ""
-            try:
-                when = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S").timestamp()
-            except (ValueError, TypeError):  # noqa: swallow（时间戳坏了就当不在窗口内）
+            hit = _task_in_window(d, tid, t, cutoff)
+            if hit is None:
                 continue
-            if when < cutoff:
-                continue
-            row = (d.name, tid, str(t.get("goal") or "")[:60],
-                   str(t.get("state") or "?"))
-            (good if row[3] in OK_STATES else bad if row[3] in BAD_STATES
-             else bad).append(row)
+            row, bucket = hit
+            (good if bucket == "good" else bad).append(row)
     return good, bad
 
 
@@ -166,6 +178,29 @@ def _gate_lines(gates: dict, want_engine: str) -> list[str]:
     return lines
 
 
+def _rateplan_provider_line(p: dict) -> str | None:
+    """单个供应商的「计划 vs 实际」行；没有任何限额则返回 None（噪音过滤）。"""
+    plan = p.get("plan") or {}
+    if not any(plan.get(k) is not None
+               for k in ("rpm", "rpd", "tpm", "tpd")):
+        return None
+    u = p.get("usage") or {}
+    parts = []
+    if plan.get("rpm") is not None:
+        parts.append(f"rpm {u.get('r60')}/{plan['rpm']}")
+    if plan.get("rpd") is not None:
+        parts.append(f"rpd {u.get('r_day')}/{plan['rpd']}")
+    if plan.get("tpm") is not None:
+        parts.append(f"tpm {u.get('t60')}/{plan['tpm']}")
+    if plan.get("tpd") is not None:
+        parts.append(f"tpd {u.get('t_day')}/{plan['tpd']}")
+    s = p.get("state")
+    tail = (f" ⚠ {s.get('limit')} 已满，等 {s.get('wait_s')}s"
+            if isinstance(s, dict) else "")
+    return (f"- {p.get('key')}（截至 {p.get('as_of') or '?'}）："
+            + "｜".join(parts) + tail)
+
+
 def _rateplan_lines() -> list[str]:
     """模型限速计划一页：每家"计划 vs 实际用量" + 本地闸拦截数。
 
@@ -186,25 +221,51 @@ def _rateplan_lines() -> list[str]:
     except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到只少这一行）
         pass
     for p in st.get("providers") or []:
-        plan = p.get("plan") or {}
-        if not any(plan.get(k) is not None
-                   for k in ("rpm", "rpd", "tpm", "tpd")):
-            continue
-        u = p.get("usage") or {}
-        parts = []
-        if plan.get("rpm") is not None:
-            parts.append(f"rpm {u.get('r60')}/{plan['rpm']}")
-        if plan.get("rpd") is not None:
-            parts.append(f"rpd {u.get('r_day')}/{plan['rpd']}")
-        if plan.get("tpm") is not None:
-            parts.append(f"tpm {u.get('t60')}/{plan['tpm']}")
-        if plan.get("tpd") is not None:
-            parts.append(f"tpd {u.get('t_day')}/{plan['tpd']}")
-        s = p.get("state")
-        tail = (f" ⚠ {s.get('limit')} 已满，等 {s.get('wait_s')}s"
-                if isinstance(s, dict) else "")
-        lines.append(f"- {p.get('key')}（截至 {p.get('as_of') or '?'}）："
-                     + "｜".join(parts) + tail)
+        line = _rateplan_provider_line(p)
+        if line is not None:
+            lines.append(line)
+    return lines
+
+
+def _task_section(good: list[tuple], bad: list[tuple]) -> list[str]:
+    """产出任务清单小节。"""
+    lines = [f"### 产出：合并 {len(good)} 个任务，未成 {len(bad)} 个"]
+    for topic, tid, goal, state in good[:12]:
+        lines.append(f"- ✓ `{topic}/{tid}` {goal}")
+    for topic, tid, goal, state in bad[:8]:
+        lines.append(f"- ✗ `{topic}/{tid}` [{state}] {goal}")
+    if not good and not bad:
+        lines.append("- （这段时间没有任何任务）")
+    return lines
+
+
+def _commit_section(commits: list[str]) -> list[str]:
+    """提交清单小节。"""
+    lines = [f"### 提交 {len(commits)} 个"]
+    for c in commits[:12]:
+        lines.append(f"- {c}")
+    if not commits:
+        lines.append("- （没有新提交）")
+    return lines
+
+
+def _backlog_section(cond: dict, human: list, engine: str) -> list[str]:
+    """累计/在推/待人工小节。
+
+    这一栏**照账本上有的键原样列**，不在报表里写死"done/fails/trips"：
+    v2 那本记的是连续失败与三振，v3 那本记的是轮次/步数/异常和账本现算的
+    关题数。写死一份键名，另一本账就会整栏显示 `None`——看起来像"零事故"。
+    """
+    hide = {"at", "pid", "loop", "stage", "note", "topic"}
+    shown = {k: v for k, v in cond.items() if k not in hide and v is not None}
+    lines = ["### 累计与积压"]
+    lines.append(f"- 自主线（{engine} 那本账）：" +
+                 ("｜".join(f"{k} {v}" for k, v in sorted(shown.items()))
+                  if shown else "（还没有这本账 = 这个推进器没跑过）"))
+    lines.append(f"- 在推/锁定：{cond.get('topic') or '（无）'}")
+    lines.append(f"- 待人工：{len(human)} 条")
+    for h in human[-3:]:
+        lines.append(f"  · {str(h.get('problem') or '')[:70]}")
     return lines
 
 
@@ -226,13 +287,7 @@ def build(hours: int) -> str:
         lines.append(f"- ⚠ 判定降级：{eng['why']}")
 
     lines.append("")
-    lines.append(f"### 产出：合并 {len(good)} 个任务，未成 {len(bad)} 个")
-    for topic, tid, goal, state in good[:12]:
-        lines.append(f"- ✓ `{topic}/{tid}` {goal}")
-    for topic, tid, goal, state in bad[:8]:
-        lines.append(f"- ✗ `{topic}/{tid}` [{state}] {goal}")
-    if not good and not bad:
-        lines.append("- （这段时间没有任何任务）")
+    lines.extend(_task_section(good, bad))
 
     lines.append("")
     lines.append("### 检查者实际触发（从推进器日志数出来的）")
@@ -243,27 +298,10 @@ def build(hours: int) -> str:
     lines.extend(_rateplan_lines())
 
     lines.append("")
-    lines.append(f"### 提交 {len(commits)} 个")
-    for c in commits[:12]:
-        lines.append(f"- {c}")
-    if not commits:
-        lines.append("- （没有新提交）")
+    lines.extend(_commit_section(commits))
 
     lines.append("")
-    lines.append("### 累计与积压")
-    # 这一栏**照账本上有的键原样列**，不在报表里写死"done/fails/trips"：
-    # v2 那本记的是连续失败与三振，v3 那本记的是轮次/步数/异常和账本现算的
-    # 关题数。写死一份键名，另一本账就会整栏显示 `None`——看起来像"零事故"。
-    _hide = {"at", "pid", "loop", "stage", "note", "topic"}
-    shown = {k: v for k, v in cond.items() if k not in _hide and v is not None}
-    lines.append(f"- 自主线（{eng['engine']} 那本账）：" +
-                 ("｜".join(f"{k} {v}" for k, v in sorted(shown.items()))
-                  if shown else "（还没有这本账 = 这个推进器没跑过）"))
-    lines.append(f"- 在推/锁定：{cond.get('topic') or '（无）'}")
-    lines.append(f"- 待人工：{len(human)} 条")
-    if human:
-        for h in human[-3:]:
-            lines.append(f"  · {str(h.get('problem') or '')[:70]}")
+    lines.extend(_backlog_section(cond, human, eng["engine"]))
 
     lines.append("")
     return "\n".join(lines)

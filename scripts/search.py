@@ -25,6 +25,55 @@ def _print_json(data) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
 
 
+def _summary_view(args, db) -> int:
+    """--status 或无查询无索引时打印索引概览。"""
+    out = GI.summary(db_path=db)
+    if args.json:
+        _print_json(out)
+    else:
+        print(f"索引：{out['db']}")
+        if out["indexed"]:
+            print(f"  文件 {out['files']} 个 / Topic {out['topics']} 个，"
+                  f"最近更新 {out.get('updated_at') or 'unknown'}")
+        else:
+            print("  尚未建立（运行 agent-stack search --index）")
+    return 0
+
+
+def _print_index_report(report: dict, as_json: bool) -> None:
+    """打印增量索引结果。"""
+    if as_json:
+        _print_json(report)
+        return
+    print(f"索引完成：新增/更新 {report['indexed']}，"
+          f"未变 {report['unchanged']}，"
+          f"移除 {report['removed']}，"
+          f"跳过 {report['skipped']}，"
+          f"错误 {len(report['errors'])}")
+
+
+def _print_search_result(out: dict, as_json: bool) -> int:
+    """打印检索结果；索引缺失/失败返回 1，否则 0。"""
+    if out["status"] == "error":
+        print(f"error: search_failed: {out.get('error') or '未知错误'}",
+              file=sys.stderr)
+        return 1
+    if out["status"] == "index_missing":
+        print("error: index_missing: 索引尚未建立；先运行 "
+              "`agent-stack search --index`", file=sys.stderr)
+        return 1
+    if as_json:
+        _print_json(out)
+        return 0
+    if not out["results"]:
+        print("（无命中）")
+    for row in out["results"]:
+        print(f"[{row['topic']}] {row['kind']}  {row['rel']}  "
+              f"sha256={row['sha256'][:12]}")
+        print("  " + row["snippet"].replace("\n", " ")[:300])
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="agent-stack search",
                                  description="跨 Topic 只读 FTS5 检索（定型产物）")
@@ -41,53 +90,19 @@ def main(argv=None) -> int:
     db = args.db or None
     try:
         if args.status or (not args.query and not args.index):
-            out = GI.summary(db_path=db)
-            if args.json:
-                _print_json(out)
-            else:
-                print(f"索引：{out['db']}")
-                if out["indexed"]:
-                    print(f"  文件 {out['files']} 个 / Topic {out['topics']} 个，"
-                          f"最近更新 {out.get('updated_at') or 'unknown'}")
-                else:
-                    print("  尚未建立（运行 agent-stack search --index）")
-            return 0
+            return _summary_view(args, db)
         index_report = None
         if args.index:
             index_report = GI.index_topics(
                 args.topics_dir or None, db_path=db)
         if not args.query:
-            if args.json:
-                _print_json(index_report)
-            else:
-                print(f"索引完成：新增/更新 {index_report['indexed']}，"
-                      f"未变 {index_report['unchanged']}，"
-                      f"移除 {index_report['removed']}，"
-                      f"跳过 {index_report['skipped']}，"
-                      f"错误 {len(index_report['errors'])}")
+            _print_index_report(index_report, args.json)
             return 0
         out = GI.search(args.query, top_k=args.top_k,
                         max_chars=args.max_chars, topic=args.topic, db_path=db)
         if index_report is not None:
             out["index"] = index_report
-        if out["status"] == "error":
-            print(f"error: search_failed: {out.get('error') or '未知错误'}",
-                  file=sys.stderr)
-            return 1
-        if out["status"] == "index_missing":
-            print("error: index_missing: 索引尚未建立；先运行 "
-                  "`agent-stack search --index`", file=sys.stderr)
-            return 1
-        if args.json:
-            _print_json(out)
-        else:
-            if not out["results"]:
-                print("（无命中）")
-            for row in out["results"]:
-                print(f"[{row['topic']}] {row['kind']}  {row['rel']}  "
-                      f"sha256={row['sha256'][:12]}")
-                print("  " + row["snippet"].replace("\n", " ")[:300])
-        return 0
+        return _print_search_result(out, args.json)
     except OSError as exc:
         print(f"error: io_error: {exc}", file=sys.stderr)
         return 1

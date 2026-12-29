@@ -260,6 +260,60 @@ def chain_for(task_type: str, agent: str = "") -> list[str]:
     return list(tt.get("chain") or [])
 
 
+def _usable_chain(task_type: str, agent: str):
+    """取任务链并过滤掉网关不存在的模型；全被过滤时退回原始链。
+
+    返回 (chain, real_models)。空链由调用方按"无候选"处理。
+    """
+    chain = chain_for(task_type, agent)
+    if not chain:
+        return [], real_models()
+    real = real_models()
+    usable = [m for m in chain if model_ok(m, real)]
+    dropped = [m for m in chain if m not in usable]
+    if dropped:
+        print(f"[warn] 跳过不存在的模型: {', '.join(dropped)}", file=sys.stderr)
+    return usable or chain, real
+
+
+def _held_lease_model(agent: str, chain: list, dry_run: bool):
+    """本 agent 已租约且仍在链上的模型：健康（或 dry-run）时直接复用。
+
+    已占用模型当前不可用时释放旧租约，返回 None 让调用方重新挑。
+    """
+    mine = active_leases().get(agent)
+    if not (mine and mine.get("model") in chain):
+        return None
+    held = mine["model"]
+    if dry_run or healthy_model(held):
+        return held
+    release(agent)
+    return None
+
+
+def _healthy_candidates(candidates: list, dry_run: bool, task_type: str):
+    """非 dry-run 时只保留当前健康模型；一个都不剩返回 None（调用方放弃指定）。"""
+    if dry_run:
+        return candidates
+    healthy = [m for m in candidates if healthy_model(m)]
+    if not healthy:
+        print("[warn] 链上模型当前都不可用（429/超时），"
+              "不指定 -m，交给 hermes 用 profile 默认模型", file=sys.stderr)
+        return None
+    return healthy
+
+
+def _write_lease(agent: str, task_type: str, pick: str, priority: str,
+                 owner_pid: int, real) -> None:
+    """把选中模型写成租约文件；pid 缺省取当前进程。"""
+    LEASES.mkdir(parents=True, exist_ok=True)
+    (LEASES / f"{agent}.json").write_text(json.dumps({
+        "agent": agent, "task_type": task_type, "model": pick,
+        "priority": priority, "pid": owner_pid or os.getppid(),
+        "ts": time.time(), "verified": model_ok(pick, real),
+    }, ensure_ascii=False), encoding="utf-8")
+
+
 def alloc(task_type: str, agent: str, priority: str = "agent",
           owner_pid: int = 0, dry_run: bool = False) -> str:
     """挑一个模型。
@@ -276,26 +330,14 @@ def alloc(task_type: str, agent: str, priority: str = "agent",
     显式传自己的 pid 更准——否则从交互 shell 里手调会写进一个长期
     存活的 pid，租约永远不过期。
     """
-    chain = chain_for(task_type, agent)
+    chain, real = _usable_chain(task_type, agent)
     if not chain:
         return ""
-    # 过滤掉网关里不存在的模型——否则 hermes 会静默回退到默认模型，
-    # 任务类型分链就形同虚设
-    real = real_models()
-    usable = [m for m in chain if model_ok(m, real)]
-    dropped = [m for m in chain if m not in usable]
-    if dropped:
-        print(f"[warn] 跳过不存在的模型: {', '.join(dropped)}", file=sys.stderr)
-    chain = usable or chain
 
     busy = busy_models(exclude_agent=agent)
-    mine = active_leases().get(agent)
-    if mine and mine.get("model") in chain:
-        held = mine["model"]
-        if dry_run or healthy_model(held):
-            return held
-        # 已占用的模型现在不可用 → 释放租约重新挑，别把活派给它
-        release(agent)
+    held = _held_lease_model(agent, chain, dry_run)
+    if held is not None:
+        return held
 
     candidates = chain[:]
 
@@ -303,27 +345,19 @@ def alloc(task_type: str, agent: str, priority: str = "agent",
     # 结果整条链一起失败、任务白跑。分配器不看当前可用性，等于把活派给
     # 一个正在限流的模型。
     # dry-run（agent-stack route）不探——它是只读展示，不该触发网络请求。
-    if not dry_run:
-        healthy = [m for m in candidates if healthy_model(m)]
-        if not healthy:
-            print("[warn] 链上模型当前都不可用（429/超时），"
-                  "不指定 -m，交给 hermes 用 profile 默认模型", file=sys.stderr)
-            return ""
-        candidates = healthy
+    candidates = _healthy_candidates(candidates, dry_run, task_type)
+    if candidates is None:
+        return ""
 
-    pick = next((m for m in candidates if m not in busy), candidates[0] if candidates else chain[0])
+    pick = next((m for m in candidates if m not in busy),
+                candidates[0] if candidates else chain[0])
     if all(m in busy for m in candidates):
         print(f"[warn] {task_type} 可用段全被占用，仍用 {pick}", file=sys.stderr)
 
     if dry_run:
         return pick
 
-    LEASES.mkdir(parents=True, exist_ok=True)
-    (LEASES / f"{agent}.json").write_text(json.dumps({
-        "agent": agent, "task_type": task_type, "model": pick,
-        "priority": priority, "pid": owner_pid or os.getppid(), "ts": time.time(),
-        "verified": model_ok(pick, real),
-    }, ensure_ascii=False), encoding="utf-8")
+    _write_lease(agent, task_type, pick, priority, owner_pid, real)
     return pick
 
 

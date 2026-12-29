@@ -150,6 +150,15 @@ def classify_tool(name: str, annotations: dict | None = None) -> str:
     return "write"
 
 
+def _split_namespaced(namespaced: str):
+    """解析 mcp__<server>__<tool>；非法返回 None。"""
+    parts = str(namespaced or "").split("__", 2)
+    if len(parts) != 3 or parts[0] != "mcp" or not parts[1] \
+            or not parts[2]:
+        return None
+    return parts[1], parts[2]
+
+
 class McpToolSurface:
     """已声明 MCP server 的统一工具面。servers 为归一化声明 dict。"""
 
@@ -216,6 +225,42 @@ class McpToolSurface:
                    if isinstance(x, str)}
         return "*" in entries or tool in entries or namespaced in entries
 
+    def _deny(self, record: dict, *, audit_error: str,
+              return_error: str, server: str, tool: str,
+              risk: str | None = None) -> dict:
+        """统一"拒绝并审计"：更新 denied 记录、落审计、组装返回。
+
+        审计账里的短错误与返回给模型的长错误刻意分开（与原内联一致）。
+        """
+        record.update({"phase": "denied", "ok": False, "error": audit_error})
+        audited = self._write_audit(record)
+        payload = {"ok": False, "server": server, "tool": tool}
+        if risk is not None:
+            payload["risk"] = risk
+        payload["audited"] = audited
+        payload["error"] = return_error
+        return payload
+
+    def _invoke(self, server: str, tool: str, arguments: dict,
+                record: dict, risk: str) -> dict:
+        """真正调用并把结果/异常写进审计记录，返回不含 result 落账的 payload。"""
+        try:
+            result = self._caller(self.servers[server], tool, arguments or {})
+            record.update({"ok": not bool(result.get("isError")),
+                           "is_error": bool(result.get("isError"))})
+            return {"ok": True, "server": server, "tool": tool,
+                    "risk": risk, "result": result}
+        except McpError as exc:
+            record.update({"ok": False, "error": str(exc)[:300]})
+            return {"ok": False, "server": server, "tool": tool,
+                    "risk": risk, "error": str(exc), "kind": exc.kind}
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（调用异常转结构化错误回模型并落审计）
+            record.update({"ok": False,
+                           "error": f"{type(exc).__name__}: {exc}"[:300]})
+            return {"ok": False, "server": server, "tool": tool,
+                    "risk": risk,
+                    "error": f"{type(exc).__name__}: {exc}"}
+
     def call(self, namespaced: str, arguments: dict | None = None,
              *, actor: str = "") -> dict:
         """调用 ``mcp__<server>__<tool>``。未知/未发现/未授权 fail-closed。
@@ -226,12 +271,11 @@ class McpToolSurface:
         server, tool, risk}；工具层 isError 是结果不是异常。
         """
         started = self._clock()
-        parts = str(namespaced or "").split("__", 2)
-        if len(parts) != 3 or parts[0] != "mcp" or not parts[1] \
-                or not parts[2]:
+        split = _split_namespaced(namespaced)
+        if split is None:
             return {"ok": False, "audited": False,
                     "error": f"工具名不是 mcp__<server>__<tool>：{namespaced!r}"}
-        server, tool = parts[1], parts[2]
+        server, tool = split
         if server not in self.servers:
             return {"ok": False, "audited": False, "server": server,
                     "tool": tool,
@@ -247,11 +291,10 @@ class McpToolSurface:
                   "actor": str(actor or "")[:80], "server": server,
                   "tool": tool, "args": _redact(arguments or {})}
         if entry is None:
-            record.update({"phase": "denied", "ok": False,
-                           "error": "工具未在已发现清单内"})
-            return {"ok": False, "server": server, "tool": tool,
-                    "audited": self._write_audit(record),
-                    "error": f"MCP 工具未发现（fail-closed）：{namespaced}"}
+            return self._deny(
+                record, audit_error="工具未在已发现清单内",
+                return_error=f"MCP 工具未发现（fail-closed）：{namespaced}",
+                server=server, tool=tool)
         risk = str(entry.get("risk") or classify_tool(
             tool, entry.get("annotations")))
         record["risk"] = risk
@@ -260,20 +303,19 @@ class McpToolSurface:
         from agent_stack.runtime import sandbox as _SANDBOX
         hard_why = _SANDBOX.hard_deny_reason(str(namespaced), arguments or {})
         if hard_why:
-            record.update({"phase": "denied", "ok": False,
-                           "error": f"硬黑名单拒绝：{hard_why}"})
-            return {"ok": False, "server": server, "tool": tool,
-                    "risk": risk, "audited": self._write_audit(record),
-                    "error": (f"MCP 工具参数命中硬黑名单（{hard_why}），"
-                              "拒绝执行")}
+            return self._deny(
+                record, audit_error=f"硬黑名单拒绝：{hard_why}",
+                return_error=(f"MCP 工具参数命中硬黑名单（{hard_why}），"
+                              "拒绝执行"),
+                server=server, tool=tool, risk=risk)
         if not self._tool_allowed(server, tool, str(namespaced), risk):
-            record.update({"phase": "denied", "ok": False,
-                           "error": f"{risk} 工具未在 allowed_tools 放行"})
-            return {"ok": False, "server": server, "tool": tool,
-                    "risk": risk, "audited": self._write_audit(record),
-                    "error": (f"MCP {risk} 工具默认拒绝：{namespaced}"
+            return self._deny(
+                record,
+                audit_error=f"{risk} 工具未在 allowed_tools 放行",
+                return_error=(f"MCP {risk} 工具默认拒绝：{namespaced}"
                               f"（在 mcp_servers.{server}.allowed_tools "
-                              f"显式列名才放行）")}
+                              f"显式列名才放行）"),
+                server=server, tool=tool, risk=risk)
         # 审计先行：intent 写不进就不执行。外部工具能写文件/发请求，
         # 无账调用等于没发生过——宁可拒绝，不可裸跑。
         record["phase"] = "intent"
@@ -281,23 +323,7 @@ class McpToolSurface:
             return {"ok": False, "server": server, "tool": tool,
                     "risk": risk, "audited": False,
                     "error": "MCP 审计 intent 写失败，拒绝执行（审计先行）"}
-        try:
-            result = self._caller(self.servers[server], tool,
-                                  arguments or {})
-            record.update({"ok": not bool(result.get("isError")),
-                           "is_error": bool(result.get("isError"))})
-            payload = {"ok": True, "server": server, "tool": tool,
-                       "risk": risk, "result": result}
-        except McpError as exc:
-            record.update({"ok": False, "error": str(exc)[:300]})
-            payload = {"ok": False, "server": server, "tool": tool,
-                       "risk": risk, "error": str(exc), "kind": exc.kind}
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（调用异常转结构化错误回模型并落审计）
-            record.update({"ok": False,
-                           "error": f"{type(exc).__name__}: {exc}"[:300]})
-            payload = {"ok": False, "server": server, "tool": tool,
-                       "risk": risk,
-                       "error": f"{type(exc).__name__}: {exc}"}
+        payload = self._invoke(server, tool, arguments or {}, record, risk)
         record["phase"] = "result"
         record["elapsed_s"] = round(self._clock() - started, 3)
         payload["audited"] = self._write_audit(record, update=True)

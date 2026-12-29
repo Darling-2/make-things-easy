@@ -284,58 +284,93 @@ def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
     return res, raw_cmd
 
 
-def probe_binding(domain: str, binding: dict, *, force: bool = False) -> dict:
-    """探测一个绑定的外部提供者是否可用；结果缓存 CACHE_TTL_S 秒。"""
+def _probe_kind_and_cmd(binding: dict):
+    """返回 (kind, resolved_cmd)；未配置探活时 kind 为空串。"""
     probe = binding.get("probe") or {}
     kind = str(probe.get("kind") or "").strip().lower()
-    if not kind:
-        binding = {**binding, "probe": {**probe, "kind": "none"}}
-        return {"ok": False, "kind": "none", "state": "no_probe",
-                "error": "未配置探活", "detail": ""}
     resolved_cmd = ""
     if kind == "cli":
         env_name = str(probe.get("command_env") or "").strip()
         resolved_cmd = os.environ.get(env_name, "") if env_name else ""
+    return kind, resolved_cmd
+
+
+def _no_probe_result(binding: dict, probe: dict) -> tuple[dict, dict]:
+    """未配置探活：就地把 probe.kind 补成 none 并返回 no_probe 结果。"""
+    binding = {**binding, "probe": {**probe, "kind": "none"}}
+    return binding, {
+        "ok": False, "kind": "none", "state": "no_probe",
+        "error": "未配置探活", "detail": ""}
+
+
+def _cooldown_suppressed(key: str, kind: str, now: float):
+    """冷却窗口内复用上次失败证据；不在冷却期返回 None。"""
+    cool = _PROBE_COOLDOWN.get(key)
+    if not (cool and now < cool["open_until"]):
+        return None
+    # 冷却期内不做真实探针：复用上一次真实失败证据并标明 suppressed，
+    # 不把"没探"伪装成"探过且健康"。到期后的下一次真实探针=半开探测。
+    last = _CACHE.get(key)
+    res = dict(last[1]) if last else {
+        "ok": False, "kind": kind, "state": "cooldown",
+        "error": str(cool.get("last_error") or "probe_cooldown"),
+        "detail": "外部探活冷却中",
+        "status": int(cool.get("last_status") or 0)}
+    res["suppressed"] = True
+    res["cooldown_left_s"] = round(cool["open_until"] - now, 1)
+    res["consecutive_fails"] = cool["fails"]
+    return res
+
+
+def _run_kind_probe(domain: str, kind: str, binding: dict) -> dict:
+    """按探活类型执行真实探测；未知类型给 unsupported。"""
+    if kind == "http":
+        return _http_probe(binding)
+    if kind == "cli":
+        res, _ = _cli_probe(domain, binding)
+        return res
+    return {"ok": False, "kind": kind, "state": "unsupported",
+            "error": f"未知探活类型 {kind!r}", "detail": ""}
+
+
+def _record_probe_cooldown(key: str, res: dict, cool: dict | None,
+                           now: float) -> None:
+    """成功清冷却；失败按指数退避写冷却表并在结果上标注剩余时间/连失败数。"""
+    if res.get("ok"):
+        _PROBE_COOLDOWN.pop(key, None)
+        return
+    fails = int((cool or {}).get("fails") or 0) + 1
+    backoff = min(PROBE_COOLDOWN_MAX_S,
+                  PROBE_COOLDOWN_BASE_S * (2 ** min(fails - 1, 5)))
+    _PROBE_COOLDOWN[key] = {
+        "fails": fails, "backoff": backoff,
+        "open_until": now + backoff,
+        "last_error": str(res.get("error") or res.get("state") or ""),
+        "last_status": int(res.get("status") or 0),
+    }
+    res["cooldown_left_s"] = round(backoff, 1)
+    res["consecutive_fails"] = fails
+
+
+def probe_binding(domain: str, binding: dict, *, force: bool = False) -> dict:
+    """探测一个绑定的外部提供者是否可用；结果缓存 CACHE_TTL_S 秒。"""
+    probe = binding.get("probe") or {}
+    kind, resolved_cmd = _probe_kind_and_cmd(binding)
+    if not kind:
+        binding, result = _no_probe_result(binding, probe)
+        return result
     key = _cache_key(domain, binding, resolved_cmd=resolved_cmd)
     now = time.monotonic()
     hit = _CACHE.get(key)
     if hit and not force and now - hit[0] < CACHE_TTL_S:
         return dict(hit[1])
     cool = _PROBE_COOLDOWN.get(key)
-    if cool and not force and now < cool["open_until"]:
-        # 冷却期内不做真实探针：复用上一次真实失败证据并标明 suppressed，
-        # 不把"没探"伪装成"探过且健康"。到期后的下一次真实探针=半开探测。
-        last = _CACHE.get(key)
-        res = dict(last[1]) if last else {
-            "ok": False, "kind": kind, "state": "cooldown",
-            "error": str(cool.get("last_error") or "probe_cooldown"),
-            "detail": "外部探活冷却中",
-            "status": int(cool.get("last_status") or 0)}
-        res["suppressed"] = True
-        res["cooldown_left_s"] = round(cool["open_until"] - now, 1)
-        res["consecutive_fails"] = cool["fails"]
-        return res
-    if kind == "http":
-        res = _http_probe(binding)
-    elif kind == "cli":
-        res, _ = _cli_probe(domain, binding)
-    else:
-        res = {"ok": False, "kind": kind, "state": "unsupported",
-               "error": f"未知探活类型 {kind!r}", "detail": ""}
-    if res.get("ok"):
-        _PROBE_COOLDOWN.pop(key, None)
-    else:
-        fails = int((cool or {}).get("fails") or 0) + 1
-        backoff = min(PROBE_COOLDOWN_MAX_S,
-                      PROBE_COOLDOWN_BASE_S * (2 ** min(fails - 1, 5)))
-        _PROBE_COOLDOWN[key] = {
-            "fails": fails, "backoff": backoff,
-            "open_until": now + backoff,
-            "last_error": str(res.get("error") or res.get("state") or ""),
-            "last_status": int(res.get("status") or 0),
-        }
-        res["cooldown_left_s"] = round(backoff, 1)
-        res["consecutive_fails"] = fails
+    if cool and not force:
+        suppressed = _cooldown_suppressed(key, kind, now)
+        if suppressed is not None:
+            return suppressed
+    res = _run_kind_probe(domain, kind, binding)
+    _record_probe_cooldown(key, res, cool, now)
     _CACHE[key] = (now, dict(res))
     return res
 

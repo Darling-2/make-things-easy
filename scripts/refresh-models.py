@@ -244,6 +244,54 @@ def research(c: dict, dry_run: bool) -> dict | None:
     return new
 
 
+def show_config(c: dict) -> None:
+    """打印当前各任务类型的模型链与上次探活时间。"""
+    for tt, spec in (c.get("task_types") or {}).items():
+        print(f"{tt:<10}{spec.get('desc', '')}")
+        print(f"          {' → '.join(spec.get('chain') or [])}")
+    print(f"\n上次实测：{(c.get('refresh') or {}).get('last_probed_at') or '从未'}")
+
+
+def probe_mode(c: dict, timeout: int) -> int | None:
+    """实测探活并重排。
+
+    全部探活失败时不写盘并返回 1（网关/key 问题，不是模型不可用）；
+    其余情况返回 None，由调用方继续 dry-run/落盘流程。
+    """
+    c, notes = reorder_by_probe(
+        c, int((c.get("refresh") or {}).get("probe_timeout_s", timeout)))
+    print("\n".join(notes))
+
+    # 一个都没探通就不要写盘。
+    #
+    # 排序键是「成功优先 → 具体模型优先 → 延迟升序」。网关整个不通时
+    # 每个模型都是 ok=False，排序退化成"谁超时得快谁排前面"——等于把
+    # 人工调好的链打乱成随机顺序，然后覆盖 models.json。备份带时间戳、
+    # 没人会去回滚，坏链就一直用下去。
+    # 全失败只说明**探测本身失败**（网关挂了/key 过期），不说明模型不可用。
+    probed = [ln for ln in notes if "✓" in ln or "✗" in ln]
+    if probed and not any("✓" in ln for ln in probed):
+        print(f"\n✗ {len(probed)} 个模型全部探活失败——这多半是网关或 GATEWAY_KEY 的问题，"
+              f"不是模型不可用。\n  已放弃写盘，models.json 保持不变。"
+              f"\n  先查：curl -s -H \"Authorization: Bearer $GATEWAY_KEY\" "
+              f"http://127.0.0.1:3001/v1/models | head -c 200")
+        return 1
+    if probed:
+        ok_n = sum(1 for ln in probed if "✓" in ln)
+        print(f"\n探活结果：{ok_n}/{len(probed)} 可用")
+    return None
+
+
+def write_config(c: dict) -> None:
+    """带时间戳备份后写回 models.json。"""
+    bak = CONFIG.with_suffix(
+        f".json.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(CONFIG, bak)
+    CONFIG.write_text(json.dumps(c, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    print(f"\n✓ 已更新 {CONFIG.name}（备份 {bak.name}）")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="重排模型优先链")
     ap.add_argument("--probe", action="store_true", help="实测重排（默认）")
@@ -255,10 +303,7 @@ def main() -> int:
     c = cfg()
 
     if args.show:
-        for tt, spec in (c.get("task_types") or {}).items():
-            print(f"{tt:<10}{spec.get('desc', '')}")
-            print(f"          {' → '.join(spec.get('chain') or [])}")
-        print(f"\n上次实测：{(c.get('refresh') or {}).get('last_probed_at') or '从未'}")
+        show_config(c)
         return 0
 
     if args.research:
@@ -269,36 +314,16 @@ def main() -> int:
         c = new
     else:
         print("实测模式：逐个探活…")
-        c, notes = reorder_by_probe(c, int((c.get("refresh") or {}).get("probe_timeout_s", 45)))
-        print("\n".join(notes))
-
-        # 一个都没探通就不要写盘。
-        #
-        # 排序键是「成功优先 → 具体模型优先 → 延迟升序」。网关整个不通时
-        # 每个模型都是 ok=False，排序退化成"谁超时得快谁排前面"——等于把
-        # 人工调好的链打乱成随机顺序，然后覆盖 models.json。备份带时间戳、
-        # 没人会去回滚，坏链就一直用下去。
-        # 全失败只说明**探测本身失败**（网关挂了/key 过期），不说明模型不可用。
-        probed = [ln for ln in notes if "✓" in ln or "✗" in ln]
-        if probed and not any("✓" in ln for ln in probed):
-            print(f"\n✗ {len(probed)} 个模型全部探活失败——这多半是网关或 GATEWAY_KEY 的问题，"
-                  f"不是模型不可用。\n  已放弃写盘，models.json 保持不变。"
-                  f"\n  先查：curl -s -H \"Authorization: Bearer $GATEWAY_KEY\" "
-                  f"http://127.0.0.1:3001/v1/models | head -c 200")
-            return 1
-        if probed:
-            ok_n = sum(1 for ln in probed if "✓" in ln)
-            print(f"\n探活结果：{ok_n}/{len(probed)} 可用")
+        rc = probe_mode(c, 45)
+        if rc is not None:
+            return rc
 
     if args.dry_run:
         print("\n[dry-run] 结果：")
         print(json.dumps(c.get("task_types"), ensure_ascii=False, indent=2)[:1200])
         return 0
 
-    bak = CONFIG.with_suffix(f".json.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(CONFIG, bak)
-    CONFIG.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n✓ 已更新 {CONFIG.name}（备份 {bak.name}）")
+    write_config(c)
     return 0
 
 

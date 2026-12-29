@@ -588,6 +588,40 @@ def _psi_adjust_slots(n: int, active: int,
     return n, psi_note, None
 
 
+def _unknown_metrics_suffix(mem_known: bool, cpu_known: bool,
+                            mem_obs, cpu_obs) -> str:
+    """把未知内存/CPU 指标拼成统一后缀；都已知时为空串。"""
+    unknown_notes = []
+    if not mem_known:
+        unknown_notes.append(_unknown_reason(mem_obs, "可用内存"))
+    if not cpu_known:
+        unknown_notes.append(_unknown_reason(cpu_obs, "CPU"))
+    return ("｜" + "；".join(unknown_notes)) if unknown_notes else ""
+
+
+def _cpu_unknown_slots(*, active: int, requested: int, remaining: int,
+                       budget: str, cpu_obs, unknown_suffix: str
+                       ) -> tuple[int, str]:
+    """CPU 读数未知：无活跃会话时保守放 1 路探活，已有会话则不新增。"""
+    if active <= 0:
+        n = min(1, requested, remaining)
+        return n, (f"{budget}｜活跃 0｜{_unknown_reason(cpu_obs, 'CPU')}"
+                   f" → 无活跃会话，保守允许 {n} 路探活{unknown_suffix}")
+    return 0, (f"{budget}｜活跃 {active}｜{_unknown_reason(cpu_obs, 'CPU')}"
+               f" → 已有会话时不新增{unknown_suffix}")
+
+
+def _cpu_high_slots(*, cpu_value: float, active: int, requested: int,
+                    remaining: int) -> tuple[int, str]:
+    """CPU 高压：有活跃会话时不新增；完全空闲时允许 1 路探活。"""
+    if active <= 0:
+        return min(1, requested, remaining), (
+            f"CPU {cpu_value:.0f}% ≥ {CPU_LIMIT_PCT:.0f}% 且无活跃会话，"
+            "允许起 1 路探活")
+    return 0, (f"CPU {cpu_value:.0f}% ≥ {CPU_LIMIT_PCT:.0f}%，"
+               f"维持当前 {active} 路，不新增")
+
+
 def system_slots(requested: int, *, cpu: float | None = None,
                  avail_mb: int | None = None, active: int | None = None,
                  cap: int | None = None) -> tuple[int, str]:
@@ -629,12 +663,8 @@ def system_slots(requested: int, *, cpu: float | None = None,
     cpu_value = float(cpu_obs)
     avail_value = int(mem_obs)
     api_state, api_score, api_reason = _resolve_api_pressure(test_fixture)
-    unknown_notes = []
-    if not mem_known:
-        unknown_notes.append(_unknown_reason(mem_obs, "可用内存"))
-    if not cpu_known:
-        unknown_notes.append(_unknown_reason(cpu_obs, "CPU"))
-    unknown_suffix = ("｜" + "；".join(unknown_notes)) if unknown_notes else ""
+    unknown_suffix = _unknown_metrics_suffix(
+        mem_known, cpu_known, mem_obs, cpu_obs)
     total, budget = _resolve_slot_total(cap, avail_mb, mem_obs, mem_known,
                                         legacy_missing_zero)
 
@@ -652,19 +682,13 @@ def system_slots(requested: int, *, cpu: float | None = None,
         return 0, (f"API 饱和（score={api_score:.2f}，"
                    f"{api_reason or '无可用路由'}），维持当前 {active} 路，不新增")
     if not cpu_known:
-        if active <= 0:
-            n = min(1, requested, remaining)
-            return n, (f"{budget}｜活跃 0｜{_unknown_reason(cpu_obs, 'CPU')}"
-                       f" → 无活跃会话，保守允许 {n} 路探活{unknown_suffix}")
-        return 0, (f"{budget}｜活跃 {active}｜{_unknown_reason(cpu_obs, 'CPU')}"
-                   f" → 已有会话时不新增{unknown_suffix}")
+        return _cpu_unknown_slots(
+            active=active, requested=requested, remaining=remaining,
+            budget=budget, cpu_obs=cpu_obs, unknown_suffix=unknown_suffix)
     if cpu_value >= CPU_LIMIT_PCT:
-        if active <= 0:
-            return min(1, requested, remaining), (
-                f"CPU {cpu_value:.0f}% ≥ {CPU_LIMIT_PCT:.0f}% 且无活跃会话，"
-                "允许起 1 路探活")
-        return 0, (f"CPU {cpu_value:.0f}% ≥ {CPU_LIMIT_PCT:.0f}%，"
-                   f"维持当前 {active} 路，不新增")
+        return _cpu_high_slots(
+            cpu_value=cpu_value, active=active, requested=requested,
+            remaining=remaining)
     n = min(requested, remaining)
     if not mem_known:
         n = min(n, UNKNOWN_MAX_NEW)

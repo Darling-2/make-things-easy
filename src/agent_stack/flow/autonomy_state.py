@@ -256,6 +256,44 @@ def _distill(store, name: str, *, origin: str, goal: str,
         return ""
 
 
+def _bump_landed_counters(st: dict, name: str, origin: str,
+                          src: str) -> str:
+    """更新落地总数/来源/来源归因计数，并把立项来源映射裁剪到最近 50 条。
+
+    返回本次归因用的 origin key（缺省 ``unknown``）。
+    """
+    st["landed_total"] = int(st.get("landed_total") or 0) + 1
+    by_origin = st.setdefault("landed_by_origin", {})
+    key = origin or "unknown"
+    by_origin[key] = int(by_origin.get(key) or 0) + 1
+    if src:
+        by_src = st.setdefault("landed_by_source", {})
+        by_src[src] = int(by_src.get(src) or 0) + 1
+    # 立项来源映射只留最近 50 条：它只服务于归因，不是审计账（审计在 events）
+    ts = st.get("topics_src") or {}
+    ts.pop(name, None)
+    st["topics_src"] = dict(list(ts.items())[-50:])
+    return key
+
+
+def _load_integration_quality(store, name: str):
+    """从 topic 账本读质量事实（目标/轮数/汇总模型）；读不到时留空。
+
+    ``infra_streak`` 是连续故障计数而非阶段轮数，必须排除；字面量而非
+    import，避免 autonomy 为一把计数键牵出对 runner 的依赖。
+    """
+    goal, rounds, model = "", {}, ""
+    try:
+        t = store.load(name)
+        goal = str(t.goal or "")
+        model = str(t.assembly_model or "")
+        rounds = {k: int(v) for k, v in (t.rounds or {}).items()
+                  if isinstance(v, (int, float)) and k != "infra_streak"}
+    except Exception:  # noqa: BLE001  # noqa: swallow（meta 读不到：产出账照记，质量格留空）
+        pass
+    return goal, rounds, model
+
+
 def note_integrated(store, name: str, origin: str = "") -> None:
     """一条 topic 交付关闭了 → 记产出账 + 沉淀知识（自进化的一步）。
 
@@ -270,30 +308,10 @@ def note_integrated(store, name: str, origin: str = "") -> None:
     """
     st = load_state()
     src = (st.get("topics_src") or {}).get(name, "")
-    st["landed_total"] = int(st.get("landed_total") or 0) + 1
-    by_origin = st.setdefault("landed_by_origin", {})
-    key = origin or "unknown"
-    by_origin[key] = int(by_origin.get(key) or 0) + 1
-    if src:
-        by_src = st.setdefault("landed_by_source", {})
-        by_src[src] = int(by_src.get(src) or 0) + 1
-    # 立项来源映射只留最近 50 条：它只服务于归因，不是审计账（审计在 events）
-    ts = st.get("topics_src") or {}
-    ts.pop(name, None)
-    st["topics_src"] = dict(list(ts.items())[-50:])
+    key = _bump_landed_counters(st, name, origin, src)
 
     # 质量事实：目标/轮数/汇总模型/缺陷，全部从账本读，不问模型
-    goal, rounds, model = "", {}, ""
-    try:
-        t = store.load(name)
-        goal = str(t.goal or "")
-        model = str(t.assembly_model or "")
-        # "infra_streak" 是连续故障计数（runner.INFRA_STREAK），不是阶段轮数；
-        # 字面量而不是 import：autonomy 不该为一把计数键牵出对 runner 的依赖。
-        rounds = {k: int(v) for k, v in (t.rounds or {}).items()
-                  if isinstance(v, (int, float)) and k != "infra_streak"}
-    except Exception:  # noqa: BLE001  # noqa: swallow（meta 读不到：产出账照记，质量格留空）
-        pass
+    goal, rounds, model = _load_integration_quality(store, name)
     defects = _review_defects(store, name)
     n_rounds = sum(v for k, v in rounds.items() if k != "legacy")
     st["landed_rounds"] = int(st.get("landed_rounds") or 0) + n_rounds
@@ -443,54 +461,80 @@ def _last_retry_fp(topic: str) -> str:
         return ""
 
 
+def _maybe_distill_failed_lesson(store, t, cfg: dict, log) -> None:
+    """重试用尽且尚未沉淀失败教训时，同步 distill 一次并记审计行。"""
+    if not (cfg.get("lessons") and not t.auto_lesson_at):
+        return
+    from agent_stack.flow import lessons as LS
+    r = LS.distill(store, t.name, kind="failed",
+                   life_dir=life_dir(),
+                   reason=t.closed_reason or "", log=log)
+    if r.get("ok") or r.get("why"):
+        store.set_phase(t.name, t.phase, auto_lesson_at=now())
+    _log_row({"kind": "auto_lesson", "topic": t.name,
+              "ok": bool(r.get("ok")),
+              "note": str(r.get("path") or r.get("why") or "")[:160]})
+
+
+def _close_partial_delivery(store, t, wss) -> tuple[str, dict] | None:
+    """有可交付产物且处于执行阶段：取消未完成部分并转组装评审。
+
+    返回原动作协议的 ``("return", payload)``；不满足条件返回 None。
+    """
+    ok_n = sum(1 for w in wss if w.ok)
+    if ok_n <= 0 or t.failed_at_phase != TopicPhase.RUNNING.value:
+        return None
+    missing = [w.id for w in wss if not w.ok]
+    for w in wss:
+        if not w.ok:
+            store.update_workstream(
+                t.name, w.id, state=WorkstreamState.CANCELLED.value,
+                evidence="执行重试用尽：未交付，等待整体评审")
+    from agent_stack.flow import intervention as IV
+    IV.review_set(store, t.name, IV.KEY_ASSEMBLY,
+                  f"未交付部分：{missing}。报告必须明确说明，不得改变原目标"
+                  "或声称完整交付；原目标未满足时终审必须拒绝。")
+    store.set_phase(t.name, TopicPhase.ASSEMBLING.value,
+                    closed_reason="", failed_at_phase="")
+    store.set_round(t.name, TopicPhase.ASSEMBLING.value, 0)
+    _log_row({"kind": "partial_review", "topic": t.name,
+              "ok": ok_n, "total": len(wss)})
+    return "return", {"kind": "partial_review", "topic": t.name}
+
+
+def _maybe_context_replan(store, t, wss) -> tuple[str, dict] | None:
+    """上下文耗尽且尚未重规划：保留产物、拆小目标后回到规划。"""
+    exhausted_context = any("CONTEXT_LIMIT" in w.evidence for w in wss)
+    if not (exhausted_context and not t.recovery_replanned):
+        return None
+    from agent_stack.flow import intervention as IV
+    store.set_phase(t.name, TopicPhase.PLANNING.value,
+                    recovery_replanned=True, rounds={},
+                    closed_reason="", failed_at_phase="")
+    IV.review_set(store, t.name, IV.KEY_PLAN,
+                  "上一轮因上下文交接到顶而失败。保留已落地产物，把未完成"
+                  "目标拆为更小写集与独立验收的部分；不得缩小原始需求。")
+    store.append_event(t.name, {"event": "recovery.replanned",
+                               "reason": "CONTEXT_LIMIT"})
+    return "return", {"kind": "replan", "topic": t.name}
+
+
 def _retry_exhausted_action(store: TopicStore, t, cfg: dict, cooldown: int,
                             max_retries: int, infra_fail: bool,
                             infra_run: int, log):
-    from agent_stack.flow import intervention as IV
     # 重试额度用尽 → 真正转人工之前，把失败吃透一次（教训层）
-    if cfg.get("lessons") and not t.auto_lesson_at:
-        from agent_stack.flow import lessons as LS
-        r = LS.distill(store, t.name, kind="failed",
-                       life_dir=life_dir(),
-                       reason=t.closed_reason or "", log=log)
-        if r.get("ok") or r.get("why"):
-            store.set_phase(t.name, t.phase, auto_lesson_at=now())
-        _log_row({"kind": "auto_lesson", "topic": t.name,
-                  "ok": bool(r.get("ok")),
-                  "note": str(r.get("path") or r.get("why") or "")[:160]})
+    _maybe_distill_failed_lesson(store, t, cfg, log)
     # 跳过续做闭环（2026-11-07 用户口径：不需要人的环节不存在）——
     # 重试额度用尽后只有两条路，都不等人：
     #   有可交付 → 取消未完成部分，部分交付关闭（跳过续做）；
     #   无可交付 → 重置计数 + 指数冷却（封顶 24h），继续自愈。
     wss = store.load_workstreams(t.name)
-    ok_n = sum(1 for w in wss if w.ok)
-    if ok_n > 0 and t.failed_at_phase == TopicPhase.RUNNING.value:
-        missing = [w.id for w in wss if not w.ok]
-        for w in wss:
-            if not w.ok:
-                store.update_workstream(
-                    t.name, w.id, state=WorkstreamState.CANCELLED.value,
-                    evidence="执行重试用尽：未交付，等待整体评审")
-        IV.review_set(store, t.name, IV.KEY_ASSEMBLY,
-                      f"未交付部分：{missing}。报告必须明确说明，不得改变原目标"
-                      "或声称完整交付；原目标未满足时终审必须拒绝。")
-        store.set_phase(t.name, TopicPhase.ASSEMBLING.value,
-                        closed_reason="", failed_at_phase="")
-        store.set_round(t.name, TopicPhase.ASSEMBLING.value, 0)
-        _log_row({"kind": "partial_review", "topic": t.name,
-                  "ok": ok_n, "total": len(wss)})
-        return "return", {"kind": "partial_review", "topic": t.name}
-    exhausted_context = any("CONTEXT_LIMIT" in w.evidence for w in wss)
-    if exhausted_context and not t.recovery_replanned:
-        store.set_phase(t.name, TopicPhase.PLANNING.value,
-                        recovery_replanned=True, rounds={},
-                        closed_reason="", failed_at_phase="")
-        IV.review_set(store, t.name, IV.KEY_PLAN,
-                      "上一轮因上下文交接到顶而失败。保留已落地产物，把未完成"
-                      "目标拆为更小写集与独立验收的部分；不得缩小原始需求。")
-        store.append_event(t.name, {"event": "recovery.replanned",
-                                   "reason": "CONTEXT_LIMIT"})
-        return "return", {"kind": "replan", "topic": t.name}
+    partial = _close_partial_delivery(store, t, wss)
+    if partial is not None:
+        return partial
+    replan = _maybe_context_replan(store, t, wss)
+    if replan is not None:
+        return replan
     resets = t.recovery_resets + 1
     if resets >= ESCALATE_AFTER_RESETS:
         _escalate_exhausted(store, t, resets, log=log)

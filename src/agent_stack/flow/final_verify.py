@@ -152,6 +152,54 @@ def _safe_rel(rel: str) -> str | None:
     return raw
 
 
+def _load_unit_manifest(agg: Path):
+    """优先读 evidence.json 的 manifest，缺失/非列表时回退 manifest.json.files。"""
+    evidence = read_json(agg / "evidence.json", {}, errors="replace")
+    manifest = evidence.get("manifest") if isinstance(evidence, dict) else None
+    if isinstance(manifest, list):
+        return manifest
+    man = read_json(agg / "manifest.json", {}, errors="replace")
+    files = man.get("files") if isinstance(man, dict) else None
+    return files if isinstance(files, list) else None
+
+
+def _overlay_one_row(row, agg: Path, snapshot: Path) -> bool:
+    """叠加单个 manifest 行；非法路径/越界/链接/IO 失败一律跳过（返回 False）。"""
+    if not isinstance(row, dict):
+        return False
+    rel = _safe_rel(str(row.get("path") or ""))
+    src_rel = _safe_rel(str(row.get("snapshot") or row.get("path") or ""))
+    if not rel or not src_rel:
+        return False
+    src = agg / src_rel
+    try:
+        src_root = agg.resolve()
+        snap_root = snapshot.resolve()
+        if src.is_symlink() or not src.is_file():
+            return False
+        if not src.resolve().is_relative_to(src_root):
+            return False
+        dst = snapshot / rel
+        if dst.is_symlink() or not snap_root.is_dir():
+            return False
+        # 逐段拒绝符号链接父目录：否则快照里既有链接会被 copyfile
+        # 跟随写到快照外；Windows 反斜杠路径也已在 _safe_rel 拒绝。
+        cur = snapshot
+        for part in Path(rel).parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise OSError(f"父目录是链接：{part}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.parent.resolve().is_relative_to(snap_root):
+            return False
+        if dst.is_symlink():
+            return False
+        shutil.copyfile(src, dst)
+        return True
+    except OSError:  # noqa: swallow（单个产物叠加失败不阻断复验，manifest sha 检查另行把关）
+        return False
+
+
 def _overlay_artifacts(topics, topic: str, snapshot: Path) -> int:
     """把各 Unit 聚合 manifest 的交付产物叠加进快照（交付形态）。
 
@@ -162,47 +210,12 @@ def _overlay_artifacts(topics, topic: str, snapshot: Path) -> int:
     copied = 0
     for unit in _active_units(topics, topic):
         agg = tdir / "nodes" / unit.unit_id / "phase3_aggregated"
-        evidence = read_json(agg / "evidence.json", {}, errors="replace")
-        manifest = evidence.get("manifest") if isinstance(evidence, dict) else None
-        if not isinstance(manifest, list):
-            man = read_json(agg / "manifest.json", {}, errors="replace")
-            manifest = man.get("files") if isinstance(man, dict) else None
-        if not isinstance(manifest, list):
+        manifest = _load_unit_manifest(agg)
+        if manifest is None:
             continue
         for row in manifest[:200]:
-            if not isinstance(row, dict):
-                continue
-            rel = _safe_rel(str(row.get("path") or ""))
-            src_rel = _safe_rel(str(row.get("snapshot") or row.get("path") or ""))
-            if not rel or not src_rel:
-                continue
-            src = agg / src_rel
-            try:
-                src_root = agg.resolve()
-                snap_root = snapshot.resolve()
-                if src.is_symlink() or not src.is_file():
-                    continue
-                if not src.resolve().is_relative_to(src_root):
-                    continue
-                dst = snapshot / rel
-                if dst.is_symlink() or not snap_root.is_dir():
-                    continue
-                # 逐段拒绝符号链接父目录：否则快照里既有链接会被 copyfile
-                # 跟随写到快照外；Windows 反斜杠路径也已在 _safe_rel 拒绝。
-                cur = snapshot
-                for part in Path(rel).parts[:-1]:
-                    cur = cur / part
-                    if cur.is_symlink():
-                        raise OSError(f"父目录是链接：{part}")
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if not dst.parent.resolve().is_relative_to(snap_root):
-                    continue
-                if dst.is_symlink():
-                    continue
-                shutil.copyfile(src, dst)
+            if _overlay_one_row(row, agg, snapshot):
                 copied += 1
-            except OSError:  # noqa: swallow（单个产物叠加失败不阻断复验，manifest sha 检查另行把关）
-                continue
     return copied
 
 
@@ -500,6 +513,52 @@ def failures(result: dict) -> list[dict]:
             and not r.get("env_failure") and not r.get("censored")]
 
 
+def _passed_count(rows) -> int:
+    """统计显式通过的命令行数。"""
+    return sum(1 for r in rows if r.get("ok"))
+
+
+def _summary_suffix(result: dict) -> str:
+    """头部括号内的附加披露：holdout 摘要/快照降级/holdout 生成降级。"""
+    suffix = ""
+    if result.get("holdout_sha256"):
+        suffix += f" sha256={str(result.get('holdout_sha256'))[:12]}…"
+    if result.get("degraded"):
+        suffix += "，快照降级"
+    if result.get("holdout_degraded"):
+        suffix += "，holdout 生成降级（无隐藏判据）"
+    return suffix
+
+
+def _command_mark(r: dict) -> str:
+    """单行状态标记：通过/环境失败/截断/普通失败。"""
+    if r.get("ok"):
+        return "✓"
+    if r.get("env_failure"):
+        return "环境"
+    if r.get("censored"):
+        return "截断"
+    return "✗"
+
+
+def _command_label(r: dict) -> str:
+    """命令展示标签：holdout 只给隔离说明，其余截断命令原文。"""
+    if r.get("source") == "holdout":
+        return "holdout 判据（原文隔离）"
+    return str(r.get("command") or "")[:80]
+
+
+def _format_command_row(r) -> str | None:
+    """格式化一条命令行；非 dict 行返回 None 跳过。"""
+    if not isinstance(r, dict):
+        return None
+    line = (f"- [{_command_mark(r)}] unit={r.get('unit') or '-'} "
+            f"{_command_label(r)}")
+    if r.get("rc") is not None:
+        line += f" rc={r.get('rc')}"
+    return line
+
+
 def prompt_text(result: dict) -> str:
     """给 F1 材料的复验摘要（holdout 不露原文）。"""
     if not isinstance(result, dict) or not result:
@@ -507,24 +566,15 @@ def prompt_text(result: dict) -> str:
     rows = result.get("commands") or []
     lines = [
         f"干净快照复验：{'全过' if result.get('ok') else '未全过'}"
-        f"（{sum(1 for r in rows if r.get('ok'))}/{len(rows)} 条，"
+        f"（{_passed_count(rows)}/{len(rows)} 条，"
         f"holdout {result.get('holdout_count') or 0} 条"
-        + (f" sha256={str(result.get('holdout_sha256'))[:12]}…"
-           if result.get("holdout_sha256") else "")
-        + ("，快照降级" if result.get("degraded") else "")
-        + ("，holdout 生成降级（无隐藏判据）"
-           if result.get("holdout_degraded") else "")
+        + _summary_suffix(result)
         + "）——控制面确定性重跑，任一产物失败不得 accept。"
     ]
     for r in rows[:12]:
-        if not isinstance(r, dict):
-            continue
-        mark = "✓" if r.get("ok") else ("环境" if r.get("env_failure")
-                                        else ("截断" if r.get("censored") else "✗"))
-        label = ("holdout 判据（原文隔离）" if r.get("source") == "holdout"
-                 else str(r.get("command") or "")[:80])
-        lines.append(f"- [{mark}] unit={r.get('unit') or '-'} {label}"
-                     + (f" rc={r.get('rc')}" if r.get("rc") is not None else ""))
+        line = _format_command_row(r)
+        if line is not None:
+            lines.append(line)
     return "\n".join(lines)
 
 

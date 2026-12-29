@@ -312,6 +312,37 @@ def calibration_quality(model: str) -> dict:
     return cache["models"].get(model, {"samples": 0, "detection": None, "false_reject": None})
 
 
+def _quality_delta(kind: str, model: str) -> float:
+    """按本 kind 实测成功率给质量压位（负补偿封顶 2 位）；样本不足/中性为 0。"""
+    if not kind:
+        return 0.0
+    ok, calls = kind_quality(kind, model)
+    if calls < MIN_SAMPLES:
+        return 0.0
+    if ok < 0.4:
+        return 15.0
+    if ok < 0.6:
+        return (0.6 - ok) * 10.0
+    if ok >= 0.8:
+        return -min(2.0, (ok - 0.8) * 8.0)
+    return 0.0
+
+
+def _calibration_delta(model: str) -> float:
+    """终审类校准：误拒率/漏检率超阈值各加 4 位，样本不足为 0。"""
+    calibrated = calibration_quality(model)
+    if calibrated["samples"] < 20:
+        return 0.0
+    delta = 0.0
+    false_reject = calibrated["false_reject"]
+    if false_reject is not None and false_reject > 0.5:
+        delta += 4.0
+    detection = calibrated["detection"]
+    if detection is not None and detection < 0.5:
+        delta += 4.0
+    return delta
+
+
 def _penalty(model: str, provider: str, kind: str,
              last_use: dict[str, float] | None = None,
              bursts: dict[str, int] | None = None) -> float:
@@ -351,26 +382,12 @@ def _penalty(model: str, provider: str, kind: str,
              else provider_burst(provider))
     if burst > PROVIDER_SOFT_BURST:
         pen += min(8.0 * spread_k, (burst - PROVIDER_SOFT_BURST) * 1.2 * spread_k)
-    if kind:
-        ok, calls = kind_quality(kind, model)
-        if calls >= MIN_SAMPLES:
-            if ok < 0.4:
-                # 质量硬压：无论什么 kind，<40% 成功率的臂都该被跳过
-                pen += 15.0
-            elif ok < 0.6:
-                pen += (0.6 - ok) * 10.0
-            elif ok >= 0.8:
-                # 正向补偿：全局 reliability 跨 kind 记账——一个 review 上
-                # 常败的模型在 code 上可能 100%。这里把"本 kind 实测很稳"
-                # 的那部分还给排序（负压封顶 2 位，不越过能力档）。
-                pen -= min(2.0, (ok - 0.8) * 8.0)
+    # 质量硬压/补偿：<40% 成功率的臂无论什么 kind 都该被跳过；
+    # 正向补偿把"本 kind 实测很稳"的部分还给排序（负压封顶 2 位）。
+    pen += _quality_delta(kind, model)
     if is_review:
-        calibrated = calibration_quality(model)
-        if calibrated["samples"] >= 20:
-            if calibrated["false_reject"] is not None and calibrated["false_reject"] > 0.5:
-                pen += 4.0
-            if calibrated["detection"] is not None and calibrated["detection"] < 0.5:
-                pen += 4.0
+        # 终审类额外看误拒率/漏检率（样本足够才计）。
+        pen += _calibration_delta(model)
     return max(-2.0, pen)
 
 

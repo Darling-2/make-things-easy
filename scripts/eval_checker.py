@@ -63,37 +63,71 @@ def evaluate(model: str, *, complete=None, should_stop=None) -> dict:
             "scope": "four synthetic fixtures, not a production reliability estimate"}
 
 
-def absorb() -> dict:
-    from agent_stack.gateways.model import policy, providers, rateplan
+def _high_priority_open() -> bool:
+    """是否仍有 P0-P2 未关闭 Topic（吸收调用的让路条件）。"""
     from agent_stack.store.topic import TopicStore
-    if any(t.priority <= 2 for t in TopicStore().open_topics()):
-        return {"skipped": "P0-P2 优先，未发吸收调用"}
-    candidates = []
+    return any(t.priority <= 2 for t in TopicStore().open_topics())
+
+
+def _is_direct_free_row(row: dict, provider) -> bool:
+    """仅直连、非 router、且标记免费的模型行才参与余量核算。"""
+    return (not provider.router
+            and provider.direct
+            and row.get("free") is True)
+
+
+def _minute_has_room(minute: dict, cases_n: int) -> bool:
+    """rpm 窗口剩余是否够 3 倍用例 + 25% 余量；未知容量/剩余视为不可核算。"""
+    if minute["remaining"] is None or minute["cap"] is None:
+        return False
+    return minute["remaining"] >= cases_n * 3 + minute["cap"] * 0.25
+
+
+def _day_has_room(day: dict, cases_n: int) -> bool:
+    """rpd 窗口有余量才通过；未设日容量（cap=None）时不拦截。"""
+    if day["cap"] is None:
+        return True
+    if day["remaining"] is None:
+        return False
+    return day["remaining"] >= cases_n * 3 + day["cap"] * 0.25
+
+
+def _has_unknown_time_window(windows: dict) -> bool:
+    """任一时间窗有容量却无剩余量（聚合器未知额度）即视为不可核算。"""
+    return any(w["cap"] is not None and w["remaining"] is None
+               for k, w in windows.items() if k.startswith("t"))
+
+
+def _eligible_candidates() -> list[tuple[float, str]]:
+    """列出可核算直连免费余量的候选，元素为 (预计重置秒数, 模型名)。"""
+    from agent_stack.gateways.model import policy, providers, rateplan
+    cases_n = len(CASES)
+    candidates: list[tuple[float, str]] = []
     for row in policy.available(kind="review"):
         model = str(row.get("model") or "")
         label = str(row.get("provider") or "")
         provider = providers.resolve(model, label)
-        if provider.router or not provider.direct or row.get("free") is not True:
+        if not _is_direct_free_row(row, provider):
             continue
         windows = rateplan.windows(model, label)
-        minute = windows["rpm"]
-        if minute["remaining"] is None or minute["cap"] is None:
+        if not _minute_has_room(windows["rpm"], cases_n):
             continue
-        if minute["remaining"] < len(CASES) * 3 + minute["cap"] * 0.25:
+        if not _day_has_room(windows["rpd"], cases_n):
             continue
-        day = windows["rpd"]
-        if day["cap"] is not None and (day["remaining"] is None
-                or day["remaining"] < len(CASES) * 3 + day["cap"] * 0.25):
+        if _has_unknown_time_window(windows):
             continue
-        if any(w["cap"] is not None and w["remaining"] is None
-               for k, w in windows.items() if k.startswith("t")):
-            continue
-        candidates.append((day["reset_in_s"] or 86400, model))
+        candidates.append((windows["rpd"]["reset_in_s"] or 86400, model))
+    return candidates
+
+
+def absorb() -> dict:
+    if _high_priority_open():
+        return {"skipped": "P0-P2 优先，未发吸收调用"}
+    candidates = _eligible_candidates()
     if not candidates:
         return {"skipped": "无可核的直连免费余量；聚合器未知额度不视为闲置"}
     model = min(candidates)[1]
-    result = evaluate(model, should_stop=lambda: any(
-        t.priority <= 2 for t in TopicStore().open_topics()))
+    result = evaluate(model, should_stop=_high_priority_open)
     JsonState(config.LIFE / "eval").append("checker-calibration.jsonl", result)
     return result
 

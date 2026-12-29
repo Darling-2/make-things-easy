@@ -281,6 +281,62 @@ def _next_earliest(st: dict, cfg: dict) -> str:
 
 
 # ── 知识库：探索者不该每次都从零开始 ────────────────────────
+def _score_knowledge_file(f: Path, words: list[str]):
+    """读单个知识文件并算覆盖度；读失败或零命中返回 None（跳过）。
+
+    文件名命中加倍（命名是最强的自我标注），正文命中计 1.0。
+    """
+    try:
+        text = f.read_text(encoding="utf-8", errors="replace")
+    except OSError:  # noqa: swallow（单个文件读不到就跳过：少一条参考，不是失败）
+        return None
+    head = text[:600].lower()
+    stem_l = f.stem.lower()
+    hit = 0.0
+    for w in words:
+        if w in stem_l:
+            hit += 2.0
+        elif w in head:
+            hit += 1.0
+    score = hit / len(words)      # 覆盖度：命中比例，不是命中次数
+    if score <= 0:
+        return None
+    return score, f.stem, text.strip()
+
+
+def _format_knowledge_pieces(scored: list, limit: int,
+                            max_chars: int) -> list[str]:
+    """按相关度顺序拼知识片段，总字符超预算即停止。"""
+    out: list[str] = []
+    used = 0
+    for _, stem, text in scored[:limit]:
+        if used >= max_chars:
+            break
+        piece = f"- {stem}：{text[:280]}"
+        out.append(piece)
+        used += len(piece)
+    return out
+
+
+def _record_knowledge_hits(scored: list, limit: int) -> None:
+    """把本次命中写进 state.knowledge_hits（失败不阻断检索）。
+
+    记忆生命周期：长期没人命中的条目在 status 里可见。只保留最近 80 条。
+    """
+    try:
+        st = load_state()
+        hits = st.get("knowledge_hits") or {}
+        for _, stem, _ in scored[:limit]:
+            e = hits.get(stem) or {"n": 0}
+            e["n"] = int(e.get("n") or 0) + 1
+            e["last"] = now()
+            hits[stem] = e
+        st["knowledge_hits"] = dict(list(hits.items())[-80:])
+        _save(st)
+    except (OSError, ValueError, TypeError):  # noqa: swallow（命中计数写失败不能阻断规划检索）
+        pass
+
+
 def knowledge_context(seed: str, *, limit: int = 3,
                       max_chars: int = 900) -> str:
     """从 `~/life/knowledge/*.md` 里挑与种子相关的沉淀，喂给探索者当起点。
@@ -308,47 +364,16 @@ def knowledge_context(seed: str, *, limit: int = 3,
     words = _tokenize(seed)
     if not words:
         return ""
+    limit_n = max(0, int(limit))
     scored: list[tuple[float, str, str]] = []
     for f in files:
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:  # noqa: swallow（单个文件读不到就跳过：少一条参考，不是失败）
-            continue
-        head = text[:600].lower()
-        stem_l = f.stem.lower()
-        hit = 0.0
-        for w in words:
-            if w in stem_l:
-                hit += 2.0            # 文件名命中加倍（命名是最强的自我标注）
-            elif w in head:
-                hit += 1.0
-        score = hit / len(words)      # 覆盖度：命中比例，不是命中次数
-        if score <= 0:
-            continue
-        scored.append((score, f.stem, text.strip()))
+        item = _score_knowledge_file(f, words)
+        if item is not None:
+            scored.append(item)
     scored.sort(key=lambda x: (-x[0], x[1]))
-    out = []
-    used = 0
-    for _, stem, text in scored[:max(0, int(limit))]:
-        if used >= max_chars:
-            break
-        piece = f"- {stem}：{text[:280]}"
-        out.append(piece)
-        used += len(piece)
+    out = _format_knowledge_pieces(scored, limit_n, max_chars)
     if out:
-        # 命中计数（记忆生命周期：长期没人命中的条目在 status 里可见）
-        try:
-            st = load_state()
-            hits = st.get("knowledge_hits") or {}
-            for _, stem, _ in scored[:max(0, int(limit))]:
-                e = hits.get(stem) or {"n": 0}
-                e["n"] = int(e.get("n") or 0) + 1
-                e["last"] = now()
-                hits[stem] = e
-            st["knowledge_hits"] = dict(list(hits.items())[-80:])
-            _save(st)
-        except (OSError, ValueError, TypeError):  # noqa: swallow（命中计数写失败不能阻断规划检索）
-            pass
+        _record_knowledge_hits(scored, limit_n)
     if not out:
         return ""
     header = "知识库里与此相关的既有沉淀（先读它们，别重复查已经查过的结论）："

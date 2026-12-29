@@ -219,13 +219,113 @@ def _intake_root_stamp(cur, uid: str, ul: dict) -> dict:
     return stamp
 
 
+def _stage_intake_journal(store: TopicStore, tname: str,
+                          journal: dict, stage: str, **extra) -> None:
+    """更新受理 journal 阶段并落盘（崩溃续提的进度事实）。"""
+    journal.update(stage=stage, **extra)
+    _write_journal(store, tname, journal)
+
+
+def _finish_intake_preempt(store: TopicStore, tname: str, log,
+                           journal: dict, created: bool,
+                           priority: int) -> list[str]:
+    """补完低优先级 topic 抢占并把 journal 标 complete；已做过则读旧记录。"""
+    preempted = list(journal.get("preempted") or [])
+    if created and not journal.get("preempt_done"):
+        preempted = store.pause_lower(tname, priority)
+        if preempted:
+            log(f"  ⬡ {tname} 抢占 {len(preempted)} 个低优先级 topic："
+                f"{'、'.join(preempted[:3])}")
+    _stage_intake_journal(store, tname, journal, "complete",
+                         preempt_done=True, preempted=preempted,
+                         complete=True)
+    return preempted
+
+
+def _intake_journal_resume(store: TopicStore, tname: str, goal_sha: str,
+                           idempotency_key: str, log):
+    """读取/初始化受理 journal，判定崩溃续提与目标一致性。
+
+    返回 ``(journal, resuming, created)``：未完成 journal 且 goal 不一致时
+    直接拒绝覆盖；续提时 created 以 journal 记录为准。
+    """
+    journal = read_json_object(_journal_path(store, tname))
+    resuming = bool(journal) and not journal.get("complete") \
+        and str(journal.get("goal_sha") or "") == goal_sha
+    if journal and not journal.get("complete") and not resuming:
+        raise RuntimeError(
+            f"topic {tname} 有未完成的受理 journal 且目标不一致；"
+            "拒绝覆盖，先人工核对 intake-journal.json")
+    if resuming:
+        created = bool(journal.get("created"))
+        log(f"  ⬡ {tname} 受理 journal 未完成（stage="
+            f"{journal.get('stage')}），续完未尽步骤")
+    else:
+        created = not store.exists(tname)
+        journal = {"version": 1, "goal_sha": goal_sha, "created": created,
+                   "stage": "started", "preempt_done": not created,
+                   "preempted": [], "complete": False,
+                   "idempotency_key": idempotency_key}
+        # journal 先于 create 落盘：create 后崩溃，created 事实不丢。
+        _write_journal(store, tname, journal)
+    return journal, resuming, created
+
+
+def _ensure_intake_workspace(store: TopicStore, tname: str) -> None:
+    """提交时即建项目工作区；失败转 RuntimeError（与原内联一致）。"""
+    try:
+        store.ensure_workspace(tname)
+    except OSError as exc:
+        raise RuntimeError(f"建工作区失败：{exc}") from exc
+
+
+def _accept_quad_root(store: TopicStore, tname: str, cur, goal: str,
+                      uid: str, ul: dict, log, journal: dict,
+                      created: bool) -> "IntakeResult":
+    """received 阶段的 Quad 根 Unit 落账：已盖戳则幂等补建，否则盖章建根。
+
+    两条路径都补完抢占并返回统一的 IntakeResult。
+    """
+    from agent_stack.flow.engine_const import QUAD_ENGINE
+    from agent_stack.store.quad import QuadStore
+    if cur.engine_version == QUAD_ENGINE \
+            and str(cur.unit_id or "").strip():
+        # 已盖 Quad 戳的 received topic：init_root 幂等（已存在原样返回），
+        # 不重写预算/事件——续提不是重新受理。崩溃续提时 created 以
+        # journal 为准，未做的 pause_lower 在这里补完。
+        QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
+        _stage_intake_journal(store, tname, journal, "rooted")
+        preempted = _finish_intake_preempt(
+            store, tname, log, journal, created, cur.priority)
+        return IntakeResult(topic=store.load(tname), created=created,
+                            priority=cur.priority, preempted=preempted,
+                            source="quad_unit")
+    stamp = _intake_root_stamp(cur, uid, ul)
+    store.set_phase(tname, TopicPhase.RECEIVED.value, **stamp)
+    _stage_intake_journal(store, tname, journal, "stamped")
+    QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
+    _stage_intake_journal(store, tname, journal, "rooted")
+    store.append_event(tname, {"event": "intake.cutover", "path": "quad_unit"})
+    log(f"  ⬡ Quad-Step：{tname} 已建立根 Unit（INIT）")
+    # 人/外部同为 P0：新任务到达即把在跑的更低优先级 topic 标记为暂停
+    # （只标记不打断，让位发生在阶段边界；与外部入口同一份 store 实现）。
+    # journal 保证崩溃后重提能补完这一步，且不重复抢占。
+    preempted = _finish_intake_preempt(
+        store, tname, log, journal, created, cur.priority)
+    return IntakeResult(topic=store.load(tname), created=created,
+                        priority=store.load(tname).priority,
+                        preempted=preempted, source="quad_unit")
+
+
 def _intake_existing_result(store: TopicStore, tname: str, cur, created: bool,
-                            resuming: bool, stage, finish_preempt) -> "IntakeResult":
+                            resuming: bool, journal: dict, log) -> "IntakeResult":
     from agent_stack.flow.engine_const import QUAD_ENGINE
     source = "quad_unit" if cur.engine_version == QUAD_ENGINE else "unit_container"
-    preempted = finish_preempt(cur.priority) if resuming else []
+    preempted = _finish_intake_preempt(
+        store, tname, log, journal, created, cur.priority) if resuming else []
     if not resuming:
-        stage("complete", complete=True)
+        _stage_intake_journal(store, tname, journal, "complete",
+                              complete=True)
     return IntakeResult(topic=store.load(tname), created=created,
                         priority=cur.priority, preempted=preempted,
                         source=source)
@@ -263,52 +363,14 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
         # 返回终态账本，不改写。
         tname = _force_new_topic_name(store, tname, idempotency_key)
     goal_sha = _goal_sha(goal)
-    journal = read_json_object(_journal_path(store, tname))
-    resuming = bool(journal) and not journal.get("complete") \
-        and str(journal.get("goal_sha") or "") == goal_sha
-    if journal and not journal.get("complete") and not resuming:
-        raise RuntimeError(
-            f"topic {tname} 有未完成的受理 journal 且目标不一致；"
-            "拒绝覆盖，先人工核对 intake-journal.json")
-    if resuming:
-        # 崩溃续提：created 事实以 journal 为准（meta 已存在不等于
-        # 受理完成），未尽步骤（尤其 pause_lower）在下面补完。
-        created = bool(journal.get("created"))
-        log(f"  ⬡ {tname} 受理 journal 未完成（stage="
-            f"{journal.get('stage')}），续完未尽步骤")
-    else:
-        created = not store.exists(tname)
-        journal = {"version": 1, "goal_sha": goal_sha, "created": created,
-                   "stage": "started", "preempt_done": not created,
-                   "preempted": [], "complete": False,
-                   "idempotency_key": idempotency_key}
-        # journal 先于 create 落盘：create 后崩溃，created 事实不丢。
-        _write_journal(store, tname, journal)
-
-    def _stage(stage: str, **extra) -> None:
-        journal.update(stage=stage, **extra)
-        _write_journal(store, tname, journal)
-
-    def _finish_preempt(priority: int) -> list[str]:
-        """补完抢占并把 journal 标 complete；已做过则返回 journal 记录。"""
-        preempted = list(journal.get("preempted") or [])
-        if created and not journal.get("preempt_done"):
-            preempted = store.pause_lower(tname, priority)
-            if preempted:
-                log(f"  ⬡ {tname} 抢占 {len(preempted)} 个低优先级 topic："
-                    f"{'、'.join(preempted[:3])}")
-        _stage("complete", preempt_done=True, preempted=preempted,
-               complete=True)
-        return preempted
+    journal, resuming, created = _intake_journal_resume(
+        store, tname, goal_sha, idempotency_key, log)
 
     existed = store.exists(tname)
     topic = store.create(tname, goal, tag) if created else store.load(tname)
-    _stage("created")
+    _stage_intake_journal(store, tname, journal, "created")
     # 工作区必须在**提交时**就建出来（同经典路径的理由）。
-    try:
-        store.ensure_workspace(tname)
-    except OSError as exc:
-        raise RuntimeError(f"建工作区失败：{exc}") from exc
+    _ensure_intake_workspace(store, tname)
     if created and not existed:
         # 只给真正新建的 topic 盖 received；崩溃续提时 topic 可能已被
         # runner 推进，绝不能 set_phase 打回起点。
@@ -321,7 +383,7 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
         # 不能因为 runner 已推进就把 pause_lower 漏掉——补完再返回。
         log(f"  ⬡ D2 切换闸开：{tname} 已在容器链上（{cur.phase}），原样返回")
         return _intake_existing_result(
-            store, tname, cur, created, resuming, _stage, _finish_preempt)
+            store, tname, cur, created, resuming, journal, log)
     cur = _intake_apply_delivery(store, tname, cur, created, delivery, log)
     # 任务书：把一句高级目标落成可验收的交付合同（目标/交付物/验收标准/
     # 默认假设/质量 rubric/DoD）。确定性构建、幂等落盘；C1/C4/F1 与交付包
@@ -329,33 +391,52 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     from agent_stack.flow import task_brief as TB
     TB.ensure_brief(store, tname, goal=goal,
                     delivery=dict(cur.delivery or {}), log=log)
-    _stage("briefed")
+    _stage_intake_journal(store, tname, journal, "briefed")
     uid = str(cur.unit_id or "") or uuid.uuid4().hex
-    if cur.engine_version == QUAD_ENGINE \
-            and str(cur.unit_id or "").strip():
-        # 已盖 Quad 戳的 received topic：init_root 幂等（已存在原样返回），
-        # 不重写预算/事件——续提不是重新受理。崩溃续提时 created 以
-        # journal 为准，未做的 pause_lower 在这里补完。
-        QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
-        _stage("rooted")
-        preempted = _finish_preempt(cur.priority)
-        return IntakeResult(topic=store.load(tname), created=created,
-                            priority=cur.priority, preempted=preempted,
-                            source="quad_unit")
-    stamp = _intake_root_stamp(cur, uid, ul)
-    store.set_phase(tname, TopicPhase.RECEIVED.value, **stamp)
-    _stage("stamped")
-    QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
-    _stage("rooted")
-    store.append_event(tname, {"event": "intake.cutover", "path": "quad_unit"})
-    log(f"  ⬡ Quad-Step：{tname} 已建立根 Unit（INIT）")
-    # 人/外部同为 P0：新任务到达即把在跑的更低优先级 topic 标记为暂停
-    # （只标记不打断，让位发生在阶段边界；与外部入口同一份 store 实现）。
-    # journal 保证崩溃后重提能补完这一步，且不重复抢占。
-    preempted = _finish_preempt(cur.priority)
-    return IntakeResult(topic=store.load(tname), created=created,
-                        priority=store.load(tname).priority, preempted=preempted,
-                        source="quad_unit")
+    return _accept_quad_root(
+        store, tname, cur, goal, uid, ul, log, journal, created)
+
+def _submit_with_idempotency_key(*, key: str, goal: str, candidate: str,
+                                 payload_sha: str, store: TopicStore,
+                                 submit_locked):
+    """带幂等 key 的提交：同 payload 续提/完成回执，异 payload 当场拒绝。
+
+    intent 先落盘，崩溃后同 key 重提可续走受理；完成后把结果写 done 记录。
+    ``submit_locked(force_new)`` 是候选名锁内的实际受理回调。
+    """
+    key_sha = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    index_path = store.root / ".intake-idempotency" / f"{key_sha}.json"
+    with _file_lock(store.root / ".intake-idempotency.lock"):
+        record = read_json_object(index_path)
+        if record and str(record.get("payload_sha") or "") != payload_sha:
+            raise ValueError(
+                "idempotency_key 已被另一个 payload 使用；"
+                "同 key 只能重提同一任务，换任务请换 key")
+        if record and record.get("state") == "done" \
+                and store.exists(str(record.get("topic") or "")):
+            topic = store.load(str(record["topic"]))
+            return IntakeResult(
+                topic=topic, created=False, priority=topic.priority,
+                preempted=[], source=str(record.get("source") or "quad_unit"))
+        if record:
+            force_new = bool(record.get("force_new"))
+        else:
+            cur = store.load(candidate) \
+                if store.exists(candidate) else None
+            force_new = bool(
+                cur is not None
+                and cur.phase in _TERMINAL_PHASES
+                and str(cur.goal or "").strip() == goal)
+            atomic_json(index_path, {
+                "payload_sha": payload_sha, "state": "intent",
+                "force_new": force_new, "candidate": candidate})
+        result = submit_locked(force_new)
+        atomic_json(index_path, {
+            "payload_sha": payload_sha, "state": "done",
+            "force_new": force_new, "candidate": candidate,
+            "topic": result.topic.name, "source": result.source})
+        return result
+
 
 def submit(goal: str, *, origin: str, submitted_by: str = "",
            channel: str = "", note: str = "", name: str = "",
@@ -445,42 +526,10 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
     if not key:
         result = _submit_locked(False)
     else:
-        # 幂等索引：key 全局锁串行化带 key 的提交（同 key 异目标
-        # 落不同候选锁，必须在这一层先判冲突）。intent 先落盘：
-        # 受理中途崩溃，同 key 同 payload 重提续走受理（journal
-        # 续完），同 key 异 payload 当场报错。
-        key_sha = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        index_path = store.root / ".intake-idempotency" / f"{key_sha}.json"
-        with _file_lock(store.root / ".intake-idempotency.lock"):
-            record = read_json_object(index_path)
-            if record and str(record.get("payload_sha") or "") != payload_sha:
-                raise ValueError(
-                    "idempotency_key 已被另一个 payload 使用；"
-                    "同 key 只能重提同一任务，换任务请换 key")
-            if record and record.get("state") == "done" \
-                    and store.exists(str(record.get("topic") or "")):
-                topic = store.load(str(record["topic"]))
-                result = IntakeResult(
-                    topic=topic, created=False, priority=topic.priority,
-                    preempted=[], source=str(record.get("source") or "quad_unit"))
-            else:
-                if record:
-                    force_new = bool(record.get("force_new"))
-                else:
-                    cur = store.load(candidate) \
-                        if store.exists(candidate) else None
-                    force_new = bool(
-                        cur is not None
-                        and cur.phase in _TERMINAL_PHASES
-                        and str(cur.goal or "").strip() == goal)
-                    atomic_json(index_path, {
-                        "payload_sha": payload_sha, "state": "intent",
-                        "force_new": force_new, "candidate": candidate})
-                result = _submit_locked(force_new)
-                atomic_json(index_path, {
-                    "payload_sha": payload_sha, "state": "done",
-                    "force_new": force_new, "candidate": candidate,
-                    "topic": result.topic.name, "source": result.source})
+        result = _submit_with_idempotency_key(
+            key=key, goal=goal, candidate=candidate,
+            payload_sha=payload_sha, store=store,
+            submit_locked=_submit_locked)
     # 结构化受理事件（obslog）：goal 原文不进日志，只记 topic 与路由事实。
     OBS.log_event(OBS.get_logger(__name__), "intake.accepted",
                   topic=result.topic.name, created=result.created,

@@ -279,16 +279,7 @@ def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
         if u.unit_id != ctx.root_id:
             store.adjust_usage(u.unit_id, calls=1)
     except BaseException as exc:
-        # 回滚：Topic 租约（若已落）释放 + 全局日账退 calls/预留。
-        try:
-            store.adjust_usage(ctx.root_id, calls=-1,
-                               settle_reservation_id=rid)
-        except Exception:  # noqa: BLE001  # noqa: swallow（租约未落时回滚无事可做，原始异常优先）
-            pass
-        try:
-            store.global_settle(rid, actual_tokens=0, refund_call=True)
-        except Exception:  # noqa: BLE001  # noqa: swallow（全局回滚失败留租约待回收，原始异常优先）
-            pass
+        _compensate_failed_reservation(store, ctx.root_id, rid)
         if isinstance(exc, RuntimeError) \
                 and str(exc).startswith("budget:"):
             raise QuadBudgetExceeded(str(exc).split(":", 1)[1]) from exc
@@ -297,26 +288,124 @@ def _reserve_call(ctx: QuadContext, u: QuadUnit, role: str, *,
                    "tokens": int(cur.get("reserved_tokens_delta") or 0),
                    "active_s": float(cur.get("reserved_active_s_delta") or 0),
                    "global_tokens": int(g.get("tokens") or 0)}
+    _emit_reservation_events(store, ctx.root_id, u.unit_id, role, rid,
+                             cur, g, reservation)
+    return reservation
+
+
+def _compensate_failed_reservation(store, root_id: str, rid: str) -> None:
+    """预留中途失败：回滚 Topic 租约并退全局日账 calls/预留（失败不盖原始异常）。"""
+    try:
+        store.adjust_usage(root_id, calls=-1, settle_reservation_id=rid)
+    except Exception:  # noqa: BLE001  # noqa: swallow（租约未落时回滚无事可做，原始异常优先）
+        pass
+    try:
+        store.global_settle(rid, actual_tokens=0, refund_call=True)
+    except Exception:  # noqa: BLE001  # noqa: swallow（全局回滚失败留租约待回收，原始异常优先）
+        pass
+
+
+def _emit_reservation_events(store, root_id: str, unit_id: str, role: str,
+                             rid: str, cur: dict, g: dict,
+                             reservation: dict) -> None:
+    """把残留租约回收与本次预留落事件；事件失败不影响已生效预留。"""
     try:
         for row in cur.get("reclaimed_reservations") or []:
-            store.append_event(ctx.root_id, {
+            store.append_event(root_id, {
                 "event": "unit.budget.reservation_reclaimed",
                 "reservation_id": row.get("id", ""), "role": row.get("role", ""),
                 "tokens": row.get("tokens", 0),
                 "legacy": bool(row.get("legacy"))})
         for row in g.get("reclaimed") or []:
-            store.append_event(ctx.root_id, {
+            store.append_event(root_id, {
                 "event": "unit.budget.global_reservation_reclaimed",
                 "reservation_id": row.get("id", ""),
                 "tokens": row.get("tokens", 0)})
-        store.append_event(u.unit_id, {
+        store.append_event(unit_id, {
             "event": "unit.budget.reserve", "role": role,
             "reservation_id": rid, "calls": cur["calls"],
             "reserved_tokens": reservation["tokens"],
             "reserved_active_s": reservation["active_s"]})
     except Exception:  # noqa: BLE001  # noqa: swallow（事件落账失败不能泄漏已生效预留）
         pass
-    return reservation
+
+
+def _settle_root_usage(store, root_id: str, *, rid: str,
+                       tokens_in: int, tokens_out: int, active_s: float,
+                       extra_calls: int, estimated_tokens: int,
+                       res: dict) -> tuple[dict, bool]:
+    """根账原子结算；未知租约退化为不带释放的实际入账。返回 (账快照, 未知票据)。"""
+    try:
+        cur = store.adjust_usage(
+            root_id, calls=max(0, int(extra_calls)),
+            tokens_in=tokens_in, tokens_out=tokens_out,
+            active_s=active_s,
+            reserve_tokens=-int(res.get("tokens") or 0),
+            reserve_active_s=-float(res.get("active_s") or 0),
+            settle_reservation_id=rid or None,
+            estimated_tokens=estimated_tokens)
+        return cur, False
+    except RuntimeError as exc:
+        if not (rid and str(exc).startswith("budget:unknown_reservation")):
+            raise
+        cur = store.adjust_usage(
+            root_id, calls=max(0, int(extra_calls)),
+            tokens_in=tokens_in, tokens_out=tokens_out,
+            active_s=active_s, estimated_tokens=estimated_tokens)
+        return cur, True
+
+
+def _post_settle_bookkeeping(ctx: QuadContext, u: QuadUnit, rid: str,
+                             res: dict | None, *, tokens_in: int,
+                             tokens_out: int, active_s: float,
+                             extra_calls: int, estimated_tokens: int,
+                             usage_known: bool | None, unknown: bool) -> None:
+    """非重复结算后的子 Unit 账、全局账结算与 settle 事件（失败均不吞实际入账）。"""
+    store = ctx.store
+    if u.unit_id != ctx.root_id:
+        store.adjust_usage(
+            u.unit_id, calls=max(0, int(extra_calls)),
+            tokens_in=tokens_in, tokens_out=tokens_out,
+            active_s=active_s, estimated_tokens=estimated_tokens)
+    if rid:
+        try:
+            store.global_settle(
+                rid, actual_tokens=int(tokens_in) + int(tokens_out),
+                estimated_tokens=estimated_tokens,
+                extra_calls=max(0, int(extra_calls)))
+        except Exception:  # noqa: BLE001  # noqa: swallow（全局账结算失败留租约待回收，不吞派发结果）
+            pass
+    if res:
+        try:
+            store.append_event(u.unit_id, {
+                "event": "unit.budget.settle", "role": str(res.get("role") or ""),
+                "reservation_id": rid,
+                "reserved_tokens": int(res.get("tokens") or 0),
+                "actual_tokens": int(tokens_in) + int(tokens_out),
+                "estimated_tokens": int(estimated_tokens),
+                "extra_calls": int(extra_calls),
+                "unknown_reservation": unknown,
+                # usage_known=False：上游没回报 usage，actual 含
+                # 估算部分，不冒充完整实测（整合线诚实标注）。
+                "usage_known": usage_known,
+                "reserved_active_s": float(res.get("active_s") or 0),
+                "actual_active_s": float(active_s)})
+        except Exception:  # noqa: BLE001  # noqa: swallow（结算事件失败不回滚已入账实际）
+            pass
+
+
+def _mark_or_raise_budget_exceeded(ctx: QuadContext, rid: str, why: str,
+                                   raise_on_exceed: bool) -> None:
+    """超限：尽力落事件并写 ctx 标记；直接调用方口径下抛预算异常。"""
+    try:
+        ctx.store.append_event(ctx.root_id, {
+            "event": "unit.budget.exceeded", "why": why,
+            "reservation_id": rid})
+    except Exception:  # noqa: BLE001  # noqa: swallow（超限事件失败仍靠 ctx 标记与下一拍预留闸熔断）
+        pass
+    ctx.budget_exceeded_reason = why
+    if raise_on_exceed:
+        raise QuadBudgetExceeded(why)
 
 
 def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
@@ -337,68 +426,20 @@ def _record_usage(ctx: QuadContext, u: QuadUnit, *, tokens_in: int = 0,
     """
     res = reservation or {}
     rid = str(res.get("id") or "")
-    store = ctx.store
-    unknown = False
-    try:
-        cur = store.adjust_usage(
-            ctx.root_id, calls=max(0, int(extra_calls)),
-            tokens_in=tokens_in, tokens_out=tokens_out,
-            active_s=active_s,
-            reserve_tokens=-int(res.get("tokens") or 0),
-            reserve_active_s=-float(res.get("active_s") or 0),
-            settle_reservation_id=rid or None,
-            estimated_tokens=estimated_tokens)
-    except RuntimeError as exc:
-        if not (rid and str(exc).startswith("budget:unknown_reservation")):
-            raise
-        unknown = True
-        cur = store.adjust_usage(
-            ctx.root_id, calls=max(0, int(extra_calls)),
-            tokens_in=tokens_in, tokens_out=tokens_out,
-            active_s=active_s, estimated_tokens=estimated_tokens)
+    cur, unknown = _settle_root_usage(
+        ctx.store, ctx.root_id, rid=rid, tokens_in=tokens_in,
+        tokens_out=tokens_out, active_s=active_s, extra_calls=extra_calls,
+        estimated_tokens=estimated_tokens, res=res)
     duplicate = bool(cur.get("duplicate_settle"))
     if not duplicate:
-        if u.unit_id != ctx.root_id:
-            store.adjust_usage(
-                u.unit_id, calls=max(0, int(extra_calls)),
-                tokens_in=tokens_in, tokens_out=tokens_out,
-                active_s=active_s, estimated_tokens=estimated_tokens)
-        if rid:
-            try:
-                store.global_settle(
-                    rid, actual_tokens=int(tokens_in) + int(tokens_out),
-                    estimated_tokens=estimated_tokens,
-                    extra_calls=max(0, int(extra_calls)))
-            except Exception:  # noqa: BLE001  # noqa: swallow（全局账结算失败留租约待回收，不吞派发结果）
-                pass
-        if reservation:
-            try:
-                store.append_event(u.unit_id, {
-                    "event": "unit.budget.settle", "role": str(res.get("role") or ""),
-                    "reservation_id": rid,
-                    "reserved_tokens": int(res.get("tokens") or 0),
-                    "actual_tokens": int(tokens_in) + int(tokens_out),
-                    "estimated_tokens": int(estimated_tokens),
-                    "extra_calls": int(extra_calls),
-                    "unknown_reservation": unknown,
-                    # usage_known=False：上游没回报 usage，actual 含
-                    # 估算部分，不冒充完整实测（整合线诚实标注）。
-                    "usage_known": usage_known,
-                    "reserved_active_s": float(res.get("active_s") or 0),
-                    "actual_active_s": float(active_s)})
-            except Exception:  # noqa: BLE001  # noqa: swallow（结算事件失败不回滚已入账实际）
-                pass
+        _post_settle_bookkeeping(
+            ctx, u, rid, reservation, tokens_in=tokens_in,
+            tokens_out=tokens_out, active_s=active_s,
+            extra_calls=extra_calls, estimated_tokens=estimated_tokens,
+            usage_known=usage_known, unknown=unknown)
     why = _hard_budget_reason(_budgets(ctx), cur)
     if why and not duplicate:
-        try:
-            store.append_event(ctx.root_id, {
-                "event": "unit.budget.exceeded", "why": why,
-                "reservation_id": rid})
-        except Exception:  # noqa: BLE001  # noqa: swallow（超限事件失败仍靠 ctx 标记与下一拍预留闸熔断）
-            pass
-        ctx.budget_exceeded_reason = why
-        if raise_on_exceed:
-            raise QuadBudgetExceeded(why)
+        _mark_or_raise_budget_exceeded(ctx, rid, why, raise_on_exceed)
     return {"duplicate_settle": duplicate, "unknown_reservation": unknown,
             "budget_exceeded": why, "usage": cur}
 

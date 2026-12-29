@@ -646,7 +646,27 @@ def _pt_edge(src, dst, kind, label, **kw) -> dict:
             "kind": kind, "label": label, **kw}
 
 
-def _pt_seen_and_reviews(evs, rounds, t):
+_PT_EVENT_PREFIX_PHASE = (
+    ("plan.", "planning"),
+    ("execute.", "running"),
+    ("assembly.", "assembling"),
+    ("final.", "final_review"),
+    ("discovery.", "discovering"),
+)
+
+
+def _pt_event_phase_name(ev: str) -> str:
+    """把 plan./execute./... 事件前缀映射到流水线相位；不匹配返回空串。"""
+    for prefix, phase in _PT_EVENT_PREFIX_PHASE:
+        if ev.startswith(prefix):
+            return phase
+    if ev == "topic.closed":
+        return "closed"
+    return ""
+
+
+def _pt_review_counts(evs) -> dict:
+    """汇总每个 target 的 .review 事件次数与最近 outcome。"""
     rev_by_target: dict[str, dict] = {}
     for e in evs:
         ev = str(e.get("event") or "")
@@ -658,6 +678,11 @@ def _pt_seen_and_reviews(evs, rounds, t):
         r = rev_by_target.setdefault(tgt, {"count": 0, "last_outcome": ""})
         r["count"] += 1
         r["last_outcome"] = str(e.get("outcome") or "")
+    return rev_by_target
+
+
+def _pt_round_seen(rounds) -> set:
+    """轮次计数为正的流水线相位（脏数据按 0 处理）。"""
     seen: set[str] = set()
     for p in PIPELINE:
         try:
@@ -666,20 +691,22 @@ def _pt_seen_and_reviews(evs, rounds, t):
             n = 0
         if n > 0:
             seen.add(p)
+    return seen
+
+
+def _pt_event_seen(evs) -> set:
+    """从事件名推断已走过的相位。"""
+    seen: set[str] = set()
     for e in evs:
-        ev = str(e.get("event") or "")
-        if ev.startswith("plan."):
-            seen.add("planning")
-        elif ev.startswith("execute."):
-            seen.add("running")
-        elif ev.startswith("assembly."):
-            seen.add("assembling")
-        elif ev.startswith("final."):
-            seen.add("final_review")
-        elif ev.startswith("discovery."):
-            seen.add("discovering")
-        elif ev == "topic.closed":
-            seen.add("closed")
+        phase = _pt_event_phase_name(str(e.get("event") or ""))
+        if phase:
+            seen.add(phase)
+    return seen
+
+
+def _pt_terminal_seen(t) -> set:
+    """当前/失败/暂停相位与恒有的 received。"""
+    seen: set[str] = set()
     if t.phase in PIPELINE:
         seen.add(t.phase)
     if t.failed_at_phase:
@@ -687,6 +714,14 @@ def _pt_seen_and_reviews(evs, rounds, t):
     if t.paused_at_phase:
         seen.add(t.paused_at_phase)
     seen.add("received")
+    return seen
+
+
+def _pt_seen_and_reviews(evs, rounds, t):
+    rev_by_target = _pt_review_counts(evs)
+    seen = _pt_round_seen(rounds)
+    seen |= _pt_event_seen(evs)
+    seen |= _pt_terminal_seen(t)
     return rev_by_target, seen
 
 
@@ -731,41 +766,69 @@ def _pt_ck_state(w) -> str:
     return "pending"
 
 
+def _pt_ws_check_sub(w, wrv, ck_keys) -> str:
+    """工作流自身审查史副标题：真实判次优先，否则按会话槽/薄调用兜底。"""
+    if wrv:
+        base = f"{wrv['count']} 次 · {wrv['last_outcome']}"
+    elif ck_keys:
+        base = "执行判位"
+    else:
+        base = "薄调用"
+    return base + f" · {w.rounds or 0} 轮"
+
+
+def _pt_ws_collection_fields(w) -> dict:
+    """工作流的列表/字典/截断类展示字段（空值归一与长度上限）。"""
+    return dict(
+        write_set=list(w.write_set or []),
+        read_set=list(w.read_set or []),
+        depends_on=list(w.depends_on or []),
+        verify_commands=list(w.verify_commands or [])[:8],
+        evidence=(w.evidence or "")[:400],
+        last_defects=list(w.last_defects or [])[:6],
+        contract_pins=dict(w.contract_pins or {}),
+        digest_ref=bool(w.digest_ref))
+
+
+def _pt_ws_scalar_fields(w) -> dict:
+    """工作流的标量展示字段（字符串/整数空值归一）。"""
+    return dict(
+        model=w.model or "", worktree=w.worktree or "",
+        role_phase=w.role_phase or "",
+        ws_control=w.control_state or "",
+        ws_terminal=w.terminal_outcome or "",
+        unit_id=w.unit_id or "",
+        rework_round=int(w.rework_round or 0),
+        supplement_rounds=int(w.supplement_rounds or 0),
+        dispatch_id=w.dispatch_id or "")
+
+
+def _pt_ws_agent_kwargs(w, sk) -> dict:
+    """工作流节点的全部展示字段（传给 view.agent 的关键字参数）。"""
+    fields = dict(
+        scope="workstream", target=w.id, phase="running",
+        session_keys=sk, event_prefixes=["execute.", "workstream."],
+        part=w.part,
+        # 递归三角单元（B0b 字段；explorer/active 是默认值，
+        # 前端只对偏离值渲染徽章——零行为期视觉不变）。
+        via="派发")
+    fields.update(_pt_ws_collection_fields(w))
+    fields.update(_pt_ws_scalar_fields(w))
+    return fields
+
+
 def _pt_workstream_node(view, w, rev_by_target):
     sk = view.keys(scope="workstream", target=w.id)
     wnode = view.agent(
         f"agent:ws:{w.id}", w.agent, f"{w.id} · {w.agent}",
         f"{WS_LABEL.get(w.state, w.state)} · {w.rounds or 0} 轮",
-        w.state, scope="workstream", target=w.id,
-        phase="running", session_keys=sk,
-        event_prefixes=["execute.", "workstream."],
-        part=w.part, write_set=list(w.write_set or []),
-        read_set=list(w.read_set or []),
-        depends_on=list(w.depends_on or []),
-        verify_commands=list(w.verify_commands or [])[:8],
-        evidence=(w.evidence or "")[:400],
-        model=w.model or "", worktree=w.worktree or "",
-        last_defects=list(w.last_defects or [])[:6],
-        # 递归三角单元（B0b 字段；explorer/active 是默认值，
-        # 前端只对偏离值渲染徽章——零行为期视觉不变）。
-        role_phase=w.role_phase or "",
-        ws_control=w.control_state or "",
-        ws_terminal=w.terminal_outcome or "",
-        unit_id=w.unit_id or "",
-        contract_pins=dict(w.contract_pins or {}),
-        rework_round=int(w.rework_round or 0),
-        supplement_rounds=int(w.supplement_rounds or 0),
-        digest_ref=bool(w.digest_ref),
-        dispatch_id=w.dispatch_id or "",
-        via="派发")
+        w.state, **_pt_ws_agent_kwargs(w, sk))
     ck_state = _pt_ck_state(w)
     ck_keys = view.keys(scope="workstream", target=w.id, role="checker")
     # 这条工作流自己的审查史（execute.review target=<id>）：判过
     # 几次、最近结局——sub 用真实判次，不再用"薄调用"猜。
     wrv = rev_by_target.get(w.id)
-    ck_sub = ((f"{wrv['count']} 次 · {wrv['last_outcome']}" if wrv
-               else ("执行判位" if ck_keys else "薄调用"))
-              + f" · {w.rounds or 0} 轮")
+    ck_sub = _pt_ws_check_sub(w, wrv, ck_keys)
     wnode["children"].append(view.agent(
         f"agent:checker:{w.id}", "checker", f"checker · {w.id}",
         ck_sub, ck_state,
@@ -892,12 +955,8 @@ def _pt_edges_assembly(view, reviews, asm):
     return edges
 
 
-def _pt_reference(view, evs):
-    t, rounds = view.t, dict(view.t.rounds or {})
-    # 参考轨（2026-11-18）：容器主题（unit_runner 接管）走递归流水线，
-    # 经典主线对它几乎全"未走"——照画就是误导。容器主题的相位轨迹来自
-    # unit.phase 事件（CAS 推进的唯一审计源），按首次到达顺序铺开；
-    # 经典主题照旧走经典轨。形状两轨一致，前端零改动。
+def _pt_container_phases(evs):
+    """从 unit.phase 事件按首次到达顺序收集容器相位与每相计数。"""
     container_seq: list[str] = []
     container_counts: dict = {}
     for e in evs:
@@ -909,21 +968,41 @@ def _pt_reference(view, evs):
         if to_p not in container_seq:
             container_seq.append(to_p)
         container_counts[to_p] = container_counts.get(to_p, 0) + 1
+    return container_seq, container_counts
+
+
+def _pt_container_seq(t, container_seq: list[str]) -> list[str]:
+    """容器主题参考轨顺序：received 前置，补当前/closed 相位。"""
+    seq = ["received"] + [p for p in container_seq if p != "received"]
+    if t.phase not in seq:
+        seq.append(t.phase)
+    if t.phase == "closed" and "closed" not in seq:
+        seq.append("closed")
+    return seq
+
+
+def _pt_ref_row(p: str, rounds: int, seen: bool, t, view) -> dict:
+    """参考轨单行（容器轨/经典轨同构，仅 rounds 与 seen 来源不同）。"""
+    return {"phase": p, "label": PHASE_LABEL.get(p, p),
+            "rounds": rounds, "seen": seen, "current": p == t.phase,
+            "stopped": p == view.stop_phase}
+
+
+def _pt_reference(view, evs):
+    t = view.t
+    rounds = dict(view.t.rounds or {})
+    # 参考轨（2026-11-18）：容器主题（unit_runner 接管）走递归流水线，
+    # 经典主线对它几乎全"未走"——照画就是误导。容器主题的相位轨迹来自
+    # unit.phase 事件（CAS 推进的唯一审计源），按首次到达顺序铺开；
+    # 经典主题照旧走经典轨。形状两轨一致，前端零改动。
+    container_seq, container_counts = _pt_container_phases(evs)
     if t.phase in CONTAINER_PHASES or container_seq:
-        seq = ["received"] + [p for p in container_seq if p != "received"]
-        if t.phase not in seq:
-            seq.append(t.phase)
-        if t.phase == "closed" and "closed" not in seq:
-            seq.append("closed")
-        return [{"phase": p, "label": PHASE_LABEL.get(p, p),
-                 "rounds": int(container_counts.get(p, 0) or 0),
-                 "seen": True, "current": p == t.phase,
-                 "stopped": p == view.stop_phase}
+        seq = _pt_container_seq(t, container_seq)
+        return [_pt_ref_row(p, int(container_counts.get(p, 0) or 0),
+                            True, t, view)
                 for p in seq if p]
-    return [{"phase": p, "label": PHASE_LABEL.get(p, p),
-             "rounds": int(rounds.get(p, 0) or 0),
-             "seen": p in view.seen, "current": p == t.phase,
-             "stopped": p == view.stop_phase}
+    return [_pt_ref_row(p, int(rounds.get(p, 0) or 0),
+                        p in view.seen, t, view)
             for p in PIPELINE]
 
 
@@ -997,6 +1076,37 @@ def _pt_root_state(t, exception: bool) -> str:
     return "current"
 
 
+def _pt_root_fields(t) -> dict:
+    """根节点的递归三角/预算/队列等展示字段（空值归一）。"""
+    return dict(
+        phase=t.phase, goal=t.goal, priority=t.priority,
+        origin=t.tag.origin,
+        unit_id=t.unit_id, depth=int(t.depth or 0),
+        unit_kind=t.unit_kind, child_topics=list(t.children or []),
+        control_state=t.control_state,
+        terminal_outcome=t.terminal_outcome,
+        escalation_round=int(t.escalation_round or 0),
+        repair_round=int(t.repair_round or 0),
+        skeleton_version=int(t.skeleton_version or 0),
+        budget_state=t.budget_state, budget=dict(t.budget or {}),
+        degraded=list(t.degraded or []),
+        roster_count=len(t.roster or []),
+        suspend_ts=float(t.suspend_ts or 0))
+
+
+def _pt_root_node(view, t, name, branches, exception):
+    """构造项目根节点（副标题 + 递归单元字段）。"""
+    root_state = _pt_root_state(t, exception)
+    subtitle = (f"{PHASE_LABEL.get(t.phase, t.phase)} · "
+                f"P{t.priority} · {t.tag.origin}")
+    return view.node(
+        "root", "topic", name, subtitle, root_state,
+        scope="topic", event_prefixes=["topic."],
+        session_keys=view.keys(scope="topic"), children=branches,
+        # 递归三角单元字段：抽屉详情直接读节点字段；默认值前端不渲染。
+        **_pt_root_fields(t))
+
+
 def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
     """一个项目的真实拓扑树：只画这个项目账本里真的走过的分支。
 
@@ -1033,25 +1143,7 @@ def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
     if not branches:
         branches.append(view.node("agent:none", "empty", "无 agent 记录",
                                   "这条项目没有 agent 会话/工作流", "pending", via=""))
-    root_state = _pt_root_state(t, exception)
-    root = view.node(
-        "root", "topic", name,
-        f"{PHASE_LABEL.get(t.phase, t.phase)} · P{t.priority} · {t.tag.origin}",
-        root_state, phase=t.phase, goal=t.goal, priority=t.priority,
-        origin=t.tag.origin, scope="topic", event_prefixes=["topic."],
-        session_keys=view.keys(scope="topic"), children=branches,
-        # 递归三角单元字段：抽屉详情直接读节点字段；默认值前端不渲染。
-        unit_id=t.unit_id, depth=int(t.depth or 0),
-        unit_kind=t.unit_kind, child_topics=list(t.children or []),
-        control_state=t.control_state,
-        terminal_outcome=t.terminal_outcome,
-        escalation_round=int(t.escalation_round or 0),
-        repair_round=int(t.repair_round or 0),
-        skeleton_version=int(t.skeleton_version or 0),
-        budget_state=t.budget_state, budget=dict(t.budget or {}),
-        degraded=list(t.degraded or []),
-        roster_count=len(t.roster or []),
-        suspend_ts=float(t.suspend_ts or 0))
+    root = _pt_root_node(view, t, name, branches, exception)
     edges = (_pt_edges_top(view, reviews, manager, discovery, planner)
              + _pt_edges_workstreams(view, wss, asm)
              + _pt_edges_assembly(view, reviews, asm))

@@ -97,6 +97,48 @@ def _last_row(fh) -> dict | None:
     return row
 
 
+def _verify_failure(rows: int, break_seq, reason: str) -> dict:
+    """构造 verify 的失败结果（break_seq 为首个断点 seq）。"""
+    return {"ok": False, "rows": rows, "break_seq": break_seq, "reason": reason}
+
+
+def _row_chain_problem(row, expect: int, prev_hash: str) -> str | None:
+    """单行链校验：seq 连续、prev_hash 衔接、自身 hash 自洽。返回原因或 None。"""
+    if not isinstance(row, dict) or row.get("seq") != expect:
+        actual = (row.get("seq") if isinstance(row, dict)
+                  else type(row).__name__)
+        return (f"seq 不连续（期望 {expect}，实际 {actual}）")
+    if row.get("prev_hash") != prev_hash:
+        return "prev_hash 与上一行 hash 不衔接（删/插行）"
+    if row.get("hash") != _row_hash(row):
+        return "行内容与 hash 不符（内容被改）"
+    return None
+
+
+def _anchor_hash_problem(anchor_data: dict | None, expect: int,
+                         prev_hash: str) -> str | None:
+    """锚点 seq 处的链头 hash 必须与锚一致；返回原因或 None。"""
+    if (anchor_data and expect == int(anchor_data["seq"])
+            and prev_hash != str(anchor_data["hash"])):
+        return ("锚 seq 处 hash 与锚不一致"
+                "（锚后整表重算/篡改）")
+    return None
+
+
+def _early_anchor_result(anchor, anchor_data, exists: bool):
+    """校验前的锚可读性与账文件存在性短路；返回结果 dict 或 None 继续。"""
+    if anchor is not None and anchor_data is None:
+        return _verify_failure(
+            0, None, "锚读不了或形状不对（fail-closed，不当无锚）")
+    if not exists:
+        if anchor_data and int(anchor_data["seq"]) > 0:
+            return _verify_failure(
+                0, int(anchor_data["seq"]),
+                "账文件不存在但锚 seq>0（账被删/回滚）")
+        return {"ok": True, "rows": 0, "break_seq": None, "reason": ""}
+    return None
+
+
 class AuditLog:
     """一个哈希链审计账文件。append 抛错即拒绝，verify 只读校验。"""
 
@@ -157,15 +199,10 @@ class AuditLog:
         整表重算/截断/回滚在此暴露（链内自洽也过不了锚）。
         """
         anchor_data = _load_anchor(anchor) if anchor is not None else None
-        if anchor is not None and anchor_data is None:
-            return {"ok": False, "rows": 0, "break_seq": None,
-                    "reason": "锚读不了或形状不对（fail-closed，不当无锚）"}
-        if not self.path.exists():
-            if anchor_data and int(anchor_data["seq"]) > 0:
-                return {"ok": False, "rows": 0,
-                        "break_seq": int(anchor_data["seq"]),
-                        "reason": "账文件不存在但锚 seq>0（账被删/回滚）"}
-            return {"ok": True, "rows": 0, "break_seq": None, "reason": ""}
+        early = _early_anchor_result(
+            anchor, anchor_data, self.path.exists())
+        if early is not None:
+            return early
         prev_hash = GENESIS_HASH
         expect = 1
         try:
@@ -179,28 +216,15 @@ class AuditLog:
             try:
                 row = json.loads(line)
             except ValueError:
-                return {"ok": False, "rows": expect - 1,
-                        "break_seq": expect, "reason": "行不是合法 JSON"}
-            if not isinstance(row, dict) or row.get("seq") != expect:
-                return {"ok": False, "rows": expect - 1,
-                        "break_seq": expect,
-                        "reason": f"seq 不连续（期望 {expect}，"
-                                  f"实际 {row.get('seq') if isinstance(row, dict) else type(row).__name__}）"}
-            if row.get("prev_hash") != prev_hash:
-                return {"ok": False, "rows": expect - 1,
-                        "break_seq": expect,
-                        "reason": "prev_hash 与上一行 hash 不衔接（删/插行）"}
-            if row.get("hash") != _row_hash(row):
-                return {"ok": False, "rows": expect - 1,
-                        "break_seq": expect,
-                        "reason": "行内容与 hash 不符（内容被改）"}
+                return _verify_failure(expect - 1, expect, "行不是合法 JSON")
+            problem = _row_chain_problem(row, expect, prev_hash)
+            if problem:
+                return _verify_failure(expect - 1, expect, problem)
             prev_hash = str(row["hash"])
-            if anchor_data and expect == int(anchor_data["seq"]) \
-                    and prev_hash != str(anchor_data["hash"]):
-                return {"ok": False, "rows": expect,
-                        "break_seq": expect,
-                        "reason": "锚 seq 处 hash 与锚不一致"
-                                  "（锚后整表重算/篡改）"}
+            anchor_problem = _anchor_hash_problem(
+                anchor_data, expect, prev_hash)
+            if anchor_problem:
+                return _verify_failure(expect, expect, anchor_problem)
             expect += 1
         if anchor_data and expect - 1 < int(anchor_data["seq"]):
             return {"ok": False, "rows": expect - 1,

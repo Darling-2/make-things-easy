@@ -177,6 +177,38 @@ def _dep_agents_sdk_item(deps: dict, warnings: list[dict]) -> dict:
     }
 
 
+_OTEL_SHAPE_STATUS = {
+    "installed": ("installed", True),
+    "not_installed": ("missing", False),
+    "partial": ("partial", False),
+}
+
+
+def _otel_shape_status(shape: str):
+    """OTel 安装形状 → (面板状态, ready)；未知形状给 unknown/None。"""
+    return _OTEL_SHAPE_STATUS.get(shape, ("unknown", None))
+
+
+def _otel_pipeline_flags(dep: dict, trace_configured: bool,
+                         metrics_configured: bool):
+    """trace/metrics 配了 endpoint 但 SDK 管线未就绪的两个布尔信号。"""
+    trace_bad = trace_configured and dep.get("trace_ready") is not True
+    metrics_bad = (metrics_configured
+                   and dep.get("metrics_ready") is not True)
+    return trace_bad, metrics_bad
+
+
+def _otel_distributions(dep: dict) -> dict:
+    """只保留 dict 行与四个固定字段；非字典 distributions 归一为空。"""
+    raw = dep.get("distributions")
+    dists = raw if isinstance(raw, dict) else {}
+    return {
+        key: {k: (row or {}).get(k) for k in (
+            "distribution", "installed", "version", "version_source")}
+        for key, row in dists.items()
+        if isinstance(row, dict)}
+
+
 def _dep_otel_item(deps: dict, switches: dict,
                    warnings: list[dict]) -> dict:
     # OTel：命名空间在场不等于 sdk/exporter 管线齐备，partial 明说；
@@ -187,23 +219,16 @@ def _dep_otel_item(deps: dict, switches: dict,
         (switches.get("otel_endpoint") or {}).get("effective"))
     metrics_configured = bool(
         (switches.get("otel_metrics_endpoint") or {}).get("effective"))
-    if shape == "installed":
-        status, ready = "installed", True
-    elif shape == "not_installed":
-        status, ready = "missing", False
-    elif shape == "partial":
-        status, ready = "partial", False
-    else:
-        status, ready = "unknown", None
-    if trace_configured and dep.get("trace_ready") is not True:
+    status, ready = _otel_shape_status(shape)
+    trace_bad, metrics_bad = _otel_pipeline_flags(
+        dep, trace_configured, metrics_configured)
+    if trace_bad:
         _dep_warn(warnings, "otel_no_sdk",
                   f"配了 OTEL endpoint 但管线未就绪（{shape}），只降级不上报")
-    if metrics_configured and dep.get("metrics_ready") is not True:
+    if metrics_bad:
         _dep_warn(warnings, "otel_metrics_no_sdk",
                   f"配了 OTEL metrics endpoint 但管线未就绪（{shape}），"
                   "只降级不上报")
-    dists = dep.get("distributions") \
-        if isinstance(dep.get("distributions"), dict) else {}
     return {
         "name": "otel_sdk", "label": "OTel",
         "available": dep.get("available") is True,
@@ -211,11 +236,7 @@ def _dep_otel_item(deps: dict, switches: dict,
         "version": dep.get("version"),
         "version_source": dep.get("version_source") or "unknown",
         "warning": ("endpoint 已配置但管线未就绪，只降级不上报"
-                    if (trace_configured
-                        and dep.get("trace_ready") is not True)
-                    or (metrics_configured
-                        and dep.get("metrics_ready") is not True)
-                    else ""),
+                    if (trace_bad or metrics_bad) else ""),
         "note": str(dep.get("note") or ""),
         "details": {
             "shape_status": shape,
@@ -223,12 +244,7 @@ def _dep_otel_item(deps: dict, switches: dict,
             "metrics_endpoint_configured": metrics_configured,
             "trace_ready": dep.get("trace_ready"),
             "metrics_ready": dep.get("metrics_ready"),
-            "distributions": {
-                key: {k: (row or {}).get(k) for k in (
-                    "distribution", "installed", "version",
-                    "version_source")}
-                for key, row in dists.items()
-                if isinstance(row, dict)},
+            "distributions": _otel_distributions(dep),
             "surfaces": None,
             "surfaces_status": "unknown_not_imported",
         },

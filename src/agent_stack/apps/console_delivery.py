@@ -263,6 +263,44 @@ def _dlv_weak_acceptance(verify: dict) -> list[str]:
     return sorted(k for k, v in acc.items() if v in ("existence", "none", "mixed"))
 
 
+def _delivery_file_stats(files: list, wss: list) -> tuple[int, int, int, int]:
+    """单包的叶子产物数、总字节、工作流总数与成功数。"""
+    leaf_out = sum(1 for f in files if f.get("source") == "leaf_worktree")
+    total_bytes = sum(int(f.get("bytes") or 0) for f in files)
+    succeeded = sum(1 for w in wss
+                    if str(w.get("state") or "") == "succeeded")
+    return leaf_out, total_bytes, len(wss), succeeded
+
+
+def _delivery_manifest_item(m: dict, dlv) -> dict:
+    """把单个交付 manifest 整理成「交付物」列表行（键形状不变）。"""
+    files = _dlv_files(m)
+    wss = m.get("workstreams") or []
+    verify = m.get("verify") or {}
+    leaf_out, total_bytes, ws_total, ws_ok = _delivery_file_stats(files, wss)
+    weak = _dlv_weak_acceptance(verify)
+    topic = str(m.get("topic") or "")
+    return {
+        "topic": topic,
+        "goal": str(m.get("goal") or "")[:400],
+        "closed_at": str(m.get("closed_at") or ""),
+        "closed_reason": str(m.get("closed_reason") or ""),
+        "audit": m.get("audit"),
+        "verify": verify,
+        "completeness": m.get("completeness") or {"status": "unknown"},
+        "missing": m.get("missing") or [],
+        "weak_acceptance": weak,
+        "leaf_output_files": leaf_out,
+        "source_epic": str(m.get("source_epic") or ""),
+        "origin": str(m.get("origin") or ""),
+        "count": len(files),
+        "bytes": total_bytes,
+        "generated_at": str(m.get("collected_at") or ""),
+        "dir": str(dlv.delivery_dir(topic)),
+        "workstreams": {"total": ws_total, "succeeded": ws_ok},
+    }
+
+
 def deliveries(store: TopicStore | None = None, *, limit: int = 400) -> dict:
     """全部交付包的一览（网页「交付物」页）。
 
@@ -271,37 +309,7 @@ def deliveries(store: TopicStore | None = None, *, limit: int = 400) -> dict:
     这里不需要账本：交付包本身已经是自足的。
     """
     dlv = _dlv()
-    items = []
-    for m in dlv.load_all():
-        files = _dlv_files(m)
-        wss = m.get("workstreams") or []
-        verify = m.get("verify") or {}
-        leaf_out = sum(1 for f in files
-                       if f.get("source") == "leaf_worktree")
-        weak = _dlv_weak_acceptance(verify)
-        items.append({
-            "topic": str(m.get("topic") or ""),
-            "goal": str(m.get("goal") or "")[:400],
-            "closed_at": str(m.get("closed_at") or ""),
-            "closed_reason": str(m.get("closed_reason") or ""),
-            "audit": m.get("audit"),
-            "verify": verify,
-            "completeness": m.get("completeness") or {"status": "unknown"},
-            "missing": m.get("missing") or [],
-            "weak_acceptance": weak,
-            "leaf_output_files": leaf_out,
-            "source_epic": str(m.get("source_epic") or ""),
-            "origin": str(m.get("origin") or ""),
-            "count": len(files),
-            "bytes": sum(int(f.get("bytes") or 0) for f in files),
-            "generated_at": str(m.get("collected_at") or ""),
-            "dir": str(dlv.delivery_dir(str(m.get("topic") or ""))),
-            "workstreams": {
-                "total": len(wss),
-                "succeeded": sum(1 for w in wss
-                                 if str(w.get("state") or "") == "succeeded"),
-            },
-        })
+    items = [_delivery_manifest_item(m, dlv) for m in dlv.load_all()]
     return {"ok": True, "root": str(dlv.root()), "count": len(items),
             "items": items[:max(1, limit)]}
 
@@ -694,30 +702,22 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
 
 
 # ── 按主题的真实拓扑与会话记录 ──────────────────────────────
-def topic_graph(store: TopicStore, name: str) -> dict:
-    """一条 topic 的**真实运行拓扑**——它实际经过了什么、谁在干活。
+_TOPIC_PHASE_ORDER = (
+    "received", "tagged", "discovering", "planning", "dispatched",
+    "running", "assembling", "merging", "final_review", "closed")
 
-    用户要求拓扑"是活的、真实的、按 topic 的"：搜索型任务可能根本没有
-    执行者（workstream 全是 explorer），有的部分被打回过三次。这些只能
-    从账本重建，不能画预设流程图：
-      · 阶段路径 = rounds 里有计数的阶段（真的跑过）+ 当前阶段；
-      · agent    = workstreams.json 里真实的角色与状态；
-      · 审查环   = events 里真实发生的 {gate}.review（审了几轮、结局）；
-      · 会话     = sessions.json 的真实会话槽。
-    """
-    from agent_stack.flow import intervention as IV
 
-    t = store.load(name)
-    wss = store.load_workstreams(name)
-    order = {p: i for i, p in enumerate(
-        ("received", "tagged", "discovering", "planning", "dispatched",
-         "running", "assembling", "merging", "final_review", "closed"))}
+def _tg_phase_path(t, order: dict) -> list:
+    """按轮次计数与当前相位推导真实走过的阶段路径，并补失败相位。"""
     path = [p for p in sorted(order, key=order.get)
             if int((t.rounds or {}).get(p, 0)) > 0 or p == t.phase]
     if t.failed_at_phase and t.failed_at_phase not in path:
         path.append(t.failed_at_phase)
+    return path
 
-    # agent 归并：同一角色可能负责多个部分
+
+def _tg_merge_agents(wss) -> dict:
+    """同一 agent 角色的多个部分归并成一个节点（parts/states/rounds/model）。"""
     agents: dict[str, dict] = {}
     for w in wss:
         a = agents.setdefault(w.agent, {
@@ -727,8 +727,11 @@ def topic_graph(store: TopicStore, name: str) -> dict:
         a["states"][w.id] = w.state
         a["rounds"] += int(w.rounds or 0)
         a["model"] = a["model"] or (w.model or "")
+    return agents
 
-    # 审查环：{gate}.review 事件（record() 写的）
+
+def _tg_reviews(store: TopicStore, name: str) -> dict:
+    """从 events.jsonl 汇总每个 gate 的审查次数、结局与最近缺陷。"""
     reviews: dict[str, dict] = {}
     p = store.dir(name) / "events.jsonl"
     try:
@@ -745,11 +748,33 @@ def topic_graph(store: TopicStore, name: str) -> dict:
             continue
         gate = ev[:-len(".review")]
         r = reviews.setdefault(gate, {"gate": gate, "count": 0,
-                                      "last_outcome": "", "last_defects": []})
+                                    "last_outcome": "", "last_defects": []})
         r["count"] += 1
         r["last_outcome"] = str(e.get("outcome") or "")
         r["last_defects"] = [str(x)[:80]
                              for x in (e.get("defects") or [])[:2]]
+    return reviews
+
+
+def topic_graph(store: TopicStore, name: str) -> dict:
+    """一条 topic 的**真实运行拓扑**——它实际经过了什么、谁在干活。
+
+    用户要求拓扑"是活的、真实的、按 topic 的"：搜索型任务可能根本没有
+    执行者（workstream 全是 explorer），有的部分被打回过三次。这些只能
+    从账本重建，不能画预设流程图：
+      · 阶段路径 = rounds 里有计数的阶段（真的跑过）+ 当前阶段；
+      · agent    = workstreams.json 里真实的角色与状态；
+      · 审查环   = events 里真实发生的 {gate}.review（审了几轮、结局）；
+      · 会话     = sessions.json 的真实会话槽。
+    """
+    from agent_stack.flow import intervention as IV
+
+    t = store.load(name)
+    wss = store.load_workstreams(name)
+    order = {p: i for i, p in enumerate(_TOPIC_PHASE_ORDER)}
+    path = _tg_phase_path(t, order)
+    agents = _tg_merge_agents(wss)
+    reviews = _tg_reviews(store, name)
 
     return {
         "name": name, "goal": t.goal, "phase": t.phase,
@@ -792,6 +817,47 @@ def _transcript_reply(store: TopicStore, name: str, key: str, *,
             "content_truncated": 0, "messages": shown}
 
 
+def _sm_query_db(db: str, sid: str, cap: int, hard: int, offset: int):
+    """只读查询一个会话库的计数与当前分页。
+
+    返回 (found, rows, total, content_truncated, offset)；库打不开或查询
+    失败时 found=False 且保留已取得的计数（与原逐库兜底行为一致）。
+    """
+    import sqlite3
+
+    total = 0
+    content_truncated = 0
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:  # noqa: swallow（这个库打不开换下一个）
+        return False, [], total, content_truncated, offset
+    try:
+        counted = con.execute(
+            "select count(*), coalesce(sum(case when length(coalesce(content,'')) > ?"
+            " then 1 else 0 end),0) from messages where session_id = ?",
+            (cap, sid)).fetchone()
+        total = int(counted[0] or 0)
+        content_truncated = int(counted[1] or 0)
+        if not total:
+            return False, [], total, content_truncated, offset
+        offset = min(offset, total)
+        end = total - offset
+        start = max(0, end - hard)
+        got = con.execute(
+            "select role, coalesce(tool_name,''), substr(coalesce(content,''),1,?),"
+            " timestamp, case when length(coalesce(content,'')) > ? then 1 else 0 end"
+            " from messages where session_id = ? order by timestamp"
+            " limit ? offset ?", (cap, cap, sid, end - start, start)).fetchall()
+        rows = [{"role": r[0], "tool": r[1], "content": str(r[2]),
+                 "ts": r[3], **({"content_truncated": True} if r[4] else {})}
+                for r in got]
+        return True, rows, total, content_truncated, offset
+    except sqlite3.Error:  # noqa: swallow（schema 不合/被锁：换下一个库）
+        return False, [], total, content_truncated, offset
+    finally:
+        con.close()
+
+
 def session_messages(store: TopicStore, name: str, key: str,
                      seq: int = -1, limit: int = 80,
                      full: bool = False, offset: int = 0) -> dict:
@@ -829,36 +895,8 @@ def session_messages(store: TopicStore, name: str, key: str,
     content_truncated = 0
     found = False
     for db in PSESSION.default_dbs():
-        try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        except sqlite3.Error:  # noqa: swallow（这个库打不开换下一个）
-            continue
-        try:
-            counted = con.execute(
-                "select count(*), coalesce(sum(case when length(coalesce(content,'')) > ?"
-                " then 1 else 0 end),0) from messages where session_id = ?",
-                (cap, sid)).fetchone()
-            total = int(counted[0] or 0)
-            content_truncated = int(counted[1] or 0)
-            if not total:
-                continue
-            found = True
-            offset = min(offset, total)
-            end = total - offset
-            start = max(0, end - hard)
-            got = con.execute(
-                "select role, coalesce(tool_name,''), substr(coalesce(content,''),1,?),"
-                " timestamp, case when length(coalesce(content,'')) > ? then 1 else 0 end"
-                " from messages where session_id = ? order by timestamp"
-                " limit ? offset ?", (cap, cap, sid, end - start, start)).fetchall()
-            rows = [{"role": r[0], "tool": r[1], "content": str(r[2]),
-                     "ts": r[3], **({"content_truncated": True} if r[4] else {})}
-                    for r in got]
-        except sqlite3.Error:  # noqa: swallow（schema 不合/被锁：换下一个库）
-            found = False
-            rows = []
-        finally:
-            con.close()
+        found, rows, total, content_truncated, offset = _sm_query_db(
+            db, sid, cap, hard, offset)
         if found:
             break
     if not found:
@@ -878,79 +916,97 @@ def session_messages(store: TopicStore, name: str, key: str,
 
 
 # ── 架构 ────────────────────────────────────────────────────
-def architecture(*, refresh: bool = False) -> dict:
-    def _load():
-        src = _stack() / "src" / "agent_stack"
-        layers = []
-        edges: dict[str, int] = {}
-        for d in LAYERS:
-            p = src / d
-            files = sorted(p.rglob("*.py")) if p.is_dir() else []
-            loc = 0
-            skipped = 0
-            mods = []
-            for f in files:
-                try:
-                    text = f.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    # 单个文件读不到就跳过它，但要把数量报出来：`files` 统计的
-                    # 是存在的文件，`lines` 只算读到的部分，两者差多少这里看得见。
-                    skipped += 1
-                    continue
-                loc += text.count("\n") + 1
-                mods.append({"name": f.stem, "rel": f.relative_to(src).as_posix(),
-                             "lines": text.count("\n") + 1})
-            layers.append({
-                "name": d, "desc": LAYER_DESC.get(d, ""),
-                "files": len(files), "lines": loc, "skipped": skipped,
-                "modules": sorted(mods, key=lambda x: -x["lines"])[:24],
-            })
-        # 层间依赖（真实 import，不是文档）
-        parse_failed = 0
-        for f in src.rglob("*.py"):
-            try:
-                tree = ast.parse(f.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, SyntaxError):
-                # 解析不了的文件跳过：架构边给人看全貌，不是编译器；
-                # 但计数要留着——边少了一整层往往就是这个文件出问题了。
-                parse_failed += 1
-                continue
-            me = f.relative_to(src).parts[0]
-            for n in ast.walk(tree):
-                mod = ""
-                if isinstance(n, ast.ImportFrom) and n.module:
-                    mod = n.module
-                elif isinstance(n, ast.Import):
-                    mod = n.names[0].name if n.names else ""
-                if not mod.startswith("agent_stack."):
-                    continue
-                other = mod.split(".")[1]
-                if other in LAYERS and other != me:
-                    edges[f"{me}→{other}"] = edges.get(f"{me}→{other}", 0) + 1
-        roles = []
-        rdir = _stack() / "roles"
-        if rdir.is_dir():
-            for f in sorted(rdir.glob("*.md")):
-                # 只列**真正的 agent**（ROLE_FILE 的键）。handoff / scribe
-                # 仍是 roles/*.md 文件，但它们是程序机制/历史角色，不是
-                # 可派 agent；放进架构角色区会让用户以为系统有 8 个 agent
-                # 在项目里并行。
-                if f.stem not in ROLE_FILE:
-                    continue
-                roles.append({"role": f.stem,
-                              "desc": ROLE_FILE.get(f.stem, ""),
-                              "lines": f.read_text(encoding="utf-8",
-                                                   errors="replace").count("\n") + 1})
-        return {"layers": layers, "edges": edges, "roles": roles,
-                "services": [{"role": k, "desc": v}
-                             for k, v in SERVICE_FILE.items()],
-                "parse_failed": parse_failed,
-                "entrypoints": [{"path": p, "desc": d} for p, d in ENTRYPOINTS],
-                "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+def _arch_layer(d: str, src: Path) -> dict:
+    """扫描单个架构层目录：文件数、行数、跳过数与行数最多的模块。"""
+    p = src / d
+    files = sorted(p.rglob("*.py")) if p.is_dir() else []
+    loc = 0
+    skipped = 0
+    mods = []
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            # 单个文件读不到就跳过它，但要把数量报出来：`files` 统计的
+            # 是存在的文件，`lines` 只算读到的部分，两者差多少这里看得见。
+            skipped += 1
+            continue
+        loc += text.count("\n") + 1
+        mods.append({"name": f.stem, "rel": f.relative_to(src).as_posix(),
+                     "lines": text.count("\n") + 1})
+    return {
+        "name": d, "desc": LAYER_DESC.get(d, ""),
+        "files": len(files), "lines": loc, "skipped": skipped,
+        "modules": sorted(mods, key=lambda x: -x["lines"])[:24],
+    }
 
+
+def _arch_edges(src: Path):
+    """解析全部源码的真实 import，统计跨层依赖边与解析失败文件数。"""
+    edges: dict[str, int] = {}
+    parse_failed = 0
+    for f in src.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError):
+            # 解析不了的文件跳过：架构边给人看全貌，不是编译器；
+            # 但计数要留着——边少了一整层往往就是这个文件出问题了。
+            parse_failed += 1
+            continue
+        me = f.relative_to(src).parts[0]
+        for n in ast.walk(tree):
+            mod = ""
+            if isinstance(n, ast.ImportFrom) and n.module:
+                mod = n.module
+            elif isinstance(n, ast.Import):
+                mod = n.names[0].name if n.names else ""
+            if not mod.startswith("agent_stack."):
+                continue
+            other = mod.split(".")[1]
+            if other in LAYERS and other != me:
+                key = f"{me}→{other}"
+                edges[key] = edges.get(key, 0) + 1
+    return edges, parse_failed
+
+
+def _arch_roles() -> list:
+    """列出 roles/ 下真正可派的 agent（ROLE_FILE 键），跳过机制角色。"""
+    roles = []
+    rdir = _stack() / "roles"
+    if rdir.is_dir():
+        for f in sorted(rdir.glob("*.md")):
+            # 只列**真正的 agent**（ROLE_FILE 的键）。handoff / scribe
+            # 仍是 roles/*.md 文件，但它们是程序机制/历史角色，不是
+            # 可派 agent；放进架构角色区会让用户以为系统有 8 个 agent
+            # 在项目里并行。
+            if f.stem not in ROLE_FILE:
+                continue
+            roles.append({"role": f.stem,
+                          "desc": ROLE_FILE.get(f.stem, ""),
+                          "lines": f.read_text(
+                              encoding="utf-8", errors="replace").count("\n") + 1})
+    return roles
+
+
+def _load_architecture() -> dict:
+    """汇总分层规模、真实 import 边、角色、服务与入口点。"""
+    src = _stack() / "src" / "agent_stack"
+    layers = [_arch_layer(d, src) for d in LAYERS]
+    edges, parse_failed = _arch_edges(src)
+    roles = _arch_roles()
+    return {
+        "layers": layers, "edges": edges, "roles": roles,
+        "services": [{"role": k, "desc": v}
+                     for k, v in SERVICE_FILE.items()],
+        "parse_failed": parse_failed,
+        "entrypoints": [{"path": p, "desc": d} for p, d in ENTRYPOINTS],
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def architecture(*, refresh: bool = False) -> dict:
     if refresh:
         _TTL.pop("arch", None)
-    return _cached("arch", 120.0, _load)
+    return _cached("arch", 120.0, _load_architecture)
 
 
 # ── 设置 ────────────────────────────────────────────────────

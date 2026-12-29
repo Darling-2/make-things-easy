@@ -396,29 +396,21 @@ def recent_failed_goals(topic: str, limit: int = 6) -> list[str]:
     return [g for _, g in rows if g][:limit]
 
 
-def project_review(topic: str, chat) -> dict | None:
-    """复盘一个项目：目标达成到哪、有没有更好的方案。
+def _failed_goals_block(failed: list) -> str:
+    """把近期失败目标拼成"不要再提"的提示段；没有则空串。"""
+    if not failed:
+        return ""
+    return ("## 已经试过、没成的（**不要再提同一个**）\n"
+            + "\n".join(f"- {g[:120]}" for g in failed) + "\n\n"
+            "这些目标已经跑过一轮并且失败/卡住了。同一个目标再提一遍，"
+            "结果不会变，只是再烧 20 分钟。要么换一个角度（比如先让"
+            "前置条件成立），要么直接说这条做不到。\n\n")
 
-    `chat` 是调用方传进来的模型函数（`life.chat`），避免本模块依赖 life
-    造成循环导入，也让测试能塞假模型。
 
-    产出写两处，都可审计：
-      topics/<t>/review-<日期>.md   人能读的复盘
-      topics/<t>/ideas.jsonl        机器能取的候选改进（带 verify）
-    """
-    info = next((p for p in active_projects(limit=50) if p["topic"] == topic), None)
-    if not info:
-        return None
-    files = _read_key_files(topic)
-    failed = recent_failed_goals(topic)
-    failed_block = ""
-    if failed:
-        failed_block = ("## 已经试过、没成的（**不要再提同一个**）\n"
-                        + "\n".join(f"- {g[:120]}" for g in failed) + "\n\n"
-                        "这些目标已经跑过一轮并且失败/卡住了。同一个目标再提一遍，"
-                        "结果不会变，只是再烧 20 分钟。要么换一个角度（比如先让"
-                        "前置条件成立），要么直接说这条做不到。\n\n")
-    prompt = (
+def _review_prompt(topic: str, info: dict, files: str,
+                   failed_block: str) -> str:
+    """组装项目复盘的模型提示词。"""
+    return (
         "## 你的角色\n"
         "你在做**项目复盘**，不是系统自检。目标只有一个：这个项目还有没有"
         "**更好的方案**、下一步最值得做什么。\n\n"
@@ -440,16 +432,12 @@ def project_review(topic: str, chat) -> dict | None:
         "- 不要提需要大内存/GPU 的方案；\n"
         "- 每条建议都必须能在本机用命令行验证（verify 是一条能跑的命令）。\n\n"
         + PROJECT_SCHEMA)
-    raw = chat(prompt, max_tokens=_TB.JSON_TOKENS)
-    if not raw or str(raw).startswith("__ERROR__"):
-        return None
-    parsed = extract_json(raw)
-    if not parsed:
-        return None
 
-    ideas = [i for i in (parsed.get("ideas") or []) if i.get("goal")]
+
+def _persist_review(topic: str, info: dict, parsed: dict, ideas: list,
+                    stamp: str) -> None:
+    """把复盘 markdown 与 ideas.jsonl 落盘；写失败不影响返回（吞异常）。"""
     d = TOPICS / topic
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
     try:
         lines = [f"# 项目复盘：{topic}", "",
                  f"- 时间：{datetime.now():%Y-%m-%d %H:%M}",
@@ -473,6 +461,35 @@ def project_review(topic: str, chat) -> dict | None:
                     ensure_ascii=False) + "\n")
     except Exception:  # noqa: BLE001  # noqa: swallow（写不下不影响返回）
         pass
+
+
+def project_review(topic: str, chat) -> dict | None:
+    """复盘一个项目：目标达成到哪、有没有更好的方案。
+
+    `chat` 是调用方传进来的模型函数（`life.chat`），避免本模块依赖 life
+    造成循环导入，也让测试能塞假模型。
+
+    产出写两处，都可审计：
+      topics/<t>/review-<日期>.md   人能读的复盘
+      topics/<t>/ideas.jsonl        机器能取的候选改进（带 verify）
+    """
+    info = next((p for p in active_projects(limit=50) if p["topic"] == topic), None)
+    if not info:
+        return None
+    files = _read_key_files(topic)
+    failed = recent_failed_goals(topic)
+    failed_block = _failed_goals_block(failed)
+    prompt = _review_prompt(topic, info, files, failed_block)
+    raw = chat(prompt, max_tokens=_TB.JSON_TOKENS)
+    if not raw or str(raw).startswith("__ERROR__"):
+        return None
+    parsed = extract_json(raw)
+    if not parsed:
+        return None
+
+    ideas = [i for i in (parsed.get("ideas") or []) if i.get("goal")]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    _persist_review(topic, info, parsed, ideas, stamp)
     record("project", topic)
     return {"summary": parsed.get("summary") or "", "ideas": ideas,
             "review": f"review-{stamp}.md", "failed": failed}

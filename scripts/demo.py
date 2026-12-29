@@ -168,6 +168,50 @@ def _demo_context(store, topic: str, root_id: str, counters: dict):
                        max_check_rounds=2, max_units=10, max_depth=2)
 
 
+def _collect_demo_events(ev_file: Path) -> dict:
+    """解析 root 单元 events.jsonl，汇总事件名/相位/验收文本/评分卡/终审。"""
+    events: list[str] = []
+    phases: list[str] = []
+    verify_text = ""
+    scorecard: dict = {}
+    final_verify: dict = {}
+    if ev_file.exists():
+        for line in ev_file.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:  # noqa: swallow（事件账最后一行的半截 JSON 忽略，不影响演示汇总）
+                continue
+            ev = str(row.get("event", ""))
+            if ev.startswith("unit."):
+                events.append(ev)
+            if ev == "unit.phase" and row.get("to"):
+                phases.append(str(row["to"]))
+            elif ev == "unit.task.completed" and row.get("verify"):
+                verify_text = str(row["verify"])
+            elif ev == "unit.delivery.scorecard":
+                scorecard = row
+            elif ev == "unit.delivery.final_verify":
+                final_verify = row
+    return {"events": events, "phases": phases, "verify_text": verify_text,
+            "scorecard": scorecard, "final_verify": final_verify}
+
+
+def _copy_keep(workspace: Path, keep_dir: str, result: dict) -> None:
+    """把演示工作区复制到 --keep 目录（已存在先删），并记录 kept_at。"""
+    dest = Path(keep_dir).expanduser()
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(workspace, dest)
+    result["kept_at"] = str(dest)
+
+
+def _demo_succeeded(final_topic, unit, workspace: Path) -> bool:
+    """演示成功判据：topic 关闭、root 单元 COMPLETED、产物文件都在。"""
+    return (final_topic.phase == "closed"
+            and unit.phase == "COMPLETED"
+            and all((workspace / p).is_file() for p in ARTIFACTS))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="demo",
                                  description="30 秒零密钥演示：真实 Quad 控制面 + 真实 verify")
@@ -209,29 +253,13 @@ def main(argv: list[str] | None = None) -> int:
             final_topic = store.load(topic)
             unit = ctx.store.load(root_id)
             workspace = store.dir(topic) / "workspace"
-            events: list[str] = []
-            phases: list[str] = []
-            verify_text = ""
-            scorecard: dict = {}
-            final_verify: dict = {}
             ev_file = store.dir(topic) / "nodes" / root_id / "events.jsonl"
-            if ev_file.exists():
-                for line in ev_file.read_text(encoding="utf-8").splitlines():
-                    try:
-                        row = json.loads(line)
-                    except ValueError:  # noqa: swallow（事件账最后一行的半截 JSON 忽略，不影响演示汇总）
-                        continue
-                    ev = str(row.get("event", ""))
-                    if ev.startswith("unit."):
-                        events.append(ev)
-                    if ev == "unit.phase" and row.get("to"):
-                        phases.append(str(row["to"]))
-                    elif ev == "unit.task.completed" and row.get("verify"):
-                        verify_text = str(row["verify"])
-                    elif ev == "unit.delivery.scorecard":
-                        scorecard = row
-                    elif ev == "unit.delivery.final_verify":
-                        final_verify = row
+            collected = _collect_demo_events(ev_file)
+            events = collected["events"]
+            phases = collected["phases"]
+            verify_text = collected["verify_text"]
+            scorecard = collected["scorecard"]
+            final_verify = collected["final_verify"]
             result = {
                 "mode": "fake",
                 "capability_claim": False,
@@ -256,19 +284,12 @@ def main(argv: list[str] | None = None) -> int:
                 "network_calls": 0,
             }
             if args.keep:
-                dest = Path(args.keep).expanduser()
-                if dest.exists():
-                    shutil.rmtree(dest)
-                shutil.copytree(workspace, dest)
-                result["kept_at"] = str(dest)
+                _copy_keep(workspace, args.keep, result)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
                 _print_human(result)
-            ok = (final_topic.phase == "closed"
-                  and unit.phase == "COMPLETED"
-                  and all((workspace / p).is_file() for p in ARTIFACTS))
-            return 0 if ok else 1
+            return 0 if _demo_succeeded(final_topic, unit, workspace) else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -64,10 +64,15 @@ def _emit(payload, as_json: bool, lines: list[str]) -> None:
             print(line)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _reconfigure_stdio() -> None:
+    """强制 stdout/stderr 用 UTF-8 输出，避免中文在部分 locale 下编码失败。"""
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
             _stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """构建 list/mark/batch/history 四个子命令的参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="guardrail-adjudicate.py",
         description="guardrail 命中裁决回写（误报/真阳性，旁路账本）")
@@ -111,63 +116,73 @@ def main(argv: list[str] | None = None) -> int:
     p_hist = sub.add_parser("history", help="旁路账本全部裁决行")
     p_hist.add_argument("--topic", required=True)
     p_hist.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    root = _root(args.root)
+    return parser
 
-    if args.cmd == "list":
-        hits = GA.list_hits(root, args.topic, args.key,
-                            only_unadjudicated=args.unadjudicated,
-                            limit=args.limit)
-        lines = [
-            f"{h['key']}#{h['index']} {h['at']} "
-            f"kinds={','.join(h['hit_kinds'])} "
-            f"verdicts={h['verdicts'] or '-'} "
-            f"unadjudicated={','.join(h['unadjudicated_kinds']) or '-'} "
-            f"fp={h['fingerprint'][:12]}"
-            for h in hits] or ["（无命中条目）"]
-        _emit({"topic": args.topic, "hits": hits}, args.json, lines)
-        return 0
-    if args.cmd == "history":
-        rows, bad = GA.read_adjudications(root, args.topic)
-        lines = [
-            f"{r.get('at', '')} {r['key']}#{r['index']} "
-            f"{','.join(r['kinds'])} -> {r['verdict']} "
-            f"by {r.get('actor', '')}"
-            + (f"（改判，前 {r['previous']}）" if r.get("previous")
-               else "")
-            for r in rows] or ["（账本为空）"]
-        if bad:
-            lines.append(f"坏行 {bad}（已跳过计数，不冒充裁决）")
-        _emit({"topic": args.topic, "rows": rows, "bad_rows": bad},
-              args.json, lines)
-        return 0
-    if args.cmd == "batch":
-        try:
-            result = GA.adjudicate_batch(
-                root, args.topic, reason=args.reason,
-                verdict=args.verdict, actor=args.actor,
-                kinds=args.kind, key=args.key,
-                match="contains" if args.contains else "exact",
-                include_adjudicated=args.include_adjudicated,
-                limit=args.limit, dry_run=args.dry_run,
-                reason_note=args.note)
-        except ValueError as exc:
-            print(f"批量裁决被拒（未落账）: {exc}", file=sys.stderr)
-            return 1
-        head = ("dry-run 预览（零落账）" if result["dry_run"]
-                else f"已批量裁决 batch={result['batch_id']}")
-        lines = [f"{head}: 匹配 {result['matched_targets']}、"
-                 f"标记 {result['mark_targets']}、"
-                 f"同裁决跳过 {result['skip_same']}、"
-                 f"已裁决跳过 {result['skip_adjudicated']}"
-                 + ("、超 limit 截断" if result["truncated"] else "")]
-        lines += [
-            f"  {t['key']}#{t['index']} {t['action']} "
-            f"kinds={','.join(t['mark_kinds'] or t['matched_kinds'])}"
-            for t in result["targets"]]
-        _emit(result, args.json, lines)
-        return 0
-    # mark
+
+def _cmd_list(args, root: Path) -> int:
+    """list：列命中条目与当前裁决。"""
+    hits = GA.list_hits(root, args.topic, args.key,
+                        only_unadjudicated=args.unadjudicated,
+                        limit=args.limit)
+    lines = [
+        f"{h['key']}#{h['index']} {h['at']} "
+        f"kinds={','.join(h['hit_kinds'])} "
+        f"verdicts={h['verdicts'] or '-'} "
+        f"unadjudicated={','.join(h['unadjudicated_kinds']) or '-'} "
+        f"fp={h['fingerprint'][:12]}"
+        for h in hits] or ["（无命中条目）"]
+    _emit({"topic": args.topic, "hits": hits}, args.json, lines)
+    return 0
+
+
+def _cmd_history(args, root: Path) -> int:
+    """history：列旁路账本全部裁决行（含坏行计数）。"""
+    rows, bad = GA.read_adjudications(root, args.topic)
+    lines = [
+        f"{r.get('at', '')} {r['key']}#{r['index']} "
+        f"{','.join(r['kinds'])} -> {r['verdict']} "
+        f"by {r.get('actor', '')}"
+        + (f"（改判，前 {r['previous']}）" if r.get("previous")
+           else "")
+        for r in rows] or ["（账本为空）"]
+    if bad:
+        lines.append(f"坏行 {bad}（已跳过计数，不冒充裁决）")
+    _emit({"topic": args.topic, "rows": rows, "bad_rows": bad},
+          args.json, lines)
+    return 0
+
+
+def _cmd_batch(args, root: Path) -> int:
+    """batch：同理由批量裁决；被拒返回 1（不落账）。"""
+    try:
+        result = GA.adjudicate_batch(
+            root, args.topic, reason=args.reason,
+            verdict=args.verdict, actor=args.actor,
+            kinds=args.kind, key=args.key,
+            match="contains" if args.contains else "exact",
+            include_adjudicated=args.include_adjudicated,
+            limit=args.limit, dry_run=args.dry_run,
+            reason_note=args.note)
+    except ValueError as exc:
+        print(f"批量裁决被拒（未落账）: {exc}", file=sys.stderr)
+        return 1
+    head = ("dry-run 预览（零落账）" if result["dry_run"]
+            else f"已批量裁决 batch={result['batch_id']}")
+    lines = [f"{head}: 匹配 {result['matched_targets']}、"
+             f"标记 {result['mark_targets']}、"
+             f"同裁决跳过 {result['skip_same']}、"
+             f"已裁决跳过 {result['skip_adjudicated']}"
+             + ("、超 limit 截断" if result["truncated"] else "")]
+    lines += [
+        f"  {t['key']}#{t['index']} {t['action']} "
+        f"kinds={','.join(t['mark_kinds'] or t['matched_kinds'])}"
+        for t in result["targets"]]
+    _emit(result, args.json, lines)
+    return 0
+
+
+def _cmd_mark(args, root: Path) -> int:
+    """mark：单条裁决；被拒返回 1（不落账）。"""
     try:
         row = GA.adjudicate(
             root, args.topic, args.key, verdict=args.verdict,
@@ -183,6 +198,20 @@ def main(argv: list[str] | None = None) -> int:
         + (f"（改判，前 {row['previous']}）" if row["previous"]
            else "")])
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    _reconfigure_stdio()
+    args = _build_parser().parse_args(argv)
+    root = _root(args.root)
+
+    if args.cmd == "list":
+        return _cmd_list(args, root)
+    if args.cmd == "history":
+        return _cmd_history(args, root)
+    if args.cmd == "batch":
+        return _cmd_batch(args, root)
+    return _cmd_mark(args, root)
 
 
 if __name__ == "__main__":

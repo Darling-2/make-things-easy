@@ -304,6 +304,62 @@ def panel_allowance(*, caps_calls: int, spent_calls: int,
             "remaining_calls": remaining}
 
 
+def _parse_exclude_families(exclude_families: str) -> set[str]:
+    """逗号分隔的家族排除串 -> 去空白集合。"""
+    return {x.strip() for x in str(exclude_families or "").split(",")
+            if x.strip()}
+
+
+def _panel_cap(mode: str, allowance: dict | None) -> tuple[int, int]:
+    """面板席位数与预算信封收紧后的最大调用数。"""
+    n, cap = _panel_shape(mode)
+    if allowance is not None:
+        cap = min(cap, 1 + max(0, int(allowance.get("allowed_extra") or 0)))
+    return n, cap
+
+
+def _apply_budget_capped(effort: dict,
+                          allowance: dict | None) -> dict:
+    """触顶时在 effort.panel.meta 留痕；未触顶原样返回。"""
+    if allowance is None or not allowance.get("capped"):
+        return effort
+    meta = dict((effort.get("panel") or {}).get("meta") or {})
+    meta["budget_capped"] = True
+    meta["budget_allowance"] = allowance
+    effort["panel"] = {**(effort.get("panel") or {}), "meta": meta}
+    return effort
+
+
+def _min_evidence_coverage(raws: list[dict]) -> float | None:
+    """有效非 infra 票的 evidence_coverage 最小值；无有效数值返回 None。
+
+    面板里一位没看够证据，整体覆盖就不能按最高的那位报（_check 低
+    覆盖降级靠它）。bool 不算数值（True 会被误当 1）。
+    """
+    covs = [float(r["evidence_coverage"]) for r in raws
+            if isinstance(r.get("evidence_coverage"), (int, float))
+            and not isinstance(r.get("evidence_coverage"), bool)
+            and not r.get("infra")]
+    return min(covs) if covs else None
+
+
+def _panel_output(v, producer_model: str, effort: dict) -> dict:
+    """把 PanelVerdict 展平成与单判位同形状的 dict。"""
+    return {
+        "verdict": v.verdict, "infra": bool(v.infra),
+        "reasons": list(v.reasons or []),
+        "issues": [{"where": d.where, "what": d.what, "fix": d.fix,
+                    "severity": d.severity, "category": d.category}
+                   for d in (v.issues or [])],
+        "defects": list(v.defects or []),
+        "confidence": v.confidence,
+        "auditor_model": v.auditor_model,
+        "cross_family": bool(v.cross_family),
+        "producer_model": producer_model,
+        "effort": effort,
+    }
+
+
 def run_panel_dict(judge_dict, material: str, *, mode: str,
                    producer_model: str = "", gate: str = "final",
                    exclude_families: str = "",
@@ -318,11 +374,8 @@ def run_panel_dict(judge_dict, material: str, *, mode: str,
     调用方据 panel_calls-1 记额外调用账。
     """
     from agent_stack.agents.checker import to_verdict
-    n, cap = _panel_shape(mode)
-    if allowance is not None:
-        cap = min(cap, 1 + max(0, int(allowance.get("allowed_extra") or 0)))
-    base_excl = {x.strip() for x in str(exclude_families or "").split(",")
-                 if x.strip()}
+    n, cap = _panel_cap(mode, allowance)
+    base_excl = _parse_exclude_families(exclude_families)
     raws: list[dict] = []
 
     def judge_fn(text, *, exclude_families, gate, round_no,
@@ -336,31 +389,9 @@ def run_panel_dict(judge_dict, material: str, *, mode: str,
     panel = PanelChecker(None, mode=mode, n=n, max_calls=cap,
                          log=log, judge_fn=judge_fn)
     v = panel.judge(material, producer_model=producer_model, gate=gate)
-    effort = dict(v.effort or {})
-    meta = dict((effort.get("panel") or {}).get("meta") or {})
-    if allowance is not None and allowance.get("capped"):
-        meta["budget_capped"] = True
-        meta["budget_allowance"] = allowance
-        effort["panel"] = {**(effort.get("panel") or {}), "meta": meta}
-    out = {
-        "verdict": v.verdict, "infra": bool(v.infra),
-        "reasons": list(v.reasons or []),
-        "issues": [{"where": d.where, "what": d.what, "fix": d.fix,
-                    "severity": d.severity, "category": d.category}
-                   for d in (v.issues or [])],
-        "defects": list(v.defects or []),
-        "confidence": v.confidence,
-        "auditor_model": v.auditor_model,
-        "cross_family": bool(v.cross_family),
-        "producer_model": producer_model,
-        "effort": effort,
-    }
-    # evidence_coverage 取有效票最小值：面板里一位没看够证据，
-    # 整体覆盖就不能按最高的那位报（_check 低覆盖降级靠它）。
-    covs = [float(r["evidence_coverage"]) for r in raws
-            if isinstance(r.get("evidence_coverage"), (int, float))
-            and not isinstance(r.get("evidence_coverage"), bool)
-            and not r.get("infra")]
-    if covs:
-        out["evidence_coverage"] = min(covs)
+    effort = _apply_budget_capped(dict(v.effort or {}), allowance)
+    out = _panel_output(v, producer_model, effort)
+    cov = _min_evidence_coverage(raws)
+    if cov is not None:
+        out["evidence_coverage"] = cov
     return out

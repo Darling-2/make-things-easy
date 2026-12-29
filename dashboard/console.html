@@ -29,20 +29,21 @@
     <button class="nav-item on" data-tab="overview"><span class="idx">01</span>总览</button>
     <button class="nav-item" data-tab="topology"><span class="idx">02</span>项目</button>
     <button class="nav-item" data-tab="deliverables"><span class="idx">03</span>交付物</button>
-    <button class="nav-item" data-tab="topics"><span class="idx">04</span>全部主题</button>
-    <button class="nav-item" data-tab="events"><span class="idx">05</span>事件</button>
-    <button class="nav-item" data-tab="diagnostics"><span class="idx">06</span>诊断</button>
-    <button class="nav-item" data-tab="agents"><span class="idx">07</span>执行者</button>
-    <button class="nav-item" data-tab="swarm"><span class="idx">08</span>Swarm 面</button>
+    <button class="nav-item" data-tab="outbox"><span class="idx">04</span>回执</button>
+    <button class="nav-item" data-tab="topics"><span class="idx">05</span>全部主题</button>
+    <button class="nav-item" data-tab="events"><span class="idx">06</span>事件</button>
+    <button class="nav-item" data-tab="diagnostics"><span class="idx">07</span>诊断</button>
+    <button class="nav-item" data-tab="agents"><span class="idx">08</span>执行者</button>
+    <button class="nav-item" data-tab="swarm"><span class="idx">09</span>Swarm 面</button>
     <div class="nav-grp">实时</div>
     <a class="nav-item" href="/flow"><span class="idx">↗</span>实时拓扑</a>
     <a class="nav-item" href="/obs"><span class="idx">↗</span>观测台</a>
     <div class="nav-grp">理解</div>
-    <button class="nav-item" data-tab="logic"><span class="idx">09</span>运行逻辑</button>
-    <button class="nav-item" data-tab="sysgraph"><span class="idx">10</span>运行时架构</button>
-    <button class="nav-item" data-tab="architecture"><span class="idx">11</span>代码分层</button>
+    <button class="nav-item" data-tab="logic"><span class="idx">10</span>运行逻辑</button>
+    <button class="nav-item" data-tab="sysgraph"><span class="idx">11</span>运行时架构</button>
+    <button class="nav-item" data-tab="architecture"><span class="idx">12</span>代码分层</button>
     <div class="nav-grp">操作</div>
-    <button class="nav-item" data-tab="settings"><span class="idx">12</span>设置</button>
+    <button class="nav-item" data-tab="settings"><span class="idx">13</span>设置</button>
     <div class="spacer"></div>
     <button class="nav-link" id="glossary-open" type="button"><span>术语表</span><span>?</span></button>
     <div class="theme"><div class="lbl">Language</div>
@@ -101,7 +102,7 @@
 
     <!-- 运行逻辑（真实调用顺序与循环） -->
     <section class="page" id="p-logic">
-      <header class="ph"><div><div class="ph-k">09 · Logic</div><h1>运行逻辑</h1>
+      <header class="ph"><div><div class="ph-k">10 · Logic</div><h1>运行逻辑</h1>
         <p>一条目标从提交到交付的真实路径：Quad 唯一引擎递归拆 Unit，每步由程序触发、模型产出、独立检查者裁决，最后根节点做一次 F1 终审。右侧显示所选主题此刻停在哪一步。</p></div>
         <div class="arch-meta" id="logic-meta"></div>
       </header>
@@ -221,9 +222,47 @@
       </div>
     </section>
 
+    <!-- 外部回执箱（Topic 终态投递回原会话的记录，只读） -->
+    <section class="page" id="p-outbox">
+      <header class="ph"><div><div class="ph-k">04 · Delivery receipts</div><h1>外部回执</h1>
+        <p>每个已关闭主题把交付结果投回原会话（外部来源按 reply_to 取回）。这里只看投递队列与最近记录：待发/已送达/结果失败/死信分开统计，失败重试与死信是两层状态，不混为一个「失败数」。</p></div>
+        <div class="arch-meta" id="ob-root"></div>
+      </header>
+      <div class="card hero">
+        <div class="kpis ob-kpis">
+          <div class="kpi"><span class="kl">待投递</span><span class="kn"><span class="kv2" id="ob-pending">–</span><span class="ku">条</span></span><span class="kc" id="ob-pending-sub">queued / sending</span></div>
+          <div class="kpi"><span class="kl">已送达</span><span class="kn"><span class="kv2" id="ob-sent">–</span><span class="ku">条</span></span><span class="kc" id="ob-sent-sub">delivered / acked</span></div>
+          <div class="kpi"><span class="kl">结果失败</span><span class="kn"><span class="kv2" id="ob-failed">–</span><span class="ku">条</span></span><span class="kc" id="ob-failed-sub">outcome=failed（含重试中与死信）</span></div>
+          <div class="kpi"><span class="kl">死信</span><span class="kn"><span class="kv2" id="ob-dead">–</span><span class="ku">条</span></span><span class="kc" id="ob-dead-sub">重试耗尽 / 不可重试错误</span></div>
+        </div>
+        <div class="note" id="ob-note" style="margin-top:14px"></div>
+      </div>
+      <div class="bento">
+        <div class="card s12">
+          <h3>最近投递记录<span class="r">
+            <span class="seg" id="ob-filter">
+              <button class="on" data-bucket="all">全部</button>
+              <button data-bucket="pending">待投递</button>
+              <button data-bucket="sent">已送达</button>
+              <button data-bucket="dead">死信</button>
+            </span>
+          </span></h3>
+          <div id="ob-corrupt"></div>
+          <div class="scroll"><table>
+            <thead><tr>
+              <th>时间</th><th>主题</th><th>任务结果</th><th>投递状态</th>
+              <th>尝试</th><th>收件人</th><th>最近错误 / 摘要</th>
+            </tr></thead>
+            <tbody id="ob-rows"><tr><td colspan="7" class="empty">读取回执箱…</td></tr></tbody>
+          </table></div>
+          <div class="card-foot" id="ob-foot"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- 系统架构（真实运行时链路） -->
     <section class="page" id="p-sysgraph">
-      <header class="ph"><div><div class="ph-k">10 · Runtime</div><h1>运行时架构</h1>
+      <header class="ph"><div><div class="ph-k">11 · Runtime</div><h1>运行时架构</h1>
         <p>系统由哪些进程、端口与通道组成：控制面派发、角色执行、检查者独立裁决，所有模型调用经本地网关。</p></div>
         <div class="arch-meta" id="arch-meta"></div>
       </header>
@@ -237,7 +276,7 @@
     <!-- 主题 -->
     <section class="page" id="p-topics">
       <div id="list">
-        <header class="ph"><div><div class="ph-k">04 · Themes</div><h1>全部主题</h1>
+        <header class="ph"><div><div class="ph-k">05 · Themes</div><h1>全部主题</h1>
           <p>所有目标的总账：阶段、来源、进度与最近事件。点一行进入项目页；P0 可提前，失败或隔离可放回流程。</p></div>
           <div class="act"><span id="topic-filter" style="display:none"></span></div>
         </header>
@@ -250,7 +289,7 @@
 
     <!-- 架构 -->
     <section class="page" id="p-architecture">
-      <header class="ph"><div><div class="ph-k">11 · Codebase</div><h1>代码分层</h1>
+      <header class="ph"><div><div class="ph-k">12 · Codebase</div><h1>代码分层</h1>
         <p>代码的依赖方向：只许向下 import。加一个角色 = 一个文件 + 一个枚举 + 一段提示词；反向依赖由架构测试判红。</p></div>
         <div class="act"><span class="faint" id="code-meta"></span></div></header>
       <div class="bento">
@@ -263,7 +302,7 @@
 
     <!-- 设置 -->
     <section class="page" id="p-settings">
-      <header class="ph"><div><div class="ph-k">12 · Settings</div><h1>设置</h1>
+      <header class="ph"><div><div class="ph-k">13 · Settings</div><h1>设置</h1>
         <p>预算、节律与自主开关。每项改动立即保存，下一轮循环生效；预设整组生效，任一项非法则整组不动。</p></div>
         <div class="act"><span class="faint" id="set-meta"></span></div></header>
       <div class="sec-t">快速预设</div>
@@ -275,7 +314,7 @@
 
     <!-- 事件 -->
     <section class="page" id="p-events">
-      <header class="ph"><div><div class="ph-k">05 · Events</div><h1>事件</h1>
+      <header class="ph"><div><div class="ph-k">06 · Events</div><h1>事件</h1>
         <p>系统做过什么：主题推进、自主探索、设置改动，最新在前。</p></div>
         <div class="act"><div class="seg" id="ev-filter"><button class="on" data-src="">全部</button><button data-src="topic">主题</button><button data-src="autonomy">自主</button><button data-src="limits">设置</button></div></div>
       </header>
@@ -284,7 +323,7 @@
 
     <!-- 诊断：全系统体检 + 深度追踪 -->
     <section class="page" id="p-diagnostics">
-      <header class="ph"><div><div class="ph-k">06 · Diagnostics</div><h1>诊断</h1>
+      <header class="ph"><div><div class="ph-k">07 · Diagnostics</div><h1>诊断</h1>
         <p>整个系统此刻是否自洽：账本、转录、Unit 依赖树、交付包与准入。每条结论都带证据和排查入口；读不到写「未知」，不写更好听的零。</p></div>
         <div class="act"><span class="faint" id="dg-meta"></span><button class="btn" id="dg-refresh" type="button">立即重检</button></div>
       </header>
@@ -339,7 +378,7 @@
 
     <!-- 执行者：本机可用 CLI agent / 路由 / 沙箱策略（数据 GET /api/console/agents） -->
     <section class="page" id="p-agents">
-      <header class="ph"><div><div class="ph-k">07 · Agents</div><h1>执行者</h1>
+      <header class="ph"><div><div class="ph-k">08 · Agents</div><h1>执行者</h1>
         <p>这台机器上谁真的能干活：现在能不能跑（默认后端判定）、内建角色名册（谁派活、走哪条路由、能不能派发）、本机 CLI agent 与声明的后端、可接入的后端类型、沙箱策略、MCP 声明与近 24h 调用画像。系统不内置模型、不替换模型端点——CLI agent 走自己的账号、模型选择、MCP 与工具权限；读不到就说读不到。</p></div>
         <div class="act"><span class="faint" id="ag-meta"></span>
           <button class="btn" id="ag-refresh" type="button">刷新</button>
@@ -350,7 +389,7 @@
 
     <!-- Swarm 面：十五面只读投影（数据 GET /api/console/swarm，apps/swarm_views.py） -->
     <section class="page" id="p-swarm">
-      <header class="ph"><div><div class="ph-k">08 · Swarm</div><h1>Swarm 面</h1>
+      <header class="ph"><div><div class="ph-k">09 · Swarm</div><h1>Swarm 面</h1>
         <p>编排机制面的只读投影：待裁决、工具审批、面板分歧、触发源、A2A 委派与回调、guardrail 命中、Orca 查询、审计、session、依赖/版本、gateway、doctor 历史、unit 拓扑。读不到的数写「未知」，不写更好看的零；Orca 面默认不调 CLI，开关未开会明说。</p></div>
         <div class="act"><span class="faint" id="sw-meta"></span>
           <select id="sw-topic" aria-label="拓扑面选择主题"><option value="">拓扑：未选主题</option></select>

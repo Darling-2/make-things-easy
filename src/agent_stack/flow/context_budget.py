@@ -459,6 +459,62 @@ def _zone_files(topic: Path, unit_id: str, subdir: str,
     return out
 
 
+def _reverse_visibility(topic: Path, unit_id: str,
+                        children: list[str], per_item: int):
+    """反向阶段 Tier1：本级摘要 + 直接子节点摘要，及对应 Tier2 文件清单。"""
+    items: list[dict] = []
+    details: list[str] = []
+    recommended: list[str] = []
+    if unit_id:
+        own = _unit_summary(topic, unit_id, "forward_out", per_item)
+        if own:
+            items.append(own)
+            details.extend(f"node:{unit_id}/forward_out/details/{x}"
+                           for x in own["details"])
+        recommended.extend(
+            _zone_files(topic, unit_id, "forward_out/details", 8))
+    for cid in children[:24]:
+        for zone in ("forward_out", "reverse_out"):
+            row = _unit_summary(
+                topic, cid, zone, max(180, per_item // 2))
+            if row:
+                items.append(row)
+                details.extend(f"node:{cid}/{zone}/{x}"
+                               for x in row["details"])
+        recommended.extend(
+            _zone_files(topic, cid, "reverse_out/artifacts", 10))
+        recommended.extend(
+            _zone_files(topic, cid, "forward_out/details", 6))
+    return items, details, recommended
+
+
+def _ancestor_visibility(topic: Path, ancestors: list[str], per_item: int):
+    """祖先链 forward_out 摘要与 Tier2 明细清单。"""
+    items: list[dict] = []
+    details: list[str] = []
+    recommended: list[str] = []
+    for aid in ancestors[:24]:
+        row = _unit_summary(
+            topic, aid, "forward_out", max(200, per_item // 2))
+        if row:
+            items.append(row)
+            details.extend(f"node:{aid}/forward_out/details/{x}"
+                           for x in row["details"])
+        recommended.extend(
+            _zone_files(topic, aid, "forward_out/details", 10))
+    return items, details, recommended
+
+
+def _clip_tier1_items(items: list[dict], tier1_budget: int) -> int:
+    """逐项裁剪到 Tier1 剩余预算内，返回实际计量字符数。"""
+    used = 0
+    for item in items:
+        left = max(0, tier1_budget - used)
+        item["text"] = _clip(item["text"], left)
+        used += TC.measure(item["text"])
+    return used
+
+
 def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
                         ancestors: list[str] | None = None,
                         children: list[str] | None = None,
@@ -479,42 +535,26 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     budget = int(max_chars) if max_chars is not None else dynamic_max_chars(model)
     tier1_budget = min(budget, TIER1_MAX_CHARS)
     per_item = max(200, tier1_budget // max(1, len(ancestors or []) + len(children or []) + 2))
+    ancestors = list(ancestors or [])
+    children = list(children or [])
     items: list[dict] = []
     details: list[str] = []
     recommended: list[str] = []
-    ancestors = list(ancestors or [])
-    children = list(children or [])
     if phase == "reverse":
-        if unit_id:
-            own = _unit_summary(topic, unit_id, "forward_out", per_item)
-            if own:
-                items.append(own)
-                details.extend(f"node:{unit_id}/forward_out/details/{x}"
-                               for x in own["details"])
-            recommended.extend(_zone_files(topic, unit_id, "forward_out/details", 8))
-        for cid in children[:24]:
-            for zone in ("forward_out", "reverse_out"):
-                row = _unit_summary(topic, cid, zone, max(180, per_item // 2))
-                if row:
-                    items.append(row)
-                    details.extend(f"node:{cid}/{zone}/{x}" for x in row["details"])
-            recommended.extend(_zone_files(topic, cid, "reverse_out/artifacts", 10))
-            recommended.extend(_zone_files(topic, cid, "forward_out/details", 6))
-    for aid in ancestors[:24]:
-        row = _unit_summary(topic, aid, "forward_out", max(200, per_item // 2))
-        if row:
-            items.append(row)
-            details.extend(f"node:{aid}/forward_out/details/{x}"
-                           for x in row["details"])
-        recommended.extend(_zone_files(topic, aid, "forward_out/details", 10))
+        rev_items, rev_details, rev_files = _reverse_visibility(
+            topic, unit_id, children, per_item)
+        items += rev_items
+        details += rev_details
+        recommended += rev_files
+    anc_items, anc_details, anc_files = _ancestor_visibility(
+        topic, ancestors, per_item)
+    items += anc_items
+    details += anc_details
+    recommended += anc_files
     contracts = _contracts_for(topic, parent_id or (ancestors[-1] if ancestors else ""),
                                unit_id=unit_id)
     # Tier 1 硬预算：核心摘要总长 ≤ ~2KB；明细走 Tier 2 清单与 Tier 3 逃生舱。
-    used = 0
-    for item in items:
-        left = max(0, tier1_budget - used)
-        item["text"] = _clip(item["text"], left)
-        used += TC.measure(item["text"])
+    used = _clip_tier1_items(items, tier1_budget)
     recommended = list(dict.fromkeys(recommended))[:40]
     return {
         "phase": phase, "unit_id": unit_id, "budget_chars": budget,
@@ -551,6 +591,35 @@ def build_tiered_context(topic_dir: Path | str, **kwargs) -> dict:
     return assemble_visibility(topic_dir, **kwargs)
 
 
+def _append_tier1_items(lines: list[str], items) -> None:
+    for item in items or []:
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        lines.append(f"\n### {item.get('ref')}\n{text}")
+
+
+def _append_contracts(lines: list[str], contracts) -> None:
+    if not contracts:
+        return
+    lines.append("\n### 兄弟接口契约（仅接口可见）\n"
+                 + json.dumps(contracts, ensure_ascii=False, sort_keys=True)[:2400])
+
+
+def _append_recommended(lines: list[str], view: dict, recommended) -> None:
+    if not recommended:
+        return
+    lines.append("\n【Tier 2 · 优先推荐查阅层】\n"
+                 + str(view.get("tier2_hint") or "优先通过 read_file 查阅：")
+                 + "\n" + "\n".join(f"- {x}" for x in recommended[:24]))
+
+
+def _append_detail_paths(lines: list[str], details, recommended) -> None:
+    if details and not recommended:
+        lines.append("\n### 只读详情路径（按需查阅）\n"
+                     + "\n".join(f"- {x}" for x in details[:16]))
+
+
 def render_visibility(view: dict, *, limit: int = 0) -> str:
     """把三层可见性视图渲染成可注入 prompt 的文本块。"""
     if not view:
@@ -560,23 +629,11 @@ def render_visibility(view: dict, *, limit: int = 0) -> str:
     lines = [f"【Tier 1 · 必看常驻 · {('反向' if view.get('phase') == 'reverse' else '正向')}"
              f"可见性视图 · Tier1 预算 {view.get('tier1_budget_chars', view.get('budget_chars'))} 字符"
              f" / 动态窗口预算 {view.get('budget_chars')} 字符{mode_note}】"]
-    for item in view.get("items") or []:
-        text = str(item.get("text") or "").strip()
-        if not text:
-            continue
-        lines.append(f"\n### {item.get('ref')}\n{text}")
-    contracts = view.get("contracts") or []
-    if contracts:
-        lines.append("\n### 兄弟接口契约（仅接口可见）\n"
-                     + json.dumps(contracts, ensure_ascii=False, sort_keys=True)[:2400])
+    _append_tier1_items(lines, view.get("items"))
+    _append_contracts(lines, view.get("contracts"))
     recommended = view.get("recommended_files") or []
-    if recommended:
-        lines.append("\n【Tier 2 · 优先推荐查阅层】\n"
-                     + str(view.get("tier2_hint") or "优先通过 read_file 查阅：")
-                     + "\n" + "\n".join(f"- {x}" for x in recommended[:24]))
-    details = view.get("details") or []
-    if details and not recommended:
-        lines.append("\n### 只读详情路径（按需查阅）\n" + "\n".join(f"- {x}" for x in details[:16]))
+    _append_recommended(lines, view, recommended)
+    _append_detail_paths(lines, view.get("details"), recommended)
     lines.append("\n【Tier 3 · 备查深挖逃生舱】\n"
                  + str(view.get("tier3_hint") or view.get("read_only_hint") or ""))
     text = "\n".join(lines)

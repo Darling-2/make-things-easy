@@ -150,8 +150,10 @@ from agent_stack.gateways.external.trigger_base import (  # noqa: F401  再导�
     TriggerError,
     _GOAL_MAX,
     _REPLY_TO_MAX,
+    _clean,
     _compose_goal,
     _request,
+    _text,
 )
 from agent_stack.gateways.external.trigger_normalize import (  # noqa: F401  再导出
     normalize_github_event,
@@ -455,6 +457,46 @@ def _parse_slash_commands(row: dict) -> tuple[str, ...]:
     return tuple(raw)
 
 
+def _trigger_rows(data, p: Path) -> list:
+    """从解析后的 JSON 取触发器列表：dict 取 ``triggers``，否则视为列表。"""
+    rows = data.get("triggers") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise TriggerError(
+            f"触发配置形状非法（要列表或 {{triggers:[...]}}）：{p}")
+    return rows
+
+
+def _build_trigger_config(row: dict) -> TriggerConfig:
+    """把单条配置 dict 构造成 TriggerConfig（形状坏当场报错）。"""
+    if not isinstance(row, dict):
+        raise TriggerError(f"触发配置条目不是对象：{row!r}")
+    return TriggerConfig(
+        name=_text(row.get("name")),
+        kind=_text(row.get("kind")),
+        enabled=bool(row.get("enabled", True)),
+        goal_template=_text(row.get("goal_template")),
+        secret_env=_text(row.get("secret_env")),
+        signature_scheme=_text(row.get("signature_scheme")),
+        slack_events=_parse_event_switch(
+            row, "slack_events", SLACK_EVENT_TYPES,
+            SLACK_EVENT_TYPES),
+        slack_slash_commands=_parse_slash_commands(row),
+        linear_events=_parse_event_switch(
+            row, "linear_events", LINEAR_EVENT_TYPES,
+            LINEAR_DEFAULT_EVENTS),
+        github_events=_parse_event_switch(
+            row, "github_events", GITHUB_EVENT_TYPES,
+            GITHUB_DEFAULT_EVENTS),
+        actions=tuple(str(a) for a in (row.get("actions")
+                                       or ("opened", "reopened"))),
+        labels=tuple(str(x) for x in (row.get("labels") or ())),
+        directory=_text(row.get("directory")),
+        archive_dir=_text(row.get("archive_dir")),
+        interval_minutes=int(row.get("interval_minutes") or 0),
+        cron=_text(row.get("cron")),
+        reply_to=_text(row.get("reply_to")))
+
+
 def load_triggers(path: Path | str | None = None) -> list[TriggerConfig]:
     """读触发配置。文件不存在 → 空表（行为不变）；坏文件 → 明确报错。
 
@@ -469,39 +511,11 @@ def load_triggers(path: Path | str | None = None) -> list[TriggerConfig]:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise TriggerError(f"触发配置读不了：{p}: {exc}") from exc
-    rows = data.get("triggers") if isinstance(data, dict) else data
-    if not isinstance(rows, list):
-        raise TriggerError(f"触发配置形状非法（要列表或 {{triggers:[...]}}）：{p}")
+    rows = _trigger_rows(data, p)
     out: list[TriggerConfig] = []
     seen: set[str] = set()
     for row in rows:
-        if not isinstance(row, dict):
-            raise TriggerError(f"触发配置条目不是对象：{row!r}")
-        cfg = TriggerConfig(
-            name=str(row.get("name") or ""),
-            kind=str(row.get("kind") or ""),
-            enabled=bool(row.get("enabled", True)),
-            goal_template=str(row.get("goal_template") or ""),
-            secret_env=str(row.get("secret_env") or ""),
-            signature_scheme=str(row.get("signature_scheme") or ""),
-            slack_events=_parse_event_switch(
-                row, "slack_events", SLACK_EVENT_TYPES,
-                SLACK_EVENT_TYPES),
-            slack_slash_commands=_parse_slash_commands(row),
-            linear_events=_parse_event_switch(
-                row, "linear_events", LINEAR_EVENT_TYPES,
-                LINEAR_DEFAULT_EVENTS),
-            github_events=_parse_event_switch(
-                row, "github_events", GITHUB_EVENT_TYPES,
-                GITHUB_DEFAULT_EVENTS),
-            actions=tuple(str(a) for a in (row.get("actions")
-                                           or ("opened", "reopened"))),
-            labels=tuple(str(x) for x in (row.get("labels") or ())),
-            directory=str(row.get("directory") or ""),
-            archive_dir=str(row.get("archive_dir") or ""),
-            interval_minutes=int(row.get("interval_minutes") or 0),
-            cron=str(row.get("cron") or ""),
-            reply_to=str(row.get("reply_to") or ""))
+        cfg = _build_trigger_config(row)
         if cfg.name in seen:
             raise TriggerError(f"触发源重名：{cfg.name!r}")
         seen.add(cfg.name)
@@ -752,6 +766,22 @@ def _is_slash_form(payload: dict) -> bool:
         bool(payload.get("trigger_id") or payload.get("response_url"))
 
 
+def _slack_slash_missing(command: str, user_id: str,
+                         channel_id: str, trigger_id: str) -> bool:
+    """Slack slash 必填字段缺失或 command 未以 / 开头。"""
+    return (not command.startswith("/") or not user_id
+            or not channel_id or not trigger_id)
+
+
+def _slack_slash_note(command: str, channel_name: str,
+                      user_name: str, user_id: str) -> str:
+    """slash 事件 note：可选频道名与触发人（名字优先于 id）。"""
+    channel = f" #{channel_name}" if channel_name else ""
+    who = (f" by {user_name or user_id}"
+           if (user_name or user_id) else "")
+    return f"Slack slash {command}{channel}{who}"
+
+
 def normalize_slack_slash(cfg: TriggerConfig, form: dict
                           ) -> NormalizedRequest | None:
     """Slack slash command 形状（form 字段，见 Slack 文档）：
@@ -771,32 +801,29 @@ def normalize_slack_slash(cfg: TriggerConfig, form: dict
     """
     if not isinstance(form, dict):
         raise TriggerError("slack slash form 不是字段对象")
-    command = str(form.get("command") or "").strip()
-    user_id = str(form.get("user_id") or "").strip()
-    channel_id = str(form.get("channel_id") or "").strip()
-    trigger_id = str(form.get("trigger_id") or "").strip()
-    if not command.startswith("/") or not user_id or not channel_id \
-            or not trigger_id:
+    command = _clean(form.get("command"))
+    user_id = _clean(form.get("user_id"))
+    channel_id = _clean(form.get("channel_id"))
+    trigger_id = _clean(form.get("trigger_id"))
+    if _slack_slash_missing(command, user_id, channel_id, trigger_id):
         raise TriggerError(
             "slack slash form 缺 command/user_id/channel_id/"
             "trigger_id，拒绝按通用形状受理")
     if command not in cfg.slack_slash_commands:
         return None
-    text = str(form.get("text") or "").strip()
+    text = _clean(form.get("text"))
     if not text:
         return None
-    user_name = str(form.get("user_name") or "").strip()
-    channel_name = str(form.get("channel_name") or "").strip()
+    user_name = _clean(form.get("user_name"))
+    channel_name = _clean(form.get("channel_name"))
     title = text.splitlines()[0].strip()[:120]
     return _request(
         cfg, goal=_compose_goal(title, text, cfg.goal_template),
         event_key=trigger_id,
-        note=f"Slack slash {command}"
-             f"{f' #{channel_name}' if channel_name else ''}"
-             f"{f' by {user_name or user_id}' if user_name or user_id else ''}",
+        note=_slack_slash_note(command, channel_name, user_name, user_id),
         meta={"platform": "slack", "event_type": "slash_command",
               "command": command,
-              "team_id": str(form.get("team_id") or ""),
+              "team_id": _text(form.get("team_id")),
               "channel_id": channel_id,
               "channel_name": channel_name,
               "user_id": user_id, "user_name": user_name})
@@ -1001,6 +1028,53 @@ def _hmac_hex(secret: str, data: bytes) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def _verify_github_signature(secret: str, raw: bytes, sig: str) -> bool:
+    """GitHub 变体：仅认 ``sha256=<hex>`` 前缀，比较摘要。"""
+    if not sig.lower().startswith("sha256="):
+        return False
+    return hmac.compare_digest(_hmac_hex(secret, raw), sig[7:].lower())
+
+
+def _verify_slack_signature(secret: str, raw: bytes, sig: str,
+                            timestamp: str, now: float | None) -> bool:
+    """Slack 变体：``v0=<hex>`` 且时间戳为数字、在回放窗口内。"""
+    ts = _clean(timestamp)
+    if not sig.startswith("v0=") or not ts.isdigit():
+        return False
+    moment = time.time() if now is None else now
+    if abs(moment - int(ts)) > SLACK_REPLAY_WINDOW_S:
+        return False
+    base = b"v0:" + ts.encode("ascii") + b":" + raw
+    return hmac.compare_digest(_hmac_hex(secret, base), sig[3:].lower())
+
+
+def _verify_linear_signature(secret: str, raw: bytes, sig: str,
+                             now: float | None) -> bool:
+    """Linear 变体：裸 hex 摘要 + body 内 webhookTimestamp 防重放。"""
+    if not hmac.compare_digest(_hmac_hex(secret, raw), sig.lower()):
+        return False
+    # 防重放：签名覆盖 body，webhookTimestamp 在签名内不可伪造；
+    # 缺字段/非数值说明不是 Linear 形状，fail-closed。
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    sent_ms = payload.get("webhookTimestamp") \
+        if isinstance(payload, dict) else None
+    if isinstance(sent_ms, bool) or \
+            not isinstance(sent_ms, (int, float)):
+        return False
+    moment = time.time() if now is None else now
+    return abs(moment * 1000 - sent_ms) <= LINEAR_REPLAY_WINDOW_S * 1000
+
+
+def _verify_generic_signature(secret: str, raw: bytes, sig: str) -> bool:
+    """通用旧口径：可选 ``sha256=`` 前缀，否则按裸 hex 比较。"""
+    if sig.lower().startswith("sha256="):
+        sig = sig[7:]
+    return hmac.compare_digest(_hmac_hex(secret, raw), sig.lower())
+
+
 def verify_webhook_signature(cfg: TriggerConfig, body: bytes,
                              signature: str, *, timestamp: str = "",
                              now: float | None = None) -> bool:
@@ -1018,46 +1092,18 @@ def verify_webhook_signature(cfg: TriggerConfig, body: bytes,
     if not cfg.secret_env and not cfg.signature_scheme:
         return True
     secret = os.environ.get(cfg.secret_env, "") if cfg.secret_env else ""
-    sig = str(signature or "").strip()
+    sig = _clean(signature)
     raw = body or b""
     if not secret or not sig:
         return False
     scheme = cfg.signature_scheme
     if scheme == "github":
-        if not sig.lower().startswith("sha256="):
-            return False
-        return hmac.compare_digest(_hmac_hex(secret, raw),
-                                   sig[7:].lower())
+        return _verify_github_signature(secret, raw, sig)
     if scheme == "slack":
-        ts = str(timestamp or "").strip()
-        if not sig.startswith("v0=") or not ts.isdigit():
-            return False
-        moment = time.time() if now is None else now
-        if abs(moment - int(ts)) > SLACK_REPLAY_WINDOW_S:
-            return False
-        base = b"v0:" + ts.encode("ascii") + b":" + raw
-        return hmac.compare_digest(_hmac_hex(secret, base),
-                                   sig[3:].lower())
+        return _verify_slack_signature(secret, raw, sig, timestamp, now)
     if scheme == "linear":
-        if not hmac.compare_digest(_hmac_hex(secret, raw), sig.lower()):
-            return False
-        # 防重放：签名覆盖 body，webhookTimestamp 在签名内不可伪造；
-        # 缺字段/非数值说明不是 Linear 形状，fail-closed。
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return False
-        sent_ms = payload.get("webhookTimestamp") \
-            if isinstance(payload, dict) else None
-        if isinstance(sent_ms, bool) or \
-                not isinstance(sent_ms, (int, float)):
-            return False
-        moment = time.time() if now is None else now
-        return abs(moment * 1000 - sent_ms) <= LINEAR_REPLAY_WINDOW_S * 1000
-    # 通用口径（旧行为）：认 sha256= 前缀与裸 hex。
-    if sig.lower().startswith("sha256="):
-        sig = sig[7:]
-    return hmac.compare_digest(_hmac_hex(secret, raw), sig.lower())
+        return _verify_linear_signature(secret, raw, sig, now)
+    return _verify_generic_signature(secret, raw, sig)
 
 
 # ── 接线：走现有外部 intake ────────────────────────────────────────
@@ -1085,6 +1131,43 @@ _LEDGER_ACTIONS = ("create", "update", "remove", "opened",
                    "created", "completed")
 
 
+def _ledger_action_suffix(action: str) -> str:
+    """action 在白名单内才拼 ``:action``，否则空串。"""
+    return f":{action}" if action in _LEDGER_ACTIONS else ""
+
+
+def _ledger_slack_label(cfg: TriggerConfig, data: dict) -> str:
+    """Slack 账本标签：slash 命令（命令白名单）或事件类型。"""
+    if _is_slash_form(data):
+        command = _text(data.get("command")).strip()
+        if command in cfg.slack_slash_commands:
+            return f"slash:{command}"
+        return "slash_command"
+    event = data.get("event")
+    etype = _text(event.get("type")) if isinstance(event, dict) else ""
+    return etype if etype in SLACK_EVENT_TYPES else "slack_event"
+
+
+def _ledger_linear_label(data: dict, suffix: str) -> str:
+    """Linear 账本标签：合法类型拼 action 后缀，否则通称。"""
+    kind = _text(data.get("type")).lower()
+    return f"{kind}{suffix}" if kind in LINEAR_EVENT_TYPES \
+        else "linear_event"
+
+
+def _ledger_github_label(data: dict, suffix: str) -> str:
+    """GitHub 账本标签：显式事件头优先，否则按顶层对象推断。"""
+    etype = _text(data.get("github_event"))
+    if not etype:
+        for key in ("workflow_run", "release", "discussion",
+                    "issue", "pull_request"):
+            if isinstance(data.get(key), dict):
+                etype = {"issue": "issues"}.get(key, key)
+                break
+    return f"{etype}{suffix}" if etype in GITHUB_EVENT_TYPES \
+        else "github_event"
+
+
 def _ledger_event_label(cfg: TriggerConfig,
                         payload: dict | None) -> str:
     """账本事件标签（白名单词表派生，不抄 payload 自由文本）。
@@ -1097,35 +1180,16 @@ def _ledger_event_label(cfg: TriggerConfig,
     if cfg.kind == FILE_DROP:
         return "file_drop"
     data = payload if isinstance(payload, dict) else {}
-    action = str(data.get("action") or "")
-    suffix = f":{action}" if action in _LEDGER_ACTIONS else ""
+    suffix = _ledger_action_suffix(_text(data.get("action")))
     if cfg.kind == GITHUB_ISSUE:
         return f"issues{suffix}"
     scheme = cfg.signature_scheme
     if scheme == "slack":
-        if _is_slash_form(data):
-            command = str(data.get("command") or "").strip()
-            return f"slash:{command}" \
-                if command in cfg.slack_slash_commands \
-                else "slash_command"
-        event = data.get("event")
-        etype = str(event.get("type") or "") \
-            if isinstance(event, dict) else ""
-        return etype if etype in SLACK_EVENT_TYPES else "slack_event"
+        return _ledger_slack_label(cfg, data)
     if scheme == "linear":
-        kind = str(data.get("type") or "").lower()
-        return f"{kind}{suffix}" if kind in LINEAR_EVENT_TYPES \
-            else "linear_event"
+        return _ledger_linear_label(data, suffix)
     if scheme == "github":
-        etype = str(data.get("github_event") or "")
-        if not etype:
-            for key in ("workflow_run", "release", "discussion",
-                        "issue", "pull_request"):
-                if isinstance(data.get(key), dict):
-                    etype = {"issue": "issues"}.get(key, key)
-                    break
-        return f"{etype}{suffix}" if etype in GITHUB_EVENT_TYPES \
-            else "github_event"
+        return _ledger_github_label(data, suffix)
     return "webhook"
 
 

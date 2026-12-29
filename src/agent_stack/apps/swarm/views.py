@@ -607,6 +607,42 @@ _HISTORY_ERROR_CODES = {
     "bad_shape": "bad_shape",
 }
 
+def _history_error_codes(error_rule: dict):
+    """new_error_code_persistent 规则的 codes 副本与最长新错误连击。"""
+    codes = [dict(c) for c in error_rule.get("codes") or []
+             if isinstance(c, dict)]
+    longest_new = max(
+        (c["streak"] for c in codes
+         if c.get("is_new_error")
+         and isinstance(c.get("streak"), int)), default=0)
+    return codes, longest_new
+
+
+def _history_worsened_block(worsened: dict, thresholds: dict) -> dict:
+    """连续恶化规则的控制台块（steps 做浅拷贝）。"""
+    return {
+        "triggered": bool(worsened.get("triggered")),
+        "observed_steps": worsened.get("observed_steps"),
+        "threshold": worsened.get(
+            "threshold", thresholds["worsened_steps"]),
+        "broken_by_skipped": bool(
+            worsened.get("broken_by_skipped")),
+        "steps": [dict(s) for s in worsened.get("steps") or []]}
+
+
+def _history_new_error_block(error_rule: dict, codes: list,
+                             longest_new: int, thresholds: dict) -> dict:
+    """新错误 code 持续规则的控制台块。"""
+    return {
+        "triggered": bool(error_rule.get("triggered")),
+        "threshold": error_rule.get(
+            "threshold", thresholds["error_code_streak"]),
+        "longest_new_streak": longest_new,
+        "codes": codes,
+        "codes_total": error_rule.get("codes_total"),
+        "codes_omitted": error_rule.get("codes_omitted")}
+
+
 def _history_alerts_summary(trend_data: dict, thresholds: dict,
                             threshold_source: str, *,
                             latest_unreadable: bool,
@@ -647,12 +683,7 @@ def _history_alerts_summary(trend_data: dict, thresholds: dict,
              if isinstance(r, dict)}
     worsened = rules.get("consecutive_worsened") or {}
     error_rule = rules.get("new_error_code_persistent") or {}
-    codes = [dict(c) for c in error_rule.get("codes") or []
-             if isinstance(c, dict)]
-    longest_new = max(
-        (c["streak"] for c in codes
-         if c.get("is_new_error")
-         and isinstance(c.get("streak"), int)), default=0)
+    codes, longest_new = _history_error_codes(error_rule)
     triggered = bool(alerts.get("triggered"))
     summary = {
         "status": "triggered" if triggered else "not_triggered",
@@ -661,23 +692,9 @@ def _history_alerts_summary(trend_data: dict, thresholds: dict,
         "threshold_source": threshold_source,
         "reasons": list(alerts.get("reasons") or []),
         "errors": [],
-        "worsened": {
-            "triggered": bool(worsened.get("triggered")),
-            "observed_steps": worsened.get("observed_steps"),
-            "threshold": worsened.get(
-                "threshold", thresholds["worsened_steps"]),
-            "broken_by_skipped": bool(
-                worsened.get("broken_by_skipped")),
-            "steps": [dict(s)
-                      for s in worsened.get("steps") or []]},
-        "new_error_codes": {
-            "triggered": bool(error_rule.get("triggered")),
-            "threshold": error_rule.get(
-                "threshold", thresholds["error_code_streak"]),
-            "longest_new_streak": longest_new,
-            "codes": codes,
-            "codes_total": error_rule.get("codes_total"),
-            "codes_omitted": error_rule.get("codes_omitted")},
+        "worsened": _history_worsened_block(worsened, thresholds),
+        "new_error_codes": _history_new_error_block(
+            error_rule, codes, longest_new, thresholds),
         "note": note}
     if latest_unreadable:
         # 最新坏档未进 points：alerts 只覆盖到上一份可读，
@@ -1310,6 +1327,40 @@ def _overview_probe_default(dep_env: dict, orca_enabled,
     return bool(query_enabled and orca_driver is None)
 
 
+def _overview_source(enabled: bool, workers: int, timeout_ms) -> str:
+    """meta.source：串行固定说明，并行时带 workers/超时口径。"""
+    if not enabled:
+        return _META_SOURCE
+    return ("swarm_overview 逐面计时（第五十三批，本机并行投影实测，"
+            f"workers={workers}，单面超时 {timeout_ms} ms 截断明说，"
+            "非端到端延迟）")
+
+
+def _build_overview_meta(faces: dict, *, enabled: bool, workers: int,
+                         timeout_ms, config_error, wall_ms: float) -> dict:
+    """从各面结果汇总失败/超时/最慢面与串行/并行计时 meta。"""
+    failed = [k for k in _FACE_KEYS if not faces[k]["ok"]]
+    timed_out = [k for k in _FACE_KEYS if faces[k]["timed_out"]]
+    ran = [k for k in _FACE_KEYS if not faces[k]["skipped"]]
+    slowest = max(ran, key=lambda k: faces[k]["elapsed_ms"]) if ran else None
+    return {
+        "face_count": len(_FACE_KEYS),
+        "ok_count": len(_FACE_KEYS) - len(failed),
+        "failed_faces": failed,
+        "timed_out_faces": timed_out,
+        "mode": "parallel" if enabled else "serial",
+        "workers": workers if enabled else 1,
+        "timeout_ms": timeout_ms if enabled else None,
+        "parallel_config_error": config_error,
+        "total_elapsed_ms": round(
+            sum(faces[k]["elapsed_ms"] for k in _FACE_KEYS), 3),
+        "wall_elapsed_ms": wall_ms,
+        "slowest_face": slowest,
+        "faces": faces,
+        "source": _overview_source(enabled, workers, timeout_ms),
+    }
+
+
 def swarm_overview(store: TopicStore | None = None, name: str = "",
                    *, life: Path | None = None,
                    a2a_push_path: Path | str | None = None,
@@ -1437,29 +1488,7 @@ def swarm_overview(store: TopicStore | None = None, name: str = "",
     faces: dict = {}
     for key in _FACE_KEYS:
         out[key], faces[key] = results[key]
-    failed = [k for k in _FACE_KEYS if not faces[k]["ok"]]
-    timed_out = [k for k in _FACE_KEYS if faces[k]["timed_out"]]
-    ran = [k for k in _FACE_KEYS if not faces[k]["skipped"]]
-    slowest = max(ran, key=lambda k: faces[k]["elapsed_ms"]) \
-        if ran else None
-    source = _META_SOURCE if not enabled else (
-        "swarm_overview 逐面计时（第五十三批，本机并行投影实测，"
-        f"workers={workers}，单面超时 {timeout_ms} ms 截断明说，"
-        "非端到端延迟）")
-    out["meta"] = {
-        "face_count": len(_FACE_KEYS),
-        "ok_count": len(_FACE_KEYS) - len(failed),
-        "failed_faces": failed,
-        "timed_out_faces": timed_out,
-        "mode": "parallel" if enabled else "serial",
-        "workers": workers if enabled else 1,
-        "timeout_ms": timeout_ms if enabled else None,
-        "parallel_config_error": config_error,
-        "total_elapsed_ms": round(
-            sum(faces[k]["elapsed_ms"] for k in _FACE_KEYS), 3),
-        "wall_elapsed_ms": wall_ms,
-        "slowest_face": slowest,
-        "faces": faces,
-        "source": source,
-    }
+    out["meta"] = _build_overview_meta(
+        faces, enabled=enabled, workers=workers, timeout_ms=timeout_ms,
+        config_error=config_error, wall_ms=wall_ms)
     return out

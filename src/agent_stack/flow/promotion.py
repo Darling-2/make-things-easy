@@ -310,6 +310,67 @@ def _count_promoted_prior(parent, store) -> int:
     return prior
 
 
+def _promotion_eligible(failed, parent_id: str) -> bool:
+    """仅直接父级下、FAILED、无子节点、未被替代/退役且非 direct 的叶子。"""
+    return (failed.parent_id == parent_id and failed.phase == "FAILED"
+            and not failed.children_ids and not failed.superseded_by
+            and failed.control_state != "retired"
+            and str(failed.execution_mode or "") != "direct")
+
+
+def _promotion_raw(failed, fid: str, new_id: str) -> dict:
+    """构造提升子 Unit 的 create_children 原始记录。"""
+    spec = dict(failed.spec or {})
+    return {
+        "unit_id": new_id,
+        "name": new_id,
+        "goal": failed.goal,
+        "kind": spec.get("kind") or "",
+        "agent": spec.get("agent") or "",
+        "deliverable": spec.get("deliverable") or "",
+        "acceptance": spec.get("acceptance") or "",
+        "interface": spec.get("interface") or "",
+        "write_set": list(spec.get("write_set") or []),
+        "budget_share": spec.get("budget_share"),
+        "shape": "promotion",
+        "constraints": {
+            "promotion_of": fid,
+            "promotion_failure_reason":
+                str(failed.failure_reason or "")[:500],
+            "promotion_directive": (
+                "原叶子修复耗尽仍失败，证明粒度过大：本 Unit 必须"
+                "先拆成更小的可独立交付子目标再执行，不得原样重试。"),
+        },
+    }
+
+
+def _get_or_create_promoted(store, parent_id: str, failed, fid: str,
+                            new_id: str, max_units: int):
+    """幂等获取提升子 Unit：已存在则续做，否则新建并强制 full 模式。"""
+    existing = None
+    try:
+        existing = store.load(new_id)
+    except Exception:  # noqa: BLE001  # noqa: swallow（不存在即新建；存在走幂等续做）
+        existing = None
+    if existing is not None:
+        return existing
+    raw = _promotion_raw(failed, fid, new_id)
+    made = store.create_children(parent_id, [raw], append=True,
+                                max_units=max_units)
+    existing = made[0]
+    # full 模式：强制走探索→宏观拆分，不许 direct 原样重试。
+    return store.update(new_id, expected_rev=existing.rev,
+                       execution_mode="full")
+
+
+def _retire_failed_leaf(store, fid: str, new_id: str) -> None:
+    """退役原失败分支（终态只放行退役类字段）；崩溃重入时补齐。"""
+    fresh = store.load(fid)
+    if not fresh.superseded_by:
+        store.update(fid, expected_rev=fresh.rev,
+                     superseded_by=new_id, control_state="retired")
+
+
 def _promote_failed_leaf(store, parent_id: str, fid: str,
                          max_units: int) -> dict | None:
     """提升单个失败叶子。跳过（读不到/不符合条件）返回 None；成功返回
@@ -318,51 +379,12 @@ def _promote_failed_leaf(store, parent_id: str, fid: str,
         failed = store.load(fid)
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到的失败叶子不提升，不猜状态）
         return None
-    if (failed.parent_id != parent_id or failed.phase != "FAILED"
-            or failed.children_ids or failed.superseded_by
-            or failed.control_state == "retired"
-            or str(failed.execution_mode or "") == "direct"):
+    if not _promotion_eligible(failed, parent_id):
         return None
     new_id = _quad_promotion_id(fid)
-    existing = None
-    try:
-        existing = store.load(new_id)
-    except Exception:  # noqa: BLE001  # noqa: swallow（不存在即新建；存在走幂等续做）
-        existing = None
-    if existing is None:
-        spec = dict(failed.spec or {})
-        raw = {
-            "unit_id": new_id,
-            "name": new_id,
-            "goal": failed.goal,
-            "kind": spec.get("kind") or "",
-            "agent": spec.get("agent") or "",
-            "deliverable": spec.get("deliverable") or "",
-            "acceptance": spec.get("acceptance") or "",
-            "interface": spec.get("interface") or "",
-            "write_set": list(spec.get("write_set") or []),
-            "budget_share": spec.get("budget_share"),
-            "shape": "promotion",
-            "constraints": {
-                "promotion_of": fid,
-                "promotion_failure_reason":
-                    str(failed.failure_reason or "")[:500],
-                "promotion_directive": (
-                    "原叶子修复耗尽仍失败，证明粒度过大：本 Unit 必须"
-                    "先拆成更小的可独立交付子目标再执行，不得原样重试。"),
-            },
-        }
-        made = store.create_children(parent_id, [raw], append=True,
-                                    max_units=max_units)
-        existing = made[0]
-        # full 模式：强制走探索→宏观拆分，不许 direct 原样重试。
-        existing = store.update(new_id, expected_rev=existing.rev,
-                                execution_mode="full")
-    # 退役原失败分支（终态只放行退役类字段）；崩溃重入时补齐。
-    fresh = store.load(fid)
-    if not fresh.superseded_by:
-        store.update(fid, expected_rev=fresh.rev,
-                     superseded_by=new_id, control_state="retired")
+    _get_or_create_promoted(store, parent_id, failed, fid, new_id,
+                            max_units)
+    _retire_failed_leaf(store, fid, new_id)
     store.append_event(parent_id, {
         "event": COMMITTED_EVENT, "from": fid, "to": new_id,
         "kind": "quad_failed_leaf"})

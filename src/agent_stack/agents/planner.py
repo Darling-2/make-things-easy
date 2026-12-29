@@ -397,6 +397,53 @@ def _plan_workstream_from_part(p: dict, i: int, *, topic: str,
         diff=diff, shared_contract=shared_contract)
 
 
+def _resolve_plan_parts(obj: object, raw: str):
+    """解析计划的 parts 列表。
+
+    返回 `(parts, early)`：`early` 非 None 时是可直接返回的终态
+    （staged 空计划或"没有 parts 数组"错误）；否则 parts 为待处理列表
+    （可能为空数组，交由调用方判"没有可用的部分"）。
+    """
+    parts = obj.get("parts") if isinstance(obj, dict) else None
+    if isinstance(parts, list) and parts:
+        return parts, None
+    # staged 交付声明（2026-11-14 阶段化多次规划）：staged 计划在全部
+    # 阶段完成后输出**空 parts 数组** = "可以交付了，汇总已完成部分"。
+    # 这是合法终态，不是"没有 parts 数组"的错误。
+    if isinstance(obj, dict) and obj.get("staged") and isinstance(
+            obj.get("parts"), list):
+        return None, PlanResult(rc=0, raw=raw, staged=True,
+                                note="交付声明（staged 空计划）")
+    # 兼容模型直接给一个数组
+    if isinstance(obj, list):
+        return obj, None
+    return None, PlanResult(rc=1, raw=raw, note="没有 parts 数组")
+
+
+def _plan_shared_contract(obj: object) -> str:
+    """提取共享契约文本（仅 dict 输入，截断 2000 字）。"""
+    if not isinstance(obj, dict):
+        return ""
+    return str(obj.get("shared_contract") or "").strip()[:2000]
+
+
+def _plan_result_kwargs(obj: object) -> dict:
+    """汇总最终 PlanResult 中除 rc/workstreams/raw 外的可选字段。"""
+    if not isinstance(obj, dict):
+        return {
+            "staged": False, "subdivide": False, "stack": [],
+            "stack_note": "", "parallel_note": "",
+        }
+    return {
+        "staged": bool(obj.get("staged")),
+        "subdivide": bool(obj.get("subdivide")),
+        "stack": [dict(x) for x in (obj.get("stack") or [])
+                  if isinstance(x, dict)],
+        "stack_note": str(obj.get("stack_note") or "").strip(),
+        "parallel_note": str(obj.get("parallel_note") or "")[:400],
+    }
+
+
 def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
                   raw: str = "") -> PlanResult:
     """把一个计划 dict 归一成 `Workstream` 列表。
@@ -409,27 +456,15 @@ def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
     不做的是**校验**：路径合法性、依赖存在性、验证命令是否恒真——
     那些在 `flow/plan_check.py`，因为它们对"手工构造的计划"同样适用。
     """
-    parts = obj.get("parts") if isinstance(obj, dict) else None
-    if not isinstance(parts, list) or not parts:
-        # staged 交付声明（2026-11-14 阶段化多次规划）：staged 计划在全部
-        # 阶段完成后输出**空 parts 数组** = "可以交付了，汇总已完成部分"。
-        # 这是合法终态，不是"没有 parts 数组"的错误。
-        if isinstance(obj, dict) and obj.get("staged") and isinstance(
-                obj.get("parts"), list):
-            return PlanResult(rc=0, raw=raw, staged=True,
-                              note="交付声明（staged 空计划）")
-        # 兼容模型直接给一个数组
-        if isinstance(obj, list):
-            parts = obj
-        else:
-            return PlanResult(rc=1, raw=raw, note="没有 parts 数组")
+    parts, early = _resolve_plan_parts(obj, raw)
+    if early is not None:
+        return early
 
     valid_agents = {x.value for x in AgentRole}
     seen: dict[str, int] = {}
     out: list[Workstream] = []
     notes: list[str] = []
-    shared_contract = str((obj.get("shared_contract") or "")
-                          if isinstance(obj, dict) else "").strip()[:2000]
+    shared_contract = _plan_shared_contract(obj)
 
     for i, p in enumerate(parts[:limit], 1):
         if not isinstance(p, dict):
@@ -443,16 +478,10 @@ def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
 
     return PlanResult(
         rc=0, workstreams=out, raw=raw,
-        staged=bool(obj.get("staged")) if isinstance(obj, dict) else False,
-        subdivide=bool(obj.get("subdivide")) if isinstance(obj, dict) else False,
         workflow=_workflow_of(obj),
-        stack=[dict(x) for x in (obj.get("stack") or [])
-               if isinstance(x, dict)] if isinstance(obj, dict) else [],
-        stack_note=str((obj.get("stack_note") or "")
-                       if isinstance(obj, dict) else "").strip(),
         shared_contract=shared_contract,
         note="；".join(notes),
-        parallel_note=str((obj.get("parallel_note") or "") if isinstance(obj, dict) else "")[:400],
+        **_plan_result_kwargs(obj),
     )
 
 

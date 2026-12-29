@@ -473,6 +473,38 @@ def _resolve_sandbox_note(role: str, sandbox: bool,
     return True, "on", None
 
 
+def _resolve_session_resume(role: str, session: tuple[str, str] | None,
+                            store: SessionStore | None, fresh: bool,
+                            log: Callable[[str], None]):
+    """解析会话槽 key 与续跑 id；fresh 或无 session 时不续跑。"""
+    topic_k, skey = session if session else ("", "")
+    resume_id = "" if fresh else (
+        (store or SessionStore(topics_root())).get(topic_k, skey)
+        if session else "")
+    if resume_id:
+        log(f"  · {role} 续会话 {resume_id}")
+    return topic_k, skey, resume_id
+
+
+def _build_full_prompt(role: str, prompt: str, resume_id: str,
+                       role_prompt: bool) -> str:
+    """需要角色系统提示时拼接分隔符；续跑或关闭角色提示时只用原 prompt。"""
+    from agent_stack.core import capabilities as CAP
+    sysmsg = ("" if (resume_id or not role_prompt)
+              else CAP.role_prompt(role, _stack_root()))
+    return f"{sysmsg}\n\n---\n\n{prompt}" if sysmsg else prompt
+
+
+def _resolve_shell_decision(role: str, agent: str,
+                            log: Callable[[str], None]):
+    """选择壳；壳配置异常转成 rc=1 的 SessionResult（失败即返回）。"""
+    try:
+        from agent_stack.agents import shell as SHELL
+        return SHELL.resolve(role, agent=agent), None
+    except Exception as exc:  # noqa: BLE001
+        return None, SessionResult(rc=1, error=f"agent 壳配置错误：{exc}")
+
+
 def _prepare_inner(role: str, prompt: str, cwd: Path | str, *,
                    timeout: int, difficulty: str,
                    session: tuple[str, str] | None,
@@ -498,23 +530,13 @@ def _prepare_inner(role: str, prompt: str, cwd: Path | str, *,
     cwd = Path(cwd).expanduser().resolve()
     t_start = time.time()
 
-    topic_k, skey = session if session else ("", "")
-    resume_id = "" if fresh else (
-        (store or SessionStore(topics_root())).get(topic_k, skey)
-        if session else "")
-    if resume_id:
-        log(f"  · {role} 续会话 {resume_id}")
+    topic_k, skey, resume_id = _resolve_session_resume(
+        role, session, store, fresh, log)
+    full = _build_full_prompt(role, prompt, resume_id, role_prompt)
 
-    from agent_stack.core import capabilities as CAP
-    sysmsg = ("" if (resume_id or not role_prompt)
-              else CAP.role_prompt(role, _stack_root()))
-    full = f"{sysmsg}\n\n---\n\n{prompt}" if sysmsg else prompt
-
-    try:
-        from agent_stack.agents import shell as SHELL
-        decision = SHELL.resolve(role, agent=agent)
-    except Exception as exc:  # noqa: BLE001
-        return SessionResult(rc=1, error=f"agent 壳配置错误：{exc}")
+    decision, shell_error = _resolve_shell_decision(role, agent, log)
+    if shell_error is not None:
+        return shell_error
     if decision.external:
         return _run_via_driver(
             decision.driver, role=role, prompt=full, cwd=cwd, timeout=timeout,
@@ -554,6 +576,57 @@ def _prepare_inner(role: str, prompt: str, cwd: Path | str, *,
         input_hits=input_hits, sandbox=sandbox, sandbox_note=sandbox_note)
 
 
+def _magpie_session_id(topic_k: str, skey: str, role: str,
+                      resume_id: str, inst: str) -> str:
+    """算 Magpie 会话标识；任何失败都退化为空串（不传会话头）。"""
+    try:
+        from agent_stack.gateways.model import magpie as _MAGPIE
+        return _MAGPIE.session_id(topic_k, skey, role, resume_id or inst or "")
+    except Exception:  # noqa: BLE001  # noqa: swallow（标识算不出 = 不传会话头）
+        return ""
+
+
+def _hermes_provider_hp(model: str, provs) -> str:
+    """查模型对应的 Hermes provider；查不到/异常都返回空串。"""
+    if not (model and provs):
+        return ""
+    try:
+        return provs.hermes_provider_of(model)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _acquire_exclusive_model(*, role: str, difficulty: str, kind: str,
+                            hold_key: str, affinity: str,
+                            soft_affinity: bool, llm, provs,
+                            log: Callable[[str], None]):
+    """无显式模型时向容量策略独占申请一个模型。
+
+    返回 `(model, hp, deferred)`；`deferred` 非 None 表示应直接返回的暂缓
+    SessionResult（取模异常或无可用模型）。
+    """
+    from agent_stack.runtime import capacity as _CAP
+    try:
+        e = llm.acquire(hold_key, difficulty=difficulty,
+                        affinity=affinity, hermes_only=True,
+                        kind=kind, hold=not soft_affinity)
+    except Exception as exc:
+        log(f"  ! 取模型失败，暂缓本轮（不退回 profile 默认）："
+            f"{type(exc).__name__}: {exc}")
+        return "", "", SessionResult(
+            rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
+            error=f"取模型失败：{type(exc).__name__}: {exc}")
+    model = str((e or {}).get("model") or "")
+    if not model:
+        log("  ! 策略没有可独占的模型（全部被占/冷却/被闸门挡住），"
+            "暂缓本轮（不退回 profile 默认：那会绕过并发=1 与免费硬闸）")
+        return "", "", SessionResult(
+            rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
+            error="没有可独占的模型：暂缓本轮")
+    hp = _hermes_provider_hp(model, provs)
+    return model, hp, None
+
+
 def _acquire_model(role: str, difficulty: str, *,
                    session: tuple[str, str] | None,
                    topic_k: str, skey: str, inst: str, model: str,
@@ -566,48 +639,24 @@ def _acquire_model(role: str, difficulty: str, *,
     hold_key = f"{role}#{os.getpid()}#{_slot}"
     soft_affinity = _soft_affinity()
     magpie_on = _magpie_active()
-    magpie_sid = ""
-    if magpie_on:
-        try:
-            from agent_stack.gateways.model import magpie as _MAGPIE
-            magpie_sid = _MAGPIE.session_id(topic_k, skey, role,
-                                            resume_id or inst or "")
-        except Exception:  # noqa: BLE001  # noqa: swallow（标识算不出 = 不传会话头）
-            magpie_sid = ""
+    magpie_sid = _magpie_session_id(
+        topic_k, skey, role, resume_id, inst) if magpie_on else ""
+    llm = None
     if manifest_local:
         model = model or str(manifest.get("model") or "")
-        llm = None
     elif model:
         llm, provs = _get_llm()
-        try:
-            hp = provs.hermes_provider_of(model) if provs else ""
-        except Exception:
-            hp = ""
+        hp = _hermes_provider_hp(model, provs)
     else:
         llm, provs = _get_llm()
         affinity = (f"ws:{topic_k}:{skey}:{role}"
                     if session and not fresh else "")
-        from agent_stack.runtime import capacity as _CAP
-        try:
-            e = llm.acquire(hold_key, difficulty=difficulty,
-                            affinity=affinity, hermes_only=True,
-                            kind=kind, hold=not soft_affinity)
-            model = str((e or {}).get("model") or "")
-            if model and provs:
-                try:
-                    hp = provs.hermes_provider_of(model)
-                except Exception:
-                    hp = ""
-        except Exception as exc:
-            log(f"  ! 取模型失败，暂缓本轮（不退回 profile 默认）："
-                f"{type(exc).__name__}: {exc}")
-            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                                 error=f"取模型失败：{type(exc).__name__}: {exc}")
-        if not model:
-            log("  ! 策略没有可独占的模型（全部被占/冷却/被闸门挡住），"
-                "暂缓本轮（不退回 profile 默认：那会绕过并发=1 与免费硬闸）")
-            return SessionResult(rc=_CAP.CAPACITY_DEFERRED_RC, deferred=True,
-                                 error="没有可独占的模型：暂缓本轮")
+        model, hp, deferred = _acquire_exclusive_model(
+            role=role, difficulty=difficulty, kind=kind, hold_key=hold_key,
+            affinity=affinity, soft_affinity=soft_affinity, llm=llm,
+            provs=provs, log=log)
+        if deferred is not None:
+            return deferred
     if model:
         log(f"  · {role} 用 {model}（难度 {difficulty}）")
     return _ModelLease(model=model, hp=hp, hold_key=hold_key,
@@ -793,52 +842,71 @@ class _AttemptLoop:
         if self.garbage:
             log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
 
-    def _rate_retry(self) -> None:
-        if not self.can_failover:
-            return
-        if self.lease.magpie_on:
-            return
+    def _rate_retry_allowed(self) -> bool:
+        """是否允许同模型限流重试：可故障转移、非 Magpie 外部供给、未启用供给池。"""
+        if not self.can_failover or self.lease.magpie_on:
+            return False
         try:
             from agent_stack.agents import supply_pool as _SP
             if _SP.enabled():
-                return
+                return False
         except Exception:  # noqa: BLE001  # noqa: swallow（读不到开关 = 沿用旧重试）
             pass
+        return True
+
+    def _current_upstream_failure(self):
+        """当前输出若像上游失败则返回分类结果，否则 None。"""
+        if self.rc != 0 and _looks_like_upstream(self.out):
+            return self._FAIL.classify(self.out)
+        return None
+
+    def _rate_retry_attempt(self, ev0, waits: int):
+        """执行一次限流退避+同模型重试。
+
+        返回 `(waits, ev0, stop)`：`stop=True` 表示决策不允许再试、重试成功
+        或输出是垃圾，循环应结束；否则用新的分类结果继续。
+        """
+        from agent_stack.gateways.model import resilience as _RES
+        budget = (float(self._remaining()) - 60.0) if self.deadline else 0.0
+        dec = _RES.decide(
+            ev0, mode=_RES.MODE_DIRECT, attempt=waits,
+            budget_s=budget, retry_wait_s=_rate_wait_s(ev0))
+        if not dec.should_retry:
+            return waits, ev0, True
+        wait_s = dec.wait_s
+        waits += 1
+        self.log(f"  ⏳ 上游限流（{self.model}）：等 {wait_s:g}s 后用同一模型重试"
+                 f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")
+        if wait_s > 0:
+            time.sleep(wait_s)
+        self.t_start = time.time()
+        self.rc, self.out = self.executor.execute(
+            self.executor.build(self.resume_id, self.model, self.hp),
+            self._remaining() if self.deadline else self.timeout,
+            self.t_start, self.resume_id)
+        self.out = self.prep.envelope.unwrap(self.out, self.rc)
+        self.garbage = bool(self.rc == 0 and _looks_like_garbage(self.out))
+        self.log(f"  ← {self.role} 限流重试后结束 rc={self.rc} "
+                 f"（{round(time.time() - self.t_start, 1)}s，"
+                 f"输出 {len(self.out or '')} 字）")
+        ev0 = self._current_upstream_failure()
+        if self.rc == 0 and not self.garbage:
+            return waits, ev0, True
+        if self.garbage:
+            self.log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+            return waits, ev0, True
+        return waits, ev0, False
+
+    def _rate_retry(self) -> None:
+        if not self._rate_retry_allowed():
+            return
         _FAIL = self._FAIL
-        ev0 = (_FAIL.classify(self.out)
-               if self.rc != 0 and _looks_like_upstream(self.out) else None)
+        ev0 = self._current_upstream_failure()
         waits = 0
         while (ev0 is not None and ev0.kind == _FAIL.RATE_LIMITED
                and waits < _rate_retries()):
-            from agent_stack.gateways.model import resilience as _RES
-            budget = (float(self._remaining()) - 60.0) if self.deadline else 0.0
-            dec = _RES.decide(
-                ev0, mode=_RES.MODE_DIRECT, attempt=waits,
-                budget_s=budget, retry_wait_s=_rate_wait_s(ev0))
-            if not dec.should_retry:
-                break
-            wait_s = dec.wait_s
-            waits += 1
-            self.log(f"  ⏳ 上游限流（{self.model}）：等 {wait_s:g}s 后用同一模型重试"
-                     f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")
-            if wait_s > 0:
-                time.sleep(wait_s)
-            self.t_start = time.time()
-            self.rc, self.out = self.executor.execute(
-                self.executor.build(self.resume_id, self.model, self.hp),
-                self._remaining() if self.deadline else self.timeout,
-                self.t_start, self.resume_id)
-            self.out = self.prep.envelope.unwrap(self.out, self.rc)
-            self.garbage = bool(self.rc == 0 and _looks_like_garbage(self.out))
-            self.log(f"  ← {self.role} 限流重试后结束 rc={self.rc} "
-                     f"（{round(time.time() - self.t_start, 1)}s，"
-                     f"输出 {len(self.out or '')} 字）")
-            ev0 = (_FAIL.classify(self.out)
-                   if self.rc != 0 and _looks_like_upstream(self.out) else None)
-            if self.rc == 0 and not self.garbage:
-                break
-            if self.garbage:
-                self.log("  ! 模型输出不可用（整段音频标签或上游 canned 垃圾，没有任何产物），按坏回答处理")
+            waits, ev0, stop = self._rate_retry_attempt(ev0, waits)
+            if stop:
                 break
 
     def _external_busy(self) -> bool:
@@ -924,17 +992,8 @@ class _AttemptLoop:
         alt = self._acquire_alternative(fam)
         self._retry_with_alternative(alt, fam)
 
-    def run(self, *, timeout: int, difficulty: str) -> None:
-        self.timeout = timeout
-        self.difficulty = difficulty
-        log = self.log
-        log(f"  → {self.role} 会话启动（cwd={self.prep.cwd}）")
-        self.rc, self.out = self.executor.execute(
-            self.executor.build(self.resume_id, self.model, self.hp),
-            self.timeout, self.t_start, self.resume_id)
-        self.out = self.prep.envelope.unwrap(self.out, self.rc)
-        log(f"  ← {self.role} 会话结束 rc={self.rc} "
-            f"（{round(time.time() - self.t_start, 1)}s，输出 {len(self.out or '')} 字）")
+    def _mark_first_run_outcome(self, log: Callable[[str], None]) -> None:
+        """记录首跑的被杀/截止/垃圾判定、失败分类器与可故障转移标志。"""
         self.killed_by_us = self.rc < 0 and SHUTDOWN.requested()
         self.deadline = (self.t_start + self.timeout) \
             if self.timeout and self.timeout > 0 else 0.0
@@ -947,19 +1006,41 @@ class _AttemptLoop:
             and not self.manifest_local
             and (_llm is not None or not _is_injected()))
 
+    def _maybe_resume_fallback(self) -> None:
+        """续跑会话失败时丢弃 resume_id 用新会话重跑一次。"""
         if (self.resume_id and not self.killed_by_us and self.rc != 0
                 and _looks_like_resume_failure(self.out)):
             self._resume_fallback()
+
+    def _report_gateway_failure(self) -> None:
+        """非外部忙等的上游失败上报网关（仅在有模型/租约且非被杀时）。"""
+        if not (self.rc != 0 and self.model and self.llm is not None
+                and not self.killed_by_us):
+            return
+        if _looks_like_upstream(self.out) and not self.external_busy:
+            self._report(self.model, "gateway", self.out[:200])
+
+    def run(self, *, timeout: int, difficulty: str) -> None:
+        self.timeout = timeout
+        self.difficulty = difficulty
+        log = self.log
+        log(f"  → {self.role} 会话启动（cwd={self.prep.cwd}）")
+        self.rc, self.out = self.executor.execute(
+            self.executor.build(self.resume_id, self.model, self.hp),
+            self.timeout, self.t_start, self.resume_id)
+        self.out = self.prep.envelope.unwrap(self.out, self.rc)
+        log(f"  ← {self.role} 会话结束 rc={self.rc} "
+            f"（{round(time.time() - self.t_start, 1)}s，输出 {len(self.out or '')} 字）")
+        self._mark_first_run_outcome(log)
+
+        self._maybe_resume_fallback()
 
         self._rate_retry()
         self.upstreamish = bool(self.rc != 0 and _looks_like_upstream(self.out))
         self.external_busy = self._external_busy()
         self._maybe_failover()
         self.resumed = bool(self.resume_id)
-        if self.rc != 0 and self.model and self.llm is not None \
-                and not self.killed_by_us:
-            if _looks_like_upstream(self.out) and not self.external_busy:
-                self._report(self.model, "gateway", self.out[:200])
+        self._report_gateway_failure()
 
 
 def _start_heartbeat(llm, hold_key: str, stop_hb: threading.Event,

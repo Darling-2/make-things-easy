@@ -59,45 +59,43 @@ def _upstream_usage(hours: int = 24) -> list[dict]:
         return []
 
 
-def observe() -> dict:
-    facts: dict = {"ts": _H().now()}
-
-    facts["mem"] = {}
+def _read_memory() -> dict:
+    """内存遥测；读不出留空 dict，下游 .get() 显示未知而非编数。"""
+    mem: dict = {}
     try:
         from agent_stack.runtime.platform_resources import memory_status
         reading = memory_status()
         if reading.known:
             if reading.total_mb is not None:
-                facts["mem"]["MemTotal"] = int(reading.total_mb)
-            facts["mem"]["MemAvailable"] = int(reading)
+                mem["MemTotal"] = int(reading.total_mb)
+            mem["MemAvailable"] = int(reading)
     except Exception:  # noqa: BLE001  # noqa: swallow（内存遥测读不出就留空 dict，下游 .get() 显示未知而不是编一个数）
         pass
+    return mem
 
-    du = shutil.disk_usage("/")
-    facts["disk"] = {"total_gb": round(du.total / 1e9), "used_pct": round(du.used / du.total * 100, 1)}
+
+def _read_temperature():
+    """读热区温度；平台不支持/读不出返回 None。"""
     try:
-        facts["temp_c"] = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
+        return round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
     except Exception:  # noqa: BLE001
-        facts["temp_c"] = None
-    la = _H().PPROC.loadavg()
-    facts["load"] = [round(x, 2) for x in la] if la else None
+        return None
 
-    units = ["hermes-gateway", "hermes-dashboard",
-             "agent-bridge.path", "agent-dashboard", "bot-desktop", "bot-novnc"]
-    facts["services"] = {u: (_H().sh(["systemctl", "--user", "is-active", u]) or "inactive") for u in units}
-    facts["failed_user"] = [l.split()[0] for l in _H().sh(
-        ["systemctl", "--user", "list-units", "--state=failed", "--no-legend", "--plain"]).splitlines() if l.strip()]
-    facts["failed_system"] = [l.split()[0] for l in _H().sh(
-        ["systemctl", "list-units", "--state=failed", "--no-legend", "--plain"]).splitlines() if l.strip()]
 
-    facts["containers"] = _H()._docker_stats()
-    facts["upstreams"] = _H()._upstream_usage()
+def _failed_unit_names(cmd: list[str]) -> list[str]:
+    """list-units 失败单元，取每行第一列单元名，跳过空行。"""
+    return [l.split()[0] for l in _H().sh(cmd).splitlines() if l.strip()]
 
-    tdir = _H().HOME / ".hermes" / "autonomous" / "tasks"
-    facts["tasks"] = {s: len(list((tdir / s).glob("*.json")))
-                      for s in ("queued", "running", "completed", "failed") if (tdir / s).is_dir()}
 
-    # 近 24h 的错误行数（只数不读内容，够判断趋势）
+def _task_status_counts(tdir: Path) -> dict:
+    """按 queued/running/completed/failed 统计任务 JSON 数，目录不存在则跳过。"""
+    return {s: len(list((tdir / s).glob("*.json")))
+            for s in ("queued", "running", "completed", "failed")
+            if (tdir / s).is_dir()}
+
+
+def _count_log_errors() -> int:
+    """近 24h 自治日志中的 ERROR/Traceback 行数（只数不读内容）；坏文件跳过。"""
     err = 0
     for lg in (_H().HOME / ".hermes" / "autonomous" / "logs").glob("*.log"):
         try:
@@ -107,7 +105,36 @@ def observe() -> dict:
                         err += 1
         except Exception:  # noqa: BLE001  # noqa: swallow（单个日志文件读不动就跳过它，错误计数少算这一个）
             pass
-    facts["log_errors"] = err
+    return err
+
+
+def observe() -> dict:
+    facts: dict = {"ts": _H().now()}
+
+    facts["mem"] = _read_memory()
+
+    du = shutil.disk_usage("/")
+    facts["disk"] = {"total_gb": round(du.total / 1e9), "used_pct": round(du.used / du.total * 100, 1)}
+    facts["temp_c"] = _read_temperature()
+    la = _H().PPROC.loadavg()
+    facts["load"] = [round(x, 2) for x in la] if la else None
+
+    units = ["hermes-gateway", "hermes-dashboard",
+             "agent-bridge.path", "agent-dashboard", "bot-desktop", "bot-novnc"]
+    facts["services"] = {u: (_H().sh(["systemctl", "--user", "is-active", u]) or "inactive") for u in units}
+    facts["failed_user"] = _failed_unit_names(
+        ["systemctl", "--user", "list-units", "--state=failed", "--no-legend", "--plain"])
+    facts["failed_system"] = _failed_unit_names(
+        ["systemctl", "list-units", "--state=failed", "--no-legend", "--plain"])
+
+    facts["containers"] = _H()._docker_stats()
+    facts["upstreams"] = _H()._upstream_usage()
+
+    tdir = _H().HOME / ".hermes" / "autonomous" / "tasks"
+    facts["tasks"] = _task_status_counts(tdir)
+
+    # 近 24h 的错误行数（只数不读内容，够判断趋势）
+    facts["log_errors"] = _count_log_errors()
     return facts
 
 

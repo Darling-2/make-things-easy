@@ -225,12 +225,13 @@ def _parse_at(value) -> datetime.datetime | None:
         return None
 
 
-def _parse_threshold(name: str, param, env_name: str, default,
-                     integer: bool, env) -> tuple:
-    """单个阈值的取值来源、类型校验与下界校验。
+def _threshold_prefix(name: str, env_name: str, source: str) -> str:
+    """错误信息里的配置名：环境来源用环境变量名，否则用参数名。"""
+    return env_name if source == "env" else name
 
-    返回 (value, source, raw, error)；error 非空表示该阈值非法（value=None）。
-    """
+
+def _resolve_threshold_raw(param, env_name: str, env, default):
+    """取值优先级：显式参数 > 环境变量 > 默认；返回 (raw, source)。"""
     raw = param
     source = "param"
     if raw is None:
@@ -238,30 +239,56 @@ def _parse_threshold(name: str, param, env_name: str, default,
         source = "env" if raw else "default"
         if not raw:
             raw = default
-    value = None
-    error = None
+    return raw, source
+
+
+def _coerce_threshold(raw, integer: bool):
+    """转成 int/float；bool、非数值、整数口径带小数或多余字符均判失败。
+
+    返回 (value, bad)；bad=True 时 value=None。
+    """
     if isinstance(raw, bool):
-        error = f"{name}={raw!r} 不是合法阈值"
-    else:
-        try:
-            value = int(raw) if integer else float(raw)
-            if integer and isinstance(raw, float) \
-                    and not raw.is_integer():
-                raise ValueError
-            if isinstance(raw, str) and integer \
-                    and str(value) != raw.strip().lstrip("+"):
-                raise ValueError
-        except (TypeError, ValueError):  # noqa: swallow（阈值写错进 errors 明说）
-            error = (f"{env_name if source == 'env' else name}"
-                     f"={raw!r} 不是合法阈值")
-            value = None
-    if value is not None:
-        floor = 1 if integer else 1.0
-        if value < floor or (name == "factor" and value <= 1.0):
-            error = (f"{env_name if source == 'env' else name}"
-                     f"={raw!r} 须"
-                     + (">=1" if integer else ">1"))
-            value = None
+        return None, True
+    try:
+        value = int(raw) if integer else float(raw)
+        if integer and isinstance(raw, float) \
+                and not raw.is_integer():
+            raise ValueError
+        if integer and isinstance(raw, str) \
+                and str(value) != raw.strip().lstrip("+"):
+            raise ValueError
+    except (TypeError, ValueError):  # noqa: swallow（阈值写错进 errors 明说）
+        return None, True
+    return value, False
+
+
+def _threshold_floor_violation(value, name: str, integer: bool) -> bool:
+    """下界校验：整数须 >=1、浮点须 >1，且 factor 额外要求 >1。"""
+    floor = 1 if integer else 1.0
+    return value < floor or (name == "factor" and value <= 1.0)
+
+
+def _parse_threshold(name: str, param, env_name: str, default,
+                     integer: bool, env) -> tuple:
+    """单个阈值的取值来源、类型校验与下界校验。
+
+    返回 (value, source, raw, error)；error 非空表示该阈值非法（value=None）。
+    """
+    raw, source = _resolve_threshold_raw(param, env_name, env, default)
+    value, bad = _coerce_threshold(raw, integer)
+    error = None
+    if bad:
+        if isinstance(raw, bool):
+            error = f"{name}={raw!r} 不是合法阈值"
+        else:
+            prefix = _threshold_prefix(name, env_name, source)
+            error = f"{prefix}={raw!r} 不是合法阈值"
+    elif value is not None and _threshold_floor_violation(
+            value, name, integer):
+        prefix = _threshold_prefix(name, env_name, source)
+        need = ">=1" if integer else ">1"
+        error = f"{prefix}={raw!r} 须{need}"
+        value = None
     return value, source, raw, error
 
 

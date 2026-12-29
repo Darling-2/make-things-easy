@@ -36,6 +36,56 @@ def _norm_group(e: dict) -> str:
     raw = str(e.get("group") or e.get("model") or "")
     return "".join(ch for ch in raw.lower() if ch.isalnum())
 
+
+def _canonical_families(rows: list[dict]) -> None:
+    """按归一 group 投票选家族名（票数优先、短名/字典序兜底），原地写回。"""
+    votes: dict[str, dict[str, int]] = {}
+    for e in rows:
+        fam = str(e.get("family") or "").strip()
+        if not fam:
+            continue
+        v = votes.setdefault(_norm_group(e), {})
+        v[fam] = v.get(fam, 0) + 1
+    canon = {k: sorted(v.items(),
+                       key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[0][0]
+             for k, v in votes.items()}
+    for e in rows:
+        fam = canon.get(_norm_group(e))
+        if fam:
+            e["family"] = fam
+
+
+def _group_buckets(rows: list[dict]):
+    """按 group 分桶并保序（首次出现顺序），返回 (buckets, order)。"""
+    buckets: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for e in rows:
+        g = str(e.get("group") or e["model"])
+        if g not in buckets:
+            buckets[g] = []
+            order.append(g)
+        buckets[g].append(e)
+    return buckets, order
+
+
+def _entry_alive(x: dict) -> bool:
+    return bool(x.get("alive", True))
+
+
+def _entry_sort_key(m: dict):
+    """组内排序：可用在前，再按分数降序。"""
+    return (0 if _entry_alive(m) else 1,
+            -float(m.get("score") or 0))
+
+
+def _group_sort_key(g: str, buckets: dict):
+    """组间排序：含可用成员的组优先，再按组内最高分降序。"""
+    members = buckets[g]
+    any_alive = any(_entry_alive(m) for m in members)
+    best = max(float(m.get("score") or 0) for m in members)
+    return (0 if any_alive else 1, -best, g)
+
+
 def entries() -> list[dict]:
     """按能力从高到低返回条目。同 group（同模型不同供应商）相邻。
 
@@ -71,20 +121,7 @@ def entries() -> list[dict]:
     #
     # **只改内存返回值，不改文件**：`model-rank.json` 由探测脚本重建，
     # 手工修一次下次又漂；归一必须跟着代码走。
-    _votes: dict[str, dict[str, int]] = {}
-    for e in rows:
-        fam = str(e.get("family") or "").strip()
-        if not fam:
-            continue
-        v = _votes.setdefault(_norm_group(e), {})
-        v[fam] = v.get(fam, 0) + 1
-    _canon = {k: sorted(v.items(),
-                        key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[0][0]
-              for k, v in _votes.items()}
-    for e in rows:
-        fam = _canon.get(_norm_group(e))
-        if fam:
-            e["family"] = fam
+    _canonical_families(rows)
 
     # 排序契约（2026-10-31 定）：**以 group 为单位，可用性优先，再按分数**。
     #
@@ -98,29 +135,11 @@ def entries() -> list[dict]:
     #
     # `alive` 是上次探测的快照（probe 脚本写入）。没探测过的按"可用"处理
     # （乐观），由运行时冷却兜底。
-    buckets: dict[str, list[dict]] = {}
-    order: list[str] = []
-    for e in rows:
-        g = str(e.get("group") or e["model"])
-        if g not in buckets:
-            buckets[g] = []
-            order.append(g)
-        buckets[g].append(e)
-
-    def _alive(x: dict) -> bool:
-        return bool(x.get("alive", True))
-
-    def _group_key(g: str) -> tuple:
-        members = buckets[g]
-        any_alive = any(_alive(m) for m in members)
-        best = max(float(m.get("score") or 0) for m in members)
-        return (0 if any_alive else 1, -best, g)
+    buckets, order = _group_buckets(rows)
 
     grouped: list[dict] = []
-    for g in sorted(order, key=_group_key):
-        # 组内：可用的在前，再按分数
-        grouped.extend(sorted(buckets[g],
-                              key=lambda m: (0 if _alive(m) else 1,
-                                             -float(m.get("score") or 0))))
+    # 组间：可用性优先、再按组内最高分；组内可用在前、再按分数。
+    for g in sorted(order, key=lambda g: _group_sort_key(g, buckets)):
+        grouped.extend(sorted(buckets[g], key=_entry_sort_key))
     _rank_cache = (sig, grouped)
     return grouped

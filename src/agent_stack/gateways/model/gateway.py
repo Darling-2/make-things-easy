@@ -316,6 +316,41 @@ class _Client:
         self.key = key
         self.name = name or ""
 
+    def _finish_attempt(self, *, out: str, t0: float, attempted_at: float,
+                        model: str, agent: str, kind: str, probe: bool,
+                        in_tok, out_tok, attempt_id: str, budget,
+                        via_magpie: bool, meta) -> None:
+        """请求收尾：记用量账本、累计派发 Meter、释放 rateplan 租约。
+
+        任何记账/计量/释放失败都只打 stderr，不影响已得到的请求结果。
+        """
+        served = str((meta or {}).get("served_model") or "")
+        try:
+            usage.record(model, provider=self.name, agent=agent, kind=kind,
+                         ok=not out.startswith(ERR),
+                         ms=int((time.monotonic() - t0) * 1000),
+                         err=out, probe=probe, in_tok=in_tok, out_tok=out_tok,
+                         attempt_id=attempt_id, attempted_at=attempted_at,
+                         operation_id=budget.operation if budget else "",
+                         operation_attempt=budget.used if budget else 1,
+                         token_usage_known=in_tok is not None and out_tok is not None,
+                         supply="magpie" if via_magpie else "",
+                         served_model=served)
+        except Exception as exc:
+            print(f"model ledger write failed: {type(exc).__name__}", file=sys.stderr)
+        try:
+            from .attempts import current_meter
+            meter = current_meter.get()
+            if meter is not None and not probe:
+                meter.record(in_tok, out_tok)
+        except Exception:  # noqa: BLE001  # noqa: swallow（计量失败不拖垮模型调用，账本行仍在）
+            pass
+        try:
+            from . import rateplan
+            rateplan.release(attempt_id, in_tok=in_tok, out_tok=out_tok)
+        except Exception as exc:
+            print(f"model reservation release failed: {type(exc).__name__}", file=sys.stderr)
+
     def post(self, model: str, messages: list[dict], max_tokens: int,
              timeout: int, temperature: float, allow_empty: bool = False,
              agent: str = "", kind: str = "chat", probe: bool = False,
@@ -365,35 +400,11 @@ class _Client:
         except Exception as exc:
             out = f"{ERR} {type(exc).__name__}: {exc}"
         finally:
-            try:
-                served = str((meta or {}).get("served_model") or "")
-                usage.record(model, provider=self.name, agent=agent, kind=kind,
-                             ok=not out.startswith(ERR),
-                             ms=int((time.monotonic() - t0) * 1000),
-                             err=out, probe=probe, in_tok=in_tok, out_tok=out_tok,
-                             attempt_id=attempt_id, attempted_at=attempted_at,
-                             operation_id=budget.operation if budget else "",
-                             operation_attempt=budget.used if budget else 1,
-                             token_usage_known=in_tok is not None and out_tok is not None,
-                             supply="magpie" if via_magpie else "",
-                             served_model=served)
-            except Exception as exc:
-                print(f"model ledger write failed: {type(exc).__name__}", file=sys.stderr)
-            finally:
-                # 用量接缝（合一）：真发 HTTP 的尝试累进派发点 Meter
-                # （探活不计——不是派发成本）；未知 usage 计 unknown。
-                try:
-                    from .attempts import current_meter
-                    meter = current_meter.get()
-                    if meter is not None and not probe:
-                        meter.record(in_tok, out_tok)
-                except Exception:  # noqa: BLE001  # noqa: swallow（计量失败不拖垮模型调用，账本行仍在）
-                    pass
-                try:
-                    from . import rateplan
-                    rateplan.release(attempt_id, in_tok=in_tok, out_tok=out_tok)
-                except Exception as exc:
-                    print(f"model reservation release failed: {type(exc).__name__}", file=sys.stderr)
+            self._finish_attempt(
+                out=out, t0=t0, attempted_at=attempted_at, model=model,
+                agent=agent, kind=kind, probe=probe, in_tok=in_tok,
+                out_tok=out_tok, attempt_id=attempt_id, budget=budget,
+                via_magpie=via_magpie, meta=meta)
         return out
 
     def _post(self, model: str, messages: list[dict], max_tokens: int,

@@ -170,6 +170,24 @@ def _collect_closed_goldens(store: TopicStore, closed: list, gates: dict,
     return goldens, infra
 
 
+def _workstream_evidence_hits(wss_all: list) -> tuple[bool, bool]:
+    """从工作流证据里识别「快速止损」与「verify 不可执行」两类命中。"""
+    noop = any("快速止损" in str(w.evidence or "") for w in wss_all)
+    verify_env = any(
+        "VERIFY_ENV" in str(w.evidence or "")
+        or "verify 命令不可执行" in str(w.evidence or "")
+        for w in wss_all)
+    return noop, verify_env
+
+
+def _planning_replanned(t) -> bool:
+    """planning 阶段轮数 >1 视为发生过重规划；rounds 形状异常时不算。"""
+    try:
+        return int((t.rounds or {}).get("planning", 0) or 0) > 1
+    except (TypeError, ValueError):  # noqa: swallow（rounds 新旧混写）
+        return False
+
+
 def _collect_gate_hits(store: TopicStore, gates: dict) -> None:
     for t in store.list():
         if t.phase == "legacy":
@@ -178,17 +196,13 @@ def _collect_gate_hits(store: TopicStore, gates: dict) -> None:
             wss_all = store.load_workstreams(t.name)
         except Exception:  # noqa: BLE001  # noqa: swallow（账读不到：跳过该 topic）
             wss_all = []
-        if any("快速止损" in str(w.evidence or "") for w in wss_all):
+        noop, verify_env = _workstream_evidence_hits(wss_all)
+        if noop:
             gates["noop_stop"] += 1
-        if any("VERIFY_ENV" in str(w.evidence or "")
-               or "verify 命令不可执行" in str(w.evidence or "")
-               for w in wss_all):
+        if verify_env:
             gates["verify_env"] += 1
-        try:
-            if int((t.rounds or {}).get("planning", 0) or 0) > 1:
-                gates["replan_topics"] += 1
-        except (TypeError, ValueError):  # noqa: swallow（rounds 新旧混写）
-            pass
+        if _planning_replanned(t):
+            gates["replan_topics"] += 1
         if _collect_review_drift(store, t.name, gates):
             gates["review_drift_topics"] += 1
 
@@ -212,32 +226,39 @@ def _collect_review_drift(store: TopicStore, name: str, gates: dict) -> bool:
     return drift
 
 
+def _ratio(numer: int, denom: int) -> float | None:
+    """比率保留三位；分母为 0（无样本）时给 None，而不是 0 或除零异常。"""
+    return round(numer / denom, 3) if denom else None
+
+
+def _recent_closed(closed: list, days: int = 7) -> list:
+    """最近 N 天更新过的已闭环 topic（时间戳为字符串，按字典序比较）。"""
+    cut = (datetime.now() - timedelta(days=days)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    return [t for t in closed if str(t.updated_at or "") >= cut]
+
+
 def _baseline_metrics(closed: list, goldens: list[dict], infra: dict,
                       failed_now: int, live: int, gates: dict) -> dict:
-    recent_cut = (datetime.now() - timedelta(days=7)).strftime(
-        "%Y-%m-%d %H:%M:%S")
-    recent_closed = [t for t in closed
-                     if str(t.updated_at or "") >= recent_cut]
+    recent_closed = _recent_closed(closed)
     n = len(closed)
+    recent_skip = sum(1 for t in recent_closed
+                      if "跳过续做" in str(t.closed_reason or ""))
     hours = sorted(g["hours"] for g in goldens if g["hours"] is not None)
     return {
         "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "closed_total": n,
-        "first_pass_rate": round(sum(1 for g in goldens if g["first_pass"]) / n, 3)
-        if n else None,
-        "skip_continue_rate": round(
-            sum(1 for g in goldens if "跳过续做" in str(g["ending"])) / n, 3)
-        if n else None,
+        "first_pass_rate": _ratio(
+            sum(1 for g in goldens if g["first_pass"]), n),
+        "skip_continue_rate": _ratio(
+            sum(1 for g in goldens if "跳过续做" in str(g["ending"])), n),
         "median_hours": round(statistics.median(hours), 1) if hours else None,
         "median_rounds": statistics.median([g["rounds"] for g in goldens])
         if goldens else None,
         "infra_events": sum(infra.values()),
         "failed_now": failed_now, "live_now": live,
         "closed_recent": len(recent_closed),
-        "skip_continue_recent": round(
-            sum(1 for t in recent_closed
-                if "跳过续做" in str(t.closed_reason or ""))
-            / len(recent_closed), 3) if recent_closed else None,
+        "skip_continue_recent": _ratio(recent_skip, len(recent_closed)),
         "gates": gates,
         "goldens": sorted(goldens, key=lambda g: g["hours"] or 0),
     }

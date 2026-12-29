@@ -125,6 +125,48 @@ except Exception as exc:
 """
 
 
+def _invoke_ast_subprocess(code: str, cwd: str | Path, timeout: int):
+    """启动 AST 求值子进程；超时/起不来时返回对应的失败 FallbackResult。
+
+    成功返回 `(proc, None)`，失败返回 `(None, FallbackResult)`。
+    """
+    src_root = str(Path(__file__).resolve().parents[2])
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _BOOTSTRAP, src_root],
+            input=json.dumps({"code": code, "timeout": timeout}),
+            capture_output=True, text=True, cwd=str(cwd),
+            timeout=timeout + 10)
+    except subprocess.TimeoutExpired:
+        return None, FallbackResult(
+            rc=124, output="AST 降级执行超时（已终止）")
+    except OSError as exc:
+        return None, FallbackResult(
+            rc=1,
+            output=f"AST 降级子进程起不来：{type(exc).__name__}: {exc}")
+    return proc, None
+
+
+def _parse_bootstrap_verdict(proc) -> dict:
+    """取子进程 stdout 最后一个非空行解析为 JSON；解析不出返回空 dict。"""
+    lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {}
+    try:
+        return json.loads(lines[-1])
+    except ValueError:
+        return {}
+
+
+def _format_success_text(logs: str, output: str) -> str:
+    """把日志与求值输出拼成与原行为一致的单段文本（None/空输出不重复）。"""
+    if output in ("None", ""):
+        return logs
+    if not logs or logs.endswith("\n"):
+        return f"{logs}{output}"
+    return f"{logs}\n{output}"
+
+
 def try_run_python(command: str, cwd: str | Path, *,
                    timeout: int = 60,
                    env: dict | None = None) -> FallbackResult | None:
@@ -146,33 +188,19 @@ def try_run_python(command: str, cwd: str | Path, *,
         ["bwrap 不可用，python -c 片段改走 AST 白名单降级层"
          "（非真沙箱，未隔离）"],
         fallback="ast-whitelist-not-a-sandbox")
-    src_root = str(Path(__file__).resolve().parents[2])
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _BOOTSTRAP, src_root],
-            input=json.dumps({"code": code, "timeout": timeout}),
-            capture_output=True, text=True, cwd=str(cwd),
-            timeout=timeout + 10)
-    except subprocess.TimeoutExpired:
-        return FallbackResult(rc=124, output="AST 降级执行超时（已终止）")
-    except OSError as exc:
-        return FallbackResult(
-            rc=1, output=f"AST 降级子进程起不来：{type(exc).__name__}: {exc}")
-    lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-    try:
-        verdict = json.loads(lines[-1]) if lines else {}
-    except ValueError:
-        verdict = {}
+    proc, failed = _invoke_ast_subprocess(code, cwd, timeout)
+    if failed is not None:
+        return failed
+    verdict = _parse_bootstrap_verdict(proc)
     if not verdict:
         tail = ((proc.stderr or "") + (proc.stdout or ""))[-1000:]
         return FallbackResult(rc=1, output=f"AST 降级无结论输出：{tail}")
     if verdict.get("ok"):
-        logs = str(verdict.get("logs") or "")
-        output = str(verdict.get("output") or "")
-        text = logs if output in ("None", "") else (
-            f"{logs}{output}" if not logs or logs.endswith("\n")
-            else f"{logs}\n{output}")
-        return FallbackResult(rc=0, output=text)
+        return FallbackResult(
+            rc=0,
+            output=_format_success_text(
+                str(verdict.get("logs") or ""),
+                str(verdict.get("output") or "")))
     return FallbackResult(
         rc=1, output=f"AST 白名单拒绝/报错：{verdict.get('error') or '未知'}")
 

@@ -147,6 +147,41 @@ def _attempts(ledger: Any) -> list[dict]:
     return [item for item in ledger if isinstance(item, dict)]
 
 
+def _scoped_attempt_events(all_events: list, attempt_id: str) -> list:
+    """属于该 attempt 的事件；无 attempt_id 的事件视为全局事件保留。"""
+    return [e for e in all_events
+            if not isinstance(e, dict)
+            or not e.get("attempt_id")
+            or str(e.get("attempt_id")) == attempt_id]
+
+
+def _q1_attempt_row(*, index: int, total: int, attempt: dict,
+                    all_events: list, task_id: str, run_id: str,
+                    usage: dict | None, result: dict | None) -> dict:
+    """构造单个 Q1 attempt 轨迹行；非末轮剥离最终验收结论字段。"""
+    attempt_id = str(_first(attempt, ("attempt_id", "id", "number"),
+                            f"attempt-{index}"))
+    scoped = _scoped_attempt_events(all_events, attempt_id)
+    raw_usage = attempt.get("usage")
+    attempt_usage = normalize_usage(
+        raw_usage if isinstance(raw_usage, dict) else {}, fallback=usage)
+    merged_result = dict(result or {})
+    if index != total:
+        merged_result.pop("hidden_acceptance_passed", None)
+        merged_result.pop("passed", None)
+    return _base_row(
+        arm="Q1", source_kind="q1_attempt_ledger",
+        task_id=str(task_id or attempt.get("task_id") or ""),
+        run_id=str(run_id or attempt.get("run_id") or ""),
+        attempt_id=attempt_id,
+        sequence=int(attempt.get("sequence") or index),
+        source={**attempt, **{k: v for k, v in (result or {}).items()
+                              if k not in ("events", "usage")}},
+        usage=attempt_usage, events=_events_from(
+            {"events": scoped} if scoped else attempt),
+        result=merged_result)
+
+
 def q1_trajectory_rows(*, task_id: str = "", run_id: str = "",
                        attempt_ledger: Any = None, events: Any = None,
                        usage: dict | None = None,
@@ -155,35 +190,13 @@ def q1_trajectory_rows(*, task_id: str = "", run_id: str = "",
     ledger = _attempts(attempt_ledger)
     all_events = events if isinstance(events, list) else []
     if not ledger:
-        attempt = {"attempt_id": "attempt-1", "sequence": 1}
-        ledger = [attempt]
-    rows: list[dict] = []
-    for index, attempt in enumerate(ledger, start=1):
-        attempt_id = str(_first(attempt, ("attempt_id", "id", "number"),
-                                f"attempt-{index}"))
-        scoped = [e for e in all_events
-                  if not isinstance(e, dict)
-                  or not e.get("attempt_id")
-                  or str(e.get("attempt_id")) == attempt_id]
-        attempt_usage = normalize_usage(
-            attempt.get("usage") if isinstance(attempt.get("usage"), dict)
-            else {}, fallback=usage)
-        merged_result = dict(result or {})
-        if index != len(ledger):
-            merged_result.pop("hidden_acceptance_passed", None)
-            merged_result.pop("passed", None)
-        rows.append(_base_row(
-            arm="Q1", source_kind="q1_attempt_ledger",
-            task_id=str(task_id or attempt.get("task_id") or ""),
-            run_id=str(run_id or attempt.get("run_id") or ""),
-            attempt_id=attempt_id,
-            sequence=int(attempt.get("sequence") or index),
-            source={**attempt, **{k: v for k, v in (result or {}).items()
-                                  if k not in ("events", "usage")}},
-            usage=attempt_usage, events=_events_from(
-                {"events": scoped} if scoped else attempt),
-            result=merged_result))
-    return rows
+        ledger = [{"attempt_id": "attempt-1", "sequence": 1}]
+    total = len(ledger)
+    return [
+        _q1_attempt_row(index=index, total=total, attempt=attempt,
+                        all_events=all_events, task_id=task_id,
+                        run_id=run_id, usage=usage, result=result)
+        for index, attempt in enumerate(ledger, start=1)]
 
 
 def s1_trajectory_rows(*, task_id: str = "", run_id: str = "",

@@ -513,9 +513,9 @@ def advance_pending(store: TopicStore, topic: str) -> None:
         return _advance_pending(store, topic)
 
 
-def _advance_pending(store: TopicStore, topic: str) -> None:
-    qs = QuadStore(store, topic)
-    seen: set[str] = set()
+def _scan_resume_journals(store: TopicStore, topic: str,
+                          qs: QuadStore) -> None:
+    """恢复中断的 resuming 日志（不可读直接报错，避免静默丢恢复）。"""
     for path in sorted(qs.root.glob("*/interventions/*/resume.json")):
         try:
             journal = json.loads(path.read_text(encoding="utf-8"))
@@ -523,6 +523,11 @@ def _advance_pending(store: TopicStore, topic: str) -> None:
             raise QuadInterventionError(f"恢复日志不可读：{path}") from exc
         if journal.get("topic") == topic and journal.get("status") == "resuming":
             _finish_resume(store, topic, journal["unit_id"], journal)
+
+
+def _scan_pending_request_files(store: TopicStore, topic: str,
+                                qs: QuadStore, seen: set[str]) -> None:
+    """扫描未终结的 pause 请求文件，确保暂停态并推进。"""
     for path in sorted(qs.root.glob("*/interventions/*/request.json")):
         try:
             request = json.loads(path.read_text(encoding="utf-8"))
@@ -539,6 +544,11 @@ def _advance_pending(store: TopicStore, topic: str) -> None:
         pending = _ensure_pause_requested(qs, request)
         if pending:
             advance(store, topic, request["unit_id"], request=request)
+
+
+def _scan_stale_paused_units(store: TopicStore, topic: str,
+                             qs: QuadStore, seen: set[str]) -> None:
+    """控制态停留在 REQUESTED/PAUSING 的 Unit：请求已终结则复位，否则推进。"""
     for unit in qs.list():
         if unit.control_state not in {
             ControlState.REQUESTED.value, ControlState.PAUSING.value,
@@ -557,6 +567,14 @@ def _advance_pending(store: TopicStore, topic: str) -> None:
                           replan_pending=False)
                 continue
         advance(store, topic, unit.unit_id)
+
+
+def _advance_pending(store: TopicStore, topic: str) -> None:
+    qs = QuadStore(store, topic)
+    seen: set[str] = set()
+    _scan_resume_journals(store, topic, qs)
+    _scan_pending_request_files(store, topic, qs, seen)
+    _scan_stale_paused_units(store, topic, qs, seen)
 
 
 def _resume_path(store: TopicStore, topic: str, unit_id: str,
@@ -695,6 +713,67 @@ def resume(store: TopicStore, topic: str, unit_id: str, *, request_id: str,
                        expected_epoch=expected_epoch, steer=steer, who=who)
 
 
+def _check_resume_preconditions(unit, rid: str, expected_epoch: int,
+                                request: dict, steer: str) -> str:
+    """恢复前的控制态/pause_id/epoch/steer 合法性校验，返回规范化 steer。"""
+    if unit.control_state != ControlState.PAUSED.value:
+        raise QuadInterventionError(
+            f"Unit 不是 paused：{unit.unit_id} control={unit.control_state}")
+    if unit.pause_id != rid:
+        raise QuadInterventionConflict(f"pause_id 不匹配：{unit.pause_id} != {rid}")
+    if int(unit.epoch) != int(expected_epoch):
+        raise QuadInterventionConflict(
+            f"epoch 不匹配：actual={unit.epoch} expected={expected_epoch}")
+    steer = str(steer or "").strip()
+    if steer and not request.get("discard"):
+        raise QuadInterventionConflict(
+            "纯暂停不带 instruction；带 steer 重规划请重新 pause --instruction")
+    return steer
+
+
+def _build_resume_affected(qs: QuadStore, request: dict, rid: str,
+                           discard: bool):
+    """逐受影响 Unit 校验暂停归属并构造恢复快照与更新字段。"""
+    affected = []
+    updates = {}
+    for uid in request["affected_unit_ids"]:
+        current = qs.load(uid)
+        if current.control_state != ControlState.PAUSED.value \
+                or current.pause_id != rid:
+            raise QuadInterventionConflict(f"受影响 Unit 未暂停：{uid}")
+        affected.append({"unit_id": uid, "expected_rev": current.rev,
+                         "expected_epoch": int(current.epoch),
+                         "resume_phase": (QuadPhase.MICRO_PLANNING.value
+                                          if discard else current.phase)})
+        updates[uid] = {
+            "control_state": ControlState.RUNNING.value,
+            "schedule_state": ScheduleState.READY.value, "blocked_by": [],
+            "pause_id": "", "replan_pending": False, "active_attempt_id": "",
+        }
+        if discard:
+            updates[uid].update({
+                "epoch": int(current.epoch) + 1, "children_ids": [],
+                "checks": {}, "rounds": {}, "mode": "", "worktree": "",
+                "phase_mode": "FORWARD",
+                "producer_models": [], "failure_reason": "",
+                "macro_subdivision_used": False, "context_handoff": {},
+                "session_usage": {},
+            })
+    return affected, updates
+
+
+def _append_discard_history(unit, request: dict, steer: str, who: str,
+                            rid: str, updates: dict) -> None:
+    """discard 重规划：把人类指令追加进 inherit_context 干预历史。"""
+    context = dict(unit.inherit_context or {})
+    history = list(context.get("human_interventions") or [])
+    history.append({"request_id": rid, "epoch": int(unit.epoch) + 1,
+                    "instruction": steer or request.get("instruction", ""),
+                    "who": str(who or "human")})
+    context["human_interventions"] = history
+    updates[unit.unit_id]["inherit_context"] = context
+
+
 def _resume(store: TopicStore, topic: str, unit_id: str, *, request_id: str,
             expected_epoch: int, steer: str = "", who: str = "human") -> dict:
     rid = _safe_id(request_id)
@@ -706,51 +785,13 @@ def _resume(store: TopicStore, topic: str, unit_id: str, *, request_id: str,
         return _finish_resume(store, topic, unit_id, journal)
     qs = QuadStore(store, topic)
     unit = qs.load(unit_id)
-    if unit.control_state != ControlState.PAUSED.value:
-        raise QuadInterventionError(
-            f"Unit 不是 paused：{unit_id} control={unit.control_state}")
-    if unit.pause_id != rid:
-        raise QuadInterventionConflict(f"pause_id 不匹配：{unit.pause_id} != {rid}")
-    if int(unit.epoch) != int(expected_epoch):
-        raise QuadInterventionConflict(
-            f"epoch 不匹配：actual={unit.epoch} expected={expected_epoch}")
     request = _load_request(store, topic, unit_id, rid)
-    steer = str(steer or "").strip()
-    if steer and not request.get("discard"):
-        raise QuadInterventionConflict("纯暂停不带 instruction；带 steer 重规划请重新 pause --instruction")
-    affected_ids = list(request["affected_unit_ids"])
-    affected = []
-    updates = {}
-    for uid in affected_ids:
-        current = qs.load(uid)
-        if current.control_state != ControlState.PAUSED.value or current.pause_id != rid:
-            raise QuadInterventionConflict(f"受影响 Unit 未暂停：{uid}")
-        affected.append({"unit_id": uid, "expected_rev": current.rev,
-                         "expected_epoch": int(current.epoch),
-                         "resume_phase": (QuadPhase.MICRO_PLANNING.value
-                                          if request.get("discard") else current.phase)})
-        updates[uid] = {
-            "control_state": ControlState.RUNNING.value,
-            "schedule_state": ScheduleState.READY.value, "blocked_by": [],
-            "pause_id": "", "replan_pending": False, "active_attempt_id": "",
-        }
-        if request.get("discard"):
-            updates[uid].update({
-                "epoch": int(current.epoch) + 1, "children_ids": [],
-                "checks": {}, "rounds": {}, "mode": "", "worktree": "",
-                "phase_mode": "FORWARD",
-                "producer_models": [], "failure_reason": "",
-                "macro_subdivision_used": False, "context_handoff": {},
-                "session_usage": {},
-            })
-    if request.get("discard"):
-        context = dict(unit.inherit_context or {})
-        history = list(context.get("human_interventions") or [])
-        history.append({"request_id": rid, "epoch": int(unit.epoch) + 1,
-                        "instruction": steer or request.get("instruction", ""),
-                        "who": str(who or "human")})
-        context["human_interventions"] = history
-        updates[unit_id]["inherit_context"] = context
+    steer = _check_resume_preconditions(
+        unit, rid, expected_epoch, request, steer)
+    discard = bool(request.get("discard"))
+    affected, updates = _build_resume_affected(qs, request, rid, discard)
+    if discard:
+        _append_discard_history(unit, request, steer, who, rid, updates)
     journal = {
         "version": 1, "request_id": rid, "topic": topic, "unit_id": unit_id,
         "who": str(who or "human"), "steer": steer,
@@ -941,6 +982,37 @@ def _surgery_plan_reparent(TS, parent, uid: str, by_id: dict,
     return plan, updates, affected, result
 
 
+def _merge_children_ids(by_id: dict, survivor: str,
+                        adopted: list[str]) -> list[str]:
+    """survivor 原 children 加上被收养且尚未在列的子单元。"""
+    existing = list(by_id[survivor].children_ids)
+    return [*existing, *[c for c in adopted if c not in existing]]
+
+
+def _merge_depends_on(by_id: dict, survivor: str, absorbed: str) -> list[str]:
+    """合并双方依赖：去掉指向被吸收者自身的边，去重排序。"""
+    survivor_deps = {d for d in by_id[survivor].depends_on if d != absorbed}
+    absorbed_deps = {d for d in by_id[absorbed].depends_on
+                     if d not in (survivor, absorbed)}
+    return sorted(survivor_deps | absorbed_deps)
+
+
+def _merge_redirect_updates(by_id: dict, plan: dict, survivor: str,
+                             absorbed: str):
+    """收养子单元改挂 survivor；依赖者把 absorbed 引用重定向为 survivor。"""
+    updates: dict = {}
+    affected: list[str] = []
+    for cid in plan["adopted_child_ids"]:
+        updates[cid] = {"parent_id": survivor}
+        affected.append(cid)
+    for dep in plan["redirect_dependent_ids"]:
+        updates[dep] = {"depends_on": [
+            survivor if d == absorbed else d
+            for d in by_id[dep].depends_on]}
+        affected.append(dep)
+    return updates, affected
+
+
 def _surgery_plan_merge(TS, parent, uid: str, units: list, by_id: dict,
                         payload: dict):
     merge_units = [str(x) for x in (payload.get("merge_units") or [])]
@@ -962,13 +1034,9 @@ def _surgery_plan_merge(TS, parent, uid: str, units: list, by_id: dict,
     updates = {
         survivor: {
             "spec": plan["merged_spec"],
-            "children_ids": [*by_id[survivor].children_ids,
-                             *[c for c in plan["adopted_child_ids"]
-                               if c not in by_id[survivor].children_ids]],
-            "depends_on": sorted(
-                {d for d in by_id[survivor].depends_on if d != absorbed}
-                | {d for d in by_id[absorbed].depends_on
-                   if d not in (survivor, absorbed)}),
+            "children_ids": _merge_children_ids(
+                by_id, survivor, plan["adopted_child_ids"]),
+            "depends_on": _merge_depends_on(by_id, survivor, absorbed),
         },
         absorbed: {"control_state": ControlState.RETIRED.value,
                    "schedule_state": ScheduleState.DONE.value,
@@ -978,14 +1046,10 @@ def _surgery_plan_merge(TS, parent, uid: str, units: list, by_id: dict,
                                if c != absorbed]},
     }
     affected = [survivor, absorbed, uid]
-    for cid in plan["adopted_child_ids"]:
-        updates[cid] = {"parent_id": survivor}
-        affected.append(cid)
-    for dep in plan["redirect_dependent_ids"]:
-        updates[dep] = {"depends_on": [
-            survivor if d == absorbed else d
-            for d in by_id[dep].depends_on]}
-        affected.append(dep)
+    redirect_updates, redirect_affected = _merge_redirect_updates(
+        by_id, plan, survivor, absorbed)
+    updates.update(redirect_updates)
+    affected.extend(redirect_affected)
     result = {"survivor_id": survivor, "absorbed_id": absorbed,
               "share": plan["share"],
               "adopted_child_ids": plan["adopted_child_ids"],
@@ -1029,6 +1093,58 @@ def _surgery_commit_locked(qs, affected: list, updates: dict,
             qs._write(type(rec).from_dict(d))
 
 
+def _load_surgery_journal(journal_path: Path) -> dict:
+    """读取手术 journal；文件损坏/缺失时按空 journal 走新建流程。"""
+    if not journal_path.is_file():
+        return {}
+    try:
+        return json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # noqa: swallow（坏 journal 按新建重算计划）
+        return {}
+
+
+def _check_surgery_epoch(parent, request: dict, journal: dict,
+                         uid: str) -> None:
+    """非 prepared 的新手术请求必须携带当前 epoch，否则要求重新提议。"""
+    if int(request.get("epoch") or 0) != int(parent.epoch) \
+            and journal.get("status") != "prepared":
+        raise QuadInterventionConflict(
+            f"手术 epoch 已过期：{uid} request epoch={request.get('epoch')} "
+            f"actual={parent.epoch}；按当前树重新提议")
+
+
+def _ensure_prepared_surgery_journal(journal_path: Path, journal: dict,
+                                     *, rid: str, action: str, uid: str,
+                                     by_id: dict, affected: list,
+                                     plan: dict) -> dict:
+    """首次执行落 prepared journal（含 rev/epoch 期望）；已 prepared 则保留。"""
+    if journal.get("status") == "prepared":
+        return journal
+    journal = {
+        "version": 1, "request_id": rid, "action": action,
+        "unit_id": uid, "status": "prepared",
+        "expected_revs": {x: by_id[x].rev for x in affected},
+        "expected_epochs": {x: int(by_id[x].epoch) for x in affected},
+        "plan": {k: v for k, v in plan.items() if k != "problems"},
+        "created_at": now(),
+    }
+    _atomic_json(journal_path, journal)
+    return journal
+
+
+def _emit_surgery_events(qs: QuadStore, uid: str, action: str, rid: str,
+                         result: dict, affected: list, who) -> None:
+    """手术提交后向挂载点与各受影响 Unit 发事件。"""
+    qs.append_event(uid, {"event": f"unit.surgery.{action}",
+                          "request_id": rid, "result": result,
+                          "who": who})
+    for x in affected:
+        if x == uid:
+            continue
+        qs.append_event(x, {"event": f"unit.surgery.{action}",
+                            "request_id": rid, "parent_id": uid})
+
+
 def _apply_surgery(store: TopicStore, topic: str, request: dict) -> dict:
     """执行 rebalance_shares / prune_subtree（journal + epoch/rev CAS）。
 
@@ -1047,37 +1163,21 @@ def _apply_surgery(store: TopicStore, topic: str, request: dict) -> dict:
     action = str(request.get("action") or "")
     payload = request.get("payload") or {}
     journal_path = _surgery_journal_path(store, topic, uid, rid)
-    journal = {}
-    if journal_path.is_file():
-        try:
-            journal = json.loads(journal_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # noqa: swallow（坏 journal 按新建重算计划）
-            journal = {}
-        if journal.get("status") == "done":
-            return {"request_id": rid, "action": action, "status": "applied",
-                    "result": journal.get("result") or {}, "cached": True}
+    journal = _load_surgery_journal(journal_path)
+    if journal.get("status") == "done":
+        return {"request_id": rid, "action": action, "status": "applied",
+                "result": journal.get("result") or {}, "cached": True}
 
     parent = qs.load(uid)
-    if int(request.get("epoch") or 0) != int(parent.epoch) \
-            and journal.get("status") != "prepared":
-        raise QuadInterventionConflict(
-            f"手术 epoch 已过期：{uid} request epoch={request.get('epoch')} "
-            f"actual={parent.epoch}；按当前树重新提议")
+    _check_surgery_epoch(parent, request, journal, uid)
     units = qs.list()
     by_id = {u.unit_id: u for u in units}
     plan, updates, affected, result = _surgery_plan(
         TS, action, parent, uid, units, by_id, payload)
 
-    if journal.get("status") != "prepared":
-        journal = {
-            "version": 1, "request_id": rid, "action": action,
-            "unit_id": uid, "status": "prepared",
-            "expected_revs": {x: by_id[x].rev for x in affected},
-            "expected_epochs": {x: int(by_id[x].epoch) for x in affected},
-            "plan": {k: v for k, v in plan.items() if k != "problems"},
-            "created_at": now(),
-        }
-        _atomic_json(journal_path, journal)
+    journal = _ensure_prepared_surgery_journal(
+        journal_path, journal, rid=rid, action=action, uid=uid,
+        by_id=by_id, affected=affected, plan=plan)
     expected_revs = journal.get("expected_revs") or {}
     expected_epochs = journal.get("expected_epochs") or {}
     _surgery_commit_locked(qs, affected, updates,
@@ -1085,13 +1185,8 @@ def _apply_surgery(store: TopicStore, topic: str, request: dict) -> dict:
     journal.update({"status": "done", "result": result,
                     "completed_at": now()})
     _atomic_json(journal_path, journal)
-    qs.append_event(uid, {"event": f"unit.surgery.{action}",
-                          "request_id": rid, "result": result,
-                          "who": request.get("who")})
-    for x in affected:
-        if x != uid:
-            qs.append_event(x, {"event": f"unit.surgery.{action}",
-                                "request_id": rid, "parent_id": uid})
+    _emit_surgery_events(qs, uid, action, rid, result, affected,
+                         request.get("who"))
     return {"request_id": rid, "action": action, "status": "applied",
             "result": result}
 

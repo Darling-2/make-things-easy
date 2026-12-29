@@ -162,6 +162,7 @@ from agent_stack.apps.console_insights import (
     _metrics_diagnostics,
     metrics,
 )
+from agent_stack.apps.console_outbox import delivery_outbox_view
 from agent_stack.apps.console_agents import (
     _ao_config,
     _ao_safe_endpoint,
@@ -463,6 +464,7 @@ __all__ = ["overview", "topics", "topic_detail", "sessions", "events",
            "architecture", "settings", "action", "units", "topology",
            "topic_graph", "session_messages", "topic_timeline", "topic_topology",
            "topic_trace", "diagnostics",
+           "delivery_outbox_view",
            "tasks_topology", "blackboard_state", "metrics", "LAYERS", "LAYER_DESC",
            "ROLE_FILE",
            "SERVICE_FILE",

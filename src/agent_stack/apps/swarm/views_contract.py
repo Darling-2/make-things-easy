@@ -129,20 +129,9 @@ def _validate_meta(meta, errors: list) -> None:
     _validate_meta_lists(meta, faces, errors)
     _validate_meta_counts(meta, faces, errors)
 
-def validate_overview(ov, *, allow_legacy: bool = False) -> list:
-    """校验 overview 是否符合当前 JSON 契约，返回错误清单（空=过）。
-
-    allow_legacy=True 时无 schema_version 的版本化前遗留形状
-    不因缺版本报错，且只要求核心面齐（新面/meta 有则查形状、
-    无则不冒充）；默认严格，缺版本/缺面即报错。高于支持
-    版本的 overview 明确报错不硬读——新契约可能已改语义，
-    消费方须先升级。JSON 不可序列化同样是契约破坏
-    （/api/console/swarm 发不出去），一并报。
-    """
-    errors: list[str] = []
-    if not isinstance(ov, dict):
-        return [f"overview 不是 dict（{type(ov).__name__}）"]
-    version = ov.get("schema_version")
+def _validate_schema_version(version, allow_legacy: bool,
+                             errors: list) -> bool:
+    """校验 schema_version；返回是否为允许的 legacy 无版本形状。"""
     legacy = version is None and allow_legacy
     if version is None:
         if not allow_legacy:
@@ -157,8 +146,12 @@ def validate_overview(ov, *, allow_legacy: bool = False) -> list:
         errors.append(
             f"schema_version={version} 高于本模块支持的 "
             f"{OVERVIEW_SCHEMA_VERSION}，先升级消费方再读")
-    required = _LEGACY_CORE_FACES if legacy else tuple(
-        k for k in _FACE_KEYS if k not in _OPTIONAL_FACES)
+    return legacy
+
+
+def _validate_overview_faces(ov: dict, required: tuple,
+                             errors: list) -> None:
+    """逐面检查缺失与形状；topology 允许 null，其余须为 dict。"""
     for key in _FACE_KEYS:
         if key not in ov:
             if key in required:
@@ -170,6 +163,26 @@ def validate_overview(ov, *, allow_legacy: bool = False) -> list:
                 errors.append("topology 面不是 dict 或 null")
         elif not isinstance(value, dict):
             errors.append(f"{key} 面不是 dict")
+
+
+def validate_overview(ov, *, allow_legacy: bool = False) -> list:
+    """校验 overview 是否符合当前 JSON 契约，返回错误清单（空=过）。
+
+    allow_legacy=True 时无 schema_version 的版本化前遗留形状
+    不因缺版本报错，且只要求核心面齐（新面/meta 有则查形状、
+    无则不冒充）；默认严格，缺版本/缺面即报错。高于支持
+    版本的 overview 明确报错不硬读——新契约可能已改语义，
+    消费方须先升级。JSON 不可序列化同样是契约破坏
+    （/api/console/swarm 发不出去），一并报。
+    """
+    errors: list[str] = []
+    if not isinstance(ov, dict):
+        return [f"overview 不是 dict（{type(ov).__name__}）"]
+    legacy = _validate_schema_version(
+        ov.get("schema_version"), allow_legacy, errors)
+    required = _LEGACY_CORE_FACES if legacy else tuple(
+        k for k in _FACE_KEYS if k not in _OPTIONAL_FACES)
+    _validate_overview_faces(ov, required, errors)
     if "meta" in ov or not legacy:
         _validate_meta(ov.get("meta"), errors)
     try:

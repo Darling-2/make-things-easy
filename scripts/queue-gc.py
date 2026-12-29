@@ -72,6 +72,33 @@ def _mark_read(path: Path) -> bool:
         return False
 
 
+def _try_unlink(path: Path) -> bool:
+    """尝试删除文件；删不掉（被搬走/权限）返回 False 交给调用方跳过。"""
+    try:
+        path.unlink()
+        return True
+    except OSError:  # noqa: swallow（删不掉就跳过这一个：多半刚被别的轮次处理，下一轮再清）
+        return False
+
+
+def _is_retryable_trigger(d: dict, st, cutoff: float) -> bool:
+    """触发类消息是否应保留：可重试状态留；空 state 的孤儿在新文件宽限期内留。"""
+    state = str(d.get("state") or "")
+    if state not in ("succeeded", "failed_terminal", ""):
+        return True
+    if state == "" and st.st_mtime > cutoff:
+        # 还新，可能只是桥还没来得及认领
+        return True
+    return False
+
+
+def _should_mark_read(d: dict, st, read_cutoff: float) -> bool:
+    """非触发类、未读且超过已读宽限期的消息，标记已读。"""
+    return (d.get("type") not in KEEP_TYPES
+            and not d.get("read")
+            and st.st_mtime < read_cutoff)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=float, default=3.0)
@@ -96,11 +123,8 @@ def main() -> int:
             d = json.loads(f.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             # 坏文件（半截 JSON）也删掉，它只会让 bridge 每次报错
-            if not args.dry_run:
-                try:
-                    f.unlink()
-                except OSError:  # noqa: swallow（坏文件删不掉（刚被 bridge 搬走/权限变了）就跳过，下一轮再清）
-                    continue
+            if not args.dry_run and not _try_unlink(f):
+                continue
             removed += 1
             continue
 
@@ -108,27 +132,15 @@ def main() -> int:
         if state in KEEP_STATES:
             kept += 1
             continue
-        if d.get("type") in KEEP_TYPES:
-            # 触发类消息分四种命运，不能一律"留着"：
-            #
-            #   succeeded / failed_terminal → 已终结，按 --days 删
-            #   ""（从未被认领）           → **孤儿**，按 --days 删
-            #   failed_retryable 等        → 还该重试，留着
-            #
-            # 原来只有一句 `state != "succeeded" → 留`，于是**从没被认领过的
-            # 消息永久留着**。实测 2026-11-01：worker 队列里躺着 3 条
-            # 2026-10-29 的测试消息（"只回复两个字：收到"），state 全是空。
-            # 桥一恢复就会把它们当新任务跑一遍——3 天前的死信变成 3 个模型会话。
-            if state not in ("succeeded", "failed_terminal", ""):
-                kept += 1
-                continue
-            if state == "" and st.st_mtime > cutoff:
-                # 还新，可能只是桥还没来得及认领
-                kept += 1
-                continue
+
+        if d.get("type") in KEEP_TYPES and _is_retryable_trigger(d, st, cutoff):
+            # 触发类消息的保留命运：succeeded/failed_terminal 与旧孤儿按天数删；
+            # 可重试状态与宽限期内的新孤儿留着。
+            kept += 1
+            continue
 
         # 第一段：非触发类消息标已读，让 pending 反映真实情况
-        if d.get("type") not in KEEP_TYPES and not d.get("read") and st.st_mtime < read_cutoff:
+        if _should_mark_read(d, st, read_cutoff):
             if args.dry_run or _mark_read(f):
                 marked += 1
             kept += 1
@@ -138,11 +150,8 @@ def main() -> int:
             kept += 1
             continue
 
-        if not args.dry_run:
-            try:
-                f.unlink()
-            except OSError:  # noqa: swallow（删不掉就跳过这一个：多半刚被别的轮次处理，下一轮再清）
-                continue
+        if not args.dry_run and not _try_unlink(f):
+            continue
         removed += 1
         freed += st.st_size
         per_agent[f.parent.name] = per_agent.get(f.parent.name, 0) + 1

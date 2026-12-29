@@ -377,6 +377,22 @@ def _schema_problem(row: dict, expect_id: str = "",
     if not isinstance(row, dict) or not row:
         return "empty_or_not_object"
     rid = str(row.get("id") or "")
+    id_problem = _id_schema_problem(rid, expect_id, allow_legacy_id)
+    if id_problem:
+        return id_problem
+    if str(row.get("state") or "") not in _STATES:
+        return "bad_state"
+    if not str(row.get("topic") or "").strip():
+        return "bad_topic"
+    return _numeric_schema_problem(row)
+
+
+_NUMERIC_FIELDS = ("attempts", "max_attempts", "next_attempt_ts", "created_ts")
+
+
+def _id_schema_problem(rid: str, expect_id: str,
+                       allow_legacy_id: bool) -> str:
+    """id 形状与文件名一致性；legacy 行只要求非空。返回问题码或空串。"""
     if allow_legacy_id:
         # 旧账行 id 不是 16 位 hex（如 a/b）：只认 id 与文件名一致，
         # 兼容读进 list；新行 id 仍由 delivery_id 生成 16 位 hex。
@@ -386,17 +402,19 @@ def _schema_problem(row: dict, expect_id: str = "",
         return "bad_id"
     if expect_id and rid != expect_id:
         return "id_mismatch"
-    if str(row.get("state") or "") not in _STATES:
-        return "bad_state"
-    if not str(row.get("topic") or "").strip():
-        return "bad_topic"
-    for key in ("attempts", "max_attempts", "next_attempt_ts", "created_ts"):
+    return ""
+
+
+def _numeric_schema_problem(row: dict) -> str:
+    """数值字段类型与 attempts/max_attempts 取值范围校验。"""
+    for key in _NUMERIC_FIELDS:
         if key in row and _num(row.get(key)) is None:
             return f"bad_{key}"
-    if _num(row.get("attempts")) is not None and _num(row["attempts"]) < 0:
+    attempts = _num(row.get("attempts"))
+    if attempts is not None and attempts < 0:
         return "negative_attempts"
-    if _num(row.get("max_attempts")) is not None \
-            and _num(row["max_attempts"]) < 1:
+    max_attempts = _num(row.get("max_attempts"))
+    if max_attempts is not None and max_attempts < 1:
         return "bad_max_attempts"
     return ""
 
@@ -767,6 +785,47 @@ def _update(item: str, fn) -> dict:
             FILELOCK.unlock(fh)
 
 
+def _lease_until(row: dict) -> float:
+    """读取当前发送租约到期时间；租约损坏按 0（视为已过期）。"""
+    lease = row.get("delivery_lease") or {}
+    if isinstance(lease, dict):
+        return _num(lease.get("until_ts")) or 0.0
+    return 0.0
+
+
+def _mark_recovered_claim(row: dict) -> None:
+    """过期 sending 被接管：打重复风险标记并累计恢复次数。"""
+    row["duplicate_risk"] = True
+    row["recovered_claims"] = int(
+        _num(row.get("recovered_claims")) or 0) + 1
+    row["duplicate_notice"] = DUPLICATE_NOTICE
+    row["last_recovery_at"] = _now()
+
+
+def _mark_clock_jump(row: dict, clock_jump: dict) -> None:
+    """墙钟跳变只留痕，不改变 claim/退避状态机。"""
+    if not clock_jump.get("detected"):
+        return
+    row["clock_jump_count"] = int(
+        _num(row.get("clock_jump_count")) or 0) + 1
+    row["last_clock_jump_at"] = _now()
+
+
+def _mark_attempts_exhausted(row: dict) -> None:
+    """claim 预增后仍达上限：转 dead 并清租约/发送时间。"""
+    row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0,
+               last_error=str(row.get("last_error") or
+                              "attempts 已达上限（claim 后未落账）")[:1000])
+    row.pop("delivery_lease", None)
+    row.pop("sending_at", None)
+
+
+def _backoff_blocked(row: dict, state: str, now: float, force: bool) -> bool:
+    """queued 且未强制、退避时间未到 → 本次 claim 应拒绝。"""
+    return (state == QUEUED and not force
+            and (_num(row.get("next_attempt_ts")) or 0.0) > now)
+
+
 def claim(item: str, *, owner: str, ttl_s: float = 120.0,
           force: bool = False) -> dict | None:
     """原子取得发送租约并进入 `sending`；不可用返回 None。
@@ -793,9 +852,7 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0,
         nonlocal claimed
         now = time.time()
         state = str(row.get("state") or "")
-        lease = row.get("delivery_lease") or {}
-        until = (_num(lease.get("until_ts")) or 0.0) \
-            if isinstance(lease, dict) else 0.0
+        until = _lease_until(row)
         recovered = False
         if state == SENDING:
             if until > now:
@@ -807,26 +864,14 @@ def claim(item: str, *, owner: str, ttl_s: float = 120.0,
         max_attempts = int(_num(row.get("max_attempts"))
                            or DEFAULT_MAX_ATTEMPTS)
         if recovered:
-            row["duplicate_risk"] = True
-            row["recovered_claims"] = int(
-                _num(row.get("recovered_claims")) or 0) + 1
-            row["duplicate_notice"] = DUPLICATE_NOTICE
-            row["last_recovery_at"] = _now()
-        if clock_jump.get("detected"):
-            # 只留痕，不改变 claim/退避状态机；人工/对账可据此判断
-            # next_attempt_ts 是否因墙钟回拨/跳变而失真。
-            row["clock_jump_count"] = int(
-                _num(row.get("clock_jump_count")) or 0) + 1
-            row["last_clock_jump_at"] = _now()
+            _mark_recovered_claim(row)
+        # 只留痕，不改变 claim/退避状态机；人工/对账可据此判断
+        # next_attempt_ts 是否因墙钟回拨/跳变而失真。
+        _mark_clock_jump(row, clock_jump)
         if attempts >= max_attempts:
-            row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0,
-                       last_error=str(row.get("last_error") or
-                                      "attempts 已达上限（claim 后未落账）")[:1000])
-            row.pop("delivery_lease", None)
-            row.pop("sending_at", None)
+            _mark_attempts_exhausted(row)
             return
-        if state == QUEUED and not force \
-                and (_num(row.get("next_attempt_ts")) or 0.0) > now:
+        if _backoff_blocked(row, state, now, force):
             return
         row["attempts"] = attempts + 1
         row["state"] = SENDING

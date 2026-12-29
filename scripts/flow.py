@@ -457,6 +457,70 @@ def cmd_run(args) -> int:
     return 0
 
 
+def _is_interactive_cli(args) -> bool:
+    """是否按人类交互模式输出（tty 且未显式 --json）；判不了按机器输出。"""
+    try:
+        return bool(sys.stdout.isatty()) and not getattr(args, "json", False)
+    except Exception:  # noqa: BLE001  # noqa: swallow（判不了 tty 就按机器输出，脚本解析不受影响）
+        return False
+
+
+def _submit_advance(topic_name: str) -> dict:
+    """受理后给用户的推进路径说明（run/daemon/result/note）。"""
+    return {
+        "run": f"python3 scripts/flow.py run --topic {topic_name}",
+        "daemon": "python3 scripts/flow.py run --loop"
+                  "（或 systemctl --user start agent-flow）",
+        "result": f"agent-stack result {topic_name}",
+        "note": "常驻 daemon 在跑时会自动接手推进；单次 run 推进一轮"
+                "（租约被 daemon 占时 run 会明确拒绝，不会双跑）",
+    }
+
+
+def _build_submit_payload(args, r, brief: dict, brief_path: str,
+                          backend: dict, advance: dict) -> dict:
+    """受理结果的机器可读 payload；后端不可用时附带 error 与修法线索。"""
+    payload = {"ok": bool(backend["ok"]), "topic": r.topic.name,
+               "phase": r.topic.phase, "priority": r.priority,
+               "preempted": r.preempted, "brief": brief,
+               "brief_path": brief_path, "backend": backend,
+               "advance": advance,
+               "next": advance["run"] if backend["ok"] else backend["hint"]}
+    if not backend["ok"]:
+        payload["error"] = (f"agent 后端不可用，topic 已受理（phase="
+                            f"{r.topic.phase}）但不会推进：{backend['why']}")
+    return payload
+
+
+def _print_submit_human(payload: dict, args, brief: dict,
+                        brief_path: str, advance: dict) -> int:
+    """交互模式打印受理结果；后端不可用返回 1，否则 0。"""
+    backend = payload["backend"]
+    if not backend["ok"]:
+        print(f"✗ 已受理但无法推进：{payload['topic']}"
+              f"（phase={payload['phase']}）")
+        print(f"  原因：{backend['why']}")
+        print(f"  修法：{backend['hint']}")
+        print(f"  修好后推进：{advance['run']}")
+        print(f"  或常驻推进：{advance['daemon']}")
+        return 1
+    print(f"✓ 已受理：{payload['topic']}（phase={payload['phase']}，尚未推进）")
+    print(f"  目标：{args.goal}")
+    if brief:
+        names = "、".join(x.get("name") or x.get("id") or ""
+                          for x in (brief.get("deliverables") or [])[:6])
+        print(f"  任务书：{brief_path}")
+        print(f"          类型 {brief.get('task_type') or 'general'} · "
+              f"交付物 {brief.get('deliverable_count', 0)} 项"
+              + (f"（{names}）" if names else ""))
+    print(f"  推进一轮：{advance['run']}")
+    print(f"  常驻推进：{advance['daemon']}（已在跑则自动接手）")
+    print(f"  看系统如何理解目标：agent-stack brief {payload['topic']}")
+    print(f"  看进度：agent-stack topic status {payload['topic']}")
+    print(f"  完成后看结果卡：agent-stack result {payload['topic']}")
+    return 0
+
+
 def cmd_submit(args) -> int:
     from agent_stack.flow import intake
     from agent_stack.flow import task_brief as TB
@@ -477,53 +541,14 @@ def cmd_submit(args) -> int:
     # 更不伪造 running。
     from agent_stack.agents import shell as SHELL
     backend = SHELL.backend_status()
-    advance = {
-        "run": f"python3 scripts/flow.py run --topic {r.topic.name}",
-        "daemon": "python3 scripts/flow.py run --loop"
-                  "（或 systemctl --user start agent-flow）",
-        "result": f"agent-stack result {r.topic.name}",
-        "note": "常驻 daemon 在跑时会自动接手推进；单次 run 推进一轮"
-                "（租约被 daemon 占时 run 会明确拒绝，不会双跑）",
-    }
-    payload = {"ok": bool(backend["ok"]), "topic": r.topic.name,
-               "phase": r.topic.phase, "priority": r.priority,
-               "preempted": r.preempted, "brief": brief,
-               "brief_path": brief_path, "backend": backend,
-               "advance": advance,
-               "next": advance["run"] if backend["ok"] else backend["hint"]}
-    if not backend["ok"]:
-        payload["error"] = (f"agent 后端不可用，topic 已受理（phase="
-                            f"{r.topic.phase}）但不会推进：{backend['why']}")
-    human = False
-    try:
-        human = bool(sys.stdout.isatty()) and not getattr(args, "json", False)
-    except Exception:  # noqa: BLE001  # noqa: swallow（判不了 tty 就按机器输出，脚本解析不受影响）
-        human = False
-    if not human:
+    advance = _submit_advance(r.topic.name)
+    payload = _build_submit_payload(
+        args, r, brief, brief_path, backend, advance)
+
+    if not _is_interactive_cli(args):
         print(json.dumps(payload, ensure_ascii=False))
         return 0 if backend["ok"] else 1
-    if not backend["ok"]:
-        print(f"✗ 已受理但无法推进：{r.topic.name}（phase={r.topic.phase}）")
-        print(f"  原因：{backend['why']}")
-        print(f"  修法：{backend['hint']}")
-        print(f"  修好后推进：{advance['run']}")
-        print(f"  或常驻推进：{advance['daemon']}")
-        return 1
-    print(f"✓ 已受理：{r.topic.name}（phase={r.topic.phase}，尚未推进）")
-    print(f"  目标：{args.goal}")
-    if brief:
-        names = "、".join(x.get("name") or x.get("id") or ""
-                          for x in (brief.get("deliverables") or [])[:6])
-        print(f"  任务书：{brief_path}")
-        print(f"          类型 {brief.get('task_type') or 'general'} · "
-              f"交付物 {brief.get('deliverable_count', 0)} 项"
-              + (f"（{names}）" if names else ""))
-    print(f"  推进一轮：{advance['run']}")
-    print(f"  常驻推进：{advance['daemon']}（已在跑则自动接手）")
-    print(f"  看系统如何理解目标：agent-stack brief {r.topic.name}")
-    print(f"  看进度：agent-stack topic status {r.topic.name}")
-    print(f"  完成后看结果卡：agent-stack result {r.topic.name}")
-    return 0
+    return _print_submit_human(payload, args, brief, brief_path, advance)
 
 
 def cmd_brief(args) -> int:

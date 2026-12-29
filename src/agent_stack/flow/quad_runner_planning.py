@@ -208,15 +208,13 @@ def _split_basic_problem(ctx: QuadContext, u: QuadUnit, children) -> str:
 
 
 
-def _split_economics_problems(ctx: QuadContext, u: QuadUnit,
-                              children: list, decision: dict) -> list[str]:
-    """委派经济学/证据闭环/计划评分与预算份额分配；返回追加的问题列表。"""
-    # 委派经济学进主路径：此前 assess() 只管动态委派，C4 拆树
-    # 全靠 planner 自报 + checker 语义。接地信号（耦合图/契约
-    # 完整度/写集）占主导融合自报；强负证据才否决（耦合切断
-    # 过多或净值深负），证据不足时记录并交 checker 看，不编造。
-    # 通过时程序真分配 budget_share 并给每个子 Unit 落 shape，
-    # 校准账本从此有真实分组（此前 spec.shape 恒空、学习环断）。
+def _compute_economics(ctx: QuadContext, u: QuadUnit,
+                       children: list, decision: dict):
+    """接地信号融合 + 委派评估 + 第二候选建议，落 economics 账本。
+
+    接地信号（耦合图/契约完整度/写集）占主导融合自报；强负证据才否决。
+    返回 (verdict, shape, blended, evidence, grounded)。
+    """
     from agent_stack.flow import workspace as WS
     try:
         grounded = PE.grounded_signals(
@@ -248,54 +246,91 @@ def _split_economics_problems(ctx: QuadContext, u: QuadUnit,
             verdict_econ.net_value, blended, len(children), False)
     except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
         pass
-    problems: list[str] = []
-    coupling = blended.get("coupling", 0.0)
+    return verdict_econ, shape, blended, evidence, grounded
+
+
+def _economics_gate_problems(verdict_econ, coupling: float,
+                             evidence: dict, child_count: int) -> list[str]:
+    """耦合过高/净值深负/超形状子数三条确定性经济学否决文案。"""
     if coupling >= 0.8:
-        problems.append(
+        return [
             f"经济学闸门：接地耦合 {coupling:.2f}——拆分切断的导入边"
-            "占比过高，先收敛接口/写集或改 solo，不要把强耦合切碎")
-    elif verdict_econ.net_value < -0.15 and evidence.get("import_edges"):
-        problems.append(
+            "占比过高，先收敛接口/写集或改 solo，不要把强耦合切碎"]
+    if verdict_econ.net_value < -0.15 and evidence.get("import_edges"):
+        return [
             f"经济学闸门：拆分净值 {verdict_econ.net_value:+.2f} 深负"
             f"（收益 {verdict_econ.split_benefit:.2f} vs 协调成本 "
             f"{verdict_econ.coordination_cost:.2f}）；改 subdivide:false "
-            "或补齐 interface/write_set 后再拆")
-    elif (verdict_econ.max_children
-          and len(children) > verdict_econ.max_children
-          and verdict_econ.shape not in {"solo", "scout_solo"}):
-        problems.append(
+            "或补齐 interface/write_set 后再拆"]
+    if (verdict_econ.max_children and child_count > verdict_econ.max_children
+            and verdict_econ.shape not in {"solo", "scout_solo"}):
+        return [
             f"经济学闸门：形状 {verdict_econ.shape} 最多 "
             f"{verdict_econ.max_children} 个子 Unit，本次 "
-            f"{len(children)} 个；收敛切片")
-    # 证据闭环：逐 child 校验 evidence_refs（未知 id 拒绝）、
-    # 写集重叠推断映射、无证据显式 unbacked 落决策账本。
+            f"{child_count} 个；收敛切片"]
+    return []
+
+
+def _annotate_child_evidence(ctx: QuadContext, u: QuadUnit,
+                             children: list, evidence: dict,
+                             decision: dict) -> list[str]:
+    """逐 child 校验 evidence_refs 并把无证据清单落决策账本/事件。"""
     try:
         ev_problems, ev_summary = EL.annotate_children(
             children, _evidence_entries(ctx, u, evidence))
-        problems.extend(ev_problems)
         decision["evidence_ledger"] = ev_summary
         if ev_summary.get("unbacked"):
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.subdivision.unbacked_children",
                 "unbacked": ev_summary["unbacked_children"],
                 "coverage": ev_summary["coverage"]})
+        return ev_problems
     except Exception:  # noqa: swallow（证据标注失败不误杀拆分，checker 仍在）
-        pass
-    # plan_score 必须在证据标注之后算：此前首候选只计显式引用
-    # 率、第二候选含推断半权重，比较不对称系统性低估首候选。
+        return []
+
+
+def _score_plan_candidate(decision: dict, grounded: dict,
+                          parent_goal: str) -> None:
+    """证据标注后计算 plan_score（保证首/第二候选同口径）；失败仅忽略。"""
     try:
         from agent_stack.flow import plan_scoring as PS
         decision["plan_score"] = PS.score_candidate(
-            decision, grounded, parent_goal=str(u.goal or ""))
+            decision, grounded, parent_goal=parent_goal)
     except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
         pass
+
+
+def _allocate_child_shares(children: list, shape: str,
+                           blended: dict) -> None:
+    """无闸门问题时把预算份额/形状/融合信号写回每个子 Unit 决策行。"""
+    allocated = QDL.allocate_budget_shares(children)
+    for child, alloc in zip(children, allocated):
+        if isinstance(child, dict) and isinstance(alloc, dict):
+            child["budget_share"] = alloc.get("budget_share")
+            child["shape"] = shape
+            child["signals"] = blended
+
+
+def _split_economics_problems(ctx: QuadContext, u: QuadUnit,
+                              children: list, decision: dict) -> list[str]:
+    """委派经济学/证据闭环/计划评分与预算份额分配；返回追加的问题列表。"""
+    # 委派经济学进主路径：此前 assess() 只管动态委派，C4 拆树
+    # 全靠 planner 自报 + checker 语义。接地信号占主导融合自报；
+    # 强负证据才否决（耦合切断过多或净值深负），证据不足时记录并交
+    # checker 看，不编造。通过时程序真分配 budget_share 并给每个子
+    # Unit 落 shape，校准账本从此有真实分组（此前 spec.shape 恒空）。
+    verdict_econ, shape, blended, evidence, grounded = \
+        _compute_economics(ctx, u, children, decision)
+    problems = _economics_gate_problems(
+        verdict_econ, float(blended.get("coupling", 0.0)),
+        evidence, len(children))
+    problems.extend(
+        _annotate_child_evidence(ctx, u, children, evidence, decision))
+    # plan_score 必须在证据标注之后算：此前首候选只计显式引用
+    # 率、第二候选含推断半权重，比较不对称系统性低估首候选。
+    _score_plan_candidate(decision, grounded, str(u.goal or ""))
     if not problems:
-        allocated = QDL.allocate_budget_shares(children)
-        for child, alloc in zip(children, allocated):
-            if isinstance(child, dict) and isinstance(alloc, dict):
-                child["budget_share"] = alloc.get("budget_share")
-                child["shape"] = shape
-                child["signals"] = blended
+        _allocate_child_shares(children, shape, blended)
         decision["children"] = children
     return problems
 
@@ -479,17 +514,14 @@ def _process_contract_cr(ctx: QuadContext, u: QuadUnit) -> bool:
 
 
 
-def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
-                      manifest: list[dict], run_rows: dict,
-                      report_text: str, evidence_text: str,
-                      assembler_draft: str = "") -> None:
-    """落盘三分区：private 原始草稿、forward_out 正向汇总、reverse_out 反向构建。"""
-    from agent_stack.flow import context_budget as CB
-    from agent_stack.flow import unit_aggregation as UA
-    topic_dir = ctx.topics.dir(ctx.topic)
-    zones = CB.ensure_unit_zones(topic_dir, u.unit_id)
-    # private/：单元内多 Worker 原始草稿，永不对外。
-    drafts = zones["private"] / "tasks"
+def _safe_task_filename(tid) -> str:
+    """把 task id 转成安全文件名片段（仅保留字母数字与 ._-）。"""
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in str(tid))
+
+
+def _write_private_drafts(ctx: QuadContext, u: QuadUnit,
+                          drafts: Path) -> None:
+    """private/：各 executor task 原始输出草稿（截断 8000 字符，永不对外）。"""
     drafts.mkdir(parents=True, exist_ok=True)
     runs = _QR._load_task_runs(ctx, u).get("tasks") or {}
     for tid, row in runs.items():
@@ -497,23 +529,29 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
             continue
         output = str(row.get("output") or "")
         if output:
-            safe_tid = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(tid))
-            _write_text(drafts / f"{safe_tid}.md", output[:8000])
-    # forward_out/：正向汇总产物（summary.md 控制在 ~2KB + details/ 存全文）。
-    # 融合 assembler 提炼的高密度核心结论 + _canonical_report 确定性事实锚点。
-    fwd = zones["forward_out"]
-    (fwd / "details").mkdir(parents=True, exist_ok=True)
+            _write_text(drafts / f"{_safe_task_filename(tid)}.md",
+                        output[:8000])
+
+
+def _build_forward_summary(report_text: str, assembler_draft: str,
+                            limit: int) -> str:
+    """融合 assembler 核心结论与确定性事实锚点，并按 Tier1 预算截断。"""
     canonical = (report_text or "(no forward summary)").strip()
     draft = str(assembler_draft or "").strip()
-    limit = CB.TIER1_MAX_CHARS
-    if draft:
-        sep = "\n\n---\n【确定性事实锚点】\n"
-        draft_budget = max(320, min(len(draft), limit // 2))
-        canon_budget = max(200, limit - draft_budget - len(sep))
-        summary_body = (draft[:draft_budget] + sep + canonical[:canon_budget])[:limit]
-    else:
-        summary_body = canonical[:limit]
-    _write_text(fwd / "summary.md", summary_body)
+    if not draft:
+        return canonical[:limit]
+    sep = "\n\n---\n【确定性事实锚点】\n"
+    draft_budget = max(320, min(len(draft), limit // 2))
+    canon_budget = max(200, limit - draft_budget - len(sep))
+    return (draft[:draft_budget] + sep + canonical[:canon_budget])[:limit]
+
+
+def _write_forward_details(fwd: Path, *, report_text: str, evidence_text: str,
+                           draft: str, manifest: list[dict], run_rows: dict,
+                           child_ctx) -> None:
+    """forward_out/details：报告、证据、草稿、manifest、任务运行与子交付物。"""
+    details = fwd / "details"
+    details.mkdir(parents=True, exist_ok=True)
     for name, body in (
             ("report.md", report_text), ("evidence.json", evidence_text),
             ("report.draft.md", draft),
@@ -521,17 +559,16 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
                                          sort_keys=True)),
             ("task_runs.json", json.dumps(run_rows, ensure_ascii=False,
                                           sort_keys=True))):
-        _write_text(fwd / "details" / name, body)
-    child_ctx = (u.inherit_context or {}).get("child_deliverables")
+        _write_text(details / name, body)
     if child_ctx:
-        _write_text(fwd / "details" / "child_deliverables.json",
+        _write_text(details / "child_deliverables.json",
                     json.dumps(child_ctx, ensure_ascii=False, sort_keys=True))
-    # reverse_out/：反向构建与逐层汇总产物（manifest.md + artifacts/）。
-    rev = zones["reverse_out"]
-    art = rev / "artifacts"
-    art.mkdir(parents=True, exist_ok=True)
-    lines = [f"# 反向产物清单 · {u.unit_id}", "", f"目标：{u.goal}", "",
-             "## 产物文件"]
+
+
+def _copy_manifest_artifacts(agg: Path, art: Path,
+                            manifest: list[dict], lines: list[str]) -> None:
+    """把 manifest 中声明的产物复制到 reverse_out/artifacts；失败仅在清单标注。"""
+    from agent_stack.flow import unit_aggregation as UA
     for item in manifest:
         rel = str(item.get("path") or "")
         if not rel:
@@ -550,20 +587,63 @@ def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
                 stream.write(data)
         except (OSError, ValueError) as exc:
             lines.append(f"  - （复制跳过：{type(exc).__name__}: {exc}）")
+
+
+def _build_reverse_manifest(agg: Path, art: Path, manifest: list[dict],
+                            run_rows: dict, u: QuadUnit) -> str:
+    """组装 reverse_out/manifest.md：产物清单（含复制结果）与任务运行状态。"""
+    art.mkdir(parents=True, exist_ok=True)
+    lines = [f"# 反向产物清单 · {u.unit_id}", "", f"目标：{u.goal}", "",
+             "## 产物文件"]
+    _copy_manifest_artifacts(agg, art, manifest, lines)
     lines.append("")
     lines.append("## 任务运行")
     for tid, row in run_rows.items():
         lines.append(f"- {tid}: status={row.get('status')} "
                      f"verify={str(row.get('verify') or '')[:160]}")
-    _write_text(rev / "manifest.md", "\n".join(lines) + "\n")
-    # 三分区落盘后自动增量进入 Topic 级 FTS5 索引（Tier 3 可检索）。
+    return "\n".join(lines) + "\n"
+
+
+def _index_unit_tree_safe(ctx: QuadContext, topic_dir: Path,
+                          unit_id: str) -> None:
+    """三分区落盘后增量进 FTS5；索引失败只留事件，不阻断汇总。"""
     try:
         from agent_stack.flow import quad_artifacts as QA
-        QA.index_unit_tree(topic_dir, u.unit_id)
+        QA.index_unit_tree(topic_dir, unit_id)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（索引失败留痕，不阻断汇总）
-        ctx.store.append_event(u.unit_id, {
+        ctx.store.append_event(unit_id, {
             "event": "unit.artifacts.index_error",
             "why": f"{type(exc).__name__}: {exc}"[:240]})
+
+
+def _write_unit_zones(ctx: QuadContext, u: QuadUnit, *, agg: Path,
+                      manifest: list[dict], run_rows: dict,
+                      report_text: str, evidence_text: str,
+                      assembler_draft: str = "") -> None:
+    """落盘三分区：private 原始草稿、forward_out 正向汇总、reverse_out 反向构建。"""
+    from agent_stack.flow import context_budget as CB
+    topic_dir = ctx.topics.dir(ctx.topic)
+    zones = CB.ensure_unit_zones(topic_dir, u.unit_id)
+    # private/：单元内多 Worker 原始草稿，永不对外。
+    _write_private_drafts(ctx, u, zones["private"] / "tasks")
+    # forward_out/：正向汇总产物（summary.md 控制在 ~2KB + details/ 存全文）。
+    # 融合 assembler 提炼的高密度核心结论 + _canonical_report 确定性事实锚点。
+    fwd = zones["forward_out"]
+    summary_body = _build_forward_summary(
+        report_text, assembler_draft, CB.TIER1_MAX_CHARS)
+    _write_text(fwd / "summary.md", summary_body)
+    child_ctx = (u.inherit_context or {}).get("child_deliverables")
+    _write_forward_details(
+        fwd, report_text=report_text, evidence_text=evidence_text,
+        draft=str(assembler_draft or "").strip(), manifest=manifest,
+        run_rows=run_rows, child_ctx=child_ctx)
+    # reverse_out/：反向构建与逐层汇总产物（manifest.md + artifacts/）。
+    rev = zones["reverse_out"]
+    manifest_text = _build_reverse_manifest(
+        agg, rev / "artifacts", manifest, run_rows, u)
+    _write_text(rev / "manifest.md", manifest_text)
+    # 三分区落盘后自动增量进入 Topic 级 FTS5 索引（Tier 3 可检索）。
+    _index_unit_tree_safe(ctx, topic_dir, u.unit_id)
 
 
 
@@ -768,6 +848,75 @@ def _task_upstream(node: Path, task: dict) -> list[dict]:
 
 
 
+def _resolve_brief_path(ctx: QuadContext) -> tuple[str, str]:
+    """取任务书文本与已存在 BRIEF.md 的绝对路径（不存在则空串）。"""
+    brief = _brief_text(ctx, limit=900)
+    brief_path = ""
+    if brief:
+        bp = ctx.topics.dir(ctx.topic) / "BRIEF.md"
+        if bp.is_file():
+            brief_path = str(bp.resolve())
+    return brief, brief_path
+
+
+def _recall_task_context(ctx: QuadContext, u: QuadUnit, task: dict) -> list:
+    """FTS 记忆召回；本地召回失败不阻断任务派发。"""
+    try:
+        from agent_stack.flow import quad_artifacts as QA
+        return QA.retrieve(ctx.topics.dir(ctx.topic),
+                           f"{u.goal}\n{task.get('goal', '')}",
+                           top_k=3, max_chars=1800)
+    except Exception:  # noqa: BLE001 — local recall failure must not break task execution
+        return []
+
+
+def _files_mode_prompt(*, role: str, task: dict, pack: dict,
+                       brief_path: str, visibility, recalled,
+                       human: str, governance: str) -> str:
+    """可读文件角色的短指针提示词，人工/治理指令始终内联在最高优先级位置。"""
+    from agent_stack.flow import prompt_pack as PP
+    prompt = PP.task_pointer_prompt(
+        role=role, task=task, pack=pack, brief_path=brief_path,
+        has_visibility=bool(visibility), has_recalled=bool(recalled))
+    if human:
+        prompt += "\n\n人工指令（最高优先级，必须落实）：\n" + human
+    if governance:
+        prompt += "\n\n" + governance
+    return prompt
+
+
+def _inline_mode_prompt(*, role: str, unit_id: str, unit_goal: str, task: dict,
+                         context_bounded: str, contract: str, human: str,
+                         governance: str, sibling_contracts: list,
+                         feedback: str, guidance: str, visibility,
+                         recalled, brief: str, brief_path: str,
+                         upstream) -> str:
+    """无文件通道（api/http/纯文本）的内联完整提示词，保留旧字段行。"""
+    from agent_stack.flow import prompt_pack as PP
+    return PP.task_inline_fallback(
+        role=role, unit_id=unit_id, unit_goal=unit_goal, task=task,
+        context_json=context_bounded, contract_json=contract,
+        human=human, governance=governance,
+        sibling_contracts=sibling_contracts, feedback=feedback,
+        guidance=guidance, visibility=visibility, recalled=recalled,
+        brief_text=brief, brief_path=brief_path, upstream=upstream)
+
+
+def _emit_task_prompt_event(ctx: QuadContext, u: QuadUnit, task: dict,
+                            role: str, mode: str, prompt: str,
+                            pack: dict) -> None:
+    """派发后量测事件；事件落盘失败不影响任务执行。"""
+    try:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.task_prompt.delivered", "task_id": task.get("id"),
+            "role": role, "mode": mode, "prompt_chars": len(prompt),
+            "pack_files": sorted(pack),
+            "pack_chars": sum(len(Path(p).read_text(encoding="utf-8"))
+                              for p in pack.values())})
+    except Exception:  # noqa: BLE001 # noqa: swallow（量测事件失败不影响任务执行）
+        pass
+
+
 def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                  feedback: str) -> str:
     """组装 task 会话提示词：能力感知的「短提示词 + 文件包」或内联回退。
@@ -787,22 +936,12 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                                          exclude={"child_contract"})
     human = _human_text(ctx, "execute")
     governance = _governance_text(u)
-    sibling_contracts = list((u.inherit_context or {}).get("sibling_contracts") or [])
-    brief = _brief_text(ctx, limit=900)
-    brief_path = ""
-    if brief:
-        bp = ctx.topics.dir(ctx.topic) / "BRIEF.md"
-        if bp.is_file():
-            brief_path = str(bp.resolve())
-    visibility = _QR._visibility(ctx, u, "forward" if role == "explorer" else "reverse",
-                             limit=3600)
-    try:
-        from agent_stack.flow import quad_artifacts as QA
-        recalled = QA.retrieve(ctx.topics.dir(ctx.topic),
-                               f"{u.goal}\n{task.get('goal', '')}",
-                               top_k=3, max_chars=1800)
-    except Exception:  # noqa: BLE001 — local recall failure must not break task execution
-        recalled = []
+    sibling_contracts = list(
+        (u.inherit_context or {}).get("sibling_contracts") or [])
+    brief, brief_path = _resolve_brief_path(ctx)
+    visibility = _QR._visibility(
+        ctx, u, "forward" if role == "explorer" else "reverse", limit=3600)
+    recalled = _recall_task_context(ctx, u, task)
     guidance = QDL.delegation_reference_text() if role == "executor" else ""
     node = _node_dir(ctx, u.unit_id)
     agent_override = str((u.spec or {}).get("agent") or "")
@@ -816,31 +955,20 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         upstream=upstream)
     if PP.can_read_files(role, agent=agent_override):
         mode = "files"
-        prompt = PP.task_pointer_prompt(
+        prompt = _files_mode_prompt(
             role=role, task=task, pack=pack, brief_path=brief_path,
-            has_visibility=bool(visibility), has_recalled=bool(recalled))
-        if human:
-            prompt += "\n\n人工指令（最高优先级，必须落实）：\n" + human
-        if governance:
-            prompt += "\n\n" + governance
+            visibility=visibility, recalled=recalled,
+            human=human, governance=governance)
     else:
         mode = "inline"
-        prompt = PP.task_inline_fallback(
+        prompt = _inline_mode_prompt(
             role=role, unit_id=str(u.unit_id), unit_goal=str(u.goal or ""),
-            task=task, context_json=context_bounded, contract_json=contract,
+            task=task, context_bounded=context_bounded, contract=contract,
             human=human, governance=governance,
             sibling_contracts=sibling_contracts, feedback=feedback,
             guidance=guidance, visibility=visibility, recalled=recalled,
-            brief_text=brief, brief_path=brief_path, upstream=upstream)
-    try:
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.task_prompt.delivered", "task_id": task.get("id"),
-            "role": role, "mode": mode, "prompt_chars": len(prompt),
-            "pack_files": sorted(pack),
-            "pack_chars": sum(len(Path(p).read_text(encoding="utf-8"))
-                              for p in pack.values())})
-    except Exception:  # noqa: BLE001 # noqa: swallow（量测事件失败不影响任务执行）
-        pass
+            brief=brief, brief_path=brief_path, upstream=upstream)
+    _emit_task_prompt_event(ctx, u, task, role, mode, prompt, pack)
     return prompt
 
 
@@ -890,6 +1018,58 @@ def _declared_files(wt: Path, declared: str):
 
 
 
+def _verify_section(phase2_text: str) -> str:
+    """从 phase2 文本截取 Verify Output 段（到 Diff 段之前）。"""
+    if "## Verify Output" not in phase2_text:
+        return ""
+    return phase2_text.split("## Verify Output", 1)[1].split(
+        "## Diff", 1)[0].strip()
+
+
+def _manifest_file_lines(manifest: list[dict]) -> str:
+    """产物文件清单 markdown；空清单给占位行。"""
+    return "\n".join(
+        f"- `{x['path']}` · {x['bytes']} bytes · sha256={x['sha256']}"
+        for x in manifest) or "- （无产物文件）"
+
+
+def _conclusion_line(goal: str, done: int, total: int, file_count: int,
+                     missing: list | None, pending: list[str] | None) -> str:
+    """结论首句 + 未产出/未完成计数提示。"""
+    conclusion = (f"{goal}：本单元已完成 {done}/{total} 个任务，"
+                  f"产出 {file_count} 个文件。")
+    if missing:
+        conclusion += f" 有 {len(missing)} 项声明未产出（见「限制」）。"
+    if pending:
+        conclusion += f" 尚有 {len(pending)} 个任务未完成（见「限制」）。"
+    return conclusion
+
+
+def _brief_alignment(brief: dict | None) -> str:
+    """任务书交付物对齐小节；无有效交付物时返回空串。"""
+    if not (isinstance(brief, dict) and brief.get("deliverables")):
+        return ""
+    rows = [f"- [{d.get('id')}] {d.get('name')}：验收 = {d.get('acceptance')}"
+            for d in brief.get("deliverables") or []
+            if isinstance(d, dict)]
+    if not rows:
+        return ""
+    return ("\n\n### 任务书交付物对齐（Topic 级合同）\n" + "\n".join(rows))
+
+
+def _limit_lines(missing: list | None, pending: list[str] | None) -> list[str]:
+    """限制小节：未产出声明、未完成任务；都没有时给诚实占位。"""
+    limits = [f"- 声明未产出：`{row.get('path')}` — {row.get('why') or ''}"
+              for row in missing or [] if isinstance(row, dict)]
+    if pending:
+        limits.append(
+            "- 尚未运行/未完成的任务：" + "、".join(str(x) for x in pending))
+    if not limits:
+        limits.append(
+            "- 无已知未完成项；未在 evidence.json 中列出的内容不视为已验证。")
+    return limits
+
+
 def _canonical_report(goal: str, scope: dict, manifest: list[dict],
                       phase2_text: str, *, brief: dict | None = None,
                       missing: list | None = None,
@@ -900,42 +1080,16 @@ def _canonical_report(goal: str, scope: dict, manifest: list[dict],
     只陈述 evidence 可核对的事实：文件哈希、任务数、验收输出；不编造
     命令输出或时间戳。四节结构是交付标准评分卡的确定性检查项。
     """
-    verify = ""
-    if "## Verify Output" in phase2_text:
-        verify = phase2_text.split("## Verify Output", 1)[1].split(
-            "## Diff", 1)[0].strip()
-    files = "\n".join(
-        f"- `{x['path']}` · {x['bytes']} bytes · sha256={x['sha256']}"
-        for x in manifest) or "- （无产物文件）"
+    verify = _verify_section(phase2_text)
+    files = _manifest_file_lines(manifest)
     scope_bits = (f"task_count={scope['task_count']}；"
                   f"write_set={json.dumps(scope['write_set'], ensure_ascii=False)}")
     total = int(scope.get("task_count") or 0)
     done = total if completed_count is None else int(completed_count)
-    conclusion = (f"{goal}：本单元已完成 {done}/{total} 个任务，"
-                  f"产出 {len(manifest)} 个文件。")
-    if missing:
-        conclusion += f" 有 {len(missing)} 项声明未产出（见「限制」）。"
-    if pending:
-        conclusion += f" 尚有 {len(pending)} 个任务未完成（见「限制」）。"
-    alignment = ""
-    if isinstance(brief, dict) and brief.get("deliverables"):
-        rows = []
-        for d in brief.get("deliverables") or []:
-            if isinstance(d, dict):
-                rows.append(f"- [{d.get('id')}] {d.get('name')}：验收 = "
-                            f"{d.get('acceptance')}")
-        if rows:
-            alignment = ("\n\n### 任务书交付物对齐（Topic 级合同）\n"
-                         + "\n".join(rows))
-    limits = []
-    for row in missing or []:
-        if isinstance(row, dict):
-            limits.append(f"- 声明未产出：`{row.get('path')}` — "
-                          f"{row.get('why') or ''}")
-    if pending:
-        limits.append("- 尚未运行/未完成的任务：" + "、".join(str(x) for x in pending))
-    if not limits:
-        limits.append("- 无已知未完成项；未在 evidence.json 中列出的内容不视为已验证。")
+    conclusion = _conclusion_line(
+        goal, done, total, len(manifest), missing, pending)
+    alignment = _brief_alignment(brief)
+    limits = _limit_lines(missing, pending)
     return (
         f"# 交付报告 · {goal}\n\n"
         f"## 结论\n{conclusion}\n范围：{scope_bits}\n\n"

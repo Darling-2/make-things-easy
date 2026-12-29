@@ -222,6 +222,37 @@ def _model_detail(row: dict) -> dict:
     return detail
 
 
+def _resolve_auth(gateway: dict, root=None, environ=None):
+    """解析 base/key_env/密钥/请求头/鉴权状态；密钥值不回显。"""
+    base = str(gateway.get("base_url") or "").rstrip("/")
+    key_env = str(gateway.get("key_env") or "")
+    if not key_env and gateway.get("name") in PRESETS:
+        key_env = str(PRESETS[gateway["name"]].get("key_env") or "")
+    key = read_key(key_env, root=root, environ=environ) if key_env else ""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    auth = "bearer" if key else ("missing-key" if key_env else "none")
+    return base, key_env, key, headers, auth
+
+
+def _missing_key_hint(exc: Exception, auth: str, key_env: str) -> str:
+    """鉴权失败且密钥未配置时给一条可操作提示，否则空串。"""
+    if auth == "missing-key" and any(
+            code in str(exc) for code in ("401", "403")):
+        return (f"网关要鉴权但 {key_env} 未配置：填入 "
+                f"config/private/secrets.env 或进程环境后重试")
+    return ""
+
+
+def _extract_model_details(data) -> list[dict]:
+    """从 /models 响应取 id 行并截断到 200 条；非 dict 响应返回空。"""
+    rows = (data.get("data") or []) if isinstance(data, dict) else []
+    details = []
+    for row in rows:
+        if isinstance(row, dict) and row.get("id"):
+            details.append(_model_detail(row))
+    return details[:200]
+
+
 def probe(gateway: dict, timeout: float = 3.0, opener=None, *,
           root=None, environ=None) -> dict:
     """健康探测 + 模型列表（OpenAI /models 形状）。失败不抛，返回 ok=False。
@@ -231,32 +262,19 @@ def probe(gateway: dict, timeout: float = 3.0, opener=None, *,
     key_env 名与 key_present 有无，永不回显密钥值。``models`` 保持
     id 字符串列表（旧口径），元数据摘要在 ``model_details``。
     """
-    base = str(gateway.get("base_url") or "").rstrip("/")
-    key_env = str(gateway.get("key_env") or "")
-    if not key_env and gateway.get("name") in PRESETS:
-        key_env = str(PRESETS[gateway["name"]].get("key_env") or "")
-    key = read_key(key_env, root=root, environ=environ) if key_env else ""
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    auth = "bearer" if key else ("missing-key" if key_env else "none")
+    base, key_env, key, headers, auth = _resolve_auth(
+        gateway, root=root, environ=environ)
     base_result = {"gateway": gateway.get("name", ""), "base_url": base,
                    "key_env": key_env, "key_present": bool(key),
                    "auth": auth}
     try:
         data = _get_json(base + "/models", timeout, opener, headers)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
-        hint = ""
-        if auth == "missing-key" and any(
-                code in str(exc) for code in ("401", "403")):
-            hint = (f"网关要鉴权但 {key_env} 未配置：填入 "
-                    f"config/private/secrets.env 或进程环境后重试")
+        hint = _missing_key_hint(exc, auth, key_env)
         return {"ok": False, **base_result,
                 "error": f"{type(exc).__name__}: {exc}", "hint": hint,
                 "models": [], "model_details": []}
-    details = []
-    for row in (data.get("data") or []) if isinstance(data, dict) else []:
-        if isinstance(row, dict) and row.get("id"):
-            details.append(_model_detail(row))
-    details = details[:200]
+    details = _extract_model_details(data)
     return {"ok": True, **base_result, "error": "", "hint": "",
             "models": [d["id"] for d in details],
             "model_details": details}

@@ -671,6 +671,85 @@ def _scan_source(p: Path):
     return names, dyn
 
 
+def _seed_in_repo(p: Path | None, base: Path, queue: list[Path]) -> None:
+    """只把仓库内存在的 .py 种入扫描队列；仓库外/解析不清的路径跳过。"""
+    if not p:
+        return
+    p = Path(p)
+    if not p.is_file():
+        return
+    try:
+        if not p.resolve().is_relative_to(base):
+            return
+    except (OSError, ValueError):  # noqa: BLE001  # noqa: swallow（路径算不清 → 不猜，只按仓库内语义收窄）
+        return
+    queue.append(p)
+
+
+def _handle_loaded_unit_shim(unit: str, root: Path, base: Path,
+                             queue: list[Path],
+                             esc_roots: list[str]) -> bool:
+    """外部入口单元：把 plugins/ 加入放大范围，并尝试播种其 shim。
+
+    返回 True 表示 shim 缺失、需要放大整个包根（判不出 import 时 fail-closed）。
+    """
+    if str(unit).removesuffix(".service") not in \
+            tuple(u.removesuffix(".service") for u in LOADED_UNITS):
+        return False
+    # 外部入口（hermes）真正吃进去的是这个 shim，它再 sys.path.insert(STACK/"src")。
+    # shim 不在（还没装、或装在别处）时**退回全集**：入口在仓库外，看不见它
+    # import 了什么，这时"判不出"绝不能被写成"是新的"。
+    shim = root / "plugins" / "agent_stack" / "__init__.py"
+    if shim.is_file():
+        _seed_in_repo(shim, base, queue)
+        escalate = False
+    else:
+        escalate = True
+    # 只有这个单元会把 `plugins/` 整棵读进去：那份目录是 install.sh 投递给
+    # Hermes 的插件（`plugins/agent_stack` → `~/.hermes/plugins/`，
+    # `plugins/web/local_http` → hermes 的 bundled 目录），我们的进程按名字
+    # 找不到它（见 `_NAME_ROOTS`）。让 flow / supervisor / conductor 也认领
+    # plugins/，等于每次改插件都在三个不相干的单元头上各造一条假警报。
+    esc_roots.append("plugins")
+    return escalate
+
+
+def _drain_import_queue(queue: list[Path], got: set[Path],
+                        root: Path) -> bool:
+    """BFS 解析已种文件的 import 图；读不动或出现动态装载时返回 escalate。"""
+    escalate = False
+    while queue:
+        p = queue.pop()
+        if p in got:
+            continue
+        got.add(p)
+        scanned = _scan_source(p)
+        if scanned is None:
+            escalate = True
+            continue
+        names, dyn = scanned
+        if dyn:
+            escalate = True
+        for name in names:
+            # 解析不到的点号名多半是标准库/第三方（`json`、`argparse`），
+            # 它们不在这个仓库里，也就不会影响"要不要重启"。
+            for t in _resolve(name, p, root) or _target_files(name, p, root):
+                if t not in got:
+                    queue.append(t)
+    return escalate
+
+
+def _expand_escalation(root: Path, esc_roots: list[str],
+                       got: set[Path]) -> None:
+    """动态装载抓不到目标时，把指定包根下全部 .py 收进范围。"""
+    for d in esc_roots:
+        pkg = root / d
+        if pkg.is_dir():
+            got.update(p for p in pkg.rglob("*.py")
+                       if "__pycache__" not in p.parts
+                       and ".localtest" not in p.parts)
+
+
 def unit_sources(unit: str, script: Path,
                  root: Path | None = None) -> list[Path]:
     """这个单元的**进程**能装进内存的仓库 `.py` —— `running_stale` 的比较范围。
@@ -708,74 +787,17 @@ def unit_sources(unit: str, script: Path,
     queue: list[Path] = []
     escalate = False        # 有一次动态装载抓不到目标 → 整个包根都算它的代码
 
-    def seed(p: Path | None) -> None:
-        """只种**仓库里**的 `.py`。
+    # 只种**仓库里**的 .py。仓库外的入口不参与：`hermes-gateway.service` 的
+    # ExecStart 是仓库外二进制，塞进来 ast.parse 必失败 → 放大到整个包根；
+    # 入口自身 mtime 由 running_stale 单独比，这里不收不影响新旧结论。
+    _seed_in_repo(script, base, queue)
+    esc_roots = list(_PKG_ROOTS)      # 放大时收哪些目录，见 plugins 处理
+    escalate = _handle_loaded_unit_shim(
+        unit, root, base, queue, esc_roots) or escalate
 
-        仓库外的入口不参与：`hermes-gateway.service` 的 `ExecStart` 是
-        `~/.hermes/hermes-agent/.hermes/bin/hermes`（一个非 Python 的二进制），
-        把它塞进闭包队列后 `ast.parse` 必然失败 → 放大到整个包根。于是每次判
-        这个单元都在放大，`LOADED_UNITS`/shim 那条精确路径永远是死代码——
-        2026-11-04 实测：只改 `src/agent_stack/ops/engine.py` 一个文件，
-        doctor 就报 `hermes-gateway` "跑的是旧代码，重启才生效"，而那个进程
-        从没 import 过 engine。入口自己的 mtime 照旧由 `running_stale` 单独
-        比（它先拿 `script` 的 mtime 打底），这里不收它不影响"新旧"结论。
-        """
-        if not p:
-            return
-        p = Path(p)
-        if not p.is_file():
-            return
-        try:
-            if not p.resolve().is_relative_to(base):
-                return
-        except (OSError, ValueError):  # noqa: BLE001  # noqa: swallow（路径算不清 → 不猜，只按仓库内语义收窄）
-            return
-        queue.append(p)
-
-    seed(script)
-    esc_roots = list(_PKG_ROOTS)      # 放大时收哪些目录，见下面 plugins 那一行
-    if str(unit).removesuffix(".service") in \
-            tuple(u.removesuffix(".service") for u in LOADED_UNITS):
-        # 外部入口（hermes）真正吃进去的是这个 shim，它再 sys.path.insert(STACK/"src")。
-        # shim 不在（还没装、或装在别处）时**退回全集**：入口在仓库外，看不见它
-        # import 了什么，这时"判不出"绝不能被写成"是新的"。
-        shim = root / "plugins" / "agent_stack" / "__init__.py"
-        if shim.is_file():
-            seed(shim)
-        else:
-            escalate = True
-        # 只有这个单元会把 `plugins/` 整棵读进去：那份目录是 install.sh 投递给
-        # Hermes 的插件（`plugins/agent_stack` → `~/.hermes/plugins/`，
-        # `plugins/web/local_http` → hermes 的 bundled 目录），我们的进程按名字
-        # 找不到它（见 `_NAME_ROOTS`）。让 flow / supervisor / conductor 也认领
-        # plugins/，等于每次改插件都在三个不相干的单元头上各造一条假警报。
-        esc_roots.append("plugins")
-
-    while queue:
-        p = queue.pop()
-        if p in got:
-            continue
-        got.add(p)
-        scanned = _scan_source(p)
-        if scanned is None:
-            escalate = True
-            continue
-        names, dyn = scanned
-        if dyn:
-            escalate = True
-        for name in names:
-            # 解析不到的点号名多半是标准库/第三方（`json`、`argparse`），
-            # 它们不在这个仓库里，也就不会影响"要不要重启"。
-            for t in _resolve(name, p, root) or _target_files(name, p, root):
-                if t not in got:
-                    queue.append(t)
+    escalate = _drain_import_queue(queue, got, root) or escalate
     if escalate:
-        for d in esc_roots:
-            pkg = root / d
-            if pkg.is_dir():
-                got.update(p for p in pkg.rglob("*.py")
-                           if "__pycache__" not in p.parts
-                           and ".localtest" not in p.parts)
+        _expand_escalation(root, esc_roots, got)
     return sorted(got)
 
 

@@ -32,6 +32,39 @@ def load(path: Path) -> list[dict]:
     return tasks
 
 
+def _task_field_problems(t: dict, tid: str, *, prompt_key: str) -> list[str]:
+    """单题除 id 去重外的字段校验；返回该题的错误信息列表。"""
+    problems: list[str] = []
+    if t.get("family") not in FAMILIES:
+        problems.append(f"{tid}: family 不在 {FAMILIES}")
+    diff = str(t.get("difficulty") or "")
+    if diff not in DIFFICULTY_BUDGETS:
+        problems.append(f"{tid}: difficulty 必须是 {sorted(DIFFICULTY_BUDGETS)}")
+    elif int(t.get("budget_tokens") or 0) != DIFFICULTY_BUDGETS[diff]:
+        problems.append(
+            f"{tid}: budget_tokens={t.get('budget_tokens')} 与难度 "
+            f"{diff} 帽 {DIFFICULTY_BUDGETS[diff]} 不一致")
+    steps = t.get("estimated_steps")
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
+        problems.append(f"{tid}: estimated_steps 必须是正整数")
+    prompt = str(t.get(prompt_key) or "")
+    if not prompt.strip():
+        problems.append(f"{tid}: {prompt_key} 为空")
+    hidden = str(t.get("hidden_acceptance") or "")
+    if not hidden.strip():
+        problems.append(f"{tid}: hidden_acceptance 为空")
+    elif hidden.strip() in prompt:
+        problems.append(f"{tid}: 隐藏验收泄漏进 prompt")
+    setup = t.get("setup_files") or {}
+    if not isinstance(setup, dict):
+        problems.append(f"{tid}: setup_files 必须是 object")
+    else:
+        for rel in setup:
+            if Path(str(rel)).is_absolute() or ".." in Path(str(rel)).parts:
+                problems.append(f"{tid}: setup_files 路径逃逸：{rel!r}")
+    return problems
+
+
 def schema_problems(tasks: list[dict], *, prompt_key: str) -> list[str]:
     problems: list[str] = []
     seen: set[str] = set()
@@ -40,33 +73,7 @@ def schema_problems(tasks: list[dict], *, prompt_key: str) -> list[str]:
         if not tid or tid in seen:
             problems.append(f"task id 缺失或重复：{tid!r}")
         seen.add(tid)
-        if t.get("family") not in FAMILIES:
-            problems.append(f"{tid}: family 不在 {FAMILIES}")
-        diff = str(t.get("difficulty") or "")
-        if diff not in DIFFICULTY_BUDGETS:
-            problems.append(f"{tid}: difficulty 必须是 {sorted(DIFFICULTY_BUDGETS)}")
-        elif int(t.get("budget_tokens") or 0) != DIFFICULTY_BUDGETS[diff]:
-            problems.append(
-                f"{tid}: budget_tokens={t.get('budget_tokens')} 与难度 "
-                f"{diff} 帽 {DIFFICULTY_BUDGETS[diff]} 不一致")
-        steps = t.get("estimated_steps")
-        if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
-            problems.append(f"{tid}: estimated_steps 必须是正整数")
-        prompt = str(t.get(prompt_key) or "")
-        if not prompt.strip():
-            problems.append(f"{tid}: {prompt_key} 为空")
-        hidden = str(t.get("hidden_acceptance") or "")
-        if not hidden.strip():
-            problems.append(f"{tid}: hidden_acceptance 为空")
-        elif hidden.strip() in prompt:
-            problems.append(f"{tid}: 隐藏验收泄漏进 prompt")
-        setup = t.get("setup_files") or {}
-        if not isinstance(setup, dict):
-            problems.append(f"{tid}: setup_files 必须是 object")
-        else:
-            for rel in setup:
-                if Path(str(rel)).is_absolute() or ".." in Path(str(rel)).parts:
-                    problems.append(f"{tid}: setup_files 路径逃逸：{rel!r}")
+        problems.extend(_task_field_problems(t, tid, prompt_key=prompt_key))
     return problems
 
 
@@ -88,6 +95,38 @@ def initial_failures(tasks: list[dict], *, timeout: float = 30.0) -> list[dict]:
     return rows
 
 
+def _sync_problems(tasks: list[dict], bench: list[dict]) -> list[str]:
+    """两份任务集（equal-budget / quad-bench）的 id 集合与逐题字段同步检查。"""
+    by_id = {t["id"]: t for t in tasks}
+    bench_by_id = {t["id"]: t for t in bench}
+    problems: list[str] = []
+    if set(by_id) != set(bench_by_id):
+        problems.append("两份任务集 id 集合不一致")
+    for tid in sorted(set(by_id) & set(bench_by_id)):
+        t, b = by_id[tid], bench_by_id[tid]
+        for key in ("family", "difficulty", "budget_tokens",
+                    "hidden_acceptance", "setup_files"):
+            if t.get(key) != b.get(key):
+                problems.append(f"{tid}: 两份任务集 {key} 不同步")
+        if t.get("goal") != b.get("prompt"):
+            problems.append(f"{tid}: goal/prompt 不同步")
+    return problems
+
+
+def _initial_failures_report(tasks: list[dict], timeout: float) -> list[str]:
+    """逐题跑初始隐藏验收并打印结果；返回初始就通过（不合格）的 id 列表。"""
+    rows = initial_failures(tasks, timeout=timeout)
+    bad: list[str] = []
+    for r in rows:
+        mark = "超时" if r["timed_out"] else f"rc={r['rc']}"
+        ok = r["timed_out"] or r["rc"] != 0
+        print(f"{'✓' if ok else '✗'} {r['id']}: 初始隐藏验收 {mark}"
+              f"{'（失败，合格）' if ok else '（已通过，不合格）'}")
+        if not ok:
+            bad.append(r["id"])
+    return bad
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--task", default=str(ROOT / "eval/equal-budget-pilot.json"))
@@ -100,18 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     bench = load(Path(a.bench))
     problems = schema_problems(tasks, prompt_key="goal")
     problems += schema_problems(bench, prompt_key="prompt")
-    by_id = {t["id"]: t for t in tasks}
-    bench_by_id = {t["id"]: t for t in bench}
-    if set(by_id) != set(bench_by_id):
-        problems.append("两份任务集 id 集合不一致")
-    for tid in sorted(set(by_id) & set(bench_by_id)):
-        t, b = by_id[tid], bench_by_id[tid]
-        for key in ("family", "difficulty", "budget_tokens",
-                    "hidden_acceptance", "setup_files"):
-            if t.get(key) != b.get(key):
-                problems.append(f"{tid}: 两份任务集 {key} 不同步")
-        if t.get("goal") != b.get("prompt"):
-            problems.append(f"{tid}: goal/prompt 不同步")
+    problems += _sync_problems(tasks, bench)
     fams = Counter(t["family"] for t in tasks)
     diffs = Counter(t["difficulty"] for t in tasks)
     print(f"任务集：{len(tasks)} 题，family={dict(sorted(fams.items()))}")
@@ -122,15 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     if problems:
         return 1
     if not a.skip_initial:
-        rows = initial_failures(tasks, timeout=a.timeout)
-        bad = []
-        for r in rows:
-            mark = "超时" if r["timed_out"] else f"rc={r['rc']}"
-            ok = r["timed_out"] or r["rc"] != 0
-            print(f"{'✓' if ok else '✗'} {r['id']}: 初始隐藏验收 {mark}"
-                  f"{'（失败，合格）' if ok else '（已通过，不合格）'}")
-            if not ok:
-                bad.append(r["id"])
+        bad = _initial_failures_report(tasks, a.timeout)
         if bad:
             print(f"✗ 初始已解题：{bad}", file=sys.stderr)
             return 1

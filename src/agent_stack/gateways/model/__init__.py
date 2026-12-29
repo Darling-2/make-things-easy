@@ -335,6 +335,54 @@ def _looks_truncated_json(text: str) -> bool:
 
 
 @bounded
+def _json_attempt_one(m: str, prov: str, prompt: str, sys_msg: str,
+                       max_tokens: int, timeout: int, agent: str,
+                       kind: str, session_id: str, budget):
+    """单个候选的 JSON 尝试：首调失败按错误类型处理，格式错原地重试一次。
+
+    返回 ``(d, err, admitted, fatal)``：d 为解析成功的 dict；err 为该候选
+    终局错误文案；admitted 表示是否产生计费准入；fatal 表示参数类不可
+    重试错误，调用方应停止更换候选。
+    """
+    used_before = int(budget.used) if budget is not None else 0
+    raw = _chat_with_budget(m, prompt, sys_msg, max_tokens, timeout,
+                            agent=agent, kind=kind, provider=prov,
+                            session_id=session_id)
+    admitted = budget is not None and budget.used > used_before
+    if raw.startswith(ERR):
+        if not _is_down(raw):
+            return None, raw, admitted, True
+        _fail_unless_truncated(m, prov, raw)
+        return None, raw, admitted, False
+    d = parse_json(raw)
+    if d:
+        policy.ok(m, prov)
+        return d, None, admitted, False
+    # 格式不对：同一个模型重试一次（只重试格式，不重试判断）。
+    retry_tokens = (_TB.escalate(max_tokens) if _looks_truncated_json(raw)
+                    else max_tokens)
+    used_before_retry = int(budget.used) if budget is not None else 0
+    raw2 = _chat_with_budget(
+        m, "上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
+           "第一个字符必须是 {，最后一个必须是 }。\n\n" + prompt,
+        sys_msg, retry_tokens, timeout, agent=agent, kind=kind,
+        provider=prov, session_id=session_id)
+    if budget is not None and budget.used > used_before_retry:
+        admitted = True
+    if raw2.startswith(ERR):
+        if not _is_down(raw2):
+            return None, raw2, admitted, True
+        _fail_unless_truncated(m, prov, raw2)
+        return None, raw2, admitted, False
+    d2 = parse_json(raw2)
+    if d2:
+        policy.ok(m, prov)
+        return d2, None, admitted, False
+    # 两次都给不出可解析 JSON：这是能力问题，降级避免死循环。
+    policy.fail(m, prov, "json-parse")
+    return None, f"模型 {m} 两次都没有返回可解析的 JSON", admitted, False
+
+
 def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
                   system: str = "", max_tokens: int = _TB.JSON_TOKENS,
                   timeout: int = 180, exclude_family: str = "",
@@ -360,55 +408,18 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
     for m, prov in cands:
         if not pinned and policy.cooling_left(m, prov) > 0:
             continue   # 快照后被并发伙伴打进冷却：跳过，不硬跑（换环内下一条）
-        used_before = int(budget.used) if budget is not None else 0
-        raw = _chat_with_budget(m, prompt, sys_msg, max_tokens, timeout,
-                                agent=agent, kind=kind, provider=prov,
-                                session_id=session_id)
-        if budget is not None and budget.used > used_before:
+        d, err, admitted, fatal = _json_attempt_one(
+            m, prov, prompt, sys_msg, max_tokens, timeout, agent, kind,
+            session_id, budget)
+        if admitted:
             any_admitted = True
-        if raw.startswith(ERR):
-            last_err = raw
-            if not _is_down(raw):
-                break          # 参数类错误，换模型也没用
-            _fail_unless_truncated(m, prov, raw)
-            continue
-        d = parse_json(raw)
-        if d:
-            policy.ok(m, prov)
+        if d is not None:
             d.setdefault("auditor_model", m)
             return d
-        # 格式不对：同一个模型重试一次（只重试格式，不重试判断）。
-        # 重试带**完整 prompt**：原来只带 prompt[-2500:]，规划/闸门材料
-        # 一万多字时重试判的是尾巴，产出的裁决却被当完整判定——失败伪装。
-        # 上次输出像未闭合的 JSON（上游没给 finish_reason 的截断）时升档。
-        retry_tokens = (_TB.escalate(max_tokens) if _looks_truncated_json(raw)
-                        else max_tokens)
-        used_before_retry = int(budget.used) if budget is not None else 0
-        raw2 = _chat_with_budget(
-            m, "上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
-               "第一个字符必须是 {，最后一个必须是 }。\n\n" + prompt,
-            sys_msg, retry_tokens, timeout, agent=agent, kind=kind,
-            provider=prov, session_id=session_id)
-        if budget is not None and budget.used > used_before_retry:
-            any_admitted = True
-        if raw2.startswith(ERR):
-            last_err = raw2
-            if not _is_down(raw2):
-                break
-            _fail_unless_truncated(m, prov, raw2)
-            continue
-        d2 = parse_json(raw2)
-        if d2:
-            policy.ok(m, prov)
-            d2.setdefault("auditor_model", m)
-            return d2
-        # 两次都给不出可解析的 JSON —— 这是**这个模型在这类任务上的能力问题**，
-        # 不是"上游挂了"。但它同样必须被降级，否则下一轮还会选它，死循环。
-        # 实测（2026-10-31）：榜上第二的 deepseek-v4.1-flash 连续三次都吐不出
-        # JSON，而策略只按"上游故障"冷却，于是每次重试都回到它身上。
-        last_err = (f"模型 {m} 两次都没有返回可解析的 JSON")
-        policy.fail(m, prov, "json-parse")
-        continue
+        if err:
+            last_err = err
+        if fatal:
+            break          # 参数类错误，换模型也没用
 
     # 错误响应保留准入事实，供 checker 区分“没发请求”与“发过但失败”。
     return {"verdict": "error", "attempt_admitted": any_admitted,

@@ -42,10 +42,16 @@ from pathlib import Path
 #: （core/capabilities.role_prompt）、dashboard 页面与 vendor
 #: （scripts/agent-dashboard.py 按 <root>/dashboard 读）。
 #: skills/ 无 src 运行时读者（是给外部 agent 的技能文档），不入包。
+#: 本机运行态 JSON（agents/hermes-profiles/life/capabilities）与
+#: config/private 是用户数据/密钥，不进清单；MANIFEST.in 另用 exclude
+#: 防止 config/*.json 通配把它们带进 sdist。god-file-exemptions.json
+#: 只被未入包的 scripts/hygiene.py 读取，属 CI 策略文件，随 sdist 源快照
+#: 但不进 wheel data-files/本清单。
 #: pyproject 的 data-files 与 MANIFEST.in 必须与此清单一致，
-#: test_v683_portability 钉住三处不漂移。
+#: test_v683_portability 与 test_packaging_smoke 钉住不漂移。
 REQUIRED_RESOURCES = (
     "config/actions.json", "config/agents.example.json",
+    "config/capabilities.example.json",
     "config/frozen.json", "config/life.example.json",
     "config/limits.json", "config/model-limits.json",
     "config/model-provenance.json", "config/model-rank-kind.json",
@@ -271,40 +277,31 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def _smoke_cli_agent(agent: dict, timeout: float) -> dict:
-    """一个已发现 CLI agent 的冒烟：manifest 模板真渲染、真执行。
-
-    在临时空目录跑（不碰用户工作区），不重试。native（hermes）
-    无 argv 模板——它走原生会话形状，冒烟如实标 skipped，
-    不拿模板路径冒充原生路径已验证。
-    """
+def _smoke_base_row(agent: dict) -> dict:
     manifest = agent.get("manifest") or {}
-    row = {"name": str(agent.get("name") or ""),
-           "command": str(agent.get("command") or ""),
-           "template_source": str(manifest.get("template_source") or ""),
-           "status": "failed", "rc": None, "elapsed_s": None,
-           "reply_ok": False, "output_excerpt": "",
-           "stderr_excerpt": "", "error": ""}
-    tmpl = manifest.get("argv_template") or []
-    if manifest.get("native") or not tmpl:
-        row["status"] = "skipped"
-        row["error"] = "native agent 无 argv 模板（走原生会话形状），模板冒烟不适用"
-        return row
+    return {"name": str(agent.get("name") or ""),
+            "command": str(agent.get("command") or ""),
+            "template_source": str(manifest.get("template_source") or ""),
+            "status": "failed", "rc": None, "elapsed_s": None,
+            "reply_ok": False, "output_excerpt": "",
+            "stderr_excerpt": "", "error": ""}
+
+
+def _render_smoke_argv(tmpl):
+    """渲染冒烟模板；失败/空 argv 返回 (None, 错误文案)，成功返回 (argv, "")。"""
     try:
         from agent_stack.core.execution import render_template
         argv = render_template(list(tmpl), prompt=SMOKE_PROMPT)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（模板渲染失败是冒烟结果）
-        row["error"] = f"模板渲染失败：{type(exc).__name__}: {exc}"
-        return row
+        return None, f"模板渲染失败：{type(exc).__name__}: {exc}"
     if not argv:
-        row["error"] = "模板渲染出空 argv"
-        return row
-    # 模板头是命令名，发现结果是绝对路径：用发现路径执行，
-    # 不依赖冒烟进程的 PATH 与发现时一致。
-    if row["command"]:
-        argv[0] = row["command"]
-    env = {**os.environ, **(manifest.get("env") or {})}
-    started = time.monotonic()
+        return None, "模板渲染出空 argv"
+    return argv, ""
+
+
+def _run_smoke_subprocess(argv, env: dict, timeout: float,
+                          started: float, row: dict) -> dict:
+    """在临时空目录真跑一次；超时杀进程组、起不来/正常结束都回填 row。"""
     try:
         with tempfile.TemporaryDirectory(prefix="agent-stack-smoke-") as td:
             proc = subprocess.Popen(
@@ -340,6 +337,33 @@ def _smoke_cli_agent(agent: dict, timeout: float) -> dict:
     else:
         row["error"] = f"rc={proc.returncode}"
     return row
+
+
+def _smoke_cli_agent(agent: dict, timeout: float) -> dict:
+    """一个已发现 CLI agent 的冒烟：manifest 模板真渲染、真执行。
+
+    在临时空目录跑（不碰用户工作区），不重试。native（hermes）
+    无 argv 模板——它走原生会话形状，冒烟如实标 skipped，
+    不拿模板路径冒充原生路径已验证。
+    """
+    manifest = agent.get("manifest") or {}
+    row = _smoke_base_row(agent)
+    tmpl = manifest.get("argv_template") or []
+    if manifest.get("native") or not tmpl:
+        row["status"] = "skipped"
+        row["error"] = "native agent 无 argv 模板（走原生会话形状），模板冒烟不适用"
+        return row
+    argv, render_error = _render_smoke_argv(tmpl)
+    if render_error:
+        row["error"] = render_error
+        return row
+    # 模板头是命令名，发现结果是绝对路径：用发现路径执行，
+    # 不依赖冒烟进程的 PATH 与发现时一致。
+    if row["command"]:
+        argv[0] = row["command"]
+    env = {**os.environ, **(manifest.get("env") or {})}
+    started = time.monotonic()
+    return _run_smoke_subprocess(argv, env, timeout, started, row)
 
 
 def _chat_endpoint(base_url: str) -> str:
@@ -655,6 +679,44 @@ def _render_mcp(lines: list[str], rep: dict) -> None:
                      f" {s.get('command', '')}{tools}{err}")
 
 
+def _smoke_elapsed(r: dict) -> str:
+    return (f"{r['elapsed_s']}s"
+            if r.get("elapsed_s") is not None else "-")
+
+
+def _cli_smoke_line(r: dict) -> str:
+    line = (f"  cli {r.get('name', ''):<10} {r.get('status')} "
+            f"rc={r.get('rc')} {_smoke_elapsed(r)} "
+            f"[{r.get('template_source', '')}]")
+    if r.get("output_excerpt"):
+        line += f" 回复：{r['output_excerpt']}"
+    if r.get("error"):
+        line += f" ({r['error']})"
+    if r.get("status") == "failed" and r.get("stderr_excerpt"):
+        line += f" stderr：{r['stderr_excerpt']}"
+    return line
+
+
+def _gateway_smoke_line(r: dict) -> str:
+    line = (f"  网关 {r.get('gateway', ''):<10} {r.get('status')} "
+            f"model={r.get('model') or '-'} "
+            f"http={r.get('http_status')} {_smoke_elapsed(r)}")
+    if r.get("output_excerpt"):
+        line += f" 回复：{r['output_excerpt']}"
+    if r.get("error"):
+        line += f" ({r['error']})"
+    return line
+
+
+def _mcp_smoke_line(r: dict) -> str:
+    line = f"  mcp {r.get('name', ''):<10} {r.get('status')}"
+    if r.get("tools") is not None:
+        line += f" 工具 {r['tools']} 个"
+    if r.get("error"):
+        line += f" ({r['error']})"
+    return line
+
+
 def _render_smoke(lines: list[str], rep: dict) -> None:
     smoke = rep.get("smoke") or {}
     if not smoke:
@@ -669,35 +731,12 @@ def _render_smoke(lines: list[str], rep: dict) -> None:
         f"失败 {summ.get('failed', 0)} / "
         f"跳过 {summ.get('skipped', 0)}")
 
-    def _secs(r):
-        return (f"{r['elapsed_s']}s"
-                if r.get("elapsed_s") is not None else "-")
-
     for r in smoke.get("cli") or []:
-        lines.append(
-            f"  cli {r.get('name', ''):<10} {r.get('status')} "
-            f"rc={r.get('rc')} {_secs(r)} "
-            f"[{r.get('template_source', '')}]"
-            + (f" 回复：{r['output_excerpt']}"
-               if r.get("output_excerpt") else "")
-            + (f" ({r['error']})" if r.get("error") else "")
-            + (f" stderr：{r['stderr_excerpt']}"
-               if r.get("status") == "failed"
-               and r.get("stderr_excerpt") else ""))
+        lines.append(_cli_smoke_line(r))
     for r in smoke.get("gateways") or []:
-        lines.append(
-            f"  网关 {r.get('gateway', ''):<10} {r.get('status')} "
-            f"model={r.get('model') or '-'} "
-            f"http={r.get('http_status')} {_secs(r)}"
-            + (f" 回复：{r['output_excerpt']}"
-               if r.get("output_excerpt") else "")
-            + (f" ({r['error']})" if r.get("error") else ""))
+        lines.append(_gateway_smoke_line(r))
     for r in smoke.get("mcp") or []:
-        lines.append(
-            f"  mcp {r.get('name', ''):<10} {r.get('status')}"
-            + (f" 工具 {r['tools']} 个"
-               if r.get("tools") is not None else "")
-            + (f" ({r['error']})" if r.get("error") else ""))
+        lines.append(_mcp_smoke_line(r))
 
 
 def _render_config(lines: list[str], rep: dict) -> None:

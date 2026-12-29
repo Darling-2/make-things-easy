@@ -274,6 +274,17 @@ def _obs_job_sort_key(item: dict) -> tuple[int, float]:
     return (tier, -ts)
 
 
+def _obs_entry_mtime(topic_dir: Path, finish: str, start: str) -> float:
+    """任务自身时间戳优先；都没有时退回 ledger.json 的 mtime（不编时间）。"""
+    mt = _obs_ts(finish) or _obs_ts(start) or 0.0
+    if mt:
+        return mt
+    try:
+        return (topic_dir / "ledger.json").stat().st_mtime
+    except OSError:  # noqa: swallow（文件刚被删，跳过这一个）
+        return 0.0
+
+
 def _obs_local_job_entry(topic_dir: Path, tid: str, task: dict,
                           meta: dict) -> dict | None:
     """把单条 ledger 任务映射成看板 job 条目；id 不合法返回 None。"""
@@ -301,12 +312,7 @@ def _obs_local_job_entry(topic_dir: Path, tid: str, task: dict,
     # 任何一次 ledger 写入（比如 `topic pause`）都会把 mtime 刷成"现在"，
     # 于是三天前的任务看起来像刚刚跑过——实测 02:28 所有 ledger 被
     # 统一 touch，20 个旧任务全被判定为"6 小时内"。
-    mt = _obs_ts(finish) or _obs_ts(start) or 0.0
-    if not mt:
-        try:
-            mt = (topic_dir / "ledger.json").stat().st_mtime
-        except OSError:  # noqa: swallow（文件刚被删，跳过这一个）
-            mt = 0.0
+    mt = _obs_entry_mtime(topic_dir, finish, start)
     return {"job": job, "jid": jid, "path": topic_dir / "ledger.json",
             "mtime": mt}
 
@@ -628,28 +634,30 @@ def _obs_topics(data_root: Path) -> list[dict]:
     return out
 
 
-def _obs_life_out(life_root: Path, loop_file: str = "") -> dict:
-    st = _obs_read_json(life_root / "state.json")
-    # `loop_file` 由调用方按**当前该开车的引擎**给（flow.json）。
-    # 写死旧账本名的话，引擎换代之后这一栏显示的是
-    # 上一任的累计数——页面看着有数、数却是别人的，比显示空更难发现。
-    loop_state = _obs_read_json(life_root / (loop_file or "flow.json"))
-    integrated = []
-    raw_integrated = st.get("integrated")
-    if isinstance(raw_integrated, list):
-        for x in raw_integrated[-10:]:
-            if not isinstance(x, dict):
-                continue
-            integrated.append({
-                "date": _obs_text(x.get("date"), 32),
-                "attempt": _obs_text(x.get("attempt"), 80),
-                "files": _obs_list(x.get("files"), 8, 160),
-                "commit": _obs_text(x.get("commit"), 40),
-                "at": _obs_text(x.get("at"), 64),
-                "risk": _obs_text(x.get("risk"), 32),
-                "problem": _obs_text(x.get("problem"), 200),
-            })
-    state_out = {
+def _obs_integrated(st: dict) -> list[dict]:
+    """从 state.json 的 integrated 取最近 10 条并裁剪展示字段。"""
+    out: list[dict] = []
+    raw = st.get("integrated")
+    if not isinstance(raw, list):
+        return out
+    for x in raw[-10:]:
+        if not isinstance(x, dict):
+            continue
+        out.append({
+            "date": _obs_text(x.get("date"), 32),
+            "attempt": _obs_text(x.get("attempt"), 80),
+            "files": _obs_list(x.get("files"), 8, 160),
+            "commit": _obs_text(x.get("commit"), 40),
+            "at": _obs_text(x.get("at"), 64),
+            "risk": _obs_text(x.get("risk"), 32),
+            "problem": _obs_text(x.get("problem"), 200),
+        })
+    return out
+
+
+def _obs_life_state(st: dict, integrated: list[dict]) -> dict:
+    """state.json 的看板摘要字段。"""
+    return {
         "cycles": max(0, _obs_int(st.get("cycles"))),
         "last_run": _obs_text(st.get("last_run"), 64),
         "last_integrated_at": _obs_text(st.get("last_integrated_at"), 64),
@@ -658,6 +666,9 @@ def _obs_life_out(life_root: Path, loop_file: str = "") -> dict:
         "integrated": integrated,
     }
 
+
+def _obs_attempts(life_root: Path, st: dict) -> list[dict]:
+    """合并 state.attempts 与 attempts/ 目录里的遗留条目，按时间倒序取 20。"""
     attempts: list[dict] = []
     seen: set[str] = set()
     raw_attempts = st.get("attempts")
@@ -674,6 +685,7 @@ def _obs_life_out(life_root: Path, loop_file: str = "") -> dict:
                 "at": _obs_text(x.get("at"), 64),
             })
             seen.add(aid)
+
     ad = life_root / "attempts"
     if not ad.is_symlink() and ad.is_dir():
         dirs: list[tuple[float, str]] = []
@@ -693,14 +705,28 @@ def _obs_life_out(life_root: Path, loop_file: str = "") -> dict:
             attempts.append({
                 "id": name,
                 "state": "",
-                "at": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "at": datetime.fromtimestamp(mtime).strftime(
+                    "%Y-%m-%d %H:%M:%S"),
             })
             seen.add(name)
+
     attempts.sort(key=lambda a: _obs_ts(a["at"]), reverse=True)
+    return attempts[:20]
+
+
+def _obs_life_out(life_root: Path, loop_file: str = "") -> dict:
+    st = _obs_read_json(life_root / "state.json")
+    # `loop_file` 由调用方按**当前该开车的引擎**给（flow.json）。
+    # 写死旧账本名的话，引擎换代之后这一栏显示的是
+    # 上一任的累计数——页面看着有数、数却是别人的，比显示空更难发现。
+    loop_state = _obs_read_json(life_root / (loop_file or "flow.json"))
+    integrated = _obs_integrated(st)
+    state_out = _obs_life_state(st, integrated)
+    attempts = _obs_attempts(life_root, st)
     return {
         "state": state_out,
         "loop": loop_state,
-        "attempts": attempts[:20],
+        "attempts": attempts,
     }
 
 
@@ -758,13 +784,8 @@ def _obs_v1(home_root: Path) -> dict:
     }
 
 
-def _obs_tokens_today(home_root: Path) -> dict:
-    """今日 token 用量：profile 会话库，只读（sqlite mode=ro）。"""
-    import sqlite3
-
-    total = {"input": 0, "output": 0, "calls": 0}
-    start = datetime.now().replace(hour=0, minute=0, second=0,
-                                   microsecond=0).timestamp()
+def _obs_session_dbs(home_root: Path) -> list[Path]:
+    """收集主库与各 profile 下的 state.db（profile 目录读不到时只留主库）。"""
     dbs = [home_root / ".hermes" / "state.db"]
     pdir = home_root / ".hermes" / "profiles"
     if not pdir.is_symlink() and pdir.is_dir():
@@ -775,40 +796,59 @@ def _obs_tokens_today(home_root: Path) -> dict:
                 dbs.append(d / "state.db")
         except OSError:  # noqa: swallow（没有 profiles 目录 = 还没跑过会话）
             pass
-    for db in dbs:
-        if db.is_symlink() or not db.is_file():
-            continue
+    return dbs
+
+
+def _obs_db_today_tokens(db: Path, start: float) -> dict:
+    """只读统计单个 state.db 里今日会话的 token/calls；坏库返回全 0。"""
+    import sqlite3
+
+    total = {"input": 0, "output": 0, "calls": 0}
+    if db.is_symlink() or not db.is_file():
+        return total
+    try:
+        uri = db.as_uri() + "?mode=ro"
+    except ValueError:
+        uri = f"file:{db}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1)
+    except Exception:  # noqa: BLE001  # noqa: swallow（库被锁或损坏，跳过这个 profile）
+        return total
+    rows = []
+    try:
         try:
-            uri = db.as_uri() + "?mode=ro"
-        except ValueError:
-            uri = f"file:{db}?mode=ro"
-        try:
-            conn = sqlite3.connect(uri, uri=True, timeout=1)
-        except Exception:  # noqa: BLE001  # noqa: swallow（库被锁或损坏，跳过这个 profile）
-            continue
+            rows = conn.execute(
+                "select started_at, input_tokens, output_tokens, "
+                "api_call_count from sessions").fetchmany(5000)
+        except Exception:  # noqa: BLE001  # 旧库可能没有 api_call_count
+            rows = conn.execute(
+                "select started_at, input_tokens, output_tokens "
+                "from sessions").fetchmany(5000)
+    except Exception:  # noqa: BLE001
         rows = []
+    finally:
         try:
-            try:
-                rows = conn.execute(
-                    "select started_at, input_tokens, output_tokens, "
-                    "api_call_count from sessions").fetchmany(5000)
-            except Exception:  # noqa: BLE001  # 旧库可能没有 api_call_count
-                rows = conn.execute(
-                    "select started_at, input_tokens, output_tokens "
-                    "from sessions").fetchmany(5000)
-        except Exception:  # noqa: BLE001
-            rows = []
-        finally:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001  # noqa: swallow（连接关不掉留给 GC/进程退出收尸，不影响已经取到的 rows）
-                pass
-        for row in rows:
-            if _obs_ts(row[0]) < start:
-                continue
-            total["input"] += max(0, _obs_int(row[1]))
-            total["output"] += max(0, _obs_int(row[2]))
-            total["calls"] += max(0, _obs_int(row[3] if len(row) > 3 else 0))
+            conn.close()
+        except Exception:  # noqa: BLE001  # noqa: swallow（连接关不掉留给 GC/进程退出收尸，不影响已经取到的 rows）
+            pass
+    for row in rows:
+        if _obs_ts(row[0]) < start:
+            continue
+        total["input"] += max(0, _obs_int(row[1]))
+        total["output"] += max(0, _obs_int(row[2]))
+        total["calls"] += max(0, _obs_int(row[3] if len(row) > 3 else 0))
+    return total
+
+
+def _obs_tokens_today(home_root: Path) -> dict:
+    """今日 token 用量：profile 会话库，只读（sqlite mode=ro）。"""
+    start = datetime.now().replace(hour=0, minute=0, second=0,
+                                   microsecond=0).timestamp()
+    total = {"input": 0, "output": 0, "calls": 0}
+    for db in _obs_session_dbs(home_root):
+        part = _obs_db_today_tokens(db, start)
+        for key in total:
+            total[key] += part[key]
     return total
 
 

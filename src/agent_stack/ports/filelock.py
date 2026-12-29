@@ -71,9 +71,11 @@ except ImportError:  # Windows
         ]
 
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # LockFileEx(HANDLE, DWORD flags, DWORD reserved,
+    #            DWORD bytes_low, DWORD bytes_high, LPOVERLAPPED)
     _k32.LockFileEx.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-        wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
+        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
     _k32.LockFileEx.restype = wintypes.BOOL
     _k32.UnlockFileEx.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,

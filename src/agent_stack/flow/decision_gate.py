@@ -77,8 +77,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from agent_stack.flow.human_actions import (
-    AUDIT_FILE, NEEDS_HUMAN_FILE, append_audit_row)
+from agent_stack.flow.human_ledger import (
+    AUDIT_FILE, NEEDS_HUMAN_FILE, append_audit_row, close_mirrored_row)
 from agent_stack.gateways.external import ledger_rotation as ROT
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import state as PSTATE
@@ -1255,10 +1255,10 @@ def resolve_gate(gate_id: str, option: str, *, by: str = "human",
             if refreshed:
                 out["gate"] = refreshed
         if state["result"] == "ok" and row.get("mirrored_sig"):
-            from agent_stack.flow import human_actions as HA
-            HA.resolve(row["mirrored_sig"],
-                       note=f"decision gate 裁决：{option}",
-                       who=by, life=life, now=now)
+            close_mirrored_row(
+                life, row["mirrored_sig"],
+                note=f"decision gate 裁决：{option}",
+                who=by, now=now)
     return _finish(life, out, who=by, action="gate_resolve",
                    target=gate_id, now=now)
 

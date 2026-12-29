@@ -407,18 +407,6 @@ def load() -> dict:
     return out
 
 
-def load_safe() -> dict:
-    """load() 坏配置兜底：任何异常都回 SAFE_FALLBACK 的独立副本。
-
-    编排/升级闸的心脏不能在读配置时整体抛异常；需要严格 fail-closed 的
-    调用方（`load()` 本尊）仍会拿到 UnitGateError，这里只服务兜底路径。
-    """
-    try:
-        return dict(load() or {})
-    except Exception:  # noqa: BLE001  # noqa: swallow（坏配置回出厂值，拷贝避免共享脏数据）
-        return copy.deepcopy(SAFE_FALLBACK)
-
-
 def _merge(base: dict, over: dict) -> dict:
     out = dict(base)
     for k, v in over.items():

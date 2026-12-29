@@ -38,7 +38,7 @@
   - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
   - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
   - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
-  - 当前跟踪文件总数：**941**（2026-12-29 合并 v6.86 主线与第23/24轮复杂度拆分后实测 `git ls-files`，含本轮新增 `runtime/ast_executor_support.py`、`apps/swarm/doctor_support.py`；docscheck 计数闸核对；`privacy-scan.py` Git 跟踪口径 0 命中；2026-12-28 历史口径为 892）。
+  - 当前跟踪文件总数：**943**（2026-12-29 合并 v6.86 主线与第23/24轮复杂度拆分后实测 `git ls-files`，含本轮新增 `runtime/ast_executor_support.py`、`apps/swarm/doctor_support.py`、`flow/verify_command.py`、`limits_schema.py`；docscheck 计数闸核对；`privacy-scan.py` Git 跟踪口径 0 命中；2026-12-28 历史口径为 892）。
   - 2026-12-28 整理：移除内部 `analysis/` 工作分析、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、内部清理计划文档；重写运行手册并同步全部文档与测试口径（`tests/unit` 275 个、`run-local` 325 通过 / 0 失败 / 31 跳过）。
 
 ## 排除

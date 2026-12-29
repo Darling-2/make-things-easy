@@ -214,7 +214,17 @@ def _run_one(f: Path, env: dict) -> tuple[str, object, float]:
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
-        return "fail", ("timeout", f"单文件超时：{exc.timeout}s"), time.monotonic() - t0
+        _partial = ""
+        for _chunk in (exc.stdout, exc.stderr):
+            if _chunk:
+                _text = (_chunk.decode("utf-8", "replace")
+                         if isinstance(_chunk, bytes) else str(_chunk))
+                _partial += _text
+        _tail = _partial.strip()[-1500:]
+        detail = f"单文件超时：{exc.timeout}s"
+        if _tail:
+            detail += "\n--- partial output ---\n" + _tail
+        return "fail", ("timeout", detail), time.monotonic() - t0
     except OSError as exc:
         return "fail", (127, f"启动测试子进程失败：{exc}"), time.monotonic() - t0
     dt = time.monotonic() - t0

@@ -412,6 +412,8 @@ class WindowsAppContainerRealTests(unittest.TestCase):
             raise AssertionError(
                 f"沙箱命令超时（{timeout}s）\nstdout={out[-2000:]}\nstderr={err[-4000:]}"
             ) from None
+        if os.environ.get("AGENT_STACK_LAUNCH_DEBUG"):
+            print(err, file=sys.stderr)
         return subprocess.CompletedProcess(argv, proc.returncode, out, err), note
 
     def test_allowed_wd_read_write_and_exit_code_propagated(self):

@@ -118,36 +118,20 @@ def _row_label(row: dict) -> str:
             f"/k{row.get('k', '-')}")
 
 
-def equal_budget_audit(rows: list[dict]) -> dict:
-    """同预算 + 模式纯度 + 隐藏验收齐全性的确定性审计（纯函数）。
+def _empty_audit() -> dict:
+    """无任何 run 行时的空审计结果。"""
+    return {"mode": "empty", "consistent": True, "equal_budget": False,
+            "hidden_complete": False, "capability_claim": False,
+            "conclusion_allowed": False, "problems": [],
+            "withheld_reasons": ["no_rows: 无任何 run 行"],
+            "budgets_by_arm": {}, "n": 0, "n_live": 0, "n_fake": 0,
+            "n_unknown_mode": 0, "n_hidden_present": 0,
+            "n_tasks": 0, "models": []}
 
-    返回字段：
-      mode            fake / live / unknown / mixed / empty
-      consistent      无硬违规（fake/未知混入 live、已知预算同题跨臂
-                      或同题同臂内不一致）——False 时报告必须拒绝
-      equal_budget    全部行预算已知正数且同题各臂一致
-      hidden_complete 全部行 hidden_acceptance_passed 为 bool
-      capability_claim 仅 live + equal_budget + hidden_complete +
-                      用量全已知 + 模型一致 + 题数≥MIN_TASKS_FOR_CLAIM
-                      时 True（整合裁决：两线口径合一取严，单一事实源）
-      problems        硬违规逐条点名（consistent=False 的原因）
-      withheld_reasons 结论 withheld 的原因（证据不齐/纯 fake 等）
-      budgets_by_arm  {arm: [已知预算…]}（排序去重）
-    预算按题比较：逐题预算可以不同（难题给多），但同题各臂必须相同，
-    否则臂间差异无法归因于编排层。
-    """
-    rows = list(rows or [])
-    modes = [row_mode(r) for r in rows]
+
+def _bench_mode(rows: list[dict], modes: list[str]) -> tuple[str, list[str]]:
+    """模式纯度判定：live / fake / unknown 不得混杂。"""
     problems: list[str] = []
-    withheld: list[str] = []
-    if not rows:
-        return {"mode": "empty", "consistent": True, "equal_budget": False,
-                "hidden_complete": False, "capability_claim": False,
-                "conclusion_allowed": False, "problems": [],
-                "withheld_reasons": ["no_rows: 无任何 run 行"],
-                "budgets_by_arm": {}, "n": 0, "n_live": 0, "n_fake": 0,
-                "n_unknown_mode": 0, "n_hidden_present": 0,
-                "n_tasks": 0, "models": []}
     n_live = modes.count("live")
     n_fake = modes.count("fake")
     n_unknown = modes.count("unknown")
@@ -157,18 +141,23 @@ def equal_budget_audit(rows: list[dict]) -> dict:
             "fake_or_unknown_mixed_into_live: live 报告混入非 live 行 "
             + ", ".join(bad[:8])
             + (f" 等 {len(bad)} 行" if len(bad) > 8 else ""))
-        mode = "mixed"
-    elif n_live:
-        mode = "live"
-    elif n_fake and not n_unknown:
-        mode = "fake"
-    elif n_unknown and not n_fake:
-        mode = "unknown"
-    else:
-        mode = "mixed"
-        problems.append(
-            "fake_and_unknown_mixed: fake 行与未知模式行混杂，口径不可比")
-    # 预算：同题同臂内必须单一、同题跨臂必须一致、全部已知才算同预算。
+        return "mixed", problems
+    if n_live:
+        return "live", problems
+    if n_fake and not n_unknown:
+        return "fake", problems
+    if n_unknown and not n_fake:
+        return "unknown", problems
+    problems.append(
+        "fake_and_unknown_mixed: fake 行与未知模式行混杂，口径不可比")
+    return "mixed", problems
+
+
+def _audit_budgets(rows: list[dict]
+                   ) -> tuple[dict[tuple[str, str], set[int]],
+                              dict[str, set[int]], int, list[str]]:
+    """预算：同题同臂内必须单一、同题跨臂必须一致、全部已知才算同预算。"""
+    problems: list[str] = []
     by_task_arm: dict[tuple[str, str], set[int]] = {}
     budgets_by_arm: dict[str, set[int]] = {}
     n_budget_known = 0
@@ -195,7 +184,13 @@ def equal_budget_audit(rows: list[dict]) -> dict:
             problems.append(
                 f"budget_mismatch: task={task} 各臂 budget_tokens 不一致 "
                 + ", ".join(f"{a}={v}" for a, v in per_arm.items()))
-    equal_budget = (n_budget_known == len(rows) and not problems)
+    return by_task_arm, budgets_by_arm, n_budget_known, problems
+
+
+def _evidence_withheld(rows: list[dict], mode: str, n_budget_known: int
+                       ) -> tuple[list[str], int, bool, int]:
+    """证据维度（预算/隐藏验收/模式/用量）的 withheld 原因与计数。"""
+    withheld: list[str] = []
     if n_budget_known < len(rows):
         missing = [_row_label(r) for r in rows
                    if row_budget_tokens(r) is None]
@@ -229,11 +224,14 @@ def equal_budget_audit(rows: list[dict]) -> dict:
         withheld.append(
             f"token_usage_unknown: {n_usage_unknown} 行 token usage 未知，"
             "实测成本不可比")
-    # 统计资格（capability 线）：题数不足只能叫 smoke/pilot；臂间
-    # 模型不一致则差异无法归因于编排。未知模型（缺失/unknown）不
-    # 冒充一致——与用量未知同理，量不到 ≠ 已证明。
-    n_tasks = len({t for t in (_row_task(r) for r in rows) if t})
-    models = sorted({str(r.get("model") or "unknown") for r in rows})
+    return withheld, n_hidden, hidden_complete, n_usage_unknown
+
+
+def _claim_withheld(mode: str, n_tasks: int, models: list[str],
+                    withheld: list[str]) -> None:
+    """统计资格（capability 线）不满足时的 withheld 原因。"""
+    # 题数不足只能叫 smoke/pilot；臂间模型不一致则差异无法归因于编排。
+    # 未知模型（缺失/unknown）不冒充一致——与用量未知同理，量不到 ≠ 已证明。
     if mode == "live" and n_tasks < MIN_TASKS_FOR_CLAIM:
         withheld.append(
             f"too_few_tasks: 题数 {n_tasks} < {MIN_TASKS_FOR_CLAIM}，"
@@ -242,6 +240,42 @@ def equal_budget_audit(rows: list[dict]) -> dict:
         withheld.append(
             f"model_inconsistent: 臂间模型不一致或未知 {models}，"
             "差异无法归因于编排层")
+
+
+def equal_budget_audit(rows: list[dict]) -> dict:
+    """同预算 + 模式纯度 + 隐藏验收齐全性的确定性审计（纯函数）。
+
+    返回字段：
+      mode            fake / live / unknown / mixed / empty
+      consistent      无硬违规（fake/未知混入 live、已知预算同题跨臂
+                      或同题同臂内不一致）——False 时报告必须拒绝
+      equal_budget    全部行预算已知正数且同题各臂一致
+      hidden_complete 全部行 hidden_acceptance_passed 为 bool
+      capability_claim 仅 live + equal_budget + hidden_complete +
+                      用量全已知 + 模型一致 + 题数≥MIN_TASKS_FOR_CLAIM
+                      时 True（整合裁决：两线口径合一取严，单一事实源）
+      problems        硬违规逐条点名（consistent=False 的原因）
+      withheld_reasons 结论 withheld 的原因（证据不齐/纯 fake 等）
+      budgets_by_arm  {arm: [已知预算…]}（排序去重）
+    预算按题比较：逐题预算可以不同（难题给多），但同题各臂必须相同，
+    否则臂间差异无法归因于编排层。
+    """
+    rows = list(rows or [])
+    if not rows:
+        return _empty_audit()
+    modes = [row_mode(r) for r in rows]
+    n_live = modes.count("live")
+    n_fake = modes.count("fake")
+    n_unknown = modes.count("unknown")
+    mode, problems = _bench_mode(rows, modes)
+    _, budgets_by_arm, n_budget_known, budget_problems = _audit_budgets(rows)
+    problems += budget_problems
+    equal_budget = (n_budget_known == len(rows) and not problems)
+    withheld, n_hidden, hidden_complete, n_usage_unknown = _evidence_withheld(
+        rows, mode, n_budget_known)
+    n_tasks = len({t for t in (_row_task(r) for r in rows) if t})
+    models = sorted({str(r.get("model") or "unknown") for r in rows})
+    _claim_withheld(mode, n_tasks, models, withheld)
     consistent = not problems
     capability = bool(consistent and mode == "live" and equal_budget
                       and hidden_complete and not n_usage_unknown
@@ -259,7 +293,6 @@ def equal_budget_audit(rows: list[dict]) -> dict:
             "n": len(rows), "n_live": n_live, "n_fake": n_fake,
             "n_unknown_mode": n_unknown, "n_hidden_present": n_hidden,
             "n_tasks": n_tasks, "models": models}
-
 
 def require_reportable(rows: list[dict]) -> dict:
     """报告生成前的强制闸：硬违规抛 ReportRefusedError，否则返回审计。"""

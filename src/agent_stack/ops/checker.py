@@ -389,6 +389,115 @@ def describe_evidence(cmds: list[str] | None) -> str:
 
 
 # ── 4. 裁决归类 ──────────────────────────────────────────────
+def _normalize_defect_item(item) -> dict | None:
+    """单条缺陷规整：dict 补全字段与枚举；纯字符串按 blocker 兼容。"""
+    if isinstance(item, dict):
+        d = dict(item)
+        severity = str(d.get("severity") or "").strip().lower()
+        category = str(d.get("category") or "").strip().lower()
+        d["severity"] = severity if severity in _SEVERITIES else "blocker"
+        d["category"] = category if category in _CATEGORIES else "correctness"
+        for key in ("where", "what", "fix"):
+            d[key] = str(d.get(key) or "").strip()
+        d["repro"] = d.get("repro") if isinstance(d.get("repro"), dict) else {}
+        return d
+    if not str(item or "").strip():
+        return None
+    return {"where": "", "what": str(item).strip(), "fix": "",
+            "severity": "blocker", "category": "correctness", "repro": {}}
+
+
+def _normalize_defects(out: dict) -> None:
+    """defects/issues 归一化；minor 缺陷额外生成 suggestion 并镜像双写。"""
+    # 序列化 Verdict 的 issues 是结构化真源，defects 可能只是兼容日志字符串。
+    source = out.get("issues") or out["defects"]
+    defects = []
+    for item in source:
+        d = _normalize_defect_item(item)
+        if d is None:
+            continue
+        defects.append(d)
+        if d["severity"] == "minor":
+            suggestion = "：".join(x for x in (d["where"], d["what"], d["fix"]) if x)
+            if suggestion and suggestion not in out["suggestions"]:
+                out["suggestions"].append(suggestion)
+    out["defects"] = defects
+    # issues 与 defects 是同一份结构化缺陷表的两个名字。LLM 按闸门 schema
+    # 往往只回 defects；下游（quad_runner._review_targets / _schedule_task_rework
+    # / quad_rework.target_from_verdict）读 issues。原来只在输入带 issues 时
+    # 才镜像 → defects-only 裁决到了下游变成"没有缺陷"，定向返工退化成
+    # 整段重跑、缺陷账本为空。无条件双写，两个名字永远一致。
+    out["issues"] = defects
+
+
+def _downgrade_inconsistent_pass(out: dict, verdict: str) -> None:
+    """自称 pass 但带 blocker/major 或 complete=false → 降为 revise。"""
+    # 两套 pass 词汇共用门槛；minor 只是建议。明确 reject 永不自动翻成 pass。
+    if verdict not in ("pass", "accept"):
+        return
+    bad = [d for d in out["defects"] if d["severity"] in ("blocker", "major")]
+    why = (f"{verdict} 但自称不完整（complete=false）"
+           if out.get("complete") is False else
+           f"{verdict} 但列了 {len(bad)} 条 blocker/major" if bad else "")
+    if why:
+        out["verdict"] = "revise"
+        out["downgraded"] = why
+        note = f"自相矛盾：{why}，按 revise 处理"
+        if note not in out["reasons"]:
+            out["reasons"] = [note] + list(out["reasons"])
+
+
+def _normalize_identity(out: dict, auditor: str, producer_model: str) -> None:
+    """审计者/生产者身份与跨家族标记（没有生产者名字时 cross_family=False）。"""
+    if auditor:
+        out["auditor_model"] = auditor
+    out.setdefault("auditor_model", "")
+    out["auditor_family"] = model_family(out["auditor_model"]) if out["auditor_model"] else ""
+    # `producer_model` 也要写出来：`agents.checker.to_verdict` 读的就是这一格，
+    # 原来这里只写 `producer_family`，于是 `Verdict.producer_model` 永远是空串——
+    # 一个看着有、实际拿不到字段的契约。事后查"这次审查到底排除了谁"就查不了。
+    # 参数没给时保留裁决自带的 producer_model：重归一化一遍不能把
+    # 生产者身份抹掉（evidence/gate/now 都是这个口径，这里曾不一致）。
+    producer_model = producer_model or str(out.get("producer_model") or "")
+    out["producer_model"] = producer_model
+    out["producer_family"] = model_family(producer_model) if producer_model else ""
+    # 没有生产者名字时 `cross_family` 必须是 False（"没验证"），不能缺席——
+    # 缺席会被下游按"默认通过"读，那正是"跨家族"变成一句空话的路。
+    out["cross_family"] = bool(out["auditor_family"]
+                               and out["producer_family"]
+                               and out["auditor_family"] != out["producer_family"])
+
+
+def _normalize_meta(out: dict, evidence: str, evidence_level: str,
+                    gate: str, now: str) -> None:
+    """调用方显式传入的元信息优先写入（空串不覆盖）。"""
+    if evidence:
+        out["evidence"] = evidence
+    if evidence_level:
+        out["evidence_strength"] = evidence_level
+    if gate:
+        out["gate"] = gate
+    if now:
+        out["audited_at"] = now
+
+
+def _normalize_scores(out: dict) -> None:
+    """route_to 合法值、confidence/evidence_coverage 夹到 [0,1]、uncertainties 截断。"""
+    route = str(out.get("route_to") or "").strip().lower()
+    out["route_to"] = route if route in _ROUTES else ""
+    for key in ("confidence", "evidence_coverage"):
+        try:
+            value = float(out.get(key))
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and value != value:  # NaN 不是置信度
+            value = None
+        out[key] = max(0.0, min(1.0, value)) if value is not None else None
+    uncertainties = out.get("uncertainties")
+    out["uncertainties"] = ([str(x)[:300] for x in uncertainties[:12]]
+                            if isinstance(uncertainties, list) else [])
+
+
 def normalize(v: dict, *, producer_model: str = "", auditor: str = "",
               evidence: str = "", evidence_level: str = "",
               gate: str = "", now: str = "") -> dict:
@@ -420,88 +529,11 @@ def normalize(v: dict, *, producer_model: str = "", auditor: str = "",
         else:
             out[key] = list(out[key])
 
-    # 序列化 Verdict 的 issues 是结构化真源，defects 可能只是兼容日志字符串。
-    source = out.get("issues") or out["defects"]
-    defects = []
-    for item in source:
-        if isinstance(item, dict):
-            d = dict(item)
-            severity = str(d.get("severity") or "").strip().lower()
-            category = str(d.get("category") or "").strip().lower()
-            d["severity"] = severity if severity in _SEVERITIES else "blocker"
-            d["category"] = category if category in _CATEGORIES else "correctness"
-            for key in ("where", "what", "fix"):
-                d[key] = str(d.get(key) or "").strip()
-            d["repro"] = d.get("repro") if isinstance(d.get("repro"), dict) else {}
-        else:
-            if not str(item or "").strip():
-                continue
-            d = {"where": "", "what": str(item).strip(), "fix": "",
-                 "severity": "blocker", "category": "correctness", "repro": {}}
-        defects.append(d)
-        if d["severity"] == "minor":
-            suggestion = "：".join(x for x in (d["where"], d["what"], d["fix"]) if x)
-            if suggestion and suggestion not in out["suggestions"]:
-                out["suggestions"].append(suggestion)
-    out["defects"] = defects
-    # issues 与 defects 是同一份结构化缺陷表的两个名字。LLM 按闸门 schema
-    # 往往只回 defects；下游（quad_runner._review_targets / _schedule_task_rework
-    # / quad_rework.target_from_verdict）读 issues。原来只在输入带 issues 时
-    # 才镜像 → defects-only 裁决到了下游变成"没有缺陷"，定向返工退化成
-    # 整段重跑、缺陷账本为空。无条件双写，两个名字永远一致。
-    out["issues"] = defects
-
-    # 两套 pass 词汇共用门槛；minor 只是建议。明确 reject 永不自动翻成 pass。
-    if verdict in ("pass", "accept"):
-        bad = [d for d in defects if d["severity"] in ("blocker", "major")]
-        why = (f"{verdict} 但自称不完整（complete=false）"
-               if out.get("complete") is False else
-               f"{verdict} 但列了 {len(bad)} 条 blocker/major" if bad else "")
-        if why:
-            out["verdict"] = "revise"
-            out["downgraded"] = why
-            note = f"自相矛盾：{why}，按 revise 处理"
-            if note not in out["reasons"]:
-                out["reasons"] = [note] + list(out["reasons"])
-
-    if auditor:
-        out["auditor_model"] = auditor
-    out.setdefault("auditor_model", "")
-    out["auditor_family"] = model_family(out["auditor_model"]) if out["auditor_model"] else ""
-    # `producer_model` 也要写出来：`agents.checker.to_verdict` 读的就是这一格，
-    # 原来这里只写 `producer_family`，于是 `Verdict.producer_model` 永远是空串——
-    # 一个看着有、实际拿不到字段的契约。事后查"这次审查到底排除了谁"就查不了。
-    # 参数没给时保留裁决自带的 producer_model：重归一化一遍不能把
-    # 生产者身份抹掉（evidence/gate/now 都是这个口径，这里曾不一致）。
-    producer_model = producer_model or str(out.get("producer_model") or "")
-    out["producer_model"] = producer_model
-    out["producer_family"] = model_family(producer_model) if producer_model else ""
-    # 没有生产者名字时 `cross_family` 必须是 False（"没验证"），不能缺席——
-    # 缺席会被下游按"默认通过"读，那正是"跨家族"变成一句空话的路。
-    out["cross_family"] = bool(out["auditor_family"]
-                               and out["producer_family"]
-                               and out["auditor_family"] != out["producer_family"])
-    if evidence:
-        out["evidence"] = evidence
-    if evidence_level:
-        out["evidence_strength"] = evidence_level
-    if gate:
-        out["gate"] = gate
-    if now:
-        out["audited_at"] = now
-    route = str(out.get("route_to") or "").strip().lower()
-    out["route_to"] = route if route in _ROUTES else ""
-    for key in ("confidence", "evidence_coverage"):
-        try:
-            value = float(out.get(key))
-        except (TypeError, ValueError):
-            value = None
-        if value is not None and value != value:  # NaN 不是置信度
-            value = None
-        out[key] = max(0.0, min(1.0, value)) if value is not None else None
-    uncertainties = out.get("uncertainties")
-    out["uncertainties"] = ([str(x)[:300] for x in uncertainties[:12]]
-                            if isinstance(uncertainties, list) else [])
+    _normalize_defects(out)
+    _downgrade_inconsistent_pass(out, verdict)
+    _normalize_identity(out, auditor, producer_model)
+    _normalize_meta(out, evidence, evidence_level, gate, now)
+    _normalize_scores(out)
     return out
 
 

@@ -184,6 +184,130 @@ def paid_block_reason(model: str, provider: str) -> str | None:
         return f"PAID_BLOCKED {provider}/{model} 无法确认付费安全：{type(exc).__name__}"
 
 
+def _post_variants(model: str, messages: list[dict], max_tokens: int,
+                   temperature: float, stream_on: bool) -> list[dict]:
+    """请求体变体：SSE+usage → SSE → 非流式（网关不支持时逐级降级重试）。"""
+    variants: list[dict] = []
+    base = {"model": model, "messages": messages,
+            "temperature": temperature, "max_tokens": max_tokens}
+    if stream_on:
+        variants.append({**base, "stream": True,
+                         "stream_options": {"include_usage": True}})
+        variants.append({**base, "stream": True})
+    variants.append(base)
+    return variants
+
+
+def _read_post_response(r, timeout: int, meta: dict | None
+                        ) -> tuple[dict | None, str]:
+    """读一次响应：SSE 流或普通 JSON。返回 (响应体, 流式错误文本)。"""
+    hdrs = getattr(r, "headers", None) or {}
+    ctype = str(hdrs.get("Content-Type") or "").lower()
+    if "text/event-stream" in ctype:
+        from agent_stack.ports import sse as _SSE
+        try:
+            stall = float(os.environ.get(
+                "AGENT_STACK_API_STREAM_STALL_S", "120") or 0)
+        except ValueError:
+            stall = 120.0
+        d, serr, smeta = _SSE.read_sse(
+            r, stall_s=stall, deadline=time.monotonic() + timeout)
+        if meta is not None:
+            meta.update(smeta)
+        if serr or d is None:
+            return None, serr or "EMPTY: 流式无输出"
+        return d, ""
+    return json.loads(r.read().decode()), ""
+
+
+def _http_error_message(e, vi: int, variants: list[dict]) -> str | None:
+    """HTTP 错误的处置：流式选项不兼容返回 None 让调用方降级重试，否则给错误文本。"""
+    detail = ""
+    try:
+        detail = e.read().decode()[:300]
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就只报码）
+        detail = ""
+    low = detail.lower()
+    if (e.code == 400 and vi < len(variants) - 1
+            and ("stream" in low or "stream_options" in low)):
+        return None
+    ra = _retry_after_s((e.headers or {}).get("Retry-After")
+                        if e.headers else None)
+    cool = f" cool={ra}" if ra else ""
+    return f"{ERR} HTTP {e.code}{cool}: {detail}"
+
+
+def _record_served_model(d, model: str, meta: dict | None) -> None:
+    """把响应体里的 served_model / requested_model 写进调用方 meta。"""
+    if meta is not None and isinstance(d, dict):
+        meta["served_model"] = str(d.get("model") or "")
+        meta["requested_model"] = str(model)
+        if meta["served_model"] and meta["served_model"] != str(model):
+            meta["model_mismatch"] = True
+            print(f"model mismatch: requested {model!r}, "
+                  f"served {meta['served_model']!r}", file=sys.stderr)
+
+
+def _parse_usage(d) -> tuple[int | None, int | None]:
+    """解析 usage：只接受非负整数；缺 usage 记一句并保持未知（None）。"""
+    u = d.get("usage") or {}
+    in_tok = out_tok = None
+    try:
+        values = [u[k] for k in ("prompt_tokens", "completion_tokens")]
+        if all(v is not None and not isinstance(v, bool) and int(v) >= 0
+               and float(v) == int(v) for v in values):
+            in_tok, out_tok = map(int, values)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        print("model response usage unavailable; token quota remains unknown", file=sys.stderr)
+    return in_tok, out_tok
+
+
+def _choice_text(choice: dict) -> str:
+    """从 choice.message.content 提正文（多模态分片只拼 text，去 think 标签）。"""
+    message = choice.get("message") if isinstance(
+        choice.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, list):
+        # 多模态分片形状：只拼 text 分片，其余分片不是正文。
+        content = "".join(
+            str(part.get("text") or "") for part in content
+            if isinstance(part, dict)
+            and part.get("type") in (None, "text"))
+    return _strip_think(content if isinstance(content, str) else "")
+
+
+def _finish_post_response(d, model: str, max_tokens: int, allow_empty: bool,
+                          meta: dict | None) -> tuple[str, int | None, int | None]:
+    """把响应体收尾成 (正文, prompt_tokens, completion_tokens)。"""
+    _record_served_model(d, model, meta)
+    in_tok, out_tok = _parse_usage(d)
+    choices = d.get("choices") if isinstance(d, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices \
+        and isinstance(choices[0], dict) else {}
+    text = _choice_text(choice)
+    finish = str(choice.get("finish_reason") or "").strip().lower()
+    if finish == "length" and not allow_empty:
+        return (f"{TRUNCATED_MARK} 输出被 max_tokens={max_tokens} "
+                f"截断（finish_reason=length，正文 {len(text)} 字）",
+                in_tok, out_tok)
+    if _looks_like_garbage(text):
+        return f"{ERR} BAD_BODY 上游返回了 HTML/垃圾内容：{text[:80]}", in_tok, out_tok
+    # 空回复**不是成功**。推理模型会把 token 全花在思考上，正文为空；
+    # `{"choices":[]}` / `content: null` 也走这条。原来直接 return ""，
+    # 调用方判 `startswith(ERR)` 判不出来，于是当成功往下传：
+    # 上层看到"没有产出"，策略还顺手 `ok()` 把失败计数清了。
+    # 实测依据：models.json 的 `_nvidia_note` 记着 NIM 57 个 chat 模型里
+    # 13 个"空返回"；tests/test-chat.py 记着 2026-10-31 02:03/02:05 空转两轮。
+    #
+    # `allow_empty` 只给 `health()` 用：max_tokens=4 的 ping 对推理模型
+    # 天然是空的，那不是"不能用"——把可用模型误杀的代价是任务白跑一轮。
+    if not text.strip() and not allow_empty:
+        return (f"{EMPTY_MARK} 上游返回空内容"
+                f"（finish_reason={finish or '无'}，"
+                f"max_tokens={max_tokens}）", in_tok, out_tok)
+    return text, in_tok, out_tok
+
+
 class _Client:
     """单个供应商的 HTTP 客户端。"""
 
@@ -286,18 +410,13 @@ class _Client:
         不被误判；网关不支持 stream / stream_options 时自动降级重试。
         """
         stream_on = os.environ.get("AGENT_STACK_MODEL_STREAM", "1") != "0"
-        variants: list[dict] = []
-        base = {"model": model, "messages": messages,
-                "temperature": temperature, "max_tokens": max_tokens}
-        if stream_on:
-            variants.append({**base, "stream": True,
-                             "stream_options": {"include_usage": True}})
-            variants.append({**base, "stream": True})
-        variants.append(base)
+        variants = _post_variants(model, messages, max_tokens, temperature,
+                                  stream_on)
         headers = {"Content-Type": "application/json",
                    "Authorization": f"Bearer {self.key}"}
         if session_id:
             headers["X-Magpie-Session"] = str(session_id)
+        d = None
         try:
             for vi, payload in enumerate(variants):
                 req = urllib.request.Request(
@@ -306,88 +425,16 @@ class _Client:
                     headers=headers, method="POST")
                 try:
                     with urllib.request.urlopen(req, timeout=timeout) as r:
-                        hdrs = getattr(r, "headers", None) or {}
-                        ctype = str(hdrs.get("Content-Type") or "").lower()
-                        if "text/event-stream" in ctype:
-                            from agent_stack.ports import sse as _SSE
-                            try:
-                                stall = float(os.environ.get(
-                                    "AGENT_STACK_API_STREAM_STALL_S", "120") or 0)
-                            except ValueError:
-                                stall = 120.0
-                            d, serr, smeta = _SSE.read_sse(
-                                r, stall_s=stall, deadline=time.monotonic() + timeout)
-                            if meta is not None:
-                                meta.update(smeta)
-                            if serr or d is None:
-                                return f"{ERR} {serr or 'EMPTY: 流式无输出'}", None, None
-                        else:
-                            d = json.loads(r.read().decode())
+                        d, stream_err = _read_post_response(r, timeout, meta)
+                        if stream_err:
+                            return f"{ERR} {stream_err}", None, None
                     break
                 except urllib.error.HTTPError as e:
-                    detail = ""
-                    try:
-                        detail = e.read().decode()[:300]
-                    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就只报码）
-                        detail = ""
-                    low = detail.lower()
-                    if (e.code == 400 and vi < len(variants) - 1
-                            and ("stream" in low or "stream_options" in low)):
+                    msg = _http_error_message(e, vi, variants)
+                    if msg is None:
                         continue
-                    ra = _retry_after_s((e.headers or {}).get("Retry-After")
-                                        if e.headers else None)
-                    cool = f" cool={ra}" if ra else ""
-                    return f"{ERR} HTTP {e.code}{cool}: {detail}", None, None
-            if meta is not None and isinstance(d, dict):
-                meta["served_model"] = str(d.get("model") or "")
-                meta["requested_model"] = str(model)
-                if meta["served_model"] and meta["served_model"] != str(model):
-                    meta["model_mismatch"] = True
-                    print(f"model mismatch: requested {model!r}, "
-                          f"served {meta['served_model']!r}", file=sys.stderr)
-            u = d.get("usage") or {}
-            in_tok = out_tok = None
-            try:
-                values = [u[k] for k in ("prompt_tokens", "completion_tokens")]
-                if all(v is not None and not isinstance(v, bool) and int(v) >= 0
-                       and float(v) == int(v) for v in values):
-                    in_tok, out_tok = map(int, values)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                print("model response usage unavailable; token quota remains unknown", file=sys.stderr)
-            choices = d.get("choices") if isinstance(d, dict) else None
-            choice = choices[0] if isinstance(choices, list) and choices \
-                and isinstance(choices[0], dict) else {}
-            message = choice.get("message") if isinstance(
-                choice.get("message"), dict) else {}
-            content = message.get("content")
-            if isinstance(content, list):
-                # 多模态分片形状：只拼 text 分片，其余分片不是正文。
-                content = "".join(
-                    str(part.get("text") or "") for part in content
-                    if isinstance(part, dict)
-                    and part.get("type") in (None, "text"))
-            text = _strip_think(content if isinstance(content, str) else "")
-            finish = str(choice.get("finish_reason") or "").strip().lower()
-            if finish == "length" and not allow_empty:
-                return (f"{TRUNCATED_MARK} 输出被 max_tokens={max_tokens} "
-                        f"截断（finish_reason=length，正文 {len(text)} 字）",
-                        in_tok, out_tok)
-            if _looks_like_garbage(text):
-                return f"{ERR} BAD_BODY 上游返回了 HTML/垃圾内容：{text[:80]}", in_tok, out_tok
-            # 空回复**不是成功**。推理模型会把 token 全花在思考上，正文为空；
-            # `{"choices":[]}` / `content: null` 也走这条。原来直接 return ""，
-            # 调用方判 `startswith(ERR)` 判不出来，于是当成功往下传：
-            # 上层看到"没有产出"，策略还顺手 `ok()` 把失败计数清了。
-            # 实测依据：models.json 的 `_nvidia_note` 记着 NIM 57 个 chat 模型里
-            # 13 个"空返回"；tests/test-chat.py 记着 2026-10-31 02:03/02:05 空转两轮。
-            #
-            # `allow_empty` 只给 `health()` 用：max_tokens=4 的 ping 对推理模型
-            # 天然是空的，那不是"不能用"——把可用模型误杀的代价是任务白跑一轮。
-            if not text.strip() and not allow_empty:
-                return (f"{EMPTY_MARK} 上游返回空内容"
-                        f"（finish_reason={finish or '无'}，"
-                        f"max_tokens={max_tokens}）", in_tok, out_tok)
-            return text, in_tok, out_tok
+                    return msg, None, None
+            return _finish_post_response(d, model, max_tokens, allow_empty, meta)
         except Exception as exc:  # noqa: BLE001
             return f"{ERR} {type(exc).__name__}: {exc}", None, None
 

@@ -349,20 +349,22 @@ def observe() -> dict:
     return facts
 
 
-def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
-    """规则挑问题，不花模型 token。每条都带证据，能被验证。
+# ── 1b. derive_findings 的规则分块（每块只回答一个问题，主函数只做编排） ──
 
-    persist=False 时**不写状态**：`life.py observe` 是只读诊断命令
-    （functest 会跑它），不该因为"看了一眼"就改写静音计时。
-    """
+#: 结构性必然失败、与 agent 系统无关的单元：headless 机器没有 D-Bus 会话总线，
+#: 每次开机都会失败。一份永远为红的报告等于没有报告，所以这里显式忽略。
+_IGNORE_UNITS = {
+    "xdg-desktop-portal.service",
+    "xdg-desktop-portal-gtk.service",
+}
+
+
+def _finding_mem_waste(facts: dict) -> list[dict]:
+    """大内存低使用：容器占内存但近 24h 几乎没被调用。"""
     out: list[dict] = []
     mem = facts.get("mem") or {}
     total = mem.get("MemTotal") or 1
     avail = mem.get("MemAvailable") or 0
-    swap_total = mem.get("SwapTotal") or 0
-    swap_used = swap_total - (mem.get("SwapFree") or 0)
-
-    # 1) 大内存低使用：容器占内存但近 24h 几乎没被调用
     usage = {u["label"]: u for u in facts.get("upstreams") or []}
     for c in facts.get("containers") or []:
         if c["mem_mb"] < 250:
@@ -390,99 +392,117 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
                             f"（成功 {usage.get(key, {}).get('ok', 0)}）；整机可用内存 {avail}MB/{total}MB",
                 "measurable": "停止或降配后，整机可用内存应上升 ≥200MB，且主链路成功率不变",
             })
+    return out
 
-    # 2) 失败单元
-    #
-    # **要排除"结构性必然失败"的单元。** 实测 2026-11-02：这台机器是 headless
-    # 的，`xdg-desktop-portal{,-gtk}` 每次开机都会失败（没有 D-Bus 会话总线），
-    # 和 agent 系统毫无关系。但它每轮都被报成"2 个单元处于 failed 状态"，
-    # 分类成 manual（需要 sudo），白烧一轮——而且永远修不好，因为那是环境属性
-    # 不是故障。一份永远为红的报告等于没有报告。
-    IGNORE_UNITS = {
-        "xdg-desktop-portal.service",
-        "xdg-desktop-portal-gtk.service",
-    }
+
+def _finding_failed_units(facts: dict) -> dict | None:
+    """失败单元：排除结构性必然失败的环境属性单元。"""
     bad = [u for u in (facts.get("failed_user") or []) + (facts.get("failed_system") or [])
-           if u and not u.startswith("●") and u.strip() not in IGNORE_UNITS]
-    if bad:
-        out.append({
-            "id": "failed-units",
-            "needs": "sudo",
-            "severity": "low",
-            "title": f"{len(bad)} 个单元处于 failed 状态",
-            "evidence": ", ".join(bad[:6]),
-            "measurable": "处理后可 `systemctl list-units --state=failed` 为空或只剩已知无害项",
-        })
+           if u and not u.startswith("●") and u.strip() not in _IGNORE_UNITS]
+    if not bad:
+        return None
+    return {
+        "id": "failed-units",
+        "needs": "sudo",
+        "severity": "low",
+        "title": f"{len(bad)} 个单元处于 failed 状态",
+        "evidence": ", ".join(bad[:6]),
+        "measurable": "处理后可 `systemctl list-units --state=failed` 为空或只剩已知无害项",
+    }
 
-    # 3) 服务掉线
-    down = [k for k, v in (facts.get("services") or {}).items() if v != "active"]
-    if down:
-        out.append({
-            "id": "services-down",
-            "severity": "high",
-            "title": f"{len(down)} 个服务不在 active",
-            "evidence": ", ".join(f"{k}={v}" for k, v in facts["services"].items() if v != "active"),
-            "measurable": "全部恢复 active，且 dashboard /api/state 能正常返回",
-        })
 
-    # 4) swap 压力
-    #
-    # **判据从"用了多少 swap"改成"是不是真的在换页"。**
-    # 原来只要 swap 用量 > 25% 就报 medium + needs sudo。这台 4GB 机器跑
-    # 多个 agent 会话，swap 常年 40%——那是内核把冷页停在那儿，不是故障。
-    # 结果每轮都报一条"swap 已用 1228MB"，而修它需要 root，只能标 manual。
-    # 一条永远为真、又永远做不了的报告，等于噪音。
-    #
-    # 真压力的特征是：swap 用得多 **且** 可用内存已经很低（马上要开始换页）。
-    # 只看 swap 用量会把"安静停着的冷页"误判成"内存不够"。
+def _finding_services_down(facts: dict) -> dict | None:
+    """服务掉线。"""
+    services = facts.get("services") or {}
+    down = [k for k, v in services.items() if v != "active"]
+    if not down:
+        return None
+    return {
+        "id": "services-down",
+        "severity": "high",
+        "title": f"{len(down)} 个服务不在 active",
+        "evidence": ", ".join(f"{k}={v}" for k, v in services.items() if v != "active"),
+        "measurable": "全部恢复 active，且 dashboard /api/state 能正常返回",
+    }
+
+
+def _finding_swap_pressure(facts: dict) -> dict | None:
+    """swap 压力：判据从"用了多少 swap"改成"是不是真的在换页"。
+
+    原来只要 swap 用量 > 25% 就报 medium + needs sudo。这台 4GB 机器跑
+    多个 agent 会话，swap 常年 40%——那是内核把冷页停在那儿，不是故障。
+    结果每轮都报一条"swap 已用 1228MB"，而修它需要 root，只能标 manual。
+    一条永远为真、又永远做不了的报告，等于噪音。
+
+    真压力的特征是：swap 用得多 **且** 可用内存已经很低（马上要开始换页）。
+    只看 swap 用量会把"安静停着的冷页"误判成"内存不够"。
+    """
+    mem = facts.get("mem") or {}
+    total = mem.get("MemTotal") or 1
+    avail = mem.get("MemAvailable") or 0
+    swap_total = mem.get("SwapTotal") or 0
+    swap_used = swap_total - (mem.get("SwapFree") or 0)
     _mem_low = avail * 5 < total          # MemAvailable < 20%
-    if swap_total and _mem_low and swap_used / swap_total > 0.5:
-        out.append({
-            "id": "swap-pressure",
-            # swapoff/swapon 需要 root，不在白名单里
-            "needs": "sudo",
-            "severity": "medium",
-            "title": f"swap 已用 {swap_used}MB / {swap_total}MB",
-            "evidence": f"可用内存 {avail}MB；负载 {facts.get('load') or '未知'}",
-            "measurable": "释放常驻进程后 swap 使用下降，或可用内存上升 ≥150MB",
-        })
+    if not (swap_total and _mem_low and swap_used / swap_total > 0.5):
+        return None
+    return {
+        "id": "swap-pressure",
+        # swapoff/swapon 需要 root，不在白名单里
+        "needs": "sudo",
+        "severity": "medium",
+        "title": f"swap 已用 {swap_used}MB / {swap_total}MB",
+        "evidence": f"可用内存 {avail}MB；负载 {facts.get('load') or '未知'}",
+        "measurable": "释放常驻进程后 swap 使用下降，或可用内存上升 ≥150MB",
+    }
 
-    # 5) 任务失败堆积
+
+def _finding_task_failures(facts: dict) -> dict | None:
+    """任务失败堆积。"""
     t = facts.get("tasks") or {}
-    if (t.get("failed") or 0) > 0:
-        out.append({
-            "id": "task-failures",
-            "severity": "medium",
-            "title": f"{t['failed']} 个任务处于 failed",
-            "evidence": f"queued={t.get('queued')} completed={t.get('completed')}",
-            "measurable": "失败任务归零或全部归档，且失败原因有记录",
-        })
+    if (t.get("failed") or 0) <= 0:
+        return None
+    return {
+        "id": "task-failures",
+        "severity": "medium",
+        "title": f"{t['failed']} 个任务处于 failed",
+        "evidence": f"queued={t.get('queued')} completed={t.get('completed')}",
+        "measurable": "失败任务归零或全部归档，且失败原因有记录",
+    }
 
-    # 5b) 组织级：从未被用过的 skill（占了上下文，却从没帮上忙）
+
+def _metrics_module(spec_name: str):
+    """按路径加载同目录的 metrics.py（life 与 scripts 同层，不依赖包导入）。"""
+    import importlib.util as _iu
+    spec = _iu.spec_from_file_location(spec_name, STACK / "scripts" / "metrics.py")
+    mx = _iu.module_from_spec(spec)
+    spec.loader.exec_module(mx)
+    return mx
+
+
+def _finding_dead_skills() -> dict | None:
+    """组织级：从未被用过的 skill（占了上下文，却从没帮上忙）。"""
     try:
-        import importlib.util as _iu
-        spec = _iu.spec_from_file_location("mx", STACK / "scripts" / "metrics.py")
-        mx = _iu.module_from_spec(spec); spec.loader.exec_module(mx)
-        sm = mx.skill_metrics()
+        sm = _metrics_module("mx").skill_metrics()
         dead = sm.get("dead_skills") or []
-        if len(dead) >= 3:
-            out.append({
-                "id": "dead-skills",
-                "severity": "low",
-                "title": f"{len(dead)} 个 skill 从未被使用",
-                "evidence": f"用过 {sm.get('skills_used')} 个，从未用过 {len(dead)} 个："
-                            + ", ".join(dead[:6]),
-                "measurable": "处理后可让 skills 索引里不再有长期零使用的条目，"
-                              "且 `hermes skills list --enabled-only` 仍能正常加载",
-            })
+        if len(dead) < 3:
+            return None
+        return {
+            "id": "dead-skills",
+            "severity": "low",
+            "title": f"{len(dead)} 个 skill 从未被使用",
+            "evidence": f"用过 {sm.get('skills_used')} 个，从未用过 {len(dead)} 个："
+                        + ", ".join(dead[:6]),
+            "measurable": "处理后可让 skills 索引里不再有长期零使用的条目，"
+                          "且 `hermes skills list --enabled-only` 仍能正常加载",
+        }
     except Exception:  # noqa: BLE001  # noqa: swallow（这条"skill 从未使用"的证据算不出就少一条建议，不该拖垮整轮提案）
-        pass
+        return None
 
-    # 5c) 组织级：提议模型失败率过高（说明模型选得不对，不是任务太难）
+
+def _finding_unreliable_impl() -> dict | None:
+    """组织级：实现阶段失败率过高（归因必须诚实：不是提议模型的问题）。"""
     try:
-        import importlib.util as _iu2
-        spec2 = _iu2.spec_from_file_location("mx2", STACK / "scripts" / "metrics.py")
-        mx2 = _iu2.module_from_spec(spec2); spec2.loader.exec_module(mx2)
+        mx2 = _metrics_module("mx2")
         # 只看最近 N 轮：历史失败（修复前的）不该一直压着指标
         win = int((cfg().get("metrics_window_rounds") or 5))
         recs = mx2.archive_records(0)[-win:]
@@ -495,34 +515,82 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
         # 同一条假诊断重复出现，一天 12 次额度里 8 次浪费在这上面。
         last_failed = bool(recs) and recs[-1].get("verdict") == "error"
         rate = lm.get("implement_error_rate", 0) or 0
-        if last_failed and lm.get("rounds", 0) >= 4 and rate > 0.3:
+        if not (last_failed and lm.get("rounds", 0) >= 4 and rate > 0.3):
+            return None
+        sig = ""
+        try:
+            sig = last_impl_error_signature() or ""
+        except Exception:  # noqa: BLE001
             sig = ""
-            try:
-                sig = last_impl_error_signature() or ""
-            except Exception:  # noqa: BLE001
-                sig = ""
-            out.append({
-                "id": "implement-unreliable",
-                "severity": "medium",
-                "title": "实现阶段反复失败（不是提议模型的问题）",
-                "evidence": f"最近 {lm['rounds']} 轮里 {int(rate * lm['rounds'])} 轮"
-                            f"实现阶段没产出产物；最近一次的报错：{sig or '（无记录）'}",
-                "measurable": "连续 3 轮实现阶段 rc=0 且有产物；"
-                              "若报错含 'too long for auto:'，说明回退链里还有窗口过小的档位",
-            })
+        return {
+            "id": "implement-unreliable",
+            "severity": "medium",
+            "title": "实现阶段反复失败（不是提议模型的问题）",
+            "evidence": f"最近 {lm['rounds']} 轮里 {int(rate * lm['rounds'])} 轮"
+                        f"实现阶段没产出产物；最近一次的报错：{sig or '（无记录）'}",
+            "measurable": "连续 3 轮实现阶段 rc=0 且有产物；"
+                          "若报错含 'too long for auto:'，说明回退链里还有窗口过小的档位",
+        }
     except Exception:  # noqa: BLE001  # noqa: swallow（实现阶段失败率那条建议：算不出就少这一条，其余提案照走）
-        pass
+        return None
 
-    # 5d) 静音与自动静音：反复被判 manual 的问题不要再试
-    #
-    # **静音必须有期限，且证据一变就解除。**
-    # 原来 muted_findings 里的 id 是**永久**跳过（`if f["id"] in muted: continue`），
-    # 连证据都不看。后果：某个服务长期 failed，被静音后再也不会被提出来——
-    # 自主循环看起来一切正常，而故障一直存在。这与"静音是为了不重复提同一个
-    # 已判 manual 的问题"的本意不符：状态变了就不是同一个问题了。
-    #
-    # 现在：静音记 (证据哈希, 静音时间)。证据变了 → 立即解除；
-    # 超过 muted_ttl_hours → 也解除，重新评估一次。
+
+def _manual_title_counts() -> dict[str, int]:
+    """最近 10 条归档里被判 manual 的发现标题计数（去数字后归一）。"""
+    counts: dict[str, int] = {}
+    for f in sorted(ARCHIVE.glob("*.jsonl"))[-10:]:
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                r = json.loads(line)
+            except Exception:  # noqa: BLE001  # noqa: swallow（归档里的坏行跳过，其余记录照样进 manual 计数）
+                continue
+            if r.get("verdict") != "manual":
+                continue
+            # 用发现的原标题统计，不用提案改写后的 problem——
+            # 否则"同一个问题判了 2 次 manual"永远数不到一起。
+            k = re.sub(r"\d+(\.\d+)?", "#",
+                       str(r.get("finding_title") or r.get("problem") or ""))[:20]
+            counts[k] = counts.get(k, 0) + 1
+    return counts
+
+
+def _evidence_hash(text: str) -> str:
+    """发现证据的短哈希：证据一变，静音就失效。"""
+    return hashlib.sha1((text or "").strip().encode("utf-8")).hexdigest()[:12]
+
+
+def _is_still_muted(mute_rec: dict, fid: str, ev: str,
+                    ttl_h: float, now_ts: float) -> bool:
+    """静音仍有效 = 证据哈希没变且未超过 TTL。"""
+    rec = mute_rec.get(fid) or {}
+    if not rec:
+        return False
+    age_h = (now_ts - float(rec.get("at") or 0)) / 3600
+    return rec.get("ev") == ev and age_h < ttl_h
+
+
+def _mark_muted(mute_rec: dict, fid: str, ev: str,
+                now_ts: float, persist: bool) -> None:
+    """记录静音 (证据哈希, 时间)；证据变了重新计时。persist=False 只读不写。"""
+    if not fid or not persist:
+        return
+    rec = mute_rec.get(fid) or {}
+    if rec.get("ev") != ev:      # 证据变了就重新计时
+        mute_rec[fid] = {"ev": ev, "at": now_ts}
+
+
+def _apply_mute_filter(out: list[dict], persist: bool) -> list[dict]:
+    """静音与自动静音：反复被判 manual 的问题不要再试。
+
+    **静音必须有期限，且证据一变就解除。**
+    原来 muted_findings 里的 id 是**永久**跳过（`if f["id"] in muted: continue`），
+    连证据都不看。后果：某个服务长期 failed，被静音后再也不会被提出来——
+    自主循环看起来一切正常，而故障一直存在。这与"静音是为了不重复提同一个
+    已判 manual 的问题"的本意不符：状态变了就不是同一个问题了。
+
+    现在：静音记 (证据哈希, 静音时间)。证据变了 → 立即解除；
+    超过 muted_ttl_hours → 也解除，重新评估一次。
+    """
     try:
         c = cfg()
         muted = set(c.get("muted_findings") or [])
@@ -532,50 +600,22 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
         mute_rec: dict = st_m.get("muted") or {}
         now_ts = time.time()
 
-        def _ev(text: str) -> str:
-            return hashlib.sha1((text or "").strip().encode("utf-8")).hexdigest()[:12]
-
-        def _still_muted(fid: str, ev: str) -> bool:
-            rec = mute_rec.get(fid) or {}
-            if not rec:
-                return False
-            age_h = (now_ts - float(rec.get("at") or 0)) / 3600
-            return rec.get("ev") == ev and age_h < ttl_h
-
-        def _mark_muted(fid: str, ev: str) -> None:
-            if not fid or not persist:
-                return
-            rec = mute_rec.get(fid) or {}
-            if rec.get("ev") != ev:      # 证据变了就重新计时
-                mute_rec[fid] = {"ev": ev, "at": now_ts}
 
         manual_titles: dict[str, int] = {}
         if limit_manual > 0 and out:
-            for f in sorted(ARCHIVE.glob("*.jsonl"))[-10:]:
-                for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-                    try:
-                        r = json.loads(line)
-                    except Exception:  # noqa: BLE001  # noqa: swallow（归档里的坏行跳过，其余记录照样进 manual 计数）
-                        continue
-                    if r.get("verdict") != "manual":
-                        continue
-                    # 用发现的原标题统计，不用提案改写后的 problem——
-                    # 否则"同一个问题判了 2 次 manual"永远数不到一起。
-                    k = re.sub(r"\d+(\.\d+)?", "#",
-                               str(r.get("finding_title") or r.get("problem") or ""))[:20]
-                    manual_titles[k] = manual_titles.get(k, 0) + 1
+            manual_titles = _manual_title_counts()
 
         kept = []
         for f in out:
             fid = f.get("id") or ""
-            ev = _ev(f.get("evidence") or "")
+            ev = _evidence_hash(f.get("evidence") or "")
             if fid in muted:
-                if _still_muted(fid, ev):
+                if _is_still_muted(mute_rec, fid, ev, ttl_h, now_ts):
                     continue
                 # 证据变了或静音到期：**放出来评估一次**，然后按新证据重新计时。
                 # 不这么做的话，被静音的 id 会每轮都放出来（配置里那条永远在）。
                 was = fid in mute_rec
-                _mark_muted(fid, ev)
+                _mark_muted(mute_rec, fid, ev, now_ts, persist)
                 if was:
                     print(f"[unmute] {fid}：证据已变化或静音到期，本轮重新评估")
                 kept.append(f)
@@ -583,9 +623,9 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
             k = re.sub(r"\d+(\.\d+)?", "#", f.get("title") or "")[:20]
             if limit_manual > 0 and manual_titles.get(k, 0) >= limit_manual:
                 key = f"manual:{k}"
-                if _still_muted(key, ev):
+                if _is_still_muted(mute_rec, key, ev, ttl_h, now_ts):
                     continue
-                _mark_muted(key, ev)
+                _mark_muted(mute_rec, key, ev, now_ts, persist)
                 continue      # 本轮先不提；证据变了或过了 TTL 会重新出现
             kept.append(f)
         out = kept
@@ -595,9 +635,15 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
             save_state(st_m)
     except Exception:  # noqa: BLE001  # noqa: swallow（降噪/静音整段跑挂就不降噪：宁可这轮多提几条，也别因状态读不出而不提）
         pass
+    return out
 
-    # 5e) 架构自审：每 N 轮一次；**没有别的可做时也做一次**
-    # 空转是纯浪费，自审至少能读自己的代码和指标找改进点。
+
+def _maybe_self_review(out: list[dict]) -> bool:
+    """架构自审：每 N 轮一次；**没有别的可做时也做一次**。
+
+    空转是纯浪费，自审至少能读自己的代码和指标找改进点。
+    返回 True 表示已插入自审发现、调用方应直接返回。
+    """
     try:
         c2 = cfg()
         every = int(c2.get("self_review_every", 0))
@@ -616,26 +662,59 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
             out.insert(0, real[0])
             st2["last_self_review_cycle"] = cyc
             save_state(st2)
-            return out
+            return True
     except Exception:  # noqa: BLE001  # noqa: swallow（文档核对那条 finding 拿不到就少它一条，后面的常规提案照走）
         pass
+    return False
 
-    # 6) 循环停滞：很久没有真正落地过改动
-    # 这条只作为健康指标展示，不参与选任务——让循环去"修循环本身"是自我指涉，
-    # 只会产出一堆关于循环的元讨论，不产生任何实际改动。
+
+def _finding_loop_stalled() -> dict | None:
+    """循环停滞：很久没有真正落地过改动。
+
+    这条只作为健康指标展示，不参与选任务——让循环去"修循环本身"是自我指涉，
+    只会产出一堆关于循环的元讨论，不产生任何实际改动。
+    """
     st = load_state()
-    last = st.get("last_integrated_at")
-    if not last:
-        out.append({
-            "id": "loop-stalled",
-            "severity": "high",
-            "actionable": False,
-            "title": "自主循环从未真正落地过任何改动",
-            "evidence": f"累计 {st.get('cycles', 0)} 轮；integrated 记录为空",
-            "measurable": "至少有一条改动通过审计并进入 git 历史",
-        })
-    return out
+    if st.get("last_integrated_at"):
+        return None
+    return {
+        "id": "loop-stalled",
+        "severity": "high",
+        "actionable": False,
+        "title": "自主循环从未真正落地过任何改动",
+        "evidence": f"累计 {st.get('cycles', 0)} 轮；integrated 记录为空",
+        "measurable": "至少有一条改动通过审计并进入 git 历史",
+    }
 
+
+def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
+    """规则挑问题，不花模型 token。每条都带证据，能被验证。
+
+    persist=False 时**不写状态**：`life.py observe` 是只读诊断命令
+    （functest 会跑它），不该因为"看了一眼"就改写静音计时。
+    """
+    out: list[dict] = []
+    out += _finding_mem_waste(facts)
+    for builder in (_finding_failed_units, _finding_services_down,
+                    _finding_swap_pressure, _finding_task_failures):
+        finding = builder(facts)
+        if finding:
+            out.append(finding)
+    # 5b/5c) 组织级：skill 从未用过 / 实现阶段失败率过高
+    for builder in (_finding_dead_skills, _finding_unreliable_impl):
+        finding = builder()
+        if finding:
+            out.append(finding)
+    # 5d) 静音与自动静音
+    out = _apply_mute_filter(out, persist)
+    # 5e) 架构自审（若触发，直接结束本轮）
+    if _maybe_self_review(out):
+        return out
+    # 6) 循环停滞（仅健康指标展示）
+    stalled = _finding_loop_stalled()
+    if stalled:
+        out.append(stalled)
+    return out
 
 # ── 2. propose ────────────────────────────────────────────────
 PROPOSE_SYS = (
@@ -1378,157 +1457,161 @@ def _salvage_cap() -> int:
         return 1
 
 
-def implement(proposal: dict, aid: str) -> dict:
-    c = cfg()
-    sandbox = ATTEMPTS / aid / "artifact"
-    sandbox.mkdir(parents=True, exist_ok=True)
-    (ATTEMPTS / aid).mkdir(parents=True, exist_ok=True)
-    write_json(ATTEMPTS / aid / "proposal.json", proposal)
+def _run_impl_session(profile: str, prompt: str, model: str,
+                      attempt_dir: Path, c: dict) -> tuple[int, str]:
+    """沙箱里跑一次实现会话，等它**真的结束**。
 
-    prompt = implement_prompt(proposal, aid)
+    `implement_timeout` 不在这里当杀手：它是给选模型用的"这一轮大概做
+    多久"的预算（单次调用不能吃掉预算的 5%）。会话是否还活着由
+    `liveness` 读 state.db 判定；需要强制上限时显式配
+    `implement_operator_timeout`（默认 0 = 不设）。
+    """
+    cmd = sandboxed_cmd(profile, prompt, model, attempt_dir)
+    t0 = time.time()
+    return LIVE.wait_session(
+        cmd, STACK,
+        env={**os.environ, "AGENT_STACK_DEPTH": "1",
+             "AGENT_STACK_SELF": "life"},
+        profile=profile, since=t0,
+        session_cwd=str(attempt_dir / "artifact"),
+        operator_timeout=float(c.get("implement_operator_timeout", 0) or 0),
+        log_fn=print)
 
-    # 挑模型：只有在**用户真的在用**时才让出链头。
-    #
-    # 原来 life 一律按 background 处理，永远从链的第二个模型开始——
-    # 用户半夜不在，最强模型也空着不用，等于白接。现在看活跃度：
-    #   用户在用 → background（让出链头，保证他随时有额度）
-    #   没人用   → agent（可以用最强的）
-    # 挑模型：把**这一轮的时间预算**一起传下去。
-    #
-    # 原来这里按"用户忙不忙"决定让不让出链头（background/agent）。那个思路
-    # 在 policy 接管后是多余的：用户真在用的时候整轮已经 defer 了
-    # （`defer_when_user_busy`），而额度/冷却/`free_only` 由 policy 自己管。
-    # 现在真正要传的是预算——多回合任务的单次延迟会乘上回合数，
-    # 不传预算就必然挑到"单次 47 秒、20 回合撑爆 900 秒"的模型。
-    model = alloc_model("code", "life", budget_s=float(c["implement_timeout"]))
-    if model:
-        print(f"            model={model}")
 
-    attempt_dir = ATTEMPTS / aid
+def _note_impl_artifacts(text: str, rc: int, attempt_dir: Path) -> str:
+    """被判定 orphaned / 显式上限结束时，写清产物到了哪一步。
 
-    def _run(profile: str) -> tuple[int, str]:
-        """沙箱里跑一次实现会话，等它**真的结束**。
+    零产物 = 空转或题目太大；有产物 = 卡在验证那一步。只写"超时"三个字，
+    两种情况看起来一模一样，处置却完全不同。
+    """
+    if rc != 124:
+        return text
+    art = attempt_dir / "artifact"
+    made = sorted(p.name for p in art.rglob("*")
+                  if p.is_file()) if art.exists() else []
+    return f"{text}｜结束时" + (f"产物：{made[:5]}" if made else "零产物")
 
-        `implement_timeout` 不在这里当杀手：它是给选模型用的"这一轮大概做
-        多久"的预算（单次调用不能吃掉预算的 5%）。会话是否还活着由
-        `liveness` 读 state.db 判定；需要强制上限时显式配
-        `implement_operator_timeout`（默认 0 = 不设）。
-        """
-        cmd = sandboxed_cmd(profile, prompt, model, attempt_dir)
-        t0 = time.time()
-        return LIVE.wait_session(
-            cmd, STACK,
-            env={**os.environ, "AGENT_STACK_DEPTH": "1",
-                 "AGENT_STACK_SELF": "life"},
-            profile=profile, since=t0,
-            session_cwd=str(attempt_dir / "artifact"),
-            operator_timeout=float(c.get("implement_operator_timeout", 0) or 0),
-            log_fn=print)
 
-    def _note_artifacts(text: str, rc: int) -> str:
-        """被判定 orphaned / 显式上限结束时，写清产物到了哪一步。
-
-        零产物 = 空转或题目太大；有产物 = 卡在验证那一步。只写"超时"三个字，
-        两种情况看起来一模一样，处置却完全不同。
-        """
-        if rc != 124:
-            return text
-        made = sorted(p.name for p in (attempt_dir / "artifact").rglob("*")
-                      if p.is_file()) if (attempt_dir / "artifact").exists() else []
-        return f"{text}｜结束时" + (f"产物：{made[:5]}" if made else "零产物")
-
+def _run_impl_annotated(profile: str, prompt: str, model: str,
+                        attempt_dir: Path, c: dict) -> tuple[int, str]:
+    """跑一次实现会话并附上结束时产物注记；异常转成 rc=1 的文本结果。"""
     try:
-        rc, out = _run(c["implementer_profile"])
+        rc, out = _run_impl_session(profile, prompt, model, attempt_dir, c)
     except Exception as exc:  # noqa: BLE001
-        out, rc = f"{type(exc).__name__}: {exc}", 1
-    out = _note_artifacts(out, rc)
+        return 1, f"{type(exc).__name__}: {exc}"
+    return rc, _note_impl_artifacts(out, rc, attempt_dir)
 
-    # ── 它申请了系统包？装好再给它一次机会 ──────────────────
-    #
-    # 只在**真的装上了**才重试：包名被 denylist 拒了、或者本来就装过，
-    # 重试一次只是白烧 6-30 分钟。
-    if rc != 0 or not (attempt_dir / "artifact").exists() or \
-            not any((attempt_dir / "artifact").rglob("*")):
-        _req = read_apt_request(attempt_dir)
-        if _req:
-            print(f"            · 实现者申请系统包：{_req}（沙箱里装不了，外层代劳）")
-            _done = apt_install(_req)
-            if _done:
-                print(f"            ↻ 已装 {len(_done)} 个，再给它一次机会（同一模型）")
-                try:
-                    rc, out = _run(c["implementer_profile"])
-                    out = _note_artifacts(out, rc)
-                except Exception as exc:  # noqa: BLE001
-                    out, rc = f"{type(exc).__name__}: {exc}", 1
 
-    # 模型侧失败（限速 / 上游全挂）→ 换一个模型重试一次。
-    # 免费额度本来就会抖，因为一次 429 浪费一整轮不划算。
-    MODEL_FAIL = ("every provider", "rate limit", "429", "No reply",
-                  "temporarily unavailable", "overloaded")
-    if rc != 0 and any(k.lower() in out.lower() for k in MODEL_FAIL):
-        release_model("life")
-        # **重试也要带预算**。这里原来漏了 budget_s，于是"换一个模型重试"
-        # 会退回不判延迟的选法——正好在最需要快模型的时刻把约束丢掉。
-        alt = alloc_model("code", "life",
-                          budget_s=float(c["implement_timeout"]))
-        if alt and alt != model:
-            print(f"            ! {model} 失败，换 {alt} 重试")
-            model = alt
-            try:
-                rc, out = _run(c["implementer_profile"])
-                out = _note_artifacts(out, rc)
-            except Exception as exc:  # noqa: BLE001
-                out, rc = f"{type(exc).__name__}: {exc}", 1
+def _impl_retry_after_apt(c: dict, attempt_dir: Path, sandbox: Path,
+                          prompt: str, model: str, rc: int,
+                          out: str) -> tuple[int, str]:
+    """它申请了系统包？装好再给它一次机会。
 
-    # 降级：专用 profile 的上下文预算比主 profile 小，稍长的指令会被判
-    # "conversation too large" 而秒退（实测 rc=2，10 秒内失败）。
-    # 与其卡在这里，不如退回主 profile 再试一次——身份标识靠环境变量保留。
-    if rc != 0 and ("grown too large" in out or "too large to send" in out):
-        fallback = "default"
-        if c["implementer_profile"] != fallback:
-            print(f"            ! profile={c['implementer_profile']} 上下文不足，回退到 {fallback} 重试")
-            try:
-                rc, out = _run(fallback)
-                out = _note_artifacts(out, rc)
-            except Exception as exc:  # noqa: BLE001
-                out, rc = f"{type(exc).__name__}: {exc}", 1
+    只在**真的装上了**才重试：包名被 denylist 拒了、或者本来就装过，
+    重试一次只是白烧 6-30 分钟。
+    """
+    if not (rc != 0 or not sandbox.exists() or not any(sandbox.rglob("*"))):
+        return rc, out
+    req = read_apt_request(attempt_dir)
+    if not req:
+        return rc, out
+    print(f"            · 实现者申请系统包：{req}（沙箱里装不了，外层代劳）")
+    done = apt_install(req)
+    if not done:
+        return rc, out
+    print(f"            ↻ 已装 {len(done)} 个，再给它一次机会（同一模型）")
+    return _run_impl_annotated(c["implementer_profile"], prompt, model,
+                               attempt_dir, c)
 
-    # ── 零产物抢救：把题**缩小**再试，而不是拿同一份指令再跑一遍 ──
-    #
-    # 这条链路最常见的死法是 rc=0 + 零产物：审计被跳过、记一次 error、
-    # 连续三振、冷却 900 秒，然后**下一轮用完全相同的提示词再来一次**——
-    # 于是同样的三振每周重演。空转的真实原因通常是题目太大：一个会话要在
-    # 只读沙箱里先把仓库读明白再动手，预算全花在探索上，一个字没写就到期。
-    # 所以第二次必须换要求：先交最小的那一件，剩下的说明清楚。
-    # 有产物之后再走原有的归位/收产物逻辑，一行都不动。
+
+#: 模型侧失败（限速 / 上游全挂）的文本标记：命中后换一个模型重试一次。
+_IMPL_MODEL_FAIL_MARKS = ("every provider", "rate limit", "429", "No reply",
+                          "temporarily unavailable", "overloaded")
+
+
+def _impl_retry_on_model_fail(c: dict, attempt_dir: Path, prompt: str,
+                              model: str, rc: int, out: str
+                              ) -> tuple[str, int, str]:
+    """模型侧失败 → 换一个模型重试一次。免费额度本来就会抖。"""
+    if rc == 0 or not any(k.lower() in out.lower()
+                          for k in _IMPL_MODEL_FAIL_MARKS):
+        return model, rc, out
+    release_model("life")
+    # **重试也要带预算**。这里原来漏了 budget_s，于是"换一个模型重试"
+    # 会退回不判延迟的选法——正好在最需要快模型的时刻把约束丢掉。
+    alt = alloc_model("code", "life", budget_s=float(c["implement_timeout"]))
+    if not alt or alt == model:
+        return model, rc, out
+    print(f"            ! {model} 失败，换 {alt} 重试")
+    rc, out = _run_impl_annotated(c["implementer_profile"], prompt, alt,
+                                  attempt_dir, c)
+    return alt, rc, out
+
+
+def _impl_retry_context_fallback(c: dict, attempt_dir: Path, prompt: str,
+                                 model: str, rc: int, out: str
+                                 ) -> tuple[int, str]:
+    """降级：专用 profile 的上下文预算比主 profile 小，稍长的指令会被判
+    "conversation too large" 而秒退（实测 rc=2，10 秒内失败）。
+    与其卡在这里，不如退回主 profile 再试一次——身份标识靠环境变量保留。
+    """
+    if rc == 0 or not ("grown too large" in out
+                       or "too large to send" in out):
+        return rc, out
+    fallback = "default"
+    if c["implementer_profile"] == fallback:
+        return rc, out
+    print(f"            ! profile={c['implementer_profile']} 上下文不足，回退到 {fallback} 重试")
+    return _run_impl_annotated(fallback, prompt, model, attempt_dir, c)
+
+
+def _impl_salvage_prompt(prompt: str, rc: int) -> str:
+    """零产物抢救时追加的缩题指令。"""
+    return (prompt +
+            "\n\n## 上一轮的结果：一个文件都没写出来\n"
+            "上一轮 rc=" + str(rc) + " 且**零产物**。这几乎不是因为做不到，"
+            "而是把题目理解成了「先把整个仓库读明白再动手」——"
+            "探索吃光了预算，交付没开始。\n"
+            "这一轮请倒过来做：\n"
+            "1. 先按对照表写**第一个**文件的最小可用版本（几十行也算交付，"
+            "能跑就行，别追求完整）\n"
+            "2. 写完立刻自测，把命令与完整输出写进 selftest.txt\n"
+            "3. 有余力再补其余文件；没有余力就停在这里，"
+            "并在最后一行写清剩下该做什么、为什么没做\n")
+
+
+def _impl_retry_salvage(c: dict, attempt_dir: Path, sandbox: Path,
+                        prompt: str, model: str, rc: int, out: str
+                        ) -> tuple[int, str, int]:
+    """零产物抢救：把题**缩小**再试，而不是拿同一份指令再跑一遍。
+
+    这条链路最常见的死法是 rc=0 + 零产物：审计被跳过、记一次 error、
+    连续三振、冷却 900 秒，然后**下一轮用完全相同的提示词再来一次**——
+    于是同样的三振每周重演。空转的真实原因通常是题目太大：一个会话要在
+    只读沙箱里先把仓库读明白再动手，预算全花在探索上，一个字没写就到期。
+    所以第二次必须换要求：先交最小的那一件，剩下的说明清楚。
+    有产物之后再走原有的归位/收产物逻辑，一行都不动。
+    """
     def _empty() -> bool:
         return not any(p.is_file() for p in sandbox.rglob("*"))
 
-    _salvage = 0
-    while _empty() and _salvage < _salvage_cap():
-        _salvage += 1
-        print(f"            ↻ 零产物，第 {_salvage} 次抢救：缩题后重跑"
+    salvage = 0
+    while _empty() and salvage < _salvage_cap():
+        salvage += 1
+        print(f"            ↻ 零产物，第 {salvage} 次抢救：缩题后重跑"
               f"（rc={rc}，上一轮最后 200 字：{(out or '').strip()[-200:]}）")
-        prompt = (prompt +
-                  "\n\n## 上一轮的结果：一个文件都没写出来\n"
-                  "上一轮 rc=" + str(rc) + " 且**零产物**。这几乎不是因为做不到，"
-                  "而是把题目理解成了「先把整个仓库读明白再动手」——"
-                  "探索吃光了预算，交付没开始。\n"
-                  "这一轮请倒过来做：\n"
-                  "1. 先按对照表写**第一个**文件的最小可用版本（几十行也算交付，"
-                  "能跑就行，别追求完整）\n"
-                  "2. 写完立刻自测，把命令与完整输出写进 selftest.txt\n"
-                  "3. 有余力再补其余文件；没有余力就停在这里，"
-                  "并在最后一行写清剩下该做什么、为什么没做\n")
-        try:
-            rc, out = _run(c["implementer_profile"])
-            out = _note_artifacts(out, rc)
-        except Exception as exc:  # noqa: BLE001
-            out, rc = f"{type(exc).__name__}: {exc}", 1
+        prompt = _impl_salvage_prompt(prompt, rc)
+        rc, out = _run_impl_annotated(c["implementer_profile"], prompt,
+                                      model, attempt_dir, c)
+    return rc, out, salvage
 
-    # 模型经常把 `docs/HEALTH.md` 写成 `HEALTH.md`（丢了目录），
-    # 或者反过来多套一层。按 basename 兜底找一次，归位到声明的路径，
-    # 否则审计会按声明路径找不到文件，直接判 reject。
+
+def _relocate_impl_targets(proposal: dict, sandbox: Path,
+                           attempt_dir: Path) -> None:
+    """模型经常把 `docs/HEALTH.md` 写成 `HEALTH.md`（丢了目录），
+    或者反过来多套一层。按 basename 兜底找一次，归位到声明的路径，
+    否则审计会按声明路径找不到文件，直接判 reject。
+    """
     for t in proposal.get("targets") or []:
         name = (t.get("artifact") or "").strip()
         if not name:
@@ -1542,7 +1625,8 @@ def implement(proposal: dict, aid: str) -> dict:
         # `<attempt>/tests/x.py`，而这里期待 `<attempt>/artifact/tests/x.py`。
         _cands = list(sandbox.rglob(base))
         if not any(c.is_file() for c in _cands):
-            _cands = [c for c in (ATTEMPTS / aid).rglob(base) if "artifact" not in c.parts]
+            _cands = [c for c in attempt_dir.rglob(base)
+                      if "artifact" not in c.parts]
         for cand in _cands:
             if cand.is_file() and cand != want:
                 try:
@@ -1552,29 +1636,34 @@ def implement(proposal: dict, aid: str) -> dict:
                     pass
                 break
 
-    # **只收"声明过的产物"，不把沙箱目录里的一切都算产物。**
-    #
-    # 实测 2026-11-02 05:01：实现者为了跑通测试，把 `build-model-catalog.py`
-    # 复制进了工作目录（连字符文件名必须按路径加载，这是对的），还留下一个
-    # `build-model-catalog.cpython-314.pyc`。而这里原来把目录里**所有**文件
-    # 都当产物，日志就成了：
-    #     产物=['build-model-catalog.cpython-314.pyc', 'build-model-catalog.py',
-    #           'test-gen-kind_of.py']
-    # 真正做出来的那个文件和两个草稿混在一起，读日志的人分不出哪个是成果。
-    #
-    # 对照表已经把"该产出什么"说清楚了（`最终落盘 X → 你在当前目录创建 Y`），
-    # 照着收就够；其余是它自己的草稿，不该参与落地判定，也不该出现在报告里。
+
+def _is_scratch_artifact(p: Path) -> bool:
+    """沙箱里的缓存/字节码草稿，不算产物。"""
+    return "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo")
+
+
+def _collect_impl_artifacts(proposal: dict, sandbox: Path) -> list[str]:
+    """**只收"声明过的产物"，不把沙箱目录里的一切都算产物。**
+
+    实测 2026-11-02 05:01：实现者为了跑通测试，把 `build-model-catalog.py`
+    复制进了工作目录（连字符文件名必须按路径加载，这是对的），还留下一个
+    `build-model-catalog.cpython-314.pyc`。而这里原来把目录里**所有**文件
+    都当产物，日志就成了：
+        产物=['build-model-catalog.cpython-314.pyc', 'build-model-catalog.py',
+              'test-gen-kind_of.py']
+    真正做出来的那个文件和两个草稿混在一起，读日志的人分不出哪个是成果。
+
+    对照表已经把"该产出什么"说清楚了（`最终落盘 X → 你在当前目录创建 Y`），
+    照着收就够；其余是它自己的草稿，不该参与落地判定，也不该出现在报告里。
+    """
     _want = set()
     for _t in proposal.get("targets") or []:
         for _k in ("artifact", "dest"):
             _v = str(_t.get(_k) or "").strip()
             if _v:
                 _want.add(Path(_v).name)
-
-    def _scratch(p: Path) -> bool:
-        return "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo")
-
-    _all = [p for p in sandbox.rglob("*") if p.is_file() and not _scratch(p)]
+    _all = [p for p in sandbox.rglob("*")
+            if p.is_file() and not _is_scratch_artifact(p)]
     if _want:
         _picked = [p for p in _all if p.name in _want]
         _left = sorted(p.name for p in _all if p.name not in _want)
@@ -1583,13 +1672,49 @@ def implement(proposal: dict, aid: str) -> dict:
                   f"{_left[:3]}）")
     else:
         _picked = _all
-    files = sorted(p.name for p in _picked)
-    selftest = ATTEMPTS / aid / "selftest.txt"
+    return sorted(p.name for p in _picked)
+
+
+def implement(proposal: dict, aid: str) -> dict:
+    c = cfg()
+    sandbox = ATTEMPTS / aid / "artifact"
+    sandbox.mkdir(parents=True, exist_ok=True)
+    (ATTEMPTS / aid).mkdir(parents=True, exist_ok=True)
+    write_json(ATTEMPTS / aid / "proposal.json", proposal)
+
+    prompt = implement_prompt(proposal, aid)
+
+    # 挑模型：把**这一轮的时间预算**一起传下去。
+    #
+    # 原来这里按"用户忙不忙"决定让不让出链头（background/agent）。那个思路
+    # 在 policy 接管后是多余的：用户真在用的时候整轮已经 defer 了
+    # （`defer_when_user_busy`），而额度/冷却/`free_only` 由 policy 自己管。
+    # 现在真正要传的是预算——多回合任务的单次延迟会乘上回合数，
+    # 不传预算就必然挑到"单次 47 秒、20 回合撑爆 900 秒"的模型。
+    model = alloc_model("code", "life", budget_s=float(c["implement_timeout"]))
+    if model:
+        print(f"            model={model}")
+
+    attempt_dir = ATTEMPTS / aid
+    rc, out = _run_impl_annotated(c["implementer_profile"], prompt, model,
+                                  attempt_dir, c)
+    rc, out = _impl_retry_after_apt(c, attempt_dir, sandbox, prompt, model,
+                                    rc, out)
+    model, rc, out = _impl_retry_on_model_fail(c, attempt_dir, prompt, model,
+                                               rc, out)
+    rc, out = _impl_retry_context_fallback(c, attempt_dir, prompt, model,
+                                           rc, out)
+    rc, out, salvage = _impl_retry_salvage(c, attempt_dir, sandbox, prompt,
+                                           model, rc, out)
+
+    _relocate_impl_targets(proposal, sandbox, attempt_dir)
+    files = _collect_impl_artifacts(proposal, sandbox)
+    selftest = attempt_dir / "selftest.txt"
     # 实现者的完整输出必须落盘：失败时只有 rc 码根本查不出原因
     try:
-        (ATTEMPTS / aid / "impl_output.txt").write_text(
+        (attempt_dir / "impl_output.txt").write_text(
             f"rc={rc}\nmodel={model}\n\n{out}", encoding="utf-8")
-        (ATTEMPTS / aid / "model.txt").write_text(model or "", encoding="utf-8")
+        (attempt_dir / "model.txt").write_text(model or "", encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
         # 不静默：这份输出是"失败时唯一能查出原因的东西"，写不下必须让人知道，
         # 否则下一轮只剩一个 rc，跟以前一样查不动。
@@ -1600,10 +1725,9 @@ def implement(proposal: dict, aid: str) -> dict:
         "rc": rc,
         "output": out[-2000:],
         "files": files,
-        "salvage": _salvage,
+        "salvage": salvage,
         "has_selftest": selftest.exists() and selftest.stat().st_size > 0,
     }
-
 
 # ── 4. audit（盲审）───────────────────────────────────────────
 AUDIT_SYS = (

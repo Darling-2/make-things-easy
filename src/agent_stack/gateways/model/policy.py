@@ -1570,6 +1570,136 @@ def _bad_model_reason(reason: str) -> bool:
     ))
 
 
+def _cooldown_keys(model: str, provider: str, reason: str) -> tuple[str, list[str]]:
+    """冷却作用的所有条目键：本键 + 同模型兄弟标签 + 共享池同厂活模型。"""
+    k = key_of(model, provider or "gateway")
+    keys = [k] + [x for x in _sibling_keys(model) if x != k]
+    # 共享池语义（2026-11-12）：Mistral 组织级这类全厂商共用限额的家，
+    # 429 意味着**池**被打满——只冷当前模型，下一个候选还在同一池里，
+    # 立刻又撞。同平台的全部活模型一起进冷却（NIM/AMD 这类按模型独立
+    # 计数的平台不受影响：换同平台模型就是新额度，轮转照常）。
+    try:
+        from . import rateplan as _RP
+        if ("429" in str(reason or "")
+                and _RP.scope_of(provider or "gateway") == "shared"):
+            _prov = str(provider or "gateway")
+            keys += [key_of(e.get("model"), _prov) for e in entries()
+                     if e.get("alive", True)
+                     and str(e.get("provider") or "gateway") == _prov]
+            keys = list(dict.fromkeys(keys))
+    except Exception:  # noqa: BLE001  # noqa: swallow（scope 查不到=按单模型冷却）
+        pass
+    return k, keys
+
+
+def _explicit_cooldown_s(ev, reason: str) -> int:
+    """上游/计划层明确给出的冷却秒数（cool=N / Retry-After / resets in）。"""
+    text = str(reason or "")
+    m_cool = re.search(r"cool=(\d+)", text)
+    if m_cool:
+        return min(max(int(m_cool.group(1)), 2), 3600)
+    if ev.retry_after_s:
+        # 上游自己给的恢复时间：Retry-After / "resets in ~6 min" /
+        # "try again in 30 seconds"。有精确值就不走猜测阶梯。
+        return min(max(int(ev.retry_after_s), 2), 3600)
+    # 兜底兼容旧的 resets-in 解析（_FAILURE 没覆盖到的写法）。
+    m_reset = re.search(
+        r"resets?\s+in\s+~?\s*(\d+)\s*(min|minute|minutes|s|sec|secs|seconds)",
+        text, re.I)
+    if not m_reset:
+        return 0
+    _n = int(m_reset.group(1))
+    _unit = m_reset.group(2).lower()
+    return min(max(_n * 60 if _unit.startswith("min") else _n, 2), 3600)
+
+
+def _rate_limit_cooldown(rec: dict, model: str, cool: int, fast: bool) -> int:
+    """限流（429）冷却：精确值优先，否则按供给层实际安全间距/退避阶梯。"""
+    if cool:
+        # 上游/计划层明确给了恢复时间（Retry-After、resets in、cool=N）：
+        # 精确优先、不抖，不能被自适应间距覆盖。
+        return cool
+    rn_now = int(rec.get("rate_fails") or 0) + 1
+    if fast:
+        # 并发池：短暂 429 只软等 3~8s，连续撞墙才缓慢升级
+        try:
+            from agent_stack.gateways.model import supply as _SUP
+            sp = float(_SUP.spacing_s(model) or 0)
+        except Exception:  # noqa: swallow
+            sp = 0.0
+        base = max(3.0, min(8.0, (sp or 4.0) * 0.6))
+        w = int(min(45, base * (1.6 ** max(0, rn_now - 1))))
+        if _jitter_on():
+            w = max(2, int(w * (0.8 + random.random() * 0.4)))
+        return w
+    try:
+        from agent_stack.gateways.model import supply as _SUP
+        sp = float(_SUP.spacing_s(model) or 0)
+    except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
+        sp = 0.0
+    w = int(max(15, min(120, sp * 1.25))) if sp else 45
+    # jitter ±20%（业界标配：指数退避+jitter，Portkey/AI Advances
+    # 2026）：多 topic 撞同一上游时若冷却宽度全等，会同一秒一起
+    # 到期重试——惊群把刚恢复的上游再打挂。
+    if _jitter_on():
+        w = int(w * (0.8 + random.random() * 0.4))
+    return w
+
+
+def _rpd_rate_cooldown(model: str, provider: str, rn: int, fast: bool,
+                       w: int) -> int:
+    """RPD 感知（2026-11-12）：rateplan 声明了 rpd 的家（OpenRouter 免费层
+    50/天、Groq 1000/天），分钟级 429 冷却只会反复撞墙直到当日重置——
+    冷却拉长到重置点（精确值不抖，封顶 24h）。只在**当日第 3 次起**的 429
+    才升级：单次 429 多半是 RPM 抖动（把 groq 冻到午夜是灾难），连续撞墙
+    才是额度见底的证据。
+    """
+    try:
+        from . import rateplan as _RP
+        _rc = _RP.rpd_cooldown_seconds(model, provider or "gateway")
+        if _rc and rn >= (6 if fast else 3):
+            w = max(w, min(_rc, 86400))
+    except Exception:  # noqa: BLE001  # noqa: swallow（计划层读不到：按原宽度冷却）
+        pass
+    return w
+
+
+def _failure_cooldown(n: int, step: int, steps: list, cool: int,
+                      ev, reason: str) -> int:
+    """非限流失败的冷却宽度：阶梯 + jitter + 404/无响应/坏回答/长隔离升级。"""
+    w = cool if cool else steps[step]
+    if not cool and _jitter_on():
+        # 同上：阶梯冷却也 jitter ±20%（Retry-After/计划窗的精确
+        # cool 不抖——那是上游的明确指示，不是我们猜的）。
+        w = int(w * (0.8 + random.random() * 0.4))
+    if not cool and "http 404" in str(reason or "").lower():
+        # 404 = 模型 id 在这家不存在（id 漂移/下架），是**配置错误**
+        # 不是抖动：首败即长冻 4h（不抖），等探测重建 rank 表自然
+        # 复活。45-420s 阶梯会让死 id 每天回炉 200+ 次——2026-11-15
+        # 实测 48h 37 次 404 全是固定浪费（openai/gpt-5.6-luna 一家
+        # 9 次）。宽度盖过通用 12 连败隔离的启动成本。
+        w = max(w, 14400)
+    # **真无响应的升级**（2026-12-26）：连续 3 次失败且最近一次是
+    # 超时/无首 token，从 5 分钟起翻倍，封顶 1 小时。之前超时混在
+    # 通用阶梯里要等到第 12 次（约 7 分钟一轮）才长隔离——"真没
+    # 响应也不会关"由此而来。一次超时仍只按普通短冷却，不误杀偶发慢。
+    if ev.kind == _FAILURE.UNRESPONSIVE and n >= 3:
+        w = max(w, min(3600, 300 * (n - 2)))
+    # **坏回答的持久隔离**：429 是"忙"，等几十秒就好；但一个模型
+    # 连续 6 次返回音频标签 / 空正文 / 无法解析的 JSON，就不是抖动，
+    # 而是这条上游路径真的给不出东西。7 分钟阶梯会让它每 7 分钟
+    # 回来一次、把整个候选环拖慢（实测 o3-mini 单日失败 54 次）。
+    # 从第 6 次起逐步拉长到 6 小时；成功一次 n 清零，自动回归。
+    if n >= 6 and _bad_model_reason(reason):
+        w = max(w, min(6 * 3600, 900 * (n - 5)))
+    elif n >= 12:
+        # 通用长隔离：连续 12 次非 429 失败且中间没有一次成功，
+        # 不管是 502/超时/连接错误，这条候选都已经不值得每 7 分钟
+        # 再试一次。成功一次 n 清零，自动回归。
+        w = max(w, min(6 * 3600, 600 * (n - 11)))
+    return w
+
+
 def fail(model: str, provider: str = "", reason: str = "") -> int:
     """记一次失败并设冷却。返回**这个条目**的冷却秒数。
 
@@ -1602,45 +1732,14 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
     if _supply_external():
         return 0
     stored_reason = _redact(str(reason or ""))[:200]
-    k = key_of(model, provider or "gateway")
-    keys = [k] + [x for x in _sibling_keys(model) if x != k]
-    # 共享池语义（2026-11-12）：Mistral 组织级这类全厂商共用限额的家，
-    # 429 意味着**池**被打满——只冷当前模型，下一个候选还在同一池里，
-    # 立刻又撞。同平台的全部活模型一起进冷却（NIM/AMD 这类按模型独立
-    # 计数的平台不受影响：换同平台模型就是新额度，轮转照常）。
-    try:
-        from . import rateplan as _RP
-        if ("429" in str(reason or "")
-                and _RP.scope_of(provider or "gateway") == "shared"):
-            _prov = str(provider or "gateway")
-            keys += [key_of(e.get("model"), _prov) for e in entries()
-                     if e.get("alive", True)
-                     and str(e.get("provider") or "gateway") == _prov]
-            keys = list(dict.fromkeys(keys))
-    except Exception:  # noqa: BLE001  # noqa: swallow（scope 查不到=按单模型冷却）
-        pass
+    k, keys = _cooldown_keys(model, provider, reason)
     ev = _FAILURE.classify(reason or "")
     if ev.kind == _FAILURE.CONTEXT_OVERFLOW:
         # 上下文/请求体超长是调用方该压缩或裁剪输入，不是模型故障：不冷却。
         return 0
     is_rate = ev.kind == _FAILURE.RATE_LIMITED or "429" in str(reason or "")
-    m_cool = re.search(r"cool=(\d+)", str(reason or ""))
-    cool = 0
-    if m_cool:
-        cool = min(max(int(m_cool.group(1)), 2), 3600)
-    elif ev.retry_after_s:
-        # 上游自己给的恢复时间：Retry-After / "resets in ~6 min" /
-        # "try again in 30 seconds"。有精确值就不走猜测阶梯。
-        cool = min(max(int(ev.retry_after_s), 2), 3600)
-    else:
-        # 兜底兼容旧的 resets-in 解析（_FAILURE 没覆盖到的写法）。
-        m_reset = re.search(
-            r"resets?\s+in\s+~?\s*(\d+)\s*(min|minute|minutes|s|sec|secs|seconds)",
-            str(reason or ""), re.I)
-        if m_reset:
-            _n = int(m_reset.group(1))
-            _unit = m_reset.group(2).lower()
-            cool = min(max(_n * 60 if _unit.startswith("min") else _n, 2), 3600)
+    cool = _explicit_cooldown_s(ev, reason)
+    fast = _fast_429()
     wait = 0
     with _Locked():
         st = _prune(_read())
@@ -1661,89 +1760,21 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
             # 换模型——这正是"一个临时 429 就把整家关掉"的来源。限流次数
             # 单独记在 `rate_fails` 里，只用于 RPD 耗尽升级判断。
             if is_rate:
-                if cool:
-                    # 上游/计划层明确给了恢复时间（Retry-After、resets in、cool=N）：
-                    # 精确优先、不抖，不能被自适应间距覆盖。
-                    w = cool
-                else:
-                    rn_now = int(rec.get("rate_fails") or 0) + 1
-                    if _fast_429():
-                        # 并发池：短暂 429 只软等 3~8s，连续撞墙才缓慢升级
-                        try:
-                            from agent_stack.gateways.model import supply as _SUP
-                            sp = float(_SUP.spacing_s(model) or 0)
-                        except Exception:  # noqa: swallow
-                            sp = 0.0
-                        base = max(3.0, min(8.0, (sp or 4.0) * 0.6))
-                        w = int(min(45, base * (1.6 ** max(0, rn_now - 1))))
-                        if _jitter_on():
-                            w = max(2, int(w * (0.8 + random.random() * 0.4)))
-                    else:
-                        try:
-                            from agent_stack.gateways.model import supply as _SUP
-                            sp = float(_SUP.spacing_s(model) or 0)
-                        except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
-                            sp = 0.0
-                        w = int(max(15, min(120, sp * 1.25))) if sp else 45
-                        # jitter ±20%（业界标配：指数退避+jitter，Portkey/AI Advances
-                        # 2026）：多 topic 撞同一上游时若冷却宽度全等，会同一秒一起
-                        # 到期重试——惊群把刚恢复的上游再打挂。
-                        if _jitter_on():
-                            w = int(w * (0.8 + random.random() * 0.4))
                 rn = int(rec.get("rate_fails") or 0) + 1
-                # RPD 感知（2026-11-12）：rateplan 声明了 rpd 的家（OpenRouter
-                # 免费层 50/天、Groq 1000/天），分钟级 429 冷却只会反复撞墙
-                # 直到当日重置——冷却拉长到重置点（精确值不抖，封顶 24h）。
-                # 只在**当日第 3 次起**的 429 才升级：单次 429 多半是 RPM
-                # 抖动（把 groq 冻到午夜是灾难），连续撞墙才是额度见底的证据。
-                try:
-                    from . import rateplan as _RP
-                    _rc = _RP.rpd_cooldown_seconds(model, provider or "gateway")
-                    if _rc and rn >= (6 if _fast_429() else 3):
-                        w = max(w, min(_rc, 86400))
-                except Exception:  # noqa: BLE001  # noqa: swallow（计划层读不到：按原宽度冷却）
-                    pass
+                w = _rate_limit_cooldown(rec, model, cool, fast)
+                w = _rpd_rate_cooldown(model, provider, rn, fast, w)
                 rec.update({"fails": int(rec.get("fails") or 0),
-                            "rate_fails": rn, "cooldown_until": now + w,
-                            "last_fail": stored_reason, "last_at": now})
+                             "rate_fails": rn, "cooldown_until": now + w,
+                             "last_fail": stored_reason, "last_at": now})
                 ents[kk] = rec
                 if kk == k:
                     wait = w
                 continue
-            w = cool if cool else steps[step]
-            if not cool and _jitter_on():
-                # 同上：阶梯冷却也 jitter ±20%（Retry-After/计划窗的精确
-                # cool 不抖——那是上游的明确指示，不是我们猜的）。
-                w = int(w * (0.8 + random.random() * 0.4))
-            if not cool and "http 404" in str(reason or "").lower():
-                # 404 = 模型 id 在这家不存在（id 漂移/下架），是**配置错误**
-                # 不是抖动：首败即长冻 4h（不抖），等探测重建 rank 表自然
-                # 复活。45-420s 阶梯会让死 id 每天回炉 200+ 次——2026-11-15
-                # 实测 48h 37 次 404 全是固定浪费（openai/gpt-5.6-luna 一家
-                # 9 次）。宽度盖过通用 12 连败隔离的启动成本。
-                w = max(w, 14400)
-            # **真无响应的升级**（2026-12-26）：连续 3 次失败且最近一次是
-            # 超时/无首 token，从 5 分钟起翻倍，封顶 1 小时。之前超时混在
-            # 通用阶梯里要等到第 12 次（约 7 分钟一轮）才长隔离——"真没
-            # 响应也不会关"由此而来。一次超时仍只按普通短冷却，不误杀偶发慢。
-            if ev.kind == _FAILURE.UNRESPONSIVE and n >= 3:
-                w = max(w, min(3600, 300 * (n - 2)))
-            # **坏回答的持久隔离**：429 是"忙"，等几十秒就好；但一个模型
-            # 连续 6 次返回音频标签 / 空正文 / 无法解析的 JSON，就不是抖动，
-            # 而是这条上游路径真的给不出东西。7 分钟阶梯会让它每 7 分钟
-            # 回来一次、把整个候选环拖慢（实测 o3-mini 单日失败 54 次）。
-            # 从第 6 次起逐步拉长到 6 小时；成功一次 n 清零，自动回归。
-            if n >= 6 and _bad_model_reason(reason):
-                w = max(w, min(6 * 3600, 900 * (n - 5)))
-            elif n >= 12:
-                # 通用长隔离：连续 12 次非 429 失败且中间没有一次成功，
-                # 不管是 502/超时/连接错误，这条候选都已经不值得每 7 分钟
-                # 再试一次。成功一次 n 清零，自动回归。
-                w = max(w, min(6 * 3600, 600 * (n - 11)))
+            w = _failure_cooldown(n, step, steps, cool, ev, reason)
             rec.update({"fails": n, "rate_fails": 0,
-                        "cooldown_until": now + w,
-                        "last_fail": stored_reason,
-                        "last_at": now})
+                         "cooldown_until": now + w,
+                         "last_fail": stored_reason,
+                         "last_at": now})
             ents[kk] = rec
             if kk == k:
                 wait = w

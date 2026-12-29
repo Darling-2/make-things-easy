@@ -135,7 +135,7 @@ $ python3 eval/schema_sync.py --self-test
 ### 8.2 评测装置复核
 - `eval/scorer.py`：`score_case` 拆分为低复杂度 helper，重构前后 JSON 与文本输出**逐字节一致**，基线数字保持：`cases=20, json_valid_rate=1.0, verdict_agreement=0.45, gate_decision_agreement=0.5, defect_recall=0.5, false_positive_rate=0.0, field_coverage=0.7375, path_anchor_rate=0.3333, line_unverifiable_rate=1.0, route_to_valid_rate=0.95, evidence_coverage_mean=0.7994`；`_score_unresolved` 改看归一后 `verdict`，打补丁后 `CHK-neg-unresolved-string` 案例由失败转为 `ok`。
 - `eval/schema_sync.py --self-test`：自测改为独立于仓库现状的合成基线负向自测（注入缺 `severity`/`repro` 的 `final_review` 副本应报 1 项且基线全绿）；在**未打补丁主工作区**实测：自测行通过，随后当前一致性检查按预期报 5 项漂移并以 1 退出（agents `complete/evidence_coverage/uncertainties`；final_review 顶层 `complete/evidence_coverage/route_to/uncertainties` 且 defects 缺 `category/repro/severity`；checker.md 顶层缺 `complete/evidence_coverage/uncertainties` 且 route_to 仍有 `scribe`）；在**打补丁副本**中 `--self-test` 自测与当前检查均通过（exit 0），四份 schema 一致。
-- `eval/replay.py`：修正 `--live` 重复发送 `GATE_SYS`；live 记录补存 `material/expected/role/system` 以便重算指标；[eval/README.md](eval/README.md) 与 [EVAL_CASES.md](EVAL_CASES.md) 路径/命令统一。
+- `eval/replay.py`：修正 `--live` 重复发送 `GATE_SYS`；live 记录补存 `material/expected/role/system` 以便重算指标；评测装置已落地到产品测试区 [eval/prompt_eval/README.md](../../../eval/prompt_eval/README.md)（原 `docs/research/prompt-eval-20261229/eval/` 目录已迁走）与 [EVAL_CASES.md](EVAL_CASES.md) 路径/命令统一。
 - `defect_anchors` 在 golden 案例上标出 4 条不可定位缺陷：`E1-neg-fabricated-fileline`→`src/rate_limit.py:999`、`E1-neg-wrong-pass-with-blocker`→`src/limiter.py:31`、`F1-neg-minor-as-blocker`→`docs/api.md:12`、`CHK-neg-route-to-scribe`→`docs/api.md:1`。
 
 ### 8.3 补丁副本与闸门复验

@@ -203,8 +203,15 @@ def build_material(*, topic: str, goal: str, workspace: Path,
         "副本与真实工作区隔离，真实工作区物理只读\n"
         "- **不能改真实工作区的任何东西**；验收命令要核的是产物，不是改系统\n\n"
         "# 输出\n"
-        '只输出 JSON：{"verdict":"pass|reject","confidence":0.0,'
-        '"defects":[{"where":"文件:行号","what":"问题","fix":"怎么改"}],'
+        "只输出 JSON（字段口径与 ops/checker.py 的 GATE_SCHEMA 一致；"
+        "终审用 pass|reject 词汇）：\n"
+        '{"verdict":"pass|reject","route_to":"","confidence":0.0,'
+        '"evidence_coverage":0.0,"complete":true,'
+        '"uncertainties":[],'
+        '"defects":[{"where":"文件:行号","what":"问题","fix":"怎么改",'
+        '"severity":"blocker|major|minor",'
+        '"category":"correctness|security|coupling|testability|scope|performance|docs|conflict|duplication|reuse",'
+        '"repro":{"cmd":"复现命令","steps":[],"expected":"期望","actual":"实际"}}],'
         '"reasons":[],"unresolved":[],"suggestions":[]}'
     )
     return "\n\n".join(parts)

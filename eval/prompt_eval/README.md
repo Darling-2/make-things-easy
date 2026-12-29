@@ -1,7 +1,7 @@
 # prompt-eval —— 角色提示词与 Checker 输出质量的评测装置
 
-> 位置：`docs/research/prompt-eval-20261229/eval/`（本次调研交付目录；落地产品测试区时建议迁到
-> `eval/prompt_eval/`）。**离线优先**：默认不调模型、不花钱、不碰运行态。
+> 位置：`eval/prompt_eval/`（已从调研目录 `docs/research/prompt-eval-20261229/eval/`
+> 迁入产品测试区；单测入口 `tests/unit/test_prompt_eval.py`）。**离线优先**：默认不调模型、不花钱、不碰运行态。
 > 以下命令均在仓库根目录执行（本机用 `conda run -n make-things-easy python`）。
 
 ## 为什么有这个装置
@@ -27,22 +27,22 @@ checker（`ops/checker.py` 的提示词与归一规则）、控制面闸门（C1
 
 ```bash
 # 1) 离线重放（默认）：不调模型，几秒出结果
-conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/replay.py
+conda run -n make-things-easy python eval/prompt_eval/replay.py
 
 # 2) 只看汇总并落 JSON
-conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/scorer.py --json /tmp/prompt-eval.json
+conda run -n make-things-easy python eval/prompt_eval/scorer.py --json /tmp/prompt-eval.json
 
 # 3) 单家族降级口径（阈值 0.75 而不是 0.5）
-conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/scorer.py --degraded
+conda run -n make-things-easy python eval/prompt_eval/scorer.py --degraded
 
 # 4) 四份 schema 副本一致性闸（负向自测用合成基线，不依赖当前仓库是否漂移；
 #    随后仍照常检查当前仓库：未打补丁现状会列出 5 项漂移并以 1 退出，打补丁后为 0）
-conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/schema_sync.py --self-test
+conda run -n make-things-easy python eval/prompt_eval/schema_sync.py --self-test
 
 # 5) live 回放（要凭据、烧钱；不改路由、不改 frozen；实测 system 只发一次 GATE_SYS）
-conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/replay.py \
+conda run -n make-things-easy python eval/prompt_eval/replay.py \
     --live --model <模型> --out live.jsonl
-conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/replay.py \
+conda run -n make-things-easy python eval/prompt_eval/replay.py \
     --input live.jsonl     # 事后重算，不用再花钱
 ```
 

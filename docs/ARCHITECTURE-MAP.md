@@ -154,7 +154,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `ops/privacy.py` | 发布前密钥/个人信息扫描（`scripts/privacy-scan.py` 的核心） |
 | `ops/loopd.py` / `manager.py` | 常驻壳与管理巡检 |
 | `ops/dispatch.py` / `verdicts.py` / `ledger_rotate.py` | 派发、结论校验、账本轮转 |
-| `apps/console.py`、`apps/cockpit.py`、`apps/diagnostics.py`、`apps/config_cli.py`、`apps/bootstrap.py`、`apps/onboarding.py`、`apps/swarm_doctor.py`、`apps/swarm_views.py` | 控制台数据层、驾驶舱、体检、配置 CLI、引导、Swarm 诊断/视图 |
+| `apps/console.py`、`apps/cockpit.py`、`apps/diagnostics.py`（共享原语 `diagnostics_common.py`、检查组 `diagnostics_checks.py`）、`apps/config_cli.py`、`apps/bootstrap.py`、`apps/onboarding.py`、`apps/swarm_doctor.py`、`apps/swarm_views.py` | 控制台数据层、驾驶舱、体检、配置 CLI、引导、Swarm 诊断/视图 |
 
 ## 4. 一次任务的拓扑
 

@@ -13,12 +13,14 @@
 > Agent Card 在配置 CARD_URL 时显式声明 supportedInterfaces（`/v1/a2a`，
 > 可用 `AGENT_STACK_CARD_A2A_URL` 覆盖）；`a2a_client` 修复 v1 兼容：解包
 > `SendMessageResponse` 的 `{"task"}`/`{"message"}`、v1 发送 ROLE_USER+纯
-> text part、`TASK_STATE_*` 的 completed/终态归一、StreamResponse 包装识别。
+> text part、`TASK_STATE_*` 的 completed/终态归一、StreamResponse 包装识别；
+> 协议线形状/方言辅助拆到 `gateways/external/a2a_wire.py`（`a2a_client.py`
+> 1534→1468 行，回到 1500 行阈值内）。
 > 测试：`test_agent_gateway` 增 A2A 服务端自环/幂等/取消/错误码/卡片声明，
 > `test_swarm_a2a_client` 增 v1 包装与请求形状断言；`integration-harness`
 > 38→43 项（A2A 服务端自环）。全量回归 **327 通过 / 0 失败 / 30 跳过**；
-> lint 478 文件、docscheck、arch-map、entrypoint、test-architecture 50/0、
-> privacy-scan 1032 文件 0 命中全绿。
+> lint 479 文件、docscheck、arch-map、entrypoint、test-architecture 50/0、
+> privacy-scan 1033 文件 0 命中全绿。
 
 > **2026-12-29 四方向外部调研 P0/P1 落地批次（本地提交，未 push）**：
 > ① 可靠性（docs/research/reliability-20261229）：批量 Unit 更新（cas_many/reopen_many/

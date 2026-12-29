@@ -78,6 +78,15 @@ from agent_stack.gateways.external.a2a_guard import (
 )
 from agent_stack.gateways.external.agent_card import (
     A2A_PROTOCOL_VERSION, WELL_KNOWN_PATH)
+from agent_stack.gateways.external.a2a_wire import (
+    A2A_PROTOCOL_ENV,
+    _protocol_dialect,
+    _rpc_headers,
+    _rpc_method,
+    canonical_state,
+    unwrap_result,
+    unwrap_stream_result,
+)
 from agent_stack.gateways.external.triggers import NormalizedRequest
 from agent_stack.gateways.message.flows import a2a_subject
 
@@ -97,28 +106,6 @@ OAUTH_CLIENT_ID_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_ID"
 OAUTH_CLIENT_SECRET_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_SECRET"
 #: token 响应没给 expires_in 时的保守缓存秒数（不猜长命）。
 _OAUTH_DEFAULT_TTL = 60.0
-#: A2A v1.0 JSON-RPC 方法名；v0.2 斜杠方法仍作为兼容回退。
-_V1_RPC_METHODS = {
-    "message/send": "SendMessage",
-    "message/stream": "SendStreamingMessage",
-    "tasks/get": "GetTask",
-    "tasks/cancel": "CancelTask",
-    "tasks/resubscribe": "ResubscribeTask",
-    "tasks/pushNotificationConfig/set": "SetTaskPushNotificationConfig",
-    "tasks/pushNotificationConfig/get": "GetTaskPushNotificationConfig",
-    "tasks/pushNotificationConfig/list": "ListTaskPushNotificationConfigs",
-    "tasks/pushNotificationConfig/delete": "DeleteTaskPushNotificationConfig",
-}
-#: 强制协议方言的测试/部署开关：auto（默认，按 card 协商）/v1/v0.2。
-A2A_PROTOCOL_ENV = "AGENT_STACK_A2A_PROTOCOL"
-
-
-def canonical_state(state: str) -> str:
-    """A2A 状态归一：v1 ``TASK_STATE_*`` 与 v0.2 小写映射到同一词表。"""
-    text = str(state or "").strip().lower()
-    if text.startswith("task_state_"):
-        text = text[len("task_state_"):].replace("_", "-")
-    return {"cancelled": "canceled"}.get(text, text)
 
 
 @dataclass
@@ -739,35 +726,6 @@ def fetch_card(base_url: str, *, timeout: float = DEFAULT_TIMEOUT,
     return validate_card(raw, source_url=card_url)
 
 
-def _protocol_dialect(card: RemoteCard) -> str:
-    """返回 v1 / v0.2；显式环境开关优先，否则按 card 版本/接口协商。"""
-    forced = os.environ.get(A2A_PROTOCOL_ENV, "").strip().lower()
-    if forced in {"v1", "1", "1.0", "1.0.1", "new", "pascal"}:
-        return "v1"
-    if forced in {"v0.2", "0.2", "legacy", "slash"}:
-        return "v0.2"
-    version = str(card.protocol_version or "")
-    if version.startswith("1."):
-        return "v1"
-    for interface in card.supported_interfaces:
-        if str(interface.get("protocolVersion", "")).startswith("1."):
-            return "v1"
-    return "v0.2"
-
-
-def _rpc_method(card: RemoteCard, method: str) -> str:
-    if _protocol_dialect(card) != "v1":
-        return method
-    return _V1_RPC_METHODS.get(method, method)
-
-
-def _rpc_headers(card: RemoteCard) -> dict:
-    if _protocol_dialect(card) != "v1":
-        return {}
-    version = card.protocol_version or A2A_PROTOCOL_VERSION
-    return {"A2A-Version": version}
-
-
 def _rpc(card: RemoteCard, method: str, params: dict, *,
          timeout: float, token_env: str,
          oauth_client_id_env: str = "",
@@ -819,23 +777,10 @@ def _parts_text(parts) -> list[str]:
     return out
 
 
-def _unwrap_result(result: dict) -> dict:
-    """v1 SendMessageResponse：``{"task": ...}`` / ``{"message": ...}``
-    包装解到内层对象；旧版直接 Task/Message 形状原样返回。"""
-    task = result.get("task")
-    if isinstance(task, dict):
-        return task
-    message = result.get("message")
-    if isinstance(message, dict) and "status" not in result \
-            and "parts" not in result:
-        return message
-    return result
-
-
 def _normalize_result(card: RemoteCard, result: dict, *,
                       skill_id: str = "", message_id: str = "") -> A2AResult:
     """Task 或 Message 形状 → A2AResult。认不出形状当场报错。"""
-    result = _unwrap_result(result)
+    result = unwrap_result(result)
     kind = _text(result.get("kind"))
     if kind == "message" or ("parts" in result and "status" not in result):
         return A2AResult(
@@ -1082,20 +1027,9 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     return normalized
 
 
-def _unwrap_stream_result(result: dict) -> dict:
-    """v1 StreamResponse（task/statusUpdate/artifactUpdate/message）→
-    旧 kind 形状；无法识别的形状原样返回交给后续严格校验。"""
-    for key, kind in (("task", ""), ("statusUpdate", "status-update"),
-                      ("artifactUpdate", "artifact-update")):
-        inner = result.get(key)
-        if isinstance(inner, dict):
-            return {**inner, "kind": kind} if kind else inner
-    return result
-
-
 def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
     """一条 SSE result → A2AStreamEvent。认不出形状当场报错。"""
-    result = _unwrap_stream_result(result)
+    result = unwrap_stream_result(result)
     kind = _text(result.get("kind"))
     if kind == "artifact-update":
         artifact = result.get("artifact")

@@ -138,7 +138,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `plugins/agent_stack/__init__.py` | 9 个 `stack_*` 工具 |
 | `scripts/agent-gateway.py` | 面向任意系统/agent 的 HTTP 接口（:9300） |
 | `scripts/agent-inbox.py` | 系统外 agent 的信箱命令行（取任务/写结果） |
-| `gateways/external/triggers.py`、`trigger_ledger.py`、`a2a_push.py`、`a2a_client.py`、`a2a_guard.py`、`a2a_server.py` | 多触发源 intake、触发账本、A2A 双向推送/客户端、服务端 JSON-RPC 协议翻译与 URL/SSRF 守卫 |
+| `gateways/external/triggers.py`、`trigger_ledger.py`、`a2a_push.py`、`a2a_client.py`、`a2a_wire.py`、`a2a_guard.py`、`a2a_server.py` | 多触发源 intake、触发账本、A2A 双向推送/客户端、线形状与方言辅助、服务端 JSON-RPC 协议翻译与 URL/SSRF 守卫 |
 | `apps/a2a_endpoint.py` | A2A 服务端回调接线（外部提交/任务视图/取消/ListTasks、Agent Card 接口地址派生） |
 | `gateways/mcp.py` | MCP 客户端/工具注入（声明式沙箱字段） |
 

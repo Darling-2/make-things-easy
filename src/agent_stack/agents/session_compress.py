@@ -342,6 +342,125 @@ class SessionCompressor:
             self.events.append(event)
             return list(messages), event
 
+    def _trim_stage(self, original: list[dict], tokens: int, ratio: float,
+                    hygiene: bool, force_hygiene: bool):
+        trimmed, n_trim = trim_tool_results(
+            original, keep_recent=2 if hygiene else 4)
+        after_trim = estimate_messages(trimmed)
+        trim_ratio = after_trim / max(1, self.window)
+        base_event = {"before": tokens, "after_trim": after_trim,
+                      "trimmed": n_trim, "ratio": round(ratio, 3),
+                      "hygiene": hygiene}
+        if n_trim:
+            self.trims += 1
+        # ② 修剪后已回到阈值内：免费收工，不调摘要模型。
+        # 上游明确报上下文超长（force_hygiene）时不走这条：即使估算没到
+        # 卫生线也要真的摘要一次，否则重试还是同一份超长请求。
+        if hygiene and not force_hygiene:
+            if trim_ratio < self.hygiene_threshold:
+                event = {"action": "trim", "reason": "below_hygiene",
+                         "changed": bool(n_trim), **base_event}
+                self.last_reason = "trimmed"
+                self.events.append(event)
+                return trimmed, n_trim, after_trim, base_event, event
+        elif not hygiene and trim_ratio < self.main_threshold:
+            event = {"action": "trim", "reason": "below_main",
+                     "changed": bool(n_trim), **base_event}
+            self.last_reason = "trimmed"
+            self.events.append(event)
+            return trimmed, n_trim, after_trim, base_event, event
+        return trimmed, n_trim, after_trim, base_event, None
+
+    def _unavailable_event(self, now: float, n_trim: int,
+                           base_event: dict) -> dict | None:
+        # ③ 冷却中：主阈值不再调模型；卫生线也只剩免费修剪。
+        if self._in_cooldown(now):
+            event = {"action": "trim" if n_trim else "skip",
+                     "reason": "cooldown",
+                     "cooldown_until": self._cooldown_until,
+                     "changed": bool(n_trim), **base_event}
+            self.skips += 1
+            self.last_reason = "cooldown"
+            self.events.append(event)
+            return event
+        # ④ 摘要模型窗口必须 ≥ 主模型；没有摘要器则只能修剪。
+        if self.summarizer is None:
+            event = {"action": "trim" if n_trim else "skip",
+                     "reason": "no_summarizer", "changed": bool(n_trim),
+                     **base_event}
+            self.skips += 1
+            self.last_reason = "no_summarizer"
+            self.events.append(event)
+            return event
+        if self.summary_window is not None \
+                and self.summary_window < self.window:
+            event = {"action": "trim" if n_trim else "skip",
+                     "reason": "summary_model_window_too_small",
+                     "summary_window": self.summary_window,
+                     "changed": bool(n_trim), **base_event}
+            self.skips += 1
+            self.last_reason = "summary_model_window_too_small"
+            self.events.append(event)
+            return event
+        return None
+
+    def _summary_split(self, trimmed: list[dict], force_hygiene: bool):
+        # ⑤ 切分：头部系统提示 + 待摘要中段 + 受保护尾部（工具调用成对）。
+        head_len = 0
+        while head_len < len(trimmed) \
+                and str(trimmed[head_len].get("role") or "") == "system":
+            head_len += 1
+        protect = self.protect_tail
+        if force_hygiene:
+            # 上游已经报超长：尾部保护不能把整段会话都罩住（否则永远无段可压）。
+            protect = min(protect, max(2, len(trimmed) // 2))
+        tail_start = max(head_len, len(trimmed) - protect)
+        # 尾部保护最多 20 条，但不能自己撑爆窗口：超过窗口 40% 就从
+        # 前端收缩（保留至少最后 1 条），否则永远没有可摘要的中段。
+        max_tail = max(1, int(self.window * 0.4))
+        while tail_start < len(trimmed) - 1 \
+                and estimate_messages(trimmed[tail_start:]) > max_tail:
+            tail_start += 1
+        while tail_start > head_len \
+                and str(trimmed[tail_start].get("role") or "") == "tool":
+            tail_start -= 1
+        if tail_start <= head_len:
+            return None, None, None, "tail_only", {}
+        head = trimmed[:head_len]
+        middle = trimmed[head_len:tail_start]
+        tail = trimmed[tail_start:]
+        tail_tokens = estimate_messages(tail)
+        if tail_tokens >= int(self.window * 0.9):
+            return head, middle, tail, "tail_too_large", {
+                "tail_tokens": tail_tokens}
+        return head, middle, tail, "", {}
+
+    def _request_summary(self, request: str, budget: int, now: float,
+                         n_trim: int, base_event: dict):
+        # ⑥ 调摘要器（失败不丢消息，进冷却阶梯）。
+        try:
+            summary = self.summarizer(request, budget)
+        except Exception as exc:  # noqa: BLE001（摘要器失败/超时：原消息保留，进冷却）
+            info = self._record_failure(
+                f"summarizer:{type(exc).__name__}", now)
+            event = {"action": "trim" if n_trim else "skip",
+                     "reason": "summary_failed",
+                     "error": f"{type(exc).__name__}: {exc}"[:200],
+                     "changed": bool(n_trim), **base_event, **info}
+            self.last_reason = "summary_failed"
+            self.events.append(event)
+            return "", event
+        text = str(summary or "").strip() if isinstance(summary, str) else ""
+        if not text:
+            info = self._record_failure("summarizer:empty", now)
+            event = {"action": "trim" if n_trim else "skip",
+                     "reason": "summary_empty", "changed": bool(n_trim),
+                     **base_event, **info}
+            self.last_reason = "summary_empty"
+            self.events.append(event)
+            return "", event
+        return text, None
+
     def _maybe_compress(self, messages: list[dict], *,
                         force_hygiene: bool) -> tuple[list[dict], dict | None]:
         original = list(messages or [])
@@ -369,117 +488,27 @@ class SessionCompressor:
             return _skip("empty")
 
         # ① 免费动作：先修剪旧工具结果（保留最近若干条；卫生线更狠）。
-        trimmed, n_trim = trim_tool_results(
-            original, keep_recent=2 if hygiene else 4)
-        after_trim = estimate_messages(trimmed)
-        trim_ratio = after_trim / max(1, self.window)
-        base_event = {"before": tokens, "after_trim": after_trim,
-                      "trimmed": n_trim, "ratio": round(ratio, 3),
-                      "hygiene": hygiene}
-        if n_trim:
-            self.trims += 1
+        trimmed, n_trim, after_trim, base_event, trim_event = self._trim_stage(
+            original, tokens, ratio, hygiene, force_hygiene)
+        if trim_event is not None:
+            return trimmed, trim_event
 
-        # ② 修剪后已回到阈值内：免费收工，不调摘要模型。
-        # 上游明确报上下文超长（force_hygiene）时不走这条：即使估算没到
-        # 卫生线也要真的摘要一次，否则重试还是同一份超长请求。
-        if hygiene and not force_hygiene:
-            if trim_ratio < self.hygiene_threshold:
-                event = {"action": "trim", "reason": "below_hygiene",
-                         "changed": bool(n_trim), **base_event}
-                self.last_reason = "trimmed"
-                self.events.append(event)
-                return trimmed, event
-        elif not hygiene and trim_ratio < self.main_threshold:
-            event = {"action": "trim", "reason": "below_main",
-                     "changed": bool(n_trim), **base_event}
-            self.last_reason = "trimmed"
-            self.events.append(event)
-            return trimmed, event
+        unavailable = self._unavailable_event(now, n_trim, base_event)
+        if unavailable is not None:
+            return trimmed, unavailable
 
-        # ③ 冷却中：主阈值不再调模型；卫生线也只剩免费修剪。
-        if self._in_cooldown(now):
-            event = {"action": "trim" if n_trim else "skip",
-                     "reason": "cooldown",
-                     "cooldown_until": self._cooldown_until,
-                     "changed": bool(n_trim), **base_event}
-            self.skips += 1
-            self.last_reason = "cooldown"
-            self.events.append(event)
-            return trimmed, event
+        head, middle, tail, split_reason, extra = self._summary_split(
+            trimmed, force_hygiene)
+        if split_reason:
+            return _skip(split_reason, changed=bool(n_trim),
+                         extra={**base_event, **extra})
 
-        # ④ 摘要模型窗口必须 ≥ 主模型；没有摘要器则只能修剪。
-        if self.summarizer is None:
-            event = {"action": "trim" if n_trim else "skip",
-                     "reason": "no_summarizer", "changed": bool(n_trim),
-                     **base_event}
-            self.skips += 1
-            self.last_reason = "no_summarizer"
-            self.events.append(event)
-            return trimmed, event
-        if self.summary_window is not None \
-                and self.summary_window < self.window:
-            event = {"action": "trim" if n_trim else "skip",
-                     "reason": "summary_model_window_too_small",
-                     "summary_window": self.summary_window,
-                     "changed": bool(n_trim), **base_event}
-            self.skips += 1
-            self.last_reason = "summary_model_window_too_small"
-            self.events.append(event)
-            return trimmed, event
-
-        # ⑤ 切分：头部系统提示 + 待摘要中段 + 受保护尾部（工具调用成对）。
-        head_len = 0
-        while head_len < len(trimmed) \
-                and str(trimmed[head_len].get("role") or "") == "system":
-            head_len += 1
-        protect = self.protect_tail
-        if force_hygiene:
-            # 上游已经报超长：尾部保护不能把整段会话都罩住（否则永远无段可压）。
-            protect = min(protect, max(2, len(trimmed) // 2))
-        tail_start = max(head_len, len(trimmed) - protect)
-        # 尾部保护最多 20 条，但不能自己撑爆窗口：超过窗口 40% 就从
-        # 前端收缩（保留至少最后 1 条），否则永远没有可摘要的中段。
-        max_tail = max(1, int(self.window * 0.4))
-        while tail_start < len(trimmed) - 1 \
-                and estimate_messages(trimmed[tail_start:]) > max_tail:
-            tail_start += 1
-        while tail_start > head_len \
-                and str(trimmed[tail_start].get("role") or "") == "tool":
-            tail_start -= 1
-        if tail_start <= head_len:
-            return _skip("tail_only", changed=bool(n_trim), extra=base_event)
-        head = trimmed[:head_len]
-        middle = trimmed[head_len:tail_start]
-        tail = trimmed[tail_start:]
-        tail_tokens = estimate_messages(tail)
-        if tail_tokens >= int(self.window * 0.9):
-            return _skip("tail_too_large", changed=bool(n_trim),
-                         extra={**base_event, "tail_tokens": tail_tokens})
-
-        # ⑥ 调摘要器（失败不丢消息，进冷却阶梯）。
         budget = summary_budget(self.window)
         request = _summary_request(head + middle, self.window)
-        try:
-            summary = self.summarizer(request, budget)
-        except Exception as exc:  # noqa: BLE001（摘要器失败/超时：原消息保留，进冷却）
-            info = self._record_failure(
-                f"summarizer:{type(exc).__name__}", now)
-            event = {"action": "trim" if n_trim else "skip",
-                     "reason": "summary_failed",
-                     "error": f"{type(exc).__name__}: {exc}"[:200],
-                     "changed": bool(n_trim), **base_event, **info}
-            self.last_reason = "summary_failed"
-            self.events.append(event)
-            return trimmed, event
-        text = str(summary or "").strip() if isinstance(summary, str) else ""
-        if not text:
-            info = self._record_failure("summarizer:empty", now)
-            event = {"action": "trim" if n_trim else "skip",
-                     "reason": "summary_empty", "changed": bool(n_trim),
-                     **base_event, **info}
-            self.last_reason = "summary_empty"
-            self.events.append(event)
-            return trimmed, event
+        text, fail_event = self._request_summary(
+            request, budget, now, n_trim, base_event)
+        if fail_event is not None:
+            return trimmed, fail_event
 
         merged = _compose(head, text, tail)
         after = estimate_messages(merged)

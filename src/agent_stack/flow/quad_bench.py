@@ -538,6 +538,71 @@ def _bootstrap_ci(diffs: list[float], *, seed: int = _BOOTSTRAP_SEED) -> list:
             round(means[int(0.975 * (len(means) - 1))], 4)]
 
 
+def _tasks_by_arm(rows: list[dict]
+                  ) -> dict[str, dict[str, list[dict]]]:
+    by_task: dict[str, dict[str, list[dict]]] = {}
+    for row in rows:
+        by_task.setdefault(str(row["task_id"]), {}).setdefault(
+            str(row["arm"]), []).append(row)
+    return by_task
+
+
+def _paired_diffs(by_task: dict[str, dict[str, list[dict]]], arm: str,
+                  baseline: str) -> list[float]:
+    diffs: list[float] = []
+    for per_arm in by_task.values():
+        if arm in per_arm and baseline in per_arm:
+            diffs.append(
+                statistics.fmean(float(r["score"]) for r in per_arm[arm])
+                - statistics.fmean(float(r["score"]) for r in per_arm[baseline]))
+    return diffs
+
+
+def _arm_summary(arm_rows: list[dict], diffs: list[float]) -> dict:
+    known_tokens = [float(r["tokens"]) for r in arm_rows
+                    if _is_number(r.get("tokens"))]
+    successes = sum(bool(r["passed"]) for r in arm_rows)
+    return {
+        "n": len(arm_rows),
+        "n_tasks": len({str(r["task_id"]) for r in arm_rows}),
+        "pass_rate": round(successes / len(arm_rows), 4) if arm_rows else 0,
+        "mean_score": round(statistics.fmean(
+            float(r["score"]) for r in arm_rows), 4) if arm_rows else 0,
+        "mean_tokens": (round(statistics.fmean(known_tokens), 1)
+                        if known_tokens else None),
+        "tokens_per_success": (round(sum(known_tokens) / successes, 1)
+                               if known_tokens and successes else None),
+        "censored": sum(bool(r.get("censored")) for r in arm_rows),
+        "usage_unknown": sum(bool(r.get("usage_unknown"))
+                             for r in arm_rows),
+        "paired_score_diff_vs_baseline": (
+            round(statistics.fmean(diffs), 4) if diffs else None),
+        "paired_diff_ci95": _bootstrap_ci(diffs),
+        "paired_n": len(diffs),
+    }
+
+
+def _family_summaries(rows: list[dict], baseline: str) -> dict[str, dict]:
+    """per-family 配对差（breadth 应赢、coupled 不应输太多——诊断面）。"""
+    families: dict[str, dict] = {}
+    for family in sorted({str(r.get("family") or "") for r in rows}):
+        fam_rows = [r for r in rows if str(r.get("family") or "") == family]
+        fam_tasks = _tasks_by_arm(fam_rows)
+        fam_out = {}
+        for arm in sorted({str(r["arm"]) for r in fam_rows}):
+            if arm == baseline:
+                continue
+            diffs = _paired_diffs(fam_tasks, arm, baseline)
+            fam_out[arm] = {
+                "paired_n": len(diffs),
+                "paired_score_diff_vs_baseline": (
+                    round(statistics.fmean(diffs), 4) if diffs else None),
+                "paired_diff_ci95": _bootstrap_ci(diffs),
+            }
+        families[family] = fam_out
+    return families
+
+
 def paired_summary(rows: list[dict], baseline: str = "single_lead") -> dict:
     """题级配对汇总：同题多 rep 先取均值，题数才是有效样本。
 
@@ -546,66 +611,13 @@ def paired_summary(rows: list[dict], baseline: str = "single_lead") -> dict:
     报告口径闸：fake 混入 live / 已知预算不一致时拒绝汇总出结论。
     """
     audit = require_reportable(rows)
-    by_task: dict[str, dict[str, list[dict]]] = {}
-    for row in rows:
-        by_task.setdefault(str(row["task_id"]), {}).setdefault(
-            str(row["arm"]), []).append(row)
+    by_task = _tasks_by_arm(rows)
     out: dict = {}
     for arm in sorted({str(r["arm"]) for r in rows}):
         arm_rows = [r for r in rows if r["arm"] == arm]
-        diffs = []
-        for per_arm in by_task.values():
-            if arm in per_arm and baseline in per_arm:
-                diffs.append(
-                    statistics.fmean(float(r["score"]) for r in per_arm[arm])
-                    - statistics.fmean(float(r["score"])
-                                       for r in per_arm[baseline]))
-        known_tokens = [float(r["tokens"]) for r in arm_rows
-                        if _is_number(r.get("tokens"))]
-        successes = sum(bool(r["passed"]) for r in arm_rows)
-        out[arm] = {
-            "n": len(arm_rows),
-            "n_tasks": len({str(r["task_id"]) for r in arm_rows}),
-            "pass_rate": round(successes / len(arm_rows), 4) if arm_rows else 0,
-            "mean_score": round(statistics.fmean(
-                float(r["score"]) for r in arm_rows), 4) if arm_rows else 0,
-            "mean_tokens": (round(statistics.fmean(known_tokens), 1)
-                            if known_tokens else None),
-            "tokens_per_success": (round(sum(known_tokens) / successes, 1)
-                                   if known_tokens and successes else None),
-            "censored": sum(bool(r.get("censored")) for r in arm_rows),
-            "usage_unknown": sum(bool(r.get("usage_unknown"))
-                                 for r in arm_rows),
-            "paired_score_diff_vs_baseline": (
-                round(statistics.fmean(diffs), 4) if diffs else None),
-            "paired_diff_ci95": _bootstrap_ci(diffs),
-            "paired_n": len(diffs),
-        }
-    # per-family 配对差（breadth 应赢、coupled 不应输太多——诊断面）
-    families: dict[str, dict] = {}
-    for family in sorted({str(r.get("family") or "") for r in rows}):
-        fam_rows = [r for r in rows if str(r.get("family") or "") == family]
-        fam_tasks: dict[str, dict[str, list[dict]]] = {}
-        for row in fam_rows:
-            fam_tasks.setdefault(str(row["task_id"]), {}).setdefault(
-                str(row["arm"]), []).append(row)
-        fam_out = {}
-        for arm in sorted({str(r["arm"]) for r in fam_rows}):
-            if arm == baseline:
-                continue
-            diffs = [
-                statistics.fmean(float(r["score"]) for r in per[arm])
-                - statistics.fmean(float(r["score"]) for r in per[baseline])
-                for per in fam_tasks.values()
-                if arm in per and baseline in per]
-            fam_out[arm] = {
-                "paired_n": len(diffs),
-                "paired_score_diff_vs_baseline": (
-                    round(statistics.fmean(diffs), 4) if diffs else None),
-                "paired_diff_ci95": _bootstrap_ci(diffs),
-            }
-        families[family] = fam_out
-    out["_families"] = families
+        diffs = _paired_diffs(by_task, arm, baseline)
+        out[arm] = _arm_summary(arm_rows, diffs)
+    out["_families"] = _family_summaries(rows, baseline)
     out["_claim"] = {"capability_claim": audit["capability_claim"],
                      "reasons": audit["withheld_reasons"],
                      "n_tasks": audit["n_tasks"],

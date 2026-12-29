@@ -93,9 +93,7 @@ def _sh(cmd: list[str], timeout: int = 10) -> str:
         return ""
 
 
-def sample() -> dict:
-    s: dict = {"ts": datetime.now().isoformat(timespec="seconds")}
-
+def _mem_sample() -> tuple[int, int, int]:
     total = avail = 0
     try:
         from agent_stack.runtime.platform_resources import memory_status
@@ -116,39 +114,34 @@ def sample() -> dict:
         swap_used = max(0, swap_total - swap_free)
     except Exception:  # noqa: BLE001  # noqa: swallow（非 Linux 没有 /proc/meminfo：swap 格留 0）
         swap_used = 0
-    s["mem_total_mb"] = total
-    s["mem_avail_mb"] = avail
-    s["mem_used_pct"] = round((total - avail) / total * 100, 1) if total else 0
-    s["swap_used_mb"] = swap_used
+    return total, avail, swap_used
 
-    try:
-        du = shutil.disk_usage("/")
-        s["disk_used_pct"] = round(du.used / du.total * 100, 1)
-    except Exception:  # noqa: BLE001
-        s["disk_used_pct"] = None
-    try:
-        s["temp_c"] = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
-    except Exception:  # noqa: BLE001
-        s["temp_c"] = None
-    la = PPROC.loadavg()
-    s["load1"] = round(la[0], 2) if la else None
 
+def _service_fields() -> dict:
     # 服务：一次 systemctl 查全部
     raw = _sh(["systemctl", "--user", "is-active", *SERVICES]).split()
     if len(raw) == len(SERVICES):
-        s["services_down"] = [n for n, st in zip(SERVICES, raw) if st != "active"]
+        down = [n for n, st in zip(SERVICES, raw) if st != "active"]
     else:
-        s["services_down"] = [n for n in SERVICES
-                              if _sh(["systemctl", "--user", "is-active", n]) != "active"]
-    s["services_down_n"] = len(s["services_down"])
-    # 所有服务都报掉线、但没有失败单元 —— 这只可能是采集失败（没有 user bus），
-    # 不是真的全挂了。标记出来，避免 digest 和自愈被假数据带偏。
-    s["collector_suspect"] = (s["services_down_n"] == len(SERVICES))
+        down = [n for n in SERVICES
+                if _sh(["systemctl", "--user", "is-active", n]) != "active"]
+    n_down = len(down)
+    return {
+        "services_down": down,
+        "services_down_n": n_down,
+        # 所有服务都报掉线、但没有失败单元 —— 这只可能是采集失败（没有 user bus），
+        # 不是真的全挂了。标记出来，避免 digest 和自愈被假数据带偏。
+        "collector_suspect": n_down == len(SERVICES),
+    }
 
+
+def _failed_units_n() -> int:
     failed = _sh(["systemctl", "--user", "list-units", "--state=failed",
                   "--no-legend", "--plain"])
-    s["failed_units_n"] = len([l for l in failed.splitlines() if l.strip()])
+    return len([l for l in failed.splitlines() if l.strip()])
 
+
+def _containers_mem_mb() -> int:
     # 容器总内存
     #
     # 单位必须按真表换算。原来的写法是 `unit[-3:]` 再判断 `"GI" in unit`：
@@ -172,8 +165,10 @@ def sample() -> dict:
             total_mb += num * _TO_MB.get(unit, 1.0)
         except Exception:  # noqa: BLE001  # noqa: swallow（某个条目格式不认识就跳过，容器内存合计少算这一个）
             continue
-    s["containers_mem_mb"] = round(total_mb)
+    return round(total_mb)
 
+
+def _queue_sample() -> tuple[int, int]:
     # 队列与 agent
     #
     # 只算"可执行的积压"。message_queue 里有 response 类型的消息——它们本来就
@@ -198,24 +193,55 @@ def sample() -> dict:
                 pending += 1
             else:
                 inert += 1
-    s["queue_pending"] = pending
-    s["queue_inert"] = inert
+    return pending, inert
 
+
+def _agent_procs() -> int | None:
     try:
         procs = PEXEC.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=10)
-        s["agent_procs"] = sum(1 for l in (procs.stdout or "").splitlines()
-                               if "hermes" in l and " -z " in l)
+        return sum(1 for l in (procs.stdout or "").splitlines()
+                   if "hermes" in l and " -z " in l)
     except Exception:  # noqa: BLE001
-        s["agent_procs"] = None
+        return None
 
+
+def _dashboard_ms() -> int | None:
     # 看板响应（证明服务真的能用，不只是 active）
     t0 = time.time()
     try:
         with urllib.request.urlopen("http://127.0.0.1:9200/api/state", timeout=5) as r:
             r.read(64)
-        s["dashboard_ms"] = int((time.time() - t0) * 1000)
+        return int((time.time() - t0) * 1000)
     except Exception:  # noqa: BLE001
-        s["dashboard_ms"] = None
+        return None
+
+
+def sample() -> dict:
+    s: dict = {"ts": datetime.now().isoformat(timespec="seconds")}
+    total, avail, swap_used = _mem_sample()
+    s["mem_total_mb"] = total
+    s["mem_avail_mb"] = avail
+    s["mem_used_pct"] = round((total - avail) / total * 100, 1) if total else 0
+    s["swap_used_mb"] = swap_used
+
+    try:
+        du = shutil.disk_usage("/")
+        s["disk_used_pct"] = round(du.used / du.total * 100, 1)
+    except Exception:  # noqa: BLE001
+        s["disk_used_pct"] = None
+    try:
+        s["temp_c"] = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
+    except Exception:  # noqa: BLE001
+        s["temp_c"] = None
+    la = PPROC.loadavg()
+    s["load1"] = round(la[0], 2) if la else None
+
+    s.update(_service_fields())
+    s["failed_units_n"] = _failed_units_n()
+    s["containers_mem_mb"] = _containers_mem_mb()
+    s["queue_pending"], s["queue_inert"] = _queue_sample()
+    s["agent_procs"] = _agent_procs()
+    s["dashboard_ms"] = _dashboard_ms()
     return s
 
 

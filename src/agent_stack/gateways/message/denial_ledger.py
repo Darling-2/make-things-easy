@@ -280,6 +280,81 @@ def _trend_thresholds(env, *, min_recent=None, factor=None,
     return out, errors
 
 
+def _trend_timed_rows(rows: list[dict]):
+    timed: list[tuple[datetime.datetime, str]] = []
+    bad_ts = 0
+    for r in rows:
+        at = _parse_at(r.get("at"))
+        if at is None:
+            bad_ts += 1
+        else:
+            timed.append((at, str(r.get("category") or "")))
+    return timed, bad_ts
+
+
+def _trend_buckets(timed: list[tuple[datetime.datetime, str]],
+                   anchor: datetime.datetime, win: datetime.timedelta,
+                   n_buckets: int, fmt: str) -> list[dict]:
+    # 小时桶（基线 6 桶 + 近窗 1 桶，窗长非 60 时按窗长切）
+    buckets = []
+    for i in range(n_buckets):
+        end = anchor - win * (n_buckets - 1 - i)
+        start = end - win
+        counts = {c: 0 for c in CATEGORIES}
+        total = 0
+        for at, cat in timed:
+            if start < at <= end:
+                total += 1
+                if cat in counts:
+                    counts[cat] += 1
+        buckets.append({"start_at": start.strftime(fmt),
+                        "end_at": end.strftime(fmt),
+                        "total": total, "by_category": counts,
+                        "recent": i == n_buckets - 1})
+    return buckets
+
+
+def _trend_reason(status: str, burst_hit: bool, surge: bool) -> str:
+    if burst_hit:
+        return "绝对爆发：近窗达爆发阈值"
+    if surge:
+        return "分类激增：近窗达最小量且超基线均值倍数"
+    if status == "unknown":
+        return "基线覆盖不全且未达爆发，激增未知"
+    return ""
+
+
+def _trend_category_stats(cat: str, timed, recent_start, anchor,
+                          baseline_start, hours: float, win_hours: float,
+                          thresholds: dict, complete: bool) -> tuple[dict, str]:
+    recent = sum(1 for at, c in timed
+                 if c == cat and recent_start < at <= anchor)
+    baseline = sum(1 for at, c in timed
+                   if c == cat
+                   and baseline_start < at <= recent_start)
+    per_hour = baseline / hours
+    expected = per_hour * win_hours
+    ratio = (recent / expected) if expected > 0 else None
+    burst_hit = recent >= thresholds["burst"]
+    surge = bool(complete and recent >= thresholds["min_recent"]
+                 and (expected == 0
+                      or recent >= thresholds["factor"] * expected))
+    if burst_hit or surge:
+        status = "triggered"
+    elif not complete and recent >= thresholds["min_recent"]:
+        status = "unknown"
+    else:
+        status = "not_triggered"
+    return {
+        "recent": recent, "baseline_total": baseline,
+        "baseline_per_hour": round(per_hour, 4),
+        "expected_recent": round(expected, 4),
+        "ratio": round(ratio, 4) if ratio is not None else None,
+        "burst": burst_hit, "surge": surge, "status": status,
+        "reason": _trend_reason(status, burst_hit, surge),
+    }, status
+
+
 def _trend_from_rows(rows: list[dict], *, bad_rows: int = 0,
                      truncated: bool = False, env=None,
                      min_recent=None, factor=None, burst=None,
@@ -313,14 +388,7 @@ def _trend_from_rows(rows: list[dict], *, bad_rows: int = 0,
     if window_minutes < 1 or baseline_minutes < window_minutes:
         return {**base, "status": "config_error", "triggered": None,
                 "errors": ["window/baseline 分钟口径非法"]}
-    timed: list[tuple[datetime.datetime, str]] = []
-    bad_ts = 0
-    for r in rows:
-        at = _parse_at(r.get("at"))
-        if at is None:
-            bad_ts += 1
-        else:
-            timed.append((at, str(r.get("category") or "")))
+    timed, bad_ts = _trend_timed_rows(rows)
     base["bad_timestamps"] = bad_ts
     if not timed:
         return {**base, "status": "no_data",
@@ -338,61 +406,22 @@ def _trend_from_rows(rows: list[dict], *, bad_rows: int = 0,
     base.update({"anchor_at": anchor.strftime(fmt),
                  "earliest_at": earliest.strftime(fmt),
                  "baseline_complete": complete})
-    # 小时桶（基线 6 桶 + 近窗 1 桶，窗长非 60 时按窗长切）
     n_buckets = baseline_minutes // window_minutes + 1
-    buckets = []
-    for i in range(n_buckets):
-        end = anchor - win * (n_buckets - 1 - i)
-        start = end - win
-        counts = {c: 0 for c in CATEGORIES}
-        total = 0
-        for at, cat in timed:
-            if start < at <= end:
-                total += 1
-                if cat in counts:
-                    counts[cat] += 1
-        buckets.append({"start_at": start.strftime(fmt),
-                        "end_at": end.strftime(fmt),
-                        "total": total, "by_category": counts,
-                        "recent": i == n_buckets - 1})
-    base["buckets"] = buckets
+    base["buckets"] = _trend_buckets(timed, anchor, win, n_buckets, fmt)
     hours = baseline_minutes / 60.0
     win_hours = window_minutes / 60.0
     cats: dict[str, dict] = {}
     triggered_cats: list[str] = []
     any_unknown = False
     for cat in CATEGORIES:
-        recent = sum(1 for at, c in timed
-                     if c == cat and recent_start < at <= anchor)
-        baseline = sum(1 for at, c in timed
-                       if c == cat
-                       and baseline_start < at <= recent_start)
-        per_hour = baseline / hours
-        expected = per_hour * win_hours
-        ratio = (recent / expected) if expected > 0 else None
-        burst_hit = recent >= thresholds["burst"]
-        surge = bool(complete and recent >= thresholds["min_recent"]
-                     and (expected == 0
-                          or recent >= thresholds["factor"] * expected))
-        if burst_hit or surge:
-            status = "triggered"
+        entry, status = _trend_category_stats(
+            cat, timed, recent_start, anchor, baseline_start, hours,
+            win_hours, thresholds, complete)
+        cats[cat] = entry
+        if status == "triggered":
             triggered_cats.append(cat)
-        elif not complete and recent >= thresholds["min_recent"]:
-            status = "unknown"
+        elif status == "unknown":
             any_unknown = True
-        else:
-            status = "not_triggered"
-        cats[cat] = {
-            "recent": recent, "baseline_total": baseline,
-            "baseline_per_hour": round(per_hour, 4),
-            "expected_recent": round(expected, 4),
-            "ratio": round(ratio, 4) if ratio is not None else None,
-            "burst": burst_hit, "surge": surge, "status": status,
-            "reason": ("绝对爆发：近窗达爆发阈值" if burst_hit else
-                       "分类激增：近窗达最小量且超基线均值倍数"
-                       if surge else
-                       "基线覆盖不全且未达爆发，激增未知"
-                       if status == "unknown" else "")}
     base["categories"] = cats
     base["triggered_categories"] = triggered_cats
     if triggered_cats:

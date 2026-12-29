@@ -74,6 +74,58 @@ def proposal_completeness(prop: dict) -> dict:
     return {"complete": not missing, "missing": missing}
 
 
+def _proposal_ls(raw: dict, key: str, cap: int = 6, width: int = 600) -> list[str]:
+    v = raw.get(key) or []
+    if isinstance(v, str):
+        v = [v]
+    out = []
+    for x in v if isinstance(v, (list, tuple)) else []:
+        if isinstance(x, dict):
+            # dict 条目取文本键，不把 Python repr 当证据存进队列。
+            x = next((x[k] for k in ("url", "path", "text", "evidence",
+                                     "problem", "title")
+                      if str(x.get(k) or "").strip()), "")
+        text = str(x or "").strip()
+        if text:
+            out.append(text[:width])
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _proposal_dicts(raw: dict, key: str, cap: int) -> list[dict]:
+    v = raw.get(key)
+    return [dict(x) for x in v[:cap] if isinstance(x, dict)] \
+        if isinstance(v, list) else []
+
+
+def _proposal_sources(raw: dict) -> list[dict]:
+    sources = []
+    for s in (raw.get("sources") or [])[:8]:
+        if isinstance(s, dict) and str(s.get("url") or "").strip():
+            sources.append({
+                "kind": str(s.get("kind") or "web")[:32],
+                "url": str(s["url"]).strip()[:600],
+                "title": str(s.get("title") or "")[:200],
+                "fetched_at": str(s.get("fetched_at") or "")[:32],
+                "snippet": str(s.get("snippet") or "")[:600],
+            })
+        elif isinstance(s, str) and s.strip().startswith("http"):
+            sources.append({"kind": "web", "url": s.strip()[:600],
+                            "title": "", "fetched_at": "", "snippet": ""})
+    return sources
+
+
+def _proposal_reuse(raw: dict, origin_kind: str) -> tuple[str, str]:
+    reuse = str(raw.get("reuse_mode") or "").strip().lower()
+    note = ""
+    if origin_kind == "external" and reuse not in REUSE_MODES:
+        if reuse:
+            note = f"reuse_mode 非法值 {reuse!r} 已降为 adapt"
+        reuse = "adapt"
+    return (reuse if origin_kind == "external" else ""), note
+
+
 def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | None:
     """把任意来源的提议收成统一结构；缺 problem/proposal 返回 None。
 
@@ -89,58 +141,20 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         return None
     if origin_kind not in ORIGIN_KINDS:
         return None
-
-    def ls(key, cap=6, width=600):
-        v = raw.get(key) or []
-        if isinstance(v, str):
-            v = [v]
-        out = []
-        for x in v if isinstance(v, (list, tuple)) else []:
-            if isinstance(x, dict):
-                # dict 条目取文本键，不把 Python repr 当证据存进队列。
-                x = next((x[k] for k in ("url", "path", "text", "evidence",
-                                         "problem", "title")
-                          if str(x.get(k) or "").strip()), "")
-            text = str(x or "").strip()
-            if text:
-                out.append(text[:width])
-            if len(out) >= cap:
-                break
-        return out
-
-    def dicts(key, cap):
-        v = raw.get(key)
-        return [dict(x) for x in v[:cap] if isinstance(x, dict)] \
-            if isinstance(v, list) else []
-
-    sources = []
-    for s in (raw.get("sources") or [])[:8]:
-        if isinstance(s, dict) and str(s.get("url") or "").strip():
-            sources.append({
-                "kind": str(s.get("kind") or "web")[:32],
-                "url": str(s["url"]).strip()[:600],
-                "title": str(s.get("title") or "")[:200],
-                "fetched_at": str(s.get("fetched_at") or "")[:32],
-                "snippet": str(s.get("snippet") or "")[:600],
-            })
-        elif isinstance(s, str) and s.strip().startswith("http"):
-            sources.append({"kind": "web", "url": s.strip()[:600],
-                            "title": "", "fetched_at": "", "snippet": ""})
+    sources = _proposal_sources(raw)
     if origin_kind == "external" and not sources:
         return None  # 外部提议无来源 = 不可核对，拒绝入库
-    risks = ls("risks")
-    reuse = str(raw.get("reuse_mode") or "").strip().lower()
-    if origin_kind == "external" and reuse not in REUSE_MODES:
-        if reuse:
-            risks.append(f"reuse_mode 非法值 {reuse!r} 已降为 adapt")
-        reuse = "adapt"
+    risks = _proposal_ls(raw, "risks")
+    reuse, reuse_note = _proposal_reuse(raw, origin_kind)
+    if reuse_note:
+        risks.append(reuse_note)
     out = {
         "id": str(raw.get("id") or "") or _proposal_id(origin_kind, problem),
         "source": author, "author": author, "origin_kind": origin_kind,
         "problem": problem[:1200], "proposal": proposal[:1200],
-        "evidence": ls("evidence"), "sources": sources,
+        "evidence": _proposal_ls(raw, "evidence"), "sources": sources,
         "diff_vs_self": str(raw.get("diff_vs_self") or "")[:800],
-        "reuse_mode": reuse if origin_kind == "external" else "",
+        "reuse_mode": reuse,
         "root_cause": str(raw.get("root_cause") or "")[:800],
         "expected_benefit": str(raw.get("expected_benefit") or "")[:600],
         "cost": str(raw.get("cost") or raw.get("effort") or "")[:200],
@@ -153,14 +167,14 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
         # 以前 alternatives/touched_paths/new_dimensions/producer_model/
         # extra_proposals/streams 全被丢掉，检查者看不到备选与影响面，
         # 立项审查也排除不了生产者家族。
-        "alternatives": ls("alternatives"),
-        "touched_paths": ls("touched_paths", cap=16, width=300),
-        "new_dimensions": ls("new_dimensions"),
+        "alternatives": _proposal_ls(raw, "alternatives"),
+        "touched_paths": _proposal_ls(raw, "touched_paths", cap=16, width=300),
+        "new_dimensions": _proposal_ls(raw, "new_dimensions"),
         "producer_model": str(raw.get("producer_model") or "")[:120],
         "created_at": str(raw.get("created_at") or "")[:32],
         "effort": str(raw.get("effort") or "")[:32],
-        "extra_proposals": dicts("extra_proposals", 2),
-        "streams": dicts("streams", 8),
+        "extra_proposals": _proposal_dicts(raw, "extra_proposals", 2),
+        "streams": _proposal_dicts(raw, "streams", 8),
         # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
         "used_at": str(raw.get("used_at") or "")[:32],
     }

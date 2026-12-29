@@ -624,22 +624,7 @@ def _fail(why: str) -> None:
     _LAST = why
 
 
-def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None:
-    """跑一次好奇。
-
-    `chat(prompt, timeout, max_tokens)` 由调用方注入（life.chat），
-    避免本模块依赖 life 造成循环导入，也让测试能塞假模型。
-    """
-    seed = seed or pick_seed()
-    if not seed:
-        _fail("没有可问的种子（池子空了，或全部被新颖性闸门挡住）")
-        return None
-
-    slug = _slug(seed["id"])
-    if _blocked(seed):
-        _fail(f"闸门：最近查过同类（{seed['id']}）")
-        return None          # 最近查过同类，跳过（新颖性闸门）
-
+def _explore_sources(seed: dict, use_web: bool) -> tuple[list[dict], str]:
     external, note = [], ""
     if seed.get("query") and use_web:
         hits = web_search(seed["query"], 3)
@@ -654,12 +639,11 @@ def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None
             note = "（网页有结果；GitHub 未返回项目——限流或查询词太窄）"
     elif not seed.get("query"):
         note = "（自身探索，不需要联网）"
+    return external, note
 
-    ext_txt = "\n".join(
-        f"- {h.get('title')} — {h.get('url')}\n  {h.get('body')}" for h in external
-    ) or "（没有外部资料）"
 
-    prompt = (
+def _explore_prompt(seed: dict, note: str, ext_txt: str) -> str:
+    return (
         "## 你的角色\n"
         "你在**好奇**，不是在找 bug。问题只有一个：这件事**还能不能更好**？\n"
         "你要给出的不是改动，而是一个**新认识 + 一条可验证的假设**。\n\n"
@@ -689,26 +673,9 @@ def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None
         "- worth_trying=false 是允许的：想清楚后认为不值得做，本身就是结论。\n\n"
         + CURIOUS_SCHEMA)
 
-    raw = chat(prompt, 180, _TB.JSON_TOKENS)
-    if not raw or str(raw).startswith("__ERROR__"):
-        _note_tried(seed)          # 模型没给出东西也算"看过"，否则它会一直排第一
-        _fail(f"上游没给结果：{str(raw)[:160]}")
-        return None
-    d = extract_json(raw)
-    if not d:
-        _note_tried(seed)
-        _fail(f"模型返回的不是 JSON：{str(raw)[:160]}")
-        return None
 
-    # 本机做不到的假设，worth_trying 一律置 false。
-    # 实测：不加这道闸，模型会给出"用 locust 压测 1000 并发"这类
-    # 听起来很专业、在这台 4GB 单机树莓派上完全做不到的方案。
-    # 那种产物比不探索更糟——它浪费的是人的注意力。
-    feasible = bool(d.get("local_feasible", True))
-    if not feasible:
-        d["worth_trying"] = False
-
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+def _explore_write_knowledge(seed: dict, d: dict, feasible: bool, note: str,
+                             external: list[dict], slug: str, stamp: str) -> Path:
     KNOWLEDGE.mkdir(parents=True, exist_ok=True)
     path = KNOWLEDGE / f"{stamp}-{slug}.md"
     try:
@@ -730,7 +697,11 @@ def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001  # noqa: swallow（写不下不影响返回）
         pass
+    return path
 
+
+def _explore_append_hypothesis(seed: dict, d: dict, feasible: bool,
+                               stamp: str, slug: str, path: Path) -> None:
     try:
         with HYPOTHESES.open("a", encoding="utf-8") as f:
             f.write(json.dumps({
@@ -750,11 +721,58 @@ def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None
     except Exception:  # noqa: BLE001  # noqa: swallow（写不下不影响返回）
         pass
 
+
+def _explore_record_success(seed: dict) -> None:
     st = _load_state()
     st.setdefault("last", {})[seed["id"]] = time.time()
     st["count"] = int(st.get("count") or 0) + 1
     _save_state(st)
     _fail("")
+
+
+def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None:
+    """跑一次好奇。
+
+    `chat(prompt, timeout, max_tokens)` 由调用方注入（life.chat），
+    避免本模块依赖 life 造成循环导入，也让测试能塞假模型。
+    """
+    seed = seed or pick_seed()
+    if not seed:
+        _fail("没有可问的种子（池子空了，或全部被新颖性闸门挡住）")
+        return None
+
+    slug = _slug(seed["id"])
+    if _blocked(seed):
+        _fail(f"闸门：最近查过同类（{seed['id']}）")
+        return None          # 最近查过同类，跳过（新颖性闸门）
+
+    external, note = _explore_sources(seed, use_web)
+    ext_txt = "\n".join(
+        f"- {h.get('title')} — {h.get('url')}\n  {h.get('body')}" for h in external
+    ) or "（没有外部资料）"
+    raw = chat(_explore_prompt(seed, note, ext_txt), 180, _TB.JSON_TOKENS)
+    if not raw or str(raw).startswith("__ERROR__"):
+        _note_tried(seed)          # 模型没给出东西也算"看过"，否则它会一直排第一
+        _fail(f"上游没给结果：{str(raw)[:160]}")
+        return None
+    d = extract_json(raw)
+    if not d:
+        _note_tried(seed)
+        _fail(f"模型返回的不是 JSON：{str(raw)[:160]}")
+        return None
+
+    # 本机做不到的假设，worth_trying 一律置 false。
+    # 实测：不加这道闸，模型会给出"用 locust 压测 1000 并发"这类
+    # 听起来很专业、在这台 4GB 单机树莓派上完全做不到的方案。
+    # 那种产物比不探索更糟——它浪费的是人的注意力。
+    feasible = bool(d.get("local_feasible", True))
+    if not feasible:
+        d["worth_trying"] = False
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    path = _explore_write_knowledge(seed, d, feasible, note, external, slug, stamp)
+    _explore_append_hypothesis(seed, d, feasible, stamp, slug, path)
+    _explore_record_success(seed)
 
     return {"seed": seed, "insight": d.get("insight") or "",
             "gap": d.get("gap") or "", "hypothesis": d.get("hypothesis") or "",

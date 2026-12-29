@@ -38,6 +38,7 @@ if __package__ in (None, ""):
     _src_root = str(Path(__file__).resolve().parents[2])
     if _src_root not in sys.path:
         sys.path.insert(0, _src_root)
+    __package__ = "agent_stack.runtime"
 
 from .sandbox_windows import (
     CREATE_SUSPENDED,

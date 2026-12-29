@@ -1,49 +1,32 @@
 # 完善路线图
 
-> 更新（6.71.0，2026-12-18）：规划调查回路、调度价值+老化、预算降级动作。
->
-> 更新（6.70.0，2026-12-18）：CI 修复（守卫收窄、bench 分层与跨平台）。
->
-> 更新（6.69.0，2026-12-18）：outbox/终态守卫、legacy drain 观测、入口清单与模型 provenance。下一步真实 pilot 校准与 planner 只读会话。
->
-> 更新（6.68.0，2026-12-18）：attempt 策略阶梯、capture/dashboard 安全、bench command adapter 与 pilot manifest。下一步用真实 adapter 跑 pilot 校准，再决定 planner 只读会话与 legacy drain。
->
-> 更新（6.67.0，2026-12-18）：子树预算配额与软降级、规划证据包、合并后复验与共享回退回滚落地。下一步：真实同预算 pilot 校准、只读 planner 会话、attempt 策略阶梯。
->
-> 更新（6.66.0，2026-12-18）：全仓硬化与测量面——沙箱/冻结/Gateway 边界闭合、typed port v2、attempt ledger、checker confidence 记录、Quad/single 同预算基准骨架、CI hermetic 化。下一步仍是真实 adapter 跑 12–20 个 pilot 任务校准拆分/调度，legacy drain 与入口/模型供给拆分按阶段迁移，不再先加闸门。
->
-> 更新（6.65.0，2026-12-18）：Unit 树自适应化——默认 solo/收益拆分、
-> 执行期动态委派、探索后 replan、typed spec/handoff、失败局部化与
-> 验绿才合入已落地；下一步不是新增闸门，而是带工具 planner、typed
-> ports 真校验、legacy 退役与同预算单 agent 对照基准。
->
-> 更新（6.64.0，2026-12-17）：模糊目标 → 标准化交付——确定性任务书
-> （`contracts/brief.py` / `flow/task_brief.py`）贯穿 C1/C4/执行/C3/F1；
-> 确定性交付标准评分卡（`flow/delivery_standard.py`）在 F1 前拦截缺件/缺节/
-> 哈希不符/无验收信号并直接打回（不烧模型终审）；交付包新增 `RESULT.md`
-> 结果卡、`BRIEF.md`、`scorecard.json`；新增 `agent-stack brief/result` 入口。
->
-> 更新（6.61.0，2026-12-11）：Unit 内外生命周期优化——C1 规划附工作区清单、
-> 验收超时可声明、聚合 manifest 去重 + task_runs 审计、退役依赖/子节点
-> fail-closed、F1 排除退役单元、深树遍历改显式栈。
->
-> 更新（6.58.0，2026-12-11）：C1/C4 拆分契约加固——输入归一化与上限、
-> 每个 task 的 write_set/deliverable 必须落盘、C4 依赖引用/重名/环/字段长度
-> 预检、损坏计划与决策自动重建、已创建子树恢复等待、执行后禁止再拆。
->
-> 更新（6.57.0，2026-12-11）：C1/C4 拆分契约落地（`flow/quad_decomposition.py`）：
-> C1 未知项必须映射到 explorer task、executor 必须有 purpose/deliverable、
-> 并行/串行必须给理由；C4 细分必须给 children（kind/deliverable/acceptance）
-> 与 aspects 项目解剖覆盖矩阵，构建类树必须交代环境/工具/参考项目与验收责任。
->
-> 更新（6.56.0，2026-12-11）：项目级单工作区、C2/E1 分关、C4/F1、动态 Unit
-> 预算/深度已落地；下文“阶段 1/2/3”保留原始路线口径，阶段 4/5/6 与跨 Unit
-> 定向返工仍是主要后续工作。
->
-> 更新（6.54.0，2026-12-11）：阶段 1 的外部回传、阶段 2 的跨父级依赖
-> 与阶段 3 的子交付摘要化已落地基础件（delivery-outbox + 全局等待 DAG +
-> `child_deliverables.json` 硬预算）。下文保留原始路线口径；阶段 4/5/6
-> 任意 gate/多目标/直接指定容器目标的自由跨 Unit 定向返工仍是后续工作；6.61 已补 F1→单个已完成叶子的安全自动重开（祖先/下游容器随闭包重新整合）。
+> 更新：2026-12-29 · 对应版本 **6.86.0**（`pyproject.toml`）。
+> 本文件是当前路线口径；现状细节见 [STATUS_ZH.md](STATUS_ZH.md)，版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 6.54–6.71 的历史更新记录已归档到 [archive/ROADMAP_UPDATE_LOG_ZH.md](archive/ROADMAP_UPDATE_LOG_ZH.md)；阶段定义与验收标准保留在文末供追溯。
+
+## 阶段落地状态（以代码与闸门为准）
+
+| 阶段 | 状态 | 已落地依据 | 未完成 / 边界 |
+|---|---|---|---|
+| 1 用户体验与交付闭环 | 基本完成 | `src/agent_stack/store/delivery_outbox.py`、`src/agent_stack/flow/delivery_dispatch.py`、`src/agent_stack/gateways/external/api.py`（统一 schema_version）、`src/agent_stack/flow/deliverables.py`；控制台 `/console` 与结果卡同源 | 真实渠道投递与真实会话联调仍属未证明项（STATUS §8） |
+| 2 树 / 依赖 / 并发语义 | 已落地 | `src/agent_stack/store/quad.py` 事务与子节点/DAG/预算校验、`src/agent_stack/contracts/unit.py` 状态合法性矩阵、`src/agent_stack/flow/quad_runner.py`；负向测试 + `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 防复活闸 | 超大规模压测与崩溃注入持续补强 |
+| 3 上下文与工件 | 已落地 | `src/agent_stack/flow/context_budget.py`、`src/agent_stack/flow/quad_artifacts.py`、FTS5 `search_archive`、typed handoff/port | 预算按任务类型更细估算仍待校准（AGENTS §9） |
+| 4 审核 / 返工闭环 | 已落地 | C1/C2/E1/C3/C4/F1（`src/agent_stack/flow/quad_runner_check.py`、`src/agent_stack/flow/quad_verdict_rules.py`）、`src/agent_stack/flow/feedback_render.py`、`src/agent_stack/flow/quad_escalation.py`、`src/agent_stack/flow/decision_gate.py`、`src/agent_stack/flow/human_actions.py` | 真实模型检查者分歧/误报率无数据；跨家族盲审待配置恢复 |
+| 5 复杂大型任务证明 | **进行中 / 未证明** | 基准 harness：`scripts/quad-bench.py`、`scripts/eval_paper.py`、`src/agent_stack/flow/pilot_stats.py`（fake 行标 `capability_claim=false`） | 真实 equal-budget pilot 未跑，Quad 优于单 agent **未证明** |
+| 6 安装 / 运维 / 公开维护 | 部分完成 | `scripts/bootstrap.py`、`install.sh`、`scripts/backup.py`、`scripts/recover.py`、`scripts/checkpoint.py`、`scripts/privacy-scan.py`、三平台 CI 矩阵 | Python CLI、dashboard 收敛、配置合并、生成模型数据出 git、覆盖率棘轮未完成 |
+
+## 当前优先事项（按证据价值排序）
+
+1. **真实 equal-budget pilot**：Q1 live adapter vs 单 agent 基线（隐藏验收），并实机核对真实模型 usage 字段形状与估算精度；当前只有 fake harness 证据。
+2. **真实联调**：允许额度下跑 worker-start 真 agent/真模型；真网关 HTTP / LiteLLM / Orca 桌面端 / 真远端 A2A / 真 OAuth IdP / 真 GitHub·Slack·Linear webhook / 真 OTel collector。
+3. **CI 与平台**：核实三平台 CI 绿证据；引入覆盖率报告并设只增不减棘轮；Linux/Pi 真机全量回归按条件补（不作为当前阻塞项）；src 散点裸 `Path.home()` 收尾。
+4. **产品面收敛**：Python CLI 替代 bash、dashboard 大文件收敛、配置合并/校验深化、生成数据出 git。
+5. **真实运行数据积累后**：复核校准阈值、探索者/管理者提议质量与观测阈值标定。
+6. **文档持续维护**：深度文档补齐英文；新状态同步 `STATUS_ZH.md` / `CHANGELOG.md`，历史流水归档到 `docs/archive/`。
+
+---
+
+## 阶段定义与验收口径（原始路线）
 
 ## 阶段 1：把用户体验和交付闭环补齐
 
@@ -93,4 +76,3 @@
 2. 提供服务安装、升级、备份、恢复、降级、迁移和卸载流程，避免部署只靠复制文件。
 3. 将测试分成纯单元、集成、Hermes 契约、故障注入和 live 探针；默认 CI 只跑安全离线集。
 4. 为事件、指标、审计日志定义保留和脱敏规则；公开 bug report 模板不得要求上传密钥或私人日志。
-

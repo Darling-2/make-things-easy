@@ -32,7 +32,7 @@ python3 scripts/bootstrap.py --check  # capability matrix, zero writes
 
 ## 3. Connect a real model
 
-Nothing model-related ships with the repo. Agent Stack can use any CLI agent (Hermes / custom argv), an HTTP agent, a file mailbox, or an OpenAI-compatible API.
+Nothing model-related ships with the repo. mte can use any CLI agent (Hermes / custom argv), an HTTP agent, a file mailbox, or an OpenAI-compatible API.
 
 **A) Private secrets** (gitignored, `0700` / `0600`):
 

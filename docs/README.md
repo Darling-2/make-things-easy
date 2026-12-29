@@ -23,16 +23,18 @@
 
 ## 现状与路线
 
-- [系统现状：定位、架构、六目标、版本演进、限制与下一步](STATUS_ZH.md)
+- [系统现状：定位、架构、六目标、版本演进、限制与下一步（当前口径）](STATUS_ZH.md)
 - [全景体检与改进报告（2026-12-28：六维评分、风险清单、实际改进）](HEALTH_AUDIT_2026-12-28.md)
 - [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
 - [多路并发稳定供应：加权并发池、供应商/设备并发与节奏、事件级判活、当轮改派、持久化与运维](SUPPLY_STABILITY_ZH.md)
 - [企业级可靠性与安全专题：审计 P0、四批修复、行为变更与未证明项](RELIABILITY_SECURITY_ZH.md)
-- [工程完善路线图](ROADMAP_ZH.md)
+- [工程完善路线图（v6.86.0 当前口径）](ROADMAP_ZH.md)
 - [可认领的新手任务（基于真实卫生扫描数据）](GOOD_FIRST_ISSUES.md)
 
-## 历史记录（只读，结论以 STATUS_ZH.md 为准）
+## 历史归档（只读，结论以 STATUS_ZH.md 为准）
 
+- [系统现状批次流水归档（2026-12-26 至 2026-12-29）](archive/STATUS_BATCH_LOG_ZH.md)
+- [路线图历史更新记录（6.54.0–6.71.0）](archive/ROADMAP_UPDATE_LOG_ZH.md)
 - [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
 - [系统审计发现：能力、缺陷与限制（6.62 时期快照）](AUDIT_FINDINGS_ZH.md)
 - [Swarm / Orca 复用对照表：adopt/adapt/reject 与功能面映射](SWARM_ORCA_REUSE_ZH.md)

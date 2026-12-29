@@ -1,13 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="Agent Stack — recursive multi-agent delivery system">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="mte — Make Things Easy: recursive multi-agent delivery system">
   <rect width="1280" height="320" fill="#f5f0e6"/>
   <rect x="0.5" y="0.5" width="1279" height="319" fill="none" stroke="#d8cfbf"/>
 
   <!-- left: identity -->
   <rect x="64" y="46" width="8" height="8" fill="#a8432a"/>
-  <text x="82" y="56" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12" letter-spacing="1.6" fill="#6b6256">AGENT STACK / v6.85.0 / MIT</text>
+  <text x="82" y="56" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12" letter-spacing="1.6" fill="#6b6256">MTE / v6.86.0 / MIT</text>
 
-  <text x="62" y="140" font-family="Georgia, 'Times New Roman', serif" font-size="66" font-weight="700" fill="#1c1a17" letter-spacing="-1.5">Agent Stack</text>
-  <text x="65" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="20" fill="#4d463d">Recursive multi-agent delivery system</text>
+  <text x="62" y="140" font-family="Georgia, 'Times New Roman', serif" font-size="66" font-weight="700" fill="#1c1a17" letter-spacing="-1.5">mte</text>
+  <text x="65" y="178" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="20" fill="#4d463d">Make Things Easy · recursive multi-agent delivery system</text>
   <text x="65" y="207" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="15" fill="#7a7063">One goal → a tree of units → verified deliverables.</text>
 
   <line x1="64" y1="234" x2="690" y2="234" stroke="#d8cfbf"/>

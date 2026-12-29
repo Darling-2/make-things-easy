@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="620" viewBox="0 0 1280 620" role="img" aria-label="Agent Stack architecture: entry points, control plane, isolated workspace, pluggable execution shell and delivery">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="620" viewBox="0 0 1280 620" role="img" aria-label="mte architecture: entry points, control plane, isolated workspace, pluggable execution shell and delivery">
   <rect width="1280" height="620" fill="#f5f0e6"/>
   <rect x="0.5" y="0.5" width="1279" height="619" fill="none" stroke="#d8cfbf"/>
 

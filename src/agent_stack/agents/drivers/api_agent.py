@@ -59,6 +59,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from agent_stack.agents import session_compress as SC
+from agent_stack.agents.drivers.anthropic_wire import (
+    _anthropic_append_message, _anthropic_tool_schemas, _content_text)
 from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
 from agent_stack.agents.drivers.transport import (
     TRANSIENT_STATUS, auth_headers, openai_content, post_json)
@@ -253,30 +255,6 @@ def _apply_adjustments(body: dict, adjustments) -> dict:
         elif adj == "rename:max_tokens" and "max_tokens" in out:
             out["max_completion_tokens"] = out.pop("max_tokens")
     return out
-
-
-def _content_text(content) -> str | None:
-    """message.content → 文本。字符串原样；分段列表拼 text 段。
-
-    部分网关/多模态模型把 content 回成
-    ``[{"type": "text", "text": ...}, ...]``，只认字符串会把
-    正常回复误判成空回复。拼不出任何文本返回 None（与缺失同
-    口径，调用方走空回复重试）。
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and item.get("type") in (
-                    "text", "output_text"):
-                text = item.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts) if parts else None
-    return None
 
 
 def _normalize_tool_calls(message: dict) -> list[dict]:
@@ -499,69 +477,7 @@ class ApiAgent:
         system_parts: list[str] = []
         out_msgs: list[dict] = []
         for message in messages or []:
-            if not isinstance(message, dict):
-                continue
-            role = str(message.get("role") or "")
-            if role == "system":
-                text = _content_text(message.get("content")) or ""
-                if text:
-                    system_parts.append(text)
-                continue
-            if role == "tool":
-                block = {
-                    "type": "tool_result",
-                    "tool_use_id": str(message.get("tool_call_id") or ""),
-                    "content": _content_text(message.get("content")) or "",
-                }
-                prev = out_msgs[-1] if out_msgs else None
-                if (isinstance(prev, dict) and prev.get("role") == "user"
-                        and isinstance(prev.get("content"), list)
-                        and all(isinstance(b, dict)
-                                and b.get("type") == "tool_result"
-                                for b in prev["content"])):
-                    prev["content"].append(block)
-                else:
-                    out_msgs.append({"role": "user", "content": [block]})
-                continue
-            if role == "assistant":
-                blocks: list[dict] = []
-                text = _content_text(message.get("content")) or ""
-                if text:
-                    blocks.append({"type": "text", "text": text})
-                for idx, call in enumerate(message.get("tool_calls") or []):
-                    if not isinstance(call, dict):
-                        continue
-                    fn = call.get("function") if isinstance(
-                        call.get("function"), dict) else {}
-                    name = str(fn.get("name") or call.get("name") or "")
-                    if not name:
-                        continue
-                    raw_args = fn.get("arguments")
-                    try:
-                        args = (json.loads(raw_args)
-                                if isinstance(raw_args, str) and raw_args.strip()
-                                else raw_args)
-                    except ValueError:  # noqa: swallow（坏参数当空对象发，模型可自纠）
-                        args = {}
-                    if not isinstance(args, dict):
-                        args = {}
-                    blocks.append({
-                        "type": "tool_use",
-                        "id": str(call.get("id") or f"call_{idx}"),
-                        "name": name, "input": args})
-                out_msgs.append({"role": "assistant",
-                                 "content": blocks or [{"type": "text",
-                                                        "text": ""}]})
-                continue
-            text = _content_text(message.get("content")) or ""
-            prev = out_msgs[-1] if out_msgs else None
-            if isinstance(prev, dict) and prev.get("role") == "user":
-                if isinstance(prev.get("content"), str):
-                    prev["content"] = (prev["content"] + "\n\n" + text).strip()
-                elif isinstance(prev.get("content"), list):
-                    prev["content"].append({"type": "text", "text": text})
-            else:
-                out_msgs.append({"role": "user", "content": text})
+            _anthropic_append_message(message, out_msgs, system_parts)
         tokens = self.max_tokens if max_tokens is None else max_tokens
         if tokens <= 0:
             tokens = _TB.API_AGENT_TOKENS
@@ -571,21 +487,9 @@ class ApiAgent:
             body["system"] = "\n\n".join(system_parts)
         if self.temperature is not None:
             body["temperature"] = self.temperature
-        if tool_schemas:
-            tools = []
-            for schema in tool_schemas:
-                fn = schema.get("function") if isinstance(
-                    schema, dict) else None
-                if not isinstance(fn, dict) or not fn.get("name"):
-                    continue
-                tools.append({
-                    "name": str(fn["name"]),
-                    "description": str(fn.get("description") or ""),
-                    "input_schema": fn.get("parameters") or {
-                        "type": "object", "properties": {}},
-                })
-            if tools:
-                body["tools"] = tools
+        tools = _anthropic_tool_schemas(tool_schemas)
+        if tools:
+            body["tools"] = tools
         return body
 
     def _anthropic_to_openai(self, data: dict) -> dict:
@@ -900,160 +804,197 @@ class ApiAgent:
                 return "ERROR: computer_use 未开启（驱动配置 computer_use 需要 true）"
             return self._get_cu().call(name, args, cwd=str(req.cwd))
         if name.startswith("mcp__"):
-            if not self.mcp_enabled:
-                return "ERROR: MCP 工具未开启（驱动配置 mcp 需要 true）"
-            surface = self._mcp()
-            if name not in {t["name"] for t in self._mcp_tools}:
-                return f"ERROR: 未发现的 MCP 工具 {name}（不在工具清单内）"
-            payload = surface.call(name, args,
-                                   actor=f"api_agent:{req.role}")
-            return surface.result_text(payload)
+            return self._tool_mcp(req, name, args)
+        handler = {
+            "read_file": self._tool_read_file,
+            "write_file": self._tool_write_file,
+            "list_dir": self._tool_list_dir,
+            "run_command": self._tool_run_command,
+        }.get(name)
+        if handler is None:
+            return f"ERROR: 未知工具 {name}"
         try:
-            if name == "read_file":
-                path = self._resolve(req, str(args.get("path") or ""))
-                if not path.is_file():
-                    return f"ERROR: 不是文件：{args.get('path')}"
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(path, flags)
-                try:
-                    if os.fstat(fd).st_size > MAX_READ_BYTES:
-                        return f"ERROR: 文件超过 {MAX_READ_BYTES} 字节上限"
-                    with os.fdopen(fd, "rb") as fh:
-                        fd = -1
-                        data = fh.read(MAX_READ_BYTES + 1)
-                finally:
-                    if fd >= 0:
-                        os.close(fd)
-                return data.decode("utf-8", "replace")
-            if name == "write_file":
-                path = self._resolve(req, str(args.get("path") or ""))
-                content = args.get("content")
-                if not isinstance(content, str):
-                    return "ERROR: write_file 需要字符串 content"
-                data = content.encode("utf-8")
-                if len(data) > MAX_WRITE_BYTES:
-                    return (f"ERROR: 内容 {len(data)} 字节超过 "
-                            f"{MAX_WRITE_BYTES} 字节上限，拒绝写入")
-                cwd = Path(req.cwd).resolve()
-                # 未 resolve 的形状也要查：_resolve 已把 symlink
-                # 解析成目标，单看 resolved 路径看不见入口是链接。
-                raw_path = Path(str(args.get("path") or ""))
-                candidate = raw_path if raw_path.is_absolute() \
-                    else cwd / raw_path
-                if candidate.is_symlink():
-                    return (f"ERROR: 目标是符号链接，拒绝写入："
-                            f"{args.get('path')}")
-                cur = cwd
-                for part in raw_path.parts[:-1]:
-                    if part in ("..", ".", "/", "\\"):
-                        continue
-                    cur = cur / part
-                    if cur.is_symlink():
-                        return (f"ERROR: 父目录是符号链接，拒绝写入："
-                                f"{args.get('path')}")
-                self._check_parent_chain(cwd, path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self._check_parent_chain(cwd, path)
-                if path.is_symlink():
-                    return f"ERROR: 目标是符号链接，拒绝写入：{args.get('path')}"
-                flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-                         | getattr(os, "O_NOFOLLOW", 0))
-                fd = os.open(path, flags, 0o644)
-                try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fd = -1
-                        fh.write(data)
-                finally:
-                    if fd >= 0:
-                        os.close(fd)
-                return f"OK: 写入 {path.name}（{len(data)} 字节）"
-            if name == "list_dir":
-                path = self._resolve(req, str(args.get("path") or "."))
-                if not path.is_dir():
-                    return f"ERROR: 不是目录：{args.get('path')}"
-                names = []
-                for item in sorted(path.iterdir())[:MAX_LIST_ENTRIES]:
-                    names.append(item.name + ("/" if item.is_dir() else ""))
-                return "\n".join(names) or "（空目录）"
-            if name == "run_command":
-                if self.tools != "full":
-                    return "ERROR: run_command 未开启（tools 需要 full）"
-                command = str(args.get("command") or "").strip()
-                if not command:
-                    return "ERROR: run_command 需要 command"
-                # 硬黑名单：即使审批开关关（approval=off）也拒绝极端破坏命令。
-                from agent_stack.agents import tool_approval as TA
-                hard_why = TA.hard_deny_reason("run_command",
-                                               {"command": command})
-                if hard_why:
-                    TA.audit_hard_deny("run_command", hard_why, {
-                        "topic": req.topic, "key": req.key, "role": req.role})
-                    return (f"ERROR: 命令被硬黑名单拒绝（{hard_why}）："
-                            f"{command[:80]}（审批关闭也不放行）")
-                from agent_stack.runtime import sandbox as SANDBOX
-                why = SANDBOX.refuse_reason(command)
-                if why:
-                    return f"ERROR: 命令被拒绝：{why}"
-                if os.name == "nt":
-                    win_why = _win_command_allowed(
-                        command, allow_unsafe=_unsandboxed_opt_in())
-                    if win_why:
-                        return f"ERROR: 命令被 Windows 安全策略拒绝（{win_why}）：{command[:80]}"
-                # 模型给的命令关进默认拒绝最小可见沙箱：只有 workspace
-                # （可写、.git 只读）+ 系统必需 + pydeps 可见，宿主
-                # secret 路径不存在；默认不联网。执行走 ports/exec，
-                # 资源限额（rlimit/超时杀组/输出上限）复用其地基。
-                try:
-                    argv, note = SANDBOX.wrap(
-                        command, Path(req.cwd), writable_wd=True,
-                        allow_network=False)
-                except SANDBOX.SandboxUnavailable as exc:
-                    SANDBOX.emit_degraded(
-                        "sandbox.api_agent.degraded",
-                        [f"run_command 沙箱拒绝执行：{exc}"],
-                        fallback="refused")
-                    return f"ERROR: 沙箱不可用，命令未执行：{exc}"
-                degraded = not note.startswith(
-                    ("bwrap 已隔离", "已在沙箱内")) or "警告" in note
-                if degraded and not _unsandboxed_opt_in():
-                    # fail-closed：无沙箱/网络未隔离时模型命令默认
-                    # 不执行。标注后照跑不是边界——裸跑宿主等于把
-                    # 控制面权限交给模型。运维 opt-in 才放行。
-                    SANDBOX.emit_degraded(
-                        "sandbox.api_agent.degraded",
-                        [f"run_command 沙箱不可用已拒绝执行：{note}"],
-                        fallback="refused")
-                    return (f"ERROR: 沙箱不可用，命令未执行（{note}）。"
-                            f"运维确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1")
-                if degraded:
-                    SANDBOX.emit_degraded(
-                        "sandbox.api_agent.degraded",
-                        [f"run_command 运维 opt-in 无沙箱裸跑：{note}"],
-                        fallback="unsandboxed-opt-in")
-                    # AST 白名单降级层（第九批，默认关）：已 opt-in
-                    # 裸跑的前提下，python -c 片段改走白名单求值——
-                    # 比裸 shell 更严，但**非真沙箱、未隔离**，双键
-                    # opt-in 才启用（runtime/ast_fallback）。未设
-                    # ALLOW_UNSANDBOXED 时已在上方 fail-closed 拒绝，
-                    # AST 双键不单独构成裸跑授权（安全优先）。
-                    # policy required 时永不降级：该 fail-closed 拒绝。
-                    from agent_stack.core import sandbox_policy as SPOLICY
-                    from agent_stack.runtime import ast_fallback as ASTFB
-                    if SPOLICY.mode() == "required" and ASTFB.enabled():
-                        return ("ERROR: 沙箱策略 required 且 bwrap 不可用，"
-                                "命令未执行（AST 降级层不适用于 required）")
-                    fb = ASTFB.try_run_python(command, req.cwd, timeout=60)
-                    if fb is not None:
-                        return (f"[沙箱降级：{fb.note}]\n"
-                                f"rc={fb.rc}\n{fb.output[:MAX_TOOL_OUTPUT]}")
-                from agent_stack.ports import exec as P_EXEC
-                result = P_EXEC.run(argv, cwd=req.cwd, timeout=60)
-                text = (result.all or "")[:MAX_TOOL_OUTPUT]
-                label = f"[沙箱降级：{note}]\n" if degraded else ""
-                return f"{label}rc={result.rc}\n{text}"
+            return handler(req, args)
         except (OSError, ValueError) as exc:
             return f"ERROR: {type(exc).__name__}: {exc}"
-        return f"ERROR: 未知工具 {name}"
+
+    def _tool_mcp(self, req: RunRequest, name: str, args: dict) -> str:
+        if not self.mcp_enabled:
+            return "ERROR: MCP 工具未开启（驱动配置 mcp 需要 true）"
+        surface = self._mcp()
+        if name not in {t["name"] for t in self._mcp_tools}:
+            return f"ERROR: 未发现的 MCP 工具 {name}（不在工具清单内）"
+        payload = surface.call(name, args, actor=f"api_agent:{req.role}")
+        return surface.result_text(payload)
+
+    def _tool_read_file(self, req: RunRequest, args: dict) -> str:
+        path = self._resolve(req, str(args.get("path") or ""))
+        if not path.is_file():
+            return f"ERROR: 不是文件：{args.get('path')}"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            if os.fstat(fd).st_size > MAX_READ_BYTES:
+                return f"ERROR: 文件超过 {MAX_READ_BYTES} 字节上限"
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(MAX_READ_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return data.decode("utf-8", "replace")
+
+    def _write_block_reason(self, cwd: Path, path: Path, raw_path: Path,
+                            arg_path, ) -> str | None:
+        """写文件前的 symlink 检查：目标或任一父目录是链接都拒绝。"""
+        candidate = raw_path if raw_path.is_absolute() else cwd / raw_path
+        if candidate.is_symlink():
+            return f"ERROR: 目标是符号链接，拒绝写入：{arg_path}"
+        cur = cwd
+        for part in raw_path.parts[:-1]:
+            if part in ("..", ".", "/", "\\"):
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                return f"ERROR: 父目录是符号链接，拒绝写入：{arg_path}"
+        return None
+
+    def _tool_write_file(self, req: RunRequest, args: dict) -> str:
+        path = self._resolve(req, str(args.get("path") or ""))
+        content = args.get("content")
+        if not isinstance(content, str):
+            return "ERROR: write_file 需要字符串 content"
+        data = content.encode("utf-8")
+        if len(data) > MAX_WRITE_BYTES:
+            return (f"ERROR: 内容 {len(data)} 字节超过 "
+                    f"{MAX_WRITE_BYTES} 字节上限，拒绝写入")
+        cwd = Path(req.cwd).resolve()
+        # 未 resolve 的形状也要查：_resolve 已把 symlink
+        # 解析成目标，单看 resolved 路径看不见入口是链接。
+        raw_path = Path(str(args.get("path") or ""))
+        block = self._write_block_reason(cwd, path, raw_path, args.get("path"))
+        if block:
+            return block
+        self._check_parent_chain(cwd, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_parent_chain(cwd, path)
+        if path.is_symlink():
+            return f"ERROR: 目标是符号链接，拒绝写入：{args.get('path')}"
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                 | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(data)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return f"OK: 写入 {path.name}（{len(data)} 字节）"
+
+    def _tool_list_dir(self, req: RunRequest, args: dict) -> str:
+        path = self._resolve(req, str(args.get("path") or "."))
+        if not path.is_dir():
+            return f"ERROR: 不是目录：{args.get('path')}"
+        names = []
+        for item in sorted(path.iterdir())[:MAX_LIST_ENTRIES]:
+            names.append(item.name + ("/" if item.is_dir() else ""))
+        return "\n".join(names) or "（空目录）"
+
+    def _run_command_denied(self, req: RunRequest, command: str) -> str | None:
+        """run_command 的硬性拒绝检查（硬黑名单/沙箱拒因/Windows 策略）。"""
+        # 硬黑名单：即使审批开关关（approval=off）也拒绝极端破坏命令。
+        from agent_stack.agents import tool_approval as TA
+        hard_why = TA.hard_deny_reason("run_command", {"command": command})
+        if hard_why:
+            TA.audit_hard_deny("run_command", hard_why, {
+                "topic": req.topic, "key": req.key, "role": req.role})
+            return (f"ERROR: 命令被硬黑名单拒绝（{hard_why}）："
+                    f"{command[:80]}（审批关闭也不放行）")
+        from agent_stack.runtime import sandbox as SANDBOX
+        why = SANDBOX.refuse_reason(command)
+        if why:
+            return f"ERROR: 命令被拒绝：{why}"
+        if os.name == "nt":
+            win_why = _win_command_allowed(
+                command, allow_unsafe=_unsandboxed_opt_in())
+            if win_why:
+                return f"ERROR: 命令被 Windows 安全策略拒绝（{win_why}）：{command[:80]}"
+        return None
+
+    def _ast_fallback_result(self, req: RunRequest, command: str) -> str | None:
+        """沙箱降级层（默认关）：双键 opt-in 下用 AST 白名单跑 python -c。"""
+        from agent_stack.core import sandbox_policy as SPOLICY
+        from agent_stack.runtime import ast_fallback as ASTFB
+        if SPOLICY.mode() == "required" and ASTFB.enabled():
+            return ("ERROR: 沙箱策略 required 且 bwrap 不可用，"
+                    "命令未执行（AST 降级层不适用于 required）")
+        fb = ASTFB.try_run_python(command, req.cwd, timeout=60)
+        if fb is not None:
+            return (f"[沙箱降级：{fb.note}]\n"
+                    f"rc={fb.rc}\n{fb.output[:MAX_TOOL_OUTPUT]}")
+        return None
+
+    def _run_sandboxed_command(self, req: RunRequest, command: str) -> str:
+        """把模型命令关进最小可见沙箱后执行（或 fail-closed 拒绝）。"""
+        from agent_stack.runtime import sandbox as SANDBOX
+        # 模型给的命令关进默认拒绝最小可见沙箱：只有 workspace
+        # （可写、.git 只读）+ 系统必需 + pydeps 可见，宿主
+        # secret 路径不存在；默认不联网。执行走 ports/exec，
+        # 资源限额（rlimit/超时杀组/输出上限）复用其地基。
+        try:
+            argv, note = SANDBOX.wrap(
+                command, Path(req.cwd), writable_wd=True,
+                allow_network=False)
+        except SANDBOX.SandboxUnavailable as exc:
+            SANDBOX.emit_degraded(
+                "sandbox.api_agent.degraded",
+                [f"run_command 沙箱拒绝执行：{exc}"],
+                fallback="refused")
+            return f"ERROR: 沙箱不可用，命令未执行：{exc}"
+        degraded = not note.startswith(
+            ("bwrap 已隔离", "已在沙箱内")) or "警告" in note
+        if degraded and not _unsandboxed_opt_in():
+            # fail-closed：无沙箱/网络未隔离时模型命令默认
+            # 不执行。标注后照跑不是边界——裸跑宿主等于把
+            # 控制面权限交给模型。运维 opt-in 才放行。
+            SANDBOX.emit_degraded(
+                "sandbox.api_agent.degraded",
+                [f"run_command 沙箱不可用已拒绝执行：{note}"],
+                fallback="refused")
+            return (f"ERROR: 沙箱不可用，命令未执行（{note}）。"
+                    f"运维确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1")
+        if degraded:
+            SANDBOX.emit_degraded(
+                "sandbox.api_agent.degraded",
+                [f"run_command 运维 opt-in 无沙箱裸跑：{note}"],
+                fallback="unsandboxed-opt-in")
+            # AST 白名单降级层（第九批，默认关）：已 opt-in
+            # 裸跑的前提下，python -c 片段改走白名单求值——
+            # 比裸 shell 更严，但**非真沙箱、未隔离**，双键
+            # opt-in 才启用（runtime/ast_fallback）。未设
+            # ALLOW_UNSANDBOXED 时已在上方 fail-closed 拒绝，
+            # AST 双键不单独构成裸跑授权（安全优先）。
+            # policy required 时永不降级：该 fail-closed 拒绝。
+            fb_result = self._ast_fallback_result(req, command)
+            if fb_result is not None:
+                return fb_result
+        from agent_stack.ports import exec as P_EXEC
+        result = P_EXEC.run(argv, cwd=req.cwd, timeout=60)
+        text = (result.all or "")[:MAX_TOOL_OUTPUT]
+        label = f"[沙箱降级：{note}]\n" if degraded else ""
+        return f"{label}rc={result.rc}\n{text}"
+
+    def _tool_run_command(self, req: RunRequest, args: dict) -> str:
+        if self.tools != "full":
+            return "ERROR: run_command 未开启（tools 需要 full）"
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return "ERROR: run_command 需要 command"
+        denied = self._run_command_denied(req, command)
+        if denied:
+            return denied
+        return self._run_sandboxed_command(req, command)
 
     # ── 会话压缩（默认关） ──────────────────────────────────
     def _make_compressor(self, req: RunRequest, deadline: float):

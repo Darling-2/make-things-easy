@@ -2194,6 +2194,66 @@ def _orca_binding_raw() -> dict:
         return {}
 
 
+def _orca_dispatch_config(raw: dict) -> tuple[str, dict]:
+    """从 Orca 绑定配置/环境变量解析出 (agent, driver opts)。"""
+    probe = raw.get("probe") if isinstance(raw.get("probe"), dict) else {}
+    agent = str(os.environ.get("AGENT_STACK_ORCA_AGENT")
+                or raw.get("agent") or "").strip()
+    worktree = str(os.environ.get("AGENT_STACK_ORCA_WORKTREE")
+                   or raw.get("worktree") or "current").strip()
+    command = str(raw.get("command") or probe.get("command")
+                  or os.environ.get("ORCA_CLI_COMMAND") or "").strip()
+    handle = str(os.environ.get("ORCA_TERMINAL_HANDLE")
+                 or raw.get("terminal_handle") or "").strip()
+    opts: dict = {"worktree": worktree or "current", "agent": agent,
+                  "terminal_handle": handle}
+    if command:
+        import shlex
+        parts = shlex.split(command)
+        opts["command"] = parts if len(parts) > 1 else (parts[0] if parts else "")
+    return agent, opts
+
+
+def _orca_wait_worker(ctx: QuadContext, u: QuadUnit, driver, root: Path,
+                      res: dict, *, role: str, attempt_no: int, wave: int,
+                      cwd: Path) -> str:
+    """等待 Orca worker 完成并把证据事件记入 store；返回输出文本。"""
+    from agent_stack.flow import orca_bridge as OB
+    link = res.get("link") or {}
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.orca.dispatched", "role": role,
+        "key": str(res.get("key") or ""),
+        "run_id": str(link.get("run_id") or ""),
+        "task_id": str(link.get("task_id") or ""),
+        "dispatch_id": str(link.get("dispatch_id") or ""),
+        "evidence_only": True})
+    timeout_s = min(float(getattr(ctx, "session_timeout_s", 600) or 600),
+                    600.0)
+    poll_s = float(os.environ.get("AGENT_STACK_ORCA_POLL_S") or 1.0)
+    raw_root = getattr(getattr(ctx, "store", None), "root", None)
+    topics_root = raw_root if isinstance(raw_root, (str, Path)) else None
+    waited = OB.wait_for_done(
+        driver, root, key=str(res.get("key") or ""), topic_id=ctx.topic,
+        unit_id=u.unit_id, attempt_no=attempt_no, wave=wave,
+        run_id=str(link.get("run_id") or ""), cwd=cwd,
+        timeout_s=timeout_s, poll_s=poll_s, topics_root=topics_root)
+    if not waited.get("ok"):
+        raise QuadInfra(f"Orca worker 未完成：{waited.get('error')}")
+    ev = waited.get("event") or {}
+    outcome = str(ev.get("outcome") or "").lower()
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.orca.worker_done", "role": role,
+        "outcome": outcome, "evidence_only": True,
+        "counts_as_delivery": False,
+        "dispatch_id": str(ev.get("dispatch_id") or ""),
+        "files": list(ev.get("files") or [])[:20]})
+    if outcome != "succeeded":
+        raise QuadInfra(
+            f"Orca worker outcome={outcome or 'unknown'}："
+            f"{(waited.get('output') or '')[:200]}")
+    return str(waited.get("output") or "")
+
+
 def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
                          cwd: Path, model: str = "",
                          task: dict | None = None) -> tuple[str, str] | None:
@@ -2221,21 +2281,7 @@ def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
                 "reason": str(binding.get("reason") or "")[:200]})
         return None
     raw = _orca_binding_raw()
-    probe = raw.get("probe") if isinstance(raw.get("probe"), dict) else {}
-    agent = str(os.environ.get("AGENT_STACK_ORCA_AGENT")
-                or raw.get("agent") or "").strip()
-    worktree = str(os.environ.get("AGENT_STACK_ORCA_WORKTREE")
-                   or raw.get("worktree") or "current").strip()
-    command = str(raw.get("command") or probe.get("command")
-                  or os.environ.get("ORCA_CLI_COMMAND") or "").strip()
-    handle = str(os.environ.get("ORCA_TERMINAL_HANDLE")
-                 or raw.get("terminal_handle") or "").strip()
-    opts: dict = {"worktree": worktree or "current", "agent": agent,
-                  "terminal_handle": handle}
-    if command:
-        import shlex
-        parts = shlex.split(command)
-        opts["command"] = parts if len(parts) > 1 else (parts[0] if parts else "")
+    agent, opts = _orca_dispatch_config(raw)
     from agent_stack.agents.drivers.orca import OrcaDriver
     driver = OrcaDriver("orca", opts)
     task_id = str((task or {}).get("id") or "")
@@ -2256,39 +2302,9 @@ def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
             raise QuadInfra(
                 f"Orca 派发失败（external_only）：{res.get('error')}")
         return None
-    link = res.get("link") or {}
-    ctx.store.append_event(u.unit_id, {
-        "event": "unit.orca.dispatched", "role": role,
-        "key": str(res.get("key") or ""),
-        "run_id": str(link.get("run_id") or ""),
-        "task_id": str(link.get("task_id") or ""),
-        "dispatch_id": str(link.get("dispatch_id") or ""),
-        "evidence_only": True})
-    timeout_s = min(float(getattr(ctx, "session_timeout_s", 600) or 600),
-                    600.0)
-    poll_s = float(os.environ.get("AGENT_STACK_ORCA_POLL_S") or 1.0)
-    raw_root = getattr(getattr(ctx, "store", None), "root", None)
-    topics_root = raw_root if isinstance(raw_root, (str, Path)) else None
-    waited = OB.wait_for_done(
-        driver, root, key=str(res.get("key") or ""), topic_id=ctx.topic,
-        unit_id=u.unit_id, attempt_no=attempt, wave=wave,
-        run_id=str(link.get("run_id") or ""), cwd=cwd,
-        timeout_s=timeout_s, poll_s=poll_s, topics_root=topics_root)
-    if not waited.get("ok"):
-        raise QuadInfra(f"Orca worker 未完成：{waited.get('error')}")
-    ev = waited.get("event") or {}
-    outcome = str(ev.get("outcome") or "").lower()
-    ctx.store.append_event(u.unit_id, {
-        "event": "unit.orca.worker_done", "role": role,
-        "outcome": outcome, "evidence_only": True,
-        "counts_as_delivery": False,
-        "dispatch_id": str(ev.get("dispatch_id") or ""),
-        "files": list(ev.get("files") or [])[:20]})
-    if outcome != "succeeded":
-        raise QuadInfra(
-            f"Orca worker outcome={outcome or 'unknown'}："
-            f"{(waited.get('output') or '')[:200]}")
-    return (str(waited.get("output") or ""), "")
+    output = _orca_wait_worker(ctx, u, driver, root, res, role=role,
+                               attempt_no=attempt, wave=wave, cwd=cwd)
+    return (output, "")
 
 
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
@@ -3451,44 +3467,10 @@ def _parent_brief(ctx: QuadContext, u: QuadUnit) -> dict:
     }
 
 
-def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
-    """探索证据必须能改变 executor 计划，而不是只走完仪式。
-
-    触发条件是证据驱动的：计划声明了 unknowns，或 explorer 明确输出
-    PLAN_CHANGE。没有未知、探索也没推翻计划时不额外调用 planner，
-    避免把 replan 变成新的固定税。只在 executor 尚未运行时修订。
-    """
-    context = dict(u.inherit_context or {})
-    if context.get("exploration_replan_done"):
-        return False
-    node = _node_dir(ctx, u.unit_id)
-    plan = _read_json(node / "phase1_plan.json", {})
-    if not isinstance(plan, dict):
-        return False
-    try:
-        tasks = _tasks(plan)
-    except Exception:  # noqa: BLE001  # noqa: swallow（损坏计划由 C1 路径处理）
-        return False
-    runs = dict((_load_task_runs(ctx, u).get("tasks") or {}))
-    explorers = [t for t in tasks if t.get("kind") == "explorer"]
-    executors = [t for t in tasks if t.get("kind") == "executor"]
-    if not explorers:
-        return False
-    if any((runs.get(t["id"]) or {}).get("status") == "completed"
-           for t in executors):
-        return False
-    explorer_outputs = {
-        t["id"]: str((runs.get(t["id"]) or {}).get("output") or "")[:3000]
-        for t in explorers
-        if (runs.get(t["id"]) or {}).get("status") == "completed"
-    }
-    if not explorer_outputs:
-        return False
-    # 文件化交付后，完整调查写在 write_set 指定的调查文档里；会话输出可能
-    # 被截断（task_result 上限/本处 3000 字）或只留一句摘要。PLAN_CHANGE
-    # 若只写在文件里而控制面只扫聊天输出，证据就改不了 executor 计划。
+def _explorer_file_outputs(explorers: list[dict], explorer_outputs: dict,
+                           wt: Path) -> dict[str, dict[str, str]]:
+    """读 explorer 声明改写过的文件作为 replan 证据（限制大小/防越界）。"""
     explorer_files: dict[str, dict[str, str]] = {}
-    wt = _ensure_worktree(ctx, u)
     root = wt.resolve()
     for task_def in explorers:
         tid = task_def["id"]
@@ -3513,16 +3495,15 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
                 explorer_files.setdefault(tid, {})[str(rel)] = raw_text
             except (OSError, ValueError):  # noqa: swallow（单文件读失败跳过，仍用聊天输出判断）
                 continue
-    _plan_change_texts = list(explorer_outputs.values()) + [
-        text for files in explorer_files.values() for text in files.values()]
-    unknowns = plan.get("unknowns") if isinstance(plan.get("unknowns"), list) else []
-    plan_change = any("PLAN_CHANGE:" in text for text in _plan_change_texts)
-    if not unknowns and not plan_change:
-        return False
-    report_path = node / "phase3_aggregated" / "report.md"
-    report = (report_path.read_text(encoding="utf-8", errors="replace")[:5000]
-              if report_path.is_file() else "")
-    prompt = (
+    return explorer_files
+
+
+def _exploration_replan_prompt(ctx: QuadContext, u: QuadUnit,
+                               unknowns: list, explorer_outputs: dict,
+                               explorer_files: dict, report: str,
+                               executors: list[dict]) -> str:
+    """探索后重规划的提示词。"""
+    return (
         "EXPLORATION_REPLAN\n"
         "你是当前 Unit 的 lead planner。探索已经完成，请基于证据判断尚未执行的 executor 计划"
         "是否仍然成立：原计划还站得住就 confirm（不要为改而改）；证据改变了路线、接口、写集或验收时才 revise。\n"
@@ -3542,6 +3523,109 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
         "代码/工程类给可失败 verify_commands 或给 rubric），depends_on 只能引用本批 executor "
         "或已完成 explorer 的 ID。"
     )
+
+
+def _validate_replan_decision(decision) -> tuple[str, str]:
+    """校验 replan 决策形状；返回 (action, reason)。"""
+    if not isinstance(decision, dict):
+        raise QuadInfra("探索后重规划返回无效 JSON（不是 object）")
+    action = str(decision.get("action") or "").strip().lower()
+    reason = str(decision.get("reason") or "").strip()
+    if action not in {"confirm", "revise"} or len(reason) < 4:
+        raise QuadInfra("探索后重规划必须给出 confirm/revise 与证据理由")
+    return action, reason
+
+
+def _apply_exploration_replan(ctx: QuadContext, u: QuadUnit, node: Path,
+                              plan: dict, decision: dict, action: str,
+                              reason: str, explorers: list[dict],
+                              plan_change: bool) -> None:
+    """revise 时写回新计划（旧计划留档 + DAG/契约校验）。"""
+    if action != "revise":
+        return
+    revised = [t for t in (decision.get("tasks") or [])
+               if isinstance(t, dict) and t.get("kind") == "executor"]
+    if not revised:
+        raise QuadInfra("探索后重规划 revise 但没有 executor tasks")
+    new_plan = dict(plan)
+    new_plan["tasks"] = [*explorers, *revised]
+    new_plan["unknowns"] = []
+    new_plan["exploration_replan"] = {
+        "action": action, "reason": reason[:1000],
+        "trigger": "plan_change" if plan_change else "unknowns",
+    }
+    try:
+        new_tasks = _tasks(new_plan)
+    except Exception as exc:
+        raise QuadInfra(f"探索后重规划 task DAG 不成立：{exc}") from exc
+    problems = QD.micro_problems(new_plan, new_tasks)
+    if problems:
+        raise QuadInfra("探索后重规划契约未过：" + "；".join(problems[:6]))
+    _write_json(node / "phase1_plan.pre_replan.json", plan)
+    _write_json(node / "phase1_plan.json", new_plan)
+
+
+def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
+                     ) -> tuple[list[dict], list[dict], dict, dict, list, bool] | None:
+    """收集探索后 replan 的证据；无触发证据/不满足前置条件返回 None。"""
+    try:
+        tasks = _tasks(plan)
+    except Exception:  # noqa: BLE001  # noqa: swallow（损坏计划由 C1 路径处理）
+        return None
+    runs = dict((_load_task_runs(ctx, u).get("tasks") or {}))
+    explorers = [t for t in tasks if t.get("kind") == "explorer"]
+    executors = [t for t in tasks if t.get("kind") == "executor"]
+    if not explorers:
+        return None
+    if any((runs.get(t["id"]) or {}).get("status") == "completed"
+           for t in executors):
+        return None
+    explorer_outputs = {
+        t["id"]: str((runs.get(t["id"]) or {}).get("output") or "")[:3000]
+        for t in explorers
+        if (runs.get(t["id"]) or {}).get("status") == "completed"
+    }
+    if not explorer_outputs:
+        return None
+    # 文件化交付后，完整调查写在 write_set 指定的调查文档里；会话输出可能
+    # 被截断（task_result 上限/本处 3000 字）或只留一句摘要。PLAN_CHANGE
+    # 若只写在文件里而控制面只扫聊天输出，证据就改不了 executor 计划。
+    wt = _ensure_worktree(ctx, u)
+    explorer_files = _explorer_file_outputs(explorers, explorer_outputs, wt)
+    plan_change_texts = list(explorer_outputs.values()) + [
+        text for files in explorer_files.values() for text in files.values()]
+    unknowns = plan.get("unknowns") if isinstance(plan.get("unknowns"), list) else []
+    plan_change = any("PLAN_CHANGE:" in text for text in plan_change_texts)
+    if not unknowns and not plan_change:
+        return None
+    return (explorers, executors, explorer_outputs, explorer_files,
+            unknowns, plan_change)
+
+
+def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
+    """探索证据必须能改变 executor 计划，而不是只走完仪式。
+
+    触发条件是证据驱动的：计划声明了 unknowns，或 explorer 明确输出
+    PLAN_CHANGE。没有未知、探索也没推翻计划时不额外调用 planner，
+    避免把 replan 变成新的固定税。只在 executor 尚未运行时修订。
+    """
+    context = dict(u.inherit_context or {})
+    if context.get("exploration_replan_done"):
+        return False
+    node = _node_dir(ctx, u.unit_id)
+    plan = _read_json(node / "phase1_plan.json", {})
+    if not isinstance(plan, dict):
+        return False
+    evidence = _replan_evidence(ctx, u, plan)
+    if evidence is None:
+        return False
+    (explorers, executors, explorer_outputs, explorer_files,
+     unknowns, plan_change) = evidence
+    report_path = node / "phase3_aggregated" / "report.md"
+    report = (report_path.read_text(encoding="utf-8", errors="replace")[:5000]
+              if report_path.is_file() else "")
+    prompt = _exploration_replan_prompt(ctx, u, unknowns, explorer_outputs,
+                                        explorer_files, report, executors)
     kw = {"kind": "plan", "agent": "planner", "timeout": 180,
           "max_tokens": QD.PLAN_MAX_TOKENS}
     if ctx.planner_model:
@@ -3553,33 +3637,9 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
     except Exception as exc:
         raise QuadInfra(
             f"探索后重规划没答成：{type(exc).__name__}: {exc}") from exc
-    if not isinstance(decision, dict):
-        raise QuadInfra("探索后重规划返回无效 JSON（不是 object）")
-    action = str(decision.get("action") or "").strip().lower()
-    reason = str(decision.get("reason") or "").strip()
-    if action not in {"confirm", "revise"} or len(reason) < 4:
-        raise QuadInfra("探索后重规划必须给出 confirm/revise 与证据理由")
-    if action == "revise":
-        revised = [t for t in (decision.get("tasks") or [])
-                   if isinstance(t, dict) and t.get("kind") == "executor"]
-        if not revised:
-            raise QuadInfra("探索后重规划 revise 但没有 executor tasks")
-        new_plan = dict(plan)
-        new_plan["tasks"] = [*explorers, *revised]
-        new_plan["unknowns"] = []
-        new_plan["exploration_replan"] = {
-            "action": action, "reason": reason[:1000],
-            "trigger": "plan_change" if plan_change else "unknowns",
-        }
-        try:
-            new_tasks = _tasks(new_plan)
-        except Exception as exc:
-            raise QuadInfra(f"探索后重规划 task DAG 不成立：{exc}") from exc
-        problems = QD.micro_problems(new_plan, new_tasks)
-        if problems:
-            raise QuadInfra("探索后重规划契约未过：" + "；".join(problems[:6]))
-        _write_json(node / "phase1_plan.pre_replan.json", plan)
-        _write_json(node / "phase1_plan.json", new_plan)
+    action, reason = _validate_replan_decision(decision)
+    _apply_exploration_replan(ctx, u, node, plan, decision, action, reason,
+                              explorers, plan_change)
     fresh = _ensure_running(ctx, ctx.store.load(u.unit_id))
     # planner 调用期间 context 可能被干预/子结果更新；合并最新账本，
     # 不用调用前快照覆盖并发写入。
@@ -3628,6 +3688,96 @@ def _record_decision_shape(ctx: QuadContext, u: QuadUnit,
         pass
 
 
+def _reconciliation_predictions(children: list[dict]
+                                ) -> tuple[float | None, float | None]:
+    """C4 预测的 tokens/calls 合计；无预估记 None（不编造 0）。"""
+    pred_tokens = sum(
+        float((c.get("estimates") or {}).get("tokens") or 0)
+        for c in children) or None
+    pred_calls = sum(
+        float((c.get("estimates") or {}).get("calls") or 0)
+        for c in children) or None
+    return pred_tokens, pred_calls
+
+
+def _reconciliation_subtree_usage(by_id: dict, root_id: str
+                                  ) -> tuple[list[str], int, int, int]:
+    """子树实际 usage 合计与返工轮次。"""
+    subtree, stack = [], [root_id]
+    while stack:
+        cur = stack.pop()
+        if cur in subtree or cur not in by_id:
+            continue
+        subtree.append(cur)
+        stack.extend(by_id[cur].children_ids or [])
+    actual_tokens = actual_calls = 0
+    rework = 0
+    for uid in subtree:
+        usage = by_id[uid].usage or {}
+        actual_tokens += int(usage.get("tokens_in") or 0) \
+            + int(usage.get("tokens_out") or 0)
+        actual_calls += int(usage.get("calls") or 0)
+        rework += sum(int(v or 0) for v in
+                      (by_id[uid].rounds or {}).values())
+    return subtree, actual_tokens, actual_calls, rework
+
+
+def _reconciliation_regret(ctx: QuadContext, u: QuadUnit, outcome: str) -> dict:
+    """落选候选事后价值：regret 是观测面，读不到不阻断对账。"""
+    try:
+        from agent_stack.flow import plan_scoring as PS
+        return PS.candidate_regret(
+            _read_json(_node_dir(ctx, u.unit_id) / "phase4_candidates.json", {}),
+            outcome)
+    except Exception:  # noqa: swallow（regret 是观测面，不阻断对账）
+        return {}
+
+
+def _reconciliation_row(ctx: QuadContext, u: QuadUnit, decision: dict,
+                        econ: dict, score: dict, children: list[dict],
+                        shape: str, outcome: str, pred_tokens, pred_calls,
+                        actual_tokens: int, actual_calls: int, rework: int,
+                        regret: dict) -> dict:
+    """组装一行预测 vs 实际对账记录。"""
+    return {
+        "arm": "quad_adaptive", "unit_id": u.unit_id,
+        "parent_id": u.parent_id or "", "gate": "F1",
+        "kind": "reconciliation", "epoch": int(u.epoch or 0),
+        "shape": shape, "outcome": outcome,
+        "candidate_hash": str(score.get("candidate_hash") or ""),
+        "children_count": len(children),
+        "predicted_net": econ.get("net_value"),
+        "predicted_score": (score.get("score")
+                            if score.get("eligible") else None),
+        "predicted_evidence_coverage": (
+            (decision.get("evidence_ledger") or {}).get("coverage")
+            if isinstance(decision.get("evidence_ledger"), dict)
+            else (score.get("dimensions") or {}).get(
+                "evidence_coverage")),
+        "predicted_tokens": pred_tokens,
+        "predicted_calls": pred_calls,
+        "actual_tokens": actual_tokens,
+        "calls": actual_calls,
+        "tokens_in": int((u.usage or {}).get("tokens_in") or 0),
+        "tokens_out": int((u.usage or {}).get("tokens_out") or 0),
+        "rework_rounds": rework, "rework": bool(rework),
+        "estimate_ratio": (round(actual_tokens / pred_tokens, 4)
+                           if pred_tokens and actual_tokens else None),
+        "tokens_per_success": (actual_tokens
+                               if outcome == "completed"
+                               and actual_tokens else None),
+        "verify_ok": outcome == "completed",
+        "candidate_margin": regret.get("candidate_margin"),
+        "runner_up_score": regret.get("runner_up_score"),
+        "candidate_regret": regret.get("candidate_regret"),
+        "regret_close_call": regret.get("regret_close_call"),
+        "runner_evidence_coverage": regret.get(
+            "runner_evidence_coverage"),
+        "runner_evidence_advantage": regret.get(
+            "runner_evidence_advantage"),
+    }
+
+
 def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
                            outcome: str) -> None:
     """预测 vs 实际对账一行（同 unit+epoch 幂等，账本观测面）。
@@ -3645,98 +3795,23 @@ def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
         score = decision.get("plan_score") or {}
         children = [c for c in (decision.get("children") or [])
                     if isinstance(c, dict)]
-        pred_tokens = sum(
-            float((c.get("estimates") or {}).get("tokens") or 0)
-            for c in children) or None
-        pred_calls = sum(
-            float((c.get("estimates") or {}).get("calls") or 0)
-            for c in children) or None
-        units = ctx.store.list()
-        by_id = {x.unit_id: x for x in units}
-        subtree, stack = [], [u.unit_id]
-        while stack:
-            cur = stack.pop()
-            if cur in subtree or cur not in by_id:
-                continue
-            subtree.append(cur)
-            stack.extend(by_id[cur].children_ids or [])
-        actual_tokens = actual_calls = 0
-        rework = 0
-        for uid in subtree:
-            usage = by_id[uid].usage or {}
-            actual_tokens += int(usage.get("tokens_in") or 0) \
-                + int(usage.get("tokens_out") or 0)
-            actual_calls += int(usage.get("calls") or 0)
-            rework += sum(int(v or 0) for v in
-                          (by_id[uid].rounds or {}).values())
+        pred_tokens, pred_calls = _reconciliation_predictions(children)
+        by_id = {x.unit_id: x for x in ctx.store.list()}
+        _, actual_tokens, actual_calls, rework = _reconciliation_subtree_usage(
+            by_id, u.unit_id)
         shape = str((u.spec or {}).get("shape")
                     or econ.get("shape") or "")
-        # 落选候选事后价值：选中失败且落选更优/close-call/证据
-        # 覆盖更高分别标记，进对账账本供权重校准分组。
-        regret = {}
-        try:
-            from agent_stack.flow import plan_scoring as PS
-            regret = PS.candidate_regret(
-                _read_json(_node_dir(ctx, u.unit_id)
-                           / "phase4_candidates.json", {}), outcome)
-        except Exception:  # noqa: swallow（regret 是观测面，不阻断对账）
-            regret = {}
-        append_reconciliation(ctx.topics.dir(ctx.topic), {
-            "arm": "quad_adaptive", "unit_id": u.unit_id,
-            "parent_id": u.parent_id or "", "gate": "F1",
-            "kind": "reconciliation", "epoch": int(u.epoch or 0),
-            "shape": shape, "outcome": outcome,
-            "candidate_hash": str(score.get("candidate_hash") or ""),
-            "children_count": len(children),
-            "predicted_net": econ.get("net_value"),
-            "predicted_score": (score.get("score")
-                                if score.get("eligible") else None),
-            "predicted_evidence_coverage": (
-                (decision.get("evidence_ledger") or {}).get("coverage")
-                if isinstance(decision.get("evidence_ledger"), dict)
-                else (score.get("dimensions") or {}).get(
-                    "evidence_coverage")),
-            "predicted_tokens": pred_tokens,
-            "predicted_calls": pred_calls,
-            "actual_tokens": actual_tokens,
-            "calls": actual_calls,
-            "tokens_in": int((u.usage or {}).get("tokens_in") or 0),
-            "tokens_out": int((u.usage or {}).get("tokens_out") or 0),
-            "rework_rounds": rework, "rework": bool(rework),
-            "estimate_ratio": (round(actual_tokens / pred_tokens, 4)
-                               if pred_tokens and actual_tokens else None),
-            "tokens_per_success": (actual_tokens
-                                   if outcome == "completed"
-                                   and actual_tokens else None),
-            "verify_ok": outcome == "completed",
-            "candidate_margin": regret.get("candidate_margin"),
-            "runner_up_score": regret.get("runner_up_score"),
-            "candidate_regret": regret.get("candidate_regret"),
-            "regret_close_call": regret.get("regret_close_call"),
-            "runner_evidence_coverage": regret.get(
-                "runner_evidence_coverage"),
-            "runner_evidence_advantage": regret.get(
-                "runner_evidence_advantage"),
-        })
+        regret = _reconciliation_regret(ctx, u, outcome)
+        append_reconciliation(ctx.topics.dir(ctx.topic), _reconciliation_row(
+            ctx, u, decision, econ, score, children, shape, outcome,
+            pred_tokens, pred_calls, actual_tokens, actual_calls, rework,
+            regret))
     except Exception:  # noqa: swallow（对账失败不阻断终审结论）
         pass
 
 
-def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
-                            decision: dict) -> dict:
-    """C4 第二候选：触发判定命中且成本封顶允许时生成并二选一。
-
-    首候选已过确定性契约+经济学闸。生成带不同透镜 steer，只给
-    首候选形状摘要防锚定；两次评分同接地信号口径，硬问题候选
-    永不胜出；落选与分数落 phase4_candidates.json，胜者继续原
-    流程。成本封顶：预估（prompt/4 + 输出上限）≤ Unit 信封
-    15% 且 ≤ 根预算 2%（未设帽不绑定）；实际成本按 root usage
-    差计量（_planner_call 已走计量缝结算）记入账本。同
-    epoch+首候选 hash 已生成过则跳过，防每拍重烧。
-    """
-    trigger = decision.get("second_candidate") or {}
-    if not trigger.get("generate"):
-        return decision
+def _second_candidate_allowed(ctx: QuadContext, u: QuadUnit) -> bool:
+    """收敛状态是否允许再烧一次第二候选（探测失败按允许，成本封顶仍在）。"""
     try:
         _b = _budgets(ctx)
         _env = BE.envelope(ctx.store.list(), u.unit_id, {
@@ -3748,30 +3823,17 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.candidates.skipped",
                 "why": f"收敛状态 {_conv['level']} 停第二候选"})
-            return decision
+            return False
     except Exception:  # noqa: swallow（探测失败不阻断，成本封顶仍在）
         pass
-    from agent_stack.flow import plan_scoring as PS
-    node = _node_dir(ctx, u.unit_id)
-    candidates_path = node / "phase4_candidates.json"
-    # 账本字段（评分/成本/close_call）不进候选身份，否则胜者落账后
-    # hash 漂移、防重烧守卫失效。
-    identity = {k: v for k, v in decision.items() if k not in {
-        "economics", "plan_score", "second_candidate",
-        "candidate_cost_tokens", "candidates_close_call"}}
-    first_hash = PS.candidate_hash(identity)
-    existing = _read_json(candidates_path, {})
-    if isinstance(existing, dict) \
-            and existing.get("first_hash") == first_hash \
-            and existing.get("epoch") == int(u.epoch):
-        return decision
-    children = decision.get("children") or []
-    shape = str((decision.get("economics") or {}).get("shape") or "")
-    lens = {"fanout": "按风险隔离切分（高风险部分单独成子）",
-            "pipeline": "按交付物切分（每个子交付一个可验收产物）"}.get(
-                shape, "按模块边界切分（沿代码模块/接口边界）")
-    brief_block = _brief_text(ctx, limit=1400)
-    prompt = (
+    return True
+
+
+def _second_candidate_prompt(ctx: QuadContext, u: QuadUnit,
+                             children: list, shape: str, lens: str,
+                             brief_block: str) -> str:
+    """第二候选的提示词：只给首候选形状摘要防锚定，用不同透镜重切。"""
+    return (
         "你是 Macro-Planner。已有一份细分方案（只给形状摘要，"
         "不要照抄），请用不同透镜独立再给一份细分方案供程序"
         "确定性评分二选一。\n"
@@ -3791,6 +3853,11 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
         "\"decomposition_v2\",\"subdivide\":true,\"reason\":\"...\","
         "\"signals\":{},\"aspects\":[],\"children\":[]}。"
     )
+
+
+def _second_candidate_cost_cap(ctx: QuadContext, u: QuadUnit,
+                                prompt: str) -> tuple[int, float]:
+    """估算第二候选成本并算封顶：Unit 信封 15% 且根预算 2% 取小。"""
     budgets = _budgets(ctx)
     root_cap = float(budgets.get("topic_max_tokens") or 0)
     try:
@@ -3805,45 +3872,20 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     caps = [c for c in (0.15 * envelope_cap if envelope_cap > 0 else 0,
                         0.02 * root_cap if root_cap > 0 else 0) if c > 0]
     cap = min(caps) if caps else 0
-    record = {"first_hash": first_hash, "epoch": int(u.epoch),
-              "trigger": trigger, "lens": lens,
-              "candidate_cost_estimate_tokens": estimate,
-              "candidate_cost_cap_tokens": cap or None}
-    if cap and estimate > cap:
-        record.update({"generated": False,
-                       "why": f"预估成本 {estimate} 超封顶 {int(cap)}"})
-        _write_json(candidates_path, record)
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.candidates.skipped", "why": record["why"]})
-        return decision
-    root_before = ctx.store.load(ctx.root_id).usage or {}
-    tokens_before = int(root_before.get("tokens_in") or 0) \
-        + int(root_before.get("tokens_out") or 0)
-    kw = {"kind": "macro", "agent": "planner", "timeout": 180,
-          "max_tokens": QD.TREE_MAX_TOKENS}
-    if ctx.planner_model:
-        kw["model"] = ctx.planner_model
-    try:
-        second = _planner_call(ctx, u, prompt, **kw)
-    except (QuadPauseRequested, QuadInfra):
-        raise
-    except Exception as exc:
-        record.update({"generated": False,
-                       "why": f"第二候选没答成：{type(exc).__name__}: {exc}"[:240]})
-        _write_json(candidates_path, record)
-        return decision
-    root_after = ctx.store.load(ctx.root_id).usage or {}
-    cost = max(0, int(root_after.get("tokens_in") or 0)
-               + int(root_after.get("tokens_out") or 0) - tokens_before)
-    if not isinstance(second, dict) \
-            or second.get("subdivide") is not True:
-        record.update({"generated": False, "candidate_cost_tokens": cost,
-                       "why": "第二候选不是细分方案"})
-        _write_json(candidates_path, record)
-        return decision
-    second["schema"] = QD.TREE_SCHEMA
-    problem = _split_children_problem(ctx, u, second)
-    grounded = (decision.get("economics") or {}).get("grounded_signals")
+    return estimate, cap
+
+
+def _second_candidate_skip(ctx: QuadContext, u: QuadUnit, candidates_path: Path,
+                           record: dict, **updates) -> None:
+    """记录一次未生成第二候选的账本行（防重烧守卫仍在）。"""
+    record.update(updates)
+    _write_json(candidates_path, record)
+
+
+def _score_second_candidate(decision: dict, second: dict, problem: str | None,
+                            u: QuadUnit, grounded, PS
+                            ) -> tuple[dict, dict, dict]:
+    """同口径给两候选打分并二选一；硬问题候选永不胜出。"""
     first_score = decision.get("plan_score") or PS.score_candidate(
         decision, grounded, parent_goal=str(u.goal or ""))
     second_score = PS.score_candidate(
@@ -3853,6 +3895,15 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
                         "score": None,
                         "hard_problems": [problem]}
     outcome = PS.pick_winner([first_score, second_score])
+    return first_score, second_score, outcome
+
+
+def _second_candidate_commit(ctx: QuadContext, u: QuadUnit,
+                             candidates_path: Path, record: dict, *,
+                             decision: dict, second: dict, first_score: dict,
+                             second_score: dict, outcome: dict, lens: str,
+                             cost: int) -> dict:
+    """落盘二选一结果、记事件，并给胜者挂上成本/close_call 标记。"""
     winner_is_second = bool(outcome.get("winner")) and \
         outcome["winner"].get("candidate_hash") == \
         second_score.get("candidate_hash")
@@ -3884,115 +3935,321 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     return winner
 
 
-def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+def _second_candidate_generate(ctx: QuadContext, u: QuadUnit, prompt: str
+                                ) -> tuple[dict | None, int, str]:
+    """调用 planner 生成第二候选并按根 usage 差计量实际成本。
+
+    返回 (second_or_None, cost_tokens, why)；控制信号原样上抛。
+    """
+    root_before = ctx.store.load(ctx.root_id).usage or {}
+    tokens_before = int(root_before.get("tokens_in") or 0) \
+        + int(root_before.get("tokens_out") or 0)
+    kw = {"kind": "macro", "agent": "planner", "timeout": 180,
+          "max_tokens": QD.TREE_MAX_TOKENS}
+    if ctx.planner_model:
+        kw["model"] = ctx.planner_model
+    try:
+        second = _planner_call(ctx, u, prompt, **kw)
+    except (QuadPauseRequested, QuadInfra):
+        raise
+    except Exception as exc:
+        return None, 0, f"第二候选没答成：{type(exc).__name__}: {exc}"[:240]
+    root_after = ctx.store.load(ctx.root_id).usage or {}
+    cost = max(0, int(root_after.get("tokens_in") or 0)
+               + int(root_after.get("tokens_out") or 0) - tokens_before)
+    return second, cost, ""
+
+
+def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
+                            decision: dict) -> dict:
+    """C4 第二候选：触发判定命中且成本封顶允许时生成并二选一。
+
+    首候选已过确定性契约+经济学闸。生成带不同透镜 steer，只给
+    首候选形状摘要防锚定；两次评分同接地信号口径，硬问题候选
+    永不胜出；落选与分数落 phase4_candidates.json，胜者继续原
+    流程。成本封顶：预估（prompt/4 + 输出上限）≤ Unit 信封
+    15% 且 ≤ 根预算 2%（未设帽不绑定）；实际成本按 root usage
+    差计量（_planner_call 已走计量缝结算）记入账本。同
+    epoch+首候选 hash 已生成过则跳过，防每拍重烧。
+    """
+    trigger = decision.get("second_candidate") or {}
+    if not trigger.get("generate"):
+        return decision
+    if not _second_candidate_allowed(ctx, u):
+        return decision
+    from agent_stack.flow import plan_scoring as PS
     node = _node_dir(ctx, u.unit_id)
-    if _process_contract_cr(ctx, u):
-        return FlowAction.STAY.value, "兄弟契约已升级，本分支已按新版本刷新，重新规划"
-    decision_path = node / "phase4_subdivision.json"
-    feedback = _feedback_path(ctx, u, QuadPhase.MACRO_PLANNING.value)
-    if u.children_ids and not u.macro_subdivision_used:
-        # create_children 已提交、wait_for_children 还没跑（进程被杀/掉电）。
-        # 不能重新规划：那会生成一份与已存在子树不一致的新决策。直接把
-        # 已提交的子节点纳入等待，恢复事故前的状态。
+    candidates_path = node / "phase4_candidates.json"
+    identity = {k: v for k, v in decision.items() if k not in {
+        "economics", "plan_score", "second_candidate",
+        "candidate_cost_tokens", "candidates_close_call"}}
+    first_hash = PS.candidate_hash(identity)
+    existing = _read_json(candidates_path, {})
+    if isinstance(existing, dict) \
+            and existing.get("first_hash") == first_hash \
+            and existing.get("epoch") == int(u.epoch):
+        return decision
+    children = decision.get("children") or []
+    shape = str((decision.get("economics") or {}).get("shape") or "")
+    lens = {"fanout": "按风险隔离切分（高风险部分单独成子）",
+            "pipeline": "按交付物切分（每个子交付一个可验收产物）"}.get(
+                shape, "按模块边界切分（沿代码模块/接口边界）")
+    brief_block = _brief_text(ctx, limit=1400)
+    prompt = _second_candidate_prompt(ctx, u, children, shape, lens, brief_block)
+    estimate, cap = _second_candidate_cost_cap(ctx, u, prompt)
+    record = {"first_hash": first_hash, "epoch": int(u.epoch),
+              "trigger": trigger, "lens": lens,
+              "candidate_cost_estimate_tokens": estimate,
+              "candidate_cost_cap_tokens": cap or None}
+    if cap and estimate > cap:
+        _second_candidate_skip(
+            ctx, u, candidates_path, record, generated=False,
+            why=f"预估成本 {estimate} 超封顶 {int(cap)}")
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.candidates.skipped", "why": record["why"]})
+        return decision
+    second, cost, why = _second_candidate_generate(ctx, u, prompt)
+    if second is None:
+        _second_candidate_skip(
+            ctx, u, candidates_path, record, generated=False,
+            **({"candidate_cost_tokens": cost} if cost else {}), why=why)
+        return decision
+    if not isinstance(second, dict) \
+            or second.get("subdivide") is not True:
+        _second_candidate_skip(
+            ctx, u, candidates_path, record, generated=False,
+            candidate_cost_tokens=cost, why="第二候选不是细分方案")
+        return decision
+    second["schema"] = QD.TREE_SCHEMA
+    problem = _split_children_problem(ctx, u, second)
+    grounded = (decision.get("economics") or {}).get("grounded_signals")
+    first_score, second_score, outcome = _score_second_candidate(
+        decision, second, problem, u, grounded, PS)
+    return _second_candidate_commit(
+        ctx, u, candidates_path, record, decision=decision, second=second,
+        first_score=first_score, second_score=second_score, outcome=outcome,
+        lens=lens, cost=cost)
+
+
+def _macro_recover_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+    """create_children 已提交但 wait_for_children 没跑：直接恢复等待。"""
+    # create_children 已提交、wait_for_children 还没跑（进程被杀/掉电）。
+    # 不能重新规划：那会生成一份与已存在子树不一致的新决策。直接把
+    # 已提交的子节点纳入等待，恢复事故前的状态。
+    u = _ensure_running(ctx, u)
+    u = ctx.store.wait_for_children(u.unit_id, expected_rev=u.rev)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.children.recovered",
+        "children": list(u.children_ids)})
+    return FlowAction.ADVANCE.value, "恢复已创建的子 Unit，直接等待"
+
+
+def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
+                  feedback: Path) -> str:
+    """构建 Macro-Planner 提示词（含任务书、候选、C4 退回反馈与可见性）。"""
+    report = node / "phase3_aggregated" / "report.md"
+    try:
+        candidates = _dependency_candidates(ctx, u)
+    except Exception:  # noqa: BLE001  # noqa: swallow（候选读不到不挡规划，只是少了跨父级提示）
+        candidates = []
+    brief_block = _planner_brief_block(ctx, u, limit=1400)
+    prompt = (
+        "你是 Macro-Planner，也是这棵项目结构树的架构师。"
+        + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
+        + EL.ledger_text(_evidence_entries(ctx, u)) + QDL.guidance_text()
+        + "决定当前 Unit 是否继续细分，以及整棵树下一步怎么走。\n"
+        f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
+        f"当前阶段：{u.phase}，mode：{u.mode or '（未设置）'}\n"
+        f"人工指令：{_human_text(ctx, 'plan')}\n"
+        + ((_governance_text(u) + "\n") if _governance_text(u) else "")
+        + "【任务书（Topic 级可验收合同；收尾/拆分/转执行都必须对齐"
+        "其交付物与验收标准）】\n" + (brief_block or "（无）") + "\n"
+        f"当前汇总：{report.read_text(encoding='utf-8', errors='replace')[:4000] if report.exists() else ''}\n"
+        f"可依赖的已有 Unit（跨父级；只能引用这些 ID；不能引用祖先/失败/退役；"
+        f"不得成环）：{json.dumps(candidates, ensure_ascii=False, sort_keys=True)}\n"
+        "【怎么判断】\n"
+        "1) 先看汇总证据是否已经覆盖目标：已覆盖就收尾（subdivide:false）；"
+        "还缺实现但方向明确就转执行（subdivide:false）；只有存在 2 个以上可独立交付、"
+        "独立验收的子目标时才细分（subdivide:true）。reason 要写清是哪一种。"
+        "进入执行阶段后宏观层不再事后改树；执行者在工作中发现可隔离子问题时走动态委派，"
+        "父级等待后恢复整合。\n"
+        "2) 细分时按可独立交付的产物切分，不要按角色或电线级碎片切；子目标互不重叠、"
+        "合起来覆盖父目标。每个 child 给 name、goal、kind（discover|environment|design|"
+        "build|verify|integrate|deliver）、deliverable（可检查的产物）、acceptance"
+        "（可观察的验收）、interface（输入/输出/边界）、independence（为何可独立推进）、"
+        "write_set、depends_on（只写真实先后，只能引用已有 Unit ID 或本批子节点 name）；"
+        "有成熟开源方案优先复用并在 constraints 里写 source/license/why_not_existing；"
+        "estimates（calls/tokens 预估）、budget_share（可省，系统按 estimates 真分配，"
+        "合计 ≤0.85）和 agent（可选）按需填。\n"
+        "3) 构建类树需要交代现状/环境/工具/参考之一（aspects 的 kind 取 situation|"
+        "environment|toolchain|reference|architecture|interface|implementation|"
+        "verification|delivery|constraint）与验收责任面 verification：每条 aspect 写 "
+        "question、status（covered_by_child / covered_by_parent / resolved / "
+        "not_applicable）及对应 owner 或 evidence。无关的面不要硬凑，它只是覆盖提示，"
+        "不是填表仪式；没有构建类子任务时 aspects 可省。\n"
+        "4) signals 可省略——系统会用工作区耦合图等接地证据做经济学闸门，强耦合切碎会被"
+        "确定性拒绝；如你想补充判断可附 signals（0..1：independent_slices/coupling/"
+        "shared_state/interface_clarity/context_load/uncertainty/verifiability/risk）。"
+        "也可选 contracts（provider_id/consumer_id/interface_name）、children[].exports "
+        "与 consume_exports 提前发布/消费接口契约。\n"
+        "【输出】只输出 JSON object（不要 Markdown 围栏或解释）：\n"
+        "{\"schema\":\"decomposition_v2\",\"subdivide\":true,\"reason\":\"...\","
+        "\"aspects\":[{\"id\":\"a1\",\"kind\":\"environment\",\"question\":\"...\","
+        "\"status\":\"covered_by_child\",\"owner\":\"env\",\"evidence\":\"\"}],"
+        "\"children\":[{\"name\":\"env\",\"goal\":\"...\",\"kind\":\"environment\","
+        "\"deliverable\":\"...\",\"acceptance\":\"...\",\"interface\":\"...\","
+        "\"independence\":\"...\",\"write_set\":[],\"depends_on\":[],"
+        "\"estimates\":{\"tokens\":50000}}]}\n"
+        "subdivide:false 时 aspects/children 可为空，但 reason 必须说清“转执行”还是“收尾”。"
+    )
+    if feedback.exists():
+        prompt += "\n上一版被 C4 拒绝，必须修正：" + feedback.read_text(encoding="utf-8", errors="replace")
+    visibility = _visibility(ctx, u, "forward", limit=2800)
+    if visibility:
+        prompt += "\n\n" + visibility
+    return prompt
+
+
+def _macro_decide(ctx: QuadContext, u: QuadUnit, node: Path,
+                  decision_path: Path, feedback: Path) -> dict:
+    """读取/生成/校验 Macro 决策文件。"""
+    loaded = _read_json(decision_path, None)
+    if decision_path.exists() and not _decision_valid(loaded):
+        # 损坏/半写完的决策不能当成 subdivide:false 悄悄跳过宏观决策。
+        decision_path.unlink(missing_ok=True)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.decision.corrupt", "path": decision_path.name})
+    if not decision_path.exists() or feedback.exists():
+        prompt = _macro_prompt(ctx, u, node, feedback)
+        try:
+            kw = {"kind": "macro", "agent": "planner", "timeout": 180,
+                  "max_tokens": QD.TREE_MAX_TOKENS}
+            if ctx.planner_model:
+                kw["model"] = ctx.planner_model
+            decision = _planner_call(ctx, u, prompt, **kw)
+        except (QuadPauseRequested, QuadInfra):
+            # 同 Micro-Planner：控制信号原样上抛，预算硬闸不能被
+            # 兜底改写成语义不同的普通 QuadInfra。
+            raise
+        except Exception as exc:
+            raise QuadInfra(f"Macro-Planner 没答成：{type(exc).__name__}: {exc}") from exc
+        if not isinstance(decision, dict) or not isinstance(
+                decision.get("subdivide"), bool):
+            raise QuadInfra("Macro-Planner 返回无效决定 JSON（缺 subdivide 或是错误响应）")
+        # 新决策必须满足 decomposition_v2 契约；旧版本落盘、无 schema
+        # 的决策仍按旧契约执行。
+        decision["schema"] = QD.TREE_SCHEMA
+        _ensure_running(ctx, u)
+        _write_json(decision_path, decision)
+    decision = _read_json(decision_path, {})
+    if not _decision_valid(decision):
+        raise QuadInfra("Macro-Planner 决策文件不可用且未能重建")
+    return decision
+
+
+def _macro_contract_reject(ctx: QuadContext, u: QuadUnit, feedback: Path,
+                           problem: str) -> tuple[str, str]:
+    """C4 拆分确定性契约未过：写反馈、记强制拒绝、按轮次退回或失败。"""
+    verdict = {"verdict": "reject", "reasons": [problem]}
+    _write_text(feedback, problem)
+    _record_forced_reject(ctx, u, "C4", verdict)
+    fresh = ctx.store.load(u.unit_id)
+    rounds = int((fresh.rounds or {}).get("C4") or 0)
+    if rounds >= ctx.max_check_rounds:
+        failed, _ = QE.fail(ctx, fresh, cause="subdivision_rejected",
+                            label="C4", reason=problem, verdict=verdict)
+        return FlowAction.ABORT.value, failed.failure_reason
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.subdivision.rejected", "why": problem[:300]})
+    return FlowAction.STAY.value, f"C4 拆分契约未过，已退回重规划：{problem[:160]}"
+
+
+def _macro_check_reject(ctx: QuadContext, u: QuadUnit, decision: dict,
+                        verdict: dict) -> tuple[str, str]:
+    """C4 审查未通过：按“怎么拆/产物不达标”分别路由回重规划或执行返工。"""
+    # C4 是宏观决策检查（拆 / 执行 / 收尾），不是交付终审。缺陷仍然
+    # 路由回执行、C3 和 C4；终审只在根节点交付前跑一次（F1）。
+    rejected = _maybe_reject_child(ctx, u, verdict, "C4")
+    if rejected is not None:
+        return rejected
+    if decision.get("subdivide"):
+        # 被否的是“怎么拆”，不是“产物不达标”。这一轮 executor 还没跑
+        # （拆分支发生在执行之前），把 Unit 推去执行只会烧一轮；正确动作
+        # 是留在 MACRO_PLANNING，带着 C4 缺陷重新规划拆分。
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.subdivision.replanned", "gate": "C4"})
+        return _reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
+    plan = _read_json(_node_dir(ctx, u.unit_id) / "phase1_plan.json", {})
+    tasks = _tasks(plan)
+    targets = _schedule_task_rework(ctx, u, verdict, tasks,
+                                    kind="executor", label="C4")
+    _ensure_running(ctx, u)
+    current = ctx.store.load(u.unit_id)
+    if current.phase != QuadPhase.EXECUTING.value:
+        current = ctx.store.transition(current.unit_id, QuadPhase.EXECUTING.value,
+                                       mode=QuadPhase.EXECUTING.value,
+                                       phase_mode="REVERSE")
+    ctx.store.append_event(current.unit_id, {"event": "unit.rework.scheduled",
+                                              "gate": "C4", "targets": targets})
+    return _reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
+
+
+def _macro_spawn_children(ctx: QuadContext, u: QuadUnit,
+                          decision: dict) -> tuple[str, str]:
+    """C4 通过后创建子 Unit、写兄弟契约与索引，并进入等待。"""
+    children = decision.get("children") or []
+    # 父 Unit 的探索材料/可能性要传给子 Unit：子 Unit 在自己的 C1/C2
+    # 里可以基于它继续细化，而不是从零猜。只给有界摘要 + 文件指针。
+    # child_contract 把子单元在父树中的职责（kind/deliverable/acceptance）
+    # 带进子 Unit 的 inherit_context，C1 必须围绕它规划。
+    brief = _parent_brief(ctx, u)
+    for child in children:
+        constraints = child.get("constraints")
+        if not isinstance(constraints, dict):
+            constraints = {}
+        constraints = dict(constraints)
+        constraints["parent_brief"] = brief
+        constraints["child_contract"] = {
+            "kind": str(child.get("kind") or "").strip(),
+            "deliverable": str(child.get("deliverable") or "").strip(),
+            "acceptance": str(child.get("acceptance") or "").strip(),
+            "interface": str(child.get("interface") or "").strip(),
+            "independence": str(child.get("independence") or "").strip(),
+        }
+        child["constraints"] = constraints
+    with ctx.store.intervention_control_locked():
+        fresh = _ensure_running(ctx, u)
+        try:
+            made = ctx.store.create_children(fresh.unit_id, children,
+                                             max_units=_unit_total_budget(ctx))
+        except Exception as exc:
+            u, _ = QE.fail(ctx, fresh, cause="child_creation_failed", label="C4",
+                           reason=f"创建子 Unit 失败：{exc}")
+            return FlowAction.ABORT.value, u.failure_reason
+        # 父级托管 contracts/：写兄弟接口契约 v1 并挂到子 Unit inherit_context。
+        try:
+            from agent_stack.flow import quad_contracts as QC
+            QC.finalize_contracts(ctx.store, fresh.unit_id, decision,
+                                  children, made)
+            from agent_stack.flow import quad_artifacts as QA
+            QA.index_unit_tree(ctx.topics.dir(ctx.topic), fresh.unit_id)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（契约区失败留痕，不阻断子树推进）
+            ctx.store.append_event(fresh.unit_id, {
+                "event": "unit.contracts.error",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+        u = ctx.store.load(fresh.unit_id)
         u = _ensure_running(ctx, u)
         u = ctx.store.wait_for_children(u.unit_id, expected_rev=u.rev)
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.children.recovered",
-            "children": list(u.children_ids)})
-        return FlowAction.ADVANCE.value, "恢复已创建的子 Unit，直接等待"
-    if u.macro_subdivision_used:
-        decision = {"subdivide": False, "reason": "本轮已使用细分预算"}
-    else:
-        loaded = _read_json(decision_path, None)
-        if decision_path.exists() and not _decision_valid(loaded):
-            # 损坏/半写完的决策不能当成 subdivide:false 悄悄跳过宏观决策。
-            decision_path.unlink(missing_ok=True)
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.decision.corrupt", "path": decision_path.name})
-        if not decision_path.exists() or feedback.exists():
-            report = node / "phase3_aggregated" / "report.md"
-            try:
-                candidates = _dependency_candidates(ctx, u)
-            except Exception:  # noqa: BLE001  # noqa: swallow（候选读不到不挡规划，只是少了跨父级提示）
-                candidates = []
-            brief_block = _planner_brief_block(ctx, u, limit=1400)
-            prompt = (
-                "你是 Macro-Planner，也是这棵项目结构树的架构师。"
-                + _budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
-                + EL.ledger_text(_evidence_entries(ctx, u)) + QDL.guidance_text()
-                + "决定当前 Unit 是否继续细分，以及整棵树下一步怎么走。\n"
-                f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
-                f"当前阶段：{u.phase}，mode：{u.mode or '（未设置）'}\n"
-                f"人工指令：{_human_text(ctx, 'plan')}\n"
-                + ((_governance_text(u) + "\n") if _governance_text(u) else "")
-                + "【任务书（Topic 级可验收合同；收尾/拆分/转执行都必须对齐"
-                "其交付物与验收标准）】\n" + (brief_block or "（无）") + "\n"
-                f"当前汇总：{report.read_text(encoding='utf-8', errors='replace')[:4000] if report.exists() else ''}\n"
-                f"可依赖的已有 Unit（跨父级；只能引用这些 ID；不能引用祖先/失败/退役；"
-                f"不得成环）：{json.dumps(candidates, ensure_ascii=False, sort_keys=True)}\n"
-                "【怎么判断】\n"
-                "1) 先看汇总证据是否已经覆盖目标：已覆盖就收尾（subdivide:false）；"
-                "还缺实现但方向明确就转执行（subdivide:false）；只有存在 2 个以上可独立交付、"
-                "独立验收的子目标时才细分（subdivide:true）。reason 要写清是哪一种。"
-                "进入执行阶段后宏观层不再事后改树；执行者在工作中发现可隔离子问题时走动态委派，"
-                "父级等待后恢复整合。\n"
-                "2) 细分时按可独立交付的产物切分，不要按角色或电线级碎片切；子目标互不重叠、"
-                "合起来覆盖父目标。每个 child 给 name、goal、kind（discover|environment|design|"
-                "build|verify|integrate|deliver）、deliverable（可检查的产物）、acceptance"
-                "（可观察的验收）、interface（输入/输出/边界）、independence（为何可独立推进）、"
-                "write_set、depends_on（只写真实先后，只能引用已有 Unit ID 或本批子节点 name）；"
-                "有成熟开源方案优先复用并在 constraints 里写 source/license/why_not_existing；"
-                "estimates（calls/tokens 预估）、budget_share（可省，系统按 estimates 真分配，"
-                "合计 ≤0.85）和 agent（可选）按需填。\n"
-                "3) 构建类树需要交代现状/环境/工具/参考之一（aspects 的 kind 取 situation|"
-                "environment|toolchain|reference|architecture|interface|implementation|"
-                "verification|delivery|constraint）与验收责任面 verification：每条 aspect 写 "
-                "question、status（covered_by_child / covered_by_parent / resolved / "
-                "not_applicable）及对应 owner 或 evidence。无关的面不要硬凑，它只是覆盖提示，"
-                "不是填表仪式；没有构建类子任务时 aspects 可省。\n"
-                "4) signals 可省略——系统会用工作区耦合图等接地证据做经济学闸门，强耦合切碎会被"
-                "确定性拒绝；如你想补充判断可附 signals（0..1：independent_slices/coupling/"
-                "shared_state/interface_clarity/context_load/uncertainty/verifiability/risk）。"
-                "也可选 contracts（provider_id/consumer_id/interface_name）、children[].exports "
-                "与 consume_exports 提前发布/消费接口契约。\n"
-                "【输出】只输出 JSON object（不要 Markdown 围栏或解释）：\n"
-                "{\"schema\":\"decomposition_v2\",\"subdivide\":true,\"reason\":\"...\","
-                "\"aspects\":[{\"id\":\"a1\",\"kind\":\"environment\",\"question\":\"...\","
-                "\"status\":\"covered_by_child\",\"owner\":\"env\",\"evidence\":\"\"}],"
-                "\"children\":[{\"name\":\"env\",\"goal\":\"...\",\"kind\":\"environment\","
-                "\"deliverable\":\"...\",\"acceptance\":\"...\",\"interface\":\"...\","
-                "\"independence\":\"...\",\"write_set\":[],\"depends_on\":[],"
-                "\"estimates\":{\"tokens\":50000}}]}\n"
-                "subdivide:false 时 aspects/children 可为空，但 reason 必须说清“转执行”还是“收尾”。"
-            )
-            if feedback.exists():
-                prompt += "\n上一版被 C4 拒绝，必须修正：" + feedback.read_text(encoding="utf-8", errors="replace")
-            visibility = _visibility(ctx, u, "forward", limit=2800)
-            if visibility:
-                prompt += "\n\n" + visibility
-            try:
-                kw = {"kind": "macro", "agent": "planner", "timeout": 180,
-                      "max_tokens": QD.TREE_MAX_TOKENS}
-                if ctx.planner_model:
-                    kw["model"] = ctx.planner_model
-                decision = _planner_call(ctx, u, prompt, **kw)
-            except (QuadPauseRequested, QuadInfra):
-                # 同 Micro-Planner：控制信号原样上抛，预算硬闸不能被
-                # 兜底改写成语义不同的普通 QuadInfra。
-                raise
-            except Exception as exc:
-                raise QuadInfra(f"Macro-Planner 没答成：{type(exc).__name__}: {exc}") from exc
-            if not isinstance(decision, dict) or not isinstance(
-                    decision.get("subdivide"), bool):
-                raise QuadInfra("Macro-Planner 返回无效决定 JSON（缺 subdivide 或是错误响应）")
-            # 新决策必须满足 decomposition_v2 契约；旧版本落盘、无 schema
-            # 的决策仍按旧契约执行。
-            decision["schema"] = QD.TREE_SCHEMA
-            _ensure_running(ctx, u)
-            _write_json(decision_path, decision)
-        decision = _read_json(decision_path, {})
-        if not _decision_valid(decision):
-            raise QuadInfra("Macro-Planner 决策文件不可用且未能重建")
+    ctx.store.append_event(u.unit_id, {"event": "unit.children",
+                                       "children": [x.unit_id for x in made]})
+    _settle_human(ctx, _human_scopes_for_surface("plan"))
+    return FlowAction.ADVANCE.value, f"C4 通过，等待 {len(made)} 个子 Unit"
+
+
+def _macro_review_material(ctx: QuadContext, node: Path, decision: dict
+                           ) -> tuple[str, str, str, str, str]:
+    """装配 C4 审查材料：返回 (material, macro_evidence, brief_block,
+    report_text, evidence_text)。"""
     report = node / "phase3_aggregated" / "report.md"
     evidence = node / "phase3_aggregated" / "evidence.json"
     report_text = (report.read_text(encoding="utf-8", errors="replace")
@@ -4005,115 +4262,11 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         "## Delivery Report\n" + _cap(report_text, 2400)
         + "\n\n## Evidence\n" + _cap(evidence_text, 2600)
         + "\n\n## 任务书\n" + (brief_block or "（无）"))
-    if decision.get("subdivide") and not u.macro_subdivision_used:
-        # 确定性契约先行（与 C1 对齐）：结构非法不先付模型审查费，
-        # checker 只判语义覆盖，不重复判表格完整性。
-        problem = _split_children_problem(ctx, u, decision)
-        if problem:
-            verdict = {"verdict": "reject", "reasons": [problem]}
-            _write_text(feedback, problem)
-            _record_forced_reject(ctx, u, "C4", verdict)
-            fresh = ctx.store.load(u.unit_id)
-            rounds = int((fresh.rounds or {}).get("C4") or 0)
-            if rounds >= ctx.max_check_rounds:
-                failed, _ = QE.fail(ctx, fresh, cause="subdivision_rejected",
-                                    label="C4", reason=problem, verdict=verdict)
-                return FlowAction.ABORT.value, failed.failure_reason
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.subdivision.rejected", "why": problem[:300]})
-            return FlowAction.STAY.value, f"C4 拆分契约未过，已退回重规划：{problem[:160]}"
-        decision = _maybe_second_candidate(ctx, u, decision)
-    if decision.get("economics"):
-        # 经济学闸门已把接地信号/净值/份额分配写进 decision；重建
-        # checker 材料让审查者看见确定性证据，并落盘决策记录供
-        # 预测 vs 实际对账（决策账本）。
-        material = _macro_material(decision, brief_block, report_text, evidence_text)
-        try:
-            _write_json(decision_path, decision)
-        except OSError:  # noqa: swallow（决策落盘失败不阻断审查，内存决策仍有效）
-            pass
-    producer_models = [ctx.planner_model, *(u.producer_models or [])]
-    verdict, passed, infra = _check(
-        ctx, u, "C4", "macro", material, _primary_producer(producer_models),
-        exclude_family_extra=_producer_families(producer_models),
-        evidence=macro_evidence)
-    if infra:
-        return FlowAction.STAY.value, "C4 没跑成（infra，不烧轮数）"
-    if not passed:
-        # C4 是宏观决策检查（拆 / 执行 / 收尾），不是交付终审。缺陷仍然
-        # 路由回执行、C3 和 C4；终审只在根节点交付前跑一次（F1）。
-        rejected = _maybe_reject_child(ctx, u, verdict, "C4")
-        if rejected is not None:
-            return rejected
-        if decision.get("subdivide"):
-            # 被否的是“怎么拆”，不是“产物不达标”。这一轮 executor 还没跑
-            # （拆分支发生在执行之前），把 Unit 推去执行只会烧一轮；正确动作
-            # 是留在 MACRO_PLANNING，带着 C4 缺陷重新规划拆分。
-            ctx.store.append_event(u.unit_id, {
-                "event": "unit.subdivision.replanned", "gate": "C4"})
-            return _reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
-        plan = _read_json(_node_dir(ctx, u.unit_id) / "phase1_plan.json", {})
-        tasks = _tasks(plan)
-        targets = _schedule_task_rework(ctx, u, verdict, tasks,
-                                        kind="executor", label="C4")
-        _ensure_running(ctx, u)
-        current = ctx.store.load(u.unit_id)
-        if current.phase != QuadPhase.EXECUTING.value:
-            current = ctx.store.transition(current.unit_id, QuadPhase.EXECUTING.value,
-                                           mode=QuadPhase.EXECUTING.value,
-                                           phase_mode="REVERSE")
-        ctx.store.append_event(current.unit_id, {"event": "unit.rework.scheduled",
-                                                  "gate": "C4", "targets": targets})
-        return _reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
-    _record_decision_shape(ctx, u, decision)
-    if decision.get("subdivide") and not u.macro_subdivision_used:
-        children = decision.get("children") or []
-        # 父 Unit 的探索材料/可能性要传给子 Unit：子 Unit 在自己的 C1/C2
-        # 里可以基于它继续细化，而不是从零猜。只给有界摘要 + 文件指针。
-        # child_contract 把子单元在父树中的职责（kind/deliverable/acceptance）
-        # 带进子 Unit 的 inherit_context，C1 必须围绕它规划。
-        brief = _parent_brief(ctx, u)
-        for child in children:
-            constraints = child.get("constraints")
-            if not isinstance(constraints, dict):
-                constraints = {}
-            constraints = dict(constraints)
-            constraints["parent_brief"] = brief
-            constraints["child_contract"] = {
-                "kind": str(child.get("kind") or "").strip(),
-                "deliverable": str(child.get("deliverable") or "").strip(),
-                "acceptance": str(child.get("acceptance") or "").strip(),
-                "interface": str(child.get("interface") or "").strip(),
-                "independence": str(child.get("independence") or "").strip(),
-            }
-            child["constraints"] = constraints
-        with ctx.store.intervention_control_locked():
-            fresh = _ensure_running(ctx, u)
-            try:
-                made = ctx.store.create_children(fresh.unit_id, children,
-                                                 max_units=_unit_total_budget(ctx))
-            except Exception as exc:
-                u, _ = QE.fail(ctx, fresh, cause="child_creation_failed", label="C4",
-                               reason=f"创建子 Unit 失败：{exc}")
-                return FlowAction.ABORT.value, u.failure_reason
-            # 父级托管 contracts/：写兄弟接口契约 v1 并挂到子 Unit inherit_context。
-            try:
-                from agent_stack.flow import quad_contracts as QC
-                QC.finalize_contracts(ctx.store, fresh.unit_id, decision,
-                                      children, made)
-                from agent_stack.flow import quad_artifacts as QA
-                QA.index_unit_tree(ctx.topics.dir(ctx.topic), fresh.unit_id)
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（契约区失败留痕，不阻断子树推进）
-                ctx.store.append_event(fresh.unit_id, {
-                    "event": "unit.contracts.error",
-                    "why": f"{type(exc).__name__}: {exc}"[:240]})
-            u = ctx.store.load(fresh.unit_id)
-            u = _ensure_running(ctx, u)
-            u = ctx.store.wait_for_children(u.unit_id, expected_rev=u.rev)
-        ctx.store.append_event(u.unit_id, {"event": "unit.children",
-                                           "children": [x.unit_id for x in made]})
-        _settle_human(ctx, _human_scopes_for_surface("plan"))
-        return FlowAction.ADVANCE.value, f"C4 通过，等待 {len(made)} 个子 Unit"
+    return material, macro_evidence, brief_block, report_text, evidence_text
+
+
+def _macro_finish_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+    """C4 通过且不细分：叶子转执行，或根节点终审后完成 Unit。"""
     if u.mode != QuadPhase.EXECUTING.value:
         _maybe_replan_after_exploration(ctx, ctx.store.load(u.unit_id))
         _ensure_running(ctx, u)
@@ -4141,6 +4294,51 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     if u.unit_id == ctx.root_id:
         return FlowAction.DONE.value, "根节点终审通过，项目完成"
     return FlowAction.DONE.value, "C4 决策通过，Unit 完成"
+
+
+def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+    node = _node_dir(ctx, u.unit_id)
+    if _process_contract_cr(ctx, u):
+        return FlowAction.STAY.value, "兄弟契约已升级，本分支已按新版本刷新，重新规划"
+    decision_path = node / "phase4_subdivision.json"
+    feedback = _feedback_path(ctx, u, QuadPhase.MACRO_PLANNING.value)
+    if u.children_ids and not u.macro_subdivision_used:
+        return _macro_recover_children(ctx, u)
+    if u.macro_subdivision_used:
+        decision = {"subdivide": False, "reason": "本轮已使用细分预算"}
+    else:
+        decision = _macro_decide(ctx, u, node, decision_path, feedback)
+    material, macro_evidence, brief_block, report_text, evidence_text = \
+        _macro_review_material(ctx, node, decision)
+    if decision.get("subdivide") and not u.macro_subdivision_used:
+        # 确定性契约先行（与 C1 对齐）：结构非法不先付模型审查费，
+        # checker 只判语义覆盖，不重复判表格完整性。
+        problem = _split_children_problem(ctx, u, decision)
+        if problem:
+            return _macro_contract_reject(ctx, u, feedback, problem)
+        decision = _maybe_second_candidate(ctx, u, decision)
+    if decision.get("economics"):
+        # 经济学闸门已把接地信号/净值/份额分配写进 decision；重建
+        # checker 材料让审查者看见确定性证据，并落盘决策记录供
+        # 预测 vs 实际对账（决策账本）。
+        material = _macro_material(decision, brief_block, report_text, evidence_text)
+        try:
+            _write_json(decision_path, decision)
+        except OSError:  # noqa: swallow（决策落盘失败不阻断审查，内存决策仍有效）
+            pass
+    producer_models = [ctx.planner_model, *(u.producer_models or [])]
+    verdict, passed, infra = _check(
+        ctx, u, "C4", "macro", material, _primary_producer(producer_models),
+        exclude_family_extra=_producer_families(producer_models),
+        evidence=macro_evidence)
+    if infra:
+        return FlowAction.STAY.value, "C4 没跑成（infra，不烧轮数）"
+    if not passed:
+        return _macro_check_reject(ctx, u, decision, verdict)
+    _record_decision_shape(ctx, u, decision)
+    if decision.get("subdivide") and not u.macro_subdivision_used:
+        return _macro_spawn_children(ctx, u, decision)
+    return _macro_finish_unit(ctx, u)
 
 
 # ── F1 双裁判 panel 按需接线 ─────────────────────────────────────

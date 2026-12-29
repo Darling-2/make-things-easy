@@ -89,14 +89,8 @@ def _now() -> str:
 
 
 # ── 学习 ────────────────────────────────────────────────────
-def learn(window_h: float = LEARN_WINDOW_H) -> dict:
-    """从 calls.jsonl 学一轮供给规则，写 config/model-supply.json。
-
-    返回摘要（给 model-learn.py CLI 与 nightly report 用）。**只读账本、
-    原子写结果**——学失败不影响任何调用路径（policy 读不到这份文件就是
-    没有额外约束，冷却/过热/租约那些硬闸本来就在）。
-    """
-    rows = usage.rows(window_h * 3600.0)
+def _bucket_rows(rows: list[dict]
+                 ) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
     by_model: dict[str, list[dict]] = {}
     by_provider: dict[str, list[dict]] = {}
     for r in rows:
@@ -113,81 +107,89 @@ def learn(window_h: float = LEARN_WINDOW_H) -> dict:
             continue
         by_model.setdefault(m, []).append(r)
         by_provider.setdefault(str(r.get("prov") or "gateway"), []).append(r)
+    return by_model, by_provider
 
-    models: dict[str, dict] = {}
-    for m, rs in by_model.items():
-        rs = sorted(rs, key=lambda x: float(x.get("ts") or 0))
-        calls = len(rs)
-        ok = sum(1 for r in rs if r.get("ok"))
-        entry: dict = {
-            "calls": calls, "ok": ok, "ok_rate": round(ok / calls, 3) if calls else 0,
-        }
-        # ① 限速节奏：429 前的间隔 vs 正常间隔
-        gaps_pre429: list[float] = []
-        gaps_clean: list[float] = []
-        prev_ts = 0.0
-        for r in rs:
-            ts = float(r.get("ts") or 0)
-            if prev_ts and ts > prev_ts:
-                gap = ts - prev_ts
-                if str(r.get("err") or "") == "HTTP 429":
-                    gaps_pre429.append(gap)
-                elif r.get("ok"):
-                    gaps_clean.append(gap)
-            prev_ts = ts
-        spacing = SPACING_DEFAULT
-        if gaps_pre429:
-            # 429 前的间隔分位 × 1.15 = "再宽一点点就能不撞"的估计。
-            # 一次 429 也学：下限 2s 兜住噪声，软压位不剔除——学错一次的
-            # 代价是同档内多等几秒，学不到的代价是对着限速连撞。
-            gaps = sorted(gaps_pre429)
-            p60 = gaps[int(len(gaps) * 0.6)]
-            spacing = min(SPACING_CEIL, max(SPACING_FLOOR, p60 * 1.15))
-        elif gaps_clean and rs:
-            # 没撞过 429 → 用供应商先验当保守起点（本机经验优先于网上抄表）
-            prov = str((rs[-1].get("prov") or "gateway"))
-            spacing = PROVIDER_PRIOR_SPACING.get(prov, SPACING_DEFAULT)
-        entry["spacing_s"] = round(spacing, 2)
-        entry["gaps_429"] = len(gaps_pre429)
-        # ② 按 kind 的质量（近 24h）
-        cut24 = time.time() - KIND_WINDOW_H * 3600
-        kinds: dict[str, dict] = {}
-        for r in rs:
-            if float(r.get("ts") or 0) < cut24:
-                continue
-            k = str(r.get("kind") or "")
-            if not k or r.get("probe"):
-                continue
-            e = kinds.setdefault(k, {"calls": 0, "ok": 0})
-            e["calls"] += 1
-            e["ok"] += 1 if r.get("ok") else 0
-        for k, e in kinds.items():
-            e["ok_rate"] = round(e["ok"] / e["calls"], 3) if e["calls"] else 0
-        if kinds:
-            entry["kinds"] = kinds
-        models[m] = entry
 
-    providers: dict[str, dict] = {}
-    for p, rs in by_provider.items():
-        rs = sorted(rs, key=lambda x: float(x.get("ts") or 0))
-        ok = sum(1 for r in rs if r.get("ok"))
-        # 60s 滑窗突发峰值（本机实际打出来的密度，给 policy 的压位做分母）
-        ts_list = [float(r.get("ts") or 0) for r in rs]
-        burst = 0
-        for i, ts in enumerate(ts_list):
-            j = i
-            while j < len(ts_list) and ts_list[j] - ts <= 60:
-                j += 1
-            burst = max(burst, j - i)
-        providers[p] = {"calls": len(rs),
-                        "ok_rate": round(ok / len(rs), 3) if rs else 0,
-                        "burst60_peak": burst}
+def _learn_spacing(rs: list[dict]) -> tuple[float, int]:
+    """① 限速节奏：429 前的间隔 vs 正常间隔；返回 (spacing, 429 间隔数)。"""
+    gaps_pre429: list[float] = []
+    gaps_clean: list[float] = []
+    prev_ts = 0.0
+    for r in rs:
+        ts = float(r.get("ts") or 0)
+        if prev_ts and ts > prev_ts:
+            gap = ts - prev_ts
+            if str(r.get("err") or "") == "HTTP 429":
+                gaps_pre429.append(gap)
+            elif r.get("ok"):
+                gaps_clean.append(gap)
+        prev_ts = ts
+    spacing = SPACING_DEFAULT
+    if gaps_pre429:
+        # 429 前的间隔分位 × 1.15 = "再宽一点点就能不撞"的估计。
+        # 一次 429 也学：下限 2s 兜住噪声，软压位不剔除——学错一次的
+        # 代价是同档内多等几秒，学不到的代价是对着限速连撞。
+        gaps = sorted(gaps_pre429)
+        p60 = gaps[int(len(gaps) * 0.6)]
+        spacing = min(SPACING_CEIL, max(SPACING_FLOOR, p60 * 1.15))
+    elif gaps_clean and rs:
+        # 没撞过 429 → 用供应商先验当保守起点（本机经验优先于网上抄表）
+        prov = str((rs[-1].get("prov") or "gateway"))
+        spacing = PROVIDER_PRIOR_SPACING.get(prov, SPACING_DEFAULT)
+    return spacing, len(gaps_pre429)
 
-    out = {"_comment": "模型供给的自学习规则——由 due.py supply_learn 每 6h 重学，"
-                       "policy 排序消费（间距/供应商分散/按 kind 质量）。手工改会被"
-                       "下一轮学习覆盖；要改规则去改 supply.learn。",
-           "updated_at": _now(), "window_h": window_h,
-           "models": models, "providers": providers}
+
+def _learn_kinds(rs: list[dict], cut24: float) -> dict[str, dict]:
+    """② 按 kind 的质量（近 24h）。"""
+    kinds: dict[str, dict] = {}
+    for r in rs:
+        if float(r.get("ts") or 0) < cut24:
+            continue
+        k = str(r.get("kind") or "")
+        if not k or r.get("probe"):
+            continue
+        e = kinds.setdefault(k, {"calls": 0, "ok": 0})
+        e["calls"] += 1
+        e["ok"] += 1 if r.get("ok") else 0
+    for k, e in kinds.items():
+        e["ok_rate"] = round(e["ok"] / e["calls"], 3) if e["calls"] else 0
+    return kinds
+
+
+def _learn_model_entry(rs: list[dict], cut24: float) -> dict:
+    rs = sorted(rs, key=lambda x: float(x.get("ts") or 0))
+    calls = len(rs)
+    ok = sum(1 for r in rs if r.get("ok"))
+    entry: dict = {
+        "calls": calls, "ok": ok, "ok_rate": round(ok / calls, 3) if calls else 0,
+    }
+    spacing, gaps_429 = _learn_spacing(rs)
+    entry["spacing_s"] = round(spacing, 2)
+    entry["gaps_429"] = gaps_429
+    kinds = _learn_kinds(rs, cut24)
+    if kinds:
+        entry["kinds"] = kinds
+    return entry
+
+
+def _learn_provider_entry(rs: list[dict]) -> dict:
+    rs = sorted(rs, key=lambda x: float(x.get("ts") or 0))
+    ok = sum(1 for r in rs if r.get("ok"))
+    # 60s 滑窗突发峰值（本机实际打出来的密度，给 policy 的压位做分母）
+    ts_list = [float(r.get("ts") or 0) for r in rs]
+    burst = 0
+    for i, ts in enumerate(ts_list):
+        j = i
+        while j < len(ts_list) and ts_list[j] - ts <= 60:
+            j += 1
+        burst = max(burst, j - i)
+    return {"calls": len(rs),
+            "ok_rate": round(ok / len(rs), 3) if rs else 0,
+            "burst60_peak": burst}
+
+
+def _write_supply(out: dict) -> str | None:
+    """原子写 model-supply.json；失败返回错误文本。"""
     p = _supply_file()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -196,9 +198,33 @@ def learn(window_h: float = LEARN_WINDOW_H) -> dict:
                        encoding="utf-8")
         os.replace(tmp, p)
     except OSError as exc:  # noqa: BLE001  # noqa: swallow（学完写不进：本轮白学，policy 用旧规则照常跑）
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
-                "models": len(models)}
-    return {"ok": True, "file": str(p), "models": len(models),
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def learn(window_h: float = LEARN_WINDOW_H) -> dict:
+    """从 calls.jsonl 学一轮供给规则，写 config/model-supply.json。
+
+    返回摘要（给 model-learn.py CLI 与 nightly report 用）。**只读账本、
+    原子写结果**——学失败不影响任何调用路径（policy 读不到这份文件就是
+    没有额外约束，冷却/过热/租约那些硬闸本来就在）。
+    """
+    rows = usage.rows(window_h * 3600.0)
+    by_model, by_provider = _bucket_rows(rows)
+    cut24 = time.time() - KIND_WINDOW_H * 3600
+    models = {m: _learn_model_entry(rs, cut24)
+              for m, rs in by_model.items()}
+    providers = {p: _learn_provider_entry(rs)
+                 for p, rs in by_provider.items()}
+    out = {"_comment": "模型供给的自学习规则——由 due.py supply_learn 每 6h 重学，"
+                       "policy 排序消费（间距/供应商分散/按 kind 质量）。手工改会被"
+                       "下一轮学习覆盖；要改规则去改 supply.learn。",
+           "updated_at": _now(), "window_h": window_h,
+           "models": models, "providers": providers}
+    err = _write_supply(out)
+    if err:
+        return {"ok": False, "error": err, "models": len(models)}
+    return {"ok": True, "file": str(_supply_file()), "models": len(models),
             "providers": len(providers), "spacing_learned": sum(
                 1 for v in models.values() if v.get("spacing_s", 0) > 0)}
 

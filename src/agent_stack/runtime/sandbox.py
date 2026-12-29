@@ -992,6 +992,113 @@ def _emit_strict_degraded(warnings: list[str]) -> None:
                   fallback="minimal-visibility")
 
 
+def _overlay_prelude(inner: list[str], enabled: bool, label: str,
+                     allow_network: bool):
+    """overlay 会话的前置放行/降级分支；需继续包装返回 None。"""
+    if not enabled or not BWRAP:
+        why = ("沙箱被显式关闭（enabled=False）" if not enabled
+               else "未安装 bwrap")
+        reasons = [f"{label} 会话未隔离：{why}"]
+        emit_degraded("sandbox.overlay.degraded", reasons,
+                      fallback="unsandboxed-explicit")
+        return inner, f"未隔离（降级：{why}；{label} 会话裸跑）"
+    if os.environ.get(SANDBOXED_ENV) and _in_pid_namespace():
+        _net_args, net_warn = _network_args(allow_network, nested=True)
+        return inner, _note("已在沙箱内（外层已隔离），不重复套娃", net_warn)
+    return None
+
+
+def _overlay_named_paths(paths: tuple[Path, ...], wd: Path, what: str,
+                         warnings: list[str], *, writable: bool = False
+                         ) -> list[tuple[Path, Path]]:
+    """命名路径 canonicalize + 硬边界判定，返回 (dst, src) 对。"""
+    out: list[tuple[Path, Path]] = []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = (wd / p)
+        if writable and p.is_symlink():
+            # 可写 symlink = 写入落点由链接目标决定，点名者
+            # 看到的路径与真实落点不一致——拒绝，不跟随。
+            warnings.append(
+                f"{what} 可写路径是符号链接被拒绝：{raw}")
+            continue
+        if not p.exists():
+            warnings.append(f"{what} 路径不存在，未挂载：{p}")
+            continue
+        try:
+            src = p.resolve()
+        except OSError:  # noqa: swallow（解析失败按字面判定）
+            src = p
+        reason = _path_reject_reason(src, secret_files=True)
+        if reason is not None:
+            warnings.append(f"{what} 点名{reason}：{raw}")
+            continue
+        if all(dst != p for dst, _ in out):
+            out.append((p, src))
+    return out
+
+
+def _append_bind_pairs(out: list[str], mounted: list[Path],
+                       mounted_src: list[Path],
+                       pairs: list[tuple[Path, Path]], flag: str) -> None:
+    for dst, src in pairs:
+        out += [flag, str(src), str(dst)]
+        mounted.append(dst)
+        mounted_src.append(src)
+
+
+def _overlay_pydeps_args(prepared, writable_pydeps: bool, env,
+                         wd: Path, read_only) -> list[str]:
+    pydeps_dir_path, bootstrap = prepared
+    out = ["--ro-bind", str(bootstrap), str(bootstrap),
+           "--ro-bind-try", str(pydeps_dir_path),
+           str(pydeps_dir_path)]
+    if writable_pydeps:
+        out += ["--bind", str(pydeps_dir_path),
+                str(pydeps_dir_path)]
+    # 后写 setenv 覆盖 env 声明的 PYTHONPATH/PIP_TARGET；
+    # PIP_BREAK_SYSTEM_PACKAGES：Debian pip 的 PEP 668 检查在
+    # PIP_TARGET 已设时仍拒绝安装，而 target 是我们自己的隔离
+    # 目录、没碰系统 site-packages（实测 2026-11-02）。
+    out += _pydeps_env_args(
+        pydeps_dir_path, bootstrap, wd,
+        str((env or {}).get("PYTHONPATH") or ""),
+        visible_roots=tuple(dst for dst, _ in read_only),
+        writable=writable_pydeps)
+    if writable_pydeps:
+        out += ["--setenv", "PIP_BREAK_SYSTEM_PACKAGES", "1"]
+    return out
+
+
+def _overlay_hide_args(hide_paths: tuple[Path, ...], wd: Path,
+                       mounted: list[Path],
+                       mounted_src: list[Path]) -> list[str]:
+    out: list[str] = []
+    for raw in hide_paths:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = wd / p
+        if str(p) == "/" or not p.exists():
+            continue  # 不存在 = 没什么可遮；根目录永不挂
+        try:
+            resolved = p.resolve()
+        except OSError:  # noqa: swallow（解析失败按字面判定覆盖）
+            resolved = p
+        covered = any(p == m or m in p.parents for m in mounted) or \
+            any(resolved == m or m in resolved.parents
+                for m in mounted_src)
+        if not covered:
+            continue  # 没被点名挂载覆盖：最小可见下本就不存在
+        if p.is_symlink() or not p.is_dir():
+            # symlink 本身用 /dev/null 盖住入口（tmpfs 挂 symlink
+            # 会让 bwrap 整会话起不来）；文件同样盖空。
+            out += ["--ro-bind", "/dev/null", str(p)]
+        else:
+            out += ["--tmpfs", str(p)]
+    return out
+
+
 def wrap_overlay_session(
         argv: list[str], *, wd: Path,
         overlay_paths: tuple[Path, ...] = (),
@@ -1054,16 +1161,9 @@ def wrap_overlay_session(
         raise ValueError("argv 不能为空")
     inner = [str(x) for x in argv]
     wd = Path(wd).expanduser()
-    if not enabled or not BWRAP:
-        why = ("沙箱被显式关闭（enabled=False）" if not enabled
-               else "未安装 bwrap")
-        reasons = [f"{label} 会话未隔离：{why}"]
-        emit_degraded("sandbox.overlay.degraded", reasons,
-                      fallback="unsandboxed-explicit")
-        return inner, f"未隔离（降级：{why}；{label} 会话裸跑）"
-    if os.environ.get(SANDBOXED_ENV) and _in_pid_namespace():
-        _net_args, net_warn = _network_args(allow_network, nested=True)
-        return inner, _note("已在沙箱内（外层已隔离），不重复套娃", net_warn)
+    early = _overlay_prelude(inner, enabled, label, allow_network)
+    if early is not None:
+        return early
     _reject_root_path(wd, "wd")
     net_args, net_warn = _network_args(allow_network)
     egress_args, egress_warn = _egress_env_args(allow_network)
@@ -1072,38 +1172,11 @@ def wrap_overlay_session(
     closure, closure_warnings = _toolchain_closure(inner, wd)
     warnings += closure_warnings
 
-    def _named(paths: tuple[Path, ...], what: str, *,
-               writable: bool = False) -> list[tuple[Path, Path]]:
-        """命名路径 canonicalize + 硬边界判定，返回 (dst, src) 对。"""
-        out: list[tuple[Path, Path]] = []
-        for raw in paths:
-            p = Path(raw).expanduser()
-            if not p.is_absolute():
-                p = (wd / p)
-            if writable and p.is_symlink():
-                # 可写 symlink = 写入落点由链接目标决定，点名者
-                # 看到的路径与真实落点不一致——拒绝，不跟随。
-                warnings.append(
-                    f"{what} 可写路径是符号链接被拒绝：{raw}")
-                continue
-            if not p.exists():
-                warnings.append(f"{what} 路径不存在，未挂载：{p}")
-                continue
-            try:
-                src = p.resolve()
-            except OSError:  # noqa: swallow（解析失败按字面判定）
-                src = p
-            reason = _path_reject_reason(src, secret_files=True)
-            if reason is not None:
-                warnings.append(f"{what} 点名{reason}：{raw}")
-                continue
-            if all(dst != p for dst, _ in out):
-                out.append((p, src))
-        return out
-
-    overlays = _named(overlay_paths, "overlay_paths")
-    read_only = _named(read_only_paths, "read_only_paths")
-    writable = _named(writable_paths, "writable_paths", writable=True)
+    overlays = _overlay_named_paths(overlay_paths, wd, "overlay_paths", warnings)
+    read_only = _overlay_named_paths(read_only_paths, wd, "read_only_paths",
+                                     warnings)
+    writable = _overlay_named_paths(writable_paths, wd, "writable_paths",
+                                    warnings, writable=True)
     overlay_supported = _overlay_ok()
     if overlays and not overlay_supported:
         warnings.append(
@@ -1130,10 +1203,7 @@ def wrap_overlay_session(
     out += net_args
     mounted: list[Path] = [Path(p) for p in _SYSTEM_RO_PATHS]
     mounted_src: list[Path] = list(mounted)
-    for dst, src in closure:
-        out += ["--ro-bind", str(src), str(dst)]
-        mounted.append(dst)
-        mounted_src.append(src)
+    _append_bind_pairs(out, mounted, mounted_src, closure, "--ro-bind")
     for dst, src in overlays:
         if overlay_supported:
             out += ["--overlay-src", str(src), "--tmp-overlay", str(dst)]
@@ -1141,56 +1211,14 @@ def wrap_overlay_session(
             out += ["--ro-bind", str(src), str(dst)]
         mounted.append(dst)
         mounted_src.append(src)
-    for dst, src in read_only:
-        out += ["--ro-bind", str(src), str(dst)]
-        mounted.append(dst)
-        mounted_src.append(src)
-    for dst, src in writable:
-        out += ["--bind", str(src), str(dst)]
-        mounted.append(dst)
-        mounted_src.append(src)
+    _append_bind_pairs(out, mounted, mounted_src, read_only, "--ro-bind")
+    _append_bind_pairs(out, mounted, mounted_src, writable, "--bind")
     if prepared is not None:
-        pydeps_dir_path, bootstrap = prepared
-        out += ["--ro-bind", str(bootstrap), str(bootstrap),
-                "--ro-bind-try", str(pydeps_dir_path),
-                str(pydeps_dir_path)]
-        if writable_pydeps:
-            out += ["--bind", str(pydeps_dir_path),
-                    str(pydeps_dir_path)]
-        # 后写 setenv 覆盖 env 声明的 PYTHONPATH/PIP_TARGET；
-        # PIP_BREAK_SYSTEM_PACKAGES：Debian pip 的 PEP 668 检查在
-        # PIP_TARGET 已设时仍拒绝安装，而 target 是我们自己的隔离
-        # 目录、没碰系统 site-packages（实测 2026-11-02）。
-        out += _pydeps_env_args(
-            pydeps_dir_path, bootstrap, wd,
-            str((env or {}).get("PYTHONPATH") or ""),
-            visible_roots=tuple(dst for dst, _ in read_only),
-            writable=writable_pydeps)
-        if writable_pydeps:
-            out += ["--setenv", "PIP_BREAK_SYSTEM_PACKAGES", "1"]
-        mounted.append(pydeps_dir_path)
-        mounted_src.append(pydeps_dir_path)
-    for raw in hide_paths:
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = wd / p
-        if str(p) == "/" or not p.exists():
-            continue  # 不存在 = 没什么可遮；根目录永不挂
-        try:
-            resolved = p.resolve()
-        except OSError:  # noqa: swallow（解析失败按字面判定覆盖）
-            resolved = p
-        covered = any(p == m or m in p.parents for m in mounted) or \
-            any(resolved == m or m in resolved.parents
-                for m in mounted_src)
-        if not covered:
-            continue  # 没被点名挂载覆盖：最小可见下本就不存在
-        if p.is_symlink() or not p.is_dir():
-            # symlink 本身用 /dev/null 盖住入口（tmpfs 挂 symlink
-            # 会让 bwrap 整会话起不来）；文件同样盖空。
-            out += ["--ro-bind", "/dev/null", str(p)]
-        else:
-            out += ["--tmpfs", str(p)]
+        out += _overlay_pydeps_args(prepared, writable_pydeps, env, wd,
+                                    read_only)
+        mounted.append(prepared[0])
+        mounted_src.append(prepared[0])
+    out += _overlay_hide_args(hide_paths, wd, mounted, mounted_src)
     # 根 tmpfs 最后收成只读：进程不能在 / 下新建目录，子挂载不受影响。
     out += ["--remount-ro", "/"]
     out += inner
@@ -1201,6 +1229,87 @@ def wrap_overlay_session(
         note += ("（降级：" + "；".join(warnings)
                  + "；仍最小可见，未回退全盘）")
     return out, _note(note, _join_warn(net_warn, egress_warn))
+
+
+def _sandbox_passthrough(argv: list[str], strict: bool, allow_network: bool):
+    """已在外层沙箱内/无 bwrap 的原样放行；需继续包装时返回 None。"""
+    if strict and _quad_boundary_verified():
+        _net_args, net_warn = _network_args(allow_network, nested=True)
+        return ([str(x) for x in argv],
+                _note("已在 Quad 沙箱内（外层已隔离），不重复套娃", net_warn))
+    if not strict and os.environ.get(SANDBOXED_ENV) and _in_pid_namespace():
+        _net_args, net_warn = _network_args(allow_network, nested=True)
+        return ([str(x) for x in argv],
+                _note("已在沙箱内（外层已隔离），不重复套娃", net_warn))
+    if not BWRAP:
+        _net_args, net_warn = _network_args(allow_network)
+        return [str(x) for x in argv], _note("未安装 bwrap，命令未隔离", net_warn)
+    return None
+
+
+def _strict_toolchain_closure(argv: list[str], wd: Path,
+                              toolchain_paths: tuple[Path, ...]
+                              ) -> tuple[list[tuple[Path, Path]], list[str]]:
+    closure, warnings = _toolchain_closure([str(x) for x in argv], wd)
+    for path in toolchain_paths:
+        raw = Path(path).expanduser()
+        if not raw.exists():
+            warnings.append(f"工具链路径不存在：{raw}")
+            continue
+        try:
+            src = raw.resolve()
+        except OSError:  # noqa: swallow（解析失败按字面判定）
+            src = raw
+        reason = _path_reject_reason(src)
+        if reason is not None:
+            warnings.append(f"工具链路径{reason}：{raw}")
+        elif not _covered_by_system_ro(str(src)) \
+                and all(dst != raw for dst, _ in closure):
+            closure.append((raw, src))
+    return closure, warnings
+
+
+def _argv_mount_args(*, wd: Path, closure: list[tuple[Path, Path]],
+                     tmpfs_paths: tuple[Path, ...],
+                     read_only_paths: tuple[Path, ...], writable_wd: bool,
+                     prepared, writable_pydeps: bool,
+                     writable_files: tuple[Path, ...], env) -> list[str]:
+    out: list[str] = []
+    # 工具链闭包先挂：tmpfs_paths（如 profile）与可写文件后挂覆盖，
+    # 否则只读的 installs 会把 leases tmpfs 盖回去。
+    for dst, src in closure:
+        out += ["--ro-bind", str(src), str(dst)]
+    for path in tmpfs_paths:
+        raw = Path(path).expanduser()
+        if not raw.is_dir():
+            raise ValueError(f"沙箱临时目录不存在：{raw}")
+        out += ["--tmpfs", str(raw)]
+    out += ["--bind" if writable_wd else "--ro-bind", str(wd), str(wd)]
+    for path in read_only_paths:
+        raw = Path(path).expanduser()
+        if not raw.exists():
+            raise ValueError(f"沙箱只读路径不存在：{raw}")
+        out += ["--ro-bind", str(raw.resolve()), str(raw)]
+    if prepared is not None:
+        pydeps, bootstrap = prepared
+        out += ["--ro-bind", str(bootstrap), str(bootstrap),
+                "--ro-bind-try", str(pydeps), str(pydeps)]
+        if writable_pydeps:
+            out += ["--bind", str(pydeps), str(pydeps)]
+        # 后写 setenv 覆盖 env 声明里的 PYTHONPATH/PIP_TARGET：顺序
+        # bootstrap > wd > 声明的可见条目，pydeps 由 bootstrap 插到
+        # stdlib 之后，不再排 PYTHONPATH 第一遮蔽 stdlib。
+        out += _pydeps_env_args(
+            pydeps, bootstrap, wd,
+            str((env or {}).get("PYTHONPATH") or ""),
+            visible_roots=tuple(Path(p) for p in read_only_paths),
+            writable=writable_pydeps)
+    for path in writable_files:
+        raw = Path(path).expanduser()
+        if raw.is_symlink() or not raw.is_file():
+            raise SandboxUnavailable(f"Quad 可写文件不是普通文件：{raw}")
+        out += ["--bind", str(raw.resolve()), str(raw)]
+    return out
 
 
 def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
@@ -1244,17 +1353,9 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
         raise ValueError(f"沙箱工作目录不存在：{wd}")
     if strict:
         require_quad_sandbox()
-    if strict and _quad_boundary_verified():
-        _net_args, net_warn = _network_args(allow_network, nested=True)
-        return ([str(x) for x in argv],
-                _note("已在 Quad 沙箱内（外层已隔离），不重复套娃", net_warn))
-    if not strict and os.environ.get(SANDBOXED_ENV) and _in_pid_namespace():
-        _net_args, net_warn = _network_args(allow_network, nested=True)
-        return ([str(x) for x in argv],
-                _note("已在沙箱内（外层已隔离），不重复套娃", net_warn))
-    if not BWRAP:
-        _net_args, net_warn = _network_args(allow_network)
-        return [str(x) for x in argv], _note("未安装 bwrap，命令未隔离", net_warn)
+    passthrough = _sandbox_passthrough(argv, strict, allow_network)
+    if passthrough is not None:
+        return passthrough
     _reject_root_path(wd, "wd")
     for path in (*read_only_paths, *tmpfs_paths, *toolchain_paths):
         _reject_root_path(Path(path), "read_only/tmpfs/toolchain_paths")
@@ -1268,22 +1369,8 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     warnings: list[str] = []
     closure: list[tuple[Path, Path]] = []
     if strict:
-        closure, warnings = _toolchain_closure([str(x) for x in argv], wd)
-        for path in toolchain_paths:
-            raw = Path(path).expanduser()
-            if not raw.exists():
-                warnings.append(f"工具链路径不存在：{raw}")
-                continue
-            try:
-                src = raw.resolve()
-            except OSError:  # noqa: swallow（解析失败按字面判定）
-                src = raw
-            reason = _path_reject_reason(src)
-            if reason is not None:
-                warnings.append(f"工具链路径{reason}：{raw}")
-            elif not _covered_by_system_ro(str(src)) \
-                    and all(dst != raw for dst, _ in closure):
-                closure.append((raw, src))
+        closure, warnings = _strict_toolchain_closure(
+            argv, wd, toolchain_paths)
 
     host_home = os.environ.get("HOME") or ""
     home_value = host_home if strict and host_home and host_home != "/" \
@@ -1300,40 +1387,11 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
             # 目录是空的 tmpfs 节点，宿主 HOME 内容不因此可见。
             out += ["--dir", host_home]
     out += net_args
-    # 工具链闭包先挂：tmpfs_paths（如 profile）与可写文件后挂覆盖，
-    # 否则只读的 installs 会把 leases tmpfs 盖回去。
-    for dst, src in closure:
-        out += ["--ro-bind", str(src), str(dst)]
-    for path in tmpfs_paths:
-        raw = Path(path).expanduser()
-        if not raw.is_dir():
-            raise ValueError(f"沙箱临时目录不存在：{raw}")
-        out += ["--tmpfs", str(raw)]
-    out += ["--bind" if writable_wd else "--ro-bind", str(wd), str(wd)]
-    for path in read_only_paths:
-        raw = Path(path).expanduser()
-        if not raw.exists():
-            raise ValueError(f"沙箱只读路径不存在：{raw}")
-        out += ["--ro-bind", str(raw.resolve()), str(raw)]
-    if prepared is not None:
-        pydeps, bootstrap = prepared
-        out += ["--ro-bind", str(bootstrap), str(bootstrap),
-                "--ro-bind-try", str(pydeps), str(pydeps)]
-        if writable_pydeps:
-            out += ["--bind", str(pydeps), str(pydeps)]
-        # 后写 setenv 覆盖 env 声明里的 PYTHONPATH/PIP_TARGET：顺序
-        # bootstrap > wd > 声明的可见条目，pydeps 由 bootstrap 插到
-        # stdlib 之后，不再排 PYTHONPATH 第一遮蔽 stdlib。
-        out += _pydeps_env_args(
-            pydeps, bootstrap, wd,
-            str((env or {}).get("PYTHONPATH") or ""),
-            visible_roots=tuple(Path(p) for p in read_only_paths),
-            writable=writable_pydeps)
-    for path in writable_files:
-        raw = Path(path).expanduser()
-        if raw.is_symlink() or not raw.is_file():
-            raise SandboxUnavailable(f"Quad 可写文件不是普通文件：{raw}")
-        out += ["--bind", str(raw.resolve()), str(raw)]
+    out += _argv_mount_args(
+        wd=wd, closure=closure, tmpfs_paths=tmpfs_paths,
+        read_only_paths=read_only_paths, writable_wd=writable_wd,
+        prepared=prepared, writable_pydeps=writable_pydeps,
+        writable_files=writable_files, env=env)
     # 最小可见下密钥路径根本不存在；根收口只读。
     out += ["--remount-ro", "/"]
     out += [str(x) for x in argv]

@@ -633,7 +633,9 @@ def _mac_uid() -> str:
 
 
 def _mac_label(unit: str) -> str:
-    return label(unit)
+    # Explicit backend so cross-backend tests on Windows/Linux still render
+    # the launchd identifier instead of the host backend's label.
+    return label(unit, "launchd")
 
 
 def _mac_plist_path(unit: str) -> Path:
@@ -1127,13 +1129,16 @@ def _windows_install(
     effective_env.update(env or {})
 
     xml_path = _windows_xml_path(unit)
-    xml_path.write_text(
-        _windows_xml(
-            unit, argv, workdir, effective_env, logs,
-            description or f"agent-stack service {base}",
-        ),
-        encoding="utf-8",
+    xml_text = _windows_xml(
+        unit, argv, workdir, effective_env, logs,
+        description or f"agent-stack service {base}",
     )
+    # schtasks /Create /XML rejects UTF-8 ("unable to switch the encoding");
+    # Task Scheduler expects UTF-16 with BOM, so the declaration must match.
+    xml_text = xml_text.replace(
+        "encoding='utf-8'", "encoding='utf-16'", 1
+    )
+    xml_path.write_bytes(xml_text.encode("utf-16"))
     sidecar = _argv_sidecar(unit)
     if sidecar is not None:
         sidecar.write_text(json.dumps(

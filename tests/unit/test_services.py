@@ -189,9 +189,11 @@ class LinuxBackendTests(unittest.TestCase):
         )
         text = unit.read_text(encoding="utf-8")
         self.assertIn("WorkingDirectory=" + str(workdir.resolve()), text)
-        self.assertIn(
-            f'Environment=PYTHONPATH="{(workdir / "src").resolve()}"', text
-        )
+        src_text = str((workdir / "src").resolve())
+        # systemd unit quoting escapes backslashes (host Windows paths hit
+        # this in cross-backend tests; POSIX paths are unchanged).
+        quoted_src = src_text.replace("\\", "\\\\")
+        self.assertIn(f'Environment=PYTHONPATH="{quoted_src}"', text)
         self.assertIn('Environment=SECRET_TEST="x&y"', text)
         self.assertIn("StandardOutput=append:" + str(logs), text)
         self.assertIn("ExecStart=" + shlex.join(argv), text)
@@ -606,6 +608,10 @@ class WindowsBackendTests(unittest.TestCase):
         self.assertTrue(ok, message)
         xml_path = S._windows_xml_path("agent-flow")
         self.assertTrue(xml_path.is_file())
+        raw_xml = xml_path.read_bytes()
+        self.assertTrue(raw_xml.startswith(b"\xff\xfe"))
+        parsed = ET.fromstring(raw_xml.decode("utf-16"))
+        self.assertIn("Task", parsed.tag)
         sidecar = S._argv_sidecar("agent-flow")
         self.assertTrue(sidecar.is_file())
         data = json.loads(sidecar.read_text(encoding="utf-8"))

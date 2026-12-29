@@ -269,7 +269,8 @@ def default_system_read_paths() -> list[str]:
 
 
 def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
-               *, inherit: bool, expected_kind: str = "auto") -> None:
+               *, inherit: bool, expected_kind: str = "auto",
+               required: bool = False) -> None:
     key = path_key(path)
     entry = grants.get(key)
     if entry is None:
@@ -278,9 +279,11 @@ def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
             "mask": 0,
             "inherit": False,
             "expected_kind": expected_kind,
+            "required": False,
         }
         grants[key] = entry
     entry["mask"] |= mask
+    entry["required"] = entry.get("required", False) or required
     # 目录继承标记一旦需要就不能被文件条目覆盖成 False。
     entry["inherit"] = entry["inherit"] or inherit
     if expected_kind == "dir" or entry.get("expected_kind") == "dir":
@@ -350,7 +353,8 @@ def build_path_plan(
     denies: dict[str, dict[str, Any]] = {}
     protected_roots = _protected_system_roots()
 
-    def add_read(raw: str, what: str, *, is_file: bool = False) -> None:
+    def add_read(raw: str, what: str, *, is_file: bool = False,
+                 required: bool = False) -> None:
         path = validate_named_path(raw, wd, what)
         if any(is_within_path(path, root) for root in protected_roots):
             return
@@ -360,12 +364,14 @@ def build_path_plan(
                 grants, path,
                 GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE,
                 inherit=False, expected_kind="file",
+                required=required,
             )
         else:
             _add_grant(
                 grants, path,
                 GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE,
                 inherit=True, expected_kind="dir",
+                required=required,
             )
 
     def add_write(raw: str, what: str, *, is_file: bool = False) -> None:
@@ -390,13 +396,17 @@ def build_path_plan(
             grants, root,
             GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE,
             inherit=True, expected_kind="dir",
+            required=True,
         )
+    # PATH dirs are best-effort: huge trees (npm/prefix/node_modules, etc.)
+    # would trigger very slow NTFS inheritance propagation; launcher skips
+    # them fail-closed unless explicitly required.
     for raw in path_dirs:
-        add_read(raw, "PATH 目录")
+        add_read(raw, "PATH 目录", required=False)
     for raw in toolchain_paths:
-        add_read(raw, "toolchain_paths")
+        add_read(raw, "toolchain_paths", required=True)
     for raw in read_only_paths:
-        add_read(raw, "read_only_paths")
+        add_read(raw, "read_only_paths", required=True)
 
     # wd：写或只读。.git 由 S1 上层决定是否放进 read_only_paths；这里不
     # 自行猜仓库内部敏感目录。
@@ -424,7 +434,7 @@ def build_path_plan(
 
     # overlay 源树在子进程中默认只读；完整副本由启动器另授写权限。
     for raw in overlay_paths:
-        add_read(raw, "overlay_paths")
+        add_read(raw, "overlay_paths", required=True)
 
     # hide 路径：显式 DENY。父目录仍需可遍历，否则 deny ACE 无法被访问到。
     for raw in hide_paths:

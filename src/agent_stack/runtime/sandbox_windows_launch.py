@@ -412,10 +412,34 @@ def _explicit_access(sid: c_void_p, mask: int, mode: int,
     return entry
 
 
+def _tree_within_limit(path: str, limit: int = 3000) -> bool:
+    """Bounded entry count to avoid slow NTFS inheritance propagation."""
+    if not Path(path).is_dir():
+        return True
+    count = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for item in it:
+                    count += 1
+                    if count > limit:
+                        return False
+                    try:
+                        if item.is_dir(follow_symlinks=False):
+                            stack.append(item.path)
+                    except OSError:  # noqa: swallow（父扫描遇坏链接跳过）
+                        continue
+        except OSError:  # noqa: swallow（无权限目录按超限保守跳过 ACL）
+            return False
+    return True
+
+
 def _dacl_grants_appcontainer_read(path: str) -> bool:
     """True if path's DACL already lets AppContainer packages read+execute.
 
-    C:\ (and therefore Windows/Program Files/hosted toolchains) ships
+    C:\\ (and therefore Windows/Program Files/hosted toolchains) ships
     inherited ALL APPLICATION PACKAGES / ALL RESTRICTED APPLICATION PACKAGES
     RX ACEs. Re-setting an inheritable ACE there triggers NTFS propagation
     across tens of thousands of files (tens of seconds per launch), so reuse
@@ -504,6 +528,14 @@ def apply_acl(
         )
         if readonly_grant and _dacl_grants_appcontainer_read(path):
             _debug(f"acl skip existing appcontainer read {path}")
+            continue
+        if (readonly_grant and not entry.get("required")
+                and is_dir and not _tree_within_limit(path)):
+            print(
+                f"[agent-stack-windows] 跳过超大只读 PATH 树的 ACL 改写"
+                f"（fail-closed，不递归传播）：{path}",
+                file=sys.stderr,
+            )
             continue
         inheritance = (
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE

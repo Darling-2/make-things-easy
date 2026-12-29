@@ -23,4 +23,4 @@ jobs:
         run: |
           $env:PYTHONPATH = "src"
           $env:AGENT_STACK_LAUNCH_DEBUG = "1"
-          python -u scripts/debug_win_sandbox.py
+          python -u tests/unit/test_sandbox_windows.py -v

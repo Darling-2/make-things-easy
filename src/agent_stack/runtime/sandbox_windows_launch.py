@@ -762,31 +762,6 @@ def apply_acl(
                 None, None, new_acl, None,
             )
         if new_acl.value:
-                    kernel32.LocalFree(new_acl)
-                if sd.value:
-                    kernel32.LocalFree(sd)
-                _raise_win32(err, f"InitializeSecurityDescriptor({path})")
-            if not advapi32.SetSecurityDescriptorDacl(
-                ctypes.byref(file_sd), True, new_acl, False
-            ):
-                err = ctypes.get_last_error()
-                if new_acl.value:
-                    kernel32.LocalFree(new_acl)
-                if sd.value:
-                    kernel32.LocalFree(sd)
-                _raise_win32(err, f"SetSecurityDescriptorDacl({path})")
-            if not advapi32.SetFileSecurityW(
-                _win32_path(path), 0x00000004, ctypes.byref(file_sd)
-            ):
-                rc = ctypes.get_last_error()
-            else:
-                rc = 0
-        else:
-            rc = advapi32.SetNamedSecurityInfoW(
-                _win32_path(path), 1, 0x00000004,
-                None, None, new_acl, None,
-            )
-        if new_acl.value:
             kernel32.LocalFree(new_acl)
         if sd.value:
             kernel32.LocalFree(sd)

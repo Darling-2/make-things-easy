@@ -2,7 +2,9 @@
 
 由父进程以普通 Python 进程启动：
 
-    python -m agent_stack.runtime.sandbox_windows_launch <base64-spec> -- <argv>
+    python <repo>/src/agent_stack/runtime/sandbox_windows_launch.py <base64-spec> -- <argv>
+
+也支持 ``python -m agent_stack.runtime.sandbox_windows_launch``（模块模式）。
 
 启动器负责：
 
@@ -29,6 +31,13 @@ import traceback
 from ctypes import c_char_p, c_int, c_size_t, c_uint32, c_void_p
 from pathlib import Path
 from typing import Any
+
+# 作为脚本直接执行（python <abs path>/sandbox_windows_launch.py）时，sys.path[0]
+# 是 runtime/ 目录，拿不到 src/ 下的 agent_stack 包；补上 src 根再导入。
+if __package__ in (None, ""):
+    _src_root = str(Path(__file__).resolve().parents[2])
+    if _src_root not in sys.path:
+        sys.path.insert(0, _src_root)
 
 from .sandbox_windows import (
     CREATE_SUSPENDED,

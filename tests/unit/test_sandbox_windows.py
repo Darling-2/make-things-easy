@@ -80,26 +80,27 @@ class NonWindowsStaticTests(unittest.TestCase):
                     allow_network=False,
                 )
 
-        self.assertEqual(shell_argv[:4], [
+        launcher = str(
+            Path(SW.__file__).resolve().with_name("sandbox_windows_launch.py")
+        )
+        self.assertEqual(shell_argv[:3], [
             sys.executable,
-            "-m",
-            "agent_stack.runtime.sandbox_windows_launch",
-            shell_argv[3],
+            launcher,
+            shell_argv[2],
         ])
-        self.assertEqual(shell_argv[4], "--")
-        self.assertTrue(shell_argv[5].lower().endswith("cmd.exe"))
-        self.assertEqual(shell_argv[6], "/c")
-        self.assertEqual(shell_argv[7], "echo hi")
+        self.assertEqual(shell_argv[3], "--")
+        self.assertTrue(shell_argv[4].lower().endswith("cmd.exe"))
+        self.assertEqual(shell_argv[5], "/c")
+        self.assertEqual(shell_argv[6], "echo hi")
         self.assertIn("AppContainer", shell_note)
 
-        self.assertEqual(argv[:4], [
+        self.assertEqual(argv[:3], [
             sys.executable,
-            "-m",
-            "agent_stack.runtime.sandbox_windows_launch",
-            argv[3],
+            launcher,
+            argv[2],
         ])
-        self.assertEqual(argv[4], "--")
-        self.assertEqual(argv[5:], [sys.executable, "-c", "pass"])
+        self.assertEqual(argv[3], "--")
+        self.assertEqual(argv[4:], [sys.executable, "-c", "pass"])
         self.assertIn("AppContainer", note)
 
     def test_disabled_overlay_explicitly_passthroughs_and_states_not_isolated(self):
@@ -548,28 +549,36 @@ time.sleep(30)
             text=True,
             cwd=str(self.wd),
         )
-        deadline = time.time() + 15
-        while time.time() < deadline and not marker.exists():
-            time.sleep(0.2)
-        self.assertTrue(marker.exists(), "孙进程 PID 文件未出现")
-        grandchild_pid = int(marker.read_text().strip())
-
-        proc.terminate()
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+            deadline = time.time() + 15
+            while time.time() < deadline and not marker.exists():
+                time.sleep(0.2)
+            self.assertTrue(marker.exists(), "孙进程 PID 文件未出现")
+            grandchild_pid = int(marker.read_text().strip())
 
-        # Job KILL_ON_JOB_CLOSE 是异步回收；给内核一点时间。
-        deadline = time.time() + 10
-        still_active = True
-        while time.time() < deadline:
-            if not self._process_active(grandchild_pid):
-                still_active = False
-                break
-            time.sleep(0.2)
-        self.assertFalse(still_active, "launcher 退出后孙进程仍存活")
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+            # Job KILL_ON_JOB_CLOSE 是异步回收；给内核一点时间。
+            deadline = time.time() + 10
+            still_active = True
+            while time.time() < deadline:
+                if not self._process_active(grandchild_pid):
+                    still_active = False
+                    break
+                time.sleep(0.2)
+            self.assertFalse(still_active, "launcher 退出后孙进程仍存活")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001  # noqa: swallow（清理失败不覆盖断言）
+                pass
 
     @staticmethod
     def _process_active(pid: int) -> bool:

@@ -591,10 +591,13 @@ def build_child_env(spec: dict[str, Any], *, home: str | None = None) -> dict[st
 
 
 def launcher_argv(spec: dict[str, Any]) -> list[str]:
+    # 用绝对脚本路径而不是 ``-m``：``-m`` 依赖宿主 cwd/PYTHONPATH 可导入
+    # agent_stack，而沙箱命令的 cwd 是调用方工作区（常见于临时目录），
+    # 相对 PYTHONPATH 会让启动器自己 ModuleNotFoundError。
+    launcher = Path(__file__).resolve().with_name("sandbox_windows_launch.py")
     return [
         sys.executable,
-        "-m",
-        "agent_stack.runtime.sandbox_windows_launch",
+        str(launcher),
         encode_spec(spec),
         "--",
     ]

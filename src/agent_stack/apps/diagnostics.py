@@ -744,8 +744,7 @@ def _service_checks(checks: list[dict], topics: list[dict]) -> None:
            source="ops/engine.is_active()")
 
 
-def _store_basic_checks(checks: list[dict], topics: list[dict],
-                        scope: dict) -> None:
+def _store_root_check(checks: list[dict], scope: dict) -> None:
     _check(checks, "store.root", "store", "账本根目录", "ok",
            f"{scope.get('total')} 个主题目录（本次深扫 {scope.get('scanned')} 个"
            + (f"，省略 {scope.get('skipped')} 个更早主题" if scope.get("skipped") else "")
@@ -753,6 +752,9 @@ def _store_basic_checks(checks: list[dict], topics: list[dict],
            paths=[scope.get("root") or "~/topics"],
            source="TopicStore.root")
 
+
+def _store_meta_checks(checks: list[dict], topics: list[dict],
+                       scope: dict) -> None:
     bad_meta = [t for t in topics if t.get("meta_error")]
     if bad_meta:
         _check(checks, "store.meta", "store", "主题 meta.json", "error",
@@ -777,6 +779,8 @@ def _store_basic_checks(checks: list[dict], topics: list[dict],
         _check(checks, "store.orphan_dirs", "store", "无账本的目录", "ok",
                "没有缺 meta.json 的主题目录", source="~/topics/*")
 
+
+def _store_event_check(checks: list[dict], topics: list[dict]) -> None:
     bad_events = [(t["name"], t["events"]) for t in topics
                   if (t.get("events") or {}).get("bad")]
     schema_events = [(t["name"], t["events"]) for t in topics
@@ -802,6 +806,8 @@ def _store_basic_checks(checks: list[dict], topics: list[dict],
                + ("（尾部窗口）" if any((t.get("events") or {}).get("partial") for t in topics) else ""),
                source="~/topics/*/events.jsonl")
 
+
+def _store_file_check(checks: list[dict], topics: list[dict]) -> None:
     bad_wf = [t for t in topics if t.get("workstreams_error")]
     bad_sf = [t for t in topics if t.get("sessions_error")]
     if bad_wf or bad_sf:
@@ -817,6 +823,13 @@ def _store_basic_checks(checks: list[dict], topics: list[dict],
         _check(checks, "store.files", "store", "工作流/会话账", "ok",
                "全部可解析", source="~/topics/*/{workstreams,sessions}.json")
 
+
+def _store_basic_checks(checks: list[dict], topics: list[dict],
+                        scope: dict) -> None:
+    _store_root_check(checks, scope)
+    _store_meta_checks(checks, topics, scope)
+    _store_event_check(checks, topics)
+    _store_file_check(checks, topics)
 
 def _store_tmp_check(checks: list[dict], topics: list[dict], scope: dict) -> None:
     leftovers: list[str] = []

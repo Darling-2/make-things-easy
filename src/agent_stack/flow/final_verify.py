@@ -290,24 +290,9 @@ def _drop_snapshot(topics, topic: str, snap: Path | None,
     shutil.rmtree(snap, ignore_errors=True)
 
 
-def run_final_verify(topics, topic: str, *, root_id: str = "",
-                     per_command_timeout_s: int | None = None,
-                     total_timeout_s: float | None = None) -> dict:
-    """跑 F1 干净快照复验并落 final_verify.json。控制面确定性执行。"""
-    from agent_stack.flow import task_brief as TB
-    from agent_stack.flow import workspace as WS
-
-    commands = collect_verify_commands(topics, topic)
-    holdout = TB.load_holdout(topics, topic)
-    brief = TB.load_brief(topics, topic)
-    is_build = build_like(topics, topic, brief)
-    per_timeout = int(per_command_timeout_s
-                      or WS.topic_verify_timeout(topics, topic))
-    per_timeout = max(1, per_timeout)
-    total_budget = float(total_timeout_s
-                         if total_timeout_s is not None
-                         else per_timeout * max(1, len(commands)))
-    result: dict = {
+def _final_verify_base(topic: str, root_id: str, is_build: bool,
+                       holdout: dict, commands: list) -> dict:
+    return {
         "schema": FINAL_VERIFY_SCHEMA,
         "topic": topic,
         "root_id": root_id,
@@ -329,6 +314,68 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
         "env_failure": False,
         "detail": "",
     }
+
+
+def _run_verify_command(cmd: dict, snap, WS, timeout: int) -> dict:
+    row = {**_public_row(cmd), "rc": None, "ok": False,
+           "env_failure": False, "censored": False,
+           "duration_s": 0.0, "detail": ""}
+    t0 = time.monotonic()
+    ok, detail = WS.verify({"verify_commands": [cmd["command"]]},
+                           snap, timeout=timeout)
+    row["duration_s"] = round(time.monotonic() - t0, 3)
+    env = str(detail).endswith("||VERIFY_ENV")
+    body = str(detail)[:-len("||VERIFY_ENV")] if env else str(detail)
+    m = _RC_RE.search(body)
+    row["rc"] = int(m.group(1)) if m else (0 if ok else None)
+    row["env_failure"] = env
+    row["censored"] = (not ok and not env
+                       and "TimeoutExpired" in body)
+    row["ok"] = bool(ok) and not env
+    # holdout 原文不进落盘 detail（detail 含命令前 60 字）。
+    row["detail"] = ("" if cmd["source"] == "holdout"
+                     else body[:240])
+    return row
+
+
+def _final_verify_detail(result: dict, rows: list, degraded: bool) -> None:
+    failed = [r for r in rows if not r["ok"] and not r["env_failure"]
+              and not r["censored"]]
+    env_rows = [r for r in rows if r["env_failure"]]
+    if result["ok"]:
+        result["detail"] = f"{len(rows)} 条判据干净快照复验全过"
+    elif failed:
+        result["detail"] = f"{len(failed)}/{len(rows)} 条判据复验未过"
+    elif env_rows:
+        result["detail"] = f"{len(env_rows)} 条判据环境不可执行（infra）"
+    elif result["censored"]:
+        result["detail"] = "复验超时被截断（censored，不标 pass）"
+    if degraded:
+        result["detail"] += "；快照降级（非干净 worktree）"
+    if result.get("holdout_quality_degraded"):
+        reasons = ",".join((result.get("holdout_quality") or {}).get(
+            "weak_reasons") or [])
+        result["detail"] += f"；holdout 判据弱（{reasons}，质量降级标注）"
+
+
+def run_final_verify(topics, topic: str, *, root_id: str = "",
+                     per_command_timeout_s: int | None = None,
+                     total_timeout_s: float | None = None) -> dict:
+    """跑 F1 干净快照复验并落 final_verify.json。控制面确定性执行。"""
+    from agent_stack.flow import task_brief as TB
+    from agent_stack.flow import workspace as WS
+
+    commands = collect_verify_commands(topics, topic)
+    holdout = TB.load_holdout(topics, topic)
+    brief = TB.load_brief(topics, topic)
+    is_build = build_like(topics, topic, brief)
+    per_timeout = int(per_command_timeout_s
+                      or WS.topic_verify_timeout(topics, topic))
+    per_timeout = max(1, per_timeout)
+    total_budget = float(total_timeout_s
+                         if total_timeout_s is not None
+                         else per_timeout * max(1, len(commands)))
+    result = _final_verify_base(topic, root_id, is_build, holdout, commands)
     if not commands:
         result["detail"] = ("构建类树零 verify/holdout 判据（判不了，不放行）"
                             if is_build else "无 verify/holdout 判据（rubric 类）")
@@ -355,31 +402,15 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
         for cmd in commands:
             elapsed = time.monotonic() - started
             remaining = total_budget - elapsed
-            row = {**_public_row(cmd), "rc": None, "ok": False,
-                   "env_failure": False, "censored": False,
-                   "duration_s": 0.0, "detail": ""}
             if remaining <= 0:
-                row["censored"] = True
-                row["detail"] = "总超时预算耗尽，未执行（censored，不标 pass）"
-                rows.append(row)
+                rows.append({
+                    **_public_row(cmd), "rc": None, "ok": False,
+                    "env_failure": False, "censored": True,
+                    "duration_s": 0.0,
+                    "detail": "总超时预算耗尽，未执行（censored，不标 pass）"})
                 continue
             timeout = max(1, int(min(per_timeout, remaining)))
-            t0 = time.monotonic()
-            ok, detail = WS.verify({"verify_commands": [cmd["command"]]},
-                                   snap, timeout=timeout)
-            row["duration_s"] = round(time.monotonic() - t0, 3)
-            env = str(detail).endswith("||VERIFY_ENV")
-            body = str(detail)[:-len("||VERIFY_ENV")] if env else str(detail)
-            m = _RC_RE.search(body)
-            row["rc"] = int(m.group(1)) if m else (0 if ok else None)
-            row["env_failure"] = env
-            row["censored"] = (not ok and not env
-                               and "TimeoutExpired" in body)
-            row["ok"] = bool(ok) and not env
-            # holdout 原文不进落盘 detail（detail 含命令前 60 字）。
-            row["detail"] = ("" if cmd["source"] == "holdout"
-                             else body[:240])
-            rows.append(row)
+            rows.append(_run_verify_command(cmd, snap, WS, timeout))
     finally:
         _drop_snapshot(topics, topic, snap, degraded, snap_owned)
 
@@ -388,26 +419,9 @@ def run_final_verify(topics, topic: str, *, root_id: str = "",
     result["censored"] = any(r["censored"] for r in rows)
     result["env_failure"] = any(r["env_failure"] for r in rows)
     result["ok"] = bool(rows) and all(r["ok"] for r in rows)
-    failed = [r for r in rows if not r["ok"] and not r["env_failure"]
-              and not r["censored"]]
-    env_rows = [r for r in rows if r["env_failure"]]
-    if result["ok"]:
-        result["detail"] = f"{len(rows)} 条判据干净快照复验全过"
-    elif failed:
-        result["detail"] = f"{len(failed)}/{len(rows)} 条判据复验未过"
-    elif env_rows:
-        result["detail"] = f"{len(env_rows)} 条判据环境不可执行（infra）"
-    elif result["censored"]:
-        result["detail"] = "复验超时被截断（censored，不标 pass）"
-    if degraded:
-        result["detail"] += "；快照降级（非干净 worktree）"
-    if result.get("holdout_quality_degraded"):
-        reasons = ",".join((result.get("holdout_quality") or {}).get(
-            "weak_reasons") or [])
-        result["detail"] += f"；holdout 判据弱（{reasons}，质量降级标注）"
+    _final_verify_detail(result, rows, degraded)
     _save(topics, topic, result)
     return result
-
 
 def _public_row(cmd: dict) -> dict:
     """落盘行：holdout 只留来源/归属/原始序号，不留命令原文。"""

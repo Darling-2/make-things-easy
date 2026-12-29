@@ -287,44 +287,27 @@ def fitness(prop: dict) -> float | None:
     return None
 
 
-def score_proposal(prop: dict, *, record: dict | None = None,
-                   weak_themes: set | None = None,
-                   frozen: list[str] | None = None,
-                   now: float | None = None) -> dict:
-    """确定性价值评分。返回 {score, parts, eligible, needs_human, why}。
-
-    分项全部可核对：证据强度、成本、风险、分析器可信度、来源/主题
-    战绩、弱主题加成、等待老化。reject 与冻结触碰直接不合格——
-    前者是负知识，后者要人批，都不该被自动选走。
-    """
-    parts: dict[str, float] = {}
-    if prop.get("reuse_mode") == "reject":
-        return {"score": -999.0, "parts": {"reject": -999.0},
-                "eligible": False, "needs_human": False,
-                "risk_grade": "defer",
-                "why": "reuse_mode=reject：负知识，不立项"}
-    hits = _frozen_touch(prop, frozen)
-    if hits:
-        return {"score": -999.0, "parts": {"frozen": -999.0},
-                "eligible": False, "needs_human": True,
-                "risk_grade": "defer",
-                "why": f"点名冻结区 {hits[:3]}：需人批，不自动选择"}
-    grade = risk_grade(prop, frozen=frozen)
-    parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
+def _score_origin(prop: dict) -> float:
     analyzer = str(prop.get("analyzer") or "")
     if prop.get("origin_kind") == "internal" and analyzer == "deterministic":
-        parts["origin"] = 0.65         # 指标阈值规则：数字真，但判断粗，
-                                       # 不压过管理者模型体检的综合判断
-    elif prop.get("origin_kind") == "internal":
-        parts["origin"] = 1.0          # 管理者模型体检 + 内部证据
-    elif analyzer == "model":
-        parts["origin"] = 0.9          # 模型深度对比 + 来源回填
-    elif analyzer.startswith("deterministic-fallback"):
-        parts["origin"] = 0.45         # 降级产出，质量打折但不丢弃
-    elif analyzer == "deterministic":
-        parts["origin"] = 0.55
-    else:
-        parts["origin"] = 0.7
+        return 0.65         # 指标阈值规则：数字真，但判断粗，
+                            # 不压过管理者模型体检的综合判断
+    if prop.get("origin_kind") == "internal":
+        return 1.0          # 管理者模型体检 + 内部证据
+    if analyzer == "model":
+        return 0.9          # 模型深度对比 + 来源回填
+    if analyzer.startswith("deterministic-fallback"):
+        return 0.45         # 降级产出，质量打折但不丢弃
+    if analyzer == "deterministic":
+        return 0.55
+    return 0.7
+
+
+def _score_static_parts(prop: dict, grade: str,
+                        weak_themes: set | None) -> dict[str, float]:
+    parts: dict[str, float] = {}
+    parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
+    parts["origin"] = _score_origin(prop)
     evidence = prop.get("evidence") or []
     parts["evidence"] = round(min(len(evidence), 4) * 0.08, 3)
     src_kinds = {str(s.get("kind") or "") for s in (prop.get("sources") or [])
@@ -344,7 +327,11 @@ def score_proposal(prop: dict, *, record: dict | None = None,
         parts["quantified_benefit"] = 0.1
     if weak_themes and prop.get("theme") in weak_themes:
         parts["weak_theme"] = 0.3
-    record = record or {}
+    return parts
+
+
+def _score_history_parts(prop: dict, record: dict,
+                         parts: dict[str, float], now: float | None) -> None:
     # 探索奖励（DGM 父代选择/HGM 谱系潜力的确定性版）：同主题
     # 尝试越少奖励越高，防止队列被单一主题占满、只沿当前最优
     # 单线爬山。奖励有界且随尝试衰减，不压过证据与战绩。
@@ -361,11 +348,36 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     if proposed_ts:
         age_days = max(0.0, (_now_ts(now) - proposed_ts) / 86400)
         parts["aging"] = round(min(age_days, 30.0) * 0.01, 3)
+
+
+def score_proposal(prop: dict, *, record: dict | None = None,
+                   weak_themes: set | None = None,
+                   frozen: list[str] | None = None,
+                   now: float | None = None) -> dict:
+    """确定性价值评分。返回 {score, parts, eligible, needs_human, why}。
+
+    分项全部可核对：证据强度、成本、风险、分析器可信度、来源/主题
+    战绩、弱主题加成、等待老化。reject 与冻结触碰直接不合格——
+    前者是负知识，后者要人批，都不该被自动选走。
+    """
+    if prop.get("reuse_mode") == "reject":
+        return {"score": -999.0, "parts": {"reject": -999.0},
+                "eligible": False, "needs_human": False,
+                "risk_grade": "defer",
+                "why": "reuse_mode=reject：负知识，不立项"}
+    hits = _frozen_touch(prop, frozen)
+    if hits:
+        return {"score": -999.0, "parts": {"frozen": -999.0},
+                "eligible": False, "needs_human": True,
+                "risk_grade": "defer",
+                "why": f"点名冻结区 {hits[:3]}：需人批，不自动选择"}
+    grade = risk_grade(prop, frozen=frozen)
+    parts = _score_static_parts(prop, grade, weak_themes)
+    _score_history_parts(prop, record or {}, parts, now)
     score = round(sum(parts.values()), 3)
     return {"score": score, "parts": parts, "eligible": True,
             "needs_human": False, "risk_grade": grade,
             "why": "；".join(f"{k}={v:+.2f}" for k, v in parts.items())}
-
 
 def select_next(*, weak_themes: set | None = None,
                 frozen: list[str] | None = None,

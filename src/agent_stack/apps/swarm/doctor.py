@@ -381,16 +381,7 @@ def _switch(name: str, env_name: str, raw: str, effective,
             "effective": effective, "default": default, "note": note}
 
 
-def switch_states(env: dict | None = None) -> list[dict]:
-    """开关清单逐项生效值。env 可注入（测试），默认读 os.environ。
-
-    解析语义逐项对齐接线点：truthy 类写错词按关；面板写错词按
-    off；guardrails 写错词按默认（output+input）——笔误不能悄悄
-    关掉护栏；AST 双键缺一不开；OTel/card 只报设置与否不回显值。
-    """
-    e = dict(os.environ) if env is None else dict(env)
-    out: list[dict] = []
-
+def _switch_guardrails(e: dict, out: list) -> None:
     raw = _raw(e, "AGENT_STACK_GUARDRAILS").lower()
     if not raw:
         eff, note = "output,input", "默认开"
@@ -405,6 +396,8 @@ def switch_states(env: dict | None = None) -> list[dict]:
     out.append(_switch("guardrails", "AGENT_STACK_GUARDRAILS", raw,
                        eff, "output,input", note))
 
+
+def _switch_panels(e: dict, out: list) -> None:
     for name, env_name in (
             ("checker_panel", "AGENT_STACK_CHECKER_PANEL"),
             ("f1_panel", "AGENT_STACK_F1_PANEL")):
@@ -414,6 +407,8 @@ def switch_states(env: dict | None = None) -> list[dict]:
             else "写错词按 off"
         out.append(_switch(name, env_name, raw, eff, "off", note))
 
+
+def _switch_truthy_flags(e: dict, out: list) -> None:
     for name, env_name, note in (
             ("decision_gate", "AGENT_STACK_DECISION_GATE", "gate 挡派发"),
             ("orca_approve_pushback",
@@ -426,6 +421,8 @@ def switch_states(env: dict | None = None) -> list[dict]:
         out.append(_switch(name, env_name, _raw(e, env_name),
                            _truthy(e, env_name), False, note))
 
+
+def _switch_comm_flows(e: dict, out: list) -> None:
     raw = _raw(e, "AGENT_STACK_COMM_FLOWS")
     edges = [s.strip() for s in raw.replace(";", ",").split(",")
              if s.strip()] if raw else []
@@ -433,6 +430,8 @@ def switch_states(env: dict | None = None) -> list[dict]:
                        len(edges) if edges else False, False,
                        "声明边数" if edges else "未声明=不启用"))
 
+
+def _switch_ast_fallback(e: dict, out: list) -> None:
     ast_on = _truthy(e, "AGENT_STACK_AST_FALLBACK")
     ack = _raw(e, "AGENT_STACK_AST_FALLBACK_ACK") == "not-a-sandbox"
     out.append(_switch(
@@ -441,6 +440,8 @@ def switch_states(env: dict | None = None) -> list[dict]:
         ast_on and ack, False,
         "" if ast_on == ack else "双键只到位一键，未启用"))
 
+
+def _switch_observability(e: dict, out: list) -> None:
     out.append(_switch("otel_endpoint", "AGENT_STACK_OTEL_ENDPOINT",
                        "set" if _raw(e, "AGENT_STACK_OTEL_ENDPOINT")
                        else "",
@@ -467,6 +468,9 @@ def switch_states(env: dict | None = None) -> list[dict]:
                            _raw(e, "AGENT_STACK_CARD_DESCRIPTION")
                            or _raw(e, "AGENT_STACK_CARD_URL")) else "",
                        card, False, "缺任一则 well-known 路由 503"))
+
+
+def _switch_ledgers(e: dict, out: list) -> None:
     raw = _raw(e, "AGENT_STACK_TRIGGER_LEDGER")
     ledger_off = raw.lower() in ("off", "none", "disabled")
     out.append(_switch(
@@ -508,8 +512,25 @@ def switch_states(env: dict | None = None) -> list[dict]:
                        "AGENT_STACK_SESSION_REPLAY_MAX_CHARS", raw,
                        raw or "12000（默认额度）", "12000",
                        "回放本身仍需 session opts opt-in"))
-    return out
 
+
+def switch_states(env: dict | None = None) -> list[dict]:
+    """开关清单逐项生效值。env 可注入（测试），默认读 os.environ。
+
+    解析语义逐项对齐接线点：truthy 类写错词按关；面板写错词按
+    off；guardrails 写错词按默认（output+input）——笔误不能悄悄
+    关掉护栏；AST 双键缺一不开；OTel/card 只报设置与否不回显值。
+    """
+    e = dict(os.environ) if env is None else dict(env)
+    out: list[dict] = []
+    _switch_guardrails(e, out)
+    _switch_panels(e, out)
+    _switch_truthy_flags(e, out)
+    _switch_comm_flows(e, out)
+    _switch_ast_fallback(e, out)
+    _switch_observability(e, out)
+    _switch_ledgers(e, out)
+    return out
 
 def _config_path(env: dict, env_name: str, filename: str,
                  config_dir: Path | None) -> Path:

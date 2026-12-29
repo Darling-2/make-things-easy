@@ -270,6 +270,113 @@ def delivery_id(topic: str, request_id: str, outcome: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _existing_delivery(path: Path, rid: str, fingerprint: str,
+                       artifacts, verify, completeness):
+    """处理已存在的行：兼容则返回旧行，损坏/墓碑需处置则返回结果或 None 重建。"""
+    try:
+        existing = _read(path)
+        problem = _schema_problem(existing, rid)
+    except SERDE.SerdeError as exc:
+        # serde 坏行（类型漂移/标记串文件/坏 JSON）：抢救可读字段供墓碑
+        # 判原状态，证据文件隔离保留不抹。
+        existing = read_json_object(path)
+        problem = f"serde:{exc}"[:300]
+    if not problem:
+        old_fp = str(existing.get("payload_sha256") or "")
+        if not old_fp:
+            # 旧行无指纹：按行内字段现算比对，口径一致。
+            old_fp = _payload_fingerprint(_fingerprint_fields(
+                str(existing.get("topic") or ""),
+                str(existing.get("outcome") or ""),
+                str(existing.get("request_id") or ""),
+                str(existing.get("reply_to") or ""),
+                existing.get("artifacts"),
+                existing.get("verify"),
+                existing.get("completeness"),
+                str(existing.get("delivery_dir") or ""),
+                str(existing.get("goal") or "")))
+        if old_fp != fingerprint or _evidence_conflict(
+                existing, artifacts, verify, completeness):
+            raise ValueError(
+                f"delivery {rid} 已存在且 payload 不同"
+                "（reply_to/goal/证据字段不一致）；"
+                "同 id 异 payload 不静默覆盖，换 request_id/"
+                "idempotency_key 或先处理旧行")
+        return existing
+    tombstone = _quarantine_row(path, existing, problem)
+    corrupt_rows.append({"path": str(path), "why": problem})
+    state = tombstone["state"]
+    if state in {DELIVERED, ACKED, DEAD}:
+        # 终态行损坏：墓碑即事实，绝不重置 queued 复活重投。
+        return {**existing, "id": rid, "state": state,
+                "quarantined": True, "quarantine_problem": problem}
+    if state == "unknown":
+        raise ValueError(
+            f"delivery {rid} 行损坏且原状态不可读，已隔离到 "
+            f"rows/quarantine/（{problem}）；拒绝按新行复活，"
+            "请人工确认是否已投递后再处理墓碑")
+    if state == SENDING:
+        raise ValueError(
+            f"delivery {rid} 原状态为 sending（可能已发出），"
+            f"行损坏已隔离到 rows/quarantine/（{problem}）；"
+            "拒绝按新行复活重投，请人工确认后处理墓碑")
+    # state=queued 的坏行：尚未投递过，按新行重建安全。
+    return None
+
+
+def _tombstone_block(rid: str, topic: str, outcome: str):
+    tombstone = _tombstone(rid)
+    if not tombstone:
+        return None
+    state = str(tombstone.get("state") or "unknown")
+    if state in {DELIVERED, ACKED, DEAD}:
+        return {"id": rid, "topic": topic, "state": state,
+                "outcome": outcome, "quarantined": True,
+                "quarantine_problem": str(tombstone.get("problem") or "")}
+    if state == "unknown":
+        raise ValueError(
+            f"delivery {rid} 有状态未知的隔离墓碑；"
+            "拒绝复活，请人工确认后处理 rows/quarantine/")
+    if state == SENDING:
+        raise ValueError(
+            f"delivery {rid} 有 sending 隔离墓碑（可能已发出）；"
+            "拒绝复活重投，请人工确认后处理 rows/quarantine/")
+    return None
+
+
+def _new_row(topic: str, *, outcome: str, request_id: str,
+             idempotency_key: str, reply_to: str, summary: str,
+             artifacts, verify, delivery_dir: str, goal: str,
+             completeness, max_attempts: int, rid: str,
+             fingerprint: str) -> dict:
+    return {
+        "id": rid,
+        "topic": topic,
+        "request_id": str(request_id or "")[:200],
+        "idempotency_key": str(idempotency_key or request_id or "")[:500],
+        "reply_to": str(reply_to or "")[:400],
+        "outcome": outcome,
+        "state": QUEUED,
+        "goal": str(goal or "")[:600],
+        "summary": str(summary or "")[:SUMMARY_MAX_CHARS],
+        "artifacts": (artifacts or [])[:ARTIFACT_LIMIT],
+        "verify": verify or None,
+        "completeness": completeness or {"status": "unknown"},
+        "delivery_dir": str(delivery_dir or ""),
+        "created_at": _now(),
+        "created_ts": time.time(),
+        "attempts": 0,
+        "max_attempts": max(1, int(max_attempts)),
+        "next_attempt_ts": 0.0,
+        "delivered_at": "",
+        "acked_at": "",
+        "acked_by": "",
+        "dead_at": "",
+        "last_error": "",
+        "payload_sha256": fingerprint,
+    }
+
+
 def enqueue(topic: str, *, outcome: str, request_id: str = "",
             reply_to: str = "", summary: str = "",
             artifacts: list[dict] | None = None,
@@ -296,98 +403,21 @@ def enqueue(topic: str, *, outcome: str, request_id: str = "",
         FILELOCK.lock(lock)
         try:
             if path.exists():
-                try:
-                    existing = _read(path)
-                    problem = _schema_problem(existing, rid)
-                except SERDE.SerdeError as exc:
-                    # serde 坏行（类型漂移/标记串文件/坏 JSON）：抢救
-                    # 可读字段供墓碑判原状态，证据文件隔离保留不抹。
-                    existing = read_json_object(path)
-                    problem = f"serde:{exc}"[:300]
-                if not problem:
-                    old_fp = str(existing.get("payload_sha256") or "")
-                    if not old_fp:
-                        # 旧行无指纹：按行内字段现算比对，口径一致。
-                        old_fp = _payload_fingerprint(_fingerprint_fields(
-                            str(existing.get("topic") or ""),
-                            str(existing.get("outcome") or ""),
-                            str(existing.get("request_id") or ""),
-                            str(existing.get("reply_to") or ""),
-                            existing.get("artifacts"),
-                            existing.get("verify"),
-                            existing.get("completeness"),
-                            str(existing.get("delivery_dir") or ""),
-                            str(existing.get("goal") or "")))
-                    if old_fp != fingerprint or _evidence_conflict(
-                            existing, artifacts, verify, completeness):
-                        raise ValueError(
-                            f"delivery {rid} 已存在且 payload 不同"
-                            "（reply_to/goal/证据字段不一致）；"
-                            "同 id 异 payload 不静默覆盖，换 request_id/"
-                            "idempotency_key 或先处理旧行")
-                    return existing
-                tombstone = _quarantine_row(path, existing, problem)
-                corrupt_rows.append({"path": str(path), "why": problem})
-                if tombstone["state"] in {DELIVERED, ACKED, DEAD}:
-                    # 终态行损坏：墓碑即事实，绝不重置 queued 复活重投。
-                    return {**existing, "id": rid,
-                            "state": tombstone["state"],
-                            "quarantined": True,
-                            "quarantine_problem": problem}
-                if tombstone["state"] == "unknown":
-                    raise ValueError(
-                        f"delivery {rid} 行损坏且原状态不可读，已隔离到 "
-                        f"rows/quarantine/（{problem}）；拒绝按新行复活，"
-                        "请人工确认是否已投递后再处理墓碑")
-                if tombstone["state"] == SENDING:
-                    raise ValueError(
-                        f"delivery {rid} 原状态为 sending（可能已发出），"
-                        f"行损坏已隔离到 rows/quarantine/（{problem}）；"
-                        "拒绝按新行复活重投，请人工确认后处理墓碑")
-                # state=queued 的坏行：尚未投递过，按新行重建安全。
+                handled = _existing_delivery(
+                    path, rid, fingerprint, artifacts, verify, completeness)
+                if handled is not None:
+                    return handled
             else:
-                tombstone = _tombstone(rid)
-                if tombstone:
-                    state = str(tombstone.get("state") or "unknown")
-                    if state in {DELIVERED, ACKED, DEAD}:
-                        return {"id": rid, "topic": topic, "state": state,
-                                "outcome": outcome, "quarantined": True,
-                                "quarantine_problem":
-                                    str(tombstone.get("problem") or "")}
-                    if state == "unknown":
-                        raise ValueError(
-                            f"delivery {rid} 有状态未知的隔离墓碑；"
-                            "拒绝复活，请人工确认后处理 rows/quarantine/")
-                    if state == SENDING:
-                        raise ValueError(
-                            f"delivery {rid} 有 sending 隔离墓碑（可能已发出）；"
-                            "拒绝复活重投，请人工确认后处理 rows/quarantine/")
-            row = {
-                "id": rid,
-                "topic": topic,
-                "request_id": str(request_id or "")[:200],
-                "idempotency_key": str(idempotency_key or request_id or "")[:500],
-                "reply_to": str(reply_to or "")[:400],
-                "outcome": outcome,
-                "state": QUEUED,
-                "goal": str(goal or "")[:600],
-                "summary": str(summary or "")[:SUMMARY_MAX_CHARS],
-                "artifacts": (artifacts or [])[:ARTIFACT_LIMIT],
-                "verify": verify or None,
-                "completeness": completeness or {"status": "unknown"},
-                "delivery_dir": str(delivery_dir or ""),
-                "created_at": _now(),
-                "created_ts": time.time(),
-                "attempts": 0,
-                "max_attempts": max(1, int(max_attempts)),
-                "next_attempt_ts": 0.0,
-                "delivered_at": "",
-                "acked_at": "",
-                "acked_by": "",
-                "dead_at": "",
-                "last_error": "",
-                "payload_sha256": fingerprint,
-            }
+                blocked = _tombstone_block(rid, topic, outcome)
+                if blocked is not None:
+                    return blocked
+            row = _new_row(
+                topic, outcome=outcome, request_id=request_id,
+                idempotency_key=idempotency_key, reply_to=reply_to,
+                summary=summary, artifacts=artifacts, verify=verify,
+                delivery_dir=delivery_dir, goal=goal,
+                completeness=completeness, max_attempts=max_attempts,
+                rid=rid, fingerprint=fingerprint)
             return _atomic(path, row)
         finally:
             FILELOCK.unlock(lock)

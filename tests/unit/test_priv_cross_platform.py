@@ -30,6 +30,56 @@ from agent_stack.runtime import priv as P  # noqa: E402
 PRIV_EXEC = P.PRIV_EXEC
 
 
+def _usable_bash(*, require_non_linux: bool = False) -> str | None:
+    """找一个**真能执行**的 bash 可执行文件。
+
+    Windows 上 ``shutil.which("bash")`` 可能命中 ``System32\\bash.exe`` 的
+    WSL 占位：本机没装发行版时它静默失败（stderr 为空、rc 非 0），旧用例
+    因此拿不到守卫输出。这里优先 Git for Windows 自带的 MSYS bash，再用
+    ``bash -c "uname -s"`` 实测可用性；WSL 内核（uname=Linux）在需要验证
+    “非 Linux 拒绝”时不算数。
+    """
+    candidates: list[str] = []
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key)
+        if base:
+            candidates.append(str(Path(base) / "Git" / "usr" / "bin" / "bash.exe"))
+    candidates += [
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
+    ]
+    on_path = shutil.which("bash")
+    if on_path:
+        candidates.append(on_path)
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            probe = subprocess.run(
+                [cand, "-c", "uname -s"], capture_output=True,
+                text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode != 0:
+            continue
+        kernel = (probe.stdout or "").strip()
+        if require_non_linux and kernel == "Linux":
+            # WSL 里 uname 是 Linux：守卫按设计不触发，无法在该环境验证
+            # “原生非 Linux 主机拒绝”，继续找原生 Git bash。
+            continue
+        return cand
+    return None
+
+
+#: 可用于“非 Linux 守卫”真机执行的 bash（Linux 宿主自身会在测试体内 skip）。
+_NATIVE_BASH = _usable_bash(require_non_linux=True)
+#: 仅做语法检查时，任意可用 bash（含 WSL）都可以。
+_ANY_BASH = _usable_bash()
+
+
 class CapabilityBoundaryTests(unittest.TestCase):
     def test_darwin_and_windows_never_available_even_with_sudo(self):
         expect_label = {"darwin": "macOS", "win32": "Windows"}
@@ -179,12 +229,18 @@ class PrivExecScriptTests(unittest.TestCase):
         self.assertLess(guard, case, "平台守卫必须在 case 分发之前")
         self.assertIn("仅支持 Linux", self.text)
 
-    @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能真机执行脚本")
+    @unittest.skipUnless(
+        sys.platform.startswith("linux") or _NATIVE_BASH,
+        "需要可执行的原生非 Linux bash（如 Git for Windows 的 bash.exe）；"
+        "WSL 占位或本机确实没有 bash 时跳过")
     def test_non_linux_run_refuses_without_docker_action(self):
         if sys.platform.startswith("linux"):
             self.skipTest("Linux 上守卫不触发（语义保持）")
+        self.assertIsNotNone(_NATIVE_BASH)
+        # 用 POSIX 形式的脚本路径，Git Bash 才能正确识别 Windows 盘符。
+        script_arg = self.script.as_posix() if os.name == "nt" else str(self.script)
         proc = subprocess.run(
-            ["bash", str(self.script), "docker-ps"],
+            [_NATIVE_BASH, script_arg, "docker-ps"],
             capture_output=True, text=True, timeout=15)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Linux", proc.stderr)
@@ -192,10 +248,11 @@ class PrivExecScriptTests(unittest.TestCase):
         self.assertNotIn("NAMES", proc.stdout)
 
     def test_script_is_bash_syntax_valid(self):
-        bash = shutil.which("bash")
+        bash = _ANY_BASH
         if not bash:
-            self.skipTest("无 bash")
-        proc = subprocess.run([bash, "-n", str(self.script)],
+            self.skipTest("无可用 bash（含 Git for Windows / WSL）")
+        script_arg = self.script.as_posix() if os.name == "nt" else str(self.script)
+        proc = subprocess.run([bash, "-n", script_arg],
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 

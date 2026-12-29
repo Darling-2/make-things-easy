@@ -13,6 +13,18 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+
+def _exists_cmd(path: str, *, nonempty: bool = True) -> str:
+    """跨平台等价 ``test -s``（默认）/ ``test -f``：用当前解释器断言文件存在。
+
+    Windows 的 cmd.exe 没有 ``test``，Git Bash 的 test.exe 在 AppContainer
+    沙箱里还可能崩溃；统一走 ``sys.executable``，代码内部只用单引号、
+    ``-c`` 参数用外层双引号，sh 与 cmd.exe 都能正确解析。
+    """
+    size = " and p.stat().st_size > 0" if nonempty else ""
+    return (f'"{sys.executable}" -c "from pathlib import Path; '
+            f'p = Path({path!r}); assert p.is_file(){size}"')
+
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from agent_stack.contracts import Intervention
@@ -58,7 +70,7 @@ class QuadInterventionTests(unittest.TestCase):
              "write_set": ["root.research.md"], "verify_commands": []},
             {"id": "t", "kind": "executor", "purpose": "build",
              "goal": "root", "deliverable": "root.txt",
-             "write_set": ["root.txt"], "verify_commands": ["test -s root.txt"]},
+             "write_set": ["root.txt"], "verify_commands": [_exists_cmd('root.txt')]},
         ]}), encoding="utf-8")
         return path
 

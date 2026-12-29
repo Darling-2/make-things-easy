@@ -36,8 +36,10 @@ class SystemTests(unittest.TestCase):
             self.assertNotIn("(deny network*)", p2)
         elif backend == "windows":
             from agent_stack.runtime import sandbox_windows as W
-            self.assertEqual(W.decode_spec(argv[3])["allow_network"], False)
-            self.assertEqual(W.decode_spec(argv2[3])["allow_network"], True)
+            # launcher_argv = [python, launcher.py, spec, "--", comspec, ...]，
+            # 编码后的 spec 固定在下标 2（下标 3 是 "--"）。
+            self.assertEqual(W.decode_spec(argv[2])["allow_network"], False)
+            self.assertEqual(W.decode_spec(argv2[2])["allow_network"], True)
         else:
             self.fail(f"未知沙箱后端：{backend}")
 

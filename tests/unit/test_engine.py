@@ -317,6 +317,12 @@ WD = EN.WATCHDOG_UNIT
 proc = Path(tempfile.mkdtemp(prefix="engine-proc-"))
 scr = Path(tempfile.mkdtemp(prefix="engine-scr-")) / "supervisor.py"
 scr.write_text("# 单元 ExecStart 指着的脚本\n", encoding="utf-8")
+# 合成 /proc 替身是纯文件（fake_proc 按 HZ 写 tick），在 Windows 上也能读；
+# 唯一的 POSIX 依赖是 os.sysconf 取时钟滴答。Windows 没有该调用，这里补一个
+# 与 fake_proc 写入口径一致的只读常量桩（不改变被测的 mtime↔年龄判定）。
+# 真实 Windows 进程年龄在 src 里没有 /proc/ps 兜底，见本节约末的契约断言。
+if not hasattr(os, "sysconf"):
+    os.sysconf = lambda name: 100 if name == "SC_CLK_TCK" else 0  # noqa: E731
 HZ = os.sysconf("SC_CLK_TCK")
 NOW = 1700000000.0          # 固定的"现在"：断言不许跟着墙钟漂
 
@@ -394,6 +400,17 @@ r = EN.running_stale(WD, run=fake_show(4242, DUMP),
                      proc=Path(tempfile.mkdtemp(prefix="engine-empty-")), now=NOW)
 check("/proc 里没有这个 pid → unknown，绝不退化成 current",
       r["state"] == "unknown", json.dumps(r, ensure_ascii=False))
+if sys.platform == "win32":
+    # Windows 无 /proc，且显式 proc 根之外也没有 ps 兜底：真实 pid 的年龄
+    # 必须读不到（None），running_stale 据此返回 unknown。这是平台缺口的
+    # 真实契约——不能用上面的合成 tick 桩冒充"Windows 能判进程新旧"。
+    check("Windows 真实进程年龄无来源时 _proc_age=None（不臆造新旧）",
+          EN._proc_age(4242, proc=None) is None,
+          str(EN._proc_age(4242, proc=None)))
+    rw = EN.running_stale(WD, run=fake_show(4242, DUMP), proc=None, now=NOW)
+    check("Windows 年龄读不到时 running_stale=unknown（不是 current/stale）",
+          rw["state"] == "unknown" and "年龄" in rw["msg"],
+          json.dumps(rw, ensure_ascii=False))
 r = stale_of(4242, f"/usr/bin/python3 {scr} --loop", age_s=60, mod_age_s=30)
 r = EN.running_stale(WD, run=fake_show(4242, "/usr/bin/python3 /没有/这个.py"),
                      proc=proc, now=NOW)

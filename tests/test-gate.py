@@ -41,6 +41,16 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 import life as L  # noqa: E402
 
 
+def _file_exists_cmd(path: str) -> str:
+    """跨平台等价 ``test -f path``：用当前解释器断言常规文件存在。
+
+    Windows cmd.exe 没有 ``test``；这里只做存在性断言（不要求非空，等价 -f），
+    且命令内含真实 ``assert``，不会被恒真分类器剔掉。
+    """
+    return (f'"{sys.executable}" -c "from pathlib import Path; '
+            f'assert Path({path!r}).is_file()"')
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args],
                           capture_output=True, text=True)
@@ -128,7 +138,7 @@ check("全是恒真 → 判不通过（不是「没验证所以通过」）", ok
 check("不通过的理由写明了是「恒真」",
       any("恒真" in d for d in det1), str(det1))
 
-ok2, det2 = L.run_checks(["true", "test -f config/limits.json"])
+ok2, det2 = L.run_checks(["true", _file_exists_cmd("config/limits.json")])
 check("混着给 → 只跑能失败的那条，且通过", ok2 is True, str(det2))
 check("被剔掉的那条也留痕（审计能看到证据被削过）",
       any("恒真" in d for d in det2), str(det2))

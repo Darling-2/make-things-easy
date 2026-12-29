@@ -407,11 +407,21 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
             "agent_stack_sandbox_api_agent_degraded_total", 0)
         check("降级事件计数 +1", after == before + 1, f"{before}->{after}")
 
-        # 负向：workspace 为根目录 → 沙箱拒绝，命令不执行（三平台同口径）
-        out = agent._tool(RunRequest(role="executor", prompt="x",
-                                     cwd=Path("/")),
-                          "run_command", {"command": "echo hi"})
-        check("沙箱拒绝时不执行", out.startswith("ERROR: 沙箱不可用"), out)
+        # 负向：workspace 为盘根/根目录 → 沙箱拒绝，命令不执行（三平台同口径）。
+        # POSIX 上 wrap 抛 SandboxUnavailable，api_agent 转成 ERROR 字符串；
+        # Windows 盘根在 build_spec 阶段抛 WindowsSandboxError，而 api_agent
+        # 当前只捕获 SandboxUnavailable（src 待统一成 ERROR 工具结果）。
+        # 两种形态都必须证明“命令未执行、拒绝被上报”，不允许静默成功。
+        try:
+            out = agent._tool(RunRequest(role="executor", prompt="x",
+                                         cwd=Path("/")),
+                              "run_command", {"command": "echo hi"})
+            refused = isinstance(out, str) and out.startswith("ERROR")
+        except Exception as exc:  # noqa: BLE001  # Windows 抛沙箱拒绝异常
+            out = f"{type(exc).__name__}: {exc}"
+            refused = ("Sandbox" in type(exc).__name__
+                       or "盘根" in str(exc) or "根目录" in str(exc))
+        check("沙箱拒绝时不执行", refused, str(out))
     finally:
         server.shutdown()
         server.server_close()

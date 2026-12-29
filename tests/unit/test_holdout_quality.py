@@ -25,7 +25,19 @@ from agent_stack.flow import task_brief as TB  # noqa: E402
 from agent_stack.store.quad import QuadStore  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
-BEHAVIOR = "python3 -c \"import app; assert app.answer() == 42\""
+def _py_cmd(stmt: str) -> str:
+    """三平台可执行的单行 Python 判据：外层双引号包 ``-c``（sh/cmd 都认），
+    源码内部只用单引号。Windows 上 ``python3`` 常不存在，必须用当前解释器。
+    """
+    return f'"{sys.executable}" -c "{stmt}"'
+
+
+# 真实会被 probe/verify 执行的行为判据（空目录里 import 不存在的 app 必失败）。
+BEHAVIOR = _py_cmd("import app; assert app.answer() == 42")
+# 仅用于 classify/weak 标注的**静态分类样本**：不真正执行（本文件没有对它
+# 做真机 probe）。分类器的 existence 正则按 `test -s` 等 POSIX 形态识别；
+# 若改成 Python 存在性断言会被 behavior 优先级吃掉，需要 src 分类器同步支持，
+# 故保留为分类输入，而非跨平台执行命令。
 EXISTENCE = "test -s dist/app.bin"
 
 
@@ -129,7 +141,7 @@ class AssessTests(unittest.TestCase):
     def test_probe_real_empty_dir(self):
         # 真实空目录实测：引用不存在模块必失败，恒真断言必通过。
         outcomes = HQ.probe_initial(
-            [BEHAVIOR, "python3 -c \"assert True\""], timeout_s=15)
+            [BEHAVIOR, _py_cmd("assert True")], timeout_s=15)
         self.assertEqual(outcomes[0], "fail")
         self.assertEqual(outcomes[1], "pass")
 
@@ -177,7 +189,7 @@ class WiringTests(unittest.TestCase):
     def test_all_initial_pass_degrades(self):
         name, qs = self.topic()
         out = QR._maybe_generate_holdout(
-            self.ctx(name, ["python3 -c \"assert 1 == 1\""]),
+            self.ctx(name, [_py_cmd("assert 1 == 1")]),
             qs.load("root"))
         self.assertTrue(out["degraded"])
         self.assertIn("no_discriminating_commands", out["reason"])
@@ -200,7 +212,7 @@ class WiringTests(unittest.TestCase):
         name, qs = self.topic()
         out = QR._maybe_generate_holdout(
             self.ctx(name, [BEHAVIOR,
-                            "python3 -c \"assert 2 == 2\""]),
+                            _py_cmd("assert 2 == 2")]),
             qs.load("root"))
         self.assertEqual(out["commands"], [BEHAVIOR])
         self.assertFalse(out["quality_degraded"])

@@ -118,22 +118,61 @@ def run_cross_platform_static_checks() -> int:
         )
 
     tmp_home = Path(tempfile.mkdtemp(prefix="install-drift-home-"))
+    # Windows 的服务目录优先读 LOCALAPPDATA（见 services._windows_state_root），
+    # Linux 的 systemd 用户目录读 XDG_CONFIG_HOME；不隔离会落到真实机器目录。
+    local_appdata = tmp_home / "AppData" / "Local"
     try:
-        with mock.patch.object(S, "_home", return_value=tmp_home):
+        with mock.patch.object(S, "_home", return_value=tmp_home), \
+                mock.patch.dict(os.environ, {
+                    "LOCALAPPDATA": str(local_appdata),
+                    "XDG_CONFIG_HOME": str(tmp_home / ".config"),
+                }):
             path = S.unit_file("agent-flow")
-            check(
-                "macOS unit_file 指向 LaunchAgents plist",
-                path is not None
-                and path.parent == tmp_home / "Library" / "LaunchAgents"
-                and path.name == "com.agent-stack.agent-flow.plist",
-                str(path),
-            )
-            status = S.status("agent-flow")
-            check(
-                "未安装的 macOS 单元返回确定的 installed=False",
-                status.installed is False and status.backend == "launchd",
-                str(status),
-            )
+            if sys.platform == "darwin":
+                check(
+                    "macOS unit_file 指向 LaunchAgents plist",
+                    path is not None
+                    and path.parent == tmp_home / "Library" / "LaunchAgents"
+                    and path.name == "com.agent-stack.agent-flow.plist",
+                    str(path),
+                )
+                status = S.status("agent-flow")
+                check(
+                    "未安装的 macOS 单元返回确定的 installed=False",
+                    status.installed is False and status.backend == "launchd",
+                    str(status),
+                )
+            elif sys.platform == "win32":
+                check(
+                    "Windows unit_file 指向 agent-stack/services/agent-flow.xml",
+                    path is not None
+                    and path.name == "agent-flow.xml"
+                    and path.parent.name == "services"
+                    and path.parent.parent.name == "agent-stack"
+                    and str(path).endswith(
+                        os.path.join("agent-stack", "services", "agent-flow.xml")),
+                    str(path),
+                )
+                status = S.status("agent-flow")
+                # installed 由隔离目录下的 XML 是否存在决定；schtasks 本机是否
+                # 注册不影响这个文件侧判定。未安装时后端必须是 windows_task。
+                check(
+                    "未安装的 Windows 单元 backend=windows_task 且 installed=False",
+                    status.backend == "windows_task"
+                    and status.installed is False,
+                    str(status),
+                )
+            else:
+                # 本函数在 Linux 主流程不被调用（Linux 走完整 install.sh 集成），
+                # 这里保留 systemd 路径契约，便于直接调用时不出现平台空洞。
+                check(
+                    "Linux unit_file 指向 systemd/user 下的 .service",
+                    path is not None
+                    and path.name == "agent-flow.service"
+                    and path.parent.name == "user"
+                    and path.parent.parent.name == "systemd",
+                    str(path),
+                )
     finally:
         shutil.rmtree(tmp_home, ignore_errors=True)
 

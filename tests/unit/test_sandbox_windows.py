@@ -90,8 +90,9 @@ class NonWindowsStaticTests(unittest.TestCase):
         ])
         self.assertEqual(shell_argv[3], "--")
         self.assertTrue(shell_argv[4].lower().endswith("cmd.exe"))
-        self.assertEqual(shell_argv[5], "/c")
-        self.assertEqual(shell_argv[6], "echo hi")
+        self.assertEqual(shell_argv[5], "/s")
+        self.assertEqual(shell_argv[6], "/c")
+        self.assertEqual(shell_argv[7], "echo hi")
         self.assertIn("AppContainer", shell_note)
 
         self.assertEqual(argv[:3], [
@@ -102,6 +103,21 @@ class NonWindowsStaticTests(unittest.TestCase):
         self.assertEqual(argv[3], "--")
         self.assertEqual(argv[4:], [sys.executable, "-c", "pass"])
         self.assertIn("AppContainer", note)
+
+    def test_cmd_command_line_keeps_inner_quotes_unbackslashed(self):
+        """cmd.exe /s /c 的命令串只加外层引号，不被 list2cmdline 反斜杠转义。"""
+        from agent_stack.runtime import sandbox_windows_launch as LW
+        line = LW._cmd_command_line(
+            ["C:\\Windows\\System32\\cmd.exe", "/s", "/c",
+             '"C:\\py\\python.exe" -c "print(1)"']
+        )
+        self.assertEqual(
+            line,
+            '"C:\\Windows\\System32\\cmd.exe" /s /c '
+            '"\"C:\\py\\python.exe\" -c \"print(1)\""'
+            .replace('\\"', '"'),  # 期望：内部引号原样保留，无 \" 转义
+        )
+        self.assertNotIn('\\"', line)
 
     def test_disabled_overlay_explicitly_passthroughs_and_states_not_isolated(self):
         with tempfile.TemporaryDirectory() as td:

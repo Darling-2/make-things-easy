@@ -237,6 +237,61 @@ def main() -> int:
             check("release 从 sending 退回 queued 且 attempts=0",
                   O.load(rel2["id"])["state"] == O.QUEUED
                   and O.load(rel2["id"])["attempts"] == 0)
+
+            # ── 死信查询与重放 ──────────────────────────────────
+            dr = O.enqueue("topic-dr", outcome="failed", max_attempts=1)
+            O.mark_attempt(dr["id"], "dr-boom1", backoff_s=0,
+                           lease_token=lease(dr["id"]))
+            dr = O.load(dr["id"])
+            check("max_attempts=1 失败即 dead", dr["state"] == O.DEAD
+                  and bool(dr.get("dead_at")), str(dr))
+            check("dead_letters 列出死信",
+                  dr["id"] in [x["id"] for x in O.dead_letters()])
+            red = O.redrive(dr["id"])
+            check("redrive：回 queued 且保留 attempts 历史",
+                  red["state"] == O.QUEUED and red["attempts"] == 1
+                  and red["max_attempts"] == 2 and red["redrive_count"] == 1
+                  and float(red["next_attempt_ts"]) == 0.0, str(red))
+            check("redrive 后不在死信列表",
+                  dr["id"] not in [x["id"] for x in O.dead_letters()])
+            c_red = O.claim(dr["id"], owner="w-red", ttl_s=30)
+            check("redrive 后可立即 claim 且 attempts 继续递增",
+                  c_red is not None and c_red["attempts"] == 2, str(c_red))
+            failed_red = O.mark_attempt(
+                dr["id"], "dr-boom2", backoff_s=0,
+                lease_token=c_red["delivery_lease"]["token"])
+            check("重放后再次失败回到 dead", failed_red["state"] == O.DEAD,
+                  str(failed_red))
+            ok_row = O.enqueue("topic-ok", outcome="succeeded")
+            try:
+                O.redrive(ok_row["id"])
+                raise AssertionError("queued 行 redrive 应被拒绝")
+            except ValueError:  # noqa: swallow（预期拒绝：异常即断言通过）
+                pass
+
+            # ── 自动退避 jitter ────────────────────────────────
+            from unittest import mock as _mock
+            jr = O.enqueue("topic-jit", outcome="failed", max_attempts=5)
+            tok = lease(jr["id"])
+            with _mock.patch.object(O.random, "uniform",
+                                    side_effect=lambda a, b: 0.75):
+                low = O.mark_attempt(jr["id"], "e", lease_token=tok)
+            delay_low = float(low["next_attempt_ts"]) - time.time()
+            check("自动退避保留下界 60*0.75≈45s（±25% jitter）",
+                  42 <= delay_low <= 48, str(delay_low))
+            tok = lease(jr["id"], force=True)
+            with _mock.patch.object(O.random, "uniform",
+                                    side_effect=lambda a, b: 1.25):
+                high = O.mark_attempt(jr["id"], "e", lease_token=tok)
+            delay_high = float(high["next_attempt_ts"]) - time.time()
+            check("第 2 次自动退避上界 120*1.25≈150s",
+                  145 <= delay_high <= 155, str(delay_high))
+            tok = lease(jr["id"], force=True)
+            fixed = O.mark_attempt(jr["id"], "e", backoff_s=60,
+                                   lease_token=tok)
+            delay_fixed = float(fixed["next_attempt_ts"]) - time.time()
+            check("显式 backoff_s 不叠加 jitter", 58 <= delay_fixed <= 61,
+                  str(delay_fixed))
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

@@ -277,16 +277,21 @@ def _finalize_lock(store: TopicStore, topic: str):
 
 
 def dispatch_one(row: dict, store: TopicStore | None = None, *,
-                 sink=None, owner: str = "") -> dict:
-    """投递一行；发送前抢占行级租约，避免并发重复调用外部 sink。"""
+                 sink=None, owner: str = "", force: bool = True) -> dict:
+    """投递一行；发送前抢占行级租约，避免并发重复调用外部 sink。
+
+    `force=True`（默认，人工/即时重试语义）绕过退避；自动收口路径
+    `_enqueue_delivery_rows` 必须传 `force=False`，让仍在退避期的行
+    不被自动路径提前重投（遵守退避）。
+    """
     store = store or TopicStore()
     item = str(row.get("id") or "")
     # dispatch_one 是显式投递指定行（人工/即时重试），force 绕退避；
-    # dispatch_due 已走 due() 过滤，不受影响。
+    # dispatch_due 已走 due() 过滤，不受影响；自动路径传 force=False。
     prev_recovered = int((row or {}).get("recovered_claims") or 0)
     claimed = OUTBOX.claim(
         item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}",
-        force=True)
+        force=force)
     if claimed is None:
         return OUTBOX.load(item) or row
     row = claimed
@@ -545,7 +550,7 @@ def _enqueue_delivery_rows(store: TopicStore, topic: str, requests: list[dict],
                                    "reply_to": row.get("reply_to"),
                                    "artifacts": len(row.get("artifacts") or [])})
         if row.get("state") in (OUTBOX.QUEUED, OUTBOX.SENDING):
-            row = dispatch_one(row, store, sink=sink)
+            row = dispatch_one(row, store, sink=sink, force=force)
         rows.append(row)
     return rows
 

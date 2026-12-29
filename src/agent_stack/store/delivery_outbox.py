@@ -33,6 +33,7 @@ import hmac
 import json
 import math
 import os
+import random
 import time
 import uuid
 from datetime import datetime
@@ -694,8 +695,15 @@ def _mark_attempt(item: str, error: str, *, backoff_s: int | None = None,
                            or DEFAULT_MAX_ATTEMPTS):
             row.update(state=DEAD, dead_at=_now(), next_attempt_ts=0.0)
             return True
-        delay = backoff_s if backoff_s is not None else min(
-            3600, 60 * (2 ** max(0, attempts - 1)))
+        if backoff_s is not None:
+            delay = max(1, int(backoff_s))
+        else:
+            # 指数退避 + ±25% jitter：多行同时失败时不打在同一秒重试
+            # （重试风暴）；上限仍夹在 3600s。显式 backoff_s 由调用方
+            # 决定，不叠加 jitter（测试/人工退避要可预期）。
+            base = min(3600, 60 * (2 ** max(0, attempts - 1)))
+            delay = min(3600, max(1, int(round(
+                base * random.uniform(0.75, 1.25)))))
         row["state"] = QUEUED
         row["next_attempt_ts"] = time.time() + max(1, int(delay))
         return True
@@ -743,6 +751,42 @@ def mark_dead(item: str, error: str, *, lease_token: str = "") -> dict:
     if not applied and row.get("state") in (QUEUED, SENDING):
         raise ValueError("mark_dead 未生效：租约无效或已过期")
     return row
+
+
+def dead_letters(*, limit: int = 100) -> list[dict]:
+    """死信列表（按 dead_at 倒序）：供运维查询/对账，不改变行状态。"""
+    rows = list(state=DEAD, limit=max(1, int(limit)))
+    rows.sort(key=lambda r: _num(r.get("dead_at")) or 0.0, reverse=True)
+    return rows
+
+
+def redrive(item: str, *, extra_attempts: int = 1) -> dict:
+    """把 dead 行重放回 queued：保留原 attempts 历史，只新增若干次配额。
+
+    仅 DEAD 可重放（其余状态抛 ValueError）。重放后立即可被 claim
+    （next_attempt_ts=0）；原 attempts 保留不归零，因此下次 claim 计数
+    继续递增；max_attempts 提到 attempts+extra_attempts 给重放机会，
+    失败后仍会按既有阈值回到 DEAD。redrive_count/last_redrive_at 留痕。
+    """
+    extra = max(1, int(extra_attempts))
+
+    def apply(row):
+        if str(row.get("state") or "") != DEAD:
+            raise ValueError(
+                f"只有 dead 行可以重放（当前 state={row.get('state')}）")
+        attempts = int(_num(row.get("attempts")) or 0)
+        max_attempts = int(_num(row.get("max_attempts"))
+                           or DEFAULT_MAX_ATTEMPTS)
+        row["max_attempts"] = max(max_attempts, attempts) + extra
+        row["state"] = QUEUED
+        row["next_attempt_ts"] = 0.0
+        row.pop("delivery_lease", None)
+        row.pop("sending_at", None)
+        row["redrive_count"] = int(_num(row.get("redrive_count")) or 0) + 1
+        row["last_redrive_at"] = _now()
+        if row.get("dead_at"):
+            row["last_dead_at"] = row["dead_at"]
+    return _update(item, apply)
 
 
 def ack(item: str, *, by: str = "external-hermes") -> dict:
@@ -815,7 +859,7 @@ def prune(*, days: int = 30) -> int:
 
 
 __all__ = ["QUEUED", "DELIVERED", "ACKED", "DEAD", "ack", "claim",
-           "release_claim", "delivery_id",
+           "dead_letters", "release_claim", "delivery_id", "redrive",
            "due", "enqueue", "list", "load", "mark_attempt", "mark_dead",
            "mark_delivered", "prune", "root", "save_sent", "sent_path",
            "stats"]

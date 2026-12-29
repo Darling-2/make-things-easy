@@ -417,6 +417,244 @@ def probe_gateway(timeout: float = 2.0) -> bool:
         return False
 
 
+def _handle_kernel_events(events, *, read_fd, ino, cond, gw, poller,
+                          state: dict, limiter) -> object:
+    # ── 1. 内核事件：进程退出 / 文件变化 ──
+    for fd, _ev in events:
+        if fd == read_fd:
+            try:
+                os.read(read_fd, 4096)
+            except OSError:  # noqa: BLE001  # noqa: swallow（自管道已被排空（EAGAIN）：唤醒已由本轮 poll 触发，丢的只是那次多余的读取）
+                pass
+            continue
+        if fd == ino.fd:
+            for d, name, mask in ino.read():
+                _on_fs_event(d, name, mask, state, limiter)
+        elif fd == cond.fd:
+            log("推进器退出（pidfd）", unit=cond.unit, pid=cond.pid)
+            state["actions"].append({"at": now(), "do": "loop-exit",
+                                     "unit": cond.unit})
+            want = EN.loop_unit()
+            if want != cond.unit:
+                # **切换，不是崩溃。** `agent-stack switch` 会 stop 掉
+                # 刚下车的那个单元，那个 stop 一定会变成一个 pidfd 退出
+                # 事件；按"崩了"处理就会把刚关掉的车重新拉起来，
+                # 于是两个推进器又同时在跑（注释与文档都拦不住这一刻）。
+                log(f"当前该跑的是 {want} → 不复活 {cond.unit}，改为跟随")
+                cond = _adopt_loop(poller, cond, want, state)
+            elif (LIFE / "HALTED").exists():
+                # 急停期间推进器会主动 return 0 退出。这时候拉起它
+                # 就是和"急停"对着干——而且会变成每 15 秒一次的空转。
+                log("系统处于急停（HALTED）→ 不拉起推进器")
+            elif limiter.allow("restart-loop"):
+                rc, out = sh(["systemctl", "--user", "reset-failed", want], 15)
+                rc2, out2 = sh(["systemctl", "--user", "start", want], 20)
+                log("已重新拉起推进器", unit=want, rc=rc2, out=out2[-200:])
+            else:
+                log("推进器重启被限速（1 小时内已 3 次），先观察")
+            time.sleep(2)
+            cond.arm()
+            _rearm(poller, cond)
+            state["loop_pid"] = cond.pid
+        elif fd == gw.fd:
+            log("gateway 进程退出（pidfd）", pid=gw.pid)
+            if limiter.allow("restart-gateway"):
+                sh(["systemctl", "--user", "restart", GATEWAY_UNIT], 60)
+                log("已重启 hermes-gateway")
+            time.sleep(2)
+            gw.arm()
+            _rearm(poller, gw)
+    return cond
+
+
+def _supervise_heartbeat(cond, state: dict, limiter, beat_watch: dict) -> None:
+    # ── 2. 心跳+进度：进程活着但没进展（systemd 看不见）──
+    # age 可能是 inf（没有心跳文件 = 从未跑过，例如刚部署/刚清过状态）。
+    # 直接 `int(age)` 会抛 OverflowError，把整个监督循环打断——
+    # 实测 2026-11-01 19:17 部署后每轮都炸一次，日志刷屏但系统看起来"正常"。
+    age = heartbeat_age()
+    state["last_beat_age"] = round(age, 1) if age != float("inf") else -1
+    verdict = heartbeat_verdict(
+        read_heartbeat(), now_mono=time.monotonic(),
+        now_wall=time.time(), stuck_s=STUCK_S, watch=beat_watch)
+    state["heartbeat"] = verdict
+    if verdict["stuck"] and cond.pid and _pid_alive(cond.pid):
+        if verdict["reason"] == "progress-stalled":
+            log(f"心跳新鲜但主循环 progress={verdict['progress']} "
+                f"已停滞 {int(verdict['stall_s'] or 0)}s"
+                f"（阈值 {STUCK_S}s，stage={verdict['stage']}）"
+                "→ 判定死锁，发 SIGTERM", pid=cond.pid)
+        else:
+            log(f"心跳已停 {int(age)}s（阈值 {STUCK_S}s）"
+                "→ 判定卡死，发 SIGTERM", pid=cond.pid)
+        if limiter.allow("kill-stuck"):
+            try:
+                if not PPROC.terminate(cond.pid, force=False):
+                    log(f"进程 {cond.pid} 已不在")
+            except OSError as exc:
+                log(f"SIGTERM 失败：{exc}")
+            state["actions"].append(
+                {"at": now(), "do": "kill-stuck",
+                 "reason": verdict["reason"]})
+
+
+def _supervise_disk(state: dict, limiter, next_rotate: float) -> float:
+    # ── 3. 磁盘水位（长时间运行最常见的静默死法）──
+    free = disk_free_mb()
+    state["disk_free_mb"] = free
+    disk_low = 0 <= free < DISK_FLOOR_MB
+    state["disk_low"] = disk_low
+    _disk_low_flag(disk_low, free)
+    if disk_low and limiter.allow("disk-gc"):
+        log(f"磁盘只剩 {free}MB（阈值 {DISK_FLOOR_MB}MB）→ 清队列 + 记事件；"
+            "新受理已被 intake 磁盘闸拒绝，自治新活暂停（DISK-LOW 旗）")
+        sh([sys.executable, str(STACK / "scripts" / "queue-gc.py")], 120)
+        state["actions"].append({"at": now(), "do": "disk-gc", "free_mb": free})
+    # 账本轮转：events/supervisor 日志按大小轮转（attempts 在
+    # append 时自轮转）。每小时查一次足够，stat 代价可忽略。
+    if time.time() >= next_rotate:
+        next_rotate = time.time() + 3600
+        _rotate_ledgers(state)
+    return next_rotate
+
+
+def _supervise_queue_bridge(state: dict, limiter,
+                            next_queue_check: float) -> float:
+    # ── 3.5 队列与桥：事件驱动的入口不能死 ──
+    q = queue_health()
+    state["queue"] = q
+    if time.time() < next_queue_check:
+        return next_queue_check
+    next_queue_check = time.time() + 120
+    if not _unit_active("agent-bridge.path"):
+        if limiter.allow("restart-bridge-path"):
+            log("agent-bridge.path 不 active → 重新启动（消息投递入口）")
+            sh(["systemctl", "--user", "start", "agent-bridge.path"], 30)
+            state["actions"].append({"at": now(), "do": "restart-bridge-path"})
+    if q["stuck"]:
+        if limiter.allow("requeue-stuck"):
+            log(f"{q['stuck']} 个 .processing 卡超 15 分钟 → 改回 .json")
+            _requeue_stuck()
+    # 单元 active ≠ 投递活着：见 _delivery_liveness 的实测教训。
+    # 这里**不**替 bridge 跑队列（队列里可能有依赖未满足的消息，
+    # 盲目 kick 比卡着更糟，理由同 queue_health 的说明），
+    # 只做一件确定安全的事：重挂 inotify。
+    dl = _delivery_liveness()
+    state["delivery"] = dl
+    if dl["broken"] and limiter.allow("restart-bridge-path"):
+        log("⚠ 投递链路静默：门被敲过但 agent-bridge.service "
+            f"没被叫起来（wake 龄 {dl['wake_age_s']}s，最近启动 "
+            f"{dl['last_run_age_s']}s"
+            f"{'，从未启动过' if dl['never_invoked'] else ''}）"
+            "→ 重启 agent-bridge.path 重挂 inotify")
+        sh(["systemctl", "--user", "restart", "agent-bridge.path"], 30)
+        state["actions"].append({"at": now(),
+                                 "do": "restart-bridge-path-silent"})
+    return next_queue_check
+
+
+def _supervise_triggers(state: dict, next_trigger_pump: float) -> float:
+    # ── 3.6 触发源巡检：定时到期 + 文件投递扫描 ──
+    # 无 config/triggers.json 时 pump_once 直接返回空汇总，
+    # 不建状态文件、不碰 intake，默认部署行为不变。
+    if time.time() < next_trigger_pump:
+        return next_trigger_pump
+    next_trigger_pump = time.time() + 60
+    try:
+        from agent_stack.gateways.external import trigger_pump
+        summary = trigger_pump.pump_once()
+        acted = [r for r in summary["dispatched"] if r.get("ok")]
+        if acted or summary["errors"]:
+            log("触发源巡检", dispatched=len(acted),
+                errors=summary["errors"])
+            state["triggers"] = {
+                "at": summary["at"],
+                "dispatched": len(acted),
+                "errors": summary["errors"]}
+    except Exception as exc:  # noqa: BLE001
+        # 配置坏了要喊出来，但不能拖死监督循环。
+        log(f"触发源巡检失败（已忽略）：{type(exc).__name__}: {exc}")
+    return next_trigger_pump
+
+
+def _supervise_push_hints(state: dict, next_push_hints: float,
+                          push_hints_seen: set) -> float:
+    # ── 3.7 A2A push 轮询互斥提示：只留痕，不改推进 ──
+    # 开关 AGENT_STACK_A2A_PUSH_HINTS 默认关，关时不读账本。
+    if time.time() < next_push_hints:
+        return next_push_hints
+    next_push_hints = time.time() + 60
+    try:
+        fresh = _a2a_push_hints_once(push_hints_seen)
+        if fresh:
+            log("A2A push 轮询互斥提示（仅留痕）",
+                hints=[{"task_id": h["task_id"],
+                        "state": h["state"]} for h in fresh])
+            state["a2a_push_hints"] = {
+                "at": now(), "count": len(fresh),
+                "tasks": [h["task_id"] for h in fresh]}
+    except Exception as exc:  # noqa: BLE001
+        # 账本读坏要喊出来，但不能拖死监督循环。
+        log(f"A2A push 提示巡检失败（已忽略）："
+            f"{type(exc).__name__}: {exc}")
+    return next_push_hints
+
+
+def _probe_gateway_loop(state: dict, limiter, probe_every: float,
+                        next_probe: float, gw_fail: int):
+    # ── 4. 网关可达性（唯一的时间驱动，且自适应退避）──
+    if time.time() < next_probe:
+        return probe_every, next_probe, gw_fail
+    up = probe_gateway()
+    state["gateway_up"] = up
+    if up:
+        gw_fail = 0
+        probe_every = min(PROBE_MAX, probe_every * 2)
+    else:
+        gw_fail += 1
+        probe_every = PROBE_MIN
+        log(f"网关 :{GATEWAY_PORT} 不可达（第 {gw_fail} 次）")
+        if gw_fail >= 3 and limiter.allow("recover-gateway"):
+            log("连续不可达 → 交给 recover.py 处理（它知道怎么修）")
+            rc, out = sh([sys.executable, str(STACK / "scripts" / "recover.py")], 300)
+            log("recover.py 结束", rc=rc, out=out[-300:])
+            gw_fail = 0
+    next_probe = time.time() + probe_every
+    return probe_every, next_probe, gw_fail
+
+
+def _check_config_change(cfg, cfg_sig, state: dict, limiter):
+    # ── 5. 配置文件变更（stat + 哈希）──
+    sig = _file_sig(cfg)
+    if sig and sig != cfg_sig:
+        cfg_sig = sig
+        log("检测到 config.yaml 变更 → 校验")
+        if limiter.allow("config-check"):
+            rc, out = sh([sys.executable, str(STACK / "scripts" / "recover.py"),
+                          "--status"], 60)
+            log("配置校验完成", rc=rc, out=out[-300:])
+            state["actions"].append({"at": now(), "do": "config-check", "rc": rc})
+    return cfg_sig
+
+
+def _supervise_loop_rearm(cond, poller, state: dict,
+                          next_rearm: float):
+    # ── 6. 推进器：换引擎要跟、pid 变了要重挂 ──
+    # 限频：`systemctl show` / `is-enabled` 都是 fork，不能每个 tick 都来一遍。
+    if time.time() < next_rearm:
+        return cond, next_rearm
+    next_rearm = time.time() + 30
+    want = EN.loop_unit()
+    if want != cond.unit:
+        log(f"推进器换了：{cond.unit} → {want}（跟随，不复活旧的）")
+        cond = _adopt_loop(poller, cond, want, state)
+    elif cond.fd < 0 or not _pid_alive(cond.pid):
+        cond.arm()
+        _rearm(poller, cond)
+    state["loop_pid"] = cond.pid
+    return cond, next_rearm
+
+
 def main() -> int:
     from agent_stack import wiring
     wiring.install()
@@ -511,209 +749,22 @@ def main() -> int:
     while not stop["flag"]:
         try:
             events = poller.poll(IDLE_TICK * 1000)
-
-            # ── 1. 内核事件：进程退出 / 文件变化 ──
-            for fd, _ev in events:
-                if fd == _r:
-                    try:
-                        os.read(_r, 4096)
-                    except OSError:  # noqa: BLE001  # noqa: swallow（自管道已被排空（EAGAIN）：唤醒已由本轮 poll 触发，丢的只是那次多余的读取）
-                        pass
-                    continue
-                if fd == ino.fd:
-                    for d, name, mask in ino.read():
-                        _on_fs_event(d, name, mask, state, limiter)
-                elif fd == cond.fd:
-                    log("推进器退出（pidfd）", unit=cond.unit, pid=cond.pid)
-                    state["actions"].append({"at": now(), "do": "loop-exit",
-                                             "unit": cond.unit})
-                    want = EN.loop_unit()
-                    if want != cond.unit:
-                        # **切换，不是崩溃。** `agent-stack switch` 会 stop 掉
-                        # 刚下车的那个单元，那个 stop 一定会变成一个 pidfd 退出
-                        # 事件；按"崩了"处理就会把刚关掉的车重新拉起来，
-                        # 于是两个推进器又同时在跑（注释与文档都拦不住这一刻）。
-                        log(f"当前该跑的是 {want} → 不复活 {cond.unit}，改为跟随")
-                        cond = _adopt_loop(poller, cond, want, state)
-                    elif (LIFE / "HALTED").exists():
-                        # 急停期间推进器会主动 return 0 退出。这时候拉起它
-                        # 就是和"急停"对着干——而且会变成每 15 秒一次的空转。
-                        log("系统处于急停（HALTED）→ 不拉起推进器")
-                    elif limiter.allow("restart-loop"):
-                        rc, out = sh(["systemctl", "--user", "reset-failed", want], 15)
-                        rc2, out2 = sh(["systemctl", "--user", "start", want], 20)
-                        log("已重新拉起推进器", unit=want, rc=rc2, out=out2[-200:])
-                    else:
-                        log("推进器重启被限速（1 小时内已 3 次），先观察")
-                    time.sleep(2)
-                    cond.arm()
-                    _rearm(poller, cond)
-                    state["loop_pid"] = cond.pid
-                elif fd == gw.fd:
-                    log("gateway 进程退出（pidfd）", pid=gw.pid)
-                    if limiter.allow("restart-gateway"):
-                        sh(["systemctl", "--user", "restart", GATEWAY_UNIT], 60)
-                        log("已重启 hermes-gateway")
-                    time.sleep(2)
-                    gw.arm()
-                    _rearm(poller, gw)
-
-            # ── 2. 心跳+进度：进程活着但没进展（systemd 看不见）──
-            # age 可能是 inf（没有心跳文件 = 从未跑过，例如刚部署/刚清过状态）。
-            # 直接 `int(age)` 会抛 OverflowError，把整个监督循环打断——
-            # 实测 2026-11-01 19:17 部署后每轮都炸一次，日志刷屏但系统看起来"正常"。
-            age = heartbeat_age()
-            state["last_beat_age"] = round(age, 1) if age != float("inf") else -1
-            verdict = heartbeat_verdict(
-                read_heartbeat(), now_mono=time.monotonic(),
-                now_wall=time.time(), stuck_s=STUCK_S, watch=beat_watch)
-            state["heartbeat"] = verdict
-            if verdict["stuck"] and cond.pid and _pid_alive(cond.pid):
-                if verdict["reason"] == "progress-stalled":
-                    log(f"心跳新鲜但主循环 progress={verdict['progress']} "
-                        f"已停滞 {int(verdict['stall_s'] or 0)}s"
-                        f"（阈值 {STUCK_S}s，stage={verdict['stage']}）"
-                        "→ 判定死锁，发 SIGTERM", pid=cond.pid)
-                else:
-                    log(f"心跳已停 {int(age)}s（阈值 {STUCK_S}s）"
-                        "→ 判定卡死，发 SIGTERM", pid=cond.pid)
-                if limiter.allow("kill-stuck"):
-                    try:
-                        if not PPROC.terminate(cond.pid, force=False):
-                            log(f"进程 {cond.pid} 已不在")
-                    except OSError as exc:
-                        log(f"SIGTERM 失败：{exc}")
-                    state["actions"].append(
-                        {"at": now(), "do": "kill-stuck",
-                         "reason": verdict["reason"]})
-
-            # ── 3. 磁盘水位（长时间运行最常见的静默死法）──
-            free = disk_free_mb()
-            state["disk_free_mb"] = free
-            disk_low = 0 <= free < DISK_FLOOR_MB
-            state["disk_low"] = disk_low
-            _disk_low_flag(disk_low, free)
-            if disk_low and limiter.allow("disk-gc"):
-                log(f"磁盘只剩 {free}MB（阈值 {DISK_FLOOR_MB}MB）→ 清队列 + 记事件；"
-                    "新受理已被 intake 磁盘闸拒绝，自治新活暂停（DISK-LOW 旗）")
-                sh([sys.executable, str(STACK / "scripts" / "queue-gc.py")], 120)
-                state["actions"].append({"at": now(), "do": "disk-gc", "free_mb": free})
-            # 账本轮转：events/supervisor 日志按大小轮转（attempts 在
-            # append 时自轮转）。每小时查一次足够，stat 代价可忽略。
-            if time.time() >= next_rotate:
-                next_rotate = time.time() + 3600
-                _rotate_ledgers(state)
-
-            # ── 3.5 队列与桥：事件驱动的入口不能死 ──
-            q = queue_health()
-            state["queue"] = q
-            if time.time() >= next_queue_check:
-                next_queue_check = time.time() + 120
-                if not _unit_active("agent-bridge.path"):
-                    if limiter.allow("restart-bridge-path"):
-                        log("agent-bridge.path 不 active → 重新启动（消息投递入口）")
-                        sh(["systemctl", "--user", "start", "agent-bridge.path"], 30)
-                        state["actions"].append({"at": now(), "do": "restart-bridge-path"})
-                if q["stuck"]:
-                    if limiter.allow("requeue-stuck"):
-                        log(f"{q['stuck']} 个 .processing 卡超 15 分钟 → 改回 .json")
-                        _requeue_stuck()
-                # 单元 active ≠ 投递活着：见 _delivery_liveness 的实测教训。
-                # 这里**不**替 bridge 跑队列（队列里可能有依赖未满足的消息，
-                # 盲目 kick 比卡着更糟，理由同 queue_health 的说明），
-                # 只做一件确定安全的事：重挂 inotify。
-                dl = _delivery_liveness()
-                state["delivery"] = dl
-                if dl["broken"] and limiter.allow("restart-bridge-path"):
-                    log("⚠ 投递链路静默：门被敲过但 agent-bridge.service "
-                        f"没被叫起来（wake 龄 {dl['wake_age_s']}s，最近启动 "
-                        f"{dl['last_run_age_s']}s"
-                        f"{'，从未启动过' if dl['never_invoked'] else ''}）"
-                        "→ 重启 agent-bridge.path 重挂 inotify")
-                    sh(["systemctl", "--user", "restart", "agent-bridge.path"], 30)
-                    state["actions"].append({"at": now(),
-                                             "do": "restart-bridge-path-silent"})
-
-            # ── 3.6 触发源巡检：定时到期 + 文件投递扫描 ──
-            # 无 config/triggers.json 时 pump_once 直接返回空汇总，
-            # 不建状态文件、不碰 intake，默认部署行为不变。
-            if time.time() >= next_trigger_pump:
-                next_trigger_pump = time.time() + 60
-                try:
-                    from agent_stack.gateways.external import trigger_pump
-                    summary = trigger_pump.pump_once()
-                    acted = [r for r in summary["dispatched"] if r.get("ok")]
-                    if acted or summary["errors"]:
-                        log("触发源巡检", dispatched=len(acted),
-                            errors=summary["errors"])
-                        state["triggers"] = {
-                            "at": summary["at"],
-                            "dispatched": len(acted),
-                            "errors": summary["errors"]}
-                except Exception as exc:  # noqa: BLE001
-                    # 配置坏了要喊出来，但不能拖死监督循环。
-                    log(f"触发源巡检失败（已忽略）：{type(exc).__name__}: {exc}")
-
-            # ── 3.7 A2A push 轮询互斥提示：只留痕，不改推进 ──
-            # 开关 AGENT_STACK_A2A_PUSH_HINTS 默认关，关时不读账本。
-            if time.time() >= next_push_hints:
-                next_push_hints = time.time() + 60
-                try:
-                    fresh = _a2a_push_hints_once(push_hints_seen)
-                    if fresh:
-                        log("A2A push 轮询互斥提示（仅留痕）",
-                            hints=[{"task_id": h["task_id"],
-                                    "state": h["state"]} for h in fresh])
-                        state["a2a_push_hints"] = {
-                            "at": now(), "count": len(fresh),
-                            "tasks": [h["task_id"] for h in fresh]}
-                except Exception as exc:  # noqa: BLE001
-                    # 账本读坏要喊出来，但不能拖死监督循环。
-                    log(f"A2A push 提示巡检失败（已忽略）："
-                        f"{type(exc).__name__}: {exc}")
-
-            # ── 4. 网关可达性（唯一的时间驱动，且自适应退避）──
-            if time.time() >= next_probe:
-                up = probe_gateway()
-                state["gateway_up"] = up
-                if up:
-                    gw_fail = 0
-                    probe_every = min(PROBE_MAX, probe_every * 2)
-                else:
-                    gw_fail += 1
-                    probe_every = PROBE_MIN
-                    log(f"网关 :{GATEWAY_PORT} 不可达（第 {gw_fail} 次）")
-                    if gw_fail >= 3 and limiter.allow("recover-gateway"):
-                        log("连续不可达 → 交给 recover.py 处理（它知道怎么修）")
-                        rc, out = sh([sys.executable, str(STACK / "scripts" / "recover.py")], 300)
-                        log("recover.py 结束", rc=rc, out=out[-300:])
-                        gw_fail = 0
-                next_probe = time.time() + probe_every
-
-            # ── 5. 配置文件变更（stat + 哈希）──
-            sig = _file_sig(cfg)
-            if sig and sig != cfg_sig:
-                cfg_sig = sig
-                log("检测到 config.yaml 变更 → 校验")
-                if limiter.allow("config-check"):
-                    rc, out = sh([sys.executable, str(STACK / "scripts" / "recover.py"),
-                                  "--status"], 60)
-                    log("配置校验完成", rc=rc, out=out[-300:])
-                    state["actions"].append({"at": now(), "do": "config-check", "rc": rc})
-
-            # ── 6. 推进器：换引擎要跟、pid 变了要重挂 ──
-            # 限频：`systemctl show` / `is-enabled` 都是 fork，不能每个 tick 都来一遍。
-            if time.time() >= next_rearm:
-                next_rearm = time.time() + 30
-                want = EN.loop_unit()
-                if want != cond.unit:
-                    log(f"推进器换了：{cond.unit} → {want}（跟随，不复活旧的）")
-                    cond = _adopt_loop(poller, cond, want, state)
-                elif cond.fd < 0 or not _pid_alive(cond.pid):
-                    cond.arm()
-                    _rearm(poller, cond)
-                state["loop_pid"] = cond.pid
-
+            cond = _handle_kernel_events(
+                events, read_fd=_r, ino=ino, cond=cond, gw=gw,
+                poller=poller, state=state, limiter=limiter)
+            _supervise_heartbeat(cond, state, limiter, beat_watch)
+            next_rotate = _supervise_disk(state, limiter, next_rotate)
+            next_queue_check = _supervise_queue_bridge(
+                state, limiter, next_queue_check)
+            next_trigger_pump = _supervise_triggers(
+                state, next_trigger_pump)
+            next_push_hints = _supervise_push_hints(
+                state, next_push_hints, push_hints_seen)
+            probe_every, next_probe, gw_fail = _probe_gateway_loop(
+                state, limiter, probe_every, next_probe, gw_fail)
+            cfg_sig = _check_config_change(cfg, cfg_sig, state, limiter)
+            cond, next_rearm = _supervise_loop_rearm(
+                cond, poller, state, next_rearm)
             _save_state(state)
         except Exception as exc:  # noqa: BLE001
             # 监督者自己不能死：单次异常记下来继续。
@@ -729,7 +780,6 @@ def main() -> int:
         except OSError:  # noqa: BLE001  # noqa: swallow（退出收尾时这个 fd 已关：进程马上结束，不存在再使用它的路径）
             pass
     return 0
-
 
 def _parse_ts(v: str) -> float | None:
     """systemd 的时间戳 → epoch。`n/a` / 空 → None（这个单元从没跑过）。"""

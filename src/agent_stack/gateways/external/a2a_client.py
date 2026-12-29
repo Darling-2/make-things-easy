@@ -839,6 +839,220 @@ def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
         f"{card.name} SSE 事件 kind={kind or '(缺失)'} 不认识，拒绝猜形状")
 
 
+def _stream_connect(card: RemoteCard, provider, token_env: str,
+                    body_bytes: bytes, timeout: float,
+                    force_refresh: bool = False):
+    if provider is not None:
+        auth = {"Authorization": "Bearer " + provider.get(
+            force_refresh=force_refresh)}
+    else:
+        auth = _auth_headers(token_env)
+    req = urllib.request.Request(
+        card.url, method="POST",
+        headers={"Accept": "text/event-stream",
+                 "Content-Type": "application/json", **auth},
+        data=body_bytes)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _open_stream_response(card: RemoteCard, provider, token_env: str,
+                          body_bytes: bytes, timeout: float):
+    try:
+        try:
+            resp = _stream_connect(card, provider, token_env, body_bytes,
+                                   timeout)
+        except urllib.error.HTTPError as exc:
+            # OAuth token 被资源端拒（401）且还没收任何事件：
+            # 失效缓存、刷新一次、重连一次。流中途的 401 不存在
+            # （连接已建立），所以这里重试不会重复派发已开始的流。
+            if provider is None or exc.code != 401:
+                raise
+            provider.invalidate()
+            resp = _stream_connect(card, provider, token_env, body_bytes,
+                                   timeout, force_refresh=True)
+    except urllib.error.HTTPError as exc:
+        raise A2AClientError(
+            "http", f"POST {card.url} → HTTP {exc.code}（已收 0 个事件）",
+            status=exc.code) from exc
+    except TimeoutError as exc:
+        raise A2AClientError(
+            "timeout",
+            f"POST {card.url} 连接超时（{timeout}s，已收 0 个事件）") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise A2AClientError(
+                "timeout",
+                f"POST {card.url} 连接超时（{timeout}s，已收 0 个事件）"
+            ) from exc
+        raise A2AClientError(
+            "network",
+            f"POST {card.url} 网络失败：{exc.reason}（已收 0 个事件）"
+        ) from exc
+    return resp
+
+
+def _ensure_event_stream(card: RemoteCard, resp) -> None:
+    ctype = str(resp.headers.get("Content-Type") or "").lower()
+    if "text/event-stream" not in ctype:
+        # 对面回了普通 JSON：可能是 RPC error，也可能是不支持
+        # 流式却回了同步结果。error 如实报，其余明确拒绝——
+        # 拿同步响应冒充流式等于假装增量发生过。
+        body = resp.read(MAX_RESPONSE_BYTES + 1)
+        detail = ""
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+            if isinstance(parsed, dict) and parsed.get("error"):
+                err = parsed["error"]
+                detail = (err.get("message")
+                          if isinstance(err, dict) else str(err))
+        except (UnicodeDecodeError, ValueError):  # noqa: swallow（非 JSON 只影响错误文案，下行统一报形状）
+            pass
+        if detail:
+            raise A2AClientError(
+                "rpc_error",
+                f"{card.name} message/stream 返回 JSON-RPC error: "
+                f"{detail}（已收 0 个事件）")
+        raise A2AClientError(
+            "bad_shape",
+            f"{card.name} message/stream 响应 Content-Type="
+            f"{ctype or '(缺失)'} 不是 text/event-stream，"
+            "拒绝拿非流式响应冒充流式（已收 0 个事件）")
+
+
+def _read_sse_line(card: RemoteCard, resp, deadline: float,
+                   timeout: float, events: int) -> bytes:
+    if time.monotonic() > deadline:
+        raise A2AClientError(
+            "timeout",
+            f"{card.name} message/stream 超过总时长 {timeout}s"
+            f"（已收 {events} 个事件）", events_received=events)
+    try:
+        return resp.readline(MAX_STREAM_BYTES + 1)
+    except (TimeoutError, http.client.HTTPException,
+            ConnectionError, OSError) as exc:
+        if isinstance(exc, TimeoutError) or (
+                isinstance(exc, OSError)
+                and "timed out" in str(exc).lower()):
+            raise A2AClientError(
+                "timeout",
+                f"{card.name} message/stream 读超时"
+                f"（{timeout}s，已收 {events} 个事件）",
+                events_received=events) from exc
+        raise A2AClientError(
+            "stream_ended",
+            f"{card.name} message/stream 断流：{exc}"
+            f"（已收 {events} 个事件，未到终态）",
+            events_received=events) from exc
+
+
+def _decode_sse_line(card: RemoteCard, line: bytes, events: int) -> str:
+    try:
+        return line.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise A2AClientError(
+            "bad_shape",
+            f"{card.name} SSE 行不是合法 UTF-8"
+            f"（已收 {events} 个事件）",
+            events_received=events) from exc
+
+
+def _apply_stream_event(card: RemoteCard, event: A2AStreamEvent,
+                        acc: dict, events: int) -> None:
+    if event.task_id:
+        if acc["task_id"] and event.task_id != acc["task_id"]:
+            raise A2AClientError(
+                "bad_shape",
+                f"{card.name} SSE 事件 taskId 从 {acc['task_id']} "
+                f"变成 {event.task_id}，拒绝拼账"
+                f"（已收 {events} 个事件）",
+                events_received=events)
+        acc["task_id"] = event.task_id
+    acc["context_id"] = acc["context_id"] or event.context_id
+    if event.state:
+        acc["state"] = event.state
+    artifacts = acc["artifacts"]
+    if event.kind == "artifact":
+        key = event.artifact_id or f"#{len(artifacts)}"
+        if event.append and key in artifacts:
+            artifacts[key] += event.text
+        else:
+            artifacts[key] = event.text
+    elif event.kind == "task":
+        for a in event.raw.get("artifacts") or []:
+            if isinstance(a, dict):
+                artifacts[_text(a.get("artifactId"))
+                          or f"#{len(artifacts)}"] = "".join(
+                    _parts_text(a.get("parts")))
+        acc["status_text"] = acc["status_text"] or event.text
+    elif event.text:
+        acc["status_text"] = event.text
+
+
+def _consume_sse_stream(card: RemoteCard, resp, *, timeout: float,
+                        on_event, skill_id: str,
+                        message_id: str) -> A2AResult:
+    events = 0
+    total_bytes = 0
+    acc = {"task_id": "", "context_id": "", "state": "",
+           "artifacts": {}, "status_text": ""}
+    deadline = time.monotonic() + timeout
+    with resp:
+        _ensure_event_stream(card, resp)
+        data_lines: list[str] = []
+        while True:
+            line = _read_sse_line(card, resp, deadline, timeout, events)
+            if not line:
+                break  # EOF：下面统一判终态/断流
+            total_bytes += len(line)
+            if total_bytes > MAX_STREAM_BYTES:
+                raise A2AClientError(
+                    "bad_shape",
+                    f"{card.name} SSE 流超过 {MAX_STREAM_BYTES} 字节上限"
+                    f"（已收 {events} 个事件）", events_received=events)
+            text_line = _decode_sse_line(card, line, events)
+            if text_line == "":
+                if not data_lines:
+                    continue  # 心跳/空块：不算事件
+                raw_data, data_lines = "\n".join(data_lines), []
+                event = _parse_stream_data(card, raw_data, events)
+                events += 1
+                if events > MAX_STREAM_EVENTS:
+                    raise A2AClientError(
+                        "bad_shape",
+                        f"{card.name} SSE 事件数超过 {MAX_STREAM_EVENTS} 上限"
+                        f"（已收 {events} 个事件）", events_received=events)
+                _apply_stream_event(card, event, acc, events)
+                if on_event is not None:
+                    on_event(event)
+                if event.final:
+                    texts = [t for t in acc["artifacts"].values() if t]
+                    return A2AResult(
+                        card_name=card.name, task_id=acc["task_id"],
+                        context_id=acc["context_id"], state=acc["state"],
+                        text="\n".join(texts) if texts
+                        else acc["status_text"],
+                        skill_id=skill_id, message_id=message_id)
+                continue
+            if text_line.startswith(":"):
+                continue  # SSE 注释/心跳
+            field_name, _, value = text_line.partition(":")
+            if field_name == "data":
+                data_lines.append(value[1:] if value.startswith(" ")
+                                  else value)
+            # event:/id:/retry: 与未知字段按 SSE 规范忽略，不猜语义
+        if data_lines:
+            raise A2AClientError(
+                "stream_ended",
+                f"{card.name} message/stream 在事件中途断流"
+                f"（已收 {events} 个事件，尾部数据不完整）",
+                events_received=events)
+    raise A2AClientError(
+        "stream_ended",
+        f"{card.name} message/stream 在终态前结束"
+        f"（已收 {events} 个事件，末状态 {acc['state'] or '(无)'}），"
+        "不返回半成品冒充完成", events_received=events)
+
+
 def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
                      on_event=None, timeout: float = DEFAULT_TIMEOUT,
                      token_env: str = "",
@@ -876,189 +1090,11 @@ def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
     payload = {"jsonrpc": "2.0", "id": uuid.uuid4().hex,
                "method": "message/stream", "params": params}
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-    def _connect(force_refresh: bool = False):
-        if provider is not None:
-            auth = {"Authorization": "Bearer " + provider.get(
-                force_refresh=force_refresh)}
-        else:
-            auth = _auth_headers(token_env)
-        req = urllib.request.Request(
-            card.url, method="POST",
-            headers={"Accept": "text/event-stream",
-                     "Content-Type": "application/json", **auth},
-            data=body_bytes)
-        return urllib.request.urlopen(req, timeout=timeout)
-
-    try:
-        try:
-            resp = _connect()
-        except urllib.error.HTTPError as exc:
-            # OAuth token 被资源端拒（401）且还没收任何事件：
-            # 失效缓存、刷新一次、重连一次。流中途的 401 不存在
-            # （连接已建立），所以这里重试不会重复派发已开始的流。
-            if provider is None or exc.code != 401:
-                raise
-            provider.invalidate()
-            resp = _connect(force_refresh=True)
-    except urllib.error.HTTPError as exc:
-        raise A2AClientError(
-            "http", f"POST {card.url} → HTTP {exc.code}（已收 0 个事件）",
-            status=exc.code) from exc
-    except TimeoutError as exc:
-        raise A2AClientError(
-            "timeout",
-            f"POST {card.url} 连接超时（{timeout}s，已收 0 个事件）") from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
-            raise A2AClientError(
-                "timeout",
-                f"POST {card.url} 连接超时（{timeout}s，已收 0 个事件）"
-            ) from exc
-        raise A2AClientError(
-            "network",
-            f"POST {card.url} 网络失败：{exc.reason}（已收 0 个事件）"
-        ) from exc
-
-    events = 0
-    total_bytes = 0
-    task_id = context_id = state = ""
-    artifacts: dict[str, str] = {}
-    status_text = ""
-    deadline = time.monotonic() + timeout
-    with resp:
-        ctype = str(resp.headers.get("Content-Type") or "").lower()
-        if "text/event-stream" not in ctype:
-            # 对面回了普通 JSON：可能是 RPC error，也可能是不支持
-            # 流式却回了同步结果。error 如实报，其余明确拒绝——
-            # 拿同步响应冒充流式等于假装增量发生过。
-            body = resp.read(MAX_RESPONSE_BYTES + 1)
-            detail = ""
-            try:
-                parsed = json.loads(body.decode("utf-8"))
-                if isinstance(parsed, dict) and parsed.get("error"):
-                    err = parsed["error"]
-                    detail = (err.get("message")
-                              if isinstance(err, dict) else str(err))
-            except (UnicodeDecodeError, ValueError):  # noqa: swallow（非 JSON 只影响错误文案，下行统一报形状）
-                pass
-            if detail:
-                raise A2AClientError(
-                    "rpc_error",
-                    f"{card.name} message/stream 返回 JSON-RPC error: "
-                    f"{detail}（已收 0 个事件）")
-            raise A2AClientError(
-                "bad_shape",
-                f"{card.name} message/stream 响应 Content-Type="
-                f"{ctype or '(缺失)'} 不是 text/event-stream，"
-                "拒绝拿非流式响应冒充流式（已收 0 个事件）")
-        data_lines: list[str] = []
-        while True:
-            if time.monotonic() > deadline:
-                raise A2AClientError(
-                    "timeout",
-                    f"{card.name} message/stream 超过总时长 {timeout}s"
-                    f"（已收 {events} 个事件）", events_received=events)
-            try:
-                line = resp.readline(MAX_STREAM_BYTES + 1)
-            except (TimeoutError, http.client.HTTPException,
-                    ConnectionError, OSError) as exc:
-                if isinstance(exc, TimeoutError) or (
-                        isinstance(exc, OSError)
-                        and "timed out" in str(exc).lower()):
-                    raise A2AClientError(
-                        "timeout",
-                        f"{card.name} message/stream 读超时"
-                        f"（{timeout}s，已收 {events} 个事件）",
-                        events_received=events) from exc
-                raise A2AClientError(
-                    "stream_ended",
-                    f"{card.name} message/stream 断流：{exc}"
-                    f"（已收 {events} 个事件，未到终态）",
-                    events_received=events) from exc
-            if not line:
-                break  # EOF：下面统一判终态/断流
-            total_bytes += len(line)
-            if total_bytes > MAX_STREAM_BYTES:
-                raise A2AClientError(
-                    "bad_shape",
-                    f"{card.name} SSE 流超过 {MAX_STREAM_BYTES} 字节上限"
-                    f"（已收 {events} 个事件）", events_received=events)
-            try:
-                text_line = line.decode("utf-8").rstrip("\r\n")
-            except UnicodeDecodeError as exc:
-                raise A2AClientError(
-                    "bad_shape",
-                    f"{card.name} SSE 行不是合法 UTF-8"
-                    f"（已收 {events} 个事件）",
-                    events_received=events) from exc
-            if text_line == "":
-                if not data_lines:
-                    continue  # 心跳/空块：不算事件
-                raw_data, data_lines = "\n".join(data_lines), []
-                event = _parse_stream_data(card, raw_data, events)
-                events += 1
-                if events > MAX_STREAM_EVENTS:
-                    raise A2AClientError(
-                        "bad_shape",
-                        f"{card.name} SSE 事件数超过 {MAX_STREAM_EVENTS} 上限"
-                        f"（已收 {events} 个事件）", events_received=events)
-                if event.task_id:
-                    if task_id and event.task_id != task_id:
-                        raise A2AClientError(
-                            "bad_shape",
-                            f"{card.name} SSE 事件 taskId 从 {task_id} "
-                            f"变成 {event.task_id}，拒绝拼账"
-                            f"（已收 {events} 个事件）",
-                            events_received=events)
-                    task_id = event.task_id
-                context_id = context_id or event.context_id
-                if event.state:
-                    state = event.state
-                if event.kind == "artifact":
-                    key = event.artifact_id or f"#{len(artifacts)}"
-                    if event.append and key in artifacts:
-                        artifacts[key] += event.text
-                    else:
-                        artifacts[key] = event.text
-                elif event.kind == "task":
-                    for a in event.raw.get("artifacts") or []:
-                        if isinstance(a, dict):
-                            artifacts[_text(a.get("artifactId"))
-                                      or f"#{len(artifacts)}"] = "".join(
-                                _parts_text(a.get("parts")))
-                    status_text = status_text or event.text
-                elif event.text:
-                    status_text = event.text
-                if on_event is not None:
-                    on_event(event)
-                if event.final:
-                    texts = [t for t in artifacts.values() if t]
-                    return A2AResult(
-                        card_name=card.name, task_id=task_id,
-                        context_id=context_id, state=state,
-                        text="\n".join(texts) if texts else status_text,
-                        skill_id=skill_id, message_id=message_id)
-                continue
-            if text_line.startswith(":"):
-                continue  # SSE 注释/心跳
-            field_name, _, value = text_line.partition(":")
-            if field_name == "data":
-                data_lines.append(value[1:] if value.startswith(" ")
-                                  else value)
-            # event:/id:/retry: 与未知字段按 SSE 规范忽略，不猜语义
-        if data_lines:
-            raise A2AClientError(
-                "stream_ended",
-                f"{card.name} message/stream 在事件中途断流"
-                f"（已收 {events} 个事件，尾部数据不完整）",
-                events_received=events)
-    raise A2AClientError(
-        "stream_ended",
-        f"{card.name} message/stream 在终态前结束"
-        f"（已收 {events} 个事件，末状态 {state or '(无)'}），"
-        "不返回半成品冒充完成", events_received=events)
-
+    resp = _open_stream_response(card, provider, token_env, body_bytes,
+                                 timeout)
+    return _consume_sse_stream(card, resp, timeout=timeout,
+                               on_event=on_event, skill_id=skill_id,
+                               message_id=message_id)
 
 def _parse_stream_data(card: RemoteCard, raw_data: str,
                        events_so_far: int) -> A2AStreamEvent:

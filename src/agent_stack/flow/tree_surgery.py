@@ -616,30 +616,16 @@ def reparent_plan(units, target_id: str, new_parent_id: str, *,
     }
 
 
-def merge_plan(units, survivor_id: str, absorbed_id: str, *,
-               share=None, reason: str = "") -> dict:
-    """计算兄弟 merge 计划（纯函数）：absorbed 并入 survivor。
-
-    语义：absorbed 退役（superseded_by=survivor），其子 Unit 改挂
-    survivor（产物与子树不丢），子树外 depends_on absorbed 的边
-    改指 survivor，份额合并（默认两者之和，超 0.85 显式拒绝，
-    可提议新份额），契约合并（deliverable/acceptance 并列、
-    write_set 并集、kind 冲突拒绝）。纪律：须同父兄弟；双方
-    非终态/退役；两子树无活跃 attempt；双方互为依赖拒绝
-    （顺序语义不能靠合并抹掉）。
-    """
-    by_id = _normalize_units(units)
-    survivor = str(survivor_id or "").strip()
-    absorbed = str(absorbed_id or "").strip()
-    problems: list[str] = []
+def _merge_basic_problems(by_id: dict, survivor: str, absorbed: str):
+    initial: list[str] = []
     for uid, label in ((survivor, "survivor"), (absorbed, "absorbed")):
         if uid not in by_id:
-            problems.append(f"{label} Unit 不存在：{uid!r}")
+            initial.append(f"{label} Unit 不存在：{uid!r}")
     if survivor == absorbed and survivor:
-        problems.append("survivor 与 absorbed 不能相同")
-    if problems:
-        return {"ok": False, "action": "merge", "survivor_id": survivor,
-                "absorbed_id": absorbed, "problems": problems}
+        initial.append("survivor 与 absorbed 不能相同")
+    if initial:
+        return initial, "", "", True
+    problems: list[str] = []
     parent_s = str(_get(by_id[survivor], "parent_id", default="") or "")
     parent_a = str(_get(by_id[absorbed], "parent_id", default="") or "")
     if not parent_s or parent_s != parent_a:
@@ -647,23 +633,41 @@ def merge_plan(units, survivor_id: str, absorbed_id: str, *,
     for uid in (survivor, absorbed):
         if _is_terminal(by_id[uid]):
             problems.append(f"{uid} 已终态/退役，冻结不可 merge")
+    return problems, parent_s, parent_a, False
+
+
+def _merge_tree_problems(by_id: dict, survivor: str, absorbed: str,
+                         problems: list[str]):
     children_of = _children_map(by_id)
     sub_s, sub_a = _subtree(children_of, survivor), _subtree(children_of, absorbed)
     active = _active_in(by_id, sub_s | sub_a)
     if active:
         problems.append(f"合并子树有活跃 attempt：{active}；先到安全点")
-    deps_s = {str(d) for d in (_get(by_id[survivor], "depends_on", default=[]) or [])}
-    deps_a = {str(d) for d in (_get(by_id[absorbed], "depends_on", default=[]) or [])}
+    deps_s = {str(d) for d in
+              (_get(by_id[survivor], "depends_on", default=[]) or [])}
+    deps_a = {str(d) for d in
+              (_get(by_id[absorbed], "depends_on", default=[]) or [])}
     if absorbed in deps_s or survivor in deps_a:
         problems.append("双方互为 depends_on，顺序语义不能靠 merge 抹掉")
+    return children_of, sub_a, active
+
+
+def _merge_kind_problem(by_id: dict, survivor: str, absorbed: str):
     spec_s = _get(by_id[survivor], "spec", default={}) or {}
     spec_a = _get(by_id[absorbed], "spec", default={}) or {}
     spec_s = spec_s if isinstance(spec_s, dict) else {}
     spec_a = spec_a if isinstance(spec_a, dict) else {}
     kind_s, kind_a = str(spec_s.get("kind") or ""), str(spec_a.get("kind") or "")
-    if kind_s and kind_a and kind_s != kind_a:
-        problems.append(f"kind 冲突（{kind_s} vs {kind_a}），拒绝静默合并契约")
-    share_s, share_a = _current_share(by_id[survivor]), _current_share(by_id[absorbed])
+    problem = (f"kind 冲突（{kind_s} vs {kind_a}），拒绝静默合并契约"
+               if kind_s and kind_a and kind_s != kind_a else None)
+    return problem, spec_s, spec_a
+
+
+def _merge_share_plan(by_id: dict, survivor: str, absorbed: str,
+                      children_of: dict, parent_s: str, share,
+                      problems: list[str]):
+    share_s = _current_share(by_id[survivor])
+    share_a = _current_share(by_id[absorbed])
     proposed = _as_share(share) if share is not None else (
         round((share_s or 0.0) + (share_a or 0.0), 6)
         if share_s is not None and share_a is not None else None)
@@ -680,25 +684,72 @@ def merge_plan(units, survivor_id: str, absorbed_id: str, *,
         parent_total = round(others - (share_a or 0.0) + proposed, 6)
         if parent_total > TOTAL_SHARE + 1e-6:
             problems.append(f"父级子份额合计将达 {parent_total:.4f} 超过 {TOTAL_SHARE}")
-    dependents = sorted(
+    return proposed, parent_total
+
+
+def _merge_dependents(by_id: dict, sub_a: set, survivor: str,
+                      absorbed: str) -> list[str]:
+    return sorted(
         uid for uid, row in by_id.items()
         if uid not in sub_a and uid != survivor
-        and absorbed in {str(d) for d in (_get(row, "depends_on", default=[]) or [])})
-    ok = not problems
-    def _join(a, b):
-        parts = [str(x).strip() for x in (a, b) if str(x or "").strip()]
-        return "；".join(dict.fromkeys(parts))
+        and absorbed in {str(d) for d in
+                         (_get(row, "depends_on", default=[]) or [])})
+
+
+def _join_text(a, b) -> str:
+    parts = [str(x).strip() for x in (a, b) if str(x or "").strip()]
+    return "；".join(dict.fromkeys(parts))
+
+
+def _merge_spec(spec_s: dict, spec_a: dict, absorbed: str,
+                proposed, ok: bool) -> dict:
+    if not ok:
+        return {}
     merged_spec = dict(spec_s)
-    if ok:
-        merged_spec.update({
-            "deliverable": _join(spec_s.get("deliverable"), spec_a.get("deliverable")),
-            "acceptance": _join(spec_s.get("acceptance"), spec_a.get("acceptance")),
-            "write_set": sorted({str(x) for x in
-                                 (spec_s.get("write_set") or [])}
-                                | {str(x) for x in (spec_a.get("write_set") or [])}),
-            "budget_share": round(proposed, 6),
-            "merged_from": absorbed,
-        })
+    merged_spec.update({
+        "deliverable": _join_text(spec_s.get("deliverable"),
+                                  spec_a.get("deliverable")),
+        "acceptance": _join_text(spec_s.get("acceptance"),
+                                 spec_a.get("acceptance")),
+        "write_set": sorted({str(x) for x in
+                             (spec_s.get("write_set") or [])}
+                            | {str(x) for x in (spec_a.get("write_set") or [])}),
+        "budget_share": round(proposed, 6),
+        "merged_from": absorbed,
+    })
+    return merged_spec
+
+
+def merge_plan(units, survivor_id: str, absorbed_id: str, *,
+               share=None, reason: str = "") -> dict:
+    """计算兄弟 merge 计划（纯函数）：absorbed 并入 survivor。
+
+    语义：absorbed 退役（superseded_by=survivor），其子 Unit 改挂
+    survivor（产物与子树不丢），子树外 depends_on absorbed 的边
+    改指 survivor，份额合并（默认两者之和，超 0.85 显式拒绝，
+    可提议新份额），契约合并（deliverable/acceptance 并列、
+    write_set 并集、kind 冲突拒绝）。纪律：须同父兄弟；双方
+    非终态/退役；两子树无活跃 attempt；双方互为依赖拒绝
+    （顺序语义不能靠合并抹掉）。
+    """
+    by_id = _normalize_units(units)
+    survivor = str(survivor_id or "").strip()
+    absorbed = str(absorbed_id or "").strip()
+    problems, parent_s, parent_a, early = _merge_basic_problems(
+        by_id, survivor, absorbed)
+    if early:
+        return {"ok": False, "action": "merge", "survivor_id": survivor,
+                "absorbed_id": absorbed, "problems": problems}
+    children_of, sub_a, active = _merge_tree_problems(
+        by_id, survivor, absorbed, problems)
+    kind_problem, spec_s, spec_a = _merge_kind_problem(
+        by_id, survivor, absorbed)
+    if kind_problem:
+        problems.append(kind_problem)
+    proposed, parent_total = _merge_share_plan(
+        by_id, survivor, absorbed, children_of, parent_s, share, problems)
+    dependents = _merge_dependents(by_id, sub_a, survivor, absorbed)
+    ok = not problems
     return {
         "ok": ok, "action": "merge", "survivor_id": survivor,
         "absorbed_id": absorbed, "parent_id": parent_s,
@@ -707,6 +758,6 @@ def merge_plan(units, survivor_id: str, absorbed_id: str, *,
         "parent_children_total": parent_total if ok else None,
         "adopted_child_ids": sorted(children_of.get(absorbed, ())) if ok else [],
         "redirect_dependent_ids": dependents if ok else [],
-        "merged_spec": merged_spec if ok else {},
+        "merged_spec": _merge_spec(spec_s, spec_a, absorbed, proposed, ok),
         "active_attempt_ids": active,
     }

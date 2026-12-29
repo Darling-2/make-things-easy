@@ -749,77 +749,73 @@ def normalize_slack_slash(cfg: TriggerConfig, form: dict
               "user_id": user_id, "user_name": user_name})
 
 
-def filter_reason(cfg: TriggerConfig, payload: dict | None) -> str:
-    """过滤原因明说（gateway 202 note 用）；认不出返回空串，
-    调用方走通用文案。只读 payload 不抛错：形状坏掉的事件
-    归一化已抛 TriggerError（400），不会走到过滤口径。
-    """
-    if not isinstance(payload, dict):
+def _filter_reason_linear(cfg: TriggerConfig, payload: dict) -> str:
+    obj_type = str(payload.get("type") or "")
+    action = str(payload.get("action") or "")
+    kind = obj_type.lower()
+    if kind in LINEAR_EVENT_TYPES and kind not in cfg.linear_events:
+        return (f"Linear {obj_type} 未在触发源 linear_events "
+                "中开启，已过滤，未建 topic")
+    if action == "remove":
+        return f"Linear {obj_type} remove 已过滤，未建 topic"
+    if kind == "comment" and action == "update":
+        return "Linear Comment update（编辑）已过滤，未建 topic"
+    if kind == "document" and action == "update":
+        return "Linear Document update（编辑）已过滤，未建 topic"
+    if kind == "cycle" and action == "update":
+        data = payload.get("data")
+        completed = data.get("completedAt") \
+            if isinstance(data, dict) else None
+        if not completed:
+            return ("Linear Cycle update 未完成（进度类更新）"
+                    "已过滤，未建 topic")
         return ""
-    if cfg.signature_scheme == "linear":
-        obj_type = str(payload.get("type") or "")
+    if obj_type and kind not in LINEAR_EVENT_TYPES:
+        return (f"Linear {obj_type} 不是受理的对象类型，"
+                "已过滤，未建 topic")
+    return ""
+
+
+def _filter_reason_github(cfg: TriggerConfig, payload: dict) -> str:
+    event_type = str(payload.get("github_event") or "")
+    if not event_type:
+        for key in ("workflow_run", "release", "discussion"):
+            if isinstance(payload.get(key), dict):
+                event_type = key
+                break
+    if event_type in GITHUB_EVENT_TYPES and \
+            event_type not in cfg.github_events:
+        return (f"GitHub {event_type} 事件未在触发源 "
+                "github_events 中开启，已过滤，未建 topic")
+    if event_type == "release" and \
+            str(payload.get("action") or "") != "published":
+        return (f"GitHub release "
+                f"{payload.get('action') or '未知'} 不是正式发布"
+                "（只受理 published），已过滤，未建 topic")
+    if event_type == "discussion" and \
+            str(payload.get("action") or "") != "created":
+        return (f"GitHub discussion "
+                f"{payload.get('action') or '未知'} 不是新建"
+                "（只受理 created），已过滤，未建 topic")
+    if event_type == "workflow_run":
+        run = payload.get("workflow_run")
+        run = run if isinstance(run, dict) else {}
         action = str(payload.get("action") or "")
-        kind = obj_type.lower()
-        if kind in LINEAR_EVENT_TYPES and kind not in cfg.linear_events:
-            return (f"Linear {obj_type} 未在触发源 linear_events "
-                    "中开启，已过滤，未建 topic")
-        if action == "remove":
-            return f"Linear {obj_type} remove 已过滤，未建 topic"
-        if kind == "comment" and action == "update":
-            return "Linear Comment update（编辑）已过滤，未建 topic"
-        if kind == "document" and action == "update":
-            return "Linear Document update（编辑）已过滤，未建 topic"
-        if kind == "cycle" and action == "update":
-            data = payload.get("data")
-            completed = data.get("completedAt") \
-                if isinstance(data, dict) else None
-            if not completed:
-                return ("Linear Cycle update 未完成（进度类更新）"
-                        "已过滤，未建 topic")
-            return ""
-        if obj_type and kind not in LINEAR_EVENT_TYPES:
-            return (f"Linear {obj_type} 不是受理的对象类型，"
+        conclusion = str(run.get("conclusion") or "")
+        if action != "completed":
+            return (f"GitHub workflow_run {action or '未知'} "
+                    "未完成，已过滤，未建 topic")
+        if conclusion not in WORKFLOW_FAILURE_CONCLUSIONS:
+            return (f"GitHub workflow_run 结论 "
+                    f"{conclusion or '未知'} 不是失败，"
                     "已过滤，未建 topic")
-        return ""
-    if cfg.signature_scheme == "github":
-        event_type = str(payload.get("github_event") or "")
-        if not event_type:
-            for key in ("workflow_run", "release", "discussion"):
-                if isinstance(payload.get(key), dict):
-                    event_type = key
-                    break
-        if event_type in GITHUB_EVENT_TYPES and \
-                event_type not in cfg.github_events:
-            return (f"GitHub {event_type} 事件未在触发源 "
-                    "github_events 中开启，已过滤，未建 topic")
-        if event_type == "release" and \
-                str(payload.get("action") or "") != "published":
-            return (f"GitHub release "
-                    f"{payload.get('action') or '未知'} 不是正式发布"
-                    "（只受理 published），已过滤，未建 topic")
-        if event_type == "discussion" and \
-                str(payload.get("action") or "") != "created":
-            return (f"GitHub discussion "
-                    f"{payload.get('action') or '未知'} 不是新建"
-                    "（只受理 created），已过滤，未建 topic")
-        if event_type == "workflow_run":
-            run = payload.get("workflow_run")
-            run = run if isinstance(run, dict) else {}
-            action = str(payload.get("action") or "")
-            conclusion = str(run.get("conclusion") or "")
-            if action != "completed":
-                return (f"GitHub workflow_run {action or '未知'} "
-                        "未完成，已过滤，未建 topic")
-            if conclusion not in WORKFLOW_FAILURE_CONCLUSIONS:
-                return (f"GitHub workflow_run 结论 "
-                        f"{conclusion or '未知'} 不是失败，"
-                        "已过滤，未建 topic")
-        if event_type and event_type not in GITHUB_EVENT_TYPES:
-            return (f"GitHub {event_type} 不是受理的事件类型，"
-                    "已过滤，未建 topic")
-        return ""
-    if cfg.signature_scheme != "slack":
-        return ""
+    if event_type and event_type not in GITHUB_EVENT_TYPES:
+        return (f"GitHub {event_type} 不是受理的事件类型，"
+                "已过滤，未建 topic")
+    return ""
+
+
+def _filter_reason_slack(cfg: TriggerConfig, payload: dict) -> str:
     if _is_slash_form(payload):
         command = str(payload.get("command") or "").strip()
         if not cfg.slack_slash_commands:
@@ -850,17 +846,20 @@ def filter_reason(cfg: TriggerConfig, payload: dict | None) -> str:
     return ""
 
 
-
-
-
-
-
-
-
-
-
-
-
+def filter_reason(cfg: TriggerConfig, payload: dict | None) -> str:
+    """过滤原因明说（gateway 202 note 用）；认不出返回空串，
+    调用方走通用文案。只读 payload 不抛错：形状坏掉的事件
+    归一化已抛 TriggerError（400），不会走到过滤口径。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    if cfg.signature_scheme == "linear":
+        return _filter_reason_linear(cfg, payload)
+    if cfg.signature_scheme == "github":
+        return _filter_reason_github(cfg, payload)
+    if cfg.signature_scheme != "slack":
+        return ""
+    return _filter_reason_slack(cfg, payload)
 
 def scan_file_drop(cfg: TriggerConfig) -> list[NormalizedRequest]:
     """扫描投递目录的 .md/.txt/.json 文件，逐个归一化。

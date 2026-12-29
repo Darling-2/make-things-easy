@@ -553,8 +553,7 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
     }
 
 
-def render(rep: dict) -> str:
-    lines = []
+def _render_install_platform(lines: list[str], rep: dict) -> None:
     inst = rep.get("install") or {}
     if inst:
         lines.append(
@@ -570,16 +569,22 @@ def render(rep: dict) -> str:
             f"({plat.get('arch')}) · Python {plat.get('python')} · "
             f"git {mark('git')} · bwrap {mark('bwrap')} · "
             f"systemd {mark('systemd')}")
+
+
+def _render_agents(lines: list[str], rep: dict) -> None:
     lines.append("本机 agent（PATH 发现）:")
     agents = rep.get("agents") or []
-    if agents:
-        for a in agents:
-            version = (a.get("probe") or {}).get("version") or ""
-            lines.append(f"  {a['name']:<10} {a.get('command', '')} "
-                         f"[{','.join(a.get('capabilities') or [])}]"
-                         + (f" {version}" if version else ""))
-    else:
+    if not agents:
         lines.append("  （未发现已知 CLI agent；可在 config/agents.json 声明）")
+        return
+    for a in agents:
+        version = (a.get("probe") or {}).get("version") or ""
+        lines.append(f"  {a['name']:<10} {a.get('command', '')} "
+                     f"[{','.join(a.get('capabilities') or [])}]"
+                     + (f" {version}" if version else ""))
+
+
+def _render_gateways(lines: list[str], rep: dict) -> None:
     lines.append("外部模型网关（magpie/LiteLLM/Ollama 聚合，带鉴权探测）:")
     for g in rep.get("gateways") or []:
         key = ""
@@ -597,74 +602,97 @@ def render(rep: dict) -> str:
                          f"({g.get('error', '')})")
             if g.get("hint"):
                 lines.append(f"             ↳ {g['hint']}")
-    mcp = rep.get("mcp") or {}
-    if mcp:
-        servers = mcp.get("servers") or []
-        if servers:
-            lines.append(f"MCP server（声明 {mcp.get('declared', 0)}，"
-                         f"启用 {mcp.get('enabled', 0)}"
-                         f"{'，已探工具数' if mcp.get('probed') else '，未拉起进程'}）:")
-            for s in servers:
-                tools = (f" 工具 {s['tools']} 个"
-                         if s.get("tools") is not None else "")
-                err = f" ({s['error']})" if s.get("error") else ""
-                lines.append(f"  {s['name']:<10} "
-                             f"{'enabled' if s.get('enabled') else 'disabled'}"
-                             f" {s.get('command', '')}{tools}{err}")
-        else:
-            lines.append("MCP server：未声明（agents.json mcp_servers 为空）")
-    smoke = rep.get("smoke") or {}
-    if smoke:
-        if not smoke.get("ran"):
-            lines.append(f"冒烟：未跑（{smoke.get('skipped', '')}）")
-        else:
-            summ = smoke.get("summary") or {}
-            lines.append(
-                f"冒烟（opt-in 真机留证，单项超时 "
-                f"{smoke.get('timeout_s')}s）：ok {summ.get('ok', 0)} / "
-                f"失败 {summ.get('failed', 0)} / "
-                f"跳过 {summ.get('skipped', 0)}")
-            def _secs(r):
-                return (f"{r['elapsed_s']}s"
-                        if r.get("elapsed_s") is not None else "-")
 
-            for r in smoke.get("cli") or []:
-                lines.append(
-                    f"  cli {r.get('name', ''):<10} {r.get('status')} "
-                    f"rc={r.get('rc')} {_secs(r)} "
-                    f"[{r.get('template_source', '')}]"
-                    + (f" 回复：{r['output_excerpt']}"
-                       if r.get("output_excerpt") else "")
-                    + (f" ({r['error']})" if r.get("error") else "")
-                    + (f" stderr：{r['stderr_excerpt']}"
-                       if r.get("status") == "failed"
-                       and r.get("stderr_excerpt") else ""))
-            for r in smoke.get("gateways") or []:
-                lines.append(
-                    f"  网关 {r.get('gateway', ''):<10} {r.get('status')} "
-                    f"model={r.get('model') or '-'} "
-                    f"http={r.get('http_status')} {_secs(r)}"
-                    + (f" 回复：{r['output_excerpt']}"
-                       if r.get("output_excerpt") else "")
-                    + (f" ({r['error']})" if r.get("error") else ""))
-            for r in smoke.get("mcp") or []:
-                lines.append(
-                    f"  mcp {r.get('name', ''):<10} {r.get('status')}"
-                    + (f" 工具 {r['tools']} 个"
-                       if r.get("tools") is not None else "")
-                    + (f" ({r['error']})" if r.get("error") else ""))
-    cfg = rep.get("config") or {}
-    if cfg:
-        aj = cfg.get("agents_json") or {}
-        se = cfg.get("secrets_env") or {}
+
+def _render_mcp(lines: list[str], rep: dict) -> None:
+    mcp = rep.get("mcp") or {}
+    if not mcp:
+        return
+    servers = mcp.get("servers") or []
+    if not servers:
+        lines.append("MCP server：未声明（agents.json mcp_servers 为空）")
+        return
+    lines.append(f"MCP server（声明 {mcp.get('declared', 0)}，"
+                 f"启用 {mcp.get('enabled', 0)}"
+                 f"{'，已探工具数' if mcp.get('probed') else '，未拉起进程'}）:")
+    for s in servers:
+        tools = (f" 工具 {s['tools']} 个"
+                 if s.get("tools") is not None else "")
+        err = f" ({s['error']})" if s.get("error") else ""
+        lines.append(f"  {s['name']:<10} "
+                     f"{'enabled' if s.get('enabled') else 'disabled'}"
+                     f" {s.get('command', '')}{tools}{err}")
+
+
+def _render_smoke(lines: list[str], rep: dict) -> None:
+    smoke = rep.get("smoke") or {}
+    if not smoke:
+        return
+    if not smoke.get("ran"):
+        lines.append(f"冒烟：未跑（{smoke.get('skipped', '')}）")
+        return
+    summ = smoke.get("summary") or {}
+    lines.append(
+        f"冒烟（opt-in 真机留证，单项超时 "
+        f"{smoke.get('timeout_s')}s）：ok {summ.get('ok', 0)} / "
+        f"失败 {summ.get('failed', 0)} / "
+        f"跳过 {summ.get('skipped', 0)}")
+
+    def _secs(r):
+        return (f"{r['elapsed_s']}s"
+                if r.get("elapsed_s") is not None else "-")
+
+    for r in smoke.get("cli") or []:
         lines.append(
-            f"配置：agents.json {'存在' if aj.get('exists') else '缺失'}"
-            f"（驱动 {', '.join(cfg.get('drivers') or []) or '无'}"
-            f"{'，默认 ' + cfg['default_driver'] if cfg.get('default_driver') else ''}）"
-            f" · secrets.env {'存在' if se.get('exists') else '缺失'}"
-            "（密钥只报有无）")
-        if aj.get("error"):
-            lines.append(f"  ⚠ {aj['error']}")
+            f"  cli {r.get('name', ''):<10} {r.get('status')} "
+            f"rc={r.get('rc')} {_secs(r)} "
+            f"[{r.get('template_source', '')}]"
+            + (f" 回复：{r['output_excerpt']}"
+               if r.get("output_excerpt") else "")
+            + (f" ({r['error']})" if r.get("error") else "")
+            + (f" stderr：{r['stderr_excerpt']}"
+               if r.get("status") == "failed"
+               and r.get("stderr_excerpt") else ""))
+    for r in smoke.get("gateways") or []:
+        lines.append(
+            f"  网关 {r.get('gateway', ''):<10} {r.get('status')} "
+            f"model={r.get('model') or '-'} "
+            f"http={r.get('http_status')} {_secs(r)}"
+            + (f" 回复：{r['output_excerpt']}"
+               if r.get("output_excerpt") else "")
+            + (f" ({r['error']})" if r.get("error") else ""))
+    for r in smoke.get("mcp") or []:
+        lines.append(
+            f"  mcp {r.get('name', ''):<10} {r.get('status')}"
+            + (f" 工具 {r['tools']} 个"
+               if r.get("tools") is not None else "")
+            + (f" ({r['error']})" if r.get("error") else ""))
+
+
+def _render_config(lines: list[str], rep: dict) -> None:
+    cfg = rep.get("config") or {}
+    if not cfg:
+        return
+    aj = cfg.get("agents_json") or {}
+    se = cfg.get("secrets_env") or {}
+    lines.append(
+        f"配置：agents.json {'存在' if aj.get('exists') else '缺失'}"
+        f"（驱动 {', '.join(cfg.get('drivers') or []) or '无'}"
+        f"{'，默认 ' + cfg['default_driver'] if cfg.get('default_driver') else ''}）"
+        f" · secrets.env {'存在' if se.get('exists') else '缺失'}"
+        "（密钥只报有无）")
+    if aj.get("error"):
+        lines.append(f"  ⚠ {aj['error']}")
+
+
+def render(rep: dict) -> str:
+    lines: list[str] = []
+    _render_install_platform(lines, rep)
+    _render_agents(lines, rep)
+    _render_gateways(lines, rep)
+    _render_mcp(lines, rep)
+    _render_smoke(lines, rep)
+    _render_config(lines, rep)
     return "\n".join(lines)
 
 

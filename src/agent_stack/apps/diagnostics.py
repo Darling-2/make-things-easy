@@ -274,6 +274,129 @@ def _ev(label: str, value) -> dict:
 
 
 # ── 主题扫描 ────────────────────────────────────────────────
+def _read_unit_record(d: Path, out: dict):
+    unit_json = d / "unit.json"
+    if not unit_json.is_file() or unit_json.is_symlink():
+        out["missing_unit_json"].append(d.name)
+        return None
+    rec, err = _read_json(unit_json)
+    if err:
+        out["bad"].append({"unit": d.name, "error": err})
+        return None
+    uid = _text(rec.get("unit_id"), 80)
+    if uid != d.name:
+        out["id_mismatch"].append(f"{d.name}→{uid or '?'}")
+    key = uid or d.name
+    info = {
+        "phase": _text(rec.get("phase"), 40) or "?",
+        "parent": rec.get("parent_id") or "",
+        "children": [str(x) for x in (rec.get("children_ids") or [])],
+        "deps": [str(x) for x in (rec.get("depends_on") or [])],
+    }
+    return key, info
+
+
+def _scan_unit_logs(d: Path, key: str, out: dict, limits: dict) -> None:
+    ev = _scan_jsonl(d / "events.jsonl", ts_keys=("ts",),
+                     schema_keys=("event",),
+                     max_bytes=MAX_UNIT_EVENT_BYTES,
+                     max_lines=MAX_UNIT_EVENT_LINES)
+    limits["unit_event_lines"] += ev["lines"]
+    out["events"]["lines"] += ev["lines"]
+    out["events"]["bad"] += ev["bad"]
+    out["events"]["partial"] = out["events"]["partial"] or ev["partial"]
+    if ev["last_ts"] > out["events"]["last_ts"]:
+        out["events"]["last_ts"] = ev["last_ts"]
+    try:
+        requests = sorted((d / "interventions").glob("*/request.json"))
+    except OSError:  # noqa: swallow（介入目录读不到：本 Unit 少一项计数，其余照扫）
+        requests = []
+    for req_path in requests:
+        req, err = _read_json(req_path)
+        if err:
+            out["bad"].append({"unit": key, "error": f"interventions/{req_path.parent.name}: {err}"})
+            continue
+        out["interventions"] += 1
+        if str(req.get("status") or "") not in {"resumed", "cancelled", "superseded"}:
+            out["open_interventions"] += 1
+    try:
+        escalations = sorted((d / "escalations").glob("*.json"))
+    except OSError:  # noqa: swallow（升级目录读不到：本 Unit 少一项计数）
+        escalations = []
+    for esc_path in escalations:
+        esc, err = _read_json(esc_path)
+        if err:
+            out["bad"].append({"unit": key, "error": f"escalations/{esc_path.name}: {err}"})
+            continue
+        out["escalations"] += 1
+        if str(esc.get("status") or "") == "open":
+            out["open_escalations"] += 1
+
+
+def _collect_unit_link_problems(units: dict, known: set,
+                                out: dict) -> dict:
+    dep_graph: dict[str, list[str]] = {}
+    for uid, u in units.items():
+        for dep in u["deps"]:
+            if dep == uid:
+                out["self_deps"].append(uid)
+                continue
+            if dep not in known:
+                out["unknown_deps"].append(f"{uid}→{dep}")
+                continue
+            dep_graph.setdefault(uid, []).append(dep)
+        for child in u["children"]:
+            if child not in known:
+                out["children_missing"].append(f"{uid}→{child}")
+        parent = str(u["parent"] or "")
+        if parent and parent not in known:
+            out["parents_missing"].append(f"{uid}→{parent}")
+    out["dep_cycles"] = _find_cycle(dep_graph)
+    return dep_graph
+
+
+def _scan_implicit_cycles_and_reach(units: dict, known: set,
+                                    dep_graph: dict, out: dict) -> None:
+    # 隐式等待边：父等子（完成聚合）+ 显式 depends_on。两者合并后仍有环，
+    # 就是设计时说的"父等子、子等叔、叔等父"死锁——单看 depends_on 会漏掉。
+    wait_graph: dict[str, list[str]] = {
+        uid: list(deps) for uid, deps in dep_graph.items()}
+    for uid, u in units.items():
+        for child in u["children"]:
+            if child in known:
+                wait_graph.setdefault(uid, []).append(child)
+        wait_graph.setdefault(uid, [])
+    out["implicit_cycles"] = _find_cycle(wait_graph)
+    roots = [uid for uid, u in units.items() if not str(u["parent"] or "")]
+    seen: set[str] = set()
+    queue = list(roots)
+    while queue:
+        uid = queue.pop()
+        if uid in seen:
+            continue
+        seen.add(uid)
+        queue.extend(c for c in units[uid]["children"] if c in known)
+    out["unreachable"] = sorted(known - seen)
+
+
+def _finalize_unit_scan(out: dict) -> None:
+    out["complete"] = not out["truncated"]
+    if out["truncated"]:
+        # 超出预算时，"未知依赖 / 缺失子节点 / 不可达"都可能是没扫到而不是真坏。
+        # 宁可不下结论，也不能把没读到的 Unit 说成缺失。
+        out["unknown_deps"] = []
+        out["children_missing"] = []
+        out["parents_missing"] = []
+        out["unreachable"] = []
+    # 每类问题的真实条数先记下来，再把明细截断到响应预算内——
+    # 否则界面上"50 处"会看起来像全部，而实际可能是 500 处。
+    keys = ("bad", "missing_unit_json", "id_mismatch", "unknown_deps",
+            "self_deps", "children_missing", "parents_missing", "unreachable")
+    out["counts"] = {k: len(out[k]) for k in keys}
+    for k in keys:
+        out[k] = out[k][:MAX_LIST]
+
+
 def _scan_units(topic_dir: Path, limits: dict) -> dict:
     """扫 nodes/：Unit 形态、事件、介入、升级、依赖与树完整性。"""
     out = {
@@ -304,116 +427,20 @@ def _scan_units(topic_dir: Path, limits: dict) -> dict:
             out["truncated"] = True
             continue
         limits["units"] += 1
-        unit_json = d / "unit.json"
-        if not unit_json.is_file() or unit_json.is_symlink():
-            out["missing_unit_json"].append(d.name)
+        rec = _read_unit_record(d, out)
+        if rec is None:
             continue
-        rec, err = _read_json(unit_json)
-        if err:
-            out["bad"].append({"unit": d.name, "error": err})
-            continue
-        uid = _text(rec.get("unit_id"), 80)
-        if uid != d.name:
-            out["id_mismatch"].append(f"{d.name}→{uid or '?'}")
-        key = uid or d.name
-        units[key] = {
-            "phase": _text(rec.get("phase"), 40) or "?",
-            "parent": rec.get("parent_id") or "",
-            "children": [str(x) for x in (rec.get("children_ids") or [])],
-            "deps": [str(x) for x in (rec.get("depends_on") or [])],
-        }
+        key, info = rec
+        units[key] = info
         out["total"] += 1
-        phase = units[key]["phase"]
+        phase = info["phase"]
         out["by_phase"][phase] = out["by_phase"].get(phase, 0) + 1
-        ev = _scan_jsonl(d / "events.jsonl", ts_keys=("ts",),
-                         schema_keys=("event",),
-                         max_bytes=MAX_UNIT_EVENT_BYTES,
-                         max_lines=MAX_UNIT_EVENT_LINES)
-        limits["unit_event_lines"] += ev["lines"]
-        out["events"]["lines"] += ev["lines"]
-        out["events"]["bad"] += ev["bad"]
-        out["events"]["partial"] = out["events"]["partial"] or ev["partial"]
-        if ev["last_ts"] > out["events"]["last_ts"]:
-            out["events"]["last_ts"] = ev["last_ts"]
-        try:
-            requests = sorted((d / "interventions").glob("*/request.json"))
-        except OSError:  # noqa: swallow（介入目录读不到：本 Unit 少一项计数，其余照扫）
-            requests = []
-        for req_path in requests:
-            req, err = _read_json(req_path)
-            if err:
-                out["bad"].append({"unit": key, "error": f"interventions/{req_path.parent.name}: {err}"})
-                continue
-            out["interventions"] += 1
-            if str(req.get("status") or "") not in {"resumed", "cancelled", "superseded"}:
-                out["open_interventions"] += 1
-        try:
-            escalations = sorted((d / "escalations").glob("*.json"))
-        except OSError:  # noqa: swallow（升级目录读不到：本 Unit 少一项计数）
-            escalations = []
-        for esc_path in escalations:
-            esc, err = _read_json(esc_path)
-            if err:
-                out["bad"].append({"unit": key, "error": f"escalations/{esc_path.name}: {err}"})
-                continue
-            out["escalations"] += 1
-            if str(esc.get("status") or "") == "open":
-                out["open_escalations"] += 1
-
+        _scan_unit_logs(d, key, out, limits)
     known = set(units)
-    dep_graph: dict[str, list[str]] = {}
-    for uid, u in units.items():
-        for dep in u["deps"]:
-            if dep == uid:
-                out["self_deps"].append(uid)
-                continue
-            if dep not in known:
-                out["unknown_deps"].append(f"{uid}→{dep}")
-                continue
-            dep_graph.setdefault(uid, []).append(dep)
-        for child in u["children"]:
-            if child not in known:
-                out["children_missing"].append(f"{uid}→{child}")
-        parent = str(u["parent"] or "")
-        if parent and parent not in known:
-            out["parents_missing"].append(f"{uid}→{parent}")
-    out["dep_cycles"] = _find_cycle(dep_graph)
-    # 隐式等待边：父等子（完成聚合）+ 显式 depends_on。两者合并后仍有环，
-    # 就是设计时说的"父等子、子等叔、叔等父"死锁——单看 depends_on 会漏掉。
-    wait_graph: dict[str, list[str]] = {uid: list(deps) for uid, deps in dep_graph.items()}
-    for uid, u in units.items():
-        for child in u["children"]:
-            if child in known:
-                wait_graph.setdefault(uid, []).append(child)
-        wait_graph.setdefault(uid, [])
-    out["implicit_cycles"] = _find_cycle(wait_graph)
-    roots = [uid for uid, u in units.items() if not str(u["parent"] or "")]
-    seen: set[str] = set()
-    queue = list(roots)
-    while queue:
-        uid = queue.pop()
-        if uid in seen:
-            continue
-        seen.add(uid)
-        queue.extend(c for c in units[uid]["children"] if c in known)
-    out["unreachable"] = sorted(known - seen)
-    out["complete"] = not out["truncated"]
-    if out["truncated"]:
-        # 超出预算时，"未知依赖 / 缺失子节点 / 不可达"都可能是没扫到而不是真坏。
-        # 宁可不下结论，也不能把没读到的 Unit 说成缺失。
-        out["unknown_deps"] = []
-        out["children_missing"] = []
-        out["parents_missing"] = []
-        out["unreachable"] = []
-    # 每类问题的真实条数先记下来，再把明细截断到响应预算内——
-    # 否则界面上"50 处"会看起来像全部，而实际可能是 500 处。
-    keys = ("bad", "missing_unit_json", "id_mismatch", "unknown_deps",
-            "self_deps", "children_missing", "parents_missing", "unreachable")
-    out["counts"] = {k: len(out[k]) for k in keys}
-    for k in keys:
-        out[k] = out[k][:MAX_LIST]
+    dep_graph = _collect_unit_link_problems(units, known, out)
+    _scan_implicit_cycles_and_reach(units, known, dep_graph, out)
+    _finalize_unit_scan(out)
     return out
-
 
 def _scan_transcripts(topic_dir: Path, limits: dict) -> dict:
     out = {"present": False, "files": 0, "lines": 0, "bad": 0, "schema": 0,

@@ -306,6 +306,18 @@ from agent_stack.store.session_items import (
     DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_MAX_SESSIONS,
     SESSION_COUNTER_KEYS)
 from agent_stack.store.topic import TopicStore
+from agent_stack.apps.swarm.doctor_support import (
+    _warnings_switch_config, _warnings_otel, _warnings_orca_hermes,
+    _warnings_misc_switches, _warnings_a2a, _warnings_trigger_sources,
+    _warnings_ledger_error_tail, _endpoint_desc, _credential_desc,
+    _dep_otel_desc, _render_a2a, _render_trigger_row,
+    _render_trigger_ledger_line, _ledger_rotation_desc, _dist_text,
+    _ledger_decision_extra, _ledger_denial_trend_extra, _ledger_arch_desc,
+    _render_session_items, _render_performance, _render_history_lines,
+    _render_trend_header, _render_trend_level_lines,
+    _render_trend_warnings_lines, _render_trend_slow_lines,
+    _render_trend_alert_lines, _export_number, _export_csv_cell,
+)
 
 __all__ = ["switch_states", "config_states", "dependency_states",
            "ledger_isolation", "a2a_states", "trigger_states",
@@ -696,6 +708,82 @@ def _parse_hermes_version(text: str) -> str:
     return m.group(1) if m else ""
 
 
+def _hermes_runtime_settings(base: Path) -> tuple[str, str]:
+    engine, cfg_bin = "hermes", ""
+    try:
+        data = json.loads((base / "runtime.json").read_text(
+            encoding="utf-8"))
+        if isinstance(data, dict):
+            engine = str(data.get("engine") or "hermes").strip() \
+                or "hermes"
+            cfg_bin = str(data.get("bin") or "").strip()
+    except Exception:  # noqa: swallow（配置缺/坏=出厂 hermes，同 execution.config 口径）
+        pass
+    return engine, cfg_bin
+
+
+def _hermes_resolve_command(env: dict, cfg_bin: str) -> tuple[str, str]:
+    home = _raw(env, "HOME") or str(Path.home())
+    cmd, source = _raw(env, "HERMES_BIN"), "env"
+    if not cmd and cfg_bin:
+        cmd, source = cfg_bin, "config"
+    if not cmd:
+        cmd = str(Path(home) / ".local" / "bin" / "hermes")
+        source = "default"
+    if cmd.startswith("~/"):
+        cmd = str(Path(home) / cmd[2:])
+    return cmd, source
+
+
+def _hermes_find_command(cmd: str, env: dict) -> str | None:
+    if "/" in cmd or "\\" in cmd:
+        p = Path(cmd)
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    return shutil.which(cmd, path=env.get("PATH") or None)
+
+
+def _hermes_probe_version(found: str) -> dict:
+    try:
+        _argv = [found, "--version"]
+        if os.name == "nt" and found.lower().endswith((
+                ".bat", ".cmd")):
+            _argv = [os.environ.get("COMSPEC", "cmd.exe"),
+                     "/c", *_argv]
+        proc = subprocess.run(
+            _argv, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=10.0)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        detected = _parse_hermes_version(out) \
+            if proc.returncode == 0 else ""
+        from agent_stack.ports.obslog import redact
+        raw = redact(out.strip().splitlines()[0][:120]) \
+            if out.strip() else ""
+        if detected:
+            return {"detected_version": detected,
+                    "status": "detected", "warning": "",
+                    "raw": raw}
+        return {
+            "detected_version": None, "status": "unknown",
+            "warning": ("hermes --version "
+                        f"rc={proc.returncode}，版本探不到"
+                        + (f"（输出：{raw}）" if raw else "")),
+            "raw": raw}
+    except Exception as exc:  # noqa: swallow（探测失败=版本未知明说，不砸 doctor）
+        return {"detected_version": None, "status": "unknown",
+                "warning": f"hermes --version 探测失败：{exc}",
+                "raw": ""}
+
+
+def _hermes_note(engine: str, found, cmd: str, source: str) -> str:
+    if engine != "hermes":
+        return (f"当前引擎 engine={engine}（argv 模板），Hermes "
+                "非当前引擎；命令 " + cmd + f"（来源 {source}）")
+    if found is not None:
+        return f"默认执行引擎；命令 {cmd}（来源 {source}）"
+    return (f"默认执行引擎缺失：{cmd}（来源 {source}）不存在"
+            "或不可执行，CLI 会话必失败")
+
+
 def _hermes_row(env: dict, config_dir: Path | None, *,
                 probe: bool) -> dict:
     """Hermes CLI 在场/版本行（第四十九批）。
@@ -709,80 +797,128 @@ def _hermes_row(env: dict, config_dir: Path | None, *,
     会话、不烧额度）；probe=False 只探在场绝不执行。
     """
     base = config_dir or _paths_config_dir()
-    engine, cfg_bin = "hermes", ""
-    try:
-        data = json.loads((base / "runtime.json").read_text(
-            encoding="utf-8"))
-        if isinstance(data, dict):
-            engine = str(data.get("engine") or "hermes").strip() \
-                or "hermes"
-            cfg_bin = str(data.get("bin") or "").strip()
-    except Exception:  # noqa: swallow（配置缺/坏=出厂 hermes，同 execution.config 口径）
-        pass
-    home = _raw(env, "HOME") or str(Path.home())
-    cmd, source = _raw(env, "HERMES_BIN"), "env"
-    if not cmd and cfg_bin:
-        cmd, source = cfg_bin, "config"
-    if not cmd:
-        cmd = str(Path(home) / ".local" / "bin" / "hermes")
-        source = "default"
-    if cmd.startswith("~/"):
-        cmd = str(Path(home) / cmd[2:])
-    if "/" in cmd or "\\" in cmd:
-        p = Path(cmd)
-        found = str(p) if p.is_file() and os.access(p, os.X_OK) \
-            else None
-    else:
-        found = shutil.which(cmd, path=env.get("PATH") or None)
-    version = {"detected_version": None, "status": "unavailable",
-               "warning": "Hermes 命令不存在或不可执行，版本未知",
-               "raw": ""}
-    if found is not None and not probe:
+    engine, cfg_bin = _hermes_runtime_settings(base)
+    cmd, source = _hermes_resolve_command(env, cfg_bin)
+    found = _hermes_find_command(cmd, env)
+    if found is None:
+        version = {"detected_version": None, "status": "unavailable",
+                   "warning": "Hermes 命令不存在或不可执行，版本未知",
+                   "raw": ""}
+    elif not probe:
         version = {"detected_version": None, "status": "not_probed",
                    "warning": "未跑 hermes --version，版本未知",
                    "raw": ""}
-    elif found is not None:
-        try:
-            _argv = [found, "--version"]
-            if os.name == "nt" and found.lower().endswith(
-                    (".bat", ".cmd")):
-                _argv = [os.environ.get("COMSPEC", "cmd.exe"),
-                         "/c", *_argv]
-            proc = subprocess.run(
-                _argv, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=10.0)
-            out = (proc.stdout or "") + (proc.stderr or "")
-            detected = _parse_hermes_version(out) \
-                if proc.returncode == 0 else ""
-            from agent_stack.ports.obslog import redact
-            raw = redact(out.strip().splitlines()[0][:120]) \
-                if out.strip() else ""
-            if detected:
-                version = {"detected_version": detected,
-                           "status": "detected", "warning": "",
-                           "raw": raw}
-            else:
-                version = {
-                    "detected_version": None, "status": "unknown",
-                    "warning": ("hermes --version "
-                                f"rc={proc.returncode}，版本探不到"
-                                + (f"（输出：{raw}）" if raw else "")),
-                    "raw": raw}
-        except Exception as exc:  # noqa: swallow（探测失败=版本未知明说，不砸 doctor）
-            version = {"detected_version": None, "status": "unknown",
-                       "warning": f"hermes --version 探测失败：{exc}",
-                       "raw": ""}
-    if engine != "hermes":
-        note = (f"当前引擎 engine={engine}（argv 模板），Hermes "
-                "非当前引擎；命令 " + cmd + f"（来源 {source}）")
-    elif found is not None:
-        note = f"默认执行引擎；命令 {cmd}（来源 {source}）"
     else:
-        note = (f"默认执行引擎缺失：{cmd}（来源 {source}）不存在"
-                "或不可执行，CLI 会话必失败")
+        version = _hermes_probe_version(found)
+    note = _hermes_note(engine, found, cmd, source)
     return {"name": "hermes_cli", "available": found is not None,
             "origin": found, "note": note, "engine": engine,
             "command": cmd, "command_source": source,
+            "version": version}
+
+
+def _dep_base_row(name: str, module: str,
+                  note: str) -> tuple[dict, object]:
+    try:
+        spec = find_spec(module)
+    except (ImportError, ValueError):  # noqa: swallow（探活失败=不可用，如实报）
+        spec = None
+    row = {"name": name, "available": spec is not None,
+           "origin": getattr(spec, "origin", None) if spec
+           else None, "note": note}
+    return row, spec
+
+
+def _otel_row_note(shape: dict) -> str:
+    status = shape["shape_status"]
+    if status == "installed":
+        return ("OTel 真管线三发行包齐备；形状面未 "
+                "import 不探测，flush 时惰性 import 实测")
+    if status == "not_installed":
+        return ("OTel 未装；配了 endpoint 也只降级"
+                "不上报（pip install '.[otel]'）")
+    if status == "partial":
+        missing = [d["distribution"]
+                   for d in shape["distributions"].values()
+                   if d["installed"] is False]
+        return ("OTel 部分安装，缺 " + "、".join(missing)
+                + "；配了 endpoint 也只降级不上报"
+                "（pip install '.[otel]'）")
+    return ("OTel 发行元数据读不全，形状未知；"
+            "flush 时惰性 import 实测，缺面降级")
+
+
+def _apply_otel_dep(row: dict, spec) -> None:
+    shape = _otel_shape_state(spec)
+    row.update(shape)
+    sdk_dist = shape["distributions"]["sdk"]
+    row["version"] = sdk_dist["version"]
+    row["version_source"] = sdk_dist["version_source"]
+    row["note"] = _otel_row_note(shape)
+
+
+def _apply_tiktoken_dep(row: dict, spec, e: dict) -> None:
+    version, source = _distribution_version(spec, "tiktoken")
+    row["version"] = version
+    row["version_source"] = source
+    row["surfaces"] = None
+    row["encoding"] = (
+        _raw(e, "AGENT_STACK_TOKENIZER_ENCODING")[:64]
+        or "cl100k_base")
+    row["note"] = (
+        "真 token 计数；编码形状/数据未 import 不探测，"
+        "真计数时降级留痕"
+        if spec is not None else
+        "真 token 计数；未装，开关开也降级字符口径"
+        "（pip install '.[tokenizer]'）")
+
+
+def _apply_agents_dep(row: dict, spec) -> None:
+    version, source = _agents_sdk_version(spec)
+    row["version"] = version
+    row["version_source"] = source
+    row["surfaces"] = None
+    row["note"] = (
+        "OpenAI Agents SDK driver；缺失选型时明确失败；"
+        "形状面未 import 不探测，run 时核兼容矩阵"
+        if spec is not None else
+        "OpenAI Agents SDK driver；未装，选型时明确失败"
+        "（pip install openai-agents）")
+
+
+def _orca_version_state(cmd: str, found, pinned: str,
+                        probe: bool) -> dict:
+    if found is not None and probe:
+        from agent_stack.agents.drivers.orca import probe_orca_version
+        return probe_orca_version([found], pinned)
+    if found is not None:
+        return {"command": cmd,
+                "pinned_version": pinned.lstrip("vV") or None,
+                "detected_version": None,
+                "status": "not_probed",
+                "warning": "未跑 Orca --version，版本未知",
+                "verified_command_surface": "2026-12-22",
+                "raw": ""}
+    return {"command": cmd,
+            "pinned_version": pinned.lstrip("vV") or None,
+            "detected_version": None,
+            "status": "unavailable",
+            "warning": "Orca 命令不在 PATH，版本未知",
+            "verified_command_surface": "2026-12-22",
+            "raw": ""}
+
+
+def _orca_cli_row(e: dict, probe: bool) -> dict:
+    cmd = _raw(e, "ORCA_CLI_COMMAND") or (
+        "orca-ide" if sys.platform.startswith("linux") else "orca")
+    found = shutil.which(cmd)
+    if found is None and ("/" in cmd or "\\" in cmd) \
+            and Path(cmd).is_file():
+        found = cmd
+    pinned = _raw(e, "AGENT_STACK_ORCA_PINNED_VERSION")
+    version = _orca_version_state(cmd, found, pinned, probe)
+    return {"name": "orca_cli", "available": found is not None,
+            "origin": found, "note": f"命令 {cmd}（driver 解析口径）",
             "version": version}
 
 
@@ -818,91 +954,15 @@ def dependency_states(env: dict | None = None, *,
              "真 token 计数；缺失降级字符口径"),
             ("agents_sdk", "agents",
              "OpenAI Agents SDK driver；缺失选型时明确失败")):
-        try:
-            spec = find_spec(module)
-        except (ImportError, ValueError):  # noqa: swallow（探活失败=不可用，如实报）
-            spec = None
-        row = {"name": name, "available": spec is not None,
-               "origin": getattr(spec, "origin", None) if spec
-               else None, "note": note}
+        row, spec = _dep_base_row(name, module, note)
         if name == "otel_sdk":
-            shape = _otel_shape_state(spec)
-            row.update(shape)
-            sdk_dist = shape["distributions"]["sdk"]
-            row["version"] = sdk_dist["version"]
-            row["version_source"] = sdk_dist["version_source"]
-            missing = [d["distribution"]
-                       for d in shape["distributions"].values()
-                       if d["installed"] is False]
-            if shape["shape_status"] == "installed":
-                row["note"] = ("OTel 真管线三发行包齐备；形状面未 "
-                               "import 不探测，flush 时惰性 import 实测")
-            elif shape["shape_status"] == "not_installed":
-                row["note"] = ("OTel 未装；配了 endpoint 也只降级"
-                               "不上报（pip install '.[otel]'）")
-            elif shape["shape_status"] == "partial":
-                row["note"] = ("OTel 部分安装，缺 "
-                               + "、".join(missing)
-                               + "；配了 endpoint 也只降级不上报"
-                               "（pip install '.[otel]'）")
-            else:
-                row["note"] = ("OTel 发行元数据读不全，形状未知；"
-                               "flush 时惰性 import 实测，缺面降级")
-        if name == "tiktoken":
-            version, source = _distribution_version(spec, "tiktoken")
-            row["version"] = version
-            row["version_source"] = source
-            row["surfaces"] = None
-            row["encoding"] = (
-                _raw(e, "AGENT_STACK_TOKENIZER_ENCODING")[:64]
-                or "cl100k_base")
-            row["note"] = (
-                "真 token 计数；编码形状/数据未 import 不探测，"
-                "真计数时降级留痕"
-                if spec is not None else
-                "真 token 计数；未装，开关开也降级字符口径"
-                "（pip install '.[tokenizer]'）")
-        if name == "agents_sdk":
-            version, source = _agents_sdk_version(spec)
-            row["version"] = version
-            row["version_source"] = source
-            row["surfaces"] = None
-            row["note"] = (
-                "OpenAI Agents SDK driver；缺失选型时明确失败；"
-                "形状面未 import 不探测，run 时核兼容矩阵"
-                if spec is not None else
-                "OpenAI Agents SDK driver；未装，选型时明确失败"
-                "（pip install openai-agents）")
+            _apply_otel_dep(row, spec)
+        elif name == "tiktoken":
+            _apply_tiktoken_dep(row, spec, e)
+        elif name == "agents_sdk":
+            _apply_agents_dep(row, spec)
         out.append(row)
-    cmd = _raw(e, "ORCA_CLI_COMMAND") or (
-        "orca-ide" if sys.platform.startswith("linux") else "orca")
-    found = shutil.which(cmd)
-    if found is None and ("/" in cmd or "\\" in cmd) \
-            and Path(cmd).is_file():
-        found = cmd
-    pinned = _raw(e, "AGENT_STACK_ORCA_PINNED_VERSION")
-    if found is not None and probe_orca_version:
-        from agent_stack.agents.drivers.orca import probe_orca_version
-        version = probe_orca_version([found], pinned)
-    elif found is not None:
-        version = {"command": cmd,
-                   "pinned_version": pinned.lstrip("vV") or None,
-                   "detected_version": None,
-                   "status": "not_probed",
-                   "warning": "未跑 Orca --version，版本未知",
-                   "verified_command_surface": "2026-12-22",
-                   "raw": ""}
-    else:
-        version = {"command": cmd,
-                   "pinned_version": pinned.lstrip("vV") or None,
-                   "detected_version": None,
-                   "status": "unavailable",
-                   "warning": "Orca 命令不在 PATH，版本未知",
-                   "verified_command_surface": "2026-12-22",
-                   "raw": ""}
-    out.append({"name": "orca_cli", "available": found is not None,
-                "origin": found, "note": f"命令 {cmd}（driver 解析口径）",
-                "version": version})
+    out.append(_orca_cli_row(e, probe_orca_version))
     probe_hermes = probe_orca_version if probe_hermes_version is None \
         else probe_hermes_version
     out.append(_hermes_row(
@@ -1849,6 +1909,127 @@ def _ledger_archives(path: Path, env: dict) -> dict:
     return out
 
 
+def _ledger_issue(row: dict, code: str, level: str,
+                  message: str, remedy: str) -> None:
+    _trigger_issue(row, code, level, message, remedy)
+
+
+def _ledger_missing_rotation(env: dict) -> dict:
+    return {**_rotation_block(env, None),
+            "archive_count": None, "archive_bytes": None,
+            "built_in_archive_count": None,
+            "manual_archive_count": None,
+            "archives": None,
+            "note": "路径无从定位，未探测归档；"
+                    "内置轮转配置照常报"}
+
+
+def _apply_ledger_file_size(row: dict, label: str, path: str,
+                            target: Path, error) -> None:
+    if row["exists"] is None and not error:
+        # 关闭态汇总不报 exists；文件面按路径实探（只 stat）。
+        row["exists"] = target.exists()
+    if row["exists"]:
+        try:
+            row["size_bytes"] = target.stat().st_size
+        except FileNotFoundError:  # noqa: swallow（只有归档段、现役段还没写：现役大小真零）
+            row["size_bytes"] = 0
+        except OSError as exc:  # noqa: swallow（stat 失败大小写 null 明示）
+            _ledger_issue(row, "ledger_stat_failed", "info",
+                          f"{label} stat 失败，大小未知：{exc}",
+                          f"查 {path} 权限/形状")
+    elif row["exists"] is False:
+        row["size_bytes"] = 0
+
+
+def _ledger_row_extra_issues(row: dict, label: str, path: str,
+                             scan_window, truncated) -> None:
+    gate_counts = row.get("gate_counts") or {}
+    if gate_counts.get("unknown"):
+        _ledger_issue(row, "decision_gate_unknown_status", "info",
+                      f"{label}有 {gate_counts['unknown']} 个 gate 状态不在"
+                      " pending/resolved/cancelled/expired 词表内"
+                      "（既不阻塞也不在 pending 清单）",
+                      f"看 {path} 这些 gate 行处置")
+    for field, label_zh in (("action_counts", "action"),
+                            ("result_counts", "result")):
+        counts = row.get(field) or {}
+        if counts.get("unknown"):
+            shown = row.get(f"unknown_{label_zh}s") or {}
+            _ledger_issue(row, f"audit_unknown_{label_zh}", "info",
+                          f"{label}窗口内 {counts['unknown']} 行 {label_zh} "
+                          f"不在词表内（原值 {shown}）",
+                          f"看 {path} 这些行是新写入方还是坏账")
+    if truncated:
+        _ledger_issue(row, "ledger_scan_truncated", "info",
+                      f"{label}保留段总行数 {row['total_lines']} 超扫描窗口 "
+                      f"{scan_window}，有效/坏行计数只覆盖尾部窗口",
+                      "窗口口径为设计；旧段由轮转保留策略清理，"
+                      "需要全量计数时调调用方 scan_limit")
+
+
+def _ledger_not_rotating_cause(rot: dict, dim: str, threshold: int,
+                               warn_threshold: int) -> tuple[str, str]:
+    """超警告阈的归因与 remedy：警告阈高于轮转阈，
+    超阈只可能是轮转未生效，逐因明说不猜。"""
+    if rot["config_error"]:
+        return (f"轮转配置错误未生效（{rot['config_error']}）",
+                "修 AGENT_STACK_LEDGER_* env 后下次落账"
+                "自动轮转；急需瘦身可停写窗口内手工改名归档")
+    if not rot["enabled"]:
+        return ("轮转已被 AGENT_STACK_LEDGER_ROTATION 关闭、"
+                "只追加会继续涨",
+                "恢复轮转（删关闭 env）后下次落账自动归档；"
+                "或停写窗口内手工改名归档并确认可接受")
+    if threshold == 0 or threshold >= warn_threshold:
+        shown = "0（该维不触发）" if threshold == 0 \
+            else f"{threshold}（不低于警告阈值）"
+        return (f"轮转{dim}阈值 {shown}，轮转不会在警告前触发",
+                f"调小轮转{dim}阈值 env 到警告阈值以下，"
+                "或确认大账本可接受")
+    return ("轮转阈值低于警告阈值却仍超阈，轮转可能失败"
+            "（现役段符号链接/改名权限）或单行过大/手工塞入",
+            "查现役段是否符号链接、目录写权限与落账返回的 "
+            "rotation_error；急需瘦身可停写窗口内手工改名归档")
+
+
+def _ledger_threshold_issues(row: dict, label: str, rot: dict,
+                             total_lines, scan_window) -> None:
+    if row["size_bytes"] is not None \
+            and row["size_bytes"] >= LEDGER_WARN_BYTES:
+        cause, remedy = _ledger_not_rotating_cause(
+            rot, "字节", rot["max_bytes"], LEDGER_WARN_BYTES)
+        _ledger_issue(row, "ledger_size_over_threshold", "warn",
+                      f"{label}现役段大小 {row['size_bytes']} 字节 ≥ 警告"
+                      f"阈值 {LEDGER_WARN_BYTES} 字节（10 MiB），{cause}",
+                      remedy)
+    if total_lines is None or total_lines < LEDGER_WARN_LINES:
+        return
+    # 总行数是保留段合计：轮转正常时上限约
+    # (keep+1)×max_lines，超警告阈同样按未生效归因，
+    # 但保留段多/阈值大时合计可合法超阈，文案明说口径。
+    if rot["enabled"] and not rot["config_error"] \
+            and rot["max_lines"] \
+            and (rot["keep_segments"] + 1) * rot["max_lines"] \
+            >= LEDGER_WARN_LINES:
+        cause = (f"保留 {rot['keep_segments']} 段 × "
+                 f"{rot['max_lines']} 行的合计上限本就可超"
+                 "警告阈值，轮转未必失效")
+        remedy = ("确认保留段数/行数阈值与磁盘预算匹配；"
+                  "想压总行数调小 "
+                  "AGENT_STACK_LEDGER_KEEP_SEGMENTS 或 "
+                  "_MAX_LINES")
+    else:
+        cause, remedy = _ledger_not_rotating_cause(
+            rot, "行数", rot["max_lines"], LEDGER_WARN_LINES)
+    scan_desc = (f"扫描只覆盖尾部 {scan_window} 行窗口"
+                 if scan_window else "全保留段扫描")
+    _ledger_issue(row, "ledger_lines_over_threshold", "warn",
+                  f"{label}保留段总行数 {total_lines} ≥ 警告阈值 "
+                  f"{LEDGER_WARN_LINES} 行（{scan_desc}），{cause}",
+                  remedy)
+
+
 def _ledger_file_row(name: str, label: str, *, env: dict,
                      path: str | None,
                      disabled: bool, exists, total_lines,
@@ -1881,128 +2062,27 @@ def _ledger_file_row(name: str, label: str, *, env: dict,
         **(extra or {}),
     }
 
-    def issue(code: str, level: str, message: str, remedy: str) -> None:
-        row["issues"].append({"code": code, "level": level,
-                              "message": message, "remedy": remedy})
-
     if disabled:
-        issue("ledger_disabled", "info",
-              f"{label}已关闭，不再落账（历史文件大小照常报）",
-              "确认关闭是有意的；恢复删关闭 env")
+        _ledger_issue(row, "ledger_disabled", "info",
+                      f"{label}已关闭，不再落账（历史文件大小照常报）",
+                      "确认关闭是有意的；恢复删关闭 env")
     if path is None:
-        row["rotation"] = {**_rotation_block(env, None),
-                           "archive_count": None, "archive_bytes": None,
-                           "built_in_archive_count": None,
-                           "manual_archive_count": None,
-                           "archives": None,
-                           "note": "路径无从定位，未探测归档；"
-                                   "内置轮转配置照常报"}
+        row["rotation"] = _ledger_missing_rotation(env)
         return row
     target = Path(path)
-    if exists is None and not error:
-        # 关闭态汇总不报 exists；文件面按路径实探（只 stat）。
-        exists = target.exists()
-        row["exists"] = exists
-    if exists:
-        try:
-            row["size_bytes"] = target.stat().st_size
-        except FileNotFoundError:  # noqa: swallow（只有归档段、现役段还没写：现役大小真零）
-            row["size_bytes"] = 0
-        except OSError as exc:  # noqa: swallow（stat 失败大小写 null 明示）
-            issue("ledger_stat_failed", "info",
-                  f"{label} stat 失败，大小未知：{exc}",
-                  f"查 {path} 权限/形状")
-    elif exists is False:
-        row["size_bytes"] = 0
+    _apply_ledger_file_size(row, label, path, target, error)
     row["rotation"] = _ledger_archives(target, env)
     if row["segments"] is None:
         row["segments"] = row["rotation"]["segments"]
     if row["archive_segments"] is None:
         row["archive_segments"] = row["rotation"]["archive_segments"]
     if (bad_rows or 0) > 0:
-        issue("ledger_bad_rows", "info",
-              f"{label}窗口内坏行 {bad_rows}（warnings 面已报）",
-              f"看 {path} 坏行处置")
-    gate_counts = row.get("gate_counts") or {}
-    if gate_counts.get("unknown"):
-        issue("decision_gate_unknown_status", "info",
-              f"{label}有 {gate_counts['unknown']} 个 gate 状态不在"
-              " pending/resolved/cancelled/expired 词表内"
-              "（既不阻塞也不在 pending 清单）",
-              f"看 {path} 这些 gate 行处置")
-    for field, label_zh in (("action_counts", "action"),
-                            ("result_counts", "result")):
-        counts = row.get(field) or {}
-        if counts.get("unknown"):
-            shown = row.get(f"unknown_{label_zh}s") or {}
-            issue(f"audit_unknown_{label_zh}", "info",
-                  f"{label}窗口内 {counts['unknown']} 行 {label_zh} "
-                  f"不在词表内（原值 {shown}）",
-                  f"看 {path} 这些行是新写入方还是坏账")
-    if truncated:
-        issue("ledger_scan_truncated", "info",
-              f"{label}保留段总行数 {total_lines} 超扫描窗口 "
-              f"{scan_window}，有效/坏行计数只覆盖尾部窗口",
-              "窗口口径为设计；旧段由轮转保留策略清理，"
-              "需要全量计数时调调用方 scan_limit")
+        _ledger_issue(row, "ledger_bad_rows", "info",
+                      f"{label}窗口内坏行 {bad_rows}（warnings 面已报）",
+                      f"看 {path} 坏行处置")
+    _ledger_row_extra_issues(row, label, path, scan_window, truncated)
     rot = row["rotation"]
-
-    def _not_rotating_cause(dim: str, threshold: int,
-                            warn_threshold: int) -> tuple[str, str]:
-        """超警告阈的归因与 remedy：警告阈高于轮转阈，
-        超阈只可能是轮转未生效，逐因明说不猜。"""
-        if rot["config_error"]:
-            return (f"轮转配置错误未生效（{rot['config_error']}）",
-                    "修 AGENT_STACK_LEDGER_* env 后下次落账"
-                    "自动轮转；急需瘦身可停写窗口内手工改名归档")
-        if not rot["enabled"]:
-            return ("轮转已被 AGENT_STACK_LEDGER_ROTATION 关闭、"
-                    "只追加会继续涨",
-                    "恢复轮转（删关闭 env）后下次落账自动归档；"
-                    "或停写窗口内手工改名归档并确认可接受")
-        if threshold == 0 or threshold >= warn_threshold:
-            shown = "0（该维不触发）" if threshold == 0 \
-                else f"{threshold}（不低于警告阈值）"
-            return (f"轮转{dim}阈值 {shown}，轮转不会在警告前触发",
-                    f"调小轮转{dim}阈值 env 到警告阈值以下，"
-                    "或确认大账本可接受")
-        return ("轮转阈值低于警告阈值却仍超阈，轮转可能失败"
-                "（现役段符号链接/改名权限）或单行过大/手工塞入",
-                "查现役段是否符号链接、目录写权限与落账返回的 "
-                "rotation_error；急需瘦身可停写窗口内手工改名归档")
-
-    if row["size_bytes"] is not None \
-            and row["size_bytes"] >= LEDGER_WARN_BYTES:
-        cause, remedy = _not_rotating_cause(
-            "字节", rot["max_bytes"], LEDGER_WARN_BYTES)
-        issue("ledger_size_over_threshold", "warn",
-              f"{label}现役段大小 {row['size_bytes']} 字节 ≥ 警告"
-              f"阈值 {LEDGER_WARN_BYTES} 字节（10 MiB），{cause}",
-              remedy)
-    if total_lines is not None and total_lines >= LEDGER_WARN_LINES:
-        # 总行数是保留段合计：轮转正常时上限约
-        # (keep+1)×max_lines，超警告阈同样按未生效归因，
-        # 但保留段多/阈值大时合计可合法超阈，文案明说口径。
-        if rot["enabled"] and not rot["config_error"] \
-                and rot["max_lines"] \
-                and (rot["keep_segments"] + 1) * rot["max_lines"] \
-                >= LEDGER_WARN_LINES:
-            cause = (f"保留 {rot['keep_segments']} 段 × "
-                     f"{rot['max_lines']} 行的合计上限本就可超"
-                     "警告阈值，轮转未必失效")
-            remedy = ("确认保留段数/行数阈值与磁盘预算匹配；"
-                      "想压总行数调小 "
-                      "AGENT_STACK_LEDGER_KEEP_SEGMENTS 或 "
-                      "_MAX_LINES")
-        else:
-            cause, remedy = _not_rotating_cause(
-                "行数", rot["max_lines"], LEDGER_WARN_LINES)
-        scan_desc = (f"扫描只覆盖尾部 {scan_window} 行窗口"
-                     if scan_window else "全保留段扫描")
-        issue("ledger_lines_over_threshold", "warn",
-              f"{label}保留段总行数 {total_lines} ≥ 警告阈值 "
-              f"{LEDGER_WARN_LINES} 行（{scan_desc}），{cause}",
-              remedy)
+    _ledger_threshold_issues(row, label, rot, total_lines, scan_window)
     return row
 
 
@@ -3188,15 +3268,7 @@ def _provider_rows(specs: dict, env: dict, config_dir: Path, *,
     return rows, keys
 
 
-def _provider_routes(rows: list[dict], egress: str | None,
-                     issues: list[dict]) -> None:
-    """按 egress→fallback 真实语义算每家实际路由与可用性。
-
-    凭据未知（set=None）时 usable 写 None 不冒充可用/不可用；
-    fallback 缺失/自指/成环逐项报（运行时保持原样由调用方
-    报错，doctor 把原因点名）。
-    """
-    by_name = {r["name"]: r for r in rows}
+def _provider_fallback_issues(rows: list[dict], by_name: dict) -> None:
     for row in rows:
         fallback = row["fallback"]
         if fallback and fallback not in by_name:
@@ -3211,7 +3283,10 @@ def _provider_routes(rows: list[dict], egress: str | None,
                       "warn",
                       f"provider {row['name']} fallback 指向自己",
                       "fallback 改指向另一家或撤掉", row["name"])
-    # fallback 成环检测（每环只报一次）
+
+
+def _provider_fallback_cycles(rows: list[dict], by_name: dict,
+                              issues: list[dict]) -> None:
     reported: set[frozenset] = set()
     for row in rows:
         seen: list[str] = []
@@ -3231,38 +3306,61 @@ def _provider_routes(rows: list[dict], egress: str | None,
                 break
             seen.append(cursor)
             cursor = by_name[cursor]["fallback"] or ""
+
+
+def _provider_route_usable(endpoint_row: dict) -> bool | None:
+    if not endpoint_row["endpoint"]["valid"]:
+        return False
+    if not endpoint_row["needs_key"]:
+        return True
+    credential_set = endpoint_row["credential"]["set"]
+    if credential_set is None:
+        return None
+    if credential_set is False:
+        return False
+    return True
+
+
+def _provider_route_for(row: dict, by_name: dict,
+                        egress: str | None) -> dict:
+    target = row["name"]
+    via: list[str] = []
+    if egress and egress in by_name and target != egress \
+            and row["role"] == "provider" and not row["direct"]:
+        target = egress
+        via.append("egress")
+    seen = {target}
+    while True:
+        current = by_name[target]
+        if not current["needs_key"] \
+                or current["credential"]["set"] is not False:
+            break
+        nxt = current["fallback"] or ""
+        if nxt not in by_name or nxt in seen:
+            break
+        seen.add(nxt)
+        target = nxt
+        via.append("fallback")
+    endpoint_row = by_name[target]
+    return {"endpoint_provider": target,
+            "via": via or ["self"],
+            "usable": _provider_route_usable(endpoint_row)}
+
+
+def _provider_routes(rows: list[dict], egress: str | None,
+                     issues: list[dict]) -> None:
+    """按 egress→fallback 真实语义算每家实际路由与可用性。
+
+    凭据未知（set=None）时 usable 写 None 不冒充可用/不可用；
+    fallback 缺失/自指/成环逐项报（运行时保持原样由调用方
+    报错，doctor 把原因点名）。
+    """
+    by_name = {r["name"]: r for r in rows}
+    _provider_fallback_issues(rows, by_name)
+    # fallback 成环检测（每环只报一次）
+    _provider_fallback_cycles(rows, by_name, issues)
     for row in rows:
-        target = row["name"]
-        via: list[str] = []
-        if egress and egress in by_name and target != egress \
-                and row["role"] == "provider" and not row["direct"]:
-            target = egress
-            via.append("egress")
-        seen = {target}
-        while True:
-            current = by_name[target]
-            if not current["needs_key"] \
-                    or current["credential"]["set"] is not False:
-                break
-            nxt = current["fallback"] or ""
-            if nxt not in by_name or nxt in seen:
-                break
-            seen.add(nxt)
-            target = nxt
-            via.append("fallback")
-        endpoint_row = by_name[target]
-        if not endpoint_row["endpoint"]["valid"]:
-            usable: bool | None = False
-        elif endpoint_row["needs_key"] \
-                and endpoint_row["credential"]["set"] is None:
-            usable = None
-        elif endpoint_row["needs_key"] \
-                and endpoint_row["credential"]["set"] is False:
-            usable = False
-        else:
-            usable = True
-        row["route"] = {"endpoint_provider": target,
-                        "via": via or ["self"], "usable": usable}
+        row["route"] = _provider_route_for(row, by_name, egress)
 
 
 def _adr_entry(drivers: dict, name: str) -> dict:
@@ -3657,6 +3755,59 @@ def _gw_life_gateway(life_file, issues):
     return life_url_raw, life_endpoint, life_key
 
 
+def _gw_implicit_registry_issues(providers_file, issues) -> None:
+    if providers_file["error"]:
+        _gw_issue(issues, "providers_config_unreadable",
+                  "error",
+                  "providers.json 不可解析，运行时回落隐式 "
+                  "gateway（注册表声明全部失效）",
+                  "修 providers.json JSON 形状",
+                  "providers.json")
+    elif providers_file["exists"]:
+        _gw_issue(issues, "providers_registry_fallback",
+                  "warn",
+                  "providers.json 为空/顶层非对象，运行时回落"
+                  "隐式 gateway",
+                  "补 providers 注册表或删空文件明说回落",
+                  "providers.json")
+    else:
+        _gw_issue(issues, "providers_registry_fallback",
+                  "info",
+                  "providers.json 不存在，运行时回落隐式 "
+                  "gateway（base 取 life gateway_url 或默认"
+                  "回环）",
+                  "需要多供应商时补 providers.json",
+                  "providers.json")
+
+
+def _gw_registry_default(reg_data: dict, issues) -> str:
+    default_raw = reg_data.get("default")
+    default_name = str(default_raw).strip() \
+        if isinstance(default_raw, str) and default_raw.strip() \
+        else "gateway"
+    if default_raw is not None and not (
+            isinstance(default_raw, str)
+            and default_raw.strip()):
+        _gw_issue(issues, "providers_default_shape", "warn",
+                  "providers.json default 不是非空字符串"
+                  "（运行时回落 gateway）",
+                  "default 写 provider 名", "providers.json")
+    return default_name
+
+
+def _gw_registry_egress(reg_data: dict, issues) -> str | None:
+    egress_raw = reg_data.get("egress")
+    if isinstance(egress_raw, str) and egress_raw.strip():
+        return egress_raw.strip()
+    if egress_raw is not None and egress_raw != "":
+        _gw_issue(issues, "providers_egress_shape", "warn",
+                  "providers.json egress 不是非空字符串"
+                  "（运行时当未声明）",
+                  "egress 写 provider 名或撤掉",
+                  "providers.json")
+    return None
+
+
 def _gw_registry(providers_file, life_url_raw, issues):
     # providers 注册表：缺失/坏/空对象时运行时回落隐式 gateway
     reg_data = providers_file["data"]
@@ -3674,28 +3825,7 @@ def _gw_registry(providers_file, life_url_raw, issues):
                              "base_url": fallback_base,
                              "key_env": "GATEWAY_KEY", "models": []}}
         default_name = "gateway"
-        if providers_file["error"]:
-            _gw_issue(issues, "providers_config_unreadable",
-                      "error",
-                      "providers.json 不可解析，运行时回落隐式 "
-                      "gateway（注册表声明全部失效）",
-                      "修 providers.json JSON 形状",
-                      "providers.json")
-        elif providers_file["exists"]:
-            _gw_issue(issues, "providers_registry_fallback",
-                      "warn",
-                      "providers.json 为空/顶层非对象，运行时回落"
-                      "隐式 gateway",
-                      "补 providers 注册表或删空文件明说回落",
-                      "providers.json")
-        else:
-            _gw_issue(issues, "providers_registry_fallback",
-                      "info",
-                      "providers.json 不存在，运行时回落隐式 "
-                      "gateway（base 取 life gateway_url 或默认"
-                      "回环）",
-                      "需要多供应商时补 providers.json",
-                      "providers.json")
+        _gw_implicit_registry_issues(providers_file, issues)
     else:
         raw_providers = reg_data.get("providers")
         if isinstance(raw_providers, dict) and raw_providers:
@@ -3707,26 +3837,8 @@ def _gw_registry(providers_file, life_url_raw, issues):
                       "为空（运行时不回落，模型供应表为空）",
                       "补 providers 对象，或删文件走隐式回落",
                       "providers.json")
-        default_raw = reg_data.get("default")
-        default_name = str(default_raw).strip() \
-            if isinstance(default_raw, str) and default_raw.strip() \
-            else "gateway"
-        if default_raw is not None and not (
-                isinstance(default_raw, str)
-                and default_raw.strip()):
-            _gw_issue(issues, "providers_default_shape", "warn",
-                      "providers.json default 不是非空字符串"
-                      "（运行时回落 gateway）",
-                      "default 写 provider 名", "providers.json")
-        egress_raw = reg_data.get("egress")
-        if isinstance(egress_raw, str) and egress_raw.strip():
-            egress_name = egress_raw.strip()
-        elif egress_raw is not None and egress_raw != "":
-            _gw_issue(issues, "providers_egress_shape", "warn",
-                      "providers.json egress 不是非空字符串"
-                      "（运行时当未声明）",
-                      "egress 写 provider 名或撤掉",
-                      "providers.json")
+        default_name = _gw_registry_default(reg_data, issues)
+        egress_name = _gw_registry_egress(reg_data, issues)
     if default_name and specs and default_name not in specs:
         _gw_issue(issues, "providers_default_missing", "error",
                   f"providers default 指向未声明的 {default_name}"
@@ -3877,12 +3989,8 @@ def _gw_find_gateway_url(e, secret_files):
     return gateway_url_value, gateway_url_source
 
 
-def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
-                        life_file, life_endpoint, life_key, agent_by_name,
-                        source, issues):
-    # gateway 四处声明汇总
-    gateway_row = provider_by_name.get("gateway")
-    gateway_issues: list[dict] = []
+def _gw_gateway_missing_issue(gateway_row, gateway_issues,
+                              issues) -> None:
     if gateway_row is None:
         _gw_issue(gateway_issues, "gateway_provider_missing",
                   "warn",
@@ -3892,7 +4000,10 @@ def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
                   "补 gateway provider，或确认已全走其它出口",
                   "gateway")
         issues.extend(gateway_issues)
-    gateway_key = provider_keys.get("gateway")
+
+
+def _gw_life_url_issues(gateway_key, life_endpoint, life_key,
+                        gateway_issues, issues):
     life_matches = (life_key == gateway_key
                     if life_key is not None
                     and gateway_key is not None else None)
@@ -3905,6 +4016,11 @@ def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
             "对齐 life gateway_url 与 providers gateway "
             "base_url，或删 life 声明", "gateway")
         issues.append(issue)
+    return life_matches
+
+
+def _gw_env_url_issues(gateway_key, e, secret_files, gateway_issues,
+                       issues):
     gateway_url_value, gateway_url_source = _gw_find_gateway_url(e, secret_files)
     gw_url_endpoint, gw_url_key, gw_url_problems = \
         _endpoint_state(gateway_url_value or None, kind="life")
@@ -3925,36 +4041,62 @@ def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
             "对齐 GATEWAY_URL 与 providers gateway base_url",
             "gateway")
         issues.append(issue)
+    return gw_url_endpoint, gateway_url_source, gw_url_matches
+
+
+def _gw_key_env_issues(gateway_row, gateway_key_presence,
+                       gateway_issues, issues) -> None:
+    if gateway_row is None:
+        return
+    provider_env = gateway_row["credential"]["key_env"]
+    if provider_env and provider_env != "GATEWAY_KEY":
+        both_set = gateway_row["credential"]["set"] is True \
+            and gateway_key_presence["set"] is True
+        issue = _gw_issue(
+            gateway_issues, "gateway_key_env_diverges",
+            "info" if both_set else "warn",
+            f"provider gateway key_env={provider_env} 与 "
+            "脚本面 GATEWAY_KEY 名字不同"
+            + ("（两侧都已设置，不比对值）" if both_set
+               else "（只设一侧时另一条路无凭据）"),
+            "统一为 GATEWAY_KEY，或确认两把独立凭据都已设置",
+            "gateway")
+        issues.append(issue)
+
+
+def _gw_consistency(gateway_related: list, gateway_usable) -> bool | None:
+    if any(i["level"] in ("warn", "error") for i in gateway_related):
+        return False
+    if gateway_usable is None:
+        return None
+    return bool(gateway_usable)
+
+
+def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
+                        life_file, life_endpoint, life_key, agent_by_name,
+                        source, issues):
+    # gateway 四处声明汇总
+    gateway_row = provider_by_name.get("gateway")
+    gateway_issues: list[dict] = []
+    _gw_gateway_missing_issue(gateway_row, gateway_issues, issues)
+    gateway_key = provider_keys.get("gateway")
+    life_matches = _gw_life_url_issues(
+        gateway_key, life_endpoint, life_key, gateway_issues, issues)
+    gw_url_endpoint, gateway_url_source, gw_url_matches = \
+        _gw_env_url_issues(gateway_key, e, secret_files,
+                           gateway_issues, issues)
     gateway_key_presence = _secret_presence(
         e, "GATEWAY_KEY", secret_files)
-    if gateway_row is not None:
-        provider_env = gateway_row["credential"]["key_env"]
-        if provider_env and provider_env != "GATEWAY_KEY":
-            both_set = gateway_row["credential"]["set"] is True \
-                and gateway_key_presence["set"] is True
-            issue = _gw_issue(
-                gateway_issues, "gateway_key_env_diverges",
-                "info" if both_set else "warn",
-                f"provider gateway key_env={provider_env} 与 "
-                "脚本面 GATEWAY_KEY 名字不同"
-                + ("（两侧都已设置，不比对值）" if both_set
-                   else "（只设一侧时另一条路无凭据）"),
-                "统一为 GATEWAY_KEY，或确认两把独立凭据都已设置",
-                "gateway")
-            issues.append(issue)
+    _gw_key_env_issues(gateway_row, gateway_key_presence,
+                       gateway_issues, issues)
     api_model_row = agent_by_name.get("api-model")
     gateway_related = gateway_issues + (
         gateway_row["issues"] if gateway_row else []) + (
         api_model_row["issues"] if api_model_row else [])
     gateway_usable = gateway_row["route"]["usable"] \
         if gateway_row else False
-    gateway_consistent: bool | None
-    if any(i["level"] in ("warn", "error") for i in gateway_related):
-        gateway_consistent = False
-    elif gateway_usable is None:
-        gateway_consistent = None
-    else:
-        gateway_consistent = bool(gateway_usable)
+    gateway_consistent = _gw_consistency(
+        gateway_related, gateway_usable)
     return {
         "provider_declared": gateway_row is not None,
         "provider_source": source if gateway_row else None,
@@ -4148,212 +4290,91 @@ def gateway_states(env: dict | None = None,
     }
 
 
+
+
+
+
+
+
+
+
 def _warnings_switches(sw: dict, cfg: dict, dep: dict, warn) -> None:
     """开关与依赖错配告警。"""
-    if sw["guardrails"]["effective"] == "off":
-        warn("guardrails_off", "guardrails 全关（output 密钥护栏不在岗）",
-             "确认是有意关闭；恢复删 AGENT_STACK_GUARDRAILS 或设 output,input")
-    if sw["a2a_delegate"]["effective"] and not cfg["a2a_delegates"]["exists"]:
-        warn("a2a_delegate_no_config",
-             "A2A 委派开关开但 a2a-delegates.json 不存在，委派永不命中",
-             "由 config/a2a-delegates.example.json 复制声明，或关开关")
-    if sw["tool_approval"]["effective"] and not cfg["tool_approval"]["exists"]:
-        warn("tool_approval_no_policy",
-             "工具审批开但无 tool-approval.json，只走动词分类（写/执行/外发/未知需审批）",
-             "需要声明式 allow/deny/ask 时由 example 复制配置")
-    otel_dep = dep.get("otel_sdk") or {}
-    if sw["otel_endpoint"]["effective"] \
-            and not otel_dep.get("trace_ready"):
-        warn("otel_no_sdk",
-             "配了 OTEL endpoint 但 OTel 管线未就绪"
-             f"（{otel_dep.get('shape_status') or 'unknown'}），"
-             "只降级不上报",
-             "装可选依赖 extras（otel，sdk+exporter 齐备）或撤 endpoint")
-    if sw["otel_metrics_endpoint"]["effective"] \
-            and not otel_dep.get("metrics_ready"):
-        warn("otel_metrics_no_sdk",
-             "配了 OTEL metrics endpoint 但 OTel 管线未就绪"
-             f"（{otel_dep.get('shape_status') or 'unknown'}），"
-             "只降级不上报",
-             "装可选依赖 extras（otel，sdk+exporter 齐备）"
-             "或撤 AGENT_STACK_OTEL_METRICS_ENDPOINT")
-    orca_dep = dep.get("orca_cli") or {}
-    orca_ver = orca_dep.get("version") or {}
-    if orca_dep.get("available") and orca_ver.get("status") in (
-            "drift", "unpinned", "unknown"):
-        warn(f"orca_version_{orca_ver['status']}",
-             orca_ver.get("warning") or "Orca 版本状态未知",
-             "实测通过 Orca 契约测试后把版本写进 "
-             "AGENT_STACK_ORCA_PINNED_VERSION（或驱动 "
-             "opts.pinned_version）；版本变更先跑契约测试再更新 pin")
-    hermes_dep = dep.get("hermes_cli") or {}
-    hermes_ver = hermes_dep.get("version") or {}
-    if hermes_dep.get("engine") == "hermes" \
-            and not hermes_dep.get("available"):
-        warn("hermes_cli_missing",
-             "默认执行引擎 Hermes 缺失"
-             f"（{hermes_dep.get('command') or '未解析'} 不存在或"
-             "不可执行），CLI 会话必失败",
-             "安装 Hermes，或设 HERMES_BIN/config/runtime.json 的 "
-             "bin 指向 agent CLI，或改 engine=command 模板/"
-             "http/mailbox/api 驱动（已全走外部驱动可忽略）")
-    elif hermes_dep.get("available") \
-            and hermes_ver.get("status") == "unknown":
-        warn("hermes_version_unknown",
-             hermes_ver.get("warning") or "Hermes 版本探不到",
-             "手工跑 hermes --version 核对；命令在场但版本未知，"
-             "升级/排障时无从比对")
-    if sw["tokenizer"]["effective"] == "tiktoken" \
-            and not dep["tiktoken"]["available"]:
-        warn("tokenizer_no_tiktoken",
-             "AGENT_STACK_TOKENIZER=tiktoken 但未装 tiktoken，降级字符口径",
-             "装 tiktoken 或撤该 env")
-    if "双键只到位一键" in sw["ast_fallback"]["note"]:
-        warn("ast_fallback_half_key",
-             "AST 降级双键只到位一键，未启用（这是设计，不是故障）",
-             "真要降级须同时设 AGENT_STACK_AST_FALLBACK=1 与 ACK=not-a-sandbox")
-    if sw["ledger_rotation"]["note"].startswith("配置错误"):
-        warn("ledger_rotation_config_error",
-             "账本轮转配置错误，五本账本轮不轮转、只追加/整表"
-             "重写会继续涨"
-             f"（{sw['ledger_rotation']['note']}）",
-             "修 AGENT_STACK_LEDGER_ROTATION/_MAX_LINES/"
-             "_MAX_BYTES/_KEEP_SEGMENTS env")
-    if sw["agent_card"]["raw"] == "partial":
-        warn("agent_card_partial",
-             "agent-card 只配了 DESCRIPTION/URL 之一，well-known 路由回 503",
-             "两个都配或都撤")
+    _warnings_switch_config(sw, cfg, warn)
+    _warnings_otel(sw, dep, warn)
+    _warnings_orca_hermes(dep, warn)
+    _warnings_misc_switches(sw, dep, warn)
 
 
-def _warnings_a2a(sw: dict, a2a: dict, out: list, warn) -> None:
-    """A2A 声明与委派/推送账本告警。"""
-    if a2a:
-        rows = a2a["delegates"].get("delegates") or []
-        for row in rows:
-            for issue in row["issues"]:
-                if issue["level"] in ("warn", "error"):
-                    out.append({"code": f"a2a_{issue['code']}:{row['name']}",
-                                "level": issue["level"],
-                                "message": issue["message"],
-                                "remedy": issue["remedy"]})
-        declared = [r for r in rows if r["oauth_declared"]]
-        if declared and not sw["a2a_delegate"]["effective"]:
-            warn("a2a_oauth_declared_delegate_off",
-                 "delegate 声明了 oauth 字段但 AGENT_STACK_A2A_DELEGATE"
-                 " 未开，委派永不命中、oauth 配置闲置",
-                 "开委派开关，或撤 oauth 字段声明")
-        if rows and not sw["a2a_client"]["effective"]:
-            warn("a2a_delegates_client_off",
-                 "已声明 delegate 但 AGENT_STACK_A2A_CLIENT=off 硬拉闸，"
-                 "委派联网前必被拒",
-                 "撤拉闸，或撤 delegate 声明")
-        for issue in a2a["own_card"]["issues"]:
-            if issue["level"] in ("warn", "error"):
-                out.append({"code": f"a2a_{issue['code']}",
-                            "level": issue["level"],
-                            "message": issue["message"],
-                            "remedy": issue["remedy"]})
-        push = a2a["push_ledger"]
-        if push.get("error"):
-            out.append({"code": "a2a_push_ledger_unreadable",
-                        "level": "error",
-                        "message": f"push 账本读不出来：{push['error']}",
-                        "remedy": f"查 {push['path']} 权限/形状"})
-        elif (push.get("bad_rows") or 0) > 0:
-            warn("a2a_push_ledger_bad_rows",
-                 f"push 账本有 {push['bad_rows']} 行坏账（计数跳过，"
-                 "未静默当没发生）",
-                 f"看 {push['path']} 坏行处置")
-        if a2a["push_hints_enabled"] and push.get("exists") is False:
-            warn("a2a_push_hints_no_ledger",
-                 "push hints 开但账本不存在（从未收到回调或路径不对），"
-                 "互斥提示永不命中",
-                 "确认 gateway push 回调真在收，或关 hints")
+
+
+
+
+
+
+def _warnings_denial_trend(row: dict, warn) -> None:
+    trend = row.get("trend") or {}
+    cats = trend.get("categories") or {}
+    for cat in trend.get("triggered_categories") or []:
+        c = cats.get(cat) or {}
+        warn(f"denial_category_surge:{cat}",
+             f"通信拒绝分类 {cat} 激增：近 "
+             f"{trend.get('window_minutes')} 分钟 "
+             f"{c.get('recent')} 次（基线每小时均值 "
+             f"{c.get('baseline_per_hour')}，"
+             f"{c.get('reason')}；锚点 "
+             f"{trend.get('anchor_at')}，阈值未实测"
+             "标定）",
+             "查发送方是否越权试探或矩阵声明漏边："
+             "控制台 handoff 面拒绝真账 recent/pairs，"
+             "确认后调 AGENT_STACK_COMM_FLOWS 或"
+             "AGENT_STACK_DENIAL_TREND_* 阈值")
+    if trend.get("status") == "config_error":
+        warn("denial_trend_config_error",
+             "拒绝趋势阈值配置错误，激增判定未知："
+             + "；".join(trend.get("errors") or []),
+             "修正 AGENT_STACK_DENIAL_TREND_* env")
+
+
+def _warnings_ledger_rows(ledgers: dict, out: list, warn) -> None:
+    for row in ledgers.get("ledgers") or []:
+        # decision/audit/denial 账本无其它面代报：读不出/
+        # 坏行在本面直接进 warnings（trigger/push 已由
+        # 各自面报，不重复）。
+        if row["name"] in ("decision", "audit", "denial") \
+                and row.get("error"):
+            tail = _warnings_ledger_error_tail(row["name"])
+            out.append({
+                "code": f"{row['name']}_ledger_unreadable",
+                "level": "error",
+                "message": f"{row['label']}读不出来："
+                           f"{row['error']}{tail}",
+                "remedy": f"查 {row.get('path')} 权限/形状"})
+        elif row["name"] in ("decision", "audit", "denial") \
+                and (row.get("bad_rows") or 0) > 0:
+            warn(f"{row['name']}_ledger_bad_rows",
+                 f"{row['label']}有 {row['bad_rows']} 行"
+                 "坏账（计数跳过，未静默当没发生）",
+                 f"看 {row.get('path')} 坏行处置")
+        if row["name"] == "denial":
+            _warnings_denial_trend(row, warn)
+        for issue in row["issues"]:
+            if issue["code"] in ("ledger_size_over_threshold",
+                                 "ledger_lines_over_threshold"):
+                out.append({
+                    "code": f"{issue['code']}:{row['name']}",
+                    "level": issue["level"],
+                    "message": issue["message"],
+                    "remedy": issue["remedy"]})
 
 
 def _warnings_triggers_ledgers(triggers: dict | None, ledgers: dict | None,
                                out: list, warn) -> None:
     """触发源与各账本可读性/坏账/拒绝趋势告警。"""
     if triggers:
-        for row in triggers.get("sources") or []:
-            for issue in row["issues"]:
-                if issue["level"] in ("warn", "error"):
-                    out.append({
-                        "code": f"trigger_{issue['code']}:{row['name']}",
-                        "level": issue["level"],
-                        "message": issue["message"],
-                        "remedy": issue["remedy"]})
-        tledger = triggers.get("ledger") or {}
-        if tledger.get("error"):
-            out.append({"code": "trigger_ledger_unreadable",
-                        "level": "error",
-                        "message": "受理账本读不出来："
-                                   f"{tledger['error']}"
-                                   "（dispatch 落账会明确失败）",
-                        "remedy": f"查 {tledger.get('path')} "
-                                  "权限/形状，或 "
-                                  "AGENT_STACK_TRIGGER_LEDGER "
-                                  "改路径/关闭"})
-        elif (tledger.get("bad_rows") or 0) > 0:
-            warn("trigger_ledger_bad_rows",
-                 f"受理账本有 {tledger['bad_rows']} 行坏账"
-                 "（计数跳过，未静默当没发生）",
-                 f"看 {tledger.get('path')} 坏行处置")
+        _warnings_trigger_sources(triggers, out, warn)
     if ledgers:
-        for row in ledgers.get("ledgers") or []:
-            # decision/audit/denial 账本无其它面代报：读不出/
-            # 坏行在本面直接进 warnings（trigger/push 已由
-            # 各自面报，不重复）。
-            if row["name"] in ("decision", "audit", "denial") \
-                    and row.get("error"):
-                tail = ("（pending 计数未知，阻塞面可能漏读）"
-                        if row["name"] == "decision"
-                        else "（审计历史计数未知）"
-                        if row["name"] == "audit"
-                        else "（历史拒绝计数未知，落账会挂 "
-                             "ledger_error 明说）")
-                out.append({
-                    "code": f"{row['name']}_ledger_unreadable",
-                    "level": "error",
-                    "message": f"{row['label']}读不出来："
-                               f"{row['error']}{tail}",
-                    "remedy": f"查 {row.get('path')} 权限/形状"})
-            elif row["name"] in ("decision", "audit", "denial") \
-                    and (row.get("bad_rows") or 0) > 0:
-                warn(f"{row['name']}_ledger_bad_rows",
-                     f"{row['label']}有 {row['bad_rows']} 行"
-                     "坏账（计数跳过，未静默当没发生）",
-                     f"看 {row.get('path')} 坏行处置")
-            if row["name"] == "denial":
-                trend = row.get("trend") or {}
-                cats = trend.get("categories") or {}
-                for cat in trend.get("triggered_categories") or []:
-                    c = cats.get(cat) or {}
-                    warn(f"denial_category_surge:{cat}",
-                         f"通信拒绝分类 {cat} 激增：近 "
-                         f"{trend.get('window_minutes')} 分钟 "
-                         f"{c.get('recent')} 次（基线每小时均值 "
-                         f"{c.get('baseline_per_hour')}，"
-                         f"{c.get('reason')}；锚点 "
-                         f"{trend.get('anchor_at')}，阈值未实测"
-                         "标定）",
-                         "查发送方是否越权试探或矩阵声明漏边："
-                         "控制台 handoff 面拒绝真账 recent/pairs，"
-                         "确认后调 AGENT_STACK_COMM_FLOWS 或"
-                         "AGENT_STACK_DENIAL_TREND_* 阈值")
-                if trend.get("status") == "config_error":
-                    warn("denial_trend_config_error",
-                         "拒绝趋势阈值配置错误，激增判定未知："
-                         + "；".join(trend.get("errors") or []),
-                         "修正 AGENT_STACK_DENIAL_TREND_* env")
-            for issue in row["issues"]:
-                if issue["code"] in ("ledger_size_over_threshold",
-                                     "ledger_lines_over_threshold"):
-                    out.append({
-                        "code": f"{issue['code']}:{row['name']}",
-                        "level": issue["level"],
-                        "message": issue["message"],
-                        "remedy": issue["remedy"]})
+        _warnings_ledger_rows(ledgers, out, warn)
 
 
 def _warnings(switches: list[dict], configs: list[dict],
@@ -4893,6 +4914,90 @@ def _diff_side(snap) -> tuple[dict, list]:
     return side, [f"{compat['status']}：{compat['note']}"]
 
 
+def _diff_base(side_b: dict, side_a: dict, errors: list) -> dict:
+    notes = ["performance 墙钟耗时键（elapsed/total 等）不进 "
+             "diff：单次实测噪声；slow_faces/阈值变化照报",
+             "自由文本已脱敏（密钥打码、路径只留末段、敏感键"
+             "整值脱敏），容器只报形状"]
+    for tag, side in (("before", side_b), ("after", side_a)):
+        if side["compatibility"] == "legacy_unversioned":
+            notes.append(f"{tag} 是未版本化遗留形状：尽力比核心"
+                         "键，缺席面按新增报")
+    return {"diff_schema_version": DIFF_SCHEMA_VERSION,
+            "before": side_b, "after": side_a,
+            "comparable": not errors, "errors": errors,
+            "notes": notes}
+
+
+def _diff_direction(before, after) -> str:
+    rank_b = _LEVEL_RANK.get(before.get("level"), 0)
+    rank_a = _LEVEL_RANK.get(after.get("level"), 0)
+    if rank_a > rank_b:
+        return "worsened"
+    if rank_a < rank_b:
+        return "improved"
+    return "same"
+
+
+def _diff_has_new_error(warnings: dict) -> bool:
+    return any("error" in w["levels"]
+               for w in warnings["added"]) or any(
+        w["level_changed"] and "error" in w["levels_after"]
+        and "error" not in w["levels_before"]
+        for w in warnings["persisting"])
+
+
+def _diff_face_entries(face: str, before, after,
+                       state: dict) -> list:
+    entries: list = []
+    if face not in before or face not in after:
+        kind = "added" if face in after else "removed"
+        present = after.get(face) if face in after \
+            else before.get(face)
+        _diff_entry(entries, state, face, kind,
+                    None if kind == "added"
+                    else _diff_value(face, present),
+                    _diff_value(face, present)
+                    if kind == "added" else None)
+        return entries
+    _diff_walk(face, face, before[face], after[face],
+               entries, state)
+    return entries
+
+
+def _diff_faces(before, after):
+    faces: dict[str, dict] = {}
+    state = {"omitted": 0}
+    entries_total = 0
+    for face in _DIFF_FACES:
+        omitted_before = state["omitted"]
+        if face not in before and face not in after:
+            faces[face] = {"label": _DIFF_FACE_LABELS[face],
+                           "changed": False, "entries": [],
+                           "omitted": 0, "absent_both": True}
+            continue
+        entries = _diff_face_entries(face, before, after, state)
+        entries_total += len(entries)
+        faces[face] = {"label": _DIFF_FACE_LABELS[face],
+                       "changed": bool(entries)
+                       or state["omitted"] > omitted_before,
+                       "entries": entries,
+                       "omitted": state["omitted"] - omitted_before}
+    faces_changed = [f for f in _DIFF_FACES if faces[f]["changed"]]
+    return faces, entries_total, state["omitted"], faces_changed
+
+
+def _diff_verdict(direction: str, new_error: bool,
+                  faces_changed: list, warnings: dict) -> str:
+    if direction == "worsened" or new_error:
+        return "worsened"
+    if direction == "improved":
+        return "improved"
+    if faces_changed or warnings["added"] or warnings["resolved"]:
+        return "changed"
+    return "unchanged"
+
+
 def diff_snapshots(before, after) -> dict:
     """对比两份 doctor snapshot，返回脱敏变化摘要（只读纯函数）。
 
@@ -4905,74 +5010,21 @@ def diff_snapshots(before, after) -> dict:
     side_a, errors_a = _diff_side(after)
     errors = [f"before {e}" for e in errors_b] \
         + [f"after {e}" for e in errors_a]
-    notes = ["performance 墙钟耗时键（elapsed/total 等）不进 "
-             "diff：单次实测噪声；slow_faces/阈值变化照报",
-             "自由文本已脱敏（密钥打码、路径只留末段、敏感键"
-             "整值脱敏），容器只报形状"]
-    for tag, side in (("before", side_b), ("after", side_a)):
-        if side["compatibility"] == "legacy_unversioned":
-            notes.append(f"{tag} 是未版本化遗留形状：尽力比核心"
-                         "键，缺席面按新增报")
-    base = {"diff_schema_version": DIFF_SCHEMA_VERSION,
-            "before": side_b, "after": side_a,
-            "comparable": not errors, "errors": errors,
-            "notes": notes}
+    base = _diff_base(side_b, side_a, errors)
     if errors:
         return {**base, "level": None, "warnings": None,
                 "faces": {}, "summary": {"verdict": "incomparable",
                                          "faces_changed": [],
                                          "entries_total": 0,
                                          "omitted_total": 0}}
-    rank_b = _LEVEL_RANK.get(before.get("level"), 0)
-    rank_a = _LEVEL_RANK.get(after.get("level"), 0)
-    direction = "worsened" if rank_a > rank_b else \
-        "improved" if rank_a < rank_b else "same"
+    direction = _diff_direction(before, after)
     warnings = _diff_warnings(before.get("warnings") or [],
                                after.get("warnings") or [])
-    new_error = any("error" in w["levels"]
-                    for w in warnings["added"]) or any(
-        w["level_changed"] and "error" in w["levels_after"]
-        and "error" not in w["levels_before"]
-        for w in warnings["persisting"])
-    faces: dict[str, dict] = {}
-    state = {"omitted": 0}
-    entries_total = 0
-    for face in _DIFF_FACES:
-        entries: list = []
-        omitted_before = state["omitted"]
-        if face not in before and face not in after:
-            faces[face] = {"label": _DIFF_FACE_LABELS[face],
-                           "changed": False, "entries": [],
-                           "omitted": 0, "absent_both": True}
-            continue
-        if face not in before or face not in after:
-            kind = "added" if face in after else "removed"
-            present = after.get(face) if face in after \
-                else before.get(face)
-            _diff_entry(entries, state, face, kind,
-                        None if kind == "added"
-                        else _diff_value(face, present),
-                        _diff_value(face, present)
-                        if kind == "added" else None)
-        else:
-            _diff_walk(face, face, before[face], after[face],
-                       entries, state)
-        entries_total += len(entries)
-        faces[face] = {"label": _DIFF_FACE_LABELS[face],
-                       "changed": bool(entries)
-                       or state["omitted"] > omitted_before,
-                       "entries": entries,
-                       "omitted": state["omitted"] - omitted_before}
-    faces_changed = [f for f in _DIFF_FACES if faces[f]["changed"]]
-    if direction == "worsened" or new_error:
-        verdict = "worsened"
-    elif direction == "improved":
-        verdict = "improved"
-    elif faces_changed or warnings["added"] \
-            or warnings["resolved"]:
-        verdict = "changed"
-    else:
-        verdict = "unchanged"
+    new_error = _diff_has_new_error(warnings)
+    faces, entries_total, omitted_total, faces_changed = \
+        _diff_faces(before, after)
+    verdict = _diff_verdict(direction, new_error, faces_changed,
+                            warnings)
     return {**base,
             "level": {"before": before.get("level"),
                       "after": after.get("level"),
@@ -4981,7 +5033,7 @@ def diff_snapshots(before, after) -> dict:
             "summary": {"verdict": verdict,
                         "faces_changed": faces_changed,
                         "entries_total": entries_total,
-                        "omitted_total": state["omitted"],
+                        "omitted_total": omitted_total,
                         "entry_cap": _DIFF_ENTRY_CAP}}
 
 
@@ -5038,27 +5090,37 @@ def render_diff_text(diff: dict) -> str:
     return "\n".join(lines)
 
 
-def _endpoint_desc(endpoint: dict | None) -> str:
-    if not endpoint or not endpoint.get("set"):
-        return "未设置"
-    port = endpoint.get("port")
-    return (f"{endpoint.get('scheme') or '未知scheme'}://"
-            f"{endpoint.get('host_kind') or '未知host'}"
-            + (f":{port}" if port else "")
-            + f"/{endpoint.get('path_shape') or '未知path'}"
-            + ("" if endpoint.get("valid") else "（形状非法）"))
 
 
-def _credential_desc(credential: dict | None) -> str:
-    if not credential:
-        return "未知"
-    if not credential.get("required"):
-        return "免密钥" if credential.get("source") == "keyless" \
-            else "未声明凭据"
-    state = credential.get("set")
-    label = "已设置" if state is True else "缺失" \
-        if state is False else "未知"
-    return f"{label}（来源 {credential.get('source')}）"
+
+
+
+
+def _dep_line_extras(d: dict) -> str:
+    line = ""
+    name = d["name"]
+    if name == "agents_sdk" and d["available"]:
+        line += (f"（版本 {d.get('version') or '未知'}"
+                 "；形状面未 import 不探测，run 时核）")
+    if name == "otel_sdk":
+        line += _dep_otel_desc(d)
+    if name == "tiktoken" and d["available"]:
+        line += (f"（版本 {d.get('version') or '未知'}"
+                 f"、编码 {d.get('encoding') or '未知'}"
+                 "；编码形状未 import 不探测）")
+    ver = d.get("version") if name == "orca_cli" else None
+    if isinstance(ver, dict):
+        line += (f"（版本 {ver.get('detected_version') or '未知'}"
+                 f"、pin {ver.get('pinned_version') or '未 pin'}"
+                 f"、状态 {ver.get('status')}"
+                 f"、命令面核实 {ver.get('verified_command_surface')}）")
+    if name == "hermes_cli":
+        hver = d.get("version") or {}
+        line += (f"（引擎 {d.get('engine') or '未知'}"
+                 f"、命令来源 {d.get('command_source') or '未知'}"
+                 f"、版本 {hver.get('detected_version') or '未知'}"
+                 f"、状态 {hver.get('status') or '未知'}）")
+    return line
 
 
 def _render_dependencies(snap: dict, lines: list[str]) -> None:
@@ -5066,391 +5128,215 @@ def _render_dependencies(snap: dict, lines: list[str]) -> None:
     for d in snap["dependencies"]:
         line = (f"  {d['name']}: "
                 f"{'可用' if d['available'] else '未装/不在 PATH'}")
-        if d["name"] == "agents_sdk" and d["available"]:
-            line += (f"（版本 {d.get('version') or '未知'}"
-                     "；形状面未 import 不探测，run 时核）")
-        if d["name"] == "otel_sdk":
-            dists = d.get("distributions") or {}
-            parts = []
-            for key in ("api", "sdk", "exporter"):
-                dist = dists.get(key) or {}
-                if dist.get("installed") is True:
-                    parts.append(f"{key} {dist.get('version') or '未知'}")
-                elif dist.get("installed") is False:
-                    parts.append(f"{key} 未装")
-                else:
-                    parts.append(f"{key} 未知")
-            line += (f"（{'、'.join(parts)}；状态 "
-                     f"{d.get('shape_status') or '未知'}"
-                     "；形状面未 import 不探测，flush 时核）")
-        if d["name"] == "tiktoken" and d["available"]:
-            line += (f"（版本 {d.get('version') or '未知'}"
-                     f"、编码 {d.get('encoding') or '未知'}"
-                     "；编码形状未 import 不探测）")
-        ver = d.get("version") if d["name"] == "orca_cli" else None
-        if isinstance(ver, dict):
-            line += (f"（版本 {ver.get('detected_version') or '未知'}"
-                     f"、pin {ver.get('pinned_version') or '未 pin'}"
-                     f"、状态 {ver.get('status')}"
-                     f"、命令面核实 {ver.get('verified_command_surface')}）")
-        if d["name"] == "hermes_cli":
-            hver = d.get("version") or {}
-            line += (f"（引擎 {d.get('engine') or '未知'}"
-                     f"、命令来源 {d.get('command_source') or '未知'}"
-                     f"、版本 {hver.get('detected_version') or '未知'}"
-                     f"、状态 {hver.get('status') or '未知'}）")
+        line += _dep_line_extras(d)
         lines.append(line)
 
 
-def _render_a2a(snap: dict, lines: list[str]) -> None:
-    a2a = snap.get("a2a") or {}
-    if a2a:
-        lines.append("A2A/OAuth:")
-        d = a2a["delegates"]
-        if d["error"]:
-            lines.append(f"  delegates: 配置校验失败（{d['error']}）")
-        elif not d["config_exists"]:
-            lines.append("  delegates: 未声明")
-        else:
-            for r in d["delegates"]:
-                lines.append(
-                    f"  delegate {r['name']}: oauth "
-                    f"{'已声明' if r['oauth_declared'] else '未声明'}、"
-                    f"凭据 env {'齐' if r['oauth_ready'] else '缺'}"
-                    "（只报存在性）")
-        card = a2a["own_card"]
-        lines.append(
-            "  本机 card: " + (
-                f"security 声明 {card['security_schemes'] or '无'}、"
-                f"oauth {'声明' if card['declares_oauth'] else '未声明'}"
-                if card["configured"] and card["valid"]
-                else "校验失败" if card["configured"] else "未配置完整"))
-        push = a2a["push_ledger"]
-        lines.append(
-            f"  push 账本: 有效 {push['valid_rows']}、坏行 "
-            f"{push['bad_rows']}、终态 {push['final_rows']}、"
-            f"task {push['distinct_tasks']}"
-            + ("（窗口截断）" if push.get("truncated") else "")
-            + f"，hints {'开' if a2a['push_hints_enabled'] else '关'}")
+
+
+
+
 
 
 def _render_triggers(snap: dict, lines: list[str]) -> None:
     triggers = snap.get("triggers") or {}
-    if triggers:
-        lines.append("触发源:")
-        if triggers["error"]:
-            lines.append(f"  配置校验失败（{triggers['error']}）")
-        elif not triggers["config_exists"]:
-            lines.append("  未声明（无 triggers.json，行为不变）")
-        elif not triggers["sources"]:
-            lines.append("  无 enabled 源")
-        else:
-            for r in triggers["sources"]:
-                secret = ("未配" if r["secret"] is None else
-                          "已设置" if r["secret"]["set"] else "缺失")
-                line = (f"  {r['name']}: {r['kind']}、签名 "
-                        f"{r['signature_scheme_label']}、secret {secret}"
-                        "（只报存在性）、payload "
-                        f"{r['payload_shape']}")
-                if r["slack_events"] is not None:
-                    line += f"、slack_events {r['slack_events']}"
-                    if r.get("slack_slash_enabled"):
-                        line += ("、slack_slash_commands "
-                                 f"{r['slack_slash_commands']}"
-                                 "（ephemeral 应答，"
-                                 "response_url 不回发）")
-                    else:
-                        line += "、slack slash 未开启（默认关）"
-                if r.get("linear_events") is not None:
-                    line += f"、linear_events {r['linear_events']}"
-                    off = [ev for ev in r["linear_default_off_events"]
-                           if ev in r["linear_events_disabled"]]
-                    if off:
-                        line += f"（默认关未开启 {off}）"
-                if r.get("github_events") is not None:
-                    line += f"、github_events {r['github_events']}"
-                    off = [ev for ev in r["github_default_off_events"]
-                           if ev in r["github_events_disabled"]]
-                    if off:
-                        line += f"（默认关未开启 {off}）"
-                lines.append(line)
-        tledger = triggers.get("ledger") or {}
-        if tledger.get("disabled"):
-            lines.append("  受理账本: 已关闭"
-                         "（AGENT_STACK_TRIGGER_LEDGER=off，"
-                         "dispatch 结果不落账）")
-        elif tledger.get("error"):
-            lines.append(f"  受理账本: 读不出来（{tledger['error']}）")
-        elif tledger.get("count") is None:
-            lines.append("  受理账本: 计数未知"
-                         f"（{tledger.get('note') or '路径无从定位'}）")
-        else:
-            by = tledger.get("by_outcome") or {}
-            entry = tledger.get("by_entry_outcome") or {}
-            entry_n = tledger.get("entry_count") or 0
-            lines.append(
-                f"  受理账本: 共 {tledger['count']} 行"
-                f"（dispatch 受理 {by.get('accepted', 0)}、"
-                f"过滤 {by.get('filtered', 0)}、"
-                f"拒绝 {by.get('rejected', 0)}"
-                + (f"；入口层 {entry_n}：未知源 "
-                   f"{entry.get('unknown_trigger', 0)}、配置坏 "
-                   f"{entry.get('config_error', 0)}、challenge "
-                   f"{entry.get('challenge', 0)}" if entry_n else "")
-                + f"）、坏行 {tledger['bad_rows']}"
-                + ("（窗口截断）" if tledger.get("truncated")
-                   else ""))
+    if not triggers:
+        return
+    lines.append("触发源:")
+    if triggers["error"]:
+        lines.append(f"  配置校验失败（{triggers['error']}）")
+    elif not triggers["config_exists"]:
+        lines.append("  未声明（无 triggers.json，行为不变）")
+    elif not triggers["sources"]:
+        lines.append("  无 enabled 源")
+    else:
+        for r in triggers["sources"]:
+            lines.append(_render_trigger_row(r))
+    tledger = triggers.get("ledger") or {}
+    lines.append(_render_trigger_ledger_line(tledger))
+
+
+
+
+
+
+
+
+def _ledger_audit_extra(r: dict) -> str:
+    if r["name"] != "audit" \
+            or r.get("action_counts") is None:
+        return ""
+    out = (f"、action 分布 "
+           f"{_dist_text(r['action_counts'])}"
+           f"；result 分布 "
+           f"{_dist_text(r['result_counts'])}"
+           "（尾部窗口）")
+    for field in ("who", "target"):
+        counts = r.get(f"{field}_counts")
+        if counts is not None:
+            out += (
+                f"；{field} 分布 {_dist_text(counts)}"
+                f"（distinct "
+                f"{r.get(f'{field}_distinct')}"
+                + (f"，清单封顶、其余 "
+                   f"{r.get(f'{field}_other_count')} 行"
+                   if r.get(f"{field}_truncated")
+                   else "")
+                + "）")
+    for field, zh in (("unknown_actions", "action"),
+                      ("unknown_results", "result")):
+        if r.get(field):
+            out += (f"；词表外 {zh} "
+                    f"{r[field]}"
+                    + ("（清单截断）" if r.get(
+                        f"{field}_truncated")
+                       else ""))
+    return out
+
+
+
+
+
+
+def _ledger_state_desc(r: dict) -> str:
+    if r["disabled"]:
+        return "已关闭"
+    if r["error"]:
+        return f"读不出来（{r['error']}）"
+    if r["exists"] is False:
+        return "不存在（从未落账）"
+    state = (f"总行 {r['total_lines']}、"
+             + ("窗口" if r.get("scan_window") else "")
+             + f"有效 {r['valid_rows']}、坏行 "
+               f"{r['bad_rows']}"
+             + ("、窗口截断" if r["truncated"] else ""))
+    state += _ledger_decision_extra(r)
+    state += _ledger_audit_extra(r)
+    return state
+
+
+def _render_ledger_row(r: dict) -> str:
+    if r["path"] is None:
+        return (f"  {r['label']}: 路径无从定位，"
+                "大小/行数未知")
+    size = ("未知" if r["size_bytes"] is None
+            else f"{r['size_bytes']} 字节")
+    state = _ledger_state_desc(r)
+    state += _ledger_denial_trend_extra(r)
+    rot = r["rotation"] or {}
+    arch = _ledger_arch_desc(rot)
+    return f"  {r['label']}: {size}、{state}、{arch}（{r['path']}）"
 
 
 def _render_ledgers(snap: dict, lines: list[str]) -> None:
     ledgers = snap.get("ledgers") or {}
-    if ledgers:
-        th = ledgers["thresholds"]
-        rot_cfg = th.get("rotation") or {}
-        if rot_cfg.get("error"):
-            rot_desc = f"内置轮转配置错误（{rot_cfg['error']}）"
-        elif rot_cfg.get("enabled"):
-            rot_desc = (f"内置轮转开（≥{rot_cfg.get('max_lines')} 行/"
-                        f"≥{rot_cfg.get('max_bytes')} 字节归档、保留 "
-                        f"{rot_cfg.get('keep_segments')} 段）")
-        else:
-            rot_desc = "内置轮转已关闭（env）"
+    if not ledgers:
+        return
+    th = ledgers["thresholds"]
+    rot_cfg = th.get("rotation") or {}
+    rot_desc = _ledger_rotation_desc(rot_cfg)
+    lines.append(
+        f"账本文件（{rot_desc}；警告阈值 大小≥{th['warn_bytes']} "
+        f"字节/行数≥{th['warn_lines']}，扫描窗口 "
+        f"{th['scan_window']} 行）:")
+    for r in ledgers["ledgers"]:
+        lines.append(_render_ledger_row(r))
+
+
+
+
+def _render_gateway_line(gw: dict) -> str:
+    life = gw.get("life_gateway_url") or {}
+    gw_url = gw.get("gateway_url") or {}
+    return (
+        f"  gateway: provider "
+        f"{'已声明' if gw.get('provider_declared') else '未声明'}"
+        f"、endpoint {_endpoint_desc(gw.get('endpoint'))}"
+        f"、凭据 {_credential_desc(gw.get('credential'))}"
+        f"、可用 {gw.get('usable')}"
+        f"、life gateway_url "
+        f"{'已设置' if life.get('set') else '未设置'}"
+        f"（与 provider 一致 {life.get('matches_provider')}）"
+        f"、GATEWAY_URL "
+        f"{'已设置' if gw_url.get('set') else '未设置'}"
+        f"（来源 {gw_url.get('source') or '无'}、一致 "
+        f"{gw_url.get('matches_provider')}）"
+        f"、api-model 驱动 "
+        f"{'已声明' if gw.get('agent_driver_declared') else '未声明'}"
+        f"、一致性 {gw.get('consistent')}")
+
+
+def _render_magpie_line(magpie: dict) -> str:
+    return (
+        f"  magpie: provider "
+        f"{'已声明' if magpie.get('provider_declared') else '未声明'}"
+        f"、direct {magpie.get('direct')}"
+        f"、dynamic {magpie.get('dynamic')}"
+        f"、endpoint {_endpoint_desc(magpie.get('endpoint'))}"
+        f"、凭据 {_credential_desc(magpie.get('credential'))}"
+        f"、agent 驱动 "
+        f"{'已声明' if magpie.get('agent_declared') else '未声明'}"
+        f"、endpoint 一致 {magpie.get('endpoint_match')}"
+        f"、key env 一致 {magpie.get('key_env_match')}"
+        f"、preset 一致 {magpie.get('provider_preset_match')}"
+        f"、一致性 {magpie.get('consistent')}")
+
+
+def _render_provider_line(row: dict) -> str:
+    route = row.get("route") or {}
+    return (
+        f"  provider {row['name']}: {row.get('role')}"
+        f"、endpoint {_endpoint_desc(row.get('endpoint'))}"
+        f"、凭据 {_credential_desc(row.get('credential'))}"
+        f"、路由 {route.get('endpoint_provider')}"
+        f"（{'/'.join(route.get('via') or [])}）"
+        f"、可用 {route.get('usable')}")
+
+
+def _gateway_driver_lines(gateway: dict) -> list[str]:
+    lines = []
+    for row in (gateway.get("agents") or {}).get("drivers") \
+            or []:
+        if row.get("type") not in ("api", "http",
+                                   "openai_agents",
+                                   "agents_sdk"):
+            continue
+        cred = row.get("credential") or {}
         lines.append(
-            f"账本文件（{rot_desc}；警告阈值 大小≥{th['warn_bytes']} "
-            f"字节/行数≥{th['warn_lines']}，扫描窗口 "
-            f"{th['scan_window']} 行）:")
-        for r in ledgers["ledgers"]:
-            if r["path"] is None:
-                lines.append(f"  {r['label']}: 路径无从定位，"
-                             "大小/行数未知")
-                continue
-            size = ("未知" if r["size_bytes"] is None
-                    else f"{r['size_bytes']} 字节")
-            if r["disabled"]:
-                state = "已关闭"
-            elif r["error"]:
-                state = f"读不出来（{r['error']}）"
-            elif r["exists"] is False:
-                state = "不存在（从未落账）"
-            else:
-                state = (f"总行 {r['total_lines']}、"
-                         + ("窗口" if r.get("scan_window") else "")
-                         + f"有效 {r['valid_rows']}、坏行 "
-                           f"{r['bad_rows']}"
-                         + ("、窗口截断" if r["truncated"] else ""))
-                if r["name"] == "decision" \
-                        and r.get("gate_counts") is not None:
-                    gc = r["gate_counts"]
-                    state += (f"、gate {r['gate_count']}（pending "
-                              f"{gc['pending']}、expired "
-                              f"{gc['expired']}、resolved "
-                              f"{gc['resolved']}、cancelled "
-                              f"{gc['cancelled']}"
-                              + (f"、unknown {gc['unknown']}"
-                                 if gc.get("unknown") else "")
-                              + "，全保留段扫描）")
-                if r["name"] == "audit" \
-                        and r.get("action_counts") is not None:
-                    def _dist(counts: dict) -> str:
-                        shown = "、".join(
-                            f"{k} {v}" for k, v in counts.items()
-                            if v)
-                        return shown or "无（窗口内数过为零）"
-                    state += (f"、action 分布 "
-                              f"{_dist(r['action_counts'])}"
-                              f"；result 分布 "
-                              f"{_dist(r['result_counts'])}"
-                              "（尾部窗口）")
-                    for field in ("who", "target"):
-                        counts = r.get(f"{field}_counts")
-                        if counts is not None:
-                            state += (
-                                f"；{field} 分布 {_dist(counts)}"
-                                f"（distinct "
-                                f"{r.get(f'{field}_distinct')}"
-                                + (f"，清单封顶、其余 "
-                                   f"{r.get(f'{field}_other_count')} 行"
-                                   if r.get(f"{field}_truncated")
-                                   else "")
-                                + "）")
-                    for field, zh in (("unknown_actions", "action"),
-                                      ("unknown_results", "result")):
-                        if r.get(field):
-                            state += (f"；词表外 {zh} "
-                                      f"{r[field]}"
-                                      + ("（清单截断）" if r.get(
-                                          f"{field}_truncated")
-                                         else ""))
-            if r["name"] == "denial" and r.get("trend"):
-                tr_ = r["trend"]
-                cats = tr_.get("categories") or {}
-                top = max(cats.items(),
-                          key=lambda kv: kv[1].get("recent") or 0,
-                          default=(None, {}))
-                state += (f"；拒绝趋势 {tr_.get('status')}"
-                          + (f"（激增分类 "
-                             f"{tr_.get('triggered_categories')}）"
-                             if tr_.get("triggered") else
-                             f"（近窗最多 {top[0]} "
-                             f"{top[1].get('recent')} 次，锚点 "
-                             f"{tr_.get('anchor_at')}）"
-                             if top[0] else ""))
-            rot = r["rotation"] or {}
-            arch = ("归档探测未知" if rot.get("archive_count") is None
-                    else f"归档 {rot['archive_count']} 个/"
-                         f"{rot['archive_bytes']} 字节"
-                         f"（内置段 {rot.get('built_in_archive_count')}、"
-                         f"手工 {rot.get('manual_archive_count')}）")
-            lines.append(f"  {r['label']}: {size}、{state}、{arch}"
-                         f"（{r['path']}）")
-
-
-def _render_session_items(snap: dict, lines: list[str]) -> None:
-    session = snap.get("session_items") or {}
-    if session:
-        caps = session.get("default_caps") or {}
-        cap_desc = (f"默认上限 {caps.get('max_items')} 条/"
-                    f"{caps.get('max_bytes')} 字节/"
-                    f"{caps.get('max_sessions')} session"
-                    "（per-driver opts 可覆盖/关闭）")
-        if session.get("path") is None:
-            lines.append("session_items 库: 路径无从定位，"
-                         f"大小/session 数/条数未知，{cap_desc}")
-        elif session.get("error"):
-            size = ("未知" if session.get("db_file_bytes") is None
-                    else f"{session['db_file_bytes']} 字节")
-            lines.append(
-                f"session_items 库: 大小 {size}、读不出来"
-                f"（{session['error']}），session 数/条数未知，"
-                f"{cap_desc}（{session['path']}）")
-        elif session.get("exists") is False:
-            lines.append(
-                "session_items 库: 不存在（从未启用或路径不对），"
-                f"大小 0 字节、session 0、条目 0，{cap_desc}"
-                f"（{session['path']}）")
-        else:
-            if session.get("evicted_sessions_total") is None:
-                counter_desc = ("累计淘汰/裁剪未知"
-                                "（meta 表未迁移或计数形状坏）")
-            else:
-                counter_desc = (
-                    f"累计淘汰 {session['evicted_sessions_total']} "
-                    f"session/{session['evicted_items_total']} 条、"
-                    f"裁剪 {session['trimmed_items_total']} 条/"
-                    f"{session['trimmed_payload_bytes_total']} 字节"
-                    + (f"（自 {session['counters_since']} 起算）"
-                       if session.get("counters_since") else ""))
-            lines.append(
-                f"session_items 库: 大小 "
-                f"{session['db_file_bytes']} 字节"
-                f"（主库 {session['size_bytes']}、WAL "
-                f"{session['wal_bytes']}、SHM "
-                f"{session['shm_bytes']}）、session "
-                f"{session['sessions']}、条目 "
-                f"{session['total_items']}、payload "
-                f"{session['total_payload_bytes']} 字节、"
-                f"单 session 最大 "
-                f"{session['max_items_per_session']} 条/"
-                f"{session['max_payload_bytes_per_session']} "
-                f"字节、坏形状 {session['bad_shape_rows']} 行、"
-                f"{counter_desc}、"
-                f"journal {session['journal_mode']}、空闲页 "
-                f"{session['freelist_bytes']} 字节，{cap_desc}"
-                f"（{session['path']}）")
+            f"  驱动 {row['name']}: {row.get('type')}"
+            f"/{row.get('mode') or '-'}"
+            f"、endpoint {_endpoint_desc(row.get('endpoint'))}"
+            f"、api_key_env {cred.get('env') or '未声明'}"
+            f"（进程 env {'已设置' if cred.get('set') else '缺失' if cred.get('set') is False else '不适用'}）"
+            f"、选中 {row.get('selected')}")
+    return lines
 
 
 def _render_gateway(snap: dict, lines: list[str]) -> None:
     gateway = snap.get("model_gateway") or {}
-    if gateway:
-        registry = gateway.get("registry") or {}
-        lines.append(
-            "模型 gateway/magpie（不联网，endpoint 只报形状、"
-            "密钥只报设置与否）:")
-        lines.append(
-            f"  providers: 来源 {registry.get('source')}、"
-            f"default {registry.get('default') or '无'}、"
-            f"egress {registry.get('egress') or '无'}、"
-            f"共 {registry.get('provider_count')} 家")
-        gw = gateway.get("gateway") or {}
-        life = gw.get("life_gateway_url") or {}
-        gw_url = gw.get("gateway_url") or {}
-        lines.append(
-            f"  gateway: provider "
-            f"{'已声明' if gw.get('provider_declared') else '未声明'}"
-            f"、endpoint {_endpoint_desc(gw.get('endpoint'))}"
-            f"、凭据 {_credential_desc(gw.get('credential'))}"
-            f"、可用 {gw.get('usable')}"
-            f"、life gateway_url "
-            f"{'已设置' if life.get('set') else '未设置'}"
-            f"（与 provider 一致 {life.get('matches_provider')}）"
-            f"、GATEWAY_URL "
-            f"{'已设置' if gw_url.get('set') else '未设置'}"
-            f"（来源 {gw_url.get('source') or '无'}、一致 "
-            f"{gw_url.get('matches_provider')}）"
-            f"、api-model 驱动 "
-            f"{'已声明' if gw.get('agent_driver_declared') else '未声明'}"
-            f"、一致性 {gw.get('consistent')}")
-        magpie = gateway.get("magpie") or {}
-        lines.append(
-            f"  magpie: provider "
-            f"{'已声明' if magpie.get('provider_declared') else '未声明'}"
-            f"、direct {magpie.get('direct')}"
-            f"、dynamic {magpie.get('dynamic')}"
-            f"、endpoint {_endpoint_desc(magpie.get('endpoint'))}"
-            f"、凭据 {_credential_desc(magpie.get('credential'))}"
-            f"、agent 驱动 "
-            f"{'已声明' if magpie.get('agent_declared') else '未声明'}"
-            f"、endpoint 一致 {magpie.get('endpoint_match')}"
-            f"、key env 一致 {magpie.get('key_env_match')}"
-            f"、preset 一致 {magpie.get('provider_preset_match')}"
-            f"、一致性 {magpie.get('consistent')}")
-        for row in gateway.get("providers") or []:
-            route = row.get("route") or {}
-            lines.append(
-                f"  provider {row['name']}: {row.get('role')}"
-                f"、endpoint {_endpoint_desc(row.get('endpoint'))}"
-                f"、凭据 {_credential_desc(row.get('credential'))}"
-                f"、路由 {route.get('endpoint_provider')}"
-                f"（{'/'.join(route.get('via') or [])}）"
-                f"、可用 {route.get('usable')}")
-        for row in (gateway.get("agents") or {}).get("drivers") \
-                or []:
-            if row.get("type") not in ("api", "http",
-                                       "openai_agents",
-                                       "agents_sdk"):
-                continue
-            cred = row.get("credential") or {}
-            lines.append(
-                f"  驱动 {row['name']}: {row.get('type')}"
-                f"/{row.get('mode') or '-'}"
-                f"、endpoint {_endpoint_desc(row.get('endpoint'))}"
-                f"、api_key_env {cred.get('env') or '未声明'}"
-                f"（进程 env {'已设置' if cred.get('set') else '缺失' if cred.get('set') is False else '不适用'}）"
-                f"、选中 {row.get('selected')}")
-        info_count = sum(1 for i in gateway.get("issues") or []
-                         if i.get("level") == "info")
-        if info_count:
-            lines.append(f"  gateway 面 info 提示 {info_count} 条"
-                         "（只记行内，不进 warnings）")
+    if not gateway:
+        return
+    registry = gateway.get("registry") or {}
+    lines.append(
+        "模型 gateway/magpie（不联网，endpoint 只报形状、"
+        "密钥只报设置与否）:")
+    lines.append(
+        f"  providers: 来源 {registry.get('source')}、"
+        f"default {registry.get('default') or '无'}、"
+        f"egress {registry.get('egress') or '无'}、"
+        f"共 {registry.get('provider_count')} 家")
+    lines.append(_render_gateway_line(gateway.get("gateway") or {}))
+    lines.append(_render_magpie_line(gateway.get("magpie") or {}))
+    for row in gateway.get("providers") or []:
+        lines.append(_render_provider_line(row))
+    lines.extend(_gateway_driver_lines(gateway))
+    info_count = sum(1 for i in gateway.get("issues") or []
+                     if i.get("level") == "info")
+    if info_count:
+        lines.append(f"  gateway 面 info 提示 {info_count} 条"
+                     "（只记行内，不进 warnings）")
 
 
-def _render_performance(snap: dict, lines: list[str]) -> None:
-    perf = snap.get("performance") or {}
-    if perf:
-        lines.append(
-            f"耗时剖面（单次墙钟，慢面阈值 "
-            f"{perf['warn_threshold_ms']:g} ms"
-            f"（{perf['threshold_source']}），总计 "
-            f"{perf['total_ms']:g} ms、最慢 "
-            f"{perf['slowest_face']} {perf['slowest_ms']:g} ms）:")
-        for row in perf["faces"]:
-            lines.append(
-                f"  {row['name']}（{row['label']}）: "
-                f"{row['elapsed_ms']:g} ms"
-                + ("（慢，超阈值）" if row["slow"] else ""))
-        if perf.get("threshold_error"):
-            lines.append(f"  阈值配置错误：{perf['threshold_error']}，"
-                         "已回默认")
 
 
 def render_text(snap: dict) -> str:
@@ -5668,22 +5554,6 @@ def diff_latest(snap, history_dir: Path | str,
     return {"diff": diff, "history": history}
 
 
-def _render_history_lines(history: dict) -> list[str]:
-    lines = []
-    if history.get("first"):
-        lines.append("历史存档：无上一份，本次存档作基线"
-                     + (f"（{history['name']}）"
-                        if history.get("name") else ""))
-    elif history.get("previous"):
-        lines.append(f"历史存档：上一份 {history['previous']}")
-    if history.get("archived") and not history.get("first"):
-        lines.append(f"历史存档：已存档 {history['name']}"
-                     f"（保留 {history['kept']}/{history['keep']} 份"
-                     + (f"，轮转删 {len(history['pruned'])} 份"
-                        if history.get("pruned") else "") + "）")
-    for err in history.get("errors") or []:
-        lines.append(f"历史存档错误：{err}")
-    return lines
 
 
 def _load_snapshot_file(path: str) -> tuple[object, str | None]:
@@ -5990,6 +5860,116 @@ def _trend_skipped(path: Path, code: str, reason: str,
             "schema_version": schema_version}
 
 
+def _trend_alert_threshold_errors(worsened_steps, error_code_streak):
+    errors = []
+    for name, value in (("worsened_steps", worsened_steps),
+                        ("error_code_streak", error_code_streak)):
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 1:
+            errors.append(f"{name} 须为 ≥1 的整数（{value!r}）")
+    return errors
+
+
+def _trend_worsened_rule(pts: list[dict], worsened_steps: int) -> dict:
+    steps = []
+    broken_by_skipped = False
+    for prev, cur in zip(reversed(pts[:-1]), reversed(pts[1:])):
+        if _LEVEL_RANK[cur["level"]] <= _LEVEL_RANK[prev["level"]]:
+            break
+        if cur["index"] - prev["index"] != 1:
+            # 升档步跨了跳过的坏存档：中间状态未知，不算连续。
+            broken_by_skipped = True
+            break
+        steps.append({"from_level": prev["level"],
+                      "to_level": cur["level"],
+                      "at": cur.get("name"),
+                      "timestamp": cur.get("timestamp")})
+    steps.reverse()
+    return {
+        "rule": "consecutive_worsened",
+        "triggered": len(steps) >= worsened_steps,
+        "observed_steps": len(steps),
+        "threshold": worsened_steps,
+        "steps": steps,
+        "broken_by_skipped": broken_by_skipped,
+        "note": "level 只有 ok/warn/error 三档，连续 worsened "
+                "最多 2 步；error 饱和持续不算 worsened"
+                + ("；阈值 >2 永不触发" if worsened_steps > 2
+                   else "")}
+
+
+def _trend_error_code_row(code: str, pts: list[dict],
+                          latest_codes: dict, error_code_streak: int,
+                          omitted_older: int) -> dict:
+    streak = 0
+    for pos in range(len(pts) - 1, -1, -1):
+        row = pts[pos].get("warnings", {}).get(
+            "codes", {}).get(code)
+        if row is None or "error" not in row.get(
+                "levels", []):
+            break
+        if pos < len(pts) - 1 and \
+                pts[pos + 1]["index"] \
+                - pts[pos]["index"] != 1:
+            break
+        streak += 1
+    first_error_pos = next(
+        pos for pos, p in enumerate(pts)
+        if "error" in p.get("warnings", {}).get(
+            "codes", {}).get(code, {}).get("levels", []))
+    is_new = first_error_pos > 0
+    return {
+        "code": code,
+        "streak": streak,
+        "threshold": error_code_streak,
+        "is_new_error": is_new,
+        "new_unknown_due_truncation":
+            not is_new and omitted_older > 0,
+        "streak_is_lower_bound":
+            streak == len(pts) and omitted_older > 0,
+        "previously_seen_as_warn": any(
+            "warn" in p.get("warnings", {}).get(
+                "codes", {}).get(code, {}).get(
+                "levels", [])
+            for p in pts[:first_error_pos]),
+        "first_error_seen": {
+            "name": pts[first_error_pos].get("name"),
+            "timestamp": pts[first_error_pos].get(
+                "timestamp")},
+        "latest_count": latest_codes[code].get("count"),
+        "triggered": is_new
+        and streak >= error_code_streak}
+
+
+def _trend_error_code_rows(pts: list[dict], error_code_streak: int,
+                           omitted_older: int) -> list[dict]:
+    code_rows = []
+    if not pts:
+        return code_rows
+    latest_codes = pts[-1].get("warnings", {}).get(
+        "codes", {})
+    for code in sorted(latest_codes):
+        if "error" not in latest_codes[code].get("levels", []):
+            continue
+        code_rows.append(_trend_error_code_row(
+            code, pts, latest_codes, error_code_streak, omitted_older))
+    return code_rows
+
+
+def _trend_error_rule(code_rows: list[dict],
+                      error_code_streak: int) -> dict:
+    return {
+        "rule": "new_error_code_persistent",
+        "triggered": any(r["triggered"] for r in code_rows),
+        "threshold": error_code_streak,
+        "codes": code_rows[:_TREND_CODE_CAP],
+        "codes_total": len(code_rows),
+        "codes_omitted": max(0, len(code_rows)
+                             - _TREND_CODE_CAP),
+        "note": "窗口首份已是 error 的 code 不算新；持续份数"
+                "只数相邻存档，中间跳过坏档或 code 缺席即断"}
+
+
 def trend_alerts(points: list[dict], *,
                  worsened_steps: int =
                  TREND_ALERT_DEFAULT_WORSENED_STEPS,
@@ -6012,12 +5992,8 @@ def trend_alerts(points: list[dict], *,
     阈值非法进 errors 且不触发——调用方（CLI 闸门）须把
     errors 当不可判处理，不静默放行。
     """
-    errors = []
-    for name, value in (("worsened_steps", worsened_steps),
-                        ("error_code_streak", error_code_streak)):
-        if isinstance(value, bool) or not isinstance(value, int) \
-                or value < 1:
-            errors.append(f"{name} 须为 ≥1 的整数（{value!r}）")
+    errors = _trend_alert_threshold_errors(
+        worsened_steps, error_code_streak)
     base = {"triggered": False,
             "thresholds": {"worsened_steps": worsened_steps,
                            "error_code_streak": error_code_streak},
@@ -6033,33 +6009,10 @@ def trend_alerts(points: list[dict], *,
         return base
 
     # 规则一：连续 worsened 步数（最新往回，相邻 index）。
-    steps = []
-    broken_by_skipped = False
-    for prev, cur in zip(reversed(pts[:-1]), reversed(pts[1:])):
-        if _LEVEL_RANK[cur["level"]] <= _LEVEL_RANK[prev["level"]]:
-            break
-        if cur["index"] - prev["index"] != 1:
-            # 升档步跨了跳过的坏存档：中间状态未知，不算连续。
-            broken_by_skipped = True
-            break
-        steps.append({"from_level": prev["level"],
-                      "to_level": cur["level"],
-                      "at": cur.get("name"),
-                      "timestamp": cur.get("timestamp")})
-    steps.reverse()
-    worsened_rule = {
-        "rule": "consecutive_worsened",
-        "triggered": len(steps) >= worsened_steps,
-        "observed_steps": len(steps),
-        "threshold": worsened_steps,
-        "steps": steps,
-        "broken_by_skipped": broken_by_skipped,
-        "note": "level 只有 ok/warn/error 三档，连续 worsened "
-                "最多 2 步；error 饱和持续不算 worsened"
-                + ("；阈值 >2 永不触发" if worsened_steps > 2
-                   else "")}
+    worsened_rule = _trend_worsened_rule(pts, worsened_steps)
     base["rules"].append(worsened_rule)
     if worsened_rule["triggered"]:
+        steps = worsened_rule["steps"]
         base["reasons"].append(
             f"连续 worsened {len(steps)} 步 ≥ 阈值 "
             f"{worsened_steps}（"
@@ -6068,64 +6021,11 @@ def trend_alerts(points: list[dict], *,
             + "）")
 
     # 规则二：新 error code 持续份数（只看最新仍 error 在场）。
-    code_rows = []
-    if pts:
-        latest_codes = pts[-1].get("warnings", {}).get(
-            "codes", {})
-        for code in sorted(latest_codes):
-            if "error" not in latest_codes[code].get(
-                    "levels", []):
-                continue
-            streak = 0
-            for pos in range(len(pts) - 1, -1, -1):
-                row = pts[pos].get("warnings", {}).get(
-                    "codes", {}).get(code)
-                if row is None or "error" not in row.get(
-                        "levels", []):
-                    break
-                if pos < len(pts) - 1 and \
-                        pts[pos + 1]["index"] \
-                        - pts[pos]["index"] != 1:
-                    break
-                streak += 1
-            first_error_pos = next(
-                pos for pos, p in enumerate(pts)
-                if "error" in p.get("warnings", {}).get(
-                    "codes", {}).get(code, {}).get("levels", []))
-            is_new = first_error_pos > 0
-            code_rows.append({
-                "code": code,
-                "streak": streak,
-                "threshold": error_code_streak,
-                "is_new_error": is_new,
-                "new_unknown_due_truncation":
-                    not is_new and omitted_older > 0,
-                "streak_is_lower_bound":
-                    streak == len(pts) and omitted_older > 0,
-                "previously_seen_as_warn": any(
-                    "warn" in p.get("warnings", {}).get(
-                        "codes", {}).get(code, {}).get(
-                        "levels", [])
-                    for p in pts[:first_error_pos]),
-                "first_error_seen": {
-                    "name": pts[first_error_pos].get("name"),
-                    "timestamp": pts[first_error_pos].get(
-                        "timestamp")},
-                "latest_count": latest_codes[code].get("count"),
-                "triggered": is_new
-                and streak >= error_code_streak})
+    code_rows = _trend_error_code_rows(
+        pts, error_code_streak, omitted_older)
     code_rows.sort(key=lambda r: (not r["triggered"],
                                   -r["streak"], r["code"]))
-    error_rule = {
-        "rule": "new_error_code_persistent",
-        "triggered": any(r["triggered"] for r in code_rows),
-        "threshold": error_code_streak,
-        "codes": code_rows[:_TREND_CODE_CAP],
-        "codes_total": len(code_rows),
-        "codes_omitted": max(0, len(code_rows)
-                             - _TREND_CODE_CAP),
-        "note": "窗口首份已是 error 的 code 不算新；持续份数"
-                "只数相邻存档，中间跳过坏档或 code 缺席即断"}
+    error_rule = _trend_error_rule(code_rows, error_code_streak)
     base["rules"].append(error_rule)
     for row in code_rows:
         if row["triggered"]:
@@ -6257,90 +6157,29 @@ def history_trend(history_dir: Path | str,
     return base
 
 
+
+
+
+
+
+
+
+
+
+
 def render_trend_text(trend: dict) -> str:
     """history_trend 结果的文本形态（坏存档跳过明说）。"""
-    lines = [f"swarm doctor trend: {trend['included']} 份可用 / "
-             f"{trend['archives_total']} 份存档"
-             + (f"（跳过 {len(trend['skipped'])} 份坏存档）"
-                if trend["skipped"] else "")
-             + (f"（更早 {trend['omitted_older']} 份未纳入）"
-                if trend["omitted_older"] else "")]
+    lines = [_render_trend_header(trend)]
     for err in trend["errors"]:
         lines.append(f"  错误：{err}")
     if not trend["points"]:
         lines.append("  无可用存档，趋势不可判（先用 "
                      "--archive-dir/--diff-latest 存档）")
     else:
-        rng = trend["range"]
-        lines.append(f"  范围 {rng['first']['timestamp']} → "
-                     f"{rng['latest']['timestamp']}")
-        level = trend["level"]
-        counts = level["counts"]
-        lines.append(
-            f"  level ok×{counts['ok']} warn×{counts['warn']} "
-            f"error×{counts['error']}；首 {level['first']} → "
-            f"最新 {level['latest']}（{level['direction']}），"
-            f"最新连续 {level['latest']} ×"
-            f"{level['latest_streak']}")
-        for t in level["transitions"]:
-            lines.append(
-                f"  level 变化 {t['from_level']} → "
-                f"{t['to_level']} @ {t['timestamp']}"
-                + (f"（中间跳过 {t['skipped_between']} 份坏存档）"
-                   if t["skipped_between"] else ""))
-        warnings = trend["warnings"]
-        latest_w = trend["points"][-1]["warnings"]
-        lines.append(
-            f"  warnings 最新 {latest_w['total']} 条"
-            f"（warn {latest_w['warn']} / error "
-            f"{latest_w['error']}）；持续 "
-            f"{', '.join(warnings['persistent_all']) or '无'}；"
-            f"最新新增 "
-            f"{', '.join(warnings['new_in_latest']) or '无'}；"
-            f"已消失 {', '.join(warnings['resolved']) or '无'}")
-        if warnings["codes_omitted"]:
-            lines.append(
-                f"  warnings code 共 {warnings['codes_total']} 个，"
-                f"明细省略 {warnings['codes_omitted']} 个")
-        slow = [r for r in trend["slow_faces"]["faces"]
-                if r["slow_count"]]
-        if slow:
-            for r in slow:
-                lines.append(
-                    f"  慢面 {r['label']}（{r['face']}）慢 "
-                    f"{r['slow_count']}/{r['samples']} 次，中位 "
-                    f"{r['median_elapsed_ms']} ms，最大 "
-                    f"{r['max_elapsed_ms']} ms，最新 "
-                    f"{r['latest_elapsed_ms']} ms"
-                    + ("（慢）" if r["latest_slow"] else ""))
-        elif trend["slow_faces"]["performance_samples"]:
-            lines.append("  慢面 无（纳入样本均未超阈值）")
-        else:
-            lines.append("  慢面 未知（样本无 performance 面）")
-    alerts = trend.get("alerts")
-    if not isinstance(alerts, dict):
-        lines.append("  趋势告警 未知（旧形状 trend 无 alerts 面）")
-    elif alerts.get("errors"):
-        lines.append("  趋势告警 不可判："
-                     + "；".join(alerts["errors"]))
-    elif alerts.get("triggered"):
-        for reason in alerts["reasons"]:
-            lines.append(f"  趋势告警 触发：{reason}")
-    else:
-        rules = {r["rule"]: r for r in alerts.get("rules", [])}
-        worsened = rules.get("consecutive_worsened", {})
-        error_rule = rules.get("new_error_code_persistent", {})
-        longest_new = max(
-            (r["streak"] for r in error_rule.get("codes", [])
-             if r["is_new_error"]), default=0)
-        lines.append(
-            f"  趋势告警 未触发（连续 worsened "
-            f"{worsened.get('observed_steps', 0)}/"
-            f"{worsened.get('threshold')} 步"
-            + ("，升档步跨坏存档断开"
-               if worsened.get("broken_by_skipped") else "")
-            + f"；新 error code 持续最长 {longest_new}/"
-            f"{error_rule.get('threshold')} 份）")
+        lines.extend(_render_trend_level_lines(trend))
+        lines.extend(_render_trend_warnings_lines(trend))
+        lines.extend(_render_trend_slow_lines(trend))
+    lines.extend(_render_trend_alert_lines(trend.get("alerts")))
     for skipped in trend["skipped"]:
         lines.append(f"  跳过坏存档 {skipped['name']}："
                      f"{skipped['reason']}")
@@ -6372,11 +6211,6 @@ def _export_join(values) -> str | None:
     return ";".join(items)
 
 
-def _export_number(value):
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
-        return None
-    return value
 
 
 def _export_row(kind: str, **fields) -> dict:
@@ -6385,6 +6219,83 @@ def _export_row(kind: str, **fields) -> dict:
     row["kind"] = kind
     row.update(fields)
     return row
+
+
+def _trend_export_alert_fields(alerts):
+    if alerts is None or alerts.get("errors"):
+        # 无 alerts 面（旧形状）或告警不可判：触发写未知，
+        # 不写 False 冒充未触发。
+        return None, None
+    return (alerts.get("triggered") is True,
+            _export_join(alerts.get("reasons") or []))
+
+
+def _trend_export_summary_row(trend: dict, skipped: list,
+                              level: dict, alerts) -> dict:
+    triggered, reasons = _trend_export_alert_fields(alerts)
+    errors = trend.get("errors")
+    return _export_row(
+        "summary",
+        archives_total=_export_number(trend.get("archives_total")),
+        included=_export_number(trend.get("included")),
+        skipped_count=len(skipped),
+        omitted_older=_export_number(trend.get("omitted_older")),
+        legacy_count=_export_number(trend.get("legacy_count")),
+        direction=_export_text(level.get("direction")),
+        latest_level=_export_text(level.get("latest")),
+        alerts_triggered=triggered,
+        alert_reasons=reasons,
+        errors=_export_join(errors)
+        if isinstance(errors, list) else None)
+
+
+def _trend_export_point_row(p: dict) -> dict:
+    warnings = p.get("warnings") \
+        if isinstance(p.get("warnings"), dict) else {}
+    codes = warnings.get("codes") \
+        if isinstance(warnings.get("codes"), dict) else None
+    perf = p.get("performance") \
+        if isinstance(p.get("performance"), dict) else None
+    return _export_row(
+        "point",
+        index=_export_number(p.get("index")),
+        name=_export_text(p.get("name")),
+        timestamp=_export_text(p.get("timestamp")),
+        schema_version=_export_number(p.get("schema_version")),
+        compatibility=_export_text(p.get("compatibility")),
+        level=_export_text(p.get("level")),
+        warnings_total=_export_number(warnings.get("total")),
+        warnings_warn=_export_number(warnings.get("warn")),
+        warnings_error=_export_number(warnings.get("error")),
+        warnings_malformed=_export_number(
+            warnings.get("malformed")),
+        warning_codes=_export_join(sorted(codes))
+        if codes is not None else None,
+        error_codes=_export_join(sorted(
+            code for code, row in codes.items()
+            if isinstance(row, dict)
+            and "error" in (row.get("levels") or [])))
+        if codes is not None else None,
+        slow_faces=_export_join(perf.get("slow_faces"))
+        if perf is not None
+        and isinstance(perf.get("slow_faces"), list) else None,
+        slowest_face=_export_text(perf.get("slowest_face"))
+        if perf is not None else None,
+        total_ms=_export_number(perf.get("total_ms"))
+        if perf is not None else None,
+        warn_threshold_ms=_export_number(
+            perf.get("warn_threshold_ms"))
+        if perf is not None else None)
+
+
+def _trend_export_skipped_row(x: dict) -> dict:
+    return _export_row(
+        "skipped",
+        name=_export_text(x.get("name")),
+        timestamp=_export_text(x.get("timestamp")),
+        schema_version=_export_number(x.get("schema_version")),
+        skipped_code=_export_text(x.get("code")),
+        skipped_reason=_export_text(x.get("reason")))
 
 
 def trend_export_rows(trend: dict) -> list[dict]:
@@ -6408,93 +6319,14 @@ def trend_export_rows(trend: dict) -> list[dict]:
         if isinstance(trend.get("level"), dict) else {}
     alerts = trend.get("alerts") \
         if isinstance(trend.get("alerts"), dict) else None
-    if alerts is None or alerts.get("errors"):
-        # 无 alerts 面（旧形状）或告警不可判：触发写未知，
-        # 不写 False 冒充未触发。
-        triggered = None
-        reasons = None
-    else:
-        triggered = alerts.get("triggered") is True
-        reasons = _export_join(alerts.get("reasons") or [])
-    errors = trend.get("errors")
-    rows = [_export_row(
-        "summary",
-        archives_total=_export_number(trend.get("archives_total")),
-        included=_export_number(trend.get("included")),
-        skipped_count=len(skipped),
-        omitted_older=_export_number(trend.get("omitted_older")),
-        legacy_count=_export_number(trend.get("legacy_count")),
-        direction=_export_text(level.get("direction")),
-        latest_level=_export_text(level.get("latest")),
-        alerts_triggered=triggered,
-        alert_reasons=reasons,
-        errors=_export_join(errors)
-        if isinstance(errors, list) else None)]
-    merged = []
-    for p in points:
-        warnings = p.get("warnings") \
-            if isinstance(p.get("warnings"), dict) else {}
-        codes = warnings.get("codes") \
-            if isinstance(warnings.get("codes"), dict) else None
-        perf = p.get("performance") \
-            if isinstance(p.get("performance"), dict) else None
-        merged.append(_export_row(
-            "point",
-            index=_export_number(p.get("index")),
-            name=_export_text(p.get("name")),
-            timestamp=_export_text(p.get("timestamp")),
-            schema_version=_export_number(p.get("schema_version")),
-            compatibility=_export_text(p.get("compatibility")),
-            level=_export_text(p.get("level")),
-            warnings_total=_export_number(warnings.get("total")),
-            warnings_warn=_export_number(warnings.get("warn")),
-            warnings_error=_export_number(warnings.get("error")),
-            warnings_malformed=_export_number(
-                warnings.get("malformed")),
-            warning_codes=_export_join(sorted(codes))
-            if codes is not None else None,
-            error_codes=_export_join(sorted(
-                code for code, row in codes.items()
-                if isinstance(row, dict)
-                and "error" in (row.get("levels") or [])))
-            if codes is not None else None,
-            slow_faces=_export_join(perf.get("slow_faces"))
-            if perf is not None
-            and isinstance(perf.get("slow_faces"), list) else None,
-            slowest_face=_export_text(perf.get("slowest_face"))
-            if perf is not None else None,
-            total_ms=_export_number(perf.get("total_ms"))
-            if perf is not None else None,
-            warn_threshold_ms=_export_number(
-                perf.get("warn_threshold_ms"))
-            if perf is not None else None))
-    for x in skipped:
-        merged.append(_export_row(
-            "skipped",
-            name=_export_text(x.get("name")),
-            timestamp=_export_text(x.get("timestamp")),
-            schema_version=_export_number(x.get("schema_version")),
-            skipped_code=_export_text(x.get("code")),
-            skipped_reason=_export_text(x.get("reason"))))
+    rows = [_trend_export_summary_row(trend, skipped, level, alerts)]
+    merged = [_trend_export_point_row(p) for p in points]
+    merged.extend(_trend_export_skipped_row(x) for x in skipped)
     merged.sort(key=lambda r: (r["name"] or "",
                                0 if r["kind"] == "point" else 1))
     return rows + merged
 
 
-def _export_csv_cell(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    text = str(value)
-    # 公式注入防护：表格软件会把 =/+/-/@/|/% 或制表/回车
-    # 起头的单元格当公式/命令执行，加单引号前缀按文本读。
-    if text[:1] in ("\t", "\r") or text.lstrip()[:1] in (
-            "=", "+", "-", "@", "|", "%"):
-        return "'" + text
-    return text
 
 
 def render_trend_export(trend: dict, fmt: str = "csv") -> str:
@@ -6645,6 +6477,87 @@ def list_trend_exports(export_dir: Path | str,
         key=lambda p: p.name)
 
 
+def _rotate_validate_inputs(result: dict, trend: dict, fmt: str,
+                            export_dir, keep) -> int | None:
+    keep_ok, err = _keep_value(
+        keep, "keep", "至少保留最新一份导出")
+    if err is not None:
+        result["errors"].append(err)
+        return None
+    try:
+        render_trend_export(trend, fmt)
+    except ValueError as exc:
+        result["errors"].append(str(exc))
+        return None
+    if not str(export_dir).strip():
+        result["errors"].append("导出目录不能为空")
+        return None
+    return keep_ok
+
+
+def _rotate_prepare_dir(result: dict, root: Path) -> bool:
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if not root.is_dir():
+            raise NotADirectoryError(f"{root.name} 不是目录")
+    except OSError as exc:
+        result["errors"].append(
+            f"导出目录不可用（{root.name or root}）："
+            f"{exc.strerror or exc}")
+        return False
+    return True
+
+
+def _rotate_write_candidate(trend: dict, fmt: str, root: Path,
+                            stamp: str):
+    outcome = None
+    for seq in range(10000):
+        candidate = f"trend-export-{stamp}-{seq:04d}.{fmt}"
+        if os.path.lexists(root / candidate):
+            continue
+        outcome = write_trend_export_file(
+            trend, fmt, root / candidate)
+        if outcome["written"]:
+            break
+        if any("已存在，不覆盖" in e
+               for e in outcome["errors"]):
+            continue  # noqa: swallow（并发同名刚落，换序号重试）
+        break
+    return outcome
+
+
+def _rotate_write_failure(result: dict, outcome) -> None:
+    if outcome is not None and outcome["errors"] and not any(
+            "已存在，不覆盖" in e
+            for e in outcome["errors"]):
+        result["errors"].extend(outcome["errors"])
+    else:
+        result["errors"].append(
+            "同时间戳导出序号耗尽，未落盘")
+
+
+def _rotate_prune(result: dict, root: Path, fmt: str,
+                  keep_ok: int) -> None:
+    try:
+        entries = list_trend_exports(root, fmt)
+    except OSError as exc:
+        result["errors"].append(
+            f"已落导出 {result['name']}，但列导出目录失败"
+            f"未轮转：{exc.strerror or exc}")
+        return
+    excess = entries[:-keep_ok] if len(entries) > keep_ok else []
+    for old in excess:
+        try:
+            old.unlink()
+            result["pruned"].append(old.name)
+        except FileNotFoundError:  # noqa: swallow（并发轮转已删，保留目的已达）
+            pass
+        except OSError as exc:
+            result["errors"].append(
+                f"轮转删 {old.name} 失败：{exc.strerror or exc}")
+    result["kept"] = len(entries) - len(result["pruned"])
+
+
 def rotate_trend_export(trend: dict, fmt: str,
                         export_dir: Path | str,
                         keep: int = EXPORT_KEEP_DEFAULT,
@@ -6666,75 +6579,24 @@ def rotate_trend_export(trend: dict, fmt: str,
     result = {"written": False, "name": None, "format": fmt,
               "bytes": None, "rows": None, "pruned": [],
               "kept": None, "keep": keep, "errors": []}
-    keep_ok, err = _keep_value(
-        keep, "keep", "至少保留最新一份导出")
-    if err is not None:
-        result["errors"].append(err)
-        return result
-    try:
-        render_trend_export(trend, fmt)
-    except ValueError as exc:
-        result["errors"].append(str(exc))
-        return result
-    if not str(export_dir).strip():
-        result["errors"].append("导出目录不能为空")
+    keep_ok = _rotate_validate_inputs(
+        result, trend, fmt, export_dir, keep)
+    if keep_ok is None:
         return result
     root = Path(export_dir)
     stamp = (now or datetime.now(timezone.utc)).astimezone(
         timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-        if not root.is_dir():
-            raise NotADirectoryError(f"{root.name} 不是目录")
-    except OSError as exc:
-        result["errors"].append(
-            f"导出目录不可用（{root.name or root}）："
-            f"{exc.strerror or exc}")
+    if not _rotate_prepare_dir(result, root):
         return result
-    outcome = None
-    for seq in range(10000):
-        candidate = f"trend-export-{stamp}-{seq:04d}.{fmt}"
-        if os.path.lexists(root / candidate):
-            continue
-        outcome = write_trend_export_file(
-            trend, fmt, root / candidate)
-        if outcome["written"]:
-            break
-        if any("已存在，不覆盖" in e
-               for e in outcome["errors"]):
-            continue  # noqa: swallow（并发同名刚落，换序号重试）
-        break
+    outcome = _rotate_write_candidate(trend, fmt, root, stamp)
     if outcome is None or not outcome["written"]:
-        if outcome is not None and outcome["errors"] and not any(
-                "已存在，不覆盖" in e
-                for e in outcome["errors"]):
-            result["errors"].extend(outcome["errors"])
-        else:
-            result["errors"].append(
-                "同时间戳导出序号耗尽，未落盘")
+        _rotate_write_failure(result, outcome)
         return result
     result.update({"written": True, "name": outcome["name"],
                    "bytes": outcome["bytes"],
                    "rows": outcome["rows"]})
     result["errors"].extend(outcome["errors"])
-    try:
-        entries = list_trend_exports(root, fmt)
-    except OSError as exc:
-        result["errors"].append(
-            f"已落导出 {result['name']}，但列导出目录失败"
-            f"未轮转：{exc.strerror or exc}")
-        return result
-    excess = entries[:-keep_ok] if len(entries) > keep_ok else []
-    for old in excess:
-        try:
-            old.unlink()
-            result["pruned"].append(old.name)
-        except FileNotFoundError:  # noqa: swallow（并发轮转已删，保留目的已达）
-            pass
-        except OSError as exc:
-            result["errors"].append(
-                f"轮转删 {old.name} 失败：{exc.strerror or exc}")
-    result["kept"] = len(entries) - len(result["pruned"])
+    _rotate_prune(result, root, fmt, keep_ok)
     return result
 
 
@@ -7093,6 +6955,68 @@ CLI_USAGE = ("用法: swarm-doctor.py [--json] "
 _MAIN_USAGE = CLI_USAGE
 
 
+def _main_parse_value_arg(arg: str, args: list[str], i: int,
+                          seen_value_flags: set, opts: dict):
+    """解析带值参数，返回 (error, next_index, keep_explicit)。"""
+    if arg in seen_value_flags:
+        return (f"{arg} 重复给出（带值参数只给"
+                f"一次，不静默取最后一个）", i, False)
+    seen_value_flags.add(arg)
+    if i + 1 >= len(args):
+        return f"{arg} 缺参数值", i, False
+    value = args[i + 1]
+    value_err = _flag_value_error(arg, value)
+    if value_err is not None:
+        return value_err, i, False
+    if arg == "--archive-dir":
+        if not value.strip():
+            return "--archive-dir 不能是空路径", i + 1, False
+        opts["archive_dir"] = value
+        return None, i + 1, False
+    keep, err = _history_keep(value, "--history-keep")
+    if err is not None:
+        return err, i + 1, False
+    opts["keep"] = keep
+    return None, i + 1, True
+
+
+def _main_validate_opts(opts: dict, keep_explicit: bool):
+    if opts["no_archive"] and opts["archive_dir"]:
+        return "--archive-dir 与 --no-archive 冲突"
+    if opts["no_archive"] and opts["diff_latest"]:
+        return "--diff-latest 需要存档目录，不能配 --no-archive"
+    if not opts["archive_dir"] and not opts["no_archive"]:
+        env_dir = os.environ.get(HISTORY_DIR_ENV, "").strip()
+        if env_dir:
+            opts["archive_dir"] = env_dir
+    if keep_explicit and not opts["archive_dir"]:
+        # 第六十四批：显式 keep 却无存档目的地此前静默忽略
+        # 跑完自检，写错命令假装生效；env keep 无存档时仍
+        # 不咨询（部署级 env 不因本次不存档报错）。
+        return ("--history-keep 须配存档目录"
+                "（--archive-dir 或 env "
+                f"{HISTORY_DIR_ENV}）；无存档时保留份数"
+                "无意义，不静默忽略")
+    if opts["diff_latest"] and not opts["archive_dir"]:
+        return ("--diff-latest 需要存档目录：给 --archive-dir "
+                f"或设 env {HISTORY_DIR_ENV}")
+    return None
+
+
+def _main_resolve_keep(opts: dict):
+    if opts["keep"] is not None:
+        return None
+    env_keep = os.environ.get(HISTORY_KEEP_ENV, "").strip()
+    if env_keep and opts["archive_dir"]:
+        keep, err = _history_keep(env_keep, HISTORY_KEEP_ENV)
+        if err is not None:
+            return err
+        opts["keep"] = keep
+    else:
+        opts["keep"] = HISTORY_KEEP_DEFAULT
+    return None
+
+
 def _parse_main_args(args: list[str]):
     """解析自检模式参数，返回 (opts, error)。
 
@@ -7115,68 +7039,30 @@ def _parse_main_args(args: list[str]):
         elif arg == "--diff-latest":
             opts["diff_latest"] = True
         elif arg in ("--archive-dir", "--history-keep"):
-            if arg in seen_value_flags:
-                return None, (f"{arg} 重复给出（带值参数只给"
-                              f"一次，不静默取最后一个）")
-            seen_value_flags.add(arg)
-            if i + 1 >= len(args):
-                return None, f"{arg} 缺参数值"
-            value = args[i + 1]
-            value_err = _flag_value_error(arg, value)
-            if value_err is not None:
-                return None, value_err
-            i += 1
-            if arg == "--archive-dir":
-                if not value.strip():
-                    return None, "--archive-dir 不能是空路径"
-                opts["archive_dir"] = value
-            else:
-                keep, err = _history_keep(value, "--history-keep")
-                if err is not None:
-                    return None, err
-                opts["keep"] = keep
-                keep_explicit = True
+            parse_err, i, flag_keep = _main_parse_value_arg(
+                arg, args, i, seen_value_flags, opts)
+            if parse_err is not None:
+                return None, parse_err
+            keep_explicit = keep_explicit or flag_keep
         else:
             return None, f"未知参数 {arg}"
         i += 1
-    if opts["no_archive"] and opts["archive_dir"]:
-        return None, "--archive-dir 与 --no-archive 冲突"
-    if opts["no_archive"] and opts["diff_latest"]:
-        return None, "--diff-latest 需要存档目录，不能配 --no-archive"
-    if not opts["archive_dir"] and not opts["no_archive"]:
-        env_dir = os.environ.get(HISTORY_DIR_ENV, "").strip()
-        if env_dir:
-            opts["archive_dir"] = env_dir
-    if keep_explicit and not opts["archive_dir"]:
-        # 第六十四批：显式 keep 却无存档目的地此前静默忽略
-        # 跑完自检，写错命令假装生效；env keep 无存档时仍
-        # 不咨询（部署级 env 不因本次不存档报错）。
-        return None, ("--history-keep 须配存档目录"
-                      "（--archive-dir 或 env "
-                      f"{HISTORY_DIR_ENV}）；无存档时保留份数"
-                      "无意义，不静默忽略")
-    if opts["diff_latest"] and not opts["archive_dir"]:
-        return None, ("--diff-latest 需要存档目录：给 --archive-dir "
-                      f"或设 env {HISTORY_DIR_ENV}")
-    if opts["keep"] is None:
-        env_keep = os.environ.get(HISTORY_KEEP_ENV, "").strip()
-        if env_keep and opts["archive_dir"]:
-            keep, err = _history_keep(env_keep, HISTORY_KEEP_ENV)
-            if err is not None:
-                return None, err
-            opts["keep"] = keep
-        else:
-            opts["keep"] = HISTORY_KEEP_DEFAULT
+    err = _main_validate_opts(opts, keep_explicit)
+    if err is not None:
+        return None, err
+    err = _main_resolve_keep(opts)
+    if err is not None:
+        return None, err
     return opts, None
 
 
-def main(argv: list[str] | None = None) -> int:
-    # 中文报告/闸注走 stdout/stderr：Windows 管道默认 cp1252
-    # 会 UnicodeEncodeError，入口钉 UTF-8（同 run-local 口径）。
+def _configure_stdio_utf8() -> None:
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
             _stream.reconfigure(encoding="utf-8", errors="replace")
-    args = list(sys.argv[1:] if argv is None else argv)
+
+
+def _main_early(args: list[str]) -> int | None:
     if args in (["--help"], ["-h"]):
         # 与薄脚本同口径（第六十四批）：独立 --help/-h 退出
         # 0；详细说明在薄脚本 docstring，模块入口给 usage
@@ -7198,43 +7084,38 @@ def main(argv: list[str] | None = None) -> int:
         return _diff_main(args)
     if "--trend" in args:
         return _trend_main(args)
-    opts, parse_err = _parse_main_args(args)
-    if parse_err is not None:
-        print(f"swarm doctor: {parse_err}\n{_MAIN_USAGE}",
-              file=sys.stderr)
-        return 2
-    snap = snapshot()
-    errors = validate_snapshot(snap)
-    if opts["diff_latest"]:
-        outcome = diff_latest(snap, opts["archive_dir"],
-                              opts["keep"])
-        diff, history = outcome["diff"], outcome["history"]
-        if opts["json"]:
-            payload = dict(diff) if diff is not None else {
-                "diff_schema_version": DIFF_SCHEMA_VERSION,
-                "comparable": False, "summary": None}
-            payload["history"] = history
-            print(json.dumps(payload, ensure_ascii=False, indent=2,
-                             default=str))
-        else:
-            if diff is not None:
-                print(render_diff_text(diff))
-            for line in _render_history_lines(history):
-                print(line)
-        if errors:
-            print("swarm doctor: snapshot 契约校验失败："
-                  + "；".join(errors), file=sys.stderr)
-            return 1
-        if history["errors"]:
-            return 1
-        if diff is not None and diff["summary"]["verdict"] in (
-                "worsened", "incomparable"):
-            return 1
-        return 1 if snap["level"] == "error" else 0
-    history = None
-    if opts["archive_dir"] and not errors:
-        history = archive_snapshot(snap, opts["archive_dir"],
-                                   opts["keep"])
+    return None
+
+
+def _main_diff_latest(snap: dict, opts: dict, errors: list) -> int:
+    outcome = diff_latest(snap, opts["archive_dir"],
+                          opts["keep"])
+    diff, history = outcome["diff"], outcome["history"]
+    if opts["json"]:
+        payload = dict(diff) if diff is not None else {
+            "diff_schema_version": DIFF_SCHEMA_VERSION,
+            "comparable": False, "summary": None}
+        payload["history"] = history
+        print(json.dumps(payload, ensure_ascii=False, indent=2,
+                         default=str))
+    else:
+        if diff is not None:
+            print(render_diff_text(diff))
+        for line in _render_history_lines(history):
+            print(line)
+    if errors:
+        print("swarm doctor: snapshot 契约校验失败："
+              + "；".join(errors), file=sys.stderr)
+        return 1
+    if history["errors"]:
+        return 1
+    if diff is not None and diff["summary"]["verdict"] in (
+            "worsened", "incomparable"):
+        return 1
+    return 1 if snap["level"] == "error" else 0
+
+
+def _main_emit_snapshot(snap: dict, opts: dict, history) -> None:
     if opts["json"]:
         # 发射前自校验（第五十三批）：坏契约不静默当正常报告
         # 发出去——JSON 仍打 stdout 供诊断，stderr 明说校验
@@ -7252,6 +7133,30 @@ def main(argv: list[str] | None = None) -> int:
             for line in _render_history_lines(
                     {**history, "first": False, "previous": None}):
                 print(line)
+
+
+def main(argv: list[str] | None = None) -> int:
+    # 中文报告/闸注走 stdout/stderr：Windows 管道默认 cp1252
+    # 会 UnicodeEncodeError，入口钉 UTF-8（同 run-local 口径）。
+    _configure_stdio_utf8()
+    args = list(sys.argv[1:] if argv is None else argv)
+    early = _main_early(args)
+    if early is not None:
+        return early
+    opts, parse_err = _parse_main_args(args)
+    if parse_err is not None:
+        print(f"swarm doctor: {parse_err}\n{_MAIN_USAGE}",
+              file=sys.stderr)
+        return 2
+    snap = snapshot()
+    errors = validate_snapshot(snap)
+    if opts["diff_latest"]:
+        return _main_diff_latest(snap, opts, errors)
+    history = None
+    if opts["archive_dir"] and not errors:
+        history = archive_snapshot(snap, opts["archive_dir"],
+                                   opts["keep"])
+    _main_emit_snapshot(snap, opts, history)
     if errors:
         print("swarm doctor: snapshot 契约校验失败："
               + "；".join(errors), file=sys.stderr)

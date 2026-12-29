@@ -198,6 +198,38 @@ def execution_binding(*, trust: str = "", force_probe: bool = False) -> dict:
     return res
 
 
+def _dispatch_title(role: str, prompt: str, title: str) -> str:
+    return (title or f"{role or 'unit'}: "
+            f"{(prompt or '').strip().splitlines()[0][:80] if prompt else ''}"
+            ).strip()
+
+
+def _run_create_id(orca, driver, cwd_s: str, timeout: float, title_s: str):
+    rc, payload, err = driver._call(
+        ["orchestration", "run-create", "--objective", title_s, "--json"],
+        cwd_s, timeout)
+    if rc != 0:
+        return None, f"Orca run-create 失败：{err}"
+    run_id = orca._find_id(payload, "runId", "run_id", "id")
+    if not run_id:
+        return None, "Orca run-create 未返回 run id（命令面可能已变动）"
+    return run_id, None
+
+
+def _create_task_id(orca, driver, cwd_s: str, timeout: float, prompt: str,
+                    title_s: str, run_id: str):
+    rc, payload, err = driver._call(
+        ["orchestration", "task-create", "--spec", prompt or "",
+         "--task-title", title_s, "--run", run_id, "--json"],
+        cwd_s, timeout)
+    if rc != 0:
+        return None, f"Orca task-create 失败：{err}"
+    task_id = orca._find_id(payload, "taskId", "task_id", "id")
+    if not task_id:
+        return None, "Orca task-create 未返回 task id（命令面可能已变动）"
+    return task_id, None
+
+
 def prepare_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
                      attempt_no: int = 1, wave: int = 0, prompt: str,
                      cwd, role: str = "", trust: str = "",
@@ -235,37 +267,22 @@ def prepare_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
                 "error": f"Orca 不可用，未派发任何工作：{why}"}
     run_id = str((existing or {}).get("run_id") or "")
     task_id = str((existing or {}).get("task_id") or "")
-    title_s = (title or f"{role or 'unit'}: "
-               f"{(prompt or '').strip().splitlines()[0][:80] if prompt else ''}"
-               ).strip()
+    title_s = _dispatch_title(role, prompt, title)
     if not run_id:
-        rc, payload, err = driver._call(
-            ["orchestration", "run-create", "--objective", title_s, "--json"],
-            cwd_s, timeout)
-        if rc != 0:
+        run_id, run_err = _run_create_id(
+            ORCA, driver, cwd_s, timeout, title_s)
+        if run_err:
             return {"ok": False, "key": key, "binding": binding,
-                    "error": f"Orca run-create 失败：{err}"}
-        run_id = ORCA._find_id(payload, "runId", "run_id", "id")
-        if not run_id:
-            return {"ok": False, "key": key, "binding": binding,
-                    "error": "Orca run-create 未返回 run id（命令面可能已变动）"}
+                    "error": run_err}
         register_dispatch(root, topic_id=topic_id, unit_id=unit_id,
                           attempt_no=attempt_no, wave=wave, run_id=run_id,
                           status="run_created")
     if not task_id:
-        rc, payload, err = driver._call(
-            ["orchestration", "task-create", "--spec", prompt or "",
-             "--task-title", title_s, "--run", run_id, "--json"],
-            cwd_s, timeout)
-        if rc != 0:
+        task_id, task_err = _create_task_id(
+            ORCA, driver, cwd_s, timeout, prompt, title_s, run_id)
+        if task_err:
             return {"ok": False, "key": key, "binding": binding,
-                    "run_id": run_id,
-                    "error": f"Orca task-create 失败：{err}"}
-        task_id = ORCA._find_id(payload, "taskId", "task_id", "id")
-        if not task_id:
-            return {"ok": False, "key": key, "binding": binding,
-                    "run_id": run_id,
-                    "error": "Orca task-create 未返回 task id（命令面可能已变动）"}
+                    "run_id": run_id, "error": task_err}
         reg = register_dispatch(root, topic_id=topic_id, unit_id=unit_id,
                                 attempt_no=attempt_no, wave=wave,
                                 run_id=run_id, task_id=task_id,

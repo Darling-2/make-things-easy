@@ -231,6 +231,93 @@ def current_fence(topic_dir: Path | str, unit_id: str) -> int:
     return _read_fences(Path(topic_dir)).get(str(unit_id), -1)
 
 
+def _build_attempt_clean(row: dict) -> dict:
+    """按白名单+未知标量有界保留构造落账行，并补时间戳/ID/spec 哈希。"""
+    clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
+    # 未知标量字段有界保留：新校准维度先落账、后接消费者，
+    # 不能因为白名单没更新就静默丢数据。spec 只存哈希（见下），
+    # schema/spec_sha256 是账本自己的键，不许调用方冒充。
+    extra = 0
+    for key, value in row.items():
+        if extra >= 16:
+            break
+        if key in _FIELDS or key in ("spec", "schema", "spec_sha256"):
+            continue
+        if not isinstance(key, str) or not _EXTRA_KEY.match(key):
+            continue
+        if isinstance(value, (dict, list, tuple, set)):
+            continue
+        clean[key] = _bounded(value)
+        extra += 1
+    # 时间戳是校准做"调阈前/后"窗口对比的前提；旧行没有 ts
+    # 按基线处理，不伪造。
+    clean.setdefault("ts", int(time.time()))
+    clean["schema"] = SCHEMA
+    attempt_id = str(row.get("attempt_id") or uuid.uuid4())
+    clean["attempt_id"] = attempt_id[:200]
+    clean["idempotency_key"] = str(
+        row.get("idempotency_key") or attempt_id)[:200]
+    clean["ts_utc"] = str(row.get("ts_utc") or _now_utc())[:64]
+    if row.get("started_ts_utc"):
+        clean["started_ts_utc"] = str(row["started_ts_utc"])[:64]
+    spec = row.get("spec")
+    if spec is not None:
+        material = json.dumps(spec, ensure_ascii=False, sort_keys=True,
+                              default=str)
+        clean["spec_sha256"] = hashlib.sha256(material.encode()).hexdigest()
+    return clean
+
+
+def _attempt_fence_decision(topic: Path, path: Path, epoch,
+                           unit_id: str, clean: dict):
+    """epoch fence 检查：旧 epoch 拒绝；更新的 epoch 推进注册表。
+
+    返回拒绝三元组 `(False, payload)`；无需拒绝时返回 None（含已推进
+    fence 的副作用）。
+    """
+    if epoch is None or not unit_id:
+        return None
+    fences = _read_fences(topic)
+    # 注册表之外再看账内已见最高 epoch：注册表丢了
+    # （删文件/旧部署）时账本身仍能 fence 旧写入。
+    seen = max(fences.get(unit_id, -1),
+               _seen_epoch(path, unit_id))
+    if epoch < seen:
+        return False, {
+            "fenced": True, "unit_id": unit_id,
+            "epoch": epoch, "current_epoch": seen,
+            "attempt_id": clean["attempt_id"]}
+    if epoch > fences.get(unit_id, -1):
+        fences[unit_id] = epoch
+        _write_fences(topic, fences)
+    return None
+
+
+def _write_attempt_line(path: Path, clean: dict) -> None:
+    """追加一行 JSON 并 flush+fsync，保证落盘。"""
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(clean, ensure_ascii=False,
+                            sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _cache_attempt(path: Path, clean: dict, unit_id: str) -> None:
+    """写后增量更新进程内 key/epoch 缓存（签名取写后 stat）。"""
+    sig = _ledger_sig(path)
+    with _CACHE_LOCK:
+        keys = _KEYS_CACHE.get(str(path), (sig, {}))[1]
+        keys.setdefault(clean["idempotency_key"], clean)
+        keys.setdefault(clean["attempt_id"], clean)
+        _KEYS_CACHE[str(path)] = (sig, keys)
+        epochs = _EPOCH_CACHE.get(str(path), (sig, {}))[1]
+        row_epoch = _epoch_of(clean)
+        if unit_id and row_epoch is not None:
+            epochs[unit_id] = max(
+                epochs.get(unit_id, -1), row_epoch)
+        _EPOCH_CACHE[str(path)] = (sig, epochs)
+
+
 def append_attempt_record(topic_dir: Path | str,
                           row: dict) -> tuple[bool, dict]:
     """append 一条 attempt，返回 (是否落账, 账面行)。
@@ -242,38 +329,7 @@ def append_attempt_record(topic_dir: Path | str,
     try:
         topic = Path(topic_dir)
         topic.mkdir(parents=True, exist_ok=True)
-        clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
-        # 未知标量字段有界保留：新校准维度先落账、后接消费者，
-        # 不能因为白名单没更新就静默丢数据。spec 只存哈希（见下），
-        # schema/spec_sha256 是账本自己的键，不许调用方冒充。
-        extra = 0
-        for key, value in row.items():
-            if extra >= 16:
-                break
-            if key in _FIELDS or key in ("spec", "schema", "spec_sha256"):
-                continue
-            if not isinstance(key, str) or not _EXTRA_KEY.match(key):
-                continue
-            if isinstance(value, (dict, list, tuple, set)):
-                continue
-            clean[key] = _bounded(value)
-            extra += 1
-        # 时间戳是校准做"调阈前/后"窗口对比的前提；旧行没有 ts
-        # 按基线处理，不伪造。
-        clean.setdefault("ts", int(time.time()))
-        clean["schema"] = SCHEMA
-        attempt_id = str(row.get("attempt_id") or uuid.uuid4())
-        clean["attempt_id"] = attempt_id[:200]
-        clean["idempotency_key"] = str(
-            row.get("idempotency_key") or attempt_id)[:200]
-        clean["ts_utc"] = str(row.get("ts_utc") or _now_utc())[:64]
-        if row.get("started_ts_utc"):
-            clean["started_ts_utc"] = str(row["started_ts_utc"])[:64]
-        spec = row.get("spec")
-        if spec is not None:
-            material = json.dumps(spec, ensure_ascii=False, sort_keys=True,
-                                  default=str)
-            clean["spec_sha256"] = hashlib.sha256(material.encode()).hexdigest()
+        clean = _build_attempt_clean(row)
         path = topic / "attempts.jsonl"
         from agent_stack.ports import filelock as FILELOCK
         lock = path.with_suffix(path.suffix + ".lock")
@@ -291,39 +347,14 @@ def append_attempt_record(topic_dir: Path | str,
                     return True, hit
                 epoch = _epoch_of(row)
                 unit_id = str(row.get("unit_id") or "")
-                if epoch is not None and unit_id:
-                    fences = _read_fences(topic)
-                    # 注册表之外再看账内已见最高 epoch：注册表丢了
-                    # （删文件/旧部署）时账本身仍能 fence 旧写入。
-                    seen = max(fences.get(unit_id, -1),
-                               _seen_epoch(path, unit_id))
-                    if epoch < seen:
-                        return False, {
-                            "fenced": True, "unit_id": unit_id,
-                            "epoch": epoch, "current_epoch": seen,
-                            "attempt_id": clean["attempt_id"]}
-                    if epoch > fences.get(unit_id, -1):
-                        fences[unit_id] = epoch
-                        _write_fences(topic, fences)
-                with open(path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(clean, ensure_ascii=False,
-                                        sort_keys=True) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                rejection = _attempt_fence_decision(
+                    topic, path, epoch, unit_id, clean)
+                if rejection is not None:
+                    return rejection
+                _write_attempt_line(path, clean)
                 # 增量更新进程内缓存：下次 append 不重读全账。
                 # 签名取写后 stat，外部进程再改文件签名必变自动失效。
-                sig = _ledger_sig(path)
-                with _CACHE_LOCK:
-                    keys = _KEYS_CACHE.get(str(path), (sig, {}))[1]
-                    keys.setdefault(clean["idempotency_key"], clean)
-                    keys.setdefault(clean["attempt_id"], clean)
-                    _KEYS_CACHE[str(path)] = (sig, keys)
-                    epochs = _EPOCH_CACHE.get(str(path), (sig, {}))[1]
-                    row_epoch = _epoch_of(clean)
-                    if unit_id and row_epoch is not None:
-                        epochs[unit_id] = max(
-                            epochs.get(unit_id, -1), row_epoch)
-                    _EPOCH_CACHE[str(path)] = (sig, epochs)
+                _cache_attempt(path, clean, unit_id)
             finally:
                 FILELOCK.unlock(lock_fh)
         return True, clean

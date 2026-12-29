@@ -536,29 +536,24 @@ def _literals(node: ast.AST) -> list[str]:
             if isinstance(n, ast.Constant) and isinstance(n.value, str)]
 
 
-def _target_files(lit: str, importer: Path, root: Path) -> list[Path]:
-    """一条字面量能指到仓库里的哪些文件。认三种长相：仓库内路径、裸文件名、
-    点号名（`a.b.c`，或以 `.` 结尾表示整棵子树）。
-    同名文件有多个时**全部收入**：多算一个文件的新旧不会骗人，
-    少算一个就是把"跑的是旧代码"报成"是新的"。"""
-    lit = lit.strip()
-    if not lit:
-        return []
-    if lit.endswith(".py") and ("/" in lit or "\\" in lit):
-        p = root / lit.replace("\\", "/")
-        return [p] if p.is_file() else []
-    if lit.endswith(".py"):
-        stem = lit[:-3]
-        out: list[Path] = []
-        for d in _SOURCE_DIRS:
-            base = root / d
-            if base.is_dir():
-                out.extend(p for p in base.rglob(f"{stem}.py")
-                           if "__pycache__" not in p.parts and p.is_file())
-        return out
-    parts = [x for x in lit.strip(".").split(".") if x]
-    if not parts or not all(x.isidentifier() for x in parts):
-        return []
+def _target_relative_py(lit: str, root: Path) -> list[Path]:
+    p = root / lit.replace("\\", "/")
+    return [p] if p.is_file() else []
+
+
+def _target_bare_py(lit: str, root: Path) -> list[Path]:
+    stem = lit[:-3]
+    out: list[Path] = []
+    for d in _SOURCE_DIRS:
+        base = root / d
+        if base.is_dir():
+            out.extend(p for p in base.rglob(f"{stem}.py")
+                       if "__pycache__" not in p.parts and p.is_file())
+    return out
+
+
+def _target_dotted(parts: list[str], lit: str, importer: Path,
+                   root: Path) -> list[Path]:
     rel = Path(*parts)
     out = []
     for base in [root / d for d in _NAME_ROOTS] + [importer.parent]:
@@ -573,6 +568,24 @@ def _target_files(lit: str, importer: Path, root: Path) -> list[Path]:
                 out.extend(p for p in tree.rglob("*.py")
                            if "__pycache__" not in p.parts)
     return out
+
+
+def _target_files(lit: str, importer: Path, root: Path) -> list[Path]:
+    """一条字面量能指到仓库里的哪些文件。认三种长相：仓库内路径、裸文件名、
+    点号名（`a.b.c`，或以 `.` 结尾表示整棵子树）。
+    同名文件有多个时**全部收入**：多算一个文件的新旧不会骗人，
+    少算一个就是把"跑的是旧代码"报成"是新的"。"""
+    lit = lit.strip()
+    if not lit:
+        return []
+    if lit.endswith(".py") and ("/" in lit or "\\" in lit):
+        return _target_relative_py(lit, root)
+    if lit.endswith(".py"):
+        return _target_bare_py(lit, root)
+    parts = [x for x in lit.strip(".").split(".") if x]
+    if not parts or not all(x.isidentifier() for x in parts):
+        return []
+    return _target_dotted(parts, lit, importer, root)
 
 
 def _imported_names(node: ast.AST, importer: Path) -> list[str]:
@@ -623,6 +636,39 @@ def _resolve(name: str, importer: Path, root: Path) -> list[Path]:
         # `from .base import Contract` 里的 `base` 也可能是个包目录
         return [p for p in cand if p.is_file()]
     return _target_files(name, importer, root)
+
+
+def _scan_source(p: Path):
+    """解析单个源文件并收集导入/装载名。
+
+    解析不动（OSError/SyntaxError/ValueError）返回 None，调用方据此放大范围；
+    否则返回 (names, dynamic)，dynamic=True 表示抓到动态装载，需要把全部
+    带点号的字面量也作为候选。
+    """
+    try:
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):  # noqa: BLE001  # 放大，不放行
+        # `SyntaxError` **不是** `ValueError` 的子类（很多人以为它是），只写
+        # ValueError 的解析器会把语法错的文件当异常抛出整个判定——实测在
+        # [11] 那条"解析不动的文件按最大范围算"上炸过一次。
+        return None
+    names = _imported_names(tree, p)
+    dyn = False
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        fn = _call_name(n)
+        if fn in _NAME_LOADERS:
+            a = n.args[0] if n.args else None
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                names.append(a.value)      # 字面量能解析就不算动态
+            else:
+                dyn = True
+        elif fn in _PATH_LOADERS:
+            names.extend(_literals(n))
+    if dyn:
+        names.extend(s for s in _literals(tree) if "." in s)
+    return names, dyn
 
 
 def unit_sources(unit: str, script: Path,
@@ -710,31 +756,13 @@ def unit_sources(unit: str, script: Path,
         if p in got:
             continue
         got.add(p)
-        try:
-            tree = ast.parse(p.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, ValueError):  # noqa: BLE001  # 放大，不放行
-            # `SyntaxError` **不是** `ValueError` 的子类（很多人以为它是），只写
-            # ValueError 的解析器会把语法错的文件当异常抛出整个判定——实测在
-            # [11] 那条"解析不动的文件按最大范围算"上炸过一次。
+        scanned = _scan_source(p)
+        if scanned is None:
             escalate = True
             continue
-        dyn = False
-        names = _imported_names(tree, p)
-        for n in ast.walk(tree):
-            if not isinstance(n, ast.Call):
-                continue
-            fn = _call_name(n)
-            if fn in _NAME_LOADERS:
-                a = n.args[0] if n.args else None
-                if isinstance(a, ast.Constant) and isinstance(a.value, str):
-                    names.append(a.value)      # 字面量能解析就不算动态
-                else:
-                    dyn = True
-            elif fn in _PATH_LOADERS:
-                names.extend(_literals(n))
+        names, dyn = scanned
         if dyn:
             escalate = True
-            names.extend(s for s in _literals(tree) if "." in s)
         for name in names:
             # 解析不到的点号名多半是标准库/第三方（`json`、`argparse`），
             # 它们不在这个仓库里，也就不会影响"要不要重启"。

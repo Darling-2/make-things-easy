@@ -248,6 +248,40 @@ def validate_message(recipient: str, message_type: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _pick_group_members(address: Address, member_list: list[str], *,
+                        idle: Iterable[str],
+                        agent_of: Mapping[str, str] | None,
+                        worktree_of: Mapping[str, str] | None) -> list[str]:
+    """按群地址 kind 展开候选成员（未去重）；非群类型由调用方先行处理。"""
+    if address.kind == "all":
+        return list(member_list)
+    if address.kind == "idle":
+        idle_set = {str(m) for m in idle}
+        return [m for m in member_list if m in idle_set]
+    if address.kind == "agent":
+        mapping = agent_of or {}
+        return [m for m in member_list
+                if str(mapping.get(m, "")) == address.value]
+    if address.kind == "worktree":
+        mapping = worktree_of or {}
+        return [m for m in member_list
+                if str(mapping.get(m, "")) == address.value]
+    if address.kind == "subject":
+        # @a2a 全类 / @a2a:<card> 单实例 / @tool-approval 含各 role；
+        # 成员标注形状非法的跳过（不猜它属于哪类）。
+        gkind, _, gname = address.value.partition(":")
+        picked: list[str] = []
+        for m in member_list:
+            try:
+                subj = parse_subject(m)
+            except ValueError:  # noqa: swallow（成员标注非法不猜类别，跳过）
+                continue
+            if subj.kind == gkind and (not gname or subj.name == gname):
+                picked.append(m)
+        return picked
+    return []
+
+
 def resolve_group(address: Address, members: Iterable[str], *,
                   idle: Iterable[str] = (),
                   agent_of: Mapping[str, str] | None = None,
@@ -263,33 +297,9 @@ def resolve_group(address: Address, members: Iterable[str], *,
     member_list = [str(m) for m in members]
     if address.kind == "direct":
         return [address.value]
-    if address.kind == "all":
-        picked = member_list
-    elif address.kind == "idle":
-        idle_set = {str(m) for m in idle}
-        picked = [m for m in member_list if m in idle_set]
-    elif address.kind == "agent":
-        mapping = agent_of or {}
-        picked = [m for m in member_list
-                  if str(mapping.get(m, "")) == address.value]
-    elif address.kind == "worktree":
-        mapping = worktree_of or {}
-        picked = [m for m in member_list
-                  if str(mapping.get(m, "")) == address.value]
-    elif address.kind == "subject":
-        # @a2a 全类 / @a2a:<card> 单实例 / @tool-approval 含各 role；
-        # 成员标注形状非法的跳过（不猜它属于哪类）。
-        gkind, _, gname = address.value.partition(":")
-        picked = []
-        for m in member_list:
-            try:
-                subj = parse_subject(m)
-            except ValueError:  # noqa: swallow（成员标注非法不猜类别，跳过）
-                continue
-            if subj.kind == gkind and (not gname or subj.name == gname):
-                picked.append(m)
-    else:
-        picked = []
+    picked = _pick_group_members(
+        address, member_list, idle=idle, agent_of=agent_of,
+        worktree_of=worktree_of)
     out: list[str] = []
     for m in picked:
         if m and m != exclude and m not in out:

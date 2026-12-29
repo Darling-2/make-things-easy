@@ -403,6 +403,33 @@ def api_meter_observation(meta: dict | None,
     return ctx_tok, 0, None
 
 
+def _context_tokens_from_file(f) -> list[int] | None:
+    """读单个 CodeBuddy JSONL 的 contextTokens 序列；文件不可读返回 None。"""
+    vals: list[int] = []
+    try:
+        with open(f, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"context-usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:  # noqa: swallow（半截/坏 JSON 行跳过，其余行仍可用）
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "context-usage":
+                    v = obj.get("contextTokens")
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                        vals.append(int(v))
+    except OSError:  # noqa: swallow（单文件读取失败换下一个候选文件）
+        return None
+    return vals
+
+
+def _compression_drops(vals: list[int]) -> int:
+    return sum(
+        1 for a, b in zip(vals, vals[1:])
+        if a >= 30000 and b <= a // 2 and a - b >= 20000)
+
+
 def codebuddy_context_meter(session_id: str) -> tuple[int, int, bool]:
     """读 CodeBuddy 自己的会话 JSONL 里的 `context-usage` 遥测。
 
@@ -423,26 +450,11 @@ def codebuddy_context_meter(session_id: str) -> tuple[int, int, bool]:
     except OSError:  # noqa: swallow（目录读不了当无 CodeBuddy 遥测，由调用方按未知处理）
         return 0, 0, False
     for f in files:
-        vals: list[int] = []
-        try:
-            with open(f, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if '"context-usage"' not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:  # noqa: swallow（半截/坏 JSON 行跳过，其余行仍可用）
-                        continue
-                    if isinstance(obj, dict) and obj.get("type") == "context-usage":
-                        v = obj.get("contextTokens")
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                            vals.append(int(v))
-        except OSError:  # noqa: swallow（单文件读取失败换下一个候选文件）
+        vals = _context_tokens_from_file(f)
+        if vals is None:
             continue
         if vals:
-            drops = sum(
-                1 for a, b in zip(vals, vals[1:])
-                if a >= 30000 and b <= a // 2 and a - b >= 20000)
+            drops = _compression_drops(vals)
             return vals[-1], drops, True
     return 0, 0, False
 

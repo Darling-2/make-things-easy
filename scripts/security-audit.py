@@ -74,32 +74,35 @@ def _critical_targets(findings: list[dict]) -> list[dict]:
     return sorted(out.values(), key=lambda r: r["pkg"])
 
 
-def main() -> int:
+def _scanner_available() -> bool:
     import shutil
-    if not Path(HERMES).is_file() and not shutil.which(HERMES):
-        # 扫描器未安装 ≠ 扫描失败：别把"没配 hermes"写成 due 的维护红，
-        # 那会训练人忽略真正的 CRITICAL 告警。
-        print(f"供应链扫描器不可用（{HERMES}），本轮跳过（非维护失败）。")
-        return 0
-    r = PEXEC.run([HERMES, "security", "audit", "--json"], timeout=600)
+    return Path(HERMES).is_file() or bool(shutil.which(HERMES))
+
+
+def _parse_audit_result(r):
+    """解析 hermes 输出；解析失败时打印错误并返回 None。"""
     doc = extract_json(r.out)
     if not isinstance(doc, dict) or "findings" not in doc:
         # 扫描器没跑成：没有可解析的结果就是没有结果，和退出码无关。
         # rc=0 但吐不出 JSON 也要报红——那比 rc=1 更像坏了。
         print(f"供应链扫描没跑成（hermes rc={r.rc}）：\n"
               f"{(r.err or r.out or '（无输出）')[:400]}")
-        return 1
+        return None
+    return doc
 
-    findings = doc.get("findings") or []
-    sev = _sev_counts(findings)
+
+def _print_scan_summary(doc: dict, findings: list[dict], sev: Counter) -> None:
     print(f"供应链扫描：{doc.get('total_components_scanned', '?')} 个组件 · "
           f"{len(findings)} 条发现 · "
           + "  ".join(f"{s}={sev[s]}" for s in ORDER if sev[s]))
-    targets = _critical_targets(findings)
-    if not targets:
-        return 0
-    # v6.5.2：已被自愈盯梢的包不再写待人工——它们在 upstream-watch.jsonl
-    # 里自动盯上游、解锁即自愈，人的注意力卡不放这类事。
+
+
+def _drop_watched(targets: list[dict]):
+    """剔除已在上游盯梢台账里的包。
+
+    返回 (targets, exhausted)：台账读不到时按未盯梢处理（exhausted=False），
+    宁可多记一条待人工。
+    """
     try:
         _watched = {str(x.get("pkg") or "").lower()
                     for x in PSTATE.JsonState(LIFE).read_lines("upstream-watch.jsonl")
@@ -109,26 +112,27 @@ def main() -> int:
         if _skipped:
             print("  已在上游盯梢（watch），不重复记待人工："
                   + ", ".join(t["pkg"] for t in _skipped))
-            targets = [t for t in targets
-                       if str(t.get("pkg") or "").lower() not in _watched]
-        if not targets:
-            return 0
+        targets = [t for t in targets
+                   if str(t.get("pkg") or "").lower() not in _watched]
+        return targets, not targets
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（盯梢台账读不到按未盯梢处理：宁可多记一条待人工）
         print(f"  （盯梢台账读不到：{type(exc).__name__}）")
+        return targets, False
 
+
+def _print_critical(targets: list[dict]) -> None:
     print("  CRITICAL 命中：" + ", ".join(
         f"{t['pkg']}（{len(t['vulns'])} 条公告，升到 "
         f"{'/'.join(t['fixed']) or '?'}）" for t in targets))
 
-    sig = sha1("|".join(t["pkg"] for t in targets).encode()).hexdigest()[:12]
-    state = PSTATE.JsonState(LIFE)
-    seen = {str(x.get("sig") or "") for x in state.read_lines(NEEDS_HUMAN.name)}
-    if sig in seen:
-        print(f"  已进过待人工清单（签名 {sig}），不重复记")
-        return 0
 
-    at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    rec = {
+def _signature_seen(state, sig: str) -> bool:
+    seen = {str(x.get("sig") or "") for x in state.read_lines(NEEDS_HUMAN.name)}
+    return sig in seen
+
+
+def _build_record(targets: list[dict], sig: str, at: str) -> dict:
+    return {
         "at": at, "first_seen": at, "sig": sig,
         "problem": f"供应链扫描：{len(targets)} 个包有 CRITICAL 漏洞",
         "reason": "升级要动的是这套系统正在用的运行时（pillow 12→13 是大版本，"
@@ -138,10 +142,17 @@ def main() -> int:
         "packages": [t["pkg"] for t in targets],
         "upgrade_to": {t["pkg"]: t["fixed"] for t in targets},
     }
+
+
+def _append_needs_human(state, rec: dict) -> bool:
+    """写入待人工清单；盘满/权限等失败时打印并返回 False。"""
     if not state.append(NEEDS_HUMAN.name, rec):
         print("  ! 待人工清单写不进去（盘满/权限？）——上面那行是这次唯一的记录")
-        return 0
-    print(f"  ↑ 已进待人工清单（agent-stack needs-human，签名 {sig}）")
+        return False
+    return True
+
+
+def _notify_critical(targets: list[dict]) -> None:
     try:
         import notify as NOTIFY
         NOTIFY.send(f"🔴 供应链：{len(targets)} 个包有 CRITICAL 漏洞\n"
@@ -149,6 +160,45 @@ def main() -> int:
                     event="needs-human:supply-chain", dedupe_h=168)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（没配推送平台就只是不推，清单已经落了）
         print(f"  （推送没发出去：{type(exc).__name__}）")
+
+
+def main() -> int:
+    if not _scanner_available():
+        # 扫描器未安装 ≠ 扫描失败：别把"没配 hermes"写成 due 的维护红，
+        # 那会训练人忽略真正的 CRITICAL 告警。
+        print(f"供应链扫描器不可用（{HERMES}），本轮跳过（非维护失败）。")
+        return 0
+    r = PEXEC.run([HERMES, "security", "audit", "--json"], timeout=600)
+    doc = _parse_audit_result(r)
+    if doc is None:
+        return 1
+
+    findings = doc.get("findings") or []
+    sev = _sev_counts(findings)
+    _print_scan_summary(doc, findings, sev)
+    targets = _critical_targets(findings)
+    if not targets:
+        return 0
+    # v6.5.2：已被自愈盯梢的包不再写待人工——它们在 upstream-watch.jsonl
+    # 里自动盯上游、解锁即自愈，人的注意力卡不放这类事。
+    targets, exhausted = _drop_watched(targets)
+    if exhausted:
+        return 0
+
+    _print_critical(targets)
+
+    sig = sha1("|".join(t["pkg"] for t in targets).encode()).hexdigest()[:12]
+    state = PSTATE.JsonState(LIFE)
+    if _signature_seen(state, sig):
+        print(f"  已进过待人工清单（签名 {sig}），不重复记")
+        return 0
+
+    at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rec = _build_record(targets, sig, at)
+    if not _append_needs_human(state, rec):
+        return 0
+    print(f"  ↑ 已进待人工清单（agent-stack needs-human，签名 {sig}）")
+    _notify_critical(targets)
     return 0
 
 

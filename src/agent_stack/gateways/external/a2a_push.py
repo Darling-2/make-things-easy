@@ -80,6 +80,77 @@ def ledger_path(path: Path | str | None = None) -> Path:
     return home / "life" / "a2a-push-events.jsonl"
 
 
+def _extract_status_update(body: dict) -> tuple[str, str, str, bool]:
+    status = body.get("status")
+    if not isinstance(status, dict) or not _text(status.get("state")):
+        raise A2APushError("status-update 缺 status.state，拒绝猜状态")
+    state = _text(status["state"])
+    msg = status.get("message")
+    text = "\n".join(_parts_text(msg.get("parts"))) \
+        if isinstance(msg, dict) else ""
+    final = body.get("final") is True or state in _TERMINAL_STATES
+    return state, text, "", final
+
+
+def _extract_artifact_update(body: dict) -> tuple[str, str, str, bool]:
+    artifact = body.get("artifact")
+    if not isinstance(artifact, dict):
+        raise A2APushError("artifact-update 缺 artifact 对象")
+    artifact_id = _text(artifact.get("artifactId"))
+    text = "".join(_parts_text(artifact.get("parts")))
+    final = body.get("final") is True
+    return "", text, artifact_id, final
+
+
+def _extract_message(body: dict) -> tuple[str, str, str, bool]:
+    text = "\n".join(_parts_text(body.get("parts")))
+    return "completed", text, "", True
+
+
+def _collect_task_texts(body: dict, status: dict) -> list[str]:
+    texts: list[str] = []
+    artifacts = body.get("artifacts")
+    if isinstance(artifacts, list):
+        for a in artifacts:
+            if isinstance(a, dict):
+                texts.extend(_parts_text(a.get("parts")))
+    if not texts:
+        msg = status.get("message")
+        if isinstance(msg, dict):
+            texts.extend(_parts_text(msg.get("parts")))
+    return texts
+
+
+def _extract_task(body: dict) -> tuple[str, str, str, bool]:
+    status = body["status"]
+    if not _text(status.get("state")):
+        raise A2APushError("task 回调缺 status.state，拒绝猜状态")
+    state = _text(status["state"])
+    text = "\n".join(_collect_task_texts(body, status))
+    final = state in _TERMINAL_STATES
+    return state, text, "", final
+
+
+def _extract_push_fields(body: dict, kind: str):
+    """按四种已知形状解析正文，返回 (kind, state, text, artifact_id, final)。"""
+    if kind == "status-update" or (not kind and isinstance(
+            body.get("status"), dict) and _text(body.get("taskId"))):
+        kind = "status-update"
+        state, text, artifact_id, final = _extract_status_update(body)
+    elif kind == "artifact-update":
+        state, text, artifact_id, final = _extract_artifact_update(body)
+    elif kind == "message" or (not kind and "parts" in body):
+        kind = "message"
+        state, text, artifact_id, final = _extract_message(body)
+    elif kind in ("task", "") and isinstance(body.get("status"), dict):
+        kind = "task"
+        state, text, artifact_id, final = _extract_task(body)
+    else:
+        raise A2APushError(
+            f"push 回调 kind={kind or '(缺失)'} 不认识，拒绝落账猜形状")
+    return kind, state, text, artifact_id, final
+
+
 def normalize_push_event(payload: dict) -> dict:
     """一条 push 回调 → 归一化账本行（不含 received_at/event_id）。
 
@@ -95,54 +166,7 @@ def normalize_push_event(payload: dict) -> dict:
     kind = _text(body.get("kind"))
     task_id = _text(body.get("taskId")) or _text(body.get("id"))
     context_id = _text(body.get("contextId"))
-    state = ""
-    text = ""
-    artifact_id = ""
-    final = False
-    if kind == "status-update" or (not kind and isinstance(
-            body.get("status"), dict) and _text(body.get("taskId"))):
-        kind = "status-update"
-        status = body.get("status")
-        if not isinstance(status, dict) or not _text(status.get("state")):
-            raise A2APushError("status-update 缺 status.state，拒绝猜状态")
-        state = _text(status["state"])
-        msg = status.get("message")
-        if isinstance(msg, dict):
-            text = "\n".join(_parts_text(msg.get("parts")))
-        final = body.get("final") is True or state in _TERMINAL_STATES
-    elif kind == "artifact-update":
-        artifact = body.get("artifact")
-        if not isinstance(artifact, dict):
-            raise A2APushError("artifact-update 缺 artifact 对象")
-        artifact_id = _text(artifact.get("artifactId"))
-        text = "".join(_parts_text(artifact.get("parts")))
-        final = body.get("final") is True
-    elif kind == "message" or (not kind and "parts" in body):
-        kind = "message"
-        state = "completed"
-        text = "\n".join(_parts_text(body.get("parts")))
-        final = True
-    elif kind in ("task", "") and isinstance(body.get("status"), dict):
-        kind = "task"
-        status = body["status"]
-        if not _text(status.get("state")):
-            raise A2APushError("task 回调缺 status.state，拒绝猜状态")
-        state = _text(status["state"])
-        texts: list[str] = []
-        artifacts = body.get("artifacts")
-        if isinstance(artifacts, list):
-            for a in artifacts:
-                if isinstance(a, dict):
-                    texts.extend(_parts_text(a.get("parts")))
-        if not texts:
-            msg = status.get("message")
-            if isinstance(msg, dict):
-                texts.extend(_parts_text(msg.get("parts")))
-        text = "\n".join(texts)
-        final = state in _TERMINAL_STATES
-    else:
-        raise A2APushError(
-            f"push 回调 kind={kind or '(缺失)'} 不认识，拒绝落账猜形状")
+    kind, state, text, artifact_id, final = _extract_push_fields(body, kind)
     if not task_id:
         raise A2APushError("push 回调缺 taskId/id，拒绝落无主事件")
     text = redact(text)[:MAX_TEXT_CHARS]

@@ -670,25 +670,8 @@ INFLIGHT_WS = ("running", "verifying", "reviewing", "revising",
                "exploring", "explorer_check")
 
 
-def topology(store: TopicStore | None = None) -> dict:
-    """运行拓扑：目标从哪来、现在停在哪、谁在干活、经过哪些闸。
-
-    给控制台的拓扑页用。**每个数字都有出处**：phase 计数来自
-    `meta.json`（store.list），工作流活动来自 `workstreams.json`，
-    网关账来自 `gateways/model/usage`，消息积压来自 message 队列，
-    自主状态来自 `flow/autonomy.status()`。读不到写 null 不写 0。
-    这里只读不判——画图与告警是前端的事。
-    """
-    from agent_stack.flow import autonomy as AUTO
-    from agent_stack.gateways.model import usage as U
-
-    store = store or TopicStore()
-
-    # ① 流水线节点：每个阶段的 topic 数与最新几条名字
+def _topology_phase_rows(by_name: dict[str, list]):
     phases = []
-    by_name: dict[str, list] = {}
-    for t in store.list():
-        by_name.setdefault(t.phase, []).append(t)
     for p in PIPELINE:
         rows = by_name.get(p, [])
         phases.append({
@@ -719,8 +702,10 @@ def topology(store: TopicStore | None = None) -> dict:
                     "quarantine_reason": t.quarantine_reason}
                    for t in _quar[:6]],
     }
+    return phases, sides, quarantine
 
-    # ② 角色活动：谁有会话在账、哪个角色的工作流在跑
+
+def _topology_roles(store: TopicStore) -> list[dict]:
     roles = []
     for desc in ROLE_FILE:
         roles.append({"role": desc, "desc": ROLE_FILE[desc],
@@ -739,8 +724,10 @@ def topology(store: TopicStore | None = None) -> dict:
             if r is not None and s.get("count"):
                 r["sessions"] += int(s["count"])
                 r["model"] = r["model"] or (s.get("current") or {}).get("model")
+    return roles
 
-    # ③ 网关：今天的调用账 + 消息积压 + 外部闸门
+
+def _topology_gateways(store: TopicStore, U):
     calls = {"calls": None, "ok": None, "fail": None}
     try:
         calls = {k: U.today().get(k) for k in ("calls", "ok", "fail")}
@@ -759,6 +746,40 @@ def topology(store: TopicStore | None = None) -> dict:
         gate = EXT.external_gate(store)
     except Exception as exc:  # noqa: swallow（外部闸读不到：同上）
         gate = {"error": f"{type(exc).__name__}"}
+    return calls, back, gate
+
+
+def _topology_p0_waiting(store: TopicStore) -> int:
+    return sum(1 for t in store.list()
+               if t.priority == 0
+               and t.phase not in ("closed", "failed", "legacy", "quarantined"))
+
+
+def topology(store: TopicStore | None = None) -> dict:
+    """运行拓扑：目标从哪来、现在停在哪、谁在干活、经过哪些闸。
+
+    给控制台的拓扑页用。**每个数字都有出处**：phase 计数来自
+    `meta.json`（store.list），工作流活动来自 `workstreams.json`，
+    网关账来自 `gateways/model/usage`，消息积压来自 message 队列，
+    自主状态来自 `flow/autonomy.status()`。读不到写 null 不写 0。
+    这里只读不判——画图与告警是前端的事。
+    """
+    from agent_stack.flow import autonomy as AUTO
+    from agent_stack.gateways.model import usage as U
+
+    store = store or TopicStore()
+
+    # ① 流水线节点：每个阶段的 topic 数与最新几条名字
+    by_name: dict[str, list] = {}
+    for t in store.list():
+        by_name.setdefault(t.phase, []).append(t)
+    phases, sides, quarantine = _topology_phase_rows(by_name)
+
+    # ② 角色活动：谁有会话在账、哪个角色的工作流在跑
+    roles = _topology_roles(store)
+
+    # ③ 网关：今天的调用账 + 消息积压 + 外部闸门
+    calls, back, gate = _topology_gateways(store, U)
 
     # ④ 输入端：人 / 外部 / 自主
     auto = {}
@@ -766,10 +787,7 @@ def topology(store: TopicStore | None = None) -> dict:
         auto = AUTO.status()
     except Exception as exc:  # noqa: swallow（自主状态读不到：拓扑上自主节点显示为未知）
         auto = {"error": f"{type(exc).__name__}"}
-    p0_waiting = sum(1 for t in store.list()
-                     if t.priority == 0
-                     and t.phase not in ("closed", "failed", "legacy",
-                                         "quarantined"))
+    p0_waiting = _topology_p0_waiting(store)
 
     return {
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1294,6 +1312,18 @@ def _pt_discovery_node(view, reviews):
     return discovery
 
 
+def _pt_ck_state(w) -> str:
+    if w.state == "succeeded":
+        return "done"
+    if w.state in ("blocked", "cancelled"):
+        return "bad"
+    if w.state == "stalled":
+        return "warn"
+    if w.state in INFLIGHT_WS:
+        return "current"
+    return "pending"
+
+
 def _pt_workstream_node(view, w, rev_by_target):
     sk = view.keys(scope="workstream", target=w.id)
     wnode = view.agent(
@@ -1321,11 +1351,7 @@ def _pt_workstream_node(view, w, rev_by_target):
         digest_ref=bool(w.digest_ref),
         dispatch_id=w.dispatch_id or "",
         via="派发")
-    ck_state = ("done" if w.state == "succeeded"
-                else "bad" if w.state in ("blocked", "cancelled")
-                else "warn" if w.state == "stalled"
-                else "current" if w.state in INFLIGHT_WS
-                else "pending")
+    ck_state = _pt_ck_state(w)
     ck_keys = view.keys(scope="workstream", target=w.id, role="checker")
     # 这条工作流自己的审查史（execute.review target=<id>）：判过
     # 几次、最近结局——sub 用真实判次，不再用"薄调用"猜。
@@ -1556,6 +1582,14 @@ def _pt_child_units(store, t):
     ]
 
 
+def _pt_root_state(t, exception: bool) -> str:
+    if t.phase == "closed":
+        return "closed"
+    if exception or t.phase == "legacy":
+        return t.phase
+    return "current"
+
+
 def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
     """一个项目的真实拓扑树：只画这个项目账本里真的走过的分支。
 
@@ -1592,8 +1626,7 @@ def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
     if not branches:
         branches.append(view.node("agent:none", "empty", "无 agent 记录",
                                   "这条项目没有 agent 会话/工作流", "pending", via=""))
-    root_state = ("closed" if t.phase == "closed"
-                  else t.phase if (exception or t.phase == "legacy") else "current")
+    root_state = _pt_root_state(t, exception)
     root = view.node(
         "root", "topic", name,
         f"{PHASE_LABEL.get(t.phase, t.phase)} · P{t.priority} · {t.tag.origin}",
@@ -1853,6 +1886,13 @@ def _dlv_files(manifest: dict) -> list[dict]:
     return out
 
 
+def _dlv_weak_acceptance(verify: dict) -> list[str]:
+    acc = verify.get("acceptance")
+    if not isinstance(acc, dict):
+        return []
+    return sorted(k for k, v in acc.items() if v in ("existence", "none", "mixed"))
+
+
 def deliveries(store: TopicStore | None = None, *, limit: int = 400) -> dict:
     """全部交付包的一览（网页「交付物」页）。
 
@@ -1868,9 +1908,7 @@ def deliveries(store: TopicStore | None = None, *, limit: int = 400) -> dict:
         verify = m.get("verify") or {}
         leaf_out = sum(1 for f in files
                        if f.get("source") == "leaf_worktree")
-        weak = sorted(k for k, v in ((verify.get("acceptance") or {}).items()
-                      if isinstance(verify.get("acceptance"), dict) else [])
-                      if v in ("existence", "none", "mixed"))
+        weak = _dlv_weak_acceptance(verify)
         items.append({
             "topic": str(m.get("topic") or ""),
             "goal": str(m.get("goal") or "")[:400],
@@ -1904,7 +1942,8 @@ def delivery(store: TopicStore, name: str, *, preview_limit: int = 12000) -> dic
     dlv = _dlv()
     dest = dlv.delivery_dir(name)
     m = dlv.load_manifest(name)
-    files = _dlv_files(m or {})
+    mm = m or {}
+    files = _dlv_files(mm)
     total = sum(int(f.get("bytes") or 0) for f in files)
     readme = ""
     report = ""
@@ -1917,21 +1956,21 @@ def delivery(store: TopicStore, name: str, *, preview_limit: int = 12000) -> dic
         "phase": t.phase,
         "topic": name,
         "dir": str(dest),
-        "generated_at": str((m or {}).get("collected_at") or ""),
-        "closed_at": str((m or {}).get("closed_at") or t.updated_at or ""),
-        "closed_reason": str((m or {}).get("closed_reason") or t.closed_reason or ""),
-        "audit": (m or {}).get("audit"),
-        "verify": (m or {}).get("verify"),
-        "completeness": (m or {}).get("completeness") or {"status": "unknown"},
+        "generated_at": str(mm.get("collected_at") or ""),
+        "closed_at": str(mm.get("closed_at") or t.updated_at or ""),
+        "closed_reason": str(mm.get("closed_reason") or t.closed_reason or ""),
+        "audit": mm.get("audit"),
+        "verify": mm.get("verify"),
+        "completeness": mm.get("completeness") or {"status": "unknown"},
         "count": len(files),
         "bytes": total,
         "files": files,
-        "missing": (m or {}).get("missing") or [],
-        "source_epic": str((m or {}).get("source_epic") or ""),
-        "result": (m or {}).get("result"),
-        "brief": (m or {}).get("brief"),
-        "brief_file": (m or {}).get("brief_file"),
-        "scorecard": (m or {}).get("scorecard"),
+        "missing": mm.get("missing") or [],
+        "source_epic": str(mm.get("source_epic") or ""),
+        "result": mm.get("result"),
+        "brief": mm.get("brief"),
+        "brief_file": mm.get("brief_file"),
+        "scorecard": mm.get("scorecard"),
         "readme": readme,
         "report": report,
         "why": "" if m else ("项目还没交付" if t.phase != "closed"
@@ -3278,6 +3317,63 @@ def diagnostics(store: TopicStore | None = None) -> dict:
 #: 一致）；test_metrics 仍钉住它与 pyproject 不漂移。
 
 
+def _metrics_device(out: list[str], emit) -> None:
+    d = _device()
+    if d.get("mem_avail_mb") is not None:
+        emit("agent_stack_memory_available_kb", "memory available (KB)",
+             [({}, d["mem_avail_mb"] * 1024)])
+    try:
+        import shutil
+        du = shutil.disk_usage(_stack())
+        emit("agent_stack_disk_free_bytes", "disk free on the stack filesystem",
+             [({}, du.free)])
+    except OSError:  # noqa: swallow（挂载点消失：少一节，不写 0 冒充可用）
+        pass
+    try:
+        from agent_stack.ports import process as PPROC
+        la = PPROC.loadavg()
+        if la is not None:
+            emit("agent_stack_load1", "1-minute load average", [({}, float(la[0]))])
+    except Exception:  # noqa: BLE001  # noqa: swallow（无 loadavg 的平台/读不到：少一节）
+        pass
+
+
+def _metrics_backup(out: list[str], emit) -> None:
+    try:
+        root = home() / "backups" / "auto"
+        subs = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True) \
+            if root.is_dir() else []
+        if subs:
+            age_h = (time.time() - subs[0].stat().st_mtime) / 3600.0
+            emit("agent_stack_backup_age_hours",
+                 "hours since the newest local backup", [({}, round(age_h, 2))])
+        else:
+            out.append("# backup none yet")
+    except OSError as exc:  # noqa: swallow（备份目录读不到：少一节）
+        out.append(f"# backup unreadable: {type(exc).__name__}: {exc}")
+
+
+def _metrics_diagnostics(out: list[str], emit) -> None:
+    try:
+        snap = _cached("diag_snapshot", 30.0, diagnostics)
+        counts = snap.get("counts") or {}
+        emit("agent_stack_diagnostic_checks", "diagnostic checks by level",
+             [({"level": k}, v) for k, v in sorted(counts.items())])
+        emit("agent_stack_diagnostic_verdict", "current overall verdict (1 = this one)",
+             [({"verdict": snap.get("verdict")}, 1)])
+        led = snap.get("ledger") or {}
+        emit("agent_stack_data_bad_lines", "bad JSONL lines inside scan window",
+             [({"kind": "event"}, led.get("event_bad")),
+              ({"kind": "transcript"}, led.get("transcript_bad"))])
+        sess = (snap.get("resources") or {}).get("sessions") or {}
+        emit("agent_stack_capacity_sessions", "session slots and waiters",
+             [({"kind": "active"}, sess.get("active")),
+              ({"kind": "budget"}, sess.get("budget")),
+              ({"kind": "waiters"}, sess.get("waiters"))])
+    except Exception as exc:  # noqa: swallow（体检快照失败：指标少一节，不编 0）
+        out.append(f"# diagnostics unreadable: {type(exc).__name__}")
+
+
 def metrics() -> str:
     """Prometheus 文本格式指标 —— /api/metrics。
 
@@ -3327,58 +3423,13 @@ def metrics() -> str:
         out.append(f"# needs_human unreadable: {type(exc).__name__}")
 
     # ④ 设备（来源：平台资源遥测、shutil.disk_usage）
-    d = _device()
-    if d.get("mem_avail_mb") is not None:
-        emit("agent_stack_memory_available_kb", "memory available (KB)",
-             [({}, d["mem_avail_mb"] * 1024)])
-    try:
-        import shutil
-        du = shutil.disk_usage(_stack())
-        emit("agent_stack_disk_free_bytes", "disk free on the stack filesystem",
-             [({}, du.free)])
-    except OSError:  # noqa: swallow（挂载点消失：少一节，不写 0 冒充可用）
-        pass
-    try:
-        from agent_stack.ports import process as PPROC
-        la = PPROC.loadavg()
-        if la is not None:
-            emit("agent_stack_load1", "1-minute load average", [({}, float(la[0]))])
-    except Exception:  # noqa: BLE001  # noqa: swallow（无 loadavg 的平台/读不到：少一节）
-        pass
+    _metrics_device(out, emit)
 
     # ⑤ 备份新鲜度（来源：~/backups/auto/ 最新一份的目录时间戳，同 backup.py）
-    try:
-        root = home() / "backups" / "auto"
-        subs = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True) \
-            if root.is_dir() else []
-        if subs:
-            age_h = (time.time() - subs[0].stat().st_mtime) / 3600.0
-            emit("agent_stack_backup_age_hours",
-                 "hours since the newest local backup", [({}, round(age_h, 2))])
-        else:
-            out.append("# backup none yet")
-    except OSError as exc:  # noqa: swallow（备份目录读不到：少一节）
-        out.append(f"# backup unreadable: {type(exc).__name__}: {exc}")
+    _metrics_backup(out, emit)
 
     # ⑥ 体检与准入（来源：apps/diagnostics，只读；30s 缓存避免采集器每次全盘扫）
-    try:
-        snap = _cached("diag_snapshot", 30.0, diagnostics)
-        counts = snap.get("counts") or {}
-        emit("agent_stack_diagnostic_checks", "diagnostic checks by level",
-             [({"level": k}, v) for k, v in sorted(counts.items())])
-        emit("agent_stack_diagnostic_verdict", "current overall verdict (1 = this one)",
-             [({"verdict": snap.get("verdict")}, 1)])
-        led = snap.get("ledger") or {}
-        emit("agent_stack_data_bad_lines", "bad JSONL lines inside scan window",
-             [({"kind": "event"}, led.get("event_bad")),
-              ({"kind": "transcript"}, led.get("transcript_bad"))])
-        sess = (snap.get("resources") or {}).get("sessions") or {}
-        emit("agent_stack_capacity_sessions", "session slots and waiters",
-             [({"kind": "active"}, sess.get("active")),
-              ({"kind": "budget"}, sess.get("budget")),
-              ({"kind": "waiters"}, sess.get("waiters"))])
-    except Exception as exc:  # noqa: swallow（体检快照失败：指标少一节，不编 0）
-        out.append(f"# diagnostics unreadable: {type(exc).__name__}")
+    _metrics_diagnostics(out, emit)
 
     out.append("# TYPE agent_stack_build_info gauge")
     out.append(f'agent_stack_build_info{{version="{_VERSION}"}} 1')
@@ -3445,18 +3496,53 @@ def _ao_safe_endpoint(raw: str, urlsplit) -> str:
         return ""
 
 
+def _ao_agent_manifest(d: dict, name: str, drivers_cfg: dict, MANIFESTS,
+                       errors: list[str]) -> dict:
+    m = d.get("manifest")
+    if isinstance(m, dict) and m:
+        return m
+    entry_opts = drivers_cfg.get(name)
+    try:
+        return MANIFESTS.manifest_for(
+            name, entry_opts if isinstance(entry_opts, dict)
+            else None) or {}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（manifest 坏了：字段留空并明说）
+        errors.append(f"{name} 的 manifest 解析失败：{exc}")
+        return {}
+
+
+def _ao_driver_opts(drivers_cfg: dict, name: str) -> dict:
+    opts_raw = drivers_cfg.get(name)
+    if isinstance(opts_raw, dict):
+        return opts_raw
+    if isinstance(opts_raw, str):
+        return {"type": opts_raw}
+    return {}
+
+
+def _ao_probe_item(item: dict, d: dict, m: dict, probe: bool, REGISTRY) -> None:
+    # probe=True 时：PATH 上发现的 CLI 已在 build_registry 里探过；
+    # 配置声明的 CLI 若二进制存在也补一次有界 --version（同样只证版本）。
+    if not (probe and "probe" not in item and item["kind"] in (
+            "cli", "hermes", "command") and item["available"]):
+        return
+    _cmd = str(d.get("command") or "")
+    if not _cmd:
+        return
+    _vcmd = m.get("version_cmd") if isinstance(m, dict) else None
+    if not (isinstance(_vcmd, list) and _vcmd):
+        _vcmd = None
+    try:
+        item["probe"] = REGISTRY.probe_cli(_cmd, version_cmd=_vcmd)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
+        item["probe"] = {"ok": False, "version": "",
+                         "error": f"{type(exc).__name__}: {exc}",
+                         "proves": "binary+version only"}
+
+
 def _ao_agent_item(d, drivers_cfg, probe, errors, MANIFESTS, REGISTRY, urlsplit):
     name = str(d.get("name") or "")
-    m = d.get("manifest")
-    if not isinstance(m, dict) or not m:
-        entry_opts = drivers_cfg.get(name)
-        try:
-            m = MANIFESTS.manifest_for(
-                name, entry_opts if isinstance(entry_opts, dict)
-                else None) or {}
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（manifest 坏了：字段留空并明说）
-            m = {}
-            errors.append(f"{name} 的 manifest 解析失败：{exc}")
+    m = _ao_agent_manifest(d, name, drivers_cfg, MANIFESTS, errors)
     item = {
         "name": name,
         "kind": str(d.get("kind") or "cli"),
@@ -3478,25 +3564,9 @@ def _ao_agent_item(d, drivers_cfg, probe, errors, MANIFESTS, REGISTRY, urlsplit)
         item["probe"] = d["probe"]
     # 端点只给脱敏后的 scheme://host:port/path（去掉 userinfo 与查询串，
     # 避免把带 token 的 URL 回显到页面）。
-    opts_raw = drivers_cfg.get(name)
-    opts = (opts_raw if isinstance(opts_raw, dict)
-            else ({"type": opts_raw} if isinstance(opts_raw, str) else {}))
+    opts = _ao_driver_opts(drivers_cfg, name)
     item["endpoint"] = _ao_safe_endpoint(str(opts.get("endpoint") or ""), urlsplit)
-    # probe=True 时：PATH 上发现的 CLI 已在 build_registry 里探过；
-    # 配置声明的 CLI 若二进制存在也补一次有界 --version（同样只证版本）。
-    if probe and "probe" not in item and item["kind"] in (
-            "cli", "hermes", "command") and item["available"]:
-        _cmd = str(d.get("command") or "")
-        if _cmd:
-            _vcmd = m.get("version_cmd") if isinstance(m, dict) else None
-            if not (isinstance(_vcmd, list) and _vcmd):
-                _vcmd = None
-            try:
-                item["probe"] = REGISTRY.probe_cli(_cmd, version_cmd=_vcmd)
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败是结果不是异常）
-                item["probe"] = {"ok": False, "version": "",
-                                 "error": f"{type(exc).__name__}: {exc}",
-                                 "proves": "binary+version only"}
+    _ao_probe_item(item, d, m, probe, REGISTRY)
     return item
 
 

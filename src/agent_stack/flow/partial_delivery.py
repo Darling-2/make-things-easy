@@ -202,39 +202,33 @@ def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
         pass
     return {"applied": applied, "problems": []}
 
-def apply_from_outputs(store, topic: str, parent_id: str, role: str,
-                       tasks: list, runs: dict, *,
-                       source: str = "parent") -> int:
-    """执行期解析父级 executor 输出里的处置声明并落盘，返回应用条数。
-
-    只在父节点已有 partial_delivery.json 且尚有失败子 Unit 未处置时工作；
-    声明非法时整批拒绝并落事件，不阻断执行（评分卡 tree 检查仍会硬拦）。
-    """
-    if role != "executor":
-        return 0
+def _load_failed_rows(store, topic: str, parent_id: str):
+    """读父节点 partial_delivery.json 的 failed 行；无文件/形状非法/空时返回 None。"""
     path = store.dir(topic) / "nodes" / parent_id / "partial_delivery.json"
     if not path.is_file():
-        return 0
+        return None
     rec = read_json(path, None, errors="replace")
     if not isinstance(rec, dict) or not isinstance(rec.get("failed"), list):
-        return 0
+        return None
     failed_rows = [r for r in rec.get("failed") or [] if isinstance(r, dict)]
     if not failed_rows:
-        return 0
-    # “是否还有待处置”必须与 delivery_standard 的合法性口径一致：
-    # replaced_by 缺替代者/指向未完成或退役 Unit 也算未处置，否则父级
-    # 补交的新 PARTIAL_DISPOSITION_JSON 会被这里提前 return 0 忽略。
+        return None
+    return failed_rows
+
+
+def _legal_dispositions(store, topic: str) -> dict:
+    """读合法处置集合；账本不可读时按空集处理（继续解析输出）。"""
     try:
         from agent_stack.flow.delivery_standard import partial_dispositions
         from agent_stack.store.quad import QuadStore
-        legal = partial_dispositions(
+        return partial_dispositions(
             store, topic, QuadStore(store, topic).list())
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到账本按仍需处置继续解析输出）
-        legal = {}
-    failed_ids = [str(r.get("unit_id") or "").strip()
-                  for r in failed_rows if str(r.get("unit_id") or "").strip()]
-    if failed_ids and all(uid in legal for uid in failed_ids):
-        return 0
+        return {}
+
+
+def _collect_declarations(tasks: list, runs: dict):
+    """从已完成 executor 子任务输出里收集处置条目与解析问题。"""
     entries: list[dict] = []
     problems: list[str] = []
     for task in tasks or []:
@@ -248,26 +242,52 @@ def apply_from_outputs(store, topic: str, parent_id: str, role: str,
             problems.extend(f"{task.get('id')}: {x}" for x in found)
         elif req:
             entries.extend(req)
+    return entries, problems
+
+
+def _append_rejection_event(store, topic: str, parent_id: str,
+                            problems: list) -> None:
+    try:
+        from agent_stack.store.quad import QuadStore
+        QuadStore(store, topic).append_event(parent_id, {
+            "event": "unit.partial.disposition_rejected",
+            "problems": list(problems)[:6]})
+    except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不阻断执行）
+        pass
+
+
+def apply_from_outputs(store, topic: str, parent_id: str, role: str,
+                       tasks: list, runs: dict, *,
+                       source: str = "parent") -> int:
+    """执行期解析父级 executor 输出里的处置声明并落盘，返回应用条数。
+
+    只在父节点已有 partial_delivery.json 且尚有失败子 Unit 未处置时工作；
+    声明非法时整批拒绝并落事件，不阻断执行（评分卡 tree 检查仍会硬拦）。
+    """
+    if role != "executor":
+        return 0
+    failed_rows = _load_failed_rows(store, topic, parent_id)
+    if failed_rows is None:
+        return 0
+    # “是否还有待处置”必须与 delivery_standard 的合法性口径一致：
+    # replaced_by 缺替代者/指向未完成或退役 Unit 也算未处置，否则父级
+    # 补交的新 PARTIAL_DISPOSITION_JSON 会被这里提前 return 0 忽略。
+    legal = _legal_dispositions(store, topic)
+    failed_ids = [str(r.get("unit_id") or "").strip()
+                  for r in failed_rows
+                  if str(r.get("unit_id") or "").strip()]
+    if failed_ids and all(uid in legal for uid in failed_ids):
+        return 0
+    entries, problems = _collect_declarations(tasks, runs)
     if problems:
-        try:
-            from agent_stack.store.quad import QuadStore
-            QuadStore(store, topic).append_event(parent_id, {
-                "event": "unit.partial.disposition_rejected",
-                "problems": problems[:6]})
-        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不阻断执行）
-            pass
+        _append_rejection_event(store, topic, parent_id, problems)
         return 0
     if not entries:
         return 0
     out = apply_entries(store, topic, parent_id, entries, source=source)
     if out.get("problems"):
-        try:
-            from agent_stack.store.quad import QuadStore
-            QuadStore(store, topic).append_event(parent_id, {
-                "event": "unit.partial.disposition_rejected",
-                "problems": list(out["problems"])[:6]})
-        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不阻断执行）
-            pass
+        _append_rejection_event(
+            store, topic, parent_id, list(out["problems"]))
         return 0
     return len(out.get("applied") or [])
 

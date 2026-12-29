@@ -270,55 +270,45 @@ def scan_trigger_ledger(*, path: Path | str | None = None,
             "rotation": ROT.rotation_state(target, env)}
 
 
-def ledger_summary(*, path: Path | str | None = None,
-                   env: dict | None = None, scan_limit: int = 2000,
-                   recent: int = 10, max_triggers: int = 50) -> dict:
-    """账本计数汇总（控制台/doctor 共用形状）。
+_LEDGER_SOURCE = ("trigger-dispatch-events.jsonl 受理账本"
+                  "（gateways.external.trigger_ledger）")
 
-    count 是窗口内全部行（dispatch + 入口层），
-    dispatch_count/entry_count 分开给，by_outcome 六键
-    补零（dispatch 三态 + 入口三态，和 = count），
-    by_entry_outcome 只入口三键。count/by_outcome/
-    by_trigger 均为扫描窗口内真数；窗口
-    截断（truncated）明说，不把抽样说全量。关闭/读不出时
-    计数一律 None + disabled/error 明示，不写 0。by_outcome
-    按词表补零（零是真数过的）；by_trigger 按最近活动降序
-    封顶 max_triggers，封顶明说 by_trigger_truncated。
-    recent 只给账本行本身的字段（落账时已脱敏、不含正文）。
-    """
-    try:
-        scan = scan_trigger_ledger(path=path, env=env,
-                                   scan_limit=scan_limit)
-    except OSError as exc:  # noqa: swallow（读不出来是报告内容，计数写 null 不冒充空账本）
-        target = ledger_path(path, env)
-        return {"disabled": False,
-                "path": str(target) if target else None,
-                "exists": None, "count": None, "bad_rows": None,
-                "total_lines": None, "truncated": None,
-                "by_outcome": None, "by_entry_outcome": None,
-                "entry_count": None, "dispatch_count": None,
-                "by_reason_code": None,
-                "by_trigger": None, "by_trigger_truncated": None,
-                "recent": None, "latest_at": None,
-                "segments": None, "archive_segments": None,
-                "rotation": ROT.rotation_state(target, env),
-                "error": f"{type(exc).__name__}: {exc}",
-                "source": "trigger-dispatch-events.jsonl 受理账本"
-                          "（gateways.external.trigger_ledger）"}
-    if scan["disabled"]:
-        return {"disabled": True, "path": None, "exists": None,
-                "count": None, "bad_rows": None,
-                "total_lines": None, "truncated": None,
-                "by_outcome": None, "by_entry_outcome": None,
-                "entry_count": None, "dispatch_count": None,
-                "by_reason_code": None,
-                "by_trigger": None, "by_trigger_truncated": None,
-                "recent": None, "latest_at": None, "error": "",
-                "segments": None, "archive_segments": None,
-                "rotation": ROT.rotation_state(None, env),
-                "source": "trigger-dispatch-events.jsonl 受理账本"
-                          "（gateways.external.trigger_ledger）"}
-    rows = scan["rows"]
+
+def _ledger_error_summary(exc: OSError, path, env) -> dict:
+    """扫描读失败时的错误摘要：计数一律 None，不冒充空账本。"""
+    target = ledger_path(path, env)
+    return {"disabled": False,
+            "path": str(target) if target else None,
+            "exists": None, "count": None, "bad_rows": None,
+            "total_lines": None, "truncated": None,
+            "by_outcome": None, "by_entry_outcome": None,
+            "entry_count": None, "dispatch_count": None,
+            "by_reason_code": None,
+            "by_trigger": None, "by_trigger_truncated": None,
+            "recent": None, "latest_at": None,
+            "segments": None, "archive_segments": None,
+            "rotation": ROT.rotation_state(target, env),
+            "error": f"{type(exc).__name__}: {exc}",
+            "source": _LEDGER_SOURCE}
+
+
+def _ledger_disabled_summary(env) -> dict:
+    """账本被禁用时的摘要：path 为 None、错误为空串。"""
+    return {"disabled": True, "path": None, "exists": None,
+            "count": None, "bad_rows": None,
+            "total_lines": None, "truncated": None,
+            "by_outcome": None, "by_entry_outcome": None,
+            "entry_count": None, "dispatch_count": None,
+            "by_reason_code": None,
+            "by_trigger": None, "by_trigger_truncated": None,
+            "recent": None, "latest_at": None, "error": "",
+            "segments": None, "archive_segments": None,
+            "rotation": ROT.rotation_state(None, env),
+            "source": _LEDGER_SOURCE}
+
+
+def _accumulate_trigger_rows(rows: list[dict]):
+    """逐行累计 outcome/reason 计数与每个 trigger 的最新状态。"""
     by_outcome = {o: 0 for o in ALL_OUTCOMES}
     by_reason: dict[str, int] = {}
     triggers: dict[str, dict] = {}
@@ -339,12 +329,22 @@ def ledger_summary(*, path: Path | str | None = None,
         t["latest_outcome"] = outcome
         t["latest_reason_code"] = str(r.get("reason_code") or "")
         t["_last_idx"] = idx
+    return by_outcome, by_reason, triggers
+
+
+def _trigger_summary_map(triggers: dict[str, dict], max_triggers: int) -> dict:
+    """按最近活动降序、封顶 max_triggers，并去掉内部下划线字段。"""
     ordered = sorted(triggers.values(), key=lambda t: -t["_last_idx"])
     by_trigger = {}
     for t in ordered[:max(1, int(max_triggers))]:
         by_trigger[t["trigger"]] = {k: v for k, v in t.items()
                                     if not k.startswith("_")}
-    recent_rows = [{
+    return by_trigger
+
+
+def _recent_ledger_rows(rows: list[dict], recent: int) -> list[dict]:
+    """取最近 recent 条账本行的脱敏展示字段（created 仅保留 bool）。"""
+    return [{
         "at": str(r.get("at") or ""),
         "trigger": str(r.get("trigger") or ""),
         "kind": str(r.get("kind") or ""),
@@ -358,6 +358,35 @@ def ledger_summary(*, path: Path | str | None = None,
         "created": r.get("created")
         if isinstance(r.get("created"), bool) else None,
     } for r in rows[-max(1, int(recent)):]]
+
+
+def ledger_summary(*, path: Path | str | None = None,
+                   env: dict | None = None, scan_limit: int = 2000,
+                   recent: int = 10, max_triggers: int = 50) -> dict:
+    """账本计数汇总（控制台/doctor 共用形状）。
+
+    count 是窗口内全部行（dispatch + 入口层），
+    dispatch_count/entry_count 分开给，by_outcome 六键
+    补零（dispatch 三态 + 入口三态，和 = count），
+    by_entry_outcome 只入口三键。count/by_outcome/
+    by_trigger 均为扫描窗口内真数；窗口
+    截断（truncated）明说，不把抽样说全量。关闭/读不出时
+    计数一律 None + disabled/error 明示，不写 0。by_outcome
+    按词表补零（零是真数过的）；by_trigger 按最近活动降序
+    封顶 max_triggers，封顶明说 by_trigger_truncated。
+    recent 只给账本行本身的字段（落账时已脱敏、不含正文）。
+    """
+    try:
+        scan = scan_trigger_ledger(path=path, env=env,
+                                   scan_limit=scan_limit)
+    except OSError as exc:  # noqa: swallow（读不出来是报告内容，计数写 null 不冒充空账本）
+        return _ledger_error_summary(exc, path, env)
+    if scan["disabled"]:
+        return _ledger_disabled_summary(env)
+    rows = scan["rows"]
+    by_outcome, by_reason, triggers = _accumulate_trigger_rows(rows)
+    by_trigger = _trigger_summary_map(triggers, max_triggers)
+    recent_rows = _recent_ledger_rows(rows, recent)
     return {
         "disabled": False, "path": scan["path"],
         "exists": scan["exists"], "count": len(rows),
@@ -378,8 +407,7 @@ def ledger_summary(*, path: Path | str | None = None,
         "rotation": scan["rotation"],
         "latest_at": (str(rows[-1].get("at") or "") or None)
         if rows else None,
-        "source": "trigger-dispatch-events.jsonl 受理账本"
-                  "（gateways.external.trigger_ledger）",
+        "source": _LEDGER_SOURCE,
     }
 
 

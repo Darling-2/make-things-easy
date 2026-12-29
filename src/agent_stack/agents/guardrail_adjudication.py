@@ -230,6 +230,60 @@ def _append_rows(root, topic: str, rows: list[dict]) -> None:
             FILELOCK.unlock(fh)
 
 
+def _locate_by_fingerprint(entries: list, fingerprint: str,
+                           index: int | None) -> int:
+    """指纹唯一命中时返回其下标；多命中/不一致抛 ValueError。"""
+    matches = [i for i, e in enumerate(entries)
+               if entry_fingerprint(e) == fingerprint]
+    if not matches:
+        raise ValueError("指纹对不上任何条目（转录已变或目标不存在）")
+    if len(matches) > 1:
+        raise ValueError(
+            f"指纹命中 {len(matches)} 条不唯一，请用 --index 指定")
+    found_index = matches[0]
+    if index is not None and index != found_index:
+        raise ValueError(
+            f"index={index} 与指纹定位 {found_index} 不一致")
+    return found_index
+
+
+def _validate_target_index(index, entries: list, skey: str) -> None:
+    if index is None:
+        raise ValueError("须给 index 或 fingerprint 定位目标条目")
+    if not isinstance(index, int) or isinstance(index, bool) \
+            or not 0 <= index < len(entries):
+        raise ValueError(
+            f"index={index!r} 不在槽 {skey} 的 {len(entries)} 条内")
+
+
+def _resolve_target_kinds(kinds, hits: list) -> list:
+    """缺省取全部命中 kind；显式 kinds 校验合法性/命中/去重，空列表报错。"""
+    if kinds is None:
+        return list(hits)
+    target_kinds = []
+    for kind in kinds:
+        if kind not in KINDS:
+            raise ValueError(f"kind 非法: {kind!r}（可选 {KINDS}）")
+        if kind not in hits:
+            raise ValueError(
+                f"kind={kind} 本条没命中（命中 {hits}），不裁孤儿")
+        if kind not in target_kinds:
+            target_kinds.append(kind)
+    if not target_kinds:
+        raise ValueError("kinds 为空")
+    return target_kinds
+
+
+def _previous_verdicts(rows, skey: str, index: int, fp: str,
+                       target_kinds: list) -> dict:
+    previous = {}
+    for kind, (old_word, _row) in latest_verdicts(rows).get(
+            (skey, index, fp), {}).items():
+        if kind in target_kinds:
+            previous[kind] = old_word
+    return previous
+
+
 def adjudicate(root: Path | str, topic: str, key: str, *,
                verdict, actor: str, kinds=None, index: int | None = None,
                fingerprint: str = "", reason: str = "",
@@ -251,49 +305,16 @@ def adjudicate(root: Path | str, topic: str, key: str, *,
     skey = slot_key(key)
     entries = _all_entries(root, topic, skey)
     if fingerprint:
-        matches = [i for i, e in enumerate(entries)
-                   if entry_fingerprint(e) == fingerprint]
-        if not matches:
-            raise ValueError("指纹对不上任何条目（转录已变或目标不存在）")
-        if len(matches) > 1:
-            raise ValueError(
-                f"指纹命中 {len(matches)} 条不唯一，请用 --index 指定")
-        found_index = matches[0]
-        if index is not None and index != found_index:
-            raise ValueError(
-                f"index={index} 与指纹定位 {found_index} 不一致")
-        index = found_index
-    if index is None:
-        raise ValueError("须给 index 或 fingerprint 定位目标条目")
-    if not isinstance(index, int) or isinstance(index, bool) \
-            or not 0 <= index < len(entries):
-        raise ValueError(
-            f"index={index!r} 不在槽 {skey} 的 {len(entries)} 条内")
+        index = _locate_by_fingerprint(entries, fingerprint, index)
+    _validate_target_index(index, entries, skey)
     entry = entries[index]
     hits = hit_kinds_of(entry)
     if not hits:
         raise ValueError("目标条目没有 guardrail 命中，不裁决干净条目")
-    if kinds is None:
-        target_kinds = list(hits)
-    else:
-        target_kinds = []
-        for kind in kinds:
-            if kind not in KINDS:
-                raise ValueError(f"kind 非法: {kind!r}（可选 {KINDS}）")
-            if kind not in hits:
-                raise ValueError(
-                    f"kind={kind} 本条没命中（命中 {hits}），不裁孤儿")
-            if kind not in target_kinds:
-                target_kinds.append(kind)
-        if not target_kinds:
-            raise ValueError("kinds 为空")
+    target_kinds = _resolve_target_kinds(kinds, hits)
     fp = entry_fingerprint(entry)
     rows, _bad = read_adjudications(root, topic)
-    previous = {}
-    for kind, (old_word, _row) in latest_verdicts(rows).get(
-            (skey, index, fp), {}).items():
-        if kind in target_kinds:
-            previous[kind] = old_word
+    previous = _previous_verdicts(rows, skey, index, fp, target_kinds)
     row = {
         "schema_version": SCHEMA_VERSION,
         "at": now or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

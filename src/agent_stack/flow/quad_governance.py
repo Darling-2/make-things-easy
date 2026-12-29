@@ -146,36 +146,34 @@ def _needs_human(store, topic: str, unit_id: str, reason: str,
     return record
 
 
-def _apply_decision(store, topic: str, unit_id: str, escalation_id: str,
-                    decision: dict, *, who: str = "topic-manager") -> dict:
-    qs = QuadStore(store, topic)
-    action = str(decision.get("action") or "").strip()
-    reason = str(decision.get("reason") or decision.get("why") or "").strip()[:500]
-    if action not in GOVERNANCE_ACTIONS | FINAL_ACTIONS:
-        raise ValueError(f"未知治理动作：{action!r}")
-    circuit = budget_circuit_open(store, topic)
-    if circuit or action in FINAL_ACTIONS:
-        why = circuit or reason or "Topic Manager 判定无解"
-        # 停机上报：把升级决议标为 keep_failed（若仍 open）。
-        record = _escalation_record(qs, unit_id, escalation_id)
-        try:
-            QE.resolve(store, topic, unit_id, record["escalation_id"],
-                       decision="keep_failed",
-                       request_id=f"gov-{record['escalation_id']}"[:96],
-                       expected_rev=qs.load(unit_id).rev,
-                       expected_epoch=qs.load(unit_id).epoch,
-                       reason=why[:500], evidence=[], who=who)
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（升级已决议/冲突时仍上报人工）
-            qs.append_event(unit_id, {
-                "event": "unit.governance.keep_failed_skipped",
-                "why": f"{type(exc).__name__}: {exc}"[:240]})
-        _needs_human(store, topic, unit_id, why,
-                     action="escalate_human" if action == "escalate_human" else "keep_failed")
-        return {"ok": True, "status": "stopped_reported", "action": action,
-                "reason": why}
+def _stopped_report(qs, store, topic: str, unit_id: str,
+                   escalation_id: str, circuit, reason: str,
+                   action: str, who: str) -> dict:
+    """熔断/终局动作：决议 keep_failed 并上报人工。"""
+    why = circuit or reason or "Topic Manager 判定无解"
+    # 停机上报：把升级决议标为 keep_failed（若仍 open）。
     record = _escalation_record(qs, unit_id, escalation_id)
-    # 先把失败 Unit（及相连失败单元）按既有升级协议受控重开，再由治理指令
-    # 在安全点注入约束/剪枝/改粒度/拍板。
+    try:
+        QE.resolve(store, topic, unit_id, record["escalation_id"],
+                   decision="keep_failed",
+                   request_id=f"gov-{record['escalation_id']}"[:96],
+                   expected_rev=qs.load(unit_id).rev,
+                   expected_epoch=qs.load(unit_id).epoch,
+                   reason=why[:500], evidence=[], who=who)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（升级已决议/冲突时仍上报人工）
+        qs.append_event(unit_id, {
+            "event": "unit.governance.keep_failed_skipped",
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+    _needs_human(store, topic, unit_id, why,
+                 action="escalate_human" if action == "escalate_human"
+                 else "keep_failed")
+    return {"ok": True, "status": "stopped_reported", "action": action,
+            "reason": why}
+
+
+def _reopen_failed_unit(qs, store, topic: str, unit_id: str,
+                         record: dict, reason: str, action: str, who: str):
+    """先按既有升级协议受控重开失败 Unit；CAS 冲突时返回失败结果。"""
     try:
         QE.resolve(store, topic, unit_id, record["escalation_id"],
                    decision="reopen",
@@ -183,11 +181,17 @@ def _apply_decision(store, topic: str, unit_id: str, escalation_id: str,
                    expected_rev=qs.load(unit_id).rev,
                    expected_epoch=qs.load(unit_id).epoch,
                    reason=f"Topic Manager 治理重开：{reason or action}"[:500],
-                   evidence=[f"nodes/{unit_id}/escalations/{record['escalation_id']}.json"],
+                   evidence=[f"nodes/{unit_id}/escalations/"
+                             f"{record['escalation_id']}.json"],
                    who=who)
     except QE.QuadEscalationConflict as exc:
-        return {"ok": False, "status": "reopen_conflict", "error": str(exc)[:300]}
-    payload = {
+        return {"ok": False, "status": "reopen_conflict",
+                "error": str(exc)[:300]}
+    return None
+
+
+def _governance_payload(decision: dict, reason: str) -> dict:
+    return {
         "instruction": str(decision.get("instruction") or decision.get("prompt")
                            or reason or ""),
         "target_units": list(decision.get("target_units") or []),
@@ -203,6 +207,28 @@ def _apply_decision(store, topic: str, unit_id: str, escalation_id: str,
         "absorbed_id": str(decision.get("absorbed_id") or ""),
         "share": decision.get("share"),
     }
+
+
+def _apply_decision(store, topic: str, unit_id: str, escalation_id: str,
+                    decision: dict, *, who: str = "topic-manager") -> dict:
+    qs = QuadStore(store, topic)
+    action = str(decision.get("action") or "").strip()
+    reason = str(decision.get("reason") or decision.get("why") or "").strip()[:500]
+    if action not in GOVERNANCE_ACTIONS | FINAL_ACTIONS:
+        raise ValueError(f"未知治理动作：{action!r}")
+    circuit = budget_circuit_open(store, topic)
+    if circuit or action in FINAL_ACTIONS:
+        return _stopped_report(
+            qs, store, topic, unit_id, escalation_id, circuit, reason,
+            action, who)
+    record = _escalation_record(qs, unit_id, escalation_id)
+    # 先把失败 Unit（及相连失败单元）按既有升级协议受控重开，再由治理指令
+    # 在安全点注入约束/剪枝/改粒度/拍板。
+    conflict = _reopen_failed_unit(
+        qs, store, topic, unit_id, record, reason, action, who)
+    if conflict is not None:
+        return conflict
+    payload = _governance_payload(decision, reason)
     directive = QI.submit_governance(
         store, topic, unit_id, action, payload,
         request_id=f"gov-{record['escalation_id']}-{action}"[:96], who=who)
@@ -250,6 +276,101 @@ def handle_escalation(store, topic: str, unit_id: str, escalation_id: str = "",
     return out
 
 
+def _manager_propose(row: dict, llm):
+    """请 Manager 对整条请求 JSON 出决策；不可用时返回 (None, 错误结果)。"""
+    try:
+        from agent_stack.agents.manager import Manager
+        decision = Manager().propose_governance(
+            json.dumps(row, ensure_ascii=False, sort_keys=True), llm=llm)
+        return decision, None
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（管理者不可用保留请求待重试）
+        return None, {"ok": False, "status": "manager_unavailable",
+                      "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def _resolve_escalation_request(store, topic: str, row: dict,
+                                decision, llm, who: str) -> dict:
+    ticket = row.get("ticket") or {}
+    return handle_escalation(
+        store, topic, str(row.get("unit_id") or ""),
+        str(ticket.get("escalation_id") or ""), decision=decision,
+        llm=llm, who=who)
+
+
+def _resolve_contract_request(store, topic: str, row: dict,
+                              decision, llm, who: str) -> dict:
+    ticket = row.get("ticket") or {}
+    cr_id = str(ticket.get("cr_id") or "")
+    parent_id = str(ticket.get("parent_id") or row.get("unit_id") or "")
+    if decision is None:
+        decision, err = _manager_propose(row, llm)
+        if err is not None:
+            return err
+    approve = bool(decision.get("approve", False))
+    try:
+        from agent_stack.flow import quad_contracts as QC
+        saved = QC.resolve_contract_cr(
+            QuadStore(store, topic), parent_id, cr_id, approve=approve,
+            reason=str(decision.get("reason") or "Topic Manager 拍板"),
+            actor=who)
+        return {"ok": True, "status": "contract_arbitrated",
+                "cr_id": cr_id, "approve": approve,
+                "new_version": saved.get("new_version")}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（仲裁失败保留请求待重试）
+        return {"ok": False, "status": "arbitrate_failed",
+                "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def _resolve_reject_limit_request(store, topic: str, request_id: str,
+                                  row: dict, decision, llm, who: str) -> dict:
+    # 打回触顶：安全点已暂停；交给管理者决定重拆/改粒度或最终上报。
+    unit_id = str(row.get("unit_id") or "")
+    if decision is None:
+        decision, err = _manager_propose(row, llm)
+        if err is not None:
+            return err
+    action = str(decision.get("action") or "prune_and_replan")
+    if action in FINAL_ACTIONS or budget_circuit_open(store, topic):
+        out = {"ok": True, "status": "stopped_reported", "action": action}
+        _needs_human(store, topic, unit_id,
+                     str(decision.get("reason") or "打回触顶且无解"),
+                     action=action)
+        return out
+    if action not in GOVERNANCE_ACTIONS:
+        action = "prune_and_replan"
+    payload = {
+        "instruction": str(decision.get("instruction")
+                           or decision.get("reason")
+                           or "打回触顶，重拆或改粒度"),
+        "target_units": list(decision.get("target_units") or []),
+        "split": decision.get("split"),
+        "merge_units": list(decision.get("merge_units") or []),
+    }
+    directive = QI.submit_governance(
+        store, topic, unit_id, action, payload,
+        request_id=f"gov-{request_id}-{action}"[:96], who=who)
+    return {"ok": True, "status": "governance_queued",
+            "action": action, "request_id": directive["request_id"]}
+
+
+_RETRYABLE_REQUEST_STATUSES = {
+    "manager_unavailable", "arbitrate_failed", "poll_error",
+    "reopen_conflict"}
+
+
+def _finalize_request(store, topic: str, request_id: str, row: dict,
+                       out: dict) -> None:
+    if out.get("ok"):
+        status = "handled"
+    elif str(out.get("status") or "") in _RETRYABLE_REQUEST_STATUSES:
+        # 可重试失败（管理者暂时不可用/协议异常/仲裁异常）不能把请求
+        # 标成终态 failed，否则下一班巡检只轮询 pending，请求永远丢失。
+        status = str(row.get("status") or "pending")
+    else:
+        status = "failed"
+    _update_request(store, topic, request_id, status=status, result=out)
+
+
 def resolve_request(store, topic: str, request_id: str, *,
                     decision: dict | None = None, llm=None,
                     who: str = "topic-manager") -> dict:
@@ -262,85 +383,17 @@ def resolve_request(store, topic: str, request_id: str, *,
         return {"ok": True, "status": row.get("status"), "cached": True}
     kind = str(row.get("kind") or "")
     if kind == "escalation":
-        ticket = row.get("ticket") or {}
-        out = handle_escalation(
-            store, topic, str(row.get("unit_id") or ""),
-            str(ticket.get("escalation_id") or ""), decision=decision,
-            llm=llm, who=who)
+        out = _resolve_escalation_request(
+            store, topic, row, decision, llm, who)
     elif kind == "contract_stalemate":
-        ticket = row.get("ticket") or {}
-        cr_id = str(ticket.get("cr_id") or "")
-        parent_id = str(ticket.get("parent_id") or row.get("unit_id") or "")
-        if decision is None:
-            try:
-                from agent_stack.agents.manager import Manager
-                material = json.dumps(row, ensure_ascii=False, sort_keys=True)
-                decision = Manager().propose_governance(material, llm=llm)
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（管理者不可用保留请求）
-                return {"ok": False, "status": "manager_unavailable",
-                        "error": f"{type(exc).__name__}: {exc}"[:300]}
-        approve = bool(decision.get("approve", False))
-        try:
-            from agent_stack.flow import quad_contracts as QC
-            saved = QC.resolve_contract_cr(
-                QuadStore(store, topic), parent_id, cr_id, approve=approve,
-                reason=str(decision.get("reason") or "Topic Manager 拍板"),
-                actor=who)
-            out = {"ok": True, "status": "contract_arbitrated",
-                   "cr_id": cr_id, "approve": approve,
-                   "new_version": saved.get("new_version")}
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（仲裁失败保留请求待重试）
-            return {"ok": False, "status": "arbitrate_failed",
-                    "error": f"{type(exc).__name__}: {exc}"[:300]}
+        out = _resolve_contract_request(
+            store, topic, row, decision, llm, who)
     elif kind == "reject_limit":
-        # 打回触顶：安全点已暂停；交给管理者决定重拆/改粒度或最终上报。
-        unit_id = str(row.get("unit_id") or "")
-        if decision is None:
-            try:
-                from agent_stack.agents.manager import Manager
-                decision = Manager().propose_governance(
-                    json.dumps(row, ensure_ascii=False, sort_keys=True), llm=llm)
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（管理者不可用保留暂停）
-                return {"ok": False, "status": "manager_unavailable",
-                        "error": f"{type(exc).__name__}: {exc}"[:300]}
-        action = str(decision.get("action") or "prune_and_replan")
-        if action in FINAL_ACTIONS or budget_circuit_open(store, topic):
-            out = {"ok": True, "status": "stopped_reported",
-                   "action": action}
-            _needs_human(store, topic, unit_id,
-                         str(decision.get("reason") or "打回触顶且无解"),
-                         action=action)
-        else:
-            if action not in GOVERNANCE_ACTIONS:
-                action = "prune_and_replan"
-            payload = {
-                "instruction": str(decision.get("instruction")
-                                   or decision.get("reason") or "打回触顶，重拆或改粒度"),
-                "target_units": list(decision.get("target_units") or []),
-                "split": decision.get("split"),
-                "merge_units": list(decision.get("merge_units") or []),
-            }
-            directive = QI.submit_governance(
-                store, topic, unit_id, action, payload,
-                request_id=f"gov-{request_id}-{action}"[:96], who=who)
-            out = {"ok": True, "status": "governance_queued",
-                   "action": action, "request_id": directive["request_id"]}
+        out = _resolve_reject_limit_request(
+            store, topic, request_id, row, decision, llm, who)
     else:
         out = {"ok": False, "status": "unknown_kind", "kind": kind}
-    if out.get("ok"):
-        _update_request(store, topic, request_id,
-                        status="handled", result=out)
-    elif str(out.get("status") or "") in {
-            "manager_unavailable", "arbitrate_failed", "poll_error",
-            "reopen_conflict"}:
-        # 可重试失败（管理者暂时不可用/协议异常/仲裁异常）不能把请求
-        # 标成终态 failed，否则下一班巡检只轮询 pending，请求永远丢失。
-        _update_request(store, topic, request_id,
-                        status=str(row.get("status") or "pending"),
-                        result=out)
-    else:
-        _update_request(store, topic, request_id,
-                        status="failed", result=out)
+    _finalize_request(store, topic, request_id, row, out)
     return out
 
 

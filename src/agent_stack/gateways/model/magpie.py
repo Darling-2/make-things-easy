@@ -227,38 +227,54 @@ def _norm_rest(raw: dict, *, provider: str = "", key: str = "") -> dict:
     }
 
 
+def _provider_rows(payload) -> list:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        if isinstance(payload.get("providers"), list):
+            return payload["providers"]
+        if isinstance(payload.get("data"), list):
+            return payload["data"]
+    return []
+
+
+def _key_rests(ki, pid: str) -> list[dict]:
+    out: list[dict] = []
+    if not isinstance(ki, dict):
+        return out
+    rest = ki.get("rest") or ki.get("Rest")
+    if isinstance(rest, dict):
+        out.append(_norm_rest(rest, provider=pid,
+                              key=str(ki.get("key") or rest.get("key") or "")))
+    for r in ki.get("rests") or ki.get("Rests") or []:
+        if isinstance(r, dict):
+            out.append(_norm_rest(r, provider=pid,
+                                  key=str(ki.get("key") or "")))
+    return out
+
+
+def _account_rests(acc, pid: str) -> list[dict]:
+    out: list[dict] = []
+    if not isinstance(acc, dict):
+        return out
+    for account, items in acc.items():
+        for r in items if isinstance(items, list) else []:
+            if isinstance(r, dict):
+                out.append(_norm_rest(r, provider=pid, key=str(account)))
+    return out
+
+
 def _rests_from_providers(payload) -> list[dict]:
     """从 `/api/providers` 响应里抽所有 KeyRest（对形状宽容，缺字段忽略）。"""
-    rows: list = []
-    if isinstance(payload, list):
-        rows = payload
-    elif isinstance(payload, dict):
-        if isinstance(payload.get("providers"), list):
-            rows = payload["providers"]
-        elif isinstance(payload.get("data"), list):
-            rows = payload["data"]
     out: list[dict] = []
-    for row in rows:
+    for row in _provider_rows(payload):
         if not isinstance(row, dict):
             continue
         pid = str(row.get("id") or row.get("name") or "")
         for ki in row.get("keyList") or row.get("key_list") or []:
-            if not isinstance(ki, dict):
-                continue
-            rest = ki.get("rest") or ki.get("Rest")
-            if isinstance(rest, dict):
-                out.append(_norm_rest(rest, provider=pid,
-                                      key=str(ki.get("key") or rest.get("key") or "")))
-            for r in ki.get("rests") or ki.get("Rests") or []:
-                if isinstance(r, dict):
-                    out.append(_norm_rest(r, provider=pid,
-                                          key=str(ki.get("key") or "")))
+            out.extend(_key_rests(ki, pid))
         acc = row.get("accountRests") or row.get("account_rests") or {}
-        if isinstance(acc, dict):
-            for account, items in acc.items():
-                for r in items if isinstance(items, list) else []:
-                    if isinstance(r, dict):
-                        out.append(_norm_rest(r, provider=pid, key=str(account)))
+        out.extend(_account_rests(acc, pid))
     return out
 
 

@@ -352,6 +352,56 @@ def _notify(msg: str, event: str, dedupe_h: int = 24) -> None:
 
 # ── 主流程 ──────────────────────────────────────────────────
 
+def _record_heal_outcome(r: dict, sig: str, at: str, pkg_l: str) -> None:
+    """dry-run 之后按 outcome 落台账/通知/待人工；顺序与原内联分支一致。"""
+    oc = r.get("outcome")
+    if oc == "healed":
+        receipt = {"at": at, "pkg": r["pkg"], "outcome": "healed",
+                   "from": r["from"], "to": r["to"],
+                   "verify": r.get("verify") or []}
+        _append_ledger(SELFHEAL_LEDGER, receipt)
+        note = ("供应链自愈：{pkg} 已升级 {f}→{t}，验证链全过"
+                "（重启健康+复扫清零）".format(pkg=r["pkg"], f=r["from"], t=r["to"]))
+        _resolve_needs_human_for(sig, note, "autonomous-selfheal")
+        _notify(f"🟢 供应链自愈：{r['pkg']} {r['from']}→{r['to']}（验证链全过）",
+                event="selfheal:ok", dedupe_h=1)
+    elif oc == "blocked":
+        moved = _remove_needs_human_row(sig, None)
+        entry = {"at": at, "pkg": r["pkg"], "want": r.get("to") or "",
+                 "blocker": (r.get("blocker") or "")[-300:],
+                 "since": at, "attempts": 0,
+                 "moved_from_needs_human": moved or {},
+                 "why": "依赖解析不可解（上游 pin 阻塞）——自动盯梢，解锁即自愈"}
+        _append_ledger(WATCH_LEDGER, entry)
+        print(f"    ↳ 转 {WATCH_LEDGER} 盯梢（不再占待人工卡）")
+        _notify(f"⏳ 供应链：{r['pkg']} 升级被上游阻塞，转自动盯梢\n"
+                f"阻塞：{(r.get('blocker') or '')[-160:]}",
+                event="selfheal:watch", dedupe_h=168)
+    elif oc == "failed":
+        _append_ledger(SELFHEAL_LEDGER, {"at": at, "pkg": r["pkg"],
+                                         "outcome": "failed",
+                                         "stage": r.get("stage") or "",
+                                         "why": (r.get("why") or "")[:300]})
+        fails = _consecutive_failures(pkg_l.split("==")[0])
+        if fails >= FAIL_LIMIT:
+            rec = {"at": at, "sig": "selfheal-fail-" + pkg_l.split("==")[0].lower(),
+                   "problem": f"供应链自愈连续 {fails} 次失败：{r['pkg']}",
+                   "reason": "自动升级+回滚已按预案执行，仍不能收敛——"
+                             "按全自愈口径，此时才轮到人",
+                   "needs": "看 ~/life/selfheal.jsonl 最近失败原因，决定人工介入方式",
+                   "evidence": [f"stage={r.get('stage')}", (r.get("why") or "")[-160:]]}
+            _append_ledger(NEEDS_HUMAN, rec)
+            _notify(f"🔴 供应链自愈失败×{fails}：{r['pkg']}\n"
+                    f"{(r.get('why') or '')[-160:]}",
+                    event="selfheal:fail", dedupe_h=72)
+    elif oc == "escalate":
+        rec = {"at": at, "sig": "selfheal-esc-" + pkg_l.split("==")[0].lower(),
+               "problem": f"供应链 CRITICAL 无法自愈：{r['pkg']}",
+               "reason": str(r.get("why") or "")[:300],
+               "needs": "按 why 里的缺口决定：补清单映射 / 人工升级 / 认风险"}
+        _append_ledger(NEEDS_HUMAN, rec)
+
+
 def cmd_heal(dry: bool = False) -> int:
     try:
         targets, sig, ncomp = _scan_targets()
@@ -378,51 +428,7 @@ def cmd_heal(dry: bool = False) -> int:
         if dry:
             continue
         at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if oc == "healed":
-            receipt = {"at": at, "pkg": r["pkg"], "outcome": "healed",
-                       "from": r["from"], "to": r["to"],
-                       "verify": r.get("verify") or []}
-            _append_ledger(SELFHEAL_LEDGER, receipt)
-            note = ("供应链自愈：{pkg} 已升级 {f}→{t}，验证链全过"
-                    "（重启健康+复扫清零）".format(pkg=r["pkg"], f=r["from"], t=r["to"]))
-            _resolve_needs_human_for(sig, note, "autonomous-selfheal")
-            _notify(f"🟢 供应链自愈：{r['pkg']} {r['from']}→{r['to']}（验证链全过）",
-                    event="selfheal:ok", dedupe_h=1)
-        elif oc == "blocked":
-            moved = _remove_needs_human_row(sig, None)
-            entry = {"at": at, "pkg": r["pkg"], "want": r.get("to") or "",
-                     "blocker": (r.get("blocker") or "")[-300:],
-                     "since": at, "attempts": 0,
-                     "moved_from_needs_human": moved or {},
-                     "why": "依赖解析不可解（上游 pin 阻塞）——自动盯梢，解锁即自愈"}
-            _append_ledger(WATCH_LEDGER, entry)
-            print(f"    ↳ 转 {WATCH_LEDGER} 盯梢（不再占待人工卡）")
-            _notify(f"⏳ 供应链：{r['pkg']} 升级被上游阻塞，转自动盯梢\n"
-                    f"阻塞：{(r.get('blocker') or '')[-160:]}",
-                    event="selfheal:watch", dedupe_h=168)
-        elif oc == "failed":
-            _append_ledger(SELFHEAL_LEDGER, {"at": at, "pkg": r["pkg"],
-                                             "outcome": "failed",
-                                             "stage": r.get("stage") or "",
-                                             "why": (r.get("why") or "")[:300]})
-            fails = _consecutive_failures(pkg_l.split("==")[0])
-            if fails >= FAIL_LIMIT:
-                rec = {"at": at, "sig": "selfheal-fail-" + pkg_l.split("==")[0].lower(),
-                       "problem": f"供应链自愈连续 {fails} 次失败：{r['pkg']}",
-                       "reason": "自动升级+回滚已按预案执行，仍不能收敛——"
-                                 "按全自愈口径，此时才轮到人",
-                       "needs": "看 ~/life/selfheal.jsonl 最近失败原因，决定人工介入方式",
-                       "evidence": [f"stage={r.get('stage')}", (r.get("why") or "")[-160:]]}
-                _append_ledger(NEEDS_HUMAN, rec)
-                _notify(f"🔴 供应链自愈失败×{fails}：{r['pkg']}\n"
-                        f"{(r.get('why') or '')[-160:]}",
-                        event="selfheal:fail", dedupe_h=72)
-        elif oc == "escalate":
-            rec = {"at": at, "sig": "selfheal-esc-" + pkg_l.split("==")[0].lower(),
-                   "problem": f"供应链 CRITICAL 无法自愈：{r['pkg']}",
-                   "reason": str(r.get("why") or "")[:300],
-                   "needs": "按 why 里的缺口决定：补清单映射 / 人工升级 / 认风险"}
-            _append_ledger(NEEDS_HUMAN, rec)
+        _record_heal_outcome(r, sig, at, pkg_l)
     return 0
 
 

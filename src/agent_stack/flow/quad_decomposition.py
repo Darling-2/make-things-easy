@@ -386,60 +386,68 @@ def _check_dependency_cycles(children: list, deps_by_child: dict,
         _visit(node)
 
 
+def _validate_single_aspect(aspect, i: int, names: list[str], *,
+                            aspect_ids: set, aspect_kinds: set, owned: set,
+                            bad: list[str], warn) -> None:
+    if not isinstance(aspect, dict):
+        bad.append(f"第 {i} 个 aspect 不是对象")
+        return
+    aid = _text(aspect.get("id"))
+    label = aid or f"第 {i} 个 aspect"
+    if not aid:
+        warn(f"{label} 缺 id（软提示，不阻塞）")
+    elif aid in aspect_ids:
+        warn(f"aspect id 重复：{aid}（软提示，不阻塞）")
+    else:
+        aspect_ids.add(aid)
+    kind = _text(aspect.get("kind")).lower()
+    if kind not in ASPECT_KINDS:
+        warn(f"{label} 的 kind={kind!r} 不在项目解剖词表（软提示，不阻塞）")
+    else:
+        aspect_kinds.add(kind)
+    question = _text(aspect.get("question"))
+    if not question:
+        bad.append(f"{label} 缺 question（这个方面要回答/准备什么）")
+    elif len(question) > MAX_QUESTION:
+        warn(f"{label} 的 question 超过 {MAX_QUESTION} 字符（建议收敛，不阻塞）")
+    status = _text(aspect.get("status")).lower()
+    if status not in ASPECT_STATUSES:
+        warn(f"{label} 的 status={status!r} 不在 {sorted(ASPECT_STATUSES)}"
+             "（软提示，不阻塞）")
+        return
+    owner = _text(aspect.get("owner"))
+    evidence = _text(aspect.get("evidence"))
+    if len(evidence) > MAX_EVIDENCE:
+        warn(f"{label} 的 evidence 超过 {MAX_EVIDENCE} 字符（建议收敛，不阻塞）")
+    if status == "covered_by_child":
+        if not owner:
+            warn(f"{label} 标为 covered_by_child 但缺 owner（软提示，不阻塞）")
+        elif owner not in names:
+            warn(f"{label} 的 owner={owner!r} 不是本次 children 的 name"
+                 "（软提示，不阻塞）")
+        else:
+            owned.add(owner)
+    elif status == "covered_by_parent":
+        if len(evidence) < _MIN_REASON:
+            warn(f"{label} 标为 covered_by_parent 但没写清父级如何验收"
+                 "（软提示，不阻塞）")
+    elif status == "resolved":
+        if len(evidence) < _MIN_REASON:
+            warn(f"{label} 标为 resolved 但没有可核对 evidence（软提示，不阻塞）")
+    else:  # not_applicable
+        if len(evidence) < _MIN_REASON:
+            warn(f"{label} 标为 not_applicable 但没写理由（软提示，不阻塞）")
+
+
 def _check_aspects(aspects: list, names: list[str], bad: list[str], warn) -> tuple[set[str], list]:
     """校验 aspects 覆盖矩阵（大部分只 warn，缺 question 等硬拒）。"""
     aspect_ids: set[str] = set()
     aspect_kinds: set[str] = set()
     owned: set[str] = set()
     for i, aspect in enumerate(aspects, 1):
-        if not isinstance(aspect, dict):
-            bad.append(f"第 {i} 个 aspect 不是对象")
-            continue
-        aid = _text(aspect.get("id"))
-        label = aid or f"第 {i} 个 aspect"
-        if not aid:
-            warn(f"{label} 缺 id（软提示，不阻塞）")
-        elif aid in aspect_ids:
-            warn(f"aspect id 重复：{aid}（软提示，不阻塞）")
-        else:
-            aspect_ids.add(aid)
-        kind = _text(aspect.get("kind")).lower()
-        if kind not in ASPECT_KINDS:
-            warn(f"{label} 的 kind={kind!r} 不在项目解剖词表（软提示，不阻塞）")
-        else:
-            aspect_kinds.add(kind)
-        question = _text(aspect.get("question"))
-        if not question:
-            bad.append(f"{label} 缺 question（这个方面要回答/准备什么）")
-        elif len(question) > MAX_QUESTION:
-            warn(f"{label} 的 question 超过 {MAX_QUESTION} 字符（建议收敛，不阻塞）")
-        status = _text(aspect.get("status")).lower()
-        if status not in ASPECT_STATUSES:
-            warn(f"{label} 的 status={status!r} 不在 {sorted(ASPECT_STATUSES)}"
-                 "（软提示，不阻塞）")
-            continue
-        owner = _text(aspect.get("owner"))
-        evidence = _text(aspect.get("evidence"))
-        if len(evidence) > MAX_EVIDENCE:
-            warn(f"{label} 的 evidence 超过 {MAX_EVIDENCE} 字符（建议收敛，不阻塞）")
-        if status == "covered_by_child":
-            if not owner:
-                warn(f"{label} 标为 covered_by_child 但缺 owner（软提示，不阻塞）")
-            elif owner not in names:
-                warn(f"{label} 的 owner={owner!r} 不是本次 children 的 name"
-                     "（软提示，不阻塞）")
-            else:
-                owned.add(owner)
-        elif status == "covered_by_parent":
-            if len(evidence) < _MIN_REASON:
-                warn(f"{label} 标为 covered_by_parent 但没写清父级如何验收"
-                     "（软提示，不阻塞）")
-        elif status == "resolved":
-            if len(evidence) < _MIN_REASON:
-                warn(f"{label} 标为 resolved 但没有可核对 evidence（软提示，不阻塞）")
-        else:  # not_applicable
-            if len(evidence) < _MIN_REASON:
-                warn(f"{label} 标为 not_applicable 但没写理由（软提示，不阻塞）")
+        _validate_single_aspect(
+            aspect, i, names, aspect_ids=aspect_ids,
+            aspect_kinds=aspect_kinds, owned=owned, bad=bad, warn=warn)
     if names and aspects:
         orphans = [name for name in names if name not in owned]
         if orphans:

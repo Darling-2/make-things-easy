@@ -444,11 +444,11 @@ def cohen_kappa(votes: list[tuple[int, int]]) -> float | None:
     return (po - pe) / (1.0 - pe)
 
 
-def cmd_check(a) -> int:
-    """双标注一致性检查（R4 双标注+仲裁流程的脚本面，语义见 docstring）。"""
-    path = Path(a.csv).expanduser()
-    problems: list[str] = []
-    ann: dict[str, dict[tuple[str, str], set[str]]] = {}
+def _load_check_csv(path: Path):
+    """读取并校验一致性检查 CSV；列缺失或读失败时打印原因并返回 None。
+
+    成功返回 (rows, pat_field)，pat_field 为 mast_pattern 或 mode_id 列名。
+    """
     try:
         with open(path, encoding="utf-8", newline="") as f:
             rd = csv.DictReader(f)
@@ -456,18 +456,27 @@ def cmd_check(a) -> int:
             if "annotator" not in fields:
                 print("mast-annotate check：CSV 缺 annotator 列",
                       file=sys.stderr)
-                return 2
+                return None
             pat_field = ("mast_pattern" if "mast_pattern" in fields
                          else "mode_id" if "mode_id" in fields else "")
             if not pat_field:
                 print("mast-annotate check：CSV 缺 mast_pattern/mode_id 列",
                       file=sys.stderr)
-                return 2
+                return None
             rows = list(rd)
     except OSError as exc:
         print(f"mast-annotate check：CSV 读不到：{type(exc).__name__}",
               file=sys.stderr)
-        return 2
+        return None
+    return rows, pat_field
+
+
+def _collect_check_annotations(
+    rows: list[dict], pat_field: str
+) -> tuple[dict[str, dict[tuple[str, str], set[str]]], list[str]]:
+    """逐行归集双标注；缺标注人/模式非法/类别不一致等问题进 problems。"""
+    problems: list[str] = []
+    ann: dict[str, dict[tuple[str, str], set[str]]] = {}
     for i, r in enumerate(rows, 2):
         name = str(r.get("annotator") or "").strip()
         if not name:
@@ -489,16 +498,11 @@ def cmd_check(a) -> int:
                             "不一致")
             continue
         ann.setdefault(name, {}).setdefault(key, set()).add(pat)
-    if problems:
-        for p in problems[:20]:
-            print(f"  ✗ {p}", file=sys.stderr)
-        return 2
-    if len(ann) != 2:
-        print(f"mast-annotate check：需要恰好两份标注，实得 "
-              f"{sorted(ann) or '[]'}（双标注+仲裁是 R4 的流程）",
-              file=sys.stderr)
-        return 2
-    name_a, name_b = sorted(ann)
+    return ann, problems
+
+
+def _pair_agreement(ann: dict, name_a: str, name_b: str):
+    """对齐两份标注的 key，统计组级一致/分歧并展开成 kappa 二值投票。"""
     keys = sorted(set(ann[name_a]) | set(ann[name_b]))
     votes: list[tuple[int, int]] = []
     divergences: list[tuple[tuple[str, str], set, set]] = []
@@ -512,8 +516,14 @@ def cmd_check(a) -> int:
             divergences.append((key, sa, sb))
         for pid in sorted(MAST_PATTERNS):
             votes.append((1 if pid in sa else 0, 1 if pid in sb else 0))
+    return keys, votes, divergences, agree
+
+
+def _print_check_report(path: Path, name_a: str, name_b: str,
+                       keys: list, agree: int, kappa: float | None,
+                       divergences: list) -> int:
+    """打印一致性报告；有分歧返回 1（提示仲裁），否则返回 0。"""
     rate = (agree / len(keys)) if keys else None
-    kappa = cohen_kappa(votes)
     print(f"mast-annotate check：{path}")
     print(f"  标注人：{name_a} vs {name_b}；可比组 {len(keys)}"
           "（run_id×defect_ref）")
@@ -529,6 +539,30 @@ def cmd_check(a) -> int:
         return 1
     print("  → 无分歧")
     return 0
+
+
+def cmd_check(a) -> int:
+    """双标注一致性检查（R4 双标注+仲裁流程的脚本面，语义见 docstring）。"""
+    path = Path(a.csv).expanduser()
+    loaded = _load_check_csv(path)
+    if loaded is None:
+        return 2
+    rows, pat_field = loaded
+    ann, problems = _collect_check_annotations(rows, pat_field)
+    if problems:
+        for p in problems[:20]:
+            print(f"  ✗ {p}", file=sys.stderr)
+        return 2
+    if len(ann) != 2:
+        print(f"mast-annotate check：需要恰好两份标注，实得 "
+              f"{sorted(ann) or '[]'}（双标注+仲裁是 R4 的流程）",
+              file=sys.stderr)
+        return 2
+    name_a, name_b = sorted(ann)
+    keys, votes, divergences, agree = _pair_agreement(ann, name_a, name_b)
+    kappa = cohen_kappa(votes)
+    return _print_check_report(path, name_a, name_b, keys, agree,
+                               kappa, divergences)
 
 
 # ── annotate CLI ──────────────────────────────────────────────

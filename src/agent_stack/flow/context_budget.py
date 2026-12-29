@@ -103,6 +103,60 @@ def _handoff_source(row: dict) -> dict:
     return src if isinstance(src, dict) else {}
 
 
+def _verification_entry(item: dict, item_chars: int) -> tuple[dict, int]:
+    entry = {}
+    truncated_chars = 0
+    for key, cap in (("task_id", 60), ("status", 40),
+                     ("verify", item_chars), ("commit", 64),
+                     ("model", 80), ("error", item_chars)):
+        value = str(item.get(key) or "")
+        if value:
+            if len(value) > cap:
+                truncated_chars += len(value) - cap
+            entry[key] = _clip(value, cap)
+    return entry, truncated_chars
+
+
+def _plain_handoff_item(item, item_chars: int) -> tuple[str, int]:
+    text = item if isinstance(item, str) else json.dumps(
+        item, ensure_ascii=False, sort_keys=True, default=str)
+    truncated_chars = len(text) - item_chars if len(text) > item_chars else 0
+    return _clip(text, item_chars), truncated_chars
+
+
+def _bound_handoff_field(field_name: str, raw, item_limit: int,
+                         item_chars: int, verification_limit: int
+                         ) -> tuple[list, list, int]:
+    if isinstance(raw, (str, dict)):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raw = [raw]
+    limit = verification_limit if field_name == "verification" else item_limit
+    kept: list = []
+    truncated_chars = 0
+    for item in raw[:max(0, limit)]:
+        if field_name == "verification" and isinstance(item, dict):
+            entry, cut = _verification_entry(item, item_chars)
+            kept.append(entry)
+            truncated_chars += cut
+        else:
+            clipped, cut = _plain_handoff_item(item, item_chars)
+            kept.append(clipped)
+            truncated_chars += cut
+    return raw, kept, truncated_chars
+
+
+def _handoff_trace_detail(dropped: int, truncated_chars: int) -> dict | None:
+    if not (dropped or truncated_chars):
+        return None
+    detail: dict = {}
+    if dropped:
+        detail["dropped"] = dropped
+    if truncated_chars:
+        detail["truncated_chars"] = truncated_chars
+    return detail
+
+
 def _bounded_handoff(row: dict, item_limit: int, item_chars: int,
                      verification_limit: int) -> tuple[dict, dict]:
     """有界 typed handoff + 截断留痕（dropped/truncated 不静默）。
@@ -118,41 +172,15 @@ def _bounded_handoff(row: dict, item_limit: int, item_chars: int,
     out: dict = {}
     trace: dict = {}
     for field_name in HANDOFF_FIELDS:
-        raw = src.get(field_name) or []
-        if isinstance(raw, (str, dict)):
-            raw = [raw]
-        if not isinstance(raw, list):
-            raw = [raw]
-        limit = verification_limit if field_name == "verification" else item_limit
-        kept: list = []
-        truncated_chars = 0
-        for item in raw[:max(0, limit)]:
-            if field_name == "verification" and isinstance(item, dict):
-                entry = {}
-                for key, cap in (("task_id", 60), ("status", 40),
-                                 ("verify", item_chars), ("commit", 64),
-                                 ("model", 80), ("error", item_chars)):
-                    value = str(item.get(key) or "")
-                    if value:
-                        if len(value) > cap:
-                            truncated_chars += len(value) - cap
-                        entry[key] = _clip(value, cap)
-                kept.append(entry)
-            else:
-                text = item if isinstance(item, str) else json.dumps(
-                    item, ensure_ascii=False, sort_keys=True, default=str)
-                if len(text) > item_chars:
-                    truncated_chars += len(text) - item_chars
-                kept.append(_clip(text, item_chars))
+        raw, kept, truncated_chars = _bound_handoff_field(
+            field_name, src.get(field_name) or [], item_limit, item_chars,
+            verification_limit)
         if kept:
             out[field_name] = kept
         dropped = max(0, len(raw) - len(kept))
-        if dropped or truncated_chars:
-            trace[field_name] = {}
-            if dropped:
-                trace[field_name]["dropped"] = dropped
-            if truncated_chars:
-                trace[field_name]["truncated_chars"] = truncated_chars
+        detail = _handoff_trace_detail(dropped, truncated_chars)
+        if detail is not None:
+            trace[field_name] = detail
     # complete/incomplete 口径随行：父级不能把未 complete 的交接
     # 当成已完成整合（缺 risks/open_questions 等由 incomplete_reasons 说明）。
     if "complete" in src and (out or src.get("incomplete_reasons")
@@ -214,17 +242,7 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
     return out
 
 
-def bounded_child_results(results: list[dict], *,
-                          max_chars: int | None = None,
-                          per_child_max: int | None = None,
-                          model: str = "") -> list[dict]:
-    """返回可安全放进父级 prompt 的子交付摘要。
-
-    保留每个子节点的身份与（预算内的）工件引用；只压缩 summary 和元数据。
-    全量内容由调用方写到 `child_deliverables.json`，并在上下文中给出 ref。
-    `max_chars` 缺省读 `AGENT_STACK_CHILD_CONTEXT_MAX_CHARS`，再缺省按当前
-    模型窗口动态推导（min(window*0.15, soft_cap)）。
-    """
+def _resolve_child_max_chars(max_chars: int | None, model: str) -> int:
     if max_chars is None:
         raw = os.environ.get(ENV_MAX_CHARS)
         if raw:
@@ -233,15 +251,17 @@ def bounded_child_results(results: list[dict], *,
             except (TypeError, ValueError):
                 max_chars = None
         if max_chars is None:
-            max_chars = dynamic_max_chars(model or os.environ.get(ENV_MODEL, ""))
-    max_chars = int(max_chars)
-    rows = [dict(x or {}) for x in (results or [])]
-    if not rows:
-        return []
-    if per_child_max is None:
-        # 动态份额：总预算在若干子节点间均分，避免固定 500 把关键结论截废。
-        per_child_max = max(200, min(4000, max_chars // max(1, min(len(rows), 8))))
-    per_child_max = int(per_child_max)
+            max_chars = dynamic_max_chars(
+                model or os.environ.get(ENV_MODEL, ""))
+    return int(max_chars)
+
+
+def _default_per_child(max_chars: int, n_rows: int) -> int:
+    return max(200, min(4000, max_chars // max(1, min(n_rows, 8))))
+
+
+def _shape_with_budget(rows: list[dict], max_chars: int
+                       ) -> tuple[list[dict], int]:
     # 从完整元数据开始；超预算就逐级压：目标→工件/文件/模型数量→只留身份。
     # 每级同时压 handoff 条数/单条长：decisions/risks 等语义字段
     # 与 summary 同为父级决策输入，不能只压 summary 保元数据、或
@@ -252,7 +272,7 @@ def bounded_child_results(results: list[dict], *,
         (0, 1, 0, 1, 2, 100, 2),
         (0, 1, 0, 0, 1, 80, 1),
         (0, 0, 0, 0, 1, 40, 1),
-        (0, 0, 0, 0, 1, 24, 0),
+        (0, 0, 0, 0, 0, 24, 0),
         (0, 0, 0, 0, 0, 0, 0),
     )
     base: list[dict] = []
@@ -265,12 +285,11 @@ def bounded_child_results(results: list[dict], *,
             json.dumps(base, ensure_ascii=False, sort_keys=True))
         if base_len + 20 * len(rows) <= max_chars:
             break
-    # 预留截断标注空间（约 90 字符/行），否则标注撑破硬预算。
-    remaining = max(0, max_chars - base_len - 25 * len(rows))
-    # 份额按权重分配（失败/关键路径保底、健康叶子压缩），不再均分；
-    # 截断显式标注丢了什么，父级知道去 child_deliverables.json 取全量。
-    from agent_stack.flow import context_allocation as CA
-    plan = CA.allocate(rows, remaining, per_row_max=per_child_max)
+    return base, base_len
+
+
+def _apply_summary_allocations(rows: list[dict], base: list[dict],
+                               plan: list[dict]) -> None:
     for row, out, alloc in zip(rows, base, plan):
         summary = str(row.get("summary") or "")
         out["summary"] = _clip(summary, alloc["chars"])
@@ -289,19 +308,55 @@ def bounded_child_results(results: list[dict], *,
             # （全量 ref 在 context.child_deliverables_ref）：
             # 标注本身不能把硬预算撑破。
             out["truncated"] = dropped
+
+
+def _measure_base(base: list[dict]) -> int:
+    return TC.measure(json.dumps(base, ensure_ascii=False, sort_keys=True))
+
+
+def _shrink_base_summaries(base: list[dict], plan: list[dict],
+                          max_chars: int) -> None:
     # 标注本身占预算：超限时从低 tier 摘要回收，直到总长达标
     # （失败/关键路径最后动），不让标注把硬预算撑破。
-    def _total() -> int:
-        return TC.measure(json.dumps(base, ensure_ascii=False, sort_keys=True))
-    while _total() > max_chars:
+    while _measure_base(base) > max_chars:
         cands = [(plan[i]["floor"], i) for i in range(len(base))
                  if base[i]["summary"]]
         if not cands:
             break
         _, idx = min(cands)
-        over = _total() - max_chars
+        over = _measure_base(base) - max_chars
         keep = max(0, len(base[idx]["summary"]) - over - 1)
         base[idx]["summary"] = _clip(base[idx]["summary"], keep)
+
+
+def bounded_child_results(results: list[dict], *,
+                          max_chars: int | None = None,
+                          per_child_max: int | None = None,
+                          model: str = "") -> list[dict]:
+    """返回可安全放进父级 prompt 的子交付摘要。
+
+    保留每个子节点的身份与（预算内的）工件引用；只压缩 summary 和元数据。
+    全量内容由调用方写到 `child_deliverables.json`，并在上下文中给出 ref。
+    `max_chars` 缺省读 `AGENT_STACK_CHILD_CONTEXT_MAX_CHARS`，再缺省按当前
+    模型窗口动态推导（min(window*0.15, soft_cap)）。
+    """
+    max_chars = _resolve_child_max_chars(max_chars, model)
+    rows = [dict(x or {}) for x in (results or [])]
+    if not rows:
+        return []
+    if per_child_max is None:
+        # 动态份额：总预算在若干子节点间均分，避免固定 500 把关键结论截废。
+        per_child_max = _default_per_child(max_chars, len(rows))
+    per_child_max = int(per_child_max)
+    base, base_len = _shape_with_budget(rows, max_chars)
+    # 预留截断标注空间（约 90 字符/行），否则标注撑破硬预算。
+    remaining = max(0, max_chars - base_len - 25 * len(rows))
+    # 份额按权重分配（失败/关键路径保底、健康叶子压缩），不再均分；
+    # 截断显式标注丢了什么，父级知道去 child_deliverables.json 取全量。
+    from agent_stack.flow import context_allocation as CA
+    plan = CA.allocate(rows, remaining, per_row_max=per_child_max)
+    _apply_summary_allocations(rows, base, plan)
+    _shrink_base_summaries(base, plan, max_chars)
     return base
 
 

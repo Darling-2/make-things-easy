@@ -342,6 +342,75 @@ def _terminal_key(store, topic: str) -> str:
         getattr(t, "epoch", ""), getattr(t, "closed_reason", "")))
 
 
+def _read_export_marker(topic_dir, key: str):
+    """读导出 marker；缺失/损坏/终态键不符都按“未导出”处理（返回空 dict）。"""
+    marker = topic_dir / EXPORT_MARKER
+    try:
+        import json as _json
+        previous = _json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:  # noqa: swallow（marker 缺失/坏=未导出过，照常导出）
+        previous = {}
+    if not isinstance(previous, dict) or previous.get("key") != key:
+        previous = {}
+    return marker, previous
+
+
+def _already_exported_out(previous: dict, met_enabled: bool) -> dict:
+    out = {"status": "skipped", "reason": "already_exported",
+           "spans": int(previous.get("spans") or 0), "error": ""}
+    if met_enabled:
+        out["metrics"] = "skipped"
+        out["metrics_points"] = int(previous.get("metrics_points") or 0)
+    return out
+
+
+def _flush_trace(pipe, spans, trace_done: bool, previous: dict):
+    if pipe.enabled and not trace_done:
+        pipe.enqueue(spans)
+        return pipe.flush()
+    return PipelineResult(
+        "skipped", "no_endpoint" if not pipe.enabled
+        else "already_exported",
+        spans=int(previous.get("spans") or 0))
+
+
+def _apply_metrics(met, spans, *, metrics_done: bool, previous: dict,
+                   out: dict, pipe_enabled: bool):
+    """metrics 面记录/flush 并把结果并入 out；返回 (metrics_status, points)。"""
+    metrics_status = previous.get("metrics_status") or ""
+    metrics_points = int(previous.get("metrics_points") or 0)
+    if met.enabled and not metrics_done:
+        met.record_spans([typed_span(s) for s in spans])
+        mres = met.flush()
+        metrics_status, metrics_points = mres.status, mres.points
+        out["metrics"] = mres.status
+        out["metrics_points"] = mres.points
+        if not pipe_enabled:
+            out["status"] = mres.status
+            out["reason"] = mres.reason
+            out["error"] = mres.error
+    elif met.enabled:
+        out["metrics"] = "skipped"
+        out["metrics_points"] = metrics_points
+    return metrics_status, metrics_points
+
+
+def _write_export_marker(marker, key: str, *, trace_ok: bool, result,
+                         metrics_status: str, metrics_points: int) -> None:
+    try:
+        import json as _json
+        marker.write_text(_json.dumps(
+            {"key": key,
+             "status": "sent" if trace_ok else "skipped",
+             "spans": result.spans,
+             "metrics_status": metrics_status,
+             "metrics_points": metrics_points,
+             "endpoint_configured": True}, ensure_ascii=False),
+            encoding="utf-8")
+    except OSError:  # noqa: swallow（marker 写失败只会让下次重复导出，不阻塞交付）
+        obslog.counter("otel_pipeline_marker_failed")
+
+
 def export_topic_on_close(store, topic: str, *,
                           pipeline: OtelPipeline | None = None,
                           metrics=None) -> dict:
@@ -360,68 +429,27 @@ def export_topic_on_close(store, topic: str, *,
         return {"status": "skipped", "reason": "no_endpoint",
                 "spans": 0, "error": ""}
     topic_dir = store.dir(topic)
-    marker = topic_dir / EXPORT_MARKER
     key = _terminal_key(store, topic)
-    try:
-        import json as _json
-        previous = _json.loads(marker.read_text(encoding="utf-8"))
-    except Exception:  # noqa: swallow（marker 缺失/坏=未导出过，照常导出）
-        previous = {}
-    if not isinstance(previous, dict) or previous.get("key") != key:
-        previous = {}
+    marker, previous = _read_export_marker(topic_dir, key)
     trace_done = not pipe.enabled or previous.get("status") == "sent"
     metrics_done = not met.enabled or previous.get(
         "metrics_status") in ("sent", "skipped")
     if previous and trace_done and metrics_done:
-        out = {"status": "skipped", "reason": "already_exported",
-               "spans": int(previous.get("spans") or 0), "error": ""}
-        if met.enabled:
-            out["metrics"] = "skipped"
-            out["metrics_points"] = int(
-                previous.get("metrics_points") or 0)
-        return out
+        return _already_exported_out(previous, met.enabled)
     spans = otel_export.spans_from_topic(topic_dir, topic=topic)
-    if pipe.enabled and not trace_done:
-        pipe.enqueue(spans)
-        result = pipe.flush()
-    else:
-        result = PipelineResult(
-            "skipped", "no_endpoint" if not pipe.enabled
-            else "already_exported",
-            spans=int(previous.get("spans") or 0))
+    result = _flush_trace(pipe, spans, trace_done, previous)
     out = {"status": result.status, "reason": result.reason,
            "spans": result.spans, "error": result.error}
-    metrics_status = previous.get("metrics_status") or ""
-    metrics_points = int(previous.get("metrics_points") or 0)
-    if met.enabled and not metrics_done:
-        met.record_spans([typed_span(s) for s in spans])
-        mres = met.flush()
-        metrics_status, metrics_points = mres.status, mres.points
-        out["metrics"] = mres.status
-        out["metrics_points"] = mres.points
-        if not pipe.enabled:
-            out["status"] = mres.status
-            out["reason"] = mres.reason
-            out["error"] = mres.error
-    elif met.enabled:
-        out["metrics"] = "skipped"
-        out["metrics_points"] = metrics_points
+    metrics_status, metrics_points = _apply_metrics(
+        met, spans, metrics_done=metrics_done, previous=previous,
+        out=out, pipe_enabled=pipe.enabled)
     trace_ok = result.status == "sent" or (
         pipe.enabled and previous.get("status") == "sent")
     # 任一面成功就写 marker 记各面状态：成功面去重，失败面下次重试
     if result.status == "sent" or metrics_status in ("sent", "skipped"):
-        try:
-            import json as _json
-            marker.write_text(_json.dumps(
-                {"key": key,
-                 "status": "sent" if trace_ok else "skipped",
-                 "spans": result.spans,
-                 "metrics_status": metrics_status,
-                 "metrics_points": metrics_points,
-                 "endpoint_configured": True}, ensure_ascii=False),
-                encoding="utf-8")
-        except OSError:  # noqa: swallow（marker 写失败只会让下次重复导出，不阻塞交付）
-            obslog.counter("otel_pipeline_marker_failed")
+        _write_export_marker(
+            marker, key, trace_ok=trace_ok, result=result,
+            metrics_status=metrics_status, metrics_points=metrics_points)
     return out
 
 

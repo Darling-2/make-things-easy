@@ -192,6 +192,43 @@ def _ordered_keys(keys: list[str]) -> list[str]:
     return head + rest
 
 
+def _clean_unit_spec(u, goal: str):
+    """剥离 spec.schema 与重复 goal；空 spec 返回 None（不挂键）。"""
+    spec = getattr(u, "spec", None)
+    if not (isinstance(spec, dict) and spec):
+        return None
+    clean = {k: v for k, v in spec.items() if k != "schema"}
+    if str(clean.get("goal") or "").strip() == goal:
+        clean.pop("goal", None)
+    clean = _prune(clean)
+    return clean if clean else None
+
+
+def _apply_context_limits(out: dict, field_limit: int,
+                          total_limit: int) -> dict:
+    """按字段/总预算截断；超预算的键位置记进 _truncated_keys。"""
+    bounded: dict[str, object] = {}
+    budget = int(total_limit) if total_limit > 0 else 10 ** 9
+    keys = list(out)
+    for idx, key in enumerate(keys):
+        value = out[key]
+        if field_limit > 0:
+            if isinstance(value, str):
+                value = cap_text(value, field_limit)
+            else:
+                encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+                if len(encoded) > field_limit:
+                    value = cap_text(encoded, field_limit)
+        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        cost = len(encoded) + len(key) + 8
+        if cost > budget:
+            bounded["_truncated_keys"] = keys[idx:]
+            break
+        bounded[key] = value
+        budget -= cost
+    return bounded
+
+
 def compact_context(u, *, field_limit: int = 0, total_limit: int = 0,
                     exclude: set[str] | None = None) -> str:
     """继承上下文的去重紧凑 JSON。
@@ -214,36 +251,12 @@ def compact_context(u, *, field_limit: int = 0, total_limit: int = 0,
         if value in (None, "", [], {}):
             continue
         out[key] = value
-    spec = getattr(u, "spec", None)
-    if isinstance(spec, dict) and spec:
-        clean = {k: v for k, v in spec.items() if k != "schema"}
-        if str(clean.get("goal") or "").strip() == goal:
-            clean.pop("goal", None)
-        clean = _prune(clean)
-        if clean:
-            out["_unit_spec"] = clean
+    clean_spec = _clean_unit_spec(u, goal)
+    if clean_spec is not None:
+        out["_unit_spec"] = clean_spec
     out = {k: out[k] for k in _ordered_keys(list(out))}
     if field_limit > 0 or total_limit > 0:
-        bounded: dict[str, object] = {}
-        budget = int(total_limit) if total_limit > 0 else 10 ** 9
-        keys = list(out)
-        for idx, key in enumerate(keys):
-            value = out[key]
-            if field_limit > 0:
-                if isinstance(value, str):
-                    value = cap_text(value, field_limit)
-                else:
-                    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-                    if len(encoded) > field_limit:
-                        value = cap_text(encoded, field_limit)
-            encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-            cost = len(encoded) + len(key) + 8
-            if cost > budget:
-                bounded["_truncated_keys"] = keys[idx:]
-                break
-            bounded[key] = value
-            budget -= cost
-        out = bounded
+        out = _apply_context_limits(out, field_limit, total_limit)
     return json.dumps(out, ensure_ascii=False, sort_keys=True, default=str)
 
 

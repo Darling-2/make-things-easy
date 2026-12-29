@@ -332,6 +332,15 @@ class ApiAgent:
         # 预设补（单一事实源），条目显式字段优先。未知 provider
         # 在构造期 fail-closed 点名，不等到发请求才 404。
         self.provider = str(opts.get("provider") or "").strip().lower()
+        defaults = self._load_provider_defaults(name)
+        self._configure_endpoints(opts, defaults)
+        self._configure_runtime(opts, defaults)
+        self._configure_mcp(opts)
+        self._configure_approval(opts)
+        self._configure_session(opts)
+        self._configure_computer_use(opts)
+
+    def _load_provider_defaults(self, name: str) -> dict:
         defaults: dict = {}
         if self.provider:
             from agent_stack.gateways.model import external_gateway
@@ -340,6 +349,9 @@ class ApiAgent:
             except ValueError as exc:
                 raise ValueError(
                     f"api 驱动 {name!r} 的 provider 不可用：{exc}") from exc
+        return defaults
+
+    def _configure_endpoints(self, opts: dict, defaults: dict) -> None:
         self.endpoint = str(opts.get("endpoint")
                             or defaults.get("endpoint") or "").strip()
         # 动态备用端点链（对标 LiteLLM fallback / New API 渠道下探）：
@@ -358,6 +370,8 @@ class ApiAgent:
             self._supply_pool = _RES.ConcurrentPool([
                 _RES.Supply(name=e, kind="api", weight=1.0, max_inflight=4)
                 for e in self.endpoint_chain])
+
+    def _configure_runtime(self, opts: dict, defaults: dict) -> None:
         self.mode = str(opts.get("mode") or "openai").strip().lower()
         # 流式默认开（OpenAI 兼容路径）：事件级判活才能提前发现静默挂死，
         # 思考/推理增量会被识别为活动而不误杀。网关不支持会在 400 协商里
@@ -380,6 +394,8 @@ class ApiAgent:
         tools = str(opts.get("tools") or "none").strip().lower()
         self.tools = tools if tools in ("none", "files", "full") else "none"
         self.max_steps = max(1, int(opts.get("max_steps") or 8))
+
+    def _configure_mcp(self, opts: dict) -> None:
         # MCP 工具面：驱动条目顶层 mcp=true/auto 时把配置声明的
         # MCP server 工具注入工具表（调用经控制面审计）。默认关：
         # 复制样例配置不自动拉起外部进程，与 mcp_servers.enabled
@@ -390,12 +406,16 @@ class ApiAgent:
         self._mcp_surface = opts.get("_mcp_surface")  # 测试注入
         self._mcp_tools: list[dict] = []
         self._mcp_errors: list[str] = []
+
+    def _configure_approval(self, opts: dict) -> None:
         # 工具执行前审批（第十三批）：opts.tool_approval 显式 true/false
         # 覆盖环境开关 AGENT_STACK_TOOL_APPROVAL（默认关）。关时工具
         # 执行点不咨询审批面，行为与接线前逐字节一致（meta 也不加键）。
         ta_opt = opts.get("tool_approval")
         self.tool_approval = ta_opt if isinstance(ta_opt, bool) else None
         self._approval_log: list[dict] = []
+
+    def _configure_session(self, opts: dict) -> None:
         # api 壳自有会话压缩（默认关，见 agents/session_compress.py）：
         # 驱动条目可显式覆盖环境开关；窗口/摘要窗口 0 = 默认/同模型。
         sc_opt = opts.get("session_compress")
@@ -403,6 +423,8 @@ class ApiAgent:
         self.context_window = int(opts.get("context_window") or 0)
         self.summary_model = str(opts.get("summary_model") or "")
         self.summary_window = int(opts.get("summary_window") or 0)
+
+    def _configure_computer_use(self, opts: dict) -> None:
         # 桌面 GUI 工具面（默认关）：给 agent 用的工具（列 App/看 UI 树/
         # 点击/输入/按键/读文本/文件快照 diff），模型自己决定怎么用这些
         # 桌面 agent；底层是项目自己的 AX/CGEvent（见 agents/computer_use.py）。

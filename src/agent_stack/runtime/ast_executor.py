@@ -77,340 +77,19 @@ from importlib.util import find_spec
 from types import BuiltinFunctionType, FunctionType, ModuleType
 from typing import Any
 
-# --- 内联自上游 utils.py（改动 1，见文件头）---
-BASE_BUILTIN_MODULES = [
-    "collections",
-    "datetime",
-    "itertools",
-    "math",
-    "queue",
-    "random",
-    "re",
-    "stat",
-    "statistics",
-    "time",
-    "unicodedata",
-]
-
-
-def truncate_content(content: str, max_length: int = 20000) -> str:
-    if max_length <= 0:
-        return ""
-    if len(content) <= max_length:
-        return content
-    else:
-        return (
-            content[: max_length // 2]
-            + f"\n..._This content has been truncated to stay below {max_length} characters_...\n"
-            + content[-max_length // 2 :]
-        )
-
-
-logger = logging.getLogger(__name__)
-
-
-class InterpreterError(ValueError):
-    """
-    An error raised when the interpreter cannot evaluate a Python expression, due to syntax error or unsupported
-    operations.
-    """
-
-    pass
-
-
-ERRORS = {
-    name: getattr(builtins, name)
-    for name in dir(builtins)
-    if isinstance(getattr(builtins, name), type) and issubclass(getattr(builtins, name), BaseException)
-}
-
-DEFAULT_MAX_LEN_OUTPUT = 50000
-MAX_OPERATIONS = 10000000
-MAX_WHILE_ITERATIONS = 1000000
-MAX_EXECUTION_TIME_SECONDS = 30
-ALLOWED_DUNDER_METHODS = ["__init__", "__str__", "__repr__"]
-
-
-def custom_print(*args):
-    return None
-
-
-def nodunder_getattr(obj, name, default=None):
-    if name.startswith("__") and name.endswith("__"):
-        raise InterpreterError(f"Forbidden access to dunder attribute: {name}")
-    return getattr(obj, name, default)
-
-
-BASE_PYTHON_TOOLS = {
-    "print": custom_print,
-    "isinstance": isinstance,
-    "range": range,
-    "float": float,
-    "int": int,
-    "bool": bool,
-    "str": str,
-    "set": set,
-    "list": list,
-    "dict": dict,
-    "tuple": tuple,
-    "round": round,
-    "ceil": math.ceil,
-    "floor": math.floor,
-    "log": math.log,
-    "exp": math.exp,
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "asin": math.asin,
-    "acos": math.acos,
-    "atan": math.atan,
-    "atan2": math.atan2,
-    "degrees": math.degrees,
-    "radians": math.radians,
-    "pow": pow,
-    "sqrt": math.sqrt,
-    "len": len,
-    "sum": sum,
-    "max": max,
-    "min": min,
-    "abs": abs,
-    "enumerate": enumerate,
-    "zip": zip,
-    "reversed": reversed,
-    "sorted": sorted,
-    "all": all,
-    "any": any,
-    "map": map,
-    "filter": filter,
-    "ord": ord,
-    "chr": chr,
-    "next": next,
-    "iter": iter,
-    "divmod": divmod,
-    "callable": callable,
-    "getattr": nodunder_getattr,
-    "hasattr": hasattr,
-    "setattr": setattr,
-    "issubclass": issubclass,
-    "type": type,
-    "complex": complex,
-}
-
-# Non-exhaustive list of dangerous modules that should not be imported
-DANGEROUS_MODULES = [
-    "builtins",
-    "io",
-    "multiprocessing",
-    "os",
-    "pathlib",
-    "pty",
-    "shutil",
-    "socket",
-    "subprocess",
-    "sys",
-]
-
-DANGEROUS_FUNCTIONS = [
-    "builtins.compile",
-    "builtins.eval",
-    "builtins.exec",
-    "builtins.globals",
-    "builtins.locals",
-    "builtins.__import__",
-    "os.popen",
-    "os.system",
-    "posix.system",
-]
-
-
-def check_safer_result(result: Any, static_tools: dict[str, Callable] = None, authorized_imports: list[str] = None):
-    """
-    Checks if a result is safer according to authorized imports and static tools.
-
-    Args:
-        result (Any): The result to check.
-        static_tools (dict[str, Callable]): Dictionary of static tools.
-        authorized_imports (list[str]): List of authorized imports.
-
-    Raises:
-        InterpreterError: If the result is not safe
-    """
-    if isinstance(result, ModuleType):
-        if not check_import_authorized(result.__name__, authorized_imports):
-            raise InterpreterError(f"Forbidden access to module: {result.__name__}")
-    elif isinstance(result, dict) and result.get("__spec__"):
-        if not check_import_authorized(result["__name__"], authorized_imports):
-            raise InterpreterError(f"Forbidden access to module: {result['__name__']}")
-    elif isinstance(result, (FunctionType, BuiltinFunctionType)):
-        for qualified_function_name in DANGEROUS_FUNCTIONS:
-            module_name, function_name = qualified_function_name.rsplit(".", 1)
-            if (
-                (static_tools is None or function_name not in static_tools)
-                and result.__name__ == function_name
-                and result.__module__ == module_name
-            ):
-                raise InterpreterError(f"Forbidden access to function: {function_name}")
-
-
-def safer_eval(func: Callable):
-    """
-    Decorator to enhance the security of an evaluation function by checking its return value.
-
-    Args:
-        func (Callable): Evaluation function to be made safer.
-
-    Returns:
-        Callable: Safer evaluation function with return value check.
-    """
-
-    @wraps(func)
-    def _check_return(
-        expression,
-        state,
-        static_tools,
-        custom_tools,
-        authorized_imports=BASE_BUILTIN_MODULES,
-    ):
-        result = func(expression, state, static_tools, custom_tools, authorized_imports=authorized_imports)
-        check_safer_result(result, static_tools, authorized_imports)
-        return result
-
-    return _check_return
-
-
-def safer_func(
-    func: Callable,
-    static_tools: dict[str, Callable] = BASE_PYTHON_TOOLS,
-    authorized_imports: list[str] = BASE_BUILTIN_MODULES,
-):
-    """
-    Decorator to enhance the security of a function call by checking its return value.
-
-    Args:
-        func (Callable): Function to be made safer.
-        static_tools (dict[str, Callable]): Dictionary of static tools.
-        authorized_imports (list[str]): List of authorized imports.
-
-    Returns:
-        Callable: Safer function with return value check.
-    """
-    # If the function is a type, return it directly without wrapping
-    if isinstance(func, type):
-        return func
-
-    @wraps(func)
-    def _check_return(*args, **kwargs):
-        result = func(*args, **kwargs)
-        check_safer_result(result, static_tools, authorized_imports)
-        return result
-
-    return _check_return
-
-
-class PrintContainer:
-    def __init__(self):
-        self.value = ""
-
-    def append(self, text):
-        self.value += text
-        return self
-
-    def __iadd__(self, other):
-        """Implements the += operator"""
-        self.value += str(other)
-        return self
-
-    def __str__(self):
-        """String representation"""
-        return self.value
-
-    def __repr__(self):
-        """Representation for debugging"""
-        return f"PrintContainer({self.value})"
-
-    def __len__(self):
-        """Implements len() function support"""
-        return len(self.value)
-
-
-class BreakException(Exception):
-    pass
-
-
-class ContinueException(Exception):
-    pass
-
-
-class ReturnException(Exception):
-    def __init__(self, value):
-        self.value = value
-
-
-class ExecutionTimeoutError(Exception):
-    """Exception raised when code execution exceeds the maximum allowed time."""
-
-    pass
-
-
-def timeout(timeout_seconds: int):
-    """
-    Decorator to limit the execution time of a function using threading.
-
-    This implementation is cross-platform (works on Windows) and thread-safe (works when
-    called from any thread, not just the main thread), unlike signal-based approaches.
-
-    Args:
-        timeout_seconds (`int`): Maximum time in seconds allowed for function execution.
-
-    Raises:
-        ExecutionTimeoutError: If the function execution exceeds the timeout period.
-
-    Note:
-        If a timeout occurs, the thread running the function cannot be forcefully killed
-        in Python, so it will continue running in the background until completion. However,
-        the caller will receive a TimeoutError and can continue execution.
-    """
-
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            # Create a new ThreadPoolExecutor for each call to avoid threading issues
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(func, *args, **kwargs)
-                try:
-                    result = future.result(timeout=timeout_seconds)
-                    return result
-                except FuturesTimeoutError:
-                    raise ExecutionTimeoutError(
-                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
-                    )
-
-        return wrapper
-
-    return decorator
-
-
-def build_import_tree(authorized_imports: list[str]) -> dict[str, Any]:
-    tree = {}
-    for import_path in authorized_imports:
-        parts = import_path.split(".")
-        current = tree
-        for part in parts:
-            if part not in current:
-                current[part] = {}
-            current = current[part]
-    return tree
-
-
-def check_import_authorized(import_to_check: str, authorized_imports: list[str]) -> bool:
-    current_node = build_import_tree(authorized_imports)
-    for part in import_to_check.split("."):
-        if "*" in current_node:
-            return True
-        if part not in current_node:
-            return False
-        current_node = current_node[part]
-    return True
+# 求值原语（授权导入/安全模块/工具表/装饰器/超时/结果类型等）拆到
+# ast_executor_support.py；此处 re-export 保持旧导入路径与模块属性访问不变。
+from .ast_executor_support import (
+    BASE_BUILTIN_MODULES, truncate_content, logger, InterpreterError,
+    ERRORS, DEFAULT_MAX_LEN_OUTPUT, MAX_OPERATIONS, MAX_WHILE_ITERATIONS,
+    MAX_EXECUTION_TIME_SECONDS, ALLOWED_DUNDER_METHODS, custom_print,
+    nodunder_getattr, BASE_PYTHON_TOOLS, DANGEROUS_MODULES,
+    DANGEROUS_FUNCTIONS, check_safer_result, safer_eval, safer_func,
+    PrintContainer, BreakException, ContinueException, ReturnException,
+    ExecutionTimeoutError, timeout, build_import_tree,
+    check_import_authorized, get_safe_module, evaluate_import,
+    FinalAnswerException, CodeOutput,
+)
 
 
 def evaluate_attribute(
@@ -918,24 +597,23 @@ def set_value(
         setattr(obj, target.attr, value)
 
 
-def evaluate_call(
-    call: ast.Call,
-    state: dict[str, Any],
-    static_tools: dict[str, Callable],
-    custom_tools: dict[str, Callable],
-    authorized_imports: list[str],
-) -> Any:
+def _resolve_call_func(call: ast.Call, params: tuple) -> tuple[Any, str | None]:
+    """解析 ``call.func`` 为可调用对象与名字（super/print 特判用）。
+
+    非法节点、属性缺失、未授权名字分别按原消息抛 InterpreterError。
+    """
+    state, static_tools, custom_tools, authorized_imports = params
     if not isinstance(call.func, (ast.Call, ast.Lambda, ast.Attribute, ast.Name, ast.Subscript)):
         raise InterpreterError(f"This is not a correct function: {call.func}).")
 
     func, func_name = None, None
 
     if isinstance(call.func, ast.Call):
-        func = evaluate_ast(call.func, state, static_tools, custom_tools, authorized_imports)
+        func = evaluate_ast(call.func, *params)
     elif isinstance(call.func, ast.Lambda):
-        func = evaluate_ast(call.func, state, static_tools, custom_tools, authorized_imports)
+        func = evaluate_ast(call.func, *params)
     elif isinstance(call.func, ast.Attribute):
-        obj = evaluate_ast(call.func.value, state, static_tools, custom_tools, authorized_imports)
+        obj = evaluate_ast(call.func.value, *params)
         func_name = call.func.attr
         if not hasattr(obj, func_name):
             raise InterpreterError(f"Object {obj} has no attribute {func_name}")
@@ -955,63 +633,96 @@ def evaluate_call(
                 f"Forbidden function evaluation: '{call.func.id}' is not among the explicitly allowed tools or defined/imported in the preceding code"
             )
     elif isinstance(call.func, ast.Subscript):
-        func = evaluate_ast(call.func, state, static_tools, custom_tools, authorized_imports)
+        func = evaluate_ast(call.func, *params)
         if not callable(func):
             raise InterpreterError(f"This is not a correct function: {call.func}).")
         func_name = None
+    return func, func_name
 
+
+def _eval_call_args(call: ast.Call, params: tuple) -> list:
+    """求值位置参数，展开 ``*args`` 中的 Starred。"""
     args = []
     for arg in call.args:
         if isinstance(arg, ast.Starred):
-            args.extend(evaluate_ast(arg.value, state, static_tools, custom_tools, authorized_imports))
+            args.extend(evaluate_ast(arg.value, *params))
         else:
-            args.append(evaluate_ast(arg, state, static_tools, custom_tools, authorized_imports))
+            args.append(evaluate_ast(arg, *params))
+    return args
 
+
+def _eval_call_kwargs(call: ast.Call, params: tuple) -> dict:
+    """求值关键字参数，``**kwargs`` 解包要求求值结果为 dict。"""
     kwargs = {}
     for keyword in call.keywords:
         if keyword.arg is None:
             # **kwargs unpacking
-            starred_dict = evaluate_ast(keyword.value, state, static_tools, custom_tools, authorized_imports)
+            starred_dict = evaluate_ast(keyword.value, *params)
             if not isinstance(starred_dict, dict):
                 raise InterpreterError(f"Cannot unpack non-dict value in **kwargs: {type(starred_dict).__name__}")
             kwargs.update(starred_dict)
         else:
             # Normal keyword argument
-            kwargs[keyword.arg] = evaluate_ast(keyword.value, state, static_tools, custom_tools, authorized_imports)
+            kwargs[keyword.arg] = evaluate_ast(keyword.value, *params)
+    return kwargs
+
+
+def _super_call(args: list, state: dict[str, Any]) -> Any:
+    """内建 ``super()`` 的特例求值（无参时取 state 里的 __class__/self）。"""
+    if not args:
+        if "__class__" in state and "self" in state:
+            return builtins.super(state["__class__"], state["self"])
+        else:
+            raise InterpreterError("super() needs at least one argument")
+    cls = args[0]
+    if not isinstance(cls, type):
+        raise InterpreterError("super() argument 1 must be type")
+    if len(args) == 1:
+        return builtins.super(cls)
+    elif len(args) == 2:
+        instance = args[1]
+        return builtins.super(cls, instance)
+    else:
+        raise InterpreterError("super() takes at most 2 arguments")
+
+
+def _check_call_allowed(func: Any, func_name: str | None,
+                        static_tools: dict[str, Callable]) -> None:
+    """普通可调用对象的两道闸门：未登记内建函数、未放行的 dunder 调用。"""
+    # Assume it's a callable object
+    if (inspect.getmodule(func) == builtins) and inspect.isbuiltin(func) and (func not in static_tools.values()):
+        raise InterpreterError(
+            f"Invoking a builtin function that has not been explicitly added as a tool is not allowed ({func_name})."
+        )
+    if (
+        hasattr(func, "__name__")
+        and func.__name__.startswith("__")
+        and func.__name__.endswith("__")
+        and (func.__name__ not in static_tools)
+        and (func.__name__ not in ALLOWED_DUNDER_METHODS)
+    ):
+        raise InterpreterError(f"Forbidden call to dunder function: {func.__name__}")
+
+
+def evaluate_call(
+    call: ast.Call,
+    state: dict[str, Any],
+    static_tools: dict[str, Callable],
+    custom_tools: dict[str, Callable],
+    authorized_imports: list[str],
+) -> Any:
+    params = (state, static_tools, custom_tools, authorized_imports)
+    func, func_name = _resolve_call_func(call, params)
+    args = _eval_call_args(call, params)
+    kwargs = _eval_call_kwargs(call, params)
 
     if func_name == "super":
-        if not args:
-            if "__class__" in state and "self" in state:
-                return builtins.super(state["__class__"], state["self"])
-            else:
-                raise InterpreterError("super() needs at least one argument")
-        cls = args[0]
-        if not isinstance(cls, type):
-            raise InterpreterError("super() argument 1 must be type")
-        if len(args) == 1:
-            return builtins.super(cls)
-        elif len(args) == 2:
-            instance = args[1]
-            return builtins.super(cls, instance)
-        else:
-            raise InterpreterError("super() takes at most 2 arguments")
-    elif func_name == "print":
+        return _super_call(args, state)
+    if func_name == "print":
         state["_print_outputs"] += " ".join(map(str, args)) + "\n"
         return None
-    else:  # Assume it's a callable object
-        if (inspect.getmodule(func) == builtins) and inspect.isbuiltin(func) and (func not in static_tools.values()):
-            raise InterpreterError(
-                f"Invoking a builtin function that has not been explicitly added as a tool is not allowed ({func_name})."
-            )
-        if (
-            hasattr(func, "__name__")
-            and func.__name__.startswith("__")
-            and func.__name__.endswith("__")
-            and (func.__name__ not in static_tools)
-            and (func.__name__ not in ALLOWED_DUNDER_METHODS)
-        ):
-            raise InterpreterError(f"Forbidden call to dunder function: {func.__name__}")
-        return func(*args, **kwargs)
+    _check_call_allowed(func, func_name, static_tools)
+    return func(*args, **kwargs)
 
 
 def evaluate_subscript(
@@ -1364,80 +1075,6 @@ def evaluate_with(
             context.__exit__(None, None, None)
 
 
-def get_safe_module(raw_module, authorized_imports, visited=None):
-    """Creates a safe copy of a module or returns the original if it's a function"""
-    # If it's a function or non-module object, return it directly
-    if not isinstance(raw_module, ModuleType):
-        return raw_module
-
-    # Handle circular references: Initialize visited set for the first call
-    if visited is None:
-        visited = set()
-
-    module_id = id(raw_module)
-    if module_id in visited:
-        return raw_module  # Return original for circular refs
-
-    visited.add(module_id)
-
-    # Create new module for actual modules
-    safe_module = ModuleType(raw_module.__name__)
-
-    # Copy all attributes by reference, recursively checking modules
-    for attr_name in dir(raw_module):
-        try:
-            attr_value = getattr(raw_module, attr_name)
-        except (ImportError, AttributeError) as e:
-            # lazy / dynamic loading module -> INFO log and skip
-            logger.info(
-                f"Skipping import error while copying {raw_module.__name__}.{attr_name}: {type(e).__name__} - {e}"
-            )
-            continue
-        # Recursively process nested modules, passing visited set
-        if isinstance(attr_value, ModuleType):
-            attr_value = get_safe_module(attr_value, authorized_imports, visited=visited)
-
-        setattr(safe_module, attr_name, attr_value)
-
-    return safe_module
-
-
-def evaluate_import(expression, state, authorized_imports):
-    if isinstance(expression, ast.Import):
-        for alias in expression.names:
-            if check_import_authorized(alias.name, authorized_imports):
-                raw_module = import_module(alias.name)
-                state[alias.asname or alias.name] = get_safe_module(raw_module, authorized_imports)
-            else:
-                raise InterpreterError(
-                    f"Import of {alias.name} is not allowed. Authorized imports are: {str(authorized_imports)}"
-                )
-        return None
-    elif isinstance(expression, ast.ImportFrom):
-        if check_import_authorized(expression.module, authorized_imports):
-            raw_module = __import__(expression.module, fromlist=[alias.name for alias in expression.names])
-            module = get_safe_module(raw_module, authorized_imports)
-            if expression.names[0].name == "*":  # Handle "from module import *"
-                if hasattr(module, "__all__"):  # If module has __all__, import only those names
-                    for name in module.__all__:
-                        state[name] = getattr(module, name)
-                else:  # If no __all__, import all public names (those not starting with '_')
-                    for name in dir(module):
-                        if not name.startswith("_"):
-                            state[name] = getattr(module, name)
-            else:  # regular from imports
-                for alias in expression.names:
-                    if hasattr(module, alias.name):
-                        state[alias.asname or alias.name] = getattr(module, alias.name)
-                    else:
-                        raise InterpreterError(f"Module {expression.module} has no attribute {alias.name}")
-        else:
-            raise InterpreterError(
-                f"Import from {expression.module} is not allowed. Authorized imports are: {str(authorized_imports)}"
-            )
-        return None
-
-
 def evaluate_generatorexp(
     genexp: ast.GeneratorExp,
     state: dict[str, Any],
@@ -1662,16 +1299,6 @@ def evaluate_ast(
         return result
     return _evaluate_misc_node(expression, *common_params)
 
-class FinalAnswerException(BaseException):
-    """Exception raised when final_answer is called.
-
-    Inherits from BaseException instead of Exception to prevent being caught
-    by generic `except Exception` clauses in agent-generated code.
-    """
-
-    def __init__(self, value):
-        self.value = value
-
 
 def evaluate_python_code(
     code: str,
@@ -1758,13 +1385,6 @@ def evaluate_python_code(
         _execute_code = timeout(timeout_seconds)(_execute_code)
 
     return _execute_code()
-
-
-@dataclass
-class CodeOutput:
-    output: Any
-    logs: str
-    is_final_answer: bool
 
 
 class LocalPythonExecutor:

@@ -437,12 +437,10 @@ def _validate_data_schema(ds) -> list[str]:
     return out
 
 
-def _validate_artifact(d: dict) -> list[str]:
-    out = _unknown_keys(d, ARTIFACT_KEYS, "artifact.unknown_field")
-    p = d.get("path")
+def _validate_artifact_path(p, out: list[str]) -> bool:
     if not isinstance(p, str) or not p:
         out.append("artifact.path_empty")
-        return out
+        return True
     segs = p.split("/")
     if "\\" in p:
         out.append(f"artifact.path_backslash:{_safe(p)}")
@@ -456,6 +454,10 @@ def _validate_artifact(d: dict) -> list[str]:
         # 空段(//) 与 .(./) 与尾斜杠 = 没规范化：同一路径两种写法会让产物
         # 对账、pin 检查把同一文件当成两件东西
         out.append(f"artifact.path_not_normalized:{_safe(p)}")
+    return False
+
+
+def _validate_artifact_enum_fields(d: dict, out: list[str]) -> None:
     if d.get("kind") not in ARTIFACT_KINDS:
         out.append(f"artifact.bad_kind:{_safe(d.get('kind'))}")
     if d.get("format") not in ARTIFACT_FORMATS:
@@ -463,12 +465,18 @@ def _validate_artifact(d: dict) -> list[str]:
     enc = d.get("encoding", "utf-8")
     if not isinstance(enc, str) or not enc.strip():
         out.append("artifact.bad_encoding")
+
+
+def _validate_artifact_scalar_fields(d: dict, out: list[str]) -> None:
     mb = d.get("max_bytes", 0)
     if isinstance(mb, bool) or not isinstance(mb, int) or mb < 0:
         out.append(f"artifact.bad_max_bytes:{_safe(mb)}")
     sv = d.get("schema_version", "1")
     if not isinstance(sv, str) or not sv.strip():
         out.append("artifact.bad_schema_version")
+
+
+def _validate_artifact_list_fields(d: dict, out: list[str]) -> None:
     rf = d.get("required_fields", [])
     if (not isinstance(rf, list)
             or any(not isinstance(x, str) or not x.strip() for x in rf)
@@ -478,6 +486,19 @@ def _validate_artifact(d: dict) -> list[str]:
     if (not isinstance(ft, list)
             or any(not isinstance(x, str) or not x.strip() for x in ft)):
         out.append("artifact.bad_file_types")
+
+
+def _validate_artifact_fields(d: dict, out: list[str]) -> None:
+    _validate_artifact_enum_fields(d, out)
+    _validate_artifact_scalar_fields(d, out)
+    _validate_artifact_list_fields(d, out)
+
+
+def _validate_artifact(d: dict) -> list[str]:
+    out = _unknown_keys(d, ARTIFACT_KEYS, "artifact.unknown_field")
+    if _validate_artifact_path(d.get("path"), out):
+        return out
+    _validate_artifact_fields(d, out)
     return out
 
 
@@ -661,44 +682,25 @@ def _validate_skeleton(d: dict) -> list[str]:
 
 # ── compat（B6 结构相容，纯函数零 IO）──────────────────────────────────
 
-def compat(a, g, max_depth: int = 12) -> list[str]:
-    """结构相容（B6 方向）：provider 的保证 ⊇ consumer 的期望。空 = 相容。
+def _is_contract_payload(d) -> bool:
+    return isinstance(d, dict) and (
+        "provider_id" in d or "proposal_owner_id" in d)
 
-    a = consumer 期望 spec，g = provider 保证 spec；可为 InterfaceSpec /
-    ArtifactSpec 数据类实例、同形 dict，或 AGContract（数据类或 dict——
-    a 取它的 assumes、g 取它的 guarantees，接口条目按 name 配对、产物条目
-    按 path 配对）。违规串稳定、带原因码，供 B2 arbiter 分类。纯函数零 IO。
 
-    规则（B6）：接口 name 相等；provider 必发的参数/字段 ⊆ consumer 保证
-    提供的；consumer 可能发而 provider 不认识的 → 拒（除非 provider 显式
-    additionalProperties=true）；参数 type(g) ⊇ type(a)；返回 type(g) ⊆
-    type(a)；ArtifactSpec path/kind/format 相等 ∧ a.required_fields ⊆
-    g.required_fields；checks 不参与结构相容（检查是过程性约定，不是形状）。
-    """
-    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
-        raise ValueError(f"max_depth 必须是 ≥1 的 int：{_safe(max_depth)}")
+def _compat_contract_name_problem(ad: dict, gd: dict) -> str | None:
+    ain, gin = ad.get("interface_name"), gd.get("interface_name")
+    if (isinstance(ain, str) and isinstance(gin, str)
+            and unicodedata.normalize("NFC", ain)
+            != unicodedata.normalize("NFC", gin) and ain and gin):
+        return (f"contract.interface_name_mismatch:a={_safe(ain)};"
+                f"g={_safe(gin)}")
+    return None
+
+
+def _compat_indexed_entries(a_if: dict, a_art: dict, a_bad: int,
+                             g_if: dict, g_art: dict, g_bad: int,
+                             max_depth: int) -> list[str]:
     out: list[str] = []
-    ad = a.to_dict() if isinstance(a, Contract) else a
-    gd = g.to_dict() if isinstance(g, Contract) else g
-    a_con = isinstance(ad, dict) and ("provider_id" in ad or "proposal_owner_id" in ad)
-    g_con = isinstance(gd, dict) and ("provider_id" in gd or "proposal_owner_id" in gd)
-    if a_con != g_con:
-        # 一边是契约一边是裸 spec：没法判断谁在假设谁在保证——不猜
-        return ["compat.kind_mismatch:one_side_is_contract"]
-    if a_con and g_con:
-        ain, gin = ad.get("interface_name"), gd.get("interface_name")
-        if (isinstance(ain, str) and isinstance(gin, str)
-                and unicodedata.normalize("NFC", ain)
-                != unicodedata.normalize("NFC", gin) and ain and gin):
-            out.append(f"contract.interface_name_mismatch:a={_safe(ain)};g={_safe(gin)}")
-    a_entries, a_v = _entries_of(ad, "a", a_con)
-    g_entries, g_v = _entries_of(gd, "g", g_con)
-    out.extend(a_v)
-    out.extend(g_v)
-    a_if, a_art, a_bad, a_iv = _index_entries(a_entries)
-    g_if, g_art, g_bad, g_iv = _index_entries(g_entries)
-    out.extend(a_iv)
-    out.extend(g_iv)
     for nm in sorted(a_if):
         ge = g_if.get(nm)
         if ge is None:
@@ -719,6 +721,47 @@ def compat(a, g, max_depth: int = 12) -> list[str]:
         out.append(f"compat.unrecognized_spec:a={a_bad}")
     if g_bad:
         out.append(f"compat.unrecognized_spec:g={g_bad}")
+    return out
+
+
+def compat(a, g, max_depth: int = 12) -> list[str]:
+    """结构相容（B6 方向）：provider 的保证 ⊇ consumer 的期望。空 = 相容。
+
+    a = consumer 期望 spec，g = provider 保证 spec；可为 InterfaceSpec /
+    ArtifactSpec 数据类实例、同形 dict，或 AGContract（数据类或 dict——
+    a 取它的 assumes、g 取它的 guarantees，接口条目按 name 配对、产物条目
+    按 path 配对）。违规串稳定、带原因码，供 B2 arbiter 分类。纯函数零 IO。
+
+    规则（B6）：接口 name 相等；provider 必发的参数/字段 ⊆ consumer 保证
+    提供的；consumer 可能发而 provider 不认识的 → 拒（除非 provider 显式
+    additionalProperties=true）；参数 type(g) ⊇ type(a)；返回 type(g) ⊆
+    type(a)；ArtifactSpec path/kind/format 相等 ∧ a.required_fields ⊆
+    g.required_fields；checks 不参与结构相容（检查是过程性约定，不是形状）。
+    """
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError(f"max_depth 必须是 ≥1 的 int：{_safe(max_depth)}")
+    out: list[str] = []
+    ad = a.to_dict() if isinstance(a, Contract) else a
+    gd = g.to_dict() if isinstance(g, Contract) else g
+    a_con = _is_contract_payload(ad)
+    g_con = _is_contract_payload(gd)
+    if a_con != g_con:
+        # 一边是契约一边是裸 spec：没法判断谁在假设谁在保证——不猜
+        return ["compat.kind_mismatch:one_side_is_contract"]
+    if a_con and g_con:
+        name_problem = _compat_contract_name_problem(ad, gd)
+        if name_problem:
+            out.append(name_problem)
+    a_entries, a_v = _entries_of(ad, "a", a_con)
+    g_entries, g_v = _entries_of(gd, "g", g_con)
+    out.extend(a_v)
+    out.extend(g_v)
+    a_if, a_art, a_bad, a_iv = _index_entries(a_entries)
+    g_if, g_art, g_bad, g_iv = _index_entries(g_entries)
+    out.extend(a_iv)
+    out.extend(g_iv)
+    out.extend(_compat_indexed_entries(
+        a_if, a_art, a_bad, g_if, g_art, g_bad, max_depth))
     return out
 
 
@@ -1094,6 +1137,66 @@ def apply_contract_cr(contract: dict, cr: dict) -> dict:
     return out
 
 
+def _contract_identity_problems(base: dict, updated: dict) -> list[str]:
+    bad: list[str] = []
+    for key in ("provider_id", "consumer_id", "interface_name"):
+        old, new = str(base.get(key) or ""), str(updated.get(key) or "")
+        if not new:
+            bad.append(f"contract.missing_{key}")
+        elif old and old != new:
+            bad.append(f"contract.identity_changed:{key}:{old}->{new}")
+    return bad
+
+
+def _contract_version_problem(base: dict, updated: dict) -> str | None:
+    old_v = contract_version_number(base.get("version", 1)) or 1
+    new_v = contract_version_number(updated.get("version", 1)) or 0
+    if new_v <= old_v:
+        return f"contract.version_not_incremented:{old_v}->{new_v}"
+    return None
+
+
+def _contract_spec_problems(updated: dict) -> list[str]:
+    bad: list[str] = []
+    for key in ("interface", "artifact", "check", "spec"):
+        spec = updated.get(key)
+        if isinstance(spec, dict):
+            bad.extend(_prefixed(validate_spec(spec), f"contract.{key}"))
+    return bad
+
+
+def _contract_compat_problems(base: dict, updated: dict) -> list[str]:
+    bad: list[str] = []
+    base_if = base.get("interface") if isinstance(
+        base.get("interface"), dict) else None
+    new_if = updated.get("interface") if isinstance(
+        updated.get("interface"), dict) else None
+    if base_if is not None and new_if is not None:
+        bad.extend(_prefixed(
+            compat(base_if, new_if), "contract.interface_incompatible"))
+    if ("assumes" in updated or "guarantees" in updated) and (
+            "assumes" in base or "guarantees" in base):
+        bad.extend(_prefixed(compat(base, updated), "contract.incompatible"))
+    return bad
+
+
+def _contract_fields_problems(base: dict, updated: dict) -> list[str]:
+    old_fields = base.get("fields")
+    new_fields = updated.get("fields")
+    if new_fields is None:
+        return []
+    if not isinstance(new_fields, list) or any(
+            not isinstance(x, str) or not x.strip() for x in new_fields):
+        return ["contract.fields_invalid"]
+    if not isinstance(old_fields, list):
+        return []
+    missing = sorted({str(x) for x in old_fields}
+                      - {str(x) for x in new_fields})
+    if missing:
+        return [f"contract.fields_removed:{missing}"]
+    return []
+
+
 def validate_contract_update(base: dict, updated: dict) -> list[str]:
     """ContractCR 升版前的确定性相容性门禁；空 = 允许自动升版。
 
@@ -1105,40 +1208,15 @@ def validate_contract_update(base: dict, updated: dict) -> list[str]:
       5. 若带 assumes/guarantees，按 AGContract 方向做 compat(base, updated)；
       6. fields 若为列表，必须是字符串且不得删除旧必填字段（只允许新增/保留）。
     """
-    bad: list[str] = []
     if not isinstance(base, dict) or not isinstance(updated, dict):
         return ["contract.shape_invalid"]
-    for key in ("provider_id", "consumer_id", "interface_name"):
-        old, new = str(base.get(key) or ""), str(updated.get(key) or "")
-        if not new:
-            bad.append(f"contract.missing_{key}")
-        elif old and old != new:
-            bad.append(f"contract.identity_changed:{key}:{old}->{new}")
-    old_v = contract_version_number(base.get("version", 1)) or 1
-    new_v = contract_version_number(updated.get("version", 1)) or 0
-    if new_v <= old_v:
-        bad.append(f"contract.version_not_incremented:{old_v}->{new_v}")
-    for key in ("interface", "artifact", "check", "spec"):
-        spec = updated.get(key)
-        if isinstance(spec, dict):
-            bad.extend(_prefixed(validate_spec(spec), f"contract.{key}"))
-    base_if = base.get("interface") if isinstance(base.get("interface"), dict) else None
-    new_if = updated.get("interface") if isinstance(updated.get("interface"), dict) else None
-    if base_if is not None and new_if is not None:
-        bad.extend(_prefixed(compat(base_if, new_if), "contract.interface_incompatible"))
-    if ("assumes" in updated or "guarantees" in updated) and (
-            "assumes" in base or "guarantees" in base):
-        bad.extend(_prefixed(compat(base, updated), "contract.incompatible"))
-    old_fields = base.get("fields")
-    new_fields = updated.get("fields")
-    if new_fields is not None:
-        if not isinstance(new_fields, list) or any(
-                not isinstance(x, str) or not x.strip() for x in new_fields):
-            bad.append("contract.fields_invalid")
-        elif isinstance(old_fields, list):
-            missing = sorted({str(x) for x in old_fields} - {str(x) for x in new_fields})
-            if missing:
-                bad.append(f"contract.fields_removed:{missing}")
+    bad = _contract_identity_problems(base, updated)
+    version_problem = _contract_version_problem(base, updated)
+    if version_problem:
+        bad.append(version_problem)
+    bad.extend(_contract_spec_problems(updated))
+    bad.extend(_contract_compat_problems(base, updated))
+    bad.extend(_contract_fields_problems(base, updated))
     return bad
 
 

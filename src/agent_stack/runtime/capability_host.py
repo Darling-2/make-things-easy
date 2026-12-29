@@ -198,15 +198,17 @@ def _norm_version(value: str) -> str:
     return m.group(1) if m else ""
 
 
-def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
-    probe = binding.get("probe") or {}
+def _resolve_cli_command(probe: dict):
+    """解析 probe.command（支持 command_env 覆盖）并切分 argv。
+
+    命令为空返回 None；否则返回 (raw_cmd, parts, cmd, args, argv, timeout)。
+    """
     raw_cmd = str(probe.get("command") or "").strip()
     env_name = str(probe.get("command_env") or "").strip()
     if env_name and os.environ.get(env_name, "").strip():
         raw_cmd = os.environ[env_name].strip()
     if not raw_cmd:
-        return {"ok": False, "kind": "cli", "state": "misconfigured",
-                "error": "probe.command 为空", "detail": ""}, ""
+        return None
     if os.path.isfile(raw_cmd):
         # 整个字符串就是一个可执行文件路径：允许带空格（macOS 上 Python 装在
         # "…/Application Support/…" 这类目录里，按空白切会把路径截断）。
@@ -220,11 +222,12 @@ def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
     args = [str(x) for x in (probe.get("version_args") or ["--version"])]
     argv = parts + args
     timeout = float(probe.get("timeout_s") or DEFAULT_CLI_TIMEOUT_S)
-    path = shutil.which(cmd) or (cmd if os.path.isfile(cmd) else "")
-    if not path:
-        return {"ok": False, "kind": "cli", "state": "unavailable",
-                "command": cmd, "error": "command_not_found",
-                "detail": f"未找到可执行文件：{cmd}"}, ""
+    return raw_cmd, parts, cmd, args, argv, timeout
+
+
+def _run_cli_probe(path: str, cmd: str, parts: list[str], args: list[str],
+                   argv: list[str], timeout: float) -> dict:
+    """执行版本探测命令并归一化结果（成功/超时/执行异常三态）。"""
     t0 = time.monotonic()
     try:
         cp = subprocess.run(
@@ -234,20 +237,23 @@ def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
         out = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip()
         version = _norm_version(out)
         ok = cp.returncode == 0
-        res = {"ok": ok, "kind": "cli", "state": "ok" if ok else "cli_error",
-               "command": cmd, "path": path, "returncode": cp.returncode,
-               "version": version, "ms": int((time.monotonic() - t0) * 1000),
-               "detail": (version or out[:120] or f"rc={cp.returncode}"),
-               "error": "" if ok else f"rc={cp.returncode}"}
+        return {"ok": ok, "kind": "cli", "state": "ok" if ok else "cli_error",
+                "command": cmd, "path": path, "returncode": cp.returncode,
+                "version": version, "ms": int((time.monotonic() - t0) * 1000),
+                "detail": (version or out[:120] or f"rc={cp.returncode}"),
+                "error": "" if ok else f"rc={cp.returncode}"}
     except subprocess.TimeoutExpired:
-        res = {"ok": False, "kind": "cli", "state": "timeout", "command": cmd,
-               "path": path, "ms": int((time.monotonic() - t0) * 1000),
-               "detail": f"探活超时 {timeout}s", "error": "timeout"}
+        return {"ok": False, "kind": "cli", "state": "timeout", "command": cmd,
+                "path": path, "ms": int((time.monotonic() - t0) * 1000),
+                "detail": f"探活超时 {timeout}s", "error": "timeout"}
     except OSError as exc:
-        res = {"ok": False, "kind": "cli", "state": "exec_error",
-               "command": cmd, "path": path, "error": str(exc)[:200],
-               "detail": str(exc)[:200]}
-    # 版本 pin：声明了才比对；不一致只警告（不拦，因为契约测试才是证据）。
+        return {"ok": False, "kind": "cli", "state": "exec_error",
+                "command": cmd, "path": path, "error": str(exc)[:200],
+                "detail": str(exc)[:200]}
+
+
+def _apply_version_pin(res: dict, binding: dict) -> None:
+    """声明了版本 pin 才比对；不一致只警告（不拦，契约测试才是证据）。"""
     pin = binding.get("pinned_version") or ""
     if binding.get("pin_env"):
         pin = os.environ.get(str(binding["pin_env"]), "").strip() or pin
@@ -259,6 +265,22 @@ def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
     else:
         res["pin_state"] = "match" if _norm_version(pin) == ver else "drift"
     res["pinned"] = pin
+
+
+def _cli_probe(domain: str, binding: dict) -> tuple[dict, str]:
+    probe = binding.get("probe") or {}
+    resolved = _resolve_cli_command(probe)
+    if resolved is None:
+        return {"ok": False, "kind": "cli", "state": "misconfigured",
+                "error": "probe.command 为空", "detail": ""}, ""
+    raw_cmd, parts, cmd, args, argv, timeout = resolved
+    path = shutil.which(cmd) or (cmd if os.path.isfile(cmd) else "")
+    if not path:
+        return {"ok": False, "kind": "cli", "state": "unavailable",
+                "command": cmd, "error": "command_not_found",
+                "detail": f"未找到可执行文件：{cmd}"}, ""
+    res = _run_cli_probe(path, cmd, parts, args, argv, timeout)
+    _apply_version_pin(res, binding)
     return res, raw_cmd
 
 

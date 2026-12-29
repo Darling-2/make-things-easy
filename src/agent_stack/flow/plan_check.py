@@ -806,6 +806,39 @@ def stack_problems(stack: list[dict] | None, stack_note: str,
     return probs
 
 
+def _is_executor_task(task: dict) -> bool:
+    return str(task.get("kind") or task.get("agent") or "") == "executor"
+
+
+def _executor_advisories(t: dict) -> list[str]:
+    """单个 executor 任务的五要素缺口与前端 ui_impact 提醒。"""
+    out: list[str] = []
+    tid = str(t.get("id") or "?")
+    if not [x for x in (t.get("edge_cases") or []) if str(x).strip()]:
+        out.append(f"{tid}: 没写 edge_cases（边界/异常场景与处理策略）")
+    if not [x for x in (t.get("human_decisions") or []) if str(x).strip()]:
+        out.append(f"{tid}: 没写 human_decisions（需人工决策的节点；"
+                   "没有就写「无」）")
+    if not str(t.get("docs_impact") or "").strip():
+        out.append(f"{tid}: 没写 docs_impact（要更新哪份文档，或「无（理由）」）")
+    if not str(t.get("cleanup") or "").strip():
+        out.append(f"{tid}: 没写 cleanup（替换旧方案要删什么，或「无（理由）」）")
+    frontend = [norm_rel(x) for x in (t.get("write_set") or [])
+                if norm_rel(x).lower().endswith(FRONTEND_SUFFIXES)]
+    if frontend and not str(t.get("ui_impact") or "").strip():
+        out.append(f"{tid}: 涉及前端文件（{'、'.join(frontend[:3])}）"
+                   "但没写 ui_impact（UI/交互改动思路）")
+    return out
+
+
+def _shared_contract_advisory(execs: list[dict]) -> list[str]:
+    if len(execs) >= 2 and not any(
+            str(t.get("shared_context") or "").strip() for t in execs):
+        return ["有多个实现部分，但计划没写 shared_contract——并行 agent "
+                "会各自做隐式决定（接口/命名/数据形状/样式令牌）"]
+    return []
+
+
 def plan_advisories(tasks: list[dict]) -> list[str]:
     """方案五要素的缺口清单——**不剔任务**，交给计划审查者裁决。
 
@@ -815,33 +848,13 @@ def plan_advisories(tasks: list[dict]) -> list[str]:
 
     兼容两套计划词表：经典链写 `agent`，Quad C1 写 `kind`。
     """
-    def _is_executor(task: dict) -> bool:
-        return str(task.get("kind") or task.get("agent") or "") == "executor"
-
     out: list[str] = []
     for t in tasks:
-        if not _is_executor(t):
+        if not _is_executor_task(t):
             continue
-        tid = str(t.get("id") or "?")
-        if not [x for x in (t.get("edge_cases") or []) if str(x).strip()]:
-            out.append(f"{tid}: 没写 edge_cases（边界/异常场景与处理策略）")
-        if not [x for x in (t.get("human_decisions") or []) if str(x).strip()]:
-            out.append(f"{tid}: 没写 human_decisions（需人工决策的节点；"
-                       "没有就写「无」）")
-        if not str(t.get("docs_impact") or "").strip():
-            out.append(f"{tid}: 没写 docs_impact（要更新哪份文档，或「无（理由）」）")
-        if not str(t.get("cleanup") or "").strip():
-            out.append(f"{tid}: 没写 cleanup（替换旧方案要删什么，或「无（理由）」）")
-        frontend = [norm_rel(x) for x in (t.get("write_set") or [])
-                    if norm_rel(x).lower().endswith(FRONTEND_SUFFIXES)]
-        if frontend and not str(t.get("ui_impact") or "").strip():
-            out.append(f"{tid}: 涉及前端文件（{'、'.join(frontend[:3])}）"
-                       "但没写 ui_impact（UI/交互改动思路）")
-    execs = [t for t in tasks if _is_executor(t)]
-    if len(execs) >= 2 and not any(
-            str(t.get("shared_context") or "").strip() for t in execs):
-        out.append("有多个实现部分，但计划没写 shared_contract——并行 agent "
-                   "会各自做隐式决定（接口/命名/数据形状/样式令牌）")
+        out.extend(_executor_advisories(t))
+    execs = [t for t in tasks if _is_executor_task(t)]
+    out.extend(_shared_contract_advisory(execs))
     return out[:12]
 
 
@@ -905,10 +918,9 @@ def _plan_dep_problems(t: dict, ids: set[str]) -> list[str]:
     return probs
 
 
-def _plan_verify_problems(t: dict, ws: list[str],
-                          owners: dict[str, str]) -> list[str]:
+def _verify_command_quality(given: list[str]) -> list[str]:
+    """恒真/占位/状态词类低质量验证命令提示。"""
     probs: list[str] = []
-    given = [str(c) for c in (t.get("verify_commands") or []) if str(c).strip()]
     if given and all(toothless_verify(c) for c in given):
         probs.append("验证命令全部恒真（失败也返回 0）")
     ph = [f"{c[:60]}（{placeholder_verify(c)}）" for c in given
@@ -919,20 +931,41 @@ def _plan_verify_problems(t: dict, ws: list[str],
     if junk:
         probs.append("验收命令不是可执行命令（像状态词）："
                      + "；".join(c[:40] for c in junk[:2]))
-    own = {norm_rel(x) for x in ws}
-    read = {norm_rel(x) for x in (t.get("read_set") or [])}
-    deps = {str(d) for d in (t.get("depends_on") or [])}
+    return probs
+
+
+def _cross_slice_verify_problems(t: dict, own: set[str], read: set[str],
+                                deps: set[str], owners: dict[str, str]
+                                ) -> list[str]:
+    """引用了其它分片产物却没依赖/没读集声明的验收命令。"""
+    probs: list[str] = []
     for pth, owner in _cross_slice_refs(t, owners):
         if pth not in own and pth not in read and owner not in deps:
             probs.append(f"验收命令引用 {owner} 的产物 {pth} 却没有依赖它"
                          "（跑到的时机它可能还不存在）：加 depends_on，"
                          "或把它写进本任务 write_set")
+    return probs
+
+
+def _malformed_verify_problems(given: list[str]) -> list[str]:
+    """第一条语法坏掉的验收命令（命中即止，避免刷屏）。"""
     for c in given:
         why = _malformed_verify(c)
         if why:
-            probs.append(f"验收命令本身是坏的（{c[:60]}）：{why}——"
-                         "换一条语法完整、能失败、验得到产物的命令")
-            break
+            return [f"验收命令本身是坏的（{c[:60]}）：{why}——"
+                    "换一条语法完整、能失败、验得到产物的命令"]
+    return []
+
+
+def _plan_verify_problems(t: dict, ws: list[str],
+                          owners: dict[str, str]) -> list[str]:
+    given = [str(c) for c in (t.get("verify_commands") or []) if str(c).strip()]
+    probs = _verify_command_quality(given)
+    own = {norm_rel(x) for x in ws}
+    read = {norm_rel(x) for x in (t.get("read_set") or [])}
+    deps = {str(d) for d in (t.get("depends_on") or [])}
+    probs.extend(_cross_slice_verify_problems(t, own, read, deps, owners))
+    probs.extend(_malformed_verify_problems(given))
     return probs
 
 

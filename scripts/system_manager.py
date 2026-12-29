@@ -103,12 +103,8 @@ def _process_summary() -> list[dict]:
         return []
 
 
-def snapshot() -> dict:
-    """Collect only bounded, non-secret host, service, workflow, and Explorer facts."""
-    from agent_stack.store.topic import TopicStore
-    from agent_stack.store.quad import QuadStore
-
-    usage = shutil.disk_usage(HOME)
+def _memory_telemetry() -> dict:
+    """读取内存遥测；读不到时记 skip 并返回已拿到的格子（不编数）。"""
     mem: dict[str, int] = {}
     try:
         from agent_stack.runtime.platform_resources import memory_status
@@ -120,63 +116,71 @@ def snapshot() -> dict:
         mem["MemAvailable"] = int(reading) * 1024
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（遥测读不到记入跳过项，快照缺这两格而不是编数）
         _note_skip("meminfo", exc)
-    topics = TopicStore()
-    roots = []
-    findings = []
-    for topic in topics.list():
-        if not topic.unit_id or topic.engine_version != "quad_step_v1":
+    return mem
+
+
+def _collect_topic_quad(topic, topics, roots: list, findings: list) -> None:
+    """单个 quad topic 的账本/失败升级/explorer 发现采集，原地追加 roots/findings。"""
+    if not topic.unit_id or topic.engine_version != "quad_step_v1":
+        return
+    try:
+        from agent_stack.store.quad import QuadStore
+        store = QuadStore(topics, topic.name)
+        units = store.list()
+    except Exception as exc:  # noqa: BLE001
+        roots.append({"topic": _safe_text(topic.name, 80),
+                      "ledger_error": type(exc).__name__})
+        return
+    phases: dict[str, int] = {}
+    for unit in units:
+        phases[unit.phase] = phases.get(unit.phase, 0) + 1
+        if unit.phase == "FAILED" or unit.schedule_state == "blocked":
+            escalations = [{
+                "id": _safe_text(x.get("escalation_id"), 100),
+                "status": _safe_text(x.get("status"), 30),
+                "cause": _safe_text(x.get("cause"), 80),
+                "gate": _safe_text(x.get("gate"), 30),
+                "round": x.get("round"), "limit": x.get("limit"),
+            } for x in store.list_escalations(unit.unit_id)[:8]]
+            roots.append({"topic": _safe_text(topic.name, 80),
+                          "unit": _safe_text(unit.unit_id, 80),
+                          "phase": unit.phase,
+                          "blocked_by": list(unit.blocked_by or []),
+                          "reason": _safe_text(unit.failure_reason, 300),
+                          "escalations": escalations})
+        node = topics.dir(topic.name) / "nodes" / unit.unit_id
+        run_path = node / "task_runs.json"
+        if not run_path.is_file():
             continue
         try:
-            store = QuadStore(topics, topic.name)
-            units = store.list()
-        except Exception as exc:  # noqa: BLE001
-            roots.append({"topic": _safe_text(topic.name, 80),
-                          "ledger_error": type(exc).__name__})
+            runs = json.loads(run_path.read_text(encoding="utf-8")).get("tasks", {})
+        except (OSError, ValueError, AttributeError) as exc:
+            _note_skip(f"task_runs:{unit.unit_id}", exc)
             continue
-        phases: dict[str, int] = {}
-        for unit in units:
-            phases[unit.phase] = phases.get(unit.phase, 0) + 1
-            if unit.phase == "FAILED" or unit.schedule_state == "blocked":
-                escalations = [{
-                    "id": _safe_text(x.get("escalation_id"), 100),
-                    "status": _safe_text(x.get("status"), 30),
-                    "cause": _safe_text(x.get("cause"), 80),
-                    "gate": _safe_text(x.get("gate"), 30),
-                    "round": x.get("round"), "limit": x.get("limit"),
-                } for x in store.list_escalations(unit.unit_id)[:8]]
-                roots.append({"topic": _safe_text(topic.name, 80),
-                              "unit": _safe_text(unit.unit_id, 80),
-                              "phase": unit.phase,
-                              "blocked_by": list(unit.blocked_by or []),
-                              "reason": _safe_text(unit.failure_reason, 300),
-                              "escalations": escalations})
-            node = topics.dir(topic.name) / "nodes" / unit.unit_id
-            run_path = node / "task_runs.json"
-            if not run_path.is_file():
-                continue
-            try:
-                runs = json.loads(run_path.read_text(encoding="utf-8")).get("tasks", {})
-            except (OSError, ValueError, AttributeError) as exc:
-                _note_skip(f"task_runs:{unit.unit_id}", exc)
-                continue
-            for task_id, row in list(runs.items())[:12]:
-                if row.get("kind") == "explorer" and row.get("status") == "completed":
-                    finding = _safe_text(row.get("output"), 600)
-                    if finding:
-                        findings.append({"topic": _safe_text(topic.name, 80),
-                                         "unit": _safe_text(unit.unit_id, 80),
-                                         "task": _safe_text(task_id, 80),
-                                         "finding": finding})
-        roots.append({"topic": _safe_text(topic.name, 80),
-                      "root_phase": topic.phase,
-                      "units": len(units), "phases": phases})
+        for task_id, row in list(runs.items())[:12]:
+            if row.get("kind") == "explorer" and row.get("status") == "completed":
+                finding = _safe_text(row.get("output"), 600)
+                if finding:
+                    findings.append({"topic": _safe_text(topic.name, 80),
+                                     "unit": _safe_text(unit.unit_id, 80),
+                                     "task": _safe_text(task_id, 80),
+                                     "finding": finding})
+    roots.append({"topic": _safe_text(topic.name, 80),
+                  "root_phase": topic.phase,
+                  "units": len(units), "phases": phases})
+
+
+def _software_version() -> str:
     try:
         version = (STACK / "pyproject.toml").read_text(encoding="utf-8")
         version = re.search(r'^version\s*=\s*"([^"]+)', version, re.M).group(1)
     except Exception:  # noqa: BLE001
         version = "unknown"
-    from agent_stack.ops import engine as EN
-    flow_unit = EN.ENGINE_UNITS.get(EN.DEFAULT_ENGINE, "")
+    return version
+
+
+def _git_state() -> tuple[str, int]:
+    """只读 git HEAD/脏文件数；任何 git 失败落 unknown/-1。"""
     try:
         # 只读 git 也走 gitcmd 硬化（status 能触发 fsmonitor）；
         # 危险配置被拒抛 GitConfigDanger，落下面 except 记 unknown/-1。
@@ -187,6 +191,24 @@ def snapshot() -> dict:
         dirty_count = len([line for line in dirty.splitlines() if line.strip()])
     except Exception:
         git_head, dirty_count = "unknown", -1
+    return git_head, dirty_count
+
+
+def snapshot() -> dict:
+    """Collect only bounded, non-secret host, service, workflow, and Explorer facts."""
+    from agent_stack.store.topic import TopicStore
+
+    usage = shutil.disk_usage(HOME)
+    mem = _memory_telemetry()
+    topics = TopicStore()
+    roots = []
+    findings = []
+    for topic in topics.list():
+        _collect_topic_quad(topic, topics, roots, findings)
+    version = _software_version()
+    from agent_stack.ops import engine as EN
+    flow_unit = EN.ENGINE_UNITS.get(EN.DEFAULT_ENGINE, "")
+    git_head, dirty_count = _git_state()
     services = {name: _active(name) for name in
                 ("agent-autonomy.service", "agent-dashboard.service",
                  "agent-system-manager.service", "hermes-gateway.service")}
@@ -279,6 +301,87 @@ def _verified_free_model() -> str:
     return ""
 
 
+def _default_manager_decide(prompt: str):
+    """默认 decide：只用新鲜探活通过的明确免费模型跑 manager 会话并解析 JSON。"""
+    from agent_stack.agents import session as SESS
+    model = _verified_free_model()
+    if not model:
+        raise RuntimeError("没有通过新鲜探活的明确免费 Manager 模型；本轮不调用模型")
+    res = SESS.run("manager", prompt, cwd=STACK, timeout=180,
+                   fresh=True, model=model)
+    if res.rc != 0 or not (res.out or "").strip():
+        raise RuntimeError(f"Manager 未产出决策（rc={res.rc}）")
+    raw = res.out
+    a, b = raw.find("{"), raw.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError("Manager 输出不是 JSON object")
+    return json.loads(raw[a:b + 1])
+
+
+def _default_submitter():
+    """默认 submit：经 intake 提交为 system-governance 来源的 topic。"""
+    from agent_stack.flow import intake
+    from agent_stack.store.topic import TopicStore
+    store = TopicStore()
+
+    def submit(goal, name):
+        return intake.submit(
+            goal, origin="autonomous", submitted_by="system-manager",
+            channel="system-governance", note="manager-reviewed",
+            name=name, store=store, skip_complexity_gate=True)
+
+    return submit
+
+
+def _record_review_error(result: dict, state: dict, review_digest: str,
+                         error: str) -> dict:
+    result["decision_error"] = error
+    state.update({"last_review_digest": review_digest,
+                  "last_review_at": time.time(),
+                  "last_review_status": "error"})
+    _save_state(state)
+    return _record(result)
+
+
+def _created_today_count(seen: dict, today: str) -> int:
+    return sum(1 for value in seen.values()
+               if isinstance(value, dict)
+               and str(value.get("at", "")).startswith(today))
+
+
+def _handle_proposal(item, *, submit, seen: dict, today: str,
+                     created_today: int, result: dict) -> int:
+    """校验并提交单条 proposal；成功/失败都就地更新 seen/result，返回新计数。"""
+    if not isinstance(item, dict):
+        return created_today
+    goal = _safe_text(item.get("goal"), 800).strip()
+    reason = _safe_text(item.get("reason"), 500).strip()
+    try:
+        confidence = float(item.get("confidence", 0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    if (not goal or not reason or confidence < 0.8 or DENY.search(goal)
+            or created_today >= 2):
+        return created_today
+    fingerprint = hashlib.sha256((goal + "\n" + reason).encode()).hexdigest()[:12]
+    if fingerprint in seen:
+        return created_today
+    name = f"system-improve-{fingerprint}"
+    scoped_goal = (f"[System Manager {fingerprint}] {goal}\n"
+                   f"证据与原因：{reason}\n要求：先探索复现；提出最小修复；运行相关回归；"
+                   "不直接部署、不修改凭据或权限。")
+    try:
+        accepted = submit(scoped_goal, name)
+        topic_name = getattr(getattr(accepted, "topic", None), "name", name)
+        result["created_topic"] = topic_name
+        seen[fingerprint] = {"at": datetime.now(timezone.utc).isoformat(),
+                             "topic": topic_name, "goal": goal}
+        created_today += 1
+    except Exception as exc:  # noqa: BLE001
+        result["submit_error"] = f"{type(exc).__name__}: {_safe_text(exc, 240)}"
+    return created_today
+
+
 def run_once(*, decide=None, submit=None) -> dict:
     data = snapshot()
     issues = _issues(data)
@@ -295,78 +398,27 @@ def run_once(*, decide=None, submit=None) -> dict:
         result["review_skipped"] = "unchanged observation inside review interval"
         return _record(result)
     if decide is None:
-        from agent_stack.agents import session as SESS
-        def decide(prompt):
-            model = _verified_free_model()
-            if not model:
-                raise RuntimeError("没有通过新鲜探活的明确免费 Manager 模型；本轮不调用模型")
-            res = SESS.run("manager", prompt, cwd=STACK, timeout=180,
-                           fresh=True, model=model)
-            if res.rc != 0 or not (res.out or "").strip():
-                raise RuntimeError(f"Manager 未产出决策（rc={res.rc}）")
-            raw = res.out
-            a, b = raw.find("{"), raw.rfind("}")
-            if a < 0 or b < a:
-                raise ValueError("Manager 输出不是 JSON object")
-            return json.loads(raw[a:b + 1])
+        decide = _default_manager_decide
     if submit is None:
-        from agent_stack.flow import intake
-        from agent_stack.store.topic import TopicStore
-        store = TopicStore()
-        submit = lambda goal, name: intake.submit(
-            goal, origin="autonomous", submitted_by="system-manager",
-            channel="system-governance", note="manager-reviewed",
-            name=name, store=store, skip_complexity_gate=True)
+        submit = _default_submitter
     prompt = _decision_prompt(data, issues)
     try:
         decision = decide(prompt)
     except Exception as exc:  # noqa: BLE001
-        result["decision_error"] = f"{type(exc).__name__}: {_safe_text(exc, 240)}"
-        state.update({"last_review_digest": review_digest, "last_review_at": time.time(),
-                      "last_review_status": "error"})
-        _save_state(state)
-        return _record(result)
+        return _record_review_error(
+            result, state, review_digest,
+            f"{type(exc).__name__}: {_safe_text(exc, 240)}")
     proposals = decision.get("topics", []) if isinstance(decision, dict) else []
     if not isinstance(proposals, list):
-        result["decision_error"] = "topics must be a list"
-        state.update({"last_review_digest": review_digest, "last_review_at": time.time(),
-                      "last_review_status": "error"})
-        _save_state(state)
-        return _record(result)
+        return _record_review_error(
+            result, state, review_digest, "topics must be a list")
     seen = dict(state.get("seen") or {})
-    created_today = 0
     today = datetime.now().date().isoformat()
-    for value in seen.values():
-        if isinstance(value, dict) and str(value.get("at", "")).startswith(today):
-            created_today += 1
+    created_today = _created_today_count(seen, today)
     for item in proposals[:1]:
-        if not isinstance(item, dict):
-            continue
-        goal = _safe_text(item.get("goal"), 800).strip()
-        reason = _safe_text(item.get("reason"), 500).strip()
-        try:
-            confidence = float(item.get("confidence", 0))
-        except (TypeError, ValueError):
-            confidence = 0.0
-        if (not goal or not reason or confidence < 0.8 or DENY.search(goal)
-                or created_today >= 2):
-            continue
-        fingerprint = hashlib.sha256((goal + "\n" + reason).encode()).hexdigest()[:12]
-        if fingerprint in seen:
-            continue
-        name = f"system-improve-{fingerprint}"
-        scoped_goal = (f"[System Manager {fingerprint}] {goal}\n"
-                       f"证据与原因：{reason}\n要求：先探索复现；提出最小修复；运行相关回归；"
-                       "不直接部署、不修改凭据或权限。")
-        try:
-            accepted = submit(scoped_goal, name)
-            topic_name = getattr(getattr(accepted, "topic", None), "name", name)
-            result["created_topic"] = topic_name
-            seen[fingerprint] = {"at": datetime.now(timezone.utc).isoformat(),
-                                 "topic": topic_name, "goal": goal}
-            created_today += 1
-        except Exception as exc:  # noqa: BLE001
-            result["submit_error"] = f"{type(exc).__name__}: {_safe_text(exc, 240)}"
+        created_today = _handle_proposal(
+            item, submit=submit, seen=seen, today=today,
+            created_today=created_today, result=result)
     state.update({"seen": seen, "last_topic_at": time.time(),
                   "last_review_digest": review_digest,
                   "last_review_at": time.time(),

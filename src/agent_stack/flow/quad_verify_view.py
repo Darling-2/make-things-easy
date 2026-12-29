@@ -128,6 +128,46 @@ def _diff_budget_text(commits: list[tuple[str, str, list[str]]],
     return "".join(out).strip()
 
 
+def _row_write_paths(row: dict) -> list[str]:
+    """合并 write_set 与 changed_files 去重后的路径（保持出现顺序）。"""
+    paths: list[str] = []
+    for key in ("write_set", "changed_files"):
+        raw_paths = row.get(key)
+        if not isinstance(raw_paths, (list, tuple)):
+            continue
+        for value in raw_paths:
+            text = str(value or "").strip()
+            if text and text not in paths:
+                paths.append(text)
+    return paths
+
+
+def _fetch_commit_diff(wt: Path, commit: str, base: str,
+                      paths: list[str]) -> tuple[str, str, bool]:
+    """取一个提交的 diff；返回 (raw, label, show_failed)。
+
+    返工任务优先 base..commit 的累计 diff；base 不可用或为空时退回单提交
+    `git show`。show 失败时 show_failed=True（调用方记一条读不到说明）。
+    """
+    label = commit[:12]
+    raw = ""
+    if base and paths and base != commit:
+        res = GITCMD.run(
+            ["diff", "--no-ext-diff", "--unified=3", base, commit, "--", *paths],
+            cwd=str(wt), capture_output=True, text=True)
+        if getattr(res, "returncode", 1) == 0:
+            raw = (getattr(res, "stdout", "") or "").strip()
+            if raw:
+                label = f"{base[:12]}..{commit[:12]}"
+    if not raw:
+        res = GITCMD.run(["show", "--format=", "--no-ext-diff", "--unified=3", commit],
+            cwd=str(wt), capture_output=True, text=True)
+        if getattr(res, "returncode", 1) != 0:
+            return "", label, True
+        raw = (getattr(res, "stdout", "") or "").strip()
+    return raw, label, False
+
+
 def _task_diff_text(wt: Path, stage_rows: list[dict], *, limit: int = 3200) -> str:
     """Committed per-task diffs; `git diff HEAD` is empty after task commits.
 
@@ -148,32 +188,11 @@ def _task_diff_text(wt: Path, stage_rows: list[dict], *, limit: int = 3200) -> s
         # 限制在该任务声明的 write_set + 实际 changed_files，避免把
         # 期间其他 task 合并进来的改动算到本任务头上。
         base = str(row.get("original_base_ref") or row.get("base_ref") or "").strip()
-        paths: list[str] = []
-        for key in ("write_set", "changed_files"):
-            raw_paths = row.get(key)
-            if not isinstance(raw_paths, (list, tuple)):
-                continue
-            for value in raw_paths:
-                text = str(value or "").strip()
-                if text and text not in paths:
-                    paths.append(text)
-        raw = ""
-        label = commit[:12]
-        if base and paths and base != commit:
-            res = GITCMD.run(
-                ["diff", "--no-ext-diff", "--unified=3", base, commit, "--", *paths],
-                cwd=str(wt), capture_output=True, text=True)
-            if getattr(res, "returncode", 1) == 0:
-                raw = (getattr(res, "stdout", "") or "").strip()
-                if raw:
-                    label = f"{base[:12]}..{commit[:12]}"
-        if not raw:
-            res = GITCMD.run(["show", "--format=", "--no-ext-diff", "--unified=3", commit],
-                cwd=str(wt), capture_output=True, text=True)
-            if getattr(res, "returncode", 1) != 0:
-                commits.append((tid, label, [f"# task {tid}: 读不到提交 {commit[:12]} 的 diff"]))
-                continue
-            raw = (getattr(res, "stdout", "") or "").strip()
+        paths = _row_write_paths(row)
+        raw, label, show_failed = _fetch_commit_diff(wt, commit, base, paths)
+        if show_failed:
+            commits.append((tid, label, [f"# task {tid}: 读不到提交 {commit[:12]} 的 diff"]))
+            continue
         if not raw:
             continue
         chunks = [c for c in re.split(r"(?m)(?=^diff --git )", raw) if c.strip()]

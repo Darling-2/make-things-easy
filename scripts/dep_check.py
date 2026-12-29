@@ -125,6 +125,48 @@ def print_summary(results: list[DependencyResult]) -> None:
                     print(f"  {file_short}: {err}")
 
 
+def _resolve_target(target: str) -> Path | None:
+    """解析扫描目标目录；hyphen 路径不存在时回退到下划线目录。
+
+    不存在且无回退目录时打印错误并返回 None（调用方退出码 1）。
+    """
+    target_path = Path(target)
+    if not target_path.is_dir():
+        # Try replacing hyphen with underscore
+        alt_path = Path(str(target_path).replace("agent-stack", "agent_stack"))
+        if alt_path.is_dir():
+            return alt_path
+        print(f"错误: 目标目录不存在: {target_path}", file=sys.stderr)
+        return None
+    return target_path.resolve()
+
+
+def _show_flags(args) -> tuple[bool, bool]:
+    """根据命令行参数计算 import / subprocess 两块的显示开关。"""
+    show_imports = args.check_imports or args.cycles or args.graph or not (
+        args.check_subprocess
+    )
+    show_subprocess = args.check_subprocess or not (
+        args.check_imports or args.cycles or args.graph
+    )
+    return show_imports, show_subprocess
+
+
+def _print_cycles_only(cycles: list[list[str]]) -> None:
+    if cycles:
+        for i, cycle in enumerate(cycles, 1):
+            print(" -> ".join(cycle))
+    else:
+        print("无循环依赖")
+
+
+def _print_mermaid(import_edges: dict[str, set[str]]) -> None:
+    print("flowchart TD")
+    for src, targets in sorted(import_edges.items()):
+        for tgt in sorted(targets):
+            print(f"    {src.replace('.', '_')} --> {tgt.replace('.', '_')}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="agent-stack 依赖静态分析工具",
@@ -177,18 +219,9 @@ def main() -> int:
     args = parser.parse_args()
 
     # Fallback: convert hyphen to underscore for backward compatibility
-    target_path = Path(args.target)
-    if not target_path.is_dir():
-        # Try replacing hyphen with underscore
-        alt_path = Path(str(target_path).replace("agent-stack", "agent_stack"))
-        if alt_path.is_dir():
-            target_path = alt_path
-        else:
-            print(f"错误: 目标目录不存在: {target_path}", file=sys.stderr)
-            return 1
-    else:
-        target_path = target_path.resolve()
-    target_dir = target_path
+    target_dir = _resolve_target(args.target)
+    if target_dir is None:
+        return 1
 
     # Parse all files
     results = parse_directory(target_dir)
@@ -215,25 +248,15 @@ def main() -> int:
         return 0
 
     # Default: show everything unless filtered
-    show_imports = args.check_imports or args.cycles or args.graph or not (
-        args.check_subprocess
-    )
-    show_subprocess = args.check_subprocess or not (args.check_imports or args.cycles or args.graph)
+    show_imports, show_subprocess = _show_flags(args)
 
     if args.cycles:
-        if cycles:
-            for i, cycle in enumerate(cycles, 1):
-                print(" -> ".join(cycle))
-        else:
-            print("无循环依赖")
+        _print_cycles_only(cycles)
         return 0
 
     if args.graph:
         # Output mermaid format
-        print("flowchart TD")
-        for src, targets in sorted(import_edges.items()):
-            for tgt in sorted(targets):
-                print(f"    {src.replace('.', '_')} --> {tgt.replace('.', '_')}")
+        _print_mermaid(import_edges)
         return 0
 
     if not args.quiet:

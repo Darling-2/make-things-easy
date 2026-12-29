@@ -344,10 +344,18 @@ def _plan_part_flow_stage(p: dict, pid: str,
     return _flow, max(0, _stage)
 
 
+def _clean_str_list(value) -> list[str]:
+    return [str(x).strip() for x in (value or []) if str(x).strip()]
+
+
+def _dict_or_empty(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def _plan_part_workstream(p: dict, *, pid: str, topic: str, agent: str,
                           flow: str, stage: int, diff: str,
                           shared_contract: str) -> Workstream:
-    outreach = p.get("outreach") if isinstance(p.get("outreach"), dict) else {}
+    outreach = _dict_or_empty(p.get("outreach"))
     return Workstream(
         id=pid, topic=topic,
         flow=flow,
@@ -355,27 +363,18 @@ def _plan_part_workstream(p: dict, *, pid: str, topic: str, agent: str,
         part=str(p.get("part") or "").strip()[:200],
         agent=agent,
         goal=str(p.get("goal") or "").strip(),
-        write_set=[str(x).strip() for x in (p.get("write_set") or [])
-                   if str(x).strip()],
-        read_set=[str(x).strip() for x in (p.get("read_set") or [])
-                  if str(x).strip()],
-        verify_commands=[str(x).strip() for x in (p.get("verify_commands") or [])
-                         if str(x).strip()],
-        depends_on=[str(x).strip() for x in (p.get("depends_on") or [])
-                    if str(x).strip()],
+        write_set=_clean_str_list(p.get("write_set")),
+        read_set=_clean_str_list(p.get("read_set")),
+        verify_commands=_clean_str_list(p.get("verify_commands")),
+        depends_on=_clean_str_list(p.get("depends_on")),
         difficulty=diff,
-        edge_cases=[str(x).strip() for x in (p.get("edge_cases") or [])
-                    if str(x).strip()],
+        edge_cases=_clean_str_list(p.get("edge_cases")),
         ui_impact=str(p.get("ui_impact") or "").strip(),
-        human_decisions=[str(x).strip()
-                         for x in (p.get("human_decisions") or [])
-                         if str(x).strip()],
+        human_decisions=_clean_str_list(p.get("human_decisions")),
         docs_impact=str(p.get("docs_impact") or "").strip(),
         cleanup=str(p.get("cleanup") or "").strip(),
         shared_context=shared_contract,
-        requirement_ids=[str(x).strip()
-                         for x in (p.get("requirement_ids") or [])
-                         if str(x).strip()],
+        requirement_ids=_clean_str_list(p.get("requirement_ids")),
         approval=str(p.get("approval") or "").strip().lower(),
         outreach=outreach,
     )

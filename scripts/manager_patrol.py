@@ -108,9 +108,9 @@ def _is_paused(t) -> bool:
     return bool(getattr(t, "paused_by", ""))
 
 
-def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
+def _append_closed_unfinished(t, wss, out: list[dict]) -> None:
+    """① closed/failed 但工作流没收敛（含"陪葬的 pending"）。"""
     finished = {"succeeded"}
-    # ① closed/failed 但工作流没收敛（含"陪葬的 pending"）
     if t.phase in ("closed", "failed"):
         unfinished = [w for w in wss if w.state not in finished]
         if unfinished:
@@ -123,7 +123,10 @@ def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
                                       for w in unfinished),
                 "age_h": round(_age_h(t.updated_at), 1),
             })
-    # ② 在飞失联：running 的工作流 + topic 久无更新
+
+
+def _append_stale_running(t, wss, out: list[dict]) -> None:
+    """② 在飞失联：running 的工作流 + topic 久无更新。"""
     if t.phase not in ("closed", "failed", "paused"):
         stale = [w for w in wss if w.state == "running"]
         if stale and _age_h(t.updated_at) > MIN_AGE_H["stale_running"]:
@@ -134,7 +137,10 @@ def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
                           f"{_age_h(t.updated_at):.1f}h 无更新",
                 "age_h": round(_age_h(t.updated_at), 1),
             })
-    # ③ 烧尽：非 closed topic 全部工作流卡死且轮数燃尽
+
+
+def _append_stalled_burnout(t, wss, states, out: list[dict]) -> None:
+    """③ 烧尽：非 closed topic 全部工作流卡死且轮数燃尽。"""
     if t.phase not in ("closed", "legacy") and wss and \
             all(s in ("stalled", "blocked") for s in states) and \
             max((_rounds_of(w) for w in wss), default=0) >= 3:
@@ -145,7 +151,11 @@ def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
                       f"最高 {max(_rounds_of(w) for w in wss)} 轮",
             "age_h": round(_age_h(t.updated_at), 1),
         })
-    # ④ 参与缺岗：pending 0 轮且该角色从无会话（该来的 agent 没来过）
+
+
+def _append_never_dispatched(store: TopicStore, t, wss,
+                             out: list[dict]) -> None:
+    """④ 参与缺岗：pending 0 轮且该角色从无会话（该来的 agent 没来过）。"""
     if t.phase not in ("closed", "failed", "paused", "legacy"):
         try:
             sess = CONSOLE.sessions(store, t.name)
@@ -162,6 +172,17 @@ def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
                           f"从无会话参与（该来的角色没来）",
                 "age_h": round(_age_h(t.updated_at), 1),
             })
+
+
+def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
+    # ① closed/failed 但工作流没收敛（含"陪葬的 pending"）
+    _append_closed_unfinished(t, wss, out)
+    # ② 在飞失联：running 的工作流 + topic 久无更新
+    _append_stale_running(t, wss, out)
+    # ③ 烧尽：非 closed topic 全部工作流卡死且轮数燃尽
+    _append_stalled_burnout(t, wss, states, out)
+    # ④ 参与缺岗：pending 0 轮且该角色从无会话（该来的 agent 没来过）
+    _append_never_dispatched(store, t, wss, out)
 
 
 def _quad_snapshot(store: TopicStore, t) -> tuple:

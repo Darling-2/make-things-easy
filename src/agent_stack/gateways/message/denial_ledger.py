@@ -225,6 +225,46 @@ def _parse_at(value) -> datetime.datetime | None:
         return None
 
 
+def _parse_threshold(name: str, param, env_name: str, default,
+                     integer: bool, env) -> tuple:
+    """单个阈值的取值来源、类型校验与下界校验。
+
+    返回 (value, source, raw, error)；error 非空表示该阈值非法（value=None）。
+    """
+    raw = param
+    source = "param"
+    if raw is None:
+        raw = ROT.env_value(env, env_name)
+        source = "env" if raw else "default"
+        if not raw:
+            raw = default
+    value = None
+    error = None
+    if isinstance(raw, bool):
+        error = f"{name}={raw!r} 不是合法阈值"
+    else:
+        try:
+            value = int(raw) if integer else float(raw)
+            if integer and isinstance(raw, float) \
+                    and not raw.is_integer():
+                raise ValueError
+            if isinstance(raw, str) and integer \
+                    and str(value) != raw.strip().lstrip("+"):
+                raise ValueError
+        except (TypeError, ValueError):  # noqa: swallow（阈值写错进 errors 明说）
+            error = (f"{env_name if source == 'env' else name}"
+                     f"={raw!r} 不是合法阈值")
+            value = None
+    if value is not None:
+        floor = 1 if integer else 1.0
+        if value < floor or (name == "factor" and value <= 1.0):
+            error = (f"{env_name if source == 'env' else name}"
+                     f"={raw!r} 须"
+                     + (">=1" if integer else ">1"))
+            value = None
+    return value, source, raw, error
+
+
 def _trend_thresholds(env, *, min_recent=None, factor=None,
                       burst=None) -> tuple[dict, list[str]]:
     """阈值解析：参数 > env > 默认。非法不回默认冒充判定，
@@ -237,38 +277,10 @@ def _trend_thresholds(env, *, min_recent=None, factor=None,
               False),
              ("burst", burst, TREND_BURST_ENV, TREND_BURST, True))
     for name, param, env_name, default, integer in specs:
-        raw = param
-        source = "param"
-        if raw is None:
-            raw = ROT.env_value(env, env_name)
-            source = "env" if raw else "default"
-            if not raw:
-                raw = default
-        value = None
-        if isinstance(raw, bool):
-            errors.append(f"{name}={raw!r} 不是合法阈值")
-        else:
-            try:
-                value = int(raw) if integer else float(raw)
-                if integer and isinstance(raw, float) \
-                        and not raw.is_integer():
-                    raise ValueError
-                if isinstance(raw, str) and integer \
-                        and str(value) != raw.strip().lstrip("+"):
-                    raise ValueError
-            except (TypeError, ValueError):  # noqa: swallow（阈值写错进 errors 明说）
-                errors.append(
-                    f"{env_name if source == 'env' else name}"
-                    f"={raw!r} 不是合法阈值")
-                value = None
-        if value is not None:
-            floor = 1 if integer else 1.0
-            if value < floor or (name == "factor" and value <= 1.0):
-                errors.append(
-                    f"{env_name if source == 'env' else name}"
-                    f"={raw!r} 须"
-                    + (">=1" if integer else ">1"))
-                value = None
+        value, source, raw, error = _parse_threshold(
+            name, param, env_name, default, integer, env)
+        if error is not None:
+            errors.append(error)
         out[name] = value
         out[f"{name}_source"] = source
         out[f"{name}_raw"] = raw if value is None else None
@@ -464,6 +476,81 @@ def denial_trend(*, queue_root: Path | str | None = None,
     return {**trend, "error": ""}
 
 
+def _empty_denial_summary() -> dict:
+    """读不出/未启用时的全 null 占位（不写 0 冒充没被拒过）。"""
+    return {"exists": None, "count": None, "bad_rows": None,
+            "total_lines": None, "truncated": None,
+            "by_category": None, "directions": None,
+            "pairs": None, "pairs_other": None,
+            "pairs_truncated": None, "types": None,
+            "recent": None, "latest_at": None, "trend": None,
+            "segments": None, "archive_segments": None}
+
+
+def _denial_scan_error(exc, queue_root, env, source: str,
+                       empty: dict) -> dict:
+    """账本读取 OSError：路径与错误明说，计数一律 null。"""
+    target = ledger_path(queue_root, env)
+    return {"disabled": False, "unconfigured": False,
+            "path": str(target) if target else None, **empty,
+            "trend": {**_trend_from_rows([], env=env),
+                      "status": "unreadable", "triggered": None,
+                      "error": f"{type(exc).__name__}: {exc}"},
+            "rotation": ROT.rotation_state(target, env),
+            "error": f"{type(exc).__name__}: {exc}",
+            "source": source}
+
+
+def _denial_disabled_summary(scan: dict, env, source: str,
+                             empty: dict) -> dict:
+    """禁用/未配置分支：状态明示，不产出计数。"""
+    return {"disabled": scan["disabled"],
+            "unconfigured": scan["unconfigured"],
+            "path": None, **empty, "error": "",
+            "trend": {**_trend_from_rows([], env=env),
+                      "status": "disabled" if scan["disabled"]
+                      else "unconfigured",
+                      "triggered": None, "error": ""},
+            "rotation": ROT.rotation_state(None, env),
+            "source": source}
+
+
+def _aggregate_denial_rows(rows: list[dict]):
+    """分类/主体方向/发送→收件对/类型四个计数。"""
+    by_category = {c: 0 for c in CATEGORIES}
+    directions: dict[str, int] = {}
+    pairs: dict[str, int] = {}
+    types: dict[str, int] = {}
+    for r in rows:
+        cat = str(r.get("category") or "")
+        by_category[cat] = by_category.get(cat, 0) + 1
+        d = (f"{r.get('sender_kind') or 'invalid'}->"
+             f"{r.get('recipient_kind') or 'invalid'}")
+        directions[d] = directions.get(d, 0) + 1
+        p = f"{r.get('sender') or '?'} -> {r.get('recipient') or '?'}"
+        pairs[p] = pairs.get(p, 0) + 1
+        t = str(r.get("type") or "") or "(空)"
+        types[t] = types.get(t, 0) + 1
+    return by_category, directions, pairs, types
+
+
+def _recent_denial_rows(rows: list[dict], recent: int) -> list[dict]:
+    """最近 N 条落账行（已脱敏，不含正文）。"""
+    return [{
+        "at": str(r.get("at") or ""),
+        "sender": str(r.get("sender") or ""),
+        "recipient": str(r.get("recipient") or ""),
+        "sender_kind": str(r.get("sender_kind") or ""),
+        "recipient_kind": str(r.get("recipient_kind") or ""),
+        "type": str(r.get("type") or ""),
+        "category": str(r.get("category") or ""),
+        "reason": str(r.get("reason") or "")[:MAX_REASON_CHARS],
+        "content_ref": r.get("content_ref"),
+        "content_chars": r.get("content_chars")
+        if isinstance(r.get("content_chars"), int) else None,
+    } for r in rows[-max(1, int(recent)):]]
+
+
 def denial_summary(*, queue_root: Path | str | None = None,
                    env: dict | None = None, scan_limit: int = 2000,
                    recent: int = 10) -> dict:
@@ -480,66 +567,19 @@ def denial_summary(*, queue_root: Path | str | None = None,
     """
     source = ("comm-denial-events.jsonl 通信拒绝账本"
               "（gateways.message.denial_ledger）")
-    empty = {"exists": None, "count": None, "bad_rows": None,
-             "total_lines": None, "truncated": None,
-             "by_category": None, "directions": None,
-             "pairs": None, "pairs_other": None,
-             "pairs_truncated": None, "types": None,
-             "recent": None, "latest_at": None, "trend": None,
-             "segments": None, "archive_segments": None}
+    empty = _empty_denial_summary()
     try:
         scan = scan_denial_ledger(queue_root=queue_root, env=env,
                                   scan_limit=scan_limit)
     except OSError as exc:  # noqa: swallow（读不出来是报告内容，计数写 null）
-        target = ledger_path(queue_root, env)
-        return {"disabled": False, "unconfigured": False,
-                "path": str(target) if target else None, **empty,
-                "trend": {**_trend_from_rows([], env=env),
-                          "status": "unreadable", "triggered": None,
-                          "error": f"{type(exc).__name__}: {exc}"},
-                "rotation": ROT.rotation_state(target, env),
-                "error": f"{type(exc).__name__}: {exc}",
-                "source": source}
+        return _denial_scan_error(exc, queue_root, env, source, empty)
     if scan["disabled"] or scan["unconfigured"]:
-        return {"disabled": scan["disabled"],
-                "unconfigured": scan["unconfigured"],
-                "path": None, **empty, "error": "",
-                "trend": {**_trend_from_rows([], env=env),
-                          "status": "disabled" if scan["disabled"]
-                          else "unconfigured",
-                          "triggered": None, "error": ""},
-                "rotation": ROT.rotation_state(None, env),
-                "source": source}
+        return _denial_disabled_summary(scan, env, source, empty)
     rows = scan["rows"]
-    by_category = {c: 0 for c in CATEGORIES}
-    directions: dict[str, int] = {}
-    pairs: dict[str, int] = {}
-    types: dict[str, int] = {}
-    for r in rows:
-        cat = str(r.get("category") or "")
-        by_category[cat] = by_category.get(cat, 0) + 1
-        d = (f"{r.get('sender_kind') or 'invalid'}->"
-             f"{r.get('recipient_kind') or 'invalid'}")
-        directions[d] = directions.get(d, 0) + 1
-        p = f"{r.get('sender') or '?'} -> {r.get('recipient') or '?'}"
-        pairs[p] = pairs.get(p, 0) + 1
-        t = str(r.get("type") or "") or "(空)"
-        types[t] = types.get(t, 0) + 1
+    by_category, directions, pairs, types = _aggregate_denial_rows(rows)
     ordered = sorted(pairs.items(), key=lambda kv: (-kv[1], kv[0]))
     pair_rows = [{"name": k, "count": v} for k, v in ordered[:20]]
-    recent_rows = [{
-        "at": str(r.get("at") or ""),
-        "sender": str(r.get("sender") or ""),
-        "recipient": str(r.get("recipient") or ""),
-        "sender_kind": str(r.get("sender_kind") or ""),
-        "recipient_kind": str(r.get("recipient_kind") or ""),
-        "type": str(r.get("type") or ""),
-        "category": str(r.get("category") or ""),
-        "reason": str(r.get("reason") or "")[:MAX_REASON_CHARS],
-        "content_ref": r.get("content_ref"),
-        "content_chars": r.get("content_chars")
-        if isinstance(r.get("content_chars"), int) else None,
-    } for r in rows[-max(1, int(recent)):]]
+    recent_rows = _recent_denial_rows(rows, recent)
     return {
         "disabled": False, "unconfigured": False,
         "path": scan["path"], "exists": scan["exists"],

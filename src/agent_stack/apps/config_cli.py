@@ -119,6 +119,75 @@ _LIMITS_STRUCTURAL_POSITIVE = {
     "unit.topic_max_active_wall_h", "unit.session_timeout_s",
     "unit.wave_size", "unit.global_daily_max_calls",
     "unit.global_daily_max_tokens"}
+_LIMITS_STRUCTURAL_EXTRA = {
+    "mode", "models.paid_allow", "concurrency.max_concurrent",
+    "unit.budget_soft_ratio", "unit.depth_override"}
+
+
+def _known_limit_error(lim, dotted: str, value) -> str | None:
+    try:
+        lim._validate(dotted, value)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（校验失败即问题本身，收集报告）
+        return f"config/limits.json: {dotted} 非法：{exc}"
+    return None
+
+
+def _role_cap_limit_error(dotted: str, value) -> str | None:
+    if dotted.startswith("concurrency.role_caps.") and (
+            not _is_num(value) or int(value) != value or value < 1):
+        return f"config/limits.json: {dotted} 必须是正整数"
+    return None
+
+
+def _structural_scalar_limit_error(dotted: str, value) -> str | None:
+    if dotted in _LIMITS_STRUCTURAL_BOOL and not isinstance(value, bool):
+        return f"config/limits.json: {dotted} 必须是布尔"
+    if dotted in _LIMITS_STRUCTURAL_NONNEG and (
+            not _is_num(value) or value < 0):
+        return f"config/limits.json: {dotted} 必须是非负数"
+    if dotted in _LIMITS_STRUCTURAL_POSITIVE and (
+            not _is_num(value) or value <= 0):
+        return (f"config/limits.json: {dotted} 必须是正数"
+                "（0 不是不限量）")
+    return None
+
+
+def _structural_mode_paid_error(dotted: str, value) -> str | None:
+    if dotted == "mode" and (
+            not isinstance(value, str) or not value.strip()):
+        return "config/limits.json: mode 必须是非空字符串"
+    if dotted == "models.paid_allow" and not (
+            isinstance(value, list)
+            and all(isinstance(x, str) for x in value)):
+        return "config/limits.json: models.paid_allow 必须是字符串数组"
+    return None
+
+
+def _structural_numeric_depth_error(dotted: str, value) -> str | None:
+    if dotted == "concurrency.max_concurrent" and not (
+            value == "auto" or (_is_num(value) and value >= 1)):
+        return ("config/limits.json: concurrency.max_concurrent "
+                "必须是 \"auto\" 或正数")
+    if dotted == "unit.budget_soft_ratio" and not (
+            _is_num(value) and 0 <= value <= 1):
+        return "config/limits.json: unit.budget_soft_ratio 必须在 0..1"
+    if dotted == "unit.depth_override" and not isinstance(value, list):
+        return "config/limits.json: unit.depth_override 必须是数组"
+    return None
+
+
+def _structural_special_limit_error(dotted: str, value) -> str | None:
+    error = _structural_mode_paid_error(dotted, value)
+    if error is not None:
+        return error
+    return _structural_numeric_depth_error(dotted, value)
+
+
+def _structural_limit_error(dotted: str, value) -> str | None:
+    error = _structural_scalar_limit_error(dotted, value)
+    if error is not None:
+        return error
+    return _structural_special_limit_error(dotted, value)
 
 
 def _validate_limits(raw, problems: list[str]) -> None:
@@ -133,54 +202,26 @@ def _validate_limits(raw, problems: list[str]) -> None:
     known = set(LIM.RANGE) | set(LIM.BOOLS) | set(LIM.LISTS)
     structural = (_LIMITS_STRUCTURAL_BOOL | _LIMITS_STRUCTURAL_NONNEG
                   | _LIMITS_STRUCTURAL_POSITIVE
-                  | {"mode", "models.paid_allow",
-                     "concurrency.max_concurrent", "unit.budget_soft_ratio",
-                     "unit.depth_override"})
+                  | _LIMITS_STRUCTURAL_EXTRA)
     for dotted, value in _flatten(raw):
         if dotted in known:
-            try:
-                LIM._validate(dotted, value)
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（校验失败即问题本身，收集报告）
-                problems.append(f"config/limits.json: {dotted} 非法：{exc}")
+            error = _known_limit_error(LIM, dotted, value)
+            if error:
+                problems.append(error)
+            continue
+        role_error = _role_cap_limit_error(dotted, value)
+        if role_error is not None:
+            problems.append(role_error)
             continue
         if dotted.startswith("concurrency.role_caps."):
-            if not _is_num(value) or int(value) != value or value < 1:
-                problems.append(
-                    f"config/limits.json: {dotted} 必须是正整数")
             continue
         if dotted not in structural:
             problems.append(
                 f"config/limits.json: 未知键 {dotted}（拼错的旋钮不会生效）")
             continue
-        if dotted in _LIMITS_STRUCTURAL_BOOL and not isinstance(value, bool):
-            problems.append(f"config/limits.json: {dotted} 必须是布尔")
-        elif dotted in _LIMITS_STRUCTURAL_NONNEG and (
-                not _is_num(value) or value < 0):
-            problems.append(f"config/limits.json: {dotted} 必须是非负数")
-        elif dotted in _LIMITS_STRUCTURAL_POSITIVE and (
-                not _is_num(value) or value <= 0):
-            problems.append(
-                f"config/limits.json: {dotted} 必须是正数（0 不是不限量）")
-        elif dotted == "mode" and (
-                not isinstance(value, str) or not value.strip()):
-            problems.append("config/limits.json: mode 必须是非空字符串")
-        elif dotted == "models.paid_allow" and not (
-                isinstance(value, list)
-                and all(isinstance(x, str) for x in value)):
-            problems.append(
-                "config/limits.json: models.paid_allow 必须是字符串数组")
-        elif dotted == "concurrency.max_concurrent" and not (
-                value == "auto" or (_is_num(value) and value >= 1)):
-            problems.append(
-                "config/limits.json: concurrency.max_concurrent "
-                "必须是 \"auto\" 或正数")
-        elif dotted == "unit.budget_soft_ratio" and not (
-                _is_num(value) and 0 <= value <= 1):
-            problems.append(
-                "config/limits.json: unit.budget_soft_ratio 必须在 0..1")
-        elif dotted == "unit.depth_override" and not isinstance(value, list):
-            problems.append(
-                "config/limits.json: unit.depth_override 必须是数组")
+        error = _structural_limit_error(dotted, value)
+        if error:
+            problems.append(error)
 
 
 def _validate_frozen(frozen, problems: list[str]) -> None:
@@ -276,6 +317,51 @@ def _validate_providers(providers, problems: list[str]) -> None:
             problems.append(f"{where}.models 必须是数组")
 
 
+def _validate_life_bool_fields(life: dict, problems: list[str]) -> None:
+    for key in ("auto_integrate", "sandbox", "smoke_hermes"):
+        if key in life and not isinstance(life[key], bool):
+            problems.append(f"config/life.json: {key} 必须是布尔")
+
+
+def _validate_life_string_list_fields(life: dict,
+                                      problems: list[str]) -> None:
+    for key in ("allowed_paths", "allowed_absolute", "implement_toolsets",
+                "muted_findings"):
+        if key in life and not (
+                isinstance(life[key], list)
+                and all(isinstance(x, str) for x in life[key])):
+            problems.append(f"config/life.json: {key} 必须是字符串数组")
+
+
+def _validate_life_nonneg_fields(life: dict, problems: list[str]) -> None:
+    for key in ("max_integrations_per_day", "implement_timeout",
+                "implement_operator_timeout", "audit_timeout",
+                "max_attempts_per_day", "retry_after_hours",
+                "muted_ttl_hours"):
+        if key in life and (not _is_num(life[key]) or life[key] < 0):
+            problems.append(f"config/life.json: {key} 必须是非负数")
+
+
+def _validate_life_risk_policy(life: dict, problems: list[str]) -> None:
+    risk = life.get("risk_policy")
+    if risk is None:
+        return
+    if not isinstance(risk, dict):
+        problems.append("config/life.json: risk_policy 必须是对象")
+        return
+    for key, value in risk.items():
+        if key == "checkpoint_keep":
+            if not _is_num(value) or value < 0:
+                problems.append(
+                    "config/life.json: risk_policy.checkpoint_keep "
+                    "必须是非负数")
+        elif not (isinstance(value, list)
+                  and all(isinstance(x, str) for x in value)):
+            problems.append(
+                f"config/life.json: risk_policy.{key} "
+                "必须是字符串数组")
+
+
 def _validate_life(life, problems: list[str]) -> None:
     if not isinstance(life, dict):
         problems.append("config/life.json: 顶层必须是对象")
@@ -284,37 +370,10 @@ def _validate_life(life, problems: list[str]) -> None:
         why = _url_problem(life["gateway_url"])
         if why:
             problems.append(f"config/life.json: gateway_url {why}")
-    for key in ("auto_integrate", "sandbox", "smoke_hermes"):
-        if key in life and not isinstance(life[key], bool):
-            problems.append(f"config/life.json: {key} 必须是布尔")
-    for key in ("allowed_paths", "allowed_absolute", "implement_toolsets",
-                "muted_findings"):
-        if key in life and not (
-                isinstance(life[key], list)
-                and all(isinstance(x, str) for x in life[key])):
-            problems.append(f"config/life.json: {key} 必须是字符串数组")
-    for key in ("max_integrations_per_day", "implement_timeout",
-                "implement_operator_timeout", "audit_timeout",
-                "max_attempts_per_day", "retry_after_hours",
-                "muted_ttl_hours"):
-        if key in life and (not _is_num(life[key]) or life[key] < 0):
-            problems.append(f"config/life.json: {key} 必须是非负数")
-    risk = life.get("risk_policy")
-    if risk is not None:
-        if not isinstance(risk, dict):
-            problems.append("config/life.json: risk_policy 必须是对象")
-        else:
-            for key, value in risk.items():
-                if key == "checkpoint_keep":
-                    if not _is_num(value) or value < 0:
-                        problems.append(
-                            "config/life.json: risk_policy.checkpoint_keep "
-                            "必须是非负数")
-                elif not (isinstance(value, list)
-                          and all(isinstance(x, str) for x in value)):
-                    problems.append(
-                        f"config/life.json: risk_policy.{key} "
-                        "必须是字符串数组")
+    _validate_life_bool_fields(life, problems)
+    _validate_life_string_list_fields(life, problems)
+    _validate_life_nonneg_fields(life, problems)
+    _validate_life_risk_policy(life, problems)
 
 
 def _validate_agent_refs(agents: dict, drivers: dict,
@@ -422,14 +481,8 @@ def _validate_agents(agents, problems: list[str]) -> None:
         _validate_driver_options(name, raw, drivers, problems)
     _validate_mcp_servers(agents, problems)
 
-def validate(root: Path | None = None) -> list[str]:
-    """返回问题列表（空 = 通过）。每条点名文件与原因。
-
-    缺失的可选配置不是错误，**存在但坏**才是：坏 JSON、未知键、
-    非法枚举、明文密钥、secrets 权限过宽逐条点名，不静默回落。
-    """
-    problems: list[str] = []
-    cfg_dir = _config_dir(root)
+def _load_json_configs(cfg_dir: Path,
+                       problems: list[str]) -> dict[str, object]:
     parsed: dict[str, object] = {}
     for name in _JSON_CONFIGS:
         path = cfg_dir / name
@@ -439,64 +492,70 @@ def validate(root: Path | None = None) -> list[str]:
             parsed[name] = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             problems.append(f"config/{name}: JSON 不可解析：{exc}")
+    return parsed
+
+
+def _validate_json_object_shapes(parsed: dict[str, object],
+                                 problems: list[str]) -> None:
     for name, data in parsed.items():
         if name != "frozen.json" and not isinstance(data, dict):
             problems.append(f"config/{name}: 顶层必须是对象")
-    if "limits.json" in parsed:
-        _validate_limits(parsed["limits.json"], problems)
-    if "agents.json" in parsed:
-        _validate_agents(parsed["agents.json"], problems)
-        # schema_version 形状/版本上限（_validate_agents 未覆盖）：
-        # 高于本版支持的版本运行时会拒绝加载，validate 先点名。
-        agents = parsed["agents.json"]
-        if isinstance(agents, dict):
-            from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
-            version = agents.get("schema_version")
-            if version is not None and (
-                    isinstance(version, bool)
-                    or not isinstance(version, int) or version < 1):
-                problems.append(
-                    "config/agents.json: schema_version 非法："
-                    f"{version!r}（应为正整数，当前 "
-                    f"{AGENTS_SCHEMA_VERSION}）")
-            elif isinstance(version, int) \
-                    and version > AGENTS_SCHEMA_VERSION:
-                problems.append(
-                    f"config/agents.json: schema_version={version} "
-                    f"高于本版支持的 {AGENTS_SCHEMA_VERSION}，"
-                    "运行时会拒绝加载，请升级 agent-stack")
-    if "frozen.json" in parsed:
-        _validate_frozen(parsed["frozen.json"], problems)
-    if "runtime.json" in parsed:
-        _validate_runtime(parsed["runtime.json"], problems)
-    if "providers.json" in parsed:
-        _validate_providers(parsed["providers.json"], problems)
-    if "life.json" in parsed:
-        _validate_life(parsed["life.json"], problems)
+
+
+def _validate_agents_schema_version(agents, problems: list[str]) -> None:
+    # schema_version 形状/版本上限（_validate_agents 未覆盖）：
+    # 高于本版支持的版本运行时会拒绝加载，validate 先点名。
+    if not isinstance(agents, dict):
+        return
+    from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
+    version = agents.get("schema_version")
+    if version is not None and (
+            isinstance(version, bool)
+            or not isinstance(version, int) or version < 1):
+        problems.append(
+            "config/agents.json: schema_version 非法："
+            f"{version!r}（应为正整数，当前 "
+            f"{AGENTS_SCHEMA_VERSION}）")
+    elif isinstance(version, int) \
+            and version > AGENTS_SCHEMA_VERSION:
+        problems.append(
+            f"config/agents.json: schema_version={version} "
+            f"高于本版支持的 {AGENTS_SCHEMA_VERSION}，"
+            "运行时会拒绝加载，请升级 agent-stack")
+
+
+def _validate_config_schema_files(cfg_dir: Path,
+                                   parsed: dict[str, object],
+                                   problems: list[str]) -> None:
     # 可选 schema 校验：config/schemas/<名>.schema.json 存在才校验，
     # 不存在行为与此前一致。schema 文件本身坏也要报，不静默跳过。
     schema_dir = cfg_dir / "schemas"
-    if schema_dir.is_dir():
-        from agent_stack.contracts.port import validate_json_schema
-        for name, value in sorted(parsed.items()):
-            schema_path = schema_dir / f"{name.removesuffix('.json')}.schema.json"
-            if not schema_path.is_file():
-                continue
-            try:
-                schema = json.loads(
-                    schema_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                problems.append(
-                    f"config/schemas/{schema_path.name}: "
-                    f"schema 不可解析：{exc}")
-                continue
-            if not isinstance(schema, dict):
-                problems.append(
-                    f"config/schemas/{schema_path.name}: "
-                    "schema 顶层必须是对象")
-                continue
-            for p in validate_json_schema(value, schema):
-                problems.append(f"config/{name}: schema 校验 {p}")
+    if not schema_dir.is_dir():
+        return
+    from agent_stack.contracts.port import validate_json_schema
+    for name, value in sorted(parsed.items()):
+        schema_path = schema_dir / f"{name.removesuffix('.json')}.schema.json"
+        if not schema_path.is_file():
+            continue
+        try:
+            schema = json.loads(
+                schema_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            problems.append(
+                f"config/schemas/{schema_path.name}: "
+                f"schema 不可解析：{exc}")
+            continue
+        if not isinstance(schema, dict):
+            problems.append(
+                f"config/schemas/{schema_path.name}: "
+                "schema 顶层必须是对象")
+            continue
+        for p in validate_json_schema(value, schema):
+            problems.append(f"config/{name}: schema 校验 {p}")
+
+
+def _validate_secret_permissions(root: Path | None,
+                                 problems: list[str]) -> None:
     # secrets 权限纳入校验（此前 secret_permission_issues 无人调用）。
     try:
         from agent_stack import config as CFG
@@ -505,6 +564,33 @@ def validate(root: Path | None = None) -> list[str]:
             for issue in CFG.secret_permission_issues(root))
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（权限体检不可用也要报）
         problems.append(f"secrets 权限体检不可用：{exc}")
+
+
+def validate(root: Path | None = None) -> list[str]:
+    """返回问题列表（空 = 通过）。每条点名文件与原因。
+
+    缺失的可选配置不是错误，**存在但坏**才是：坏 JSON、未知键、
+    非法枚举、明文密钥、secrets 权限过宽逐条点名，不静默回落。
+    """
+    problems: list[str] = []
+    cfg_dir = _config_dir(root)
+    parsed = _load_json_configs(cfg_dir, problems)
+    _validate_json_object_shapes(parsed, problems)
+    if "limits.json" in parsed:
+        _validate_limits(parsed["limits.json"], problems)
+    if "agents.json" in parsed:
+        _validate_agents(parsed["agents.json"], problems)
+        _validate_agents_schema_version(parsed["agents.json"], problems)
+    if "frozen.json" in parsed:
+        _validate_frozen(parsed["frozen.json"], problems)
+    if "runtime.json" in parsed:
+        _validate_runtime(parsed["runtime.json"], problems)
+    if "providers.json" in parsed:
+        _validate_providers(parsed["providers.json"], problems)
+    if "life.json" in parsed:
+        _validate_life(parsed["life.json"], problems)
+    _validate_config_schema_files(cfg_dir, parsed, problems)
+    _validate_secret_permissions(root, problems)
     return problems
 
 

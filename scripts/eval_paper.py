@@ -1421,6 +1421,32 @@ def _install_fake(scripts: dict, home: Path, counters: dict):
 
 # ── 收割 ──────────────────────────────────────────────────────
 
+def _harvest_defects(events: list[dict], rounds: dict,
+                     ws_rows: list[dict]) -> list[dict]:
+    def _round(key: str) -> int:
+        try:
+            return int(rounds.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+    defects: list[dict] = []
+    for e in events:
+        if str(e.get("event") or "") == "merge.verify" and not e.get("ok"):
+            defects.append({"source": "merge.verify", "ts": e.get("ts", "")})
+    # runner.py:1356 每次终审裁决（过/打回）都 bump：一次通过恒为 1。
+    # ≥2 = 至少一次打回 = 终审真发现过缺陷 → 入缺陷引用与逃逸判定。
+    if _round("final_review") >= 2:
+        defects.append({"source": "final_review",
+                        "rounds": _round("final_review")})
+    if _round("gate_bounces") > 0:
+        defects.append({"source": "delivery_gate",
+                        "bounces": _round("gate_bounces")})
+    for r in ws_rows:
+        for d in (r.get("last_defects") or [])[:6]:
+            defects.append({"source": "ws.last_defects",
+                            "ws": str(r.get("id") or ""), "text": str(d)[:200]})
+    return defects
+
+
 def harvest(store, topic_name: str, home: Path, prefixes: list[str],
             mark: int, t0: float, *, censored: bool, executor: str,
             arm: str, task_id: str, k: int, config_sha: str,
@@ -1448,13 +1474,6 @@ def harvest(store, topic_name: str, home: Path, prefixes: list[str],
         events = []
     kinds = [str(e.get("event") or "") for e in events]
     rounds = meta.get("rounds") if isinstance(meta.get("rounds"), dict) else {}
-
-    def _round(key: str) -> int:
-        try:
-            return int(rounds.get(key) or 0)
-        except (TypeError, ValueError):
-            return 0
-
     ws_rows = []
     try:
         doc = json.loads((tdir / "workstreams.json").read_text(
@@ -1464,23 +1483,7 @@ def harvest(store, topic_name: str, home: Path, prefixes: list[str],
     except Exception as exc:  # noqa: BLE001（工作流账缺 = 缺陷引用少一源）
         print(f"  (harvest) workstreams 读不到：{type(exc).__name__}",
               file=sys.stderr)
-
-    defects: list[dict] = []
-    for e in events:
-        if str(e.get("event") or "") == "merge.verify" and not e.get("ok"):
-            defects.append({"source": "merge.verify", "ts": e.get("ts", "")})
-    # runner.py:1356 每次终审裁决（过/打回）都 bump：一次通过恒为 1。
-    # ≥2 = 至少一次打回 = 终审真发现过缺陷 → 入缺陷引用与逃逸判定。
-    if _round("final_review") >= 2:
-        defects.append({"source": "final_review",
-                        "rounds": _round("final_review")})
-    if _round("gate_bounces") > 0:
-        defects.append({"source": "delivery_gate",
-                        "bounces": _round("gate_bounces")})
-    for r in ws_rows:
-        for d in (r.get("last_defects") or [])[:6]:
-            defects.append({"source": "ws.last_defects",
-                            "ws": str(r.get("id") or ""), "text": str(d)[:200]})
+    defects = _harvest_defects(events, rounds, ws_rows)
 
     u = usage_since_mark(home, mark, prefixes)
     cw = calls_window(home, t0, time.time())
@@ -1488,23 +1491,17 @@ def harvest(store, topic_name: str, home: Path, prefixes: list[str],
     row = {
         "run_id": f"{task_id}-{arm}-{int(k):02d}-"
                   f"{datetime.now().strftime('%Y%m%dT%H%M%S')}",
-        "task": task_id,
-        "arm": arm,
-        "k": int(k),
+        "task": task_id, "arm": arm, "k": int(k),
         "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "config_sha": config_sha,
-        "config_sha_post": config_sha_post,
-        "executor": executor,
-        "topic": topic_name,
+        "config_sha": config_sha, "config_sha_post": config_sha_post,
+        "executor": executor, "topic": topic_name,
         "phase": str(t.phase or ""),
         "outcome": str(getattr(t, "terminal_outcome", "") or "") or
                    str(meta.get("closed_reason") or "")[:80],
         "first_pass": "topic.retried" not in kinds,
-        "in_tok": u["in_tok"],
-        "out_tok": u["out_tok"],
+        "in_tok": u["in_tok"], "out_tok": u["out_tok"],
         "cache_read": u["cache_read"],
-        "calls": u["calls"],
-        "call_fail_rate": cw["fail_rate"],
+        "calls": u["calls"], "call_fail_rate": cw["fail_rate"],
         "duration_s": round(time.time() - t0, 1),
         "censored": bool(censored),
         "infra_events": infra,
@@ -2313,6 +2310,45 @@ def _single_live_turn(spec: dict, task_id: str, k: int, home: Path,
     return info
 
 
+def _single_row(task_id: str, k: int, executor: str, sha: str,
+                sha_post: str, cap, budget_wall, budget_tools,
+                budget_tokens, hidden, passed: bool, turns: int,
+                in_tok: int, out_tok: int, t0: float, censored: bool,
+                why: str, model: str, usage_unknown: bool,
+                feedback: str) -> dict:
+    return {
+        "run_id": f"{task_id}-S1-{k:02d}-{datetime.now().strftime('%Y%m%dT%H%M%S')}",
+        "task": task_id, "arm": "S1", "k": int(k),
+        "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "config_sha": sha, "config_sha_post": sha_post,
+        "executor": executor, "mode": executor, "fake": executor == "fake",
+        "capability_claim": False,  # 单行不自称：报告层 audit 单一判定
+        "topic": f"paper-{task_id}-s1-k{k}",
+        "phase": "closed" if passed else "failed",
+        "outcome": "completed" if passed else "failed",
+        "root_phase": "", "first_pass": passed and turns <= 1,
+        "passed": passed, "score": 1.0 if passed else 0.0,
+        "hidden_acceptance_passed": hidden,
+        "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
+        "tokens": in_tok + out_tok, "calls": turns,
+        "tool_calls": turns, "call_fail_rate": 0.0,
+        "duration_s": round(time.time() - t0, 3),
+        "wall_s": round(time.time() - t0, 3), "active_s": 0.0,
+        "budget": {"tokens": cap,
+                   "wall_s": float(budget_wall) if budget_wall else None,
+                   "tool_calls": int(budget_tools) if budget_tools else None},
+        "budget_tokens": budget_tokens,
+        "censored": censored, "censor_why": why,
+        "infra_events": 0, "steps": turns, "defects": [],
+        "model": model,
+        "supply_snapshot": "fake" if executor == "fake" else sha,
+        "usage_unknown": usage_unknown,
+        "usage_source": "fake" if executor == "fake" else "session_meter",
+        "failure_reason": ("" if passed else
+                           why or feedback[:300] or "hidden_acceptance_failed"),
+    }
+
+
 def _run_one_single(spec: dict, task: dict, *, executor: str,
                     budget_tokens, repo_root: Path, task_id: str,
                     k: int, log, preflight: dict | None = None) -> dict:
@@ -2341,15 +2377,11 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
                      or [])]
         cap = _budget_cap(budget_tokens, home)
         max_turns = int(spec.get("max_turns") or 8)
-        in_tok = out_tok = 0
+        in_tok = out_tok = turns = 0
         prev_cum = (0, 0)
-        turns = 0
-        censored = False
-        why = ""
+        censored = usage_unknown = done = False
+        why = feedback = ""
         model = "fake-single" if executor == "fake" else "unknown"
-        usage_unknown = False
-        feedback = ""
-        done = False
         for turn in range(1, max_turns + 1):
             why_stop = _single_budget_stop(
                 cap, in_tok, out_tok, budget_wall, t0, budget_tools, turns)
@@ -2390,42 +2422,10 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
         if censored:
             passed = False
         sha_post = _sha256_file(cfg_dir / RANK_FILE)
-        row = {
-            "run_id": f"{task_id}-S1-{k:02d}-"
-                      f"{datetime.now().strftime('%Y%m%dT%H%M%S')}",
-            "task": task_id, "arm": "S1", "k": int(k),
-            "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "config_sha": sha, "config_sha_post": sha_post,
-            "executor": executor, "mode": executor,
-            "fake": executor == "fake",
-            "capability_claim": False,  # 单行不自称：报告层 audit 单一判定
-            "topic": f"paper-{task_id}-s1-k{k}",
-            "phase": "closed" if passed else "failed",
-            "outcome": "completed" if passed else "failed",
-            "root_phase": "", "first_pass": passed and turns <= 1,
-            "passed": passed, "score": 1.0 if passed else 0.0,
-            "hidden_acceptance_passed": hidden,
-            "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
-            "tokens": in_tok + out_tok, "calls": turns,
-            "tool_calls": turns, "call_fail_rate": 0.0,
-            "duration_s": round(time.time() - t0, 3),
-            "wall_s": round(time.time() - t0, 3), "active_s": 0.0,
-            "budget": {"tokens": cap,
-                       "wall_s": (float(budget_wall)
-                                  if budget_wall else None),
-                       "tool_calls": (int(budget_tools)
-                                      if budget_tools else None)},
-            "budget_tokens": budget_tokens,
-            "censored": censored, "censor_why": why,
-            "infra_events": 0, "steps": turns, "defects": [],
-            "model": model,
-            "supply_snapshot": "fake" if executor == "fake" else sha,
-            "usage_unknown": usage_unknown,
-            "usage_source": "fake" if executor == "fake" else "session_meter",
-            "failure_reason": ("" if passed else
-                               why or feedback[:300]
-                               or "hidden_acceptance_failed"),
-        }
+        row = _single_row(task_id, k, executor, sha, sha_post, cap,
+                          budget_wall, budget_tools, budget_tokens, hidden,
+                          passed, turns, in_tok, out_tok, t0, censored,
+                          why, model, usage_unknown, feedback)
     if executor == "fake":
         shutil.rmtree(tmp, ignore_errors=True)
     else:

@@ -204,6 +204,36 @@ def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
     _check_attempt_archive(rec, add)
     return out
 
+def _attempt_end(r: dict) -> str:
+    return ("integrated" if r.get("integrated")
+            else (r.get("verdict") or ("无档案" if not r else "?")))
+
+
+def _print_attempt(aid: str, rows: list[tuple[str, bool, str]], r: dict,
+                   quiet: bool, ok_all: bool) -> None:
+    # **"流程完整"和"改动落地"是两个问题。** 一次被 reject 的尝试
+    # 可能每一阶段的契约都守住了（该落的盘都落了、该写的理由都写了）
+    # ——那说明流程是通的，只是内容没通过。把结局单独打出来，
+    # 免得读者把 ✓ 看成"这次成功了"。
+    end = _attempt_end(r)
+    print(f"\n{'✓' if ok_all else '✗'} {aid}   结局={end}")
+    for stage, ok, why in rows:
+        if ok and quiet:
+            continue
+        print(f"   {'✓' if ok else '✗'} {stage:<14}{'' if ok else why}")
+
+
+def _print_summary(total: int, failed: int, by_stage: dict) -> None:
+    print("\n" + "=" * 58)
+    print(f"尝试 {total} 次：完整通过 {total - failed}，有断点 {failed}")
+    if by_stage:
+        print(f"\n{'阶段':<16}{'通过':>6}{'失败':>6}")
+        for stage in sorted(by_stage):
+            ok, bad = by_stage[stage]
+            flag = "" if bad == 0 else "  ← 这里在漏"
+            print(f"{stage:<16}{ok:>6}{bad:>6}{flag}")
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="flow-check")
@@ -236,27 +266,9 @@ def main() -> int:
             s = by_stage.setdefault(stage, [0, 0])
             s[0 if ok else 1] += 1
         if not a.quiet or not ok_all:
-            r = recs.get(aid) or {}
-            # **"流程完整"和"改动落地"是两个问题。** 一次被 reject 的尝试
-            # 可能每一阶段的契约都守住了（该落的盘都落了、该写的理由都写了）
-            # ——那说明流程是通的，只是内容没通过。把结局单独打出来，
-            # 免得读者把 ✓ 看成"这次成功了"。
-            end = ("integrated" if r.get("integrated")
-                   else (r.get("verdict") or ("无档案" if not r else "?")))
-            print(f"\n{'✓' if ok_all else '✗'} {aid}   结局={end}")
-            for stage, ok, why in rows:
-                if ok and a.quiet:
-                    continue
-                print(f"   {'✓' if ok else '✗'} {stage:<14}{'' if ok else why}")
+            _print_attempt(aid, rows, recs.get(aid) or {}, a.quiet, ok_all)
 
-    print("\n" + "=" * 58)
-    print(f"尝试 {total} 次：完整通过 {total - failed}，有断点 {failed}")
-    if by_stage:
-        print(f"\n{'阶段':<16}{'通过':>6}{'失败':>6}")
-        for stage in sorted(by_stage):
-            ok, bad = by_stage[stage]
-            flag = "" if bad == 0 else "  ← 这里在漏"
-            print(f"{stage:<16}{ok:>6}{bad:>6}{flag}")
+    _print_summary(total, failed, by_stage)
     return 0 if failed == 0 else 2
 
 

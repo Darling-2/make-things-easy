@@ -1158,6 +1158,35 @@ def reply_status(code: int, verified: bool = False) -> str:
     return "answered"
 
 
+def _prepare_message(agent: str, msg, seen: set[str]):
+    """认领前的过滤与状态读取。
+
+    返回 ``(mpath, st, attempts)``；命中去重/非触发类型/人工信箱/缺文件/
+    资格未到等跳过条件时返回 ``None``（调用方不计数、不 add seen）。
+    重新认领的提示日志在此写入，顺序与原内联一致。
+    """
+    if msg.message_id in seen:
+        return None
+    if msg.type not in TRIGGERING:
+        return None
+    # 收件人是"人"：这条是给人看的报告/请求，不代跑。
+    # 留在队列里（不 mark_read），看板照常显示为未读。
+    if agent in HUMAN_MAILBOX:
+        return None
+
+    mpath = _msg_file(agent, msg.message_id)
+    if mpath is None:
+        return None
+    st = _read_state(mpath)
+    attempts = st["attempts"] + 1
+    ok, why = _eligible(st, time.time())
+    if not ok:
+        return None
+    if st["state"] in ("claimed", "running"):
+        log(f"  ↻ {msg.sender}→{agent} {why}，重新认领（第 {attempts} 次）")
+    return mpath, st, attempts
+
+
 def _pass(dry_run: bool, limit: int, seen: set[str]) -> int:
     """扫一遍队列并处理，返回本轮处理条数。
 
@@ -1185,26 +1214,10 @@ def _pass(dry_run: bool, limit: int, seen: set[str]) -> int:
                 break
             if SHUTDOWN.requested():
                 break          # 原因由上面那条日志写过，这里只负责尽快收手
-            if msg.message_id in seen:
+            prep = _prepare_message(agent, msg, seen)
+            if prep is None:
                 continue
-            if msg.type not in TRIGGERING:
-                continue
-            # 收件人是"人"：这条是给人看的报告/请求，不代跑。
-            # 留在队列里（不 mark_read），看板照常显示为未读。
-            if agent in HUMAN_MAILBOX:
-                continue
-
-            mpath = _msg_file(agent, msg.message_id)
-            if mpath is None:
-                continue
-            st = _read_state(mpath)
-            attempts = st["attempts"] + 1
-            ok, why = _eligible(st, time.time())
-            if not ok:
-                continue
-            if st["state"] in ("claimed", "running"):
-                log(f"  ↻ {msg.sender}→{agent} {why}，重新认领（第 {attempts} 次）")
-
+            mpath, st, attempts = prep
             seen.add(msg.message_id)
 
             # broadcast() 会给每个 agent 都放一份副本，包括发起人自己。

@@ -743,6 +743,17 @@ def _load_task_runs(ctx: QuadContext, u: QuadUnit) -> dict:
     return data if isinstance(data, dict) and isinstance(data.get("tasks"), dict) else {"tasks": {}}
 
 
+def _task_upstream(node: Path, task: dict) -> list[dict]:
+    # 上游产出说明：depends_on 不只是 ID，下游要知道上游交什么、写哪。
+    try:
+        plan_tasks = _tasks(_read_json(node / "phase1_plan.json", {}))
+        by_id = {t["id"]: t for t in plan_tasks}
+        return [by_id[d] for d in (task.get("depends_on") or [])
+                if d in by_id]
+    except Exception:  # noqa: BLE001 # noqa: swallow（上游说明读不到不阻断派发）
+        return []
+
+
 def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                  feedback: str) -> str:
     """组装 task 会话提示词：能力感知的「短提示词 + 文件包」或内联回退。
@@ -781,15 +792,7 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     guidance = QDL.delegation_reference_text() if role == "executor" else ""
     node = _node_dir(ctx, u.unit_id)
     agent_override = str((u.spec or {}).get("agent") or "")
-    # 上游产出说明：depends_on 不只是 ID，下游要知道上游交什么、写哪。
-    upstream = []
-    try:
-        plan_tasks = _tasks(_read_json(node / "phase1_plan.json", {}))
-        by_id = {t["id"]: t for t in plan_tasks}
-        upstream = [by_id[d] for d in (task.get("depends_on") or [])
-                    if d in by_id]
-    except Exception:  # noqa: BLE001 # noqa: swallow（上游说明读不到不阻断派发）
-        upstream = []
+    upstream = _task_upstream(node, task)
     pack = PP.write_task_pack(
         node, pack_name=f"task-{task.get('id') or role}", role=role,
         unit_id=str(u.unit_id), unit_goal=str(u.goal or ""), task=task,
@@ -1048,32 +1051,7 @@ def _merge_check_record(ctx: QuadContext, uid: str, u: QuadUnit, label: str,
     return u, False, streak
 
 
-def _record_check_feedback(ctx: QuadContext, uid: str, label: str, u: QuadUnit,
-                           mode: str, verdict: dict, passed: bool, infra: bool,
-                           tier_name: str, started: float, meter: dict,
-                           epoch0: int, _defect_fp: str) -> None:
-    """attempt 账本 + 反馈学习环（失败不阻断判定）。"""
-    try:
-        from agent_stack.flow.attempt_ledger import append_attempt
-        append_attempt(ctx.topics.dir(ctx.topic), {
-            "arm": "quad_adaptive", "unit_id": uid, "gate": label,
-            "kind": "checker", "model": verdict.get("auditor_model") or "",
-            "model_family": verdict.get("auditor_family") or "",
-            "execution_mode": mode, "verdict": verdict.get("verdict") or "",
-            "shape": str((u.spec or {}).get("shape") or ""),
-            "calls": int(meter.get("model_calls") or 0),
-            "tokens_in": int(meter.get("tokens_in") or 0),
-            "tokens_out": int(meter.get("tokens_out") or 0),
-            "wall_s": round(time.monotonic() - started, 3),
-            "confidence": verdict.get("confidence"),
-            "evidence_coverage": verdict.get("evidence_coverage"),
-            "verify_tier": tier_name,
-            "defect_fingerprint": _defect_fp,
-            "verify_ok": passed, "rework": not passed and not infra,
-            "epoch": epoch0,
-            "spec": u.spec or {}})
-    except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
-        pass
+def _record_check_calibration(ctx: QuadContext, uid: str, label: str) -> None:
     # 反馈学习环闭环：账本不再只写不读——停滞评估落事件；校准层
     # 按证据有界自动调委派/调度阈值（样本门槛+幅度上限+留痕+
     # 可回滚，见 flow/calibration.py），调整落事件可追溯。
@@ -1114,6 +1092,35 @@ def _record_check_feedback(ctx: QuadContext, uid: str, label: str, u: QuadUnit,
                 "version": _tuned.get("version")})
     except Exception:  # noqa: BLE001  # noqa: swallow（学习环失败不阻断判定，阈值保持上次值）
         pass
+
+
+def _record_check_feedback(ctx: QuadContext, uid: str, label: str, u: QuadUnit,
+                           mode: str, verdict: dict, passed: bool, infra: bool,
+                           tier_name: str, started: float, meter: dict,
+                           epoch0: int, _defect_fp: str) -> None:
+    """attempt 账本 + 反馈学习环（失败不阻断判定）。"""
+    try:
+        from agent_stack.flow.attempt_ledger import append_attempt
+        append_attempt(ctx.topics.dir(ctx.topic), {
+            "arm": "quad_adaptive", "unit_id": uid, "gate": label,
+            "kind": "checker", "model": verdict.get("auditor_model") or "",
+            "model_family": verdict.get("auditor_family") or "",
+            "execution_mode": mode, "verdict": verdict.get("verdict") or "",
+            "shape": str((u.spec or {}).get("shape") or ""),
+            "calls": int(meter.get("model_calls") or 0),
+            "tokens_in": int(meter.get("tokens_in") or 0),
+            "tokens_out": int(meter.get("tokens_out") or 0),
+            "wall_s": round(time.monotonic() - started, 3),
+            "confidence": verdict.get("confidence"),
+            "evidence_coverage": verdict.get("evidence_coverage"),
+            "verify_tier": tier_name,
+            "defect_fingerprint": _defect_fp,
+            "verify_ok": passed, "rework": not passed and not infra,
+            "epoch": epoch0,
+            "spec": u.spec or {}})
+    except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
+        pass
+    _record_check_calibration(ctx, uid, label)
 
 
 def _check_with_rebuttal(ctx: QuadContext, u: QuadUnit,
@@ -1421,6 +1428,41 @@ def _merge_task_result(previous: dict, result: dict, status: str) -> dict:
     return merged
 
 
+def _expand_rework_targets(tasks: list[dict], target_ids: set[str]) -> set[str]:
+    changed = True
+    while changed:
+        changed = False
+        for task in tasks:
+            if task["id"] in target_ids:
+                continue
+            if any(dep in target_ids for dep in task.get("depends_on") or []):
+                target_ids.add(task["id"])
+                changed = True
+    return target_ids
+
+
+def _task_rework_note(task: dict, tid: str, direct_ids: set[str],
+                      assigned: dict, unassigned: list,
+                      target_ids: set[str]) -> tuple[list, str]:
+    if tid not in direct_ids:
+        task_defects = []
+        upstream = sorted(
+            dep for dep in task.get("depends_on") or []
+            if dep in target_ids)
+        dependency_note = (
+            f"本 task 无自身缺陷，因依赖上游 {upstream} 返工而连带重跑："
+            "上游产物变化后重新验证本 task，不要去改上游的缺陷。")
+        return task_defects, dependency_note
+    own = assigned.get(tid) or []
+    task_defects = own + unassigned
+    dependency_note = ""
+    if not own and not unassigned:
+        dependency_note = (
+            "本 task 被检查者点名返工（target_tasks），"
+            "无结构化缺陷归属到本 task；按下方阶段级理由处理。")
+    return task_defects, dependency_note
+
+
 def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
                           tasks: list[dict], *, kind: str | None = None,
                           label: str) -> list[str]:
@@ -1432,15 +1474,7 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
     targets = _review_targets(verdict, tasks, kind=kind)
     direct_ids = {task["id"] for task in targets}
     target_ids = set(direct_ids)
-    changed = True
-    while changed:
-        changed = False
-        for task in tasks:
-            if task["id"] in target_ids:
-                continue
-            if any(dep in target_ids for dep in task.get("depends_on") or []):
-                target_ids.add(task["id"])
-                changed = True
+    target_ids = _expand_rework_targets(tasks, target_ids)
     targets = [task for task in tasks if task["id"] in target_ids]
     node = _node_dir(ctx, u.unit_id)
     state = _load_task_runs(ctx, u)
@@ -1460,22 +1494,8 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         previous = dict(runs.get(tid) or {})
         if previous.get("base_ref") and not previous.get("original_base_ref"):
             previous["original_base_ref"] = previous["base_ref"]
-        if tid in direct_ids:
-            own = assigned.get(tid) or []
-            task_defects = own + unassigned
-            dependency_note = ""
-            if not own and not unassigned:
-                dependency_note = (
-                    "本 task 被检查者点名返工（target_tasks），"
-                    "无结构化缺陷归属到本 task；按下方阶段级理由处理。")
-        else:
-            task_defects = []
-            upstream = sorted(
-                dep for dep in task.get("depends_on") or []
-                if dep in target_ids)
-            dependency_note = (
-                f"本 task 无自身缺陷，因依赖上游 {upstream} 返工而连带重跑："
-                "上游产物变化后重新验证本 task，不要去改上游的缺陷。")
+        task_defects, dependency_note = _task_rework_note(
+            task, tid, direct_ids, assigned, unassigned, target_ids)
         feedback = FR.render_feedback(
             verdict, gate=label, round_no=round_no, defects=task_defects,
             dependency_note=dependency_note)
@@ -1613,6 +1633,44 @@ def _generated_holdout_problems(commands) -> tuple[list[str], str]:
     return cleaned, ""
 
 
+def _holdout_review_bad_indices(res, count: int) -> set[int] | None:
+    if (not isinstance(res, dict) or res.get("verdict") == "error"
+            or res.get("error")):
+        return None
+    bad: set[int] = set()
+    reviews = res.get("reviews")
+    legacy = res.get("reject")
+    if isinstance(reviews, list):
+        if not reviews:
+            return None
+        raw_items = []
+        for item in reviews:
+            if not isinstance(item, dict):
+                continue
+            verdict = str(item.get("verdict") or "").strip().lower()
+            if verdict in {"reject", "invalid", "drop"}:
+                raw_items.append(item.get("index"))
+        for raw in raw_items:
+            try:
+                idx = int(raw)
+            except (TypeError, ValueError):  # noqa: swallow（复核返回的坏索引忽略该条，不阻断）
+                continue
+            if 0 <= idx < count:
+                bad.add(idx)
+        return bad
+    if isinstance(legacy, list):
+        for item in legacy:
+            raw = item.get("index") if isinstance(item, dict) else item
+            try:
+                idx = int(raw)
+            except (TypeError, ValueError):  # noqa: swallow（复核返回的坏索引忽略该条，不阻断）
+                continue
+            if 0 <= idx < count:
+                bad.add(idx)
+        return bad
+    return None
+
+
 def _review_generated_holdout(ctx: QuadContext, u: QuadUnit,
                               commands: list[str], brief_text: str,
                               excluded: str) -> tuple[list[str], str, int]:
@@ -1654,39 +1712,8 @@ def _review_generated_holdout(ctx: QuadContext, u: QuadUnit,
             raise
         except Exception:  # noqa: BLE001 # noqa: swallow（可选复核失败不阻断 C1，保留原命令）
             continue
-        if (not isinstance(res, dict) or res.get("verdict") == "error"
-                or res.get("error")):
-            continue
-        bad: set[int] = set()
-        reviews = res.get("reviews")
-        legacy = res.get("reject")
-        if isinstance(reviews, list):
-            if not reviews:
-                continue
-            raw_items = []
-            for item in reviews:
-                if not isinstance(item, dict):
-                    continue
-                verdict = str(item.get("verdict") or "").strip().lower()
-                if verdict in {"reject", "invalid", "drop"}:
-                    raw_items.append(item.get("index"))
-            for raw in raw_items:
-                try:
-                    idx = int(raw)
-                except (TypeError, ValueError):  # noqa: swallow（复核返回的坏索引忽略该条，不阻断）
-                    continue
-                if 0 <= idx < len(commands):
-                    bad.add(idx)
-        elif isinstance(legacy, list):
-            for item in legacy:
-                raw = item.get("index") if isinstance(item, dict) else item
-                try:
-                    idx = int(raw)
-                except (TypeError, ValueError):  # noqa: swallow（复核返回的坏索引忽略该条，不阻断）
-                    continue
-                if 0 <= idx < len(commands):
-                    bad.add(idx)
-        else:
+        bad = _holdout_review_bad_indices(res, len(commands))
+        if bad is None:
             continue
         if not bad:
             return list(commands), "ok", 0
@@ -2115,6 +2142,28 @@ def _session_key(ctx: QuadContext, u: QuadUnit, role: str,
     return ctx.topic, f"{ctx.root_id}:{u.unit_id}:{role}{task_suffix}"
 
 
+def _legacy_session_candidate(rows: dict, prefix: str, want: str):
+    best = None
+    for key, hist in rows.items():
+        key = str(key)
+        if not key.startswith(prefix):
+            continue
+        head, sep, tail = key[len(prefix):].partition(":")
+        if not sep or not head.isdigit() or tail != want:
+            continue
+        items = [x for x in (hist or [])
+                 if isinstance(x, dict) and str(x.get("id") or "")]
+        if not items:
+            continue
+        last = items[-1]
+        at = str(last.get("at") or "")
+        epoch = int(head)
+        if best is None or epoch > best[0] or (epoch == best[0] and at > best[1]):
+            best = (epoch, at, str(last.get("id") or ""),
+                    str(last.get("model") or ""), key)
+    return best
+
+
 def _adopt_legacy_session(store, topic: str, session: tuple[str, str], *,
                           root_id: str, unit_id: str, role: str,
                           task_id: str = "") -> None:
@@ -2138,26 +2187,10 @@ def _adopt_legacy_session(store, topic: str, session: tuple[str, str], *,
     suffix = f":task:{task_id}" if task_id else ""
     prefix = f"{root_id}:{unit_id}:e"
     want = f"{role}{suffix}"
-    best_epoch, best_at, best_id, best_model, best_key = -1, "", "", "", ""
-    for key, hist in rows.items():
-        key = str(key)
-        if not key.startswith(prefix):
-            continue
-        head, sep, tail = key[len(prefix):].partition(":")
-        if not sep or not head.isdigit() or tail != want:
-            continue
-        items = [x for x in (hist or [])
-                 if isinstance(x, dict) and str(x.get("id") or "")]
-        if not items:
-            continue
-        last = items[-1]
-        at = str(last.get("at") or "")
-        epoch = int(head)
-        if epoch > best_epoch or (epoch == best_epoch and at > best_at):
-            best_epoch, best_at = epoch, at
-            best_id = str(last.get("id") or "")
-            best_model = str(last.get("model") or "")
-            best_key = key
+    best = _legacy_session_candidate(rows, prefix, want)
+    if best is None:
+        return
+    _best_epoch, _best_at, best_id, best_model, best_key = best
     if best_id and best_key != session[1]:
         try:
             store.record(topic, session[1], best_id, best_model,
@@ -2227,14 +2260,8 @@ def _set_handoff(ctx: QuadContext, u: QuadUnit, status: str, **fields) -> QuadUn
     return out
 
 
-def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
-                     cwd: Path, model: str, task: dict | None,
-                     toolsets: str | None, budget):
+def _handoff_precheck(ctx: QuadContext, u: QuadUnit, store, session):
     from agent_stack import limits as LIMITS
-    from agent_stack.agents import handoff as HF
-
-    store = _session_store(ctx)
-    session = _session_key(ctx, u, role, str((task or {}).get("id") or ""))
     old_sid = store.get(*session)
     count = _handoff_count(store, *session)
     cap = max(0, int(LIMITS.get("flow.max_handoffs", 3) or 0))
@@ -2248,8 +2275,89 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
         raise QuadInfra("交接账本已完成但会话槽未更新，拒绝重复开工")
     recover = (journal.get("old_sid") == old_sid
                and status in {"claimed", "summarizing", "saved"})
-    node = _node_dir(ctx, u.unit_id)
-    base = node / "handoffs"
+    return old_sid, journal, status, recover
+
+
+def _handoff_summarize(ctx: QuadContext, u: QuadUnit, *, role: str,
+                       old_sid: str, task_id: str, seq: int, base: Path,
+                       spec: dict, cwd: Path, budget, store, session,
+                       model: str, toolsets: str | None, sandbox: bool):
+    from agent_stack.agents import handoff as HF
+    _set_handoff(ctx, u, "summarizing", old_sid=old_sid, seq=seq,
+                 task_id=task_id, epoch=u.epoch)
+
+    def _resume(sid: str, summary_prompt: str, timeout: int):
+        _ensure_running(ctx, u)
+        baseline = _usage_baseline(ctx, u, sid)
+        reservation = _reserve_call(
+            ctx, ctx.store.load(ctx.root_id), "handoff-summary")
+        result = None
+        started = time.monotonic()
+        try:
+            result = ctx.session(
+                role, summary_prompt, cwd, timeout=min(int(timeout), ctx.session_timeout_s),
+                session=session, store=store, sandbox=sandbox,
+                fresh=False, toolsets=toolsets, model=model)
+        finally:
+            if result is not None:
+                _record_session_usage(ctx, u, sid, result, baseline,
+                                      reservation=reservation)
+            else:
+                _settle_reservation(
+                    ctx, u, reservation,
+                    active_s=time.monotonic() - started)
+        rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
+        if rc != 0:
+            return None
+        return str(result[1]) if isinstance(result, tuple) else str(getattr(result, "out", "") or "")
+
+    class _SummaryLLM:
+        def complete_json(self, summary_prompt: str, **kw):
+            _ensure_running(ctx, u)
+            reservation = _reserve_call(
+                ctx, ctx.store.load(ctx.root_id), "handoff-summary")
+            started = time.monotonic()
+            meter: dict = {}
+            result = None
+            try:
+                with _metered() as meter:
+                    result = ctx.llm(summary_prompt, **kw)
+                return result
+            finally:
+                _settle_reservation(
+                    ctx, u, reservation,
+                    active_s=time.monotonic() - started,
+                    meter=meter, result=result)
+
+    constraints = [f"只能改：{', '.join(spec.get('write_set') or []) or '（未指定）'}",
+                   _context_text(u)]
+    human = _human_text(ctx, "execute")
+    if human:
+        constraints.append("人工指令：" + human)
+    log = lambda message: ctx.store.append_event(
+        u.unit_id, {"event": "unit.handoff.note", "note": str(message)[:240]})
+    pkg = HF.summarize(
+        role=role, task_id=task_id, topic=ctx.topic, workstream=u.unit_id,
+        session_id=old_sid, goal=str(spec.get("goal") or u.goal),
+        constraints=constraints, write_set=list(spec.get("write_set") or []),
+        verify_results={}, verify_commands=list(spec.get("verify_commands") or []),
+        cwd=cwd, seq=seq, reason="context", tokens_used=budget.input_tokens,
+        window=budget.window, llm=_SummaryLLM(), resume=_resume, log=log)
+    HF.save(pkg, base=base)
+    _set_handoff(ctx, u, "saved", old_sid=old_sid, seq=seq,
+                 task_id=task_id, epoch=u.epoch)
+    return pkg
+
+
+def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
+                     cwd: Path, model: str, task: dict | None,
+                     toolsets: str | None, budget):
+    from agent_stack.agents import handoff as HF
+
+    store = _session_store(ctx)
+    session = _session_key(ctx, u, role, str((task or {}).get("id") or ""))
+    old_sid, journal, status, recover = _handoff_precheck(ctx, u, store, session)
+    base = _node_dir(ctx, u.unit_id) / "handoffs"
     if recover:
         seq = int(journal.get("seq") or 0)
         task_id = str(journal.get("task_id") or "")
@@ -2261,70 +2369,11 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
     pkg = HF.load(task_id, seq, base=base) if status == "saved" or recover else None
     sandbox = _sandbox_requested(role)
     if pkg is None:
-        _set_handoff(ctx, u, "summarizing", old_sid=old_sid, seq=seq,
-                     task_id=task_id, epoch=u.epoch)
-        spec = task or {}
-
-        def _resume(sid: str, summary_prompt: str, timeout: int):
-            _ensure_running(ctx, u)
-            baseline = _usage_baseline(ctx, u, sid)
-            reservation = _reserve_call(
-                ctx, ctx.store.load(ctx.root_id), "handoff-summary")
-            result = None
-            started = time.monotonic()
-            try:
-                result = ctx.session(
-                    role, summary_prompt, cwd, timeout=min(int(timeout), ctx.session_timeout_s),
-                    session=session, store=store, sandbox=sandbox,
-                    fresh=False, toolsets=toolsets, model=model)
-            finally:
-                if result is not None:
-                    _record_session_usage(ctx, u, sid, result, baseline,
-                                          reservation=reservation)
-                else:
-                    _settle_reservation(
-                        ctx, u, reservation,
-                        active_s=time.monotonic() - started)
-            rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
-            if rc != 0:
-                return None
-            return str(result[1]) if isinstance(result, tuple) else str(getattr(result, "out", "") or "")
-
-        class _SummaryLLM:
-            def complete_json(self, summary_prompt: str, **kw):
-                _ensure_running(ctx, u)
-                reservation = _reserve_call(
-                    ctx, ctx.store.load(ctx.root_id), "handoff-summary")
-                started = time.monotonic()
-                meter: dict = {}
-                result = None
-                try:
-                    with _metered() as meter:
-                        result = ctx.llm(summary_prompt, **kw)
-                    return result
-                finally:
-                    _settle_reservation(
-                        ctx, u, reservation,
-                        active_s=time.monotonic() - started,
-                        meter=meter, result=result)
-
-        constraints = [f"只能改：{', '.join(spec.get('write_set') or []) or '（未指定）'}",
-                       _context_text(u)]
-        human = _human_text(ctx, "execute")
-        if human:
-            constraints.append("人工指令：" + human)
-        log = lambda message: ctx.store.append_event(
-            u.unit_id, {"event": "unit.handoff.note", "note": str(message)[:240]})
-        pkg = HF.summarize(
-            role=role, task_id=task_id, topic=ctx.topic, workstream=u.unit_id,
-            session_id=old_sid, goal=str(spec.get("goal") or u.goal),
-            constraints=constraints, write_set=list(spec.get("write_set") or []),
-            verify_results={}, verify_commands=list(spec.get("verify_commands") or []),
-            cwd=cwd, seq=seq, reason="context", tokens_used=budget.input_tokens,
-            window=budget.window, llm=_SummaryLLM(), resume=_resume, log=log)
-        HF.save(pkg, base=base)
-        _set_handoff(ctx, u, "saved", old_sid=old_sid, seq=seq,
-                     task_id=task_id, epoch=u.epoch)
+        pkg = _handoff_summarize(
+            ctx, u, role=role, old_sid=old_sid, task_id=task_id, seq=seq,
+            base=base, spec=task or {}, cwd=cwd, budget=budget,
+            store=store, session=session, model=model, toolsets=toolsets,
+            sandbox=sandbox)
     _ensure_running(ctx, u)
     _set_handoff(ctx, u, "rotating", old_sid=old_sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
@@ -2631,6 +2680,28 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     return out, str(getattr(result, "model", "") or "")
 
 
+def _rollback_shared_verify(ctx: QuadContext, u: QuadUnit, task: dict,
+                            wt: Path, base_ref: str) -> list[str]:
+    from agent_stack.flow import workspace as WS
+    # 共享回退路径没有隔离分支可丢弃：验红改动必须回滚，不能先提交
+    # 进共享主线再等返工，兄弟 task 会依赖已知坏代码。
+    # changed_files 统一走 workspace 的 porcelain 解析（含重命名两端与
+    # 含空格路径），不能手切 line[3:]，否则漏回滚或传错路径变成静默脏树。
+    try:
+        changed = WS.changed_files(wt)
+    except Exception as exc:  # noqa: BLE001（读不出工作区状态不能放行脏改动）
+        raise QuadInfra(f"{task['id']} 验收失败后无法读取工作区状态：{exc}")
+    ok_reset, why = WS.restore_paths(
+        wt, list(task.get("write_set") or []) + changed, base_ref)
+    if not ok_reset:
+        raise QuadInfra(
+            f"{task['id']} 验收失败后项目工作区无法安全复位：{why[:160]}")
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.task.shared_verify_rolled_back",
+        "task_id": task["id"], "changed": changed[:12]})
+    return changed
+
+
 def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                      base_ref: str, feedback_root: Path, wt: Path,
                      verify_timeout_s: int = 120, *, isolated: bool = False,
@@ -2698,22 +2769,7 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                 "branch": branch, "worktree_path": str(wt)})
 
     if not isolated and not ok and task.get("verify_commands"):
-        # 共享回退路径没有隔离分支可丢弃：验红改动必须回滚，不能先提交
-        # 进共享主线再等返工，兄弟 task 会依赖已知坏代码。
-        # changed_files 统一走 workspace 的 porcelain 解析（含重命名两端与
-        # 含空格路径），不能手切 line[3:]，否则漏回滚或传错路径变成静默脏树。
-        try:
-            changed = WS.changed_files(wt)
-        except Exception as exc:  # noqa: BLE001（读不出工作区状态不能放行脏改动）
-            raise QuadInfra(f"{task['id']} 验收失败后无法读取工作区状态：{exc}")
-        ok_reset, why = WS.restore_paths(
-            wt, list(task.get("write_set") or []) + changed, base_ref)
-        if not ok_reset:
-            raise QuadInfra(
-                f"{task['id']} 验收失败后项目工作区无法安全复位：{why[:160]}")
-        ctx.store.append_event(u.unit_id, {
-            "event": "unit.task.shared_verify_rolled_back",
-            "task_id": task["id"], "changed": changed[:12]})
+        changed = _rollback_shared_verify(ctx, u, task, wt, base_ref)
         return _attach({"task_id": task["id"], "cwd": str(wt), "base_ref": base_ref,
                 "output": out, "model": model, "verify_ok": False,
                 "verify": verify, "committed": False, "isolated": False,
@@ -3336,6 +3392,12 @@ def _finish_verified_phase(ctx: QuadContext, u: QuadUnit, node: Path,
     ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": u.phase})
     return FlowAction.ADVANCE.value, f"{label} 通过，进入汇总"
 
+def _direct_phase(u: QuadUnit, role: str, tier: dict) -> bool:
+    return (str(u.execution_mode or "standard") == "direct"
+            and role == "executor"
+            and tier["policy"].get("skip_model_review") is not False)
+
+
 def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     plan = _read_json(node / "phase1_plan.json", {})
@@ -3405,9 +3467,7 @@ def _explore_or_execute(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         ctx, u, node, wt, tasks, selected, stage_rows, runs, producer_models)
     if not selected:
         return _phase_no_tasks(ctx, u, label)
-    direct = (str(u.execution_mode or "standard") == "direct"
-              and role == "executor"
-              and tier["policy"].get("skip_model_review") is not False)
+    direct = _direct_phase(u, role, tier)
     if direct:
         return _finish_direct_phase(ctx, u, node, role, stage_rows, runs, tasks)
     return _finish_verified_phase(

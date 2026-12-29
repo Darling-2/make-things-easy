@@ -288,6 +288,86 @@ def _evaluate_pending(state: dict, rows: list[dict],
             "baseline": baseline, "changes": entry["changes"]}
 
 
+def _delegation_block_reason(diff: float, z: float, cost_ratio,
+                            solo: dict, split: dict) -> str | None:
+    """信号不足/不显著/成本过高时返回不调原因；否则 None（允许调整）。"""
+    if abs(diff) < _SIGNAL:
+        return (f"拆分/solo 成功率差 {diff:+.2f} 小于信号阈 "
+                f"{_SIGNAL}，不调")
+    if z < _MIN_Z:
+        return (f"成功率差 {diff:+.2f} 但 z={z:.2f} 不显著"
+                f"（样本 solo n={solo['n']} split n={split['n']}），不调")
+    if diff > 0 and cost_ratio and cost_ratio > _MAX_COST_RATIO:
+        return (f"拆分成功率更高（{diff:+.2f}）但每成功 token 成本"
+                f" {cost_ratio:.1f} 倍于 solo，贵出来的成功不降门槛")
+    return None
+
+
+def _delegation_adjust(values: dict, solo: dict, split: dict,
+                       min_n: int) -> tuple[dict, list[str]]:
+    """拆分形状成功率/成本信号裁决；原地更新 values。
+
+    返回 ``(changes, reasons)``；样本不足、信号弱、不显著或成本过高时
+    只给原因不调整。
+    """
+    changes: dict[str, dict] = {}
+    reasons: list[str] = []
+    if solo["n"] < min_n or split["n"] < min_n:
+        reasons.append(
+            f"样本不足（solo n={solo['n']}，split n={split['n']}，"
+            f"门槛各 {min_n}），不调")
+        return changes, reasons
+    diff = split["success_rate"] - solo["success_rate"]
+    z = _two_proportion_z(split["success"], split["n"],
+                          solo["success"], solo["n"])
+    cost_ratio = None
+    if solo["tokens_per_success"] and split["tokens_per_success"]:
+        cost_ratio = (split["tokens_per_success"]
+                      / solo["tokens_per_success"])
+    blocked = _delegation_block_reason(
+        diff, z, cost_ratio, solo, split)
+    if blocked is not None:
+        reasons.append(blocked)
+    else:
+        direction = -1 if diff > 0 else 1  # 拆分更好→降门槛
+        for key in ("delegation_net_threshold", "fanout_min_slices"):
+            new = _clamp(key, values[key] + direction * STEP[key])
+            if new != values[key]:
+                changes[key] = {"from": values[key], "to": new}
+                values[key] = new
+        reasons.append(
+            f"拆分成功率 {split['success_rate']:.2f}(n={split['n']}) "
+            f"vs solo {solo['success_rate']:.2f}(n={solo['n']})，"
+            f"差 {diff:+.2f} z={z:.2f}"
+            + (f" 成本比 {cost_ratio:.1f}" if cost_ratio else "")
+            + f" → 委派门槛{'降' if diff > 0 else '升'}")
+    return changes, reasons
+
+
+def _rework_adjust(values: dict, overall: dict,
+                   min_n: int) -> tuple[dict, list[str]]:
+    """按整体返工率调调度下游权重；原地更新 values，返回 changes/reasons。"""
+    changes: dict[str, dict] = {}
+    reasons: list[str] = []
+    if overall["n"] < min_n or overall["rework_rate"] is None:
+        return changes, reasons
+    rework_rate = overall["rework_rate"]
+    key = "scheduling_downstream_weight"
+    if rework_rate >= 0.30:
+        new = _clamp(key, values[key] + STEP[key])
+        why = f"返工率 {rework_rate:.2f}≥0.30，先做解锁者"
+    elif rework_rate <= 0.10 and values[key] > DEFAULTS[key]:
+        new = _clamp(key, values[key] - STEP[key])
+        why = f"返工率 {rework_rate:.2f}≤0.10，权重向默认回归"
+    else:
+        new, why = values[key], ""
+    if new != values[key]:
+        changes[key] = {"from": values[key], "to": new}
+        values[key] = new
+        reasons.append(why)
+    return changes, reasons
+
+
 def tune(rows: list[dict], *, path: Path | None = None,
          min_n: int = MIN_N, now: float | None = None) -> dict:
     """按账本证据有界调阈。返回 {changed, values, changes, reason,...}。
@@ -327,60 +407,15 @@ def tune(rows: list[dict], *, path: Path | None = None,
         changes: dict[str, dict] = {}
         reasons: list[str] = []
         solo, split = stats["solo"], stats["split"]
-        if solo["n"] >= min_n and split["n"] >= min_n:
-            diff = split["success_rate"] - solo["success_rate"]
-            z = _two_proportion_z(split["success"], split["n"],
-                                  solo["success"], solo["n"])
-            cost_ratio = None
-            if solo["tokens_per_success"] and split["tokens_per_success"]:
-                cost_ratio = (split["tokens_per_success"]
-                              / solo["tokens_per_success"])
-            if abs(diff) < _SIGNAL:
-                reasons.append(
-                    f"拆分/solo 成功率差 {diff:+.2f} 小于信号阈 "
-                    f"{_SIGNAL}，不调")
-            elif z < _MIN_Z:
-                reasons.append(
-                    f"成功率差 {diff:+.2f} 但 z={z:.2f} 不显著"
-                    f"（样本 solo n={solo['n']} split n={split['n']}），不调")
-            elif diff > 0 and cost_ratio and cost_ratio > _MAX_COST_RATIO:
-                reasons.append(
-                    f"拆分成功率更高（{diff:+.2f}）但每成功 token 成本"
-                    f" {cost_ratio:.1f} 倍于 solo，贵出来的成功不降门槛")
-            else:
-                direction = -1 if diff > 0 else 1  # 拆分更好→降门槛
-                for key in ("delegation_net_threshold", "fanout_min_slices"):
-                    new = _clamp(key, values[key] + direction * STEP[key])
-                    if new != values[key]:
-                        changes[key] = {"from": values[key], "to": new}
-                        values[key] = new
-                reasons.append(
-                    f"拆分成功率 {split['success_rate']:.2f}(n={split['n']}) "
-                    f"vs solo {solo['success_rate']:.2f}(n={solo['n']})，"
-                    f"差 {diff:+.2f} z={z:.2f}"
-                    + (f" 成本比 {cost_ratio:.1f}" if cost_ratio else "")
-                    + f" → 委派门槛{'降' if diff > 0 else '升'}")
-        else:
-            reasons.append(
-                f"样本不足（solo n={solo['n']}，split n={split['n']}，"
-                f"门槛各 {min_n}），不调")
+        del_changes, del_reasons = _delegation_adjust(
+            values, solo, split, min_n)
+        changes.update(del_changes)
+        reasons.extend(del_reasons)
         # 调度权重：返工率信号（全部行）。
         overall = _overall(rows)
-        if overall["n"] >= min_n and overall["rework_rate"] is not None:
-            rework_rate = overall["rework_rate"]
-            key = "scheduling_downstream_weight"
-            if rework_rate >= 0.30:
-                new = _clamp(key, values[key] + STEP[key])
-                why = f"返工率 {rework_rate:.2f}≥0.30，先做解锁者"
-            elif rework_rate <= 0.10 and values[key] > DEFAULTS[key]:
-                new = _clamp(key, values[key] - STEP[key])
-                why = f"返工率 {rework_rate:.2f}≤0.10，权重向默认回归"
-            else:
-                new, why = values[key], ""
-            if new != values[key]:
-                changes[key] = {"from": values[key], "to": new}
-                values[key] = new
-                reasons.append(why)
+        rw_changes, rw_reasons = _rework_adjust(values, overall, min_n)
+        changes.update(rw_changes)
+        reasons.extend(rw_reasons)
         entry = {"kind": "tune", "at": int(now_ts),
                  "fingerprint": fp, "changes": changes,
                  "reason": "；".join(reasons), "stats": stats,
@@ -455,6 +490,67 @@ def _pearson(xs: list[float], ys: list[float]):
     return round(cov / (vx * vy) ** 0.5, 4)
 
 
+def _group_reconciliation_rows(rows: list[dict]) -> dict[str, list[dict]]:
+    """按 shape 归集 record_kind=reconciliation 的对账行。"""
+    groups: dict[str, list[dict]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict) \
+                or row.get("record_kind") != "reconciliation":
+            continue
+        groups.setdefault(str(row.get("shape") or "unknown"),
+                          []).append(row)
+    return groups
+
+
+def _float_field_values(items: list[dict], key: str) -> list[float]:
+    return [float(r[key]) for r in items
+            if isinstance(r.get(key), (int, float))]
+
+
+def _labeled_field_values(items: list[dict], key: str) -> list[tuple]:
+    return [(float(r[key]),
+             1.0 if r.get("outcome") == "completed" else 0.0)
+            for r in items
+            if isinstance(r.get(key), (int, float))]
+
+
+def _reconciliation_rate_values(n: int, ok: int, ratios: list[float],
+                                 known: list[float]):
+    """成功率/平均误差/覆盖率/每成功成本；样本或分母不足记 None（不写 0）。"""
+    success_rate = round(ok / n, 4) if n else None
+    mean_ratio = (round(sum(ratios) / len(ratios), 4)
+                  if ratios else None)
+    coverage = round(len(ratios) / n, 4) if n else None
+    tokens_per_success = (round(sum(known) / ok, 1)
+                          if known and ok else None)
+    return success_rate, mean_ratio, coverage, tokens_per_success
+
+
+def _reconciliation_shape_stats(items: list[dict], min_n: int) -> dict:
+    """单个 shape 的预测误差/相关性/每成功成本；n<min_n 仍只报告。"""
+    n = len(items)
+    ok = sum(1 for r in items if r.get("outcome") == "completed")
+    ratios = _float_field_values(items, "estimate_ratio")
+    scores = _labeled_field_values(items, "predicted_score")
+    nets = _labeled_field_values(items, "predicted_net")
+    actual = [float(r.get("actual_tokens") or 0) for r in items]
+    known = [a for a in actual if a > 0]
+    success_rate, mean_ratio, coverage, tokens_per_success = \
+        _reconciliation_rate_values(n, ok, ratios, known)
+    return {
+        "n": n,
+        "success_rate": success_rate,
+        "mean_estimate_ratio": mean_ratio,
+        "estimate_coverage": coverage,
+        "score_success_corr": _pearson(
+            [x for x, _ in scores], [y for _, y in scores]),
+        "net_success_corr": _pearson(
+            [x for x, _ in nets], [y for _, y in nets]),
+        "tokens_per_success": tokens_per_success,
+        "enough": n >= min_n,
+    }
+
+
 def reconciliation_summary(rows: list[dict], *,
                            min_n: int = MIN_N) -> dict:
     """预测 vs 实际只读汇总（按 shape）；n<min_n 只报告不调权重。
@@ -464,50 +560,19 @@ def reconciliation_summary(rows: list[dict], *,
     本函数永不写状态——调权重须另走 tune 的样本/步长/留痕纪律，
     且对账样本达标前权重保持未校准标注。
     """
-    groups: dict[str, list[dict]] = {}
-    for row in rows or []:
-        if not isinstance(row, dict) \
-                or row.get("record_kind") != "reconciliation":
-            continue
-        groups.setdefault(str(row.get("shape") or "unknown"),
-                          []).append(row)
+    groups = _group_reconciliation_rows(rows)
     out = {}
     for shape, items in sorted(groups.items()):
-        n = len(items)
-        ok = sum(1 for r in items if r.get("outcome") == "completed")
-        ratios = [float(r["estimate_ratio"]) for r in items
-                  if isinstance(r.get("estimate_ratio"), (int, float))]
-        scores = [(float(r["predicted_score"]),
-                   1.0 if r.get("outcome") == "completed" else 0.0)
-                  for r in items
-                  if isinstance(r.get("predicted_score"), (int, float))]
-        nets = [(float(r["predicted_net"]),
-                 1.0 if r.get("outcome") == "completed" else 0.0)
-                for r in items
-                if isinstance(r.get("predicted_net"), (int, float))]
-        actual = [float(r.get("actual_tokens") or 0) for r in items]
-        known = [a for a in actual if a > 0]
-        out[shape] = {
-            "n": n,
-            "success_rate": round(ok / n, 4) if n else None,
-            "mean_estimate_ratio": (round(sum(ratios) / len(ratios), 4)
-                                    if ratios else None),
-            "estimate_coverage": round(len(ratios) / n, 4) if n else None,
-            "score_success_corr": _pearson(
-                [x for x, _ in scores], [y for _, y in scores]),
-            "net_success_corr": _pearson(
-                [x for x, _ in nets], [y for _, y in nets]),
-            "tokens_per_success": (round(sum(known) / ok, 1)
-                                   if known and ok else None),
-            "enough": n >= min_n,
-        }
+        out[shape] = _reconciliation_shape_stats(items, min_n)
     total = sum(v["n"] for v in out.values())
+    enough = any(v["enough"] for v in out.values())
+    note = ("对账样本达标组可走 tune 纪律调权重"
+            if enough
+            else f"对账样本不足（各组需 ≥{min_n}），只报告不调权重")
     return {
         "shapes": out, "total": total, "min_n": min_n,
-        "weights_adjustable": any(v["enough"] for v in out.values()),
-        "note": ("对账样本达标组可走 tune 纪律调权重"
-                 if any(v["enough"] for v in out.values())
-                 else f"对账样本不足（各组需 ≥{min_n}），只报告不调权重"),
+        "weights_adjustable": enough,
+        "note": note,
     }
 
 
@@ -558,6 +623,108 @@ def _bucketize(rows: list[dict], key: str, buckets, min_n: int) -> dict:
     return out
 
 
+def _decomp_success_target(r: dict) -> float:
+    return 1.0 if r.get("outcome") == "completed" else 0.0
+
+
+def _decomp_rework_target(r: dict):
+    return (float(r["rework_rounds"])
+            if isinstance(r.get("rework_rounds"),
+                          (int, float)) else None)
+
+
+def _decomp_correlations(items: list[dict]) -> dict:
+    """各预测字段与成败/返工的 Pearson 相关（样本不足为 None）。"""
+    def corr(key, target):
+        pairs = [(float(r[key]), float(target(r))) for r in items
+                 if isinstance(r.get(key), (int, float))
+                 and target(r) is not None]
+        return _pearson([x for x, _ in pairs], [y for _, y in pairs])
+
+    return {
+        "coverage_success": corr("predicted_evidence_coverage",
+                                 _decomp_success_target),
+        "coverage_rework": corr("predicted_evidence_coverage",
+                                _decomp_rework_target),
+        "score_success": corr("predicted_score", _decomp_success_target),
+        "score_rework": corr("predicted_score", _decomp_rework_target),
+        "net_success": corr("predicted_net", _decomp_success_target),
+        "net_rework": corr("predicted_net", _decomp_rework_target),
+    }
+
+
+def _decomp_signal_weak(diff: float, rework_diff) -> bool:
+    """成功率差与返工差都未达信号阈值。"""
+    return abs(diff) < _SIGNAL and not (
+        rework_diff is not None and abs(rework_diff) >= 0.5)
+
+
+def _decomp_bucket_suggestion(label: str, low: dict, high: dict,
+                             weight_key, half: int,
+                             weights: dict) -> dict | None:
+    """单个高低桶：样本/信号达标则生成建议条目，否则 None。"""
+    if low["n"] < half or high["n"] < half:
+        return None
+    diff = ((high["success_rate"] or 0)
+            - (low["success_rate"] or 0))
+    rework_diff = None
+    if low["mean_rework_rounds"] is not None \
+            and high["mean_rework_rounds"] is not None:
+        rework_diff = round(
+            low["mean_rework_rounds"]
+            - high["mean_rework_rounds"], 4)
+    if _decomp_signal_weak(diff, rework_diff):
+        return None
+    higher_better = diff > 0 or (rework_diff or 0) > 0
+    entry = {
+        "signal": label,
+        "success_diff_high_minus_low": round(diff, 4),
+        "rework_diff_low_minus_high": rework_diff,
+        "n_low": low["n"], "n_high": high["n"],
+        "action": "review_weight",
+        "note": ("高桶显著更好，建议上调该维度权重"
+                 if higher_better
+                 else "高桶反而更差，建议下调/复查该维度口径"),
+    }
+    if weight_key and weight_key in weights:
+        cur = weights[weight_key]
+        step = 0.03 if higher_better else -0.03
+        entry["weight"] = {
+            "key": weight_key, "current": cur,
+            "suggested": round(min(0.25, max(0.0, cur + step)), 4)}
+    return entry
+
+
+def _decomp_weight_suggestions(by_coverage: dict, by_score: dict,
+                               min_n: int) -> list[dict]:
+    """高低桶样本足够且信号达标时生成权重建议（不自动生效）。"""
+    from agent_stack.flow.plan_weights import WEIGHTS
+    half = max(2, min_n // 2)
+    suggestions: list[dict] = []
+    for label, buckets, weight_key, bucket_defs in (
+            ("evidence_coverage", by_coverage, "evidence_coverage",
+             _COVERAGE_BUCKETS),
+            ("plan_score", by_score, None, _SCORE_BUCKETS)):
+        names = [b[0] for b in bucket_defs]
+        low, high = buckets[names[0]], buckets[names[-1]]
+        entry = _decomp_bucket_suggestion(
+            label, low, high, weight_key, half, WEIGHTS)
+        if entry is not None:
+            suggestions.append(entry)
+    return suggestions
+
+
+def _decomp_review_note(total: int, suggestions: list[dict],
+                        min_n: int) -> str:
+    if suggestions:
+        return ("样本达标：建议已生成（不自动改权重，落建议账本"
+                "等人工/校准环确认）")
+    if total < min_n:
+        return (f"样本不足或信号不足（total={total}，门槛 {min_n}），"
+                "只报告不调权重")
+    return "样本达标但高低桶信号不足，不建议调权重"
+
+
 def decomposition_review(rows: list[dict], *,
                          min_n: int = MIN_N) -> dict:
     """每次拆分的事后分：预测分桶 vs 实际，只读不调权重。
@@ -573,66 +740,11 @@ def decomposition_review(rows: list[dict], *,
     by_score = _bucketize(
         items, "predicted_score", _SCORE_BUCKETS, min_n)
     by_net = _bucketize(items, "predicted_net", _NET_BUCKETS, min_n)
-
-    def corr(key, target):
-        pairs = [(float(r[key]), float(target(r))) for r in items
-                 if isinstance(r.get(key), (int, float))
-                 and target(r) is not None]
-        return _pearson([x for x, _ in pairs], [y for _, y in pairs])
-
-    success = lambda r: 1.0 if r.get("outcome") == "completed" else 0.0
-    rework = lambda r: (float(r["rework_rounds"])
-                        if isinstance(r.get("rework_rounds"),
-                                      (int, float)) else None)
-    correlations = {
-        "coverage_success": corr("predicted_evidence_coverage", success),
-        "coverage_rework": corr("predicted_evidence_coverage", rework),
-        "score_success": corr("predicted_score", success),
-        "score_rework": corr("predicted_score", rework),
-        "net_success": corr("predicted_net", success),
-        "net_rework": corr("predicted_net", rework),
-    }
-    suggestions = []
+    correlations = _decomp_correlations(items)
+    suggestions: list[dict] = []
     if total >= min_n:
-        from agent_stack.flow.plan_weights import WEIGHTS
-        half = max(2, min_n // 2)
-        for label, buckets, weight_key in (
-                ("evidence_coverage", by_coverage, "evidence_coverage"),
-                ("plan_score", by_score, None)):
-            names = [b[0] for b in (_COVERAGE_BUCKETS
-                                    if label == "evidence_coverage"
-                                    else _SCORE_BUCKETS)]
-            low, high = buckets[names[0]], buckets[names[-1]]
-            if low["n"] < half or high["n"] < half:
-                continue
-            diff = ((high["success_rate"] or 0)
-                    - (low["success_rate"] or 0))
-            rework_diff = None
-            if low["mean_rework_rounds"] is not None \
-                    and high["mean_rework_rounds"] is not None:
-                rework_diff = round(
-                    low["mean_rework_rounds"]
-                    - high["mean_rework_rounds"], 4)
-            if abs(diff) < _SIGNAL and not (
-                    rework_diff is not None and abs(rework_diff) >= 0.5):
-                continue
-            entry = {
-                "signal": label,
-                "success_diff_high_minus_low": round(diff, 4),
-                "rework_diff_low_minus_high": rework_diff,
-                "n_low": low["n"], "n_high": high["n"],
-                "action": "review_weight",
-                "note": ("高桶显著更好，建议上调该维度权重"
-                         if diff > 0 or (rework_diff or 0) > 0
-                         else "高桶反而更差，建议下调/复查该维度口径"),
-            }
-            if weight_key and weight_key in WEIGHTS:
-                cur = WEIGHTS[weight_key]
-                step = 0.03 if diff > 0 or (rework_diff or 0) > 0 else -0.03
-                entry["weight"] = {
-                    "key": weight_key, "current": cur,
-                    "suggested": round(min(0.25, max(0.0, cur + step)), 4)}
-            suggestions.append(entry)
+        suggestions = _decomp_weight_suggestions(
+            by_coverage, by_score, min_n)
     return {
         "total": total, "min_n": min_n,
         "by_evidence_coverage": by_coverage,
@@ -641,11 +753,7 @@ def decomposition_review(rows: list[dict], *,
         "correlations": correlations,
         "suggestions": suggestions,
         "weights_adjustable": total >= min_n,
-        "note": ("样本达标：建议已生成（不自动改权重，落建议账本"
-                 "等人工/校准环确认）" if suggestions else
-                 f"样本不足或信号不足（total={total}，门槛 {min_n}），"
-                 "只报告不调权重" if total < min_n else
-                 "样本达标但高低桶信号不足，不建议调权重"),
+        "note": _decomp_review_note(total, suggestions, min_n),
     }
 
 

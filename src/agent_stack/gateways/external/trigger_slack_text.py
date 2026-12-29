@@ -38,73 +38,117 @@ def _slack_text_obj(obj: object, where: str) -> str:
     return obj["text"]
 
 
-def _slack_inline_text(elements: object, where: str) -> str:
-    """rich_text 内联元素列拼一行文本。
+def _slack_inline_shape(el: object, at: str) -> dict:
+    """内联元素必须是带非空 type 的对象；形状不对明确抛错。"""
+    if not isinstance(el, dict) \
+            or not isinstance(el.get("type"), str) \
+            or not el["type"]:
+        raise TriggerError(f"Slack blocks {at} 不是带 type 的对象")
+    return el
+
+
+def _slack_inline_text_value(el: dict, at: str) -> str:
+    if not isinstance(el.get("text"), str):
+        raise TriggerError(f"Slack blocks {at} text 不是字符串")
+    return el["text"]
+
+
+def _slack_inline_link(el: dict, at: str) -> str:
+    url = el.get("url")
+    label = el.get("text")
+    if not isinstance(url, str) or not url \
+            or (label is not None
+                and not isinstance(label, str)):
+        raise TriggerError(f"Slack blocks {at} link 缺 url 字符串")
+    return f"{label} ({url})" \
+        if label and label != url else url
+
+
+_SLACK_MENTION_KEYS = {"user": "user_id", "channel": "channel_id",
+                       "usergroup": "usergroup_id"}
+
+
+def _slack_inline_mention(el: dict, at: str) -> str:
+    kind = el["type"]
+    key = _SLACK_MENTION_KEYS[kind]
+    ident = el.get(key)
+    if not isinstance(ident, str) or not ident:
+        raise TriggerError(f"Slack blocks {at} {kind} 缺 {key}")
+    return {"user": f"<@{ident}>",
+            "channel": f"<#{ident}>",
+            "usergroup": f"<!subteam^{ident}>"}[kind]
+
+
+def _slack_inline_emoji(el: dict, at: str) -> str:
+    name = el.get("name")
+    if not isinstance(name, str) or not name:
+        raise TriggerError(f"Slack blocks {at} emoji 缺 name")
+    return f":{name}:"
+
+
+def _slack_inline_broadcast(el: dict, at: str) -> str:
+    rng = el.get("range")
+    if rng not in ("here", "channel", "everyone"):
+        raise TriggerError(
+            f"Slack blocks {at} broadcast range 不在词表")
+    return f"@{rng}"
+
+
+def _slack_inline_date(el: dict, at: str) -> str:
+    fallback = el.get("fallback")
+    stamp = el.get("timestamp")
+    if isinstance(fallback, str) and fallback:
+        return fallback
+    if isinstance(stamp, (int, float)) \
+            and not isinstance(stamp, bool):
+        return str(int(stamp))
+    raise TriggerError(
+        f"Slack blocks {at} date 缺 fallback/timestamp")
+
+
+def _slack_inline_color(el: dict, at: str) -> str:
+    # 颜色不承载任务文本，校验形状后不拼进正文。
+    if not isinstance(el.get("value"), str):
+        raise TriggerError(f"Slack blocks {at} color 缺 value")
+    return ""
+
+
+_SLACK_INLINE_RENDERERS = {
+    "text": _slack_inline_text_value,
+    "link": _slack_inline_link,
+    "user": _slack_inline_mention,
+    "channel": _slack_inline_mention,
+    "usergroup": _slack_inline_mention,
+    "emoji": _slack_inline_emoji,
+    "broadcast": _slack_inline_broadcast,
+    "date": _slack_inline_date,
+    "color": _slack_inline_color,
+}
+
+
+def _slack_inline_part(el: object, at: str) -> str:
+    """单个内联元素渲染成文本；color 等无文本类型与未知类型返回空串。
 
     已知类型字段类型不对抛 TriggerError；未知类型跳过不编造
     （Slack 新增内联类型向前兼容，跳过不等于伪造其内容）。
     提及类元素还原成 mrkdwn 形状（<@U…> 等），与 text 字段
     同口径，后续剥 @机器人 前缀逻辑不用分叉。
     """
+    el = _slack_inline_shape(el, at)
+    renderer = _SLACK_INLINE_RENDERERS.get(el["type"])
+    if renderer is None:
+        # 未知内联类型：跳过，不编造其文本。
+        return ""
+    return renderer(el, at)
+
+
+def _slack_inline_text(elements: object, where: str) -> str:
+    """rich_text 内联元素列拼一行文本。"""
     if not isinstance(elements, list):
         raise TriggerError(f"Slack blocks {where} elements 不是列表")
     parts: list[str] = []
     for i, el in enumerate(elements):
-        at = f"{where}[{i}]"
-        if not isinstance(el, dict) \
-                or not isinstance(el.get("type"), str) \
-                or not el["type"]:
-            raise TriggerError(f"Slack blocks {at} 不是带 type 的对象")
-        kind = el["type"]
-        if kind == "text":
-            if not isinstance(el.get("text"), str):
-                raise TriggerError(f"Slack blocks {at} text 不是字符串")
-            parts.append(el["text"])
-        elif kind == "link":
-            url = el.get("url")
-            label = el.get("text")
-            if not isinstance(url, str) or not url \
-                    or (label is not None
-                        and not isinstance(label, str)):
-                raise TriggerError(f"Slack blocks {at} link 缺 url 字符串")
-            parts.append(f"{label} ({url})"
-                         if label and label != url else url)
-        elif kind in ("user", "channel", "usergroup"):
-            key = {"user": "user_id", "channel": "channel_id",
-                   "usergroup": "usergroup_id"}[kind]
-            ident = el.get(key)
-            if not isinstance(ident, str) or not ident:
-                raise TriggerError(f"Slack blocks {at} {kind} 缺 {key}")
-            parts.append({"user": f"<@{ident}>",
-                          "channel": f"<#{ident}>",
-                          "usergroup": f"<!subteam^{ident}>"}[kind])
-        elif kind == "emoji":
-            name = el.get("name")
-            if not isinstance(name, str) or not name:
-                raise TriggerError(f"Slack blocks {at} emoji 缺 name")
-            parts.append(f":{name}:")
-        elif kind == "broadcast":
-            rng = el.get("range")
-            if rng not in ("here", "channel", "everyone"):
-                raise TriggerError(
-                    f"Slack blocks {at} broadcast range 不在词表")
-            parts.append(f"@{rng}")
-        elif kind == "date":
-            fallback = el.get("fallback")
-            stamp = el.get("timestamp")
-            if isinstance(fallback, str) and fallback:
-                parts.append(fallback)
-            elif isinstance(stamp, (int, float)) \
-                    and not isinstance(stamp, bool):
-                parts.append(str(int(stamp)))
-            else:
-                raise TriggerError(
-                    f"Slack blocks {at} date 缺 fallback/timestamp")
-        elif kind == "color":
-            if not isinstance(el.get("value"), str):
-                raise TriggerError(f"Slack blocks {at} color 缺 value")
-            # 颜色不承载任务文本，校验形状后不拼进正文。
-        # 未知内联类型：跳过，不编造其文本。
+        parts.append(_slack_inline_part(el, f"{where}[{i}]"))
     return "".join(parts)
 
 
@@ -150,6 +194,86 @@ def _slack_rich_text_lines(block: dict, where: str) -> list[str]:
     return lines
 
 
+def _slack_section_lines(block: dict, where: str) -> list[str]:
+    text_obj, fields = block.get("text"), block.get("fields")
+    if text_obj is None and fields is None:
+        raise TriggerError(
+            f"Slack {where} section 缺 text/fields")
+    lines: list[str] = []
+    if text_obj is not None:
+        lines.append(_slack_text_obj(text_obj, f"{where}.text"))
+    if fields is not None:
+        if not isinstance(fields, list):
+            raise TriggerError(
+                f"Slack {where} section fields 不是列表")
+        lines.extend(_slack_text_obj(f, f"{where}.fields[{j}]")
+                     for j, f in enumerate(fields))
+    return lines
+
+
+def _slack_header_lines(block: dict, where: str) -> list[str]:
+    return [_slack_text_obj(block.get("text"), f"{where}.text")]
+
+
+def _slack_context_lines(block: dict, where: str) -> list[str]:
+    elements = block.get("elements")
+    if not isinstance(elements, list):
+        raise TriggerError(
+            f"Slack {where} context 缺 elements 列表")
+    parts = []
+    for j, el in enumerate(elements):
+        at = f"{where}.elements[{j}]"
+        if not isinstance(el, dict) \
+                or not isinstance(el.get("type"), str):
+            raise TriggerError(f"Slack {at} 不是带 type 的对象")
+        if el["type"] in ("mrkdwn", "plain_text"):
+            parts.append(_slack_text_obj(el, at))
+        elif el["type"] == "image":
+            alt = el.get("alt_text")
+            if alt is not None and not isinstance(alt, str):
+                raise TriggerError(f"Slack {at} alt_text 不是字符串")
+            if alt:
+                parts.append(alt)
+        # 未知 context 元素跳过不编造。
+    if parts:
+        return [" ".join(parts)]
+    return []
+
+
+def _slack_image_lines(block: dict, where: str) -> list[str]:
+    title, alt = block.get("title"), block.get("alt_text")
+    lines: list[str] = []
+    if title is not None:
+        lines.append(_slack_text_obj(title, f"{where}.title"))
+    if alt is not None:
+        if not isinstance(alt, str):
+            raise TriggerError(f"Slack {where} alt_text 不是字符串")
+        if alt:
+            lines.append(alt)
+    return lines
+
+
+_SLACK_BLOCK_HANDLERS = {
+    "rich_text": _slack_rich_text_lines,
+    "section": _slack_section_lines,
+    "header": _slack_header_lines,
+    "context": _slack_context_lines,
+    "image": _slack_image_lines,
+}
+
+
+def _slack_block_lines(block: object, where: str) -> list[str]:
+    if not isinstance(block, dict) \
+            or not isinstance(block.get("type"), str) \
+            or not block["type"]:
+        raise TriggerError(f"Slack {where} 不是带 type 的对象")
+    handler = _SLACK_BLOCK_HANDLERS.get(block["type"])
+    if handler is None:
+        # divider/actions/input 等无任务文本与未知类型：跳过。
+        return []
+    return handler(block, where)
+
+
 def extract_slack_blocks_text(blocks: object) -> str:
     """Slack Block Kit blocks → 纯文本正文（行间 \\n）。
 
@@ -164,61 +288,7 @@ def extract_slack_blocks_text(blocks: object) -> str:
     lines: list[str] = []
     for i, block in enumerate(blocks):
         where = f"blocks[{i}]"
-        if not isinstance(block, dict) \
-                or not isinstance(block.get("type"), str) \
-                or not block["type"]:
-            raise TriggerError(f"Slack {where} 不是带 type 的对象")
-        kind = block["type"]
-        if kind == "rich_text":
-            lines.extend(_slack_rich_text_lines(block, where))
-        elif kind == "section":
-            text_obj, fields = block.get("text"), block.get("fields")
-            if text_obj is None and fields is None:
-                raise TriggerError(
-                    f"Slack {where} section 缺 text/fields")
-            if text_obj is not None:
-                lines.append(_slack_text_obj(text_obj, f"{where}.text"))
-            if fields is not None:
-                if not isinstance(fields, list):
-                    raise TriggerError(
-                        f"Slack {where} section fields 不是列表")
-                lines.extend(_slack_text_obj(f, f"{where}.fields[{j}]")
-                             for j, f in enumerate(fields))
-        elif kind == "header":
-            lines.append(_slack_text_obj(block.get("text"),
-                                         f"{where}.text"))
-        elif kind == "context":
-            elements = block.get("elements")
-            if not isinstance(elements, list):
-                raise TriggerError(
-                    f"Slack {where} context 缺 elements 列表")
-            parts = []
-            for j, el in enumerate(elements):
-                at = f"{where}.elements[{j}]"
-                if not isinstance(el, dict) \
-                        or not isinstance(el.get("type"), str):
-                    raise TriggerError(f"Slack {at} 不是带 type 的对象")
-                if el["type"] in ("mrkdwn", "plain_text"):
-                    parts.append(_slack_text_obj(el, at))
-                elif el["type"] == "image":
-                    alt = el.get("alt_text")
-                    if alt is not None and not isinstance(alt, str):
-                        raise TriggerError(f"Slack {at} alt_text 不是字符串")
-                    if alt:
-                        parts.append(alt)
-                # 未知 context 元素跳过不编造。
-            if parts:
-                lines.append(" ".join(parts))
-        elif kind == "image":
-            title, alt = block.get("title"), block.get("alt_text")
-            if title is not None:
-                lines.append(_slack_text_obj(title, f"{where}.title"))
-            if alt is not None:
-                if not isinstance(alt, str):
-                    raise TriggerError(f"Slack {where} alt_text 不是字符串")
-                if alt:
-                    lines.append(alt)
-        # divider/actions/input 等无任务文本与未知类型：跳过。
+        lines.extend(_slack_block_lines(block, where))
     return "\n".join(lines).strip("\n")
 
 
@@ -233,6 +303,71 @@ def _slack_attachment_str(att: dict, key: str, where: str) -> str:
         raise TriggerError(
             f"Slack {where}.{key} 不是字符串，形状不符")
     return value
+
+
+def _slack_attachment_field_lines(fields: object,
+                                   where: str) -> list[str]:
+    """attachment.fields 逐个校验并格式化成 title：value 行。
+
+    fields 为 None（未声明）返回空表；非列表/字段非对象/
+    title、value 非字符串/short 非布尔/title 与 value 全缺
+    都抛 TriggerError。
+    """
+    if fields is None:
+        return []
+    if not isinstance(fields, list):
+        raise TriggerError(
+            f"Slack {where}.fields 不是列表，形状不符")
+    field_lines: list[str] = []
+    for j, fld in enumerate(fields):
+        at = f"{where}.fields[{j}]"
+        if not isinstance(fld, dict):
+            raise TriggerError(
+                f"Slack {at} 不是对象，形状不符")
+        f_title = _slack_attachment_str(fld, "title", at)
+        f_value = _slack_attachment_str(fld, "value", at)
+        short = fld.get("short")
+        if short is not None and not isinstance(short, bool):
+            raise TriggerError(
+                f"Slack {at}.short 不是布尔，形状不符")
+        if not f_title and not f_value:
+            raise TriggerError(
+                f"Slack {at} 缺 title 与 value，形状不符")
+        field_lines.append(
+            f"{f_title}：{f_value}"
+            if f_title and f_value else f_title or f_value)
+    return field_lines
+
+
+def _slack_attachment_lines(att: dict, where: str) -> list[str]:
+    """单个 attachment 的正文行（blocks 优先，其次结构化字段，
+    fallback 仅在提取不到其它文本时使用）。"""
+    # 先把已知文本字段全部校验一遍：形状坏掉明确拒绝，
+    # 不因内嵌 blocks 优先就静默忽略坏字段。
+    pretext = _slack_attachment_str(att, "pretext", where)
+    title = _slack_attachment_str(att, "title", where)
+    title_link = _slack_attachment_str(att, "title_link", where)
+    text = _slack_attachment_str(att, "text", where)
+    fallback = _slack_attachment_str(att, "fallback", where)
+    field_lines = _slack_attachment_field_lines(att.get("fields"), where)
+    att_lines: list[str] = []
+    if att.get("blocks") is not None:
+        blocks_text = extract_slack_blocks_text(att["blocks"])
+        if blocks_text.strip():
+            att_lines.extend(blocks_text.splitlines())
+    if not att_lines:
+        if pretext.strip():
+            att_lines.append(pretext)
+        if title.strip():
+            att_lines.append(
+                f"{title} ({title_link})"
+                if title_link and title_link != title else title)
+        if text.strip():
+            att_lines.append(text)
+        att_lines.extend(field_lines)
+    if not att_lines and fallback.strip():
+        att_lines.append(fallback)
+    return att_lines
 
 
 def extract_slack_attachments_text(attachments: object) -> str:
@@ -256,53 +391,6 @@ def extract_slack_attachments_text(attachments: object) -> str:
         where = f"attachments[{i}]"
         if not isinstance(att, dict):
             raise TriggerError(f"Slack {where} 不是对象，形状不符")
-        # 先把已知文本字段全部校验一遍：形状坏掉明确拒绝，
-        # 不因内嵌 blocks 优先就静默忽略坏字段。
-        pretext = _slack_attachment_str(att, "pretext", where)
-        title = _slack_attachment_str(att, "title", where)
-        title_link = _slack_attachment_str(att, "title_link", where)
-        text = _slack_attachment_str(att, "text", where)
-        fallback = _slack_attachment_str(att, "fallback", where)
-        fields = att.get("fields")
-        field_lines: list[str] = []
-        if fields is not None:
-            if not isinstance(fields, list):
-                raise TriggerError(
-                    f"Slack {where}.fields 不是列表，形状不符")
-            for j, fld in enumerate(fields):
-                at = f"{where}.fields[{j}]"
-                if not isinstance(fld, dict):
-                    raise TriggerError(
-                        f"Slack {at} 不是对象，形状不符")
-                f_title = _slack_attachment_str(fld, "title", at)
-                f_value = _slack_attachment_str(fld, "value", at)
-                short = fld.get("short")
-                if short is not None and not isinstance(short, bool):
-                    raise TriggerError(
-                        f"Slack {at}.short 不是布尔，形状不符")
-                if not f_title and not f_value:
-                    raise TriggerError(
-                        f"Slack {at} 缺 title 与 value，形状不符")
-                field_lines.append(
-                    f"{f_title}：{f_value}"
-                    if f_title and f_value else f_title or f_value)
-        att_lines: list[str] = []
-        if att.get("blocks") is not None:
-            blocks_text = extract_slack_blocks_text(att["blocks"])
-            if blocks_text.strip():
-                att_lines.extend(blocks_text.splitlines())
-        if not att_lines:
-            if pretext.strip():
-                att_lines.append(pretext)
-            if title.strip():
-                att_lines.append(
-                    f"{title} ({title_link})"
-                    if title_link and title_link != title else title)
-            if text.strip():
-                att_lines.append(text)
-            att_lines.extend(field_lines)
-        if not att_lines and fallback.strip():
-            att_lines.append(fallback)
-        lines.extend(att_lines)
+        lines.extend(_slack_attachment_lines(att, where))
     return "\n".join(lines).strip("\n")
 

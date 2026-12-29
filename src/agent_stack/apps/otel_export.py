@@ -96,17 +96,16 @@ def _times(row: dict) -> tuple[int | None, int | None, float | None]:
     return start, end, duration
 
 
-def attempt_to_span(row: dict, *, topic: str = "", index: int = 0) -> dict:
-    """一条 attempt 账 → 一个 gen_ai span。未知/缺失字段不伪造。"""
-    row = row or {}
-    unit = str(row.get("unit_id") or "")
-    parent = str(row.get("parent_id") or "")
-    model = str(row.get("model") or "")
-    gate = str(row.get("gate") or row.get("kind") or row.get("phase") or "")
+def _verdict_flags(row: dict) -> tuple[bool, bool]:
     ok = bool(row.get("verify_ok")) or str(
         row.get("verdict") or "").lower() in {"pass", "accept"}
     failed = str(row.get("verdict") or "").lower() in {
         "fail", "reject", "error"} or row.get("verify_ok") is False
+    return ok, failed
+
+
+def _base_span_attrs(row: dict, topic: str, unit: str, gate: str,
+                     model: str) -> dict:
     attrs: dict = {
         "gen_ai.operation.name": "chat" if model else "invoke_agent",
         "agent_stack.topic": topic,
@@ -118,12 +117,19 @@ def attempt_to_span(row: dict, *, topic: str = "", index: int = 0) -> dict:
         attrs["gen_ai.response.model"] = model
     if row.get("model_family"):
         attrs["gen_ai.provider.name"] = str(row["model_family"])
+    return attrs
+
+
+def _token_attrs(row: dict, attrs: dict) -> None:
     tokens_in, tokens_out = _num(row.get("tokens_in")), _num(
         row.get("tokens_out"))
     if tokens_in is not None:
         attrs["gen_ai.usage.input_tokens"] = int(tokens_in)
     if tokens_out is not None:
         attrs["gen_ai.usage.output_tokens"] = int(tokens_out)
+
+
+def _passthrough_attrs(row: dict, attrs: dict) -> None:
     for src, dst in (("arm", "agent_stack.arm"),
                      ("shape", "agent_stack.shape"),
                      ("execution_mode", "agent_stack.execution_mode"),
@@ -136,15 +142,35 @@ def attempt_to_span(row: dict, *, topic: str = "", index: int = 0) -> dict:
                      ("tool_calls", "gen_ai.tool.call.count")):
         if row.get(src) is not None:
             attrs[dst] = row[src]
-    attempt_id = str(row.get("attempt_id") or "")
+
+
+def _assign_span_id(attrs: dict, *, topic: str, unit: str,
+                   attempt_id: str, row: dict, index: int) -> str:
     if attempt_id:
         # 身份派生：账本增删/重排不漂移，重复导出同 id。
         span_id = _hex(f"attempt|{topic}|{attempt_id}", 16)
         attrs["agent_stack.attempt_id"] = attempt_id
-    else:
-        material = "|".join(str(row.get(k) or "") for k in (
-            "unit_id", "task_id", "gate", "kind", "spec_sha256")) + f"|{index}"
-        span_id = _hex(f"attempt|{topic}|{material}", 16)
+        return span_id
+    material = "|".join(str(row.get(k) or "") for k in (
+        "unit_id", "task_id", "gate", "kind", "spec_sha256")) + f"|{index}"
+    return _hex(f"attempt|{topic}|{material}", 16)
+
+
+def attempt_to_span(row: dict, *, topic: str = "", index: int = 0) -> dict:
+    """一条 attempt 账 → 一个 gen_ai span。未知/缺失字段不伪造。"""
+    row = row or {}
+    unit = str(row.get("unit_id") or "")
+    parent = str(row.get("parent_id") or "")
+    model = str(row.get("model") or "")
+    gate = str(row.get("gate") or row.get("kind") or row.get("phase") or "")
+    ok, failed = _verdict_flags(row)
+    attrs = _base_span_attrs(row, topic, unit, gate, model)
+    _token_attrs(row, attrs)
+    _passthrough_attrs(row, attrs)
+    attempt_id = str(row.get("attempt_id") or "")
+    span_id = _assign_span_id(
+        attrs, topic=topic, unit=unit, attempt_id=attempt_id,
+        row=row, index=index)
     start_ns, end_ns, duration = _times(row)
     return {
         "schema": SCHEMA,

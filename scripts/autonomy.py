@@ -29,6 +29,64 @@ def _log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def _print_evolution(as_json: bool) -> int:
+    from agent_stack.flow import evolution as EV
+    s = EV.summary()
+    if as_json:
+        print(json.dumps(s, ensure_ascii=False, indent=1))
+    else:
+        print(f"进化账本：共 {s['total']} 条提案 {s['counts']}")
+        diag = s.get("diagnostics") or {}
+        for stalled in diag.get("stalled_in_flight") or []:
+            print(f"在飞停滞：{stalled['id']} → {stalled['topic']}"
+                  f" 已 {stalled['days']} 天无结局，需复盘")
+        if diag.get("starvation"):
+            print(f"枯竭自证：{diag['starvation']}"
+                  f"（在飞 {diag.get('in_flight', 0)}，"
+                  f"需人批 {diag.get('needs_human_pending', 0)}）")
+        print("待选（按评分）：")
+        for p in s["pending_top"]:
+            flag = " [需人批]" if p["needs_human"] else ""
+            print(f"  {p['score']:+.2f} [{p['source']}/{p['theme']}"
+                  f"/{p.get('risk_grade', '?')}]"
+                  f" {p['problem']}{flag}")
+            print(f"        {p['why']}")
+        print(f"战绩：{json.dumps(s['track_record'], ensure_ascii=False)}")
+        print("最近结局：")
+        for p in s["recent_outcomes"]:
+            print(f"  {p['state']} {p['topic']} {p['problem']}")
+    return 0
+
+
+def _print_status(st: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(st, ensure_ascii=False, indent=1))
+        return
+    s = st["state"]
+    print(f"自主探索：{'开' if st['enabled'] else '关'}")
+    print(f"  上次：{s.get('last_at') or '（还没跑过）'}"
+          f"  kind={s.get('last_kind') or '-'}"
+          f"  结果={s.get('last_result') or '-'}")
+    print(f"  下一班最早：{st['next_earliest']}")
+    print(f"  今天已跑：{s.get('count_today') or 0}"
+          f"（上限 {st['limits']['max_per_day'] or '不限'}）")
+    pend = st["pending_proposals"]
+    print(f"  待用提议：{len(pend)} 条")
+    for p in pend[:5]:
+        print(f"    · {str(p.get('problem'))[:90]}")
+    evo = st.get("evolution") or {}
+    print(f"  进化账本：{evo.get('counts')}（--evolution 看详情）")
+
+
+def _print_tick_result(out: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+    elif out.get("skipped"):
+        print(f"跳过：{out['skipped']}")
+    else:
+        print(f"完成：{json.dumps(out, ensure_ascii=False)[:400]}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="autonomy")
     ap.add_argument("--once", action="store_true", help="跑一轮")
@@ -52,32 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     from agent_stack.flow import autonomy as A
 
     if args.evolution:
-        from agent_stack.flow import evolution as EV
-        s = EV.summary()
-        if args.json:
-            print(json.dumps(s, ensure_ascii=False, indent=1))
-        else:
-            print(f"进化账本：共 {s['total']} 条提案 {s['counts']}")
-            diag = s.get("diagnostics") or {}
-            for stalled in diag.get("stalled_in_flight") or []:
-                print(f"在飞停滞：{stalled['id']} → {stalled['topic']}"
-                      f" 已 {stalled['days']} 天无结局，需复盘")
-            if diag.get("starvation"):
-                print(f"枯竭自证：{diag['starvation']}"
-                      f"（在飞 {diag.get('in_flight', 0)}，"
-                      f"需人批 {diag.get('needs_human_pending', 0)}）")
-            print("待选（按评分）：")
-            for p in s["pending_top"]:
-                flag = " [需人批]" if p["needs_human"] else ""
-                print(f"  {p['score']:+.2f} [{p['source']}/{p['theme']}"
-                      f"/{p.get('risk_grade', '?')}]"
-                      f" {p['problem']}{flag}")
-                print(f"        {p['why']}")
-            print(f"战绩：{json.dumps(s['track_record'], ensure_ascii=False)}")
-            print("最近结局：")
-            for p in s["recent_outcomes"]:
-                print(f"  {p['state']} {p['topic']} {p['problem']}")
-        return 0
+        return _print_evolution(args.json)
 
     if args.calibration or args.calibration_rollback:
         from agent_stack.flow import calibration as CAL
@@ -93,24 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.status:
-        st = A.status()
-        if args.json:
-            print(json.dumps(st, ensure_ascii=False, indent=1))
-        else:
-            s = st["state"]
-            print(f"自主探索：{'开' if st['enabled'] else '关'}")
-            print(f"  上次：{s.get('last_at') or '（还没跑过）'}"
-                  f"  kind={s.get('last_kind') or '-'}"
-                  f"  结果={s.get('last_result') or '-'}")
-            print(f"  下一班最早：{st['next_earliest']}")
-            print(f"  今天已跑：{s.get('count_today') or 0}"
-                  f"（上限 {st['limits']['max_per_day'] or '不限'}）")
-            pend = st["pending_proposals"]
-            print(f"  待用提议：{len(pend)} 条")
-            for p in pend[:5]:
-                print(f"    · {str(p.get('problem'))[:90]}")
-            evo = st.get("evolution") or {}
-            print(f"  进化账本：{evo.get('counts')}（--evolution 看详情）")
+        _print_status(A.status(), args.json)
         return 0
 
     if args.loop:
@@ -121,12 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     out = A.tick(force=args.force, log=_log)
-    if args.json:
-        print(json.dumps(out, ensure_ascii=False, indent=1))
-    elif out.get("skipped"):
-        print(f"跳过：{out['skipped']}")
-    else:
-        print(f"完成：{json.dumps(out, ensure_ascii=False)[:400]}")
+    _print_tick_result(out, args.json)
     return 0
 
 

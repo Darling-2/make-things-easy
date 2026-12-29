@@ -30,6 +30,7 @@ import ast
 import hashlib
 import json
 import re
+import shutil
 import time
 import urllib.parse
 import urllib.request
@@ -37,8 +38,13 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.contracts import TopicPhase
+from agent_stack.contracts.unit import QuadPhase
 from agent_stack.flow.attempt_ledger import read_attempts, summarize
 from agent_stack.flow.progress_ledger import assess, novelty
+from agent_stack.ports import process as PPROC
+from agent_stack.runtime.paths import home, life_dir, stack_root
+from agent_stack.store.topic import TopicStore, now
 
 # ── 提议结构 ────────────────────────────────────────────────
 REUSE_MODES = ("adopt", "adapt", "reject")
@@ -597,6 +603,59 @@ def _default_model_runner(prompt: str, *, timeout_s: int) -> str:
     return res.out
 
 
+def _model_item_proposal(item: dict, bounded: list[dict], task: dict):
+    """校验单条模型提议：来源编号必须落在实际文档内，reuse_mode 必须合法。
+
+    不可核对来源或没有明确复用判定时返回 None（整条丢弃，不修补）。
+    """
+    idx = item.get("source_indexes") or item.get("sources") or []
+    picked = []
+    for x in idx if isinstance(idx, list) else [idx]:
+        try:
+            n = int(x)
+        except (TypeError, ValueError):  # noqa: swallow（非编号引用不算证据，跳过该引用）
+            continue
+        if 1 <= n <= len(bounded):
+            picked.append(bounded[n - 1])
+    if not picked:
+        return None  # 无可核对来源 = 伪造风险，整条丢弃不修补
+    mode = str(item.get("reuse_mode") or "").strip().lower()
+    if mode not in REUSE_MODES:
+        return None  # 模型没给出明确复用判定，不替它猜
+    return {
+        "problem": str(item.get("problem") or ""),
+        "proposal": str(item.get("proposal") or ""),
+        "evidence": [str(e) for e in (item.get("evidence") or [])][:6]
+                    or [f"{d['kind']} {d['url']}" for d in picked],
+        "sources": picked,
+        "diff_vs_self": str(item.get("diff_vs_self") or ""),
+        "reuse_mode": mode,
+        "expected_benefit": str(item.get("expected_benefit") or ""),
+        "cost": str(item.get("cost") or "medium"),
+        "risks": [str(r) for r in (item.get("risks") or [])][:6],
+        "theme": task["theme"],
+        "analyzer": "model",
+    }
+
+
+def _deterministic_fallback(task: dict, bounded: list[dict], analyze,
+                            mode: str, log, exc=None) -> list[dict]:
+    """模型分析失败/来源全被丢弃时的确定性降级，并把原因标注进提议。"""
+    analyze.fallbacks += 1
+    analyze.mode = mode
+    if exc is None:
+        log("  ! 探索者模型提议全无可核对来源，降级确定性评估")
+    else:
+        log(f"  ! 探索者模型对比降级：{exc}")
+    out = _default_analyzer(task, bounded)
+    for p in out:
+        p["analyzer"] = analyze.mode
+        if exc is not None:
+            p.setdefault("risks", []).append(
+                f"模型深度对比不可用（{exc}），本条为确定性相关性评估")
+    return out
+
+
 def make_model_analyzer(*, runner=None, max_docs: int = 8,
                         max_chars: int = 12000, timeout_s: int = 600,
                         max_proposals: int = 4, log=None):
@@ -624,55 +683,20 @@ def make_model_analyzer(*, runner=None, max_docs: int = 8,
             if raw_items is None:
                 raise RuntimeError("模型输出不是 JSON 数组")
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（降级是设计路径，原因标注进提议不静默）
-            analyze.fallbacks += 1
-            analyze.mode = f"deterministic-fallback:{type(exc).__name__}"
-            log(f"  ! 探索者模型对比降级：{exc}")
-            out = _default_analyzer(task, bounded)
-            for p in out:
-                p["analyzer"] = analyze.mode
-                p.setdefault("risks", []).append(
-                    f"模型深度对比不可用（{exc}），本条为确定性相关性评估")
-            return out
+            return _deterministic_fallback(
+                task, bounded, analyze,
+                f"deterministic-fallback:{type(exc).__name__}", log, exc=exc)
         out = []
         for item in raw_items[:max(1, int(max_proposals))]:
-            idx = item.get("source_indexes") or item.get("sources") or []
-            picked = []
-            for x in idx if isinstance(idx, list) else [idx]:
-                try:
-                    n = int(x)
-                except (TypeError, ValueError):  # noqa: swallow（非编号引用不算证据，跳过该引用）
-                    continue
-                if 1 <= n <= len(bounded):
-                    picked.append(bounded[n - 1])
-            if not picked:
-                continue  # 无可核对来源 = 伪造风险，整条丢弃不修补
-            mode = str(item.get("reuse_mode") or "").strip().lower()
-            if mode not in REUSE_MODES:
-                continue  # 模型没给出明确复用判定，不替它猜
-            out.append({
-                "problem": str(item.get("problem") or ""),
-                "proposal": str(item.get("proposal") or ""),
-                "evidence": [str(e) for e in (item.get("evidence") or [])][:6]
-                            or [f"{d['kind']} {d['url']}" for d in picked],
-                "sources": picked,
-                "diff_vs_self": str(item.get("diff_vs_self") or ""),
-                "reuse_mode": mode,
-                "expected_benefit": str(item.get("expected_benefit") or ""),
-                "cost": str(item.get("cost") or "medium"),
-                "risks": [str(r) for r in (item.get("risks") or [])][:6],
-                "theme": task["theme"],
-                "analyzer": "model",
-            })
+            proposal = _model_item_proposal(item, bounded, task)
+            if proposal is not None:
+                out.append(proposal)
         if not out and raw_items:
             # 模型给了东西但全被防伪造闸丢掉：这是信号不是空结果，
             # 降级产出并标注，不让一轮研究白跑也不放行伪造。
-            analyze.fallbacks += 1
-            analyze.mode = "deterministic-fallback:unverifiable-sources"
-            log("  ! 探索者模型提议全无可核对来源，降级确定性评估")
-            out = _default_analyzer(task, bounded)
-            for p in out:
-                p["analyzer"] = analyze.mode
-            return out
+            return _deterministic_fallback(
+                task, bounded, analyze,
+                "deterministic-fallback:unverifiable-sources", log)
         analyze.mode = "model"
         return out
 
@@ -680,6 +704,57 @@ def make_model_analyzer(*, runner=None, max_docs: int = 8,
     analyze.calls = 0
     analyze.fallbacks = 0
     return analyze
+
+
+def _fetch_task_queries(task: dict, fetcher, budget: int, used: int,
+                        errors: list[str], log) -> tuple[list[dict], int]:
+    """单任务的查询取数；配额用尽/取数异常都记进 errors，不连坐后续任务。"""
+    docs: list[dict] = []
+    for q in task["queries"]:
+        if used >= max(0, int(budget)):
+            errors.append(f"fetch 配额用尽（{budget}），跳过 {q['kind']}")
+            continue
+        used += 1
+        try:
+            docs += fetcher.fetch(q["kind"], q["query"])
+        except FetchError as exc:
+            errors.append(str(exc))
+            log(f"  ! 探索者取数降级：{exc}")
+    return docs, used
+
+
+def _dedup_task_docs(docs: list[dict], seen: set) -> tuple[list[dict], int]:
+    """按 URL 去重；已研究过的来源计入 skipped，新来源登记进 seen。"""
+    fresh = []
+    skipped = 0
+    for d in docs:
+        if str(d.get("url") or "") in seen:
+            skipped += 1
+        else:
+            fresh.append(d)
+            seen.add(str(d.get("url") or ""))
+    return fresh, skipped
+
+
+def _deep_enrich_docs(docs: list[dict], fetcher, deep_budget: int,
+                     deep_used: int, errors: list[str], log
+                     ) -> tuple[list[dict], int]:
+    """对 github/docs 类来源在深挖预算内补正文；失败保留浅摘要。"""
+    fetch_deep = getattr(fetcher, "fetch_deep", None)
+    if not (fetch_deep and deep_budget > 0):
+        return docs, deep_used
+    enriched = []
+    for d in docs:
+        if deep_used < deep_budget and d.get("kind") in (
+                "github", "docs"):
+            deep_used += 1
+            try:
+                d = fetch_deep(d)
+            except FetchError as exc:
+                errors.append(str(exc))
+                log(f"  ! 探索者深挖降级（保留浅摘要）：{exc}")
+        enriched.append(d)
+    return enriched, deep_used
 
 
 def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
@@ -713,41 +788,14 @@ def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
     skipped_seen = 0
     deep_used = 0
     for task in tasks:
-        docs: list[dict] = []
-        for q in task["queries"]:
-            if used >= max(0, int(fetch_budget)):
-                errors.append(f"fetch 配额用尽（{fetch_budget}），跳过 {q['kind']}")
-                continue
-            used += 1
-            try:
-                docs += fetcher.fetch(q["kind"], q["query"])
-            except FetchError as exc:
-                errors.append(str(exc))
-                log(f"  ! 探索者取数降级：{exc}")
-        fresh = []
-        for d in docs:
-            if str(d.get("url") or "") in seen:
-                skipped_seen += 1
-            else:
-                fresh.append(d)
-                seen.add(str(d.get("url") or ""))
-        docs = fresh
+        docs, used = _fetch_task_queries(
+            task, fetcher, fetch_budget, used, errors, log)
+        docs, skipped = _dedup_task_docs(docs, seen)
+        skipped_seen += skipped
         if not docs:
             continue
-        fetch_deep = getattr(fetcher, "fetch_deep", None)
-        if fetch_deep and deep_budget > 0:
-            enriched = []
-            for d in docs:
-                if deep_used < deep_budget and d.get("kind") in (
-                        "github", "docs"):
-                    deep_used += 1
-                    try:
-                        d = fetch_deep(d)
-                    except FetchError as exc:
-                        errors.append(str(exc))
-                        log(f"  ! 探索者深挖降级（保留浅摘要）：{exc}")
-                enriched.append(d)
-            docs = enriched
+        docs, deep_used = _deep_enrich_docs(
+            docs, fetcher, deep_budget, deep_used, errors, log)
         for raw in analyzer(task, docs):
             p = normalize_proposal(raw, origin_kind="external",
                                    author="explorer")
@@ -1049,3 +1097,205 @@ __all__ = ["CAPABILITY_GAPS", "FetchError", "HttpFetcher",
            "normalize_proposal", "enqueue", "research_tasks",
            "explorer_research", "make_model_analyzer",
            "collect_internal_metrics", "internal_proposals"]
+
+# ── 系统摘要（管理者看的材料）────────────────────────────────
+def _digest_engine() -> str:
+    from agent_stack.ops import engine as EN
+    try:
+        res = EN.resolve()
+        hold = EN.holder()
+        return (
+            "# 推进器\n"
+            f"- 该开：{res.get('engine')}（{res.get('why', '')}）\n"
+            f"- 租约文件记录（不证明当前持锁）：{hold.get('loop') or '（无可读记录）'}"
+            f" pid={hold.get('pid') or '?'} 自 {hold.get('at') or '?'}\n"
+            f"- 急停：{'是' if EN.halted().exists() else '否'}")
+    except Exception as exc:  # noqa: BLE001
+        return f"# 推进器\n- 读不到：{type(exc).__name__}: {exc}"
+
+
+def _digest_device() -> str:
+    # 资源（跨平台：内存/磁盘/负载都走平台适配，Windows 上没有 /proc 也能读）
+    try:
+        from agent_stack.runtime import platform_resources as PR
+        mem = PR.memory_status()
+        load = PPROC.loadavg()
+        du = shutil.disk_usage(str(home()))
+        free_gb = du.free / 1e9
+        total_gb = du.total / 1e9
+        temp = ""
+        for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+            try:
+                temp = f"{int(p.read_text().strip()) / 1000:.1f}°C"
+                break
+            except (OSError, ValueError):  # noqa: swallow（温度区有的读得到有的读不到（虚拟化/权限），跳过去拿下一个）
+                continue
+        mem_text = (f"{mem.avail_mb}MB / {mem.total_mb}MB"
+                    if mem.known and mem.total_mb is not None else "未知")
+        load_text = ("%.2f %.2f %.2f" % load) if load else "未知"
+        return (
+            "# 设备\n"
+            f"- 内存可用 {mem_text}\n"
+            f"- 负载 {load_text}\n"
+            f"- 磁盘 {free_gb:.1f}GB 可用 / {total_gb:.1f}GB\n"
+            f"- 温度 {temp or '未知'}")
+    except Exception as exc:  # noqa: BLE001
+        return f"# 设备\n- 读不到：{type(exc).__name__}: {exc}"
+
+
+def _digest_services() -> str:
+    # 服务状态：管理者的职责第一条就是"确认查过服务"，但它只有只读工具，
+    # 跑不了 systemctl。控制面把结果采集进来，它才能核对"某个服务是不是
+    # 真的挂了"，而不是凭感觉报正常/异常。
+    try:
+        from agent_stack.ports import exec as _PEXEC
+        units = ["agent-autonomy.service", "agent-dashboard.service",
+                 "agent-supervisor.service", "agent-bridge.service"]
+        try:
+            from agent_stack.ops import engine as _EN
+            # 推进器单元名**不写死**：`ops/engine` 是唯一事实源。
+            # 写死一份的后果和控制在别处写死一样——换引擎后这里还在看
+            # 一个不存在的单元，服务表永远显示 inactive。
+            units = list(dict.fromkeys([_EN.ENGINE_UNITS["flow"],
+                                        *units, *_EN.LOOP_UNITS]))
+        except Exception:  # noqa: BLE001  # noqa: swallow（引擎模块读不到：用固定清单，少几个别名）
+            pass
+        r = _PEXEC.run(["systemctl", "--user", "is-active", *units],
+                       timeout=8)
+        states = (r.out or "").split()
+        # 事件触发型单元 inactive 是**正常**：bridge 由消息队列的 path 单元
+        # 拉起，一轮处理完就退出。不标注的话，每次体检都会把它报成
+        # "服务挂了"，真正的异常反而被这条噪音淹没。
+        expect_inactive = {
+            "agent-bridge.service": "事件触发，inactive 正常",
+        }
+        if r.rc == 0 and len(states) == len(units):
+            return "# 服务（systemctl --user）\n" + "\n".join(
+                f"- {u}：{s}"
+                + (f"（{expect_inactive[u]}）"
+                   if u in expect_inactive and s != "active" else "")
+                for u, s in zip(units, states))
+        return f"# 服务（systemctl --user）\n- 读不到：rc={r.rc}"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到服务状态：明确写读不到，不写"正常"）
+        return (f"# 服务（systemctl --user）\n- 读不到："
+                f"{type(exc).__name__}: {exc}")
+
+
+def _digest_needs_human() -> str:
+    # 待人工（授权/外部动作）：管理者需要知道"有没有事在等人"，
+    # 否则它会把"人的授权没到"误判成"系统卡住"，或者反过来漏报。
+    try:
+        nh = life_dir() / "needs-human.jsonl"
+        rows: list[dict] = []
+        for line in nh.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:  # noqa: swallow（单行坏 JSON 跳过：其余待办照常上报）
+                continue
+            if isinstance(d, dict):
+                rows.append(d)
+        rows = rows[-5:]
+        return "# 待人工（授权/外部动作）\n" + (
+            "\n".join(f"- {x.get('topic') or '?'}｜{x.get('kind') or '?'}｜"
+                      f"{str(x.get('needs') or x.get('why') or '')[:120]}"
+                      for x in rows) if rows else "- 0 条")
+    except FileNotFoundError:  # noqa: swallow（没有清单 = 确实没有待人工）
+        return "# 待人工（授权/外部动作）\n- 0 条"
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（清单坏了：写读不到，不猜 0 条）
+        return (f"# 待人工（授权/外部动作）\n- 读不到："
+                f"{type(exc).__name__}: {exc}")
+
+
+def _digest_topic_row(store: TopicStore, t) -> str:
+    ws = store.load_workstreams(t.name)
+    quad_note = ""
+    if getattr(t, "engine_version", "") == "quad_step_v1":
+        # Quad 的进度在 nodes/{unit}/unit.json，不在 workstream.json；
+        # 只读旧账本会让管理者看到的所有 Quad topic 都像空壳。
+        try:
+            from agent_stack.store.quad import QuadStore
+            units = [u for u in QuadStore(store, t.name).list()
+                     if u.control_state != "retired" and not u.superseded_by]
+            done_n = sum(1 for u in units
+                         if u.phase == QuadPhase.COMPLETED.value)
+            quad_note = f"｜units={len(units)}（完成 {done_n}）"
+        except Exception as exc:  # noqa: BLE001（单 topic 账本坏了不拖垮管理者摘要）
+            quad_note = f"｜units 读不到：{type(exc).__name__}"
+    return (f"- {t.name}｜{t.phase}｜P{t.priority}｜{t.tag.origin}｜"
+            f"rounds={json.dumps(t.rounds, ensure_ascii=False)}"
+            + quad_note
+            + (f"｜{t.closed_reason[:60]}" if t.closed_reason else "")
+            + (f"｜failed_at={t.failed_at_phase}" if t.failed_at_phase else "")
+            + (f"｜ws={len(ws)}（成功 {sum(1 for w in ws if w.ok)}）"
+               if ws else ""))
+
+
+def _digest_topic_sections(store: TopicStore, topics: list) -> list[str]:
+    # topic 账本：异常优先，其次在飞，最后最近收尾的几条。
+    # 以前这里 `store.list()` 排序后取 `rows[-20:]`，取到的是**目录名字典序
+    # 最后 20 个**，不是最近 20 个——管理者看到的可能是一批早已结束的旧 topic，
+    # 真正的失败/隔离反而被挤掉。
+    odd = [t for t in topics
+           if t.phase in (TopicPhase.FAILED.value,
+                          TopicPhase.QUARANTINED.value,
+                          TopicPhase.PAUSED.value)]
+    live = [t for t in topics
+            if t.phase not in (TopicPhase.CLOSED.value,
+                               TopicPhase.FAILED.value,
+                               TopicPhase.QUARANTINED.value,
+                               TopicPhase.PAUSED.value)]
+    done = sorted([t for t in topics if t.phase == TopicPhase.CLOSED.value],
+                  key=lambda t: (t.updated_at or "", t.name), reverse=True)[:8]
+    sections: list[str] = []
+    if odd:
+        sections.append("# 异常 topic（优先核对：失败/隔离/暂停）\n"
+                        + "\n".join(_digest_topic_row(store, t) for t in odd[:10]))
+    if live:
+        sections.append("# 在飞 topic\n"
+                        + "\n".join(_digest_topic_row(store, t) for t in live[:12]))
+    if done:
+        sections.append("# 最近收尾的 topic\n"
+                        + "\n".join(_digest_topic_row(store, t) for t in done))
+    return sections
+
+
+def _digest_events(store: TopicStore, topics: list) -> str:
+    # 最近事件：按更新时间取最近 6 个 topic，而不是目录名字典序的最后 6 个。
+    evs: list[str] = []
+    recent_topics = sorted(topics, key=lambda t: (t.updated_at or "", t.name),
+                           reverse=True)[:6]
+    for t in recent_topics:
+        p = store.dir(t.name) / "events.jsonl"
+        try:
+            tail = p.read_text(encoding="utf-8").splitlines()[-4:]
+        except OSError:  # noqa: swallow（这个 topic 还没产生事件文件，没有就是没有）
+            continue
+        for ln in tail:
+            try:
+                e = json.loads(ln)
+            except ValueError:  # noqa: swallow（坏行跳过——同一文件里其他事件照样进摘要）
+                continue
+            evs.append(f"- {e.get('ts')} {t.name} {e.get('event')}"
+                       f" {str({k: v for k, v in e.items() if k not in ('ts', 'event')})[:100]}")
+    return "# 最近事件\n" + ("\n".join(evs[-16:]) or "（无）")
+
+
+
+def _digest_module_sizes() -> str:
+    # 代码规模（架构漂移的粗信号）
+    try:
+        src = stack_root() / "src" / "agent_stack"
+        counts = {}
+        for d in sorted(p for p in src.iterdir()
+                        if p.is_dir() and not p.name.startswith("_")):
+            n = sum(1 for _ in d.rglob("*.py"))
+            counts[d.name] = n
+        return ("# 模块规模（.py 文件数）\n" +
+                "、".join(f"{k}={v}" for k, v in counts.items()))
+    except OSError as exc:
+        # 这一节是给管理者看架构漂移用的粗信号：读不到必须写成"读不到"。
+        # 整节消失会被读成"模块没变化"，那是相反的结论。
+        return (f"# 模块规模（.py 文件数）\n- 读不到："
+                f"{type(exc).__name__}: {exc}")

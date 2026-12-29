@@ -521,8 +521,8 @@ def parse_export(text: str) -> dict:
     return data
 
 
-def compare_capability(bundle: dict, matrix: dict) -> dict:
-    """导出时声明 vs 本机能力：缺失 agent/网关点名 + fallback 建议。"""
+def _declared_agent_names(bundle: dict) -> list[str]:
+    """导出包声明的 agent 名；capability 缺省回退到 cli drivers 名。"""
     declared = [str(a.get("name") or "")
                 for a in (bundle.get("capability") or {})
                 .get("agents") or [] if a.get("name")]
@@ -533,17 +533,24 @@ def compare_capability(bundle: dict, matrix: dict) -> dict:
                 name for name, entry in drivers.items()
                 if isinstance(entry, dict)
                 and entry.get("type") == "cli" and name != "cli")
-    local_agents = sorted(str(a.get("name") or "")
-                          for a in matrix.get("agents") or []
-                          if a.get("name"))
-    missing_agents = [n for n in declared if n not in local_agents]
-    declared_gw = [str(g.get("gateway") or "")
-                   for g in (bundle.get("capability") or {})
-                   .get("gateways") or [] if g.get("ok")]
-    local_live = sorted(str(g.get("gateway") or "")
-                        for g in matrix.get("gateways") or []
-                        if g.get("ok"))
-    missing_gateways = [n for n in declared_gw if n not in local_live]
+    return declared
+
+
+def _local_agent_names(matrix: dict) -> list[str]:
+    return sorted(str(a.get("name") or "")
+                  for a in matrix.get("agents") or []
+                  if a.get("name"))
+
+
+def _live_gateway_names(gateways) -> list[str]:
+    return sorted(str(g.get("gateway") or "")
+                  for g in gateways or []
+                  if g.get("ok"))
+
+
+def _missing_agent_suggestions(missing_agents: list[str],
+                              local_agents: list[str],
+                              local_live: list[str]) -> list[str]:
     suggestions: list[str] = []
     for name in missing_agents:
         if local_agents:
@@ -558,10 +565,30 @@ def compare_capability(bundle: dict, matrix: dict) -> dict:
             suggestions.append(
                 f"agent {name} 本机未发现且无任何后端：先装 CLI "
                 "agent 或起 magpie/LiteLLM/Ollama")
+    return suggestions
+
+
+def _missing_gateway_suggestions(missing_gateways: list[str]) -> list[str]:
+    suggestions: list[str] = []
     for name in missing_gateways:
         suggestions.append(
             f"网关 {name} 导出时活着、本机未响应：起该网关并在 "
             "secrets.env 重填其密钥，或改 default 到本机可用后端")
+    return suggestions
+
+
+def compare_capability(bundle: dict, matrix: dict) -> dict:
+    """导出时声明 vs 本机能力：缺失 agent/网关点名 + fallback 建议。"""
+    declared = _declared_agent_names(bundle)
+    local_agents = _local_agent_names(matrix)
+    missing_agents = [n for n in declared if n not in local_agents]
+    declared_gw = _live_gateway_names(
+        (bundle.get("capability") or {}).get("gateways"))
+    local_live = _live_gateway_names(matrix.get("gateways"))
+    missing_gateways = [n for n in declared_gw if n not in local_live]
+    suggestions = _missing_agent_suggestions(
+        missing_agents, local_agents, local_live)
+    suggestions += _missing_gateway_suggestions(missing_gateways)
     return {"declared_agents": declared,
             "local_agents": local_agents,
             "missing_agents": missing_agents,

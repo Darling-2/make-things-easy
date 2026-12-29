@@ -697,6 +697,56 @@ def _diff(wd: Path, paths: list[str]) -> str:
     return diff_text(wd, paths)
 
 
+def _cmd_snapshot() -> int:
+    print(json.dumps(snapshot(), ensure_ascii=False, indent=1, default=str))
+    return 0
+
+
+def _cmd_review_plan(a: argparse.Namespace) -> int:
+    plan = _json(TOPICS / a.topic / "plan.json", {}) or {}
+    v = review_plan(a.topic, str(plan.get("goal") or ""),
+                    plan.get("tasks") or [])
+    print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
+    return 0 if v.get("verdict") == "approve" else 1
+
+
+def _cmd_review_task(a: argparse.Namespace) -> int:
+    led = TOPIC.ledger_load(a.topic)
+    task = (led.get("tasks") or {}).get(a.task)
+    if not task:
+        sys.exit(f"账本里没有任务 {a.topic}/{a.task}")
+    wd = Path(a.worktree) if a.worktree else Path("")
+    changed = []
+    if a.worktree:
+        _rc, out = _git_tuple(["status", "--porcelain"], wd, 8)
+        changed = [x[3:].strip() for x in out.splitlines() if x.strip()]
+    v = review_task(a.topic, task, changed,
+                    diff=_diff(wd, changed) if a.worktree else "")
+    print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
+    return 0 if v.get("verdict") == "approve" else 1
+
+
+def _cmd_review_proposal(a: argparse.Namespace) -> int:
+    d = LIFE / "attempts" / a.attempt
+    prop = _json(d / "proposal.json", {}) or {}
+    ver = _json(d / "verdict.json", {}) or {}
+    if not prop:
+        sys.exit(f"没有提案：{d / 'proposal.json'}")
+    v = review_proposal(a.attempt, prop, ver)
+    print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
+    return 0 if v.get("verdict") == "approve" else 1
+
+
+def _cmd_decisions(a: argparse.Namespace) -> int:
+    root = (TOPICS / a.topic) if a.topic else LIFE
+    files = sorted((root / "manager").glob("*.json"))[-10:]
+    for f in files:
+        d = _json(f, {}) or {}
+        print(f"{f.name}  {d.get('verdict')}  "
+              f"{str((d.get('reasons') or [''])[0])[:80]}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="manager")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -709,49 +759,15 @@ def main() -> int:
     a = ap.parse_args()
 
     if a.cmd == "snapshot":
-        print(json.dumps(snapshot(), ensure_ascii=False, indent=1, default=str))
-        return 0
-
+        return _cmd_snapshot()
     if a.cmd == "review-plan":
-        plan = _json(TOPICS / a.topic / "plan.json", {}) or {}
-        v = review_plan(a.topic, str(plan.get("goal") or ""),
-                        plan.get("tasks") or [])
-        print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
-        return 0 if v.get("verdict") == "approve" else 1
-
+        return _cmd_review_plan(a)
     if a.cmd == "review-task":
-        led = TOPIC.ledger_load(a.topic)
-        task = (led.get("tasks") or {}).get(a.task)
-        if not task:
-            sys.exit(f"账本里没有任务 {a.topic}/{a.task}")
-        wd = Path(a.worktree) if a.worktree else Path("")
-        changed = []
-        if a.worktree:
-            _rc, out = _git_tuple(["status", "--porcelain"], wd, 8)
-            changed = [x[3:].strip() for x in out.splitlines() if x.strip()]
-        v = review_task(a.topic, task, changed,
-                        diff=_diff(wd, changed) if a.worktree else "")
-        print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
-        return 0 if v.get("verdict") == "approve" else 1
-
+        return _cmd_review_task(a)
     if a.cmd == "review-proposal":
-        d = LIFE / "attempts" / a.attempt
-        prop = _json(d / "proposal.json", {}) or {}
-        ver = _json(d / "verdict.json", {}) or {}
-        if not prop:
-            sys.exit(f"没有提案：{d / 'proposal.json'}")
-        v = review_proposal(a.attempt, prop, ver)
-        print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
-        return 0 if v.get("verdict") == "approve" else 1
-
+        return _cmd_review_proposal(a)
     if a.cmd == "decisions":
-        root = (TOPICS / a.topic) if a.topic else LIFE
-        files = sorted((root / "manager").glob("*.json"))[-10:]
-        for f in files:
-            d = _json(f, {}) or {}
-            print(f"{f.name}  {d.get('verdict')}  "
-                  f"{str((d.get('reasons') or [''])[0])[:80]}")
-        return 0
+        return _cmd_decisions(a)
     return 1
 
 

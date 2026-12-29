@@ -1066,6 +1066,43 @@ def admission_snapshot() -> dict:
     }
 
 
+def _grant_session_if_allowed(*, leases, waiter_path, waiter_token: str,
+                             prio: int, now: float, cpu, budget: int,
+                             active: int, best) -> str | None:
+    """持锁状态下判定本等待者是否可获槽；可获则写租约、删等待文件并唤醒。
+
+    返回新租约 token；条件不满足返回 None（不做任何状态变更）。
+    """
+    global _ACTIVE_SESSIONS
+    cpu_ok = ((not getattr(cpu, "known", True) and active == 0)
+              or (getattr(cpu, "known", True)
+                  and (cpu < CPU_LIMIT_PCT or active == 0)))
+    if not (budget > 0 and active < budget and cpu_ok
+            and best is not None
+            and str(best.get("token") or "") == waiter_token):
+        return None
+    token = secrets.token_hex(16)
+    expires = now + _lease_ttl_s()
+    _write_json_atomic(leases / f"{token}.json", {
+        "token": token,
+        "pid": os.getpid(),
+        "priority": prio,
+        "created_at": now,
+        "heartbeat_at": now,
+        "expires_at": expires,
+    })
+    try:
+        waiter_path.unlink()
+    except OSError:  # noqa: swallow（等待者残留靠心跳回收）
+        pass
+    with _SLOT_COND:
+        _OWNED_LEASES[token] = expires
+        _ACTIVE_SESSIONS += 1
+        _SLOT_COND.notify_all()
+    _ensure_renewer()
+    return token
+
+
 def acquire_session_lease(timeout: float | None = None,
                           priority: int | None = None) -> str:
     """拿一个跨进程会话租约，成功返回 token，失败返回空串。
@@ -1077,7 +1114,6 @@ def acquire_session_lease(timeout: float | None = None,
     持续到来的高优先级永久饿死。API 饱和/停止信号立即拒绝。
     本函数不向调用方抛异常：槽位故障变成拒绝并留痕。
     """
-    global _ACTIVE_SESSIONS
     local_token = None
     waiter_token = secrets.token_hex(16)
     waiter_path: Path | None = None
@@ -1113,31 +1149,11 @@ def acquire_session_lease(timeout: float | None = None,
                 waiter_rows = _scan_waiters_locked(waiters)
                 best = min(waiter_rows, key=lambda r: _effective_priority(r, now),
                            default=None)
-                cpu_ok = ((not getattr(cpu, "known", True) and active == 0)
-                          or (getattr(cpu, "known", True)
-                              and (cpu < CPU_LIMIT_PCT or active == 0)))
-                if (budget > 0 and active < budget and cpu_ok
-                        and best is not None
-                        and str(best.get("token") or "") == waiter_token):
-                    token = secrets.token_hex(16)
-                    expires = now + _lease_ttl_s()
-                    _write_json_atomic(leases / f"{token}.json", {
-                        "token": token,
-                        "pid": os.getpid(),
-                        "priority": prio,
-                        "created_at": now,
-                        "heartbeat_at": now,
-                        "expires_at": expires,
-                    })
-                    try:
-                        waiter_path.unlink()
-                    except OSError:  # noqa: swallow（等待者残留靠心跳回收）
-                        pass
-                    with _SLOT_COND:
-                        _OWNED_LEASES[token] = expires
-                        _ACTIVE_SESSIONS += 1
-                        _SLOT_COND.notify_all()
-                    _ensure_renewer()
+                token = _grant_session_if_allowed(
+                    leases=leases, waiter_path=waiter_path,
+                    waiter_token=waiter_token, prio=prio, now=now,
+                    cpu=cpu, budget=budget, active=active, best=best)
+                if token is not None:
                     return token
             if time.monotonic() >= deadline:
                 return ""

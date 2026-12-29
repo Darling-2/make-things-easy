@@ -190,6 +190,18 @@ def stamp_record(tag: str, d: dict, *, where: str = "") -> dict:
     return {**d, RECORD_KEY: tag}
 
 
+def _validate_typed_fields(d: dict, keys, is_valid, type_label: str) -> None:
+    for key in keys:
+        if key in d and not is_valid(d[key]):
+            raise ValueError(f"字段 {key} 不是 {type_label}：{d[key]!r}")
+
+
+def _validate_enum_fields(d: dict, enums: dict) -> None:
+    for key, allowed in enums.items():
+        if key in d and d[key] not in allowed:
+            raise ValueError(f"字段 {key} 值非法：{d[key]!r}")
+
+
 def field_validator(*, str_fields=(), int_fields=(), float_fields=(),
                     bool_fields=(), dict_fields=(), list_fields=(),
                     int_or_dict_fields=(), enum_fields=None) -> Callable:
@@ -199,34 +211,27 @@ def field_validator(*, str_fields=(), int_fields=(), float_fields=(),
     enums = dict(enum_fields or {})
 
     def validate(d: dict) -> None:
-        for key in str_fields:
-            if key in d and not isinstance(d[key], str):
-                raise ValueError(f"字段 {key} 不是 str：{d[key]!r}")
-        for key in int_fields:
-            if key in d and (isinstance(d[key], bool)
-                             or not isinstance(d[key], int)):
-                raise ValueError(f"字段 {key} 不是 int：{d[key]!r}")
-        for key in float_fields:
-            if key in d and (isinstance(d[key], bool)
-                             or not isinstance(d[key], (int, float))):
-                raise ValueError(f"字段 {key} 不是 number：{d[key]!r}")
-        for key in bool_fields:
-            if key in d and not isinstance(d[key], bool):
-                raise ValueError(f"字段 {key} 不是 bool：{d[key]!r}")
-        for key in dict_fields:
-            if key in d and not isinstance(d[key], dict):
-                raise ValueError(f"字段 {key} 不是 object：{d[key]!r}")
-        for key in list_fields:
-            if key in d and not isinstance(d[key], list):
-                raise ValueError(f"字段 {key} 不是 list：{d[key]!r}")
-        for key in int_or_dict_fields:
+        _validate_typed_fields(
+            d, str_fields, lambda v: isinstance(v, str), "str")
+        _validate_typed_fields(
+            d, int_fields,
+            lambda v: isinstance(v, int) and not isinstance(v, bool), "int")
+        _validate_typed_fields(
+            d, float_fields,
+            lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+            "number")
+        _validate_typed_fields(
+            d, bool_fields, lambda v: isinstance(v, bool), "bool")
+        _validate_typed_fields(
+            d, dict_fields, lambda v: isinstance(v, dict), "object")
+        _validate_typed_fields(
+            d, list_fields, lambda v: isinstance(v, list), "list")
+        _validate_typed_fields(
+            d, int_or_dict_fields,
             # 历史两形字段（如 workstream.rounds：int 计数 / dict 分相位）
-            if key in d and not (isinstance(d[key], dict)
-                                 or (isinstance(d[key], int)
-                                     and not isinstance(d[key], bool))):
-                raise ValueError(f"字段 {key} 不是 int/object：{d[key]!r}")
-        for key, allowed in enums.items():
-            if key in d and d[key] not in allowed:
-                raise ValueError(f"字段 {key} 值非法：{d[key]!r}")
+            lambda v: isinstance(v, dict)
+            or (isinstance(v, int) and not isinstance(v, bool)),
+            "int/object")
+        _validate_enum_fields(d, enums)
 
     return validate

@@ -196,6 +196,48 @@ def security_consistency_problems(declaration: dict | None, *,
         "或鉴权确由前置层终止时设 AGENT_STACK_CARD_SECURITY_EXTERNAL=1"]
 
 
+def _first_text(*values) -> str:
+    """依次取第一个非空文本（_text 归一后）。"""
+    for value in values:
+        text = _text(value)
+        if text:
+            return text
+    return ""
+
+
+def _provider_card(provider) -> dict | None:
+    """只保留 organization/url 且文本非空的 provider 字段；无有效项返回 None。"""
+    if isinstance(provider, dict) and provider:
+        block = {k: v for k, v in provider.items()
+                 if k in ("organization", "url") and _text(v)}
+        return block or None
+    return None
+
+
+def _protocol_capabilities(descriptor: dict) -> dict:
+    return {a2a_key: bool(descriptor[src_key])
+            for src_key, a2a_key in _PROTOCOL_CAPABILITIES
+            if isinstance(descriptor.get(src_key), bool)}
+
+
+def _skill_cards(descriptor: dict) -> list[dict]:
+    return [{"id": cap, "name": cap, "tags": [cap]}
+            for cap in _str_list(descriptor.get("capabilities"))]
+
+
+def _descriptor_extensions(descriptor: dict) -> dict:
+    ext: dict = {}
+    for key in ("schema", "kind", "protocols", "configured"):
+        if descriptor.get(key) not in (None, "", []):
+            ext[key] = descriptor[key]
+    if isinstance(descriptor.get("available"), bool):
+        ext["available"] = descriptor["available"]
+    # command 是本机路径：只记"有本地命令"这一事实，不记路径本身。
+    if _text(descriptor.get("command")):
+        ext["local_command"] = True
+    return ext
+
+
 def descriptor_to_card(descriptor: dict, *, url: str = "",
                        version: str = "", description: str = "",
                        provider: dict | None = None,
@@ -208,24 +250,20 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
     if not name:
         raise ValueError("descriptor 缺 name：无名 agent 不生成 card")
     card: dict = {"name": name}
-    desc = _text(description) or _text(descriptor.get("description"))
+    desc = _first_text(description, descriptor.get("description"))
     if desc:
         card["description"] = desc
-    card_url = (_text(url) or _text(descriptor.get("url"))
-                or _text(descriptor.get("endpoint")))
+    card_url = _first_text(url, descriptor.get("url"),
+                           descriptor.get("endpoint"))
     if card_url:
         card["url"] = card_url
-    card_version = _text(version) or _text(descriptor.get("version"))
+    card_version = _first_text(version, descriptor.get("version"))
     if card_version:
         card["version"] = card_version
-    if isinstance(provider, dict) and provider:
-        card["provider"] = {k: v for k, v in provider.items()
-                            if k in ("organization", "url") and _text(v)}
-        if not card["provider"]:
-            del card["provider"]
-    proto_caps = {a2a_key: bool(descriptor[src_key])
-                  for src_key, a2a_key in _PROTOCOL_CAPABILITIES
-                  if isinstance(descriptor.get(src_key), bool)}
+    provider_block = _provider_card(provider)
+    if provider_block is not None:
+        card["provider"] = provider_block
+    proto_caps = _protocol_capabilities(descriptor)
     if proto_caps:
         card["capabilities"] = proto_caps
     input_modes = _str_list(descriptor.get("input_modes"))
@@ -234,8 +272,7 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
     output_modes = _str_list(descriptor.get("output_modes"))
     if output_modes:
         card["defaultOutputModes"] = output_modes
-    skills = [{"id": cap, "name": cap, "tags": [cap]}
-              for cap in _str_list(descriptor.get("capabilities"))]
+    skills = _skill_cards(descriptor)
     if skills:
         card["skills"] = skills
     # 鉴权声明只在部署方显式给出时发射；未声明两字段都不出现。
@@ -244,15 +281,7 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
         card["securitySchemes"] = schemes
         card["security"] = requirements
     if not strip_extensions:
-        ext: dict = {}
-        for key in ("schema", "kind", "protocols", "configured"):
-            if descriptor.get(key) not in (None, "", []):
-                ext[key] = descriptor[key]
-        if isinstance(descriptor.get("available"), bool):
-            ext["available"] = descriptor["available"]
-        # command 是本机路径：只记"有本地命令"这一事实，不记路径本身。
-        if _text(descriptor.get("command")):
-            ext["local_command"] = True
+        ext = _descriptor_extensions(descriptor)
         if ext:
             card["x-agent-stack"] = ext
     return card

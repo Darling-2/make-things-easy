@@ -188,6 +188,88 @@ def concrete_chain() -> list[str]:
         return []
 
 
+def _adjust_model_section(text: str, yaml) -> str:
+    # profile 的默认模型用**具体名字**，不用 auto:* 档位。
+    # auto:* 是网关内部的 fallback 链，Hermes 的模型目录里查不到窗口，
+    # 一次性会话在"策略没拿到模型、退回默认"时会按兜底窗口判断，
+    # 容易误判"对话太大"再触发一次注定失败的压缩。
+    # provider 仍然固定 llmhub——默认值只是兜底，不是出口。
+    d = yaml.safe_load(text) or {}
+    m = dict(d.get("model") or {})
+    m["default"] = "qwen/qwen3.8-27b"
+    m["provider"] = "llmhub"
+    d["model"] = m
+    return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
+
+
+def _adjust_agent_section(text: str, profile: str, yaml) -> str:
+    # 一次性会话的轮数上限 = **思考深度**，由限额面板统一给。
+    #
+    # 原来这里硬写 20。后果不是"少几轮"，是**面板上的滑块是假的**：
+    # 网页把 life/worker 的 max_turns 调到 80，limits.apply_turns() 写进
+    # profile；下一次 install/apply-config 又把它压回 20——同一字段两个写入方。
+    # 现在两个写入方读同一个真值，谁后跑都是同一个数。
+    #
+    # 40 轮主会话是给人交互用的；面板不可用时才退回旧的 20。
+    d = yaml.safe_load(text) or {}
+    knob = {"life": "turns.life_profile_max_turns",
+            "worker": "turns.worker_profile_max_turns",
+            "manager": "turns.manager_profile_max_turns"}.get(profile)
+    turns = 20
+    if knob:
+        try:
+            from agent_stack import limits as _L
+            turns = int(_L.get(knob) or 20)
+        except Exception:  # noqa: BLE001  # noqa: swallow（面板读不到用旧值）
+            turns = 20
+    d.setdefault("agent", {})["max_turns"] = turns
+    return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
+
+
+def _adjust_compression_section(text: str, yaml) -> str:
+    # 一次性会话不做上下文压缩。
+    # 理由：压缩本身是一次模型调用，profile 里配的是 auto:executor 档位
+    # （模型目录查不到窗口 → 兜底值 → 误判"对话太大"），压不动还占一次调用。
+    # profile 的会话由 agent.max_turns 和消息长度天然有界；真的撑爆时
+    # bridge 会重试、life 的 implement 有 `default` profile 兜底路径。
+    d = yaml.safe_load(text) or {}
+    d["compression"] = {**(d.get("compression") or {}), "enabled": False}
+    return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
+
+
+def _adjust_auxiliary_section(text: str, yaml) -> str:
+    d = yaml.safe_load(text) or {}
+    for spec in (d.get("auxiliary") or {}).values():
+        if isinstance(spec, dict):
+            spec["enabled"] = False
+    return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
+
+
+def _adjust_fallback_providers_section(text: str, yaml) -> str:
+    d = yaml.safe_load(text) or {}
+    lst = list(d.get("fallback_providers") or [])
+    chain = concrete_chain()
+    out = []
+    for i, e in enumerate(lst):
+        if not isinstance(e, dict):
+            continue
+        m = str(e.get("model") or "")
+        if m.startswith("auto:") and i < len(chain):
+            e = {**e, "model": chain[i]}
+        out.append(e)
+    d["fallback_providers"] = out
+    return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
+
+
+_PROFILE_ADJUSTERS = {
+    "model": _adjust_model_section,
+    "agent": _adjust_agent_section,
+    "compression": _adjust_compression_section,
+    "auxiliary": _adjust_auxiliary_section,
+    "fallback_providers": _adjust_fallback_providers_section,
+}
+
+
 def profile_adjust(key: str, text: str, profile: str = "") -> str:
     """把主 profile 的配置段改造成适合**一次性会话**的形态。
 
@@ -203,76 +285,10 @@ def profile_adjust(key: str, text: str, profile: str = "") -> str:
     """
     import yaml
 
-    if key == "model":
-        # profile 的默认模型用**具体名字**，不用 auto:* 档位。
-        # auto:* 是网关内部的 fallback 链，Hermes 的模型目录里查不到窗口，
-        # 一次性会话在"策略没拿到模型、退回默认"时会按兜底窗口判断，
-        # 容易误判"对话太大"再触发一次注定失败的压缩。
-        # provider 仍然固定 llmhub——默认值只是兜底，不是出口。
-        d = yaml.safe_load(text) or {}
-        m = dict(d.get("model") or {})
-        m["default"] = "qwen/qwen3.8-27b"
-        m["provider"] = "llmhub"
-        d["model"] = m
-        return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
-
-    if key == "agent":
-        # 一次性会话的轮数上限 = **思考深度**，由限额面板统一给。
-        #
-        # 原来这里硬写 20。后果不是"少几轮"，是**面板上的滑块是假的**：
-        # 网页把 life/worker 的 max_turns 调到 80，limits.apply_turns() 写进
-        # profile；下一次 install/apply-config 又把它压回 20——同一字段两个写入方。
-        # 现在两个写入方读同一个真值，谁后跑都是同一个数。
-        #
-        # 40 轮主会话是给人交互用的；面板不可用时才退回旧的 20。
-        import yaml as _y
-        d = _y.safe_load(text) or {}
-        knob = {"life": "turns.life_profile_max_turns",
-                "worker": "turns.worker_profile_max_turns",
-                "manager": "turns.manager_profile_max_turns"}.get(profile)
-        turns = 20
-        if knob:
-            try:
-                from agent_stack import limits as _L
-                turns = int(_L.get(knob) or 20)
-            except Exception:  # noqa: BLE001  # noqa: swallow（面板读不到用旧值）
-                turns = 20
-        d.setdefault("agent", {})["max_turns"] = turns
-        return _y.safe_dump(d, allow_unicode=True, sort_keys=False)
-
-    if key == "compression":
-        # 一次性会话不做上下文压缩。
-        # 理由：压缩本身是一次模型调用，profile 里配的是 auto:executor 档位
-        # （模型目录查不到窗口 → 兜底值 → 误判"对话太大"），压不动还占一次调用。
-        # profile 的会话由 agent.max_turns 和消息长度天然有界；真的撑爆时
-        # bridge 会重试、life 的 implement 有 `default` profile 兜底路径。
-        d = yaml.safe_load(text) or {}
-        d["compression"] = {**(d.get("compression") or {}), "enabled": False}
-        return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
-
-    if key == "auxiliary":
-        d = yaml.safe_load(text) or {}
-        for spec in (d.get("auxiliary") or {}).values():
-            if isinstance(spec, dict):
-                spec["enabled"] = False
-        return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
-
-    if key == "fallback_providers":
-        d = yaml.safe_load(text) or {}
-        lst = list(d.get("fallback_providers") or [])
-        chain = concrete_chain()
-        out = []
-        for i, e in enumerate(lst):
-            if not isinstance(e, dict):
-                continue
-            m = str(e.get("model") or "")
-            if m.startswith("auto:") and i < len(chain):
-                e = {**e, "model": chain[i]}
-            out.append(e)
-        d["fallback_providers"] = out
-        return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
-
-    return text
+    handler = _PROFILE_ADJUSTERS.get(key)
+    if handler is None:
+        return text
+    return handler(text, profile, yaml)
 
 
 def main() -> int:

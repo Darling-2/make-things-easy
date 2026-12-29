@@ -221,6 +221,54 @@ def validate(path: Path) -> list[str]:
     return errs
 
 
+def _sync_profile_path(path: Path, main_text: str, a) -> tuple[bool, list[str]]:
+    """同步单个 profile：算目标文本、必要时落盘、校验并打印状态。
+
+    返回 (最终是否有漂移, 校验错误列表)。漂移清单与失败计数由调用方汇总。
+    """
+    current = path.read_text(encoding="utf-8")
+    want = build(main_text, current, is_main=(path == MAIN))
+    changed = want != current
+    if (changed and a.check
+            and same_semantics(main_text, current, is_main=(path == MAIN))):
+        # 文本不同但加载后的有效配置一致（典型：另一脚本重写过 YAML、
+        # 注释丢了）。门禁不该因此报红。
+        changed = False
+    if changed and not a.check and not a.dry_run:
+        shutil.copy(path, path.with_suffix(".yaml.bak-sync"))
+        tmp = path.with_suffix(".yaml.sync-tmp")
+        tmp.write_text(want, encoding="utf-8")
+        os.replace(tmp, path)   # 原子写：写一半被 kill 会留下半截 YAML
+    if a.check or a.dry_run:
+        # 检查的是"写完之后会不会通过"：用 want 的临时内容做校验，
+        # 否则 --check 永远看到旧文件、报同一个问题。
+        if changed:
+            import tempfile
+            with tempfile.NamedTemporaryFile(
+                    "w", suffix=".yaml", encoding="utf-8",
+                    delete=False) as fh:
+                fh.write(want)
+                tmp_path = Path(fh.name)
+            try:
+                errs = validate(tmp_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        else:
+            errs = validate(path)
+    else:
+        errs = validate(path)
+    label = "main" if path == MAIN else path.parent.name
+    state = "已更新" if (changed and not a.check and not a.dry_run) else (
+        "有漂移" if changed else "一致")
+    print(f"[{label}] {state}")
+    if errs:
+        for e in errs:
+            print(f"  ✗ {e}")
+    elif changed and not a.check:
+        print("  ✓ YAML / turn_liveness / provider 超时校验通过")
+    return changed, errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="sync-profile")
     ap.add_argument("--check", action="store_true", help="只检查，有漂移返回 1")
@@ -237,49 +285,11 @@ def main() -> int:
     drift: list[Path] = []
     failed = 0
     for path in paths:
-        current = path.read_text(encoding="utf-8")
-        want = build(main_text, current, is_main=(path == MAIN))
-        changed = want != current
-        if (changed and a.check
-                and same_semantics(main_text, current, is_main=(path == MAIN))):
-            # 文本不同但加载后的有效配置一致（典型：另一脚本重写过 YAML、
-            # 注释丢了）。门禁不该因此报红。
-            changed = False
+        changed, errs = _sync_profile_path(path, main_text, a)
         if changed:
             drift.append(path)
-            if not a.check and not a.dry_run:
-                shutil.copy(path, path.with_suffix(".yaml.bak-sync"))
-                tmp = path.with_suffix(".yaml.sync-tmp")
-                tmp.write_text(want, encoding="utf-8")
-                os.replace(tmp, path)   # 原子写：写一半被 kill 会留下半截 YAML
-        if a.check or a.dry_run:
-            # 检查的是"写完之后会不会通过"：用 want 的临时内容做校验，
-            # 否则 --check 永远看到旧文件、报同一个问题。
-            if changed:
-                import tempfile
-                with tempfile.NamedTemporaryFile(
-                        "w", suffix=".yaml", encoding="utf-8",
-                        delete=False) as fh:
-                    fh.write(want)
-                    tmp_path = Path(fh.name)
-                try:
-                    errs = validate(tmp_path)
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-            else:
-                errs = validate(path)
-        else:
-            errs = validate(path)
-        label = "main" if path == MAIN else path.parent.name
-        state = "已更新" if (changed and not a.check and not a.dry_run) else (
-            "有漂移" if changed else "一致")
-        print(f"[{label}] {state}")
         if errs:
             failed += 1
-            for e in errs:
-                print(f"  ✗ {e}")
-        elif changed and not a.check:
-            print("  ✓ YAML / turn_liveness / provider 超时校验通过")
 
     if a.check:
         if drift or failed:

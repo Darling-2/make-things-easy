@@ -97,6 +97,70 @@ def _safe_candidate(topic_dir: Path, rel: str) -> tuple[Path | None, str]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _note_candidate_skipped(topic_dir, rel: str, why: str,
+                            report: dict) -> None:
+    if why == "missing":
+        return
+    report["skipped"] += 1
+    if why not in ("symlink", "hardlink", "too_large", "escape"):
+        report["errors"].append(
+            {"topic": topic_dir.name, "rel": rel, "reason": why})
+
+
+def _index_one_file(db, topic_dir, rel: str, kind: str, path, ts: float,
+                    report: dict, seen: set) -> None:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:  # noqa: swallow（单文件读失败：记录后继续索引其余）
+        report["errors"].append(
+            {"topic": topic_dir.name, "rel": rel,
+             "reason": f"{type(exc).__name__}: {exc}"})
+        return
+    if b"\x00" in raw[:4096]:
+        report["skipped"] += 1
+        return
+    body = raw.decode("utf-8", errors="replace")
+    digest = hashlib.sha256(raw).hexdigest()
+    key = (topic_dir.name, rel)
+    seen.add(key)
+    row = db.execute(
+        "SELECT sha256 FROM files WHERE topic=? AND rel=?",
+        key).fetchone()
+    if row and row[0] == digest:
+        report["unchanged"] += 1
+        return
+    uri = f"global-artifact:{topic_dir.name}/{rel}"
+    with db:
+        db.execute("DELETE FROM documents WHERE topic=? AND rel=?",
+                   key)
+        db.execute(
+            "INSERT INTO documents(topic,rel,kind,uri,sha256,"
+            "updated_at,terms,body) VALUES(?,?,?,?,?,?,?,?)",
+            (topic_dir.name, rel, kind, uri, digest, ts,
+             _terms(body), body))
+        db.execute(
+            "INSERT INTO files(topic,rel,sha256,size,mtime,indexed_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(topic,rel) DO UPDATE SET "
+            "sha256=excluded.sha256, size=excluded.size, "
+            "mtime=excluded.mtime, indexed_at=excluded.indexed_at",
+            (topic_dir.name, rel, digest, len(raw),
+             float(path.stat().st_mtime), ts))
+    report["indexed"] += 1
+
+
+def _remove_stale_files(db, seen: set, report: dict) -> None:
+    existing = db.execute("SELECT topic, rel FROM files").fetchall()
+    for topic_name, rel in existing:
+        if (topic_name, rel) in seen:
+            continue
+        with db:
+            db.execute("DELETE FROM documents WHERE topic=? AND rel=?",
+                       (topic_name, rel))
+            db.execute("DELETE FROM files WHERE topic=? AND rel=?",
+                       (topic_name, rel))
+        report["removed"] += 1
+
+
 def index_topics(topics_dir: Path | str | None = None, *,
                  db_path: Path | str | None = None,
                  now: float | None = None) -> dict:
@@ -120,61 +184,11 @@ def index_topics(topics_dir: Path | str | None = None, *,
             for rel, kind in _ALLOWED:
                 path, why = _safe_candidate(topic_dir, rel)
                 if path is None:
-                    if why not in ("missing",):
-                        report["skipped"] += 1
-                        if why not in ("symlink", "hardlink", "too_large",
-                                       "escape"):
-                            report["errors"].append(
-                                {"topic": topic_dir.name, "rel": rel,
-                                 "reason": why})
+                    _note_candidate_skipped(topic_dir, rel, why, report)
                     continue
-                try:
-                    raw = path.read_bytes()
-                except OSError as exc:  # noqa: swallow（单文件读失败：记录后继续索引其余）
-                    report["errors"].append(
-                        {"topic": topic_dir.name, "rel": rel,
-                         "reason": f"{type(exc).__name__}: {exc}"})
-                    continue
-                if b"\x00" in raw[:4096]:
-                    report["skipped"] += 1
-                    continue
-                body = raw.decode("utf-8", errors="replace")
-                digest = hashlib.sha256(raw).hexdigest()
-                key = (topic_dir.name, rel)
-                seen.add(key)
-                row = db.execute(
-                    "SELECT sha256 FROM files WHERE topic=? AND rel=?",
-                    key).fetchone()
-                if row and row[0] == digest:
-                    report["unchanged"] += 1
-                    continue
-                uri = f"global-artifact:{topic_dir.name}/{rel}"
-                with db:
-                    db.execute("DELETE FROM documents WHERE topic=? AND rel=?",
-                               key)
-                    db.execute(
-                        "INSERT INTO documents(topic,rel,kind,uri,sha256,"
-                        "updated_at,terms,body) VALUES(?,?,?,?,?,?,?,?)",
-                        (topic_dir.name, rel, kind, uri, digest, ts,
-                         _terms(body), body))
-                    db.execute(
-                        "INSERT INTO files(topic,rel,sha256,size,mtime,indexed_at) "
-                        "VALUES(?,?,?,?,?,?) ON CONFLICT(topic,rel) DO UPDATE SET "
-                        "sha256=excluded.sha256, size=excluded.size, "
-                        "mtime=excluded.mtime, indexed_at=excluded.indexed_at",
-                        (topic_dir.name, rel, digest, len(raw),
-                         float(path.stat().st_mtime), ts))
-                report["indexed"] += 1
-        existing = db.execute("SELECT topic, rel FROM files").fetchall()
-        for topic_name, rel in existing:
-            if (topic_name, rel) in seen:
-                continue
-            with db:
-                db.execute("DELETE FROM documents WHERE topic=? AND rel=?",
-                           (topic_name, rel))
-                db.execute("DELETE FROM files WHERE topic=? AND rel=?",
-                           (topic_name, rel))
-            report["removed"] += 1
+                _index_one_file(db, topic_dir, rel, kind, path, ts,
+                                report, seen)
+        _remove_stale_files(db, seen, report)
     except sqlite3.Error as exc:
         report["status"] = "error"
         report["errors"].append({"topic": "*", "rel": "*",

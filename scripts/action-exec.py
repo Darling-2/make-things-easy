@@ -81,6 +81,56 @@ def load_rules() -> dict:
         return {}
 
 
+def _match_tokens(argv: list[str], pat: list[str], binds: dict[str, str]) -> bool:
+    """逐 token 匹配；占位符（整 token 或内嵌）提取进 binds。"""
+    for tok, want in zip(argv, pat):
+        if "{" in want and "}" in want:
+            # 支持整 token 占位（{unit}）和内嵌占位（--vacuum-size={size}）
+            rx = "^" + re.sub(r"\{[a-z_]+\}", "(.+?)", re.escape(want)
+                              .replace(r"\{", "{").replace(r"\}", "}")) + "$"
+            m = re.match(rx, tok)
+            if not m:
+                return False
+            names = re.findall(r"\{([a-z_]+)\}", want)
+            for n, v in zip(names, m.groups()):
+                binds[n] = v
+        elif tok != want:
+            return False
+    return True
+
+
+def _slot_values_ok(binds: dict[str, str], slots: dict, slots_re: dict) -> bool:
+    """枚举槽位与正则槽位校验；任一项不通过即 False。
+
+    正则槽位给"数量开放、形状固定"的参数用。为什么需要：apt 包名有几十万
+    个，枚举写不下；而"任意字符串"等于没有校验（`foo;rm -rf /` 也是字符串）。
+    用户要求"自主 apt 安装"，那就得有一种既不枚举、又不放开的写法——正则正好。
+    校验分两层：这里只保证"是个合法的 Debian 包名形状"，真正拦"装了会搞坏
+    机器"的包是 priv-exec 里的 denylist（它才是唯一执行入口，形状校验过不了
+    这一层就够不着 apt）。
+    """
+    for name, allowed in slots.items():
+        if binds.get(name) not in allowed:
+            return False
+    for name, pat_re in slots_re.items():
+        v = binds.get(name)
+        try:
+            if v is None or not re.fullmatch(pat_re, v):
+                return False
+        except re.error:            # 白名单里的正则写坏了：一律拒绝
+            return False
+    return True
+
+
+def _has_undeclared_bind(pat: list[str], slots: dict, slots_re: dict,
+                         binds: dict[str, str]) -> bool:
+    # 没有声明 slots / slots_re 的占位符 = 不允许
+    declared = set(slots) | set(slots_re) | {
+        w[1:-1] for w in pat if w.startswith("{")}
+    return any(b not in slots and b not in slots_re
+               for b in binds if b in declared)
+
+
 def match_rule(argv: list[str], rules: dict) -> tuple[str, dict, dict]:
     """返回 (rule_id, rule, binds)；不匹配返回 ("", {}, {})。"""
     for rid, r in rules.items():
@@ -90,55 +140,13 @@ def match_rule(argv: list[str], rules: dict) -> tuple[str, dict, dict]:
         if len(argv) != len(pat):
             continue
         binds: dict[str, str] = {}
-        ok = True
-        for tok, want in zip(argv, pat):
-            if "{" in want and "}" in want:
-                # 支持整 token 占位（{unit}）和内嵌占位（--vacuum-size={size}）
-                rx = "^" + re.sub(r"\{[a-z_]+\}", "(.+?)", re.escape(want)
-                                  .replace(r"\{", "{").replace(r"\}", "}")) + "$"
-                m = re.match(rx, tok)
-                if not m:
-                    ok = False
-                    break
-                names = re.findall(r"\{([a-z_]+)\}", want)
-                for n, v in zip(names, m.groups()):
-                    binds[n] = v
-            elif tok != want:
-                ok = False
-                break
-        if not ok:
+        if not _match_tokens(argv, pat, binds):
             continue
-        # 占位符取值必须在枚举里
         slots = r.get("slots") or {}
-        for name, allowed in slots.items():
-            if binds.get(name) not in allowed:
-                ok = False
-                break
-        if not ok:
-            continue
-        # **正则槽位**：给"数量开放、形状固定"的参数用。
-        #
-        # 为什么需要：apt 包名有几十万个，枚举写不下；而"任意字符串"等于没有
-        # 校验（`foo;rm -rf /` 也是字符串）。用户要求"自主 apt 安装"，那就得
-        # 有一种既不枚举、又不放开的写法——正则正好。
-        # 校验分两层：这里只保证"是个合法的 Debian 包名形状"，
-        # 真正拦"装了会搞坏机器"的包是 priv-exec 里的 denylist（它才是
-        # 唯一执行入口，形状校验过不了这一层就够不着 apt）。
         slots_re = r.get("slots_re") or {}
-        for name, pat_re in slots_re.items():
-            v = binds.get(name)
-            try:
-                if v is None or not re.fullmatch(pat_re, v):
-                    ok = False
-                    break
-            except re.error:            # 白名单里的正则写坏了：一律拒绝
-                ok = False
-                break
-        if not ok:
+        if not _slot_values_ok(binds, slots, slots_re):
             continue
-        # 没有声明 slots / slots_re 的占位符 = 不允许
-        declared = set(slots) | set(slots_re) | {w[1:-1] for w in pat if w.startswith("{")}
-        if any(b not in slots and b not in slots_re for b in binds if b in declared):
+        if _has_undeclared_bind(pat, slots, slots_re, binds):
             continue
         return rid, r, binds
     return "", {}, {}

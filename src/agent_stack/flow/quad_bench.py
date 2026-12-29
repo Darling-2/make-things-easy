@@ -432,6 +432,105 @@ def _run_order(tasks: list, arms: list[str], reps: int) -> list[tuple]:
     return order
 
 
+def _setup_task_files(ws: Path, task: dict) -> str:
+    """写 setup_files；路径逃逸时返回失败原因（并中止后续文件写入）。"""
+    failure = ""
+    for rel, content in (task.get("setup_files") or {}).items():
+        target = (ws / rel).resolve()
+        if not str(target).startswith(str(ws.resolve())):
+            failure = f"setup_files 路径逃逸：{rel!r}"
+            break
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+    return failure
+
+
+def _run_adapter(ws: Path, cmd: str, wall_s: float):
+    """执行 adapter；返回 (failure, censored)。超时记 censored。"""
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=ws,
+            timeout=float(wall_s),
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            return (f"adapter rc={proc.returncode}: "
+                    f"{proc.stderr[-200:]}", False)
+    except subprocess.TimeoutExpired:
+        return "adapter timeout", True
+    return "", False
+
+
+def _read_usage(ws: Path) -> dict:
+    """读 bench_usage.json；缺失或 JSON 损坏都按空用量处理。"""
+    usage = {}
+    usage_file = ws / "bench_usage.json"
+    if usage_file.is_file():
+        try:
+            usage = json.loads(usage_file.read_text(encoding="utf-8"))
+        except ValueError:
+            usage = {}
+    return usage
+
+
+def _apply_budget(*, tokens, tool_calls, wall_s, cap: float,
+                  budget: dict, failure: str, censored: bool):
+    """逐题预算硬执法：超支标记 censored 并追加失败原因（不覆盖已有原因）。"""
+    if tokens is not None and tokens > cap:
+        censored = True
+        failure = failure or (
+            f"budget_exceeded tokens={tokens}>{int(cap)}")
+    if tool_calls is not None and tool_calls > float(budget["tool_calls"]):
+        censored = True
+        failure = failure or (
+            f"budget_exceeded tool_calls={tool_calls}"
+            f">{budget['tool_calls']}")
+    if wall_s > float(budget["wall_s"]):
+        censored = True
+        failure = failure or "budget_exceeded wall_s"
+    return failure, censored
+
+
+def _run_hidden_acceptance(ws: Path, task: dict):
+    """运行隐藏验收命令；任一非零即失败并停止，返回 (passed, failure)。"""
+    passed = True
+    failure = ""
+    for verify_cmd in _hidden_cmds(task):
+        verify = subprocess.run(
+            verify_cmd, shell=True, cwd=ws,
+            timeout=120, capture_output=True, text=True)
+        if verify.returncode != 0:
+            passed = False
+            failure = "hidden_acceptance_failed"
+            break
+    return passed, failure
+
+
+def _build_result_row(*, rep, task, arm, passed: bool, tokens, wall_s,
+                      tool_calls, usage: dict, failure: str,
+                      censored: bool, cap: float, budget: dict) -> dict:
+    return {
+        "schema": "quad_bench_result_v1", "task_id": task["id"],
+        "family": task["family"], "arm": arm, "mode": "command",
+        "difficulty": str(task.get("difficulty") or ""),
+        "rep": rep, "score": 1.0 if passed else 0.0,
+        "passed": passed, "tokens": tokens, "wall_s": wall_s,
+        "tool_calls": tool_calls,
+        "model": usage.get("model", "unknown"),
+        "supply_snapshot": usage.get("supply_snapshot", "unknown"),
+        "usage_source": "self_reported" if usage else "missing",
+        "usage_unknown": tokens is None,
+        "fake": False,
+        "hidden_acceptance_passed": (passed if not failure
+                                     or failure == "hidden_acceptance_failed"
+                                     else None),
+        "budget_tokens": int(cap),
+        "token_usage_known": tokens is not None,
+        "censored": censored, "capability_claim": False,
+        "budget": {**budget, "tokens": int(cap)},
+        "failure_reason": failure,
+    }
+
+
 def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]:
     """真实外部 adapter：隔离工作区、隐藏验收后置、预算硬执法。
 
@@ -450,13 +549,7 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
         censored = False
         with tempfile.TemporaryDirectory(prefix="quad-bench-") as td:
             ws = Path(td)
-            for rel, content in (task.get("setup_files") or {}).items():
-                target = (ws / rel).resolve()
-                if not str(target).startswith(str(ws.resolve())):
-                    failure = f"setup_files 路径逃逸：{rel!r}"
-                    break
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(str(content), encoding="utf-8")
+            failure = _setup_task_files(ws, task)
             prompt_file = ws / "prompt.md"
             prompt_file.write_text(_task_prompt(task), encoding="utf-8")
             cmd = (adapter_cmd.replace("{arm}", arm)
@@ -464,24 +557,9 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
                    .replace("{workspace}", str(ws))
                    .replace("{prompt_file}", str(prompt_file)))
             if not failure:
-                try:
-                    proc = subprocess.run(
-                        cmd, shell=True, cwd=ws,
-                        timeout=float(budget["wall_s"]),
-                        capture_output=True, text=True)
-                    if proc.returncode != 0:
-                        failure = (f"adapter rc={proc.returncode}: "
-                                   f"{proc.stderr[-200:]}")
-                except subprocess.TimeoutExpired:
-                    failure = "adapter timeout"
-                    censored = True
-            usage = {}
-            usage_file = ws / "bench_usage.json"
-            if usage_file.is_file():
-                try:
-                    usage = json.loads(usage_file.read_text(encoding="utf-8"))
-                except ValueError:
-                    usage = {}
+                failure, censored = _run_adapter(
+                    ws, cmd, float(budget["wall_s"]))
+            usage = _read_usage(ws)
             tokens = usage.get("tokens") if _is_number(usage.get("tokens")) else None
             tool_calls = (usage.get("tool_calls")
                           if _is_number(usage.get("tool_calls")) else None)
@@ -489,50 +567,16 @@ def command_run(manifest: dict, arms: list[str], adapter_cmd: str) -> list[dict]
             # 预算硬执法：超支不截断成“刚好达标”，如实 censored+失败。
             # 逐题难度帽优先于 manifest 全局帽（两臂同帽）。
             cap = float(task.get("budget_tokens") or budget["tokens"])
-            if tokens is not None and tokens > cap:
-                censored = True
-                failure = failure or (
-                    f"budget_exceeded tokens={tokens}>{int(cap)}")
-            if tool_calls is not None and tool_calls > float(budget["tool_calls"]):
-                censored = True
-                failure = failure or (
-                    f"budget_exceeded tool_calls={tool_calls}"
-                    f">{budget['tool_calls']}")
-            if wall_s > float(budget["wall_s"]):
-                censored = True
-                failure = failure or "budget_exceeded wall_s"
+            failure, censored = _apply_budget(
+                tokens=tokens, tool_calls=tool_calls, wall_s=wall_s,
+                cap=cap, budget=budget, failure=failure, censored=censored)
             passed = False
             if not failure:
-                passed = True
-                for verify_cmd in _hidden_cmds(task):
-                    verify = subprocess.run(
-                        verify_cmd, shell=True, cwd=ws,
-                        timeout=120, capture_output=True, text=True)
-                    if verify.returncode != 0:
-                        passed = False
-                        failure = "hidden_acceptance_failed"
-                        break
-            rows.append({
-                "schema": "quad_bench_result_v1", "task_id": task["id"],
-                "family": task["family"], "arm": arm, "mode": "command",
-                "difficulty": str(task.get("difficulty") or ""),
-                "rep": rep, "score": 1.0 if passed else 0.0,
-                "passed": passed, "tokens": tokens, "wall_s": wall_s,
-                "tool_calls": tool_calls,
-                "model": usage.get("model", "unknown"),
-                "supply_snapshot": usage.get("supply_snapshot", "unknown"),
-                "usage_source": "self_reported" if usage else "missing",
-                "usage_unknown": tokens is None,
-                "fake": False,
-                "hidden_acceptance_passed": (passed if not failure
-                                             or failure == "hidden_acceptance_failed"
-                                             else None),
-                "budget_tokens": int(cap),
-                "token_usage_known": tokens is not None,
-                "censored": censored, "capability_claim": False,
-                "budget": {**budget, "tokens": int(cap)},
-                "failure_reason": failure,
-            })
+                passed, failure = _run_hidden_acceptance(ws, task)
+            rows.append(_build_result_row(
+                rep=rep, task=task, arm=arm, passed=passed, tokens=tokens,
+                wall_s=wall_s, tool_calls=tool_calls, usage=usage,
+                failure=failure, censored=censored, cap=cap, budget=budget))
     return rows
 
 

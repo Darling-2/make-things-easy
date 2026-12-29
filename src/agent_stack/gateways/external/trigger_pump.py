@@ -72,6 +72,85 @@ def _slot_for(cfg: TR.TriggerConfig, now: datetime) -> str:
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def _parse_last_run(raw_last):
+    """状态里的时间坏了当从未跑过（时隙键仍防重复建账）。"""
+    if not raw_last:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw_last).replace("Z", "+00:00"))
+    except ValueError:  # noqa: swallow（状态里的时间坏了当从未跑过：时隙键仍防重复建账）
+        return None
+
+
+def _schedule_decision(cfg, now, last, last_runs):
+    """判定 schedule 型触发的时隙与是否跳过。
+
+    返回 (slot, skip_reason)：skip_reason 非 None 表示本轮应跳过并记录原因；
+    为 None 时 slot 可派发。
+    """
+    if cfg.interval_minutes > 0:
+        slot = _slot_for(cfg, now)
+        if last_runs.get(cfg.name) == slot:
+            return slot, f"时隙 {slot} 已派发"
+        if not TR.is_due(cfg, last_run=last, now=now):
+            return slot, "未到期"
+        return slot, None
+    if cfg.cron.strip():
+        # cron 型：时隙 = 最近触发时刻（本地时间），幂等
+        # 与间隔型同口径。表达式非法抛 CronError 进 errors 明说，不跳过装没事。
+        cron = CRON.parse(cfg.cron)
+        due = CRON.due_slot(cron, now, last_run=last)
+        if due is None:
+            prev = CRON.prev_at_or_before(cron, now)
+            if last is not None:
+                reason = f"时隙 {prev.isoformat()} 已派发"
+            else:
+                reason = (f"未到期（最近时隙 {prev.isoformat()} "
+                          "在首次补派窗口外，下次 "
+                          f"{CRON.next_after(cron, now).isoformat()}）")
+            return None, reason
+        slot = due.isoformat()
+        if last_runs.get(cfg.name) == slot:
+            return slot, f"时隙 {slot} 已派发"
+        return slot, None
+    return None, "schedule 未配 interval_minutes/cron，无从判定到期"
+
+
+def _handle_config(cfg, *, now, store, last_runs, summary) -> bool:
+    """处理单个触发源；返回是否更新了 last_run（脏标记）。"""
+    if cfg.kind == TR.SCHEDULE:
+        last = _parse_last_run(last_runs.get(cfg.name))
+        slot, skip_reason = _schedule_decision(cfg, now, last, last_runs)
+        if skip_reason is not None:
+            summary["skipped"].append(
+                {"trigger": cfg.name, "reason": skip_reason})
+            return False
+        req, result = TR.dispatch_event(
+            cfg, {"slot": slot}, store=store)
+        row = {"trigger": cfg.name, "slot": slot,
+               "ok": bool(result and result.ok),
+               "topic": result.topic if result else "",
+               "created": bool(result and result.created),
+               "error": result.error if result else ""}
+        summary["dispatched"].append(row)
+        if result and result.ok:
+            last_runs[cfg.name] = slot
+            return True
+        return False
+    if cfg.kind == TR.FILE_DROP:
+        for req, result in TR.dispatch_file_drop(cfg, store=store):
+            summary["dispatched"].append(
+                {"trigger": cfg.name, "file": req.meta.get("path", ""),
+                 "ok": bool(result.ok), "topic": result.topic,
+                 "created": bool(result.created),
+                 "error": result.error})
+        return False
+    summary["skipped"].append(
+        {"trigger": cfg.name,
+         "reason": f"{cfg.kind} 由 HTTP 路由喂事件，泵不处理"})
+    return False
+
+
 def pump_once(*, now: datetime | None = None,
               config_path: Path | str | None = None,
               state_path: Path | str | None = None,
@@ -93,77 +172,9 @@ def pump_once(*, now: datetime | None = None,
     dirty = False
     for cfg in configs:
         try:
-            if cfg.kind == TR.SCHEDULE:
-                last = None
-                raw_last = last_runs.get(cfg.name)
-                if raw_last:
-                    try:
-                        last = datetime.fromisoformat(
-                            str(raw_last).replace("Z", "+00:00"))
-                    except ValueError:  # noqa: swallow（状态里的时间坏了当从未跑过：时隙键仍防重复建账）
-                        last = None
-                if cfg.interval_minutes > 0:
-                    slot = _slot_for(cfg, now)
-                    if last_runs.get(cfg.name) == slot:
-                        summary["skipped"].append(
-                            {"trigger": cfg.name,
-                             "reason": f"时隙 {slot} 已派发"})
-                        continue
-                    if not TR.is_due(cfg, last_run=last, now=now):
-                        summary["skipped"].append(
-                            {"trigger": cfg.name, "reason": "未到期"})
-                        continue
-                elif cfg.cron.strip():
-                    # cron 型：时隙 = 最近触发时刻（本地时间），幂等
-                    # 与间隔型同口径。表达式非法抛 CronError 进
-                    # errors 明说，不跳过装没事。
-                    cron = CRON.parse(cfg.cron)
-                    due = CRON.due_slot(cron, now, last_run=last)
-                    if due is None:
-                        prev = CRON.prev_at_or_before(cron, now)
-                        if last is not None:
-                            reason = f"时隙 {prev.isoformat()} 已派发"
-                        else:
-                            reason = (f"未到期（最近时隙 {prev.isoformat()} "
-                                      "在首次补派窗口外，下次 "
-                                      f"{CRON.next_after(cron, now).isoformat()}）")
-                        summary["skipped"].append(
-                            {"trigger": cfg.name, "reason": reason})
-                        continue
-                    slot = due.isoformat()
-                    if last_runs.get(cfg.name) == slot:
-                        summary["skipped"].append(
-                            {"trigger": cfg.name,
-                             "reason": f"时隙 {slot} 已派发"})
-                        continue
-                else:
-                    summary["skipped"].append(
-                        {"trigger": cfg.name,
-                         "reason": "schedule 未配 interval_minutes/cron，"
-                                   "无从判定到期"})
-                    continue
-                req, result = TR.dispatch_event(
-                    cfg, {"slot": slot}, store=store)
-                row = {"trigger": cfg.name, "slot": slot,
-                       "ok": bool(result and result.ok),
-                       "topic": result.topic if result else "",
-                       "created": bool(result and result.created),
-                       "error": result.error if result else ""}
-                summary["dispatched"].append(row)
-                if result and result.ok:
-                    last_runs[cfg.name] = slot
-                    dirty = True
-            elif cfg.kind == TR.FILE_DROP:
-                for req, result in TR.dispatch_file_drop(cfg, store=store):
-                    summary["dispatched"].append(
-                        {"trigger": cfg.name, "file": req.meta.get("path", ""),
-                         "ok": bool(result.ok), "topic": result.topic,
-                         "created": bool(result.created),
-                         "error": result.error})
-            else:
-                summary["skipped"].append(
-                    {"trigger": cfg.name,
-                     "reason": f"{cfg.kind} 由 HTTP 路由喂事件，泵不处理"})
+            if _handle_config(cfg, now=now, store=store,
+                              last_runs=last_runs, summary=summary):
+                dirty = True
         except Exception as exc:  # noqa: BLE001
             # 单源失败不连坐其余源，但必须进汇总明说，不静默吞。
             summary["errors"].append(

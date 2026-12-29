@@ -77,6 +77,64 @@ def auth_headers(headers: dict | None = None,
     return out
 
 
+def _resolve_stall_s(stall_s: float | None) -> float:
+    """未显式给 stall 时读环境变量；非法值退回 120s。"""
+    if stall_s is not None:
+        return stall_s
+    try:
+        return float(os.environ.get(
+            "AGENT_STACK_API_STREAM_STALL_S", "120") or 0)
+    except ValueError:
+        return 120.0
+
+
+def _maybe_read_sse(resp, *, status: int, ctype: str, want_stream: bool,
+                    stall_s: float, ttft_timeout_s: float, deadline: float,
+                    on_meta: dict | None):
+    """命中 SSE 响应时读取并聚合；未命中（返回 None）则走普通整段读取。
+
+    命中时的返回形状与 post_json 一致（含错误三元组）。
+    """
+    if not (status == 200 and (want_stream or "text/event-stream" in ctype)
+            and "text/event-stream" in ctype):
+        return None
+    from agent_stack.ports import sse as _SSE
+    data, err, meta = _SSE.read_sse(
+        resp, stall_s=float(stall_s or 0),
+        ttft_timeout_s=float(ttft_timeout_s or 0),
+        deadline=deadline)
+    if on_meta is not None:
+        on_meta.update(meta)
+    if err:
+        return status, None, err
+    return status, data, ""
+
+
+def _http_error_result(exc: urllib.error.HTTPError) -> tuple[int, dict | None, str]:
+    """把 HTTPError 转成带响应体摘要和 Retry-After 冷却的错误三元组。"""
+    detail = ""
+    try:
+        detail = exc.read(2000).decode("utf-8", "replace")
+    except OSError:  # noqa: swallow（错误响应体读不到：状态码本身已足够定位）
+        detail = ""
+    ra = _retry_after_s(getattr(exc, "headers", None))
+    cool = f" cool={ra}" if ra else ""
+    return int(exc.code or 0), None, f"HTTP {exc.code}{cool}：{detail[:1200]}"
+
+
+def _parse_json_body(status: int, raw: bytes) -> tuple[int, dict | None, str]:
+    """响应体大小上限检查 + JSON 解析 + 对象类型检查。"""
+    if len(raw) > MAX_BODY:
+        return status, None, f"响应超过 {MAX_BODY} 字节上限"
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as exc:
+        return status, None, f"响应不是合法 JSON：{exc}"
+    if not isinstance(data, dict):
+        return status, None, "响应不是 JSON 对象"
+    return status, data, ""
+
+
 def post_json(endpoint: str, payload: dict, *, headers: dict | None = None,
               timeout: float = 600.0, stall_s: float | None = None,
               ttft_timeout_s: float = 0.0,
@@ -100,12 +158,7 @@ def post_json(endpoint: str, payload: dict, *, headers: dict | None = None,
                  "Accept": ("text/event-stream" if payload.get("stream")
                             else "application/json"), **(headers or {})})
     want_stream = bool(payload.get("stream"))
-    if stall_s is None:
-        try:
-            stall_s = float(os.environ.get(
-                "AGENT_STACK_API_STREAM_STALL_S", "120") or 0)
-        except ValueError:
-            stall_s = 120.0
+    stall_s = _resolve_stall_s(stall_s)
     started = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
@@ -116,45 +169,24 @@ def post_json(endpoint: str, payload: dict, *, headers: dict | None = None,
                 ctype = str(hdrs.get("Content-Type") or "").lower()
             except Exception:  # noqa: swallow（读不到 Content-Type 时按 payload 意图判断）
                 ctype = ""
-            if status == 200 and (want_stream or "text/event-stream" in ctype) \
-                    and "text/event-stream" in ctype:
-                from agent_stack.ports import sse as _SSE
-                data, err, meta = _SSE.read_sse(
-                    resp, stall_s=float(stall_s or 0),
-                    ttft_timeout_s=float(ttft_timeout_s or 0),
-                    deadline=started + float(timeout or 600))
-                if on_meta is not None:
-                    on_meta.update(meta)
-                if err:
-                    return status, None, err
-                return status, data, ""
+            sse_result = _maybe_read_sse(
+                resp, status=status, ctype=ctype, want_stream=want_stream,
+                stall_s=stall_s, ttft_timeout_s=ttft_timeout_s,
+                deadline=started + float(timeout or 600), on_meta=on_meta)
+            if sse_result is not None:
+                return sse_result
             raw = resp.read(MAX_BODY + 1)
             if want_stream and status == 200:
                 # 网关忽略了 stream 仍回整段 JSON：按非流式正常处理，不报错
                 if on_meta is not None:
                     on_meta["stream"] = False
     except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read(2000).decode("utf-8", "replace")
-        except OSError:  # noqa: swallow（错误响应体读不到：状态码本身已足够定位）
-            detail = ""
-        ra = _retry_after_s(getattr(exc, "headers", None))
-        cool = f" cool={ra}" if ra else ""
-        return int(exc.code or 0), None, f"HTTP {exc.code}{cool}：{detail[:1200]}"
+        return _http_error_result(exc)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return 0, None, f"HTTP 请求失败：{type(exc).__name__}: {exc}"
     except ValueError as exc:  # 非法 URL 等配置错误
         return 0, None, f"HTTP 请求配置错误：{exc}"
-    if len(raw) > MAX_BODY:
-        return status, None, f"响应超过 {MAX_BODY} 字节上限"
-    try:
-        data = json.loads(raw.decode("utf-8", "replace"))
-    except ValueError as exc:
-        return status, None, f"响应不是合法 JSON：{exc}"
-    if not isinstance(data, dict):
-        return status, None, "响应不是 JSON 对象"
-    return status, data, ""
+    return _parse_json_body(status, raw)
 
 
 def openai_content(data: dict) -> tuple[str, str]:

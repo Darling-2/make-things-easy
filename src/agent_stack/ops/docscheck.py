@@ -36,6 +36,73 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _collect_subcommands(binf: Path):
+    """从 bin/agent-stack 源码正则提取子命令集合；读失败或为空返回 None。"""
+    try:
+        src = binf.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+    subs: set[str] = set()
+    for line in src.splitlines():
+        m = re.match(r"^\s{2}([a-z][a-z0-9|_-]*)\)", line)
+        if m:
+            subs.update(x for x in m.group(1).split("|") if x)
+    return subs or None
+
+
+def _collect_real_flags(binf: Path) -> set[str]:
+    """从 --help 输出提取真实选项；跑不动时返回空集（跳过选项核对）。"""
+    flags: set[str] = set()
+    try:
+        r = PEXEC.run([str(binf), "--help"], capture_output=True, text=True, timeout=20)
+        flags = set(re.findall(r"--[a-z][a-z0-9-]+", (r.stdout or "") + (r.stderr or "")))
+    except Exception:  # noqa: BLE001  # noqa: swallow（--help 跑不动就留空 flags：下面 `if flags:` 整段跳过，不误报也不假通过）
+        pass
+    return flags
+
+
+def _scan_one_doc(f: Path, subs: set[str], flags: set[str],
+                  limit: int, out: list[dict]) -> bool:
+    """核对单个文档的子命令与选项；达到上限返回 True（调用方提前收尾）。"""
+    try:
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:  # noqa: BLE001  # noqa: swallow（单个文档读不到就跳过它，其余 md 照样核对）
+        return False
+    for i, line in enumerate(lines, 1):
+        for m in re.finditer(r"(?:\./)?bin/agent-stack\s+([a-z][a-z0-9-]*)", line):
+            sub = m.group(1)
+            if sub in subs or sub in ("--help",):
+                continue
+            out.append({
+                "id": "docs-mismatch",
+                "severity": "low",
+                "title": f"文档里的子命令 `{sub}` 不存在（{f.name}:{i}）",
+                "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
+                            f"但 bin/agent-stack 只支持：{', '.join(sorted(subs))}",
+                "measurable": f"grep -n 'bin/agent-stack {sub}' docs/{f.name} 无输出；"
+                              "且 ./bin/agent-stack --help 仍正常",
+            })
+            if len(out) >= limit:
+                return True
+        if flags:
+            for m in re.finditer(r"bin/agent-stack[^`\n]*?(--[a-z][a-z0-9-]+)", line):
+                flag = m.group(1)
+                if flag in flags or flag in ("--help", "--version"):
+                    continue
+                out.append({
+                    "id": "docs-mismatch",
+                    "severity": "low",
+                    "title": f"文档里的选项 `{flag}` 不存在（{f.name}:{i}）",
+                    "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
+                                f"但 --help 里没有 {flag}（实际选项：{', '.join(sorted(flags))[:200]}）",
+                    "measurable": f"grep -n '{flag}' docs/{f.name} 无输出；"
+                                  "且 ./bin/agent-stack --help 仍正常",
+                })
+                if len(out) >= limit:
+                    return True
+    return False
+
+
 def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
     """找出文档里写的、实际不成立的命令/参数。
 
@@ -58,67 +125,17 @@ def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
     if not binf.exists():
         out += stale_doc_paths(limit, stack=base)
         return out
-    try:
-        src = binf.read_text(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
+    subs = _collect_subcommands(binf)
+    if subs is None:
         out += stale_doc_paths(limit, stack=base)
         return out
-
-    subs: set[str] = set()
-    for line in src.splitlines():
-        m = re.match(r"^\s{2}([a-z][a-z0-9|_-]*)\)", line)
-        if m:
-            subs.update(x for x in m.group(1).split("|") if x)
-    if not subs:
-        out += stale_doc_paths(limit, stack=base)
-        return out
-
     # 真实选项：从 --help 输出里取，避免把注释里的示例当成事实
-    flags: set[str] = set()
-    try:
-        r = PEXEC.run([str(binf), "--help"], capture_output=True, text=True, timeout=20)
-        flags = set(re.findall(r"--[a-z][a-z0-9-]+", (r.stdout or "") + (r.stderr or "")))
-    except Exception:  # noqa: BLE001  # noqa: swallow（--help 跑不动就留空 flags：下面 `if flags:` 整段跳过，不误报也不假通过）
-        pass
+    flags = _collect_real_flags(binf)
 
     docs = base / "docs"
     for f in sorted(docs.glob("*.md")):
-        try:
-            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
-        except Exception:  # noqa: BLE001  # noqa: swallow（单个文档读不到就跳过它，其余 md 照样核对）
-            continue
-        for i, line in enumerate(lines, 1):
-            for m in re.finditer(r"(?:\./)?bin/agent-stack\s+([a-z][a-z0-9-]*)", line):
-                sub = m.group(1)
-                if sub in subs or sub in ("--help",):
-                    continue
-                out.append({
-                    "id": "docs-mismatch",
-                    "severity": "low",
-                    "title": f"文档里的子命令 `{sub}` 不存在（{f.name}:{i}）",
-                    "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
-                                f"但 bin/agent-stack 只支持：{', '.join(sorted(subs))}",
-                    "measurable": f"grep -n 'bin/agent-stack {sub}' docs/{f.name} 无输出；"
-                                  "且 ./bin/agent-stack --help 仍正常",
-                })
-                if len(out) >= limit:
-                    return out
-            if flags:
-                for m in re.finditer(r"bin/agent-stack[^`\n]*?(--[a-z][a-z0-9-]+)", line):
-                    flag = m.group(1)
-                    if flag in flags or flag in ("--help", "--version"):
-                        continue
-                    out.append({
-                        "id": "docs-mismatch",
-                        "severity": "low",
-                        "title": f"文档里的选项 `{flag}` 不存在（{f.name}:{i}）",
-                        "evidence": f"{f.name}:{i} 写着 `{line.strip()[:110]}`，"
-                                    f"但 --help 里没有 {flag}（实际选项：{', '.join(sorted(flags))[:200]}）",
-                        "measurable": f"grep -n '{flag}' docs/{f.name} 无输出；"
-                                      "且 ./bin/agent-stack --help 仍正常",
-                    })
-                    if len(out) >= limit:
-                        return out
+        if _scan_one_doc(f, subs, flags, limit, out):
+            return out
     out += stale_doc_paths(limit - len(out), stack=base)
     return out
 

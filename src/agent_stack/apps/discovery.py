@@ -352,6 +352,75 @@ def _chat_endpoint(base_url: str) -> str:
     return str(base_url or "").rstrip("/") + suffix
 
 
+def _skipped_smoke_row(gw: dict, error: str) -> dict:
+    """构造一个 skipped 的冒烟结果行。"""
+    return {"gateway": str(gw.get("gateway") or ""),
+            "base_url": str(gw.get("base_url") or ""),
+            "status": "skipped", "model": "", "http_status": None,
+            "elapsed_s": None, "reply_ok": False,
+            "output_excerpt": "", "error": error}
+
+
+def _build_smoke_request(gw: dict, model: str, key: str):
+    """构造最小 chat 请求（密钥只进 Authorization 头）。"""
+    payload = {"model": model,
+               "messages": [{"role": "user", "content": SMOKE_PROMPT}],
+               "max_tokens": 16, "stream": False}
+    return urllib.request.Request(
+        _chat_endpoint(str(gw.get("base_url") or "")),
+        data=json.dumps(payload).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 **({"Authorization": f"Bearer {key}"} if key else {})})
+
+
+def _smoke_http_exchange(req, timeout: float, opener=None):
+    """执行冒烟请求。
+
+    成功返回 (status, body, elapsed, None, "")；HTTPError 返回
+    (code, "", elapsed, "HTTP {code}", 响应体摘录)；其它异常返回
+    (None, "", elapsed, "{异常类型}: {消息}", "")。
+    """
+    started = time.monotonic()
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            body = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        elapsed = round(time.monotonic() - started, 3)
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: swallow（错误体读不到只报状态码）
+            detail = ""
+        return int(exc.code), "", elapsed, f"HTTP {exc.code}", _excerpt(detail)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（连不上是冒烟结果）
+        elapsed = round(time.monotonic() - started, 3)
+        return None, "", elapsed, f"{type(exc).__name__}: {exc}", ""
+    return status, body, round(time.monotonic() - started, 3), None, ""
+
+
+def _parse_smoke_reply(body: str, status: int):
+    """把响应体解析成回复文本并判定成功；返回 (摘录, reply_ok, 状态, 错误)。"""
+    try:
+        data = json.loads(body)
+        content = ((data.get("choices") or [{}])[0]
+                   .get("message") or {}).get("content")
+    except Exception:  # noqa: swallow（非 JSON 响应按无回复处理并留摘录）
+        content = None
+    if isinstance(content, list):
+        content = "".join(str(part.get("text") or "")
+                          for part in content if isinstance(part, dict))
+    text = str(content or "")
+    excerpt = _excerpt(text or body)
+    reply_ok = "OK" in text.upper()
+    if status == 200 and text.strip():
+        return excerpt, reply_ok, "ok", ""
+    error = (f"HTTP {status} 但无回复内容" if status == 200
+             else f"HTTP {status}")
+    return excerpt, reply_ok, "failed", error
+
+
 def _smoke_gateway(gw: dict, timeout: float, *, opener=None,
                    root=None, environ=None) -> dict:
     """一个网关预设的冒烟：活网关选第一个模型发最小 chat。
@@ -366,70 +435,32 @@ def _smoke_gateway(gw: dict, timeout: float, *, opener=None,
            "elapsed_s": None, "reply_ok": False,
            "output_excerpt": "", "error": ""}
     if not gw.get("ok"):
-        row["status"] = "skipped"
-        row["error"] = "网关未响应（见 gateways 分区），不发 chat"
-        return row
+        return _skipped_smoke_row(gw, "网关未响应（见 gateways 分区），不发 chat")
     models = [str(m) for m in (gw.get("models") or []) if str(m)]
     if not models:
-        row["status"] = "skipped"
-        row["error"] = "网关活着但 /models 无模型可选"
-        return row
+        return _skipped_smoke_row(gw, "网关活着但 /models 无模型可选")
     key_env = str(gw.get("key_env") or "")
     if key_env and not gw.get("key_present"):
-        row["status"] = "skipped"
-        row["error"] = f"要密钥但 {key_env} 未配置，不发 chat"
-        return row
+        return _skipped_smoke_row(gw, f"要密钥但 {key_env} 未配置，不发 chat")
     row["model"] = models[0]
     key = (external_gateway.read_key(key_env, root=root, environ=environ)
            if key_env else "")
-    payload = {"model": row["model"],
-               "messages": [{"role": "user", "content": SMOKE_PROMPT}],
-               "max_tokens": 16, "stream": False}
-    req = urllib.request.Request(
-        _chat_endpoint(row["base_url"]),
-        data=json.dumps(payload).encode("utf-8"), method="POST",
-        headers={"Content-Type": "application/json",
-                 "Accept": "application/json",
-                 **({"Authorization": f"Bearer {key}"} if key else {})})
-    open_fn = opener or urllib.request.urlopen
-    started = time.monotonic()
-    try:
-        with open_fn(req, timeout=timeout) as resp:
-            row["http_status"] = int(getattr(resp, "status", 200) or 200)
-            body = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        row["elapsed_s"] = round(time.monotonic() - started, 3)
-        row["http_status"] = int(exc.code)
-        try:
-            detail = exc.read().decode("utf-8", "replace")
-        except Exception:  # noqa: swallow（错误体读不到只报状态码）
-            detail = ""
-        row["error"] = f"HTTP {exc.code}"
-        row["output_excerpt"] = _excerpt(detail)
+    req = _build_smoke_request(gw, row["model"], key)
+    status, body, elapsed, error, excerpt = _smoke_http_exchange(
+        req, timeout, opener=opener)
+    row["elapsed_s"] = elapsed
+    if error is not None:
+        row["http_status"] = status
+        row["error"] = error
+        row["output_excerpt"] = excerpt
         return row
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（连不上是冒烟结果）
-        row["elapsed_s"] = round(time.monotonic() - started, 3)
-        row["error"] = f"{type(exc).__name__}: {exc}"
-        return row
-    row["elapsed_s"] = round(time.monotonic() - started, 3)
-    try:
-        data = json.loads(body)
-        content = ((data.get("choices") or [{}])[0]
-                   .get("message") or {}).get("content")
-    except Exception:  # noqa: swallow（非 JSON 响应按无回复处理并留摘录）
-        content = None
-    if isinstance(content, list):
-        content = "".join(str(part.get("text") or "")
-                          for part in content if isinstance(part, dict))
-    text = str(content or "")
-    row["output_excerpt"] = _excerpt(text or body)
-    row["reply_ok"] = "OK" in text.upper()
-    if row["http_status"] == 200 and text.strip():
-        row["status"] = "ok"
-    else:
-        row["error"] = (f"HTTP {row['http_status']} 但无回复内容"
-                        if row["http_status"] == 200
-                        else f"HTTP {row['http_status']}")
+    row["http_status"] = status
+    excerpt, reply_ok, state, parse_error = _parse_smoke_reply(body, status)
+    row["output_excerpt"] = excerpt
+    row["reply_ok"] = reply_ok
+    row["status"] = state
+    if parse_error:
+        row["error"] = parse_error
     return row
 
 

@@ -122,6 +122,27 @@ def _skipped(rel: str) -> bool:
     return name in SKIP_FILES or name.endswith(".pyc")
 
 
+def _iter_walk_entry(ws_dir: Path, base: str, name: str, UA):
+    """os.walk 中单个条目：安全校验后产出 ``(rel, path, error)``。
+
+    目录（含符号链接/junction）跳过且不产出；读取或越界异常产出 error
+    三元组。``relative_to`` 在校验 try 之外，其 ValueError 由外层统一兜底。
+    """
+    p = Path(base) / name
+    sub = p.relative_to(ws_dir).as_posix()
+    try:
+        UA._path(ws_dir, sub)
+        if p.is_dir() and not p.is_symlink() \
+                and not getattr(p, "is_junction", lambda: False)():
+            return
+        if not p.is_file():
+            return
+        if not _skipped(sub):
+            yield sub, p, ""
+    except (OSError, ValueError) as exc:
+        yield sub, None, f"{type(exc).__name__}: {exc}"
+
+
 def _iter_files(ws_dir: Path, rel: str):
     """安全展开 write_set；链接/越界/非普通文件直接拒绝，不静默跟随。
 
@@ -141,19 +162,7 @@ def _iter_files(ws_dir: Path, rel: str):
                 dirnames.sort()
                 filenames.sort()
                 for name in dirnames + filenames:
-                    p = Path(base) / name
-                    sub = p.relative_to(ws_dir).as_posix()
-                    try:
-                        UA._path(ws_dir, sub)
-                        if p.is_dir() and not p.is_symlink() \
-                                and not getattr(p, "is_junction", lambda: False)():
-                            continue
-                        if not p.is_file():
-                            continue
-                        if not _skipped(sub):
-                            yield sub, p, ""
-                    except (OSError, ValueError) as exc:
-                        yield sub, None, f"{type(exc).__name__}: {exc}"
+                    yield from _iter_walk_entry(ws_dir, base, name, UA)
         elif src.is_file() and not _skipped(rel):
             yield rel, src, ""
     except (OSError, ValueError) as exc:
@@ -255,6 +264,51 @@ def _prune(dest: Path, keep: set[str], old: set[str]) -> int:
                 except OSError:  # noqa: swallow（非空/无权限：留着）
                     pass
     return removed
+
+
+def _meta_str(meta: dict, key: str) -> str:
+    return str(meta.get(key) or "")
+
+
+def _meta_goal(meta: dict, t) -> str:
+    return str(meta.get("goal") or t.goal or "")
+
+
+def _meta_phase(meta: dict, t) -> str:
+    return str(meta.get("phase") or t.phase or "")
+
+
+def _meta_tag_str(meta: dict, key: str) -> str:
+    tag = meta.get("tag")
+    return str((tag or {}).get(key) or "")
+
+
+def _meta_source_epic(meta: dict) -> str:
+    delivery = meta.get("delivery")
+    if not isinstance(delivery, dict):
+        return ""
+    return str(delivery.get("source_epic") or "")
+
+
+def _meta_rounds(meta: dict) -> dict:
+    return {k: int(v) for k, v in (meta.get("rounds") or {}).items()
+            if isinstance(v, (int, float)) and k != "infra_streak"}
+
+
+def _workstream_entries(wss: list) -> list[dict]:
+    return [{"id": w.id, "part": str(w.part or ""),
+             "agent": w.agent, "state": w.state,
+             "rounds": int(w.rounds or 0),
+             "model": str(w.model or ""),
+             "files": [str(x) for x in (w.write_set or [])],
+             "evidence": str(w.evidence or "")[:240]}
+            for w in wss]
+
+
+def _scorecard_manifest_field(card, card_entry):
+    if card_entry and isinstance(card, dict):
+        return {**card, "file": card_entry}
+    return None
 
 
 class _DeliveryCollector:
@@ -744,26 +798,18 @@ class _DeliveryCollector:
         return {
             "version": 2,
             "topic": self.topic,
-            "goal": str(meta.get("goal") or self.t.goal or ""),
-            "phase": str(meta.get("phase") or self.t.phase or ""),
-            "origin": str((meta.get("tag") or {}).get("origin") or ""),
-            "submitted_by": str((meta.get("tag") or {}).get("submitted_by") or ""),
-            "source_epic": str(meta.get("delivery", {}).get("source_epic")
-                               or "") if isinstance(meta.get("delivery"), dict) else "",
-            "created_at": str(meta.get("created_at") or ""),
-            "closed_at": str(meta.get("updated_at") or ""),
-            "closed_reason": str(meta.get("closed_reason") or ""),
-            "rounds": {k: int(v) for k, v in (meta.get("rounds") or {}).items()
-                       if isinstance(v, (int, float)) and k != "infra_streak"},
+            "goal": _meta_goal(meta, self.t),
+            "phase": _meta_phase(meta, self.t),
+            "origin": _meta_tag_str(meta, "origin"),
+            "submitted_by": _meta_tag_str(meta, "submitted_by"),
+            "source_epic": _meta_source_epic(meta),
+            "created_at": _meta_str(meta, "created_at"),
+            "closed_at": _meta_str(meta, "updated_at"),
+            "closed_reason": _meta_str(meta, "closed_reason"),
+            "rounds": _meta_rounds(meta),
             "audit": audit or None,
             "verify": self.verify,
-            "workstreams": [{"id": w.id, "part": str(w.part or ""),
-                             "agent": w.agent, "state": w.state,
-                             "rounds": int(w.rounds or 0),
-                             "model": str(w.model or ""),
-                             "files": [str(x) for x in (w.write_set or [])],
-                             "evidence": str(w.evidence or "")[:240]}
-                            for w in self.wss],
+            "workstreams": _workstream_entries(self.wss),
             "files": self.files,
             "missing": self.missing,
             "completeness": completeness,
@@ -771,8 +817,7 @@ class _DeliveryCollector:
             "report": self.report_entry or None,
             "brief": brief_summary(brief) if brief else None,
             "brief_file": brief_entry,
-            "scorecard": ({**card, "file": card_entry}
-                          if card_entry and isinstance(card, dict) else None),
+            "scorecard": _scorecard_manifest_field(card, card_entry),
             "result": None,
             "commit": _git_head(self.ws_dir),
             "dir": str(self.dest),
@@ -880,8 +925,8 @@ def _audit_line(audit: dict | None) -> str:
     return " · ".join(bits)
 
 
-def _readme_overview_lines(m: dict) -> list[str]:
-    lines = [
+def _readme_base_lines(m: dict) -> list[str]:
+    return [
         f"# {m.get('topic', '')} · 交付包",
         "",
         f"> {str(m.get('goal') or '（无目标）').strip().replace(chr(10), chr(10) + '> ')}",
@@ -896,33 +941,62 @@ def _readme_overview_lines(m: dict) -> list[str]:
         f"- 来源：{m.get('origin') or '未知'}"
         + (f"（{m.get('submitted_by')}）" if m.get("submitted_by") else ""),
     ]
-    if m.get("commit"):
-        lines.append(f"- 产物真身：`{m.get('commit')[:12]}`"
-                     f"（topics/{m.get('topic')}/workspace）")
-    if m.get("source_epic"):
-        lines.append(f"- Epic：{m.get('source_epic')}")
-    _card = m.get("scorecard") or {}
-    if _card:
-        _status = str(_card.get("status") or "?")
-        _score = _card.get("score")
-        lines.append(f"- 交付标准：**{_status}**"
-                     + (f"（{_score} 分）" if _score is not None else ""))
-        if _card.get("failures"):
-            lines.append("- 未达标项：" + "、".join(
-                str(x) for x in (_card.get("failures") or [])[:6]))
+
+
+def _readme_commit_lines(m: dict) -> list[str]:
+    if not m.get("commit"):
+        return []
+    return [f"- 产物真身：`{m.get('commit')[:12]}`"
+            f"（topics/{m.get('topic')}/workspace）"]
+
+
+def _readme_epic_lines(m: dict) -> list[str]:
+    if not m.get("source_epic"):
+        return []
+    return [f"- Epic：{m.get('source_epic')}"]
+
+
+def _readme_scorecard_lines(m: dict) -> list[str]:
+    card = m.get("scorecard") or {}
+    if not card:
+        return []
+    lines = [f"- 交付标准：**{str(card.get('status') or '?')}**"
+             + (f"（{card.get('score')} 分）"
+                if card.get("score") is not None else "")]
+    if card.get("failures"):
+        lines.append("- 未达标项：" + "、".join(
+            str(x) for x in (card.get("failures") or [])[:6]))
+    return lines
+
+
+def _readme_leaf_lines(m: dict) -> list[str]:
     leaf_out = [f for f in (m.get("files") or [])
                 if f.get("source") == "leaf_worktree"]
-    if leaf_out:
-        lines.append(f"- ⚠ 叶树回收：{len(leaf_out)} 个文件来自叶子工作树"
-                     "（未经聚合验收，manifest 标 merged=false）")
-    _acc = (m.get("verify") or {}).get("acceptance") or {}
-    _weak = sorted(k for k, v in _acc.items()
-                   if v in ("existence", "none", "mixed"))
-    if _weak:
-        lines.append("- ⚠ 验收强度（弱）："
-                     + "，".join(f"{k}（{v}）" for k, v in sorted(_acc.items())
-                                 if v in ("existence", "none", "mixed"))
-                     + "——「能用」未被执行级验收证明")
+    if not leaf_out:
+        return []
+    return [f"- ⚠ 叶树回收：{len(leaf_out)} 个文件来自叶子工作树"
+            "（未经聚合验收，manifest 标 merged=false）"]
+
+
+def _readme_weak_acceptance_lines(m: dict) -> list[str]:
+    acc = (m.get("verify") or {}).get("acceptance") or {}
+    weak = sorted(k for k, v in acc.items()
+                  if v in ("existence", "none", "mixed"))
+    if not weak:
+        return []
+    return ["- ⚠ 验收强度（弱）："
+            + "，".join(f"{k}（{v}）" for k, v in sorted(acc.items())
+                        if v in ("existence", "none", "mixed"))
+            + "——「能用」未被执行级验收证明"]
+
+
+def _readme_overview_lines(m: dict) -> list[str]:
+    lines = _readme_base_lines(m)
+    lines += _readme_commit_lines(m)
+    lines += _readme_epic_lines(m)
+    lines += _readme_scorecard_lines(m)
+    lines += _readme_leaf_lines(m)
+    lines += _readme_weak_acceptance_lines(m)
     return lines
 
 

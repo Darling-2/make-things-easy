@@ -45,27 +45,34 @@ def fail(ctx, unit, *, cause: str, label: str = "", reason: str,
                      resume_phase=resume_phase)
 
 
-def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
-          verdict: dict | None = None, source_ids: list[str] | None = None,
-          resume_phase: str = "") -> tuple:
-    verdict = verdict if isinstance(verdict, dict) else {}
+def _fail_infra_guard(verdict: dict) -> None:
     if verdict.get("infra") or str(verdict.get("verdict") or "").lower() == "error":
         raise QuadEscalationError("基础设施错误不能生成产品失败升级")
-    fresh = ctx.store.load(unit.unit_id)
+
+
+def _fail_phase_from_fresh(ctx, fresh, *, cause: str, label: str,
+                           resume_phase: str) -> str:
     if fresh.phase == QuadPhase.FAILED.value:
         candidates = [x for x in ctx.store.list_escalations(fresh.unit_id)
                       if x.get("status") == "open" and x.get("cause") == cause
                       and x.get("gate") == str(label or "")]
         if len(candidates) != 1:
             raise QuadEscalationConflict("Unit 已失败且升级记录不匹配")
-        failed_from = str(candidates[0].get("failed_from_phase") or "")
-    else:
-        failed_from = str(resume_phase or fresh.phase)
+        return str(candidates[0].get("failed_from_phase") or "")
+    return str(resume_phase or fresh.phase)
+
+
+def _validate_fail_phase(failed_from: str) -> None:
     if failed_from not in {x.value for x in QuadPhase} - {
             QuadPhase.COMPLETED.value, QuadPhase.FAILED.value}:
         raise QuadEscalationError(f"升级恢复阶段非法：{failed_from}")
+
+
+def _build_fail_payload(ctx, fresh, *, cause: str, label: str, reason: str,
+                        verdict: dict, source_ids: list[str] | None,
+                        failed_from: str) -> dict:
     rounds = dict(fresh.rounds or {})
-    payload = {
+    return {
         "version": 1,
         "topic_id": ctx.topic,
         "unit_id": fresh.unit_id,
@@ -81,14 +88,20 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
         "verdict": verdict,
         "source_unit_ids": sorted({str(x) for x in (source_ids or [])}),
     }
-    fingerprint = _fingerprint(payload)
-    esc_id = "esc-" + fingerprint[:24]
-    evidence = []
+
+
+def _collect_check_evidence(ctx, fresh, label: str) -> list[str]:
+    evidence: list[str] = []
     if label:
         rel = f"nodes/{fresh.unit_id}/checks/{label}.json"
         if (ctx.topics.dir(ctx.topic) / rel).is_file():
             evidence.append(rel)
-    record = {
+    return evidence
+
+
+def _build_fail_record(payload: dict, esc_id: str, fingerprint: str, fresh,
+                        evidence: list[str]) -> dict:
+    return {
         **payload,
         "escalation_id": esc_id,
         "fingerprint": fingerprint,
@@ -99,13 +112,10 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
         "created_at": now(),
         "evidence": evidence,
     }
-    expected_rev = fresh.rev - 1 if fresh.phase == QuadPhase.FAILED.value else fresh.rev
-    failed, saved = ctx.store.fail_with_escalation(
-        fresh.unit_id, record, expected_rev=expected_rev)
-    ctx.store.append_event(fresh.unit_id, {
-        "event": "unit.escalated", "escalation_id": esc_id,
-        "cause": cause, "gate": label, "failed_from_phase": failed_from,
-    })
+
+
+def _route_fail_review(ctx, fresh, *, esc_id: str, cause: str, label: str,
+                       failed_from: str, reason: str) -> None:
     # 失败升级直接路由给树外 Topic Manager（无人值守自动治理闭环）。
     try:
         QG.request_review(
@@ -119,6 +129,34 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
             "event": "unit.manager.routed_failed",
             "escalation_id": esc_id,
             "why": f"{type(exc).__name__}: {exc}"[:240]})
+
+
+def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
+          verdict: dict | None = None, source_ids: list[str] | None = None,
+          resume_phase: str = "") -> tuple:
+    verdict = verdict if isinstance(verdict, dict) else {}
+    _fail_infra_guard(verdict)
+    fresh = ctx.store.load(unit.unit_id)
+    failed_from = _fail_phase_from_fresh(
+        ctx, fresh, cause=cause, label=label, resume_phase=resume_phase)
+    _validate_fail_phase(failed_from)
+    payload = _build_fail_payload(
+        ctx, fresh, cause=cause, label=label, reason=reason, verdict=verdict,
+        source_ids=source_ids, failed_from=failed_from)
+    fingerprint = _fingerprint(payload)
+    esc_id = "esc-" + fingerprint[:24]
+    evidence = _collect_check_evidence(ctx, fresh, label)
+    record = _build_fail_record(payload, esc_id, fingerprint, fresh, evidence)
+    expected_rev = fresh.rev - 1 if fresh.phase == QuadPhase.FAILED.value else fresh.rev
+    failed, saved = ctx.store.fail_with_escalation(
+        fresh.unit_id, record, expected_rev=expected_rev)
+    ctx.store.append_event(fresh.unit_id, {
+        "event": "unit.escalated", "escalation_id": esc_id,
+        "cause": cause, "gate": label, "failed_from_phase": failed_from,
+    })
+    _route_fail_review(
+        ctx, fresh, esc_id=esc_id, cause=cause, label=label,
+        failed_from=failed_from, reason=reason)
     return failed, saved
 
 
@@ -235,8 +273,8 @@ def _view(store: TopicStore, topic: str, unit_id: str, escalation_id: str,
     }
 
 
-def _validate_linked_resolution(qs: QuadStore, topic: str, unit_id: str,
-                                escalation_id: str, resolution: dict) -> list[dict]:
+def _validate_linked_identity(topic: str, unit_id: str, escalation_id: str,
+                               resolution: dict) -> tuple[list[dict], dict]:
     affected = list(resolution.get("affected") or [])
     if not affected:
         raise QuadEscalationConflict("升级决议缺少受影响 Unit")
@@ -247,7 +285,12 @@ def _validate_linked_resolution(qs: QuadStore, topic: str, unit_id: str,
                and x.get("escalation_id") == escalation_id]
     if len(targets) != 1:
         raise QuadEscalationConflict("升级决议缺少目标 Unit")
-    target = targets[0]
+    return affected, targets[0]
+
+
+def _validate_linked_fingerprints(topic: str, unit_id: str, escalation_id: str,
+                                   resolution: dict, affected: list[dict],
+                                   target: dict) -> None:
     expected = _request_fingerprint(
         topic, unit_id, escalation_id, resolution.get("decision"),
         target.get("expected_rev"), target.get("expected_epoch"),
@@ -256,32 +299,52 @@ def _validate_linked_resolution(qs: QuadStore, topic: str, unit_id: str,
         raise QuadEscalationConflict("升级决议指纹不匹配")
     if resolution.get("affected_fingerprint") != _fingerprint({"affected": affected}):
         raise QuadEscalationConflict("升级决议受影响集合指纹不匹配")
-    seen = set()
+
+
+def _validate_linked_item(qs: QuadStore, item: dict, resolution: dict,
+                           seen: set[str]) -> None:
+    uid = _safe_id(item.get("unit_id"), "unit_id")
+    esc_id = _safe_id(item.get("escalation_id"), "escalation_id")
+    if uid in seen:
+        raise QuadEscalationConflict(f"升级决议重复 Unit：{uid}")
+    seen.add(uid)
+    record = qs.load_escalation(uid, esc_id)
+    if (int(record.get("unit_rev") or 0) != int(item["expected_rev"])
+            or int(record.get("epoch") or 0) != int(item["expected_epoch"])
+            or record.get("failed_from_phase") != item["resume_phase"]):
+        raise QuadEscalationConflict(f"升级决议与审计记录不一致：{uid}/{esc_id}")
+    if record.get("status") == "reopened":
+        if record.get("resolution_request_id") != resolution.get("request_id"):
+            raise QuadEscalationConflict(f"升级记录已由其他决议重开：{uid}/{esc_id}")
+    elif record.get("status") == "kept_failed":
+        if (resolution.get("decision") != "keep_failed"
+                or record.get("resolution_request_id") != resolution.get("request_id")):
+            raise QuadEscalationConflict(f"升级记录已保留失败：{uid}/{esc_id}")
+    elif record.get("status") != "open":
+        raise QuadEscalationConflict(f"升级记录已决议：{uid}/{esc_id}")
+
+
+def _validate_reopen_completeness(qs: QuadStore, unit_id: str, decision: str,
+                                  seen: set[str]) -> None:
+    if decision != "reopen":
+        return
+    missing_failed = set(_affected_units(qs, unit_id)) - seen
+    if missing_failed:
+        raise QuadEscalationConflict(
+            f"升级决议遗漏相连失败 Unit：{sorted(missing_failed)[:6]}")
+
+
+def _validate_linked_resolution(qs: QuadStore, topic: str, unit_id: str,
+                                escalation_id: str, resolution: dict) -> list[dict]:
+    affected, target = _validate_linked_identity(
+        topic, unit_id, escalation_id, resolution)
+    _validate_linked_fingerprints(
+        topic, unit_id, escalation_id, resolution, affected, target)
+    seen: set[str] = set()
     for item in affected:
-        uid = _safe_id(item.get("unit_id"), "unit_id")
-        esc_id = _safe_id(item.get("escalation_id"), "escalation_id")
-        if uid in seen:
-            raise QuadEscalationConflict(f"升级决议重复 Unit：{uid}")
-        seen.add(uid)
-        record = qs.load_escalation(uid, esc_id)
-        if (int(record.get("unit_rev") or 0) != int(item["expected_rev"])
-                or int(record.get("epoch") or 0) != int(item["expected_epoch"])
-                or record.get("failed_from_phase") != item["resume_phase"]):
-            raise QuadEscalationConflict(f"升级决议与审计记录不一致：{uid}/{esc_id}")
-        if record.get("status") == "reopened":
-            if record.get("resolution_request_id") != resolution.get("request_id"):
-                raise QuadEscalationConflict(f"升级记录已由其他决议重开：{uid}/{esc_id}")
-        elif record.get("status") == "kept_failed":
-            if (resolution.get("decision") != "keep_failed"
-                    or record.get("resolution_request_id") != resolution.get("request_id")):
-                raise QuadEscalationConflict(f"升级记录已保留失败：{uid}/{esc_id}")
-        elif record.get("status") != "open":
-            raise QuadEscalationConflict(f"升级记录已决议：{uid}/{esc_id}")
-    if resolution.get("decision") == "reopen":
-        missing_failed = set(_affected_units(qs, unit_id)) - seen
-        if missing_failed:
-            raise QuadEscalationConflict(
-                f"升级决议遗漏相连失败 Unit：{sorted(missing_failed)[:6]}")
+        _validate_linked_item(qs, item, resolution, seen)
+    _validate_reopen_completeness(
+        qs, unit_id, resolution.get("decision"), seen)
     return affected
 
 
@@ -396,30 +459,22 @@ def resolve(store: TopicStore, topic: str, unit_id: str, escalation_id: str, *,
                         evidence=evidence, who=who)
 
 
-def _resolve(store: TopicStore, topic: str, unit_id: str, escalation_id: str, *,
-             decision: str, request_id: str, expected_rev: int, expected_epoch: int,
-             reason: str, evidence: list[str], who: str) -> dict:
-    topic_row = store.load(topic)
-    if topic_row.engine_version != "quad_step_v1":
-        raise QuadEscalationError(f"不是 Quad Topic：{topic}")
-    uid = _safe_id(unit_id, "unit_id")
-    esc_id = _safe_id(escalation_id, "escalation_id")
-    rid = _safe_id(request_id)
-    decision, reason, evidence, who = _validate_request(
-        decision, reason, evidence, who)
-    fingerprint = _request_fingerprint(topic, uid, esc_id, decision,
-                                       expected_rev, expected_epoch, reason, evidence)
-    qs = QuadStore(store, topic)
+def _idempotent_resolution(store: TopicStore, topic: str, uid: str, esc_id: str,
+                           rid: str, fingerprint: str, qs: QuadStore):
     existing = _existing_resolution(qs, uid, esc_id, rid)
-    if existing:
-        if existing.get("fingerprint") != fingerprint:
-            raise QuadEscalationConflict("request_id 已用于不同升级决议")
-        if existing.get("status") == "reopening":
-            return _apply_resolution(store, topic, uid, esc_id, existing)
-        if existing.get("status") == "keeping_failed":
-            return _apply_keep_failed(store, topic, uid, esc_id, existing)
-        return _view(store, topic, uid, esc_id, existing)
+    if not existing:
+        return None
+    if existing.get("fingerprint") != fingerprint:
+        raise QuadEscalationConflict("request_id 已用于不同升级决议")
+    if existing.get("status") == "reopening":
+        return _apply_resolution(store, topic, uid, esc_id, existing)
+    if existing.get("status") == "keeping_failed":
+        return _apply_keep_failed(store, topic, uid, esc_id, existing)
+    return _view(store, topic, uid, esc_id, existing)
 
+
+def _check_new_resolution_state(qs: QuadStore, uid: str, esc_id: str,
+                               expected_rev: int, expected_epoch: int):
     unit = qs.load(uid)
     record = qs.load_escalation(uid, esc_id)
     if record.get("status") != "open" or not record.get("applied"):
@@ -434,26 +489,20 @@ def _resolve(store: TopicStore, topic: str, unit_id: str, escalation_id: str, *,
     if int(unit.epoch) != int(expected_epoch) or int(record.get("epoch") or 0) != int(expected_epoch):
         raise QuadEscalationConflict(
             f"Unit epoch 不匹配：actual={unit.epoch} expected={expected_epoch}")
+    return unit, record
 
-    resolution = {
-        "version": 1, "request_id": rid, "topic": topic, "unit_id": uid,
-        "escalation_id": esc_id, "decision": decision, "status": "reopening",
-        "fingerprint": fingerprint, "reason": reason, "evidence": evidence,
-        "who": who, "created_at": now(), "revision": 0, "affected": [],
-    }
-    if decision == "keep_failed":
-        resolution["status"] = "keeping_failed"
-        resolution["affected"] = [{
-            "unit_id": uid, "escalation_id": esc_id,
-            "expected_rev": int(expected_rev), "expected_epoch": int(expected_epoch),
-            "resume_phase": record["failed_from_phase"],
-        }]
-        resolution["affected_fingerprint"] = _fingerprint(
-            {"affected": resolution["affected"]})
-        resolution = qs.save_resolution(uid, esc_id, resolution)
-        return _apply_keep_failed(store, topic, uid, esc_id, resolution)
 
-    affected_ids = _affected_units(qs, uid)
+def _keep_failed_affected(uid: str, esc_id: str, expected_rev: int,
+                          expected_epoch: int, failed_from_phase: str) -> list[dict]:
+    return [{
+        "unit_id": uid, "escalation_id": esc_id,
+        "expected_rev": int(expected_rev), "expected_epoch": int(expected_epoch),
+        "resume_phase": failed_from_phase,
+    }]
+
+
+def _collect_reopen_affected(qs: QuadStore, uid: str, esc_id: str,
+                             affected_ids: list[str]) -> list[dict]:
     affected = []
     for affected_id in affected_ids:
         current = qs.load(affected_id)
@@ -469,6 +518,49 @@ def _resolve(store: TopicStore, topic: str, unit_id: str, escalation_id: str, *,
             "expected_rev": int(current.rev), "expected_epoch": int(current.epoch),
             "resume_phase": open_record["failed_from_phase"],
         })
+    return affected
+
+
+def _resolve(store: TopicStore, topic: str, unit_id: str, escalation_id: str, *,
+             decision: str, request_id: str, expected_rev: int, expected_epoch: int,
+             reason: str, evidence: list[str], who: str) -> dict:
+    topic_row = store.load(topic)
+    if topic_row.engine_version != "quad_step_v1":
+        raise QuadEscalationError(f"不是 Quad Topic：{topic}")
+    uid = _safe_id(unit_id, "unit_id")
+    esc_id = _safe_id(escalation_id, "escalation_id")
+    rid = _safe_id(request_id)
+    decision, reason, evidence, who = _validate_request(
+        decision, reason, evidence, who)
+    fingerprint = _request_fingerprint(topic, uid, esc_id, decision,
+                                       expected_rev, expected_epoch, reason, evidence)
+    qs = QuadStore(store, topic)
+    replay = _idempotent_resolution(
+        store, topic, uid, esc_id, rid, fingerprint, qs)
+    if replay is not None:
+        return replay
+
+    unit, record = _check_new_resolution_state(
+        qs, uid, esc_id, expected_rev, expected_epoch)
+
+    resolution = {
+        "version": 1, "request_id": rid, "topic": topic, "unit_id": uid,
+        "escalation_id": esc_id, "decision": decision, "status": "reopening",
+        "fingerprint": fingerprint, "reason": reason, "evidence": evidence,
+        "who": who, "created_at": now(), "revision": 0, "affected": [],
+    }
+    if decision == "keep_failed":
+        resolution["status"] = "keeping_failed"
+        affected = _keep_failed_affected(
+            uid, esc_id, expected_rev, expected_epoch,
+            record["failed_from_phase"])
+        resolution["affected"] = affected
+        resolution["affected_fingerprint"] = _fingerprint({"affected": affected})
+        resolution = qs.save_resolution(uid, esc_id, resolution)
+        return _apply_keep_failed(store, topic, uid, esc_id, resolution)
+
+    affected_ids = _affected_units(qs, uid)
+    affected = _collect_reopen_affected(qs, uid, esc_id, affected_ids)
     resolution["affected"] = affected
     resolution["affected_fingerprint"] = _fingerprint({"affected": affected})
     resolution = qs.save_resolution(uid, esc_id, resolution)

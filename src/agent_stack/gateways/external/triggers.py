@@ -241,6 +241,93 @@ def _validate_event_switch(name: str, field_name: str, events,
     return tuple(events)
 
 
+def _validate_trigger_name(name: object) -> None:
+    """name 非空且能解析为合法主体实例名（与手拼标注逐字节一致）。"""
+    if not str(name or "").strip():
+        raise TriggerError("触发源缺 name")
+    # name 即主体实例名（submitted_by=trigger:<name>）：走 flows
+    # 构造器校验，拼不出通信矩阵认得的主体就在配置期明确报错，
+    # 不等派发时才产出不可解析的标注。构造结果须与手拼逐字节
+    # 一致，带首尾空白的名字同样拒绝（标注与 name 不许漂移）。
+    try:
+        subject = trigger_subject(name)
+    except ValueError as exc:
+        raise TriggerError(
+            f"触发源 name {name!r} 不是合法主体实例名：{exc}"
+        ) from exc
+    if subject[len("trigger:"):] != name:
+        raise TriggerError(
+            f"触发源 name {name!r} 含首尾空白，"
+            "主体标注会与 name 漂移")
+
+
+def _validate_trigger_kind_signature(cfg: "TriggerConfig") -> None:
+    """kind 合法域、signature_scheme 合法域/密钥/适用 kind，
+    以及 github_issue 只认 github 签名形状。"""
+    if cfg.kind not in KINDS:
+        raise TriggerError(
+            f"触发源 {cfg.name!r} kind 未知：{cfg.kind!r}"
+            f"（可选 {' / '.join(KINDS)}）")
+    if cfg.signature_scheme not in ("",) + SIGNATURE_SCHEMES:
+        raise TriggerError(
+            f"触发源 {cfg.name!r} signature_scheme 未知："
+            f"{cfg.signature_scheme!r}"
+            f"（可选 {' / '.join(SIGNATURE_SCHEMES)}，空=通用）")
+    if cfg.signature_scheme and not cfg.secret_env:
+        raise TriggerError(
+            f"触发源 {cfg.name!r} 声明了 signature_scheme="
+            f"{cfg.signature_scheme} 却没配 secret_env，"
+            "拒绝静默降级为不验签")
+    if cfg.signature_scheme and cfg.kind not in (WEBHOOK,
+                                                 GITHUB_ISSUE):
+        raise TriggerError(
+            f"触发源 {cfg.name!r} kind={cfg.kind} 不走 HTTP "
+            "签名，signature_scheme 无意义，拒绝假装生效")
+    if cfg.kind == GITHUB_ISSUE and \
+            cfg.signature_scheme not in ("", "github"):
+        raise TriggerError(
+            f"触发源 {cfg.name!r} kind=github_issue 只认 "
+            f"github 签名/payload 形状，signature_scheme="
+            f"{cfg.signature_scheme} 对不上，配置期拒绝")
+
+
+def _normalize_slash_commands(cfg: "TriggerConfig") -> tuple[str, ...]:
+    """slack_slash_commands 列表转元组并做元素/命令名/重复校验；
+    非 slack 源声明非空白名单配置期拒绝假装生效。返回归一化元组。"""
+    slash = cfg.slack_slash_commands
+    if isinstance(slash, list):
+        slash = tuple(slash)
+    if not isinstance(slash, tuple) or \
+            not all(isinstance(c, str) for c in slash):
+        raise TriggerError(
+            f"触发源 {cfg.name!r} slack_slash_commands 必须是"
+            f"命令字符串列表（如 ['/agent']），收到 {slash!r}")
+    bad_slash = [c for c in slash
+                 if not _SLACK_SLASH_COMMAND.match(c)]
+    if bad_slash:
+        raise TriggerError(
+            f"触发源 {cfg.name!r} slack_slash_commands 命令名"
+            f"非法：{bad_slash!r}（斜杠 + 小写字母/数字/"
+            "连字符/下划线，如 '/agent'）")
+    if len(set(slash)) != len(slash):
+        raise TriggerError(
+            f"触发源 {cfg.name!r} slack_slash_commands "
+            f"重复声明：{list(slash)!r}")
+    if slash and cfg.signature_scheme != "slack":
+        raise TriggerError(
+            f"触发源 {cfg.name!r} 不是 slack 源，"
+            "slack_slash_commands 无意义，拒绝假装生效")
+    return slash
+
+
+def _validate_kind_fields(cfg: "TriggerConfig") -> None:
+    """schedule 必须有 goal_template，file_drop 必须有 directory。"""
+    if cfg.kind == SCHEDULE and not cfg.goal_template.strip():
+        raise TriggerError(f"定时触发源 {cfg.name!r} 缺 goal_template")
+    if cfg.kind == FILE_DROP and not cfg.directory.strip():
+        raise TriggerError(f"文件投递触发源 {cfg.name!r} 缺 directory")
+
+
 @dataclass(frozen=True)
 class TriggerConfig:
     """一个触发源的声明式配置（config/triggers.json 的一条）。"""
@@ -289,75 +376,15 @@ class TriggerConfig:
     reply_to: str = ""
 
     def __post_init__(self):
-        if not str(self.name or "").strip():
-            raise TriggerError("触发源缺 name")
-        # name 即主体实例名（submitted_by=trigger:<name>）：走 flows
-        # 构造器校验，拼不出通信矩阵认得的主体就在配置期明确报错，
-        # 不等派发时才产出不可解析的标注。构造结果须与手拼逐字节
-        # 一致，带首尾空白的名字同样拒绝（标注与 name 不许漂移）。
-        try:
-            subject = trigger_subject(self.name)
-        except ValueError as exc:
-            raise TriggerError(
-                f"触发源 name {self.name!r} 不是合法主体实例名：{exc}"
-            ) from exc
-        if subject[len("trigger:"):] != self.name:
-            raise TriggerError(
-                f"触发源 name {self.name!r} 含首尾空白，"
-                "主体标注会与 name 漂移")
-        if self.kind not in KINDS:
-            raise TriggerError(
-                f"触发源 {self.name!r} kind 未知：{self.kind!r}"
-                f"（可选 {' / '.join(KINDS)}）")
-        if self.signature_scheme not in ("",) + SIGNATURE_SCHEMES:
-            raise TriggerError(
-                f"触发源 {self.name!r} signature_scheme 未知："
-                f"{self.signature_scheme!r}"
-                f"（可选 {' / '.join(SIGNATURE_SCHEMES)}，空=通用）")
-        if self.signature_scheme and not self.secret_env:
-            raise TriggerError(
-                f"触发源 {self.name!r} 声明了 signature_scheme="
-                f"{self.signature_scheme} 却没配 secret_env，"
-                "拒绝静默降级为不验签")
-        if self.signature_scheme and self.kind not in (WEBHOOK,
-                                                       GITHUB_ISSUE):
-            raise TriggerError(
-                f"触发源 {self.name!r} kind={self.kind} 不走 HTTP "
-                "签名，signature_scheme 无意义，拒绝假装生效")
-        if self.kind == GITHUB_ISSUE and \
-                self.signature_scheme not in ("", "github"):
-            raise TriggerError(
-                f"触发源 {self.name!r} kind=github_issue 只认 "
-                f"github 签名/payload 形状，signature_scheme="
-                f"{self.signature_scheme} 对不上，配置期拒绝")
+        _validate_trigger_name(self.name)
+        _validate_trigger_kind_signature(self)
         object.__setattr__(self, "slack_events", _validate_event_switch(
             self.name, "slack_events", self.slack_events,
             SLACK_EVENT_TYPES, SLACK_EVENT_TYPES,
             self.signature_scheme == "slack", "slack"))
-        slash = self.slack_slash_commands
-        if isinstance(slash, list):
-            slash = tuple(slash)
-        if not isinstance(slash, tuple) or \
-                not all(isinstance(c, str) for c in slash):
-            raise TriggerError(
-                f"触发源 {self.name!r} slack_slash_commands 必须是"
-                f"命令字符串列表（如 ['/agent']），收到 {slash!r}")
-        bad_slash = [c for c in slash
-                     if not _SLACK_SLASH_COMMAND.match(c)]
-        if bad_slash:
-            raise TriggerError(
-                f"触发源 {self.name!r} slack_slash_commands 命令名"
-                f"非法：{bad_slash!r}（斜杠 + 小写字母/数字/"
-                "连字符/下划线，如 '/agent'）")
-        if len(set(slash)) != len(slash):
-            raise TriggerError(
-                f"触发源 {self.name!r} slack_slash_commands "
-                f"重复声明：{list(slash)!r}")
-        if slash and self.signature_scheme != "slack":
-            raise TriggerError(
-                f"触发源 {self.name!r} 不是 slack 源，"
-                "slack_slash_commands 无意义，拒绝假装生效")
-        object.__setattr__(self, "slack_slash_commands", slash)
+        object.__setattr__(
+            self, "slack_slash_commands",
+            _normalize_slash_commands(self))
         object.__setattr__(self, "linear_events", _validate_event_switch(
             self.name, "linear_events", self.linear_events,
             LINEAR_EVENT_TYPES, LINEAR_DEFAULT_EVENTS,
@@ -367,10 +394,7 @@ class TriggerConfig:
             GITHUB_EVENT_TYPES, GITHUB_DEFAULT_EVENTS,
             self.kind == WEBHOOK and self.signature_scheme == "github",
             "github webhook"))
-        if self.kind == SCHEDULE and not self.goal_template.strip():
-            raise TriggerError(f"定时触发源 {self.name!r} 缺 goal_template")
-        if self.kind == FILE_DROP and not self.directory.strip():
-            raise TriggerError(f"文件投递触发源 {self.name!r} 缺 directory")
+        _validate_kind_fields(self)
 
 
 
@@ -590,21 +614,12 @@ def platform_challenge(cfg: TriggerConfig, payload: dict) -> str | None:
     return challenge
 
 
-def normalize_slack(cfg: TriggerConfig, payload: dict
-                    ) -> NormalizedRequest | None:
-    """Slack Events API 形状：event_callback + app_mention/message。
+def _slack_event_basic(cfg: TriggerConfig, payload: dict):
+    """Slack event_callback 形状校验与受理过滤。
 
-    受理哪类由 cfg.slack_events 开关决定（默认两类都受理）；
-    关掉的类型过滤返回 None（gateway 202，filter_reason 明说）。
-    幂等键 = event_id（Slack 重试同 id 去重）；标题取正文首行
-    （剥掉 @机器人 前缀），正文保留原文。event 带 blocks 时
-    正文取 blocks 富文本提取（优先于 text 兜底字段，纯 blocks
-    无 text 也受理；blocks 形状坏掉明确拒绝，提取为空回退
-    text）；event 带 attachments 时提取附件面文本，优先链
-    blocks > attachments > text（纯 attachments 无 text 也
-    受理，形状坏掉同样明确拒绝不静默忽略），
-    meta.body_source 留痕来源。reply_to 不编造
-    Slack URL（缺 workspace 域名拼不出真链接），留配置口径。
+    形状坏掉抛 TriggerError；结构合法但不受理（非 message 类、
+    开关关闭、bot/编辑类子类型）返回 None，由调用方走过滤口径。
+    通过时返回 (event, event_id, event_type)。
     """
     if not isinstance(payload, dict):
         raise TriggerError("slack payload 不是对象")
@@ -628,6 +643,16 @@ def normalize_slack(cfg: TriggerConfig, payload: dict
     if event.get("bot_id") or \
             str(event.get("subtype") or "") not in _SLACK_MESSAGE_SUBTYPES:
         return None
+    return event, event_id, event_type
+
+
+def _slack_event_body(event: dict) -> tuple[str, str]:
+    """按 blocks > attachments > text 优先链提取并清洗正文。
+
+    text 类型不对、attachments/blocks 形状坏掉都在此明确抛错，
+    不因有其它兜底面就静默忽略；三面都只剩 @提及/为空时抛
+    TriggerError。返回 (清洗后正文, body_source)。
+    """
     raw_text = event.get("text")
     if raw_text is not None and not isinstance(raw_text, str):
         raise TriggerError("Slack event text 不是字符串，形状不符")
@@ -654,15 +679,43 @@ def normalize_slack(cfg: TriggerConfig, payload: dict
         raise TriggerError(
             "Slack 事件正文为空（text/blocks/attachments "
             "只有 @提及或无文本），拼不出目标")
+    return cleaned, body_source
+
+
+def _slack_event_note(event_type: str, channel: str, user: str) -> str:
+    return (f"Slack {event_type}"
+            f"{f' {channel}' if channel else ''}"
+            f"{f' by {user}' if user else ''}")
+
+
+def normalize_slack(cfg: TriggerConfig, payload: dict
+                    ) -> NormalizedRequest | None:
+    """Slack Events API 形状：event_callback + app_mention/message。
+
+    受理哪类由 cfg.slack_events 开关决定（默认两类都受理）；
+    关掉的类型过滤返回 None（gateway 202，filter_reason 明说）。
+    幂等键 = event_id（Slack 重试同 id 去重）；标题取正文首行
+    （剥掉 @机器人 前缀），正文保留原文。event 带 blocks 时
+    正文取 blocks 富文本提取（优先于 text 兜底字段，纯 blocks
+    无 text 也受理；blocks 形状坏掉明确拒绝，提取为空回退
+    text）；event 带 attachments 时提取附件面文本，优先链
+    blocks > attachments > text（纯 attachments 无 text 也
+    受理，形状坏掉同样明确拒绝不静默忽略），
+    meta.body_source 留痕来源。reply_to 不编造
+    Slack URL（缺 workspace 域名拼不出真链接），留配置口径。
+    """
+    basic = _slack_event_basic(cfg, payload)
+    if basic is None:
+        return None
+    event, event_id, event_type = basic
+    cleaned, body_source = _slack_event_body(event)
     user = str(event.get("user") or "")
     channel = str(event.get("channel") or "")
     title = cleaned.splitlines()[0].strip()[:120]
     return _request(
         cfg, goal=_compose_goal(title, cleaned, cfg.goal_template),
         event_key=event_id,
-        note=f"Slack {event_type}"
-             f"{f' {channel}' if channel else ''}"
-             f"{f' by {user}' if user else ''}",
+        note=_slack_event_note(event_type, channel, user),
         meta={"platform": "slack", "event_type": event_type,
               "body_source": body_source,
               "team_id": str(payload.get("team_id") or ""),
@@ -776,13 +829,44 @@ def _filter_reason_linear(cfg: TriggerConfig, payload: dict) -> str:
     return ""
 
 
-def _filter_reason_github(cfg: TriggerConfig, payload: dict) -> str:
+def _github_event_type(payload: dict) -> str:
+    """显式 github_event 字段优先；缺失时按顶层平台对象键推断。
+
+    依次认 workflow_run/release/discussion 三个无统一
+    github_event 标注的形状，命中第一个对象键即返回；都没有
+    返回空串（调用方按“未知事件”口径处理）。
+    """
     event_type = str(payload.get("github_event") or "")
-    if not event_type:
-        for key in ("workflow_run", "release", "discussion"):
-            if isinstance(payload.get(key), dict):
-                event_type = key
-                break
+    if event_type:
+        return event_type
+    for key in ("workflow_run", "release", "discussion"):
+        if isinstance(payload.get(key), dict):
+            return key
+    return ""
+
+
+def _github_workflow_filter_reason(payload: dict) -> str:
+    """workflow_run 只受理 completed 且结论为失败的事件。
+
+    未完成或结论非失败返回对应过滤文案；受理（completed+失败）
+    返回空串，由调用方继续后续判定。
+    """
+    run = payload.get("workflow_run")
+    run = run if isinstance(run, dict) else {}
+    action = str(payload.get("action") or "")
+    conclusion = str(run.get("conclusion") or "")
+    if action != "completed":
+        return (f"GitHub workflow_run {action or '未知'} "
+                "未完成，已过滤，未建 topic")
+    if conclusion not in WORKFLOW_FAILURE_CONCLUSIONS:
+        return (f"GitHub workflow_run 结论 "
+                f"{conclusion or '未知'} 不是失败，"
+                "已过滤，未建 topic")
+    return ""
+
+
+def _filter_reason_github(cfg: TriggerConfig, payload: dict) -> str:
+    event_type = _github_event_type(payload)
     if event_type in GITHUB_EVENT_TYPES and \
             event_type not in cfg.github_events:
         return (f"GitHub {event_type} 事件未在触发源 "
@@ -798,17 +882,9 @@ def _filter_reason_github(cfg: TriggerConfig, payload: dict) -> str:
                 f"{payload.get('action') or '未知'} 不是新建"
                 "（只受理 created），已过滤，未建 topic")
     if event_type == "workflow_run":
-        run = payload.get("workflow_run")
-        run = run if isinstance(run, dict) else {}
-        action = str(payload.get("action") or "")
-        conclusion = str(run.get("conclusion") or "")
-        if action != "completed":
-            return (f"GitHub workflow_run {action or '未知'} "
-                    "未完成，已过滤，未建 topic")
-        if conclusion not in WORKFLOW_FAILURE_CONCLUSIONS:
-            return (f"GitHub workflow_run 结论 "
-                    f"{conclusion or '未知'} 不是失败，"
-                    "已过滤，未建 topic")
+        reason = _github_workflow_filter_reason(payload)
+        if reason:
+            return reason
     if event_type and event_type not in GITHUB_EVENT_TYPES:
         return (f"GitHub {event_type} 不是受理的事件类型，"
                 "已过滤，未建 topic")

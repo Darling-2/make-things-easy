@@ -98,11 +98,16 @@ def _sync_proposals(st: dict) -> dict:
     projected = []
     for p in rows:
         scored = EV.score_proposal(p, record=record)
-        item = {k: p.get(k) for k in (
-            "id", "source", "author", "origin_kind", "problem", "proposal",
-            "evidence", "sources", "diff_vs_self", "reuse_mode",
-            "root_cause", "expected_benefit", "cost", "risks", "theme",
-            "analyzer") if p.get(k) not in (None, "")}
+        # 投影字段与 normalize/账本共用单一事实源，不再各写白名单
+        # （旧白名单漏 alternatives/touched_paths 等，投影回 state
+        # 后种子装配就再也看不到影响面与备选）。
+        from agent_stack.flow.autonomy_roles import PROPOSAL_FIELDS
+        item = {k: p.get(k) for k in PROPOSAL_FIELDS
+                if p.get(k) not in (None, "")}
+        # 结局随投影回流：manager digest 与 seed 反馈靠它知道
+        # 自己提案被否/落地的真实原因，而不是只看 state 一个词。
+        if p.get("outcome"):
+            item["outcome"] = p["outcome"]
         item["state"] = p["state"]
         item["score"] = scored["score"]
         item["score_why"] = scored["why"]

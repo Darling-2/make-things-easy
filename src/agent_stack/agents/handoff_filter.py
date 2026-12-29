@@ -29,8 +29,8 @@
 确定性验证与 checker。
 
 接线（第四批已落地）：``flow/quad_handoff.build_handoff`` 附加
-``payload`` 键，父级整合在 ``AGENT_STACK_HANDOFF_FILTER`` 开启时
-用 ``parent_context`` 的裁剪 context 作子节点 summary（默认关）；
+``payload`` 键，父级整合默认用 ``parent_context`` 的裁剪 context 作子节点
+summary（``AGENT_STACK_HANDOFF_FILTER=off`` 可关）；
 Orca driver 用 ``WorkerDoneLedger.claim`` 做 worker_done 重复
 投递去重（只认第一次，重复记 meta）。
 """
@@ -286,9 +286,9 @@ def filter_handoff(payload: HandoffPayload,
 
     保留优先级（高→低）：outcome / files_modified / decisions
     **必留，永不裁**（哪怕单独超预算也保留并标 ``over_budget``，
-    因为丢了它们接收方会误判完成状态）；其次 summary（截断留痕）；
-    risks / open_questions / assumptions / evidence_refs / history
-    按序从低优先级、尾部开始逐条裁，每条都记进 ``dropped``。
+    因为丢了它们接收方会误判完成状态）；risks 次之——先裁
+    history/evidence/assumptions/open_questions 并截断 summary，
+    仍超预算才从尾部裁 risks 并逐条记进 ``dropped``。
     """
     policy = policy or FilterPolicy()
     if policy.budget_chars <= 0:
@@ -330,12 +330,14 @@ def filter_handoff(payload: HandoffPayload,
             cur = replace(cur, summary=keep[:-1] + suffix
                           if keep.endswith("…") else keep + suffix)
 
-    # 3) 总预算：先逐条裁低优先级段，再截 summary。
+    # 3) 总预算：先逐条裁低优先级段，再截 summary，最后才裁 risks。
+    # risks 是父级整合决策的第一信息（限流/未验证边界），旧顺序
+    # 在 summary 还占着几千字时先把 risks 尾条裁掉，保真方向反了。
     def over() -> int:
         return TC.measure(render_handoff(cur)) - policy.budget_chars
 
     for field_name in ("history", "evidence_refs", "assumptions",
-                       "open_questions", "risks"):
+                       "open_questions"):
         while over() > 0 and getattr(cur, field_name):
             items = getattr(cur, field_name)
             if field_name == "history":
@@ -364,6 +366,10 @@ def filter_handoff(payload: HandoffPayload,
                 cur = replace(
                     cur, summary=(kept[:-1] if kept.endswith("…") else kept)
                     + f"…[summary 截断 {cut} 字符当量]")
+
+    while over() > 0 and cur.risks:
+        dropped.append(f"risks 尾条：{cur.risks[-1][:60]}")
+        cur = replace(cur, risks=cur.risks[:-1])
 
     context = render_handoff(cur)
     return FilteredHandoff(

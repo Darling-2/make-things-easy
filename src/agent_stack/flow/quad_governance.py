@@ -92,12 +92,51 @@ def escalation_material(store, topic: str, unit_id: str,
 
 def _needs_human(store, topic: str, unit_id: str, reason: str,
                  action: str = "escalate_human") -> dict:
-    """最终停机上报：写 Topic 级上报文件 + 事件（不伪造成功）。"""
+    """最终停机上报：Topic 级追加账 + 全局 needs-human 清单 + 事件。
+
+    以前只写 topic 内 governance/needs-human.json 单文件覆盖：
+    console/doctor 读的是 ~/life/needs-human.jsonl，治理上报人
+    看不见，topic 静默死掉无人知；第二次上报还覆盖第一次。
+    现在 topic 内改 jsonl 追加（旧 .json 保留最新一条兼容读方），
+    并同步全局清单（sig 幂等，同 topic/unit/action/reason 不重复报）。
+    """
     record = {"topic": topic, "unit_id": unit_id, "action": action,
               "reason": str(reason or "")[:1000], "at": now()}
     path = Path(store.dir(topic)) / "governance" / "needs-human.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(path, record, indent=2, sort_keys=True, trailing_newline=True)
+    try:
+        with open(path.parent / "needs-human.jsonl", "a",
+                  encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False,
+                                sort_keys=True) + "\n")
+    except OSError:  # noqa: swallow（追加账失败不阻断全局上报）
+        pass
+    try:
+        from agent_stack.ports import state as PSTATE
+        from agent_stack.runtime.paths import life_dir
+        sig = hashlib.sha256(json.dumps(
+            {"topic": topic, "unit_id": unit_id, "action": action,
+             "reason": record["reason"]},
+            ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+        js = PSTATE.JsonState(life_dir())
+        existing = js.read_lines("needs-human.jsonl", limit=400)
+        if not any(str(r.get("sig") or "") == sig and not r.get("resolved")
+                   for r in existing if isinstance(r, dict)):
+            js.append("needs-human.jsonl", {
+                "at": record["at"], "first_seen": record["at"],
+                "kind": "quad-governance", "by": "topic-manager",
+                "topic": topic, "unit_id": unit_id, "sig": sig,
+                "problem": f"治理停机上报：{topic} / {unit_id}（{action}）",
+                "reason": record["reason"],
+                "needs": "查看 topic 治理请求后处置（恢复/剪枝/归档），"
+                         "处理完点已处理",
+                "blocked_by": "quad-governance",
+            })
+        record["sig"] = sig
+    except Exception:  # noqa: BLE001  # noqa: swallow（全局清单写失败留痕于事件，不伪造已上报）
+        record["global_sync_failed"] = True
     try:
         qs = QuadStore(store, topic)
         qs.append_event(unit_id, {"event": "unit.governance.needs_human",

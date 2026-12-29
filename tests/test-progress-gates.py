@@ -38,7 +38,6 @@ os.environ["AGENT_STACK_LIFE_DIR"] = str(tmp / "life")
 (tmp / "life").mkdir()
 os.environ.pop("AGENT_STACK_VERIFY_FALSIFY", None)
 
-from agent_stack.flow import workstream as WSM             # noqa: E402
 from agent_stack.flow.autonomy import (                    # noqa: E402
     _last_retry_fp, _progress_fingerprint)
 from agent_stack.contracts import Workstream               # noqa: E402
@@ -57,41 +56,6 @@ def check(name, cond, detail=""):
         _bad.append(name)
         print(f"  ✗ {name}：{detail}")
 
-
-print("\n[G1] 变异验收（falsify probe）")
-wt = tmp / "wt"
-(wt / "pkg").mkdir(parents=True)
-art = wt / "pkg" / "a.txt"
-art.write_text("hello world\n", encoding="utf-8")
-
-weak, why = WSM._falsify_probe(
-    {"write_set": ["pkg/a.txt"],
-     "verify_commands": ["grep -q 'hello world' pkg/a.txt"]},
-    wt, timeout=60)
-check("强判据（grep 内容）：破坏被抓 → 不算弱", weak is False, why)
-check("强判据探针后字节级还原",
-      art.read_bytes() == b"hello world\n",
-      repr(art.read_bytes()[:40]))
-
-os.environ["AGENT_STACK_VERIFY_FALSIFY"] = "1"   # 默认已关（不主动创造失败），实验显式开
-weak2, why2 = WSM._falsify_probe(
-    {"write_set": ["pkg/a.txt"], "verify_commands": ["test -s pkg/a.txt"]},
-    wt, timeout=60)
-check("弱判据（test -s）：破坏后仍过 → 判弱", weak2 is True, why2)
-check("弱判据原因带文件名", "a.txt" in why2, why2)
-check("弱判据探针后同样还原",
-      art.read_bytes() == b"hello world\n", repr(art.read_bytes()[:40]))
-
-weak3, _ = WSM._falsify_probe({"write_set": [], "verify_commands": []},
-                              wt, timeout=5)
-check("空写集不探", weak3 is False)
-
-os.environ["AGENT_STACK_VERIFY_FALSIFY"] = "0"
-weak4, _ = WSM._falsify_probe(
-    {"write_set": ["pkg/a.txt"], "verify_commands": ["test -s pkg/a.txt"]},
-    wt, timeout=60)
-os.environ.pop("AGENT_STACK_VERIFY_FALSIFY", None)
-check("kill-switch 生效（关闭后不探）", weak4 is False)
 
 print("\n[G2] 进度指纹：同终态同指纹，有进展则变")
 st = TopicStore(tmp / "topics")

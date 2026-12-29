@@ -6,6 +6,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [6.86.0] — 2026-12-29（agent 间交互质量：反馈/交接保真、安全闭环与结构收敛）
+
+### Added / Changed
+- 反馈保真：统一 `flow/feedback_render.py`，控制面分配确定性 defect_id，结构化缺陷全字段进反馈并按 task 归属分发；REBUTTAL 解析、持久化与下一轮 checker 复核裁决（申辩不直接放行）；vague 缺陷分流不烧轮次；route_to 校验留痕。
+- 交接保真：typed handoff 进父级有界摘要，handoff_filter 默认开且裁剪留痕，sibling contracts 合法 JSON 装配，文件包 `pack_manifest.json` 回执（sha256/pack_sha），transcript 截断保留最新整条。
+- 材料与契约：checker 材料章节预算装配（合同前置、去重、省略清单），C1 确定性闸不浪费 checker 调用，planner 字段契约透传不静默丢，五要素下达 executor，build 类 rubric 不能逃逸 verify_commands，brief 含 non_goals/assumptions/DoD。
+- 提案贯通：Finding 注入根 Unit 与 BRIEF，提案字段白名单贯通账本/seed，frozen 查 touched_paths，manager 结局回流，治理上报进全局 needs-human，子 Unit constraints 保留键 denylist。
+
+### Fixed（安全）
+- 原生 tool_calls 不再绕过工具审批（审批下沉 `_tool` 单一拦截点）；A2A card.url/tokenUrl 同 origin + https/回环 + 元数据地址硬拒 + 拒重定向，委派总 deadline/退避，input-required 转 decision gate 可恢复，外发脱敏；decision gate needs-human 真放行、迟批原子 claim、deny 负缓存。
+
+### Removed / 收敛
+- 物理删除 6 个 legacy 模块（budget/assembly/delivery_gate/escalation/slots/workstream，共 2461 行）及纯 legacy 测试，加入 retired 防复活闸；分层事实源统一为 arch-map 11 层表；docscheck 计数闸（跟踪/unit/lint 实测）；hygiene 上帝文件增长闸。
+
+### Verification
+- 各批相关单测与五闸门全绿（见 docs/STATUS_ZH.md 顶部条目）；真实 equal-budget pilot、真网关/Orca/A2A 联调仍未证明，不宣称已证明。
+
 ## [Unreleased] — 2026-12-28（会话连续性、交接边界与跨平台 CI 迭代）
 
 ### Fixed

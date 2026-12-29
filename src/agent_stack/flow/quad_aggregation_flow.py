@@ -266,8 +266,16 @@ def _verify_aggregation_c3(ctx: QuadContext, u: QuadUnit, agg: Path, wt: Path,
                            *, scope_note: str, human: str, brief_block: str,
                            report_text: str, evidence_text: str,
                            draft_text: str, manifest: list[dict],
-                           run_rows: dict, evidence: dict, model: str):
+                           run_rows: dict, evidence: dict, model: str,
+                           tasks: list[dict] | None = None):
     from agent_stack.flow import prompt_pack as PP
+    from agent_stack.flow.quad_checker_material import _checker_contract_text
+    if tasks is None:
+        try:
+            tasks = QR._tasks(QR._read_json(QR._node_dir(ctx, u.unit_id)
+                                            / "phase1_plan.json", {}))
+        except Exception:  # noqa: BLE001
+            tasks = []
     # 证据视图压成结构完整的紧凑 JSON：完整 evidence.json 可达 20K+，旧版
     # 直接内联会被 gate_prompt 的 material[:12000] 从中间腰斩。manifest/
     # task_runs/phase2 细节另经 evidence= 传给 checker（该节不截断）。
@@ -276,6 +284,7 @@ def _verify_aggregation_c3(ctx: QuadContext, u: QuadUnit, agg: Path, wt: Path,
         task_verify_limit=350, task_output_limit=350)
     material = (
         "# C3 Control-Plane Evidence\n"
+        + _checker_contract_text(ctx, u, tasks, surface="assembly") + "\n\n"
         + f"Integration scope: {scope_note}\n\n"
         + QR._C3_MATERIAL_CONTRACT
         + "## Human Directives\n" + (QR._cap(human, 1500) or "(none)")

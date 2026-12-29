@@ -49,8 +49,11 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/quad_decomposition.py` | 拆分契约 v2：C1 task purpose/deliverable/并行理由；C4 children/aspects 覆盖矩阵 |
 | `flow/quad_delegation.py` | 自适应委派经济学、动态委派协议与子契约校验（默认 solo） |
 | `flow/quad_handoff.py`、`flow/attempt_ledger.py`、`flow/attempt_strategy.py` | typed handoff 解析；attempt 账本与策略阶梯 |
+| `flow/feedback_render.py` | checker→生产者反馈统一渲染：defect_id 分配、必修/vague 分流、task 归属、REBUTTAL_JSON 解析校验（待 checker 复核不放行） |
 | `flow/quad_verify_view.py` | F1 从 quad_runner 拆出的验收视图子域：`_cap`/`_stage_view`/`_verify_output`/`_task_diff_text`/`_phase2_verify`（原样搬出、runner 头部 re-export，`QR._*` 引用面不变） |
 | `flow/quad_human_text.py` | F1 拆分第 2 刀：人工指令/治理硬约束的可见面与拼装（`_HUMAN_*`、`_human_key_scope`/`_human_scopes_for_surface`/`_human_text`/`_governance_text`；原样搬出、runner 头部 re-export） |
+| `flow/quad_rebuttal.py` | 拆分第 4 刀：子 Unit 约束保留键防伪造 + REBUTTAL 持久化/材料注入/checker 裁决消费（原样搬出、runner 头部 re-export） |
+| `flow/quad_checker_material.py` | 拆分第 5 刀：checker 合同材料拼装（`_compact_unit_spec`/`_checker_unit_goal`/`_context_text`/`_checker_contract_text`；原样搬出、runner 头部 re-export） |
 | `flow/budget_envelope.py`、`flow/planner_evidence.py`、`flow/planner_investigation.py` | 子树预算配额/软降级；规划器确定性证据包与只读调查循环 |
 | `flow/quad_contracts.py`、`flow/quad_governance.py` | 跨分支契约协商/导出；树外 Topic Manager 干预队列 |
 | `flow/recovery_policy.py`、`flow/progress_ledger.py`、`flow/context_allocation.py` | 恢复策略、进展账本、上下文分配 |
@@ -71,8 +74,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `contracts/unit.py` / `contracts/topic.py` | Unit/Topic 数据形状 |
 | `contracts/brief.py` | 任务书契约：模糊目标 → 交付物/验收标准/约束/默认假设/rubric/DoD（零依赖纯函数） |
 | `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |
-| `flow/budget.py` / `flow/slots.py` | 预算账本、角色槽位 |
-| `flow/quad_escalation.py` / `flow/escalation.py` | 失败升级、重开、缺陷路由 |
+| `flow/quad_escalation.py` | 失败升级、重开、缺陷路由 |
 | `flow/quad_intervention.py` / `flow/intervention.py` / `flow/human_actions.py` | 人工暂停/打回/急停/待办动作 |
 | `flow/quad_rework.py` | 严格逐层打回直接子节点与定向返工 |
 | `flow/quad_artifacts.py` | 工件登记、SQLite FTS 检索、带审计的 inspect 逃生舱 |
@@ -108,7 +110,6 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/plan_weights.py` | 多候选计划评分共享权重（plan_scoring 与 calibration 共用，打破循环依赖） |
 | `flow/delivery_standard.py` | 确定性交付标准评分卡 + 统一结果卡（`RESULT.md` / `result_card`）；必需项未过直接打回 F1 |
 | `flow/delivery_dispatch.py` | 终态收口、回执入箱、投递 |
-| `flow/delivery_gate.py` | 交付闸 |
 | `store/delivery_outbox.py` | 回执行、幂等、退避、确认 |
 | `store/transcripts.py` | 与运行时无关的对话/产物转录与捕获 |
 | `store/jsonio.py` | 原子读写原语（JSON/文本；临时文件 → fsync → replace → 目录刷盘），回执箱/外部信箱/流程状态共用 |
@@ -191,7 +192,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 ## 6. 命名与放置约定
 
 - `quad_*`：递归 Unit 引擎专属；`unit_*`：容器/单元执行；`*_gate`：闸门；`*_dispatch`：出站投递。
-- `legacy` / `workstream`：旧链兼容，不用于新功能；`runner.py` 是推进器入口，
+- `legacy`：旧链兼容，不用于新功能（flow/budget/assembly/delivery_gate/escalation/slots/workstream 已于 2026-12-29 物理删除，arch-map 退役闸防复活）；`runner.py` 是推进器入口，
   不是旧状态机（经典十相位机已于 2026-11-19 移出）。
 - 一个文件一个职责；模块顶部必须有 docstring，说明"为什么存在"。
 - 禁止在 `flow/`、`store/` 根新增无域名的杂项文件；先归域，再落文件。

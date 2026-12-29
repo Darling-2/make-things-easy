@@ -191,3 +191,18 @@ def convergence(env: dict, previous: str = "normal") -> dict:
             "ratio": None if ratio is None else round(ratio, 4),
             "changed": level != previous,
             "actions": dict(_ACTIONS[level]), "note": notes[level]}
+
+def impl_budget() -> int:
+    """一次执行/汇总会话的时间预算（秒）。面板 `timeout_budget.implement_s`。
+
+    2026-12-29 自退役的 flow/workstream.py 迁入（其唯一现役调用方是
+    final_review 终审会话）：没有预算的会话会无限期占着并发槽，
+    "时间是预算"不能漏在最贵的那类调用上。钳制 300..21600，读不到
+    配置回退 7200。
+    """
+    try:
+        from agent_stack import limits as L
+        v = int(L.get("timeout_budget.implement_s", 7200) or 7200)
+        return max(300, min(21600, v))
+    except Exception:  # noqa: BLE001 # noqa: swallow（配置读不到用默认预算，不阻断终审）
+        return 7200

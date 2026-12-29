@@ -698,6 +698,105 @@ _GATE_ASK = {
 }
 
 
+#: checker 材料总预算（字符）。合同类章节优先装配，证据/报告类随后；
+#: 超预算按章节截断并显式列省略清单，永不头部硬截断把队尾合同切掉。
+MATERIAL_BUDGET = 12000
+EVIDENCE_BUDGET = 12000
+_CONTRACT_HINTS = (
+    "contract", "合同", "task specs", "任务书", "human directives",
+    "人工指令", "治理", "governance", "sibling", "兄弟", "unit goal",
+    "root goal", "目标", "inherit context", "继承", "评分卡",
+    "scorecard", "复验", "final_verify", "deterministic",
+)
+
+
+def _section_rank(title: str) -> int:
+    low = title.lower()
+    return 0 if any(h in low for h in _CONTRACT_HINTS) else 1
+
+
+def _split_sections(text: str) -> list[tuple[str, str]]:
+    """按 ## 标题切章节；无标题前言为第一段。"""
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    for line in str(text or "").splitlines():
+        if line.startswith("## ") or line.startswith("# "):
+            sections.append((line.lstrip("# ").strip(), [line]))
+        else:
+            sections[-1][1].append(line)
+    return [(t, "\n".join(lines).strip()) for t, lines in sections
+            if "\n".join(lines).strip()]
+
+
+def assemble_material(material: str, *, evidence: str = "",
+                      budget: int = MATERIAL_BUDGET) -> str:
+    """章节预算装配：合同前置、与 evidence 去重、截断/省略留痕。
+
+    旧实现 ``material[:12000]``：重复 evidence/diff 占满头部，排在
+    队尾的 Task Specs/合同被静默切掉，checker 无法核对交付对齐。
+    这里先去掉与 evidence 逐字重复的章节，再按合同优先装配；
+    每节有界截断带标记，装不下的章节进省略清单（标题+原长）。
+    """
+    text = str(material or "")
+    ev = str(evidence or "").strip()
+    deduped: list[str] = []
+    if ev and ev in text:
+        text = text.replace(ev, "（与「验证证据」节相同，已去重）", 1)
+        deduped.append("evidence-duplicate")
+    sections = _split_sections(text)
+    if ev:
+        ev_titles = {t for t, _ in _split_sections(ev) if t}
+        kept = []
+        for title, body in sections:
+            if title and title in ev_titles:
+                deduped.append(title)
+                continue
+            kept.append((title, body))
+        sections = kept
+    ordered = sorted(enumerate(sections),
+                     key=lambda p: (_section_rank(p[1][0]), p[0]))
+    reserve = 320  # 省略清单空间
+    room = max(0, int(budget) - reserve)
+    out: list[str] = []
+    omitted: list[str] = []
+    truncated: list[str] = []
+    used = 0
+    for _idx, (title, body) in ordered:
+        label = title or "（前言）"
+        if used >= room:
+            omitted.append(f"{label}({len(body)}字)")
+            continue
+        avail = room - used
+        if len(body) > avail:
+            if avail < 240:
+                omitted.append(f"{label}({len(body)}字)")
+                continue
+            marker = f"\n…[本节截断：原{len(body)}字，仅展示前部；完整值见节点文件]"
+            body = body[:avail - len(marker)] + marker
+            truncated.append(label)
+        out.append(body)
+        used += len(body) + 2
+    notes = []
+    if deduped:
+        notes.append("已去重章节：" + "、".join(deduped[:8]))
+    if truncated:
+        notes.append("已截断章节：" + "、".join(truncated[:8]))
+    if omitted:
+        notes.append("省略章节（预算不足，未展示）：" + "、".join(omitted[:12]))
+    if notes:
+        out.append("## 材料装配说明\n" + "\n".join(f"- {n}" for n in notes)
+                   + "\n- 省略/截断不等于不存在；判据不足时写进 uncertainties，"
+                     "不要把没看到当成没做。")
+    return "\n\n".join(out)
+
+
+def _bounded_evidence(evidence: str) -> str:
+    text = str(evidence or "")
+    if len(text) <= EVIDENCE_BUDGET:
+        return text
+    marker = f"\n…[验证证据截断：原{len(text)}字，完整值见节点文件]"
+    return text[:EVIDENCE_BUDGET - len(marker)] + marker
+
+
 def gate_prompt(material: str, *, gate: str = "execute", goal: str = "",
                 evidence: str = "", history: list[str] | None = None,
                 memory: list[str] | None = None,
@@ -714,7 +813,7 @@ def gate_prompt(material: str, *, gate: str = "execute", goal: str = "",
     if goal:
         parts.append(f"## 目标\n{goal}")
     if evidence:
-        parts.append(f"## 验证证据\n{evidence}")
+        parts.append(f"## 验证证据\n{_bounded_evidence(evidence)}")
     if history:
         h = "\n".join(f"- {str(x)[:160]}" for x in history[:12])
         parts.append("## 既有工作（查重参考，不是要求你照做）：发现方向重复"
@@ -724,7 +823,10 @@ def gate_prompt(material: str, *, gate: str = "execute", goal: str = "",
         parts.append("## 你上次跟**这个人**说到哪儿了（同一会话的连续记录，"
                      "接着上次判，不要重复问已经答过的问题）\n" + m)
     # 仲裁不能截掉末尾真实 verify 输出；上下文装不下应报 infra，而不是盲放行。
-    parts.append(f"## 材料\n{material if arbitration is not None else material[:12000]}")
+    # 非仲裁走章节预算装配：合同前置、evidence 去重、省略留痕。
+    parts.append("## 材料\n" + (
+        material if arbitration is not None
+        else assemble_material(material, evidence=evidence)))
     if arbitration is not None:
         import json
         parts.append("## 独立仲裁：原裁决与历轮指纹\n"

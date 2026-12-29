@@ -193,6 +193,101 @@ def load_finding(store: TopicStore, topic: str) -> Finding | None:
     return Finding.from_dict(d) if isinstance(d, dict) else None
 
 
+def finding_context(f: Finding) -> dict:
+    """Finding 的有界结构化投影：进根 Unit inherit_context 的形状。
+
+    以前立项只取 proposal 前 400 字作 goal，evidence/risks/
+    alternatives/touched_paths 落 finding.json 后无人读——规划者
+    从零再调研一遍且漂移。这里给字段预算 + 截断留痕，父级 prompt
+    的 compact_context 会原样带上（finding 键）。
+    """
+    def ls(xs, cap, width=300):
+        items = [str(x).strip()[:width] for x in (xs or [])
+                 if str(x or "").strip()]
+        return items[:cap], max(0, len(items) - cap)
+
+    out: dict = {"schema": "finding_context_v1", "id": f.id,
+                 "source": f.source, "author": f.author,
+                 "producer_model": f.producer_model,
+                 "problem": str(f.problem or "")[:1200],
+                 "proposal": str(f.proposal or "")[:2000],
+                 "expected_benefit": str(f.expected_benefit or "")[:600],
+                 "effort": str(f.effort or "medium")}
+    dropped = {}
+    for key, cap in (("evidence", 12), ("risks", 8),
+                     ("alternatives", 8), ("touched_paths", 16),
+                     ("new_dimensions", 6)):
+        vals, over = ls(getattr(f, key, []), cap)
+        out[key] = vals
+        if over:
+            dropped[key] = over
+    if dropped:
+        out["truncated"] = dropped
+    return out
+
+
+_BRIEF_FINDING_MARK = "<!-- finding-context -->"
+
+
+def inject_finding_context(store: TopicStore, topic: str) -> bool:
+    """把 finding.json 注入根 Unit 上下文 + BRIEF.md 附节（幂等）。
+
+    生产路径：discovery 立项后调用。load_finding 以前无生产调用方，
+    finding.json 是写-only。注入失败返回 False 不阻断立项（材料
+    仍在 finding.json 可审计），成功落事件留痕。
+    """
+    f = load_finding(store, topic)
+    if f is None:
+        return False
+    ctx = finding_context(f)
+    ok = False
+    try:
+        from agent_stack.store.quad import QuadStore
+        qs = QuadStore(store, topic)
+        t = store.load(topic)
+        root_id = str(getattr(t, "unit_id", "") or "")
+        if root_id:
+            root = qs.load(root_id)
+            merged = dict(root.inherit_context or {})
+            if merged.get("finding") != ctx:
+                merged["finding"] = ctx
+                qs.update(root_id, expected_rev=root.rev,
+                          inherit_context=merged)
+            ok = True
+    except Exception:  # noqa: BLE001  # noqa: swallow（注入失败不阻断立项，finding.json 仍在）
+        ok = False
+    try:
+        brief = store.dir(topic) / "BRIEF.md"
+        if brief.is_file():
+            text = brief.read_text(encoding="utf-8", errors="replace")
+            if _BRIEF_FINDING_MARK not in text:
+                section = (
+                    f"\n\n{_BRIEF_FINDING_MARK}\n"
+                    "## 立项发现（探索者证据包，规划须在此基础上推进）\n"
+                    f"- 问题：{ctx['problem']}\n"
+                    f"- 预期收益：{ctx['expected_benefit'] or '（未提供）'}\n"
+                    + "".join(f"- 证据：{e}\n" for e in ctx["evidence"][:8])
+                    + "".join(f"- 风险：{r}\n" for r in ctx["risks"][:6])
+                    + "".join(f"- 备选：{a}\n"
+                              for a in ctx["alternatives"][:6])
+                    + (f"- 预计触及：{'；'.join(ctx['touched_paths'])}\n"
+                       if ctx["touched_paths"] else ""))
+                brief.write_text(text.rstrip() + section, encoding="utf-8")
+            ok = True
+    except OSError:  # noqa: swallow（BRIEF 附节失败不阻断，根上下文注入已尝试）
+        pass
+    if ok:
+        try:
+            store.append_event(topic, {
+                "event": "topic.finding.injected", "finding_id": f.id,
+                "evidence": len(ctx["evidence"]),
+                "risks": len(ctx["risks"]),
+                "touched_paths": len(ctx["touched_paths"])})
+        except Exception:  # noqa: BLE001  # noqa: swallow（事件失败不回滚注入）
+            pass
+    return ok
+
+
 # ── 并行发现扇出 ────────────────────────────────────────────
 # 用户口径（2026-11-13）："接到一个项目，先调研——搜索清楚可用工具、项目、
 # 需要的资料等等，尽可能多和优秀的基础上，再规划、执行……"
@@ -460,6 +555,7 @@ def run(*, seed: str, context: str = "", explorer=None, checker=None,
     # 与新建 topic（自主立项）两条路都要存。
     if topic_name:
         save_finding(store, topic_name, unit.finding)
+        inject_finding_context(store, topic_name)
 
     if not create_topic:
         return DiscoveryResult(finding=unit.finding, loop=res)
@@ -487,6 +583,9 @@ def run(*, seed: str, context: str = "", explorer=None, checker=None,
             # 同一份发现被重复调研，最贵的一步付两遍。
             store.set_phase(ir.topic.name, ir.topic.phase,
                             finding_id=unit.finding.id)
+            # 结构化注入根上下文/BRIEF：规划者拿到证据包而不是
+            # 只剩 goal 前 400 字（load_finding 生产接线）。
+            inject_finding_context(store, ir.topic.name)
     log(f"  ✓ 立项 topic={ir.topic.name}（{ir.topic.phase}）")
     return DiscoveryResult(finding=unit.finding, loop=res, topic=ir.topic)
 

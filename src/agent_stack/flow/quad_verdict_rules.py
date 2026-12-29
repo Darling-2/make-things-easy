@@ -1,6 +1,8 @@
 """Quad checker 裁决后处理：pass 标注与降级规则（纯函数，从 quad_runner 分出）。"""
 from __future__ import annotations
 
+from agent_stack.flow import feedback_render as FR
+
 
 def _annotate_check_verdict(verdict: dict, *, family_degraded: bool,
                            tier_name: str, verify_tier: dict | None) -> dict:
@@ -29,10 +31,11 @@ def _downgrade_inconsistent_pass(verdict: dict, passed: bool):
                      else []):
             if isinstance(item, dict):
                 _sev = str(item.get("severity") or "blocker").strip().lower()
-                if _sev != "minor":
+                # vague 缺陷（无 where/fix）不阻断 pass、不烧轮次：
+                # 没有可执行内容的缺陷分流待补证，见 feedback_render。
+                if _sev != "minor" and FR.is_actionable(item):
                     _hard_issues.append(item)
-            elif str(item or "").strip():
-                _hard_issues.append(item)
+            # 字符串缺陷无位置无修复，同样是 vague，不降级 pass。
         if _hard_issues:
             passed = False
             _old_reasons = verdict.get("reasons")
@@ -44,7 +47,7 @@ def _downgrade_inconsistent_pass(verdict: dict, passed: bool):
                 "downgraded": f"pass 但列出 {len(_hard_issues)} 条 blocker/major 缺陷",
                 "reasons": _old_reasons + [
                     f"checker 裁决自相矛盾：verdict=pass 但列出 {len(_hard_issues)} "
-                    "条 blocker/major/未分级缺陷，按 revise 处理"]}
+                    "条可执行 blocker/major 缺陷，按 revise 处理"]}
     return verdict, passed
 
 

@@ -1,5 +1,18 @@
 # 系统现状（STATUS）
 
+> **2026-12-29 v6.86.0 agent 间交互质量批次（feat/agent-interaction，基线 main 808f30e）**：
+> 审计结论：机制已建成但未成为主链路默认协议，落盘保真强、进模型上下文保真弱。
+> 六批落地：①反馈保真（统一 renderer、确定性 defect_id、按 task 归属、REBUTTAL 解析+
+> checker 复核、vague 分流）；②安全闭环（原生 tool_calls 过审批、A2A origin/https/
+> 元数据绑定+总 deadline+input-required 可恢复、decision gate 真放行/迟批 claim/deny 负缓存）；
+> ③交接保真（typed handoff 进父级有界摘要、handoff_filter 默认开、sibling contracts 合法 JSON、
+> 文件包 manifest 回执、transcript 截断修复）；④checker 材料章节预算装配+合同前置去重、
+> planner 字段契约、check_plan 确定性子集、build rubric 不逃逸 verify；⑤Finding/提案字段贯通、
+> 治理全局 needs-human、constraints 保留键 denylist；⑥legacy 6 模块物理删除（2461 行）、
+> 分层单一事实源、docscheck 计数闸、god-file 增长闸。版本推进 6.86.0。
+> 验证：各批相关单测+五闸门全绿，整合闸门见提交记录；本机 VM bwrap namespace 基线失败
+> 已对照基线复跑同败，CI 为绿证据。未证明：真实 equal-budget pilot、真网关/Orca/A2A 联调。
+
 > **2026-12-28 深度审计与修复批次（四轮修复已提交并推送 GitHub，模型配置保持单 doubao 不变）**：
 > ① holdout 判据链路：超长生成命令不再静默截断，显式记 `command_too_long` 降级并披露；
 > 新增 `task_brief.amend_generated_holdout`（只删不改）与 `flow/holdout_arbitration.py`：
@@ -717,7 +730,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` 275 个 `test_*.py` + `tests/` 75 个
+- 测试清单：`tests/unit/` 273 个 `test_*.py` + `tests/` 75 个（2026-12-29 批F 删除 legacy 后口径，docscheck 计数闸核对）
   顶层 `test*.py`（与磁盘一致，
   [TESTING-INVENTORY.md](TESTING-INVENTORY.md)），另有
   `tests/test-architecture.py` 45 项架构检查全通过（2026-12-28）。

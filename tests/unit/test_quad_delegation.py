@@ -97,7 +97,7 @@ class DelegationPolicyTests(unittest.TestCase):
             "## 结论\n### 决策\n- 采用接口 A\n### 假设\n- 上游稳定\n"
             "## 交付物\n- a.md\n## 验证\n- test 通过\n"
             "## 限制\n### 风险\n- 限流未知\n### 未决问题\n- 是否需要缓存",
-            manifest=[{"path": "a.md", "sha256": "abc", "bytes": 3}],
+            manifest=[{"path": "a.md", "sha256": "a" * 64, "bytes": 3}],
             task_runs={"build": {"status": "completed", "verify": "ok"}})
         self.assertEqual(handoff["decisions"], ["采用接口 A"])
         self.assertEqual(handoff["assumptions"], ["上游稳定"])

@@ -26,7 +26,6 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from agent_stack.contracts import serde                     # noqa: E402
 from agent_stack.contracts.topic import TopicTag            # noqa: E402
-from agent_stack.flow.delivery_gate import _approved_outbox  # noqa: E402
 from agent_stack.store.outbox import Outbox, action_digest  # noqa: E402
 from agent_stack.store.topic import CorruptStoreError, TopicStore  # noqa: E402
 
@@ -180,25 +179,6 @@ with tempfile.TemporaryDirectory() as td:
     check("prepare 同内容撞坏包报错",
           raises(lambda: box.prepare("alpha", "再发", ["report.md"])))
     check("坏包未被 prepare 覆盖", ppath.read_text("utf-8") == "{损坏")
-
-    print("[E] delivery_gate 裸读同口径")
-    gate_action = {"channel": "mail", "body": "闸门"}
-    good = {"id": "5555555555555555", "topic": "alpha", "workstream": "ws3",
-            "kind": "external_contact", "reason": "x", "state": "approved",
-            "action": gate_action,
-            "action_sha256": action_digest(gate_action),
-            "prepared_at": "2026-01-01T00:00:00", "executed": False}
-    write_json(outdir / "5555555555555555.json", good)
-    check("旧格式 approved 包闸门放行",
-          _approved_outbox(store.dir("alpha"), "ws3", gate_action)
-          .get("id") == good["id"])
-    write_json(outdir / "5555555555555555.json",
-               {**good, "executed": "yes"})
-    check("坏信封 approved 包闸门不放行",
-          _approved_outbox(store.dir("alpha"), "ws3", gate_action) == {})
-    write_raw(outdir / "5555555555555555.json", '["不是 object"]')
-    check("非 object 包闸门不崩不放行",
-          _approved_outbox(store.dir("alpha"), "ws3", gate_action) == {})
 
 print(f"\n通过 {_ok} / 失败 {len(_bad)}")
 if _bad:

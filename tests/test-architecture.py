@@ -157,22 +157,6 @@ for name in ("sandbox.py", "priv.py", "msgtypes.py"):
     n = len((SCRIPTS / name).read_text(encoding="utf-8").splitlines())
     check(f"scripts/{name} 是薄壳（{n} 行 < 40）", n < 40, f"{n} 行")
 
-print("\n[A4] 分层方向（依赖只能向下）")
-LAYERS = {"llm": 0, "core": 0, "config": 0,
-          "runtime": 1, "ops": 2, "apps": 3, "cli": 4}
-violations = []
-for p in py_files(SRC):
-    rel = p.relative_to(SRC).parts
-    if len(rel) < 2:
-        continue
-    me = rel[0]
-    if me not in LAYERS:
-        continue
-    for mod in imports_of(p):
-        if mod in LAYERS and LAYERS[mod] > LAYERS[me]:
-            violations.append(f"{me}/{p.name} → {mod}（向上依赖）")
-check("没有向上依赖", not violations, "; ".join(violations[:3]))
-
 print("\n[A5] 真代码路径在冻结区")
 fz = json.loads((STACK / "config" / "frozen.json").read_text(encoding="utf-8"))
 frozen = set(fz.get("frozen") or [])
@@ -320,9 +304,8 @@ _dup = [p.name for p in py_files(SCRIPTS) + py_files(SRC)
 check("没有第二份 extract_json 定义", not _dup, str(_dup))
 
 print("\n[A11] v3 分层方向（agent_stack.<layer> 全路径，含函数内延迟 import）")
-# A4 只按**裸名**排 v2 的 llm/core/ops/…，而 v3 的 import 全是
-# `agent_stack.<layer>` 全路径——A4 的 imports_of 取顶层名只会得到
-# "agent_stack"，对 v3 一条都抓不到（等于 v3 没有分层护栏）。这里按
+# 旧 A4 裸名表已删（批F）：它对 v3 全路径 import 一条都抓不到。
+# 这里按
 # **第二级**（layer）排，且用 ast.walk 遍历整棵树：**函数内的延迟 import
 # 也算**。v3 大量用延迟 import 断环（base.py 的 `from agent_stack.core
 # import capabilities` 就写在函数里），只查模块级会漏掉真正的向上依赖。
@@ -338,11 +321,14 @@ print("\n[A11] v3 分层方向（agent_stack.<layer> 全路径，含函数内延
 #   apps                          7   最上层（命令行入口在 scripts/ + bin/）
 # 迁移期 v3 复用 v2 的 core/ops，所以把 v2 层排进同一张表：方向朝下就合法，
 # 朝上（比如 store 反过来 import agents）立刻红。环由 A8 单独抓。
-V3_RANK = {
-    "contracts": 0, "ports": 0, "core": 0, "runtime": 0,
-    "store": 1, "gateways": 2, "llm": 3, "ops": 4,
-    "agents": 5, "flow": 6, "apps": 7,
-}
+# 分层秩唯一事实源在 scripts/arch-map.py（批F 收敛三套表为一套）：
+# 这里直接加载它，改秩只改一处，arch-map 与本文件结论永不分叉。
+import importlib.util as _ilu_layers
+_spec_layers = _ilu_layers.spec_from_file_location(
+    "arch_map_layers", STACK / "scripts" / "arch-map.py")
+_am_layers = _ilu_layers.module_from_spec(_spec_layers)
+_spec_layers.loader.exec_module(_am_layers)
+V3_RANK = _am_layers.LAYER_RANK
 
 
 def _abs_imports(p: Path) -> set[str]:
@@ -520,8 +506,7 @@ check("没有指向不存在文件的 markdown 链接", not _dead, "; ".join(_de
 
 print("\n[A16] legacy 与 engine identity 防扩散")
 _LEGACY_IMPORT_ALLOW = {
-    "src/agent_stack/flow/assembly.py", "src/agent_stack/flow/delivery_gate.py",
-    "src/agent_stack/flow/engine_router.py", "src/agent_stack/flow/final_review.py",
+    "src/agent_stack/flow/engine_router.py",
     "src/agent_stack/contracts/__init__.py",
 }
 _legacy_hits = set()
@@ -567,6 +552,11 @@ try:
         "from agent_stack.apps.swarm import views\n", encoding="utf-8")
     (_troot / "src" / "agent_stack" / "flow" / "bad_legacy.py").write_text(
         "from agent_stack.flow import unit_runner\n", encoding="utf-8")
+    (_troot / "src" / "agent_stack" / "flow" / "bad_legacy2.py").write_text(
+        "from agent_stack.flow.workstream import WorkUnit\n", encoding="utf-8")
+    (_troot / "src" / "agent_stack" / "store").mkdir(parents=True)
+    (_troot / "src" / "agent_stack" / "store" / "bad_layer.py").write_text(
+        "from agent_stack.agents import base\n", encoding="utf-8")
     (_troot / "scripts" / "ok_dashboard.py").write_text(
         "from agent_stack.apps.swarm import views\n", encoding="utf-8")
     (_old_root, _am._ROOT) = (_am._ROOT, _troot)
@@ -584,10 +574,69 @@ check("负向：核心层 import swarm 隔离面必须红",
 check("负向：import 退役 legacy 引擎模块必须红",
       any(v["rule"] == "legacy_retired"
           and v["file"].endswith("bad_legacy.py") for v in _iso), str(_iso))
+check("负向：import 批F退役模块（workstream）必须红",
+      any(v["rule"] == "legacy_retired"
+          and v["file"].endswith("bad_legacy2.py") for v in _iso), str(_iso))
+# 分层负向：临时根里 store(1) import agents(5) 必须被 scan() 抓到
+# （上面的 _troot 已被 finally 删除，这里重建一份最小根）
+_neg_layer = Path(_tempfile.mkdtemp(prefix="archmap-layer-"))
+try:
+    (_neg_layer / "src" / "agent_stack" / "store").mkdir(parents=True)
+    (_neg_layer / "scripts").mkdir()
+    (_neg_layer / "src" / "agent_stack" / "store" / "bad_layer.py").write_text(
+        "from agent_stack.agents import base\n", encoding="utf-8")
+    _old_root2, _am._ROOT = _am._ROOT, _neg_layer
+    try:
+        _layer_bad = [v for v in _am.scan().get("violations") or []
+                      if v["file"].endswith("bad_layer.py")]
+    finally:
+        _am._ROOT = _old_root2
+finally:
+    _shutil.rmtree(_neg_layer, ignore_errors=True)
+check("负向：store→agents 反向依赖必须红（分层表覆盖 store 层）",
+      bool(_layer_bad), str(_layer_bad))
 _ok_swarm = [v for v in _iso if v["file"] == "scripts/ok_dashboard.py"]
 check("负向对照：非白名单入口脚本 import swarm 同样红（只放行两个入口）",
       bool(_ok_swarm) and all(v["rule"] == "swarm_isolation"
                                for v in _ok_swarm), str(_ok_swarm))
+# 批F 新闸负向：文档计数漂移 / 新上帝文件必须红
+import importlib.util as _ilu2
+def _load_script(name, rel):
+    spec = _ilu2.spec_from_file_location(name, STACK / rel)
+    mod = _ilu2.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+_dc = _load_script("docscheck_shell", "scripts/docscheck.py")
+check("docscheck 计数闸正向：当前文档计数与实测一致",
+      not _dc.count_mismatches(), str(_dc.count_mismatches()))
+_hy = _load_script("hygiene_gate", "scripts/hygiene.py")
+check("hygiene 上帝文件闸正向：存量豁免内无增长",
+      not _hy.god_file_violations(STACK), str(_hy.god_file_violations(STACK)))
+_neg2 = Path(_tempfile.mkdtemp(prefix="gate-neg-"))
+try:
+    (_neg2 / "docs").mkdir(parents=True)
+    (_neg2 / "tests" / "unit").mkdir(parents=True)
+    (_neg2 / "src").mkdir()
+    (_neg2 / "docs" / "PUBLICATION_MANIFEST.md").write_text(
+        "当前跟踪文件总数：**99999**\n", encoding="utf-8")
+    (_neg2 / "docs" / "TESTING-INVENTORY.md").write_text(
+        "`tests/unit/`：**99999 个**\nlint 覆盖：**99999 个文件**\n",
+        encoding="utf-8")
+    (_neg2 / "src" / "agent_stack").mkdir(parents=True)
+    (_neg2 / "config").mkdir()
+    (_neg2 / "config" / "god-file-exemptions.json").write_text(
+        "{}", encoding="utf-8")
+    (_neg2 / "src" / "agent_stack" / "god.py").write_text(
+        "x = 1\n" * 3001, encoding="utf-8")
+    check("负向：文档计数写错必须红",
+          len(_dc.count_mismatches(_neg2)) >= 2,
+          str(_dc.count_mismatches(_neg2)))
+    check("负向：新上帝文件无豁免必须红",
+          any(v["file"].endswith("god.py")
+              for v in _hy.god_file_violations(_neg2)),
+          str(_hy.god_file_violations(_neg2)))
+finally:
+    _shutil.rmtree(_neg2, ignore_errors=True)
 check("check() 把隔离违反转成失败项（非静默）",
       any("隔离面（swarm_isolation）" in f for f in _neg_fails)
       and any("隔离面（legacy_retired）" in f for f in _neg_fails),

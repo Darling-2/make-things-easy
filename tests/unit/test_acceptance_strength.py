@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验收强度分级单测 —— 分类器四态 + 检查者材料弱验收提示 + manifest/README
+"""验收强度分级单测 —— 分类器四态 + manifest/README
 透出，零模型调用。
 
 钉住的行为（2026-11-21 第一性审计："能用"必须被运行级判据验证——
@@ -33,7 +33,6 @@ os.environ["AGENT_STACK_TOPICS"] = str(Path(_HOME) / "topics")
 from agent_stack.contracts import Workstream, WorkstreamState  # noqa: E402
 from agent_stack.flow import deliverables as DLV  # noqa: E402
 from agent_stack.flow.unit_acceptance import acceptance_strength  # noqa: E402
-from agent_stack.flow.workstream import WorkUnit  # noqa: E402
 from agent_stack.store.topic import TopicStore, tag_for  # noqa: E402
 
 _ok = 0
@@ -76,31 +75,6 @@ def sect_a() -> None:
           acceptance_strength(["test -f docs/deploy.md"]) == "existence", "")
 
 
-def sect_b() -> None:
-    print("\n[B] 检查者材料弱验收提示")
-    store = TopicStore()
-    store.create("as-b", "验收强度测试", tag_for("human", submitted_by="as"))
-    wt = Path(tempfile.mkdtemp(prefix="as-b-wt-"))
-    (wt / "x.py").write_text("print(1)\n", encoding="utf-8")
-
-    def material_for(verify):
-        ws = Workstream(id="", topic="as-b", part="p", agent="executor",
-                        goal="g", write_set=["x.py"], verify_commands=list(verify))
-        return WorkUnit(ws=ws, agent=None, store=store, worktree=wt,
-                        topic="as-b").material()
-
-    weak = material_for(["test -f x.py"])
-    check("existence → ⚠ 验收强度块（裁定责任交给检查者）",
-          "验收强度" in weak and "存在性" in weak
-          and "不构成放行理由" in weak, weak[-260:])
-    none_m = material_for([])
-    check("none → 提示（无验收命令）",
-          "验收强度" in none_m and "无验收命令" in none_m, none_m[-200:])
-    strong = material_for(["pytest -v t.py"])
-    check("behavioral → 无提示（零噪音）",
-          "验收强度" not in strong, strong[-200:])
-
-
 def sect_c() -> None:
     print("\n[C] manifest/README 透出")
     store = TopicStore()
@@ -126,7 +100,6 @@ def sect_c() -> None:
 
 def main() -> int:
     sect_a()
-    sect_b()
     sect_c()
     return summary()
 

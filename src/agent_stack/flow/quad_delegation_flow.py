@@ -11,6 +11,7 @@ from agent_stack.flow.quad_plan_views import _node_dir, _write_json
 
 
 from agent_stack.flow.quad_flow_bridge import QR
+from agent_stack.flow.quad_rebuttal import _sanitize_child_constraints
 
 def _collect_delegation_requests(tasks: list[dict], runs: dict,
                                  parent_goal: str):
@@ -140,7 +141,7 @@ def _recover_delegation_wait(ctx: QuadContext, fresh: QuadUnit,
 def _build_delegation_specs(fresh: QuadUnit,
                             requests: list[tuple[dict, dict]],
                             children: list[dict], wave: int,
-                            brief: dict) -> list[dict]:
+                            brief: dict, *, ctx=None) -> list[dict]:
     specs: list[dict] = []
     for child in children:
         request = child.pop("_request")
@@ -149,7 +150,8 @@ def _build_delegation_specs(fresh: QuadUnit,
         digest = hashlib.sha256(
             f"{fresh.unit_id}|{wave}|{source_task}|{name}|{child.get('goal', '')}"
             .encode("utf-8")).hexdigest()[:20]
-        constraints = dict(child.get("constraints") or {})
+        constraints = _sanitize_child_constraints(
+            child.get("constraints"), ctx=ctx, parent_id=fresh.unit_id)
         constraints.update({
             "parent_brief": brief,
             "child_contract": {

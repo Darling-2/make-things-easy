@@ -4,8 +4,11 @@
 钉住的语义：
   * build_handoff 附加 payload 投影，既有字段语义不变；complete 与
     outcome 口径一致，不伪造双 ID。
-  * 父级裁剪开关默认关、写错词按关；开时 parent_context 裁剪留痕，
-    必留字段（文件/决策）在 context 里。
+  * 父级裁剪开关默认开、显式 off 才关；parent_context 裁剪留痕，
+    必留字段（文件/决策/风险）在 context 里。
+  * complete 更严：risks/open_questions 缺失或指纹格式坏标
+    incomplete_reasons，不冒充完成；截断留痕。
+  * transcript 截断保留最新整条，单条超限不返空。
   * Orca worker_done 同批重复投递只认第一次（哪怕重复那条 outcome
     不同也不翻案），重复记进 meta.duplicate_worker_done；
     先到非法 outcome 不挡后续合法信号；跨 run() 同键也去重。
@@ -45,7 +48,7 @@ REPORT = ("## 结论\n### 决策\n- 采用接口 A\n### 假设\n- 上游稳定\n
           "## 限制\n### 风险\n- 限流未知\n### 未决问题\n- 是否需要缓存")
 
 print("[A] build_handoff payload 投影")
-h = QH.build_handoff(REPORT, manifest=[{"path": "a.md", "sha256": "x",
+h = QH.build_handoff(REPORT, manifest=[{"path": "a.md", "sha256": "a" * 64,
                                         "bytes": 3}],
                      task_runs={"build": {"status": "completed",
                                           "verify": "ok"}},
@@ -67,11 +70,14 @@ check("build_payload 可单独调用", p2["from_unit"] == "x"
 
 print("[B] 父级裁剪开关与 parent_context")
 os.environ.pop(QH.ENV_HANDOFF_FILTER, None)
-check("开关默认关", QH.handoff_filter_enabled() is False)
+check("开关默认开", QH.handoff_filter_enabled() is True)
+os.environ[QH.ENV_HANDOFF_FILTER] = "off"
+check("开关显式关", QH.handoff_filter_enabled() is False)
+os.environ[QH.ENV_HANDOFF_FILTER] = "0"
+check("开关 0 关", QH.handoff_filter_enabled() is False)
 os.environ[QH.ENV_HANDOFF_FILTER] = "banana"
-check("开关写错词按关（负向）", QH.handoff_filter_enabled() is False)
-os.environ[QH.ENV_HANDOFF_FILTER] = "on"
-check("开关显式开", QH.handoff_filter_enabled() is True)
+check("开关写错词按默认开（不悄悄关保真通道）",
+      QH.handoff_filter_enabled() is True)
 os.environ.pop(QH.ENV_HANDOFF_FILTER, None)
 
 big = QH.build_handoff(
@@ -89,6 +95,70 @@ check("预算内不裁", trace2["dropped"] == [] and "采用接口 A" in ctx2)
 old = {k: v for k, v in h.items() if k != "payload"}
 ctx3, _ = QH.parent_context(old, from_unit="child-1", to_unit="parent-1")
 check("无 payload 的旧 handoff 可裁剪", "child-1" in ctx3 and "决策" in ctx3)
+
+print("[B2] complete 更严 + 截断留痕 + 指纹校验")
+no_risk = QH.build_handoff(
+    "## 决策\n- 用 A\n## 未决问题\n- 无",
+    manifest=[{"path": "a.md", "sha256": "b" * 64, "bytes": 1}])
+check("缺 risks 不 complete", no_risk["complete"] is False
+      and "missing_risks" in no_risk["incomplete_reasons"], str(no_risk))
+check("缺 risks outcome 不冒充 succeeded",
+      no_risk["payload"]["outcome"] == "in_progress")
+bad_sha = QH.build_handoff(REPORT, manifest=[
+    {"path": "a.md", "sha256": "not-a-sha", "bytes": 3}])
+check("指纹格式坏不 complete", bad_sha["complete"] is False
+      and any(r.startswith("invalid_artifact_fingerprint")
+              for r in bad_sha["incomplete_reasons"]), str(bad_sha))
+check("指纹坏留 integrity_errors", bool(bad_sha.get("integrity_errors")))
+many = QH.build_handoff(
+    "## 风险\n" + "\n".join(f"- 风险{i}" for i in range(12))
+    + "\n## 决策\n- " + "决" * 400
+    + "\n## 未决问题\n- 无",
+    manifest=[{"path": "a.md", "sha256": "c" * 64}])
+check("超条数截断留痕", many["truncation"]["risks"]["dropped"] == 4,
+      str(many.get("truncation")))
+check("超长条截断留痕",
+      many["truncation"]["decisions"]["truncated_chars"] > 0
+      and "截断" in many["decisions"][0], str(many.get("truncation")))
+# parent_context：summary 很长时先截 summary，decisions/risks 不丢。
+risky = QH.build_handoff(
+    "## 决策\n- 决策甲\n## 风险\n- 风险甲\n- 风险乙\n"
+    "## 未决问题\n- 问题甲",
+    manifest=[{"path": "a.md", "sha256": "d" * 64}],
+    from_unit="c", to_unit="p")
+rctx, rtrace = QH.parent_context(risky, summary="长" * 3000,
+                                 budget_chars=900)
+check("裁剪不丢 decisions/risks",
+      "决策甲" in rctx and "风险甲" in rctx and "风险乙" in rctx, rctx)
+check("裁剪留痕非空", bool(rtrace["dropped"] or rtrace["truncated"]),
+      str(rtrace))
+
+print("[B3] transcript 保留最新")
+import sqlite3
+from agent_stack.agents import context as CTX
+with tempfile.TemporaryDirectory() as td:
+    db = Path(td) / "s.db"
+    con = sqlite3.connect(db)
+    con.execute("create table messages (session_id text, role text,"
+                " tool_name text, content text, timestamp real)")
+    for i in range(10):
+        con.execute("insert into messages values (?,?,?,?,?)",
+                    ("sess", "assistant", "", f"进展{i} " + "x" * 100, i))
+    con.commit(); con.close()
+    text = CTX.transcript("sess", dbs=[db], max_chars=400)
+    check("transcript 保留最新进展", "进展9" in text, text[-200:])
+    check("transcript 丢最旧", "进展0" not in text)
+    check("transcript 不超预算", len(text) <= 400, str(len(text)))
+    # 单条超限：不返空，保留尾部结论。
+    con = sqlite3.connect(db)
+    con.execute("delete from messages")
+    con.execute("insert into messages values (?,?,?,?,?)",
+                ("sess", "assistant", "", "头" * 5000 + "最终结论XYZ", 1))
+    con.commit(); con.close()
+    one = CTX.transcript("sess", dbs=[db], max_chars=300)
+    check("单条超限不返空且保留尾部", bool(one) and "最终结论XYZ" in one,
+          one[-120:])
+    check("单条超限不超预算", len(one) <= 300, str(len(one)))
 
 print("[C] Orca worker_done 去重")
 FAKE = r'''

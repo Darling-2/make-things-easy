@@ -370,7 +370,7 @@ def _lease_refusal(args) -> int:
     return _fail(UserError(
         code="invalid_state",
         what="已有推进器在开车，单次推进不启动（不会双跑）",
-        why="跨引擎租约被常驻推进器持有，它会自动接手推进",
+        why="已有推进器在开车：跨引擎租约被常驻推进器持有，它会自动接手推进",
         next_cmd="python3 scripts/flow.py cockpit（看它推进到哪）；"
                  "确要手动推先停常驻："
                  "systemctl --user stop agent-flow"), args,

@@ -299,18 +299,9 @@ def declared_free(m) -> bool:
     return bool((m or {}).get("free", True))
 
 
-def build() -> tuple[dict, dict]:
-    gw = gateway_models()
-    rows = db_models()
-    old_rank, old_err = read_rank()
-    nim = nim_models(old_rank, old_err)
-    curated, curated_byname, history = load_curated(old_rank, old_err)
-    if IGNORE_HISTORY:
-        history = {}
-
-    catalog: list[dict] = []
-    seen: set[tuple[str, str]] = set()
-
+def _gateway_catalog(rows: list[dict], gw: dict,
+                     seen: set[tuple[str, str]]) -> list[dict]:
+    out: list[dict] = []
     # 1) 网关目录（含付费的也记，但标 paid，方便以后要不要接）
     for r in rows:
         mid, plat = str(r["model_id"]), str(r["platform"])
@@ -318,7 +309,8 @@ def build() -> tuple[dict, dict]:
             continue
         seen.add((plat, mid))
         g = gw.get(mid) or {}
-        free = not (r.get("paid_input_per_m") or 0) and not (r.get("paid_output_per_m") or 0)
+        free = not (r.get("paid_input_per_m") or 0) and not (
+            r.get("paid_output_per_m") or 0)
         keyed = plat in KEYED_PLATFORMS
         if not keyed:
             state = "no_key"
@@ -331,7 +323,7 @@ def build() -> tuple[dict, dict]:
             # 实测：`nvidia/nemotron-3-ultra-550b-a55b` 不在列表里，但调用成功；
             # 平台有 key 就说明这条路可能通，按乐观处理，让运行时冷却兜底。
             state = "unlisted"
-        catalog.append({
+        out.append({
             "model": mid, "provider": plat, "kind": kind_of(mid),
             "free": free, "state": state, "locked": not keyed,
             # 免费额度的硬上限。最紧的有 rpd=20（一天 20 次）、rpm=1（一分钟 1 次），
@@ -340,27 +332,35 @@ def build() -> tuple[dict, dict]:
             "ctx": r.get("context_window"), "tools": bool(r.get("supports_tools")),
             "catalog_rank": r.get("intelligence_rank"),
             "display": r.get("display_name"), "src": "gateway-catalog",
-            "note": (g.get("unavailable_reason") or "") if g else "网关只列规范名，这个名字没列出来",
+            "note": (g.get("unavailable_reason") or "") if g
+            else "网关只列规范名，这个名字没列出来",
         })
+    return out
 
+
+def _nim_catalog(nim: list[dict],
+                 seen: set[tuple[str, str]]) -> list[dict]:
+    out: list[dict] = []
     # 2) NVIDIA 名单（从现有 rank 继承；请求仍经网关，不再直连 NIM）
     for m in nim:
         mid = m["model_id"]
         if ("nvidia", mid) in seen:
             continue
         seen.add(("nvidia", mid))
-        catalog.append({
+        out.append({
             "model": mid, "provider": "nvidia", "kind": kind_of(mid),
-            "free": True, "state": "ok", "locked": False, "ctx": None, "tools": False,
-            "catalog_rank": None, "display": m["display_name"], "src": "nvidia-seed",
+            "free": True, "state": "ok", "locked": False, "ctx": None,
+            "tools": False, "catalog_rank": None, "display": m["display_name"],
+            "src": "nvidia-seed",
             "note": "NVIDIA 模型名经本地网关转发（直连已停用）",
         })
+    return out
 
+
+def _provider_catalog(reg: dict,
+                      seen: set[tuple[str, str]]) -> list[dict]:
+    out: list[dict] = []
     # 3) AMD / Nous 来自 providers.json 的显式声明
-    try:
-        reg = json.loads((CONFIG / "providers.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        reg = {}
     for pname, spec in (reg.get("providers") or {}).items():
         if pname in ("gateway", "nvidia"):
             continue
@@ -369,85 +369,96 @@ def build() -> tuple[dict, dict]:
             if not mid or (pname, mid) in seen:
                 continue
             seen.add((pname, mid))
-            catalog.append({
-                "model": mid, "provider": pname, "kind": "chat" if m.get("chat", True) else "other",
+            out.append({
+                "model": mid, "provider": pname,
+                "kind": "chat" if m.get("chat", True) else "other",
                 # providers.json 声明可显式标 free:false（占位/收费示例）；
                 # 未写默认 True，保持已声明免费名单的旧口径。
-                "free": declared_free(m), "state": "busy" if m.get("busy") else "ok",
-                "locked": False, "ctx": None, "tools": False, "catalog_rank": None,
+                "free": declared_free(m),
+                "state": "busy" if m.get("busy") else "ok",
+                "locked": False, "ctx": None, "tools": False,
+                "catalog_rank": None,
                 # role_routed：路由型选择器（magpie 主供伪模型）的声明位。
                 # 它的 score 是置顶分不是能力分，难度上限对它不适用——
                 # 不传下去的话，每次重建都会把豁免冲掉（policy._eligible 静默收紧）。
                 "role_routed": bool(m.get("role_routed")),
                 "display": mid, "src": "providers.json", "note": m.get("note", ""),
             })
+    return out
 
-    # ── rank 表：所有 kind=chat 的条目都进链（含 busy / no_key）──
-    entries: list[dict] = []
-    for c in catalog:
-        if c["kind"] != "chat":
-            continue
-        mid, plat = c["model"], c["provider"]
-        cur = curated.get((plat, mid)) or curated_byname.get(mid.lower())
-        if cur:
-            score = float(cur["score"])
-            src = cur.get("score_src", "leaderboard")
-            family = cur.get("family") or mid.split("/")[0]
-            tier = cur.get("tier") or ""
-        else:
-            score = proxy_score(mid)
-            src = "proxy"
-            family = guess_family(mid)
-            tier = "strong" if score >= 43 else "fast" if score <= 36 else ""
-        e = {
-            "model": mid, "provider": plat, "group": group_of(mid),
-            "score": score, "score_src": src, "family": family,
-            "tier": tier,
-            # `free` = **厂商挂牌价是否为 0**，不是我们的账单。
-            # 网关的 paid_input_per_m/paid_output_per_m 只被 analytics 用来算
-            # est_savings（"按挂牌价买要花多少"）。实测 11 个密钥全是免费档，
-            # 走网关不产生费用。这个字段留给 `policy.free_only` 这个**默认关**
-            # 的开关用，平时只作展示。
-            "free": bool(c.get("free", True)),
-            "alive": c["state"] in ("ok", "unlisted"),
-            "state": c["state"],
-            "probed_at": (cur or {}).get("probed_at", TODAY if c["state"] == "ok" else ""),
-            "source": c["src"],
-        }
-        if cur and cur.get("last_probe"):
-            e["last_probe"] = cur["last_probe"]
-        if c["locked"]:
-            e["locked"] = True
-            e["note"] = "平台没配密钥：留档，不删（配了 key 立刻可用）"
-        elif c["state"] == "busy":
-            e["busy"] = True
-            e["note"] = "当前不可用（429/502/超时）——不是停用，冷却后自动回归"
-        # 实测历史优先于目录标记：探测过的条目，state/alive 以探测为准。
-        h = history.get((plat, mid))
-        if h:
-            e["alive"] = bool(h.get("alive"))
-            e["state"] = str(h.get("state") or e["state"])
-            e["probed_at"] = h.get("probed_at") or e["probed_at"]
-            for k in ("last_probe", "latency_s", "busy", "gone", "locked"):
-                if h.get(k) is not None:
-                    e[k] = h[k]
-            if h.get("note"):
-                e["note"] = h["note"]
-            if e["state"] in ("busy", "gone"):
-                e["alive"] = False
-        if c.get("ctx"):
-            e["ctx"] = c["ctx"]
-        if c.get("role_routed"):
-            e["role_routed"] = True
-        # 额度上限只在真有值时才写，避免给 600 多条加上一堆 null
-        if c.get("rpm"):
-            e["rpm"] = c["rpm"]
-        if c.get("rpd"):
-            e["rpd"] = c["rpd"]
-        entries.append(e)
 
-    entries.sort(key=lambda x: (-x["score"], x["provider"], x["model"]))
+def _rank_entry_base(c: dict, curated: dict, curated_byname: dict):
+    mid, plat = c["model"], c["provider"]
+    cur = curated.get((plat, mid)) or curated_byname.get(mid.lower())
+    if cur:
+        score = float(cur["score"])
+        src = cur.get("score_src", "leaderboard")
+        family = cur.get("family") or mid.split("/")[0]
+        tier = cur.get("tier") or ""
+    else:
+        score = proxy_score(mid)
+        src = "proxy"
+        family = guess_family(mid)
+        tier = "strong" if score >= 43 else "fast" if score <= 36 else ""
+    e = {
+        "model": mid, "provider": plat, "group": group_of(mid),
+        "score": score, "score_src": src, "family": family,
+        "tier": tier,
+        # `free` = **厂商挂牌价是否为 0**，不是我们的账单。
+        # 网关的 paid_input_per_m/paid_output_per_m 只被 analytics 用来算
+        # est_savings（"按挂牌价买要花多少"）。实测 11 个密钥全是免费档，
+        # 走网关不产生费用。这个字段留给 `policy.free_only` 这个**默认关**
+        # 的开关用，平时只作展示。
+        "free": bool(c.get("free", True)),
+        "alive": c["state"] in ("ok", "unlisted"),
+        "state": c["state"],
+        "probed_at": (cur or {}).get("probed_at", TODAY if c["state"] == "ok" else ""),
+        "source": c["src"],
+    }
+    if cur and cur.get("last_probe"):
+        e["last_probe"] = cur["last_probe"]
+    if c["locked"]:
+        e["locked"] = True
+        e["note"] = "平台没配密钥：留档，不删（配了 key 立刻可用）"
+    elif c["state"] == "busy":
+        e["busy"] = True
+        e["note"] = "当前不可用（429/502/超时）——不是停用，冷却后自动回归"
+    return e
 
+
+def _apply_rank_history(e: dict, h: dict) -> None:
+    # 实测历史优先于目录标记：探测过的条目，state/alive 以探测为准。
+    e["alive"] = bool(h.get("alive"))
+    e["state"] = str(h.get("state") or e["state"])
+    e["probed_at"] = h.get("probed_at") or e["probed_at"]
+    for k in ("last_probe", "latency_s", "busy", "gone", "locked"):
+        if h.get(k) is not None:
+            e[k] = h[k]
+    if h.get("note"):
+        e["note"] = h["note"]
+    if e["state"] in ("busy", "gone"):
+        e["alive"] = False
+
+
+def _rank_entry(c: dict, curated: dict, curated_byname: dict,
+                history: dict) -> dict:
+    e = _rank_entry_base(c, curated, curated_byname)
+    h = history.get((c["provider"], c["model"]))
+    if h:
+        _apply_rank_history(e, h)
+    if c.get("ctx"):
+        e["ctx"] = c["ctx"]
+    if c.get("role_routed"):
+        e["role_routed"] = True
+    # 额度上限只在真有值时才写，避免给 600 多条加上一堆 null
+    if c.get("rpm"):
+        e["rpm"] = c["rpm"]
+    if c.get("rpd"):
+        e["rpd"] = c["rpd"]
+    return e
+
+
+def _group_and_sort_entries(entries: list[dict]) -> list[dict]:
     # 同模型的多个供应商要相邻（policy 以 group 为排序单位，这里先按 group 聚一下）
     order: list[str] = []
     buckets: dict[str, list[dict]] = {}
@@ -460,10 +471,41 @@ def build() -> tuple[dict, dict]:
     flat: list[dict] = []
     # 文件里的顺序与 policy.entries() 的排序契约保持一致：**可用优先，再按分数**。
     # 不然人打开 json 看到的第一条是个 busy 的 502 模型，会以为表坏了。
-    for g in sorted(order, key=lambda g: (not any(x["alive"] for x in buckets[g]),
-                                          -max(x["score"] for x in buckets[g]), g)):
-        flat.extend(sorted(buckets[g], key=lambda x: (not x["alive"], -x["score"])))
+    for g in sorted(order, key=lambda g: (
+            not any(x["alive"] for x in buckets[g]),
+            -max(x["score"] for x in buckets[g]), g)):
+        flat.extend(sorted(buckets[g],
+                           key=lambda x: (not x["alive"], -x["score"])))
+    return flat
 
+
+def build() -> tuple[dict, dict]:
+    gw = gateway_models()
+    rows = db_models()
+    old_rank, old_err = read_rank()
+    nim = nim_models(old_rank, old_err)
+    curated, curated_byname, history = load_curated(old_rank, old_err)
+    if IGNORE_HISTORY:
+        history = {}
+
+    seen: set[tuple[str, str]] = set()
+    catalog = _gateway_catalog(rows, gw, seen)
+    catalog.extend(_nim_catalog(nim, seen))
+    # 3) AMD / Nous 来自 providers.json 的显式声明
+    try:
+        reg = json.loads((CONFIG / "providers.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        reg = {}
+    catalog.extend(_provider_catalog(reg, seen))
+
+    # ── rank 表：所有 kind=chat 的条目都进链（含 busy / no_key）──
+    entries: list[dict] = []
+    for c in catalog:
+        if c["kind"] != "chat":
+            continue
+        entries.append(_rank_entry(c, curated, curated_byname, history))
+    entries.sort(key=lambda x: (-x["score"], x["provider"], x["model"]))
+    flat = _group_and_sort_entries(entries)
     stats = summarize(catalog, flat)
     rank = {
         "_comment": "模型能力排序表（能力优先调用策略的输入）。顺序 = 调用顺序。",
@@ -492,7 +534,6 @@ def build() -> tuple[dict, dict]:
         "models": catalog,
     }
     return rank, catalog_doc
-
 
 def guess_family(mid: str) -> str:
     low = mid.lower()

@@ -355,6 +355,121 @@ def _sccs(graph: dict) -> list:
     return sorted(result)
 
 
+def _check_duplicate_edges(seen: dict, _report) -> None:
+    for uid, (parent, children, deps) in seen.items():
+        for label, refs, kind in (
+                ("children", children, "duplicate_child_edges"),
+                ("depends_on", deps, "duplicate_dependency_edges")):
+            dup = sorted({r for r in refs if refs.count(r) > 1})
+            for ref in dup:
+                _report(kind, [uid, ref],
+                        f"{uid} 的 {label} 重复引用 {ref}"
+                        f"（{refs.count(ref)} 次）")
+
+
+def _build_projection_graphs(seen: dict, ids: set, _report):
+    child_graph: dict = {}
+    dep_graph: dict = {}
+    referenced_by: dict = {}
+    for uid, (parent, children, deps) in seen.items():
+        child_graph[uid] = [c for c in dict.fromkeys(children)
+                            if c in ids]
+        dep_graph[uid] = [d for d in dict.fromkeys(deps) if d in ids]
+        for child in dict.fromkeys(children):
+            referenced_by.setdefault(child, []).append(uid)
+            if child not in ids:
+                _report("missing_children", [uid, child],
+                        f"{uid} 的 children 指向集合外 unit：{child}")
+        for dep in dict.fromkeys(deps):
+            if dep not in ids:
+                _report("missing_dependencies", [uid, dep],
+                        f"{uid} 的 depends_on 指向集合外 unit：{dep}")
+        if uid in deps:
+            _report("self_dependencies", [uid],
+                    f"{uid} 依赖自己（自环，调度层 fail-closed）")
+        if parent and parent not in ids:
+            _report("missing_parent", [uid, parent],
+                    f"{uid} 的 parent_id 指向集合外 unit：{parent}")
+        elif parent and uid not in seen[parent][1]:
+            _report("parent_child_mismatch", [parent, uid],
+                    f"{uid} 自称父级 {parent}，但 {parent} 的 "
+                    "children 未列它")
+    return child_graph, dep_graph, referenced_by
+
+
+def _report_reverse_parent_issues(seen: dict, ids: set,
+                                  referenced_by: dict, _report) -> None:
+    for child, parents in sorted(referenced_by.items()):
+        if child in ids and len(parents) > 1:
+            _report("multi_parent", [child, *parents],
+                    f"{child} 被多个父级 children 引用："
+                    + "、".join(parents))
+        # 反向 mismatch：被列为子但自称父级不是列它的人（且自称
+        # 父级在集合内时正向已报过，避免同一对重复报）。
+        if child in ids:
+            claimed = seen[child][0]
+            for parent in parents:
+                if claimed and claimed != parent \
+                        and claimed not in ids:
+                    _report("parent_child_mismatch", [parent, child],
+                            f"{parent} 的 children 列了 {child}，"
+                            f"但 {child} 自称父级 {claimed}（集合外）")
+
+
+def _report_topology_cycles(seen: dict, child_graph: dict,
+                            dep_graph: dict, _report) -> None:
+    for comp in _sccs(dep_graph):
+        _report("dependency_cycles", comp,
+                "depends_on 成环：" + "、".join(comp))
+    for comp in _sccs(child_graph):
+        _report("tree_cycles", comp,
+                "children 父子成环：" + "、".join(comp))
+    for uid in seen:
+        if uid in seen[uid][1]:
+            _report("tree_cycles", [uid],
+                    f"{uid} 的 children 含自己（父子自环）")
+
+
+def _resolve_topology_root(seen: dict, ids: set, referenced_by: dict,
+                           root_id: str, _report):
+    roots = [uid for uid in seen if uid not in referenced_by]
+    root = None
+    if root_id:
+        if root_id not in ids:
+            _report("missing_root", [root_id],
+                    f"指定 root_id 不在集合内：{root_id}")
+        else:
+            root = root_id
+    elif len(roots) == 1:
+        root = roots[0]
+    elif not roots:
+        _report("no_root", [],
+                "每个 unit 都被 children 引用，无根（树环或互引）")
+    else:
+        _report("multiple_roots", roots,
+                "多个未被 children 引用的根候选："
+                + "、".join(roots))
+    return roots, root
+
+
+def _check_topology_reach(root, ids: set, child_graph: dict, _report):
+    if root is None:
+        return None, None
+    reached: set = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        if cur in reached:
+            continue
+        reached.add(cur)
+        stack.extend(child_graph.get(cur, ()))
+    unreachable = sorted(ids - reached)
+    for uid in unreachable:
+        _report("orphans", [uid],
+                f"{uid} 从根 {root} 沿 children 不可达（孤儿）")
+    return len(reached), unreachable
+
+
 def check_topology(units, *, root_id: str = "") -> dict:
     """unit 集合结构校验：逐类明说，不抛、不改树。
 
@@ -418,99 +533,15 @@ def check_topology(units, *, root_id: str = "") -> dict:
                 f"unit_id 为空或含投影语法字符：{uid!r}")
 
     ids = set(seen)
-    child_graph: dict = {}
-    dep_graph: dict = {}
-    referenced_by: dict = {}
-    for uid, (parent, children, deps) in seen.items():
-        for label, refs, kind in (
-                ("children", children, "duplicate_child_edges"),
-                ("depends_on", deps, "duplicate_dependency_edges")):
-            dup = sorted({r for r in refs if refs.count(r) > 1})
-            for ref in dup:
-                _report(kind, [uid, ref],
-                        f"{uid} 的 {label} 重复引用 {ref}"
-                        f"（{refs.count(ref)} 次）")
-        child_graph[uid] = [c for c in dict.fromkeys(children)
-                            if c in ids]
-        dep_graph[uid] = [d for d in dict.fromkeys(deps) if d in ids]
-        for child in dict.fromkeys(children):
-            referenced_by.setdefault(child, []).append(uid)
-            if child not in ids:
-                _report("missing_children", [uid, child],
-                        f"{uid} 的 children 指向集合外 unit：{child}")
-        for dep in dict.fromkeys(deps):
-            if dep not in ids:
-                _report("missing_dependencies", [uid, dep],
-                        f"{uid} 的 depends_on 指向集合外 unit：{dep}")
-        if uid in deps:
-            _report("self_dependencies", [uid],
-                    f"{uid} 依赖自己（自环，调度层 fail-closed）")
-        if parent and parent not in ids:
-            _report("missing_parent", [uid, parent],
-                    f"{uid} 的 parent_id 指向集合外 unit：{parent}")
-        elif parent and uid not in seen[parent][1]:
-            _report("parent_child_mismatch", [parent, uid],
-                    f"{uid} 自称父级 {parent}，但 {parent} 的 "
-                    "children 未列它")
-    for child, parents in sorted(referenced_by.items()):
-        if child in ids and len(parents) > 1:
-            _report("multi_parent", [child, *parents],
-                    f"{child} 被多个父级 children 引用："
-                    + "、".join(parents))
-        # 反向 mismatch：被列为子但自称父级不是列它的人（且自称
-        # 父级在集合内时正向已报过，避免同一对重复报）。
-        if child in ids:
-            claimed = seen[child][0]
-            for parent in parents:
-                if claimed and claimed != parent \
-                        and claimed not in ids:
-                    _report("parent_child_mismatch", [parent, child],
-                            f"{parent} 的 children 列了 {child}，"
-                            f"但 {child} 自称父级 {claimed}（集合外）")
-    for comp in _sccs(dep_graph):
-        _report("dependency_cycles", comp,
-                "depends_on 成环：" + "、".join(comp))
-    for comp in _sccs(child_graph):
-        _report("tree_cycles", comp,
-                "children 父子成环：" + "、".join(comp))
-    for uid in seen:
-        if uid in seen[uid][1]:
-            _report("tree_cycles", [uid],
-                    f"{uid} 的 children 含自己（父子自环）")
-
-    roots = [uid for uid in seen if uid not in referenced_by]
-    root = None
-    unreachable = None
-    reachable_count = None
-    if root_id:
-        if root_id not in ids:
-            _report("missing_root", [root_id],
-                    f"指定 root_id 不在集合内：{root_id}")
-        else:
-            root = root_id
-    elif len(roots) == 1:
-        root = roots[0]
-    elif not roots:
-        _report("no_root", [],
-                "每个 unit 都被 children 引用，无根（树环或互引）")
-    else:
-        _report("multiple_roots", roots,
-                "多个未被 children 引用的根候选："
-                + "、".join(roots))
-    if root is not None:
-        reached: set = set()
-        stack = [root]
-        while stack:
-            cur = stack.pop()
-            if cur in reached:
-                continue
-            reached.add(cur)
-            stack.extend(child_graph.get(cur, ()))
-        reachable_count = len(reached)
-        unreachable = sorted(ids - reached)
-        for uid in unreachable:
-            _report("orphans", [uid],
-                    f"{uid} 从根 {root} 沿 children 不可达（孤儿）")
+    _check_duplicate_edges(seen, _report)
+    child_graph, dep_graph, referenced_by = _build_projection_graphs(
+        seen, ids, _report)
+    _report_reverse_parent_issues(seen, ids, referenced_by, _report)
+    _report_topology_cycles(seen, child_graph, dep_graph, _report)
+    roots, root = _resolve_topology_root(
+        seen, ids, referenced_by, root_id, _report)
+    reachable_count, unreachable = _check_topology_reach(
+        root, ids, child_graph, _report)
     truncated = any(len(i["units"]) >= _CHECK_LIST_CAP
                     for i in issues) or \
         sum(counts.values()) > len(issues)

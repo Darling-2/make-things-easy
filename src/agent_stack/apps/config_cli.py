@@ -491,6 +491,128 @@ def validate(root: Path | None = None) -> list[str]:
     return problems
 
 
+def _driver_opts_warnings(name: str, raw: dict) -> list[str]:
+    out: list[str] = []
+    for key in sorted(set(raw) - _DRIVER_KEYS):
+        out.append(f"config/agents.json: drivers.{name} "
+                   f"未知字段 {key!r}（没人读）")
+    opts = raw.get("opts")
+    if isinstance(opts, dict) and opts:
+        if "mcp" in opts:
+            out.append(
+                f"config/agents.json: drivers.{name}.opts.mcp "
+                "误放——ApiAgent 读驱动条目顶层 mcp，嵌套 "
+                "opts.mcp 不生效，移到条目顶层")
+        rest = sorted(set(opts) - {"mcp"})
+        if rest:
+            out.append(
+                f"config/agents.json: drivers.{name}.opts "
+                f"内字段 {rest} 没人读（驱动条目本身即 opts，"
+                "字段放顶层）")
+    elif opts is not None and not isinstance(opts, dict):
+        out.append(f"config/agents.json: drivers.{name}.opts "
+                   "必须是对象")
+    return out
+
+
+def _driver_cli_warnings(name: str, raw: dict) -> list[str]:
+    out: list[str] = []
+    command = raw.get("command")
+    if command is not None and not (
+            isinstance(command, str) and command.strip()):
+        out.append(f"config/agents.json: drivers.{name}."
+                   "command 必须是非空字符串")
+    for field in ("argv", "argv_template"):
+        argv = raw.get(field)
+        if argv is not None and not (
+                isinstance(argv, list) and argv and all(
+                    isinstance(a, str) for a in argv)):
+            out.append(f"config/agents.json: drivers.{name}."
+                       f"{field} 必须是非空字符串数组")
+    caps = raw.get("capabilities")
+    if caps is not None and not (
+            isinstance(caps, list) and all(
+                isinstance(c, str) for c in caps)):
+        out.append(f"config/agents.json: drivers.{name}."
+                   "capabilities 必须是字符串数组")
+    for field in ("endpoint", "model", "api_key_env", "mode"):
+        if raw.get(field):
+            out.append(f"config/agents.json: drivers.{name} "
+                       f"是 cli 驱动，{field} 没人读"
+                       "（api 驱动字段）")
+    return out
+
+
+def _driver_type_warnings(name: str, raw: dict, typ: str) -> list[str]:
+    out: list[str] = []
+    if typ not in _DRIVER_TYPES:
+        out.append(f"config/agents.json: drivers.{name} "
+                   f"type={typ!r} 未知（可选 "
+                   f"{sorted(_DRIVER_TYPES)}；运行时 fail-closed）")
+    if typ in _CLI_TYPES:
+        out.extend(_driver_cli_warnings(name, raw))
+    if typ == "api":
+        if not str(raw.get("model") or "").strip():
+            out.append(f"config/agents.json: drivers.{name} "
+                       "model 为空（待选：从网关 /models "
+                       "清单选一个填入）")
+        if not str(raw.get("endpoint") or "").strip():
+            out.append(f"config/agents.json: drivers.{name} "
+                       "endpoint 为空，api 驱动无处可发")
+    if typ == "http" and not str(raw.get("endpoint") or "").strip():
+        out.append(f"config/agents.json: drivers.{name} "
+                   "endpoint 为空，http 驱动无处可发")
+    if typ == "shell" and not raw.get("agent") and not raw.get("api"):
+        out.append(f"config/agents.json: drivers.{name} "
+                   "是 shell 但既无 agent 也无 api，"
+                   "运行时拒绝起会话")
+    return out
+
+
+def _driver_key_warnings(name: str, key_env: str,
+                         presets: dict, aliases: dict) -> list[str]:
+    out: list[str] = []
+    if key_env in aliases:
+        out.append(f"config/agents.json: drivers.{name}."
+                   f"api_key_env={key_env!r} 是历史别名，"
+                   f"统一用 {aliases[key_env]!r}"
+                   "（与 providers/secrets.env 同名）")
+    preset = presets.get(str(name).lower())
+    if preset and key_env and key_env != preset.get("key_env"):
+        out.append(f"config/agents.json: drivers.{name}."
+                   f"api_key_env={key_env!r} 与网关预设统一名 "
+                   f"{preset.get('key_env')!r} 不一致")
+    return out
+
+
+def _driver_warnings(name: str, raw, presets: dict, aliases: dict) -> list[str]:
+    if isinstance(raw, str):
+        return []  # 字符串简写 = {"type": raw}，合法形状
+    if not isinstance(raw, dict):
+        return [f"config/agents.json: drivers.{name} "
+                "必须是对象或类型字符串"]
+    out = _driver_opts_warnings(name, raw)
+    typ = str(raw.get("type") or name).strip().lower()
+    out.extend(_driver_type_warnings(name, raw, typ))
+    key_env = str(raw.get("api_key_env") or "")
+    out.extend(_driver_key_warnings(name, key_env, presets, aliases))
+    return out
+
+
+def _role_warnings(roles: dict) -> list[str]:
+    out: list[str] = []
+    for role in sorted(roles):
+        ref = roles[role]
+        if isinstance(ref, dict):
+            for key in sorted(set(ref) - _DRIVER_KEYS - {"driver"}):
+                out.append(f"config/agents.json: roles.{role} "
+                           f"未知字段 {key!r}（没人读）")
+        elif not isinstance(ref, str):
+            out.append(f"config/agents.json: roles.{role} "
+                       "必须是驱动名字符串或对象")
+    return out
+
+
 def warnings(root: Path | None = None) -> list[str]:
     """agents.json 形状警告（空 = 无警告）。不进 validate 退出语义。
 
@@ -526,102 +648,12 @@ def warnings(root: Path | None = None) -> list[str]:
     drivers = agents.get("drivers")
     if isinstance(drivers, dict):
         for name in sorted(drivers):
-            raw = drivers[name]
-            if isinstance(raw, str):
-                continue  # 字符串简写 = {"type": raw}，合法形状
-            if not isinstance(raw, dict):
-                out.append(f"config/agents.json: drivers.{name} "
-                           "必须是对象或类型字符串")
-                continue
-            for key in sorted(set(raw) - _DRIVER_KEYS):
-                out.append(f"config/agents.json: drivers.{name} "
-                           f"未知字段 {key!r}（没人读）")
-            opts = raw.get("opts")
-            if isinstance(opts, dict) and opts:
-                if "mcp" in opts:
-                    out.append(
-                        f"config/agents.json: drivers.{name}.opts.mcp "
-                        "误放——ApiAgent 读驱动条目顶层 mcp，嵌套 "
-                        "opts.mcp 不生效，移到条目顶层")
-                rest = sorted(set(opts) - {"mcp"})
-                if rest:
-                    out.append(
-                        f"config/agents.json: drivers.{name}.opts "
-                        f"内字段 {rest} 没人读（驱动条目本身即 opts，"
-                        "字段放顶层）")
-            elif opts is not None and not isinstance(opts, dict):
-                out.append(f"config/agents.json: drivers.{name}.opts "
-                           "必须是对象")
-            typ = str(raw.get("type") or name).strip().lower()
-            if typ not in _DRIVER_TYPES:
-                out.append(f"config/agents.json: drivers.{name} "
-                           f"type={typ!r} 未知（可选 "
-                           f"{sorted(_DRIVER_TYPES)}；运行时 fail-closed）")
-            if typ in _CLI_TYPES:
-                command = raw.get("command")
-                if command is not None and not (
-                        isinstance(command, str) and command.strip()):
-                    out.append(f"config/agents.json: drivers.{name}."
-                               "command 必须是非空字符串")
-                for field in ("argv", "argv_template"):
-                    argv = raw.get(field)
-                    if argv is not None and not (
-                            isinstance(argv, list) and argv and all(
-                                isinstance(a, str) for a in argv)):
-                        out.append(f"config/agents.json: drivers.{name}."
-                                   f"{field} 必须是非空字符串数组")
-                caps = raw.get("capabilities")
-                if caps is not None and not (
-                        isinstance(caps, list) and all(
-                            isinstance(c, str) for c in caps)):
-                    out.append(f"config/agents.json: drivers.{name}."
-                               "capabilities 必须是字符串数组")
-                for field in ("endpoint", "model", "api_key_env", "mode"):
-                    if raw.get(field):
-                        out.append(f"config/agents.json: drivers.{name} "
-                                   f"是 cli 驱动，{field} 没人读"
-                                   "（api 驱动字段）")
-            if typ == "api":
-                if not str(raw.get("model") or "").strip():
-                    out.append(f"config/agents.json: drivers.{name} "
-                               "model 为空（待选：从网关 /models "
-                               "清单选一个填入）")
-                if not str(raw.get("endpoint") or "").strip():
-                    out.append(f"config/agents.json: drivers.{name} "
-                               "endpoint 为空，api 驱动无处可发")
-            if typ == "http" and not str(
-                    raw.get("endpoint") or "").strip():
-                out.append(f"config/agents.json: drivers.{name} "
-                           "endpoint 为空，http 驱动无处可发")
-            if typ == "shell" and not raw.get("agent") \
-                    and not raw.get("api"):
-                out.append(f"config/agents.json: drivers.{name} "
-                           "是 shell 但既无 agent 也无 api，"
-                           "运行时拒绝起会话")
-            key_env = str(raw.get("api_key_env") or "")
-            if key_env in aliases:
-                out.append(f"config/agents.json: drivers.{name}."
-                           f"api_key_env={key_env!r} 是历史别名，"
-                           f"统一用 {aliases[key_env]!r}"
-                           "（与 providers/secrets.env 同名）")
-            preset = presets.get(str(name).lower())
-            if preset and key_env and key_env != preset.get("key_env"):
-                out.append(f"config/agents.json: drivers.{name}."
-                           f"api_key_env={key_env!r} 与网关预设统一名 "
-                           f"{preset.get('key_env')!r} 不一致")
+            out.extend(_driver_warnings(
+                name, drivers[name], presets, aliases))
     roles = agents.get("roles")
     if isinstance(roles, dict):
-        for role in sorted(roles):
-            ref = roles[role]
-            if isinstance(ref, dict):
-                for key in sorted(set(ref) - _DRIVER_KEYS - {"driver"}):
-                    out.append(f"config/agents.json: roles.{role} "
-                               f"未知字段 {key!r}（没人读）")
-            elif not isinstance(ref, str):
-                out.append(f"config/agents.json: roles.{role} "
-                           "必须是驱动名字符串或对象")
+        out.extend(_role_warnings(roles))
     return out
-
 
 def _flatten(obj: dict, prefix: str = ""):
     for key, value in obj.items():

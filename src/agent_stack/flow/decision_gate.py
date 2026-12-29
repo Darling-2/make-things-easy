@@ -405,6 +405,107 @@ def _expire_tombstone(row: dict, *, now: datetime | None) -> dict:
 
 # ── 创建 ─────────────────────────────────────────────────────────────
 
+def _dedupe_pending_gate(segments, gate: DecisionGate):
+    if not gate.dedupe_key:
+        return None
+    for r in _latest_rows(segments):
+        if (r.get("dedupe_key") == gate.dedupe_key
+                and r.get("status") == "pending"):
+            return DecisionGate.from_dict(r)
+    return None
+
+
+def _active_segment_rows(path, segments) -> list:
+    for seg, rows in segments:
+        if seg == path:
+            return list(rows)
+    return []
+
+
+def _rotation_rows(life, path, segments, cfg: dict, gate: DecisionGate,
+                   now, rotation: dict) -> tuple[list, list, list[dict]]:
+    active_rows = _active_segment_rows(path, segments)
+    if not cfg["enabled"]:
+        return [*active_rows, gate.to_dict()], [], []
+    due, error = ROT.rotation_due(path, cfg)
+    if error:
+        rotation["rotation_error"] = error
+    elif due:
+        archive, error = ROT.archive_active_segment(path)
+        if archive is None:
+            rotation["rotation_error"] = error
+        else:
+            rotation["rotated"] = True
+            rotation["archive"] = str(archive)
+            segments = _read_segments(life)
+            active_rows = []
+    # 清理超保留段（轮转后、或保留数被调小）：pending 先落墓碑进
+    # 现役段，墓碑落盘成功才删段。
+    archives = ROT.archive_segments(path)
+    excess = archives[:max(0, len(archives) - cfg["keep_segments"])]
+    tombstones: list[dict] = []
+    if excess:
+        excess_names = {seg.name for seg in excess}
+        for r in _latest_rows(segments):
+            seg_name = next(
+                (seg.name for seg, rows in reversed(segments)
+                 if any(isinstance(x, dict)
+                        and x.get("gate_id") == r.get("gate_id")
+                        for x in rows)), "")
+            if seg_name in excess_names and r.get("status") == "pending":
+                tombstones.append(_expire_tombstone(r, now=now))
+    return [*active_rows, *tombstones, gate.to_dict()], excess, tombstones
+
+
+def _delete_excess_segments(excess: list, rotation: dict) -> None:
+    for seg in excess:
+        try:
+            seg.unlink()
+            rotation["pruned"] += 1
+        except OSError as exc:  # noqa: swallow（墓碑已落盘胜出，删段失败明说）
+            rotation["rotation_error"] = (
+                (rotation["rotation_error"] + "；")
+                if rotation["rotation_error"] else "") \
+                + f"旧段 {seg.name} 删除失败：{exc}"
+
+
+def _mirror_gate_needs_human(life, gate: DecisionGate) -> None:
+    _state(life).append(NEEDS_HUMAN_FILE, {
+        "sig": gate.mirrored_sig, "kind": ESCALATION_KINDS[gate.kind],
+        "problem": f"decision gate 待裁决：{gate.question[:160]}",
+        "reason": (f"阻塞 topic={gate.topic or '-'} "
+                   f"unit={gate.unit_id or '-'}，裁决人 {gate.decider}"),
+        "needs": "用 decision_gate resolve 裁决（选项 "
+                 + "/".join(gate.option_ids) + "）",
+        "topic": gate.topic, "by": gate.asked_by or "system",
+        "at": gate.created_at, "gate_id": gate.gate_id,
+    })
+
+
+def _gate_create_output(outcome: dict, gate: DecisionGate,
+                        rotation: dict) -> dict:
+    out: dict = {
+        "ok": True, "result": outcome["result"], "gate": gate.to_dict(),
+        "detail": (f"gate {gate.gate_id} 已创建，阻塞 "
+                   f"{gate.unit_id or gate.task_id or gate.topic}，"
+                   f"等 {gate.decider} 裁决"
+                   if outcome["result"] == "ok"
+                   else f"dedupe_key 已有 pending gate {gate.gate_id}，"
+                        "不重复建"),
+    }
+    if outcome["result"] == "ok" and (
+            rotation["rotated"] or rotation["pruned"]
+            or rotation["expired"] or rotation["rotation_error"]
+            or rotation["config_error"]):
+        # 轮转/清理/过期/失败明说，不静默改账本形状。
+        out["rotation"] = rotation
+        if rotation["expired"]:
+            out["detail"] += (
+                f"；轮转清理使 {len(rotation['expired'])} 个 pending "
+                "gate 明说过期（墓碑行已落账，阻塞解除）")
+    return out
+
+
 def create_gate(question: str, *, options=None, kind: str = "blocker",
                 topic: str = "", unit_id: str = "", task_id: str = "",
                 decider: str = "human", asked_by: str = "",
@@ -444,82 +545,25 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
     path = _gates_path(life)
     with _locked(life, exclusive=True):
         segments = _read_segments(life)
-        if gate.dedupe_key:
-            for r in _latest_rows(segments):
-                if r.get("dedupe_key") == gate.dedupe_key \
-                        and r.get("status") == "pending":
-                    outcome.update(
-                        result="already",
-                        gate=DecisionGate.from_dict(r))
-                    break
-        if outcome["result"] == "ok":
+        duplicate = _dedupe_pending_gate(segments, gate)
+        if duplicate is not None:
+            outcome.update(result="already", gate=duplicate)
+        else:
             # 轮转只在真创建时触发：dedupe 命中不轮转、不清理，
             # 不能把刚返回的 pending gate 顺手过期掉。
             cfg = ROT.rotation_config()
             rotation["config_error"] = cfg["error"]
             rotation["rotation_enabled"] = cfg["enabled"]
-            active_rows: list = []
-            for seg, rows in segments:
-                if seg == path:
-                    active_rows = list(rows)
-            if cfg["enabled"]:
-                due, error = ROT.rotation_due(path, cfg)
-                if error:
-                    rotation["rotation_error"] = error
-                elif due:
-                    archive, error = ROT.archive_active_segment(path)
-                    if archive is None:
-                        rotation["rotation_error"] = error
-                    else:
-                        rotation["rotated"] = True
-                        rotation["archive"] = str(archive)
-                        segments = _read_segments(life)
-                        active_rows = []
-                # 清理超保留段（轮转后、或保留数被调小）：pending
-                # 先落墓碑进现役段，墓碑落盘成功才删段。
-                archives = ROT.archive_segments(path)
-                excess = archives[:max(
-                    0, len(archives) - cfg["keep_segments"])]
-                tombstones: list[dict] = []
-                if excess:
-                    excess_names = {seg.name for seg in excess}
-                    for r in _latest_rows(segments):
-                        seg_name = next(
-                            (seg.name for seg, rows in reversed(segments)
-                             if any(isinstance(x, dict)
-                                    and x.get("gate_id")
-                                    == r.get("gate_id")
-                                    for x in rows)), "")
-                        if seg_name in excess_names \
-                                and r.get("status") == "pending":
-                            tombstones.append(
-                                _expire_tombstone(r, now=now))
-                new_active = [*active_rows, *tombstones,
-                              gate.to_dict()]
-                if not _state(life).write_lines(GATES_FILE, new_active):
-                    return _finish(
-                        life, {"ok": False, "why": "gate 账本写不进去",
-                               "rotation": rotation},
-                        who=asked_by or "system", action="gate_create",
-                        target=gate.gate_id, now=now)
-                rotation["expired"] = [t["gate_id"] for t in tombstones]
-                for seg in excess:
-                    try:
-                        seg.unlink()
-                        rotation["pruned"] += 1
-                    except OSError as exc:  # noqa: swallow（墓碑已落盘胜出，删段失败明说）
-                        rotation["rotation_error"] = (
-                            (rotation["rotation_error"] + "；")
-                            if rotation["rotation_error"] else "") \
-                            + f"旧段 {seg.name} 删除失败：{exc}"
-            else:
-                new_active = [*active_rows, gate.to_dict()]
-                if not _state(life).write_lines(GATES_FILE, new_active):
-                    return _finish(
-                        life, {"ok": False, "why": "gate 账本写不进去",
-                               "rotation": rotation},
-                        who=asked_by or "system", action="gate_create",
-                        target=gate.gate_id, now=now)
+            new_active, excess, tombstones = _rotation_rows(
+                life, path, segments, cfg, gate, now, rotation)
+            if not _state(life).write_lines(GATES_FILE, new_active):
+                return _finish(
+                    life, {"ok": False, "why": "gate 账本写不进去",
+                           "rotation": rotation},
+                    who=asked_by or "system", action="gate_create",
+                    target=gate.gate_id, now=now)
+            rotation["expired"] = [t["gate_id"] for t in tombstones]
+            _delete_excess_segments(excess, rotation)
     for gid in rotation["expired"]:
         _audit(life, who="system", action="gate_expire_rotation",
                target=gid, result="expired",
@@ -527,37 +571,10 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
                now=now)
     gate = outcome["gate"]
     if outcome["result"] == "ok" and gate.mirrored_sig:
-        _state(life).append(NEEDS_HUMAN_FILE, {
-            "sig": gate.mirrored_sig, "kind": ESCALATION_KINDS[gate.kind],
-            "problem": f"decision gate 待裁决：{gate.question[:160]}",
-            "reason": (f"阻塞 topic={gate.topic or '-'} "
-                       f"unit={gate.unit_id or '-'}，裁决人 {gate.decider}"),
-            "needs": "用 decision_gate resolve 裁决（选项 "
-                     + "/".join(gate.option_ids) + "）",
-            "topic": gate.topic, "by": gate.asked_by or "system",
-            "at": gate.created_at, "gate_id": gate.gate_id,
-        })
-    out: dict = {
-        "ok": True, "result": outcome["result"], "gate": gate.to_dict(),
-        "detail": (f"gate {gate.gate_id} 已创建，阻塞 "
-                   f"{gate.unit_id or gate.task_id or gate.topic}，"
-                   f"等 {gate.decider} 裁决"
-                   if outcome["result"] == "ok"
-                   else f"dedupe_key 已有 pending gate {gate.gate_id}，"
-                        "不重复建"),
-    }
-    if outcome["result"] == "ok" and (
-            rotation["rotated"] or rotation["pruned"]
-            or rotation["expired"] or rotation["rotation_error"]
-            or rotation["config_error"]):
-        # 轮转/清理/过期/失败明说，不静默改账本形状。
-        out["rotation"] = rotation
-        if rotation["expired"]:
-            out["detail"] += (
-                f"；轮转清理使 {len(rotation['expired'])} 个 pending "
-                "gate 明说过期（墓碑行已落账，阻塞解除）")
-    return _finish(life, out, who=asked_by or "system",
-                   action="gate_create", target=gate.gate_id, now=now)
+        _mirror_gate_needs_human(life, gate)
+    return _finish(life, _gate_create_output(outcome, gate, rotation),
+                   who=asked_by or "system", action="gate_create",
+                   target=gate.gate_id, now=now)
 
 
 # ── 查询与阻塞谓词 ───────────────────────────────────────────────────

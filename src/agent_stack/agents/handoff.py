@@ -205,147 +205,120 @@ def _fact_next_step(f: dict, goal: str) -> str:
     return f"先读 {paths} 确认现状，再继续目标：{goal[:120]}"
 
 
-def summarize(*, role: str, task_id: str, topic: str = "",
-              workstream: str = "", session_id: str = "",
-              goal: str = "", constraints: list[str] | None = None,
-              write_set: list[str] | None = None,
-              verify_results: dict[str, int] | None = None,
-              verify_commands: list[str] | None = None,
-              cwd: Path | str = ".", seq: int = 0,
-              reason: str = "context", tokens_used: int = 0,
-              window: int = 0, llm=None, resume=None,
-              log=None) -> HandoffPackage:
-    """生成交接包。模型不可用时退化为纯事实包，**不抛异常**。
+def _self_summary(resume, session_id: str, *, role: str, task_id: str,
+                  topic: str, workstream: str, goal: str,
+                  constraints: list[str], write_set: list[str],
+                  reason: str, log):
+    if resume is None or not session_id:
+        return {}, False
+    try:
+        from agent_stack.core.jsonx import extract_json
+        raw = resume(session_id, self_summary_prompt(
+            role, task_id, topic, workstream, goal,
+            constraints, write_set, reason),
+            SELF_SUMMARY_TIMEOUT_S)
+        body = extract_json(raw or "")
+        if (isinstance(body, dict)
+                and _is_action(str(body.get("next_step") or ""))):
+            log("  · 交接摘要：旧会话自总结，程序只递话与搬运")
+            return body, True
+        log("  · 旧会话自总结不可用（不是可执行的交接包），退回读库压缩")
+    except Exception as exc:  # noqa: swallow（自总结失败只多走一条退路：读库+内联压缩与事实层兜底仍在，交接绝不因此失败）
+        log(f"  ! 旧会话自总结失败（退回读库压缩）：{type(exc).__name__}: {exc}")
+    return {}, False
 
-    退化不是失败：新 agent 拿到"改了哪三个文件、验证命令上次返回 0"
-    仍然能干活；抛异常则会让整个工作流中断，那才是真失败。
-    """
-    log = log or (lambda m: None)
-    cwd = Path(cwd)
-    f = facts(cwd, list(write_set or []), verify_results, verify_commands)
 
-    base = dict(
-        task_id=task_id, seq=seq, role=role, topic=topic,
-        workstream=workstream, created_at=_now(), reason=reason,
-        goal=goal, constraints=list(constraints or []),
-        key_files=f["key_files"], verify_commands=f["verify_commands"],
-        tokens_used=int(tokens_used), window=int(window),
+def _read_transcript(session_id: str, topic: str, log) -> str:
+    try:
+        from agent_stack.agents import context as CTX
+        return CTX.transcript(session_id, topic=topic)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到对话不该让交接失败）
+        log(f"  ! 读对话失败：{type(exc).__name__}: {exc}")
+        return ""
+
+
+def _llm_summary(llm, *, role: str, task_id: str, topic: str,
+                 workstream: str, goal: str, constraints: list[str],
+                 write_set: list[str], reason: str, text: str, log) -> dict:
+    prompt = (
+        f"# 交接背景\n"
+        f"角色：{role}　任务：{task_id}　topic：{topic}　工作流：{workstream}\n"
+        f"原目标：{goal}\n"
+        f"硬约束：{json.dumps(constraints, ensure_ascii=False)}\n"
+        f"允许修改的文件：{json.dumps(write_set, ensure_ascii=False)}\n"
+        f"交接原因：{reason}\n\n"
+        f"# 会话记录（按时间正序）\n{text}\n\n"
+        f"# 输出\n按这个 schema 输出 JSON：\n{SUMMARY_SCHEMA}"
     )
-
-    # ① 用户口径（2026-11-07）：handoff 是**程序**不是 agent——程序给旧
-    # agent 发消息让它**自己**总结（它有全程记忆，比事后读会话库的转述少
-    # 一层失真），程序负责创建新 agent、搬运信息与产物、让新会话顶替旧
-    # 会话（角色不变）。跑不成（会话死了/输出不可解析）落回第②条：
-    # 读会话库 + 内联压缩。三层保证不变：事实层永远在。
     obj: dict = {}
-    via_self = False
-    if resume is not None and session_id:
+    for attempt in (1, 2):
         try:
-            from agent_stack.core.jsonx import extract_json
-            raw = resume(session_id, self_summary_prompt(
-                role, task_id, topic, workstream, goal,
-                list(constraints or []), list(write_set or []), reason),
-                SELF_SUMMARY_TIMEOUT_S)
-            body = extract_json(raw or "")
-            if (isinstance(body, dict)
-                    and _is_action(str(body.get("next_step") or ""))):
-                obj = body
-                via_self = True
-                log("  · 交接摘要：旧会话自总结，程序只递话与搬运")
-            else:
-                log("  · 旧会话自总结不可用（不是可执行的交接包），退回读库压缩")
-        except Exception as exc:  # noqa: swallow（自总结失败只多走一条退路：读库+内联压缩与事实层兜底仍在，交接绝不因此失败）
-            log(f"  ! 旧会话自总结失败（退回读库压缩）：{type(exc).__name__}: {exc}")
+            obj = llm.complete_json(
+                f"{SUMMARY_SYS}\n\n{prompt}", kind="review",
+                agent="handoff", max_tokens=_TB.HANDOFF_TOKENS) or {}
+            # 重试的判据是"拿到了能执行的 next_step"，不是"next_step 非空"：
+            # 抄来的 `DONE` 非空，但它不是动作（见 `_TERMINAL_PAT`）。
+            if (isinstance(obj, dict)
+                    and _is_action(str(obj.get("next_step") or ""))):
+                break
+        except Exception as exc:  # noqa: BLE001
+            log(f"  ! 交接摘要失败（第 {attempt} 次）："
+                f"{type(exc).__name__}: {exc}")
+            obj = {}
+    return obj
 
-    text = ""
-    if not via_self:
-        try:
-            from agent_stack.agents import context as CTX
-            text = CTX.transcript(session_id, topic=topic)
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到对话不该让交接失败）
-            log(f"  ! 读对话失败：{type(exc).__name__}: {exc}")
 
-    if not via_self and not text:
-        # 没有对话可总结（会话已被清理 / 刚起就超限）。
-        # 这时**不要**让模型凭空写，直接给事实包 + 明确的降级说明。
-        return HandoffPackage(
-            **base,
-            pending=["（无对话记录，无法总结进度，请从工作目录现状判断）"],
-            next_step=_fact_next_step(f, goal),
-            evidence=[f"降级交接：{reason}，且没有可总结的对话记录"],
-        )
+def _summary_items(obj: dict, key: str) -> list:
+    v = obj.get(key)
+    if isinstance(v, list):
+        return [x for x in v if x not in (None, "", {})]
+    if isinstance(v, str) and v.strip():
+        return [v.strip()]
+    return []
 
-    if not via_self and llm is None:
-        try:
-            from agent_stack.gateways import model as llm  # type: ignore[no-redef]
-        except Exception:
-            llm = None
 
-    if not via_self and llm is not None:
-        prompt = (
-            f"# 交接背景\n"
-            f"角色：{role}　任务：{task_id}　topic：{topic}　工作流：{workstream}\n"
-            f"原目标：{goal}\n"
-            f"硬约束：{json.dumps(list(constraints or []), ensure_ascii=False)}\n"
-            f"允许修改的文件：{json.dumps(list(write_set or []), ensure_ascii=False)}\n"
-            f"交接原因：{reason}\n\n"
-            f"# 会话记录（按时间正序）\n{text}\n\n"
-            f"# 输出\n按这个 schema 输出 JSON：\n{SUMMARY_SCHEMA}"
-        )
-        for attempt in (1, 2):
-            try:
-                obj = llm.complete_json(
-                    f"{SUMMARY_SYS}\n\n{prompt}", kind="review",
-                    agent="handoff", max_tokens=_TB.HANDOFF_TOKENS) or {}
-                # 重试的判据是"拿到了能执行的 next_step"，不是"next_step 非空"：
-                # 抄来的 `DONE` 非空，但它不是动作（见 `_TERMINAL_PAT`）。
-                if (isinstance(obj, dict)
-                        and _is_action(str(obj.get("next_step") or ""))):
-                    break
-            except Exception as exc:  # noqa: BLE001
-                log(f"  ! 交接摘要失败（第 {attempt} 次）："
-                    f"{type(exc).__name__}: {exc}")
-                obj = {}
-
-    if not isinstance(obj, dict):
-        obj = {}
-
-    def _ls(key: str) -> list:
-        v = obj.get(key)
-        if isinstance(v, list):
-            return [x for x in v if x not in (None, "", {})]
-        if isinstance(v, str) and v.strip():
-            return [v.strip()]
-        return []
-
+def _merge_constraints(constraints: list[str] | None, obj: dict) -> list[str]:
     # 摘要层的 prompt 里就带着硬约束，模型于是常常原样复述一遍。两层直接相加
     # 会让同一条约束在交接包里出现两次——2026-11-04 07:22 生产包实测：
     # ["只能改：fragments/intake.md", "只能改：fragments/intake.md"]。
     # 新 agent 读到重复会以为自己有漏读的条件，所以保留原序、只去重。
     fact_c = [str(x).strip() for x in (constraints or []) if str(x).strip()]
     seen = set(fact_c)
-    sum_c = [str(x).strip() for x in _ls("constraints")]
-    merged_constraints = fact_c + [x for x in sum_c if x and x not in seen]
+    sum_c = [str(x).strip() for x in _summary_items(obj, "constraints")]
+    return fact_c + [x for x in sum_c if x and x not in seen]
 
+
+def _reconcile_ghost_claims(done_list: list[str], pending_list: list[str],
+                            evidence_list: list[str], key_files: list[dict],
+                            log) -> tuple[list[str], list[str], list[str]]:
     # 事实层与摘要层必须**对得上**。实测 2026-11-04 08:08 的两份生产包：摘要
     # 的 `done` 写着"创建了 fragments/engine.md"，同一份包的 `key_files` 写着
     # `sha256=""`、`bytes=0`，`pending` 是空数组——接手的人读到的是"活已干完"，
     # 而磁盘上一个字节都没有。以事实层为准，但不删信息：虚假的完成挪进
     # evidence（可核对的历史），要做的事补进 pending（下一步的依据）。
-    done_list = [str(x) for x in _ls("done")]
-    pending_list = [str(x) for x in _ls("pending")]
-    evidence_list = [str(x) for x in _ls("evidence")]
-    ghosts, ghost_files = _ghost_claims(done_list, f["key_files"])
-    if ghosts:
-        log(f"  ! 摘要里有 {len(ghosts)} 条完成项在磁盘上不存在：{ghost_files[:3]}")
-        done_list = [d for d in done_list if d not in ghosts]
-        for p in ghost_files:
-            if not any(p in x for x in pending_list):
-                pending_list.append(f"{p} 在工作目录里不存在或为空，必须真正产出它")
-        evidence_list.append(
-            "代码核对：摘要把这些算作已完成，但交接包生成时对应文件不在工作目录里"
-            f"（{'、'.join(ghost_files)}）：{'；'.join(g[:60] for g in ghosts[:3])}")
+    ghosts, ghost_files = _ghost_claims(done_list, key_files)
+    if not ghosts:
+        return done_list, pending_list, evidence_list
+    log(f"  ! 摘要里有 {len(ghosts)} 条完成项在磁盘上不存在：{ghost_files[:3]}")
+    done_list = [d for d in done_list if d not in ghosts]
+    for path in ghost_files:
+        if not any(path in x for x in pending_list):
+            pending_list.append(f"{path} 在工作目录里不存在或为空，必须真正产出它")
+    evidence_list.append(
+        "代码核对：摘要把这些算作已完成，但交接包生成时对应文件不在工作目录里"
+        f"（{'、'.join(ghost_files)}）：{'；'.join(g[:60] for g in ghosts[:3])}")
+    return done_list, pending_list, evidence_list
 
+
+def _build_handoff_package(base: dict, obj: dict, *,
+                           constraints: list[str] | None, f: dict,
+                           goal: str, log) -> HandoffPackage:
+    merged_constraints = _merge_constraints(constraints, obj)
+    done_list = [str(x) for x in _summary_items(obj, "done")]
+    pending_list = [str(x) for x in _summary_items(obj, "pending")]
+    evidence_list = [str(x) for x in _summary_items(obj, "evidence")]
+    done_list, pending_list, evidence_list = _reconcile_ghost_claims(
+        done_list, pending_list, evidence_list, f["key_files"], log)
     # `next_step` 必须是**动作**。抄来的收尾协议 `DONE` 非空，但不是动作，
     # 而 `rotate()` 的提示词结尾是"现在开始执行 next_step"——于是接手的人
     # 收到的命令变成"去执行 DONE"，即什么都别做。
@@ -366,14 +339,15 @@ def summarize(*, role: str, task_id: str, topic: str = "",
         "constraints": merged_constraints,
         "done": done_list,
         "pending": pending_list,
-        "decisions": [x for x in _ls("decisions") if isinstance(x, dict)],
-        "failed_attempts": [x for x in _ls("failed_attempts") if isinstance(x, dict)],
-        "external_deps": [str(x) for x in _ls("external_deps")],
+        "decisions": [x for x in _summary_items(obj, "decisions")
+                      if isinstance(x, dict)],
+        "failed_attempts": [x for x in _summary_items(obj, "failed_attempts")
+                            if isinstance(x, dict)],
+        "external_deps": [str(x) for x in _summary_items(obj, "external_deps")],
         "next_step": next_step,
-        "forbidden": [str(x) for x in _ls("forbidden")],
+        "forbidden": [str(x) for x in _summary_items(obj, "forbidden")],
         "evidence": evidence_list,
     })
-
     missing = pkg.validate()
     if missing:
         log(f"  ! 交接包缺 {missing}，退化为事实包")
@@ -385,6 +359,67 @@ def summarize(*, role: str, task_id: str, topic: str = "",
                "evidence": pkg.evidence + [f"摘要缺段：{missing}"]},
         )
     return pkg
+
+
+def summarize(*, role: str, task_id: str, topic: str = "",
+              workstream: str = "", session_id: str = "",
+              goal: str = "", constraints: list[str] | None = None,
+              write_set: list[str] | None = None,
+              verify_results: dict[str, int] | None = None,
+              verify_commands: list[str] | None = None,
+              cwd: Path | str = ".", seq: int = 0,
+              reason: str = "context", tokens_used: int = 0,
+              window: int = 0, llm=None, resume=None,
+              log=None) -> HandoffPackage:
+    """生成交接包。模型不可用时退化为纯事实包，**不抛异常**。
+
+    退化不是失败：新 agent 拿到"改了哪三个文件、验证命令上次返回 0"
+    仍然能干活；抛异常则会让整个工作流中断，那才是真失败。
+    """
+    log = log or (lambda m: None)
+    cwd = Path(cwd)
+    f = facts(cwd, list(write_set or []), verify_results, verify_commands)
+    base = dict(
+        task_id=task_id, seq=seq, role=role, topic=topic,
+        workstream=workstream, created_at=_now(), reason=reason,
+        goal=goal, constraints=list(constraints or []),
+        key_files=f["key_files"], verify_commands=f["verify_commands"],
+        tokens_used=int(tokens_used), window=int(window),
+    )
+    # ① 用户口径（2026-11-07）：handoff 是**程序**不是 agent——程序给旧
+    # agent 发消息让它**自己**总结（它有全程记忆，比事后读会话库的转述少
+    # 一层失真），程序负责创建新 agent、搬运信息与产物、让新会话顶替旧
+    # 会话（角色不变）。跑不成（会话死了/输出不可解析）落回第②条：
+    # 读会话库 + 内联压缩。三层保证不变：事实层永远在。
+    obj, via_self = _self_summary(
+        resume, session_id, role=role, task_id=task_id, topic=topic,
+        workstream=workstream, goal=goal, constraints=list(constraints or []),
+        write_set=list(write_set or []), reason=reason, log=log)
+    text = "" if via_self else _read_transcript(session_id, topic, log)
+    if not via_self and not text:
+        # 没有对话可总结（会话已被清理 / 刚起就超限）。
+        # 这时**不要**让模型凭空写，直接给事实包 + 明确的降级说明。
+        return HandoffPackage(
+            **base,
+            pending=["（无对话记录，无法总结进度，请从工作目录现状判断）"],
+            next_step=_fact_next_step(f, goal),
+            evidence=[f"降级交接：{reason}，且没有可总结的对话记录"],
+        )
+    if not via_self and llm is None:
+        try:
+            from agent_stack.gateways import model as llm  # type: ignore[no-redef]
+        except Exception:
+            llm = None
+    if not via_self and llm is not None:
+        obj = _llm_summary(
+            llm, role=role, task_id=task_id, topic=topic,
+            workstream=workstream, goal=goal,
+            constraints=list(constraints or []), write_set=list(write_set or []),
+            reason=reason, text=text, log=log)
+    if not isinstance(obj, dict):
+        obj = {}
+    return _build_handoff_package(
+        base, obj, constraints=constraints, f=f, goal=goal, log=log)
 
 
 def _now() -> str:

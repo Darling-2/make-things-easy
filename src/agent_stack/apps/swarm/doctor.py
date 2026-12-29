@@ -2168,6 +2168,252 @@ def _session_items_path(env: dict, *,
         "default"
 
 
+def _session_file_sizes(path, out: dict) -> dict:
+    sizes: dict[str, int | None] = {}
+    for key, suffix in (("size_bytes", ""), ("wal_bytes", "-wal"),
+                        ("shm_bytes", "-shm"),
+                        ("journal_bytes", "-journal")):
+        try:
+            sizes[key] = Path(str(path) + suffix).stat().st_size
+        except FileNotFoundError:  # noqa: swallow（侧文件不存在是正常态，大小真零）
+            sizes[key] = 0
+        except OSError as exc:  # noqa: swallow（stat 失败大小写 null 明示）
+            sizes[key] = None
+            out["error"] = f"stat {path}{suffix} 失败：{exc}"
+    return sizes
+
+
+def _session_precheck(out: dict, path, sizes: dict, issue) -> bool:
+    out.update(sizes)
+    if all(sizes[k] is not None
+           for k in ("size_bytes", "wal_bytes", "shm_bytes")):
+        out["db_file_bytes"] = (sizes["size_bytes"] + sizes["wal_bytes"]
+                                + sizes["shm_bytes"])
+    out["exists"] = path.exists()
+    if out["error"]:
+        issue("session_items_unreadable", "error",
+              f"session_items 库读不出来：{out['error']}"
+              "（session 数/条数未知）",
+              f"查 {path} 权限/形状")
+        return True
+    if not out["exists"]:
+        if sizes["wal_bytes"] or sizes["shm_bytes"] \
+                or sizes["journal_bytes"]:
+            out["error"] = ("主库不存在但有 -wal/-shm/-journal "
+                            "侧文件残留，计数未知")
+            issue("session_items_unreadable", "error",
+                  f"session_items 库读不出来：{out['error']}",
+                  f"查 {path} 是否被误删/搬走，侧文件勿单独删")
+            return True
+        out.update({"sessions": 0, "total_items": 0,
+                    "total_payload_bytes": 0,
+                    "max_items_per_session": 0,
+                    "max_payload_bytes_per_session": 0,
+                    "sessions_over_default_max_items": 0,
+                    "sessions_over_default_max_bytes": 0,
+                    "bad_shape_rows": 0,
+                    **{key: 0 for key in SESSION_COUNTER_KEYS},
+                    "meta_table_exists": False,
+                    "note": "库不存在（从未启用 session_items "
+                            "或路径不对），计数真零"})
+        return True
+    if path.is_dir():
+        out["error"] = "路径是目录不是 SQLite 库"
+        out["size_bytes"] = None
+        out["db_file_bytes"] = None
+        issue("session_items_unreadable", "error",
+              f"session_items 库读不出来：{out['error']}"
+              "（session 数/条数未知）",
+              f"查 {path} 形状，AGENT_STACK_SESSION_ITEMS_DB "
+              "应指向 db 文件")
+        return True
+    wal, shm, journal = (sizes["wal_bytes"], sizes["shm_bytes"],
+                         sizes["journal_bytes"])
+    if journal:
+        out["error"] = ("有非空 -journal 热日志，只读打开会"
+                        "恢复/改写、immutable 会漏读，计数未知")
+    elif wal and not Path(str(path) + "-shm").exists():
+        out["error"] = ("有非空 -wal 但缺 -shm，只读打开会新建 "
+                        "-shm、immutable 会漏读 WAL 数据，"
+                        "计数未知")
+    elif shm and not Path(str(path) + "-wal").exists():
+        out["error"] = ("有 -shm 但缺 -wal，只读打开可能新建 "
+                        "-wal，计数未知")
+    if out["error"]:
+        issue("session_items_unreadable", "error",
+              f"session_items 库读不出来：{out['error']}",
+              "先经正常 session 路径打开一次让 SQLite "
+              "checkpoint/恢复，再跑 doctor；侧文件勿单独删")
+        return True
+    return False
+
+
+def _session_db_query(path, read_mode: str, caps: dict) -> tuple[bool, dict]:
+    header_wal = False
+    try:
+        with path.open("rb") as fh:
+            header_wal = fh.read(20)[18:20] == b"\x02\x02"
+    except OSError:  # noqa: swallow（头读不到后续 sqlite 打开会明说 error）
+        pass
+    uri = path.absolute().as_uri() + "?mode=ro" + (
+        "&immutable=1" if read_mode == "immutable" else "")
+    try:
+        db = sqlite3.connect(uri, uri=True, timeout=1.0)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA busy_timeout=1000")
+            db.execute("BEGIN")
+            cols = [str(r[1]) for r in db.execute(
+                "PRAGMA table_info(session_items)").fetchall()]
+            required = {"session_id", "seq", "payload", "sha256",
+                        "created_at"}
+            if not required.issubset(cols):
+                raise sqlite3.DatabaseError(
+                    "缺 session_items 表或列不全"
+                    f"（现有列 {cols or '无'}）")
+            total = db.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT session_id),"
+                " COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0),"
+                " COALESCE(SUM(CASE WHEN"
+                "  typeof(session_id) != 'text'"
+                "  OR session_id = ''"
+                "  OR typeof(seq) != 'integer'"
+                "  OR typeof(payload) != 'text'"
+                "  OR typeof(sha256) != 'text'"
+                "  OR typeof(created_at) != 'text'"
+                "  THEN 1 ELSE 0 END), 0),"
+                " MIN(CASE WHEN typeof(created_at) = 'text'"
+                "     THEN created_at END),"
+                " MAX(CASE WHEN typeof(created_at) = 'text'"
+                "     THEN created_at END)"
+                " FROM session_items").fetchone()
+            per = db.execute(
+                "SELECT COALESCE(MAX(n), 0), COALESCE(MAX(b), 0),"
+                " COALESCE(SUM(n > ?), 0),"
+                " COALESCE(SUM(b > ?), 0) FROM ("
+                " SELECT COUNT(*) AS n,"
+                "  COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0)"
+                "   AS b FROM session_items GROUP BY session_id)",
+                (caps["max_items"], caps["max_bytes"])).fetchone()
+            meta_exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name='session_items_meta'").fetchone()
+            meta = {}
+            if meta_exists:
+                meta = {str(k): v for k, v in db.execute(
+                    "SELECT key, value FROM session_items_meta"
+                ).fetchall()}
+            pragmas = {}
+            for name in ("journal_mode", "page_size", "page_count",
+                         "freelist_count", "auto_vacuum"):
+                row = db.execute(f"PRAGMA {name}").fetchone()
+                pragmas[name] = row[0] if row else None
+            db.execute("ROLLBACK")
+        finally:
+            db.close()
+    except sqlite3.Error as exc:  # noqa: swallow（库读不出来是报告内容，不冒充空库）
+        return False, {"error": str(exc)}
+    return True, {"total": total, "per": per, "meta_exists": meta_exists,
+                  "meta": meta, "pragmas": pragmas,
+                  "header_wal": header_wal}
+
+
+def _session_apply_meta(out: dict, path, meta: dict, meta_exists,
+                        issue) -> None:
+    out["meta_table_exists"] = bool(meta_exists)
+    if not meta_exists:
+        issue("session_items_counters_not_migrated", "info",
+              "session_items 库无 meta 表（淘汰/裁剪计数未迁移），"
+              "累计淘汰/裁剪数未知（不冒充 0）",
+              "下次经正常 session 路径打开自动迁移建表，"
+              "计数从迁移时点起算")
+        return
+    bad_counters = []
+    for key in SESSION_COUNTER_KEYS:
+        raw = meta.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) \
+                and raw >= 0:
+            out[key] = raw
+        elif isinstance(raw, str) and raw.isdigit():
+            out[key] = int(raw)
+        else:
+            bad_counters.append(key)
+    since = meta.get("counters_since")
+    out["counters_since"] = since if isinstance(since, str) \
+        and since else None
+    if bad_counters:
+        issue("session_items_counter_bad_shape", "warn",
+              "session_items meta 计数缺失/形状坏："
+              + "、".join(bad_counters)
+              + "（该计数写 null，不冒充 0）",
+              f"看 {path} 的 session_items_meta 表处置，"
+              "勿直接改库伪造计数")
+
+
+def _session_cap_issues(out: dict, caps: dict, issue) -> None:
+    over = []
+    if out["sessions"] > caps["max_sessions"]:
+        over.append(f"session 数 {out['sessions']} > 默认 "
+                    f"{caps['max_sessions']}")
+    if out["sessions_over_default_max_items"]:
+        over.append(f"{out['sessions_over_default_max_items']} 个 "
+                    f"session 条数 > 默认 {caps['max_items']}"
+                    f"（最大 {out['max_items_per_session']} 条）")
+    if out["sessions_over_default_max_bytes"]:
+        over.append(f"{out['sessions_over_default_max_bytes']} 个 "
+                    f"session payload > 默认 {caps['max_bytes']} "
+                    f"字节（最大 "
+                    f"{out['max_payload_bytes_per_session']} 字节）")
+    if over:
+        issue("session_items_over_default_caps", "warn",
+              "session_items 超默认上限：" + "；".join(over)
+              + "（per-driver opts 可覆盖/关闭，也可能是上限"
+                "落地前存量，doctor 无从核实际值）",
+              "确认驱动 opts 的 session_items_max_* 与预期一致；"
+              "无覆盖时下次 add 会裁剪/淘汰")
+        return
+    near = []
+    for label, value, cap in (
+            ("session 数", out["sessions"], caps["max_sessions"]),
+            ("单 session 最大条数",
+             out["max_items_per_session"], caps["max_items"]),
+            ("单 session 最大 payload",
+             out["max_payload_bytes_per_session"],
+             caps["max_bytes"])):
+        if value >= cap * 0.9:
+            near.append(f"{label} {value}/{cap}")
+    if near:
+        issue("session_items_near_default_caps", "info",
+              "session_items 接近默认上限：" + "；".join(near)
+              + "（per-driver opts 可覆盖/关闭）",
+              "确认保留窗口预期；超限后 add 裁最旧/淘汰"
+              "最久未更新 session")
+
+
+def _session_pragma_issues(out: dict, issue) -> None:
+    if out["auto_vacuum"] in (0, 1):
+        issue("session_items_auto_vacuum_not_incremental", "info",
+              f"session_items 存量库 auto_vacuum="
+              f"{out['auto_vacuum']}（0=none/1=full），裁剪/淘汰"
+              "删行后 incremental_vacuum 空转、文件只涨不缩",
+              "停写窗口内跑 scripts/session-vacuum.py --yes "
+              "显式迁移（先 dry-run 报告；默认备份+前后核对，"
+              "系统不自动 VACUUM）")
+    if (out["freelist_bytes"] or 0) >= LEDGER_WARN_BYTES:
+        issue("session_items_freelist_large", "info",
+              f"session_items 库空闲页 {out['freelist_bytes']} "
+              f"字节（auto_vacuum={out['auto_vacuum']}，"
+              "2=incremental 才自动回收）",
+              "存量库停写窗口内跑 scripts/session-vacuum.py "
+              "--yes 迁移启用增量回收")
+    if (out["wal_bytes"] or 0) >= LEDGER_WARN_BYTES:
+        issue("session_items_wal_large", "info",
+              f"session_items 库 WAL {out['wal_bytes']} 字节未 "
+              "checkpoint",
+              "长连接未关/读事务未结束会挡 checkpoint，"
+              "确认无僵尸进程")
+
+
 def session_states(env: dict | None = None) -> dict:
     """session_items 库面（第四十三/四十四批）：大小/session 数/
     条数/上限 + meta 表累计淘汰/裁剪计数（无表未迁移写 null）。
@@ -2236,155 +2482,24 @@ def session_states(env: dict | None = None) -> dict:
               "条数未知",
               "给 AGENT_STACK_SESSION_ITEMS_DB 或 HOME")
         return out
-
-    sizes: dict[str, int | None] = {}
-    for key, suffix in (("size_bytes", ""), ("wal_bytes", "-wal"),
-                        ("shm_bytes", "-shm"),
-                        ("journal_bytes", "-journal")):
-        try:
-            sizes[key] = Path(str(path) + suffix).stat().st_size
-        except FileNotFoundError:  # noqa: swallow（侧文件不存在是正常态，大小真零）
-            sizes[key] = 0
-        except OSError as exc:  # noqa: swallow（stat 失败大小写 null 明示）
-            sizes[key] = None
-            out["error"] = f"stat {path}{suffix} 失败：{exc}"
-    out.update(sizes)
-    if all(sizes[k] is not None
-           for k in ("size_bytes", "wal_bytes", "shm_bytes")):
-        out["db_file_bytes"] = (sizes["size_bytes"] + sizes["wal_bytes"]
-                                + sizes["shm_bytes"])
-    out["exists"] = path.exists()
-    if out["error"]:
-        issue("session_items_unreadable", "error",
-              f"session_items 库读不出来：{out['error']}"
-              "（session 数/条数未知）",
-              f"查 {path} 权限/形状")
-        return out
-    if not out["exists"]:
-        if sizes["wal_bytes"] or sizes["shm_bytes"] \
-                or sizes["journal_bytes"]:
-            out["error"] = ("主库不存在但有 -wal/-shm/-journal "
-                            "侧文件残留，计数未知")
-            issue("session_items_unreadable", "error",
-                  f"session_items 库读不出来：{out['error']}",
-                  f"查 {path} 是否被误删/搬走，侧文件勿单独删")
-            return out
-        out.update({"sessions": 0, "total_items": 0,
-                    "total_payload_bytes": 0,
-                    "max_items_per_session": 0,
-                    "max_payload_bytes_per_session": 0,
-                    "sessions_over_default_max_items": 0,
-                    "sessions_over_default_max_bytes": 0,
-                    "bad_shape_rows": 0,
-                    **{key: 0 for key in SESSION_COUNTER_KEYS},
-                    "meta_table_exists": False,
-                    "note": "库不存在（从未启用 session_items "
-                            "或路径不对），计数真零"})
-        return out
-    if path.is_dir():
-        out["error"] = "路径是目录不是 SQLite 库"
-        out["size_bytes"] = None
-        out["db_file_bytes"] = None
-        issue("session_items_unreadable", "error",
-              f"session_items 库读不出来：{out['error']}"
-              "（session 数/条数未知）",
-              f"查 {path} 形状，AGENT_STACK_SESSION_ITEMS_DB "
-              "应指向 db 文件")
-        return out
-    wal, shm, journal = (sizes["wal_bytes"], sizes["shm_bytes"],
-                         sizes["journal_bytes"])
-    if journal:
-        out["error"] = ("有非空 -journal 热日志，只读打开会"
-                        "恢复/改写、immutable 会漏读，计数未知")
-    elif wal and not Path(str(path) + "-shm").exists():
-        out["error"] = ("有非空 -wal 但缺 -shm，只读打开会新建 "
-                        "-shm、immutable 会漏读 WAL 数据，"
-                        "计数未知")
-    elif shm and not Path(str(path) + "-wal").exists():
-        out["error"] = ("有 -shm 但缺 -wal，只读打开可能新建 "
-                        "-wal，计数未知")
-    if out["error"]:
-        issue("session_items_unreadable", "error",
-              f"session_items 库读不出来：{out['error']}",
-              "先经正常 session 路径打开一次让 SQLite "
-              "checkpoint/恢复，再跑 doctor；侧文件勿单独删")
+    sizes = _session_file_sizes(path, out)
+    if _session_precheck(out, path, sizes, issue):
         return out
     # 只按 -wal 是否真有字节决定打开方式：部分平台（macOS 实测）关闭最后
     # 一个连接后会留下 0 字节的 -wal/-shm 残留，拿 -shm 存在当"活跃 WAL"
     # 会误走 ro 并改写 -shm 读标记，破坏"只读字节不变"。wal 为 0 字节时
     # 没有帧可漏，immutable 直接读主库就是全量真数。
-    out["read_mode"] = "ro" if wal else "immutable"
-    # immutable 打开时 PRAGMA journal_mode 回 delete（不读 WAL
-    # 标记），真口径看文件头 write/read version（2=WAL）。
-    header_wal = False
-    try:
-        with path.open("rb") as fh:
-            header_wal = fh.read(20)[18:20] == b"\x02\x02"
-    except OSError:  # noqa: swallow（头读不到后续 sqlite 打开会明说 error）
-        pass
-    uri = path.absolute().as_uri() + "?mode=ro" + (
-        "&immutable=1" if out["read_mode"] == "immutable" else "")
-    try:
-        db = sqlite3.connect(uri, uri=True, timeout=1.0)
-        try:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA busy_timeout=1000")
-            db.execute("BEGIN")
-            cols = [str(r[1]) for r in db.execute(
-                "PRAGMA table_info(session_items)").fetchall()]
-            required = {"session_id", "seq", "payload", "sha256",
-                        "created_at"}
-            if not required.issubset(cols):
-                raise sqlite3.DatabaseError(
-                    "缺 session_items 表或列不全"
-                    f"（现有列 {cols or '无'}）")
-            total = db.execute(
-                "SELECT COUNT(*), COUNT(DISTINCT session_id),"
-                " COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0),"
-                " COALESCE(SUM(CASE WHEN"
-                "  typeof(session_id) != 'text'"
-                "  OR session_id = ''"
-                "  OR typeof(seq) != 'integer'"
-                "  OR typeof(payload) != 'text'"
-                "  OR typeof(sha256) != 'text'"
-                "  OR typeof(created_at) != 'text'"
-                "  THEN 1 ELSE 0 END), 0),"
-                " MIN(CASE WHEN typeof(created_at) = 'text'"
-                "     THEN created_at END),"
-                " MAX(CASE WHEN typeof(created_at) = 'text'"
-                "     THEN created_at END)"
-                " FROM session_items").fetchone()
-            per = db.execute(
-                "SELECT COALESCE(MAX(n), 0), COALESCE(MAX(b), 0),"
-                " COALESCE(SUM(n > ?), 0),"
-                " COALESCE(SUM(b > ?), 0) FROM ("
-                " SELECT COUNT(*) AS n,"
-                "  COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0)"
-                "   AS b FROM session_items GROUP BY session_id)",
-                (caps["max_items"], caps["max_bytes"])).fetchone()
-            meta_exists = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table'"
-                " AND name='session_items_meta'").fetchone()
-            meta = {}
-            if meta_exists:
-                meta = {str(k): v for k, v in db.execute(
-                    "SELECT key, value FROM session_items_meta"
-                ).fetchall()}
-            pragmas = {}
-            for name in ("journal_mode", "page_size", "page_count",
-                         "freelist_count", "auto_vacuum"):
-                row = db.execute(f"PRAGMA {name}").fetchone()
-                pragmas[name] = row[0] if row else None
-            db.execute("ROLLBACK")
-        finally:
-            db.close()
-    except sqlite3.Error as exc:  # noqa: swallow（库读不出来是报告内容，不冒充空库）
-        out["error"] = str(exc)
+    out["read_mode"] = "ro" if sizes["wal_bytes"] else "immutable"
+    ok, data = _session_db_query(path, out["read_mode"], caps)
+    if not ok:
+        out["error"] = data["error"]
         issue("session_items_unreadable", "error",
-              f"session_items 库读不出来：{exc}"
+              f"session_items 库读不出来：{out['error']}"
               "（session 数/条数未知）",
               f"查 {path} 权限/形状/是否被独占锁定")
         return out
+    total, per = data["total"], data["per"]
+    pragmas = data["pragmas"]
     out.update({
         "total_items": int(total[0]), "sessions": int(total[1]),
         "total_payload_bytes": int(total[2]),
@@ -2395,7 +2510,7 @@ def session_states(env: dict | None = None) -> dict:
         "max_payload_bytes_per_session": int(per[1]),
         "sessions_over_default_max_items": int(per[2]),
         "sessions_over_default_max_bytes": int(per[3]),
-        "journal_mode": ("wal" if header_wal
+        "journal_mode": ("wal" if data["header_wal"]
                          else pragmas["journal_mode"]),
         "page_size": pragmas["page_size"],
         "page_count": pragmas["page_count"],
@@ -2404,34 +2519,7 @@ def session_states(env: dict | None = None) -> dict:
         "note": "聚合计数真数；未读 payload 内容、未验 sha256"
                 "（完整性由续跑读面逐条校验）",
     })
-    out["meta_table_exists"] = bool(meta_exists)
-    if not meta_exists:
-        issue("session_items_counters_not_migrated", "info",
-              "session_items 库无 meta 表（淘汰/裁剪计数未迁移），"
-              "累计淘汰/裁剪数未知（不冒充 0）",
-              "下次经正常 session 路径打开自动迁移建表，"
-              "计数从迁移时点起算")
-    else:
-        bad_counters = []
-        for key in SESSION_COUNTER_KEYS:
-            raw = meta.get(key)
-            if isinstance(raw, int) and not isinstance(raw, bool) \
-                    and raw >= 0:
-                out[key] = raw
-            elif isinstance(raw, str) and raw.isdigit():
-                out[key] = int(raw)
-            else:
-                bad_counters.append(key)
-        since = meta.get("counters_since")
-        out["counters_since"] = since if isinstance(since, str) \
-            and since else None
-        if bad_counters:
-            issue("session_items_counter_bad_shape", "warn",
-                  "session_items meta 计数缺失/形状坏："
-                  + "、".join(bad_counters)
-                  + "（该计数写 null，不冒充 0）",
-                  f"看 {path} 的 session_items_meta 表处置，"
-                  "勿直接改库伪造计数")
+    _session_apply_meta(out, path, data["meta"], data["meta_exists"], issue)
     if isinstance(out["page_size"], int) \
             and isinstance(out["page_count"], int):
         out["allocated_bytes"] = out["page_size"] * out["page_count"]
@@ -2444,66 +2532,9 @@ def session_states(env: dict | None = None) -> dict:
               f"session_items 库有 {out['bad_shape_rows']} 行列"
               "类型形状不对（续跑读到会明确失败）",
               f"看 {path} 这些行处置，勿直接改库伪造历史")
-    over = []
-    if out["sessions"] > caps["max_sessions"]:
-        over.append(f"session 数 {out['sessions']} > 默认 "
-                    f"{caps['max_sessions']}")
-    if out["sessions_over_default_max_items"]:
-        over.append(f"{out['sessions_over_default_max_items']} 个 "
-                    f"session 条数 > 默认 {caps['max_items']}"
-                    f"（最大 {out['max_items_per_session']} 条）")
-    if out["sessions_over_default_max_bytes"]:
-        over.append(f"{out['sessions_over_default_max_bytes']} 个 "
-                    f"session payload > 默认 {caps['max_bytes']} "
-                    f"字节（最大 "
-                    f"{out['max_payload_bytes_per_session']} 字节）")
-    if over:
-        issue("session_items_over_default_caps", "warn",
-              "session_items 超默认上限：" + "；".join(over)
-              + "（per-driver opts 可覆盖/关闭，也可能是上限"
-                "落地前存量，doctor 无从核实际值）",
-              "确认驱动 opts 的 session_items_max_* 与预期一致；"
-              "无覆盖时下次 add 会裁剪/淘汰")
-    else:
-        near = []
-        for label, value, cap in (
-                ("session 数", out["sessions"], caps["max_sessions"]),
-                ("单 session 最大条数",
-                 out["max_items_per_session"], caps["max_items"]),
-                ("单 session 最大 payload",
-                 out["max_payload_bytes_per_session"],
-                 caps["max_bytes"])):
-            if value >= cap * 0.9:
-                near.append(f"{label} {value}/{cap}")
-        if near:
-            issue("session_items_near_default_caps", "info",
-                  "session_items 接近默认上限：" + "；".join(near)
-                  + "（per-driver opts 可覆盖/关闭）",
-                  "确认保留窗口预期；超限后 add 裁最旧/淘汰"
-                  "最久未更新 session")
-    if out["auto_vacuum"] in (0, 1):
-        issue("session_items_auto_vacuum_not_incremental", "info",
-              f"session_items 存量库 auto_vacuum="
-              f"{out['auto_vacuum']}（0=none/1=full），裁剪/淘汰"
-              "删行后 incremental_vacuum 空转、文件只涨不缩",
-              "停写窗口内跑 scripts/session-vacuum.py --yes "
-              "显式迁移（先 dry-run 报告；默认备份+前后核对，"
-              "系统不自动 VACUUM）")
-    if (out["freelist_bytes"] or 0) >= LEDGER_WARN_BYTES:
-        issue("session_items_freelist_large", "info",
-              f"session_items 库空闲页 {out['freelist_bytes']} "
-              f"字节（auto_vacuum={out['auto_vacuum']}，"
-              "2=incremental 才自动回收）",
-              "存量库停写窗口内跑 scripts/session-vacuum.py "
-              "--yes 迁移启用增量回收")
-    if (out["wal_bytes"] or 0) >= LEDGER_WARN_BYTES:
-        issue("session_items_wal_large", "info",
-              f"session_items 库 WAL {out['wal_bytes']} 字节未 "
-              "checkpoint",
-              "长连接未关/读事务未结束会挡 checkpoint，"
-              "确认无僵尸进程")
+    _session_cap_issues(out, caps, issue)
+    _session_pragma_issues(out, issue)
     return out
-
 
 # ── 第九面：模型 gateway/magpie 配置一致性（第四十九批）────
 # 只读互核 providers.json / agents.json / life.json / 密钥分区。

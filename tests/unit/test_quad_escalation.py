@@ -672,7 +672,9 @@ class QuadEscalationTests(unittest.TestCase):
         source = "".join(
             (ROOT / "src" / "agent_stack" / "flow" / name).read_text(
                 encoding="utf-8")
-            for name in ("quad_runner.py", "quad_context.py"))
+            for name in ("quad_runner.py", "quad_context.py",
+                         "quad_children_flow.py", "quad_aggregation_flow.py",
+                         "quad_delegation_flow.py", "quad_step_flow.py"))
         self.assertIn("project_write_lock", source)
         self.assertIn("_run_shared_task", source)
         self.assertIn("base_ref..HEAD", source)
@@ -723,7 +725,9 @@ class QuadEscalationTests(unittest.TestCase):
         source = "".join(
             (ROOT / "src" / "agent_stack" / "flow" / name).read_text(
                 encoding="utf-8")
-            for name in ("quad_runner.py", "quad_context.py"))
+            for name in ("quad_runner.py", "quad_context.py",
+                         "quad_children_flow.py", "quad_aggregation_flow.py",
+                         "quad_delegation_flow.py", "quad_step_flow.py"))
         # 固定深度退场：默认 0 = 由资源预算和“能否独立交付”动态决定。
         self.assertIn("max_depth: int = 0", source)
         self.assertNotIn("max_depth: int = 2", source)
@@ -750,8 +754,11 @@ class QuadEscalationTests(unittest.TestCase):
         self.assertEqual(usage["s2"]["input_tokens"], 20)
 
     def test_verify_env_and_c3_draft_are_wired(self):
-        source = (ROOT / "src" / "agent_stack" / "flow" / "quad_runner.py").read_text(
-            encoding="utf-8")
+        source = "".join(
+            (ROOT / "src" / "agent_stack" / "flow" / name).read_text(
+                encoding="utf-8")
+            for name in ("quad_runner.py", "quad_aggregation_flow.py",
+                         "quad_children_flow.py"))
         self.assertIn('if not ok and "||VERIFY_ENV" in verify:', source)
         self.assertIn('raise QuadInfra(f"{task[\'id\']} 验证环境不可用：{verify}")', source)
         self.assertIn('Assembler 收尾说明（非权威会话回复，不是交付物；', source)

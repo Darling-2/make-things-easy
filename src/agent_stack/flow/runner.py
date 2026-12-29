@@ -282,6 +282,64 @@ def _route_container_phases(store: TopicStore,
     return out
 
 
+#: 进程生命周期内只做一次的启动交付对账。run_once 每个 tick 都被调用，
+#: 直接扫描/重建索引会重复开销；进程被 kill -9 后重启的首个 tick 即覆盖
+#: "closed 投影已落、收口 manifest 未写"的崩溃窗口。
+_DELIVERY_STARTUP_RECONCILED = False
+
+
+def reconcile_missing_delivery_manifests(store: TopicStore, *,
+                                         log=None) -> int:
+    """启动对账：closed 但缺交付 manifest 的 Topic 补跑交付收集。
+
+    只处理同时满足以下条件的 Topic，避免误伤与空转：
+
+    - ``phase == "closed"``（进行中/失败的 Topic 不碰）；
+    - 交付目录下没有 ``manifest.json``（已有清单一律跳过，幂等）；
+    - ``workspace`` 目录仍在（无工作区的历史 closed Topic 无产物可收，
+      ``deliverables.collect`` 自身也会返回 None，跳过可避免反复扫描）。
+
+    任何异常（交付模块导入失败、单个 Topic 收集失败等）只记日志并返回
+    已补收数量，不向上抛、不阻塞推进器主循环。返回实际补收的 Topic 数。
+    显式调用时不受进程内一次性开关限制（测试/CLI 可重复调用）。
+    """
+    log = log or (lambda _m: None)
+    try:
+        from agent_stack.flow import deliverables as DLV
+        names: list[str] = []
+        for topic in store.list():
+            name = str(getattr(topic, "name", "") or "")
+            if not name or str(getattr(topic, "phase", "") or "") != "closed":
+                continue
+            if (DLV.delivery_dir(name) / DLV.MANIFEST).exists():
+                continue
+            if not (store.dir(name) / "workspace").is_dir():
+                continue
+            names.append(name)
+        if not names:
+            return 0
+        return int(DLV.backfill(store, topics=names, log=log) or 0)
+    except Exception as exc:  # noqa: BLE001（启动旁路对账失败不阻主循环）
+        log(f"  ! 交付启动对账异常：{type(exc).__name__}: {exc}")
+        return 0
+
+
+def run_startup_delivery_reconcile(store: TopicStore, *, log=None) -> int:
+    """进程内至多执行一次的启动交付对账（首个 tick 调用）。
+
+    无论成功还是异常都置位：异常已在 :func:`reconcile_missing_delivery_manifests`
+    内部吞掉，避免每个 tick 重复尝试同一批坏 Topic；需要重试时由重启或
+    显式调用触发。
+    """
+    global _DELIVERY_STARTUP_RECONCILED
+    if _DELIVERY_STARTUP_RECONCILED:
+        return 0
+    try:
+        return reconcile_missing_delivery_manifests(store, log=log)
+    finally:
+        _DELIVERY_STARTUP_RECONCILED = True
+
+
 def run_once(*, store: TopicStore | None = None, log=None,
              limits: dict | None = None,
              should_stop: Callable[[], bool] | None = None,
@@ -381,6 +439,17 @@ def run_once(*, store: TopicStore | None = None, log=None,
                     f"失败 {out.get('failed', 0)}，待投 {out.get('queued', 0)}")
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（回执层故障不阻主循环）
         ctx.log(f"  ! 回执投递异常：{type(exc).__name__}: {exc}")
+
+    # 启动对账（每进程至多一次）：kill -9 打在 closed 投影之后、收口
+    # manifest 写出之前时，没有 pending 标记可被 retry_pending_finalize
+    # 扫描到；这里在首个 tick 对 closed 且缺 manifest 的 Topic 补收集。
+    # 独立 try：对账是旁路补偿，任何故障都不得影响主推进。
+    try:
+        backfilled = run_startup_delivery_reconcile(store, log=ctx.log)
+        if backfilled:
+            ctx.log(f"  ✉ 启动交付对账：补收 {backfilled} 个缺清单的 closed Topic")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+        ctx.log(f"  ! 交付启动对账异常：{type(exc).__name__}: {exc}")
 
     # 经典选择/并行尾段已随经典机拆除（2026-11-19 深度升级）：全库只剩
     # 容器 topic（带 unit_id 戳），上面头部路由已全部推进。冷却/并行

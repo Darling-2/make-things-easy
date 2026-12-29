@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 
 from agent_stack.contracts import serde as SERDE
 from agent_stack.contracts.unit import QuadUnit
@@ -67,13 +69,103 @@ def _pid_alive(pid: object) -> bool:
     return True
 
 
+#: Linux 启动时间令牌里的内核启动时刻（/proc/stat btime）缓存；
+#: None 表示尚未读取，"" 表示读过但不可得（避免每次预留扫描重复读）。
+_btime_cache: str | None = None
+
+
+def _linux_btime() -> str:
+    global _btime_cache
+    if _btime_cache is None:
+        try:
+            with open("/proc/stat", "rb") as fh:
+                for line in fh:
+                    if line.startswith(b"btime "):
+                        _btime_cache = line.split()[1].decode("ascii", "ignore")
+                        break
+        except OSError:  # noqa: swallow（/proc/stat 读不到时 btime 留空，启动令牌 fail-open 回退 pid 判断）
+            pass
+        if _btime_cache is None:
+            _btime_cache = ""
+    return _btime_cache
+
+
+def _linux_start_token(pid_i: int) -> str | None:
+    """Linux：/proc/<pid>/stat 的 starttime（自内核启动的时钟滴答），
+    前缀 btime 以区分重启后同一 pid 的复用。取不到返回 None。"""
+    try:
+        with open(f"/proc/{pid_i}/stat", "rb") as fh:
+            stat = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    # comm 可能含空格/括号：最后一个 ')' 之后才是稳定的字段序列。
+    tail = stat[stat.rfind(")") + 2:].split()
+    try:
+        # ')' 后第一个字段是 state（总字段 3）；starttime 是总字段 22，
+        # 故在 tail 中的下标为 22 - 3 = 19。
+        start_ticks = tail[19]
+    except IndexError:
+        return None
+    btime = _linux_btime()
+    return f"{btime}:{start_ticks}" if btime else f"t:{start_ticks}"
+
+
+def _ps_start_token(pid_i: int) -> str | None:
+    """macOS/其他 POSIX 兜底：``ps -o lstart=`` 取进程启动的绝对时间串。
+    进程不存在、无权限、ps 缺失或超时都返回 None（fail-open）。"""
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid_i), "-o", "lstart="],
+            capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    line = " ".join(proc.stdout.split())
+    return f"ps:{line}" if line else None
+
+
+def _pid_start_token(pid: object) -> str | None:
+    """返回指定 pid 的进程启动时间令牌；取不到时返回 ``None``。
+
+    令牌只在**同一台主机、同一次内核启动**上用于识别 PID 复用：Linux 走
+    ``/proc/<pid>/stat``（starttime + btime），macOS/其他 POSIX 用
+    ``ps -o lstart=`` 兜底。以下情况一律 fail-open 返回 None，调用方不得
+    据此判死：非 POSIX、pid 形状非法/<=0、无权限读 /proc 或 ps、ps 缺失或
+    超时、进程已退出（退出由 :func:`_pid_alive` 的 ProcessLookupError 处理）。
+
+    令牌不是跨机器/跨重启的全局身份，也不保证时钟单调；它只用于把
+    "pid 还活着但已是另一个进程" 与 "旧 owner 仍在飞" 区分开。
+    """
+    try:
+        pid_i = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if pid_i <= 0 or os.name != "posix":
+        return None
+    if sys.platform.startswith("linux"):
+        token = _linux_start_token(pid_i)
+        if token is not None:
+            return token
+    return _ps_start_token(pid_i)
+
+
 def _reservation_expired(entry: dict, now_ts: float) -> bool:
-    """预留租约是否过期（TTL 或 owner 进程已死）。
+    """预留租约是否过期（TTL、owner 已死，或 PID 被复用）。
 
     时钟假设：`created_at` 与 `now_ts` 都是 wall clock（time.time()）。
     NTP 回拨会造成负年龄——这里夹到 0，不因回拨误判提前过期；向前跳跃
     仍可能提前触发 TTL（已知取舍：跨进程无法读单调钟；owner_pid 存活 +
-    续期/结算在正常路径下很快释放）。PID 复用导致的延迟回收交给 TTL。
+    续期/结算在正常路径下很快释放）。
+
+    PID 复用：记录创建时写入 ``owner_start`` 启动令牌（见
+    :func:`_pid_start_token`）。若 owner pid 仍存活但当前启动令牌与记录
+    不一致，说明该 pid 已被新进程复用、旧 owner 实际已死，可立即回收，
+    不必等满 TTL。取不到当前令牌（权限/ps 不可用等）时 fail-open：不据此
+    判死，仍由 TTL 与 pid 存活判定兜底。
+
+    旧版本预留没有 ``owner_start`` 字段：完全保持原行为（只看 TTL 与
+    ``_pid_alive``），不做令牌比对。
     """
     try:
         created = float(entry.get("created_at") or 0)
@@ -82,7 +174,16 @@ def _reservation_expired(entry: dict, now_ts: float) -> bool:
     age = max(0.0, float(now_ts) - created) if created > 0 else 0.0
     if created > 0 and age > RESERVATION_TTL_S:
         return True
-    return not _pid_alive(entry.get("owner_pid"))
+    owner_pid = entry.get("owner_pid")
+    if not _pid_alive(owner_pid):
+        return True
+    stored_token = entry.get("owner_start")
+    if stored_token:
+        current_token = _pid_start_token(owner_pid)
+        # current_token is None：无法确认是否复用，fail-open 不回收。
+        if current_token is not None and current_token != str(stored_token):
+            return True
+    return False
 
 
 def _prune_settled(settled: dict) -> dict:

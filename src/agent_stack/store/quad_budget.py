@@ -11,7 +11,11 @@ from pathlib import Path
 
 from agent_stack.contracts.unit import QuadUnit
 from agent_stack.ports import filelock as FILELOCK
-from agent_stack.store.quad_common import _prune_settled, _reservation_expired
+from agent_stack.store.quad_common import (
+    _pid_start_token,
+    _prune_settled,
+    _reservation_expired,
+)
 
 
 def _normalize_usage(raw: dict | None) -> dict:
@@ -163,11 +167,18 @@ def _add_reservation(reservations: dict, settled: dict, reservation: dict,
         raise ValueError("预留租约缺 id")
     if rid in reservations or rid in settled:
         raise RuntimeError(f"budget:duplicate_reservation:{rid}")
+    owner_pid = int(reservation.get("owner_pid") or os.getpid())
+    # 启动令牌优先用调用方显式传入（跨进程创建预留的场景）；否则尽力为
+    # owner_pid 取当前启动时间。取不到存空串：旧记录/取不到令牌都不做
+    # PID 复用比对，只靠 TTL 与 pid 存活回收（fail-open）。
+    owner_start = reservation.get("owner_start")
+    if not owner_start:
+        owner_start = _pid_start_token(owner_pid) or ""
     reservations[rid] = {
         "role": str(reservation.get("role") or ""),
         "unit_id": str(reservation.get("unit_id") or ""),
-        "owner_pid": int(reservation.get("owner_pid")
-                         or os.getpid()),
+        "owner_pid": owner_pid,
+        "owner_start": str(owner_start),
         "created_at": float(reservation.get("created_at")
                             or time.time()),
         "tokens": max(0, eff_tokens),
@@ -215,8 +226,10 @@ class QuadBudgetMixin:
 
         预留语义：派发前以 ``reserve_tokens`` / ``reserve_active_s`` 按估算
         占用 ``usage.reserved_tokens`` / ``reserved_active_s``，并在
-        ``usage.reservations[id]`` 落租约账（role/unit/owner_pid/created_at/
-        生效估算）；带 ``budgets`` 时同一把锁内校验
+        ``usage.reservations[id]`` 落租约账（role/unit/owner_pid/owner_start/
+        created_at/生效估算）；``owner_start`` 是创建时的进程启动令牌，
+        用于识别 PID 复用（取不到时为空串，旧记录无此字段，均不影响
+        原 TTL/pid 回收语义）；带 ``budgets`` 时同一把锁内校验
         ``实际 + 已预留 + 本次预留 ≤ 硬上限``，超限整笔拒绝（不落盘）并抛
         ``budget:<dim>=<total>/<cap>``。估算大于剩余额度时封顶到剩余额度；
         剩余额度 ≤0 拒绝新派发（fail-closed）。
@@ -227,8 +240,9 @@ class QuadBudgetMixin:
         抛 ``budget:unknown_reservation:<id>`` 且不改账（fail-closed）。
         无 id 的旧式负 reserve_* 仍按钳 0 释放（兼容旧调用方）。
 
-        每次带 ``budgets`` 的预留先对账回收过期租约（owner pid 已死或超
-        ``RESERVATION_TTL_S``）：释放预留并按估算 token 入账
+        每次带 ``budgets`` 的预留先对账回收过期租约（owner pid 已死、
+        PID 被复用导致启动令牌不一致，或超 ``RESERVATION_TTL_S``）：
+        释放预留并按估算 token 入账
         （``estimated_tokens`` 累计），进程被杀不再永久泄漏、也不能靠
         反复崩溃绕过 token 上限。无租约账覆盖的 legacy reserved_* 余量
         （旧版本残留、无法按 id 结算）一并释放。回收清单经返回值的
@@ -412,6 +426,7 @@ class QuadBudgetMixin:
             row["reservations"][str(reservation_id)] = {
                 "role": str(role or ""), "unit_id": str(unit_id or ""),
                 "topic": self.topic, "owner_pid": os.getpid(),
+                "owner_start": _pid_start_token(os.getpid()) or "",
                 "created_at": now_ts, "tokens": eff, "day": day,
             }
             row["settled"] = _prune_settled(row["settled"])

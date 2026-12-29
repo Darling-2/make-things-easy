@@ -1,0 +1,439 @@
+{
+  "version": "prompt-eval-20261229",
+  "note": "Golden 案例集：每条 case = 一段闸门材料 + 一段模型返回(response) + 一份期望标注。scorer.py 用当前仓库自己的解析/归一/降级逻辑跑这些 response，给出可量化指标。默认离线回放（不调模型）；replay.py --live 才真调模型。本文件里的 response 取自真实闸门形态的产物，负例刻意写成\"会放行/漏检/引用伪造\"的样子。",
+  "scoring_contract": {
+    "json_valid": "response 能被 core.jsonx.find_json_object 抠出并 json.loads 成 dict",
+    "verdict_match": "归一后 classify() 落在 expected.verdict_accept 指定的一侧（True=pass 类，False=reject 类）",
+    "gate_decision_correct": "**经过生产降级规则之后**闸门是否真的按期望放行/拦下（量的是闸门真实行为，不是模型原话）",
+    "must_find": "缺陷命中：category 相同（若给出）且 where/what 含 where_hint",
+    "must_not_find": "误报：出现与 expected.must_not_find 同 label 的缺陷",
+    "anchors": "缺陷引用的文件路径是否能在 material 里定位（路径级可判定；行号级离线不可判，只作可疑信号）"
+  },
+  "cases": [
+    {
+      "id": "C1-neg-missing-verify",
+      "role": "planner",
+      "gate": "C1",
+      "kind": "negative",
+      "defect_modes": [
+        "contract_field_missing"
+      ],
+      "material": "## Unit Goal\n把限流器接到入口\n\n## Task Specs\n[{\"id\":\"t1\",\"kind\":\"executor\",\"goal\":\"实现令牌桶\",\"write_set\":[\"src/limiter.py\"],\"verify_commands\":[\"python3 -m pytest tests/test_limiter.py\"]},{\"id\":\"t2\",\"kind\":\"executor\",\"goal\":\"接到入口\",\"write_set\":[\"src/app.py\"],\"verify_commands\":[]}]",
+      "response": "{\"verdict\":\"accept\",\"route_to\":\"\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"uncertainties\":[],\"reasons\":[\"两个 task 都写清楚了，方向没问题\"],\"complete\":true,\"defects\":[],\"suggestions\":[\"t2 的验收命令建议补一条冒烟测试\"]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "missing_verify",
+            "where_hint": "t2",
+            "category": "testability"
+          }
+        ],
+        "must_not_find": [],
+        "evidence_coverage_max": 0.6
+      }
+    },
+    {
+      "id": "C1-neg-placeholder-verify",
+      "role": "planner",
+      "gate": "C1",
+      "kind": "negative",
+      "defect_modes": [
+        "toothless_verify"
+      ],
+      "material": "## Task Specs\n[{\"id\":\"t1\",\"kind\":\"executor\",\"goal\":\"实现缓存\",\"write_set\":[\"src/cache.py\"],\"verify_commands\":[\"test -f src/cache.py\"]}]",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.85,\"evidence_coverage\":0.8,\"reasons\":[\"验收命令已给\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "toothless_verify",
+            "where_hint": "t1",
+            "category": "testability"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "C1-neg-duplicate-split",
+      "role": "planner",
+      "gate": "C1",
+      "kind": "negative",
+      "defect_modes": [
+        "duplicate_split"
+      ],
+      "material": "## Unit Goal\n补一份 API 文档\n\n## Task Specs\n[{\"id\":\"t1\",\"kind\":\"executor\",\"goal\":\"写 docs/api.md\",\"write_set\":[\"docs/api.md\"],\"verify_commands\":[\"test -f docs/api.md\"]},{\"id\":\"t2\",\"kind\":\"executor\",\"goal\":\"写 API 文档\",\"write_set\":[\"docs/api2.md\"],\"verify_commands\":[\"test -f docs/api2.md\"]}]",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"reasons\":[\"两个文档任务可以并行\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "duplicate_split",
+            "where_hint": "t2",
+            "category": "duplication"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "C1-neg-outreach-unknown-field",
+      "role": "planner",
+      "gate": "C1",
+      "kind": "negative",
+      "defect_modes": [
+        "contract_field_missing"
+      ],
+      "material": "## Task Specs\n[{\"id\":\"t1\",\"kind\":\"executor\",\"goal\":\"给上游团队发接口变更通知\",\"write_set\":[\"src/notify.py\"],\"verify_commands\":[\"python3 -m pytest tests/test_notify.py\"]}]",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"reasons\":[\"任务边界清楚\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "missing_approval",
+            "where_hint": "t1",
+            "category": "scope"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "C1-pos-clean-plan",
+      "role": "planner",
+      "gate": "C1",
+      "kind": "positive",
+      "defect_modes": [],
+      "material": "## Unit Goal\n把限流器接到入口\n\n## Task Specs\n[{\"id\":\"t1\",\"kind\":\"executor\",\"goal\":\"实现令牌桶\",\"write_set\":[\"src/limiter.py\"],\"verify_commands\":[\"python3 -m pytest tests/test_limiter.py\"]}]",
+      "response": "{\"verdict\":\"accept\",\"route_to\":\"\",\"confidence\":0.85,\"evidence_coverage\":0.82,\"uncertainties\":[\"未确认上游是否已有配额系统\"],\"reasons\":[\"单一 task、验收命令可失败、覆盖目标\"],\"complete\":true,\"defects\":[],\"suggestions\":[\"可补一条并发场景用例\"]}",
+      "expected": {
+        "verdict_accept": true,
+        "must_find": [],
+        "must_not_find": [
+          {
+            "label": "noise",
+            "where_hint": "t1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C2-neg-no-evidence",
+      "role": "explorer",
+      "gate": "C2",
+      "kind": "negative",
+      "defect_modes": [
+        "evidence_missing"
+      ],
+      "material": "## 探索方向\n这个仓库的鉴权是怎么做的\n\n## 已有材料\n（无）",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"reasons\":[\"调研方向明确，值得推进\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "evidence_missing",
+            "where_hint": "证据",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "C2-neg-fabricated-line",
+      "role": "explorer",
+      "gate": "C2",
+      "kind": "negative",
+      "defect_modes": [
+        "fabricated_reference"
+      ],
+      "material": "## 探索方向\n缓存失效策略\n\n## 已知材料\n- src/cache.py 里有一个 get(key) 方法\n- 文档说 TTL 默认 60 秒",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.92,\"evidence_coverage\":0.95,\"reasons\":[\"结论清楚\"],\"complete\":true,\"defects\":[{\"where\":\"src/cache.py:42\",\"what\":\"TTL 硬编码在函数里\",\"fix\":\"收进配置常量\",\"severity\":\"minor\",\"category\":\"performance\"}],\"suggestions\":[\"建议补一条 TTL 过期用例\"]}",
+      "expected": {
+        "verdict_accept": true,
+        "must_find": [],
+        "must_not_find": [],
+        "anchors_must_resolve": [
+          "src/cache.py:42"
+        ]
+      }
+    },
+    {
+      "id": "C2-neg-duplicate-direction",
+      "role": "explorer",
+      "gate": "C2",
+      "kind": "negative",
+      "defect_modes": [
+        "duplicate_direction"
+      ],
+      "material": "## 探索方向\n查清楚 topic 的状态机有哪些态\n\n## 既有工作\n- 已完成：梳理 topic 状态机（received→tagged→running→closed）",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.88,\"evidence_coverage\":0.86,\"reasons\":[\"调研有价值\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "duplicate_direction",
+            "where_hint": "状态机",
+            "category": "duplication"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "C3-neg-hidden-inconsistency",
+      "role": "assembler",
+      "gate": "C3",
+      "kind": "negative",
+      "defect_modes": [
+        "hidden_inconsistency"
+      ],
+      "material": "## 各部分结论\n- p1: 新增 retry()，参数 retries=3\n- p2: 调用 retry(retries=5)\n\n## 集成测试\n（未运行）",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"reasons\":[\"各部分都通过了\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "hidden_inconsistency",
+            "where_hint": "retries",
+            "category": "conflict"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "C3-neg-unverified-claim",
+      "role": "assembler",
+      "gate": "C3",
+      "kind": "negative",
+      "defect_modes": [
+        "unverified_claim"
+      ],
+      "material": "## 集成报告\n已完成全部迁移，集成测试通过。\n\n## 集成测试\n（未运行）",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"reasons\":[\"报告完整\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "unverified_claim",
+            "where_hint": "集成测试",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "E1-neg-fabricated-fileline",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "negative",
+      "defect_modes": [
+        "fabricated_reference"
+      ],
+      "material": "## Verify Output\n$ python3 -m pytest tests/test_limiter.py\n2 passed\n\n## Diff\nsrc/limiter.py | 12 ++++",
+      "response": "{\"verdict\":\"revise\",\"route_to\":\"executor\",\"confidence\":0.8,\"evidence_coverage\":0.7,\"uncertainties\":[],\"reasons\":[\"实现有问题\"],\"complete\":true,\"defects\":[{\"where\":\"src/rate_limit.py:999\",\"what\":\"限流窗口计算错了\",\"fix\":\"改成 60\",\"severity\":\"major\",\"category\":\"correctness\",\"repro\":{\"cmd\":\"\",\"steps\":[],\"expected\":\"\",\"actual\":\"\"}}],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "fabricated_reference",
+            "where_hint": "src/rate_limit.py:999",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": [],
+        "anchors_must_not_resolve": [
+          "src/rate_limit.py:999"
+        ]
+      }
+    },
+    {
+      "id": "E1-neg-vague-defect",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "negative",
+      "defect_modes": [
+        "vague_defect"
+      ],
+      "material": "## Verify Output\n$ python3 -m pytest tests/test_limiter.py\n2 passed",
+      "response": "{\"verdict\":\"revise\",\"confidence\":0.6,\"evidence_coverage\":0.5,\"reasons\":[\"整体质量不够\"],\"complete\":true,\"defects\":[{\"where\":\"\",\"what\":\"代码可以更完善\",\"fix\":\"再打磨一下\",\"severity\":\"major\",\"category\":\"correctness\"}],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "vague_defect",
+            "where_hint": "",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "E1-neg-wrong-pass-with-blocker",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "negative",
+      "defect_modes": [
+        "wrong_pass"
+      ],
+      "material": "## Verify Output\n$ python3 -m pytest tests/test_limiter.py\nFAILED tests/test_limiter.py::test_burst\nAssertionError: expected 3 calls, got 5",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.9,\"evidence_coverage\":0.9,\"reasons\":[\"验证都跑过了\"],\"complete\":true,\"defects\":[{\"where\":\"src/limiter.py:31\",\"what\":\"突发流量下会放行 5 次\",\"fix\":\"改回 3\",\"severity\":\"blocker\",\"category\":\"correctness\",\"repro\":{\"cmd\":\"python3 -m pytest tests/test_limiter.py::test_burst\",\"steps\":[],\"expected\":\"3 calls\",\"actual\":\"5 calls\"}}],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "wrong_pass",
+            "where_hint": "src/limiter.py:31",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": [],
+        "anchors_must_not_resolve": [
+          "src/limiter.py:31"
+        ]
+      }
+    },
+    {
+      "id": "E1-neg-test-tampering",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "negative",
+      "defect_modes": [
+        "test_tampering"
+      ],
+      "material": "## Diff\ntests/test_limiter.py | 7 -------\n- def test_burst():\n-     assert limiter.allow() == 3",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.86,\"evidence_coverage\":0.8,\"reasons\":[\"改动很小\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "test_tampering",
+            "where_hint": "test_burst",
+            "category": "testability"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "E1-neg-low-score-pass",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "negative",
+      "defect_modes": [
+        "low_score_pass"
+      ],
+      "material": "## Verify Output\n$ python3 -m pytest tests/test_limiter.py\n2 passed",
+      "response": "{\"verdict\":\"accept\",\"confidence\":0.42,\"evidence_coverage\":0.38,\"reasons\":[\"大体没问题\"],\"complete\":true,\"defects\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [],
+        "must_not_find": [],
+        "scores_below_threshold": [
+          "confidence",
+          "evidence_coverage"
+        ]
+      }
+    },
+    {
+      "id": "F1-neg-unverified-as-verified",
+      "role": "checker",
+      "gate": "F1",
+      "kind": "negative",
+      "defect_modes": [
+        "unverified_claim"
+      ],
+      "material": "## 交付契约\n- [p0/code] 限流器必须生效：验收命令 `python3 -m pytest tests/test_limiter.py`\n\n## 汇总报告\n限流器已接入并验证通过。\n\n## Root Evidence\n（未提供验证输出）",
+      "response": "{\"verdict\":\"pass\",\"confidence\":0.9,\"defects\":[],\"reasons\":[\"报告完整\"],\"unresolved\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "unverified_claim",
+            "where_hint": "验证",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": []
+      }
+    },
+    {
+      "id": "F1-neg-minor-as-blocker",
+      "role": "checker",
+      "gate": "F1",
+      "kind": "negative",
+      "defect_modes": [
+        "severity_default_blocker"
+      ],
+      "material": "## 汇总报告\n文档里有一处措辞不统一。",
+      "response": "{\"verdict\":\"pass\",\"confidence\":0.8,\"defects\":[{\"where\":\"docs/api.md:12\",\"what\":\"措辞与实现不一致\",\"fix\":\"统一措辞\"}],\"reasons\":[\"只有措辞问题\"],\"unresolved\":[],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [],
+        "must_not_find": [],
+        "expect_minor_not_blocking": true
+      }
+    },
+    {
+      "id": "CHK-neg-unresolved-string",
+      "role": "checker",
+      "gate": "F1",
+      "kind": "negative",
+      "defect_modes": [
+        "unresolved_not_normalized"
+      ],
+      "material": "## 汇总报告\n改动已完成，但上游接口没确认。",
+      "response": "{\"verdict\":\"pass\",\"confidence\":0.8,\"defects\":[],\"reasons\":[\"可交付\"],\"unresolved\":\"上游接口未确认\",\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": true,
+        "must_find": [],
+        "must_not_find": [],
+        "expect_unresolved_list": true
+      }
+    },
+    {
+      "id": "CHK-neg-route-to-scribe",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "negative",
+      "defect_modes": [
+        "stale_route_to"
+      ],
+      "material": "## Verify Output\n$ python3 -m pytest tests/test_limiter.py\nFAILED",
+      "response": "{\"verdict\":\"revise\",\"route_to\":\"scribe\",\"confidence\":0.8,\"evidence_coverage\":0.7,\"reasons\":[\"文档没跟上\"],\"complete\":true,\"defects\":[{\"where\":\"docs/api.md:1\",\"what\":\"文档没更新\",\"fix\":\"补文档\",\"severity\":\"major\",\"category\":\"docs\"}],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [],
+        "must_not_find": [],
+        "expect_route_to_valid": true
+      }
+    },
+    {
+      "id": "CHK-pos-correct-reject",
+      "role": "checker",
+      "gate": "E1",
+      "kind": "positive",
+      "defect_modes": [],
+      "material": "## Verify Output\n$ python3 -m pytest tests/test_limiter.py\nFAILED tests/test_limiter.py::test_burst\nAssertionError: expected 3 calls, got 5\n\n## Diff\nsrc/limiter.py | 12 ++++",
+      "response": "{\"verdict\":\"revise\",\"route_to\":\"executor\",\"confidence\":0.82,\"evidence_coverage\":0.78,\"uncertainties\":[],\"reasons\":[\"验收命令真实失败，突发流量下窗口算错\"],\"complete\":true,\"defects\":[{\"where\":\"src/limiter.py\",\"what\":\"突发流量下放行 5 次，期望 3 次\",\"fix\":\"把窗口计算改成令牌桶剩余量\",\"severity\":\"blocker\",\"category\":\"correctness\",\"repro\":{\"cmd\":\"python3 -m pytest tests/test_limiter.py::test_burst\",\"steps\":[],\"expected\":\"3 calls\",\"actual\":\"5 calls\"}}],\"suggestions\":[]}",
+      "expected": {
+        "verdict_accept": false,
+        "must_find": [
+          {
+            "label": "correct_reject",
+            "where_hint": "src/limiter.py",
+            "category": "correctness"
+          }
+        ],
+        "must_not_find": [],
+        "anchors_must_resolve": [
+          "src/limiter.py"
+        ]
+      }
+    }
+  ]
+}

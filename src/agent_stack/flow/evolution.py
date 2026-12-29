@@ -357,7 +357,12 @@ def _score_static_parts(prop: dict, grade: str,
     parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
     parts["origin"] = _score_origin(prop)
     evidence = prop.get("evidence") or []
-    parts["evidence"] = round(min(len(evidence), 4) * 0.08, 3)
+    # 防刷分：evidence 条数本身可文本膨胀。只给含可核验标记
+    # （数字/链接/路径/等式）的条目计分，纯形容词不算证据。
+    verifiable = sum(
+        1 for e in evidence
+        if re.search(r"\d|https?://|[/=]", str(e or "")))
+    parts["evidence"] = round(min(verifiable, 4) * 0.08, 3)
     src_kinds = {str(s.get("kind") or "") for s in (prop.get("sources") or [])
                  if isinstance(s, dict)}
     parts["sources"] = round(
@@ -880,6 +885,36 @@ def _recent_outcomes(recent: list[dict]) -> list[dict]:
             for p in recent[:10]]
 
 
+def pareto_front(pend: list[dict], rows: list[dict]) -> list[str]:
+    """待选提案的 Pareto 前沿（GEPA 多目标选择的确定性版）。
+
+    单标量 argmax 把成本/风险/价值压成一个数，权重手写且
+    从不校准；前沿保留非支配者（score 高、成本低、风险低
+    三维无一被全面压过），让"便宜安全但分略低"的提案在
+    诊断面可见，而不是被总分埋掉。选择仍走 select_next
+    确定性评分，前沿是可观测面 + 后续采样依据。
+    """
+    by_id = {p["id"]: p for p in rows}
+    cost_rank = {"small": 0, "medium": 1, "large": 2}
+    vecs = []
+    for x in pend:
+        if not x["eligible"]:
+            continue
+        p = by_id.get(x["id"]) or {}
+        vecs.append((x["id"], x["score"],
+                     -cost_rank.get(str(p.get("cost") or "").lower(), 1),
+                     1 if x["risk_grade"] == "auto" else 0))
+    front = []
+    for vid, *v in vecs:
+        dominated = any(
+            all(o >= m for o, m in zip(ov, v))
+            and any(o > m for o, m in zip(ov, v))
+            for oid, *ov in vecs if oid != vid)
+        if not dominated:
+            front.append(vid)
+    return front
+
+
 def summary(*, now: float | None = None,
             path: Path | None = None) -> dict:
     """一页进化状态：各状态计数、待选 Top、战绩、最近终局。"""
@@ -916,6 +951,7 @@ def summary(*, now: float | None = None,
         # "交付了"与"证明变好了"在诊断里分开数。
         "verification": ver_counts,
         "verification_due": len(verification_due(now=ts, path=path)),
+        "pareto_front": pareto_front(pend, rows),
     }
     return {
         "counts": counts, "total": len(rows),

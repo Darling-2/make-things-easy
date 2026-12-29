@@ -208,6 +208,39 @@ class VariantLineageTest(unittest.TestCase):
         self.assertEqual(len(r["added"]), 0)
 
 
+class AntiGamingParetoTest(unittest.TestCase):
+    def test_evidence_text_inflation_scores_zero(self):
+        base = {"id": "x", "source": "manager",
+                "origin_kind": "internal", "problem": "问题",
+                "proposal": "做", "expected_benefit": "收益",
+                "cost": "small", "risks": [], "theme": "reliability"}
+        inflated = {**base, "evidence": ["非常好", "很明显",
+                                         "大家都知道", "毫无疑问"]}
+        verifiable = {**base, "evidence": ["成功率 0.62（n=120）",
+                                           "见 flow/evolution.py:281"]}
+        s0 = EV.score_proposal(inflated, frozen=[])
+        s1 = EV.score_proposal(verifiable, frozen=[])
+        self.assertEqual(s0["parts"]["evidence"], 0.0)
+        self.assertGreater(s1["parts"]["evidence"], 0.0)
+
+    def test_pareto_front_keeps_cheap_safe(self):
+        pend = [
+            {"id": "big", "score": 2.0, "eligible": True,
+             "risk_grade": "guarded"},
+            {"id": "cheap", "score": 1.5, "eligible": True,
+             "risk_grade": "auto"},
+            {"id": "dominated", "score": 1.0, "eligible": True,
+             "risk_grade": "guarded"},
+        ]
+        rows = [{"id": "big", "cost": "large"},
+                {"id": "cheap", "cost": "small"},
+                {"id": "dominated", "cost": "large"}]
+        front = EV.pareto_front(pend, rows)
+        self.assertIn("big", front)
+        self.assertIn("cheap", front)
+        self.assertNotIn("dominated", front)
+
+
 class SchedulingTest(unittest.TestCase):
     """默认节律下 discover 不得饿死：backlog 感知调度。"""
 

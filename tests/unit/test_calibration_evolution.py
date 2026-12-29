@@ -104,5 +104,19 @@ class CalibrationEvolutionTests(unittest.TestCase):
             CAL.DEFAULTS["delegation_net_threshold"])
 
 
+    def test_pending_evaluation_freezes_new_tuning(self):
+        base = rows("solo", 40, 36, ts=100) + rows("fanout", 40, 16, ts=100)
+        out = CAL.tune(base, path=self.path, now=1000)
+        self.assertTrue(out["changed"])
+        # 评估未结案（新样本不足）时再 tune：冻结，不覆盖基线
+        more = base + rows("solo", 40, 36, ts=500, topic="b") \
+            + rows("fanout", 40, 16, ts=500, topic="b")
+        out2 = CAL.tune(more, path=self.path, now=2000)
+        self.assertFalse(out2["changed"])
+        self.assertIn("冻结", out2["reason"])
+        self.assertIsNotNone(
+            CAL.status(self.path)["pending_evaluation"])
+
+
 if __name__ == "__main__":
     unittest.main()

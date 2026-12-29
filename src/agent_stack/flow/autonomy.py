@@ -982,6 +982,15 @@ def _discover_personal(store: TopicStore, DISC,
     # needs-human 请示。账读 autonomy.jsonl，不新增 state 键。
     if not _personal_due():
         return None
+    # 个人探索不限频是用户口径，但不能饿死提案队列：有合格
+    # 待选提案时本轮先消费队列，personal 下轮再跑。
+    try:
+        backlog = int((_evolution().summary().get("diagnostics")
+                       or {}).get("eligible_pending") or 0)
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到不挡 personal）
+        backlog = 0
+    if backlog:
+        return None
     pseed = DISC.personal_seed(log=log)
     if not pseed:
         return None
@@ -1104,8 +1113,17 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
         # 立项时把"这条 topic 来自哪个种子来源"记进 state：
         # 交付时 note_integrated 靠它做来源归因（哪条线真的在产出）。
         st = _remember_topic_source(topic, source)
-    _mark_proposal_used(st, pid, topic, ok)
-    _record_proposal_outcome(r, pid, ok, topic, store=store)
+    # INFRA/STOPPED 不是提案被否：上游 429/重启把好提案写成
+    # evaluation_failed + 30 天冷却，等于一次故障钉死一个月
+    # 还污染战绩。提案保持 proposed，下轮重试；只记流水。
+    outcome = str(getattr(getattr(r, "loop", None), "outcome", "") or "")
+    if pid and not ok and outcome in ("infra", "stopped"):
+        log(f"  · 探索未判（{outcome}）：提案 {pid} 保持待选，下轮重试")
+        _log_row({"kind": "discover_infra", "source": source,
+                  "proposal": pid, "outcome": outcome})
+    else:
+        _mark_proposal_used(st, pid, topic, ok)
+        _record_proposal_outcome(r, pid, ok, topic, store=store)
     if pid and ok and topic:
         _mark_lineage_selected(pid, topic, source, log)
     if tried_topic:

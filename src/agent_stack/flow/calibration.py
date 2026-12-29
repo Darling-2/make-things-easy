@@ -455,6 +455,14 @@ def tune(rows: list[dict], *, path: Path | None = None,
                     "reason": "同一账本指纹已调过，不重复调整",
                     "stats": stats, "version": state["version"],
                     "state_note": note}
+        if state.get("pending_evaluation"):
+            # 实验注册纪律：上次调参的评估未结案（新样本不足）
+            # 时冻结新调。否则 pending 单槽被新基线覆盖、回滚
+            # 目标不断前移，持续调参时评估永远攒不满样本。
+            return {"changed": False, "values": values, "changes": {},
+                    "reason": "调后评估未结案，冻结新调参直至样本达标",
+                    "stats": stats, "version": state["version"],
+                    "state_note": note}
         changes: dict[str, dict] = {}
         reasons: list[str] = []
         solo, split = stats["solo"], stats["split"]

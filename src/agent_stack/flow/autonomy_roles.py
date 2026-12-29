@@ -617,9 +617,12 @@ def _analyzer_prompt(task: dict, docs: list[dict], max_chars: int) -> str:
         "# 外部文档（只能引用这些）",
     ]
     for i, d in enumerate(docs, 1):
+        # 深挖摘录拼在 summary 400 字之后：固定截 400 等于
+        # 深挖预算白花、模型只看到一句话摘要。deep 文档放宽。
+        cap = 2400 if d.get("deep") else 400
         lines.append(f"[{i}] ({d.get('kind')}) {d.get('title') or ''}\n"
                      f"    {d.get('url')}\n"
-                     f"    {str(d.get('summary') or '')[:400]}")
+                     f"    {str(d.get('summary') or '')[:cap]}")
     lines.append(f"# 输出\n{_ANALYZER_SCHEMA}")
     return "\n\n".join(lines)[:max_chars]
 

@@ -1,6 +1,8 @@
 name: debug-win
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/cross-platform]
 jobs:
   debug-sandbox-windows:
     runs-on: windows-latest

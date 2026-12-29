@@ -9,9 +9,18 @@ argv, note = SANDBOX.wrap(cmd, wd)
 print("CMD=", cmd)
 print("ARGV=", argv)
 print("NOTE=", note)
-for c2, wd2 in (("echo hi", wd), (cmd, wd)):
+pyq = f'"{sys.executable}"'
+cases = [
+    ("echo hi", wd),
+    (f"{pyq} -c \"print(1)\"", wd),
+    (cmd, wd),
+]
+for c2, wd2 in cases:
     argv, note = SANDBOX.wrap(c2, wd2)
     r = subprocess.run(argv, capture_output=True, text=True, cwd=str(wd2), timeout=120)
     print("RUN", c2[:60], "RC", r.returncode)
     print("STDOUT<<", r.stdout, ">>")
     print("STDERR<<", r.stderr[-3000:], ">>")
+argv2, _ = SANDBOX.wrap_argv([sys.executable, "-c", "print('direct ok')"], wd)
+r2 = subprocess.run(argv2, capture_output=True, text=True, cwd=str(wd), timeout=120)
+print("DIRECT RC", r2.returncode, r2.stdout, r2.stderr[-1000:])

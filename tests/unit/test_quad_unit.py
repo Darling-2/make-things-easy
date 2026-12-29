@@ -1697,6 +1697,89 @@ class QuadStepTests(unittest.TestCase):
             t.join(timeout=5)
         self.assertEqual(sorted(entered), ["a", "b"], entered)
 
+    def test_lock_file_replace_does_not_fence(self):
+        """P2-2 边界：锁文件被外部删除/替换（新 inode）后，旧 holder 仍锁
+        旧 inode，新进程能在新 inode 上同时拿到锁。
+
+        这不是缺陷修复，而是把"单机可信进程 + 稳定锁目录、不删不换"的
+        现有边界钉成回归：本仓 flock 没有 fencing token，跨机/网络 FS、
+        锁文件替换、第三方直写都不在互斥保证内（见 workspace 三个锁的
+        docstring）。正常同 inode 互斥由 test_same_path_writes_serialize
+        等覆盖。
+        """
+        import hashlib
+        from agent_stack.flow.workspace import ensure_project_workspace
+
+        holder_script = (
+            "import sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from agent_stack.flow import workspace as W\n"
+            "kind, ws, rel = sys.argv[2], sys.argv[3], sys.argv[4]\n"
+            "if kind == 'write':\n"
+            "    cm = W.project_write_lock(ws, [rel])\n"
+            "elif kind == 'commit':\n"
+            "    cm = W.commit_lock(ws)\n"
+            "else:\n"
+            "    cm = W.repo_lock(ws)\n"
+            "with cm:\n"
+            "    print('READY', flush=True)\n"
+            "    if '--acquire' in sys.argv:\n"
+            "        print('ACQUIRED', flush=True)\n"
+            "    else:\n"
+            "        time.sleep(20)\n"
+        )
+        rel = "same.txt"
+        for kind in ("write", "commit", "repo"):
+            with self.subTest(kind=kind):
+                ws = ensure_project_workspace(f"lock-replace-{kind}")
+                if kind == "write":
+                    lock_path = (
+                        ws.parent / ".quad-locks"
+                        / (hashlib.sha256(rel.encode()).hexdigest() + ".lock"))
+                elif kind == "commit":
+                    lock_path = ws.parent / ".quad-commit.lock"
+                else:
+                    lock_path = ws / ".git" / "pipeline.lock"
+                holder = subprocess.Popen(
+                    [sys.executable, "-c", holder_script,
+                     str(ROOT / "src"), kind, str(ws), rel],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True)
+                try:
+                    ready = holder.stdout.readline()
+                    self.assertEqual(
+                        ready.strip(), "READY",
+                        holder.stderr.read() if holder.stderr else "")
+                    self.assertTrue(lock_path.exists())
+                    old_ino = lock_path.stat().st_ino
+                    # 外部删除后立刻重建：路径相同、inode 不同。
+                    lock_path.unlink()
+                    lock_path.write_text("", encoding="utf-8")
+                    self.assertNotEqual(
+                        lock_path.stat().st_ino, old_ino)
+                    # 旧 holder 仍活着且锁旧 inode；新进程在新 inode 上
+                    # 不应被阻塞（timeout 兜底，避免真的挂死测试）。
+                    acq = subprocess.run(
+                        [sys.executable, "-c", holder_script,
+                         str(ROOT / "src"), kind, str(ws), rel,
+                         "--acquire"],
+                        capture_output=True, text=True, timeout=20)
+                    self.assertEqual(
+                        acq.returncode, 0,
+                        f"{kind} 新 inode 加锁失败：{acq.stderr}")
+                    self.assertIn("ACQUIRED", acq.stdout)
+                finally:
+                    holder.terminate()
+                    try:
+                        holder.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        holder.kill()
+                        holder.wait(timeout=5)
+                    if holder.stdout is not None:
+                        holder.stdout.close()
+                    if holder.stderr is not None:
+                        holder.stderr.close()
+
     def test_staged_aggregation_defers_c3_until_all_tasks_ran(self):
         from agent_stack.flow.quad_runner import run_once
         name = self.topic()
@@ -1901,6 +1984,79 @@ class QuadStepTests(unittest.TestCase):
             runner.run_once(store=store)
             self.assertEqual(len(O.list(topic=name, limit=10)), 1)
 
+    def test_startup_reconcile_backfills_closed_topic_missing_manifest(self):
+        """P0-2 启动对账：closed 且缺 manifest 的 Topic 补跑收集；
+        已有清单幂等跳过，不重写。"""
+        from agent_stack.flow import deliverables as DLV
+        from agent_stack.flow import runner as R
+        from agent_stack.store.topic import TopicStore
+        self.store = TopicStore(
+            root=self.home / ("recon-backfill-" + self._testMethodName))
+        name = self.topic()
+        self.store.set_phase(name, "closed", terminal_outcome="succeeded",
+                             closed_reason="done")
+        manifest = DLV.delivery_dir(name) / DLV.MANIFEST
+        self.assertFalse(manifest.exists())
+        n = R.reconcile_missing_delivery_manifests(self.store)
+        self.assertEqual(n, 1)
+        self.assertTrue(manifest.is_file())
+        mtime_ns = manifest.stat().st_mtime_ns
+        # 第二次：清单已存在，扫描即跳过，不重复收集/改写。
+        self.assertEqual(R.reconcile_missing_delivery_manifests(self.store), 0)
+        self.assertEqual(manifest.stat().st_mtime_ns, mtime_ns)
+
+    def test_startup_reconcile_skips_open_and_workspaceless_topics(self):
+        """不误伤：进行中 Topic 不碰；无 workspace 的 closed 历史 Topic
+        无产物可收，跳过且不报错、不造空清单。"""
+        import shutil
+        from agent_stack.flow import deliverables as DLV
+        from agent_stack.flow import runner as R
+        from agent_stack.store.topic import TopicStore
+        self.store = TopicStore(
+            root=self.home / ("recon-skip-" + self._testMethodName))
+        open_name = self.topic()  # received，有 workspace
+        raw_name = "closed-no-workspace"
+        self.store.create(raw_name, "目标：无工作区", self.tag_for("human"))
+        self.store.set_phase(raw_name, "closed", terminal_outcome="failed")
+        shutil.rmtree(self.store.dir(raw_name) / "workspace",
+                      ignore_errors=True)
+        n = R.reconcile_missing_delivery_manifests(self.store)
+        self.assertEqual(n, 0)
+        self.assertFalse(
+            (DLV.delivery_dir(open_name) / DLV.MANIFEST).exists())
+        self.assertFalse(
+            (DLV.delivery_dir(raw_name) / DLV.MANIFEST).exists())
+
+    def test_startup_reconcile_swallows_collection_errors(self):
+        """对账是旁路：backfill 抛错时不向上传播，返回 0，不阻主循环。"""
+        from agent_stack.flow import deliverables as DLV
+        from agent_stack.flow import runner as R
+        from agent_stack.store.topic import TopicStore
+        self.store = TopicStore(
+            root=self.home / ("recon-error-" + self._testMethodName))
+        name = self.topic()
+        self.store.set_phase(name, "closed", terminal_outcome="succeeded")
+        with patch.object(DLV, "backfill",
+                          side_effect=OSError("disk full (simulated)")):
+            self.assertEqual(
+                R.reconcile_missing_delivery_manifests(self.store), 0)
+
+    def test_run_once_runs_startup_reconcile_at_most_once_per_process(self):
+        """首个 tick 触发一次启动对账，后续 tick 不重复（进程内开关）。"""
+        from agent_stack.flow import runner as R
+        from agent_stack.store.topic import TopicStore
+        old_flag = R._DELIVERY_STARTUP_RECONCILED
+        R._DELIVERY_STARTUP_RECONCILED = False
+        self.addCleanup(
+            setattr, R, "_DELIVERY_STARTUP_RECONCILED", old_flag)
+        empty = TopicStore(root=self.home / "recon-empty")
+        with patch.object(
+                R, "reconcile_missing_delivery_manifests",
+                return_value=2) as recon:
+            R.run_once(store=empty)
+            R.run_once(store=empty)
+        self.assertEqual(recon.call_count, 1)
+
     def test_console_and_cli_expose_quad_tree(self):
         from agent_stack.apps import console
         import flow
@@ -2024,6 +2180,68 @@ class QuadStepTests(unittest.TestCase):
             live, 1000.0 + QC.RESERVATION_TTL_S + 1))
         dead = {"created_at": 1000.0, "owner_pid": 99999999}
         self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
+
+    def test_reservation_expiry_pid_reuse_start_token(self):
+        """P1-2：pid 存活但启动令牌不一致（PID 被复用）可立即回收；
+        取不到当前令牌时 fail-open（不据此判死）；无令牌旧记录保持原行为。"""
+        import os as _os
+        from unittest.mock import patch as _patch
+        from agent_stack.store import quad_common as QC
+        pid = _os.getpid()
+        fresh = {"created_at": 1000.0, "owner_pid": pid}
+        with _patch.object(QC, "_pid_start_token", return_value="boot-new"):
+            # 令牌一致：存活且未过 TTL，不回收。
+            same = dict(fresh, owner_start="boot-new")
+            self.assertFalse(QC._reservation_expired(same, 1000.0 + 10))
+            # 令牌不一致：旧 owner 的 pid 已被新进程复用，即使 pid 存活也回收。
+            reused = dict(fresh, owner_start="boot-old")
+            self.assertTrue(QC._reservation_expired(reused, 1000.0 + 10))
+            # 令牌不一致但已过 TTL：TTL 先判定，结论同样是过期。
+            self.assertTrue(QC._reservation_expired(
+                reused, 1000.0 + QC.RESERVATION_TTL_S + 1))
+        with _patch.object(QC, "_pid_start_token", return_value=None):
+            # 取不到令牌（权限/ps 不可用）：fail-open，TTL 内不误杀在飞预留。
+            unknown = dict(fresh, owner_start="boot-old")
+            self.assertFalse(QC._reservation_expired(unknown, 1000.0 + 10))
+            # 但 TTL 仍兜底。
+            self.assertTrue(QC._reservation_expired(
+                unknown, 1000.0 + QC.RESERVATION_TTL_S + 1))
+        # 旧版本记录无 owner_start：不做令牌比对，pid 存活即保留。
+        legacy = dict(fresh)
+        with _patch.object(QC, "_pid_start_token", return_value="different"):
+            self.assertFalse(QC._reservation_expired(legacy, 1000.0 + 10))
+        # 死 pid 即便带令牌也立即回收（_pid_alive 先判）。
+        dead = {"created_at": 1000.0, "owner_pid": 99999999,
+                "owner_start": "boot-x"}
+        self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
+
+    def test_reservation_start_token_recorded_on_write(self):
+        """预留写入时自动补 owner_start；显式传入的令牌保留；
+        取不到时落空串（等价于无令牌旧记录，不阻断记账）。"""
+        from unittest.mock import patch as _patch
+        from agent_stack.store import quad_budget as QB
+        reservations: dict = {}
+        with _patch.object(QB, "_pid_start_token", return_value="tick-42"):
+            QB._add_reservation(
+                reservations, {},
+                {"id": "r1", "owner_pid": 1234}, 10, 1.0)
+        self.assertEqual(reservations["r1"]["owner_start"], "tick-42")
+        self.assertEqual(reservations["r1"]["owner_pid"], 1234)
+        # 显式令牌（跨进程创建）不被覆盖。
+        QB._add_reservation(
+            reservations, {},
+            {"id": "r2", "owner_pid": 1234, "owner_start": "explicit"},
+            10, 1.0)
+        self.assertEqual(reservations["r2"]["owner_start"], "explicit")
+        # 取不到令牌：空串且不抛。
+        with _patch.object(QB, "_pid_start_token", return_value=None):
+            QB._add_reservation(
+                reservations, {}, {"id": "r3"}, 10, 1.0)
+        self.assertEqual(reservations["r3"]["owner_start"], "")
+        # 本机真实令牌：POSIX 上应为字符串；受限环境取不到时允许 None。
+        from agent_stack.store import quad_common as QC
+        real = QC._pid_start_token(os.getpid())
+        self.assertTrue(real is None or isinstance(real, str))
 
     def test_settle_over_estimate_records_actual_and_pauses(self):
         """实际超过估算并越过硬上限：实际如实入账 + QuadBudgetExceeded，
@@ -2531,6 +2749,92 @@ class QuadStepTests(unittest.TestCase):
         after = {u.unit_id: u.to_dict() for u in qs.list() if u.unit_id in revs}
         self.assertEqual(after, before)
         self.assertFalse((qs.root / ".batch-transaction.json").exists())
+
+    def _kill9_batch_half_commit(self, name, qs, before, revs, epochs,
+                                 method, resume_phases):
+        """子进程在批量提交写第 2 个 Unit 时 os._exit(9)（不进 except）；
+        父进程随后 load/list 必须按 marker 幂等回滚到全旧状态。"""
+        params = json.dumps({
+            "method": method, "revs": revs, "epochs": epochs,
+            "phases": resume_phases})
+        script = (
+            "import json, os, sys\n"
+            "sys.path.insert(0, sys.argv[3])\n"
+            "from agent_stack.store.topic import TopicStore\n"
+            "from agent_stack.store.quad import QuadStore\n"
+            "qs = QuadStore(TopicStore(sys.argv[1]), sys.argv[2])\n"
+            "p = json.loads(sys.argv[4])\n"
+            "orig = qs._atomic_raw\n"
+            "calls = [0]\n"
+            "def flaky(path, raw):\n"
+            "    calls[0] += 1\n"
+            "    if calls[0] == 2:\n"
+            "        os._exit(9)\n"
+            "    return orig(path, raw)\n"
+            "qs._atomic_raw = flaky\n"
+            "getattr(qs, p['method'])(\n"
+            "    p['revs'], {u: {} for u in p['revs']},\n"
+            "    expected_epochs=p['epochs'], resume_phases=p['phases'])\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(self.store.root), name,
+             str(ROOT / "src"), params],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 9, proc.stderr)
+        marker = qs.root / ".batch-transaction.json"
+        self.assertTrue(marker.exists())
+        # 直接 load() 也必须先触发恢复并看到全旧状态。
+        for uid in ("a", "b"):
+            self.assertEqual(qs.load(uid).to_dict(), before[uid])
+        self.assertFalse(marker.exists())
+        after = {u.unit_id: u.to_dict() for u in qs.list()
+                 if u.unit_id in {"a", "b"}}
+        self.assertEqual(after, before)
+
+    def test_reopen_many_recovers_after_process_kill_mid_batch(self):
+        """kill -9 打在 reopen_many 逐文件写中途：marker 幂等回滚。"""
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.create_children("root", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "root"},
+            {"unit_id": "b", "goal": "gb", "parent_id": "root"},
+        ])
+        failed = {}
+        for u in qs.list():
+            if u.unit_id not in {"a", "b"}:
+                continue
+            failed[u.unit_id] = qs.transition(
+                u.unit_id, QuadPhase.FAILED.value, expected_rev=u.rev)
+        revs = {uid: rec.rev for uid, rec in failed.items()}
+        epochs = {uid: rec.epoch for uid, rec in failed.items()}
+        before = {u.unit_id: u.to_dict() for u in qs.list()
+                  if u.unit_id in {"a", "b"}}
+        phases = {uid: QuadPhase.MICRO_PLANNING.value for uid in revs}
+        self._kill9_batch_half_commit(
+            name, qs, before, revs, epochs, "reopen_many", phases)
+
+    def test_resume_many_recovers_after_process_kill_mid_batch(self):
+        """kill -9 打在 resume_many 逐文件写中途：marker 幂等回滚。"""
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.create_children("root", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "root"},
+            {"unit_id": "b", "goal": "gb", "parent_id": "root"},
+        ])
+        paused = {}
+        for u in qs.list():
+            if u.unit_id not in {"a", "b"}:
+                continue
+            paused[u.unit_id] = qs.update(
+                u.unit_id, control_state="paused",
+                schedule_state="blocked", pause_id="kill-resume")
+        revs = {uid: rec.rev for uid, rec in paused.items()}
+        epochs = {uid: rec.epoch for uid, rec in paused.items()}
+        before = {u.unit_id: u.to_dict() for u in qs.list()
+                  if u.unit_id in {"a", "b"}}
+        phases = {uid: QuadPhase.MICRO_PLANNING.value for uid in revs}
+        self._kill9_batch_half_commit(
+            name, qs, before, revs, epochs, "resume_many", phases)
 
     def test_corrupt_batch_transaction_marker_is_quarantined_not_fatal(self):
         name = self.topic()

@@ -216,6 +216,17 @@ def project_write_lock(ws: Path, paths: list[str] | None = None):
 
     锁文件放在 workspace 的父目录（topic 目录），不放进 git 仓库。不同
     Topic 有各自的工作区和锁目录，互不影响。
+
+    边界（P2-2）：本锁是**单机、可信协作进程**之间的内核 flock（叠加
+    进程内读写锁/路径锁），不是带 fencing token 或租约到期接管的分布式
+    锁。锁文件约定放在稳定目录（gate 为 ``<topic>/.quad-gate.lock``，
+    路径锁为 ``<topic>/.quad-locks/<sha256(rel)>.lock``），正常流程只以
+    ``"a+"`` 打开复用，**不删除、不替换、不重命名**；若锁文件被外部删除
+    或替换（inode 变化），旧持有者仍锁旧 inode，新进程可能在新 inode 上
+    同时拿到锁（见 ``test_lock_file_replace_does_not_fence``）。跨机或
+    网络文件系统（NFS/SMB 等）上 flock 语义不保证一致，不支持多机互斥；
+    第三方进程直接改写工作区文件也不受本锁约束。需要这些保证时必须另
+    引入带单调 fencing token 的租约/共识锁，不能依赖删除重建锁文件。
     """
     ws = Path(ws)
     ws.mkdir(parents=True, exist_ok=True)
@@ -270,7 +281,12 @@ def project_snapshot_lock(ws: Path):
 
 @contextmanager
 def commit_lock(ws: Path):
-    """git index/commit 串行锁；只包住提交本身，不包模型会话。"""
+    """git index/commit 串行锁；只包住提交本身，不包模型会话。
+
+    边界同 :func:`project_write_lock`：单机可信进程的 flock，锁文件
+    ``<topic>/.quad-commit.lock`` 保持稳定、不删不换；删除/替换导致
+    inode 变化时互斥可能失效，跨机/网络 FS 与第三方直写不支持。
+    """
     ws = Path(ws)
     lock_path = ws.parent / ".quad-commit.lock"
     tlock = _path_lock(ws, "__commit__")
@@ -306,6 +322,10 @@ def repo_lock(ws: Path):
 
     **`.git` 不存在时直接报错，绝不 mkdir 它**：造一个空的 `.git` 目录会让
     `ensure_git()` 以为仓库已存在而跳过 `git init`，之后所有 git 命令都失败。
+
+    边界同 :func:`project_write_lock`：锁文件为 ``<ws>/.git/pipeline.lock``，
+    单机可信进程的 flock，保持稳定、不删不换；外部删除/替换（新 inode）
+    后旧持有者与新持有者可能并行进入临界区，跨机/网络 FS 不保证互斥。
     """
     d = Path(ws) / ".git"
     if not d.is_dir():

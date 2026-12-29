@@ -8,4 +8,6 @@ try:
     r = subprocess.run(argv, capture_output=True, text=True, timeout=20, cwd=str(wd))
     print("RC", r.returncode, repr(r.stdout), repr(r.stderr), flush=True)
 except Exception as exc:
-    print("EXC", type(exc).__name__, exc, flush=True)
+    print("EXC", type(exc).__name__, flush=True)
+    print("OUT", repr(getattr(exc, "stdout", "")), flush=True)
+    print("ERR", getattr(exc, "stderr", ""), flush=True)

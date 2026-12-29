@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import base64
+import zlib
 import json
 import ntpath
 import os
@@ -598,18 +599,28 @@ def map_cwd(cwd: str, mappings: dict[str, str]) -> str:
 
 
 def encode_spec(spec: dict[str, Any]) -> str:
+    """压缩 + base64 编码 spec。
+
+    spec 里的 PATH/grant 列表很长，Windows CreateProcess 命令行上限约
+    32767 字符；明文 base64 在 CI 机器 PATH 很多时会超限（WinError 206）。
+    zlib 压缩后同内容通常小 4-6 倍。
+    """
     raw = json.dumps(spec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    packed = zlib.compress(raw, 9)
+    return "z1_" + base64.urlsafe_b64encode(packed).decode("ascii").rstrip("=")
 
 
 def decode_spec(encoded: str) -> dict[str, Any]:
     if not encoded or not isinstance(encoded, str):
         raise WindowsSandboxError("缺少 Windows 沙箱 spec")
-    padding = "=" * (-len(encoded) % 4)
+    payload = encoded[3:] if encoded.startswith("z1_") else encoded
+    padding = "=" * (-len(payload) % 4)
     try:
-        raw = base64.urlsafe_b64decode(encoded + padding)
+        raw = base64.urlsafe_b64decode(payload + padding)
+        if encoded.startswith("z1_"):
+            raw = zlib.decompress(raw)
         spec = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, zlib.error) as exc:
         raise WindowsSandboxError(f"Windows 沙箱 spec 解码失败：{exc}") from exc
     if not isinstance(spec, dict) or "session_id" not in spec:
         raise WindowsSandboxError("Windows 沙箱 spec 缺少 session_id")

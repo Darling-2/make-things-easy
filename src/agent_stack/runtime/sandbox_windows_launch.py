@@ -2,7 +2,7 @@
 
 由父进程以普通 Python 进程启动：
 
-    python <repo>/src/agent_stack/runtime/sandbox_windows_launch.py <base64-spec> -- <argv>
+    python <repo>/src/agent_stack/runtime/sandbox_windows_launch.py <encoded-spec> -- <argv>
 
 也支持 ``python -m agent_stack.runtime.sandbox_windows_launch``（模块模式）。
 
@@ -1381,7 +1381,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--" not in args:
         print(
-            "usage: sandbox_windows_launch <base64-json-spec> -- <argv...>",
+            "usage: sandbox_windows_launch <encoded-json-spec> -- <argv...>",
             file=sys.stderr,
         )
         return 2

@@ -536,7 +536,9 @@ except OSError as exc:
         self.assertNotIn("10013", proc.stdout)
 
     def test_job_kills_spawned_child_tree_when_launcher_is_killed(self):
-        marker = self.temp_root / "grandchild.pid"
+        # 标记文件必须落在沙箱可写 wd 内；沙箱的父进程退出检测仍由宿主
+        # 测试通过进程句柄完成，不依赖子进程越界写。
+        marker = self.wd / "grandchild.pid"
         code = f'''
 import os, subprocess, sys, time
 marker = r"{marker}"

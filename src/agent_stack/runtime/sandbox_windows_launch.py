@@ -791,6 +791,7 @@ def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
                 "mask": WRITE_DENY_MASK,
                 "inherit": False,
                 "expected_kind": "file",
+                "deny": True,
             })
             continue
 
@@ -809,6 +810,7 @@ def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
                 "mask": WRITE_DENY_MASK,
                 "inherit": True,
                 "expected_kind": "dir",
+                "deny": True,
             })
 
     # overlay：完整复制源树，写入只落在副本。
@@ -916,7 +918,7 @@ def _capability_sids(allow_network: bool):
     array = (_SID_AND_ATTRIBUTES * len(sids))()
     for index, sid in enumerate(sids):
         array[index].Sid = sid
-        array[index].Attributes = 0
+        array[index].Attributes = 0x00000004  # SE_GROUP_ENABLED
     return array, sids
 
 
@@ -1062,6 +1064,11 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
 
         grants = list(spec.get("grants", ())) + prepared["extra_grants"]
         denies = list(spec.get("denies", ())) + prepared["extra_denies"]
+        deny_keys = {path_key(str(e.get("path", ""))) for e in denies}
+        grants = [
+            g for g in grants
+            if path_key(str(g.get("path", ""))) not in deny_keys
+        ]
         for entry in grants + denies:
             if entry.get("path") not in original_paths:
                 original_paths.append(entry["path"])

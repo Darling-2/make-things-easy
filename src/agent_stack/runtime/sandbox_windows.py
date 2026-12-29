@@ -306,7 +306,7 @@ def _add_parent_traverse(grants: dict[str, dict[str, Any]], path: str) -> None:
 def _protected_system_roots() -> tuple[str, ...]:
     """OS-owned dirs whose default DACL already grants AppContainer read.
 
-    Writing an inheritable ACE on ``C:\Windows`` or ``C:\Program Files``
+    Writing an inheritable ACE on ``C:\\Windows`` or ``C:\\Program Files``
     triggers NTFS auto-inheritance propagation over hundreds of thousands of
     files (minutes of hang) and unnecessarily mutates OS ACLs. Windows ships
     ALL APPLICATION PACKAGES read access on those trees; skip explicit ACL
@@ -448,6 +448,7 @@ def build_path_plan(
             "mask": GENERIC_ALL,
             "inherit": True,
             "expected_kind": "auto",
+            "deny": True,
         }
 
     # 只读路径若位于可写父树内，父目录继承的写 ACE 会覆盖“只读”意图。
@@ -478,10 +479,17 @@ def build_path_plan(
                 "mask": WRITE_DENY_MASK,
                 "inherit": True,
                 "expected_kind": "auto",
+                "deny": True,
             }
 
+    # 同一路径既有 deny 又因 inherit/read 列表生成 grant 时，SetEntriesInAclW
+    # 会把两条同 SID ACE 合并，可能削弱拒绝语义；只保留 deny，读取依赖父树
+    # 继承的 ACE，写/隐藏仍由拒绝 ACE 兜底。
+    kept_grants = [
+        g for key, g in grants.items() if key not in denies
+    ]
     return {
-        "grants": sorted(grants.values(), key=lambda x: x["path"].lower()),
+        "grants": sorted(kept_grants, key=lambda x: x["path"].lower()),
         "denies": sorted(denies.values(), key=lambda x: x["path"].lower()),
     }
 

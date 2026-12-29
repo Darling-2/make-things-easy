@@ -1,6 +1,6 @@
 # 系统现状（STATUS）
 
-> 更新：2026-12-30 · 当前版本 **6.86.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
+> 更新：2026-12-30 · 当前版本 **6.87.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
 > 本文件是**当前口径**；带日期的批次流水已归档到 [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)，不代表当前状态。版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
 > 验收范围：macOS 本机为当前唯一实际运行验收平台；新增/修改功能保持跨平台可移植与测试可跑，其他平台不作为阻塞缺口。
 > 测试阶段路由：`config/agents.json` 当前将各角色统一路由到 `doubao`；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
@@ -13,6 +13,7 @@
 - **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
 - **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
 - **安全与外部接入**：默认拒绝最小可见沙箱（Linux bwrap；verify 默认无网络）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
+- **交互协议（6.87.0）**：QUESTION 提问建 decision gate 且推进默认咨询、裁决答案回注 prompt；route_to 先遣侦察真消费；返工指纹内容键跨轮收敛、objective 反馈合并、checker 跨轮缺陷记忆与 convergence 指标、申辩内容键摘除；子 Unit 层级状态不下沉、动态委派契约 finalize 合并、READY 载荷注入；compact_context 字段级装配。
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console` 与只读驾驶舱（含 delivery-outbox 回执页）。
 
 **验证口径**：

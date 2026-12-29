@@ -154,9 +154,22 @@ def _record_rebuttals(ctx: QuadContext, u: QuadUnit, task: dict,
     records = FR.validate_rebuttals(entries, known, errors)
     # 待复核申辩持久化到 node/rebuttals.json：下一轮 checker 材料
     # 结构化注入并逐条裁决（以前只落事件，checker 无从消费）。
-    _new_pending = [{**r, "task_id": task.get("id")}
-                    for r in records
-                    if r["status"] == "pending_checker_review"]
+    _feedback_defects = {}
+    if isinstance(feedback_obj, dict):
+        for d in feedback_obj.get("defects") or []:
+            if isinstance(d, dict) and d.get("defect_id"):
+                _feedback_defects[str(d["defect_id"])] = d
+    _new_pending = []
+    for r in records:
+        if r["status"] != "pending_checker_review":
+            continue
+        src = _feedback_defects.get(str(r.get("defect_id") or "")) or {}
+        _new_pending.append({
+            **r, "task_id": task.get("id"),
+            "where": str(src.get("where") or ""),
+            "what": str(src.get("what") or ""),
+            "fix": str(src.get("fix") or ""),
+            "category": str(src.get("category") or "")})
     if _new_pending:
         _existing = _pending_rebuttals(ctx, u.unit_id)
         _seen = {(str(r.get("defect_id")), str(r.get("claim") or ""))

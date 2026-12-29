@@ -48,6 +48,20 @@ def _validate_wait_graph(graph: dict[str, list[str]]) -> None:
         visit(uid)
 
 
+#: 只属于本层 Unit 的 inherit_context 键：创建子 Unit 时不继承，
+#: 本层值由 finalize_contracts / constraints 显式注入。
+_LAYER_LOCAL_CONTEXT_KEYS = frozenset({
+    "sibling_contracts", "contracts_ref", "contract_version",
+    "export_promises", "export_deps", "ready_exports",
+    "child_deliverables", "child_deliverables_ref",
+    "child_deliverables_count", "partial_delivery",
+    "partial_delivery_resolved", "delegation", "last_delegation",
+    "delegation_waves", "lca_contracts", "lca_contracts_ref",
+    "parent_brief", "child_contract", "decision_answers",
+    "vague_refunds",
+})
+
+
 class QuadChildrenMixin:
     def _prepare_child_specs(self, specs: list):
         prepared = []
@@ -128,8 +142,16 @@ class QuadChildrenMixin:
                        lca_contracts: dict[str, list[dict]]) -> dict:
         # LCA 依赖上浮：跨分支 depends_on 统一在最近公共祖先 contracts/ 注册契约。
         from agent_stack.contracts import ag_contract as AGC
+        # 层级状态不下沉：父级自己的 sibling/export/child_deliverables/
+        # partial/delegation 等是上一层的状态，整包复制会让子 Unit
+        # 带着父与叔辈的契约、甚至把父级 export_promises 当成自己的
+        # 承诺误发布。本层字段由 finalize_contracts / constraints
+        # 显式注入；parent_brief/child_contract 同理只认本子声明。
+        inherited = {k: v for k, v in dict(
+            parent.inherit_context or {}).items()
+            if k not in _LAYER_LOCAL_CONTEXT_KEYS}
         context = {
-            **dict(parent.inherit_context or {}),
+            **inherited,
             **dict(raw.get("constraints") or {}),
             "root_goal": str((parent.inherit_context or {}).get("root_goal")
                              or parent.goal),

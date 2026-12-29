@@ -349,9 +349,15 @@ def _panel_output(v, producer_model: str, effort: dict) -> dict:
         "verdict": v.verdict, "infra": bool(v.infra),
         "reasons": list(v.reasons or []),
         "issues": [{"where": d.where, "what": d.what, "fix": d.fix,
-                    "severity": d.severity, "category": d.category}
+                    "severity": d.severity, "category": d.category,
+                    "repro": dict(getattr(d, "repro", None) or {}),
+                    "target_task": str(
+                        getattr(d, "target_task", "") or "")}
                    for d in (v.issues or [])],
         "defects": list(v.defects or []),
+        "suggestions": list(getattr(v, "suggestions", None) or []),
+        "uncertainties": list(getattr(v, "uncertainties", None) or []),
+        "route_to": str(getattr(v, "route_to", "") or ""),
         "confidence": v.confidence,
         "auditor_model": v.auditor_model,
         "cross_family": bool(v.cross_family),

@@ -116,8 +116,9 @@ with tempfile.TemporaryDirectory() as td:
                               topic="dg", unit_id="root",
                               asked_by="test")["gate"]
 
-        print("[A] 开关关：pending gate 不挡（旧行为）")
-        action, why = QR.step("dg", topics=store)
+        print("[A] 显式开关关：pending gate 不挡（opt-out 行为）")
+        with patch.dict(os.environ, {"AGENT_STACK_DECISION_GATE": "off"}):
+            action, why = QR.step("dg", topics=store)
         check("关时照常推进", action == "advance", f"{action} {why}")
         check("root 已进微观规划",
               qs.load("root").phase == "MICRO_PLANNING")

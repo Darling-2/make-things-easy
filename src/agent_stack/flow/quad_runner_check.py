@@ -473,18 +473,66 @@ def _check_apply_rebuttals(ctx: QuadContext, u: QuadUnit,
     verdict = verdict if isinstance(verdict, dict) else {}
     # 申辩裁决消费：withdrawn 的缺陷从 issues 摘除（checker 已判
     # 不成立），upheld 保留；裁决本身不改 verdict、不放行。
+    # pending 必须在 consume 清理前快照，内容键摘除靠它。
+    pending_before = _pending_rebuttals(ctx, u.unit_id)
     verdict = _consume_rebuttal_rulings(ctx, u, verdict)
     withdrawn = {r["defect_id"] for r in
                  (verdict.get("rebuttal_rulings") or [])
                  if isinstance(r, dict) and r.get("ruling") == "withdrawn"}
     if withdrawn and isinstance(verdict.get("issues"), list):
+        # 按 defect_id 或内容键摘除：checker 本轮产出的 issues 通常
+        # 不带 defect_id（控制面事后分配），只靠 id 摘除等于靠模型
+        # 自觉不重列；pending 记录带 where/what/fix 内容键兜底。
+        withdrawn_keys = {
+            FR.defect_content_key(r) for r in
+            pending_before
+            if str(r.get("defect_id") or "") in withdrawn
+            and (r.get("where") or r.get("what"))}
         verdict = {**verdict, "issues": [
             d for d in verdict["issues"]
-            if not (isinstance(d, dict)
-                    and str(d.get("defect_id") or "") in withdrawn)]}
+            if not (isinstance(d, dict) and (
+                str(d.get("defect_id") or "") in withdrawn
+                or FR.defect_content_key(d) in withdrawn_keys))]}
     return verdict
 
 
+
+
+def _anchor_check_defects(ctx: QuadContext, u: QuadUnit, label: str,
+                          material: str, evidence: str,
+                          verdict: dict) -> dict:
+    """缺陷 where 可定位性接线：路径不在材料+证据中的缺陷标 anchor_unverified。
+
+    此前 ops.checker.defect_anchors 无生产调用方，编造的 file:line 只要
+    where/fix 非空就是 actionable 必修，生产者去改不存在的地方白烧一轮。
+    现在标记者在 feedback_render 降为待补证（vague），不进必修、不烧
+    返工轮次（vague 退款有界）；判定本身不改 verdict、不放行。
+    """
+    if not isinstance(verdict, dict):
+        return verdict
+    try:
+        from agent_stack.ops import checker as _CHK
+        unanchored = _CHK.defect_anchors(
+            str(material or "") + "\n" + str(evidence or ""), verdict)
+    except Exception:  # noqa: swallow（锚点核验失败不阻断判定，按原缺陷走）
+        return verdict
+    if not unanchored:
+        return verdict
+    bad = {str(x.get("where") or "") for x in unanchored}
+    out = dict(verdict)
+    for key in ("issues", "defects"):
+        rows = out.get(key)
+        if isinstance(rows, list):
+            out[key] = [
+                ({**d, "anchor_unverified": True}
+                 if isinstance(d, dict)
+                 and str(d.get("where") or "").strip() in bad else d)
+                for d in rows]
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.rework.defect_anchor_unverified", "gate": label,
+        "wheres": sorted(bad)[:12],
+        "note": "where 路径未出现在检查材料/证据中，降为待补证不进必修"})
+    return out
 
 
 def _check_normalize(verdict: dict, *, family_degraded: bool,
@@ -548,6 +596,47 @@ def _check_report(ctx: QuadContext, uid: str, u: QuadUnit, label: str,
 
 
 
+def _prior_defects_section(u: QuadUnit, label: str) -> tuple[str, list[dict]]:
+    """上一轮缺陷清单（checker 跨轮记忆）：防 target drift。
+
+    此前 checker 每轮全量重审、看不到上轮缺陷，旧问题修完新问题
+    不断产生无机制抑制。现在把上轮 actionable 缺陷作为受保护小节
+    放进 evidence 头部（不被材料装配省略），要求逐条标注
+    fixed/persistent；控制面另行按内容键确定性算收敛指标。
+    """
+    prior = (u.checks or {}).get(label) or {}
+    issues = [d for d in (prior.get("issues") or prior.get("defects") or [])
+              if isinstance(d, dict) and (d.get("where") or d.get("what"))]
+    if not issues:
+        return "", []
+    annotated = FR.annotate_defects(
+        {"issues": issues}, gate=label,
+        round_no=max(0, int((u.rounds or {}).get(label) or 1) - 1))
+    lines = ["## 上一轮缺陷清单（逐条核对 fixed/persistent）",
+             "已修的不要再列入 defects；仍在的列入 defects 并在 "
+             "prior_defect_status 标 persistent。"]
+    for d in annotated[:12]:
+        lines.append(
+            f"- [{d['defect_id']}] [{d.get('severity')}] "
+            f"{d.get('where') or '（无位置）'}：{d.get('what') or ''}"
+            f"（修复要求：{d.get('fix') or '未给出'}）")
+    return "\n".join(lines) + "\n\n", annotated
+
+
+def _convergence_metrics(prior: list[dict], verdict: dict) -> dict:
+    """确定性收敛指标：按缺陷内容键算 fixed/persistent/new。"""
+    prior_keys = {FR.defect_content_key(d) for d in prior}
+    current = [d for d in (verdict.get("issues") or [])
+               if isinstance(d, dict) and (d.get("where") or d.get("what"))]
+    current_keys = {FR.defect_content_key(d) for d in current}
+    return {
+        "prior": len(prior_keys),
+        "fixed": len(prior_keys - current_keys),
+        "persistent": len(prior_keys & current_keys),
+        "new": len(current_keys - prior_keys),
+    }
+
+
 def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            material: str, producer_model: str = "", *,
            exclude_family_extra: str = "",
@@ -558,11 +647,16 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     _ensure_running(ctx, u)
     u = ctx.store.load(u.unit_id)
     epoch0 = int(u.epoch)
+    # 上一轮缺陷 + 待复核申辩放 evidence 头部（受保护节，不被材料
+    # 12K 章节装配省略）；此前申辩段追加在 material 队尾最先被切。
+    prior_section, prior_defects = _QR._prior_defects_section(u, label)
+    rebuttal_section = _rebuttal_material_section(
+        _pending_rebuttals(ctx, u.unit_id))
+    evidence = prior_section + rebuttal_section + str(evidence or "")
     (mode, family_degraded, confidence_threshold, evidence_threshold,
      tier_name, kwargs) = _QR._check_policy(
         ctx, u, label, producer_model, require_independent, verify_tier,
         exclude_family_extra, evidence, gate)
-    material = _QR._check_with_rebuttal(ctx, u, material)
     # 预留紧贴派发：预留与 try 之间不再有可抛错的裸奔窗口泄漏租约。
     reservation = _reserve_call(ctx, u, label)
     started = time.monotonic()
@@ -580,10 +674,18 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
                             active_s=time.monotonic() - started,
                             meter=meter, result=verdict)
     verdict = _QR._check_apply_rebuttals(ctx, u, verdict)
+    verdict = _QR._anchor_check_defects(ctx, u, label, material, evidence,
+                                        verdict)
     verdict, passed, infra = _QR._check_normalize(
         verdict, family_degraded=family_degraded, tier_name=tier_name,
         verify_tier=verify_tier, confidence_threshold=confidence_threshold,
         evidence_threshold=evidence_threshold)
+    if prior_defects and isinstance(verdict, dict):
+        verdict = {**verdict, "convergence": _QR._convergence_metrics(
+            prior_defects, verdict)}
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.rework.convergence", "gate": label,
+            **verdict["convergence"]})
     # checker 是长模型调用；返回后必须把结论合并进**最新**的 Unit 记录。
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
@@ -624,17 +726,25 @@ def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
     _write_text(_QR._feedback_path(ctx, u, phase), feedback)
     route, route_valid, _note = FR.route_note(verdict)
     if route:
-        # route_to 派发不消费换人：显式留痕，不假装生效。
         ctx.store.append_event(u.unit_id, {
             "event": "unit.rework.route_to", "gate": label,
-            "route_to": route, "valid": route_valid, "consumed": False,
-            "note": "Quad 派发不自动换人，仍由原生产者返工"})
+            "route_to": route, "valid": route_valid,
+            "consumed": "pending_scout" if route in ("explorer", "planner")
+            else False,
+            "note": "返工前先遣侦察注入上下文" if route in
+            ("explorer", "planner") else "该工种不走先遣，原生产者返工"})
     must, vague = FR.split_defects(defects)
     n = round_no
-    if vague and not must and not extra.strip():
-        # vague-only 拒绝不烧返工轮次：缺陷无位置/无修复，生产者无从
-        # 执行；退还本轮计数并留痕。退还有界（每 gate ≤2 次），防
-        # checker 反复 vague 造成无限循环烧预算。
+    low_score_only = bool(
+        verdict.get("low_confidence_downgrade")
+        or verdict.get("low_evidence_downgrade")
+        or verdict.get("missing_scores_downgrade"))
+    if (vague or low_score_only) and not must and not extra.strip():
+        # 无可行动缺陷的拒绝不烧返工轮次：vague 缺陷无位置/无修复，
+        # 低分降级只有分数理由，生产者都无从执行；退还本轮计数并
+        # 留痕，下一轮靠补材料/复判解决。退还有界（每 gate ≤2 次），
+        # 防 checker 反复 vague/低分造成无限循环烧预算。阈值不降、
+        # fail-closed 不变，只是不把无可行动降级算生产者的轮次。
         refunded = _QR._refund_vague_round(ctx, u.unit_id, label)
         if refunded:
             ctx.store.append_event(u.unit_id, {
@@ -850,8 +960,11 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
     if route:
         ctx.store.append_event(u.unit_id, {
             "event": "unit.rework.route_to", "gate": label,
-            "route_to": route, "valid": route_valid, "consumed": False,
-            "note": "Quad 派发不自动换人，仍由原生产者返工"})
+            "route_to": route, "valid": route_valid,
+            "consumed": "pending_scout" if route in ("explorer", "planner")
+            else False,
+            "note": "返工前先遣侦察注入上下文" if route in
+            ("explorer", "planner") else "该工种不走先遣，原生产者返工"})
     for task in targets:
         tid = task["id"]
         previous = dict(runs.get(tid) or {})
@@ -862,7 +975,7 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         feedback = FR.render_feedback(
             verdict, gate=label, round_no=round_no, defects=task_defects,
             dependency_note=dependency_note)
-        fp = AS.fingerprint(feedback)
+        fp = FR.feedback_fingerprint(verdict, task_defects)
         history = list(previous.get("attempt_fingerprints") or [])
         strategy = AS.ladder(history.count(fp))
         history.append(fp)
@@ -878,7 +991,10 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
             "feedback": feedback + "\n【策略阶梯】" + strategy["guidance"],
             "attempt_fingerprint": fp, "attempt_level": strategy["level"],
             "fresh_session": strategy["fresh_session"],
-            "route_to": route, "route_to_consumed": False,
+            "route_to": route,
+            "route_to_next": route if route in ("explorer", "planner")
+            and route != task.get("kind") else "",
+            "route_to_consumed": False,
         })
     _write_json(_QR._task_state_path(ctx, u), {"tasks": runs})
     return [t["id"] for t in targets]

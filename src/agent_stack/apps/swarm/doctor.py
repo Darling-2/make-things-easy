@@ -2670,90 +2670,73 @@ def _secret_presence(env: dict, name: str,
     return {"set": False, "source": "none"}
 
 
-def _endpoint_state(raw, *, kind: str) -> tuple[dict, tuple | None,
-                                                list[tuple]]:
-    """endpoint 形状校验：只报摘要，原文永不进报告。
-
-    kind: provider_base（拼 /chat/completions 与 /models）/
-    agent_openai（完整请求 URL）/ agent_envelope / life。
-    返回 (公开摘要, 内部规范化键, [(code, level, message,
-    remedy), ...])；规范化键只供内部比对，不进 snapshot。
-    """
+def _endpoint_precheck(raw) -> tuple:
     state: dict = {"set": False, "valid": False, "scheme": None,
                    "host_kind": None, "loopback": None, "port": None,
                    "path_shape": None, "has_userinfo": False,
                    "has_query": False, "has_fragment": False}
     problems: list[tuple] = []
     if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return state, None, problems
+        return state, problems, None, None
     state["set"] = True
     if not isinstance(raw, str):
         problems.append(("endpoint_not_string", "error",
                          "endpoint 不是字符串",
                          "改成 http(s) URL 字符串"))
-        return state, None, problems
+        return state, problems, None, None
     text = raw.strip()
     if any(ch.isspace() or ord(ch) < 32 for ch in text):
         problems.append(("endpoint_whitespace", "error",
                          "endpoint 含空白/控制字符",
                          "去掉空白，URL 里需要编码的字符做百分号编码"))
-        return state, None, problems
+        return state, problems, None, None
     try:
         parts = urlsplit(text)
-        host = parts.hostname
-        port = parts.port
+        parts.hostname
+        parts.port
     except ValueError:  # noqa: swallow（非法 URL 形状是报告内容，不回显原文）
         problems.append(("endpoint_unparsable", "error",
                          "endpoint 不是可解析的 URL（主机/端口形状非法）",
                          "核对 scheme://host:port/path 形状"))
-        return state, None, problems
-    scheme = parts.scheme.lower()
-    state["scheme"] = scheme or None
-    state["has_userinfo"] = bool(parts.username or parts.password)
-    state["has_query"] = bool(parts.query)
-    state["has_fragment"] = bool(parts.fragment)
-    path = parts.path.rstrip("/")
+        return state, problems, None, None
+    return state, problems, text, parts
+
+
+def _endpoint_path_shape(path: str) -> str:
     segments = [s for s in path.split("/") if s]
     if not path:
-        state["path_shape"] = "root"
-    elif segments[-2:] == ["chat", "completions"]:
-        state["path_shape"] = "chat_completions"
-    elif path.endswith("/models"):
-        state["path_shape"] = "models"
-    elif re.search(r"/v\d+$", path):
-        state["path_shape"] = "versioned"
+        return "root"
+    if segments[-2:] == ["chat", "completions"]:
+        return "chat_completions"
+    if path.endswith("/models"):
+        return "models"
+    if re.search(r"/v\d+$", path):
+        return "versioned"
+    return "other"
+
+
+def _endpoint_classify_host(state: dict, host: str) -> None:
+    host = host.lower()
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:  # noqa: swallow（非 IP 字面量按主机名分类）
+        addr = None
+    if host == "localhost" or host.endswith(".localhost") \
+            or (addr is not None and addr.is_loopback):
+        state["host_kind"] = "loopback"
+        state["loopback"] = True
+    elif addr is not None and (addr.is_private or addr.is_link_local):
+        state["host_kind"] = "private"
+        state["loopback"] = False
+    elif addr is not None:
+        state["host_kind"] = "public_ip"
+        state["loopback"] = False
     else:
-        state["path_shape"] = "other"
-    if scheme not in ("http", "https"):
-        problems.append(("endpoint_scheme", "error",
-                         f"endpoint scheme 是 {scheme or '缺失'}，"
-                         "不是 http/https",
-                         "模型 endpoint 只认 http/https"))
-    if not host:
-        problems.append(("endpoint_no_host", "error",
-                         "endpoint 缺主机名",
-                         "补全 scheme://host:port/path"))
-    else:
-        host = host.lower()
-        try:
-            addr = ipaddress.ip_address(host)
-        except ValueError:  # noqa: swallow（非 IP 字面量按主机名分类）
-            addr = None
-        if host == "localhost" or host.endswith(".localhost") \
-                or (addr is not None and addr.is_loopback):
-            state["host_kind"] = "loopback"
-            state["loopback"] = True
-        elif addr is not None and (addr.is_private
-                                   or addr.is_link_local):
-            state["host_kind"] = "private"
-            state["loopback"] = False
-        elif addr is not None:
-            state["host_kind"] = "public_ip"
-            state["loopback"] = False
-        else:
-            state["host_kind"] = "hostname"
-            state["loopback"] = False
-    state["port"] = port
+        state["host_kind"] = "hostname"
+        state["loopback"] = False
+
+
+def _endpoint_component_problems(state: dict, problems: list) -> None:
     if state["has_userinfo"]:
         problems.append(("endpoint_userinfo", "warn",
                          "endpoint URL 内嵌 userinfo 凭据",
@@ -2767,6 +2750,10 @@ def _endpoint_state(raw, *, kind: str) -> tuple[dict, tuple | None,
                          "endpoint 带 fragment（请求时不会发送，"
                          "多半是复制粘贴残留）",
                          "去掉 # 后面的部分"))
+
+
+def _endpoint_kind_problems(state: dict, kind: str,
+                            problems: list) -> None:
     if kind == "provider_base" and state["path_shape"] in (
             "chat_completions", "models"):
         problems.append(("provider_base_is_full_endpoint", "error",
@@ -2781,6 +2768,43 @@ def _endpoint_state(raw, *, kind: str) -> tuple[dict, tuple | None,
                          "chat 补全请求 URL（驱动不拼接供应商"
                          "路径，会 POST 到所写地址）",
                          "endpoint 写全版本段后的 chat 补全路径"))
+
+
+def _endpoint_state(raw, *, kind: str) -> tuple[dict, tuple | None,
+                                                list[tuple]]:
+    """endpoint 形状校验：只报摘要，原文永不进报告。
+
+    kind: provider_base（拼 /chat/completions 与 /models）/
+    agent_openai（完整请求 URL）/ agent_envelope / life。
+    返回 (公开摘要, 内部规范化键, [(code, level, message,
+    remedy), ...])；规范化键只供内部比对，不进 snapshot。
+    """
+    state, problems, text, parts = _endpoint_precheck(raw)
+    if parts is None:
+        return state, None, problems
+    host = parts.hostname
+    port = parts.port
+    scheme = parts.scheme.lower()
+    state["scheme"] = scheme or None
+    state["has_userinfo"] = bool(parts.username or parts.password)
+    state["has_query"] = bool(parts.query)
+    state["has_fragment"] = bool(parts.fragment)
+    path = parts.path.rstrip("/")
+    state["path_shape"] = _endpoint_path_shape(path)
+    if scheme not in ("http", "https"):
+        problems.append(("endpoint_scheme", "error",
+                         f"endpoint scheme 是 {scheme or '缺失'}，"
+                         "不是 http/https",
+                         "模型 endpoint 只认 http/https"))
+    if not host:
+        problems.append(("endpoint_no_host", "error",
+                         "endpoint 缺主机名",
+                         "补全 scheme://host:port/path"))
+    else:
+        _endpoint_classify_host(state, host)
+    state["port"] = port
+    _endpoint_component_problems(state, problems)
+    _endpoint_kind_problems(state, kind, problems)
     state["valid"] = not any(level == "error"
                              for _c, level, _m, _r in problems) \
         and not state["has_userinfo"] and not state["has_query"] \
@@ -2789,7 +2813,6 @@ def _endpoint_state(raw, *, kind: str) -> tuple[dict, tuple | None,
         return state, None, problems
     effective_port = port or (443 if scheme == "https" else 80)
     return state, (scheme, host, effective_port, path), problems
-
 
 def _endpoint_base_key(key: tuple | None) -> tuple | None:
     """agent 完整 URL → provider base 键（剥 chat 补全后缀）。"""

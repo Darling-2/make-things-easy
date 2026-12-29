@@ -173,6 +173,64 @@ def _write_journal(store: TopicStore, tname: str, journal: dict) -> None:
     atomic_json(_journal_path(store, tname), journal)
 
 
+def _force_new_topic_name(store: TopicStore, tname: str,
+                          idempotency_key: str) -> str:
+    suffix = hashlib.sha256(
+        idempotency_key.encode("utf-8")).hexdigest()[:8]
+    cand = f"{tname}-{suffix}"
+    n = 2
+    while store.exists(cand):
+        journal0 = read_json_object(_journal_path(store, cand))
+        if str(journal0.get("idempotency_key") or "") == idempotency_key:
+            break
+        cand = f"{tname}-{suffix}-{n}"
+        n += 1
+    return cand
+
+
+def _intake_apply_delivery(store: TopicStore, tname: str, cur, created: bool,
+                           delivery: dict | None, log) -> object:
+    from agent_stack.flow.engine_const import QUAD_ENGINE
+    if delivery and not dict(cur.delivery or {}):
+        # 交付契约是这次目标的"可执行验收账"。消费方按 key 读，多出的
+        # cutover 标记不碍事；planning/final_review 从同一份账读。已有契约
+        # 不整体替换——幂等续提不能偷换验收标准，只在还没有契约时挂上。
+        return store.set_phase(
+            tname, cur.phase,
+            delivery={**delivery, "intake_cutover": (
+                "quad_unit" if (created or not str(cur.unit_id or "").strip()
+                                or cur.engine_version == QUAD_ENGINE)
+                else "unit_container")})
+    if delivery:
+        log(f"  ⬡ {tname} 已有交付契约，幂等续提不改写")
+    return cur
+
+
+def _intake_root_stamp(cur, uid: str, ul: dict) -> dict:
+    from agent_stack.flow.engine_const import QUAD_ENGINE
+    stamp: dict = {"unit_kind": "container", "unit_id": uid,
+                   "root_topic_id": str(cur.root_topic_id or "") or uid,
+                   "depth": 0}
+    if not cur.parent and int(cur.depth or 0) == 0 and not cur.budget:
+        # 根预算只在首次受理时定下；幂等续提不重算（不能借重提把已消耗的
+        # 预算上限刷新回新值）。
+        stamp["budget"] = unit_budget(ul)
+    stamp["engine_version"] = QUAD_ENGINE
+    return stamp
+
+
+def _intake_existing_result(store: TopicStore, tname: str, cur, created: bool,
+                            resuming: bool, stage, finish_preempt) -> "IntakeResult":
+    from agent_stack.flow.engine_const import QUAD_ENGINE
+    source = "quad_unit" if cur.engine_version == QUAD_ENGINE else "unit_container"
+    preempted = finish_preempt(cur.priority) if resuming else []
+    if not resuming:
+        stage("complete", complete=True)
+    return IntakeResult(topic=store.load(tname), created=created,
+                        priority=cur.priority, preempted=preempted,
+                        source=source)
+
+
 def _submit_container(store: TopicStore, goal: str, *, origin: str,
                       submitted_by: str, channel: str, note: str,
                       name: str, delivery: dict | None,
@@ -203,17 +261,7 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
         # 后缀的 topic（同 key 崩溃重试靠 journal 里的 key 找回同一
         # 个，不会每次重试都新开一个）。无 key 重提保持旧口径：
         # 返回终态账本，不改写。
-        suffix = hashlib.sha256(
-            idempotency_key.encode("utf-8")).hexdigest()[:8]
-        cand = f"{tname}-{suffix}"
-        n = 2
-        while store.exists(cand):
-            journal0 = read_json_object(_journal_path(store, cand))
-            if str(journal0.get("idempotency_key") or "") == idempotency_key:
-                break
-            cand = f"{tname}-{suffix}-{n}"
-            n += 1
-        tname = cand
+        tname = _force_new_topic_name(store, tname, idempotency_key)
     goal_sha = _goal_sha(goal)
     journal = read_json_object(_journal_path(store, tname))
     resuming = bool(journal) and not journal.get("complete") \
@@ -272,25 +320,9 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
         # 例外是崩溃续提（created 且 journal 未完成）：受理还没走完，
         # 不能因为 runner 已推进就把 pause_lower 漏掉——补完再返回。
         log(f"  ⬡ D2 切换闸开：{tname} 已在容器链上（{cur.phase}），原样返回")
-        source = "quad_unit" if cur.engine_version == QUAD_ENGINE else "unit_container"
-        preempted = _finish_preempt(cur.priority) if resuming else []
-        if not resuming:
-            _stage("complete", complete=True)
-        return IntakeResult(topic=store.load(tname), created=created,
-                            priority=cur.priority, preempted=preempted,
-                            source=source)
-    if delivery and not dict(cur.delivery or {}):
-        # 交付契约是这次目标的"可执行验收账"。消费方按 key 读，多出的
-        # cutover 标记不碍事；planning/final_review 从同一份账读。已有契约
-        # 不整体替换——幂等续提不能偷换验收标准，只在还没有契约时挂上。
-        cur = store.set_phase(
-            tname, cur.phase,
-            delivery={**delivery, "intake_cutover": (
-                "quad_unit" if (created or not str(cur.unit_id or "").strip()
-                                or cur.engine_version == QUAD_ENGINE)
-                else "unit_container")})
-    elif delivery:
-        log(f"  ⬡ {tname} 已有交付契约，幂等续提不改写")
+        return _intake_existing_result(
+            store, tname, cur, created, resuming, _stage, _finish_preempt)
+    cur = _intake_apply_delivery(store, tname, cur, created, delivery, log)
     # 任务书：把一句高级目标落成可验收的交付合同（目标/交付物/验收标准/
     # 默认假设/质量 rubric/DoD）。确定性构建、幂等落盘；C1/C4/F1 与交付包
     # 都从同一份合同对齐，避免同一目标在不同阶段被理解成不同的东西。
@@ -310,14 +342,7 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
         return IntakeResult(topic=store.load(tname), created=created,
                             priority=cur.priority, preempted=preempted,
                             source="quad_unit")
-    stamp: dict = {"unit_kind": "container", "unit_id": uid,
-                   "root_topic_id": str(cur.root_topic_id or "") or uid,
-                   "depth": 0}
-    if not cur.parent and int(cur.depth or 0) == 0 and not cur.budget:
-        # 根预算只在首次受理时定下；幂等续提不重算（不能借重提把已消耗的
-        # 预算上限刷新回新值）。
-        stamp["budget"] = unit_budget(ul)
-    stamp["engine_version"] = QUAD_ENGINE
+    stamp = _intake_root_stamp(cur, uid, ul)
     store.set_phase(tname, TopicPhase.RECEIVED.value, **stamp)
     _stage("stamped")
     QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
@@ -331,7 +356,6 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     return IntakeResult(topic=store.load(tname), created=created,
                         priority=store.load(tname).priority, preempted=preempted,
                         source="quad_unit")
-
 
 def submit(goal: str, *, origin: str, submitted_by: str = "",
            channel: str = "", note: str = "", name: str = "",

@@ -838,39 +838,33 @@ def _code_signals(root: Path) -> dict:
             "largest": files[:5], "long_functions": long_funcs}
 
 
-def internal_proposals(metrics: dict,
-                       previous: dict | None = None) -> list[dict]:
-    """阈值规则产出内部提议：每条带证据数字与根因假设。
-
-    指标不足（样本太少）时不硬凑——管理者的价值是看见真问题，
-    不是每轮必须交作业。previous 是上轮指标快照：趋势提案只在
-    "变坏"时触发，静态大文件这类恒真信号在无变化时不再重复提
-    （进化账本去重是第二道防线，这里是第一道）。
-    """
-    out: list[dict] = []
-    n = int(metrics.get("attempts") or 0)
-    # 趋势：近窗成功率显著低于此前窗口 = 系统在退化，优先复盘
+def _proposal_success_trend(metrics: dict):
     recent = metrics.get("window_recent") or {}
     prior = metrics.get("window_prior") or {}
-    if (recent.get("judged", 0) >= 20 and prior.get("judged", 0) >= 20
+    if not (recent.get("judged", 0) >= 20 and prior.get("judged", 0) >= 20
             and recent.get("success_rate") is not None
             and prior.get("success_rate") is not None
             and prior["success_rate"] - recent["success_rate"] >= 0.15):
-        out.append({
-            "problem": f"近 7 天成功率 {recent['success_rate']:.0%}，"
-                       f"较此前 {prior['success_rate']:.0%} 跌 "
-                       f"{prior['success_rate'] - recent['success_rate']:.0%}"
-                       "（系统在退化）",
-            "proposal": "复盘近窗失败模式与最近落地的自进化变更，"
-                        "必要时回滚校准阈值/提案变更",
-            "evidence": [f"window_recent={recent}",
-                         f"window_prior={prior}"],
-            "root_cause": "近期变更（自进化落地/阈值/模型供应）引入退化，"
-                          "或任务难度结构变化",
-            "expected_benefit": "止住成功率下滑",
-            "cost": "medium",
-            "risks": ["窗口样本含任务结构差异，需分 gate 核对"],
-            "theme": "reliability"})
+        return None
+    return {
+        "problem": f"近 7 天成功率 {recent['success_rate']:.0%}，"
+                   f"较此前 {prior['success_rate']:.0%} 跌 "
+                   f"{prior['success_rate'] - recent['success_rate']:.0%}"
+                   "（系统在退化）",
+        "proposal": "复盘近窗失败模式与最近落地的自进化变更，"
+                    "必要时回滚校准阈值/提案变更",
+        "evidence": [f"window_recent={recent}",
+                     f"window_prior={prior}"],
+        "root_cause": "近期变更（自进化落地/阈值/模型供应）引入退化，"
+                      "或任务难度结构变化",
+        "expected_benefit": "止住成功率下滑",
+        "cost": "medium",
+        "risks": ["窗口样本含任务结构差异，需分 gate 核对"],
+        "theme": "reliability"}
+
+
+def _proposal_failure_modes(metrics: dict, n: int) -> list[dict]:
+    out = []
     for fp, count in (metrics.get("failure_modes") or [])[:3]:
         if count >= 3:
             out.append({
@@ -885,42 +879,58 @@ def internal_proposals(metrics: dict,
                 "cost": "medium",
                 "risks": ["修错层会把失败转移到别的 gate，需同预算对比"],
                 "theme": "verification"})
+    return out
+
+
+def _proposal_checker(metrics: dict, n: int):
     dis = int(metrics.get("checker_disagreements") or 0)
-    if n >= 10 and dis / n >= 0.1:
-        out.append({
-            "problem": f"checker 分歧率 {dis}/{n}（{dis / n:.0%}）："
-                       "verify 与 verdict 不一致或低置信 pass 偏多",
-            "proposal": "收紧 checker 证据要求/独立性阈值，并把分歧样本"
-                        "做成校准集回归",
-            "evidence": [f"checker_disagreements={dis}", f"attempts={n}"],
-            "root_cause": "生产/判断分离强度不足或 rubric 不可判定",
-            "expected_benefit": "减少假阳性交付与无谓返工",
-            "cost": "medium", "risks": ["阈值过严会拖慢 direct 路径"],
-            "theme": "verification"})
+    if not (n >= 10 and dis / n >= 0.1):
+        return None
+    return {
+        "problem": f"checker 分歧率 {dis}/{n}（{dis / n:.0%}）："
+                   "verify 与 verdict 不一致或低置信 pass 偏多",
+        "proposal": "收紧 checker 证据要求/独立性阈值，并把分歧样本"
+                    "做成校准集回归",
+        "evidence": [f"checker_disagreements={dis}", f"attempts={n}"],
+        "root_cause": "生产/判断分离强度不足或 rubric 不可判定",
+        "expected_benefit": "减少假阳性交付与无谓返工",
+        "cost": "medium", "risks": ["阈值过严会拖慢 direct 路径"],
+        "theme": "verification"}
+
+
+def _proposal_stall(metrics: dict):
     stall = metrics.get("stall") or {}
-    if stall.get("stall"):
-        out.append({
-            "problem": f"进展停滞信号：{stall.get('reasons')}（窗口 "
-                       f"{stall.get('n')}，成功率 {stall.get('success_rate')}）",
-            "proposal": "对停滞分支触发 replan/escalate 策略复盘，"
-                        "校准委派与调度阈值",
-            "evidence": [f"progress assess: {stall}"],
-            "root_cause": "拆分/调度经济学参数未被真实数据校准",
-            "expected_benefit": "减少预算空烧",
-            "cost": "medium", "risks": ["样本窗口小，勿过度调参"],
-            "theme": "multi-agent-orchestration"})
+    if not stall.get("stall"):
+        return None
+    return {
+        "problem": f"进展停滞信号：{stall.get('reasons')}（窗口 "
+                   f"{stall.get('n')}，成功率 {stall.get('success_rate')}）",
+        "proposal": "对停滞分支触发 replan/escalate 策略复盘，"
+                    "校准委派与调度阈值",
+        "evidence": [f"progress assess: {stall}"],
+        "root_cause": "拆分/调度经济学参数未被真实数据校准",
+        "expected_benefit": "减少预算空烧",
+        "cost": "medium", "risks": ["样本窗口小，勿过度调参"],
+        "theme": "multi-agent-orchestration"}
+
+
+def _proposal_token_cost(metrics: dict, n: int):
     tpa = metrics.get("tokens_per_attempt")
-    if tpa and tpa > 20000 and n >= 10:
-        out.append({
-            "problem": f"平均每 attempt {tpa} tokens（总 "
-                       f"{metrics.get('tokens_total')}），上下文成本偏高",
-            "proposal": "审计 Tier1 常驻上下文与工件注入，做上下文压缩/"
-                        "工具裁剪的同预算对比",
-            "evidence": [f"tokens_per_attempt={tpa}", f"attempts={n}"],
-            "root_cause": "上下文装配未按价值密度裁剪",
-            "expected_benefit": "同等成功率下降低 token 成本",
-            "cost": "medium", "risks": ["裁过头伤成功率，需基准守门"],
-            "theme": "context-memory"})
+    if not (tpa and tpa > 20000 and n >= 10):
+        return None
+    return {
+        "problem": f"平均每 attempt {tpa} tokens（总 "
+                   f"{metrics.get('tokens_total')}），上下文成本偏高",
+        "proposal": "审计 Tier1 常驻上下文与工件注入，做上下文压缩/"
+                    "工具裁剪的同预算对比",
+        "evidence": [f"tokens_per_attempt={tpa}", f"attempts={n}"],
+        "root_cause": "上下文装配未按价值密度裁剪",
+        "expected_benefit": "同等成功率下降低 token 成本",
+        "cost": "medium", "risks": ["裁过头伤成功率，需基准守门"],
+        "theme": "context-memory"}
+
+
+def _proposal_largest_module(metrics: dict, previous: dict | None):
     code = metrics.get("code") or {}
     largest = code.get("largest") or []
     prev_largest = ((previous or {}).get("code") or {}).get("largest") or []
@@ -928,38 +938,64 @@ def internal_proposals(metrics: dict,
         largest and prev_largest
         and largest[0][1] == prev_largest[0][1]
         and abs(int(largest[0][0]) - int(prev_largest[0][0])) < 200)
-    if largest and largest[0][0] > 3000 and not largest_unchanged:
-        out.append({
-            "problem": f"最大模块 {largest[0][1]} 已 {largest[0][0]} 行，"
-                       f"长函数 {code.get('long_functions')} 个，"
-                       "结构清晰度在退化",
-            "proposal": "按域拆分最大模块（只搬不改行为，测试先行），"
-                        "或明确其为冻结核心并写清边界",
-            "evidence": [f"largest={largest[:3]}",
-                         f"py_files={code.get('py_files')} lines={code.get('lines')}"],
-            "root_cause": "功能持续堆进同一文件，域边界未及时切分",
-            "expected_benefit": "降低改动风险与冷启动理解成本",
-            "cost": "large", "risks": ["大搬家易引入回归，必须小步+全量测试"],
-            "theme": "structure"})
+    if not (largest and largest[0][0] > 3000 and not largest_unchanged):
+        return None
+    return {
+        "problem": f"最大模块 {largest[0][1]} 已 {largest[0][0]} 行，"
+                   f"长函数 {code.get('long_functions')} 个，"
+                   "结构清晰度在退化",
+        "proposal": "按域拆分最大模块（只搬不改行为，测试先行），"
+                    "或明确其为冻结核心并写清边界",
+        "evidence": [f"largest={largest[:3]}",
+                     f"py_files={code.get('py_files')} lines={code.get('lines')}"],
+        "root_cause": "功能持续堆进同一文件，域边界未及时切分",
+        "expected_benefit": "降低改动风险与冷启动理解成本",
+        "cost": "large", "risks": ["大搬家易引入回归，必须小步+全量测试"],
+        "theme": "structure"}
+
+
+def _proposal_topic_failures(metrics: dict):
     phases = metrics.get("topic_phases") or {}
     bad = sum(int(phases.get(k) or 0) for k in ("failed", "quarantined"))
     total_topics = sum(int(v or 0) for v in phases.values())
-    if total_topics >= 10 and bad / total_topics >= 0.3:
-        out.append({
-            "problem": f"topic 失败/隔离占比 {bad}/{total_topics}（{bad / total_topics:.0%}）",
-            "proposal": "复盘失败 topic 的共同阶段与原因，优先修系统性"
-                        "阻塞而不是逐个重试",
-            "evidence": [f"topic_phases={phases}"],
-            "root_cause": "入口准入或某阶段闸门与真实任务不匹配",
-            "expected_benefit": "提高自主线产出率",
-            "cost": "medium", "risks": ["样本含历史 topic，需按时间窗复核"],
-            "theme": "reliability"})
+    if not (total_topics >= 10 and bad / total_topics >= 0.3):
+        return None
+    return {
+        "problem": f"topic 失败/隔离占比 {bad}/{total_topics}（{bad / total_topics:.0%}）",
+        "proposal": "复盘失败 topic 的共同阶段与原因，优先修系统性"
+                    "阻塞而不是逐个重试",
+        "evidence": [f"topic_phases={phases}"],
+        "root_cause": "入口准入或某阶段闸门与真实任务不匹配",
+        "expected_benefit": "提高自主线产出率",
+        "cost": "medium", "risks": ["样本含历史 topic，需按时间窗复核"],
+        "theme": "reliability"}
+
+
+def internal_proposals(metrics: dict,
+                       previous: dict | None = None) -> list[dict]:
+    """阈值规则产出内部提议：每条带证据数字与根因假设。
+
+    指标不足（样本太少）时不硬凑——管理者的价值是看见真问题，
+    不是每轮必须交作业。previous 是上轮指标快照：趋势提案只在
+    "变坏"时触发，静态大文件这类恒真信号在无变化时不再重复提
+    （进化账本去重是第二道防线，这里是第一道）。
+    """
+    n = int(metrics.get("attempts") or 0)
+    candidates = [
+        _proposal_success_trend(metrics),
+        *_proposal_failure_modes(metrics, n),
+        _proposal_checker(metrics, n),
+        _proposal_stall(metrics),
+        _proposal_token_cost(metrics, n),
+        _proposal_largest_module(metrics, previous),
+        _proposal_topic_failures(metrics),
+    ]
+    out = [r for r in candidates if r]
     for r in out:
         r.setdefault("analyzer", "deterministic")
     return [p for p in (normalize_proposal(r, origin_kind="internal",
                                            author="manager") for r in out)
             if p]
-
 
 __all__ = ["CAPABILITY_GAPS", "FetchError", "HttpFetcher",
            "normalize_proposal", "enqueue", "research_tasks",

@@ -1686,6 +1686,64 @@ def _tick_quota(cfg: dict, st: dict, count_key: str, cap_key: str) -> bool:
     return not cap or int(st.get(count_key) or 0) < cap
 
 
+def _tick_pick_kind(cfg: dict, st: dict) -> str:
+    if _tick_due(cfg, st, "last_manager_at", "manager_every_s") and \
+            _tick_quota(cfg, st, "manager_count_today",
+                        "manager_max_per_day"):
+        return "manager"
+    if "explorer_every_s" in cfg and \
+            _tick_due(cfg, st, "last_explorer_at", "explorer_every_s") and \
+            _tick_quota(cfg, st, "explorer_count_today",
+                        "explorer_max_per_day"):
+        return "explorer"
+    return "discover"
+
+
+def _tick_run_kind(kind: str, store: TopicStore, log) -> dict:
+    runner = {"manager": manager_tick, "explorer": explorer_tick}.get(
+        kind, discover_tick)
+    try:
+        return runner(store, log=log)
+    except Exception as exc:  # noqa: BLE001
+        # 自主线自己坏了不该把进程带死：记一行、下一轮再来。
+        out = {"kind": kind, "error": f"{type(exc).__name__}: {exc}"}
+        log(f"  ! 自主轮次失败：{out['error']}")
+        return out
+
+
+def _tick_record_result(store: TopicStore, kind: str, out: dict) -> None:
+    st = load_state()
+    st["last_at"] = now()
+    st["last_kind"] = kind
+    st["last_result"] = str(out.get("topic") or out.get("verdict")
+                            or out.get("error") or "")[:200]
+    st["last_topic"] = str(out.get("topic") or "")
+    st["count_today"] = int(st.get("count_today") or 0) + 1
+    if kind == "manager":
+        st["manager_count_today"] = int(st.get("manager_count_today") or 0) + 1
+    elif kind == "explorer":
+        st["explorer_count_today"] = int(st.get("explorer_count_today") or 0) + 1
+    _save(st)
+
+
+def _tick_emit_events(kind: str, out: dict) -> None:
+    # 结构化 tick 结果（obslog）：提议数/topic 是聚合面，提议原文不进日志。
+    _proposals = out.get("proposals")
+    OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                  level=OBS.WARNING if out.get("error") else OBS.INFO,
+                  kind=kind, topic=str(out.get("topic") or ""),
+                  proposals=(len(_proposals)
+                             if isinstance(_proposals, list)
+                             else _proposals),
+                  error=bool(out.get("error")))
+    OBS.counter("autonomy_ticks", {"kind": kind})
+    _n_proposals = (len(_proposals) if isinstance(_proposals, list)
+                    else _proposals if isinstance(_proposals, int) else 0)
+    if _n_proposals > 0:
+        OBS.counter("autonomy_proposals", {"kind": kind},
+                    value=_n_proposals)
+
+
 def tick(*, store: TopicStore | None = None, force: bool = False,
          log=None) -> dict:
     """跑一轮自主（最多一次探索或一次体检）。返回一句话结论。"""
@@ -1755,54 +1813,10 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         # 双角色各自节奏与每日配额：管理者向内（稀疏）、探索者向外
         # （高强度）、discover 立项消费提议队列。到期且未超配额者先跑；
         # 都不到期时跑 discover 消费已有提议。
-        if _tick_due(cfg, st, "last_manager_at", "manager_every_s") and \
-                _tick_quota(cfg, st, "manager_count_today",
-                            "manager_max_per_day"):
-            kind = "manager"
-        elif "explorer_every_s" in cfg and \
-                _tick_due(cfg, st, "last_explorer_at", "explorer_every_s") and \
-                _tick_quota(cfg, st, "explorer_count_today",
-                            "explorer_max_per_day"):
-            kind = "explorer"
-        else:
-            kind = "discover"
-
-        try:
-            out = (manager_tick(store, log=log) if kind == "manager"
-                   else explorer_tick(store, log=log) if kind == "explorer"
-                   else discover_tick(store, log=log))
-        except Exception as exc:  # noqa: BLE001
-            # 自主线自己坏了不该把进程带死：记一行、下一轮再来。
-            out = {"kind": kind, "error": f"{type(exc).__name__}: {exc}"}
-            log(f"  ! 自主轮次失败：{out['error']}")
-
-        st = load_state()
-        st["last_at"] = now()
-        st["last_kind"] = kind
-        st["last_result"] = str(out.get("topic") or out.get("verdict")
-                                or out.get("error") or "")[:200]
-        st["last_topic"] = str(out.get("topic") or "")
-        st["count_today"] = int(st.get("count_today") or 0) + 1
-        if kind == "manager":
-            st["manager_count_today"] = int(st.get("manager_count_today") or 0) + 1
-        elif kind == "explorer":
-            st["explorer_count_today"] = int(st.get("explorer_count_today") or 0) + 1
-        _save(st)
-        # 结构化 tick 结果（obslog）：提议数/topic 是聚合面，提议原文不进日志。
-        _proposals = out.get("proposals")
-        OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
-                      level=OBS.WARNING if out.get("error") else OBS.INFO,
-                      kind=kind, topic=str(out.get("topic") or ""),
-                      proposals=(len(_proposals)
-                                 if isinstance(_proposals, list)
-                                 else _proposals),
-                      error=bool(out.get("error")))
-        OBS.counter("autonomy_ticks", {"kind": kind})
-        _n_proposals = (len(_proposals) if isinstance(_proposals, list)
-                        else _proposals if isinstance(_proposals, int) else 0)
-        if _n_proposals > 0:
-            OBS.counter("autonomy_proposals", {"kind": kind},
-                        value=_n_proposals)
+        kind = _tick_pick_kind(cfg, st)
+        out = _tick_run_kind(kind, store, log)
+        _tick_record_result(store, kind, out)
+        _tick_emit_events(kind, out)
         return out
 
 def main_loop(*, interval: int = 60, log=None) -> int:

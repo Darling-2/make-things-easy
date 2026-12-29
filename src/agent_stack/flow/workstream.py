@@ -643,6 +643,182 @@ def _handle_noop_round(topic: str, ws: Workstream, unit: WorkUnit, r,
     return noop, switch_model, None
 
 
+def _run_initial_guard(topic: str, ws: Workstream, store: TopicStore,
+                       unit: WorkUnit, res, t0: float, log):
+    """首轮执行结果的状态闸；需早退时返回结果，否则 None。"""
+    if getattr(res, "deferred", False):
+        unit.rounds = 0
+        log(f"  ⏸ {ws.id} API/资源饱和，本轮不计失败：{res.reason[:160]}")
+        store.update_workstream(topic, ws.id, state=WorkstreamState.PENDING.value)
+        return _res(ws, WorkstreamState.PENDING.value, t0,
+                    note=f"API/资源饱和，暂缓执行：{res.reason[:160]}",
+                    unit=unit, infra=True)
+    if res.stopped:
+        if res.rc == SHUTDOWN.STOPPED_RC:
+            unit.rounds = 0
+        log(f"  ⇢ {ws.id} 停止中：这一轮不算产物好坏")
+        store.update_workstream(topic, ws.id, state=WorkstreamState.PENDING.value)
+        return _res(ws, WorkstreamState.PENDING.value, t0,
+                    note="停止中：这一轮未起会话或会话被打断",
+                    unit=unit, stopped=True)
+    if res.blocked:
+        log(f"  ⊘ {ws.id} 执行者报告 BLOCKED：{res.reason[:160]}")
+        store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
+                                evidence=res.reason[:300])
+        return _res(ws, WorkstreamState.BLOCKED.value, t0,
+                    note=f"BLOCKED：{res.reason[:200]}", unit=unit)
+    if WS.is_upstream_failure(res.rc, res.out):
+        ex = _upstream_excerpt(res.out)
+        log(f"  ! {ws.id} 上游不可用，本轮不计失败：{ex}")
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.PENDING.value)
+        return _res(ws, WorkstreamState.PENDING.value, t0,
+                    note=f"执行者这次没跑成（上游不可用）：{ex[:120]}", unit=unit,
+                    infra=True)
+    return None
+
+
+def _rework_act_guard(topic: str, ws: Workstream, store: TopicStore,
+                      unit: WorkUnit, r, guard: int, t0: float, log):
+    """返工轮的结果状态闸；需早退时返回结果，否则 None。"""
+    if getattr(r, "deferred", False):
+        unit.rounds -= 1
+        log(f"  ⏸ {ws.id} 返工暂缓，本轮不计失败：{r.reason[:160]}")
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.PENDING.value)
+        return _res(ws, WorkstreamState.PENDING.value, t0,
+                    note=f"API/资源饱和，暂缓返工：{r.reason[:160]}",
+                    unit=unit, infra=True)
+    if r.stopped:
+        if r.rc == SHUTDOWN.STOPPED_RC:
+            unit.rounds -= 1
+        log(f"  ⇢ {ws.id} 停止中：返工不再起会话")
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.PENDING.value)
+        return _res(ws, WorkstreamState.PENDING.value, t0,
+                    note=f"停止中：验证返工第 {guard} 次未起会话",
+                    unit=unit, stopped=True)
+    if r.blocked:
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.BLOCKED.value)
+        return _res(ws, WorkstreamState.BLOCKED.value, t0,
+                    note=f"验证不过且执行者 BLOCKED：{r.reason[:160]}",
+                    unit=unit)
+    if WS.is_upstream_failure(r.rc, r.out):
+        ex = _upstream_excerpt(r.out)
+        log(f"  ! {ws.id} 返工途中上游不可用，不再重验：{ex}")
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.PENDING.value)
+        return _res(ws, WorkstreamState.PENDING.value, t0,
+                    note=f"返工第 {guard} 次没跑成（上游不可用）：{ex[:120]}",
+                    unit=unit, infra=True)
+    return None
+
+
+def _reverify_rework(topic: str, ws: Workstream, store: TopicStore,
+                     unit: WorkUnit, wt: Path, detail: str, t0: float, log):
+    """返工后重跑验证；环境不可执行时返回早退结果 (ok, detail, early)。"""
+    ok, detail = WS.verify(ws.to_dict(), wt,
+                           timeout=WS.topic_verify_timeout(store, topic))
+    if "||VERIFY_ENV" in detail:
+        ex = detail.split("||VERIFY_ENV")[0]
+        log(f"  ! {ws.id} 验证命令不可执行（环境问题），不记产物：{ex[:120]}")
+        store.update_workstream(topic, ws.id,
+                                state=WorkstreamState.PENDING.value)
+        return (False, detail,
+                _res(ws, WorkstreamState.PENDING.value, t0,
+                     note=f"verify 命令不可执行（环境）：{ex[:120]}",
+                     unit=unit, infra=True))
+    unit.verify_ok, unit.verify_detail = ok, detail
+    log(f"  {'✓' if ok else '✗'} {ws.id} 重验：{detail[:160]}")
+    return ok, detail, None
+
+
+def _review_workstream(topic: str, ws: Workstream, store: TopicStore,
+                       unit: WorkUnit, checker, max_review_rounds: int,
+                       t0: float, log):
+    """执行审查循环；通过返回 None，否则返回早退结果。"""
+    store.update_workstream(topic, ws.id,
+                            state=WorkstreamState.REVIEWING.value)
+    loop = review_loop(unit, checker, max_rounds=max_review_rounds, log=log)
+    record(store, topic, unit.gate, loop, target=ws.id)
+    log(f"  · {ws.id} 审查：{loop.explain()}")
+
+    if not loop.passed:
+        if loop.stopped:
+            store.update_workstream(topic, ws.id,
+                                    state=WorkstreamState.PENDING.value)
+            return _res(ws, WorkstreamState.PENDING.value, t0,
+                        note="停止中：审查未跑完", unit=unit, stopped=True)
+        if loop.infra:
+            store.update_workstream(topic, ws.id,
+                                    state=WorkstreamState.PENDING.value)
+            return _res(ws, WorkstreamState.PENDING.value, t0,
+                        note="审查这次没跑成（上游不可用）", unit=unit,
+                        infra=True)
+        state = (WorkstreamState.BLOCKED.value if loop.outcome == "blocked"
+                 else WorkstreamState.STALLED.value
+                 if loop.outcome == "stalled"
+                 else WorkstreamState.BLOCKED.value)
+        store.update_workstream(topic, ws.id, state=state,
+                                last_defects=[d.render() for d in loop.verdict.issues][:6])
+        return _res(ws, state, t0, note=loop.explain(), unit=unit)
+    return None
+
+
+def _commit_and_merge(topic: str, ws: Workstream, store: TopicStore,
+                      unit: WorkUnit, wt: Path, workspace: Path,
+                      t0: float, log):
+    """提交并合并 worktree；失败返回早退结果，成功返回 None。"""
+    task = ws.to_dict()
+    cok, cwhy = WS.commit_worktree(wt, task)
+    if not cok:
+        log(f"  ✗ {ws.id} 提交失败：{cwhy}")
+        store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
+                                evidence=cwhy[:300])
+        return _res(ws, WorkstreamState.BLOCKED.value, t0,
+                    note=f"提交失败：{cwhy}", unit=unit)
+    unit.committed = True
+    mok, mwhy = WS.merge(topic, task, workspace)
+    if not mok:
+        log(f"  ✗ {ws.id} 合并失败：{mwhy}")
+        store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
+                                evidence=mwhy[:300])
+        return _res(ws, WorkstreamState.BLOCKED.value, t0,
+                    note=f"合并失败：{mwhy}", unit=unit)
+    return None
+
+
+def _mark_approval_outbox(topic: str, store: TopicStore, approval_item,
+                          approval_claim_token, log) -> None:
+    if not approval_item:
+        return
+    try:
+        from agent_stack.store.outbox import Outbox
+        Outbox(store).mark_executed(
+            topic, str(approval_item.get("id") or ""),
+            evidence="workstream succeeded; outreach/evidence.jsonl verified",
+            claim_token=approval_claim_token)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+        log(f"  ! 审批包执行标记失败（不影响交付）：{type(exc).__name__}")
+
+
+def _finish_workstream(topic: str, ws: Workstream, store: TopicStore,
+                       unit: WorkUnit, wt: Path, t0: float,
+                       approval_item, approval_claim_token,
+                       log) -> WorkstreamResult:
+    store.update_workstream(topic, ws.id, state=WorkstreamState.SUCCEEDED.value,
+                            rounds=sum(int(v) for v in (unit.rounds or {}).values()), evidence="验证+审查通过",
+                            worktree=str(wt), model=unit.last_model)
+    _mark_approval_outbox(topic, store, approval_item,
+                          approval_claim_token, log)
+    store.append_event(topic, {"event": "workstream.succeeded", "id": ws.id,
+                               "rounds": unit.rounds})
+    log(f"  ✓ {ws.id} 完成（{unit.rounds} 轮，{round(time.time() - t0, 1)}s）")
+    return _res(ws, WorkstreamState.SUCCEEDED.value, t0,
+                note="验证+审查通过", unit=unit)
+
+
 def run(*, topic: str, ws: Workstream, store: TopicStore,
         checker=None, ws_root: Path | None = None,
         max_review_rounds: int = 3, log=None,
@@ -688,35 +864,9 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
     unit.last_model = res.model or ""
     unit.rounds = 1
 
-    if getattr(res, "deferred", False):
-        unit.rounds = 0
-        log(f"  ⏸ {ws.id} API/资源饱和，本轮不计失败：{res.reason[:160]}")
-        store.update_workstream(topic, ws.id, state=WorkstreamState.PENDING.value)
-        return _res(ws, WorkstreamState.PENDING.value, t0,
-                    note=f"API/资源饱和，暂缓执行：{res.reason[:160]}",
-                    unit=unit, infra=True)
-    if res.stopped:
-        if res.rc == SHUTDOWN.STOPPED_RC:
-            unit.rounds = 0
-        log(f"  ⇢ {ws.id} 停止中：这一轮不算产物好坏")
-        store.update_workstream(topic, ws.id, state=WorkstreamState.PENDING.value)
-        return _res(ws, WorkstreamState.PENDING.value, t0,
-                    note="停止中：这一轮未起会话或会话被打断",
-                    unit=unit, stopped=True)
-    if res.blocked:
-        log(f"  ⊘ {ws.id} 执行者报告 BLOCKED：{res.reason[:160]}")
-        store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
-                                evidence=res.reason[:300])
-        return _res(ws, WorkstreamState.BLOCKED.value, t0,
-                    note=f"BLOCKED：{res.reason[:200]}", unit=unit)
-    if WS.is_upstream_failure(res.rc, res.out):
-        ex = _upstream_excerpt(res.out)
-        log(f"  ! {ws.id} 上游不可用，本轮不计失败：{ex}")
-        store.update_workstream(topic, ws.id,
-                                state=WorkstreamState.PENDING.value)
-        return _res(ws, WorkstreamState.PENDING.value, t0,
-                    note=f"执行者这次没跑成（上游不可用）：{ex[:120]}", unit=unit,
-                    infra=True)
+    early = _run_initial_guard(topic, ws, store, unit, res, t0, log)
+    if early is not None:
+        return early
 
     ok, detail = _verify_and_probe(topic, ws, unit, wt, store, log)
     guard = 0
@@ -730,53 +880,17 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
                            model=switch_model)
         unit.rounds += 1
         unit.last_model = r.model or unit.last_model
-        if getattr(r, "deferred", False):
-            unit.rounds -= 1
-            log(f"  ⏸ {ws.id} 返工暂缓，本轮不计失败：{r.reason[:160]}")
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.PENDING.value)
-            return _res(ws, WorkstreamState.PENDING.value, t0,
-                        note=f"API/资源饱和，暂缓返工：{r.reason[:160]}",
-                        unit=unit, infra=True)
-        if r.stopped:
-            if r.rc == SHUTDOWN.STOPPED_RC:
-                unit.rounds -= 1
-            log(f"  ⇢ {ws.id} 停止中：返工不再起会话")
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.PENDING.value)
-            return _res(ws, WorkstreamState.PENDING.value, t0,
-                        note=f"停止中：验证返工第 {guard} 次未起会话",
-                        unit=unit, stopped=True)
-        if r.blocked:
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.BLOCKED.value)
-            return _res(ws, WorkstreamState.BLOCKED.value, t0,
-                        note=f"验证不过且执行者 BLOCKED：{r.reason[:160]}",
-                        unit=unit)
-        if WS.is_upstream_failure(r.rc, r.out):
-            ex = _upstream_excerpt(r.out)
-            log(f"  ! {ws.id} 返工途中上游不可用，不再重验：{ex}")
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.PENDING.value)
-            return _res(ws, WorkstreamState.PENDING.value, t0,
-                        note=f"返工第 {guard} 次没跑成（上游不可用）：{ex[:120]}",
-                        unit=unit, infra=True)
+        early = _rework_act_guard(topic, ws, store, unit, r, guard, t0, log)
+        if early is not None:
+            return early
         noop, switch_model, early = _handle_noop_round(
             topic, ws, unit, r, detail, noop, switch_model, store, t0, log)
         if early is not None:
             return early
-        ok, detail = WS.verify(ws.to_dict(), wt,
-                               timeout=WS.topic_verify_timeout(store, topic))
-        if "||VERIFY_ENV" in detail:
-            ex = detail.split("||VERIFY_ENV")[0]
-            log(f"  ! {ws.id} 验证命令不可执行（环境问题），不记产物：{ex[:120]}")
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.PENDING.value)
-            return _res(ws, WorkstreamState.PENDING.value, t0,
-                        note=f"verify 命令不可执行（环境）：{ex[:120]}",
-                        unit=unit, infra=True)
-        unit.verify_ok, unit.verify_detail = ok, detail
-        log(f"  {'✓' if ok else '✗'} {ws.id} 重验：{detail[:160]}")
+        ok, detail, early = _reverify_rework(
+            topic, ws, store, unit, wt, detail, t0, log)
+        if early is not None:
+            return early
     if not ok:
         log(f"  ⊘ {ws.id} 验证连续 {guard} 轮不过，判 stalled")
         store.update_workstream(topic, ws.id,
@@ -795,65 +909,17 @@ def run(*, topic: str, ws: Workstream, store: TopicStore,
         log(f"  ⇢ {ws.id} 直传流转：验证通过即交接（审查合并到下游/终审）")
         return _res(ws, WorkstreamState.SUCCEEDED.value, t0,
                     note=f"直传流转：{detail[:120]}", unit=unit)
-    store.update_workstream(topic, ws.id,
-                            state=WorkstreamState.REVIEWING.value)
-    loop = review_loop(unit, checker, max_rounds=max_review_rounds, log=log)
-    record(store, topic, unit.gate, loop, target=ws.id)
-    log(f"  · {ws.id} 审查：{loop.explain()}")
 
-    if not loop.passed:
-        if loop.stopped:
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.PENDING.value)
-            return _res(ws, WorkstreamState.PENDING.value, t0,
-                        note="停止中：审查未跑完", unit=unit, stopped=True)
-        if loop.infra:
-            store.update_workstream(topic, ws.id,
-                                    state=WorkstreamState.PENDING.value)
-            return _res(ws, WorkstreamState.PENDING.value, t0,
-                        note="审查这次没跑成（上游不可用）", unit=unit,
-                        infra=True)
-        state = (WorkstreamState.BLOCKED.value if loop.outcome == "blocked"
-                 else WorkstreamState.STALLED.value
-                 if loop.outcome == "stalled"
-                 else WorkstreamState.BLOCKED.value)
-        store.update_workstream(topic, ws.id, state=state,
-                                last_defects=[d.render() for d in loop.verdict.issues][:6])
-        return _res(ws, state, t0, note=loop.explain(), unit=unit)
+    early = _review_workstream(topic, ws, store, unit, checker,
+                               max_review_rounds, t0, log)
+    if early is not None:
+        return early
+    early = _commit_and_merge(topic, ws, store, unit, wt, workspace, t0, log)
+    if early is not None:
+        return early
+    return _finish_workstream(topic, ws, store, unit, wt, t0,
+                              approval_item, approval_claim_token, log)
 
-    task = ws.to_dict()
-    cok, cwhy = WS.commit_worktree(wt, task)
-    if not cok:
-        log(f"  ✗ {ws.id} 提交失败：{cwhy}")
-        store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
-                                evidence=cwhy[:300])
-        return _res(ws, WorkstreamState.BLOCKED.value, t0,
-                    note=f"提交失败：{cwhy}", unit=unit)
-    unit.committed = True
-    mok, mwhy = WS.merge(topic, task, workspace)
-    if not mok:
-        log(f"  ✗ {ws.id} 合并失败：{mwhy}")
-        store.update_workstream(topic, ws.id, state=WorkstreamState.BLOCKED.value,
-                                evidence=mwhy[:300])
-        return _res(ws, WorkstreamState.BLOCKED.value, t0,
-                    note=f"合并失败：{mwhy}", unit=unit)
-    store.update_workstream(topic, ws.id, state=WorkstreamState.SUCCEEDED.value,
-                            rounds=sum(int(v) for v in (unit.rounds or {}).values()), evidence="验证+审查通过",
-                            worktree=str(wt), model=unit.last_model)
-    if approval_item:
-        try:
-            from agent_stack.store.outbox import Outbox
-            Outbox(store).mark_executed(
-                topic, str(approval_item.get("id") or ""),
-                evidence="workstream succeeded; outreach/evidence.jsonl verified",
-                claim_token=approval_claim_token)
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow
-            log(f"  ! 审批包执行标记失败（不影响交付）：{type(exc).__name__}")
-    store.append_event(topic, {"event": "workstream.succeeded", "id": ws.id,
-                               "rounds": unit.rounds})
-    log(f"  ✓ {ws.id} 完成（{unit.rounds} 轮，{round(time.time() - t0, 1)}s）")
-    return _res(ws, WorkstreamState.SUCCEEDED.value, t0,
-                note="验证+审查通过", unit=unit)
 
 def _res(ws: Workstream, state: str, t0: float, *, note: str,
          unit: WorkUnit | None = None,

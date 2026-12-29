@@ -225,14 +225,14 @@ def _api():
     advapi32 = _dll("advapi32.dll")
     kernel32 = _dll("kernel32.dll")
 
-    userenv.CreateAppContainerProfileW.restype = ctypes.c_long
-    userenv.CreateAppContainerProfileW.argtypes = [
+    userenv.CreateAppContainerProfile.restype = ctypes.c_long
+    userenv.CreateAppContainerProfile.argtypes = [
         LPCWSTR, LPCWSTR, LPCWSTR, c_void_p, DWORD, ctypes.POINTER(c_void_p)
     ]
-    userenv.DeleteAppContainerProfileW.restype = ctypes.c_long
-    userenv.DeleteAppContainerProfileW.argtypes = [LPCWSTR]
-    userenv.DeriveAppContainerSidFromAppContainerNameW.restype = ctypes.c_long
-    userenv.DeriveAppContainerSidFromAppContainerNameW.argtypes = [
+    userenv.DeleteAppContainerProfile.restype = ctypes.c_long
+    userenv.DeleteAppContainerProfile.argtypes = [LPCWSTR]
+    userenv.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+    userenv.DeriveAppContainerSidFromAppContainerName.argtypes = [
         LPCWSTR, ctypes.POINTER(c_void_p)
     ]
 
@@ -267,6 +267,8 @@ def _api():
     advapi32.FreeSid.restype = c_void_p
     advapi32.FreeSid.argtypes = [c_void_p]
 
+    kernel32.GetCurrentProcess.restype = HANDLE
+    kernel32.GetCurrentProcess.argtypes = []
     kernel32.CreateJobObjectW.restype = HANDLE
     kernel32.CreateJobObjectW.argtypes = [c_void_p, LPCWSTR]
     kernel32.SetInformationJobObject.restype = BOOL
@@ -330,7 +332,7 @@ def _raise_win32(error: int, what: str) -> None:
 def create_profile(profile_name: str) -> c_void_p:
     userenv, _, _ = _api()
     sid = c_void_p()
-    hr = userenv.CreateAppContainerProfileW(
+    hr = userenv.CreateAppContainerProfile(
         profile_name, profile_name, "Agent Stack sandbox",
         None, 0, ctypes.byref(sid),
     )
@@ -340,20 +342,20 @@ def create_profile(profile_name: str) -> c_void_p:
     # 已有 SID，清理时删除该一次性 profile。
     if hr == 0x800700B7:
         derived = c_void_p()
-        hr2 = userenv.DeriveAppContainerSidFromAppContainerNameW(
+        hr2 = userenv.DeriveAppContainerSidFromAppContainerName(
             profile_name, ctypes.byref(derived)
         )
         if hr2 == 0:
             return derived
         _raise_win32(hr2, "DeriveAppContainerSidFromAppContainerName")
     raise RuntimeError(
-        f"CreateAppContainerProfileW({profile_name}) 失败 HRESULT=0x{hr & 0xFFFFFFFF:08X}"
+        f"CreateAppContainerProfile({profile_name}) 失败 HRESULT=0x{hr & 0xFFFFFFFF:08X}"
     )
 
 
 def delete_profile(profile_name: str, *, strict: bool = False) -> None:
     userenv, _, _ = _api()
-    hr = userenv.DeleteAppContainerProfileW(profile_name)
+    hr = userenv.DeleteAppContainerProfile(profile_name)
     if hr != 0:
         message = (
             f"清理 AppContainer profile {profile_name} 失败 "

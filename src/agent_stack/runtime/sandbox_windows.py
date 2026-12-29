@@ -772,8 +772,8 @@ def probe() -> tuple[bool, str]:
         advapi32 = ctypes.WinDLL("advapi32.dll", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
         required = (
-            (userenv, "CreateAppContainerProfileW"),
-            (userenv, "DeleteAppContainerProfileW"),
+            (userenv, "CreateAppContainerProfile"),
+            (userenv, "DeleteAppContainerProfile"),
             (advapi32, "SetEntriesInAclW"),
             (advapi32, "SetNamedSecurityInfoW"),
             (kernel32, "CreateProcessW"),

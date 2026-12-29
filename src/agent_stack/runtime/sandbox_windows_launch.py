@@ -462,6 +462,21 @@ def apply_acl(
         if sd.value:
             kernel32.LocalFree(sd)
         if rc != 0:
+            mask = int(entry.get("mask", 0))
+            readonly_grant = (
+                not entry.get("deny")
+                and (mask & (GENERIC_WRITE | GENERIC_ALL)) == 0
+            )
+            # 系统/Program Files 等只读目录常由 TrustedInstaller/受保护 DACL
+            # 持有，非特权进程不能改 ACL；Windows 默认已给 ALL APPLICATION
+            # PACKAGES 读权限，跳过只是收紧访问（缺权限时子进程会失败，不会
+            # 因此获得额外权限）。写授权和 deny 一律硬失败。
+            if rc == 5 and readonly_grant:
+                print(
+                    f"[agent-stack-windows] 跳过无权修改 ACL 的只读路径：{path}",
+                    file=sys.stderr,
+                )
+                continue
             _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
         applied.append(path)
     return applied

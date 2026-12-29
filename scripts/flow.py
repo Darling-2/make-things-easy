@@ -749,6 +749,21 @@ def cmd_deliveries(args) -> int:
         out = DD.dispatch_due(store, limit=int(args.limit or 16))
         print(json.dumps(out, ensure_ascii=False))
         return 0
+    if getattr(args, "redrive", ""):
+        try:
+            row = OUTBOX.redrive(args.redrive)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)},
+                             ensure_ascii=False))
+            return 1
+        print(json.dumps({"ok": True, "delivery": row}, ensure_ascii=False))
+        return 0
+    if getattr(args, "dead", False):
+        rows = OUTBOX.dead_letters(limit=int(args.limit or 50))
+        print(json.dumps({"ok": True, "count": len(rows), "dead": rows,
+                          "stats": OUTBOX.stats()},
+                         ensure_ascii=False, indent=1))
+        return 0
     if args.ack:
         try:
             row = OUTBOX.ack(args.ack, by=args.by or "cli")
@@ -1165,6 +1180,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--topic", default="", help="按 topic 过滤")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--dispatch", action="store_true", help="投递所有到期回执")
+    p.add_argument("--dead", action="store_true", help="只列死信（dead）回执")
+    p.add_argument("--redrive", default="", help="把某条 dead 回执重放回队列")
     p.add_argument("--finalize", default="", help="强制为某 topic 收口并入箱")
     p.add_argument("--ack", default="", help="确认某条回执 id")
     p.add_argument("--by", default="", help="确认人")

@@ -151,6 +151,45 @@ def main() -> int:
             retried = DD.dispatch_one(failed, store, sink=lambda _r: {"ok": True})
             check("重投成功", retried["state"] == O.DELIVERED, str(retried))
 
+            # 自动收口路径尊重退避：queued 在退避期不被自动路径提前重投
+            _external_topic(store, "demo2b", outcome="failed",
+                            phase=TopicPhase.FAILED.value)
+            failed_b = DD.finalize_topic(store, "demo2b", collect=False,
+                                         sink=boom)
+            check("demo2b 失败后 queued 带退避",
+                  failed_b["state"] == O.QUEUED
+                  and float(failed_b.get("next_attempt_ts") or 0)
+                  > time.time(), str(failed_b))
+            auto2 = DD.dispatch_one(failed_b, store,
+                                    sink=lambda _r: {"ok": True}, force=False)
+            check("自动路径 force=False 不绕过退避",
+                  auto2["state"] == O.QUEUED and auto2["attempts"] == 1,
+                  str(auto2))
+            again_b = DD.finalize_topic(store, "demo2b", collect=False,
+                                        sink=lambda _r: {"ok": True})
+            check("再次自动收口仍尊重退避（不提前重投）",
+                  again_b["state"] == O.QUEUED and again_b["attempts"] == 1,
+                  str(again_b))
+            forced_b = DD.dispatch_one(again_b, store,
+                                       sink=lambda _r: {"ok": True})
+            check("显式人工 dispatch_one 可 force 立即重投",
+                  forced_b["state"] == O.DELIVERED, str(forced_b))
+            # 死信重放后可被 dispatch_one 成功投递
+            dead_b = O.enqueue("demo2b", outcome="failed",
+                               request_id="req-dead-b", max_attempts=1)
+            c_dead = O.claim(dead_b["id"], owner="t", ttl_s=30)
+            dead_b = O.mark_attempt(
+                dead_b["id"], "x", backoff_s=0,
+                lease_token=c_dead["delivery_lease"]["token"])
+            check("单次配额失败即 dead", dead_b["state"] == O.DEAD, str(dead_b))
+            check("dead 行不被 due 选中",
+                  dead_b["id"] not in [x["id"] for x in O.due()])
+            rd = O.redrive(dead_b["id"])
+            redelivered = DD.dispatch_one(rd, store,
+                                          sink=lambda _r: {"ok": True})
+            check("redrive 后可被 dispatch_one 成功投递",
+                  redelivered["state"] == O.DELIVERED, str(redelivered))
+
             # 崩溃重投：sending 租约过期 → 重新接管带重复提示 + 事件留痕
             _external_topic(store, "demo3")
             crash = O.enqueue("demo3", outcome="succeeded",

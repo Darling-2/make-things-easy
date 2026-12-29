@@ -1752,9 +1752,12 @@ class QuadStepTests(unittest.TestCase):
                         holder.stderr.read() if holder.stderr else "")
                     self.assertTrue(lock_path.exists())
                     old_ino = lock_path.stat().st_ino
-                    # 外部删除后立刻重建：路径相同、inode 不同。
-                    lock_path.unlink()
-                    lock_path.write_text("", encoding="utf-8")
+                    # 外部替换为新 inode：先建临时文件再 os.replace 覆盖
+                    # （语义同删除后重建），避免 unlink 后立刻新建时文件
+                    # 系统复用同一 inode 号导致断言误报（Linux CI 实测）。
+                    repl = lock_path.with_name(lock_path.name + ".replacement")
+                    repl.write_text("", encoding="utf-8")
+                    os.replace(repl, lock_path)
                     self.assertNotEqual(
                         lock_path.stat().st_ino, old_ino)
                     # 旧 holder 仍活着且锁旧 inode；新进程在新 inode 上
